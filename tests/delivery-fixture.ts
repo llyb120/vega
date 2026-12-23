@@ -1,3 +1,4 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -93,11 +94,11 @@ export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full")
     const reviews: any[] = [];
     engine.providers.chat = async (model, system, rows, defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-review") {
-        const input = JSON.parse(rows[0].text!);
+        const input = fixturePacket(rows[0].text!);
         reviews.push(input);
         if (mode === "timeout") throw new DOMException("deadline", "TimeoutError");
         if (mode === "failure") return { role: "assistant", text: "{}" };
-        return { role: "assistant", text: JSON.stringify({ passed: mode !== "refused", basis: "receipts",
+        return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: mode !== "refused", basis: "receipts",
           refs: input.receipts.map((r: any) => r.ref), missing: mode === "refused" ? ["原始依据不足"] : [] }) };
       }
       workerRules = system;

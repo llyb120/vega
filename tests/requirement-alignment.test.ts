@@ -1,3 +1,5 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
+import { readAdvisorPacket, readVerifierPacket } from "./advisor-packet-fixture";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
@@ -72,7 +74,7 @@ for (const mode of ["legacy","v2","trial"]) test("simple work stays single-turn 
   if (mode === "v2") await settings({useNewScheduler:true});
   let turns = 0, offered = false, guided = false;
   engine.providers.chat = async (_model,_system,rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene) => {
-    if(scene === "delivery-review") return reply({passed:true,basis:"answer",refs:[],missing:[]});
+    if(scene === "delivery-review") return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {passed:true,basis:"answer",refs:[],missing:[]})};
     offered = !!defs.find(d => d.name === "task_progress")?.parameters.properties.alignment;
     guided = rows.some(m => m.text?.includes("渐进式需求对齐"));
     if (++turns > 2) throw Error("unexpected retry");
@@ -118,9 +120,9 @@ test("source discovery can register a plan first, silent alignment still reaches
   let turn = 0, audited = false;
   engine.providers.chat = async (_m,_s,_r,_d,_a,_e,_k,_c,_defer,_scope,scene) => {
     if (scene === "delivery-review") {
-      const packet = JSON.parse(_r[0].text!);
+      const packet = fixturePacket(_r[0].text!);
       audited = packet.alignment.understanding.counterexample === interpretation.counterexample;
-      return reply({passed:true,basis:"receipts",refs:[packet.receipts[0].ref],missing:[]});
+      return {role:"assistant",text:fixtureReview(_r[0].text!, {passed:true,basis:"receipts",refs:[packet.receipts[0].ref],missing:[]})};
     }
     switch (++turn) {
       case 1: return call("prepare","task_progress",{message:"先看来源",plan});
@@ -159,8 +161,8 @@ test("alignment persists once, sends a draft without stopping, steers the origin
   const plan = [{content:"生成文案示例",status:"completed"},{content:"定稿",status:"in_progress"}];
   engine.providers.chat = async (_model,_system,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene) => {
     if (scene==="delivery-review") {
-      audits.push(JSON.parse(rows[0].text!));
-      return reply({passed:true,basis:"answer",refs:[],missing:[]});
+      audits.push(fixturePacket(rows[0].text!));
+      return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {passed:true,basis:"answer",refs:[],missing:[]})};
     }
     views.push(rows.map(r=>r.text).join("\n"));
     switch (++main) {
@@ -213,8 +215,8 @@ test("shared BOT sends meaningful updates only to the creator, without echoing s
   const originals: string[] = [];
   engine.providers.chat = async (_m, _s, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
     if (scene === "delivery-review") {
-      originals.push(JSON.parse(rows[0].text!).alignment.original);
-      return reply({ passed: true, basis: "answer", refs: [], missing: [] });
+      originals.push(fixturePacket(rows[0].text!).alignment.original);
+      return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, { passed: true, basis: "answer", refs: [], missing: [] })};
     }
     switch (++turn) {
       case 1: return call("quiet", "task_progress", { message: "仅登记范围", alignment: { ...interpretation, finding: undefined } });
@@ -241,7 +243,7 @@ test("combined preview and updated understanding post a single message and retry
   await enable();
   let turn=0;
   engine.providers.chat=async (_m,_s,_r,_d,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
-    if(scene==="delivery-review") return reply({passed:true,basis:"answer",refs:[],missing:[]});
+    if(scene==="delivery-review") return {role:"assistant",text:fixtureReview(_r.at(-1)!.text!, {passed:true,basis:"answer",refs:[],missing:[]})};
     if(++turn<=2) return call("draft"+turn,"task_progress",{
       message:"初稿供查看",alignment:interpretation,plan:[{content:"示例",status:"completed"}],
       stepOutput:{step:1,text:"把相关任务放在一个入口。"},
@@ -262,7 +264,7 @@ test("a genuine choice waits once, answer supersedes the proposal and only the c
   await emp.control({action:"resume",id,text:"必须保留导出功能"},undefined,true,undefined,actor);
   let turns=0;
   engine.providers.chat=async (_m,_s,_r,_d,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
-    if(scene==="delivery-review") return reply({passed:true,basis:"answer",refs:[],missing:[]});
+    if(scene==="delivery-review") return {role:"assistant",text:fixtureReview(_r.at(-1)!.text!, {passed:true,basis:"answer",refs:[],missing:[]})};
     switch (++turns) {
       case 1: return ask();
       case 2: return call("after","task_progress",{message:"按选择调整",alignment:update});
@@ -295,7 +297,7 @@ for (const key of ["useNewScheduler","experimentalAlignment"]) test("turning off
   let main=0, packet:any;
   const prefixes=new Set<string>();
   engine.providers.chat=async (_m,system,rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
-    if(scene==="delivery-review") {packet=JSON.parse(rows[0].text!); return reply({passed:true,basis:"answer",refs:[],missing:[]});}
+    if(scene==="delivery-review") {packet=fixturePacket(rows[0].text!); return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {passed:true,basis:"answer",refs:[],missing:[]})};}
     prefixes.add(JSON.stringify([system,defs]));
     switch(++main){
       case 1: return call("first","task_progress",{message:"初步理解",alignment:interpretation});
@@ -324,20 +326,20 @@ test("coding consult checks goal and counterexample first; planner and auditor s
   const seen:string[]=[];
   engine.providers.chat=async (_m,_s,rows,_d,_a,_e,_k,_c,_defer,_scope,scene)=>{
     if(scene==="planner" || scene==="verifier"){
-      const packet=JSON.parse(rows.findLast(r=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,""));
+      const packet=readAdvisorPacket(rows.findLast(r=>r.role==="user" && !r.runtime)!.text!);
       if(scene==="planner") seen.push(scene+":"+packet.alignment.understanding.counterexample);
       else {
         seen.push("verifier:design-only");
         for (const key of ["alignment","goal","supplement","scope","notes","stages","coverage"]) assert.equal(packet[key],undefined,key);
       }
       if(scene==="planner")return reply({approach:"核对代码",criteria:[{decision:"核对入口",acceptance:"定位入口"}]});
-      const check=JSON.parse(packet.question.split("以下均为数据：\n").at(-1));
+      const check=readVerifierPacket(packet.question);
       return reply({findings:check.requested.map((id:string)=>({id,status:"aligned",note:"确认入口",refs:[check.sources[0].ref]}))});
     }
     if(scene==="delivery-review") {
-      const packet=JSON.parse(rows[0].text!);
+      const packet=fixturePacket(rows[0].text!);
       seen.push("audit:"+packet.alignment.understanding.counterexample);
-      return reply({passed:true,basis:"receipts",refs:[packet.receipts[0].ref],missing:[]});
+      return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {passed:true,basis:"receipts",refs:[packet.receipts[0].ref],missing:[]})};
     }
     switch(++n){
       case 1: return call("early","consult",{role:"planner",question:"开始规划"});

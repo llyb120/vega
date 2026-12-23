@@ -1,8 +1,12 @@
 import { receiptNamespaces } from "./delivery-evidence";
 import { ReviewDecisionError } from "./review-requests";
+import { renderModelText } from "./model-protocol";
+import { parseReferenceText, REPAIR_TEXT_FORMAT } from "./review-text";
 
 export const CITATION_RULE = "所有回执引用数组（含 refs、verifiedRefs 和局部事实）只填本批成功回执的 cite 短编号，如 R1。ref 是核对原文用的来源位置。不要合并多个编号，不引用其他批次的短编号。";
 export const REFERENCE_REPAIR_RULES = "只整理回执编号。每项是一个格式不规范的引用。按原次序逐项提取所有明确引用的 R 编号，保留分组和重复项。含义不明时返回空对象。只返回 JSON，例如 {\"refs\":[[\"R1\",\"R2\"],[\"R3\"]]}。";
+
+export const REFERENCE_REPAIR_TEXT_RULES = "只整理回执编号。每项是一个格式不规范的引用。按原次序逐项提取所有明确引用的 R 编号，保留分组和重复项。\n" + REPAIR_TEXT_FORMAT;
 
 // Short names never enter the evidence ledger. Decode them in the section
 // that issued them, then run the usual source, scope and freshness checks.
@@ -45,16 +49,22 @@ export class ReviewReferences {
     return Array.isArray(refs) ? refs.map(r => this.resolve(r) ?? r) : refs;
   }
 
-  normalizeItems(items: unknown) {
+  strictShortRefs(refs: unknown) {
+    if (!Array.isArray(refs) || !refs.length || refs.some(r => typeof r !== "string" || !this.aliases.has(r)))
+      throw new ReviewDecisionError("invalid_refs");
+    return refs.map(r=>this.aliases.get(r)!);
+  }
+
+  normalizeItems(items: unknown, modelText = false) {
     if (Array.isArray(items)) for (const item of items) {
-      if (Array.isArray(item?.refs)) item.refs = this.normalize(item.refs);
+      if (Array.isArray(item?.refs)) item.refs = modelText ? this.strictShortRefs(item.refs) : this.normalize(item.refs);
     }
   }
 
   // Only an irregular *list* of positively identified receipts is repairable.
   // Never let a model reassign an unknown id, guess an ambiguous source, omit
   // an item, change a verdict or see the report again.
-  async repair(refs: unknown[], valid: Set<string>, ask: (input: string) => Promise<string>) {
+  async repair(refs: unknown[], valid: Set<string>, ask: (input: string) => Promise<string>, modelText = false) {
     const known = (r: unknown): r is string => typeof r === "string" && valid.has(r);
     const invalid = refs.filter(r => !known(r));
     if (!invalid.length) return refs;
@@ -82,9 +92,9 @@ export class ReviewReferences {
       expected.push(ids);
     }
     if (expected.flat().length > 24) throw fail();
-    const raw = await ask(JSON.stringify({ groups }));
+    const raw = await ask(modelText ? renderModelText({ groups }) : JSON.stringify({ groups }));
     let parsed: any;
-    try { parsed = JSON.parse(raw.trim()); } catch { throw fail(); }
+    try { parsed = modelText ? {refs:parseReferenceText(raw)} : JSON.parse(raw.trim()); } catch { throw fail(); }
     if (!parsed || Object.keys(parsed).length !== 1 || JSON.stringify(parsed.refs) !== JSON.stringify(expected)) throw fail();
     let index = 0;
     return refs.flatMap(ref => known(ref) ? [ref] : expected[index++].map(id => this.aliases.get(id)!));

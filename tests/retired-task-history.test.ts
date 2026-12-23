@@ -18,6 +18,7 @@ import { Subscriptions } from "../server/core/subscriptions";
 import { Tools } from "../server/core/tools";
 import { GROUP_INTENT_SYSTEM } from "../server/core/group-dispatch";
 import { modelHistoryRows, retiredContext } from "../server/core/retired-task-history";
+import { originalRequest } from "../server/core/requirement-alignment";
 
 const no = "RETIRED_TASK_SENTINEL", yes = "SURVIVING_TASK_SENTINEL", chat = "ORDINARY_CHAT_SENTINEL";
 const config = { model: "p/main", scenes: { lightweight: ["p/main"] }, provider: { p: {
@@ -457,6 +458,114 @@ test("group intent classifier excludes retired history and quotes, and aborts st
   assert.ok(await store.object("group-intent", `${group.id}:${freshMsg.seq}`));
 });
 
+test("one private request can dispatch separate tasks together and retry either without changing the other", async t => {
+  const f = await start(":memory:"); t.after(() => f.stop());
+  const { store, engine } = f;
+  await store.put("config", config);
+  const owner = { id: "owner", role: "admin" }, member = { id: "member", role: "operator" };
+  for (const { id, role } of [owner, member])
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", id, id, "unused", role, 0, 1, 0);
+  const eid = (await engine.employee.create({ name: "Split", cwd: process.cwd() }, owner.id)).id;
+  const emp = await engine.employee.for(eid);
+  await changeShare(emp, owner, { userId: member.id, access: "use" });
+  const a = "检查站点 https://example.test/alpha", b = "核对单号 12345678";
+  const create = (id: string, instructions: string, dedupeKey?: string) =>
+    ({ id, name: "employee_task_create", arguments: { instructions, title: id, dedupeKey } });
+  for (const viewer of [owner, member]) {
+    await emp.control({ action: "settings", useNewScheduler: viewer === member }, undefined, true, undefined,
+      { source: "ui_control", actorId: owner.id });
+    const dm = await botDialog(emp, viewer);
+    const batches = [
+      [create("site", a, "page"), create("ticket", b, "ticket")],
+      [create("changed-title", "再次" + a, "page"), create("retry", "  " + b, "another-key")],
+    ];
+    engine.providers.chat = async () => batches.length ? { role: "assistant", calls: batches.shift()! } :
+      { role: "assistant", text: "已分别派单" };
+    await engine.run(dm.id, { role: "user", actorId: viewer.id, taskTag: viewer.id, newTask: viewer === owner,
+      text: "开两个新的独立任务，不要参考之前的。\n" + a + "\n" + b });
+    const tasks = (await emp.state({ runs: false })).tasks.filter(job => job.creatorId === viewer.id);
+    const rows = await store.messages(dm.id);
+    assert.deepEqual(rows.filter(row => row.error), []);
+    assert.equal(tasks.length, 2);
+    assert.deepEqual(tasks.map(job => job.text).sort(), [a, b].sort());
+    assert.equal(new Set(tasks.map(job => job.id)).size, 2);
+    assert.equal(rows.at(-1)?.topicTaskId, undefined);
+    for (const job of tasks) {
+      assert.equal(job.routing?.locked, true);
+      assert.equal(job.tag, viewer.id);
+      assert.equal(job.chatSource?.session, dm.id);
+      assert.deepEqual(job.chatSourceSeqs, [rows.find(row => row.role === "user")!.seq]);
+      assert.ok(!job.parentId && !job.chainId && !job.key && !job.supplementPending);
+      assert.equal(await originalRequest(store, job, await emp.profile()), undefined);
+    }
+  }
+});
+
+test("a private dispatch matches only its own historic reference, including when creates arrive in separate replies", async t => {
+  const f = await start(":memory:"); t.after(() => f.stop());
+  const { store, engine } = f;
+  await store.put("config", config);
+  const eid = (await engine.employee.create({ name: "History", cwd: process.cwd() }, "owner")).id;
+  const emp = await engine.employee.for(eid), dm = await emp.chat("owner");
+  const items = ["检查 https://example.test/one", "检查 https://example.test/two", "核对工单 87654321"];
+  const tasks = async () => (await emp.state({ runs: false })).tasks;
+  const dispatch = async (text: string, instructions: string[]) => {
+    let count = 0;
+    engine.providers.chat = async () => instructions.length ? { role: "assistant", calls: [{
+      id: "dispatch-" + ++count, name: "employee_task_create", arguments: { instructions: instructions.shift()! },
+    }] } : { role: "assistant", text: "收到" };
+    await engine.run(dm.id, { role: "user", actorId: "owner", text });
+  };
+  for (const item of items) await dispatch(item, [item]);
+  const history = await tasks();
+  await dispatch("请分别处理以下三项，分别交付\n" + items.join("\n"), [...items, items[0]]);
+  const jobs = (await tasks()).slice(history.length);
+  assert.equal(jobs.length, items.length);
+  for (const [i, job] of jobs.entries()) {
+    assert.equal(job.text, items[i]);
+    assert.deepEqual(job.routing?.candidates, [history[i].id]);
+    assert.equal(job.parentId, undefined);
+  }
+  const single = "联合检查以下两个入口\n" + items.slice(0, 2).join("\n");
+  await dispatch(single, ["沿用旧的分支", "换个标题重试"]);
+  const all = await tasks();
+  assert.equal(all.length, 2 * items.length + 1);
+  assert.equal(all.at(-1)!.text, single);
+});
+
+test("DM item references survive concurrent retries and a restart, but never deduplicate another request", async t => {
+  const root = await mkdtemp(join(tmpdir(), "vega-dm-split-")), db = join(root, "split.db");
+  let f = await start(db);
+  t.after(async () => { await f.stop(); await rm(root, { recursive: true, force: true }); });
+  await f.store.put("config", config);
+  const eid = (await f.engine.employee.create({ name: "Concurrent", cwd: root }, "owner")).id;
+  const dm = await (await f.engine.employee.for(eid)).chat("owner");
+  const request = { role: "user" as const, actorId: "owner", newTask: true,
+    text: "One job per page, please. Alpha and Beta. Read only." };
+  const submit = async (id: string, requestItem: string, instructions: string) => {
+    const { engine, store } = f;
+    const session = await store.session(dm.id), cfg = await engine.config(session);
+    const tools = await Tools.create(engine, session, cfg, new AbortController().signal, () => {});
+    const model = await engine.catalog.resolve(cfg, "p/main");
+    return (await tools.execute({ id, name: "employee_task_create", arguments: { instructions, requestItem } }, model)).value;
+  };
+  await f.store.append(dm.id, request);
+  await assert.rejects(submit("bad", "Gamma", "Read Gamma"), /requestItem/);
+  await assert.rejects(submit("bad-scope", "Alpha", "Read Beta"), /requestItem/);
+  const [a, b, again] = await Promise.all([
+    submit("a", "Alpha", "Read Alpha"), submit("b", "Beta", "Read Beta"), submit("again", "Alpha", "Check Alpha"),
+  ]);
+  assert.notEqual(a.id, b.id);
+  assert.equal(again.id, a.id);
+  assert.equal([a, again].filter(result => result.exists).length, 1);
+  await f.stop();
+  f = await start(db);
+  assert.equal((await submit("retry", "Beta", "Check Beta")).id, b.id);
+  await f.store.append(dm.id, request);
+  assert.notEqual((await submit("fresh", "Alpha", "Read Alpha")).id, a.id);
+  assert.equal((await (await f.engine.employee.for(eid)).state()).tasks.length, 3);
+});
+
 test("same link is provisional, a correction racing removal keeps only the user's request and creates once", async t => {
   const f = await start(":memory:"); t.after(() => f.stop());
   const {store,engine} = f;
@@ -633,8 +742,8 @@ test("business grouping can change during work without moving the execution fram
   assert.equal(current.chainId,undefined);
   await assert.rejects(link("a"),/不允许/);
   for (const phrase of ["这个是新任务","用新任务改","这是一个独立的任务"]) assert.equal(independentIntent(phrase),"correction");
-  for (const phrase of ["新任务","新开一个任务","开新任务","这是新任务，帮我做页面"]) assert.equal(independentIntent(phrase),"new");
-  for (const phrase of ["这不是新任务","“这个是新任务”","这个是新任务吗？","只讨论，新任务"]) assert.equal(independentIntent(phrase),undefined);
+  for (const phrase of ["新任务","新开一个任务","开新任务","这是新任务，帮我做页面","开两个新的独立任务，不要参考之前的","请创建 2 个任务：甲和乙"]) assert.equal(independentIntent(phrase),"new");
+  for (const phrase of ["这不是新任务","“这个是新任务”","这个是新任务吗？","只讨论，新任务","不要开两个任务","开两个任务可以吗","为何不能同时创建两个任务","“开两个新的独立任务”"]) assert.equal(independentIntent(phrase),undefined);
 });
 
 test("task_progress can group after discovery, inspect history and detach when the user corrects a running task", async t => {
