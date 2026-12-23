@@ -1,3 +1,4 @@
+import { withReviewer } from "./worker-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "../server/core/store";
@@ -28,11 +29,7 @@ async function fixture() {
     const current = employee.task(await employee.state(), job.id);
     employee.busy.set(job.id, { computer: false, session: "" });
     const chat = engine.providers.chat;
-    engine.providers.chat = async (...args) => {
-      if (args[10] !== "delivery-review") return chat.apply(engine.providers, args);
-      const refs = JSON.parse(args[2][0].text!).receipts.filter((r:any) => r.ok).map((r:any) => r.ref);
-      return {role:"assistant", text: JSON.stringify({passed:true, basis:refs.length ? "receipts" : "answer", refs, missing:[]})};
-    };
+    engine.providers.chat = withReviewer(chat);
     try { await employee.run(current); } finally { engine.providers.chat = chat; }
     return employee.task(await employee.state(), job.id);
   };

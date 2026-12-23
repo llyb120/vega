@@ -1,3 +1,4 @@
+import { fixturePacket } from "./model-text-fixture";
 import { workerOwner, withReviewer } from "./worker-fixture";
 // Regressions from a real task export: a design task whose full body was written (twice) but delivered as a
 // summary only (task_complete deliverableRefs=[]), and a computer phase whose caller work was lost after a 429.
@@ -61,7 +62,7 @@ const withModel = (engine: Engine) => {
 const count = (text: string, part: string) => text.split(part).length - 1;
 const expertReceipt = (messages: { role: string; text?: string }[]) => {
   const event = messages.findLast(m => m.role === "user" && m.text?.includes("[专家回执"))!.text!;
-  return JSON.parse(event.slice(event.indexOf("{")));
+  return fixturePacket(event.slice(event.indexOf("\n") + 1));
 };
 const lastTool = (messages: any[], name: string) => messages.findLast(m => m.role === "tool" && m.name === name);
 

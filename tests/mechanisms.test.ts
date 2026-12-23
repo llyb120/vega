@@ -1,3 +1,4 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
 import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -304,10 +305,11 @@ test("employee external-job defer and isolated browser_agent phase keep one coor
     else if (calls === 6) completion(res, { tool_calls: [call("complete", "employee", { action: "complete", deliverableRef: [], text: "job123 complete; verified original job status" })] });
     else {
       assert.equal(calls, 7);
-      const packet = JSON.parse(q.messages.at(-1).content);
+      const raw = q.messages.at(-1).content;
+      const packet = fixturePacket(raw);
       const refs = packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref);
       assert(refs.length);
-      completion(res, { content: JSON.stringify({ passed: true, basis: "receipts", refs, missing: [] }) });
+      completion(res, { content: fixtureReview(raw, { passed: true, basis: "receipts", refs, missing: [] }) });
     }
   });
   const e = await setup(url),

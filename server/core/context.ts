@@ -239,6 +239,10 @@ export class Context {
       const old = await store.object<State>("context-state", source.id);
       const history = [...(old?.history || []), { task: source.taskId!, session: source.id, through }];
       session.checkpointSeq = through;
+      // Replay the inherited prefix exactly as that task saw it. New local rows
+      // may use compact text; never rewrite the provider cache of an old chain.
+      if (session.modelTextV1) session.modelTextFromSeq = source.modelTextV1
+        ? Math.min(through + 1, source.modelTextFromSeq ?? 1) : through + 1;
       session.promptCacheKey = source.promptCacheKey || session.promptCacheKey;
       await store.saveSession(session);
       await store.save("context-state", session.id, {

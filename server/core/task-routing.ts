@@ -1,4 +1,5 @@
 import { strict as assert } from "node:assert";
+import { createHash } from "node:crypto";
 import { activeBotMember } from "./bot-sharing";
 import { isSuccessfulObservation } from "./agent-phase";
 import { id } from "./util";
@@ -21,9 +22,12 @@ function taskLinks(text: string) {
   return links;
 }
 
-export function relatedTasks(tasks: Task[], text: string) {
+export function relatedTasks(tasks: Task[], text: string, separateItems = false) {
   const tokens = new Set(text.match(/[A-Za-z0-9_:-]+/g) || []), links = taskLinks(text);
-  const ids = links.size ? [] : [...tokens].filter((token) => /^\d{6,}$/.test(token));
+  // A different item can be a bare ticket number alongside a link. Never
+  // match numbers taken from a URL against unrelated tickets.
+  const ids = links.size ? (separateItems ? requestText(text).match(/\b\d{6,}\b/g) || [] : [])
+    : [...tokens].filter((token) => /^\d{6,}$/.test(token));
   return tasks.filter((task) => {
     const key = typeof task.key === "string" ? task.key : "", suffix = key.includes(":") ? key.split(":").at(-1)! : "";
     if (tokens.has(task.id) || (key && tokens.has(key)) || (!links.size && suffix.length >= 6 && tokens.has(suffix))) return true;
@@ -39,9 +43,37 @@ export function relatedTasks(tasks: Task[], text: string) {
 // examples, questions, quoted text, other actors, scheduled jobs and approvals.
 const independent = /^(?:请|麻烦)?(?:这(?:次|个|条|项)?(?:是|算|作为|当作|属于|要|用)?|用|按|作为|当作|算|开|另开|新开|单独开|重新开)?(?:一?[个条项])?(?:独立的?|全新(?:的)?|新(?:的)?|独立新)任务(?:处理|执行|修改|改|做|来做|来改|重做|来处理|来执行|吧)?$/i;
 const standalone = /^(?:请|麻烦)?(?:另开|新开|单独开|开新|新建)(?:一?个)?(?:新)?任务[。！!]*$/;
+// Strict affirmative shorthand for opening fresh tasks. Do not treat a
+// quoted example, a discussion or a plural noun alone as a /new command.
+const pluralNew = /(?:^|[,。!;:\n])(?:请|麻烦|帮我|请帮我)?(?:同时|分别|并行)?(?:开|新开|另开|创建|新建)(?:[2-9]|[1-9]\d+|[两二三四五六七八九十多几]+)[个条项]?(?:全?新的?)?(?:独立的?)?新?任务(?=$|[,。!;:\n])/;
+
+// requestItem is a reference to the current request, not an authorization
+// or a new global business key. Older calls can still use explicit wording.
+export function separateDmTasks(text: string, instructions: string, item?: string) {
+  const raw = requestText(text, true);
+  if (!raw || discussionOnly(raw) || declinesNewTask(raw) || /(?:不要|不用|无需|别|禁止)(?:再)?(?:分开|分别|拆|分成)/.test(raw)) return false;
+  if (item) {
+    assert(raw.includes(item.normalize("NFKC")) && instructions.includes(item),
+      "requestItem 请引用本条用户原文和本项 instructions 都有的对象名或单号。单个任务请省略。");
+    return true;
+  }
+  const compact = requestText(text).replace(/[ \t]/g, "");
+  return pluralNew.test(compact) || /(?:分别|各自|分开|各)(?:独立)?(?:开单|建单|派单|交付|[开建](?:一?个)?新?任务)/.test(compact);
+}
+
+export function dmDispatchReceipt(text: string, split?: boolean, itemKey?: string): NonNullable<Task["dmDispatch"]> {
+  const digest = (s: string) => createHash("sha256").update(s.trim().replace(/\s+/g, " ")).digest("hex");
+  return { body: digest(text), ...(split && { split: true, itemKey: itemKey?.trim() ? digest(itemKey) : undefined }) };
+}
+
+export function dmSourceSeq(task: Task) {
+  return task.chatSourceSeqs?.[0] ?? task.chatSource?.seq;
+}
+
 export function independentIntent(text: string) {
   const raw = requestText(text);
   if (!raw || /[?？]/.test(raw) || discussionOnly(raw) || declinesNewTask(raw)) return;
+  if (pluralNew.test(raw.replace(/[ \t]/g, ""))) return "new";
   const parts = raw.split(/[\n，,。！!；;：:]+/).map(p=>p.replace(/\s+/g,"")).filter(Boolean);
   if (parts.some(p=>standalone.test(p))) return "new";
   if (!parts.some(p=>independent.test(p))) return;
@@ -152,7 +184,7 @@ export async function correctAssignment(employee: Employee, session: Session, me
     // This path can modify a task without going through the model tool guard.
     if (session.botUserId) assert(await activeBotMember(employee.store, employee.employeeId, session.botUserId, session.id), "共享权限已变更");
     const matches = state.tasks.filter(t => inPrivateDialog(t, session) &&
-      (t.chatSourceSeqs?.[0] ?? t.chatSource.seq) === message.independentRequestSeq);
+      dmSourceSeq(t) === message.independentRequestSeq);
     const task = matches.length === 1 ? matches[0] : undefined;
     if (!task?.routing || task.routing.locked || task.parentId || task.retryOf ||
         state.tasks.some(t => [t.parentId, t.retryOf, t.businessParentId].includes(task.id))) return;
@@ -202,6 +234,7 @@ export async function updateBusinessLink(store: Store, tasks: Task[], task: Task
   assert(base && base !== task && base.createdAt < task.createdAt && privateFrame(base) &&
     base.employeeId === task.employeeId && base.execution?.ownerId === session.ownerId &&
     base.chatSource?.session && base.chatSource.session === task.chatSource?.session, "只能关联本对话可访问的前序任务");
+  assert(!task.dmDispatch?.split || dmSourceSeq(base) !== dmSourceSeq(task), "同一消息中分别派发的独立任务不能互挂为前序");
   if (task.businessParentId === base.id) return;
   assert(!task.chainId || task.businessParentId, "已有执行链的任务不能迁移");
   unlink(tasks, task);

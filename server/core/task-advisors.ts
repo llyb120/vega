@@ -5,6 +5,7 @@ import { loadTaskBrief } from "./phase-context";
 import { alignmentContext, boundedSource } from "./requirement-alignment";
 import { reviewAnswer } from "./review-input";
 import { modelHistoryRows } from "./retired-task-history";
+import { renderModelText, usesModelText } from "./model-protocol.js";
 import { buildCoverageSummary } from "./coverage";
 import { AbortableSlotQueue } from "./slot-queue";
 import type { Message, Session, Store } from "./store";
@@ -100,7 +101,7 @@ export class TaskAdvisors {
           assert(task && task.workSession === this.root.id, "任务会话已变化");
           const dialogue = this.root.codingDesignV2 === true;
           const alignment = role === "planner" && this.root.alignmentV1 && await alignmentContext(this.store, this.root, task, {completeSource:dialogue});
-          const requestText = this.redact.text(JSON.stringify({
+          const requestPacket = {
             role, question,
             ...(this.root.codingDesignV2 && {frame:{taskId:task.id,revision:task.revision || 0,session:this.root.id},
               ...(role === "planner" && { scope:FRAME_REFERENCE_RULE })}),
@@ -114,7 +115,8 @@ export class TaskAdvisors {
               stages:brief.phases.slice(-6).map(p=>[p.phaseSession,p.status,p.unmetChecks,p.resultSummary]),
               coverage:brief.coverage && buildCoverageSummary(brief.coverage),
             }),
-          }));
+          };
+          const requestText = usesModelText(this.root) ? renderModelText(this.redact.value(requestPacket)) : this.redact.text(JSON.stringify(requestPacket));
           if (this.root.codingDesignV2 && this.backend.runSession) {
             const taskSummary = clip(this.redact.text(
               summary || (role === "planner" ? `制定实现方案：${task.title || task.text.split("\n")[0] || ""}` : `独立核验实现：${task.title || task.text.split("\n")[0] || ""}`),

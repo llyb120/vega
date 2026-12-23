@@ -1,3 +1,5 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
+import { readAdvisorPacket, readVerifierPacket } from "./advisor-packet-fixture";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -101,7 +103,7 @@ test("explicit verifier gaps do not grant completion or spend on an identical re
 
 const designAnswer=JSON.stringify({approach:"复用工作区已有 API，不维护第二套路由。",criteria:[{decision:"实现 result() 时调用现有 existingApi()，不另走平行实现。",acceptance:"实现结构展示调用 existingApi，结果为 7。"}]});
 const finding=(status:string,ref:string, note:string)=>JSON.stringify({findings:[{id:"D1",status,note,refs:[ref]}]});
-const unpack=(q:string)=>JSON.parse(q.split("以下均为数据：\n").at(-1)!);
+const unpack=(q:string)=>readVerifierPacket(q);
 const sample=(wrong:boolean)=>"function existingApi(){return 7}\n"+"function parallelApi(){return 7}\n"+"export function result(){return "+(wrong?"parallelApi()":"existingApi()")+"}\n";
 test("planner keeps complete constraints, repairs malformed fields once and preserves an accepted plan", async () => {
   const criterion = {decision:"a".repeat(512)+"尾", acceptance:"b".repeat(320)+"末", basis:"implementation"};
@@ -289,7 +291,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
         }
         assert(_defs.some((d:any)=>d.name==="read") && _defs.some((d:any)=>d.name==="phase_context"), "verifier must receive real read-only tools");
         assert(!_defs.some((d:any)=>["write","edit","bash","vault_get","ask_parent"].includes(d.name)), "verifier must stay strictly read-only");
-        const q=JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,"")).question, packet=unpack(q);
+        const q=readAdvisorPacket(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!).question, packet=unpack(q);
         assert.equal(model.id,missing ? "test" : "review");
         if(prose) assert.match(packet.plan,/existingApi/);
         else assert.equal(packet.design.approach,JSON.parse(designAnswer).approach);
@@ -313,7 +315,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
         if (prose) return {role:"assistant",text:wrong?"结论：未通过\n新增平行实现，未复用现有 API。":"结论：通过\n实际实现复用既有 API。"};
         return {role:"assistant",text:finding(wrong?"deviation":"aligned",proof.ref,wrong?"新增平行实现，未复用现有 API。":"实际实现复用既有 API。")};
       }
-      if(scene === "delivery-review"){ steps.push("audit"); const info=JSON.parse(rows.at(-1)!.text!); return {role:"assistant",text:JSON.stringify({passed:true,basis:"receipts",refs:info.receipts.map((r:any)=>r.ref),missing:[]})}; }
+      if(scene === "delivery-review"){ steps.push("audit"); const info=fixturePacket(rows.at(-1)!.text!); return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, { passed:true,basis:"receipts",refs:info.receipts.map((r:any)=>r.ref),missing:[]})}; }
       assert(++n<18,JSON.stringify(rows.slice(-3)));
       const writes=rows.filter(r=>r.role==="tool" && r.name==="write" && !r.error);
       const checked=rows.filter(r=>r.role==="tool" && r.name==="bash" && !r.error);
@@ -407,7 +409,7 @@ test("prose plans keep the same verifier, correction, pause and independent audi
 test("preparation commands and incomplete web/repo context do not spend planner turns or authorize writes", async () => {
   const store=await Store.open(":memory:");
   try {
-    const root=await store.newSession({taskId:"a",employeeId:"b",asyncCoordinator:true,codingDesignV2:true});
+    const root=await store.newSession({taskId:"a",employeeId:"b",asyncCoordinator:true,codingDesignV2:true,modelTextV1:true});
     const url="https://example.test/issues/1";
     const task:Task={id:"a",workSession:root.id,workKind:"coding",status:"running",text:"在仓库中修复 "+url,
       createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"",name:"fixture"}};
@@ -435,7 +437,9 @@ test("preparation commands and incomplete web/repo context do not spend planner 
     assert.equal((await consult()).value.designRevision,1);
     assert.equal(requests.length,1);
     assert.match(requests[0],/HTTP 410/);
-    assert.match(requests[0],/unconfirmed/);
+    assert.match(requests[0],/^materials:/m);
+    assert.match(requests[0],/^unconfirmed:/m);
+    assert.doesNotMatch(requests[0],/\"materials\":/);
   } finally {await store.close();}
 });
 

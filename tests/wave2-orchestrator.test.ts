@@ -1,3 +1,4 @@
+import { fixturePacket } from "./model-text-fixture";
 import { workerOwner, withReviewer } from "./worker-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -23,7 +24,7 @@ import {
   sanitizeUserFacingPhaseAuditText,
 } from "../shared/phase-audit-display";
 
-const parseToolJson = (text: string) => JSON.parse(text.replace(/^\[m\d+\]\s*/, ""));
+const parseToolPacket = (text: string) => fixturePacket(text.replace(/^\[m\d+\]\s*/, ""));
 
 async function employeeFixture() {
   const store = await Store.open(":memory:");
@@ -388,7 +389,7 @@ test("Runtime plan_gate_blocked guards coordinator mutations and UI delegation w
 
   let coordTurn = 0;
   engine.providers.chat = async (model, _sys, messages, defs, _signal, _emit, _id, _a, _b, _c, role) => {
-    if (role === "planner") return {role: "assistant", text: JSON.stringify({approach: "先确认再修改", criteria: [{decision: "等待口径", acceptance: "明确确认后才能修改", basis: "implementation"}]})};
+    if (role === "planner") return {role: "assistant", text: "## 实现方案\n等待口径，明确确认后才能修改。"};
     if (model.selection === "p/light") {
       coordTurn++;
       if (coordTurn === 1) {
@@ -427,7 +428,7 @@ test("Runtime plan_gate_blocked guards coordinator mutations and UI delegation w
         for (const blockedId of ["blk-edit", "blk-write", "blk-git"]) {
           const msg = messages.findLast((m) => m.role === "tool" && m.callId === blockedId)!;
           assert.equal(msg.error, true, `${blockedId} must be blocked under active pending gate`);
-          const parsed = parseToolJson(msg.text!);
+          const parsed = parseToolPacket(msg.text!);
           assert.equal(parsed.code, "plan_gate_blocked");
           assert.equal(parsed.gateStep, 2);
           assert.equal(parsed.gateType, "external_wait");
@@ -441,7 +442,7 @@ test("Runtime plan_gate_blocked guards coordinator mutations and UI delegation w
       }
       if (coordTurn === 4) {
         const planning = messages.findLast(m => m.callId === "blk-ui");
-        assert.equal(parseToolJson(planning!.text!).code, "coding_plan_ready");
+        assert.equal(parseToolPacket(planning!.text!).code, "coding_plan_ready");
         return { role: "assistant", calls: [{id: "retry-ui", name: "delegate", arguments: { scene: "ui_polish", task: "调整页面样式" }}] };
       }
       if (coordTurn === 5) {
@@ -872,13 +873,13 @@ test("Engine Phase A watchdog: phaseBudgets extend uninterruptedly with cache-we
         return { role: "assistant", calls: [{ id: "cd1", name: "code_agent", arguments: { task: "分步写入并验证文件" } }] };
       }
       if (coordTurn === 2) {
-        firstReceipt = parseToolJson(messages.findLast((m) => m.role === "tool" && m.callId === "cd1")!.text!);
+        firstReceipt = parseToolPacket(messages.findLast((m) => m.role === "tool" && m.callId === "cd1")!.text!);
         stageId = firstReceipt.phaseSession;
         // Resume the exact same checkpointed phaseSession to verify WatchdogSnapshot & LoopGuardSnapshot persistence!
         return { role: "assistant", calls: [{ id: "cd2", name: "code_agent", arguments: { task: "继续完成最后校验", resumePhase: stageId } }] };
       }
       if (coordTurn === 3) {
-        secondReceipt = parseToolJson(messages.findLast((m) => m.role === "tool" && m.callId === "cd2")!.text!);
+        secondReceipt = parseToolPacket(messages.findLast((m) => m.role === "tool" && m.callId === "cd2")!.text!);
         return {role: "assistant", text: "manual phase complete"};
       }
       throw Error(`unexpected coord turn ${coordTurn}`);
@@ -1234,7 +1235,7 @@ test("resumePhase after circuitBroken resets per-run break latches and survives 
         return { role: "assistant", calls: [{ id: "cd-brk", name: "code_agent", arguments: { task: "排查并修复 info.js" } }] };
       }
       if (coordTurn === 2) {
-        firstReceipt = parseToolJson(messages.findLast((m) => m.role === "tool" && m.callId === "cd-brk")!.text!);
+        firstReceipt = parseToolPacket(messages.findLast((m) => m.role === "tool" && m.callId === "cd-brk")!.text!);
         stageId = firstReceipt.phaseSession;
         return {
           role: "assistant",
@@ -1242,7 +1243,7 @@ test("resumePhase after circuitBroken resets per-run break latches and survives 
         };
       }
       if (coordTurn === 3) {
-        secondReceipt = parseToolJson(messages.findLast((m) => m.role === "tool" && m.callId === "cd-res")!.text!);
+        secondReceipt = parseToolPacket(messages.findLast((m) => m.role === "tool" && m.callId === "cd-res")!.text!);
         return {role: "assistant", text: "manual phase complete"};
       }
       throw Error(`unexpected coord turn ${coordTurn}`);

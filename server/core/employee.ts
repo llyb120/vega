@@ -25,7 +25,7 @@ import { createHash } from "node:crypto";
 import { taskTabsFinished } from "./task-browser-tabs";
 import { STEP_OUTPUT_RULE } from "./public-tools";
 import { fileRefKey, safeFileName, type FileRef } from "./attachments";
-import { archiveTasks, deletedTasks, updateBusinessLink } from "./task-routing";
+import { archiveTasks, deletedTasks, dmDispatchReceipt, dmSourceSeq, updateBusinessLink } from "./task-routing";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory } from "./retired-task-history";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRef } from "./previews";
 import { choicePrompt, deliveryChoice, deliveryQuestions, questionNotice } from "./delivery-questions";
@@ -312,6 +312,8 @@ export type Task = Obj & TaskChainFields & {
   artifactSourceIds?: string[];
   /** Recorded DM chatSource seqs (persisted across subsequent chatSource updates so task topic keeps all kickoffs). */
   chatSourceSeqs?: number[];
+  /** Immutable, local to one DM message. A retry may change the display title or the card may have been edited. */
+  dmDispatch?: { body: string; itemKey?: string; split?: boolean };
   /** Business grouping never grants a workspace or a checkpoint. */
   routing?: { locked?: boolean; candidates?: string[]; confirmedBy?: number; reason?: string };
   /** Images and files of the messages that started or supplemented the task; each run passes on the new ones. */
@@ -4907,7 +4909,7 @@ export class Employee {
     execOpts?: {
       taskTag?: string;
       routing?: Task["routing"];
-      dmSource?: { session: string; seq: number; correction?: number };
+      dmSource?: { session: string; seq: number; correction?: number; split?: boolean; itemKey?: string };
       artifactSourceIds?: string[];
       deliveryReview?: DeliveryReview;
       reviewAttempts?: import("./review-requests").ReviewAttempt[];
@@ -5942,10 +5944,19 @@ export class Employee {
                 assert(["follow_up", "retry", "fork", "subtask"].includes(relation!), "Invalid relation");
               }
               const dm = execOpts?.dmSource;
-              if (dm && execOpts?.routing) {
-                const existing = s.tasks.find(item => item.routing && !item.group && taskCreator(item, s.ownerId) === execOpts.actorId &&
-                  item.chatSource?.session === dm.session && item.chatSourceSeqs?.[0] === dm.seq);
-                if (existing) return {id:existing.id, exists:true, status:existing.status, next:"本条请求已创建任务，未重复执行。"};
+              // Check and insert under the same employee update. A routed single
+              // request (including corrections) still has exactly one receipt.
+              // Split keys never become business keys shared with earlier turns.
+              const dmDispatch = dm && dmDispatchReceipt(content, dm.split, dm.itemKey);
+              if (dm && dmDispatch) {
+                const prior = s.tasks.filter(item => !item.group && taskCreator(item, s.ownerId) === execOpts.actorId &&
+                  item.chatSource?.session === dm.session && dmSourceSeq(item) === dm.seq);
+                const existing = prior.find(item => dmDispatch.itemKey && item.dmDispatch?.itemKey === dmDispatch.itemKey)
+                  ?? prior.find(item => item.dmDispatch?.body === dmDispatch.body)
+                  ?? (execOpts.routing && prior.find(item => item.routing && !item.dmDispatch?.split));
+                if (existing) return {id:existing.id, exists:true, status:existing.status, next:"本项已创建任务，未重复执行。"};
+                assert(!(execOpts.routing && !dm.split && prior.some(item => item.dmDispatch?.split)),
+                  "这条消息已有独立任务。请按原 requestItem 核对本项，不要重复派单。");
               }
               const targetGroupId = targetGroup?.groupId || "";
               const sameKey = a.key
@@ -6052,6 +6063,7 @@ export class Employee {
                 ...(execOpts?.artifactSourceIds?.length ? { artifactSourceIds: execOpts.artifactSourceIds.slice(0, 6) } : {}),
                 chatSource: dm ? {session:dm.session, seq:dm.seq} : t?.chatSource,
                 ...(dm && {chatSourceSeqs:dm.correction ? [dm.seq, dm.correction] : [dm.seq]}),
+                ...(dmDispatch && {dmDispatch}),
                 ...(routing && {routing}),
                 nextCheckAt: requestedNextAt,
                 ...(callerIsRecurring
@@ -10564,7 +10576,7 @@ export class Employee {
           taskId: planned.id,
           ...(planned.novaVerify && { novaChecks: planned.novaVerify.checks }),
           ...(computer ? { relayComputer: true } : {
-            asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true,
+            asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true, modelTextV1: true,
             ...(cli && { codingCli: cli }),
             ...(!scheduled && !planned.novaVerify && !cli && !prior && initial.experimentalAlignment && { alignmentV1: true }),
           }),

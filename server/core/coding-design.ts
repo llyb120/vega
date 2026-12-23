@@ -1,3 +1,4 @@
+import { renderModelText } from "./model-protocol.js";
 import { createHash } from "node:crypto";
 import type { Message, Session, Store } from "./store";
 import type { Redactor } from "./util";
@@ -456,9 +457,30 @@ export class ReviewFormatError extends Error {
     super(issues.join("；"));
   }
 }
-function parseFindings(raw:string, requested:string[], sources:readonly { ref:string }[], extraProofs:readonly Proof[]): Finding[] {
+function parseFindings(raw:string, requested:string[], sources:readonly { ref:string }[], extraProofs:readonly Proof[], modelText = false): Finding[] {
   let answer;
-  try { answer=json(raw); } catch { throw new ReviewFormatError(["回复不是有效 JSON，不能确认 "+requested.join("、")+" 的结论"]); }
+  if (modelText && !/^\s*(?:\{|\[|\x60\x60\x60json)/i.test(raw)) {
+    // Structured plans from in-flight or compatible models still retain each
+    // criterion independently. A text verdict never grants a missing ID.
+    const findings: {id:string;status:string;note?:string}[] = [];
+    let malformed = false;
+    for (const line of raw.trim().split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const cleaned = line.trim().replace(/^[-*+]\s+/, "").replace(/^\*\*(.*?)\*\*/, "$1");
+      const match = /^([\w-]+)\s*[：:]\s*(通过|未通过|无法验证|aligned|deviation|unverified)(?:[。.!！：:]\s*(.*))?$/i.exec(cleaned);
+      if (!match) {
+        malformed = true;
+        const negative = /^([\w-]+)\s*[：:]\s*(未通过|无法验证|deviation|unverified)/i.exec(cleaned);
+        if (negative) findings.push({id:negative[1],status:["未通过","deviation"].includes(negative[2].toLowerCase()) ? "deviation" : "unverified"});
+        continue;
+      }
+      const verdict = match[2].toLowerCase();
+      findings.push({id:match[1],status:verdict === "通过" ? "aligned" : verdict === "未通过" ? "deviation" : verdict === "无法验证" ? "unverified" : verdict,note:match[3]});
+    }
+    if (malformed) throw new ReviewFormatError(["回复不是有效的逐项判断，不能确认 "+requested.join("、")+" 的结论"], [],
+      requested.flatMap(id => preserveVerdict(id,new Set(findings.filter(f=>f.id===id).map(f=>f.status)))));
+    answer = {findings};
+  } else try { answer=json(raw); } catch { throw new ReviewFormatError(["回复不是有效 JSON，不能确认 "+requested.join("、")+" 的结论"]); }
   if (!Array.isArray(answer?.findings)) throw new ReviewFormatError(["回复缺少验收项目列表，不能确认 "+requested.join("、")+" 的结论"]);
   const norm=(v:unknown)=>typeof v==="string"?v.trim():"";
   const reads = extraProofs.filter(p => p.kind === "implementation").map(p => p.ref);
@@ -491,7 +513,7 @@ function parseFindings(raw:string, requested:string[], sources:readonly { ref:st
 }
 
 export async function reviewDesign(d:Design,e:DesignEvidence,prior:DesignReview|undefined,ask:(q:string,repair?:boolean)=>Promise<VerifierAnswer>,
-  reserveCorrection?:(key:string, repair:ReviewRepair)=>Promise<boolean>, pending?:ReviewRepair) {
+  reserveCorrection?:(key:string, repair:ReviewRepair)=>Promise<boolean>, pending?:ReviewRepair, modelText = false) {
   const design = implementationDesign(d);
   const planKey = hash(["implementation-alignment-v1", design]), key = hash([planKey, e.revision]);
   if (prior?.key === key) return {review:prior, called:false};
@@ -505,16 +527,18 @@ export async function reviewDesign(d:Design,e:DesignEvidence,prior:DesignReview|
   const requested = design.criteria.map(c => c.id);
   const context = implementationContext(e);
   const extra: Proof[] = [];
+  const render = modelText ? renderModelText : JSON.stringify;
   const submit = async (ids: string[], hint = "", correction = false) => {
     const packet = prose
-      ? REVIEW_PLAN + JSON.stringify({plan:design.approach, revision:design.revision, ...context})
-      : VERIFY_REQUEST + JSON.stringify({design, requested:ids, ...context});
+      ? REVIEW_PLAN + render({plan:design.approach, revision:design.revision, ...context})
+      : (modelText ? ALIGNMENT_RULES + "\n仅对 requested 中的每个 ID 各返回一行，格式为「D1：通过：实际依据」「D1：未通过：具体差异」或「D1：无法验证：缺少的实现信息」。不要输出 JSON。以下均为数据：\n" : VERIFY_REQUEST) +
+        render({design, requested:ids, ...context});
     const answer = await ask(hint + packet, correction);
     if (typeof answer !== "string" && answer.extraProofs) extra.push(...answer.extraProofs);
     const text = typeof answer === "string" ? answer : answer.text;
     // A shared adviser thread may still answer a prose request in legacy JSON.
     if (prose && !/^\s*(?:\{|\x60\x60\x60json)/i.test(text)) return [textFinding(text,"D1")];
-    return parseFindings(text, ids, context.sources, extra);
+    return parseFindings(text, ids, context.sources, extra, modelText);
   };
   const complete = async (repair: ReviewRepair, automatic: boolean) => {
     const byId = new Map(repair.accepted.map(f=>[f.id,f]));

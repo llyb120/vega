@@ -1,3 +1,4 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -36,7 +37,7 @@ test("optional public excerpt rejects bogus refs, sensitive formatting or incomp
 
 // Real worker -> task_complete -> DeliveryReview -> SQLite notice -> control -> worker cleanup.
 // Providers scripted; reads, completion guard, version/replay and durable state are real.
-for (const mode of ["accept", "final", "unsupported", "legacy"] as const) test("interim delivery / " + mode, async () => {
+for (const mode of ["accept", "final", "unsupported", "legacy", "pinned"] as const) test("interim delivery / " + mode, async () => {
   const dir = await mkdtemp(join(tmpdir(),"vega-interim-"));
   const store = await Store.open(join(dir,"test.sqlite"));
   const engine = await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
@@ -52,17 +53,19 @@ for (const mode of ["accept", "final", "unsupported", "legacy"] as const) test("
     await emp.control({action:"settings",useNewScheduler:mode !== "legacy"},undefined,true,undefined,actor);
     const chat=await emp.chat("owner"), taskId=(await emp.execute("",{action:"add",kind:"todo",text:goal})).value.id;
     let reviews=0,turns=0,version="";
-    if (mode === "legacy") {
-      const stored = await store.newSession({taskId,employeeId:emp.employeeId,ownerId:"owner",scene:"lightweight",model:"p/t"});
+    let original: string | undefined;
+    if (mode === "legacy" || mode === "pinned") {
+      const stored = await store.newSession({asyncCoordinator:mode === "pinned" || undefined,taskId,employeeId:emp.employeeId,ownerId:"owner",scene:"lightweight",model:"p/t"});
+      original = stored.id;
       await emp.updateTask(taskId, task => { task.workSession = stored.id; });
     }
     engine.providers.chat=async(model,_s,rows,_defs,_signal,_emit,_k,_cache,_defer,_scope,scene)=>{
       if(scene==="delivery-review"){
-        const input=JSON.parse(rows[0].text!); reviews++;
+        const input=fixturePacket(rows[0].text!); reviews++;
         const refs=input.receipts.filter((r:any)=>r.ok).map((r:any)=>r.ref); assert.ok(refs.length);
         const passed=reviews>1;
-        return {role:"assistant",text:JSON.stringify({passed,basis:"receipts",refs,missing:passed?[]:[limit],
-          ...(!passed && {interim:excerpt(mode==="unsupported"?"invalid":refs[0])})})};
+        return {role:"assistant",text:fixtureReview(rows[0].text!, {passed,basis:"receipts",refs,missing:passed?[]:[limit],
+          ...(!passed && {interim:excerpt(mode==="unsupported"?"R999":refs[0])})})};
       }
       ++turns;const read=(p:string)=>({role:"assistant" as const,model:model.selection,calls:[{id:"read"+turns,name:"read",arguments:{path:p}}]});
       const submit=(summary:string)=>({role:"assistant" as const,model:model.selection,calls:[{id:"end"+turns,name:"task_complete",arguments:{summary,evidence:summary}}]});
@@ -71,6 +74,17 @@ for (const mode of ["accept", "final", "unsupported", "legacy"] as const) test("
         // A stale settings request must have no effect on the running worker.
         await emp.control({action:"settings",useNewScheduler:mode === "legacy"},undefined,true,undefined,actor);
         const t=(await emp.findTask(taskId))!,messages=(await chatHistory(store,chat.id,new URLSearchParams("limit=20"))).messages;
+        const refusal=rows.findLast(m=>m.role==="tool" && m.name==="task_complete")!;
+        const rawRefusal=(await store.messages(t.workSession!)).find(m=>m.role==="tool" && m.callId===refusal.callId)!;
+        const projected=refusal.text!.replace(/^\[m\d+\]\s*/,"");
+        assert.ok(rawRefusal.text!.startsWith("{"),"stored rejection remains JSON");
+        const durable=JSON.parse(rawRefusal.text!);
+        assert.equal(durable.code,"delivery_evidence_missing");
+        assert.deepEqual(durable.missing,[limit]);
+        if(mode==="pinned") assert.ok(projected.startsWith("{"),"pre-text coordinator keeps its protocol");
+        else assert.match(projected,/code: delivery_evidence_missing/);
+        assert.equal(fixturePacket(projected).code,durable.code);
+        assert.deepEqual(fixturePacket(projected).missing,durable.missing);
         const previews=messages.filter(m=>m.interimVersion); assert.equal(t.status,"running");
         if(mode==="unsupported"){assert.equal(previews.length,0);assert.equal(t.interimDelivery,undefined);return read(file2);}
         assert.equal(previews.length,1);const shown=previews[0];version=shown.interimVersion!;
@@ -90,7 +104,7 @@ for (const mode of ["accept", "final", "unsupported", "legacy"] as const) test("
         }
         return submit(fake); // same refused proposal and receipts, no extra preview
       }
-      if((mode==="final" || mode==="legacy") && turns===4){assert.equal((await store.messages(chat.id)).filter(m=>m.interimVersion).length,1);return read(file2);}
+      if((mode==="final" || original) && turns===4){assert.equal((await store.messages(chat.id)).filter(m=>m.interimVersion).length,1);return read(file2);}
       assert.ok(turns<7);return submit("已核实：第一份 7 项，第二份 8 项。");
     };
     await emp.update(s=>{emp.task(s,taskId).status="running";});
@@ -114,9 +128,16 @@ for (const mode of ["accept", "final", "unsupported", "legacy"] as const) test("
     }
     if(mode==="legacy"){
       assert.equal(reviews,2);
-      assert.ok(done.legacyWorkSession);
+      assert.equal(done.legacyWorkSession,original);
+      assert.notEqual(done.workSession,original);
+      assert.equal((await store.session(done.workSession!)).modelTextV1,true);
       assert.equal((await store.session(done.workSession!)).asyncCoordinator,true);
       assert.equal(done.acceptedInterim,undefined);
+    }
+    if(mode==="pinned"){
+      assert.equal(done.workSession,original);
+      assert.equal(done.legacyWorkSession,undefined);
+      assert.equal((await store.session(original!)).modelTextV1,undefined);
     }
     if(mode==="accept"){assert.equal(done.summary,fact);assert.deepEqual(done.caveats,[limit]);assert.equal(done.acceptedInterim,version);assert.equal(reviews,1);}
     if(mode==="final"){assert.equal(reviews,2);await assert.rejects(emp.control({action:"accept_interim",id:taskId,text:version},undefined,true,undefined,actor));}
