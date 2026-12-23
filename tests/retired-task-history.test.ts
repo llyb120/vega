@@ -573,7 +573,7 @@ test("task_progress can group after discovery, inspect history and detach when t
   const emp = await engine.employee.for(eid), dm = await emp.chat("owner");
   await emp.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
   const entry = await store.append(dm.id,{role:"user",actorId:"owner",text:"查服务 A"});
-  const base = {id:"earlier",employeeId:eid,text:"检查先前页面",title:"历史",createdAt:1,status:"done",cwd:"prior",
+  const base: import("../server/core/employee").Task = {id:"earlier",employeeId:eid,text:"检查先前页面",title:"历史",createdAt:1,status:"done",cwd:"prior",
     profile:"lightweight",owner:{token:"",name:""},execution:{ownerId:"owner"},chatSource:{session:dm.id,seq:entry.seq!},continuousDelivery:true};
   await emp.update(s=>s.tasks.push(base));
   let called=false;
