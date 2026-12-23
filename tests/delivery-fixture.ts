@@ -67,7 +67,6 @@ export async function runComparison(mode: Mode) {
 
 export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full") {
   const { text, documents, summary, evidence, body = "", caveats } = fixture;
-  const legacy = mode === "legacy";
   const store = await Store.open(":memory:");
   const dir = await mkdtemp(join(tmpdir(), "vega-delivery-case-"));
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
@@ -76,15 +75,13 @@ export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full")
     const path = join(dir, "observations.txt");
     await writeFile(path, documents);
     await store.put("config", {
-      model: "p/test", scenes: { lightweight: ["p/test"], coding: ["p/test"], computer: ["p/test"] },
+      model: "p/test", scenes: { lightweight: ["p/test"], coding: ["p/test"], computer: ["p/test"], audit_backup: ["p/backup"] },
       provider: { p: { api: "openai-completions", baseURL: "https://unused.test",
-        models: { test: { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } } } } },
+        models: { test: { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } }, backup: {} } } },
     });
     const employee = await engine.employee.for((await engine.employee.create({ name: "样例" }, "owner")).id);
-    if (!legacy) {
-      await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
-      await employee.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "owner" });
-    }
+    // Legacy describes the report format. Every submission now requires an active owner and a review.
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
     const chat = await employee.chat("owner");
     const id: string = (await employee.execute("", { action: "add", kind: "todo", text })).value.id;
     const old = "**部分交付**\n\n旧答复，仍缺凭证。[原文](" + sources[0] + ")";
@@ -92,8 +89,10 @@ export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full")
     await store.append(chat.id, { role: "assistant", text: old });
     let turns = 0, workerRules = "", summaryRule = "";
     const reviews: any[] = [];
+    const judges: string[] = [];
     engine.providers.chat = async (model, system, rows, defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-review") {
+        judges.push(model.selection);
         const input = fixturePacket(rows[0].text!);
         reviews.push(input);
         if (mode === "timeout") throw new DOMException("deadline", "TimeoutError");
@@ -122,7 +121,8 @@ export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full")
     assert.match(workerRules, /简单查询一句话/);
     assert.match(summaryRule, /直接回答|先说结果/);
     assert.doesNotMatch(workerRules + summaryRule, /两三个关键事实|分别说清谁占优/);
-    assert.equal(reviews.length, legacy ? 0 : mode === "timeout" ? 2 : 1);
+    assert.deepEqual(judges, mode === "timeout" ? ["p/test", "p/backup"] : ["p/test"]);
+    assert.equal(reviews.length, judges.length);
     for (const review of reviews) {
       assert.equal(review.proposal.summary, summary);
       assert.equal(review.proposal.body, body);
