@@ -1,3 +1,8 @@
+import { botMigration } from "../../core/bot-group-migration";
+import {
+  botAccess, botAlerts, botDialog, BOT_ARCHIVE, BOT_SHARE, changeShare, cleanTag, currentTag, dialogHistory,
+  getShare, sharedTask, tagCommand, taskCreator, taskTag, type BotShare,
+} from "../../core/bot-sharing";
 import { readFlowCalls } from "../../core/flow-calls";
 import { conversationArtifacts } from "../../core/conversation-artifacts";
 import { updateEmployeeAvatar, updateUserAvatar } from "../../core/employee-avatar";
@@ -285,18 +290,22 @@ async function listOwnedEmployees(
 ) {
   const fetchOwned = async () => {
     const allEmployees = await engine.employee.all();
+    const shares = await store.objectsByIds<BotShare>(BOT_SHARE, allEmployees.map(e => e.employeeId));
     return (await Promise.all(allEmployees.map(async (employee) => {
       if (employee.deleting) return undefined;
       try {
         const s = await employee.profile();
-        return s.ownerId === user.id ? { employee, s } : undefined;
+        const share = shares.get(s.id);
+        const access = botAccess(s, share, user);
+        if (!access.visible) return undefined;
+        return { employee, access, share, s: { ...s, chatSession: access.mine ? s.chatSession : access.writable ? access.member?.session : undefined } };
       } catch {
         return undefined;
       }
     }))).filter((item): item is NonNullable<typeof item> => !!item);
   };
   let profiles = await fetchOwned();
-  if (opts?.ensureOwned && user.role !== "viewer" && !profiles.length) {
+  if (opts?.ensureOwned && user.role !== "viewer" && !profiles.some(item => item.access.mine)) {
     await engine.employee.ensureOwned(user.id, user.username).catch((error) => console.warn("[Vega] 自动创建热心市民失败：" + error.message));
     profiles = await fetchOwned();
   }
@@ -309,10 +318,11 @@ async function listOwnedEmployees(
     store.employeeTaskCountsByEmployees(employeeIds),
   ]);
   const canManage = user.role !== "viewer";
-  return await Promise.all(profiles.map(async ({ employee, s }) => {
+  return await Promise.all(profiles.map(async ({ employee, s, access, share }) => {
     const readSeq = s.chatSession ? (readMarkers.get(user.id + "/" + s.chatSession)?.seq || 0) : 0;
     const lastSeq = s.chatSession ? (lastSeqs.get(s.chatSession) || 0) : 0;
-    const unread = s.chatSession && lastSeq > readSeq
+    const unread = access.readOnly ? (await botAlerts(store, s.id, user.id)).filter(a => !a.read).length
+      : s.chatSession && lastSeq > readSeq
       ? await store.unread(user.id, s.chatSession, { lastSeq, readSeq })
       : 0;
     const counts = countsByEmployee.get(employee.employeeId) || { activeTasks: 0, runningTasks: 0, inProgressTasks: 0, attentionTasks: 0, waitingTasks: 0 };
@@ -320,16 +330,18 @@ async function listOwnedEmployees(
       id: s.id,
       name: s.name,
       avatar: s.avatar || "",
-      instruction: s.instruction,
+      instruction: access.mine || access.settings ? s.instruction : undefined,
       ownerId: s.ownerId,
-      mine: true,
+      mine: access.mine, readOnly: access.readOnly, canEditSettings: access.settings,
+      hasHistory: !!share?.sources.length && !access.readOnly,
+      taskTag: s.chatSession ? await currentTag(store, s.chatSession) : "",
       sleeping: Boolean(s.sleeping),
       ...(s.sleepSchedule ? { sleepSchedule: s.sleepSchedule } : {}),
       ...(s.sleepSource ? { sleepSource: s.sleepSource } : {}),
       ...(s.sleepWakeUntil ? { sleepWakeUntil: s.sleepWakeUntil } : {}),
       chatSession: s.chatSession || "",
       lastSeq, readSeq, unread,
-      canManage,
+      canManage: canManage && access.mine,
       ...counts,
     };
   }));
@@ -344,7 +356,7 @@ async function buildBootstrap(
 ) {
   const isAdmin = user.role === "admin";
   const activeKeys = [...engine.active.keys()];
-  const [, cwdResult, rawSessions, activeSessions, avatarObj, cfg, runtime, tokenBudgetStatus] = await Promise.all([
+  const [, cwdResult, rawSessions, activeSessions, avatarObj, cfg, runtime, tokenBudgetStatus, migration] = await Promise.all([
     !opts?.skipEnsureOwned && user.role !== "viewer"
       ? engine.employee.ensureOwned(user.id, user.username).catch((error) => console.warn("[Vega] 自动创建热心市民失败：" + error.message))
       : Promise.resolve(),
@@ -360,6 +372,7 @@ async function buildBootstrap(
     isAdmin ? engine.systemConfig() : engine.userConfigView(user.id),
     engine.clientsView(user.id),
     engine.tokenBudget.getStatus(),
+    botMigration(store),
   ]);
   // Read botCreation AFTER ensureOwned settles so first-login auto-provisioned bots are reflected in used/canCreate.
   const botCreation = opts?.skipBotCreation ? undefined : await getBotCreationSnapshot(store, user);
@@ -374,6 +387,7 @@ async function buildBootstrap(
   return {
     user,
     botCreation,
+    legacyGroups: !!migration?.rolledBackAt,
     tokenBudget: summarizeTokenBudget(tokenBudgetStatus, isAdmin),
     // Admins also see unowned conversations; everyone else only their own (indexed by owner).
     sessions,
@@ -401,6 +415,9 @@ async function inputMessage(
   assert(typeof a.text === "string" || Array.isArray(a.images) || Array.isArray(a.files), "Message required");
   assert((a.text || "").trim() || a.images?.length || a.files?.length, "Empty message");
   assert((a.text || "").length <= 2 << 20, "Message too large");
+  // Equal sequence numbers in two private conversations do not identify the
+  // same message. Never resolve an explicitly foreign reference in this DM.
+  if (a.quoteSeq !== undefined) check(a.quote?.session === undefined || a.quote.session === sessionId, 400, "引用来自其他对话");
   const quote = a.quoteSeq === undefined ? undefined : await store.quote(sessionId, a.quoteSeq);
   const { images, files } = await storeAttachments(store, sessionId, a, ownerId);
   return { role: "user" as const, text: a.text || "", images, files: files.length ? files : undefined, quote };
@@ -834,7 +851,7 @@ export default defineEventHandler(async (event) => {
       setHeader(event, "Cache-Control", "no-store");
       if (isExport) {
         const session = await store.session(path[2]).catch(() => undefined);
-        check(session, 404, "Debug session not found");
+        check(session && await auth.canDebugDialog(user, session), 404, "Debug session not found");
         const narrator = session.groupId && !session.employeeId && !session.taskId
           ? (await engine.groups.get(session.groupId))?.narrator?.session : undefined;
         check(session.employeeId || session.taskId || narrator === session.id, 404, "Debug session not found");
@@ -856,7 +873,7 @@ export default defineEventHandler(async (event) => {
       }
       if (path.length === 3) {
         const session = await store.session(path[2]).catch(() => undefined);
-        check(session, 404, "Debug session not found");
+        check(session && await auth.canDebugDialog(user, session), 404, "Debug session not found");
         const narrator = session.groupId && !session.employeeId && !session.taskId
           ? (await engine.groups.get(session.groupId))?.narrator?.session : undefined;
         check(session.employeeId || session.taskId || narrator === session.id, 404, "Debug session not found");
@@ -890,7 +907,8 @@ export default defineEventHandler(async (event) => {
         ? await store.employeeSessionsPage({ limit: empLimit, offset: empOffset })
         : { sessions: [] as Session[], total: (await store.employeeSessionsPage({ limit: 1, offset: 0 })).total, hasMore: false };
       const tasksById = await store.employeeTasksByIds(empPage.sessions.map((session) => session.taskId || "").filter(Boolean));
-      const mappedEmployeeSessions = empPage.sessions.map((session) => {
+      const allowed = await Promise.all(empPage.sessions.map(s => auth.canDebugDialog(user, s)));
+      const mappedEmployeeSessions = empPage.sessions.filter((_, i) => allowed[i]).map((session) => {
         const linked = session.taskId ? tasksById.get(session.taskId) : undefined;
         const employeeId = session.employeeId || linked?.employee || "";
         const profile = profiles.get(employeeId);
@@ -988,9 +1006,87 @@ export default defineEventHandler(async (event) => {
       const employee = (await engine.employee.all()).find((employee) => employee.employeeId === path[1]);
       // Group members see each other's employee avatars.
       const avatarOnly = path[2] === "avatar" && path.length === 3 && method === "GET" && !!employee && await engine.groups.sharesGroup(user.id, { employee: employee.employeeId });
-      check(employee && (avatarOnly || await employee.accessible(user)), 404, "Employee not found");
+      check(employee, 404, "Employee not found");
       check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
-      const profile = await employee.profile();
+      const base = await employee.profile();
+      const share = await getShare(store, base);
+      const access = botAccess(base, share, user);
+      check(avatarOnly || access.visible, 404, "Employee not found");
+      const profile = { ...base, chatSession: access.mine ? base.chatSession : access.writable ? access.member?.session : undefined };
+      const query = getRequestURL(event).searchParams;
+      if (path[2] === "sharing" && path.length === 3) {
+        check(access.mine && access.writable, 403, "只有原主人可以管理共享");
+        if (method === "POST") {
+          const member = await changeShare(employee, user, a);
+          if (member.access !== "use" && member.session) engine.cancel(member.session);
+          if (member.access !== "revoked" && !base.chatSession) await employee.chat(user.id);
+          for (const targetUser of [user.id, member.userId]) engine.emit({ type: "bot_share_changed", targetUser, data: { employeeId: base.id } });
+          return { ok: true };
+        }
+        check(method === "GET", 405, "GET required");
+        const users = (await auth.users()).filter(u => u.id !== user.id).map(({ id, username, role, disabled }) => {
+          const member = share?.members.find(m => m.userId === id);
+          return { id, username, role, disabled, access: member?.access || "revoked", settings: !!member?.settings };
+        });
+        return { users };
+      }
+      if ((path[2] === "experience" || path[2] === "legacy") && path.length === 3) {
+        const history = path[2] === "legacy";
+        check(method === "GET" && (history ? access.writable || access.mine : access.mine), 403, "无权查看此对话");
+        const uid = history ? user.id : query.get("userId");
+        if (!uid) {
+          const users = new Map((await auth.users()).map(u => [u.id, u.username]));
+          return { users: (share?.members || []).map(m => ({ id: m.userId, username: users.get(m.userId) || m.userId, access: m.access })) };
+        }
+        const member = share?.members.find(m => m.userId === uid);
+        check(history || member, 404, "成员不存在");
+        const search = query.get("q")?.trim().toLowerCase() || "";
+        const from = Number(query.get("from")) || 0, to = Number(query.get("to")) || Infinity;
+        const rows = share ? (await dialogHistory(store, share, uid, history ? undefined : member?.session)).filter(r =>
+          (!search || [r.text, r.stepText, r.step, ...r.files.map(f => f.name), ...(r.tasks || []).map(t => t.title)].join(" ").toLowerCase().includes(search))
+          && (r.at || 0) >= from && (r.at || 0) < to) : [];
+        const offset = Math.max(0, Math.floor(Number(query.get("offset")) || 0));
+        const end = Math.max(0, rows.length - offset);
+        return { messages: rows.slice(Math.max(0, end - 100), end), total: rows.length };
+      }
+      if (path[2] === "alerts" && path.length === 3 && method === "POST" && access.readOnly) {
+        await store.transaction(async () => {
+          const alerts = await botAlerts(store, base.id, user.id);
+          for (const alert of alerts) if (alert.id === a.id && alert.at === a.at) alert.read = true;
+          await store.save("bot-alerts", base.id + ":" + user.id, alerts);
+        });
+        return { ok: true };
+      }
+      if (!access.mine) {
+        const taskRead = method === "GET" && (path.length === 2 ||
+          (path[2] === "tasks" && (path.length === 4 || ["delivery-versions", "artifacts"].includes(path[4]))));
+        const chat = (method === "GET" && path[2] === "chat" && path.length === 3) ||
+          (method === "POST" && ((path.length === 3 && ["messages", "cancel", "tags"].includes(path[2])) || (path[2] === "chat" && path[3] === "read")));
+        const operations = ["answer", "approve", "stop", "resume", "annotate", "redispatch", "rename_chain", "seal", "remove",
+          "accept_interim", "accept_partial", "accept_unverified_draft"];
+        const settings = access.settings && a.action === "settings" &&
+          Object.keys(a).every(k => ["action","instruction","name","sleeping","sleepSchedule","idleMinutes","takeoverSeconds","avatar"].includes(k));
+        const control = method === "POST" && path[2] === "control" && (operations.includes(a.action) || settings);
+        const memory = method === "POST" && path.length === 2 && (["memory_search", "memory_propose", "remember", "memory_resolve", "memory_pin", "memory_forget", "forget"].includes(a.action) || (a.action === "add" && a.kind === "todo"));
+        check(avatarOnly || (method === "GET" && path[2] === "avatar") || taskRead ||
+          (access.writable && (chat || control || memory || path[2] === "schedules")), 403, "没有此共享权限");
+      }
+      if (path[2] === "tags" && path.length === 3 && method === "POST") {
+        check(access.writable && Array.isArray(a.ids) && a.ids.length > 0 && a.ids.length <= 500 &&
+          a.ids.every((id: unknown) => typeof id === "string" && id), 400, "请选择 1 至 500 个任务");
+        const tag = cleanTag(a.tag);
+        await store.transaction(async () => {
+          for (const id of new Set<string>(a.ids)) await employee.updateTask(id, t => { t.tag = tag; }, { schedule: false, notify: false });
+        });
+        engine.emit({ type: "employee_changed", data: { employeeId: base.id } });
+        return { ok: true, tag };
+      }
+      const displayTask = (task: Task, names?: Map<string, string>) => {
+        const creatorId = taskCreator(task, base.ownerId);
+        const view = { ...task, creatorId, creatorName: names?.get(creatorId) || task.group?.requester.name || creatorId, tag: taskTag(task, share) };
+        if (view.group && share?.sources.includes(view.group.groupId)) delete view.group;
+        return access.mine ? view : sharedTask(view, access.writable);
+      };
       // Marking the chat read is reading: read-only accounts may do it.
       if (path[2] === "chat" && path[3] === "read" && path.length === 4 && method === "POST") {
         check(a.through === undefined || (Number.isSafeInteger(a.through) && a.through >= 1), 400, "Invalid through");
@@ -1068,7 +1164,7 @@ export default defineEventHandler(async (event) => {
             stepSummaries,
           });
         }
-        check(await employee.manageable(user), 403, "只有热心市民的管理者可以管理定时会话");
+        check(access.writable, 403, "没有日程管理权限");
         if (path.length === 3 && method === "POST")
           return await employee.createSchedule(a, { token: user.id, name: user.username, actorId: user.id });
         if (path.length === 5 && path[4] === "update" && method === "POST")
@@ -1127,7 +1223,7 @@ export default defineEventHandler(async (event) => {
       }
       if (path[2] === "tasks" && path[4] === "artifacts" && path.length === 5 && method === "GET") {
         setHeader(event, "Cache-Control", "no-store");
-        check(await employee.manageable(user) && profile.useNewScheduler === true, 403, "未开启连续对话");
+        check(access.visible && profile.useNewScheduler === true, 403, "未开启连续对话");
         const index = await conversationArtifacts(store, employee.employeeId, decodeURIComponent(path[3]));
         check(index, 404, "对话不存在");
         return index;
@@ -1139,7 +1235,7 @@ export default defineEventHandler(async (event) => {
         const stepSummaries = getRequestURL(event).searchParams.get("stepSummaries") === "1";
         const task = await employee.taskDetail(taskId, { stepSummaries });
         check(task, 404, "任务不存在");
-        return requirementView(task, alignmentEnabled(profile));
+        return displayTask(requirementView(task, alignmentEnabled(profile)));
       }
       // 任务执行权：同一个任务同一时刻只在一个位置跑，交接是唯一改变它的方式。
       if (path[2] === "tasks" && path[4] === "handoff" && method === "POST") {
@@ -1206,8 +1302,8 @@ export default defineEventHandler(async (event) => {
         const query = getRequestURL(event).searchParams;
         const hasTopicTaskId = query.has("topicTaskId");
         const rawTopicTaskId = hasTopicTaskId ? (query.get("topicTaskId")?.trim() || "") : "";
-        const session = await employee.chat(user.id);
-        const scoped = hasTopicTaskId ? await employee.topicMessages(rawTopicTaskId) : undefined;
+        const session = await botDialog(employee, user);
+        const scoped = hasTopicTaskId ? await employee.topicMessages(rawTopicTaskId, session.id) : undefined;
         const fullExport = !hasTopicTaskId && !query.has("limit") && !query.has("before") && !query.has("after");
         const [history, moodWeather] = await Promise.all([
           chatHistory(store, session.id, query, scoped),
@@ -1227,14 +1323,15 @@ export default defineEventHandler(async (event) => {
         const { taskStatus, taskMeta } = referencedTaskIds.length
           ? await employee.taskInfoMap(referencedTaskIds)
           : { taskStatus: {}, taskMeta: {} };
-        const isAdmin = user.role === "admin";
+        const isAdmin = access.mine && user.role === "admin";
         const rawMessages = fullExport ? history.messages : history.messages.map(slimMessage);
         const messages = isAdmin
           ? rawMessages
           : rawMessages.map((m) => redactMessageForViewer(m, false, { ownerId: profile.ownerId, viewerId: user.id }));
         const outSession = fullExport ? session : slimSession(session);
         return {
-          session: isAdmin ? outSession : redactSessionForViewer(outSession, false, user.id),
+          taskTag: await currentTag(store, session.id),
+          session: !access.mine ? { id: session.id, title: session.title, employeeId: base.id } : isAdmin ? outSession : redactSessionForViewer(outSession, false, user.id),
           ...history,
           messages,
           taskStatus,
@@ -1254,7 +1351,12 @@ export default defineEventHandler(async (event) => {
           if (!topicTask) check(!!newCommand(a.text) || !!independentIntent(typeof a.text === "string" ? a.text : ""), 404, "任务话题不存在");
           topicTaskId = topicTask?.id;
         }
-        const session = await employee.chat(user.id);
+        const session = await botDialog(employee, user);
+        const tag = await tagCommand(store, session, user.id, a);
+        if (tag) {
+          engine.emit({ type: "message_end", session: session.id, data: await store.message(session.id, tag.seq!) });
+          return tag;
+        }
         // /new [text]: run as a new independent task while keeping the conversation context.
         const command = newCommand(a.text);
         let newTask = false;
@@ -1275,7 +1377,7 @@ export default defineEventHandler(async (event) => {
           a = { ...a, text: command.rest };
         } else {
           const last = (await store.messagePage(session.id, { limit: 10 })).messages
-            .filter((m) => !m.delivery && !m.progress && !m.stepOutput && (topicTaskId ? m.topicTaskId === topicTaskId : !m.topicTaskId))
+            .filter((m) => m.tagCommand === undefined && !m.delivery && !m.progress && !m.stepOutput && (topicTaskId ? m.topicTaskId === topicTaskId : !m.topicTaskId))
             .at(-1);
           if (last?.notice && last?.newTask && (!last.actorId || last.actorId === user.id)) newTask = true;
         }
@@ -1316,7 +1418,7 @@ export default defineEventHandler(async (event) => {
         const sleeping = Boolean((await employee.profile()).sleeping);
         if (!sleeping) await engine.tokenBudget.assertCanInvoke();
         const message = {
-          ...await inputMessage(a, store, session.id, user.id), actorId: user.id,
+          ...await inputMessage(a, store, session.id, user.id), actorId: user.id, taskTag: await currentTag(store, session.id),
           ...(newTask ? { newTask: true } : {}),
           ...(topicTaskId ? { topicTaskId } : {}),
           ...(taskRefs ? { taskRefs } : {}),
@@ -1354,7 +1456,7 @@ export default defineEventHandler(async (event) => {
       if (path[2] === "control" && method === "POST") {
         if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment"))
           check(a.action === "settings", 403, "只有具备管理权限的 BOT 归属者可以设置调度器");
-        if (a.action === "settings") check(await employee.manageable(user), 403, "只有热心市民的管理者可以修改设置");
+        if (a.action === "settings") check(access.settings, 403, "只有热心市民的管理者可以修改设置");
         if (a.action === "fire") check(false, 400, "职责配置已移除");
         if (["resume", "redispatch", "annotate"].includes(String(a.action || "")) && !isReportSave(a)) {
           await engine.tokenBudget.assertCanInvoke();
@@ -1397,30 +1499,39 @@ export default defineEventHandler(async (event) => {
         const project = await interimDisplay(store, visible.tasks);
         const scoped = visible.tasks.map(task => requirementView(project(task, employee.employeeId), alignmentEnabled(state), query.get("stepSummaries") === "1"));
         const tasks = (query.get("stepSummaries") === "1" ? scoped.map(query.get("chatSummaries") === "1" ? chatTaskSummary : withoutStepOutputs) : scoped).map(sanitizeTaskForDisplay);
+        const names = new Map((await auth.users()).map(u => [u.id, u.username]));
         return {
-          ...visible,
-          ...(canManage ? { useNewScheduler: useNewScheduler === true } : {}),
+          ...(access.mine ? visible : {
+            id: base.id, name: base.name, avatar: base.avatar, ownerId: base.ownerId, chatSession: profile.chatSession,
+            ...(access.writable && { memories: state.memories }),
+            ...(access.settings && { instruction: base.instruction, idleMinutes: base.idleMinutes, takeoverSeconds: base.takeoverSeconds }),
+          }),
+          mine: access.mine, readOnly: access.readOnly, canEditSettings: access.settings,
+          hasHistory: !!share?.sources.length && !access.readOnly,
+          taskTag: profile.chatSession ? await currentTag(store, profile.chatSession) : "",
+          ...(access.readOnly && { alerts: await botAlerts(store, base.id, user.id) }),
+          ...(access.writable ? { useNewScheduler: useNewScheduler === true } : {}),
           ...(canManage && useNewScheduler === true && { experimentalAlignment: experimentalAlignment === true }),
           sleeping: Boolean(state.sleeping),
           ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
           ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),
           ...(state.sleepWakeUntil ? { sleepWakeUntil: state.sleepWakeUntil } : {}),
-          tasks,
+          tasks: tasks.map(t => displayTask(t as Task, names)),
           totalFinishedTasks,
           hasMoreFinishedTasks,
           canManage,
           canConfigure,
           executionClients: canManage ? engine.localAgents.list(state.ownerId || user.id) : [],
           busy: [...employee.busy.keys()],
-          chatRunning: !!state.chatSession && engine.active.has(state.chatSession),
+          chatRunning: !!profile.chatSession && engine.active.has(profile.chatSession),
         };
       }
       if (path.length === 2 && method === "POST") {
-        if (!await employee.manageable(user)) check(a.action === "list" || a.action === "memory_search" || (a.action === "add" && a.kind === "todo"), 403, "只有热心市民的管理者可以修改记忆和凭据");
+        if (!access.writable) check(a.action === "list" || a.action === "memory_search" || (a.action === "add" && a.kind === "todo"), 403, "只有热心市民的管理者可以修改记忆和凭据");
         // Same owner-only rule as the vault page: managing an employee does not open its vault.
         if (typeof a.action === "string" && a.action.startsWith("vault_")) check(await canConfigureEmployee(employee, user), 403, "只有创建者可以使用适用于这位热心市民的密码本条目");
         if (a.action === "memory_audit") check(await canConfigureEmployee(employee, user), 403, "只有创建者可以触发记忆审计");
-        const result = await employee.execute("", a, undefined, undefined, [], undefined, { origin: "ui", actorId: user.id, actorName: user.username, auditSource: "ui_control" });
+        const result = await employee.execute("", a, undefined, undefined, [], undefined, { origin: "ui", actorId: user.id, actorName: user.username, auditSource: "ui_control", taskTag: profile.chatSession ? await currentTag(store, profile.chatSession) : undefined });
         return result.secret ? JSON.parse(result.secret) : result.value;
       }
       check(false, 404, "Employee route not found");
@@ -1706,6 +1817,7 @@ export default defineEventHandler(async (event) => {
       }
       const key = path[1],
         session = await auth.session(user, key, method !== "GET");
+      check(!session.botUserId, 404, "Session not found");
       if (session.employeeId && method !== "GET") check(false, 400, "Use the employee workspace to manage its conversations");
       if (session.groupId && method !== "GET") check(false, 400, "群聊请在群聊页面操作");
       if (path[2] === "access")
@@ -2293,7 +2405,8 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
     const mine = (await Promise.all(allEmployees.map(async (employee) => {
       try {
         const s = await employee.profile();
-        return s.ownerId === user.id ? { employee, s } : undefined;
+        const access = botAccess(s, await getShare(store, s), user);
+        return access.mine || access.writable ? { employee, s: { ...s, chatSession: access.mine ? s.chatSession : access.member?.session } } : undefined;
       } catch {
         return undefined;
       }
@@ -2317,7 +2430,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
         ? await store.unread(user.id, s.chatSession, { lastSeq, readSeq })
         : 0;
       return {
-        thread: "employee:" + s.id, kind: "employee", id: s.id, name: s.name, avatar: s.avatar || "", mine: true, sleeping: Boolean(s.sleeping),
+        thread: "employee:" + s.id, kind: "employee", id: s.id, name: s.name, avatar: s.avatar || "", mine: s.ownerId === user.id, sleeping: Boolean(s.sleeping),
         ...(s.sleepSchedule ? { sleepSchedule: s.sleepSchedule } : {}),
         ...(s.sleepSource ? { sleepSource: s.sleepSource } : {}),
         ...(s.sleepWakeUntil ? { sleepWakeUntil: s.sleepWakeUntil } : {}),
@@ -2350,8 +2463,8 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
     else query.set("limit", String(Math.min(200, Math.max(1, Number(a.limit) || 100))));
     if (kind === "employee") {
       const employee = (await engine.employee.all()).find((e) => e.employeeId === id);
-      assert(employee && await employee.accessible(user), "Employee not found");
-      const session = await employee.chat(user.id);
+      assert(employee, "Employee not found");
+      const session = await botDialog(employee, user);
       if (receiptFor !== undefined) return receipt(session.id, receiptFor);
       const [page, profile, readSeq] = await Promise.all([
         chatHistory(store, session.id, query),
@@ -2368,7 +2481,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
             if (found && found.employee === employee.employeeId) task.status = found.task.status;
           }
       }
-      const isAdmin = user.role === "admin";
+      const isAdmin = !session.botUserId && user.role === "admin";
       const rawMessages = (page.messages || []).map(slimMessage);
       const messages = isAdmin
         ? rawMessages
@@ -2407,20 +2520,22 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
     assert(a.through === undefined || Number.isSafeInteger(a.through) && a.through >= 0, "Invalid read cursor");
     if (kind === "employee") {
       const employee = (await engine.employee.all()).find((e) => e.employeeId === id);
-      assert(employee && await employee.accessible(user), "Employee not found");
-      const session = await employee.chat(user.id);
+      assert(employee, "Employee not found");
+      const session = await botDialog(employee, user);
       return { seq: await store.markRead(user.id, session.id, a.through) };
     }
     const group = await engine.groups.mine(user, id);
     return { seq: await store.markRead(user.id, group.session, a.through) };
   }
   if (op === "control") {
-    // 面板上的待确认气泡：只允许审批或回复自己名下的热心市民的任务（群聊任务不在这里控制）。
+    // 仅允许在当前用户有操作权限的私聊里处理任务。
     assert(kind === "employee", "Panel control only applies to an employee thread");
     const employee = (await engine.employee.all()).find((e) => e.employeeId === id);
-    assert(employee && await employee.accessible(user), "Employee not found");
+    assert(employee, "Employee not found");
+    const profile = await employee.profile();
+    check(botAccess(profile, await getShare(store, profile), user).writable, 403, "没有操作权限");
     assert(["approve", "answer", "stop"].includes(String(a.action || "")), "Unsupported control action");
-    return await employee.control({ id: a.id, action: a.action, approved: a.approved, text: a.text, assistChoice: a.assistChoice }, { token: "", name: user.username || "用户" });
+    return await employee.control({ id: a.id, action: a.action, approved: a.approved, text: a.text, assistChoice: a.assistChoice }, { token: "", name: user.username || "用户" }, true, undefined, { source: "ui_control", actorId: user.id, actorName: user.username });
   }
   if (op === "send") {
     check(user.role !== "viewer", 403, "只读账号不能发送消息");
@@ -2429,12 +2544,17 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
     assert(clientMessageId === undefined || typeof clientMessageId === "string" && /^[a-zA-Z0-9_-]{16,80}$/.test(clientMessageId), "Invalid message ID");
     if (kind === "employee") {
       const employee = (await engine.employee.all()).find((e) => e.employeeId === id);
-      assert(employee && await employee.accessible(user), "Employee not found");
-      const session = await employee.chat(user.id);
+      assert(employee, "Employee not found");
+      const session = await botDialog(employee, user);
       check(!employee.deleting && !employee.resetting, 409, "正在删除或重置这位热心市民，请稍候");
+      const tag = await tagCommand(store, session, user.id, { text, clientMessageId });
+      if (tag) {
+        engine.emit({ type: "message_end", session: session.id, data: await store.message(session.id, tag.seq!) });
+        return { ok: true, tag: tag.tag };
+      }
       const sleeping = Boolean((await employee.profile()).sleeping);
       await engine.submitChat(session.id, {
-        role: "user", text, actorId: user.id, clientMessageId,
+        role: "user", text, actorId: user.id, clientMessageId, taskTag: await currentTag(store, session.id),
         clientMessageHash: clientMessageId ? createHash("sha256").update(JSON.stringify([text, [], [], null])).digest("hex") : undefined,
       }, clientId);
       return { ok: true, ...(sleeping ? { sleeping: true } : {}) };
@@ -2524,6 +2644,7 @@ async function taskChromeRoute(
 /** 群聊 (groups.ts). Reading is open to every user in the group; changing anything needs a non-viewer account. */
 async function groupRoute(path: string[], method: string, a: Obj, who: Principal, query: URLSearchParams, origin?: string) {
   const { engine, store } = app(), groups = engine.groups, user = who.user;
+  if (path[1]) check(!await store.object(BOT_ARCHIVE, path[1]), 404, "该群聊已归档");
   if (path.length === 1 && method === "GET") return await groups.list(user);
   if (path[1] === "directory" && method === "GET") return await groups.directory();
   // Marking read is reading: read-only accounts may do it.

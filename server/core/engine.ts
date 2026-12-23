@@ -1,4 +1,5 @@
-import { correctAssignment, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
+import { activeBotMember } from "./bot-sharing";
+import { correctAssignment, dmActorId, inPrivateDialog, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
 import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { tracedFlowCall } from "./flow-calls";
 import { availableParallelism } from "node:os";
@@ -1622,6 +1623,9 @@ export class Engine {
     const text = String(message.displayText || message.text || "");
     if (message.role !== "assistant" || message.notice || !message.seq || (!text.trim() && !message.images?.length && !message.files?.length && !message.tasks?.length && !message.stepOutput && !message.preview)) return;
     this.afterTriggerCommit(async () => {
+        // Member DMs are private. Never forward them to the owner's external triggers.
+        const dialog = await this.store.session(sessionId).catch(() => undefined);
+        if (!dialog || dialog.botUserId) return;
         // The chat may have been cleared before this callback ran.
         const stored = await this.store.message(sessionId, message.seq!);
         if (!stored || stored.at !== message.at || stored.text !== message.text || stored.author?.id !== message.author?.id) return;
@@ -1988,6 +1992,10 @@ export class Engine {
   async submitChat(session: string, message: Message, senderClientId?: string) {
     const send = async () => {
       const target = await this.store.session(session);
+      if (target.botUserId) {
+        assert(target.employeeId && message.actorId === target.botUserId &&
+          await activeBotMember(this.store, target.employeeId, target.botUserId, session), "共享权限已变更");
+      }
       if (target.employeeId) {
         const employee = await this.employee.for(target.employeeId).catch(() => undefined);
         if (employee && (await employee.profile()).sleeping) {
@@ -2676,6 +2684,7 @@ export class Engine {
       }
       if (!session.promptCacheKey)
         session.promptCacheKey = clampPromptCacheKey(session.id) || session.id;
+      const dmActor = dmActorId(session);
       const scenePrimaries = new Map<string, string>(initialPrimary ? [[firstScene, initialPrimary]] : []);
       const initialModel = phaseOpts?.advisorModel || await this.catalog.resolve(config, session.model);
       if (!input?.clientMessageId) onStart?.();
@@ -2693,7 +2702,7 @@ export class Engine {
           const prepared = await prepareDmInput(this.store, session!, input);
           return this.store.append(key, { ...await fenceTaskInput(this.store, prepared), role: "user" }, session!.checkpointSeq);
         });
-        if (session.employeeId && !session.taskId && !session.groupId && saved.actorId && saved.actorId === session.ownerId) dmHumanSeq = saved.seq;
+        if (dmActor && saved.actorId === dmActor) dmHumanSeq = saved.seq;
         if (saved.independentRequestSeq) await correctAssignment(await this.employeeFor(session), session, saved);
         emit("user", saved);
         if (
@@ -2716,6 +2725,7 @@ export class Engine {
           true,
           {
             actorId: input.actorId || session.ownerId,
+            taskTag: input.taskTag,
             sessionId: session.id,
           },
         );
@@ -3235,7 +3245,7 @@ export class Engine {
       const refreshDm = async () => {
         if (!dmHumanSeq || mayHaveActed || retriedHistory || control.signal.aborted) return false;
         const latest = (await modelHistoryRows(this.store, key)).rows.findLast(m => m.role === "user" && !m.backgroundReceipt);
-        if (latest?.seq !== dmHumanSeq || latest.actorId !== session?.ownerId) return false;
+        if (latest?.seq !== dmHumanSeq || latest.actorId !== dmActor) return false;
         retriedHistory = true;
         this.providers.reset(key);
         dmTurnTaskIds.clear();
@@ -3257,7 +3267,7 @@ export class Engine {
           tools.actorId = m.actorId;
           const prepared = await prepareDmInput(this.store, session, m);
           const steered = await this.store.append(key, redactMessage({ ...prepared, runtime: "steer" }, redact));
-          if (session.employeeId && !session.taskId && !session.groupId && steered.actorId && steered.actorId === session.ownerId) dmHumanSeq = steered.seq;
+          if (dmActor && steered.actorId === dmActor) dmHumanSeq = steered.seq;
           if (worker && steered.independentRequestSeq) await correctAssignment(worker, session, steered);
           await this.consumeWorkSteer(session, m);
           if (session.alignmentV1) cachedAssigned = undefined;
@@ -3425,9 +3435,9 @@ export class Engine {
             const groupMessage = sourceGroup && latestChat?.group ? await this.store.message(sourceGroup.session, latestChat.group.seq) : undefined;
             const topicTaskId = sourceGroup ? latestChat?.group?.topicTaskId : (!groupId ? latestChat?.topicTaskId : undefined);
             const matchScope = groupId ? employeeState?.tasks.filter((task) => task.group?.groupId === groupId) : employeeState?.tasks;
-            const continuous = !groupId && latestChat?.actorId && latestChat.actorId === employeeProfile?.ownerId &&
+            const continuous = !groupId && latestChat?.actorId && employeeProfile && latestChat.actorId === (session.botUserId || employeeProfile.ownerId) &&
               employeeProfile.useNewScheduler && !latestChat.newTask && !latestChat.quote && !latestChat.taskRefs?.length &&
-              !latestChat.chatClientId && await worker!.activeSchedulerOwner(latestChat.actorId);
+              !latestChat.chatClientId && await worker!.activeSchedulerOwner(employeeProfile.ownerId);
             const topicAnchor = topicTaskId
               ? (matchScope?.find((task) => task.id === topicTaskId) ?? (!groupId && worker ? await worker.findTask(topicTaskId) : undefined))
               : undefined;
@@ -3441,7 +3451,11 @@ export class Engine {
             const focusedChainable = !!focusedTask && canChainFrom(focusedTask);
             const matchText = groupId ? groupMessage?.text || "" : [latestChat?.text, latestChat?.quote?.text].filter(Boolean).join("\n");
             const visibleScope = matchScope?.filter((task) => !(task.scheduleTemplateId && task.silent && ended(task.status)));
+            const provisional = !groupId && latestChat && ambiguousRequest(latestChat);
             matched = visibleScope && latestChat && !latestChat.newTask && !focusedTaskId && !topicTaskId && !explicitRefs.length ? relatedTasks(visibleScope, matchText) : [];
+            // Shared tasks remain accessible explicitly. An ambiguous link alone
+            // must not auto-select a different participant's request.
+            if (provisional) matched = matched.filter(task => inPrivateDialog(task, session!));
             const scopedTasks = visibleScope || [];
             const digestTasks = continuous ? conversationIndex(scopedTasks) : scopedTasks;
             const activeTasks = !session.phaseRole && employee && !session.taskId
@@ -3659,7 +3673,6 @@ export class Engine {
             const continuation = continuous && latestChat && !matched.length
               ? conversationHint(canonicalView, scopedTasks, latestChat) : "";
             const corrected = latestChat?.independentRequestSeq && await originalDmRequest(this.store, session, latestChat);
-            const provisional = !groupId && latestChat && ambiguousRequest(latestChat);
             const newTaskDirective = latestChat?.newTask
               ? "\n[本轮指令：/new 新任务] 用户明确要求独立执行，禁止续做或挂链。派单仅按本次用户原文和明确约束，不带入旧任务的范围、单号、分支、验收条件和去重键。"
                 + (corrected ? "这是对刚刚请求的纠正。直接用 employee_task_create 承接下列原文，宿主会核对已有任务，禁止重复执行或要求重发。原文：" + JSON.stringify(redact.text(corrected.text || "")) : "") + "\n"
@@ -4094,7 +4107,7 @@ export class Engine {
           throw Error("任务上下文已清理，本轮未执行工具，请重新发送");
         }
         // A correction arriving while the model was choosing a parent wins before dispatch.
-        if (dmHumanSeq && state.steer.some(m => m.actorId === session?.ownerId && (m.newTask || independentIntent(m.text || "")))) {
+        if (dmHumanSeq && state.steer.some(m => m.actorId === dmActor && (m.newTask || independentIntent(m.text || "")))) {
           this.providers.resetCheckpoints(key);
           continue;
         }

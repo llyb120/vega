@@ -1,3 +1,4 @@
+import { BOT_SHARE, type BotShare } from "./bot-sharing";
 import { createHash } from "node:crypto";
 import type { Task } from "./employee";
 import { authorizedCheckpointSources, type DeliveryCheckpoint } from "./delivery-checkpoint";
@@ -255,6 +256,7 @@ type ContextPointer = { history?: DeliveryCheckpoint[]; generation?: number; nex
 export async function retireTaskHistory(store: Store, employee: string, tasks: readonly Task[], chatSession?: string, surviving: readonly Task[] = []) {
   const cuts = new Map<string, { whole?: boolean; sharedThrough?: number; ids: Set<string>; sources: Set<number>; retainedSources: Set<number>; groupSources: Set<number>; launches?: NonNullable<SessionCut["launches"]> }>();
   const groupCuts = new Map<string, { session: string; employeeSessions: string[]; narrator?: string }>();
+  const dialogs = (await store.object<BotShare>(BOT_SHARE, employee))?.members.flatMap(m => m.session ? [m.session] : []) || [];
   const deletedIds = new Set(tasks.map(t => t.id));
   const shared = new Set(surviving.flatMap(t => [t.workSession, t.computerSession]).filter(Boolean));
   const notesFromRetired = new Set<string>(), retired = new Set<string>();
@@ -293,14 +295,16 @@ export async function retireTaskHistory(store: Store, employee: string, tasks: r
     if (chatSession) {
       const s = scope(chatSession);
       s.ids.add(t.id);
-      for (const seq of t.chatSourceSeqs || []) addSeq(s.sources, seq);
+      if (!t.chatSource || t.chatSource.session === chatSession) for (const seq of t.chatSourceSeqs || []) addSeq(s.sources, seq);
     }
+    for (const dialog of dialogs) scope(dialog).ids.add(t.id);
     if (t.chatSource?.session) {
       const source = await store.session(t.chatSource.session).catch(() => undefined);
       if (source?.employeeId === employee && !source.taskId) {
         const s = scope(source.id);
         s.ids.add(t.id);
         addSeq(s.sources, t.chatSource.seq);
+        for (const seq of t.chatSourceSeqs || []) addSeq(s.sources, seq);
       }
     }
     if (t.group?.groupId) {
@@ -315,7 +319,8 @@ export async function retireTaskHistory(store: Store, employee: string, tasks: r
   }
   if (!retired.size) return [];
   for (const task of surviving) {
-    if (chatSession) for (const seq of task.chatSourceSeqs || []) addSeq(scope(chatSession).retainedSources, seq);
+    const dialog = task.chatSource?.session || chatSession;
+    if (dialog && cuts.has(dialog)) for (const seq of task.chatSourceSeqs || []) addSeq(scope(dialog).retainedSources, seq);
     if (task.chatSource?.session && cuts.has(task.chatSource.session)) addSeq(scope(task.chatSource.session).retainedSources, task.chatSource.seq);
   }
   for (const [groupId, group] of groupCuts) {

@@ -1,4 +1,5 @@
 import { strict as assert } from "node:assert";
+import { activeBotMember } from "./bot-sharing";
 import { isSuccessfulObservation } from "./agent-phase";
 import { id } from "./util";
 import { modelHistoryMessage } from "./retired-task-history";
@@ -55,6 +56,13 @@ export function ambiguousRequest(m: Readonly<Message>) {
   return !!(taskLinks(m.text || "").size || m.files?.length || m.images?.length || /\b\d{6,}\b/.test(text));
 }
 
+// Execution belongs to the BOT owner. Only the participant in this DM can
+// supply a new request, correct it or replace a pending dispatch.
+export function dmActorId(session: Session) {
+  if (!session.employeeId || session.taskId || session.groupId || session.phaseRole) return;
+  return session.botUserId || session.ownerId;
+}
+
 function ownInput(row: Readonly<Message>, actor: string) {
   return row.role === "user" && row.actorId === actor && !row.group && !row.backgroundReceipt &&
     !row.notice && !row.taskInput && !row.phaseWork && !row.privateResultRef && !row.delivery && !row.tasks?.length &&
@@ -65,15 +73,15 @@ function ownInput(row: Readonly<Message>, actor: string) {
 // a retired task's instructions, its reply, an approval or quoted content.
 export async function originalDmRequest(store: Store, session: Session, message: Readonly<Message>) {
   const seq = message.independentRequestSeq;
-  if (!seq || !message.newTask || !session.ownerId || message.actorId !== session.ownerId ||
-      session.groupId || session.taskId || !session.employeeId || !message.seq || seq >= message.seq) return;
+  const actor = dmActorId(session);
+  if (!actor || !seq || !message.newTask || message.actorId !== actor || !message.seq || seq >= message.seq) return;
   const row = await store.message(session.id, seq);
-  return row && ownInput(row, session.ownerId) && !row.quote && !row.taskRefs?.length ? row : undefined;
+  return row && ownInput(row, actor) && !row.quote && !row.taskRefs?.length ? row : undefined;
 }
 
 export async function prepareDmInput(store: Store, session: Session, message: Message): Promise<Message> {
-  if (!session.employeeId || session.taskId || session.groupId || session.phaseRole ||
-      !session.ownerId || !ownInput(message, session.ownerId)) return message;
+  const actor = dmActorId(session);
+  if (!actor || !ownInput(message, actor)) return message;
   const intent = independentIntent(message.text || "");
   if (!intent && !message.newTask) return message;
   const clean = {...message, newTask:true, topicTaskId:undefined, independentRequestSeq:undefined};
@@ -82,7 +90,7 @@ export async function prepareDmInput(store: Store, session: Session, message: Me
   for (const prior of messages.reverse()) {
     if (prior.newSession || prior.notice && prior.newTask || prior.group) break;
     if (prior.role !== "user" || prior.backgroundReceipt) continue;
-    if (!ownInput(prior, session.ownerId) || prior.quote || prior.taskRefs?.length || !prior.seq || prior.error) break;
+    if (!ownInput(prior, actor) || prior.quote || prior.taskRefs?.length || !prior.seq || prior.error) break;
     if (independentIntent(prior.text || "") === "correction") continue;
     const request = requestText(prior.text || "", true);
     if ((!request && !prior.files?.length && !prior.images?.length) || discussionOnly(request) || declinesNewTask(request) ||
@@ -116,6 +124,11 @@ export function privateFrame(task: Task) {
     !task.fromDuty && !task.dutyId && !task.novaTaken && !task.novaVerify && !task.owner?.token;
 }
 
+export function inPrivateDialog(task: Task, session: Session) {
+  return privateFrame(task) && task.chatSource?.session === session.id &&
+    (!task.creatorId || task.creatorId === dmActorId(session));
+}
+
 function unlink(tasks: Task[], task: Task) {
   if (!task.businessParentId) return;
   assert(!tasks.some(t => [t.parentId, t.retryOf, t.businessParentId].includes(task.id)), "已有后续帧，不能移动历史分支");
@@ -134,9 +147,11 @@ export function keepIndependent(tasks: Task[], task: Task) {
 // Apply the correction even if the chat model replies without a tool call.
 // Only a unique, host-recorded request can change a live task in place.
 export async function correctAssignment(employee: Employee, session: Session, message: Message) {
-  if (!message.newTask || !message.independentRequestSeq || message.actorId !== session.ownerId) return;
-  const running = await employee.update(state => {
-    const matches = state.tasks.filter(t => privateFrame(t) && t.chatSource?.session === session.id &&
+  if (!message.newTask || !message.independentRequestSeq || !message.actorId || message.actorId !== dmActorId(session)) return;
+  const running = await employee.update(async state => {
+    // This path can modify a task without going through the model tool guard.
+    if (session.botUserId) assert(await activeBotMember(employee.store, employee.employeeId, session.botUserId, session.id), "共享权限已变更");
+    const matches = state.tasks.filter(t => inPrivateDialog(t, session) &&
       (t.chatSourceSeqs?.[0] ?? t.chatSource.seq) === message.independentRequestSeq);
     const task = matches.length === 1 ? matches[0] : undefined;
     if (!task?.routing || task.routing.locked || task.parentId || task.retryOf ||

@@ -1,4 +1,5 @@
 <script setup vapor>
+import { tagGroups } from "./task-tags.js";
 import { conversationGroups, hasChatArtifactTarget } from "./conversation.js";
 import { liveRead } from "./live-read.js";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
@@ -68,11 +69,11 @@ const visibleTasks = computed(() =>
     : [...openTasks.value, ...selectedHistory.value],
 );
 const hasGroupTasks = computed(() => fullAllTasks.value.some((t) => Boolean(t.group?.name)));
-const rawGrouped = computed(() => {
-  const hasSchedule = visibleTasks.value.some((t) => isScheduleTemplate(t) || isScheduleRun(t));
-  if (!hasSchedule) return groupTasksByChain(visibleTasks.value, fullAllTasks.value);
-  return buildScheduleAwareGroups(visibleTasks.value, fullAllTasks.value, { keepAttentionChildSingle: true });
-});
+const rawGrouped = computed(() => tagGroups(visibleTasks.value, fullAllTasks.value, (items, source) => {
+  const hasSchedule = items.some((t) => isScheduleTemplate(t) || isScheduleRun(t));
+  if (!hasSchedule) return groupTasksByChain(items, source);
+  return buildScheduleAwareGroups(items, source, { keepAttentionChildSingle: true });
+}));
 const hasChainGroups = computed(() => rawGrouped.value.some((g) => g.kind === "chain"));
 const grouped = computed(() => {
   if (scopeFilter.value === "group") {
@@ -419,7 +420,10 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
       </div>
       <p v-if="!grouped.length" class="panel-empty"><Icon v-if="filter === 'all'" name="check" :size="16" />{{ emptyText }}</p>
       <div v-else class="task-grid">
-        <template v-for="group in grouped" :key="group.kind === 'single' ? group.task.id : group.kind === 'schedule' ? 'sch:' + group.templateId : group.chainId">
+        <template v-for="(group, index) in grouped" :key="JSON.stringify([group.tag, group.kind, group.kind === 'single' ? group.task.id : group.kind === 'schedule' ? group.templateId : group.chainId])">
+          <div v-if="group.tag !== undefined && (!index || group.tag !== grouped[index - 1].tag)" class="tag-heading">
+            <strong>{{ group.tag ? '# ' + group.tag : '未标记' }}</strong><span>{{ group.tagCount }}</span>
+          </div>
           <article v-if="group.kind === 'single' && needsAttention(group.task.status)" class="attention-card" :data-task-id="group.task.id" :aria-busy="busy === group.task.id">
             <span class="task-row-head">
               <span class="task-state warn"><i class="state-dot" aria-hidden="true"></i>{{ taskLabel(group.task.status) }}<template v-if="isScheduleRun(group.task)"> · 定时 #{{ group.task.runSeq || '?' }}</template></span>
@@ -666,4 +670,12 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .panel-scroll.detail :deep(.detail-foot) { position: sticky; bottom: 0; z-index: 1; margin-inline: -16px; padding: 10px 16px max(10px, env(safe-area-inset-bottom, 0px)); background: var(--bg); }
 .panel-scroll.detail :deep(.detail-foot:not(:has(button, .hint))) { display: none; }
 @media (max-width: 960px) { .shortcut-kbd { display: none; } }
+</style>
+
+<style scoped>
+.tag-heading { display: flex; gap: 8px; align-items: baseline; font-size: 12px; margin: 10px 0 6px; padding: 4px 8px; overflow-wrap: anywhere; color: var(--accent); }
+.tag-heading span { color: var(--muted); }
+.tag-heading::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+.tag-filter { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.tag-filter select { flex: 1; min-width: 88px; width: 0; font-size: 12px; }
 </style>

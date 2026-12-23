@@ -1,3 +1,4 @@
+import { activeBotMember, BOT_ARCHIVE } from "./bot-sharing";
 import {
   getCookie,
   getHeader,
@@ -176,6 +177,7 @@ export async function gate(event: H3Event, path: string) {
     return;
   }
   if (/^\/api\/employees(?:\/|$)/.test(path) && (role === "operator" || event.method === "GET")) return;
+  if (/^\/api\/employees\/[^/]+\/alerts$/.test(path) && event.method === "POST") return;
   if (path === "/api/usage" && event.method === "GET") return;
   if (path === "/api/experiences" && event.method === "GET") return;
   if (
@@ -238,7 +240,16 @@ export async function gate(event: H3Event, path: string) {
   throw new AuthError(403, "Administrator permission required");
 }
 export async function eventAllowed(user: User, value: any) {
-  if (value.targetUser) return value.targetUser === user.id;
+  if (value.targetUser) {
+    if (value.targetUser !== user.id) return false;
+    // A client may replay notifications from before a revocation.
+    if (value.type === "task_notice" && value.data?.employeeId) {
+      if (value.data.groupId) return !!(await app().engine.groups.get(value.data.groupId))?.users.includes(user.id);
+      if (await activeBotMember(app().store, value.data.employeeId, user.id)) return true;
+      return (await app().engine.employee.for(value.data.employeeId)).accessible(user);
+    }
+    return true;
+  }
   const { auth } = app();
   if (value.session) {
     try {
@@ -249,6 +260,7 @@ export async function eventAllowed(user: User, value: any) {
   }
   if (TOWN_EVENT_TYPES.has(value.type) && typeof value.data?.groupId === "string") {
     try {
+      if (await app().store.object(BOT_ARCHIVE, value.data.groupId)) return false;
       const group = await app().engine.groups.get(value.data.groupId);
       return !!group && group.users.includes(user.id);
     } catch {
@@ -257,6 +269,7 @@ export async function eventAllowed(user: User, value: any) {
   }
   if (value.data?.employeeId) {
     if (value.data.deleted) return value.data.ownerId === user.id;
+    if (value.type === "employee_changed" && await activeBotMember(app().store, value.data.employeeId, user.id)) return true;
     try { return await (await app().engine.employee.for(value.data.employeeId)).accessible(user); }
     catch { return false; }
   }

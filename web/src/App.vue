@@ -11,6 +11,9 @@ import {
   shallowRef,
   watch,
 } from "vue";
+import BotSharing from "./BotSharing.vue";
+import BotExperience from "./BotExperience.vue";
+import BotSharedSettings from "./BotSharedSettings.vue";
 import ResourcesView from "./ResourcesView.vue";
 import { SseSocket } from "./sse-socket.js";
 import { formatBeijing } from "../../shared/time";
@@ -201,7 +204,7 @@ const botCreateBlockedInfo = computed(() => {
   if (reason === "viewer" || !canExecute.value) {
     return {
       title: "只读账号不能创建热心市民",
-      desc: "加入群聊后，可以查看群成员和热心市民之间的协作。",
+      desc: "其他用户共享给你的热心市民会出现在这里。",
     };
   }
   if (reason === "user_disabled") {
@@ -213,7 +216,7 @@ const botCreateBlockedInfo = computed(() => {
   if (reason === "policy_denied" || reason === "user_denied") {
     return {
       title: "当前账号暂无创建热心市民权限",
-      desc: "管理员暂未开放你的新建热心市民权限；你仍可继续使用已有热心市民或在群聊中协作，如需新增请联系管理员。",
+      desc: "管理员暂未开放你的新建热心市民权限；你仍可继续使用已有热心市民或使用共享给你的热心市民，如需新增请联系管理员。",
     };
   }
   if (reason === "user_quota_full") {
@@ -362,6 +365,7 @@ const employee = ref({
   selectedChatTopicTick = ref(0),
   selectedChatArtifactFocus = ref(null),
   // 群聊: the viewer's groups (sidebar), the open one ("" with view "group" = the create form) and its live revision.
+  legacyGroups = ref(false),
   groups = shallowRef([]),
   selectedGroup = ref(""),
   selectedGroupSummary = computed(() =>
@@ -440,7 +444,7 @@ watch(selectedEmployee, () => {
   selectedChatTopicMeta.value = null;
   selectedChatArtifactFocus.value = null;
 });
-const continuousChat = computed(() => employee.value.canManage && employee.value.useNewScheduler === true);
+const continuousChat = computed(() => (employee.value.canManage || (employee.value.mine === false && !employee.value.readOnly)) && employee.value.useNewScheduler === true);
 const selectedChatTopic = computed(() => {
   const id = selectedChatTaskId.value;
   if (!id) return null;
@@ -689,7 +693,27 @@ const employeeStatus = computed(() =>
     : waitingTasks.value.length ? "等待中"
     : "随时待命",
 );
-const employeeTabs = computed(() => [['chat', '对话'], ['tasks', '任务'], ['schedule', '日程表'], ...(employee.value.canManage ? [['browser', '浏览器']] : []), ['memories', '记忆'], ['capabilities', '技能 / MCP'], ...(employee.value.canManage ? [['settings', '设置']] : [])]);
+const employeeTabs = computed(() => {
+  const bot = employee.value;
+  if (bot.readOnly) return [["tasks", "任务"]];
+  return [["chat", "对话"], ["tasks", "任务"], ["schedule", "日程表"],
+    ...(bot.canManage ? [["browser", "浏览器"]] : []), ["memories", "记忆"],
+    ...(bot.mine ? [["capabilities", "技能 / MCP"], ["experience", "经历"]] : []),
+    ...(bot.canManage ? [["sharing", "共享"]] : []),
+    ...(bot.canEditSettings || bot.canManage ? [["settings", "设置"]] : [])];
+});
+watch([employeeTab, () => employee.value.readOnly, () => employee.value.canEditSettings], () => {
+  if (employee.value.id !== selectedEmployee.value) return;
+  if (employee.value.readOnly) employeeTab.value = "tasks";
+  else if (employee.value.mine === false && !employeeTabs.value.some(([tab]) => tab === employeeTab.value)) employeeTab.value = "chat";
+});
+async function openBotAlert(alert) {
+  const id = selectedEmployee.value;
+  await api("/employees/" + id + "/alerts", "POST", { id: alert.id, at: alert.at });
+  if (id !== selectedEmployee.value) return;
+  await openEmployeeTask(alert.taskId);
+  await refreshEmployee(true);
+}
 const employeeTone = computed(() =>
   employee.value.sleeping ? "idle"
     : attentionTasks.value.length ? "warn"
@@ -723,8 +747,10 @@ function showTasks(filter = "") {
   workRailOpen.value = false;
   employeeTab.value = "tasks";
 }
-// Each user sees only their own employees.
-const employeeGroups = computed(() => [{ key: 'mine', label: '我的热心市民', entries: employees.value.filter((employee) => employee.mine) }].filter((group) => group.entries.length));
+const employeeGroups = computed(() => [
+  { key: "mine", label: "我的热心市民", entries: employees.value.filter(e => e.mine) },
+  { key: "shared", label: "共享给我", entries: employees.value.filter(e => !e.mine) },
+].filter(g => g.entries.length));
 const myEmployees = computed(() => employees.value.filter((employee) => employee.mine));
 const labels = {
   queued: "排队中",
@@ -1074,6 +1100,7 @@ function toast(text) {
 }
 function applyBootstrapData(b) {
   if (!b) return;
+  legacyGroups.value = b.legacyGroups === true;
   sessions.value = (b.sessions || []).filter((session) => !session.taskId);
   running.value = b.running || {};
   onlineClients.value = b.clients || [];
@@ -1138,6 +1165,10 @@ watch([view, selectedGroup], ([nextView, nextGroup]) => {
   }
 });
 function openGroup(id = "", task = null) {
+  if (!legacyGroups.value || (id && !groups.value.some(g => g.id === id)) || (!id && user.value?.role === "viewer")) {
+    view.value = "employee";
+    return;
+  }
   selectedGroup.value = id;
   selectedGroupTask.value = task;
   creatingEmployee.value = false;
@@ -1190,7 +1221,7 @@ async function enter(result) {
 
   if (isAdmin.value) startPresence();
 
-  if (route.view === "group" && route.group && !groups.value.some((g) => g.id === route.group)) route = { view: "employee" };
+  if (route.view === "group" && !legacyGroups.value) route = { view: "employee" };
   if (ADMIN_PAGES.includes(route.view) && !isAdmin.value) route = { view: "employee" };
   if (route.view === "settings" && !isAllowedSettingsSub(route.sub)) route = { view: "settings" };
 
@@ -1202,7 +1233,11 @@ async function enter(result) {
     view.value = "employee";
     if (id) {
       prepareEmployee(id);
-      if (route.session) {
+      if (employee.value.readOnly) {
+        employeeSession.value = "";
+        employeeTaskFocus.value = route.task || "";
+        employeeTab.value = "tasks";
+      } else if (route.session) {
         employeeSession.value = route.session;
         employeeTab.value = "chat";
       } else if (route.task) {
@@ -1355,6 +1390,7 @@ function resetLogin() {
   employeeSession.value = "";
   employees.value = [];
   selectedEmployee.value = "";
+  legacyGroups.value = false;
   groups.value = [];
   selectedGroup.value = "";
   selectedGroupTask.value = null;
@@ -1924,6 +1960,17 @@ function handleEvent(event) {
   }
   const selected = event.session === current.value?.id;
   if (event.type === "started") running.value[event.session] = true;
+  if (event.type === "bot_share_changed") {
+    const id = event.data?.employeeId;
+    if (id) void clearChatCache(user.value?.id, id);
+    if (id === selectedEmployee.value) {
+      employeeChatEpoch.value++;
+      employee.value = { tasks: [], memories: [], runs: [] };
+      employeeSession.value = "";
+    }
+    void loadEmployee(true, true, { fresh: true });
+    return;
+  }
   if (event.type === "employee_changed") {
     // Another page reset this employee: its cached chat and any open task session are gone.
     if (event.data?.reset) {
@@ -2143,6 +2190,10 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       return;
     }
     prepareEmployee(id);
+    if (employee.value.readOnly && !includeOutputs) {
+      employeeTab.value = "tasks";
+      return await loadEmployee(passive, forceReplace, { skipList: true, fresh: true });
+    }
     const params = [];
     if (!includeOutputs) params.push("stepSummaries=1", "chatSummaries=1");
     if (includeAllTasks) params.push("includeAllTasks=1");
@@ -2161,7 +2212,7 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       throw e;
     }
     if (user.value?.id !== owner || selectedEmployee.value !== id || request !== employeeLoadVersion || epoch < employeeLoadEpoch || includeOutputs !== (employeeTab.value === "tasks")) return;
-    if (forceReplace || employeeTab.value !== "settings" || employee.value.id !== id) employee.value = data;
+    if (forceReplace || data.mine === false || employeeTab.value !== "settings" || employee.value.id !== id) employee.value = data;
     else {
       employee.value.tasks = data.tasks;
       employee.value.totalFinishedTasks = data.totalFinishedTasks;
@@ -2243,7 +2294,7 @@ async function chooseEmployee(id, taskId = "") {
   }
   employeeSession.value = "";
   employeeEvent.value = null;
-  employeeTab.value = taskId ? "tasks" : "chat";
+  employeeTab.value = taskId || employee.value.readOnly ? "tasks" : "chat";
   if (changed && typeof resetEmployeeVisitedTabs === "function") resetEmployeeVisitedTabs(employeeTab.value);
   const task = taskId && employee.value.tasks?.find((entry) => entry.id === taskId);
   employeeTaskFilter.value = !task ? "active" : ended(task.status) ? "history" : ["waiting", "approval"].includes(task.status) ? "attention" : ["running", "recovering"].includes(task.status) ? "active" : "waiting";
@@ -3037,6 +3088,7 @@ const unread = useUnread(
         :can-create-bot="canCreateBot"
         :bot-creation="botCreation"
         :groups="employeeGroups"
+        :legacy-groups="legacyGroups"
         :chats="groups"
         :selected-group="selectedGroup"
         :selected-employee="selectedEmployee"
@@ -3208,7 +3260,7 @@ const unread = useUnread(
                     <h3>你想交代哪些工作？</h3>
                     <span v-if="botCreation?.limit != null" class="badge info">已创建 {{ botCreation.used }} / {{ botCreation.limit }}</span>
                   </div>
-                  <p class="hint">私聊、记忆与密码本仅你本人可见；要和其他用户或热心市民协作，可以创建群聊。</p>
+                  <p class="hint">创建后可在「共享」中邀请成员。私聊按人分开，任务和记忆共用。</p>
                 </div>
               </div>
               <div class="form-grid">
@@ -3244,7 +3296,7 @@ const unread = useUnread(
           />
           <p v-if="employeeError" class="banner error" role="alert"><span>{{ employeeError }}</span><button class="icon" aria-label="关闭错误提示" @click="employeeError = ''"><Icon name="close" :size="14" /></button></p>
           <div
-            v-if="visitedEmployeeTabs.has('chat') && selectedEmployee && employee.id === selectedEmployee"
+            v-if="!employee.readOnly && visitedEmployeeTabs.has('chat') && selectedEmployee && employee.id === selectedEmployee"
             v-show="employeeTab === 'chat'"
             class="employee-chat-layout"
             :class="{ 'panel-inline': wide && workPanelVisible }"
@@ -3254,6 +3306,7 @@ const unread = useUnread(
                 <Icon name="hand" :size="16" /><span><strong>{{ attentionTasks.length }} 项需要你处理</strong><span class="truncate">{{ attentionTasks[0].text }}</span></span><Icon name="right" :size="16" />
               </button>
               <EmployeeChat
+                :shared="employee.mine === false" :tag="employee.taskTag" :has-history="employee.hasHistory"
                 :continuous="continuousChat"
                 :key="user.id + ':' + selectedEmployee + ':' + employeeChatEpoch"
                 :api="api"
@@ -3275,7 +3328,7 @@ const unread = useUnread(
                 :tasks="employee.tasks"
                 :task-by-id="employeeTaskById"
                 :selected-task="selectedChatTopic"
-                :remember="employee.canManage ? saveMemory : undefined"
+                :remember="canExecute ? saveMemory : undefined"
                 @task="openChatTaskTopic"
                 @exit-topic="onWorkPanelSelectTask('')"
                 @open-settings="(sub) => sub ? openAssistSettings(sub) : (employeeTab = 'settings')"
@@ -3284,9 +3337,25 @@ const unread = useUnread(
               />
             </div>
             <button v-if="workPanelVisible && !wide" type="button" class="panel-backdrop" aria-label="关闭当前工作" tabindex="-1" @click="workRailOpen = false"></button>
-            <WorkPanel v-if="workPanelVisible" :active="employeeWorkspaceActive && employeeTab === 'chat' && workPanelVisible" :continuous="continuousChat" :key="selectedEmployee" :employee-id="selectedEmployee" :focus="selectedChatTaskId" :artifact-focus="selectedChatArtifactFocus" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :can-manage-schedule="!!employee.canManage && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :can-submit-credential="!!employee.canManage && canExecute" :overlay="!wide" @select="onWorkPanelSelectTask" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @credential-submitted="onCredentialSubmitted" @close="wide ? (workPanelHidden = true, selectedChatArtifactFocus = null) : (workRailOpen = false, selectedChatArtifactFocus = null)" />
+            <WorkPanel v-if="workPanelVisible" :active="employeeWorkspaceActive && employeeTab === 'chat' && workPanelVisible" :continuous="continuousChat" :key="selectedEmployee" :employee-id="selectedEmployee" :focus="selectedChatTaskId" :artifact-focus="selectedChatArtifactFocus" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :can-manage-schedule="!employee.readOnly && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :can-submit-credential="!!employee.canManage && canExecute" :overlay="!wide" @select="onWorkPanelSelectTask" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @credential-submitted="onCredentialSubmitted" @close="wide ? (workPanelHidden = true, selectedChatArtifactFocus = null) : (workRailOpen = false, selectedChatArtifactFocus = null)" />
           </div>
           <div v-if="employeeWorkspaceActive && employeeTab === 'browser' && selectedEmployee" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="employeeWorkspaceActive && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
+          <div v-if="employeeTab === 'sharing' && employee.canManage" class="page-scroll">
+            <BotSharing :key="selectedEmployee" :api="api" :employee="employee" @changed="refreshEmployee(true)" />
+          </div>
+          <div v-if="employeeTab === 'experience' && employee.mine" class="page-scroll">
+            <BotExperience :key="selectedEmployee" :api="api" :employee-id="selectedEmployee" :name="employee.name" />
+          </div>
+          <div v-if="employeeTab === 'settings' && !employee.mine && employee.canEditSettings" class="page-scroll">
+            <BotSharedSettings :key="selectedEmployee" :api="api" :employee="employee" @changed="refreshEmployee(true)" />
+          </div>
+          <details v-if="employee.readOnly && employee.alerts?.length" class="bot-alerts">
+            <summary>任务通知 · {{ employee.alerts.filter(a => !a.read).length }} 条未读</summary>
+            <button v-for="alert in employee.alerts" :key="alert.id" type="button" class="ghost" @click="openBotAlert(alert)">
+              <strong>{{ alert.read ? '' : '● ' }}{{ alert.title }}</strong>
+              <span>{{ alert.text }}</span>
+            </button>
+          </details>
           <div v-if="visitedEmployeeTabs.has('tasks') && selectedEmployee" v-show="employeeTab === 'tasks'" class="employee-tab-pane">
             <EmployeeTasks
               :continuous="continuousChat"
@@ -3304,8 +3373,8 @@ const unread = useUnread(
               :loading-more-history="loadingMoreHistory"
               :filter="employeeTaskFilter"
               :focus="employeeTaskFocus"
-              :readonly="!canExecute"
-              :can-manage-schedule="!!employee.canManage && canExecute"
+              :readonly="!canExecute || !!employee.readOnly"
+              :can-manage-schedule="!employee.readOnly && canExecute"
               :act="employeeTaskAction"
               :clients="employee.executionClients || []"
               :handoff="employee.canManage && canExecute ? handoffTask : undefined"
@@ -3331,7 +3400,7 @@ const unread = useUnread(
               :key="selectedEmployee"
               :api="api"
               :employee-id="selectedEmployee"
-              :can-manage="!!employee.canManage && canExecute"
+              :can-manage="!employee.readOnly && canExecute"
               :sleeping="!!employee.sleeping"
               :revision="employeeScheduleVersion"
               :edit-task-id="employeeScheduleEditTaskId"
@@ -3343,7 +3412,7 @@ const unread = useUnread(
               @notice="toast"
             />
           </div>
-          <div v-if="visitedEmployeeTabs.has('memories') && selectedEmployee" v-show="employeeTab === 'memories'" class="page-scroll"><EmployeeMemories :key="selectedEmployee" :memories="employee.memories || []" :can-manage="employee.canManage" :save="saveMemory" :forget="forgetMemory" :resolve="resolveMemory" :pin="pinMemory" :search="memorySearch" /></div>
+          <div v-if="visitedEmployeeTabs.has('memories') && selectedEmployee" v-show="employeeTab === 'memories'" class="page-scroll"><EmployeeMemories :key="selectedEmployee" :memories="employee.memories || []" :can-manage="!employee.readOnly && canExecute" :save="saveMemory" :forget="forgetMemory" :resolve="resolveMemory" :pin="pinMemory" :search="memorySearch" /></div>
           <div v-if="visitedEmployeeTabs.has('capabilities') && selectedEmployee" v-show="employeeTab === 'capabilities'" class="employee-tab-pane"><EmployeeCapabilities :key="user.id + ':' + selectedEmployee" :api="api" :employee-id="selectedEmployee" @error="employeeError = $event" @notice="toast" /></div>
           <div v-if="visitedEmployeeTabs.has('settings') && employee.canManage && selectedEmployee" v-show="employeeTab === 'settings'" class="employee-tab-pane">
             <EmployeeSettings
@@ -3407,7 +3476,7 @@ const unread = useUnread(
     <GlobalCommandPalette
       :open="paletteOpen"
       :employees="employees"
-      :groups="groups"
+      :groups="legacyGroups ? groups : []"
       :tasks="paletteTasks"
       :search-tasks-remote="searchPaletteTasks"
       :is-admin="isAdmin"
@@ -3508,4 +3577,11 @@ const unread = useUnread(
   .attention-strip { width: calc(100% - 16px); margin-top: 8px; }
   .circuit-breaker-banner { padding: 8px 12px; }
 }
+</style>
+
+<style scoped>
+.bot-alerts { padding: 10px 16px; max-height: 30vh; overflow: auto; border-bottom: 1px solid var(--border); }
+.bot-alerts summary { cursor: pointer; font-size: 13px; }
+.bot-alerts button { display: grid; justify-content: start; text-align: left; width: 100%; min-height: 44px; height: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.bot-alerts button span { color: var(--muted); font-size: 12px; }
 </style>

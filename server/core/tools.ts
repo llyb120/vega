@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
-import { ambiguousRequest, originalDmRequest, keepIndependent, privateFrame, relatedTasks } from "./task-routing";
+import { ambiguousRequest, dmActorId, inPrivateDialog, originalDmRequest, keepIndependent, privateFrame, relatedTasks } from "./task-routing";
 import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
 import {
   explicitShellDirectory,
@@ -106,6 +106,7 @@ import { extForMime } from "./files";
 import { createHttpRangeByteSource } from "./range-download";
 import { isDeepStrictEqual } from "node:util";
 import { codexActivity, codingCommand, codingResult, type CodingCLI } from "./coding-cli";
+import { activeBotMember } from "./bot-sharing";
 import { archiveContent, archivePath, inArchiveScope, parseArchivePath } from "./message-archive";
 import { checkCoverage, cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS } from "./agent-phase";
 import {
@@ -2857,12 +2858,14 @@ export class Tools {
       const request = requestText(source.text || "");
       assert(!discussionOnly(request) && !(a.action === "add" && declinesNewTask(request)), "用户限制了任务操作，请直接回答，遵守用户的执行范围。");
     }
+    if (this.session.botUserId) {
+      assert(source?.actorId === this.session.botUserId && await activeBotMember(this.engine.store, employee.employeeId, this.session.botUserId, this.session.id), "共享权限已变更");
+    }
     let routing: Task["routing"];
     let original: Message | undefined;
-    const ownerDm = !!source?.seq && !this.session.groupId && !this.session.taskId && !source.group &&
-      !!source.actorId && source.actorId === this.session.ownerId;
-    const provisional = ownerDm && ambiguousRequest(source);
-    if (ownerDm && (source.newTask || provisional)) {
+    const directRequest = !!source?.seq && !source.group && !!source.actorId && source.actorId === dmActorId(this.session);
+    const provisional = directRequest && ambiguousRequest(source);
+    if (directRequest && (source.newTask || provisional)) {
       if (source.newTask && tool === "employee_task_manage" && a.action !== "resume")
         assert(false, "本轮要求独立处理，不能改动原任务，请用 employee_task_create 新建任务。");
       if (a.action === "resume" && provisional)
@@ -2872,7 +2875,7 @@ export class Tools {
         original = await originalDmRequest(this.engine.store, this.session, source);
         const input = original || source;
         const state = await employee.state({runs:false});
-        const sameChat = (t: Task) => privateFrame(t) && t.chatSource?.session === this.session.id;
+        const sameChat = (t: Task) => inPrivateDialog(t, this.session);
         if (original) {
           const existing = state.tasks.filter(t => sameChat(t) && (t.chatSourceSeqs?.[0] ?? t.chatSource?.seq) === original!.seq);
           assert(existing.length <= 1, "原消息产生了多项任务，请先确认要独立处理哪一项。");
@@ -2909,7 +2912,7 @@ export class Tools {
     }
     // An independent DM may discover its predecessor only after reading the
     // resource. Do not coalesce ordinary multi-task requests by message ID.
-    const dmLaunch = ownerDm && a.action === "add" && a.kind === "todo" && !a.parentTaskId &&
+    const dmLaunch = directRequest && a.action === "add" && a.kind === "todo" && !a.parentTaskId &&
       !a.nextAt && !a.nextCheckInMinutes && !source.taskRefs?.length && !source.quote && !source.topicTaskId;
     const taskLink = async (id: string, replace = false, existing = false) => {
       if (existing && source?.group && !source.group.byOwner) {
@@ -2927,7 +2930,7 @@ export class Tools {
           const seqs = task.group.sourceSeqs || (legacy?.groupId === source.group.groupId ? [legacy.seq] : []);
           if (!seqs.includes(source.group.seq)) task.group.sourceSeqs = [...seqs, source.group.seq];
         } else if (!source.group) {
-          const prevSeqs = Array.isArray(task.chatSourceSeqs)
+          const prevSeqs = previousSource?.session === this.session.id && Array.isArray(task.chatSourceSeqs)
             ? task.chatSourceSeqs
             : previousSource?.session === this.session.id && typeof previousSource.seq === "number"
               ? [previousSource.seq]
@@ -3086,7 +3089,7 @@ export class Tools {
       const taskRedact = (targetTask.workSession && this.engine.redactors.get(targetTask.workSession)) || this.engine.redactors.get(this.session.id);
       const inspected = await inspectTaskContext(this.engine.store, targetTask, a, {
         redact: taskRedact,
-        restrictPrivateMeta: Boolean(this.session.groupId || guest || taskGuest),
+        restrictPrivateMeta: Boolean(this.session.groupId || this.session.botUserId || guest || taskGuest),
         ...(scheduleRuns ? { scheduleRuns } : {}),
       });
       if (this.session.groupId && !this.session.taskId) {
@@ -3141,7 +3144,7 @@ export class Tools {
         source: "model_chat",
         canStopReview: !!source && !source.newTask && typeof a.text === "string" &&
           (this.session.groupId ? groupControlText === a.text.trim()
-            : source.actorId === this.session.ownerId && source.text?.trim() === a.text.trim()),
+            : source.actorId === (this.session.botUserId || this.session.ownerId) && source.text?.trim() === a.text.trim()),
         actorId: auditActorId,
         ...(auditActorName ? { actorName: auditActorName } : {}),
         sessionId: this.session.id,
@@ -3226,6 +3229,7 @@ export class Tools {
       preview,
       {
         origin: execOrigin,
+        taskTag: original?.taskTag ?? source?.taskTag,
         ...((routing || dmLaunch) && source?.seq && {routing, dmSource:{session:this.session.id, seq:original?.seq || source.seq, ...(original && {correction:source.seq})}}),
         ...(artifactSourceIds.length ? { artifactSourceIds } : {}),
         auditSource: execOrigin,

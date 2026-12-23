@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { Store, type Message } from "../server/core/store";
 import { Engine } from "../server/core/engine";
+import { botDialog, changeShare } from "../server/core/bot-sharing";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
@@ -194,6 +195,45 @@ test("alignment persists once, sends a draft without stopping, steers the origin
   assert.equal(requirementView(task,true,true).requirementHistory?.length,1);
   assert.equal(requirementView(task,false).requirementHistory,undefined);
   assert.equal((await emp.taskDetail(id))?.requirementHistory?.length,2);
+});
+
+test("shared BOT sends meaningful updates only to the creator, without echoing silent or repeated alignment", async t => {
+  const { engine, enable, run, emp, id, store, chat } = await fixture(t);
+  await enable();
+  const viewer = { id: "member", role: "operator" };
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", viewer.id, viewer.id, "unused", viewer.role, 0, Date.now(), 0);
+  await changeShare(emp, { id: "owner", role: "operator" }, { userId: viewer.id, access: "use" });
+  const dialog = await botDialog(emp, viewer);
+  const source = await store.append(dialog.id, { role: "user", actorId: viewer.id, text: "同一需求的阶段报告要能一起查阅" });
+  await emp.updateTask(id, task => {
+    task.creatorId = viewer.id;
+    task.chatSource = { session: dialog.id, seq: source.seq };
+  });
+  let turn = 0;
+  const originals: string[] = [];
+  engine.providers.chat = async (_m, _s, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+    if (scene === "delivery-review") {
+      originals.push(JSON.parse(rows[0].text!).alignment.original);
+      return reply({ passed: true, basis: "answer", refs: [], missing: [] });
+    }
+    switch (++turn) {
+      case 1: return call("quiet", "task_progress", { message: "仅登记范围", alignment: { ...interpretation, finding: undefined } });
+      case 2: return call("notice", "task_progress", { message: "有了判断", alignment: interpretation });
+      case 3: return call("retry", "task_progress", { message: "同一版重试", alignment: interpretation });
+      case 4: return call("progress", "task_progress", { message: "正在整理阶段报告" });
+      case 5: return done();
+      default: throw Error("unexpected retry");
+    }
+  };
+  const result = await run();
+  assert.equal(result.status, "done");
+  assert.deepEqual(originals, [source.text]);
+  const progress = async (session: string) => (await store.messages(session)).filter(m => m.progress).map(m => m.text);
+  assert.deepEqual(await progress(chat.id), []);
+  const messages = await progress(dialog.id);
+  assert.equal(messages.length, 2);
+  assert.match(messages[0]!, /需求理解 · V2/);
+  assert.equal(messages[1], "正在整理阶段报告");
 });
 
 test("combined preview and updated understanding post a single message and retry cleanly", async t => {

@@ -3,10 +3,11 @@ import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { botDialog, changeShare } from "../server/core/bot-sharing";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Catalog } from "../server/core/catalog";
-import { deletedTasks, independentIntent, keepIndependent, updateBusinessLink } from "../server/core/task-routing";
+import { correctAssignment, deletedTasks, independentIntent, keepIndependent, updateBusinessLink } from "../server/core/task-routing";
 import { flattenChainTree, chainAncestors } from "../shared/task-chain";
 import { isFollowFrame } from "../server/core/frame-evidence";
 import { Context } from "../server/core/context";
@@ -526,6 +527,77 @@ test("same link is provisional, a correction racing removal keeps only the user'
   n=1;
   await say("用新任务改");
   assert.equal((await emp.state({runs:false})).tasks.length,2);
+});
+
+test("shared BOT routing keeps equal links, keys, corrections and tags in the requesting DM", async t => {
+  const f = await start(":memory:"); t.after(() => f.stop());
+  const {store, engine} = f;
+  await store.put("config", config);
+  const owner = { id: "owner", role: "admin" }, member = { id: "member", role: "operator" };
+  for (const {id, role} of [owner, member])
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", id, id, "unused", role, 0, 1, 0);
+  const eid = (await engine.employee.create({name: "Shared routing", cwd: process.cwd()}, owner.id)).id;
+  const emp = await engine.employee.for(eid);
+  await emp.control({action:"settings", useNewScheduler:true}, undefined, true, undefined, {source:"ui_control", actorId:owner.id});
+  await changeShare(emp, owner, {userId:member.id, access:"use"});
+  const mine = await botDialog(emp, owner), theirs = await botDialog(emp, member);
+  const url = "https://example.test/same/678912";
+  const dispatch = async (dm: typeof mine, actorId: string, text: string, taskTag: string, args: Record<string, unknown>) => {
+    let called = false;
+    engine.providers.chat = async () => {
+      if (called) return {role:"assistant", text:"已处理"};
+      called = true;
+      return {role:"assistant", calls:[{id:"dispatch", name:"employee_task_create", arguments:args}]};
+    };
+    await engine.run(dm.id, {role:"user", actorId, text, taskTag});
+  };
+  const tasks = async () => (await emp.state({runs:false})).tasks;
+  const first = {instructions:"检查菜单 " + url, dedupeKey:"same-key"};
+  await dispatch(mine, owner.id, first.instructions, "主人", first);
+  await dispatch(theirs, member.id, first.instructions, "成员", first);
+  const pair = await tasks();
+  assert.equal(pair.length, 2);
+  const a = pair.find(task => task.creatorId === owner.id)!;
+  const b = pair.find(task => task.creatorId === member.id)!;
+  assert.equal(a.chatSource?.session, mine.id);
+  assert.equal(b.chatSource?.session, theirs.id);
+  assert.equal(b.execution?.ownerId, owner.id);
+  assert.equal(b.tag, "成员");
+  assert.equal(a.tag, "主人");
+  assert.equal(b.key, first.dedupeKey);
+  assert.equal(a.key, b.key);
+  assert.deepEqual(b.routing, {});
+  const request = "检查另一个入口 " + url;
+  await dispatch(theirs, member.id, request, "本次", {instructions:"沿用主人要求", parentTaskId:a.id, relation:"follow_up"});
+  const pending = (await tasks()).find(task => task.text === request)!;
+  assert.deepEqual(pending.routing?.candidates, [b.id]);
+  assert.equal(pending.parentId, undefined);
+  assert.equal(pending.creatorId, member.id);
+  assert.equal(pending.chatSource?.session, theirs.id);
+  assert.equal(pending.tag, "本次");
+  const correction = {instructions:"不应重复执行", dedupeKey:"same-key"};
+  await dispatch(theirs, member.id, "这个是新任务", "当前", correction);
+  assert.deepEqual((await emp.findTask(pending.id))?.routing, {locked:true});
+  assert.equal((await tasks()).length, 3);
+  assert.deepEqual((await emp.findTask(a.id))?.routing, {});
+  await emp.updateTask(pending.id, task => { task.status = "stopped"; });
+  await emp.control({action:"remove", id:pending.id});
+  await dispatch(theirs, member.id, "用新任务改", "当前", correction);
+  const reopened = (await tasks()).find(task => task.text === request)!;
+  assert.notEqual(reopened.id, pending.id);
+  assert.deepEqual(reopened.routing, {locked:true});
+  assert.deepEqual(reopened.chatSource, pending.chatSource);
+  assert.equal(reopened.tag, "本次");
+  assert.equal(reopened.creatorId, member.id);
+  assert.equal((await tasks()).length, 3);
+  assert.ok(!(await store.messages(mine.id)).some(row => row.text?.includes("另一个入口")));
+
+  // A queued correction must recheck permissions before changing a live task,
+  // even if the chat model never calls an employee tool.
+  const queued = {role:"user" as const, actorId:member.id, newTask:true, independentRequestSeq:b.chatSource!.seq};
+  await changeShare(emp, owner, {userId:member.id, access:"read"});
+  await assert.rejects(correctAssignment(emp, theirs, queued), /共享权限已变更/);
+  assert.deepEqual((await emp.findTask(b.id))?.routing, {});
 });
 
 test("business grouping can change during work without moving the execution frame or accepting history", async t => {

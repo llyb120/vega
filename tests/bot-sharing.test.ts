@@ -1,0 +1,527 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createApp, toNodeListener } from "h3";
+import { ChromeBridge } from "../server/core/chrome-bridge";
+import { HeadlessBrowser } from "../server/core/headless";
+import { Catalog } from "../server/core/catalog";
+import { initialize, createShutdownLifecycle } from "../server/core/application";
+import authMiddleware from "../server/middleware/auth";
+import apiHandler from "../server/routes/api/[...path]";
+import { sleep } from "../server/core/util";
+import { BOT_ARCHIVE, migrateBotGroups, getShare } from "../server/core/bot-sharing";
+import { BOT_RESTORED, botMigration, rollbackBotGroups } from "../server/core/bot-group-migration";
+import { eventAllowed } from "../server/core/http-auth";
+import { tagGroups } from "../web/src/task-tags.js";
+
+test("tag sections partition mixed chains and retain the original untagged layout", () => {
+  const first = { id: "1", chainId: "x", tag: "十一月" };
+  const next = { id: "2", chainId: "x", tag: "十二月" };
+  const plain = { id: "3" };
+  const build = (items: any[], source: any[]) => [{ items, source }];
+  assert.deepEqual(tagGroups([plain], [plain], build), [{ items: [plain], source: [plain] }]);
+  const groups = tagGroups([next, first, plain], [first, next, plain], build);
+  assert.deepEqual(groups.map((g: any) => g.tag), ["十二月", "十一月", ""]);
+  assert.deepEqual(groups[0].source, [next]);
+});
+
+test("shared BOT permissions, migration, private chat, task routing and tags over HTTP", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "vega-room-http-"));
+  const app = createApp().use(authMiddleware).use("/api", apiHandler);
+  const server = createServer(toNodeListener(app));
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  const setupToken = "fictional-fixture-token";
+  const env = {
+    DB_TYPE: "sqlite", VEGA_DB: join(dir, "test.db"), VEGA_TOKEN: setupToken, VEGA_WORKSPACE_ROOT: dir,
+    VEGA_PUBLIC_URL: origin, VEGA_CLOUD_ISOLATION: "0",
+  };
+  const previous = new Map(Object.keys(env).map(k => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  let shutdown: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await shutdown?.();
+    for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    await rm(dir, { recursive: true, force: true });
+  });
+  t.mock.method(Catalog.prototype, "modelMetadata", async () => ({ data: {}, at: Date.now() }));
+  t.mock.method(ChromeBridge.prototype, "start", async () => {});
+  t.mock.method(HeadlessBrowser.prototype, "start", async () => {});
+  const instance = await initialize("", "");
+  const { engine, store } = instance;
+  engine.employee.closed = true;
+  shutdown = createShutdownLifecycle(instance, { disabled: true }).closeAll;
+  await store.put("config", { scenes: { lightweight: ["fixture/model"] }, provider: { fixture: {
+    api: "openai-completions", baseURL: origin, models: { model: { limit: { context: 128000, output: 8192 } } },
+  } } });
+  let headers: Record<string, string> = { Origin: origin, "Content-Type": "application/json" };
+  const post = async (path: string, body: object, expected = 200) => {
+    const result = await fetch(origin + "/api" + path, { method: "POST", headers, body: JSON.stringify(body) });
+    const json = await result.json() as any;
+    assert.equal(result.status, expected, JSON.stringify(json));
+    if (path === "/auth/setup" || path === "/auth/login") headers = { ...headers, Cookie: result.headers.get("set-cookie")!.split(";")[0], "X-CSRF-Token": json.csrfToken };
+    return json;
+  };
+  const { user } = await post("/auth/setup", { setupToken, username: "demo", password: "fixture-password-0123" });
+  const bot = await post("/employees", { name: "山茶", cwd: dir });
+  const password = "fixture-password-0123";
+  const [alice, bob, observer] = await Promise.all(["alice", "bob", "observer"].map(username =>
+    instance.auth.add({ username, role: username === "observer" ? "viewer" : "operator", password })));
+  const owner = headers;
+  const login = async (username: string) => {
+    headers = { Origin: origin, "Content-Type": "application/json" };
+    await post("/auth/login", { username, password });
+    return headers;
+  };
+  const get = async (path: string, expected = 200) => {
+    const response = await fetch(origin + "/api" + path, { headers });
+    const json = await response.json() as any;
+    assert.equal(response.status, expected, path + " " + JSON.stringify(json).slice(0, 300));
+    return json;
+  };
+  const employee = await engine.employee.for(bot.id), base = "/employees/" + bot.id;
+  const myChat = (await get(base + "/chat")).session.id;
+  await store.append(myChat, { role: "user", actorId: user.id, text: "原主人私聊" });
+  const old = await post("/groups", { name: "旧项目", employees: [bot.id], users: [alice.id, bob.id, observer.id] });
+  const other = await post("/groups", { name: "另一个群", employees: [bot.id], users: [alice.id] });
+  const archive = (await engine.groups.get(old.id))!.session;
+  const attachment = "/api/files/groups/" + old.id + "/attachments/abc/notes.txt";
+  const first = await store.append(archive, { role: "user", actorId: alice.id, text: "@山茶 核对公告", files: [{ name: "notes.txt", url: attachment, size: 8, mime: "text/plain" }],
+    author: { kind: "user", id: alice.id, name: "alice" } });
+  await store.append(archive, { role: "user", actorId: bob.id, text: "归属不明确",
+    author: { kind: "user", id: bob.id, name: "bob" } });
+  await store.append(archive, { role: "assistant", text: "已核对", author: { kind: "employee", id: bot.id, name: "山茶" }, replyToSeq: first.seq });
+  const oldId = (await employee.execute("", { action: "add", kind: "todo", text: "旧任务" })).value.id;
+  await employee.updateTask(oldId, task => {
+    delete task.creatorId;
+    task.group = { groupId: old.id, name: old.name, hop: 0, sourceSeqs: [first.seq!], byOwner: false,
+      requester: { kind: "user", id: alice.id, name: "alice" } };
+  });
+  const before = await store.messages(archive), oldRow = await store.employeeTask(oldId);
+  await migrateBotGroups(store);
+  await migrateBotGroups(store);
+  assert.deepEqual(await get("/groups"), []);
+  await get("/groups/" + old.id, 404);
+  const share = (await getShare(store, await employee.profile()))!;
+  assert.deepEqual(share.sources.sort(), [old.id, other.id].sort());
+  assert.equal(share.members.length, 3);
+  assert.equal(share.members.find(m => m.userId === observer.id)?.access, "read");
+  const grant = (userId: string, access: string, settings = false, status = 200) =>
+    post(base + "/sharing", { userId, access, settings }, status);
+  await grant(observer.id, "use", true, 403);
+  const aliceHeaders = await login("alice");
+  const mine = (await get("/employees")).find((e: any) => e.id === bot.id);
+  assert.equal(mine.mine, false);
+  assert.equal(mine.chatSession, "");
+  const al = await get(base + "/chat");
+  assert.deepEqual(al.messages, []);
+  assert.notEqual(al.session.id, myChat);
+  assert.equal(await eventAllowed(alice, { session: myChat }), false);
+  assert.equal(await eventAllowed(user, { session: al.session.id }), false);
+  assert.equal(await eventAllowed(alice, { session: al.session.id }), true);
+  assert.deepEqual((await get(base + "/legacy?userId=" + bob.id)).messages.map((m: any) => m.text), ["@山茶 核对公告", "已核对"]);
+  const fileParts = attachment.split("/").slice(3);
+  assert.ok(await instance.auth.canFile(alice, fileParts));
+  assert.ok(await instance.auth.canFile(user, fileParts));
+  assert.ok(!await instance.auth.canFile(bob, fileParts));
+  assert.ok(!await instance.auth.canFile(observer, fileParts));
+  const firstView = await get(base);
+  assert.equal(firstView.tasks[0].tag, "旧项目");
+  assert.equal(firstView.tasks[0].creatorId, alice.id);
+  assert.equal(firstView.tasks[0].group, undefined);
+  assert.equal(firstView.tasks[0].owner, undefined);
+  assert.equal(firstView.chatSession, al.session.id);
+  await get(base + "/experience", 403);
+  await get(base + "/sharing", 403);
+  await get("/sessions/" + myChat, 404);
+  await get("/sessions/" + al.session.id, 404);
+  await post(base + "/control", { action: "settings", instruction: "禁止" }, 403);
+  await post(base + "/delete", {}, 403);
+  let calls = 0;
+  engine.providers.chat = async () => !calls++ ? { role: "assistant", calls: [
+    { id: "create", name: "employee_task_create", arguments: { instructions: "核对日历" } },
+  ] } : { role: "assistant", text: "收到日历" };
+  const command = { text: "/tag 12迭代", clientMessageId: "client-tag-id-123456" };
+  assert.equal((await post(base + "/messages", command)).tag, "12迭代");
+  await post(base + "/messages", command);
+  assert.equal((await store.messages(al.session.id)).length, 1);
+  await post(base + "/messages", { text: "错误引用", quoteSeq: 1, quote: { session: myChat } }, 400);
+  await post(base + "/messages", { ...command, text: "/tag 另一迭代" }, 409);
+  assert.equal((await post(base + "/messages", { text: "/tag" })).tag, "12迭代");
+  assert.equal(calls, 0);
+  await post(base + "/messages", { text: "请核对日历", actorId: user.id, taskTag: "伪造", creatorId: bob.id, clientMessageId: "client-direct-id-1234" });
+  for (let i = 0; i < 300 && (calls < 2 || engine.active.size); i++) await sleep(10);
+  const task = (await employee.state()).tasks.find(t => t.id !== oldId);
+  assert.ok(task, JSON.stringify((await store.messages(al.session.id)).slice(-4)));
+  assert.equal(task.creatorId, alice.id);
+  assert.equal(task.tag, "12迭代");
+  assert.equal((await post(base + "/messages", { text: "/tag clear" })).tag, "");
+  const bobHeaders = await login("bob");
+  const bo = await get(base + "/chat");
+  assert.equal(bo.taskTag, "");
+  assert.deepEqual(bo.messages, []);
+  assert.deepEqual((await get(base + "/legacy")).messages, []);
+  assert.equal(await eventAllowed(bob, { session: al.session.id }), false);
+  await get(base + "/chat?topicTaskId=" + task.id).then(r => assert.deepEqual(r.messages, []));
+  headers = owner;
+  const read = await store.object("read", alice.id + "/" + al.session.id);
+  const log = await get(base + "/experience?userId=" + alice.id + "&q=日历");
+  assert.ok(log.messages.some((m: any) => m.text === "请核对日历"));
+  assert.equal(JSON.stringify(log).includes(al.session.id), false);
+  assert.deepEqual(await store.object("read", alice.id + "/" + al.session.id), read);
+  await get("/debug/sessions/" + al.session.id, 404);
+  await grant(bob.id, "use", true);
+  headers = bobHeaders;
+  await post(base + "/control", { action: "settings", instruction: "授权设置" });
+  assert.equal((await employee.profile()).instruction, "授权设置");
+  await post(base + "/control", { action: "settings", useNewScheduler: true }, 403);
+  await grant(alice.id, "revoked", false, 403);
+  await post(base + "/tags", { ids: [task.id], tag: "校对" });
+  assert.equal((await employee.findTask(task.id))!.tag, "校对");
+  headers = owner;
+  await employee.toChat(myChat, oldRow!.task.group, {
+    role: "assistant", delivery: true, text: "历史任务需要确认", taskNoticeId: "old-request",
+    tasks: [{ id: oldId, title: "旧任务", status: "approval" }],
+  }, true);
+  for (const session of [al.session.id, bo.session.id, myChat]) assert.equal((await store.lastMessage(session))!.text, "历史任务需要确认");
+  await grant(bob.id, "read", true);
+  assert.equal(await eventAllowed(bob, { session: bo.session.id }), false);
+  const replay = { type: "task_notice", targetUser: bob.id, data: { employeeId: bot.id } };
+  assert.equal(await eventAllowed(bob, replay), true);
+  await assert.rejects(engine.submitChat(bo.session.id, { role: "user", actorId: bob.id, text: "已失效发送" }), /共享权限/);
+  const topics = [{ id: task.id, status: "running", title: task.text }];
+  const emitProgress = () => employee.toChat(myChat, undefined, { role: "assistant", text: "仅创建人", progress: true, taskNoticeId: "progress", tasks: topics }, false);
+  await Promise.all([emitProgress(), emitProgress()]);
+  const count = async (session: string, text: string) => (await store.messages(session)).filter(m => m.text === text).length;
+  assert.equal(await count(al.session.id, "仅创建人"), 1);
+  assert.equal(await count(myChat, "仅创建人"), 0);
+  assert.equal(await count(bo.session.id, "仅创建人"), 0);
+  const ask = () => employee.toChat(myChat, undefined, { role: "assistant", text: "需要协助", delivery: true, taskNoticeId: "assist",
+    tasks: [{ ...topics[0], status: "waiting" }], quote: { seq: 1, text: "私聊内容", role: "user" } }, false);
+  await ask(); await ask();
+  assert.equal(await count(al.session.id, "需要协助"), 1);
+  assert.equal(await count(myChat, "需要协助"), 1);
+  assert.equal((await store.lastMessage(myChat))?.quote, undefined);
+  assert.equal(await count(bo.session.id, "需要协助"), 0);
+  headers = bobHeaders;
+  const ro = await get(base);
+  assert.ok(ro.readOnly && !ro.canEditSettings && !ro.chatSession && !ro.memories);
+  assert.equal(ro.alerts.length, 1);
+  assert.equal(ro.alerts[0].text, "需要协助");
+  await get(base + "/tasks/" + task.id);
+  await get(base + "/chat", 403);
+  await get(base + "/legacy", 403);
+  for (const [suffix, body] of [["/messages", command], ["/chat/read", {}], ["/cancel", {}], ["/control", { action: "stop", id: task.id }],
+    ["/tags", { ids: [task.id], tag: "越权" }], ["/schedules", {}], ["", { action: "add", kind: "todo", text: "越权" }]] as const)
+    await post(base + suffix, body, 403);
+  await post(base + "/alerts", { id: ro.alerts[0].id, at: ro.alerts[0].at });
+  assert.equal((await get(base)).alerts[0].read, true);
+  headers = owner;
+  await grant(bob.id, "revoked");
+  assert.equal(await eventAllowed(bob, replay), false);
+  await migrateBotGroups(store);
+  headers = bobHeaders;
+  await get(base, 404);
+  assert.ok(!(await get("/employees")).some((e: any) => e.id === bot.id));
+  headers = aliceHeaders;
+  employee.runtime.run = async () => {
+    headers = owner;
+    await grant(alice.id, "read");
+    await employee.execute(task.id, { action: "progress", text: "仅只读创建人" });
+    headers = aliceHeaders;
+    assert.equal((await get(base)).alerts[0].text, "仅只读创建人");
+    assert.equal(await count(al.session.id, "仅只读创建人"), 0);
+    assert.equal(await count(myChat, "仅只读创建人"), 0);
+    headers = owner;
+    await grant(alice.id, "use", true);
+    headers = aliceHeaders;
+    await employee.execute(task.id, { action: "progress", text: "开始处理" });
+    assert.equal(await count(al.session.id, "开始处理"), 1);
+    for (let i = 0; i < 2; i++) await employee.execute(task.id, { action: "progress", tellUser: true, text: "进度只给创建人" });
+    await employee.execute(task.id, { action: "complete", summary: "最终答复", text: "已核对日历。" });
+  };
+  await employee.update(s => { employee.task(s, task.id).status = "running"; });
+  employee.busy.set(task.id, { computer: false, session: "" });
+  await employee.run(employee.task(await employee.state(), task.id));
+  assert.equal(await count(al.session.id, "开始处理"), 0);
+  assert.equal(await count(al.session.id, "进度只给创建人"), 1);
+  assert.equal(await count(myChat, "进度只给创建人"), 0);
+  assert.equal(await count(bo.session.id, "进度只给创建人"), 0);
+  for (const id of [myChat, al.session.id]) {
+    const answer = (await store.messages(id)).filter(m => m.delivery && m.text?.includes("最终答复"));
+    assert.equal(answer.length, 1, id);
+  }
+  await login("observer");
+  assert.equal((await get(base)).alerts.filter((a: any) => a.text.includes("最终答复")).length, 1);
+  await get(base + "/chat", 403);
+  assert.deepEqual(await store.messages(archive), before);
+  assert.deepEqual(await store.employeeTask(oldId), oldRow);
+  assert.equal(await store.clientMessage(myChat, alice.id, command.clientMessageId), undefined);
+
+  await t.test("a personal room keeps its sole BOT private, including old messages and in-flight work", async () => {
+    headers = owner;
+    const solo = await post("/employees", { name: "云杉", cwd: dir });
+    const route = "/employees/" + solo.id;
+    const worker = await engine.employee.for(solo.id);
+    const room = await post("/groups", { name: "个人项目", employees: [solo.id] });
+    const session = (await engine.groups.get(room.id))!.session;
+    const author = { kind: "user" as const, id: user.id, name: "demo" };
+    const speaker = { kind: "employee" as const, id: solo.id, name: "云杉" };
+    const url = "/api/files/groups/" + room.id + "/attachments/solo/plan.txt";
+    await store.append(session, { role: "user", author, actorId: user.id, text: "未点名的问题",
+      files: [{ name: "plan.txt", url, size: 8, mime: "text/plain" }] });
+    await store.append(session, { role: "assistant", author: speaker, text: "未引用的回复" });
+    await store.append(session, { role: "user", actorId: user.id, text: "后来补充" });
+    const id = (await worker.execute("", { action: "add", kind: "todo", text: "个人任务" })).value.id;
+    await worker.updateTask(id, task => {
+      delete task.creatorId;
+      task.status = "running";
+      task.group = { groupId: room.id, name: room.name, hop: 0, byOwner: true, requester: author };
+    });
+    const original = await store.messages(session);
+    const taskBefore = await store.employeeTask(id);
+    assert.ok(!(await worker.profile()).chatSession);
+    await migrateBotGroups(store);
+    const ownerDM = (await worker.profile()).chatSession;
+    assert.ok(ownerDM);
+    assert.equal((await store.session(ownerDM)).botMigrationId, (await botMigration(store))!.id);
+    await migrateBotGroups(store);
+    assert.equal((await worker.profile()).chatSession, ownerDM);
+    assert.equal((await employee.profile()).chatSession, myChat);
+    assert.deepEqual(await store.employeeTask(id), taskBefore);
+    assert.deepEqual((await getShare(store, await worker.profile()))?.members, []);
+    assert.deepEqual((await get(route + "/experience")).users, []);
+    assert.equal((await get("/employees")).filter((e: any) => e.id === solo.id && e.mine).length, 1);
+    assert.deepEqual((await get(route + "/legacy")).messages.map((m: any) => m.text),
+      ["未点名的问题", "未引用的回复", "后来补充"]);
+    const oldTask = (await get(route)).tasks.find((t: any) => t.id === id);
+    assert.equal(oldTask.tag, room.name);
+    assert.equal(oldTask.creatorId, user.id);
+    assert.equal(oldTask.group, undefined);
+    const parts = url.split("/").slice(3);
+    assert.ok(await instance.auth.canFile(user, parts));
+    assert.ok(!await instance.auth.canFile(alice, parts));
+    headers = aliceHeaders;
+    await get(route, 404);
+    assert.ok(!(await get("/employees")).some((e: any) => e.id === solo.id));
+    headers = owner;
+    // A chain title saves the entire profile. It must not lose the new DM pointer.
+    worker.busy.set(id, { computer: false, session: "" });
+    await worker.execute(id, { action: "progress", text: "个人进度", chainTitle: "个人项目" });
+    worker.busy.delete(id);
+    const dm = (await get(route + "/chat")).session.id;
+    assert.equal(dm, ownerDM);
+    assert.equal(await count(dm, "个人进度"), 1);
+    const request = { role: "assistant", text: "个人协助", delivery: true, taskNoticeId: "solo-ask",
+      tasks: [{ id, title: "个人任务", status: "waiting" }] };
+    for (let i = 0; i < 2; i++) await worker.toChat(dm, taskBefore!.task.group, request, false);
+    assert.equal(await count(dm, "个人协助"), 1);
+    const done = { ...request, taskNoticeId: "solo-done", text: "个人结论", tasks: [{ id, title: "个人任务", status: "done" }] };
+    for (let i = 0; i < 2; i++) await worker.toChat(dm, taskBefore!.task.group, done, false);
+    assert.equal(await count(dm, "个人结论"), 1);
+    assert.equal(await count(myChat, "个人协助"), 0);
+    assert.equal(await count(al.session.id, "个人协助"), 0);
+    assert.deepEqual(await store.messages(session), original);
+
+    // Multiple BOTs can have the same owner. Only an identified recipient gets a human message.
+    const pair = await post("/groups", { name: "个人协作", employees: [solo.id, bot.id] });
+    const pairSession = (await engine.groups.get(pair.id))!.session;
+    await store.append(pairSession, { role: "user", author, text: "不知道发给谁" });
+    await store.append(pairSession, { role: "user", author, text: "@山茶 单独核对" });
+    await store.append(pairSession, { role: "assistant", author: speaker, text: "云杉的进展" });
+    await store.append(pairSession, { role: "assistant", author: { kind: "employee", id: bot.id, name: "山茶" }, text: "山茶的进展" });
+    // Repair a marker from the initial migration without changing existing grants.
+    await store.save(BOT_ARCHIVE, pair.id, { session: pairSession, name: pair.name, through: await store.lastSeq(pairSession) });
+    const membersBefore = (await getShare(store, await employee.profile()))!.members;
+    await migrateBotGroups(store);
+    assert.deepEqual((await getShare(store, await employee.profile()))!.members, membersBefore);
+    const history = async (path: string) => (await get(path + "/legacy")).messages
+      .filter((m: any) => m.origin === pair.name).map((m: any) => m.text);
+    assert.deepEqual(await history(route), ["云杉的进展"]);
+    assert.deepEqual(await history(base), ["@山茶 单独核对", "山茶的进展"]);
+    assert.deepEqual((await getShare(store, await worker.profile()))?.members, []);
+
+    // A room that only became personal after someone left needs explicit attribution.
+    const changed = await post("/groups", { name: "曾经多人", employees: [solo.id], users: [alice.id] });
+    const priorSession = (await engine.groups.get(changed.id))!.session;
+    await store.append(priorSession, { role: "user", author: { kind: "user", id: alice.id, name: "alice" }, text: "成员的请求" });
+    await store.append(priorSession, { role: "assistant", author: speaker, text: "给成员的答复" });
+    await store.append(priorSession, { role: "user", author, text: "@云杉 我的请求" });
+    await engine.groups.removeUser(user, changed.id, alice.id);
+    await migrateBotGroups(store);
+    const mine = (await get(route + "/legacy")).messages.filter((m: any) => m.origin === changed.name);
+    assert.deepEqual(mine.map((m: any) => m.text), ["@云杉 我的请求"]);
+    assert.equal((await worker.profile()).chatSession, dm);
+    headers = aliceHeaders;
+    assert.deepEqual(await history(base), []);
+    await get(route, 404);
+  });
+
+  await t.test("identical participants across rooms reuse one DM and keep distinct messages, tasks and permissions", async () => {
+    headers = owner;
+    const existing = (await getShare(store, await employee.profile()))!;
+    const rooms: { id: string; session: string; seq?: number; messages: Awaited<ReturnType<typeof store.messages>> }[] = [];
+    for (const name of ["迭代", "迭代", "迭代（2）"]) {
+      const group = await post("/groups", { name, employees: [bot.id], users: [alice.id, bob.id, observer.id] });
+      const session = (await engine.groups.get(group.id))!.session;
+      const author = { kind: "user" as const, id: alice.id, name: "alice" };
+      const first = await store.append(session, { role: "user", author, actorId: alice.id, text: "@山茶 同一条请求" });
+      await store.append(session, { role: "assistant", author: { kind: "employee", id: bot.id, name: "山茶" },
+        text: "分群回复", replyToSeq: first.seq });
+      const id = (await employee.execute("", { action: "add", kind: "todo", key: group.id, text: "相同的任务" })).value.id;
+      await employee.updateTask(id, task => {
+        delete task.creatorId;
+        task.group = { groupId: group.id, name, hop: 0, byOwner: false, requester: author, sourceSeqs: [first.seq!] };
+      });
+      rooms.push({ id, session, seq: first.seq, messages: await store.messages(session) });
+    }
+    assert.equal(new Set(rooms.map(r => r.seq)).size, 1);
+    await migrateBotGroups(store);
+    await migrateBotGroups(store);
+    const merged = (await getShare(store, await employee.profile()))!;
+    const grants = (members: typeof merged.members) => members.map(({ migration, ...grant }) => grant);
+    assert.deepEqual(grants(merged.members), grants(existing.members));
+    const automatic = merged.members.find(m => m.userId === observer.id)!.migration!;
+    assert.equal(new Set(automatic.groups).size, rooms.length + 1);
+    assert.deepEqual(new Set(automatic.groups), new Set([old.id, ...merged.sources.filter(id => !existing.sources.includes(id))]));
+    assert.equal(merged.members.find(m => m.userId === alice.id)?.migration, undefined);
+    assert.equal(merged.members.find(m => m.userId === bob.id)?.migration, undefined);
+    assert.equal(merged.sources.length, existing.sources.length + rooms.length);
+    assert.equal((await get(base + "/experience")).users.filter((u: any) => u.id === alice.id).length, 1);
+    const experience = await get(base + "/experience?userId=" + alice.id + "&q=同一条请求");
+    assert.equal(experience.total, rooms.length);
+    headers = aliceHeaders;
+    assert.equal((await get("/employees")).filter((e: any) => e.id === bot.id).length, 1);
+    assert.equal((await get(base + "/chat")).session.id, al.session.id);
+    const history = await get(base + "/legacy?q=同一条请求");
+    assert.deepEqual(history, experience);
+    const origins = history.messages.map((m: any) => m.origin);
+    assert.deepEqual(new Set(origins), new Set(["迭代", "迭代（2）", "迭代（3）"]));
+    const list = (await get(base)).tasks.filter((t: any) => t.text === "相同的任务");
+    assert.deepEqual(new Set(list.map((t: any) => t.id)), new Set(rooms.map(r => r.id)));
+    assert.deepEqual(new Set(list.map((t: any) => t.tag)), new Set(origins));
+    assert.ok(list.every((t: any) => t.creatorId === alice.id));
+    await post(base + "/tags", { ids: [rooms[0].id], tag: "自行归类" });
+    await migrateBotGroups(store);
+    assert.equal((await get(base + "/tasks/" + rooms[0].id)).tag, "自行归类");
+    assert.deepEqual(await get(base + "/legacy?q=同一条请求"), history);
+    for (const { id, session, messages } of rooms) {
+      const source = (await employee.findTask(id))!.group;
+      for (const [status, label] of [["running", "进度"], ["waiting", "协助"], ["done", "结论"]]) {
+        const text = label + id, progress = status === "running";
+        const msg = { role: "assistant", text, progress, delivery: !progress, taskNoticeId: text,
+          tasks: [{ id, title: "相同的任务", status }] };
+        for (let attempt = 0; attempt < 2; attempt++) await employee.toChat(myChat, source, msg, false);
+        assert.equal(await count(al.session.id, text), 1);
+        assert.equal(await count(myChat, text), progress ? 0 : 1);
+        assert.equal(await count(bo.session.id, text), 0);
+      }
+      assert.deepEqual(await store.messages(session), messages);
+    }
+    headers = bobHeaders;
+    await get(base, 404);
+    await login("observer");
+    const alerts = (await get(base)).alerts;
+    for (const { id } of rooms)
+      assert.deepEqual(alerts.filter((a: any) => a.taskId === id).map((a: any) => a.text), ["结论" + id, "协助" + id]);
+  });
+
+  await t.test("preview and undo one tagged migration, keeping manual decisions and subsequent work", async () => {
+    headers = owner;
+    const batch = (await botMigration(store))!;
+    assert.ok(batch.id && batch.startedAt);
+    assert.equal((await get("/bootstrap")).legacyGroups, false);
+    const marker = await store.object(BOT_ARCHIVE, old.id);
+    assert.equal(marker.migration.id, batch.id);
+    assert.equal(marker.through, before.at(-1)!.seq);
+    assert.deepEqual(marker.migration.taskIds, [oldId]);
+    assert.ok(marker.migration.bots[0].grants.some((g: any) => g.userId === bob.id && g.access === "use"));
+    assert.equal((await store.object("bot-group-media", old.id)).migrationId, batch.id);
+    assert.equal((await store.object("bot-dialog-source", [old.id, bot.id, alice.id].join(":"))).migrationId, batch.id);
+    assert.equal((await store.session(myChat)).botMigrationId, undefined);
+
+    const temporary = await instance.auth.add({ username: "temp", role: "operator", password });
+    const rooms = [];
+    for (const name of ["共享A", "共享B"]) {
+      rooms.push(await post("/groups", { name, employees: [bot.id], users: [temporary.id] }));
+    }
+    await migrateBotGroups(store);
+    const tempHeaders = await login("temp");
+    const newDM = (await get(base + "/chat")).session.id;
+    await post(base + "/messages", { text: "/tag 新工作" });
+    const later = await store.messages(newDM);
+    assert.ok(later.length);
+    headers = owner;
+    const current = (await getShare(store, await employee.profile()))!;
+    const auto = current.members.find(m => m.userId === temporary.id)!;
+    assert.equal(auto.migration?.id, batch.id);
+    assert.deepEqual(new Set(auto.migration?.groups), new Set(rooms.map(r => r.id)));
+    await grant(observer.id, "read"); // Explicitly reaffirming the same level must also win.
+    const after = (await getShare(store, await employee.profile()))!;
+    const snapshot = await store.employeeTask(task.id);
+    const preview = await rollbackBotGroups(store);
+    assert.equal(preview.status, "preview");
+    assert.equal(preview.batchId, batch.id);
+    assert.equal(preview.automaticGrants, 1);
+    assert.equal(preview.unmarkedGroups, 1);
+    assert.equal(preview.conflicts, 0);
+    assert.ok(preview.originalTasks >= 1 && preview.ownerDialogs >= 1 && preview.historyIndexes >= 1);
+    await assert.rejects(rollbackBotGroups(store, "wrong-batch"), /exact batch/);
+    assert.deepEqual(await getShare(store, await employee.profile()), after);
+    assert.deepEqual(await get("/groups"), []);
+
+    // A partial backup or changed source must not lead to a partial undo.
+    await assert.rejects(store.transaction(async () => {
+      await store.remove(BOT_ARCHIVE, old.id);
+      assert.ok((await rollbackBotGroups(store)).conflicts > 0);
+      await assert.rejects(rollbackBotGroups(store, batch.id), /No changes applied/);
+      throw new Error("end conflict test");
+    }), /end conflict test/);
+
+    // Simulate a failed write after the entire operation. The outer transaction
+    // must leave the boot guard, ownership and archive fully intact.
+    await assert.rejects(store.transaction(async () => {
+      await rollbackBotGroups(store, batch.id);
+      throw new Error("rollback interrupted");
+    }), /rollback interrupted/);
+    assert.deepEqual(await getShare(store, await employee.profile()), after);
+    assert.deepEqual(await store.object(BOT_ARCHIVE, old.id), marker);
+    assert.ok(!(await botMigration(store))!.rolledBackAt);
+
+    assert.equal((await rollbackBotGroups(store, batch.id)).status, "rolled-back");
+    await migrateBotGroups(store);
+    assert.equal((await rollbackBotGroups(store, batch.id)).status, "already-rolled-back");
+    assert.equal((await get("/bootstrap")).legacyGroups, true);
+    assert.ok((await get("/groups")).some((g: any) => g.id === old.id));
+    assert.equal((await get("/groups/" + old.id)).id, old.id);
+    assert.deepEqual((await store.object(BOT_RESTORED, old.id)).migration, marker.migration);
+    assert.equal(await store.object(BOT_ARCHIVE, old.id), undefined);
+    assert.deepEqual(await store.messages(archive), before);
+    assert.deepEqual(await store.employeeTask(oldId), oldRow);
+    assert.deepEqual(await store.employeeTask(task.id), snapshot);
+    assert.deepEqual(await store.messages(newDM), later);
+    const retained = (await getShare(store, await employee.profile()))!;
+    assert.ok(!retained.sources.includes(old.id));
+    assert.ok(!retained.sourceLabels?.[old.id]);
+    assert.equal(retained.members.find(m => m.userId === temporary.id)?.access, "revoked");
+    for (const uid of [alice.id, bob.id, observer.id])
+      assert.deepEqual(retained.members.find(m => m.userId === uid), after.members.find(m => m.userId === uid));
+    headers = aliceHeaders;
+    assert.equal((await get(base + "/chat")).session.id, al.session.id);
+    assert.equal((await get(base + "/legacy?q=核对公告")).total, 0);
+    headers = tempHeaders;
+    await get(base, 404);
+    assert.equal(await eventAllowed(temporary, { session: newDM }), false);
+    headers = owner;
+    await grant(temporary.id, "use");
+    headers = tempHeaders;
+    const restored = await get(base + "/chat");
+    assert.equal(restored.session.id, newDM);
+    assert.equal(restored.taskTag, "新工作");
+  });
+});
