@@ -1488,7 +1488,7 @@ function getEmployeeScroll(key) {
     @drop="!readonly && drop($event)"
   >
     <div class="bot-context" v-if="shared || activeTag">
-      <span v-if="shared">仅你和原主人可查看此私聊 · 任务和记忆共享</span>
+      <span v-if="shared">仅你和原主人可查看此私聊 · 任务共享</span>
       <strong v-if="activeTag" title="发送 /tag clear 清除"># {{ activeTag }}</strong>
     </div>
     <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button type="button" class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>

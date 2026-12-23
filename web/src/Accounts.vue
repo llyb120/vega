@@ -11,7 +11,7 @@ import {
   normalizeBotPolicy,
 } from "../../shared/bot-policy";
 const props = defineProps({ api: Function, user: Object });
-const emit = defineEmits(["error", "notice", "signed-out", "changed"]);
+const emit = defineEmits(["error", "notice", "signed-out", "changed", "avatar"]);
 const users = ref([]),
   busy = ref(false),
   create = ref({ username: "", password: "", role: "viewer" }),
@@ -81,7 +81,11 @@ function capModeOf(u) {
 const avatarInput = ref(null), avatarBusy = ref(false);
 async function saveAvatar(payload) {
   avatarBusy.value = true;
-  try { await props.api("/me/avatar", "POST", payload); emit("changed"); }
+  try {
+    const res = await props.api("/me/avatar", "POST", payload);
+    if (res && typeof res.avatar === "string") emit("avatar", res.avatar);
+    emit("changed");
+  }
   catch (e) { emit("error", e.message); }
   finally { avatarBusy.value = false; }
 }

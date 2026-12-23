@@ -101,7 +101,7 @@ const loadedStep = ref(null), stepLoading = ref(false), stepError = ref("");
 const stepOutput = computed(() => loadedStep.value || (typeof props.message.stepOutput === "object" ? props.message.stepOutput : legacyOutput.value));
 const receipt = computed(() => {
   const m = props.message;
-  if (!m.delivery || m.role !== "assistant" || m.displayText || m.deliveryQuality) return null;
+  if (!(m.delivery || m.archiveRow?.delivery) || m.role !== "assistant" || m.displayText || m.deliveryQuality) return null;
   const match = /^\*\*(已交付|部分交付)\*\*\r?\n\r?\n/.exec(m.text || "");
   if (!match) return null;
   return { label: match[1], partial: match[1] === "部分交付", body: chatReceiptText(m).slice(match[0].length) };
@@ -635,23 +635,17 @@ onBeforeUnmount(() => {
         </div>
         <template v-else-if="bodyText">
           <div :class="['chat-reply-fold', { collapsed: longReply && !replyExpanded }]">
-            <MessageText :annotate-image="canReviewReport ? openReport : undefined" :text="bodyText" :report="!!message.delivery" :streaming="message.streaming" :archive-base="archiveBase" />
+            <MessageText :annotate-image="canReviewReport ? openReport : undefined" :text="bodyText" :report="!!(message.delivery || archiveRow?.delivery)" :streaming="message.streaming" :archive-base="archiveBase" />
           </div>
           <button v-if="longReply" class="chat-bubble-link chat-report-toggle" type="button" :aria-expanded="replyExpanded" @click="replyExpanded = !replyExpanded">
             {{ replyExpanded ? "收起正文" : `展开正文 · ${bodyText.length} 字符` }}
           </button>
         </template>
-        <template v-if="archiveRow">
-          <div v-if="archiveRow.stepText && archiveRow.stepText !== message.text" class="chat-reply-fold">
-            <strong v-if="archiveRow.step">{{ archiveRow.step }}</strong>
-            <MessageText :text="archiveRow.stepText" :archive-base="archiveBase" />
-          </div>
-          <div v-if="archiveRow.tasks?.length" class="chat-bubble-links">
-            <span v-for="task in archiveRow.tasks" :key="task.id" class="archived-task">
-              <Icon name="tasks" :size="13" />{{ task.title }}
-            </span>
-          </div>
-        </template>
+        <div v-if="archiveRow?.tasks?.length" class="chat-bubble-links">
+          <span v-for="task in archiveRow.tasks" :key="task.id" class="archived-task">
+            <Icon name="tasks" :size="13" />{{ task.title }}
+          </span>
+        </div>
         <img v-for="(image, index) in message.images || []" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" title="点击查看大图" loading="lazy" decoding="async" @click="openImageFromEvent($event, $event.currentTarget.closest('.chat-bubble'))" />
         <FileCard v-for="(file, index) in message.files || []" :key="'f' + index" :file="file" :annotate-image="canReviewReport ? openReport : undefined" />
         <PreviewCard v-if="message.preview" :preview="message.preview" />
@@ -703,7 +697,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-      <StepOutput v-if="!hideStepOutput && stepOutput && !showStepLink" :output="stepOutput" :archive-base="archiveBase" :employee-id="employeeId" :task-id="linkedTaskId" :group-id="groupId || linkedTask?.group?.groupId" :initially-open="!!loadedStep" />
+      <StepOutput v-if="!hideStepOutput && stepOutput && !showStepLink" :output="stepOutput" :readonly="!!archiveRow" :archive-base="archiveBase" :employee-id="employeeId" :task-id="linkedTaskId" :group-id="groupId || linkedTask?.group?.groupId" :initially-open="!!loadedStep" />
       <p v-if="!hideStepOutput && stepError" class="chat-step-error" role="alert">{{ stepError }}</p>
       <div v-if="message.sendStatus" class="chat-send-status" :role="message.sendStatus === 'failed' ? 'alert' : 'status'">
         <span v-if="message.sendStatus === 'sending'"><span class="spinner" aria-hidden="true"></span>发送中…</span>

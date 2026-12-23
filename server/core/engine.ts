@@ -2730,7 +2730,7 @@ export class Engine {
       }
       if (input?.clientMessageId) onStart?.(); // Keep its submission reserved until the initial echo is stored.
       let scheduleConflictNotice = "";
-      if (input?.text && session.employeeId && !session.taskId && !session.groupId) {
+      if (input?.text && session.employeeId && !session.taskId && !session.groupId && !session.botUserId) {
         const schedRes = await (await this.employeeFor(session)).acceptUserSchedule(
           input.text,
           Date.now(),

@@ -28,8 +28,12 @@ function media(items, images = false) {
 }
 
 export function dialogMessage(row) {
+  const stepOutput = row.legacyStep || (row.step || row.stepText || row.stepPreview ? {
+    step: row.stepNumber, label: row.step, text: row.stepText, preview: row.stepPreview,
+  } : undefined);
   return {
-    archiveRow: row, role: row.role, text: row.text, at: row.at,
+    archiveRow: row, role: row.role, text: row.text, at: row.at, error: row.error,
+    stepOutput, preview: row.preview,
     files: media(row.files), images: media(row.images, true),
   };
 }

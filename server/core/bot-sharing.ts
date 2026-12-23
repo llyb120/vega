@@ -10,6 +10,10 @@ export type BotMember = {
   userId: string;
   access: "use" | "read" | "revoked";
   settings?: boolean;
+  principles?: boolean;
+  skills?: boolean;
+  mcp?: boolean;
+  browser?: boolean;
   session?: string;
   migration?: { id: string; access: "use" | "read"; groups: string[] };
 };
@@ -45,15 +49,31 @@ export async function canReadArchiveMedia(store: Store, groupId: string, url: st
 
 const archiveKey = (groupId: string, bot: string, user: string) => [groupId, bot, user].join(":");
 
+export function memberPermissions(member?: Pick<BotMember, "access" | "settings" | "principles" | "skills" | "mcp" | "browser">) {
+  const canUse = member?.access === "use";
+  return {
+    settings: canUse && !!member?.settings,
+    principles: canUse && (member?.principles !== undefined ? !!member.principles : !!member?.settings),
+    skills: canUse && !!member?.skills,
+    mcp: canUse && !!member?.mcp,
+    browser: canUse && !!member?.browser,
+  };
+}
+
 export function botAccess(profile: Pick<Profile, "id" | "ownerId">, share: BotShare | undefined, viewer: Viewer) {
   const mine = !!viewer.id && profile.ownerId === viewer.id;
   const member = !mine && share?.ownerId === profile.ownerId && share.employeeId === profile.id
     ? share.members.find(m => m.userId === viewer.id && m.access !== "revoked") : undefined;
   const writable = viewer.role !== "viewer" && (mine || member?.access === "use");
+  const perms = memberPermissions(member);
   return {
     mine, member, writable, visible: mine || !!member,
     readOnly: !mine && !!member && !writable,
-    settings: writable && (mine || !!member?.settings),
+    settings: writable && (mine || perms.settings),
+    principles: writable && (mine || perms.principles),
+    skills: writable && (mine || perms.skills),
+    mcp: writable && (mine || perms.mcp),
+    browser: writable && (mine || perms.browser),
   };
 }
 
@@ -77,14 +97,18 @@ export async function changeShare(employee: Employee, viewer: Viewer, input: Rec
   return store.transaction(async () => {
     const p = await employee.profile();
     check(viewer.role !== "viewer" && viewer.id === p.ownerId, 403, "只有原主人可以管理共享");
-    const { userId, access, settings } = input;
+    const { userId, access, settings, principles, skills, mcp, browser } = input;
     check(typeof userId === "string" && !!userId && userId !== p.ownerId &&
       (access === "use" || access === "read" || access === "revoked"), 400, "共享对象或权限无效");
-    const user = await store.one("SELECT role,disabled FROM web_users WHERE id=?", userId);
+    for (const flag of [settings, principles, skills, mcp, browser]) {
+      check(flag === undefined || typeof flag === "boolean", 400, "共享权限配置无效");
+    }
+    const user = await store.one("SELECT id,username,role,disabled FROM web_users WHERE id=?", userId);
     check(access === "revoked" || (user && !user.disabled), 404, "用户不可用");
     check(access !== "use" || user?.role !== "viewer", 403, "只读账号仅可查看任务");
     const share: BotShare = await getShare(store, p) ?? { employeeId: p.id, ownerId: p.ownerId, members: [], sources: [] };
     let member = share.members.find(m => m.userId === userId);
+    const prev = memberPermissions(member);
     if (!member) {
       check(access !== "revoked", 404, "没有此共享成员");
       share.members.push(member = { userId, access });
@@ -92,7 +116,20 @@ export async function changeShare(employee: Employee, viewer: Viewer, input: Rec
     // Explicit choices supersede an automatic grant, even at the same level.
     delete member.migration;
     member.access = access;
-    member.settings = access === "use" && settings === true;
+    if (access === "use") {
+      const legacySettingsOnly = settings !== undefined && principles === undefined && skills === undefined && mcp === undefined && browser === undefined;
+      member.settings = settings !== undefined ? settings === true : prev.settings;
+      member.principles = principles !== undefined ? principles === true : legacySettingsOnly ? settings === true : prev.principles;
+      member.skills = skills !== undefined ? skills === true : prev.skills;
+      member.mcp = mcp !== undefined ? mcp === true : prev.mcp;
+      member.browser = browser !== undefined ? browser === true : prev.browser;
+    } else {
+      member.settings = false;
+      member.principles = false;
+      member.skills = false;
+      member.mcp = false;
+      member.browser = false;
+    }
     await store.save(BOT_SHARE, p.id, share);
     if (access === "revoked") await store.remove("bot-alerts", p.id + ":" + userId);
     return member;
@@ -321,7 +358,8 @@ export async function migrateBotGroups(store: Store) {
       for (const seq of seqs) {
         const row = bySeq.get(seq);
         if (!row) continue;
-        for (const file of [...(row.files || []), ...(row.images || [])]) {
+        const output = typeof row.stepOutput === "object" ? row.stepOutput : undefined;
+        for (const file of [...(row.files || []), ...(row.images || []), ...(output?.files || [])]) {
           const url = file.url || (file.blobId && "/api/blobs/" + file.blobId);
           if (url?.startsWith("/api/")) (media[url] ||= []).push({ employeeId: bot.id, ownerId: bot.ownerId, userId });
         }
@@ -377,6 +415,12 @@ export async function migrateBotGroups(store: Store) {
   await indexSourceLabels(store, groups);
 }
 
+function dialogPreview(preview: Message["preview"]) {
+  if (!preview?.url?.startsWith("/preview/")) return;
+  const { url, title, fileCount, totalBytes } = preview;
+  return { url, title, fileCount, totalBytes };
+}
+
 // Whitelist user-visible content only. Never return model messages, reasoning,
 // mutable choice cards, grants, private paths or the underlying session.
 export function dialogRow(row: Readonly<Message>, origin = "") {
@@ -386,6 +430,8 @@ export function dialogRow(row: Readonly<Message>, origin = "") {
   const output = typeof row.stepOutput === "object" ? row.stepOutput : undefined;
   return [{
     role: row.role, at: row.at, seq: row.seq, origin, text,
+    delivery: row.delivery, error: row.error, preview: dialogPreview(row.preview),
+    legacyStep: row.stepOutput === true || undefined, stepNumber: output?.step, stepPreview: dialogPreview(output?.preview),
     archiveTaskId: row.tasks?.[0]?.id || row.topicTaskId || (row.taskRefs?.length === 1 ? row.taskRefs[0].id : undefined),
     files: [...(row.files || []), ...(output?.files || [])].map(({name, url, blobId, mime, size}) => ({name, url, blobId, mime, size})),
     images: row.images?.map(({url, blobId, mime, data}) => ({url, blobId, mime, data: url || blobId ? undefined : data})),
@@ -485,7 +531,7 @@ export async function routeSharedNotice(employee: Employee, task: Task, message:
   });
 }
 
-export function sharedTask(task: Record<string, any>, writable: boolean) {
+export function sharedTask(task: Record<string, any>, writable: boolean, browser = false) {
   const fields = [
     "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "attentionSeq",
     "partialDelivery", "partialOfferVersion", "unverifiedDraftVersion", "deliveryQuality", "caveats", "progress", "plan", "result",
@@ -498,6 +544,6 @@ export function sharedTask(task: Record<string, any>, writable: boolean) {
     ...Object.fromEntries(fields.filter(k => k in task).map(k => [k, task[k]])),
     ...(task.stepOutputs && { stepOutputs: task.stepOutputs.map(({ step, label, text, files, preview, at }: any) => ({ step, label, text, files, preview, at })) }),
     canControl: writable, canApprove: writable, canDecideFinalOffer: writable, isOwner: false,
-    canViewBrowser: false, canOperateBrowser: false, canSubmitCredential: false,
+    canViewBrowser: browser, canOperateBrowser: writable && browser, canSubmitCredential: false,
   };
 }
