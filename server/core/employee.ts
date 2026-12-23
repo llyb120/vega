@@ -2457,10 +2457,10 @@ export class Employee {
     noticeId: string,
     build: (existing?: Message) => Message | null | undefined,
     wake: boolean,
-    final?: Message,
+    notice?: { message: Message; broadcast: boolean },
   ): Promise<boolean> {
     if (task.novaVerify?.groupId) return true;
-    if (await routeSharedNotice(this, task, { role: "assistant", ...final, taskNoticeId: noticeId }, !!final, async (session, ownQuote) => {
+    if (await routeSharedNotice(this, task, { role: "assistant", ...notice?.message, taskNoticeId: noticeId }, !!notice?.broadcast, async (session, ownQuote) => {
       const result = await this.store.upsertTaskNotice(session, noticeId, existing => {
         const next = build(existing);
         return next && { ...next, topicTaskId: task.id, ...(!ownQuote && { quote: undefined, replyToSeq: undefined }) };
@@ -2559,7 +2559,7 @@ export class Employee {
             taskNoticeId: noticeId,
           };
         },
-        wake, message,
+        wake, { message, broadcast: true },
       );
     } else {
       posted = await this.toChat(chatSession, task.group, message, wake);
@@ -5741,14 +5741,18 @@ export class Employee {
         // Never echo private progress to everyone following this BOT.
         if (version) return { ok: true, toldUser: await notifyUnderstanding(), requirementVersion: version.version, ...reviewHint,
           next: (version.preview ? "先交可判断方向的初稿，用 task_progress.stepOutput 发出，标明未验证部分，随后继续。 " : "") + nextHint };
-        if (a.tellUser === true && content && !t.silent && !t.novaVerify?.groupId) {
+        if (content && !t.silent && !t.novaVerify?.groupId) {
           const shared = await getShare(this.store, { id: this.employeeId, ownerId });
-          if (shared && (!t.group || shared.sources.includes(t.group.groupId))) {
-            const toldUser = await this.toChat(chatSession, t.group, {
-              role: "assistant", text: content, progress: true,
-              taskNoticeId: partialDigest([this.employeeId, t.id, t.revision, "progress", content]),
+          if (shared && (!t.group || shared.sources.includes(t.group.groupId)) && shared.members.some(m => m.access !== "revoked")) {
+            // Keep one live progress message per task revision, independent of the
+            // final receipt. Refreshes update it in place instead of flooding the DM.
+            const taskNoticeId = partialDigest([this.employeeId, t.id, t.revision, "progress"]);
+            const message: Message = {
+              role: "assistant", text: content, progress: true, taskNoticeId,
               tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }],
-            }, false);
+            };
+            const toldUser = await this.upsertNoticeToChat(chatSession, t, taskNoticeId,
+              previous => previous?.text === content ? null : message, false, { message, broadcast: false });
             return { ok: true, toldUser, ...reviewHint, next: nextHint };
           }
         }

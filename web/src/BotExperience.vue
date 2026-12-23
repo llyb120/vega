@@ -6,7 +6,10 @@ const users = ref([]), subject = ref(""), search = ref(""), day = ref(""), rows 
 const loading = ref(true), error = ref("");
 const path = "/employees/" + props.employeeId + (props.legacy ? "/legacy" : "/experience");
 let request = 0;
-const url = item => /^\/api\/(files|blobs)\//.test(item?.url) ? item.url : "";
+function url(item) {
+  if (/^\/api\/(files|blobs)\//.test(item?.url)) return item.url;
+  return item?.blobId ? "/api/blobs/" + encodeURIComponent(item.blobId) : "";
+}
 onBeforeUnmount(() => { request++; });
 onMounted(async () => {
   if (!props.legacy) {

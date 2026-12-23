@@ -118,7 +118,10 @@ test(
         res.end("data: " + JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "duty-rule", type: "function", function: { name: "compile_duty_trigger", arguments: JSON.stringify(rule) } }] }, finish_reason: "tool_calls" }] }) + "\n\ndata: [DONE]\n\n");
         return;
       }
-      const userAt = payload.messages?.findLastIndex((message: any) => message.role === "user") ?? -1;
+      // The engine appends a task index and retry hints as user-role messages.
+      // Match the numbered human input so those hints cannot mask the fixture.
+      const userAt = payload.messages?.findLastIndex((message: any) => message.role === "user" &&
+        typeof message.content === "string" && /^\[m\d+\] /.test(message.content)) ?? -1;
       const content = payload.messages?.[userAt]?.content;
       const memory = typeof content === "string" ? content.match(/team-memory-fixture-(?:admin|member)/)?.[0] : undefined;
       const memoryCall = memory && !payload.messages.slice(userAt + 1).some((message: any) => message.role === "tool");
@@ -673,6 +676,7 @@ test(
         assert.equal((await req(toDebugPath(privImgUrl), "GET", undefined, admin)).r.status, 404);
         assert.equal((await req(`/debug/blobs/${privBlobId}`, "GET", undefined, admin)).r.status, 404);
         assert.equal((await req(toDebugPath(empJsonUrl), "GET", undefined, admin)).r.status, 404);
+        await ok(`/sessions/${privateUserSession.id}/delete`, "POST", {}, a);
       });
       assert.equal((await req(`/sessions/${teamChat.session.id}`, "GET", undefined, b)).r.status, 404);
       assert.equal((await req(`/employees/${team.id}/messages`, "POST", { text: "must not execute" }, v)).r.status, 403);
@@ -692,17 +696,19 @@ test(
       assert(!teamState.memories.some((memory: any) => memory.claim === 'team-memory-fixture-member' || memory.text === 'team-memory-fixture-member'), 'a forged actorId cannot inherit the administrator who owns the team employee');
       await ok(`/employees/${team.id}/messages`, 'POST', { text: 'thinking-only-chat-fixture' }, admin);
       let failedChat: any;
+      // Internal turn_aborted markers can follow the visible error.
+      const lastReply = (page: any) => page.messages.findLast((m: any) => m.role === "assistant");
       for (let index = 0; index < 100; index++) {
         failedChat = await ok(`/employees/${team.id}/chat`, 'GET', undefined, admin);
-        if (!failedChat.running && failedChat.messages.at(-1)?.error) break;
+        if (!failedChat.running && lastReply(failedChat)?.error) break;
         await sleep(20);
       }
-      assert.equal(thinkingRequests, 2, 'an empty generation is recovered once, not treated as success or retried forever');
+      assert.equal(thinkingRequests, 3, 'the initial generation and both configured empty-generation retries must fail');
       assert.equal(failedChat.running, false);
-      assert.equal(failedChat.messages.at(-1).error, true);
-      assert.match(failedChat.messages.at(-1).text, /本轮未完成/);
+      assert.equal(lastReply(failedChat).error, true);
+      assert.match(lastReply(failedChat).text, /本轮未完成/);
       const readAfterFailure = await ok(`/sessions/${teamChat.session.id}`, 'GET', undefined, admin);
-      assert.equal(readAfterFailure.messages.at(-1).text, failedChat.messages.at(-1).text, 'the failure survives a new reader rather than depending on a transient event');
+      assert.equal(lastReply(readAfterFailure).text, lastReply(failedChat).text, 'the failure survives a new reader rather than depending on a transient event');
       assert.equal((await ok(`/employees/${team.id}`, 'GET', undefined, admin)).tasks.length, 0);
       // Each account keeps one vault; entries can be limited to some of that account's own employees.
       const own: Record<string, string> = {};

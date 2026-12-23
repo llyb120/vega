@@ -240,7 +240,16 @@ export async function gate(event: H3Event, path: string) {
   throw new AuthError(403, "Administrator permission required");
 }
 export async function eventAllowed(user: User, value: any) {
-  if (value.targetUser) return value.targetUser === user.id;
+  if (value.targetUser) {
+    if (value.targetUser !== user.id) return false;
+    // A client may replay notifications from before a revocation.
+    if (value.type === "task_notice" && value.data?.employeeId) {
+      if (value.data.groupId) return !!(await app().engine.groups.get(value.data.groupId))?.users.includes(user.id);
+      if (await activeBotMember(app().store, value.data.employeeId, user.id)) return true;
+      return (await app().engine.employee.for(value.data.employeeId)).accessible(user);
+    }
+    return true;
+  }
   const { auth } = app();
   if (value.session) {
     try {

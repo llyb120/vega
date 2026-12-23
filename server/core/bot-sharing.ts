@@ -148,6 +148,7 @@ export async function tagCommand(store: Store, session: Session, userId: string,
     const value = tag ? next : await currentTag(store, session.id);
     const saved = await store.append(session.id, {
       role: "assistant", notice: true, actorId: userId, tagCommand: tag, clientMessageId: input.clientMessageId,
+      ...(input.topicTaskId && { topicTaskId: input.topicTaskId }),
       text: value ? "新任务标签 · " + value : "新任务不加标签",
     });
     return { id: session.id, seq: saved.seq, tag: value };
@@ -307,14 +308,19 @@ export async function routeSharedNotice(employee: Employee, task: Task, message:
     const share = await getShare(store, profile);
     if (!share) return true;
     const creator = taskCreator(task, profile.ownerId);
-    const targets = [profile.ownerId, ...share.members.filter(m => m.access !== "revoked").map(m => m.userId)];
-    for (const id of new Set(broadcast ? targets : [creator])) {
-      if (!targets.includes(id)) continue;
-      const user = await store.one("SELECT role,disabled FROM web_users WHERE id=?", id);
+    const members = new Set([profile.ownerId, ...share.members.filter(m => m.access !== "revoked").map(m => m.userId)]);
+    if (!broadcast && !members.has(creator)) return true;
+    const targets = broadcast ? [...members] : [creator];
+    const placeholders = targets.map(() => "?").join(",");
+    const users = new Map((await store.all("SELECT id,role,disabled FROM web_users WHERE id IN (" + placeholders + ")", ...targets)).map(row => [row.id, row]));
+    const dialogs = await store.sessionsByIds(share.members.flatMap(m => m.session && targets.includes(m.userId) ? [m.session] : []));
+    for (const id of targets) {
+      const user = users.get(id);
       if ((id !== profile.ownerId && !user) || user?.disabled) continue;
       const viewer = { id, role: user?.role || "operator" };
       const access = botAccess(profile, share, viewer);
       if (access.readOnly) {
+        if (!broadcast && !message.text && !message.stepOutput) continue;
         const alerts = await botAlerts(store, employeeId, id);
         const key = message.taskNoticeId || [task.id, task.status, task.attentionSeq, message.text].join("/");
         const previous = alerts.find(a => a.id === key);
@@ -323,8 +329,11 @@ export async function routeSharedNotice(employee: Employee, task: Task, message:
         const alert = { id: key, taskId: task.id, at: Date.now(), title: task.title || task.text.slice(0, 80), text, status: task.status };
         await store.save("bot-alerts", employeeId + ":" + id, [alert, ...alerts.filter(a => a.id !== key)].slice(0, 50));
       } else if (access.mine || access.writable) {
-        const session = await botDialog(employee, viewer);
-        await deliver(session.id, !task.group && task.chatSource?.session === session.id);
+        const saved = access.member?.session && dialogs.get(access.member.session);
+        const sessionId = access.mine ? profile.chatSession :
+          saved && saved.botUserId === id && saved.employeeId === employeeId ? saved.id : undefined;
+        const dialog = sessionId || (await botDialog(employee, viewer)).id;
+        await deliver(dialog, !task.group && task.chatSource?.session === dialog);
       }
     }
     return true;
@@ -338,7 +347,7 @@ export function sharedTask(task: Record<string, any>, writable: boolean) {
     "completion", "summary", "checkpoint", "error", "deliverableFiles", "deliverable", "preview", "artifactReviews", "chainId",
     "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle", "schedule", "scheduleTemplateId", "runSeq", "silent",
     "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats", "deliveryVersions", "interimDelivery", "stepOutputCount",
-    "hasReviewDraft", "reportOmitted", "artifactVersion", "requirement", "requirementAlignment", "creatorId", "creatorName", "tag",
+    "continuousDelivery", "hasReviewDraft", "reportOmitted", "artifactVersion", "requirement", "requirementAlignment", "creatorId", "creatorName", "tag",
   ];
   return {
     ...Object.fromEntries(fields.filter(k => k in task).map(k => [k, task[k]])),

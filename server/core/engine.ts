@@ -1,3 +1,4 @@
+import { activeBotMember } from "./bot-sharing";
 import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { tracedFlowCall } from "./flow-calls";
 import { availableParallelism } from "node:os";
@@ -2018,6 +2019,10 @@ export class Engine {
   async submitChat(session: string, message: Message, senderClientId?: string) {
     const send = async () => {
       const target = await this.store.session(session);
+      if (target.botUserId) {
+        assert(target.employeeId && message.actorId === target.botUserId &&
+          await activeBotMember(this.store, target.employeeId, target.botUserId, session), "共享权限已变更");
+      }
       if (target.employeeId) {
         const employee = await this.employee.for(target.employeeId).catch(() => undefined);
         if (employee && (await employee.profile()).sleeping) {

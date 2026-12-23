@@ -411,6 +411,9 @@ async function inputMessage(
   assert(typeof a.text === "string" || Array.isArray(a.images) || Array.isArray(a.files), "Message required");
   assert((a.text || "").trim() || a.images?.length || a.files?.length, "Empty message");
   assert((a.text || "").length <= 2 << 20, "Message too large");
+  // Equal sequence numbers in two private conversations do not identify the
+  // same message. Never resolve an explicitly foreign reference in this DM.
+  if (a.quoteSeq !== undefined) check(a.quote?.session === undefined || a.quote.session === sessionId, 400, "引用来自其他对话");
   const quote = a.quoteSeq === undefined ? undefined : await store.quote(sessionId, a.quoteSeq);
   const { images, files } = await storeAttachments(store, sessionId, a, ownerId);
   return { role: "user" as const, text: a.text || "", images, files: files.length ? files : undefined, quote };

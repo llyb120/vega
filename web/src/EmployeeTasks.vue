@@ -104,11 +104,15 @@ const tags = computed(() => [...new Set(all.value.map(t => t.tag || ""))]);
 const creators = computed(() => [...new Map(all.value.filter(t => t.creatorId).map(t => [t.creatorId, t.creatorName || t.creatorId])).entries()]);
 const visible = computed(() => inStatus.value.filter(t => (tagFilter.value === null || (t.tag || "") === tagFilter.value) &&
   (!creatorFilter.value || t.creatorId === creatorFilter.value)));
-watch([tagFilter, creatorFilter], () => { if (props.focus && !visible.value.some(t => t.id === props.focus)) emit("select", ""); });
+watch([tagFilter, creatorFilter], () => {
+  exitBatchMode();
+  if (props.focus && !visible.value.some(t => t.id === props.focus)) emit("select", "");
+});
 watch(tags, list => { if (!list.includes(tagFilter.value)) tagFilter.value = null; });
 const searchEntries = computed(() => all.value.map((task) => ({ task })));
 const searchInitialFilter = computed(() => (props.filter === "history" ? "ended" : props.filter || "all"));
-const grouped = computed(() => tagGroups(visible.value, all.value, (items, source) =>
+const filteredSource = computed(() => !creatorFilter.value ? all.value : all.value.filter(t => t.creatorId === creatorFilter.value));
+const grouped = computed(() => tagGroups(visible.value, filteredSource.value, (items, source) =>
   buildScheduleAwareGroups(items, source, { keepAttentionChildSingle: props.filter === "attention" })));
 const resolvedFocusedTask = computed(() => {
   const base = props.focusedTask?.id === props.focus
@@ -137,11 +141,11 @@ const selectedActiveScheduleRun = computed(() => {
 });
 const selectedChainTasks = computed(() => selected.value?.chainId ? chainTasks(all.value, selected.value.chainId) : []);
 const toggledChains = ref(new Map());
-const canBatchHistory = computed(() => props.filter === "history" && !props.readonly && historyList.value.length > 0);
+const canBatchHistory = computed(() => props.filter === "history" && !props.readonly && visible.value.length > 0);
 const selectedSet = computed(() => new Set(selectedIds.value));
-const allHistorySelected = computed(() => historyList.value.length > 0 && selectedIds.value.length >= historyList.value.length);
+const allHistorySelected = computed(() => visible.value.length > 0 && visible.value.every(t => selectedSet.value.has(t.id)));
 const sealableSelectedIds = computed(() => {
-  const byId = new Map(historyList.value.map((t) => [t.id, t]));
+  const byId = new Map(visible.value.map((t) => [t.id, t]));
   return selectedIds.value.filter((id) => {
     const t = byId.get(id);
     return t && t.status !== "sealed" && t.status !== "running";
@@ -190,7 +194,7 @@ function toggleSelectTask(taskId) {
 function toggleSelectAllHistory() {
   if (bulkBusy.value) return;
   bulkConfirm.value = "";
-  selectedIds.value = allHistorySelected.value ? [] : historyList.value.map((t) => t.id);
+  selectedIds.value = allHistorySelected.value ? [] : visible.value.map((t) => t.id);
 }
 function setBulkFeedback(msg, isError = false) {
   bulkFeedback.value = msg;
@@ -200,7 +204,8 @@ function setBulkFeedback(msg, isError = false) {
 }
 async function runBulk(action) {
   if (bulkBusy.value || props.readonly) return;
-  const ids = action === "seal" ? [...sealableSelectedIds.value] : [...selectedIds.value];
+  const ids = action === "seal" ? [...sealableSelectedIds.value]
+    : visible.value.filter(t => selectedSet.value.has(t.id)).map(t => t.id);
   if (!ids.length) {
     bulkConfirm.value = "";
     return;
@@ -445,7 +450,7 @@ onBeforeUnmount(() => {
         <div v-if="batchMode && canBatchHistory" class="batch-bar">
           <label class="batch-check-all">
             <input type="checkbox" :checked="allHistorySelected" :disabled="bulkBusy" @change="toggleSelectAllHistory" />
-            <span>{{ selectedIds.length ? `已选 ${selectedIds.length} 项` : `全选 (${historyList.length})` }}</span>
+            <span>{{ selectedIds.length ? `已选 ${selectedIds.length} 项` : `全选 (${visible.length})` }}</span>
           </label>
           <div v-if="bulkConfirm" class="batch-confirm" role="alert">
             <span>{{ bulkConfirm === 'remove' ? `永久删除所选 ${selectedIds.length} 项？` : `封存所选 ${sealableSelectedIds.length} 项？` }}</span>
