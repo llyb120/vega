@@ -28,7 +28,7 @@ function createAthlete() {
       elbowR: 24,
       blush: 0.35,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 指尖转火球 (19 pts, 10800ms): Mach crossover sprint → ball ignites → YOWCH hot-potato juggle → cool fingertip flame-spin wink!
       fluidClip("dribble", "指尖转火球", [
         { t: 0.00, yaw: 0.14, expr: "calm", armL: 20, elbowL: 26, armR: 34, elbowR: 30, prop: "basketball", propX: 13, propY: 6, propOpacity: 0 },
@@ -170,7 +170,7 @@ function createPilot() {
       elbowR: 22,
       blush: 0.38,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 墨镜反星光 (18 pts, 10400ms): snappy cap adjust → double Top-Gun glint poses → gust blows cap sky-high (shock catch!) → instant deadpan cool!
       fluidClip("salute", "墨镜反星光", [
         { t: 0.00, yaw: 0.14, expr: "calm", armL: 12, elbowL: 22, armR: 32, elbowR: 36, prop2: "cloud", prop2Z: "back", prop2X: -18, prop2Y: -14, prop2Scale: 0.9, prop2Opacity: 0 },
@@ -309,7 +309,7 @@ function createMechanic() {
       elbowR: 30,
       blush: 0.32,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 扳手拧星星 (18 pts, 10800ms): Mach wrenching flurry → wrench slips tumbling him back (shock!) → giant starBolt pops into his palm → proud flex!
       fluidClip("wrench", "扳手拧星星", [
         { t: 0.00, yaw: 0.15, expr: "calm", armL: 18, elbowL: 26, armR: 48, elbowR: 38, prop: "wrench", propX: 13, propY: 1, propRot: -15, propOpacity: 0 },
@@ -448,7 +448,7 @@ function createBaker() {
       elbowR: 28,
       blush: 0.55,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 堆出三层塔 (18 pts, 11000ms): Mach piping & stacking into towering 3-tier cake → cake wobbles wildly (shock catch!) → cherry lands dead-center!
       fluidClip("frosting", "堆出三层塔", [
         { t: 0.00, yaw: 0.14, expr: "happy", armL: 24, elbowL: 34, armR: 44, elbowR: 42, prop: "cake", propX: 14, propY: 4, propOpacity: 0 },
@@ -587,7 +587,7 @@ function createNinja() {
       elbowR: 32,
       blush: 0.2,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 手里剑折纸 (18 pts, 10800ms): rapid hand-seals → double Mach shuriken throws → unfolds into cute origamiHeart (shock/sweat!) → owns it with cool wink!
       fluidClip("shuriken", "手里剑折纸", [
         { t: 0.00, yaw: 0.14, expr: "calm", armL: -14, elbowL: 78, armR: -14, elbowR: 78 },

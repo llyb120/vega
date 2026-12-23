@@ -150,10 +150,10 @@ async function upload(event) {
       </span>
       <div class="avatar-text">
         <div class="avatar-title-row">
-          <h3>像素小人头像</h3>
+          <h3>角色头像</h3>
           <span class="role-badge">{{ activeRole.name }} · {{ activeRole.gender === "female" ? "女" : "男" }} · {{ playingAction || activeRole.action }}</span>
         </div>
-        <p class="hint">每位像素小人都有 {{ activeClips.length }} 组职业专属恶搞动画，任务运行中会随机切换播放。</p>
+        <p class="hint">每个角色有 {{ activeClips.length }} 组职业动画，任务运行时随机播放。点击下方动作可预览。</p>
         <div class="clip-pills" role="group" aria-label="预览职业动画">
           <button v-for="item in activeClips" :key="item.id" type="button" :class="['clip-pill', { selected: previewClip === item.id }]" :aria-pressed="previewClip === item.id" @click="togglePreviewClip(item.id)">{{ item.name }}</button>
         </div>
@@ -164,18 +164,18 @@ async function upload(event) {
       <button v-for="color in PIXEL_AVATAR_COLORS" :key="color.id" type="button" :class="['swatch', { selected: current?.color === color.id }]" :style="{ '--swatch': color.hex }" :aria-pressed="current?.color === color.id" :aria-label="'使用' + color.name" :title="color.name" :disabled="uploading" @click="pickColor(color.id)"></button>
     </div>
 
-    <div class="gender-tabs" role="group" aria-label="按性别筛选像素小人">
+    <div class="gender-tabs" role="group" aria-label="按性别筛选角色">
       <button v-for="tab in PIXEL_AVATAR_GENDERS" :key="tab.id" type="button" :class="['gender-tab', { selected: genderFilter === tab.id }]" :aria-pressed="genderFilter === tab.id" @click="genderFilter = tab.id">{{ tab.name }}<span class="tab-count">{{ genderCount(tab.id) }}</span></button>
     </div>
 
-    <div class="role-grid" role="group" aria-label="像素小人职业">
+    <div class="role-grid" role="group" aria-label="按职业选择头像">
       <button
         v-for="role in visibleRoles"
         :key="role.id"
         type="button"
         :class="['role-card', { selected: current?.role === role.id }]"
         :aria-pressed="current?.role === role.id"
-        :aria-label="'使用' + role.name + '像素小人'"
+        :aria-label="'使用' + role.name + '头像'"
         :title="role.name + '（' + (role.gender === 'female' ? '女' : '男') + ' · ' + role.actions.join(' / ') + '）'"
         :disabled="uploading"
         @pointerenter="hoveredRole = role.id"

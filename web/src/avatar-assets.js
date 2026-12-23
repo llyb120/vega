@@ -1,6 +1,6 @@
 // Browser-safe, Node-safe on-demand loader & bounded LRU cache for 2D Illustrated Manga Avatars.
 // Bundles `MANGA_AVATAR_MANIFEST` inline (zero manifest HTTP RTT) and decodes
-// `<role>_portrait.webp` + `_mask` and 4×2 `<role>_anim.webp` + `_mask` STRICTLY ON DEMAND
+// `<role>_portrait.webp` + `_mask` and 4×3 `<role>_anim.webp` + `_mask` STRICTLY ON DEMAND
 // when a specific role is requested/rendered, applying 3-stop cel-ramp mask recoloring once per
 // `(role, hex)` and caching the resulting offscreen `<canvas>` / WebP data URLs.
 //
@@ -76,7 +76,7 @@ function getOrCreateRoleRecord(roleId, entry = null, defaults = null) {
   const safeRole = sanitizeRoleId(roleId);
   if (!safeRole) return null;
   const cols = Number.isFinite(defaults?.cols) && defaults.cols > 0 ? defaults.cols : 4;
-  const rows = Number.isFinite(defaults?.rows) && defaults.rows > 0 ? defaults.rows : 2;
+  const rows = Number.isFinite(defaults?.rows) && defaults.rows > 0 ? defaults.rows : MANGA_AVATAR_MANIFEST.animRows;
   const cellSize = Number.isFinite(defaults?.cellSize) && defaults.cellSize > 0 ? defaults.cellSize : 192;
 
   const existing = roleRecords.get(safeRole);
@@ -136,7 +136,7 @@ function getOrCreateRoleRecord(roleId, entry = null, defaults = null) {
 function seedRoleRecordsFromManifest(data) {
   if (!data || typeof data !== "object") return;
   const cols = Number.isFinite(data.animCols) && data.animCols > 0 ? data.animCols : 4;
-  const rows = Number.isFinite(data.animRows) && data.animRows > 0 ? data.animRows : 2;
+  const rows = Number.isFinite(data.animRows) && data.animRows > 0 ? data.animRows : MANGA_AVATAR_MANIFEST.animRows;
   const cellSize = Number.isFinite(data.cellSize) && data.cellSize > 0 ? data.cellSize : 192;
   const rolesObj = data.roles && typeof data.roles === "object" ? data.roles : {};
 
@@ -571,7 +571,7 @@ export function initMangaAvatarAssets(onLoaded) {
   return unsubscribe;
 }
 
-/** Request prioritized on-demand decoding of a single role's portrait (and optionally 4×2 anim sheet). */
+/** Request prioritized on-demand decoding of a single role's portrait (and optionally 4×3 anim sheet). */
 export function preloadMangaRole(role, includeAnim = false) {
   if (!canLoadInBrowser()) return;
   const safeRole = sanitizeRoleId(role);
@@ -662,7 +662,7 @@ export function getMangaAnimPair(role) {
     baseImg: rec.animImg,
     maskImg: rec.animMaskImg,
     cols: rec.cols || 4,
-    rows: rec.rows || 2,
+    rows: rec.rows,
     cellSize: rec.cellSize || 192,
   };
 }
@@ -859,7 +859,7 @@ export function getTintedMangaPortraitUrl(role, hex = "#3878fb", theme = "light"
 }
 
 /**
- * Return a cached transparent 768×384 recolored 4×2 sprite-sheet `<canvas>` (bounded LRU 24),
+ * Return a cached transparent 768×576 recolored 4×3 sprite-sheet `<canvas>` (bounded LRU 24),
  * ready for 0ms/frame 60fps `ctx.drawImage`!
  */
 export function getTintedMangaAnimCanvas(role, hex = "#3878fb") {

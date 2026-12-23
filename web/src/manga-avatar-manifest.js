@@ -3,9 +3,10 @@
 
 export const MANGA_AVATAR_MANIFEST = Object.freeze({
   "version": 1,
+  "assetVersion": "8fba5eb6",
   "portraitSize": 256,
   "animCols": 4,
-  "animRows": 2,
+  "animRows": 3,
   "cellSize": 192,
   "roles": {
     "coder": {

@@ -28,7 +28,7 @@ function createCoder() {
       elbowR: 38,
       pupilY: 0.12,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 键盘起火啦 — 马赫狂敲 → 烈焰爆燃大惊失色 → 淡定-_-掏棉花糖烤着吃 → 灭火器收尾 (19 pts)
       fluidClip("typing", "键盘起火啦", [
         { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: -8, elbowL: 38, armR: -8, elbowR: 38, prop: "laptop", propX: 12, propY: 5, propOpacity: 0, vibe: "", vibeAmp: 0 },
@@ -172,7 +172,7 @@ function createDoctor() {
       elbowR: 24,
       blush: 0.55,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 听诊蹦迪 — 认真听诊 → 律动心跳炸响 → 全力热血迪斯科+360°旋转 → 撞见偷看害羞咳嗽 (18 pts)
       fluidClip("heartbeat", "听诊蹦迪", [
         { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 24, armR: 16, elbowR: 24, vibe: "", vibeAmp: 0 },
@@ -311,7 +311,7 @@ function createChef() {
       armR: 22,
       elbowR: 30,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 颠锅炒星星 — 扎马步烈焰爆炒 → 残影冲刺凌空接流星 → 正面献出金光星盘 (18 pts)
       fluidClip("wok", "颠锅炒星星", [
         { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 22, armR: 22, elbowR: 30, prop: "wok", propX: 13, propY: 5, propOpacity: 0, vibe: "", vibeAmp: 0 },
@@ -450,7 +450,7 @@ function createArtist() {
       elbowR: 26,
       blush: 0.55,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 甩笔彩虹雨 — 蘸彩起势 → 左右残影狂甩彩雨 → 360°彩虹旋舞 → 俏皮谢幕 (18 pts)
       fluidClip("splash", "甩笔彩虹雨", [
         { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 22, elbowL: 34, armR: 16, elbowR: 26, prop: "brush", propX: 11, propY: 0, propOpacity: 0, vibe: "", vibeAmp: 0 },
@@ -589,7 +589,7 @@ function createScientist() {
       elbowR: 34,
       pupilY: -0.05,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 药水长蘑菇 — 疯狂摇瓶冒泡 → 剧烈震动 → 啵地爆长巨型发光蘑菇 → 狂喜蹦跳 (18 pts)
       fluidClip("flask", "药水长蘑菇", [
         { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 24, armR: 24, elbowR: 34, prop: "flaskPurple", propX: 12, propY: 4, propOpacity: 0, vibe: "", vibeAmp: 0 },

@@ -5,8 +5,8 @@
 // - Static `<img>` & SVG `<image>` (`getPixelAvatarImageUrl`): uses cached 256×256 tinted manga portrait
 //   WebP data URLs (`avatar-assets.js`), returning `""` while decoding so callers display a clean shimmer
 //   placeholder with zero legacy procedural pixel-avatar fallback.
-// - 60fps Animated `<canvas>` (`drawMangaAvatarCanvas` / `drawChibiCanvas`): blits pre-tinted 4×2 (768×384)
-//   illustrated manga sprite sheets (`0..7`) at 0ms/frame recolor cost, choreographing all 5 named clips per role
+// - 60fps Animated `<canvas>` (`drawMangaAvatarCanvas` / `drawChibiCanvas`): blits pre-tinted 4×3 (768×576)
+//   illustrated manga sprite sheets (`0..11`) at 0ms/frame recolor cost, choreographing all 5 named clips per role
 //   with deliberate 4-beat anime storyboards, silky Live2D breathing/sway (strictly unflipped), and gentle comic FX.
 
 import {
@@ -87,7 +87,7 @@ export {
   shadePaletteForAngle,
 };
 
-/** Canonical 4×2 illustrated manga sprite-sheet cell order (`768×384`, 192×192 cells). */
+/** Canonical 4×3 illustrated manga sprite-sheet cell order (`768×576`, 192×192 cells). */
 export const MANGA_ANIM_FRAMES = Object.freeze([
   "idle_neutral",   // 0 (row 0, col 0)
   "idle_blink",     // 1 (row 0, col 1)
@@ -97,6 +97,11 @@ export const MANGA_ANIM_FRAMES = Object.freeze([
   "action_peak",    // 5 (row 1, col 1)
   "shock_panic",    // 6 (row 1, col 2)
   "celebrate_star", // 7 (row 1, col 3)
+  // The final row holds four additional job-specific drawings per role.
+  "special_1",      // 8
+  "special_2",      // 9
+  "special_3",      // 10
+  "special_4",      // 11
 ]);
 
 const MANGA_INK = "#2d2226";
@@ -276,7 +281,7 @@ export function getPixelAvatarImageUrl(roleId, hex = "#3878fb", theme = "light")
 }
 
 // ============================================================================
-// 8-Frame Illustrated Manga Storyboards + Gentle Margin-Anchored Comic FX
+// 12-Frame Illustrated Manga Storyboards + Gentle Margin-Anchored Comic FX
 // ============================================================================
 
 const PEAK_FX_SET = new Set(["fire", "zap", "laser", "rainbow", "lightbulb", "boom"]);
@@ -300,149 +305,150 @@ const POSE_ENTRY_SETTLE_SPAN = 0.032; // ~180ms ease-out settle at ~5.6s clip pl
  * Frame indices map to `MANGA_ANIM_FRAMES`:
  *   0: idle_neutral  | 1: idle_blink   | 2: talk_smile  | 3: work_focus
  *   4: action_windup | 5: action_peak  | 6: shock_panic | 7: celebrate_star
+ *   8–11: four additional role-specific action poses
  *
- * Every role's 5 clips have distinct, thematic non-flickering arcs and cover all 8 frames (`0..7`).
+ * Every role's 5 clips have distinct, thematic non-flickering arcs and cover all 12 frames (`0..11`).
  */
 const CLIP_STORYBOARDS = Object.freeze({
   // coder — 键盘起火啦 / 咖啡升天 / 玄学求通过 / 蓝屏魂飞 / 橡皮鸭捉虫
   typing:     [3, 5, 6, 7],
-  coffee:     [1, 4, 5, 7],
-  deploy:     [3, 1, 7, 2],
-  bsod:       [3, 6, 1, 0],
-  debug:      [2, 4, 5, 7],
+  coffee:     [1, 8, 6, 2],
+  deploy:     [3, 9, 1, 7],
+  bsod:       [3, 6, 10, 0],
+  debug:      [2, 4, 11, 7],
 
   // doctor — 听诊蹦迪 / 天书狂草 / 巨型糖丸 / 爱之电击 / 续命吊瓶
-  heartbeat:  [4, 5, 2, 7],
-  chart:      [3, 4, 6, 2],
-  remedy:     [2, 3, 5, 7],
-  defib:      [4, 6, 5, 7],
-  coffee_iv:  [1, 6, 5, 0],
+  heartbeat:  [0, 4, 8, 7],
+  chart:      [3, 9, 6, 2],
+  remedy:     [1, 2, 5, 7],
+  defib:      [4, 10, 6, 7],
+  coffee_iv:  [1, 6, 11, 0],
 
   // chef — 颠锅炒星星 / 撒盐撒出雪 / 中华小当家 / 无影雕萝卜 / 帽里藏小猫
   wok:        [3, 4, 5, 7],
-  salt:       [4, 5, 6, 2],
-  taste:      [4, 5, 1, 7],
-  chop:       [3, 4, 5, 2],
-  hat_pop:    [0, 6, 1, 7],
+  salt:       [0, 8, 6, 2],
+  taste:      [3, 9, 1, 7],
+  chop:       [2, 3, 10, 7],
+  hat_pop:    [0, 11, 6, 7],
 
   // artist — 甩笔彩虹雨 / 灵感撞飞帽 / 调色变魔术 / 灵魂简笔画 / 颜料变猫胡
   splash:     [3, 4, 5, 7],
-  eureka:     [1, 6, 5, 7],
-  palette:    [3, 5, 2, 7],
-  portrait:   [2, 3, 4, 7],
-  paint_face: [3, 6, 2, 0],
+  eureka:     [1, 8, 6, 2],
+  palette:    [4, 3, 9, 7],
+  portrait:   [2, 3, 10, 7],
+  paint_face: [3, 6, 11, 0],
 
   // scientist — 药水长蘑菇 / 镜片反白光 / 炸出毛绒头 / 迷你口袋版 / 公式飘成河
-  flask:      [3, 5, 6, 7],
-  atom:       [0, 4, 5, 7],
-  boom:       [3, 4, 6, 2],
-  shrink:     [4, 6, 1, 2],
-  eureka_eq:  [3, 4, 5, 7],
+  flask:      [3, 4, 8, 6],
+  atom:       [0, 4, 9, 7],
+  boom:       [3, 5, 6, 2],
+  shrink:     [0, 10, 6, 7],
+  eureka_eq:  [2, 3, 11, 1],
 
   // astronaut — 失重翻跟头 / 太空钓鱼乐 / 背包喷彩虹 / 外星碰拳礼 / 月球太空步
-  float:      [4, 6, 5, 7],
-  wave:       [2, 3, 5, 7],
-  boost:      [3, 4, 5, 7],
-  alien:      [0, 6, 2, 7],
+  float:      [4, 8, 0, 7],
+  wave:       [2, 3, 9, 7],
+  boost:      [2, 4, 10, 5],
+  alien:      [0, 6, 11, 7],
   moonwalk:   [2, 4, 1, 7],
 
   // barista — 拉花拉出猫 / 咖啡豆蹦迪 / 圣光手冲壶 / 奶泡变云朵 / 浓缩瞬间醒
   latte:      [3, 4, 5, 7],
-  grind:      [3, 6, 4, 2],
-  serve:      [3, 4, 1, 7],
-  foam:       [2, 3, 5, 7],
-  espresso:   [1, 6, 5, 0],
+  grind:      [3, 8, 6, 2],
+  serve:      [3, 9, 2, 7],
+  foam:       [2, 5, 10, 1],
+  espresso:   [1, 6, 11, 0],
 
   // detective — 放大镜找猫 / 真相只有一个 / 问号排排站 / 泡泡烟斗术 / 秒戴假胡子
-  inspect:    [3, 4, 6, 2],
-  aha:        [3, 4, 5, 7],
-  clues:      [0, 3, 4, 2],
-  pipe:       [4, 1, 2, 7],
-  disguise:   [2, 4, 6, 7],
+  inspect:    [3, 4, 5, 6],
+  aha:        [0, 3, 8, 7],
+  clues:      [0, 9, 6, 2],
+  pipe:       [4, 10, 1, 7],
+  disguise:   [2, 11, 6, 0],
 
   // musician — 吉他弹飞音 / 耳机摇摆魂 / 电吉他召唤 / 飙高音震云 / 节奏摇摇乐
-  strum:      [4, 5, 2, 7],
-  bass:       [3, 1, 4, 7],
-  solo:       [3, 4, 5, 7],
+  strum:      [4, 3, 8, 7],
+  bass:       [3, 9, 1, 2],
+  solo:       [3, 4, 10, 7],
   mic:        [2, 5, 6, 7],
-  headbang:   [0, 3, 5, 2],
+  headbang:   [0, 11, 7, 2],
 
   // firefighter — 水炮变彩虹 / 头盔迪斯科 / 浓烟里吃面 / 云梯摘星星 / 泡沫堆雪人
   hose:       [3, 4, 5, 7],
-  siren:      [2, 5, 1, 7],
-  victory:    [6, 3, 1, 7],
-  ladder:     [4, 5, 7, 2],
-  extinguish: [3, 4, 6, 0],
+  siren:      [2, 8, 1, 7],
+  victory:    [6, 9, 1, 7],
+  ladder:     [0, 3, 10, 2],
+  extinguish: [4, 6, 11, 0],
 
   // teacher — 头顶巨灯泡 / 书页变纸鹤 / 暴风贴红花 / 粉笔神射手 / 推镜发圣光
   lecture:    [2, 3, 5, 7],
-  books:      [3, 4, 5, 7],
-  goldstar:   [4, 5, 7, 2],
-  chalk:      [3, 4, 6, 7],
-  glasses:    [0, 1, 4, 5],
+  books:      [3, 4, 8, 7],
+  goldstar:   [2, 5, 9, 7],
+  chalk:      [3, 4, 10, 6],
+  glasses:    [0, 1, 11, 5],
 
   // gardener — 浇水长巨花 / 修剪变小鸭 / 蝴蝶偷草帽 / 拔出巨萝卜 / 洒水造彩虹
   bloom:      [3, 4, 5, 7],
-  prune:      [3, 5, 2, 7],
-  butterfly:  [0, 6, 2, 1],
-  carrot:     [4, 6, 5, 7],
-  rainbow:    [3, 1, 5, 7],
+  prune:      [3, 8, 2, 7],
+  butterfly:  [0, 9, 6, 1],
+  carrot:     [0, 10, 6, 7],
+  rainbow:    [3, 4, 11, 2],
 
   // photographer — 闪光变墨镜 / 蹲姿找机位 / 看片冒星星 / 连拍飘胶卷 / 比耶自拍光
   flash:      [3, 5, 6, 7],
-  focus:      [2, 3, 4, 5],
-  review:     [4, 1, 2, 7],
-  burst:      [3, 4, 5, 7],
-  selfie:     [0, 2, 5, 7],
+  focus:      [2, 8, 3, 4],
+  review:     [4, 9, 1, 7],
+  burst:      [3, 4, 10, 6],
+  selfie:     [0, 2, 11, 7],
 
   // courier — 风火轮送达 / 扫码出烟花 / 五星好评雨 / 杂技顶高箱 / 按铃叫醒猫
   dash:       [4, 5, 7, 2],
-  scan:       [3, 5, 7, 2],
-  fivestar:   [2, 5, 1, 7],
-  stack:      [4, 6, 5, 7],
-  horn:       [0, 3, 6, 2],
+  scan:       [3, 8, 5, 7],
+  fivestar:   [2, 5, 9, 1],
+  stack:      [4, 10, 6, 7],
+  horn:       [0, 11, 6, 2],
 
   // wizard — 星阵召彩虹 / 魔球变泡泡 / 帽尖放烟花 / 失手变青蛙 / 扫帚慢悠飞
   cast:       [3, 4, 5, 7],
-  orb:        [3, 1, 5, 2],
-  meteor:     [4, 5, 7, 2],
-  frog:       [4, 6, 1, 2],
-  broom:      [0, 2, 5, 7],
+  orb:        [3, 4, 8, 2],
+  meteor:     [4, 2, 9, 7],
+  frog:       [4, 10, 6, 1],
+  broom:      [0, 2, 11, 7],
 
   // athlete — 指尖转火球 / 弹跳摘云朵 / 捧杯下彩带 / 慢动作暴扣 / 爆气变太阳
-  dribble:    [3, 4, 5, 7],
-  warmup:     [2, 4, 5, 7],
-  trophy:     [5, 1, 7, 2],
-  dunk:       [4, 5, 6, 7],
-  flex:       [0, 4, 5, 7],
+  dribble:    [3, 4, 5, 2],
+  warmup:     [1, 8, 2, 4],
+  trophy:     [9, 7, 1, 2],
+  dunk:       [3, 4, 10, 6],
+  flex:       [0, 4, 11, 7],
 
   // pilot — 墨镜反星光 / 纸飞机冲天 / 塔台报天气 / 云海兜个风 / 稳如老机长
   salute:     [2, 4, 5, 7],
-  takeoff:    [3, 4, 5, 7],
-  radio:      [3, 2, 1, 7],
-  barrel:     [4, 5, 6, 7],
-  turbulence: [0, 6, 4, 7],
+  takeoff:    [3, 8, 2, 7],
+  radio:      [3, 9, 2, 1],
+  barrel:     [0, 4, 10, 6],
+  turbulence: [0, 6, 11, 7],
 
   // mechanic — 扳手拧星星 / 齿轮奏交响 / 一敲就修好 / 电钻雕爱心 / 机油画腮红
   wrench:     [3, 4, 5, 7],
-  gears:      [3, 5, 2, 7],
-  greenlight: [4, 6, 5, 7],
-  drill:      [3, 4, 1, 7],
-  oil:        [0, 6, 2, 7],
+  gears:      [3, 8, 2, 7],
+  greenlight: [4, 6, 9, 7],
+  drill:      [3, 4, 10, 1],
+  oil:        [0, 6, 11, 2],
 
   // baker — 堆出三层塔 / 打发云朵霜 / 面包香起飞 / 甩饼飞上天 / 糖粉变雪人
   frosting:   [3, 4, 5, 7],
-  whisk:      [3, 5, 2, 7],
-  fresh:      [5, 1, 2, 7],
-  dough:      [4, 5, 6, 7],
-  sugar:      [0, 3, 6, 2],
+  whisk:      [3, 8, 2, 7],
+  fresh:      [1, 9, 7, 2],
+  dough:      [0, 4, 10, 6],
+  sugar:      [3, 6, 11, 0],
 
   // ninja — 手里剑折纸 / 烟雾遁喝茶 / 影分身猜拳 / 替身变萌桩 / 火球烤红薯
   shuriken:   [3, 4, 5, 7],
-  smoke:      [4, 1, 2, 0],
-  shadowstep: [4, 5, 2, 7],
-  log:        [3, 6, 2, 7],
-  fireball:   [4, 5, 1, 7],
+  smoke:      [4, 8, 1, 0],
+  shadowstep: [4, 9, 2, 7],
+  log:        [3, 10, 6, 2],
+  fireball:   [4, 11, 1, 7],
 });
 
 function getStoryboardBeatIndex(prog) {
@@ -453,9 +459,10 @@ function getStoryboardBeatIndex(prog) {
 }
 
 /**
- * Map a 60fps evaluated clip/idle pose onto one of the 8 illustrated manga sprite frames (`0..7`):
+ * Map a 60fps evaluated clip/idle pose onto one of the 12 illustrated manga sprite frames (`0..11`):
  *   0: idle_neutral  | 1: idle_blink   | 2: talk_smile  | 3: work_focus
  *   4: action_windup | 5: action_peak  | 6: shock_panic | 7: celebrate_star
+ *   8–11: four additional role-specific action poses
  *
  * Uses deliberate 4-beat anime storyboard timing (`~1.25s–1.57s` hold per expressive pose,
  * crisp `0.16s` natural idle eye-blinks) with ZERO rapid frame flickering or strobing.
@@ -1140,14 +1147,14 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
 /**
  * Draw one 60fps animated frame of an illustrated manga avatar onto `ctx`.
  * - Primary path: composites the theme-adaptive backdrop + rim halo, blits the pre-tinted
- *   4×2 manga anim sprite cell (`0..7`) with silky Live2D-style breathing, gentle sway,
+ *   4×3 manga anim sprite cell (`0..11`) with silky Live2D-style breathing, gentle sway,
  *   and a soft 180ms pose-entry settle (strictly unflipped `scaleX > 0`, zero twitching/jitter!),
  *   plus tasteful corner-anchored manga comic FX overlays.
  * - Intermediate fallback (portrait loaded, anim sheet still decoding): applies the same gentle
  *   Live2D breathing/sway to the crisp tinted portrait bust so there is zero pop!
  * - Pre-load / headless Node fallback: delegates cleanly to lightweight procedural vector rendering.
  *
- * Returns the selected manga frame index (`0..7`).
+ * Returns the selected manga frame index (`0..11`).
  */
 export function evaluateMangaClipLite(clipObj, elapsedMs) {
   if (!clipObj?.points?.length || !clipObj.ts?.length) return DEFAULT_POSE;
@@ -1237,12 +1244,13 @@ export function drawMangaAvatarCanvas(ctx, roleInput, hex = "#3878fb", poseInput
   const breathSx = 1 - breath * 0.004;
   const breathSy = 1 + breath * 0.008;
 
-  // Gentle sinusoidal head/body sway (`rot <= ±0.032 rad`, `offsetX <= ±1.15px`, `offsetY <= ±1.6px`)
+  // The new close-ups fill the tile. Keep sway small so the gaze stays near
+  // the same spot between frames, especially on 28–40px chat icons.
   const swayPrimary = Math.sin(timeSec * 1.35);
   const swaySecondary = Math.sin(timeSec * 0.72 + 0.9);
-  const rotRad = clamp((swayPrimary * 0.024 + swaySecondary * 0.008) * energy, -0.035, 0.035);
-  const offsetX = clamp((swayPrimary * 0.85 + swaySecondary * 0.3) * energy, -1.4, 1.4) * u;
-  const swayY = (-breath * 1.15 + Math.cos(timeSec * 1.35) * 0.45) * energy;
+  const rotRad = (swayPrimary * 0.015 + swaySecondary * 0.005) * energy;
+  const offsetX = (swayPrimary * 0.42 + swaySecondary * 0.14) * energy * u;
+  const swayY = (-breath * 0.55 + Math.cos(timeSec * 1.35) * 0.18) * energy;
 
   // Soft 180ms ease-out pose-entry settle (`1.035 -> 1.0`, zero bounce or jitter!)
   let popScale = 1;
@@ -1267,12 +1275,13 @@ export function drawMangaAvatarCanvas(ctx, roleInput, hex = "#3878fb", poseInput
   const sy = Math.abs(clamp(breathSy * popScale, 0.99, 1.05));
 
   const pivotX = size * 0.5;
-  const pivotY = size * 0.94;
-  // Slightly inset draw box (96%) so breathing & gentle sway keep clean headroom inside rounded cards.
-  const drawW = size * 0.96;
-  const drawH = size * 0.96;
+  const pivotY = size * 0.5;
+  // Leave 3% bleed on each side for rotation, breathing and translation.
+  // Otherwise the cropped shoulders and hats float off the canvas edges.
+  const drawW = size * 1.06;
+  const drawH = size * 1.06;
   const drawX = -drawW * 0.5;
-  const drawY = -drawH + size * 0.05;
+  const drawY = -drawH * 0.5;
 
   ctx.imageSmoothingEnabled = true;
   if ("imageSmoothingQuality" in ctx) ctx.imageSmoothingQuality = size <= 96 ? "medium" : "high";
@@ -1284,12 +1293,12 @@ export function drawMangaAvatarCanvas(ctx, roleInput, hex = "#3878fb", poseInput
   ctx.scale(sx, sy);
 
   if (animSheet && animPair) {
-    const cols = animPair.cols || 4;
-    const rows = animPair.rows || 2;
+    const cols = animPair.cols;
+    const rows = animPair.rows;
     const cw = animSheet.width / cols;
     const ch = animSheet.height / rows;
     const col = frameIdx % cols;
-    const row = Math.floor(frameIdx / cols) % rows;
+    const row = Math.floor(frameIdx / cols);
     ctx.drawImage(animSheet, col * cw, row * ch, cw, ch, drawX, drawY, drawW, drawH);
   } else if (portraitBust) {
     ctx.drawImage(portraitBust, 0, 0, portraitBust.width, portraitBust.height, drawX, drawY, drawW, drawH);

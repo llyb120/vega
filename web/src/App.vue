@@ -749,8 +749,8 @@ function showTasks(filter = "") {
   employeeTab.value = "tasks";
 }
 const employeeGroups = computed(() => [
-  { key: "mine", label: "我的热心市民", entries: employees.value.filter(e => e.mine) },
-  { key: "shared", label: "共享给我", entries: employees.value.filter(e => !e.mine) },
+  { key: "mine", entries: employees.value.filter(e => e.mine) },
+  { key: "shared", label: "我的朋友", entries: employees.value.filter(e => !e.mine) },
 ].filter(g => g.entries.length));
 const myEmployees = computed(() => employees.value.filter((employee) => employee.mine));
 const labels = {
