@@ -172,6 +172,13 @@ export async function taskDialogSource(store: Store, profile: Pick<Profile, "own
 export function taskCreator(task: Pick<Task, "creatorId" | "group">, ownerId: string) {
   return task.creatorId || (task.group?.requester.kind === "user" ? task.group.requester.id : ownerId);
 }
+
+/** A task runs as the owner, but the relationship belongs to the person who asked. */
+export function taskConversationUser(task: Pick<Task, "creatorId" | "group">, ownerId: string) {
+  if (task.group) return task.group.requester.kind === "user" ? task.group.requester.id : undefined;
+  return taskCreator(task, ownerId) || undefined;
+}
+
 export function taskTag(task: Pick<Task, "tag" | "group">, share?: BotShare) {
   // An explicit empty tag is an intentional removal of the default group tag.
   if (task.tag !== undefined) return task.tag;

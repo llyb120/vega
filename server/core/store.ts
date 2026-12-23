@@ -169,6 +169,8 @@ export type TaskInputProjection = {
 };
 
 export type Message = {
+  /** Host-selected visual for this assistant reply. Not a file or model input. */
+  sticker?: import("../../shared/employee-stickers").ChatSticker;
   /** ACP repair metadata; absent for previously cached receipts. Indices are 1-based. */
   acpRejected?: number[] | "all";
   seq?: number;

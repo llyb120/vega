@@ -1,5 +1,5 @@
 import { projectHostReceipt } from "./model-receipt";
-import { activeBotMember } from "./bot-sharing";
+import { activeBotMember, taskConversationUser } from "./bot-sharing";
 import { correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
 import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { tracedFlowCall } from "./flow-calls";
@@ -158,7 +158,8 @@ function artifactSummaryMessage(artifact: TriggerArtifact, rawText: string) {
 }
 import { assert, clip, Redactor, ResponseByteLimitError, sleep, type Obj } from "./util";
 import { usageScope } from "./request-usage";
-import { buildHiddenToneHint, flushSoulUpdates, isTechnicalCorrection, queueObserveUserMessage } from "./soul";
+import { replyMatchesCue, socialCue } from "./chat-reactions";
+import { reserveChatSticker, buildHiddenToneHint, flushSoulUpdates, isTechnicalCorrection, queueObserveUserMessage } from "./soul";
 import { TownSimulation } from "./town-sim";
 import { buildTownChatContext, clearEmployeeEpisodic } from "./town-memory";
 
@@ -2637,6 +2638,8 @@ export class Engine {
       }
     };
     let dmTurnUserSeq = 0;
+    let dmReaction: ReturnType<typeof socialCue>;
+    let dmObservation: Promise<void> | undefined;
     let dmTurnTopicTaskId: string | undefined;
     const dmTurnTaskIds = new Set<string>();
     const dmCreatedIds = new Set<string>();
@@ -3385,6 +3388,11 @@ export class Engine {
             }
             if (worker && !session.taskId && !session.groupId && latestChat?.seq && latestChat.seq !== dmTurnUserSeq) {
               dmTurnUserSeq = latestChat.seq;
+              dmReaction = dmActor && dmHumanSeq === latestChat.seq && latestChat.actorId === dmActor &&
+                !latestChat.runtime && !latestChat.group && !latestChat.newTask && !latestChat.tagCommand &&
+                !latestChat.taskRefs?.length && !latestChat.quote && !latestChat.topicTaskId && !latestChat.taskNoticeId &&
+                !latestChat.files?.length && !latestChat.images?.length && !latestChat.assistChoice
+                ? socialCue(latestChat.text || "") : undefined;
               dmTurnTopicTaskId = latestChat.topicTaskId;
               dmTurnTaskIds.clear();
               dmCreatedIds.clear();
@@ -3394,10 +3402,10 @@ export class Engine {
               soulObservedSeq = latestUser.seq;
               townPrivateUserText = String(latestUser.text || "");
               void this.town?.observePrivateChatStart(worker.employeeId).catch(() => {});
-              void queueObserveUserMessage(this.store, {
+              dmObservation = queueObserveUserMessage(this.store, {
                 employeeId: worker.employeeId,
                 ownerId: employeeProfile?.ownerId || session.ownerId,
-                userId: latestUser.actorId || employeeProfile?.ownerId || session.ownerId,
+                userId: latestUser.actorId || dmActor || employeeProfile?.ownerId || session.ownerId,
                 text: String(latestUser.text || ""),
                 channel: "private",
               });
@@ -3658,18 +3666,17 @@ export class Engine {
           rulesInitialized = true;
           if (!session.phaseRole && worker && employeeProfile) {
             const toneUserId = session.taskId
-              ? assigned?.group
-                ? assigned.group.requester.kind === "user" ? assigned.group.requester.id : undefined
-                : employeeProfile.ownerId || session.ownerId
+              ? assigned ? taskConversationUser(assigned, employeeProfile.ownerId) : employeeProfile.ownerId || session.ownerId
               : session.groupId
                 ? latestChat?.group?.from?.kind === "user" ? latestChat.group.from.id : undefined
-                : latestChat?.actorId || employeeProfile.ownerId || session.ownerId;
+                : latestChat?.actorId || dmActor || employeeProfile.ownerId || session.ownerId;
             const toneChannel = session.taskId ? "task" : session.groupId ? "group" : "private";
             const toneHint = await buildHiddenToneHint(this.store, {
               employeeId: worker.employeeId,
               ownerId: employeeProfile.ownerId,
               userId: toneUserId,
               channel: toneChannel,
+              userText: toneChannel === "private" ? latestChat?.text : undefined,
             }).catch(() => "");
             if (toneHint) dynamic += "\n" + toneHint;
             // Living-town context tail: strictly private 1v1 chat ONLY (never task/phase/group) & change-gated.
@@ -3714,7 +3721,7 @@ export class Engine {
           const media = await tools!.context.state();
           nativeFallback = !!media.videoNativeFallback;
           return Promise.all(canonicalView.map(async (m, index) => {
-            if (m.cliActivity || m.diagnostics) { const { cliActivity, diagnostics, ...rest } = m; m = rest; }
+            if (m.cliActivity || m.diagnostics || m.sticker) { const { cliActivity, diagnostics, sticker, ...rest } = m; m = rest; }
             if (m.images?.length) m = this.applyImageOverrides(m, media.sanitizedImages);
             if (m.role === "tool" && m.privateResultRef && !m.error) {
               let secret = secrets.get(m.privateResultRef);
@@ -4149,17 +4156,30 @@ export class Engine {
           reply = { ...reply, text: dmAcknowledgement };
         }
         dmAcknowledgement = "";
+        // Strip provider metadata before both persistence and the live event.
+        if (reply.sticker) { const { sticker, ...clean } = reply; reply = clean; }
         const { finishReason: _rawFinishReason, diagnostics: _rawDiagnostics, ...replyWithoutDiag } = reply;
         const dmReplyToSeq = isEmployeeDm && dmTurnUserSeq > 0 ? dmTurnUserSeq : undefined;
         const dmTopicTaskId = isEmployeeDm
           ? (dmCreatedIds.size ? (dmCreatedIds.size === 1 ? [...dmCreatedIds][0] : undefined) : dmTurnTopicTaskId ?? (dmTurnTaskIds.size === 1 ? [...dmTurnTaskIds][0] : undefined) ?? (matched.length === 1 ? matched[0].id : undefined))
           : undefined;
+        const reaction = isEmployeeDm && dmReaction && !dmTopicTaskId && !dmTurnTaskIds.size && !dmCreatedIds.size &&
+          !state.phase && !state.steer.length && !reply.calls?.length && !reply.error && !reply.images?.length &&
+          !reply.files?.length && !reply.preview && reply.role === "assistant" &&
+          (!safeFinishReason || /^(stop|end_turn|complete|completed)$/i.test(safeFinishReason)) &&
+          replyMatchesCue(dmReaction, reply.text || "") ? dmReaction : undefined;
+        dmReaction = undefined; // No follow-up after a tool call, dispatch or approval.
+        if (reaction) await dmObservation;
         // Serialize the generation check with the append; a delete may commit
         // while the model request or output preparation is awaiting I/O.
         const savedReply = await this.store.transaction(async () => {
           if (!await tools!.context.retirementUnchanged(historyGeneration)) return;
+          const sticker = reaction && dmActor && employeeProfile && !state.steer.length
+            ? await reserveChatSticker(this.store, employeeProfile.id, dmActor, employeeProfile.avatar, reaction)
+            : undefined;
           return this.store.append(key, {
             ...redactMessage(replyWithoutDiag, redact),
+            ...(sticker ? { sticker } : {}),
             ...(safeFinishReason ? { finishReason: safeFinishReason } : {}),
             ...(replyDiagnostics ? { diagnostics: replyDiagnostics } : {}),
             agentPhase: state.phase,
@@ -4178,6 +4198,7 @@ export class Engine {
           {
             ...reply,
             ...(savedReply.seq ? { seq: savedReply.seq, at: savedReply.at } : {}),
+            ...(savedReply.sticker ? { sticker: savedReply.sticker } : {}),
             ...(dmReplyToSeq ? { replyToSeq: dmReplyToSeq } : {}),
             ...(dmTopicTaskId ? { topicTaskId: dmTopicTaskId } : {}),
           },

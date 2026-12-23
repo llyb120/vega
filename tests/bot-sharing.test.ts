@@ -14,6 +14,7 @@ import { initialize, createShutdownLifecycle } from "../server/core/application"
 import authMiddleware from "../server/middleware/auth";
 import apiHandler from "../server/routes/api/[...path]";
 import { sleep } from "../server/core/util";
+import { ensureBond } from "../server/core/soul";
 import { BOT_ARCHIVE, migrateBotGroups, getShare } from "../server/core/bot-sharing";
 import { BOT_RESTORED, botMigration, rollbackBotGroups } from "../server/core/bot-group-migration";
 import { eventAllowed } from "../server/core/http-auth";
@@ -272,7 +273,11 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   };
   await employee.update(s => { employee.task(s, task.id).status = "running"; });
   employee.busy.set(task.id, { computer: false, session: "" });
+  const ownerBefore = await ensureBond(store, bot.id, user.id, true);
+  const aliceBefore = await ensureBond(store, bot.id, alice.id, false);
   await employee.run(employee.task(await employee.state(), task.id));
+  assert.equal((await ensureBond(store, bot.id, user.id, true)).tasksDone, ownerBefore.tasksDone);
+  assert.equal((await ensureBond(store, bot.id, alice.id, false)).tasksDone, aliceBefore.tasksDone + 1);
   assert.equal(await count(al.session.id, "开始处理"), 0);
   assert.equal(await count(al.session.id, "进度只给创建人"), 1);
   assert.equal(await count(myChat, "进度只给创建人"), 0);
