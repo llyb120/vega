@@ -904,7 +904,7 @@ onBeforeUnmount(() => {
   .chat-message { margin-bottom: 16px; }
   .chat-message.continued { margin-top: -12px; }
   .chat-message.continued .chat-heading { top: -16px; }
-  .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 78%); }
+  .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 580px); }
   .user .chat-content { max-width: 84%; }
   .user.authored .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 78%); }
 }

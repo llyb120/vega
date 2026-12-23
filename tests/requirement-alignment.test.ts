@@ -7,14 +7,15 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
-import { addUnderstanding, alignmentContext, currentUnderstanding, requirementView, supportsAlignment } from "../server/core/requirement-alignment";
+import { addUnderstanding, alignmentContext, alignmentMessage, currentUnderstanding, requirementView, supportsAlignment } from "../server/core/requirement-alignment";
 import { codingAdviserScope } from "../server/core/coding-adviser-gate";
 import { buildPhaseContextBrief } from "../server/core/phase-context";
 
 const actor = { source: "ui_control" as const, actorId: "owner" };
-const interpretation = { goal: "按需求聚合任务", assumptions: "暂按同一群处理", constraints: "保留执行记录",
+const interpretation = { goal: "按需求聚合任务", finding: "报告散落在不同阶段，用户需要一个入口查看全部报告。", assumptions: "暂按同一群处理", constraints: "保留执行记录",
   counterexample: "列表折叠后仍需逐条找报告", acceptance: "从同一入口找到所有阶段的报告" };
-const update = { ...interpretation, constraints: "保留执行记录和历史任务", change: "补上历史任务，不重做已核验部分" };
+const update = { ...interpretation, constraints: "保留执行记录和历史任务", change: "补上历史任务，不重做已核验部分",
+  acceptance: "在同一入口能找到当前和历史任务的各阶段报告" };
 const call = (id: string, name: string, args: Record<string, unknown>): Message =>
   ({ role: "assistant", calls: [{ id, name, arguments: args }] });
 const done = () => call("done", "task_complete", { summary: "按需求聚合，集中查看各阶段报告。", evidence: "给出示例文案。", deliverableRefs: [] });
@@ -84,6 +85,60 @@ for (const mode of ["legacy","v2","trial"]) test("simple work stays single-turn 
   assert.equal(supportsAlignment(await store.session(task.workSession!)),offered);
   assert(!task.requirementHistory);
   assert.equal((await notices()).length,0);
+});
+
+test("understanding notices distinguish a decision from a restatement and show the counterexample", async t => {
+  const {emp,id} = await fixture(t);
+  const task = (await emp.findTask(id))!;
+  const first = addUnderstanding(task, {...interpretation,preview:"测试后截图"})!;
+  const message = alignmentMessage(first);
+  assert.ok(message.includes(interpretation.finding) && message.includes(interpretation.counterexample));
+  assert.ok(message.includes(interpretation.acceptance));
+  assert.doesNotMatch(message,/测试后截图|保留执行记录|暂按同一群/);
+  const reworded = addUnderstanding(task, {...interpretation,goal:"按需求整理任务"})!;
+  assert.equal(alignmentMessage(reworded, first), "");
+  task.revision = (task.revision || 0) + 1;
+  const decision = addUnderstanding(task, {...reworded,change:"归档的阶段也能找到，已删除的仍不可见。"})!;
+  assert.equal(currentUnderstanding(task)?.change, decision.change);
+  assert.equal(alignmentMessage(decision, first), "");
+  assert.equal(addUnderstanding(task, decision), undefined);
+  const amended = addUnderstanding(task, update)!;
+  assert.equal(alignmentMessage(amended, first), "**需求理解 · V4**\n\n" + update.change + "\n\n" + update.acceptance);
+  const question = addUnderstanding(task, interpretation, "是否包含历史？")!;
+  assert.equal(alignmentMessage(question, decision), "");
+  const echo = addUnderstanding(task, {...interpretation, finding: interpretation.goal})!;
+  assert.equal(alignmentMessage(echo), "");
+});
+
+test("source discovery can register a plan first, silent alignment still reaches the audit", async t => {
+  const {engine,enable,run,notices,log} = await fixture(t);
+  await enable();
+  const plan = [{content:"查看来源",status:"in_progress"},{content:"整理",status:"pending"}];
+  let turn = 0, audited = false;
+  engine.providers.chat = async (_m,_s,_r,_d,_a,_e,_k,_c,_defer,_scope,scene) => {
+    if (scene === "delivery-review") {
+      const packet = JSON.parse(_r[0].text!);
+      audited = packet.alignment.understanding.counterexample === interpretation.counterexample;
+      return reply({passed:true,basis:"receipts",refs:[packet.receipts[0].ref],missing:[]});
+    }
+    switch (++turn) {
+      case 1: return call("prepare","task_progress",{message:"先看来源",plan});
+      case 2: return call("source","read",{path:join(process.cwd(),"web/src/task-status.js")});
+      case 3: return call("premature","task_progress",{message:"初稿",stepOutput:{step:1,text:"还未对齐"}});
+      case 4: return call("snapshot","task_progress",{message:"记录范围",alignment:{...interpretation,finding:undefined},
+        plan:plan.map(p=>({...p,status:"completed"}))});
+      case 5: return done();
+      default: throw Error("unexpected retry");
+    }
+  };
+  const task = await run(), rows = await log();
+  const replies = rows.filter(m=>m.name === "task_progress");
+  assert.doesNotMatch(replies[0].text!,/alignment_needed/);
+  assert.match(replies[1].text!,/alignment_needed/);
+  assert.equal(task.status,"done",JSON.stringify(rows.slice(-4).map(m=>m.text?.slice(-190))));
+  assert.equal(task.stepOutputs?.length || 0,0);
+  assert.equal((await notices()).length,0);
+  assert.equal(audited,true);
 });
 
 test("alignment persists once, sends a draft without stopping, steers the original task and audits the new interpretation",async t => {
@@ -246,9 +301,9 @@ test("coding consult checks goal and counterexample first; planner and auditor s
     }
     switch(++n){
       case 1: return call("early","consult",{role:"planner",question:"开始规划"});
-      case 2: return call("scope","task_progress",{message:"明确目的",alignment:interpretation});
-      case 3: return call("planner","consult",{role:"planner",question:"按当前需求规划"});
-      case 4: return call("read","read",{path:join(process.cwd(),"web/src/task-status.js")});
+      case 2: return call("read","read",{path:join(process.cwd(),"web/src/task-status.js")});
+      case 3: return call("scope","task_progress",{message:"明确目的",alignment:interpretation});
+      case 4: return call("planner","consult",{role:"planner",question:"按当前需求规划"});
       case 5: return done();
       default: throw Error("extra turn");
     }

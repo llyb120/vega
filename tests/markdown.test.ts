@@ -22,6 +22,17 @@ import {
   turnStats,
 } from "../web/src/conversation.js";
 
+test("chat tones only decorate deliberate leading bold labels, leaving prose, code and links alone", () => {
+  const html = renderMarkdown("**需求理解 · V3**\n\n- **已验证** 打开列表\n- **未通过** 跳转\n\n**容易漏掉** 数据来源\n\n**待确认** 适用范围").html;
+  assert.match(html, /class="md-brief">需求理解 · V3/);
+  assert.match(html, /class="md-ok">已验证/);
+  assert.match(html, /class="md-danger">未通过/);
+  assert.match(html, /class="md-warn">容易漏掉/);
+  assert.match(html, /class="md-warn">待确认/);
+  for (const text of ["尚未通过", "只有 **已验证** 的项", "**已验证的部分**", "`**已验证**`", "[**待确认**](https://example.com)", "**风险 <i>**"])
+    assert.doesNotMatch(renderInline(text), /class="md-|<i>/);
+});
+
 test("a planner hold is neither an executed write nor a tool failure", () => {
   const blocked = Object.freeze({role:"tool", name:"write", codingGate:true, error:true,
     codingAdvice:{role:"planner",status:"planned"},text:'{"executed":false,"code":"coding_plan_ready"}'});

@@ -223,14 +223,15 @@ export function employeeTools(ctx: ToolContext): Tool[] {
   if (task) {
     const alignment = ctx.asyncCoordinator && ctx.alignmentV1 && !ctx.computer ? {
       alignment: obj({
-        goal: str("用户想看到的效果，说明解决什么问题", { minLength: 1, maxLength: 240 }),
+        goal: str("具体要改变的行为与范围，不写执行步骤", { minLength: 1, maxLength: 240 }),
+        finding: str("有值得用户核对的新判断才填。用一两句说清已知现象和它对需求的含义。材料未读、仅复述或无变化时省略，不发聊天卡。", { minLength: 1, maxLength: 200 }),
         constraints: str("用户明确提出的限制和必须保留的行为", { minLength: 1, maxLength: 400 }),
         assumptions: str("尚未确认、可逆的假设，不作为硬条件", { minLength: 1, maxLength: 240 }),
         counterexample: str("一个表面通过但用户问题依然存在的具体反例", { minLength: 1, maxLength: 240 }),
-        acceptance: str("如何观察真实效果并排除反例", { minLength: 1, maxLength: 400 }),
+        acceptance: str("写清在什么情况下应该看到什么结果。多项用 Markdown 短列表，每项用 **短标题** 标明对象", { minLength: 1, maxLength: 400 }),
         preview: str("高成本任务最早可供判断方向的样本或预览，用 stepOutput 发出", { minLength: 1, maxLength: 160 }),
-        change: str("修订时说明新增、取消、可复用和需要重验的部分", { minLength: 1, maxLength: 240 }),
-      }, ["goal", "counterexample", "acceptance"], "仅在需求对齐启用时填写。提交完整理解，内容会向任务原受众展示。不要放入隐私、凭据或内部推理。"),
+        change: str("修订时仅写选择带来的行为或范围变化，不抄用户答复。首次和无实质变化时省略", { minLength: 1, maxLength: 240 }),
+      }, ["goal", "counterexample", "acceptance"], "可先登记计划，读到关键材料后再提交完整理解。只向原受众展示有新增判断的差异。不得含隐私、凭据或内部推理。"),
     } : {};
     out.push(tool("task_progress",
       "保存当前任务进度与计划（message ≤400 字；plan 1–50 步，总计 ≤8000 字，整体替换旧计划）。完整替换当前任务计划；推进时保留步骤原文、只更新状态。明确的外部等待或确认用 gate 和 dependsOn 建模。stepOutput 仅用于需要单独导出的成果。不结束本轮；回执 outlineReviewRequired=true 时交付前逐项复核 changedSteps。",

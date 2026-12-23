@@ -775,11 +775,13 @@ export class CodingAdviserGate {
       const multiStep = calls.some(c => c.name === "task_progress" && c.arguments.plan?.length > 1);
       const needsUnderstanding = !currentUnderstanding(task) && (multiStep || coding || task.plan?.length > 1 || task.requirementHistory?.length);
       if ((writesUnderstanding || needsUnderstanding) && await alignmentProfile(this.store, this.root, task)) {
+        // A plan can be needed to obtain the very material that defines the task.
+        // Staging a deliverable is different from registering that plan.
         const implementing = hasConsult || calls.some(c => !isPrePlanAllowedCall(c, windows));
         if (writesUnderstanding && implementing)
           return blocked("alignment_batch", "请先单独提交需求理解，可同批只读探查。随后再咨询规划器、实施或交付。");
-        if (!writesUnderstanding && (multiStep || implementing))
-          return blocked("alignment_needed", "先用 task_progress.alignment 说明用户目标 goal、反例 counterexample 和验收 acceptance。关键方向无法查清时用 task_ask_user 并给出选项。");
+        if (!writesUnderstanding && (implementing || calls.some(c => c.name === "task_progress" && c.arguments.stepOutput)))
+          return blocked("alignment_needed", "先读取关键材料，拿到相关回执再用 task_progress.alignment 说明预期行为、反例和可观察的验收结果。有新判断才填 finding。只有关键方向无法查清时才请用户决定。");
       }
     }
     if (hasConsult) {
