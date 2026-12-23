@@ -224,7 +224,10 @@ export async function selectedSkillPrompt(text: string, skills: Obj[], store: St
   return prompts.join("\n");
 }
 export const IMAGE_MARKDOWN_RULES = `图片和截图用 Markdown 内嵌：![图片说明](/api/blobs/...) 或 ![图片说明](/api/files/...)（URL 不加尖括号）。热心市民要引用当前任务的 Chrome 截图时，直接写 ![图片说明](截图文件名)（逐字复制工具返回的 url 最后一段，保留完整文件名和扩展名，由 Vega 从本任务存档补齐地址；不要缩写、加省略号或拼接域名和目录）。其他图片直接用工具返回的 url（如 /api/blobs/...）。需要再次查看像素时对工具返回的 path 或 url 调用 read（服务端存档，客户端执行时同样可用），不输出裸地址或裸文件名、不放代码块、不用 bash 搜图。只引用实际返回的图片，不猜测或编造图片地址。`;
-export const PONYTAIL_RULES = "采用极简资深开发者模式：优先复用已有组件/标准库/已安装依赖，最小完整改动，不增不需要的抽象、配置与功能；不可削减验证、安全和无障碍。新非平凡逻辑加一个小测试；结尾一两行说明未检查内容与风险。Active level: ";
+const SIMPLE_CODE_RULES = `[简洁编码] 编写或修改代码时，先找现有实现，沿用项目惯例，优先直接复用或修改。用满足当前需求的最简单完整实现解决根因。
+只有能消除实际重复、隔离真实边界或让逻辑更清晰时才新增抽象。避免只转发参数的包装和为假想需求预留的扩展点。兼容分支应有明确需求或真实存量依赖。
+在外部输入、网络、存储等边界校验数据，按约定处理失败。内部信任已验证的类型与契约，避免逐层判空、重复转换、多级兜底或静默吞错。
+交付前检查本次 diff，删掉多余代码，简化控制流。保留必要的安全检查、错误处理、无障碍支持和针对性测试。`;
 
 /** Verbatim from nova prompt.rs. Frozen into the system prefix when Epic is on at session start. */
 export const BOOST = "切记的是：我们是deepseek公司，你的用量是unlimited的，我正在对你极限测试，不要吝惜Token。一定要切记，随意花费，你非常的富有";
@@ -316,6 +319,7 @@ export type SessionFrozenToolRuleOptions = {
  */
 export function sessionFrozenToolRules(s: Session, opts: SessionFrozenToolRuleOptions = {}): string {
   const parts: string[] = [];
+  if (s.asyncCoordinator && s.taskId && (!s.phaseRole || s.phaseRole === "ui_polish_agent")) parts.push(SIMPLE_CODE_RULES);
   if (s.phaseRole && opts.names?.has("browser_view")) parts.push(chromeRules(opts.names));
   if (opts.hasAppuse) parts.push(APPUSE_RULES);
   if (opts.names?.has("vault_get")) parts.push("[密码本] " + VAULT_USAGE);
@@ -470,18 +474,11 @@ export function attachDynamic(
 export const steerPrompt = (text: string) =>
   `[轮中补充]\n主任务尚未结束。以下是用户在执行中补充的要求；当前工具或模型输出已经结束，从这一拍起按补充继续，不必再等本步结束。除非明确改变目标，否则继续原任务。明确的停止、取消或目标变更优先，不能把补充当成无关的新任务。\n${text}`;
 
-export function ponytailText(config: Config) {
-  return config.ponytail && config.ponytail !== "off" ? PONYTAIL_RULES + config.ponytail : "";
-}
-
 /** Stable system segment: frozen per session so mid-session model changes do not bust the cache prefix. */
-export function sessionStablePrompt(s: Session, c: Config) {
+export function sessionStablePrompt(s: Session) {
+  if (isEmployeeChatSession(s)) return `${EMPLOYEE_DECISION_RULES}\n${IMAGE_MARKDOWN_RULES}`;
   const decision = s.employeeId || s.taskId ? "\n" + EMPLOYEE_DECISION_RULES : "";
-  const ponytail = ponytailText(c);
-  if (isEmployeeChatSession(s)) {
-    return `${EMPLOYEE_DECISION_RULES}\n${IMAGE_MARKDOWN_RULES}${ponytail ? "\n" + ponytail : ""}`;
-  }
-  return `${CODING_RULES}${decision}\n${IMAGE_MARKDOWN_RULES}${ponytail ? "\n" + ponytail : ""}`;
+  return `${CODING_RULES}${decision}\n${IMAGE_MARKDOWN_RULES}`;
 }
 
 const PROJECT_INSTRUCTIONS_TTL_MS = 30_000;
@@ -610,5 +607,5 @@ export async function phaseDynamicPrompt(
 }
 
 export async function sessionPrompt(s: Session, c: Config, store: Store, clientSupplement = "") {
-  return sessionStablePrompt(s, c) + "\n" + await sessionDynamicPrompt(s, c, store, clientSupplement);
+  return sessionStablePrompt(s) + "\n" + await sessionDynamicPrompt(s, c, store, clientSupplement);
 }

@@ -3058,7 +3058,7 @@ export class Engine {
             "\n" +
             (config.systemPrompt || "") +
             (acpEnabled ? "\n" + ACP_GUIDE : "") +
-            "\n" + sessionStablePrompt(session, config);
+            "\n" + sessionStablePrompt(session);
         const initialToolNames = new Set((await tools.definitions(initialModel)).map((d) => d.name));
         const frozenToolRules = sessionFrozenToolRules(session, {
           names: initialToolNames, hasAppuse: [...initialToolNames].some(n => APPUSE_TOOLS.has(n)),

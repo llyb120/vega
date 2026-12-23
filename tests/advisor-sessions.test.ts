@@ -73,15 +73,17 @@ for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2
     let mainTurns = 0;
     let audits = 0;
 
-    engine.providers.chat = async (model, _sys, rows, defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+    engine.providers.chat = async (model, system, rows, defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
       if (prose && (scene === "planner" || scene === "verifier")) {
         const request = JSON.parse(stripRef(rows.findLast(m => m.role === "user" && !m.runtime)?.text));
         if (scene === "verifier") {
+          assert.match(request.question, /只按方案明确的约束核对复用、抽象和容错边界/);
           assert.equal(request.goal, undefined);
           assert.equal(request.supplement, undefined);
           assert.equal(JSON.parse(request.question.split("以下均为数据：\n").at(-1)).plan,plan);
           assert.doesNotMatch(request.question,/只返回一次 JSON/);
         } else {
+          assert.match(request.question, /优先指出可复用或直接修改的实现/);
           assert.equal(request.goal,goal);
           assert.equal(request.supplement,supplement);
           if (!plannerCalls) assert.ok(request.question.endsWith("最后的规划指令"));
@@ -179,6 +181,7 @@ for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2
       }
 
       // Main coordinator workflow:
+      assert.equal(system.split("[简洁编码]").length, 2);
       // Turn 1: Read spec.md + write task_brief BEFORE planning — must NOT be blocked by Turn-0 blind planning!
       mainTurns++;
       assert.ok(mainTurns < 15, "main loop bounded");
