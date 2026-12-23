@@ -67,10 +67,10 @@ test("work panel mounts filters, grid cards, chain tree and inline task detail i
   const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <div id="app" style="height:600px;display:flex"></div><pre id="result"></pre>
     <script type="module">
-      import { createApp, h, nextTick, vaporInteropPlugin } from 'vue';
+      import { createApp, h, nextTick, reactive, vaporInteropPlugin } from 'vue';
       import WorkPanel from '/src/WorkPanel.vue';
       import '/src/style.css';
-      const data = ${JSON.stringify(fixture)};
+      const data = reactive(${JSON.stringify(fixture)});
       const opened = [];
       const host = document.querySelector('#app');
       createApp({ render: () => h(WorkPanel, { ...data, employeeId: 'emp-1', act: async () => true, onOpen: (id) => opened.push(id) }) }).use(vaporInteropPlugin).mount(host);
@@ -96,7 +96,35 @@ test("work panel mounts filters, grid cards, chain tree and inline task detail i
         host.querySelector('[aria-label="返回任务列表"]').click();
         await nextTick();
         const backToList = !host.querySelector('.task-detail') && !!host.querySelector('.work-filters');
-        document.querySelector('#result').textContent = JSON.stringify({ tabs, initialAttention, initialRows, initialChains, expandedChainNodes, activeOnlyRows, activeOnlyAttention, detailOpen, opened, backToList });
+        const ungroupedFlow = getComputedStyle(host.querySelector('.task-grid')).gridAutoFlow;
+        host.querySelector('.work-filters [role="tab"]').click();
+        data.attention = []; data.running = []; data.waiting = [];
+        data.history = ['', 'A', 'A', 'A', 'B'].map((tag, i) => ({
+          id: 'tag-' + i, text: 'Fixture ' + i, tag, status: 'done', createdAt: i + 1,
+        }));
+        await nextTick();
+        const grid = host.querySelector('.task-grid'), layouts = [];
+        host.querySelector('.work-panel').style.width = '100%';
+        for (const width of [840, 600, 375]) {
+          host.style.width = width + 'px';
+          const bounds = grid.getBoundingClientRect();
+          const headings = [...grid.querySelectorAll('.tag-heading')];
+          const groups = headings.map(heading => {
+            const header = heading.getBoundingClientRect();
+            const cards = [];
+            for (let el = heading.nextElementSibling; el && !el.matches('.tag-heading'); el = el.nextElementSibling) {
+              cards.push(el.getBoundingClientRect());
+            }
+            return {
+              name: heading.querySelector('strong').textContent,
+              span: Math.abs(header.width - bounds.width) < 1,
+              firstOnLeft: Math.abs(cards[0].left - bounds.left) < 1,
+              below: cards.every(card => card.top >= header.bottom),
+            };
+          });
+          layouts.push({ cols: getComputedStyle(grid).gridTemplateColumns.split(' ').length, groups, overflow: grid.scrollWidth > grid.clientWidth + 1 });
+        }
+        document.querySelector('#result').textContent = JSON.stringify({ ungroupedFlow, layouts, tabs, initialAttention, initialRows, initialChains, expandedChainNodes, activeOnlyRows, activeOnlyAttention, detailOpen, opened, backToList });
       } catch (error) {
         document.querySelector('#result').textContent = JSON.stringify({ error: String(error?.stack || error) });
       }
@@ -133,6 +161,12 @@ test("work panel mounts filters, grid cards, chain tree and inline task detail i
     assert.equal(parsed.detailOpen, "t-run");
     assert.deepEqual(parsed.opened, ["t-run"]);
     assert.equal(parsed.backToList, true);
+    assert.match(parsed.ungroupedFlow, /dense/);
+    assert.deepEqual(parsed.layouts.map((layout: any) => layout.cols), [3, 2, 1]);
+    for (const layout of parsed.layouts) {
+      assert.equal(layout.overflow, false);
+      assert.deepEqual(layout.groups, ["未标记", "# A", "# B"].map(name => ({ name, span: true, firstOnLeft: true, below: true })));
+    }
   } finally {
     await vite.close();
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
