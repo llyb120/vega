@@ -5743,7 +5743,9 @@ export class Employee {
           next: (version.preview ? "先交可判断方向的初稿，用 task_progress.stepOutput 发出，标明未验证部分，随后继续。 " : "") + nextHint };
         if (content && !t.silent && !t.novaVerify?.groupId) {
           const shared = await getShare(this.store, { id: this.employeeId, ownerId });
-          if (shared && (!t.group || shared.sources.includes(t.group.groupId)) && shared.members.some(m => m.access !== "revoked")) {
+          // An archived personal room has a source but no other members.
+          if (shared && (t.group ? shared.sources.includes(t.group.groupId)
+            : shared.sources.length > 0 || shared.members.some(m => m.access !== "revoked"))) {
             // Keep one live progress message per task revision, independent of the
             // final receipt. Refreshes update it in place instead of flooding the DM.
             const taskNoticeId = partialDigest([this.employeeId, t.id, t.revision, "progress"]);

@@ -155,11 +155,21 @@ export async function tagCommand(store: Store, session: Session, userId: string,
   });
 }
 
-/** One immutable source row may be linked to several explicitly addressed BOTs.
- * Do not infer from proximity, similar text or the BOT owner's identity. */
+/** Explicit mentions, replies and task references can identify multiple recipients.
+ * Only infer a missing recipient when the room itself has a single possible one. */
 export function indexGroupDialogs(rows: readonly Readonly<Message>[], tasks: { employee: string; task: Task }[],
-  bots: { id: string; name: string }[], users: string[]) {
+  bots: Pick<Profile, "id" | "ownerId" | "name">[], group: Pick<Group, "users" | "employees">) {
+  const { users } = group;
   const botIds = new Set(bots.map(b => b.id)), members = new Set(users);
+  // An old multi-user room can now list just its owner after people have left.
+  // Evidence of other speakers must disable implicit assignment of unlinked turns.
+  const foreign = (author?: Message["author"]) => author &&
+    !(author.kind === "user" ? members : botIds).has(author.id);
+  const personal = users.length === 1 && bots.length === group.employees.length &&
+    bots.every(b => b.ownerId === users[0]) &&
+    !tasks.some(({ employee, task }) => !botIds.has(employee) || foreign(task.group?.requester)) &&
+    !rows.some(row => foreign(row.author) || foreign(row.quote?.author) || (row.actorId && !members.has(row.actorId)));
+  const soleBot = personal && bots.length === 1 ? bots[0].id : undefined;
   const bySeq = new Map(rows.map(m => [m.seq, m]));
   const index = new Map<string, Map<string, Set<number>>>();
   const taskById = new Map(tasks.map(t => [t.task.id, t]));
@@ -170,8 +180,11 @@ export function indexGroupDialogs(rows: readonly Readonly<Message>[], tasks: { e
     if (!map.has(user)) map.set(user, new Set());
     map.get(user)!.add(seq);
   }
-  const sender = (row?: Readonly<Message>) => row?.role === "user" && row.author?.kind === "user" &&
-    (!row.actorId || row.actorId === row.author.id) ? row.author.id : undefined;
+  const sender = (row?: Readonly<Message>) => {
+    if (row?.role !== "user") return;
+    if (personal && !row.author && row.actorId === users[0]) return row.actorId;
+    if (row.author?.kind === "user" && (!row.actorId || row.actorId === row.author.id)) return row.author.id;
+  };
   for (const { employee, task } of tasks) {
     for (const seq of task.group?.sourceSeqs || []) add(employee, sender(bySeq.get(seq)), seq);
   }
@@ -182,12 +195,14 @@ export function indexGroupDialogs(rows: readonly Readonly<Message>[], tasks: { e
     const taskId = row.topicTaskId || (row.tasks?.length === 1 ? row.tasks[0].id : undefined) || row.quote?.taskId;
     const linked = taskId ? taskById.get(taskId) : undefined;
     if (user) {
+      if (soleBot) add(soleBot, user, row.seq);
       if (source?.author?.kind === "employee") add(source.author.id, user, row.seq);
       if (linked) add(linked.employee, user, row.seq);
       for (const ref of row.taskRefs || []) add(taskById.get(ref.id)?.employee || "", user, row.seq);
       for (const hit of parseMentions(row.text || "", bots)) add(hit.id, user, row.seq);
     } else if (row.role === "assistant" && row.author?.kind === "employee") {
       const bot = row.author.id;
+      if (personal) add(bot, users[0], row.seq);
       const who = sender(source);
       if (who && source) {
         add(bot, who, source.seq);
@@ -201,12 +216,35 @@ export function indexGroupDialogs(rows: readonly Readonly<Message>[], tasks: { e
   return index;
 }
 
-/** Keep old groups, messages, work sessions and task IDs unmodified. Only persist
- * grants and source sequence numbers. A committed archive marker prevents re-grants. */
+// A BOT previously used only in groups may have no owner DM. Establish it before
+// jobs resume: a nested chat creation during a task update can lose its session
+// pointer when the outer update writes back the old employee profile.
+async function ensureOwnerDialog(store: Store, bot: Profile) {
+  if (bot.chatSession) return;
+  const current = bot.id === "default" ? await store.get<Profile | undefined>("employee", undefined)
+    : await store.object<Profile>("employee", bot.id);
+  if (!current || current.ownerId !== bot.ownerId || current.chatSession) return;
+  const session = await store.newSession({
+    title: current.name, cwd: current.cwd, ownerId: current.ownerId, employeeId: bot.id,
+  });
+  current.chatSession = session.id;
+  if (bot.id === "default") await store.put("employee", current);
+  else await store.save("employee", bot.id, current);
+}
+
+type Archive = { session: string; name: string; through: number; ownerDialogsIndexed?: boolean };
+
+/** Keep old groups, messages, work sessions and task IDs unmodified.
+ * A committed archive marker prevents re-grants. */
 export async function migrateBotGroups(store: Store) {
   const groups = await store.objects<Group>("group");
   for (const group of groups) {
-    if (await store.object(BOT_ARCHIVE, group.id)) continue;
+    // Early upgrades already archived some personal groups without indexing
+    // unaddressed turns. Repair those indexes once, without replaying any grants.
+    const personal = group.users.length === 1 && group.employees.length > 0 &&
+      group.employees.every(e => e.ownerId === group.users[0]);
+    const archive = await store.object<Archive>(BOT_ARCHIVE, group.id);
+    if (archive && (!personal || archive.ownerDialogsIndexed)) continue;
     const profiles = await store.objectsByIds<Profile>("employee", group.employees.map(e => e.id));
     if (group.employees.some(e => e.id === "default")) {
       const p = await store.get<Profile | undefined>("employee", undefined);
@@ -221,7 +259,7 @@ export async function migrateBotGroups(store: Store) {
       return task.group?.groupId === group.id ? [{ employee: row.employee, task }] : [];
     });
     const rows = (await store.sharedMessages(group.session)).rows;
-    const index = indexGroupDialogs(rows, tasks, bots, group.users);
+    const index = indexGroupDialogs(rows, tasks, bots, group);
     const media: Record<string, ArchivedMedia> = {};
     const bySeq = new Map(rows.map(row => [row.seq, row]));
     for (const bot of bots) for (const [userId, seqs] of index.get(bot.id) || []) {
@@ -234,10 +272,12 @@ export async function migrateBotGroups(store: Store) {
         }
       }
     }
-    const roles = new Map((await store.all("SELECT id,role FROM web_users")).map(row => [row.id, row.role]));
+    const roles = new Map(personal ? [] : (await store.all("SELECT id,role FROM web_users")).map(row => [row.id, row.role] as const));
     await store.transaction(async () => {
-      if (await store.object(BOT_ARCHIVE, group.id)) return;
+      const marker = await store.object<Archive>(BOT_ARCHIVE, group.id);
+      if (marker && (!personal || marker.ownerDialogsIndexed)) return;
       for (const bot of bots) {
+        await ensureOwnerDialog(store, bot);
         const share: BotShare = await getShare(store, bot) ?? { ownerId: bot.ownerId, employeeId: bot.id, members: [], sources: [] };
         if (!share.sources.includes(group.id)) share.sources.push(group.id);
         for (const userId of group.users) {
@@ -249,7 +289,9 @@ export async function migrateBotGroups(store: Store) {
         await store.save(BOT_SHARE, bot.id, share);
       }
       if (Object.keys(media).length) await store.save("bot-group-media", group.id, media);
-      await store.save(BOT_ARCHIVE, group.id, { session: group.session, name: group.name, through: rows.at(-1)?.seq || 0 });
+      const record = marker ?? { session: group.session, name: group.name, through: rows.at(-1)?.seq || 0 };
+      if (personal) record.ownerDialogsIndexed = true;
+      await store.save(BOT_ARCHIVE, group.id, record);
     });
   }
 }
@@ -274,7 +316,7 @@ export async function dialogHistory(store: Store, share: BotShare, userId: strin
   for (const groupId of share.sources) {
     const seqs = await store.object<number[]>("bot-dialog-source", archiveKey(groupId, share.employeeId, userId));
     if (!seqs?.length) continue;
-    const archive = await store.object<{ session: string; name: string }>(BOT_ARCHIVE, groupId);
+    const archive = await store.object<Archive>(BOT_ARCHIVE, groupId);
     if (!archive) continue;
     for (let start = 0; start < seqs.length; start += 500) {
       const rows = await store.messagesBySeqs(archive.session, seqs.slice(start, start + 500));

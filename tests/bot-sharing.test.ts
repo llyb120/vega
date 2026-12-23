@@ -13,7 +13,7 @@ import { initialize, createShutdownLifecycle } from "../server/core/application"
 import authMiddleware from "../server/middleware/auth";
 import apiHandler from "../server/routes/api/[...path]";
 import { sleep } from "../server/core/util";
-import { migrateBotGroups, getShare } from "../server/core/bot-sharing";
+import { BOT_ARCHIVE, migrateBotGroups, getShare } from "../server/core/bot-sharing";
 import { eventAllowed } from "../server/core/http-auth";
 import { tagGroups } from "../web/src/task-tags.js";
 
@@ -261,4 +261,102 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   assert.deepEqual(await store.messages(archive), before);
   assert.deepEqual(await store.employeeTask(oldId), oldRow);
   assert.equal(await store.clientMessage(myChat, alice.id, command.clientMessageId), undefined);
+
+  await t.test("a personal room keeps its sole BOT private, including old messages and in-flight work", async () => {
+    headers = owner;
+    const solo = await post("/employees", { name: "云杉", cwd: dir });
+    const route = "/employees/" + solo.id;
+    const worker = await engine.employee.for(solo.id);
+    const room = await post("/groups", { name: "个人项目", employees: [solo.id] });
+    const session = (await engine.groups.get(room.id))!.session;
+    const author = { kind: "user" as const, id: user.id, name: "demo" };
+    const speaker = { kind: "employee" as const, id: solo.id, name: "云杉" };
+    const url = "/api/files/groups/" + room.id + "/attachments/solo/plan.txt";
+    await store.append(session, { role: "user", author, actorId: user.id, text: "未点名的问题",
+      files: [{ name: "plan.txt", url, size: 8, mime: "text/plain" }] });
+    await store.append(session, { role: "assistant", author: speaker, text: "未引用的回复" });
+    await store.append(session, { role: "user", actorId: user.id, text: "后来补充" });
+    const id = (await worker.execute("", { action: "add", kind: "todo", text: "个人任务" })).value.id;
+    await worker.updateTask(id, task => {
+      delete task.creatorId;
+      task.status = "running";
+      task.group = { groupId: room.id, name: room.name, hop: 0, byOwner: true, requester: author };
+    });
+    const original = await store.messages(session);
+    const taskBefore = await store.employeeTask(id);
+    assert.ok(!(await worker.profile()).chatSession);
+    await migrateBotGroups(store);
+    const ownerDM = (await worker.profile()).chatSession;
+    assert.ok(ownerDM);
+    await migrateBotGroups(store);
+    assert.equal((await worker.profile()).chatSession, ownerDM);
+    assert.equal((await employee.profile()).chatSession, myChat);
+    assert.deepEqual(await store.employeeTask(id), taskBefore);
+    assert.deepEqual((await getShare(store, await worker.profile()))?.members, []);
+    assert.deepEqual((await get(route + "/experience")).users, []);
+    assert.equal((await get("/employees")).filter((e: any) => e.id === solo.id && e.mine).length, 1);
+    assert.deepEqual((await get(route + "/legacy")).messages.map((m: any) => m.text),
+      ["未点名的问题", "未引用的回复", "后来补充"]);
+    const oldTask = (await get(route)).tasks.find((t: any) => t.id === id);
+    assert.equal(oldTask.tag, room.name);
+    assert.equal(oldTask.creatorId, user.id);
+    assert.equal(oldTask.group, undefined);
+    const parts = url.split("/").slice(3);
+    assert.ok(await instance.auth.canFile(user, parts));
+    assert.ok(!await instance.auth.canFile(alice, parts));
+    headers = aliceHeaders;
+    await get(route, 404);
+    assert.ok(!(await get("/employees")).some((e: any) => e.id === solo.id));
+    headers = owner;
+    // A chain title saves the entire profile. It must not lose the new DM pointer.
+    worker.busy.set(id, { computer: false, session: "" });
+    await worker.execute(id, { action: "progress", text: "个人进度", chainTitle: "个人项目" });
+    worker.busy.delete(id);
+    const dm = (await get(route + "/chat")).session.id;
+    assert.equal(dm, ownerDM);
+    assert.equal(await count(dm, "个人进度"), 1);
+    const request = { role: "assistant", text: "个人协助", delivery: true, taskNoticeId: "solo-ask",
+      tasks: [{ id, title: "个人任务", status: "waiting" }] };
+    for (let i = 0; i < 2; i++) await worker.toChat(dm, taskBefore!.task.group, request, false);
+    assert.equal(await count(dm, "个人协助"), 1);
+    const done = { ...request, taskNoticeId: "solo-done", text: "个人结论", tasks: [{ id, title: "个人任务", status: "done" }] };
+    for (let i = 0; i < 2; i++) await worker.toChat(dm, taskBefore!.task.group, done, false);
+    assert.equal(await count(dm, "个人结论"), 1);
+    assert.equal(await count(myChat, "个人协助"), 0);
+    assert.equal(await count(al.session.id, "个人协助"), 0);
+    assert.deepEqual(await store.messages(session), original);
+
+    // Multiple BOTs can have the same owner. Only an identified recipient gets a human message.
+    const pair = await post("/groups", { name: "个人协作", employees: [solo.id, bot.id] });
+    const pairSession = (await engine.groups.get(pair.id))!.session;
+    await store.append(pairSession, { role: "user", author, text: "不知道发给谁" });
+    await store.append(pairSession, { role: "user", author, text: "@山茶 单独核对" });
+    await store.append(pairSession, { role: "assistant", author: speaker, text: "云杉的进展" });
+    await store.append(pairSession, { role: "assistant", author: { kind: "employee", id: bot.id, name: "山茶" }, text: "山茶的进展" });
+    // Repair a marker from the initial migration without changing existing grants.
+    await store.save(BOT_ARCHIVE, pair.id, { session: pairSession, name: pair.name, through: await store.lastSeq(pairSession) });
+    const membersBefore = (await getShare(store, await employee.profile()))!.members;
+    await migrateBotGroups(store);
+    assert.deepEqual((await getShare(store, await employee.profile()))!.members, membersBefore);
+    const history = async (path: string) => (await get(path + "/legacy")).messages
+      .filter((m: any) => m.origin === pair.name).map((m: any) => m.text);
+    assert.deepEqual(await history(route), ["云杉的进展"]);
+    assert.deepEqual(await history(base), ["@山茶 单独核对", "山茶的进展"]);
+    assert.deepEqual((await getShare(store, await worker.profile()))?.members, []);
+
+    // A room that only became personal after someone left needs explicit attribution.
+    const changed = await post("/groups", { name: "曾经多人", employees: [solo.id], users: [alice.id] });
+    const priorSession = (await engine.groups.get(changed.id))!.session;
+    await store.append(priorSession, { role: "user", author: { kind: "user", id: alice.id, name: "alice" }, text: "成员的请求" });
+    await store.append(priorSession, { role: "assistant", author: speaker, text: "给成员的答复" });
+    await store.append(priorSession, { role: "user", author, text: "@云杉 我的请求" });
+    await engine.groups.removeUser(user, changed.id, alice.id);
+    await migrateBotGroups(store);
+    const mine = (await get(route + "/legacy")).messages.filter((m: any) => m.origin === changed.name);
+    assert.deepEqual(mine.map((m: any) => m.text), ["@云杉 我的请求"]);
+    assert.equal((await worker.profile()).chatSession, dm);
+    headers = aliceHeaders;
+    assert.deepEqual(await history(base), []);
+    await get(route, 404);
+  });
 });
