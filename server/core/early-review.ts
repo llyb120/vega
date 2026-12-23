@@ -7,6 +7,7 @@ import { coverageCycle, loadTaskBrief } from "./phase-context";
 import { framePinnedCommits } from "./frame-evidence";
 import { modelHistoryRows, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
 import { CITATION_RULE, ReviewReferences } from "./review-references";
+import { CLAIM_GUIDE, reviewedClaims, type ReviewedClaim } from "./review-claims";
 import { ReviewRequests, type ReviewAttempt, type ReviewRequest } from "./review-requests";
 import { CODING_ADVISER_GATE_KIND, REVIEW_LEDGER_KIND, type Call, type Message, type Session, type Store } from "./store";
 import type { Outcome } from "./tools";
@@ -58,6 +59,7 @@ export class EarlyReview {
   private sampled = new Set<string>();
   private batches = 0;
   private checked = new Map<string, Checked>();
+  private claims: { source: string; snapshot: string; items: ReviewedClaim[] }[] = [];
   private notices = new Map<number, { source: string; refs: string[]; items: string[] }>();
   private attempts: ReviewAttempt[] = [];
   private budgetError?: unknown;
@@ -246,7 +248,10 @@ export class EarlyReview {
     const raw = new Map<Proof, string>();
     const source = main ? "main" : id;
     const proofs = receipts(history.rows, source, after, raw, [], main ? framePinnedCommits(task) : undefined);
-    if (inventory) checkInventory(inventory, source, source, proofs, [], history.rows);
+    // Imported receipts belong to their own phase. A main seq with the same
+    // number cannot supply an expert's observation during a speculative check.
+    if (inventory) checkInventory({ ...inventory, items: inventory.items.filter(i => !i.ref && i.status === "verified") },
+      source, source, proofs, [], history.rows);
     return { ...common, proofs, raw };
   }
 
@@ -299,7 +304,7 @@ export class EarlyReview {
     });
     const citations = new ReviewReferences(relevant, receiptNamespaces(proofs));
     const input = JSON.stringify(this.redact.value({ user: task.text, supplement: reviewAnswer(task),
-      result, receipts: citations.label(observations) }));
+      result, ...(result && { claimGuide: CLAIM_GUIDE }), receipts: citations.label(observations) }));
     // Reserve on dispatch, even on failure. Resume cannot repeatedly spend
     // the budget of an unchanged task. One sample per source, two overall.
     this.sampled.add(hash(id));
@@ -310,11 +315,11 @@ export class EarlyReview {
       const decision = await request.decide(input, section, reply => {
         const fields = decisionFields(reply, citations);
         const verdict = parseDecision(fields, refs, [], "");
-        if (verdict.passed) return verdict;
+        if (verdict.passed) return { ...verdict, claims: fields.verifiedClaims };
         // Refusal refs may identify contradictory receipts. Only a separately
         // specified and fully in-batch subset can retain a precheck hint.
         const verified = citations.normalize(fields.verifiedRefs);
-        return { ...verdict, refs: Array.isArray(verified) && verified.length < refs.size &&
+        return { ...verdict, claims: fields.verifiedClaims, refs: Array.isArray(verified) && verified.length < refs.size &&
           verified.every(ref => typeof ref === "string" && refs.has(ref) && !verdict.refs.includes(ref)) ? verified as string[] : [] };
       });
       if (signal.aborted) return;
@@ -354,6 +359,10 @@ export class EarlyReview {
         this.checked.set(p.ref, { scope: scopeKey, digest: digests.get(p.ref)!, independent });
         count++;
       }
+      const items = reviewedClaims(decision.claims, result, new Set(eligible
+        .filter(p => !p.navigationError && decision.refs.includes(p.ref)).map(p => p.ref)));
+      if (items.length) this.claims.push({ source: id === this.root.id ? "main" : id,
+        snapshot: hash(proofs.map(p => fingerprint(p, raw.get(p)))), items });
       if (attempt) {
         if (decision.passed) attempt.precheckResult = count ? "checked" : "superseded";
         attempt.verifiedReceipts = count;
@@ -370,6 +379,17 @@ export class EarlyReview {
       const hit = this.checked.get(p.ref);
       return hit?.scope === key && isSource(p) && hit.digest === fingerprint(p, raw.get(p));
     }));
+  }
+
+  // Never persist reviewer prose. Any new or changed observation in that
+  // source invalidates the conclusion, even if its quoted row still exists.
+  matchingClaims(checked: Set<Proof>, proofs: Proof[], raw: Map<Proof, string>) {
+    const refs = new Set([...checked].map(p => p.ref));
+    return this.claims.flatMap(({ source, snapshot, items }) => {
+      const current = proofs.filter(p => p.ref.startsWith(source + "#"));
+      if (snapshot !== hash(current.map(p => fingerprint(p, raw.get(p))))) return [];
+      return items.filter(c => c.refs.every(ref => refs.has(ref)));
+    });
   }
 
   notice() {

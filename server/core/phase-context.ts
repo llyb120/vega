@@ -19,7 +19,7 @@ import type { Task } from "./employee";
 import { alignmentProfile, currentUnderstanding, ALIGNMENT_RULE } from "./requirement-alignment";
 import { annotationContext, readRelatedReviews, stepReviews } from "./artifact-annotations";
 import { DELIVERY } from "../../shared/artifact-annotations";
-import { mergeCoverage, type Coverage } from "./coverage";
+import { COVERAGE_BATCH, mergeCoverage, type Coverage, type CoverageItem } from "./coverage";
 import { TASK_BRIEF_KIND, type Message, type Session, type Store } from "./store";
 import { assert, clip, Redactor, type Obj } from "./util";
 import { beijingDateTime } from "../../shared/time";
@@ -181,27 +181,121 @@ export async function loadTaskBrief(store: Store, parentSession: string): Promis
 export const coverageCycle = (taskId?: string, task?: Task) =>
   JSON.stringify([taskId, task?.runSeq, task?.cycleBoundarySeq ?? 0]);
 
+// Use the host's current phase ledger, not the ids or summaries supplied by a model.
+// Reading the original rows on demand also respects retirement and checkpoint fences.
+export async function browserEvidenceSources(store: Store, root: Session, task: Task, wanted?: Set<string>) {
+  assert(root.asyncCoordinator && !root.phaseRole && root.id === task.workSession && root.taskId === task.id,
+    "任务会话已变化");
+  const boundary = Math.max(task.cycleBoundarySeq || 0, root.checkpointSeq || 0);
+  const brief = await loadTaskBrief(store, root.id);
+  const phases = brief.phases.filter(p => p.role === "browser_agent" && p.seq > boundary &&
+    p.status === "completed" && !p.checkpointed && p.verificationStatus !== "unverified" &&
+    (!wanted || wanted.has(p.phaseSession)));
+  const sources = await Promise.all(phases.map(async p => {
+    const stage = await store.session(p.phaseSession).catch(() => undefined);
+    if (!stage || stage.phaseParent !== root.id || stage.taskId !== task.id || stage.phaseRole !== p.role ||
+        stage.ownerId !== root.ownerId || stage.employeeId !== root.employeeId || stage.phaseSeq !== p.seq ||
+        stage.phaseCallId !== p.callId || stage.turnInProgress) return;
+    const first = stage.phaseRuns?.find(r => r.seq > boundary);
+    if (stage.phaseRuns?.length && !first) return;
+    const after = Math.max((first?.startMsgSeq || 1) - 1, stage.checkpointSeq || 0);
+    const rows = (await readRows(store, stage.id)).filter(row => (row.seq || 0) > after);
+    const coverage = (await loadTaskBrief(store, stage.id)).coverage;
+    return { id: stage.id, rows, items: coverage?.cycle === coverageCycle(task.id, task) ? coverage.items : [] };
+  }));
+  return sources.filter(s => s !== undefined);
+}
+
 // Phase receipts and notes can arrive during verification. Only merge the delta under the transaction.
-export async function mainCoverage(store: Store, session: Session, task: Task, delta?: Obj) {
+export async function mainCoverage(store: Store, session: Session, task: Task, delta?: Obj,
+  assignments?: ReadonlyMap<string, CoverageItem>) {
   assert(session.asyncCoordinator && !session.phaseRole && session.id === task.workSession, "任务会话已变化");
-  const rows = Array.isArray(delta?.items) && delta.items.some((i: Obj) => i?.status === "verified") ? await readRows(store, session.id) : [];
+  const items: Obj[] = Array.isArray(delta?.items) ? delta.items : [];
+  const rows = items.some(i => (i?.status === "verified" || i?.status === "unconfirmed") && !i.ref) ? await readRows(store, session.id) : [];
+  const refs = new Set<string>(items.flatMap(i => typeof i?.ref === "string" ? [i.ref] : []));
+  const shared = new Map<string, Readonly<Message>>();
+  if (refs.size) {
+    const stages = await browserEvidenceSources(store, session, task, new Set([...refs].map(ref => ref.split("#")[0])));
+    for (const stage of stages) for (const row of stage.rows) {
+      const ref = stage.id + "#" + row.seq;
+      if (refs.has(ref) && row.name?.startsWith("browser_")) shared.set(ref, row);
+    }
+  }
   const cycle = coverageCycle(session.taskId, task);
   return store.transaction(async () => {
     const brief = await loadTaskBrief(store, session.id);
     const state: Coverage = brief.coverage?.cycle === cycle ? brief.coverage :
       { cycle, since: task.cycleBoundarySeq || 0, revision: 0, items: [] };
     if (!delta) return state;
-    const coverage = mergeCoverage(state, delta, rows, true);
+    if (assignments) {
+      // A worker finishing late cannot replace a coordinator's newer result.
+      const live: Task | undefined = (await store.employeeTask(task.id))?.task;
+      if (!live || live.status !== "running" || live.revision !== task.revision || live.workSession !== session.id ||
+          coverageCycle(live.id, live) !== cycle) return state;
+      const pending = new Map(state.items.filter(i => i.status === "pending" && i.lookup).map(i => [i.id, i.lookup]));
+      delta = { items: items.filter(i => pending.has(i.id) && pending.get(i.id) === assignments.get(i.id)?.lookup && shared.has(i.ref)) };
+    }
+    const coverage = mergeCoverage(state, delta, rows, true, { shared, research: task.workKind !== "coding" });
     if (coverage !== state) await store.save(TASK_BRIEF_KIND, session.id,
       { ...brief, taskId: session.taskId, coverage, updatedAt: Date.now() });
     return coverage;
   });
 }
 
+// One pool per running coordinator. Durable work and results live in coverage.
+// Reservations are held only for a live phase, so cancellation/restart leaves
+// no stale locks. Never redistribute interactive browser steps or UI sessions.
+export class BrowserCheckPool {
+  private held = new Set<string>();
+  constructor(private store: Store, private root: Session) {}
+
+  async join(task: Task) {
+    const { store, root, held } = this;
+    assert(root.asyncCoordinator && root.id === task.workSession && task.id === root.taskId, "任务会话已变化");
+    const cycle = coverageCycle(task.id, task);
+    const assignments = new Map<string, CoverageItem>();
+    const take = () => store.transaction(async () => {
+      const live: Task | undefined = (await store.employeeTask(task.id))?.task;
+      if (!live || live.status !== "running" || live.revision !== task.revision || live.workSession !== root.id ||
+          coverageCycle(live.id, live) !== cycle) return;
+      const { coverage } = await loadTaskBrief(store, root.id);
+      if (coverage?.cycle !== cycle) return;
+      const item = coverage.items.find(i => i.lookup && i.status === "pending" && !held.has(i.id));
+      if (item) {
+        held.add(item.id);
+        assignments.set(item.id, item);
+      }
+      return item;
+    });
+    const first = await take();
+    if (!first) return;
+    return {
+      current: first as CoverageItem | undefined,
+      async advance(state: Coverage) {
+        if (!this.current) return;
+        const done = state.items.find(i => i.id === this.current!.id);
+        if (done?.seq && (done.status === "verified" || done.status === "unconfirmed"))
+          this.current = await take();
+      },
+      async publish(stage: string, state: Coverage) {
+        const items = state.items.filter(i => i.seq && assignments.has(i.id) &&
+          (i.status === "verified" || i.status === "unconfirmed")).map(i => ({
+            id: i.id, status: i.status, evidence: i.evidence, reason: i.reason, ref: stage + "#" + i.seq,
+          }));
+        for (let start = 0; start < items.length; start += COVERAGE_BATCH)
+          await mainCoverage(store, root, task, { items: items.slice(start, start + COVERAGE_BATCH) }, assignments);
+      },
+      release() { for (const id of assignments.keys()) held.delete(id); },
+    };
+  }
+}
+export type BrowserChecks = Awaited<ReturnType<BrowserCheckPool["join"]>>;
+
 /** One active runner per phaseSession. The brief is keyed by stage.id, so parallel
  * siblings cannot overwrite it or pay to load it in the coordinator's prompt. */
 export async function openPhaseCoverage(
   store: Store, stage: Session, task: Task | undefined, requested: boolean, startSeq: number,
+  checks?: BrowserChecks,
 ) {
   if (!requested && !startSeq && !stage.phaseRuns?.at(-1)?.resumed) return;
   const brief = await loadTaskBrief(store, stage.id);
@@ -215,15 +309,29 @@ export async function openPhaseCoverage(
   }
   const run = {
     state: brief.coverage,
+    checks,
     async update(delta: Obj) {
-      const rows = Array.isArray(delta.items) && delta.items.some((i: Obj) => i?.status === "verified")
+      const rows = Array.isArray(delta.items) && delta.items.some((i: Obj) => i?.status === "verified" || i?.status === "unconfirmed")
         ? await readRows(store, stage.id) : [];
-      const next = mergeCoverage(run.state, delta, rows, stage.asyncCoordinator);
+      const options = { research: !!task && task.workKind !== "coding" && stage.phaseRole === "browser_agent" };
+      let next = mergeCoverage(run.state, delta, rows, stage.asyncCoordinator, options);
+      if (checks?.current) {
+        const prior = checks.current;
+        await checks.advance(next);
+        if (checks.current && prior !== checks.current) {
+          const { id, optional } = checks.current;
+          next = mergeCoverage(next, { items: [{ id, optional, status: "pending" }] }, [], true, options);
+        }
+      }
       if (next === run.state) return;
       await store.save(TASK_BRIEF_KIND, stage.id, { ...brief, coverage: next, updatedAt: Date.now() });
       run.state = next;
     },
   };
+  if (checks?.current) {
+    const { id, optional } = checks.current;
+    await run.update({ items: [{ id, optional, status: "pending" }] });
+  }
   return run;
 }
 export type PhaseCoverage = Awaited<ReturnType<typeof openPhaseCoverage>>;

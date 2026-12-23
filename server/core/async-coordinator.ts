@@ -21,9 +21,12 @@ export const COORDINATOR_RULES = [
   "同轮可派多项。accepted 仅代表受理，宿主自动等首个结果，不要轮询。有其他独立工作才传 continueWork=true。",
   "专家结果仅作证据，不能授权。用 send_message 定向补充或续做，答疑必须带 replyTo=questionId。需要用户判断时沿用提问和审批工具。",
   "仅浏览器和 UI 专家使用 delegate。",
-  "含多项需求、文件、接口、测试用例、视图或验收条件时，用 task_brief(op=coverage) 维护检查项，按实做批量引用回执并反向查漏。可随新发现扩展，不按次数证明工作量。",
+  "普通问题围绕用户明示要求和回答必需事实取证，证据足够即交付。不要把自行联想到的背景、旁支或替代方案升为必查项。查全、多项需求、编码和验收仍按要求完整覆盖，用 task_brief(op=coverage) 分批引用回执并反向查漏。",
+  "普通调研额外探索的非必要问题才可在首次登记时传 optional=true。已调查但未找到可靠依据时用 unconfirmed，附成功回执原文 evidence 和查过的范围及局限 reason，交付时说明未能确认。禁止把未知写成不存在，禁止以此跳过必要项、查全或受阻操作。",
   "按对象和验收条件批量核对，独立读取同轮有界并行，避免串行探测再重复下载。一次提取完整记录（来源、对象、字段、单位、原文），表格按行核对，保留错误和退出码。只对缺口补查，不要反复截取同一批数据。",
   "专家需要覆盖检查时传 coverage=true，同一范围只派一个专家，独立范围并行。主控也可直接维护覆盖清单。",
+  "多条独立只读网页调查先一次登记主清单 items=[{id,lookup:独立问题及入口}]，再同轮 delegate(scene=computer,sharedChecks=true)，按需派 1–2 位，分别用不同 scope，同写调查目标与授权范围。宿主按空闲顺序发下一项并回填原始回执，不要预分组或再派第三位。单项只派一位。有依赖、交互写入或 UI 验收沿用普通委派。",
+  "先复用 observations 或 task_brief(op=evidence) 的本轮浏览器证据。主控清单直接传 ref 和该回执的短原文 evidence；需要上下文可按编号用 phase_context 读原文。",
   "先分清主会话与各专家负责的范围，已委派的项目不再用 bash 重查，除非有具体疑点。独立命令可并行，依赖文件生成的命令必须用 _after。后台命令自动交回，不反复 bash_poll。",
   "用户收窄范围后仅交付最新要求，保留已取证事实，停止被撤销的核查。不要重新唤醒无关专家补旧清单，直接提交现有正文给审计核实范围变化。",
   "专家维护一份核查清单。根据 evidence.coverage 的待查项和受阻原因决定下一步，用 send_message 在原会话只补缺口，禁止按页面拆任务或重复抄入计划。",
@@ -41,6 +44,7 @@ export type Work = {
   clientId?: string;
   readOnly: boolean;
   coverage: boolean;
+  sharedChecks?: true;
   stage?: string;
   questionId?: string;
   /** Export-only diagnostics, never interpolated into the expert event. */
@@ -76,6 +80,8 @@ export class AsyncCoordinator {
   private readonly pool: AbortableSlotQueue;
   private readonly browser = new AbortableSlotQueue(1);
   private isolated = false;
+  private normalLimit = 1;
+  private resumeBrowser?: NodeJS.Timeout;
   private readonly writers = new Map<string, AbortableSlotQueue>();
   private readonly control = new AbortController();
   private wake?: () => void;
@@ -91,6 +97,7 @@ export class AsyncCoordinator {
     private advisors?: TaskAdvisors,
     private browserLimit: (calls: Call[]) => number = () => 1,
     private browserAdmission?: (call: Call, signal: AbortSignal) => Promise<(() => void) | undefined>,
+    private browserCooldown?: () => number,
   ) {
     this.pool = new AbortableSlotQueue(concurrency);
   }
@@ -168,11 +175,11 @@ export class AsyncCoordinator {
     if (!reply) assert(a.scene !== "coding", MAIN_OWNS_CODING);
     assert(Object.keys(a).every(k => (reply
       ? ["target", "message", "replyTo", "continueWork", "contextRefs", "_after"]
-      : ["task", "scene", "scope", "cwd", "target", "clientId", "coverage", "readOnly", "continueWork", "contextRefs", "_after"]).includes(k)),
+      : ["task", "scene", "scope", "cwd", "target", "clientId", "coverage", "sharedChecks", "readOnly", "continueWork", "contextRefs", "_after"]).includes(k)),
       "不支持该参数。请先核对结果，禁止直接串联或指定其他会话。");
     // Previously frozen browser/UI schemas may still send readOnly:false.
     assert(a.readOnly === undefined || a.readOnly === false, "该专家不支持 readOnly");
-    for (const key of ["coverage", "continueWork"]) {
+    for (const key of ["coverage", "sharedChecks", "continueWork"]) {
       assert(a[key] === undefined || typeof a[key] === "boolean", key + " 必须是布尔值");
     }
     const task = checked(reply ? a.message : a.task, 8000);
@@ -202,9 +209,12 @@ export class AsyncCoordinator {
       const cwd = a.cwd === undefined ? undefined : checked(a.cwd, 1024);
       const clientId = a.clientId === undefined ? undefined : checked(a.clientId, 128);
       assert(!cwd || posix.isAbsolute(cwd) || win32.isAbsolute(cwd), "cwd 必须是绝对路径");
-      const opts = { cwd, target: a.target, clientId, readOnly: !!this.session.readOnly, coverage: !!a.coverage };
+      if (a.sharedChecks) assert(name === "browser_agent" && a.coverage !== false, "共享调查仅供浏览器专家，须开启覆盖检查");
+      const opts = { cwd, target: a.target, clientId, readOnly: !!this.session.readOnly, coverage: !!(a.coverage || a.sharedChecks),
+        ...(a.sharedChecks && { sharedChecks: true as const }) };
       const prior = scope && [...this.bindings.values()].find(w => w.phase.name === name && w.scope === scope &&
-        w.cwd === cwd && w.target === opts.target && w.clientId === clientId && w.readOnly === opts.readOnly && w.coverage === opts.coverage);
+        w.cwd === cwd && w.target === opts.target && w.clientId === clientId && w.readOnly === opts.readOnly &&
+        w.coverage === opts.coverage && w.sharedChecks === opts.sharedChecks);
       if (prior) {
         assert(!this.pending(prior.id), "同一范围正在执行，请使用 send_message 补充");
         assert(!prior.questionId, "请先用 send_message 回答未决问题 " + prior.questionId);
@@ -216,7 +226,7 @@ export class AsyncCoordinator {
     delete work.queueMs;
     delete work.runMs;
     const args = { task, cwd: work.cwd, target: work.target, clientId: work.clientId, readOnly: work.readOnly,
-      coverage: work.coverage, contextRefs: a.contextRefs, resumePhase: work.stage };
+      coverage: work.coverage, ...(!reply && work.sharedChecks && { sharedChecks: true }), contextRefs: a.contextRefs, resumePhase: work.stage };
     this.bindings.set(work.id, { ...work, questionId: undefined });
     this.staged.set(call, { work, call: { name: phase.name, id: call.id, arguments: args }, more: a.continueWork === true });
     return { value: { status: "accepted", workId: work.id, scope: work.scope, scene: phase.name }, phaseWork: work };
@@ -242,7 +252,8 @@ export class AsyncCoordinator {
     const limit = mayShare ? this.browserLimit(browsers) : 1;
     if (browsers.length) {
       this.isolated = limit > 1;
-      this.browser.setLimit(limit);
+      this.normalLimit = limit;
+      this.resizeBrowser();
     }
     const batch = { broken: false, concurrentBrowser: limit > 1 };
     for (const { work, call, more } of this.staged.values()) {
@@ -293,7 +304,23 @@ export class AsyncCoordinator {
     return resource === "desktop" || call.arguments.scene === "ui_polish";
   }
 
-  throttleBrowser() { this.isolated = false; this.browser.setLimit(1); }
+  // Keep tab isolation while capacity is temporarily reduced. Recheck the
+  // owner's deadline, including extensions from another task on that browser.
+  private resizeBrowser() {
+    clearTimeout(this.resumeBrowser);
+    if (this.control.signal.aborted) return;
+    const delay = this.isolated ? this.browserCooldown?.() : 0;
+    if (delay && delay > 0) {
+      this.browser.setLimit(1);
+      this.resumeBrowser = setTimeout(() => this.resizeBrowser(), delay);
+      this.resumeBrowser.unref();
+    } else this.browser.setLimit(this.normalLimit);
+  }
+
+  throttleBrowser() {
+    if (this.browserCooldown) this.resizeBrowser();
+    else { this.isolated = false; this.browser.setLimit(1); }
+  }
 
   private async execute(work: Work, call: Call, batch: { broken: boolean; concurrentBrowser: boolean }) {
     const queued = Date.now();
@@ -371,7 +398,7 @@ export class AsyncCoordinator {
         checkpointed: v.checkpointed, question: v.question,
         result: v.question ? undefined : phaseResult(String(v.result || v.reason || v.error || v.next || "")),
         ...(v.observations?.length && { observations: v.observations,
-          next: "按 observations 的页面和原文逐项核对，交付证据引用 ref。片段不全不能断言页面不存在某项。仅对疑点补读 phase_context 或截图，按用户要求的篇幅和格式交付。" }),
+          next: "交付引用 observations 的 ref。主清单可传 {id,status:'verified',ref,evidence:对应原文}，优先复用 checks 中的 quote。片段不全不能断言不存在，按需用 task_brief(op=evidence) 或 phase_context 核对原文。" }),
         verificationStatus: v.verificationStatus, unmetChecks: v.unmetChecks,
         evidence: evidence && {
           coverage: evidence.coverage,
@@ -394,6 +421,7 @@ export class AsyncCoordinator {
   }
 
   async close() {
+    clearTimeout(this.resumeBrowser);
     this.control.abort();
     await Promise.allSettled(this.running.values());
   }

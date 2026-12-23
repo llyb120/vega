@@ -538,3 +538,27 @@ test("partial precheck keeps only explicitly verified rows, retains gaps and sti
   assert.equal(finals.length, 1);
   assert.deepEqual(finals[0].prechecked, [child.id+"#2"]);
 });
+
+test("selected precheck can reuse an exact verified conclusion, never grant delivery or carry it past a conflict", async t => {
+  const { task, store, early, review, longPhase, tick, requests, finals, respond } = await fixture(t);
+  const child = await longPhase();
+  const fact = "配置已启用";
+  const ref = child.id + "#1";
+  respond(async input => JSON.stringify({ ...JSON.parse(accept(input)), verifiedClaims: [
+    { text: fact, refs: [input.receipts.find((p: any) => p.ref === ref).cite] },
+    { text: "版本已发布", refs: ["R99"] },
+  ] }));
+  early.phase(child.id, report("m1 m2\n" + fact));
+  await tick();
+  assert.equal(requests.length, 1);
+  const draft = { ...delivery, body: fact + "\n版本仍待确认" };
+  assert((await review.check(task, [], draft)).passed);
+  assert.deepEqual(finals[0].unchangedClaims, [{ text: fact, refs: [ref] }]);
+  assert.equal(finals[0].proposal.body, draft.body);
+  await store.append(child.id, { role: "tool", name: "read", text: "修正记录：配置已关闭" });
+  await review.check(task, [], draft);
+  assert.equal(finals.length, 2);
+  assert.equal(finals[1].unchangedClaims, undefined);
+  assert(finals[1].receipts.some((r: any) => r.result.includes("配置已关闭")));
+  assert.equal(requests.length, 1);
+});
