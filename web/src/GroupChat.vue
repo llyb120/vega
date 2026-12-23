@@ -1674,9 +1674,11 @@ watch(() => ownedCredentialTask.value?.task?.id || "", () => { groupCredCollapse
 
 function onGroupCredentialSubmitted(res) {
   showNotice(
-    res?.mode === "existing"
-      ? `已选用密码本凭据「${res.name || ""}」，正在继续任务`
-      : `凭据「${res?.name || ""}」已加密存入你的密码本，正在继续任务`,
+    res?.mode === "skip"
+      ? "已跳过凭据录入，正在继续任务"
+      : res?.mode === "existing"
+        ? `已选用密码本凭据「${res.name || ""}」，正在继续任务`
+        : `凭据「${res?.name || ""}」已加密存入你的密码本，正在继续任务`,
   );
   void run(loadWork);
   emit("changed");
@@ -2490,11 +2492,14 @@ onBeforeUnmount(() => {
 </template>
 <style scoped>
 .group-workspace { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
-.group-cred-dock { flex: none; width: calc(100% - 48px); max-width: 772px; margin: 0 auto 8px; padding: 10px 12px; border: 1px solid var(--warn-border); border-radius: var(--r-lg); background: var(--warn-soft); box-shadow: var(--sh-sm); display: grid; gap: 8px; max-height: min(52vh, 460px); overflow-y: auto; }
-.group-cred-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.group-cred-title { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; color: var(--warn); font-size: 12.5px; }
-.group-cred-body { display: grid; gap: 8px; }
-.group-cred-q { margin: 0; color: var(--text-2); font-size: 12px; line-height: 1.5; white-space: pre-wrap; max-height: 76px; overflow-y: auto; }
+.group-cred-dock { flex: none; width: calc(100% - clamp(16px, 5%, 48px)); max-width: 772px; min-width: 0; margin: 0 auto 8px; padding: 10px 12px; border: 1px solid var(--warn-border); border-radius: var(--r-lg); background: var(--warn-soft); box-shadow: var(--sh-sm); display: flex; flex-direction: column; gap: 8px; max-height: min(68vh, 600px); overflow: hidden; }
+.group-cred-head { flex: none; display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; min-width: 0; }
+.group-cred-head > button { flex: none; }
+.group-cred-title { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; flex: 1 1 0; min-width: 0; color: var(--warn); font-size: 12.5px; line-height: 1.4; }
+.group-cred-title :deep(.icon-svg) { flex: none; }
+.group-cred-title strong { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+.group-cred-body { flex: 1 1 auto; min-height: 0; min-width: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 8px; }
+.group-cred-q { flex: none; margin: 0; padding: 0 2px; color: var(--text-2); font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-height: 90px; overflow-y: auto; }
 @media (max-width: 767px) { .group-cred-dock { width: calc(100% - 16px); margin: 0 8px 6px; } }
 .town-stage-wrap { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .town-banner { position: absolute; top: 56px; left: 50%; z-index: 44; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border: 1px solid rgba(15, 23, 42, 0.1); border-radius: 999px; font-size: 12px; font-weight: 600; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14); backdrop-filter: blur(12px) saturate(140%); }

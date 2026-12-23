@@ -446,7 +446,10 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
             </div>
             <div v-if="!readonly && group.task.status === 'approval' && !group.task.partialDelivery" class="actions"><button type="button" class="primary sm" :disabled="!!busy" @click="run(group.task, 'approve')"><Icon name="check" :size="14" />批准执行</button><button type="button" class="sm" :disabled="!!busy" @click="run(group.task, 'reject')">驳回</button></div>
             <div v-else-if="group.task.status === 'waiting' && group.task.waitingAssist?.kind === 'credential'" class="assist-panel-links">
-              <button v-if="canSubmitCredential && !readonly" type="button" class="primary sm" :disabled="!!busy" @click="selectTask(group.task.id)"><Icon name="lock" :size="13" />加密录入凭据并继续</button>
+              <template v-if="canSubmitCredential && !readonly">
+                <button type="button" class="primary sm" :disabled="!!busy" @click="selectTask(group.task.id)"><Icon name="lock" :size="13" />加密录入凭据并继续</button>
+                <button type="button" class="sm" :disabled="!!busy" @click="run(group.task, 'answer', '暂不提供此凭据，请跳过该登录或改用其他无需该凭据的方式继续处理。')">跳过</button>
+              </template>
               <span v-else class="hint">需由归属用户录入凭据</span>
             </div>
             <form v-else-if="!readonly && group.task.status === 'waiting'" class="answer" @submit.prevent="run(group.task, 'answer')"><textarea v-model="answers[group.task.id]" rows="2" maxlength="8000" required :aria-label="'回复：' + group.task.text" placeholder="补充信息后，热心市民会继续处理原任务（Ctrl+Enter 提交）" @keydown="onAnswerKeydown($event, group.task)"></textarea><button class="primary sm" :disabled="!!busy || !answers[group.task.id]?.trim()">回复并继续</button></form>

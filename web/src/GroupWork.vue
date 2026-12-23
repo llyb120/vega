@@ -132,9 +132,11 @@ async function control(action, text) {
 async function onCredentialSubmitted(res) {
   emit(
     "notice",
-    res?.mode === "existing"
-      ? `已选用密码本凭据「${res.name || ""}」，正在继续任务`
-      : `凭据「${res?.name || ""}」已加密存入你的密码本，正在继续任务`,
+    res?.mode === "skip"
+      ? "已跳过凭据录入，正在继续任务"
+      : res?.mode === "existing"
+        ? `已选用密码本凭据「${res.name || ""}」，正在继续任务`
+        : `凭据「${res?.name || ""}」已加密存入你的密码本，正在继续任务`,
   );
   await loadDetail();
   emit("changed");

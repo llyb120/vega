@@ -226,9 +226,11 @@ const credentialTask = computed(() => {
 watch(() => credentialTask.value?.id || "", () => { credentialDockCollapsed.value = false; });
 
 function onCredentialSubmitted(res) {
-  notice.value = res?.mode === "existing"
-    ? `已选用密码本凭据「${res.name || ""}」，正在继续任务`
-    : `凭据「${res?.name || ""}」已加密存入你的密码本，正在继续任务`;
+  notice.value = res?.mode === "skip"
+    ? "已跳过凭据录入，正在继续任务"
+    : res?.mode === "existing"
+      ? `已选用密码本凭据「${res.name || ""}」，正在继续任务`
+      : `凭据「${res?.name || ""}」已加密存入你的密码本，正在继续任务`;
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => { notice.value = ""; }, 4000);
   emit("credential-submitted", res);
@@ -1600,13 +1602,15 @@ function getEmployeeScroll(key) {
 @media (prefers-reduced-motion: reduce) { .typing-dots i { animation: none; opacity: .7; } }
 @keyframes typing { 0%, 60%, 100% { opacity: .3; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-2px); } }
 .readonly-note { display: flex; align-items: center; justify-content: center; gap: 6px; flex: none; padding: 12px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; }
-.chat-cred-dock { flex: none; width: calc(100% - 48px); max-width: 772px; margin: 0 auto 8px; padding: 10px 12px; border: 1px solid var(--warn-border); border-radius: var(--r-lg); background: var(--warn-soft); box-shadow: var(--sh-sm); display: grid; gap: 8px; max-height: min(52vh, 460px); overflow-y: auto; }
-.chat-cred-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.chat-cred-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--warn); font-size: 12.5px; }
-.chat-cred-title strong { flex: none; }
-.chat-cred-task { min-width: 0; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
-.chat-cred-body { display: grid; gap: 8px; }
-.chat-cred-q { margin: 0; color: var(--text-2); font-size: 12px; line-height: 1.5; white-space: pre-wrap; max-height: 76px; overflow-y: auto; }
+.chat-cred-dock { flex: none; width: calc(100% - clamp(16px, 5%, 48px)); max-width: 772px; min-width: 0; margin: 0 auto 8px; padding: 10px 12px; border: 1px solid var(--warn-border); border-radius: var(--r-lg); background: var(--warn-soft); box-shadow: var(--sh-sm); display: flex; flex-direction: column; gap: 8px; max-height: min(68vh, 600px); overflow: hidden; }
+.chat-cred-head { flex: none; display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; min-width: 0; }
+.chat-cred-head > button { flex: none; }
+.chat-cred-title { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; flex: 1 1 0; min-width: 0; color: var(--warn); font-size: 12.5px; line-height: 1.4; }
+.chat-cred-title :deep(.icon-svg) { flex: none; }
+.chat-cred-title strong { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+.chat-cred-task { display: block; min-width: 0; max-width: min(320px, 100%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font-size: 12px; }
+.chat-cred-body { flex: 1 1 auto; min-height: 0; min-width: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 8px; }
+.chat-cred-q { flex: none; margin: 0; padding: 0 2px; color: var(--text-2); font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-height: 90px; overflow-y: auto; }
 .chat-composer { position: relative; flex: none; width: calc(100% - 48px); max-width: 772px; margin: 0 auto 12px; padding: 6px; border: 1px solid var(--border-light, var(--border-strong)); border-radius: var(--composer-radius, 14px); background: var(--composer-veil, var(--surface)); box-shadow: var(--composer-shadow, var(--sh-sm)); }
 .chat-composer::before { content: ""; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none; background: var(--composer-hairline, none); }
 .chat-composer:focus-within { border-color: var(--composer-focus-border, var(--accent)); box-shadow: var(--composer-focus-shadow, 0 0 0 3px var(--accent-ring)); }

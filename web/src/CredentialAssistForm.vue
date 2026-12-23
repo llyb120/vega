@@ -40,6 +40,7 @@ const fieldValues = ref({});
 const revealed = ref({});
 const showMeta = ref(false);
 const submitting = ref(false);
+const skipping = ref(false);
 const error = ref("");
 
 // Existing entries tab state (metadata only, never secrets)
@@ -79,7 +80,7 @@ const existingNeedsGrant = computed(() => {
   return Array.isArray(item.employees) && item.employees.length > 0 && !item.employees.includes(props.employeeId);
 });
 
-const isBusy = computed(() => Boolean(props.busy || submitting.value));
+const isBusy = computed(() => Boolean(props.busy || submitting.value || skipping.value));
 
 function defaultNameFromTask() {
   const raw = String(assistCred.value?.name || "").trim();
@@ -200,11 +201,40 @@ function selectExisting(item) {
   error.value = "";
 }
 
+const SKIP_CREDENTIAL_REPLY = "暂不提供此凭据，请跳过该登录或改用其他无需该凭据的方式继续处理。";
+
 function endpointPath() {
   if (props.groupId) {
     return `/groups/${encodeURIComponent(props.groupId)}/tasks/${encodeURIComponent(props.employeeId)}/${encodeURIComponent(props.task.id)}/credential`;
   }
   return `/employees/${encodeURIComponent(props.employeeId)}/tasks/${encodeURIComponent(props.task.id)}/credential`;
+}
+
+function controlEndpointPath() {
+  if (props.groupId) {
+    return `/groups/${encodeURIComponent(props.groupId)}/tasks/${encodeURIComponent(props.employeeId)}/${encodeURIComponent(props.task.id)}`;
+  }
+  return `/employees/${encodeURIComponent(props.employeeId)}/control`;
+}
+
+async function submitSkip() {
+  if (!props.canSubmit || !props.api || !props.employeeId || !props.task?.id || isBusy.value) return;
+  skipping.value = true;
+  error.value = "";
+  try {
+    await props.api(controlEndpointPath(), "POST", {
+      id: props.task.id,
+      action: "answer",
+      text: SKIP_CREDENTIAL_REPLY,
+    });
+    if (disposed) return;
+    initFieldsFor(vaultType.value);
+    emit("submitted", { ok: true, mode: "skip", taskId: props.task.id });
+  } catch (e) {
+    if (!disposed) error.value = e?.message || "跳过失败，请稍后重试";
+  } finally {
+    if (!disposed) skipping.value = false;
+  }
 }
 
 async function submitCreate() {
@@ -312,74 +342,74 @@ onBeforeUnmount(() => {
       <form v-if="mode === 'create'" class="cred-form" autocomplete="off" @submit.prevent="submitCreate">
         <div class="cred-fields">
           <div v-for="field in activeFields" :key="vaultType + ':' + field.key" class="cred-field">
-            <label :for="'cred-' + (task?.id || 'x') + '-' + field.key">
-              <span class="cred-label">{{ field.label }}<em v-if="field.required !== false" class="req">*</em></span>
-              <select
-                v-if="field.type === 'select' && field.options?.length"
-                :id="'cred-' + (task?.id || 'x') + '-' + field.key"
-                :value="fieldValues[field.key] ?? ''"
-                :disabled="isBusy"
-                @change="updateField(field.key, $event.target.value)"
-              >
-                <option value="">{{ field.placeholder || '请选择…' }}</option>
-                <option v-for="opt in field.options" :key="opt" :value="opt">{{ opt }}</option>
-              </select>
-              <textarea
-                v-else-if="field.type === 'textarea'"
-                :id="'cred-' + (task?.id || 'x') + '-' + field.key"
-                :class="{ mono: vaultType === 'ssh_key' }"
-                :rows="vaultType === 'ssh_key' ? 6 : 3"
-                maxlength="16000"
-                autocomplete="off"
-                spellcheck="false"
-                :disabled="isBusy"
-                :placeholder="field.placeholder || ''"
-                :value="fieldValues[field.key] ?? ''"
-                @input="updateField(field.key, $event.target.value)"
-                @keydown="onTextareaKeydown"
-              ></textarea>
-              <div v-else-if="isMaskedField(field)" class="cred-secret-wrap">
-                <input
-                  :id="'cred-' + (task?.id || 'x') + '-' + field.key"
-                  :type="revealed[field.key] ? 'text' : 'password'"
-                  autocomplete="new-password"
-                  spellcheck="false"
-                  :disabled="isBusy"
-                  :placeholder="field.placeholder || ''"
-                  :value="fieldValues[field.key] ?? ''"
-                  @input="updateField(field.key, $event.target.value)"
-                />
-                <button
-                  type="button"
-                  class="icon sm cred-eye"
-                  :aria-label="revealed[field.key] ? '隐藏' + field.label : '显示' + field.label"
-                  :title="revealed[field.key] ? '隐藏' : '显示'"
-                  :disabled="isBusy"
-                  @click="toggleReveal(field.key)"
-                >
-                  <Icon :name="revealed[field.key] ? 'eye-off' : 'eye'" :size="14" />
-                </button>
-              </div>
+            <label class="cred-label" :for="'cred-' + (task?.id || 'x') + '-' + field.key">
+              {{ field.label }}<em v-if="field.required !== false" class="req">*</em>
+            </label>
+            <select
+              v-if="field.type === 'select' && field.options?.length"
+              :id="'cred-' + (task?.id || 'x') + '-' + field.key"
+              :value="fieldValues[field.key] ?? ''"
+              :disabled="isBusy"
+              @change="updateField(field.key, $event.target.value)"
+            >
+              <option value="">{{ field.placeholder || '请选择…' }}</option>
+              <option v-for="opt in field.options" :key="opt" :value="opt">{{ opt }}</option>
+            </select>
+            <textarea
+              v-else-if="field.type === 'textarea'"
+              :id="'cred-' + (task?.id || 'x') + '-' + field.key"
+              :class="{ mono: vaultType === 'ssh_key' }"
+              :rows="vaultType === 'ssh_key' ? 6 : 3"
+              maxlength="16000"
+              autocomplete="off"
+              spellcheck="false"
+              :disabled="isBusy"
+              :placeholder="field.placeholder || ''"
+              :value="fieldValues[field.key] ?? ''"
+              @input="updateField(field.key, $event.target.value)"
+              @keydown="onTextareaKeydown"
+            ></textarea>
+            <div v-else-if="isMaskedField(field)" class="cred-secret-wrap">
               <input
-                v-else
                 :id="'cred-' + (task?.id || 'x') + '-' + field.key"
-                type="text"
-                autocomplete="off"
+                :type="revealed[field.key] ? 'text' : 'password'"
+                autocomplete="new-password"
                 spellcheck="false"
                 :disabled="isBusy"
                 :placeholder="field.placeholder || ''"
                 :value="fieldValues[field.key] ?? ''"
                 @input="updateField(field.key, $event.target.value)"
               />
-            </label>
-            <small v-if="field.description" class="hint">{{ field.description }}</small>
+              <button
+                type="button"
+                class="cred-eye"
+                :aria-label="revealed[field.key] ? '隐藏' + field.label : '显示' + field.label"
+                :title="revealed[field.key] ? '隐藏' : '显示'"
+                :disabled="isBusy"
+                @click="toggleReveal(field.key)"
+              >
+                <Icon :name="revealed[field.key] ? 'eye-off' : 'eye'" :size="14" />
+              </button>
+            </div>
+            <input
+              v-else
+              :id="'cred-' + (task?.id || 'x') + '-' + field.key"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              :disabled="isBusy"
+              :placeholder="field.placeholder || ''"
+              :value="fieldValues[field.key] ?? ''"
+              @input="updateField(field.key, $event.target.value)"
+            />
+            <small v-if="field.description" class="hint cred-field-hint">{{ field.description }}</small>
           </div>
         </div>
 
         <div class="cred-meta-summary">
           <span class="cred-meta-text">
             <Icon name="key" :size="13" />
-            <span>存入个人密码本：<strong>{{ entryName || '未命名凭据' }}</strong> · {{ typeLabel(vaultType) }} · {{ scope === 'current' ? '仅当前热心市民' : '我的所有热心市民' }}</span>
+            <span class="cred-meta-desc">存入个人密码本：<strong>{{ entryName || '未命名凭据' }}</strong> · {{ typeLabel(vaultType) }} · {{ scope === 'current' ? '仅当前热心市民' : '我的所有热心市民' }}</span>
           </span>
           <button type="button" class="link sm" :disabled="isBusy" @click="showMeta = !showMeta">
             {{ showMeta ? '收起保存设置' : '修改保存设置' }}
@@ -399,32 +429,39 @@ onBeforeUnmount(() => {
               <input v-model="entryName" type="text" maxlength="100" autocomplete="off" :disabled="isBusy" placeholder="例如：GitHub PAT（勿包含密钥原文）" @input="error = ''" />
             </label>
           </div>
-          <label class="cred-meta-cond">
-            <span>允许使用的条件<em class="req">*</em></span>
-            <input v-model="entryCondition" type="text" maxlength="500" autocomplete="off" :disabled="isBusy" placeholder="写明适用系统、网址或用途，例如：用于 xxx 系统账号密码登录" @input="error = ''" />
-          </label>
+          <div class="cred-meta-cond">
+            <label class="cred-cond-label" :for="'cred-create-cond-' + (task?.id || 'x')">
+              允许使用的条件<em class="req">*</em>
+            </label>
+            <input :id="'cred-create-cond-' + (task?.id || 'x')" v-model="entryCondition" type="text" maxlength="500" autocomplete="off" :disabled="isBusy" placeholder="写明适用系统、网址或用途，例如：用于 xxx 系统账号密码登录" @input="error = ''" />
+          </div>
           <div class="cred-scope" role="radiogroup" aria-label="密码本授权范围">
             <span class="cred-scope-label">适用于</span>
-            <label class="cred-scope-opt"><input v-model="scope" type="radio" value="all" :disabled="isBusy" />我的所有热心市民（推荐）</label>
-            <label class="cred-scope-opt"><input v-model="scope" type="radio" value="current" :disabled="isBusy" />仅当前热心市民{{ employeeName ? `（${employeeName}）` : '' }}</label>
+            <label class="cred-scope-opt"><input v-model="scope" type="radio" value="all" :disabled="isBusy" /><span>我的所有热心市民（推荐）</span></label>
+            <label class="cred-scope-opt"><input v-model="scope" type="radio" value="current" :disabled="isBusy" /><span>仅当前热心市民{{ employeeName ? `（${employeeName}）` : '' }}</span></label>
           </div>
         </div>
 
-        <p v-if="error" class="error" role="alert">{{ error }}</p>
+        <p v-if="error" class="error cred-error" role="alert">{{ error }}</p>
 
         <div class="cred-actions">
           <button type="button" class="link sm" :disabled="isBusy" @click="emit('open-settings', 'vault')">
             <Icon name="settings" :size="13" />管理密码本
           </button>
-          <button type="submit" class="primary" :disabled="isBusy">
-            <Icon name="lock" :size="14" />{{ submitting ? '加密保存中…' : '加密存入密码本并继续' }}
-          </button>
+          <div class="cred-actions-main">
+            <button type="button" class="cred-skip-btn" :disabled="isBusy" :aria-busy="skipping" @click="submitSkip">
+              {{ skipping ? '跳过中…' : '跳过' }}
+            </button>
+            <button type="submit" class="primary cred-submit-btn" :disabled="isBusy" :aria-busy="submitting">
+              <Icon name="lock" :size="14" />{{ submitting ? '加密保存中…' : '加密存入密码本并继续' }}
+            </button>
+          </div>
         </div>
       </form>
 
       <form v-else class="cred-form" @submit.prevent="submitExisting">
         <p v-if="existingLoading" class="hint">正在读取个人密码本条目…</p>
-        <p v-else-if="existingError" class="error" role="alert">
+        <p v-else-if="existingError" class="error cred-error" role="alert">
           {{ existingError }}
           <button type="button" class="link sm" @click="loadExistingEntries">重试</button>
         </p>
@@ -449,25 +486,32 @@ onBeforeUnmount(() => {
                 <span class="badge">{{ typeLabel(item.type) }}</span>
                 <span v-if="Array.isArray(item.employees) && item.employees.length && employeeId && !item.employees.includes(employeeId)" class="badge warn-pill">将自动授权当前市民</span>
               </span>
-              <span class="cred-existing-cond">{{ item.condition }}</span>
+              <span v-if="item.condition" class="cred-existing-cond">{{ item.condition }}</span>
             </button>
           </div>
-          <label v-if="selectedExisting" class="cred-meta-cond">
-            <span>使用条件（如有需要可补充当前系统/用途，不影响已加密凭据）</span>
-            <input v-model="existingCondition" type="text" maxlength="500" autocomplete="off" :disabled="isBusy" @input="error = ''" />
-          </label>
-          <p v-if="existingNeedsGrant" class="hint">该条目当前未包含这位热心市民，提交时会自动为当前热心市民补齐授权。</p>
+          <div v-if="selectedExisting" class="cred-meta-cond">
+            <label class="cred-cond-label" :for="'cred-existing-cond-' + (task?.id || 'x')">
+              使用条件<span class="cred-cond-sub">（如有需要可补充当前系统/用途，不影响已加密凭据）</span>
+            </label>
+            <input :id="'cred-existing-cond-' + (task?.id || 'x')" v-model="existingCondition" type="text" maxlength="500" autocomplete="off" :disabled="isBusy" @input="error = ''" />
+          </div>
+          <p v-if="existingNeedsGrant" class="hint cred-grant-hint">该条目当前未包含这位热心市民，提交时会自动为当前热心市民补齐授权。</p>
         </template>
 
-        <p v-if="error" class="error" role="alert">{{ error }}</p>
+        <p v-if="error" class="error cred-error" role="alert">{{ error }}</p>
 
         <div class="cred-actions">
           <button type="button" class="link sm" :disabled="isBusy" @click="emit('open-settings', 'vault')">
             <Icon name="settings" :size="13" />管理密码本
           </button>
-          <button type="submit" class="primary" :disabled="isBusy || !selectedEntryId || !existingEntries.length">
-            <Icon name="check" :size="14" />{{ submitting ? '正在继续任务…' : '使用此条目并继续' }}
-          </button>
+          <div class="cred-actions-main">
+            <button type="button" class="cred-skip-btn" :disabled="isBusy" :aria-busy="skipping" @click="submitSkip">
+              {{ skipping ? '跳过中…' : '跳过' }}
+            </button>
+            <button type="submit" class="primary cred-submit-btn" :disabled="isBusy || !selectedEntryId || !existingEntries.length" :aria-busy="submitting">
+              <Icon name="check" :size="14" />{{ submitting ? '正在继续任务…' : '使用此条目并继续' }}
+            </button>
+          </div>
         </div>
       </form>
     </template>
@@ -475,45 +519,89 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.cred-box { display: grid; gap: 10px; padding: 12px; border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border)); border-radius: var(--r-md); background: var(--surface); }
-.cred-box.compact { padding: 10px; gap: 8px; }
-.cred-readonly { display: flex; align-items: flex-start; gap: 8px; color: var(--text-2); font-size: 12.5px; line-height: 1.5; }
-.cred-readonly .icon-svg { flex: none; margin-top: 2px; color: var(--muted); }
-.cred-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.cred-security { display: inline-flex; align-items: center; gap: 5px; color: var(--accent-text, var(--accent)); font-size: 12px; font-weight: 500; }
-.cred-tabs { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); }
-.cred-tab { min-height: 24px; padding: 2px 9px; border: 0; border-radius: calc(var(--r-sm) - 2px); background: transparent; color: var(--text-2); font-size: 12px; font-weight: 500; }
-.cred-tab.active { background: var(--surface); color: var(--text); box-shadow: var(--sh-sm); }
-.cred-form { display: grid; gap: 10px; }
-.cred-fields { display: grid; gap: 9px; }
-.cred-field { display: grid; gap: 3px; }
-.cred-field > label { display: grid; gap: 4px; }
-.cred-label { font-size: 12.5px; font-weight: 500; color: var(--text); }
+.cred-box {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+.cred-box.compact { padding: 10px 12px; gap: 9px; }
+.cred-readonly { display: flex; align-items: flex-start; gap: 8px; min-width: 0; color: var(--text-2); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.cred-readonly :deep(.icon-svg) { flex: none; margin-top: 2px; color: var(--muted); }
+
+.cred-top { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; min-width: 0; }
+.cred-security { display: flex; align-items: center; gap: 6px; flex: 1 1 200px; min-width: 0; color: var(--accent-text, var(--accent)); font-size: 12px; font-weight: 500; line-height: 1.4; }
+.cred-security span { min-width: 0; overflow-wrap: anywhere; }
+.cred-tabs { display: inline-grid; grid-template-columns: repeat(2, minmax(0, auto)); gap: 2px; flex: 0 0 auto; max-width: 100%; padding: 2px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); }
+.cred-box button.cred-tab { display: inline-flex; align-items: center; justify-content: center; min-width: 0; min-height: 26px; height: auto; padding: 3px 10px; border: 0; border-radius: calc(var(--r-sm) - 2px); background: transparent; color: var(--text-2); font-size: 12px; font-weight: 500; line-height: 1.3; white-space: nowrap; box-shadow: none; }
+.cred-box button.cred-tab:hover:not(:disabled) { color: var(--text); background: color-mix(in srgb, var(--surface) 60%, transparent); }
+.cred-box button.cred-tab.active { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: var(--sh-sm); }
+
+.cred-form { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.cred-fields { display: flex; flex-direction: column; gap: 9px; min-width: 0; }
+.cred-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.cred-field > :is(input, select, textarea) { width: 100%; min-width: 0; }
+.cred-label { display: block; min-width: 0; font-size: 12.5px; font-weight: 500; line-height: 1.4; color: var(--text); overflow-wrap: anywhere; }
 .req { margin-left: 2px; color: var(--danger); font-style: normal; }
-.cred-secret-wrap { position: relative; display: flex; align-items: center; }
-.cred-secret-wrap input { width: 100%; padding-right: 34px; }
-.cred-eye { position: absolute; right: 4px; min-height: 26px; width: 26px; padding: 0; border: 0; background: transparent; color: var(--muted); }
-.cred-eye:hover:not(:disabled) { color: var(--text); background: var(--surface-2); }
-.cred-field textarea.mono { font-family: var(--mono); font-size: 12px; white-space: pre; }
-.cred-meta-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 7px 10px; border-radius: var(--r-sm); background: var(--surface-2); font-size: 12px; color: var(--text-2); }
-.cred-meta-text { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
-.cred-meta-text strong { color: var(--text); font-weight: 600; }
-.cred-meta-panel { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); }
-.cred-meta-grid { display: grid; grid-template-columns: minmax(120px, 160px) minmax(0, 1fr); gap: 8px; }
-.cred-meta-grid label, .cred-meta-cond { display: grid; gap: 4px; font-size: 12px; color: var(--text-2); }
-.cred-scope { display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-2); }
-.cred-scope-label { font-weight: 600; color: var(--text); }
-.cred-scope-opt { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
-.cred-scope-opt input { margin: 0; }
-.cred-existing-list { display: grid; gap: 6px; max-height: 220px; overflow-y: auto; }
-.cred-existing-item { display: grid; gap: 3px; width: 100%; height: auto; padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text); text-align: left; white-space: normal; }
-.cred-existing-item:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-softer); }
-.cred-existing-item.selected { border-color: var(--accent); background: var(--accent-softer); box-shadow: 0 0 0 2px var(--accent-ring); }
-.cred-existing-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.cred-existing-head strong { font-size: 12.5px; font-weight: 600; }
-.cred-existing-cond { color: var(--text-2); font-size: 11.5px; line-height: 1.4; }
+.cred-secret-wrap { position: relative; display: flex; align-items: center; width: 100%; min-width: 0; }
+.cred-secret-wrap input { width: 100%; min-width: 0; padding-right: 38px; }
+.cred-box button.cred-eye { position: absolute; right: 5px; top: 50%; transform: translateY(-50%); display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; min-height: 26px; padding: 0; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--muted); box-shadow: none; }
+.cred-box button.cred-eye:hover:not(:disabled) { color: var(--text); background: var(--surface-2); }
+.cred-field textarea.mono { font-family: var(--mono); font-size: 12px; white-space: pre; overflow-x: auto; }
+.cred-field-hint { padding: 0 2px; overflow-wrap: anywhere; }
+
+.cred-meta-summary { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap; min-width: 0; padding: 8px 10px; border-radius: var(--r-sm); background: var(--surface-2); font-size: 12px; color: var(--text-2); }
+.cred-meta-text { display: flex; align-items: flex-start; gap: 6px; flex: 1 1 180px; min-width: 0; line-height: 1.45; }
+.cred-meta-text :deep(.icon-svg) { flex: none; margin-top: 2px; }
+.cred-meta-desc { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+.cred-meta-desc strong { color: var(--text); font-weight: 600; }
+.cred-meta-panel { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 10px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); }
+.cred-meta-grid { display: grid; grid-template-columns: minmax(116px, 156px) minmax(0, 1fr); gap: 8px; min-width: 0; }
+.cred-meta-grid label { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 12px; color: var(--text-2); }
+.cred-meta-grid :is(input, select) { width: 100%; min-width: 0; }
+.cred-meta-cond { display: flex; flex-direction: column; gap: 5px; width: 100%; min-width: 0; padding: 2px 1px 0; font-size: 12px; color: var(--text-2); }
+.cred-cond-label { display: block; min-width: 0; padding: 0 2px; color: var(--text-2); font-size: 12px; font-weight: 500; line-height: 1.5; overflow-wrap: anywhere; word-break: break-word; }
+.cred-cond-sub { color: var(--muted); font-weight: 400; }
+.cred-meta-cond input { width: 100%; min-width: 0; }
+.cred-scope { display: flex; align-items: flex-start; gap: 6px 14px; flex-wrap: wrap; min-width: 0; font-size: 12px; color: var(--text-2); }
+.cred-scope-label { font-weight: 600; color: var(--text); line-height: 1.45; }
+.cred-scope-opt { display: inline-flex; align-items: flex-start; gap: 6px; min-width: 0; cursor: pointer; line-height: 1.45; overflow-wrap: anywhere; }
+.cred-scope-opt input { margin: 1px 0 0; }
+
+.cred-existing-list { display: flex; flex-direction: column; gap: 8px; max-height: 224px; overflow-y: auto; overflow-x: hidden; padding: 3px; margin: -3px; min-width: 0; }
+.cred-box.compact .cred-existing-list { max-height: clamp(148px, 22vh, 188px); }
+.cred-box button.cred-existing-item { display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; flex: 0 0 auto; gap: 4px; width: 100%; min-width: 0; min-height: 0; height: auto; padding: 9px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-md); background: var(--surface); color: var(--text); font-size: 13px; font-weight: 400; line-height: 1.45; text-align: left; white-space: normal; box-shadow: none; }
+.cred-box button.cred-existing-item:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-softer); color: var(--text); }
+.cred-box button.cred-existing-item:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-ring); }
+.cred-box button.cred-existing-item.selected { border-color: var(--accent); background: var(--accent-softer); color: var(--text); box-shadow: 0 0 0 2px var(--accent-ring); }
+.cred-existing-head { display: flex; align-items: center; justify-content: flex-start; gap: 6px; flex-wrap: wrap; width: 100%; min-width: 0; }
+.cred-existing-head strong { min-width: 0; color: var(--text); font-size: 13px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; word-break: break-word; }
+.cred-existing-cond { display: block; width: 100%; min-width: 0; color: var(--text-2); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; word-break: break-word; }
 .warn-pill { background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); }
-.cred-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+
+.cred-grant-hint, .cred-error { padding: 0 2px; overflow-wrap: anywhere; }
+.cred-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; min-width: 0; padding-top: 2px; }
+.cred-actions-main { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-left: auto; min-width: 0; max-width: 100%; }
+.cred-box button.cred-skip-btn { color: var(--text-2); }
+.cred-box button.cred-submit-btn { max-width: 100%; }
+
+@container (max-width: 440px) {
+  .cred-top { align-items: stretch; }
+  .cred-tabs { display: grid; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cred-meta-grid { grid-template-columns: minmax(0, 1fr); }
+  .cred-actions-main { flex: 1 1 auto; }
+}
+@container (max-width: 330px) {
+  .cred-actions-main { width: 100%; }
+  .cred-box button.cred-skip-btn { flex: 0 0 auto; }
+  .cred-box button.cred-submit-btn { flex: 1 1 140px; white-space: normal; text-align: center; padding-top: 6px; padding-bottom: 6px; }
+}
 @media (max-width: 560px) {
   .cred-meta-grid { grid-template-columns: minmax(0, 1fr); }
 }
