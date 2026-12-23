@@ -598,3 +598,78 @@ test("an unavailable judge still exposes the report's clarification fields and t
   assert.match(held.waiting!, /哪些页面需要修改/);
   assert.equal(held.waitingAssist?.quickActions?.[0].reply, "重试复核");
 });
+
+test("the first complete report is readable during review and all gaps settle on that same version", async t => {
+  const f = await fixture(false);
+  t.after(f.cleanup);
+  const missing = Array.from({length: 15}, (_, i) => "样本 " + (i+2) + " 尚未核实");
+  let id: string | undefined, calls = 0;
+  const review = new DeliveryReview(f.store, f.session, new AbortController().signal, async raw => {
+    calls++;
+    const live = await f.task();
+    const first = live.deliveryVersions?.[0];
+    if (first?.status === "reviewing" && first.number === 1 && live.status === "running" &&
+        !live.unverifiedDraftVersion && !live.partialOfferVersion) {
+      const report = await f.emp.deliveryVersion(f.id, first.id);
+      const file = await f.emp.deliveryVersion(f.id, first.id, "0");
+      if (report && !report.download && report.text.includes(retained) && report.text.includes(caveat) && file?.download) id = first.id;
+    }
+    const ref = JSON.parse(raw).receipts.find((p: any) => p.ok).ref;
+    return JSON.stringify({ passed:false, basis:"receipts", refs:[ref], missing, interim: {
+      facts:[{text:retained, refs:[ref]}], limits:missing.map((text,i)=>({index:i+1,text})),
+    } });
+  },new Redactor());
+  await f.submit(review, [{name:"results.txt",data:Buffer.from("first sample")}]);
+  assert(id, "the review provider must see a fully staged version before it responds");
+  const draft = await f.task();
+  assert.equal(calls, 1);
+  assert.deepEqual(draft.deliveryVersions?.map(v => [v.id,v.status]), [[id,"gaps"]]);
+  const saved = await f.emp.deliveryVersion(f.id,id);
+  assert(saved && !saved.download);
+  assert.deepEqual(saved.missing, missing);
+  assert.deepEqual(draft.interimDelivery?.limits,missing);
+  assert.equal((await f.store.messages(f.chat.id)).filter(m=>m.deliveryVersion).length,1);
+});
+
+test("an intercepted command allows a read-only report only with matching host evidence", async t => {
+  for (const prevented of [true,false]) {
+    const f = await fixture(false);
+    t.after(f.cleanup);
+    const {actionId,kind,fingerprints} = await f.emp.recordBlockedAction(f.id, {kind:"destructive_reset",fingerprints:["blocked-1"],
+      command:"git reset --hard",summary:"refused",safeAlternative:"leave unchanged"});
+    await f.store.append(f.session.id, {role:"tool",name:"bash",error:true,commandReceipt:prevented ? {} : {exit:1},
+      text:JSON.stringify({code:"git_approval_required",actionId,kind,fingerprints})});
+    await f.submit(f.reviewer(input => {
+      const ref = input.receipts.find((p:any)=>p.ok).ref;
+      return JSON.stringify({passed:false,basis:"receipts",refs:[ref],missing:[caveat],
+        interim:{facts:[{text:retained,refs:[ref]}],limits:[{index:1,text:caveat}]}});
+    }));
+    const task = await f.task();
+    assert.equal(task.deliveryVersions?.length || 0, prevented ? 1 : 0);
+    assert.equal(!!task.interimDelivery?.previewOnly, prevented);
+    assert(task.blockedActions?.[actionId]);
+    assert.equal(task.status,"running");
+  }
+});
+
+test("the coding verifier and delivery judge share one report without an extra preview audit", async t => {
+  for (const ready of [true, false]) {
+    const f = await fixture(false);
+    t.after(f.cleanup);
+    const task = await f.task();
+    const finish = await f.emp.beginCodingReport(task,{summary:retained, evidence:"main#1", deliverableRefs:[f.ref], caveats:[caveat]},f.allow);
+    assert(finish);
+    const live = (await f.task()).deliveryVersions![0];
+    assert.equal(live.status,"reviewing");
+    assert.equal(f.asks.length,0);
+    await finish({value:{code:ready ? "coding_review_ready" : "coding_verifier_gaps"}});
+    if (ready) {
+      await f.submit(f.allow);
+      assert.equal(f.asks.length,1);
+    }
+    const versions = (await f.task()).deliveryVersions!;
+    assert.deepEqual(versions.map(v=>v.id),[live.id]);
+    assert.equal(versions[0].status,ready ? "draft" : "gaps");
+    assert.equal((await f.store.messages(f.chat.id)).filter(m=>m.deliveryVersion).length,ready ? 0 : 1);
+  }
+});

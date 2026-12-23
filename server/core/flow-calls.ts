@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { Store } from "./store";
 
-export type FlowRole = "planner" | "verifier" | "precheck" | "audit";
+export type FlowRole = "planner" | "verifier" | "audit";
 export type FlowCallLink = { sessionId?: string; startMsgSeq?: number; runId?: string };
-type FlowCall = { id: string; role: FlowRole; at: number; anchor: number; status: string;
+// Historical receipts keep their original role for the session viewer.
+type FlowCall = { id: string; role: FlowRole | "precheck"; at: number; anchor: number; status: string;
   endedAt?: number; receipt?: boolean; retry?: boolean; section?: number;
   sessionId?: string; startMsgSeq?: number; runId?: string };
 export const FLOW_MAX = 512;

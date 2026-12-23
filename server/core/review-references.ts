@@ -3,7 +3,9 @@ import { ReviewDecisionError } from "./review-requests";
 import { renderModelText } from "./model-protocol";
 import { parseReferenceText, REPAIR_TEXT_FORMAT } from "./review-text";
 
+// Frozen JSON sessions must retain the original model prefix.
 export const CITATION_RULE = "所有回执引用数组（含 refs、verifiedRefs 和局部事实）只填本批成功回执的 cite 短编号，如 R1。ref 是核对原文用的来源位置。不要合并多个编号，不引用其他批次的短编号。";
+export const CITATION_TEXT_RULE = "所有回执引用数组（含 refs 和局部事实的引用）只填本批成功回执的 cite 短编号，如 R1。ref 是核对原文用的来源位置。不要合并多个编号，不引用其他批次的短编号。";
 export const REFERENCE_REPAIR_RULES = "只整理回执编号。每项是一个格式不规范的引用。按原次序逐项提取所有明确引用的 R 编号，保留分组和重复项。含义不明时返回空对象。只返回 JSON，例如 {\"refs\":[[\"R1\",\"R2\"],[\"R3\"]]}。";
 
 export const REFERENCE_REPAIR_TEXT_RULES = "只整理回执编号。每项是一个格式不规范的引用。按原次序逐项提取所有明确引用的 R 编号，保留分组和重复项。\n" + REPAIR_TEXT_FORMAT;

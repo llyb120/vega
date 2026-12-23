@@ -174,6 +174,24 @@ const fixture = String.raw`
       HTMLFormElement.prototype.submit=submit; URL.createObjectURL=create; HTMLAnchorElement.prototype.click=click;
     }
     app.unmount();
+
+    const initial = { ...task.deliveryVersions[0], status: "reviewing" };
+    const active = ref({ ...task, status: "running", deliveryVersions: [initial] });
+    const gaps = Array.from({ length:15 }, (_,i) => "待核实第 " + (i+1) + " 个项目");
+    const liveApi = async path => ({...await api(path), ...(active.value.deliveryVersions[0].status === "gaps" && {missing:gaps})});
+    const live = createApp({ render: () => h(TaskDetail, {task:active.value,employeeId:"e1",api:liveApi}) });
+    live.use(vaporInteropPlugin);
+    live.config.errorHandler = error => errors.push(String(error));
+    live.mount(host);
+    await settle();
+    const panel = host.querySelector(".delivery-versions");
+    check(panel?.textContent.includes("复核中") && panel.querySelector(".draft-preview")?.textContent.includes("共一项通过"), "First version not shown during review");
+    check(fits(button(panel,"HTML 预览")) && fits(button(panel,"导出")), "Live draft controls missing or overflowing");
+    active.value = { ...active.value, deliveryVersions:[{...initial,status:"gaps"}] };
+    await settle();
+    check(host.querySelectorAll(".review-gaps li").length === gaps.length, "Missing review gaps after live status change");
+    check(host.querySelector(".draft-preview")?.textContent.includes("共一项通过"), "Lost report on refusal");
+    live.unmount();
   }
   async function checkAttachments() {
     const groupId = "评审/一", employeeId = "员工/二", taskId = "任务/三";

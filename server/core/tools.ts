@@ -2607,12 +2607,10 @@ export class Tools {
           ? brief.notes.map((n) => `### [${n.key}]${n.title ? ` ${n.title}` : ""}${history(n)}\n${n.content}`).join("\n\n")
           : "（暂无共享笔记）";
         const pending = this.coordinator?.assignments;
-        const precheck = this.deliveryReview?.early?.progress;
         // This path already returns a Markdown presentation; its canonical brief
         // stays structured. Do not change the JSON archive of coverage/evidence.
         const renderBrief = usesModelText(this.session)
           ? (v: unknown) => renderModelText(redact ? redact.value(v) : v) : JSON.stringify;
-        const earlyStatus = precheck?.batches ? "\n## 异步预审进度（仅供参考，仍须终审）" + (usesModelText(this.session) ? "\n" : "") + renderBrief(precheck) : "";
         const assignments = pending?.length ? "\n## 已委派范围（避免重复执行）\n" + renderBrief(pending) : "";
         const coverageText = this.session.asyncCoordinator && brief.coverage
           ? "\n## 主会话覆盖进度\n" + renderBrief(buildCoverageSummary(brief.coverage)) : "";
@@ -2621,7 +2619,7 @@ export class Tools {
           : "（暂无阶段记录）";
         return {
           value: brief,
-          text: `## 任务共享账本（notes=${brief.notes.length}, phases=${brief.phases.length}）\n${noteText}\n\n## 阶段索引\n${phaseText}${coverageText}${assignments}${earlyStatus}`,
+          text: `## 任务共享账本（notes=${brief.notes.length}, phases=${brief.phases.length}）\n${noteText}\n\n## 阶段索引\n${phaseText}${coverageText}${assignments}`,
         };
       }
       assert(!this.session.readOnly, "只读模式下不能修改 task_brief");
@@ -3306,9 +3304,7 @@ export class Tools {
       result.secret = JSON.stringify({ ...credential, scopeSite: scope });
     }
     return { value: result.value, stop: result.stop, secret: result.secret,
-      ...(this.deliveryReview?.early && a.action === "complete" ? {
-        diagnostics: { attempts: attempts.length, deliveryReview: attempts, asyncPrecheck: this.deliveryReview.early.progress },
-      } : attempts.length ? { diagnostics: { attempts: attempts.length, deliveryReview: attempts } } : {}),
+      ...(attempts.length ? { diagnostics: { attempts: attempts.length, deliveryReview: attempts } } : {}),
       task: source && a.action === "add" && a.kind === "todo" ? await taskLink(result.value.id, false, result.value.exists === true) : undefined };
   }
   /** Guard the driver as well as the tool list; never connect on behalf of another scene. */
