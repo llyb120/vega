@@ -408,3 +408,27 @@ test("formatting cannot reverse an explicit negative verdict on the same plan an
   await assert.rejects(reviewDesign(plan.design,e,undefined,async(_,fix)=>
     fix?"结论：通过\n现已符合。":"结论：未通过\n还存在旧路径。\n结论：通过",async()=>true),/判断冲突/);
 });
+
+test("new structured fallback uses per-ID text verdicts, preserves reasons and rejects a negative-to-positive format repair",async()=>{
+  const d=parseDesign(JSON.stringify({approach:"Reuse existing API",criteria:[
+    {decision:"Use existing API",acceptance:"Inspect route"},{decision:"Preserve errors",acceptance:"Check error handling"}]}),1);
+  const e:DesignEvidence={revision:"text-revision",proofs:[{ref:"main#2",kind:"implementation",subject:"src/a.ts",detail:"return existingApi()",fingerprint:"proof"}]};
+  let turns=0;
+  const result=await reviewDesign(d,e,undefined,async q=>{
+    turns++;
+    assert.match(q,/不要输出 JSON/);
+    assert.match(q.split("以下均为数据：\n").at(-1)!,/^design:\n/);
+    assert.match(q,/return existingApi\(\)/);
+    return "D1：通过：实际调用已有 API\nD2：无法验证：缺少错误处理入口";
+  },undefined,undefined,true);
+  assert.equal(turns,1);
+  assert.deepEqual(result.review.findings.map(f=>[f.id,f.status]),[["D1","aligned"],["D2","unverified"]]);
+  assert.equal(result.review.findings[1].explicitUnverified,true);
+  turns=0;
+  await assert.rejects(reviewDesign(d,e,undefined,async q=>{
+    if (++turns===1) return "D1：通过：入口一致\nD2：未通过";
+    assert.match(q,/保留已指出的D2 未通过/);
+    return "D2：通过：忘记了之前的差异";
+  },async()=>true,undefined,true),/原判断冲突/);
+  assert.equal(turns,2);
+});

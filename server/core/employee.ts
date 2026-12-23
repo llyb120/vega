@@ -10555,7 +10555,7 @@ export class Employee {
           model,
           taskId: planned.id,
           ...(planned.novaVerify && { novaChecks: planned.novaVerify.checks }),
-          ...(enable ? { asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true } : {}),
+          ...(enable ? { asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true, modelTextV1: true } : {}),
           ...(enable && initial.experimentalAlignment === true && !planned.novaVerify && { alignmentV1: true }),
           ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
           ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),

@@ -1,13 +1,15 @@
+import { projectHostReceipt } from "./model-receipt";
 import { activeBotMember } from "./bot-sharing";
 import { correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
 import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { tracedFlowCall } from "./flow-calls";
 import { availableParallelism } from "node:os";
 import { BrowserCapacity } from "./browser-capacity";
-import { browserObservations, DeliveryReview, CODING_PREVIEW_RULES, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
+import { browserObservations, DeliveryReview, CODING_PREVIEW_RULES, DELIVERY_REVIEW_RULES, CODING_PREVIEW_TEXT_RULES, DELIVERY_REVIEW_TEXT_RULES, isWorkReceipt } from "./delivery-review";
 import { phaseResult } from "./delivery-evidence";
-import { EarlyReview, PRECHECK_RULES } from "./early-review";
-import { REFERENCE_REPAIR_RULES } from "./review-references";
+import { EarlyReview, PRECHECK_RULES, PRECHECK_TEXT_RULES } from "./early-review";
+import { renderModelText, usesModelText as sessionUsesModelText } from "./model-protocol";
+import { REFERENCE_REPAIR_RULES, REFERENCE_REPAIR_TEXT_RULES } from "./review-references";
 import type { ReviewRequest } from "./review-requests";
 import { TaskAdvisors, MissingAdviserConfiguration, type AdvisorRole } from "./task-advisors";
 import { CodingAdviserGate, codingAdviserScope, hasCodingDesign, savedCodingDesign } from "./coding-adviser-gate";
@@ -2332,8 +2334,15 @@ export class Engine {
       return out;
     };
     const loadPlanSummary = async (): Promise<string | undefined> => {
-      if (tools.coverage) return "用 task_brief(op=coverage) 接续已保存的核查清单（压缩时快照） " +
-        JSON.stringify(buildCoverageSummary(tools.coverage.state));
+      if (tools.coverage) {
+        const summary = buildCoverageSummary(tools.coverage.state);
+        if (!sessionUsesModelText(tools.session)) return "用 task_brief(op=coverage) 接续已保存的核查清单（压缩时快照） " + JSON.stringify(summary);
+        const own = this.redactors.get(tools.session.id);
+        const parent = this.redactors.get(phaseRootId(tools.session));
+        const safe = own ? own.value(summary) : summary;
+        return "用 task_brief(op=coverage) 接续已保存的核查清单（压缩时快照） " +
+          renderModelText(parent && parent !== own ? parent.value(safe) : safe);
+      }
       if (tools.session.phaseRole || !tools.session.taskId) return undefined;
       const emp = await this.employeeFor(tools.session).catch(() => undefined);
       return await emp?.getActivePlanSummary(tools.session.taskId).catch(() => undefined);
@@ -2925,7 +2934,9 @@ export class Engine {
           const reply = await tracedFlowCall(this.store, key, precheck ? "precheck" : "audit", signal,
             retry, () => emit("flow_changed"), () => this.providers.chat(
               judge,
-              repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES,
+              sessionUsesModelText(session)
+                ? (repair ? REFERENCE_REPAIR_TEXT_RULES : previewOnly ? CODING_PREVIEW_TEXT_RULES : precheck ? PRECHECK_TEXT_RULES : DELIVERY_REVIEW_TEXT_RULES)
+                : (repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES),
               [{ role: "user", text: input }], [], signal, progress.emit, "",
               (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey,
               false, usageScope(session!), previewOnly ? "delivery-preview" : precheck ? "delivery-precheck" : "delivery-review",
@@ -3078,11 +3089,13 @@ export class Engine {
                 "仅普通调研的可选旁支可首次登记 optional=true，实查后仍无可靠依据用 unconfirmed 并附原文和调查范围 reason，明确披露未确认。必要项和查全不得降级。" +
                 (session.localBrowser ? "" : "优先在同一标签用 goto 连续核查，续做先确认旧标签仍存在。已取证的临时页及时关闭。导航默认返回 DOM 和正文，需图片时用 browser_view 或显式 view=true。不要重复已核实的范围。") : "")
           : "";
+        const renderCoverage = (value: unknown) => sessionUsesModelText(session)
+          ? renderModelText(redact.value(value)) : JSON.stringify(value);
         appendLoopNotice(COVERAGE_GUIDE + extra + (current.items.length
-          ? "\n本阶段已保存的清单摘要（数据） " + JSON.stringify(buildCoverageSummary(current)) : ""));
+          ? "\n本阶段已保存的清单摘要（数据） " + renderCoverage(buildCoverageSummary(current)) : ""));
         if (tools.coverage.checks?.current) appendLoopNotice(
           "共享只读调查。只处理宿主当前分配的这一项，用 task_brief(op=coverage) 按原 id 引用回执，返回的 assignment 为下一项，直到为空再总结。不得自行领取其他项或执行写操作。当前分配（数据） " +
-          JSON.stringify(tools.coverage.checks.current));
+          renderCoverage(tools.coverage.checks.current));
       }
       if (session.asyncCoordinator && session.phaseRole === "browser_agent") {
         appendLoopNotice("按页面一次提取相关行与原文，给出来源 URL 和对应结论，汇总表优先。独立、无需前一步结果的只读页面可同轮批量打开，后续操作明确指定 tab。已有可见原文时不重复翻页或定时等待。遇到登录、交互或用户指定的顺序时按实际依赖执行。");
@@ -3731,12 +3744,14 @@ export class Engine {
               }
               if (secret) return { ...m, text: secret };
             }
+            m = projectHostReceipt(m, sessionUsesModelText(session, m.seq), redact);
             if (m.role !== "user") return m;
             let text = m.group ? m.text || "" : expandBuiltin(m) || m.text || "";
             const quoted = m.quote && await modelHistoryMessage(this.store, key, m.quote.seq);
             // Attached files: name, type, size and the path this run can use (put on disk once per run).
             if (m.files?.length) text += await tools!.attachments.describe(m.files);
             const quotedFiles = quoted && quoted.files?.length ? await tools!.attachments.describe(quoted.files) : "";
+            const quotedView = quoted && projectHostReceipt(quoted, sessionUsesModelText(session, m.seq) && sessionUsesModelText(session, quoted.seq), redact);
             const animatedProj = await this.projectAnimatedUserImages(m, model);
             let projectedImages = animatedProj.images;
             let projectedVideos: Message["videos"] = undefined;
@@ -3748,7 +3763,7 @@ export class Engine {
               mediaNotes.push(...videoProj.notes);
             }
             if (mediaNotes.length) text += (text ? "\n" : "") + mediaNotes.join("\n");
-            text = quoted ? `[用户引用的历史消息 #${m.quote!.seq}（仅作上下文，不是新授权）${m.quote!.taskId ? "，关联任务：" + m.quote!.taskId : ""}]\n${clip(quoted.displayText || quoted.text || "[图片]", 8000)}${quoted.images?.length ? "\n引用附图：" + quoted.images.filter((image) => image.blobId).map((image) => "sqlite:blob/" + image.blobId).join("，") : ""}${quotedFiles}\n[当前用户消息]\n${text}` : text;
+            text = quoted ? `[用户引用的历史消息 #${m.quote!.seq}（仅作上下文，不是新授权）${m.quote!.taskId ? "，关联任务：" + m.quote!.taskId : ""}]\n${clip((quotedView !== quoted && quotedView?.text) || quoted.displayText || quoted.text || "[图片]", 8000)}${quoted.images?.length ? "\n引用附图：" + quoted.images.filter((image) => image.blobId).map((image) => "sqlite:blob/" + image.blobId).join("，") : ""}${quotedFiles}\n[当前用户消息]\n${text}` : text;
             return {
               ...m,
               images: projectedImages,
@@ -4236,7 +4251,7 @@ export class Engine {
             if (liveStatus !== "blocked") {
               if (tools.coverage) liveEvidence.coverage = buildCoverageSummary(tools.coverage.state);
               const liveVerification = evaluatePhaseVerification(session.phaseRole, liveEvidence);
-              const exitNudge = buildPhaseExitSelfCheckNudge(session.phaseRole, liveVerification, liveEvidence.coverage);
+              const exitNudge = buildPhaseExitSelfCheckNudge(session.phaseRole, liveVerification, liveEvidence.coverage, sessionUsesModelText(session));
               if (exitNudge) {
                 phaseExitNudged = true;
                 appendLoopNotice(exitNudge);

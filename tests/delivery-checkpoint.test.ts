@@ -17,6 +17,7 @@ import { resolveModel } from "../server/core/config";
 import { Context } from "../server/core/context";
 import { inspectTaskContext, loadTaskBrief, mainCoverage, TASK_BRIEF_KIND } from "../server/core/phase-context";
 import { employeeCall } from "./public-call";
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
 
 async function fixture(t: TestContext) {
   const store = await Store.open(":memory:");
@@ -55,10 +56,11 @@ async function fixture(t: TestContext) {
   let turn = 0;
   engine.providers.chat = async (model, system, rows, defs, _signal, _emit, id, key) => {
     if (model.selection === "p/review") {
-      const payload = JSON.parse(rows[0].text!);
+      const raw = rows[0].text!;
+      const payload = fixturePacket(raw);
       audits.push(payload);
       const refs = payload.receipts.filter((r: any) => r.ok).map((r: any) => r.ref);
-      return { role: "assistant", text: JSON.stringify({ passed: true, basis: refs.length ? "receipts" : "answer", refs, missing: [] }) };
+      return { role: "assistant", text: fixtureReview(raw, { passed: true, basis: refs.length ? "receipts" : "answer", refs, missing: [] }) };
     }
     calls.push({ id: id!, system, defs: JSON.stringify(defs), rows, key });
     if (++turn > 18) throw Error("unexpected loop");
@@ -204,8 +206,9 @@ test("a positive audit naming the previous delivery's real receipt cannot pass a
   let inspected = false;
   const review = new DeliveryReview(store, session, new AbortController().signal, async input => {
     inspected = true;
-    assert.deepEqual(JSON.parse(input).receipts, []);
-    return JSON.stringify({ passed: true, basis: "receipts", refs: ["main#" + read.seq], missing: [] });
+    assert.ok(!input.trimStart().startsWith("{"), "new child uses the compact audit packet");
+    assert.deepEqual(fixturePacket(input).receipts, []);
+    return fixtureReview(input, { passed: true, basis: "receipts", refs: ["main#" + read.seq], missing: [] });
   }, new Redactor());
   const result = await review.check({ ...child, text: "重新读取并验证", status: "running" },
     await (await Context.open(store, session.id)).messages(), { evidence: "已经重新读取", summary: "成功", body: "", files: [], waived: [] });

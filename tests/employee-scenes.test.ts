@@ -1,6 +1,7 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Store } from "../server/core/store";
@@ -22,6 +23,18 @@ import { phaseIndex } from '../web/src/agent-phases.js';
 import { chromeCall, employeeCall } from "./public-call";
 
 const parseToolJson = (text: string) => JSON.parse(text.replace(/^\[m\d+\]\s*/, ""));
+// Wait for a real readiness event; cancellation fails an interrupted test,
+// instead of manufacturing successful execution order on a timer.
+function waitForFixtureSignal(event: Promise<void>, ...signals: AbortSignal[]) {
+  const abort = AbortSignal.any(signals);
+  return new Promise<void>((resolve, reject) => {
+    const stop = () => reject(abort.reason);
+    if (abort.aborted) return stop();
+    abort.addEventListener("abort", stop, { once: true });
+    event.then(() => { abort.removeEventListener("abort", stop); resolve(); });
+  });
+}
+
 
 async function fixture() {
   const store = await Store.open(":memory:");
@@ -1665,8 +1678,8 @@ async function restoredAdvisorSession(ready: Awaited<ReturnType<typeof fixture>>
 }
 
 function approveTestReceipts(rows: readonly any[]) {
-  const input = JSON.parse(rows[0].text);
-  return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts",
+  const input = fixturePacket(rows[0].text!);
+  return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts",
     refs: input.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }) };
 }
 
@@ -1709,9 +1722,15 @@ test("new scheduler performs source review in its main session, never as a codin
   } finally { await engine.close(); await store.close(); }
 });
 
-test("async coordinator handles a question and resumes that UI scope before its sibling finishes", { timeout: 15000 }, async () => {
+test("async coordinator handles a question and resumes that UI scope before its sibling finishes", { timeout: 60000 }, async t => {
   const ready = await fixture();
-  const { store, engine, add, segment } = ready;
+  const { store, engine, employee, segment } = ready;
+  // Two independent, tiny workspaces avoid both accidental repository-wide
+  // discovery and overlapping workspace ownership during the concurrency test.
+  const cwd = await mkdtemp(join(tmpdir(), "vega-ui-scope-"));
+  const front = join(cwd, "frontend"), back = join(cwd, "backend");
+  await Promise.all([mkdir(front), mkdir(back)]);
+  await Promise.all([writeFile(join(front, "orders.txt"), "front: cancelled orders"), writeFile(join(back, "orders.txt"), "back: cancelled orders")]);
   await enableScheduler(ready);
   engine.maxBrowserConcurrentOverride = 2;
   (engine as any).chromeFor = async () => ({ execute: async () => ({
@@ -1728,7 +1747,6 @@ test("async coordinator handles a question and resumes that UI scope before its 
   const order: string[] = [];
   const observed = new Set<string>();
   let turns = 0, frontId = "", questionId = "", workId = "";
-  const fallback = setTimeout(() => { sibling.resolve(); started.resolve(); }, 5000);
   try {
     engine.providers.chat = async (model, _system, messages, defs, signal, _emit, key, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-review") return approveTestReceipts(messages);
@@ -1737,24 +1755,26 @@ test("async coordinator handles a question and resumes that UI scope before its 
         assert(names.includes("ask_parent") && !names.includes("delegate") && !names.includes("task_complete"));
         const run = key + ":" + (await store.session(key!)).phaseRuns?.length;
         if (!observed.has(run)) { observed.add(run); return call("ui-observe"+run,"browser_tabs",{action:"open",url:"https://example.test/ui"}); }
-        if (messages.some(m => m.text?.includes("检查后端"))) {
-          if (!messages.some(m => m.name === "read")) return call("back-read", "read", { path: process.cwd() + "/package.json" });
+        const phase = await store.session(key!);
+        if (phase.phaseTask?.includes("检查后端")) {
+          assert(messages.some(m => m.text?.includes("检查后端")));
+          if (!messages.some(m => m.name === "read")) return call("back-read", "read", { path: join(back, "orders.txt") });
           order.push("backend started");
           started.resolve();
-          await sibling.promise;
+          await waitForFixtureSignal(sibling.promise, t.signal, signal);
           signal.throwIfAborted();
           order.push("backend finished");
           return { role: "assistant", text: "后端已核对" };
         }
         if (!frontId) {
           frontId = key!;
-          await started.promise;
+          await waitForFixtureSignal(started.promise, t.signal, signal);
           order.push("question");
           return call("ask", "ask_parent", { question: "取消的订单是否展示？", context: "前端存在两种筛选方式" });
         }
         assert.equal(key, frontId);
         assert(messages.some(m => m.text?.includes("展示已取消订单")));
-        if (!messages.some(m => m.name === "read")) return call("front-read", "read", { path: process.cwd() + "/package.json" });
+        if (!messages.some(m => m.name === "read")) return call("front-read", "read", { path: join(front, "orders.txt") });
         order.push("resumed");
         sibling.resolve();
         return { role: "assistant", text: "前端已核对" };
@@ -1764,14 +1784,20 @@ test("async coordinator handles a question and resumes that UI scope before its 
       assert(++turns <= 9, "unexpected coordinator polling");
       if (turns === 1) return { role: "assistant", calls: [
         { id: "plan", name: "task_progress", arguments: { message: "核查前后端", plan: [{ content: "检查订单筛选", status: "in_progress" }] } },
-        { id: "frontend", name: "delegate", arguments: { scene: "ui_polish", scope: "front", cwd: process.cwd(), task: "检查前端" } },
-        { id: "backend", name: "delegate", arguments: { scene: "ui_polish", scope: "back", cwd: process.cwd() + "/server", task: "检查后端" } },
+        { id: "frontend", name: "delegate", arguments: { scene: "ui_polish", scope: "front", cwd: front, task: "检查前端" } },
+        { id: "backend", name: "delegate", arguments: { scene: "ui_polish", scope: "back", cwd: back, task: "检查后端" } },
       ] };
       const rows = await store.messages(key!);
       const q = rows.find(m => m.role === "user" && m.phaseWork?.questionId);
       if (turns === 2) {
         assert(q, JSON.stringify(rows.slice(-4)).slice(0, 1600));
         assert.match(q.text!, /取消的订单是否展示/);
+        const promptReceipt = messages.findLast(m => m.role === "user" && m.phaseWork?.questionId);
+        assert(promptReceipt?.text?.includes("取消的订单是否展示"));
+        assert(promptReceipt?.text?.includes(q.phaseWork!.id));
+        assert(promptReceipt?.text?.includes(q.phaseWork!.questionId!));
+        assert(!promptReceipt?.text?.includes('"workId":'), "provider must receive model text, not host JSON");
+        assert.equal(JSON.parse(q.text!.slice(q.text!.indexOf("\n") + 1)).workId, q.phaseWork!.id);
         order.push("main");
         workId = q.phaseWork!.id;
         questionId = q.phaseWork!.questionId!;
@@ -1792,7 +1818,8 @@ test("async coordinator handles a question and resumes that UI scope before its 
         { id: "close-done", name: "task_complete", arguments: { deliverableRefs: [], evidence: "已核对前端和后端", summary: "核查完成。" } },
       ] };
     };
-    const job = await segment(await add("检查订单的前后端筛选规则", "lightweight", "coding"));
+    const created = await employee.execute("", { action: "add", kind: "todo", text: "检查订单的前后端筛选规则", profile: "lightweight", workKind: "coding", cwd });
+    const job = await segment(employee.task(await employee.state(), created.value.id));
     const rows = await store.messages(job.workSession);
     assert.equal(job.status, "done", JSON.stringify({ order, turns, tail: rows.slice(-4).map(m => m.text?.slice(0, 400)), error: (job as any).error }));
     assert.deepEqual(order, ["backend started", "question", "main", "resumed", "backend finished"]);
@@ -1802,8 +1829,8 @@ test("async coordinator handles a question and resumes that UI scope before its 
     assert.equal(rows.filter(m => m.role === "user" && m.phaseWork).length, 3);
     assert.deepEqual(phaseIndex(rows).map(p => p.status).sort(), ["blocked", "returned", "returned"]);
   } finally {
-    clearTimeout(fallback);
     await engine.close(); await store.close();
+    await rm(cwd, { recursive: true, force: true });
   }
 });
 
@@ -1872,7 +1899,7 @@ test("only delivery calls the lightweight reviewer, rejected work needs evidence
         assert.equal(defs.length, 0);
         assert.equal(rows.length, 1);
         assert(scope?.task);
-        const input = JSON.parse(rows[0].text!);
+        const input = fixturePacket(rows[0].text!);
         seen.push(input);
         assert(input.receipts.every((p: any) => p.tool === "read"));
         assert.equal(input.receipts.length, 1);
@@ -1882,11 +1909,11 @@ test("only delivery calls the lightweight reviewer, rejected work needs evidence
           assert(!input.phases.some((p: any) => p.role === "code_agent"));
           assert.match(refs[0], /#\d+$/);
           assert(refs[0].startsWith("main#"));
-          return { role: "assistant", text: JSON.stringify({ passed: false, basis: "receipts", refs, missing: ["还未核实 tsconfig"] }) };
+          return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: false, basis: "receipts", refs, missing: ["还未核实 tsconfig"] }) };
         }
         assert.deepEqual(input.recheck, ["还未核实 tsconfig"]);
         assert(refs[0].startsWith("main#"));
-        return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts", refs, missing: [] }) };
+        return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts", refs, missing: [] }) };
       }
       assert.equal(model.selection, "p/light");
       switch (++main) {
@@ -1896,7 +1923,15 @@ test("only delivery calls the lightweight reviewer, rejected work needs evidence
           return completed(rows);
         case 3:
           assert.equal(reviews, 1);
-          assert.match(rows.findLast(m => m.name === "task_complete")?.text || "", /delivery_evidence_missing/);
+          const refusal = rows.findLast(m => m.name === "task_complete")!;
+          const projected = refusal.text!.replace(/^\[m\d+\]\s*/, "");
+          assert.match(projected, /code: delivery_evidence_missing/);
+          assert(!projected.startsWith("{"));
+          const raw = (await store.messages(key!)).find(m => m.callId === refusal.callId && m.role === "tool");
+          assert(raw?.text?.startsWith("{"), "archive retains structured audit rejection");
+          const persisted = JSON.parse(raw!.text!);
+          assert.equal(fixturePacket(projected).code, persisted.code);
+          assert.deepEqual(fixturePacket(projected).missing, persisted.missing);
           return completed(rows); // identical failed proposal must not be billed twice
         case 4:
           assert.equal(reviews, 1);
@@ -1945,7 +1980,7 @@ test("an active manageable owner can opt in a single bot, existing cached task s
     engine.providers.chat = async (_model, system, _messages, defs, _signal, _emit, sessionId, cacheKey, _defer, _scope, scene) => {
       if (scene === "delivery-review") {
         audit++;
-        return { role: "assistant", text: JSON.stringify({ passed: true, basis: "answer", refs: [], missing: [] }) };
+        return { role: "assistant", text: fixtureReview(_messages[0].text!, { passed: true, basis: "answer", refs: [], missing: [] }) };
       }
       const asyncMode = defs.some(d => d.name === "delegate");
       const prefix = JSON.stringify([system, defs]);
@@ -2048,7 +2083,7 @@ test("restored pre-upgrade session: main works directly, two advisors share one 
         }
         if (scene === "delivery-review") {
           audits++;
-          const input = JSON.parse(rows[0].text!);
+          const input = fixturePacket(rows[0].text!);
           assert.equal(model.selection, "p/failed");
           assert.equal(model.maxOutputTokens, 8192);
           assert.equal(input.mainCoverage.verified, 2);
@@ -2168,11 +2203,11 @@ test("audit outages pause once, preserve the exact draft and release only approv
   try {
     engine.providers.chat = async (_model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-review") {
-        const input = JSON.parse(rows[0].text!);
+        const input = fixturePacket(rows[0].text!);
         requests.push(input);
         judges.push(_model.selection);
         if (!available) throw new DOMException("deadline", "TimeoutError");
-        return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts",
+        return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts",
           refs: [input.receipts[0].ref], missing: [], approvedMemories: [input.memoryCandidates[0].id, "invented"] }) };
       }
       switch (++main) {
@@ -2243,8 +2278,8 @@ test("repeated evidence refusals pause with a draft, new work resets the streak 
     engine.providers.chat = async (_model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-review") {
         reviews++;
-        const input = JSON.parse(rows[0].text!);
-        return { role: "assistant", text: JSON.stringify({ passed: approved, basis: "receipts",
+        const input = fixturePacket(rows[0].text!);
+        return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: approved, basis: "receipts",
           refs: [input.receipts[0].ref], missing: approved ? [] : gaps }) };
       }
       main++;
@@ -2322,7 +2357,7 @@ test("precheck runs alongside the worker, keeps a separate prefix and does not a
   try {
     engine.providers.chat = async (_model, system, rows, defs, _signal, _emit, _id, key, _defer, _scope, scene) => {
       if (scene === "delivery-precheck" || scene === "delivery-review") {
-        const input = JSON.parse(rows[0].text!);
+        const input = fixturePacket(rows[0].text!);
         limits.push(_model.maxOutputTokens);
         routes.push(String(scene) + "/" + String(key).split(":")[0]);
         assert.equal(defs.length, 0);
@@ -2381,11 +2416,11 @@ test("small browser inventory goes straight to final audit even when the worker 
   try {
     engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _id, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-precheck") {
-        inputs.push(JSON.parse(rows[0].text!));
+        inputs.push(fixturePacket(rows[0].text!));
         return approveTestReceipts(rows);
       }
       if (scene === "delivery-review") {
-        finals.push(JSON.parse(rows[0].text!));
+        finals.push(fixturePacket(rows[0].text!));
         return approveTestReceipts(rows);
       }
       if (model.selection === "p/vision") {
@@ -2532,4 +2567,57 @@ test("precheck and final use the same configured effort and never rotate to anot
     ]);
     assert.equal((await store.get<any>("config", {})).provider.p.models.code.options.reasoningEffort, "high");
   } finally { await engine.close(); await store.close(); }
+});
+
+test("busy specialist followup acknowledgement is text only in provider view", { timeout: 60000 }, async t => {
+  const ready = await fixture();
+  const { store, engine, employee, segment } = ready;
+  const cwd = await mkdtemp(join(tmpdir(), "vega-busy-phase-"));
+  await writeFile(join(cwd, "package.json"), '{"name":"fixture"}');
+  await enableScheduler(ready);
+  let release!: () => void, started!: () => void;
+  const barrier = new Promise<void>(r => release = r);
+  const running = new Promise<void>(r => started = r);
+  let main = 0;
+  let captured = false;
+  try {
+    engine.providers.chat = async (model, _system, prompt, defs, signal, _emit, id, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-review") return approveTestReceipts(prompt);
+      if (model.selection === "p/vision") {
+        started();
+        await waitForFixtureSignal(barrier, t.signal, signal);
+        if (!prompt.some(m => m.name === "read")) return call("read-busy", "read", { path: join(cwd, "package.json") });
+        return { role: "assistant", text: "已检查包定义" };
+      }
+      const raw = await store.messages(id!);
+      if (++main === 1) return call("busy", "delegate", { scene: "ui_polish", task: "检查包定义", continueWork: true });
+      if (main === 2) {
+        await waitForFixtureSignal(running, t.signal, signal);
+        const work = raw.find(m => m.role === "tool" && m.callId === "busy")?.phaseWork;
+        assert(work);
+        return call("queued", "send_message", { target: work.id, message: "补充检查包名", continueWork: true });
+      }
+      if (main === 3) {
+        const persisted = raw.find(m => m.role === "tool" && m.callId === "queued");
+        assert.equal(JSON.parse(persisted!.text!).status, "queued_message");
+        assert(!persisted!.phaseWork, "busy steer must not create a recovery work record");
+        const shown = prompt.find(m => m.role === "tool" && m.callId === "queued");
+        assert.match(shown!.text!, /status: queued_message/);
+        assert.match(shown!.text!, /workId: w/);
+        assert(!shown!.text!.includes('"status":'));
+        captured = true;
+        release();
+      }
+      if (!raw.some(m => m.role === "user" && m.phaseWork)) return { role: "assistant", text: "等待专家" };
+      if (!raw.some(m => m.callId === "busy-done")) return call("busy-done", "task_complete", { summary: "已核对包定义", evidence: "已读取 package.json", deliverableRefs: [] });
+      assert(main < 10);
+      return completed(raw);
+    };
+    const created = await employee.execute("", { action: "add", kind: "todo", text: "检查包定义", profile: "lightweight", workKind: "coding", cwd });
+    const job = await segment(employee.task(await employee.state(), created.value.id));
+    assert(captured, JSON.stringify((await store.messages(job.workSession)).slice(-3)));
+  } finally {
+    await engine.close(); await store.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
 });

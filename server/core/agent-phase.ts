@@ -1,3 +1,4 @@
+import { renderModelText } from "./model-protocol";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
@@ -2749,13 +2750,14 @@ export function buildPhaseExitSelfCheckNudge(
   role: PhaseRole,
   verification: PhaseVerification,
   coverage?: CoverageSummary,
+  textProtocol = false,
 ): string | null {
   if (verification.verificationStatus !== "unverified") return null;
   const checks = verification.unmetChecks.length ? verification.unmetChecks : ["unspecified"];
   if (checks.includes("coverage_blocked") &&
       checks.every(code => code === "coverage_blocked" || code === "no_browser_evidence")) return null;
   const descriptions = checks.map((code) => UNMET_CHECK_LABELS[code] || code).join("；") +
-    (coverage?.pending ? `。已核实 ${coverage.verified}/${coverage.total}，待查对象（数据）：${JSON.stringify(coverage.next)}` : "");
+    (coverage?.pending ? `。已核实 ${coverage.verified}/${coverage.total}，待查对象（数据）：${textProtocol ? "\n" + renderModelText(coverage.next) : JSON.stringify(coverage.next)}` : "");
   return `[宿主收口自检] 宿主核验显示本阶段（${role}）尚缺少对应验证证据（${descriptions}；unmetChecks=${checks.join(",")}）。若委派任务仍需补齐执行或验证，请直接调用对应工具继续；若因客观边界无法在本阶段完成验证（例如纯 JS/逻辑改动需构建后复测，或当前环境缺少测试工具链），请在最终汇报中明确确认未验证范围与原因后直接交回。`;
 }
 

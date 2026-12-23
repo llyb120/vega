@@ -1,3 +1,5 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
+import { readAdvisorPacket, readVerifierPacket } from "./advisor-packet-fixture";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -75,12 +77,16 @@ for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2
 
     engine.providers.chat = async (model, system, rows, defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
       if (prose && (scene === "planner" || scene === "verifier")) {
-        const request = JSON.parse(stripRef(rows.findLast(m => m.role === "user" && !m.runtime)?.text));
+        const visible = stripRef(rows.findLast(m => m.role === "user" && !m.runtime)?.text);
+        assert.match(visible, /^role: (planner|verifier)\nquestion:/);
+        assert.doesNotMatch(visible, /^\{/);
+        const request = readAdvisorPacket(visible);
         if (scene === "verifier") {
           assert.match(request.question, /只按方案明确的约束核对复用、抽象和容错边界/);
           assert.equal(request.goal, undefined);
           assert.equal(request.supplement, undefined);
-          assert.equal(JSON.parse(request.question.split("以下均为数据：\n").at(-1)).plan,plan);
+          assert.match(request.question.split("以下均为数据：\n").at(-1), /^plan: \|\n/);
+          assert.equal(readVerifierPacket(request.question).plan,plan);
           assert.doesNotMatch(request.question,/只返回一次 JSON/);
         } else {
           assert.match(request.question, /优先指出可复用或直接修改的实现/);
@@ -173,10 +179,10 @@ for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2
 
       if (scene === "delivery-review") {
         audits++;
-        const packet = JSON.parse(rows.at(-1)!.text!);
+        const packet = fixturePacket(rows.at(-1)!.text!);
         return {
           role: "assistant",
-          text: JSON.stringify({ passed: true, basis: "receipts", refs: packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }),
+          text: fixtureReview(rows.at(-1)!.text!, { passed: true, basis: "receipts", refs: packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }),
         };
       }
 
@@ -932,8 +938,8 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
         };
       }
       if (scene === "verifier") {
-        const q = JSON.parse(rows.findLast((r: any) => r.role === "user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/, "")).question;
-        const packet = JSON.parse(q.split("以下均为数据：\n").at(-1)!);
+        const q = readAdvisorPacket(rows.findLast((r: any) => r.role === "user" && !r.runtime)!.text!).question;
+        const packet = readVerifierPacket(q);
         const proof = packet.sources.findLast((r: any) => r.kind === "implementation");
         return {
           role: "assistant",
@@ -944,10 +950,10 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
         };
       }
       if (scene === "delivery-review") {
-        const packet = JSON.parse(rows.at(-1)!.text!);
+        const packet = fixturePacket(rows.at(-1)!.text!);
         return {
           role: "assistant",
-          text: JSON.stringify({ passed: true, basis: "receipts", refs: packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }),
+          text: fixtureReview(rows.at(-1)!.text!, { passed: true, basis: "receipts", refs: packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }),
         };
       }
 
