@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
@@ -324,5 +325,119 @@ test("shared BOT grants save in place and read-only histories stay scoped to the
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+// Exercise real Vue events, layout, native scroll clamping and ResizeObserver;
+// only the employee API and keyboard-induced viewport dimensions are fixtures.
+test("private chat follows delayed replies and late layout unless reading history", {
+  skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 90000,
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "vega-follow-replies-"));
+  const results = new Map<number, string>();
+  const html = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+    <style>html,body,#app{margin:0;height:100%;display:flex;flex-direction:column}</style><div id="app"></div>
+    <script type="module">
+    import {createApp,h,nextTick,reactive,vaporInteropPlugin} from "vue";
+    import EmployeeChat from "/web/src/EmployeeChat.vue";
+    import "/web/src/style.css";
+    const width=innerWidth, q=s=>document.querySelector(s);
+    const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+    const until=async(check, reason)=>{for(let i=0;i<150;i++){if(check())return;await sleep(20)}throw Error(reason)};
+    let releaseOlder;
+    const rows=Array.from({length:40},(_,i)=>({seq:i+41,role:i%2?"assistant":"user",text:"prior "+i,at:i+1}));
+    const props=reactive({userId:"fixture",employeeId:"b"+width,name:"bot",composer:{text:"",attachments:[]},active:true,event:null,
+      api:async(path,method,body)=>{
+        if(method==="POST"){rows.push({seq:rows.at(-1).seq+1,role:"user",text:body.text,clientMessageId:body.clientMessageId});return {}}
+        const params=new URL(path,location.origin).searchParams;
+        if(params.has("before")){
+          await new Promise(r=>{releaseOlder=r});
+          return {session:{id:"s"},messages:[{seq:40,role:"assistant",text:"older scrollback page"}],hasMore:false,lastSeq:rows.at(-1).seq};
+        }
+        const after=Number(params.get("after")||0);
+        return {session:{id:"s"},messages:rows.filter(row=>row.seq>after),lastSeq:rows.at(-1).seq,hasMore:true};
+      }});
+    const report=async result=>{await fetch("/dm-follow-result?width="+width,{method:"POST",body:result})};
+    const app=createApp({render:()=>h(EmployeeChat,{...props})}).use(vaporInteropPlugin);
+    app.config.errorHandler=err=>report(String(err));
+    try {
+      app.mount("#app");
+      await until(()=>q(".chat-row"),"no transcript");
+      const scroll=q(".chat-scroll"), gap=()=>scroll.scrollHeight-scroll.clientHeight-scroll.scrollTop;
+      const atEnd=reason=>until(()=>Math.abs(gap())<=1,reason);
+      const reply=async text=>{
+        const row={seq:rows.at(-1).seq+1,role:"assistant",text,at:Date.now()};rows.push(row);
+        props.event={type:"message_end",session:"s",chatRow:row};
+        await until(()=>scroll.textContent.includes(text.slice(0,20)),"reply not rendered");
+      };
+      const scrollUp=async(phase)=>{
+        scroll.dispatchEvent(new WheelEvent("wheel",{deltaY:-180}));
+        scroll.scrollTop-=180;
+        await until(()=>!!q(".jump-bottom-btn"),"reading history should detach: "+phase+" gap="+gap());
+        return scroll.scrollTop;
+      };
+      await atEnd("initial load");
+      await sleep(80);await scrollUp("after load");
+      props.composer.text="user sent";await nextTick();q(".chat-composer .send").click();
+      await until(()=>rows.at(-1).text==="user sent","send did not reach the API");
+      await atEnd("own send failed to re-pin");
+      props.event={type:"text_delta",data:"not yet committed"};
+      await until(()=>q(".chat-typing"),"typing not visible");
+      await atEnd("typing layout");
+      await sleep(65);
+      const before=scroll.scrollTop;
+      // Simulate the space restored when a mobile keyboard closes.
+      frameElement.style.height="660px";
+      await until(()=>scroll.scrollTop<before-90,"browser didn't clamp the scroll offset");
+      await sleep(65);
+      await reply("delayed persisted reply "+("line of text ".repeat(180)));
+      await atEnd("keyboard clamp detached the persisted reply");
+      const image=new Image();
+      q(".chat-row:last-child .chat-bubble").append(image);
+      image.src="data:image/svg+xml,"+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="80" height="140"/>');
+      await image.decode();await until(()=>image.getBoundingClientRect().height>=90,"late image didn't grow");
+      await atEnd("image moved the reply out of view");
+      const reading=await scrollUp("after late image");
+      await reply("background reply while reading");
+      image.style.height="220px";await sleep(100);
+      if(Math.abs(scroll.scrollTop-reading)>1 || gap()<100)throw Error("jumped away from history");
+      q(".jump-bottom-btn").click();await atEnd("jump button didn't resume following");
+      image.style.height="260px";await atEnd("late reflow after re-pin");
+      await reply("new persisted reply after re-pin");await atEnd("did not resume following");
+      // A slow older-page request must not override an explicit send, either
+      // while the request is pending or when its old snapshot comes back.
+      scroll.dispatchEvent(new WheelEvent("wheel",{deltaY:-1000}));scroll.scrollTop=0;
+      await until(()=>!!releaseOlder,"older page was not requested");
+      props.composer.text="send during pagination";await nextTick();q(".chat-composer .send").click();
+      await until(()=>rows.at(-1).text==="send during pagination","no send while paginating");
+      await atEnd("in-flight history blocked own send");
+      await reply("reply during pagination");await atEnd("in-flight history blocked reply");
+      releaseOlder();await until(()=>scroll.textContent.includes("older scrollback page"),"no older page");
+      await sleep(80);await atEnd("late page restored a superseded history anchor");
+      app.unmount();await report("ok");
+    }catch(err){await report(String(err))}
+    </script>`;
+  const vite = await createServer({configFile:false,root:process.cwd(),logLevel:"error",plugins:[vue(),{
+    name:"dm-follow-fixture", configureServer(server) {
+      server.middlewares.use(async (req,res,next)=>{
+        const url=new URL(req.url!,"http://localhost");
+        if(url.pathname==="/dm-follow-result"){let result=""; for await(const part of req)result+=part;
+          results.set(Number(url.searchParams.get("width")),result);res.end();return;}
+        if(url.pathname==="/dm-follow-frame"){res.setHeader("Content-Type","text/html");res.end(await server.transformIndexHtml(req.url!, html));return;}
+        if(url.pathname==="/dm-follow"){res.setHeader("Content-Type","text/html");res.end('<body style="margin:0"><iframe style="display:block;border:0;width:390px;height:520px" src="/dm-follow-frame"></iframe><iframe style="display:block;border:0;width:1280px;height:520px" src="/dm-follow-frame"></iframe>');return;}
+        next();
+      });
+    }
+  }], server:{host:"127.0.0.1",port:0,watch:null}});
+  let browser;
+  try {
+    await vite.listen(); const addr=vite.httpServer!.address();assert(addr && typeof addr!=="string");
+    browser=spawn(process.env.VEGA_CHROME_PATH || "chromium",["--headless=new","--no-sandbox","--disable-dev-shm-usage","--no-first-run",
+      "--window-size=1440,1600","--user-data-dir="+dir,`http://127.0.0.1:${addr.port}/dm-follow`],{stdio:"ignore",windowsHide:true});
+    for(let i=0;i<550 && results.size<2;i++)await new Promise(r=>setTimeout(r,100));
+    assert.deepEqual([...results].sort(([a],[b])=>a-b),[[390,"ok"],[1280,"ok"]]);
+  } finally {
+    if(browser && browser.exitCode===null){const closed=new Promise(r=>browser!.once("exit",r));browser.kill();await closed;}
+    await vite.close();await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100});
   }
 });

@@ -21,10 +21,12 @@ export function useStickBottom(containerRef, options = {}) {
 
   let boundEl = null;
   let lastScrollTop = 0;
+  let lastViewportHeight = 0;
   let lastTouchY = null;
   let programmatic = false;
   let programmaticResetTimer = null;
   let preserving = false;
+  let anchorVersion = 0;
   let rafId = 0;
   let pendingForce = false;
   let pendingBehavior = "instant";
@@ -54,6 +56,8 @@ export function useStickBottom(containerRef, options = {}) {
   function detach() {
     const el = containerRef?.value;
     if (el) lastScrollTop = el.scrollTop;
+    // Genuine input wins even in the frame of our last scroll write.
+    if (options.content) { programmatic = false; clearTimeout(programmaticResetTimer); }
     if (stickToBottom.value) stickToBottom.value = false;
     if (distanceFromBottom(el) > reattachThreshold) awayFromBottom.value = true;
     cancelPendingScroll(false);
@@ -80,17 +84,26 @@ export function useStickBottom(containerRef, options = {}) {
     const el = containerRef?.value;
     if (!el) return;
     const top = el.scrollTop;
-    const dist = distanceFromBottom(el);
+    const viewportHeight = el.clientHeight;
+    const dist = Math.max(0, el.scrollHeight - top - viewportHeight);
+    // Closing a soft keyboard increases the viewport; the browser reduces
+    // scrollTop to its new maximum. That is not a request to read history.
+    // A reply can also grow the column before the clamp event is delivered.
+    const viewportGrowth = Math.max(0, viewportHeight - lastViewportHeight);
+    const layoutClamp = options.content && stickToBottom.value
+      && (dist <= 1 || (viewportGrowth > 0 && top >= lastScrollTop - viewportGrowth - 1));
+    lastViewportHeight = viewportHeight;
     if (preserving) {
       lastScrollTop = top;
       return;
     }
-    if (programmatic) {
+    const movedUp = top < lastScrollTop - detachDelta;
+    if (programmatic && !(options.content && movedUp && !layoutClamp)) {
       lastScrollTop = top;
       if (dist <= reattachThreshold) awayFromBottom.value = false;
       return;
     }
-    if (top < lastScrollTop - detachDelta) {
+    if (movedUp && !layoutClamp) {
       stickToBottom.value = false;
       awayFromBottom.value = dist > reattachThreshold;
       cancelPendingScroll(false);
@@ -110,6 +123,7 @@ export function useStickBottom(containerRef, options = {}) {
     if (!el || typeof el.addEventListener !== "function") return;
     boundEl = el;
     lastScrollTop = el.scrollTop || 0;
+    lastViewportHeight = el.clientHeight;
     el.addEventListener("scroll", onScroll, { passive: true });
     el.addEventListener("wheel", onWheel, { passive: true });
     el.addEventListener("touchstart", onTouchStart, { passive: true });
@@ -130,10 +144,11 @@ export function useStickBottom(containerRef, options = {}) {
   function performScroll(force, behavior) {
     const el = containerRef?.value;
     // Second-stage intent verification: if the user scrolled up while async work or rAF was pending, do not yank.
-    if (!el || el.isConnected === false || (!force && !stickToBottom.value)) return false;
+    if (!el || el.isConnected === false || options.active?.() === false || (!force && !stickToBottom.value)) return false;
     const scrollH = el.scrollHeight || 0;
     const clientH = el.clientHeight || 0;
     const curTop = el.scrollTop || 0;
+    lastViewportHeight = clientH;
     programmatic = true;
     clearTimeout(programmaticResetTimer);
     if (behavior === "smooth" && typeof el.scrollTo === "function") {
@@ -161,6 +176,8 @@ export function useStickBottom(containerRef, options = {}) {
     const behavior = opts?.behavior === "smooth" ? "smooth" : "instant";
     const resetUnread = opts?.resetUnread !== false;
     if (force) {
+      // A send/jump supersedes a reader anchor even if older() is still in flight.
+      if (options.content && preserving) { anchorVersion++; preserving = false; }
       stickToBottom.value = true;
       awayFromBottom.value = false;
       if (resetUnread) unreadCount.value = 0;
@@ -233,17 +250,18 @@ export function useStickBottom(containerRef, options = {}) {
     if (!el) return await fn();
     const prevHeight = el.scrollHeight;
     const prevTop = el.scrollTop;
+    const version = anchorVersion;
     preserving = true;
     try {
       const res = await fn();
       await nextTick();
-      if (containerRef?.value === el) {
+      if (version === anchorVersion && containerRef?.value === el) {
         el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
         lastScrollTop = el.scrollTop;
       }
       return res;
     } finally {
-      preserving = false;
+      if (version === anchorVersion) preserving = false;
     }
   }
 
@@ -274,7 +292,24 @@ export function useStickBottom(containerRef, options = {}) {
 
   const stopWatch = watch(() => containerRef?.value, (el) => bind(el), { immediate: true });
 
+  // Opt-in for chat surfaces whose content can grow after Vue's message update
+  // (images, markdown, virtual rows). Both resize notifications share the
+  // ordinary rAF scroll and recheck the reader's intent before writing.
+  const stopResize = options.content && typeof ResizeObserver !== "undefined"
+    ? watch([() => containerRef?.value, () => options.content.value, () => options.active?.() !== false],
+        ([el, content, active], _, onCleanup) => {
+          if (!active || !el || !content) return;
+          const observer = new ResizeObserver(() => {
+            if (!preserving && stickToBottom.value && !rafId) void scrollToBottom();
+          });
+          observer.observe(el);
+          observer.observe(content);
+          onCleanup(() => observer.disconnect());
+        }, { immediate: true, flush: "post" })
+    : null;
+
   function dispose() {
+    stopResize?.();
     stopWatch();
     unbind();
     cancelPendingScroll(false);

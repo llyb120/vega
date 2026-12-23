@@ -153,7 +153,8 @@ function removeTaskRef(id) {
 }
 
 const scrollKey = () => (props.employeeId ? `${props.userId || ""}:${props.employeeId}` : "");
-const stick = useStickBottom(transcript, { reattachThreshold: 24, detachDelta: 4 });
+const chatColumn = ref(null);
+const stick = useStickBottom(transcript, { content: chatColumn, active: () => props.active !== false });
 
 let disposed = false, turn = 0;
 
@@ -1511,7 +1512,7 @@ function getEmployeeScroll(key) {
     </nav>
     <div class="chat-stage">
       <div ref="transcript" class="chat-scroll" aria-live="polite" :aria-busy="inTopic && topicState.loading && !topicState.loaded" @scroll.passive="onScroll">
-        <div class="chat-column">
+        <div ref="chatColumn" class="chat-column">
           <div v-if="activeHasMore" class="chat-older" :aria-busy="loadingOlder || (!inTopic && archiveLoading)">
             <span v-if="loadingOlder || (!inTopic && archiveLoading)" class="spinner" aria-label="正在加载更早的消息"></span>
             <button v-else-if="inTopic ? topicState.olderError : archiveFailed" type="button" class="ghost sm" @click="retryOlder">加载失败，点击重试</button>
