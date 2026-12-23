@@ -3,7 +3,7 @@ import { beijingDateTime, beijingParts } from "../../shared/time";
 import type { MoodWeatherId } from "../../shared/mood-weather";
 import { parseBotAvatar, parsePixelAvatar, resolvePixelAvatar, PIXEL_AVATAR_ROLES } from "../../shared/employee-avatars";
 import type { ChatSticker, StickerKind } from "../../shared/employee-stickers";
-import { socialCue, stickerChance, stickerPreference } from "./chat-reactions";
+import { socialCue, stickerAllowed, stickerPreference } from "./chat-reactions";
 import type { Store } from "./store";
 
 /**
@@ -151,7 +151,7 @@ export type EmployeeBond = {
   recentTurns?: number[];
   lastSignal?: { digest: string; repeats: number };
   stickersMuted?: boolean;
-  lastSticker?: { at: number; turn: number; kind: StickerKind };
+  lastSticker?: { at: number; turn: number; kind: StickerKind; source?: { session: string; seq: number } };
   tasksDone: number;
   tasksFailed: number;
   userMoodDelta: {
@@ -986,19 +986,20 @@ function applyInactivityDecay(soul: EmployeeSoul, bond: EmployeeBond, now: numbe
  * cannot reroll the visual, and a failed append cannot suppress the next reaction. */
 export async function reserveChatSticker(
   store: Store, employeeId: string, userId: string, avatar: string | undefined, kind: StickerKind,
-  now = Date.now(), roll = Math.random(),
+  now = Date.now(), source?: { session: string; seq: number },
 ): Promise<ChatSticker | undefined> {
   if (avatar && !parsePixelAvatar(avatar) && !parseBotAvatar(avatar)) return;
   const key = bondStorageId(employeeId, peerKeyForUser(userId));
   const soul = await store.object<EmployeeSoul>(SOUL_KIND, employeeId);
   const bond = await store.object<EmployeeBond>(BOND_KIND, key);
   if (!soul || !bond || !PERSONALITIES[soul.personality]) return;
-  const mood = resolveEffectiveMood(soul, bond, now);
-  if (roll >= stickerChance(kind, soul, bond, mood, now)) return;
+  const previous = bond.lastSticker?.source;
+  if (source && previous?.session === source.session && previous.seq >= source.seq) return;
+  if (!stickerAllowed(kind, soul, bond, now)) return;
   const pixel = resolvePixelAvatar(avatar, employeeId);
   const role = PIXEL_AVATAR_ROLES.find(r => r.id === pixel.role);
   if (!role) return;
-  bond.lastSticker = { at: now, turn: bond.totalTurns, kind };
+  bond.lastSticker = { at: now, turn: bond.totalTurns, kind, ...(source ? { source } : {}) };
   await store.save(BOND_KIND, key, bond);
   return { role: role.id, kind };
 }
@@ -1538,6 +1539,11 @@ const STAGE_ATTITUDE_CUE: Record<RelationshipStage, string> = {
  * 实时合成纯内存态隐式语感指导。
  * 绝不出现任何数值、系统名词、标签头或提示词元叙事。
  */
+export function seriousStickerContext(text: string) {
+  return stickerPreference(text) !== undefined || isTechnicalCorrection(text, true) ||
+    /报错|失败|着急|紧急|伤心|难过|出事|受伤|生病|焦虑|崩溃|不舒服/.test(text);
+}
+
 export async function buildHiddenToneHint(
   store: Store,
   input: {
@@ -1575,7 +1581,7 @@ export async function buildHiddenToneHint(
   if (text && stickerPreference(text) !== undefined) {
     return "对方在调整聊天习惯，简短确认收到这个偏好就好，不要附表情或追问。";
   }
-  if (text && (isTechnicalCorrection(text, true) || /报错|失败|着急|紧急|伤心|难过|出事|受伤|生病|焦虑|崩溃|不舒服/.test(text))) {
+  if (text && seriousStickerContext(text)) {
     return "对方现在需要认真回应。先接住具体困扰或纠正，简短说清能做什么。收起玩笑、撒娇和表情，别让对方反过来安慰你。";
   }
   const cue = text ? socialCue(text) : undefined;

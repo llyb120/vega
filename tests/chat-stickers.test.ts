@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import sharp from "sharp";
 import { PIXEL_AVATAR_ROLES } from "../shared/employee-avatars";
 import { chatStickerImage, STICKER_KINDS } from "../shared/employee-stickers";
-import { replyMatchesCue, socialCue, stickerChance, stickerPreference } from "../server/core/chat-reactions";
+import { socialCue, stickerAllowed, stickerPreference } from "../server/core/chat-reactions";
 import { Store } from "../server/core/store";
 import {
   SOUL_KIND, BOND_KIND, bondStorageId, peerKeyForUser, createBond, rollSoul, PERSONALITIES,
@@ -33,7 +33,7 @@ test("all four die-cut reactions for every citizen are distinct and local", asyn
   assert.equal(chatStickerImage({ role: "chef", kind: "__proto__" } as any), undefined);
 });
 
-test("only a complete social exchange can invite a reaction", () => {
+test("quick tone cues and preference phrases still inform the existing soul", () => {
   for (const [user, bot, kind] of [
     ["今天辛苦啦，谢谢你！", "能帮上忙就好。", "thanks"],
     ["终于搞定了！", "耶，拿下！", "cheer"],
@@ -42,31 +42,22 @@ test("only a complete social exchange can invite a reaction", () => {
     ["good night!", "Sweet dreams!", "cozy"],
   ] as const) {
     assert.equal(socialCue(user), kind);
-    assert.ok(replyMatchesCue(kind, bot));
+
   }
   for (const text of ["谢谢，继续帮我改", "哈哈，还是崩了", "谢谢但是错了", "成功了吗？", "谢谢，我生病了", "谢谢你\n出错了", "垃圾回收搞定了", "我太难过了", "很好，去做吧", "点赞成功", "哈哈这个 bug", "不辛苦吗", "笑死我了，亏了钱"]) {
     assert.equal(socialCue(text), undefined, text);
-  }
-  for (const text of ["不客气，正在检查", "谢谢！😊", "不用谢，不过构建失败了", "抱歉，没能帮上忙", "不客气 https://example.org", "不客气，接下来呢？", "晚安"]) {
-    assert.equal(replyMatchesCue("thanks", text), false, text);
   }
   assert.equal(stickerPreference("以后别发表情包了！"), false);
   assert.equal(stickerPreference("可以继续发表情包"), true);
   assert.equal(stickerPreference("帮我看看「不要发表情包」功能"), undefined);
 });
 
-test("familiarity, individual preference and mood constrain the reaction independently", () => {
-  const friend = { ...createBond(employeeId, ownerId, true, now), stage: "friendly" as const };
-  const happy = { id: "playful" as const, intensity: "moderate" as const, valence: 32, arousal: 26 };
-  const p = stickerChance("laugh", soul, friend, happy, now);
-  assert(p > stickerChance("laugh", { ...soul, personality: "calm_mentor" }, friend, happy, now));
-  assert(p > 0 && p < 0.5);
-  assert.equal(stickerChance("laugh", soul, { ...friend, stage: "acquaintance" }, happy, now), 0);
-  assert.equal(stickerChance("cheer", soul, { ...friend, stage: "wary" }, happy, now), 0);
-  assert.equal(stickerChance("thanks", { ...soul, traits: ["emoji_none"] }, friend, happy, now), 0);
-  assert.equal(stickerChance("cheer", soul, friend, { ...happy, id: "stressed" }, now), 0);
-  assert.equal(stickerChance("cheer", soul, friend, { ...happy, id: "tired" }, now), 0);
-  assert(stickerChance("cozy", soul, friend, { ...happy, id: "tired" }, now) > 0);
+test("a semantic proposal needs no second lottery or friendship tier; opt-out always wins", () => {
+  const friend = createBond(employeeId, ownerId, true, now);
+  assert(stickerAllowed("laugh", soul, { ...friend, stage: "stranger" }, now));
+  assert(stickerAllowed("cheer", soul, { ...friend, stage: "wary" }, now));
+  assert(!stickerAllowed("cheer", soul, { ...friend, stickersMuted: true }, now));
+  assert(!stickerAllowed("thanks", { ...soul, traits: ["emoji_none"] }, friend, now));
 });
 
 test("DM stickers suppress bursts and retries without a daily quota or a mandatory cooldown", async t => {
@@ -76,7 +67,7 @@ test("DM stickers suppress bursts and retries without a daily quota or a mandato
   await ensureBond(store, employeeId, ownerId, true, now);
   const key = bondStorageId(employeeId, peerKeyForUser(ownerId));
   const reserve = (minute: number, kind: "thanks" | "cozy" | "cheer", avatar = "pixel:chef:blue") =>
-    reserveChatSticker(store, employeeId, ownerId, avatar, kind, now + minute * 60_000, 0);
+    reserveChatSticker(store, employeeId, ownerId, avatar, kind, now + minute * 60_000);
   const turns = async (totalTurns: number) => store.save(BOND_KIND, key, {
     ...await ensureBond(store, employeeId, ownerId, true), totalTurns,
   });

@@ -450,11 +450,17 @@ test("a DM reaction survives history exactly once without entering later model c
     await store.save(SOUL_KIND, bot.id, { ...soul, traits: [], personality: "sunshine",
       baseline: PERSONALITIES.sunshine.baseline, mood: { valence: 8, arousal: 7, updatedAt: Date.now() } });
     let answer = "能帮上忙就好。";
-    engine.providers.chat = async (_model, _system, rows) => {
-      assert(!rows.some(row => row.sticker));
-      return { role: "assistant", text: answer, model: "fixture/model", sticker: { role: "chef", kind: "laugh" } };
+    let calls = 0;
+    engine.providers.chat = async (_model, _system, rows, ...args) => {
+      calls++;
+      assert(!rows.some(row => row.sticker || row.text?.includes("[[rx:")));
+      const key = args.at(-1)?.toString().match(/\[\[rx:([a-f0-9]{10}):/)?.[1];
+      const kind = answer.startsWith("能") ? "thanks" : answer.startsWith("晚") ? "cozy" : answer.startsWith("耶") ? "cheer" : undefined;
+      if (kind) assert(key, "ordinary DM should offer a scoped proposal");
+
+      return { role: "assistant", text: answer + (key && kind ? `\n[[rx:${key}:${kind}]]` : ""), model: "fixture/model", sticker: { role: "chef", kind: "laugh" } };
     };
-    t.mock.method(Math, "random", () => 0.01);
+
     await engine.run(chat.id, { role: "user", text: "谢谢你！", actorId: owner });
     answer = "晚安，做个好梦。";
     await engine.run(chat.id, { role: "user", text: "晚安！", actorId: owner });
@@ -473,8 +479,55 @@ test("a DM reaction survives history exactly once without entering later model c
     await engine.run(chat.id, { role: "user", text: "明天见！", actorId: owner });
     const replies = (await store.messages(chat.id)).filter(row => row.role === "assistant");
     assert.deepEqual(replies.map(row => row.sticker?.kind), ["thanks", undefined, "cheer", undefined, "cozy"]);
+    assert.equal(calls, 5);
   } finally {
     await engine.close();
     await store.close();
   }
+});
+
+test("retry discards any previous candidate, late deltas and tooling cannot create a sticker", async t => {
+  const {store, engine} = await createFixture();
+  t.after(async()=>{await engine.close();await store.close();});
+  const { ProviderError } = await import("../server/core/provider");
+  const bot = await engine.employee.create({name:"临时", avatar:"pixel:coder:blue"},"owner");
+  const session = await (await engine.employee.for(bot.id)).chat("owner");
+  const visible: string[] = [];
+  engine.events.on("event", e=>{ if(e.session===session.id && e.type==="text_delta") visible.push(e.data); });
+  let count = 0, old: ((type:string,data?:any)=>void)|undefined;
+  const keys: (string|undefined)[] = [];
+  engine.providers.chat = async (...args) => {
+    const key=args[13]?.match(/\[\[rx:([a-f0-9]{10}):/)?.[1];
+    keys.push(key);
+    const stream=args[5]!;
+    switch(++count) {
+      case 1:
+        old=stream;
+        stream("text_delta", `首段\n[[rx:${key}:cheer]]`);
+        throw new ProviderError("fixture retry", 0, "empty");
+      case 2:
+        old!("text_delta","来自已结束请求的迟到内容");
+        stream("text_delta", `重试正常回复，代理重放旧帧。\n[[rx:${keys[0]}:cheer]]`);
+        return {role:"assistant",text:`重试正常回复，代理重放旧帧。\n[[rx:${keys[0]}:cheer]]`};
+      case 3:
+        return {role:"assistant",text:`这一轮要用工具。\n[[rx:${key}:cheer]]`,
+          calls:[{id:"status-call", name:"employee_status", arguments:{}}]};
+      case 4:
+        return {role:"assistant",text:`读完了。\n[[rx:${keys[2]}:thanks]]`};
+      case 5:
+        return {role:"assistant",text:`[[rx:${key}:cheer]]`};
+      default: throw Error("Unexpected call");
+    }
+  };
+  await engine.run(session.id,{role:"user",actorId:"owner",text:"天晴了。"});
+  await engine.run(session.id,{role:"user",actorId:"owner",text:"还有什么好事？"});
+  await engine.run(session.id,{role:"user",actorId:"owner",text:"花开了。"});
+  assert(keys[0] && keys[0]===keys[1] && keys[2] && !keys[3] && keys[4]);
+  assert.equal(count,5,"only normal tool continuation and upstream retry");
+  const replies=(await store.messages(session.id)).filter(m=>m.role==="assistant");
+  assert(replies.length>=4);
+  assert(!replies.some(m=>m.sticker||m.text?.includes("[[rx:")));
+  assert(!visible.join("").includes("迟到内容"));
+  assert(!visible.join("").includes("[[rx:"));
+  assert(replies.at(-1)?.error && replies.at(-1)?.text?.includes("正文"));
 });
