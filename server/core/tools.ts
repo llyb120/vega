@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
-import { ambiguousRequest, dmActorId, inPrivateDialog, originalDmRequest, keepIndependent, privateFrame, relatedTasks } from "./task-routing";
+import { ambiguousRequest, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
 import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
 import {
   explicitShellDirectory,
@@ -995,6 +995,7 @@ export class Tools {
     const availability = this.availabilityRule();
     if (availability) parts.push(availability);
     if (ctx.kind === "normal" && names.has("employee_status")) parts.push(NORMAL_SESSION_EMPLOYEE_RULES);
+    if (ctx.kind === "chat" && !ctx.group) parts.push("用户明确要求多项独立任务时，可同批逐项调用 employee_task_create。每项写自己的目标、链接或单号和共同约束。分别填 requestItem，原文没有对应短语时省略并使用各自稳定的 dedupeKey。按不同任务 ID 确认建单。");
     if (ctx.kind === "chat" || (ctx.kind === "task" && ctx.member)) parts.push(ctx.member ? GUEST_RULES : OWNER_RULES);
     if (ctx.recurringSpawn) parts.push("[周期派生任务] 禁止再次派单或 task_reschedule。");
     else if (ctx.recurringRun) parts.push("[周期执行] task_wait 受最大等待次数与本周期截止时间约束。禁止 task_reschedule；独立派单须有业务 dedupeKey，不能延时。");
@@ -2883,19 +2884,23 @@ export class Tools {
     let original: Message | undefined;
     const directRequest = !!source?.seq && !source.group && !!source.actorId && source.actorId === dmActorId(this.session);
     const provisional = directRequest && ambiguousRequest(source);
+    const immediate = a.action === "add" && a.kind === "todo" && !a.nextAt && !a.nextCheckInMinutes;
+    const item = a.requestItem?.trim();
+    const split = directRequest && immediate && !source.independentRequestSeq &&
+      separateDmTasks(source.text || "", a.text, item);
     if (directRequest && (source.newTask || provisional)) {
       if (source.newTask && tool === "employee_task_manage" && a.action !== "resume")
         assert(false, "本轮要求独立处理，不能改动原任务，请用 employee_task_create 新建任务。");
       if (a.action === "resume" && provisional)
         assert(false, "仅有资源匹配，没有明确续做指令。请先用 employee_task_create 独立取证。");
-      if (a.action === "add" && a.kind === "todo" && !a.nextAt && !a.nextCheckInMinutes) {
+      if (immediate) {
         if (source.newTask && !source.independentRequestSeq && a.parentTaskId) assert(false, "用户本轮使用了 /new，明确要求开启全新独立任务，不要传 parentTaskId 挂入旧任务链。");
         original = await originalDmRequest(this.engine.store, this.session, source);
         const input = original || source;
         const state = await employee.state({runs:false});
         const sameChat = (t: Task) => inPrivateDialog(t, this.session);
         if (original) {
-          const existing = state.tasks.filter(t => sameChat(t) && (t.chatSourceSeqs?.[0] ?? t.chatSource?.seq) === original!.seq);
+          const existing = state.tasks.filter(t => sameChat(t) && dmSourceSeq(t) === original!.seq);
           assert(existing.length <= 1, "原消息产生了多项任务，请先确认要独立处理哪一项。");
           const prior = existing[0];
           if (prior && prior.routing && !prior.parentId && !prior.retryOf) {
@@ -2911,15 +2916,19 @@ export class Tools {
             assert(stopped.executionStopped, "原执行尚未完全停止，未重复派单。请在停止后继续。");
           }
         }
-        const candidates = source.newTask ? [] : relatedTasks(state.tasks.filter(sameChat), input.text || "").slice(-8).map(t=>t.id);
-        if (!source.newTask && a.parentTaskId && state.tasks.some(t => t.id === a.parentTaskId && sameChat(t)) &&
+        // A sibling created in this turn is never history. Only hints present
+        // in both the user's request and this assignment belong to this item.
+        const history = source.newTask ? [] : relatedTasks(state.tasks.filter(t =>
+          sameChat(t) && dmSourceSeq(t) !== input.seq), input.text || "", split);
+        const candidates = (split ? relatedTasks(history, a.text, true) : history).slice(-8).map(t=>t.id);
+        if (!source.newTask && !split && a.parentTaskId && state.tasks.some(t => t.id === a.parentTaskId && sameChat(t)) &&
             !candidates.includes(a.parentTaskId)) candidates.push(a.parentTaskId);
-        if (source.newTask || candidates.length || a.parentTaskId && state.tasks.some(t => t.id === a.parentTaskId && privateFrame(t))) {
+        if (source.newTask || history.length || a.parentTaskId && state.tasks.some(t => t.id === a.parentTaskId && privateFrame(t))) {
           routing = source.newTask ? {locked:true} : {candidates};
           // Never promote model-written historical guesses into the goal read
           // by the worker, planner or auditor. Keep the user's attachments.
           const request = input.text?.trim();
-          if (request && (original || provisional || request.includes("http"))) {
+          if (request && !split && (original || provisional || request.includes("http"))) {
             this.refuseSecrets(tool, {text:request}, publicArgs);
             a = {action:"add",kind:"todo",text:request,profile:a.profile,workKind:a.workKind};
           } else {
@@ -2930,8 +2939,8 @@ export class Tools {
     }
     // An independent DM may discover its predecessor only after reading the
     // resource. Do not coalesce ordinary multi-task requests by message ID.
-    const dmLaunch = directRequest && a.action === "add" && a.kind === "todo" && !a.parentTaskId &&
-      !a.nextAt && !a.nextCheckInMinutes && !source.taskRefs?.length && !source.quote && !source.topicTaskId;
+    const dmLaunch = directRequest && immediate && !a.parentTaskId &&
+      (split || (!source.taskRefs?.length && !source.quote && !source.topicTaskId));
     const taskLink = async (id: string, replace = false, existing = false) => {
       if (existing && source?.group && !source.group.byOwner) {
         const task = await employee.findTask(id);
@@ -3248,7 +3257,10 @@ export class Tools {
       {
         origin: execOrigin,
         taskTag: original?.taskTag ?? source?.taskTag,
-        ...((routing || dmLaunch) && source?.seq && {routing, dmSource:{session:this.session.id, seq:original?.seq || source.seq, ...(original && {correction:source.seq})}}),
+        ...((routing || dmLaunch) && source?.seq && {routing, dmSource:{
+          session:this.session.id, seq:original?.seq || source.seq, ...(original && {correction:source.seq}),
+          ...(split && {split:true, itemKey: item || internal.args.key}),
+        }}),
         ...(artifactSourceIds.length ? { artifactSourceIds } : {}),
         auditSource: execOrigin,
         ...(this.deliveryReview ? { deliveryReview: this.deliveryReview, reviewAttempts: attempts } : {}),

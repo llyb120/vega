@@ -1,5 +1,5 @@
 import { activeBotMember } from "./bot-sharing";
-import { correctAssignment, dmActorId, inPrivateDialog, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
+import { correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
 import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { tracedFlowCall } from "./flow-calls";
 import { availableParallelism } from "node:os";
@@ -3427,7 +3427,7 @@ export class Engine {
             matched = visibleScope && latestChat && !latestChat.newTask && !focusedTaskId && !topicTaskId && !explicitRefs.length ? relatedTasks(visibleScope, matchText) : [];
             // Shared tasks remain accessible explicitly. An ambiguous link alone
             // must not auto-select a different participant's request.
-            if (provisional) matched = matched.filter(task => inPrivateDialog(task, session!));
+            if (provisional) matched = matched.filter(task => inPrivateDialog(task, session!) && dmSourceSeq(task) !== latestChat?.seq);
             const scopedTasks = visibleScope || [];
             const digestTasks = continuous ? conversationIndex(scopedTasks) : scopedTasks;
             const activeTasks = !session.phaseRole && employee && !session.taskId

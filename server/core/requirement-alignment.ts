@@ -57,6 +57,9 @@ export async function alignmentProfile(store: Store, session: Session, task: Tas
 // Resolve the actual user message again through the same retirement filter as the chat.
 // Do not copy raw chat text, quoted history, credentials or another task's source into a card.
 export async function originalRequest(store: Store, task: Task, profile: EmployeeProfile, completeSource = false) {
+  // The shared source describes several independent jobs. Replaying it in the
+  // planner or audit would expand each job to include its siblings.
+  if (task.dmDispatch?.split) return;
   let source: Readonly<Message> | undefined;
   if (task.group) {
     const seq = task.group.dispatch?.requestSeq;
