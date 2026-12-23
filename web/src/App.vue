@@ -338,6 +338,7 @@ const circuitBreakerBannerText = computed(() => {
   }
   return "每日预算已触发熔断，全站大模型调用已暂停。";
 });
+const sharingPanel = ref(null);
 const employee = ref({
     tasks: [],
     memories: [],
@@ -1962,6 +1963,10 @@ function handleEvent(event) {
   if (event.type === "started") running.value[event.session] = true;
   if (event.type === "bot_share_changed") {
     const id = event.data?.employeeId;
+    if (event.data?.member) {
+      if (id === selectedEmployee.value && employee.value.mine) sharingPanel.value?.applyChange(event.data.member);
+      return;
+    }
     if (id) void clearChatCache(user.value?.id, id);
     if (id === selectedEmployee.value) {
       employeeChatEpoch.value++;
@@ -2804,6 +2809,13 @@ async function saveEmployeeSettings(payload) {
     if (ok !== false) toast("热心市民的设置已保存");
   }); } finally { employeeSaving.value = false; }
 }
+function applySharedSettings(id, changes) {
+  if (id !== employee.value.id || !employee.value.canEditSettings) return;
+  Object.assign(employee.value, changes);
+  const entry = employees.value.find(e => e.id === id);
+  if (entry && changes.name) entry.name = changes.name;
+  if ("sleeping" in changes) syncEmployeeSleepToList(id);
+}
 function syncEmployeeSleepToList(id) {
   const idx = employees.value.findIndex((e) => e.id === id);
   if (idx < 0) return;
@@ -3341,13 +3353,13 @@ const unread = useUnread(
           </div>
           <div v-if="employeeWorkspaceActive && employeeTab === 'browser' && selectedEmployee" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="employeeWorkspaceActive && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
           <div v-if="employeeTab === 'sharing' && employee.canManage" class="page-scroll">
-            <BotSharing :key="selectedEmployee" :api="api" :employee="employee" @changed="refreshEmployee(true)" />
+            <BotSharing ref="sharingPanel" :key="selectedEmployee" :api="api" :employee="employee" />
           </div>
           <div v-if="employeeTab === 'experience' && employee.mine" class="page-scroll">
-            <BotExperience :key="selectedEmployee" :api="api" :employee-id="selectedEmployee" :name="employee.name" />
+            <BotExperience :key="selectedEmployee" :api="api" :employee-id="selectedEmployee" :name="employee.name" :avatar="employee.avatar" />
           </div>
           <div v-if="employeeTab === 'settings' && !employee.mine && employee.canEditSettings" class="page-scroll">
-            <BotSharedSettings :key="selectedEmployee" :api="api" :employee="employee" @changed="refreshEmployee(true)" />
+            <BotSharedSettings :key="selectedEmployee" :api="api" :employee="employee" @changed="applySharedSettings" />
           </div>
           <details v-if="employee.readOnly && employee.alerts?.length" class="bot-alerts">
             <summary>任务通知 · {{ employee.alerts.filter(a => !a.read).length }} 条未读</summary>

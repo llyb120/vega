@@ -1416,7 +1416,7 @@ function getEmployeeScroll(key) {
       <strong v-if="activeTag" title="发送 /tag clear 清除"># {{ activeTag }}</strong>
       <button v-if="hasHistory" type="button" class="sm link" @click="showHistory = !showHistory">{{ showHistory ? '收起历史' : '历史对话' }}</button>
     </div>
-    <div v-if="showHistory" class="bot-history"><BotExperience legacy :employee-id="employeeId" :api="api" :name="name" /></div>
+    <div v-if="showHistory" class="bot-history"><BotExperience legacy :employee-id="employeeId" :api="api" :name="name" :avatar="avatar" /></div>
     <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button type="button" class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
     <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button type="button" class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
     <p v-if="sleeping" class="sleep-strip" role="status">
