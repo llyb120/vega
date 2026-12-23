@@ -386,13 +386,15 @@ export function dialogRow(row: Readonly<Message>, origin = "") {
   const output = typeof row.stepOutput === "object" ? row.stepOutput : undefined;
   return [{
     role: row.role, at: row.at, seq: row.seq, origin, text,
-    files: [...(row.files || []), ...(output?.files || [])].map(({name, url, blobId}) => ({name,url,blobId})),
-    images: row.images?.map(({url,blobId}) => ({url,blobId})),
+    archiveTaskId: row.tasks?.[0]?.id || row.topicTaskId || (row.taskRefs?.length === 1 ? row.taskRefs[0].id : undefined),
+    files: [...(row.files || []), ...(output?.files || [])].map(({name, url, blobId, mime, size}) => ({name, url, blobId, mime, size})),
+    images: row.images?.map(({url, blobId, mime, data}) => ({url, blobId, mime, data: url || blobId ? undefined : data})),
     tasks: row.tasks?.map(({id,title}) => ({id,title})), step: output?.label, stepText: output?.text,
   }];
 }
 
-export async function dialogHistory(store: Store, share: BotShare, userId: string, live?: string) {
+export async function dialogHistory(store: Store, share: Pick<BotShare, "employeeId" | "ownerId" | "sources" | "sourceLabels">,
+  userId: string, live?: string, recentPerGroup = Infinity) {
   const result: ReturnType<typeof dialogRow> = [];
   // The sequence number is local to the original room. Never merge rows by
   // sequence, text or timestamp across rooms, even for the very same speakers.
@@ -408,14 +410,25 @@ export async function dialogHistory(store: Store, share: BotShare, userId: strin
       ? (archive.migration ? [] : index)
       : (index.migrationId === archive.migration?.id ? index.seqs : []);
     if (!seqs.length) continue;
-    for (let start = 0; start < seqs.length; start += 500) {
-      const rows = await store.messagesBySeqs(archive.session, seqs.slice(start, start + 500));
-      for (const row of rows) result.push(...dialogRow(row, share.sourceLabels?.[groupId] ?? archive.name));
+    // The inline chat opens automatically. Read only the tail needed from each
+    // room for this page, continuing past invisible entries. Restore ascending
+    // sequence order before the stable time sort (timestamps can tie).
+    const origin = share.sourceLabels?.[groupId] ?? archive.name;
+    const room: ReturnType<typeof dialogRow> = [];
+    let end = seqs.length;
+    while (end > 0 && room.length < recentPerGroup) {
+      const start = Math.max(0, end - Math.min(500, recentPerGroup - room.length));
+      const rows = await store.messagesBySeqs(archive.session, seqs.slice(start, end));
+      for (let j = rows.length - 1; j >= 0; j--) room.push(...dialogRow(rows[j], origin));
+      end = start;
     }
+    for (let j = room.length - 1; j >= 0; j--) result.push(room[j]);
   }
   if (live && await store.hasSession(live)) {
     const session = await store.session(live);
-    check(session.employeeId === share.employeeId && session.botUserId === userId && !session.taskId && !session.groupId, 404, "对话不存在");
+    const speaker = session.botUserId || session.ownerId;
+    check(session.employeeId === share.employeeId && session.ownerId === share.ownerId &&
+      speaker === userId && !session.taskId && !session.groupId, 404, "对话不存在");
     for (const row of (await store.sharedMessages(live)).rows) result.push(...dialogRow(row));
   }
   return result.sort((a,b) => (a.at || 0) - (b.at || 0));

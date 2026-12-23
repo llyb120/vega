@@ -16,6 +16,7 @@ import { sleep } from "../server/core/util";
 import { BOT_ARCHIVE, migrateBotGroups, getShare } from "../server/core/bot-sharing";
 import { BOT_RESTORED, botMigration, rollbackBotGroups } from "../server/core/bot-group-migration";
 import { eventAllowed } from "../server/core/http-auth";
+import { archivePage, dialogTimeline } from "../web/src/dialog-timeline.js";
 import { tagGroups } from "../web/src/task-tags.js";
 
 test("tag sections partition mixed chains and retain the original untagged layout", () => {
@@ -27,6 +28,21 @@ test("tag sections partition mixed chains and retain the original untagged layou
   const groups = tagGroups([next, first, plain], [first, next, plain], build);
   assert.deepEqual(groups.map((g: any) => g.tag), ["十二月", "十一月", ""]);
   assert.deepEqual(groups[0].source, [next]);
+});
+
+test("archived turns interleave by time and keep live message identities and source ties", () => {
+  const live = [{ seq: 1, at: 5 }, { seq: 2, at: 15 }, { seq: 3, at: 30 }, { clientMessageId: "pending" }];
+  const same = { role: "user", text: "same", seq: 1, at: 10 };
+  const recent = archivePage([{ ...same, origin: "a" }, { ...same, origin: "b" }, { ...same, at: 20 }], 0);
+  const earlier = archivePage([{ ...same, at: 3 }], recent.length);
+  const all = dialogTimeline(live, earlier.concat(recent), 0, false);
+  assert.deepEqual(all.map(m => m.at), [3, 5, 10, 10, 15, 20, 30, undefined]);
+  assert.equal(all[1], live[0]);
+  assert.equal(new Set(all.filter(m => m.archiveRow).map(m => m.archiveKey)).size, 4);
+  assert.equal(all.filter(m => m.seq).length, 3);
+  assert.deepEqual(dialogTimeline(live.slice(1), recent, 15, false).map(m => m.at), [15, 20, 30, undefined]);
+  assert.equal(dialogTimeline(live, recent, 0, true, [live[0]])[0], live[0], "quote targets stay visible across page boundaries");
+  assert.deepEqual(dialogTimeline(live, recent, 0, true).map(m => m.at), [10, 10, 15, 20, 30, undefined]);
 });
 
 test("shared BOT permissions, migration, private chat, task routing and tags over HTTP", async t => {
@@ -87,11 +103,14 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   const employee = await engine.employee.for(bot.id), base = "/employees/" + bot.id;
   const myChat = (await get(base + "/chat")).session.id;
   await store.append(myChat, { role: "user", actorId: user.id, text: "原主人私聊" });
+  assert.deepEqual((await get(base + "/experience?userId=" + user.id)).messages.map((m: any) => m.text), ["原主人私聊"]);
   const old = await post("/groups", { name: "旧项目", employees: [bot.id], users: [alice.id, bob.id, observer.id] });
   const other = await post("/groups", { name: "另一个群", employees: [bot.id], users: [alice.id] });
   const archive = (await engine.groups.get(old.id))!.session;
   const attachment = "/api/files/groups/" + old.id + "/attachments/abc/notes.txt";
-  const first = await store.append(archive, { role: "user", actorId: alice.id, text: "@山茶 核对公告", files: [{ name: "notes.txt", url: attachment, size: 8, mime: "text/plain" }],
+  const picture = "/api/files/groups/" + old.id + "/attachments/abc/image.png";
+  const first = await store.append(archive, { role: "user", actorId: alice.id, text: "@山茶 核对公告",
+    images: [{ mime: "image/png", path: "private-path", url: picture }], files: [{ name: "notes.txt", url: attachment, size: 8, mime: "text/plain" }],
     author: { kind: "user", id: alice.id, name: "alice" } });
   await store.append(archive, { role: "user", actorId: bob.id, text: "归属不明确",
     author: { kind: "user", id: bob.id, name: "bob" } });
@@ -125,6 +144,17 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   assert.equal(await eventAllowed(user, { session: al.session.id }), false);
   assert.equal(await eventAllowed(alice, { session: al.session.id }), true);
   assert.deepEqual((await get(base + "/legacy?userId=" + bob.id)).messages.map((m: any) => m.text), ["@山茶 核对公告", "已核对"]);
+  const inline = await get(base + "/legacy?timeline=1&userId=" + bob.id);
+  assert.deepEqual(inline.messages, (await get(base + "/legacy")).messages);
+  assert.equal(inline.hasMore, false);
+  assert.deepEqual(inline.messages[0].images, [{ mime: "image/png", url: picture }]);
+  assert.deepEqual(inline.messages[0].files, [{ mime: "text/plain", url: attachment, size: 8, name: "notes.txt" }]);
+  for (const viewer of [user, alice, bob, observer])
+    assert.equal(await instance.auth.canFile(viewer, picture.split("/").slice(3)), viewer === user || viewer === alice);
+  assert.deepEqual((await get(base + "/experience?userId=" + alice.id)).messages, inline.messages);
+  await get(base + "/experience?userId=" + user.id, 403);
+  await get(base + "/experience?userId=" + bob.id, 403);
+  assert.deepEqual((await get(base + "/chat")).messages, []);
   const fileParts = attachment.split("/").slice(3);
   assert.ok(await instance.auth.canFile(alice, fileParts));
   assert.ok(await instance.auth.canFile(user, fileParts));
@@ -161,6 +191,8 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   assert.equal(task.creatorId, alice.id);
   assert.equal(task.tag, "12迭代");
   assert.equal((await post(base + "/messages", { text: "/tag clear" })).tag, "");
+  const personal = (await get(base + "/experience?userId=" + alice.id)).messages.map((m: any) => m.text);
+  assert.ok(personal.includes("请核对日历") && personal.includes("已核对") && !personal.includes("原主人私聊"));
   const bobHeaders = await login("bob");
   const bo = await get(base + "/chat");
   assert.equal(bo.taskTag, "");
@@ -226,6 +258,7 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   await get(base + "/tasks/" + task.id);
   await get(base + "/chat", 403);
   await get(base + "/legacy", 403);
+  await get(base + "/legacy?timeline=1", 403);
   for (const [suffix, body] of [["/messages", command], ["/chat/read", {}], ["/cancel", {}], ["/control", { action: "stop", id: task.id }],
     ["/tags", { ids: [task.id], tag: "越权" }], ["/schedules", {}], ["", { action: "add", kind: "todo", text: "越权" }]] as const)
     await post(base + suffix, body, 403);
@@ -267,6 +300,7 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     assert.equal(answer.length, 1, id);
   }
   await login("observer");
+  await get(base + "/experience?userId=" + observer.id, 403);
   assert.equal((await get(base)).alerts.filter((a: any) => a.text.includes("最终答复")).length, 1);
   await get(base + "/chat", 403);
   assert.deepEqual(await store.messages(archive), before);
@@ -287,6 +321,10 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
       files: [{ name: "plan.txt", url, size: 8, mime: "text/plain" }] });
     await store.append(session, { role: "assistant", author: speaker, text: "未引用的回复" });
     await store.append(session, { role: "user", actorId: user.id, text: "后来补充" });
+    for (let i = 0; i < 65; i++) {
+      await store.append(session, { role: "user", author, actorId: user.id, text: "对话 " + i });
+      if (i === 42) await store.append(session, { role: "assistant", author: speaker, backgroundReceipt: true, text: "内部回执" });
+    }
     const id = (await worker.execute("", { action: "add", kind: "todo", text: "个人任务" })).value.id;
     await worker.updateTask(id, task => {
       delete task.creatorId;
@@ -306,9 +344,17 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     assert.deepEqual(await store.employeeTask(id), taskBefore);
     assert.deepEqual((await getShare(store, await worker.profile()))?.members, []);
     assert.deepEqual((await get(route + "/experience")).users, []);
+    assert.equal((await get(route + "/experience?userId=" + user.id + "&q=后来补充")).total, 1);
     assert.equal((await get("/employees")).filter((e: any) => e.id === solo.id && e.mine).length, 1);
-    assert.deepEqual((await get(route + "/legacy")).messages.map((m: any) => m.text),
-      ["未点名的问题", "未引用的回复", "后来补充"]);
+    const originalRows = (await get(route + "/legacy")).messages;
+    assert.deepEqual(originalRows.map((m: any) => m.text),
+      ["未点名的问题", "未引用的回复", "后来补充", ...Array.from({length: 65}, (_, i) => "对话 " + i)]);
+    const latest = await get(route + "/legacy?timeline=1");
+    assert.equal(latest.messages.length, 60);
+    assert.equal(latest.hasMore, true);
+    const previous = await get(route + "/legacy?timeline=1&offset=60");
+    assert.equal(previous.hasMore, false);
+    assert.deepEqual(previous.messages.concat(latest.messages), originalRows);
     const oldTask = (await get(route)).tasks.find((t: any) => t.id === id);
     assert.equal(oldTask.tag, room.name);
     assert.equal(oldTask.creatorId, user.id);
@@ -410,6 +456,9 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     assert.equal((await get(base + "/chat")).session.id, al.session.id);
     const history = await get(base + "/legacy?q=同一条请求");
     assert.deepEqual(history, experience);
+    const inline = await get(base + "/legacy?timeline=1");
+    assert.deepEqual(inline.messages.filter((m: any) => m.text.includes("同一条请求")), history.messages);
+    assert.deepEqual((await get(base + "/legacy?timeline=1&offset=3")).messages, inline.messages.slice(0, -3));
     const origins = history.messages.map((m: any) => m.origin);
     assert.deepEqual(new Set(origins), new Set(["迭代", "迭代（2）", "迭代（3）"]));
     const list = (await get(base)).tasks.filter((t: any) => t.text === "相同的任务");
@@ -524,6 +573,7 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     headers = aliceHeaders;
     assert.equal((await get(base + "/chat")).session.id, al.session.id);
     assert.equal((await get(base + "/legacy?q=核对公告")).total, 0);
+    assert.deepEqual(await get(base + "/legacy?timeline=1"), { messages: [], hasMore: false });
     headers = tempHeaders;
     await get(base, 404);
     assert.equal(await eventAllowed(temporary, { session: newDM }), false);

@@ -85,6 +85,7 @@ function lookupAvatar(id, fallback = "") {
 // Task links show the employee's live task status (the copy stored in the message is a snapshot from when it was written).
 // In a group every message carries its author (a user or an employee, avatar filled in by avatars Map or the author snapshot);
 // only the viewer's own messages sit on the right. A private chat has no authors: user messages are mine, the rest the employee's.
+const archiveRow = computed(() => props.message.archiveRow);
 const mine = computed(() => props.message.role === "user" && (!props.message.author || props.message.author.id === props.viewerId));
 const source = computed(() => props.quotable && quoteOf(props.message));
 const replyLabel = computed(() => props.message.author ? "回复" : "引用");
@@ -297,7 +298,7 @@ const archiveTaskId = computed(() =>
   (props.message.taskRefs?.length === 1 ? props.message.taskRefs[0]?.id : undefined) ||
   props.message.quote?.taskId ||
   props.topicContext?.id ||
-  props.archiveTask?.id,
+  props.archiveTask?.id || archiveRow.value?.archiveTaskId || archiveRow.value?.tasks?.[0]?.id,
 );
 const archiveEmployeeId = computed(() => {
   const taskId = archiveTaskId.value;
@@ -575,7 +576,7 @@ onBeforeUnmount(() => {
         <button v-if="!mine && !continued && openAuthor" type="button" class="author-name" @click="emit('author', sender.id)">{{ sender.name }}</button>
         <strong v-else-if="!mine && !continued">{{ sender.name }}</strong>
         <span v-if="!mine && !continued && sender.kind === 'user' && message.author" class="author-tag">用户</span>
-        <time v-if="message.at">{{ shortTime(message.at) }}</time>
+        <time v-if="message.at" :title="archiveRow?.origin">{{ shortTime(message.at) }}</time>
         <button v-if="copyableText" type="button" class="chat-reply" :class="{ done: copied }" :aria-label="copied ? '已复制' : '复制消息'" :title="copied ? '已复制' : '复制'" @click="copyMessage"><Icon :name="copied ? 'check' : 'copy'" :size="13" /><span class="reply-label">{{ copied ? '已复制' : '复制' }}</span></button>
         <button v-if="canRefill" type="button" class="chat-reply" aria-label="重新编辑这条消息" title="回填到输入框重新编辑" @click="emit('refill', message)"><Icon name="edit" :size="13" /><span class="reply-label">重新编辑</span></button>
         <button v-if="source" type="button" class="chat-reply" :aria-label="replyLabel + '这条消息'" :title="replyLabel" @click="emit('quote', source)"><Icon name="reply" :size="13" /><span class="reply-label">{{ replyLabel }}</span></button>
@@ -639,6 +640,17 @@ onBeforeUnmount(() => {
           <button v-if="longReply" class="chat-bubble-link chat-report-toggle" type="button" :aria-expanded="replyExpanded" @click="replyExpanded = !replyExpanded">
             {{ replyExpanded ? "收起正文" : `展开正文 · ${bodyText.length} 字符` }}
           </button>
+        </template>
+        <template v-if="archiveRow">
+          <div v-if="archiveRow.stepText && archiveRow.stepText !== message.text" class="chat-reply-fold">
+            <strong v-if="archiveRow.step">{{ archiveRow.step }}</strong>
+            <MessageText :text="archiveRow.stepText" :archive-base="archiveBase" />
+          </div>
+          <div v-if="archiveRow.tasks?.length" class="chat-bubble-links">
+            <span v-for="task in archiveRow.tasks" :key="task.id" class="archived-task">
+              <Icon name="tasks" :size="13" />{{ task.title }}
+            </span>
+          </div>
         </template>
         <img v-for="(image, index) in message.images || []" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" title="点击查看大图" loading="lazy" decoding="async" @click="openImageFromEvent($event, $event.currentTarget.closest('.chat-bubble'))" />
         <FileCard v-for="(file, index) in message.files || []" :key="'f' + index" :file="file" :annotate-image="canReviewReport ? openReport : undefined" />
@@ -743,6 +755,7 @@ onBeforeUnmount(() => {
 .chat-message.user { justify-content: flex-end; }
 /* Consecutive messages from the same sender and task pack tightly into one visual block while staying individual bubbles. */
 .chat-message.continued { margin-top: -14px; }
+.archived-task { display: flex; align-items: center; gap: 6px; font-size: 13px; opacity: .86; }
 .chat-avatar.spacer { height: 0; background: none; }
 .chat-avatar-wrap { position: relative; flex: none; width: var(--chat-avatar); height: var(--chat-avatar); }
 .chat-avatar { display: grid; place-items: center; flex: none; width: var(--chat-avatar); height: var(--chat-avatar); overflow: hidden; border-radius: 12px; background: var(--accent-soft); color: var(--accent-text); font-size: 16px; font-weight: 600; }

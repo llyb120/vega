@@ -1,5 +1,5 @@
 <script setup vapor>
-import BotExperience from "./BotExperience.vue";
+import { archivePage, dialogTimeline, dialogTint } from "./dialog-timeline.js";
 import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, nextTick } from "vue";
 import { liveRead, retryRead } from "./live-read.js";
 import ChatMessage from "./ChatMessage.vue";
@@ -22,7 +22,6 @@ import { employeeChatMessages, continuesPrevious, chatCardVisibility, messageTas
 import { createChatHistory, loadStepOutput, mergeMessages } from "./chat-history.js";
 import { createChatCache } from "./chat-cache.js";
 import { markSeen, seenSeq } from "./seen.js";
-import { avatarBubble, resolvePixelAvatar } from "../../shared/employee-avatars";
 import { useOutbox, sharedOutboxStore } from "./use-outbox.js";
 import { useStickBottom } from "./use-stick-bottom.js";
 import { openImageLightbox } from "./image-lightbox.js";
@@ -54,7 +53,7 @@ const props = defineProps({
   active: { type: Boolean, default: true },
   onWake: [Function, Array],
 });
-const showHistory = ref(false), activeTag = ref(props.tag || "");
+const activeTag = ref(props.tag || "");
 watch(() => props.tag, value => { activeTag.value = value || ""; });
 const emit = defineEmits(["received", "task", "exit-topic", "open-settings", "wake", "credential-submitted"]);
 
@@ -104,7 +103,17 @@ const activeTopicArchive = computed(() =>
 );
 const switchingTopic = computed(() => inTopic.value && topicState.value.taskId !== activeTopicId.value);
 const activeMessages = computed(() => (inTopic.value ? (topicState.value.taskId === activeTopicId.value ? topicState.value.messages : []) : messages.value));
-const activeHasMore = computed(() => (inTopic.value ? (topicState.value.taskId === activeTopicId.value && topicState.value.hasMore) : hasMore.value));
+// Only the main transcript includes migrated messages. The live chat cache,
+// sequence cursors and the task topic have their own independent histories.
+const archivedRows = shallowRef([]);
+const archiveMore = ref(true), archiveFailed = ref(false), archiveLoading = ref(false);
+const hasArchivePage = computed(() => props.hasHistory && archiveMore.value);
+const liveStart = computed(() => hasMore.value ? messages.value[0]?.at || 0 : 0);
+const archiveNext = computed(() => hasArchivePage.value && (!archivedRows.value.length || !hasMore.value ||
+  (archivedRows.value[0]?.at || 0) >= liveStart.value));
+const activeHasMore = computed(() => inTopic.value
+  ? topicState.value.taskId === activeTopicId.value && topicState.value.hasMore
+  : hasMore.value || hasArchivePage.value);
 function activeComposer() {
   const tid = activeTopicId.value;
   if (!tid) return props.composer;
@@ -251,13 +260,17 @@ const foldedRows = computed(() => foldDeliveryVersionMessages(mergedRows.value, 
   taskStatus: taskStatus.value,
 }));
 
+const timeline = computed(() => inTopic.value || !props.hasHistory || !archivedRows.value.length
+  ? foldedRows.value
+  : dialogTimeline(foldedRows.value, archivedRows.value, liveStart.value, archiveMore.value && !archiveFailed.value, olderReferences.value));
+
 // 「新」分界：进来时上次看到的位置之后是新的；来了新消息就收起（切出再进来也不会再出现）。
 const newFrom = seenSeq(props.userId, props.employeeId);
 const markGone = ref(false);
-const newAt = computed(() => !inTopic.value && newFrom > 0 ? foldedRows.value.findIndex((message) => message.seq > newFrom) : -1);
+const newAt = computed(() => !inTopic.value && newFrom > 0 ? timeline.value.findIndex((message) => message.seq > newFrom) : -1);
 
 const displayed = computed(() => {
-  const rows = foldedRows.value;
+  const rows = timeline.value;
   const firstWindowSeq = visible.value[0]?.seq ?? Infinity;
   const cards = chatCardVisibility(rows, taskStatus.value);
   const dividerIdx = newAt.value;
@@ -265,6 +278,7 @@ const displayed = computed(() => {
   const continuedFlags = rows.map((message, index) => {
     if (index === 0 || (dividerIdx > 0 && index === dividerIdx)) return false;
     const previous = rows[index - 1];
+    if (previous.archiveRow?.origin !== message.archiveRow?.origin) return false;
     const jumpedGap = previous && previous.seq < firstWindowSeq && message.seq >= firstWindowSeq && previous.seq !== message.seq - 1;
     return !jumpedGap && continuesPrevious(previous, message);
   });
@@ -276,8 +290,8 @@ const displayed = computed(() => {
       : continued
         ? (nextContinued ? "middle" : "last")
         : (nextContinued ? "first" : "single");
-    const key = String(message.clientMessageId || message.seq || message.liveKey || index);
-    const topicContext = showTopicStripe && (!props.continuous || message.tasks?.length || !continuousTopic(messageTaskId(message)))
+    const key = message.archiveKey || String(message.clientMessageId || message.seq || message.liveKey || index);
+    const topicContext = !message.archiveRow && showTopicStripe && (!props.continuous || message.tasks?.length || !continuousTopic(messageTaskId(message)))
       ? buildTopicContext(message) : undefined;
     return { message, index, key, continued, groupPos, cards: cards[index], topicContext };
   });
@@ -287,7 +301,7 @@ const lastSeq = computed(() => messages.value.at(-1)?.seq || 0);
 let settled = false, baseSeq = 0;
 watch(lastSeq, (seq) => { if (settled && seq > baseSeq) markGone.value = true; });
 watch(visible, (rows) => { if (!inTopic.value) markSeen(props.userId, props.employeeId, rows.at(-1)?.seq); });
-const typingContinued = computed(() => continuesPrevious(displayed.value.at(-1)?.message, { role: "assistant" }));
+const typingContinued = computed(() => !displayed.value.at(-1)?.message.archiveRow && continuesPrevious(displayed.value.at(-1)?.message, { role: "assistant" }));
 
 // Lightweight windowed virtualization for long chat histories (> 120 rows).
 const VIRTUAL_THRESHOLD = 120;
@@ -442,18 +456,8 @@ watch(displayed, (rows) => {
   prevFirstDisplayedKey = rows[0]?.key || "";
 }, { flush: "sync" });
 
-// 我发出的消息跟随对方的头像色，让每位热心市民的对话各有辨识度。
-const selfTint = computed(() => {
-  const pixel = resolvePixelAvatar(props.avatar, props.employeeId);
-  const color = avatarBubble(props.avatar, props.employeeId);
-  return {
-    "--bubble-tint-bg": color.fill,
-    "--bubble-tint-ink": color.ink,
-    "--bubble-tint-hex": pixel.color === "black" ? "#ffffff" : pixel.hex,
-    "--bubble-tint-mix": pixel.color === "black" ? "10%" : "24%",
-    "--bubble-tint-ring": pixel.color === "black" ? "18%" : "42%",
-  };
-});
+// 我发出的消息在私聊与只读经历中使用相同的头像色。
+const selfTint = computed(() => dialogTint(props.avatar, props.employeeId));
 
 function mergeServerTaskStatus(map) {
   if (!map || typeof map !== "object") return;
@@ -780,10 +784,18 @@ function exitTopic() {
 
 const history = createChatHistory({
   api: async (path, ...args) => {
-    const res = await props.api(path + "&stepSummaries=1", ...args);
-    mergeServerTaskStatus(res?.taskStatus);
-    mergeServerTaskMeta(res?.taskMeta);
-    return res;
+    try {
+      const res = await props.api(path + "&stepSummaries=1", ...args);
+      mergeServerTaskStatus(res?.taskStatus);
+      mergeServerTaskMeta(res?.taskMeta);
+      return res;
+    } catch (e) {
+      if ([401, 403, 404].includes(e.status)) {
+        olderReferences.value = [];
+        clearArchive(false);
+      }
+      throw e;
+    }
   },
   path: () => `/employees/${props.employeeId}/chat`,
   messages,
@@ -864,7 +876,7 @@ const lastBotAvatarIndex = computed(() => {
   let idx = -1;
   for (let i = rows.length - 1; i >= 0; i--) {
     const m = rows[i].message;
-    if (!m.notice && m.role !== "user") { idx = i; break; }
+    if (!m.archiveRow && !m.notice && m.role !== "user") { idx = i; break; }
   }
   while (idx > 0 && rows[idx].continued) idx--;
   return idx;
@@ -925,9 +937,9 @@ async function jumpTo(seq, fromTopic = false) {
   let target = await revealSeqInDom(seq);
   // Page linearly at most 3 pages; older quotes are fetched directly by seq anchor.
   let pages = 0;
-  while (!target && pages < MAX_JUMP_PAGES && activeHasMore.value && (activeMessages.value[0]?.seq ?? Infinity) > seq && !disposed) {
+  while (!target && pages < MAX_JUMP_PAGES && (inTopic.value ? activeHasMore.value : hasMore.value) && (activeMessages.value[0]?.seq ?? Infinity) > seq && !disposed) {
     const first = activeMessages.value[0]?.seq;
-    await loadOlder();
+    await loadOlder(true);
     pages++;
     target = await revealSeqInDom(seq);
     if (activeMessages.value[0]?.seq === first) break;
@@ -966,8 +978,52 @@ function jumpToBottom() {
   });
 }
 
+let archiveRequest;
+function clearArchive(canLoad = true) {
+  archiveRequest?.abort();
+  archiveRequest = undefined;
+  archiveLoading.value = false;
+  archivedRows.value = [];
+  archiveMore.value = canLoad;
+  archiveFailed.value = false;
+}
+async function loadArchive() {
+  if (disposed || inTopic.value || archiveRequest || !hasArchivePage.value) return;
+  const controller = archiveRequest = new AbortController();
+  archiveLoading.value = true;
+  archiveFailed.value = false;
+  const offset = archivedRows.value.length;
+  try {
+    const page = await props.api(`/employees/${props.employeeId}/legacy?timeline=1&offset=${offset}`,
+      "GET", undefined, { signal: controller.signal, priority: "low" });
+    if (disposed || controller.signal.aborted || !props.hasHistory) return;
+    const added = archivePage(page.messages, offset);
+    const apply = () => {
+      archiveMore.value = !!added.length && (page.hasMore ?? offset + added.length < page.total);
+      archivedRows.value = added.concat(archivedRows.value);
+    };
+    // Fetch outside the position lock: a slow archive must not block sending,
+    // following new messages or switching to a task topic.
+    if (inTopic.value || !props.active) apply();
+    else if (stick.stickToBottom.value) {
+      apply();
+      pinVirtualTail();
+      await stick.scrollToBottom();
+    } else await stick.preservePosition(apply);
+  } catch (e) {
+    if (disposed || controller.signal.aborted) return;
+    if ([401, 403, 404].includes(e.status)) clearArchive(false);
+    else archiveFailed.value = true;
+  } finally {
+    if (archiveRequest === controller) {
+      archiveRequest = undefined;
+      archiveLoading.value = false;
+    }
+  }
+}
+
 /** Prepend one older page while keeping the message under the reader's eyes exactly where it was. */
-async function loadOlder() {
+async function loadOlder(liveOnly = false) {
   if (loadingOlder.value || !activeHasMore.value || disposed) return;
   if (inTopic.value) {
     const taskId = activeTopicId.value;
@@ -1000,6 +1056,8 @@ async function loadOlder() {
     }
     return;
   }
+  if (!liveOnly && archiveNext.value && !archiveFailed.value) return loadArchive();
+  if (!hasMore.value) return;
   loadingOlder.value = true;
   try {
     await stick.preservePosition(async () => {
@@ -1010,14 +1068,23 @@ async function loadOlder() {
 }
 
 const OLDER_THRESHOLD = 600;
+async function retryOlder() {
+  if (!inTopic.value && archiveFailed.value) await loadArchive();
+  else await loadOlder();
+  if (!disposed && props.active && !inTopic.value) await fillViewport();
+}
+function pageStart() {
+  return inTopic.value ? activeMessages.value[0]?.seq : messages.value[0]?.seq + ":" + archivedRows.value.length;
+}
 async function fillViewport() {
   // A page of raw messages may hold few visible bubbles (tool calls are hidden); keep paging until the view can scroll.
   for (let guard = 0; guard < 20 && activeHasMore.value && !disposed; guard++) {
     const el = transcript.value;
     if (el && el.scrollHeight > el.clientHeight + OLDER_THRESHOLD) break;
-    const first = activeMessages.value[0]?.seq;
+    if (!inTopic.value && (archiveLoading.value || (archiveFailed.value && !hasMore.value))) break;
+    const first = pageStart();
     await loadOlder();
-    if (activeMessages.value[0]?.seq === first) break;
+    if (pageStart() === first) break;
   }
 }
 
@@ -1028,10 +1095,17 @@ function onScroll() {
   if (!el) return;
   if (virtualActive.value) scheduleVirtualSync();
   if (!ready || el.scrollTop >= OLDER_THRESHOLD || !activeHasMore.value || loadingOlder.value) return;
-  if (inTopic.value && topicState.value.olderError) return;
-  const first = activeMessages.value[0]?.seq;
-  void loadOlder().then(() => { if (!disposed && activeMessages.value[0]?.seq !== first) onScroll(); });
+  if (inTopic.value ? topicState.value.olderError : archiveLoading.value || (archiveFailed.value && !hasMore.value)) return;
+  const first = pageStart();
+  void loadOlder().then(() => { if (!disposed && pageStart() !== first) onScroll(); });
 }
+
+watch([() => props.hasHistory, () => props.active, inTopic, hydrated], async ([enabled, active, topic, loaded]) => {
+  if (!enabled) return clearArchive();
+  if (!active || topic || !loaded || archivedRows.value.length || !archiveMore.value || archiveFailed.value) return;
+  await loadArchive();
+  if (!disposed && props.active && !inTopic.value) await fillViewport();
+});
 
 async function load() {
   if (selectedTopic.value?.taskId) {
@@ -1378,6 +1452,7 @@ onBeforeUnmount(() => {
   clearTimeout(wakeTimer);
   if (virtualRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(virtualRaf);
   topicReads.cancel();
+  clearArchive();
   history.dispose();
 });
 </script>
@@ -1412,12 +1487,10 @@ function getEmployeeScroll(key) {
     @dragleave="!readonly && dragleave($event)"
     @drop="!readonly && drop($event)"
   >
-    <div class="bot-context" v-if="shared || activeTag || hasHistory">
+    <div class="bot-context" v-if="shared || activeTag">
       <span v-if="shared">仅你和原主人可查看此私聊 · 任务和记忆共享</span>
       <strong v-if="activeTag" title="发送 /tag clear 清除"># {{ activeTag }}</strong>
-      <button v-if="hasHistory" type="button" class="sm link" @click="showHistory = !showHistory">{{ showHistory ? '收起历史' : '历史对话' }}</button>
     </div>
-    <div v-if="showHistory" class="bot-history"><BotExperience legacy :employee-id="employeeId" :api="api" :name="name" :avatar="avatar" /></div>
     <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button type="button" class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
     <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button type="button" class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
     <p v-if="sleeping" class="sleep-strip" role="status">
@@ -1436,12 +1509,12 @@ function getEmployeeScroll(key) {
     <div class="chat-stage">
       <div ref="transcript" class="chat-scroll" aria-live="polite" :aria-busy="inTopic && topicState.loading && !topicState.loaded" @scroll.passive="onScroll">
         <div class="chat-column">
-          <div v-if="activeHasMore" class="chat-older" :aria-busy="loadingOlder">
-            <span v-if="loadingOlder" class="spinner" aria-label="正在加载更早的消息"></span>
-            <button v-else-if="inTopic && topicState.olderError" type="button" class="ghost sm" @click="loadOlder">加载失败，点击重试</button>
+          <div v-if="activeHasMore" class="chat-older" :aria-busy="loadingOlder || (!inTopic && archiveLoading)">
+            <span v-if="loadingOlder || (!inTopic && archiveLoading)" class="spinner" aria-label="正在加载更早的消息"></span>
+            <button v-else-if="inTopic ? topicState.olderError : archiveFailed" type="button" class="ghost sm" @click="retryOlder">加载失败，点击重试</button>
             <span v-else>上滑查看更早的消息</span>
           </div>
-          <div v-if="!inTopic && hydrated && !messages.length && !outbox.length && !running" class="chat-welcome">
+          <div v-if="!inTopic && hydrated && !messages.length && !archivedRows.length && !hasArchivePage && !outbox.length && !running" class="chat-welcome">
             <h3>今天，想交给{{ name }}什么？</h3>
             <p>直接告诉我目标。我会安排任务、跟进结果，需要你决定时再回来找你。</p>
             <div v-if="!readonly" class="welcome-prompts">
@@ -1455,6 +1528,16 @@ function getEmployeeScroll(key) {
             <div v-for="row in renderedRows" :key="row.key" class="chat-row" :data-v-key="row.key">
               <p v-if="newAt > 0 && row.index === newAt" :class="markGone ? 'chat-new gone' : 'chat-new'" role="separator" aria-label="新消息"><span>新</span></p>
               <p v-if="row.message.notice" class="chat-notice" :data-message-seq="row.message.seq">{{ row.message.text }}</p>
+              <ChatMessage
+                v-else-if="row.message.archiveRow"
+                :message="row.message"
+                :name="name"
+                :employee-id="employeeId"
+                :avatar="avatar"
+                :self-tint="selfTint"
+                :continued="row.continued"
+                :group-pos="row.groupPos"
+              />
               <ChatMessage
                 v-else
                 :message="row.message"
@@ -1668,6 +1751,4 @@ function getEmployeeScroll(key) {
 <style scoped>
 .bot-context { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 14px; color: var(--muted); font-size: 12px; border-bottom: 1px solid var(--border); }
 .bot-context strong { color: var(--accent); overflow-wrap: anywhere; }
-.bot-context button { margin-left: auto; }
-.bot-history { max-height: 46vh; overflow-y: auto; border-bottom: 1px solid var(--border); }
 </style>
