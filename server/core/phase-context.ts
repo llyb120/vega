@@ -1,3 +1,5 @@
+import { hostQuestionPacket, projectHostReceipt } from "./model-receipt";
+import { renderModelText, usesModelText } from "./model-protocol";
 import { inheritedNoteIdentity, modelHistoryRows } from "./retired-task-history";
 import {
   buildCodeCheckpointLedger,
@@ -931,7 +933,7 @@ export async function buildPhaseContextBrief(
   if (opts.task && currentUnderstanding(opts.task) && !opts.forCli) {
     const root = await store.session(parentSessionId);
     if (root && await alignmentProfile(store, root, opts.task))
-      sections.push("## 当前需求理解\n" + ALIGNMENT_RULE + "\n" + redactText(JSON.stringify(currentUnderstanding(opts.task)), redact));
+      sections.push("## 当前需求理解\n" + ALIGNMENT_RULE + "\n" + redactText(usesModelText(root) ? renderModelText(redact ? redact.value(currentUnderstanding(opts.task)) : currentUnderstanding(opts.task)) : JSON.stringify(currentUnderstanding(opts.task)), redact));
   }
   if (inherited) sections.push(redactText(inherited, redact));
   if (hasPlan) {
@@ -1112,6 +1114,7 @@ function readPhaseSection(
   parentRows: readonly Readonly<Message>[],
   args: Obj,
   redact?: Redactor,
+  modelText = false,
 ): { value: Obj; text: string } {
   const section = String(args.section || "result").trim();
   assert(["result", "evidence", "transcript"].includes(section), "section 须为 result、evidence 或 transcript");
@@ -1153,7 +1156,12 @@ function readPhaseSection(
       result: slice,
     };
     const footer = hasMore ? `\n\n[已显示 ${offset}-${offset + slice.length}/${safeFull.length} 字符，传 offset=${offset + slice.length} 继续读取]` : "";
-    return { value, text: `[${target.phaseRole} phaseSession=${target.id} status=${value.status}]\n${slice}${footer}` };
+    // Keep pagination and canonical value in original source coordinates.
+    // A complete blocked ask_parent envelope can be displayed as labeled text.
+    const questionPacket = modelText && !hasMore && offset === 0 && event?.phaseWork?.questionId &&
+      asyncResult?.status === "blocked" && fullResult === asyncResult.question && hostQuestionPacket(slice);
+    const shown = questionPacket ? renderModelText(redact ? redact.value(questionPacket) : questionPacket) : slice;
+    return { value, text: `[${target.phaseRole} phaseSession=${target.id} status=${value.status}]\n${shown}${footer}` };
   }
 
   if (section === "evidence") {
@@ -1168,7 +1176,7 @@ function readPhaseSection(
       activitySteps: extracted.activity.steps.slice(-40),
       omittedSteps: extracted.activity.omitted,
     };
-    return { value, text: JSON.stringify(value, null, 2) };
+    return { value, text: modelText ? renderModelText(redact ? redact.value(value) : value) : JSON.stringify(value, null, 2) };
   }
 
   // section === "transcript"
@@ -1177,7 +1185,8 @@ function readPhaseSection(
   const limit = Number.isInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, 40) : 20;
   const selected = safeRows.filter((m) => (m.seq || 0) >= offset).slice(0, limit);
   const hasMore = selected.length > 0 && (selected.at(-1)?.seq || 0) < (safeRows.at(-1)?.seq || 0);
-  const formatted = selected.map((m) => {
+  const formatted = selected.map((original) => {
+    const m = projectHostReceipt(original, modelText, redact);
     const head = `[m${m.seq}] (${m.role}${m.name ? `/${m.name}` : ""})`;
     const body = m.text ? clip(m.text, 2000) : m.calls?.length ? clip(JSON.stringify(m.calls), 1200) : "(empty)";
     return `${head} ${target.id}#${m.seq}\n${body}`;
@@ -1288,7 +1297,7 @@ export async function executePhaseContextTool(
       readRows(store, target.id),
       readRows(store, rootId).catch(() => [] as readonly Readonly<Message>[]),
     ]);
-    return readPhaseSection(target, stageMessages, parentRows, args, redact);
+    return readPhaseSection(target, stageMessages, parentRows, args, redact, usesModelText(currentSession));
   }
 
   if (op === "read_parent") {
@@ -1347,7 +1356,8 @@ export async function executePhaseContextTool(
     const blocks: string[] = [];
     let total = 0;
     const budget = 16000;
-    for (const m of sanitized) {
+    for (const original of sanitized) {
+      const m = projectHostReceipt(original, usesModelText(currentSession), redact);
       const head = `[parent m${m.seq}] (${m.role}${m.name ? `/${m.name}` : ""})`;
       const body = m.text || (m.calls?.length ? JSON.stringify(m.calls) : "(empty)");
       const remaining = budget - total;
@@ -1575,7 +1585,7 @@ export async function resolveContextRefs(
       assert(Number.isInteger(seq) && seq >= 1, `无效的消息引用：${ref}`);
       const row = parentRows.find((m) => m.seq === seq);
       assert(row, `主控会话中不存在消息 ${ref}`);
-      const safe = sanitizeMessageForContext(row, redact);
+      const safe = projectHostReceipt(sanitizeMessageForContext(row, redact), usesModelText(parentSession), redact);
       const body = safe.text || (safe.calls ? JSON.stringify(safe.calls) : "(empty)");
       const chunk = `### 引用主控消息 m${seq} (${safe.role}${safe.name ? `/${safe.name}` : ""})\n${clip(body, itemBudget)}`;
       blocks.push(chunk);
@@ -1676,6 +1686,7 @@ export async function inspectTaskContext(
   opts: {
     redact?: Redactor;
     restrictPrivateMeta?: boolean;
+    modelText?: boolean;
     scheduleRuns?: { runs: Task[]; stats?: Obj; templateBrief?: TaskBrief };
   } = {},
 ): Promise<{ value: Obj; text: string }> {
@@ -1715,6 +1726,7 @@ export async function inspectTaskContext(
       const delegated = await inspectTaskContext(store, targetRun, args, {
         redact,
         restrictPrivateMeta: opts.restrictPrivateMeta,
+        modelText: opts.modelText,
       });
       const runTag = `（来自定时模板 ${task.id} 的第 #${targetRun.runSeq ?? "?"} 次执行 ${targetRun.id}）`;
       return {
@@ -1909,7 +1921,7 @@ export async function inspectTaskContext(
       ]);
       const phaseView = args.phaseView === "evidence" ? "evidence" : "result";
       const limit = Number.isInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, INSPECT_MAX_TEXT_CHARS) : INSPECT_DEFAULT_CHARS;
-      const res = readPhaseSection(target, stageMessages, parentRows, { section: phaseView, offset: args.offset, limit }, redact);
+      const res = readPhaseSection(target, stageMessages, parentRows, { section: phaseView, offset: args.offset, limit }, redact, opts.modelText);
       return { value: { taskId: task.id, section, ...res.value }, text: clip(res.text, INSPECT_MAX_TEXT_CHARS) };
     }
     const { phases } = await loadWorkData();
@@ -2103,7 +2115,8 @@ export async function inspectTaskContext(
     let used = 0;
     const budget = INSPECT_MAX_TEXT_CHARS - 300;
     const perMsgCap = positions.size === 1 ? budget : 2400;
-    for (const m of sanitized) {
+    for (const original of sanitized) {
+      const m = projectHostReceipt(original, !!opts.modelText, redact);
       const head = `[m${m.seq}] (${m.role}${m.name ? `/${m.name}` : ""})`;
       const body = m.text ? clip(m.text, perMsgCap) : m.calls?.length ? clip(JSON.stringify(m.calls), 1000) : "(empty)";
       const chunk = `${head}\n${body}`;

@@ -184,7 +184,15 @@ test("visible tools and branches follow session, scene and permission like the o
   const groupTools = employeeTools({ kind: "chat", member: true, group: true });
   assert.deepEqual(groupTools, employeeTools({ kind: "chat", group: true }));
   assert(groupTools.some(tool => tool.name === "employee_task_delegate"));
-  assert.deepEqual(groupTools.filter(tool => tool.name !== "employee_task_delegate"), employeeTools(chat));
+  const dmTools = employeeTools(chat);
+  const create = dmTools.find(tool => tool.name === "employee_task_create")!;
+  const item = { instructions: "核查甲入口", requestItem: "甲入口" };
+  assert.equal(map("employee_task_create", item, chat).args.requestItem, "甲入口");
+  for (const ctx of [{...chat, group: true}, task, {kind:"normal"} as const])
+    assert.throws(() => map("employee_task_create", item, ctx), /不接受字段 requestItem/);
+  // Apart from per-item DM dispatch and group delegation, the tools must stay identical.
+  delete create.parameters.properties.requestItem;
+  assert.deepEqual(groupTools.filter(tool => tool.name !== "employee_task_delegate"), dmTools);
   assert.throws(() => toInternal("memory_search", {}, { kind: "chat", member: true }), ArgumentError);
   const main = names({ kind: "task" });
   assert.deepEqual(main, ["employee_status", "employee_task_create", "employee_task_inspect", "memory_manage", "memory_propose", "memory_search", "task_ask_user", "task_complete", "task_progress", "task_request_approval", "task_reschedule", "task_wait", "vault_get", "vault_list"]);

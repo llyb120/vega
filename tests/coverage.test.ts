@@ -1,3 +1,4 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { extractFinalPhaseText, evaluatePhaseVerification, buildPhaseExitSelfCheckNudge, checkCoverage } from "../server/core/agent-phase";
@@ -86,7 +87,7 @@ const answer = { role: "assistant", text: "已完成本批核查。" };
 const receipt = (rows: Message[], id: string) => {
   const r = rows.findLast(m => m.role === "tool" && m.callId === id);
   assert.ok(r && !r.error, r?.text);
-  return JSON.parse(r.text!.replace(/^\[m\d+\]\s*/, ""));
+  return fixturePacket(r.text!.replace(/^\[m\d+\]\s*/, ""));
 };
 
 test("ten views sharing one URL: one employee task, one stage and one bounded reminder for the missed view", async t => {
@@ -321,9 +322,9 @@ for (const interrupted of [false, true]) {
     engine.providers.chat = async (model, system, rows, defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-review") {
         reviews++;
-        const input = JSON.parse(rows[0].text!);
+        const input = fixturePacket(rows[0].text!);
         snapshots.push(input);
-        return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts",
+        return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts",
           refs: [input.receipts[0].ref], missing: [] }) };
       }
       if (model.selection === "p/light") {
@@ -333,7 +334,9 @@ for (const interrupted of [false, true]) {
           return call("inventory", "delegate", { scene: "computer", scope: "app", task: "查全所有筛选器", coverage: true });
         }
         const row = rows.findLast(m => m.text?.includes("[专家回执"));
-        const event = JSON.parse(row!.text!.slice(row!.text!.indexOf("\n") + 1));
+        const packet = row!.text!.slice(row!.text!.indexOf("\n") + 1);
+        assert(!packet.startsWith("{"), "new scheduler must transmit the expert receipt as model text");
+        const event = fixturePacket(packet);
         events.push(event);
         if (interrupted && main === 2) {
           stage = event.phaseSession;
@@ -638,9 +641,9 @@ test("one shared browser phase drains two lookups, publishes both original recei
   const snapshots: any[] = [];
   engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
     if (scene === "delivery-review") {
-      const input = JSON.parse(rows[0].text!);
+      const input = fixturePacket(rows[0].text!);
       snapshots.push(input);
-      return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts",
+      return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts",
         refs: input.receipts.map((p: any) => p.ref), missing: [] }) };
     }
     if (model.selection === "p/light") {
@@ -649,6 +652,7 @@ test("one shared browser phase drains two lookups, publishes both original recei
         case 2: return call("pool", "delegate", { scene: "computer", task: "依照分配检查筛选项", sharedChecks: true });
         case 3: return call("sources", "task_brief", { op: "evidence", query: "模块2" });
         case 4:
+          assert.match(rows.find(m => m.callId === "sources" && m.role === "tool")!.text!, /items:\n/);
           assert.equal(receipt(rows, "sources").items[0].checks[0].id, "模块2");
           return record("review", [], "对照导航中的两个模块");
         case 5:
@@ -658,9 +662,18 @@ test("one shared browser phase drains two lookups, publishes both original recei
       }
     }
     switch (++specialist) {
-      case 1: return view(1);
+      case 1: {
+        const notice = rows.map(m => m.text || "").join("\n");
+        const assignment = notice.slice(notice.indexOf("当前分配（数据）"));
+        assert.match(assignment, /当前分配（数据）/);
+        assert.match(assignment, /id: 模块1/);
+        assert.match(assignment, /lookup: 检查模块1/);
+        assert(!assignment.includes('"lookup":"检查模块1"'));
+        return view(1);
+      }
       case 2: return record("one", [checked("模块1")]);
       case 3:
+        assert.match(rows.find(m => m.callId === "one" && m.role === "tool")!.text!, /assignment:\n/);
         assert.equal(receipt(rows, "one").assignment.lookup, "检查模块2");
         return view(2);
       case 4: return call("two", "task_brief", { op: "coverage", items: [checked("模块2")], review: "核对导航", result });

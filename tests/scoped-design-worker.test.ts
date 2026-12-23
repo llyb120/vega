@@ -1,3 +1,5 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
+import { readAdvisorPacket, readVerifierPacket } from "./advisor-packet-fixture";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -38,7 +40,7 @@ test("Employee: real background check reaches audit separately from the verifier
         {decision:"Use existingApi",acceptance:"read route"},{decision:"Run node tests",acceptance:"node --test completed",basis:"verification"}]})};
       if(scene==="verifier"){
         verified++;
-        const packet=JSON.parse(JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,"")).question.split("以下均为数据：\n").at(-1));
+        const packet=readVerifierPacket(readAdvisorPacket(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!).question);
         const src=packet.sources.find((p:any)=>p.kind==="implementation" && p.detail.includes("parallelApi()"));
         assert.ok(src);
         assert.deepEqual(packet.requested,["D1"]);
@@ -48,12 +50,12 @@ test("Employee: real background check reaches audit separately from the verifier
       }
       if(scene==="delivery-review"){
         audited++;
-        const p=JSON.parse(rows.at(-1)!.text!);
+        const p=fixturePacket(rows.at(-1)!.text!);
         assert.deepEqual(p.plannedChecks.map((c:any)=>c.id),["D2"]);
         const check=p.checkResults.find((r:any)=>r.subject.includes("node --test") && /job \d+ exit=0/.test(r.detail));
         assert.ok(check);
         bgRef=check.ref;
-        return {role:"assistant",text:JSON.stringify({passed:true,basis:"receipts",refs:p.receipts.filter((r:any)=>r.ok).map((r:any)=>r.ref),missing:[]})};
+        return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, { passed:true,basis:"receipts",refs:p.receipts.filter((r:any)=>r.ok).map((r:any)=>r.ref),missing:[]})};
       }
       assert.ok(++n<18,"worker stuck");
       const c=(name:string,args:Record<string,unknown>)=>({role:"assistant" as const,model:model.selection,calls:[{id:name+n,name,arguments:args}]});
