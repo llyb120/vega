@@ -400,3 +400,86 @@ test("prose plans keep the same verifier, correction, pause and independent audi
   await run("coding",false,false,false,"correct",true);
   await run("coding",false,false,false,"invalid",true);
 });
+
+test("preparation commands and incomplete web/repo context do not spend planner turns or authorize writes", async () => {
+  const store=await Store.open(":memory:");
+  try {
+    const root=await store.newSession({taskId:"a",employeeId:"b",asyncCoordinator:true,codingDesignV2:true});
+    const url="https://example.test/issues/1";
+    const task:Task={id:"a",workSession:root.id,workKind:"coding",status:"running",text:"在仓库中修复 "+url,
+      createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"",name:"fixture"}};
+    store.employeeTask=async()=>({task} as any);
+    const requests:string[]=[];
+    const gate=()=>new CodingAdviserGate(store,root,async(role,q)=>{
+      assert.equal(role,"planner");
+      requests.push(q);
+      return designAnswer;
+    },new Redactor(),()=>true);
+    const bash=(command:string)=>gate().before(task,[call("bash",{command})],signal);
+    const consult=()=>gate().consult(task,call("consult",{role:"planner",question:"结合上面的需求制定方案"}),signal);
+    assert.equal((await bash('cd work && ls -la && for d in chains/*/; do echo "$d"; ls -la "$d"; done'))?.value.code,"coding_recon_command");
+    assert.equal((await bash("cd /tmp && rm -f p.html && curl -sS -o p.html "+url))?.value.code,"coding_recon_command");
+    assert.equal(await bash("cd /tmp && curl -sS -o fresh.html "+url),undefined);
+    assert.equal(await gate().before(task,[call("employee_task_inspect",{taskId:"prior"})],signal),undefined);
+    await store.append(root.id,{role:"tool",name:"read",text:"<html><title>分享链接已失效</title>HTTP 410 "+url+"</html>"});
+    const first=await gate().before(task,[call("write",{path:"src/index.ts"})],signal);
+    assert.equal(first?.value.code,"coding_prepare_context");
+    assert.match(first?.value.reason,/网页.*仓库/);
+    assert.deepEqual(requests,[]);
+    assert.equal(await currentCodingDesign(store,root,task),undefined);
+    // Even after a restart an inaccessible page can be discussed. The hint is shared
+    // between the automatic gate and explicit consult, and is not a permanent veto.
+    assert.equal((await consult()).value.designRevision,1);
+    assert.equal(requests.length,1);
+    assert.match(requests[0],/HTTP 410/);
+    assert.match(requests[0],/unconfirmed/);
+  } finally {await store.close();}
+});
+
+test("planner gets current browser and repository excerpts on the first call without previous frames or credentials",async()=>{
+  const store=await Store.open(":memory:");
+  try {
+    const root=await store.newSession({taskId:"a",employeeId:"b",asyncCoordinator:true,codingDesignV2:true});
+    const url="https://example.test/new";
+    const previous=await store.append(root.id,{role:"tool",name:"read",text:"old-sentinel"});
+    const task:Task={id:"a",workSession:root.id,workKind:"coding",status:"running",text:"在仓库修复 https://example.test/old",
+      lastSupplement:"改用 "+url, cycleBoundarySeq:previous.seq,createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"",name:"fixture"}};
+    store.employeeTask=async()=>({task} as any);
+    await store.append(root.id,{role:"user",phaseObservation:7,phaseWork:{id:"job",phase:{name:"browser_agent",seq:3},
+      stage:"browser",readOnly:true,scope:"example.test",coverage:false},
+      text:"[专家回执]\n"+JSON.stringify({status:"completed",result:"实际页面 "+url+"，HTTP 200，未出现「分享链接已失效」。页面要求小屏可切换，图片中按钮被遮住。"+ "x".repeat(5600)})});
+    for (const [path,text] of [["src/widget.ts","function renderWidget() {}"],[".env","credential-sentinel"],["readme.md","authorization: hidden-sentinel"]]) {
+      await store.append(root.id,{role:"assistant",calls:[call("read",{path})]});
+      await store.append(root.id,{role:"tool",name:"read",callId:"read",text});
+    }
+    await store.append(root.id,{role:"tool",name:"read",text:"history-sentinel",historicalRead:true});
+    await store.append(root.id,{role:"tool",name:"read",text:"secret-sentinel",privateResultRef:"s"});
+    await store.append(root.id,{role:"tool",name:"read",text:"error-sentinel",error:true});
+    for(let i=0;i<15;i++) await store.append(root.id,{role:"tool",name:"read",text:"irrelevant".repeat(150)});
+    const requests:string[]=[];
+    const gate=new CodingAdviserGate(store,root,async(_role,q)=>{requests.push(q);return designAnswer;},new Redactor(),()=>true);
+    assert.equal((await gate.consult(task,call("consult",{role:"planner",question:url}),signal)).value.designRevision,1);
+    assert.equal(requests.length,1);
+    assert.match(requests[0],/图片中按钮被遮住/);
+    assert.match(requests[0],/src\/widget.ts.*renderWidget/);
+    assert.doesNotMatch(requests[0],/sentinel/);
+  } finally {await store.close();}
+});
+
+test("download statistics alone are not a page body, a subsequent read grounds the planner",async()=>{
+  const {plannerContext}=await import("../server/core/planner-context");
+  const url="https://example.test/spec";
+  const root={text:"修复 "+url,cwd:"/repo"} as Task;
+  const rows:import("../server/core/store").Message[]=[
+    {seq:1,role:"assistant",calls:[call("bash",{command:"cd /tmp && curl -sS -o spec.html "+url})]},
+    {seq:2,role:"tool",name:"bash",callId:"bash",text:JSON.stringify({exitCode:0,output:"HTTP 200 "+".".repeat(300)})},
+  ];
+  const context=()=>plannerContext(root,rows,new Redactor());
+  assert.equal(context().missing.length,1);
+  rows.push({seq:3,role:"assistant",calls:[call("read",{path:"/tmp/spec.html"})]},
+    {seq:4,role:"tool",name:"read",callId:"read",text:"<html><title>登录页</title></html>"});
+  assert.equal(context().missing.length,1);
+  rows[3].text="<html><title>移动端需求</title>新增分享按钮</html>";
+  assert.equal(context().missing.length,0);
+  assert.match(context().materials.at(-1)!.text,/新增分享按钮/);
+});

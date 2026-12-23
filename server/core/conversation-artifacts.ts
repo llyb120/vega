@@ -54,22 +54,24 @@ export async function conversationArtifacts(store: Store, employee: string, task
     : [anchor];
   const current = tasks.find(t => t.id === taskId);
   if (!current) return;
-  const path = [...chainAncestors(tasks, taskId), current];
+  const display = tasks.map(t => t.businessParentId ? {...t, parentId:t.businessParentId} : t);
+  const path = [...chainAncestors(display, taskId), current];
   const visited = new Set(path.map(t => t.id));
   const children = new Map<string, Task[]>();
   for (const t of tasks) {
-    if (!t.parentId) continue;
-    const list = children.get(t.parentId) || [];
+    const parent = t.businessParentId || t.parentId;
+    if (!parent) continue;
+    const list = children.get(parent) || [];
     list.push(t);
-    children.set(t.parentId, list);
+    children.set(parent, list);
   }
   for (;;) {
     const next = (children.get(path.at(-1)!.id) || []).filter(t => !visited.has(t.id));
-    if (next.length !== 1 || next[0].edgeKind !== "follow_up") {
+    if (next.length !== 1 || (!next[0].businessParentId && next[0].edgeKind !== "follow_up")) {
       return {
         stages: path.map(stage),
         choices: next.map(t => ({ id: t.id, title: title(t), number: t.chainSeq })),
-        incomplete: !!path[0].parentId,
+        incomplete: !!(path[0].businessParentId || path[0].parentId),
       };
     }
     visited.add(next[0].id);
