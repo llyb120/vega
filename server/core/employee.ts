@@ -3378,7 +3378,11 @@ export class Employee {
     if (task.status === "approval" && task.partialOfferVersion) {
       const offer = await this.store.object<ReviewedPartial>(PARTIAL_OFFER_KIND, task.id);
       if (offer?.employeeId === this.employeeId && offer.version === task.partialOfferVersion) {
-        return { text: offer.deliverable || offer.completion, refs: offer.refs, files: offer.files,
+        const text = await this.store.files.resolveTaskScreenshots(
+          { taskId: task.id, employeeId: this.employeeId, ownerId: offer.ownerId },
+          offer.deliverable || offer.completion,
+        );
+        return { text, refs: offer.refs, files: offer.files,
           version: offer.version, caveats: offer.caveats };
       }
       return;
@@ -3391,8 +3395,12 @@ export class Employee {
         const fence = await partialFence(this.store, this.employeeId, profile.ownerId, task,
           effectiveWorkPrinciples(await getWorkPrinciples(this.store, profile.ownerId), profile.instruction), offer.refs);
         if (fence === offer.fence) {
+          const text = await this.store.files.resolveTaskScreenshots(
+            { taskId: task.id, employeeId: this.employeeId, ownerId: profile.ownerId },
+            offer.deliverable || offer.summary || offer.completion,
+          );
           return {
-            text: offer.deliverable || offer.summary || offer.completion,
+            text,
             refs: offer.refs,
             kind: "draft" as const,
             unverifiedVersion: offer.version,
@@ -3534,8 +3542,16 @@ export class Employee {
       excludeAuto: stepOutputs.map((output: Obj) => output.ref), exactRefs:true, confirmEmpty:task.deliverableNeeded?.emptyGuard });
     const body = cited.texts.join("\n\n");
     if (cited.error || !body.trim() || deliveryChoice(body)) return;
-    const git = await this.collectTaskGitAudit(task, [...history.rows]);
-    const proposal = versionText(args.summary || "", body, caveats.caveats);
+    const [git, session] = await Promise.all([
+      this.collectTaskGitAudit(task, [...history.rows]),
+      this.store.session(sid).catch(() => undefined),
+    ]);
+    const archive = { employeeId: this.employeeId, taskId: task.id, ownerId: session?.ownerId };
+    const [resolvedSummary, resolvedBody] = await Promise.all([
+      this.store.files.resolveTaskScreenshots(archive, String(args.summary || "")),
+      this.store.files.resolveTaskScreenshots(archive, body),
+    ]);
+    const proposal = versionText(resolvedSummary, resolvedBody, caveats.caveats);
     const pending = await this.startReport(task, history, git, audit, proposal, body);
     if (!pending) return;
     return async (result?: {value: Obj; codingAdvice?: Message["codingAdvice"]}) => {
@@ -5095,6 +5111,7 @@ export class Employee {
     };
     let stagedComplete: StagedComplete | undefined;
     const versionFiles = new VersionFiles();
+    let preResolvedTexts: { summary: string; completion: string; deliverable: string } | undefined;
     let proposedPartial: { fence: string; caveats: string[]; waived: { index: number; content: string }[]; fileDigests: string[] } | undefined;
     let checkedDelivery: { scope: string; basis: string; refs: string[]; excluded?: Exclusion[]; resolved?: ScopeResolution[]; receiptScopeCurrent?: () => Promise<boolean> } | undefined;
     let reviewedMemories: PendingMemory[] = [];
@@ -5181,13 +5198,22 @@ export class Employee {
               !gitContradictions.length &&
               gitAccepted,
             );
+            const preArchive = { employeeId: this.employeeId, taskId: current.id, ownerId: profileSnapshot!.ownerId };
+            const preSummaryRaw = typeof summary === "string" ? summary.trim() : "";
+            const preDeliverableRaw = cited.texts.join("\n\n");
+            let preResolvedSummary = preSummaryRaw;
+            let preResolvedCompletion = evidence;
+            let preResolvedDeliverable = preDeliverableRaw;
             if (readyToStage || (!execOpts?.deliveryReview && unmet.length && !gitUnapproved.length)) {
-              await versionFiles.stage(this.store, this.employeeId, current, files, collectedPreview);
+              [, [preResolvedSummary, preResolvedCompletion, preResolvedDeliverable]] = await Promise.all([
+                versionFiles.stage(this.store, this.employeeId, current, files, collectedPreview),
+                Promise.all([preSummaryRaw, evidence, preDeliverableRaw].map((text) => this.store.files.resolveTaskScreenshots(preArchive, text))),
+              ]);
+              preResolvedTexts = { summary: preResolvedSummary, completion: preResolvedCompletion, deliverable: preResolvedDeliverable };
             }
             if (readyToStage) {
-              const archive = { employeeId: this.employeeId, taskId: current.id, ownerId: profileSnapshot!.ownerId };
-              const summaryRaw = summary?.trim() || "";
-              const deliverableRaw = cited.texts.join("\n\n");
+              const summaryRaw = preSummaryRaw;
+              const deliverableRaw = preDeliverableRaw;
               const choice = execOpts?.deliveryReview && !gitUnapproved.length && !preGitAudit?.unapprovedHighRisk.length
                 ? deliveryChoice(deliverableRaw) : undefined;
               if (choice) {
@@ -5201,7 +5227,7 @@ export class Employee {
                       t.group?.groupId !== current.group?.groupId ||
                       (await modelHistoryRows(this.store, t.workSession)).revision !== preHistory?.revision) return false;
                   return this.holdDeliveryChoice(s, t, choice, cited.refs,
-                    versionText(summaryRaw, deliverableRaw, caveatsCheck.caveats, versionFiles), versionFiles);
+                    versionText(preResolvedSummary, preResolvedDeliverable, caveatsCheck.caveats, versionFiles), versionFiles);
                 });
                 if (held) return { stop: true, value: { ok: false, code: "delivery_decision_required", next: "已发出选择卡，等待用户回复。" } };
               }
@@ -5215,7 +5241,7 @@ export class Employee {
               }
               // Only review a valid, deliverable proposal. No provider I/O or staged files inside the commit transaction.
               if (execOpts?.deliveryReview) {
-                const proposal = versionText(summaryRaw, deliverableRaw || evidence,
+                const proposal = versionText(preResolvedSummary, preResolvedDeliverable || preResolvedCompletion,
                   proposedPartial?.caveats ?? caveatsCheck.caveats, versionFiles);
                 // A preview grants no approval and is never a delivery receipt.
                 if (preHistory && (deliverableRaw || versionFiles.files.length))
@@ -5260,9 +5286,7 @@ export class Employee {
                     const draftFence = await partialFence(this.store, this.employeeId, profileSnapshot!.ownerId, current,
                       principlesText(profileSnapshot!.instruction), cited.refs);
                     if (draftFence) {
-                      const [draftSummary, draftCompletion, draftDeliverable] = await Promise.all(
-                        [summaryRaw, evidence, deliverableRaw].map((text) => this.store.files.resolveTaskScreenshots(archive, text)),
-                      );
+                      const [draftSummary, draftCompletion, draftDeliverable] = [preResolvedSummary, preResolvedCompletion, preResolvedDeliverable];
                       const draftFiles: FileRef[] = [];
                       const draftFileDigests: string[] = [];
                       if (files?.length) {
@@ -5466,9 +5490,7 @@ export class Employee {
                 checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded, resolved: verdict.resolved, receiptScopeCurrent };
                 reviewedMemories = reviewedMemories.filter(m => verdict.approvedMemories?.includes(m.id));
               }
-              const [resolvedSummary, resolvedCompletion, resolvedDeliverable] = await Promise.all(
-                [summaryRaw, evidence, deliverableRaw].map((text) => this.store.files.resolveTaskScreenshots(archive, text)),
-              );
+              const [resolvedSummary, resolvedCompletion, resolvedDeliverable] = [preResolvedSummary, preResolvedCompletion, preResolvedDeliverable];
               let stagedFiles: FileRef[] | undefined;
               if (files?.length) {
                 const refs: FileRef[] = [];
@@ -6460,8 +6482,8 @@ export class Employee {
                     caveats: proposedPartial.caveats, files: deliverableFiles || [], fileDigests: proposedPartial.fileDigests,
                     cleanupDirs: writtenDeliverables.map(file => file.dir),
                   };
-                  await saveDeliveryVersion(this.store, this.employeeId, t, versionText(stagedComplete.summaryRaw,
-                    stagedComplete.deliverableRaw || evidence, offer.caveats, versionFiles), "partial", versionFiles);
+                  await saveDeliveryVersion(this.store, this.employeeId, t, versionText(stagedComplete.summary,
+                    stagedComplete.deliverable || stagedComplete.completion, offer.caveats, versionFiles), "partial", versionFiles);
                   await this.store.save(PARTIAL_OFFER_KIND, t.id, offer);
                   t.partialOfferVersion = offer.version;
                   t.partialReportRefs = offer.refs;
@@ -6484,7 +6506,7 @@ export class Employee {
                 const approvalSummary = sanitizeUserFacingPhaseAuditText(summary?.trim() || clip(evidence, 400));
                 t.approval = "任务大纲仍有未完成要求，是否接受现有成果并放弃这些要求？拒绝后继续原任务。\n当前成果：" + approvalSummary + "\n" + unfinishedText(unmet);
                 await saveDeliveryVersion(this.store, this.employeeId, t,
-                  versionText(summary || "", cited.texts.join("\n\n") || evidence, caveats, versionFiles), "partial", versionFiles);
+                  versionText(preResolvedTexts?.summary ?? (summary || ""), (preResolvedTexts?.deliverable || preResolvedTexts?.completion) ?? (cited.texts.join("\n\n") || evidence), caveats, versionFiles), "partial", versionFiles);
                 t.partialDelivery = partialKey(t, unmet);
                 t.partialReportRefs = cited.refs;
                 delete t.approvedPartial;
@@ -6590,15 +6612,18 @@ export class Employee {
                 rawSummary === stagedComplete.summaryRaw &&
                 evidence === stagedComplete.evidenceRaw &&
                 rawDeliverable === stagedComplete.deliverableRaw;
+              let resolvedEvidenceForVersion: string;
               if (reuseStaged) {
                 t.summary = stagedComplete!.summary;
                 t.completion = stagedComplete!.completion;
                 t.deliverable = stagedComplete!.deliverable;
+                resolvedEvidenceForVersion = stagedComplete!.completion;
               } else {
                 const archive = { employeeId: this.employeeId, taskId: t.id, ownerId: s.ownerId };
                 [t.summary, t.completion, t.deliverable] = await Promise.all(
                   [rawSummary, evidence, rawDeliverable].map((text) => this.store.files.resolveTaskScreenshots(archive, text)),
                 );
+                resolvedEvidenceForVersion = t.completion;
               }
               if (caveats?.length) {
                 const cleanCaveats = [...new Set(caveats.map((c) => formatUserFacingPhaseAuditStep(c)).filter(Boolean))];
@@ -6770,7 +6795,7 @@ export class Employee {
               }
               // The scheduler may still receive a supplement before committing the final result.
               await saveDeliveryVersion(this.store, this.employeeId, t,
-                versionText(rawSummary, rawDeliverable || evidence, caveats, versionFiles), "draft", versionFiles);
+                versionText(t.summary, t.deliverable || resolvedEvidenceForVersion, caveats, versionFiles), "draft", versionFiles);
               stop = true;
               return {
                 ok: true,

@@ -156,7 +156,9 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
     const source = await store.blobSource(file.blob);
     return source ? { download: { name: file.name, source } } : undefined;
   }
-  return { id: versionId, text: row.text, ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size }) => ({ name, size })) }) };
+  const ownerId = await store.archiveOwnerId(["employees", employee]);
+  const text = await store.files.resolveTaskScreenshots({ employeeId: employee, taskId: task.id, ownerId }, row.text);
+  return { id: versionId, text, ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size }) => ({ name, size })) }) };
 }
 
 export async function removeDeliveryVersions(store: Store, task: Task) {

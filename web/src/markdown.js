@@ -4,8 +4,10 @@ const escape = (value) =>
   String(value).replace(/[&<>"]/g, (c) => ESCAPES[c]);
 
 const TOKEN = new RegExp(MARK + "(\\d+)" + MARK, "g");
-/** Chrome/desktop screenshot basename: <32-hex>[-n].webp, live-<tag>-n.webp, or appuse-<...>.jpg */
-const SCREENSHOT_NAME = /^(?:[a-f\d]{32}(?:-\d+)?|live-[\w-]+|appuse-[\w.-]+)\.(?:webp|png|jpe?g)$/i;
+/** Chrome/desktop/UI-polish screenshot basename: <32-hex>[-n].webp, live-<tag>-n.webp, appuse-<...>.jpg, or ui-(cap|diff|sample)-<...>.png */
+const SCREENSHOT_NAME = /^(?:[a-f\d]{32}(?:-\d+)?|live-[\w-]+|appuse-[\w.-]+|ui-(?:cap|diff|sample)-[\w.-]+)\.(?:webp|png|jpe?g)$/i;
+const ROOT_FILE_BUCKETS = new Set(["employees", "users", "views", "groups", "avatars", "skills", "html-previews", "blobs", "keys"]);
+const EMPLOYEE_ID_SEG = /^e[a-f\d]{32}$/i;
 /** Delimiters around a standalone archive URL / screenshot name in report prose. */
 const BEFORE = "(^|[\\s：:，、,（【])";
 const AFTER = "(?=$|[\\s，。；！？、）】]|[.,;!?](?=\\s|$))";
@@ -84,10 +86,48 @@ export function filesArchiveBase(employeeId, taskId) {
   return `/api/files/employees/${encodeURIComponent(String(employeeId))}/${encodeURIComponent(String(taskId))}`;
 }
 
+function baseEmployeeSegment() {
+  if (!archiveBase) return "";
+  const match = /^\/api\/(?:[\w.~%-]+\/)*?(?:debug\/)?files\/employees\/([^/?#]+)\//.exec(String(archiveBase));
+  return match ? match[1] : "";
+}
+
+/** Repair task file URLs where `employees/` was omitted after `files/` (e.g. `/api/files/<employeeId>/<taskId>/<shot>`). */
+function normalizeArchiveFilesURL(url) {
+  const value = String(url || "");
+  const match = /^(\/api\/(?:[\w.~%-]+\/)*?(?:debug\/)?files\/)([^?#]+)(.*)$/.exec(value);
+  if (!match) return value;
+  const [, prefix, rawRest, suffix] = match;
+  if (rawRest.startsWith("/") || rawRest.includes("//")) return value;
+  const parts = rawRest.split("/").filter(Boolean);
+  if (parts.length < 3 || parts.some((seg) => seg === "." || seg === "..")) return value;
+  let first = parts[0];
+  try { first = decodeURIComponent(first); } catch { return value; }
+  if (ROOT_FILE_BUCKETS.has(first)) return value;
+  const baseEmp = baseEmployeeSegment();
+  if ((baseEmp && parts[0] === baseEmp) || EMPLOYEE_ID_SEG.test(first)) {
+    return `${prefix}employees/${parts.join("/")}${suffix}`;
+  }
+  return value;
+}
+
 /** Route `/api/files/…` and `/api/blobs/…` through the read-only admin `/api/debug/…` endpoints when `debug` is true. */
 export function archiveURL(url, debug = false) {
-  const value = String(url || "");
-  if (!debug || !value) return value;
+  const value = normalizeArchiveFilesURL(url);
+  if (!value) return value;
+  if (!debug) {
+    if (/^https?:\/\//i.test(value) && typeof location !== "undefined") {
+      try {
+        const parsed = new URL(value);
+        if (parsed.origin === location.origin || parsed.origin.replace(/^http:/, "https:") === location.origin) {
+          const path = parsed.pathname + parsed.search + parsed.hash;
+          const rewritten = normalizeArchiveFilesURL(path);
+          if (rewritten !== path) return parsed.origin + rewritten;
+        }
+      } catch {}
+    }
+    return value;
+  }
   if (value.startsWith("/api/files/") || value.startsWith("/api/blobs/")) {
     return "/api/debug/" + value.slice("/api/".length);
   }
@@ -127,22 +167,24 @@ function taskScreenshotURL(value) {
 
 /** Inline-code archive screenshot path (/api/files/...jpg, /data/files/employees/...jpg, or task-scoped 32-hex / .../32-hex). */
 function inlineCodeImageURL(code) {
-  const value = String(code || "").trim();
-  if (!value || /\s/.test(value)) return;
+  const trimmed = String(code || "").trim();
+  if (!trimmed || /\s/.test(trimmed)) return;
+  const value = normalizeArchiveFilesURL(trimmed);
   const raw = /^\/api\/(?:debug\/)?files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g|gif|bmp)$/i.test(value) && !/(^|\/)\.\.?(\/|$)/.test(value.replace(/^\/api\/(?:debug\/)?files\//, ""))
     ? value
     : archivePathURL(value) || taskScreenshotURL(value);
   return raw ? archiveURL(raw, archiveDebug) : undefined;
 }
 
-function imageURL(value) {
+function imageURL(rawValue) {
+  const value = normalizeArchiveFilesURL(rawValue);
   // Prefer strict 32-hex archive ids (bare blob-… or prefixed); keep prefixed non-hex ids for fixtures/legacy.
   const hex = /^(?:\/api\/(?:debug\/)?blobs\/|sqlite:blob\/)?(blob-[a-f\d]{32})$/i.exec(value);
   if (hex) return archiveURL("/api/blobs/" + hex[1], archiveDebug || value.startsWith("/api/debug/"));
   const archived = /^(?:\/api\/(?:debug\/)?blobs\/|sqlite:blob\/)(blob-[\w-]+)$/.exec(value);
   if (archived) return archiveURL("/api/blobs/" + archived[1], archiveDebug || value.startsWith("/api/debug/"));
   // Archived Chrome screenshots and pure-file images.
-  if (/^\/api\/(?:debug\/)?files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g|gif|bmp)$/i.test(value) && !/(^|\/)\.\.?(\/|$)/.test(value.replace(/^\/api\/(?:debug\/)?files\//, ""))) {
+  if (/^\/api\/(?:[\w.~%-]+\/)*?(?:debug\/)?files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g|gif|bmp)$/i.test(value) && !/(^|\/)\.\.?(\/|$)/.test(value.replace(/^\/api\/(?:[\w.~%-]+\/)*?(?:debug\/)?files\//, ""))) {
     return archiveURL(value, archiveDebug);
   }
   const fromPath = archivePathURL(value);

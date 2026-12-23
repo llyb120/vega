@@ -735,6 +735,29 @@ test("archiveURL and debug markdown routing rewrite archive images without affec
   }
   assert(renderMarkdown(`![图](/api/blobs/${blob})`, { debug: true }).html.includes(`src="/api/debug/blobs/${blob}"`));
   assert(renderMarkdown(`![图](/api/blobs/${blob})`, { debug: false }).html.includes(`src="/api/blobs/${blob}"`));
+
+  // Historical reports that omitted `employees/` after `/api/.../files/` render valid employee archive URLs without DB migration.
+  const empId = "e3fdad9ece1f34bf79e9e38d13a63cd27";
+  const taskId = "te4d70c1ff5b449b0b9a0065fdf016466";
+  const realBase = filesArchiveBase(empId, taskId);
+  const jpgs = [
+    "b349e6945b46449aa308a139c36ba685.jpg",
+    "c56ed8c0951a4d8a9cdd81e4e97895c4.jpg",
+    "24d88b1a43e94d6d87d90b970c5c3bd6.jpg",
+    "5c4de53791f64bf096efbbf1a2ee689a.jpg",
+  ];
+  for (const jpg of jpgs) {
+    const broken = `/api/files/${empId}/${taskId}/${jpg}`;
+    const fixed = `/api/files/employees/${empId}/${taskId}/${jpg}`;
+    assert(renderMarkdown(`![图](${broken})`, { archiveBase: realBase }).html.includes(`src="${fixed}"`), broken);
+    assert(renderMarkdown(`![图](${broken})`, { archiveBase: realBase, debug: true }).html.includes(`src="/api/debug/files/employees/${empId}/${taskId}/${jpg}"`), broken);
+    // Even without archiveBase (e.g. standalone inline render or chat stream), standard 33-char employee IDs still recover.
+    assert(renderInline(`![图](${broken})`).includes(`src="${fixed}"`), "no-base:" + broken);
+    assert.equal(archiveURL(`/api/vega/files/${empId}/${taskId}/${jpg}`, false), `/api/vega/files/employees/${empId}/${taskId}/${jpg}`);
+    assert.equal(archiveURL(`/api/vega/files/${empId}/${taskId}/${jpg}`, true), `/api/vega/debug/files/employees/${empId}/${taskId}/${jpg}`);
+  }
+  // Short fixture employee IDs also recover when archiveBase matches the employee segment.
+  assert(renderMarkdown(`![图](/api/files/e1/t1/${shot})`, { archiveBase: base }).html.includes(`src="/api/files/employees/e1/t1/${shot}"`));
 });
 
 test("formatSessionConclusionMarkdown formats dense conclusion/evidence blocks while keeping structured Markdown intact", () => {

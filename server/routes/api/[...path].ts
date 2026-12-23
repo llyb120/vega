@@ -54,7 +54,7 @@ import {
 } from "../../core/http-auth";
 import { authRoute, bodyForm, bodyJSON } from "../../core/http-auth-routes";
 import { AuthError, check, type Principal, type User } from "../../core/auth";
-import { basename, extname, join, relative, resolve, sep } from "node:path";
+import { basename, extname, join } from "node:path";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, open, rename, rm } from "node:fs/promises";
 import { once } from "node:events";
@@ -826,11 +826,10 @@ export default defineEventHandler(async (event) => {
     if (path[0] === "debug") {
       check(user.role === "admin", 403, "Administrator permission required");
       if (path[1] === "files" && path.length >= 3 && method === "GET") {
-        let file: string;
-        try { file = store.files.fromUrl(path.slice(2)); } catch { throw new AuthError(404, "File not found"); }
-        const parts = relative(resolve(store.files.root), file).split(sep);
-        check(store.files.isHttpAccessible(file, parts) && await auth.canDebugFile(user, parts), 404, "File not found");
-        return await sendArchiveFile(event, store, file, parts, "private, no-cache");
+        let resolved: { file: string; parts: string[] };
+        try { resolved = store.files.fromHttpParts(path.slice(2)); } catch { throw new AuthError(404, "File not found"); }
+        check(store.files.isHttpAccessible(resolved.file, resolved.parts) && await auth.canDebugFile(user, resolved.parts), 404, "File not found");
+        return await sendArchiveFile(event, store, resolved.file, resolved.parts, "private, no-cache");
       }
       if (path[1] === "blobs" && path.length === 3 && method === "GET") {
         check(await auth.canDebugBlob(user, path[2]), 404, "Blob not found");
@@ -943,11 +942,10 @@ export default defineEventHandler(async (event) => {
       return await buildBootstrap(engine, store, auth, user);
     }
     if (path[0] === "files" && method === "GET") {
-      let file: string;
-      try { file = store.files.fromUrl(path.slice(1)); } catch { throw new AuthError(404, "File not found"); }
-      const parts = relative(resolve(store.files.root), file).split(sep);
-      check(store.files.isHttpAccessible(file, parts) && await auth.canFile(user, parts), 404, "File not found");
-      return await sendArchiveFile(event, store, file, parts, "private, max-age=31536000, immutable");
+      let resolved: { file: string; parts: string[] };
+      try { resolved = store.files.fromHttpParts(path.slice(1)); } catch { throw new AuthError(404, "File not found"); }
+      check(store.files.isHttpAccessible(resolved.file, resolved.parts) && await auth.canFile(user, resolved.parts), 404, "File not found");
+      return await sendArchiveFile(event, store, resolved.file, resolved.parts, "private, max-age=31536000, immutable");
     }
     if (path[0] === "blobs" && method === "GET") {
       check(await auth.canBlob(user, path[1]), 404, "Blob not found");

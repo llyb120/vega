@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import * as filesystem from "node:fs/promises";
-import { basename, extname, join, posix, relative, resolve, sep, win32 } from "node:path";
+import { basename, extname, join, posix, resolve, win32 } from "node:path";
 import { send, setHeader, setResponseStatus, type H3Event } from "h3";
 import { AuthError, check, type Auth, type User } from "./auth";
 import { safeFileName } from "./attachments";
@@ -316,9 +316,9 @@ async function resolveAuthorizedArchiveImage(
   if (clean.startsWith("/api/files/")) {
     const segments = clean.slice("/api/files/".length).split("/").filter(Boolean);
     if (!segments.length) return undefined;
-    let file: string;
-    try { file = deps.store.files.fromUrl(segments); } catch { return undefined; }
-    const parts = relative(resolve(deps.store.files.root), file).split(sep);
+    let resolved: { file: string; parts: string[] };
+    try { resolved = deps.store.files.fromHttpParts(segments); } catch { return undefined; }
+    const { file, parts } = resolved;
     if (!deps.store.files.isHttpAccessible(file, parts) || !(await deps.auth.canFile(user, parts))) {
       return undefined;
     }

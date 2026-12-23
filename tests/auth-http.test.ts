@@ -662,6 +662,20 @@ test(
         assert.equal((await req(privImgUrl.slice("/api".length), "GET", undefined, b)).r.status, 404);
         assert.equal((await req(groupImgUrl.slice("/api".length), "GET", undefined, v)).r.status, 404);
         assert.equal((await req(empJsonUrl.slice("/api".length), "GET", undefined, a)).r.status, 404);
+        // Legacy/broken URLs omitting `employees/` resolve to the employee archive with identical auth checks.
+        const legacyShotUrl = empShotUrl.replace("/api/files/employees/", "/api/files/");
+        const legacyJsonUrl = empJsonUrl.replace("/api/files/employees/", "/api/files/");
+        const legacyOk = await fetch(base + legacyShotUrl, { headers: { Cookie: a.cookie } });
+        assert.equal(legacyOk.status, 200);
+        assert.equal(legacyOk.headers.get("content-type"), "image/png");
+        assert.deepEqual(Buffer.from(await legacyOk.arrayBuffer()), pngBytes);
+        assert.equal((await req(legacyShotUrl.slice("/api".length), "GET", undefined, b)).r.status, 404);
+        assert.equal((await req(legacyShotUrl.slice("/api".length), "GET", undefined, admin)).r.status, 404);
+        assert.equal((await req(legacyJsonUrl.slice("/api".length), "GET", undefined, a)).r.status, 404);
+        const legacyDebugOk = await fetch(base + "/api" + toDebugPath(legacyShotUrl), { headers: { Cookie: admin.cookie } });
+        assert.equal(legacyDebugOk.status, 200);
+        assert.deepEqual(Buffer.from(await legacyDebugOk.arrayBuffer()), pngBytes);
+        assert.equal((await req(toDebugPath(legacyJsonUrl), "GET", undefined, admin)).r.status, 404);
         // Debug media routes serve employee screenshots, group attachments, and employee/group blobs to admin.
         for (const debugUrl of [toDebugPath(empShotUrl), toDebugPath(groupImgUrl), `/debug/blobs/${empBlobId}`]) {
           const res = await fetch(base + "/api" + debugUrl, { headers: { Cookie: admin.cookie } });

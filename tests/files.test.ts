@@ -497,3 +497,61 @@ test("chat replies in DM topics, inspected tasks, and group topics resolve bare 
     await store.close();
   }
 });
+
+test("resolveTaskScreenshots, resolveTaskImageUrl and parseUrl repair task image URLs missing employees/ segment", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    const files = store.files;
+    const employeeId = "e3fdad9ece1f34bf79e9e38d13a63cd27";
+    const taskId = "te4d70c1ff5b449b0b9a0065fdf016466";
+    const task = await store.newSession({ cwd: process.cwd(), employeeId, taskId });
+
+    const cap = "ui-cap-be810d98d94a4738a3a8f9514d3b607f.png";
+    const jpgs = [
+      "b349e6945b46449aa308a139c36ba685.jpg",
+      "c56ed8c0951a4d8a9cdd81e4e97895c4.jpg",
+      "24d88b1a43e94d6d87d90b970c5c3bd6.jpg",
+      "5c4de53791f64bf096efbbf1a2ee689a.jpg",
+    ];
+    const capUrl = files.url(await files.write(task, cap, "cap-png"));
+    const jpgUrls = await Promise.all(jpgs.map(async (name) => files.url(await files.write(task, name, `jpg-${name}`))));
+
+    const rawMarkdown = [
+      `![下拉完整列表](${capUrl})`,
+      `![第一个指标](/api/files/${employeeId}/${taskId}/${jpgs[0]})`,
+      `![第二个指标](/api/files/${employeeId}/${taskId}/${jpgs[1]})`,
+      `![中文界面](/api/files/${employeeId}/${taskId}/${jpgs[2]})`,
+      `![FM27重复](/api/files/${employeeId}/${taskId}/${jpgs[3]})`,
+      `![网关前缀遗漏](/api/vega/files/${employeeId}/${taskId}/${cap}?v=1)`,
+    ].join("\n");
+
+    const resolved = await files.resolveTaskScreenshots({ employeeId, taskId }, rawMarkdown);
+    assert.equal(
+      resolved,
+      [
+        `![下拉完整列表](${capUrl})`,
+        `![第一个指标](<${jpgUrls[0]}>)`,
+        `![第二个指标](<${jpgUrls[1]}>)`,
+        `![中文界面](<${jpgUrls[2]}>)`,
+        `![FM27重复](<${jpgUrls[3]}>)`,
+        `![网关前缀遗漏](<${capUrl}?v=1>)`,
+      ].join("\n"),
+    );
+
+    assert.equal(
+      await files.resolveTaskImageUrl({ employeeId, taskId }, `/api/files/${employeeId}/${taskId}/${jpgs[0]}`),
+      jpgUrls[0],
+    );
+
+    // parseUrl / fromHttpParts also maps missing-employees/ archive paths back to employees/<id>/<taskId>/...
+    for (const [index, name] of jpgs.entries()) {
+      const parsed = files.parseUrl(`/api/files/${employeeId}/${taskId}/${name}`);
+      assert(parsed);
+      assert.deepEqual(parsed.parts, ["employees", employeeId, taskId, name]);
+      assert.equal(files.url(parsed.path), jpgUrls[index]);
+      assert.equal((await files.read(parsed.path)).toString("utf8"), `jpg-${name}`);
+    }
+  } finally {
+    await store.close();
+  }
+});

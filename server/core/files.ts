@@ -45,10 +45,11 @@ const AVATAR_ID = /^(?:avatar|blob)-[a-f\d]{32}$/;
 const SKILL_ASSET_ID = /^skill-[a-f\d]{32}$/;
 const SAFE_SEGMENT = /^[^/\\.\u0000][^/\\\u0000]*$/;
 const USER_FILE_DIRS = new Set(["attachments", "deliverables", "media", "uploads"]);
+const ROOT_FILE_BUCKETS = new Set(["employees", "users", "views", "groups", "avatars", "skills", "html-previews", "blobs", "keys"]);
 
-const TASK_SHOT = /^(?:[a-f\d]{32}(?:-\d+)?|live-[\w-]+|appuse-[\w.-]+)\.(?:webp|png|jpe?g)$/i;
+const TASK_SHOT = /^(?:[a-f\d]{32}(?:-\d+)?|live-[\w-]+|appuse-[\w.-]+|ui-(?:cap|diff|sample)-[\w.-]+)\.(?:webp|png|jpe?g)$/i;
 const SOM_SHOT = /^([a-f\d]{32}(?:-\d+)?|appuse-[\w.-]+)-som\.(webp|png|jpe?g)$/i;
-const TASK_SHOT_URL = /^\/api\/(?:[\w-]+\/)*files\/employees\/([\w%-]+)\/([\w-]+)\/([\w.-]+)([?#].*)?$/;
+const TASK_SHOT_URL = /^\/api\/(?:[\w-]+\/)*files\/(employees\/)?([\w%-]+)\/([\w-]+)\/([\w.-]+)([?#].*)?$/;
 // shortcut: task reports use inline images, extend alongside the renderer if reference-style images are added.
 const INLINE_IMAGE = /(`+)[^\n]*?\1|\\!|(!\[[^\]\n]*\]\([ \t]*)(<[^<>\r\n]+>|[^()<>\s]+)([ \t]*(?:(?:"[^"\r\n]*"|'[^'\r\n]*')[ \t]*)?\))/g;
 
@@ -260,29 +261,42 @@ export class Files {
   }
   private async taskShotUrl(employeeId: string, taskId: string, value: string, ownerId?: string) {
     const link = TASK_SHOT_URL.exec(value);
-    const rawName = link ? link[3] : value.replace(/^(?:\.{3}|…)\//, "");
+    if (link && !link[1]) {
+      try {
+        if (ROOT_FILE_BUCKETS.has(decodeURIComponent(link[2]))) return;
+      } catch {
+        return;
+      }
+    }
+    const rawName = link ? link[4] : value.replace(/^(?:\.{3}|…)\//, "");
     if (!rawName || rawName.includes("..")) return;
     const som = SOM_SHOT.exec(rawName);
     const name = som ? `${som[1]}.${som[2]}` : rawName;
+    const suffix = link?.[5] || "";
     if (som) {
-      if (link && link[1] === encodeURIComponent(employeeId)) {
-        const targetTaskId = link[2] || taskId;
+      if (link && link[2] === encodeURIComponent(employeeId)) {
+        const targetTaskId = link[3] || taskId;
         const cleanPath = join(this.task(employeeId, targetTaskId), name);
-        if (await this.existingFile(cleanPath, ownerId)) return this.url(cleanPath) + (link[4] || "");
+        if (await this.existingFile(cleanPath, ownerId)) return this.url(cleanPath) + suffix;
       } else if (!link) {
         const cleanPath = join(this.task(employeeId, taskId), name);
         if (await this.existingFile(cleanPath, ownerId)) return this.url(cleanPath);
       }
       return;
     }
-    if (!TASK_SHOT.test(name) || (link && (link[1] !== encodeURIComponent(employeeId) || link[2] === taskId))) return;
+    if (!TASK_SHOT.test(name) || (link && link[2] !== encodeURIComponent(employeeId))) return;
     const path = join(this.task(employeeId, taskId), name);
+    const canonical = this.url(path) + suffix;
+    if (link && value === canonical) return;
     if (!await this.existingFile(path, ownerId)) return;
     // An explicit link to another real archive wins. Only fix missing targets using this task's actual file.
-    if (link && await this.existingFile(join(this.task(employeeId, link[2]), name), ownerId)) return;
-    if (link && await lstat(join(this.task(employeeId, link[2]), name)).then(() => true,
-      (e: NodeJS.ErrnoException) => e.code !== "ENOENT" && e.code !== "ENOTDIR")) return;
-    return this.url(path) + (link?.[4] || "");
+    if (link && link[3] !== taskId) {
+      const otherPath = join(this.task(employeeId, link[3]), name);
+      if (await this.existingFile(otherPath, ownerId)) return;
+      if (await lstat(otherPath).then(() => true,
+        (e: NodeJS.ErrnoException) => e.code !== "ENOENT" && e.code !== "ENOTDIR")) return;
+    }
+    return canonical;
   }
   /** Resolve a task-scoped screenshot/archive/blob image reference into a safe web URL, or undefined if invalid/external. */
   async resolveTaskImageUrl(scope: Pick<Session, "employeeId" | "taskId" | "ownerId">, raw: string): Promise<string | undefined> {
@@ -362,15 +376,24 @@ export class Files {
     assert(full.startsWith(root + sep), "Invalid file path");
     return full;
   }
+  /** Resolve `/api/files/...` URL segments into `{ file, parts }`, falling back to `employees/<id>/<taskId>/...` when `employees/` was omitted. */
+  fromHttpParts(rawParts: string[]): { file: string; parts: string[] } {
+    const file = this.fromUrl(rawParts);
+    const parts = relative(resolve(this.root), file).split(sep);
+    if (parts.length >= 3 && !ROOT_FILE_BUCKETS.has(parts[0]!)) {
+      const empParts = ["employees", ...parts];
+      return { file: this.fromUrl(empParts), parts: empParts };
+    }
+    return { file, parts };
+  }
   /** Parse `/api/files/...` (ignoring query/hash) into an absolute path and decoded segments. */
   parseUrl(raw: string): { path: string; parts: string[] } | undefined {
     const clean = String(raw || "").split(/[?#]/)[0];
     if (!clean.startsWith("/api/files/")) return undefined;
     const rawParts = clean.slice("/api/files/".length).split("/").filter(Boolean);
     if (!rawParts.length) return undefined;
-    const path = this.fromUrl(rawParts);
-    const parts = relative(resolve(this.root), path).split(sep);
-    return { path, parts };
+    const { file, parts } = this.fromHttpParts(rawParts);
+    return { path: file, parts };
   }
   inside(path: string, dir: string) { return resolve(path).startsWith(dir + sep); }
   readable(session: Session, path: string) {
