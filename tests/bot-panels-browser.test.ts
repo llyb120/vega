@@ -24,6 +24,7 @@ test("shared BOT grants save in place and read-only histories stay scoped to the
       import BotSharing from '/web/src/BotSharing.vue';
       import BotExperience from '/web/src/BotExperience.vue';
       import BotSharedSettings from '/web/src/BotSharedSettings.vue';
+      import EmployeeCapabilities from '/web/src/EmployeeCapabilities.vue';
       import EmployeeHeader from '/web/src/EmployeeHeader.vue';
       import '/web/src/style.css';
       const root = document.querySelector('#fixture'), result = document.querySelector('#result');
@@ -36,46 +37,112 @@ test("shared BOT grants save in place and read-only histories stay scoped to the
       const employee = reactive({ id: 'b', name: 'bot', instruction: 'initial' });
       const users = Array.from({ length: 12 }, (_, i) => ({
         id: String(i), username: 'member-' + i, role: i === 1 ? 'viewer' : 'operator',
-        access: i === 0 ? 'use' : 'revoked', settings: i === 0,
+        access: i === 0 ? 'use' : i === 1 ? 'read' : 'revoked',
+        settings: i === 0, principles: i === 0, skills: false, mcp: false, browser: false,
       }));
       try {
         const posts = [];
-        let gets = 0, finish;
+        let gets = 0, searches = 0, finish;
         const sharing = fixture(BotSharing, { employee, api: async (path, method, body) => {
-          if (!body) { gets++; return { users }; }
+          if (!body) {
+            if (path.includes('?q=')) {
+              searches++;
+              const q = decodeURIComponent(path.split('?q=')[1]).toLowerCase();
+              return { users: users.filter(u => u.access === 'revoked' && u.username.toLowerCase().includes(q)) };
+            }
+            gets++;
+            return { users: users.filter(u => u.access !== 'revoked') };
+          }
           posts.push(body);
-          if (body.userId === '9') return new Promise(r => { finish = r; });
+          if (body.userId === '9' && body.skills) return new Promise(r => { finish = r; });
           if (body.userId === '8') throw Error('denied');
-          return {ok: true};
+          const hit = users.find(u => u.id === body.userId);
+          if (hit) Object.assign(hit, body);
+          return { ok: true };
         }});
         const app = sharing.mount(root);
         await settle();
-        const rows = root.querySelectorAll('.member'), row = rows[9];
-        check(rows.length === 12, 'show all members');
-        check(find('.segmented button:nth-of-type(3)', rows[1]).disabled, 'viewer must never receive use');
+
+        // Only active shared members (member-0 and member-1) are shown initially, never all 12 users.
+        let rows = root.querySelectorAll('.member');
+        check(rows.length === 2, 'only list active shared members, got ' + rows.length);
+        check(find('.segmented button:nth-of-type(2)', rows[1]).disabled, 'viewer must never receive use');
+        check(Array.from(rows[1].querySelectorAll('input[type=checkbox]')).every(cb => cb.disabled), 'read-only member checkboxes disabled');
+        check(rows[0].querySelectorAll('input[type=checkbox]').length === 5, 'five permission checkboxes listed');
         check(root.scrollWidth === root.clientWidth, 'narrow roster overflow');
-        root.scrollTop = row.offsetTop - 120;
-        const before = row.getBoundingClientRect().top;
-        find('.segmented button:nth-of-type(3)', row).click();
-        await settle();
-        find('.segmented button:nth-of-type(3)', row).click();
-        find('[role=switch]', rows[0]).click();
-        await settle();
-        check(posts.length === 2 && posts[1].settings === false, 'other members save independently');
-        app.$refs.panel.applyChange({id: '9', access: 'use', settings: false});
-        finish({ok: true});
-        await settle();
-        check(gets === 1 && row === root.querySelectorAll('.member')[9] && row.getBoundingClientRect().top === before, 'editing must preserve the current row');
-        check(!find('[role=switch]', row).disabled, 'use allows settings grant');
-        find('.segmented button:nth-of-type(3)', rows[8]).click();
-        await settle();
-        check(find('[aria-pressed=true]', rows[8]).textContent.trim() === '未共享' && find('[role=alert]', rows[8]), 'failed grant rolls back');
+
+        // Search to add member-9 as use.
         input(find('input[type=search]'), 'member-9');
         await settle();
-        app.$refs.panel.applyChange({id:'9', access:'read', settings:false});
+        check(searches === 1 && root.querySelectorAll('.candidate-row').length === 1, 'search finds unshared candidate');
+        find('.candidate-row button.primary').click();
         await settle();
-        check(find('input').value === 'member-9' && find('[role=switch]').disabled, 'external update retains search');
+        rows = root.querySelectorAll('.member');
+        check(rows.length === 3 && find('input[type=search]').value === '', 'adding candidate moves it to active list and clears empty search');
+        check(root.scrollWidth === root.clientWidth, 'narrow roster overflow after add');
+
+        // Toggle Skill checkbox on member-9 (in-flight) while toggling MCP on member-0 independently.
+        const row9 = rows[2];
+        const skillBox9 = row9.querySelectorAll('input[type=checkbox]')[0];
+        const mcpBox0 = rows[0].querySelectorAll('input[type=checkbox]')[1];
+        skillBox9.click();
+        await settle();
+        mcpBox0.click();
+        await settle();
+        check(posts.at(-1).userId === '0' && posts.at(-1).mcp === true, 'other members save checkbox independently');
+        app.$refs.panel.applyChange({ id: '9', username: 'member-9', role: 'operator', access: 'use', skills: true, mcp: false, principles: true, browser: true, settings: false });
+        finish({ ok: true });
+        await settle();
+        const boxes9 = Array.from(row9.querySelectorAll('input[type=checkbox]')).map(cb => cb.checked);
+        check(gets === 1 && boxes9[0] && !boxes9[1] && boxes9[2] && boxes9[3] && !boxes9[4], 'checkboxes reflect saved & external updates');
+
+        // Search and fail adding member-8 -> shows alert and keeps active count intact.
+        input(find('input[type=search]'), 'member-8');
+        await settle();
+        find('.candidate-row button.primary').click();
+        await settle();
+        check(find('.search-alert[role=alert]') && root.querySelectorAll('.member').length === 3, 'failed add surfaces alert without adding row');
+        find('.clear-btn').click();
+        await settle();
+
+        // Remove member-1 -> disappears from active list.
+        find('.remove-btn', root.querySelectorAll('.member')[1]).click();
+        await settle();
+        check(root.querySelectorAll('.member').length === 2, 'removing member drops it from active roster');
         sharing.unmount();
+
+        // Reload BotSharing and verify saved checkboxes & active roster read back identically.
+        const reloadedSharing = fixture(BotSharing, { employee, api: async () => ({
+          users: users.filter(u => u.access !== 'revoked'),
+        })});
+        reloadedSharing.mount(root);
+        await settle();
+        const reloadedRows = root.querySelectorAll('.member');
+        check(reloadedRows.length === 2, 'reload keeps only active shared members');
+        const reloadedBoxes0 = Array.from(reloadedRows[0].querySelectorAll('input[type=checkbox]')).map(cb => cb.checked);
+        check(!reloadedBoxes0[0] && reloadedBoxes0[1] && reloadedBoxes0[2] && !reloadedBoxes0[3] && reloadedBoxes0[4], 'reload reads back saved checkbox states');
+        reloadedSharing.unmount();
+
+        // Granular EmployeeCapabilities: skills-only vs mcp-only shared member view.
+        const skillsOnlyCaps = fixture(EmployeeCapabilities, { employeeId: 'b', api: async () => ({
+          canEdit: true, canEditSkills: true, canEditMcp: false,
+          skills: [{ id: 's1', name: 's1', description: 'desc', files: ['SKILL.md'] }],
+          mcp: [{ name: 'm1' }],
+        })});
+        skillsOnlyCaps.mount(root);
+        await settle();
+        check(!!find('input[type=file]') && !find('.mcp-item'), 'skills-only capability hides MCP editor');
+        skillsOnlyCaps.unmount();
+
+        const mcpOnlyCaps = fixture(EmployeeCapabilities, { employeeId: 'b', api: async () => ({
+          canEdit: true, canEditSkills: false, canEditMcp: true,
+          skills: [{ name: 's1' }],
+          mcp: [{ name: 'm1', config: { url: 'https://example.com/mcp' } }],
+        })});
+        mcpOnlyCaps.mount(root);
+        await settle();
+        check(!find('input[type=file]') && !!find('.mcp-item'), 'mcp-only capability hides skill uploader and shows MCP editor');
+        mcpOnlyCaps.unmount();
 
         let payload;
         const settings = fixture(BotSharedSettings, { employee,
@@ -91,6 +158,22 @@ test("shared BOT grants save in place and read-only histories stay scoped to the
         check(payload.name === 'updated' && !('instruction' in payload) && employee.name === 'updated', 'send changed fields only');
         check(find('textarea').value === 'remote' && find('button.primary').disabled, 'keep external updates and acknowledge save');
         settings.unmount();
+
+        // Principles-only shared settings hides name & sleep switch and only edits work principles.
+        const principlesOnlyEmp = reactive({ id: 'b', name: 'bot', instruction: 'init', canEditSettings: false, canEditPrinciples: true });
+        const principlesPanel = fixture(BotSharedSettings, { employee: principlesOnlyEmp,
+          api: async (_path, _method, body) => { payload = body; return { ok: true }; },
+          onChanged: (_id, changes) => Object.assign(principlesOnlyEmp, changes),
+        });
+        principlesPanel.mount(root);
+        await settle();
+        check(!find('input') && !find('[role=switch]') && !!find('textarea'), 'principles-only mode hides basic settings');
+        input(find('textarea'), 'updated principles');
+        await settle();
+        find('button.primary').click();
+        await settle();
+        check(payload.instruction === 'updated principles' && !('name' in payload), 'principles-only mode saves instruction');
+        principlesPanel.unmount();
 
         let stale, last;
         const message = (text, origin) => ({text, role:'user', files:[], seq:1, at:1000, origin});
@@ -134,7 +217,7 @@ test("shared BOT grants save in place and read-only histories stay scoped to the
         legacy.unmount();
 
         const header = fixture(EmployeeHeader, {employee, tab:'settings', tabs:[
-          ['chat', '对话'], ['tasks', '任务'], ['schedule', '日程表'], ['memories', '记忆'], ['settings', '设置'],
+          ['chat', '对话'], ['tasks', '任务'], ['browser', '浏览器'], ['capabilities', '技能 / MCP'], ['settings', '设置'],
         ]});
         header.mount(root);
         await settle();

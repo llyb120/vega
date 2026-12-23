@@ -12,7 +12,7 @@ const MCP_TEMPLATES = {
 };
 let mcpSeq = 0;
 const blankMcp = (name = "", json = "", savedName = "", oauth = null) => ({ id: ++mcpSeq, name, json, savedName, savedJson: savedName ? json : "", oauth });
-const canEdit = ref(false), skills = ref([]), servers = ref([]), mcpItems = ref([blankMcp()]), busy = ref(false), testingAll = ref(false), upload = ref(null), replace = ref(false), detail = ref(null);
+const canEdit = ref(false), canEditSkills = ref(false), canEditMcp = ref(false), skills = ref([]), servers = ref([]), mcpItems = ref([blankMcp()]), busy = ref(false), testingAll = ref(false), upload = ref(null), replace = ref(false), detail = ref(null);
 const instruction = ref(""), savedInstruction = ref(""), savingInstruction = ref(false);
 const instructionDirty = computed(() => instruction.value.trim() !== savedInstruction.value.trim());
 const mcpStates = ref({});
@@ -40,14 +40,18 @@ async function run(fn) {
 async function refreshSkills(syncPrinciples = false) {
   const value = await props.api(base + "/capabilities");
   if (disposed) return;
-  canEdit.value = value.canEdit;
+  canEdit.value = Boolean(value.canEdit);
+  canEditSkills.value = typeof value.canEditSkills === "boolean" ? value.canEditSkills : Boolean(value.canEdit);
+  canEditMcp.value = typeof value.canEditMcp === "boolean" ? value.canEditMcp : Boolean(value.canEdit);
   skills.value = value.skills;
   servers.value = value.mcp;
   if (props.groupId && typeof value.instruction === "string" && (syncPrinciples || !instructionDirty.value)) {
     instruction.value = value.instruction;
     savedInstruction.value = value.instruction;
   }
-  if (!value.canEdit) { mcpItems.value = []; detail.value = null; instruction.value = ""; savedInstruction.value = ""; }
+  if (!canEditSkills.value) detail.value = null;
+  if (!canEditMcp.value) mcpItems.value = [];
+  if (!value.canEdit) { instruction.value = ""; savedInstruction.value = ""; }
   return value;
 }
 async function saveInstruction() {
@@ -71,7 +75,7 @@ function resetInstruction() {
 }
 async function importSkill() {
   const file = upload.value?.files?.[0];
-  if (!canEdit.value || !file) return;
+  if (!canEditSkills.value || !file) return;
   await run(async () => {
     if (file.size > 32 * 1024 * 1024) throw Error("技能包不能超过32MiB");
     const content = await new Promise((yes, no) => {
@@ -90,14 +94,14 @@ async function importSkill() {
   });
 }
 async function showSkill(skill) {
-  if (!canEdit.value) return;
+  if (!canEditSkills.value) return;
   await run(async () => {
     const value = await props.api(base + "/skills/" + encodeURIComponent(skill.id));
     if (!disposed) detail.value = value;
   });
 }
 async function removeSkill(skill) {
-  if (!canEdit.value || !confirm("移除这位热心市民的这项技能？")) return;
+  if (!canEditSkills.value || !confirm("移除这位热心市民的这项技能？")) return;
   await run(async () => {
     await props.api(base + "/skills/" + encodeURIComponent(skill.id) + "/delete", "POST", {});
     detail.value = null;
@@ -105,7 +109,7 @@ async function removeSkill(skill) {
   });
 }
 async function saveMcp() {
-  if (!canEdit.value) return;
+  if (!canEditMcp.value) return;
   await run(async () => {
     const next = buildMcpConfig(mcpItems.value);
     await props.api(base + "/mcp", "POST", { mcp: next });
@@ -127,18 +131,18 @@ async function saveMcpAndTest() {
   if (savedNames.size) void testAllMcp({ silent: true });
 }
 function addMcp(name = "", json = "") {
-  if (!canEdit.value) return;
+  if (!canEditMcp.value) return;
   const row = blankMcp(name, json);
   mcpItems.value = [...mcpItems.value, row];
   if (typeof document !== "undefined") void nextTick(() => document.getElementById("mcp-name-" + row.id)?.focus());
 }
 function removeMcp(id) {
-  if (!canEdit.value) return;
+  if (!canEditMcp.value) return;
   const remaining = mcpItems.value.filter((item) => item.id !== id);
   mcpItems.value = remaining.length ? remaining : [blankMcp()];
 }
 function applyMcpTemplate(item, kind) {
-  if (!canEdit.value) return;
+  if (!canEditMcp.value) return;
   item.json = MCP_TEMPLATES[kind] || MCP_PLACEHOLDER;
 }
 function applyExtractedEntries(target, entries) {
@@ -260,7 +264,7 @@ function showOAuthControls(item) {
   return Boolean(item.oauth?.authorized || isOAuthConfigured(item) || itemState(item)?.status === "auth_required" || itemOAuthPending(item));
 }
 async function testSingleMcp(name, { silent = false } = {}) {
-  if (!canEdit.value || !name) return;
+  if (!canEditMcp.value || !name) return;
   mcpStates.value = { ...mcpStates.value, [name]: { status: "testing", message: "正在检测连接…" } };
   try {
     const res = await props.api(base + "/mcp/test", "POST", { name });
@@ -276,7 +280,7 @@ async function testSingleMcp(name, { silent = false } = {}) {
   }
 }
 async function testAllMcp({ silent = false } = {}) {
-  if (!canEdit.value || testingAll.value) return;
+  if (!canEditMcp.value || testingAll.value) return;
   const names = mcpItems.value.filter((item) => item.savedName && !isItemDirty(item)).map((item) => item.savedName);
   if (!names.length) return;
   testingAll.value = true;
@@ -378,7 +382,7 @@ async function runOAuthPoll(name) {
 }
 async function startOAuth(item, force = false) {
   const name = item.savedName;
-  if (!canEdit.value || !name || isItemDirty(item)) return;
+  if (!canEditMcp.value || !name || isItemDirty(item)) return;
   stopOAuthPoll(name);
   mcpStates.value = { ...mcpStates.value, [name]: { status: "testing", message: "正在初始化 OAuth 授权…" } };
   try {
@@ -410,7 +414,7 @@ async function startOAuth(item, force = false) {
 }
 async function revokeOAuth(item) {
   const name = item.savedName;
-  if (!canEdit.value || !name || !confirm(`清除 MCP「${name}」已保存的 OAuth 授权令牌？`)) return;
+  if (!canEditMcp.value || !name || !confirm(`清除 MCP「${name}」已保存的 OAuth 授权令牌？`)) return;
   stopOAuthPoll(name);
   await run(async () => {
     await props.api(base + "/mcp/oauth/revoke", "POST", { name });
@@ -454,7 +458,7 @@ onMounted(() => {
   window.addEventListener("keydown", onWindowKeydown);
   void run(async () => {
     const value = await refreshSkills(true);
-    if (value?.canEdit) loadMcp(value.mcp);
+    if (value && (typeof value.canEditMcp === "boolean" ? value.canEditMcp : value.canEdit)) loadMcp(value.mcp);
   });
 });
 onBeforeUnmount(() => {
@@ -490,27 +494,27 @@ onBeforeUnmount(() => {
       <div class="principles-foot"><span class="hint">{{ instruction.length }} / 8000</span></div>
     </section>
     <section class="card">
-      <div class="card-head"><h3>技能</h3><p v-if="canEdit" class="hint">上传 ZIP 技能包；勾选覆盖可更新这位热心市民的同名技能。</p></div>
-      <div v-if="canEdit" class="upload-row">
+      <div class="card-head"><h3>技能</h3><p v-if="canEditSkills" class="hint">上传 ZIP 技能包；勾选覆盖可更新这位热心市民的同名技能。</p></div>
+      <div v-if="canEditSkills" class="upload-row">
         <input ref="upload" type="file" accept=".zip" aria-label="选择技能ZIP文件" :disabled="busy" />
         <label class="check"><input v-model="replace" type="checkbox" />覆盖同名技能</label>
         <button class="primary sm" :disabled="busy" @click="importSkill"><Icon name="plus" :size="14" />上传技能</button>
       </div>
       <p v-if="!skills.length" class="empty-state">尚未配置技能</p>
       <ul v-else class="item-list">
-        <li v-for="skill in skills" :key="skill.name"><span class="item-text"><strong>{{ skill.name }}</strong><small v-if="canEdit">{{ skill.description }}</small></span><template v-if="canEdit"><button type="button" class="sm" :disabled="busy" @click="showSkill(skill)">详情</button><button type="button" class="sm danger-text" :disabled="busy" @click="removeSkill(skill)">移除</button></template></li>
+        <li v-for="skill in skills" :key="skill.name"><span class="item-text"><strong>{{ skill.name }}</strong><small v-if="canEditSkills">{{ skill.description }}</small></span><template v-if="canEditSkills"><button type="button" class="sm" :disabled="busy" @click="showSkill(skill)">详情</button><button type="button" class="sm danger-text" :disabled="busy" @click="removeSkill(skill)">移除</button></template></li>
       </ul>
-      <section v-if="canEdit && detail" class="skill-detail"><div class="card-head row"><h4>{{ detail.name }}</h4><button type="button" class="icon sm" aria-label="关闭技能详情" @click="detail = null"><Icon name="close" :size="14" /></button></div><p class="hint">文件：{{ detail.files.join('、') }}</p><pre>{{ detail.content }}</pre></section>
+      <section v-if="canEditSkills && detail" class="skill-detail"><div class="card-head row"><h4>{{ detail.name }}</h4><button type="button" class="icon sm" aria-label="关闭技能详情" @click="detail = null"><Icon name="close" :size="14" /></button></div><p class="hint">文件：{{ detail.files.join('、') }}</p><pre>{{ detail.content }}</pre></section>
     </section>
     <section class="card">
       <div class="card-head row">
         <div><h3>MCP 客户端</h3><p class="hint">这位热心市民可以调用的外部 MCP 服务。要让外部客户端与热心市民或群聊对话，请使用设置里的「对外 MCP」。</p></div>
-        <div v-if="canEdit" class="card-head-actions">
+        <div v-if="canEditMcp" class="card-head-actions">
           <button v-if="hasSavedMcp()" type="button" class="sm" :disabled="busy || testingAll" @click="testAllMcp()"><Icon name="refresh" :size="14" />{{ testingAll ? "检测中…" : "检测全部" }}</button>
           <button class="primary sm" :disabled="busy" @click="saveMcpAndTest">保存 MCP</button>
         </div>
       </div>
-      <template v-if="canEdit">
+      <template v-if="canEditMcp">
         <p class="hint">保存后会自动检测连通性，热心市民的新任务会读取最新配置。远程服务使用 url / headers（支持 OAuth 2.1，可配置 "oauth": true 或检测返回 401 后一键授权），服务端进程使用 command / args / env，也支持直接粘贴包含 mcpServers 的完整 JSON。保留 __stored_secret__ 可保留已有密钥。</p>
         <div class="mcp-list">
           <div v-for="(item, index) in mcpItems" :key="item.id" class="mcp-item">

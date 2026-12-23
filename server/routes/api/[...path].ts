@@ -1,7 +1,7 @@
 import { botMigration } from "../../core/bot-group-migration";
 import {
   botAccess, botAlerts, botDialog, BOT_ARCHIVE, BOT_SHARE, changeShare, cleanTag, currentTag, dialogHistory,
-  getShare, sharedTask, tagCommand, taskCreator, taskTag, type BotShare,
+  getShare, memberPermissions, sharedTask, tagCommand, taskCreator, taskTag, type BotShare,
 } from "../../core/bot-sharing";
 import { readFlowCalls } from "../../core/flow-calls";
 import { conversationArtifacts } from "../../core/conversation-artifacts";
@@ -330,9 +330,15 @@ async function listOwnedEmployees(
       id: s.id,
       name: s.name,
       avatar: s.avatar || "",
-      instruction: access.mine || access.settings ? s.instruction : undefined,
+      instruction: access.mine || access.settings || access.principles ? s.instruction : undefined,
       ownerId: s.ownerId,
-      mine: access.mine, readOnly: access.readOnly, canEditSettings: access.settings,
+      mine: access.mine,
+      readOnly: access.readOnly,
+      canEditSettings: access.settings,
+      canEditPrinciples: access.principles,
+      canEditSkills: access.skills,
+      canEditMcp: access.mcp,
+      canAccessBrowser: access.browser,
       hasHistory: !!share?.sources.length && !access.readOnly,
       taskTag: s.chatSession ? await currentTag(store, s.chatSession) : "",
       sleeping: Boolean(s.sleeping),
@@ -1018,18 +1024,49 @@ export default defineEventHandler(async (event) => {
           const member = await changeShare(employee, user, a);
           if (member.access !== "use" && member.session) engine.cancel(member.session);
           if (member.access !== "revoked" && !base.chatSession) await employee.chat(user.id);
+          const account = (await auth.users()).find(u => u.id === member.userId);
           // Only the recipient's own access changed. Owner tabs can patch one row
           // without invalidating their workspace. Never send the private session.
           engine.emit({ type: "bot_share_changed", targetUser: user.id, data: {
-            employeeId: base.id, member: { id: member.userId, access: member.access, settings: !!member.settings },
+            employeeId: base.id,
+            member: {
+              id: member.userId,
+              ...(account ? { username: account.username, role: account.role, disabled: account.disabled } : {}),
+              access: member.access,
+              ...memberPermissions(member),
+            },
           } });
           engine.emit({ type: "bot_share_changed", targetUser: member.userId, data: { employeeId: base.id } });
           return { ok: true };
         }
         check(method === "GET", 405, "GET required");
-        const users = (await auth.users()).filter(u => u.id !== user.id).map(({ id, username, role, disabled }) => {
-          const member = share?.members.find(m => m.userId === id);
-          return { id, username, role, disabled, access: member?.access || "revoked", settings: !!member?.settings };
+        const allUsers = (await auth.users()).filter(u => u.id !== user.id);
+        const byId = new Map(allUsers.map(u => [u.id, u]));
+        const activeMembers = (share?.members || []).filter(m => m.access !== "revoked" && m.userId !== user.id);
+        const activeIds = new Set(activeMembers.map(m => m.userId));
+        const q = query.get("q")?.trim().toLowerCase() || "";
+        if (q) {
+          const candidates = allUsers
+            .filter(u => !u.disabled && !activeIds.has(u.id) && u.username.toLowerCase().includes(q))
+            .sort((a, b) => a.username.localeCompare(b.username, undefined, { sensitivity: "base" }))
+            .slice(0, 30)
+            .map(({ id, username, role, disabled }) => ({
+              id, username, role, disabled, access: "revoked" as const,
+              settings: false, principles: false, skills: false, mcp: false, browser: false,
+            }));
+          return { users: candidates };
+        }
+        const users = activeMembers.flatMap((member) => {
+          const u = byId.get(member.userId);
+          if (!u) return [];
+          return [{
+            id: u.id,
+            username: u.username,
+            role: u.role,
+            disabled: u.disabled,
+            access: member.access,
+            ...memberPermissions(member),
+          }];
         });
         return { users };
       }
@@ -1069,12 +1106,17 @@ export default defineEventHandler(async (event) => {
           (method === "POST" && ((path.length === 3 && ["messages", "cancel", "tags"].includes(path[2])) || (path[2] === "chat" && path[3] === "read")));
         const operations = ["answer", "approve", "stop", "resume", "annotate", "redispatch", "rename_chain", "seal", "remove",
           "accept_interim", "accept_partial", "accept_unverified_draft"];
-        const settings = access.settings && a.action === "settings" &&
-          Object.keys(a).every(k => ["action","instruction","name","sleeping","sleepSchedule","idleMinutes","takeoverSeconds","avatar"].includes(k));
+        const settingKeys = Object.keys(a).filter(k => k !== "action");
+        const settings = a.action === "settings" && settingKeys.length > 0 && settingKeys.every(k =>
+          k === "instruction" ? access.principles
+          : ["name", "sleeping", "sleepSchedule", "idleMinutes", "takeoverSeconds", "avatar"].includes(k) ? access.settings
+          : false);
         const control = method === "POST" && path[2] === "control" && (operations.includes(a.action) || settings);
-        const memory = method === "POST" && path.length === 2 && (["memory_search", "memory_propose", "remember", "memory_resolve", "memory_pin", "memory_forget", "forget"].includes(a.action) || (a.action === "add" && a.kind === "todo"));
+        const addTodo = method === "POST" && path.length === 2 && a.action === "add" && a.kind === "todo";
+        const capabilities = (access.skills || access.mcp) && ["capabilities", "skills", "mcp"].includes(path[2]);
+        const browser = access.browser && (path[2] === "chrome" || (path[2] === "tasks" && path[4] === "chrome"));
         check(avatarOnly || (method === "GET" && path[2] === "avatar") || taskRead ||
-          (access.writable && (chat || control || memory || path[2] === "schedules")), 403, "没有此共享权限");
+          (access.writable && (chat || control || addTodo || capabilities || browser)), 403, "没有此共享权限");
       }
       if (path[2] === "tags" && path.length === 3 && method === "POST") {
         check(access.writable && Array.isArray(a.ids) && a.ids.length > 0 && a.ids.length <= 500 &&
@@ -1090,7 +1132,7 @@ export default defineEventHandler(async (event) => {
         const creatorId = taskCreator(task, base.ownerId);
         const view = { ...task, creatorId, creatorName: names?.get(creatorId) || task.group?.requester.name || creatorId, tag: taskTag(task, share) };
         if (view.group && share?.sources.includes(view.group.groupId)) delete view.group;
-        return access.mine ? view : sharedTask(view, access.writable);
+        return access.mine ? view : sharedTask(view, access.writable, access.browser);
       };
       // Marking the chat read is reading: read-only accounts may do it.
       if (path[2] === "chat" && path[3] === "read" && path.length === 4 && method === "POST") {
@@ -1122,6 +1164,7 @@ export default defineEventHandler(async (event) => {
           origin: publicOrigin(event),
           oauth: engine.mcpOAuth,
           onMcpChanged: (employeeId) => engine.invalidateEmployeeMcp(employeeId),
+          ...(!access.mine ? { shareAccess: { canEditSkills: access.skills, canEditMcp: access.mcp } } : {}),
         });
       if (path[2] === "schedules") {
         setHeader(event, "Cache-Control", "no-store");
@@ -1253,14 +1296,19 @@ export default defineEventHandler(async (event) => {
       }
       // 任务关联浏览器：仅列出/操作属于该任务的浏览器标签页（或在本任务内新建标签页）。
       if (path[2] === "tasks" && path[4] === "chrome" && path.length <= 6) {
-        check(await employee.manageable(user), 403, "只有热心市民的管理者可以查看和控制浏览器登录环境");
+        const canBrowser = await employee.manageable(user) || access.browser;
+        check(canBrowser, 403, "只有热心市民的管理者或获授权成员可以查看和控制浏览器登录环境");
         const task = await employee.findTask(String(path[3] || ""));
         check(task, 404, "任务不存在");
-        const ownerCheck = async (p: Principal) => await employee.manageable(p.user);
+        const browserCheck = async (p: Principal) => {
+          if (await employee.manageable(p.user)) return true;
+          const prof = await employee.profile();
+          return botAccess(prof, await getShare(store, prof), p.user).browser;
+        };
         return await taskChromeRoute(who, employee, task!, path[5], method, a, {
           canOperate: true,
-          canViewLive: ownerCheck,
-          canControlLive: ownerCheck,
+          canViewLive: browserCheck,
+          canControlLive: browserCheck,
         });
       }
       // 专用加密凭据录入：仅热心市民归属用户可将凭据加密存入个人密码本并唤醒等待中的任务（明文绝不写入对话/回答记录）。
@@ -1439,7 +1487,8 @@ export default defineEventHandler(async (event) => {
         return { ok: true };
       }
       if (path[2] === "chrome") {
-        check(await employee.manageable(user), 403, "只有热心市民的管理者可以查看和控制浏览器登录环境");
+        const canBrowser = await employee.manageable(user) || access.browser;
+        check(canBrowser, 403, "只有热心市民的管理者或获授权成员可以查看和控制浏览器登录环境");
         const profileKey = engine.browserProfileKey(profile.ownerId);
         if (method === "POST" && a.operation === "close") {
           check(!employee.busy.size, 409, "Stop browser tasks first");
@@ -1451,7 +1500,17 @@ export default defineEventHandler(async (event) => {
         const browser = await engine.browsers.get(profileKey);
         check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
         if (path[3] === "tabs" && method === "GET") return await browserTabs(browser);
-        if (path[3] === "live" && method === "POST") return await (await employeeLive(employee.employeeId)).ticket(who, a.tabTag);
+        if (path[3] === "live" && method === "POST") {
+          const browserCheck = async (p: Principal) => {
+            if (await employee.manageable(p.user)) return true;
+            const prof = await employee.profile();
+            return botAccess(prof, await getShare(store, prof), p.user).browser;
+          };
+          return await (await employeeLive(employee.employeeId)).ticket(who, a.tabTag, {
+            canUse: browserCheck,
+            canControl: browserCheck,
+          });
+        }
         if (path[3] === "screenshot" && method === "POST") return await browserScreenshot(browser, "employee-view:" + user.id, a.tabTag);
         if (path[3] === "control" && method === "POST") return await browserControl(browser, "employee-view:" + user.id, a);
         if (path[3] === "tool" && method === "POST") return await browser.execute("employee-view:" + user.id, profile.cwd, a);
@@ -1461,7 +1520,7 @@ export default defineEventHandler(async (event) => {
       if (path[2] === "control" && method === "POST") {
         if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment"))
           check(a.action === "settings", 403, "仅保存 BOT 设置时允许提交这些字段");
-        if (a.action === "settings") check(access.settings, 403, "只有热心市民的管理者可以修改设置");
+        if (a.action === "settings") check(access.settings || access.principles, 403, "只有热心市民的管理者可以修改设置");
         if (a.action === "fire") check(false, 400, "职责配置已移除");
         if (["resume", "redispatch", "annotate"].includes(String(a.action || "")) && !isReportSave(a)) {
           await engine.tokenBudget.assertCanInvoke();
@@ -1508,10 +1567,16 @@ export default defineEventHandler(async (event) => {
         return {
           ...(access.mine ? visible : {
             id: base.id, name: base.name, avatar: base.avatar, ownerId: base.ownerId, chatSession: profile.chatSession,
-            ...(access.writable && { memories: state.memories }),
-            ...(access.settings && { instruction: base.instruction, idleMinutes: base.idleMinutes, takeoverSeconds: base.takeoverSeconds }),
+            ...((access.settings || access.principles) && { instruction: base.instruction }),
+            ...(access.settings && { idleMinutes: base.idleMinutes, takeoverSeconds: base.takeoverSeconds }),
           }),
-          mine: access.mine, readOnly: access.readOnly, canEditSettings: access.settings,
+          mine: access.mine,
+          readOnly: access.readOnly,
+          canEditSettings: access.settings,
+          canEditPrinciples: access.principles,
+          canEditSkills: access.skills,
+          canEditMcp: access.mcp,
+          canAccessBrowser: access.browser,
           hasHistory: !!share?.sources.length && !access.readOnly,
           taskTag: profile.chatSession ? await currentTag(store, profile.chatSession) : "",
           ...(access.readOnly && { alerts: await botAlerts(store, base.id, user.id) }),

@@ -23,6 +23,8 @@ export type EmployeeCapabilitiesOptions = {
   onMcpChanged?: (employeeId: string) => void;
   /** Group-scoped override (only passed by /api/groups/:groupId/employees/:employeeId/... routes). */
   groupAccess?: { canEdit: boolean; deniedMessage?: string };
+  /** Shared-BOT granular capability access (only passed by /api/employees/:employeeId/... for shared members). */
+  shareAccess?: { canEditSkills: boolean; canEditMcp: boolean };
 };
 
 const migratedStores = new WeakSet<Store>();
@@ -70,34 +72,41 @@ export async function employeeCapabilities(
   options: EmployeeCapabilitiesOptions = {},
 ) {
   await migrateEmployeeCapabilities(employee.store);
-  if (!options.groupAccess) check(await employee.accessible(user), 404, "Employee not found");
+  if (!options.groupAccess && !options.shareAccess) check(await employee.accessible(user), 404, "Employee not found");
   check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
-  const store = employee.store, id = employee.employeeId, canEdit = options.groupAccess ? options.groupAccess.canEdit : await canConfigureEmployee(employee, user);
+  const store = employee.store, id = employee.employeeId;
+  const ownerCanEdit = options.groupAccess || options.shareAccess ? false : await canConfigureEmployee(employee, user);
+  const canEditSkills = options.groupAccess ? options.groupAccess.canEdit : options.shareAccess ? options.shareAccess.canEditSkills : ownerCanEdit;
+  const canEditMcp = options.groupAccess ? options.groupAccess.canEdit : options.shareAccess ? options.shareAccess.canEditMcp : ownerCanEdit;
+  const canEdit = canEditSkills || canEditMcp;
   const config = await store.object<Obj>("employee-capabilities", id) || {};
   if (method === "GET" && path[0] === "capabilities" && path.length === 1) {
-    const masked = canEdit ? maskedConfig({ model: "", provider: {}, mcp: config.mcp || {} }).mcp : undefined;
-    const oauthRecords = canEdit ? await listMcpOAuthRecords(store, id) : undefined;
+    const masked = canEditMcp ? maskedConfig({ model: "", provider: {}, mcp: config.mcp || {} }).mcp : undefined;
+    const oauthRecords = canEditMcp ? await listMcpOAuthRecords(store, id) : undefined;
     const instruction = options.groupAccess && canEdit ? ((await employee.profile()).instruction || "") : undefined;
     return {
       canEdit,
+      canEditSkills,
+      canEditMcp,
       ...(instruction !== undefined ? { instruction } : {}),
-      skills: (await store.objects<Obj>(skillKind(id))).map((skill) => canEdit
+      skills: (await store.objects<Obj>(skillKind(id))).map((skill) => canEditSkills
         ? { id: skill.id, name: skill.name, description: skill.description, files: skill.assets?.map((asset: Obj) => asset.path) || ["SKILL.md"] }
         : { name: skill.name }),
       mcp: Object.keys(config.mcp || {}).map((name) => {
-        if (!canEdit) return { name };
+        if (!canEditMcp) return { name };
         const oauth = toPublicOAuthStatus(oauthRecords?.get(name), config.mcp?.[name]?.url);
         return { name, config: masked![name], ...(oauth ? { oauth } : {}) };
       }),
     };
   }
-  check(
-    canEdit,
-    403,
-    options.groupAccess
-      ? (options.groupAccess.deniedMessage || "只有群主、群管理员或这位热心市民的归属用户可以查看或修改 Skill / MCP 配置详情")
-      : "只有这位热心市民的创建者可以查看或修改 Skill / MCP 配置详情",
-  );
+  const deniedMessage = options.groupAccess
+    ? (options.groupAccess.deniedMessage || "只有群主、群管理员或这位热心市民的归属用户可以查看或修改 Skill / MCP 配置详情")
+    : options.shareAccess
+      ? "未获得此项共享配置权限"
+      : "只有这位热心市民的创建者可以查看或修改 Skill / MCP 配置详情";
+  check(canEdit, 403, deniedMessage);
+  if (path[0] === "mcp") check(canEditMcp, 403, options.shareAccess ? "未获得 MCP 配置权限" : deniedMessage);
+  if (path[0] === "skills") check(canEditSkills, 403, options.shareAccess ? "未获得 Skill 配置权限" : deniedMessage);
   if (path[0] === "mcp" && path.length === 1 && method === "POST") {
     const mcp = body.mcp;
     check(mcp && typeof mcp === "object" && !Array.isArray(mcp) && Object.keys(mcp).length <= 50, 400, "MCP配置必须为对象，最多50项");

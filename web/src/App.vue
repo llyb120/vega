@@ -697,13 +697,27 @@ const employeeStatus = computed(() =>
 const employeeTabs = computed(() => {
   const bot = employee.value;
   if (bot.readOnly) return [["tasks", "任务"]];
-  return [["chat", "对话"], ["tasks", "任务"], ["schedule", "日程表"],
-    ...(bot.canManage ? [["browser", "浏览器"]] : []), ["memories", "记忆"],
-    ...(bot.mine ? [["capabilities", "技能 / MCP"], ["experience", "经历"]] : []),
+  return [
+    ["chat", "对话"],
+    ["tasks", "任务"],
+    ...(bot.mine ? [["schedule", "日程表"]] : []),
+    ...(bot.canManage || bot.canAccessBrowser ? [["browser", "浏览器"]] : []),
+    ...(bot.mine ? [["memories", "记忆"]] : []),
+    ...(bot.mine || bot.canEditSkills || bot.canEditMcp ? [["capabilities", "技能 / MCP"]] : []),
+    ...(bot.mine ? [["experience", "经历"]] : []),
     ...(bot.canManage ? [["sharing", "共享"]] : []),
-    ...(bot.canEditSettings || bot.canManage ? [["settings", "设置"]] : [])];
+    ...(bot.canEditSettings || bot.canEditPrinciples || bot.canManage ? [["settings", "设置"]] : []),
+  ];
 });
-watch([employeeTab, () => employee.value.readOnly, () => employee.value.canEditSettings], () => {
+watch([
+  employeeTab,
+  () => employee.value.readOnly,
+  () => employee.value.canEditSettings,
+  () => employee.value.canEditPrinciples,
+  () => employee.value.canEditSkills,
+  () => employee.value.canEditMcp,
+  () => employee.value.canAccessBrowser,
+], () => {
   if (employee.value.id !== selectedEmployee.value) return;
   if (employee.value.readOnly) employeeTab.value = "tasks";
   else if (employee.value.mine === false && !employeeTabs.value.some(([tab]) => tab === employeeTab.value)) employeeTab.value = "chat";
@@ -2631,6 +2645,10 @@ async function openAssistBrowser(payload) {
     await chooseEmployee(targetEmployee);
     if (selectedEmployee.value !== targetEmployee) return;
   }
+  if (!employee.value.canManage && !employee.value.canAccessBrowser) {
+    toast("你没有权限查看这位热心市民的浏览器");
+    return;
+  }
   browserAssistTarget.value = {
     employeeId: targetEmployee,
     taskId: payload?.taskId || "",
@@ -2904,7 +2922,7 @@ function onUserAvatarChanged(nextAvatar) {
   }
 }
 function applySharedSettings(id, changes) {
-  if (id !== employee.value.id || !employee.value.canEditSettings) return;
+  if (id !== employee.value.id || !(employee.value.canEditSettings || employee.value.canEditPrinciples)) return;
   Object.assign(employee.value, changes);
   if (changes.name || typeof changes.avatar === "string") {
     patchEmployeeMetaInLists(id, { name: changes.name, avatar: changes.avatar });
@@ -3435,7 +3453,7 @@ const unread = useUnread(
                 :tasks="employee.tasks"
                 :task-by-id="employeeTaskById"
                 :selected-task="selectedChatTopic"
-                :remember="canExecute ? saveMemory : undefined"
+                :remember="employee.mine && canExecute ? saveMemory : undefined"
                 @task="openChatTaskTopic"
                 @exit-topic="onWorkPanelSelectTask('')"
                 @open-settings="(sub) => sub ? openAssistSettings(sub) : (employeeTab = 'settings')"
@@ -3444,9 +3462,9 @@ const unread = useUnread(
               />
             </div>
             <button v-if="workPanelVisible && !wide" type="button" class="panel-backdrop" aria-label="关闭当前工作" tabindex="-1" @click="workRailOpen = false"></button>
-            <WorkPanel v-if="workPanelVisible" :active="employeeWorkspaceActive && employeeTab === 'chat' && workPanelVisible" :continuous="continuousChat" :key="selectedEmployee" :employee-id="selectedEmployee" :focus="selectedChatTaskId" :artifact-focus="selectedChatArtifactFocus" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :can-manage-schedule="!employee.readOnly && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :can-submit-credential="!!employee.canManage && canExecute" :overlay="!wide" @select="onWorkPanelSelectTask" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @credential-submitted="onCredentialSubmitted" @close="wide ? (workPanelHidden = true, selectedChatArtifactFocus = null) : (workRailOpen = false, selectedChatArtifactFocus = null)" />
+            <WorkPanel v-if="workPanelVisible" :active="employeeWorkspaceActive && employeeTab === 'chat' && workPanelVisible" :continuous="continuousChat" :key="selectedEmployee" :employee-id="selectedEmployee" :focus="selectedChatTaskId" :artifact-focus="selectedChatArtifactFocus" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :can-manage-schedule="!!employee.mine && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="employee.mine ? saveMemory : undefined" :can-open-browser="!!(employee.canManage || employee.canAccessBrowser)" :can-submit-credential="!!employee.canManage && canExecute" :overlay="!wide" @select="onWorkPanelSelectTask" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @credential-submitted="onCredentialSubmitted" @close="wide ? (workPanelHidden = true, selectedChatArtifactFocus = null) : (workRailOpen = false, selectedChatArtifactFocus = null)" />
           </div>
-          <div v-if="employeeWorkspaceActive && employeeTab === 'browser' && selectedEmployee" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="employeeWorkspaceActive && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
+          <div v-if="employeeWorkspaceActive && employeeTab === 'browser' && selectedEmployee && (employee.canManage || employee.canAccessBrowser)" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="employeeWorkspaceActive && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
           <div v-if="employeeTab === 'sharing' && employee.canManage" class="employee-tab-pane">
             <div class="page-scroll">
               <BotSharing ref="sharingPanel" :key="selectedEmployee" :api="api" :employee="employee" />
@@ -3457,7 +3475,7 @@ const unread = useUnread(
               <BotExperience :key="selectedEmployee" :api="api" :employee-id="selectedEmployee" :name="employee.name" :avatar="employee.avatar" />
             </div>
           </div>
-          <div v-if="employeeTab === 'settings' && !employee.mine && employee.canEditSettings" class="page-scroll">
+          <div v-if="employeeTab === 'settings' && !employee.mine && (employee.canEditSettings || employee.canEditPrinciples)" class="page-scroll">
             <BotSharedSettings :key="selectedEmployee" :api="api" :employee="employee" @changed="applySharedSettings" />
           </div>
           <details v-if="employee.readOnly && employee.alerts?.length" class="bot-alerts">
@@ -3485,13 +3503,13 @@ const unread = useUnread(
               :filter="employeeTaskFilter"
               :focus="employeeTaskFocus"
               :readonly="!canExecute || !!employee.readOnly"
-              :can-manage-schedule="!employee.readOnly && canExecute"
+              :can-manage-schedule="!!employee.mine && canExecute"
               :act="employeeTaskAction"
               :clients="employee.executionClients || []"
               :handoff="employee.canManage && canExecute ? handoffTask : undefined"
-              :can-open-browser="!!employee.canManage"
+              :can-open-browser="!!(employee.canManage || employee.canAccessBrowser)"
               :can-submit-credential="!!employee.canManage && canExecute"
-              :save-memory="saveMemory"
+              :save-memory="employee.mine ? saveMemory : undefined"
               @filter="employeeTaskFilter = $event"
               @select="selectEmployeeTask"
               @inspect="openEmployee($event)"
@@ -3506,12 +3524,12 @@ const unread = useUnread(
               @load-more-history="loadMoreEmployeeHistory"
             />
           </div>
-          <div v-if="visitedEmployeeTabs.has('schedule') && selectedEmployee" v-show="employeeTab === 'schedule'" class="employee-tab-pane">
+          <div v-if="employee.mine && visitedEmployeeTabs.has('schedule') && selectedEmployee" v-show="employeeTab === 'schedule'" class="employee-tab-pane">
             <EmployeeSchedule
               :key="selectedEmployee"
               :api="api"
               :employee-id="selectedEmployee"
-              :can-manage="!employee.readOnly && canExecute"
+              :can-manage="!!employee.mine && canExecute"
               :sleeping="!!employee.sleeping"
               :revision="employeeScheduleVersion"
               :edit-task-id="employeeScheduleEditTaskId"
@@ -3523,8 +3541,8 @@ const unread = useUnread(
               @notice="toast"
             />
           </div>
-          <div v-if="visitedEmployeeTabs.has('memories') && selectedEmployee" v-show="employeeTab === 'memories'" class="page-scroll"><EmployeeMemories :key="selectedEmployee" :memories="employee.memories || []" :can-manage="!employee.readOnly && canExecute" :save="saveMemory" :forget="forgetMemory" :resolve="resolveMemory" :pin="pinMemory" :search="memorySearch" /></div>
-          <div v-if="visitedEmployeeTabs.has('capabilities') && selectedEmployee" v-show="employeeTab === 'capabilities'" class="employee-tab-pane"><EmployeeCapabilities :key="user.id + ':' + selectedEmployee" :api="api" :employee-id="selectedEmployee" @error="employeeError = $event" @notice="toast" /></div>
+          <div v-if="employee.mine && visitedEmployeeTabs.has('memories') && selectedEmployee" v-show="employeeTab === 'memories'" class="page-scroll"><EmployeeMemories :key="selectedEmployee" :memories="employee.memories || []" :can-manage="!!employee.mine && canExecute" :save="saveMemory" :forget="forgetMemory" :resolve="resolveMemory" :pin="pinMemory" :search="memorySearch" /></div>
+          <div v-if="(employee.mine || employee.canEditSkills || employee.canEditMcp) && visitedEmployeeTabs.has('capabilities') && selectedEmployee" v-show="employeeTab === 'capabilities'" class="employee-tab-pane"><EmployeeCapabilities :key="user.id + ':' + selectedEmployee + ':' + Boolean(employee.canEditSkills) + ':' + Boolean(employee.canEditMcp)" :api="api" :employee-id="selectedEmployee" @error="employeeError = $event" @notice="toast" /></div>
           <div v-if="visitedEmployeeTabs.has('settings') && employee.canManage && selectedEmployee" v-show="employeeTab === 'settings'" class="employee-tab-pane">
             <EmployeeSettings
               :key="selectedEmployee"

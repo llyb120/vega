@@ -6,6 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp, toNodeListener } from "h3";
+import { zipSync, strToU8 } from "fflate";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { HeadlessBrowser } from "../server/core/headless";
 import { Catalog } from "../server/core/catalog";
@@ -181,7 +182,21 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   await grant(bob.id, "use", true);
   engine.events.off("event", collectGrant);
   assert.deepEqual(changes.map(({ targetUser, data }) => [targetUser, data]), [
-    [user.id, { employeeId: bot.id, member: { id: bob.id, access: "use", settings: true } }],
+    [user.id, {
+      employeeId: bot.id,
+      member: {
+        id: bob.id,
+        username: "bob",
+        role: "operator",
+        disabled: false,
+        access: "use",
+        settings: true,
+        principles: true,
+        skills: false,
+        mcp: false,
+        browser: false,
+      },
+    }],
     [bob.id, { employeeId: bot.id }],
   ]);
   assert.equal(await eventAllowed(bob, changes[0]), false);
@@ -533,5 +548,137 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     const restored = await get(base + "/chat");
     assert.equal(restored.session.id, newDM);
     assert.equal(restored.taskTag, "新工作");
+  });
+
+  await t.test("active-only sharing roster, search-to-add, granular skill/mcp/principles/browser checkboxes, and blocked schedules/memories", async () => {
+    headers = owner;
+    const fresh = await post("/employees", { name: "青松", instruction: "初始原则", cwd: dir });
+    const freshWorker = await engine.employee.for(fresh.id);
+    await freshWorker.execute("", { action: "remember", text: "私有记忆不得暴露给共享成员" });
+    const freshTask = (await freshWorker.execute("", { action: "add", kind: "todo", text: "验证任务" })).value;
+    const route = "/employees/" + fresh.id;
+
+    // 1. Initially no active shared members: GET /sharing does NOT dump all users.
+    assert.deepEqual((await get(route + "/sharing")).users, []);
+
+    // 2. Search-to-add via ?q= returns matching unshared candidates (excluding owner).
+    const hitAlice = (await get(route + "/sharing?q=ali")).users;
+    assert.deepEqual(hitAlice.map((u: any) => u.id), [alice.id]);
+    assert.equal((await get(route + "/sharing?q=demo")).users.length, 0);
+
+    // 3. Add alice as "use" (default checkboxes all false) and observer as "read".
+    await post(route + "/sharing", { userId: alice.id, access: "use" });
+    await post(route + "/sharing", { userId: observer.id, access: "read" });
+    const activeRoster = (await get(route + "/sharing")).users;
+    assert.deepEqual(activeRoster.map((u: any) => [u.id, u.access]), [[alice.id, "use"], [observer.id, "read"]]);
+    // Already-active alice is excluded from add-search results.
+    assert.deepEqual((await get(route + "/sharing?q=ali")).users, []);
+
+    // 4. Neither "use" nor "read" exposes memories or schedules, nor ungranted capabilities/browser/settings.
+    headers = aliceHeaders;
+    const aliceInitial = await get(route);
+    assert.equal(aliceInitial.memories, undefined);
+    assert.equal(aliceInitial.instruction, undefined);
+    assert.equal(aliceInitial.canEditSettings, false);
+    assert.equal(aliceInitial.canEditPrinciples, false);
+    assert.equal(aliceInitial.canEditSkills, false);
+    assert.equal(aliceInitial.canEditMcp, false);
+    assert.equal(aliceInitial.canAccessBrowser, false);
+    assert.equal(aliceInitial.tasks.find((item: any) => item.id === freshTask.id)?.canViewBrowser, false);
+    await get(route + "/schedules/summary?month=2026-12", 403);
+    await post(route + "/schedules", { title: "禁止", text: "禁止", repeat: { kind: "interval", everyMinutes: 30 } }, 403);
+    for (const action of ["memory_search", "memory_propose", "remember", "forget"]) {
+      await post(route, { action, text: "越权记忆", claim: "越权记忆" }, 403);
+    }
+    await get(route + "/capabilities", 403);
+    await get(route + "/chrome", 403);
+    await post(route + "/control", { action: "settings", instruction: "未授权原则" }, 403);
+
+    await login("observer");
+    const observerInitial = await get(route);
+    assert.equal(observerInitial.memories, undefined);
+    await get(route + "/schedules/summary?month=2026-12", 403);
+    await post(route, { action: "memory_search" }, 403);
+
+    // 5. Grant ONLY principles + skills + browser to alice (leaving mcp=false, settings=false).
+    headers = owner;
+    await post(route + "/sharing", {
+      userId: alice.id,
+      access: "use",
+      settings: false,
+      principles: true,
+      skills: true,
+      mcp: false,
+      browser: true,
+    });
+    const savedAlice = (await get(route + "/sharing")).users.find((u: any) => u.id === alice.id);
+    assert.deepEqual(
+      [savedAlice.settings, savedAlice.principles, savedAlice.skills, savedAlice.mcp, savedAlice.browser],
+      [false, true, true, false, true],
+    );
+
+    headers = aliceHeaders;
+    const aliceGranted = await get(route);
+    assert.equal(aliceGranted.instruction, "初始原则");
+    assert.equal(aliceGranted.canEditSettings, false);
+    assert.equal(aliceGranted.canEditPrinciples, true);
+    assert.equal(aliceGranted.canEditSkills, true);
+    assert.equal(aliceGranted.canEditMcp, false);
+    assert.equal(aliceGranted.canAccessBrowser, true);
+    const sharedTaskView = aliceGranted.tasks.find((item: any) => item.id === freshTask.id);
+    assert.equal(sharedTaskView.canViewBrowser, true);
+    assert.equal(sharedTaskView.canOperateBrowser, true);
+
+    // Principles allowed, basic settings (name/sleeping) still blocked!
+    await post(route + "/control", { action: "settings", instruction: "协作更新的工作原则" });
+    assert.equal((await freshWorker.profile()).instruction, "协作更新的工作原则");
+    await post(route + "/control", { action: "settings", name: "越权改名" }, 403);
+    await post(route + "/control", { action: "settings", sleeping: true }, 403);
+
+    // Skills allowed, MCP still blocked!
+    const zipBytes = zipSync({ "SKILL.md": strToU8("---\nname: demo-skill\ndescription: shared skill\n---\nRun demo\n") });
+    await post(route + "/skills/upload", {
+      filename: "demo-skill.zip",
+      content: Buffer.from(zipBytes).toString("base64"),
+      replace: true,
+    });
+    const capsSkillsOnly = await get(route + "/capabilities");
+    assert.equal(capsSkillsOnly.canEditSkills, true);
+    assert.equal(capsSkillsOnly.canEditMcp, false);
+    assert.equal(capsSkillsOnly.skills.length, 1);
+    assert.equal(capsSkillsOnly.skills[0].name, "demo-skill");
+    await post(route + "/mcp", { mcp: { demo: { url: "https://example.com/mcp" } } }, 403);
+
+    // 6. Flip to mcp=true, skills=false, settings=true, principles=false, browser=false.
+    headers = owner;
+    await post(route + "/sharing", {
+      userId: alice.id,
+      access: "use",
+      settings: true,
+      principles: false,
+      skills: false,
+      mcp: true,
+      browser: false,
+    });
+
+    headers = aliceHeaders;
+    await post(route + "/mcp", { mcp: { demo: { url: "https://example.com/mcp" } } });
+    const capsMcpOnly = await get(route + "/capabilities");
+    assert.equal(capsMcpOnly.canEditSkills, false);
+    assert.equal(capsMcpOnly.canEditMcp, true);
+    assert.equal(capsMcpOnly.mcp[0].name, "demo");
+    assert.equal(capsMcpOnly.skills[0].description, undefined);
+    await get(route + "/skills/demo-skill", 403);
+    await post(route + "/skills/demo-skill/delete", {}, 403);
+    await post(route + "/control", { action: "settings", name: "青松协作版" });
+    assert.equal((await freshWorker.profile()).name, "青松协作版");
+    await post(route + "/control", { action: "settings", instruction: "越权改原则" }, 403);
+    await get(route + "/chrome", 403);
+
+    // 7. Remove alice -> disappears from active roster and re-appears in search candidates.
+    headers = owner;
+    await post(route + "/sharing", { userId: alice.id, access: "revoked" });
+    assert.deepEqual((await get(route + "/sharing")).users.map((u: any) => u.id), [observer.id]);
+    assert.deepEqual((await get(route + "/sharing?q=ali")).users.map((u: any) => u.id), [alice.id]);
   });
 });
