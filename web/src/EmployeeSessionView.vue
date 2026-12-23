@@ -73,7 +73,7 @@ function reviewTiming(a) {
   return [
     (a.precheck ? "预审第 " + a.section + " 批" : "第 " + a.section + " 段") + (a.retry ? "重试" : ""), a.model, reviewOutcomes[a.outcome],
     reviewFailure[a.failure], a.httpStatus && "HTTP " + a.httpStatus,
-    a.reducedThinking && "空结论恢复", a.verdict === "passed" && "本段通过", a.verdict === "gaps" && "本段缺证",
+    (a.emptyRecovery || a.reducedThinking) && "空结论恢复", a.verdict === "passed" && "本段通过", a.verdict === "gaps" && "本段缺证",
     precheckResults[a.precheckResult], a.verifiedReceipts && "核实回执 " + a.verifiedReceipts + " 条",
     a.outputBudget && "输出上限 " + a.outputBudget + " tokens", a.outputTokens && "实际输出 " + a.outputTokens + " tokens",
     a.reusedReceipts && "复用预审回执 " + a.reusedReceipts + " 条",

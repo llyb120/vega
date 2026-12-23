@@ -31,12 +31,18 @@ export function shellLocation(command:string,b:Binding) {
   const scope:ShellScope={workspace:scopeKey(b,b.cwd),cwd:scopeKey(b,dir),assigned:exact,windows:b.windows};
   return {scope,dir,probe:!!inBound && (!m || !!valid),inner:m && valid && m[5]==="&&"?command.slice(m[0].length):command};
 }
-const names=/^(?:(?:npm|pnpm|bun)(?: run)? (?:test|check|build|lint)(?::[A-Za-z0-9_-]{1,25})?|yarn (?:test|check|build|lint)|cargo (?:test|check|build)|go (?:test|build)|pytest|tsc|node --(?:test|check)|node --import tsx --test|(?:\.\/)?node_modules\/\.bin\/tsx --test|git diff --check)$/;
+const names=/^(?:(?:npm|pnpm|bun)(?: run)? (?:test|check|build|lint|typecheck)(?::[A-Za-z0-9_-]{1,25})?|yarn (?:test|check|build|lint|typecheck)|cargo (?:test|check|build)|go (?:test|build)|pytest|tsc|node --(?:test|check)|node --import tsx --test|(?:\.\/)?node_modules\/\.bin\/tsx --test|git diff --check)$/;
 // Fixed executable+entry point and literal file arguments only. Help/version,
 // code injection, shell expansions, redirections and branches are not tests.
 export const NOVA_DEFAULT_GIT_CHECK = "git show --check HEAD";
 const checked=(s:string)=>{
   if (s.trim() === NOVA_DEFAULT_GIT_CHECK) return NOVA_DEFAULT_GIT_CHECK;
+  if (/^(?:(?:npx )?tsc --noEmit|go vet \.\/\.\.\.|(?:npx )?(?:vitest run|jest)|mvn (?:compile|test|package)|gradle (?:test|build)|make (?:test|build|check))$/.test(s.trim())) return s.trim();
+  // Only the standalone transform's exit status attests to this input.
+  // A pipe, echo or wrapper can instead report the exit of a later process.
+  const esbuild = /^(?:(?:npx (?:--yes )?)?esbuild(?:@\d+\.\d+\.\d+)?|(?:\.\/)?node_modules\/\.bin\/esbuild) ([\w./-]+\.[cm]?[jt]sx?)(?: --(?:log-level=(?:warning|error)|format=(?:esm|cjs|iife)|outfile=\/dev\/null))*$/.exec(s.trim());
+  if (esbuild && !/^(?:-|\/)/.test(esbuild[1]) && !esbuild[1].split("/").includes(".."))
+    return "esbuild transform [selection " + id(esbuild[1]).slice(0,8) + "]";
   const m=/^((?:npm|pnpm|yarn|bun)(?: run)? [\w:-]+|cargo \w+|go \w+|pytest|tsc|node --(?:test|check)|node --import tsx --test|(?:\.\/)?node_modules\/\.bin\/tsx --test|git diff --check)((?: +[\w./@-]+)*)$/.exec(s.trim());
   if (!m || !names.test(m[1])) return;
   const args=m[2].trim().split(/ +/).filter(Boolean);
@@ -101,5 +107,46 @@ export async function observeGit(b:Binding,command:string,run:GitRunner):Promise
     if (pinned && pinned!==lines[1]) return;
     return {workspace:scopeKey(b,lines[0]),commit:lines[1],tree:lines[2],...(pinned ? {pinned:true as const} : {})};
   }catch{return;}
+}
+
+// Only a clean, tracked checkout can bridge opaque executions. The caller
+// resolves the directory on the bound endpoint first. Never parse worker logs
+// for a commit or assume that HEAD alone describes the working files.
+export async function cleanCheckoutKey(b: Binding, dir: string, paths: string[], run: GitRunner) {
+  const p = b.windows ? win32 : posix;
+  const root = cleanPath(b.cwd, b.windows);
+  const within = (base: string, child: string) => child === base || child.startsWith(base.replace(/\/$/, "") + "/");
+  const start = cleanPath(dir, b.windows);
+  if (!root || !start || !within(root, start) || !paths.length || paths.length > 10) return;
+  const options = ["--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects", "--literal-pathspecs",
+    "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
+  const read = async (args: string[]) => {
+    const result = await run(dir, [...options, ...args], { timeoutMs: 2000 });
+    if (result.ok && !result.stderr && result.stdout.length < 16384) return result.stdout.replace(/\r\n/g, "\n").trimEnd();
+  };
+  const repo = await read(["rev-parse", "--show-toplevel", "HEAD", "HEAD^{tree}"]);
+  const [top, commit, tree, ...rest] = repo?.split("\n") || [];
+  const base = top && cleanPath(top, b.windows);
+  if (!base || !within(root, base) || !within(base, start) || rest.length ||
+      !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit) || !/^[a-f0-9]+$/.test(tree) || tree.length !== commit.length) return;
+  const files: string[] = [];
+  for (const path of paths) {
+    if (p.isAbsolute(path) || path.split(/[/\\]/).some(part => !part || part.startsWith("."))) return;
+    const file = cleanPath(p.resolve(b.cwd, path), b.windows);
+    if (!file || !within(base, file)) return;
+    files.push(p.relative(base, file).replaceAll("\\","/"));
+  }
+  const [tracked, status] = await Promise.all([
+    read(["-c", "core.quotePath=false", "ls-files", "--full-name", "-v", "--stage", "--", ...files.map(f => p.join(base, f))]),
+    read(["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=all", "--ignore-submodules=none"]),
+  ]);
+  // H excludes assume-unchanged and skip-worktree entries. Reject missing,
+  // untracked, symlinked, conflicted and partially returned path sets.
+  const names = tracked?.split("\n").map(row => /^H 100(?:644|755) [a-f0-9]{40,64} 0\t(.+)$/.exec(row)?.[1]);
+  if (!names || names.length !== files.length || files.some(f => !names.includes(f))) return;
+  const lines = status?.split("\n");
+  if (!lines || lines[0] !== "# branch.oid " + commit || !lines[1]?.startsWith("# branch.head ") ||
+      lines.some(line => !/^# branch\.(?:oid|head|upstream|ab) /.test(line))) return;
+  return id([scopeKey(b,b.cwd), scopeKey(b,base), commit, tree, lines[1], tracked]);
 }
 

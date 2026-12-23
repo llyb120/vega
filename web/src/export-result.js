@@ -235,7 +235,7 @@ function colName(index) {
   return s;
 }
 
-export function buildXlsxBytes(markdown, fflateMod = cachedFflate) {
+export function buildXlsxBytes(markdown, fflateMod = cachedFflate, notice) {
   const encode = fflateMod?.strToU8 || toU8;
   const tables = parseMarkdownTables(markdown);
   const rows = tables.length
@@ -248,6 +248,8 @@ export function buildXlsxBytes(markdown, fflateMod = cachedFflate) {
         return index ? [[""], ...block] : block;
       })
     : String(markdown || "").split(/\r\n?|\n/).map((line) => [line]);
+  // Table-only extraction would otherwise lose the draft's review status.
+  if (tables.length && notice) rows.unshift([notice]);
   const width = Math.max(1, ...rows.map((row) => row.length));
   const normalized = rows.map((row) => {
     const next = [...row];
@@ -278,9 +280,9 @@ export function buildXlsxBytes(markdown, fflateMod = cachedFflate) {
   return packZip(files, fflateMod);
 }
 
-export async function downloadXlsx({ title, markdown, filename } = {}) {
+export async function downloadXlsx({ title, markdown, filename, notice } = {}) {
   const fflateMod = await loadFflate();
-  const bytes = buildXlsxBytes(markdown, fflateMod);
+  const bytes = buildXlsxBytes(markdown, fflateMod, notice);
   downloadBlob(new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), (filename || exportBasename(title)) + ".xlsx");
 }
 
@@ -344,12 +346,12 @@ export async function downloadDocx({ title, request, markdown, filename } = {}) 
 }
 
 /** HTML and PDF fetch archived images first, so this returns a promise for every format. */
-export async function exportResult(format, { title, request, markdown, archiveBase } = {}) {
+export async function exportResult(format, { title, request, markdown, archiveBase, notice } = {}) {
   const filename = exportBasename(title);
   if (format === "md") return downloadBlob(new Blob([String(markdown || "")], { type: "text/markdown;charset=utf-8" }), filename + ".md");
   if (format === "html") return downloadHtml({ title, request, markdown, filename, archiveBase });
   if (format === "pdf") return printPdf({ title, request, markdown, archiveBase });
   if (format === "docx") return downloadDocx({ title, request, markdown, filename });
-  if (format === "xlsx") return downloadXlsx({ title, markdown, filename });
+  if (format === "xlsx") return downloadXlsx({ title, markdown, filename, notice });
   throw Error("不支持的导出格式");
 }

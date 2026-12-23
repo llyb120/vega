@@ -2190,10 +2190,10 @@ test("audit outages pause once, preserve the exact draft and release only approv
     assert.equal(task.status, "waiting", JSON.stringify(rows.slice(-3).map(r => r.text?.slice(0, 240))));
     assert.equal(main, 4);
     assert.equal(requests.length, 2);
-    assert.deepEqual(judges, ["p/light", "p/code"]);
+    assert.deepEqual(judges, ["p/light", "p/light"]);
     const auditRow = rows.find(r => r.name === "task_complete")!;
     assert.deepEqual(auditRow.diagnostics?.deliveryReview?.map(a => [a.model, a.retry, a.outcome]), [
-      ["p/light", false, "upstream_timeout"], ["p/code", true, "upstream_timeout"],
+      ["p/light", false, "upstream_timeout"], ["p/light", true, "upstream_timeout"],
     ]);
     assert(!auditRow.text?.includes("p/light"));
     assert.equal(redactMessageForViewer(auditRow, false).diagnostics, undefined);
@@ -2449,10 +2449,10 @@ test("an empty thinking-only response gets one recovery with no change to the pr
     };
     const done = await segment(await add("读取配置并解释测试命令"));
     assert.equal(done.status, "done");
-    assert.deepEqual(efforts, ["high", "none"]);
+    assert.deepEqual(efforts, ["high", "high"]);
     const attempts = (await store.messages(done.workSession!)).find(r => r.name === "task_complete")?.diagnostics?.deliveryReview;
     assert.equal(attempts?.[0].failure, "silent_thinking");
-    assert.equal(attempts?.[1].reducedThinking, true);
+    assert.equal(attempts?.[1].emptyRecovery, true);
     assert.equal(attempts?.[1].verdict, "passed");
     assert.equal((await store.get<any>("config", {})).provider.p.models.code.options.reasoningEffort, "high");
     assert.equal(main, 2);
@@ -2495,7 +2495,7 @@ test("only an explicit authorized close of a review hold stops it and keeps its 
   } finally { await engine.close(); await store.close(); }
 });
 
-test("optional precheck uses one low-effort attempt, final keeps the original model and its backup", { timeout: 15000 }, async () => {
+test("precheck and final use the same configured effort and never rotate to another judge", { timeout: 15000 }, async () => {
   const ready = await fixture();
   const { store, engine, add, segment } = ready;
   await enableScheduler(ready);
@@ -2525,11 +2525,10 @@ test("optional precheck uses one low-effort attempt, final keeps the original mo
       throw Error("unexpected extra turn");
     };
     const task = await segment(await add("盘点两份配置文件中的十二项设置"));
-    assert.equal(task.status, "done");
+    assert.equal(task.status, "waiting");
     assert.deepEqual(attempts, [
-      ["delivery-precheck", "p/code", "low", 8192],
+      ["delivery-precheck", "p/code", "high", 8192],
       ["delivery-review", "p/code", "high", 8192],
-      ["delivery-review", "p/failed", undefined, 8192],
     ]);
     assert.equal((await store.get<any>("config", {})).provider.p.models.code.options.reasoningEffort, "high");
   } finally { await engine.close(); await store.close(); }

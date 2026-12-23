@@ -13,7 +13,7 @@ const schedulerRoles = {
   scheduler_main: ["新版 · 主执行模型", "在一个长程会话内完成编码、测试和交付。留空沿用沟通与任务起步模型。", "管理员未单独配置（沿用沟通与任务起步模型）· 可切换为「使用我的模型」"],
   planner: ["新版 · 规划器", "按需分析复杂需求并给出验收标准。留空不启用规划器。", "管理员未配置（不启用规划器）· 可切换为「使用我的模型」"],
   verifier: ["新版 · 验证器", "按需复核实现和测试。同一模型的规划与验证共用会话。留空不启用验证器。", "管理员未配置（不启用验证器）· 可切换为「使用我的模型」"],
-  audit: ["新版 · 交付审计", "独立核对成果、工作回执与覆盖范围。留空沿用沟通与任务起步模型，仍执行审计。", "管理员未单独配置（沿用沟通与任务起步模型，仍执行审计）· 可切换为「使用我的模型」"],
+  audit: ["新版 · 交付审计", "独立核对成果、工作回执与覆盖范围。只使用首个模型并保留其推理设置，重试时沿用。留空沿用沟通与任务起步模型。", "管理员未单独配置（沿用沟通与任务起步模型，仍执行审计）· 可切换为「使用我的模型」"],
 };
 const scenes = computed(() => [
   ["lightweight", "沟通与任务起步"],
@@ -92,7 +92,7 @@ watch(
               ? "override"
               : "inherit";
         const list = raw && !Array.isArray(raw) ? (raw.models || []) : Array.isArray(raw) ? raw : [];
-        nextChoices[key] = list.map(asRow);
+        nextChoices[key] = (key === "audit" ? list.slice(0, 1) : list).map(asRow);
       }
       sceneModes.value = nextModes;
       choices.value = nextChoices;
@@ -103,7 +103,7 @@ watch(
       scenes.value.map(([key]) => {
         const raw = props.config?.scenes?.[key];
         const list = Array.isArray(raw) ? raw : [];
-        return [key, list.map(asRow)];
+        return [key, (key === "audit" ? list.slice(0, 1) : list).map(asRow)];
       }),
     );
   },
@@ -310,13 +310,13 @@ async function save() {
                   </select>
                 </div>
                 <span class="row-actions">
-                  <button type="button" class="icon sm" :disabled="n === 0" :aria-label="'上移' + label + '模型'" @click="move(key, n, -1)"><Icon name="down" :size="14" class="flip" /></button>
-                  <button type="button" class="icon sm" :disabled="n === choices[key].length - 1" :aria-label="'下移' + label + '模型'" @click="move(key, n, 1)"><Icon name="down" :size="14" /></button>
+                  <button v-if="key !== 'audit'" type="button" class="icon sm" :disabled="n === 0" :aria-label="'上移' + label + '模型'" @click="move(key, n, -1)"><Icon name="down" :size="14" class="flip" /></button>
+                  <button v-if="key !== 'audit'" type="button" class="icon sm" :disabled="n === choices[key].length - 1" :aria-label="'下移' + label + '模型'" @click="move(key, n, 1)"><Icon name="down" :size="14" /></button>
                   <button type="button" class="icon sm" :aria-label="'移除' + label + '模型'" @click="choices[key].splice(n, 1)"><Icon name="close" :size="14" /></button>
                 </span>
               </li>
             </ol>
-            <button type="button" class="sm ghost add-model" @click="choices[key].push({ model: '' })"><Icon name="plus" :size="14" />{{ choices[key].length ? "备用模型" : "选择模型" }}</button>
+            <button v-if="key !== 'audit' || !choices[key].length" type="button" class="sm ghost add-model" @click="choices[key].push({ model: '' })"><Icon name="plus" :size="14" />{{ choices[key].length ? "备用模型" : "选择模型" }}</button>
           </template>
         </template>
       </article>

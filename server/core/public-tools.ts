@@ -424,6 +424,32 @@ export function employeeTools(ctx: ToolContext): Tool[] {
   return out;
 }
 
+// Validate the public payload before asking a planner or a verifier. The actual
+// execution still checks the live tool definition and task permissions.
+export function completionInputError(args: Obj): string | undefined {
+  const ctx: ToolContext = { kind: "task", asyncCoordinator: true };
+  const { _after, _workKind, ...input } = args;
+  const schema = employeeTools(ctx).find(t => t.name === "task_complete")!.parameters;
+  const issues: string[] = [];
+  try {
+    toInternal("task_complete", checkArgs(schema, input), ctx);
+  } catch (err) {
+    if (!(err instanceof ArgumentError)) throw err;
+    issues.push(err.message);
+  }
+  // Report all missing rows in one turn, even when an earlier field was invalid.
+  if (Array.isArray(input.outlineReview)) {
+    const missing: number[] = [], ambiguous: number[] = [];
+    for (const [index, item] of input.outlineReview.slice(0, 100).entries()) {
+      if (typeof item?.evidence !== "string" || !item.evidence.trim()) missing.push(index);
+      if ((typeof item?.requirement === "string" && !!item.requirement.trim()) === !!item?.changedStep) ambiguous.push(index);
+    }
+    if (missing.length) issues.push("outlineReview 缺少 evidence 的下标为 " + missing.join("、"));
+    if (ambiguous.length) issues.push("outlineReview 须在 requirement 和 changedStep 中二选一，下标为 " + ambiguous.join("、"));
+  }
+  return issues.length ? issues.join("。") : undefined;
+}
+
 export function vaultTools(ctx: ToolContext): Tool[] {
   // Each employee reads its owner's book, limited to the entries that apply to it; a plain session has no employee and no book.
   if (ctx.kind === "normal") return [];

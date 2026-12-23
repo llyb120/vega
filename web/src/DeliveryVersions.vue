@@ -4,6 +4,9 @@ import { diffDeliveryText } from "./delivery-diff.js";
 import { shortTime } from "./task-status.js";
 import { formatBytes } from "./workspace-files.js";
 import Icon from "./Icon.vue";
+import DraftReportActions from "./DraftReportActions.vue";
+import { deliveryVersionPath } from "./export-meta.js";
+import { filesArchiveBase } from "./markdown.js";
 import MessageText from "./MessageText.vue";
 
 const VIEW_PREF_KEY = "vega:delivery-version-view";
@@ -35,7 +38,7 @@ function writeViewPrefs(map) {
 }
 
 const props = defineProps({
-  taskId: String, employeeId: String, groupId: String, api: Function, versions: Array, targetVersion: String, targetTick: Number,
+  taskId: String, title: String, csrf: String, employeeId: String, groupId: String, api: Function, versions: Array, targetVersion: String, targetTick: Number,
 });
 const statusLabels = {
   draft: "待交付", preview: "已核实的编码阶段摘录", gaps: "复核未通过 · 待补证", unavailable: "复核未完成", partial: "阶段稿待确认",
@@ -84,11 +87,7 @@ onBeforeUnmount(close);
 function expanded(id, mode) {
   return selection.value?.id === id && selection.value.mode === mode;
 }
-function versionPath(id) {
-  const employee = encodeURIComponent(props.employeeId);
-  const scope = props.groupId ? `/groups/${encodeURIComponent(props.groupId)}/tasks/${employee}` : `/employees/${employee}/tasks`;
-  return `${scope}/${encodeURIComponent(props.taskId)}/delivery-versions/${encodeURIComponent(id)}`;
-}
+const versionPath = id => deliveryVersionPath(props, id);
 async function read(id, signal) {
   const detail = await props.api(versionPath(id), "GET", undefined, { signal });
   if (signal.aborted) return;
@@ -148,6 +147,9 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
           <button type="button" class="sm ghost" :disabled="!row.previous" :aria-expanded="expanded(row.version.id, 'diff')" :aria-controls="expanded(row.version.id, 'diff') ? panelId : undefined" @click="toggle(row, 'diff')">
             {{ !row.previous ? (row.version.number === 1 ? '首版无上一版' : '上一版不可用') : expanded(row.version.id, 'diff') ? '收起对比' : '与上一版对比' }}
           </button>
+          <DraftReportActions v-if="api && (rows.length === 1 || (expanded(row.version.id, 'body') && result?.text))"
+            :version="row.version" :draft="expanded(row.version.id, 'body') && result?.text ? result : undefined"
+            :employee-id="employeeId" :task-id="taskId" :group-id="groupId" :title="title" :csrf="csrf" :api="api" />
           <div v-if="expanded(row.version.id, 'body') && result?.text" class="segmented body-view-toggle" role="group" aria-label="正文视图">
             <button type="button" :aria-pressed="bodyMode(row.version.id) === 'preview'" @click="setBodyMode(row.version.id, 'preview')">预览</button>
             <button type="button" :aria-pressed="bodyMode(row.version.id) === 'raw'" @click="setBodyMode(row.version.id, 'raw')">原文</button>
@@ -158,7 +160,7 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
           <p v-else-if="!result" class="notice" role="status">正在读取版本…</p>
           <template v-else-if="selection.mode === 'body'">
             <div v-if="result.text && bodyMode(row.version.id) === 'preview'" class="draft-body draft-preview">
-              <MessageText :text="result.text" report />
+              <MessageText :text="result.text" report :archive-base="filesArchiveBase(employeeId, taskId)" />
             </div>
             <pre v-else-if="result.text" class="draft-body draft-raw">{{ result.text }}</pre>
             <p v-else class="notice">本版正文为空。</p>

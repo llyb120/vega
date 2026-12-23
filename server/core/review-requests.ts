@@ -1,16 +1,11 @@
 import { isTokenBudgetTrippedError } from "./token-budget";
 
 const IDLE_MS = 30_000;
-const TOTAL_MS = 600_000;
-const BACKUP_MS = 180_000;
-const PRECHECK_MS = 120_000;
 
 // Propagate the cause of the request that actually stopped a parallel review.
 export class ReviewTimeout extends DOMException {
-  constructor(readonly kind: "first_output" | "idle" | "total" | "handoff", limit = TOTAL_MS) {
-    super(kind === "total" ? "总时长已达 " + limit / 1000 + " 秒" :
-      kind === "handoff" ? "已为备用模型预留复核时间" :
-      kind === "idle" ? "模型连续 " + IDLE_MS / 1000 + " 秒没有新输出" :
+  constructor(readonly kind: "first_output" | "idle") {
+    super(kind === "idle" ? "模型连续 " + IDLE_MS / 1000 + " 秒没有新输出" :
         IDLE_MS / 1000 + " 秒内没有收到模型输出", "TimeoutError");
   }
 }
@@ -59,7 +54,7 @@ export class ReviewDecisionError extends Error {
 export type ReviewAttempt = {
   section: number; retry: boolean; model?: string; inputChars: number;
   precheck?: boolean; reusedReceipts?: number;
-  referenceRepair?: true; reducedThinking?: boolean; verdict?: "passed" | "gaps";
+  referenceRepair?: true; reducedThinking?: boolean; emptyRecovery?: true; verdict?: "passed" | "gaps";
   precheckResult?: "checked" | "gaps" | "superseded" | "unsupported"; verifiedReceipts?: number;
   outputBudget?: number; outputTokens?: number; failure?: keyof typeof REVIEW_FAILURES; httpStatus?: number;
   elapsedMs: number; firstOutputMs?: number; firstTextMs?: number; thinkingMs?: number;
@@ -67,55 +62,39 @@ export type ReviewAttempt = {
 };
 type Progress = {
   referenceRepair?: true;
-  reducedThinking?: boolean;
-  select: (model: string, hasBackup?: boolean) => void;
+  select: (model: string) => void;
   failure: (error: unknown) => void;
   emit: (type: string, data?: unknown) => void;
 };
 export type ReviewRequest = (input: string, signal: AbortSignal, retry: boolean, progress: Progress, precheck?: boolean, previewOnly?: true) => Promise<string>;
 
-// All sections share one deadline and one same-model timeout retry. Only
-// model output renews the idle window. Configured backups share the reserve.
+// Each stream has its own read timeout. A busy stream cannot keep a stalled
+// sibling alive, and there is no wall-clock deadline for active output.
 export class ReviewRequests {
   private stop = new AbortController();
   private signal: AbortSignal;
-  private deadline: NodeJS.Timeout;
   private retried = false;
-  private readonly handoffAt = Date.now() + TOTAL_MS - BACKUP_MS;
-  private switched = false;
-  private primarySections = new Set<number>();
 
   constructor(parent: AbortSignal, private ask: ReviewRequest, private attempts: ReviewAttempt[], private precheck = false) {
     this.signal = AbortSignal.any([parent, this.stop.signal]);
-    const limit = precheck ? PRECHECK_MS : TOTAL_MS;
-    this.deadline = setTimeout(() => this.stop.abort(new ReviewTimeout("total", limit)), limit);
   }
 
   close() {
-    clearTimeout(this.deadline);
     this.stop.abort();
   }
 
   async request(input: string, section: number): Promise<string> {
-    if (this.switched) return this.run(input, section, true);
     try {
       return await this.run(input, section, false);
     } catch (error) {
       this.signal.throwIfAborted();
       if (this.precheck || isTokenBudgetTrippedError(error)) throw error;
-      // The provider loop already tries configured alternates. A single
-      // reasoning-only response gets one bounded recovery for this section.
+      // Allow one same-model recovery for an empty reasoning-only reply.
       const attempts = this.attempts.filter(a => !a.precheck && a.section === section);
       if (attempts.length === 1 && attempts[0].failure === "silent_thinking" && attempts[0].firstTextMs === undefined &&
-          !this.primarySections.has(section) && (error as { emptyKind?: string })?.emptyKind === "silent_thinking")
+          (error as { emptyKind?: string })?.emptyKind === "silent_thinking")
         return this.run(input, section, true, true);
       if (!(error instanceof Error && error.name === "TimeoutError")) throw error;
-      // Each primary already in flight may finish or hand its own section to
-      // the backup once. Otherwise two simultaneous stalls lose the whole job.
-      if (this.primarySections.has(section)) {
-        this.switched = true;
-        return this.run(input, section, true);
-      }
       if (this.retried) throw error;
       this.retried = true;
       return await this.run(input, section, true);
@@ -138,8 +117,7 @@ export class ReviewRequests {
     }
   }
 
-  // No provider fan-out, handoff or same-model retry. The parent deadline
-  // still wins when less than one short formatting window remains.
+  // Format repair gets a single attempt with the same read timeout.
   async repairReferences(input: string, section: number) {
     try {
       return await this.run(input, section, false, false, true);
@@ -150,17 +128,17 @@ export class ReviewRequests {
     }
   }
 
-  private async run(input: string, section: number, retry: boolean, reducedThinking = false, referenceRepair = false) {
+  private async run(input: string, section: number, retry: boolean, emptyRecovery = false, referenceRepair = false) {
     this.signal.throwIfAborted();
     const idle = new AbortController();
-    const signal = AbortSignal.any([this.signal, idle.signal, ...(referenceRepair ? [AbortSignal.timeout(8000)] : [])]);
+    const signal = AbortSignal.any([this.signal, idle.signal]);
     const record = (): ReviewAttempt => {
       const row: ReviewAttempt = { section, retry, ...(this.precheck && { precheck: true }),
-        ...(referenceRepair && { referenceRepair: true }), ...(reducedThinking && { reducedThinking }), inputChars: input.length, elapsedMs: 0, outcome: "failed" };
+        ...(referenceRepair && { referenceRepair: true }), ...(emptyRecovery && { emptyRecovery: true }), inputChars: input.length, elapsedMs: 0, outcome: "failed" };
       this.attempts.push(row);
       return row;
     };
-    let attempt = record(), start = Date.now();
+    const attempt = record(), start = Date.now();
     let last = start, thinking: number | undefined, settled = false;
     const checkIdle = () => {
       const left = IDLE_MS - (Date.now() - last);
@@ -168,29 +146,10 @@ export class ReviewRequests {
       else idle.abort(new ReviewTimeout(attempt.firstOutputMs === undefined ? "first_output" : "idle"));
     };
     let timer = setTimeout(checkIdle, IDLE_MS);
-    let handoff: NodeJS.Timeout | undefined;
     const progress: Progress = {
-      reducedThinking, ...(referenceRepair && { referenceRepair: true }),
-      select: (model, hasBackup) => {
-        if (settled || signal.aborted) return;
-        // An immediate provider error may switch models inside the same time window.
-        if (attempt.model) {
-          const now = Date.now();
-          attempt.elapsedMs = now - start;
-          attempt = record();
-          start = now;
-          thinking = undefined;
-        }
-        attempt.model = model;
-        clearTimeout(handoff);
-        this.primarySections.delete(section);
-        if (!referenceRepair && !this.precheck && !retry && hasBackup) {
-          this.primarySections.add(section);
-          const remaining = this.handoffAt - Date.now();
-          const rotate = () => idle.abort(new ReviewTimeout("handoff"));
-          if (remaining <= 0) rotate();
-          else handoff = setTimeout(rotate, remaining);
-        }
+      ...(referenceRepair && { referenceRepair: true }),
+      select: model => {
+        if (!settled && !signal.aborted) attempt.model = model;
       },
       failure: error => {
         if (!settled && !signal.aborted && !(error instanceof Error && error.name === "TimeoutError"))
@@ -235,7 +194,6 @@ export class ReviewRequests {
     } finally {
       settled = true;
       clearTimeout(timer);
-      clearTimeout(handoff);
       signal.removeEventListener("abort", abort);
       attempt.elapsedMs = Date.now() - start;
     }

@@ -25,11 +25,32 @@ export type ReviewedPartial = {
 
 export type UnverifiedDraftOffer = {
   version: string; fence: string; ownerId: string; employeeId: string; taskId: string;
-  reason: string; refs: number[];
+  reason: string; refs: number[]; missing?: string[];
   summary: string; completion: string; deliverable: string; caveats: string[];
   files: FileRef[]; fileDigests: string[];
   cleanupDirs: string[];
 };
+
+// A host rejection never ran the command. The offer fence includes both the
+// exact blocked-action map and the receipts, and is checked again on acceptance.
+export function onlyPreventedActions(task: Task, rows: readonly Readonly<Message>[]) {
+  const entries = Object.entries(task.blockedActions || {});
+  if (!entries.length) return true;
+  const prevented = new Set<string>();
+  for (const m of rows) {
+    if (m.role !== "tool" || m.name !== "bash" || !m.error || !m.commandReceipt ||
+        m.commandReceipt.exit != null || m.commandReceipt.job != null || m.commandReceipt.running ||
+        !m.text || (m.seq || 0) <= (task.cycleBoundarySeq || 0)) continue;
+    try {
+      const blocked = JSON.parse(m.text);
+      const saved = task.blockedActions?.[blocked.actionId];
+      if (blocked.code === "git_approval_required" && saved && saved.actionId === blocked.actionId &&
+          saved.kind === blocked.kind && saved.fingerprints?.length &&
+          JSON.stringify(saved.fingerprints) === JSON.stringify(blocked.fingerprints)) prevented.add(saved.actionId);
+    } catch { /* Ordinary tool errors cannot establish a host rejection. */ }
+  }
+  return entries.every(([id]) => prevented.has(id));
+}
 
 const misc = new Set(["compress", "decompress", "recall", "search_context", "acp_status", "context_budget", "phase_context"]);
 const receipt = (m: Readonly<Message>) => !!m.commandReceipt || (m.role === "tool" && !!m.name &&

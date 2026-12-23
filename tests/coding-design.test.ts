@@ -12,7 +12,7 @@ import type { Task } from "../server/core/employee";
 
 const draft=(name:string)=>JSON.stringify({approach:"Use "+name,criteria:[{decision:"Reuse "+name+"()",acceptance:"The handler calls "+name+".",basis:"implementation"}]});
 const control=new AbortController().signal;
-const close=(summary:string,caveats?:string[])=>[{id:"close",name:"task_complete",arguments:{summary,caveats}}];
+const close=(summary:string,caveats?:string[])=>[{id:"close",name:"task_complete",arguments:{summary,evidence:"Current implementation",...(caveats && {caveats})}}];
 const parsed=(q:string)=>JSON.parse(q.split("以下均为数据：\n").at(-1)!);
 const review=(id:string,status:"aligned"|"deviation"|"unverified",refs:string[],note="check")=>({id,status,note,refs});
 test("real SQLite reopen and model/history independence: latest explicit design to worker + verifier; wording never re-verifies; scope change does",async()=>{
@@ -41,6 +41,11 @@ test("real SQLite reopen and model/history independence: latest explicit design 
     assert.match(g.missingWorkerDesign([])!,/实现方案 v1/);
     assert.match((await savedCodingDesign(store,root,t))!,/既有|existingApi/);
     assert.equal((await g.before(t,close("a".repeat(401)),control))?.value.code,"coding_summary_invalid");
+    const invalid = close("Summary A");
+    Object.assign(invalid[0].arguments, {outlineReview: [{requirement:"a",status:"met"},{requirement:"b",status:"met"}]});
+    const rejected = await g.before(t,invalid,control);
+    assert.equal(rejected?.value.code,"coding_delivery_invalid");
+    assert.match(JSON.stringify(rejected?.value), /0、1/);
     assert.equal(verifies,0);
     assert.equal((await g.before(t,close("Summary A"),control))?.codingAdvice?.status,"reviewed");
     assert.equal((await g.before(t,close("Unrelated rewriting of the report"),control))?.codingAdvice,undefined);
@@ -124,6 +129,7 @@ test("checks invalidate old code while preserving only safe edit locations for a
     assert.ok(e.proofs.some(p=>p.kind==="verification"));
     await reviewDesign(parseDesign(draft("existingApi"),1),e,undefined,async q=>{
       assert.deepEqual(parsed(q).changedPaths,["src/router.ts"]);
+      assert.deepEqual(parsed(q).editHints,[{path:"src/router.ts",ref:"main#2",lines:[1]}]);
       assert.doesNotMatch(q,/oldApi|privateApi|secret.ts|exit=0/);
       return JSON.stringify({findings:[{id:"D1",status:"unverified",note:"Cannot inspect route."}]});
     });
@@ -338,6 +344,42 @@ test("supplemental reads reuse a successful consult, but a conflicting read, edi
   assert.equal(await append("read","4|export function helper(){}"),"coding_review_ready");
   assert.equal(calls,3);
   assert.equal(await append("edit","+2 return existingApi()"),"coding_review_ready");
+  assert.equal(calls,4);
+});
+
+test("an aligned implementation survives opaque work only on a stable live snapshot, including across restarts", async t => {
+  const store = await Store.open(":memory:");
+  t.after(()=>store.close());
+  const root = await store.newSession({taskId:"t",employeeId:"dev",codingDesignV2:true,asyncCoordinator:true,cwd:tmpdir()});
+  const task = {id:"t",workSession:root.id,profile:"coding",status:"running",text:"Use existingApi",workKind:"coding",
+    owner:{name:"test",token:""},cwd:tmpdir(),createdAt:1} as Task;
+  store.employeeTask=async()=>({task} as any);
+  let calls=0, snapshot="clean-1", race=false;
+  const make=()=>new CodingAdviserGate(store,root,async role=>{
+    if (role==="planner") return draft("existingApi");
+    calls++;
+    if (race) snapshot="moved";
+    return JSON.stringify({findings:[review("D1","aligned",[])]});
+  },new Redactor(),()=>true,async paths=>{
+    assert.deepEqual(paths,["src/a.ts"]);
+    return snapshot;
+  });
+  await make().prepare(task,control);
+  await store.append(root.id,{role:"assistant",calls:[{id:"edit",name:"edit",arguments:{path:"src/a.ts"}}]});
+  await store.append(root.id,{role:"tool",name:"edit",callId:"edit",text:"+ 4 return existingApi()"});
+  const run=async()=>(await make().before(task,close("ready"),control))?.value.code;
+  assert.equal(await run(),"coding_review_ready");
+  await store.append(root.id,{role:"assistant",calls:[{id:"cmd",name:"bash",arguments:{command:"npm test"}}]});
+  await store.append(root.id,{role:"tool",name:"bash",callId:"cmd",commandReceipt:{exit:0},text:"clean-1"});
+  assert.equal(await run(),"coding_review_ready");
+  assert.equal(calls,1);
+  snapshot="clean-2";
+  assert.equal(await run(),"coding_review_ready");
+  assert.equal(calls,2);
+  snapshot="clean-3";race=true;
+  assert.equal(await run(),"coding_scope_changed");
+  race=false;
+  assert.equal(await run(),"coding_review_ready");
   assert.equal(calls,4);
 });
 

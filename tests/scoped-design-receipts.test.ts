@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { designEvidence, parseDesign, reviewDesign } from "../server/core/coding-design";
 import { Store, type Message } from "../server/core/store";
-import { shellLocation, observeGit } from "../server/core/coding-receipt-scope";
+import { shellLocation, observeGit, cleanCheckoutKey, checkLabel } from "../server/core/coding-receipt-scope";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Redactor } from "../server/core/util";
 const cmd=(seq:number,command:string,receipt:Message["commandReceipt"]):Message[]=>[
   {seq,role:"assistant",calls:[{id:"c"+seq,name:"bash",arguments:{command}}]},
@@ -33,6 +37,48 @@ test("process receipt survives as scoped context, normalized real check and late
     });
     assert.deepEqual(reviewed.review.findings.map(f=>f.status),["deviation"]);
   } finally {await store.close();}
+});
+
+test("a clean nested checkout is reusable, changed or untracked files and endpoint mismatches are not", async t => {
+  const cwd = await mkdtemp(join(tmpdir(),"vega-verify-"));
+  t.after(()=>rm(cwd,{recursive:true,force:true}));
+  const repo = join(cwd,"work tree"), dir = join(repo,"src");
+  await mkdir(dir,{recursive:true});
+  const git = (...args:string[]) => execFileSync("git",["-C",repo,...args],{encoding:"utf8"});
+  const commit = () => git("-c","user.name=Fixture","-c","user.email=test@example.invalid","commit","--quiet","-am","change");
+  git("init","--quiet");
+  await writeFile(join(dir,"a.ts"),"export const x = 1");
+  git("add","src/a.ts"); commit();
+  const key = (paths = ["work tree/src/a.ts"], side = "cloud") => cleanCheckoutKey({cwd,side,windows:false},dir,paths,
+    async (directory,args) => {
+      assert.equal(directory,dir);
+      return {ok:true,exitCode:0,stdout:git("-C",directory,...args),stderr:""};
+    });
+  const clean = await key();
+  assert(clean);
+  assert.equal(await key(),clean);
+  assert.notEqual(await key(undefined,"client"),clean);
+  assert.equal(await key(["work tree/../other.ts"]),undefined);
+  assert.equal(await key(["work tree/src/absent.ts"]),undefined);
+  await writeFile(join(dir,"b.ts"),"untracked");
+  assert.equal(await key(),undefined);
+  await rm(join(dir,"b.ts"));
+  await writeFile(join(dir,"a.ts"),"export const x = 2");
+  assert.equal(await key(),undefined);
+  git("add","src/a.ts");
+  assert.equal(await key(),undefined);
+  commit();
+  assert.notEqual(await key(),clean);
+  git("update-index","--assume-unchanged","src/a.ts");
+  assert.equal(await key(),undefined);
+});
+
+test("direct esbuild transform is scoped to its input, not a shell wrapper or another file", () => {
+  const cmd="npx --yes esbuild@0.21.5 src/index.tsx --log-level=warning --outfile=/dev/null";
+  assert.match(checkLabel(cmd)!,/^esbuild transform /);
+  assert.notEqual(checkLabel(cmd),checkLabel(cmd.replace("index","other")));
+  for (const input of ["echo "+cmd,cmd+" | tail -5",cmd+"; echo ok",cmd+" --help",cmd.replace("src","..")])
+    assert.equal(checkLabel(input),undefined);
 });
 
 test("wrong endpoint/worktree, opaque scripts, help and spoofed/mismatched completions cannot become current checks",async()=>{

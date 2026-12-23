@@ -60,6 +60,10 @@ test("XLSX export prefers markdown tables and falls back to plain lines", () => 
   assert.match(sheet, /TC-01/);
   assert.match(sheet, /P0/);
   const plain = buildXlsxBytes("只有一行说明");
+  const draft = buildXlsxBytes("| 用例号 | 优先级 |\n| --- | --- |\n| TC-01 | P0 |", undefined, "V1 草稿 · 未验收");
+  const xml = strFromU8(unzipSync(draft)["xl/worksheets/sheet1.xml"]);
+  assert.match(xml, /V1 草稿 · 未验收/);
+  assert.match(xml, /TC-01/);
   assert.match(strFromU8(unzipSync(plain)["xl/worksheets/sheet1.xml"]), /只有一行说明/);
 });
 

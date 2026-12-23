@@ -60,6 +60,7 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
           row.querySelector('.add-model').click(); await nextTick();
           change(row.querySelector('select'), 'a/text'); await nextTick();
         }
+        check(!rows()[7].querySelector('.add-model') && rows()[7].querySelectorAll('.scene-row').length === 1, 'one audit model only');
         document.querySelector('.card-head button').click(); await nextTick();
         check(saved.scenes.lightweight[0] === 'b/vision/variant/high', 'saving keeps the selected model after filtering');
         check(!JSON.stringify(saved).includes('no matches'), 'search text is not saved in configuration');

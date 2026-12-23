@@ -62,7 +62,7 @@ function stepText(step) {
     </header>
     <strong class="stage-title">{{ stage.title }}</strong>
     <DeliveryVersions v-if="stage.deliveryVersions?.length" :versions="stage.deliveryVersions"
-      :task-id="stage.id" :employee-id="employeeId" :api="api" />
+      :task-id="stage.id" :title="stage.title" :employee-id="employeeId" :api="api" />
     <div v-if="stage.report || stage.preview || stage.files.length" class="publication">
       <span class="kind">阶段交付</span>
       <details v-if="stage.report" @toggle="$event.target.open && read()">

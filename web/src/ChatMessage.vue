@@ -7,6 +7,7 @@ import Icon from "./Icon.vue";
 import MoodWeather from "./MoodWeather.vue";
 import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
+import DraftReportActions from "./DraftReportActions.vue";
 import StepOutput from "./StepOutput.vue";
 import ArtifactAnnotations from "./ArtifactAnnotations.vue";
 import { assistChoicePayload } from "../../shared/task-assist";
@@ -352,6 +353,20 @@ async function answerChoice(index) {
 watch(() => props.message.taskNoticeId, () => { choiceError.value = ""; });
 const acceptingInterim = ref(false), acceptedVersion = ref(""), interimError = ref("");
 const activeInterimVersion = computed(() => (isHistoryVersionCard.value ? activeVersion.value?.interimVersion : props.message.interimVersion));
+const canReviewDraft = computed(() => {
+  const t = linkedTask.value;
+  if (!t?.unverifiedDraftVersion || !["waiting", "review_paused"].includes(t.status) ||
+      linkedTaskSnapshot.value?.status !== t.status || t.canControl === false || t.canDecideFinalOffer === false) return false;
+  if (isHistoryVersionCard.value && (activeVersionSettled.value || activeVersionIndex.value !== versionEntries.value.length - 1)) return false;
+  const version = versionLink.value?.versionId;
+  if (version && t.reviewHold?.versionId && version !== t.reviewHold.versionId) return false;
+  return props.groupId ? t.canControl && t.canDecideFinalOffer : props.canAcceptInterim;
+});
+const draftVersion = computed(() => {
+  if (!versionLink.value) return;
+  const version = isHistoryVersionCard.value ? activeVersion.value : props.message.deliveryVersion;
+  if (version && !["final","accepted","unverified"].includes(version.status)) return version;
+});
 const offered = computed(() => {
   const t = linkedTask.value, v = activeInterimVersion.value;
   return props.reportApi && v && props.message.progress && t?.interimDelivery?.version === v && !t?.interimDelivery?.previewOnly &&
@@ -646,6 +661,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <p v-if="choiceTask && choiceError" class="chat-export-error" role="alert">{{ choiceError }}</p>
+        <button v-if="canReviewDraft" type="button" class="chat-bubble-link" @click="emit('task', linkedTaskId)">人工审核并完成</button>
         <button v-if="offered" type="button" class="chat-bubble-link" :disabled="acceptingInterim" @click="acceptInterim">接受这版并停止补证</button>
         <p v-if="interimError" class="chat-export-error" role="alert">{{ interimError }}</p>
         <div v-if="hasBubbleLinks" class="chat-bubble-links">
@@ -685,7 +701,12 @@ onBeforeUnmount(() => {
         </span>
         <span v-else>已送达</span>
       </div>
-      <div v-if="canExport || canReviewReport" ref="exportEl" class="chat-export">
+      <DraftReportActions v-if="reportApi && archiveEmployeeId && (draftVersion || (canReviewDraft && !versionLink))"
+        :key="draftVersion?.id || linkedTask?.unverifiedDraftVersion" :version="draftVersion"
+        :draft-id="draftVersion ? undefined : linkedTask?.unverifiedDraftVersion" :api="reportApi"
+        :task-id="versionLink?.taskId || linkedTaskId" :employee-id="archiveEmployeeId" :group-id="groupId"
+        :title="linkedTask?.title || linkedTaskSnapshot?.title || linkedTask?.text" />
+      <div v-else-if="canExport || canReviewReport" ref="exportEl" class="chat-export">
         <div class="chat-export-actions">
           <button v-if="canReviewReport" type="button" class="chat-export-toggle annotate" :disabled="exporting" @click="openReport()"><Icon name="edit" :size="14" />批注报告</button>
           <button v-if="canExport" type="button" class="chat-export-toggle" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出完整结果</button>

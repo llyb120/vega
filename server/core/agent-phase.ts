@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { DEFAULT_PHASE_BUDGET, type PhaseBudgetOverride } from "./config";
 import { CHROME_TOOLS, LEGACY_CHROME_TOOLS } from "./public-tools";
+import { checkLabel } from "./coding-receipt-scope";
 import { inspectDangerousGitCommand, type GitGuardHit } from "./shell-policy";
 import type { Message } from "./store";
 import type { CoverageSummary } from "./coverage";
@@ -2935,7 +2936,12 @@ export function buildCodeCheckpointLedger(
       const rejected = currentChecksOnly && (mismatched || meta.killed || args.kill || parsed?.error || parsed?.ok === false || parsed?.success === false);
       const outcomeVal = parsed ?? m.text;
       const oomLine = !rejected && extractOomSignal(name, { value: outcomeVal, error: m.error });
-      const check = !rejected && !oomLine && isCheckCommand(rawCmd);
+      // A matching phrase in a pipeline or echo is not an attested test.
+      // Preserve the legacy ledger for non-audited sessions. A single-file
+      // transform also cannot certify every other edit in the workspace.
+      const check = !rejected && !oomLine && (currentChecksOnly
+        ? !!checkLabel(rawCmd) && !/\besbuild\b/.test(rawCmd) && host?.scope?.assigned !== false
+        : isCheckCommand(rawCmd));
       const exitCode = host ? host.exit : meta.exitCode;
       const passed = check && !m.error && (exitCode === 0 || (!currentChecksOnly && exitCode === undefined));
       if (rejected) continue;

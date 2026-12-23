@@ -141,7 +141,7 @@ import { EVIDENCE_LIMIT, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH } fr
 import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode } from "./config";
 import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
 import { omitPlaceholders } from "./tool-args";
-import { observeGit, shellLocation } from "./coding-receipt-scope";
+import { cleanCheckoutKey, observeGit, shellLocation } from "./coding-receipt-scope";
 import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type Internal, type ToolContext } from "./public-tools";
 import type { Session, Call, Message } from "./store";
 import { resolveAnnotationRegion } from "./artifact-annotations";
@@ -656,6 +656,24 @@ export class Tools {
     const relay = await this.relayEnvironment(cloud), keys = /ssh|git/i.test(command) ? await this.localSshKeys(cloud) : "";
     if (!keys) return relay;
     return { ...relay, GIT_SSH_COMMAND: `${relay?.GIT_SSH_COMMAND || "ssh"} ${keys} -o StrictHostKeyChecking=accept-new -o BatchMode=yes` };
+  }
+  async implementationCheckout(paths: string[]) {
+    if (!paths.length || !this.session.cwd || !this.session.asyncCoordinator || !this.session.codingDesignV2) return;
+    try {
+      const endpoint = await this.resolveEndpoint();
+      if (endpoint.cwd !== this.session.cwd || endpoint.side !== (this.session.localAgent ? "client" : "cloud") ||
+          (endpoint.agent && endpoint.clientId !== this.session.clientId)) return;
+      let dir = endpoint.cwd;
+      if (!endpoint.agent) {
+        // Resolve symlinks in the execution filesystem before looking up a
+        // nested checkout. Remote agents only probe their assigned root.
+        const fs = endpoint.cloud?.fs || filesystem;
+        const files = await Promise.all(paths.map(p => workspaceFile(endpoint.cwd, resolve(endpoint.cwd, p), fs)));
+        if (files.some((file, i) => file !== resolve(endpoint.cwd, paths[i]))) return;
+        dir = dirname(files[0]);
+      }
+      return await cleanCheckoutKey(endpoint, dir, paths, this.makeReadOnlyGitRunner(endpoint));
+    } catch { return; } // A missing probe leaves the conservative transcript-based rules in force.
   }
   /** Cross-endpoint read-only `git` probe runner for host Git sync/divergence preflight & snapshot capture. */
   private makeReadOnlyGitRunner(endpoint: ExecutionEndpoint): GitRunner {

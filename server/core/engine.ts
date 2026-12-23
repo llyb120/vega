@@ -32,7 +32,7 @@ import { createHash } from "node:crypto";
 import { MCP } from "./mcp";
 import { createMcpOAuthRuntime, McpOAuthManager } from "./mcp-oauth";
 import { archivedResult, compactPhaseResult, governToolText, TOOL_OUTPUT_CONTEXT_MAX_BYTES, POLARIS_OUTPUT_MAX_BYTES } from "./history";
-import { polarisLowThinkingModel, polarisThinkingOffModel } from "./polaris";
+import { polarisThinkingOffModel } from "./polaris";
 import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
 import { alignmentEnabled, alignmentNotice, originalRequest, supportsAlignment } from "./requirement-alignment";
 import { removeEmployeePreviews, type PreviewRef } from "./previews";
@@ -2887,7 +2887,9 @@ export class Engine {
           }
           return advisors!.consultDetailed(role, question, signal, gatePool, correction, summary);
         }, redact,
-          path => isLightweightSourceEditPath(path, session!.cwd));
+          path => isLightweightSourceEditPath(path, session!.cwd),
+          paths => tools!.implementationCheckout(paths),
+          async task => tools!.deliveryReview?.codingPreflight(task));
         tools.codingGate = codingGate;
       }
       if (session.asyncCoordinator && tools.offersPhaseTools && session.taskId) {
@@ -2910,60 +2912,30 @@ export class Engine {
           () => this.browserCooldownMs(session!));
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
         await coordinator.restore(this.store);
+        // Bind the whole review (including retries, previews and citation repair)
+        // to the same configured model variant. Never change reasoning effort.
+        const auditModel = sceneModels(config, "audit")[0] || sceneModels(config, "lightweight")[0];
         const ask: ReviewRequest = async (input, signal, retry, progress, precheck, previewOnly) => {
-          const latest = await this.config(session!);
-          const auditors = sceneModels(latest, "audit");
-          let failure: unknown;
-          const candidates = auditors.length ? auditors : sceneModels(latest, "lightweight");
-          // Speculative checks never authorize delivery. Don't fan one optional
-          // batch out across the entire audit pool on immediate provider errors.
+          if (!auditModel) throw Error("未配置可用的交付审计模型");
           const repair = progress.referenceRepair;
-          const pool = precheck || repair ? candidates.slice(0, 1) : candidates;
-          // A stalled first endpoint can consume the entire deadline. Give the
-          // configured backup the next window without changing the audit scene.
-          let sent = 0;
-          for (const selection of retry && pool.length > 1 ? pool.slice(1) : pool) {
-            signal.throwIfAborted();
-            progress.select(selection, selection === pool[0] && pool.length > 1);
-            signal.throwIfAborted();
-            try {
-              const target = await this.catalog.resolve(latest, selection);
-              signal.throwIfAborted();
-              const primary = auditors.length ? target : polarisThinkingOffModel(target) || target;
-              const options = primary.options;
-              const effort = options?.reasoningEffort || options?.reasoning_effort || options?.reasoning?.effort || options?.output_config?.effort;
-              const thinkingOff = effort === "none" || effort === "off" || options?.thinking?.type === "disabled";
-              const lighter = precheck && !thinkingOff && options?.supportsReasoningEffort !== false &&
-                ["medium", "high", "xhigh", "max", "ultra"].includes(effort)
-                ? polarisLowThinkingModel(primary) : undefined;
-              const judge = repair ? {
-                ...(polarisThinkingOffModel(primary) || polarisLowThinkingModel(primary) || primary),
-                maxOutputTokens: Math.min(primary.maxOutputTokens || 384, 384),
-              } : progress.reducedThinking && pool.length === 1 && !thinkingOff
-                ? polarisThinkingOffModel(primary) || polarisLowThinkingModel(primary) || primary : lighter || primary;
-              const reply = await tracedFlowCall(this.store, key, precheck ? "precheck" : "audit", signal,
-                sent++ > 0 || retry, () => emit("flow_changed"), () => this.providers.chat(
-                // Reasoning shares the completion allowance. bodyFor already clamps
-                // the configured model limit to the remaining context.
-                judge,
-                repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, progress.emit, "",
-                (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey, false, usageScope(session!), previewOnly ? "delivery-preview" : precheck ? "delivery-precheck" : "delivery-review",
-              ));
-              if (reply.usage?.output != null) progress.emit("review_usage", reply.usage.output);
-              if (!reply.text?.trim()) throw new ProviderError("Empty review", 0, "empty",
-                { emptyKind: reply.thinking?.trim() || reply.usage?.output ? "silent_thinking" : "zero_output" });
-              return reply.text;
-            } catch (error) {
-              signal.throwIfAborted();
-              progress.failure(error);
-              if (isTokenBudgetTrippedError(error) || (error instanceof Error && error.name === "TimeoutError")) throw error;
-              failure = error;
-            }
-          }
-          throw failure || Error("未配置可用的交付审计模型");
+          signal.throwIfAborted();
+          progress.select(auditModel);
+          const judge = await this.catalog.resolve(await this.config(session!), auditModel);
+          signal.throwIfAborted();
+          const reply = await tracedFlowCall(this.store, key, precheck ? "precheck" : "audit", signal,
+            retry, () => emit("flow_changed"), () => this.providers.chat(
+              judge,
+              repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES,
+              [{ role: "user", text: input }], [], signal, progress.emit, "",
+              (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey,
+              false, usageScope(session!), previewOnly ? "delivery-preview" : precheck ? "delivery-precheck" : "delivery-review",
+            ));
+          if (reply.usage?.output != null) progress.emit("review_usage", reply.usage.output);
+          if (!reply.text?.trim()) throw new ProviderError("Empty review", 0, "empty",
+            { emptyKind: reply.thinking?.trim() || reply.usage?.output ? "silent_thinking" : "zero_output" });
+          return reply.text;
         };
-        const early = new EarlyReview(this.store, session, control.signal, ask, redact,
-          [...sceneModels(config, "audit"), "|", ...sceneModels(config, "lightweight")]);
+        const early = new EarlyReview(this.store, session, control.signal, ask, redact, [auditModel || ""]);
         await early.restore();
         tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, ask, redact, early);
       }

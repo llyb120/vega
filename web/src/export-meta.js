@@ -14,6 +14,12 @@ export function canPreviewHtml(markdown) {
   return Boolean(String(markdown || "").trim());
 }
 
+export function deliveryVersionPath({ employeeId, taskId, groupId }, id) {
+  const employee = encodeURIComponent(employeeId);
+  const scope = groupId ? "/groups/" + encodeURIComponent(groupId) + "/tasks/" + employee : "/employees/" + employee + "/tasks";
+  return scope + "/" + encodeURIComponent(taskId) + "/delivery-versions/" + encodeURIComponent(id);
+}
+
 /** A short document title from a task's request: its first line without Markdown markers, at most 60 chars. */
 export function exportTitleOf(text, fallback = "任务结果") {
   const line = String(text || "")

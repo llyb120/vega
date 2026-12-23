@@ -83,6 +83,8 @@ export type Proof = {
   pinnedGit?: {commit:string;tree:string};
   covers?: { id: string; quote?: string }[];
   readBackOf?: string;
+  processExit?: number;
+  compound?: true;
   checksDelivery?: boolean;
   probes?: string[];
   lastSeenUrl?: string;
@@ -367,6 +369,8 @@ export function receipts(rows: readonly Readonly<Message>[], source: string, aft
       ...(navigationError && { navigationError }),
       ...((completedFor || navigationError) && row.at && { receivedAt: new Date(row.at).toISOString() }),
       ...(readBackOf ? { readBackOf } : {}), ...(checksDelivery && { checksDelivery }),
+      ...(Number.isInteger(row.commandReceipt?.exit) && { processExit: row.commandReceipt!.exit }),
+      ...(row.name === "bash" && typeof a?.command === "string" && /[;|&\n]/.test(a.command) && { compound: true as const }),
       ...(probes && { probes }),
       ...(lastSeenUrl && { lastSeenUrl }),
       ...(typeof target === "string" ? { target: clip(target, 160) } : {}),
@@ -475,7 +479,8 @@ function scriptPaths(command: string, cwd: string) {
 
 // Track each file's own last write. The clipped ledger and receipt previews are for
 // display only: long paths can otherwise fail to match, or match a different file.
-function fileReview(rows: readonly Readonly<Message>[], session: Session, files: Delivery["files"], proofs: Proof[]) {
+function fileReview(rows: readonly Readonly<Message>[], session: Session, files: Delivery["files"], proofs: Proof[],
+    readbacks?: Map<string, Proof>) {
   const calls = new Map<string, Record<string, any>>();
   const pending = new Map<string, { path: string; seq: number; helper?: string; use?: Proof }>();
   const successful = new Map(proofs.filter(p => p.ok).map(p => [p.ref, p]));
@@ -506,9 +511,16 @@ function fileReview(rows: readonly Readonly<Message>[], session: Session, files:
     const key = resolved ? JSON.stringify([client ? args.clientId || session.clientId || "client" : "cloud",
       windows ? resolved.toLowerCase() : resolved]) : "unknown#" + row.seq;
     if (row.name === "read") {
+      const prior = pending.get(key);
+      const write = prior ? "main#" + prior.seq : readbacks?.get(key)?.readBackOf;
+      if (readbacks && write) {
+        proof.readBackOf = write;
+        readbacks.set(key, proof);
+      }
       pending.delete(key);
       continue;
     }
+    readbacks?.delete(key);
     // Only isolated chain scratch files actually referenced by a subsequent shell
     // observation can go to semantic review. Delivered files and project edits stay gated.
     const rel = resolved && chain && !client ? posix.relative(session.cwd, resolved) : "";
@@ -524,6 +536,12 @@ function fileReview(rows: readonly Readonly<Message>[], session: Session, files:
     else pending.set(key, { path: resolved || "路径未知", seq: row.seq, helper });
   }
   return [...pending.values()];
+}
+
+function missingFileNote(missing: {seq:number; path:string}[], redact: Redactor) {
+  const targets = missing.slice(0, 6).map(f => "#" + f.seq + " " + redact.text(f.path).slice(-240));
+  return "以下文件各自最后一次修改后缺少有效验证：" + targets.join("、") +
+    "。请单独运行对应检查，或用 read 并行读取列出的实际文件。管道或复合命令的最终退出码不能证明各子命令成功。保留现有正文，无需重写报告或更新计划。";
 }
 
 export function checkInventory(
@@ -627,6 +645,19 @@ export class DeliveryReview {
     return reviewFiles(files, this.redact);
   }
 
+  // A cheap, advisory preflight. The actual submission still runs all gates
+  // against live rows and staged attachment bytes.
+  async codingPreflight(task: Task) {
+    if (!hasCodingDesign(this.session) || task.workSession !== this.session.id) return;
+    const boundary = Math.max(task.cycleBoundarySeq || 0, this.session.checkpointSeq || 0);
+    const rows = (await this.store.sharedMessages(this.session.id)).rows.filter(r => (r.seq || 0) > boundary);
+    if (!rows.some(r => r.name === "write" || r.name === "edit") ||
+        buildCodeCheckpointLedger(rows, this.redact, true).passedChecks.length) return;
+    const missing = fileReview(rows, this.session, [], receipts(rows, "main", boundary, new Map(), []))
+      .filter(f => !f.use);
+    if (missing.length) return missingFileNote(missing, this.redact);
+  }
+
   // Never enter evaluate(), the normal verdict cache or the reusable early-review ledger.
   async previewCoding(task: Task, rows: readonly Readonly<Message>[], candidate: CodingPreviewCandidate,
     omissions: { id: string; description: string; reason?: string }[]): Promise<CheckedExcerpt | undefined> {
@@ -639,7 +670,7 @@ export class DeliveryReview {
     const citations = new ReviewReferences(eligible, receiptNamespaces(eligible));
     const input = this.redact.value({ task:task.text, supplement,
       receipts:citations.label(eligible), omissions:omissions.map(({id,description,reason},i)=>({index:i+1,id,description,reason})) });
-    const request = new ReviewRequests(AbortSignal.any([this.signal, AbortSignal.timeout(12000)]),
+    const request = new ReviewRequests(this.signal,
       (input,signal,retry,progress)=>this.ask(input,signal,retry,progress,false,true), []);
     try {
       const raw = this.redact.value(JSON.parse((await request.request(JSON.stringify(input), 1)).trim()
@@ -700,16 +731,17 @@ export class DeliveryReview {
     const recent = rows.filter(row => (row.seq ?? 0) > boundary);
     // Review the host observations independently of the verifier's findings.
     // Only checks on the current workspace revision can substantiate a result.
-    const checkResults = plannedChecks.some(c => c.basis === "verification")
+    const coding = !!design || task.workKind === "coding";
+    const checkResults = coding
       ? (await designEvidence(this.store, this.session, recent, this.redact)).proofs
           .filter(p => p.kind === "verification").map(({ref, subject, detail}) => ({ref, subject, detail}))
       : [];
     // Every section and recheck needs the same complete goal. If the request
     // exceeds a provider's context window, its normal budget check fails closed.
-    const goal = { taskId:task.id, ...(plannedChecks.length && { plannedChecks, checkResults }), revision: task.revision || 0, user: task.text, supplement: reviewAnswer(task),
+    const goal = { taskId:task.id, ...(coding && { plannedChecks, checkResults }), revision: task.revision || 0, user: task.text, supplement: reviewAnswer(task),
       ...(alignment && { alignment }),
       boundary, waived: delivery.waived, ...(delivery.prospectivePartial && { prospectivePartial: true }) };
-    const goalKey = digest([goal, this.session.id, this.session.checkpointSeq, retirement,
+    const goalKey = digest([goal, design, this.session.id, this.session.checkpointSeq, retirement,
       task.planRevision, task.approval, task.approvedPartial, task.approvedActions, delivery.waivedStages]);
     const previous = this.previous?.goal === goalKey ? this.previous : undefined;
     const brief = await loadTaskBrief(this.store, this.session.id);
@@ -750,16 +782,15 @@ export class DeliveryReview {
       }
     }
     const ledger = buildCodeCheckpointLedger(recent, this.redact, true);
-    const unverified = !ledger.passedChecks.length && recent.some(m => m.name === "write" || m.name === "edit")
-      ? fileReview(recent, this.session, delivery.files, proofs) : [];
+    const readbacks = new Map<string, Proof>();
+    const edited = recent.some(m => m.name === "write" || m.name === "edit");
+    const pending = edited && (coding || !ledger.passedChecks.length)
+      ? fileReview(recent, this.session, delivery.files, proofs, coding ? readbacks : undefined) : [];
+    const unverified = ledger.passedChecks.length ? [] : pending;
     const helpers = unverified.filter(f => f.use).slice(-6);
     const scratchUses = new Set(helpers.map(f => f.use!));
     const missingFiles = unverified.filter(f => !helpers.includes(f));
-    if (missingFiles.length) {
-      const targets = missingFiles.slice(0, 6).map(f => "#" + f.seq + " " + this.redact.text(f.path).slice(-240));
-      gaps.push("以下文件各自最后一次修改后缺少有效验证：" + targets.join("、") +
-        "。请运行对应检查，或用 read 读取列出的实际文件。保留现有正文，勿重写报告或更新计划代替验证。");
-    }
+    if (missingFiles.length) gaps.push(missingFileNote(missingFiles, this.redact));
     // A lost or evicted inventory must not silently turn a scoped investigation into an ordinary read.
     const inventories = new Map<string, string>();
     for (const { role, phaseWork: work } of rows) {
@@ -989,7 +1020,12 @@ export class DeliveryReview {
     // A large specialist transcript must not crowd out short, structured
     // comparisons made by the main worker. Keywords only affect sampling.
     const terms = new Set((evidence + "\n" + delivery.summary).toLowerCase().match(/\b[a-z0-9][a-z0-9_%-]{1,40}\b/g)?.slice(0, 160));
+    const editSeq = coding ? lastEdit(recent) : 0;
+    const latestReads = [...readbacks.values()].slice(-10).filter(p => selected.includes(p));
+    const currentCommands = coding ? selected.filter(p => p.ref.startsWith("main#") &&
+      p.tool.startsWith("bash") && Number(p.ref.slice(5)) > editSeq && (p.ok || p.processExit != null)).slice(-5).reverse() : [];
     const summaries = phases.length && terms.size ? selected.filter(p => isSource(p) && p.ref.startsWith("main#") &&
+      (!editSeq || Number(p.ref.slice(5)) > editSeq) &&
       p.tool.startsWith("bash") && !cited.has(p) && !siblings.includes(p)).map(p => {
       const text = raw.get(p) || "";
       if (text.length > 2048) return { p, score: 0 };
@@ -1029,14 +1065,14 @@ export class DeliveryReview {
       ? this.early?.matches(task, selected, raw) : undefined;
     // A short report can cite many captures and observations. Check those as
     // a separate evidence group alongside the whole-report and workspace audit.
-    // Keep the same two workers and shared deadline as long-form section review.
+    // Use the same two workers and per-stream timeouts as long-form review.
     const browser = (p: Proof) => p.tool.startsWith("browser_") || p.tool === "ui_capture_element";
     const split = parts.length === 1 && anchors.size >= 8 && !delta && !scope.length && !unresolved.length && !delivery.waived.length &&
       !delivery.waivedStages?.length && !delivery.memoryCandidates?.length && selected.some(p => isSource(p) && !browser(p));
     const jobs = split ? [parts[0], parts[0]] : parts;
     // Reuse only independent, explicitly verified sentences. This never
     // authorizes a pass or relaxes the proof requirement on a changed claim.
-    const trackClaims = this.session.asyncCoordinator && !design && task.workKind !== "coding" &&
+    const trackClaims = this.session.asyncCoordinator &&
       jobs.length === 1 && !scope.length && !unresolved.length && !delivery.waived.length && !delivery.waivedStages?.length &&
       !delivery.prospectivePartial && !delivery.memoryCandidates?.length && !delivery.files.length;
     const verified: ReviewedClaim[] = [];
@@ -1064,10 +1100,12 @@ export class DeliveryReview {
       const perPage = new Map(passages.map(p => [p.proof, p]));
       // A checked receipt only covers that exact observation. Keep both earlier
       // and later contradicting values eligible for the normal sampling window.
-      const priority = [...direct, ...pageSamples, ...helperReceipts, ...latest.values(), ...recentMain, ...related, ...failures, ...covered, ...summaries];
+      const priority = [...direct, ...pageSamples, ...helperReceipts, ...latestReads, ...currentCommands,
+        ...latest.values(), ...recentMain, ...related, ...failures, ...covered, ...summaries];
       const required = new Set(priority.filter(p => !split || browser(p) === pageGroup));
+      const compact = coding && !scope.length && !unresolved.length && !mainInventory && !inventories.size && !split;
       const samples = [...new Set([...required, ...matches.keys(), ...perPage.keys(), ...group.slice(-24).reverse()])]
-        .slice(0, split ? Math.max(12, required.size) : Math.max(24, direct.length + pageSamples.length));
+        .slice(0, compact ? Math.max(16, required.size) : split ? Math.max(12, required.size) : Math.max(24, direct.length + pageSamples.length));
       for (const p of anchors.keys()) if (group.includes(p) && !samples.includes(p)) samples.push(p);
       const allowed = new Set(samples.filter(p => isSource(p) && !p.navigationError).map(p => p.ref));
       const currentText = body || delivery.summary;
@@ -1091,15 +1129,15 @@ export class DeliveryReview {
       }
       // Keep small tables intact; spend the remaining space on longer sources.
       // Share the allowance across the entire section to bound long transcripts.
-      let extra = 32000;
+      let extra = compact ? 10000 : 32000;
       const whole = new Set<Proof>();
-      const linked = new Set([...direct, ...pageSamples, ...related, ...summaries].filter(p => !split || browser(p) === pageGroup));
+      const linked = new Set([...direct, ...pageSamples, ...latestReads, ...currentCommands, ...related, ...summaries].filter(p => !split || browser(p) === pageGroup));
       const candidates = samples.filter(p => raw.has(p) && !excerpts.has(p) &&
         (linked.has(p) || (matches.has(p) && p.tool === "bash" && !p.covers?.length)));
       for (const p of candidates.sort((a, b) => Number(linked.has(b)) - Number(linked.has(a)) ||
           raw.get(a)!.length - raw.get(b)!.length)) {
         const length = raw.get(p)!.length;
-        if (length > (linked.has(p) ? 8192 : 2048) || length > extra) continue;
+        if (length > (linked.has(p) ? compact && !sectionCited.has(p) ? 2048 : 8192 : 2048) || length > extra) continue;
         whole.add(p);
         extra -= length;
       }
@@ -1177,6 +1215,12 @@ export class DeliveryReview {
         ...goal,
         memoryCandidates: delivery.memoryCandidates,
         mainCoverage, ledger: pageGroup ? undefined : ledger, phases: phases.slice(-12),
+        ...(coding && { codeEvidence: {
+          lastEdit: editSeq ? "main#" + editSeq : undefined,
+          latestReads: latestReads.filter(p => samples.includes(p)).map(p => p.ref),
+          recentCommands: currentCommands.filter(p => samples.includes(p)).map(p => p.ref),
+          rule: "按文件、版本和先后核对。readBackOf 能证明读到的内容，不能证明运行效果。processExit 仅指整个进程，compound 表示复合命令，不能从末尾退出码推断各子命令通过。旧失败与新结果须区分。按用户明确要求审核交付和实证，不重做实现方案比对。"
+        } }),
         ...(trackClaims && { claimGuide: "若退回且有其他已通过的独立结论，" + CLAIM_GUIDE }),
         ...(unchanged.length && { unchangedClaims: unchanged,
           claimReview: "仅复用逐字一致、原始依据未变的局部结论。重点核查其余正文、上轮缺口及增删引起的影响。重新检查整体需求、摘要、上下文、时点和冲突。有疑问须核对原始证据，截断片段不能证明其他结论。必须给出新的整体判定。" }),
@@ -1367,7 +1411,7 @@ export class DeliveryReview {
       // Before sending the worker back for more work, use the first specific
       // gap to recover omitted sources. One bounded delta review, no tool replay,
       // no cross-section or approval shortcuts, no retries on duplicate content.
-      if (!failed && !recovered && !decision.passed && decision.basis === "receipts" && jobs.length === 1 &&
+      if (!coding && !failed && !recovered && !decision.passed && decision.basis === "receipts" && jobs.length === 1 &&
           !scope.length && !delivery.prospectivePartial && !delivery.waived.length && !delivery.waivedStages?.length &&
           !delivery.memoryCandidates?.length && explicit.size < 32) {
         const gaps = decision.missing.filter((_, i) => !decision.retractable?.includes(i + 1)).join("\n");

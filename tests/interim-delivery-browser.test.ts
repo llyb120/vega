@@ -46,6 +46,20 @@ test("the actual chat bubble accepts the displayed revision only, including grou
           await mount(version,"waiting",true,true,true);check(button(),"missing authorized group offer");
           button().click();await new Promise(r=>setTimeout(r,0));
           check(calls[1][0]==="/groups/g/tasks/e/t" && document.querySelector("[role=alert]")?.textContent.includes("已过期"),"stale response not acknowledged");
+          async function reviewOffer(status,writable,group=false) {
+            mounted?.unmount();
+            const message={role:"assistant",seq:8,text:"复核未通过",tasks:[{id:"t",title:"任务",status}]};
+            const task={id:"t",status,unverifiedDraftVersion:"draft-2",canControl:writable,canDecideFinalOffer:writable};
+            mounted=createApp({render:()=>h(ChatMessage,{message,employeeId:"e",groupId:group?"g":"",name:"员工",
+              taskById:{t:task},taskStatus:{t:status},canAcceptInterim:writable,onTask:id=>calls.push(id)})});
+            mounted.use(vaporInteropPlugin);mounted.mount("#app");await nextTick();
+            return Array.from(document.querySelectorAll("button")).find(b=>b.textContent.trim()==="人工审核并完成");
+          }
+          (await reviewOffer("review_paused",true)).click();await nextTick();
+          check(calls.at(-1)==="t","chat should open the task before acceptance");
+          check(await reviewOffer("waiting",true,true),"writable group should see manual review");
+          check(!await reviewOffer("waiting",false,true),"read-only group should not see manual review");
+          check(!await reviewOffer("done",true),"completed offer must disappear");
           async function receiptView(snapshot,live,metadata={}) {
             mounted?.unmount();const task={id:"t",status:live,reportOmitted:true},message={seq:4,role:"assistant",text:"通知",delivery:true,tasks:[{id:"t",title:"工作",status:snapshot}],...metadata};
             mounted=createApp({render:()=>h(ChatMessage,{message,name:"员工",taskById:{t:task},taskStatus:{t:live},loadTask:()=>{throw Error("eager report fetch");}})}).use(vaporInteropPlugin);
