@@ -272,11 +272,20 @@ test("shared BOT grants save in place and read-only histories stay scoped to the
           },
         });
         const chat = fixture(EmployeeChat, dm);
-        chat.mount(root);
-        await until(() => find('.chat-older button'), 'read failure should be retryable');
-        check(find('.chat-list').textContent.includes('today') && dm.composer.text === 'draft', 'live chat remains usable');
-        find('.chat-older button').click();
-        await until(() => root.querySelectorAll('.chat-row[data-v-key^="archive:"]').length === 3, 'short histories should fill the main viewport');
+        // Simulate a delayed paint. A queued bottom scroll must not hold the
+        // archive request open or prevent a second page after retry.
+        const frame = window.requestAnimationFrame, pendingFrames = [];
+        window.requestAnimationFrame = cb => pendingFrames.push(cb);
+        try {
+          chat.mount(root);
+          await until(() => find('.chat-older button'), 'read failure should be retryable');
+          check(find('.chat-list').textContent.includes('today') && dm.composer.text === 'draft', 'live chat remains usable');
+          find('.chat-older button').click();
+          await until(() => root.querySelectorAll('.chat-row[data-v-key^="archive:"]').length === 3, 'short histories should fill the main viewport');
+        } finally {
+          window.requestAnimationFrame = frame;
+          pendingFrames.forEach(cb => frame.call(window, cb));
+        }
         const list = find('.chat-list'), bubbles = [...list.querySelectorAll('.chat-bubble')];
         check(bubbles.length === 4 && ['first page','old question','old answer','today'].every((m,i)=>bubbles[i].textContent.includes(m)), 'same-seq archive rows precede live chat in order');
         check(!root.textContent.includes('历史对话') && !find('.bot-history') && !find('.chat-welcome'), 'no separate history window or empty state');

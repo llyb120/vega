@@ -1008,7 +1008,10 @@ async function loadArchive() {
     else if (stick.stickToBottom.value) {
       apply();
       pinVirtualTail();
-      await stick.scrollToBottom();
+      // Paging only needs the updated DOM height. The scroll follows on the
+      // next paint, which can be suspended while the tab is in the background.
+      void stick.scrollToBottom();
+      await nextTick();
     } else await stick.preservePosition(apply);
   } catch (e) {
     if (disposed || controller.signal.aborted) return;
