@@ -295,7 +295,7 @@ test("EmployeeChat.vue, WorkPanel.vue, and App.vue compile cleanly as Vue Vapor 
   // Verify API route contract in server/routes/api/[...path].ts
   const route = readFileSync("server/routes/api/[...path].ts", "utf8");
   assert.ok(route.includes('query.has("topicTaskId")'));
-  assert.ok(route.includes("employee.topicMessages(rawTopicTaskId)"));
+  assert.ok(route.includes("employee.topicMessages(rawTopicTaskId, session.id)"));
   assert.ok(route.includes("...(rawTopicTaskId ? [rawTopicTaskId] : [])"));
   assert.ok(route.includes("employee.taskInfoMap(referencedTaskIds)"));
   assert.ok(route.includes("taskMeta,"));

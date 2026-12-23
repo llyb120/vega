@@ -704,7 +704,7 @@ const employeeTabs = computed(() => {
     ...(bot.canManage || bot.canAccessBrowser ? [["browser", "浏览器"]] : []),
     ...(bot.mine ? [["memories", "记忆"]] : []),
     ...(bot.mine || bot.canEditSkills || bot.canEditMcp ? [["capabilities", "技能 / MCP"]] : []),
-    ...(bot.mine ? [["experience", "经历"]] : []),
+    ["experience", "经历"],
     ...(bot.canManage ? [["sharing", "共享"]] : []),
     ...(bot.canEditSettings || bot.canEditPrinciples || bot.canManage ? [["settings", "设置"]] : []),
   ];
@@ -3470,9 +3470,9 @@ const unread = useUnread(
               <BotSharing ref="sharingPanel" :key="selectedEmployee" :api="api" :employee="employee" />
             </div>
           </div>
-          <div v-if="employeeTab === 'experience' && employee.mine" class="employee-tab-pane">
+          <div v-if="employeeTab === 'experience' && !employee.readOnly && employee.id === selectedEmployee" class="employee-tab-pane">
             <div class="page-scroll">
-              <BotExperience :key="selectedEmployee" :api="api" :employee-id="selectedEmployee" :name="employee.name" :avatar="employee.avatar" />
+              <BotExperience :key="user.id + ':' + selectedEmployee" :api="api" :employee-id="selectedEmployee" :name="employee.name" :avatar="employee.avatar" :viewer="user" :owner="employee.mine" />
             </div>
           </div>
           <div v-if="employeeTab === 'settings' && !employee.mine && (employee.canEditSettings || employee.canEditPrinciples)" class="page-scroll">

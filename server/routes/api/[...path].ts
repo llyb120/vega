@@ -1071,21 +1071,33 @@ export default defineEventHandler(async (event) => {
         return { users };
       }
       if ((path[2] === "experience" || path[2] === "legacy") && path.length === 3) {
+        setHeader(event, "Cache-Control", "no-store");
         const history = path[2] === "legacy";
-        check(method === "GET" && (history ? access.writable || access.mine : access.mine), 403, "无权查看此对话");
         const uid = history ? user.id : query.get("userId");
+        const self = uid === user.id;
+        // Only the owner can enumerate or inspect other speakers. The personal
+        // view uses the authenticated user's existing DM, without opening a new one.
+        check(method === "GET" && (access.mine || (self && access.writable)), 403, "无权查看此对话");
         if (!uid) {
           const users = new Map((await auth.users()).map(u => [u.id, u.username]));
           return { users: (share?.members || []).map(m => ({ id: m.userId, username: users.get(m.userId) || m.userId, access: m.access })) };
         }
         const member = share?.members.find(m => m.userId === uid);
-        check(history || member, 404, "成员不存在");
+        check(self || member, 404, "成员不存在");
+        const offset = Math.max(0, Math.floor(Number(query.get("offset")) || 0));
+        if (history && query.get("timeline") === "1") {
+          const limit = 60;
+          const rows = share ? await dialogHistory(store, share, user.id, undefined, offset + limit + 1) : [];
+          const end = Math.max(0, rows.length - offset);
+          return { messages: rows.slice(Math.max(0, end - limit), end), hasMore: end > limit };
+        }
         const search = query.get("q")?.trim().toLowerCase() || "";
         const from = Number(query.get("from")) || 0, to = Number(query.get("to")) || Infinity;
-        const rows = share ? (await dialogHistory(store, share, uid, history ? undefined : member?.session)).filter(r =>
+        const live = history ? undefined : self ? profile.chatSession : member?.session;
+        const source = share || { employeeId: base.id, ownerId: user.id, sources: [] };
+        const rows = (await dialogHistory(store, source, uid, live)).filter(r =>
           (!search || [r.text, r.stepText, r.step, ...r.files.map(f => f.name), ...(r.tasks || []).map(t => t.title)].join(" ").toLowerCase().includes(search))
-          && (r.at || 0) >= from && (r.at || 0) < to) : [];
-        const offset = Math.max(0, Math.floor(Number(query.get("offset")) || 0));
+          && (r.at || 0) >= from && (r.at || 0) < to);
         const end = Math.max(0, rows.length - offset);
         return { messages: rows.slice(Math.max(0, end - 100), end), total: rows.length };
       }
