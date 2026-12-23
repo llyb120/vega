@@ -190,7 +190,7 @@ async function load(older = false) {
 </template>
 
 <style scoped>
-.experience { height: 100%; min-height: 330px; max-width: 1160px; margin: auto; container-type: inline-size; }
+.experience { width: 100%; height: 100%; min-height: 330px; min-width: 0; max-width: 1100px; margin: 0; container-type: inline-size; }
 .layout { display: flex; height: 100%; padding: 0; overflow: hidden; }
 aside { display: flex; flex-direction: column; flex: 0 0 clamp(196px, 23%, 252px); min-width: 0; padding: 18px 10px 10px; border-right: 1px solid var(--border); }
 aside h3, .title, form, .readonly, .results, .meta, .origin, .attachment, .date, .retry { display: flex; align-items: center; gap: 8px; }
@@ -214,7 +214,8 @@ header { padding: 16px 20px 14px; border-bottom: 1px solid var(--border); }
 .lookup { flex: 1; position: relative; min-width: 0; }
 .lookup .icon-svg { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
 .lookup input { width: 100%; padding-left: 32px; }
-.calendar { position: relative; display: flex; align-items: center; justify-content: center; gap: 6px; padding-inline: 12px; height: var(--control-h); border: 1px solid var(--input-border, var(--border-strong)); border-radius: var(--r-md); color: var(--text-2); }
+.calendar { position: relative; display: flex; flex: none; align-items: center; justify-content: center; gap: 6px; padding-inline: 12px; height: var(--control-h); border: 1px solid var(--input-border, var(--border-strong)); border-radius: var(--r-md); color: var(--text-2); white-space: nowrap; }
+form button { flex: none; }
 .calendar.active, .calendar:hover { background: var(--accent-soft); color: var(--accent-text); }
 .calendar:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
 .calendar input { position: absolute; inset: 0; width: 100%; height: 100%; cursor: pointer; opacity: 0; padding: 0; }
@@ -245,7 +246,7 @@ div.attachment { color: var(--text-2); }
 .user .body { justify-items: end; }
 .user .meta { justify-content: flex-end; }
 .user .bubble { background: var(--bubble-bg, var(--accent-soft)); color: var(--user-bubble-text, var(--text)); box-shadow: var(--user-bubble-shadow, none); border-radius: 14px 4px 14px 14px; }
-.legacy { min-height: 0; height: min(46vh, 450px); max-width: var(--read-w); }
+.legacy { min-height: 0; height: min(46vh, 450px); max-width: var(--read-w); margin: 0 auto; }
 .legacy header { padding-block: 10px; }
 @container (max-width: 700px) {
   aside, .subject, .title select + .total, .readonly span { display: none; }

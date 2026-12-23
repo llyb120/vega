@@ -3349,11 +3349,15 @@ const unread = useUnread(
             <WorkPanel v-if="workPanelVisible" :active="employeeWorkspaceActive && employeeTab === 'chat' && workPanelVisible" :continuous="continuousChat" :key="selectedEmployee" :employee-id="selectedEmployee" :focus="selectedChatTaskId" :artifact-focus="selectedChatArtifactFocus" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :can-manage-schedule="!employee.readOnly && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :can-submit-credential="!!employee.canManage && canExecute" :overlay="!wide" @select="onWorkPanelSelectTask" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @credential-submitted="onCredentialSubmitted" @close="wide ? (workPanelHidden = true, selectedChatArtifactFocus = null) : (workRailOpen = false, selectedChatArtifactFocus = null)" />
           </div>
           <div v-if="employeeWorkspaceActive && employeeTab === 'browser' && selectedEmployee" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="employeeWorkspaceActive && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
-          <div v-if="employeeTab === 'sharing' && employee.canManage" class="page-scroll">
-            <BotSharing ref="sharingPanel" :key="selectedEmployee" :api="api" :employee="employee" />
+          <div v-if="employeeTab === 'sharing' && employee.canManage" class="employee-tab-pane">
+            <div class="page-scroll">
+              <BotSharing ref="sharingPanel" :key="selectedEmployee" :api="api" :employee="employee" />
+            </div>
           </div>
-          <div v-if="employeeTab === 'experience' && employee.mine" class="page-scroll">
-            <BotExperience :key="selectedEmployee" :api="api" :employee-id="selectedEmployee" :name="employee.name" :avatar="employee.avatar" />
+          <div v-if="employeeTab === 'experience' && employee.mine" class="employee-tab-pane">
+            <div class="page-scroll">
+              <BotExperience :key="selectedEmployee" :api="api" :employee-id="selectedEmployee" :name="employee.name" :avatar="employee.avatar" />
+            </div>
           </div>
           <div v-if="employeeTab === 'settings' && !employee.mine && employee.canEditSettings" class="page-scroll">
             <BotSharedSettings :key="selectedEmployee" :api="api" :employee="employee" @changed="applySharedSettings" />

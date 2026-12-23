@@ -128,13 +128,14 @@ async function update(u, access, settings = false) {
 </template>
 
 <style scoped>
-.sharing { max-width: 940px; margin: 0 auto; container-type: inline-size; }
+.sharing { width: 100%; min-width: 0; max-width: 1100px; margin: 0; container-type: inline-size; }
 header, .heading, .person, .caption, [role=status], .failure { display: flex; align-items: center; gap: 10px; }
 header { justify-content: space-between; gap: 14px; margin-bottom: 14px; }
-h2 { font-size: 17px; }
+.heading { flex-wrap: wrap; min-width: 0; }
+h2 { font-size: 17px; white-space: nowrap; }
 .help { margin-left: 4px; color: var(--text-2); }
 .help .open { transform: rotate(180deg); }
-.lookup { position: relative; width: 228px; }
+.lookup { position: relative; flex: 0 1 228px; width: 228px; min-width: 0; }
 .lookup .icon-svg { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
 .lookup input { width: 100%; padding-left: 32px; }
 .context-note { padding: 12px 16px; border: 1px solid var(--border); background: var(--surface); line-height: 1.8; }
