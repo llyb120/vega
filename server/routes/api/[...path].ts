@@ -102,6 +102,7 @@ import {
   unsealUserProviders,
 } from "../../core/user-config";
 import { isUserScopedSelection } from "../../../shared/user-config";
+import { mergeCatalogModels } from "../../../shared/reasoning-efforts";
 import type { BlobStreamSource, FileStreamSource, Session, Store } from "../../core/store";
 import type { ChatTaskRef } from "../../../shared/chat-quote";
 import presets from "../../../shared/provider-presets.json";
@@ -1792,7 +1793,7 @@ export default defineEventHandler(async (event) => {
         const prepared = await prepareUserProviderForDiscover(store, user.id, a.id, a.provider);
         const p = await engine.catalog.provider(prepared, { model: "", provider: {} }, { scope: "user", userId: user.id });
         const fetched = await engine.catalog.models(p, true, { scope: "user", userId: user.id });
-        const models = { ...fetched.models, ...modelEntries(p.models) };
+        const models = mergeCatalogModels(fetched.models, modelEntries(p.models));
         return { models };
       }
       if (path[2] === "models" && path.length === 3 && method === "GET") {
@@ -2282,7 +2283,7 @@ export default defineEventHandler(async (event) => {
         mergeSecrets(raw, sysCfg.provider?.[a.id]);
         const p = await engine.catalog.provider(raw, sysCfg),
           fetched = await engine.catalog.models(p, true),
-          models = { ...fetched.models, ...modelEntries(p.models) };
+          models = mergeCatalogModels(fetched.models, modelEntries(p.models));
         return { models };
       }
       if (path[1] === "presets") {

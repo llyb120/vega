@@ -2,6 +2,15 @@
 import Icon from "./Icon.vue";
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { catalogContextModels, modelContext, parseContextTokens, serializeContextRules, validateContextRules } from "../../shared/context-rules";
+import {
+  REASONING_EFFORT_PRESETS,
+  effortLabel,
+  listEffectiveVariantKeys,
+  normalizeEffortToken,
+  normalizeReasoningEfforts,
+  orderReasoningEfforts,
+  resolveEffectiveModelVariants,
+} from "../../shared/reasoning-efforts";
 import { isPersonalBlockedPreset, resolveEffectiveProtocol } from "../../shared/user-config";
 const confirm = window.confirm.bind(window);
 const props = defineProps({ api: Function, config: Object, userId: String, personal: Boolean });
@@ -22,6 +31,7 @@ const presets = ref([]),
   query = ref(""),
   modelID = ref(""),
   editingModel = ref(""),
+  customEffortDraft = ref({}),
   site = ref("global"),
   login = ref(null),
   loginError = ref(""),
@@ -174,6 +184,7 @@ function edit(key, raw) {
   options.value = JSON.stringify(o, null, 2);
   query.value = "";
   editingModel.value = "";
+  customEffortDraft.value = {};
 }
 function flatten(models, prefix = "") {
   const out = {};
@@ -186,6 +197,8 @@ function flatten(models, prefix = "") {
         "options",
         "limit",
         "variants",
+        "reasoningEfforts",
+        "reasoningEffortOverride",
         "modalities",
         "reasoning",
         "supportsImages",
@@ -324,6 +337,15 @@ function provider() {
   }
   if (buddy.value) row.options.codebuddySource = source.value;
   if (!row.trustReportedCost) delete row.trustReportedCost;
+  for (const m of Object.values(row.models || {})) {
+    if (!m || typeof m !== "object") continue;
+    if (!m.reasoningEffortOverride) delete m.reasoningEffortOverride;
+    if (Array.isArray(m.reasoningEfforts)) {
+      if (!m.reasoningEfforts.length && !m.reasoningEffortOverride) delete m.reasoningEfforts;
+    } else if ("reasoningEfforts" in m) {
+      delete m.reasoningEfforts;
+    }
+  }
   return row;
 }
 async function run(fn) {
@@ -344,7 +366,14 @@ async function discover() {
       id: id.value,
       provider: provider(),
     });
-    modelMap.value = { ...catalogContextModels(result.models), ...modelMap.value };
+    const incoming = catalogContextModels(result.models);
+    const next = { ...incoming, ...modelMap.value };
+    for (const [k, m] of Object.entries(incoming)) {
+      if (m?.variants && Object.keys(m.variants).length && modelMap.value[k]) {
+        next[k] = { ...next[k], variants: copy(m.variants) };
+      }
+    }
+    modelMap.value = next;
     emit("notice", `已获取 ${Object.keys(result.models).length} 个模型`);
   });
 }
@@ -433,6 +462,97 @@ function hasCustomCost(model) {
   const c = model?.cost;
   if (!c || typeof c !== "object") return false;
   return ["input", "output", "cache_read", "cache_write", "reasoning"].some((k) => typeof c[k] === "number" && Number.isFinite(c[k]) && c[k] >= 0);
+}
+function hasManualEfforts(model) {
+  return Boolean(model?.reasoningEffortOverride || normalizeReasoningEfforts(model?.reasoningEfforts).length);
+}
+function catalogEfforts(model) {
+  return resolveEffectiveModelVariants(model).catalogEfforts;
+}
+function manualEffortList(model) {
+  return normalizeReasoningEfforts(model?.reasoningEfforts);
+}
+function customEffortList(model) {
+  return manualEffortList(model).filter((item) => !REASONING_EFFORT_PRESETS.includes(item));
+}
+function isEffortChecked(model, effort) {
+  return manualEffortList(model).includes(effort);
+}
+function setModelEfforts(key, efforts) {
+  const m = modelMap.value[key];
+  if (!m) return;
+  const ordered = orderReasoningEfforts(efforts);
+  if (ordered.length || m.reasoningEffortOverride) {
+    m.reasoningEfforts = ordered;
+    if (ordered.length && !m.reasoning) m.reasoning = true;
+  } else {
+    delete m.reasoningEfforts;
+  }
+}
+function togglePresetEffort(key, effort, enabled) {
+  const m = modelMap.value[key];
+  if (!m) return;
+  const current = manualEffortList(m);
+  setModelEfforts(key, enabled ? [...current, effort] : current.filter((item) => item !== effort));
+}
+function setCustomEffortInput(key, value) {
+  customEffortDraft.value = { ...customEffortDraft.value, [key]: value };
+}
+function addCustomEffort(key) {
+  const m = modelMap.value[key];
+  if (!m) return;
+  const raw = String(customEffortDraft.value[key] ?? "").trim();
+  if (!raw) return;
+  const token = normalizeEffortToken(raw);
+  if (!token) {
+    emit("error", "思考强度仅支持 1-64 位字母、数字、点、下划线、冒号和横线");
+    return;
+  }
+  setModelEfforts(key, [...manualEffortList(m), token]);
+  customEffortDraft.value = { ...customEffortDraft.value, [key]: "" };
+}
+function removeManualEffort(key, effort) {
+  const m = modelMap.value[key];
+  if (!m) return;
+  setModelEfforts(key, manualEffortList(m).filter((item) => item !== effort));
+}
+function clearManualEfforts(key) {
+  const m = modelMap.value[key];
+  if (!m) return;
+  delete m.reasoningEfforts;
+  delete m.reasoningEffortOverride;
+}
+function toggleEffortOverride(key, enabled) {
+  const m = modelMap.value[key];
+  if (!m) return;
+  if (enabled) {
+    const existing = manualEffortList(m);
+    const seed = existing.length
+      ? existing
+      : listEffectiveVariantKeys({ ...m, reasoningEffortOverride: false }, m.localModel || key);
+    m.reasoningEffortOverride = true;
+    m.reasoningEfforts = orderReasoningEfforts(seed);
+  } else {
+    delete m.reasoningEffortOverride;
+    if (!manualEffortList(m).length) delete m.reasoningEfforts;
+  }
+}
+function effortsPreview(key, model) {
+  const resolved = resolveEffectiveModelVariants(model);
+  const effective = listEffectiveVariantKeys(model, model?.localModel || key).map(effortLabel);
+  const text = effective.length ? effective.join(" / ") : "无强度变体（仅默认模型）";
+  if (resolved.source === "manual_override") {
+    const apiPart = resolved.catalogEfforts.length ? `，已覆盖接口：${resolved.catalogEfforts.map(effortLabel).join(" / ")}` : "";
+    return `${text}（手动覆盖${apiPart}）`;
+  }
+  if (resolved.source === "catalog") {
+    const backup = resolved.manualEfforts.length ? `；手动备用：${resolved.manualEfforts.map(effortLabel).join(" / ")}` : "";
+    return `${text}（接口返回，默认优先${backup}）`;
+  }
+  if (resolved.source === "manual_fallback") {
+    return `${text}（接口未返回，使用手动配置）`;
+  }
+  return effective.length ? `${text}（内置默认，接口未返回其他强度）` : "接口未返回强度，可手动勾选或添加";
 }
 function costValue(key, field, value) {
   const m = modelMap.value[key];
@@ -669,6 +789,7 @@ onBeforeUnmount(() => {
               <span v-if="m.supportsImages || m.modalities?.input?.includes('image')" class="badge info">图片</span>
               <span v-if="m.supportsVideo || m.modalities?.input?.includes('video')" class="badge info">视频</span>
               <span v-if="m.reasoning" class="badge">思考</span>
+              <span v-if="hasManualEfforts(m)" class="badge">自定义强度</span>
               <span v-if="hasCustomCost(m)" class="badge">自定义价</span>
               <button type="button" class="icon sm" :aria-label="'移除 ' + key" title="移除" @click="{ const next = { ...modelMap }; delete next[key]; modelMap = next; }"><Icon name="close" :size="14" /></button>
               <div v-if="editingModel === key" class="model-edit" :class="{ 'with-protocol': !source }">
@@ -678,6 +799,23 @@ onBeforeUnmount(() => {
                 <label>输出上限<input :value="m.limit?.output || m.maxOutputTokens || 32000" type="number" min="32" @change="limitValue(key, 'output', $event.target.value)" /></label>
                 <div class="context-preview"><span class="hint">生效：{{ contextPreview(key, m) }}</span><button v-if="m.contextSource !== 'catalog' && (m.limit?.context || m.contextWindow)" type="button" class="sm ghost" :aria-label="'允许规则覆盖 ' + key" title="保留当前窗口为回退值，允许服务商规则覆盖；再次编辑窗口即恢复手动优先。" @click="m.contextSource = 'catalog'">允许规则覆盖</button></div>
                 <div class="model-flags"><label class="check"><input :checked="m.supportsImages || m.modalities?.input?.includes('image')" type="checkbox" @change="imageValue(key, $event.target.checked)" />支持图片</label><label class="check"><input :checked="m.supportsVideo || m.modalities?.input?.includes('video')" type="checkbox" @change="videoValue(key, $event.target.checked)" />支持视频</label><label class="check"><input v-model="m.reasoning" type="checkbox" />支持思考</label></div>
+                <div class="model-efforts">
+                  <div class="model-efforts-head">
+                    <span class="hint">思考强度 · 生效：{{ effortsPreview(key, m) }}</span>
+                    <div class="model-efforts-actions">
+                      <label v-if="catalogEfforts(m).length || m.reasoningEffortOverride" class="check"><input :checked="!!m.reasoningEffortOverride" type="checkbox" @change="toggleEffortOverride(key, $event.target.checked)" />手动覆盖接口结果</label>
+                      <button v-if="hasManualEfforts(m)" type="button" class="sm ghost" @click="clearManualEfforts(key)">清空手动配置</button>
+                    </div>
+                  </div>
+                  <div class="model-effort-chips">
+                    <label v-for="effort in REASONING_EFFORT_PRESETS" :key="effort" class="effort-chip" :class="{ active: isEffortChecked(m, effort) }"><input :checked="isEffortChecked(m, effort)" type="checkbox" @change="togglePresetEffort(key, effort, $event.target.checked)" /><span>{{ effortLabel(effort) }}</span></label>
+                    <span v-for="custom in customEffortList(m)" :key="'custom:' + custom" class="effort-chip active custom-chip"><span>{{ effortLabel(custom) }}</span><button type="button" class="effort-remove" :aria-label="'移除强度 ' + custom" title="移除" @click="removeManualEffort(key, custom)">×</button></span>
+                  </div>
+                  <div class="inline-form effort-custom-add">
+                    <input :value="customEffortDraft[key] || ''" placeholder="添加自定义强度值（如 auto）" :aria-label="'自定义思考强度 ' + key" @input="setCustomEffortInput(key, $event.target.value)" @keydown.enter.prevent="addCustomEffort(key)" />
+                    <button type="button" class="sm" @click="addCustomEffort(key)">添加强度</button>
+                  </div>
+                </div>
                 <div class="model-cost">
                   <span class="hint">手动单价覆盖（USD / 百万 tokens，留空则沿用 models.dev 目录价）</span>
                   <div class="model-cost-grid">
@@ -766,6 +904,17 @@ onBeforeUnmount(() => {
 .model-edit > label { display: grid; gap: 4px; font-size: 12px; }
 .badge.proto-responses { background: var(--accent-soft); color: var(--accent); }
 .model-flags { display: flex; gap: 16px; grid-column: 1 / -1; }
+.model-efforts { grid-column: 1 / -1; display: grid; gap: 6px; padding-top: 6px; border-top: 1px dashed var(--border); }
+.model-efforts-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.model-efforts-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.model-effort-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.effort-chip { display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 2px 8px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); color: var(--text-2); font-family: var(--mono); font-size: 11.5px; cursor: pointer; user-select: none; }
+.effort-chip.active { border-color: var(--accent); background: var(--accent-softer); color: var(--accent); }
+.effort-chip input { margin: 0; }
+.custom-chip { padding-right: 4px; cursor: default; }
+.effort-remove { display: inline-grid; place-items: center; width: 16px; height: 16px; min-height: 0; padding: 0; border: 0; border-radius: 4px; background: transparent; color: inherit; font-size: 13px; line-height: 1; }
+.effort-remove:hover { background: var(--accent-soft); }
+.effort-custom-add { max-width: 340px; }
 .model-cost { grid-column: 1 / -1; display: grid; gap: 6px; padding-top: 6px; border-top: 1px dashed var(--border); }
 .model-cost-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
 .model-cost-grid > label { display: grid; gap: 4px; font-size: 11.5px; }

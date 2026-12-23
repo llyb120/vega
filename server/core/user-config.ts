@@ -28,6 +28,7 @@ import {
   sceneAvailable,
   sceneModelSelection,
   validateProviderPricing,
+  validateProviderReasoningEfforts,
   type Config,
   type EffectiveConfig,
   type Model,
@@ -242,6 +243,7 @@ function validateUserProvider(providerId: string, raw: Obj) {
     }
   }
   validateProviderPricing(raw, providerId);
+  validateProviderReasoningEfforts(raw, providerId);
 }
 
 async function sealSecretField(

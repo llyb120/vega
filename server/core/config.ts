@@ -3,6 +3,7 @@ import { assert, expand, httpURL, object, clone } from "./util";
 import { validateMcpServer } from "../../shared/mcp-config";
 import { modelContext, validateContextRules } from "../../shared/context-rules";
 import { normalizeModelCost, validateModelCost } from "../../shared/model-cost";
+import { resolveEffectiveModelVariants, validateReasoningEfforts } from "../../shared/reasoning-efforts";
 import {
   SCHEDULER_SCENE_KEYS,
   isPersonalAllowedProtocol,
@@ -256,7 +257,10 @@ export function resolveHeaders(
     provider?.headers,
     provider?.options?.headers,
     model?.options?.headers,
-    variant ? model?.variants?.[variant]?.headers : undefined,
+    variant
+      ? (model?.variants?.[variant]?.headers ??
+          resolveEffectiveModelVariants(model).variants[variant]?.headers)
+      : undefined,
     model?.headers,
   ]) {
     if (!scope || typeof scope !== "object" || Array.isArray(scope)) continue;
@@ -293,6 +297,8 @@ export function modelEntries(models: Obj, prefix = ""): Record<string, Obj> {
         "limit",
         "options",
         "variants",
+        "reasoningEfforts",
+        "reasoningEffortOverride",
         "contextWindow",
         "contextSource",
         "supportsImages",
@@ -421,16 +427,32 @@ export function resolveModel(
   const m = modelEntries(p.models)[key];
   assert(m, `Model not found: ${base}`);
   const modelId = String(m.localModel || key);
-  const epic = variant === "niu-m" && isDeepseekFlash(modelId);
+  const resolvedVariants = resolveEffectiveModelVariants(m);
+  const effectiveVariants = resolvedVariants.variants;
+  const manualEffortsActive =
+    resolvedVariants.source === "manual_fallback" ||
+    resolvedVariants.source === "manual_override";
+  const epic =
+    !m.reasoningEffortOverride &&
+    variant === "niu-m" &&
+    isDeepseekFlash(modelId);
   assert(
-    !variant || m.variants?.[variant] || epic,
+    !variant || effectiveVariants[variant] || epic,
     `Variant not configured: ${variant}`,
   );
   const opts = {
     ...object(p.options),
     ...object(m.options),
-    ...object(m.variants?.[variant]),
-    ...(epic ? { reasoningEffort: "max" } : {}),
+    ...(manualEffortsActive
+      ? {
+          supportsReasoningEffort: true,
+          ...(effectiveVariants.none || effectiveVariants.off
+            ? { supportsThinkingToggle: true }
+            : {}),
+        }
+      : {}),
+    ...object(effectiveVariants[variant || ""]),
+    ...(epic && !effectiveVariants["niu-m"] ? { reasoningEffort: "max" } : {}),
   } as Record<string, any>;
   const rawApi =
     m.api ||
@@ -463,7 +485,7 @@ export function resolveModel(
   const headers = resolveHeaders(p, m, variant, { allowEnvExpand });
   const opencodeGateway = isOpencodeGateway(p, baseURL);
   const explicitThinkingFormat = [
-    m.variants?.[variant || ""],
+    effectiveVariants[variant || ""],
     m.options,
     p.options,
   ].reduce<string | undefined>((found, scope) => {
@@ -488,7 +510,10 @@ export function resolveModel(
     headers,
     contextWindow,
     maxOutputTokens,
-    reasoning: m.reasoning ?? Object.keys(m.variants || {}).length > 0,
+    reasoning:
+      variant && !["none", "off"].includes(variant)
+        ? true
+        : (m.reasoning ?? Object.keys(effectiveVariants).length > 0),
     supportsImages:
       m.supportsImages ?? m.modalities?.input?.includes("image") ?? false,
     supportsVideo:
@@ -514,6 +539,29 @@ export function validateProviderPricing(provider: Obj, providerId = "provider") 
     const normalized = validateModelCost(entry.cost, `${providerId}/${modelId}.cost`);
     if (normalized) entry.cost = normalized;
     else delete entry.cost;
+  }
+}
+/** Validate per-model manual `reasoningEfforts` and `reasoningEffortOverride` fields. */
+export function validateProviderReasoningEfforts(provider: Obj, providerId = "provider") {
+  if (!provider || typeof provider !== "object") return;
+  for (const [modelId, entry] of Object.entries(modelEntries(object(provider.models)))) {
+    if (entry.reasoningEffortOverride !== undefined) {
+      assert(
+        typeof entry.reasoningEffortOverride === "boolean",
+        `${providerId}/${modelId}.reasoningEffortOverride must be a boolean`,
+      );
+      if (!entry.reasoningEffortOverride) delete entry.reasoningEffortOverride;
+    }
+    if (entry.reasoningEfforts === undefined) continue;
+    const normalized = validateReasoningEfforts(
+      entry.reasoningEfforts,
+      `${providerId}/${modelId}.reasoningEfforts`,
+    );
+    if (normalized && (normalized.length > 0 || entry.reasoningEffortOverride)) {
+      entry.reasoningEfforts = normalized;
+    } else {
+      delete entry.reasoningEfforts;
+    }
   }
 }
 export function normalizeLegacyConfig(config: Config): Config {
@@ -542,6 +590,7 @@ export function validateConfig(c: Config) {
     }
     validateContextRules(p.contextRules);
     validateProviderPricing(p, pid);
+    validateProviderReasoningEfforts(p, pid);
   }
   if (c.model) resolveModel(c);
   assert(

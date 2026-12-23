@@ -23,7 +23,7 @@ import { LocalAgents, LocalAgentUnavailable, localCwdExists } from "./local-agen
 import { TaskHandoffs, type HandoffRecord } from "./handoffs";
 import { dropEmployeeExternalMcp } from "./external-mcp";
 import { expandBuiltin } from "./builtins";
-import { SCENE_KEYS, SCHEDULER_SCENES, externalCoding, isVisionRequiredScene, sceneAvailable, uiPolishCandidateModels, uiPolishPrimaryModel, validateCodingExecutor, validateProviderPricing, requireSceneModel, sceneModels, sceneModelSelection, maskedConfig, mergeSecrets, resolveContextMode, normalizeLegacyConfig, resolvePhaseBudget, schedulerLimits, DEFAULT_GLOBAL_SLOTS, DEFAULT_PER_EMPLOYEE_SLOTS } from "./config";
+import { SCENE_KEYS, SCHEDULER_SCENES, externalCoding, isVisionRequiredScene, sceneAvailable, uiPolishCandidateModels, uiPolishPrimaryModel, validateCodingExecutor, validateProviderPricing, validateProviderReasoningEfforts, requireSceneModel, sceneModels, sceneModelSelection, maskedConfig, mergeSecrets, resolveContextMode, normalizeLegacyConfig, resolvePhaseBudget, schedulerLimits, DEFAULT_GLOBAL_SLOTS, DEFAULT_PER_EMPLOYEE_SLOTS } from "./config";
 import { configuredModelCost } from "./model-prices";
 import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
 import { validateContextRules } from "../../shared/context-rules";
@@ -1547,6 +1547,7 @@ export class Engine {
     for (const [pid, p] of Object.entries(next.provider)) {
       validateContextRules(p.contextRules);
       validateProviderPricing(p, pid);
+      validateProviderReasoningEfforts(p, pid);
     }
     // Default model is retired: scene lists are the only model source.
     delete (next as Obj).model;

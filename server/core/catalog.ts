@@ -15,6 +15,11 @@ import {
   toUserScopedSelection,
 } from "../../shared/user-config";
 import { catalogContextModels, modelContext, validateContextRules } from "../../shared/context-rules";
+import {
+  listEffectiveVariantKeys,
+  mergeCatalogModels,
+  resolveEffectiveModelVariants,
+} from "../../shared/reasoning-efforts";
 import { Subscriptions } from "./subscriptions";
 import {
   assert,
@@ -152,7 +157,7 @@ export class Catalog {
         api: subscription ? local.api : local.api,
         localAuth: local.localAuth,
         options,
-        models: { ...catalogContextModels(local.models), ...modelEntries(p.models) },
+        models: mergeCatalogModels(catalogContextModels(local.models), modelEntries(p.models)),
       };
     }
     p.options = { ...p.options };
@@ -496,7 +501,7 @@ export class Catalog {
         const p = await this.provider(rawProvider, config, scope);
         if (p.preset || !Object.keys(p.models || {}).length) {
           const dynamic = await this.models(p, false, scope);
-          p.models = { ...catalogContextModels(dynamic.models), ...modelEntries(p.models) };
+          p.models = mergeCatalogModels(catalogContextModels(dynamic.models), modelEntries(p.models));
         }
         const nextEffective: EffectiveConfig = {
           ...effective,
@@ -522,7 +527,7 @@ export class Catalog {
         !Object.keys(p.models || {}).length
       ) {
         dynamic = await this.models(p, false, scope);
-        p.models = { ...catalogContextModels(dynamic.models), ...modelEntries(p.models) };
+        p.models = mergeCatalogModels(catalogContextModels(dynamic.models), modelEntries(p.models));
         if (p.api === "codebuddy") {
           const alias = p.options.codebuddySource || "codebuddy";
           // Old saved alias mappings must not override the current account's available default.
@@ -546,9 +551,19 @@ export class Catalog {
         model.options.__nativeSupportsToolCall = info.supportsToolCall;
         const effort =
           model.options.reasoningEffort || model.options.reasoning_effort;
+        const modelKey = base.slice(providerID.length + 1);
+        const resolvedVariants = resolveEffectiveModelVariants(modelEntries(p.models)[modelKey]);
+        const manualAllowed =
+          (resolvedVariants.source === "manual_fallback" ||
+            resolvedVariants.source === "manual_override") &&
+          Boolean(
+            resolvedVariants.variants[effort] ||
+              (effort === "max" && resolvedVariants.variants["niu-m"]),
+          );
         if (effort)
           assert(
-            info.reasoning?.supportedEfforts?.includes(effort) ||
+            manualAllowed ||
+              info.reasoning?.supportedEfforts?.includes(effort) ||
               (effort === "none" && info.reasoning?.canDisableThinking),
             "CodeBuddy model does not support this reasoning effort",
           );
@@ -586,7 +601,10 @@ export class Catalog {
           const p = await this.provider(raw, dummyConfig, scope);
           let models = modelEntries(p.models);
           if (p.preset || !Object.keys(models).length) {
-            models = { ...catalogContextModels((await this.models(p, force, scope)).models), ...models };
+            models = mergeCatalogModels(
+              catalogContextModels((await this.models(p, force, scope)).models),
+              models,
+            );
           }
           for (const [key, m] of Object.entries(models)) {
             if (
@@ -596,8 +614,7 @@ export class Catalog {
               )
             )
               continue;
-            const variants = Object.keys(m.variants || {});
-            if (isDeepseekFlash(m.localModel || key) && !variants.includes("niu-m")) variants.push("niu-m");
+            const variants = listEffectiveVariantKeys(m, m.localModel || key);
             rows.push({
               id: toUserScopedSelection(id, key),
               displayId: `${id}/${key}`,
@@ -632,7 +649,10 @@ export class Catalog {
           const p = await this.provider(raw, config);
           let models = modelEntries(p.models);
           if (p.preset || !Object.keys(models).length) {
-            models = { ...catalogContextModels((await this.models(p, force)).models), ...models };
+            models = mergeCatalogModels(
+              catalogContextModels((await this.models(p, force)).models),
+              models,
+            );
           }
           for (const [key, m] of Object.entries(models)) {
             if (
@@ -642,8 +662,7 @@ export class Catalog {
               )
             )
               continue;
-            const variants = Object.keys(m.variants || {});
-            if (isDeepseekFlash(m.localModel || key) && !variants.includes("niu-m")) variants.push("niu-m");
+            const variants = listEffectiveVariantKeys(m, m.localModel || key);
             rows.push({
               id: `${id}/${key}`,
               name: m.name || key,
