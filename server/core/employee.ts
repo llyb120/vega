@@ -4,7 +4,7 @@ import {
   beijingTimestamp,
   beijingDateTime,
 } from "../../shared/time";
-import { routeSharedNotice, getShare, taskDialogSource, BOT_ARCHIVE, taskCreator, taskTag, currentTag } from "./bot-sharing";
+import { routeSharedNotice, getShare, taskDialogSource, BOT_ARCHIVE, taskCreator, currentTag } from "./bot-sharing";
 import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, isAvatarPreset, pixelAvatarPreset, resolvePixelAvatar } from "../../shared/employee-avatars";
 import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
@@ -5988,7 +5988,7 @@ export class Employee {
               const task: Task = {
                 id: taskId,
                 creatorId: t ? taskCreator(t, s.ownerId) : execOpts?.actorId || s.ownerId,
-                tag: t ? taskTag(t) : execOpts?.taskTag,
+                tag: t ? t.tag : execOpts?.taskTag,
                 ...(a.title !== undefined ? { title: cleanTaskTitleArg(a.title) } : {}),
                 ...(!chainMeta && a.chainTitle !== undefined ? { chainTitle: cleanChainTitleArg(a.chainTitle) } : {}),
                 text: content,
@@ -8611,7 +8611,7 @@ export class Employee {
               });
               const copy: Task = {
                 id: copyId,
-                creatorId: taskCreator(t, s.ownerId), tag: taskTag(t),
+                creatorId: taskCreator(t, s.ownerId), tag: t.tag,
                 text: nextText,
                 ...(reviewFollowUp && t.deviceOnly ? { deviceOnly: true } : {}),
                 status: "queued",
@@ -9447,7 +9447,7 @@ export class Employee {
       });
       const child: Task = {
         id: childId,
-        creatorId: meta?.actorId || taskCreator(parent, s.ownerId), tag: meta?.taskTag ?? taskTag(parent),
+        creatorId: meta?.actorId || taskCreator(parent, s.ownerId), tag: meta?.taskTag ?? parent.tag,
         text: event.text || parent.text,
         status: plan.status,
         createdAt: now,
@@ -9669,7 +9669,7 @@ export class Employee {
       : "";
     const child: Task = {
       id: childId,
-      creatorId: taskCreator(template, s.ownerId), tag: taskTag(template),
+      creatorId: taskCreator(template, s.ownerId), tag: template.tag,
       ...(template.title ? { title: template.title } : {}),
       text: template.text,
       status: initialStatus,

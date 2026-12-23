@@ -359,4 +359,67 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     assert.deepEqual(await history(base), []);
     await get(route, 404);
   });
+
+  await t.test("identical participants across rooms reuse one DM and keep distinct messages, tasks and permissions", async () => {
+    headers = owner;
+    const existing = (await getShare(store, await employee.profile()))!;
+    const rooms: { id: string; session: string; seq?: number; messages: Awaited<ReturnType<typeof store.messages>> }[] = [];
+    for (const name of ["迭代", "迭代", "迭代（2）"]) {
+      const group = await post("/groups", { name, employees: [bot.id], users: [alice.id, bob.id, observer.id] });
+      const session = (await engine.groups.get(group.id))!.session;
+      const author = { kind: "user" as const, id: alice.id, name: "alice" };
+      const first = await store.append(session, { role: "user", author, actorId: alice.id, text: "@山茶 同一条请求" });
+      await store.append(session, { role: "assistant", author: { kind: "employee", id: bot.id, name: "山茶" },
+        text: "分群回复", replyToSeq: first.seq });
+      const id = (await employee.execute("", { action: "add", kind: "todo", key: group.id, text: "相同的任务" })).value.id;
+      await employee.updateTask(id, task => {
+        delete task.creatorId;
+        task.group = { groupId: group.id, name, hop: 0, byOwner: false, requester: author, sourceSeqs: [first.seq!] };
+      });
+      rooms.push({ id, session, seq: first.seq, messages: await store.messages(session) });
+    }
+    assert.equal(new Set(rooms.map(r => r.seq)).size, 1);
+    await migrateBotGroups(store);
+    await migrateBotGroups(store);
+    const merged = (await getShare(store, await employee.profile()))!;
+    assert.deepEqual(merged.members, existing.members);
+    assert.equal(merged.sources.length, existing.sources.length + rooms.length);
+    assert.equal((await get(base + "/experience")).users.filter((u: any) => u.id === alice.id).length, 1);
+    const experience = await get(base + "/experience?userId=" + alice.id + "&q=同一条请求");
+    assert.equal(experience.total, rooms.length);
+    headers = aliceHeaders;
+    assert.equal((await get("/employees")).filter((e: any) => e.id === bot.id).length, 1);
+    assert.equal((await get(base + "/chat")).session.id, al.session.id);
+    const history = await get(base + "/legacy?q=同一条请求");
+    assert.deepEqual(history, experience);
+    const origins = history.messages.map((m: any) => m.origin);
+    assert.deepEqual(new Set(origins), new Set(["迭代", "迭代（2）", "迭代（3）"]));
+    const list = (await get(base)).tasks.filter((t: any) => t.text === "相同的任务");
+    assert.deepEqual(new Set(list.map((t: any) => t.id)), new Set(rooms.map(r => r.id)));
+    assert.deepEqual(new Set(list.map((t: any) => t.tag)), new Set(origins));
+    assert.ok(list.every((t: any) => t.creatorId === alice.id));
+    await post(base + "/tags", { ids: [rooms[0].id], tag: "自行归类" });
+    await migrateBotGroups(store);
+    assert.equal((await get(base + "/tasks/" + rooms[0].id)).tag, "自行归类");
+    assert.deepEqual(await get(base + "/legacy?q=同一条请求"), history);
+    for (const { id, session, messages } of rooms) {
+      const source = (await employee.findTask(id))!.group;
+      for (const [status, label] of [["running", "进度"], ["waiting", "协助"], ["done", "结论"]]) {
+        const text = label + id, progress = status === "running";
+        const msg = { role: "assistant", text, progress, delivery: !progress, taskNoticeId: text,
+          tasks: [{ id, title: "相同的任务", status }] };
+        for (let attempt = 0; attempt < 2; attempt++) await employee.toChat(myChat, source, msg, false);
+        assert.equal(await count(al.session.id, text), 1);
+        assert.equal(await count(myChat, text), progress ? 0 : 1);
+        assert.equal(await count(bo.session.id, text), 0);
+      }
+      assert.deepEqual(await store.messages(session), messages);
+    }
+    headers = bobHeaders;
+    await get(base, 404);
+    await login("observer");
+    const alerts = (await get(base)).alerts;
+    for (const { id } of rooms)
+      assert.deepEqual(alerts.filter((a: any) => a.taskId === id).map((a: any) => a.text), ["结论" + id, "协助" + id]);
+  });
 });

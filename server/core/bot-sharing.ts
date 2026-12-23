@@ -15,6 +15,8 @@ export type BotShare = {
   employeeId: string;
   members: BotMember[];
   sources: string[];
+  /** Stable display labels for this BOT's archives, keyed by original group ID. */
+  sourceLabels?: Record<string, string>;
 };
 type Viewer = { id: string; role: string };
 type Profile = { id: string; ownerId: string; name: string; cwd: string; chatSession?: string };
@@ -122,7 +124,10 @@ export async function taskDialogSource(store: Store, profile: Pick<Profile, "own
 export function taskCreator(task: Pick<Task, "creatorId" | "group">, ownerId: string) {
   return task.creatorId || (task.group?.requester.kind === "user" ? task.group.requester.id : ownerId);
 }
-export const taskTag = (task: Pick<Task, "tag" | "group">) => task.tag ?? task.group?.name ?? "";
+export function taskTag(task: Pick<Task, "tag" | "group">, share?: BotShare) {
+  // An explicit empty tag is an intentional removal of the default group tag.
+  return task.tag ?? (task.group && (share?.sourceLabels?.[task.group.groupId] ?? task.group.name)) ?? "";
+}
 export function cleanTag(input: unknown) {
   check(typeof input === "string" && !/[\r\n\0-\x1f\x7f]/.test(input) && [...input.trim()].length <= 40, 400, "标签须为单行，最多 40 字");
   return input.trim();
@@ -234,16 +239,53 @@ async function ensureOwnerDialog(store: Store, bot: Profile) {
 
 type Archive = { session: string; name: string; through: number; ownerDialogsIndexed?: boolean };
 
+/** One BOT can belong to several rooms with identical names and people. Keep
+ * stable names for history and the task panel without editing the original rows. */
+async function indexSourceLabels(store: Store, groups: Group[]) {
+  if (groups.length < 2) return;
+  const byId = new Map(groups.map(g => [g.id, g]));
+  const shares = await store.objectsByIds<BotShare>(BOT_SHARE, groups.flatMap(g => g.employees.map(e => e.id)));
+  for (const bot of shares.values()) {
+    if (bot.sources.length < 2 || bot.sources.every(id => bot.sourceLabels?.[id])) continue;
+    await store.transaction(async () => {
+      const share = await store.object<BotShare>(BOT_SHARE, bot.employeeId);
+      if (!share || share.ownerId !== bot.ownerId) return;
+      const labels = share.sourceLabels ??= {};
+      const sources = share.sources.map(id => byId.get(id)).filter((g): g is Group => !!g)
+        .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+      // Never assign an automatic suffix that is another group's real name.
+      const reserved = new Set(sources.map(g => g.name));
+      const used = new Set(Object.values(labels));
+      for (const source of sources) {
+        if (labels[source.id]) continue;
+        let label = source.name;
+        if (used.has(label)) {
+          let n = 2;
+          do {
+            const suffix = "（" + n++ + "）";
+            label = [...source.name].slice(0, 40 - suffix.length).join("") + suffix;
+          } while (used.has(label) || reserved.has(label));
+        }
+        labels[source.id] = label;
+        used.add(label);
+      }
+      await store.save(BOT_SHARE, share.employeeId, share);
+    });
+  }
+}
+
 /** Keep old groups, messages, work sessions and task IDs unmodified.
  * A committed archive marker prevents re-grants. */
 export async function migrateBotGroups(store: Store) {
   const groups = await store.objects<Group>("group");
+  const archives = await store.objectsByIds<Archive>(BOT_ARCHIVE, groups.map(g => g.id));
+  let roles: Map<string, string> | undefined;
   for (const group of groups) {
     // Early upgrades already archived some personal groups without indexing
     // unaddressed turns. Repair those indexes once, without replaying any grants.
     const personal = group.users.length === 1 && group.employees.length > 0 &&
       group.employees.every(e => e.ownerId === group.users[0]);
-    const archive = await store.object<Archive>(BOT_ARCHIVE, group.id);
+    const archive = archives.get(group.id);
     if (archive && (!personal || archive.ownerDialogsIndexed)) continue;
     const profiles = await store.objectsByIds<Profile>("employee", group.employees.map(e => e.id));
     if (group.employees.some(e => e.id === "default")) {
@@ -272,7 +314,7 @@ export async function migrateBotGroups(store: Store) {
         }
       }
     }
-    const roles = new Map(personal ? [] : (await store.all("SELECT id,role FROM web_users")).map(row => [row.id, row.role] as const));
+    if (!personal && !roles) roles = new Map((await store.all("SELECT id,role FROM web_users")).map(row => [row.id, row.role]));
     await store.transaction(async () => {
       const marker = await store.object<Archive>(BOT_ARCHIVE, group.id);
       if (marker && (!personal || marker.ownerDialogsIndexed)) return;
@@ -281,7 +323,7 @@ export async function migrateBotGroups(store: Store) {
         const share: BotShare = await getShare(store, bot) ?? { ownerId: bot.ownerId, employeeId: bot.id, members: [], sources: [] };
         if (!share.sources.includes(group.id)) share.sources.push(group.id);
         for (const userId of group.users) {
-          if (userId !== bot.ownerId && roles.has(userId) && !share.members.some(m => m.userId === userId))
+          if (userId !== bot.ownerId && roles?.has(userId) && !share.members.some(m => m.userId === userId))
             share.members.push({ userId, access: roles.get(userId) === "viewer" ? "read" : "use" });
           const seqs = index.get(bot.id)?.get(userId);
           if (seqs?.size) await store.save("bot-dialog-source", archiveKey(group.id, bot.id, userId), [...seqs].sort((a,b) => a-b));
@@ -294,6 +336,7 @@ export async function migrateBotGroups(store: Store) {
       await store.save(BOT_ARCHIVE, group.id, record);
     });
   }
+  await indexSourceLabels(store, groups);
 }
 
 // Whitelist user-visible content only. Never return model messages, reasoning,
@@ -313,14 +356,20 @@ export function dialogRow(row: Readonly<Message>, origin = "") {
 
 export async function dialogHistory(store: Store, share: BotShare, userId: string, live?: string) {
   const result: ReturnType<typeof dialogRow> = [];
-  for (const groupId of share.sources) {
-    const seqs = await store.object<number[]>("bot-dialog-source", archiveKey(groupId, share.employeeId, userId));
+  // The sequence number is local to the original room. Never merge rows by
+  // sequence, text or timestamp across rooms, even for the very same speakers.
+  const sources = [...new Set(share.sources)];
+  const keys = sources.map(id => archiveKey(id, share.employeeId, userId));
+  const indexes = await store.objectsByIds<number[]>("bot-dialog-source", keys);
+  const archives = await store.objectsByIds<Archive>(BOT_ARCHIVE, sources.filter((_, i) => indexes.has(keys[i])));
+  for (const [i, groupId] of sources.entries()) {
+    const seqs = indexes.get(keys[i]);
     if (!seqs?.length) continue;
-    const archive = await store.object<Archive>(BOT_ARCHIVE, groupId);
+    const archive = archives.get(groupId);
     if (!archive) continue;
     for (let start = 0; start < seqs.length; start += 500) {
       const rows = await store.messagesBySeqs(archive.session, seqs.slice(start, start + 500));
-      for (const row of rows) result.push(...dialogRow(row, archive.name));
+      for (const row of rows) result.push(...dialogRow(row, share.sourceLabels?.[groupId] ?? archive.name));
     }
   }
   if (live && await store.hasSession(live)) {

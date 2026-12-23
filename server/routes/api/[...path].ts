@@ -1079,7 +1079,7 @@ export default defineEventHandler(async (event) => {
       }
       const displayTask = (task: Task, names?: Map<string, string>) => {
         const creatorId = taskCreator(task, base.ownerId);
-        const view = { ...task, creatorId, creatorName: names?.get(creatorId) || task.group?.requester.name || creatorId, tag: taskTag(task) };
+        const view = { ...task, creatorId, creatorName: names?.get(creatorId) || task.group?.requester.name || creatorId, tag: taskTag(task, share) };
         if (view.group && share?.sources.includes(view.group.groupId)) delete view.group;
         return access.mine ? view : sharedTask(view, access.writable);
       };
