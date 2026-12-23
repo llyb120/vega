@@ -185,3 +185,74 @@ test(`${label} keeps user-bound dynamic snapshots through tool rounds, notices a
   assert.deepEqual(requests[6].input[1], requests[0].input[1], "full fallback retains the original dynamic snapshot");
   assert.equal((await store.messages(session.id)).filter(message => message.role === "tool").length, 3, "full history is replayed to the model, not executed again");
 });
+
+for (const api of ["openai-completions", "openai-responses", "anthropic-messages"] as const) {
+  test(`semantic stickers: real ${api} SSE → DM live events, committed history and follow-up`, async t => {
+    const {store, engine} = await fixture(t);
+    const { ensureSoul, SOUL_KIND } = await import("../server/core/soul");
+    const requests: any[] = [];
+    const keys: (string|undefined)[] = [];
+    const bodyText = "那封信值得你留下来。".repeat(11);
+    const server = createServer(async (req, res) => {
+      const bytes: Buffer[] = [];
+      for await (const b of req) bytes.push(b);
+      const request = JSON.parse(Buffer.concat(bytes).toString());
+      requests.push(request);
+      const key = JSON.stringify(request).match(/\[\[rx:([a-f0-9]{10}):种类\]\]/)?.[1];
+      keys.push(key);
+      const n = requests.length;
+      const ds = n === 2 ? [bodyText, "\n[", "[", "rx:", key || "missing", ":th", "anks]", "]"] : ["普通答复" + n];
+      const events: any[] = api === "anthropic-messages"
+        ? [{type:"content_block_start", index:0, content_block:{type:"text",text:""}},
+           ...ds.map(text=>({type:"content_block_delta", index:0, delta:{type:"text_delta",text}})),
+           {type:"message_delta",delta:{stop_reason:"end_turn"}},{type:"message_stop"}]
+        : api === "openai-responses"
+        ? [...ds.map(delta=>({type:"response.output_text.delta",delta})),{type:"response.completed", response:{status:"completed",id:"reaction-"+n}}]
+        : [...ds.map(content=>({choices:[{index:0,delta:{content}}]})),{choices:[{index:0,delta:{},finish_reason:"stop"}]}];
+      if (n === 2) {
+        const chunks = ["前", "[[r", "x:" + key + ":laugh]]", "后"];
+        if (api === "anthropic-messages") {
+          events.unshift({type:"content_block_start",index:1,content_block:{type:"thinking",thinking:"",signature:"signed-fixture"}},
+            ...chunks.map(thinking=>({type:"content_block_delta",index:1,delta:{type:"thinking_delta",thinking}})));
+        } else if (api === "openai-responses") {
+          events.unshift(...chunks.map(delta=>({type:"response.reasoning_summary_text.delta",delta})),
+            {type:"response.output_item.done",output_index:1,item:{id:"reasoning-fixture",type:"reasoning",summary:[{type:"summary_text",text:chunks.join("")}]}});
+        } else events.unshift(...chunks.map(reasoning_content=>({choices:[{index:0,delta:{reasoning_content}}]})));
+      }
+      res.setHeader("content-type","text/event-stream");
+      res.end(events.map(e=>"data: "+JSON.stringify(e)+"\n\n").join("") + (api === "openai-completions" ? "data: [DONE]\n\n" : ""));
+    });
+    await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
+    t.after(()=>new Promise<void>(resolve=>{server.closeAllConnections();server.close(()=>resolve());}));
+    const cfg = structuredClone(config);
+    cfg.provider.p.api=api;
+    cfg.provider.p.baseURL=`http://127.0.0.1:${(server.address() as any).port}`;
+    await store.put("config",cfg);
+    const bot = await engine.employee.create({name:"私聊",avatar:"pixel:coder:blue"}, "owner");
+    await store.save(SOUL_KIND,bot.id,{...await ensureSoul(store,bot.id),traits:[]});
+    const session=await (await engine.employee.for(bot.id)).chat("owner");
+    let live="", thought="", ended:any;
+    engine.events.on("event", e=>{if(e.session===session.id){if(e.type==="text_delta") live+=e.data;if(e.type==="thinking_delta") thought+=e.data;if(e.type==="message_end") ended=e.data;}});
+    await engine.run(session.id,{role:"user",actorId:"owner",text:"看看窗外。"});
+    live=""; ended=undefined;
+    await engine.run(session.id,{role:"user",actorId:"owner",text:"她把旧日的信放在了我的书桌上。".repeat(6)});
+    assert.equal(live,bodyText);
+    assert.equal(ended.text,bodyText);
+    assert.equal(thought,"前后");
+    assert.equal(ended.thinking,"前后");
+    assert(!JSON.stringify(ended.opaque).includes("[[rx:"));
+    assert.deepEqual(ended.sticker,{role:"coder",kind:"thanks"});
+    await engine.run(session.id,{role:"user",actorId:"owner",text:"我会收好的。"});
+    assert.equal(requests.length,3,"no sticker-specific request");
+    assert.ok(keys.every(k=>k) && new Set(keys).size===3);
+    const history=await store.messages(session.id);
+    assert.equal(history.filter(m=>m.sticker).length,1);
+    assert(!JSON.stringify(history).includes("[[rx:"));
+    assert(!JSON.stringify(requests[2]).includes(keys[1]!));
+    assert(!JSON.stringify(requests[2]).includes('"sticker":'));
+    if(api==="openai-responses"){
+      assert.equal(requests[1].previous_response_id,"reaction-1","unmarked DM continues provider checkpoint");
+      assert.equal(requests[2].previous_response_id,undefined,"after a raw control frame, replay sanitized history once");
+    }
+  });
+}

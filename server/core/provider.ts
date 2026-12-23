@@ -1309,6 +1309,7 @@ export class Providers {
     scene?: string,
     historyOptions?: HistoryProjectionOptions | number,
     calibration?: number,
+    ephemeralTail?: string,
   ): Promise<Message> {
     if (this.beforeChat) await this.beforeChat();
     const resolvedHistoryOptions = typeof historyOptions === "number" ? undefined : historyOptions;
@@ -1330,6 +1331,7 @@ export class Providers {
         scene,
         resolvedHistoryOptions,
         resolvedCalibration,
+        ephemeralTail,
       );
       this.queueMeterFinish(meter, "completed");
       return reply;
@@ -1353,7 +1355,7 @@ export class Providers {
   private async generate(
     model: Model, system: string, messages: Message[], tools: Tool[], signal: AbortSignal,
     emit: Emit, session: string, cacheKey: string | undefined, deferToolErrors: boolean, meter: RequestMeter, scene?: string,
-    historyOptions?: HistoryProjectionOptions, calibration?: number,
+    historyOptions?: HistoryProjectionOptions, calibration?: number, ephemeralTail?: string,
   ): Promise<Message> {
     const promptCacheKey = cacheKey || session;
     const headers: Obj = {
@@ -1429,14 +1431,19 @@ export class Providers {
       !model.options.cacheSystemOnly &&
       !negativeCacheOptions.denied(capabilityKey(model, "multipart")) &&
       completionToolCacheMode(model) === "user-anchor";
+    // Wire-only tail, after the existing prefix. Do not include it in stored dynamic snapshots or
+    // canonical checkpoint row counts. An actually emitted control line changes the raw result's
+    // hash, so Responses replays clean canonical history once rather than continuing that output.
+    const wireRows = (rows: Message[]): Message[] => ephemeralTail
+      ? [...rows, { role: "user", runtime: "dynamic", text: ephemeralTail }] : rows;
     const { path, body, pinnedToolAnchor, seenToolAnchors } = await bodyFor(
       model,
       system,
-      continuation ? messages.slice(previous!.count) : messages,
+      wireRows(continuation ? messages.slice(previous!.count) : messages),
       tools,
       this.resolveImage,
       promptCacheKey,
-      continuation ? messages : undefined,
+      continuation ? wireRows(messages) : undefined,
       bodyImageOpts,
       calibration,
       useToolAnchors ? this.getToolCacheAnchors(anchorScope) || new Set<string>() : undefined,
@@ -1480,7 +1487,7 @@ export class Providers {
       body.input = (await bodyFor(
               model,
               system,
-              messages,
+              wireRows(messages),
               tools,
               this.resolveImage,
               promptCacheKey,
@@ -1519,7 +1526,7 @@ export class Providers {
         const retry = await bodyFor(
                 model,
                 system,
-                unsigned,
+                wireRows(unsigned),
                 tools,
                 this.resolveImage,
                 promptCacheKey,
