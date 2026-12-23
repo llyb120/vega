@@ -238,6 +238,51 @@ test("edits invalidate earlier checks including a late background result; a fres
   } finally { await store.close(); }
 });
 
+test("coding preflight lists unverified files together and the audit gets fresh readbacks, not a compound false pass", async t => {
+  const {store,root,task,reviewer} = await fixture();
+  t.after(()=>store.close());
+  root.codingDesignV2 = true;
+  task.workKind = "coding";
+  const calls: any[] = [];
+  const review = reviewer(input => {
+    calls.push(input);
+    return JSON.stringify({passed:false,basis:"receipts",refs:[],missing:["missing a rare baseline marker"]});
+  });
+  const append = async (name:string,args:Record<string,string>,text:string) => {
+    const id = name + (await store.sharedMessages(root.id)).rows.length;
+    await store.append(root.id,{role:"assistant",calls:[{id,name,arguments:args}]});
+    const row = await store.append(root.id,{role:"tool",name,callId:id,text,
+      ...(name === "bash" && {commandReceipt:{exit:0}})});
+    return "main#" + row.seq;
+  };
+  await append("read",{path:"base.txt"},"rare baseline marker");
+  for (let i=0;i<24;i++) await append("read",{path:"other"+i+".txt"},"Earlier context ".repeat(100));
+  const first = await append("edit",{path:"a.ts"},"+ 4 return value()");
+  const second = await append("edit",{path:"b.ts"},"+ 2 render()");
+  const shell = await append("bash",{command:"npm test | tail -2; echo success"},'{"exitCode":0,"output":"ERROR"}');
+  const note = await review.codingPreflight(task);
+  assert.match(note!,/a\.ts/);
+  assert.match(note!,/b\.ts/);
+  const one = await append("read",{path:"a.ts"},"4|return value()");
+  const two = await append("read",{path:"b.ts"},"2|render()");
+  assert.equal(await review.codingPreflight(task),undefined);
+  const proposal = {...delivery,body:"Current coding report",summary:"code changes",evidence:"working tree"};
+  const rows = (await store.sharedMessages(root.id)).rows;
+  const result = await review.check(task,rows,proposal);
+  assert(!result.passed);
+  assert.equal(calls.length,1);
+  const input = calls[0];
+  assert.deepEqual(input.ledger.passedChecks,[]);
+  assert.deepEqual(input.checkResults,[]);
+  assert.deepEqual(input.codeEvidence.latestReads,[one,two]);
+  assert.equal(input.receipts.find((p:Proof)=>p.ref===one).readBackOf,first);
+  assert.equal(input.receipts.find((p:Proof)=>p.ref===two).readBackOf,second);
+  assert.equal(input.receipts.find((p:Proof)=>p.ref===shell).compound,true);
+  assert.equal(input.proposal.body,proposal.body);
+  assert.equal(input.user,task.text);
+  assert(input.omitted > 0);
+});
+
 test("running a scratch helper sends its real output for independent review without certifying a project change", async () => {
   const { store, root, task, reviewer } = await fixture();
   try {
@@ -1323,7 +1368,7 @@ test("malformed lists get one isolated formatting request, with no authority to 
     const review = new DeliveryReview(store, root, signal.signal, async (raw, _signal, retry, progress) => {
       const input = JSON.parse(raw);
       packets.push({ input, retry, repair: !!progress.referenceRepair });
-      progress.select("fixture", true);
+      progress.select("fixture");
       if (packets.length === 1) {
         return JSON.stringify({ passed: false, basis: "receipts", refs: [mode === "unknown" ? "R9999" : "回执 [R1]、[R2]"],
           missing: ["还缺汇总"], interim: { facts: [{ text: "已核对两个来源", refs: ["R1"] }], limits: [{ index: 1, text: "缺汇总" }] } });

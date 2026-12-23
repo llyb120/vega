@@ -479,6 +479,53 @@ test("a delivered clarification list prompts for answers without treating exampl
 const proseDecision = "已核对两个页面。\n\n## 需要你定的一件事\n\n共享组件的缺陷要不要一起修？两种做法：\n\n" +
   "1. **保持现状**：仅记录限制。\n2. **修改组件**：调整 `Picker` 的判断，会影响其他页面。\n\n不说的话按 1 交付。";
 
+test("a paused evidence gap can be reviewed by the user, keeping the complete gap list and no automatic pass", async t => {
+  const f = await fixture(false);
+  t.after(f.cleanup);
+  const missing = ["仍缺第二份样本", "未能核实版本"];
+  const reject = f.reviewer(input => JSON.stringify({ passed:false, basis:"receipts", refs:[input.receipts[0].ref], missing }));
+  for (let i = 0; i < 3; i++) {
+    await f.store.append(f.session.id, { role:"tool", name:"read", text:"记录 " + i });
+    await f.submit(reject, [], "已核对第一份样本 " + i);
+  }
+  const held = await f.task(), version = held.unverifiedDraftVersion;
+  assert.equal(held.status, "review_paused");
+  assert(version);
+  const detail = await f.emp.taskDetail(f.id);
+  assert.equal(detail?.partialReport.unverifiedVersion, version);
+  assert(missing.every(gap => detail?.partialReport.caveats.includes(gap)));
+  f.emp.busy.delete(f.id);
+  const before = f.asks.length;
+  await assert.rejects(f.control({action:"accept_unverified_draft",text:"wrong"}), /过期/);
+  await f.control({action:"accept_unverified_draft",text:version});
+  const done = await f.task();
+  assert.equal(done.status,"done");
+  assert.equal(done.deliveryQuality,"partial");
+  assert.equal(done.deliveryVersions?.at(-1)?.status,"unverified");
+  assert.match(done.completion!, /人工审核/);
+  assert(missing.every(gap => done.caveats?.includes(gap)));
+  assert.equal(f.asks.length,before);
+});
+
+test("a host-prevented Git operation is not a pending approval, and newer state invalidates the offer", async t => {
+  const f = await fixture(false);
+  t.after(f.cleanup);
+  const blocked = await f.emp.recordBlockedAction(f.id, {kind:"destructive_reset",fingerprints:["blocked-1"],
+    command:"git reset --hard",summary:"refused",safeAlternative:"leave unchanged"});
+  const {actionId, kind, fingerprints} = blocked;
+  await f.store.append(f.session.id, {role:"tool",name:"bash",error:true,commandReceipt:{},
+    text:JSON.stringify({code:"git_approval_required",actionId,kind,fingerprints})});
+  await f.submit(f.reviewer(() => "not json"));
+  const held = await f.task();
+  assert(held.unverifiedDraftVersion);
+  const detail = await f.emp.taskDetail(f.id);
+  assert(detail?.partialReport.caveats.some((line:string) => line.includes("被拦截")));
+  f.emp.busy.delete(f.id);
+  await f.emp.recordBlockedAction(f.id, {...blocked, fingerprints:["another"]});
+  await assert.rejects(f.control({action:"accept_unverified_draft",text:held.unverifiedDraftVersion}), /过期/);
+  assert.equal((await f.task()).status,"waiting");
+});
+
 test("a plain decision at turn end pauses before recovery, notifies once and resumes with the selected scope", async t => {
   const f = await fixture(false);
   t.after(f.cleanup);

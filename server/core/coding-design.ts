@@ -9,7 +9,9 @@ export type Design = { revision: number; approach: string; criteria: Criterion[]
 export type PlannerReconNeeded = { status: "needs_recon"; missing: string; nextRecon: string };
 export type ParsedPlannerOutput = { kind: "design"; design: Design } | { kind: "needs_recon"; recon: PlannerReconNeeded };
 export type Proof = { ref: string; kind: "implementation"|"verification"|"observation"|"artifact"; scope?: string; subject: string; detail: string; fingerprint: string; pinnedCommit?: string };
-export type DesignEvidence = { revision: string; implementationKey?: string; proofs: Proof[]; changedPaths?: string[] };
+type EditHint = { path: string; ref: string; lines: number[]; removed?: string; added?: string };
+export type DesignEvidence = { revision: string; implementationKey?: string; proofs: Proof[]; changedPaths?: string[];
+  editHints?: EditHint[]; incompletePaths?: true };
 export type VerifierAnswer = string | { text: string; extraProofs?: Proof[] };
 export type Finding = { id: string; status: "aligned"|"deviation"|"unverified"; note: string; detail?: string; refs: string[]; explicitUnverified?: true };
 export type DesignReview = { key: string; planKey: string; findings: Finding[]; implementation: string; implementationKey?: string };
@@ -148,9 +150,9 @@ function isStage(row: Readonly<Message>) {
     row.role==="tool" && /^(?:code_agent|ui_polish_agent|delegate)$/.test(row.name||"");
 }
 type EvidenceWork = {lastMutation: number; changedPaths: Set<string>; sources: Map<string, Map<string,Proof>>; checks: Proof[]; context: Proof[]; artifacts: Map<string,Proof>; boundary: string; unknown: number;
-  lines: Map<string,Map<number,string>> };
+  lines: Map<string,Map<number,string>>; hints: Map<string,EditHint>; incompletePaths?: true };
 function evidenceWork(): EvidenceWork {
-  return {lastMutation:0,changedPaths:new Set(),sources:new Map(),checks:[],context:[],artifacts:new Map(),boundary:"",unknown:0,lines:new Map()};
+  return {lastMutation:0,changedPaths:new Set(),sources:new Map(),checks:[],context:[],artifacts:new Map(),boundary:"",unknown:0,lines:new Map(),hints:new Map()};
 }
 function invalidateChecks(w:EvidenceWork) {
   // Preserve the fact of execution for diagnosis, never its authority over
@@ -223,6 +225,7 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
       const endpoint=workspace;
       const locus=endpoint+":"+path;
       if (write) {
+        if (!assigned || !path || r.error || !raw) w.incompletePaths = true;
         w.lastMutation=Math.max(w.lastMutation,r.at||0);
         if(path) { w.sources.delete(locus); w.lines.delete(locus); w.boundary=ref;invalidateChecks(w); }
         else reset(w,ref);
@@ -231,7 +234,24 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
       if (!assigned || !path || r.error || !raw) continue;
       // A later shell command can invalidate the snapshot. Keep only the safe
       // relative path as a hint for a fresh read, never as proof of its contents.
-      if (write) w.changedPaths.add(path);
+      if (write) {
+        w.changedPaths.add(path);
+        // Keep edit locations even if later shell work invalidates the source
+        // proof. Only project structure from the host's actual diff receipt.
+        const rows = tool === "edit" ? raw.split("\n", 1000) : [];
+        const ranges: number[] = [];
+        let last = -1;
+        for (const row of rows) {
+          const n = Number(/^[+-]\s*(\d+) /.exec(row)?.[1]);
+          if (!Number.isSafeInteger(n) || n < 1) continue;
+          if ((n > last + 1 || n < last) && !ranges.includes(n)) ranges.push(n);
+          last = n;
+          if (ranges.length === 12) break;
+        }
+        const shape = (sign: string) => sketch(rows.filter(l => l.startsWith(sign) && /^[+-]\s*\d+ /.test(l))
+          .map(l => l.replace(/^[+-]\s*\d+ /,"")).join("\n"),redact).slice(0,220) || undefined;
+        w.hints.set(path, {path,ref,lines:ranges,removed:shape("-"),added:shape("+")});
+      }
       const body=tool==="write" && /^(?:已写入|Successfully wrote)/.test(raw) && typeof a.content==="string" ? a.content
         : tool==="read" ? raw.split("\n",1000).filter(l=>/^\d+\|/.test(l)).map(l=>l.replace(/^\d+\|/,"")).join("\n")
         : tool==="edit" ? raw.split("\n",1000).filter(l=>/^\+\s*\d+ /.test(l)).join("\n") : "";
@@ -333,7 +353,11 @@ export async function designEvidence(store:Store,root:Session,rows:readonly Read
   const implementationKey=hash(["implementation-v1",...scope]);
   const revision=hash(["scoped-evidence-v2",...scope,sources.map(x=>x.fingerprint)]);
   const artifacts=[...w.artifacts.values()];
-  return {revision,implementationKey,changedPaths:[...w.changedPaths].slice(-10),proofs:[...sources.slice(-10),...w.checks.slice(-8),...w.context.slice(-4),
+  return {revision,implementationKey,changedPaths:[...w.changedPaths].slice(-10),
+    ...(w.hints.size && {editHints:[...w.hints.values()].slice(-10).map(h =>
+      sources.some(p => p.ref === h.ref) ? h : {path:h.path,ref:h.ref,lines:h.lines})}),
+    ...((w.incompletePaths || w.changedPaths.size > 10) && {incompletePaths:true as const}),
+    proofs:[...sources.slice(-10),...w.checks.slice(-8),...w.context.slice(-4),
     ...artifacts.filter(p=>!p.pinnedCommit).slice(-3),
     ...artifacts.filter(p=>p.pinnedCommit && pins.has(p.pinnedCommit)).slice(-8)]};
 }
@@ -365,7 +389,8 @@ export function implementationDesign(d: Design): Design {
 const ALIGNMENT_RULES = [
   "只核对当前实现与本轮规划器方案。忽略旧方案和先前审查意见，不改文件、不扩展方案。",
   "只按方案明确的约束核对复用、抽象和容错边界。不要因个人风格否决实现，也不要为假想风险要求额外封装或兜底。",
-  "对每项提取必须保持的行为、机制、边界和禁止改动的范围。沿实际调用链核实输入、关键分支和输出，检查容易违背约束的边界情形。changedPaths 仅供定位，sources 是有限的结构摘要。看不清时先用 read / polaris 定向查当前源码和相关调用方再判断。",
+  "对每项提取必须保持的行为、机制、边界和禁止改动的范围。沿实际调用链核实输入、关键分支和输出。editHints 只定位历次编辑，行号可能漂移，sources 是有限的结构摘要。已知位置先用 read 定向查当前文件和调用方，仍缺定位时再用 polaris。不要重复搜索已核对的代码。",
+  "区分原有问题和改动引入的问题。既有问题仅在影响方案明确要求的行为时阻断，说明与本次改动的因果关系。禁止越过用户授权扩大改动范围。",
   "满足约束的等价写法判 aligned，不因命名、排版或非强制示例的差异否决。若违反明确指定的机制、范围或行为，判 deviation，指出源码位置、具体差异与影响。查阅后仍无法判断才标 unverified，指出缺少的具体实现信息。不要猜测。",
   "测试成败、提交对象、需求覆盖、证据和交付声明由独立审计负责。不要因缺少运行回执或引用判定偏离或未验证，也不要以测试通过代替代码核对。",
 ].join("\n");
@@ -408,6 +433,8 @@ export function implementationContext(e: DesignEvidence) {
   return {
     implementationRevision: e.revision,
     changedPaths: e.changedPaths || [],
+    ...(e.editHints?.length && {editHints:e.editHints}),
+    ...(e.incompletePaths && {pathsIncomplete:true}),
     sources: e.proofs.filter(p => p.kind === "implementation").map(({ fingerprint, ...p }) => p),
   };
 }

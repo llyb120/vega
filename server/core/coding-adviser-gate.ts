@@ -12,6 +12,7 @@ import { MissingAdviserConfiguration, type AdvisorResult, type AdvisorRole } fro
 import type { Outcome } from "./tools";
 import { isTokenBudgetTrippedError } from "./token-budget";
 import { ProviderError } from "./provider";
+import { completionInputError } from "./public-tools";
 import { clip, type Redactor } from "./util";
 
 // The session, not the current employee setting, owns the scheduler contract.
@@ -440,7 +441,10 @@ export class CodingAdviserGate {
   // re-reading child transcripts or hashing code again on a formatting retry.
   private observed?: { key: string; evidence: Awaited<ReturnType<typeof designEvidence>> };
   constructor(private store: Store, private root: Session, private ask: Ask, private redact: Redactor,
-    private sourcePath: (path: string) => boolean) {}
+    private sourcePath: (path: string) => boolean,
+    private checkout?: (paths: string[]) => Promise<string | undefined>,
+    private preflight?: (task: Task) => Promise<string | undefined>) {}
+  private lastPreflight?: string;
   // Compaction/history limits must not turn a prior chat turn into the source of truth.
   missingWorkerDesign(view: readonly Message[]) {
     const s=this.state;
@@ -605,7 +609,13 @@ export class CodingAdviserGate {
     if (this.observed?.key !== observationKey) {
       this.observed = { key: observationKey, evidence: await designEvidence(this.store, this.root, rows, this.redact) };
     }
-    const evidence = this.observed.evidence;
+    const observed = this.observed.evidence;
+    const paths = observed.changedPaths;
+    const snapshot = paths?.length && !observed.incompletePaths ? await this.checkout?.(paths) : undefined;
+    const implementationKey = snapshot && digest(["clean-checkout", this.root.id, this.root.checkpointSeq, scope, snapshot]);
+    const evidence = implementationKey ? { ...observed, implementationKey,
+      revision: digest([implementationKey, observed.proofs.filter(p => p.kind === "implementation").map(p => p.fingerprint)]) } : observed;
+    signal.throwIfAborted();
     let review: DesignReview, called: boolean;
     let lastMeta: AdvisorResult = { text: "" };
     const summary = question ? "验证：" + clip(question, 120) : undefined;
@@ -636,6 +646,8 @@ export class CodingAdviserGate {
         !task.novaVerify && !task.silent && !task.schedule && !task.scheduleTemplateId &&
         !task.pendingActionApproval && !task.pendingGitDivergence && !Object.keys(task.blockedActions || {}).length);
     }
+    if (called && snapshot && paths && await this.checkout?.(paths) !== snapshot)
+      return blocked("coding_scope_changed", "验证期间工作区发生变化或无法重新确认，已丢弃本次结论。请核对当前版本后重新提交。");
     if (!await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "验证期间任务已变更，不能交付旧结论。");
     if (s.retryVerification || s.designReview?.key !== review.key) {
       delete s.retryVerification;
@@ -818,6 +830,21 @@ export class CodingAdviserGate {
       return;
     }
     if (!coding || calls.every(c => ["task_ask_user", "task_request_approval", "task_wait", "task_reschedule"].includes(c.name))) return;
+    const final = calls.find(closeout);
+    if (final && this.root.codingDesignV2) {
+      const summary = final.arguments.summary;
+      const badSummary = summary !== undefined && (typeof summary !== "string" || !summary.trim() || [...summary].length > 400);
+      const invalid = completionInputError(final.arguments);
+      const hint = !workPending && !final.arguments.files && !final.arguments.preview && !final.arguments.outlineReviewRetry
+        ? await this.preflight?.(task) : undefined;
+      // A hint alone can defer the verifier only once. All subsequent attempts
+      // remain eligible for the normal review and its human acceptance path.
+      const fresh = hint && hint !== this.lastPreflight;
+      this.lastPreflight = hint;
+      if (badSummary || invalid || fresh) return blocked(badSummary ? "coding_summary_invalid" : "coding_delivery_invalid",
+        [badSummary && "summary 须为 1–400 字。", invalid && this.redact.text(invalid), hint,
+          "本批未执行。保留正文和已有回执，一次修正上述问题后再提交，无需重做任务。"].filter(Boolean).join("\n"));
+    }
     const scope = codingAdviserScope(task);
     const live = () => this.isLive(task, scope, signal);
     if (s.plan !== scope || (this.root.codingDesignV2 ? !s.design : !s.legacyPlan)) {
@@ -856,7 +883,6 @@ export class CodingAdviserGate {
           ...(meta.startMsgSeq && { startMsgSeq: meta.startMsgSeq }),
         } };
     }
-    const final = calls.find(closeout);
     if (!await live()) return blocked("coding_scope_changed", "任务范围已变化，本批未执行；请按最新任务继续。");
     if (!final) return;
     if (workPending) return blocked("coding_verify_pending", "还有未交回的专家、问题或后台命令；先等待实际回执，再提交当前版本。");
@@ -864,9 +890,6 @@ export class CodingAdviserGate {
     if (calls.at(-1) !== final || prefix.some(c => !["task_progress","memory_propose"].includes(c.name) || c.arguments.stepOutput))
       return blocked("coding_verify_after_work", "task_complete must be called alone or after bookkeeping only; 工作或新产物必须先执行并返回实际回执，本批未执行。");
     if (this.root.codingDesignV2 && s.design) {
-      const summary=final.arguments.summary;
-      if (summary!==undefined && (typeof summary!=="string" || !summary.trim() || [...summary].length>400))
-        return blocked("coding_summary_invalid", "summary 须为 1–400 字。先修正交付格式，不必重新运行测试。");
       const verified = await this.runDesignVerifier(task, s, scope, signal);
       if ("value" in verified) return verified;
       const { review, called, evidence, meta } = verified;

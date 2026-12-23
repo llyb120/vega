@@ -152,6 +152,27 @@ const fixture = String.raw`
       selected[0].querySelector(".draft-preview") &&
       selected[0].querySelector(".draft-body").textContent.includes("核验结果：共两项通过。"), "Target did not locate the specified revision");
     requested(["second"]);
+    let preview, exported, filename;
+    const submit = HTMLFormElement.prototype.submit;
+    const create = URL.createObjectURL, click = HTMLAnchorElement.prototype.click;
+    try {
+      HTMLFormElement.prototype.submit = function() { preview = new FormData(this); };
+      URL.createObjectURL = blob => { exported = blob; return "blob:fixture"; };
+      HTMLAnchorElement.prototype.click = function() { filename = this.download; };
+      button(selected[0], "HTML 预览").click();
+      await settle();
+      check(preview.get("taskId") === "t1" && preview.get("html").includes("共两项通过") &&
+        !preview.get("html").includes("改动汇总") && preview.get("title").includes("未验收"), "Preview used the wrong revision or lost its status");
+      button(selected[0], "导出").click(); await settle();
+      for (const fmt of ["HTML","PDF","DOCX","XLSX"]) check(fits(button(selected[0], fmt)), "Draft menu overflow " + fmt);
+      button(selected[0], "HTML").click(); await settle();
+      const html = await exported.text();
+      check(filename.endsWith(".html") && filename.includes("V2") && html.includes("未验收") && html.includes("共两项通过") &&
+        !html.includes("改动汇总"), "Draft HTML did not preserve version and body");
+      requested(["second"]);
+    } finally {
+      HTMLFormElement.prototype.submit=submit; URL.createObjectURL=create; HTMLAnchorElement.prototype.click=click;
+    }
     app.unmount();
   }
   async function checkAttachments() {
