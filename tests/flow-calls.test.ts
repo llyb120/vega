@@ -29,14 +29,14 @@ test("typed historical receipts only: audit/precheck separate, no false gate/con
   } finally { await store.close(); }
 });
 
-test("running, fallback, precheck, cancellation, incomplete receipts and deletion",async()=>{
+test("running, fallback, cancellation, incomplete receipts and deletion",async()=>{
   const store=await Store.open(":memory:");
   try{
     const id=(await store.newSession({taskId:"t",employeeId:"e"})).id;
     const ctrl=new AbortController(), signal=ctrl.signal;
     let release!:()=>void, notify!:()=>void;
     const wait=new Promise<void>(r=>{release=r}), saved=new Promise<void>(r=>{notify=r});
-    const call=tracedFlowCall(store,id,"precheck",signal,false,notify,async()=>wait);
+    const call=tracedFlowCall(store,id,"audit",signal,false,notify,async()=>wait);
     await saved;assert.equal((await readFlowCalls(store,id)).calls[0].status,"running");
     release();await call;
     await assert.rejects(tracedFlowCall(store,id,"audit",signal,false,()=>{},async()=>{throw Error("private");}));

@@ -54,6 +54,10 @@ const effectiveCanOpenAllTabs = computed(() =>
   props.canOpenAllTabs !== undefined ? !!props.canOpenAllTabs : !props.groupId && !!props.canOpenBrowser,
 );
 const canHandleAttention = computed(() => (props.canApprove !== undefined ? props.canApprove : !props.readonly));
+const liveVersion = computed(() => {
+  const latest = props.task.deliveryVersions?.at(-1);
+  return props.task.status === "running" && !props.task.supplementPending && ["reviewing", "gaps"].includes(latest?.status) ? latest : null;
+});
 const showPartial = computed(() => props.task.partialReport?.kind === "draft" || (props.task.status === "approval" && !!props.task.partialDelivery) ||
   (props.task.status === "stopped" && !!(props.task.reviewHold?.refs?.length || props.task.hasReviewDraft || props.task.partialReport?.text)) ||
   (props.task.status === "review_paused" && (!!props.task.unverifiedDraftVersion || props.task.waitingAssist?.reviewDraft)) ||
@@ -875,7 +879,10 @@ async function runScheduleAction(action) {
     </details>
     <TaskChainTree v-else-if="chainTasks.length > 1" :tasks="chainTasks" :current-id="task.id" :can-rename="!readonly && !!act" @select="emit('select-task', $event)" @rename="renameChainTitle" />
 
-    <section v-if="showPartial && canHandleAttention" class="detail-section draft-report">
+    <DeliveryVersions v-if="liveVersion && canHandleAttention && api" :versions="[liveVersion]" :title="task.title || task.text"
+      :task-id="task.id" :employee-id="employeeId" :api="api" :group-id="groupId" :csrf="csrf"
+      :target-version="liveVersion.id" inline />
+    <section v-else-if="showPartial && canHandleAttention" class="detail-section draft-report">
       <h3><Icon name="file" :size="16" />{{ task.partialOfferVersion ? '已复核的部分交付版本' : '未验收草稿' }} <span>尚未交付</span></h3>
       <p v-if="draftLoading" role="status">正在加载报告…</p>
       <p v-else-if="draftError" role="alert">{{ draftError }} <button type="button" class="sm" @click="loadPartialReport">重试</button></p>

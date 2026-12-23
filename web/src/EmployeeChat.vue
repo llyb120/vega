@@ -247,6 +247,7 @@ const mergedRows = computed(() => {
 
 const foldedRows = computed(() => foldDeliveryVersionMessages(mergedRows.value, {
   taskById: effectiveTaskById.value,
+  reviewing: { topic: activeTopicId.value, session: artifactSession.value, userId: props.userId },
   taskStatus: taskStatus.value,
 }));
 

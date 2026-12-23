@@ -51,7 +51,7 @@ test("heartbeats do not count as output, one timeout retry shared across section
 });
 
 test("a reasoning-only reply may recover once with the same model", async t => {
-  const { requests, attempts, parent } = fixture(t, async (input, _, retry, progress) => {
+  const { requests, attempts } = fixture(t, async (input, _, retry, progress) => {
     progress.select("primary");
     if (input === "started") progress.emit("text_delta", "partial");
     throw Object.assign(Error("empty"), { kind: "empty", emptyKind: "silent_thinking" });
@@ -60,12 +60,6 @@ test("a reasoning-only reply may recover once with the same model", async t => {
     await assert.rejects(requests.request(value, i + 1), /empty/);
   assert.deepEqual(attempts.map(a => [a.section, !!a.emptyRecovery]),
     [[1, false], [1, true], [2, false]]);
-  const pre = new ReviewRequests(parent.signal, async () => {
-    throw Object.assign(Error("empty"), { kind: "empty", emptyKind: "silent_thinking" });
-  }, attempts, true);
-  t.after(() => pre.close());
-  await assert.rejects(pre.request("precheck", 1));
-  assert.equal(attempts.filter(a => a.precheck).length, 1);
 });
 
 test("idle timeout is measured from the last real delta", async t => {
@@ -94,10 +88,10 @@ test("active audit, retry, preview and reference repair can stream past ten minu
     return new Promise(resolve => setTimeout(() => resolve("done"), 675_000));
   };
   const { requests, attempts, tick, parent } = fixture(t, ask);
-  const pre = new ReviewRequests(parent.signal, ask, attempts, true);
-  t.after(() => pre.close());
+  const preview = new ReviewRequests(parent.signal, (raw, signal, retry, progress) => ask(raw, signal, retry, progress, true), attempts);
+  t.after(() => preview.close());
   const all = Promise.all([requests.request("again", 1), requests.request("text", 2),
-    pre.request("pre", 3), requests.repairReferences("repair", 4)]);
+    preview.request("preview", 3), requests.repairReferences("repair", 4)]);
   await tick(0);
   for (let n = 0; n < 33; n++) await tick(20_000);
   await tick(15_000);

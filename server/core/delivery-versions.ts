@@ -10,6 +10,7 @@ import { isUtf8 } from "node:buffer";
 import { sanitizeUserFacingPhaseAuditText } from "../../shared/phase-audit-display";
 import {
   DELIVERY_VERSION_STATUS_LABELS,
+  isFinalDeliveryVersionStatus,
   displayDeliveryVersionBody,
   entriesFromMessage,
   formatDeliveryVersionHeading,
@@ -38,9 +39,10 @@ type Snapshot = {
   group?: string;
   session: string;
   generation?: string;
-  // Only rejected drafts can share a body identity. A subsequently approved
+  // Only unapproved drafts can share a body identity. A subsequently approved
   // delivery must retain the exact final answer and limits.
   draftKey?: string;
+  missing?: string[];
   text: string;
 };
 const KIND = "delivery-version";
@@ -105,30 +107,37 @@ function matches(row: Snapshot, employee: string, task: Task) {
 
 // Called under the task writer lock, after validation against the current scope.
 // Only the immediately preceding version is eligible for reuse (A → B → A).
-export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles, draftBody?: string) {
+export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles, draftBody?: string, missing?: string[]) {
   const session = task.workSession;
   if (!session || !text || task.silent || task.novaVerify || task.schedule?.repeat || task.supplementPending) return;
   const cut = await retiredContext(store, session);
   if (cut?.whole) return;
   const last = task.deliveryVersions?.at(-1);
-  const draftKey = status === "gaps" && draftBody?.trim()
+  const draftKey = (status === "gaps" || status === "reviewing" || status === "unavailable") && draftBody?.trim()
     ? partialDigest([task.revision || 0, task.cycleBoundarySeq || 0, draftBody.trim().replace(/\r\n/g, "\n")]) : undefined;
-  if (last && (last.chars === text.length || (draftKey && last.status === "gaps"))) {
+  const sameReport = draftKey && (last?.status === "gaps" || last?.status === "reviewing" || last?.status === "unavailable");
+  if (last && (status !== "reviewing" || !isFinalDeliveryVersionStatus(last.status)) &&
+      (last.chars === text.length || sameReport)) {
     const prior = await store.object<Snapshot>(KIND, last.id);
     if (prior && matches(prior, employee, task) && prior.session === session && prior.generation === cut?.generation &&
-        (prior.text === text || (draftKey && last.status === "gaps" && draftKey === prior.draftKey)) &&
+        (prior.text === text || (sameReport && draftKey === prior.draftKey)) &&
         (prior.files?.length || 0) === (attachments?.files.length || 0) &&
         !prior.files?.some((file, i) => file.name !== attachments?.files[i].name || file.digest !== attachments?.files[i].digest)) {
       // Leave the published text immutable: retries may paraphrase the summary
       // or add evidence notes without changing the report the user received.
+      if (missing?.length || prior.missing) {
+        const { missing: _previous, ...snapshot } = prior;
+        await store.save(KIND, last.id, { ...snapshot, ...(missing?.length && { missing }) });
+      }
       last.status = status;
       return { version: last, created: false };
     }
   }
+  if (last?.status === "reviewing") last.status = "unavailable";
   const version: DeliveryVersion = { id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status };
   await store.save(KIND, version.id, {
     employee, task: task.id, owner: deliveryOwnerBinding(task.owner?.token), group: task.group?.groupId,
-    session, generation: cut?.generation, ...(draftKey && { draftKey }), text, ...(attachments?.files.length && { files: attachments.files }),
+    session, generation: cut?.generation, ...(draftKey && { draftKey }), ...(missing?.length && { missing }), text, ...(attachments?.files.length && { files: attachments.files }),
   } satisfies Snapshot);
   if (attachments?.files.length) store.afterCommit(() => attachments.committed());
   (task.deliveryVersions ??= []).push(version);
@@ -147,7 +156,7 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
     const source = await store.blobSource(file.blob);
     return source ? { download: { name: file.name, source } } : undefined;
   }
-  return { id: versionId, text: row.text, ...(row.files && { files: row.files.map(({ name, size }) => ({ name, size })) }) };
+  return { id: versionId, text: row.text, ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size }) => ({ name, size })) }) };
 }
 
 export async function removeDeliveryVersions(store: Store, task: Task) {

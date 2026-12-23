@@ -3234,6 +3234,8 @@ export class Employee {
     t.result = recovery.reason;
     t.hadRecovery = true;
     if (kind === "restart") {
+      const interrupted = t.deliveryVersions?.at(-1);
+      if (interrupted?.status === "reviewing") interrupted.status = "unavailable";
       // 服务重启/发版中断使用独立的防重启风暴滑动窗口，不消耗任务自身故障预算；
       // 距上次重启中断超过 10 分钟说明已稳定跨过窗口期，重新开始计数。
       const staleRestart = !recovery.restartStartedAt || now - (recovery.restartLastAt || recovery.restartStartedAt) > RESTART_RECOVERY_WINDOW_MS;
@@ -3483,6 +3485,81 @@ export class Employee {
         void this.store.files.remove(dir, offer.ownerId).catch(() => {}); });
     }
     delete t.unverifiedDraftVersion;
+  }
+
+  private async mayShowReport(t: Task, rows: readonly Readonly<Message>[], git?: GitAuditEvidence) {
+    return !git?.unapprovedHighRisk.length && !t.pendingActionApproval && !t.pendingGitDivergence &&
+      !t.supplementPending && !t.silent && !t.novaVerify && !t.schedule?.repeat &&
+      onlyPreventedActions(t, rows) && await interimEnabled(this.store, t, this.employeeId);
+  }
+
+  private async startReport(task: Task, history: Awaited<ReturnType<typeof modelHistoryRows>>,
+      git: GitAuditEvidence | undefined, audit: DeliveryReview, proposal: string, body: string, files?: VersionFiles) {
+    return this.updateTask(task.id, async t => {
+      audit.assertActive();
+      if (t.status !== "running" || !t.workSession || t.workSession !== task.workSession ||
+          t.group?.groupId !== task.group?.groupId || t.owner?.token !== task.owner?.token ||
+          t.revision !== task.revision || t.planRevision !== task.planRevision ||
+          t.cycleBoundarySeq !== task.cycleBoundarySeq || !await this.mayShowReport(t, history.rows, git) ||
+          (await modelHistoryRows(this.store, t.workSession)).revision !== history.revision) return;
+      const saved = await saveDeliveryVersion(this.store, this.employeeId, t, proposal, "reviewing", files, body);
+      if (saved) return { id: saved.version.id, created: saved.created };
+    }, { schedule: false });
+  }
+
+  private async endInterruptedReport(taskId: string, pending: { id: string; created: boolean }) {
+    await this.updateTask(taskId, async t => {
+      const row = t.deliveryVersions?.find(v => v.id === pending.id);
+      if (row?.status !== "reviewing") return;
+      if (pending.created && !await readDeliveryVersion(this.store, this.employeeId, t, row.id)) {
+        await removeDeliveryVersions(this.store, { ...t, deliveryVersions: [row] });
+        t.deliveryVersions = t.deliveryVersions!.filter(v => v.id !== row.id);
+        if (!t.deliveryVersions.length) delete t.deliveryVersions;
+      } else row.status = "unavailable";
+    }, { schedule: false }).catch(e => console.warn("Failed to settle interrupted review", e));
+  }
+
+  // Coding verification precedes execute("complete"). Show a submitted text
+  // report while it runs, but defer attachments until the normal file checks.
+  async beginCodingReport(task: Task, args: Obj, audit: DeliveryReview) {
+    const sid = task.workSession;
+    if (!sid || args.files?.length || args.preview || args.outlineReviewRetry || !args.evidence?.trim() ||
+        !this.planReady(task, audit) || task.supplementPending || task.pendingActionApproval || task.pendingGitDivergence ||
+        Array.isArray(args.deliverableRefs) && !args.deliverableRefs.length) return;
+    const caveats = validateCaveatsArg(args.caveats);
+    if (!caveats.ok) return;
+    const history = await modelHistoryRows(this.store, sid);
+    const stepOutputs = (task.stepOutputs || []).filter((output: Obj) => output.session === sid);
+    const cited = resolveDeliverable(history.rows, args.deliverableRefs, { ...deliveryWindow(task), stepOutputs,
+      excludeAuto: stepOutputs.map((output: Obj) => output.ref), exactRefs:true, confirmEmpty:task.deliverableNeeded?.emptyGuard });
+    const body = cited.texts.join("\n\n");
+    if (cited.error || !body.trim() || deliveryChoice(body)) return;
+    const git = await this.collectTaskGitAudit(task, [...history.rows]);
+    const proposal = versionText(args.summary || "", body, caveats.caveats);
+    const pending = await this.startReport(task, history, git, audit, proposal, body);
+    if (!pending) return;
+    return async (result?: {value: Obj; codingAdvice?: Message["codingAdvice"]}) => {
+      const ready = result?.value.code === "coding_review_ready";
+      const gaps = result?.value.code === "coding_verifier_gaps";
+      const missing = result?.codingAdvice?.findings?.filter(f => f.status !== "aligned").map(f => f.id + " " + f.note) || [];
+      const updated = await this.update(async state => {
+        const t = state.tasks.find(row => row.id === task.id);
+        if (!t || t.deliveryVersions?.at(-1)?.id !== pending.id || t.deliveryVersions.at(-1)?.status !== "reviewing" ||
+            t.status !== "running" || t.workSession !== sid || codingAdviserScope(t) !== codingAdviserScope(task) ||
+            t.owner?.token !== task.owner?.token || t.group?.groupId !== task.group?.groupId ||
+            !await this.mayShowReport(t, history.rows, git) || !await readDeliveryVersion(this.store, this.employeeId, t, pending.id)) return false;
+        const saved = await saveDeliveryVersion(this.store, this.employeeId, t, proposal,
+          ready ? "draft" : gaps ? "gaps" : "unavailable", undefined, body, missing);
+        if (!ready && saved && result) {
+          const v = saved.version;
+          await this.upsertDeliveryHistoryNotice(t.group ? undefined : state.chatSession, t,
+            { id: v.id, number: v.number, status: v.status, at: v.at,
+              text: gaps ? "实现验证发现待核查项，完整报告已保留。" : "实现验证未完成，完整报告已保留。" }, {});
+        }
+        return !!saved;
+      });
+      if (!updated) await this.endInterruptedReport(task.id, pending);
+    };
   }
 
   // A blocked V2 coding proposal may produce information, not a completion
@@ -5023,6 +5100,7 @@ export class Employee {
     let reviewedMemories: PendingMemory[] = [];
     let stagedStepOutput: StagedStepOutput | undefined;
     let stagedCommitted = false;
+    let reviewing: { id: string; created: boolean } | undefined;
     let preGitAudit: GitAuditEvidence | undefined;
     let prePhaseAudit: TaskPhaseAudit | undefined;
     try {
@@ -5137,6 +5215,12 @@ export class Employee {
               }
               // Only review a valid, deliverable proposal. No provider I/O or staged files inside the commit transaction.
               if (execOpts?.deliveryReview) {
+                const proposal = versionText(summaryRaw, deliverableRaw || evidence,
+                  proposedPartial?.caveats ?? caveatsCheck.caveats, versionFiles);
+                // A preview grants no approval and is never a delivery receipt.
+                if (preHistory && (deliverableRaw || versionFiles.files.length))
+                  reviewing = await this.startReport(current, preHistory, preGitAudit, execOpts.deliveryReview,
+                    proposal, deliverableRaw || summaryRaw, versionFiles);
                 const verdict = await execOpts.deliveryReview.check(current, sessionRows, {
                   ...(!proposedPartial && reviewedMemories.length && { memoryCandidates: reviewedMemories.map(({ id, input }) =>
                     ({ id, claim: input.claim, evidence: input.evidence?.slice(0, 400) })) }),
@@ -5218,8 +5302,6 @@ export class Employee {
                       };
                     }
                   }
-                  const proposal = versionText(summaryRaw, deliverableRaw || evidence,
-                    proposedPartial?.caveats ?? caveatsCheck.caveats, versionFiles);
                   const paused = await this.update(async s => {
                     const t = this.authorize(s, caller, a)!;
                     execOpts.deliveryReview!.assertActive();
@@ -5232,11 +5314,9 @@ export class Employee {
                       refs:cited.refs, body:partialDigest([cited.refs,cited.texts]),
                       generation:(await retiredContext(this.store,t.workSession))?.generation,
                     };
-                    const shareable = !preGitAudit?.unapprovedHighRisk.length && !gitUnapproved.length &&
-                      !t.pendingActionApproval && !t.pendingGitDivergence && !Object.keys(t.blockedActions || {}).length &&
-                      !t.silent && !t.novaVerify && !t.schedule?.repeat && await interimEnabled(this.store, t, this.employeeId);
+                    const shareable = await this.mayShowReport(t, sessionRows, preGitAudit);
                     const saved = shareable ? await saveDeliveryVersion(this.store, this.employeeId, t, proposal,
-                      unavailable ? "unavailable" : "gaps", versionFiles, deliverableRaw || summaryRaw) : undefined;
+                      unavailable ? "unavailable" : "gaps", versionFiles, deliverableRaw || summaryRaw, verdict.missing) : undefined;
                     const questions = shareable && !proposedPartial ? deliveryQuestions(deliverableRaw) : [];
                     if (!unavailable) {
                       const previous = t.reviewFailures?.scope === failureScope ? t.reviewFailures : undefined;
@@ -5265,10 +5345,11 @@ export class Employee {
                       // No raw draft or undocumented worker assertion can become a receipt.
                       const excerpt = "interim" in verdict ? verdict.interim : undefined;
                       let interim: InterimDelivery | undefined;
-                      if (shareable && !proposedPartial && excerpt && canOfferInterim(t) && !(t.schedule && !t.scheduleTemplateId)) {
+                      const previewOnly = Object.keys(t.blockedActions || {}).length ? true : undefined;
+                      if (shareable && !proposedPartial && excerpt && canOfferInterim(t, previewOnly) && !(t.schedule && !t.scheduleTemplateId)) {
                         const source = await this.store.session(t.workSession);
                         const proofSeq = await codingInterimBound(this.store,t,source,sessionRows);
-                        const next = makeInterim(t, excerpt, Date.now(), undefined, proofSeq);
+                        const next = makeInterim(t, excerpt, Date.now(), previewOnly, proofSeq);
                         next.retainedFence = await partialFence(this.store,this.employeeId,s.ownerId,t,"",[]);
                         const prior = currentInterim(t);
                         t.interimDelivery = next;
@@ -5276,7 +5357,7 @@ export class Employee {
                       } else delete t.interimDelivery;
                       // The waiting/approval and final receipts below already carry the version.
                       // For an ongoing repair, post one reply even if the evidence did not change.
-                      if (!holding && (saved?.created || interim)) {
+                      if (!holding && (saved || interim)) {
                         const progress = interim ? interimText(interim) + "\n\n正在继续补证，有新结论会再交付。"
                           : "已保存报告草稿，正在继续补证。可在产物里查看这一版。";
                         const body = progress + (questions.length
@@ -7161,6 +7242,9 @@ export class Employee {
       }
       throw e;
     } finally {
+      // An interrupted review must not leave a permanent live badge. A
+      // withdrawn source cannot leave a new snapshot or an attachment grant.
+      if (reviewing && current) await this.endInterruptedReport(current.id, reviewing);
       await versionFiles.cleanup(this.store);
     }
   }

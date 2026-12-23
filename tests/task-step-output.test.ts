@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import ts from "typescript";
 import { redactMessageForViewer } from "../server/core/user-config";
 import { check, Auth } from "../server/core/auth";
+import { BOT_ARCHIVE } from "../server/core/bot-sharing";
 import { chatHistory, withoutStepOutputs } from "../server/core/chat-page";
 import { Store } from "../server/core/store";
 import { Engine } from "../server/core/engine";
@@ -371,7 +372,8 @@ test("群聊成员能看到步骤产物但不能取得私有会话引用，产�
     const fragment = source.slice(source.indexOf("function slimMessage("), source.indexOf("async function sessionRecord(")) +
       source.slice(source.indexOf("async function groupRoute("));
     const javascript = ts.transpileModule(fragment, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-    const route = new Function("app", "check", "chatHistory", "withoutStepOutputs", "redactMessageForViewer", javascript + "\nreturn groupRoute;")(() => ({ engine, store }), check, chatHistory, withoutStepOutputs, redactMessageForViewer);
+    const route = new Function("app", "check", "chatHistory", "withoutStepOutputs", "redactMessageForViewer", "BOT_ARCHIVE",
+      javascript + "\nreturn groupRoute;")(() => ({ engine, store }), check, chatHistory, withoutStepOutputs, redactMessageForViewer, BOT_ARCHIVE);
     const call = (parts: string[], user: any, query = "") => route(["groups", group.id, ...parts], "GET", {}, { user }, new URLSearchParams(query));
     const page = await call(["messages"], guest, "limit=200&stepSummaries=1");
     const card = page.messages.find((row: any) => row.stepOutput);

@@ -2246,7 +2246,7 @@ function inventoryTurn(turn: number) {
   });
 }
 
-test("precheck runs alongside the worker, keeps a separate prefix and does not approve the final report", { timeout: 15000 }, async () => {
+test("a half-finished broad inventory triggers no audit, final sees both original receipts", { timeout: 15000 }, async () => {
   const ready = await fixture();
   const { store, engine, add, segment } = ready;
 
@@ -2255,10 +2255,8 @@ test("precheck runs alongside the worker, keeps a separate prefix and does not a
   const config = await store.get<any>("config", {});
   config.provider.p.models.light.limit.output = 32000;
   await store.put("config", config);
-  let main = 0, scanned = false, overlap = false;
+  let main = 0, scanned = false;
   const prefixes = new Set<string>();
-  let started!: () => void;
-  const done = new Promise<void>(resolve => { started = resolve; });
   try {
     engine.providers.chat = async (_model, system, rows, defs, _signal, _emit, _id, key, _defer, _scope, scene) => {
       if (scene === "delivery-precheck" || scene === "delivery-review") {
@@ -2266,21 +2264,16 @@ test("precheck runs alongside the worker, keeps a separate prefix and does not a
         limits.push(_model.maxOutputTokens);
         routes.push(String(scene) + "/" + String(key).split(":")[0]);
         assert.equal(defs.length, 0);
-        if (scene === "delivery-precheck") {
-          overlap = main === 4;
-          started();
-          return approveTestReceipts(rows);
-        }
-        // Finishing the inventory added six anchors to tsconfig. Only the unchanged package receipt is reusable.
-        scanned = input.prechecked?.length === 1 && input.receipts.some((r: any) =>
-          r.ref === input.prechecked[0] && r.covers?.some((c: any) => c.id === "vega"));
+        scanned = main === 6 && !system.includes("verifiedRefs") && !("prechecked" in input) && !("finalCheck" in input) &&
+          input.mainCoverage?.verified === 12 && ["vega", "strict"].every(id => input.receipts.some((r: any) => r.covers?.some((c: any) => c.id === id)));
         return approveTestReceipts(rows);
       }
       prefixes.add(JSON.stringify([system, key, defs]));
       const progress = inventoryTurn(++main);
       if (progress) return progress;
       if (main === 4) {
-        await Promise.race([done, new Promise(resolve => setTimeout(resolve, 6000))]);
+        await new Promise(resolve => setTimeout(resolve, 3300));
+        assert.deepEqual(routes, []);
         return call("notes", "task_brief", { op: "read" });
       }
       if (main === 6) return completed(rows);
@@ -2289,23 +2282,55 @@ test("precheck runs alongside the worker, keeps a separate prefix and does not a
     const task = await segment(await add("盘点两份配置文件中的十二项设置"));
     const messages = await store.messages(task.workSession);
     assert.equal(task.status, "done");
-    assert(overlap);
     assert(scanned);
-    assert.deepEqual(routes, ["delivery-precheck/audit-pre", "delivery-review/audit"]);
-    assert.deepEqual(limits, [32000, 32000]);
+    assert.deepEqual(routes, ["delivery-review/audit"]);
+    assert.deepEqual(limits, [32000]);
     assert.equal(prefixes.size, 1);
     assert.equal(messages.filter(r => r.role === "user").length, 1);
     const diagnostics = messages.find(r => r.name === "task_complete")?.diagnostics;
-    assert.equal(diagnostics?.asyncPrecheck?.batches, 1);
-    assert(messages.find(r => r.name === "task_brief" && r.callId === "notes")?.text?.includes("异步预审进度"));
-    const attempts = diagnostics?.deliveryReview;
-    assert.equal(attempts?.length, 2);
-    assert.equal(attempts?.[0].precheck, true);
-    assert.equal(attempts?.[1].reusedReceipts, 1);
+    assert(diagnostics && !("asyncPrecheck" in diagnostics));
+    const notes = messages.find(r => r.name === "task_brief" && r.callId === "notes");
+    assert(notes && !notes.text?.includes("异步预审进度"));
+    assert.equal(diagnostics.deliveryReview?.length, 1);
+    assert.equal(diagnostics.deliveryReview[0].outcome, "received");
   } finally { await engine.close(); await store.close(); }
 });
 
-test("small browser inventory goes straight to final audit even when the worker exceeds the precheck timer", { timeout: 20000 }, async () => {
+test("a long step report stays available without a model review until submission", {timeout: 15000}, async () => {
+  const ready = await fixture();
+  const { store, engine, add, segment } = ready;
+  const calls: string[] = [];
+  let turn = 0;
+  try {
+    engine.providers.chat = async (_model, _system, rows, _defs, _signal, _emit, _id, _key, _defer, _scope, scene) => {
+      if (scene === "delivery-precheck" || scene === "delivery-review") {
+        calls.push(scene);
+        return approveTestReceipts(rows);
+      }
+      turn++;
+      if (turn <= 2) return inventoryTurn(turn)!;
+      if (turn === 3) {
+        const refs = rows.filter(r => r.name === "read" && r.role === "tool").map(r => "main#" + r.seq);
+        return call("report", "task_progress", {
+          message: "两份配置已整理", plan: [{ content: "核实配置", status: "completed" }],
+          stepOutput: { step: 1, text: refs.join(" ") + "\n" + "核对 package.json 的 vega 和 tsconfig.json 的 ES2023。".repeat(145) },
+        });
+      }
+      if (turn === 4) {
+        await new Promise(resolve => setTimeout(resolve, 3300));
+        assert.deepEqual(calls, []);
+        return completed(rows);
+      }
+      throw Error("unexpected extra turn");
+    };
+    const task = await segment(await add("核对两份配置并给出独立的步骤报告"));
+    assert.equal(task.status, "done");
+    assert(task.stepOutputs?.[0]?.text?.length > 6000);
+    assert.deepEqual(calls, ["delivery-review"]);
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("a long browser phase report goes directly to the final audit with its coverage intact", { timeout: 20000 }, async () => {
   const ready = await fixture();
   const { store, engine, add, segment } = ready;
 
@@ -2335,16 +2360,19 @@ test("small browser inventory goes straight to final audit even when the worker 
           return call("coverA", "task_brief", { op:"coverage", items:[{ id:"A", status:"verified", evidence:"A active 1214" }] });
         }
         if (turn === 3) {
-          await new Promise(resolve => setTimeout(resolve, 3200));
           return call("openB", "browser_tabs", { action:"open", url:urls[1] });
         }
         if (turn === 4) return call("coverB", "task_brief", { op:"coverage",
           items:[{ id:"B", status:"verified", evidence:"B active 1214" }], review:"独立核对两页" });
-        return { role:"assistant", text:"records ".repeat(490) + "\n| A and B | 1214 |" };
+        return { role:"assistant", text:"records ".repeat(800) + "\n| A and B | 1214 |" };
       }
       if (++main === 1) return call("browse", "delegate", { task:"核对两页", scene:"computer", scope:"versions", coverage:true });
       delivered ||= rows.some(m => m.text?.includes("| A and B | 1214 |"));
-      if (main === 2) return verified();
+      if (main === 2) {
+        await new Promise(resolve => setTimeout(resolve, 3300));
+        assert.equal(inputs.length + finals.length, 0);
+        return verified();
+      }
       if (main < 6) return completed(rows);
       throw Error("Unexpected turn");
     };
@@ -2435,7 +2463,7 @@ test("only an explicit authorized close of a review hold stops it and keeps its 
   } finally { await engine.close(); await store.close(); }
 });
 
-test("precheck and final use the same configured effort and never rotate to another judge", { timeout: 15000 }, async () => {
+test("the final audit keeps configured effort and never rotates to another judge", { timeout: 15000 }, async () => {
   const ready = await fixture();
   const { store, engine, add, segment } = ready;
 
@@ -2445,20 +2473,17 @@ test("precheck and final use the same configured effort and never rotate to anot
   config.scenes.audit = ["p/code", "p/failed"];
   await store.put("config", config);
   const attempts: unknown[] = [];
-  let main = 0, release!: () => void;
-  const started = new Promise<void>(resolve => { release = resolve; });
+  let main = 0;
   try {
     engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-precheck" || scene === "delivery-review") {
         attempts.push([scene, model.selection, model.options.reasoningEffort, model.maxOutputTokens]);
-        if (scene === "delivery-precheck") release();
         if (model.selection === "p/code") throw Error("unavailable");
         return approveTestReceipts(rows);
       }
       const progress = inventoryTurn(++main);
       if (progress) return progress;
       if (main === 4) {
-        await started;
         return call("notes", "task_brief", { op:"read" });
       }
       if (main === 6) return completed(rows);
@@ -2467,7 +2492,6 @@ test("precheck and final use the same configured effort and never rotate to anot
     const task = await segment(await add("盘点两份配置文件中的十二项设置"));
     assert.equal(task.status, "waiting");
     assert.deepEqual(attempts, [
-      ["delivery-precheck", "p/code", "high", 8192],
       ["delivery-review", "p/code", "high", 8192],
     ]);
     assert.equal((await store.get<any>("config", {})).provider.p.models.code.options.reasoningEffort, "high");

@@ -1,8 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { EarlyReview } from "../server/core/early-review";
-import { mainCoverage } from "../server/core/phase-context";
-import { buildCoverageSummary } from "../server/core/coverage";
+import { fixturePacket } from "./model-text-fixture";
 import { decisionFields, DeliveryReview, parseDecision } from "../server/core/delivery-review";
 import { parseReviewText, parsePreviewText, parseReferenceText } from "../server/core/review-text";
 import { ReviewReferences } from "../server/core/review-references";
@@ -45,7 +43,7 @@ test("audit text response carries all existing decision fields, preserves prose 
   assert.throws(()=>parseReviewText(pass().replace("END","EXCLUDED\tG1\twithdrawn\nRESOLVED\tG1\tR1\nEND")));
   assert.throws(()=>parseReviewText(pass().replace("R1","R1\tR1")));
 
-  assert.deepEqual(parseReviewText("REVIEW\tFAIL\nBASIS\treceipts\nREFS\nMISSING\tgap\nVERIFIED_REF\tR1\nEND",true).verifiedRefs,["R1"]);
+  assert.throws(()=>parseReviewText("REVIEW\tFAIL\nBASIS\treceipts\nREFS\nMISSING\tgap\nVERIFIED_REF\tR1\nEND"));
   for(const raw of [pass().replace("\nEND",""),pass()+"\nGARBAGE",pass().replace("END","BASIS\tanswer\nEND"),
     pass().replace("END","MISSING\tgap\nEND"),pass().replace("END","FAKE\tR1\nEND"),fail.replace("LIMIT\t1","LIMIT\t2"),
     '{"passed":true,"basis":"receipts","refs":["R1"],"missing":[]}',"\n"+pass(),pass().replace("R1","R1\u0000")])
@@ -93,6 +91,35 @@ test("review checks real frame receipts and refuses malformed or historical text
   assert.equal(parseDecision(decisionFields('{"passed":true,"basis":"receipts","refs":["main#2"],"missing":[]}'),new Set(["main#2"]),[],"").passed,true);
 });
 
+test("text review carries every gap and rechecks fresh evidence without a precheck",async t=>{
+  const store=await Store.open(":memory:");
+  t.after(()=>store.close());
+  const session=await store.newSession({taskId:"task",ownerId:"alice",employeeId:"agent",asyncCoordinator:true,modelTextV1:true});
+  const task:Task={id:"task",text:"检查两份数据",workSession:session.id,profile:"lightweight",status:"running",createdAt:Date.now(),cwd:process.cwd(),owner:{token:"alice",name:"Alice"}};
+  const fact="第一份共七条。";
+  const gaps=Array.from({length:15},(_,i)=>"另需核实第 "+(i+1)+" 项数据");
+  const delivery={summary:"数量核对",body:fact+"\n其余待核对。",evidence:"原始记录",files:[],waived:[]};
+  const rows:Message[]=[{role:"tool",seq:1,name:"read",text:fact}];
+  const inputs:any[]=[];
+  const review=new DeliveryReview(store,session,new AbortController().signal,async packet=>{
+    const input=fixturePacket(packet);
+    inputs.push(input);
+    if(inputs.length===1)return ["REVIEW\tFAIL","BASIS\treceipts","REFS",...gaps.map(g=>"MISSING\t"+g),
+      "VERIFIED_CLAIM\t"+fact+"\tR1","FACT\t"+fact+"\tR1",...gaps.map((g,i)=>"LIMIT\t"+(i+1)+"\t"+g),"END"].join("\n");
+    return pass(input.receipts.find((p:any)=>p.ref==="main#2").cite);
+  },new Redactor());
+  const first=await review.check(task,rows,delivery);
+  assert.deepEqual(first.missing,gaps);
+  assert.deepEqual("interim" in first && first.interim?.limits,gaps);
+  rows.push({role:"tool",seq:2,name:"read",text:"其余十五项的原始检查结果"});
+  const next=await review.check(task,rows,delivery);
+  assert.equal(inputs.length,2);
+  assert.deepEqual(inputs[1].priorGaps,gaps);
+  assert.deepEqual(inputs[1].unchangedClaims,[{text:fact,refs:["main#1"]}]);
+  assert.deepEqual(inputs[1].newRefs,["main#2"]);
+  assert(next.passed);
+});
+
 test("real engine audit provider boundary sends text for a new task and accepts only text verdict",async()=>{
   const db=await Store.open(":memory:"),dir=await mkdtemp(join(tmpdir(),"vega-audit-text-"));
   const engine=await Engine.create(db,new Catalog(db,new Subscriptions(db,"")),new Chrome(db,new ChromeBridge(),"" ));
@@ -137,7 +164,7 @@ test("coding preview text uses current receipt and all missing-limit labels with
   const candidate={scope:"current",reviewKey:"current",omitted:omissions,receipts:[{ref:"main#1",kind:"implementation" as const,detail:"export const answer = 42"}]};
   try{
     for(const reply of ["PREVIEW\tSAFE\nFACT\tA source declaration was inspected.\tR1\nLIMIT\t1\tWorker remains unchecked.\nEND","PREVIEW\tSAFE\nFACT\tA source declaration was inspected.\tR99\nLIMIT\t1\tWorker remains unchecked.\nEND","PREVIEW\tSAFE\nFACT\tA source declaration was inspected.\tR1\nEND"]){
-      const review=new DeliveryReview(store,session,new AbortController().signal,async (packet,_signal,_retry,_progress,_precheck,preview)=>{
+      const review=new DeliveryReview(store,session,new AbortController().signal,async (packet,_signal,_retry,_progress,preview)=>{
         assert.equal(preview,true);
         assert.throws(()=>JSON.parse(packet));
         assert.match(packet,/export const answer = 42/);
@@ -149,31 +176,6 @@ test("coding preview text uses current receipt and all missing-limit labels with
       else assert.equal(result,undefined);
     }
   }finally{await store.close();}
-});
-
-test("text precheck request retains only explicitly verified in-batch receipts",async t=>{
-  const store=await Store.open(":memory:");
-  const session=await store.newSession({taskId:"task",employeeId:"agent",ownerId:"alice",asyncCoordinator:true,modelTextV1:true});
-  const task:Task={id:"task",text:"Verify collected values",status:"running",createdAt:Date.now(),cwd:process.cwd(),owner:{token:"alice",name:"Alice"},profile:"lightweight",workSession:session.id};
-  store.employeeTask=async()=>({employee:"agent",task});
-  let called=0;
-  const early=new EarlyReview(store,session,new AbortController().signal,async (packet,_signal,_retry,_progress,precheck)=>{
-    called++;
-    assert.equal(precheck,true);assert.throws(()=>JSON.parse(packet));assert.match(packet,/value-0/);
-    return "REVIEW\tFAIL\nBASIS\treceipts\nREFS\nMISSING\tOne gap.\nVERIFIED_REF\tR1\nEND";
-  },new Redactor());
-  try{
-    t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.now()});
-    for(let i=0;i<12;i++)await store.append(session.id,{role:"tool",name:"read",text:"value-"+i+"."});
-    const items=Array.from({length:14},(_,i)=>i<8?{id:String(i),status:"verified" as const,evidence:"value-"+i+"."}:{id:String(i)});
-    const summary=buildCoverageSummary(await mainCoverage(store,session,task,{items}));
-    early.observe(session,[{id:"c",name:"task_brief",arguments:{op:"coverage",items:[{status:"verified"}]}}],[{value:summary}]);
-    t.mock.timers.tick(3000);
-    for(let i=0;i<20;i++)await store.session(session.id);
-    assert.equal(called,1);
-    assert.equal(early.progress.checkedReceipts,1);
-    assert.match(early.notice(),/One gap/);
-  }finally{await early.close();await store.close();}
 });
 
 test("text multi-section final audit retains >16k tail and resolves R1 against each section's own receipts",async()=>{
@@ -227,13 +229,11 @@ test("text multi-section final audit retains >16k tail and resolves R1 against e
 test("historical audit system prompts are byte stable and text prompts require the explicit record protocol",async()=>{
   const {createHash}=await import("node:crypto");
   const {DELIVERY_REVIEW_RULES, DELIVERY_REVIEW_TEXT_RULES, CODING_PREVIEW_RULES, CODING_PREVIEW_TEXT_RULES}=await import("../server/core/delivery-review");
-  const {PRECHECK_RULES, PRECHECK_TEXT_RULES}=await import("../server/core/early-review");
-  assert.deepEqual([DELIVERY_REVIEW_RULES,CODING_PREVIEW_RULES,PRECHECK_RULES].map(s=>createHash("sha256").update(s).digest("hex")),[
+  assert.deepEqual([DELIVERY_REVIEW_RULES,CODING_PREVIEW_RULES].map(s=>createHash("sha256").update(s).digest("hex")),[
     "8748c9e09284f47a4ba473fdf0c836cc3a0200ebb6c16126e6e1caa2867a8b98",
     "263928bfd12ea8e150d1dd1d1e198b817fbbe095feaf8ceab717b57edf38fe95",
-    "13000f55cd61025b813f2d5faef41a96f281f1501e514645d990c3b3c63d6bf0"
   ]);
-  for(const prompt of [DELIVERY_REVIEW_TEXT_RULES,CODING_PREVIEW_TEXT_RULES,PRECHECK_TEXT_RULES]){
+  for(const prompt of [DELIVERY_REVIEW_TEXT_RULES,CODING_PREVIEW_TEXT_RULES]){
     assert.match(prompt,/最后一行必须为 END/);
     assert.doesNotMatch(prompt,/仅返回 JSON|返回纯 JSON|\{"passed":|\{"safe":/);
   }
