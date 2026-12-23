@@ -151,7 +151,7 @@ export type EmployeeBond = {
   recentTurns?: number[];
   lastSignal?: { digest: string; repeats: number };
   stickersMuted?: boolean;
-  lastSticker?: { at: number; turn: number; date: string; count: number; kind: StickerKind };
+  lastSticker?: { at: number; turn: number; kind: StickerKind };
   tasksDone: number;
   tasksFailed: number;
   userMoodDelta: {
@@ -983,7 +983,7 @@ function applyInactivityDecay(soul: EmployeeSoul, bond: EmployeeBond, now: numbe
 }
 
 /** Called inside the same transaction as the message append. A retry or a history read
- * cannot reroll the visual, and a failed append cannot consume the user's allowance. */
+ * cannot reroll the visual, and a failed append cannot suppress the next reaction. */
 export async function reserveChatSticker(
   store: Store, employeeId: string, userId: string, avatar: string | undefined, kind: StickerKind,
   now = Date.now(), roll = Math.random(),
@@ -998,9 +998,7 @@ export async function reserveChatSticker(
   const pixel = resolvePixelAvatar(avatar, employeeId);
   const role = PIXEL_AVATAR_ROLES.find(r => r.id === pixel.role);
   if (!role) return;
-  const date = beijingDateTime(now).slice(0, 10);
-  const count = bond.lastSticker?.date === date ? bond.lastSticker.count + 1 : 1;
-  bond.lastSticker = { at: now, date, count, turn: bond.totalTurns, kind };
+  bond.lastSticker = { at: now, turn: bond.totalTurns, kind };
   await store.save(BOND_KIND, key, bond);
   return { role: role.id, kind };
 }

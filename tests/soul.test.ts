@@ -463,7 +463,16 @@ test("a DM reaction survives history exactly once without entering later model c
     assert.deepEqual(rows[0].sticker, { role: "coder", kind: "thanks" });
     assert.equal(rows[1].sticker, undefined);
     assert.equal(rows[0].text, "能帮上忙就好。");
-    assert.equal((await ensureBond(store, bot.id, owner, true)).lastSticker?.count, 1);
+    assert.equal((await ensureBond(store, bot.id, owner, true)).lastSticker?.turn, 1);
+    // New social moments are eligible, even in the same minute on the same day.
+    answer = "耶，拿下！";
+    await engine.run(chat.id, { role: "user", text: "终于搞定了！", actorId: owner });
+    answer = "我来核对。";
+    await engine.run(chat.id, { role: "user", text: "谢谢，不过还有个问题", actorId: owner });
+    answer = "晚安，做个好梦。";
+    await engine.run(chat.id, { role: "user", text: "明天见！", actorId: owner });
+    const replies = (await store.messages(chat.id)).filter(row => row.role === "assistant");
+    assert.deepEqual(replies.map(row => row.sticker?.kind), ["thanks", undefined, "cheer", undefined, "cozy"]);
   } finally {
     await engine.close();
     await store.close();

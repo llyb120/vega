@@ -69,7 +69,7 @@ test("familiarity, individual preference and mood constrain the reaction indepen
   assert(stickerChance("cozy", soul, friend, { ...happy, id: "tired" }, now) > 0);
 });
 
-test("reply reservation is atomic and rate limited by elapsed time, turns and Beijing day", async t => {
+test("DM stickers suppress bursts and retries without a daily quota or a mandatory cooldown", async t => {
   const store = await Store.open(":memory:");
   t.after(() => store.close());
   await store.save(SOUL_KIND, employeeId, soul);
@@ -86,15 +86,24 @@ test("reply reservation is atomic and rate limited by elapsed time, turns and Be
     throw Error("append failed");
   }), /append failed/);
   assert.deepEqual(await reserve(0, "thanks"), { role: "chef", kind: "thanks" });
-  await turns(9);
-  assert.equal(await reserve(31, "cozy"), undefined);
-  await turns(10);
-  assert.equal(await reserve(29, "cozy"), undefined);
-  assert.equal(await reserve(30, "thanks"), undefined);
-  assert.ok(await reserve(30, "cozy"));
-  await turns(20);
-  assert.equal(await reserve(61, "cheer"), undefined);
-  assert.ok(await reserve(14 * 60, "cozy"));
+  await turns(1);
+  assert.equal(await reserve(0.1, "cozy"), undefined); // never back to back in a burst
+  await turns(2);
+  assert.equal(await reserve(0.2, "thanks"), undefined); // too soon for the same sticker
+  assert.ok(await reserve(0.2, "cheer")); // new moment, no ten-turn or thirty-minute wait
+  await turns(4);
+  assert.ok(await reserve(0.5, "thanks")); // third one today
+  await turns(5);
+  assert.ok(await reserve(8, "thanks")); // even the same sticker fits after a pause
+  assert.equal(await reserve(80, "cozy"), undefined); // delayed retry of an already saved reply
+
+  // Older bonds contain a day counter. It must not suppress a new turn or get persisted again.
+  const old = await ensureBond(store, employeeId, ownerId, true);
+  await store.save(BOND_KIND, key, { ...old, totalTurns: 6,
+    lastSticker: { ...old.lastSticker, count: 2, date: "2026-12-18" } });
+  assert.ok(await reserve(85, "cozy"));
+  assert.deepEqual((await ensureBond(store, employeeId, ownerId, true)).lastSticker,
+    { at: now + 85 * 60_000, turn: 6, kind: "cozy" });
 });
 
 test("signals, chat preferences, overload and task outcomes stay with the person concerned", async t => {
