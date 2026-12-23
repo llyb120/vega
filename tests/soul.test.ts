@@ -438,3 +438,34 @@ test("moodToWeather and employeeMoodWeather map all 16 moods and personalize per
     await store.close();
   }
 });
+
+test("a DM reaction survives history exactly once without entering later model context", async t => {
+  const { store, engine } = await createFixture();
+  try {
+    const owner = "owner";
+    const bot = await engine.employee.create({ name: "小夜", avatar: "pixel:coder:blue" }, owner);
+    const employee = await engine.employee.for(bot.id);
+    const chat = await employee.chat(owner);
+    const soul = await ensureSoul(store, bot.id);
+    await store.save(SOUL_KIND, bot.id, { ...soul, traits: [], personality: "sunshine",
+      baseline: PERSONALITIES.sunshine.baseline, mood: { valence: 8, arousal: 7, updatedAt: Date.now() } });
+    let answer = "能帮上忙就好。";
+    engine.providers.chat = async (_model, _system, rows) => {
+      assert(!rows.some(row => row.sticker));
+      return { role: "assistant", text: answer, model: "fixture/model", sticker: { role: "chef", kind: "laugh" } };
+    };
+    t.mock.method(Math, "random", () => 0.01);
+    await engine.run(chat.id, { role: "user", text: "谢谢你！", actorId: owner });
+    answer = "晚安，做个好梦。";
+    await engine.run(chat.id, { role: "user", text: "晚安！", actorId: owner });
+    const rows = (await store.messages(chat.id)).filter(row => row.role === "assistant");
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows[0].sticker, { role: "coder", kind: "thanks" });
+    assert.equal(rows[1].sticker, undefined);
+    assert.equal(rows[0].text, "能帮上忙就好。");
+    assert.equal((await ensureBond(store, bot.id, owner, true)).lastSticker?.count, 1);
+  } finally {
+    await engine.close();
+    await store.close();
+  }
+});
