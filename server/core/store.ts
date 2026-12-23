@@ -320,6 +320,8 @@ export type Session = {
   readerIds?: string[];
   /** Member-specific DM. Never interchangeable with the BOT owner's personal session. */
   botUserId?: string;
+  /** Only present if this owner DM was created during a group migration. */
+  botMigrationId?: string;
   /** A group chat's own session (no employee), or a member employee's session inside that group. */
   groupId?: string;
   /** Originating group id when a task work/computer/phase session was dispatched from a group chat (kept distinct from groupId). */

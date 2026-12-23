@@ -14,6 +14,7 @@ import authMiddleware from "../server/middleware/auth";
 import apiHandler from "../server/routes/api/[...path]";
 import { sleep } from "../server/core/util";
 import { BOT_ARCHIVE, migrateBotGroups, getShare } from "../server/core/bot-sharing";
+import { BOT_RESTORED, botMigration, rollbackBotGroups } from "../server/core/bot-group-migration";
 import { eventAllowed } from "../server/core/http-auth";
 import { tagGroups } from "../web/src/task-tags.js";
 
@@ -288,6 +289,7 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     await migrateBotGroups(store);
     const ownerDM = (await worker.profile()).chatSession;
     assert.ok(ownerDM);
+    assert.equal((await store.session(ownerDM)).botMigrationId, (await botMigration(store))!.id);
     await migrateBotGroups(store);
     assert.equal((await worker.profile()).chatSession, ownerDM);
     assert.equal((await employee.profile()).chatSession, myChat);
@@ -382,7 +384,13 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     await migrateBotGroups(store);
     await migrateBotGroups(store);
     const merged = (await getShare(store, await employee.profile()))!;
-    assert.deepEqual(merged.members, existing.members);
+    const grants = (members: typeof merged.members) => members.map(({ migration, ...grant }) => grant);
+    assert.deepEqual(grants(merged.members), grants(existing.members));
+    const automatic = merged.members.find(m => m.userId === observer.id)!.migration!;
+    assert.equal(new Set(automatic.groups).size, rooms.length + 1);
+    assert.deepEqual(new Set(automatic.groups), new Set([old.id, ...merged.sources.filter(id => !existing.sources.includes(id))]));
+    assert.equal(merged.members.find(m => m.userId === alice.id)?.migration, undefined);
+    assert.equal(merged.members.find(m => m.userId === bob.id)?.migration, undefined);
     assert.equal(merged.sources.length, existing.sources.length + rooms.length);
     assert.equal((await get(base + "/experience")).users.filter((u: any) => u.id === alice.id).length, 1);
     const experience = await get(base + "/experience?userId=" + alice.id + "&q=同一条请求");
@@ -421,5 +429,99 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     const alerts = (await get(base)).alerts;
     for (const { id } of rooms)
       assert.deepEqual(alerts.filter((a: any) => a.taskId === id).map((a: any) => a.text), ["结论" + id, "协助" + id]);
+  });
+
+  await t.test("preview and undo one tagged migration, keeping manual decisions and subsequent work", async () => {
+    headers = owner;
+    const batch = (await botMigration(store))!;
+    assert.ok(batch.id && batch.startedAt);
+    assert.equal((await get("/bootstrap")).legacyGroups, false);
+    const marker = await store.object(BOT_ARCHIVE, old.id);
+    assert.equal(marker.migration.id, batch.id);
+    assert.equal(marker.through, before.at(-1)!.seq);
+    assert.deepEqual(marker.migration.taskIds, [oldId]);
+    assert.ok(marker.migration.bots[0].grants.some((g: any) => g.userId === bob.id && g.access === "use"));
+    assert.equal((await store.object("bot-group-media", old.id)).migrationId, batch.id);
+    assert.equal((await store.object("bot-dialog-source", [old.id, bot.id, alice.id].join(":"))).migrationId, batch.id);
+    assert.equal((await store.session(myChat)).botMigrationId, undefined);
+
+    const temporary = await instance.auth.add({ username: "temp", role: "operator", password });
+    const rooms = [];
+    for (const name of ["共享A", "共享B"]) {
+      rooms.push(await post("/groups", { name, employees: [bot.id], users: [temporary.id] }));
+    }
+    await migrateBotGroups(store);
+    const tempHeaders = await login("temp");
+    const newDM = (await get(base + "/chat")).session.id;
+    await post(base + "/messages", { text: "/tag 新工作" });
+    const later = await store.messages(newDM);
+    assert.ok(later.length);
+    headers = owner;
+    const current = (await getShare(store, await employee.profile()))!;
+    const auto = current.members.find(m => m.userId === temporary.id)!;
+    assert.equal(auto.migration?.id, batch.id);
+    assert.deepEqual(new Set(auto.migration?.groups), new Set(rooms.map(r => r.id)));
+    await grant(observer.id, "read"); // Explicitly reaffirming the same level must also win.
+    const after = (await getShare(store, await employee.profile()))!;
+    const snapshot = await store.employeeTask(task.id);
+    const preview = await rollbackBotGroups(store);
+    assert.equal(preview.status, "preview");
+    assert.equal(preview.batchId, batch.id);
+    assert.equal(preview.automaticGrants, 1);
+    assert.equal(preview.unmarkedGroups, 1);
+    assert.equal(preview.conflicts, 0);
+    assert.ok(preview.originalTasks >= 1 && preview.ownerDialogs >= 1 && preview.historyIndexes >= 1);
+    await assert.rejects(rollbackBotGroups(store, "wrong-batch"), /exact batch/);
+    assert.deepEqual(await getShare(store, await employee.profile()), after);
+    assert.deepEqual(await get("/groups"), []);
+
+    // A partial backup or changed source must not lead to a partial undo.
+    await assert.rejects(store.transaction(async () => {
+      await store.remove(BOT_ARCHIVE, old.id);
+      assert.ok((await rollbackBotGroups(store)).conflicts > 0);
+      await assert.rejects(rollbackBotGroups(store, batch.id), /No changes applied/);
+      throw new Error("end conflict test");
+    }), /end conflict test/);
+
+    // Simulate a failed write after the entire operation. The outer transaction
+    // must leave the boot guard, ownership and archive fully intact.
+    await assert.rejects(store.transaction(async () => {
+      await rollbackBotGroups(store, batch.id);
+      throw new Error("rollback interrupted");
+    }), /rollback interrupted/);
+    assert.deepEqual(await getShare(store, await employee.profile()), after);
+    assert.deepEqual(await store.object(BOT_ARCHIVE, old.id), marker);
+    assert.ok(!(await botMigration(store))!.rolledBackAt);
+
+    assert.equal((await rollbackBotGroups(store, batch.id)).status, "rolled-back");
+    await migrateBotGroups(store);
+    assert.equal((await rollbackBotGroups(store, batch.id)).status, "already-rolled-back");
+    assert.equal((await get("/bootstrap")).legacyGroups, true);
+    assert.ok((await get("/groups")).some((g: any) => g.id === old.id));
+    assert.equal((await get("/groups/" + old.id)).id, old.id);
+    assert.deepEqual((await store.object(BOT_RESTORED, old.id)).migration, marker.migration);
+    assert.equal(await store.object(BOT_ARCHIVE, old.id), undefined);
+    assert.deepEqual(await store.messages(archive), before);
+    assert.deepEqual(await store.employeeTask(oldId), oldRow);
+    assert.deepEqual(await store.employeeTask(task.id), snapshot);
+    assert.deepEqual(await store.messages(newDM), later);
+    const retained = (await getShare(store, await employee.profile()))!;
+    assert.ok(!retained.sources.includes(old.id));
+    assert.ok(!retained.sourceLabels?.[old.id]);
+    assert.equal(retained.members.find(m => m.userId === temporary.id)?.access, "revoked");
+    for (const uid of [alice.id, bob.id, observer.id])
+      assert.deepEqual(retained.members.find(m => m.userId === uid), after.members.find(m => m.userId === uid));
+    headers = aliceHeaders;
+    assert.equal((await get(base + "/chat")).session.id, al.session.id);
+    assert.equal((await get(base + "/legacy?q=核对公告")).total, 0);
+    headers = tempHeaders;
+    await get(base, 404);
+    assert.equal(await eventAllowed(temporary, { session: newDM }), false);
+    headers = owner;
+    await grant(temporary.id, "use");
+    headers = tempHeaders;
+    const restored = await get(base + "/chat");
+    assert.equal(restored.session.id, newDM);
+    assert.equal(restored.taskTag, "新工作");
   });
 });

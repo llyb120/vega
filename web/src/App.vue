@@ -365,6 +365,7 @@ const employee = ref({
   selectedChatTopicTick = ref(0),
   selectedChatArtifactFocus = ref(null),
   // 群聊: the viewer's groups (sidebar), the open one ("" with view "group" = the create form) and its live revision.
+  legacyGroups = ref(false),
   groups = shallowRef([]),
   selectedGroup = ref(""),
   selectedGroupSummary = computed(() =>
@@ -1099,6 +1100,7 @@ function toast(text) {
 }
 function applyBootstrapData(b) {
   if (!b) return;
+  legacyGroups.value = b.legacyGroups === true;
   sessions.value = (b.sessions || []).filter((session) => !session.taskId);
   running.value = b.running || {};
   onlineClients.value = b.clients || [];
@@ -1163,7 +1165,10 @@ watch([view, selectedGroup], ([nextView, nextGroup]) => {
   }
 });
 function openGroup(id = "", task = null) {
-  if (!id || !groups.value.some(g => g.id === id)) { view.value = "employee"; return; }
+  if (!legacyGroups.value || (id && !groups.value.some(g => g.id === id)) || (!id && user.value?.role === "viewer")) {
+    view.value = "employee";
+    return;
+  }
   selectedGroup.value = id;
   selectedGroupTask.value = task;
   creatingEmployee.value = false;
@@ -1216,7 +1221,7 @@ async function enter(result) {
 
   if (isAdmin.value) startPresence();
 
-  if (route.view === "group") route = { view: "employee" };
+  if (route.view === "group" && !legacyGroups.value) route = { view: "employee" };
   if (ADMIN_PAGES.includes(route.view) && !isAdmin.value) route = { view: "employee" };
   if (route.view === "settings" && !isAllowedSettingsSub(route.sub)) route = { view: "settings" };
 
@@ -1385,6 +1390,7 @@ function resetLogin() {
   employeeSession.value = "";
   employees.value = [];
   selectedEmployee.value = "";
+  legacyGroups.value = false;
   groups.value = [];
   selectedGroup.value = "";
   selectedGroupTask.value = null;
@@ -3080,6 +3086,7 @@ const unread = useUnread(
         :can-create-bot="canCreateBot"
         :bot-creation="botCreation"
         :groups="employeeGroups"
+        :legacy-groups="legacyGroups"
         :chats="groups"
         :selected-group="selectedGroup"
         :selected-employee="selectedEmployee"
@@ -3467,7 +3474,7 @@ const unread = useUnread(
     <GlobalCommandPalette
       :open="paletteOpen"
       :employees="employees"
-      :groups="groups"
+      :groups="legacyGroups ? groups : []"
       :tasks="paletteTasks"
       :search-tasks-remote="searchPaletteTasks"
       :is-admin="isAdmin"

@@ -24,6 +24,7 @@ const props = defineProps({
   botCreation: Object,
   groups: Array,
   chats: Array,
+  legacyGroups: Boolean,
   selectedGroup: String,
   selectedEmployee: String,
   view: String,
@@ -346,6 +347,43 @@ const createButtonTitle = computed(() => {
         </button>
       </template>
       <p v-if="!orderedEmployeeGroups.length" class="sidebar-empty nav-label">还没有热心市民</p>
+
+      <template v-if="legacyGroups">
+        <div class="sidebar-section-head">
+          <span class="nav-label">群聊</span>
+          <button v-if="user?.role !== 'viewer'" type="button" class="icon sm add-employee" :class="{ active: view === 'group' && !selectedGroup }" aria-label="发起群聊" title="发起群聊" @click="emit('open-group', '')"><Icon name="plus" :size="16" /></button>
+        </div>
+        <button
+          v-for="chat in orderedGroups"
+          :key="chat.id"
+          type="button"
+          draggable="true"
+          data-sidebar-section="groups"
+          :data-sidebar-id="chat.id"
+          class="nav-item employee-item sortable-item"
+          :class="{
+            active: view === 'group' && selectedGroup === chat.id,
+            'is-dragging': isDraggingItem('groups', 'groups', chat.id),
+            'drop-before': isDropIndicator('groups', 'groups', chat.id, 'before'),
+            'drop-after': isDropIndicator('groups', 'groups', chat.id, 'after'),
+          }"
+          :aria-current="view === 'group' && selectedGroup === chat.id ? 'page' : undefined"
+          :title="chat.name"
+          @pointerdown="clearSuppressClick"
+          @click="onGroupClick(chat.id)"
+          @dragstart="onItemDragStart($event, 'groups', 'groups', chat.id)"
+          @dragenter="onItemDragOver($event, 'groups', 'groups', chat.id)"
+          @dragover="onItemDragOver($event, 'groups', 'groups', chat.id)"
+          @dragleave="onItemDragLeave($event, 'groups', 'groups', chat.id)"
+          @drop="onItemDrop($event, 'groups', 'groups', chat.id)"
+          @dragend="onItemDragEnd"
+        >
+          <span class="nav-avatar group-nav-avatar"><GroupAvatar :group="chat" /><span v-if="chat.running?.length" class="avatar-dot info" aria-hidden="true"></span></span>
+          <span class="nav-text nav-label"><strong class="truncate">{{ chat.name }}</strong><small class="truncate">{{ chat.running?.length ? '热心市民回复中…' : chat.lastText || `${chat.users.length} 位用户 · ${chat.employees.length} 位热心市民` }}</small></span>
+          <span v-if="chat.unread" class="unread" :aria-label="chat.unread + ' 条未读消息'">{{ unreadLabel(chat.unread) }}</span>
+        </button>
+        <p v-if="!orderedGroups.length" class="sidebar-empty nav-label">与同事和热心市民一起协作</p>
+      </template>
 
       <template v-if="view === 'chat' && sessions?.length">
         <div class="sidebar-section-head"><span class="nav-label">历史会话</span><span class="count nav-label">{{ sessions.length }}</span></div>

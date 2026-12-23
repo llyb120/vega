@@ -1,4 +1,6 @@
 import { check } from "./auth";
+import { BOT_ARCHIVE, BOT_SHARE, botMigration, migrationForGroup, type Archive, type MigratedGrant } from "./bot-group-migration";
+export { BOT_ARCHIVE, BOT_SHARE } from "./bot-group-migration";
 import type { Employee, Task } from "./employee";
 import type { Group } from "./groups";
 import { parseMentions } from "./names";
@@ -9,10 +11,12 @@ export type BotMember = {
   access: "use" | "read" | "revoked";
   settings?: boolean;
   session?: string;
+  migration?: { id: string; access: "use" | "read"; groups: string[] };
 };
 export type BotShare = {
   ownerId: string;
   employeeId: string;
+  migrationId?: string;
   members: BotMember[];
   sources: string[];
   /** Stable display labels for this BOT's archives, keyed by original group ID. */
@@ -20,10 +24,16 @@ export type BotShare = {
 };
 type Viewer = { id: string; role: string };
 type Profile = { id: string; ownerId: string; name: string; cwd: string; chatSession?: string };
-export const BOT_SHARE = "bot-share";
 type ArchivedMedia = { employeeId: string; ownerId: string; userId: string }[];
+type MarkedMedia = { migrationId: string; urls: Record<string, ArchivedMedia> };
+type MediaIndex = MarkedMedia | Record<string, ArchivedMedia>;
+type DialogIndex = { migrationId: string; seqs: number[] } | number[];
 export async function canReadArchiveMedia(store: Store, groupId: string, url: string, user: Viewer) {
-  const media = await store.object<Record<string, ArchivedMedia>>("bot-group-media", groupId);
+  const archive = await store.object<Archive>(BOT_ARCHIVE, groupId);
+  if (!archive) return false;
+  const data = await store.object<MediaIndex>("bot-group-media", groupId);
+  if (!data || (archive.migration && data.migrationId !== archive.migration.id)) return false;
+  const media = archive.migration ? (data as MarkedMedia).urls : data as Record<string, ArchivedMedia>;
   for (const ref of media?.[url] || []) {
     if (user.id === ref.ownerId) return true;
     if (user.id !== ref.userId || user.role === "viewer") continue;
@@ -33,7 +43,6 @@ export async function canReadArchiveMedia(store: Store, groupId: string, url: st
   return false;
 }
 
-export const BOT_ARCHIVE = "bot-group-archive";
 const archiveKey = (groupId: string, bot: string, user: string) => [groupId, bot, user].join(":");
 
 export function botAccess(profile: Pick<Profile, "id" | "ownerId">, share: BotShare | undefined, viewer: Viewer) {
@@ -80,6 +89,8 @@ export async function changeShare(employee: Employee, viewer: Viewer, input: Rec
       check(access !== "revoked", 404, "没有此共享成员");
       share.members.push(member = { userId, access });
     }
+    // Explicit choices supersede an automatic grant, even at the same level.
+    delete member.migration;
     member.access = access;
     member.settings = access === "use" && settings === true;
     await store.save(BOT_SHARE, p.id, share);
@@ -126,7 +137,9 @@ export function taskCreator(task: Pick<Task, "creatorId" | "group">, ownerId: st
 }
 export function taskTag(task: Pick<Task, "tag" | "group">, share?: BotShare) {
   // An explicit empty tag is an intentional removal of the default group tag.
-  return task.tag ?? (task.group && (share?.sourceLabels?.[task.group.groupId] ?? task.group.name)) ?? "";
+  if (task.tag !== undefined) return task.tag;
+  const group = task.group;
+  return group && share?.sources.includes(group.groupId) ? share.sourceLabels?.[group.groupId] ?? group.name : "";
 }
 export function cleanTag(input: unknown) {
   check(typeof input === "string" && !/[\r\n\0-\x1f\x7f]/.test(input) && [...input.trim()].length <= 40, 400, "标签须为单行，最多 40 字");
@@ -224,20 +237,19 @@ export function indexGroupDialogs(rows: readonly Readonly<Message>[], tasks: { e
 // A BOT previously used only in groups may have no owner DM. Establish it before
 // jobs resume: a nested chat creation during a task update can lose its session
 // pointer when the outer update writes back the old employee profile.
-async function ensureOwnerDialog(store: Store, bot: Profile) {
+async function ensureOwnerDialog(store: Store, bot: Profile, botMigrationId?: string) {
   if (bot.chatSession) return;
   const current = bot.id === "default" ? await store.get<Profile | undefined>("employee", undefined)
     : await store.object<Profile>("employee", bot.id);
   if (!current || current.ownerId !== bot.ownerId || current.chatSession) return;
   const session = await store.newSession({
-    title: current.name, cwd: current.cwd, ownerId: current.ownerId, employeeId: bot.id,
+    title: current.name, cwd: current.cwd, ownerId: current.ownerId, employeeId: bot.id, botMigrationId,
   });
   current.chatSession = session.id;
   if (bot.id === "default") await store.put("employee", current);
   else await store.save("employee", bot.id, current);
+  return session.id;
 }
-
-type Archive = { session: string; name: string; through: number; ownerDialogsIndexed?: boolean };
 
 /** One BOT can belong to several rooms with identical names and people. Keep
  * stable names for history and the task panel without editing the original rows. */
@@ -277,6 +289,7 @@ async function indexSourceLabels(store: Store, groups: Group[]) {
 /** Keep old groups, messages, work sessions and task IDs unmodified.
  * A committed archive marker prevents re-grants. */
 export async function migrateBotGroups(store: Store) {
+  if ((await botMigration(store))?.rolledBackAt) return;
   const groups = await store.objects<Group>("group");
   const archives = await store.objectsByIds<Archive>(BOT_ARCHIVE, groups.map(g => g.id));
   let roles: Map<string, string> | undefined;
@@ -318,20 +331,45 @@ export async function migrateBotGroups(store: Store) {
     await store.transaction(async () => {
       const marker = await store.object<Archive>(BOT_ARCHIVE, group.id);
       if (marker && (!personal || marker.ownerDialogsIndexed)) return;
+      // Never guess ownership for archives from a build without provenance.
+      const batch = marker ? undefined : await migrationForGroup(store);
+      if (batch?.rolledBackAt) return;
+      const record: Archive = marker ?? { session: group.session, name: group.name, through: rows.at(-1)?.seq || 0 };
+      if (batch) record.migration = {
+        id: batch.id, at: Date.now(), groupId: group.id, taskIds: tasks.map(t => t.task.id), bots: [],
+      };
+      const migrationId = record.migration?.id;
       for (const bot of bots) {
-        await ensureOwnerDialog(store, bot);
-        const share: BotShare = await getShare(store, bot) ?? { ownerId: bot.ownerId, employeeId: bot.id, members: [], sources: [] };
-        if (!share.sources.includes(group.id)) share.sources.push(group.id);
+        const ownerSession = await ensureOwnerDialog(store, bot, migrationId);
+        const share: BotShare = await getShare(store, bot) ?? {
+          ownerId: bot.ownerId, employeeId: bot.id, members: [], sources: [], migrationId,
+        };
+        const linked = !share.sources.includes(group.id);
+        if (linked) share.sources.push(group.id);
+        const dialogUsers: string[] = [];
+        const grants: MigratedGrant[] = [];
         for (const userId of group.users) {
-          if (userId !== bot.ownerId && roles?.has(userId) && !share.members.some(m => m.userId === userId))
-            share.members.push({ userId, access: roles.get(userId) === "viewer" ? "read" : "use" });
+          if (userId !== bot.ownerId && roles?.has(userId)) {
+            const member = share.members.find(m => m.userId === userId);
+            if (!member) {
+              const access = roles.get(userId) === "viewer" ? "read" : "use";
+              grants.push({ userId, access });
+              share.members.push({ userId, access, migration: migrationId ? { id: migrationId, access, groups: [group.id] } : undefined });
+            } else if (migrationId && member.migration?.id === migrationId && !member.migration.groups.includes(group.id)) {
+              grants.push({ userId, access: member.migration.access });
+              member.migration.groups.push(group.id);
+            }
+          }
           const seqs = index.get(bot.id)?.get(userId);
-          if (seqs?.size) await store.save("bot-dialog-source", archiveKey(group.id, bot.id, userId), [...seqs].sort((a,b) => a-b));
+          if (!seqs?.size) continue;
+          const sorted = [...seqs].sort((a,b) => a-b);
+          await store.save("bot-dialog-source", archiveKey(group.id, bot.id, userId), migrationId ? { migrationId, seqs: sorted } : sorted);
+          dialogUsers.push(userId);
         }
+        record.migration?.bots.push({ employeeId: bot.id, ownerId: bot.ownerId, linked, ownerSession, dialogUsers, grants });
         await store.save(BOT_SHARE, bot.id, share);
       }
-      if (Object.keys(media).length) await store.save("bot-group-media", group.id, media);
-      const record = marker ?? { session: group.session, name: group.name, through: rows.at(-1)?.seq || 0 };
+      if (Object.keys(media).length) await store.save("bot-group-media", group.id, migrationId ? { migrationId, urls: media } : media);
       if (personal) record.ownerDialogsIndexed = true;
       await store.save(BOT_ARCHIVE, group.id, record);
     });
@@ -360,13 +398,16 @@ export async function dialogHistory(store: Store, share: BotShare, userId: strin
   // sequence, text or timestamp across rooms, even for the very same speakers.
   const sources = [...new Set(share.sources)];
   const keys = sources.map(id => archiveKey(id, share.employeeId, userId));
-  const indexes = await store.objectsByIds<number[]>("bot-dialog-source", keys);
+  const indexes = await store.objectsByIds<DialogIndex>("bot-dialog-source", keys);
   const archives = await store.objectsByIds<Archive>(BOT_ARCHIVE, sources.filter((_, i) => indexes.has(keys[i])));
   for (const [i, groupId] of sources.entries()) {
-    const seqs = indexes.get(keys[i]);
-    if (!seqs?.length) continue;
+    const index = indexes.get(keys[i]);
     const archive = archives.get(groupId);
-    if (!archive) continue;
+    if (!archive || !index) continue;
+    const seqs = Array.isArray(index)
+      ? (archive.migration ? [] : index)
+      : (index.migrationId === archive.migration?.id ? index.seqs : []);
+    if (!seqs.length) continue;
     for (let start = 0; start < seqs.length; start += 500) {
       const rows = await store.messagesBySeqs(archive.session, seqs.slice(start, start + 500));
       for (const row of rows) result.push(...dialogRow(row, share.sourceLabels?.[groupId] ?? archive.name));

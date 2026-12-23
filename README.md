@@ -32,11 +32,23 @@ Node >=24.10，使用内置 `node:sqlite`，无需另装数据库。默认数据
 
 MySQL 需要 **8.0.19 及以上**（不支持 MariaDB），数据库须事先创建（建议 `CHARACTER SET utf8mb4`），首次启动自动建表。只支持单个 Vega 进程连接同一个库。`docker compose -f docker/docker-compose.mysql.yml up -d --build` 会连同一个 compose 文件里自带的 MySQL；用外部已有 MySQL 则 `docker build -f Dockerfile.mysql -t vega:mysql .`，镜像只默认 `DB_TYPE=mysql`、用户和库都是 `vega`，运行前必须用 `MYSQL_URL` 或 `MYSQL_HOST`（以及 `MYSQL_PORT`/`MYSQL_PASSWORD`）指向外部库。
 
-数据库结构版本为 6。空库首次启动自动建表；已有库正常启动不再补列、补索引或迁移历史业务数据。版本不符的非空库会拒绝启动；较早的 schema 6 布局缺少所需表或列也会拒绝启动。Token 费用后台补算和中断任务恢复不受影响。
+数据库结构版本为 6。空库首次启动自动建表；已有库正常启动不再补列或补索引。共享 BOT 的群聊归档在启动时自动执行，撤销方法见下文。版本不符的非空库会拒绝启动；较早的 schema 6 布局缺少所需表或列也会拒绝启动。Token 费用后台补算和中断任务恢复不受影响。
 
 **升级或恢复旧备份：** 先保留可恢复的数据库、附件和工作区快照，在隔离副本上验证。切换前检查 `settings` 的 `vault:owners` 和 `migration:bot-limits-v1` 为 `true`，旧 `config.workPrinciples` 无待迁文本，`blobs_migrated_v1` 已完成且 `missingBlobs` 为 0（或已核对缺失项），并抽查附件可读。不要通过手填标记或清空 blob 表跳过迁移。需要旧密码本、工作原则、自动名称或 blob 迁移时，先用保留的上一版部署（源码基线 `b3fc90e6`）在恢复副本上完成并核验，再切换新版。
 
 仅需修补旧 **schema 6** 表结构及其配套回填时，可手动执行 `npm run db:maintain -- upgrade-schema --apply`；仅修复群任务归属用 `npm run db:maintain -- repair-group-tasks --apply`（默认近 14 天及仍活跃的任务，不是全历史扫描）。两个命令都应在**停服并备份后**，从安装了开发依赖的同版本源码运行。显式设置目标 `VEGA_DB` / `VEGA_DATA_DIR`，或 `DB_TYPE=mysql` 和相应 MySQL 连接配置；命令不会启动服务。
+
+### 共享 BOT 的群聊迁移与撤销
+
+首次归档旧群时，Vega 在 `settings` 的 `migration:bot-groups-v1` 中记录批次 ID 和时间。每个群的 `bot-group-archive` 记录来源群、原会话、消息截止序号、原任务 ID 和各 BOT 的自动授权及私聊索引归属。原消息、附件和任务不搬移、不改写。只有自己的 BOT 时不会给自己授权。多群出现同一 BOT 与成员时，共用一份授权并记录全部来源群。
+
+如要撤销，请先停服并备份数据库、附件和工作区。在隔离副本中用同版本源码验证，按上文显式指定目标库。
+
+1. 运行 `npm run db:maintain -- rollback-bot-groups` 仅预览，核对 `batchId`、群数、原任务数、自动授权数和冲突数。无批次标记的旧归档单独计数，保持原状。
+2. 确认要恢复原群及成员访问权限后，将预览中的完整批次 ID 赋给 `BATCH_ID`，运行 `npm run db:maintain -- rollback-bot-groups --apply "$BATCH_ID"`。批次不匹配或来源冲突时拒绝写入。
+3. 重启后检查群聊入口和原记录。撤销记录保存在 `bot-group-restored`，重启不会再次自动迁移。
+
+撤销只收回该批次尚未被手动调整的自动授权。主人明确设置的权限、升级后的私聊、任务和标签都保留。自动授权收回后，成员需要重新获授权才能继续使用原私聊。恢复群聊会重新开放原群成员对群记录的访问，不会把后续私聊变成群消息。
 
 ## 实时通信
 

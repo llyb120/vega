@@ -678,13 +678,16 @@ test("group avatars open in-group @-chat for every group employee (not private D
   const openEmployeeEmits = chat.match(/emit\(["']open-employee["']/g) || [];
   assert.equal(openEmployeeEmits.length, 1, "GroupChat must route group member chat to in-group @-chat and only emit open-employee for explicit 1v1 private-chat shortcuts");
   assert.match(sidebar, /const unreadLabel = \(n\) => n > 99 \? "99\+" : String\(n\);/);
-  assert.equal((sidebar.match(/class="unread"/g) || []).length, 1, "only visible BOT rows have unread counts");
+  assert.equal((sidebar.match(/class="unread"/g) || []).length, 2);
   assert.match(
     sidebar,
     /<span v-else-if="waitingOf\(entry\)" class="count nav-label">\{\{ waitingOf\(entry\) \}\}<\/span>\s*<span v-if="entry\.unread" class="unread"[^>]*>\{\{ unreadLabel\(entry\.unread\) \}\}<\/span>\s*<\/button>/,
     "employee unread badge must always sit at the far right after task count badges",
   );
-  assert.doesNotMatch(sidebar, /发起群聊|v-for="chat in orderedGroups"/);
+  const restoredSidebar = sidebar.match(/<template v-if="legacyGroups">[\s\S]*?<\/template>/)?.[0];
+  assert.ok(restoredSidebar?.includes('v-for="chat in orderedGroups"'));
+  assert.doesNotMatch(sidebar.replace(restoredSidebar!, ""), /发起群聊|v-for="chat in orderedGroups"/);
+  assert.match(app, /legacyGroups.value = b.legacyGroups === true/);
   assert.match(app, /label: "共享给我"/);
   assert.match(chat, /props\.api\(`\/groups\/\$\{id\}\/read`, "POST", \{ through: last \}/);
   const unread = await readFile("web/src/unread.js", "utf8");

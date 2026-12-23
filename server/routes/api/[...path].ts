@@ -1,3 +1,4 @@
+import { botMigration } from "../../core/bot-group-migration";
 import {
   botAccess, botAlerts, botDialog, BOT_ARCHIVE, BOT_SHARE, changeShare, cleanTag, currentTag, dialogHistory,
   getShare, sharedTask, tagCommand, taskCreator, taskTag, type BotShare,
@@ -354,7 +355,7 @@ async function buildBootstrap(
 ) {
   const isAdmin = user.role === "admin";
   const activeKeys = [...engine.active.keys()];
-  const [, cwdResult, rawSessions, activeSessions, avatarObj, cfg, runtime, tokenBudgetStatus] = await Promise.all([
+  const [, cwdResult, rawSessions, activeSessions, avatarObj, cfg, runtime, tokenBudgetStatus, migration] = await Promise.all([
     !opts?.skipEnsureOwned && user.role !== "viewer"
       ? engine.employee.ensureOwned(user.id, user.username).catch((error) => console.warn("[Vega] 自动创建热心市民失败：" + error.message))
       : Promise.resolve(),
@@ -370,6 +371,7 @@ async function buildBootstrap(
     isAdmin ? engine.systemConfig() : engine.userConfigView(user.id),
     engine.clientsView(user.id),
     engine.tokenBudget.getStatus(),
+    botMigration(store),
   ]);
   // Read botCreation AFTER ensureOwned settles so first-login auto-provisioned bots are reflected in used/canCreate.
   const botCreation = opts?.skipBotCreation ? undefined : await getBotCreationSnapshot(store, user);
@@ -384,6 +386,7 @@ async function buildBootstrap(
   return {
     user,
     botCreation,
+    legacyGroups: !!migration?.rolledBackAt,
     tokenBudget: summarizeTokenBudget(tokenBudgetStatus, isAdmin),
     // Admins also see unowned conversations; everyone else only their own (indexed by owner).
     sessions,
