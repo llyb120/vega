@@ -63,13 +63,12 @@ const props = defineProps({
   viewerId: String,
   openAuthor: Boolean,
   mentionAuthor: Boolean,
-  readonly: Boolean,
   selfTint: Object,
   moodWeather: String,
 });
 const emit = defineEmits(["quote", "jump", "task", "retry", "remember", "author", "mention", "refill", "quick-action"]);
 // In a group, long-pressing an employee's avatar @mentions it in the composer (mentionAuthor); a tap still opens it.
-const pressable = computed(() => !props.readonly && props.mentionAuthor && sender.value.kind === "employee");
+const pressable = computed(() => props.mentionAuthor && sender.value.kind === "employee");
 const cardEl = ref(null);
 const exportEl = ref(null), exportOpen = ref(false), exporting = ref(false), exportError = ref("");
 const copied = ref(false), rememberState = ref("idle");
@@ -87,7 +86,7 @@ function lookupAvatar(id, fallback = "") {
 // In a group every message carries its author (a user or an employee, avatar filled in by avatars Map or the author snapshot);
 // only the viewer's own messages sit on the right. A private chat has no authors: user messages are mine, the rest the employee's.
 const mine = computed(() => props.message.role === "user" && (!props.message.author || props.message.author.id === props.viewerId));
-const source = computed(() => !props.readonly && props.quotable && quoteOf(props.message));
+const source = computed(() => props.quotable && quoteOf(props.message));
 const replyLabel = computed(() => props.message.author ? "回复" : "引用");
 const quoteName = computed(() => props.message.quote?.author?.name || (props.message.quote?.role === "user" ? "我" : props.name));
 // Earlier step outputs were saved inside the chat body; present them as cards without rewriting history.
@@ -99,18 +98,12 @@ const legacyOutput = computed(() => {
 });
 const loadedStep = ref(null), stepLoading = ref(false), stepError = ref("");
 const stepOutput = computed(() => loadedStep.value || (typeof props.message.stepOutput === "object" ? props.message.stepOutput : legacyOutput.value));
-function messageReceiptText(m) {
-  if (props.readonly && m.delivery && !m.displayText && !m.deliveryQuality && !Number.isSafeInteger(m.excerptLength)) {
-    return m.text || "";
-  }
-  return chatReceiptText(m);
-}
 const receipt = computed(() => {
   const m = props.message;
   if (!m.delivery || m.role !== "assistant" || m.displayText || m.deliveryQuality) return null;
   const match = /^\*\*(已交付|部分交付)\*\*\r?\n\r?\n/.exec(m.text || "");
   if (!match) return null;
-  return { label: match[1], partial: match[1] === "部分交付", body: messageReceiptText(m).slice(match[0].length) };
+  return { label: match[1], partial: match[1] === "部分交付", body: chatReceiptText(m).slice(match[0].length) };
 });
 // A finished task may only cover part of the request. Keep live status changes
 // (including deletion) but don't label an accepted partial result as complete.
@@ -118,18 +111,18 @@ const deliveryLabel = (id, status) => status === "done" && props.message.tasks?.
   (props.message.deliveryQuality === "partial" || receipt.value?.partial) ? "部分交付" : taskLabel(status);
 const groupChoice = computed(() => {
   const m = props.message, choice = m.groupChoice;
-  if (!props.readonly && props.pendingGroupChoice && props.groupId && props.quotable && source.value && props.viewerId &&
+  if (props.pendingGroupChoice && props.groupId && props.quotable && source.value && props.viewerId &&
       m.groupEvent === "reply" && m.role === "assistant" && choice?.requesterId === props.viewerId &&
       choice.options?.length) return choice;
 });
 const bodyText = computed(() => {
   if (legacyOutput.value) return "步骤产物已保存。";
   const m = props.message;
-  let text = receipt.value?.body ?? messageReceiptText(m);
+  let text = receipt.value?.body ?? chatReceiptText(m);
   if (groupChoice.value && text === m.text) return text.slice(0, groupChoice.value.bodyEnd).trim();
   // The live card already carries this exact status. Keep the stored marker
   // for exports, other clients and bubbles shown without their task card.
-  if ((m.taskNoticeId || props.readonly) && m.deliveryQuality && !m.displayText && footerTasks.value.length === 1 &&
+  if (m.taskNoticeId && m.deliveryQuality && !m.displayText && footerTasks.value.length === 1 &&
       statusOf(footerTasks.value[0]) === "done") {
     const marker = m.deliveryQuality === "partial" ? "\n\n**部分交付**" : "\n\n**已交付**";
     if (text === marker.trim()) text = "";
@@ -140,7 +133,7 @@ const bodyText = computed(() => {
 const replyExpanded = ref(false);
 const longReply = computed(() => {
   const m = props.message;
-  return m.role === "assistant" && (!m.delivery || props.readonly) && !m.deliveryVersion && !m.error && !m.streaming &&
+  return m.role === "assistant" && !m.delivery && !m.deliveryVersion && !m.error && !m.streaming &&
     !legacyOutput.value && String(bodyText.value || "").length > 800;
 });
 const isHistoryVersionCard = computed(() => isHistoryDeliveryVersionMessage(props.message));
@@ -192,8 +185,7 @@ const copyableText = computed(() => {
   }
   return String(props.message.delivery ? bodyText.value : props.message.displayText || props.message.text || "").trim();
 });
-const canRefill = computed(() => !props.readonly && mine.value && props.quotable && Boolean(copyableText.value || props.message.images?.length || props.message.files?.length));
-const visibleImages = computed(() => (props.message.images || []).filter((img) => img && (img.url || img.blobId || (img.mime && img.data))));
+const canRefill = computed(() => mine.value && props.quotable && Boolean(copyableText.value || props.message.images?.length || props.message.files?.length));
 const sender = computed(() => props.message.author
   ? { kind: props.message.author.kind, id: props.message.author.id, name: props.message.author.name, avatar: lookupAvatar(props.message.author.id, props.message.author.avatar) }
   : { kind: "employee", id: props.employeeId, name: props.name, avatar: lookupAvatar(props.employeeId, props.avatar) });
@@ -210,7 +202,7 @@ const attachedTasks = computed(() => (props.message.tasks || []).filter((task) =
 const topicStatus = computed(() => props.topicContext ? (props.taskStatus?.[props.topicContext.id] ?? props.topicContext.status) : "");
 const topicDeleted = computed(() => topicStatus.value === "deleted");
 const topicTitle = computed(() => cleanTaskTitle(props.topicContext?.title) || (topicDeleted.value ? "已删除的任务" : "关联任务"));
-const showTopicHeader = computed(() => !props.readonly && !!props.topicContext && !props.continued);
+const showTopicHeader = computed(() => !!props.topicContext && !props.continued);
 const promotedTopicTask = computed(() => showTopicHeader.value && attachedTasks.value.some((task) => task.id === props.topicContext.id));
 const footerTasks = computed(() => promotedTopicTask.value ? attachedTasks.value.filter((task) => task.id !== props.topicContext.id) : attachedTasks.value);
 const resolvedTaskMap = computed(() => {
@@ -230,18 +222,18 @@ const bubbleStyle = computed(() => {
 });
 const groupPosClass = computed(() => (props.groupPos ? "pos-" + props.groupPos : ""));
 const stepTask = computed(() => typeof props.message.stepOutput === "object" && !props.message.stepOutput?.legacy ? props.message.tasks?.[0] : undefined);
-const canOpenStep = computed(() => !props.readonly && !!stepTask.value && statusOf(stepTask.value) !== "deleted");
-const showStepLink = computed(() => !props.readonly && !props.hideStepOutput && !!stepOutput.value && (canOpenStep.value || (stepOutput.value.omitted && !loadedStep.value)));
+const canOpenStep = computed(() => !!stepTask.value && statusOf(stepTask.value) !== "deleted");
+const showStepLink = computed(() => !props.hideStepOutput && !!stepOutput.value && (canOpenStep.value || (stepOutput.value.omitted && !loadedStep.value)));
 const versionLink = computed(() => {
   const message = props.message;
   const version = isHistoryVersionCard.value ? activeVersion.value : message.deliveryVersion;
   const taskId = message.tasks?.[0]?.id || message.topicTaskId;
-  if (props.readonly || props.hideDeliveryVersions || message.role !== "assistant" || !version?.id || !taskId ||
+  if (props.hideDeliveryVersions || message.role !== "assistant" || !version?.id || !taskId ||
       !Number.isSafeInteger(version.number) || version.number < 1 || statusOf({ id: taskId }) === "deleted") return null;
   return { taskId, versionId: version.id, number: version.number };
 });
 const quickActions = computed(() => {
-  if (props.readonly || !props.quotable || props.message.role !== "assistant" || !Array.isArray(props.message.quickActions)) return [];
+  if (!props.quotable || props.message.role !== "assistant" || !Array.isArray(props.message.quickActions)) return [];
   return props.message.quickActions.filter((action) => action && typeof action.label === "string" && typeof action.command === "string" && action.label.trim() && action.command.trim());
 });
 const quickActionUsed = ref(false);
@@ -320,15 +312,15 @@ const archiveEmployeeId = computed(() => {
   return (!props.message.author || props.message.author.kind === "employee") ? props.employeeId : "";
 });
 const archiveBase = computed(() => filesArchiveBase(archiveEmployeeId.value, archiveTaskId.value));
-const canExport = computed(() => !props.readonly && reportReceipt.value && (!!exportMarkdown.value || canLazyLoadExport.value));
-const canPreview = computed(() => !props.readonly && reportReceipt.value && (canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
+const canExport = computed(() => reportReceipt.value && (!!exportMarkdown.value || canLazyLoadExport.value));
+const canPreview = computed(() => reportReceipt.value && (canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
 const exportTitle = computed(() => exportTitleOf(linkedTask.value?.text || props.message.tasks?.[0]?.title));
 // Delivery bubbles contain a short receipt. Fetch the full report and its current
 // annotation version only when requested, including for historical messages.
 const reportTask = ref(null), initialImage = ref(null);
 const canReviewReport = computed(() => {
   const snapshot = linkedTaskSnapshot.value;
-  return !props.readonly && props.reportApi && props.employeeId && props.message.delivery && snapshot?.id &&
+  return props.reportApi && props.employeeId && props.message.delivery && snapshot?.id &&
     (snapshot.status === "done" || receipt.value) && statusOf(snapshot) === "done";
 });
 // Use the live task for the labels and the bound reply. Earlier messages
@@ -336,7 +328,7 @@ const canReviewReport = computed(() => {
 const answering = ref(false), answeredNotice = ref(""), choiceError = ref("");
 const choiceTask = computed(() => {
   const m = props.message;
-  if (props.readonly || !m.decisionSeq || !m.taskNoticeId || !props.reportApi || !props.employeeId || m.role !== "assistant" ||
+  if (!m.decisionSeq || !m.taskNoticeId || !props.reportApi || !props.employeeId || m.role !== "assistant" ||
       answeredNotice.value === m.taskNoticeId || linkedTaskSnapshot.value?.status !== "waiting") return;
   const t = taskInfoOf(linkedTaskId.value), assist = t?.waitingAssist;
   if (t?.status !== "waiting" || t.attentionSeq !== m.decisionSeq || !(props.groupId ? t.canApprove : props.canAnswer) ||
@@ -362,7 +354,6 @@ watch(() => props.message.taskNoticeId, () => { choiceError.value = ""; });
 const acceptingInterim = ref(false), acceptedVersion = ref(""), interimError = ref("");
 const activeInterimVersion = computed(() => (isHistoryVersionCard.value ? activeVersion.value?.interimVersion : props.message.interimVersion));
 const canReviewDraft = computed(() => {
-  if (props.readonly) return false;
   const t = linkedTask.value;
   if (!t?.unverifiedDraftVersion || !["waiting", "review_paused"].includes(t.status) ||
       linkedTaskSnapshot.value?.status !== t.status || t.canControl === false || t.canDecideFinalOffer === false) return false;
@@ -378,7 +369,7 @@ const draftVersion = computed(() => {
 });
 const offered = computed(() => {
   const t = linkedTask.value, v = activeInterimVersion.value;
-  return !props.readonly && props.reportApi && v && props.message.progress && t?.interimDelivery?.version === v && !t?.interimDelivery?.previewOnly &&
+  return props.reportApi && v && props.message.progress && t?.interimDelivery?.version === v && !t?.interimDelivery?.previewOnly &&
     ["running", "waiting"].includes(t.status) && (props.groupId ? t.canControl : props.canAcceptInterim) && acceptedVersion.value !== v;
 });
 async function acceptInterim() {
@@ -575,41 +566,29 @@ onBeforeUnmount(() => {
   <article ref="cardEl" class="chat-message" :class="[mine ? 'user' : 'assistant', { continued, authored: !!message.author }, groupPosClass]" :data-message-seq="message.seq" tabindex="-1">
     <span v-if="!mine && continued" class="chat-avatar spacer" aria-hidden="true"></span>
     <span v-else-if="!mine" class="chat-avatar-wrap">
-      <button v-if="!readonly && openAuthor" type="button" class="chat-avatar author-link" :aria-label="groupId ? '在群里 @' + sender.name + ' 对话' : '打开和 ' + sender.name + ' 的聊天'" :title="groupId ? '在群里 @' + sender.name + ' 对话' : '打开和 ' + sender.name + ' 的聊天'" @click="emit('author', sender.id)"><PressMention :name="sender.name" :disabled="!pressable" @press="emit('mention', $event)"><EmployeeAvatar :employee-id="sender.id" :name="sender.name" :avatar="sender.avatar" /></PressMention></button>
+      <button v-if="openAuthor" type="button" class="chat-avatar author-link" :aria-label="groupId ? '在群里 @' + sender.name + ' 对话' : '打开和 ' + sender.name + ' 的聊天'" :title="groupId ? '在群里 @' + sender.name + ' 对话' : '打开和 ' + sender.name + ' 的聊天'" @click="emit('author', sender.id)"><PressMention :name="sender.name" :disabled="!pressable" @press="emit('mention', $event)"><EmployeeAvatar :employee-id="sender.id" :name="sender.name" :avatar="sender.avatar" /></PressMention></button>
       <span v-else class="chat-avatar" aria-hidden="true"><UserAvatar v-if="sender.kind === 'user'" :user-id="sender.id" :name="sender.name" :avatar="sender.avatar" /><PressMention v-else :name="sender.name" :disabled="!pressable" @press="emit('mention', $event)"><EmployeeAvatar :employee-id="sender.id" :name="sender.name" :avatar="sender.avatar" /></PressMention></span>
       <MoodWeather v-if="moodWeather && sender.kind === 'employee'" :weather="moodWeather" class="avatar-weather" />
     </span>
     <div class="chat-content">
       <div class="chat-heading">
-        <button v-if="!mine && !continued && openAuthor && !readonly" type="button" class="author-name" @click="emit('author', sender.id)">{{ sender.name }}</button>
-        <strong v-else-if="(!mine || (readonly && message.author?.name)) && !continued">{{ mine ? message.author.name : sender.name }}</strong>
+        <button v-if="!mine && !continued && openAuthor" type="button" class="author-name" @click="emit('author', sender.id)">{{ sender.name }}</button>
+        <strong v-else-if="!mine && !continued">{{ sender.name }}</strong>
         <span v-if="!mine && !continued && sender.kind === 'user' && message.author" class="author-tag">用户</span>
-        <span v-if="!continued && message.origin" class="chat-origin"><Icon name="users" :size="12" /><span>{{ message.origin }}</span></span>
         <time v-if="message.at">{{ shortTime(message.at) }}</time>
         <button v-if="copyableText" type="button" class="chat-reply" :class="{ done: copied }" :aria-label="copied ? '已复制' : '复制消息'" :title="copied ? '已复制' : '复制'" @click="copyMessage"><Icon :name="copied ? 'check' : 'copy'" :size="13" /><span class="reply-label">{{ copied ? '已复制' : '复制' }}</span></button>
         <button v-if="canRefill" type="button" class="chat-reply" aria-label="重新编辑这条消息" title="回填到输入框重新编辑" @click="emit('refill', message)"><Icon name="edit" :size="13" /><span class="reply-label">重新编辑</span></button>
         <button v-if="source" type="button" class="chat-reply" :aria-label="replyLabel + '这条消息'" :title="replyLabel" @click="emit('quote', source)"><Icon name="reply" :size="13" /><span class="reply-label">{{ replyLabel }}</span></button>
-        <button v-if="!readonly && rememberable && !mine && message.text" type="button" class="chat-reply" :class="{ done: rememberState === 'saved' }" :disabled="rememberState !== 'idle'" :aria-busy="rememberState === 'saving'" :aria-label="rememberState === 'saved' ? '已记住这句' : '记住这句'" :title="rememberState === 'saved' ? '已记住' : '记住这句'" @click="onRememberClick"><span v-if="rememberState === 'saving'" class="spinner mini-spinner" aria-hidden="true"></span><Icon v-else :name="rememberState === 'saved' ? 'check' : 'memory'" :size="13" /><span class="reply-label">{{ rememberState === 'saving' ? '保存中…' : rememberState === 'saved' ? '已记住' : '记住' }}</span></button>
+        <button v-if="rememberable && !mine && message.text" type="button" class="chat-reply" :class="{ done: rememberState === 'saved' }" :disabled="rememberState !== 'idle'" :aria-busy="rememberState === 'saving'" :aria-label="rememberState === 'saved' ? '已记住这句' : '记住这句'" :title="rememberState === 'saved' ? '已记住' : '记住这句'" @click="onRememberClick"><span v-if="rememberState === 'saving'" class="spinner mini-spinner" aria-hidden="true"></span><Icon v-else :name="rememberState === 'saved' ? 'check' : 'memory'" :size="13" /><span class="reply-label">{{ rememberState === 'saving' ? '保存中…' : rememberState === 'saved' ? '已记住' : '记住' }}</span></button>
       </div>
-      <div v-if="message.quote && readonly" class="chat-quote is-readonly"><Icon name="reply" :size="12" /><strong>{{ quoteName }}</strong><span>{{ message.quote.text }}</span></div>
-      <button v-else-if="message.quote" type="button" class="chat-quote" :aria-label="'跳转到 ' + quoteName + ' 的消息：' + message.quote.text" @click="emit('jump', message.quote.seq)"><Icon name="reply" :size="12" /><strong>{{ quoteName }}</strong><span>{{ message.quote.text }}</span></button>
+      <button v-if="message.quote" type="button" class="chat-quote" :aria-label="'跳转到 ' + quoteName + ' 的消息：' + message.quote.text" @click="emit('jump', message.quote.seq)"><Icon name="reply" :size="12" /><strong>{{ quoteName }}</strong><span>{{ message.quote.text }}</span></button>
       <div v-if="message.taskRefs?.length" class="chat-task-refs">
-        <template v-if="readonly">
-          <span v-for="ref in message.taskRefs" :key="ref.id" class="chat-task-ref is-readonly">
-            <Icon :name="(ref.scheduleTemplateId || ref.isScheduleTemplate || resolvedTaskMap.get(ref.id)?.scheduleTemplateId) ? 'repeat' : 'tasks'" :size="12" />
-            <span v-if="ref.runSeq || resolvedTaskMap.get(ref.id)?.runSeq" class="ref-seq">定时 #{{ ref.runSeq || resolvedTaskMap.get(ref.id).runSeq }}</span>
-            <span v-else-if="ref.chainSeq" class="ref-seq">#{{ ref.chainSeq }}</span>
-            <span class="ref-title">{{ taskDisplayTitle(resolvedTaskMap.get(ref.id) || ref) || ref.id }}</span>
-          </span>
-        </template>
-        <template v-else>
-          <button v-for="ref in message.taskRefs" :key="ref.id" type="button" class="chat-task-ref" @click="emit('task', ref.id)">
-            <Icon :name="(ref.scheduleTemplateId || ref.isScheduleTemplate || resolvedTaskMap.get(ref.id)?.scheduleTemplateId) ? 'repeat' : 'tasks'" :size="12" />
-            <span v-if="ref.runSeq || resolvedTaskMap.get(ref.id)?.runSeq" class="ref-seq">定时 #{{ ref.runSeq || resolvedTaskMap.get(ref.id).runSeq }}</span>
-            <span v-else-if="ref.chainSeq" class="ref-seq">#{{ ref.chainSeq }}</span>
-            <span class="ref-title">{{ taskDisplayTitle(resolvedTaskMap.get(ref.id) || ref) || ref.id }}</span>
-          </button>
-        </template>
+        <button v-for="ref in message.taskRefs" :key="ref.id" type="button" class="chat-task-ref" @click="emit('task', ref.id)">
+          <Icon :name="(ref.scheduleTemplateId || ref.isScheduleTemplate || resolvedTaskMap.get(ref.id)?.scheduleTemplateId) ? 'repeat' : 'tasks'" :size="12" />
+          <span v-if="ref.runSeq || resolvedTaskMap.get(ref.id)?.runSeq" class="ref-seq">定时 #{{ ref.runSeq || resolvedTaskMap.get(ref.id).runSeq }}</span>
+          <span v-else-if="ref.chainSeq" class="ref-seq">#{{ ref.chainSeq }}</span>
+          <span class="ref-title">{{ taskDisplayTitle(resolvedTaskMap.get(ref.id) || ref) || ref.id }}</span>
+        </button>
       </div>
       <div class="chat-bubble" :class="{ failed: message.error, tinted: !!tint, 'has-topic': !!topicContext?.color && !message.error }" :style="bubbleStyle" :role="message.error ? 'alert' : undefined">
         <button v-if="showTopicHeader" type="button" class="chat-topic-header" :class="{ 'chat-task-link': promotedTopicTask }" :data-task-id="promotedTopicTask ? topicContext.id : undefined" :disabled="topicDeleted" :title="topicContext.title || topicTitle" :aria-label="(topicDeleted ? '任务已删除：' : '查看任务话题：') + topicTitle" @click="emit('task', topicContext.id)">
@@ -661,7 +640,7 @@ onBeforeUnmount(() => {
             {{ replyExpanded ? "收起正文" : `展开正文 · ${bodyText.length} 字符` }}
           </button>
         </template>
-        <img v-for="(image, index) in visibleImages" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" title="点击查看大图" loading="lazy" decoding="async" @click="openImageFromEvent($event, $event.currentTarget.closest('.chat-bubble'))" />
+        <img v-for="(image, index) in message.images || []" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" title="点击查看大图" loading="lazy" decoding="async" @click="openImageFromEvent($event, $event.currentTarget.closest('.chat-bubble'))" />
         <FileCard v-for="(file, index) in message.files || []" :key="'f' + index" :file="file" :annotate-image="canReviewReport ? openReport : undefined" />
         <PreviewCard v-if="message.preview" :preview="message.preview" />
         <template v-if="showStepLink && stepOutput">
@@ -696,25 +675,14 @@ onBeforeUnmount(() => {
             <span class="chat-link-text">步骤产物<template v-if="stepOutput.step"> · 第 {{ stepOutput.step }} 步</template>：{{ stepOutput.label }}<template v-if="!canOpenStep && stepLoading">（正在读取…）</template></span>
             <Icon name="right" :size="13" />
           </button>
-          <template v-if="readonly">
-            <div v-for="task in footerTasks" :key="task.id" class="chat-bubble-link chat-task-link is-readonly" :data-task-id="task.id">
-              <Icon :name="(task.scheduleTemplateId || task.isScheduleTemplate || resolvedTaskMap.get(task.id)?.scheduleTemplateId || resolvedTaskMap.get(task.id)?.schedule?.repeat) ? 'repeat' : 'tasks'" :size="13" />
-              <span v-if="task.runSeq || resolvedTaskMap.get(task.id)?.runSeq" class="chat-chain-tag">定时 #{{ task.runSeq || resolvedTaskMap.get(task.id).runSeq }}</span>
-              <span v-else-if="resolvedTaskMap.get(task.id)?.chainSeq" class="chat-chain-tag">#{{ resolvedTaskMap.get(task.id).chainSeq }}<template v-if="resolvedTaskMap.get(task.id)?.edgeKind"> {{ chainEdgeLabel(resolvedTaskMap.get(task.id).edgeKind) }}</template></span>
-              <span class="chat-link-text">任务：{{ taskDisplayTitle(resolvedTaskMap.get(task.id) || task) }}</span>
-              <span v-if="statusOf(task)" :class="['badge', taskTone(statusOf(task))]">{{ deliveryLabel(task.id, statusOf(task)) }}</span>
-            </div>
-          </template>
-          <template v-else>
-            <button v-for="task in footerTasks" :key="task.id" type="button" class="chat-bubble-link chat-task-link" :data-task-id="task.id" :disabled="statusOf(task) === 'deleted'" :aria-label="(statusOf(task) === 'deleted' ? '任务已删除：' : '查看任务：') + task.title" @click="emit('task', task.id)">
-              <Icon :name="(task.scheduleTemplateId || task.isScheduleTemplate || resolvedTaskMap.get(task.id)?.scheduleTemplateId || resolvedTaskMap.get(task.id)?.schedule?.repeat) ? 'repeat' : 'tasks'" :size="13" />
-              <span v-if="task.runSeq || resolvedTaskMap.get(task.id)?.runSeq" class="chat-chain-tag">定时 #{{ task.runSeq || resolvedTaskMap.get(task.id).runSeq }}</span>
-              <span v-else-if="resolvedTaskMap.get(task.id)?.chainSeq" class="chat-chain-tag">#{{ resolvedTaskMap.get(task.id).chainSeq }}<template v-if="resolvedTaskMap.get(task.id)?.edgeKind"> {{ chainEdgeLabel(resolvedTaskMap.get(task.id).edgeKind) }}</template></span>
-              <span class="chat-link-text">任务：{{ taskDisplayTitle(resolvedTaskMap.get(task.id) || task) }}</span>
-              <span v-if="statusOf(task)" :class="['badge', taskTone(statusOf(task))]">{{ deliveryLabel(task.id, statusOf(task)) }}</span>
-              <Icon v-if="statusOf(task) !== 'deleted'" name="right" :size="13" />
-            </button>
-          </template>
+          <button v-for="task in footerTasks" :key="task.id" type="button" class="chat-bubble-link chat-task-link" :data-task-id="task.id" :disabled="statusOf(task) === 'deleted'" :aria-label="(statusOf(task) === 'deleted' ? '任务已删除：' : '查看任务：') + task.title" @click="emit('task', task.id)">
+            <Icon :name="(task.scheduleTemplateId || task.isScheduleTemplate || resolvedTaskMap.get(task.id)?.scheduleTemplateId || resolvedTaskMap.get(task.id)?.schedule?.repeat) ? 'repeat' : 'tasks'" :size="13" />
+            <span v-if="task.runSeq || resolvedTaskMap.get(task.id)?.runSeq" class="chat-chain-tag">定时 #{{ task.runSeq || resolvedTaskMap.get(task.id).runSeq }}</span>
+            <span v-else-if="resolvedTaskMap.get(task.id)?.chainSeq" class="chat-chain-tag">#{{ resolvedTaskMap.get(task.id).chainSeq }}<template v-if="resolvedTaskMap.get(task.id)?.edgeKind"> {{ chainEdgeLabel(resolvedTaskMap.get(task.id).edgeKind) }}</template></span>
+            <span class="chat-link-text">任务：{{ taskDisplayTitle(resolvedTaskMap.get(task.id) || task) }}</span>
+            <span v-if="statusOf(task)" :class="['badge', taskTone(statusOf(task))]">{{ deliveryLabel(task.id, statusOf(task)) }}</span>
+            <Icon v-if="statusOf(task) !== 'deleted'" name="right" :size="13" />
+          </button>
           <div v-if="quickActions.length" class="chat-quick-actions">
             <button v-for="(action, idx) in quickActions" :key="idx" type="button" :class="['chat-quick-action', action.tone === 'primary' ? 'primary' : '']" :disabled="quickActionUsed" @click="triggerQuickAction(action)">
               <Icon name="plus" :size="13" />
@@ -723,17 +691,17 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-      <StepOutput v-if="!hideStepOutput && stepOutput && !showStepLink" :output="stepOutput" :archive-base="archiveBase" :employee-id="employeeId" :task-id="linkedTaskId" :group-id="groupId || linkedTask?.group?.groupId" :initially-open="!!loadedStep" :readonly="readonly" />
+      <StepOutput v-if="!hideStepOutput && stepOutput && !showStepLink" :output="stepOutput" :archive-base="archiveBase" :employee-id="employeeId" :task-id="linkedTaskId" :group-id="groupId || linkedTask?.group?.groupId" :initially-open="!!loadedStep" />
       <p v-if="!hideStepOutput && stepError" class="chat-step-error" role="alert">{{ stepError }}</p>
       <div v-if="message.sendStatus" class="chat-send-status" :role="message.sendStatus === 'failed' ? 'alert' : 'status'">
         <span v-if="message.sendStatus === 'sending'"><span class="spinner" aria-hidden="true"></span>发送中…</span>
         <span v-else-if="message.sendStatus === 'failed'" class="chat-send-failed">
           <span v-if="message.sendError" class="chat-send-error" :title="message.sendError">{{ message.sendError }}</span>
-          <button v-if="!readonly" type="button" :disabled="!quotable" :title="message.sendError || '点击重发'" aria-label="重发这条消息" @click="emit('retry', message)">{{ message.sendError ? '点击重发' : '发送未确认 · 点击重发' }}</button>
+          <button type="button" :disabled="!quotable" :title="message.sendError || '点击重发'" aria-label="重发这条消息" @click="emit('retry', message)">{{ message.sendError ? '点击重发' : '发送未确认 · 点击重发' }}</button>
         </span>
         <span v-else>已送达</span>
       </div>
-      <DraftReportActions v-if="!readonly && reportApi && archiveEmployeeId && (draftVersion || (canReviewDraft && !versionLink))"
+      <DraftReportActions v-if="reportApi && archiveEmployeeId && (draftVersion || (canReviewDraft && !versionLink))"
         :key="draftVersion?.id || linkedTask?.unverifiedDraftVersion" :version="draftVersion"
         :draft-id="draftVersion ? undefined : linkedTask?.unverifiedDraftVersion" :api="reportApi"
         :task-id="versionLink?.taskId || linkedTaskId" :employee-id="archiveEmployeeId" :group-id="groupId"
@@ -790,15 +758,12 @@ onBeforeUnmount(() => {
 .chat-heading { display: flex; align-items: center; gap: 8px; min-height: 20px; color: var(--muted); font-size: 11px; }
 .chat-heading time { flex: none; white-space: nowrap; }
 .user .chat-heading { justify-content: flex-end; }
-.user .chat-heading strong, .user .chat-heading .chat-origin { order: 1; }
 .user .chat-heading time { order: 1; }
 .chat-message.continued .chat-heading { position: absolute; top: -14px; left: 8px; z-index: 3; min-height: 0; padding: 0 6px; border: 1px solid var(--border-light, var(--border)); border-radius: 999px; background: var(--bg-float, var(--surface)); box-shadow: var(--sh-sm); line-height: 18px; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity .12s; }
 .chat-message.user.continued .chat-heading { left: auto; right: 8px; max-width: none; }
 .chat-message.continued:hover .chat-heading, .chat-message.continued:focus-within .chat-heading { opacity: 1; pointer-events: auto; }
 .chat-message.continued .chat-heading:empty { display: none; }
-.chat-heading strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); font-size: 12px; font-weight: 600; }
-.chat-origin { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 14rem; color: var(--muted); font-size: 11.5px; }
-.chat-origin > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-heading strong { color: var(--text-2); font-size: 12px; font-weight: 600; }
 .author-tag { padding: 0 6px; border-radius: 999px; background: var(--surface-3); color: var(--muted); font-size: 11px; }
 .chat-send-status { color: var(--muted); font-size: 11px; }
 .chat-send-status > span { display: flex; align-items: center; gap: 5px; }
@@ -813,7 +778,6 @@ onBeforeUnmount(() => {
 .chat-reply:disabled { opacity: .85; cursor: default; }
 .mini-spinner { width: 11px; height: 11px; border-width: 1.5px; }
 .chat-bubble { justify-self: start; min-width: 0; max-width: 100%; padding: 9px 13px; border-radius: 4px 14px 14px 14px; background: var(--assistant-bubble-bg, var(--surface-2)); box-shadow: var(--assistant-bubble-shadow, none); line-height: 1.65; overflow-wrap: anywhere; }
-.chat-bubble:empty { display: none; }
 .chat-bubble.has-topic { border-radius: 6px 14px 14px 6px; box-shadow: inset 3px 0 var(--topic-color); }
 /* Stacked bubbles use explicit groupPos classes (pos-first/pos-middle/pos-last) to avoid expensive :has() sibling invalidation. */
 .chat-message.continued:not(.pos-first):not(.pos-middle):not(.pos-last):not(.pos-single) .chat-bubble { border-radius: 2px 6px 14px 14px; }
@@ -893,15 +857,7 @@ onBeforeUnmount(() => {
 .chat-bubble-link { display: flex; align-items: center; justify-content: flex-start; gap: 5px; width: calc(100% + 8px); min-width: 0; height: auto; min-height: 24px; margin: 0 -4px; padding: 2px 4px; border: 0; border-radius: 6px; background: transparent; color: var(--accent-text); font-size: 12px; font-weight: 500; line-height: 1.45; text-align: left; }
 .chat-bubble-link:hover:not(:disabled) { background: var(--accent-softer); color: var(--accent); }
 .chat-bubble-link:hover:not(:disabled) .chat-link-text { text-decoration: underline; text-underline-offset: 2px; }
-.chat-quote.is-readonly { cursor: default; }
-.chat-quote.is-readonly:hover { background: transparent; }
-.chat-task-ref.is-readonly { cursor: default; }
-.chat-task-ref.is-readonly:hover { border-color: var(--border); color: var(--text-2); }
-.chat-bubble-link.is-readonly { color: var(--text-2); cursor: default; }
-.chat-bubble-link.is-readonly:hover { background: transparent; color: var(--text-2); }
-.chat-bubble-link.is-readonly:hover .chat-link-text { text-decoration: none; }
-.user .chat-bubble.tinted .chat-bubble-link.is-readonly { color: inherit; }
-.user .chat-bubble.tinted .chat-bubble-link.is-readonly:hover { background: transparent; color: inherit; }
+.chat-bubble-link:disabled { color: var(--muted); opacity: .75; }
 .chat-bubble-link > .icon-svg { flex: none; opacity: .85; }
 .chat-bubble-link > .icon-svg:last-child { color: var(--faint); }
 .chat-bubble-link > .badge { flex: none; }

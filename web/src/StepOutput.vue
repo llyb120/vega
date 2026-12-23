@@ -9,7 +9,7 @@ import { previewHtml } from "./html-preview.js";
 import { exportResult } from "./export-result.js";
 import { formatChunkLoadError } from "./chunk-recovery.js";
 
-const props = defineProps({ output: Object, archiveBase: String, employeeId: String, taskId: String, groupId: String, initiallyOpen: Boolean, canAnnotate: Boolean, noteCount: Number, readonly: Boolean });
+const props = defineProps({ output: Object, archiveBase: String, employeeId: String, taskId: String, groupId: String, initiallyOpen: Boolean, canAnnotate: Boolean, noteCount: Number });
 const emit = defineEmits(["annotate"]);
 const annotateImage = computed(() => props.canAnnotate ? image => emit("annotate", image) : undefined);
 const exportOpen = ref(false), exporting = ref(false), contentOpen = ref(props.initiallyOpen), error = ref(""), exportWrap = ref(null);
@@ -77,7 +77,7 @@ async function runPreview() {
     </details>
     <PreviewCard v-if="output.preview" :preview="output.preview" />
     <div v-if="output.files?.length" class="step-output-files"><FileCard v-for="(file, index) in output.files" :key="file.url || file.blobId || index" :file="file" :annotate-image="annotateImage" /></div>
-    <div v-if="!readonly && (output.text || canAnnotate || noteCount)" ref="exportWrap" class="step-output-export">
+    <div v-if="output.text || canAnnotate || noteCount" ref="exportWrap" class="step-output-export">
       <button v-if="canAnnotate || noteCount" type="button" class="ghost sm annotate" @click="emit('annotate')"><Icon name="edit" :size="14" />批注{{ noteCount ? ' · ' + noteCount : '' }}</button>
       <template v-if="output.text">
       <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />单独导出</button>

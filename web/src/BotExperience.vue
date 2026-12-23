@@ -1,9 +1,8 @@
 <script setup vapor>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
-import ChatMessage from "./ChatMessage.vue";
+import EmployeeAvatar from "./EmployeeAvatar.vue";
 import UserAvatar from "./UserAvatar.vue";
 import Icon from "./Icon.vue";
-import { avatarBubble, resolvePixelAvatar } from "../../shared/employee-avatars";
 
 const props = defineProps({ api: Function, employeeId: String, legacy: Boolean, name: String, avatar: String });
 const path = "/employees/" + props.employeeId + (props.legacy ? "/legacy" : "/experience");
@@ -12,44 +11,17 @@ const users = ref([]), subject = ref(""), memberSearch = ref("");
 const selected = computed(() => users.value.find(u => u.id === subject.value));
 const members = computed(() => users.value.filter(u => u.username.toLowerCase().includes(memberSearch.value.trim().toLowerCase())));
 const speaker = computed(() => props.legacy ? "我" : selected.value?.username);
-const viewerId = computed(() => props.legacy ? "" : (subject.value || "member"));
-const selfTint = computed(() => {
-  const pixel = resolvePixelAvatar(props.avatar, props.employeeId);
-  const color = avatarBubble(props.avatar, props.employeeId);
-  return {
-    "--bubble-tint-bg": color.fill,
-    "--bubble-tint-ink": color.ink,
-    "--bubble-tint-hex": pixel.color === "black" ? "#ffffff" : pixel.hex,
-    "--bubble-tint-mix": pixel.color === "black" ? "10%" : "24%",
-    "--bubble-tint-ring": pixel.color === "black" ? "18%" : "42%",
-  };
-});
 const search = ref(""), query = ref(""), day = ref("");
 const log = ref(null), rows = shallowRef([]), total = ref(0);
 const loading = ref(true), error = ref("");
 const date = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "long", day: "numeric" });
+const time = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 let request = 0;
 
-function toChatMessage(row, uid, uname) {
-  const hasLegacyStep = !row.stepOutput && (row.step || (row.stepText && row.stepText !== row.text));
-  const stepOutput = hasLegacyStep
-    ? { label: row.step || "步骤产物", ...(row.stepText && row.stepText !== row.text ? { text: row.stepText } : {}) }
-    : row.stepOutput;
-  return {
-    ...row,
-    ...(stepOutput !== undefined ? { stepOutput } : {}),
-    ...(row.role === "user" ? { author: { kind: "user", id: uid, name: uname } } : {}),
-  };
+function url(item) {
+  if (/^\/api\/(files|blobs)\//.test(item?.url)) return item.url;
+  return item?.blobId ? "/api/blobs/" + encodeURIComponent(item.blobId) : "";
 }
-
-const displayRows = computed(() => {
-  const uid = viewerId.value, uname = speaker.value || "";
-  return rows.value.map((row) => ({
-    key: row.key,
-    date: row.date,
-    message: toChatMessage(row, uid, uname),
-  }));
-});
 
 onBeforeUnmount(() => { request++; });
 onMounted(start);
@@ -103,7 +75,7 @@ async function load(older = false) {
     // seq and timestamps can coincide across migrated groups. Keep existing DOM
     // nodes and the reading position when inserting a page at the beginning.
     const messages = data.messages.map((row, index) => ({
-      ...row, key: id + "-" + index, date: row.at ? date.format(row.at) : "",
+      ...row, key: id + "-" + index, date: row.at ? date.format(row.at) : "", time: row.at ? time.format(row.at) : "",
     }));
     rows.value = messages.concat(rows.value);
     total.value = data.total;
@@ -185,17 +157,31 @@ async function load(older = false) {
           <button v-else-if="rows.length < total" type="button" class="ghost sm earlier" :disabled="loading" @click="load(true)">
             <Icon name="clock" :size="14" />{{ loading ? '正在读取…' : '查看更早的消息' }}
           </button>
-          <template v-for="(item, i) in displayRows" :key="item.key">
-            <div v-if="item.date && item.date !== displayRows[i - 1]?.date" class="date">{{ item.date }}</div>
-            <ChatMessage
-              readonly
-              :message="item.message"
-              :viewer-id="viewerId"
-              :employee-id="employeeId"
-              :name="name"
-              :avatar="avatar"
-              :self-tint="selfTint"
-            />
+          <template v-for="(row, i) in rows" :key="row.key">
+            <div v-if="row.date && row.date !== rows[i - 1]?.date" class="date">{{ row.date }}</div>
+            <article :class="{ user: row.role === 'user' }">
+              <span class="picture" aria-hidden="true">
+                <UserAvatar v-if="row.role === 'user'" :name="speaker" />
+                <EmployeeAvatar v-else :employee-id="employeeId" :name="name" :avatar="avatar" />
+              </span>
+              <div class="body">
+                <div class="meta">
+                  <b>{{ row.role === 'user' ? speaker : name }}</b>
+                  <span v-if="row.origin" class="origin"><Icon name="users" :size="12" />{{ row.origin }}</span>
+                  <time>{{ row.time }}</time>
+                </div>
+                <div class="bubble">
+                  <p v-if="row.text">{{ row.text }}</p>
+                  <p v-if="row.stepText && row.stepText !== row.text"><b v-if="row.step">{{ row.step }} </b>{{ row.stepText }}</p>
+                  <div v-for="task in row.tasks" :key="task.id" class="attachment"><Icon name="tasks" :size="14" />{{ task.title }}</div>
+                  <template v-for="(file, index) in [...row.files, ...(row.images || [])]" :key="index">
+                    <a v-if="url(file)" class="attachment" :href="url(file)" target="_blank" rel="noopener noreferrer">
+                      <Icon :name="file.name ? 'file' : 'image'" :size="14" />{{ file.name || '查看图片' }}
+                    </a>
+                  </template>
+                </div>
+              </div>
+            </article>
           </template>
         </div>
       </div>
@@ -207,7 +193,7 @@ async function load(older = false) {
 .experience { width: 100%; height: 100%; min-height: 330px; min-width: 0; max-width: 1100px; margin: 0; container-type: inline-size; }
 .layout { display: flex; height: 100%; padding: 0; overflow: hidden; }
 aside { display: flex; flex-direction: column; flex: 0 0 clamp(196px, 23%, 252px); min-width: 0; padding: 18px 10px 10px; border-right: 1px solid var(--border); }
-aside h3, .title, form, .readonly, .results, .date, .retry { display: flex; align-items: center; gap: 8px; }
+aside h3, .title, form, .readonly, .results, .meta, .origin, .attachment, .date, .retry { display: flex; align-items: center; gap: 8px; }
 h3 { font-size: 14px; }
 aside h3, aside input { margin: 0 8px 12px; }
 .people, .chat-log { min-height: 0; overflow-y: auto; scrollbar-width: thin; overscroll-behavior: contain; }
@@ -218,7 +204,7 @@ button.person[aria-current] { background: var(--accent-soft); color: var(--accen
 .person[aria-current] .picture { background: var(--surface); box-shadow: 0 0 0 2px var(--surface); }
 .identity { display: grid; min-width: 0; gap: 4px; }
 .identity strong { font-size: 14px; font-weight: 550; }
-.identity small, .total, .readonly, .date, .results { color: var(--muted); font-size: 12px; font-weight: 400; }
+.identity small, .total, .readonly, .meta, .date, .results { color: var(--muted); font-size: 12px; font-weight: 400; }
 .thread { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 header { padding: 16px 20px 14px; border-bottom: 1px solid var(--border); }
 .title { margin-bottom: 12px; }
@@ -244,13 +230,29 @@ form button { flex: none; }
 .earlier { display: flex; margin: 0 auto 12px; color: var(--accent-text); }
 .date { justify-content: center; gap: 14px; margin-bottom: 18px; }
 .date::before, .date::after { content: ""; width: 42px; height: 1px; background: var(--border); }
-.chat-log :deep(.chat-message:last-child) { margin-bottom: 0; }
+article { display: flex; gap: 10px; align-items: flex-start; overflow-wrap: anywhere; }
+article:not(:last-child) { margin-bottom: 18px; }
+article:not(.user) .picture { border-radius: 11px; }
+.body { display: grid; justify-items: start; gap: 4px; min-width: 0; max-width: min(78%, 620px); }
+.meta { flex-wrap: wrap; gap: 2px 8px; }
+.meta b { color: var(--text-2); font-weight: 500; }
+.origin { gap: 4px; }
+.bubble { min-width: 0; max-width: 100%; padding: 9px 13px; background: var(--assistant-bubble-bg, var(--surface-2)); border-radius: 4px 14px 14px 14px; box-shadow: var(--assistant-bubble-shadow, none); font-size: 14px; line-height: 1.65; }
+.bubble p { white-space: pre-wrap; }
+.bubble > * + * { margin-top: 7px; }
+.attachment { gap: 6px; font-size: 13px; }
+div.attachment { color: var(--text-2); }
+.user { flex-direction: row-reverse; }
+.user .body { justify-items: end; }
+.user .meta { justify-content: flex-end; }
+.user .bubble { background: var(--bubble-bg, var(--accent-soft)); color: var(--user-bubble-text, var(--text)); box-shadow: var(--user-bubble-shadow, none); border-radius: 14px 4px 14px 14px; }
 .legacy { min-height: 0; height: min(46vh, 450px); max-width: var(--read-w); margin: 0 auto; }
 .legacy header { padding-block: 10px; }
 @container (max-width: 700px) {
   aside, .subject, .title select + .total, .readonly span { display: none; }
   .title select { display: block; max-width: calc(100% - 60px); }
   header, .chat-log { padding: 12px; }
+  .body { max-width: calc(100% - 46px); }
   .title { margin-bottom: 8px; }
 }
 @container (max-width: 480px) {
@@ -259,7 +261,8 @@ form button { flex: none; }
   .lookup input { padding-left: 8px; }
   form button, .calendar { padding: 0; width: var(--control-h); }
   form button .icon-svg { display: block; }
+  article { gap: 7px; }
   .picture { width: 28px; height: 28px; }
-  .chat-log :deep(.chat-message) { --chat-avatar: 30px; --chat-gap: 7px; }
+  .body { max-width: calc(100% - 36px); }
 }
 </style>
