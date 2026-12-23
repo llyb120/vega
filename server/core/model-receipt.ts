@@ -32,6 +32,7 @@ export function projectHostReceipt(row: Readonly<Message>, enabled: boolean, red
     header = ref;
     source = source.slice(ref.length);
   }
+  let narrow: "followup" | "brief" | "audit" | undefined;
   if (row.role === "user") {
     const expected = row.phaseWork ? EXPERT_HEADER : row.consultation ? ADVISER_HEADER : undefined;
     if (!expected || !source.startsWith(expected + "\n")) return row;
@@ -42,13 +43,42 @@ export function projectHostReceipt(row: Readonly<Message>, enabled: boolean, red
     const expertAccepted = row.phaseWork && (row.name === "delegate" || row.name === "send_message");
     const consultationAccepted = row.consultation && row.name === "consult";
     const coordinatorQuestion = row.name === "ask_parent" && !row.error;
-    if (!phaseTool && !expertAccepted && !consultationAccepted && !coordinatorQuestion && !row.codingAdvice && !row.codingGate) return row;
+    if (!phaseTool && !expertAccepted && !consultationAccepted && !coordinatorQuestion && !row.codingAdvice && !row.codingGate) {
+      // Host's internal send_message tool exclusively emits this receipt when
+      // supplementing a running expert. Unlike a new/resumed work acceptance,
+      // it has no phaseWork metadata; adding it would alter recovery semantics.
+      if (!row.callId || (row.error && row.name !== "task_complete")) return row;
+      if (row.name === "send_message") narrow = "followup";
+      else if (row.name === "task_brief") narrow = "brief";
+      else if (row.name === "task_complete") narrow = "audit";
+      else return row;
+    }
   } else {
     return row;
   }
   try {
     const value = JSON.parse(source);
     if (!value || typeof value !== "object" || Array.isArray(value)) return row;
+    if (narrow === "followup" && (Object.keys(value).length !== 2 || value.status !== "queued_message" ||
+        typeof value.workId !== "string" || !/^w\d+-\d+$/.test(value.workId))) return row;
+    if (narrow === "audit") {
+      const rejected = value.ok === false && (value.code === "delivery_review_unavailable" ||
+        value.code === "delivery_evidence_missing") && Array.isArray(value.missing) &&
+        value.missing.every((item:unknown) => typeof item === "string") && typeof value.next === "string" && !value.changedSteps;
+      const passed = !row.error && value.ok === true && (value.review?.basis === "answer" || value.review?.basis === "receipts") &&
+        Array.isArray(value.review.refs) && typeof value.deliveryQuality === "string";
+      if (!rejected && !passed) return row;
+    }
+    if (narrow === "brief") {
+      // Only these host-built task_brief projections are coordination data.
+      // Never reinterpret arbitrary JSON returned by an ordinary tool.
+      const coverage = Number.isSafeInteger(value.revision) && Number.isSafeInteger(value.total) &&
+        Number.isSafeInteger(value.pending) && Number.isSafeInteger(value.verified) &&
+        typeof value.reviewed === "boolean" && Array.isArray(value.next) && Array.isArray(value.obstacles);
+      const evidence = Object.keys(value).length === 4 && Number.isSafeInteger(value.total) &&
+        Number.isSafeInteger(value.offset) && Array.isArray(value.items) && typeof value.more === "boolean";
+      if (!coverage && !evidence) return row;
+    }
     // An async question is the saved ask_parent host outcome, not an
     // arbitrary JSON string. Decode only its exact typed outcome envelope;
     // the question/context fields themselves stay opaque data.

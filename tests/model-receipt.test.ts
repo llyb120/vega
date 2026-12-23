@@ -85,3 +85,20 @@ test("host receipt text redacts escaped synthetic credentials after decoding typ
     assert(!mounted.includes("CREDENTIAL_SENTINEL"));
   } finally { await store.close(); }
 });
+
+test("only the reserved host send_message queued acknowledgement is projected without work metadata", () => {
+  const wire = JSON.stringify({ status: "queued_message", workId: "w3-2" });
+  const receipt: Message = { role: "tool", name: "send_message", callId: "queued", text: wire };
+  const projected = projectHostReceipt(receipt, true);
+  assert.match(projected.text!, /status: queued_message/);
+  assert.match(projected.text!, /workId: w3-2/);
+  assert.equal(receipt.text, wire);
+  assert.equal(projectHostReceipt(receipt, false), receipt);
+  for (const nonHost of [
+    { ...receipt, name: "mcp" },
+    { ...receipt, role: "user" },
+    { ...receipt, callId: undefined },
+    { ...receipt, text: JSON.stringify({ status: "queued_message", workId: "external-id" }) },
+    { ...receipt, text: JSON.stringify({ status: "queued_message", workId: "w3-2", extra: "not the envelope" }) },
+  ] as Message[]) assert.equal(projectHostReceipt(nonHost, true), nonHost);
+});

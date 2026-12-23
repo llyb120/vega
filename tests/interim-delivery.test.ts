@@ -87,6 +87,17 @@ for (const mode of ["accept", "final", "unsupported", "legacy"] as const) test("
         // The frozen work session wins even when the live employee switch now says the opposite.
         await emp.control({action:"settings",useNewScheduler:mode === "legacy"},undefined,true,undefined,actor);
         const t=(await emp.findTask(taskId))!,messages=(await chatHistory(store,chat.id,new URLSearchParams("limit=20"))).messages;
+        const refusal=rows.findLast(m=>m.role==="tool" && m.name==="task_complete")!;
+        const rawRefusal=(await store.messages(t.workSession!)).find(m=>m.role==="tool" && m.callId===refusal.callId)!;
+        const projected=refusal.text!.replace(/^\[m\d+\]\s*/,"");
+        assert.ok(rawRefusal.text!.startsWith("{"),"stored rejection remains JSON");
+        const durable=JSON.parse(rawRefusal.text!);
+        assert.equal(durable.code,"delivery_evidence_missing");
+        assert.deepEqual(durable.missing,[limit]);
+        if(mode==="legacy") assert.ok(projected.startsWith("{"),"legacy prompt is pinned");
+        else assert.match(projected,/code: delivery_evidence_missing/);
+        assert.equal(fixturePacket(projected).code,durable.code);
+        assert.deepEqual(fixturePacket(projected).missing,durable.missing);
         const previews=messages.filter(m=>m.interimVersion); assert.equal(t.status,"running");
         if(mode==="unsupported" || mode==="legacy"){assert.equal(previews.length,0);assert.equal(t.interimDelivery,undefined);return read(file2);}
         assert.equal(previews.length,1);const shown=previews[0];version=shown.interimVersion!;

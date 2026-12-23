@@ -1,4 +1,4 @@
-import { usesModelText } from "./model-protocol";
+import { renderModelText, usesModelText } from "./model-protocol";
 import { beijingDateTime } from "../../shared/time";
 import { VIDEO_PREFIX_BYTES } from "../../shared/transport-stream.js";
 import { modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
@@ -2607,10 +2607,14 @@ export class Tools {
           : "（暂无共享笔记）";
         const pending = this.coordinator?.assignments;
         const precheck = this.deliveryReview?.early?.progress;
-        const earlyStatus = precheck?.batches ? "\n## 异步预审进度（仅供参考，仍须终审）" + JSON.stringify(precheck) : "";
-        const assignments = pending?.length ? "\n## 已委派范围（避免重复执行）\n" + JSON.stringify(pending) : "";
+        // This path already returns a Markdown presentation; its canonical brief
+        // stays structured. Do not change the JSON archive of coverage/evidence.
+        const renderBrief = usesModelText(this.session)
+          ? (v: unknown) => renderModelText(redact ? redact.value(v) : v) : JSON.stringify;
+        const earlyStatus = precheck?.batches ? "\n## 异步预审进度（仅供参考，仍须终审）" + (usesModelText(this.session) ? "\n" : "") + renderBrief(precheck) : "";
+        const assignments = pending?.length ? "\n## 已委派范围（避免重复执行）\n" + renderBrief(pending) : "";
         const coverageText = this.session.asyncCoordinator && brief.coverage
-          ? "\n## 主会话覆盖进度\n" + JSON.stringify(buildCoverageSummary(brief.coverage)) : "";
+          ? "\n## 主会话覆盖进度\n" + renderBrief(buildCoverageSummary(brief.coverage)) : "";
         const phaseText = brief.phases.length
           ? brief.phases.map((p) => `- ${p.phaseSession} [${p.role}/${p.status}] ${p.taskSummary}`).join("\n")
           : "（暂无阶段记录）";
