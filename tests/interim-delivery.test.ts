@@ -1,3 +1,4 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -73,11 +74,11 @@ for (const mode of ["accept", "final", "unsupported", "legacy"] as const) test("
     }
     engine.providers.chat=async(model,_s,rows,_defs,_signal,_emit,_k,_cache,_defer,_scope,scene)=>{
       if(scene==="delivery-review"){
-        const input=JSON.parse(rows[0].text!); reviews++;
+        const input=fixturePacket(rows[0].text!); reviews++;
         const refs=input.receipts.filter((r:any)=>r.ok).map((r:any)=>r.ref); assert.ok(refs.length);
         const passed=reviews>1;
-        return {role:"assistant",text:JSON.stringify({passed,basis:"receipts",refs,missing:passed?[]:[limit],
-          ...(!passed && {interim:excerpt(mode==="unsupported"?"invalid":refs[0])})})};
+        return {role:"assistant",text:fixtureReview(rows[0].text!, {passed,basis:"receipts",refs,missing:passed?[]:[limit],
+          ...(!passed && {interim:excerpt(mode==="unsupported"?"R999":refs[0])})})};
       }
       ++turns;const read=(p:string)=>({role:"assistant" as const,model:model.selection,calls:[{id:"read"+turns,name:"read",arguments:{path:p}}]});
       const submit=(summary:string)=>({role:"assistant" as const,model:model.selection,calls:[{id:"end"+turns,name:"task_complete",arguments:{summary,evidence:summary}}]});

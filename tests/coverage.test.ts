@@ -1,3 +1,4 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { extractFinalPhaseText, evaluatePhaseVerification, buildPhaseExitSelfCheckNudge, checkCoverage } from "../server/core/agent-phase";
@@ -321,9 +322,9 @@ for (const interrupted of [false, true]) {
     engine.providers.chat = async (model, system, rows, defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-review") {
         reviews++;
-        const input = JSON.parse(rows[0].text!);
+        const input = fixturePacket(rows[0].text!);
         snapshots.push(input);
-        return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts",
+        return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts",
           refs: [input.receipts[0].ref], missing: [] }) };
       }
       if (model.selection === "p/light") {
@@ -638,9 +639,9 @@ test("one shared browser phase drains two lookups, publishes both original recei
   const snapshots: any[] = [];
   engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
     if (scene === "delivery-review") {
-      const input = JSON.parse(rows[0].text!);
+      const input = fixturePacket(rows[0].text!);
       snapshots.push(input);
-      return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts",
+      return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts",
         refs: input.receipts.map((p: any) => p.ref), missing: [] }) };
     }
     if (model.selection === "p/light") {

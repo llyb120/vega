@@ -1,3 +1,4 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -1665,8 +1666,8 @@ async function restoredAdvisorSession(ready: Awaited<ReturnType<typeof fixture>>
 }
 
 function approveTestReceipts(rows: readonly any[]) {
-  const input = JSON.parse(rows[0].text);
-  return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts",
+  const input = fixturePacket(rows[0].text!);
+  return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts",
     refs: input.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }) };
 }
 
@@ -1737,7 +1738,9 @@ test("async coordinator handles a question and resumes that UI scope before its 
         assert(names.includes("ask_parent") && !names.includes("delegate") && !names.includes("task_complete"));
         const run = key + ":" + (await store.session(key!)).phaseRuns?.length;
         if (!observed.has(run)) { observed.add(run); return call("ui-observe"+run,"browser_tabs",{action:"open",url:"https://example.test/ui"}); }
-        if (messages.some(m => m.text?.includes("检查后端"))) {
+        const phase = await store.session(key!);
+        if (phase.phaseTask?.includes("检查后端")) {
+          assert(messages.some(m => m.text?.includes("检查后端")));
           if (!messages.some(m => m.name === "read")) return call("back-read", "read", { path: process.cwd() + "/package.json" });
           order.push("backend started");
           started.resolve();
@@ -1772,6 +1775,12 @@ test("async coordinator handles a question and resumes that UI scope before its 
       if (turns === 2) {
         assert(q, JSON.stringify(rows.slice(-4)).slice(0, 1600));
         assert.match(q.text!, /取消的订单是否展示/);
+        const promptReceipt = messages.findLast(m => m.role === "user" && m.phaseWork?.questionId);
+        assert(promptReceipt?.text?.includes("取消的订单是否展示"));
+        assert(promptReceipt?.text?.includes(q.phaseWork!.id));
+        assert(promptReceipt?.text?.includes(q.phaseWork!.questionId!));
+        assert(!promptReceipt?.text?.includes('"workId":'), "provider must receive model text, not host JSON");
+        assert.equal(JSON.parse(q.text!.slice(q.text!.indexOf("\n") + 1)).workId, q.phaseWork!.id);
         order.push("main");
         workId = q.phaseWork!.id;
         questionId = q.phaseWork!.questionId!;
@@ -1872,7 +1881,7 @@ test("only delivery calls the lightweight reviewer, rejected work needs evidence
         assert.equal(defs.length, 0);
         assert.equal(rows.length, 1);
         assert(scope?.task);
-        const input = JSON.parse(rows[0].text!);
+        const input = fixturePacket(rows[0].text!);
         seen.push(input);
         assert(input.receipts.every((p: any) => p.tool === "read"));
         assert.equal(input.receipts.length, 1);
@@ -1882,11 +1891,11 @@ test("only delivery calls the lightweight reviewer, rejected work needs evidence
           assert(!input.phases.some((p: any) => p.role === "code_agent"));
           assert.match(refs[0], /#\d+$/);
           assert(refs[0].startsWith("main#"));
-          return { role: "assistant", text: JSON.stringify({ passed: false, basis: "receipts", refs, missing: ["还未核实 tsconfig"] }) };
+          return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: false, basis: "receipts", refs, missing: ["还未核实 tsconfig"] }) };
         }
         assert.deepEqual(input.recheck, ["还未核实 tsconfig"]);
         assert(refs[0].startsWith("main#"));
-        return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts", refs, missing: [] }) };
+        return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts", refs, missing: [] }) };
       }
       assert.equal(model.selection, "p/light");
       switch (++main) {
@@ -1945,7 +1954,7 @@ test("an active manageable owner can opt in a single bot, existing cached task s
     engine.providers.chat = async (_model, system, _messages, defs, _signal, _emit, sessionId, cacheKey, _defer, _scope, scene) => {
       if (scene === "delivery-review") {
         audit++;
-        return { role: "assistant", text: JSON.stringify({ passed: true, basis: "answer", refs: [], missing: [] }) };
+        return { role: "assistant", text: fixtureReview(_messages[0].text!, { passed: true, basis: "answer", refs: [], missing: [] }) };
       }
       const asyncMode = defs.some(d => d.name === "delegate");
       const prefix = JSON.stringify([system, defs]);
@@ -2048,7 +2057,7 @@ test("restored pre-upgrade session: main works directly, two advisors share one 
         }
         if (scene === "delivery-review") {
           audits++;
-          const input = JSON.parse(rows[0].text!);
+          const input = fixturePacket(rows[0].text!);
           assert.equal(model.selection, "p/failed");
           assert.equal(model.maxOutputTokens, 8192);
           assert.equal(input.mainCoverage.verified, 2);
@@ -2168,11 +2177,11 @@ test("audit outages pause once, preserve the exact draft and release only approv
   try {
     engine.providers.chat = async (_model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-review") {
-        const input = JSON.parse(rows[0].text!);
+        const input = fixturePacket(rows[0].text!);
         requests.push(input);
         judges.push(_model.selection);
         if (!available) throw new DOMException("deadline", "TimeoutError");
-        return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts",
+        return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts",
           refs: [input.receipts[0].ref], missing: [], approvedMemories: [input.memoryCandidates[0].id, "invented"] }) };
       }
       switch (++main) {
@@ -2243,8 +2252,8 @@ test("repeated evidence refusals pause with a draft, new work resets the streak 
     engine.providers.chat = async (_model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-review") {
         reviews++;
-        const input = JSON.parse(rows[0].text!);
-        return { role: "assistant", text: JSON.stringify({ passed: approved, basis: "receipts",
+        const input = fixturePacket(rows[0].text!);
+        return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: approved, basis: "receipts",
           refs: [input.receipts[0].ref], missing: approved ? [] : gaps }) };
       }
       main++;
@@ -2322,7 +2331,7 @@ test("precheck runs alongside the worker, keeps a separate prefix and does not a
   try {
     engine.providers.chat = async (_model, system, rows, defs, _signal, _emit, _id, key, _defer, _scope, scene) => {
       if (scene === "delivery-precheck" || scene === "delivery-review") {
-        const input = JSON.parse(rows[0].text!);
+        const input = fixturePacket(rows[0].text!);
         limits.push(_model.maxOutputTokens);
         routes.push(String(scene) + "/" + String(key).split(":")[0]);
         assert.equal(defs.length, 0);
@@ -2381,11 +2390,11 @@ test("small browser inventory goes straight to final audit even when the worker 
   try {
     engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _id, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-precheck") {
-        inputs.push(JSON.parse(rows[0].text!));
+        inputs.push(fixturePacket(rows[0].text!));
         return approveTestReceipts(rows);
       }
       if (scene === "delivery-review") {
-        finals.push(JSON.parse(rows[0].text!));
+        finals.push(fixturePacket(rows[0].text!));
         return approveTestReceipts(rows);
       }
       if (model.selection === "p/vision") {

@@ -1,3 +1,4 @@
+import { usesModelText } from "./model-protocol";
 import { beijingDateTime } from "../../shared/time";
 import { VIDEO_PREFIX_BYTES } from "../../shared/transport-stream.js";
 import { modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
@@ -3107,6 +3108,7 @@ export class Tools {
       const taskRedact = (targetTask.workSession && this.engine.redactors.get(targetTask.workSession)) || this.engine.redactors.get(this.session.id);
       const inspected = await inspectTaskContext(this.engine.store, targetTask, a, {
         redact: taskRedact,
+        modelText: usesModelText(this.session),
         restrictPrivateMeta: Boolean(this.session.groupId || this.session.botUserId || guest || taskGuest),
         ...(scheduleRuns ? { scheduleRuns } : {}),
       });

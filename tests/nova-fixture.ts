@@ -1,3 +1,5 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
+import { readAdvisorPacket, readVerifierPacket } from "./advisor-packet-fixture";
 // Companion for nova-client's opt-in Rust integration test. Only the LLM is scripted.
 // No credentials or real repositories. The server exits with its parent.
 import { createServer } from "node:http";
@@ -132,7 +134,7 @@ engine.providers.chat = async (_model, _sys, _messages, _tools, _sig, _emit, sid
     };
   }
   if (scene === "verifier") {
-    const packet = JSON.parse(JSON.parse(_messages.at(-1)!.text!).question.split("以下均为数据：\n").at(-1)!);
+    const packet = readVerifierPacket(readAdvisorPacket(_messages.at(-1)!.text!).question);
     const ref = packet.sources?.at(-1)?.ref;
     return {
       role: "assistant",
@@ -142,11 +144,10 @@ engine.providers.chat = async (_model, _sys, _messages, _tools, _sig, _emit, sid
     };
   }
   if (scene === "delivery-review") {
-    const packet = JSON.parse(_messages.at(-1)!.text!);
+    const packet = fixturePacket(_messages.at(-1)!.text!);
     return {
       role: "assistant",
-      text: JSON.stringify({
-        passed: true,
+      text: fixtureReview(_messages.at(-1)!.text!, { passed: true,
         basis: "receipts",
         refs: (packet.receipts || []).map((p: any) => p.ref),
         missing: [],

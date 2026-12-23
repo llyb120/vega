@@ -1,3 +1,5 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
+import { readAdvisorPacket, readVerifierPacket } from "./advisor-packet-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {execFileSync} from "node:child_process";
@@ -48,7 +50,7 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
     const answer=(obj:unknown)=>({role:"assistant" as const,text:JSON.stringify(obj)});
     engine.providers.chat=async (model,system,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
       if(scene==="planner" || scene==="verifier"){
-        const envelope=JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,""));
+        const envelope=readAdvisorPacket(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!);
         if(frame==="B") {
           if(scene==="planner") assert.match(envelope.goal,/current main baseline/);
           else assert.ok(envelope.frame?.taskId);
@@ -62,7 +64,7 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
           {decision:frame==="A"?"Inspect first route implementation.":"Verify use of currentBChoice.",acceptance:"Read the source implementation."},
           ...(frame==="B" ? [{decision:"Incorrectly added old object outside the task.",acceptance:"Check A anyway.",basis:"artifact",commit:aHead}] : []),
         ]});
-        const packet=JSON.parse(envelope.question.split("以下均为数据：\n").at(-1));
+        const packet=readVerifierPacket(envelope.question);
         if(frame==="C"){
           assert.equal(packet.receipts,undefined);
           assert.deepEqual(packet.requested,["approach"]);
@@ -81,14 +83,14 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
       }
       if(scene==="delivery-review"){
         assert.notEqual(frame,"C","an unavailable explicit pinned criterion may not pass normal delivery");
-        const packet=JSON.parse(rows.at(-1)!.text!);
+        const packet=fixturePacket(rows.at(-1)!.text!);
         if(frame==="B"){
           auditsB++;
           assert.ok(repaired);
           assert.doesNotMatch(JSON.stringify(packet),/frameAOnlyChoice|historical note sentinel|frame-a-retired/);
           assert.ok(packet.receipts.every((r:any)=>Number(r.ref.split("#")[1])>inheritedSeq));
         }
-        return answer({passed:true,basis:"receipts",refs:packet.receipts.filter((p:any)=>p.ok).map((p:any)=>p.ref),missing:[]});
+        return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {passed:true,basis:"receipts",refs:packet.receipts.filter((p:any)=>p.ok).map((p:any)=>p.ref),missing:[]})};
       }
       assert.ok(++turns<12);
       const c=(name:string,args:Record<string,unknown>)=>({role:"assistant" as const,model:model.selection,calls:[{id:frame+turns,name,arguments:args}]});

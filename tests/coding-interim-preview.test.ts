@@ -1,3 +1,5 @@
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
+import { readAdvisorPacket, readVerifierPacket } from "./advisor-packet-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -51,7 +53,7 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
         ]});
         if(scene==="verifier") {
           verified++;
-          const packet=JSON.parse(JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,"")).question.split("以下均为数据：\n").at(-1));
+          const packet=readVerifierPacket(readAdvisorPacket(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!).question);
           const hasRoute=packet.sources.find((p:any)=>p.kind==="implementation"&&p.detail.includes("chooseRoute"));
           const hasWorker=packet.sources.find((p:any)=>p.kind==="implementation"&&p.detail.includes("confirmWorker"));
           return reply({findings:packet.requested.map((r:string)=> {
@@ -64,29 +66,29 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
         if(scene==="delivery-preview") {
           previewCalls++;
           assert.equal(finalAudits,0);
-          const input=JSON.parse(rows.at(-1)!.text!);
+          const input=fixturePacket(rows.at(-1)!.text!);
           assert.ok(input.receipts.length);
           assert.equal(input.omissions.length,mode==="soft"?6:mode==="process only"?6:5);
           if(mode==="soft") assert.match(input.omissions.at(-1).description,/D6 independent review.*受阻/);
           if(mode==="process only") {
             assert.match(input.receipts[0].detail,/exit=0/);
-            return reply({safe:true,facts:[{text:"150 individual cases passed.",refs:[input.receipts[0].ref]}],
-              limits:input.omissions.map((x:any)=>({index:x.index,text:criterion}))});
+            return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {safe:true,facts:[{text:"150 individual cases passed.",refs:[input.receipts[0].ref]}],
+              limits:input.omissions.map((x:any)=>({index:x.index,text:criterion}))})};
           }
           assert.ok(input.receipts.some((p:any)=>p.detail.includes("chooseRoute")));
           if(mode==="audit outage")throw Error("fixture unavailable");
-          if(mode==="audit refusal")return reply({safe:false});
+          if(mode==="audit refusal")return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {safe:false})};
           if(mode==="scope changed") await emp.update(s=>{emp.task(s,id).revision=99;});
-          return reply({safe:true,facts:[{text:fact,refs:[mode==="foreign proof"?"foreign#999":input.receipts[0].ref]}],
-            limits:input.omissions.map((x:any)=>({index:x.index,text:criterion}))});
+          return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {safe:true,facts:[{text:fact,refs:[mode==="foreign proof"?"foreign#999":input.receipts[0].ref]}],
+            limits:input.omissions.map((x:any)=>({index:x.index,text:criterion}))})};
         }
         if(scene==="delivery-review"){
           finalAudits++;
-          const packet=JSON.parse(rows.at(-1)!.text!);
+          const packet=fixturePacket(rows.at(-1)!.text!);
           const refs=packet.receipts.filter((p:any)=>p.ok).map((p:any)=>p.ref);
-          if(ordinary) return reply({passed:false,basis:"receipts",refs,missing:[criterion],
-            interim:{facts:[{text:fact,refs:[refs[0]]}],limits:[{index:1,text:criterion}]}});
-          return reply({passed:true,basis:"receipts",refs,missing:[]});
+          if(ordinary) return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {passed:false,basis:"receipts",refs,missing:[criterion],
+            interim:{facts:[{text:fact,refs:[refs[0]]}],limits:[{index:1,text:criterion}]}})};
+          return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {passed:true,basis:"receipts",refs,missing:[]})};
         }
         const call=(name:string,args:Record<string,unknown>)=>({role:"assistant" as const,model:model.selection,calls:[{id:"call-"+(++n),name,arguments:args}]});
         const close=()=>call("task_complete",{summary:"The requested source was inspected.",evidence:"Source inspection.",deliverableRefs:[]});
