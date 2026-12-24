@@ -78,9 +78,10 @@ test("review checks real frame receipts and refuses malformed or historical text
   const delivery={summary:"实际结果为42。",body:"",evidence:"实查数据。",files:[],waived:[]};
   try{
     for(const reply of [pass("R99"),pass().replace("\nEND",""),JSON.stringify({passed:true,basis:"receipts",refs:["main#2"],missing:[]}),"REVIEW\tPASS\nBASIS\treceipts\nREFS\nEND",pass()]){
-      const review=new DeliveryReview(store,session,new AbortController().signal,async input=>{
-        assert.throws(()=>JSON.parse(input));assert.match(input,/Actual result is 42/);
-        assert.doesNotMatch(input,/old private frame/);return reply;
+      const review=new DeliveryReview(store,session,new AbortController().signal,async (input,_signal,_retry,progress)=>{
+        const original=progress.formatHistory?.[0].text ?? input;
+        assert.throws(()=>JSON.parse(original));assert.match(original,/Actual result is 42/);
+        assert.doesNotMatch(original,/old private frame/);return reply;
       },new Redactor());
       const result=await review.check(task,rows,delivery);
       assert.equal(result.passed,reply===pass(),JSON.stringify(result));
@@ -134,13 +135,19 @@ test("real engine audit provider boundary sends text for a new task and accepts 
     await emp.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
     const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"读取报告并提供实际账户数量。",workKind:"general"});
     let reviews=0,worker=0;
+    const prefixes:unknown[]=[];
     engine.providers.chat=async(model,system,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
       if(scene==="delivery-review"){
         reviews++;
         assert.match(system,/REVIEW\s+PASS/);assert.match(system,/最后一行必须为 END/);
         const packet=rows[0].text!;
         assert.throws(()=>JSON.parse(packet));assert.match(packet,/Synthetic audit receipt: account count 42/);
-        assert.match(packet,/R1/);return {role:"assistant",text:pass()};
+        assert.match(packet,/R1/);
+        prefixes.push([system,_cache,packet]);
+        if(reviews===1)return {role:"assistant",text:pass().replace("\nEND","")};
+        assert.equal(rows[1].text,pass().replace("\nEND",""));
+        assert.match(rows[2].text!,/END/);
+        return {role:"assistant",text:pass()};
       }
       if(++worker===1)return {role:"assistant",model:model.selection,calls:[{id:"read",name:"read",arguments:{path}}]};
       if(worker>3)throw Error("unexpected repeated work");
@@ -149,7 +156,8 @@ test("real engine audit provider boundary sends text for a new task and accepts 
     await emp.update(s=>{emp.task(s,id).status="running";});
     emp.busy.set(id,{session:"",computer:false});
     await emp.run(emp.task(await emp.state(),id));
-    assert.equal(reviews,1);
+    assert.equal(reviews,2);
+    assert.deepEqual(prefixes[0],prefixes[1]);
     const detail=await emp.taskDetail(id);
     assert.equal(detail?.status,"done");
   }finally{await engine.close();await db.close();await rm(dir,{recursive:true,force:true});}

@@ -1,3 +1,5 @@
+import type { FormatContext, FormatNote } from "./review-verdict";
+import type { ShapeIssue } from "./review-text";
 import type { ReadIssue, ReviewTurn, ReviewWindow } from "./review-session";
 import { isTokenBudgetTrippedError } from "./token-budget";
 
@@ -60,13 +62,14 @@ function failureKind(error: unknown, row: ReviewAttempt): keyof typeof REVIEW_FA
 
 // Stored on the tool row, never in the model's receipt. No prompt or generated text.
 export class ReviewDecisionError extends Error {
-  constructor(readonly code: ReadIssue | "read_count" | "read_size" | "invalid_json" | "invalid_shape" | "invalid_refs" | "invalid_scope") {
+  constructor(readonly code: ReadIssue | "read_count" | "read_size" | "invalid_json" | "invalid_shape" | "invalid_refs" | "invalid_scope", readonly detail?: ShapeIssue) {
     super(REVIEW_FAILURES[code]);
   }
 }
 
 export type ReviewAttempt = {
   section: number; retry: boolean; model?: string; inputChars: number;
+  formatIssue?: FormatNote; formatRound?: number;
   backup?: true; finishReason?: string; read?: number; readCorrection?: ReadIssue;
   referenceRepair?: true; reducedThinking?: boolean; emptyRecovery?: true; verdict?: "passed" | "gaps";
   outputBudget?: number; outputTokens?: number; failure?: keyof typeof REVIEW_FAILURES; httpStatus?: number;
@@ -75,6 +78,7 @@ export type ReviewAttempt = {
 };
 type Progress = {
   turn?: ReviewTurn;
+  formatHistory?: ReviewTurn["history"];
   referenceRepair?: true;
   backupModel?: string;
   recoveryHint?: string;
@@ -106,6 +110,12 @@ export class ReviewRequests {
       if (row.outcome === "idle" || row.outcome === "first_output")
         return "交付复核超时（" + new ReviewTimeout(row.outcome).message + "）";
       if (row.outcome === "upstream_timeout") return "交付复核超时（上游请求超时）";
+      if (row.failure === "invalid_shape" && row.formatIssue) {
+        const { line, field, reason } = row.formatIssue;
+        const cause = { end:"缺少结束标记", control:"含非法控制字符", count:"记录数超限", fields:"字段格式错误",
+          duplicate:"记录重复", conflict:"判定与记录冲突", missing:"缺少必要字段", pair:"记录不配对", changed:"纠错改变了原判定或依据" };
+        return "复核判定第 " + line + " 行 " + field + " " + cause[reason];
+      }
       return row.failure ? REVIEW_FAILURES[row.failure] : "交付复核不可用或回执格式无效";
     };
     const last = this.failures.get(error);
@@ -143,13 +153,31 @@ export class ReviewRequests {
     }
   }
 
-  async decide<T>(input: string, section: number, parse: (reply: string) => T | Promise<T>, window?: ReviewWindow): Promise<T> {
+  async decide<T>(input: string, section: number, parse: (reply: string, format: FormatContext) => T | Promise<T>, window?: ReviewWindow): Promise<T> {
     try {
       for (;;) {
         const reply = await this.request(input, section, false, window?.turn());
         const next = await window?.follow(input, reply);
-        if (!next) return await parse(reply);
-        input = next;
+        if (next) { input = next; continue; }
+        const turn = window?.turn();
+        const history = [...(turn?.history || [])];
+        let last = input;
+        const attempt = () => this.attempts.findLast(a => a.section === section && !a.referenceRepair)!;
+        return await parse(reply, {
+          note: detail => { attempt().formatIssue = detail; },
+          correct: (previous, hint, round) => {
+            // Reuse the exact judge, read history and system/cache namespace.
+            // A format retry must never dispatch new reads or rotate judges.
+            history.push({ role: "user", text: last });
+            if (attempt().emptyRecovery) history.push({ role: "user", text: RECOVERY_HINT });
+            history.push({ role: "assistant", text: previous });
+            last = hint;
+            return this.run(hint, section, {
+              ...(turn ? {turn:{...turn, history:history.slice()}} : {formatHistory:history.slice()}),
+              backup:attempt().backup, formatRound:round,
+            });
+          },
+        });
       }
     } catch (error) {
       this.signal.throwIfAborted();
@@ -176,7 +204,8 @@ export class ReviewRequests {
     }
   }
 
-  private async run(input: string, section: number, { retry = false, backup, emptyRecovery, referenceRepair, turn }: {
+  private async run(input: string, section: number, { retry = false, backup, emptyRecovery, referenceRepair, turn, formatHistory, formatRound }: {
+    formatHistory?: ReviewTurn["history"]; formatRound?: number;
     turn?: ReviewTurn;
     retry?: boolean; backup?: boolean; emptyRecovery?: boolean; referenceRepair?: boolean;
   }) {
@@ -186,10 +215,11 @@ export class ReviewRequests {
     const recoveryHint = !emptyRecovery ? "" : referenceRepair
       ? "上次未收到正文。请直接按规定格式返回引用编号，保留原次序，不要输出分析过程。"
       : RECOVERY_HINT;
-    const historyChars = turn?.history.reduce((n, m) => n + (m.text?.length || 0), 0) || 0;
+    const historyChars = (turn?.history ?? formatHistory)?.reduce((n, m) => n + (m.text?.length || 0), 0) || 0;
     const attempt: ReviewAttempt = {
-      section, retry, ...(turn?.read && { read: turn.read }), ...(backup && { backup: true }), ...(referenceRepair && { referenceRepair: true }),
-      ...(turn?.correction && { readCorrection: turn.correction }),
+      section, retry, ...(!formatRound && turn?.read && { read: turn.read }), ...(backup && { backup: true }), ...(referenceRepair && { referenceRepair: true }),
+      ...(formatRound && { formatRound }),
+      ...(!formatRound && turn?.correction && { readCorrection: turn.correction }),
       ...(emptyRecovery && { emptyRecovery: true }), inputChars: input.length + recoveryHint.length + historyChars,
       elapsedMs: 0, outcome: "failed",
     };
@@ -204,6 +234,7 @@ export class ReviewRequests {
     let timer = setTimeout(checkIdle, IDLE_MS);
     const progress: Progress = {
       ...(turn && { turn }),
+      ...(formatHistory && { formatHistory }),
       ...(referenceRepair && { referenceRepair: true }),
       ...(backup && { backupModel: this.backupModel }),
       ...(recoveryHint && { recoveryHint }),

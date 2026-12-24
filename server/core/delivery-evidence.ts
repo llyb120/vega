@@ -208,6 +208,35 @@ function locate(text: string, term: string) {
   return -1;
 }
 
+// Quote hits are context, never a confirmation or a new receipt. Limit the
+// scan and the material sent on a recheck independently of the read budget.
+export function gapExcerpts<T extends Observation>(gaps: string[], proposal: string, proofs: T[], raw: Map<T, string>, redact: Redactor) {
+  const terms = new Set<string>();
+  for (const hit of gaps.join("\n").slice(0, 12000).matchAll(quotes)) {
+    if (proposal.includes(hit[1])) terms.add(hit[1]);
+    if (terms.size === 12) break;
+  }
+  const found = new Map<T, string>();
+  let budget = 1024 * 1024;
+  for (let i = proofs.length - 1; i >= 0 && terms.size && budget && found.size < 3; i--) {
+    const p = proofs[i];
+    if (!isSource(p)) continue;
+    const source = raw.get(p);
+    if (!source || source.length > budget) continue;
+    budget -= source.length;
+    const text = redact.text(source);
+    for (const term of terms) {
+      const pos = locate(text, term);
+      if (pos < 0) continue;
+      const start = Math.max(0, pos - 200);
+      found.set(p, text.slice(start, start + 520));
+      terms.delete(term);
+      break;
+    }
+  }
+  return found;
+}
+
 // Prefer distinct matches in the original observations. Keep both sides of a match
 // so an auditor can see row boundaries, units and qualifications, even for old results.
 export function linkEvidence<T extends Observation>(
