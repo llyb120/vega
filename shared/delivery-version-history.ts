@@ -7,7 +7,8 @@ export type DeliveryVersionStatus =
   | "partial"
   | "final"
   | "accepted"
-  | "unverified";
+  | "unverified"
+  | "skipped_by_setting";
 
 export type DeliveryVersionRef = {
   id: string;
@@ -38,18 +39,20 @@ export const DELIVERY_VERSION_STATUS_LABELS: Record<DeliveryVersionStatus, strin
   final: "最终稿",
   accepted: "已接受部分交付",
   unverified: "已按未复核草稿交付",
+  skipped_by_setting: "已交付·未复核",
 };
 
-const FINAL_STATUSES = new Set<DeliveryVersionStatus>(["final", "accepted", "unverified"]);
+const FINAL_STATUSES = new Set<DeliveryVersionStatus>(["final", "accepted", "unverified", "skipped_by_setting"]);
 const INTERACTIVE_TASK_STATUSES = new Set(["waiting", "approval"]);
 const DEFAULT_DELIVERABLE_ID = "default";
 
-export function isFinalDeliveryVersionStatus(status?: string): status is "final" | "accepted" | "unverified" {
+export function isFinalDeliveryVersionStatus(status?: string): status is "final" | "accepted" | "unverified" | "skipped_by_setting" {
   return !!status && FINAL_STATUSES.has(status as DeliveryVersionStatus);
 }
 
 export function deliveryVersionKindLabel(number: number, status?: string): string {
   if (status === "final") return "最终稿";
+  if (status === "skipped_by_setting") return "交付稿";
   return number === 1 ? "初稿" : "修订稿";
 }
 
@@ -66,7 +69,7 @@ export function deliveryVersionStatusTone(status?: string, settled = false): "ok
   if (status === "final") return "ok";
   if (status === "preview" || status === "reviewing") return "info";
   if (status === "gaps") return "warn";
-  if (status === "unavailable" || status === "partial" || status === "accepted" || status === "unverified") return "warn";
+  if (status === "unavailable" || status === "partial" || status === "accepted" || status === "unverified" || status === "skipped_by_setting") return "warn";
   return "neutral";
 }
 

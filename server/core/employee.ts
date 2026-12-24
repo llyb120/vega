@@ -37,6 +37,7 @@ import {
   deliveryFinalNoticeId,
   deliveryHistoryNoticeId,
   readDeliveryVersion,
+  readReviewRetryProposal, restoreReviewRetry, REVIEW_RETRY_KIND, type ReviewRetryPointer,
   removeDeliveryVersions,
   saveDeliveryVersion,
   versionNotice,
@@ -441,6 +442,9 @@ export type Task = Obj & TaskChainFields & {
   attentionSeq?: number;
   /** Explicit delivery completeness indicator derived at task_complete ("full" | "partial"). */
   deliveryQuality?: "full" | "partial";
+  deliveryReviewStatus?: "skipped_by_setting";
+  /** A later technical failure or changed setting must not erase a known objection in the same frame. */
+  deliveryObjection?: { session: string; revision: number; cycle: number; missing: string[] };
   /** Compact list of unverified/deferred caveats submitted at task_complete. */
   caveats?: string[];
   /** One-turn flag set when waking from workspaceWait so the next turn injects an explicit lock-release resume notice. */
@@ -513,6 +517,8 @@ export type EmployeeState = {
   /** Historical profile field. Old clients may send it, but it no longer selects an execution path. */
   useNewScheduler?: boolean;
   experimentalAlignment?: boolean;
+  /** Independent model review of delivery; legacy Bot profiles default to enabled. */
+  deliveryReviewEnabled?: boolean;
   ownerId: string;
   executionCwds?: Record<string, string>;
   /** 任务接力：本地客户端与云端之间的交接策略（handoffs.ts）。 */
@@ -886,6 +892,7 @@ export const taskSummary = (t: Task) =>
     silent: t.silent || undefined,
     delivered: t.delivered || undefined,
     deliveryQuality: t.deliveryQuality === "partial" ? "partial" : undefined,
+    deliveryReviewStatus: t.deliveryReviewStatus,
     templateTitle: t.templateTitle || undefined,
     excerpt: excerpt(t.text, 120),
     result: excerpt(t.summary || t.result, 200) || undefined,
@@ -1417,7 +1424,7 @@ export function taskNoticeId(employeeId: string, task: Partial<Task>, kind: "del
 /** Only read the accepted task snapshot. Never summarize a draft or a tool log. */
 export function deliveryNotice(task: Partial<Task>) {
   const { answer, partial, caveats } = deliveryAnswer(task);
-  const heading = partial ? "部分交付" : "已交付";
+  const heading = (partial ? "部分交付" : "已交付") + (task.deliveryReviewStatus === "skipped_by_setting" ? "·未复核" : "");
   const report = String(task.deliverable || "").trim();
   const evidence = String(task.completion || task.result || "").trim();
   const source = report || evidence;
@@ -1441,7 +1448,9 @@ function deliveryConclusion(task: Task) {
   const lead = answer || (!isDeliveryStatusOnly(summary) && summary) || "";
   const main = report || (!lead ? task.result : "");
   const parts = [main === lead || main?.startsWith(lead + "\n") ? "" : lead, main];
-  if (partial) parts.push(["**部分交付**", ...caveats.filter(item => !parts.some(part => part?.includes(item))).map(item => "- " + item)].join("\n"));
+  const skipped = task.deliveryReviewStatus === "skipped_by_setting";
+  if (skipped && !partial) parts.push("**已交付·未复核**");
+  if (partial) parts.push([skipped ? "**部分交付·未复核**" : "**部分交付**", ...caveats.filter(item => !parts.some(part => part?.includes(item))).map(item => "- " + item)].join("\n"));
   return parts.filter(Boolean).join("\n\n") || "已完成，详情见任务。";
 }
 
@@ -1899,6 +1908,7 @@ const SLEEP_TIMER_MIN_MS = 250;
 
 export class Employee {
   busy = new Map<string, { computer: boolean; session: string; outlineDraft?: OutlineDraft }>();
+  private activeReviewRetryClaims = new Set<string>();
   private stoppingTasks = new Map<string, number>();
   private sleepCancelledTasks = new Set<string>();
   writers = new Map<string, WorkspaceWriter>();
@@ -5029,6 +5039,9 @@ export class Employee {
       artifactSourceIds?: string[];
       deliveryReview?: DeliveryReview;
       reviewAttempts?: import("./review-requests").ReviewAttempt[];
+      /** Captured by the host for this submission, never accepted from model/user arguments. */
+      deliveryReviewEnabled?: boolean;
+      deliveryReviewAttemptId?: string;
       origin?: MemoryOrigin;
       sessionId?: string;
       actorId?: string;
@@ -5106,8 +5119,13 @@ export class Employee {
       }
     };
     const profileSnapshot = ["list", "complete", "progress", "memory_propose", "remember"].includes(action) ? await this.profile() : undefined;
+    const skipReview = action === "complete" && !!execOpts?.deliveryReview &&
+      (execOpts.deliveryReviewEnabled ?? profileSnapshot?.deliveryReviewEnabled) === false;
     const workPrinciples = ["list", "complete", "memory_propose", "remember"].includes(action) ? await getWorkPrinciples(this.store, profileSnapshot!.ownerId) : "";
     const principlesText = (sInstruction: unknown) => effectiveWorkPrinciples(workPrinciples, sInstruction);
+    let retryGuard: (() => Promise<boolean>) | undefined;
+    let activeRetryClaim: string | undefined;
+    let pauseReviewRetry: ((reason: string) => Promise<{value:any;stop:true}>) | undefined;
     type StagedComplete = {
       expectedRevision: number;
       expectedPlanRevision: number;
@@ -5137,6 +5155,7 @@ export class Employee {
     let preResolvedTexts: { summary: string; completion: string; deliverable: string } | undefined;
     let proposedPartial: { fence: string; caveats: string[]; waived: { index: number; content: string }[]; fileDigests: string[] } | undefined;
     let checkedDelivery: { scope: string; basis: string; refs: string[]; excluded?: Exclusion[]; resolved?: ScopeResolution[]; receiptScopeCurrent?: () => Promise<boolean> } | undefined;
+    let uncheckedDelivery: { scope: string; receiptScopeCurrent: () => Promise<boolean>; fence?: string; objections: string[] } | undefined;
     let reviewedMemories: PendingMemory[] = [];
     let stagedStepOutput: StagedStepOutput | undefined;
     let stagedCommitted = false;
@@ -5146,6 +5165,76 @@ export class Employee {
     try {
       if (action === "complete") {
         assert(current && current.side !== "computer", "Complete requires the main task session");
+        if (execOpts?.deliveryReview) {
+          const pointer = await this.store.object<ReviewRetryPointer>(REVIEW_RETRY_KIND,current.id);
+          if (pointer) {
+            if (this.activeReviewRetryClaims.has(current.id))
+              return {value:{ok:false,code:"delivery_retry_claimed",next:"原稿重试正在执行，不得重复提交。"}};
+            if (!skipReview) {
+              // A fresh review-enabled submission must still pass independent
+              // review. Only a user can deliberately resume a claimed retry.
+              if (!pointer.claim) await this.store.remove(REVIEW_RETRY_KIND,current.id);
+            }
+            if (skipReview || pointer.claim) {
+              const claim = execOpts.deliveryReviewAttemptId ?? id("retry-attempt-");
+              pauseReviewRetry = async reason => {
+                await this.update(async s => {
+                  const t = this.authorize(s,caller,a)!;
+                  const latest = await this.store.object<ReviewRetryPointer>(REVIEW_RETRY_KIND,t.id);
+                  if (latest?.version !== pointer.version || t.workSession !== pointer.session ||
+                      t.revision !== current.revision || t.status !== "running") return;
+                  t.reviewHold={session:pointer.session,revision:pointer.revision,refs:pointer.refs || [],versionId:pointer.version};
+                  t.waiting=reason+" 原稿仍保留，未交付。请明确重试复核、重新开启复核或补充要求；不重放已完成操作。";
+                  t.waitingAssist={title:"原稿重试已暂停",allowCustom:true,reviewDraft:true,
+                    quickActions:[{label:"重试复核",reply:"重试复核",tone:"primary"}]};
+                  t.status="waiting"; t.nextCheckAt=0;
+                  this.clearRecovery(t); this.note(s,t,"help","系统",t.waiting);
+                  if(t.scheduleTemplateId)this.syncTemplateFromChild(s,t,Date.now());
+                });
+                return {stop:true,value:{ok:false,code:"delivery_retry_stale",next:reason+" 不得自动替换或重放原稿。等待用户。"}};
+              };
+              // Don't steal a previous claim even after a restart. An explicit
+              // user retry rebinds the archive to a new attempt below in control.
+              if (pointer.claim && pointer.claim!==claim)
+                return await pauseReviewRetry("上次原稿重试中断或未通过宿主检查。");
+              const valid = pointer.employee===this.employeeId && pointer.task===current.id &&
+                pointer.owner===profileSnapshot!.ownerId && pointer.session===current.workSession &&
+                (!execOpts.sessionId || execOpts.sessionId===pointer.session) &&
+                pointer.revision===(current.revision || 0) && pointer.cycle===(current.cycleBoundarySeq || 0) &&
+                (pointer.actor===pointer.owner || pointer.actor===taskConversationUser(current,pointer.owner));
+              if(!valid) return await pauseReviewRetry("上次原稿归属或任务范围已变化。");
+              // Atomic durable claim before reading bytes. Distinct tool batches
+              // never race to consume an offer or accept their own replacement.
+              this.activeReviewRetryClaims.add(current.id);
+              activeRetryClaim=current.id;
+              const claimed=await this.store.transaction(async()=>{
+                const latest=await this.store.object<ReviewRetryPointer>(REVIEW_RETRY_KIND,current.id);
+                if(!latest || partialDigest(latest)!==partialDigest(pointer))return false;
+                await this.store.save(REVIEW_RETRY_KIND,current.id,{...latest,claim});
+                return true;
+              });
+              if(!claimed)return {value:{ok:false,code:"delivery_retry_claimed",next:"重试状态已变化，不得重复提交。"}};
+              const restored=await restoreReviewRetry(this.store,this.employeeId,current,pointer.version);
+              retryGuard=async()=>{
+                const latest=await this.store.object<ReviewRetryPointer>(REVIEW_RETRY_KIND,current.id);
+                return !!restored && latest?.claim===claim && latest.version===pointer.version && latest.fence===pointer.fence &&
+                  await partialFence(this.store,this.employeeId,pointer.owner,current,principlesText(profileSnapshot!.instruction),
+                    restored.proposal.refs,pointer.echo)===pointer.fence;
+              };
+              if(!restored || !await retryGuard())return await pauseReviewRetry("上次草稿或证据已变化，不能原样恢复。");
+              const proposal=restored.proposal;
+              const rows=(await modelHistoryRows(this.store,pointer.session)).rows;
+              const outputs=(current.stepOutputs || []).filter((o:Obj)=>o.session===pointer.session);
+              const cited=resolveDeliverable(rows,proposal.refs,{...deliveryWindow(current),exactRefs:true,
+                confirmEmpty:current.deliverableNeeded?.emptyGuard,stepOutputs:outputs,excludeAuto:outputs.map((o:Obj)=>o.ref)});
+              if(cited.error || partialDigest([cited.refs,cited.texts])!==proposal.bodyDigest)
+                return await pauseReviewRetry("上次正文已变化，不能原样恢复。");
+              a={action:"complete",text:proposal.evidence,summary:proposal.summary,
+                deliverableRef:proposal.refs,caveats:proposal.caveats,outlineReview:proposal.outlineReview};
+              stepFiles=restored.files;preview=undefined;
+            }
+          }
+        }
         const content = String(a.text || "").trim();
         const run = this.busy.get(current.id);
         const preHistory = current.workSession ? await modelHistoryRows(this.store, current.workSession) : undefined;
@@ -5153,7 +5242,7 @@ export class Employee {
         [preGitAudit, prePhaseAudit, reviewedMemories] = await Promise.all([
           current.workSession ? this.collectTaskGitAudit(current, preSessionRows) : undefined,
           current.workSession ? this.collectTaskPhaseAudit(current) : { anomalies: [] },
-          execOpts?.deliveryReview ? pendingMemories(this.store, current) : [],
+          execOpts?.deliveryReview && !skipReview ? pendingMemories(this.store, current) : [],
         ]);
         const approvedStages: PhaseAuditAnomaly[] = [];
         if (execOpts?.deliveryReview) {
@@ -5269,10 +5358,10 @@ export class Employee {
                 const proposal = versionText(preResolvedSummary, body, limits, versionFiles);
                 const renderedReply = versionFiles.files.length ? versionText(preResolvedSummary, body, limits) : proposal;
                 // A preview grants no approval and is never a delivery receipt.
-                if (preHistory && (deliverableRaw || versionFiles.files.length) && !replyLengthIssue(current, () => renderedReply))
+                if (!skipReview && preHistory && (deliverableRaw || versionFiles.files.length) && !replyLengthIssue(current, () => renderedReply))
                   reviewing = await this.startReport(current, preHistory, preGitAudit, execOpts.deliveryReview,
                     proposal, deliverableRaw || summaryRaw, versionFiles);
-                const verdict = await execOpts.deliveryReview.check(current, sessionRows, {
+                const proposalInput: Parameters<DeliveryReview["check"]>[2] = {
                   ...(!proposedPartial && reviewedMemories.length && { memoryCandidates: reviewedMemories.map(({ id, input }) =>
                     ({ id, claim: input.claim, evidence: input.evidence?.slice(0, 400) })) }),
                   summary: summaryRaw, evidence, body: deliverableRaw, caveats: proposedPartial?.caveats ?? caveatsCheck.caveats,
@@ -5281,11 +5370,26 @@ export class Employee {
                   waived: [...new Set([...approvedStages.map(p => p.descriptor), ...(accepted || proposedPartial ? unmet.map(item => item.content) : [])])],
                   waivedStages: [...approvedStages, ...(proposedPartial ? prePhaseAudit.anomalies.filter(p =>
                     proposedPartial!.waived.some(step => step.content === p.descriptor)) : [])].map(p => p.phaseSession),
-                }, execOpts.reviewAttempts, renderedReply);
+                };
+                const verdict = skipReview
+                  ? await execOpts.deliveryReview.preflight(current, sessionRows, proposalInput, renderedReply)
+                  : await execOpts.deliveryReview.check(current, sessionRows, proposalInput, execOpts.reviewAttempts, renderedReply);
                 const receiptScopeCurrent = async () => !!current.workSession &&
                   (await modelHistoryRows(this.store, current.workSession)).revision === preHistory?.revision &&
-                  (!verdict.receiptScopeCurrent || await verdict.receiptScopeCurrent());
-                if (!verdict.passed || !("basis" in verdict)) {
+                  (!verdict.receiptScopeCurrent || await verdict.receiptScopeCurrent()) &&
+                  (!retryGuard || await retryGuard());
+                if ("skippedBySetting" in verdict) {
+                  const objection = current.deliveryObjection;
+                  const objections = objection && objection.session === current.workSession && objection.revision === (current.revision || 0) &&
+                    objection.cycle === (current.cycleBoundarySeq || 0) ? objection.missing : [];
+                  uncheckedDelivery = { scope: scope(), receiptScopeCurrent, objections,
+                    fence: proposedPartial?.fence || (objections.length ? await partialFence(this.store, this.employeeId,
+                      profileSnapshot!.ownerId, current, principlesText(profileSnapshot!.instruction), cited.refs) : undefined) };
+                } else if (!verdict.passed || !("basis" in verdict)) {
+                  if (skipReview && pauseReviewRetry)
+                    return await pauseReviewRetry("原稿没有通过本次宿主检查：" + verdict.missing.slice(0,3).join("；"));
+                  if (skipReview) return { value: { ok: false, code: "delivery_evidence_missing", missing: verdict.missing,
+                    next: "宿主检查未通过，未交付。请修正当前帧中的引用或缺口，不重放既有操作。" } };
                   const unavailable = "unavailable" in verdict && verdict.unavailable;
                   // Keep the exact replay counter separate from gaps that persist through unrelated work.
                   const lengthIssue = "replyLength" in verdict && verdict.replyLength;
@@ -5371,10 +5475,18 @@ export class Employee {
                     };
                     const shareable = await this.mayShowReport(t, sessionRows, preGitAudit);
                     const saved = shareable ? await saveDeliveryVersion(this.store, this.employeeId, t, proposal,
-                      unavailable ? "unavailable" : "gaps", versionFiles, deliverableRaw || summaryRaw, verdict.missing) : undefined;
+                      unavailable ? "unavailable" : "gaps", versionFiles, deliverableRaw || summaryRaw, verdict.missing, false,
+                      unavailable && stagedDraft && !collectedPreview ? {
+                        fence:stagedDraft.fence, evidence, summary, refs:cited.refs,
+                        bodyDigest:partialDigest([cited.refs,cited.texts]), caveats:caveatsCheck.caveats,
+                        outlineReview:review,
+                        fileReviewPaths:(files || []).map(file=>(file as {reviewPath?:string}).reviewPath || null),
+                      } : undefined) : undefined;
                     const questions = shareable && !proposedPartial ? deliveryQuestions(deliverableRaw) : [];
                     delete t.replyRepair;
                     if (!unavailable && !lengthIssue) {
+                      t.deliveryObjection = { session: t.workSession, revision: t.revision || 0,
+                        cycle: t.cycleBoundarySeq || 0, missing: verdict.missing.slice(0, 12).map(reason => clip(reason, 400)) };
                       const previous = t.reviewFailures?.scope === failureScope ? t.reviewFailures : undefined;
                       // A cached refusal does not consume another actual review.
                       // Stop identical submissions separately to avoid a busy loop.
@@ -5531,9 +5643,10 @@ export class Employee {
                         : "先查已有原始结果并引用编号。按缺口逐项比对对象、版本和实际结果，确实缺失时只补授权范围内的最小核查，不重复写入或重新派单。") +
                       "撤回断言须同步修正正文与摘要，仅改 caveats 无效。不得省略用户要求。不要询问是否继续补证，真正缺少用户决策、信息或权限时再具体提问。" +
                       ("cached" in verdict && verdict.cached ? "本次复用了上次结论。请引用尚未展示的原始结果编号（如 m00042 或 main#42），或直接修正正文，勿反复提交相同内容。" : "") } };
+                } else {
+                  checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded, resolved: verdict.resolved, receiptScopeCurrent };
+                  reviewedMemories = reviewedMemories.filter(m => verdict.approvedMemories?.includes(m.id));
                 }
-                checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded, resolved: verdict.resolved, receiptScopeCurrent };
-                reviewedMemories = reviewedMemories.filter(m => verdict.approvedMemories?.includes(m.id));
               }
               const [resolvedSummary, resolvedCompletion, resolvedDeliverable] = [preResolvedSummary, preResolvedCompletion, preResolvedDeliverable];
               let stagedFiles: FileRef[] | undefined;
@@ -6504,6 +6617,49 @@ export class Employee {
                 t.lastUnmetGuard = { revision: t.revision || 0, toolSeq: latestSubstantiveToolSeq(sessionRows, !!execOpts?.deliveryReview) };
                 return { ok: false, code: "outline_unmet", unmet, next: "大纲要求尚未完成；先按授权继续、澄清或等待。确需请求部分交付时将对应步骤标为 cancelled。" };
               }
+              // Keep an exact, versioned offer, never a ReviewedPartial, when no independent review occurred.
+              // Existing actor/fence/file-digest checks on accept_unverified_draft still apply.
+              if (uncheckedDelivery && (proposedPartial || uncheckedDelivery.objections.length)) {
+                execOpts!.deliveryReview!.assertActive();
+                const staged = stagedComplete;
+                if (!staged || !uncheckedDelivery.fence || !t.workSession || !s.ownerId || t.status !== "running" ||
+                    t.pendingActionApproval || t.pendingGitDivergence || t.novaVerify || t.schedule?.repeat || t.silent || collectedPreview ||
+                    preGitAudit?.unapprovedHighRisk.length || !onlyPreventedActions(t, sessionRows) ||
+                    uncheckedDelivery.scope !== scope() || staged.summaryRaw !== (summary?.trim() || "") ||
+                    staged.evidenceRaw !== evidence || staged.deliverableRaw !== cited.texts.join("\n\n") ||
+                    proposedPartial && partialKey(t, unmet) !== partialKey(t, proposedPartial.waived) ||
+                    !await uncheckedDelivery.receiptScopeCurrent() ||
+                    await partialFence(this.store, this.employeeId, s.ownerId, t,
+                      effectiveWorkPrinciples(await getWorkPrinciples(this.store, s.ownerId), s.instruction), cited.refs) !== uncheckedDelivery.fence)
+                  return { ok: false, code: "unverified_draft_unavailable", next: "没有可安全确认的当前版本，不能交付。请处理已有缺口或开启复核。" };
+                if (activeRetryClaim) await this.store.remove(REVIEW_RETRY_KIND,t.id);
+                const missing = [...uncheckedDelivery.objections, ...(proposedPartial?.waived.map(u => "未完成：" + formatUserFacingPhaseAuditStep(u.content)) || [])];
+                const reason = "本次已关闭交付复核。";
+                const offer: UnverifiedDraftOffer = { version: id("draft-"), fence: uncheckedDelivery.fence,
+                  ownerId: s.ownerId, employeeId: this.employeeId, taskId: t.id, reason, missing, skippedBySetting: true,
+                  refs: cited.refs, summary: staged.summary, deliverable: staged.deliverable, completion: staged.completion,
+                  caveats: [...new Set([reason, ...(caveats || []), ...missing])],
+                  files: staged.deliverableFiles || [], fileDigests: (files || []).map(file => partialFileDigest(file.data)),
+                  cleanupDirs: writtenDeliverables.map(file => file.dir) };
+                await this.discardPartialOffer(t);
+                await this.discardUnverifiedDraft(t);
+                const saved = await saveDeliveryVersion(this.store, this.employeeId, t,
+                  versionText(offer.summary, replyBody(t, offer.summary, offer.deliverable, offer.completion), offer.caveats, versionFiles),
+                  "partial", versionFiles, undefined, missing, true);
+                if (!saved) throw Error(UNVERIFIED_DRAFT_STALE);
+                await this.store.save(UNVERIFIED_DRAFT_KIND, t.id, offer);
+                t.unverifiedDraftVersion = offer.version;
+                t.reviewHold = { session: t.workSession, revision: t.revision || 0, refs: cited.refs, versionId: saved.version.id };
+                t.waiting = reason + "仍有以下限制：" + missing.join("；") + "。请在任务详情确认是否按这一版部分交付，或补充要求。";
+                t.waitingAssist = { title: "确认未复核的部分交付", allowCustom: true, reviewDraft: true };
+                t.status = "waiting"; t.approval = ""; t.nextCheckAt = 0;
+                delete t.partialDelivery; delete t.partialReportRefs; delete t.approvedPartial; delete t.interimDelivery;
+                this.clearRecovery(t); this.note(s, t, "confirm", "系统", t.waiting);
+                if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
+                stagedCommitted = true; stop = true;
+                return { ok: true, status: "waiting", requiresAcceptance: true, review: { status: "skipped_by_setting" },
+                  next: "未交付，等待用户确认指定的未复核草稿。不要重新执行。" };
+              }
               if (unmet.length && !accepted && (!execOpts?.deliveryReview || !unapprovedGitSteps(preGitAudit).length)) {
                 if (execOpts?.deliveryReview) {
                   if (!proposedPartial || !checkedDelivery || !stagedComplete)
@@ -6602,12 +6758,14 @@ export class Employee {
               }
               if (execOpts?.deliveryReview) {
                 execOpts.deliveryReview.assertActive();
-                assert(checkedDelivery && checkedDelivery.scope === scope() && stagedComplete &&
+                const hostCheck = checkedDelivery ?? uncheckedDelivery;
+                assert(hostCheck && hostCheck.scope === scope() && stagedComplete &&
                   stagedComplete.summaryRaw === (summary?.trim() || "") && stagedComplete.evidenceRaw === evidence &&
                   stagedComplete.deliverableRaw === cited.texts.join("\n\n"),
                   "任务或交付内容已变化，请根据最新要求重新核验。");
-                assert(!checkedDelivery.receiptScopeCurrent || await checkedDelivery.receiptScopeCurrent(),
+                assert(!hostCheck.receiptScopeCurrent || await hostCheck.receiptScopeCurrent(),
                   "交付引用的当前帧证据已变化，请重新核验。");
+                if (activeRetryClaim) await this.store.remove(REVIEW_RETRY_KIND,t.id);
               }
               const hadOutlineRewrite = Boolean(t.outlineReviewRequired || t.outlineReview?.length || review?.length);
               const hadApprovedPartial = Boolean(t.approvedPartial);
@@ -6632,6 +6790,8 @@ export class Employee {
               delete t.unverifiedReport;
               await this.discardUnverifiedDraft(t);
               t.deliveryQuality = deliveryQuality;
+              if (uncheckedDelivery) t.deliveryReviewStatus = "skipped_by_setting"; else delete t.deliveryReviewStatus;
+              if (checkedDelivery) delete t.deliveryObjection;
               delete t.reviewHold;
               delete t.reviewFailures;
               delete t.replyRepair;
@@ -6737,7 +6897,7 @@ export class Employee {
                   }
                 }
               }
-              if (!isGuestTask && deliveryQuality === "full" && !t.hadRecovery && !hadOutlineRewrite && !hadApprovedPartial) {
+              if (!uncheckedDelivery && !isGuestTask && deliveryQuality === "full" && !t.hadRecovery && !hadOutlineRewrite && !hadApprovedPartial) {
                 const candidates = extractMemoryCandidates({
                   summary: t.summary,
                   result: evidence,
@@ -6844,15 +7004,16 @@ export class Employee {
               }
               // The scheduler may still receive a supplement before committing the final result.
               await saveDeliveryVersion(this.store, this.employeeId, t,
-                versionText(t.summary, replyBody(t, t.summary, t.deliverable, resolvedEvidenceForVersion), caveats, versionFiles), "draft", versionFiles);
+                versionText(t.summary, replyBody(t, t.summary, t.deliverable, resolvedEvidenceForVersion), caveats, versionFiles), "draft", versionFiles, undefined, undefined, !!uncheckedDelivery);
               stop = true;
               return {
                 ok: true,
                 deliveryQuality,
+                ...(uncheckedDelivery && { review: { status: "skipped_by_setting" } }),
                 ...(checkedDelivery ? { review: { basis: checkedDelivery.basis, refs: checkedDelivery.refs, ...(checkedDelivery.excluded && { excluded: checkedDelivery.excluded }), ...(checkedDelivery.resolved && { resolved: checkedDelivery.resolved }) } } : {}),
                 ...(caveats?.length ? { caveats } : {}),
                 ...(previewRef ? { previewUrl: previewRef.url } : {}),
-                next: deliveryQuality === "partial"
+                next: uncheckedDelivery ? "Delivered without independent review (disabled for this submission). Do not repeat any actions." : deliveryQuality === "partial"
                   ? "Task delivered as partial (caveats or unverified/incomplete items recorded); the scheduler saves and delivers the conclusion. End this turn now."
                   : "Task verified; the scheduler saves and delivers the conclusion. End this turn now.",
                 memorySuggestions: suggestions,
@@ -7320,6 +7481,7 @@ export class Employee {
       // withdrawn source cannot leave a new snapshot or an attachment grant.
       if (reviewing && current) await this.endInterruptedReport(current.id, reviewing);
       await versionFiles.cleanup(this.store);
+      if (activeRetryClaim) this.activeReviewRetryClaims.delete(activeRetryClaim);
     }
   }
   /** Inspect current-turn browser observations/evidence so waitingAssist can show screenshots and tab links automatically. */
@@ -7803,7 +7965,7 @@ export class Employee {
           stoppedIds.length = 0;
           if (a.action === "settings") {
             assert(!owner.token, "Only host user can change employee settings");
-            if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment")) {
+            if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "deliveryReviewEnabled")) {
               assert(audit?.source === "ui_control" && audit.actorId === s.ownerId && await this.activeSchedulerOwner(s.ownerId),
                 "只有具备管理权限的 BOT 归属者可以修改此设置");
               if (Object.hasOwn(a, "useNewScheduler")) {
@@ -7814,6 +7976,10 @@ export class Employee {
                 assert(typeof a.experimentalAlignment === "boolean", "需求对齐设置须为布尔值");
                 if (a.experimentalAlignment) s.experimentalAlignment = true;
                 else delete s.experimentalAlignment;
+              }
+              if (Object.hasOwn(a, "deliveryReviewEnabled")) {
+                assert(typeof a.deliveryReviewEnabled === "boolean", "交付复核设置须为布尔值");
+                s.deliveryReviewEnabled = a.deliveryReviewEnabled;
               }
             }
             const wasSleeping = Boolean(s.sleeping);
@@ -8086,7 +8252,10 @@ export class Employee {
             t.deliveryQuality = "partial"; t.hadApprovedPartial = true; t.completedRevision = t.revision || 0;
             const latest = t.deliveryVersions?.at(-1);
             const version = latest && latest.id === t.reviewHold.versionId ? latest : undefined;
-            if (version?.status === "unavailable" || version?.status === "gaps") version.status = "unverified";
+            if (offer.skippedBySetting) {
+              t.deliveryReviewStatus = "skipped_by_setting";
+              if (version) version.status = "skipped_by_setting";
+            } else if (version?.status === "unavailable" || version?.status === "gaps") version.status = "unverified";
             t.acceptedUnverifiedDraft = offer.version; delete t.unverifiedDraftVersion;
             await this.discardPartialOffer(t);
             delete t.partialDelivery; delete t.partialReportRefs;
@@ -8119,6 +8288,7 @@ export class Employee {
                 ...versionNotice(notice.text, version),
                 delivery: true,
                 deliveryQuality: "partial",
+                ...(t.deliveryReviewStatus && { deliveryReviewStatus: t.deliveryReviewStatus }),
                 conclusion: "success",
                 taskNoticeId: taskNoticeId(this.employeeId, t, "delivery"),
                 ...(notice.inlineReport && { inlineReport: notice.inlineReport }),
@@ -8164,6 +8334,7 @@ export class Employee {
             const text = rawText.replace(/\r\n?/g, "\n").trim();
             delete target.reviewHold;
             delete target.reviewFailures;
+            await this.store.remove(REVIEW_RETRY_KIND,target.id);
             await this.discardUnverifiedDraft(target);
             const previous = target.lastSupplement ?? target.answer?.replace(/\r\n?/g, "\n").split("\n用户补充：").at(-1)?.trim();
             const duplicate = !standing && previous === text && (!supplementSource || target.lastSupplementSource === supplementSource);
@@ -8505,10 +8676,33 @@ export class Employee {
                 delete t.reviewHold;
                 delete t.reviewFailures;
                 delete t.waitingAssist;
-                await this.discardUnverifiedDraft(t);
                 const retry = (paused && commandText === "重新核查") || (!hold.verifier && commandText === (hold.replyTooLong ? "修改回复" : hold.repair ? "继续补证" : "重试复核"));
-                if (!retry || hold.session !== t.workSession || hold.revision !== (t.revision || 0))
+                if (!retry || hold.session !== t.workSession || hold.revision !== (t.revision || 0)) {
+                  await this.discardUnverifiedDraft(t);
                   return await applySupplementToTask(t, answerText);
+                }
+                // The original offer is no longer an acceptance capability. An
+                // explicit technical retry can instead use the private immutable
+                // version and its own archived attachment bytes.
+                const retryActor = audit?.source === "ui_control" && !owner.token ? audit.actorId : undefined;
+                const retryVersion = !hold.repair && !hold.replyTooLong && !hold.verifier && hold.versionId &&
+                  retryActor && (retryActor === s.ownerId || retryActor === taskConversationUser(t, s.ownerId))
+                  ? await readReviewRetryProposal(this.store, this.employeeId, t, hold.versionId) : undefined;
+                const retryPrinciples = retryVersion
+                  ? effectiveWorkPrinciples(await getWorkPrinciples(this.store, s.ownerId), s.instruction) : "";
+                const previousRetry=await this.store.object<ReviewRetryPointer>(REVIEW_RETRY_KIND,t.id);
+                const sameRetry=previousRetry && previousRetry.employee===this.employeeId &&
+                  previousRetry.owner===s.ownerId && previousRetry.session===t.workSession &&
+                  previousRetry.revision===(t.revision || 0) && previousRetry.version===hold.versionId;
+                const validRetry=retryVersion && await partialFence(this.store,this.employeeId,s.ownerId,t,retryPrinciples,
+                  retryVersion.refs,sameRetry ? previousRetry.echo : undefined)===(sameRetry ? previousRetry.fence : retryVersion.fence);
+                await this.store.remove(REVIEW_RETRY_KIND, t.id);
+                await this.discardUnverifiedDraft(t);
+                if (hold.repair && !hold.replyTooLong && !t.deliveryObjection && hold.versionId) {
+                  const history = await readDeliveryVersion(this.store, this.employeeId, t, hold.versionId);
+                  if (history && "missing" in history && history.missing?.length)
+                    t.deliveryObjection = { session: hold.session, revision: hold.revision, cycle: t.cycleBoundarySeq || 0, missing: history.missing };
+                }
                 // This is a retry, not a scope amendment or a new partial-delivery decision.
                 const refs = hold.refs.length ? "上次正文 deliverableRefs=" + JSON.stringify(hold.refs) + "。" : "";
                 addReviewReminder(t, refs + (hold.verifier
@@ -8518,6 +8712,20 @@ export class Employee {
                   : hold.repair
                   ? "用户要求继续补证。仅核查上次 task_complete 退回的缺口，修正无依据的结论，不重做已完成的操作。"
                   : "用户要求重试复核。复用上次的交付内容和证据，直接重提 task_complete，不要重做已完成的操作。"));
+                if (!hold.repair && !hold.replyTooLong && !hold.verifier && retryActor && hold.versionId && t.workSession &&
+                    (retryActor===s.ownerId || retryActor===taskConversationUser(t,s.ownerId)) &&
+                    t.deliveryVersions?.some(v=>v.id===hold.versionId && v.status==="unavailable")) {
+                  const echo={after:await this.store.lastSeq(t.workSession),answer:t.answer || ""};
+                  const refs=retryVersion?.refs || hold.refs;
+                  // Legacy or stale archives cannot silently substitute a new
+                  // report with review disabled. A review-enabled run can still
+                  // submit a freshly reviewed version, or the user can supplement.
+                  const fence=validRetry ? await partialFence(this.store,this.employeeId,s.ownerId,t,retryPrinciples,refs,echo) : undefined;
+                  await this.store.save(REVIEW_RETRY_KIND,t.id,{
+                    employee:this.employeeId,owner:s.ownerId,actor:retryActor,task:t.id,session:t.workSession,
+                    version:hold.versionId,revision:t.revision || 0,cycle:t.cycleBoundarySeq || 0,fence:fence || "",refs,echo,
+                  } satisfies ReviewRetryPointer);
+                }
                 t.waiting = "";
                 t.status = "queued";
                 t.nextCheckAt = 0;
@@ -10151,6 +10359,8 @@ export class Employee {
     delete task.baselinePlan;
     delete task.gateProgress;
     delete task.deliveryQuality;
+    delete task.deliveryReviewStatus;
+    delete task.deliveryObjection;
     delete task.caveats;
     delete task.resumedFromWorkspaceLock;
     delete task.idleTurnNudges;
@@ -10875,6 +11085,8 @@ export class Employee {
           delete current.baselinePlan;
           delete current.gateProgress;
           delete current.deliveryQuality;
+          delete current.deliveryReviewStatus;
+          delete current.deliveryObjection;
           delete current.caveats;
           delete current.idleTurnNudges;
           delete current.resumedFromWorkspaceLock;
@@ -11405,7 +11617,7 @@ export class Employee {
                       : t.completion;
                     t.result = result;
                     const version = t.deliveryVersions?.at(-1);
-                    if (version?.status === "draft") version.status = "final";
+                    if (version?.status === "draft") version.status = t.deliveryReviewStatus ?? "final";
                     // Commit the conclusion and its boundary with the accepted revision,
                     // before releasing the workspace or allowing follow-ups to start.
                     if (reviewsDelivery && t.continuousDelivery && t.workSession && !t.group && !t.schedule && !t.scheduleTemplateId && !t.spawnedFromScheduleTemplateId) {
@@ -11521,7 +11733,7 @@ export class Employee {
                       !(t.failures || 0) &&
                       !t.approvedPartial &&
                       !t.hadApprovedPartial &&
-                      t.deliveryQuality !== "partial" &&
+                      t.deliveryQuality !== "partial" && !t.deliveryReviewStatus &&
                       !t.outlineReview?.length &&
                       !(t.gitAudit?.unapprovedHighRisk?.length);
                     if (cleanOwnerDone && t.memoryFeedback?.length) {
@@ -11674,7 +11886,7 @@ export class Employee {
         // waiting/approval keep the full prompt so the user can answer from the bubble.
         const receipt = delivered ? deliveryNotice(task) : undefined;
         const latest = task.deliveryVersions?.at(-1);
-        const version = latest && ((delivered && latest.status === "final") ||
+        const version = latest && ((delivered && (latest.status === "final" || latest.status === "skipped_by_setting")) ||
           (task.status === "waiting" && task.reviewHold?.versionId === latest.id) ||
           (task.status === "approval" && task.partialDelivery && !isRiskPartial(task) && latest.status === "partial"))
           ? latest : undefined;
@@ -11696,7 +11908,7 @@ export class Employee {
           ...versionNotice(receipt?.text ?? ("**" + (adviserFailure ? "系统校验中断" : task.group ? "需要处理" : "需要你处理") + "**\n\n" + body), version),
           ...(held && { interimVersion: held.version, progress: true }),
           ...(decision && { decisionSeq: task.attentionSeq }),
-          ...(receipt && { deliveryQuality: receipt.partial ? "partial" : "full" }),
+          ...(receipt && { deliveryQuality: receipt.partial ? "partial" : "full", ...(task.deliveryReviewStatus && { deliveryReviewStatus: task.deliveryReviewStatus }) }),
           ...(receipt?.inlineReport && !repeatDelivered && { inlineReport: receipt.inlineReport }),
           quote,
           delivery: !adviserFailure,

@@ -69,6 +69,25 @@ test("per-BOT experiment requires an active manager, normalizes off and cannot b
   await assert.rejects(settings({experimentalAlignment:true}), /管理权限/);
 });
 
+test("delivery review setting defaults on, requires the active Bot owner and is per-Bot", async t => {
+  const {settings,emp,engine,store} = await fixture(t);
+  const second = await engine.employee.for((await engine.employee.create({name:"另一个示例"},"owner")).id);
+  assert.equal((await emp.profile()).deliveryReviewEnabled, undefined);
+  assert.notEqual((await second.profile()).deliveryReviewEnabled, false);
+  await assert.rejects(settings({deliveryReviewEnabled:"false"}), /布尔值/);
+  await assert.rejects(settings({deliveryReviewEnabled:false},{...actor,actorId:"outsider"}), /管理权限/);
+  await assert.rejects(emp.control({action:"settings",deliveryReviewEnabled:false}), /管理权限/);
+  await settings({deliveryReviewEnabled:false});
+  assert.equal((await emp.profile()).deliveryReviewEnabled, false);
+  assert.notEqual((await second.profile()).deliveryReviewEnabled, false);
+  await settings({experimentalAlignment:true});
+  assert.equal((await emp.profile()).deliveryReviewEnabled, false);
+  await settings({deliveryReviewEnabled:true});
+  assert.equal((await emp.profile()).deliveryReviewEnabled, true);
+  await store.run("UPDATE web_users SET role='viewer' WHERE id='owner'");
+  await assert.rejects(settings({deliveryReviewEnabled:false}), /管理权限/);
+});
+
 for (const mode of ["default","old-client","trial"]) test("simple work stays single-turn and gated: " + mode,async t => {
   const {engine,enable,settings,run,store,notices} = await fixture(t);
   if (mode === "trial") await enable();

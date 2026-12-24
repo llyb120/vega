@@ -407,6 +407,7 @@ export function markdownHasInternalImages(name: string, data: Buffer): boolean {
 import type { Config, Model } from "./config";
 import type { Tool } from "./provider";
 import { browserObservations, type DeliveryReview } from "./delivery-review";
+import { REVIEW_RETRY_KIND, type ReviewRetryPointer } from "./delivery-versions";
 import { ROLES } from "./task-advisors";
 import { MAIN_OWNS_CODING, SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
 import {
@@ -576,6 +577,9 @@ export class Tools {
   coordinator?: AsyncCoordinator;
   codingGate?: CodingAdviserGate;
   deliveryReview?: DeliveryReview;
+  /** Frozen at the start of the current completion batch, before the coding gate. */
+  deliveryReviewEnabled?: boolean;
+  deliveryReviewAttemptId?: string;
   alignmentRevision?: number;
   batchYield?: BatchYieldCoordinator;
   private credentials: CredentialBinding[] = [];
@@ -3209,7 +3213,12 @@ export class Tools {
     const scope = a.action === "vault_get" ? await this.credentialScope(a) : "";
     let stepFiles: { name: string; data: Buffer }[] | undefined;
     let preview: CollectedPreview | undefined;
-    if ((a.action === "progress" && (a.stepOutput?.paths || a.stepOutput?.preview)) || (a.action === "complete" && (a.files || a.preview))) {
+    const reviewRetry = a.action === "complete" && this.deliveryReviewEnabled === false && this.session.taskId
+      ? await this.engine.store.object<ReviewRetryPointer>(REVIEW_RETRY_KIND, this.session.taskId) : undefined;
+    // A host-bound retry restores the archived bytes inside employee.execute;
+    // even stale or deliberately fabricated tool paths must not be opened.
+    if (!(reviewRetry && reviewRetry.session === this.session.id) &&
+        ((a.action === "progress" && (a.stepOutput?.paths || a.stepOutput?.preview)) || (a.action === "complete" && (a.files || a.preview)))) {
       const task = await employee.authorizeTask(this.session.taskId || "", a);
       assert(task && (task.workSession === this.session.id || task.computerSession === this.session.id), "只能交付当前任务会话的产物");
       if (a.action === "progress") {
@@ -3291,6 +3300,7 @@ export class Tools {
         ...(artifactSourceIds.length ? { artifactSourceIds } : {}),
         auditSource: execOrigin,
         ...(this.deliveryReview ? { deliveryReview: this.deliveryReview, reviewAttempts: attempts } : {}),
+        ...(a.action === "complete" && this.deliveryReviewEnabled !== undefined && { deliveryReviewEnabled: this.deliveryReviewEnabled, deliveryReviewAttemptId: this.deliveryReviewAttemptId }),
         ...(a.alignment && { alignmentRevision: this.alignmentRevision }),
         sessionId: this.session.id,
         actorId: auditActorId,

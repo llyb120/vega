@@ -234,6 +234,7 @@ export type Message = {
   delivery?: boolean;
   /** Host-provided quality of this delivery, independent of the task lifecycle status. */
   deliveryQuality?: "full" | "partial";
+  deliveryReviewStatus?: "skipped_by_setting";
   /** Host-set task conclusion marker on delivery/failure messages ("success" | "failed"); absent on waiting/approval prompts. */
   conclusion?: "success" | "failed";
   /** Host-set marker indicating a successful task delivery also produced a full deliverable document. */
@@ -270,6 +271,9 @@ export type Message = {
   preview?: PreviewRef;
   /** Host-recorded scene of an assistant tool batch, never inferred from model or call arguments. */
   toolScene?: string;
+  /** Host-frozen policy for this task_complete batch, never supplied by a provider or tool argument.
+   * Older attempts without this field retain the default (review enabled). */
+  deliveryReviewEnabled?: boolean;
   /** Host-owned link to the delegating assistant message in this session (survives task suspension). */
   agentPhase?: AgentPhase;
   codingAdvice?: {role: "planner" | "verifier"; status: "planned" | "needs_recon" | "reviewed" | "gaps" | "unavailable"; scope: string; designRevision?: number; planArchive?: string; findings?: import("./coding-design").Finding[]; phaseSession?: string; startMsgSeq?: number};

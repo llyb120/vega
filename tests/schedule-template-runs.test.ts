@@ -81,6 +81,48 @@ async function makeHarness() {
   };
 }
 
+test("each scheduled delivery reads the current Bot review policy; the prior run stays unreviewed", async () => {
+  const box = await makeHarness();
+  try {
+    const chat = await box.employee.chat("owner");
+    await box.employee.update(s => { s.ownerId = "owner"; s.deliveryReviewEnabled = false; });
+    const tpl = await box.employee.createSchedule({ title:"Synthetic check", text:"Report the fixture status",
+      repeat:{ kind:"interval",everyMinutes:60 } }, {name:"owner"}, beijingTimestamp(2026,11,8,9,0));
+    let asks = 0;
+    const submissions: any[] = [];
+    box.employee.runtime.run = async sid => {
+      const session = await box.store.session(sid);
+      box.taskIds.push(session.taskId!);
+      const review = new DeliveryReview(box.store, session, new AbortController().signal, async () => {
+        asks++;
+        return "REVIEW\tPASS\nBASIS\tanswer\nREFS\nEND";
+      },new Redactor());
+      const answer = `Fixture report ${box.taskIds.length}`;
+      const result = await box.employee.execute(session.taskId!, { action:"complete",text:answer,
+        summary:answer,deliverableRef:[] },undefined,undefined,[],undefined,{deliveryReview:review});
+      submissions.push(result.value);
+    };
+    for (const [i,enabled] of [false,true].entries()) {
+      await box.employee.control({action:"settings",deliveryReviewEnabled:enabled}, undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+      const due = (await box.employee.findTask(tpl.id))!.schedule!.dueAt;
+      await box.employee.tick(due);
+      await until(() => box.taskIds.length===i+1 && !box.employee.busy.size);
+      const child = (await box.employee.findTask(box.taskIds[i]))!;
+      assert.equal(submissions[i]?.ok,true, JSON.stringify(submissions[i]) || child.result || child.error);
+      assert.equal(child.status,"done",child.result || child.error);
+      assert.equal(child.deliveryReviewStatus,enabled?undefined:"skipped_by_setting");
+      assert.equal(child.deliveryVersions?.at(-1)?.status,enabled?"final":"skipped_by_setting");
+      assert.equal(asks,enabled?1:0);
+    }
+    const notices = async () => (await box.store.messages(chat.id)).filter(m => m.delivery && m.tasks?.some(t => box.taskIds.includes(t.id)));
+    let entries = await notices();
+    for (let i = 0; entries.length < 2 && i < 100; i++) { await sleep(10); entries = await notices(); }
+    assert.equal(entries.length,2);
+    assert.match(entries[0].text!,/已交付·未复核/);
+    assert.doesNotMatch(entries[1].text!,/已交付·未复核/);
+  } finally { await box.finish(); }
+});
+
 test("Option B lifecycle: fresh workSession per run, shared workspace, O(1) handoff, templateBrief seeding, silent vs delivered, and memory corroboration dedupe", async () => {
   const box = await makeHarness();
   try {
@@ -375,7 +417,7 @@ test("Option B control semantics: template stop cascades, child stop preserves t
     hold = gate();
     const due2 = (await box.employee.findTask(tplId))!.schedule!.dueAt;
     await box.employee.tick(due2);
-    await until(() => started === 2);
+    await until(() => started === 2 && box.taskIds.length === 2);
     const child2Id = box.taskIds[1];
     const supRes = await box.employee.control({ action: "resume", id: tplId, text: "同时检查 Redis 内存占用" });
     assert.equal(supRes.ok, true);

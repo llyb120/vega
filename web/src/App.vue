@@ -2831,6 +2831,7 @@ async function saveEmployeeSettings(payload) {
       name: nextName,
       instruction: nextInstruction,
       ...(typeof payload?.experimentalAlignment === "boolean" ? { experimentalAlignment: payload.experimentalAlignment } : {}),
+      ...(typeof payload?.deliveryReviewEnabled === "boolean" ? { deliveryReviewEnabled: payload.deliveryReviewEnabled } : {}),
     }, { forceReplace: true });
     if (ok !== false) toast("热心市民的设置已保存");
   }); } finally { employeeSaving.value = false; }

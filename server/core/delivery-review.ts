@@ -142,6 +142,8 @@ function pageObservation(p: Proof, raw: Map<Proof,string>) {
 type Verdict = (Decision & { replyLength?: { count: number; limit: number }; repeatScope?: string; receiptScopeCurrent?: () => Promise<boolean> }) |
   { passed: false; unavailable: true; missing: string[]; receiptScopeCurrent?: () => Promise<boolean> };
 
+type LocalPreflight = { skippedBySetting: true; receiptScopeCurrent: () => Promise<boolean> };
+
 function cachedRefusal({ repairs, ...decision }: Decision) { return { ...decision, cached: true }; }
 const uncertainClaim = /未(?:核实|验证|确认|能证实|知)|无法(?:核实|验证|确认)|不能(?:确认|证实)|未经(?:验证|核实)|not (?:verified|confirmed)|unverified|unconfirmed|could not confirm/i;
 const bodyClaims = (delivery: Delivery) => [delivery.body.trim().replace(/[ \t]+$/gm, ""), ...(delivery.caveats || [])].join("\n").trim();
@@ -770,6 +772,18 @@ export class DeliveryReview {
   }
 
   async check(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[] = [], renderedReply?: string): Promise<Verdict> {
+    const verdict = await this.inspect(task, rows, delivery, attempts, renderedReply, false);
+    if ("skippedBySetting" in verdict) throw new Error("Unexpected review policy");
+    return verdict;
+  }
+
+  /** Run the same host evidence checks, without issuing or caching an independent verdict. */
+  async preflight(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, renderedReply?: string) {
+    return this.inspect(task, rows, delivery, [], renderedReply, true);
+  }
+
+  private async inspect(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[],
+    renderedReply: string | undefined, localOnly: boolean): Promise<Verdict | LocalPreflight> {
     // A model projection can include previous deliveries. Never let those
     // rows back an audit, even if a caller supplies the entire timeline.
     const through = this.session.checkpointSeq;
@@ -786,11 +800,11 @@ export class DeliveryReview {
         replyTarget(issue.limit) + " 字以内，保留必要事实和限制。仅改回复，不重复查询、推送、写入或更新游标。"],
     };
     const active = filterRetiredRows(rows, cut);
-    return await this.evaluate(task, through ? active.filter(m => (m.seq || 0) > through) : active, delivery, attempts, cut?.generation);
+    return await this.evaluate(task, through ? active.filter(m => (m.seq || 0) > through) : active, delivery, attempts, cut?.generation, undefined, localOnly);
   }
 
   private async evaluate(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[],
-    retirement?: string, recovered?: Recovery): Promise<Verdict> {
+    retirement?: string, recovered?: Recovery, localOnly = false): Promise<Verdict | LocalPreflight> {
     this.signal.throwIfAborted();
     if (task.id !== this.session.taskId || task.workSession !== this.session.id) throw Error("交付上下文已变化");
     const boundary = Math.max(task.cycleBoundarySeq || 0, this.session.checkpointSeq || 0);
@@ -992,6 +1006,17 @@ export class DeliveryReview {
     const changedContext = () => ({ passed: false, basis: "receipts" as const, refs: [], receiptScopeCurrent: currentSources,
       missing: ["当前任务上下文已变化，请从本帧重新验收。"] });
     if (!(await currentSources())) return changedContext();
+    if (localOnly) {
+      // These changes of scope need actual adjudication. No reviewer means no waiver.
+      const missing = [...scope.map(g => g.reason), ...unresolved.map(u => u.id + "：" + u.reason)];
+      if (needsProof && !proofs.some(p => p.ok) && !delivery.prospectivePartial && !delivery.waived.length)
+        missing.push("当前任务帧没有成功执行的回执。");
+      const invalid = new Set<string>();
+      citedSources(proofs, delivery.evidence, delivery.body, { summary: delivery.summary, invalid });
+      for (const ref of invalid) missing.push("无效或不属于本帧的回执：" + ref);
+      if (missing.length) return { passed: false, basis: "receipts", refs: [], missing, receiptScopeCurrent: currentSources };
+      return { skippedBySetting: true, receiptScopeCurrent: currentSources };
+    }
     // Hash potentially large raw results once. The observation is stable
     // across identical reruns, the exact key also binds the row and job.
     const observationKeys = new Map<Proof, string>();

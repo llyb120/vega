@@ -41,9 +41,10 @@ async function fixture(partial = true, asyncCoordinator = true) {
   emp.busy.set(id,{session:session.id,computer:false});
   const row=await store.append(session.id,{role:"tool",name:"read",text:retained});
   const ref=(await store.append(session.id,{role:"assistant",model:"p/t",text:retained+"\n\n"+caveat})).seq!;
-  const submit = (review?: DeliveryReview, files: {name:string;data:Buffer}[] = [], summary = retained) => emp.execute(id,{
+  const submit = (review?: DeliveryReview, files: {name:string;data:Buffer}[] = [], summary = retained, overrides: Record<string,unknown> = {}) => emp.execute(id,{
     action:"complete", text:"原始回执 main#"+row.seq, summary, deliverableRef:[ref], caveats:[caveat],
     ...(partial && {outlineReview:[{requirement:omit,status:"unmet",evidence:"未取得访问权限，限制已披露"}]}),
+    ...overrides,
   },undefined,undefined,files,undefined,review?{deliveryReview:review}:undefined);
   let asks:any[]=[];
   const reviewer=(respond:(input:any)=>string)=>new DeliveryReview(store,session,new AbortController().signal,
@@ -672,4 +673,113 @@ test("the coding verifier and delivery judge share one report without an extra p
     assert.equal(versions[0].status,ready ? "draft" : "gaps");
     assert.equal((await f.store.messages(f.chat.id)).filter(m=>m.deliveryVersion).length,ready ? 0 : 1);
   }
+});
+
+async function setDeliveryReview(f: Awaited<ReturnType<typeof fixture>>, enabled: boolean) {
+  await f.emp.control({action:"settings",deliveryReviewEnabled:enabled},undefined,true,undefined,actor);
+}
+
+test("disabled delivery review performs local checks, never calls the provider or promotes a memory", async t => {
+  const f = await fixture(false); t.after(f.cleanup);
+  await setDeliveryReview(f,false);
+  const freshRef = (await f.store.append(f.session.id,{role:"assistant",model:"p/t",text:retained})).seq!;
+  await f.emp.execute(f.id, {action:"memory_propose",claim:"未复核的执行结果不是已验收的记忆",memoryKind:"environment",evidence:retained},
+    undefined,undefined,[],undefined,{deliveryReview:f.allow});
+  assert(await f.store.object(REVIEW_MEMORY_KIND,f.session.id));
+  const res = await f.submit(f.allow,[],retained,{deliverableRef:[freshRef],caveats:undefined});
+  assert.equal(res.value.ok,true,JSON.stringify(res.value));
+  assert.equal(res.value.deliveryQuality,"full");
+  assert.deepEqual(res.value.review,{status:"skipped_by_setting"});
+  assert.equal(f.asks.length,0);
+  const done = await f.task();
+  assert.equal(done.deliveryReviewStatus,"skipped_by_setting");
+  assert.equal((await f.emp.state()).memories.length,0);
+  assert(!done.deliveryVersions?.some(v=>v.status==="reviewing"||v.status==="final"));
+});
+
+test("disabled delivery review offers exact unreviewed partial version for deliberate acceptance only", async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  await setDeliveryReview(f,false);
+  const result = await f.submit(f.allow,[{name:"partial.txt",data:Buffer.from(retained)}]);
+  assert.equal(result.value.ok,true,JSON.stringify(result.value));
+  assert.equal(result.value.status,"waiting");
+  assert.equal(result.value.requiresAcceptance,true);
+  assert.notEqual(result.value.partialReviewed,true);
+  assert.equal(f.asks.length,0);
+  const pending = await f.task(), version=pending.unverifiedDraftVersion!;
+  assert.ok(version);
+  assert.equal(pending.partialOfferVersion,undefined);
+  const draft=(await f.store.object<UnverifiedDraftOffer>(UNVERIFIED_DRAFT_KIND,f.id))!;
+  assert.equal(draft.skippedBySetting,true);
+  const detail=await f.emp.taskDetail(f.id);
+  assert.equal(detail?.partialReport.unverifiedVersion,version);
+  assert.match(detail?.partialReport.text,/7 个/);
+  assert(detail?.partialReport.caveats.includes("未完成："+omit));
+  f.emp.busy.delete(f.id);
+  await assert.rejects(f.control({action:"accept_unverified_draft",text:version+"bad"}),/过期/);
+  await assert.rejects(f.control({action:"accept_unverified_draft",text:version},{...actor,actorId:"not-owner"}),/发起人/);
+  assert.equal((await f.control({action:"accept_unverified_draft",text:version})).status,"done");
+  assert.equal((await f.control({action:"accept_unverified_draft",text:version})).duplicate,true);
+  const done=await f.task();
+  assert.equal(done.deliveryQuality,"partial");
+  assert.equal(done.deliveryReviewStatus,"skipped_by_setting");
+  assert.equal(done.deliveryVersions?.at(-1)?.status,"skipped_by_setting");
+  assert.equal(done.deliverableFiles?.[0]?.name,"partial.txt");
+  assert.equal(f.asks.length,0);
+  const messages=(await f.store.messages(f.chat.id)).filter(m=>m.deliveryQuality==="partial");
+  assert.equal(messages.length,1);
+  assert.match(messages[0].text!,/未复核/);
+});
+
+test("disabled delivery review keeps stale unreviewed partial acceptance fenced", async t => {
+  const f=await fixture(); t.after(f.cleanup);
+  await setDeliveryReview(f,false);
+  await f.submit(f.allow);
+  const version=(await f.task()).unverifiedDraftVersion!;
+  assert.ok(version);
+  f.emp.busy.delete(f.id);
+  await f.store.append(f.session.id,{role:"tool",name:"read",text:"更新观测，原有版本已过期"});
+  await assert.rejects(f.control({action:"accept_unverified_draft",text:version}),/过期/);
+  assert.equal((await f.task()).status,"waiting");
+  assert.equal(f.asks.length,0);
+});
+
+test("disabled delivery review cannot silently waive a substantive earlier reviewer objection", async t => {
+  const f=await fixture(false); t.after(f.cleanup);
+  const reject=f.reviewer(input=>JSON.stringify({passed:false,basis:"receipts",refs:[input.receipts.find((p:any)=>p.ok).ref],missing:[omit]}));
+  const failed=await f.submit(reject);
+  assert.equal(failed.value.code,"delivery_evidence_missing");
+  const objection=(await f.task()).deliveryObjection;
+  assert.ok(objection?.missing.includes(omit));
+  const previous=(await f.task()).deliveryVersions?.at(-1);
+  assert.equal(previous?.status,"gaps");
+  assert.equal(f.asks.length,1);
+  await setDeliveryReview(f,false);
+  const skipped=await f.submit(f.allow);
+  assert.equal(skipped.value.status,"waiting",JSON.stringify(skipped.value));
+  assert.equal(skipped.value.requiresAcceptance,true);
+  assert.equal(f.asks.length,1);
+  const pending=await f.task();
+  assert.equal(pending.deliveryVersions?.find(v=>v.id===previous?.id)?.status,"gaps");
+  const offer=(await f.store.object<UnverifiedDraftOffer>(UNVERIFIED_DRAFT_KIND,f.id))!;
+  assert(offer.missing?.includes(omit));
+  assert(offer.caveats.includes(omit));
+  assert.equal(pending.deliveryReviewStatus,undefined);
+  f.emp.busy.delete(f.id);
+  await f.control({action:"accept_unverified_draft",text:offer.version});
+  assert.equal((await f.task()).deliveryReviewStatus,"skipped_by_setting");
+  assert.equal((await f.task()).deliveryVersions?.find(v=>v.id===previous?.id)?.status,"gaps");
+  assert.equal(f.asks.length,1);
+});
+
+test("disabled delivery review does not authorize nonexistent report references or invalid evidence receipts", async t=>{
+  const f=await fixture(false); t.after(f.cleanup);
+  await setDeliveryReview(f,false);
+  await assert.rejects(f.submit(f.allow,[],retained,{deliverableRef:[999999]}),/不是正文/);
+  assert.equal((await f.task()).deliveryReviewStatus,undefined);
+  const bad=await f.submit(f.allow,[],retained,{text:"原始回执 main#999999"});
+  assert.equal(bad.value.code,"delivery_evidence_missing",JSON.stringify(bad.value));
+  assert(bad.value.missing.some((reason:string)=>reason.includes("main#999999")));
+  assert.equal((await f.task()).deliveryReviewStatus,undefined);
+  assert.equal(f.asks.length,0);
 });

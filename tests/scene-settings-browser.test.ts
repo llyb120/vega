@@ -139,6 +139,19 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         bot.experimentalAlignment = false; await nextTick();
         bot.experimentalAlignment = true; await nextTick();
         check(experiment().checked && saveButton.disabled, 'passive alignment refresh is clean');
+        const review = () => document.querySelector('.delivery-review-choice input');
+        check(review()?.checked && saveButton.disabled, 'old Bot defaults delivery review to on');
+        review().click(); await nextTick();
+        check(!review().checked && !saveButton.disabled, 'review is independently configurable');
+        saveButton.click(); await nextTick();
+        check(draft.deliveryReviewEnabled === false && !('experimentalAlignment' in draft) && bot.deliveryReviewEnabled === undefined, 'off is explicitly saved without modifying other settings');
+        bot.deliveryReviewEnabled = false; await nextTick();
+        check(!review().checked && saveButton.disabled, 'off persists on reload');
+        bot.deliveryReviewEnabled = true; await nextTick();
+        check(review().checked && saveButton.disabled, 'passive review refresh is clean');
+        review().click(); await nextTick();
+        bot.name = 'Bot renamed'; await nextTick();
+        check(!review().checked && !saveButton.disabled, 'unrelated update preserves unsaved review setting');
         const panel = document.body.appendChild(document.createElement('div'));
         const updates = [], job = reactive({ id:'job', revision:2, status:'running', requirementHistory:[
           {version:1,revision:1,at:100,goal:'只统计已知页面'},
@@ -178,6 +191,11 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
           check(new Set(colors).size === 4 && !colors.includes(getComputedStyle(body).color), 'distinct assistant emphasis in '+mode);
           check(body.scrollWidth <= body.clientWidth + 1, 'narrow chat fits in '+mode);
         }
+        data.taskStatus = {t1:'done'};
+        Object.assign(data.message,{text:'本轮结果\\n\\n**已交付·未复核**',delivery:true,taskNoticeId:'fake',deliveryQuality:'full',deliveryReviewStatus:'skipped_by_setting'});
+        await nextTick();
+        check(document.querySelector('#chat .chat-task-link')?.textContent.includes('已交付·未复核'), 'unreviewed status is displayed on the completed task card');
+        check(!document.querySelector('#chat .markdown-body')?.textContent.includes('已交付·未复核'), 'status is not duplicated in the report');
         result.textContent = 'ok';
       } catch (error) { result.textContent = error.stack || String(error); }
     `);
