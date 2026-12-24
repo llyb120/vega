@@ -378,7 +378,7 @@ function onScroll() {
   const current = version, first = messages.value[0]?.seq;
   void loadOlder().then(() => { if (current === version && messages.value[0]?.seq !== first) onScroll(); });
 }
-async function exportSession() {
+async function exportSession(mode) {
   if (!canExport() || exporting.value || !record.value) return;
   const sessionId = props.sessionId;
   if (!sessionId || record.value.session?.id !== sessionId) return;
@@ -386,9 +386,10 @@ async function exportSession() {
   exporting.value = true;
   const link = document.createElement("a");
   try {
-    const url = exportUrl(sessionId);
+    const experts = mode === "experts";
+    const url = exportUrl(sessionId) + (experts ? "?diagnostics=1" : "");
     // Lightweight GET pre-check validates auth & session existence without buffering or timing out the stream.
-    const check = await fetch(`${url}?check=1`, { method: "GET", credentials: "same-origin" });
+    const check = await fetch(url + (experts ? "&check=1" : "?check=1"), { method: "GET", credentials: "same-origin" });
     if (!check.ok) {
       const reason =
         check.status === 401 ? "登录状态已失效，请重新登录"
@@ -397,8 +398,9 @@ async function exportSession() {
               : check.statusText || ("HTTP " + check.status);
       throw Error(reason);
     }
+    if (sessionId !== props.sessionId || !canExport() || record.value?.session?.id !== sessionId) return;
     link.href = url;
-    link.download = safeExportName(sessionId);
+    link.download = experts ? safeExportName(sessionId).replace(/^vega-session-/, "vega-experts-") : safeExportName(sessionId);
     document.body.append(link);
     link.click();
   } catch (e) {
@@ -578,6 +580,7 @@ onBeforeUnmount(() => { sessionReads.cancel(); flowDetailAbort?.abort(); version
       <button v-if="debug && !selectedFlowCallId" type="button" class="sm" :aria-pressed="raw" :aria-label="raw ? '整理视图' : '原始消息'" @click="raw = !raw"><Icon name="code" :size="14" /><span class="hide-mobile">{{ raw ? '整理视图' : '原始消息' }}</span></button>
     </div>
     <button v-if="debug || admin" type="button" class="sm" :disabled="exporting || !record" title="导出该会话的全部记录（JSON）" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" /><span>{{ exporting ? '导出中…' : '导出' }}<span v-if="!exporting" class="hide-mobile">会话</span></span></button>
+    <button v-if="(debug || admin) && record && !session?.phaseParent && !session?.stageSource" type="button" class="sm" :disabled="exporting" title="导出规划器、验证器和交付复核的诊断记录。可能含业务内容，分享前请检查。" aria-label="导出专家诊断（JSON）" @click="exportSession('experts')"><Icon name="download" :size="14" /><span>专家诊断</span></button>
     <button type="button" class="sm" :disabled="busy || flowCallBusy" title="刷新记录" aria-label="刷新记录" @click="onRefreshClick"><Icon name="refresh" :size="14" /><span class="hide-mobile">刷新记录</span></button>
   </PageHeader>
   <div class="session-body">

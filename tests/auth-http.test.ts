@@ -72,6 +72,10 @@ test(
               "image/png",
               Buffer.from("secret-image-fixture"),
             );
+    const exportId = "00000000000-00000001-00000000-0000-4000-8000-000000000001";
+    await seeded.save("flow-call:" + employeeSession.id, exportId, { id:exportId, role:"audit", at:1, anchor:1, status:"returned" });
+    await seeded.save("flow-audit:" + employeeSession.id, exportId, { id:exportId, role:"audit", mode:"review",
+      input:"fixture requirement", reply:"fixture conclusion", thinking:"must-not-export-fixture-thinking", adminError:"must-not-export-admin-details" });
     await seeded.close();
     let thinkingRequests = 0, triggerRequests = 0;
     const mock = createServer(async (req, res) => {
@@ -612,6 +616,21 @@ test(
         assert.equal(exportHead.status, 405);
         await exportHead.arrayBuffer();
         assert.equal((await ok(detail + "/export?check=1", "GET", undefined, admin)).ok, true);
+        const diagRoute = "/debug/sessions/" + employeeSession.id + "/export?diagnostics=1";
+        for (const suffix of ["", "&check=1"]) {
+          assert.equal((await req(diagRoute + suffix)).r.status, 401);
+          assert.equal((await req(diagRoute + suffix,"GET",undefined,a)).r.status, 403);
+          assert.equal((await req("/debug/sessions/" + legacy.id + "/export?diagnostics=1" + suffix,"GET",undefined,admin)).r.status, 404);
+        }
+        assert.equal((await ok(diagRoute + "&check=1", "GET", undefined, admin)).ok, true);
+        const diag = await req(diagRoute, "GET", undefined, admin);
+        assert.equal(diag.r.status, 200);
+        assert.match(diag.r.headers.get("content-disposition")!, /vega-experts-/);
+        assert.equal(diag.value.calls[0].detail.reply.text, "fixture conclusion");
+        assert.doesNotMatch(JSON.stringify(diag.value), /must-not-export/);
+        const ordinary = await ok("/debug/sessions/" + employeeSession.id + "/export", "GET", undefined, admin);
+        assert.ok(ordinary.session && Array.isArray(ordinary.messages));
+        assert.equal(ordinary.schema, undefined);
         assert.equal((await req(detail + "/delete", "POST", {}, admin)).r.status, 404);
         assert.equal((await req(detail + "/messages", "POST", { text: "must not run" }, admin)).r.status, 404);
         assert.equal((await req(`/sessions/${foreignSession.id}/delete`, "POST", {}, admin)).r.status, 404);

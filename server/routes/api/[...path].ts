@@ -87,6 +87,7 @@ import { CLIENT_BODY_LIMIT } from "../../core/client-socket";
 import { installBrowserExtension } from "../../core/local-extension";
 import { assert, filterAsync, id, object, type Obj } from "../../core/util";
 import { Context } from "../../core/context";
+import { createExpertExport, expertExportName } from "../../core/expert-export";
 import { createSessionExportStream, safeExportFilename } from "../../core/session-export";
 import { loadTaskBrief } from "../../core/phase-context";
 import { maskedConfig, mergeSecrets, modelEntries } from "../../core/config";
@@ -873,11 +874,13 @@ export default defineEventHandler(async (event) => {
         const narrator = session.groupId && !session.employeeId && !session.taskId
           ? (await engine.groups.get(session.groupId))?.narrator?.session : undefined;
         check(session.employeeId || session.taskId || narrator === session.id, 404, "Debug session not found");
+        const experts = getRequestURL(event).searchParams.get("diagnostics") === "1";
+        if (experts) check(!session.phaseParent && !session.stageSource, 404, "Expert diagnostics require the root session");
         if (getRequestURL(event).searchParams.get("check") === "1") {
           return { ok: true };
         }
         setHeader(event, "Content-Type", "application/json; charset=utf-8");
-        setHeader(event, "Content-Disposition", `attachment; filename="${safeExportFilename(session.id)}"`);
+        setHeader(event, "Content-Disposition", `attachment; filename="${experts ? expertExportName(session.id) : safeExportFilename(session.id)}"`);
         setHeader(event, "X-Accel-Buffering", "no");
         const acceptEncoding = String(getRequestHeaders(event)["accept-encoding"] || "");
         const useGzip = /\bgzip\b/i.test(acceptEncoding);
@@ -885,7 +888,9 @@ export default defineEventHandler(async (event) => {
           setHeader(event, "Content-Encoding", "gzip");
           setHeader(event, "Vary", "Accept-Encoding");
         }
-        const exported = createSessionExportStream(engine, session, { canWrite: false, gzip: useGzip });
+        const exported = experts
+          ? createExpertExport(store, session, child => auth.canDebugDialog(user, child), useGzip)
+          : createSessionExportStream(engine, session, { canWrite: false, gzip: useGzip });
         event.node.res.once("close", () => exported.abort());
         return exported.stream;
       }
