@@ -1,6 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { addReviewReminder, DeliveryReview } from "../server/core/delivery-review";
+import { nextReplyRepair } from "../server/core/review-input";
 import type { ReviewAttempt, ReviewRequest } from "../server/core/review-requests";
 import { buildCodeCheckpointLedger } from "../server/core/agent-phase";
 import { REVIEW_LEDGER_KIND, Store, type Message, type Session } from "../server/core/store";
@@ -849,6 +850,39 @@ test("an overlooked long browser receipt is recovered once, without a new task o
   assert.match(packets[1].receipts[0].browserMatch.excerpts.join(" "),/核实配送状态/);
   assert.equal(packets[1].receipts[0].truncated,true);
   assert(!packets[1].proposal);
+});
+
+test("short replies still check a fallback answer, explicit body and caveats before full review", async t => {
+  const { store, root, task, parent } = await fixture(t);
+  task.text = "核实配置。回复最多 64 字。";
+  const rows: Message[] = [{ role: "tool", seq: 1, name: "read", text: "模拟配置" }];
+  const packets: any[] = [];
+  const review = new DeliveryReview(store, root, parent.signal, async raw => {
+    packets.push(JSON.parse(raw));
+    return gap;
+  }, new Redactor());
+  const reply = { ...delivery, summary: "测试使用模拟配置。", body: "", evidence: "记录".repeat(60) };
+  for (const draft of [{ ...reply, summary: "" }, { ...reply, summary: "已完成" },
+    { ...reply, body: "正文".repeat(31) }, { ...reply, caveats: ["限制".repeat(31)] }]) {
+    const result = await review.check(task, rows, draft);
+    assert(!result.passed && "replyLength" in result);
+  }
+  assert.equal(packets.length, 0);
+  const result = await review.check(task, rows, reply);
+  assert(!result.passed);
+  assert.equal(packets.length, 1);
+  assert.equal(packets[0].proposal.evidence, reply.evidence);
+  assert.deepEqual(result.missing, ["核实单位"]);
+});
+
+test("reply repair is bounded even with slow improvements and resets on a new scope", () => {
+  let prior: Task["replyRepair"];
+  for (const count of [95, 94, 93, 92, 91]) {
+    prior = nextReplyRepair(prior, "original", count);
+    assert(prior);
+  }
+  assert.equal(nextReplyRepair(prior, "original", 90), undefined);
+  assert.equal(nextReplyRepair(prior, "new", 95)?.attempts, 1);
 });
 
 test("a reply length edit always gets a real audit, even under 15 percent, without new receipts", async t => {

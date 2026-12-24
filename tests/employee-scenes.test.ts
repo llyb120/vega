@@ -2388,6 +2388,42 @@ test("a long browser phase report goes directly to the final audit with its cove
   } finally { await engine.close(); await store.close(); }
 });
 
+test("the worker can shorten a reply repeatedly without publishing interim versions or replaying work", { timeout: 15000 }, async () => {
+  const { store, engine, employee, add, segment } = await fixture();
+  const evidence = "模拟核查记录，配置中测试使用 tsx。".repeat(12);
+  const replies = [165, 146, 126, 108].map(n => "测试命令使用 tsx。".padEnd(n, "详"));
+  const packets: any[] = [];
+  const feedback: string[] = [];
+  let turn = 0;
+  try {
+    engine.providers.chat = async (_model, _sys, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-review") {
+        packets.push(fixturePacket(rows[0].text!));
+        return approveTestReceipts(rows);
+      }
+      if (++turn === 1) return call("read", "read", { path: process.cwd() + "/package.json" });
+      if (turn > replies.length + 1) throw Error("unexpected extra submission");
+      if (turn > 2) feedback.push(rows.findLast(r => r.name === "task_complete")?.text || "");
+      return call("submit" + turn, "task_complete", { evidence, summary: replies[turn - 2], deliverableRefs: [] });
+    };
+    const done = await segment(await add("读取配置并解释测试命令。回复不超过 120 字。"));
+    assert.equal(done.status, "done");
+    assert.equal(feedback.length, 3);
+    for (const text of feedback) assert.match(text, /delivery_reply_too_long.*目标 108 字/s);
+    assert.equal(packets.length, 1);
+    assert.equal(packets[0].proposal.evidence, evidence);
+    assert.match(packets[0].replyGuide, /120 字/);
+    assert.equal(done.completion, evidence);
+    assert.equal(done.replyRepair, undefined);
+    assert.equal(done.reviewFailures, undefined);
+    assert.equal(done.deliveryVersions?.length, 1);
+    const version = await employee.deliveryVersion(done.id, done.deliveryVersions![0].id);
+    assert(version && "text" in version);
+    assert.equal(version.text, replies.at(-1));
+    assert.equal((await store.messages(done.workSession!)).filter(m => m.name === "read").length, 1);
+  } finally { await engine.close(); await store.close(); }
+});
+
 test("an empty thinking-only response gets one recovery with no change to the primary audit scene", { timeout: 15000 }, async () => {
   const ready = await fixture();
   const { store, engine, employee, add, segment } = ready;

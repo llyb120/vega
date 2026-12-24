@@ -21,7 +21,7 @@ import { currentFrameNotes, framePinnedCommits } from "./frame-evidence";
 import { alignmentContext } from "./requirement-alignment";
 import type { Task } from "./employee";
 import { versionText } from "./delivery-versions";
-import { replyLengthIssue, reviewAnswer } from "./review-input";
+import { replyBody, replyLengthIssue, replyLimit, replyTarget, reviewAnswer } from "./review-input";
 export { addReviewReminder, reviewAnswer } from "./review-input";
 import { currentCodingDesign, hasCodingDesign, type CodingPreviewCandidate } from "./coding-adviser-gate";
 import { designEvidence, type Criterion } from "./coding-design";
@@ -779,10 +779,11 @@ export class DeliveryReview {
     // Local format failures never enter the receipt refusal cache. Once the
     // text fits, the same full evidence and cross-section gate still runs.
     const issue = replyLengthIssue(task, () => renderedReply ?? versionText(delivery.summary,
-      delivery.body || delivery.evidence, delivery.caveats));
+      replyBody(task, delivery.summary, delivery.body, delivery.evidence), delivery.caveats));
     if (issue) return {
       passed: false, basis: "answer", refs: [], replyLength: issue, repeatScope: "reply-length:" + issue.limit,
-      missing: ["回复共 " + issue.count + " 字，超过 " + issue.limit + " 字上限。请压缩摘要和正文，引用新版正文，保留必要事实和回执。不要重复查询、推送、写入或更新游标。"],
+      missing: ["回复共 " + issue.count + " 字，超过 " + issue.limit + " 字上限。请将摘要、正文和限制合计压到 " +
+        replyTarget(issue.limit) + " 字以内，保留必要事实和限制。仅改回复，不重复查询、推送、写入或更新游标。"],
     };
     const active = filterRetiredRows(rows, cut);
     return await this.evaluate(task, through ? active.filter(m => (m.seq || 0) > through) : active, delivery, attempts, cut?.generation);
@@ -1024,6 +1025,7 @@ export class DeliveryReview {
     const progress = progressKey ? await this.readProgress(progressKey) : undefined;
     const priorGaps = failed?.decision.missing ?? (!previous ? this.priorGaps(progress, recent) : undefined);
     const evidence = delivery.evidence;
+    const limit = replyLimit(task);
     const parts = reportSections(this.redact.text(delivery.body), delivery.files);
     const reportText = parts.map(p => p.body).join("\n");
     // Explicit evidence applies to every section. A citation in a particular
@@ -1462,6 +1464,7 @@ export class DeliveryReview {
             changes: "正文未变。须同时核对摘要和限制的所有变化及其与原文的一致性，不得沿用旧结论支持新断言。",
           }),
           newRefs: samples.filter(p => p.ok && additions?.has(p)).map(p => p.ref) } : {}),
+        ...(limit && { replyGuide: "回复字数上限为 " + limit + " 字。核对实际回复和限制。evidence 用于核查，不与有效摘要重复计数。仍须检查全部要求和事实依据。" }),
         proposal: { summary: delivery.summary, evidence, files: pageGroup ? files.map(f => ({ name: f.name })) : files,
           caveats: delivery.caveats, waivedStages: delivery.waivedStages, body },
       });

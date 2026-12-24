@@ -15,6 +15,7 @@ import { checkpointFor } from "./delivery-checkpoint";
 import { withoutStepOutputs } from "./chat-page";
 import { addUnderstanding, alignmentMessage, alignmentProfile, validateDecision } from "./requirement-alignment";
 import { addReviewReminder, reviewAnswer, isNewWork, priorCoverage, type DeliveryReview, type Exclusion, type ScopeResolution } from "./delivery-review";
+import { nextReplyRepair, replyBody, replyLengthIssue, replyLimit, replyTarget } from "./review-input";
 import { codingAdviserScope, continuationNote, resumeInterruptedVerification, type CodingPreviewCandidate } from "./coding-adviser-gate";
 import { TASK_BRIEF_KIND, coverageCycle, legacyWorkHandoff, loadTaskBrief, templateBriefKey } from "./phase-context";
 import { outsideTransaction } from "./db";
@@ -374,6 +375,7 @@ export type Task = Obj & TaskChainFields & {
   unverifiedDraftVersion?: string;
   acceptedUnverifiedDraft?: string;
   reviewReminder?: { start: number; digest: string };
+  replyRepair?: { scope: string; attempts: number; best: number; stalled: number };
   reviewFailures?: {
     scope: string; count: number; repeats?: number;
     issueScope?: string; issues?: { key: string; unchanged: number }[];
@@ -3564,6 +3566,7 @@ export class Employee {
       this.store.files.resolveTaskScreenshots(archive, body),
     ]);
     const proposal = versionText(resolvedSummary, resolvedBody, caveats.caveats);
+    if (replyLengthIssue(task, () => proposal)) return;
     const pending = await this.startReport(task, history, git, audit, proposal, body);
     if (!pending) return;
     return async (result?: {value: Obj; codingAdvice?: Message["codingAdvice"]}) => {
@@ -5259,10 +5262,12 @@ export class Employee {
               }
               // Only review a valid, deliverable proposal. No provider I/O or staged files inside the commit transaction.
               if (execOpts?.deliveryReview) {
-                const proposal = versionText(preResolvedSummary, preResolvedDeliverable || preResolvedCompletion,
-                  proposedPartial?.caveats ?? caveatsCheck.caveats, versionFiles);
+                const body = replyBody(current, preResolvedSummary, preResolvedDeliverable, preResolvedCompletion);
+                const limits = proposedPartial?.caveats ?? caveatsCheck.caveats;
+                const proposal = versionText(preResolvedSummary, body, limits, versionFiles);
+                const renderedReply = versionFiles.files.length ? versionText(preResolvedSummary, body, limits) : proposal;
                 // A preview grants no approval and is never a delivery receipt.
-                if (preHistory && (deliverableRaw || versionFiles.files.length))
+                if (preHistory && (deliverableRaw || versionFiles.files.length) && !replyLengthIssue(current, () => renderedReply))
                   reviewing = await this.startReport(current, preHistory, preGitAudit, execOpts.deliveryReview,
                     proposal, deliverableRaw || summaryRaw, versionFiles);
                 const verdict = await execOpts.deliveryReview.check(current, sessionRows, {
@@ -5274,9 +5279,7 @@ export class Employee {
                   waived: [...new Set([...approvedStages.map(p => p.descriptor), ...(accepted || proposedPartial ? unmet.map(item => item.content) : [])])],
                   waivedStages: [...approvedStages, ...(proposedPartial ? prePhaseAudit.anomalies.filter(p =>
                     proposedPartial!.waived.some(step => step.content === p.descriptor)) : [])].map(p => p.phaseSession),
-                }, execOpts.reviewAttempts, versionFiles.files.length
-                  ? versionText(preResolvedSummary, preResolvedDeliverable || preResolvedCompletion, proposedPartial?.caveats ?? caveatsCheck.caveats)
-                  : proposal);
+                }, execOpts.reviewAttempts, renderedReply);
                 const receiptScopeCurrent = async () => !!current.workSession &&
                   (await modelHistoryRows(this.store, current.workSession)).revision === preHistory?.revision &&
                   (!verdict.receiptScopeCurrent || await verdict.receiptScopeCurrent());
@@ -5286,12 +5289,13 @@ export class Employee {
                   const lengthIssue = "replyLength" in verdict && verdict.replyLength;
                   const failureScope = JSON.stringify([current.workSession, current.revision || 0, since, sinceSeq,
                     "repeatScope" in verdict ? verdict.repeatScope : latestSubstantiveToolSeq(sessionRows, true)]);
+                  const repair = lengthIssue && nextReplyRepair(current.replyRepair, failureScope, lengthIssue.count);
                   let stagedDraft: {
                     fence: string; reason: string; summary: string; completion: string; deliverable: string;
                     caveats: string[]; files: FileRef[]; fileDigests: string[];
                   } | undefined;
-                  const canStageUnverifiedDraft = Boolean(
-                    (unavailable || (current.reviewFailures && !proposedPartial)) &&
+                  const canStageUnverifiedDraft = !repair && Boolean(
+                    (unavailable || ((lengthIssue || current.reviewFailures) && !proposedPartial)) &&
                     !current.pendingActionApproval &&
                     !current.pendingGitDivergence &&
                     !current.novaVerify &&
@@ -5353,7 +5357,11 @@ export class Employee {
                     if (t.status !== "running" || t.supplementPending || !t.workSession || t.workSession !== current.workSession ||
                         t.group?.groupId !== current.group?.groupId || t.revision !== current.revision ||
                         t.planRevision !== current.planRevision || t.cycleBoundarySeq !== current.cycleBoundarySeq ||
-                        !(await receiptScopeCurrent())) return false;
+                        !(await receiptScopeCurrent())) return undefined;
+                    if (repair) {
+                      t.replyRepair = repair;
+                      return false;
+                    }
                     if (cited.refs.length && cited.texts.length) t.unverifiedReport = {
                       session:t.workSession, revision:t.revision || 0, cycle:t.cycleBoundarySeq || 0, plan:t.planRevision || 0,
                       refs:cited.refs, body:partialDigest([cited.refs,cited.texts]),
@@ -5363,7 +5371,8 @@ export class Employee {
                     const saved = shareable ? await saveDeliveryVersion(this.store, this.employeeId, t, proposal,
                       unavailable ? "unavailable" : "gaps", versionFiles, deliverableRaw || summaryRaw, verdict.missing) : undefined;
                     const questions = shareable && !proposedPartial ? deliveryQuestions(deliverableRaw) : [];
-                    if (!unavailable) {
+                    delete t.replyRepair;
+                    if (!unavailable && !lengthIssue) {
                       const previous = t.reviewFailures?.scope === failureScope ? t.reviewFailures : undefined;
                       // A cached refusal does not consume another actual review.
                       // Stop identical submissions separately to avoid a busy loop.
@@ -5404,7 +5413,6 @@ export class Employee {
                       // For an ongoing repair, post one reply even if the evidence did not change.
                       if (!holding && (saved || interim)) {
                         const progress = interim ? interimText(interim) + "\n\n正在继续补证，有新结论会再交付。"
-                          : lengthIssue ? "回复超过字数限制，正在压缩。"
                           : "已保存报告草稿，正在继续补证。可在产物里查看这一版。";
                         const body = progress + (questions.length
                           ? "\n\n草稿里有 " + questions.length + " 项待确认，可查看清单后直接按编号回复。" : "");
@@ -5497,6 +5505,18 @@ export class Employee {
                     this.note(s, t, quiet ? "progress" : "help", "热心市民", t.waiting);
                     return true;
                   });
+                  if (paused === undefined) return { value: { ok: false, code: "delivery_review_unavailable", next: "任务已变化，请核对最新要求。" } };
+                  if (repair && lengthIssue) {
+                    const target = replyTarget(lengthIssue.limit);
+                    const summaryChars = [...preResolvedSummary].length;
+                    const bodyChars = [...body.trim()].length;
+                    return { value: { ok: false, code: "delivery_reply_too_long", replyLength: lengthIssue,
+                      missing: verdict.missing, next: "仅重新提交 task_complete。当前摘要 " + summaryChars +
+                        " 字，正文 " + bodyChars + " 字。含限制合计至少删减 " + (lengthIssue.count - target) +
+                        " 字，目标 " + target + " 字。保留事实、数字和限制，沿用原回执，禁止重放操作。" +
+                        (deliverableRaw ? "正文有修改时引用新版，不要重复引用旧稿。摘要勿重复正文。" :
+                          "无需独立正文时只改 summary，deliverableRefs 传 []，证据留在 evidence。") } };
+                  }
                   return { stop: paused, value: { ok: false, code: unavailable ? "delivery_review_unavailable" : lengthIssue ? "delivery_reply_too_long" : "delivery_evidence_missing",
                     ...(lengthIssue && { replyLength: lengthIssue }),
                     ...("cached" in verdict && verdict.cached && { reusedReview: true }),
@@ -6506,7 +6526,7 @@ export class Employee {
                     cleanupDirs: writtenDeliverables.map(file => file.dir),
                   };
                   await saveDeliveryVersion(this.store, this.employeeId, t, versionText(stagedComplete.summary,
-                    stagedComplete.deliverable || stagedComplete.completion, offer.caveats, versionFiles), "partial", versionFiles);
+                    replyBody(t, stagedComplete.summary, stagedComplete.deliverable, stagedComplete.completion), offer.caveats, versionFiles), "partial", versionFiles);
                   await this.store.save(PARTIAL_OFFER_KIND, t.id, offer);
                   t.partialOfferVersion = offer.version;
                   t.partialReportRefs = offer.refs;
@@ -6516,7 +6536,7 @@ export class Employee {
                     (offer.files.length ? "\n随附：" + offer.files.map(file => file.name).join("、") : "");
                   t.status = "approval";
                   t.waiting = "";
-                  delete t.waitingAssist; delete t.interimDelivery; delete t.reviewHold; delete t.reviewFailures;
+                  delete t.waitingAssist; delete t.interimDelivery; delete t.reviewHold; delete t.reviewFailures; delete t.replyRepair;
                   delete t.lastUnmet; delete t.lastUnmetGuard;
                   this.clearRecovery(t);
                   if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
@@ -6528,8 +6548,11 @@ export class Employee {
                 t.status = "approval";
                 const approvalSummary = sanitizeUserFacingPhaseAuditText(summary?.trim() || clip(evidence, 400));
                 t.approval = "任务大纲仍有未完成要求，是否接受现有成果并放弃这些要求？拒绝后继续原任务。\n当前成果：" + approvalSummary + "\n" + unfinishedText(unmet);
+                const lead = preResolvedTexts?.summary ?? (summary || "");
+                const report = replyBody(t, lead, preResolvedTexts?.deliverable ?? cited.texts.join("\n\n"),
+                  preResolvedTexts?.completion ?? evidence);
                 await saveDeliveryVersion(this.store, this.employeeId, t,
-                  versionText(preResolvedTexts?.summary ?? (summary || ""), (preResolvedTexts?.deliverable || preResolvedTexts?.completion) ?? (cited.texts.join("\n\n") || evidence), caveats, versionFiles), "partial", versionFiles);
+                  versionText(lead, report, caveats, versionFiles), "partial", versionFiles);
                 t.partialDelivery = partialKey(t, unmet);
                 t.partialReportRefs = cited.refs;
                 delete t.approvedPartial;
@@ -6609,6 +6632,7 @@ export class Employee {
               t.deliveryQuality = deliveryQuality;
               delete t.reviewHold;
               delete t.reviewFailures;
+              delete t.replyRepair;
               delete t.partialDelivery;
               delete t.partialReportRefs;
               delete t.approvedPartial;
@@ -6818,7 +6842,7 @@ export class Employee {
               }
               // The scheduler may still receive a supplement before committing the final result.
               await saveDeliveryVersion(this.store, this.employeeId, t,
-                versionText(t.summary, t.deliverable || resolvedEvidenceForVersion, caveats, versionFiles), "draft", versionFiles);
+                versionText(t.summary, replyBody(t, t.summary, t.deliverable, resolvedEvidenceForVersion), caveats, versionFiles), "draft", versionFiles);
               stop = true;
               return {
                 ok: true,
@@ -11117,6 +11141,9 @@ export class Employee {
         if (projections.length) input.projections = projections;
       }
       let prompt = context + chainContext + groupNote + quotation + handoff + lockWakeNotice + (supplement ? "\n新增补充/结果数据（只按原授权处理，不必重复确认）：\n" + supplement : "") + recovery;
+      const limit = !computer && replyLimit(task);
+      if (limit) prompt += "\n[回复字数] 摘要、独立正文及注意事项合计上限 " + limit + " 字，建议控制在 " +
+        replyTarget(limit) + " 字内。无独立正文时只在 summary 写完整答复，deliverableRefs 传 []，核查依据另放 evidence。";
       // Only attach concise launch guidance on the first turn of a session; full rules live in system prompt.
       if (!continuing) {
         if (!computer && task.legacyWorkSession) prompt += await legacyWorkHandoff(this.store, task, this.employeeId, cfgOwnerId);
