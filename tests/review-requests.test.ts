@@ -191,7 +191,7 @@ test("budget and usage are numeric metadata, failures are classified without sto
     throw Object.assign(Error("secret"), { kind, ...(kind === "proxy" && { status: 503 }) });
   });
   for (const [i, kind] of ["length", "empty", "stream", "proxy", "bad JSON"].entries())
-    await assert.rejects(requests.decide(kind, i + 1, JSON.parse));
+    await assert.rejects(requests.decide(kind, i + 1, text => JSON.parse(text)));
   assert.deepEqual(attempts.map(x => x.failure), ["length", "silent_thinking", "truncated", "http", "invalid"]);
   assert.equal(attempts[3].httpStatus, 503);
   assert.equal(attempts[0].firstOutputMs, undefined);

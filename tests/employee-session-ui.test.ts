@@ -35,6 +35,10 @@ test("review timing distinguishes a transport reply, an actual check, stale resu
   const { reviewTiming, dispose } = mount(async () => ({}));
   const row = { section: 1, precheck: true, outcome: "received", inputChars: 30, elapsedMs: 1000 };
   assert.doesNotMatch(reviewTiming(row), /已核实/);
+  const format = reviewTiming({ ...row, read: 3, formatRound: 2,
+    formatIssue: { field: "REFS", line: 3, reason: "changed", action: "stopped" } });
+  assert.match(format, /判定纠错停止.*第 3 行 REFS.*原判定或依据被改写.*第 2 轮判定纠错/);
+  assert.doesNotMatch(format, /次补读/);
   assert.match(reviewTiming({ ...row, precheckResult: "checked", verifiedReceipts: 2 }), /核实回执 2 条/);
   assert.match(reviewTiming({ ...row, precheckResult: "gaps" }), /发现缺口/);
   assert.match(reviewTiming({ ...row, precheckResult: "superseded" }), /结果已过期/);

@@ -70,13 +70,18 @@ const reviewFailure = {
   context: "上下文不足", http: "上游请求错误", upstream: "上游异常",
 };
 const precheckResults = { checked: "已核实", gaps: "发现缺口", superseded: "结果已过期", unsupported: "缺少回执依据" };
+const formatActions = { normalized: "已整理判定格式", discarded: "已忽略无效辅助记录", correcting: "请求判定纠错", stopped: "判定纠错停止" };
+const formatReasons = { end: "缺少结束标记", control: "非法控制字符", count: "记录数超限", fields: "字段格式错误",
+  duplicate: "记录重复", conflict: "判定与记录冲突", missing: "缺少必要字段", pair: "记录不配对", changed: "原判定或依据被改写" };
 function reviewTiming(a) {
+  const issue = a.formatIssue;
   if (a.outcome === "reused") return "第 " + a.section + " 段 · " + reviewOutcomes.reused;
   const seconds = ms => ms == null ? "无" : (ms / 1000).toFixed(2) + " 秒";
   return [
     (a.precheck ? "预审第 " + a.section + " 批" : "第 " + a.section + " 段") + (a.retry ? "重试" : ""),
     a.backup ? "备用模型" : !a.precheck && "主模型", a.model, reviewOutcomes[a.outcome],
-    a.readCorrection ? "补读纠错 · " + reviewFailure[a.readCorrection] : a.read && "第 " + a.read + " 次补读",
+    issue && formatActions[issue.action] + " · 第 " + issue.line + " 行 " + issue.field + " " + formatReasons[issue.reason],
+    a.formatRound ? "第 " + a.formatRound + " 轮判定纠错" : a.readCorrection ? "补读纠错 · " + reviewFailure[a.readCorrection] : a.read && "第 " + a.read + " 次补读",
     a.referenceRepair && "引用修复", a.finishReason && "上游结束原因 " + a.finishReason,
     a.failure && a.failure === a.readCorrection ? "连续三次补读无效，已暂停" : reviewFailure[a.failure], a.httpStatus && "HTTP " + a.httpStatus,
     (a.emptyRecovery || a.reducedThinking) && "空结论恢复", a.verdict === "passed" && "本段通过", a.verdict === "gaps" && "本段缺证",

@@ -537,3 +537,133 @@ test("corrective turns do not authorize omitted receipts, re-vote a refusal or e
     assert.equal(calls,mode === "limit" ? 13 : 2);
   }
 });
+
+const approved = "REVIEW\tPASS\nBASIS\treceipts\nREFS\tR1\nEND";
+const refused = "REVIEW\tFAIL\nBASIS\treceipts\nREFS\nMISSING\t核实单位\nEND";
+async function simulateVerdict(t: TestContext, replies: string[], long = false, backup = false) {
+  const { root, store, task, parent } = await fixture(t);
+  root.modelTextV1 = true;
+  const calls: {input:string; history:Message[]; standby?:string; session:boolean}[] = [];
+  const attempts: ReviewAttempt[] = [];
+  const redactor = new Redactor();
+  redactor.add("private-value");
+  const review = new DeliveryReview(store, root, parent.signal, async (input,_signal,_retry,progress) => {
+    calls.push({ input, history: progress.turn?.history ?? progress.formatHistory ?? [],
+      standby: progress.backupModel, session: !!progress.turn });
+    if (backup && calls.length === 1) throw Error("outage");
+    return replies.shift() ?? "unexpected";
+  }, redactor, "primary", "standby");
+  const rows: Message[] = [{role:"tool",seq:1,name:"read",text:"inventory" + (long ? "x".repeat(9000) : "")}];
+  const result = await review.check(task,rows,delivery,attempts);
+  return { result, calls, attempts };
+}
+
+test("fixed tokens are normalized locally and broken optional records never erase a refusal", async t => {
+  const fixed = await simulateVerdict(t,["REVIEW PASS\nBASIS receipts\nREFS R1 R1\nEND"]);
+  assert(fixed.result.passed);
+  assert.equal(fixed.calls.length,1);
+  assert.equal(fixed.attempts[0].formatIssue?.action,"normalized");
+  const bad = await simulateVerdict(t,["REVIEW PASS\nBASIS receipts\nREFS R99 R99\nEND"]);
+  assert(!bad.result.passed);
+  const broken = refused.replace("END","MISSING\t补充出处\nFACT\t局部内容\tR1\nLIMIT\t3\t遗漏\nREPAIR\t7\t原文\nVERIFIED_CLAIM\tbad\nEND");
+  const { result, calls, attempts } = await simulateVerdict(t,[broken]);
+  assert.deepEqual(result.missing,["核实单位","补充出处"]);
+  assert(!result.passed && !("interim" in result && result.interim));
+  assert.equal(calls.length,1);
+  assert.equal(attempts[0].formatIssue?.action,"discarded");
+  assert.equal(attempts[0].verdict,"gaps");
+});
+
+test("a short verdict can only confirm the exact records and gets at most two corrections", async t => {
+  const cut = approved.slice(0,-4);
+  const ok = await simulateVerdict(t,[cut,cut,approved]);
+  assert(ok.result.passed);
+  assert.equal(ok.calls.length,3);
+  assert(ok.calls.every(c => !c.session && !c.standby));
+  assert.deepEqual(ok.calls[2].history.map(m=>m.text),[ok.calls[0].input,cut,ok.calls[1].input,cut]);
+  assert.deepEqual(ok.attempts.map(a=>a.formatRound),[undefined,1,2]);
+  const capped = await simulateVerdict(t,[cut,cut,cut,approved]);
+  assert(!capped.result.passed);
+  assert.equal(capped.calls.length,3);
+  assert.match(capped.result.missing[0],/第 4 行 END/);
+  const altered = await simulateVerdict(t,[cut,approved.replace("R1","R2"),approved]);
+  assert(!altered.result.passed);
+  assert.equal(altered.calls.length,2);
+  assert.equal(altered.attempts.at(-1)?.formatIssue?.reason,"changed");
+});
+
+test("format correction on standby retains the snapshot and cannot issue reads or reverse a refusal", async t => {
+  const bare = refused.replace("MISSING\t核实单位\n","");
+  const { result, calls, attempts } = await simulateVerdict(t,["READ main#1 0",bare,refused],true,true);
+  assert.deepEqual(result.missing,["核实单位"]);
+  assert.deepEqual(calls.map(c=>c.standby),[undefined,"standby","standby","standby"]);
+  assert(calls.every(c=>c.session));
+  assert.deepEqual(calls[3].history.map(m=>m.text),[calls[1].input,"READ main#1 0",calls[2].input,bare]);
+  assert.equal(attempts.at(-1)?.formatRound,1);
+  for (const replacement of [approved,"READ main#1 0","FIND inventory",refused.replace("REFS","REFS\tR1")]) {
+    const bad = await simulateVerdict(t,[bare,replacement,approved],true);
+    assert(!bad.result.passed);
+    assert.equal(bad.calls.length,2);
+    assert.equal(bad.attempts.at(-1)?.failure,"invalid_shape");
+  }
+});
+
+test("ambiguous or sensitive text fails closed with bounded diagnostics and no judge rotation", async t => {
+  for (const reply of [approved.replace("END","MISSING\tprivate-value\nEND"), approved.replace("END","private-value\tbad\nEND"),
+    refused.replace("END","APPROVE_MEMORY\tprivate-value\nEND"), refused.replace("核实单位\nEND","private-value"),
+    refused.replace("END","REVIEW\tPASS\nEND"),approved.replace("END","FACT\tbad\nEND")]) {
+    const { result, calls, attempts } = await simulateVerdict(t,[reply,approved]);
+    assert(!result.passed);
+    assert.equal(calls.length,1);
+    assert.equal(attempts[0].formatIssue?.action,"stopped");
+    assert.doesNotMatch(JSON.stringify([attempts,result.missing]),/private-value/);
+  }
+});
+
+test("a verified original sentence can use an omitted source fetched via FIND without granting a pass", async t => {
+  const { root, store, task, parent } = await fixture(t);
+  root.modelTextV1 = true;
+  const fact = "第一份共有七条。";
+  const proposal = {...delivery,body:fact+"\n其余待核对。"};
+  const rows: Message[] = Array.from({length:42},(_,i)=>({
+    role:"tool",seq:i+1,name:"read",text:i===0 ? "UNIQUE "+fact : "inventory "+i,
+  }));
+  const packets:any[]=[];
+  const review = new DeliveryReview(store,root,parent.signal,async raw=>{
+    const p=fixturePacket(raw);
+    packets.push(p);
+    if(packets.length===1)return "FIND UNIQUE";
+    if(packets.length===2)return refused.replace("END","VERIFIED_CLAIM\t"+fact+"\t"+p.snapshotRead.hits[0].cite+"\nEND");
+    return approved.replace("R1",p.receipts.find((r:any)=>r.ref==="main#1").cite);
+  },new Redactor());
+  assert.deepEqual((await review.check(task,rows,proposal)).missing,["核实单位"]);
+  assert(!packets[0].receipts.some((p:any)=>p.ref==="main#1"));
+  rows.push({role:"tool",seq:43,name:"read",text:"独立新增记录"});
+  assert(!(await review.check(task,rows,proposal)).passed);
+  assert.deepEqual(packets[2].unchangedClaims,[{text:fact,refs:["main#1"]}]);
+  assert.deepEqual(packets[2].newRefs,["main#43"]);
+});
+
+test("a previous gap locates hidden original text without counting it as fresh evidence", async t => {
+  const { root, store, task, parent } = await fixture(t);
+  const marker = "批次AB2490";
+  const proposal = {...delivery,body:marker+"数量待核实。"};
+  const rows: Message[] = [{role:"tool",seq:1,name:"read",text:"a".repeat(7000)+marker+" 共 54 件"+"z".repeat(7000)}];
+  const packets:any[]=[];
+  const review = new DeliveryReview(store,root,parent.signal,async raw=>{
+    const p=JSON.parse(raw);
+    packets.push(p);
+    return packets.length===1 ? JSON.stringify({passed:false,basis:"receipts",refs:[],missing:["请核实“"+marker+"”的数量"]})
+      : JSON.stringify({passed:true,basis:"receipts",refs:["main#1"],missing:[]});
+  },new Redactor());
+  assert(!(await review.check(task,rows,proposal)).passed);
+  assert(!(await review.check(task,rows,proposal)).passed);
+  assert.equal(packets.length,1);
+  assert.doesNotMatch(JSON.stringify(packets[0].receipts),/共 54 件/);
+  rows.push({role:"tool",seq:2,name:"read",text:"补充说明"});
+  assert(!(await review.check(task,rows,proposal)).passed);
+  const old=packets[1].receipts.find((p:any)=>p.ref==="main#1");
+  assert.match(old.gapExcerpt,/批次AB2490 共 54 件/);
+  assert(old.gapExcerpt.length<=520);
+  assert.deepEqual(packets[1].newRefs,["main#2"]);
+});

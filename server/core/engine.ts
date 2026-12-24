@@ -2940,7 +2940,7 @@ export class Engine {
           progress.select(selection);
           const judge = await this.catalog.resolve(await this.config(session!), selection);
           signal.throwIfAborted();
-          const messages: Message[] = [...(progress.turn?.history || []), { role: "user", text: input }];
+          const messages: Message[] = [...(progress.turn?.history ?? progress.formatHistory ?? []), { role: "user", text: input }];
           if (progress.recoveryHint) messages.push({ role: "user", text: progress.recoveryHint });
           const rules = sessionUsesModelText(session)
             ? (repair ? REFERENCE_REPAIR_TEXT_RULES : previewOnly ? CODING_PREVIEW_TEXT_RULES : DELIVERY_REVIEW_TEXT_RULES)

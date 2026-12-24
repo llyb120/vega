@@ -5,8 +5,9 @@ import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
 import { buildCodeCheckpointLedger, checkCoverage, isSuccessfulObservation } from "./agent-phase";
 import { buildCoverageSummary, receiptDigest, type Coverage } from "./coverage";
 import {
-  browserMatches, citedSources, receiptNamespaces, isSource, linkEvidence, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, type ReviewFile,
+  browserMatches, gapExcerpts, citedSources, receiptNamespaces, isSource, linkEvidence, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, type ReviewFile,
 } from "./delivery-evidence";
+import { recoverVerdict } from "./review-verdict";
 import { ReviewWindow, REVIEW_SESSION_RULES } from "./review-session";
 import { ReviewDecisionError, ReviewRequests, type ReviewRequest, type ReviewAttempt } from "./review-requests";
 import { CITATION_RULE, CITATION_TEXT_RULE, ReviewReferences } from "./review-references";
@@ -1159,6 +1160,12 @@ export class DeliveryReview {
     const trackClaims = this.session.asyncCoordinator &&
       jobs.length === 1 && !scope.length && !unresolved.length && !delivery.waived.length && !delivery.waivedStages?.length &&
       !delivery.prospectivePartial && !delivery.memoryCandidates?.length && !delivery.files.length;
+    const gapHits = trackClaims && !coding && priorGaps?.length
+      ? gapExcerpts(priorGaps, [delivery.summary, reportText, evidence].join("\n"),
+          proofs.filter(p => !p.navigationError && !scopedSources.has(p.ref.split("#")[0])), raw, this.redact)
+      : new Map<Proof, string>();
+    // `additions` is frozen above. Old context cannot satisfy a new-proof requirement.
+    if (delta) for (const p of gapHits.keys()) if (!selected.includes(p)) selected.push(p);
     const verified: ReviewedClaim[] = [];
     const previousClaims = trackClaims && previous && previous.fileKey === fileKey &&
       digest(previous.caveats || []) === digest(delivery.caveats || [])
@@ -1238,7 +1245,9 @@ export class DeliveryReview {
       const samples = [...new Set([...required, ...matches.keys(), ...perPage.keys(), ...group.slice(-24).reverse()])]
         .slice(0, compact ? Math.max(16, required.size) : split ? Math.max(12, required.size) : Math.max(24, direct.length + pageSamples.length));
       for (const p of anchors.keys()) if (group.includes(p) && !samples.includes(p)) samples.push(p);
-      const allowed = new Set(samples.filter(p => isSource(p) && !p.navigationError).map(p => p.ref));
+      for (const p of gapHits.keys()) if (!samples.includes(p)) samples.push(p);
+      const eligible = (p: Proof) => isSource(p) && !p.navigationError && !scopedSources.has(p.ref.split("#")[0]);
+      const allowed = new Set(samples.filter(eligible).map(p => p.ref));
       const currentText = body || delivery.summary;
       const allNewShown = !delta || additionsOnly.every(p => samples.includes(p));
       const unchanged = allNewShown ? reviewedClaims(previousClaims, currentText, allowed) : [];
@@ -1392,7 +1401,13 @@ export class DeliveryReview {
         ...(linked.size || failures.length || samples.some(p => p.completedFor) ? {
           receiptGuide: "m00042 对应 main#42，非相邻消息。completedFor 是已完成命令的启动或等待编号，只引用实际结果的 cite。requestedUrls 为请求参数，receivedAt 为回执入库时间，不能当作逐页成功或精确抓取时刻。navigationError 仅可证明访问异常。按每条原文实际内容核对，编号有误时指出正确来源。",
         } : {}),
-        receipts: citations.label(observations.map(p => pageRefs.has(p.ref) ? {...p,browserCheck:true} : p)),
+        receipts: citations.label(observations.map((p, i) => {
+          const excerpt = gapHits.get(samples[i]);
+          const item = pageRefs.has(p.ref) ? { ...p, browserCheck: true } : p;
+          if (!excerpt || (typeof p.result === "string" && p.result.includes(excerpt))) return item;
+          return { ...item, gapExcerpt: excerpt };
+        })),
+        ...(gapHits.size && { gapGuide: "gapExcerpt 为同一回执中与旧缺口相关的原文，须核对上下文，不代表已核实或新增证据。" }),
         omitted: group.length - samples.length,
         ...(priorGaps && { priorGaps,
           revisionRule: "优先核对上次缺口、补证和受影响结论。仍按新正文和原始回执核对整体要求。可删除无依据的附加结论，用户要求的工作仍须有证据，改写不算补证。" }),
@@ -1436,6 +1451,7 @@ export class DeliveryReview {
       const include = (proof: Proof) => {
         if (!samples.includes(proof)) samples.push(proof);
         valid.add(proof.ref);
+        if (eligible(proof)) allowed.add(proof.ref);
         shown.add(proof.ref);
         return citations.include(proof.ref, samples.length);
       };
@@ -1444,8 +1460,14 @@ export class DeliveryReview {
       if (hit) attempts.push({ section: index + 1, outcome: "reused", retry: false, inputChars: 0, elapsedMs: 0 });
       const parsed: Decision = hit ? { passed: true, basis: hit.answer ? "answer" : "receipts", refs: hit.refs, missing: [] }
         : await requests.decide(modelText ? renderModelText(input) : JSON.stringify(input), index + 1,
-          async reply => {
-            const fields = decisionFields(reply, citations, modelText);
+          async (reply, format) => {
+            let fields;
+            try { fields = decisionFields(reply, citations, modelText); }
+            catch (error) {
+              if (!modelText || !(error instanceof ReviewDecisionError) || !error.detail) throw error;
+              const fixed = await recoverVerdict(reply, error.detail, format, this.redact, currentSources);
+              fields = decisionFields(fixed, citations, true);
+            }
             fields.refs = await citations.repair(fields.refs, valid, packet => requests.repairReferences(packet, index + 1), modelText);
             const decision = parseDecision(fields, valid, resolvedScope(), prior.instruction);
             if (decision.passed && unresolved.length && (!Array.isArray(fields.acceptedLimits) ||

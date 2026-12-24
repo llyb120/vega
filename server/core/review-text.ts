@@ -13,11 +13,29 @@ export const PREVIEW_TEXT_FORMAT = "严格只输出纯文本协议，不使用 J
 export const REPAIR_TEXT_FORMAT = "严格只输出纯文本协议：首行 REFERENCES，每个分组一行 GROUP 后接 TAB 分隔的 R 编号，最后一行 END。含义不明只返回 REFERENCES\nEND，不输出其他内容。";
 
 const fail = ():never => { throw new ReviewDecisionError("invalid_shape"); };
+
+// Only fixed fields and failure classes may escape the parser. In particular,
+// never include an unknown record name or the model's prose in diagnostics.
+const records = ["REVIEW","BASIS","REFS","MISSING","REPAIR","VERIFIED_CLAIM","FACT","LIMIT",
+  "EXCLUDED","RESOLVED","APPROVE_MEMORY","ACCEPT_LIMIT","END"] as const;
+type RecordName = typeof records[number];
+export type ShapeIssue = {
+  field: RecordName | "record"; line: number;
+  reason: "end" | "control" | "count" | "fields" | "duplicate" | "conflict" | "missing" | "pair" | "changed";
+};
+function shape(line: number, field: string, reason: ShapeIssue["reason"]): never {
+  throw new ReviewDecisionError("invalid_shape", {
+    line, field: records.includes(field as RecordName) ? field as RecordName : "record", reason,
+  });
+}
 const rows = (raw: string): string[][] => {
   const lines = raw.replace(/\r\n/g,"\n").replace(/\n$/,"").split("\n");
-  if(lines.pop()!=="END" || !lines.length || lines.length>2048) return fail();
-  return lines.map(line=>{
-    if(/[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(line)) return fail();
+  if (lines.length > 2049) return shape(2049, "record", "count");
+  if (lines.at(-1) !== "END") return shape(lines.length + 1, "END", "end");
+  lines.pop();
+  if (!lines.length) return shape(1, "REVIEW", "missing");
+  return lines.map((line, i)=>{
+    if(/[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(line)) return shape(i+1, "record", "control");
     return line.split("\t");
   });
 };
@@ -61,33 +79,51 @@ const limit = (parts:string[]):Limit=>{
 
 export function parseReviewText(raw:string):Record<string,any>{
   const [header,basis,refs,...extra]=rows(raw);
-  if(!header || !basis || !refs) return fail();
-  fields(header,2);fields(basis,2);
-  if(header[0]!=="REVIEW" || !["PASS","FAIL"].includes(header[1]) ||
-     basis[0]!=="BASIS" || !["receipts","answer"].includes(basis[1]) ||
-     refs[0]!=="REFS" || refs.slice(1).some(r=>!r.trim())) return fail();
+  if (header?.length !== 2 || header[0] !== "REVIEW" || !["PASS","FAIL"].includes(header[1]))
+    return shape(1, "REVIEW", "fields");
+  if (basis?.length !== 2 || basis[0] !== "BASIS" || !["receipts","answer"].includes(basis[1]))
+    return shape(2, "BASIS", "fields");
+  if (refs?.[0] !== "REFS" || refs.slice(1).some(r=>!r.trim())) return shape(3, "REFS", "fields");
+  if (!unique(refs.slice(1), x=>x)) return shape(3, "REFS", "duplicate");
   const passed=header[1]==="PASS";
   const missing:string[]=[],excluded:{id:string;quote:string}[]=[],resolved:{id:string;refs:string[]}[]=[],
     repairs:{index:number;quote:string}[]=[],acceptedLimits:string[]=[],approvedMemories:string[]=[],
     verifiedClaims:Entry[]=[],facts:Entry[]=[],limits:Limit[]=[];
-  for(const [type,...args] of extra) switch(type){
-    case "MISSING":fields(args,1);missing.push(prose(args[0]));break;
-    case "EXCLUDED":if(!passed)return fail();fields(args,2);excluded.push({id:label(args[0]),quote:prose(args[1])});break;
-    case "RESOLVED":if(!passed)return fail();if(!unique(args.slice(1),x=>x))return fail();resolved.push({id:label(args[0]||""),refs:shortRefs(args.slice(1))});break;
-    case "REPAIR":if(passed)return fail();fields(args,2);repairs.push({index:positive(args[0]),quote:prose(args[1])});break;
-    case "ACCEPT_LIMIT":if(!passed)return fail();fields(args,1);acceptedLimits.push(label(args[0]));break;
-    case "APPROVE_MEMORY":if(!passed)return fail();fields(args,1);approvedMemories.push(label(args[0]));break;
-    case "VERIFIED_CLAIM":verifiedClaims.push(fact(args));break;
-    case "FACT":if(passed)return fail();facts.push(fact(args));break;
-    case "LIMIT":if(passed)return fail();limits.push(limit(args));break;
-    default:return fail();
+  const seen = new Set<string>();
+  const last = new Map<string,number>();
+  for (const [i, [type,...args]] of extra.entries()) {
+    const line = i + 4;
+    last.set(type, line);
+    if ((passed ? ["MISSING","REPAIR","FACT","LIMIT"] : ["EXCLUDED","RESOLVED","ACCEPT_LIMIT","APPROVE_MEMORY"]).includes(type))
+      return shape(line, type, "conflict");
+    try {
+      switch (type) {
+        case "MISSING":fields(args,1);missing.push(prose(args[0]));break;
+        case "EXCLUDED":fields(args,2);excluded.push({id:label(args[0]),quote:prose(args[1])});break;
+        case "RESOLVED":if(!unique(args.slice(1),x=>x))return fail();resolved.push({id:label(args[0]||""),refs:shortRefs(args.slice(1))});break;
+        case "REPAIR":fields(args,2);repairs.push({index:positive(args[0]),quote:prose(args[1])});break;
+        case "ACCEPT_LIMIT":fields(args,1);acceptedLimits.push(label(args[0]));break;
+        case "APPROVE_MEMORY":fields(args,1);approvedMemories.push(label(args[0]));break;
+        case "VERIFIED_CLAIM":verifiedClaims.push(fact(args));break;
+        case "FACT":facts.push(fact(args));break;
+        case "LIMIT":limits.push(limit(args));break;
+        default: return shape(line, type, "fields");
+      }
+    } catch (e) {
+      if (!(e instanceof ReviewDecisionError) || e.detail) throw e;
+      return shape(line, type, "fields");
+    }
+    const key = type === "MISSING" ? missing.at(-1) : type === "REPAIR" ? JSON.stringify(repairs.at(-1)) :
+      type === "VERIFIED_CLAIM" ? verifiedClaims.at(-1)?.text : type === "FACT" ? facts.at(-1)?.text : args[0];
+    const id = JSON.stringify([type === "RESOLVED" ? "EXCLUDED" : type, key]);
+    if (seen.has(id)) return shape(line, type, "duplicate");
+    seen.add(id);
+    if (type === "LIMIT" && limits.at(-1)!.index !== limits.length) return shape(line, type, "pair");
   }
-  if(!unique(missing,x=>x) || !unique([...excluded,...resolved],x=>x.id) ||
-     !unique(repairs,x=>x.index+"\t"+x.quote) || !unique(acceptedLimits,x=>x) || !unique(approvedMemories,x=>x) ||
-     !unique(verifiedClaims,x=>x.text) || !unique(facts,x=>x.text) ||
-     !unique(refs.slice(1),x=>x) || passed!==(missing.length===0) || repairs.some(r=>r.index>missing.length) ||
-     limits.some((l,i)=>l.index!==i+1) || (!!facts.length!==!!limits.length) ||
-     (limits.length && limits.length!==missing.length))return fail();
+  if (!passed && !missing.length) return shape(4, "MISSING", "missing");
+  if (repairs.some(r=>r.index>missing.length)) return shape(last.get("REPAIR")!, "REPAIR", "pair");
+  if (!!facts.length !== !!limits.length || (limits.length && limits.length !== missing.length))
+    return shape(last.get("LIMIT") ?? last.get("FACT")!, limits.length ? "LIMIT" : "FACT", "pair");
   return {passed,basis:basis[1],refs:refs.slice(1),missing,
     ...(excluded.length&&{excluded}),...(resolved.length&&{resolved}),
     ...(repairs.length&&{repairs}),...(acceptedLimits.length&&{acceptedLimits}),
