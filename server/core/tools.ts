@@ -1,3 +1,5 @@
+import { reviewAnswer } from "./review-input";
+import { scheduleRules, standingAnswer } from "../../shared/schedule-supplements";
 import { renderModelText, usesModelText } from "./model-protocol";
 import { beijingDateTime } from "../../shared/time";
 import { VIDEO_PREFIX_BYTES } from "../../shared/transport-stream.js";
@@ -1689,23 +1691,36 @@ export class Tools {
         ? await emp.findTask(foundTask.scheduleTemplateId).catch(() => undefined)
         : undefined;
       const rootId = this.session.phaseParent || this.session.id;
-      const parentMessages = await this.engine.store.messages(rootId);
+      const active = scheduleRules(scheduleTemplate?.scheduleSupplements || []).active;
+      const snapshot = foundTask.scheduleTemplateId && reviewAnswer(foundTask);
+      const parentMessages = snapshot ? [] : await this.engine.store.messages(rootId);
       // Deduplicate identical recurring-wake answers while preserving the order of latest occurrences.
       const seenAnswers = new Set<string>();
       const dedupedAnswers: string[] = [];
+      // A scheduled run carries a complete snapshot. Older user inputs may
+      // still quote retired instructions and must not guide credential use.
+      if (snapshot) {
+        const prefix = standingAnswer(active);
+        const local = snapshot === prefix || snapshot.startsWith(prefix + "\n") ? snapshot.slice(prefix.length) : snapshot;
+        const snippet = local.trim().slice(-400);
+        if (snippet) {
+          seenAnswers.add(snippet);
+          dedupedAnswers.push(snippet);
+        }
+      }
       for (let i = parentMessages.length - 1; i >= 0 && dedupedAnswers.length < 3; i--) {
         const raw = parentMessages[i].role === "user" && typeof parentMessages[i].taskInput?.answer === "string"
           ? parentMessages[i].taskInput!.answer!.trim()
           : "";
-        if (!raw) continue;
+        if (!raw || (active.length && raw.startsWith("[定时模板长期补充]\n"))) continue;
         const snippet = raw.slice(-400);
         if (seenAnswers.has(snippet)) continue;
         seenAnswers.add(snippet);
         dedupedAnswers.push(snippet);
       }
       dedupedAnswers.reverse();
-      if (Array.isArray(scheduleTemplate?.scheduleSupplements) && scheduleTemplate.scheduleSupplements.length) {
-        for (const rawSup of scheduleTemplate.scheduleSupplements.slice(-3)) {
+      if (active.length) {
+        for (const rawSup of active.slice(-3)) {
           const snippet = String(rawSup || "").trim().slice(-400);
           if (!snippet || seenAnswers.has(snippet) || baseTask.includes(snippet)) continue;
           seenAnswers.add(snippet);

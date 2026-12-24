@@ -1274,6 +1274,24 @@ export class DeliveryReview {
       for (const p of gapHits.keys()) if (!samples.includes(p)) samples.push(p);
       const extraBrowser = new Set([...browserHits.keys()].filter(p => !samples.includes(p)));
       samples.push(...extraBrowser);
+      // For a large single-turn schedule, index older background observations
+      // instead of issuing citations for incidental command previews. Keep
+      // all mandatory, linked, failed and recent evidence in the first packet.
+      const background: (Pick<Proof, "ref" | "tool" | "target" | "compound" | "processExit"> & { preview: string })[] = [];
+      if (task.scheduleTemplateId && useSession && trackClaims && !coding && !delta && !priorGaps?.length &&
+          !mainInventory && !inventories.size && !phases.length && group.length > 24) {
+        const recent = new Set(group.slice(-6));
+        for (let i = samples.length - 1; i >= 0 && background.length < 6; i--) {
+          const p = samples[i];
+          if (required.has(p) || recent.has(p) || matches.has(p) || gapHits.has(p) || anchors.has(p) ||
+              !isSource(p) || p.completedFor || p.covers?.length || p.pinnedGit || p.probes?.length ||
+              (p.processExit !== undefined && p.processExit !== 0) ||
+              (p.tool !== "read" && p.tool !== "bash") || p.result.length < 240) continue;
+          background.push({ ref: p.ref, tool: p.tool, target: p.target, compound: p.compound, processExit: p.processExit,
+            preview: p.result.slice(0, 64) + "…" + p.result.slice(-48) });
+          samples.splice(i, 1);
+        }
+      }
       // Only the selected delta will be sent. Do not issue IDs for background
       // samples omitted from this packet, even if a judge guesses their ordinals.
       if (resume) samples.splice(0, samples.length, ...additions!);
@@ -1333,7 +1351,7 @@ export class DeliveryReview {
         }
         if (whole.has(p) && full) {
           shown.add(p.ref);
-          return { ...p, result: full, ...(!linked.has(p) && { match }) };
+          return { ...p, result: full, ...(!linked.has(p) && { match: task.scheduleTemplateId && match ? { terms: match.terms } : match }) };
         }
         if (sectionCited.has(p)) shown.add(p.ref);
         // Keep original rendered rows, including their URL and title. A screenshot
@@ -1386,6 +1404,7 @@ export class DeliveryReview {
         ...goal,
         ...(useSession && { snapshot: {
           pages: parts.length, receipts: group.length, readGuide: READ_GUIDE,
+          ...(background.length && { background, backgroundRule: "目录预览不可作证。涉及结论或冲突时用 READ 加 ref 和偏移量补读原文，再引用返回的 cite。" }),
           directory: snapshotPages.slice(Math.max(0, index - 3), index + 5),
           ...(large && start > 0 && index - start < depth && {
             precedingExcerpts: pageExcerpts.slice(Math.max(0, index - depth), start),

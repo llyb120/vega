@@ -278,6 +278,21 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
           stepCardCount: tabsHost.querySelectorAll('.task-artifacts-pane .step-outputs > .step-output').length,
         };
 
+        const scheduleHost = document.createElement("div");
+        document.body.appendChild(scheduleHost);
+        const scheduleApp = createVaporApp(TaskDetail, {
+          task: { id: "template", text: "核对目录", status: "deferred", createdAt: Date.now(),
+            schedule: { repeat: { kind: "interval", everyMinutes: 30 }, dueAt: Date.now() + 60000 },
+            scheduleSupplementHistory: ["已归档"], scheduleSupplements: ["旧目录", "替换全部长期补充：新目录", "按日期排序"] },
+          readonly: true,
+        });
+        scheduleApp.mount(scheduleHost);
+        await nextTick();
+        const ruleGroups = [...scheduleHost.querySelectorAll(".schedule-supplements")].map(group =>
+          [...group.querySelectorAll("li")].map(item => item.textContent.trim()));
+        scheduleApp.unmount();
+        scheduleHost.remove();
+
         // 1b. Progressive requirement TaskDetail exposes 意图 as 2nd tab (详情 | 意图 V2 | 产物 4 | 浏览器) showing every version card & correction
         const reqHost = document.createElement('div');
         reqHost.className = 'box';
@@ -613,7 +628,7 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
         scopeApp.unmount();
 
         document.querySelector('#result').textContent = JSON.stringify({
-          tabViewCheck,
+          tabViewCheck, ruleGroups,
           progTabCheck,
           historyCheck,
           emptyPaneVisible,
@@ -677,6 +692,7 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
     assert(body && body !== "pending", "fixture must complete");
     const parsed = JSON.parse(body);
     assert.equal(parsed.error, undefined, parsed.error);
+    assert.deepEqual(parsed.ruleGroups, [["替换全部长期补充：新目录", "按日期排序"], ["已归档", "旧目录"]]);
     assert.deepEqual(parsed.tabViewCheck, {
       tabLabels: ["详情", "产物4", "浏览器"],
       artifactsSelected: true,

@@ -16,6 +16,7 @@ import TaskChainTree from "./TaskChainTree.vue";
 import ScheduleRunHistory from "./ScheduleRunHistory.vue";
 import { safeExternalUrl } from "../../shared/task-assist";
 import { formatBeijing } from "../../shared/time";
+import { scheduleRules } from "../../shared/schedule-supplements";
 import { formatRepeatLabel } from "../../shared/schedule-calendar";
 import {
   formatScheduleStatsSummary,
@@ -345,6 +346,10 @@ const childNextCheckAt = computed(() => {
 const childWaitCount = computed(() => {
   const raw = props.task?.waitCount || 0;
   return Number.isFinite(Number(raw)) && Number(raw) > 0 ? Number(raw) : 0;
+});
+const standingRules = computed(() => {
+  const { active, archived } = scheduleRules(props.task?.scheduleSupplements || []);
+  return { active, archived: [...(props.task?.scheduleSupplementHistory || []), ...archived] };
 });
 const scheduleAuditRows = computed(() =>
   Array.isArray(props.task?.scheduleAudit) ? [...props.task.scheduleAudit].reverse() : [],
@@ -830,10 +835,18 @@ async function runScheduleAction(action) {
         <span class="banner-link">查看本次运行<Icon name="right" :size="13" /></span>
       </button>
 
-      <details v-if="task.scheduleSupplements?.length" class="schedule-supplements">
-        <summary>已生效的长期补充指令（{{ task.scheduleSupplements.length }} 条，后续每次触发自动继承）</summary>
+      <details v-if="standingRules.active.length" class="schedule-supplements">
+        <summary>已生效的长期补充指令（{{ standingRules.active.length }} 条，后续每次触发自动继承）</summary>
+        <p class="hint">要整体更新，请在定时模板上发送「替换全部长期补充：」并写明完整新要求。普通补充会继续累加。</p>
         <ol>
-          <li v-for="(item, idx) in task.scheduleSupplements" :key="idx">{{ item }}</li>
+          <li v-for="(item, idx) in standingRules.active" :key="idx">{{ item }}</li>
+        </ol>
+      </details>
+
+      <details v-if="standingRules.archived.length" class="schedule-supplements">
+        <summary>已被覆盖的长期补充（{{ standingRules.archived.length }} 条，仅供查阅）</summary>
+        <ol>
+          <li v-for="(item, idx) in standingRules.archived" :key="idx">{{ item }}</li>
         </ol>
       </details>
 
@@ -1322,6 +1335,7 @@ async function runScheduleAction(action) {
 .child-wait-hint { margin: 0; color: var(--muted); font-size: 11.5px; }
 .schedule-supplements, .schedule-audit { font-size: 12px; color: var(--text-2); }
 .schedule-supplements summary, .schedule-audit summary { cursor: pointer; color: var(--muted); }
+.schedule-supplements li { white-space: pre-wrap; overflow-wrap: anywhere; }
 .schedule-supplements ol { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; }
 .schedule-audit-list { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
 .schedule-audit-item { display: grid; gap: 3px; padding: 7px 10px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); }
