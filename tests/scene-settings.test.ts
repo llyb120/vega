@@ -30,3 +30,30 @@ test("scene model search filters names, ids and variants without weakening the v
   assert.match(source, /selection\.model && !matchingEntries\(key, selection\.query\)\.some/, "filtering must retain the selected value");
   assert.match(source, /没有匹配的模型/);
 });
+
+test("delivery audit uses inline + backup model UI capped at 2 rows while mapping row 2 to audit_backup without activating legacy audit[1]", () => {
+  assert(!source.includes("交付审计备用模型"), "delivery audit backup must not render as a separate card");
+  const start = source.indexOf("function asRow("), end = source.indexOf("const entries =", start);
+  assert(start >= 0 && end > start);
+  const choices = { value: { audit: [] as Array<{ model: string }> } };
+  const { buildAuditChoices, auditSceneModels } = vm.runInNewContext(
+    source.slice(start, end) + "\n({ buildAuditChoices, auditSceneModels })",
+    { choices },
+  );
+  // Legacy extra entries in scenes.audit[1..] are ignored; only explicit audit_backup populates row 2.
+  assert.deepEqual(Array.from(buildAuditChoices({ audit: ["a/primary", "a/legacy-unused"] }), (r: any) => r.model), ["a/primary"]);
+  assert.deepEqual(
+    Array.from(buildAuditChoices({ audit: ["a/primary"], audit_backup: ["b/backup"] }), (r: any) => r.model),
+    ["a/primary", "b/backup"],
+  );
+  // Empty primary (auto-fallback to lightweight[0]) with explicit audit_backup preserves row positions.
+  const fallbackWithBackup = Array.from(buildAuditChoices({ audit: [], audit_backup: ["b/backup"] }), (r: any) => ({ model: r.model }));
+  assert.deepEqual(fallbackWithBackup, [{ model: "" }, { model: "b/backup" }]);
+  choices.value.audit = fallbackWithBackup;
+  assert.deepEqual(JSON.parse(JSON.stringify(auditSceneModels())), { audit: [], audit_backup: ["b/backup"] });
+
+  choices.value.audit = [{ model: "a/primary" }, { model: "b/backup" }];
+  assert.deepEqual(JSON.parse(JSON.stringify(auditSceneModels())), { audit: ["a/primary"], audit_backup: ["b/backup"] });
+  assert.match(source, /const maxSceneModels = \(key\) => key === "audit" \? 2 : Infinity;/);
+  assert.match(source, /v-if="choices\[key\]\.length < maxSceneModels\(key\)"/);
+});
