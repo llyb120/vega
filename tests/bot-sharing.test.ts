@@ -33,6 +33,25 @@ test("tag sections partition mixed chains and retain the original untagged layou
   assert.deepEqual(groups[0].source, [next]);
 });
 
+test("tag sections sort newer active iterations above older attention iterations and ended sections", () => {
+  const build = (items: any[]) => items.map((task) => ({ kind: "single", task }));
+  const olderAttention = { id: "t-1225-5", tag: "情报迭代1225", status: "waiting", createdAt: 1_000, progress: [{ at: 1_500, text: "待补充" }] };
+  const olderDone = { id: "t-1225-1", tag: "情报迭代1225", status: "done", createdAt: 500, finishedAt: 800 };
+  const newerDeferred = { id: "t-2701-1", tag: "情报迭代2701018", status: "deferred", createdAt: 1_200, progress: [{ at: 2_000, text: "等待外部结果" }] };
+  const endedNewerTag = { id: "t-1220-1", tag: "情报迭代1220", status: "done", createdAt: 2_500, finishedAt: 3_000 };
+  const endedUntagged = { id: "t-plain-1", status: "done", createdAt: 3_500, finishedAt: 4_000 };
+  const idleScheduleTpl = { id: "t-sched", tag: "日常巡检", status: "deferred", createdAt: 100, schedule: { dueAt: 9_000, repeat: { kind: "daily" } } };
+
+  // WorkPanel concatenates [...attention, ...running, ...waiting, ...history], placing olderAttention ahead of newerDeferred.
+  const visible = [olderAttention, newerDeferred, idleScheduleTpl, endedUntagged, endedNewerTag, olderDone];
+  const groups = tagGroups(visible, visible, build);
+  const tagOrder = [...new Set(groups.map((g: any) => g.tag))];
+  assert.deepEqual(tagOrder, ["情报迭代2701018", "情报迭代1225", "情报迭代1220", "日常巡检", ""]);
+  // Within 情报迭代1225, original intra-tag order (attention first, history after) is preserved.
+  const in1225 = groups.filter((g: any) => g.tag === "情报迭代1225").map((g: any) => g.task.id);
+  assert.deepEqual(in1225, ["t-1225-5", "t-1225-1"]);
+});
+
 test("read-only dialog previews retain presentation fields without paths or action payloads", () => {
   const preview = { id: "page", title: "页面", entry: "private", url: "/preview/page/", fileCount: 1, totalBytes: 512, createdAt: 0 };
   const [card] = dialogRow({ role: "assistant", text: "已完成", delivery: true, preview,
