@@ -14,7 +14,14 @@ export const REVIEW_SESSION_RULES = [
 ].join("\n");
 
 type Part = { body: string; file?: string };
-export type ReviewTurn = { history: Message[]; read: number };
+const READ_HINTS = {
+  read_duplicate: "本段已返回相同请求的结果。请核对历史中的原文，需要续读时使用 next，无 next 时不要重复读取。",
+  read_target: "本段没有这个可读目标。请使用目录中的非空页或成功回执的完整 ref。R 编号仅用于引用，也可用 FIND 搜索。",
+  read_offset: "偏移量超出原文范围。首次读取从 0 开始，续读只能使用返回的 next，无 next 表示已到末尾。",
+  read_format: "只返回一条单行指令，用空格分隔 READ、完整 ref 或页号、非负整数偏移量，或使用 FIND 加一个关键词。不要同时给出判定。",
+};
+export type ReadIssue = keyof typeof READ_HINTS;
+export type ReviewTurn = { history: Message[]; read: number; correction?: ReadIssue };
 const READ_SIZE = 4096;
 const MAX_READS = 12;
 
@@ -23,6 +30,8 @@ const MAX_READS = 12;
 export class ReviewWindow {
   private visited = new Set<string>();
   private retained = 0;
+  private consecutiveErrors = 0;
+  private correction?: ReadIssue;
   private exchanges: Message[] = [];
   private readonly lookup: Map<string, Proof>;
   crossRead = false;
@@ -36,7 +45,7 @@ export class ReviewWindow {
   }
 
   turn(): ReviewTurn {
-    return { history: [...this.prior, ...this.exchanges], read: this.visited.size };
+    return { history: [...this.prior, ...this.exchanges], read: this.visited.size, correction: this.correction };
   }
 
   private receipt(p: Proof, start: number, width: number) {
@@ -55,22 +64,24 @@ export class ReviewWindow {
     return { start, result: text.slice(start, end), next: end < text.length ? end : undefined };
   }
 
-  private read(command: string) {
+  private read(command: string): ReadIssue | Record<string, unknown> {
     const read = /^READ (\S{1,160}) (0|[1-9]\d{0,8})$/.exec(command);
     if (read) {
       const [, id, offset] = read;
       const start = Number(offset);
       if (/^P[1-9]\d*$/.test(id)) {
         const part = this.parts[Number(id.slice(1)) - 1];
-        if (!part || start >= part.body.length) return;
+        if (!part?.body.length) return "read_target";
+        if (start >= part.body.length) return "read_offset";
         this.crossRead = true;
         return { page: id, file: part.file && this.redact.text(part.file), ...this.slice(part.body, start, READ_SIZE) };
       }
       const proof = this.lookup.get(id);
-      return proof && this.receipt(proof, start, READ_SIZE);
+      if (!proof) return "read_target";
+      return this.receipt(proof, start, READ_SIZE) ?? "read_offset";
     }
     const find = /^FIND (.{1,160})$/.exec(command);
-    if (!find) return;
+    if (!find) return "read_format";
     const hits = [];
     for (const p of this.group) {
       if (!p.ok) continue;
@@ -86,17 +97,35 @@ export class ReviewWindow {
   async follow(input: string, reply: string) {
     const command = reply.trim();
     if (!/^(READ|FIND)\b/.test(command)) return;
-    if (this.visited.has(command) || this.visited.size >= MAX_READS) throw new ReviewDecisionError("read_limit");
+    // Each correction consumes a round, even when no evidence was returned.
+    // Keep the same 12-round ceiling and leave the last reply for the verdict.
+    const rounds = this.exchanges.length / 2;
+    if (rounds >= MAX_READS) throw new ReviewDecisionError("read_count");
     if (!(await this.current())) throw new ReviewDecisionError("invalid_scope");
-    const data = this.read(command);
-    if (!data) throw new ReviewDecisionError("read_limit");
-    this.visited.add(command);
-    const packet = { snapshotRead: data, readsLeft: MAX_READS - this.visited.size };
+    const data = this.visited.has(command) ? "read_duplicate" : this.read(command);
+    const readsLeft = MAX_READS - rounds - 1;
+    let packet: Record<string, unknown>;
+    let assistant: string;
+    if (typeof data === "string") {
+      if (++this.consecutiveErrors >= 3) throw new ReviewDecisionError(data);
+      this.correction = data;
+      // A malformed response may contain an arbitrary path, instructions or
+      // a mixed verdict. Never replay it or grant a cite for this turn.
+      assistant = "[本次补读指令无效]";
+      packet = { readError: data, readsLeft, hint: READ_HINTS[data],
+        instruction: (readsLeft ? "可更正后再补读，或" : "补读次数已用完，请") +
+          "根据已给材料按原协议判定。证据不足须明确退回。纠错提示不能作为证据。" };
+    } else {
+      this.consecutiveErrors = 0;
+      this.correction = undefined;
+      this.visited.add(command);
+      assistant = this.redact.text(command);
+      packet = { snapshotRead: data, readsLeft };
+    }
     const next = this.modelText ? renderModelText(packet) : JSON.stringify(packet);
-    this.exchanges.push({ role: "user", text: input }, { role: "assistant", text: this.redact.text(command) });
-    this.retained += next.length + command.length;
-    // Never silently drop a requested passage while its cite is still valid.
-    if (this.retained > 48000) throw new ReviewDecisionError("read_limit");
+    this.retained += next.length + assistant.length;
+    if (this.retained > 48000) throw new ReviewDecisionError("read_size");
+    this.exchanges.push({ role: "user", text: input }, { role: "assistant", text: assistant });
     return next;
   }
 }

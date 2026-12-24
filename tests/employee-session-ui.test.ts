@@ -41,6 +41,12 @@ test("review timing distinguishes a transport reply, an actual check, stale resu
   assert.match(reviewTiming({ ...row, precheck: false, outcome: "handoff" }), /备用模型/);
   assert.match(reviewTiming({ ...row, precheck: false, retry: true, backup: true, finishReason: "stop", outputTokens: 0 }),
     /备用模型.*上游结束原因 stop.*实际输出 0 tokens/);
+  const corrected = reviewTiming({ ...row, precheck: false, read: 1, readCorrection: "read_duplicate", verdict: "passed" });
+  assert.match(corrected, /补读纠错.*重复补读.*本段通过/);
+  assert.doesNotMatch(corrected, /第 1 次补读/);
+  assert.match(reviewTiming({ ...row, outcome: "failed", readCorrection: "read_target", failure: "read_target" }), /编号不可用.*连续三次补读无效/);
+  assert.match(reviewTiming({ ...row, outcome: "failed", failure: "read_offset" }), /补读偏移量越界/);
+  assert.match(reviewTiming({ ...row, outcome: "failed", failure: "read_limit" }), /补读重复、超限或材料无效/);
   dispose();
 });
 const rows = (count: number) => Array.from({ length: count }, (_, i) => ({ seq: i + 1, role: ["user", "assistant", "tool"][i % 3], text: `message ${i + 1}` }));

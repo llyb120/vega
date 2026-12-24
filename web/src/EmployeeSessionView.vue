@@ -61,7 +61,10 @@ const reviewOutcomes = {
 };
 const reviewFailure = {
   length: "输出额度耗尽", silent_thinking: "只有推理输出", empty: "无正文", invalid: "格式或引用无效",
-  read_limit: "补读重复、超限或材料无效", invalid_json: "无法读取 JSON 判定", invalid_shape: "判定字段缺失或矛盾",
+  read_limit: "补读重复、超限或材料无效",
+  read_duplicate: "重复补读", read_target: "页号或回执编号不可用", read_offset: "补读偏移量越界", read_format: "补读指令格式错误",
+  read_count: "补读轮次用尽", read_size: "补读字符数超限",
+  invalid_json: "无法读取 JSON 判定", invalid_shape: "判定字段缺失或矛盾",
   invalid_refs: "引用未提供或无效的回执", invalid_scope: "缺少范围变更原文或补查回执",
   truncated: "响应流中断", repetitive: "重复输出", byte_limit: "响应超限", thinking_limit: "推理超限",
   context: "上下文不足", http: "上游请求错误", upstream: "上游异常",
@@ -73,8 +76,9 @@ function reviewTiming(a) {
   return [
     (a.precheck ? "预审第 " + a.section + " 批" : "第 " + a.section + " 段") + (a.retry ? "重试" : ""),
     a.backup ? "备用模型" : !a.precheck && "主模型", a.model, reviewOutcomes[a.outcome],
-    a.read && "第 " + a.read + " 次补读", a.referenceRepair && "引用修复", a.finishReason && "上游结束原因 " + a.finishReason,
-    reviewFailure[a.failure], a.httpStatus && "HTTP " + a.httpStatus,
+    a.readCorrection ? "补读纠错 · " + reviewFailure[a.readCorrection] : a.read && "第 " + a.read + " 次补读",
+    a.referenceRepair && "引用修复", a.finishReason && "上游结束原因 " + a.finishReason,
+    a.failure && a.failure === a.readCorrection ? "连续三次补读无效，已暂停" : reviewFailure[a.failure], a.httpStatus && "HTTP " + a.httpStatus,
     (a.emptyRecovery || a.reducedThinking) && "空结论恢复", a.verdict === "passed" && "本段通过", a.verdict === "gaps" && "本段缺证",
     precheckResults[a.precheckResult], a.verifiedReceipts && "核实回执 " + a.verifiedReceipts + " 条",
     a.outputBudget && "输出上限 " + a.outputBudget + " tokens", a.outputTokens != null ? "实际输出 " + a.outputTokens + " tokens" : "上游未报告输出量",
