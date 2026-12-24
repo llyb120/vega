@@ -35,7 +35,7 @@ test("context rules use first case-insensitive ID/name match without changing ma
 test("catalog listing and execution agree on rules, variants, provider scope and persisted discovery", async () => {
   const automatic = { "vendor/HAIKU-new": { limit: { context: 400000, output: 32000 }, variants: { high: {} } }, alias: { name: "Claude Haiku", limit: { context: 300000 } } };
   const before = structuredClone(automatic);
-  const catalog = new Catalog({} as any, {} as any);
+  const catalog = new Catalog({ get: async () => null } as any, {} as any);
   catalog.models = async () => ({ at: 0, models: automatic });
   const config: Config = { model: "p/vendor/HAIKU-new", provider: {
     p: { preset: "openai-compatible", options: { baseURL: "https://example.test/v1" }, contextRules: rules, models: { "haiku-manual": { limit: { context: 64000, output: 2048 } } } },
