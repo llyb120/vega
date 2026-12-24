@@ -667,3 +667,186 @@ test("a previous gap locates hidden original text without counting it as fresh e
   assert(old.gapExcerpt.length<=520);
   assert.deepEqual(packets[1].newRefs,["main#2"]);
 });
+
+test("batched reads preserve order, original provenance and the 12-command cap in both protocols", async t => {
+  const { root, store, task, parent } = await fixture(t);
+  const rows: Message[] = Array.from({ length: 40 }, (_, i) => ({
+    role: "tool", seq: i + 1, name: "read", text: "distinct item " + (i + 1) + ".",
+  }));
+  for (const text of [true, false]) for (const excess of [false, true]) {
+    root.modelTextV1 = text ? true : undefined;
+    const packets: any[] = [];
+    const attempts: ReviewAttempt[] = [];
+    const ask: ReviewRequest = async input => {
+      const p = fixturePacket(input);
+      packets.push(p);
+      if (packets.length <= 3) {
+        const base = 4 * (packets.length - 1);
+        return "READ BATCH " + JSON.stringify(["READ main#"+(base+1)+" 0", "FIND item "+(base+2)+".",
+          "READ main#"+(base+3)+" 0", "READ main#"+(base+4)+" 0"]);
+      }
+      if (excess) return "FIND extra";
+      const cite = p.snapshotRead.batch[1].hits[0].cite;
+      return text ? approved.replace("R1",cite) : JSON.stringify({ passed:true, basis:"receipts", refs:[cite], missing:[] });
+    };
+    const result = await new DeliveryReview(store,root,parent.signal,ask,new Redactor(),"primary","backup")
+      .check(task,rows,delivery,attempts);
+    assert.equal(result.passed,!excess);
+    if (result.passed) assert.deepEqual(result.refs,["main#10"]);
+    else assert.equal(attempts.at(-1)?.failure,"read_count");
+    assert.equal(packets.length,4);
+    assert.match(packets[0].snapshot.readGuide,/READ BATCH/);
+    assert.deepEqual(packets.slice(1).map(p=>p.readsLeft),[8,4,0]);
+    assert.deepEqual(attempts.map(a=>a.read ?? 0),[0,4,8,12]);
+    assert.deepEqual(packets[1].snapshotRead.batch.map((item:any)=>item.ref ?? item.hits[0].ref),
+      ["main#1","main#2","main#3","main#4"]);
+  }
+});
+
+test("a rejected batch grants no hidden citations, retains no command and consumes a correction", async t => {
+  const { root, store, task, parent } = await fixture(t);
+  const rows: Message[] = Array.from({length:40},(_,i)=>({role:"tool",seq:i+1,name:"read",text:"entry "+i}));
+  for (const batch of [['READ main#1 0','READ invalid-path 0'],['READ main#1 0','READ main#1 0'],
+      ['FIND entry','READ main#1 0\nEND'],Array(5).fill("READ main#1 0")]) {
+    const packets:any[]=[];
+    let history="";
+    const review=new DeliveryReview(store,root,parent.signal,async(input,_s,_r,{turn})=>{
+      packets.push(fixturePacket(input));
+      if (packets.length===1) return "READ BATCH "+JSON.stringify(batch);
+      history=JSON.stringify(turn?.history);
+      return JSON.stringify({passed:true,basis:"receipts",refs:["main#1"],missing:[]});
+    },new Redactor());
+    assert(!(await review.check(task,rows,delivery)).passed);
+    assert.equal(packets.length,2);
+    assert(packets[1].readError && !packets[1].snapshotRead);
+    assert.equal(packets[1].readsLeft,11);
+    assert.doesNotMatch(history,/invalid-path|READ main#1 0|entry 0"/);
+  }
+});
+
+test("automatic retrieval reuses standby history, citations and budget, requiring the new source", async t => {
+  const { root, store, task, parent } = await fixture(t);
+  const rows: Message[] = Array.from({length:40},(_,i)=>({role:"tool",seq:i+1,name:"read",
+    text:i===0 ? "独立检查记录 原始筛选值" : i===1 ? "先前取得的内容" : "unrelated "+i}));
+  for (const text of [false,true]) for (const fresh of [true,false]) {
+    root.modelTextV1 = text ? true : undefined;
+    const inputs:string[]=[], packets:any[]=[], histories:Message[][]=[], models:(string|undefined)[]=[];
+    const review=new DeliveryReview(store,root,parent.signal,async(input,_s,_r,progress)=>{
+      if (!inputs.length && !progress.backupModel) { inputs.push("outage"); throw Error("provider outage"); }
+      inputs.push(input);
+      histories.push(progress.turn!.history);
+      models.push(progress.backupModel);
+      const p=fixturePacket(input);
+      packets.push(p);
+      if (packets.length===1) return "READ main#2 0";
+      if (packets.length===2) return text ? refused.replace("核实单位","请核实“原始筛选值”") :
+        JSON.stringify({passed:false,basis:"receipts",refs:[],missing:["请核实“原始筛选值”"]});
+      if (packets.length===3) return "READ main#2 0";
+      const cite=fresh ? packets[2].receipts[0].cite : packets[1].snapshotRead.cite;
+      return text ? approved.replace("R1",cite) : JSON.stringify({passed:true,basis:"receipts",refs:[cite],missing:[]});
+    },new Redactor(),"primary","standby");
+    const result=await review.check(task,rows,delivery);
+    assert.equal(result.passed,fresh,JSON.stringify(result));
+    if(result.passed)assert.deepEqual(result.refs,["main#1"]);
+    else assert.match(result.missing[0],/原始筛选值/);
+    assert.deepEqual(models,Array(4).fill("standby"));
+    assert.deepEqual(histories[2].slice(0,3).map(m=>m.text),[inputs[1],"READ main#2 0",inputs[2]]);
+    assert.equal(packets[2].proposal,undefined);
+    assert.deepEqual(packets[2].newRefs,["main#1"]);
+    assert.deepEqual(packets[2].receipts.map((p:any)=>p.ref),["main#1"]);
+    assert.notEqual(packets[2].receipts[0].cite,packets[1].snapshotRead.cite);
+    assert.equal(packets[2].readsLeft,11);
+    assert.equal(packets[3].readsLeft,10);
+    assert.equal(packets[3].readError,"read_duplicate");
+  }
+});
+
+test("a compact same-snapshot recovery preserves the original non-session prompt on failover", async t => {
+  const { root, store, task, parent } = await fixture(t);
+  const rows: Message[]=[{role:"tool",seq:1,name:"read",text:"x".repeat(1500)+"原始筛选项"+"y".repeat(400)}];
+  const calls:any[]=[];
+  const review=new DeliveryReview(store,root,parent.signal,async(input,_s,_r,progress)=>{
+    calls.push({input,history:progress.formatHistory,backup:progress.backupModel,turn:progress.turn});
+    if(calls.length===1) return JSON.stringify({passed:false,basis:"receipts",refs:[],missing:["需核实“原始筛选项”"]});
+    if(calls.length===2) throw Error("outage");
+    return accept(JSON.parse(input));
+  },new Redactor(),"primary","standby");
+  assert((await review.check(task,rows,delivery)).passed);
+  assert.equal(calls.length,3);
+  assert(calls.every(c=>!c.turn));
+  assert.equal(calls[1].history[0].text,calls[0].input);
+  assert.deepEqual(calls[2].history,calls[1].history);
+  assert.equal(calls[2].input,calls[1].input);
+  assert.equal(calls[2].backup,"standby");
+});
+
+test("first review retrieves rendered labels, status and distinct states around a cited screenshot", async t => {
+  const { root, store, task, parent } = await fixture(t);
+  const page = { tab:"T1", url:"https://example.test/results" };
+  const shot = "1".repeat(32), view = "2".repeat(32);
+  const rows:Message[]=[];
+  const add=(name:string, data:object, opts:Partial<Message>={})=>rows.push({
+    seq:rows.length+1, role:"tool", name, text:JSON.stringify(data), ...opts,
+  });
+  add("browser_tabs",{...page,elements:'[5] div "结果类型 Any" @(512,248)',text:"a".repeat(1100)});
+  add("browser_act",{...page,text:"x".repeat(7000)+" Access denied 403\n"+"y".repeat(7000)});
+  add("browser_view",{...page,text:"z".repeat(9000)+"Period Q1～Q4",snapshotId:view});
+  add("browser_act",{...page,actions:["click"],locale:"zh-CN",text:"选择范围",elements:'radio "活跃用户" checked=true'});
+  add("ui_capture_element",{tabTag:"T1",pageUrl:page.url,url:"/api/files/ui-cap-"+shot+".png"});
+  add("browser_act",{...page,actions:["click"],locale:"en-US",text:"Select range",elements:'radio "Active users" checked=true'});
+  add("browser_view",{...page,text:"秘密字段"},{privateResultRef:"secret"});
+  add("browser_act",{...page,text:"错误字段"},{error:true});
+  add("browser_tabs",{...page,text:"过期字段"},{historicalRead:true});
+  add("browser_view",{...page,text:"折叠字段",evidenceOmitted:true,contextCompacted:true});
+  add("browser_tabs",{...page,url:"https://example.test/405",elements:'[405] div "ok" @(405,405)',text:"ok"});
+  for(let i=0;i<42;i++)add("read",{item:i});
+  const proposal={...delivery,body:'筛选「结果类型」显示 `Any`。检查 403、405、`Q1～Q4`。\n'+
+    '「秘密字段」「错误字段」「过期字段」「折叠字段」\n/api/files/ui-cap-'+shot+'.png /api/files/'+view+'.jpg'};
+  for(const text of [false,true]){
+    root.modelTextV1=text ? true : undefined;
+    const packets:any[]=[];
+    const review=new DeliveryReview(store,root,parent.signal,async input=>{
+      const p=fixturePacket(input);
+      packets.push(p);
+      const cite=p.receipts.find((r:any)=>r.ref==="main#1")?.cite;
+      return text ? approved.replace("R1",cite) : JSON.stringify({passed:true,basis:"receipts",refs:[cite],missing:[]});
+    },new Redactor());
+    const result=await review.check(task,rows,proposal);
+    assert(result.passed,JSON.stringify(result.missing));
+    assert.equal(packets.length,1);
+    const matches=packets[0].receipts.filter((p:any)=>p.browserMatch);
+    const match=(n:number)=>matches.find((p:any)=>p.ref==="main#"+n)?.browserMatch;
+    assert.match(match(1).excerpts.join(" "),/结果类型 Any/);
+    assert.match(match(2).excerpts.join(" "),/Access denied 403/);
+    assert.match(match(3).excerpts.join(" "),/Period Q1～Q4/);
+    assert.equal(match(3).snapshotId,view);
+    assert.equal(match(4).locale,"zh-CN");
+    assert.equal(match(6).locale,"en-US");
+    assert.match(match(4).excerpts.join(" "),/活跃用户/);
+    assert.doesNotMatch(match(4).excerpts.join(" "),/Active users/);
+    assert.match(match(6).excerpts.join(" "),/Active users/);
+    for(let n=7;n<=11;n++)assert.equal(match(n),undefined);
+  }
+});
+
+test("an overlooked long browser receipt is recovered once, without a new task or a new claim", async t=>{
+  const { root, store, task, parent } = await fixture(t);
+  const rows:Message[]=[{seq:1,role:"tool",name:"browser_tabs",text:JSON.stringify({
+    tab:"T1",url:"https://example.test/checkout",text:"a".repeat(16000)+"核实配送状态"+"z".repeat(9000),
+  })}];
+  for(let i=0;i<38;i++)rows.push({role:"tool",seq:i+2,name:"read",text:"background "+i});
+  const packets:any[]=[];
+  const review=new DeliveryReview(store,root,parent.signal,async input=>{
+    const p=JSON.parse(input);
+    packets.push(p);
+    return JSON.stringify({passed:false,basis:"receipts",refs:[],missing:["需查“核实配送状态”"]});
+  },new Redactor());
+  assert(!(await review.check(task,rows,delivery)).passed);
+  assert(!(await review.check(task,rows,delivery)).passed);
+  assert.equal(packets.length,2);
+  assert.doesNotMatch(JSON.stringify(packets[0].receipts),/核实配送状态/);
+  assert.deepEqual(packets[1].newRefs,["main#1"]);
+  assert.match(packets[1].receipts[0].browserMatch.excerpts.join(" "),/核实配送状态/);
+  assert.equal(packets[1].receipts[0].truncated,true);
+  assert(!packets[1].proposal);
+});

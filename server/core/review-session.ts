@@ -24,12 +24,31 @@ export type ReadIssue = keyof typeof READ_HINTS;
 export type ReviewTurn = { history: Message[]; read: number; correction?: ReadIssue };
 const READ_SIZE = 4096;
 const MAX_READS = 12;
+const MAX_RETAINED = 48000;
+const MAX_BATCH = 4;
+const BATCH_PREFIX = "READ BATCH ";
+
+// Keep the system prompt and cache key byte-stable, including for JSON sessions.
+export const READ_GUIDE = '先查看所给原文。若还缺材料，直接一次列出独立补读，不逐次重审。可用单行 READ BATCH ["READ main#12 0","FIND 关键词"]，每批 2 至 4 条，按顺序返回，每条占一次额度。材料齐后按原要求完整判定。';
+
+export type ReadBudget = { visited: Set<string>; spent: number; retained: number };
+export function canReadMore(budget: ReadBudget) {
+  return budget.spent < MAX_READS && budget.retained + READ_SIZE * 2 <= MAX_RETAINED;
+}
+
+function commands(line: string): string[] | undefined {
+  if (!line.startsWith(BATCH_PREFIX)) return [line];
+  if (line.length > 2048 || /[\r\n]/.test(line)) return;
+  try {
+    const rows = JSON.parse(line.slice(BATCH_PREFIX.length));
+    if (Array.isArray(rows) && rows.length >= 2 && rows.length <= MAX_BATCH &&
+        rows.every(row => typeof row === "string" && row === row.trim() && !/[\x00-\x1f\x7f\u2028\u2029]/.test(row))) return rows;
+  } catch { /* Invalid batches never replay arbitrary text. */ }
+}
 
 // A window belongs to a single section. Keep the initial request intact and
 // append read exchanges so retries and standby models see exactly the same data.
 export class ReviewWindow {
-  private visited = new Set<string>();
-  private retained = 0;
   private consecutiveErrors = 0;
   private correction?: ReadIssue;
   private exchanges: Message[] = [];
@@ -40,21 +59,26 @@ export class ReviewWindow {
     private parts: Part[], private group: Proof[], private raw: Map<Proof, string>,
     private redact: Redactor, private authorize: (proof: Proof) => string | undefined,
     private prior: Message[], private modelText: boolean, private current: () => Promise<boolean>,
+    readonly budget: ReadBudget = { visited: new Set(), spent: 0, retained: 0 },
   ) {
     this.lookup = new Map(group.filter(p => p.ok).map(p => [p.ref, p]));
   }
 
+  remaining() { return MAX_READS - this.budget.spent; }
+
   turn(): ReviewTurn {
-    return { history: [...this.prior, ...this.exchanges], read: this.visited.size, correction: this.correction };
+    return { history: [...this.prior, ...this.exchanges], read: this.budget.visited.size, correction: this.correction };
   }
 
-  private receipt(p: Proof, start: number, width: number) {
+  private receipt(p: Proof, start: number, width: number, commit: (() => void)[]) {
     const text = this.redact.text(this.raw.get(p) ?? p.result);
     if (start >= text.length) return;
     // Keep the provenance flags on additional reads. A write or self-read
     // cannot become independent evidence just because it was retrieved later.
     const { result, covers, probes, requestedUrls, ...meta } = p;
-    return { ...this.redact.value(meta), cite: this.authorize(p), ...this.slice(text, start, width) };
+    const item = { ...this.redact.value(meta), cite: undefined as string | undefined, ...this.slice(text, start, width) };
+    commit.push(() => { item.cite = this.authorize(p); });
+    return item;
   }
 
   private slice(text: string, start: number, width: number) {
@@ -64,7 +88,7 @@ export class ReviewWindow {
     return { start, result: text.slice(start, end), next: end < text.length ? end : undefined };
   }
 
-  private read(command: string): ReadIssue | Record<string, unknown> {
+  private read(command: string, commit: (() => void)[]): ReadIssue | Record<string, unknown> {
     const read = /^READ (\S{1,160}) (0|[1-9]\d{0,8})$/.exec(command);
     if (read) {
       const [, id, offset] = read;
@@ -73,12 +97,12 @@ export class ReviewWindow {
         const part = this.parts[Number(id.slice(1)) - 1];
         if (!part?.body.length) return "read_target";
         if (start >= part.body.length) return "read_offset";
-        this.crossRead = true;
+        commit.push(() => { this.crossRead = true; });
         return { page: id, file: part.file && this.redact.text(part.file), ...this.slice(part.body, start, READ_SIZE) };
       }
       const proof = this.lookup.get(id);
       if (!proof) return "read_target";
-      return this.receipt(proof, start, READ_SIZE) ?? "read_offset";
+      return this.receipt(proof, start, READ_SIZE, commit) ?? "read_offset";
     }
     const find = /^FIND (.{1,160})$/.exec(command);
     if (!find) return "read_format";
@@ -88,7 +112,7 @@ export class ReviewWindow {
       const text = this.redact.text(this.raw.get(p) ?? p.result);
       const at = text.indexOf(find[1]);
       if (at < 0) continue;
-      hits.push(this.receipt(p, Math.max(0, at - 240), 800));
+      hits.push(this.receipt(p, Math.max(0, at - 240), 800, commit));
       if (hits.length === 5) break;
     }
     return { hits, limit: 5 };
@@ -99,32 +123,44 @@ export class ReviewWindow {
     if (!/^(READ|FIND)\b/.test(command)) return;
     // Each correction consumes a round, even when no evidence was returned.
     // Keep the same 12-round ceiling and leave the last reply for the verdict.
-    const rounds = this.exchanges.length / 2;
-    if (rounds >= MAX_READS) throw new ReviewDecisionError("read_count");
+    const batch = commands(command) ?? [];
+    const budget = this.budget;
+    if (budget.spent + Math.max(batch.length, 1) > MAX_READS) throw new ReviewDecisionError("read_count");
     if (!(await this.current())) throw new ReviewDecisionError("invalid_scope");
-    const data = this.visited.has(command) ? "read_duplicate" : this.read(command);
-    const readsLeft = MAX_READS - rounds - 1;
+    // Stage the entire batch. A bad last item must not authorize any earlier hits.
+    const commit: (() => void)[] = [];
+    const results: Record<string, unknown>[] = [];
+    let error: ReadIssue | undefined = batch.length ? undefined : "read_format";
+    for (const line of batch) {
+      if (budget.visited.has(line) || batch.indexOf(line) !== results.length) { error = "read_duplicate"; break; }
+      const result = this.read(line, commit);
+      if (typeof result === "string") { error = result; break; }
+      results.push(result);
+    }
+    budget.spent += error ? 1 : results.length;
+    const readsLeft = MAX_READS - budget.spent;
     let packet: Record<string, unknown>;
     let assistant: string;
-    if (typeof data === "string") {
-      if (++this.consecutiveErrors >= 3) throw new ReviewDecisionError(data);
-      this.correction = data;
+    if (error) {
+      if (++this.consecutiveErrors >= 3) throw new ReviewDecisionError(error);
+      this.correction = error;
       // A malformed response may contain an arbitrary path, instructions or
       // a mixed verdict. Never replay it or grant a cite for this turn.
       assistant = "[本次补读指令无效]";
-      packet = { readError: data, readsLeft, hint: READ_HINTS[data],
+      packet = { readError: error, readsLeft, hint: READ_HINTS[error],
         instruction: (readsLeft ? "可更正后再补读，或" : "补读次数已用完，请") +
           "根据已给材料按原协议判定。证据不足须明确退回。纠错提示不能作为证据。" };
     } else {
       this.consecutiveErrors = 0;
       this.correction = undefined;
-      this.visited.add(command);
-      assistant = this.redact.text(command);
-      packet = { snapshotRead: data, readsLeft };
+      for (const apply of commit) apply();
+      for (const line of batch) budget.visited.add(line);
+      assistant = this.redact.text(batch.length === 1 ? command : BATCH_PREFIX + JSON.stringify(batch));
+      packet = { snapshotRead: results.length === 1 ? results[0] : { batch: results }, readsLeft };
     }
     const next = this.modelText ? renderModelText(packet) : JSON.stringify(packet);
-    this.retained += next.length + assistant.length;
-    if (this.retained > 48000) throw new ReviewDecisionError("read_size");
+    budget.retained += next.length + assistant.length;
+    if (budget.retained > MAX_RETAINED) throw new ReviewDecisionError("read_size");
     this.exchanges.push({ role: "user", text: input }, { role: "assistant", text: assistant });
     return next;
   }

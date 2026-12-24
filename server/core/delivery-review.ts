@@ -8,12 +8,13 @@ import {
   browserMatches, gapExcerpts, citedSources, receiptNamespaces, isSource, linkEvidence, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, type ReviewFile,
 } from "./delivery-evidence";
 import { recoverVerdict } from "./review-verdict";
-import { ReviewWindow, REVIEW_SESSION_RULES } from "./review-session";
+import { ReviewWindow, REVIEW_SESSION_RULES, READ_GUIDE, canReadMore, type ReadBudget } from "./review-session";
 import { ReviewDecisionError, ReviewRequests, type ReviewRequest, type ReviewAttempt } from "./review-requests";
 import { CITATION_RULE, CITATION_TEXT_RULE, ReviewReferences } from "./review-references";
 import { renderModelText, usesModelText } from "./model-protocol";
 import { CLAIM_TEXT_GUIDE, REVIEW_TEXT_FORMAT, PREVIEW_TEXT_FORMAT, parseReviewText, parsePreviewText } from "./review-text";
 import { CLAIM_GUIDE, claimLines, reviewedClaims, type ReviewedClaim } from "./review-claims";
+import { browserIndex } from "./review-browser-index";
 import { browserCitations } from "./review-browser-citations";
 import { isPinnedGitAttempt } from "./coding-receipt-scope";
 import { currentFrameNotes, framePinnedCommits } from "./frame-evidence";
@@ -105,6 +106,10 @@ export type Proof = {
 export type Exclusion = { id: string; quote: string };
 export type ScopeResolution = { id: string; refs: string[] };
 type ClaimRepair = { missing: string; quote: string };
+// Owned by a single check() and its one immediate same-snapshot recovery.
+// Never persist model history, short IDs or read budgets across submissions.
+type Continuation = { history: Message[]; slots: { ref: string; ok: boolean }[]; budget?: ReadBudget };
+type Recovery = { hits: Map<string, string>; resume?: Continuation };
 type SectionPass = { index: number; digest: string; refs: string[]; whole?: string; answer?: true };
 type FinalProgress = { scope: string; sections: SectionPass[]; refusal?: string };
 type Decision = { repairs?: ClaimRepair[]; retractable?: number[]; interim?: CheckedExcerpt; cached?: boolean; excluded?: Exclusion[]; resolved?: ScopeResolution[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
@@ -774,7 +779,7 @@ export class DeliveryReview {
   }
 
   private async evaluate(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[],
-    retirement?: string, recovered?: Map<string, string>): Promise<Verdict> {
+    retirement?: string, recovered?: Recovery): Promise<Verdict> {
     this.signal.throwIfAborted();
     if (task.id !== this.session.taskId || task.workSession !== this.session.id) throw Error("交付上下文已变化");
     const boundary = Math.max(task.cycleBoundarySeq || 0, this.session.checkpointSeq || 0);
@@ -1034,7 +1039,7 @@ export class DeliveryReview {
     // Only promote original observations from this exact snapshot. These are
     // search hits, never evidence of a pass until the judge cites a new result.
     if (recovered && failed?.evidence === key) {
-      for (const p of proofs) if (explicit.size < 32 && recovered.has(p.ref) && recovered.get(p.ref) === seen.get(p.ref) && isSource(p)) explicit.add(p);
+      for (const p of proofs) if (explicit.size < 32 && recovered.hits.has(p.ref) && recovered.hits.get(p.ref) === seen.get(p.ref) && isSource(p)) explicit.add(p);
     }
     // A section without inline references may rely on a bibliography in
     // another section or attachment. Keep its global sources in full.
@@ -1077,8 +1082,8 @@ export class DeliveryReview {
     const selected = delta ? [...additionsOnly] : proofs;
     // Keep explicitly cited context alongside the delta, but require the
     // verdict to use at least one newly available observation.
-    const additions = delta ? new Set(selected) : undefined;
-    if (additions) for (const p of new Set([...cited, ...pageSamples, ...retainedSources])) if (!additions.has(p)) selected.push(p);
+    const additions = delta ? new Set(recovered && identical ? selected.filter(p => recovered.hits.has(p.ref)) : selected) : undefined;
+    if (additions) for (const p of new Set([...cited, ...pageSamples, ...retainedSources])) if (!selected.includes(p)) selected.push(p);
     const shown = new Set(delta ? failed!.shown : []);
     // A parallel tool turn may fetch a table and its header separately. Keep
     // siblings under their actual refs, never reinterpret a mistyped citation.
@@ -1166,6 +1171,15 @@ export class DeliveryReview {
       : new Map<Proof, string>();
     // `additions` is frozen above. Old context cannot satisfy a new-proof requirement.
     if (delta) for (const p of gapHits.keys()) if (!selected.includes(p)) selected.push(p);
+    const lookup = !coding && jobs.length === 1 && !scope.length && !delivery.waived.length &&
+      !delivery.waivedStages?.length && !delivery.prospectivePartial && !delivery.memoryCandidates?.length
+      ? browserIndex(proofs, raw, this.redact) : undefined;
+    // Revalidate frame, proposal, every source fingerprint and original slot order.
+    const resume = identical && delta && lookup && !unresolved.length ? recovered?.resume : undefined;
+    let continuation: Continuation | undefined;
+    const browserHits = lookup?.(resume ? priorGaps!.join("\n") :
+      [...(priorGaps || []), reportText, delivery.summary, evidence].join("\n"),
+      resume ? additions! : new Set(selected)) ?? new Map<Proof, object>();
     const verified: ReviewedClaim[] = [];
     const previousClaims = trackClaims && previous && previous.fileKey === fileKey &&
       digest(previous.caveats || []) === digest(delivery.caveats || [])
@@ -1194,7 +1208,7 @@ export class DeliveryReview {
       { role: "assistant", text: this.redact.text(priorGaps.join("\n")).slice(0, 2000) },
     ] : [];
     const snapshotPages = parts.map((p, i) => ({ page: "P" + (i + 1), file: p.file || "正文" }));
-    const useSession = parts.length > 1 || selected.length > 24 ||
+    const useSession = resume ? !!resume.budget : parts.length > 1 || selected.length > 24 ||
       selected.some(p => (raw.get(p)?.length || 0) > 8192);
     const modelText = usesModelText(this.session);
     const sources = receiptNamespaces(proofs);
@@ -1246,6 +1260,11 @@ export class DeliveryReview {
         .slice(0, compact ? Math.max(16, required.size) : split ? Math.max(12, required.size) : Math.max(24, direct.length + pageSamples.length));
       for (const p of anchors.keys()) if (group.includes(p) && !samples.includes(p)) samples.push(p);
       for (const p of gapHits.keys()) if (!samples.includes(p)) samples.push(p);
+      const extraBrowser = new Set([...browserHits.keys()].filter(p => !samples.includes(p)));
+      samples.push(...extraBrowser);
+      // Only the selected delta will be sent. Do not issue IDs for background
+      // samples omitted from this packet, even if a judge guesses their ordinals.
+      if (resume) samples.splice(0, samples.length, ...additions!);
       const eligible = (p: Proof) => isSource(p) && !p.navigationError && !scopedSources.has(p.ref.split("#")[0]);
       const allowed = new Set(samples.filter(eligible).map(p => p.ref));
       const currentText = body || delivery.summary;
@@ -1285,6 +1304,13 @@ export class DeliveryReview {
       const repeated = new Map<string, string>();
       let sharedResults = false;
       const observations = samples.map(p => {
+        // An extra search hit already contains a focused preview. Avoid also
+        // sending the unrelated head/tail or repeating an entire large DOM.
+        if (browserHits.has(p) && !p.covers?.length && !p.probes?.length &&
+            (extraBrowser.has(p) || (resume?.budget && canReadMore(resume.budget) && (raw.get(p)?.length ?? 0) > 2048))) {
+          if (resume) shown.add(p.ref);
+          return { ...p, result: undefined, truncated: true };
+        }
         if (excerpts.has(p)) return { ...p, result: excerpts.get(p), truncated: true };
         const full = raw.get(p);
         const match = matches.get(p);
@@ -1339,11 +1365,15 @@ export class DeliveryReview {
         }
         return { ...p, match, ...(anchor && { anchor }) };
       });
-      const citations = new ReviewReferences(samples, sources);
+      // Append only. An earlier failed receipt also occupies a slot.
+      const slots = resume?.slots.slice() ?? [];
+      const issued = new Set(slots.map(row => row.ref));
+      for (const p of samples) if (!issued.has(p.ref)) slots.push({ ref: p.ref, ok: p.ok });
+      const citations = new ReviewReferences(slots, sources);
       const input = this.redact.value({
         ...goal,
         ...(useSession && { snapshot: {
-          pages: parts.length, receipts: group.length,
+          pages: parts.length, receipts: group.length, readGuide: READ_GUIDE,
           directory: snapshotPages.slice(Math.max(0, index - 3), index + 5),
           ...(large && start > 0 && index - start < depth && {
             precedingExcerpts: pageExcerpts.slice(Math.max(0, index - depth), start),
@@ -1403,10 +1433,15 @@ export class DeliveryReview {
         } : {}),
         receipts: citations.label(observations.map((p, i) => {
           const excerpt = gapHits.get(samples[i]);
-          const item = pageRefs.has(p.ref) ? { ...p, browserCheck: true } : p;
+          const proof = samples[i];
+          const alreadyShown = (whole.has(proof) && p.result === raw.get(proof)) ||
+            (proof.tool === "ui_capture_element" && anchors.has(proof) && p.result !== undefined);
+          const browserMatch = alreadyShown ? undefined : browserHits.get(proof);
+          const item = { ...p, ...(pageRefs.has(p.ref) && { browserCheck: true }), ...(browserMatch && { browserMatch }) };
           if (!excerpt || (typeof p.result === "string" && p.result.includes(excerpt))) return item;
           return { ...item, gapExcerpt: excerpt };
         })),
+        ...(browserHits.size && { browserGuide: "browserMatch 为该回执的操作与页面原文节选。按同来源、标签、URL 和回执顺序核对切换前后状态，同一 URL 可能有多种语言。仅以实际观察为据，截图编号不证明像素内容。" }),
         ...(gapHits.size && { gapGuide: "gapExcerpt 为同一回执中与旧缺口相关的原文，须核对上下文，不代表已核实或新增证据。" }),
         omitted: group.length - samples.length,
         ...(priorGaps && { priorGaps,
@@ -1421,7 +1456,8 @@ export class DeliveryReview {
           caveats: delivery.caveats, waivedStages: delivery.waivedStages, body },
       });
       const priorRefs = delta ? failed!.decision.refs.filter(r => seen.has(r)) : [];
-      const valid = new Set([...samples.filter(p => p.ok).map(p => p.ref), ...priorRefs]);
+      const valid = new Set([...slots.filter(p => p.ok).map(p => p.ref), ...priorRefs]);
+      if (resume) for (const p of proofs) if (issued.has(p.ref) && eligible(p)) allowed.add(p.ref);
       const resolvedScope = (): ScopeGap[] => scope.map(gap => {
         const resolvingRefs = new Set<string>();
         for (const p of samples) {
@@ -1453,13 +1489,22 @@ export class DeliveryReview {
         valid.add(proof.ref);
         if (eligible(proof)) allowed.add(proof.ref);
         shown.add(proof.ref);
-        return citations.include(proof.ref, samples.length);
+        if (!slots.some(s => s.ref === proof.ref)) slots.push({ ref: proof.ref, ok: proof.ok });
+        return citations.include(proof.ref, slots.length);
       };
       if (hit) for (const ref of hit.refs) include(proofIndex.get(ref)!);
-      const window = useSession && !hit ? new ReviewWindow(parts, group, raw, this.redact, include, historyFor(index, start), modelText, currentSources) : undefined;
+      const window = useSession && !hit ? new ReviewWindow(parts, resume ? proofs : group, raw, this.redact, include,
+        resume?.history ?? historyFor(index, start), modelText, currentSources, resume?.budget) : undefined;
+      const packet = resume ? {
+        recheck: input.recheck, previousRefs: input.previousRefs, newRefs: input.newRefs,
+        receipts: input.receipts,
+        browserGuide: input.browserGuide, gapGuide: input.gapGuide,
+        readsLeft: window?.remaining(),
+        instruction: "仍是同一段，原要求、提案和先前引用编号不变。逐项核对上次缺口、补充原文与受影响结论，不重复已完成的取证。须作完整判定，通过必须引用 newRefs 中的相关成功回执。缺口未解决仍须退回。",
+      } : input;
       if (hit) attempts.push({ section: index + 1, outcome: "reused", retry: false, inputChars: 0, elapsedMs: 0 });
       const parsed: Decision = hit ? { passed: true, basis: hit.answer ? "answer" : "receipts", refs: hit.refs, missing: [] }
-        : await requests.decide(modelText ? renderModelText(input) : JSON.stringify(input), index + 1,
+        : await requests.decide(modelText ? renderModelText(packet) : JSON.stringify(packet), index + 1,
           async (reply, format) => {
             let fields;
             try { fields = decisionFields(reply, citations, modelText); }
@@ -1494,7 +1539,10 @@ export class DeliveryReview {
               });
             }
             return decision;
-          }, window);
+          }, window, resume || (lookup && !failed && !recovered && !unresolved.length) ? {
+            prior: resume?.history,
+            remember: history => { continuation = { history, slots, budget: window?.budget }; },
+          } : undefined);
       this.signal.throwIfAborted();
       let decision = this.redact.value(parsed);
       // A cancelled stage by itself cannot prove remaining work. Retain verified items
@@ -1506,6 +1554,12 @@ export class DeliveryReview {
         const [source, seq] = p.ref.split("#");
         return !scopedSources.has(source) || !!p.covers?.length || (source === "main" && Number(seq) > mainCutoff);
       });
+      if (resume && decision.passed && (!supported || decision.basis !== "receipts")) {
+        // Never lose the real gaps to an unsupported change of vote.
+        const rejected = attempts.findLast(a => !a.referenceRepair && a.section === index + 1);
+        if (rejected) rejected.verdict = "gaps";
+        return failed!.decision;
+      }
       if (decision.passed && needsProof && (!supported || ((split || scope.length) && decision.basis !== "receipts"))) {
         decision = { passed: false, basis: "receipts", refs: [], missing: ["请引用支持本次工作结论的成功执行回执。"] };
       }
@@ -1598,17 +1652,22 @@ export class DeliveryReview {
       // Before sending the worker back for more work, use the first specific
       // gap to recover omitted sources. One bounded delta review, no tool replay,
       // no cross-section or approval shortcuts, no retries on duplicate content.
-      if (!coding && !failed && !recovered && !decision.passed && decision.basis === "receipts" && jobs.length === 1 &&
-          !scope.length && !delivery.prospectivePartial && !delivery.waived.length && !delivery.waivedStages?.length &&
-          !delivery.memoryCandidates?.length && explicit.size < 32) {
+      if (lookup && !failed && !recovered && !decision.passed && decision.basis === "receipts" && explicit.size < 32) {
         const gaps = decision.missing.filter((_, i) => !decision.retractable?.includes(i + 1)).join("\n");
-        const displayed = new Set(proofs.filter(p => shown.has(p.ref)).map(p => observationKeys.get(p)));
-        const omitted = proofs.filter(p => isSource(p) && !displayed.has(observationKeys.get(p)) &&
-          !p.navigationError && (raw.get(p)?.length || 0) <= 8192);
+        const displayed = new Set(proofs.filter(p => shown.has(p.ref) || browserHits.has(p)).map(p => observationKeys.get(p)));
+        const unseen = proofs.filter(p => isSource(p) && !displayed.has(observationKeys.get(p)) &&
+          !p.navigationError);
+        const indexed = lookup(gaps, new Set(unseen), 3);
+        const omitted = unseen.filter(p => (raw.get(p)?.length || 0) <= 8192);
         const { matches } = linkEvidence(gaps, "", gaps, omitted, raw);
-        const hits = [...new Set([...matches.keys(), ...browserMatches(omitted, raw, gaps)])].slice(0, Math.min(3, 32 - explicit.size));
-        if (hits.length) return this.evaluate(task, rows, delivery, attempts, retirement,
-          new Map(hits.map(p => [p.ref, seen.get(p.ref)!])));
+        const hits = [...new Set([...indexed.keys(), ...matches.keys(), ...browserMatches(omitted, raw, gaps)])]
+          .slice(0, Math.min(3, 32 - explicit.size));
+        if (hits.length) {
+          // Keep the exact user/read prefix. Never replay free-form model output.
+          continuation?.history.push({ role: "assistant", text: "本段退回，缺口见接下来的 recheck。" });
+          return this.evaluate(task, rows, delivery, attempts, retirement,
+            { hits: new Map(hits.map(p => [p.ref, seen.get(p.ref)!])), resume: continuation });
+        }
       }
       return withReceiptScope(publicDecision);
     } catch (error) {

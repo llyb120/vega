@@ -129,11 +129,12 @@ export class ReviewRequests {
     return "首次" + describe(first) + "。重试时" + describe(last);
   }
 
-  async request(input: string, section: number, referenceRepair = false, turn?: ReviewTurn): Promise<string> {
+  async request(input: string, section: number, referenceRepair = false, turn?: ReviewTurn, prior?: ReviewTurn["history"]): Promise<string> {
     // Keep a read continuation or citation repair with the judge that asked for it.
-    const onBackup = (referenceRepair || !!turn?.read || !!turn?.correction) && this.attempts.findLast(a => a.section === section && !a.referenceRepair)?.backup;
+    const formatHistory = turn ? undefined : prior;
+    const onBackup = (referenceRepair || !!prior || !!turn?.read || !!turn?.correction) && this.attempts.findLast(a => a.section === section && !a.referenceRepair)?.backup;
     try {
-      return await this.run(input, section, { turn, referenceRepair, backup: onBackup });
+      return await this.run(input, section, { turn, formatHistory, referenceRepair, backup: onBackup });
     } catch (error) {
       this.signal.throwIfAborted();
       if (isTokenBudgetTrippedError(error) || onBackup || error instanceof ReviewDecisionError ||
@@ -143,28 +144,29 @@ export class ReviewRequests {
         (first?.failure === "silent_thinking" || first?.thinkingMs !== undefined);
       // A configured backup replaces the ordinary retry. No third call and no replay of a verdict.
       if (this.backupModel && this.backupModel !== first?.model)
-        return this.run(input, section, { turn, retry: true, backup: true, referenceRepair, emptyRecovery });
+        return this.run(input, section, { turn, formatHistory, retry: true, backup: true, referenceRepair, emptyRecovery });
       if (referenceRepair) throw error;
       if (emptyRecovery && (error as { emptyKind?: string })?.emptyKind === "silent_thinking")
-        return this.run(input, section, { turn, retry: true, emptyRecovery });
+        return this.run(input, section, { turn, formatHistory, retry: true, emptyRecovery });
       if (!(error instanceof Error && error.name === "TimeoutError")) throw error;
       if (this.retried) throw error;
       this.retried = true;
-      return this.run(input, section, { turn, retry: true, emptyRecovery });
+      return this.run(input, section, { turn, formatHistory, retry: true, emptyRecovery });
     }
   }
 
-  async decide<T>(input: string, section: number, parse: (reply: string, format: FormatContext) => T | Promise<T>, window?: ReviewWindow): Promise<T> {
+  async decide<T>(input: string, section: number, parse: (reply: string, format: FormatContext) => T | Promise<T>, window?: ReviewWindow,
+    continuation?: { prior?: ReviewTurn["history"]; remember: (history: ReviewTurn["history"]) => void }): Promise<T> {
     try {
       for (;;) {
-        const reply = await this.request(input, section, false, window?.turn());
+        const reply = await this.request(input, section, false, window?.turn(), continuation?.prior);
         const next = await window?.follow(input, reply);
         if (next) { input = next; continue; }
         const turn = window?.turn();
-        const history = [...(turn?.history || [])];
+        const history = [...(turn?.history ?? continuation?.prior ?? [])];
         let last = input;
         const attempt = () => this.attempts.findLast(a => a.section === section && !a.referenceRepair)!;
-        return await parse(reply, {
+        const parsed = await parse(reply, {
           note: detail => { attempt().formatIssue = detail; },
           correct: (previous, hint, round) => {
             // Reuse the exact judge, read history and system/cache namespace.
@@ -179,6 +181,12 @@ export class ReviewRequests {
             });
           },
         });
+        if (continuation) {
+          history.push({ role: "user", text: last });
+          if (attempt().emptyRecovery) history.push({ role: "user", text: RECOVERY_HINT });
+          continuation.remember(history);
+        }
+        return parsed;
       }
     } catch (error) {
       this.signal.throwIfAborted();
