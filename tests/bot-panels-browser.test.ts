@@ -446,6 +446,41 @@ test("private chat follows delayed replies and late layout unless reading histor
       await reply("reply during pagination");await atEnd("in-flight history blocked reply");
       releaseOlder();await until(()=>scroll.textContent.includes("older scrollback page"),"no older page");
       await sleep(80);await atEnd("late page restored a superseded history anchor");
+      // Small-delta upward wheel frames within the reattach threshold must not oscillate against ResizeObserver.
+      let prevWheelTop=scroll.scrollTop;
+      for(let step=0;step<4;step++){
+        scroll.dispatchEvent(new WheelEvent("wheel",{deltaY:-3}));
+        scroll.scrollTop-=3;
+        await sleep(20);
+        image.style.height=(264+step*6)+"px";
+        await sleep(25);
+        if(scroll.scrollTop>prevWheelTop+0.5)throw Error("small upward wheel was yanked back down");
+        prevWheelTop=scroll.scrollTop;
+      }
+      // Virtualized transcript (> 120 rows): sending at the tail must stay pinned without 60-row window thrash or reversal oscillation.
+      for(let i=0;i<110;i++){
+        rows.push({seq:rows.at(-1).seq+1,role:i%3===0?"assistant":"user",text:"virtual fill "+i,at:Date.now()+i});
+      }
+      props.composer.text="re-pin into virtual tail";await nextTick();q(".chat-composer .send").click();
+      await until(()=>rows.at(-1).text==="re-pin into virtual tail","virtual re-pin send failed");
+      await atEnd("virtual re-pin did not reach bottom");
+      await sleep(80);
+      const settledFirstKey=q(".chat-row")?.dataset?.vKey;
+      const virtualTops=[];
+      const recordTop=()=>virtualTops.push(scroll.scrollTop);
+      scroll.addEventListener("scroll",recordTop,{passive:true});
+      props.composer.text="steady virtual tail send";await nextTick();q(".chat-composer .send").click();
+      await until(()=>rows.at(-1).text==="steady virtual tail send","steady virtual send failed");
+      await reply("steady virtual reply");
+      await sleep(80);
+      scroll.removeEventListener("scroll",recordTop);
+      await atEnd("steady virtual send did not stay at bottom");
+      if(q(".chat-row")?.dataset?.vKey!==settledFirstKey && q(".chat-list")?.children.length>=55){
+        throw Error("virtual tail thrashed back to 60-row initial window");
+      }
+      for(let i=1;i<virtualTops.length;i++){
+        if(virtualTops[i]<virtualTops[i-1]-2)throw Error("virtual send scrolled backward: "+JSON.stringify(virtualTops));
+      }
       app.unmount();await report("ok");
     }catch(err){await report(String(err))}
     </script>`;

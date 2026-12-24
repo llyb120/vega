@@ -142,21 +142,26 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     pendingNewer = batch;
     return batch.promise;
   }
-  async function fetchOlder() {
+  async function fetchOlder(applyWrap) {
     const first = messages.value[0]?.seq, cursor = lastSeq(), current = generation, epoch = historyEpoch;
     if (!hasMore.value || !first || !valid(current)) return [];
+    const runApply = (fn) => (typeof applyWrap === "function" ? applyWrap(fn) : fn());
     const saved = await cache?.read(first, pageSize);
     if (!valid(current) || epoch !== historyEpoch) return [];
     if (saved?.session === session && saved.messages.at(-1)?.seq === first - 1 && contiguous(saved.messages)) {
-      messages.value = mergeMessages(saved.messages, messages.value);
-      hasMore.value = saved.messages[0].seq > 1;
+      await runApply(() => {
+        messages.value = mergeMessages(saved.messages, messages.value);
+        hasMore.value = saved.messages[0].seq > 1;
+      });
       return saved.messages;
     }
     const result = await request(`${path()}?before=${first}&limit=${pageSize}`, current);
     if (!valid(current) || epoch !== historyEpoch || messages.value[0]?.seq !== first) return [];
     if (changed(result, cursor)) return enqueue(() => valid(current) && epoch === historyEpoch ? replaceHistory(result) : []);
-    messages.value = mergeMessages(result.messages, messages.value);
-    hasMore.value = !!result.hasMore;
+    await runApply(() => {
+      messages.value = mergeMessages(result.messages, messages.value);
+      hasMore.value = !!result.hasMore;
+    });
     void cache?.put(session, result.messages);
     return result.messages;
   }
@@ -191,9 +196,9 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     /** syncRunning: false for stream-driven fetches: only done (via apply) may end typing. */
     newer: (apply, syncRunning) => scheduleNewer(apply, syncRunning),
     // A slow scrollback must never hold the live tail behind its HTTP response.
-    older() {
+    older(applyWrap) {
       if (olderRequest) return olderRequest;
-      const pending = fetchOlder().finally(() => { if (olderRequest === pending) olderRequest = undefined; });
+      const pending = fetchOlder(applyWrap).finally(() => { if (olderRequest === pending) olderRequest = undefined; });
       olderRequest = pending;
       return pending;
     },

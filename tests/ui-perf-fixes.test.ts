@@ -91,6 +91,112 @@ test("useStickBottom skips detached containers and avoids redundant scrollTop wr
   assert.equal(scrollTopVal, 1000);
 });
 
+test("useStickBottom does not yank back against small-delta upward wheel scrolls and only re-attaches on downward scroll", async () => {
+  const listeners = new Map<string, Function>();
+  let scrollTopVal = 600;
+  let scrollWrites = 0;
+  const el: any = {
+    isConnected: true,
+    scrollHeight: 1000,
+    clientHeight: 400,
+    get scrollTop() { return scrollTopVal; },
+    set scrollTop(v: number) {
+      scrollWrites++;
+      scrollTopVal = Math.max(0, Math.min(v, el.scrollHeight - el.clientHeight));
+    },
+    addEventListener(type: string, fn: Function) { listeners.set(type, fn); },
+    removeEventListener(type: string) { listeners.delete(type); },
+  };
+  const content = ref<any>({});
+  const container = ref<any>(el);
+  const stick = useStickBottom(container, { content });
+
+  // Smooth upward wheel: -3px frames within the 24px reattach zone must NOT re-lock stickToBottom.
+  listeners.get("wheel")!({ deltaY: -3 });
+  assert.equal(stick.stickToBottom.value, false);
+  scrollTopVal = 597;
+  listeners.get("scroll")!();
+  assert.equal(stick.stickToBottom.value, false, "3px upward frame after wheel detach must not re-attach");
+
+  // Content growth while user is edging upward must not yank scrollTop back down.
+  el.scrollHeight = 1040;
+  const autoFollow = await stick.scrollToBottom();
+  assert.equal(autoFollow, false);
+  assert.equal(scrollWrites, 0);
+  assert.equal(scrollTopVal, 597);
+
+  // Scrolling downward back into the reattach threshold re-locks stickToBottom.
+  scrollTopVal = 625;
+  listeners.get("scroll")!();
+  assert.equal(stick.stickToBottom.value, true, "downward scroll into threshold re-attaches");
+
+  // Cumulative slow upward scrollbar drag (2px per event without wheel) detaches once total drop exceeds detachDelta (4px).
+  el.scrollHeight = 1040;
+  scrollTopVal = 640;
+  listeners.get("scroll")!();
+  for (const nextTop of [637.5, 636, 634.5]) {
+    scrollTopVal = nextTop;
+    listeners.get("scroll")!();
+  }
+  assert.equal(stick.stickToBottom.value, false, "cumulative slow upward scroll detaches");
+  stick.dispose();
+});
+
+test("useStickBottom preserves stickToBottom across shrink-clamp + same-frame reply growth and coordinates smooth vs instant scrolls", async () => {
+  const listeners = new Map<string, Function>();
+  const scrollToCalls: Array<{ top: number; behavior: string }> = [];
+  let scrollTopVal = 529.2; // Fractional-DPI bottom (529.2 vs integer 1051 - 522 = 529 / dist ~ 1.6)
+  const el: any = {
+    isConnected: true,
+    scrollHeight: 1051,
+    clientHeight: 522,
+    get scrollTop() { return scrollTopVal; },
+    set scrollTop(v: number) {
+      scrollTopVal = Math.max(0, Math.min(v, el.scrollHeight - el.clientHeight));
+    },
+    scrollTo(opts: { top: number; behavior: string }) {
+      scrollToCalls.push(opts);
+      if (opts.behavior === "instant") {
+        scrollTopVal = Math.max(0, Math.min(opts.top, el.scrollHeight - el.clientHeight));
+      }
+    },
+    addEventListener(type: string, fn: Function) { listeners.set(type, fn); },
+    removeEventListener(type: string) { listeners.delete(type); },
+  };
+  const content = ref<any>({});
+  const stick = useStickBottom(ref<any>(el), { content });
+  await stick.scrollToBottom({ force: true });
+
+  // Outbox status shrinks scrollHeight by 20px (browser clamps scrollTop to 509),
+  // observeMaxTop sees the dip via scrollToBottom/resize, then typing indicator adds 83px before passive scroll fires.
+  el.scrollHeight = 1031;
+  scrollTopVal = 509;
+  void stick.scrollToBottom();
+  el.scrollHeight = 1114;
+  listeners.get("scroll")!();
+  assert.equal(stick.stickToBottom.value, true, "shrink-clamp followed by bottom growth must not falsely detach");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(scrollTopVal, 592);
+
+  // Smooth jumpToBottom ignores redundant unchanged-height auto-follow calls, and force instant send cancels smooth scroll.
+  stick.unlock();
+  scrollTopVal = 120;
+  await stick.jumpToBottom("smooth");
+  assert.equal(stick.isSmoothScrolling(), true);
+  assert.equal(scrollToCalls.length, 1);
+  assert.equal(scrollToCalls[0].behavior, "smooth");
+
+  await stick.scrollToBottom(); // Redundant ResizeObserver nudge with unchanged scrollHeight
+  assert.equal(scrollToCalls.length, 1, "unchanged height must not clobber or restart smooth scroll");
+
+  el.scrollHeight = 1200;
+  await stick.scrollToBottom({ force: true }); // Explicit send supersedes smooth scroll immediately
+  assert.equal(stick.isSmoothScrolling(), false);
+  assert.equal(scrollToCalls.at(-1)?.behavior, "instant");
+  assert.equal(scrollTopVal, 678);
+  stick.dispose();
+});
+
 test("chat-cache put handles reactive Vue proxies cleanly without JSON stringify/parse", async () => {
   const cache = createChatCache("u1", "group:g1");
   const msg = reactive({

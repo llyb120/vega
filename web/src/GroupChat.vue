@@ -461,8 +461,11 @@ function resetVirtualWindow() {
 function pinVirtualTail() {
   const len = shown.value.length;
   if (len <= VIRTUAL_THRESHOLD) return;
+  const alreadyAtTail = vEnd.value >= len - VIRTUAL_OVERSCAN && (vEnd.value - vStart.value) >= VIRTUAL_OVERSCAN;
   vEnd.value = len;
-  vStart.value = Math.max(0, len - VIRTUAL_INITIAL_TAIL);
+  if (!alreadyAtTail) {
+    vStart.value = Math.max(0, len - VIRTUAL_INITIAL_TAIL);
+  }
 }
 
 function findOffsetIndex(offsets, target) {
@@ -513,6 +516,7 @@ function syncVirtualWindow() {
   virtualRaf = 0;
   if (!virtualActive.value || !transcript.value || !virtualLayout.value) return;
   measureRenderedRows();
+  if (stick.stickToBottom.value && stick.isSmoothScrolling?.()) return;
   const el = transcript.value;
   const len = shown.value.length;
   const offsets = virtualLayout.value.offsets;
@@ -525,8 +529,8 @@ function syncVirtualWindow() {
   const nextEnd = Math.min(len, lastIdx + 1 + VIRTUAL_OVERSCAN);
   const movedEnough = Math.abs(nextStart - vStart.value) >= 4
     || Math.abs(nextEnd - vEnd.value) >= 4
-    || nextStart === 0
-    || nextEnd === len
+    || (nextStart === 0 && vStart.value !== 0)
+    || (nextEnd === len && vEnd.value !== len)
     || vEnd.value === 0;
   if (movedEnough && (nextStart !== vStart.value || nextEnd !== vEnd.value)) {
     vStart.value = nextStart;
@@ -856,12 +860,20 @@ async function loadOlder() {
   try {
     const result = await groupPage(id, `before=${before}&limit=${CHAT_PAGE_SIZE}`, scope);
     if (!current() || page.messages[0]?.seq !== before) return;
-    await stick.preservePosition(async () => {
+    const apply = () => {
       setPageMessages(page, mergeMessages(result.messages || [], page.messages));
       page.taskStatus = { ...result.taskStatus, ...page.taskStatus };
       page.taskMeta = { ...result.taskMeta, ...page.taskMeta };
       page.hasMore = (result.messages?.length || 0) > 0 && !!result.hasMore;
-    });
+    };
+    if (stick.stickToBottom.value) {
+      apply();
+      pinVirtualTail();
+      void stick.scrollToBottom();
+      await nextTick();
+    } else {
+      await stick.preservePosition(apply);
+    }
     if (current()) scrollTop = el.scrollTop;
   } catch (e) {
     if (current()) page.olderError = e.message || "加载失败";
@@ -2551,6 +2563,7 @@ onBeforeUnmount(() => {
 .chat-scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overflow-anchor: none; scrollbar-width: thin; }
 .chat-column { max-width: 820px; margin: 0 auto; padding: 16px 24px 8px; }
 .chat-list { display: block; }
+.chat-list > .chat-row:first-child :deep(.chat-message.continued) { margin-top: 0; }
 .chat-row { display: block; }
 .virtual-spacer { width: 100%; pointer-events: none; }
 .older-messages { display: flex; justify-content: center; margin-bottom: 12px; }

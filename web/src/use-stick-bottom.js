@@ -21,15 +21,22 @@ export function useStickBottom(containerRef, options = {}) {
 
   let boundEl = null;
   let lastScrollTop = 0;
+  let anchorTop = 0;
   let lastViewportHeight = 0;
+  let lastScrollHeight = 0;
+  let minMaxTop = 0;
   let lastTouchY = null;
   let programmatic = false;
   let programmaticResetTimer = null;
+  let smoothActive = false;
+  let smoothTargetH = 0;
+  let smoothResetTimer = null;
   let preserving = false;
   let anchorVersion = 0;
   let rafId = 0;
   let pendingForce = false;
   let pendingBehavior = "instant";
+  let pendingExplicitInstant = false;
   let pendingResolvers = [];
 
   function distanceFromBottom(el = containerRef?.value) {
@@ -41,11 +48,36 @@ export function useStickBottom(containerRef, options = {}) {
     return distanceFromBottom() <= threshold;
   }
 
+  function clearSmooth() {
+    smoothActive = false;
+    smoothTargetH = 0;
+    if (smoothResetTimer) {
+      clearTimeout(smoothResetTimer);
+      smoothResetTimer = null;
+    }
+  }
+
+  function armSmoothWatchdog(ms = 220) {
+    if (smoothResetTimer) clearTimeout(smoothResetTimer);
+    smoothResetTimer = setTimeout(() => {
+      smoothActive = false;
+      smoothTargetH = 0;
+      smoothResetTimer = null;
+    }, ms);
+  }
+
+  function observeMaxTop(el = containerRef?.value) {
+    if (!el) return;
+    const curMax = Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0));
+    if (curMax < minMaxTop) minMaxTop = curMax;
+  }
+
   function cancelPendingScroll(result = false) {
     if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
     rafId = 0;
     pendingForce = false;
     pendingBehavior = "instant";
+    pendingExplicitInstant = false;
     if (pendingResolvers.length) {
       const resolvers = pendingResolvers;
       pendingResolvers = [];
@@ -55,7 +87,15 @@ export function useStickBottom(containerRef, options = {}) {
 
   function detach() {
     const el = containerRef?.value;
-    if (el) lastScrollTop = el.scrollTop;
+    const wasSmooth = smoothActive;
+    clearSmooth();
+    if (wasSmooth && el && typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollTop, behavior: "instant" });
+    }
+    if (el) {
+      lastScrollTop = el.scrollTop;
+      anchorTop = lastScrollTop;
+    }
     // Genuine input wins even in the frame of our last scroll write.
     if (options.content) { programmatic = false; clearTimeout(programmaticResetTimer); }
     if (stickToBottom.value) stickToBottom.value = false;
@@ -64,7 +104,15 @@ export function useStickBottom(containerRef, options = {}) {
   }
 
   function onWheel(event) {
-    if (event && event.deltaY < 0) detach();
+    if (!event) return;
+    if (event.deltaY < 0) {
+      detach();
+    } else if (event.deltaY > 0 && !stickToBottom.value && isNearBottom()) {
+      stickToBottom.value = true;
+      awayFromBottom.value = false;
+      unreadCount.value = 0;
+      anchorTop = containerRef?.value?.scrollTop ?? lastScrollTop;
+    }
   }
 
   function onTouchStart(event) {
@@ -84,35 +132,53 @@ export function useStickBottom(containerRef, options = {}) {
     const el = containerRef?.value;
     if (!el) return;
     const top = el.scrollTop;
-    const viewportHeight = el.clientHeight;
-    const dist = Math.max(0, el.scrollHeight - top - viewportHeight);
-    // Closing a soft keyboard increases the viewport; the browser reduces
-    // scrollTop to its new maximum. That is not a request to read history.
-    // A reply can also grow the column before the clamp event is delivered.
+    const scrollH = el.scrollHeight || 0;
+    const viewportHeight = el.clientHeight || 0;
+    const maxTop = Math.max(0, scrollH - viewportHeight);
+    const effectiveMinMaxTop = Math.min(minMaxTop, maxTop);
+    const dist = Math.max(0, scrollH - top - viewportHeight);
+    // Closing a soft keyboard increases the viewport, and confirming an outbox
+    // row or trimming virtual rows can shrink scrollHeight before a new reply
+    // grows it; in both cases the browser clamps scrollTop down to minMaxTop.
     const viewportGrowth = Math.max(0, viewportHeight - lastViewportHeight);
+    const contentShrink = Math.max(0, lastScrollHeight - scrollH);
+    const clampDrop = Math.max(viewportGrowth + contentShrink, lastScrollTop - effectiveMinMaxTop);
     const layoutClamp = options.content && stickToBottom.value
-      && (dist <= 1 || (viewportGrowth > 0 && top >= lastScrollTop - viewportGrowth - 1));
+      && (dist <= 2 || (clampDrop > 0 && top >= lastScrollTop - clampDrop - 2));
     lastViewportHeight = viewportHeight;
+    lastScrollHeight = scrollH;
+    minMaxTop = maxTop;
     if (preserving) {
       lastScrollTop = top;
+      anchorTop = top;
       return;
     }
-    const movedUp = top < lastScrollTop - detachDelta;
-    if (programmatic && !(options.content && movedUp && !layoutClamp)) {
+    if (smoothActive) {
+      if (dist <= 2) clearSmooth();
+      else if (top >= lastScrollTop - 2) armSmoothWatchdog(220);
+    }
+    const referenceTop = stickToBottom.value ? Math.max(lastScrollTop, anchorTop) : lastScrollTop;
+    const movedUp = top < referenceTop - detachDelta;
+    if ((programmatic || smoothActive) && !(options.content && movedUp && !layoutClamp)) {
       lastScrollTop = top;
+      anchorTop = layoutClamp ? top : Math.max(anchorTop, top);
       if (dist <= reattachThreshold) awayFromBottom.value = false;
       return;
     }
     if (movedUp && !layoutClamp) {
+      clearSmooth();
       stickToBottom.value = false;
       awayFromBottom.value = dist > reattachThreshold;
       cancelPendingScroll(false);
-    } else if (dist <= reattachThreshold) {
+      anchorTop = top;
+    } else if (dist <= reattachThreshold && (stickToBottom.value || top > lastScrollTop)) {
       stickToBottom.value = true;
       awayFromBottom.value = false;
       unreadCount.value = 0;
+      anchorTop = layoutClamp ? top : Math.max(anchorTop, top);
     } else if (!stickToBottom.value) {
-      awayFromBottom.value = true;
+      awayFromBottom.value = dist > reattachThreshold;
+      anchorTop = top;
     }
     lastScrollTop = top;
   }
@@ -123,7 +189,10 @@ export function useStickBottom(containerRef, options = {}) {
     if (!el || typeof el.addEventListener !== "function") return;
     boundEl = el;
     lastScrollTop = el.scrollTop || 0;
-    lastViewportHeight = el.clientHeight;
+    anchorTop = lastScrollTop;
+    lastViewportHeight = el.clientHeight || 0;
+    lastScrollHeight = el.scrollHeight || 0;
+    minMaxTop = Math.max(0, lastScrollHeight - lastViewportHeight);
     el.addEventListener("scroll", onScroll, { passive: true });
     el.addEventListener("wheel", onWheel, { passive: true });
     el.addEventListener("touchstart", onTouchStart, { passive: true });
@@ -148,22 +217,37 @@ export function useStickBottom(containerRef, options = {}) {
     const scrollH = el.scrollHeight || 0;
     const clientH = el.clientHeight || 0;
     const curTop = el.scrollTop || 0;
+    const targetTop = Math.max(0, scrollH - clientH);
     lastViewportHeight = clientH;
+    lastScrollHeight = scrollH;
+    minMaxTop = targetTop;
     programmatic = true;
     clearTimeout(programmaticResetTimer);
     if (behavior === "smooth" && typeof el.scrollTo === "function") {
-      el.scrollTo({ top: scrollH, behavior: "smooth" });
+      if (!smoothActive || Math.abs(scrollH - smoothTargetH) > 2) {
+        el.scrollTo({ top: scrollH, behavior: "smooth" });
+        smoothTargetH = scrollH;
+      }
+      smoothActive = true;
+      armSmoothWatchdog(450);
       lastScrollTop = curTop;
+      anchorTop = curTop;
     } else {
-      const targetTop = Math.max(0, scrollH - clientH);
-      // Avoid redundant scrollTop writes and a second synchronous layout read after writing.
-      if (curTop !== scrollH && Math.abs(curTop - targetTop) > 1) {
+      const wasSmooth = smoothActive;
+      clearSmooth();
+      if (wasSmooth && typeof el.scrollTo === "function") {
+        el.scrollTo({ top: scrollH, behavior: "instant" });
+      } else if (curTop !== scrollH && Math.abs(curTop - targetTop) > 1) {
+        // Avoid redundant scrollTop writes and a second synchronous layout read after writing.
         el.scrollTop = scrollH;
       }
-      lastScrollTop = targetTop;
+      const actualTop = el.scrollTop ?? targetTop;
+      const settledTop = Math.abs(actualTop - targetTop) <= 2 ? actualTop : targetTop;
+      lastScrollTop = settledTop;
+      anchorTop = settledTop;
     }
     awayFromBottom.value = false;
-    programmaticResetTimer = setTimeout(() => { programmatic = false; }, behavior === "smooth" ? 350 : 0);
+    programmaticResetTimer = setTimeout(() => { programmatic = false; }, behavior === "smooth" ? 450 : 0);
     return true;
   }
 
@@ -173,19 +257,37 @@ export function useStickBottom(containerRef, options = {}) {
    */
   function scrollToBottom(opts = {}) {
     const force = Boolean(opts?.force);
-    const behavior = opts?.behavior === "smooth" ? "smooth" : "instant";
+    const explicitBehavior = opts?.behavior === "smooth" ? "smooth" : opts?.behavior === "instant" ? "instant" : "";
     const resetUnread = opts?.resetUnread !== false;
+    observeMaxTop();
     if (force) {
       // A send/jump supersedes a reader anchor even if older() is still in flight.
-      if (options.content && preserving) { anchorVersion++; preserving = false; }
+      if (preserving) { anchorVersion++; preserving = false; }
       stickToBottom.value = true;
       awayFromBottom.value = false;
       if (resetUnread) unreadCount.value = 0;
     } else if (!stickToBottom.value) {
       return Promise.resolve(false);
     }
+
+    // While a smooth jump-to-bottom is gliding and height has not changed, ignore redundant ResizeObserver nudges.
+    if (!force && !explicitBehavior && smoothActive && !pendingExplicitInstant) {
+      const curScrollH = containerRef?.value?.scrollHeight || 0;
+      if (Math.abs(curScrollH - smoothTargetH) <= 2) {
+        return Promise.resolve(true);
+      }
+    }
+
     pendingForce = pendingForce || force;
-    if (behavior === "smooth") pendingBehavior = "smooth";
+    if (explicitBehavior === "smooth") {
+      pendingBehavior = "smooth";
+      pendingExplicitInstant = false;
+    } else if (explicitBehavior === "instant" || force) {
+      pendingBehavior = "instant";
+      pendingExplicitInstant = true;
+    } else if (smoothActive && !pendingExplicitInstant) {
+      pendingBehavior = "smooth";
+    }
 
     return new Promise((resolve) => {
       pendingResolvers.push(resolve);
@@ -197,6 +299,7 @@ export function useStickBottom(containerRef, options = {}) {
         const resolvers = pendingResolvers;
         pendingForce = false;
         pendingBehavior = "instant";
+        pendingExplicitInstant = false;
         pendingResolvers = [];
         const scrolled = performScroll(doForce, doBehavior);
         for (const done of resolvers) done(scrolled);
@@ -236,6 +339,7 @@ export function useStickBottom(containerRef, options = {}) {
   }
 
   function unlock() {
+    clearSmooth();
     stickToBottom.value = false;
     cancelPendingScroll(false);
   }
@@ -258,6 +362,10 @@ export function useStickBottom(containerRef, options = {}) {
       if (version === anchorVersion && containerRef?.value === el) {
         el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
         lastScrollTop = el.scrollTop;
+        anchorTop = lastScrollTop;
+        lastScrollHeight = el.scrollHeight || 0;
+        lastViewportHeight = el.clientHeight || 0;
+        minMaxTop = Math.max(0, lastScrollHeight - lastViewportHeight);
       }
       return res;
     } finally {
@@ -282,6 +390,10 @@ export function useStickBottom(containerRef, options = {}) {
     try {
       el.scrollTop = savedTop;
       lastScrollTop = el.scrollTop;
+      anchorTop = lastScrollTop;
+      lastScrollHeight = el.scrollHeight || 0;
+      lastViewportHeight = el.clientHeight || 0;
+      minMaxTop = Math.max(0, lastScrollHeight - lastViewportHeight);
       awayFromBottom.value = distanceFromBottom(el) > reattachThreshold;
       if (!awayFromBottom.value) stickToBottom.value = true;
     } finally {
@@ -300,6 +412,7 @@ export function useStickBottom(containerRef, options = {}) {
         ([el, content, active], _, onCleanup) => {
           if (!active || !el || !content) return;
           const observer = new ResizeObserver(() => {
+            observeMaxTop(el);
             if (!preserving && stickToBottom.value && !rafId) void scrollToBottom();
           });
           observer.observe(el);
@@ -313,6 +426,7 @@ export function useStickBottom(containerRef, options = {}) {
     stopWatch();
     unbind();
     cancelPendingScroll(false);
+    clearSmooth();
     clearTimeout(programmaticResetTimer);
   }
 
@@ -327,6 +441,7 @@ export function useStickBottom(containerRef, options = {}) {
     showJumpButton,
     distanceFromBottom,
     isNearBottom,
+    isSmoothScrolling: () => smoothActive,
     scrollToBottom,
     jumpToBottom,
     notifyNewMessages,

@@ -346,8 +346,11 @@ const renderedRows = computed(() => (virtualActive.value ? displayed.value.slice
 function pinVirtualTail() {
   const len = displayed.value.length;
   if (len <= VIRTUAL_THRESHOLD) return;
+  const alreadyAtTail = vEnd.value >= len - VIRTUAL_OVERSCAN && (vEnd.value - vStart.value) >= VIRTUAL_OVERSCAN;
   vEnd.value = len;
-  vStart.value = Math.max(0, len - VIRTUAL_INITIAL_TAIL);
+  if (!alreadyAtTail) {
+    vStart.value = Math.max(0, len - VIRTUAL_INITIAL_TAIL);
+  }
 }
 
 function findOffsetIndex(offsets, target) {
@@ -398,6 +401,7 @@ function syncVirtualWindow() {
   virtualRaf = 0;
   if (!virtualActive.value || !transcript.value || !virtualLayout.value) return;
   measureRenderedRows();
+  if (stick.stickToBottom.value && stick.isSmoothScrolling?.()) return;
   const el = transcript.value;
   const len = displayed.value.length;
   const offsets = virtualLayout.value.offsets;
@@ -410,8 +414,8 @@ function syncVirtualWindow() {
   const nextEnd = Math.min(len, lastIdx + 1 + VIRTUAL_OVERSCAN);
   const movedEnough = Math.abs(nextStart - vStart.value) >= 4
     || Math.abs(nextEnd - vEnd.value) >= 4
-    || nextStart === 0
-    || nextEnd === len
+    || (nextStart === 0 && vStart.value !== 0)
+    || (nextEnd === len && vEnd.value !== len)
     || vEnd.value === 0;
   if (movedEnough && (nextStart !== vStart.value || nextEnd !== vEnd.value)) {
     vStart.value = nextStart;
@@ -1026,6 +1030,21 @@ async function loadArchive() {
   }
 }
 
+async function applyOlderPage(apply) {
+  if (!props.active) {
+    apply();
+    return;
+  }
+  if (stick.stickToBottom.value) {
+    apply();
+    pinVirtualTail();
+    void stick.scrollToBottom();
+    await nextTick();
+  } else {
+    await stick.preservePosition(apply);
+  }
+}
+
 /** Prepend one older page while keeping the message under the reader's eyes exactly where it was. */
 async function loadOlder(liveOnly = false) {
   if (loadingOlder.value || !activeHasMore.value || disposed) return;
@@ -1040,7 +1059,7 @@ async function loadOlder(liveOnly = false) {
       if (disposed || !inTopic.value || activeTopicId.value !== taskId || topicState.value.messages[0]?.seq !== first) return;
       mergeServerTaskStatus(res?.taskStatus);
       mergeServerTaskMeta(res?.taskMeta);
-      await stick.preservePosition(async () => {
+      await applyOlderPage(() => {
         const merged = mergeMessages(res?.messages || [], topicState.value.messages);
         const nextHasMore = (res?.messages?.length || 0) > 0 && Boolean(res?.hasMore);
         const nextLastSeq = Math.max(topicState.value.lastSeq || 0, merged.at(-1)?.seq || 0);
@@ -1064,9 +1083,7 @@ async function loadOlder(liveOnly = false) {
   if (!hasMore.value) return;
   loadingOlder.value = true;
   try {
-    await stick.preservePosition(async () => {
-      await history.older();
-    });
+    await history.older(applyOlderPage);
   } catch (e) { if (!disposed && !e.network) error.value = e.message; }
   finally { loadingOlder.value = false; }
 }
@@ -1669,6 +1686,7 @@ function getEmployeeScroll(key) {
 .chat-column { max-width: 820px; margin: 0 auto; padding: 16px 24px 8px; }
 .chat-list { display: block; }
 .chat-row { display: block; }
+.chat-list > .chat-row:first-child :deep(.chat-message.continued) { margin-top: 0; }
 .virtual-spacer { width: 100%; pointer-events: none; }
 .chat-welcome { display: grid; gap: 8px; padding: 32px 0 24px; }
 .chat-welcome h3 { font-size: 20px; background: var(--hero-title-bg, none); -webkit-background-clip: text; background-clip: text; color: var(--hero-title-color, inherit); }
