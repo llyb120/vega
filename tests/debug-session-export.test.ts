@@ -154,6 +154,17 @@ test("frontend export uses native streaming download endpoint without props.api 
   assert.equal(state.messages.value.length, 60, "export does not alter displayed messages");
 });
 
+test("expert diagnostics explicitly use their own preflight, attachment and download name", async () => {
+  const state = mount(async () => fixture());
+  await state.refresh();
+  await state.exportSession("experts");
+  assert.equal(state.fetches[0].url, "/api/debug/sessions/session-fixture/export?diagnostics=1&check=1");
+  assert.equal(state.links[0].href, "/api/debug/sessions/session-fixture/export?diagnostics=1");
+  assert.equal(state.links[0].download, "vega-experts-session-fixture.json");
+  assert.equal(state.links[0].clicked, true);
+  assert.match(source, /aria-label="导出专家诊断（JSON）"/);
+});
+
 test("frontend export state is isolated from refresh busy state during live SSE updates", async () => {
   const payload = fixture();
   let releaseHead!: () => void;
