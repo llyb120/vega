@@ -317,6 +317,8 @@ export type SessionExportOptions = {
   batchSize?: number;
   contextMaxMessages?: number;
   signal?: AbortSignal;
+  canReadPhase?: (child: Session) => Promise<boolean>;
+  expertDiagnostics?: (signal: AbortSignal) => AsyncIterable<string>;
 };
 
 /**
@@ -339,19 +341,20 @@ export function createSessionExportStream(
   const gzipStream = useGzip ? createGzip({ level: 5 }) : undefined;
   const output: Readable = gzipStream ? raw.pipe(gzipStream) : raw;
 
-  let aborted = false;
-  const isAborted = () => aborted || !!options.signal?.aborted;
+  const controller = new AbortController();
+  const isAborted = () => controller.signal.aborted || !!options.signal?.aborted;
   const abort = () => {
-    aborted = true;
+    controller.abort();
     raw.destroy();
     gzipStream?.destroy();
   };
   options.signal?.addEventListener("abort", abort, { once: true });
   raw.once("close", () => {
-    aborted = true;
+    controller.abort();
   });
+  if (gzipStream) raw.on("error", error => gzipStream.destroy(error));
   gzipStream?.once("close", () => {
-    aborted = true;
+    controller.abort();
     raw.destroy();
   });
 
@@ -409,7 +412,11 @@ export function createSessionExportStream(
         const rootId = parentId || key;
         const siblings = await store.sessionsByStageSource(rootId);
         if (isAborted()) return;
-        const childPhases = siblings.filter((item) => item.phaseRole);
+        const childPhases: Session[] = [];
+        for (const item of siblings) {
+          if (isAborted()) return;
+          if (item.phaseRole && (!options.canReadPhase || await options.canReadPhase(item))) childPhases.push(item);
+        }
         if (childPhases.length) {
           if (!(await writeChunk(raw, `,"phaseTranscripts":{`, isAborted))) return;
           for (let i = 0; i < childPhases.length; i++) {
@@ -423,6 +430,12 @@ export function createSessionExportStream(
         }
       }
 
+      if (options.expertDiagnostics) {
+        if (!(await writeChunk(raw, ',"expertDiagnostics":', isAborted))) return;
+        for await (const chunk of options.expertDiagnostics(controller.signal)) {
+          if (!(await writeChunk(raw, chunk, isAborted))) return;
+        }
+      }
       if (!(await writeChunk(raw, "}\n", isAborted))) return;
       raw.end();
     } catch (error) {
