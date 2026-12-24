@@ -1,5 +1,5 @@
 <script setup vapor>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, toRaw, watch } from "vue";
 import Icon from "./Icon.vue";
 import UserAvatar from "./UserAvatar.vue";
 
@@ -32,6 +32,8 @@ const addError = ref("");
 
 let disposed = false;
 let searchSeq = 0;
+const syncMap = new WeakMap();
+const ECHO_TTL_MS = 5000;
 
 function normalizePerms(raw) {
   const isUse = raw?.access === "use";
@@ -44,18 +46,51 @@ function normalizePerms(raw) {
   };
 }
 
+function snapshotGrant(raw) {
+  return { access: raw.access, ...normalizePerms(raw) };
+}
+
+function getSync(u) {
+  const key = toRaw(u);
+  let state = syncMap.get(key);
+  if (!state) {
+    state = { committed: snapshotGrant(u), inFlight: null, pendingEchoes: [] };
+    syncMap.set(key, state);
+  }
+  return state;
+}
+
+function pushEcho(sync, grant) {
+  const now = Date.now();
+  sync.pendingEchoes = sync.pendingEchoes.filter((item) => now - item.at < ECHO_TTL_MS);
+  sync.pendingEchoes.push({ ...grant, at: now });
+  if (sync.pendingEchoes.length > 16) sync.pendingEchoes.shift();
+}
+
+function consumeEcho(sync, access, perms) {
+  const now = Date.now();
+  sync.pendingEchoes = sync.pendingEchoes.filter((item) => now - item.at < ECHO_TTL_MS);
+  const idx = sync.pendingEchoes.findIndex((item) => sameGrant(item, access, perms));
+  if (idx < 0) return false;
+  sync.pendingEchoes.splice(0, idx + 1);
+  return true;
+}
+
 function makeMember(u) {
-  return reactive({
+  const grant = snapshotGrant(u);
+  const member = reactive({
     id: u.id,
     username: u.username,
     role: u.role || "operator",
     disabled: Boolean(u.disabled),
-    access: u.access,
-    ...normalizePerms(u),
-    pending: null,
+    ...grant,
+    saving: false,
+    revoking: false,
     saved: false,
     error: "",
   });
+  syncMap.set(toRaw(member), { committed: { ...grant }, inFlight: null, pendingEchoes: [] });
+  return member;
 }
 
 function sameGrant(target, access, perms) {
@@ -69,7 +104,7 @@ function sameGrant(target, access, perms) {
 
 const shared = computed(() => members.value.length);
 const canUse = (u) => !u.disabled && u.role !== "viewer";
-const canConfigure = (u) => canUse(u) && (u.pending || u).access === "use";
+const canConfigure = (u) => canUse(u) && u.access === "use";
 
 const activeIds = computed(() => new Set(members.value.map((m) => m.id)));
 const candidates = computed(() => {
@@ -139,14 +174,28 @@ function applyChange(incoming) {
   if (incoming.access === "revoked") {
     if (idx >= 0) {
       const u = members.value[idx];
-      if (u.pending?.access === "revoked") u.pending.confirmed = true;
+      const sync = getSync(u);
+      if (sync.inFlight) sync.inFlight.superseded = true;
+      sync.pendingEchoes.length = 0;
       members.value.splice(idx, 1);
     }
     return;
   }
   if (idx >= 0) {
     const u = members.value[idx];
-    if (u.pending) u.pending.confirmed = true;
+    const sync = getSync(u);
+    if (incoming.role) u.role = incoming.role;
+    if (typeof incoming.disabled === "boolean") u.disabled = incoming.disabled;
+    if (consumeEcho(sync, incoming.access, perms)) {
+      if (sync.inFlight && sameGrant(sync.inFlight.grant, incoming.access, perms)) {
+        sync.committed = { access: incoming.access, ...perms };
+      }
+      return;
+    }
+    if (u.revoking) return;
+    sync.pendingEchoes.length = 0;
+    sync.committed = { access: incoming.access, ...perms };
+    if (sync.inFlight) sync.inFlight.superseded = true;
     if (!sameGrant(u, incoming.access, perms)) {
       Object.assign(u, { access: incoming.access, ...perms, error: "", saved: false });
     }
@@ -161,14 +210,17 @@ async function addMember(candidate, access) {
   addingId.value = candidate.id;
   addError.value = "";
   const perms = { settings: false, principles: false, skills: false, mcp: false, browser: false };
+  const grant = { access, ...perms };
   try {
-    await props.api(path, "POST", { userId: candidate.id, access, ...perms });
+    await props.api(path, "POST", { userId: candidate.id, ...grant });
     if (disposed) return;
     const existing = members.value.find((m) => m.id === candidate.id);
     if (existing) {
-      Object.assign(existing, { access, ...perms, saved: true, error: "" });
+      getSync(existing).committed = { ...grant };
+      Object.assign(existing, { ...grant, saved: true, error: "" });
     } else {
-      const added = makeMember({ ...candidate, access, ...perms });
+      const added = makeMember({ ...candidate, ...grant });
+      pushEcho(getSync(added), grant);
       added.saved = true;
       members.value.push(added);
     }
@@ -181,41 +233,107 @@ async function addMember(candidate, access) {
   }
 }
 
-async function update(u, nextAccess, nextPerms) {
-  const perms = nextAccess === "use"
-    ? normalizePerms({ access: "use", ...(u.pending || u), ...nextPerms })
-    : { settings: false, principles: false, skills: false, mcp: false, browser: false };
-  if (u.pending || sameGrant(u, nextAccess, perms)) return;
-  u.pending = { access: nextAccess, ...perms };
-  u.error = "";
-  u.saved = false;
+async function flushSave(u) {
+  const sync = getSync(u);
+  if (u.saving) return;
+  u.saving = true;
+  let lastSaved = false;
   try {
-    await props.api(path, "POST", { userId: u.id, access: nextAccess, ...perms });
-    if (disposed) return;
-    if (nextAccess === "revoked") {
-      const idx = members.value.findIndex((item) => item.id === u.id);
-      if (idx >= 0) members.value.splice(idx, 1);
-      if (search.value.trim()) void runSearch();
-      return;
+    while (!disposed) {
+      if (u.revoking) {
+        const perms = { settings: false, principles: false, skills: false, mcp: false, browser: false };
+        const req = { grant: { access: "revoked", ...perms }, superseded: false };
+        sync.inFlight = req;
+        try {
+          await props.api(path, "POST", { userId: u.id, access: "revoked", ...perms });
+          if (disposed) return;
+          const idx = members.value.findIndex((item) => item.id === u.id);
+          if (idx >= 0) members.value.splice(idx, 1);
+          if (search.value.trim()) void runSearch();
+          return;
+        } catch (e) {
+          u.revoking = false;
+          if (!disposed && !req.superseded) u.error = e.message;
+          lastSaved = false;
+          break;
+        } finally {
+          if (sync.inFlight === req) sync.inFlight = null;
+        }
+      }
+
+      const target = snapshotGrant(u);
+      if (sameGrant(sync.committed, target.access, target)) break;
+
+      const req = { grant: target, superseded: false };
+      sync.inFlight = req;
+      pushEcho(sync, target);
+      try {
+        await props.api(path, "POST", { userId: u.id, ...target });
+        if (disposed) return;
+        if (!req.superseded) {
+          sync.committed = { ...target };
+        }
+        lastSaved = !req.superseded && sameGrant(u, target.access, target);
+      } catch (e) {
+        const echoIdx = sync.pendingEchoes.findIndex((item) => sameGrant(item, target.access, target));
+        if (echoIdx >= 0) sync.pendingEchoes.splice(echoIdx, 1);
+        if (!disposed && !req.superseded) {
+          Object.assign(u, sync.committed);
+          u.error = e.message;
+        }
+        lastSaved = false;
+        break;
+      } finally {
+        if (sync.inFlight === req) sync.inFlight = null;
+      }
     }
-    if (!u.pending.confirmed) Object.assign(u, { access: nextAccess, ...perms });
-    u.saved = sameGrant(u, nextAccess, perms);
-  } catch (e) {
-    if (!disposed && !u.pending?.confirmed) u.error = e.message;
+    if (!disposed && !u.revoking && !u.error) {
+      u.saved = lastSaved && sameGrant(u, sync.committed.access, sync.committed);
+    }
   } finally {
-    u.pending = null;
+    if (!disposed) u.saving = false;
   }
 }
 
-function togglePerm(u, key, checked) {
-  if (!canConfigure(u)) return;
-  const current = u.pending || u;
-  void update(u, "use", {
-    settings: current.settings,
-    principles: current.principles,
-    skills: current.skills,
-    mcp: current.mcp,
-    browser: current.browser,
+function update(u, nextAccess, nextPerms) {
+  if (u.revoking) return;
+  if (nextAccess === "revoked") {
+    u.revoking = true;
+    u.error = "";
+    u.saved = false;
+    void flushSave(u);
+    return;
+  }
+  if (nextAccess === "use" && !canUse(u)) return;
+  if (nextAccess === "read" && u.disabled) return;
+  const perms = nextAccess === "use"
+    ? normalizePerms({ access: "use", ...u, ...nextPerms })
+    : { settings: false, principles: false, skills: false, mcp: false, browser: false };
+  const sync = getSync(u);
+  const changedUi = !sameGrant(u, nextAccess, perms);
+  const needsSync = !sameGrant(sync.committed, nextAccess, perms);
+  if (!changedUi && (!needsSync || u.saving)) return;
+  if (changedUi) Object.assign(u, { access: nextAccess, ...perms });
+  u.error = "";
+  if (!needsSync && !u.saving) {
+    u.saved = true;
+    return;
+  }
+  u.saved = false;
+  void flushSave(u);
+}
+
+function togglePerm(u, key, checked, event) {
+  if (u.revoking || !canConfigure(u)) {
+    if (event?.target) event.target.checked = Boolean(u[key]);
+    return;
+  }
+  update(u, "use", {
+    settings: u.settings,
+    principles: u.principles,
+    skills: u.skills,
+    mcp: u.mcp,
+    browser: u.browser,
     [key]: Boolean(checked),
   });
 }
@@ -311,15 +429,15 @@ function togglePerm(u, key, checked) {
         <span>可配置与开放项</span>
         <span>操作</span>
       </div>
-      <div v-for="u in members" :key="u.id" class="member" :aria-busy="!!u.pending">
+      <div v-for="u in members" :key="u.id" class="member" :aria-busy="u.saving">
         <div class="person">
           <span class="picture"><UserAvatar :name="u.username" /></span>
           <div class="identity">
             <strong class="truncate" :title="u.username">{{ u.username }}</strong>
             <div class="caption">
               <span>{{ u.disabled ? "已停用" : roles[u.role] }}</span>
-              <span role="status" :class="{ saved: u.saved }">
-                <template v-if="u.pending">保存中…</template>
+              <span role="status" :class="{ saved: !u.saving && u.saved }">
+                <template v-if="u.saving">保存中…</template>
                 <template v-else-if="u.saved"><Icon name="check" :size="12" />已保存</template>
               </span>
             </div>
@@ -331,11 +449,11 @@ function togglePerm(u, key, checked) {
             v-for="level in levels"
             :key="level.value"
             type="button"
-            :aria-pressed="(u.pending || u).access === level.value"
+            :aria-pressed="u.access === level.value"
             class="granted"
-            :disabled="(level.value === 'use' && !canUse(u)) || (level.value === 'read' && u.disabled)"
-            :aria-disabled="!!u.pending"
-            @click="(u.pending || u).access !== level.value && update(u, level.value)"
+            :disabled="u.revoking || (level.value === 'use' && !canUse(u)) || (level.value === 'read' && u.disabled)"
+            :aria-disabled="u.saving"
+            @click="u.access !== level.value && update(u, level.value)"
           >
             {{ level.label }}
           </button>
@@ -351,10 +469,10 @@ function togglePerm(u, key, checked) {
           >
             <input
               type="checkbox"
-              :checked="Boolean((u.pending || u)[opt.key])"
-              :disabled="!!u.pending || !canConfigure(u)"
+              :checked="Boolean(u[opt.key])"
+              :disabled="!canConfigure(u)"
               :aria-label="u.username + ' ' + opt.label"
-              @change="togglePerm(u, opt.key, $event.target.checked)"
+              @change="togglePerm(u, opt.key, $event.target.checked, $event)"
             />
             <span>{{ opt.label }}</span>
           </label>
@@ -363,7 +481,8 @@ function togglePerm(u, key, checked) {
         <button
           type="button"
           class="ghost sm danger-text remove-btn"
-          :disabled="!!u.pending"
+          :disabled="u.revoking"
+          :aria-disabled="u.saving"
           :aria-label="'移除 ' + u.username"
           @click="update(u, 'revoked')"
         >
@@ -417,7 +536,8 @@ h2 { font-size: 17px; white-space: nowrap; }
 .picture.sm-pic { width: 30px; height: 30px; font-size: 13px; }
 .identity strong { display: block; font-size: 14px; font-weight: 550; }
 .caption { gap: 8px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
-.caption [role=status] { gap: 2px; }
+.caption [role=status] { gap: 2px; white-space: nowrap; }
+.caption [role=status]:empty { display: none; }
 .saved { color: var(--ok); }
 .segmented { justify-self: center; width: min(100%, 184px); }
 .segmented > button { flex: 1; padding: 0 6px; min-height: 30px; }

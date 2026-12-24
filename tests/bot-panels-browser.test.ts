@@ -89,6 +89,7 @@ test("shared BOT grants save in place and read-only histories stay scoped to the
         const mcpBox0 = rows[0].querySelectorAll('input[type=checkbox]')[1];
         skillBox9.click();
         await settle();
+        check(Array.from(row9.querySelectorAll('input[type=checkbox]')).every(cb => !cb.disabled), 'in-flight save must not disable checkboxes and cause disabled->enabled flash');
         mcpBox0.click();
         await settle();
         check(posts.at(-1).userId === '0' && posts.at(-1).mcp === true, 'other members save checkbox independently');
@@ -97,6 +98,37 @@ test("shared BOT grants save in place and read-only histories stay scoped to the
         await settle();
         const boxes9 = Array.from(row9.querySelectorAll('input[type=checkbox]')).map(cb => cb.checked);
         check(gets === 1 && boxes9[0] && !boxes9[1] && boxes9[2] && boxes9[3] && !boxes9[4], 'checkboxes reflect saved & external updates');
+
+        // Rapid consecutive checkbox toggles + delayed own SSE echo must never flash disabled or revert checked state when "已保存" appears.
+        let disabledMutations = 0;
+        const obs9 = new MutationObserver((records) => {
+          for (const rec of records) {
+            if (rec.attributeName === 'disabled') disabledMutations++;
+          }
+        });
+        for (const cb of row9.querySelectorAll('input[type=checkbox]')) obs9.observe(cb, { attributes: true });
+        const mcpBox9 = row9.querySelectorAll('input[type=checkbox]')[1];
+        const settingsBox9 = row9.querySelectorAll('input[type=checkbox]')[4];
+        mcpBox9.click();
+        await settle();
+        const finishMcp = finish;
+        check(row9.getAttribute('aria-busy') === 'true' && mcpBox9.checked && Array.from(row9.querySelectorAll('input[type=checkbox]')).every(cb => !cb.disabled), 'first rapid toggle stays enabled while saving');
+        settingsBox9.click();
+        await settle();
+        check(mcpBox9.checked && settingsBox9.checked, 'second toggle while first save in-flight stays optimistically checked');
+        // First request resolves and its delayed SSE echo arrives before second request finishes.
+        finishMcp({ ok: true });
+        app.$refs.panel.applyChange({ id: '9', username: 'member-9', role: 'operator', access: 'use', skills: true, mcp: true, principles: true, browser: true, settings: false });
+        await settle();
+        check(mcpBox9.checked && settingsBox9.checked && row9.getAttribute('aria-busy') === 'true', 'delayed SSE echo from earlier save never reverts newer optimistic checkbox');
+        finish({ ok: true });
+        await settle();
+        app.$refs.panel.applyChange({ id: '9', username: 'member-9', role: 'operator', access: 'use', skills: true, mcp: true, principles: true, browser: true, settings: true });
+        await settle();
+        obs9.disconnect();
+        check(disabledMutations === 0, 'checkboxes never toggle disabled attribute during save -> 已保存 transition');
+        check(find('[role=status].saved', row9)?.textContent.includes('已保存'), 'row transitions cleanly to 已保存');
+        check(Array.from(row9.querySelectorAll('input[type=checkbox]')).every(cb => cb.checked && !cb.disabled), 'all 5 checkboxes remain checked and enabled after 已保存');
 
         // Search and fail adding member-8 -> shows alert and keeps active count intact.
         input(find('input[type=search]'), 'member-8');
