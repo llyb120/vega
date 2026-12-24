@@ -124,9 +124,10 @@ test("TaskDetail exposes 意图 as the second tab for progressive requirement ta
   const idxBrowser = tabsTpl.indexOf("浏览器<span");
   assert.ok(idxDetail >= 0 && idxReq > idxDetail && idxArt > idxReq && idxBrowser > idxArt, "tab order must be 详情 -> 意图 -> 产物 -> 浏览器");
 
-  // Verify RequirementHistory standalone mode renders every version card in 意图 tab while keeping <details> for inline detail view
+  // Verify RequirementHistory standalone mode renders newest-first timeline (like DeliveryVersions) while keeping <details> for inline detail view
   assert.ok(reqHistorySrc.includes('v-if="latest && standalone" class="requirements standalone"'));
-  assert.ok(reqHistorySrc.includes('v-for="ver in allVersions"'));
+  assert.ok(reqHistorySrc.includes('v-for="row in rows"'));
+  assert.ok(reqHistorySrc.includes("diffDeliveryText("));
   assert.ok(reqHistorySrc.includes('<details v-else-if="latest" class="requirements">'));
   assert.ok(detailSrc.includes('<section class="task-requirements-pane" aria-label="任务意图">'));
 
@@ -309,9 +310,16 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
         const standalonePane = reqHost.querySelector('.task-requirements-pane .requirements.standalone');
         const versionCards = [...(standalonePane?.querySelectorAll('.version-card') || [])];
         const renderedVersions = versionCards.map((el) => Number(el.getAttribute('data-version')));
-        const allVersionsVisible = versionCards.length === 2
+        const latestExpandedOnTop = versionCards.length === 2
+          && renderedVersions[0] === 2
           && versionCards[0].textContent.includes('二版渐进需求目标')
-          && versionCards[1].textContent.includes('初版需求目标');
+          && !versionCards[1].querySelector('.version-panel');
+        // Expand older V1 body and open V1 -> V2 diff on V2, matching DeliveryVersions interaction
+        versionCards[1].querySelector('.version-actions button').click();
+        versionCards[0].querySelectorAll('.version-actions button')[1].click();
+        await nextTick();
+        const olderExpandedAndDiffShown = versionCards[1].textContent.includes('初版需求目标')
+          && versionCards[0].textContent.includes('V1 → V2');
         standalonePane.querySelector('.correct').click();
         await nextTick();
         const corrTextarea = standalonePane.querySelector('textarea');
@@ -324,7 +332,8 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
           progTabLabels,
           secondTabSelected: progTabButtons[1].getAttribute('aria-selected') === 'true',
           renderedVersions,
-          allVersionsVisible,
+          latestExpandedOnTop,
+          olderExpandedAndDiffShown,
           reqActions,
         };
         reqApp.unmount();
@@ -678,7 +687,8 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
       progTabLabels: ["详情", "意图V2", "产物4", "浏览器"],
       secondTabSelected: true,
       renderedVersions: [2, 1],
-      allVersionsVisible: true,
+      latestExpandedOnTop: true,
+      olderExpandedAndDiffShown: true,
       reqActions: [["resume", "支持直接补充需求"]],
     });
     assert.equal(parsed.dmStayedInAllChat, true, "manual switch to 全部对话 must not auto-revert when selectedTask refreshes");
