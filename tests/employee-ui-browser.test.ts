@@ -21,7 +21,7 @@ test("work panel keeps long task titles, requests and reply controls inside narr
       <div id="fixture" style="position:relative;display:flex;height:500px">
         <aside class="work-panel"><header class="panel-head"><h3>工作面板</h3><button class="link">全部任务</button><button class="icon sm">×</button></header>
           <div class="panel-scroll"><section class="panel-section">
-            <article class="attention-card"><button class="task-title">${long}</button><p class="attention-text">需要补充：${long}\nTAPD_ACCESS_TOKEN_${"token".repeat(100)}</p><form class="answer"><textarea rows="2" placeholder="补充信息后，热心市民会继续处理原任务"></textarea><button class="primary sm">回复并继续</button></form></article>
+            <article class="attention-card"><button class="task-title">${long}</button><p class="attention-text">需要补充：${long}\nTAPD_ACCESS_TOKEN_${"token".repeat(100)}</p><div class="assist-panel-choices"><button class="sm primary">重试复核</button><button class="sm">人工审核并完成</button></div><form class="answer"><textarea rows="2" placeholder="补充信息后，热心市民会继续处理原任务"></textarea><button class="primary sm">回复并继续</button></form></article>
             <article class="attention-card"><button class="task-title">${long}</button><p class="attention-text">需要确认：${long}</p><div class="actions"><button class="primary sm">批准执行</button><button class="sm">驳回</button></div></article>
             <button class="task-row"><span class="task-row-head"><span class="badge">进行中</span><time>刚刚</time></span><strong>${long}</strong><span class="task-row-note">${long}</span><span class="mini-progress"><span style="width:50%"></span></span></button>
           </section></div>
@@ -33,7 +33,7 @@ test("work panel keeps long task titles, requests and reply controls inside narr
           for (const overlay of [false, true]) {
             panel.classList.toggle('overlay', overlay);
             const bounds = panel.getBoundingClientRect();
-            const overflow = [...panel.querySelectorAll('.panel-scroll,.attention-card,.task-title,.attention-text,.answer,.answer textarea,.actions,.task-row,.task-row strong,.task-row-note')].filter(element => {
+            const overflow = [...panel.querySelectorAll('.panel-scroll,.attention-card,.task-title,.attention-text,.assist-panel-choices,.assist-panel-choices button,.answer,.answer textarea,.actions,.task-row,.task-row strong,.task-row-note')].filter(element => {
               const rect = element.getBoundingClientRect();
               return element.scrollWidth > element.clientWidth + 1 || rect.left < bounds.left - 1 || rect.right > bounds.right + 1;
             }).map(element => element.className || element.tagName);

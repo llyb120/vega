@@ -23,6 +23,7 @@ test("task details and work panel post readable choices with stable keys on narr
         import TaskAssistCard from "../web/src/TaskAssistCard.vue";
         import WorkPanel from "../web/src/WorkPanel.vue";
         import UserMessage from "../web/src/UserMessage.vue";
+        import "../web/src/style.css";
         const out=document.getElementById("result");
         (async()=>{
           const key="continue_on_f2cf3a2", label="以新基线继续原任务";
@@ -157,13 +158,45 @@ test("task details and work panel post readable choices with stable keys on narr
           check(!getButton("人工审核并完成"),"direct draft visible to unauthorized observer");
           await mount(TaskDetail,{task:{...unverifiedTask,partialReport:{kind:"draft",refs:[124],text:"草稿已过期"}},act:()=>true});
           check(getButton("人工审核并完成")?.disabled===true,"stale draft button not disabled");
+          const wpCalls=[];
+          let resolveWpAct;
+          await mount(WorkPanel,{attention:[unverifiedTask],act:(target,action,payload)=>{
+            wpCalls.push([target.id,action,payload]);
+            return new Promise(r=>{resolveWpAct=r;});
+          }});
+          const retryBtn=getButton("重试复核"), reviewBtn=getButton("人工审核并完成");
+          check(retryBtn && reviewBtn,"missing work panel review buttons");
+          check(!reviewBtn.classList.contains("link") && reviewBtn.classList.contains("sm") && retryBtn.classList.contains("sm") && retryBtn.classList.contains("primary"),"manual review must be a secondary sm button matching retry");
+          check(retryBtn.parentElement===reviewBtn.parentElement && retryBtn.parentElement.classList.contains("assist-panel-choices"),"manual review and retry must share .assist-panel-choices");
+          check(!document.querySelector(".attention-card .link.detail"),"redundant detail link must not sit above button group");
+          const cardEl=document.querySelector(".attention-card"), answerTa=document.querySelector(".attention-card .answer textarea");
+          const cardBox=cardEl.getBoundingClientRect(), retryBox=retryBtn.getBoundingClientRect(), reviewBox=reviewBtn.getBoundingClientRect(), taBox=answerTa.getBoundingClientRect();
+          check(Math.abs(retryBox.height-reviewBox.height)<=1 && retryBox.height>=24,"manual review and retry button heights mismatch: "+retryBox.height+" vs "+reviewBox.height);
+          check(Math.abs(retryBox.top-reviewBox.top)<=1 && reviewBox.left>=retryBox.right+4,"buttons must sit side-by-side on standard panel widths");
+          check(reviewBox.right<=cardBox.right+1 && Math.max(retryBox.bottom,reviewBox.bottom)<=taBox.top+1,"buttons must stay inside card and above answer textarea");
+          const panelRoot=document.querySelector(".work-panel");
+          panelRoot.style.width="160px";
+          const narrowCard=cardEl.getBoundingClientRect(), narrowRetry=retryBtn.getBoundingClientRect(), narrowReview=reviewBtn.getBoundingClientRect();
+          check(narrowReview.top>=narrowRetry.bottom+3 && narrowReview.right<=narrowCard.right+1,"buttons must wrap cleanly without overlap on ultra-narrow widths");
+          panelRoot.style.width="";
+          retryBtn.click();await nextTick();
+          check(wpCalls.length===1 && wpCalls[0][1]==="answer" && wpCalls[0][2]==="重试复核","retry button must trigger answer control");
+          check(retryBtn.disabled && reviewBtn.disabled,"both buttons must disable while busy");
+          resolveWpAct(true);await new Promise(r=>setTimeout(r,0));await nextTick();
+          check(!retryBtn.disabled && !reviewBtn.disabled,"buttons must re-enable after busy");
+          reviewBtn.click();await nextTick();
+          check(!!document.querySelector(".task-detail") && document.querySelector("#app").textContent.includes("未验收草稿"),"clicking manual review in work panel must open task detail draft");
+          for(const blocked of [{readonly:true,attention:[unverifiedTask]},{attention:[{...unverifiedTask,canControl:false}]},{attention:[{...unverifiedTask,canDecideFinalOffer:false}]}]){
+            await mount(WorkPanel,{act:()=>true,...blocked});
+            check(!getButton("人工审核并完成") && !!getButton("查看详情"),"unauthorized or readonly panel must hide manual review and show 查看详情");
+          }
           check(!errors.length,"vue errors");out.textContent="PASS";
         })().catch(e=>out.textContent="FAIL: "+e);
       `;}
-    }],build:{lib:{entry,name:"OptionFixture",formats:["iife"],fileName:()=>"fixture.js"},outDir:temp,minify:false,
+    }],build:{lib:{entry,name:"OptionFixture",formats:["iife"],fileName:()=>"fixture.js",cssFileName:"fixture"},outDir:temp,minify:false,
       rollupOptions:{output:{inlineDynamicImports:true}}}});
     const page=join(temp,"page.html");
-    await writeFile(page,'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><main id="app"></main><output id="result">pending</output><script>window.onerror=(message)=>document.getElementById("result").textContent="BOOT: "+message</script><script src="fixture.js"></script>');
+    await writeFile(page,'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><link rel="stylesheet" href="fixture.css"><main id="app"></main><output id="result">pending</output><script>window.onerror=(message)=>document.getElementById("result").textContent="BOOT: "+message</script><script src="fixture.js"></script>');
     for(const size of ["390,844","1280,900"]){
       const {stdout}=await promisify(execFile)(process.env.VEGA_CHROME_PATH||"chromium",["--headless=new","--no-sandbox","--disable-gpu","--disable-dev-shm-usage",
         "--disable-background-networking","--window-size="+size,"--virtual-time-budget=5000","--user-data-dir="+join(temp,"chrome-"+size),

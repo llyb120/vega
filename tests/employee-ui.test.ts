@@ -238,6 +238,15 @@ test("work panel attention cards summarize long briefs and leave full detail to 
   assert(panel.includes("function brief(") && /brief\(taskDisplayTitle\((?:group\.)?task\)\)/.test(panel), "titles must be summarized");
   assert(/brief\((?:group\.)?task\.status === 'approval' \? (?:group\.)?task\.approval : (?:group\.)?task\.waiting/.test(panel), "approval/waiting bodies must be summarized");
   assert(panel.includes('查看详情') && (panel.includes("selectTask(group.task.id)") || panel.includes("emit('open', task.id)")), "users open the task for the full brief");
+  const choicesIdx = panel.indexOf('class="assist-panel-choices"');
+  const answerIdx = panel.indexOf('class="answer"', choicesIdx);
+  assert(
+    choicesIdx > -1 &&
+      answerIdx > choicesIdx &&
+      panel.slice(choicesIdx, answerIdx).includes('class="sm"') &&
+      panel.slice(choicesIdx, answerIdx).includes("人工审核并完成"),
+    "manual draft review renders as a standard button alongside quick actions above the answer form",
+  );
   assert(panel.includes("-webkit-line-clamp: 2") && panel.includes("-webkit-line-clamp: 3"), "CSS clamps keep cards scannable");
   assert(!panel.match(/attention-text[^}]*white-space:\s*pre-wrap/), "pre-wrap would expand the whole brief in the panel");
 });

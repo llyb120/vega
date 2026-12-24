@@ -250,11 +250,27 @@ async function run(task, action, replyText) {
   }
   finally { busy.value = ""; }
 }
+function hasPartialDeliveryDecision(task) {
+  return Boolean(task?.partialDelivery || task?.waitingAssist?.options?.some((opt) => opt.partialDelivery));
+}
+function canManualReviewDraft(task) {
+  return Boolean(
+    !props.readonly &&
+    task?.status === "waiting" &&
+    !hasPartialDeliveryDecision(task) &&
+    task.unverifiedDraftVersion &&
+    task.canDecideFinalOffer !== false &&
+    task.canControl !== false,
+  );
+}
 function quickOptions(task) {
   const assist = task?.waitingAssist;
   if (!assist?.options?.length || assist.multiSelect || assist.fields?.length || assist.options.length > 4) return [];
   if (assist.options.some((opt) => opt.needsDetail || opt.partialDelivery)) return [];
   return assist.options;
+}
+function quickActionsForPanel(task) {
+  return quickOptions(task).length ? [] : defaultQuickActions(task?.waitingAssist).slice(0, 2);
 }
 function openBrowser(task) {
   const browser = task?.waitingAssist?.browser;
@@ -431,7 +447,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
             </span>
             <button type="button" class="task-title" :title="group.task.text" @click="selectTask(group.task.id)">{{ brief(taskDisplayTitle(group.task)) }}</button>
             <p class="attention-text" :title="group.task.status === 'approval' ? group.task.approval : group.task.waiting"><strong>{{ group.task.status === 'approval' ? '需要确认' : '需要补充' }}：</strong>{{ brief(group.task.status === 'approval' ? group.task.approval : group.task.waiting, 96) }}</p>
-            <button type="button" class="link detail" @click="selectTask(group.task.id)">{{ group.task.partialDelivery || group.task.waitingAssist?.options?.some((opt) => opt.partialDelivery) ? '查看详情并决定部分交付' : group.task.unverifiedDraftVersion && group.task.canDecideFinalOffer !== false && group.task.canControl !== false && !readonly ? '人工审核并完成' : '查看详情' }}</button>
+            <button v-if="!canManualReviewDraft(group.task)" type="button" class="link detail" @click="selectTask(group.task.id)">{{ hasPartialDeliveryDecision(group.task) ? '查看详情并决定部分交付' : '查看详情' }}</button>
             <div v-if="group.task.status === 'waiting' && group.task.waitingAssist?.images?.length" class="assist-thumb-row">
               <button type="button" class="assist-thumb-btn" title="查看详情大图" @click="selectTask(group.task.id)">
                 <img :src="group.task.waitingAssist.images[0].url" :alt="group.task.waitingAssist.images[0].caption || '协助截图'" loading="lazy" decoding="async" />
@@ -442,11 +458,10 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
               <button v-if="group.task.waitingAssist?.browser && !group.task.execution?.localBrowser && canOpenBrowser" type="button" class="sm" :disabled="!!busy" @click="openBrowser(group.task)"><Icon name="external" :size="13" />前往标签页</button>
               <button v-if="group.task.waitingAssist?.settingsRoute && !readonly" type="button" class="sm" :disabled="!!busy" @click="emit('open-settings', group.task.waitingAssist.settingsRoute)"><Icon name="settings" :size="13" />{{ group.task.waitingAssist.settingsLabel || defaultSettingsLabel(group.task.waitingAssist.settingsRoute) }}</button>
             </div>
-            <div v-if="!readonly && group.task.status === 'waiting' && quickOptions(group.task).length" class="assist-panel-choices">
-              <button v-for="(opt, idx) in quickOptions(group.task)" :key="idx" type="button" class="sm" :class="{ primary: opt.recommended }" :disabled="!!busy" @click="run(group.task, 'answer', { text: opt.label, assistChoice: assistChoicePayload(group.task, { selectedOptions: [idx] }) })">{{ opt.label }}</button>
-            </div>
-            <div v-else-if="!readonly && group.task.status === 'waiting' && defaultQuickActions(group.task.waitingAssist).length" class="assist-panel-choices">
-              <button v-for="(actItem, idx) in defaultQuickActions(group.task.waitingAssist).slice(0, 2)" :key="idx" type="button" class="sm" :class="actItem.tone === 'primary' ? 'primary' : ''" :disabled="!!busy" @click="run(group.task, 'answer', actItem.reply || actItem.label)">{{ actItem.label }}</button>
+            <div v-if="!readonly && group.task.status === 'waiting' && (quickOptions(group.task).length || defaultQuickActions(group.task.waitingAssist).length || canManualReviewDraft(group.task))" class="assist-panel-choices">
+              <button v-for="(opt, idx) in quickOptions(group.task)" :key="'opt-' + idx" type="button" class="sm" :class="{ primary: opt.recommended }" :disabled="!!busy" @click="run(group.task, 'answer', { text: opt.label, assistChoice: assistChoicePayload(group.task, { selectedOptions: [idx] }) })">{{ opt.label }}</button>
+              <button v-for="(actItem, idx) in quickActionsForPanel(group.task)" :key="'act-' + idx" type="button" class="sm" :class="actItem.tone === 'primary' ? 'primary' : ''" :disabled="!!busy" @click="run(group.task, 'answer', actItem.reply || actItem.label)">{{ actItem.label }}</button>
+              <button v-if="canManualReviewDraft(group.task)" type="button" class="sm" :disabled="!!busy" @click="selectTask(group.task.id)">人工审核并完成</button>
             </div>
             <div v-if="!readonly && group.task.status === 'approval' && !group.task.partialDelivery" class="actions"><button type="button" class="primary sm" :disabled="!!busy" @click="run(group.task, 'approve')"><Icon name="check" :size="14" />批准执行</button><button type="button" class="sm" :disabled="!!busy" @click="run(group.task, 'reject')">驳回</button></div>
             <div v-else-if="group.task.status === 'waiting' && group.task.waitingAssist?.kind === 'credential'" class="assist-panel-links">
@@ -573,8 +588,8 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .assist-thumb-btn { flex: none; height: auto; padding: 3px; border: 1px solid var(--border); border-radius: var(--r-sm); background: #fff; }
 .assist-thumb-btn img { display: block; width: 64px; height: 64px; object-fit: contain; }
 .assist-thumb-note { color: var(--muted); font-size: 11px; line-height: 1.45; }
-.assist-panel-links, .assist-panel-choices { display: flex; flex-wrap: wrap; gap: 6px; }
-.assist-panel-choices button { white-space: normal; text-align: left; height: auto; padding-block: 4px; }
+.assist-panel-links, .assist-panel-choices { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.assist-panel-choices button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left; height: auto; padding-block: 4px; }
 .answer { display: grid; gap: 6px; }
 .answer textarea { width: 100%; font-size: 12px; }
 .answer button { justify-self: end; }
