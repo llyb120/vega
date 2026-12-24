@@ -757,6 +757,9 @@ async function chooseView(nextMode) {
     await loadTopic(selectedTopic.value.taskId, { resetScroll: true });
     return;
   }
+  topicLoadSeq++;
+  topicReads.cancel();
+  if (topicState.value.loading) topicState.value = { ...topicState.value, loading: false };
   await nextTick();
   if (disposed || viewMode.value !== "main") return;
   const saved = getEmployeeScroll(scrollKey());
@@ -1424,10 +1427,10 @@ watch(() => props.active, async (isActive, wasActive) => {
 });
 
 watch(
-  () => [props.selectedTask?.taskId || "", props.selectedTask?.openTick || 0],
+  [() => props.selectedTask?.taskId || "", () => props.selectedTask?.openTick || 0],
   async ([nextId, nextTickVal], [prevId, prevTickVal]) => {
     if (nextId) {
-      if (nextId === prevId && viewMode.value === "topic" && nextTickVal === prevTickVal) return;
+      if (nextId === prevId && (nextTickVal === prevTickVal || (viewMode.value === "topic" && topicState.value.taskId === nextId))) return;
       saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
       viewMode.value = "topic";
       resetVirtualWindow();

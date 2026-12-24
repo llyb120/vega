@@ -301,7 +301,9 @@ async function searchRemote(q, status, _memberId, includeSilent, signal) {
 }
 function selectFromSearch(hit) {
   if (!hit?.taskId) return;
+  const same = selectedId.value === hit.taskId;
   selectTask(hit.taskId);
+  if (same) emit("select", hit.taskId);
 }
 function onAnswerKeydown(event, task) {
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {

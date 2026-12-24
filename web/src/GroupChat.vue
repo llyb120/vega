@@ -1613,7 +1613,10 @@ function toggleTaskPanel() {
 watch(() => groupMapUserKey(props.user), () => {
   workMode.value = mapModePref.syncUser(props.user);
 }, { flush: "sync" });
-watch(topic, showTask, { immediate: true, flush: "sync" });
+watch(topic, (selection, prev) => {
+  if (selection && prev && selection.taskId === prev.taskId && selection.employeeId === prev.employeeId) return;
+  showTask(selection);
+}, { immediate: true, flush: "sync" });
 watch([() => props.groupId, historyKey], ([id], [previousId]) => {
   retryHistory.reset();
   if (id !== previousId) {

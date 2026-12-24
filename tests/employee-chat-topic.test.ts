@@ -458,6 +458,7 @@ test("EmployeeChat topic mode isolates drafts, outbox, sends topicTaskId, toggle
       slice("function mergeServerTaskStatus", "const history = createChatHistory"),
       slice("async function refresh(apply", "const {\n  uploading,"),
       slice("async function send()", "async function stop()"),
+      slice("watch(\n  [() => props.selectedTask?.taskId", "// `message_end` and `done`"),
       "({ draft, viewMode, inTopic, activeTopicId, selectedTopicTitle, topicState, visible, displayed, chooseView, loadTopic, refresh, send, openMessageTask, exitTopic, _dispose: () => { disposed = true; stick.dispose(); } })",
     ].join("\n"),
     context,
@@ -472,11 +473,11 @@ test("EmployeeChat topic mode isolates drafts, outbox, sends topicTaskId, toggle
     assert.equal(ctrl.displayed.value[1].topicContext?.id, "t1");
     assert.equal(ctrl.displayed.value[1].topicContext?.title, "排查灰度日志");
 
-    // 2. Keep a draft in main chat, then enter task t1 topic.
+    // 2. Keep a draft in main chat, then enter task t1 topic via selectedTask watcher.
     ctrl.draft.value = "主对话草稿";
     props.selectedTask = { taskId: "t1", title: "排查灰度日志", openTick: 1 };
-    ctrl.viewMode.value = "topic";
-    await ctrl.loadTopic("t1");
+    await nextTick();
+    await new Promise((r) => setTimeout(r, 10));
     await nextTick();
 
     assert.equal(ctrl.inTopic.value, true);
@@ -502,6 +503,23 @@ test("EmployeeChat topic mode isolates drafts, outbox, sends topicTaskId, toggle
     assert.ok(ctrl.displayed.value.some((r: any) => r.message.text === "无关闲聊"));
     assert.ok(ctrl.displayed.value.some((r: any) => r.message.text === "请重点看 502 日志"));
 
+    // 4b. Passive task/panel updates while WorkPanel remains open on t1 must NOT pull viewMode back to topic!
+    // App.vue's selectedChatTopic computed returns a fresh object reference whenever employeeTaskById updates.
+    props.tasks = [{ id: "t1", title: "排查灰度日志（进度更新 2/5）", status: "running" }];
+    props.selectedTask = { taskId: "t1", title: "排查灰度日志（进度更新 2/5）", openTick: 1 };
+    await nextTick();
+    await ctrl.refresh();
+    await nextTick();
+    assert.equal(ctrl.viewMode.value, "main", "passive selectedTask recomputation must keep main view");
+    assert.equal(ctrl.inTopic.value, false, "must stay in 全部对话 across task progress & chat refresh");
+    assert.equal(ctrl.selectedTopicTitle.value, "排查灰度日志（进度更新 2/5）", "topic bar title still updates live");
+
+    props.tasks = [{ id: "t1", title: "排查灰度日志（等待补充）", status: "waiting" }];
+    props.selectedTask = { taskId: "t1", title: "排查灰度日志（等待补充）", openTick: 1 };
+    await nextTick();
+    assert.equal(ctrl.viewMode.value, "main", "status transition to waiting must not pull back to topic");
+    assert.equal(ctrl.inTopic.value, false);
+
     // 5. Clicking the same task card from main view re-enters topic without emitting redundant task event.
     emitted.length = 0;
     ctrl.openMessageTask("t1");
@@ -509,14 +527,51 @@ test("EmployeeChat topic mode isolates drafts, outbox, sends topicTaskId, toggle
     assert.equal(ctrl.viewMode.value, "topic");
     assert.equal(emitted.length, 0);
 
+    // 5b. Switch back to 全部对话 again, then simulate an explicit openChatTaskTopic / WorkPanel re-select (openTick increments).
+    await ctrl.chooseView("main");
+    await nextTick();
+    assert.equal(ctrl.inTopic.value, false);
+    props.selectedTask = { taskId: "t1", title: "排查灰度日志（等待补充）", openTick: 2 };
+    await nextTick();
+    await new Promise((r) => setTimeout(r, 10));
+    await nextTick();
+    assert.equal(ctrl.viewMode.value, "topic", "explicit openTick increment re-enters topic");
+    assert.equal(ctrl.inTopic.value, true);
+
     // 6. 404 on deleted/missing task gracefully exits topic mode and emits exit-topic.
-    props.selectedTask = { taskId: "t-missing", title: "已删除任务", openTick: 2 };
-    ctrl.viewMode.value = "topic";
-    await ctrl.loadTopic("t-missing");
+    props.selectedTask = { taskId: "t-missing", title: "已删除任务", openTick: 3 };
+    await nextTick();
+    await new Promise((r) => setTimeout(r, 10));
+    await nextTick();
     assert.equal(ctrl.viewMode.value, "main");
     assert.ok(emitted.some((e) => e.name === "exit-topic"), "404 emits exit-topic");
   } finally {
     ctrl._dispose();
     outboxStore.clearAll();
   }
+});
+
+test("WorkPanel search re-select and GroupChat passive selectedTask refresh respect manual main-view switch", async () => {
+  const panelSrc = readFileSync("web/src/WorkPanel.vue", "utf8").replaceAll("\r\n", "\n");
+  const sStart = panelSrc.indexOf("function selectFromSearch(");
+  const sEnd = panelSrc.indexOf("\nfunction onAnswerKeydown(", sStart);
+  assert.ok(sStart >= 0 && sEnd > sStart);
+  const panelEmits: string[] = [];
+  const selectedId = ref("t1");
+  const { selectFromSearch } = vm.runInNewContext(
+    `${panelSrc.slice(sStart, sEnd)}\n({ selectFromSearch })`,
+    {
+      selectedId,
+      selectTask: (id: string) => { selectedId.value = id; },
+      emit: (ev: string, id: string) => { if (ev === "select") panelEmits.push(id); },
+    },
+  );
+  selectFromSearch({ taskId: "t1" });
+  assert.deepEqual(panelEmits, ["t1"], "re-picking the already-open task in WorkPanel search emits select to re-focus topic");
+
+  const groupSrc = readFileSync("web/src/GroupChat.vue", "utf8").replaceAll("\r\n", "\n");
+  assert.ok(
+    groupSrc.includes("if (selection && prev && selection.taskId === prev.taskId && selection.employeeId === prev.employeeId) return;"),
+    "GroupChat skips showTask when selectedTask object refreshes without changing taskId/employeeId",
+  );
 });

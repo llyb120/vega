@@ -7,12 +7,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import vm from "node:vm";
-import { computed, nextTick, reactive, ref } from "vue";
+import { computed, nextTick, reactive, ref, watch } from "vue";
 import { compileScript, compileStyle, compileTemplate, parse } from "@vue/compiler-sfc";
 
 test("artifact tab and step-output click navigation SFCs compile cleanly and EmployeeChat forwards artifact targets on the active topic", async () => {
   const files = [
     "web/src/TaskDetail.vue",
+    "web/src/RequirementHistory.vue",
     "web/src/ConversationArtifacts.vue",
     "web/src/ArtifactStage.vue",
     "web/src/WorkPanel.vue",
@@ -106,6 +107,65 @@ test("chat navigation passes the selected version through the private mobile rai
   });
   openTown({ taskId: "t", employeeId: "e", target });
   assert.deepEqual({ ...drawer.value.artifactTarget }, { ...target, taskId: "t", tick: 1 });
+});
+
+test("TaskDetail exposes 需求 as the second tab for progressive requirement tasks and hides it otherwise", async () => {
+  const detailSrc = readFileSync("web/src/TaskDetail.vue", "utf8").replaceAll("\r\n", "\n");
+  const reqHistorySrc = readFileSync("web/src/RequirementHistory.vue", "utf8").replaceAll("\r\n", "\n");
+
+  // Verify tab order in template: 详情 -> 需求 -> 产物 -> 浏览器
+  const tabsStart = detailSrc.indexOf('<div v-if="canShowBrowser || showRequirementsTab || showArtifactsTab"');
+  const tabsEnd = detailSrc.indexOf("</div>\n    </div>", tabsStart);
+  assert.ok(tabsStart >= 0 && tabsEnd > tabsStart, "TaskDetail tab bar exists");
+  const tabsTpl = detailSrc.slice(tabsStart, tabsEnd);
+  const idxDetail = tabsTpl.indexOf("详情</button>");
+  const idxReq = tabsTpl.indexOf("需求<span");
+  const idxArt = tabsTpl.indexOf("产物<span");
+  const idxBrowser = tabsTpl.indexOf("浏览器<span");
+  assert.ok(idxDetail >= 0 && idxReq > idxDetail && idxArt > idxReq && idxBrowser > idxArt, "tab order must be 详情 -> 需求 -> 产物 -> 浏览器");
+
+  // Verify RequirementHistory supports standalone expanded mode in 需求 tab while keeping <details> for inline detail view
+  assert.ok(reqHistorySrc.includes('v-if="latest && standalone" class="requirements standalone"'));
+  assert.ok(reqHistorySrc.includes('<details v-else-if="latest" class="requirements">'));
+  assert.ok(detailSrc.includes('<section class="task-requirements-pane" aria-label="渐进式需求">'));
+
+  // Run TaskDetail view-state logic in VM: non-progressive vs progressive requirement tasks
+  const logicStart = detailSrc.indexOf("const latestRequirement = computed(");
+  const logicEnd = detailSrc.indexOf("const canShowStages = computed(", logicStart);
+  const watchStart = detailSrc.indexOf("watch(canShowBrowser,");
+  const watchEnd = detailSrc.indexOf("const hasAssistBrowser =", watchStart);
+  assert.ok(logicStart >= 0 && logicEnd > logicStart && watchStart >= 0 && watchEnd > watchStart);
+
+  const props: any = reactive({
+    task: { id: "t1", status: "running" },
+    initialView: "requirements",
+    artifactTarget: null,
+  });
+  const canShowBrowser = ref(true);
+  const vmState = vm.runInNewContext(
+    `${detailSrc.slice(logicStart, logicEnd)}\n${detailSrc.slice(watchStart, watchEnd)}\n({ latestRequirement, showRequirementsTab, hasRequirementQuestion, activeView, resolveInitialView })`,
+    { computed, ref, watch, props, canShowBrowser },
+  );
+
+  // Without requirementHistory, 需求 tab is hidden and initialView="requirements" falls back to detail
+  assert.equal(vmState.showRequirementsTab.value, false);
+  assert.equal(vmState.activeView.value, "detail");
+
+  // Once requirementHistory arrives, 需求 tab becomes visible with version & waiting question indicator
+  props.task.requirementHistory = [{ version: 1, revision: 1, at: 100, goal: "支持需求标签页", acceptance: "第二个标签显示需求", counterexample: "位置不对", question: "是否同步移动端？" }];
+  props.task.status = "waiting";
+  await nextTick();
+  assert.equal(vmState.showRequirementsTab.value, true);
+  assert.equal(vmState.latestRequirement.value?.version, 1);
+  assert.equal(vmState.hasRequirementQuestion.value, true);
+  assert.equal(vmState.resolveInitialView(), "requirements");
+
+  // If user switches to 需求 tab and requirementHistory is later cleared (e.g. experimentalAlignment disabled), activeView resets to detail
+  vmState.activeView.value = "requirements";
+  delete props.task.requirementHistory;
+  await nextTick();
+  assert.equal(vmState.showRequirementsTab.value, false);
+  assert.equal(vmState.activeView.value, "detail");
 });
 
 test("TaskDetail artifacts tab and clicking step and version links inside active DM & group topics work in real Chrome DOM", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 45000 }, async () => {
@@ -216,6 +276,60 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
           stepCardCount: tabsHost.querySelectorAll('.task-artifacts-pane .step-outputs > .step-output').length,
         };
 
+        // 1b. Progressive requirement TaskDetail exposes 需求 as 2nd tab (详情 | 需求 V2 | 产物 4 | 浏览器) with standalone expanded pane & correction
+        const reqHost = document.createElement('div');
+        reqHost.className = 'box';
+        document.body.appendChild(reqHost);
+        const reqActions = [];
+        const reqTask = reactive({
+          ...fullTask,
+          id: 't-prog',
+          status: 'running',
+          revision: 2,
+          requirementHistory: [
+            { version: 1, revision: 1, at: Date.now() - 50000, goal: '初版需求目标', acceptance: '验证列表', counterexample: '漏掉空态' },
+            { version: 2, revision: 2, at: Date.now() - 20000, goal: '二版渐进需求目标', change: '新增需求Tab', acceptance: '放在第二个标签', counterexample: '仍需展开折叠块' },
+          ],
+        });
+        const reqApp = createVaporApp(TaskDetail, {
+          task: reqTask,
+          employeeId: 'emp-1',
+          api: () => async () => ({}),
+          canOpenBrowser: true,
+          readonly: false,
+          act: () => async (action, payload) => { reqActions.push([action, payload]); return true; },
+        });
+        reqApp.mount(reqHost);
+        await nextTick();
+        const progTabButtons = [...reqHost.querySelectorAll('.task-view-tabs [role="tab"]')];
+        const progTabLabels = progTabButtons.map((el) => el.textContent.trim());
+        progTabButtons[1].click();
+        await nextTick();
+        const standalonePane = reqHost.querySelector('.task-requirements-pane .requirements.standalone');
+        const standaloneOpenWithoutDetails = !!standalonePane && standalonePane.tagName !== 'DETAILS' && standalonePane.textContent.includes('二版渐进需求目标');
+        standalonePane.querySelector('nav button').click();
+        await nextTick();
+        const switchedToV1 = standalonePane.textContent.includes('初版需求目标');
+        standalonePane.querySelector('nav button:last-child').click();
+        await nextTick();
+        standalonePane.querySelector('.correct').click();
+        await nextTick();
+        const corrTextarea = standalonePane.querySelector('textarea');
+        corrTextarea.value = '支持直接补充需求';
+        corrTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+        await nextTick();
+        standalonePane.querySelector('form button.primary').click();
+        await waitFor(() => reqActions.length === 1);
+        const progTabCheck = {
+          progTabLabels,
+          secondTabSelected: progTabButtons[1].getAttribute('aria-selected') === 'true',
+          standaloneOpenWithoutDetails,
+          switchedToV1,
+          reqActions,
+        };
+        reqApp.unmount();
+        reqHost.remove();
+
         // 2. Empty TaskDetail still exposes 产物 tab and shows empty-state shortcut back to 详情
         const emptyHost = document.querySelector('#empty-host');
         createVaporApp(TaskDetail, { task: emptyTask, readonly: true }).mount(emptyHost);
@@ -274,6 +388,7 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
         const dmHost = document.querySelector('#dm-host');
         const dmState = reactive({
           selectedTaskId: fullTask.id,
+          taskTitle: fullTask.title,
           topicTick: 1,
           artifactFocus: null,
           panelHidden: false,
@@ -337,7 +452,7 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
               composer: dmComposer,
               tasks: [summaryTask],
               taskById: new Map([[fullTask.id, summaryTask]]),
-              selectedTask: dmState.selectedTaskId ? { taskId: dmState.selectedTaskId, title: fullTask.title, openTick: dmState.topicTick } : null,
+              selectedTask: dmState.selectedTaskId ? { taskId: dmState.selectedTaskId, title: dmState.taskTitle, openTick: dmState.topicTick } : null,
               onTask: openChatTaskTopic,
               onExitTopic: () => { dmState.selectedTaskId = ''; dmState.artifactFocus = null; },
             }),
@@ -389,6 +504,21 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
         const firstDraftExpanded = !dmLinks[0].closest('.chat-bubble').querySelector('.chat-report-toggle');
         dmLinks[0].click();
         const dmFirstVersion = !!await waitFor(() => dmHost.querySelector('.work-panel .draft-body')?.textContent === '第一版正文');
+
+        // Manually switch EmployeeChat back to 全部对话 while WorkPanel stays open on fullTask.id,
+        // then mutate task state (causing selectedTask prop to receive a new object with the same openTick)
+        // and close/reopen WorkPanel: EmployeeChat MUST remain on 全部对话!
+        const allChatBtn = [...dmHost.querySelectorAll('.chat-topic-tabs button')].find((b) => b.textContent.trim() === '全部对话');
+        allChatBtn.click();
+        await waitFor(() => allChatBtn.getAttribute('aria-pressed') === 'true');
+        dmState.taskTitle = fullTask.title + '（已刷新）';
+        await nextTick();
+        dmState.panelHidden = true;
+        await nextTick();
+        dmState.panelHidden = false;
+        await nextTick();
+        await new Promise((r) => setTimeout(r, 40));
+        const dmStayedInAllChat = allChatBtn.getAttribute('aria-pressed') === 'true';
 
         // 4. GroupChat + GroupWork: clicking step 2 while ALREADY inside topic t-grp must NOT toggle out of topic!
         const groupHost = document.querySelector('#group-host');
@@ -475,6 +605,7 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
 
         document.querySelector('#result').textContent = JSON.stringify({
           tabViewCheck,
+          progTabCheck,
           historyCheck,
           emptyPaneVisible,
           emptyReturnedToDetail,
@@ -482,6 +613,7 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
           dmAfterStep3,
           dmStep4Targeted,
           dmStep4BodyOpened,
+          dmStayedInAllChat,
           groupCheck,
           choiceCheck,
           versionCheck,
@@ -542,6 +674,14 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
       hasDeliverables: true,
       stepCardCount: 2,
     });
+    assert.deepEqual(parsed.progTabCheck, {
+      progTabLabels: ["详情", "需求V2", "产物4", "浏览器"],
+      secondTabSelected: true,
+      standaloneOpenWithoutDetails: true,
+      switchedToV1: true,
+      reqActions: [["resume", "支持直接补充需求"]],
+    });
+    assert.equal(parsed.dmStayedInAllChat, true, "manual switch to 全部对话 must not auto-revert when selectedTask refreshes");
     assert.deepEqual(parsed.historyCheck, {
       lazy: true, onlyIndex: true, hasLabels: true, narrow: true, textOpened: true, source: "old", current: 2,
       branch: true,

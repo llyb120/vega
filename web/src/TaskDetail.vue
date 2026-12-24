@@ -103,10 +103,14 @@ watch([showPartial, canHandleAttention, () => props.employeeId, () => props.grou
 watch([() => props.task.id, () => props.task.status, () => props.task.unverifiedDraftVersion], () => {
   confirmUnverifiedDraft.value = false;
 });
+const latestRequirement = computed(() => props.task?.requirementHistory?.at(-1) || null);
+const showRequirementsTab = computed(() => Boolean(latestRequirement.value));
+const hasRequirementQuestion = computed(() => Boolean(latestRequirement.value?.question && props.task?.status === "waiting"));
 const matchesArtifactTarget = (target) => !!target && (!target.taskId || target.taskId === props.task?.id);
 const resolveInitialView = () => {
   if (matchesArtifactTarget(props.artifactTarget)) return "artifacts";
   if (props.initialView === "browser" && canShowBrowser.value) return "browser";
+  if (props.initialView === "requirements" && showRequirementsTab.value) return "requirements";
   if (props.initialView === "artifacts") return "artifacts";
   return "detail";
 };
@@ -151,6 +155,7 @@ watch(() => props.artifactTarget, (target) => {
   pendingArtifactTarget.value = target;
 });
 watch(canShowBrowser, (ok) => { if (!ok && activeView.value === "browser") activeView.value = "detail"; });
+watch(showRequirementsTab, (ok) => { if (!ok && activeView.value === "requirements") activeView.value = "detail"; });
 const hasAssistBrowser = computed(() => props.task.status === "waiting" && !!props.task.waitingAssist?.browser);
 const defaultOpenUrl = computed(() => safeExternalUrl(props.task.waitingAssist?.browser?.url) || "");
 const effectiveBrowserTarget = computed(() => {
@@ -623,10 +628,11 @@ async function runScheduleAction(action) {
 </script>
 <template>
   <article class="task-detail" :class="{ 'browser-mode': activeView === 'browser' && canShowBrowser }" :data-task-id="task.id" tabindex="-1" :aria-busy="busy">
-    <div v-if="back || canShowBrowser || showArtifactsTab" class="task-view-bar">
+    <div v-if="back || canShowBrowser || showRequirementsTab || showArtifactsTab" class="task-view-bar">
       <button v-if="back" type="button" class="ghost sm detail-back" @click="emit('back')"><Icon name="back" :size="16" />全部任务</button>
-      <div v-if="canShowBrowser || showArtifactsTab" class="segmented task-view-tabs" role="tablist" aria-label="任务页面">
+      <div v-if="canShowBrowser || showRequirementsTab || showArtifactsTab" class="segmented task-view-tabs" role="tablist" aria-label="任务页面">
         <button type="button" role="tab" :class="{ selected: activeView === 'detail' }" :aria-selected="activeView === 'detail'" @click="activeView = 'detail'"><Icon name="tasks" :size="14" />详情</button>
+        <button v-if="showRequirementsTab" type="button" role="tab" :class="{ selected: activeView === 'requirements' }" :aria-selected="activeView === 'requirements'" @click="activeView = 'requirements'"><Icon name="layers" :size="14" />需求<span v-if="latestRequirement?.version" class="tab-count">V{{ latestRequirement.version }}</span><span v-if="hasRequirementQuestion" class="tab-dot" aria-hidden="true"></span></button>
         <button v-if="showArtifactsTab" type="button" role="tab" :class="{ selected: activeView === 'artifacts' }" :aria-selected="activeView === 'artifacts'" @click="activeView = 'artifacts'"><Icon name="file" :size="14" />产物<span v-if="artifactTabCount && !multipleStages" class="tab-count">{{ artifactTabCount }}</span></button>
         <button v-if="canShowBrowser" type="button" role="tab" :class="{ selected: activeView === 'browser' }" :aria-selected="activeView === 'browser'" @click="activeView = 'browser'"><Icon name="globe" :size="14" />浏览器<span v-if="hasAssistBrowser" class="tab-dot" aria-hidden="true"></span></button>
       </div>
@@ -648,6 +654,36 @@ async function runScheduleAction(action) {
         :on-open-all-tabs="effectiveCanOpenAllTabs ? openEmployeeAllTabs : undefined"
       />
     </div>
+    <template v-else-if="activeView === 'requirements' && showRequirementsTab">
+      <section class="task-requirements-pane" aria-label="渐进式需求">
+        <RequirementHistory
+          :key="task.id"
+          :task="task"
+          :archive-base="archiveBase"
+          :readonly="readonly || busy"
+          :act="act"
+          standalone
+        />
+        <TaskAssistCard
+          v-if="task.status === 'waiting' && !task.partialReviewRequired"
+          :task="task"
+          :archive-base="archiveBase"
+          :api="api"
+          :employee-id="employeeId"
+          :group-id="groupId"
+          :readonly="!canHandleAttention"
+          :busy="busy"
+          :can-open-browser="canOpenBrowser"
+          :can-submit-credential="canSubmitCredential"
+          @submit="submitAnswer"
+          @open-browser="openTaskBrowser"
+          @open-settings="emit('open-settings', $event)"
+          @credential-submitted="emit('credential-submitted', $event)"
+        >
+          <template #default><MessageText :text="draft?.reviewMessage || task.waiting" :archive-base="archiveBase" /></template>
+        </TaskAssistCard>
+      </section>
+    </template>
     <template v-else-if="activeView === 'artifacts'">
       <section class="task-artifacts-pane" aria-label="任务产物">
         <div v-if="multipleStages" class="segmented stage-filter" role="group" aria-label="产物范围">
@@ -710,7 +746,7 @@ async function runScheduleAction(action) {
       <h2 v-else class="sr-only">任务详情</h2>
       <MessageText :text="task.text" />
       <RequirementHistory v-if="task.requirementHistory?.length" :key="task.id" :task="task"
-        :readonly="readonly || busy" :act="act" />
+        :archive-base="archiveBase" :readonly="readonly || busy" :act="act" />
       <p v-if="task.status === 'recovering' && task.recovery?.waitClient" class="detail-note" role="status"><Icon name="laptop" :size="14" />等待本机客户端上线后自动继续执行{{ task.recovery?.reason ? '（' + task.recovery.reason + '）' : '' }}</p>
       <p v-else-if="task.status === 'queued' && task.queueReason" class="detail-note" role="status"><Icon name="clock" :size="14" />{{ task.queueReason }}</p>
       <div v-if="task.handoffState?.note || task.handoffState?.error" class="detail-note handoff-note" role="status">
@@ -1113,12 +1149,13 @@ async function runScheduleAction(action) {
 .task-detail.browser-mode:not(:has(> .detail-foot button, > .detail-foot .hint)) { padding-bottom: 0; }
 .task-view-bar { display: flex; align-items: center; gap: 10px; flex: none; flex-wrap: wrap; }
 .task-detail.browser-mode .task-view-bar { padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
-.task-view-tabs { display: inline-flex; width: auto; }
-.task-view-tabs > button { gap: 5px; padding: 0 12px; }
+.task-view-tabs { display: inline-flex; width: auto; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.task-view-tabs > button { flex: 0 0 auto; gap: 5px; padding: 0 12px; white-space: nowrap; }
 .tab-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); flex: none; }
 .tab-count { display: inline-flex; align-items: center; justify-content: center; min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px; background: var(--surface-3); color: var(--text-2); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; }
 .task-view-tabs > button.selected .tab-count { background: var(--accent-soft); color: var(--accent-text); }
 .stage-filter { align-self: start; }
+.task-requirements-pane { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .task-artifacts-pane { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .task-artifacts-pane :deep(.step-output.targeted) { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent); transition: border-color .2s, box-shadow .2s; }
 .artifacts-empty { display: grid; justify-items: center; gap: 8px; padding: 36px 16px; border: 1px dashed var(--border); border-radius: var(--r-lg); background: var(--surface-2); color: var(--muted); font-size: 13px; text-align: center; }
