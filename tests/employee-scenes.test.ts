@@ -2155,6 +2155,26 @@ test("audit outages pause once, preserve the exact draft and release only approv
     assert(!(await employee.state()).memories.some(m => [claim, wrong].includes(m.claim)));
     available = true;
     await employee.control({ action: "answer", id: task.id, text: "重试复核" });
+    const state = await employee.state();
+    assert.equal(state.tasks.length, 1);
+    assert.equal(state.tasks[0].id, task.id);
+    assert.equal(state.tasks[0].status, "queued");
+    assert.equal(state.tasks[0].workSession, task.workSession);
+    const echo = (await store.messages(chat.id)).findLast(m => m.role === "user")!;
+    assert.equal(echo.text, "重试复核");
+    assert.equal(echo.taskControlEcho, true);
+    assert.equal(echo.topicTaskId, task.id);
+    assert.equal(echo.quote?.seq, draft.seq);
+    const worker = engine.providers.chat;
+    const inputs: string[] = [];
+    engine.providers.chat = async (_model, _system, messages) => {
+      inputs.push(...messages.filter(m => m.role === "user").map(m => m.text || ""));
+      return { role: "assistant", text: "我在。" };
+    };
+    await engine.run(chat.id, { role: "user", actorId: "owner", text: "在吗？" });
+    assert(inputs.some(text => text.includes("在吗？")));
+    assert(!inputs.some(text => text.includes("重试复核")));
+    engine.providers.chat = worker;
     const done = await segment(task);
     assert.equal(done.status, "done");
     assert.equal(done.revision, task.revision);

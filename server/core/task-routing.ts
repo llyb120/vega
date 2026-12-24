@@ -3,10 +3,22 @@ import { createHash } from "node:crypto";
 import { activeBotMember } from "./bot-sharing";
 import { isSuccessfulObservation } from "./agent-phase";
 import { id } from "./util";
-import { modelHistoryMessage } from "./retired-task-history";
+import { modelHistoryMessage, modelHistoryRows } from "./retired-task-history";
 import type { Employee, EmployeeState, Task } from "./employee";
-import type { Message, Session, Store } from "./store";
+import { isTaskControlEcho, type Message, type Session, type Store } from "./store";
 import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
+
+// The model and its tools must agree on the request even if a control echo
+// was appended while the provider was running. Keep the common indexed read.
+export async function latestUserInput(store: Store, key: string, retired: boolean) {
+  if (!retired) {
+    const last = await store.lastMessage(key, "user");
+    if (!last || (!last.backgroundReceipt && !isTaskControlEcho(last))) return last;
+  }
+  const { rows } = await (retired ? modelHistoryRows(store, key) : store.sharedMessages(key));
+  const input = rows.findLast(m => m.newSession || (m.role === "user" && !m.backgroundReceipt && !isTaskControlEcho(m)));
+  return input?.newSession ? undefined : input;
+}
 
 function taskLinks(text: string) {
   const links = new Set<string>();
@@ -121,7 +133,7 @@ export async function prepareDmInput(store: Store, session: Session, message: Me
   const {messages} = await store.messagePage(session.id, {limit: 48});
   for (const prior of messages.reverse()) {
     if (prior.newSession || prior.notice && prior.newTask || prior.group) break;
-    if (prior.role !== "user" || prior.backgroundReceipt) continue;
+    if (prior.role !== "user" || prior.backgroundReceipt || isTaskControlEcho(prior)) continue;
     if (!ownInput(prior, actor) || prior.quote || prior.taskRefs?.length || !prior.seq || prior.error) break;
     if (independentIntent(prior.text || "") === "correction") continue;
     const request = requestText(prior.text || "", true);

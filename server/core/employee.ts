@@ -7679,6 +7679,7 @@ export class Employee {
     const saved = await this.store.append(chatSession, {
           role: "user",
           text: trimmed,
+          taskControlEcho: true,
           ...(assistChoice ? { assistChoice } : {}),
           quote: await this.store.quote(chatSession, delivery.seq),
           ...(topicTaskId ? { topicTaskId } : {}),
