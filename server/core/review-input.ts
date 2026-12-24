@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { deliveryAnswer } from "../../shared/task-delivery.js";
+import { scheduleRules, standingAnswer, updateStandingAnswer } from "../../shared/schedule-supplements";
 import type { Task } from "./employee";
 
 const digest = (answer: string) => createHash("sha256").update(JSON.stringify(answer)).digest("hex");
@@ -15,6 +16,22 @@ export function addReviewReminder(task: Task, text: string) {
   const start = reviewAnswer(task).length;
   task.answer = (task.answer ? task.answer + "\n" : "") + text;
   task.reviewReminder = { start, digest: digest(task.answer) };
+}
+
+// On resume, recognize only the exact template snapshot saved by the old
+// scheduler. Never interpret arbitrary lines of a user reply as directives.
+export function refreshStandingRules(task: Task, template: Task) {
+  if (!task.scheduleTemplateId || task.scheduleTemplateId !== template.id || task.status !== "running") return;
+  const entries = template.scheduleSupplements || [];
+  const { active, archived } = scheduleRules(entries);
+  if (!archived.length) return;
+  const prior = reviewAnswer(task);
+  const prefix = standingAnswer(entries);
+  if (prior !== prefix && !prior.startsWith(prefix + "\n")) return;
+  const reminder = task.answer!.slice(prior.length);
+  task.answer = updateStandingAnswer(prior, entries, active);
+  delete task.reviewReminder;
+  if (reminder) addReviewReminder(task, reminder.slice(1));
 }
 
 // Handle only a standalone, explicit constraint on the reply. Per-item,

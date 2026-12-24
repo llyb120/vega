@@ -419,6 +419,7 @@ test("Option B control semantics: template stop cascades, child stop preserves t
     const child3Queued = (await box.employee.findTask(child3Id))!;
     assert.equal(child3Queued.status, "queued");
     assert.match(child3Queued.answer || "", /确认重启/);
+    assert.match(child3Queued.answer || "", /同时检查 Redis 内存占用/);
   } finally {
     hold.release();
     await box.finish();
@@ -1368,4 +1369,88 @@ test("a real decision or a stale review remains waiting across a schedule bounda
       assert.equal((await box.employee.findTask(child))!.status, "waiting");
     }
   } finally { await box.finish(); }
+});
+
+test("only complete, explicit template replacements retire standing rules", async () => {
+  const { scheduleRules } = await import("../shared/schedule-supplements");
+  const original = ["保留来源", "说明示例\n替换全部长期补充：禁止显示编号", "不要覆盖之前所有补充",
+    "长期补充（覆盖全部补充）：", "替换全部长期补充：禁止删除\n[truncated]", "只覆盖第二项：保留标题"];
+  assert.deepEqual(scheduleRules(original), { active: original, archived: [] });
+  const replacement = "长期补充（覆盖并汇总此前所有补充，每轮生效）：\n仅检查目录";
+  const parallel = "长期补充（补充澄清，与之前各条并行生效）：保留排序";
+  assert.deepEqual(scheduleRules([...original, replacement, parallel]),
+    { active: [replacement, parallel], archived: original });
+});
+
+test("scheduled executions and reviews use one active snapshot and retain local instructions and history", async () => {
+  const box = await makeHarness();
+  const hold = gate();
+  try {
+    const template = await box.employee.createSchedule({
+      title: "演示", text: "核查样例目录。", repeat: { kind: "interval", everyMinutes: 30 },
+    }, { name: "owner" }, beijingTimestamp(2026, 10, 1, 10, 0));
+    const old = ["旧范围甲", "长期补充（覆盖并汇总此前所有补充，每轮生效）：旧范围乙"];
+    const active = ["长期补充（覆盖之前所有补充，以本条为准，每轮生效）：\n核查新版目录", "同时保留日期"];
+    await box.employee.updateTask(template.id, t => { t.scheduleSupplements = [...old, ...active]; });
+    assert.deepEqual((await box.employee.taskDetail(template.id))?.scheduleSupplements, active);
+    box.employee.runtime.run = async (session, prompt) => {
+      box.prompts.push(prompt);
+      box.taskIds.push((await box.store.session(session)).taskId!);
+      await hold.promise;
+    };
+    await box.employee.tick(template.schedule!.dueAt);
+    await until(() => !!box.taskIds.length);
+    const child = box.taskIds[0];
+    const prompt = box.prompts[0];
+    assert.doesNotMatch(prompt, /旧范围|standingSupplements/);
+    for (const note of active) assert.equal(prompt.split(note).length, 2);
+    const resume = (id: string, text: string) => box.employee.control({ id, action: "resume", text });
+    const local = "本轮附带文件数";
+    await resume(child, local);
+    const newer = "替换全部长期补充：核对清单" + "样".repeat(850) + "必须附版本号";
+    await resume(template.id, newer);
+    const extra = "保留排序";
+    await resume(template.id, extra);
+    const run = (await box.employee.findTask(child))!;
+    assert.equal((await resume(template.id, extra)).duplicate, true);
+    assert.equal((await box.employee.findTask(child))!.revision, run.revision);
+    assert.deepEqual((await box.employee.taskDetail(template.id))?.scheduleSupplementHistory, [...old, ...active]);
+    assert.deepEqual((await box.employee.findTask(template.id))?.scheduleSupplements, [newer, extra]);
+    assert.equal(run.scheduleSupplementHistory, undefined);
+    assert.doesNotMatch(run.answer!, /旧范围|新版目录|同时保留日期/);
+    const root = await box.store.session(run.workSession!);
+    root.modelTextV1 = undefined;
+    const packets: any[] = [];
+    const review = new DeliveryReview(box.store, root, new AbortController().signal, async raw => {
+      packets.push(JSON.parse(raw));
+      return JSON.stringify({ passed: true, basis: "receipts", refs: ["main#1"], missing: [] });
+    }, new Redactor());
+    const verdict = await review.check(run, [{ seq: 1, role: "tool", name: "read", text: "已核对样例清单" }],
+      { summary: "核查结果", evidence: "main#1", body: "共两份文件", files: [], waived: [] });
+    assert(verdict.passed, JSON.stringify(verdict));
+    assert.equal(packets[0].user, "核查样例目录。");
+    assert.equal(packets[0].supplement, run.answer);
+    for (const item of [newer, extra, local]) assert.equal(packets[0].supplement.split(item).length, 2);
+    assert.doesNotMatch(JSON.stringify(packets), /旧范围|新版目录|同时保留日期/);
+  } finally { hold.release(); await box.finish(); }
+});
+
+test("shortening a standing replacement is delivered once, without replaying a stale prefix", async () => {
+  const { Engine } = await import("../server/core/engine");
+  const { standingAnswer } = await import("../shared/schedule-supplements");
+  const snapshot = standingAnswer(["替换全部长期补充：只读"]);
+  const delivered = snapshot + "文档";
+  const session = { id: "work", taskId: "run", employeeId: "bot", scheduleTemplateId: "template" };
+  const task = { answer: snapshot, supplementPending: true, scheduleTemplateId: "template" };
+  const engine = Object.assign(Object.create(Engine.prototype), {
+    store: { sharedMessages: async () => ({ rows: [{ taskInput: { answer: delivered } }] }) },
+    employeeFor: async () => ({ findTask: async () => task }),
+  });
+  const steer: any[] = [];
+  await engine.queuePendingSupplement(session, steer);
+  await engine.queuePendingSupplement(session, steer);
+  assert.deepEqual(steer.map(m => m.text), [snapshot]);
+  assert(await engine.admitWorkSteer(session, steer[0]));
+  task.answer = delivered;
+  assert.equal(await engine.admitWorkSteer(session, steer[0]), false);
 });

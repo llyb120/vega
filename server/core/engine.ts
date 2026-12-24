@@ -1929,7 +1929,13 @@ export class Engine {
     if (!session.taskId || !message.taskInput?.answer) return true;
     const snapshot = message.taskInput.answer;
     const delivered = (await this.store.sharedMessages(session.id)).rows.findLast((row) => row.taskInput?.answer !== undefined)?.taskInput?.answer;
-    return !(delivered !== undefined && (delivered === snapshot || delivered.startsWith(snapshot)));
+    if (delivered === snapshot) return false;
+    if (!delivered?.startsWith(snapshot)) return true;
+    // An explicit replacement can shorten the standing snapshot. Distinguish
+    // that case from a stale steer that is a prefix of a newer instruction.
+    if (!session.scheduleTemplateId) return false;
+    const current = await (await this.employeeFor(session)).findTask(session.taskId);
+    return current?.answer === snapshot;
   }
   /** Clear the completion guard once this run's transcript actually carries the supplement. */
   private async consumeWorkSteer(session: Session, message: Message) {
@@ -1956,7 +1962,7 @@ export class Engine {
     if (!task?.supplementPending || !snapshot) return;
     if (steer.some((message) => message.taskInput?.answer === snapshot)) return;
     const delivered = (await this.store.sharedMessages(session.id)).rows.findLast((row) => row.taskInput?.answer !== undefined)?.taskInput?.answer;
-    if (delivered !== undefined && (delivered === snapshot || delivered.startsWith(snapshot))) {
+    if (delivered !== undefined && (delivered === snapshot || (!task.scheduleTemplateId && delivered.startsWith(snapshot)))) {
       await employee.updateTask(
         session.taskId,
         (current) => {

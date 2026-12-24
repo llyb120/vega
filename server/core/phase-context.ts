@@ -1,3 +1,4 @@
+import { scheduleRules } from "../../shared/schedule-supplements";
 import { hostQuestionPacket, projectHostReceipt } from "./model-receipt";
 import { renderModelText, usesModelText } from "./model-protocol";
 import { inheritedNoteIdentity, modelHistoryRows, retiredContext } from "./retired-task-history";
@@ -2220,7 +2221,7 @@ export async function inspectTaskContext(
       }
     }
     if (Array.isArray((task as any).scheduleSupplements) && (task as any).scheduleSupplements.length) {
-      infoLines.push(`长期补充要求：\n${((task as any).scheduleSupplements as string[]).map((s, i) => `${i + 1}. ${oneLine(s, 300, redact)}`).join("\n")}`);
+      infoLines.push(`长期补充要求：\n${scheduleRules(task.scheduleSupplements).active.map((s, i) => `${i + 1}. ${redactText(s, redact)}`).join("\n")}`);
     }
     const auditEntries = Array.isArray((task as any).scheduleAudit) ? ((task as any).scheduleAudit as ScheduleAuditEntry[]).slice(-8) : [];
     if (auditEntries.length) {
@@ -2229,7 +2230,7 @@ export async function inspectTaskContext(
         const beforeRep = entry.before?.repeat ? formatRepeatLabel(entry.before.repeat) : "";
         const afterRep = entry.after?.repeat ? formatRepeatLabel(entry.after.repeat) : "";
         const change = beforeRep && afterRep && beforeRep !== afterRep ? ` [${beforeRep} → ${afterRep}]` : afterRep ? ` [${afterRep}]` : "";
-        const note = entry.note ? `：${oneLine(entry.note, 140, redact)}` : "";
+        const note = entry.note && entry.action !== "supplement" && entry.action !== "resume" ? `：${oneLine(entry.note, 140, redact)}` : "";
         return `- ${beijingDateTime(entry.at)} (${entry.source}/${entry.action} · ${who})${change}${note}`;
       });
       infoLines.push(`定时规则变更记录（最近 ${auditEntries.length} 条）：\n${auditLines.join("\n")}`);

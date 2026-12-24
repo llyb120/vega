@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { addReviewReminder, DeliveryReview } from "../server/core/delivery-review";
-import { nextReplyRepair } from "../server/core/review-input";
+import { nextReplyRepair, refreshStandingRules, reviewAnswer } from "../server/core/review-input";
 import type { ReviewAttempt, ReviewRequest } from "../server/core/review-requests";
 import { buildCodeCheckpointLedger } from "../server/core/agent-phase";
 import { REVIEW_LEDGER_KIND, Store, type Message, type Session } from "../server/core/store";
@@ -992,4 +992,47 @@ test("a recovered read keeps the exact recovery hint and reviewer in the next tu
     assert.deepEqual(models, [undefined, backup, backup]);
     assert.deepEqual(history[2].map(m=>m.text), [initial, hint, "READ main#1 0"]);
   }
+});
+
+test("scheduled reviews keep direct evidence and require a read before citing background previews", async t => {
+  const { root, store, task, parent } = await fixture(t);
+  task.scheduleTemplateId = "schedule";
+  const rows: Message[] = Array.from({length: 28}, (_, i) => ({
+    role: "tool", name: "read", seq: i + 1, text: "样例" + i + "始".repeat(180) + "核对编号" + i + "末".repeat(180),
+    ...(i === 11 && { error: true }),
+  }));
+  const packets: any[] = [];
+  const submit = { ...delivery, evidence: "main#8" };
+  const make = (read: boolean) => new DeliveryReview(store, root, parent.signal, async raw => {
+    const packet = JSON.parse(raw);
+    packets.push(packet);
+    const ref = packets[0].snapshot.background[0].ref;
+    if (read && !packet.snapshotRead) return "READ " + ref + " 0";
+    return JSON.stringify({passed:true, basis:"receipts", refs:[ref], missing:[]});
+  }, new Redactor());
+  const approved = await make(true).check(task, rows, submit);
+  assert(approved.passed, JSON.stringify(approved));
+  assert.equal(packets.length, 2);
+  const first = packets[0], item = first.snapshot.background[0];
+  assert(!item.cite && !first.receipts.some((p: any) => p.ref === item.ref));
+  assert.equal(first.receipts.find((p: any) => p.ref === "main#8").result, rows[7].text);
+  assert.equal(first.receipts.find((p: any) => p.ref === "main#12").ok, false);
+  assert.equal(packets[1].snapshotRead.result, rows[Number(item.ref.slice(5)) - 1].text);
+  assert.deepEqual(approved.refs, [item.ref]);
+  assert(!(await make(false).check(task, rows, submit)).passed);
+});
+
+test("resuming legacy schedules only updates verified prefixes and keeps the host reminder out of review", async t => {
+  const { task } = await fixture(t);
+  const template = { ...task, id: "template", scheduleSupplements: ["旧版", "覆盖全部长期补充：新版"] };
+  task.scheduleTemplateId = template.id;
+  task.answer = "[定时模板长期补充]\n旧版\n覆盖全部长期补充：新版\n用户补充：仅本轮";
+  addReviewReminder(task, "本轮恢复提醒");
+  const unmatched = { ...task, answer: "引用示例\n" + task.answer };
+  const before = unmatched.answer;
+  refreshStandingRules(unmatched, template);
+  assert.equal(unmatched.answer, before);
+  refreshStandingRules(task, template);
+  assert.equal(reviewAnswer(task), "[定时模板长期补充]\n覆盖全部长期补充：新版\n用户补充：仅本轮");
+  assert.equal(task.answer, reviewAnswer(task) + "\n本轮恢复提醒");
 });

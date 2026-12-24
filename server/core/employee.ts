@@ -1,3 +1,4 @@
+import { scheduleRules, standingAnswer, updateStandingAnswer } from "../../shared/schedule-supplements";
 import { codingInterimBound, codingInterimWatermark, interimLine, interimDisplay, interimProofCurrent, interimEnabled, currentInterim, makeInterim, interimText, canOfferInterim, type InterimDelivery } from "./interim-delivery";
 import {
   beijingParts,
@@ -15,7 +16,7 @@ import { checkpointFor } from "./delivery-checkpoint";
 import { withoutStepOutputs } from "./chat-page";
 import { addUnderstanding, alignmentMessage, alignmentProfile, validateDecision } from "./requirement-alignment";
 import { addReviewReminder, reviewAnswer, isNewWork, priorCoverage, type DeliveryReview, type Exclusion, type ScopeResolution } from "./delivery-review";
-import { nextReplyRepair, replyBody, replyLengthIssue, replyLimit, replyTarget } from "./review-input";
+import { refreshStandingRules, nextReplyRepair, replyBody, replyLengthIssue, replyLimit, replyTarget } from "./review-input";
 import { codingAdviserScope, continuationNote, resumeInterruptedVerification, type CodingPreviewCandidate } from "./coding-adviser-gate";
 import { TASK_BRIEF_KIND, coverageCycle, legacyWorkHandoff, loadTaskBrief, templateBriefKey } from "./phase-context";
 import { outsideTransaction } from "./db";
@@ -323,8 +324,9 @@ export type Task = Obj & TaskChainFields & {
   schedule?: ExplicitSchedule;
   /** Compact run statistics maintained on a recurring Schedule Template (`schedule.repeat && !scheduleTemplateId`). */
   scheduleStats?: ScheduleStats;
-  /** Bounded standing user supplements persisted on a recurring Schedule Template and inherited by future child runs. */
+  /** Active standing user supplements persisted on a recurring Schedule Template and inherited by future child runs. */
   scheduleSupplements?: string[];
+  scheduleSupplementHistory?: string[];
   /** Bounded audit history of schedule creation, rule edits, pause/resume, and blocked chat overwrites. */
   scheduleAudit?: ScheduleAuditEntry[];
   /** Present on per-run child tasks spawned from a recurring Schedule Template. */
@@ -817,17 +819,16 @@ const templateDisplayTitle = (t: Pick<Task, "title" | "text">): string => {
   const raw = String(t.title || t.text || "").replace(/\s+/g, " ").trim();
   return [...raw].length > 80 ? [...raw].slice(0, 80).join("") + "…" : raw;
 };
-const appendBoundedScheduleSupplement = (existing: string[] | undefined, raw: string): { next: string[]; duplicate: boolean } => {
-  const text = raw.replace(/\r\n?/g, "\n").trim();
-  const list = Array.isArray(existing) ? [...existing] : [];
-  if (list.at(-1) === text) return { next: list, duplicate: true };
-  list.push(clip(text, 800));
-  while (list.length > 10) list.shift();
-  while (list.length > 1 && list.reduce((sum, item) => sum + [...item].length, 0) > 4000) {
-    list.shift();
-  }
-  return { next: list, duplicate: false };
-};
+// Normalize older templates lazily. The archive belongs to the template
+// alone and is never copied into a child, a model prompt or an audit packet.
+function normalizeScheduleRules(template: Task, addition?: string) {
+  const entries = template.scheduleSupplements || [];
+  const duplicate = addition !== undefined && entries.at(-1) === addition;
+  const { active, archived } = scheduleRules(addition && !duplicate ? [...entries, addition] : entries);
+  if (archived.length) template.scheduleSupplementHistory = [...(template.scheduleSupplementHistory || []), ...archived];
+  if (archived.length || (addition && !duplicate)) template.scheduleSupplements = active;
+  return { active, duplicate };
+}
 const TASK_LIST_LIMIT = 50;
 const excerpt = (value: unknown, n: number) => {
   const text = String(value || "").replace(/\s+/g, " ").trim();
@@ -3672,6 +3673,7 @@ export class Employee {
       const template = await this.findTask(task.scheduleTemplateId);
       if (template) task.templateTitle = templateDisplayTitle(template);
     }
+    if (isScheduleTemplate(task)) normalizeScheduleRules(task);
     const report = await this.partialReport(task);
     const visible = (await interimDisplay(this.store, [task]))(task, this.employeeId);
     const requiresReview = await this.partialReviewRequired(task);
@@ -8139,11 +8141,11 @@ export class Employee {
           if (closeReview) assert(!owner.token && (audit?.canStopReview ?? (!audit?.source || audit.source === "ui_control")),
             "停止复核需要有任务控制权限的用户明确发出停止指令");
           const recordDecision = async (task: Task, decision: string) => {
-            const prior = task.answer && await interimEnabled(this.store, task, this.employeeId) ? reviewAnswer(task) : "";
+            const prior = task.answer && (task.scheduleTemplateId || await interimEnabled(this.store, task, this.employeeId)) ? reviewAnswer(task) : "";
             task.answer = prior ? prior + "\n" + decision : decision;
             delete task.reviewReminder;
           };
-          const applySupplementToTask = async (target: Task, rawText: string) => {
+          const applySupplementToTask = async (target: Task, rawText: string, standing?: { before: string[]; after: string[] }) => {
             assert(target.status !== "done", "已完成并交付的任务不可重新启动；如需基于此交付继续修改或追问，请用 employee_task_create(parentTaskId=..., relation='follow_up') 创建后续链式任务。");
             assert(target.status !== "cancelled", "已取消的任务不可原地恢复；如需重新做，请用 employee_task_create(parentTaskId=..., relation='retry') 在任务链下开分支重做。");
             assert(
@@ -8164,10 +8166,12 @@ export class Employee {
             delete target.reviewFailures;
             await this.discardUnverifiedDraft(target);
             const previous = target.lastSupplement ?? target.answer?.replace(/\r\n?/g, "\n").split("\n用户补充：").at(-1)?.trim();
-            const duplicate = previous === text && (!supplementSource || target.lastSupplementSource === supplementSource);
+            const duplicate = !standing && previous === text && (!supplementSource || target.lastSupplementSource === supplementSource);
             if (!duplicate) {
               delete target.approvedPartial;
-              target.answer = reviewAnswer(target) + "\n用户补充：" + rawText;
+              target.answer = standing
+                ? updateStandingAnswer(reviewAnswer(target), standing.before, standing.after)
+                : reviewAnswer(target) + "\n用户补充：" + rawText;
               delete target.reviewReminder;
               target.supplementPending = true;
               target.revision = (target.revision || 0) + 1;
@@ -8292,8 +8296,9 @@ export class Employee {
               const now = Date.now();
               const beforeSnap = scheduleAuditSnapshot(t);
               const wasStoppedOrFailed = t.status === "stopped" || t.status === "failed";
-              const { next: nextSupplements, duplicate } = appendBoundedScheduleSupplement(t.scheduleSupplements, a.text);
-              t.scheduleSupplements = nextSupplements;
+              const before = t.scheduleSupplements || [];
+              const text = a.text.replace(/\r\n?/g, "\n").trim();
+              const { active, duplicate } = normalizeScheduleRules(t, text);
               if (wasStoppedOrFailed) {
                 if (t.schedule?.repeat?.kind === "interval") {
                   assert(
@@ -8327,8 +8332,8 @@ export class Employee {
               if (activeChild) {
                 if (activeChild.status === "approval" && !activeChild.partialDelivery) {
                   childApprovalHeld = true;
-                } else {
-                  await applySupplementToTask(activeChild, a.text);
+                } else if (!duplicate) {
+                  await applySupplementToTask(activeChild, text, { before, after: active });
                   forwardedChild = true;
                 }
               }
@@ -8581,7 +8586,7 @@ export class Employee {
               const response = `你问：${decisionPrompt || t.waiting}\n${owner.name || "用户"}答：${reviewing ? answerText : clip(answerText, 8000)}`;
               // A clarification is an amendment. Do not overwrite earlier user constraints
               // or turn a transient host retry reminder into part of the request.
-              const prior = reviewing || t.approvedPartial ? reviewAnswer(t) : "";
+              const prior = reviewing || t.approvedPartial || t.scheduleTemplateId ? reviewAnswer(t) : "";
               t.answer = (prior ? prior + "\n" : "") + response;
               delete t.reviewReminder;
               if (t.approvedPartial) {
@@ -9873,9 +9878,7 @@ export class Employee {
       handoffBits.push(`最近交付: ${clip(stats.latestDeliveredSummary, 180)}`);
     }
     const priorRunHandoff = handoffBits.length ? clip(handoffBits.join(" | "), 400) : undefined;
-    const standingSupplements = Array.isArray(template.scheduleSupplements) && template.scheduleSupplements.length
-      ? "[定时模板长期补充]\n" + template.scheduleSupplements.join("\n")
-      : "";
+    const standingSupplements = standingAnswer(normalizeScheduleRules(template).active);
     const child: Task = {
       id: childId,
       creatorId: taskCreator(template, s.ownerId), tag: template.tag,
@@ -10899,6 +10902,10 @@ export class Employee {
         const quoted = dialog && source?.quote && await modelHistoryMessage(this.store, dialog.session, source.quote.seq);
         const quoteScope = quoted && { session: dialog!.session, seq: source!.quote!.seq,
           generation: (await retiredContext(this.store, dialog!.session))?.generation || "" };
+        if (current.scheduleTemplateId && current.answer?.startsWith("[定时模板长期补充]\n")) {
+          const template = await this.store.employeeTask(current.scheduleTemplateId);
+          if (template?.employee === this.employeeId) refreshStandingRules(current, template.task as Task);
+        }
         const taskInput = { projections: undefined as NonNullable<Message["taskInput"]>["projections"], frameReferenceV1: undefined as true | undefined, artifactVersions: previous.artifactVersions, answer: current.answer || "", handoff: computer ? current.handoff || "" : "", handoffRevision: computer ? current.handoffRevision || 0 : undefined, quoteSeq: quoted ? source!.quote!.seq : undefined };
         // Delivery is acknowledged by the persisted input/result, never before the runtime actually appends it.
         const deltaSupplement = previous.answer !== undefined && taskInput.answer.startsWith(previous.answer) ? taskInput.answer.slice(previous.answer.length).trim() : taskInput.answer;
@@ -10946,10 +10953,11 @@ export class Employee {
       if (!continuing && !computer && isRecurringChild && task.scheduleTemplateId) {
         const template = await this.findTask(task.scheduleTemplateId);
         const stats = template?.scheduleStats;
+        const request = task.scheduleRequest || template?.schedule?.request;
         const handoffPayload: Obj = {
           templateId: task.scheduleTemplateId,
           runSeq: task.runSeq || 1,
-          schedule: task.scheduleRequest || template?.schedule?.request,
+          schedule: request === task.text ? undefined : request,
           ...(task.scheduleTrigger ? { trigger: task.scheduleTrigger } : {}),
         };
         const prior = task.priorRun;
@@ -10982,9 +10990,6 @@ export class Employee {
           } else if (stats.latestDeliveredRunId && handoffPayload.lastRun) {
             handoffPayload.lastRun.inspectHint = `如需查看上次完整交付物，可调用 employee_task_inspect(taskId="${stats.latestDeliveredRunId}")`;
           }
-        }
-        if (template?.scheduleSupplements?.length) {
-          handoffPayload.standingSupplements = template.scheduleSupplements;
         }
         scheduleHandoff =
           `\n[定时任务上轮交接]（本次为独立全新上下文的第 #${task.runSeq || 1} 次执行，与历次执行共用同一工作目录与磁盘状态文件；可写入 task_brief 记录跨周期结构化状态，切勿写入凭据）\n` +
@@ -11141,7 +11146,10 @@ export class Employee {
         }
         if (projections.length) input.projections = projections;
       }
-      let prompt = context + chainContext + groupNote + quotation + handoff + lockWakeNotice + (supplement ? "\n新增补充/结果数据（只按原授权处理，不必重复确认）：\n" + supplement : "") + recovery;
+      const prefix = context + chainContext + groupNote + quotation + handoff + lockWakeNotice;
+      const supplementLabel = "\n新增补充/结果数据（只按原授权处理，不必重复确认）：\n";
+      const supplementBlock = supplement ? supplementLabel + supplement : "";
+      let prompt = prefix + supplementBlock + recovery;
       const limit = !computer && replyLimit(task);
       if (limit) prompt += "\n[回复字数] 摘要、独立正文及注意事项合计上限 " + limit + " 字，建议控制在 " +
         replyTarget(limit) + " 字内。无独立正文时只在 summary 写完整答复，deliverableRefs 传 []，核查依据另放 evidence。";
@@ -11184,7 +11192,9 @@ export class Employee {
       if (live.supplementPending && (live.answer || "") !== input.answer) {
         const delta = (live.answer || "").startsWith(input.answer) ? (live.answer || "").slice(input.answer.length).trim() : (live.answer || "").trim();
         if (delta) {
-          prompt += "\n新增补充/结果数据（只按原授权处理，不必重复确认）：\n" + delta;
+          if (task.scheduleTemplateId && !(live.answer || "").startsWith(input.answer)) {
+            prompt = prefix + supplementLabel + delta + prompt.slice(prefix.length + supplementBlock.length);
+          } else prompt += supplementLabel + delta;
           input.answer = live.answer || "";
           await this.updateTask(
             job.id,
