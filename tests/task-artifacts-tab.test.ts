@@ -109,25 +109,26 @@ test("chat navigation passes the selected version through the private mobile rai
   assert.deepEqual({ ...drawer.value.artifactTarget }, { ...target, taskId: "t", tick: 1 });
 });
 
-test("TaskDetail exposes 需求 as the second tab for progressive requirement tasks and hides it otherwise", async () => {
+test("TaskDetail exposes 意图 as the second tab for progressive requirement tasks and renders every requirement version", async () => {
   const detailSrc = readFileSync("web/src/TaskDetail.vue", "utf8").replaceAll("\r\n", "\n");
   const reqHistorySrc = readFileSync("web/src/RequirementHistory.vue", "utf8").replaceAll("\r\n", "\n");
 
-  // Verify tab order in template: 详情 -> 需求 -> 产物 -> 浏览器
+  // Verify tab order in template: 详情 -> 意图 -> 产物 -> 浏览器
   const tabsStart = detailSrc.indexOf('<div v-if="canShowBrowser || showRequirementsTab || showArtifactsTab"');
   const tabsEnd = detailSrc.indexOf("</div>\n    </div>", tabsStart);
   assert.ok(tabsStart >= 0 && tabsEnd > tabsStart, "TaskDetail tab bar exists");
   const tabsTpl = detailSrc.slice(tabsStart, tabsEnd);
   const idxDetail = tabsTpl.indexOf("详情</button>");
-  const idxReq = tabsTpl.indexOf("需求<span");
+  const idxReq = tabsTpl.indexOf("意图<span");
   const idxArt = tabsTpl.indexOf("产物<span");
   const idxBrowser = tabsTpl.indexOf("浏览器<span");
-  assert.ok(idxDetail >= 0 && idxReq > idxDetail && idxArt > idxReq && idxBrowser > idxArt, "tab order must be 详情 -> 需求 -> 产物 -> 浏览器");
+  assert.ok(idxDetail >= 0 && idxReq > idxDetail && idxArt > idxReq && idxBrowser > idxArt, "tab order must be 详情 -> 意图 -> 产物 -> 浏览器");
 
-  // Verify RequirementHistory supports standalone expanded mode in 需求 tab while keeping <details> for inline detail view
+  // Verify RequirementHistory standalone mode renders every version card in 意图 tab while keeping <details> for inline detail view
   assert.ok(reqHistorySrc.includes('v-if="latest && standalone" class="requirements standalone"'));
+  assert.ok(reqHistorySrc.includes('v-for="ver in allVersions"'));
   assert.ok(reqHistorySrc.includes('<details v-else-if="latest" class="requirements">'));
-  assert.ok(detailSrc.includes('<section class="task-requirements-pane" aria-label="渐进式需求">'));
+  assert.ok(detailSrc.includes('<section class="task-requirements-pane" aria-label="任务意图">'));
 
   // Run TaskDetail view-state logic in VM: non-progressive vs progressive requirement tasks
   const logicStart = detailSrc.indexOf("const latestRequirement = computed(");
@@ -276,7 +277,7 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
           stepCardCount: tabsHost.querySelectorAll('.task-artifacts-pane .step-outputs > .step-output').length,
         };
 
-        // 1b. Progressive requirement TaskDetail exposes 需求 as 2nd tab (详情 | 需求 V2 | 产物 4 | 浏览器) with standalone expanded pane & correction
+        // 1b. Progressive requirement TaskDetail exposes 意图 as 2nd tab (详情 | 意图 V2 | 产物 4 | 浏览器) showing every version card & correction
         const reqHost = document.createElement('div');
         reqHost.className = 'box';
         document.body.appendChild(reqHost);
@@ -288,7 +289,7 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
           revision: 2,
           requirementHistory: [
             { version: 1, revision: 1, at: Date.now() - 50000, goal: '初版需求目标', acceptance: '验证列表', counterexample: '漏掉空态' },
-            { version: 2, revision: 2, at: Date.now() - 20000, goal: '二版渐进需求目标', change: '新增需求Tab', acceptance: '放在第二个标签', counterexample: '仍需展开折叠块' },
+            { version: 2, revision: 2, at: Date.now() - 20000, goal: '二版渐进需求目标', change: '新增意图Tab', acceptance: '放在第二个标签', counterexample: '仍需展开折叠块' },
           ],
         });
         const reqApp = createVaporApp(TaskDetail, {
@@ -306,12 +307,11 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
         progTabButtons[1].click();
         await nextTick();
         const standalonePane = reqHost.querySelector('.task-requirements-pane .requirements.standalone');
-        const standaloneOpenWithoutDetails = !!standalonePane && standalonePane.tagName !== 'DETAILS' && standalonePane.textContent.includes('二版渐进需求目标');
-        standalonePane.querySelector('nav button').click();
-        await nextTick();
-        const switchedToV1 = standalonePane.textContent.includes('初版需求目标');
-        standalonePane.querySelector('nav button:last-child').click();
-        await nextTick();
+        const versionCards = [...(standalonePane?.querySelectorAll('.version-card') || [])];
+        const renderedVersions = versionCards.map((el) => Number(el.getAttribute('data-version')));
+        const allVersionsVisible = versionCards.length === 2
+          && versionCards[0].textContent.includes('二版渐进需求目标')
+          && versionCards[1].textContent.includes('初版需求目标');
         standalonePane.querySelector('.correct').click();
         await nextTick();
         const corrTextarea = standalonePane.querySelector('textarea');
@@ -323,8 +323,8 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
         const progTabCheck = {
           progTabLabels,
           secondTabSelected: progTabButtons[1].getAttribute('aria-selected') === 'true',
-          standaloneOpenWithoutDetails,
-          switchedToV1,
+          renderedVersions,
+          allVersionsVisible,
           reqActions,
         };
         reqApp.unmount();
@@ -675,10 +675,10 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
       stepCardCount: 2,
     });
     assert.deepEqual(parsed.progTabCheck, {
-      progTabLabels: ["详情", "需求V2", "产物4", "浏览器"],
+      progTabLabels: ["详情", "意图V2", "产物4", "浏览器"],
       secondTabSelected: true,
-      standaloneOpenWithoutDetails: true,
-      switchedToV1: true,
+      renderedVersions: [2, 1],
+      allVersionsVisible: true,
       reqActions: [["resume", "支持直接补充需求"]],
     });
     assert.equal(parsed.dmStayedInAllChat, true, "manual switch to 全部对话 must not auto-revert when selectedTask refreshes");

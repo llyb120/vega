@@ -632,7 +632,7 @@ async function runScheduleAction(action) {
       <button v-if="back" type="button" class="ghost sm detail-back" @click="emit('back')"><Icon name="back" :size="16" />全部任务</button>
       <div v-if="canShowBrowser || showRequirementsTab || showArtifactsTab" class="segmented task-view-tabs" role="tablist" aria-label="任务页面">
         <button type="button" role="tab" :class="{ selected: activeView === 'detail' }" :aria-selected="activeView === 'detail'" @click="activeView = 'detail'"><Icon name="tasks" :size="14" />详情</button>
-        <button v-if="showRequirementsTab" type="button" role="tab" :class="{ selected: activeView === 'requirements' }" :aria-selected="activeView === 'requirements'" @click="activeView = 'requirements'"><Icon name="layers" :size="14" />需求<span v-if="latestRequirement?.version" class="tab-count">V{{ latestRequirement.version }}</span><span v-if="hasRequirementQuestion" class="tab-dot" aria-hidden="true"></span></button>
+        <button v-if="showRequirementsTab" type="button" role="tab" :class="{ selected: activeView === 'requirements' }" :aria-selected="activeView === 'requirements'" @click="activeView = 'requirements'"><Icon name="layers" :size="14" />意图<span v-if="latestRequirement?.version" class="tab-count">V{{ latestRequirement.version }}</span><span v-if="hasRequirementQuestion" class="tab-dot" aria-hidden="true"></span></button>
         <button v-if="showArtifactsTab" type="button" role="tab" :class="{ selected: activeView === 'artifacts' }" :aria-selected="activeView === 'artifacts'" @click="activeView = 'artifacts'"><Icon name="file" :size="14" />产物<span v-if="artifactTabCount && !multipleStages" class="tab-count">{{ artifactTabCount }}</span></button>
         <button v-if="canShowBrowser" type="button" role="tab" :class="{ selected: activeView === 'browser' }" :aria-selected="activeView === 'browser'" @click="activeView = 'browser'"><Icon name="globe" :size="14" />浏览器<span v-if="hasAssistBrowser" class="tab-dot" aria-hidden="true"></span></button>
       </div>
@@ -655,7 +655,7 @@ async function runScheduleAction(action) {
       />
     </div>
     <template v-else-if="activeView === 'requirements' && showRequirementsTab">
-      <section class="task-requirements-pane" aria-label="渐进式需求">
+      <section class="task-requirements-pane" aria-label="任务意图">
         <RequirementHistory
           :key="task.id"
           :task="task"
