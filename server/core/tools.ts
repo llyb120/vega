@@ -2589,10 +2589,17 @@ export class Tools {
         const unmatched = this.session.asyncCoordinator && Array.isArray(a.items)
           ? a.items.filter((i: Obj) => (i.status === "verified" || i.status === "unconfirmed") &&
             state.items.some(item => item.id === i.id.trim() && item.status === "pending")).map((i: Obj) => i.id) : [];
+        // Return matched originals in the SAME coverage batch; the specialist
+        // can cite them without a second read of every source or inventory page.
+        // Link ONLY host-confirmed inputs, never echo caller-supplied references.
+        const requestedIds = new Set<string>(Array.isArray(a.items) ? a.items.map((x:Obj)=>String(x.id).trim()) : []);
+        const matchedSources = state.items.filter(item=>requestedIds.has(item.id) && item.status==="verified" && item.seq)
+          .map(item=>({id:item.id,ref:item.ref || (main?"main":this.session.id)+"#"+item.seq}));
+        const recorded = matchedSources.length ? {matchedSources} : {};
         // A partial or blocked inventory stays open. Only a complete, cited inventory can end this phase.
         if (finish && !checkCoverage(summary).length)
-          return { stop: true, value: { ...summary, revision: state.revision, coverageFinished: true } };
-        return { ...(main && state.items.length ? { coverageRecorded: true } : {}), value: { ...summary, revision: state.revision,
+          return { stop: true, value: { ...summary, revision: state.revision, ...recorded, coverageFinished: true } };
+        return { ...(main && state.items.length ? { coverageRecorded: true } : {}), value: { ...summary, revision: state.revision, ...recorded,
           ...(this.coverage?.checks && { assignment: this.coverage.checks.current || null,
             instruction: this.coverage.checks.current ? "只核查当前 assignment，按其 id 回填，宿主自动续派。" : "本次分配结束，核对自己的清单后提交 review 和 result。" }),
           ...(unmatched.length && { unmatched, nextAction: "已保存其余回执。只补 unmatched，直接引用成功工具的连续原文或完整截图 URL。未核实项不能标为完成。" }),
