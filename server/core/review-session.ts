@@ -118,7 +118,7 @@ export class ReviewWindow {
     return { hits, limit: 5 };
   }
 
-  async follow(input: string, reply: string) {
+  async follow(input: string, reply: string, recoveryHint?: string) {
     const command = reply.trim();
     if (!/^(READ|FIND)\b/.test(command)) return;
     // Each correction consumes a round, even when no evidence was returned.
@@ -159,9 +159,11 @@ export class ReviewWindow {
       packet = { snapshotRead: results.length === 1 ? results[0] : { batch: results }, readsLeft };
     }
     const next = this.modelText ? renderModelText(packet) : JSON.stringify(packet);
-    budget.retained += next.length + assistant.length;
+    budget.retained += next.length + assistant.length + (recoveryHint?.length || 0);
     if (budget.retained > MAX_RETAINED) throw new ReviewDecisionError("read_size");
-    this.exchanges.push({ role: "user", text: input }, { role: "assistant", text: assistant });
+    this.exchanges.push({ role: "user", text: input });
+    if (recoveryHint) this.exchanges.push({ role: "user", text: recoveryHint });
+    this.exchanges.push({ role: "assistant", text: assistant });
     return next;
   }
 }

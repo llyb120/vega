@@ -850,3 +850,112 @@ test("an overlooked long browser receipt is recovered once, without a new task o
   assert.equal(packets[1].receipts[0].truncated,true);
   assert(!packets[1].proposal);
 });
+
+test("a reply length edit always gets a real audit, even under 15 percent, without new receipts", async t => {
+  const { store, root, task, parent } = await fixture(t);
+  task.text = "查告警，无命中则静默。回复不超过 200 字，不要贴原始日志和明细 JSON。";
+  const rows: Message[] = [{ role: "tool", seq: 1, name: "read", text: "命中 2 条，推送成功" }];
+  let requests = 0;
+  const review = new DeliveryReview(store, root, parent.signal, async raw => {
+    requests++;
+    return accept(JSON.parse(raw));
+  }, new Redactor());
+  const draft = (n: number) => ({ ...delivery, summary: "", body: "🌎".repeat(n) });
+  for (const n of [340, 215, 201]) {
+    const result = await review.check(task, rows, draft(n));
+    assert(!result.passed && "replyLength" in result);
+    assert.deepEqual(result.replyLength, { count: n, limit: 200 });
+  }
+  assert.equal(requests, 0);
+  assert((await review.check(task, rows, draft(200))).passed);
+  assert.equal(requests, 1);
+  assert(!(await review.check(task, rows, { ...draft(199), summary: "标题" })).passed);
+  assert.equal(requests, 1);
+  const deny = new DeliveryReview(store, root, parent.signal, async () => { requests++; return gap; }, new Redactor());
+  assert(!(await deny.check(task, rows, draft(199))).passed);
+  assert.equal(requests, 2);
+  task.answer = "这次改成不超过 500 字";
+  assert((await review.check(task, rows, draft(340))).passed);
+  task.answer = "";
+  task.text = "对照旧提示「回复不超过 200 字」，每条回复不超过 100 字。";
+  assert((await review.check(task, rows, draft(340))).passed);
+  assert.equal(requests, 4);
+});
+
+test("a recheck separates explicit closure notes without turning a refusal into approval", async t => {
+  const { store, root, task, parent } = await fixture(t);
+  const rows: Message[] = [{ role: "tool", seq: 1, name: "read", text: "原始结果" }];
+  const closed = "（已补查）作者已由新增回执 R2 补齐，该项缺口已解决。";
+  for (const missing of [[closed, "图例缺少证据"], [closed], [closed, "（已补查）仍缺第二份记录，该项缺口已解决。"]]) {
+    const steps = [...rows];
+    const review = new DeliveryReview(store, root, parent.signal, async () =>
+      steps.length === 1 ? gap : JSON.stringify({ passed:false, basis:"receipts", refs:[], missing }), new Redactor());
+    await review.check(task, steps, delivery);
+    steps.push({ role:"tool", seq:2, name:"read", text:"补查记录" });
+    const result = await review.check(task, steps, delivery);
+    assert(!result.passed);
+    assert.deepEqual(result.missing, missing.length === 1 ? missing : missing.slice(1));
+  }
+});
+
+test("locale evidence retains two 401 states and the action before a serialized probe", async t => {
+  const { store, root, task, parent } = await fixture(t);
+  const page = { tab: "T", url: "https://example.test/mobile" };
+  const rows: Message[] = [];
+  const add = (name: string, data: object) => rows.push({
+    role:"tool", name, seq:rows.length + 1, text:JSON.stringify(data),
+  });
+  add("browser_view", { ...page, text: "首页\n" + "页面".repeat(450) + "\nUnauthorized 401" });
+  add("browser_eval", { tab:"T", value:{ loc:"zh-CN", url:page.url } });
+  add("browser_act", { ...page, actions:["clicked switch"], text:"Home\nUnauthorized 401" });
+  add("browser_act", { ...page, url:page.url+"/next", actions:["clicked next"], text:"Next" });
+  add("browser_eval", { tab:"T", value:null });
+  add("browser_eval", { tab:"T", value:JSON.stringify({ loc:"en-US", url:page.url+"/next" }) });
+  add("browser_eval", { tab:"other", value:{ loc:"fr-FR", url:page.url+"/next" } });
+  for (let i=0;i<32;i++) add("read",{ i });
+  let request: any;
+  const review = new DeliveryReview(store, root, parent.signal, async input => {
+    request = JSON.parse(input);
+    return accept(request);
+  }, new Redactor());
+  await review.check(task, rows, { ...delivery, body:"中文态 401，切换后仍为 401，导航后为英文。" });
+  const match = (n: number) => request.receipts.find((p:any) => p.ref === "main#"+n)?.browserMatch;
+  assert.match(match(1).excerpts.join(" "), /首页/);
+  assert.match(match(1).excerpts.join(" "), /401/);
+  assert.equal(match(1).locale, undefined);
+  assert.equal(match(2).locale, "zh-CN");
+  assert.match(match(3).excerpts.join(" "), /Home/);
+  assert.deepEqual(match(4).actions, ["clicked next"]);
+  assert.equal(match(6).locale, "en-US");
+  assert.equal(match(7), undefined);
+});
+
+test("a recovered read keeps the exact recovery hint and reviewer in the next turn", async t => {
+  const { store, root, task, parent } = await fixture(t);
+  const rows: Message[] = [{role:"tool",seq:1,name:"read",text:"receipt".repeat(2000)}];
+  for (const backup of [undefined, "standby"]) {
+    const history: Message[][] = [];
+    const models: (string | undefined)[] = [];
+    let initial = "", hint = "";
+    const review = new DeliveryReview(store, root, parent.signal, async (input, _, retry, progress) => {
+      history.push(progress.turn!.history);
+      models.push(progress.backupModel);
+      if (history.length === 1) {
+        initial = input;
+        progress.emit("thinking_delta","private");
+        return " ";
+      }
+      if (retry) {
+        assert.equal(input, initial);
+        hint = progress.recoveryHint!;
+        return "READ main#1 0";
+      }
+      return JSON.stringify({passed:true, basis:"receipts", refs:["R1"], missing:[]});
+    }, new Redactor(), "primary", backup);
+    const result = await review.check(task, rows, delivery);
+    assert(result.passed, JSON.stringify(result));
+    assert.match(hint, /直接按规定格式输出结论/);
+    assert.deepEqual(models, [undefined, backup, backup]);
+    assert.deepEqual(history[2].map(m=>m.text), [initial, hint, "READ main#1 0"]);
+  }
+});

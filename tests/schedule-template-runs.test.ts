@@ -1,4 +1,6 @@
 import { test } from "node:test";
+import { DeliveryReview } from "../server/core/delivery-review";
+import { Redactor } from "../server/core/util";
 import assert from "node:assert/strict";
 import { Store } from "../server/core/store";
 import { Vault } from "../server/core/vault";
@@ -1287,4 +1289,80 @@ test("2-hop T_spawn closure, template manage guards, one-shot supplement preserv
   } finally {
     await box.finish();
   }
+});
+
+test("a held delivery fails only its own four-hour slot and never replays its actions", async () => {
+  const box = await makeHarness();
+  try {
+    const start = beijingTimestamp(2026, 11, 24, 5, 59);
+    const template = await box.employee.createSchedule({
+      title: "巡检", text: "查询告警并推送，无命中静默。回复不超过 200 字，不要贴日志。",
+      repeat: { kind: "interval", everyMinutes: 240, windowStart: "02:00", windowEnd: "23:59" },
+    }, { name: "owner" }, start);
+    const calls: string[] = [], results: any[] = [];
+    let requests = 0;
+    box.employee.runtime.run = async session => {
+      const root = await box.store.session(session);
+      calls.push(root.taskId!);
+      if (calls.length !== 1) return; // no hits in subsequent windows
+      await box.store.append(session, { role: "tool", name: "read", text: "模拟回执：命中 2，已推送，游标已更新" });
+      const ref = (await box.store.append(session, { role: "assistant", model: "p/m", text: "详".repeat(340) })).seq!;
+      const review = new DeliveryReview(box.store, root, new AbortController().signal, async () => {
+        requests++;
+        throw Error("overlong drafts must not reach the model");
+      }, new Redactor());
+      for (let i = 0; i < 3; i++) {
+        const result = await box.employee.execute(root.taskId!, {
+          action: "complete", text: "已推送", summary: "巡检", deliverableRef: [ref],
+        }, undefined, undefined, [], undefined, { deliveryReview: review });
+        results.push(result.value);
+      }
+    };
+    let due = template.schedule!.dueAt;
+    for (let i = 1; i <= 3; i++) {
+      assert.equal((await box.employee.tick(due)).claimed, 1);
+      await until(() => calls.length === i && box.employee.busy.size === 0);
+      const tpl = (await box.employee.findTask(template.id))!;
+      assert.equal(tpl.schedule!.queuedFire, undefined);
+      const held = (await box.employee.findTask(calls[0]))!;
+      assert.deepEqual(results.map(r => r.code), Array(3).fill("delivery_reply_too_long"));
+      assert.deepEqual(results[0].replyLength, { count: 344, limit: 200 });
+      assert.equal(held.status, i === 1 ? "waiting" : "failed");
+      assert(held.reviewHold?.refs.length);
+      assert(!held.delivered);
+      assert.equal(tpl.scheduleStats!.failedRuns, i === 1 ? 0 : 1);
+      assert.equal(tpl.scheduleStats!.silentRuns, i - 1);
+      due = tpl.schedule!.dueAt;
+      await box.employee.tick(due - 1);
+      assert.equal(calls.length, i);
+    }
+    assert.equal(new Set(calls).size, 3);
+    assert.equal(requests, 0);
+  } finally { await box.finish(); }
+});
+
+test("a real decision or a stale review remains waiting across a schedule boundary", async () => {
+  const box = await makeHarness();
+  try {
+    const template = await box.employee.createSchedule({
+      title: "巡检", text: "检查后由用户决定是否继续", repeat: { kind: "interval", everyMinutes: 240 },
+    }, { name: "owner" }, beijingTimestamp(2026, 11, 24, 5, 59));
+    let child = "";
+    box.employee.runtime.run = async session => {
+      child = (await box.store.session(session)).taskId!;
+      await box.employee.execute(child, { action:"help", text:"请确认范围" });
+    };
+    await box.employee.tick(template.schedule!.dueAt);
+    await until(() => !!child && box.employee.busy.size === 0);
+    for (const mode of ["decision", "form", "stale", "verifier"]) {
+      await box.employee.updateTask(child, t => {
+        t.reviewHold = { session:t.workSession!, revision:(t.revision || 0) + Number(mode === "stale"), refs:[],
+          ...(mode === "decision" && { decision:true }), ...(mode === "verifier" && { verifier:true }) };
+        t.waitingAssist = mode === "form" ? { kind:"form", fields:[{ key:"scope", label:"范围", type:"text" }] } : undefined;
+      });
+      const due = (await box.employee.findTask(template.id))!.schedule!.dueAt;
+      assert.equal((await box.employee.tick(due)).claimed, 0);
+      assert.equal((await box.employee.findTask(child))!.status, "waiting");
+    }
+  } finally { await box.finish(); }
 });

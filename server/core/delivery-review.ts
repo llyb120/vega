@@ -20,7 +20,8 @@ import { isPinnedGitAttempt } from "./coding-receipt-scope";
 import { currentFrameNotes, framePinnedCommits } from "./frame-evidence";
 import { alignmentContext } from "./requirement-alignment";
 import type { Task } from "./employee";
-import { reviewAnswer } from "./review-input";
+import { versionText } from "./delivery-versions";
+import { replyLengthIssue, reviewAnswer } from "./review-input";
 export { addReviewReminder, reviewAnswer } from "./review-input";
 import { currentCodingDesign, hasCodingDesign, type CodingPreviewCandidate } from "./coding-adviser-gate";
 import { designEvidence, type Criterion } from "./coding-design";
@@ -138,7 +139,7 @@ function pageObservation(p: Proof, raw: Map<Proof,string>) {
   } catch { /* Some browser tools return a plain text snapshot. */ }
   return !!text.trim();
 }
-type Verdict = (Decision & { repeatScope?: string; receiptScopeCurrent?: () => Promise<boolean> }) |
+type Verdict = (Decision & { replyLength?: { count: number; limit: number }; repeatScope?: string; receiptScopeCurrent?: () => Promise<boolean> }) |
   { passed: false; unavailable: true; missing: string[]; receiptScopeCurrent?: () => Promise<boolean> };
 
 function cachedRefusal({ repairs, ...decision }: Decision) { return { ...decision, cached: true }; }
@@ -768,12 +769,21 @@ export class DeliveryReview {
     } finally { request.close(); }
   }
 
-  async check(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[] = []): Promise<Verdict> {
+  async check(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[] = [], renderedReply?: string): Promise<Verdict> {
     // A model projection can include previous deliveries. Never let those
     // rows back an audit, even if a caller supplies the entire timeline.
     const through = this.session.checkpointSeq;
     const cut = await retiredContext(this.store, this.session.id);
     if (cut?.whole) return { passed: false, basis: "receipts" as const, refs: [], missing: ["当前任务上下文已清理，不能验收旧证据。"] };
+    this.signal.throwIfAborted();
+    // Local format failures never enter the receipt refusal cache. Once the
+    // text fits, the same full evidence and cross-section gate still runs.
+    const issue = replyLengthIssue(task, () => renderedReply ?? versionText(delivery.summary,
+      delivery.body || delivery.evidence, delivery.caveats));
+    if (issue) return {
+      passed: false, basis: "answer", refs: [], replyLength: issue, repeatScope: "reply-length:" + issue.limit,
+      missing: ["回复共 " + issue.count + " 字，超过 " + issue.limit + " 字上限。请压缩摘要和正文，引用新版正文，保留必要事实和回执。不要重复查询、推送、写入或更新游标。"],
+    };
     const active = filterRetiredRows(rows, cut);
     return await this.evaluate(task, through ? active.filter(m => (m.seq || 0) > through) : active, delivery, attempts, cut?.generation);
   }
@@ -1445,7 +1455,7 @@ export class DeliveryReview {
         ...(gapHits.size && { gapGuide: "gapExcerpt 为同一回执中与旧缺口相关的原文，须核对上下文，不代表已核实或新增证据。" }),
         omitted: group.length - samples.length,
         ...(priorGaps && { priorGaps,
-          revisionRule: "优先核对上次缺口、补证和受影响结论。仍按新正文和原始回执核对整体要求。可删除无依据的附加结论，用户要求的工作仍须有证据，改写不算补证。" }),
+          revisionRule: "优先核对上次缺口、补证和受影响结论。仍按新正文和原始回执核对整体要求。可删除无依据的附加结论，用户要求的工作仍须有证据，改写不算补证。只列仍未解决的缺口，已解决项不得列入 missing。" }),
         ...(delta ? { recheck: failed!.decision.missing, previousRefs: failed!.decision.refs,
           ...(failed!.original !== original && {
             previousSummary: failed!.summary, previousCaveats: failed!.caveats,
@@ -1500,7 +1510,7 @@ export class DeliveryReview {
         receipts: input.receipts,
         browserGuide: input.browserGuide, gapGuide: input.gapGuide,
         readsLeft: window?.remaining(),
-        instruction: "仍是同一段，原要求、提案和先前引用编号不变。逐项核对上次缺口、补充原文与受影响结论，不重复已完成的取证。须作完整判定，通过必须引用 newRefs 中的相关成功回执。缺口未解决仍须退回。",
+        instruction: "仍是同一段，原要求、提案和先前引用编号不变。逐项核对上次缺口、补充原文与受影响结论，不重复已完成的取证。须作完整判定，通过必须引用 newRefs 中的相关成功回执。缺口未解决仍须退回，仅列未解决项，不把已补齐的项目写入 missing。",
       } : input;
       if (hit) attempts.push({ section: index + 1, outcome: "reused", retry: false, inputChars: 0, elapsedMs: 0 });
       const parsed: Decision = hit ? { passed: true, basis: hit.answer ? "answer" : "receipts", refs: hit.refs, missing: [] }
@@ -1609,7 +1619,15 @@ export class DeliveryReview {
         };
         await pair(Array.from({ length: Math.min(2, jobs.length) }, worker));
       }
-      const missing = [...new Set(results.flatMap(r => r.missing))];
+      // A recheck sometimes returns its change log alongside real gaps. Only
+      // suppress explicit closure notes in a mixed refusal. Never infer PASS.
+      const missing = [...new Set(results.flatMap(r => {
+        if (!priorGaps?.length || r.missing.length < 2) return r.missing;
+        const open = r.missing.filter(item =>
+          !/^[（(]已补查[）)].*该项缺口已解决[。.]?$/u.test(item.trim()) ||
+          /仍|尚|未|不足|需|但|缺少|无法|待核|不符/u.test(item));
+        return open.length ? open : r.missing;
+      }))];
       if (!missing.length && requirePage && !results.some(r=>r.refs.some(ref=>pageRefs.has(ref))))
         missing.push(browserChecks.map(c=>c.id).join("、")+" 尚未引用本轮页面实测结果。请核对并引用已有的浏览器回执，无需重复已验证的操作。");
       const interim = combinedExcerpt(results);
