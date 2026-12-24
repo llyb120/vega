@@ -13,7 +13,7 @@ import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 
-for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign proof", "audit refusal", "audit outage", "scope changed", "process only", "accept ordinary", "stale ordinary"] as const) {
+for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign proof", "audit refusal", "audit outage", "scope changed", "disabled during proposal", "process only", "accept ordinary", "stale ordinary"] as const) {
   test("coding audit preview: " + mode, {timeout:30000}, async () => {
     const dir = await mkdtemp(join(tmpdir(),"coding-preview-")), db = await Store.open(join(dir,"task.sqlite"));
     const engine = await Engine.create(db,new Catalog(db,new Subscriptions(db,"")),new Chrome(db,new ChromeBridge(),""));
@@ -29,6 +29,8 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
       const emp=await engine.employee.for((await engine.employee.create({name:"preview",cwd:dir},"owner")).id);
       const actor={source:"ui_control" as const,actorId:"owner"};
       if (mode === "legacy") await emp.updateProfile(p => { p.useNewScheduler = false; });
+      if (mode === "disabled during proposal")
+        await emp.control({action:"settings",deliveryReviewEnabled:false},undefined,true,undefined,actor);
       const chat=await emp.chat("owner");
       const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"Inspect route and worker implementation constraints.",workKind:"coding"});
       const reply=(obj:unknown)=>({role:"assistant" as const,text:JSON.stringify(obj)});
@@ -53,6 +55,11 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
         ]});
         if(scene==="verifier") {
           verified++;
+          if (mode === "disabled during proposal") {
+            // Re-enabling while the verifier is running cannot start the preview
+            // or final independent review for this already-bound submission.
+            await emp.control({action:"settings",deliveryReviewEnabled:true},undefined,true,undefined,actor);
+          }
           const packet=readVerifierPacket(readAdvisorPacket(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!).question);
           const hasRoute=packet.sources.find((p:any)=>p.kind==="implementation"&&p.detail.includes("chooseRoute"));
           const hasWorker=packet.sources.find((p:any)=>p.kind==="implementation"&&p.detail.includes("confirmWorker"));
@@ -165,6 +172,13 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
         assert.doesNotMatch(notice.text!,/150|individual cases/);
       }
       if(mode==="legacy") assert.ok(verified > 0);
+      if (mode === "disabled during proposal") {
+        assert.ok(verified > 0, "coding verifier must still run");
+        assert.ok(logs.some(m=>m.codingAdvice?.role==="planner"));
+        assert.ok(logs.some(m=>m.codingGate && m.name==="task_complete"));
+        assert.ok(logs.some(m=>m.calls?.some(c=>c.name==="task_complete") && m.deliveryReviewEnabled===false));
+        assert.equal(task.status === "done", false, "coding verifier gaps cannot be ignored");
+      }
       if (ordinary) {
         assert.equal(finalAudits,1);
         assert.equal(task.deliveryQuality, mode==="accept ordinary" ? "partial" : undefined);

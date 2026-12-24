@@ -86,7 +86,8 @@ export function receiptNamespaces(selected: readonly { ref: string }[]) {
 
 // Only resolve against the host's current-cycle observations. A bare #n in
 // evidence needs an unambiguous namespace. Markdown headings are not citations.
-export function citedSources<T extends Observation>(selected: T[], evidence: string, body: string) {
+export function citedSources<T extends Observation>(selected: T[], evidence: string, body: string,
+  validate?: { summary: string; invalid: Set<string> }) {
   const index = new Map<string, T>();
   for (const p of selected) if (isSource(p)) {
     index.set(p.ref, p);
@@ -97,11 +98,16 @@ export function citedSources<T extends Observation>(selected: T[], evidence: str
   const named = experts.filter(id => evidence.includes(id));
   const implicit = named.length === 1 ? named[0] : stages.size === 1 ? [...stages][0] : undefined;
   const cites = new Set<T>();
-  for (const [text, fallback, allowBare] of [[evidence, implicit, true], [body, undefined, false]] as const) {
-    let priorEnd = -1, priorSource: string | undefined;
+  const fields: [string, string | undefined, boolean][] = [[evidence, implicit, true], [body, undefined, false]];
+  if (validate) fields.push([validate.summary, undefined, false]);
+  for (const [text, fallback, allowBare] of fields) {
+    let priorEnd = -1, priorSource: string | undefined, priorCitation = false;
     for (const hit of text.matchAll(/(?<![\w#.-])(?:([\w-]+)(?:…|\.{3})?(?=#)|([a-fA-F0-9]{4,}|main)[ \t]+(?=m\d))?([#m])(\d{1,10})(?!\w)/g)) {
       const [, prefix, label, marker, digits] = hit;
-      if (marker === "#" && digits.startsWith("0")) continue;
+      if (marker === "#" && digits.startsWith("0")) {
+        if (validate && (prefix === "main" || (prefix && resolve(prefix))) && validate.invalid.size < 12) validate.invalid.add(hit[0]);
+        continue;
+      }
       const n = String(Number(digits)), start = hit.index!;
       const grouped = priorEnd >= 0 && /^[ \t]*[\/+、,，][ \t]*$/.test(text.slice(priorEnd, start));
       let source: string | undefined;
@@ -112,11 +118,29 @@ export function citedSources<T extends Observation>(selected: T[], evidence: str
       else if (marker === "m") source = fallback || unique.get(n);
       else if (!/(?:正文|报告|交付物)\s*$/.test(text.slice(Math.max(0, start - 10), start)))
         source = fallback || (allowBare ? unique.get(n) : undefined);
+      const before = validate ? text.slice(Math.max(0, start - 72), start) : "";
+      const namedReceipt = !!validate && /(?:回执(?:编号)?|证据(?:编号)?|\breceipts?(?:\s+id)?)\s*[:：]?\s*[`(（\[]?$/i.test(before);
+      if (namedReceipt && !source && marker === "#" && !prefix && !label)
+        source = unique.get(n);
+      const proof = source && index.get(source + "#" + n);
+      if (validate) {
+        // Strict mode reports broken *receipts*, not project-local links, PRs,
+        // Markdown headings, CSS colors or bare numbers in source snippets.
+        // Explicit Vega labels remain receipts even when formatted as code.
+        const external = (before.endsWith("/") && !grouped) || /^(?:PR|MR|issue|RFC)$/i.test(prefix || "") ||
+          /(?:\b(?:PR|MR|issue|RFC)|pull request)\s*$/i.test(before);
+        // Short bare m42 is also a common identifier/unit. It may retrieve a
+        // match for an enabled audit, but is not a mandatory citation unless
+        // the writer names it as one or groups it after an explicit receipt.
+        const explicit: boolean = !external && !!(prefix || label || (marker === "m" && digits.length >= 5) ||
+          (grouped && priorCitation) || namedReceipt);
+        if (explicit && !proof && validate.invalid.size < 12) validate.invalid.add(hit[0]);
+        priorCitation = explicit;
+      }
       priorEnd = start + hit[0].length;
       priorSource = source;
-      const proof = source && index.get(source + "#" + n);
-      if (proof) cites.add(proof);
-      if (cites.size >= 32) return cites;
+      if (proof && cites.size < 32) cites.add(proof);
+      if (!validate && cites.size >= 32) return cites;
     }
   }
   return cites;

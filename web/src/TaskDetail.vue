@@ -743,6 +743,7 @@ async function runScheduleAction(action) {
         <span v-if="task.creatorName" class="detail-note">创建人 · {{ task.creatorName }}</span>
         <span v-if="task.status !== 'done' || !isPartialDelivery(task)" :class="['badge', displayStatusTone]"><span :class="['dot', displayStatusTone, { pulse: displayPulse }]" aria-hidden="true"></span>{{ displayStatusLabel }}</span>
         <span v-if="isPartialDelivery(task)" class="badge warn" title="该任务以部分交付方式完成，存在未覆盖或未验证项">部分交付</span>
+        <span v-if="task.status === 'done' && task.deliveryReviewStatus === 'skipped_by_setting'" class="badge warn" title="按提交时的 Bot 设置跳过了交付复核">未复核</span>
         <span v-if="isTemplate && repeatRuleLabel" class="badge info"><Icon name="repeat" :size="12" />{{ repeatRuleLabel }}</span>
         <span v-if="task.execution" class="badge"><Icon :name="task.execution.localAgent || task.execution.localBrowser ? 'laptop' : 'server'" :size="12" />文件系统 {{ task.execution?.localAgent ? (task.execution.clientName || '已绑定设备') : (clients?.length ? '云端（可本机协同）' : '云端') }} · 浏览器 {{ task.execution?.localBrowser ? (task.execution.browserClientName || task.execution.clientName || '已绑定设备') : '云端' }}</span>
         <time class="detail-time">{{ formatBeijing(task.scheduleFiredAt || task.createdAt) }}</time>

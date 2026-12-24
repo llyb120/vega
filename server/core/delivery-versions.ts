@@ -9,7 +9,6 @@ import { id, zipAsync } from "./util";
 import { isUtf8 } from "node:buffer";
 import { sanitizeUserFacingPhaseAuditText } from "../../shared/phase-audit-display";
 import {
-  DELIVERY_VERSION_STATUS_LABELS,
   isFinalDeliveryVersionStatus,
   displayDeliveryVersionBody,
   entriesFromMessage,
@@ -27,6 +26,8 @@ export type DeliveryVersion = {
   number: number;
   at: number;
   chars: number;
+  /** Keeps a skipped submission separate from an identical previously reviewed/failed one. */
+  reviewSkipped?: true;
   status: DeliveryVersionStatus;
   deliverableId?: string;
 };
@@ -43,9 +44,57 @@ type Snapshot = {
   // delivery must retain the exact final answer and limits.
   draftKey?: string;
   missing?: string[];
+  retryProposal?: ReviewRetryProposal;
   text: string;
 };
 const KIND = "delivery-version";
+
+export type ReviewRetryProposal = {
+  fence: string;
+  evidence: string;
+  summary?: string;
+  refs: number[];
+  bodyDigest: string;
+  caveats?: string[];
+  outlineReview?: Record<string, unknown>[];
+  // Previously checked attachment provenance, used as evidence identity only.
+  // Never open these paths during a retry.
+  fileReviewPaths?: (string | null)[];
+};
+export const REVIEW_RETRY_KIND = "delivery-review-retry";
+export type ReviewRetryPointer = {
+  employee: string; owner: string; actor: string; task: string; session: string;
+  version: string; revision: number; cycle: number; fence: string; refs: number[];
+  claim?: string;
+  echo: { after: number; answer: string };
+};
+
+async function retryVersion(store: Store, employee: string, task: Task, versionId: string) {
+  if (task.deliveryVersions?.find(v => v.id === versionId)?.status !== "unavailable" ||
+      task.novaVerify || await store.object(RETIRED_TASK_HISTORY, task.id)) return;
+  const row = await store.object<Snapshot>(KIND, versionId);
+  if (!row || !row.retryProposal || !matches(row, employee, task) || row.session !== task.workSession) return;
+  const cut = await retiredContext(store, row.session);
+  if (cut?.whole || cut?.generation !== row.generation) return;
+  return row;
+}
+export async function readReviewRetryProposal(store: Store, employee: string, task: Task, versionId: string) {
+  return (await retryVersion(store, employee, task, versionId))?.retryProposal;
+}
+export async function restoreReviewRetry(store: Store, employee: string, task: Task, versionId: string) {
+  const row = await retryVersion(store, employee, task, versionId);
+  if (!row?.retryProposal) return;
+  const files: {name: string; data:Buffer; reviewPath?:string}[] = [];
+  for (const [i, file] of (row.files || []).entries()) {
+    const source = await store.blobData(file.blob);
+    if (!source || source.data.byteLength !== file.size) return;
+    const data = Buffer.from(source.data);
+    if (partialFileDigest(data) !== file.digest) return;
+    const reviewPath = row.retryProposal.fileReviewPaths?.[i];
+    files.push({ name:file.name, data, ...(reviewPath && {reviewPath}) });
+  }
+  return { proposal: row.retryProposal, files };
+}
 
 // Keep unapproved attachments out of both public file URLs and chat blob grants.
 // Stage bytes outside the task transaction. Reuse only the preceding snapshot's
@@ -107,7 +156,7 @@ function matches(row: Snapshot, employee: string, task: Task) {
 
 // Called under the task writer lock, after validation against the current scope.
 // Only the immediately preceding version is eligible for reuse (A → B → A).
-export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles, draftBody?: string, missing?: string[]) {
+export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles, draftBody?: string, missing?: string[], skippedBySetting = false, retryProposal?: ReviewRetryProposal) {
   const session = task.workSession;
   if (!session || !text || task.silent || task.novaVerify || task.schedule?.repeat || task.supplementPending) return;
   const cut = await retiredContext(store, session);
@@ -116,28 +165,30 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
   const draftKey = (status === "gaps" || status === "reviewing" || status === "unavailable") && draftBody?.trim()
     ? partialDigest([task.revision || 0, task.cycleBoundarySeq || 0, draftBody.trim().replace(/\r\n/g, "\n")]) : undefined;
   const sameReport = draftKey && (last?.status === "gaps" || last?.status === "reviewing" || last?.status === "unavailable");
-  if (last && (status !== "reviewing" || !isFinalDeliveryVersionStatus(last.status)) &&
+  const samePolicy = skippedBySetting ? last?.reviewSkipped && !isFinalDeliveryVersionStatus(last.status) : !last?.reviewSkipped;
+  if (samePolicy && last && (status !== "reviewing" || !isFinalDeliveryVersionStatus(last.status)) &&
       (last.chars === text.length || sameReport)) {
     const prior = await store.object<Snapshot>(KIND, last.id);
     if (prior && matches(prior, employee, task) && prior.session === session && prior.generation === cut?.generation &&
-        (prior.text === text || (sameReport && draftKey === prior.draftKey)) &&
+        (prior.text === text || (!retryProposal && sameReport && draftKey === prior.draftKey)) &&
+        (!retryProposal || !prior.retryProposal || partialDigest(retryProposal) === partialDigest(prior.retryProposal)) &&
         (prior.files?.length || 0) === (attachments?.files.length || 0) &&
         !prior.files?.some((file, i) => file.name !== attachments?.files[i].name || file.digest !== attachments?.files[i].digest)) {
       // Leave the published text immutable: retries may paraphrase the summary
       // or add evidence notes without changing the report the user received.
-      if (missing?.length || prior.missing) {
+      if (missing?.length || prior.missing || retryProposal) {
         const { missing: _previous, ...snapshot } = prior;
-        await store.save(KIND, last.id, { ...snapshot, ...(missing?.length && { missing }) });
+        await store.save(KIND, last.id, { ...snapshot, ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }) });
       }
       last.status = status;
       return { version: last, created: false };
     }
   }
   if (last?.status === "reviewing") last.status = "unavailable";
-  const version: DeliveryVersion = { id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status };
+  const version: DeliveryVersion = { id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status, ...(skippedBySetting && { reviewSkipped: true }) };
   await store.save(KIND, version.id, {
     employee, task: task.id, owner: deliveryOwnerBinding(task.owner?.token), group: task.group?.groupId,
-    session, generation: cut?.generation, ...(draftKey && { draftKey }), ...(missing?.length && { missing }), text, ...(attachments?.files.length && { files: attachments.files }),
+    session, generation: cut?.generation, ...(draftKey && { draftKey }), ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }), text, ...(attachments?.files.length && { files: attachments.files }),
   } satisfies Snapshot);
   if (attachments?.files.length) store.afterCommit(() => attachments.committed());
   (task.deliveryVersions ??= []).push(version);
@@ -201,10 +252,8 @@ export function versionNotice(text: string, version?: DeliveryVersionRef | Deliv
   const { id, number, status, deliverableId } = version;
   const ref: DeliveryVersionRef = { id, number, status, ...(deliverableId ? { deliverableId } : {}) };
   // Keep an ordinary, first-pass delivery answer-first. Its version button still links to V1.
-  if (status === "final" && number === 1) return { text, deliveryVersion: ref };
-  const heading = opts?.settled
-    ? formatDeliveryVersionHeading(number, status, true)
-    : "第 " + number + " 版 · " + (status === "final" ? DELIVERY_VERSION_STATUS_LABELS.final : (number === 1 ? "初稿" : "修订稿") + " · " + DELIVERY_VERSION_STATUS_LABELS[status]);
+  if ((status === "final" || status === "skipped_by_setting") && number === 1) return { text, deliveryVersion: ref };
+  const heading = formatDeliveryVersionHeading(number, status, opts?.settled);
   return { text: "**" + heading + "**\n\n" + text, deliveryVersion: ref };
 }
 

@@ -1,6 +1,7 @@
 <script setup vapor>
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from "vue";
 import { diffDeliveryText } from "./delivery-diff.js";
+import { deliveryVersionKindLabel } from "../../shared/delivery-version-history";
 import { shortTime } from "./task-status.js";
 import { formatBytes } from "./workspace-files.js";
 import Icon from "./Icon.vue";
@@ -42,7 +43,7 @@ const props = defineProps({
 });
 const statusLabels = {
   reviewing: "复核中", draft: "待交付", preview: "已核实的编码阶段摘录", gaps: "复核未通过 · 待补证", unavailable: "复核未完成", partial: "阶段稿待确认",
-  accepted: "已部分交付", unverified: "已部分交付 · 未复核",
+  skipped_by_setting: "已交付·未复核", accepted: "已部分交付", unverified: "已部分交付 · 未复核",
 };
 const rows = computed(() => (props.versions || []).map((version, i, versions) => ({
   version,
@@ -137,7 +138,7 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
         <div class="entry-header">
           <div class="version-identity">
             <span class="version-number">V{{ row.version.number }}</span>
-            <strong>{{ row.version.status === 'final' ? '最终稿' : row.version.number === 1 ? '初稿' : '修订稿' }}</strong>
+            <strong>{{ deliveryVersionKindLabel(row.version.number, row.version.status) }}</strong>
             <span v-if="row.version.status !== 'final'" :class="['version-status', row.version.status]">{{ statusLabels[row.version.status] || '复核状态未知' }}</span>
           </div>
           <div class="version-meta"><time v-if="row.version.at">{{ shortTime(row.version.at) }}</time><span>{{ row.version.chars.toLocaleString() }} 字符</span></div>
@@ -222,7 +223,7 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
 .review-gaps { color: var(--text); overflow-wrap: anywhere; margin: 8px 0 12px; }
 .review-gaps summary { color: var(--warn); font-weight: 600; cursor: pointer; }
 .review-gaps li { margin: 5px 0; line-height: 1.6; }
-.version-status.unavailable, .version-status.unverified, .version-status.partial, .version-status.accepted { background: var(--warn-soft); color: var(--warn); }
+.version-status.skipped_by_setting, .version-status.unavailable, .version-status.unverified, .version-status.partial, .version-status.accepted { background: var(--warn-soft); color: var(--warn); }
 .version-meta { gap: 3px 8px; color: var(--text-2); font-size: 11px; font-variant-numeric: tabular-nums; }
 .version-meta time + span::before { content: '·'; margin-right: 8px; }
 .version-actions { margin-top: 6px; gap: 4px; }

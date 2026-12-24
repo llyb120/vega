@@ -116,8 +116,12 @@ const receipt = computed(() => {
 });
 // A finished task may only cover part of the request. Keep live status changes
 // (including deletion) but don't label an accepted partial result as complete.
-const deliveryLabel = (id, status) => status === "done" && props.message.tasks?.[0]?.id === id &&
-  (props.message.deliveryQuality === "partial" || receipt.value?.partial) ? "部分交付" : taskLabel(status);
+const deliveryLabel = (id, status) => {
+  if (status !== "done" || props.message.tasks?.[0]?.id !== id) return taskLabel(status);
+  const partial = props.message.deliveryQuality === "partial" || receipt.value?.partial;
+  if (props.message.deliveryReviewStatus === "skipped_by_setting") return (partial ? "部分交付" : "已交付") + "·未复核";
+  return partial ? "部分交付" : taskLabel(status);
+};
 const groupChoice = computed(() => {
   const m = props.message, choice = m.groupChoice;
   if (props.pendingGroupChoice && props.groupId && props.quotable && source.value && props.viewerId &&
@@ -133,7 +137,8 @@ const bodyText = computed(() => {
   // for exports, other clients and bubbles shown without their task card.
   if (m.taskNoticeId && m.deliveryQuality && !m.displayText && footerTasks.value.length === 1 &&
       statusOf(footerTasks.value[0]) === "done") {
-    const marker = m.deliveryQuality === "partial" ? "\n\n**部分交付**" : "\n\n**已交付**";
+    const heading = (m.deliveryQuality === "partial" ? "部分交付" : "已交付") + (m.deliveryReviewStatus === "skipped_by_setting" ? "·未复核" : "");
+    const marker = "\n\n**" + heading + "**";
     if (text === marker.trim()) text = "";
     else if (text?.endsWith(marker)) text = text.slice(0, -marker.length);
   }

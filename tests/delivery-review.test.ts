@@ -51,6 +51,37 @@ test("work proof distinguishes a completed observation from bookkeeping, failed 
   assert(isNewWork({ ...event, phaseObservation: 7 }));
 });
 
+test("unreviewed deliveries check explicit receipts in evidence, summary and report against the actual current store", async t => {
+  const { store, root, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const good = (await store.append(root.id, {role:"tool", name:"read", text:"Synthetic result."})).seq!;
+  const failed = (await store.append(root.id, {role:"tool", name:"read", text:"Synthetic error", error:true})).seq!;
+  const rows = await store.messages(root.id);
+  const audit = reviewer(() => { throw Error("no model when disabled"); });
+  const run = (field:"evidence"|"summary"|"body", value:string) => audit.preflight(task, rows, {...delivery,[field]:value});
+  for (const field of ["evidence","summary","body"] as const) {
+    for (const ref of ["main#"+good,"main m"+good,"m"+String(good).padStart(5,"0"),"`main#"+good+"`","回执 #"+good,"receipt id: #"+good,"回执 m"+good]) {
+      const valid=await run(field,"证据："+ref);
+      assert("skippedBySetting" in valid, field+": "+ref);
+    }
+    for (const ref of ["main#999","main m999","m00999","other-frame#999","回执 #999","回执 m999","receipt: `m999`","main#"+failed,"`main m999`","main m"+good+"/m999"]) {
+      const rejected=await run(field,"证据："+ref);
+      assert("missing" in rejected && rejected.missing.some(s=>s.includes("回执")), field+": "+ref);
+    }
+    const ordinary=await run(field,"PR #123，PR#456，org/repo#789；CSS: #333; Markdown heading: #123；function m42() {}; Updated function `m42`. 21 m2 sampling area");
+    assert("skippedBySetting" in ordinary, field+": project and code notation are not receipts");
+  }
+});
+
+test("strict receipt diagnostics share aliases, reject ambiguity and inspect past the sampling cap", async () => {
+  const {citedSources}=await import("../server/core/delivery-evidence");
+  const selected = Array.from({length:40},(_,i)=>({ref:"main#"+(i+1),ok:true,tool:"read"}));
+  selected.push({ref:"abca1111#1",ok:true,tool:"read"},{ref:"abca2222#1",ok:true,tool:"read"});
+  const invalid=new Set<string>(), evidence=selected.slice(0,40).map(p=>p.ref).join(" ");
+  const ids=citedSources(selected,evidence+" main#999","abca…#1 abca1...#1",{summary:"abca2222 m1",invalid});
+  assert.equal(ids.size,32); assert.deepEqual([...invalid],["main#999","abca…#1"]);
+});
+
 test("review never credits a failed, private, nonexistent or prior cycle observation", async () => {
   const { store, task, signal, redact, reviewer } = await fixture();
   try {

@@ -4267,7 +4267,8 @@ export class Engine {
         dmAcknowledgement = "";
         // Strip provider metadata before both persistence and the live event.
         if (reply.sticker) { const { sticker, ...clean } = reply; reply = clean; }
-        const { finishReason: _rawFinishReason, diagnostics: _rawDiagnostics, ...replyWithoutDiag } = reply;
+        const { finishReason: _rawFinishReason, diagnostics: _rawDiagnostics,
+          deliveryReviewEnabled: _ignoredReviewPolicy, ...replyWithoutDiag } = reply;
         const dmReplyToSeq = isEmployeeDm && dmTurnUserSeq > 0 ? dmTurnUserSeq : undefined;
         const dmTopicTaskId = isEmployeeDm
           ? (dmCreatedIds.size ? (dmCreatedIds.size === 1 ? [...dmCreatedIds][0] : undefined) : dmTurnTopicTaskId ?? (dmTurnTaskIds.size === 1 ? [...dmTurnTaskIds][0] : undefined) ?? (matched.length === 1 ? matched[0].id : undefined))
@@ -4286,8 +4287,15 @@ export class Engine {
           const sticker = reaction && dmActor && employeeProfile && !state.steer.length
             ? await reserveChatSticker(this.store, employeeProfile.id, dmActor, employeeProfile.avatar, reaction, Date.now(), { session: key, seq: dmTurnUserSeq })
             : undefined;
+          // Freeze the authoritative Bot policy with the host's proposed tool batch.
+          // All later gates and the actual delivery use this same snapshot, even if
+          // settings change during the verifier or during attachment collection.
+          const deliveryReviewEnabled = worker && tools!.deliveryReview && session!.taskId &&
+            reply.calls?.some(c => c.name === "task_complete" && offered.has(c.name))
+              ? (await worker.profile()).deliveryReviewEnabled !== false : undefined;
           return this.store.append(key, {
             ...redactMessage(replyWithoutDiag, redact),
+            ...(deliveryReviewEnabled !== undefined && { deliveryReviewEnabled }),
             ...(sticker ? { sticker } : {}),
             ...(safeFinishReason ? { finishReason: safeFinishReason } : {}),
             ...(replyDiagnostics ? { diagnostics: replyDiagnostics } : {}),
@@ -4381,6 +4389,11 @@ export class Engine {
           return;
         }
         const settled = new Set<number>(), calls = reply.calls;
+        // Never carry a policy from an earlier proposal. The current record is
+        // host-owned; absent metadata in older records means enabled.
+        tools.deliveryReviewEnabled = calls.some(c => c.name === "task_complete")
+          ? savedReply.deliveryReviewEnabled !== false : undefined;
+        tools.deliveryReviewAttemptId = tools.deliveryReviewEnabled !== undefined ? String(savedReply.seq) : undefined;
         // Refresh the plan/understanding on the next turn without loading the task for unrelated tool calls.
         if (session.alignmentV1 && calls.some(c => c.name === "task_progress" || c.name === "task_ask_user"))
           cachedAssigned = undefined;
@@ -4393,7 +4406,7 @@ export class Engine {
           try {
             if (eligible.length) gate = await codingGate.before(assigned, eligible, control.signal,
               !!(coordinator?.busy || coordinator?.unanswered.length || hasPendingBash(key)), async (task, call) => {
-                if (worker && tools?.deliveryReview && calls.length === 1 && call.name === "task_complete")
+                if (worker && tools?.deliveryReview && tools.deliveryReviewEnabled !== false && calls.length === 1 && call.name === "task_complete")
                   finishReport = await worker.beginCodingReport(task, call.arguments, tools.deliveryReview);
               });
           } finally {
@@ -4405,7 +4418,7 @@ export class Engine {
               const row = i ? { ...gate, codingAdvice: undefined, value: { executed: false, code: gate.value.code, reason: "整批未执行，见第一条回执。" } } : gate;
               await this.outcome(key, call, row, emit, redact, true, undefined, session);
             }
-            if (!finishReport && tools.deliveryReview && worker && calls.some(c=>c.name==="task_complete") &&
+            if (!finishReport && tools.deliveryReview && tools.deliveryReviewEnabled !== false && worker && calls.some(c=>c.name==="task_complete") &&
                 ["coding_verifier_gaps","coding_adviser_unavailable","coding_adviser_configuration"].includes(gate.value.code)) {
               await worker.offerCodingPreview(assigned, calls.length===1 ? gate.codingPreview : undefined, tools.deliveryReview,
                 () => !control.signal.aborted && !state.steer.length && !coordinator?.busy &&

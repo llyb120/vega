@@ -25,7 +25,7 @@ export type ReviewedPartial = {
 
 export type UnverifiedDraftOffer = {
   version: string; fence: string; ownerId: string; employeeId: string; taskId: string;
-  reason: string; refs: number[]; missing?: string[];
+  reason: string; refs: number[]; missing?: string[]; skippedBySetting?: true;
   summary: string; completion: string; deliverable: string; caveats: string[];
   files: FileRef[]; fileDigests: string[];
   cleanupDirs: string[];
@@ -61,7 +61,7 @@ const receipt = (m: Readonly<Message>) => !!m.commandReceipt || (m.role === "too
  * than a sequence cursor: replacement, removal and another expert's work matter.
  */
 export async function partialFence(store: Store, employee: string, ownerId: string | undefined, task: Task,
-  principles: string, reportRefs: number[]): Promise<string | undefined> {
+  principles: string, reportRefs: number[], retryEcho?: { after: number; answer: string }): Promise<string | undefined> {
   if (!ownerId || !task.workSession || task.supplementPending || task.pendingActionApproval || task.novaVerify ||
       task.side === "computer" || await store.object(RETIRED_TASK_HISTORY, task.id)) return;
   const main = await store.session(task.workSession).catch(() => undefined);
@@ -74,7 +74,12 @@ export async function partialFence(store: Store, employee: string, ownerId: stri
     const cut = await retiredContext(store, session.id);
     if (cut?.whole) return;
     const { rows } = await modelHistoryRows(store, session.id);
-    const relevant = rows.filter(m => (m.seq || 0) > after && (
+    // A host-generated continuation input repeats the exact retry answer. It
+    // is not new evidence. Still fence every prior input, report ref and any
+    // substantive receipt (including new tools or another expert's work).
+    const relevant = rows.filter(m => !(primary && retryEcho && (m.seq || 0) > retryEcho.after &&
+      m.role === "user" && m.taskInput?.answer === retryEcho.answer && !m.phaseWork && !m.backgroundReceipt) &&
+      (m.seq || 0) > after && (
       receipt(m) || (primary && m.seq !== undefined && report.has(m.seq)) ||
       m.role === "user" && !!(m.taskInput || m.phaseWork || m.backgroundReceipt) ||
       m.role === "assistant" && m.calls?.some(c => receipt({ role: "tool", name: c.name }))));

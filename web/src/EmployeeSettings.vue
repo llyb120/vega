@@ -22,6 +22,9 @@ const emit = defineEmits(["save", "toggle-sleep", "save-sleep-schedule", "copy",
 const experimentalAlignment = ref(false);
 const alignmentEnabled = (emp) => emp?.experimentalAlignment === true;
 let lastSyncedAlignment = false;
+const deliveryReviewEnabled = ref(true);
+const reviewEnabled = (emp) => emp?.deliveryReviewEnabled !== false;
+let lastSyncedReview = true;
 const draftName = ref("");
 const draftInstruction = ref("");
 const leaveConfirm = ref(false);
@@ -53,6 +56,8 @@ function isScheduleDraftModifiedFromSync() {
 function syncFromProp() {
   lastSyncedAlignment = alignmentEnabled(props.employee);
   experimentalAlignment.value = lastSyncedAlignment;
+  lastSyncedReview = reviewEnabled(props.employee);
+  deliveryReviewEnabled.value = lastSyncedReview;
   draftName.value = props.employee?.name ?? "";
   draftInstruction.value = props.employee?.instruction ?? "";
   leaveConfirm.value = false;
@@ -68,6 +73,7 @@ function syncSleepScheduleFromProp() {
 
 const dirty = computed(() =>
   experimentalAlignment.value !== alignmentEnabled(props.employee) ||
+  deliveryReviewEnabled.value !== reviewEnabled(props.employee) ||
   draftName.value !== (props.employee?.name ?? "") ||
   draftInstruction.value !== (props.employee?.instruction ?? ""),
 );
@@ -169,7 +175,7 @@ watch(() => props.employee?.id, () => {
 }, { immediate: true });
 
 watch(
-  () => [props.employee, props.employee?.name, props.employee?.instruction, props.employee?.experimentalAlignment],
+  () => [props.employee, props.employee?.name, props.employee?.instruction, props.employee?.experimentalAlignment, props.employee?.deliveryReviewEnabled],
   ([emp]) => {
     if ((savedRef && emp !== savedRef) || !dirty.value) {
       savedRef = null;
@@ -180,6 +186,8 @@ watch(
       experimentalAlignment.value = alignmentEnabled(emp);
     }
     lastSyncedAlignment = alignmentEnabled(emp);
+    if (deliveryReviewEnabled.value === lastSyncedReview) deliveryReviewEnabled.value = reviewEnabled(emp);
+    lastSyncedReview = reviewEnabled(emp);
   },
 );
 
@@ -213,6 +221,8 @@ function onSave() {
   const payload = { name: draftName.value, instruction: draftInstruction.value };
   if (experimentalAlignment.value !== alignmentEnabled(props.employee))
     payload.experimentalAlignment = experimentalAlignment.value;
+  if (deliveryReviewEnabled.value !== reviewEnabled(props.employee))
+    payload.deliveryReviewEnabled = deliveryReviewEnabled.value;
   const emp = props.employee;
   const prevName = emp?.name;
   const prevInstruction = emp?.instruction;
@@ -294,6 +304,11 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
             <label><input type="checkbox" v-model="experimentalAlignment" :disabled="saving" /> 渐进式需求对齐 <span>实验功能</span></label>
             <p class="hint">复杂任务会先说明目标和验收方式，遇到关键分歧再提问。可在任务详情查看各版理解，随时纠正方向。</p>
             <p class="hint">开启后适用于新建的普通任务。关闭后，从下一轮起停用，已发送的消息会保留。</p>
+          </div>
+          <div class="alignment-choice delivery-review-choice">
+            <label><input type="checkbox" v-model="deliveryReviewEnabled" :disabled="saving" /> 交付复核</label>
+            <p class="hint">默认开启。关闭后不调用独立交付复核模型，编码规划器、验证器和必要的安全、证据及确认检查仍保留。未经复核的交付会明确标记。</p>
+            <p class="hint">保存后从下一次提交或重试起生效，不中断正在进行的复核。</p>
           </div>
           <div v-if="leaveConfirm" class="unsaved-bar" role="alert">
             <span>你有未保存的修改，确定放弃并返回对话？</span>
