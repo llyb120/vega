@@ -995,7 +995,7 @@ export async function reserveChatSticker(
   if (!soul || !bond || !PERSONALITIES[soul.personality]) return;
   const previous = bond.lastSticker?.source;
   if (source && previous?.session === source.session && previous.seq >= source.seq) return;
-  if (!stickerAllowed(kind, soul, bond, now)) return;
+  if (!stickerAllowed(kind, bond, now)) return;
   const pixel = resolvePixelAvatar(avatar, employeeId);
   const role = PIXEL_AVATAR_ROLES.find(r => r.id === pixel.role);
   if (!role) return;
@@ -1484,7 +1484,7 @@ function activeTraitCues(
         if (band === "warm" || band === "close") cues.push("轻松语境下偶尔会冒出一个生活化的小比喻。");
         break;
       case "emoji_none":
-        cues.push("纯文字表达，不使用 emoji 或颜文字。");
+        cues.push("正文不写 emoji 或颜文字，语气克制。");
         break;
       case "emoji_light":
         if (channel !== "private" && (band === "warm" || band === "close")) cues.push("熟络语境下偶可在句尾极克制地点缀一处贴切表情。");
@@ -1601,7 +1601,7 @@ export async function buildHiddenToneHint(
       cheer: "顺着对方的开心说一句，有共同经历时可以点到刚才最不容易的那一下。",
       laugh: band === "warm" || band === "close" ? "顺势接个短梗，拿自己打趣也可以，别取笑对方。" : "轻松应和就好，别刻意套近乎。",
       cozy: "轻声收尾，让对方安心去休息，不要追问或重开话题。",
-    }[cue], "用自然的短句，不加表情符号或舞台动作。");
+    }[cue], "正文用自然的短句，不写动作旁白。");
   }
   if (input.channel === "group") {
     parts.push("以上亲疏分寸只针对本轮正在对话的这位成员，不要把对某人的熟稔套用到群里其他人身上。");

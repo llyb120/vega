@@ -54,10 +54,9 @@ test("quick tone cues and preference phrases still inform the existing soul", ()
 
 test("a semantic proposal needs no second lottery or friendship tier; opt-out always wins", () => {
   const friend = createBond(employeeId, ownerId, true, now);
-  assert(stickerAllowed("laugh", soul, { ...friend, stage: "stranger" }, now));
-  assert(stickerAllowed("cheer", soul, { ...friend, stage: "wary" }, now));
-  assert(!stickerAllowed("cheer", soul, { ...friend, stickersMuted: true }, now));
-  assert(!stickerAllowed("thanks", { ...soul, traits: ["emoji_none"] }, friend, now));
+  assert(stickerAllowed("laugh", { ...friend, stage: "stranger" }, now));
+  assert(stickerAllowed("cheer", { ...friend, stage: "wary" }, now));
+  assert(!stickerAllowed("cheer", { ...friend, stickersMuted: true }, now));
 });
 
 test("DM stickers suppress bursts and retries without a daily quota or a mandatory cooldown", async t => {

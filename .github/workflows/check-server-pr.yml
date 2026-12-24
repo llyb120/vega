@@ -85,6 +85,13 @@ jobs:
           tests/task-plan-guard.test.ts
           tests/delivery-checkpoint.test.ts
           tests/retired-task-history.test.ts
+      - name: Private chat sticker selection, streaming and persistence
+        run: >-
+          node --import tsx --test --test-concurrency=1 --test-timeout=30000
+          tests/chat-stickers.test.ts
+          tests/sticker-proposal.test.ts
+          tests/soul.test.ts
+          tests/responses-dynamic.test.ts
       - name: Expert diagnostic export and legacy streaming compatibility
         run: >-
           node --import tsx --test --test-concurrency=1 --test-timeout=30000

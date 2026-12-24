@@ -447,7 +447,7 @@ test("a DM reaction survives history exactly once without entering later model c
     const employee = await engine.employee.for(bot.id);
     const chat = await employee.chat(owner);
     const soul = await ensureSoul(store, bot.id);
-    await store.save(SOUL_KIND, bot.id, { ...soul, traits: [], personality: "sunshine",
+    await store.save(SOUL_KIND, bot.id, { ...soul, traits: ["emoji_none"], personality: "sunshine",
       baseline: PERSONALITIES.sunshine.baseline, mood: { valence: 8, arousal: 7, updatedAt: Date.now() } });
     let answer = "能帮上忙就好。";
     let calls = 0;
@@ -484,6 +484,77 @@ test("a DM reaction survives history exactly once without entering later model c
     await engine.close();
     await store.close();
   }
+});
+
+test("real DM submissions can celebrate a full delivery, but not progress, another DM or a stale result", async t => {
+  const { store, engine } = await createFixture();
+  t.after(async () => { await engine.close(); await store.close(); });
+  const owner = "owner";
+  const bot = await engine.employee.create({ name: "小夜", avatar: "pixel:coder:blue" }, owner);
+  const employee = await engine.employee.for(bot.id), chat = await employee.chat(owner);
+  const soul = await ensureSoul(store, bot.id);
+  await store.save(SOUL_KIND, bot.id, { ...soul, traits: ["emoji_none"] });
+  const taskId = "fixture-task";
+  await employee.update(s => s.tasks.push({ id: taskId, text: "排版", status: "done", deliveryQuality: "full",
+    createdAt: 1, profile: "lightweight", cwd: s.cwd, owner: { name: owner, token: "" },
+    creatorId: owner, chatSource: { session: chat.id, seq: 1 } }));
+  const change = (patch: object) => employee.update(s => { Object.assign(s.tasks[0], patch); });
+  const card = await store.append(chat.id, { role: "assistant", text: "排版已交付", delivery: true,
+    deliveryQuality: "full", tasks: [{ id: taskId, title: "排版", status: "done" }] });
+  const goodQuote = await store.quote(chat.id, card.seq!);
+  const notice = await store.append(chat.id, { role: "assistant", text: "正在整理", progress: true,
+    tasks: [{ id: taskId, title: "排版", status: "running" }] });
+  const progressQuote = await store.quote(chat.id, notice.seq!);
+  let calls = 0, offered = false, stopDuringRequest = false;
+  const answer = "这次配合得真好。";
+  engine.providers.chat = async (...args) => {
+    calls++;
+    const key = args[13]?.match(/\[\[rx:([a-f0-9]{10}):cheer\]\]/)?.[1];
+    offered = !!key;
+    if (stopDuringRequest) await change({ status: "stopped" });
+    // A model/proxy may emit a stale proposal even when no control was offered.
+    return { role: "assistant", text: answer + "\n[[rx:" + (key || "deadbeef00") + ":cheer]]" };
+  };
+  const send = async (text: string, context: object, offer: boolean, attaches: boolean) => {
+    const before = calls;
+    const ended = new Promise<any>((resolve, reject) => {
+      const timer = setTimeout(() => { engine.events.off("event", onEvent); reject(Error("no final DM reply")); }, 3000);
+      function onEvent(event: any) {
+        if (event.session === chat.id && event.type === "message_end" && event.data?.role === "assistant") {
+          engine.events.off("event", onEvent); clearTimeout(timer); resolve(event.data);
+        }
+      }
+      engine.events.on("event", onEvent);
+    });
+    await engine.submitChat(chat.id, { role: "user", text, ...context, actorId: owner });
+    const live = await ended;
+    while (engine.active.has(chat.id)) await new Promise(r => setTimeout(r, 2));
+    const stored = await store.message(chat.id, live.seq);
+    assert.equal(calls - before, 1, text + ": no selection model");
+    assert.equal(offered, offer, text);
+    assert.equal(live.text, answer);
+    assert.deepEqual(stored?.sticker, live.sticker);
+    assert.deepEqual(live.sticker, attaches ? { role: "coder", kind: "cheer" } : undefined, text);
+  };
+  await send("终于拿下了！", { quote: goodQuote }, true, true);
+  await send("这是进度回复", { quote: progressQuote, topicTaskId: taskId }, false, false);
+  await change({ deliveryReviewStatus: "skipped_by_setting" });
+  // An owner disabling optional review doesn't make a completed delivery a failure.
+  await send("这次值得举杯。", { topicTaskId: taskId }, true, false); // same image, recent burst
+  await change({ deliveryQuality: "partial" });
+  await send("太好了。", { topicTaskId: taskId }, false, false);
+  await change({ status: "running", deliveryQuality: "full" });
+  await send("等下班庆祝！", { topicTaskId: taskId }, false, false);
+  await change({ status: "done", creatorId: "someone-else" });
+  await send("今晚庆祝。", { topicTaskId: taskId }, false, false);
+  await change({ creatorId: owner });
+  await send("这确实值得纪念。", { topicTaskId: taskId }, true, true);
+  // Outside the burst window, so only the changed task state can block this proposal.
+  const peer = await ensureBond(store, bot.id, owner, true);
+  await store.save(BOND_KIND, bondStorageId(bot.id, peer.peerKey), { ...peer, lastSticker: undefined });
+  stopDuringRequest = true;
+  await send("还有一个好消息。", { topicTaskId: taskId }, true, false);
+  assert.equal((await store.message(chat.id, card.seq!))?.sticker, undefined, "no sticker on automatic delivery itself");
 });
 
 test("retry discards any previous candidate, late deltas and tooling cannot create a sticker", async t => {
