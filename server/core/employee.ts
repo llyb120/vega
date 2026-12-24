@@ -20,6 +20,7 @@ import { refreshStandingRules, nextReplyRepair, replyBody, replyLengthIssue, rep
 import { codingAdviserScope, continuationNote, resumeInterruptedVerification, type CodingPreviewCandidate } from "./coding-adviser-gate";
 import { TASK_BRIEF_KIND, coverageCycle, legacyWorkHandoff, loadTaskBrief, templateBriefKey } from "./phase-context";
 import { outsideTransaction } from "./db";
+import { trackGapStatus } from "./review-gaps";
 import { backgroundResultText, type TaskSuspension } from "./background-result";
 import { join, resolve, posix, win32 } from "node:path";
 import { realpath } from "node:fs/promises";
@@ -381,7 +382,7 @@ export type Task = Obj & TaskChainFields & {
   replyRepair?: { scope: string; attempts: number; best: number; stalled: number };
   reviewFailures?: {
     scope: string; count: number; repeats?: number;
-    issueScope?: string; issues?: { key: string; unchanged: number }[];
+    issueScope?: string; issues?: { key: string; unchanged: number }[]; trackedGaps?: {id:string;status:string}[];
   };
   waitStreak?: number;
   /** Monotonic task_wait deferral count for this run (never reset by task_progress). */
@@ -5502,12 +5503,14 @@ export class Employee {
                         "basis" in verdict && verdict.basis === "receipts" ? null : deliverableRaw,
                         versionFiles.files.map(f => [f.name, f.digest])]);
                       const priorIssues = t.reviewFailures?.issueScope === issueScope ? t.reviewFailures.issues : undefined;
-                      const issues = verdict.missing.map(gap => {
-                        const key = partialDigest(gap.replace(/(?:[\w-]+)?#\d+|\bm\d+\b|\s+/g, "").replace(/[。.!！]+$/, ""));
+                      const issues = verdict.missing.map((gap,index) => {
+                        const key = ("gapList" in verdict && verdict.gapList?.items[index]?.id) || partialDigest(gap.replace(/(?:[\w-]+)?#\d+|\bm\d+\b|\s+/g, "").replace(/[。.!！]+$/, ""));
                         const old = priorIssues?.find(item => item.key === key);
                         return { key, unchanged: (old?.unchanged || 0) + (old && !previous && !reused ? 1 : 0) };
                       });
-                      t.reviewFailures = { scope: failureScope, count, repeats, issueScope, issues };
+                      const trackedGaps = "gapList" in verdict && verdict.gapList ?
+                        trackGapStatus(t.reviewFailures?.issueScope===issueScope ? t.reviewFailures.trackedGaps||[] : [],verdict.gapList) : undefined;
+                      t.reviewFailures = { scope: failureScope, count, repeats, issueScope, issues, ...(trackedGaps && {trackedGaps}) };
                       const holding = count >= 3 || repeats >= 2 || issues.some(item => item.unchanged >= 2);
                       // Persist the offered version and its source-chat notification atomically.
                       // No raw draft or undocumented worker assertion can become a receipt.
@@ -5634,13 +5637,14 @@ export class Employee {
                   return { stop: paused, value: { ok: false, code: unavailable ? "delivery_review_unavailable" : lengthIssue ? "delivery_reply_too_long" : "delivery_evidence_missing",
                     ...(lengthIssue && { replyLength: lengthIssue }),
                     ...("cached" in verdict && verdict.cached && { reusedReview: true }),
+                    ...("gapList" in verdict && verdict.gapList && { gapList: verdict.gapList }),
                     missing: verdict.missing, next: paused ? "复核已暂停，保留现有成果。不要回放工具、要求用户确认重试或调用 task_wait。" :
                       unavailable ? "任务已变化，请核对最新要求。" :
                       ("retractable" in verdict && verdict.retractable?.length
                         ? "第 " + verdict.retractable.join("、") + " 项涉及额外断言，若非用户要求，优先撤回或标为未确认。" : "") +
                       ("basis" in verdict && (verdict.basis === "answer" || verdict.retractable?.length === verdict.missing.length)
                         ? "只修正正文和摘要中不准确的说法，引用新正文。不要重跑已经完成的操作。"
-                        : "先查已有原始结果并引用编号。按缺口逐项比对对象、版本和实际结果，确实缺失时只补授权范围内的最小核查，不重复写入或重新派单。") +
+                        : ("gapList" in verdict && verdict.gapList ? "gapList 为本帧缺口清单。按 batches 批读现有原始回执，不是通过证明。not_located 不等于事实不存在；确实还缺才按同一来源合批补查，有 workId 时续用原专家，不新开任务。只改受影响的正文，不重写已核实段落。" : "") + "先查已有原始结果并引用编号。按缺口逐项比对对象、版本和实际结果，确实缺失时只补授权范围内的最小核查，不重复写入或重新派单。") +
                       "撤回断言须同步修正正文与摘要，仅改 caveats 无效。不得省略用户要求。不要询问是否继续补证，真正缺少用户决策、信息或权限时再具体提问。" +
                       ("cached" in verdict && verdict.cached ? "本次复用了上次结论。请引用尚未展示的原始结果编号（如 m00042 或 main#42），或直接修正正文，勿反复提交相同内容。" : "") } };
                 } else {

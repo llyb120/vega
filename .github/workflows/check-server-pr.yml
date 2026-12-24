@@ -59,6 +59,8 @@ jobs:
           tests/engine-phase-recovery.test.ts
           tests/async-coordinator.test.ts
           tests/final-review-progress.test.ts
+          tests/coverage.test.ts
+          tests/delivery-quality.test.ts
           tests/review-requests.test.ts
           tests/model-protocol.test.ts
           tests/model-receipt.test.ts

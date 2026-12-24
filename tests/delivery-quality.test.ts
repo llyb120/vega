@@ -507,3 +507,21 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
     assert.ok(view.first && view.expanded && view.fits, JSON.stringify(view));
   }
 });
+
+test("a real refused task_complete returns original-source candidates without replaying acquisition or promoting a pass",async()=>{
+  const {submissions,readCount,detail}=await runDelivery({
+    text:"核实原表的结算单位与市场",summary:"表中包含 settlement 字段",
+    evidence:"读取过原文件",
+    documents:"settlement: actual unit not disclosed",reviewMissing:['需用原表核实「settlement」的单位','未找到交易市场']
+  },"refused");
+  assert.equal(readCount,1);
+  assert(submissions.length>0);
+  const {gapList}=submissions[0];
+  assert(gapList);
+  assert.equal(gapList.items[0].status,"inspect_existing");
+  assert.deepEqual(gapList.items[0].fields,["settlement"]);
+  assert.equal(gapList.items[1].status,"not_located");
+  assert.deepEqual(gapList.batches[0].refs,gapList.items[0].candidates);
+  assert.equal(submissions.at(-1).gapList.items[0].id,gapList.items[0].id);
+  assert.notEqual(detail.status,"done");
+});

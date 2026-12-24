@@ -7,7 +7,7 @@ import { buildCodeCheckpointLedger } from "../server/core/agent-phase";
 import { REVIEW_LEDGER_KIND, Store, type Message, type Session } from "../server/core/store";
 import type { Task } from "../server/core/employee";
 import { Redactor } from "../server/core/util";
-import { fixturePacket } from "./model-text-fixture";
+import { fixturePacket, fixtureReview } from "./model-text-fixture";
 
 const delivery = { summary: "核对", body: "核实配置", evidence: "已读取", files: [], waived: [] };
 const accept = (input: any) => JSON.stringify({ passed: true, basis: "receipts", missing: [],
@@ -1035,4 +1035,120 @@ test("resuming legacy schedules only updates verified prefixes and keeps the hos
   refreshStandingRules(task, template);
   assert.equal(reviewAnswer(task), "[定时模板长期补充]\n覆盖全部长期补充：新版\n用户补充：仅本轮");
   assert.equal(task.answer, reviewAnswer(task) + "\n本轮恢复提醒");
+});
+
+test("append-only current-frame report uses the last independent review as its global impact gate", async t => {
+  // Long, line-based source extracts share disclosures and table rows. Every
+  // chapter also has a distinct assertion deep below the 240-character preview.
+  const line = "The archived rate applies at the close of business. See the original settlement schedule for units.";
+  const chapter=(n:number)=>[...Array.from({length:148},(_,i)=>i===88?
+    "Market "+n+": audited quantity = "+(n===3?"73 shares":"41 lots")+", not provisional." : line),
+    "End of market "+n].join("\n");
+  const body = Array.from({length:8},(_,i)=>chapter(i+1)).join("\n")+"\nTAIL missing currency unit";
+  type Case = { kind:string; count:number; result?:boolean; text?:boolean };
+  async function run(c:Case) {
+    const {root,store,task,parent}=await fixture(t), record=recordTools(store,root);
+    const web=(lang:string)=>({tab:"t",url:"https://example.test/board",text:"state "+lang});
+    const baseline=c.kind==="state" ? await record("browser_view",{tab:"t"},web("en")) :
+      await record("read",{path:"quote.csv"},{text:"price, quote for 3 items"});
+    root.modelTextV1=c.text ? true : undefined;
+    let pass=0; const seen:{i:number; chars:number; delta:boolean}[]=[];
+    let addition="";
+    const ask:ReviewRequest=async (raw)=>{
+      const x=c.text?fixturePacket(raw):JSON.parse(raw);
+      const i=x.section.index, d=!!x.appendReview;
+      seen.push({i,chars:raw.length,delta:d});
+      const sources=x.receipts.map((p:any)=>p.ref);
+      if(d) {
+        assert.equal(i,8);
+        assert(raw.includes("currency=USD") || raw.includes("contradiction"));
+        assert.equal(x.appendReview.prior.length,7);
+        const original = x.appendReview.priorText;
+        const recovered = original.pages.map((p:any)=>p.runs.flatMap((r:any)=>Array.isArray(r)?
+          Array(r[1]).fill(original.lines[r[0]]):[original.lines[r]]).join("\n")).join("");
+        assert.equal(recovered,body.slice(0,recovered.length));
+        assert(recovered.includes("Market 3: audited quantity = 73 shares"));
+        assert(!raw.includes("contradiction") || recovered.includes("73 shares"));
+      }
+      const ok = i!==8 || pass>0 && c.kind!=="irrelevant" && c.kind!=="same" && c.kind!=="replay" && c.kind!=="conflict";
+      const missing=ok ? [] : ["Please substantiate the currency unit"];
+      if(c.text) return (d ? "IMPACT CLEAR\n" : "") + fixtureReview(raw,{passed:ok,basis:"receipts",
+        refs:[d && sources.includes(addition) ? addition : sources[0]],missing});
+      if(x.reopened) assert(x.receipts.some((p:any)=>p.ref===addition && p.result.includes(c.kind==="conflict"?"contradiction":"currency=USD")));
+      return JSON.stringify({passed:ok,basis:"receipts",refs:ok?(i===8&&addition&&sources.includes(addition)?[addition]:[sources[0]]):[sources[0]],missing,
+        ...(d && c.kind!=="nomarker" && {impact:c.kind==="conflict"?"FULL":"CLEAR"})});
+    };
+    const make=()=>new DeliveryReview(store,root,parent.signal,ask,new Redactor(),"model");
+    const proposal={...delivery,body};
+    let review=make();
+    const initial=await review.check(task,await store.messages(root.id),proposal);
+    assert(!initial.passed,JSON.stringify(initial)); assert.equal(seen.length,8,JSON.stringify(seen));
+    const seal=await store.object<any>(REVIEW_LEDGER_KIND,root.id);
+    assert(seal.append,"missing seal "+JSON.stringify(seal).slice(0,180));
+    await store.append(root.id,{role:"tool",name:"task_complete",text:JSON.stringify({code:"delivery_evidence_missing",missing:initial.missing})});
+    if(c.kind==="full") await review.invalidateProgress();
+    if(c.kind==="state") addition=await record("browser_view",{tab:"t"},web("zh"));
+    else if(c.kind!=="same") addition=await record("read",{path:c.kind==="replay"?"quote.csv":"settlement-unit.csv"},
+      {text:c.kind==="replay"?"price, quote for 3 items":c.kind==="irrelevant"?"currency=USD for unrelated instrument":
+        c.kind==="conflict"?"contradiction: Market 3 audited quantity = 0 shares; currency=USD":"currency=USD for the 3 original items"});
+    if(c.kind==="head") proposal.body="Q"+proposal.body.slice(1);
+    if(c.kind==="tail") proposal.body+="; now confirmed";
+    if(c.kind==="requirement") task.text+=" and compare all providers";
+    if(c.kind==="attachment") (proposal as any).files=[{name:"new.txt",size:3,sha256:"new",text:"new"}];
+    if(c.kind!=="same" && c.kind!=="replay") review=make();
+    pass=1;seen.length=0;
+    const attempts:ReviewAttempt[]=[];
+    const outcome=await review.check(task,await store.messages(root.id),proposal,attempts);
+    assert.equal(outcome.passed,c.result!==false,c.kind+JSON.stringify(outcome));
+    assert.equal(seen.length,c.count,c.kind+JSON.stringify(seen));
+    if(c.count===1) { assert.equal(seen[0].delta,true);assert.equal(attempts.filter(a=>a.outcome==="reused").length,7); }
+    return {calls:seen.length,chars:seen.reduce((n,c)=>n+c.chars,0),outcome,baseline};
+  }
+  const fast=await run({kind:"eligible",count:1}), slow=await run({kind:"full",count:8});
+  assert.equal(fast.outcome.passed,slow.outcome.passed);
+  assert(fast.chars < slow.chars/2);
+  t.diagnostic("synthetic 8-section retry: "+JSON.stringify({fast:[fast.calls,fast.chars],full:[slow.calls,slow.chars]})+" (requests/initial characters; not latency)");
+  await run({kind:"tail",count:1});
+  await run({kind:"text",count:1,text:true});
+  await run({kind:"head",count:8});
+  await run({kind:"state",count:8});
+  await run({kind:"requirement",count:8});
+  await run({kind:"attachment",count:8});
+  await run({kind:"irrelevant",count:1,result:false});
+  await run({kind:"nomarker",count:9});
+  await run({kind:"conflict",count:9,result:false});
+  await run({kind:"same",count:0,result:false});
+  await run({kind:"replay",count:0,result:false});
+});
+
+test("gap candidates stay scoped, printed once per source batch and never count as validation", async()=>{
+  const {locateGaps,trackGapStatus}=await import("../server/core/review-gaps");
+  const mk=(ref:string,id:string,ok=true)=>({ref,tool:"read",ok,result:"invoice currency baseline",covers:[{id}]});
+  const proofs=[mk("client-123#1","invoice.active"),mk("client-123#2","invoice.active"),
+    mk("client-123#3","invoice.closed"),mk("client-123#4","invoice.active",false)];
+  const raw=new Map(proofs.map(p=>[p,p.result]));
+  const gap1="invoice.active 缺「invoice currency」的币种",gap2="invoice.active 缺「invoice currency」的生效日期";
+  const inspect=(gaps:string[],frame="f1")=>locateGaps(frame,gaps,"invoice currency",proofs,raw,new Redactor(),
+    ["invoice.active","invoice.closed"],new Map([["client-123","work7"]]));
+  const gaps=inspect([gap1,gap2,"无名缺口"]);
+  assert.deepEqual(gaps.items[0].requirements,["invoice.active"]);
+  assert.deepEqual(gaps.items[0].fields,["invoice currency"]);
+  assert.notEqual(gaps.items[0].id,gaps.items[1].id);
+  assert.equal(gaps.items[2].status,"not_located");
+  assert.deepEqual(gaps.batches,[{source:"client-123",workId:"work7",refs:["client-123#1","client-123#2"],
+    gaps:[gaps.items[0].id,gaps.items[1].id]}]);
+  assert.equal(inspect([gap2,gap1+"。"]).items[1].id,gaps.items[0].id);
+  assert.notEqual(inspect([gap1],"f2").items[0].id,gaps.items[0].id);
+  const separate=inspect(["PR #42 缺字段","PR #52 缺字段","还需 1.5 mg","还需 15 mg"]).items;
+  assert.equal(new Set(separate.map(g=>g.id)).size,4);
+  const tracked=trackGapStatus(gaps.items,inspect([gap1]));
+  assert.deepEqual(tracked.map(t=>t.status),["inspect_existing","not_reported","not_reported"]);
+});
+
+test("global-impact directory never hides unique lines or silently truncates large inputs",async()=>{
+  const {priorPageText}=await import("../server/core/review-append");
+  const page="\nα\n".repeat(150)+"risk buried\nold price=4\n";
+  const result=priorPageText([{body:page},{body:page,file:"test.md"}])!;
+  for(const p of result.pages) assert.equal(p.runs.flatMap(r=>Array.isArray(r)?Array(r[1]).fill(result.lines[r[0]]):[result.lines[r]]).join("\n"),page);
+  assert.equal(priorPageText([{body:"z".repeat(50000)}]),undefined);
 });

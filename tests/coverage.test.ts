@@ -250,6 +250,7 @@ test("read-only code research can record host progress without granting writes o
   const result = await submit({ op: "coverage", items: [checked("订单")], review: "反查引用" });
   assert.equal(result.value.verified, 1);
   assert.equal(result.value.items, undefined);
+  assert.deepEqual(result.value.matchedSources,[{id:"订单",ref:stage.id+"#"+tools.coverage!.state.items[0].seq}]);
   assert.equal((await submit({ op: "coverage", offset: 0 })).value.items[0].id, "订单");
   assert.deepEqual((await loadTaskBrief(store, parent.id)).notes, []);
 });

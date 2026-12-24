@@ -1,4 +1,6 @@
 import { checkedExcerpt, combinedExcerpt, interimLine, type CheckedExcerpt } from "./interim-delivery";
+import { locateGaps, type GapList } from "./review-gaps";
+import { sealAppend, appendSources, priorPageText, type AppendSeal } from "./review-append";
 import { createHash } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
@@ -111,9 +113,9 @@ type ClaimRepair = { missing: string; quote: string };
 // Never persist model history, short IDs or read budgets across submissions.
 type Continuation = { history: Message[]; slots: { ref: string; ok: boolean }[]; budget?: ReadBudget };
 type Recovery = { hits: Map<string, string>; resume?: Continuation };
-type SectionPass = { index: number; digest: string; refs: string[]; whole?: string; answer?: true };
-type FinalProgress = { scope: string; sections: SectionPass[]; refusal?: string };
-type Decision = { repairs?: ClaimRepair[]; retractable?: number[]; interim?: CheckedExcerpt; cached?: boolean; excluded?: Exclusion[]; resolved?: ScopeResolution[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
+type SectionPass = { index: number; digest: string; refs: string[]; whole?: string; answer?: true; local?: true };
+type FinalProgress = { scope: string; sections: SectionPass[]; refusal?: string; append?: AppendSeal };
+type Decision = { gapList?: GapList; repairs?: ClaimRepair[]; retractable?: number[]; interim?: CheckedExcerpt; cached?: boolean; excluded?: Exclusion[]; resolved?: ScopeResolution[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
 
 // Existing plans had no browser basis. Only reinterpret explicit page checks,
 // and keep any local test/build obligation even in a mixed legacy item.
@@ -685,18 +687,18 @@ export class DeliveryReview {
           await this.store.object(RETIRED_TASK_HISTORY, this.session.taskId!)) return;
       const sections = saved.sections.filter(s => s && Number.isInteger(s.index) && typeof s.digest === "string" &&
         Array.isArray(s.refs) && (s.answer === true ? !s.refs.length : s.refs.length > 0) && s.refs.length <= 24 && s.refs.every(r => typeof r === "string"));
-      return { scope, sections, refusal: saved.refusal };
+      return { scope, sections, refusal: saved.refusal, append:saved.append };
     } catch { return; } // An unavailable checkpoint always falls back to a fresh review.
   }
 
-  private async saveProgress(scope: string | undefined, previous: FinalProgress | undefined, sections: SectionPass[], missing?: string[]) {
+  private async saveProgress(scope: string | undefined, previous: FinalProgress | undefined, sections: SectionPass[], missing?: string[], append?: AppendSeal) {
     if (!scope || this.signal.aborted) return;
     const refusal = missing === undefined ? previous?.refusal : missing.length ? digest(missing) : undefined;
     if (!refusal && !sections.length) {
       if (previous) await this.invalidateProgress();
       return;
     }
-    await this.store.save(REVIEW_LEDGER_KIND, this.session.id, { scope, sections, refusal } satisfies FinalProgress).catch(() => {});
+    await this.store.save(REVIEW_LEDGER_KIND, this.session.id, { scope, sections, refusal, ...(append && {append}) } satisfies FinalProgress).catch(() => {});
   }
 
   private priorGaps(saved: FinalProgress | undefined, rows: readonly Readonly<Message>[]) {
@@ -804,7 +806,7 @@ export class DeliveryReview {
   }
 
   private async evaluate(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[],
-    retirement?: string, recovered?: Recovery, localOnly = false): Promise<Verdict | LocalPreflight> {
+    retirement?: string, recovered?: Recovery, localOnly = false, reopened?: string[]): Promise<Verdict | LocalPreflight> {
     this.signal.throwIfAborted();
     if (task.id !== this.session.taskId || task.workSession !== this.session.id) throw Error("交付上下文已变化");
     const boundary = Math.max(task.cycleBoundarySeq || 0, this.session.checkpointSeq || 0);
@@ -829,7 +831,7 @@ export class DeliveryReview {
       boundary, waived: delivery.waived, ...(delivery.prospectivePartial && { prospectivePartial: true }) };
     const goalKey = digest([goal, design, this.session.id, this.session.checkpointSeq, retirement,
       task.planRevision, task.approval, task.approvedPartial, task.approvedActions, delivery.waivedStages]);
-    const previous = this.previous?.goal === goalKey ? this.previous : undefined;
+    const previous = !reopened && this.previous?.goal === goalKey ? this.previous : undefined;
     const brief = await loadTaskBrief(this.store, this.session.id);
     const frameNotes = currentFrameNotes(task,this.session,brief.notes);
     const raw = new Map<Proof, string>();
@@ -1224,7 +1226,7 @@ export class DeliveryReview {
     const resumable = !!progressKey && jobs.length > 1 && !delta && !scope.length && !delivery.waived.length &&
       !delivery.waivedStages?.length && !delivery.memoryCandidates?.length;
     // A resumed delivery always needs at least one fresh decision.
-    const saved = resumable && progress && progress.sections.length < jobs.length ? progress.sections : [];
+    const saved = !reopened && resumable && progress && progress.sections.length < jobs.length ? progress.sections : [];
     const large = parts.length > 4;
     const tail = jobs.length - 1;
     const middle = Math.ceil(tail / 2);
@@ -1248,6 +1250,24 @@ export class DeliveryReview {
     const useSession = resume ? !!resume.budget : parts.length > 1 || selected.length > 24 ||
       selected.some(p => (raw.get(p)?.length || 0) > 8192);
     const modelText = usesModelText(this.session);
+    // Only an identical question with a receipt-backed gap in the final page
+    // qualifies. Never promote an answer-only or cross-page/READ decision.
+    const appendTrial = !reopened && large && jobs.length <= 12 && resumable && !coding && !unresolved.length &&
+      !delivery.prospectivePartial && !delivery.caveats?.length && !phases.length && !scopedSources.size && !task.scheduleTemplateId;
+    const appendQuestion = appendTrial ? digest(["append-v1", REVIEW_SESSION_RULES,
+      modelText ? DELIVERY_REVIEW_TEXT_RULES : DELIVERY_REVIEW_RULES, modelText, progressKey, { ...delivery,body:undefined }, context, outline,
+      jobs.map((p,i)=>[p.file, i === tail && !p.file ? null : digest(p.body)]), [...this.redact.values].sort()]) : undefined;
+    const completePrefix = (ps: SectionPass[]) => ps.length === tail && ps.every((p,i) => p.index===i &&
+      p.local && !p.whole && !p.answer && p.refs.length && p.refs.every(r => {
+        const source = proofIndex.get(r);
+        return !!source && isSource(source) && !source.navigationError;
+      }));
+    const add = appendQuestion && progress?.refusal && priorGaps?.length && digest(priorGaps) === progress.refusal &&
+      completePrefix(saved) ? appendSources(progress.append,appendQuestion,saved,proofs,fingerprints,raw,digest) : undefined;
+    const priorText = add && priorPageText(parts.slice(0,tail));
+    const incremental = priorText ? add : undefined;
+    const recheckSources = reopened && proofs.filter(p=>reopened.includes(p.ref));
+    let impactClear = false;
     const sources = receiptNamespaces(proofs);
     const requests = new ReviewRequests(this.signal, this.ask, attempts, this.backupModel);
     const results: Decision[] = [];
@@ -1277,6 +1297,11 @@ export class DeliveryReview {
       return history.slice(-2 * depth);
     };
     const review = async ({ body, file }: { body: string; file?: string }, index: number, start = 0) => {
+      if (incremental && index < tail) {
+        const prev = passes.get(index)!;
+        attempts.push({section:index+1,outcome:"reused",retry:false,inputChars:0,elapsedMs:0,verdict:"passed"});
+        return {passed:true,basis:"receipts" as const,refs:prev.refs,missing:[]};
+      }
       passes.delete(index);
       const pageGroup = split && index === 1;
       const report = [body, delivery.summary, ...files.map(f => f.text)].join("\n");
@@ -1295,6 +1320,7 @@ export class DeliveryReview {
       const compact = coding && !scope.length && !unresolved.length && !mainInventory && !inventories.size && !split;
       const samples = [...new Set([...required, ...matches.keys(), ...perPage.keys(), ...group.slice(-24).reverse()])]
         .slice(0, compact ? Math.max(16, required.size) : split ? Math.max(12, required.size) : Math.max(24, direct.length + pageSamples.length));
+      for (const p of incremental || recheckSources || []) if (!samples.includes(p)) samples.push(p);
       for (const p of anchors.keys()) if (group.includes(p) && !samples.includes(p)) samples.push(p);
       for (const p of gapHits.keys()) if (!samples.includes(p)) samples.push(p);
       const extraBrowser = new Set([...browserHits.keys()].filter(p => !samples.includes(p)));
@@ -1359,6 +1385,7 @@ export class DeliveryReview {
       const repeated = new Map<string, string>();
       let sharedResults = false;
       const observations = samples.map(p => {
+        if (incremental?.includes(p) || recheckSources?.includes(p)) { shown.add(p.ref); return {...p,result:raw.get(p)!}; }
         // An extra search hit already contains a focused preview. Avoid also
         // sending the unrelated head/tail or repeating an entire large DOM.
         if (browserHits.has(p) && !p.covers?.length && !p.probes?.length &&
@@ -1427,6 +1454,12 @@ export class DeliveryReview {
       const citations = new ReviewReferences(slots, sources);
       const input = this.redact.value({
         ...goal,
+        ...(reopened && {reopened:{refs:reopened,instruction:"上一轮不能排除跨段影响。请用以下新增原文和本段依据重新核对；缺引用不代表无关，矛盾、状态和口径未解决不得通过。"}}),
+        ...(incremental && {appendReview:{
+          priorText,refs:incremental.map(p=>p.ref), prior:orderedPasses().map(p=>({page:"P"+(p.index+1),refs:p.refs})),
+          instruction:"本轮只有列出的原始回执是新增的；逐个比对所有已过段与用户要求，检查跨来源矛盾、对象状态、时间与单位。目录与摘录不是完整正文，需时 READ P 页或原始回执。不因未引用就认定无关。不明确或影响之前任何段，须要求全审。可明确排除影响时才确认 CLEAR，旧缺口必须有相关新增成功回执才能通过。" +
+            (modelText ? "正常判定前独立一行写 IMPACT CLEAR 或 IMPACT FULL。" : "正常判定额外填 impact 字段 CLEAR 或 FULL。")
+        }}),
         ...(useSession && { snapshot: {
           pages: parts.length, receipts: group.length, readGuide: READ_GUIDE,
           ...(background.length && { background, backgroundRule: "目录预览不可作证。涉及结论或冲突时用 READ 加 ref 和偏移量补读原文，再引用返回的 cite。" }),
@@ -1564,12 +1597,20 @@ export class DeliveryReview {
         : await requests.decide(modelText ? renderModelText(packet) : JSON.stringify(packet), index + 1,
           async (reply, format) => {
             let fields;
+            if (incremental && modelText) {
+              const impact = /^IMPACT ([A-Z]+)(?:\r?\n|$)/.exec(reply);
+              impactClear = impact?.[1] === "CLEAR";
+              if (impact) reply = reply.slice(impact[0].length);
+              if (impact && !impactClear) return {passed:false,basis:"receipts" as const,refs:[],missing:["尚不能排除跨段影响"]};
+            }
             try { fields = decisionFields(reply, citations, modelText); }
             catch (error) {
               if (!modelText || !(error instanceof ReviewDecisionError) || !error.detail) throw error;
+              if (incremental) impactClear = false;
               const fixed = await recoverVerdict(reply, error.detail, format, this.redact, currentSources);
               fields = decisionFields(fixed, citations, true);
             }
+            if (incremental && !modelText) impactClear = fields.impact === "CLEAR";
             fields.refs = await citations.repair(fields.refs, valid, packet => requests.repairReferences(packet, index + 1), modelText);
             const decision = parseDecision(fields, valid, resolvedScope(), prior.instruction);
             if (decision.passed && unresolved.length && (!Array.isArray(fields.acceptedLimits) ||
@@ -1611,6 +1652,7 @@ export class DeliveryReview {
         const [source, seq] = p.ref.split("#");
         return !scopedSources.has(source) || !!p.covers?.length || (source === "main" && Number(seq) > mainCutoff);
       });
+      if (incremental && decision.passed && (!decision.refs.some(r=>incremental.some(p=>p.ref===r)) || decision.basis!=="receipts")) impactClear=false;
       if (resume && decision.passed && (!supported || decision.basis !== "receipts")) {
         // Never lose the real gaps to an unsupported change of vote.
         const rejected = attempts.findLast(a => !a.referenceRepair && a.section === index + 1);
@@ -1633,6 +1675,7 @@ export class DeliveryReview {
       const answer = answerOnly && decision.basis === "answer" && !decision.refs.length;
       if (sectionKey && !(large && index === tail) && decision.passed && (answer || (decision.basis === "receipts" && supported))) {
         passes.set(index, { index, digest: sectionKey, refs: decision.refs, ...(answer && { answer: true }),
+          ...((hit ? hit.local : window && window.budget.spent === 0 && !decision.interim && !decision.excluded?.length && !decision.resolved?.length) && {local:true}),
           ...((window?.crossRead || (hit && hit.whole)) && { whole: proposal }) });
         if (large && !hit) await checkpoint();
       }
@@ -1656,6 +1699,11 @@ export class DeliveryReview {
         };
         await pair([group(0, middle), group(middle, tail)]);
         results[tail] = await review(jobs[tail], tail);
+        if (incremental && !impactClear) {
+          // Nonlocal or unknown impact reopens ALL sections. The pooled review
+          // still sees every original/new observation; no external tools replay.
+          return await this.evaluate(task, rows, delivery, attempts, retirement, undefined, false, incremental.map(p=>p.ref));
+        }
       } else {
         let cursor = 0;
         const worker = async () => {
@@ -1707,13 +1755,29 @@ export class DeliveryReview {
       }
       // Do not expose repair anchors, which contain snippets of the private
       // draft. A cached refusal carries only the originally checked public data.
+      if (decision.missing.length && !coding && !scope.length && !unresolved.length && !delivery.waived.length) {
+        // Deterministic lookup at the execution boundary: just candidate source
+        // IDs, never permission, additional evidence, or an approval.
+        const candidates = proofs.filter(p=>isSource(p) && !p.navigationError && !scopedSources.has(p.ref.split("#")[0]));
+        const coverageIds = [...new Set([...(mainInventory?.items.map(i=>i.id)||[]), ...candidates.flatMap(p=>p.covers?.map(c=>c.id)||[])])];
+        const workIds = new Map<string,string>();
+        for (const row of recent) if (row.role === "user" && row.phaseWork?.stage && row.phaseWork.id &&
+            entries.some(e=>e?.stage.id===row.phaseWork!.stage)) workIds.set(row.phaseWork.stage,row.phaseWork.id);
+        decision.gapList = locateGaps(goalKey,decision.missing,original,candidates,raw,this.redact,coverageIds,workIds);
+      }
       const { repairs, ...publicDecision } = decision;
       this.previous = { goal: goalKey, evidence: key, context, proposal, content, fileKey, original, claims: verified,
         summary: delivery.summary, caveats: delivery.caveats, seen, known, shown,
         cited: new Set([...explicit].map(p => p.ref)), decision, grouped: jobs.length > 1 };
       // A fresh long review may have written its first checkpoint in this run.
       if (large && resumable && decision.passed) await this.invalidateProgress();
-      else await this.saveProgress(progressKey, progress, decision.passed ? [] : orderedPasses(), decision.missing);
+      else {
+        const prefix = orderedPasses();
+        const append = appendQuestion && completePrefix(prefix) && results.slice(0,-1).every(r=>r.passed) &&
+          !results[tail].passed && results[tail].basis === "receipts"
+          ? sealAppend(appendQuestion,prefix,proofs,fingerprints,raw,digest):undefined;
+        await this.saveProgress(progressKey, progress, decision.passed ? [] : prefix, decision.missing, append);
+      }
       // Before sending the worker back for more work, use the first specific
       // gap to recover omitted sources. One bounded delta review, no tool replay,
       // no cross-section or approval shortcuts, no retries on duplicate content.

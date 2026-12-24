@@ -29,6 +29,7 @@ export interface DeliveryFixture {
   evidence: string;
   body?: string;
   caveats?: string[];
+  reviewMissing?:string[];
 }
 
 export async function runComparison(mode: Mode) {
@@ -98,7 +99,7 @@ export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full")
         if (mode === "timeout") throw new DOMException("deadline", "TimeoutError");
         if (mode === "failure") return { role: "assistant", text: "{}" };
         return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: mode !== "refused", basis: "receipts",
-          refs: input.receipts.map((r: any) => r.ref), missing: mode === "refused" ? ["原始依据不足"] : [] }) };
+          refs: input.receipts.map((r: any) => r.ref), missing: mode === "refused" ? fixture.reviewMissing || ["原始依据不足"] : [] }) };
       }
       workerRules = system;
       summaryRule = defs.find(d => d.name === "task_complete")?.parameters.properties.summary.description || "";
@@ -132,7 +133,8 @@ export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full")
       assert.equal(review.receipts[0].tool, "read");
       for (const line of documents.split("\n")) assert.ok(review.receipts[0].result.includes(line), review.receipts[0].result);
     }
-    return { detail, message, old: messages[0], ordinary: messages[1], conclusion: log.at(-1)?.text, summary, evidence, body, turns };
+    const submissions = log.filter(row=>row.role==="tool" && row.name==="task_complete" && row.text?.includes("delivery_evidence_missing")).map(row=>JSON.parse(row.text!));
+    return { submissions, readCount:log.filter(row=>row.role==="tool" && row.name==="read").length, detail, message, old: messages[0], ordinary: messages[1], conclusion: log.at(-1)?.text, summary, evidence, body, turns };
   } finally {
     await engine.close();
     await store.close();
