@@ -573,7 +573,7 @@ export async function listUserCatalogModels(
   assert(typeof userId === "string" && userId.length > 0, "userId required");
   const cfg = await getUserConfig(store, userId);
   const unsealed = await unsealUserProviders(store, userId, cfg.provider || {});
-  return await catalog.listUserModels({ provider: unsealed }, userId, force);
+  return await catalog.listUserModels({ provider: unsealed, scenes: cfg.scenes }, userId, force);
 }
 
 /**

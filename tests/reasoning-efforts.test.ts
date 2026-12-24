@@ -618,3 +618,163 @@ test("non-preset default models get models.dev reasoning efforts while preservin
     await store.close();
   }
 });
+
+test("catalog.list, discoverModels, and SceneSettings deduplicate same-provider snapshots, case variants, and duplicate efforts while preserving custom fields", async () => {
+  const sceneSrc = readFileSync("web/src/SceneSettings.vue", "utf8");
+  const variantNameMatch = sceneSrc.match(/const variantName = [^;\n]+;/);
+  const entriesBodyMatch = sceneSrc.match(/const entries = computed\(\s*\(\) =>\s*([\s\S]*?),\r?\n\);/);
+  assert(variantNameMatch && entriesBodyMatch, "SceneSettings entries definition not found");
+  const buildEntries = runInNewContext(
+    `(function(props, stripUserPrefix) { ${variantNameMatch[0]} return (${entriesBodyMatch[1]}); })`,
+    {},
+  );
+
+  const store = await Store.open(":memory:");
+  await store.put("models.dev", {
+    at: Date.now(),
+    data: {
+      deepseek: {
+        models: {
+          "deepseek-flash": {
+            name: "DeepSeek V4.1 Flash 1214",
+            canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+            reasoning: true,
+            modalities: { input: ["text", "image"] },
+            limit: { context: 1048000, output: 128000 },
+            reasoning_options: [{ type: "effort", values: ["max", "low", "high"] }],
+          },
+        },
+      },
+    },
+  });
+  const catalog = new Catalog(store, new Subscriptions(store, ""));
+  catalog.models = async (p: any) => ({
+    at: Date.now(),
+    models: {
+      "deepseek-v4.1-flash": {
+        name: "DeepSeek V4.1 Flash 1214",
+        reasoning: true,
+        modalities: { input: ["text", "image"] },
+        limit: { context: 1048000, output: 128000 },
+        variants: {
+          max: { reasoningEffort: "max" },
+          low: { reasoningEffort: "low" },
+          high: { reasoningEffort: "high" },
+          Epic: { reasoningEffort: "max" },
+        },
+      },
+      "deepseek-v4.1-flash-1214": {
+        name: "DeepSeek V4.1 Flash 1214",
+        reasoning: true,
+        modalities: { input: ["text", "image"] },
+        limit: { context: 1048000, output: 32000 },
+        variants: {
+          low: { reasoningEffort: "low" },
+          high: { reasoningEffort: "high" },
+          max: { reasoningEffort: "max" },
+        },
+      },
+      "deepseek-v4.1-flash-eco": { limit: { context: 1048000, output: 128000 } },
+      "deepseek-v4.1-flash-eco-1214": { limit: { context: 1048000, output: 32000 } },
+      "deepseek-v4.1-flash-fast": {
+        name: "DeepSeek V4.1 Flash 1214 Fast",
+        reasoning: true,
+        variants: { low: { reasoningEffort: "low" }, high: { reasoningEffort: "high" } },
+      },
+      ...(p.name === "梦嘉"
+        ? {
+            "openai/gpt-5.4": {
+              name: "GPT-5.4",
+              reasoning: true,
+              modalities: { input: ["text", "image"] },
+              limit: { context: 272000, output: 128000 },
+              variants: { high: { reasoningEffort: "high" }, low: { reasoningEffort: "low" } },
+            },
+          }
+        : {}),
+    },
+  });
+
+  try {
+    const cfg: Config = {
+      model: "",
+      provider: {
+        mj: {
+          name: "梦嘉",
+          preset: "opendesign",
+          api: "openai-completions",
+          options: { baseURL: "https://mj.fixture.test/v1", apiKey: "k1" },
+          models: {
+            // Case-variant + nested user override with custom name and cost
+            OpenAI: {
+              "GPT-5.4": {
+                name: "我的 GPT-5.4",
+                cost: { input: 2, output: 8 },
+              },
+            },
+            // Previously persisted duplicate snapshot from an old discovery
+            "deepseek-v4.1-flash-1214": {
+              name: "DeepSeek V4.1 Flash 1214",
+              contextSource: "catalog",
+            },
+          },
+        },
+        od: {
+          name: "OpenDesign",
+          preset: "opendesign",
+          api: "openai-completions",
+          options: { baseURL: "https://od.fixture.test/v1", apiKey: "k2" },
+          models: {},
+        },
+      },
+    };
+
+    const listed = await catalog.list(cfg);
+    const mjFlash = listed.filter((m) => m.provider === "mj" && m.name === "DeepSeek V4.1 Flash 1214");
+    assert.equal(mjFlash.length, 1, "same-provider rolling + dated snapshot collapses to 1 model");
+    assert.equal(mjFlash[0].id, "mj/deepseek-v4.1-flash");
+    assert.deepEqual(mjFlash[0].variants, ["low", "high", "max", "niu-m"], "efforts sorted canonically without duplicate Epic/niu-m");
+
+    const mjEco = listed.filter((m) => m.provider === "mj" && m.id.includes("eco"));
+    assert.equal(mjEco.length, 1, "eco and eco-1214 align and collapse to 1 model");
+    assert.equal(mjEco[0].name, "DeepSeek V4.1 Flash Eco");
+    assert.equal(mjEco[0].supportsImages, true);
+    assert.deepEqual(mjEco[0].variants, ["low", "high", "max", "niu-m"]);
+
+    // Distinct SKU on same provider and same model on another provider are both kept
+    assert.ok(listed.some((m) => m.id === "mj/deepseek-v4.1-flash-fast"));
+    assert.equal(listed.filter((m) => m.provider === "od" && m.name === "DeepSeek V4.1 Flash 1214").length, 1);
+
+    // Case-variant nested user override preserves custom name while keeping catalog vision & variants
+    const mjGpt = listed.filter((m) => m.provider === "mj" && m.id.toLowerCase().includes("gpt-5.4"));
+    assert.equal(mjGpt.length, 1);
+    assert.equal(mjGpt[0].id, "mj/OpenAI/GPT-5.4");
+    assert.equal(mjGpt[0].name, "我的 GPT-5.4");
+    assert.equal(mjGpt[0].supportsImages, true);
+    assert.deepEqual(mjGpt[0].variants, ["low", "high"]);
+
+    // SceneSettings selector entries have zero duplicate IDs or duplicate Epic rows even if fed duplicate models/variants
+    const uiEntries = buildEntries(
+      {
+        models: [
+          ...listed,
+          listed[0],
+          { id: "mj/dup-epic", name: "Dup Epic", variants: ["low", "Epic", "niu-m", "low"], supportsImages: true },
+        ],
+        personal: false,
+      },
+      (s: string) => s,
+    );
+    const ids = uiEntries.map((e: any) => e.id);
+    assert.equal(ids.length, new Set(ids).size, "every (provider, modelId, variant) entry id is unique");
+    const dupEpicRows = uiEntries.filter((e: any) => e.id.startsWith("mj/dup-epic/variant/"));
+    assert.equal(dupEpicRows.length, 2, "low and Epic each appear once");
+
+    // Historical scene selection referencing the dated snapshot ID still resolves at runtime
+    const resolvedDated = await catalog.resolve(cfg, "mj/deepseek-v4.1-flash-1214/variant/high");
+    assert.equal(resolvedDated.id, "deepseek-v4.1-flash-1214");
+    assert.equal(resolvedDated.options.reasoningEffort, "high");
+  } finally {
+    await store.close();
+  }
+});

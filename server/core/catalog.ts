@@ -1,4 +1,4 @@
-import { convertCatalog, enrichSavedModelsCapabilities } from "./model-capabilities";
+import { convertCatalog, enrichSavedModelsCapabilities, alignOpendesignEco } from "./model-capabilities";
 import { estimateCost, modelPriceIndex } from "./model-prices";
 import type { RequestUsage } from "./request-usage";
 import { createHash, randomUUID } from "node:crypto";
@@ -16,6 +16,7 @@ import {
 } from "../../shared/user-config";
 import { catalogContextModels, modelContext, validateContextRules } from "../../shared/context-rules";
 import {
+  dedupeProviderModels,
   listEffectiveVariantKeys,
   mergeCatalogModels,
   resolveEffectiveModelVariants,
@@ -333,6 +334,19 @@ export class Catalog {
             },
           };
         }
+        for (const paidId of Object.keys(models)) {
+          if (!paidId.endsWith("-paid")) continue;
+          const baseId = paidId.slice(0, -5);
+          const baseName = String(models[baseId]?.name || "").trim();
+          const paidName = String(models[paidId]?.name || "").trim();
+          if (
+            baseName &&
+            baseName.toLowerCase() === paidName.toLowerCase() &&
+            !paidName.toLowerCase().includes("paid")
+          ) {
+            models[paidId].name = `${paidName} (Paid)`;
+          }
+        }
         const defaultID = raw!.find((m) => m.id === p.options.codebuddyModel)?.id || raw![0].id;
         models[p.options.codebuddySource || "codebuddy"] = {
           ...models[defaultID],
@@ -494,12 +508,48 @@ export class Catalog {
   private async enrichProviderModels(p: Obj, models: Obj, refreshMetadata = false): Promise<Obj> {
     if (p.api === "codebuddy" || !Object.keys(models).length) return models;
     const metadata = await this.modelMetadata(refreshMetadata);
-    return enrichSavedModelsCapabilities(models, metadata?.data, p.preset || "", p.api);
+    const enriched = enrichSavedModelsCapabilities(models, metadata?.data, p.preset || "", p.api);
+    if (p.preset === "opendesign") alignOpendesignEco(enriched);
+    return enriched;
+  }
+  private collectSelectedModelIdsForProvider(
+    providerId: string,
+    cfg: { model?: string; scenes?: Record<string, any> } | null | undefined,
+    userScoped = false,
+  ): Set<string> {
+    const selected = new Set<string>();
+    const recordSelection = (raw: unknown) => {
+      const text =
+        typeof raw === "string"
+          ? raw.trim()
+          : raw && typeof raw === "object" && typeof (raw as any).model === "string"
+            ? (raw as any).model.trim()
+            : "";
+      if (!text) return;
+      const bare = userScoped ? (isUserScopedSelection(text) ? stripUserPrefix(text) : "") : text;
+      if (!bare) return;
+      const base = bare.split("/variant/")[0];
+      const prefix = `${providerId}/`;
+      if (base.startsWith(prefix) && base.length > prefix.length) {
+        selected.add(base.slice(prefix.length));
+      }
+    };
+    recordSelection(cfg?.model);
+    for (const sceneVal of Object.values(cfg?.scenes || {})) {
+      const list = Array.isArray(sceneVal)
+        ? sceneVal
+        : sceneVal && typeof sceneVal === "object" && Array.isArray((sceneVal as any).models)
+          ? (sceneVal as any).models
+          : [];
+      for (const item of list) recordSelection(item);
+    }
+    return selected;
   }
   async discoverModels(p: Obj, scope?: ProviderCatalogScope): Promise<Obj> {
     const fetched = await this.models(p, true, scope);
     const merged = mergeCatalogModels(fetched.models, modelEntries(p.models));
-    return await this.enrichProviderModels(p, merged, true);
+    const enriched = await this.enrichProviderModels(p, merged, true);
+    return dedupeProviderModels(enriched);
   }
   async resolve(config: Config | EffectiveConfig, selection = config.model) {
     const effective = config as EffectiveConfig;
@@ -603,7 +653,7 @@ export class Catalog {
     }
   }
   async listUserModels(
-    userConfig: { provider?: Record<string, Obj> },
+    userConfig: { provider?: Record<string, Obj>; scenes?: Record<string, any> },
     userId: string,
     force = false,
   ) {
@@ -624,6 +674,9 @@ export class Catalog {
             );
           }
           models = await this.enrichProviderModels(p, models, force);
+          models = dedupeProviderModels(models, {
+            selectedIds: this.collectSelectedModelIdsForProvider(id, userConfig, true),
+          });
           for (const [key, m] of Object.entries(models)) {
             if (
               raw.modelFilter?.length &&
@@ -673,6 +726,9 @@ export class Catalog {
             );
           }
           models = await this.enrichProviderModels(p, models, force);
+          models = dedupeProviderModels(models, {
+            selectedIds: this.collectSelectedModelIdsForProvider(id, config, false),
+          });
           for (const [key, m] of Object.entries(models)) {
             if (
               raw.modelFilter?.length &&

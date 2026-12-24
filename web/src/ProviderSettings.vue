@@ -188,7 +188,15 @@ function edit(key, raw) {
 }
 function flatten(models, prefix = "") {
   const out = {};
-  for (const [key, v] of Object.entries(models)) {
+  const mergeRow = (prev, next) => {
+    if (!prev) return copy(next);
+    const merged = { ...prev, ...copy(next) };
+    if (prev.limit || next?.limit) merged.limit = { ...(prev.limit || {}), ...(copy(next?.limit) || {}) };
+    if (prev.options || next?.options) merged.options = { ...(prev.options || {}), ...(copy(next?.options) || {}) };
+    if (prev.variants || next?.variants) merged.variants = { ...(prev.variants || {}), ...(copy(next?.variants) || {}) };
+    return merged;
+  };
+  for (const [key, v] of Object.entries(models || {})) {
     if (
       !Object.keys(v || {}).length ||
       [
@@ -209,8 +217,12 @@ function flatten(models, prefix = "") {
         "localModel",
       ].some((k) => k in v)
     )
-      out[prefix + key] = copy(v);
-    else Object.assign(out, flatten(v, prefix + key + "/"));
+      out[prefix + key] = mergeRow(out[prefix + key], v);
+    else {
+      for (const [ck, cv] of Object.entries(flatten(v, prefix + key + "/"))) {
+        out[ck] = mergeRow(out[ck], cv);
+      }
+    }
   }
   return out;
 }
@@ -367,10 +379,41 @@ async function discover() {
       provider: provider(),
     });
     const incoming = catalogContextModels(result.models);
-    const next = { ...incoming, ...modelMap.value };
+    const saved = modelMap.value || {};
+    const savedByLower = new Map();
+    for (const sk of Object.keys(saved)) {
+      const low = sk.toLowerCase();
+      if (!savedByLower.has(low)) savedByLower.set(low, sk);
+    }
+    const next = {};
+    const matchedIncoming = new Map();
     for (const [k, m] of Object.entries(incoming)) {
-      if (m?.variants && Object.keys(m.variants).length && modelMap.value[k]) {
-        next[k] = { ...next[k], variants: copy(m.variants) };
+      if (Object.prototype.hasOwnProperty.call(saved, k)) {
+        matchedIncoming.set(k, m);
+        continue;
+      }
+      const ciKey = savedByLower.get(k.toLowerCase());
+      if (ciKey && !Object.prototype.hasOwnProperty.call(incoming, ciKey)) {
+        if (!matchedIncoming.has(ciKey)) matchedIncoming.set(ciKey, m);
+        continue;
+      }
+      next[k] = m;
+    }
+    for (const [sk, sv] of Object.entries(saved)) {
+      const inc = matchedIncoming.get(sk);
+      if (inc && sv && typeof sv === "object") {
+        const hasManualCtx = sv.contextSource !== "catalog" && Boolean(sv.limit?.context || sv.contextWindow);
+        const merged = {
+          ...inc,
+          ...sv,
+          ...(inc.limit || sv.limit ? { limit: { ...(inc.limit || {}), ...(sv.limit || {}) } } : {}),
+          ...(inc.options || sv.options ? { options: { ...(inc.options || {}), ...(sv.options || {}) } } : {}),
+        };
+        if (hasManualCtx && sv.contextSource === undefined) delete merged.contextSource;
+        if (inc.variants && Object.keys(inc.variants).length) merged.variants = copy(inc.variants);
+        next[sk] = merged;
+      } else {
+        next[sk] = sv;
       }
     }
     modelMap.value = next;

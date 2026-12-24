@@ -283,6 +283,16 @@ export function resolveHeaders(
   }
   return headers;
 }
+function mergeModelEntryRows(prev: Obj | undefined, next: Obj): Obj {
+  if (!prev) return next;
+  return {
+    ...prev,
+    ...next,
+    ...(prev.limit || next.limit ? { limit: { ...object(prev.limit), ...object(next.limit) } } : {}),
+    ...(prev.options || next.options ? { options: { ...object(prev.options), ...object(next.options) } } : {}),
+    ...(prev.variants || next.variants ? { variants: { ...object(prev.variants), ...object(next.variants) } } : {}),
+  };
+}
 export function modelEntries(models: Obj, prefix = ""): Record<string, Obj> {
   const result: Record<string, Obj> = {};
   for (const [key, v] of Object.entries(models || {})) {
@@ -307,8 +317,12 @@ export function modelEntries(models: Obj, prefix = ""): Record<string, Obj> {
         "localModel",
       ].some((k) => k in row)
     )
-      result[prefix + key] = row;
-    else Object.assign(result, modelEntries(row, prefix + key + "/"));
+      result[prefix + key] = mergeModelEntryRows(result[prefix + key], row);
+    else {
+      for (const [childKey, childRow] of Object.entries(modelEntries(row, prefix + key + "/"))) {
+        result[childKey] = mergeModelEntryRows(result[childKey], childRow);
+      }
+    }
   }
   return result;
 }

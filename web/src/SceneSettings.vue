@@ -57,23 +57,43 @@ function auditSceneModels() {
 }
 const entries = computed(
   () =>
-    props.models
-      ?.filter((m) => m.id && m.available !== false)
-      .flatMap((m) => {
-        const displayId = props.personal ? stripUserPrefix(m.id) : m.id;
-        return [
-          {
-            id: m.id,
-            name: (m.name || displayId) + " · " + displayId,
-            images: m.supportsImages,
-          },
-          ...(m.variants || []).map((v) => ({
-            id: m.id + "/variant/" + v,
-            name: (m.name || displayId) + " · " + variantName(v) + " · " + displayId,
-            images: m.supportsImages,
-          })),
-        ];
-      }) || [],
+    (() => {
+      const seenIds = new Set();
+      return (
+        props.models
+          ?.filter((m) => m.id && m.available !== false)
+          .flatMap((m) => {
+            const displayId = props.personal ? stripUserPrefix(m.id) : m.id;
+            const seenLabels = new Set();
+            return [
+              {
+                id: m.id,
+                name: (m.name || displayId) + " · " + displayId,
+                images: m.supportsImages,
+              },
+              ...(m.variants || [])
+                .map((rawV) => (/^epic$/i.test(String(rawV || "").trim()) ? "niu-m" : String(rawV || "").trim()))
+                .filter((v) => {
+                  if (!v) return false;
+                  const key = variantName(v).toLowerCase();
+                  if (seenLabels.has(key)) return false;
+                  seenLabels.add(key);
+                  return true;
+                })
+                .map((v) => ({
+                  id: m.id + "/variant/" + v,
+                  name: (m.name || displayId) + " · " + variantName(v) + " · " + displayId,
+                  images: m.supportsImages,
+                })),
+            ];
+          })
+          .filter((row) => {
+            if (seenIds.has(row.id)) return false;
+            seenIds.add(row.id);
+            return true;
+          }) || []
+      );
+    })(),
 );
 function matchingEntries(key, query) {
   const search = (query || "").trim().toLowerCase();

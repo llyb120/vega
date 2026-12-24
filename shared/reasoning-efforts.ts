@@ -123,6 +123,32 @@ function isPlainRecord(value: unknown): value is Record<string, any> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function normalizeCatalogVariantsMap(
+  rawVariants: Record<string, any>,
+): { variants: Record<string, Record<string, any>>; efforts: string[] } {
+  const byToken = new Map<string, Record<string, any>>();
+  const extras: string[] = [];
+  for (const [rawKey, rawCfg] of Object.entries(rawVariants)) {
+    const cfg = isPlainRecord(rawCfg) ? rawCfg : {};
+    const token = normalizeEffortToken(rawKey);
+    if (token) {
+      if (!byToken.has(token)) {
+        byToken.set(token, token === "niu-m" && !cfg.reasoningEffort ? { ...cfg, reasoningEffort: "max" } : cfg);
+      }
+    } else if (rawKey && !FORBIDDEN_EFFORT_KEYS.has(rawKey) && !byToken.has(rawKey)) {
+      byToken.set(rawKey, cfg);
+      extras.push(rawKey);
+    }
+  }
+  const orderedTokens = orderReasoningEfforts([...byToken.keys()].filter((k) => !extras.includes(k)));
+  const finalKeys = [...orderedTokens, ...extras];
+  const variants: Record<string, Record<string, any>> = {};
+  for (const key of finalKeys) {
+    variants[key] = byToken.get(key)!;
+  }
+  return { variants, efforts: finalKeys };
+}
+
 /**
  * Resolve effective model variants with interface-first precedence:
  * 1. When `reasoningEffortOverride === true`, manual `reasoningEfforts` overrides interface/catalog `variants`.
@@ -132,11 +158,13 @@ function isPlainRecord(value: unknown): value is Record<string, any> {
 export function resolveEffectiveModelVariants(
   model: Record<string, any> | null | undefined,
 ): ResolvedModelVariants {
-  const catalogVariants = isPlainRecord(model?.variants) ? model.variants : {};
-  const catalogEfforts = Object.keys(catalogVariants);
+  const rawCatalogVariants = isPlainRecord(model?.variants) ? model.variants : {};
+  const normalizedCatalog = normalizeCatalogVariantsMap(rawCatalogVariants);
+  const catalogVariants = normalizedCatalog.variants;
+  const catalogEfforts = normalizedCatalog.efforts;
   const hasCatalogVariants = catalogEfforts.length > 0;
   const override = model?.reasoningEffortOverride === true;
-  const manualEfforts = normalizeReasoningEfforts(model?.reasoningEfforts);
+  const manualEfforts = orderReasoningEfforts(normalizeReasoningEfforts(model?.reasoningEfforts));
 
   if (override) {
     return {
@@ -184,36 +212,259 @@ export function listEffectiveVariantKeys(
   modelId?: string | null,
 ): string[] {
   const resolved = resolveEffectiveModelVariants(model);
-  const keys = Object.keys(resolved.variants);
+  const keys = [...Object.keys(resolved.variants)];
   if (!resolved.override && isDeepseekFlashModel(modelId) && !keys.includes("niu-m")) {
     keys.push("niu-m");
   }
   return keys;
 }
 
+function mergeSingleCatalogAndSavedModel(
+  dyn: Record<string, any>,
+  saved: Record<string, any>,
+): Record<string, any> {
+  const dynHasVariants = isPlainRecord(dyn.variants) && Object.keys(dyn.variants).length > 0;
+  const savedHasVariants = isPlainRecord(saved.variants) && Object.keys(saved.variants).length > 0;
+  const hasExplicitSavedContext =
+    saved.contextSource !== "catalog" &&
+    Boolean(saved.limit?.context || saved.contextWindow);
+  const merged: Record<string, any> = {
+    ...dyn,
+    ...saved,
+    ...(isPlainRecord(dyn.limit) || isPlainRecord(saved.limit)
+      ? {
+          limit: {
+            ...(isPlainRecord(dyn.limit) ? dyn.limit : {}),
+            ...(isPlainRecord(saved.limit) ? saved.limit : {}),
+          },
+        }
+      : {}),
+    ...(isPlainRecord(dyn.options) || isPlainRecord(saved.options)
+      ? {
+          options: {
+            ...(isPlainRecord(dyn.options) ? dyn.options : {}),
+            ...(isPlainRecord(saved.options) ? saved.options : {}),
+          },
+        }
+      : {}),
+  };
+  if (hasExplicitSavedContext && saved.contextSource === undefined) {
+    delete merged.contextSource;
+  }
+  if (dynHasVariants && (!savedHasVariants || saved.contextSource === "catalog")) {
+    merged.variants = dyn.variants;
+  }
+  return merged;
+}
+
 /**
- * Merge live catalog/discovered models with persisted `provider.models` without leaking `contextSource`
- * while keeping interface-returned `variants` fresh on persisted models.
+ * Merge live catalog/discovered models with persisted `provider.models` without leaking `contextSource`,
+ * matching case-insensitively to prevent duplicate case-variant entries while preserving user custom fields
+ * and keeping interface-returned `variants` fresh on persisted models.
  */
 export function mergeCatalogModels(
   catalogModels: Record<string, any> = {},
   savedModels: Record<string, any> = {},
 ): Record<string, any> {
-  const out: Record<string, any> = { ...catalogModels, ...savedModels };
-  for (const [key, dyn] of Object.entries(catalogModels)) {
-    const saved = savedModels[key];
-    if (!isPlainRecord(dyn) || !isPlainRecord(saved)) continue;
-    const dynHasVariants = isPlainRecord(dyn.variants) && Object.keys(dyn.variants).length > 0;
-    const savedHasVariants = isPlainRecord(saved.variants) && Object.keys(saved.variants).length > 0;
-    if (dynHasVariants && (!savedHasVariants || saved.contextSource === "catalog")) {
-      out[key] = {
-        ...saved,
-        variants: dyn.variants,
-        ...(isPlainRecord(dyn.options) || isPlainRecord(saved.options)
-          ? { options: { ...(isPlainRecord(dyn.options) ? dyn.options : {}), ...(isPlainRecord(saved.options) ? saved.options : {}) } }
-          : {}),
-      };
+  const savedByLower = new Map<string, string>();
+  for (const savedKey of Object.keys(savedModels)) {
+    const lower = savedKey.toLowerCase();
+    if (!savedByLower.has(lower)) savedByLower.set(lower, savedKey);
+  }
+  const out: Record<string, any> = {};
+  const matchedCatalogBySaved = new Map<string, Record<string, any>>();
+  for (const [catKey, dyn] of Object.entries(catalogModels)) {
+    if (Object.prototype.hasOwnProperty.call(savedModels, catKey)) {
+      if (isPlainRecord(dyn)) matchedCatalogBySaved.set(catKey, dyn);
+      continue;
+    }
+    const ciSavedKey = savedByLower.get(catKey.toLowerCase());
+    if (ciSavedKey && !Object.prototype.hasOwnProperty.call(catalogModels, ciSavedKey)) {
+      if (isPlainRecord(dyn) && !matchedCatalogBySaved.has(ciSavedKey)) {
+        matchedCatalogBySaved.set(ciSavedKey, dyn);
+      }
+      continue;
+    }
+    out[catKey] = dyn;
+  }
+  for (const [savedKey, saved] of Object.entries(savedModels)) {
+    const dyn = matchedCatalogBySaved.get(savedKey);
+    if (dyn && isPlainRecord(saved)) {
+      out[savedKey] = mergeSingleCatalogAndSavedModel(dyn, saved);
+    } else {
+      out[savedKey] = saved;
     }
   }
   return out;
+}
+
+const KNOWN_VENDOR_PREFIX_RE =
+  /^(?:openai|anthropic|deepseek|deepseek-ai|google|xai|x-ai|zhipuai|zai|z-ai|thudm|moonshotai|moonshotai-cn|moonshot|kimi|alibaba|alibaba-cn|qwen|minimax|minimax-cn|minimaxai)\/(.+)$/i;
+
+/** Strip trailing date snapshot suffix (`-YYYY-MM-DD`, `-YYYYMMDD`, `-YYMMDD`, `-MMDD`). */
+export function stripDateSnapshotSuffix(id: string): string | null {
+  const m10 = /^(.+)-(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.exec(id);
+  if (m10) return m10[1];
+  const m8 = /^(.+)-(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.exec(id);
+  if (m8) return m8[1];
+  const m6 = /^(.+)-(2\d|3\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.exec(id);
+  if (m6) return m6[1];
+  const m4 = /^(.+)-(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.exec(id);
+  if (m4) return m4[1];
+  return null;
+}
+
+function isDatedOrLatestModelId(id: string): boolean {
+  return (
+    stripDateSnapshotSuffix(id) !== null ||
+    (id.length > 7 && id.toLowerCase().endsWith("-latest"))
+  );
+}
+
+function canonicalProviderModelKey(id: string): string {
+  const unprefixed = KNOWN_VENDOR_PREFIX_RE.exec(id)?.[1] ?? id;
+  const base =
+    unprefixed.length > 7 && unprefixed.toLowerCase().endsWith("-latest")
+      ? unprefixed.slice(0, -7)
+      : (stripDateSnapshotSuffix(unprefixed) ?? unprefixed);
+  return base.toLowerCase().replace(/[_.]/g, "-");
+}
+
+function normalizeModelDisplayName(name: string): string {
+  return String(name || "")
+    .toLowerCase()
+    .replace(/[-_\s]+/g, " ")
+    .trim();
+}
+
+function explicitHumanModelName(id: string, model: Record<string, any>): string | null {
+  const raw = typeof model?.name === "string" ? model.name.trim() : "";
+  if (!raw || raw.toLowerCase() === id.toLowerCase()) return null;
+  return raw;
+}
+
+function backfillDuplicateModelFields(
+  winner: Record<string, any>,
+  loser: Record<string, any>,
+): Record<string, any> {
+  const next: Record<string, any> = { ...loser, ...winner };
+  if (isPlainRecord(loser.limit) || isPlainRecord(winner.limit)) {
+    next.limit = {
+      ...(isPlainRecord(loser.limit) ? loser.limit : {}),
+      ...(isPlainRecord(winner.limit) ? winner.limit : {}),
+    };
+  }
+  if (isPlainRecord(loser.options) || isPlainRecord(winner.options)) {
+    next.options = {
+      ...(isPlainRecord(loser.options) ? loser.options : {}),
+      ...(isPlainRecord(winner.options) ? winner.options : {}),
+    };
+  }
+  if (
+    (!isPlainRecord(winner.variants) || !Object.keys(winner.variants).length) &&
+    isPlainRecord(loser.variants) &&
+    Object.keys(loser.variants).length > 0 &&
+    winner.reasoning !== false &&
+    winner.options?.supportsReasoningEffort !== false
+  ) {
+    next.variants = loser.variants;
+  }
+  const winHasManualContext =
+    winner.contextSource !== "catalog" &&
+    Boolean(winner.limit?.context || winner.contextWindow);
+  if (winHasManualContext && winner.contextSource === undefined) {
+    delete next.contextSource;
+  }
+  return next;
+}
+
+/**
+ * Deduplicate same-provider rolling aliases vs date-snapshot / vendor-prefixed / case-variant duplicates
+ * (e.g. `deepseek-v4.1-flash` + `deepseek-v4.1-flash-1214` both named `DeepSeek V4.1 Flash 1214`)
+ * while keeping genuinely distinct models/tiers and preserving user custom overrides & active selections.
+ */
+export function dedupeProviderModels(
+  models: Record<string, any> = {},
+  opts?: { selectedIds?: ReadonlySet<string> },
+): Record<string, any> {
+  const selectedIds = opts?.selectedIds;
+  const hasUserCustomization = (m: Record<string, any>) =>
+    Boolean(
+      m.reasoningEffortOverride ||
+        normalizeReasoningEfforts(m.reasoningEfforts).length > 0 ||
+        (isPlainRecord(m.cost) && Object.keys(m.cost).length > 0) ||
+        (m.contextSource !== "catalog" && (m.limit?.context || m.contextWindow)),
+    );
+  const scoreEntry = (id: string, m: Record<string, any>): number[] => [
+    selectedIds?.has(id) ? 1 : 0,
+    hasUserCustomization(m) ? 1 : 0,
+    m.localModel ? 0 : 1,
+    explicitHumanModelName(id, m) ? 1 : 0,
+    isDatedOrLatestModelId(id) ? 0 : 1,
+    id.includes("/") ? 0 : 1,
+    isPlainRecord(m.variants) ? Object.keys(m.variants).length : 0,
+    Number(m.limit?.output || m.maxOutputTokens || 0),
+  ];
+  const isBetterScore = (a: number[], b: number[]): boolean => {
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return a[i] > b[i];
+    }
+    return false;
+  };
+  const areDuplicates = (
+    idA: string,
+    mA: Record<string, any>,
+    idB: string,
+    mB: Record<string, any>,
+  ): boolean => {
+    if (idA === "codebuddy" || idA === "workbuddy" || idB === "codebuddy" || idB === "workbuddy") {
+      return false;
+    }
+    if (selectedIds?.has(idA) && selectedIds?.has(idB)) {
+      return false;
+    }
+    if (idA.toLowerCase() === idB.toLowerCase()) return true;
+    const ctxA = Number(mA.limit?.context || mA.contextWindow || 200000);
+    const ctxB = Number(mB.limit?.context || mB.contextWindow || 200000);
+    const dispA = normalizeModelDisplayName(mA.name || idA);
+    const dispB = normalizeModelDisplayName(mB.name || idB);
+    if ((mA.localModel === idB || mB.localModel === idA) && ctxA === ctxB && dispA === dispB) {
+      return true;
+    }
+    if (canonicalProviderModelKey(idA) !== canonicalProviderModelKey(idB)) {
+      return false;
+    }
+    const humanA = explicitHumanModelName(idA, mA);
+    const humanB = explicitHumanModelName(idB, mB);
+    if (humanA && humanB) {
+      return normalizeModelDisplayName(humanA) === normalizeModelDisplayName(humanB);
+    }
+    if (Boolean(humanA) !== Boolean(humanB)) {
+      return isDatedOrLatestModelId(idA) !== isDatedOrLatestModelId(idB);
+    }
+    return false;
+  };
+
+  const kept: Array<{ id: string; model: Record<string, any> }> = [];
+  for (const [id, rawModel] of Object.entries(models)) {
+    const model = isPlainRecord(rawModel) ? rawModel : {};
+    const hitIndex = kept.findIndex((entry) => areDuplicates(entry.id, entry.model, id, model));
+    if (hitIndex < 0) {
+      kept.push({ id, model });
+      continue;
+    }
+    const existing = kept[hitIndex];
+    if (isBetterScore(scoreEntry(id, model), scoreEntry(existing.id, existing.model))) {
+      kept[hitIndex] = {
+        id,
+        model: backfillDuplicateModelFields(model, existing.model),
+      };
+    } else {
+      kept[hitIndex] = {
+        id: existing.id,
+        model: backfillDuplicateModelFields(existing.model, model),
+      };
+    }
+  }
+  return Object.fromEntries(kept.map((entry) => [entry.id, entry.model]));
 }

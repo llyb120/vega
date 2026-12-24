@@ -1,4 +1,5 @@
 import builtinModelCapabilities from "../../shared/builtin-model-capabilities.json";
+import { stripDateSnapshotSuffix } from "../../shared/reasoning-efforts";
 import { resolveEffectiveProtocol } from "../../shared/user-config";
 import { assert, object, type Obj } from "./util";
 
@@ -433,7 +434,53 @@ export function convertCatalog(
       if (!m.limit?.[key] && base.limit?.[key])
         m.limit = { ...m.limit, [key]: base.limit[key] };
   }
-  return enrichBuiltinModelCapabilities(out, { skipReasoningIds });
+  const enriched = enrichBuiltinModelCapabilities(out, { skipReasoningIds });
+  if (preset === "opendesign") alignOpendesignEco(enriched);
+  return enriched;
+}
+
+/**
+ * OpenDesign's `deepseek-v4.1-flash-eco` (and date snapshots like `-eco-1214`) shares `deepseek-v4.1-flash`
+ * capabilities while upstream `/models` omits its display name, vision modality, and reasoning variants.
+ */
+export function alignOpendesignEco(models: Obj): Obj {
+  if (!models || typeof models !== "object") return models;
+  const baseKey =
+    Object.keys(models).find((k) => k.toLowerCase() === "deepseek-v4.1-flash") ||
+    Object.keys(models).find(
+      (k) => stripDateSnapshotSuffix(k)?.toLowerCase() === "deepseek-v4.1-flash",
+    );
+  const base = baseKey ? models[baseKey] : undefined;
+  if (!base || typeof base !== "object") return models;
+  for (const key of Object.keys(models)) {
+    const isEco =
+      key.toLowerCase() === "deepseek-v4.1-flash-eco" ||
+      stripDateSnapshotSuffix(key)?.toLowerCase() === "deepseek-v4.1-flash-eco";
+    if (!isEco) continue;
+    const current = models[key];
+    if (!current || typeof current !== "object") continue;
+    const existingName = typeof current.name === "string" ? current.name.trim() : "";
+    const keepName =
+      existingName && existingName.toLowerCase() !== key.toLowerCase()
+        ? existingName
+        : "DeepSeek V4.1 Flash Eco";
+    models[key] = {
+      ...structuredClone(base),
+      ...current,
+      name: keepName,
+      modalities: current.modalities ?? (base.modalities ? structuredClone(base.modalities) : undefined),
+      reasoning: current.reasoning ?? base.reasoning,
+      variants:
+        current.variants && Object.keys(current.variants).length
+          ? current.variants
+          : base.variants
+            ? structuredClone(base.variants)
+            : undefined,
+      options: { ...(base.options ? structuredClone(base.options) : {}), ...(current.options || {}) },
+      limit: { ...(base.limit ? structuredClone(base.limit) : {}), ...(current.limit || {}) },
+    };
+  }
+  return models;
 }
 
 /**
