@@ -77,6 +77,7 @@ export type ReviewAttempt = {
   outcome: "received" | "reused" | "failed" | "cancelled" | "first_output" | "idle" | "total" | "handoff" | "upstream_timeout";
 };
 type Progress = {
+  section?: number;
   turn?: ReviewTurn;
   formatHistory?: ReviewTurn["history"];
   referenceRepair?: true;
@@ -233,6 +234,7 @@ export class ReviewRequests {
     };
     let timer = setTimeout(checkIdle, IDLE_MS);
     const progress: Progress = {
+      section,
       ...(turn && { turn }),
       ...(formatHistory && { formatHistory }),
       ...(referenceRepair && { referenceRepair: true }),

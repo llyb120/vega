@@ -3,6 +3,7 @@ import { activeBotMember, taskConversationUser } from "./bot-sharing";
 import { correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
 import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { tracedFlowCall } from "./flow-calls";
+import { saveFlowAuditEnd, saveFlowAuditStart, type AuditCallMode, type FlowAuditStored } from "./flow-audit";
 import { availableParallelism } from "node:os";
 import { BrowserCapacity } from "./browser-capacity";
 import { browserObservations, DeliveryReview, CODING_PREVIEW_RULES, DELIVERY_REVIEW_RULES, CODING_PREVIEW_TEXT_RULES, DELIVERY_REVIEW_TEXT_RULES, isWorkReceipt } from "./delivery-review";
@@ -2945,17 +2946,69 @@ export class Engine {
           const rules = sessionUsesModelText(session)
             ? (repair ? REFERENCE_REPAIR_TEXT_RULES : previewOnly ? CODING_PREVIEW_TEXT_RULES : DELIVERY_REVIEW_TEXT_RULES)
             : (repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : DELIVERY_REVIEW_RULES);
+          const auditMode: AuditCallMode = repair
+            ? "reference_repair"
+            : previewOnly
+              ? "preview"
+              : progress.turn?.read
+                ? "read_continuation"
+                : "review";
+          const priorHistory = progress.turn?.history ?? progress.formatHistory;
+          let trackedAudit: FlowAuditStored | undefined;
           const reply = await tracedFlowCall(this.store, key, "audit", signal,
-            retry, () => emit("flow_changed"), () => this.providers.chat(
-              judge,
-              progress.turn ? rules + "\n" + REVIEW_SESSION_RULES : rules,
-              messages, [], signal, progress.emit, "",
-              (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : progress.turn ? "audit-session:" : "audit:") + session!.promptCacheKey,
-              false, usageScope(session!), previewOnly ? "delivery-preview" : "delivery-review",
-            ));
+            retry, () => emit("flow_changed"), async (_attach, callId) => {
+              trackedAudit = await saveFlowAuditStart(this.store, key, callId, {
+                mode: auditMode,
+                section: progress.section,
+                readStep: progress.turn?.read,
+                retry,
+                backup: Boolean(progress.backupModel),
+                recoveryHint: progress.recoveryHint,
+                judge,
+                input,
+                history: priorHistory,
+                redact,
+              });
+              try {
+                return await this.providers.chat(
+                  judge,
+                  progress.turn ? rules + "\n" + REVIEW_SESSION_RULES : rules,
+                  messages, [], signal, progress.emit, "",
+                  (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : progress.turn ? "audit-session:" : "audit:") + session!.promptCacheKey,
+                  false, usageScope(session!), previewOnly ? "delivery-preview" : "delivery-review",
+                );
+              } catch (err) {
+                await saveFlowAuditEnd(this.store, key, trackedAudit, {
+                  status: signal.aborted ? "stopped" : "failed",
+                  error: err,
+                  judge,
+                  redact,
+                });
+                throw err;
+              }
+            });
           if (reply.usage?.output) progress.emit("review_usage", reply.usage.output);
-          if (!reply.text?.trim()) throw new ProviderError("Empty review", 0, "empty",
-            { emptyKind: reply.thinking?.trim() || reply.usage?.output ? "silent_thinking" : "zero_output" });
+          if (!reply.text?.trim()) {
+            const emptyErr = new ProviderError("Empty review", 0, "empty",
+              { emptyKind: reply.thinking?.trim() || reply.usage?.output ? "silent_thinking" : "zero_output" });
+            await saveFlowAuditEnd(this.store, key, trackedAudit, {
+              status: "failed",
+              thinking: reply.thinking,
+              usage: reply.usage,
+              error: emptyErr,
+              judge,
+              redact,
+            });
+            throw emptyErr;
+          }
+          await saveFlowAuditEnd(this.store, key, trackedAudit, {
+            status: "returned",
+            thinking: reply.thinking,
+            reply: reply.text,
+            usage: reply.usage,
+            judge,
+            redact,
+          });
           return reply.text;
         };
         tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, ask, redact, auditModel, auditBackup);

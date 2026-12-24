@@ -1338,7 +1338,7 @@ export class Store {
     for (const s of await this.sessionFamily(key)) {
       this.rowCache.delete(s.id);
       await this.deleteDynamicPrompts(s.id);
-      await this.run("DELETE FROM objects WHERE kind=? OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + s.id, s.id);
+      await this.run("DELETE FROM objects WHERE kind IN (?,?) OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + s.id, "flow-audit:" + s.id, s.id);
       await this.remove(MSG_UPDATES_KIND, s.id);
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
       if ((s.asyncCoordinator || s.codingAdvisersV1) && !s.phaseRole) await this.remove("task-advisors", s.id);
@@ -1361,7 +1361,7 @@ export class Store {
       // 已读位置是按 seq 记的：新历史从 1 重新数，旧位置留着会让以后的未读永远算成 0。
       await this.run("DELETE FROM objects WHERE kind='read' AND id LIKE ?", "%/" + key);
       await this.remove("context-state", key);
-      await this.run("DELETE FROM objects WHERE kind=? OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + key, key);
+      await this.run("DELETE FROM objects WHERE kind IN (?,?) OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + key, "flow-audit:" + key, key);
       await this.remove(MSG_UPDATES_KIND, key);
       if (existing.phaseRole) await this.remove(TASK_BRIEF_KIND, key);
       if ((existing.asyncCoordinator || existing.codingAdvisersV1) && !existing.phaseRole) await this.remove("task-advisors", key);

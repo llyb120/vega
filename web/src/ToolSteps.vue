@@ -11,6 +11,8 @@ const props = defineProps({
   live: { type: Boolean, default: false },
   expandAll: { type: Boolean, default: undefined },
   expandVersion: { type: Number, default: 0 },
+  focusSeq: { type: Number, default: 0 },
+  focusVersion: { type: Number, default: 0 },
   errorsOnly: { type: Boolean, default: false },
   debug: { type: Boolean, default: false },
 });
@@ -79,6 +81,22 @@ const groups = computed(() => {
 });
 
 const isStepOpen = (key) => (key in stepOverrides.value ? stepOverrides.value[key] : stepsDefaultOpen.value);
+watch(
+  () => [props.focusSeq, props.focusVersion],
+  ([seq]) => {
+    if (!(seq > 0)) return;
+    if (!allItems.value.some((m) => Number(m?.seq) === seq)) return;
+    expanded.value = true;
+    const nextOverrides = { ...stepOverrides.value };
+    for (const group of groups.value) {
+      for (const m of group.items) {
+        if (Number(m?.seq) === seq) nextOverrides[m._key] = true;
+      }
+    }
+    stepOverrides.value = nextOverrides;
+  },
+  { immediate: true },
+);
 function onStepToggle(key, isOpen) {
   if (isStepOpen(key) === isOpen) return;
   stepOverrides.value = { ...stepOverrides.value, [key]: isOpen };
@@ -133,13 +151,14 @@ function onImageClick(event) {
           <details
             v-if="m.role === 'thought'"
             class="reasoning tool-thought"
+            :data-msg-seq="m.seq || undefined"
             :open="isStepOpen(m._key)"
             @toggle="onStepToggle(m._key, $event.target.open)"
           >
             <summary>思考过程</summary>
             <pre v-if="isStepOpen(m._key)">{{ m.text }}</pre>
           </details>
-          <div v-else-if="m.active || m.pending" class="tool-step" :class="{ active: m.active, pending: m.pending && !m.active }">
+          <div v-else-if="m.active || m.pending" class="tool-step" :class="{ active: m.active, pending: m.pending && !m.active }" :data-msg-seq="m.seq || undefined">
             <span class="step-icon" aria-hidden="true">{{ m._icon }}</span>
             <span v-if="m._target" class="step-target" :class="m._target.side">{{ m._target.label }}</span>
             <span class="step-name" :title="m._caption">{{ m._caption }}</span>
@@ -150,6 +169,7 @@ function onImageClick(event) {
             v-else
             class="tool-step"
             :class="{ failed: m.error }"
+            :data-msg-seq="m.seq || undefined"
             :open="isStepOpen(m._key)"
             @toggle="onStepToggle(m._key, $event.target.open)"
           >

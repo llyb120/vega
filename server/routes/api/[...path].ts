@@ -4,6 +4,7 @@ import {
   getShare, memberPermissions, sharedTask, tagCommand, taskCreator, taskTag, type BotShare,
 } from "../../core/bot-sharing";
 import { readFlowCalls } from "../../core/flow-calls";
+import { buildFlowCallSummaries, readFlowCallDetail } from "../../core/flow-audit";
 import { conversationArtifacts } from "../../core/conversation-artifacts";
 import { updateEmployeeAvatar, updateUserAvatar } from "../../core/employee-avatar";
 import { employeeMoodWeather } from "../../core/soul";
@@ -442,14 +443,22 @@ function slimMessage(message: Record<string, any>) {
 async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: Session, query: URLSearchParams, canWrite: boolean, viewer: User) {
   const store = engine.store, key = session.id;
   const isAdmin = viewer.role === "admin";
+  const parentId = session.phaseParent || (session.phaseRole ? session.stageSource : undefined);
+  const rootId = parentId || key;
+  const flowCallQuery = query.get("flowCall")?.trim();
+  if (flowCallQuery) {
+    check(Boolean(session.taskId || session.phaseRole), 404, "未找到该调用记录");
+    const rootSession = rootId === key ? session : await store.session(rootId).catch(() => session);
+    const detail = await readFlowCallDetail(store, rootSession, flowCallQuery, viewer);
+    check(detail, 404, "未找到该调用记录");
+    return detail;
+  }
   // Full session export (unpaginated): include isolated child phase transcripts alongside the coordinator transcript.
   const fullExport = !query.has("limit") && !query.has("before") && !query.has("after");
   const isBeforePage = query.has("before");
   const isWorkSession = Boolean(session.taskId || session.employeeId || session.groupId || session.phaseRole);
   const needContext = query.get("context") === "1" || (fullExport || (!query.has("after") && !isBeforePage && !isWorkSession));
   const needFolds = fullExport || (!isBeforePage && !isWorkSession);
-  const parentId = session.phaseParent || (session.phaseRole ? session.stageSource : undefined);
-  const rootId = parentId || key;
   const [history, parent, siblings, brief, foldRows, context, flow] = await Promise.all([
     chatHistory(store, key, query),
     !isBeforePage && parentId && parentId !== key ? store.session(parentId).catch(() => undefined) : Promise.resolve(undefined),
@@ -507,11 +516,14 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
     ? rawMessages
     : rawMessages.map((m) => redactMessageForViewer(m, false, { ownerId: session.ownerId, viewerId: viewer.id }));
   const outSession = fullExport ? session : slimSession(session);
+  const flowWithSummaries = flow?.calls.length
+    ? { ...flow, summaries: await buildFlowCallSummaries(store, parent || session, flow.calls) }
+    : undefined;
   return {
     session: isAdmin ? outSession : redactSessionForViewer(outSession, false, viewer.id),
     parentSession: parent ? { id: parent.id, title: parent.title || "主会话", status: engine.active.has(parent.id) ? "running" : "idle", executionTarget: parent.localAgent ? "client" : "cloud", ...(parent.clientName ? { clientName: parent.clientName } : {}) } : undefined,
     agentSessions,
-    ...(flow?.calls.length && { flow }),
+    ...(flowWithSummaries && { flow: flowWithSummaries }),
     ...(phaseTranscripts ? { phaseTranscripts } : {}),
     canWrite,
     ...history,

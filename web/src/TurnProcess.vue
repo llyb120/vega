@@ -7,6 +7,8 @@ const props = defineProps({
   running: { type: Boolean, default: false },
   expandAll: { type: Boolean, default: undefined },
   expandVersion: { type: Number, default: 0 },
+  focusSeq: { type: Number, default: 0 },
+  focusVersion: { type: Number, default: 0 },
 });
 const expanded = ref(!!props.expandAll);
 watch(
@@ -14,6 +16,15 @@ watch(
   ([next]) => {
     if (next !== undefined) expanded.value = !!next;
   },
+);
+watch(
+  () => [props.focusSeq, props.focusVersion],
+  ([seq]) => {
+    if (seq > 0 && props.messages.some((m) => Number(m?.seq) === seq)) {
+      expanded.value = true;
+    }
+  },
+  { immediate: true },
 );
 const stats = computed(() => turnStats(props.messages, props.startedAt));
 const rate = computed(() => {

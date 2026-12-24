@@ -3,6 +3,7 @@ import { flowCallStages } from "./stage-flow.js";
 import { liveRead } from "./live-read.js";
 import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import ConversationTimeline from "./ConversationTimeline.vue";
+import FlowCallDetailView from "./FlowCallDetailView.vue";
 import { executionErrorSummary, executionMessage } from "./conversation.js";
 import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
@@ -44,7 +45,14 @@ const session = makeShallowRef(null),
   error = ref("");
 const transcript = ref(null);
 const selectedRunId = ref("");
+const selectedFlowCallId = ref("");
+const flowCallDetail = makeShallowRef(null);
+const flowCallBusy = ref(false);
+const flowCallError = ref("");
+const focusedSeq = ref(0);
+const focusVersion = ref(0);
 let version = 0, refreshVersion = 0, activeSession = "", ready = false;
+let flowDetailAbort = null, flowDetailReq = 0;
 let pendingJumpSession = "", pendingJumpSeq = 0;
 const OLDER_THRESHOLD = 600;
 const MAX_FILL_PAGES = 10;
@@ -123,28 +131,120 @@ async function jumpToMessageSeq(targetSeq, reqVersion = version) {
     pages++;
     if (messages.value[0]?.seq === first) break;
   }
+  focusedSeq.value = targetSeq;
+  focusVersion.value++;
+  await nextTick();
   await nextTick();
   if (reqVersion !== version || !transcript.value) return;
   const el = transcript.value;
   if (typeof el.querySelectorAll !== "function") return;
-  const nodes = Array.from(el.querySelectorAll("[data-start-seq], [data-msg-seq]"));
-  if (!nodes.length) return;
+  const msgNodes = Array.from(el.querySelectorAll("[data-msg-seq]"));
   let target = null;
-  for (const node of nodes) {
-    const seq = Number(node.getAttribute("data-start-seq") || node.getAttribute("data-msg-seq") || 0);
+  for (const node of msgNodes) {
+    const seq = Number(node.getAttribute("data-msg-seq") || 0);
     if (seq >= targetSeq) {
       target = node;
       break;
     }
     if (seq > 0) target = node;
   }
+  if (!target) {
+    const turnNodes = Array.from(el.querySelectorAll("[data-start-seq]"));
+    for (const node of turnNodes) {
+      const seq = Number(node.getAttribute("data-start-seq") || 0);
+      if (seq >= targetSeq) {
+        target = node;
+        break;
+      }
+      if (seq > 0) target = node;
+    }
+  }
   if (target && typeof target.scrollIntoView === "function") {
     target.scrollIntoView({ block: "start", behavior: "auto" });
   }
 }
+async function loadFlowCallDetail(flowCallId = selectedFlowCallId.value, { silent = false } = {}) {
+  const normalized = String(flowCallId || "").trim();
+  const rawCallId = normalized.replace(/^flow:/, "");
+  if (!rawCallId || !props.sessionId) return;
+  flowDetailAbort?.abort();
+  const ctrl = new AbortController();
+  flowDetailAbort = ctrl;
+  const reqId = ++flowDetailReq;
+  if (!silent) flowCallBusy.value = true;
+  flowCallError.value = "";
+  try {
+    const detail = await props.api(
+      sessionPath() + "?flowCall=" + encodeURIComponent(rawCallId),
+      "GET",
+      undefined,
+      { signal: ctrl.signal, priority: "high" },
+    );
+    if (ctrl.signal.aborted || reqId !== flowDetailReq || selectedFlowCallId.value !== normalized) return;
+    flowCallDetail.value = detail;
+  } catch (e) {
+    if (!ctrl.signal.aborted && reqId !== flowDetailReq) return;
+    if (!ctrl.signal.aborted && selectedFlowCallId.value === normalized && (!silent || !e?.network)) {
+      flowCallError.value = e?.message || "读取交付审计详情失败";
+    }
+  } finally {
+    if (reqId === flowDetailReq) flowCallBusy.value = false;
+  }
+}
+function openFlowCall(flowCallId) {
+  const id = String(flowCallId || "").trim();
+  if (!id) return;
+  if (selectedFlowCallId.value !== id) {
+    selectedFlowCallId.value = id;
+    flowCallDetail.value = null;
+    flowCallError.value = "";
+    if (transcript.value) transcript.value.scrollTop = 0;
+  }
+  if (typeof window !== "undefined" && window.innerWidth <= 960) {
+    flowOpen.value = false;
+  }
+  void loadFlowCallDetail(id);
+}
+function closeFlowCallView() {
+  flowDetailAbort?.abort();
+  flowDetailAbort = null;
+  flowDetailReq++;
+  selectedFlowCallId.value = "";
+  flowCallDetail.value = null;
+  flowCallBusy.value = false;
+  flowCallError.value = "";
+}
+function backToMainFromFlowCall() {
+  const rootId = flowCallDetail.value?.rootSessionId || record.value?.parentSession?.id || session.value?.id || props.sessionId;
+  closeFlowCallView();
+  if (rootId && rootId !== props.sessionId) {
+    emit("open", rootId);
+  }
+}
+function onHeaderBack() {
+  if (selectedFlowCallId.value) {
+    closeFlowCallView();
+    return;
+  }
+  emit("back");
+}
+function onRefreshClick() {
+  if (selectedFlowCallId.value) {
+    void loadFlowCallDetail(selectedFlowCallId.value);
+  }
+  void refresh();
+}
 function onOpenStage(sessionId, meta) {
+  if (meta?.flowCallId) {
+    openFlowCall(meta.flowCallId);
+    return;
+  }
+  closeFlowCallView();
   const targetSession = sessionId || meta?.sessionId;
   if (!targetSession) return;
+  if (typeof window !== "undefined" && window.innerWidth <= 960) {
+    flowOpen.value = false;
+  }
   selectedRunId.value = meta?.runId || "";
   const seq = Number.isFinite(meta?.startMsgSeq) && meta.startMsgSeq > 0 ? meta.startMsgSeq : 0;
   if (targetSession === props.sessionId) {
@@ -161,6 +261,8 @@ const sessionReads = liveRead(refresh);
 async function refresh(signal) {
   if (activeSession !== props.sessionId) {
     activeSession = props.sessionId;
+    closeFlowCallView();
+    focusedSeq.value = 0;
     if (pendingJumpSession !== props.sessionId) {
       selectedRunId.value = "";
       pendingJumpSession = "";
@@ -344,7 +446,7 @@ const stages = computed(() => {
       phaseSeq: null,
       status: main.id === current.id ? (running.value ? "running" : "idle") : main.status,
       updated: main.createdAt || main.updated || 0,
-      current: main.id === current.id,
+      current: !selectedFlowCallId.value && main.id === current.id,
     });
   }
   const phaseRoleLabel = (role) =>
@@ -389,7 +491,7 @@ const stages = computed(() => {
       phaseSeq: Number.isFinite(phase.phaseSeq) ? phase.phaseSeq : null,
       status: phase.id === current.id ? (running.value ? "running" : phase.status) : phase.status,
       updated: phase.updated || phase.createdAt || 0,
-      current: phase.id === current.id,
+      current: !selectedFlowCallId.value && phase.id === current.id,
     });
   }
   if (current.phaseRole && !items.some((item) => item.id === current.id)) {
@@ -407,7 +509,7 @@ const stages = computed(() => {
       phaseSeq: Number.isFinite(current.phaseSeq) ? current.phaseSeq : null,
       status: running.value ? "running" : "idle",
       updated: current.createdAt || 0,
-      current: true,
+      current: !selectedFlowCallId.value,
     });
   }
   const childSessionIds = new Set(items.filter((item) => item.kind !== "main").map((item) => item.id));
@@ -420,19 +522,36 @@ const stages = computed(() => {
   const extraCalls = flowCallStages(rec.flow)
     .filter((fc) => !(fc.sessionId && childSessionIds.has(fc.sessionId)))
     .map((fc) => {
-      if ((fc.kind === "planner" || fc.kind === "verifier") && Number.isFinite(fc.anchor)) {
+      let enriched = fc;
+      if (!fc.preview && (fc.kind === "planner" || fc.kind === "verifier") && Number.isFinite(fc.anchor)) {
         const hit = adviceByRole.find((a) => a.role === fc.kind && a.seq >= fc.anchor && a.seq <= fc.anchor + 4);
         if (hit) {
-          return { ...fc, jumpSeq: hit.seq, preview: hit.text.slice(0, 260) };
+          enriched = { ...fc, jumpSeq: hit.seq, preview: hit.text.slice(0, 260) };
         }
       }
-      return fc;
+      return {
+        ...enriched,
+        current: selectedFlowCallId.value === fc.id,
+      };
     });
   return items.concat(extraCalls);
 });
+const selectedFlowCallStage = computed(() =>
+  selectedFlowCallId.value ? stages.value.find((s) => s.flowCall && s.id === selectedFlowCallId.value) || null : null,
+);
 watch(
   () => [props.sessionId, props.revision],
-  () => void sessionReads(sessionPath()),
+  () => {
+    void sessionReads(sessionPath());
+    if (
+      selectedFlowCallId.value &&
+      (selectedFlowCallStage.value?.status === "running" ||
+        flowCallDetail.value?.call?.status === "running" ||
+        !flowCallDetail.value?.submission?.resultSeq)
+    ) {
+      void loadFlowCallDetail(selectedFlowCallId.value, { silent: true });
+    }
+  },
   { immediate: true },
 );
 watch(() => props.model, async (model) => {
@@ -441,19 +560,25 @@ watch(() => props.model, async (model) => {
   await nextTick();
   if (el === transcript.value && model === props.model) el.scrollTop = el.scrollHeight;
 });
-onBeforeUnmount(() => { sessionReads.cancel(); version++; });
+onBeforeUnmount(() => { sessionReads.cancel(); flowDetailAbort?.abort(); version++; });
 </script>
 <template>
-  <PageHeader class="record-header" :title="session?.title || '热心市民会话记录'" :subtitle="debug ? '调试会话' : (session?.phaseRole ? '阶段子记录' : '只读执行记录')" :back="backLabel || (debug ? '调试会话' : '返回工作区')" @back="emit('back')">
-    <template #title-extra><span :class="['badge', running ? 'info' : '']"><span v-if="running" class="dot info pulse"></span>{{ running ? "执行中" : "执行记录" }}</span></template>
+  <PageHeader
+    class="record-header"
+    :title="selectedFlowCallStage ? `${selectedFlowCallStage.title}详情` : (session?.title || '热心市民会话记录')"
+    :subtitle="selectedFlowCallStage ? (session?.title || '只读审计记录') : (debug ? '调试会话' : (session?.phaseRole ? '阶段子记录' : '只读执行记录'))"
+    :back="selectedFlowCallId ? '返回会话记录' : (backLabel || (debug ? '调试会话' : '返回工作区'))"
+    @back="onHeaderBack"
+  >
+    <template #title-extra><span :class="['badge', (selectedFlowCallStage ? selectedFlowCallStage.status === 'running' : running) ? 'info' : '']"><span v-if="selectedFlowCallStage ? selectedFlowCallStage.status === 'running' : running" class="dot info pulse"></span>{{ (selectedFlowCallStage ? selectedFlowCallStage.status === "running" : running) ? "执行中" : (selectedFlowCallStage ? "调用详情" : "执行记录") }}</span></template>
     <div class="record-filters" role="group" aria-label="执行记录视图选项">
-      <button v-if="messages.length" type="button" class="sm" :aria-pressed="expandAll" :title="expandAll ? '收起全部过程与工具步骤' : '展开全部过程与工具步骤'" @click="toggleExpandAll">{{ expandAll ? "全部收起" : "全部展开" }}</button>
-      <button v-if="messages.length" type="button" class="sm" :class="{ active: errorsOnly }" :aria-pressed="errorsOnly" :title="errorSummary || '仅显示失败/报错项'" @click="errorsOnly = !errorsOnly">仅看错误<span v-if="errorCount" class="stage-badge err">{{ errorCount }}</span></button>
+      <button v-if="selectedFlowCallId || messages.length" type="button" class="sm" :aria-pressed="expandAll" :title="expandAll ? '收起全部过程与工具步骤' : '展开全部过程与工具步骤'" @click="toggleExpandAll">{{ expandAll ? "全部收起" : "全部展开" }}</button>
+      <button v-if="!selectedFlowCallId && messages.length" type="button" class="sm" :class="{ active: errorsOnly }" :aria-pressed="errorsOnly" :title="errorSummary || '仅显示失败/报错项'" @click="errorsOnly = !errorsOnly">仅看错误<span v-if="errorCount" class="stage-badge err">{{ errorCount }}</span></button>
       <button v-if="stages.length > 1" type="button" class="sm" :aria-pressed="flowOpen" title="切换右侧执行流程树" aria-label="切换执行流程树" @click="flowOpen = !flowOpen"><Icon name="graph" :size="14" /><span class="hide-mobile">流程树</span><span class="stage-badge">{{ stages.length }}</span></button>
-      <button v-if="debug" type="button" class="sm" :aria-pressed="raw" :aria-label="raw ? '整理视图' : '原始消息'" @click="raw = !raw"><Icon name="code" :size="14" /><span class="hide-mobile">{{ raw ? '整理视图' : '原始消息' }}</span></button>
+      <button v-if="debug && !selectedFlowCallId" type="button" class="sm" :aria-pressed="raw" :aria-label="raw ? '整理视图' : '原始消息'" @click="raw = !raw"><Icon name="code" :size="14" /><span class="hide-mobile">{{ raw ? '整理视图' : '原始消息' }}</span></button>
     </div>
     <button v-if="debug || admin" type="button" class="sm" :disabled="exporting || !record" title="导出该会话的全部记录（JSON）" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" /><span>{{ exporting ? '导出中…' : '导出' }}<span v-if="!exporting" class="hide-mobile">会话</span></span></button>
-    <button type="button" class="sm" :disabled="busy" title="刷新记录" aria-label="刷新记录" @click="refresh"><Icon name="refresh" :size="14" /><span class="hide-mobile">刷新记录</span></button>
+    <button type="button" class="sm" :disabled="busy || flowCallBusy" title="刷新记录" aria-label="刷新记录" @click="onRefreshClick"><Icon name="refresh" :size="14" /><span class="hide-mobile">刷新记录</span></button>
   </PageHeader>
   <div class="session-body">
     <section
@@ -464,6 +589,23 @@ onBeforeUnmount(() => { sessionReads.cancel(); version++; });
       @scroll.passive="onScroll"
     >
     <div class="session-inner">
+    <FlowCallDetailView
+      v-if="selectedFlowCallId"
+      :detail="flowCallDetail"
+      :fallback-stage="selectedFlowCallStage"
+      :busy="flowCallBusy"
+      :error="flowCallError"
+      :archive-base="archiveBase"
+      :expand-all="expandAll"
+      :expand-version="expandVersion"
+      :debug="debug"
+      :format-attempt="reviewTiming"
+      @back-to-main="backToMainFromFlowCall"
+      @jump-to-seq="(sid, seq) => onOpenStage(sid, { runId: sid, sessionId: sid, startMsgSeq: seq })"
+      @select-call="openFlowCall"
+      @retry="loadFlowCallDetail(selectedFlowCallId)"
+    />
+    <template v-else>
     <p v-if="errorsOnly && errorSummary" class="callout info session-note" role="status">已加载记录中有{{ errorSummary }}</p>
     <p class="callout info session-note"><Icon name="lock" :size="14" /><span>只读执行记录；如需补充、审批或续做，请返回这位热心市民的工作区。这里不能输入或重放操作。<template v-if="debug || admin">导出该会话截至导出时的全部原始消息、阶段索引、工具参数与本地路径，分享前请脱敏；图片仅保留引用。</template></span></p>
     <dl v-if="debug && session" class="debug-metadata"><dt>Session ID</dt><dd>{{ session.id }}</dd><dt>热心市民 / 任务</dt><dd>{{ session.employeeId }} / {{ session.taskId || '沟通会话' }}</dd><dt>会话场景</dt><dd>{{ session.scene || 'lightweight' }}</dd><dt>执行位置</dt><dd>{{ session.localAgent ? (session.clientName || session.clientId) : '服务端' }} · {{ session.cwd }}</dd></dl>
@@ -485,6 +627,8 @@ onBeforeUnmount(() => { sessionReads.cancel(); version++; });
       :archive-base="archiveBase"
       :expand-all="expandAll"
       :expand-version="expandVersion"
+      :focus-seq="focusedSeq"
+      :focus-version="focusVersion"
       :errors-only="errorsOnly"
       :debug="debug"
       @open="emit('open', $event)"
@@ -581,6 +725,7 @@ onBeforeUnmount(() => { sessionReads.cancel(); version++; });
     <p v-if="!busy && !messages.length && !error" class="empty-card">
       还没有执行记录
     </p>
+    </template>
     </div>
     </section>
     <StageFlowTree

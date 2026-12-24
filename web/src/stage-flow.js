@@ -47,20 +47,32 @@ const CALL_STATE = { running: "调用中", returned: "已返回", failed: "调�
 
 // These nodes are observations, not child sessions. Labels are chosen locally from fixed codes.
 export function flowCallStages(flow) {
+  const summaries = flow?.summaries && typeof flow.summaries === "object" ? flow.summaries : null;
   return (flow?.calls || []).flatMap(c => {
     if (!["planner","verifier","precheck","audit"].includes(c?.role) || !Object.hasOwn(CALL_STATE,c.status)) return [];
+    const summary = summaries?.[c.id] || null;
     const label = ROLE_SEARCH_LABELS[c.role], state = CALL_STATE[c.status], started = formatStageTime(c.at);
     const ms = c.endedAt - c.at;
     const elapsed = ms >= 0 ? (ms < 1000 ? ms + " 毫秒" : (ms / 1000).toFixed(1) + " 秒") : "";
+    const secNum = summary?.section || c.section;
+    const secLabel = secNum
+      ? (summary?.totalSections && summary.totalSections > 1 ? `第 ${secNum}/${summary.totalSections} 段` : `第 ${secNum} 段`)
+      : "";
     const details = [c.receipt ? "回执 " + started + "（无开始时间）" : "开始 " + started,
-      c.endedAt && "结束 " + formatStageTime(c.endedAt), elapsed, c.section && "第 " + c.section + " 段",
+      c.endedAt && "结束 " + formatStageTime(c.endedAt), elapsed, secLabel,
       c.retry && "重试", state].filter(Boolean).join(" · ");
-    return [{ id: "flow:" + c.id, kind: c.role, title: label, fullTitle: label, flowCall: true, callStatus: c.status,
+    const preview = typeof summary?.preview === "string" && summary.preview.trim() ? summary.preview.trim() : "";
+    return [{ id: "flow:" + c.id, callId: c.id, kind: c.role, title: label, fullTitle: label, flowCall: true, callStatus: c.status,
       anchor: Number.isFinite(c.anchor) ? c.anchor : null,
+      ...(Number.isFinite(summary?.jumpSeq) ? { jumpSeq: summary.jumpSeq } : {}),
+      ...(preview ? { preview } : {}),
+      ...(summary?.verdict ? { callVerdict: summary.verdict } : {}),
       ...(c.sessionId ? { sessionId: c.sessionId } : {}),
       ...(Number.isFinite(c.startMsgSeq) ? { startMsgSeq: c.startMsgSeq } : {}),
       ...(c.runId ? { runId: c.runId } : {}),
-      taskSummary: [c.retry && "重试", state, elapsed].filter(Boolean).join(" · "),
+      taskSummary: preview
+        ? [c.retry && !preview.includes("重试") && "重试", preview, elapsed].filter(Boolean).join(" · ")
+        : [c.retry && "重试", state, elapsed].filter(Boolean).join(" · "),
       resultSummary: details, updated: c.at, status: c.status === "running" ? "running" : "idle",
       // Cursor position only; do not fabricate a parallel dispatch wave or a child session.
       flowOrder: c.anchor + (c.receipt ? 0 : 0.5), phaseSeq: null }];

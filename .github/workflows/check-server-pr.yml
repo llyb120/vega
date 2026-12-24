@@ -47,6 +47,7 @@ jobs:
           tests/scoped-design-receipts.test.ts
           tests/scoped-design-worker.test.ts
           tests/flow-calls.test.ts
+          tests/flow-audit-detail.test.ts
           tests/employee-session-ui.test.ts
           tests/coding-adviser-gate.test.ts
           tests/frame-evidence.test.ts
@@ -107,4 +108,5 @@ jobs:
             tests/interim-delivery-browser.test.ts \
             tests/delivery-version-fold.test.ts \
             tests/delivery-versions-browser.test.ts \
+            tests/flow-audit-detail.test.ts \
             tests/task-artifacts-tab.test.ts

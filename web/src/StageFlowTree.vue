@@ -338,6 +338,16 @@ function openStage(stage) {
       return;
     }
     selectedCall.value = stage.id;
+    const seq = Number.isFinite(raw.jumpSeq) && raw.jumpSeq > 0
+      ? raw.jumpSeq
+      : (Number.isFinite(raw.anchor) && raw.anchor > 0 ? raw.anchor : null);
+    emit("open", rootId.value || stage.id, {
+      flowCallId: stage.id,
+      callId: raw.callId || String(stage.id).replace(/^flow:/, ""),
+      kind: raw.kind,
+      anchor: Number.isFinite(raw.anchor) ? raw.anchor : null,
+      startMsgSeq: seq,
+    });
     return;
   }
   selectedCall.value = "";
@@ -351,10 +361,19 @@ function openStage(stage) {
 
 function jumpToCallDetail(detail) {
   if (!detail || !rootId.value) return;
+  selectedCall.value = "";
   const seq = Number.isFinite(detail.jumpSeq) && detail.jumpSeq > 0
     ? detail.jumpSeq
     : (Number.isFinite(detail.anchor) && detail.anchor > 0 ? detail.anchor : null);
   emit("open", rootId.value, { runId: rootId.value, sessionId: rootId.value, startMsgSeq: seq });
+}
+
+function closeCallDetail() {
+  const closing = callDetail.value;
+  selectedCall.value = "";
+  if (closing?.current && rootId.value) {
+    emit("open", rootId.value, { runId: rootId.value, sessionId: rootId.value });
+  }
 }
 
 function clampScroll() {
@@ -423,6 +442,7 @@ function jumpToRoot() {
   const root = rootStage.value;
   if (!root) return;
   if (!root.current) {
+    selectedCall.value = "";
     emit("open", root.id);
     return;
   }
@@ -548,6 +568,21 @@ function drawRoleGlyph(ctx, kind, cx, cy, color) {
     ctx.moveTo(cx - 2.2, cy + 0.1);
     ctx.lineTo(cx - 0.5, cy + 1.9);
     ctx.lineTo(cx + 2.6, cy - 1.8);
+    ctx.stroke();
+  } else if (kind === "audit" || kind === "precheck") {
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 5.1);
+    ctx.lineTo(cx + 4.4, cy - 3.3);
+    ctx.lineTo(cx + 4.4, cy + 0.5);
+    ctx.quadraticCurveTo(cx + 4.2, cy + 3.8, cx, cy + 5.2);
+    ctx.quadraticCurveTo(cx - 4.2, cy + 3.8, cx - 4.4, cy + 0.5);
+    ctx.lineTo(cx - 4.4, cy - 3.3);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - 1.9, cy + 0.2);
+    ctx.lineTo(cx - 0.4, cy + 1.7);
+    ctx.lineTo(cx + 2.2, cy - 1.3);
     ctx.stroke();
   } else if (kind === "collapsed") {
     ctx.beginPath();
@@ -1324,12 +1359,15 @@ watch(rootId, (next, prev) => {
   }
 });
 
-watch(currentStageId, () => {
+watch(currentStageId, (id) => {
+  const cur = props.stages.find((s) => s.id === id);
+  if (cur?.flowCall) selectedCall.value = id;
+  else if (selectedCall.value && id && id !== selectedCall.value) selectedCall.value = "";
   nextTick(() => {
     clampScroll();
     centerOnCurrent();
   });
-});
+}, { immediate: true });
 
 watch(hovered, (node) => {
   if (!node) {
@@ -1508,7 +1546,7 @@ watch(() => props.open, (isOpen) => {
           @click="jumpToCallDetail(callDetail)"
         >定位到主控记录</button>
       </div>
-      <button type="button" class="icon sm" aria-label="关闭调用详情" @click="selectedCall = ''"><Icon name="close" :size="14" /></button>
+      <button type="button" class="icon sm" aria-label="关闭调用详情" @click="closeCallDetail"><Icon name="close" :size="14" /></button>
     </div>
     <div class="flow-subbar">
       <div class="subbar-group">
@@ -2206,6 +2244,8 @@ watch(() => props.open, (isOpen) => {
 .list-stage-btn.ui_polish_agent.current { border-color: #db2777; background: color-mix(in srgb, #db2777 14%, var(--surface)); }
 .list-stage-btn.planner.current { border-color: #2563eb; background: color-mix(in srgb, #2563eb 14%, var(--surface)); }
 .list-stage-btn.verifier.current { border-color: #0f766e; background: color-mix(in srgb, #0f766e 14%, var(--surface)); }
+.list-stage-btn.audit.current { border-color: #7e22ce; background: color-mix(in srgb, #7e22ce 14%, var(--surface)); }
+.list-stage-btn.precheck.current { border-color: #a16207; background: color-mix(in srgb, #a16207 14%, var(--surface)); }
 .list-stage-btn.same-session { border-style: dashed; border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
 .list-stage-btn.browser_agent.same-session { border-color: #0284c7; background: color-mix(in srgb, #0284c7 8%, var(--surface)); }
 .list-stage-btn.code_agent.same-session { border-color: #059669; background: color-mix(in srgb, #059669 8%, var(--surface)); }
