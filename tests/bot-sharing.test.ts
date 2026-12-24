@@ -13,9 +13,10 @@ import { Catalog } from "../server/core/catalog";
 import { initialize, createShutdownLifecycle } from "../server/core/application";
 import authMiddleware from "../server/middleware/auth";
 import apiHandler from "../server/routes/api/[...path]";
-import { sleep } from "../server/core/util";
+import { Redactor, sleep } from "../server/core/util";
+import { DeliveryReview } from "../server/core/delivery-review";
 import { ensureBond } from "../server/core/soul";
-import { BOT_ARCHIVE, migrateBotGroups, getShare, dialogRow } from "../server/core/bot-sharing";
+import { BOT_ARCHIVE, migrateBotGroups, getShare, dialogRow, sharedTask } from "../server/core/bot-sharing";
 import { BOT_RESTORED, botMigration, rollbackBotGroups } from "../server/core/bot-group-migration";
 import { eventAllowed } from "../server/core/http-auth";
 import { archivePage, dialogTimeline, dialogMessage } from "../web/src/dialog-timeline.js";
@@ -58,6 +59,18 @@ test("archived turns interleave by time and keep live message identities and sou
   assert.deepEqual(dialogTimeline(live.slice(1), recent, 15, false).map(m => m.at), [15, 20, 30, undefined]);
   assert.equal(dialogTimeline(live, recent, 0, true, [live[0]])[0], live[0], "quote targets stay visible across page boundaries");
   assert.deepEqual(dialogTimeline(live, recent, 0, true).map(m => m.at), [10, 10, 15, 20, 30, undefined]);
+});
+
+test("manual review never exposes an expired or unmatched preview", () => {
+  const task = { status: "review_paused", unverifiedDraftVersion: "current",
+    partialReport: { kind: "draft", text: "模拟草稿", unverifiedVersion: "current" } };
+  assert.equal(sharedTask(task, true).partialReport?.text, task.partialReport.text);
+  assert.equal(sharedTask(task, false).partialReport, undefined);
+  assert.equal(sharedTask({ ...task, status: "failed" }, true).partialReport, undefined);
+  for (const unverifiedVersion of [undefined, "previous"]) {
+    const partialReport = { ...task.partialReport, unverifiedVersion };
+    assert.equal(sharedTask({ ...task, partialReport }, true).partialReport, undefined);
+  }
 });
 
 test("shared BOT permissions, migration, private chat, task routing and tags over HTTP", async t => {
@@ -339,6 +352,61 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   assert.deepEqual(await store.messages(archive), before);
   assert.deepEqual(await store.employeeTask(oldId), oldRow);
   assert.equal(await store.clientMessage(myChat, alice.id, command.clientMessageId), undefined);
+
+  await t.test("shared reviewers can open and accept the current draft, including a scheduled run", async () => {
+    const viewerHeaders = headers;
+    for (const scheduled of [false, true]) {
+      headers = owner;
+      const template = scheduled ? await employee.createSchedule({
+        title:"例行核对", text:"核对清单", repeat:{ kind:"interval", everyMinutes:60 },
+      }, { name:"demo" }, Date.now()) : undefined;
+      const id = (await employee.execute("", { action:"add", kind:"todo", text:"核对清单" })).value.id;
+      const session = await store.newSession({ taskId:id, employeeId:bot.id, ownerId:user.id, asyncCoordinator:true });
+      await employee.updateTask(id, row => {
+        row.status = "running";
+        row.workSession = session.id;
+        if (template) { row.scheduleTemplateId = template.id; row.runSeq = 1; }
+      });
+      const body = "已核对第一项，第二项待确认。";
+      await store.append(session.id, { role:"tool", name:"read", text:"模拟记录" });
+      const ref = (await store.append(session.id, { role:"assistant", model:"fixture/model", text:body })).seq!;
+      const review = new DeliveryReview(store, session, new AbortController().signal,
+        async () => { throw Error("simulated outage"); }, new Redactor());
+      employee.busy.set(id, { session:session.id, computer:false });
+      try {
+        const held = await employee.execute(id, { action:"complete", summary:"核对结果",
+          text:"见本轮记录", deliverableRef:[ref] }, undefined, undefined,
+          [{ name:"check.txt", data:Buffer.from(body) }], undefined, { deliveryReview:review });
+        assert.equal(held.value.code, "delivery_review_unavailable");
+      } finally { employee.busy.delete(id); }
+
+      const path = base + "/tasks/" + id + "?stepSummaries=1";
+      const detail = await get(path);
+      const version = detail.unverifiedDraftVersion;
+      assert.ok(version && detail.partialReport?.unverifiedVersion === version);
+      const action = { action:"accept_unverified_draft", id, text:version };
+      headers = viewerHeaders;
+      assert.equal((await get(path)).partialReport, undefined);
+      await post(base + "/control", action, 403);
+      headers = aliceHeaders;
+      assert.equal((await get(base)).tasks.find((row:any) => row.id === id)?.partialReport, undefined);
+      const shared = await get(path);
+      assert.equal(shared.partialReport?.text, body);
+      assert.equal(shared.partialReport.unverifiedVersion, shared.unverifiedDraftVersion);
+      assert.equal(shared.partialReport.summary, "核对结果");
+      assert.deepEqual(shared.partialReport.caveats, detail.partialReport.caveats);
+      assert.equal(shared.partialReport.files[0].name, "check.txt");
+      assert.ok(shared.partialReport.files[0].url);
+      assert.equal(shared.partialReport.files[0].path, undefined);
+      assert.equal(shared.workSession, undefined);
+      assert.equal(shared.reviewHold, undefined);
+      assert.equal((await post(base + "/control", action)).deliveryQuality, "partial");
+      assert.equal((await get(path)).status, "done");
+      assert.equal((await post(base + "/control", action)).duplicate, true);
+      if (template) assert.equal((await employee.findTask(template.id))!.scheduleStats?.deliveredRuns, 1);
+    }
+    headers = viewerHeaders;
+  });
 
   await t.test("a personal room keeps its sole BOT private, including old messages and in-flight work", async () => {
     headers = owner;
