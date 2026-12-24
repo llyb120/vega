@@ -1306,12 +1306,12 @@ test("a held delivery fails only its own four-hour slot and never replays its ac
       calls.push(root.taskId!);
       if (calls.length !== 1) return; // no hits in subsequent windows
       await box.store.append(session, { role: "tool", name: "read", text: "模拟回执：命中 2，已推送，游标已更新" });
-      const ref = (await box.store.append(session, { role: "assistant", model: "p/m", text: "详".repeat(340) })).seq!;
       const review = new DeliveryReview(box.store, root, new AbortController().signal, async () => {
         requests++;
         throw Error("overlong drafts must not reach the model");
       }, new Redactor());
       for (let i = 0; i < 3; i++) {
+        const ref = (await box.store.append(session, { role: "assistant", model: "p/m", text: "详".repeat(339) + i })).seq!;
         const result = await box.employee.execute(root.taskId!, {
           action: "complete", text: "已推送", summary: "巡检", deliverableRef: [ref],
         }, undefined, undefined, [], undefined, { deliveryReview: review });
@@ -1329,6 +1329,9 @@ test("a held delivery fails only its own four-hour slot and never replays its ac
       assert.deepEqual(results[0].replyLength, { count: 344, limit: 200 });
       assert.equal(held.status, i === 1 ? "waiting" : "failed");
       assert(held.reviewHold?.refs.length);
+      assert.equal(held.deliveryVersions?.length, 1);
+      assert.equal(held.replyRepair, undefined);
+      assert.equal(held.reviewFailures, undefined);
       assert(!held.delivered);
       assert.equal(tpl.scheduleStats!.failedRuns, i === 1 ? 0 : 1);
       assert.equal(tpl.scheduleStats!.silentRuns, i - 1);
