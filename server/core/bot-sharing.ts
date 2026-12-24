@@ -1,6 +1,7 @@
 import { check } from "./auth";
 import { BOT_ARCHIVE, BOT_SHARE, botMigration, migrationForGroup, type Archive, type MigratedGrant } from "./bot-group-migration";
 export { BOT_ARCHIVE, BOT_SHARE } from "./bot-group-migration";
+import type { FileRef } from "./attachments";
 import type { Employee, Task } from "./employee";
 import type { Group } from "./groups";
 import { parseMentions } from "./names";
@@ -540,6 +541,11 @@ export async function routeSharedNotice(employee: Employee, task: Task, message:
 }
 
 export function sharedTask(task: Record<string, any>, writable: boolean, browser = false) {
+  // Only taskDetail resolves the fenced offer. Never substitute an unfenced
+  // preview, a historical version or the ordinary report for manual approval.
+  const draft = task.partialReport;
+  const reviewable = writable && (task.status === "waiting" || task.status === "review_paused") &&
+    task.unverifiedDraftVersion && draft?.kind === "draft" && draft.unverifiedVersion === task.unverifiedDraftVersion;
   const fields = [
     "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "attentionSeq",
     "partialDelivery", "partialOfferVersion", "unverifiedDraftVersion", "deliveryQuality", "caveats", "progress", "plan", "result",
@@ -550,6 +556,11 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
   ];
   return {
     ...Object.fromEntries(fields.filter(k => k in task).map(k => [k, task[k]])),
+    ...(reviewable && { partialReport: {
+      kind: draft.kind, unverifiedVersion: draft.unverifiedVersion, text: draft.text,
+      summary: draft.summary, caveats: draft.caveats, refs: draft.refs,
+      files: draft.files?.map(({ name, url, mime, size }: FileRef) => ({ name, url, mime, size })),
+    } }),
     ...(task.stepOutputs && { stepOutputs: task.stepOutputs.map(({ step, label, text, files, preview, at }: any) => ({ step, label, text, files, preview, at })) }),
     canControl: writable, canApprove: writable, canDecideFinalOffer: writable, isOwner: false,
     canViewBrowser: browser, canOperateBrowser: writable && browser, canSubmitCredential: false,
