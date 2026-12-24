@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import ts from "typescript";
 import * as h3 from "h3";
 import * as auth from "../server/core/auth";
+import * as sharing from "../server/core/bot-sharing";
 import {
   publicOrigin,
   publicSiteURL,
@@ -44,6 +45,7 @@ test("native extension requests reach their own device-credential authentication
   new Function("require", "module", "exports", code)((name: string) => {
     if (name === "h3") return h3;
     if (name === "./auth") return auth;
+    if (name === "./bot-sharing") return sharing;
     if (name === "./application") return { app: () => ({ auth: { authenticate: async () => undefined }, token: "fixture" }), authenticated: () => false };
     throw Error("Unexpected dependency " + name);
   }, module, module.exports);
@@ -111,6 +113,7 @@ test("HTML preview form POST validates _csrf in body only on /api/previews/html,
   new Function("require", "module", "exports", code)((name: string) => {
     if (name === "h3") return h3;
     if (name === "./auth") return auth;
+    if (name === "./bot-sharing") return sharing;
     if (name === "./application") {
       return {
         app: () => ({ auth: { authenticate: async (c: string) => (c === "valid-cookie" ? fakePrincipal : undefined) }, token: "fixture" }),
@@ -247,6 +250,7 @@ test("POST /users/:id/login switches cookie to target user, revokes old admin se
       if (name === "h3") return h3;
       if (name === "./application") return { app: () => ({ auth: authSvc, store, engine: {} }) };
       if (name === "./auth") return auth;
+    if (name === "./bot-sharing") return sharing;
       if (name === "./http-auth") return httpAuth;
       if (name === "./bot-policy") return botPolicy;
       if (name === "../../shared/bot-policy") return sharedBotPolicy;

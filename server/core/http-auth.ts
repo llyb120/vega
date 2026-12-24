@@ -125,6 +125,9 @@ export async function gate(event: H3Event, path: string) {
   if ((path === "/api/local-agent/result" || path === "/api/local-agent/extension") && event.method === "POST") return;
   // 蝴蝶面板的聊天接口：同样只认设备凭据（原生客户端不带 Origin、不带 cookie）。
   if (path.startsWith("/api/local-agent/chat/") && event.method === "POST") return;
+  // External provider redirects are top-level GETs without a first-party session.
+  // This one handler can stage a one-time code, never exchange it or grant access.
+  if (path === "/api/mcp/oauth/callback" && event.method === "GET") return;
   // 对外 MCP：Cursor / Claude 等只带该配置自己的令牌。不走网站 cookie、CSRF 或同源限制，令牌也不能用于其它 API。
   if (/^\/api\/mcp\/[^/]+$/.test(path)) return;
   sameOrigin(event, { allowNullOrigin: isHtmlPreviewFormPost(event, path) });
