@@ -19,6 +19,7 @@ import { type Obj } from "./util";
 
 export type EmployeeCapabilitiesOptions = {
   origin?: string;
+  sessionHash?: string;
   oauth?: McpOAuthManager;
   onMcpChanged?: (employeeId: string) => void;
   /** Group-scoped override (only passed by /api/groups/:groupId/employees/:employeeId/... routes). */
@@ -148,7 +149,7 @@ export async function employeeCapabilities(
     }));
     return { results };
   } else if (path[0] === "mcp" && path[1] === "oauth" && path[2] === "start" && path.length === 3 && method === "POST") {
-    check(options.oauth && options.origin, 500, "当前环境未启用 MCP OAuth 服务");
+    check(options.oauth && options.origin && options.sessionHash, 500, "当前环境未启用 MCP OAuth 服务");
     const name = typeof body.name === "string" ? body.name.trim() : "";
     const saved: Record<string, Obj> = config.mcp || {};
     check(name && Object.hasOwn(saved, name), 404, "请先保存该 MCP 配置后再发起 OAuth 授权");
@@ -157,12 +158,20 @@ export async function employeeCapabilities(
     return await options.oauth!.startAuthorization({
       employeeId: id,
       ownerId: user.id,
+      sessionHash: options.sessionHash!,
       server: name,
       config: cfg,
       origin: options.origin!,
       cloud: cloudEnabled(),
       force: Boolean(body.force),
     });
+  } else if (path[0] === "mcp" && path[1] === "oauth" && path[2] === "finish" && path.length === 3 && method === "POST") {
+    const { name, state, proof } = body;
+    check(options.oauth && options.sessionHash, 500, "当前环境未启用 MCP OAuth 服务");
+    check(typeof name === "string" && typeof state === "string" && typeof proof === "string"
+      && Object.hasOwn(config.mcp || {}, name), 400, "授权确认无效");
+    await options.oauth!.finish({ state, proof, employeeId: id, ownerId: user.id, sessionHash: options.sessionHash!, server: name, config: config.mcp[name] });
+    return { ok: true };
   } else if (path[0] === "mcp" && path[1] === "oauth" && path[2] === "status" && path.length === 4 && method === "GET") {
     check(options.oauth, 500, "当前环境未启用 MCP OAuth 服务");
     return options.oauth!.getFlowStatus(decodeURIComponent(path[3]), id, user.id);

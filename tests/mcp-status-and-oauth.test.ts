@@ -13,7 +13,7 @@ import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { employeeCapabilities } from "../server/core/employee-capabilities";
-import { mcpOAuthKind } from "../server/core/mcp-oauth";
+import { MCP_OAUTH_TTL_MS, mcpOAuthKind } from "../server/core/mcp-oauth";
 
 const alice = { id: "alice", role: "operator" };
 
@@ -23,7 +23,8 @@ async function makeFixture() {
   engine.employee.closed = true;
   const a = await engine.employee.for((await engine.employee.create({ name: "A" }, alice.id)).id);
   const opts = {
-    origin: "https://vega.test",
+    origin: "https://vega.test/vega",
+    sessionHash: "fixture-session-a",
     oauth: engine.mcpOAuth,
     onMcpChanged: (employeeId: string) => engine.invalidateEmployeeMcp(employeeId),
   };
@@ -272,7 +273,7 @@ test("MCP OAuth 2.1 full lifecycle: discovery, DCR, PKCE callback, runtime auth,
     const authUrl = new URL(started.authorizationUrl);
     assert.equal(authUrl.origin + authUrl.pathname, `${base}/oauth/authorize`);
     assert.equal(authUrl.searchParams.get("state"), started.state);
-    assert.equal(authUrl.searchParams.get("redirect_uri"), "https://vega.test/api/mcp/oauth/callback");
+    assert.equal(authUrl.searchParams.get("redirect_uri"), "https://vega.test/vega/api/mcp/oauth/callback");
     assert.equal(authUrl.searchParams.get("code_challenge_method"), "S256");
     assert.equal(authUrl.searchParams.get("scope"), "mcp:connect");
     const clientId = authUrl.searchParams.get("client_id")!;
@@ -289,7 +290,28 @@ test("MCP OAuth 2.1 full lifecycle: discovery, DCR, PKCE callback, runtime auth,
       redirectUri: authUrl.searchParams.get("redirect_uri")!,
       clientId,
     });
-    await engine.mcpOAuth.completeCallback(started.state, code);
+    const receive = (state: string, code: string) => engine.mcpOAuth.receiveCallback(state, { code }, opts.origin)!;
+    const finish = (state: string, proof: string) => employeeCapabilities(a, alice, "POST", ["mcp", "oauth", "finish"], { name: "figma", state, proof }, opts);
+    const cfg = { url: base + "/mcp", oauth: true };
+    assert.throws(() => receive("nonexistent", code));
+    assert.throws(() => engine.mcpOAuth.receiveCallback(started.state, { code }, "https://other-vega.test"));
+    const proof = receive(started.state, code);
+    assert.match(proof, /^[0-9A-F]{12}$/);
+    assert.throws(() => receive(started.state, code));
+    assert.throws(() => engine.mcpOAuth.receiveCallback(started.state, { denied: true }, opts.origin));
+    assert.deepEqual(engine.mcpOAuth.getFlowStatus(started.state, a.employeeId, alice.id), { status: "awaiting_confirmation" });
+    assert.deepEqual(engine.mcpOAuth.getFlowStatus(started.state, a.employeeId, "other"), { status: "expired" });
+    assert.equal(authCodes.size, 1, "anonymous callback must not exchange tokens");
+    const attempt = { state: started.state, proof, employeeId: a.employeeId, ownerId: alice.id, sessionHash: opts.sessionHash, server: "figma", config: cfg };
+    for (const wrong of [{ ownerId: "other" }, { employeeId: "other-bot" }, { sessionHash: "other-session" },
+      { server: "other" }, { proof: "incorrect" }, { config: { url: base + "/different" } }]) {
+      await assert.rejects(engine.mcpOAuth.finish({ ...attempt, ...wrong }));
+    }
+    assert.equal(authCodes.size, 1, "invalid confirmation must not exchange anything");
+    const race = await Promise.allSettled([finish(started.state, proof), finish(started.state, proof)]);
+    assert.equal(race.filter(result => result.status === "fulfilled").length, 1);
+    assert.equal(authCodes.size, 0);
+    await assert.rejects(finish(started.state, proof));
 
     const completedStatus = await employeeCapabilities(a, alice, "GET", ["mcp", "oauth", "status", started.state], {}, opts) as any;
     assert.equal(completedStatus.status, "completed");
@@ -339,8 +361,35 @@ test("MCP OAuth 2.1 full lifecycle: discovery, DCR, PKCE callback, runtime auth,
       redirectUri: reUrl.searchParams.get("redirect_uri")!,
       clientId: reUrl.searchParams.get("client_id")!,
     });
-    await engine.mcpOAuth.completeCallback(reStart.state, "code_2");
+    const code2proof = receive(reStart.state, "code_2");
+    await finish(reStart.state, code2proof);
     assert(await store.object(mcpOAuthKind(a.employeeId), "figma"));
+    // Terminal denial and explicit TTL are honored even if the cleanup timer has not fired yet.
+    const start = () => employeeCapabilities(a, alice, "POST", ["mcp", "oauth", "start"], { name: "figma", force: true }, opts) as Promise<any>;
+    const denied = await start();
+    assert.equal(engine.mcpOAuth.receiveCallback(denied.state, { denied: true }, opts.origin), undefined);
+    assert.deepEqual(engine.mcpOAuth.getFlowStatus(denied.state, a.employeeId, alice.id), { status: "failed", error: "授权已取消或被拒绝" });
+    assert.throws(() => receive(denied.state, "code_3"));
+    const limited = await start(), limitedProof = receive(limited.state, "never-exchanged");
+    for (let i = 0; i < 5; i++) await assert.rejects(finish(limited.state, "invalid"));
+    await assert.rejects(finish(limited.state, limitedProof));
+    const stale = await start(), staleProof = receive(stale.state, "superseded");
+    const unconfirmed = await start();
+    await assert.rejects(finish(stale.state, staleProof));
+    const shortProof = receive(unconfirmed.state, "never-exchanged");
+    const now = Date.now;
+    try {
+      const afterExpiry = now() + MCP_OAUTH_TTL_MS + 1;
+      Date.now = () => afterExpiry;
+      assert.throws(() => engine.mcpOAuth.receiveCallback(unconfirmed.state, { denied: true }, opts.origin));
+      await assert.rejects(finish(unconfirmed.state, shortProof));
+    } finally { Date.now = now; }
+    const unreturned = await start();
+    try {
+      const afterExpiry = now() + MCP_OAUTH_TTL_MS + 1;
+      Date.now = () => afterExpiry;
+      assert.throws(() => receive(unreturned.state, "expired"));
+    } finally { Date.now = now; }
     a.deleting = true;
     await a.forget();
     assert.equal((await store.objects(mcpOAuthKind(a.employeeId))).length, 0);

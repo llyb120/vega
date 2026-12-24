@@ -39,6 +39,8 @@ jobs:
       - name: Task engine, coding advisers, and delivery regressions
         run: >-
           node --import tsx --test --test-timeout=30000
+          tests/mcp-status-and-oauth.test.ts
+          tests/auth-cookies.test.ts
           tests/external-mcp.test.ts
           tests/nova-schedulers.test.ts
           tests/nova-handoff-catalog.test.ts
@@ -115,6 +117,8 @@ jobs:
           export VEGA_CHROME_PATH="$(command -v google-chrome)"
           "$VEGA_CHROME_PATH" --version
           node --import tsx --test --test-concurrency=1 --test-timeout=90000 \
+            tests/mcp-oauth-settings-browser.test.ts \
+            tests/mcp-oauth-callback-browser.test.ts \
             tests/task-assist-choice-browser.test.ts \
             tests/employee-session-toolbar-browser.test.ts \
             tests/bot-panels-browser.test.ts \

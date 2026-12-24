@@ -44,6 +44,7 @@ type PendingOAuth = {
   state: string;
   employeeId: string;
   ownerId: string;
+  sessionHash: string;
   server: string;
   url: string;
   redirectUrl: string;
@@ -53,7 +54,8 @@ type PendingOAuth = {
   configOAuth?: McpOAuthConfig;
   headers?: Record<string, string>;
   createdAt: number;
-  status: "pending" | "completed" | "failed";
+  status: "pending" | "awaiting_confirmation" | "exchanging" | "completed" | "failed";
+  returned?: { code: string; proof: string; attempts: number };
   error?: string;
   timer: ReturnType<typeof setTimeout>;
 };
@@ -158,6 +160,7 @@ export type McpOAuthProviderOptions = {
   initialCodeVerifier?: string;
   onSecrets?: (values: string[]) => void;
   onTokensSaved?: () => void;
+  canWrite?: () => boolean | Promise<boolean>;
 };
 
 export class VegaMcpOAuthProvider implements OAuthClientProvider {
@@ -195,6 +198,17 @@ export class VegaMcpOAuthProvider implements OAuthClientProvider {
     return await getMcpOAuthRecord(this.opts.store, this.opts.employeeId, this.opts.server, this.normalizedUrl);
   }
 
+  private guardedWrite(write: () => Promise<void>) {
+    const guard = this.opts.canWrite;
+    if (!guard) return write();
+    // Re-check the live binding in the same writer transaction as persistence,
+    // including when the provider takes a while or asks to invalidate a credential.
+    return this.opts.store.transaction(async () => {
+      assert(await guard(), "授权已撤销、被替换或过期");
+      await write();
+    });
+  }
+
   private async updateRecord(mutate: (current: McpOAuthRecord) => McpOAuthRecord) {
     const current = (await this.loadRecord()) || {
       server: this.opts.server,
@@ -209,7 +223,7 @@ export class VegaMcpOAuthProvider implements OAuthClientProvider {
       redirectUrl: this.opts.redirectUrl || current.redirectUrl,
       updatedAt: Date.now(),
     });
-    await this.opts.store.save(mcpOAuthKind(this.opts.employeeId), this.opts.server, next);
+    await this.guardedWrite(() => this.opts.store.save(mcpOAuthKind(this.opts.employeeId), this.opts.server, next));
   }
 
   private emitSecrets(values: (string | undefined)[]) {
@@ -294,7 +308,7 @@ export class VegaMcpOAuthProvider implements OAuthClientProvider {
     }
     if (scope === "all") {
       this.capturedCodeVerifier = undefined;
-      await clearMcpOAuthRecord(this.opts.store, this.opts.employeeId, this.opts.server);
+      await this.guardedWrite(() => clearMcpOAuthRecord(this.opts.store, this.opts.employeeId, this.opts.server));
       return;
     }
     const record = await this.loadRecord();
@@ -346,6 +360,7 @@ export function createMcpOAuthRuntime(
 
 export class McpOAuthManager {
   private readonly pending = new Map<string, PendingOAuth>();
+  private readonly starting = new Map<string, symbol>();
 
   constructor(
     private readonly store: Store,
@@ -355,6 +370,23 @@ export class McpOAuthManager {
   close() {
     for (const entry of this.pending.values()) clearTimeout(entry.timer);
     this.pending.clear();
+    this.starting.clear();
+  }
+
+  private cancelFlow(employeeId: string, server: string) {
+    this.starting.delete(JSON.stringify([employeeId, server]));
+    for (const [state, entry] of this.pending) {
+      if (entry.employeeId === employeeId && entry.server === server) {
+        clearTimeout(entry.timer);
+        this.pending.delete(state);
+      }
+    }
+  }
+
+  private async configMatches(employeeId: string, server: string, url: string, oauth?: McpOAuthConfig) {
+    const cfg = (await this.store.object<Obj>("employee-capabilities", employeeId))?.mcp?.[server];
+    return typeof cfg?.url === "string" && normalizeMcpUrl(cfg.url) === url &&
+      JSON.stringify(parseMcpOAuthConfig(cfg.oauth)) === JSON.stringify(oauth);
   }
 
   private expandedHeaders(headers: unknown, cloud: boolean): Record<string, string> {
@@ -366,6 +398,7 @@ export class McpOAuthManager {
   async startAuthorization(params: {
     employeeId: string;
     ownerId: string;
+    sessionHash: string;
     server: string;
     config: Obj;
     origin: string;
@@ -376,24 +409,17 @@ export class McpOAuthManager {
     const { employeeId, ownerId, server, config, origin, cloud = false, force = false, signal } = params;
     assert(typeof config.url === "string" && config.url.trim(), "OAuth 仅支持远程 HTTP(S) MCP 服务");
     assert(origin && /^https?:\/\//i.test(origin), "无法确定 Vega 回调地址（origin 无效）");
-    const redirectUrl = new URL("/api/mcp/oauth/callback", origin).href;
+    const redirectUrl = new URL("api/mcp/oauth/callback", origin.replace(/\/$/, "") + "/").href;
     const normalizedUrl = normalizeMcpUrl(config.url);
     const configOAuth = parseMcpOAuthConfig(config.oauth);
     const rawHeaders = this.expandedHeaders(config.headers, cloud);
     const headers = Object.fromEntries(Object.entries(rawHeaders).filter(([key]) => key.toLowerCase() !== "authorization"));
 
-    if (force) {
-      const existing = await getMcpOAuthRecord(this.store, employeeId, server, normalizedUrl);
-      if (existing) {
-        await this.store.save(mcpOAuthKind(employeeId), server, {
-          ...existing,
-          tokens: undefined,
-          updatedAt: Date.now(),
-        });
-      }
-    }
-
     const state = randomBytes(24).toString("base64url");
+    const key = JSON.stringify([employeeId, server]), start = Symbol();
+    this.cancelFlow(employeeId, server);
+    this.starting.set(key, start);
+    const isCurrent = () => this.starting.get(key) === start;
     const provider = new VegaMcpOAuthProvider({
       store: this.store,
       employeeId,
@@ -402,6 +428,7 @@ export class McpOAuthManager {
       redirectUrl,
       configOAuth,
       interactive: true,
+      canWrite: async () => await this.configMatches(employeeId, server, normalizedUrl, configOAuth) && isCurrent(),
       state,
       onTokensSaved: () => this.onChanged?.(employeeId, server),
     });
@@ -420,11 +447,21 @@ export class McpOAuthManager {
     const abortHandler = () => { void transport.close().catch(() => {}); };
     abort.addEventListener("abort", abortHandler, { once: true });
     try {
+      if (force) {
+        await this.store.transaction(async () => {
+          const existing = await getMcpOAuthRecord(this.store, employeeId, server, normalizedUrl);
+          assert(isCurrent(), "授权请求已替换");
+          if (existing) await this.store.save(mcpOAuthKind(employeeId), server, {
+            ...existing, tokens: undefined, updatedAt: Date.now(),
+          });
+        });
+      }
       await client.connect(transport, { timeout: timeoutMs, signal: abort });
       return { status: "authorized" };
     } catch (error) {
       if (error instanceof UnauthorizedError && provider.capturedAuthorizationUrl && provider.capturedCodeVerifier) {
         const discovery = await provider.discoveryState();
+        assert(isCurrent(), "授权请求已替换");
         const timer = setTimeout(() => {
           this.pending.delete(state);
         }, MCP_OAUTH_TTL_MS);
@@ -433,6 +470,7 @@ export class McpOAuthManager {
           state,
           employeeId,
           ownerId,
+          sessionHash: params.sessionHash,
           server,
           url: normalizedUrl,
           redirectUrl,
@@ -449,15 +487,49 @@ export class McpOAuthManager {
       }
       throw error;
     } finally {
+      if (isCurrent()) this.starting.delete(key);
       abort.removeEventListener("abort", abortHandler);
       await client.close().catch(() => {});
     }
   }
 
-  async completeCallback(state: string, code: string) {
+  // A callback can arrive in a browser with no Vega cookies. Staging is synchronous:
+  // a retry cannot replace the code, and possessing the original state is not enough
+  // to link an external account to a Bot. Only the returning browser learns the proof.
+  receiveCallback(state: string, result: { code: string } | { denied: true }, site: string) {
     const entry = this.pending.get(state);
-    assert(entry && entry.status === "pending" && Date.now() - entry.createdAt < MCP_OAUTH_TTL_MS, "授权链接已过期或已使用，请返回 Vega 重新发起授权");
-    assert(typeof code === "string" && code.length > 0 && code.length <= 8192, "授权码无效");
+    assert(entry && entry.status === "pending" && Date.now() - entry.createdAt < MCP_OAUTH_TTL_MS
+      && entry.redirectUrl === new URL("api/mcp/oauth/callback", site.replace(/\/$/, "") + "/").href, "授权链接已过期或已使用");
+    if ("denied" in result) {
+      entry.status = "failed";
+      entry.error = "授权已取消或被拒绝";
+      return;
+    }
+    assert(typeof result.code === "string" && result.code.length > 0 && result.code.length <= 8192, "授权码无效");
+    const proof = randomBytes(6).toString("hex").toUpperCase();
+    entry.returned = { code: result.code, proof, attempts: 0 };
+    entry.status = "awaiting_confirmation";
+    return proof;
+  }
+
+  async finish(p: { state: string; proof: string; employeeId: string; ownerId: string; sessionHash: string; server: string; config: Obj }) {
+    const entry = this.pending.get(p.state);
+    assert(entry && entry.status === "awaiting_confirmation" && entry.returned && Date.now() - entry.createdAt < MCP_OAUTH_TTL_MS
+      && entry.ownerId === p.ownerId && entry.sessionHash === p.sessionHash && entry.employeeId === p.employeeId && entry.server === p.server
+      && typeof p.config.url === "string" && new URL(p.config.url).href === entry.url
+      && JSON.stringify(parseMcpOAuthConfig(p.config.oauth)) === JSON.stringify(entry.configOAuth), "授权已过期，请在发起授权的 Vega 页面重试");
+    if (entry.returned.proof !== p.proof) {
+      if (++entry.returned.attempts >= 5) {
+        entry.status = "failed";
+        delete entry.returned;
+        entry.error = "确认码输入错误次数过多，请重新发起授权";
+      }
+      throw Error("确认码不正确");
+    }
+    const { code } = entry.returned;
+    // Reserve before any async provider call, both manual and automatic confirmation may arrive.
+    entry.status = "exchanging";
+    delete entry.returned;
 
     const provider = new VegaMcpOAuthProvider({
       store: this.store,
@@ -469,6 +541,8 @@ export class McpOAuthManager {
       interactive: false,
       state: entry.state,
       initialCodeVerifier: entry.codeVerifier,
+      canWrite: async () => await this.configMatches(entry.employeeId, entry.server, entry.url, entry.configOAuth) &&
+        this.pending.get(p.state) === entry && Date.now() - entry.createdAt < MCP_OAUTH_TTL_MS,
       onTokensSaved: () => this.onChanged?.(entry.employeeId, entry.server),
     });
 
@@ -482,35 +556,23 @@ export class McpOAuthManager {
       if (result !== "AUTHORIZED") throw Error("OAuth 令牌交换未完成");
       entry.status = "completed";
       this.onChanged?.(entry.employeeId, entry.server);
-    } catch (error) {
+    } catch {
       entry.status = "failed";
-      entry.error = error instanceof Error ? error.message : "OAuth 令牌交换失败";
-      throw error;
+      entry.error = "OAuth 令牌交换失败，请重新发起授权";
+      throw Error(entry.error);
     }
   }
 
-  failCallback(state: string, errorCode: string, description?: string) {
-    const entry = this.pending.get(state);
-    if (!entry || entry.status !== "pending") return;
-    entry.status = "failed";
-    entry.error = description ? `${errorCode}: ${description}` : errorCode || "用户取消或拒绝了授权";
-  }
-
-  getFlowStatus(state: string, employeeId: string, ownerId: string): { status: "pending" | "completed" | "failed" | "expired"; error?: string } {
+  getFlowStatus(state: string, employeeId: string, ownerId: string): { status: "pending" | "awaiting_confirmation" | "completed" | "failed" | "expired"; error?: string } {
     const entry = this.pending.get(state);
     if (!entry || entry.employeeId !== employeeId || entry.ownerId !== ownerId || Date.now() - entry.createdAt >= MCP_OAUTH_TTL_MS) {
       return { status: "expired" };
     }
-    return { status: entry.status, ...(entry.error ? { error: entry.error } : {}) };
+    return { status: entry.status === "exchanging" ? "pending" : entry.status, ...(entry.error ? { error: entry.error } : {}) };
   }
 
   async revoke(employeeId: string, server: string) {
-    for (const [key, entry] of this.pending) {
-      if (entry.employeeId === employeeId && entry.server === server) {
-        clearTimeout(entry.timer);
-        this.pending.delete(key);
-      }
-    }
+    this.cancelFlow(employeeId, server);
     await clearMcpOAuthRecord(this.store, employeeId, server);
     this.onChanged?.(employeeId, server);
   }

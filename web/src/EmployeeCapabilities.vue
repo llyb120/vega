@@ -250,6 +250,8 @@ function itemBadge(item) {
 }
 function itemDetailText(item) {
   const pending = itemOAuthPending(item);
+  if (pending?.starting) return "正在初始化 OAuth 授权…";
+  if (pending?.returned) return "已收到授权结果；若两个窗口属于不同浏览器，请输入授权页显示的确认码。";
   if (pending) return "已打开授权窗口，请在新窗口中完成登录授权…";
   const state = itemState(item);
   if (!state || state.status === "testing") return "";
@@ -306,6 +308,7 @@ async function testAllMcp({ silent = false } = {}) {
 function stopOAuthPoll(name) {
   const entry = oauthTimers.get(name);
   if (entry) {
+    entry.channel?.close();
     clearTimeout(entry.timer);
     oauthTimers.delete(name);
   }
@@ -325,13 +328,15 @@ async function syncOAuthEntry(name) {
 async function pollOAuthOnce(name, state) {
   try {
     const res = await props.api(base + "/mcp/oauth/status/" + encodeURIComponent(state));
-    if (disposed) return "stopped";
+    if (disposed || oauthTimers.get(name)?.state !== state || oauthPending.value[name]?.state !== state) return "stopped";
     if (res.status === "completed") {
       stopOAuthPoll(name);
       await syncOAuthEntry(name);
       emit("notice", `MCP「${name}」已完成 OAuth 授权`);
       void testSingleMcp(name, { silent: true });
       return "done";
+    } else if (res.status === "awaiting_confirmation" && oauthPending.value[name]?.state === state) {
+      oauthPending.value[name].returned = true;
     } else if (res.status === "failed" || res.status === "expired") {
       stopOAuthPoll(name);
       const reason = res.error || (res.status === "expired" ? "授权链接已过期，请重新发起" : "OAuth 授权失败");
@@ -380,15 +385,33 @@ async function runOAuthPoll(name) {
     entry.inFlight = false;
   }
 }
+async function finishOAuth(name, proof) {
+  const entry = oauthTimers.get(name);
+  const pending = oauthPending.value[name];
+  if (!entry || !pending || entry.finishing) return;
+  proof = String(proof || "").trim().toUpperCase();
+  if (!/^[A-F0-9]{12}$/.test(proof)) return;
+  entry.finishing = true;
+  try {
+    await props.api(base + "/mcp/oauth/finish", "POST", { name, state: entry.state, proof });
+    if (oauthTimers.get(name) !== entry) return;
+    entry.channel?.postMessage({ completed: true });
+    if (!disposed) await pollOAuthOnce(name, entry.state);
+  } catch {
+    if (oauthPending.value[name] === pending && !disposed) emit("error", "授权未确认，请检查确认码或重新发起授权");
+  } finally { entry.finishing = false; }
+}
 async function startOAuth(item, force = false) {
   const name = item.savedName;
   if (!canEditMcp.value || !name || isItemDirty(item)) return;
-  stopOAuthPoll(name);
+  if (oauthPending.value[name]) return;
+  oauthPending.value[name] = { starting: true };
   mcpStates.value = { ...mcpStates.value, [name]: { status: "testing", message: "正在初始化 OAuth 授权…" } };
   try {
     const res = await props.api(base + "/mcp/oauth/start", "POST", { name, force });
     if (disposed) return;
     if (res.status === "authorized") {
+      stopOAuthPoll(name);
       await syncOAuthEntry(name);
       emit("notice", `MCP「${name}」已通过认证`);
       void testSingleMcp(name, { silent: true });
@@ -396,18 +419,24 @@ async function startOAuth(item, force = false) {
     }
     if (res.status === "redirect" && res.authorizationUrl && res.state) {
       oauthPending.value = { ...oauthPending.value, [name]: { state: res.state, authorizationUrl: res.authorizationUrl } };
-      const opened = window.open(res.authorizationUrl, "_blank", "noopener");
-      if (!opened) emit("notice", "浏览器拦截了弹窗，请点击下方「打开授权页」继续");
       oauthTimers.set(name, {
         timer: 0,
         state: res.state,
         deadline: Date.now() + OAUTH_POLL_TIMEOUT_MS,
         inFlight: false,
       });
+      // Do not depend on window.opener or on Vega cookies in the OAuth browser.
+      const entry = oauthTimers.get(name);
+      try {
+        entry.channel = new BroadcastChannel("vega-mcp-oauth:" + entry.state);
+        entry.channel.onmessage = ({ data }) => { if (data?.proof) void finishOAuth(name, data.proof); };
+      } catch { /* isolated WebView or unsupported browser: manual proof below */ }
+      window.open(res.authorizationUrl, "_blank", "noopener,noreferrer");
       scheduleOAuthPoll(name, OAUTH_POLL_INTERVAL_MS);
     }
   } catch (e) {
     if (disposed) return;
+    stopOAuthPoll(name);
     mcpStates.value = { ...mcpStates.value, [name]: { status: "failed", message: e.message || "无法发起 OAuth 授权" } };
     emit("error", e.message);
   }
@@ -466,7 +495,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("focus", onWindowFocus);
   document.removeEventListener("visibilitychange", onVisibilityChange);
   window.removeEventListener("keydown", onWindowKeydown);
-  for (const entry of oauthTimers.values()) clearTimeout(entry.timer);
+  for (const entry of oauthTimers.values()) { clearTimeout(entry.timer); entry.channel?.close(); }
   oauthTimers.clear();
 });
 </script>
@@ -542,7 +571,11 @@ onBeforeUnmount(() => {
             <textarea v-model="item.json" rows="7" spellcheck="false" :placeholder="MCP_PLACEHOLDER" :aria-label="(item.name.trim() || '第 ' + (index + 1) + ' 项 MCP') + ' JSON配置'" :disabled="busy" @paste="onMcpPaste(item, 'json', $event)"></textarea>
             <div v-if="itemDetailText(item)" class="mcp-status-detail" :class="'tone-' + (itemBadge(item)?.tone || 'muted')">
               <span>{{ itemDetailText(item) }}</span>
-              <a v-if="itemOAuthPending(item)?.authorizationUrl" :href="itemOAuthPending(item).authorizationUrl" target="_blank" rel="noopener noreferrer" class="mcp-oauth-link">打开授权页 <Icon name="external" :size="12" /></a>
+              <form v-if="itemOAuthPending(item)?.returned" @submit.prevent="finishOAuth(item.savedName, $event.currentTarget.elements.proof.value)">
+                <input name="proof" aria-label="OAuth 确认码" placeholder="12 位确认码" maxlength="12" pattern="[0-9A-Fa-f]{12}" required autocomplete="off" autocapitalize="characters" />
+                <button type="submit" class="sm">确认连接</button>
+              </form>
+              <a v-else-if="itemOAuthPending(item)?.authorizationUrl" :href="itemOAuthPending(item).authorizationUrl" target="_blank" rel="noopener noreferrer" class="mcp-oauth-link">打开授权页 <Icon name="external" :size="12" /></a>
             </div>
           </div>
         </div>

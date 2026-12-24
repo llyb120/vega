@@ -1189,7 +1189,8 @@ export default defineEventHandler(async (event) => {
       }
       if (["capabilities", "skills", "mcp"].includes(path[2]))
         return await employeeCapabilities(employee, user, method, path.slice(2), a, {
-          origin: publicOrigin(event),
+          origin: publicSiteURL(event),
+          sessionHash: who.hash,
           oauth: engine.mcpOAuth,
           onMcpChanged: (employeeId) => engine.invalidateEmployeeMcp(employeeId),
           ...(!access.mine ? { shareAccess: { canEditSkills: access.skills, canEditMcp: access.mcp } } : {}),
@@ -1868,7 +1869,7 @@ export default defineEventHandler(async (event) => {
           (path.length === 7 || (path.length === 9 && path[7] === "files"))) {
         return sendDeliveryVersion(event, await engine.groups.deliveryVersion(user, path[1], path[3], path[4], path[6], path[8]));
       }
-      return await groupRoute(path, method, a, who, getRequestURL(event).searchParams, publicOrigin(event));
+      return await groupRoute(path, method, a, who, getRequestURL(event).searchParams, publicSiteURL(event));
     }
     if (path[0] === "runtime") {
       check(method === "GET" && path.length === 1, 405, "GET required");
@@ -2922,6 +2923,7 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
       const subPath = path.slice(4);
       const result = await employeeCapabilities(access.employee, user, method, subPath, a, {
         origin,
+        sessionHash: who.hash,
         oauth: engine.mcpOAuth,
         onMcpChanged: (empId) => engine.invalidateEmployeeMcp(empId),
         groupAccess: { canEdit: access.canEdit, deniedMessage: access.deniedMessage },
