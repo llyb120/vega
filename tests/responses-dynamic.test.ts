@@ -198,7 +198,7 @@ for (const api of ["openai-completions", "openai-responses", "anthropic-messages
       for await (const b of req) bytes.push(b);
       const request = JSON.parse(Buffer.concat(bytes).toString());
       requests.push(request);
-      const key = JSON.stringify(request).match(/\[\[rx:([a-f0-9]{10}):种类\]\]/)?.[1];
+      const key = JSON.stringify(request).match(/\[\[rx:([a-f0-9]{10}):cheer\]\]/)?.[1];
       keys.push(key);
       const n = requests.length;
       const ds = n === 2 ? [bodyText, "\n[", "[", "rx:", key || "missing", ":th", "anks]", "]"] : ["普通答复" + n];

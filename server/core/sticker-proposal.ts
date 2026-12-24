@@ -6,7 +6,7 @@ export function stickerTurnKey(session: string, actor: string, seq: number) {
   return createHash("sha256").update(JSON.stringify([session, actor, seq])).digest("hex").slice(0, 10);
 }
 export function stickerTurnHint(key: string) {
-  return `[仅限本轮普通私聊·可选贴纸] 正常回答；文字已足够就不发。结合对方语境、你的性格、心情和亲疏，贴纸确实比文字更传神时，另起最后一行写 [[rx:${key}:种类]]。种类只能是 cheer（庆祝）、thanks（暖心致意）、laugh（一起笑，不取笑对方）、cozy（安心休息）。指令、任务/汇报、出错、纠正、严肃或敏感处境、讨论贴纸规则或引用示例时都不发。不解释或复述控制行。`;
+  return `[仅限本轮普通私聊·可选贴纸] 先正常回答。像朋友一样，遇到值得一起庆祝（包括刚完成的任务）、致谢、一起笑或道晚安的时刻，可以随正文附一张角色贴纸；对方直接想要一张时也可以选，日常事务只回文字。结合性格和心情选合适的一种，和正文里用不用 emoji 无关。要发就另起最后一行原样选一项：[[rx:${key}:cheer]] 庆祝、[[rx:${key}:thanks]] 致谢、[[rx:${key}:laugh]] 共笑、[[rx:${key}:cozy]] 安心。只写选中的标记，不写标签说明。不为派单、进度、出错、纠正、严肃倾诉或讨论标记本身发贴纸。`;
 }
 
 const prefix = "[[rx:";

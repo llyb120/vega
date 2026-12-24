@@ -1,5 +1,5 @@
 import type { StickerKind } from "../../shared/employee-stickers";
-import type { EmployeeBond, EmployeeSoul } from "./soul";
+import type { EmployeeBond } from "./soul";
 
 /** Only short, self-contained social turns. A thank-you introducing a request isn't a social turn. */
 const cues: Record<StickerKind, RegExp> = {
@@ -31,8 +31,8 @@ export function stickerPreference(text: string): boolean | undefined {
 }
 
 /** Timing suppresses only bursts, never requires a daily quota, friendship tier or a second lottery. */
-export function stickerAllowed(kind: StickerKind, soul: EmployeeSoul, bond: EmployeeBond, now: number) {
-  if (bond.stickersMuted || soul.traits.includes("emoji_none") || bond.lastSignal?.repeats) return false;
+export function stickerAllowed(kind: StickerKind, bond: EmployeeBond, now: number) {
+  if (bond.stickersMuted || bond.lastSignal?.repeats) return false;
   const last = bond.lastSticker;
   if (!last) return true;
   const turns = bond.totalTurns - last.turn;
