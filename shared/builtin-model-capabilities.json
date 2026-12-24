@@ -3,8 +3,8 @@
     "limit": { "context": 200000, "output": 64000 },
     "reasoning": true,
     "variants": {
-      "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "low": { "reasoningEffort": "low" },
+      "medium": { "reasoningEffort": "medium" }
     },
     "options": {
       "supportsReasoningEffort": true,
@@ -15,12 +15,14 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" },
+      "xhigh": { "reasoningEffort": "xhigh" }
     },
     "options": {
       "supportsReasoningEffort": true,
+      "supportsThinkingToggle": false,
       "reasoningEffort": "medium"
     }
   },
@@ -28,12 +30,15 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "none": { "reasoningEffort": "none" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" },
+      "xhigh": { "reasoningEffort": "xhigh" }
     },
     "options": {
       "supportsReasoningEffort": true,
+      "supportsThinkingToggle": true,
       "reasoningEffort": "medium"
     }
   },
@@ -41,12 +46,16 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "none": { "reasoningEffort": "none" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" },
+      "xhigh": { "reasoningEffort": "xhigh" },
+      "max": { "reasoningEffort": "max" }
     },
     "options": {
       "supportsReasoningEffort": true,
+      "supportsThinkingToggle": true,
       "reasoningEffort": "medium"
     }
   },
@@ -54,12 +63,16 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "none": { "reasoningEffort": "none" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" },
+      "xhigh": { "reasoningEffort": "xhigh" },
+      "max": { "reasoningEffort": "max" }
     },
     "options": {
       "supportsReasoningEffort": true,
+      "supportsThinkingToggle": true,
       "reasoningEffort": "medium"
     }
   },
@@ -67,12 +80,16 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "none": { "reasoningEffort": "none" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" },
+      "xhigh": { "reasoningEffort": "xhigh" },
+      "max": { "reasoningEffort": "max" }
     },
     "options": {
       "supportsReasoningEffort": true,
+      "supportsThinkingToggle": true,
       "reasoningEffort": "medium"
     }
   },
@@ -80,12 +97,15 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" },
+      "xhigh": { "reasoningEffort": "xhigh" },
+      "max": { "reasoningEffort": "max" }
     },
     "options": {
       "supportsReasoningEffort": true,
+      "supportsThinkingToggle": false,
       "reasoningEffort": "medium"
     }
   },
@@ -93,12 +113,16 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "none": { "reasoningEffort": "none" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" },
+      "xhigh": { "reasoningEffort": "xhigh" },
+      "max": { "reasoningEffort": "max" }
     },
     "options": {
       "supportsReasoningEffort": true,
+      "supportsThinkingToggle": true,
       "reasoningEffort": "medium"
     }
   },
@@ -106,12 +130,16 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "none": { "reasoningEffort": "none" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" },
+      "xhigh": { "reasoningEffort": "xhigh" },
+      "max": { "reasoningEffort": "max" }
     },
     "options": {
       "supportsReasoningEffort": true,
+      "supportsThinkingToggle": true,
       "reasoningEffort": "medium"
     }
   },
@@ -119,12 +147,15 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" },
+      "xhigh": { "reasoningEffort": "xhigh" },
+      "max": { "reasoningEffort": "max" }
     },
     "options": {
       "supportsReasoningEffort": true,
+      "supportsThinkingToggle": false,
       "reasoningEffort": "medium"
     }
   },
@@ -132,12 +163,16 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "none": { "reasoningEffort": "none" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" },
+      "xhigh": { "reasoningEffort": "xhigh" },
+      "max": { "reasoningEffort": "max" }
     },
     "options": {
       "supportsReasoningEffort": true,
+      "supportsThinkingToggle": true,
       "reasoningEffort": "medium"
     }
   },
@@ -145,12 +180,15 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" },
+      "xhigh": { "reasoningEffort": "xhigh" },
+      "max": { "reasoningEffort": "max" }
     },
     "options": {
       "supportsReasoningEffort": true,
+      "supportsThinkingToggle": false,
       "reasoningEffort": "medium"
     }
   },
@@ -203,9 +241,9 @@
     "limit": { "context": 200000, "output": 64000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" }
     },
     "options": {
       "supportsReasoningEffort": true,
@@ -214,24 +252,15 @@
   },
   "gpt-live-1": {
     "limit": { "context": 200000, "output": 64000 },
-    "reasoning": true,
-    "variants": {
-      "high": { "reasoningEffort": "high" },
-      "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
-    },
-    "options": {
-      "supportsReasoningEffort": true,
-      "reasoningEffort": "medium"
-    }
+    "reasoning": false
   },
   "gpt-live-1-mini": {
     "limit": { "context": 128000, "output": 32000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" }
     },
     "options": {
       "supportsReasoningEffort": true,
@@ -242,9 +271,9 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" }
     },
     "options": {
       "supportsReasoningEffort": true,
@@ -255,12 +284,14 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" },
+      "xhigh": { "reasoningEffort": "xhigh" }
     },
     "options": {
       "supportsReasoningEffort": true,
+      "supportsThinkingToggle": false,
       "reasoningEffort": "medium"
     }
   },
@@ -268,12 +299,14 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" },
+      "xhigh": { "reasoningEffort": "xhigh" }
     },
     "options": {
       "supportsReasoningEffort": true,
+      "supportsThinkingToggle": false,
       "reasoningEffort": "medium"
     }
   },
@@ -281,12 +314,14 @@
     "limit": { "context": 200000, "output": 128000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" },
+      "xhigh": { "reasoningEffort": "xhigh" }
     },
     "options": {
       "supportsReasoningEffort": true,
+      "supportsThinkingToggle": false,
       "reasoningEffort": "medium"
     }
   },
@@ -294,9 +329,9 @@
     "limit": { "context": 200000, "output": 64000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" }
     },
     "options": {
       "supportsReasoningEffort": true,
@@ -307,9 +342,9 @@
     "limit": { "context": 200000, "output": 64000 },
     "reasoning": true,
     "variants": {
-      "high": { "reasoningEffort": "high" },
+      "low": { "reasoningEffort": "low" },
       "medium": { "reasoningEffort": "medium" },
-      "low": { "reasoningEffort": "low" }
+      "high": { "reasoningEffort": "high" }
     },
     "options": {
       "supportsReasoningEffort": true,

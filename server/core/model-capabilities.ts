@@ -16,46 +16,119 @@ const BUILTIN_BY_ID = new Map(
   ),
 );
 
+const AUTHOR_PROVIDER_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  openai: ["openai"],
+  anthropic: ["anthropic"],
+  deepseek: ["deepseek"],
+  "deepseek-ai": ["deepseek"],
+  google: ["google"],
+  xai: ["xai"],
+  "x-ai": ["xai"],
+  zhipuai: ["zhipuai", "zai"],
+  zai: ["zai", "zhipuai"],
+  "z-ai": ["zhipuai", "zai"],
+  thudm: ["zhipuai", "zai"],
+  moonshotai: ["moonshotai", "moonshotai-cn"],
+  "moonshotai-cn": ["moonshotai-cn", "moonshotai"],
+  moonshot: ["moonshotai", "moonshotai-cn"],
+  kimi: ["moonshotai", "moonshotai-cn"],
+  alibaba: ["alibaba", "alibaba-cn"],
+  "alibaba-cn": ["alibaba-cn", "alibaba"],
+  qwen: ["alibaba", "alibaba-cn"],
+  minimax: ["minimax", "minimax-cn"],
+  "minimax-cn": ["minimax-cn", "minimax"],
+  minimaxai: ["minimax", "minimax-cn"],
+};
+
+const FIRST_PARTY_PROVIDERS = new Set(
+  Object.values(AUTHOR_PROVIDER_ALIASES).flat(),
+);
+
+function stripCatalogVariantSuffix(id: string): string {
+  return id.replace(/\[1m\]$|-1m$|-fast$|-paid$|:free$/, "");
+}
+
+function findOwnerCatalogModel(
+  catalog: Obj,
+  owner: string,
+  ckey: string,
+  canonicalLower?: string,
+): Obj | undefined {
+  const ownerLower = owner.toLowerCase();
+  const ckeyLower = ckey.toLowerCase();
+  const providers = AUTHOR_PROVIDER_ALIASES[ownerLower] ?? [ownerLower];
+  for (const providerKey of providers) {
+    const models = catalog[providerKey]?.models;
+    if (!models || typeof models !== "object") continue;
+    if (models[ckey]) return models[ckey];
+    for (const [k, m] of Object.entries(models) as [string, any][]) {
+      if (k.toLowerCase() === ckeyLower) return m;
+    }
+    if (canonicalLower) {
+      for (const m of Object.values(models) as any[]) {
+        if (typeof m?.canonical_model_id === "string" && m.canonical_model_id.toLowerCase() === canonicalLower) {
+          return m;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
 /**
  * Fill missing catalog fields from the built-in id table.
  * Priority (already applied before this runs): gateway /models fields > models.dev
  * (via convertCatalog's catalogModel lookup). This table is the last resort only.
  */
-export function enrichBuiltinModelCapabilities(models: Obj): Obj {
+export function enrichBuiltinModelCapabilities(
+  models: Obj,
+  opts?: { skipReasoningIds?: ReadonlySet<string>; reasoningOnly?: boolean },
+): Obj {
   for (const [id, model] of Object.entries(models) as [string, Obj][]) {
-    const bare = id.split("/").at(-1)?.toLowerCase();
+    const bare = stripCatalogVariantSuffix(id).split("/").at(-1)?.toLowerCase();
     if (!bare) continue;
     const builtin = BUILTIN_BY_ID.get(bare);
     if (!builtin) continue;
 
-    if (builtin.limit) {
-      const limit = { ...(model.limit || {}) };
-      if (limit.context == null && builtin.limit.context != null)
-        limit.context = builtin.limit.context;
-      if (limit.output == null && builtin.limit.output != null)
-        limit.output = builtin.limit.output;
-      if (Object.keys(limit).length) model.limit = limit;
+    if (!opts?.reasoningOnly) {
+      if (builtin.limit) {
+        const limit = { ...(model.limit || {}) };
+        if (limit.context == null && builtin.limit.context != null)
+          limit.context = builtin.limit.context;
+        if (limit.output == null && builtin.limit.output != null)
+          limit.output = builtin.limit.output;
+        if (Object.keys(limit).length) model.limit = limit;
+      }
+
+      if (!model.modalities && builtin.modalities)
+        model.modalities = structuredClone(builtin.modalities);
     }
 
-    if (model.reasoning == null && builtin.reasoning != null)
-      model.reasoning = builtin.reasoning;
+    const reasoningBlocked =
+      opts?.skipReasoningIds?.has(id) ||
+      model.reasoning === false ||
+      model.options?.supportsReasoningEffort === false;
 
-    if (!model.modalities && builtin.modalities)
-      model.modalities = structuredClone(builtin.modalities);
+    if (!reasoningBlocked) {
+      if (model.reasoning == null && builtin.reasoning != null)
+        model.reasoning = builtin.reasoning;
 
-    if (!model.variants && builtin.variants && Object.keys(builtin.variants).length)
-      model.variants = structuredClone(builtin.variants);
+      const hasVariants =
+        model.variants && typeof model.variants === "object" && Object.keys(model.variants).length > 0;
+      if (!hasVariants && builtin.variants && Object.keys(builtin.variants).length)
+        model.variants = structuredClone(builtin.variants);
 
-    if (builtin.options)
-      model.options = { ...builtin.options, ...(model.options || {}) };
+      if (builtin.options)
+        model.options = { ...builtin.options, ...(model.options || {}) };
 
-    if (
-      model.reasoning &&
-      model.variants &&
-      Object.keys(model.variants).length &&
-      model.options?.supportsReasoningEffort == null
-    ) {
-      model.options = { ...model.options, supportsReasoningEffort: true };
+      if (
+        model.reasoning &&
+        model.variants &&
+        Object.keys(model.variants).length &&
+        model.options?.supportsReasoningEffort == null
+      ) {
+        model.options = { ...model.options, supportsReasoningEffort: true };
+      }
     }
   }
   return models;
@@ -71,29 +144,67 @@ function npmAPI(npm: string) {
         : "openai-completions";
 }
 export function catalogModel(catalog: Obj | undefined, id: string) {
-  const entries = Object.entries(catalog || {}).flatMap(
-    ([provider, p]: [string, any]) =>
-      Object.entries(p.models || {}).map(([key, m]: [string, any]) => ({
-        provider,
-        key,
-        m,
-      })),
-  );
-  return (
-    entries.find(
-      (e) => (e.provider + "/" + e.key).toLowerCase() === id.toLowerCase(),
-    )?.m ||
-    entries.find(
-      (e) =>
-        e.key.toLowerCase() === id.toLowerCase() &&
-        e.m.canonical_model_id?.startsWith(e.provider + "/"),
-    )?.m ||
-    entries.find(
-      (e) =>
-        e.key.toLowerCase() === id.toLowerCase() ||
-        e.m.canonical_model_id?.toLowerCase() === id.toLowerCase(),
-    )?.m
-  );
+  if (!catalog || typeof catalog !== "object" || !id) return undefined;
+  const target = id.trim().toLowerCase();
+  if (!target) return undefined;
+
+  let bestRank = Infinity;
+  let bestHasOpts = false;
+  let bestModel: Obj | undefined;
+  const consider = (rank: number, candidate: Obj | undefined) => {
+    if (!candidate || typeof candidate !== "object") return;
+    const hasOpts = Array.isArray(candidate.reasoning_options) && candidate.reasoning_options.length > 0;
+    if (rank < bestRank || (rank === bestRank && hasOpts && !bestHasOpts)) {
+      bestRank = rank;
+      bestHasOpts = hasOpts;
+      bestModel = candidate;
+    }
+  };
+
+  for (const [provider, p] of Object.entries(catalog) as [string, any][]) {
+    const models = p?.models;
+    if (!models || typeof models !== "object") continue;
+    const providerLower = provider.toLowerCase();
+    for (const [key, m] of Object.entries(models) as [string, any][]) {
+      if (!m || typeof m !== "object") continue;
+      const keyLower = key.toLowerCase();
+      const qualified = `${providerLower}/${keyLower}`;
+      const canonical = typeof m.canonical_model_id === "string" ? m.canonical_model_id.trim() : "";
+      const canonicalLower = canonical.toLowerCase();
+      if (qualified === target) {
+        consider(0, m);
+      } else if (keyLower === target || (canonicalLower && canonicalLower === target)) {
+        const slash = canonical.indexOf("/");
+        if (slash > 0) {
+          const owner = canonical.slice(0, slash);
+          const ckey = canonical.slice(slash + 1);
+          const ownerProviders = AUTHOR_PROVIDER_ALIASES[owner.toLowerCase()] ?? [owner.toLowerCase()];
+          const native = ownerProviders.includes(providerLower);
+          const origin = native ? m : findOwnerCatalogModel(catalog, owner, ckey, canonicalLower);
+          consider(native || origin ? 1 : 2, origin || m);
+        } else {
+          consider(FIRST_PARTY_PROVIDERS.has(providerLower) ? 1 : 2, m);
+        }
+      }
+    }
+  }
+
+  // Known official vendor alias prefix fallback (e.g. THUDM/GLM-5.3 -> zhipuai, deepseek-ai/... -> deepseek)
+  // Scoped strictly to that vendor's own models.dev catalog so different vendors with same bare names never collide.
+  if (bestRank > 1) {
+    const slash = target.indexOf("/");
+    if (slash > 0) {
+      const prefix = target.slice(0, slash);
+      const rest = target.slice(slash + 1);
+      const aliases = AUTHOR_PROVIDER_ALIASES[prefix];
+      if (aliases && rest) {
+        const direct = findOwnerCatalogModel(catalog, prefix, rest, `${aliases[0]}/${rest}`);
+        consider(1, direct);
+      }
+    }
+  }
+
+  return bestModel;
 }
 export function configureReasoning(
   model: Obj,
@@ -177,8 +288,12 @@ export function configureReasoning(
     Object.assign(o, { temperature: null, top_p: null, topP: null });
   if (format === "minimax")
     Object.assign(o, {
-      supportsThinkingToggle: id === "minimax-m3",
-      supportsReasoningEffort: id === "minimax-m3.1-flash-preview",
+      supportsThinkingToggle:
+        id === "minimax-m3" || !!caps?.some((c) => c.type === "toggle"),
+      supportsReasoningEffort:
+        !!effort ||
+        id === "minimax-m3.1-flash-preview" ||
+        id.startsWith("minimax-m4"),
     });
   if (Object.keys(o).length) model.options = o;
 }
@@ -198,6 +313,7 @@ export function convertCatalog(
           .filter(([, v]: [string, any]) => v.status !== "deprecated")
           .map(([id]) => ({ id }));
   const out: Obj = {};
+  const skipReasoningIds = new Set<string>();
   for (const entry of entries) {
     const id = entry.id;
     if (!id || id.startsWith("jev-")) continue;
@@ -286,6 +402,7 @@ export function convertCatalog(
           : entry.reasoning_options?.length
             ? true
             : (reasoningInfo?.reasoning ?? !!efforts.length);
+    if (entry.reasoning === false) skipReasoningIds.add(id);
     if (reasoning) {
       model.reasoning = true;
       configureReasoning(model, id, api, preset, caps);
@@ -316,5 +433,65 @@ export function convertCatalog(
       if (!m.limit?.[key] && base.limit?.[key])
         m.limit = { ...m.limit, [key]: base.limit[key] };
   }
-  return enrichBuiltinModelCapabilities(out);
+  return enrichBuiltinModelCapabilities(out, { skipReasoningIds });
+}
+
+/**
+ * Enrich persisted/default `provider.models` entries that lack `variants` using cached `models.dev`
+ * metadata and the built-in capability fallback table, without clobbering manual limits, options,
+ * or `reasoningEfforts` / `reasoningEffortOverride`.
+ */
+export function enrichSavedModelsCapabilities(
+  models: Obj,
+  catalog?: Obj,
+  preset = "",
+  providerApi?: string,
+): Obj {
+  if (!models || typeof models !== "object" || providerApi === "codebuddy") return models;
+  const known = catalog?.[preset]?.models || {};
+  for (const [key, model] of Object.entries(models) as [string, Obj][]) {
+    if (!model || typeof model !== "object" || Array.isArray(model)) continue;
+    const hasVariants =
+      model.variants && typeof model.variants === "object" && Object.keys(model.variants).length > 0;
+    if (hasVariants || model.reasoning === false || model.options?.supportsReasoningEffort === false) {
+      continue;
+    }
+    const lookupId = String(model.localModel || key);
+    const baseId = stripCatalogVariantSuffix(lookupId);
+    const reasoningInfo =
+      known[lookupId] ||
+      known[baseId] ||
+      catalogModel(catalog, lookupId) ||
+      (baseId !== lookupId ? catalogModel(catalog, baseId) : undefined);
+    if (reasoningInfo) {
+      const caps = reasoningInfo.reasoning_options;
+      const efforts: string[] = (caps?.find((c: Obj) => c.type === "effort")?.values || []).filter(Boolean);
+      const variants: Record<string, { reasoningEffort: string }> = Object.fromEntries(
+        efforts.map((e: string) => [e, { reasoningEffort: e }]),
+      );
+      const reasoning = model.reasoning ?? reasoningInfo.reasoning ?? Boolean(efforts.length);
+      if (reasoning) {
+        const derived: Obj = {};
+        if (reasoningInfo.interleaved?.field === "reasoning_content") {
+          derived.options = { requiresReasoningContentOnAssistantMessages: true };
+        }
+        const api = resolveEffectiveProtocol(model.api || providerApi, lookupId, model.name || reasoningInfo.name);
+        configureReasoning(derived, lookupId, api, preset, caps);
+        if (derived.options?.supportsThinkingToggle === false) delete variants.none;
+        if (model.reasoning == null) model.reasoning = true;
+        if (derived.options) {
+          model.options = { ...derived.options, ...(model.options || {}) };
+        }
+        if (
+          model.options?.supportsReasoningEffort !== false &&
+          Object.keys(variants).length > 0
+        ) {
+          model.variants = variants;
+        }
+      }
+    }
+    const fallbackTarget: Obj = { [lookupId]: model };
+    enrichBuiltinModelCapabilities(fallbackTarget, { reasoningOnly: true });
+  }
+  return models;
 }

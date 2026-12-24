@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { convertCatalog } from "../server/core/model-capabilities";
+import {
+  catalogModel,
+  convertCatalog,
+  enrichSavedModelsCapabilities,
+} from "../server/core/model-capabilities";
 import { wireOptions } from "../server/core/config";
 test("multi-endpoint catalogs prefer native Claude and Responses families without inventing an endpoint", () => {
   const all = ["/chat/completions", "/messages", "/responses"];
@@ -122,6 +126,17 @@ test("vendor thinking parameters are translated rather than leaking capability m
   assert.equal(qwen.enable_thinking, false);
   assert.equal(qwen.thinkingFormat, undefined);
   assert.equal(qwen.reasoning_effort, undefined);
+  const qwenEffort = wireOptions({
+    ...base,
+    options: {
+      thinkingFormat: "qwen",
+      reasoningEffort: "xhigh",
+      supportsThinkingToggle: true,
+      supportsReasoningEffort: true,
+    },
+  });
+  assert.equal(qwenEffort.enable_thinking, true);
+  assert.equal(qwenEffort.reasoning_effort, "xhigh");
   const zai = wireOptions({
     ...base,
     options: {
@@ -138,34 +153,230 @@ test("vendor thinking parameters are translated rather than leaking capability m
   assert.equal(router.reasoning.effort, "high");
 });
 
-test("lean openai-compatible catalog: builtin table fills when models.dev misses", () => {
+test("lean openai-compatible catalog: builtin table fills models.dev-aligned efforts when models.dev misses", () => {
   const models = convertCatalog({
     data: [
+      { id: "gpt-5.3-codex-spark", object: "model", created: 1, owned_by: "openai" },
       { id: "gpt-5.5", object: "model", created: 1, owned_by: "openai" },
+      { id: "gpt-5.6-sol", object: "model", created: 1, owned_by: "openai" },
+      { id: "gpt-6-astra", object: "model", created: 1, owned_by: "openai" },
       { id: "gpt-6.1-sol", object: "model", created: 1, owned_by: "openai" },
+      { id: "gpt-6.1-terra", object: "model", created: 1, owned_by: "openai" },
+      { id: "gpt-6.2-sol", object: "model", created: 1, owned_by: "openai" },
       { id: "grok-4.7", object: "model", created: 1, owned_by: "xai" },
+      { id: "gpt-live-1", object: "model", created: 1, owned_by: "openai" },
       { id: "gpt-image-2", object: "model", created: 1, owned_by: "openai" },
       { id: "GPT-5.5", object: "model", created: 1, owned_by: "openai" },
     ],
   });
-  for (const id of ["gpt-5.5", "gpt-6.1-sol", "grok-4.7"]) {
+  const expectedEfforts: Record<string, string[]> = {
+    "gpt-5.3-codex-spark": ["low", "medium", "high", "xhigh"],
+    "gpt-5.5": ["none", "low", "medium", "high", "xhigh"],
+    "gpt-5.6-sol": ["none", "low", "medium", "high", "xhigh", "max"],
+    "gpt-6-astra": ["low", "medium", "high", "xhigh", "max"],
+    "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max"],
+    "gpt-6.1-terra": ["none", "low", "medium", "high", "xhigh", "max"],
+    "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max"],
+    "grok-4.7": ["low", "medium", "high", "xhigh"],
+  };
+  for (const [id, efforts] of Object.entries(expectedEfforts)) {
     assert.equal(models[id].limit.context, 200000, id + " context");
     assert.equal(models[id].limit.output, 128000, id + " output");
     assert.equal(models[id].reasoning, true, id + " reasoning");
     assert.equal(models[id].options.supportsReasoningEffort, true, id + " effort flag");
     assert.deepEqual(
-      Object.keys(models[id].variants).sort(),
-      ["high", "low", "medium"],
+      Object.keys(models[id].variants),
+      efforts,
       id + " variants",
     );
   }
+  assert.equal(models["gpt-live-1"].reasoning, false);
+  assert.equal(models["gpt-live-1"].variants, undefined);
   assert.equal(models["gpt-image-2"].reasoning, false);
   assert.equal(models["gpt-image-2"].variants, undefined);
   assert.deepEqual(models["gpt-image-2"].modalities?.input, ["text", "image"]);
   assert.equal(models["gpt-image-2"].limit.context, 32000);
   // Case-insensitive exact id match still enriches.
   assert.equal(models["GPT-5.5"].reasoning, true);
-  assert.ok(models["GPT-5.5"].variants.high);
+  assert.ok(models["GPT-5.5"].variants.xhigh);
+});
+
+test("catalogModel prefers first-party SKUs even without canonical_model_id and honors vendor prefixes", () => {
+  const catalog = {
+    "sap-ai-core": {
+      models: {
+        "gpt-5.2": {
+          canonical_model_id: "openai/gpt-5.2",
+          reasoning: true,
+          reasoning_options: [{ type: "effort", values: ["none", "minimal", "low", "medium", "high"] }],
+        },
+      },
+    },
+    bumo: {
+      models: {
+        "claude-opus-4-6": {
+          canonical_model_id: "anthropic/claude-opus-4-6",
+          reasoning: true,
+          reasoning_options: [{ type: "effort", values: ["none", "low", "medium", "high", "max"] }],
+        },
+      },
+    },
+    baseten: {
+      models: {
+        "deepseek-ai/DeepSeek-V4.1-Flash": {
+          canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+          reasoning: true,
+          reasoning_options: [{ type: "effort", values: ["none", "high", "max"] }],
+        },
+      },
+    },
+    openai: {
+      npm: "@ai-sdk/openai",
+      models: {
+        // Real models.dev first-party entries often omit canonical_model_id.
+        "gpt-5.2": {
+          reasoning: true,
+          reasoning_options: [{ type: "effort", values: ["none", "low", "medium", "high", "xhigh"] }],
+        },
+      },
+    },
+    anthropic: {
+      npm: "@ai-sdk/anthropic",
+      models: {
+        "claude-opus-4-6": {
+          reasoning: true,
+          reasoning_options: [
+            { type: "toggle" },
+            { type: "effort", values: ["low", "medium", "high", "max"] },
+            { type: "budget_tokens", min: 1024 },
+          ],
+        },
+      },
+    },
+    deepseek: {
+      models: {
+        "deepseek-flash": {
+          canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+          reasoning: true,
+          reasoning_options: [
+            { type: "toggle" },
+            { type: "effort", values: ["low", "high", "max"] },
+          ],
+        },
+      },
+    },
+    zhipuai: {
+      models: {
+        "glm-5.3": {
+          canonical_model_id: "zhipuai/glm-5.3",
+          reasoning: true,
+          reasoning_options: [{ type: "effort", values: ["low", "high", "max"] }],
+        },
+      },
+    },
+  };
+
+  assert.deepEqual(catalogModel(catalog, "gpt-5.2")?.reasoning_options?.[0]?.values, [
+    "none",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+  ]);
+  assert.deepEqual(
+    catalogModel(catalog, "claude-opus-4-6")?.reasoning_options?.find((c: any) => c.type === "effort")?.values,
+    ["low", "medium", "high", "max"],
+  );
+  assert.deepEqual(
+    catalogModel(catalog, "deepseek-ai/DeepSeek-V4.1-Flash")?.reasoning_options?.find((c: any) => c.type === "effort")?.values,
+    ["low", "high", "max"],
+  );
+  assert.deepEqual(
+    catalogModel(catalog, "THUDM/GLM-5.3")?.reasoning_options?.[0]?.values,
+    ["low", "high", "max"],
+  );
+  // Unknown or mismatched vendor prefix must not borrow another vendor's same-named model.
+  assert.equal(catalogModel(catalog, "openai/glm-5.3"), undefined);
+  assert.equal(catalogModel(catalog, "unknown-vendor/glm-5.3"), undefined);
+});
+
+test("minimax-cn and explicit gateway reasoning=false / empty reasoning_options preserve exact capabilities", () => {
+  const minimaxMeta = {
+    npm: "@ai-sdk/anthropic",
+    models: {
+      "MiniMax-M3": { reasoning: true, reasoning_options: [{ type: "toggle" }] },
+      "MiniMax-M4": {
+        reasoning: true,
+        reasoning_options: [{ type: "effort", values: ["low", "medium", "high", "xhigh", "max"] }],
+      },
+      "DeepSeek-Flash": {
+        reasoning: true,
+        reasoning_options: [
+          { type: "toggle" },
+          { type: "effort", values: ["low", "high", "max"] },
+        ],
+      },
+      "MiniMax-M2.7": { reasoning: true, reasoning_options: [] },
+    },
+  };
+  const minimaxModels = convertCatalog(null, minimaxMeta, undefined, "minimax-cn");
+  assert.equal(minimaxModels["MiniMax-M3"].variants, undefined);
+  assert.equal(minimaxModels["MiniMax-M3"].options.supportsThinkingToggle, true);
+  assert.deepEqual(Object.keys(minimaxModels["MiniMax-M4"].variants), ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(Object.keys(minimaxModels["DeepSeek-Flash"].variants), ["low", "high", "max"]);
+  assert.equal(minimaxModels["DeepSeek-Flash"].options.supportsThinkingToggle, true);
+  assert.equal(minimaxModels["MiniMax-M2.7"].variants, undefined);
+
+  // Explicit gateway reasoning: false or reasoning_options: [] must not be overridden by builtin table.
+  const denied = convertCatalog({
+    data: [
+      { id: "gpt-5.5", reasoning: false },
+      { id: "grok-4.7", reasoning: true, reasoning_options: [] },
+    ],
+  });
+  assert.equal(denied["gpt-5.5"].reasoning, undefined);
+  assert.equal(denied["gpt-5.5"].variants, undefined);
+  assert.equal(denied["grok-4.7"].reasoning, true);
+  assert.equal(denied["grok-4.7"].variants, undefined);
+});
+
+test("enrichSavedModelsCapabilities backfills models.dev efforts onto default/saved models without clobbering overrides", () => {
+  const catalog = {
+    openai: {
+      models: {
+        "gpt-5.4": {
+          reasoning: true,
+          reasoning_options: [{ type: "effort", values: ["none", "low", "medium", "high", "xhigh"] }],
+        },
+      },
+    },
+    anthropic: {
+      models: {
+        "claude-sonnet-4-6": {
+          reasoning: true,
+          reasoning_options: [
+            { type: "toggle" },
+            { type: "effort", values: ["low", "medium", "high", "max"] },
+            { type: "budget_tokens", min: 1024 },
+          ],
+        },
+      },
+    },
+  };
+  const saved: Record<string, any> = {
+    "gpt-5.4": { name: "My GPT-5.4", limit: { context: 128000, output: 16000 } },
+    "claude-sonnet-4-6[1m]": { modalities: { input: ["text", "image"] }, options: { reasoningEffort: "medium" } },
+    "gpt-6.2-sol": { name: "Builtin Fallback" },
+    "plain-no-reasoning": { name: "Plain" },
+  };
+  enrichSavedModelsCapabilities(saved, catalog, "", "auto");
+  assert.deepEqual(Object.keys(saved["gpt-5.4"].variants), ["none", "low", "medium", "high", "xhigh"]);
+  assert.deepEqual(saved["gpt-5.4"].limit, { context: 128000, output: 16000 });
+  assert.deepEqual(Object.keys(saved["claude-sonnet-4-6[1m]"].variants), ["low", "medium", "high", "max"]);
+  assert.equal(saved["claude-sonnet-4-6[1m]"].options.reasoningEffort, "medium");
+  assert.equal(saved["claude-sonnet-4-6[1m]"].options.thinkingFormat, "anthropic");
+  assert.deepEqual(Object.keys(saved["gpt-6.2-sol"].variants), ["low", "medium", "high", "xhigh", "max"]);
+  assert.equal(saved["plain-no-reasoning"].variants, undefined);
 });
 
 test("openai-compatible lean catalog: models.dev enriches before builtin table", () => {

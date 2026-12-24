@@ -722,7 +722,7 @@ export function wireOptions(m: Model) {
   }
   if (format === "qwen") {
     opts.enable_thinking = !disabled;
-    delete opts.reasoning_effort;
+    if (disabled || !m.options.supportsReasoningEffort) delete opts.reasoning_effort;
   }
   if (format === "openrouter") {
     opts.reasoning = {

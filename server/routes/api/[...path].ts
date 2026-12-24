@@ -1792,8 +1792,7 @@ export default defineEventHandler(async (event) => {
         );
         const prepared = await prepareUserProviderForDiscover(store, user.id, a.id, a.provider);
         const p = await engine.catalog.provider(prepared, { model: "", provider: {} }, { scope: "user", userId: user.id });
-        const fetched = await engine.catalog.models(p, true, { scope: "user", userId: user.id });
-        const models = mergeCatalogModels(fetched.models, modelEntries(p.models));
+        const models = await engine.catalog.discoverModels(p, { scope: "user", userId: user.id });
         return { models };
       }
       if (path[2] === "models" && path.length === 3 && method === "GET") {
@@ -2282,8 +2281,7 @@ export default defineEventHandler(async (event) => {
         const raw = structuredClone(a.provider);
         mergeSecrets(raw, sysCfg.provider?.[a.id]);
         const p = await engine.catalog.provider(raw, sysCfg),
-          fetched = await engine.catalog.models(p, true),
-          models = mergeCatalogModels(fetched.models, modelEntries(p.models));
+          models = await engine.catalog.discoverModels(p);
         return { models };
       }
       if (path[1] === "presets") {

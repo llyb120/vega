@@ -562,3 +562,59 @@ test("SceneSettings selector lists manually configured reasoning effort variants
     await store.close();
   }
 });
+
+test("non-preset default models get models.dev reasoning efforts while preserving manual override priority", async () => {
+  const store = await Store.open(":memory:");
+  await store.put("models.dev", {
+    at: Date.now(),
+    data: {
+      openai: {
+        models: {
+          "gpt-5.4": {
+            reasoning: true,
+            reasoning_options: [{ type: "effort", values: ["none", "low", "medium", "high", "xhigh"] }],
+          },
+        },
+      },
+    },
+  });
+  const catalog = new Catalog(store, new Subscriptions(store, ""));
+  try {
+    const cfg: Config = {
+      model: "",
+      provider: {
+        custom: {
+          api: "openai-responses",
+          options: { baseURL: "https://custom.fixture.test/v1", apiKey: "sk-test" },
+          models: {
+            "gpt-5.4": {
+              name: "GPT-5.4 Default",
+              limit: { context: 200000, output: 32000 },
+              reasoningEfforts: ["low", "high"],
+            },
+          },
+        },
+      },
+    };
+
+    // models.dev enriches default model variants; interface/catalog takes precedence over non-override manual fallback
+    let listed = await catalog.list(cfg);
+    assert.deepEqual(listed.find((m) => m.id === "custom/gpt-5.4")?.variants, [
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+    ]);
+    const resolved = await catalog.resolve(cfg, "custom/gpt-5.4/variant/xhigh");
+    assert.equal(resolved.options.reasoningEffort, "xhigh");
+
+    // Manual override still wins when reasoningEffortOverride is true
+    cfg.provider.custom.models["gpt-5.4"].reasoningEffortOverride = true;
+    listed = await catalog.list(cfg);
+    assert.deepEqual(listed.find((m) => m.id === "custom/gpt-5.4")?.variants, ["low", "high"]);
+    await assert.rejects(catalog.resolve(cfg, "custom/gpt-5.4/variant/xhigh"), /Variant not configured: xhigh/);
+  } finally {
+    await store.close();
+  }
+});

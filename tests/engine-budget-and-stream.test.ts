@@ -67,8 +67,9 @@ test("builtin model capabilities include gpt-6.2-sol matching gpt-6.1-sol conven
   assert.ok(caps, "gpt-6.2-sol must exist in shared/builtin-model-capabilities.json");
   assert.deepEqual(caps.limit, { context: 200000, output: 128000 });
   assert.equal(caps.reasoning, true);
-  assert.deepEqual(Object.keys(caps.variants).sort(), ["high", "low", "medium"]);
+  assert.deepEqual(Object.keys(caps.variants), ["low", "medium", "high", "xhigh", "max"]);
   assert.equal(caps.options.supportsReasoningEffort, true);
+  assert.equal(caps.options.supportsThinkingToggle, false);
 
   const enriched = enrichBuiltinModelCapabilities({ "provider-3/gpt-6.2-sol": {} });
   assert.deepEqual(enriched["provider-3/gpt-6.2-sol"].limit, { context: 200000, output: 128000 });

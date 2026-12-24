@@ -1,4 +1,4 @@
-import { convertCatalog } from "./model-capabilities";
+import { convertCatalog, enrichSavedModelsCapabilities } from "./model-capabilities";
 import { estimateCost, modelPriceIndex } from "./model-prices";
 import type { RequestUsage } from "./request-usage";
 import { createHash, randomUUID } from "node:crypto";
@@ -360,12 +360,7 @@ export class Catalog {
         if (!isUser && p.localAuth === "codex") url += "?client_version=0.134.0";
         const budget = { bytes: 16 << 20 };
         const preset = presets.find((v) => v.id === p.preset);
-        const needsMetadata =
-          !!preset?.modelsDev ||
-          (isUser
-            ? ["commandcode", "opendesign"].includes(p.preset)
-            : ["commandcode", "opendesign", "local-codex", "local-claude-code"].includes(p.preset));
-        const metadata = await this.modelMetadata(needsMetadata);
+        const metadata = await this.modelMetadata(true);
         const entriesAll: Obj[] = [];
         let availability = true;
         let cursor = "";
@@ -435,6 +430,16 @@ export class Catalog {
           seen.add(cursor);
           assert(page < 999, "Model catalog page limit reached");
         }
+        if (["local-codex", "local-claude-code"].includes(p.preset)) {
+          const claudeAliases = new Set(["sonnet", "opus", "haiku", "opusplan", "sonnet[1m]", "opus[1m]", "haiku[1m]", "opusplan[1m]"]);
+          const seenIds = new Set(entriesAll.map((m) => String(m?.id || "")));
+          for (const id of Object.keys(modelEntries(p.models))) {
+            if (!id || seenIds.has(id)) continue;
+            if (p.localAuth === "claude-code" && claudeAliases.has(id)) continue;
+            entriesAll.push({ id });
+            seenIds.add(id);
+          }
+        }
         const catalogID =
           p.preset || "";
         models = convertCatalog(
@@ -486,6 +491,16 @@ export class Catalog {
       if (this.inflightModels.get(identity) === task) this.inflightModels.delete(identity);
     }
   }
+  private async enrichProviderModels(p: Obj, models: Obj, refreshMetadata = false): Promise<Obj> {
+    if (p.api === "codebuddy" || !Object.keys(models).length) return models;
+    const metadata = await this.modelMetadata(refreshMetadata);
+    return enrichSavedModelsCapabilities(models, metadata?.data, p.preset || "", p.api);
+  }
+  async discoverModels(p: Obj, scope?: ProviderCatalogScope): Promise<Obj> {
+    const fetched = await this.models(p, true, scope);
+    const merged = mergeCatalogModels(fetched.models, modelEntries(p.models));
+    return await this.enrichProviderModels(p, merged, true);
+  }
   async resolve(config: Config | EffectiveConfig, selection = config.model) {
     const effective = config as EffectiveConfig;
     if (isUserScopedSelection(selection)) {
@@ -503,6 +518,7 @@ export class Catalog {
           const dynamic = await this.models(p, false, scope);
           p.models = mergeCatalogModels(catalogContextModels(dynamic.models), modelEntries(p.models));
         }
+        p.models = await this.enrichProviderModels(p, modelEntries(p.models));
         const nextEffective: EffectiveConfig = {
           ...effective,
           _userProviders: { ...effective._userProviders, [providerID]: p },
@@ -534,6 +550,7 @@ export class Catalog {
           p.models[alias].localModel = dynamic.models[alias].localModel;
         }
       }
+      p.models = await this.enrichProviderModels(p, modelEntries(p.models));
       const updatedProviders = { ...sysProviders, [providerID]: p };
       const resolvedConfig: EffectiveConfig = effective._systemProviders
         ? { ...effective, _systemProviders: updatedProviders }
@@ -606,6 +623,7 @@ export class Catalog {
               models,
             );
           }
+          models = await this.enrichProviderModels(p, models, force);
           for (const [key, m] of Object.entries(models)) {
             if (
               raw.modelFilter?.length &&
@@ -654,6 +672,7 @@ export class Catalog {
               models,
             );
           }
+          models = await this.enrichProviderModels(p, models, force);
           for (const [key, m] of Object.entries(models)) {
             if (
               raw.modelFilter?.length &&

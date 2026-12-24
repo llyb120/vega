@@ -397,7 +397,9 @@ export class Subscriptions {
           ? {
               [model]: {
                 modalities: { input: ["text", "image"] },
-                options: { reasoningEffort: cfg.model_reasoning_effort },
+                ...(cfg.model_reasoning_effort
+                  ? { options: { reasoningEffort: cfg.model_reasoning_effort } }
+                  : {}),
               },
             }
           : {},
@@ -411,12 +413,24 @@ export class Subscriptions {
       env.ANTHROPIC_API_KEY ||
       env.ANTHROPIC_AUTH_TOKEN;
     assert(!cfg.apiKeyHelper, "Will not execute Claude apiKeyHelper");
+    const selected =
+      env.ANTHROPIC_MODEL ||
+      (typeof cfg.model === "string" ? cfg.model.trim() : "") ||
+      env.ANTHROPIC_DEFAULT_MODEL ||
+      (direct ? "" : "sonnet");
+    const effort =
+      env.CLAUDE_CODE_EFFORT_LEVEL ||
+      (typeof cfg.effortLevel === "string" ? cfg.effortLevel.trim() : "");
     const names = [
-      env.ANTHROPIC_MODEL,
-      env.ANTHROPIC_DEFAULT_OPUS_MODEL,
-      env.ANTHROPIC_DEFAULT_SONNET_MODEL,
-      env.ANTHROPIC_DEFAULT_HAIKU_MODEL,
-    ].filter(Boolean);
+      ...new Set(
+        [
+          selected,
+          env.ANTHROPIC_DEFAULT_OPUS_MODEL,
+          env.ANTHROPIC_DEFAULT_SONNET_MODEL,
+          env.ANTHROPIC_DEFAULT_HAIKU_MODEL,
+        ].filter(Boolean),
+      ),
+    ];
     return {
       name: "本地 Claude Code",
       api: "anthropic-messages",
@@ -426,7 +440,13 @@ export class Subscriptions {
         apiKey: env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || "",
       },
       models: Object.fromEntries(
-        names.map((n) => [n, { modalities: { input: ["text", "image"] } }]),
+        names.map((n) => [
+          n,
+          {
+            modalities: { input: ["text", "image"] },
+            ...(n === selected && effort ? { options: { reasoningEffort: effort } } : {}),
+          },
+        ]),
       ),
     };
   }
