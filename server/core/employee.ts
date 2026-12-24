@@ -370,7 +370,7 @@ export type Task = Obj & TaskChainFields & {
   deliveryVersions?: DeliveryVersion[];
   codingPreviewAttempt?: string;
   acceptedInterim?: string;
-  reviewHold?: { session: string; revision: number; refs: number[]; repair?: boolean; verifier?: true; decision?: true; versionId?: string };
+  reviewHold?: { session: string; revision: number; refs: number[]; repair?: boolean; replyTooLong?: true; verifier?: true; decision?: true; versionId?: string };
   unverifiedDraftVersion?: string;
   acceptedUnverifiedDraft?: string;
   reviewReminder?: { start: number; digest: string };
@@ -696,6 +696,16 @@ const isLegacyInFlightCycle = (t: Task): boolean => {
 /** True ONLY for model-initiated sleep (task_wait), never for active execution or OS/LLM transient parks. */
 const isModelDeferredChild = (t?: Task | null): boolean =>
   Boolean(t && t.status === "deferred" && !t.backgroundWait && !t.backoffYield);
+// Only the review itself may expire at the next slot. Human decisions,
+// authorization, verification and credential prompts still block execution.
+function isHeldScheduleReview(t: Task) {
+  const hold = t.reviewHold;
+  return t.scheduleTemplateId && t.status === "waiting" && hold && hold.session === t.workSession &&
+    hold.revision === (t.revision || 0) && !hold.decision && !hold.verifier &&
+    !t.waitingAssist?.kind && !t.waitingAssist?.credential && !t.waitingAssist?.options?.length &&
+    !t.pendingActionApproval && !t.pendingGitDivergence && !t.novaVerify &&
+    !t.partialDelivery && !t.supplementPending && !t.backgroundWait;
+}
 /** True iff task_progress actually completed at least one new step (blocks cosmetic plan wording resets). */
 function planMadeForwardProgress(prev: Obj[] | undefined, next: Obj[] | undefined): boolean {
   if (!Array.isArray(next) || !next.length) return false;
@@ -2663,7 +2673,8 @@ export class Employee {
         const due = task.schedule?.dueAt || 0;
         const hasQueuedFire = Boolean(task.schedule?.queuedFire);
         if (activeChild) {
-          if (isModelDeferredChild(activeChild) && !this.busy.has(activeChild.id) && (hasQueuedFire || (due > 0 && due <= now))) {
+          if (!this.busy.has(activeChild.id) && ((isModelDeferredChild(activeChild) && hasQueuedFire) ||
+              (due > 0 && due <= now && (isModelDeferredChild(activeChild) || isHeldScheduleReview(activeChild))))) {
             hasMaintenance = true;
             hasPhase2 = true;
           } else if (due > now) {
@@ -3417,7 +3428,8 @@ export class Employee {
     const frozenDraft = !ended(task.status) && !task.supplementPending &&
       savedDraft?.session === task.workSession && savedDraft?.revision === (task.revision || 0) &&
       savedDraft?.cycle === (task.cycleBoundarySeq || 0) && savedDraft?.plan === (task.planRevision || 0) ? savedDraft : undefined;
-    const hold = (task.status === "waiting" || task.status === "review_paused" || task.status === "stopped") && task.reviewHold?.session === task.workSession &&
+    const hold = (task.status === "waiting" || task.status === "review_paused" || task.status === "stopped" ||
+      (task.status === "failed" && task.scheduleTemplateId)) && task.reviewHold?.session === task.workSession &&
       task.reviewHold?.revision === (task.revision || 0) ? task.reviewHold : undefined;
     const pending = frozenDraft || hold || (task.status === "approval" && task.partialDelivery) ||
       (task.status === "waiting" && (task.waitingAssist?.options?.some(opt => opt.partialDelivery) || task.waiting?.includes(SETTLE_CHOICE)));
@@ -3457,7 +3469,7 @@ export class Employee {
       if (reply?.text) {
         try {
           const data = JSON.parse(reply.text);
-          if (data.code === "delivery_evidence_missing" && Array.isArray(data.missing) && data.missing.length &&
+          if (["delivery_evidence_missing", "delivery_reply_too_long"].includes(data.code) && Array.isArray(data.missing) && data.missing.length &&
               data.missing.every((s: unknown) => typeof s === "string"))
             reviewMessage = reviewWaiting(data.missing, true);
         } catch { /* Preserve the original question on an archived or malformed tool result. */ }
@@ -5262,13 +5274,16 @@ export class Employee {
                   waived: [...new Set([...approvedStages.map(p => p.descriptor), ...(accepted || proposedPartial ? unmet.map(item => item.content) : [])])],
                   waivedStages: [...approvedStages, ...(proposedPartial ? prePhaseAudit.anomalies.filter(p =>
                     proposedPartial!.waived.some(step => step.content === p.descriptor)) : [])].map(p => p.phaseSession),
-                }, execOpts.reviewAttempts);
+                }, execOpts.reviewAttempts, versionFiles.files.length
+                  ? versionText(preResolvedSummary, preResolvedDeliverable || preResolvedCompletion, proposedPartial?.caveats ?? caveatsCheck.caveats)
+                  : proposal);
                 const receiptScopeCurrent = async () => !!current.workSession &&
                   (await modelHistoryRows(this.store, current.workSession)).revision === preHistory?.revision &&
                   (!verdict.receiptScopeCurrent || await verdict.receiptScopeCurrent());
                 if (!verdict.passed || !("basis" in verdict)) {
                   const unavailable = "unavailable" in verdict && verdict.unavailable;
                   // Keep the exact replay counter separate from gaps that persist through unrelated work.
+                  const lengthIssue = "replyLength" in verdict && verdict.replyLength;
                   const failureScope = JSON.stringify([current.workSession, current.revision || 0, since, sinceSeq,
                     "repeatScope" in verdict ? verdict.repeatScope : latestSubstantiveToolSeq(sessionRows, true)]);
                   let stagedDraft: {
@@ -5389,6 +5404,7 @@ export class Employee {
                       // For an ongoing repair, post one reply even if the evidence did not change.
                       if (!holding && (saved || interim)) {
                         const progress = interim ? interimText(interim) + "\n\n正在继续补证，有新结论会再交付。"
+                          : lengthIssue ? "回复超过字数限制，正在压缩。"
                           : "已保存报告草稿，正在继续补证。可在产物里查看这一版。";
                         const body = progress + (questions.length
                           ? "\n\n草稿里有 " + questions.length + " 项待确认，可查看清单后直接按编号回复。" : "");
@@ -5441,14 +5457,14 @@ export class Employee {
                     const quiet = shareable && !unavailable && !questions.length && !proposedPartial &&
                       !t.partialDelivery && !t.schedule && !t.scheduleTemplateId;
                     t.status = quiet ? "review_paused" : "waiting";
-                    const reply = unavailable ? "重试复核" : "继续补证";
+                    const reply = unavailable ? "重试复核" : lengthIssue ? "修改回复" : "继续补证";
                     t.waiting = unavailable ? verdict.missing[0] + "，尚未交付。" + (cited.refs.length || stagedDraft ? "可在任务详情查看报告草稿。" : "") +
                       "已暂停自动重试。回复“" + reply + "”可继续，或补充新要求。" :
                       reviewWaiting(verdict.missing, !!cited.refs.length, "cached" in verdict && !!verdict.cached, quiet);
                     t.reviewHold = { session: t.workSession, revision: t.revision || 0, refs: cited.refs,
                       ...(saved && { versionId: saved.version.id }),
-                      ...(!unavailable && { repair: true }) };
-                    t.waitingAssist = { title: quiet ? "核查暂停" : unavailable ? "交付复核已暂停" : "交付仍有证据缺口", allowCustom: true,
+                      ...(!unavailable && { repair: true }), ...(lengthIssue && { replyTooLong: true }) };
+                    t.waitingAssist = { title: quiet ? "核查暂停" : unavailable ? "交付复核已暂停" : lengthIssue ? "回复超过字数限制" : "交付仍有证据缺口", allowCustom: true,
                       reviewDraft: !!(cited.refs.length || stagedDraft),
                       ...(!quiet && !questions.length && { quickActions: [{ label: reply, reply, tone: "primary" as const }] }) };
                     if (quiet && saved) {
@@ -5481,7 +5497,8 @@ export class Employee {
                     this.note(s, t, quiet ? "progress" : "help", "热心市民", t.waiting);
                     return true;
                   });
-                  return { stop: paused, value: { ok: false, code: unavailable ? "delivery_review_unavailable" : "delivery_evidence_missing",
+                  return { stop: paused, value: { ok: false, code: unavailable ? "delivery_review_unavailable" : lengthIssue ? "delivery_reply_too_long" : "delivery_evidence_missing",
+                    ...(lengthIssue && { replyLength: lengthIssue }),
                     ...("cached" in verdict && verdict.cached && { reusedReview: true }),
                     missing: verdict.missing, next: paused ? "复核已暂停，保留现有成果。不要回放工具、要求用户确认重试或调用 task_wait。" :
                       unavailable ? "任务已变化，请核对最新要求。" :
@@ -8459,13 +8476,15 @@ export class Employee {
                 delete t.reviewFailures;
                 delete t.waitingAssist;
                 await this.discardUnverifiedDraft(t);
-                const retry = (paused && commandText === "重新核查") || (!hold.verifier && commandText === (hold.repair ? "继续补证" : "重试复核"));
+                const retry = (paused && commandText === "重新核查") || (!hold.verifier && commandText === (hold.replyTooLong ? "修改回复" : hold.repair ? "继续补证" : "重试复核"));
                 if (!retry || hold.session !== t.workSession || hold.revision !== (t.revision || 0))
                   return await applySupplementToTask(t, answerText);
                 // This is a retry, not a scope amendment or a new partial-delivery decision.
                 const refs = hold.refs.length ? "上次正文 deliverableRefs=" + JSON.stringify(hold.refs) + "。" : "";
                 addReviewReminder(t, refs + (hold.verifier
                   ? "仅重新请求上次中断的实现方案核对，沿用当前规划和工作区，不重复执行写入或已完成的操作。验证通过后仍须独立审计。"
+                  : hold.replyTooLong
+                  ? "只压缩正文和摘要，重新引用修改后的正文。保留原始回执，不重复查询、推送或写入。"
                   : hold.repair
                   ? "用户要求继续补证。仅核查上次 task_complete 退回的缺口，修正无依据的结论，不重做已完成的操作。"
                   : "用户要求重试复核。复用上次的交付内容和证据，直接重提 task_complete，不要重做已完成的操作。"));
@@ -10261,7 +10280,25 @@ export class Employee {
           if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
             const activeChild = this.activeChildOf(s, t.id);
             if (activeChild) {
-              if (isModelDeferredChild(activeChild) && !this.busy.has(activeChild.id) && (hasQueuedFire || (due > 0 && due <= now))) {
+              if (due > 0 && due <= now && isHeldScheduleReview(activeChild)) {
+                if (this.busy.has(activeChild.id)) {
+                  next = Math.min(next, now + 1000);
+                  continue;
+                }
+                await this.discardUnverifiedDraft(activeChild);
+                activeChild.status = "failed";
+                activeChild.finishedAt = now;
+                activeChild.nextCheckAt = 0;
+                activeChild.delivered = false;
+                activeChild.result = "本轮复核未通过，未交付。已到下一定时周期，不重放本轮操作。";
+                delete activeChild.waiting;
+                delete activeChild.waitingAssist;
+                this.note(s, activeChild, "progress", "热心市民", activeChild.result);
+                const sync = this.syncTemplateFromChild(s, activeChild, now);
+                autoSettledCleanup.push({ childId: activeChild.id, pruneSessions: sync.pruneSessions,
+                  sessions: [...new Set([activeChild.workSession, activeChild.computerSession].filter((id): id is string => !!id))] });
+                changed = true;
+              } else if (isModelDeferredChild(activeChild) && !this.busy.has(activeChild.id) && (hasQueuedFire || (due > 0 && due <= now))) {
                 autoSettledCleanup.push(this.autoSettleDeferredChild(s, t, activeChild, now, { reason: "cycle_boundary" }));
                 changed = true;
               } else if (due > now) {

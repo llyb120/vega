@@ -63,7 +63,7 @@ export function projectHostReceipt(row: Readonly<Message>, enabled: boolean, red
         typeof value.workId !== "string" || !/^w\d+-\d+$/.test(value.workId))) return row;
     if (narrow === "audit") {
       const rejected = value.ok === false && (value.code === "delivery_review_unavailable" ||
-        value.code === "delivery_evidence_missing") && Array.isArray(value.missing) &&
+        value.code === "delivery_reply_too_long" || value.code === "delivery_evidence_missing") && Array.isArray(value.missing) &&
         value.missing.every((item:unknown) => typeof item === "string") && typeof value.next === "string" && !value.changedSteps;
       const passed = !row.error && value.ok === true && (value.review?.basis === "answer" || value.review?.basis === "receipts") &&
         Array.isArray(value.review.refs) && typeof value.deliveryQuality === "string";

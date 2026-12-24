@@ -2042,7 +2042,7 @@ export class Tools {
       // A structured refusal is still an unsuccessful tool call. Keep its recovery
       // instructions in the transcript and let the loop guard see the failure.
       if (this.deliveryReview && result.value?.ok === false &&
-          ((call.name === "task_complete" && ["delivery_evidence_missing", "delivery_review_unavailable"].includes(result.value.code)) ||
+          ((call.name === "task_complete" && ["delivery_evidence_missing", "delivery_reply_too_long", "delivery_review_unavailable"].includes(result.value.code)) ||
             (call.name === "task_ask_user" && result.value.code === "partial_scope_missing")))
         return { ...result, error: true };
       if (result.secret && a.action === "vault_get") {

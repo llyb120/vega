@@ -160,12 +160,12 @@ export class ReviewRequests {
     try {
       for (;;) {
         const reply = await this.request(input, section, false, window?.turn(), continuation?.prior);
-        const next = await window?.follow(input, reply);
+        const attempt = () => this.attempts.findLast(a => a.section === section && !a.referenceRepair)!;
+        const next = await window?.follow(input, reply, attempt().emptyRecovery ? RECOVERY_HINT : undefined);
         if (next) { input = next; continue; }
         const turn = window?.turn();
         const history = [...(turn?.history ?? continuation?.prior ?? [])];
         let last = input;
-        const attempt = () => this.attempts.findLast(a => a.section === section && !a.referenceRepair)!;
         const parsed = await parse(reply, {
           note: detail => { attempt().formatIssue = detail; },
           correct: (previous, hint, round) => {
@@ -286,6 +286,8 @@ export class ReviewRequests {
     try {
       const result = await Promise.race([stopped, this.ask(input, signal, retry, progress)]);
       signal.throwIfAborted();
+      if (!result.trim() && attempt.thinkingMs !== undefined && attempt.firstTextMs === undefined)
+        throw Object.assign(Error("Empty review after reasoning"), { kind: "empty", emptyKind: "silent_thinking" });
       if (result) progress.emit("text_delta", result); // non-streaming response
       attempt.outcome = "received";
       return result;

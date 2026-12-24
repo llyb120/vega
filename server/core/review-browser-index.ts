@@ -22,13 +22,18 @@ export function browserIndex(proofs: Proof[], raw: Map<Proof, string>, redact: R
     if (!page || page.viewError || page.observationError || page.contextCompacted || page.evidenceOmitted) continue;
     const capture = proof.tool === "ui_capture_element";
     const evaluated = proof.tool === "browser_eval";
-    const url = short(capture ? page.pageUrl : page.url ?? page.value?.url ?? proof.lastSeenUrl, 1024);
+    let value = page.value;
+    if (evaluated && typeof value === "string" && value.trimStart().startsWith("{")) {
+      try { value = JSON.parse(value); } catch { /* Keep the original text. */ }
+    }
+    const url = short(capture ? page.pageUrl : page.url ?? value?.url ?? proof.lastSeenUrl, 1024);
     const tab = short(capture ? page.tabTag : page.tab, 120);
     const snapshotId = short(capture && typeof page.url === "string" ? page.url.split("/").pop() : page.snapshotId, 128);
-    const locale = short(page.value?.locale ?? page.value?.umi_locale ?? page.value?.ls?.umi_locale ?? page.locale, 48);
+    const locale = short(value?.locale ?? value?.umi_locale ?? value?.ls?.umi_locale ?? value?.loc ?? page.locale, 48);
     let visible = typeof page.text === "string" ? page.text : "";
     if (evaluated) {
-      try { visible = JSON.stringify(page.value ?? ""); } catch { continue; }
+      if (value == null) continue;
+      try { visible = JSON.stringify(value); } catch { continue; }
     }
     // Search rendered controls without coordinates, tool notes or other tabs.
     const controls = !evaluated && typeof page.elements === "string" ? page.elements.split("\n")
@@ -65,7 +70,8 @@ export function browserIndex(proofs: Proof[], raw: Map<Proof, string>, redact: R
       ids.add(hit[1]);
       if (ids.size === 64) break;
     }
-    if (!terms.size && !ids.size) return found;
+    const navigation = /(?:导航|切换|跳转|持久|回落|navigation|switch|persist)/i.test(query);
+    if (!terms.size && !ids.size && !navigation) return found;
     // Preserve the observations on either side of a cited capture. Never
     // transfer labels or a locale from one observation to another.
     const neighbors = new Set<Entry>();
@@ -79,6 +85,25 @@ export function browserIndex(proofs: Proof[], raw: Map<Proof, string>, redact: R
     }
     const statuses = new Map([...terms].filter(t => /^[45]\d\d$/.test(t))
       .map(t => [t, new RegExp("(?<![\\w./#-])" + t + "(?![\\w./-])")]));
+    // Keep the action and its follow-up locale probe as independent receipts.
+    // Never copy an inferred locale onto a screenshot or an earlier page.
+    const paired = new Map<Entry, Entry>();
+    const byTab = new Map<string, Entry>();
+    for (const row of entries) {
+      if (!row.tab) continue;
+      const key = JSON.stringify([row.proof.ref.split("#")[0], row.tab]);
+      const before = byTab.get(key);
+      byTab.set(key, row);
+      if (!before || !eligible.has(row.proof) || !eligible.has(before.proof) ||
+          (before.url && row.url && before.url !== row.url)) continue;
+      const probe = row.proof.tool === "browser_eval" && row.locale ? row :
+        before.proof.tool === "browser_eval" && before.locale ? before : undefined;
+      if (!probe) continue;
+      const view = probe === row ? before : row;
+      if (view.proof.tool === "browser_eval" || view.proof.tool === "ui_capture_element") continue;
+      if (view === row && row.actions?.length) continue;
+      paired.set(view, probe);
+    }
     const candidates = [];
     const counts = new Map<string, number>();
     for (const row of entries) {
@@ -95,12 +120,21 @@ export function browserIndex(proofs: Proof[], raw: Map<Proof, string>, redact: R
         hits.push({ term, at, source });
         counts.set(term, (counts.get(term) ?? 0) + 1);
       }
-      if (capture || hits.length || neighbors.has(row)) candidates.push({ row, hits, capture });
+      const probe = paired.get(row);
+      const action = navigation && !!probe && !!row.actions?.length && !!row.url && probe.url === row.url;
+      if (capture || hits.length || neighbors.has(row) || action)
+        candidates.push({ row, hits, capture, probe, action });
     }
 
     // Cover distinct rare terms first. Keep separate receipts for each state,
     // with only observed metadata. A snapshot ID proves capture, not pixels.
     const covered = new Set<string>();
+    // A shared HTTP status can occur in both language states. Preserve a
+    // short sample of the actual page chrome, without guessing its language.
+    const coverageKey = (row: Entry, term: string) => {
+      const state = row.locale || paired.get(row)?.locale || (statuses.has(term) ? row.visible.slice(0, 48) : "");
+      return state ? JSON.stringify([term, row.url, state]) : term;
+    };
     const weight = (term: string) => pairs.has(term) || statuses.has(term)
       ? 16 : Math.min(12, term.length) / counts.get(term)!;
     for (const item of candidates.reverse()) item.hits.sort((a, b) => weight(b.term) - weight(a.term));
@@ -109,16 +143,16 @@ export function browserIndex(proofs: Proof[], raw: Map<Proof, string>, redact: R
       for (const item of candidates) {
         if (found.has(item.row.proof)) continue;
         const rank = item.hits.reduce((n, hit) => {
-          if (covered.has(hit.term)) return n;
+          if (covered.has(coverageKey(item.row, hit.term))) return n;
           return n + weight(hit.term);
-        }, item.capture || neighbors.has(item.row) ? 20 : 0);
+        }, item.capture || neighbors.has(item.row) ? 20 : item.action ? 2 : item.probe && item.hits.some(h => statuses.has(h.term)) ? 1 : 0);
         if (rank > score) { best = item; score = rank; }
       }
       if (!best) break;
       const { proof, visible, controls, ...meta } = best.row;
       const excerpts: string[] = [];
       for (const { term, at, source } of best.hits) {
-        if (covered.has(term) || excerpts.some(s => s.includes(term))) continue;
+        if (covered.has(coverageKey(best.row, term)) || excerpts.some(s => s.includes(term))) continue;
         const start = Math.max(0, at - 100);
         excerpts.push(source.slice(start, start + 280));
         if (excerpts.length === 2) break;
@@ -130,9 +164,15 @@ export function browserIndex(proofs: Proof[], raw: Map<Proof, string>, redact: R
         const selected = controls.split("\n").find(line => /(?:checked|selected)=true/.test(line));
         if (selected) excerpts.push(selected.slice(0, 120));
       }
+      if (visible && best.hits.some(h => statuses.has(h.term)) && !excerpts[0]?.startsWith(visible.slice(0, 60)))
+        excerpts.push(visible.slice(0, 100));
       if (!excerpts.length && visible) excerpts.push(visible.slice(0, 280));
-      for (const { term } of best.hits) if (excerpts.some(s => s.includes(term))) covered.add(term);
+      for (const { term } of best.hits) if (excerpts.some(s => s.includes(term))) covered.add(coverageKey(best.row, term));
       found.set(proof, { ...meta, excerpts });
+      if (best.probe && found.size < limit && !found.has(best.probe.proof)) {
+        const { proof, visible, controls, ...meta } = best.probe;
+        found.set(proof, { ...meta, excerpts: [visible.slice(0, 280)] });
+      }
     }
     return found;
   };
