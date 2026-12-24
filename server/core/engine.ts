@@ -1,6 +1,6 @@
 import { projectHostReceipt } from "./model-receipt";
 import { activeBotMember, taskConversationUser } from "./bot-sharing";
-import { correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
+import { latestUserInput, correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
 import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { tracedFlowCall } from "./flow-calls";
 import { saveFlowAuditEnd, saveFlowAuditStart, type AuditCallMode, type FlowAuditStored } from "./flow-audit";
@@ -53,7 +53,7 @@ import { EventEmitter } from "node:events";
 import { rm, stat } from "node:fs/promises";
 import { keyDir } from "./key-files";
 import { basename, dirname, extname, resolve } from "node:path";
-import type { Store, Session, Message, Call, EmptyKind, MessageDiagnostics } from "./store";
+import { isTaskControlEcho, type Store, type Session, type Message, type Call, type EmptyKind, type MessageDiagnostics } from "./store";
 import type { Config, EffectiveConfig, Model } from "./config";
 import {
   OPAQUE_ADMIN_MODEL_LABEL,
@@ -473,7 +473,7 @@ function chatMemoryQuery(messages: readonly Message[]) {
   let turns = 0;
   for (let i = messages.length - 1; i >= 0 && turns < 3; i--) {
     const m = messages[i];
-    if (m.role !== "user" || m.backgroundReceipt || m.phaseWork || m.consultation || m.runtime === "dynamic" || m.runtime === "turn_aborted") continue;
+    if (m.role !== "user" || isTaskControlEcho(m) || m.backgroundReceipt || m.phaseWork || m.consultation || m.runtime === "dynamic" || m.runtime === "turn_aborted") continue;
     turns++;
     const text = [m.text, m.quote?.text].filter(Boolean).join("\n").trim();
     if (m.newTask || m.topicTaskId || m.taskRefs?.length || m.quote ||
@@ -3281,7 +3281,7 @@ export class Engine {
       }
       const refreshDm = async () => {
         if (!dmHumanSeq || mayHaveActed || retriedHistory || control.signal.aborted) return false;
-        const latest = (await modelHistoryRows(this.store, key)).rows.findLast(m => m.role === "user" && !m.backgroundReceipt);
+        const latest = await latestUserInput(this.store, key, true);
         if (latest?.seq !== dmHumanSeq || latest.actorId !== dmActor) return false;
         retriedHistory = true;
         this.providers.reset(key);
@@ -3386,10 +3386,7 @@ export class Engine {
             rulesInitialized = true;
           }
         } else {
-          const latestUserRow = historyGeneration ? undefined : await this.store.lastMessage(key, "user");
-          const latestUser = historyGeneration || latestUserRow?.backgroundReceipt
-            ? (await (historyGeneration ? modelHistoryRows(this.store, key) : this.store.sharedMessages(key))).rows.findLast(m => m.role === "user" && !m.backgroundReceipt)
-            : latestUserRow;
+          const latestUser = await latestUserInput(this.store, key, !!historyGeneration);
           const needEmployeeTasks = !session.phaseRole && !session.taskId && !!worker;
           const employeeState = needEmployeeTasks ? await worker!.state({ runs: false }) : undefined;
           employeeProfile = !session.phaseRole && worker
@@ -4213,7 +4210,7 @@ export class Engine {
               ...chatTurnFocusedTaskIds,
             ])];
             if (!candidateTaskIds.length) {
-              const lastUser = await this.store.lastMessage(key, "user").catch(() => undefined);
+              const lastUser = await latestUserInput(this.store, key, !!historyGeneration).catch(() => undefined);
               const fallbackTaskId = session.groupId ? lastUser?.group?.topicTaskId : lastUser?.topicTaskId;
               if (fallbackTaskId) {
                 const task = await worker?.findTask(fallbackTaskId).catch(() => undefined);

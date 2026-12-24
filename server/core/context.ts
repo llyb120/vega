@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Store, Message, Session } from "./store";
+import { isTaskControlEcho, type Store, type Message, type Session } from "./store";
 import { archivePath, visibleArchiveRow } from "./message-archive";
 import { modelHistoryRows, RETIRED_TASK_HISTORY, retiredContext } from "./retired-task-history";
 import { checkpointRows, type DeliveryCheckpoint } from "./delivery-checkpoint";
@@ -203,7 +203,7 @@ export const sinceNewSession = (rows: Message[]) => {
   return i < 0 ? rows : rows.slice(i + 1);
 };
 const visibleMessages = (rows: readonly Readonly<Message>[]) =>
-  sinceNewSession(rows as Message[]).filter((m) => !(m.notice && m.newTask));
+  sinceNewSession(rows as Message[]).filter((m) => !(m.notice && m.newTask) && !isTaskControlEcho(m));
 export const ACP_DEFAULT_WINDOW = 200_000;
 export const ACP_REQUEST_GUARD = 256; // also reserved by the provider serializer
 export function acpBudget(window: number, reservedOutput: number) {

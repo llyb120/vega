@@ -22,7 +22,7 @@ import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
-import { ambiguousRequest, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
+import { latestUserInput, ambiguousRequest, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
 import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
 import {
   explicitShellDirectory,
@@ -2880,9 +2880,7 @@ export class Tools {
     this.refuseSecrets(tool, { text: a.text, association:a.association, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, assist: a.assist }, publicArgs);
     const employee = await this.engine.employeeFor(this.session);
     const source = this.session.employeeId && !this.session.taskId
-      ? (await retiredContext(this.engine.store, this.session.id))
-        ? (await modelHistoryRows(this.engine.store, this.session.id)).rows.findLast(row => row.role === "user" && !row.backgroundReceipt)
-        : await this.engine.store.lastMessage(this.session.id, "user")
+      ? await latestUserInput(this.engine.store, this.session.id, !!await retiredContext(this.engine.store, this.session.id))
       : undefined;
     // Look only at the current human request, never quoted examples, model
     // instructions or a task's transcript. Read-only tools remain available.

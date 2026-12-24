@@ -20,6 +20,46 @@ async function fixture() {
   return { store, engine, employee, chat };
 }
 
+test("an old retry echo stays visible but only the next request reaches dispatch, even after stop", async () => {
+  const { store, engine, employee, chat } = await fixture();
+  try {
+    const { value } = await employee.execute("", { action: "add", kind: "todo", text: "检查模拟目录" });
+    const notice = await store.append(chat.id, { role: "assistant", delivery: true, text: "复核暂停，可重试复核。",
+      tasks: [{ id: value.id, title: "模拟目录", status: "waiting" }] });
+    const quote = await store.quote(chat.id, notice.seq!);
+    const retry = { role: "user", text: "重试复核", quote, topicTaskId: value.id };
+    const old = await store.append(chat.id, retry);
+    await employee.control({ action: "stop", id: value.id });
+    const inputs: string[][] = [];
+    const request = "请检查另一份模拟清单";
+    engine.providers.chat = async (_model, _system, rows) => {
+      inputs.push(rows.filter(m => m.role === "user").map(m => m.text || ""));
+      if (inputs.length === 1) {
+        // A panel reply can arrive after the model request but before tool execution.
+        await employee.appendChatReply(chat.id, notice, "仅调整原稿排版");
+        return { role: "assistant", calls: [{ id: "assign", ...employeeCall({ action: "add", kind: "todo", text: request }) }] };
+      }
+      return { role: "assistant", text: "收到。" };
+    };
+    await engine.run(chat.id, { role: "user", actorId: "owner", text: request });
+    const rows = await store.messages(chat.id);
+    assert.equal(rows.find(m => m.seq === old.seq)?.text, retry.text);
+    assert(rows.some(m => m.taskControlEcho && m.text === "仅调整原稿排版" && m.quote?.seq === notice.seq));
+    const tasks = (await employee.state()).tasks;
+    assert.equal(tasks.length, 2);
+    assert.equal(tasks.find(t => t.id === value.id)?.status, "stopped");
+    assert.equal(tasks.find(t => t.id !== value.id)?.chatSource?.seq, rows.find(m => m.text === request)?.seq);
+    assert(inputs.length >= 2);
+    for (const input of inputs) {
+      assert(input.some(text => text.includes(request)));
+      assert(!input.some(text => /重试复核|仅调整原稿排版/.test(text)));
+    }
+    // An actual user can still type the exact command and quote the same notice.
+    await engine.run(chat.id, { ...retry, actorId: "owner" });
+    assert(inputs.at(-1)!.some(text => text.endsWith("重试复核")));
+  } finally { await engine.close(); await store.close(); }
+});
+
 test("a dispatch is ordinary chat: no announce line and no task card", async () => {
   const { store, engine, chat } = await fixture();
   const visibleAtEnd: string[][] = [];

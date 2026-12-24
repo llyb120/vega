@@ -121,6 +121,17 @@ function extractUsageColumnMeta(row: { providerScope?: unknown; provider?: unkno
   const scene = inferUsageScene(row.scene, taskVal);
   return { providerScope, provider, scene };
 }
+export function isTaskControlEcho(m: Readonly<Message>) {
+  if (m.role !== "user") return false;
+  if (m.taskControlEcho) return true;
+  // Older panel replies lacked a marker. Only recognize standalone review
+  // commands on an unattributed echo quoting the very same task. Real chat
+  // submissions carry an actor, even when they quote the identical card.
+  return !m.actorId && !m.clientMessageId && !m.group && !m.newTask && !m.taskRefs?.length &&
+    !m.images?.length && !m.files?.length && !!m.topicTaskId && m.quote?.role === "assistant" &&
+    m.quote.taskId === m.topicTaskId && /^(?:重试复核|继续补证|修改回复|重新核查)$/.test(m.text || "");
+}
+
 /** Unread counts stop here (the badge shows 99+). */
 export const UNREAD_MAX = 100;
 /**
@@ -177,6 +188,8 @@ export type Message = {
   role: string;
   text?: string;
   displayText?: string;
+  /** Host echo of an already applied task-panel action. Visible in chat only. */
+  taskControlEcho?: true;
   /** Authoritative labels and keys for a clicked task answer; old/free-text replies omit this. */
   assistChoice?: import("../../shared/task-assist").ChoiceReceipt;
   /** Host-owned provenance; API inputs never set it. Dynamic context exists only in request views. */
