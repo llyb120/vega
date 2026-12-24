@@ -219,14 +219,20 @@ test("section can find an omitted receipt, page through the snapshot and continu
 test("invalid or repeated reads never become approvals, redirects or backup votes", async t => {
   const { root, store, task, parent } = await fixture(t);
   const rows: Message[] = [{ role:"tool", seq:1, name:"read", text:"a".repeat(9000) }];
-  for (const command of ["READ ../../etc 0","READ main#2 0","READ P99 0","READ P1 0","FIND needle","READ main#1 0\n" + gap]) {
+  for (const [command, cause] of [
+    ["READ ../../etc 0","read_target"], ["READ main#2 0","read_target"], ["READ P99 0","read_target"],
+    ["READ P1 0","read_duplicate"], ["FIND needle","read_duplicate"], ["READ main#1 0\n" + gap,"read_format"],
+    ["READ main#1 9000","read_offset"], ["READ P1 999","read_offset"],
+  ]) {
     const attempts: ReviewAttempt[] = [];
     const review = new DeliveryReview(store, root, parent.signal, async () => command, new Redactor(), "primary", "standby");
     const result = await review.check(task, rows, delivery, attempts);
     assert(!result.passed && "unavailable" in result && result.unavailable);
-    assert.equal(attempts.at(-1)?.failure,"read_limit");
+    assert.equal(attempts.at(-1)?.failure, cause);
+    assert.match(result.missing[0], /连续三次/);
+    assert.deepEqual(attempts.filter(a => a.readCorrection).map(a => a.readCorrection), [cause, cause]);
     assert(!attempts.some(a => a.backup));
-    assert(attempts.length <= 2);
+    assert.equal(attempts.length, cause === "read_duplicate" ? 4 : 3);
   }
 });
 
@@ -375,7 +381,7 @@ test("READ and FIND share a per-page cap, with a separate serialized size ceilin
     assert.equal(verdict.passed, mode === "last");
     assert.equal(attempts.length, mode === "wide" ? 12 : 13);
     assert.deepEqual(remaining, Array.from({length:attempts.length-1}, (_, i) => 11-i));
-    if (!verdict.passed) assert.equal(attempts.at(-1)?.failure, "read_limit");
+    if (!verdict.passed) assert.equal(attempts.at(-1)?.failure, mode === "wide" ? "read_size" : "read_count");
     assert(!attempts.some(a => a.backup));
   }
 });
@@ -444,4 +450,90 @@ test("an interrupted read chain restarts at its page, keeping the other group's 
   const fresh = attempts.filter(a=>a.outcome!=="reused");
   assert.deepEqual(fresh.map(a=>a.section),[...Array(13).fill(2),5]);
   assert.deepEqual(fresh.slice(0,13).map(a=>a.read || 0), Array.from({length:13},(_,i)=>i));
+});
+
+test("a duplicate after one read can be corrected without losing the original material or replaying an invalid reply", async t => {
+  const { root, store, task, parent } = await fixture(t);
+  const rows: Message[] = [{role:"tool", seq:1, name:"read", text:"x".repeat(4096) + "second-window" + "y".repeat(5000)}];
+  for (const modelTextV1 of [false, true]) {
+    root.modelTextV1 = modelTextV1 ? true : undefined;
+    const attempts: ReviewAttempt[] = [];
+    const packets: any[] = [];
+    const histories: Message[][] = [];
+    const commands = [
+      "READ main#1 0", "READ main#1 0", "READ main#1 0\nprivate-content", "READ main#1 4096",
+      "READ R1 0", "READ main#1 99999",
+      modelTextV1 ? "REVIEW\tPASS\nBASIS\treceipts\nREFS\tR1\nEND" : JSON.stringify({passed:true,basis:"receipts",refs:["R1"],missing:[]}),
+    ];
+    const ask: ReviewRequest = async (input, _signal, _retry, {turn}) => {
+      histories.push(turn!.history);
+      packets.push(fixturePacket(input));
+      return commands[packets.length-1];
+    };
+    const result = await new DeliveryReview(store,root,parent.signal,ask,new Redactor(),"primary","backup")
+      .check(task,rows,{...delivery,body:""},attempts);
+    assert(result.passed, JSON.stringify(result.missing));
+    assert.deepEqual(result.refs, ["main#1"]);
+    assert.equal(packets[1].snapshotRead.next,4096);
+    assert.match(packets[4].snapshotRead.result,/^second-window/);
+    assert.deepEqual(packets.slice(1).map(p=>p.readsLeft),[11,10,9,8,7,6]);
+    assert.deepEqual(packets.slice(1).map(p=>p.readError),[undefined,"read_duplicate","read_format",undefined,"read_target","read_offset"]);
+    assert(packets.filter(p=>p.readError).every(p=>p.hint && !p.snapshotRead && !p.cite));
+    assert.deepEqual(attempts.map(a=>a.read || 0),[0,1,1,1,2,2,2]);
+    assert(!attempts.some(a=>a.backup || a.retry || a.failure));
+    for (let i=1;i<histories.length;i++) assert.deepEqual(histories[i].slice(0,-2),histories[i-1]);
+    assert.doesNotMatch(JSON.stringify([histories,attempts]),/private-content/);
+    assert.doesNotMatch(JSON.stringify(attempts),/second-window|main#1/);
+  }
+});
+
+test("correction before the first successful read remains on standby, only within its own group", async t => {
+  const {root, store, task, parent} = await fixture(t);
+  const rows: Message[] = [{role:"tool",seq:1,name:"read",text:"inventory"}];
+  const calls: [number, string | undefined][] = [];
+  const attempts: ReviewAttempt[] = [];
+  const ask: ReviewRequest = async (raw, _signal, _retry, {turn,backupModel}) => {
+    const packet = JSON.parse(raw);
+    const page = packet.section?.index || JSON.parse(turn!.history[0].text!).section.index;
+    calls.push([page,backupModel]);
+    if (page === 1 && !backupModel) throw Error("outage");
+    if (page === 1 && !packet.readError) return "READ P999 0";
+    if (page === 1) assert.equal(packet.readError,"read_target");
+    else assert.doesNotMatch(JSON.stringify([packet,turn]),/read_target|P999/);
+    return JSON.stringify({passed:true,basis:"receipts",refs:["R1"],missing:[]});
+  };
+  const verdict = await new DeliveryReview(store,root,parent.signal,ask,new Redactor(),"primary","standby")
+    .check(task,rows,{...delivery,body:"文".repeat(65000)},attempts);
+  assert(verdict.passed,JSON.stringify(verdict));
+  assert.deepEqual(calls.filter(([page])=>page===1).map(([,backup])=>backup),[undefined,"standby","standby"]);
+  assert.equal(calls.filter(([page,backup])=>page!==1 && !backup).length,4);
+  assert.equal(attempts.filter(a=>a.readCorrection).length,1);
+  assert.equal(attempts.find(a=>a.readCorrection)?.read,undefined);
+});
+
+test("corrective turns do not authorize omitted receipts, re-vote a refusal or extend the round cap", async t => {
+  const {root, store, task, parent} = await fixture(t);
+  const rows: Message[] = Array.from({length:42}, (_, i) => ({role:"tool",seq:i+1,name:"read",text:"inventory "+i}));
+  for (const mode of ["invalid","refusal","limit"]) {
+    const attempts: ReviewAttempt[] = [];
+    let calls = 0;
+    const ask: ReviewRequest = async raw => {
+      const packet = JSON.parse(raw);
+      if (++calls === 1) {
+        assert(!packet.receipts.some((p:any)=>p.ref==="main#1"));
+        return "READ main#1 9999";
+      }
+      if (mode === "invalid") return JSON.stringify({passed:true,basis:"receipts",refs:["main#1"],missing:[]});
+      if (mode === "refusal") return gap;
+      return calls % 2 ? "READ P999 0" : "FIND word"+calls;
+    };
+    const result = await new DeliveryReview(store,root,parent.signal,ask,new Redactor(),"primary","standby")
+      .check(task,rows,delivery,attempts);
+    assert(!result.passed);
+    assert.equal(attempts[1].readCorrection,"read_offset");
+    assert(!attempts.some(a=>a.backup));
+    if (mode === "refusal") assert.deepEqual(result.missing,["核实单位"]);
+    else assert.equal(attempts.at(-1)?.failure,mode === "limit" ? "read_count" : "invalid_refs");
+    assert.equal(calls,mode === "limit" ? 13 : 2);
+  }
 });

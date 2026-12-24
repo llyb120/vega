@@ -1,4 +1,4 @@
-import type { ReviewTurn, ReviewWindow } from "./review-session";
+import type { ReadIssue, ReviewTurn, ReviewWindow } from "./review-session";
 import { isTokenBudgetTrippedError } from "./token-budget";
 
 const IDLE_MS = 30_000;
@@ -25,7 +25,12 @@ export const REVIEW_FAILURES = {
   silent_thinking: "复核模型仅返回推理，未生成结论",
   empty: "复核模型未返回正文",
   truncated: "复核响应流未正常结束",
-  read_limit: "复核补读重复、超限或请求了无效材料",
+  read_duplicate: "连续三次补读无效，最后一次重复请求了已读材料",
+  read_target: "连续三次补读无效，最后一次未提供可读的页号或回执编号",
+  read_offset: "连续三次补读无效，最后一次偏移量越界",
+  read_format: "连续三次补读无效，最后一次指令格式错误",
+  read_count: "复核补读超过本段 12 轮上限（含纠错）",
+  read_size: "复核补读超过本段 48000 字符上限",
   invalid: "复核结论格式或引用无效",
   invalid_json: "复核模型未返回可读取的 JSON 判定",
   invalid_shape: "复核模型返回的判定字段缺失或互相矛盾",
@@ -55,14 +60,14 @@ function failureKind(error: unknown, row: ReviewAttempt): keyof typeof REVIEW_FA
 
 // Stored on the tool row, never in the model's receipt. No prompt or generated text.
 export class ReviewDecisionError extends Error {
-  constructor(readonly code: "read_limit" | "invalid_json" | "invalid_shape" | "invalid_refs" | "invalid_scope") {
+  constructor(readonly code: ReadIssue | "read_count" | "read_size" | "invalid_json" | "invalid_shape" | "invalid_refs" | "invalid_scope") {
     super(REVIEW_FAILURES[code]);
   }
 }
 
 export type ReviewAttempt = {
   section: number; retry: boolean; model?: string; inputChars: number;
-  backup?: true; finishReason?: string; read?: number;
+  backup?: true; finishReason?: string; read?: number; readCorrection?: ReadIssue;
   referenceRepair?: true; reducedThinking?: boolean; emptyRecovery?: true; verdict?: "passed" | "gaps";
   outputBudget?: number; outputTokens?: number; failure?: keyof typeof REVIEW_FAILURES; httpStatus?: number;
   elapsedMs: number; firstOutputMs?: number; firstTextMs?: number; thinkingMs?: number;
@@ -115,7 +120,7 @@ export class ReviewRequests {
 
   async request(input: string, section: number, referenceRepair = false, turn?: ReviewTurn): Promise<string> {
     // Keep a read continuation or citation repair with the judge that asked for it.
-    const onBackup = (referenceRepair || !!turn?.read) && this.attempts.findLast(a => a.section === section && !a.referenceRepair)?.backup;
+    const onBackup = (referenceRepair || !!turn?.read || !!turn?.correction) && this.attempts.findLast(a => a.section === section && !a.referenceRepair)?.backup;
     try {
       return await this.run(input, section, { turn, referenceRepair, backup: onBackup });
     } catch (error) {
@@ -184,6 +189,7 @@ export class ReviewRequests {
     const historyChars = turn?.history.reduce((n, m) => n + (m.text?.length || 0), 0) || 0;
     const attempt: ReviewAttempt = {
       section, retry, ...(turn?.read && { read: turn.read }), ...(backup && { backup: true }), ...(referenceRepair && { referenceRepair: true }),
+      ...(turn?.correction && { readCorrection: turn.correction }),
       ...(emptyRecovery && { emptyRecovery: true }), inputChars: input.length + recoveryHint.length + historyChars,
       elapsedMs: 0, outcome: "failed",
     };
