@@ -59,27 +59,34 @@ test("execution record export remains usable beside populated scrollable filters
               const q = s => document.querySelector(s);
               await until(() => q(".record-filters button[title^='展开']") && q(".record-filters button[aria-label='切换执行流程树']"));
               const button = q("[aria-label='导出会话（JSON）']");
+              const expert = q("[aria-label='导出专家诊断（JSON）']");
               const rail = q(".record-filters"), refresh = q("[aria-label='刷新记录']");
               check(!!refresh, "missing refresh");
               check(mode === "guest" ? !button : !!button && !button.disabled, "wrong export authorization");
+              check(mode === "guest" ? !expert : !!expert && !expert.disabled, "wrong expert export authorization");
               check(document.documentElement.scrollWidth <= innerWidth + 1, "document overflows");
               const hit = control => {
                 const r = control.getBoundingClientRect();
                 return control.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
               };
-              check(hit(refresh) && (!button || hit(button)), "fixed actions clipped");
+              check(hit(refresh) && (!button || (hit(button) && hit(expert))), "fixed actions clipped");
               if (innerWidth < 768) {
                 if (mode === "debug") check(rail.scrollWidth > rail.clientWidth, "fixture did not overflow the mobile filters");
                 rail.scrollLeft = rail.scrollWidth;
                 await nextTick();
                 check(rail.lastElementChild.getBoundingClientRect().right <= rail.getBoundingClientRect().right + 1, "last filter unreachable");
-                check(hit(refresh) && (!button || hit(button)), "fixed actions moved with rail");
+                check(hit(refresh) && (!button || (hit(button) && hit(expert))), "fixed actions moved with rail");
               }
               if (button) {
                 check(button.innerText.trim() === (innerWidth < 768 ? "导出" : "导出会话"), "wrong export label");
                 button.click();
                 await until(() => logs.includes("vega-session-test.json"));
                 check(logs.includes("/api/debug/sessions/test/export?check=1") && logs.includes("/api/debug/sessions/test/export"), "wrong export request");
+              }
+              if (expert) {
+                expert.click();
+                await until(() => logs.includes("vega-experts-test.json"));
+                check(logs.includes("/api/debug/sessions/test/export?diagnostics=1&check=1") && logs.includes("/api/debug/sessions/test/export?diagnostics=1"), "wrong expert export request");
               }
               notify();
             })().catch(error => notify(String(error)));

@@ -1750,6 +1750,13 @@ export class Store {
       FROM messages WHERE session=? AND seq<=? AND (${role} IN ('tool','user') AND ${verdict} IN ('planned','reviewed','gaps')
         OR ${role}='tool' AND ${this.json("$.name")}='task_complete' AND ${reviews} IS NOT NULL) ORDER BY seq DESC LIMIT ?`, key, through, limit);
   }
+  /** Indexed run range; never materialize private reasoning, tool payloads, or image/opaque blobs. */
+  async diagnosticAdvisorRows(session: string, start: number, end: number, limit: number, chars: number) {
+    const role = this.json("$.role"), text = this.json("$.text");
+    return this.all(`SELECT seq,${role} AS role,SUBSTR(${this.json("$.model")},1,129) AS model,SUBSTR(${text},1,?) AS text
+      FROM messages WHERE session=? AND seq>=? AND seq<? AND ${role} IN ('user','assistant')
+      AND ${this.json("$.runtime")} IS NULL ORDER BY seq LIMIT ?`, chars + 1, session, start, end, limit + 1);
+  }
   /** Newest message of a session, optionally only an assistant message or one with images. */
   async lastMessage(key: string, only?: "assistant" | "user" | "images"): Promise<Message | undefined> {
     const where = only === "assistant" || only === "user" ? ` AND ${this.json("$.role")}='${only}'` : only === "images" ? ` AND ${this.jsonLength("$.images")}>0` : "";
