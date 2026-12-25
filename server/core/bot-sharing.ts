@@ -498,7 +498,7 @@ export function dialogRow(row: Readonly<Message>, origin = "", versionScope = ""
     ...(bubbleParts ? { bubbleParts } : {}),
     legacyStep: row.stepOutput === true || undefined, stepNumber: output?.step, stepPreview: dialogPreview(output?.preview),
     archiveTaskId: row.tasks?.[0]?.id || row.topicTaskId || (row.taskRefs?.length === 1 ? row.taskRefs[0].id : undefined),
-    files: [...(row.files || []), ...(output?.files || [])].map(({name, url, blobId, mime, size}) => ({name, url, blobId, mime, size})),
+    files: [...(row.files || []), ...(output?.files || [])].map(({name, url, blobId, mime, size, verificationMedia}) => ({name, url, blobId, mime, size, ...(verificationMedia&&{verificationMedia})})),
     images: row.images?.map(({url, blobId, mime, data}) => ({url, blobId, mime, data: url || blobId ? undefined : data})),
     tasks: row.tasks?.map(({id,title}) => ({id,title})), step: output?.label, stepText: output?.text,
   }];
@@ -640,7 +640,7 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
     ...(reviewable && { partialReport: {
       kind: draft.kind, unverifiedVersion: draft.unverifiedVersion, text: draft.text,
       summary: draft.summary, caveats: draft.caveats, refs: draft.refs,
-      files: draft.files?.map(({ name, url, mime, size }: FileRef) => ({ name, url, mime, size })),
+      files: draft.files?.map(({ name, url, mime, size, verificationMedia }: FileRef) => ({ name, url, mime, size, ...(verificationMedia&&{verificationMedia}) })),
     } }),
     ...(task.stepOutputs && { stepOutputs: task.stepOutputs.map((output:any) => ({ step:output.step, label:output.label, ...(output.explicitLabel ? { explicitLabel: true } : {}), ...stepRevisionDisplay(task,output), text:output.text, files:output.files, preview:output.preview, at:output.at })) }),
     canControl: writable, canApprove: writable, canDecideFinalOffer: writable&&!privateDraft, isOwner: false,

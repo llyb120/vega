@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import type { Message, Store } from "./store";
+import { verificationVideoAnchors, verificationVideoDigest } from "../../shared/verification-media";
 import { inlineArchiveImage, normalizeLocalArchiveURL, archivePathURL, taskScreenshotURL, ARCHIVE_URL_WITH_BASE_RE } from "../../shared/markdown-archive-image.js";
 
 export const revisionKey = (identity: unknown) => createHash("sha256").update(JSON.stringify(identity)).digest("hex");
@@ -106,22 +107,32 @@ function missingSections(before:string,after:string){
     lost.push(section.name.slice(0,64));if(lost.length>=8)break;
   }return lost;
 }
-export function materializeRevision(prior:{base:string;body:string;fileNames:string[];hasPreview:boolean},next:{body?:string;revision?:unknown;fileNames:string[];hasPreview:boolean},scope?:ArtifactScope){
+export function materializeRevision(prior:{base:string;body:string;fileNames:string[];hasPreview:boolean;verificationFiles?:{name:string;sourceUrl:string}[]},next:{body?:string;revision?:unknown;fileNames:string[];hasPreview:boolean},scope?:ArtifactScope){
   const r=validate(next.revision);if(r)assert(r.base===prior.base,"修订基线已变化或不属于当前产物，请重新读取");
   assert(!r?.edits||next.body===undefined,"edits 和完整替换正文不能同时提供");
   const body=r?.edits?patch(prior.body,r.edits):next.body??(r?prior.body:"");
   const removed=new Set(r?.dropFiles),added=new Set(next.fileNames);
   for(const name of removed)assert(prior.fileNames.includes(name)&&!added.has(name),"删除的附件必须属于当前基线，且不能同时替换");
   assert(!r?.dropPreview||prior.hasPreview&&!next.hasPreview,"删除的预览不存在或已提供新预览");
-  const keepFiles=r?prior.fileNames.filter(n=>!removed.has(n)&&!added.has(n)):[];
+  const oldVideos=verificationVideoAnchors(prior.body),newVideos=verificationVideoAnchors(body);
+  // An unchanged exact video anchor is itself an explicit reference to that
+  // version's verified file. Preserve only host-known video identities here;
+  // ordinary attachments still require an explicit revision or replacement.
+  // Callers verify the immutable bytes and current-frame receipt before commit.
+  const anchored=new Set((prior.verificationFiles||[]).filter(f=>newVideos.includes(f.sourceUrl)).map(f=>f.name));
+  const keepFiles=prior.fileNames.filter(n=>!removed.has(n)&&!added.has(n)&&(!!r||anchored.has(n)));
   const keepPreview=!!r&&prior.hasPreview&&!r.dropPreview&&!next.hasPreview;
+  let missingVideos=0;
+  for(const url of new Set(oldVideos))missingVideos+=Math.max(0,oldVideos.filter(v=>v===url).length-newVideos.filter(v=>v===url).length);
   const oldImages=targets(prior.body,archiveBase(scope)),newImages=targets(body,archiveBase(scope));
+  for(const url of oldVideos)oldImages.delete(targetUrl(url,archiveBase(scope)));
+  for(const url of newVideos)newImages.delete(targetUrl(url,archiveBase(scope)));
   const lost=[...oldImages].filter(([p,n])=>(newImages.get(p)||0)<n);
   const lostN=lost.reduce((n,[p,k])=>n+k-(newImages.get(p)||0),0);
   const imageLabels=lost.slice(0,5).map(([p])=>/^data:/i.test(p)?"内嵌图片":(p.split(/[?#]/)[0].split("/").filter(Boolean).at(-1)||"图片").slice(0,56));
   const sections=missingSections(prior.body,body),minus=prior.fileNames.filter(n=>!keepFiles.includes(n)&&!added.has(n));
   const from=codepoints(prior.body),to=codepoints(body);
-  const flags=[lostN&&"少了 "+lostN+" 处图片引用（"+imageLabels.join("、")+"）",sections.length&&"缺少章节："+sections.join("、"),minus.length&&"少了附件："+minus.join("、"),
+  const flags=[missingVideos&&"少了 "+missingVideos+" 处视频引用",lostN&&"少了 "+lostN+" 处图片引用（"+imageLabels.join("、")+"）",sections.length&&"缺少章节："+sections.join("、"),minus.length&&"少了附件："+minus.join("、"),
     prior.hasPreview&&!keepPreview&&!next.hasPreview&&"少了静态预览",from-to>=300&&to<=from*.65&&"正文从 "+from+" 字变为 "+to+" 字"].filter(Boolean);
   assert(!flags.length||r?.reason?.trim(),flags.join("；")+"。当前基线 "+prior.base+"。优先传 revision.base 和 edits 保留未修改内容；有意删改请说明 revision.reason，删除附件用 dropFiles。");
   return {body,keepFiles,keepPreview};
@@ -134,7 +145,7 @@ export async function assertRevisionImages(store:Store,s:ArtifactScope&{ownerId?
   const old=targets(before,archiveBase(s)),retained=targets(after,archiveBase(s));
   const attachments=[...(s.attachments?.images||[]),...(s.attachments?.files||[])];
   for(const url of retained.keys()){
-    if(!old.has(url))continue;const archive=store.files.parseUrl(url);
+    if(!old.has(url)||verificationVideoDigest(url))continue;const archive=store.files.parseUrl(url);
     if(archive){const own=archive.parts[0]==="employees"&&archive.parts[1]===s.employeeId&&archive.parts[2]===s.taskId;
       assert((own||attachments.some(f=>f.url===url))&&await store.resolveArchiveFileSource(archive.path,s.ownerId),"当前任务不能读取原稿中的图片，请重新提供或说明原因后移除");continue;}
     if(url.startsWith("/api/blobs/")){const key=/^\/api\/blobs\/(blob-[\w-]+)(?:[?#].*)?$/.exec(url)?.[1];assert(key&&(attachments.some(f=>"blobId" in f&&f.blobId===key)||await store.one("SELECT 1 AS allowed FROM blob_access WHERE blob_id=? AND session=?",key,s.session))&&await store.blobSource(key),"原稿图片未绑定到当前会话，请重新提供或明确移除");}

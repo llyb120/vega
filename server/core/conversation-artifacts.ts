@@ -15,11 +15,11 @@ const title = (t: Task) => String(t.title || t.text || "").trim().replace(/\s+/g
 function assets(files: FileRef[] = [], preview?: PreviewRef) {
   const seen = new Set<string>();
   return {
-    files: files.flatMap(({ name, mime, size, blobId, url }) => {
+    files: files.flatMap(({ name, mime, size, blobId, url, verificationMedia }) => {
       const key = blobId || url;
       if (!key || seen.has(key)) return [];
       seen.add(key);
-      return [{ name, mime, size, blobId, url }];
+      return [{ name, mime, size, blobId, url, ...(verificationMedia&&{verificationMedia}) }];
     }),
     ...(preview?.url && { preview: { url: preview.url, title: preview.title,
       fileCount: preview.fileCount, totalBytes: preview.totalBytes } }),

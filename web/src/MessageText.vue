@@ -3,8 +3,9 @@ import { computed, inject, onBeforeUnmount, ref, watch } from "vue";
 import { mentionSignature, renderMarkdown, splitStreamingMarkdown } from "./markdown";
 import { useStreamingText } from "./streaming-text.js";
 import { openImageFromEvent } from "./image-lightbox.js";
+import { verificationAssetSignature } from "./verification-media.js";
 
-const props = defineProps({ text: String, streaming: Boolean, report: Boolean, archiveBase: String, debug: Boolean, annotateImage: Function });
+const props = defineProps({ text: String, streaming: Boolean, report: Boolean, archiveBase: String, debug: Boolean, annotateImage: Function, verificationMedia:Array });
 const text = useStreamingText(() => props.text || "", () => props.streaming, 120, onBeforeUnmount);
 // @名称 of people the reader knows are highlighted; employees the reader can open become links.
 const mentions = inject("mentions", null);
@@ -26,7 +27,7 @@ watch(() => props.streaming, (live) => {
 const rendered = computed(() => {
   if (blockMode.value) return { html: "", codes: [] };
   const { sig, list } = stableMentions.value;
-  return renderMarkdown(text.value, { mentions: list, mentionSig: sig, archiveBase: props.archiveBase, debug: props.debug, report: props.report });
+  return renderMarkdown(text.value, { mentions: list, mentionSig: sig, archiveBase: props.archiveBase, debug: props.debug, report: props.report, verificationMedia:props.verificationMedia });
 });
 
 let cachedContextKey = "";
@@ -38,7 +39,8 @@ const streamBlocks = computed(() => {
   const base = props.archiveBase || "";
   const debug = Boolean(props.debug);
   const report = props.report;
-  const ctxKey = `${report ? "1" : "0"}|${debug ? "1" : "0"}|${sig.length}:${sig}|${base}`;
+  const mediaSig=verificationAssetSignature(props.verificationMedia);
+  const ctxKey = `${report ? "1" : "0"}|${debug ? "1" : "0"}|${sig.length}:${sig}|${base}|${mediaSig}`;
   if (ctxKey !== cachedContextKey) {
     cachedContextKey = ctxKey;
     cachedSettled = [];
@@ -53,14 +55,14 @@ const streamBlocks = computed(() => {
       nextSettled[i] = cachedSettled[i];
     } else {
       reusePrefix = false;
-      const out = renderMarkdown(raw, { mentions: list, mentionSig: sig, archiveBase: base, report, debug });
+      const out = renderMarkdown(raw, { mentions: list, mentionSig: sig, archiveBase: base, report, debug, verificationMedia:props.verificationMedia });
       nextSettled[i] = { id: i, raw, html: out.html, codes: out.codes };
     }
   }
   cachedSettled = nextSettled;
 
   const tailOut = tail
-    ? renderMarkdown(tail, { mentions: list, mentionSig: sig, archiveBase: base, report, debug, streaming: props.streaming })
+    ? renderMarkdown(tail, { mentions: list, mentionSig: sig, archiveBase: base, report, debug, streaming: props.streaming, verificationMedia:props.verificationMedia })
     : { html: "", codes: [] };
   return { settled: nextSettled, tailHtml: tailOut.html, tailCodes: tailOut.codes };
 });

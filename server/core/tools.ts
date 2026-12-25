@@ -81,7 +81,9 @@ import {
   videoMimeForPath,
   withTempVideoFile,
 } from "./media";
-import { BrowserClips, verificationAttachment } from "./browser-video";
+import { BrowserClips } from "./browser-video";
+import { captureVerificationSource, registerVerificationVideo, registeredVerificationAttachment, type PublicationFile } from "./verification-media";
+import { guardedCaptionRedactor } from "./browser-video-caption";
 import { archiveSlice, formatMultiReadText, formatReadText, readPath, textMultiSlice, textSlice } from "./file-read";
 import {
   createBufferXlsxSource,
@@ -1872,8 +1874,9 @@ export class Tools {
     };
   }
   /** Build an in-memory Redactor from any vault entries previously fetched via vault_get in this session (catches cross-turn/cross-cycle leaks in compress). */
-  private async sessionVaultRedactor(): Promise<Redactor | undefined> {
-    if (!this.session.employeeId || typeof this.engine.employeeFor !== "function") return undefined;
+  private async sessionVaultRedactor(strict = false): Promise<Redactor | undefined> {
+    if (!this.session.employeeId) return undefined;
+    if (typeof this.engine.employeeFor !== "function"){if(strict)throw Error("历史凭据保护不可用");return undefined;}
     try {
       const sessionIds = [...new Set([this.session.id, phaseRootId(this.session)].filter(Boolean))];
       const ids = new Set<string>();
@@ -1891,14 +1894,16 @@ export class Tools {
       if (!ids.size) return undefined;
       const emp = await this.engine.employeeFor(this.session);
       const contents = await emp?.vault?.redactionContents?.(ids);
-      if (!contents?.length) return undefined;
+      if (!contents?.length||strict&&contents.length!==ids.size){if(strict)throw Error("历史凭据保护不可用");return undefined;}
       const r = new Redactor();
       for (const content of contents) {
         r.add(content);
         for (const part of credentialValues(content)) r.add(part);
       }
+      if(strict&&!r.values.size)throw Error("历史凭据保护不可用");
       return r.values.size ? r : undefined;
-    } catch {
+    } catch (error) {
+      if(strict)throw error;
       return undefined;
     }
   }
@@ -2892,7 +2897,7 @@ export class Tools {
   private async deliverableFiles(paths: string[], channel: "step" | "complete" = "complete") {
     assert(Array.isArray(paths) && paths.length > 0 && paths.length <= ATTACHMENTS_MAX, `交付产物最多 ${ATTACHMENTS_MAX} 个文件`);
     const forbidden = /(^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh|\.aws|\.npmrc|\.netrc|id_rsa[^\\/]*)(?:[\\/]|$)|\.(?:pem|key|pfx|p12|keystore)$/i;
-    const files: { name: string; data: Buffer; reviewPath?: string }[] = [];
+    const files: PublicationFile[] = [];
     let cachedCloudRoots: Promise<string[]> | undefined;
     let total = 0;
     const workspaceAttachment = async (input: string) => {
@@ -2924,9 +2929,12 @@ export class Tools {
     };
     const collect = async (input: string) => {
       assert(typeof input === "string" && input.trim() && input.length <= 4096 && !forbidden.test(input), "产物路径无效或指向凭据文件");
-      const file = input.startsWith("/api/files/")
-        ? await verificationAttachment(this.engine.store.files, this.session, input)
-        : await workspaceAttachment(input);
+      let file: PublicationFile;
+      if (input.startsWith("/api/files/")) {
+        const row = this.session.taskId && await this.engine.store.employeeTask(this.session.taskId);
+        assert(row && row.employee === this.session.employeeId, "仅支持当前任务的验证视频");
+        file = await registeredVerificationAttachment(this.engine.store, row.employee, row.task, input);
+      } else file = await workspaceAttachment(input);
       const { name, data } = file;
       total += data.length;
       assert(data.length <= ATTACHMENT_BYTES && total <= ATTACHMENTS_BYTES, "交付产物文件超出限制：单个不超过 25MiB，合计不超过 64MiB");
@@ -3278,7 +3286,7 @@ export class Tools {
     }
     if (a.action === "vault_get") await employee.authorizeTask(this.session.taskId || "", a);
     const scope = a.action === "vault_get" ? await this.credentialScope(a) : "";
-    let stepFiles: { name: string; data: Buffer }[] | undefined;
+    let stepFiles: PublicationFile[] | undefined;
     let preview: CollectedPreview | undefined;
     const reviewRetry = a.action === "complete" && this.deliveryReviewEnabled === false && this.session.taskId
       ? await this.engine.store.object<ReviewRetryPointer>(REVIEW_RETRY_KIND, this.session.taskId) : undefined;
@@ -3658,9 +3666,12 @@ export class Tools {
   private async chrome(a: Obj): Promise<Outcome> {
     this.assertBrowserScene();
     if (a.operation === "browser_video") {
-      const video = await this.clips.export(a.clips, this.engine.store.files, this.session, this.signal)
+      const before = await captureVerificationSource(this.engine.store, this.session);
+      const video = await this.clips.export(a.clips, this.engine.store.files, this.session, this.signal, undefined, a.captions!==false)
         .catch(() => { this.signal.throwIfAborted(); return undefined; });
-      return video ? { value: { ok: true, video } } : {
+      if (video && this.session.taskId)
+        await registerVerificationVideo(this.engine.store, this.session, before, video, a.clips);
+      return video ? { value: { ok: true, video, next: "报告正文中用 ![视频：说明]("+video.url+")；宿主只在提交本版产物时自动附入该视频。若仅作补充附件，传入 files/paths。不要重放已经完成的录像动作。" } } : {
         value: { ok: false, reason: "片段不可用或视频编码失败。请改用已有截图或观测回执，勿重放操作" },
         error: true,
       };
@@ -3706,6 +3717,14 @@ export class Tools {
         ...(inventory ? { inventory: true } : {}),
         ...(this.session.taskId && this.activePhaseRole === "browser_agent" ? { browserExpert: true } : {}),
         ...(a.record === true && !this.engine.uiPatches?.activeCount(this.session.id) && await findFfmpegBinaries() ? { clips: this.clips } : {}),
+        prepareCaptionRedact:async()=>{
+          // Same scope as other durable model artifacts: current worker, root
+          // and credentials fetched in earlier turns. Never burn a redacted
+          // version of suspicious text: the caption helper drops it entirely.
+          const vault=await this.sessionVaultRedactor(true);
+          return guardedCaptionRedactor(()=>[this.engine.redactors.get(this.session.id),
+            this.engine.redactors.get(phaseRootId(this.session)),vault]);
+        },
       },
     ).catch((error: unknown) => {
       if (inventory && /timeout|超时/i.test(String(error))) this.engine.browserPressure(this.session);

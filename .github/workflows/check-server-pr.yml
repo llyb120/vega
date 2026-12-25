@@ -126,6 +126,16 @@ jobs:
           tests/context-regression.test.ts
           tests/context-rules.test.ts
           tests/history.test.ts
+      - name: Verification video and media binding regression
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null || [ -z "$(fc-list :lang=zh family)" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg fontconfig fonts-noto-cjk
+          fi
+          command -v ffmpeg
+          command -v ffprobe
+          fc-list :lang=zh family | grep .
+          node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/browser-video.test.ts tests/verification-media.test.ts
       - name: Browser regressions for task choices, execution toolbar, and receipts
         env:
           VEGA_TEST_CHROME: '1'
