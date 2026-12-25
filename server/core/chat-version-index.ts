@@ -55,7 +55,8 @@ export async function chatVersionIndex(store:Store, session:string, selected:rea
     const exact=bound?.number===v?.number?bound:undefined;
     if(v&&exact){
       v=row.deliveryVersion={...v,...(!v.revisionFamily&&exact.revisionFamily&&{revisionFamily:exact.revisionFamily}),
-        ...(exact.status===v.status&&exact.deliveryReviewReason?.length&&{deliveryReviewReason:exact.deliveryReviewReason})};
+        ...(exact.status===v.status&&exact.deliveryReviewReason?.length&&{deliveryReviewReason:exact.deliveryReviewReason}),
+        ...(exact.verificationVideos?.length&&{verificationVideos:exact.verificationVideos})};
     }
     if(row.deliveryVersionHistory){
       const hadHistory=row.deliveryVersionHistory.length>0;
@@ -64,7 +65,8 @@ export async function chatVersionIndex(store:Store, session:string, selected:rea
         if(!versionVisible(attached))return [];
         const own=attached?.number===entry.number?attached:undefined;
         return [{...entry,...(!entry.revisionFamily&&own?.revisionFamily&&{revisionFamily:own.revisionFamily}),
-          ...(own?.status===entry.status&&own.deliveryReviewReason?.length&&{deliveryReviewReason:own.deliveryReviewReason})}];
+          ...(own?.status===entry.status&&own.deliveryReviewReason?.length&&{deliveryReviewReason:own.deliveryReviewReason}),
+          ...(own?.verificationVideos?.length&&{verificationVideos:own.verificationVideos})}];
       });
       if(!v&&hadHistory&&!row.deliveryVersionHistory.length)return;
     }
@@ -73,8 +75,8 @@ export async function chatVersionIndex(store:Store, session:string, selected:rea
       // viewer. Old finalized manifests only improve immutable version links.
       row.chatVersionManifest=task.deliveryVersions?.filter(m=>!m.ownerOnly&&m.number<=v.number&&m.revisionFamily===v.revisionFamily&&
         (m.deliverableId||"default")===(v.deliverableId||"default")&&isFinalDeliveryVersionStatus(m.status))
-        .map(({id,number,status,deliverableId,revisionFamily,deliveryReviewReason})=>({id,number,status,deliverableId,revisionFamily,
-          ...(deliveryReviewReason?.length&&{deliveryReviewReason})}));
+        .map(({id,number,status,deliverableId,revisionFamily,deliveryReviewReason,verificationVideos})=>({id,number,status,deliverableId,revisionFamily,
+          ...(deliveryReviewReason?.length&&{deliveryReviewReason}),...(verificationVideos?.length&&{verificationVideos})}));
     }
     return row;
   }

@@ -169,12 +169,17 @@ test("unified browser_tabs / browser_view / browser_act / browser_eval / browser
     screenshotB64: jpeg.toString("base64"),
   };
 
+  const afterJpeg=(await sharp({create:{width:800,height:600,channels:3,background:"#2255dd"}}).jpeg().toBuffer()).toString("base64");
+  let recordedFixture=false;
   const bridge = {
     async request(op: string, args: Obj) {
       reqs.push({ op, args });
       if (op === "open") return { tab: "C1-1", tabs: [{ tag: "C1-1", active: true, url: args.url }], view: fakeView };
       if (op === "view") return fakeView;
-      if (op === "act") return { ok: true, completed: args.steps.length, actions: args.steps.map((s: Obj) => s.op), view: fakeView };
+      if (op === "act") return recordedFixture&&args.record ? {ok:true,completed:args.steps.length,
+        actions:["raw entered value should never be printed in the caption"],
+        view:{...fakeView,screenshotB64:afterJpeg},recording:{frames:[{data:fakeView.screenshotB64,ms:0},{data:afterJpeg,ms:300}],endMs:500}}:
+        { ok: true, completed: args.steps.length, actions: args.steps.map((s: Obj) => s.op), view: fakeView };
       if (op === "eval") return { ok: true, value: { count: 42 }, view: args.withView ? fakeView : undefined };
       if (op === "debug") return { entries: [{ level: "error", text: "boom" }], count: 1 };
       return { tabs: [{ tag: "C1-1", active: true, url: "https://example.test/form" }] };
@@ -219,7 +224,7 @@ test("unified browser_tabs / browser_view / browser_act / browser_eval / browser
   assert.equal(actCall.args.record, undefined);
 
   // An older extension can execute the action and return a normal observation without frames.
-  const hooks = { clips: new BrowserClips(), used: async () => {}, opened: async () => {} };
+  const hooks = { clips: new BrowserClips(), used: async () => {}, opened: async () => {}, captionRedact:(v:string)=>v.replace("runtime-private-fixture","[hidden]") };
   const fallback = await chrome.execute("owner", ".", {
     operation: "browser_act", record: true, steps: [{ op: "click", id: 1 }],
   }, undefined, [], hooks);
@@ -228,6 +233,29 @@ test("unified browser_tabs / browser_view / browser_act / browser_eval / browser
   assert.equal(fallback.ok, true);
   assert.equal(fallback.clipId, undefined);
   assert.match(fallback.videoSkipped, /勿重放/);
+  recordedFixture=true;
+  const recorded=await chrome.execute("owner",".",{operation:"browser_act",record:true,
+    steps:[{op:"click",id:1}],notes:"触发筛选",expectation:"列表出现符合条件的项目"},undefined,[],hooks);
+  const capture=hooks.clips.list().find(c=>c.id===recorded.clipId);
+  assert.deepEqual(capture?.caption,{action:"点击",intent:"触发筛选",expectation:"列表出现符合条件的项目"});
+  const sent=reqs.findLast(r=>r.op==="act")!.args;
+  assert(!("notes" in sent)&&!("expectation" in sent),"subtitle is host metadata, not a new extension or webpage command");
+  const unsafe=await chrome.execute("owner",".",{operation:"browser_act",record:true,
+    steps:[{op:"type",id:2,text:"typed-private-fixture"}],notes:"填写 typed-private-fixture",expectation:"显示 runtime-private-fixture"},undefined,[],hooks);
+  assert.deepEqual(hooks.clips.list().find(c=>c.id===unsafe.clipId)?.caption,{action:"填写"});
+  assert(!JSON.stringify(hooks.clips.list().map(c=>c.caption)).includes("raw entered value"));
+  let prepared=0;
+  const checkedHooks={...hooks,prepareCaptionRedact:async()=>{prepared++;throw Error("historical guard unavailable");}};
+  const guarded=await chrome.execute("owner",".",{operation:"browser_act",record:true,
+    steps:[{op:"click",id:1}],notes:"打开筛选",expectation:"显示结果"},undefined,[],checkedHooks);
+  assert.equal(prepared,1);
+  assert.deepEqual(hooks.clips.list().find(c=>c.id===guarded.clipId)?.caption,{action:"点击"},"guard failure omits all model captions, never replays action");
+  recordedFixture=false;
+  await chrome.execute("owner",".",{operation:"browser_act",record:true,
+    steps:[{op:"click",id:1}],notes:"打开筛选",expectation:"显示结果"},undefined,[],checkedHooks);
+  assert.equal(prepared,1,"no historical credential work when old extension returned no clip");
+
+
 
   // browser_eval without view skips screenshot re-encode.
   const evaluated = await chrome.execute("owner", ".", { operation: "browser_eval", code: "({ count: 42 })" });

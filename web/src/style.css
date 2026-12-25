@@ -937,3 +937,9 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
   background: var(--card-surface);
   box-shadow: var(--sh-lg), var(--inset-hi);
 }
+
+/* Verified publication videos are embedded at the explicit Markdown anchor. */
+.markdown-body .md-verification-video { display:block; max-width:min(100%, 720px); min-width:0; margin:8px 0; }
+.markdown-body .md-verification-video video { display:block; width:100%; max-width:100%; max-height: min(60vh, 480px); aspect-ratio:16 / 9; object-fit:contain; background:#151515; border:1px solid var(--border); border-radius:var(--r-md); }
+.markdown-body .md-video-label { display:block; font-size:12px; color:var(--muted); margin-top:3px; overflow-wrap:anywhere; }
+.markdown-body .md-video-unavailable { color:var(--muted); overflow-wrap:anywhere; }

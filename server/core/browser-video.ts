@@ -13,6 +13,7 @@ import type { Files } from "./files";
 import { findFfmpegBinaries, probeVideo } from "./media";
 import type { Session } from "./store";
 import { assert, id, type Obj } from "./util";
+import { captionKey, captionTimeline, renderCaptionBands, type ClipCaption, type CaptionFrame, type CaptionBand, type CaptionObservation } from "./browser-video-caption";
 
 const FPS = 15;
 const HARD_INPUT_MAX_FRAMES = 600;
@@ -27,6 +28,7 @@ export type ClipMeta = {
   error?: string;
   trail?: string[];
   url?: string;
+  caption?: ClipCaption;
 };
 export type Clip = { id: string; frames: Frame[]; size: number } & ClipMeta;
 
@@ -216,7 +218,7 @@ export class BrowserClips {
   /** Read-only snapshot of buffered clips for diagnostics/tests. */
   list(): readonly Clip[] { return this.pending; }
 
-  remember(result: Obj, steps: number, meta?: Pick<ClipMeta, "trail" | "url">) {
+  remember(result: Obj, steps: number, meta?: Pick<ClipMeta, "trail" | "url" | "caption">) {
     const cfg = this.trimConfig();
     const { recording, view } = result;
     const completed = Number(result.completed) || 0;
@@ -247,11 +249,10 @@ export class BrowserClips {
     const clip: Clip = {
       id: id("clip-").slice(0, 13),
       frames,
-      size,
+      size, completed, totalSteps: steps,
+      ...(meta?.caption && {caption:meta.caption}),
       ...(partialOk ? {
         partial: true,
-        completed,
-        totalSteps: steps,
         ...(typeof result.error === "string" && result.error ? { error: result.error.slice(0, 240) } : {}),
       } : {}),
       ...(meta?.trail?.length ? { trail: meta.trail.slice(0, 12) } : {}),
@@ -270,7 +271,7 @@ export class BrowserClips {
     return planVideoTimeline(selected, resolveVideoTrimConfig({ ...this.configOverrides, ...config }), signal);
   }
 
-  async export(ids: string[], files: Files, session: Session, signal: AbortSignal, config?: Partial<VideoTrimConfig>) {
+  async export(ids: string[], files: Files, session: Session, signal: AbortSignal, config?: Partial<VideoTrimConfig>, captions = true) {
     // Retain actual execution order even if the selection was supplied out of order.
     const selected = this.pending.filter(c => ids.includes(c.id));
     assert(selected.length && selected.length === ids.length, "只能选择本轮已有且不重复的 clipId。缺失时改用真实截图，勿重放操作");
@@ -280,14 +281,32 @@ export class BrowserClips {
     try {
       const output = join(dir, "verification.mp4");
       const cfg = resolveVideoTrimConfig({ ...this.configOverrides, ...config });
-      const { timeline: frames } = await planVideoTimeline(selected, cfg, signal);
+      const wantCaptions = captions && selected.some(clip => !!clip.caption);
+      const plain = await planVideoTimeline(selected, cfg, signal, wantCaptions);
+      let frames: CaptionFrame[] = plain.timeline;
       if (frames.length < 2) return;
+      let band: CaptionBand | undefined;
+      if (wantCaptions) {
+        try {
+          const annotated = captionTimeline(frames, selected, cfg.fps, new Map(plain.stats.clips.map(c=>[c.clipId,c.observation])));
+          const {width} = videoDimensions(frames);
+          if(width>=160) band = await renderCaptionBands(width, annotated.frames, signal);
+          if(band) frames = annotated.frames;
+        } catch {
+          signal.throwIfAborted();
+          // Rendering happens before encoder start, so falling back does not
+          // replay browser operations or invoke a second video encoding.
+          band = undefined;
+        }
+        if(!band) frames = (await planVideoTimeline(selected,cfg,signal)).timeline;
+        if(frames.length<2)return;
+      }
       const proc = exec(bins.ffmpeg, [
         "-v", "error", "-xerror", "-f", "image2pipe", "-framerate", String(cfg.fps), "-c:v", "mjpeg",
         "-threads", "2", "-i", "pipe:0", "-an", "-c:v", "libx264", "-preset", "veryfast",
         "-pix_fmt", "yuv420p", "-threads", "2", "-crf", "19", "-movflags", "+faststart", output,
       ], { signal, timeout: 30_000, windowsHide: true });
-      await Promise.all([proc, pipeline(videoFrames(frames), proc.child.stdin!, { signal })]);
+      await Promise.all([proc, pipeline(videoFrames(frames,band), proc.child.stdin!, { signal })]);
       assert((await stat(output)).size <= ATTACHMENT_BYTES, "视频超过文件上限");
       const probe = await probeVideo(output, signal);
       assert(probe.videoCodec === "h264" && probe.durationSec > 0, "视频无法播放");
@@ -295,7 +314,7 @@ export class BrowserClips {
       signal.throwIfAborted();
       const path = await files.writeFallback(session, join("media", "verification-" + digest(data) + ".mp4"), data);
       this.pending = this.pending.filter(c => !selected.includes(c));
-      return { url: files.url(path), durationSec: probe.durationSec, clips: selected.length };
+      return { url: files.url(path), durationSec: probe.durationSec, clips: selected.length, captioned:!!band, ...(wantCaptions&&!band&&{captionWarning:"字幕不可用，已保留无字幕视频"}) };
     } finally {
       await rm(dir, { recursive: true, force: true }).catch(() => {});
     }
@@ -353,6 +372,7 @@ export type VideoClipPlanSummary = {
   keptFrames: number;
   sceneCut: boolean;
   peakDiffRatio: number;
+  observation: CaptionObservation;
 };
 
 export type VideoTimelinePlan = {
@@ -381,6 +401,7 @@ export async function planVideoTimeline(
   clips: readonly Clip[],
   configOrOverrides?: Partial<VideoTrimConfig>,
   signal?: AbortSignal,
+  preserveCaptionAnchors = false,
 ): Promise<VideoTimelinePlan> {
   const cfg = resolveVideoTrimConfig(configOrOverrides);
   const fps = cfg.fps;
@@ -410,6 +431,7 @@ export async function planVideoTimeline(
 
     // Step 1: Decode thumbnail samples & gently collapse genuinely identical still frames inside this clip.
     const clipKept: SampledFrame[] = [];
+    let firstObserved:Buffer|undefined,lastObserved:Buffer|undefined;
     for (let idx = 0; idx < clip.frames.length; idx++) {
       signal?.throwIfAborted();
       const frame = clip.frames[idx];
@@ -419,6 +441,7 @@ export async function planVideoTimeline(
         .removeAlpha()
         .raw()
         .toBuffer();
+      firstObserved??=sample;lastObserved=sample;
       const prev = clipKept.at(-1);
       if (prev && sameScreen(prev.sample, sample, cfg)) {
         if (idx === clip.frames.length - 1) prev.frame = frame;
@@ -428,6 +451,10 @@ export async function planVideoTimeline(
       clipKept.push({ frame, sample, ms: frame.ms });
     }
 
+    // Compare the actual opening and final captured pixels before any still
+    // compression/scene-splicing. This is a visual observation, not a pass.
+    const observation:CaptionObservation=firstObserved&&lastObserved&&clip.frames.length>=2
+      ? (sameScreen(firstObserved,lastObserved,cfg)?"unchanged":"changed"):"unconfirmed";
     const firstSample = clipKept[0].sample;
     const endSample = clipKept.at(-1)!.sample;
     let peakDiffRatio = 0;
@@ -443,7 +470,21 @@ export async function planVideoTimeline(
 
     // Step 2: Collapse a clip whose entire visual sequence is completely identical to the previous retained screen.
     if (hasPrev && clipKept.every(item => sameScreen(lastSample!, item.sample, cfg))) {
-      timeline.at(-1)!.frame = clipKept.at(-1)!.frame;
+      // Preserve a single meaningful partial-failure boundary even when the real
+      // screen did not visibly change. Subsequent identical attempts are still
+      // removed. No prior clip's screen receives this clip's outcome caption.
+      if (preserveCaptionAnchors && clip.caption && clip.partial &&
+          (!prevClipPartial || trailKey !== prevClipTrailKey)) {
+        timeline.at(-1)!.count = clipBoundaryHoldFrames;
+        timeline.push({ frame:clipKept.at(-1)!.frame, count:endHoldFrames, clipId:clip.id });
+        lastSample=endSample;prevClipNoProgress=true;prevClipPartial=true;prevClipTrailKey=trailKey;
+        clipSummaries.push({clipId:clip.id,status:"kept",partial:true,inputFrames:clip.frames.length,keptFrames:1,sceneCut:false,peakDiffRatio,observation});
+        continue;
+      }
+      // Plain exports retain the original behavior. Captioned exports must
+      // preserve the true origin of the prior image, not silently substitute a
+      // later (visually similar) frame while retaining the prior clip ID.
+      if (!preserveCaptionAnchors) timeline.at(-1)!.frame = clipKept.at(-1)!.frame;
       droppedStillClips++;
       droppedStillFrames += clipKept.length;
       clipSummaries.push({
@@ -454,6 +495,7 @@ export async function planVideoTimeline(
         keptFrames: 0,
         sceneCut: false,
         peakDiffRatio,
+        observation,
       });
       continue;
     }
@@ -461,7 +503,7 @@ export async function planVideoTimeline(
     // Step 3: Gently trim ONLY consecutive duplicate no-progress retries (preserve the 1st error/attempt!).
     const noNetProgress = startSameAsPrev && endSameAsPrev && (Boolean(clip.partial) || peakDiffRatio <= cfg.duplicateRetryMaxPeakDiffRatio);
     const matchesPreviousRetry =
-      noNetProgress && (
+      !(preserveCaptionAnchors&&clip.caption&&clip.partial&&!prevClipPartial) && noNetProgress && (
         prevClipNoProgress ||
         (Boolean(clip.partial) && prevClipPartial) ||
         (Boolean(trailKey) && trailKey === prevClipTrailKey)
@@ -478,6 +520,7 @@ export async function planVideoTimeline(
           keptFrames: 0,
           sceneCut: false,
           peakDiffRatio,
+          observation,
         });
         continue;
       }
@@ -498,7 +541,10 @@ export async function planVideoTimeline(
       // Smooth continuation from the previous clip's end screen: pause briefly to show the previous outcome.
       timeline.at(-1)!.count = clipBoundaryHoldFrames;
       startIndex = 1;
-      prevBelongsToClip = false;
+      if(preserveCaptionAnchors&&clip.caption){
+        timeline.push({frame:clipKept[0].frame,count:endHoldFrames,clipId:clip.id});
+        prevBelongsToClip=true;
+      }else prevBelongsToClip=false;
     } else {
       // Scene cut to a different screen: hold the previous outcome AND give the incoming screen a readable establish hold.
       isSceneCut = true;
@@ -510,7 +556,7 @@ export async function planVideoTimeline(
     }
 
     const isDiscreteClip = clipKept.length <= 3;
-    let emittedForClip = startSameAsPrev ? 0 : 1;
+    let emittedForClip = startSameAsPrev&&!prevBelongsToClip ? 0 : 1;
 
     for (let i = startIndex; i < clipKept.length; i++) {
       const cur = clipKept[i];
@@ -544,6 +590,7 @@ export async function planVideoTimeline(
       keptFrames: emittedForClip,
       sceneCut: isSceneCut,
       peakDiffRatio,
+      observation,
     });
   }
 
@@ -580,14 +627,24 @@ export async function compactFrames(
 }
 
 // The verified screenshot and the stream may have different sizes.
-async function* videoFrames(timeline: TimedFrame[]) {
-  const first = timeline[0].frame;
-  const scale = Math.min(1, 1440 / first.width, 1080 / first.height);
-  const width = 2 * Math.floor(first.width * scale / 2), height = 2 * Math.floor(first.height * scale / 2);
-  for (const { frame, count } of timeline) {
-    const jpeg = frame.width === width && frame.height === height ? frame.data :
-      await sharp(frame.data, { limitInputPixels: 10_000_000 }).resize(width, height, { fit: "contain" }).jpeg({ quality: 88 }).toBuffer();
-    for (let n = 0; n < count; n++) yield jpeg;
+function videoDimensions(timeline: readonly TimedFrame[]) {
+  const first=timeline[0].frame;
+  const scale=Math.min(1,1440/first.width,1080/first.height);
+  return {width:2*Math.floor(first.width*scale/2),height:2*Math.floor(first.height*scale/2)};
+}
+async function* videoFrames(timeline: CaptionFrame[],band?:CaptionBand) {
+  const {width,height}=videoDimensions(timeline);
+  // Repeated holds stream the same compressed frame, without recompositing.
+  for (const {frame,count,cue} of timeline) {
+    const jpeg=band
+      ? await sharp(frame.data,{limitInputPixels:10_000_000})
+          .resize(width,height,{fit:"contain"})
+          .extend({bottom:band.height,top:0,left:0,right:0,background:"#172033"})
+          .composite([{input:band.images.get(captionKey(cue))!,left:0,top:height}])
+          .jpeg({quality:88}).toBuffer()
+      : frame.width===width&&frame.height===height?frame.data:
+          await sharp(frame.data,{limitInputPixels:10_000_000}).resize(width,height,{fit:"contain"}).jpeg({quality:88}).toBuffer();
+    for(let n=0;n<count;n++)yield jpeg;
   }
 }
 

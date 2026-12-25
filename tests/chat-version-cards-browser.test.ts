@@ -38,7 +38,7 @@ async function api(path,method,payload){
 }
 const app=createApp({render:()=>h("main",{class:"chat-scroll"},
   foldChatVersionCards(rows.value).map(m=>h(ChatMessage,{key:m.chatVersionCard?.key||m.seq,message:m,name:"BOT",employeeId:"e",tasks:tasks.value,
-    taskStatus:{requirement:"waiting",report:"waiting",adaptive:"done",real:"done",active:"running"},canAnswer:true,canAcceptInterim:true,quotable:true,reportApi:allowRead.value?api:undefined,onTask:(id,target)=>links.push([id,target])})))});
+    taskStatus:{requirement:"waiting",report:"waiting",adaptive:"done",real:"done",active:"running",media:"done"},canAnswer:true,canAcceptInterim:true,quotable:true,reportApi:allowRead.value?api:undefined,onTask:(id,target)=>links.push([id,target])})))});
 app.use(vaporInteropPlugin); app.config.errorHandler=e=>errors.push(String(e));app.mount(root);
 const turn=async()=>{await nextTick();await new Promise(r=>setTimeout(r,15));await nextTick();check(!errors.length,errors.join(";"))};
 const card=seq=>root.querySelector('[data-message-seq="'+seq+'"]');
@@ -134,6 +134,58 @@ const open=(el,label)=>{const b=[...el.querySelectorAll("button")].find(b=>b.get
   check(!card(16).querySelector(".chat-vh-body .chat-reply-fold.collapsed")&&!card(16).textContent.includes("程序校验 · 未调用 AI 复核"),"pending draft falsely settled or folded");
   open(card(16),"下一版");await turn();checkAdaptiveTerminal(2,"程序校验 · 未调用 AI 复核","程序已核验本次结果的确定性证据");
 
+  // Cross-feature regression: a long terminal receipt now folds IN the
+  // latest-position version card; the movie is only in its visible action.
+  const movie=(seq,n,hex)=>{
+    const status=n===1?"program_validated":"skipped_low_risk",reason=n===1?"program_proof":"low_risk_text";
+    const digest=hex.repeat(64),name="verification-"+digest+".mp4";
+    const sourceUrl="/api/files/employees/e/media/media/"+name;
+    const verificationMedia={sourceUrl,digest,size:2048,frame:"exact-media-frame",durationSec:2};
+    return {...report(seq,n,status),topicTaskId:"media",taskNoticeId:"media-version-"+n,deliveryQuality:"full",conclusion:"success",
+      text:("**"+formatDeliveryVersionHeading(n,status)+"**\n\n")+"本版结论 "+n+"\n"+("本版的完整核查过程。\n\n").repeat(80)+"\n\n**下一步**：\n\n![视频：本版实测录像 "+n+"]("+sourceUrl+")",
+      deliveryVersion:{id:"media-v"+n,number:n,status,deliveryReviewReason:[reason],revisionFamily:"media-frame",verificationVideos:[{index:0,sourceUrl,digest,size:2048}]},
+      tasks:[{id:"media",title:"验证视频",status:"done"}],
+      files:[{name,url:"/api/files/employees/e/media/deliverables/del-"+n+"/"+name,mime:"video/mp4",size:2048,verificationMedia}]};
+  };
+  const v1=movie(17,1,"a"),v2=movie(19,2,"b");
+  tasks.value=[...tasks.value,{id:"media",title:"验证视频",status:"done",deliveryVersions:[v1.deliveryVersion,v2.deliveryVersion]}];
+  // Only the newest raw row is in the loaded page; the old version is
+  // an authorized peer, so losing metadata in chatVersionPeer is observable.
+  const staleMovie={...movie(18,2,"c"),updatedAt:9999,delivery:false,deliveryQuality:undefined,conclusion:undefined,
+    deliveryVersion:{...movie(18,2,"c").deliveryVersion,status:"reviewing",deliveryReviewReason:["private_provisional"]}};
+  rows.value=[...rows.value,{...v2,chatVersionPeers:[chatVersionPeer(v1),chatVersionPeer(v2),chatVersionPeer(staleMovie)]}];
+  await turn();
+  const mediaCard=()=>card(19);
+  check(!card(17)&&mediaCard(),"historical movie created duplicate message slot");
+  function checkMovie(n){
+    const el=mediaCard(),active=el.querySelector(".chat-version-card");
+    check(active.dataset.versionId==="media-v"+n,"wrong exact media version");
+    check(active.textContent.includes(n===1?"程序校验 · 未调用 AI 复核":"低风险 · 未进行 AI 复核")&&!active.textContent.includes("后台复核中 · 草稿未验收"),"adaptive media version mislabeled");
+    const fold=active.querySelector(".chat-reply-fold");
+    check(fold.classList.contains("collapsed")&&!fold.querySelector("video"),"movie hidden inside the collapsed summary");
+    const players=el.querySelectorAll("video");
+    check(players.length===1,"duplicated or missing verification player "+players.length);
+    const actual=players[0],url="/api/employees/e/tasks/media/delivery-versions/media-v"+n+"/files/0";
+    check(actual.getAttribute("src")===url+"?inline=1"&&actual.controls&&actual.playsInline&&actual.preload==="none"&&!actual.autoplay,
+      "incorrect pinned version or eager/repeated media "+actual.outerHTML);
+    check(actual.getBoundingClientRect().width<=innerWidth&&actual.getBoundingClientRect().left>=0,"video viewport overflow");
+    check(!el.querySelector(".file-video"),"attachment duplicated the inline video");
+    const download=el.querySelector('a[download^="verification-"]');
+    check(download?.getAttribute("href").startsWith(url),"download not tied to the selected immutable movie");
+  }
+  checkMovie(2);
+  open(mediaCard(),"上一版");await turn();checkMovie(1);
+  // The existing exact-version read contract controls history authorization,
+  // including removal of cached player and its related file download.
+  open(mediaCard(),"查看本版全文与附件");await turn();
+  check(calls.at(-1)[0]==="/employees/e/tasks/media/delivery-versions/media-v1","historical read used a different version");
+  allowRead.value=false;await turn();
+  check(!mediaCard().querySelector("video")&&!mediaCard().querySelector('a[download^="verification-"]')&&!mediaCard().textContent.includes("历史精确正文 media-v1"),
+    "revoked old version retained playable or downloadable media");
+  allowRead.value=true;await turn();checkMovie(1);
+  open(mediaCard(),"下一版");await turn();checkMovie(2);
+
+
   // A normal reply may imitate a previous host's decorative final marker.
   // Only presentation hides this exact standalone suffix. Quote/code/user and
   // trusted actual final receipt still retain their meaning and original data.
@@ -152,6 +204,7 @@ const open=(el,label)=>{const b=[...el.querySelectorAll("button")].find(b=>b.get
   check(ordinary.text===ordinaryText&&ordinary.bubbleParts[1]===marker,"original ordinary receipt was mutated");
   let copiedLiteral="";Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async t=>{copiedLiteral=t}}});
   open(card(20),"复制消息");await turn();check(copiedLiteral===ordinaryText,"ordinary copy lost the stored literal");
+  checkMovie(2); // ordinary reply presentation must not disturb the selected actual movie.
   check(!calls.some(c=>c[1]==="POST"),"version navigation must not submit an action");
   result.textContent="PASS";
 })().catch(e=>result.textContent="FAIL "+(e.stack||e.message));

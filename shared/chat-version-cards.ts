@@ -3,6 +3,7 @@ import {
   hasValidDeliveryVersion, isFinalDeliveryVersionStatus, formatDeliveryVersionHeading, type FoldDeliveryVersionOptions,
   type DeliveryVersionRef,
 } from "./delivery-version-history";
+import { verificationVideoDigest, type VersionVerificationMedia } from "./verification-media";
 import { deliveryReviewReasonText } from "./delivery-review-mode";
 
 /** Host-issued identity; a version number alone never identifies a task frame. */
@@ -11,7 +12,7 @@ type VisibleMedia = {files?:Row[];images?:Row[];preview?:Row};
 export type ChatVersionEntry = {
   id: string; number: number; status?: string; text: string; seq?: number; at?: number;
   kind: "requirement" | "delivery"; revisionFamily?: string; deliverableId?: string;
-  interimVersion?: string; settled?: boolean; manifestOnly?: boolean; media?:VisibleMedia; deliveryReviewReason?:string[];
+  interimVersion?: string; settled?: boolean; manifestOnly?: boolean; media?:VisibleMedia; deliveryReviewReason?:string[]; verificationVideos?:VersionVerificationMedia[];
 };
 type Row = Record<string, any>;
 export type ChatVersionPeer = {
@@ -46,9 +47,9 @@ export function chatVersionKey(row: Row): string {
 
 function mediaOf(row:Row,inline=true):VisibleMedia|undefined{
   if(row.media)return row.media;
-  const files=(row.files||[]).flatMap(({name,url,blobId,mime,size}:Row)=>
+  const files=(row.files||[]).flatMap(({name,url,blobId,mime,size,verificationMedia}:Row)=>
     typeof name==="string"&&(typeof url==="string"&&/^\/api\/(files|blobs)\//.test(url)||typeof blobId==="string")
-      ? [{name,url,blobId,mime,size}]:[]);
+      ? [{name,url,blobId,mime,size,...(verificationMedia&&typeof verificationMedia.digest==="string"&&verificationVideoDigest(verificationMedia.sourceUrl)===verificationMedia.digest&&verificationMedia.size===size&&{verificationMedia:{sourceUrl:verificationMedia.sourceUrl,digest:verificationMedia.digest,size,frame:verificationMedia.frame,durationSec:verificationMedia.durationSec,captioned:verificationMedia.captioned}})}]:[]);
   const images=(row.images||[]).flatMap(({url,blobId,mime,data}:Row)=>
     typeof url==="string"&&/^\/api\/(files|blobs)\//.test(url)||typeof blobId==="string"
       ? [{url,blobId,mime}]:inline&&typeof data==="string"&&/^image\/(png|jpeg|gif|webp|avif)$/i.test(mime||"")?[{mime,data}]:[]);
@@ -106,7 +107,8 @@ export function chatVersionPeer(row: Row): ChatVersionPeer | undefined {
     taskNoticeId,deliveryVersion:deliveryVersion && {id:deliveryVersion.id,number:deliveryVersion.number,status:deliveryVersion.status,
       ...(deliveryVersion.deliverableId && {deliverableId:deliveryVersion.deliverableId}),
       ...(deliveryVersion.revisionFamily && {revisionFamily:deliveryVersion.revisionFamily}),
-      ...(publicReasonCodes(deliveryVersion.deliveryReviewReason)?.length&&{deliveryReviewReason:publicReasonCodes(deliveryVersion.deliveryReviewReason)})},
+      ...(publicReasonCodes(deliveryVersion.deliveryReviewReason)?.length&&{deliveryReviewReason:publicReasonCodes(deliveryVersion.deliveryReviewReason)}),
+      ...(deliveryVersion.verificationVideos?.length&&{verificationVideos:deliveryVersion.verificationVideos})},
     deliveryVersionHistory:kind==="delivery" ? entriesFromMessage(row).map(v=>({...v,deliveryReviewReason:publicReasonCodes(v.deliveryReviewReason)})) : undefined,chatVersionAlias:row.chatVersionAlias,
     requirementNoticeVersion,deliveryVersionSettled,interimVersion,progress,delivery,decisionSeq,deliveryQuality,deliveryReviewStatus,deliveryReviewReason:publicReasonCodes(deliveryReviewReason),media:mediaOf(row,false)};
 }
