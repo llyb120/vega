@@ -1,0 +1,66 @@
+import type { Message } from "./store";
+import { isSuccessfulObservation } from "./agent-phase";
+import { receiptDigest, type CoverageItem } from "./coverage";
+import type { Redactor } from "./util";
+
+// Only primary observations. Agent summaries, UI actions/writes, screenshots
+// without a textual observation, and replayed/private tool results are excluded.
+const READS = new Set(["read","browser_view","browser_eval","browser_act","browser_tabs",
+  "ui_inspect_styles","ui_spec_check","ui_sample_pixels","ui_visual_diff","ui_snapshot_sandbox","appuse_view","appuse_elements"]);
+export function indexedReceipt(m:Readonly<Message>) {
+  return m.role==="tool" && !!m.seq && READS.has(m.name||"") && !!m.text &&
+    !m.privateResultRef && !m.skillReplayHash && !m.retiredContextReceipt && !m.codingGate && !m.historicalRead &&
+    !/chrome-error:\/\/|"(?:failed|blocked|missing)"\s*:\s*[1-9]/.test(m.text || "") &&
+    isSuccessfulObservation(m,true);
+}
+export function originalFrameRows(rows:readonly Readonly<Message>[]) {
+  const calls=new Map<string,Record<string,unknown>>(), changed=new Set<string>();
+  let unknownWrite=false;
+  const key=(args:Record<string,unknown>|undefined)=>typeof args?.path==="string"?
+    args.path.replace(/\\/g,"/").normalize("NFC").toLowerCase():undefined;
+  return rows.filter(row=>{
+    for(const c of row.calls||[]) calls.set(c.id,c.arguments);
+    const path=key(calls.get(row.callId||""));
+    if(row.role==="tool" && (row.name==="write"||row.name==="edit") && !row.error){
+      if(path)changed.add(path);else unknownWrite=true;
+    }
+    if(row.name==="read" && (unknownWrite || path&&changed.has(path))) return false;
+    return true;
+  });
+}
+export function frameReceiptItems(rows:readonly Readonly<Message>[], source:string, items:CoverageItem[], query:string,
+  redact:Redactor|undefined, offset=0, limit=16) {
+  const checks=new Map<string,CoverageItem[]>();
+  for(const item of items) if(item.seq && item.status==="verified") {
+    const ref=item.ref||source+"#"+item.seq;
+    if(!checks.has(ref)) checks.set(ref,[]);
+    checks.get(ref)!.push(item);
+  }
+  const found:{ref:string;tool:string;target?:string;state:string;excerpt:string;checks:{id:string;quote?:string}[]}[]=[];
+  const calls=new Map<string,Record<string,unknown>>();
+  let skipped=0, budget=2*1024*1024, limited=false;
+  for(const m of rows) for(const c of m.calls||[]) calls.set(c.id,c.arguments);
+  const original=originalFrameRows(rows);
+  for(let i=original.length-1;i>=0 && budget>0;i--) {
+    const row=original[i];
+    if(!indexedReceipt(row)) continue;
+    if(row.text!.length>budget){limited=true;continue;}
+    budget-=row.text!.length;
+    const ref=source+"#"+row.seq, digest=receiptDigest(row), args=calls.get(row.callId||"");
+    // No raw args or command strings in the projection. URL/tab state is an
+    // observation, not durable identity across navigation; retain per-ref digest.
+    let target:string|undefined;
+    try { const data=JSON.parse(row.text!); if(typeof data?.url==="string") target=data.url; } catch {}
+    if(!target && row.name==="read" && typeof args?.path==="string") target=args.path;
+    const linked=(checks.get(ref)||[]).filter(c=>!c.receiptDigest || c.receiptDigest===digest).map(c=>({id:c.id,quote:c.evidence}));
+    const text=redact?.text(row.text!)??row.text!;
+    const safeTarget=target && (redact?.text(target)??target);
+    const safeChecks=redact?.value(linked)??linked;
+    const q=query.toLowerCase(), at=text.toLowerCase().indexOf(q);
+    if(q && at<0 && ![ref,safeTarget,...safeChecks.map(c=>c.id)].some(t=>t?.toLowerCase().includes(q))) continue;
+    if(skipped++<offset || found.length>=limit) continue;
+    found.push({ref,tool:row.name!,target:safeTarget?.slice(0,320),state:digest,
+      excerpt:text.slice(Math.max(0,at-180),Math.max(0,at-180)+600),checks:safeChecks});
+  }
+  return {total:skipped,items:found,limited:limited || budget<=0};
+}

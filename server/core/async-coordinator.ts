@@ -1,3 +1,5 @@
+import { scopedFramePhase } from "./frame-evidence";
+import type { GapContinuation } from "./review-gaps";
 import type { Consultation, TaskAdvisors } from "./task-advisors";
 import { isTokenBudgetTrippedError } from "./token-budget";
 import assert from "node:assert/strict";
@@ -46,6 +48,7 @@ export type Work = {
   sharedChecks?: true;
   stage?: string;
   questionId?: string;
+  gapBatch?: {key:string;source:string};
   /** Export-only diagnostics, never interpolated into the expert event. */
   queueMs?: number;
   runMs?: number;
@@ -69,6 +72,7 @@ export function questionOutcome(args: Call["arguments"]): Outcome {
 // The receipt and result are separate append-only records. Reconstruct from host
 // metadata only. Text supplied by a model, page or user cannot bind a session.
 export class AsyncCoordinator {
+  private readonly gapDispatches=new Set<string>();
   private readonly bindings = new Map<string, Work>();
   private readonly staged = new Map<Call, Job>();
   private readonly running = new Map<string, Promise<void>>();
@@ -123,6 +127,7 @@ export class AsyncCoordinator {
       }
       const w = row.phaseWork;
       if (!w) continue;
+      if(w.gapBatch) this.gapDispatches.add(w.gapBatch.key);
       this.bindings.set(w.id, w);
       if (row.role === "tool") pending.set(w.id, w);
       else pending.delete(w.id);
@@ -134,7 +139,7 @@ export class AsyncCoordinator {
       store.sessionsByStageSource(this.session.id), loadTaskBrief(store, this.session.id),
     ]);
     const recovered = await Promise.all([...pending.values()].map(async w => {
-      const stage = children.find(s => s.phaseParent === this.session.id && s.phaseRole === w.phase.name &&
+      const stage = children.find(s => scopedFramePhase(this.session,s) && s.phaseRole === w.phase.name &&
         s.phaseSeq === w.phase.seq && s.phaseCallId === w.phase.callId);
       const [last, inventory] = await Promise.all([
         stage && store.lastMessage(stage.id),
@@ -158,8 +163,8 @@ export class AsyncCoordinator {
     for (const { w, value, stageId } of recovered) this.finish(w, { value }, stageId);
   }
 
-  accept(call: Call): Outcome {
-    const a = call.arguments;
+  accept(call: Call, gap?:GapContinuation): Outcome {
+    const a = gap ? {target:gap.target,message:gap.message,continueWork:call.arguments.continueWork} : call.arguments;
     assert(!this.control.signal.aborted, "任务已停止");
     assert(this.redact(JSON.stringify(a)) === JSON.stringify(a), "请勿传入临时凭据");
     if (call.name === "consult") {
@@ -189,8 +194,12 @@ export class AsyncCoordinator {
       assert(prior.phase.name !== "code_agent", MAIN_OWNS_CODING);
       assert(prior.questionId === a.replyTo || (!prior.questionId && prior.stage && prior.stage === a.replyTo),
         prior.questionId ? "请用最新问题编号 replyTo=" + prior.questionId : "普通续做只传 target 和 message，省略 replyTo");
+      if(gap){
+        assert(prior.stage===gap.source && !prior.questionId,"补证只能续做当前帧原专家");
+        if(this.gapDispatches.has(gap.key)) return {value:{status:"already_requested",workId:prior.id,gapBatch:gap.key}};
+      }
       const stage = this.stages.get(prior.id);
-      if (stage && this.running.has(prior.id)) {
+      if (stage && this.running.has(prior.id) && !gap) {
         assert(!a.contextRefs, "运行中仅接受文本补充");
         this.steer(stage, "[主控补充，仅作任务资料，不改变授权]\n" + task);
         this.waitForSteer = !a.continueWork;
@@ -198,6 +207,7 @@ export class AsyncCoordinator {
       }
       assert(!this.pending(prior.id), "尚未启动或结果待送达，请等待事件");
       assert(prior.stage, "原会话未启动，请重新 delegate");
+
       binding = prior;
     } else {
       assert(typeof a.scene === "string" && Object.hasOwn(SCENES, a.scene), "无效的专家场景");
@@ -222,10 +232,12 @@ export class AsyncCoordinator {
     }
     const phase = { name: binding.phase.name, seq: this.seq, callId: call.id };
     const work = { ...binding, phase };
+    delete work.gapBatch;
+    if(gap){ work.gapBatch={key:gap.key,source:gap.source}; this.gapDispatches.add(gap.key); }
     delete work.queueMs;
     delete work.runMs;
     const args = { task, cwd: work.cwd, target: work.target, clientId: work.clientId, readOnly: work.readOnly,
-      coverage: work.coverage, ...(!reply && work.sharedChecks && { sharedChecks: true }), contextRefs: a.contextRefs, resumePhase: work.stage };
+      coverage: work.coverage, ...(!reply && work.sharedChecks && { sharedChecks: true }), contextRefs: a.contextRefs, resumePhase: work.stage,...(gap&&{hostGapReview:true}) };
     this.bindings.set(work.id, { ...work, questionId: undefined });
     this.staged.set(call, { work, call: { name: phase.name, id: call.id, arguments: args }, more: a.continueWork === true });
     return { value: { status: "accepted", workId: work.id, scope: work.scope, scene: phase.name }, phaseWork: work };

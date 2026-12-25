@@ -1445,7 +1445,7 @@ test("browser acceptance uses current observed results on a resumed stage, not s
     await store.save(CODING_ADVISER_GATE_KIND,root.id,{plan:codingAdviserScope(task),design});
   };
   const child=await store.newSession({taskId:root.taskId,employeeId:root.employeeId,ownerId:root.ownerId,phaseRole:"browser_agent",
-    phaseParent:root.id,phaseSeq:1,phaseRuns:[{seq:1,startedAt:1,startMsgSeq:1},{seq:6,startedAt:6,startMsgSeq:2,resumed:true}]});
+    phaseParent:root.id,stageSource:root.id,phaseSeq:1,phaseRuns:[{seq:1,startedAt:1,startMsgSeq:1},{seq:6,startedAt:6,startMsgSeq:2,resumed:true}]});
   await recordPhaseInBrief(store,root.id,{phaseSession:child.id,role:"browser_agent",seq:6,status:"completed",task:"Check UI",result:"Done"});
   const observe=(text:string)=>store.append(child.id,{role:"tool",name:"browser_eval",text});
   const stale=await observe('{"value":{"selectedIds":[],"count":30}}');

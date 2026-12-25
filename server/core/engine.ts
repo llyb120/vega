@@ -1,3 +1,4 @@
+import { scopedFramePhase } from "./frame-evidence";
 import { projectHostReceipt } from "./model-receipt";
 import { activeBotMember, taskConversationUser } from "./bot-sharing";
 import { latestUserInput, correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
@@ -444,6 +445,7 @@ type PersistedPhaseWatchdogState = {
   updatedAt: number;
 };
 type RunPhaseOptions = {
+  gapReviewOnly?:boolean;
   coverage?: PhaseCoverage;
   parentRedact?: Redactor;
   notice?: string;
@@ -2764,7 +2766,7 @@ export class Engine {
         );
         scheduleConflictNotice = formatScheduleConflictNotice(schedRes as any);
       }
-      tools = await Tools.create(this, session, config, control.signal, emit);
+      tools = await Tools.create(this, session, config, control.signal, emit,phaseOpts?.gapReviewOnly===true);
       tools.coverage = phaseOpts?.coverage;
       let codingGate: CodingAdviserGate | undefined;
       let advisors: TaskAdvisors | undefined;
@@ -3185,7 +3187,7 @@ export class Engine {
       let phaseExitNudged = false;
       const phaseStartSeq = phaseOpts?.startSeq ?? 0;
       const phaseGitBefore =
-        phaseOpts?.gitBefore !== undefined
+        tools.gapReviewOnly ? null : phaseOpts?.gitBefore !== undefined
           ? phaseOpts.gitBefore
           : session.phaseRole &&
               (session.phaseRole === "code_agent" || session.phaseRole === "ui_polish_agent") &&
@@ -5225,7 +5227,9 @@ export class Engine {
         : undefined;
       if (session.asyncCoordinator) assert(assignedTask?.status === "running", "任务已暂停或结束，停止派发专家");
       assert(sceneAvailable(latestConfig, targetScene), `场景「${targetScene}」未配置，无法启动 ${specialist}。`);
-      const requestedCoverage = call.arguments?.coverage === true;
+      const gapReviewOnly=call.arguments?.hostGapReview===true;
+      assert(!gapReviewOnly || !!resumePhaseId, "补证仅能续做原专家会话");
+      const requestedCoverage = call.arguments?.coverage === true && !gapReviewOnly;
       assert(!requestedCoverage || (!cli && (session.asyncCoordinator || specialist !== "ui_polish_agent")), "该执行端不支持 coverage");
       assert(!cli || (!session.readOnly && !call.arguments?.readOnly && !resumePhaseId), "编码 CLI 不支持只读或 resumePhase，请使用可写的新阶段。");
       const phaseReadOnly = Boolean(
@@ -5396,7 +5400,7 @@ export class Engine {
       if (resumePhaseId) {
         const existing = await this.store.session(resumePhaseId).catch(() => undefined);
         assert(
-          existing && existing.phaseParent === session.id && existing.phaseRole === specialist,
+          existing && scopedFramePhase(session,existing,true) && existing.phaseRole === specialist,
           `resumePhase 无效：未找到属于本会话的 ${specialist} 阶段会话（${resumePhaseId}）。请核对前序回执中的 phaseSession，或省略 resumePhase 开启新阶段。`,
         );
         assert(Boolean(existing.readOnly) === phaseReadOnly, "resumePhase 不能改变阶段只读模式；请省略 resumePhase 开启新阶段。");
@@ -5439,6 +5443,7 @@ export class Engine {
           ...(phaseTaskSummary ? { taskSummary: phaseTaskSummary } : {}),
           startedAt: Date.now(),
           resumed: true,
+          ...(gapReviewOnly && {gapReviewOnly:true as const}),
           startMsgSeq: startSeq + 1,
           executionTarget: resumeEndpoint.side,
           ...(resumeEndpoint.clientId ? { clientId: resumeEndpoint.clientId } : {}),
@@ -5485,7 +5490,7 @@ export class Engine {
           await this.store.saveSession(stage);
         }
       }
-      const coverage = specialist === "ui_polish_agent" && !session.asyncCoordinator ? undefined
+      const coverage = gapReviewOnly || specialist === "ui_polish_agent" && !session.asyncCoordinator ? undefined
         : await openPhaseCoverage(this.store, stage, assignedTask, requestedCoverage, startSeq, checks);
       const savedPhaseWatchdog = resumed
         ? await this.store.object<PersistedPhaseWatchdogState>(PHASE_WATCHDOG_KIND, stage.id).catch(() => undefined)
@@ -5510,7 +5515,7 @@ export class Engine {
         runError: any;
 
       const gitBefore =
-        !stage.localAgent &&
+        !gapReviewOnly && !stage.localAgent &&
         !stage.readOnly &&
         (specialist === "code_agent" || specialist === "ui_polish_agent") &&
         stage.cwd
@@ -5533,7 +5538,7 @@ export class Engine {
           false,
           {
             parentRedact: redact,
-            coverage,
+            coverage, gapReviewOnly,
             hasMountedRefs: Boolean(mountedRefs),
             startSeq,
             gitBefore,
@@ -5572,11 +5577,11 @@ export class Engine {
         runError = e;
       } finally {
         // Reclaim any detached/running temporary servers spawned by this specialist phase (prevents port leaks on client/cloud).
-        cancelSessionBash(stage.id);
-        if (specialist === "ui_polish_agent") {
+        if(!gapReviewOnly) cancelSessionBash(stage.id);
+        if (!gapReviewOnly && specialist === "ui_polish_agent") {
           await this.uiPatches.clearSession(stage.id).catch(() => {});
         }
-        if (specialist === "browser_agent" || specialist === "ui_polish_agent") {
+        if (!gapReviewOnly && (specialist === "browser_agent" || specialist === "ui_polish_agent")) {
           let keepTags: string[] | undefined;
           const phaseSteered = isSteered();
           if (phasePause || checkpointed || phaseSteered) {
