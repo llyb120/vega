@@ -917,6 +917,7 @@ export class Tools {
     return {
       kind: "task",
       ...(this.session.asyncCoordinator && { asyncCoordinator: true }),
+      ...(this.session.novaChecks && { novaVerification: true }),
       taskId: this.session.taskId,
       // Only the isolated relay session lacks task_complete; a main task that switched to computer in its own session still delivers.
       computer: this.session.scene === "computer" && !!this.session.relayComputer,
@@ -1060,6 +1061,7 @@ export class Tools {
       kind: (this.session.taskId ? "task" : this.session.employeeId ? "chat" : "normal") as ToolContext["kind"], computer: isolatedComputer,
       ...(this.session.asyncCoordinator && { asyncCoordinator: true }),
       ...(supportsAlignment(this.session) && { alignmentV1: true }),
+      ...(this.session.novaChecks && { novaVerification: true }),
       ...(this.session.groupId && this.session.employeeId && !this.session.taskId && { group: true }),
     } : undefined; // Wire schemas are stable; executeInner uses the actual caller's ToolContext.
     const offersPhase = this.offersPhaseTools;

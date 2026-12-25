@@ -1,0 +1,106 @@
+import { spawn } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
+import { setTimeout as sleep } from "node:timers/promises";
+
+/**
+ * Wait for the actual fixture result in Chromium. In contrast to --dump-dom
+ * with a virtual-time budget, this waits for real browser task scheduling:
+ * cross-frame loads, BroadcastChannel messages, and timers can race a virtual
+ * clock even when the product works. A pending or missing result is an error,
+ * never a pass. Use one bounded, private Chrome profile per fixture.
+ */
+export async function browserFixtureResult(
+  browser: string, url: string, profile: string,
+  opts: { width?: number; height?: number; timeoutMs?: number } = {},
+): Promise<string> {
+  const address = new URL(url);
+  if (address.protocol !== "http:" || address.hostname !== "127.0.0.1")
+    throw Error("Browser fixtures must use a loopback HTTP URL");
+  const width = opts.width ?? 1024, height = opts.height ?? 960;
+  const deadline = Date.now() + (opts.timeoutMs ?? 45_000);
+  const child = spawn(browser, [
+    "--headless", "--no-sandbox", "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-dev-shm-usage",
+    "--disable-background-networking", "--remote-debugging-pipe", "--user-data-dir=" + profile,
+    "--window-size=" + width + "," + height, "about:blank",
+  ], { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"], windowsHide: true });
+  const input = child.stdio[3] as Writable, output = child.stdio[4] as Readable;
+  let stderr = "", buffer = "", seq = 0, closed: Error | undefined;
+  const pending = new Map<number, { resolve: (value: any) => void; reject: (reason: Error) => void }>();
+  const fail = (error: Error) => {
+    closed ??= error;
+    for (const wait of pending.values()) wait.reject(error);
+    pending.clear();
+  };
+  const exited = new Promise<void>(resolve => {
+    child.once("error", error => { fail(error); resolve(); });
+    child.once("exit", (code, signal) => {
+      fail(Error("Chromium exited before fixture completion (" + (code ?? signal) + "): " + stderr));
+      resolve();
+    });
+  });
+  child.stderr?.on("data", chunk => { stderr = (stderr + chunk.toString()).slice(-4000); });
+  input.on("error", fail);
+  output.on("error", fail);
+  output.setEncoding("utf8");
+  output.on("data", chunk => {
+    buffer += chunk;
+    let end: number;
+    while ((end = buffer.indexOf("\0")) >= 0) {
+      const raw = buffer.slice(0, end);
+      buffer = buffer.slice(end + 1);
+      try {
+        const reply = JSON.parse(raw);
+        const wait = pending.get(reply.id);
+        if (wait) {
+          pending.delete(reply.id);
+          if (reply.error) wait.reject(Error(reply.error.message || "Chromium protocol error"));
+          else wait.resolve(reply.result);
+        }
+      } catch (error) { fail(error instanceof Error ? error : Error(String(error))); }
+    }
+  });
+  function call(method: string, params: object = {}, sessionId?: string): Promise<any> {
+    if (closed) return Promise.reject(closed);
+    return new Promise((resolve, reject) => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) { reject(Error(method + " exceeded fixture deadline")); return; }
+      const id = ++seq;
+      const timer = setTimeout(() => { pending.delete(id); reject(Error(method + " timed out")); }, remaining);
+      pending.set(id, {
+        resolve: value => { clearTimeout(timer); resolve(value); },
+        reject: error => { clearTimeout(timer); reject(error); },
+      });
+      input.write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + "\0");
+    });
+  }
+  try {
+    const { targetId } = await call("Target.createTarget", { url: "about:blank" });
+    const { sessionId } = await call("Target.attachToTarget", { targetId, flatten: true });
+    await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }, sessionId);
+    const navigation = await call("Page.navigate", { url }, sessionId);
+    if (navigation.errorText) throw Error(navigation.errorText);
+    while (Date.now() < deadline) {
+      try {
+        const evaluation = await call("Runtime.evaluate", {
+          expression: "document.getElementById('result')?.textContent", returnByValue: true,
+        }, sessionId);
+        const result = evaluation.result?.value;
+        if (typeof result === "string" && result.trim() && result !== "pending") return result;
+      } catch (error) {
+        // Navigation can briefly replace the blank document's execution context.
+        // No fixture error, protocol timeout or browser shutdown is ignored.
+        if (!(error instanceof Error) || !/Execution context was destroyed|Cannot find context with specified id|Cannot find default execution context/i.test(error.message)) throw error;
+      }
+      await sleep(50);
+    }
+    throw Error("Browser fixture did not complete within the real-time deadline: " + stderr);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null && child.pid) {
+      child.kill("SIGTERM");
+      if (!await Promise.race([exited.then(() => true), sleep(2000).then(() => false)])) {
+        child.kill("SIGKILL");
+        await exited;
+      }
+    }
+  }
+}

@@ -132,6 +132,7 @@ test("real engine audit provider boundary sends text for a new task and accepts 
       provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{m:{modalities:{input:["text"]},limit:{context:128000,output:8192}}}}}});
     await db.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
     const emp=await engine.employee.for((await engine.employee.create({name:"audit",cwd:dir},"owner")).id);
+    await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
     await emp.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
     const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"读取报告并提供实际账户数量。",workKind:"general"});
     let reviews=0,worker=0;

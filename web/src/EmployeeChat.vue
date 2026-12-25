@@ -25,7 +25,7 @@ import { markSeen, seenSeq } from "./seen.js";
 import { useOutbox, sharedOutboxStore } from "./use-outbox.js";
 import { useStickBottom } from "./use-stick-bottom.js";
 import { openImageLightbox } from "./image-lightbox.js";
-import { isImeEvent, hasActionModifier } from "./mention.js";
+import { isImeEvent, hasActionModifier, DEFAULT_SLASH_COMMANDS } from "./mention.js";
 import { formatSleepScheduleRange } from "../../shared/sleep-schedule";
 import { foldDeliveryVersionMessages } from "../../shared/delivery-version-history";
 
@@ -54,6 +54,15 @@ const props = defineProps({
   onWake: [Function, Array],
 });
 const activeTag = ref(props.tag || "");
+const canSetTag = computed(() => props.canManage && !props.readonly && !props.shared);
+const slashCommands = computed(() => [
+  ...DEFAULT_SLASH_COMMANDS,
+  {
+    id: "tag", name: "tag", command: "/tag", label: "/tag",
+    description: canSetTag.value ? "设置 Bot 共享的新任务标签，clear 清除" : "查看 Bot 原主人设置的新任务标签",
+    insert: "/tag ",
+  },
+]);
 watch(() => props.tag, value => { activeTag.value = value || ""; });
 const emit = defineEmits(["received", "task", "exit-topic", "open-settings", "wake", "credential-submitted"]);
 
@@ -874,6 +883,7 @@ const history = createChatHistory({
       const res = await props.api(path + "&stepSummaries=1", ...args);
       mergeServerTaskStatus(res?.taskStatus);
       mergeServerTaskMeta(res?.taskMeta);
+      if (typeof res?.taskTag === "string") activeTag.value = res.taskTag;
       return res;
     } catch (e) {
       if ([401, 403, 404].includes(e.status)) {
@@ -1636,7 +1646,8 @@ function getEmployeeScroll(key) {
   >
     <div class="bot-context" v-if="shared || activeTag">
       <span v-if="shared">仅你和原主人可查看此私聊 · 任务共享</span>
-      <strong v-if="activeTag" title="发送 /tag clear 清除"># {{ activeTag }}</strong>
+      <strong v-if="activeTag" :title="canSetTag ? '发送 /tag clear 清除共享标签' : '由 Bot 原主人设置，所有新任务共享'"># {{ activeTag }}</strong>
+      <span v-if="shared" class="tag-policy">{{ activeTag ? '新任务共享标签' : '新任务未设置共享标签' }} · 仅原主人可修改</span>
     </div>
     <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button type="button" class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
     <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button type="button" class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
@@ -1787,12 +1798,12 @@ function getEmployeeScroll(key) {
       <div class="composer-row">
         <input ref="fileInput" type="file" hidden multiple @change="upload" />
         <button type="button" class="icon attach" aria-label="添加附件" title="附件（支持拖拽或粘贴任意文件）" :disabled="uploading" @click="fileInput.click()"><Icon name="paperclip" /></button>
-        <MentionTextarea ref="input" v-model="draft" class="composer-input" :tasks="tasks || []" :auto-grow="true" rows="1" aria-label="发给热心市民的消息" :placeholder="continuousComposer ? '继续提问、补充要求或告诉我下一步…' : inTopic ? '回复当前任务话题，输入 # 可引用任务…' : '告诉我目标，输入 # 可引用任务，/ 查看命令…'" @keydown="keydown" @pick-task="addTaskRef" />
+        <MentionTextarea ref="input" v-model="draft" class="composer-input" :tasks="tasks || []" :commands="slashCommands" :auto-grow="true" rows="1" aria-label="发给热心市民的消息" :placeholder="continuousComposer ? '继续提问、补充要求或告诉我下一步…' : inTopic ? '回复当前任务话题，输入 # 可引用任务…' : '告诉我目标，输入 # 可引用任务，/ 查看命令…'" @keydown="keydown" @pick-task="addTaskRef" />
         <button v-if="running" type="button" class="stop" :disabled="stopping" :aria-busy="stopping" title="停止本轮" @click="stop"><Icon name="stop" :size="14" /><span>{{ stopping ? '停止中…' : '停止本轮' }}</span></button>
         <button class="primary send" :disabled="uploading || switchingTopic || (!draft.trim() && !files.length)" :aria-label="uploading ? '正在上传附件' : '发送'" :title="uploading ? '正在上传附件，请稍候…' : '发送'"><span v-if="uploading" class="spinner send-spinner" aria-hidden="true"></span><Icon v-else name="send" :size="18" /></button>
       </div>
       <p v-if="continuousComposer" class="composer-hint">直接发送即可继续对话 · # 引用历史交付 · /new 独立执行</p>
-      <p v-else class="composer-hint">{{ inTopic ? '发送到当前任务话题，同步显示在全部对话 · # 引用任务 · /new 用新任务执行 · Enter 发送 · Shift + Enter 换行' : '# 引用任务 · /tag 设置标签 · /new 用新任务执行（保留当前对话上下文） · 支持拖拽/粘贴附件 · Enter 发送 · Shift + Enter 换行' }}</p>
+      <p v-else class="composer-hint">{{ inTopic ? '发送到当前任务话题，同步显示在全部对话 · # 引用任务 · /new 用新任务执行 · Enter 发送 · Shift + Enter 换行' : `# 引用任务 · /tag ${canSetTag ? '设置共享标签' : '查询共享标签'} · /new 用新任务执行（保留当前对话上下文） · 支持拖拽/粘贴附件 · Enter 发送 · Shift + Enter 换行` }}</p>
     </form>
   </section>
 </template>

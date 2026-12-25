@@ -1,7 +1,7 @@
 import { discoverAndRefreshProviderNames } from "./provider-name-refresh";
 import { scopedFramePhase } from "./frame-evidence";
 import { projectHostReceipt } from "./model-receipt";
-import { activeBotMember, taskConversationUser } from "./bot-sharing";
+import { activeBotMember, taskConversationUser, currentTag } from "./bot-sharing";
 import { latestUserInput, correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
 import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { tracedFlowCall } from "./flow-calls";
@@ -108,6 +108,7 @@ import { Context, estimate, ACP_GUIDE, sinceNewSession } from "./context";
 import { APPUSE_TOOLS } from "./appuse-tools";
 import { DesktopObservations } from "./desktop-observations";
 import { conversationHint, conversationIndex, conversationTip } from "./delivery-checkpoint";
+import { migrateDeliveryReviewDefaultOff } from "./delivery-review-policy";
 import { Employee, activeBlockingGate, formatMemoriesForPrompt, taskMemories, ended, isScheduleTemplate, taskSummary, canChainFrom, type EmployeeRuntime, type EmployeeTaskTriggerEvent, type Task } from "./employee";
 import { isAutoCleanableUnverified, searchMemories, recallMemories, type MemoryRecord } from "./memory";
 import { MEMORY_AUDIT_BATCH_SIZE, MemoryAuditor, type MemoryAuditEmployeeSnapshot } from "./memory-audit";
@@ -1187,6 +1188,7 @@ export class Engine {
 
   /** Load the vault key and budget before accepting turns. */
   static async create(store: Store, catalog: Catalog, chrome: Chrome) {
+    await migrateDeliveryReviewDefaultOff(store);
     const engine = new Engine(store, catalog, chrome);
     // Key files a crashed run left behind (KeyFiles removes them when a run ends).
     await rm(keyDir(store.files.root), { recursive: true, force: true });
@@ -2031,7 +2033,11 @@ export class Engine {
       }
       if (target.employeeId) {
         const employee = await this.employee.for(target.employeeId).catch(() => undefined);
-        if (employee && (await employee.profile()).sleeping) {
+        const profile = employee ? await employee.profile() : undefined;
+        if (profile && !target.groupId && !target.taskId && message.taskTag === undefined) {
+          message = { ...message, taskTag: await currentTag(this.store, profile) };
+        }
+        if (profile?.sleeping) {
           // 睡眠模式开启时：私聊消息仅保存不触发回复（不调用模型、不解析定时、不触发任何功能）；群聊/任务会话静默跳过。
           if (!target.groupId && !target.taskId && (message.text || message.images?.length || message.files?.length)) {
             const saved = await this.store.append(session, { ...message, role: "user" });
@@ -4363,7 +4369,7 @@ export class Engine {
           // settings change during the verifier or during attachment collection.
           const deliveryReviewEnabled = worker && tools!.deliveryReview && session!.taskId &&
             reply.calls?.some(c => c.name === "task_complete" && offered.has(c.name))
-              ? (await worker.profile()).deliveryReviewEnabled !== false : undefined;
+              ? (await worker.profile()).deliveryReviewEnabled === true : undefined;
           return this.store.append(key, {
             ...redactMessage(replyWithoutDiag, redact),
             ...(deliveryReviewEnabled !== undefined && { deliveryReviewEnabled }),

@@ -197,31 +197,59 @@ export function cleanTag(input: unknown) {
   check(typeof input === "string" && !/[\r\n\0-\x1f\x7f]/.test(input) && [...input.trim()].length <= 40, 400, "标签须为单行，最多 40 字");
   return input.trim();
 }
-export async function currentTag(store: Store, session: string) {
-  return (await store.object<{ tag: string }>("bot-tag", session))?.tag || "";
+// The active tag is BOT-wide routing metadata, not part of a member's DM.
+const BOT_ACTIVE_TAG = "bot-active-tag";
+const botTagKey = (profile: Pick<Profile, "id" | "ownerId">) => JSON.stringify([profile.ownerId, profile.id]);
+
+/** Undefined means never configured; an empty string is an explicit clear.
+ * Read the legacy owner DM only, never a shared member DM. The fallback is
+ * read-only, so a migration cannot overwrite a more recent owner setting. */
+export async function configuredBotTag(store: Store, profile: Pick<Profile, "id" | "ownerId" | "chatSession">): Promise<string | undefined> {
+  if (!profile.ownerId) return undefined;
+  const current = await store.object<{ tag: string }>(BOT_ACTIVE_TAG, botTagKey(profile));
+  if (typeof current?.tag === "string") return current.tag;
+  if (!profile.chatSession) return undefined;
+  const legacy = await store.object<{ tag: string }>("bot-tag", profile.chatSession);
+  if (typeof legacy?.tag !== "string") return undefined;
+  const dialog = await store.session(profile.chatSession).catch(() => undefined);
+  return dialog?.ownerId === profile.ownerId && dialog.employeeId === profile.id &&
+    !dialog.botUserId && !dialog.taskId && !dialog.groupId ? legacy.tag : undefined;
 }
-export async function tagCommand(store: Store, session: Session, userId: string, input: Record<string, any>) {
+export async function currentTag(store: Store, profile: Pick<Profile, "id" | "ownerId" | "chatSession">) {
+  return (await configuredBotTag(store, profile)) ?? "";
+}
+export async function dropBotTag(store: Store, profile: Pick<Profile, "id" | "ownerId">) {
+  await store.remove(BOT_ACTIVE_TAG, botTagKey(profile));
+}
+export async function tagCommand(employee: Employee, session: Session, viewer: Viewer, input: Record<string, any>) {
   const match = typeof input.text === "string" && /^\/tag(?:\s+([\s\S]*))?$/i.exec(input.text.trim());
   if (!match) return;
+  const store = employee.store;
   check(!input.images?.length && !input.files?.length && !input.taskRefs?.length && input.quoteSeq == null, 400, "请单独发送标签命令");
   const tag = cleanTag(match[1] || "");
   const next = tag.toLowerCase() === "clear" ? "" : tag;
   return store.transaction(async () => {
+    const profile = await employee.profile();
+    const access = botAccess(profile, await getShare(store, profile), viewer);
+    const expected = access.mine ? profile.chatSession : access.member?.session;
+    check(access.writable && expected === session.id && session.employeeId === profile.id &&
+      session.ownerId === profile.ownerId && !session.taskId && !session.groupId, 403, "没有私聊权限");
+    check(!tag || access.mine, 403, "只有 Bot 原主人可以设置或清除标签；发送 /tag 可查看当前标签");
     if (input.clientMessageId) {
-      const previous = await store.clientMessage(session.id, userId, input.clientMessageId);
+      const previous = await store.clientMessage(session.id, viewer.id, input.clientMessageId);
       if (previous) {
         check(previous.notice && previous.tagCommand === tag, 409, "消息 ID 已用于其他内容");
-        return { id: session.id, seq: previous.seq, tag: await currentTag(store, session.id) };
+        return { id: session.id, seq: previous.seq, tag: await currentTag(store, profile), changed: false };
       }
     }
-    if (tag) await store.save("bot-tag", session.id, { tag: next });
-    const value = tag ? next : await currentTag(store, session.id);
+    if (tag) await store.save(BOT_ACTIVE_TAG, botTagKey(profile), { tag: next });
+    const value = tag ? next : await currentTag(store, profile);
     const saved = await store.append(session.id, {
-      role: "assistant", notice: true, actorId: userId, tagCommand: tag, clientMessageId: input.clientMessageId,
+      role: "assistant", notice: true, actorId: viewer.id, tagCommand: tag, clientMessageId: input.clientMessageId,
       ...(input.topicTaskId && { topicTaskId: input.topicTaskId }),
-      text: value ? "新任务标签 · " + value : "新任务不加标签",
+      text: value ? "新任务共享标签 · " + value : "新任务不加标签",
     });
-    return { id: session.id, seq: saved.seq, tag: value };
+    return { id: session.id, seq: saved.seq, tag: value, changed: !!tag };
   });
 }
 
@@ -567,8 +595,26 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
     "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats", "deliveryVersions", "interimDelivery", "stepOutputCount",
     "continuousDelivery", "hasReviewDraft", "reportOmitted", "artifactVersion", "requirement", "requirementAlignment", "creatorId", "creatorName", "tag",
   ];
+  // The caller has already applied requirementView with the BOT's live
+  // alignment setting and the requested detail/summary scope. Share only
+  // the audience-facing fields of those stored versions, not raw chat sources
+  // or internal planner/worker state that might be present on a persisted row.
+  const versionFields = [
+    "goal", "finding", "constraints", "assumptions", "acceptance",
+    "counterexample", "preview", "change", "question",
+  ];
+  const requirementHistory = Array.isArray(task.requirementHistory) ? task.requirementHistory.flatMap(version =>
+    version && Number.isSafeInteger(version.version) && Number.isSafeInteger(version.revision) && Number.isFinite(version.at) ? [{
+      version: version.version, revision: version.revision, at: version.at,
+      ...Object.fromEntries(versionFields.filter(k => typeof version[k] === "string").map(k => [k, version[k]])),
+    }] : []) : [];
   return {
     ...Object.fromEntries(fields.filter(k => k in task).map(k => [k, task[k]])),
+    ...(requirementHistory.length > 0 && {
+      requirementHistory,
+      revision: Number.isSafeInteger(task.revision) ? task.revision : 0,
+      ...(task.supplementPending === true && { supplementPending: true }),
+    }),
     ...(reviewable && { partialReport: {
       kind: draft.kind, unverifiedVersion: draft.unverifiedVersion, text: draft.text,
       summary: draft.summary, caveats: draft.caveats, refs: draft.refs,

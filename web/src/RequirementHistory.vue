@@ -66,7 +66,10 @@ async function edit() {
   editing.value = true;
   feedback.value = "";
   await nextTick();
-  input.value?.focus();
+  // The standalone latest-version editor lives in a v-for; Vue may
+  // expose its template ref as an array rather than as a single element.
+  const target = Array.isArray(input.value) ? input.value.find(el => el?.isConnected) : input.value;
+  target?.focus();
 }
 async function send() {
   if (sending.value || !editable.value || !draft.value.trim()) return;

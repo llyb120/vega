@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Store, TASK_BRIEF_KIND } from "../server/core/store";
 import { Engine } from "../server/core/engine";
+import { AbortableSlotQueue } from "../server/core/slot-queue";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
@@ -41,6 +42,7 @@ async function fixture(activeOwner = true, mainPool: string[] = []) {
   if (activeOwner) await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
   await store.put("config", { model: "p/code", scenes: { lightweight: ["p/light"], coding: ["p/archived"], ...(mainPool.length && {scheduler_main: mainPool}), planner: ["p/light"], verifier: ["p/light"], computer: ["p/vision"] }, provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: Object.fromEntries(["light", "code", "vision", "failed"].map(id => [id, { modalities: { input: id === "vision" ? ["text", "image"] : ["text"] }, limit: { context: 128000, output: 8192 } }])) } } });
   const employee = await engine.employee.for((await engine.employee.create({ name: "Scene employee" }, "owner")).id);
+  await employee.updateProfile(p => { p.deliveryReviewEnabled = true; });
   const add = async (text: string, profile = "lightweight", workKind: "general" | "coding" = profile === "coding" ? "coding" : "general") => {
     const created = await employee.execute("", { action: "add", kind: "todo", text, profile, workKind });
     return employee.task(await employee.state(), created.value.id);
@@ -1378,9 +1380,23 @@ test("recoverPending preserves child phaseSession, evidence, and code restorePoi
   }
 });
 
-test("parallel browser delegates respect the per-task limit of two even with a higher override", async () => {
+test("parallel browser delegates respect the per-task limit of two even with a higher override", async t => {
   const { store, engine, add, segment } = await fixture();
   engine.maxBrowserConcurrentOverride = 3;
+  // This fixture checks the per-task coordinator limit, not profile-wide
+  // resource pressure. Real BrowserCapacity can intentionally allow only one
+  // cloud browser (one CPU, busy host or low memory). Provide *three* available
+  // shared slots so concurrent work is possible but the fixture cannot mask
+  // an erroneous coordinator limit of three. Pressure/abort/idle cleanup are
+  // tested separately with real BrowserCapacity.
+  t.mock.method(Chrome, "configuredMaxHeadlessTabs", () => 3);
+  const availableProfileSlots = new AbortableSlotQueue(3);
+  let admissions = 0;
+  t.mock.method(engine as any, "admitBrowser", async (_session: unknown, _slots: number, _call: unknown, signal: AbortSignal) => {
+    await availableProfileSlots.acquire(signal);
+    admissions++;
+    return () => availableProfileSlots.release();
+  });
   let activeBrowsers = 0, peakBrowsers = 0, completedBrowsers = 0;
   let releaseWave!: () => void;
   const waveReady = new Promise<void>((resolve) => { releaseWave = resolve; });
@@ -1415,16 +1431,30 @@ test("parallel browser delegates respect the per-task limit of two even with a h
       activeBrowsers++;
       peakBrowsers = Math.max(peakBrowsers, activeBrowsers);
       if (peakBrowsers >= 2) releaseWave();
-      await Promise.race([waveReady, new Promise((r) => setTimeout(r, 80))]);
-      await new Promise((r) => setTimeout(r, 25));
-      activeBrowsers--;
-      completedBrowsers++;
-      return { role: "assistant", text: `done #${completedBrowsers}` };
+      // The first expert must actually overlap the second one. A slow
+      // machine may take >80 ms to start the second session; advancing
+      // the first expert on a sleep timeout tests startup speed, not the
+      // concurrency limit. Fail explicitly if overlap never happens.
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([waveReady, new Promise<never>((_, reject) => {
+          deadline = setTimeout(() => reject(new Error("Second browser expert never started concurrently")), 5000);
+        })]);
+        await new Promise((r) => setTimeout(r, 25));
+        completedBrowsers++;
+        return { role: "assistant", text: `done #${completedBrowsers}` };
+      } finally {
+        if (deadline) clearTimeout(deadline);
+        activeBrowsers--;
+      }
     };
 
     const job = await segment(await add("parallel multi-page browser checks"));
     assert.equal(job.status, "waiting", JSON.stringify((await store.messages(job.workSession!)).slice(-3)).slice(-1400));
     assert.equal(completedBrowsers, 5);
+    assert.equal(admissions, 5, "all delegates used the available shared profile");
+    assert.equal(availableProfileSlots.activeCount, 0);
+    assert.equal(availableProfileSlots.queuedCount, 0);
     assert.equal(peakBrowsers, 2, "a task must not exceed two simultaneous browser experts even with a higher override");
     assert.deepEqual(noticesSeen, [true, true, true, true, true]);
   } finally {

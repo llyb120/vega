@@ -49,6 +49,7 @@ for (const mode of ["accept", "final", "unsupported", "legacy", "pinned"] as con
       provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{t:{modalities:{input:["text"]},limit:{context:128000,output:8192}}}}}});
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
     const emp=await engine.employee.for((await engine.employee.create({name:"底稿"}, "owner")).id);
+    await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
     const actor={source:"ui_control" as const,actorId:"owner"};
     await emp.control({action:"settings",useNewScheduler:mode !== "legacy"},undefined,true,undefined,actor);
     const chat=await emp.chat("owner"), taskId=(await emp.execute("",{action:"add",kind:"todo",text:goal})).value.id;

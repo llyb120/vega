@@ -127,6 +127,63 @@ for (const sample of deliveryCases) test(`accepted ${sample.kind} reads naturall
   for (const link of sample.links) assert(exported.includes(link));
 });
 
+const nextActionCase = {
+  text: "核对当前布局，给出改动方向，支付环境缺失请列明。本次只需报告。",
+  documents: "发现两处布局错位，支付环境未核实。可先修布局，或暂不改；本次仅给出建议。",
+  summary: "发现两处布局错位，支付环境未核实。",
+  nextAction: "建议先修复布局；支付验收等环境可用后另行核查。",
+  body: [
+    "## 检查结果",
+    "本次仅检查了合成示例中记录的两处布局错位。第一处和第二处是独立记录，不能从其中一处的现象推导另一处的根因，也没有证据表明其他页面存在问题。本次报告只说明观察结果，不宣称已经定位代码根因、实现修改或完成任何实际产品变更。",
+    "## 验证范围",
+    "现有记录没有支付环境的验证结果，不能把布局核对等同于支付验收。后续若进行修复，应分别核对显示与功能。本文不把未验证的环境说成正常，也不因为缺少支付环境而否定已经观察到的布局问题。",
+    "## 下一步怎么做",
+    "A. 先修布局。\nB. 暂不改动。",
+    "推荐 A，先处理现有记录确认的布局问题，需在有条件时补查支付环境。建议只用于未来工作安排，不代表已经获得任何新的操作授权。本次受托给出改动方向而非直接实施，因此没有执行任何额外动作。完整的业务验收仍以对应环境实测为准，不能根据这一份记录推断所有环境都通过。",
+  ].join("\n\n"),
+  evidence: "原始记录显示两处布局错位，支付环境未核实。",
+  caveats: ["尚未实际验证支付环境。"],
+};
+
+test("actionable next step is in the same accepted summary, not a second model call or an automatic A/B decision", async () => {
+  for (const mode of ["partial", "skipped", "refused"] as const) {
+    const { message, detail, turns, summary, body, conclusion } = await runDelivery(nextActionCase, mode);
+    if (mode === "refused") {
+      assert.notEqual(detail.status, "done");
+      assert(!message.deliveryQuality && !message.text?.includes(nextActionCase.nextAction));
+      assert(!detail.summary);
+      continue;
+    }
+    assert.equal(turns, 2, "one read and one submission, no extra summary turn");
+    assert.equal(detail.status, "done");
+    assert.equal(detail.summary, summary);
+    assert.equal(detail.deliverable, body);
+    assert.equal(detail.deliveryQuality, "partial");
+    const suffix = mode === "skipped" ? "·未复核" : "";
+    assert.equal(message.text, [summary, ...nextActionCase.caveats, "**部分交付" + suffix + "**"].join("\n\n"));
+    assert(message.text!.indexOf(nextActionCase.nextAction) < message.text!.indexOf(nextActionCase.caveats[0]));
+    assert.equal(deliveryView(detail).lead, summary);
+    assert(taskExportMarkdown(detail).includes(body));
+    assert(taskExportMarkdown(detail).includes(summary));
+    assert(conclusion?.startsWith(summary + "\n\n"));
+    assert(!detail.waitingAssist, "a recommended action does not create a blocking choice or permission");
+  }
+  const fullCase = {
+    text: "核对布局，给出后续可选优化。",
+    documents: "布局核对无错位；可选优化为收紧边距。",
+    summary: "布局核对无错位。",
+    nextAction: "如希望更紧凑，可调整卡片边距；本次无需改动。",
+    evidence: "布局核对无错位。",
+  };
+  const full = await runDelivery(fullCase);
+  assert.equal(full.detail.deliveryQuality, "full");
+  assert.equal(full.message.text, full.summary + "\n\n**已交付**");
+  assert.equal(full.turns, 2);
+  const { nextAction, ...noAction } = nextActionCase;
+  const legacy = await runDelivery(noAction, "partial");
+  assert(!legacy.message.text?.includes("下一步") && !legacy.message.text?.includes("A. 先修布局"), "never guess an action from report headings");
+});
+
 test("nonstandard formatting cannot promote a receipt, a table, or a quoted instruction over a short answer", () => {
   const proof = "核对了权限记录。";
   const answer = "无法发布，缺少审批。";
@@ -505,6 +562,69 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
     assert.equal(view.preview, task.preview.url);
     assert.ok(view.caveats.includes(caveat));
     assert.ok(view.first && view.expanded && view.fits, JSON.stringify(view));
+  }
+});
+
+test("real Chrome highlights the accepted next action in narrow and desktop chat without opening the report", {
+  skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 90000,
+}, async t => {
+  const [{ createServer }, { default: vue }] = await Promise.all([import("vite"), import("@vitejs/plugin-vue")]);
+  const dir = await mkdtemp(join(tmpdir(), "vega-next-action-"));
+  const actionDelivery = await runDelivery(nextActionCase, "partial");
+  const html = `<!doctype html><meta charset="utf-8"><style>
+    body{display:block!important;overflow:auto!important}
+  </style><pre id="result"></pre><script type="module">
+    import { createApp, h, nextTick, vaporInteropPlugin } from "vue";
+    import ChatMessage from "/src/ChatMessage.vue";
+    import "/src/style.css";
+    try {
+      const views = [];
+      for (const width of [320, 1024]) {
+        const host = document.createElement("div");
+        host.style.cssText = "width:"+width+"px;flex:none";
+        document.body.append(host);
+        createApp({render:()=>h(ChatMessage,{ message: ${JSON.stringify(actionDelivery.message)}, name:"小周" })})
+          .use(vaporInteropPlugin).mount(host);
+        await nextTick();
+        const bubble = host.querySelector(".chat-bubble");
+        const label = [...bubble.querySelectorAll("strong")].find(node => node.textContent === "下一步");
+        if (!label) throw Error("missing highlighted next action");
+        const paragraphs = [...bubble.querySelectorAll(".markdown p")].map(node => node.textContent);
+        views.push({ text: bubble.innerText, paragraphs, bold: getComputedStyle(label).fontWeight,
+          fits: bubble.scrollWidth <= bubble.clientWidth + 1 && host.scrollWidth <= host.clientWidth + 1,
+          bodyHidden: !host.querySelector(".chat-report-body, .chat-report-toggle") });
+      }
+      document.querySelector("#result").textContent = JSON.stringify({views});
+    } catch(e) {document.querySelector("#result").textContent = JSON.stringify({error:String(e)});}
+  </script>`;
+  const vite = await createServer({
+    root:"web", configFile:false, logLevel:"error", cacheDir:join(dir,"cache"),
+    plugins:[vue(),{name:"next-action-fixture",configureServer(server) {
+      server.middlewares.use(async(req,res,next)=>{
+        if(req.url!=="/next-action-fixture.html")return next();
+        res.setHeader("Content-Type","text/html; charset=utf-8");
+        res.end(await server.transformIndexHtml(req.url,html));
+      });
+    }}], server:{port:0,host:"127.0.0.1"},
+  });
+  t.after(async()=>{await vite.close();await rm(dir,{recursive:true,force:true,maxRetries:5});});
+  await vite.listen();
+  const url = `http://127.0.0.1:${(vite.httpServer!.address() as any).port}/next-action-fixture.html`;
+  const chrome = process.env.VEGA_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
+  const {stdout}=await promisify(execFile)(chrome,["--headless=new","--no-first-run","--disable-gpu","--window-size=1450,1050",
+    "--user-data-dir="+join(dir,"profile"),"--virtual-time-budget=8000","--dump-dom",url],
+    {encoding:"utf8",windowsHide:true,timeout:65000});
+  const encoded=stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1] || "{}";
+  const output=JSON.parse(encoded.replaceAll("&lt;","<").replaceAll("&gt;",">").replaceAll("&amp;","&"));
+  assert.equal(output.error,undefined,output.error);
+  assert.equal(output.views?.length,2,JSON.stringify(output));
+  for(const view of output.views) {
+    assert(view.fits && view.bodyHidden,JSON.stringify(view));
+    assert(view.text.startsWith(nextActionCase.summary),view.text);
+    assert(view.text.includes(nextActionCase.nextAction) && view.text.includes(nextActionCase.caveats[0]));
+    assert(view.paragraphs.some((part:string)=>part.startsWith("下一步") && part.includes(nextActionCase.nextAction)));
+    assert(Number(view.bold)>=600 || view.bold==="bold",view.bold);
+    assert(!view.text.includes("A. 先修布局") && !view.text.includes("B. 暂不改动"));
   }
 });
 

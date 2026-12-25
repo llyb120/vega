@@ -4,7 +4,7 @@ import { Store } from "../server/core/store";
 import { Vault } from "../server/core/vault";
 import { Tools, detectPureLongSleepCommand } from "../server/core/tools";
 import {
-  ArgumentError, BROWSER_TOOLS, CHROME_TOOL_DEFINITIONS, STANDALONE_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type ToolContext,
+  ArgumentError, BROWSER_TOOLS, CHROME_TOOL_DEFINITIONS, STANDALONE_TOOLS, checkArgs, completionInputError, employeeTools, toInternal, vaultTools, type ToolContext,
 } from "../server/core/public-tools";
 import { EMPLOYEE_DECISION_RULES, EMPLOYEE_TASK_RULES } from "../server/core/prompt";
 import { MEMORY_CLAIM_MAX } from "../server/core/memory";
@@ -115,6 +115,53 @@ test("every public tool maps onto the unchanged internal executor arguments", ()
   assert.throws(() => map("task_complete", { summary: "no evidence" }, task), /缺少必填字段 evidence/);
   assert.deepEqual(map("vault_get", { credentialId: "v1", purpose: "login" }, chat), { tool: "employee", args: { action: "vault_get", id: "v1", text: "login" } }, "an employee chat reads its own vault through the employee executor");
   assert.equal(map("employee_task_manage", { taskId: "t1", request: { command: "cancel" } }).target, "task");
+});
+
+test("nextAction is optional, canonical, validated before coding verification, and not available to isolated Nova checks", () => {
+  const summary = "已确认两处日期差异，付款未验证。";
+  const nextAction = "建议财务按结算日复核两笔订单；先核实付款记录。";
+  const expected = summary + "\n\n**下一步**：" + nextAction;
+  const args = { evidence: "原始记录", summary, nextAction, deliverableRefs: [] };
+  assert.deepEqual(map("task_complete", args, task).args,
+    { action: "complete", text: args.evidence, summary: expected, deliverableRef: [] });
+  assert.equal(completionInputError(args), undefined);
+  assert.equal(map("task_complete", { ...args, summary: expected }, task).args.summary, expected);
+  const statusWithIdenticalTail = { ...args, summary: "已完成。\n\n**下一步**：" + nextAction };
+  assert.throws(() => map("task_complete", statusWithIdenticalTail, task), /先直接回答问题/);
+  assert.match(completionInputError(statusWithIdenticalTail) || "", /先直接回答问题/);
+  for (const label of ["**下一步**：", "**下一步：**", "下一步：", "## 下一步\n", "- 下一步：", "**下一步怎么做**："]) {
+    const conflict = { ...args, summary: summary + "\n\n" + label + "先处理页眉。" };
+    assert.throws(() => map("task_complete", conflict, task), /唯一的后续行动/);
+    assert.match(completionInputError(conflict) || "", /唯一的后续行动/);
+  }
+  const plain = "核对下一步计划显示两处错位。";
+  assert.equal(map("task_complete", { ...args, summary: plain }, task).args.summary, plain + "\n\n**下一步**：" + nextAction);
+  for (const omitted of [undefined, null, "", "无", "无需后续。"]) {
+    assert.equal(map("task_complete", { ...args, nextAction: omitted }, task).args.summary, summary);
+  }
+  const maxLead = "结论" + "文".repeat(268);
+  const maxAction = "🌟".repeat(120);
+  const maxArgs = { evidence: "原始记录", summary: maxLead, nextAction: maxAction };
+  assert.equal([...map("task_complete", maxArgs, task).args.summary].length, 400);
+  for (const invalid of [
+    { ...args, summary: undefined },
+    { ...args, summary: "已完成。" },
+    { ...args, summary: "| A | B |\n| --- | --- |" },
+    { ...args, nextAction: " " },
+    { ...args, nextAction: "确认后执行。\n第二行。" },
+    { ...maxArgs, nextAction: maxAction + "!" },
+    { ...maxArgs, summary: maxLead + "字" },
+    { outlineReviewRetry: "r1", outlineReview: [{ changedStep: 1, status: "met", evidence: "ok" }], nextAction },
+  ]) {
+    assert.throws(() => map("task_complete", invalid, task), ArgumentError);
+    assert(completionInputError(invalid), JSON.stringify(invalid));
+  }
+  const nova = { ...task, novaVerification: true };
+  assert.equal(schemaOf("task_complete", nova).properties.nextAction, undefined);
+  assert.throws(() => map("task_complete", args, nova), /不接受字段 nextAction/);
+  assert.equal(map("task_complete", { evidence: "验收回执", summary }, nova).args.summary, summary);
+  assert.match(EMPLOYEE_TASK_RULES, /需要用户决策才能完成本任务的先 task_ask_user/);
+  assert.match(EMPLOYEE_TASK_RULES, /没有后续行动就省略/);
 });
 
 test("memory source is decided by the server and memory_manage requires an explicit command", () => {

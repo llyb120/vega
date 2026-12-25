@@ -10,6 +10,7 @@ import { Engine } from "../server/core/engine";
 import { REVIEW_MEMORY_KIND, Store } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 import { DeliveryReview } from "../server/core/delivery-review";
+import { completionSummary, employeeTools, checkArgs, toInternal } from "../server/core/public-tools";
 import { PARTIAL_OFFER_KIND, UNVERIFIED_DRAFT_KIND, type ReviewedPartial, type UnverifiedDraftOffer } from "../server/core/partial-delivery";
 import { loadRevisionBase,readDeliveryVersion,restoreRevisionMaterial } from "../server/core/delivery-versions";
 import { Redactor } from "../server/core/util";
@@ -30,6 +31,7 @@ async function fixture(partial = true, asyncCoordinator = true) {
   await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
   const employeeId=(await engine.employee.create({name:"审核版"}, "owner")).id;
   const emp=await engine.employee.for(employeeId);
+  await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
   const chat=await emp.chat("owner");
   const id=(await emp.execute("",{action:"add",kind:"todo",text:context})).value.id;
   const session=await store.newSession({taskId:id,employeeId,ownerId:"owner",asyncCoordinator});
@@ -59,7 +61,8 @@ async function fixture(partial = true, asyncCoordinator = true) {
 }
 test("partial confirmation freezes, accepts exactly once, preserves body plus attachment, and never invokes a provider on click", async t=>{
   const f=await fixture(); t.after(f.cleanup);
-  const proposal=await f.submit(f.allow,[{name:"retained.txt",data:Buffer.from(retained)}]);
+  const summary = completionSummary({ summary: retained, nextAction: "第二份样本可用后再补充核查。" })!;
+  const proposal=await f.submit(f.allow,[{name:"retained.txt",data:Buffer.from(retained)}],summary);
   assert.equal(proposal.value.status,"approval");
   assert.equal(f.asks.length,1);
   assert.equal(f.asks[0].prospectivePartial,true);
@@ -69,6 +72,8 @@ test("partial confirmation freezes, accepts exactly once, preserves body plus at
   assert(version);
   const saved=(await f.store.object<ReviewedPartial>(PARTIAL_OFFER_KIND,pending.id))!;
   assert.equal(saved.version,version);
+  assert.equal(saved.summary, summary);
+  assert.equal(f.asks[0].proposal.summary, summary);
   const details=await f.emp.taskDetail(f.id);
   assert.equal(details?.partialReport.version,version);
   assert.deepEqual(details?.partialReport.caveats,[caveat,"未完成："+omit]);
@@ -83,7 +88,7 @@ test("partial confirmation freezes, accepts exactly once, preserves body plus at
   assert.equal((await f.control({action:"accept_partial",text:version})).duplicate,true);
   const done=await f.task();
   assert.equal(f.asks.length,1); assert.equal(done.status,"done");
-  assert.equal(done.deliveryQuality,"partial");assert.equal(done.summary,retained);
+  assert.equal(done.deliveryQuality,"partial");assert.equal(done.summary,summary);
   assert.match(done.deliverable,/7 个/);assert.deepEqual(done.caveats,[caveat,"未完成："+omit]);
   assert.equal(done.deliverableFiles[0].name,"retained.txt");
   const final=(await f.store.messages(f.chat.id)).filter(m=>m.deliveryQuality==="partial");
@@ -92,6 +97,7 @@ test("partial confirmation freezes, accepts exactly once, preserves body plus at
   assert.equal(final[0].deliveryVersion?.id, pending.deliveryVersions?.[0].id);
   assert.notEqual(final[0].deliveryVersion?.id, version);
   assert.equal(final.length,1);assert.equal(final[0].files?.[0].name,"retained.txt");
+  assert(final[0].text?.includes(summary));
   assert.equal(await f.store.object(PARTIAL_OFFER_KIND,f.id),undefined);
 });
 for (const change of ["proof","execution","body","group-route"] as const) test("reject a stale or misrouted partial version: "+change,async t=>{
@@ -171,7 +177,8 @@ test("review pause stages a fenced unverified draft that an authorized UI user c
   await f.emp.execute(f.id, { action: "memory_propose", claim: "未复核草稿不得自动沉淀记忆", memoryKind: "environment", evidence: retained },
     undefined, undefined, [], undefined, { deliveryReview: bad });
   assert.ok(await f.store.object(REVIEW_MEMORY_KIND, f.session.id));
-  const paused = await f.submit(bad, [{ name: "draft.txt", data: Buffer.from(retained) }]);
+  const summary = completionSummary({ summary: retained, nextAction: "第二份样本可用后再补充核查。" })!;
+  const paused = await f.submit(bad, [{ name: "draft.txt", data: Buffer.from(retained) }], summary);
   assert.equal(paused.value.code, "delivery_review_unavailable");
   const held = await f.task();
   const version = held.unverifiedDraftVersion;
@@ -179,6 +186,7 @@ test("review pause stages a fenced unverified draft that an authorized UI user c
   assert(version && version.startsWith("draft-"));
   const saved = (await f.store.object<UnverifiedDraftOffer>(UNVERIFIED_DRAFT_KIND, f.id))!;
   assert.equal(saved.version, version);
+  assert.equal(saved.summary, summary);
   const detail = await f.emp.taskDetail(f.id);
   assert.equal(detail?.partialReport.kind, "draft");
   assert.equal(detail?.partialReport.unverifiedVersion, version);
@@ -203,6 +211,7 @@ test("review pause stages a fenced unverified draft that an authorized UI user c
   assert.equal(done.deliveryQuality, "partial");
   assert.equal(done.unverifiedDraftVersion, undefined);
   assert.equal(done.acceptedUnverifiedDraft, version);
+  assert.equal(done.summary, summary);
   assert.match(done.deliverable, /7 个/);
   assert.equal(done.deliverableFiles?.[0]?.name, "draft.txt");
   assert(done.caveats?.some((c: string) => /未经独立复核/.test(c)));
@@ -215,6 +224,7 @@ test("review pause stages a fenced unverified draft that an authorized UI user c
   assert.equal(chatDeliveries[0].deliveryVersion?.id, held.deliveryVersions?.[0].id);
   assert.notEqual(chatDeliveries[0].deliveryVersion?.id, version);
   assert.equal(chatDeliveries.length, 1);
+  assert(chatDeliveries[0].text?.includes(summary));
   assert.equal(chatDeliveries[0].files?.[0]?.name, "draft.txt");
 });
 
@@ -660,18 +670,23 @@ test("the coding verifier and delivery judge share one report without an extra p
     const f = await fixture(false);
     t.after(f.cleanup);
     const task = await f.task();
-    const finish = await f.emp.beginCodingReport(task,{summary:retained, evidence:"main#1", deliverableRefs:[f.ref], caveats:[caveat]},f.allow);
+    const args = { summary: retained, nextAction: "建议在第二份样本可用后补充核查。", evidence: "main#1", deliverableRefs: [f.ref], caveats: [caveat] };
+    const summary = completionSummary(args)!;
+    const finish = await f.emp.beginCodingReport(task,args,f.allow);
     assert(finish);
     const live = (await f.task()).deliveryVersions![0];
     assert.equal(live.status,"reviewing");
     assert.equal(f.asks.length,0);
     await finish({value:{code:ready ? "coding_review_ready" : "coding_verifier_gaps"}});
     if (ready) {
-      await f.submit(f.allow);
+      await f.submit(f.allow, [], summary);
       assert.equal(f.asks.length,1);
+      assert.equal(f.asks[0].proposal.summary, summary);
     }
     const versions = (await f.task()).deliveryVersions!;
     assert.deepEqual(versions.map(v=>v.id),[live.id]);
+    const saved = await f.emp.deliveryVersion(f.id, live.id);
+    assert(saved && "text" in saved && saved.text?.includes(summary));
     assert.equal(versions[0].status,ready ? "draft" : "gaps");
     assert.equal((await f.store.messages(f.chat.id)).filter(m=>m.deliveryVersion).length,ready ? 0 : 1);
   }
@@ -852,4 +867,45 @@ test("an older in-flight review cannot commit a superseded report or failure aft
   await assert.rejects(first,/Task is no longer running|修订基线|已变化|latest task/);
   const task=await f.task();assert.match(task.deliverable,/9 个/);
   const head=await loadRevisionBase(f.store,f.employeeId,task);assert.match(head!.body,/9 个/);
+});
+
+// Integration regression for the three independently approved changes.  A new
+// review-off Bot must still preserve an exact revised report, archived image and
+// binary attachment.  Its user-facing next action must match the actual new
+// revision and bypass neither the host checks nor the revision guard.
+test("review-off revision preserves assets with an answer-first next action", async t => {
+  const f = await fixture(false); t.after(f.cleanup);
+  await setDeliveryReview(f, false);
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlKc9sAAAAASUVORK5CYII=", "base64");
+  const image = f.store.files.url(await f.store.files.write(f.session, "revision.png", png));
+  const original = retained + "\n\n## 保留章节\n原始记录已经核对，可按附件和现场截图复查。\n\n![](" + image + ")";
+  const originalRef = (await f.store.append(f.session.id,{role:"assistant",model:"p/t",text:original})).seq!;
+  const bytes = Buffer.from([0,1,2,255]);
+  const initial = await f.submit(f.allow, [{name:"record.bin",data:bytes}], retained, {deliverableRef:[originalRef],caveats:undefined});
+  assert.equal(initial.value.ok, true, JSON.stringify(initial.value));
+  assert.equal(initial.value.review.status, "skipped_by_setting");
+  await f.emp.update(s => { const task=f.emp.task(s,f.id); task.status="running"; task.revision=(task.revision||0)+1; task.plan=[{content:"验证修订",status:"completed"}]; task.planRevision=task.revision; });
+  const base = await loadRevisionBase(f.store, f.employeeId, await f.task()); assert(base);
+  const read = await f.store.append(f.session.id,{role:"tool",name:"read",text:"再次核对确认8个项目。"});
+  const ctx = {kind:"task" as const};
+  const schema = employeeTools(ctx).find(x => x.name === "task_complete")!.parameters;
+  const invalid = (await f.store.append(f.session.id,{role:"assistant",model:"p/t",text:"项目8个"})).seq!;
+  await assert.rejects(f.submit(f.allow,[],"第一份样本已确认8个项目。",{deliverableRef:[invalid],caveats:undefined}), /少了 1 处图片引用/);
+  const args = {evidence:"本轮记录 main#"+read.seq,summary:"复核原始记录后确认8个项目。",nextAction:"建议用保留附件核对项目明细。",revision:{base:base.id,edits:[{old:"7 个",new:"8 个"}]}};
+  const mapped = toInternal("task_complete", checkArgs(schema,args), ctx).args;
+  assert.deepEqual(mapped.revision,args.revision);
+  const completed = await f.emp.execute(f.id,mapped,undefined,undefined,[],undefined,{deliveryReview:f.allow});
+  assert.equal(completed.value.ok,true,JSON.stringify(completed.value));
+  assert.equal(completed.value.review.status,"skipped_by_setting");
+  assert.equal(f.asks.length,0);
+  const done = await f.task();
+  assert.equal(done.summary,completionSummary(args));
+  assert.equal(done.deliveryReviewStatus,"skipped_by_setting");
+  const current = await loadRevisionBase(f.store,f.employeeId,done);assert(current);
+  assert.match(current.body,/8 个/);
+  assert.match(current.body,/保留章节/);
+  assert(current.body.includes(image));
+  assert.deepEqual((await restoreRevisionMaterial(f.store,current,["record.bin"],false)).files[0].data,bytes);
+  const archived=await readDeliveryVersion(f.store,f.employeeId,done,base.id);
+  assert(archived&&"text" in archived&&archived.text?.includes(retained));
 });

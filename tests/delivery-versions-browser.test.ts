@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
 import vue from "@vitejs/plugin-vue";
 import { build } from "vite";
+import { browserFixtureResult } from "./browser-fixture-result";
 
 const fixture = String.raw`
   import { createApp, h, nextTick, ref, vaporInteropPlugin } from "vue";
@@ -343,13 +342,10 @@ test("mobile task artifacts locate linked revisions, compare Chinese edits and r
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     const address = server.address();
     assert(address && typeof address !== "string");
-    const { stdout } = await promisify(execFile)(process.env.VEGA_CHROME_PATH || "chromium", [
-      "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking",
-      "--window-size=1024,960", "--virtual-time-budget=5000", "--user-data-dir=" + join(dir, "profile"),
-      "--dump-dom", `http://127.0.0.1:${address.port}/`,
-    ], { maxBuffer: 4 * 1024 * 1024, timeout: 45_000 });
+    const report = await browserFixtureResult(process.env.VEGA_CHROME_PATH || "chromium",
+      `http://127.0.0.1:${address.port}/`, join(dir, "profile"));
     assert.deepEqual(downloads, [], "Rendering drafts or diffs should not fetch any file bytes");
-    assert.equal(stdout.match(/<output id="result">([^<]*)<\/output>/)?.[1], "PASS");
+    assert.equal(report, "PASS");
   } finally {
     if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
     await rm(dir, { recursive: true, force: true, maxRetries: 3 });

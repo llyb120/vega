@@ -300,7 +300,7 @@ async function listOwnedEmployees(
         const share = shares.get(s.id);
         const access = botAccess(s, share, user);
         if (!access.visible) return undefined;
-        return { employee, access, share, s: { ...s, chatSession: access.mine ? s.chatSession : access.writable ? access.member?.session : undefined } };
+        return { employee, access, share, base: s, s: { ...s, chatSession: access.mine ? s.chatSession : access.writable ? access.member?.session : undefined } };
       } catch {
         return undefined;
       }
@@ -320,7 +320,7 @@ async function listOwnedEmployees(
     store.employeeTaskCountsByEmployees(employeeIds),
   ]);
   const canManage = user.role !== "viewer";
-  return await Promise.all(profiles.map(async ({ employee, s, access, share }) => {
+  return await Promise.all(profiles.map(async ({ employee, base, s, access, share }) => {
     const readSeq = s.chatSession ? (readMarkers.get(user.id + "/" + s.chatSession)?.seq || 0) : 0;
     const lastSeq = s.chatSession ? (lastSeqs.get(s.chatSession) || 0) : 0;
     const unread = access.readOnly ? (await botAlerts(store, s.id, user.id)).filter(a => !a.read).length
@@ -342,7 +342,7 @@ async function listOwnedEmployees(
       canEditMcp: access.mcp,
       canAccessBrowser: access.browser,
       hasHistory: !!share?.sources.length && !access.readOnly,
-      taskTag: s.chatSession ? await currentTag(store, s.chatSession) : "",
+      taskTag: await currentTag(store, base),
       sleeping: Boolean(s.sleeping),
       ...(s.sleepSchedule ? { sleepSchedule: s.sleepSchedule } : {}),
       ...(s.sleepSource ? { sleepSource: s.sleepSource } : {}),
@@ -1141,7 +1141,7 @@ export default defineEventHandler(async (event) => {
         const taskRead = method === "GET" && (path.length === 2 ||
           (path[2] === "tasks" && (path.length === 4 || ["delivery-versions", "artifacts"].includes(path[4]))));
         const chat = (method === "GET" && path[2] === "chat" && path.length === 3) ||
-          (method === "POST" && ((path.length === 3 && ["messages", "cancel", "tags"].includes(path[2])) || (path[2] === "chat" && path[3] === "read")));
+          (method === "POST" && ((path.length === 3 && ["messages", "cancel"].includes(path[2])) || (path[2] === "chat" && path[3] === "read")));
         const operations = ["answer", "approve", "stop", "resume", "annotate", "redispatch", "rename_chain", "seal", "remove",
           "accept_interim", "accept_partial", "accept_unverified_draft"];
         const settingKeys = Object.keys(a).filter(k => k !== "action");
@@ -1157,11 +1157,15 @@ export default defineEventHandler(async (event) => {
           (access.writable && (chat || control || addTodo || capabilities || browser)), 403, "没有此共享权限");
       }
       if (path[2] === "tags" && path.length === 3 && method === "POST") {
-        check(access.writable && Array.isArray(a.ids) && a.ids.length > 0 && a.ids.length <= 500 &&
+        check(access.mine && access.writable, 403, "只有 Bot 原主人可以修改任务标签");
+        check(Array.isArray(a.ids) && a.ids.length > 0 && a.ids.length <= 500 &&
           a.ids.every((id: unknown) => typeof id === "string" && id), 400, "请选择 1 至 500 个任务");
         const tag = cleanTag(a.tag);
         await store.transaction(async () => {
-          for (const id of new Set<string>(a.ids)) await employee.updateTask(id, t => { t.tag = tag; }, { schedule: false, notify: false });
+          // A foreign/deleted ID must not partially apply.
+          const ids = new Set<string>(a.ids);
+          for (const id of ids) check(await employee.findTask(id), 404, "任务不存在或不属于此 Bot");
+          for (const id of ids) await employee.updateTask(id, t => { t.tag = tag; }, { schedule: false, notify: false });
         });
         engine.emit({ type: "employee_changed", data: { employeeId: base.id } });
         return { ok: true, tag };
@@ -1422,7 +1426,7 @@ export default defineEventHandler(async (event) => {
           : rawMessages.map((m) => redactMessageForViewer(m, false, { ownerId: profile.ownerId, viewerId: user.id }));
         const outSession = fullExport ? session : slimSession(session);
         return {
-          taskTag: await currentTag(store, session.id),
+          taskTag: await currentTag(store, base),
           session: !access.mine ? { id: session.id, title: session.title, employeeId: base.id } : isAdmin ? outSession : redactSessionForViewer(outSession, false, user.id),
           ...history,
           messages,
@@ -1444,9 +1448,11 @@ export default defineEventHandler(async (event) => {
           topicTaskId = topicTask?.id;
         }
         const session = await botDialog(employee, user);
-        const tag = await tagCommand(store, session, user.id, a);
+        const tag = await tagCommand(employee, session, user, { ...a, topicTaskId });
         if (tag) {
           engine.emit({ type: "message_end", session: session.id, data: await store.message(session.id, tag.seq!) });
+          // Invalidate current BOT viewers without exposing the owner DM.
+          if (tag.changed) engine.emit({ type: "employee_changed", data: { employeeId: base.id } });
           return tag;
         }
         // /new [text]: run as a new independent task while keeping the conversation context.
@@ -1510,7 +1516,7 @@ export default defineEventHandler(async (event) => {
         const sleeping = Boolean((await employee.profile()).sleeping);
         if (!sleeping) await engine.tokenBudget.assertCanInvoke();
         const message = {
-          ...await inputMessage(a, store, session.id, user.id), actorId: user.id, taskTag: await currentTag(store, session.id),
+          ...await inputMessage(a, store, session.id, user.id), actorId: user.id, taskTag: await currentTag(store, base),
           ...(newTask ? { newTask: true } : {}),
           ...(topicTaskId ? { topicTaskId } : {}),
           ...(taskRefs ? { taskRefs } : {}),
@@ -1619,11 +1625,11 @@ export default defineEventHandler(async (event) => {
           canEditMcp: access.mcp,
           canAccessBrowser: access.browser,
           hasHistory: !!share?.sources.length && !access.readOnly,
-          taskTag: profile.chatSession ? await currentTag(store, profile.chatSession) : "",
+          taskTag: await currentTag(store, base),
           ...(access.readOnly && { alerts: await botAlerts(store, base.id, user.id) }),
           // Read-only capability for older clients that still gate continuous chat on this field.
           ...(access.writable && { useNewScheduler: true }),
-          ...(canManage && { experimentalAlignment: experimentalAlignment === true, deliveryReviewEnabled: deliveryReviewEnabled !== false }),
+          ...(canManage && { experimentalAlignment: experimentalAlignment === true, deliveryReviewEnabled: deliveryReviewEnabled === true }),
           sleeping: Boolean(state.sleeping),
           ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
           ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),
@@ -1643,7 +1649,7 @@ export default defineEventHandler(async (event) => {
         // Same owner-only rule as the vault page: managing an employee does not open its vault.
         if (typeof a.action === "string" && a.action.startsWith("vault_")) check(await canConfigureEmployee(employee, user), 403, "只有创建者可以使用适用于这位热心市民的密码本条目");
         if (a.action === "memory_audit") check(await canConfigureEmployee(employee, user), 403, "只有创建者可以触发记忆审计");
-        const result = await employee.execute("", a, undefined, undefined, [], undefined, { origin: "ui", actorId: user.id, actorName: user.username, auditSource: "ui_control", taskTag: profile.chatSession ? await currentTag(store, profile.chatSession) : undefined });
+        const result = await employee.execute("", a, undefined, undefined, [], undefined, { origin: "ui", actorId: user.id, actorName: user.username, auditSource: "ui_control", taskTag: await currentTag(store, base) });
         return result.secret ? JSON.parse(result.secret) : result.value;
       }
       check(false, 404, "Employee route not found");
@@ -2508,7 +2514,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
       try {
         const s = await employee.profile();
         const access = botAccess(s, await getShare(store, s), user);
-        return access.mine || access.writable ? { employee, s: { ...s, chatSession: access.mine ? s.chatSession : access.member?.session } } : undefined;
+        return access.mine || access.writable ? { employee, base: s, s: { ...s, chatSession: access.mine ? s.chatSession : access.member?.session } } : undefined;
       } catch {
         return undefined;
       }
@@ -2522,7 +2528,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
       store.employeeTaskCountsByEmployees(mine.map(({ employee }) => employee.employeeId)),
       store.lastMessages(chatSessions),
     ]);
-    const employees = await Promise.all(mine.map(async ({ employee, s }) => {
+    const employees = await Promise.all(mine.map(async ({ employee, base, s }) => {
       const readSeq = s.chatSession ? (readMarkers.get(user.id + "/" + s.chatSession)?.seq || 0) : 0;
       const counts = countsByEmployee.get(employee.employeeId) || { activeTasks: 0, runningTasks: 0, inProgressTasks: 0, attentionTasks: 0, waitingTasks: 0 };
       const last = s.chatSession ? lastBySession.get(s.chatSession) : undefined;
@@ -2532,7 +2538,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
         ? await store.unread(user.id, s.chatSession, { lastSeq, readSeq })
         : 0;
       return {
-        thread: "employee:" + s.id, kind: "employee", id: s.id, name: s.name, avatar: s.avatar || "", mine: s.ownerId === user.id, sleeping: Boolean(s.sleeping),
+        thread: "employee:" + s.id, kind: "employee", id: s.id, name: s.name, avatar: s.avatar || "", mine: s.ownerId === user.id, taskTag: await currentTag(store, base), sleeping: Boolean(s.sleeping),
         ...(s.sleepSchedule ? { sleepSchedule: s.sleepSchedule } : {}),
         ...(s.sleepSource ? { sleepSource: s.sleepSource } : {}),
         ...(s.sleepWakeUntil ? { sleepWakeUntil: s.sleepWakeUntil } : {}),
@@ -2588,7 +2594,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
       const messages = isAdmin
         ? rawMessages
         : rawMessages.map((m) => redactMessageForViewer(m, false, { ownerId: profile.ownerId, viewerId: user.id }));
-      return { thread, title: profile.name, avatar: profile.avatar || "", running: engine.active.has(session.id), readSeq, ...page, messages };
+      return { thread, title: profile.name, avatar: profile.avatar || "", taskTag: await currentTag(store, profile), running: engine.active.has(session.id), readSeq, ...page, messages };
     }
     const group = await engine.groups.mine(user, id);
     if (receiptFor !== undefined) return receipt(group.session, receiptFor);
@@ -2649,14 +2655,15 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
       assert(employee, "Employee not found");
       const session = await botDialog(employee, user);
       check(!employee.deleting && !employee.resetting, 409, "正在删除或重置这位热心市民，请稍候");
-      const tag = await tagCommand(store, session, user.id, { text, clientMessageId });
+      const tag = await tagCommand(employee, session, user, { text, clientMessageId });
       if (tag) {
         engine.emit({ type: "message_end", session: session.id, data: await store.message(session.id, tag.seq!) });
+        if (tag.changed) engine.emit({ type: "employee_changed", data: { employeeId: employee.employeeId } });
         return { ok: true, tag: tag.tag };
       }
       const sleeping = Boolean((await employee.profile()).sleeping);
       await engine.submitChat(session.id, {
-        role: "user", text, actorId: user.id, clientMessageId, taskTag: await currentTag(store, session.id),
+        role: "user", text, actorId: user.id, clientMessageId, taskTag: await currentTag(store, await employee.profile()),
         clientMessageHash: clientMessageId ? createHash("sha256").update(JSON.stringify([text, [], [], null])).digest("hex") : undefined,
       }, clientId);
       return { ok: true, ...(sleeping ? { sleeping: true } : {}) };

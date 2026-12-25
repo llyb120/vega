@@ -20,6 +20,7 @@ import { CLAIM_TEXT_GUIDE, REVIEW_TEXT_FORMAT, PREVIEW_TEXT_FORMAT, parseReviewT
 import { CLAIM_GUIDE, claimLines, reviewedClaims, type ReviewedClaim } from "./review-claims";
 import { browserIndex } from "./review-browser-index";
 import { browserCitations } from "./review-browser-citations";
+import { phaseReceiptAliases, requestedMainRefs, type PhaseReceiptAlias } from "./phase-receipt-aliases";
 import { isPinnedGitAttempt } from "./coding-receipt-scope";
 import { currentFrameNotes, framePinnedCommits, scopedFramePhase } from "./frame-evidence";
 import { alignmentContext } from "./requirement-alignment";
@@ -180,10 +181,10 @@ function pageObservation(p: Proof, raw: Map<Proof, string>, excludedRefs?: Reado
   } catch { /* Some browser tools return a plain text snapshot. */ }
   return p.tool === "browser_eval" || p.tool === "browser_view" ? !!text.trim() : false;
 }
-type Verdict = (Decision & { replyLength?: { count: number; limit: number }; repeatScope?: string; receiptScopeCurrent?: () => Promise<boolean> }) |
-  { passed: false; unavailable: true; missing: string[]; receiptScopeCurrent?: () => Promise<boolean> };
+type Verdict = (Decision & { phaseReceiptAliases?: PhaseReceiptAlias[]; replyLength?: { count: number; limit: number }; repeatScope?: string; receiptScopeCurrent?: () => Promise<boolean> }) |
+  { passed: false; unavailable: true; missing: string[]; phaseReceiptAliases?: PhaseReceiptAlias[]; receiptScopeCurrent?: () => Promise<boolean> };
 
-type LocalPreflight = { skippedBySetting: true; receiptScopeCurrent: () => Promise<boolean> };
+type LocalPreflight = { skippedBySetting: true; phaseReceiptAliases?: PhaseReceiptAlias[]; receiptScopeCurrent: () => Promise<boolean> };
 
 function cachedRefusal({ repairs, ...decision }: Decision) { return { ...decision, cached: true }; }
 const uncertainClaim = /未(?:核实|验证|确认|能证实|知)|无法(?:核实|验证|确认)|不能(?:确认|证实)|未经(?:验证|核实)|not (?:verified|confirmed)|unverified|unconfirmed|could not confirm/i;
@@ -1158,8 +1159,17 @@ export class DeliveryReview {
     // local fence and the durable task fence are distinct snapshots; neither
     // may change while the review is in flight.
     const expectedPersisted = persistedTask && taskFence(persistedTask.task);
+    const authoredMainRefs = requestedMainRefs([delivery.evidence, delivery.body, delivery.summary,
+      ...delivery.files.flatMap(f => f.report || f.text ? [f.report || f.text!] : []), ...(delivery.caveats || [])]);
+    const phaseRefs = await phaseReceiptAliases(this.store,this.session,boundary,recent,entries,
+      proofs.filter(p=>!scopedSources.has(p.ref.split("#")[0])),raw,authoredMainRefs,delivery.waivedStages);
+    const aliasMetadata = phaseRefs.mappings.length ? {phaseReceiptAliases:phaseRefs.mappings} : {};
+    // Ordinary successful main receipts and completed job links keep their
+    // original strict meaning. A phase projection never becomes a receipt.
+    const mainSources = new Set(proofs.filter(isSource).flatMap(p=>[p.ref,...(p.completedFor||[])]));
+    const invalidMain = [...authoredMainRefs].filter(n=>!mainSources.has("main#"+n)&&!phaseRefs.aliases.has("main#"+n));
     const currentSources = async () => {
-      if (taskFence(task) !== expectedTask) return false;
+      if (taskFence(task) !== expectedTask || !await phaseRefs.current()) return false;
       const record = await this.store.employeeTask(task.id);
       if (record?.employee !== persistedTask?.employee ||
           (record && taskFence(record.task)) !== expectedPersisted) return false;
@@ -1177,16 +1187,26 @@ export class DeliveryReview {
     const changedContext = () => ({ passed: false, basis: "receipts" as const, refs: [], receiptScopeCurrent: currentSources,
       missing: ["当前任务上下文已变化，请从本帧重新验收。"] });
     if (!(await currentSources())) return changedContext();
+    if (invalidMain.length) {
+      // Host-detected explicit current-main/projection mistakes are not matters
+      // of model judgment. Report precise identifiers before any reviewer I/O.
+      const candidates=proofs.filter(p=>isSource(p)&&!p.navigationError&&!p.temporaryStylePatch&&!p.offlineSandbox&&
+        !scopedSources.has(p.ref.split("#")[0])).slice(-8).map(p=>p.ref);
+      const missing=invalidMain.slice(0,12).map(n=>"无效或不属于本帧原始证据的回执：main#"+n+"（m"+String(n).padStart(5,"0")+"）");
+      if(invalidMain.length>12)missing.push("另有 "+(invalidMain.length-12)+" 个无效主会话引用。");
+      if(candidates.length)missing.push("可查核原始回执候选："+candidates.join("、")+"。请先核对内容，不能直接当作替代证据；勿重跑已有操作。");
+      return {passed:false,basis:"receipts",refs:[],missing,receiptScopeCurrent:currentSources,...aliasMetadata};
+    }
     if (localOnly) {
       // These changes of scope need actual adjudication. No reviewer means no waiver.
       const missing = [...scope.map(g => g.reason), ...unresolved.map(u => u.id + "：" + u.reason)];
       if (needsProof && !proofs.some(p => p.ok) && !delivery.prospectivePartial && !delivery.waived.length)
         missing.push("当前任务帧没有成功执行的回执。");
       const invalid = new Set<string>();
-      citedSources(proofs, delivery.evidence, delivery.body, { summary: delivery.summary, invalid });
+      citedSources(proofs, delivery.evidence, delivery.body, { summary: delivery.summary, invalid },phaseRefs.aliases);
       for (const ref of invalid) missing.push("无效或不属于本帧的回执：" + ref);
-      if (missing.length) return { passed: false, basis: "receipts", refs: [], missing, receiptScopeCurrent: currentSources };
-      return { skippedBySetting: true, receiptScopeCurrent: currentSources };
+      if (missing.length) return { passed: false, basis: "receipts", refs: [], missing, receiptScopeCurrent: currentSources,...aliasMetadata };
+      return { skippedBySetting: true, receiptScopeCurrent: currentSources,...aliasMetadata };
     }
     // Hash potentially large raw results once. The observation is stable
     // across identical reruns, the exact key also binds the row and job.
@@ -1200,12 +1220,12 @@ export class DeliveryReview {
     const sourceCuts = entries.map(entry => entry && [entry.stage.id, entry.sourceCut]);
     const context = digest([phases, frameNotes, mainInventory, ledger, scope, prior.seq, sourceCuts, helpers.map(f => [f.seq, f.use?.ref])]);
     const key = digest([context, [...fingerprints.values()]]);
-    const proposal = digest(delivery);
+    const proposal = phaseRefs.mappings.length ? digest([delivery,phaseRefs.mappings]) : digest(delivery);
 
     const seen = new Map(proofs.map(p => [p.ref, fingerprints.get(p)!]));
     const known = new Set(observationKeys.values());
     const repeatScope = digest([goalKey, context, [...known].sort()]);
-    const withReceiptScope = (decision: Decision) => ({ ...decision, repeatScope, receiptScopeCurrent: currentSources });
+    const withReceiptScope = (decision: Decision) => ({ ...decision, repeatScope, receiptScopeCurrent: currentSources,...aliasMetadata });
     const identical = previous?.evidence === key && previous.proposal === proposal;
     if (identical && previous.decision.passed) return withReceiptScope(previous.decision);
     const body = bodyClaims(delivery);
@@ -1229,7 +1249,10 @@ export class DeliveryReview {
     // Keep the global view for rechecks, scope changes and special approvals.
     const localCitations = parts.length > 1 && !scope.length && !unresolved.length && !delivery.waived.length &&
       !delivery.waivedStages?.length && !delivery.prospectivePartial && !delivery.memoryCandidates?.length && (!failed || failed.grouped);
-    const explicit = citedSources(proofs, evidence, reportText);
+    const explicit = citedSources(proofs, evidence, reportText,undefined,phaseRefs.aliases);
+    const aliasTargets=new Set(phaseRefs.mappings.map(a=>a.ref));
+    const aliasedSources=proofs.filter(p=>aliasTargets.has(p.ref)&&isSource(p));
+    for(const p of aliasedSources)if(explicit.size<32)explicit.add(p);
     for (const p of proofs) if ((imported.has(p.ref) || limitRefs.has(p.ref)) && isSource(p)) explicit.add(p);
     const pageCandidates = browserChecks.length ? proofs.filter(p=>pageRefs.has(p.ref)) : [];
     const pageSamples = browserChecks.length ? [...new Set([
@@ -1251,8 +1274,8 @@ export class DeliveryReview {
     }
     // A section without inline references may rely on a bibliography in
     // another section or attachment. Keep its global sources in full.
-    const sectionCites = localCitations ? parts.map(p => citedSources(proofs, "", p.body).size
-      ? citedSources(proofs, evidence, p.body) : explicit) : undefined;
+    const sectionCites = localCitations ? parts.map(p => citedSources(proofs, "", p.body,undefined,phaseRefs.aliases).size
+      ? citedSources(proofs, evidence, p.body,undefined,phaseRefs.aliases) : explicit) : undefined;
     const anchors = browserCitations(reportText + "\n" + evidence, proofs, raw);
     const cited = new Set([...explicit, ...anchors.keys()]);
     const additionsOnly = failed ? proofs.filter(p => p.ok &&
@@ -1291,7 +1314,7 @@ export class DeliveryReview {
     // Keep explicitly cited context alongside the delta, but require the
     // verdict to use at least one newly available observation.
     const additions = delta ? new Set(recovered && identical ? selected.filter(p => recovered.hits.has(p.ref)) : selected) : undefined;
-    if (additions) for (const p of new Set([...cited, ...pageSamples, ...retainedSources])) if (!selected.includes(p)) selected.push(p);
+    if (additions) for (const p of new Set([...cited, ...pageSamples, ...retainedSources, ...aliasedSources])) if (!selected.includes(p)) selected.push(p);
     const shown = new Set(delta ? failed!.shown : []);
     // A parallel tool turn may fetch a table and its header separately. Keep
     // siblings under their actual refs, never reinterpret a mistyped citation.
@@ -1566,7 +1589,7 @@ export class DeliveryReview {
       const unchanged = allNewShown ? reviewedClaims(previousClaims, currentText, allowed) : [];
       const oldLines = new Set(unchanged.map(c => c.text));
       const changed = unchanged.length ? claimLines(currentText).filter(s => !oldLines.has(s)) : [];
-      const changedSources = unchanged.length ? citedSources(samples, "", changed.join("\n")) : new Set<Proof>();
+      const changedSources = unchanged.length ? citedSources(samples, "", changed.join("\n"),undefined,phaseRefs.aliases) : new Set<Proof>();
       const excerpts = new Map<Proof, string>();
       for (const claim of unchanged) {
         for (const ref of claim.refs) {
@@ -1673,8 +1696,10 @@ export class DeliveryReview {
       const slots = resume?.slots.slice() ?? [];
       const issued = new Set(slots.map(row => row.ref));
       for (const p of samples) if (!issued.has(p.ref)) slots.push({ ref: p.ref, ok: p.ok });
-      const citations = new ReviewReferences(slots, sources);
+      const citations = new ReviewReferences(slots, sources,phaseRefs.aliases);
       const input = this.redact.value({
+        ...(phaseRefs.mappings.length && {receiptAliases:phaseRefs.mappings,
+          receiptAliasGuide:"仅这些宿主精确映射可用。projection 为主会话旧引用（m00042 同 main#42）；ref 为真实原始专家工具回执。READ 直接使用 ref，判定引用该回执发放的 cite；不能把专家投影摘要当作证明。"}),
         ...goal,
         ...(firstPacket && { evidenceIndex:firstPacket.links, evidenceIndexGuide:FIRST_PACKET_GUIDE }),
         ...(reopened && {reopened:{refs:reopened,instruction:"上一轮不能排除跨段影响。请用以下新增原文和本段依据重新核对；缺引用不代表无关，矛盾、状态和口径未解决不得通过。"}}),
@@ -1747,7 +1772,7 @@ export class DeliveryReview {
         ...(covered.length && { coverageRule: "核对 covers 中每条 quote 是否支持对应的 id，特别是对象和范围。readBackOf 标记本轮写出文件的回读，可证明文件内容，不能单独证明外部事实。引用错配时请指出具体项。" }),
         repeatRule: sharedResults ? "sameResultAs 指向本批内容完全相同的回执。仅复用其结果原文，各次执行保留自己的 ref。" : undefined,
         ...(linked.size || failures.length || samples.some(p => p.completedFor || p.requestedUrls?.length) ? {
-          receiptGuide: "m00042 对应 main#42，非相邻消息。completedFor 是已完成命令的启动或等待编号，只引用实际结果的 cite。target/requestedUrls 为请求参数，receivedAt 为回执入库时间，不能当作逐页成功或精确抓取时刻。navigationError 仅可证明访问异常。按每条原文实际内容核对，编号有误时指出正确来源。",
+          receiptGuide: "m00042 只是主会话消息位置，只有实际工具回执可直接映射为 main#42；由宿主发来的专家投影用 receiptAliases 中的原始专家 ref，投影文字本身不构成证据。completedFor 是已完成命令的启动或等待编号，只引用实际结果的 cite。target/requestedUrls 为请求参数，receivedAt 为回执入库时间，不能当作逐页成功或精确抓取时刻。navigationError 仅可证明访问异常。按每条原文实际内容核对，编号有误时指出正确来源。",
         } : {}),
         receipts: citations.label(observations.map((p, i) => {
           const excerpt = gapHits.get(samples[i]);
@@ -1777,6 +1802,12 @@ export class DeliveryReview {
           }),
           newRefs: samples.filter(p => p.ok && additions?.has(p)).map(p => p.ref) } : {}),
         ...(limit && { replyGuide: "回复字数上限为 " + limit + " 字。核对实际回复和限制。evidence 用于核查，不与有效摘要重复计数。仍须检查全部要求和事实依据。" }),
+        // Keep historical system prompt bytes and cache prefixes unchanged.
+        // New protocol submissions and explicitly authored next actions carry
+        // this proposal-specific instruction as data in the current review input.
+        ...((modelText || delivery.summary.includes("\n\n**下一步**：")) && {
+          summaryGuide: "摘要须与当前交付结论、实际限制及正文中明确的关键后续行动相符。下一步是建议或待办而非已执行或获授权；若有实质影响的遗漏或冲突，要求修正摘要，不新增用户要求。没有实际后续行动不必写下一步，不因格式或标题退回。",
+        }),
         proposal: { summary: delivery.summary, evidence, files: pageGroup ? files.map(f => ({ name: f.name })) : files,
           caveats: delivery.caveats, waivedStages: delivery.waivedStages, body },
       });
@@ -1827,9 +1858,13 @@ export class DeliveryReview {
         return citations.include(proof.ref, slots.length);
       };
       if (hit) for (const ref of hit.refs) include(proofIndex.get(ref)!);
+      const aliasTargets=new Set(phaseRefs.aliases.values());
+      const crossGroup=[...new Set([
+        ...(split ? selected.filter(p => browser(p) !== pageGroup && eligible(p) && !p.temporaryStylePatch && !p.offlineSandbox) : []),
+        ...proofs.filter(p=>aliasTargets.has(p.ref)&&!group.includes(p)&&eligible(p)&&!p.temporaryStylePatch&&!p.offlineSandbox),
+      ])];
       const window = useSession && !hit ? new ReviewWindow(parts, resume ? proofs : group, raw, this.redact, include,
-        resume?.history ?? historyFor(index, start), modelText, currentSources, resume?.budget,
-        split ? selected.filter(p => browser(p) !== pageGroup && eligible(p) && !p.temporaryStylePatch && !p.offlineSandbox) : []) : undefined;
+        resume?.history ?? historyFor(index, start), modelText, currentSources, resume?.budget,crossGroup,phaseRefs.aliases) : undefined;
       const packet = resume ? {
         recheck: input.recheck, previousRefs: input.previousRefs, newRefs: input.newRefs,
         receipts: input.receipts,
@@ -2006,7 +2041,7 @@ export class DeliveryReview {
         return { passed:false, unavailable:true, receiptScopeCurrent:currentSources, missing:[...new Set([
           ...[...localFailures].sort(([a],[b])=>a-b).map(([index, reason])=>"第 "+(index+1)+" 段："+reason),
           ...results.flatMap(r=>r.missing),
-        ])] };
+        ])],...aliasMetadata };
       }
       // A recheck sometimes returns its change log alongside real gaps. Only
       // suppress explicit closure notes in a mixed refusal. Never infer PASS.
@@ -2098,7 +2133,7 @@ export class DeliveryReview {
       if (isTokenBudgetTrippedError(error)) throw error;
       if (!(await currentSources())) return changedContext();
       if (resumable && !incremental && !(error instanceof ReviewDecisionError && error.code === "invalid_scope")) await checkpoint();
-      return { passed: false, unavailable: true, receiptScopeCurrent: currentSources, missing: [requests.failureMessage(error)] };
+      return { passed: false, unavailable: true, receiptScopeCurrent: currentSources, missing: [requests.failureMessage(error)],...aliasMetadata };
     } finally {
       requests.close();
     }

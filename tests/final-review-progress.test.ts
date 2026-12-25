@@ -290,6 +290,26 @@ test("million-character review isolates both groups, joins ordered findings and 
     writing--;
   };
   let reject = true;
+  // The two workers independently await current-source checks before their
+  // first reviewer request. A single setImmediate is not a rendezvous: even
+  // genuinely parallel workers may reach their first requests on different
+  // event-loop turns. Hold P1 and P32 until both real requests have entered.
+  const firstPages = new Set<number>();
+  let releaseFirstPages!: () => void;
+  const bothFirstPages = new Promise<void>(resolve => { releaseFirstPages = resolve; });
+  const awaitPeer = async (page: number) => {
+    assert(!firstPages.has(page), "first group request must not repeat");
+    firstPages.add(page);
+    if (firstPages.size === 2) releaseFirstPages();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([bothFirstPages, new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(Error("parallel review did not enter both P1 and P32")), 10_000);
+      })]);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
+  };
   const ask: ReviewRequest = async (raw, _signal, _retry, {turn}) => {
     const packet = JSON.parse(raw);
     const history = turn!.history;
@@ -300,8 +320,12 @@ test("million-character review isolates both groups, joins ordered findings and 
     const page = packet.section.index;
     pages.push(page);
     peak = Math.max(peak, ++active);
-    await new Promise(resolve => setImmediate(resolve));
-    active--;
+    try {
+      if (page === 1 || page === 32) await awaitPeer(page);
+      await new Promise(resolve => setImmediate(resolve));
+    } finally {
+      active--;
+    }
     if (page === 32) {
       assert.equal(history.length, 0);
       assert.equal(packet.snapshot.precedingExcerpts.at(-1).page, "P31");
@@ -323,6 +347,7 @@ test("million-character review isolates both groups, joins ordered findings and 
     .check(task, rows, { ...delivery, body });
   const first = await run();
   assert.deepEqual(first.missing, ["核实单位"]);
+  assert.deepEqual([...firstPages].sort((a,b)=>a-b), [1,32]);
   assert.equal(peak, 2);
   assert.equal(peakWrites, 1);
   assert.equal(pages.at(-1), 63);
