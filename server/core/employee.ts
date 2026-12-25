@@ -5,7 +5,7 @@ import {
   beijingTimestamp,
   beijingDateTime,
 } from "../../shared/time";
-import { routeSharedNotice, getShare, taskDialogSource, BOT_ARCHIVE, taskCreator, taskConversationUser, currentTag } from "./bot-sharing";
+import { routeSharedNotice, getShare, taskDialogSource, BOT_ARCHIVE, taskCreator, taskConversationUser, configuredBotTag, dropBotTag } from "./bot-sharing";
 import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, isAvatarPreset, pixelAvatarPreset, resolvePixelAvatar } from "../../shared/employee-avatars";
 import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
@@ -2389,6 +2389,7 @@ export class Employee {
       for (const task of state.tasks) await removeDeliveryVersions(this.store, task);
       await this.store.dropEmployeeRows(this.employeeId);
       await this.store.remove("employee-capabilities", this.employeeId);
+      await dropBotTag(this.store, state);
       await deleteEmployeeSoul(this.store, this.employeeId);
       if (state.avatar) {
         await this.store.files.removeAvatar("employees", this.employeeId, state.avatar);
@@ -6365,7 +6366,7 @@ export class Employee {
               const task: Task = {
                 id: taskId,
                 creatorId: t ? taskCreator(t, s.ownerId) : execOpts?.actorId || s.ownerId,
-                tag: t ? t.tag : execOpts?.taskTag,
+                tag: t ? t.tag : execOpts?.taskTag ?? (targetGroup ? undefined : await configuredBotTag(this.store, s)),
                 ...(a.title !== undefined ? { title: cleanTaskTitleArg(a.title) } : {}),
                 ...(!chainMeta && a.chainTitle !== undefined ? { chainTitle: cleanChainTitleArg(a.chainTitle) } : {}),
                 text: content,
@@ -9462,11 +9463,8 @@ export class Employee {
     const requestedAt = this.parseScheduleTimestampInput(a, !repeat);
     const dueAt = this.resolveScheduleDueAt(repeat, requestedAt, now);
     const request = formatScheduleRequest(repeat, dueAt, text);
-    const profile = await this.profile();
-    const dialog = owner.actorId && owner.actorId !== profile.ownerId
-      ? (await getShare(this.store, profile))?.members.find(m => m.userId === owner.actorId)?.session : profile.chatSession;
-    const tag = dialog ? await currentTag(this.store, dialog) : undefined;
-    return this.update((s) => {
+    return this.update(async (s) => {
+      const tag = await configuredBotTag(this.store, s);
       assert(s.tasks.filter((task) => !ended(task.status)).length < 100, "Active task capacity reached");
       const bound = this.bindExecution(s);
       const itemKey = workKey({ kind: "schedule", id: `${scheduleIdentity(text)}-${id("s").slice(-6)}` });
@@ -9780,7 +9778,7 @@ export class Employee {
     assert(!this.deleting, "Employee is being deleted");
     return this.store.transaction(async () => {
       const s = await loadTaskRows(this.store, this.employeeId, await this.profile(), "all") as EmployeeState;
-      const decision = this.applyEvent(s, event, now, meta);
+      const decision = await this.applyEvent(s, event, now, meta);
       if (decision.action === "ignore") return decision;
       await this.saveTaskRows(s);
       this.store.afterCommit(() => {
@@ -9790,7 +9788,7 @@ export class Employee {
       return decision;
     });
   }
-  private applyEvent(
+  private async applyEvent(
     s: EmployeeState,
     event: WorkEvent,
     now: number,
@@ -9988,7 +9986,7 @@ export class Employee {
     const workspace = this.resolveTaskWorkspace(s, { taskId, execution: bound.execution, boundCwd: bound.cwd });
     const task: Task = {
       id: taskId,
-      creatorId: meta?.actorId || s.ownerId, tag: meta?.taskTag,
+      creatorId: meta?.actorId || s.ownerId, tag: meta?.taskTag ?? (meta?.group || meta?.groupId ? undefined : await configuredBotTag(this.store, s)),
       text: event.text,
       status: plan.status,
       createdAt: now,

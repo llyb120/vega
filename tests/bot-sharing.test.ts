@@ -171,6 +171,7 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   const oldId = (await employee.execute("", { action: "add", kind: "todo", text: "旧任务" })).value.id;
   await employee.updateTask(oldId, task => {
     delete task.creatorId;
+    delete task.tag;
     task.group = { groupId: old.id, name: old.name, hop: 0, sourceSeqs: [first.seq!], byOwner: false,
       requester: { kind: "user", id: alice.id, name: "alice" } };
   });
@@ -230,12 +231,32 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     { id: "create", name: "employee_task_create", arguments: { instructions: "核对日历" } },
   ] } : { role: "assistant", text: "收到日历" };
   const command = { text: "/tag 12迭代", clientMessageId: "client-tag-id-123456" };
+  await store.save("bot-tag", myChat, { tag: "旧主人标签" });
+  await store.save("bot-tag", al.session.id, { tag: "旧成员标签" });
+  assert.equal((await get(base + "/chat")).taskTag, "旧主人标签");
+  assert.equal((await get(base)).taskTag, "旧主人标签");
+  await post(base + "/messages", command, 403);
+  await post(base + "/messages", { text: "/tag clear" }, 403);
+  assert.equal((await store.messages(al.session.id)).length, 0);
+  headers = owner;
+  const tagChanges: any[] = [];
+  const onTagChange = (event: any) => { if (event.type === "employee_changed" && event.data?.employeeId === bot.id) tagChanges.push(event); };
+  engine.events.on("event", onTagChange);
   assert.equal((await post(base + "/messages", command)).tag, "12迭代");
   await post(base + "/messages", command);
+  engine.events.off("event", onTagChange);
+  const tagEvent = tagChanges.find(e => !e.session && Object.keys(e.data).length === 1)!;
+  assert.ok(tagEvent);
+  for (const viewer of [user, alice, bob, observer]) assert.equal(await eventAllowed(viewer, tagEvent), true);
+  assert.equal((await store.messages(myChat)).filter(m => m.tagCommand === "12迭代").length, 1);
+  await post(base + "/messages", { ...command, text: "/tag 另一迭代" }, 409);
+  assert.equal((await get(base + "/tasks/" + oldId)).tag, "旧项目");
+  headers = aliceHeaders;
+  assert.equal((await get("/employees")).find((e: any) => e.id === bot.id).taskTag, "12迭代");
+  assert.equal((await post(base + "/messages", { text: "/tag" })).tag, "12迭代");
   assert.equal((await store.messages(al.session.id)).length, 1);
   await post(base + "/messages", { text: "错误引用", quoteSeq: 1, quote: { session: myChat } }, 400);
-  await post(base + "/messages", { ...command, text: "/tag 另一迭代" }, 409);
-  assert.equal((await post(base + "/messages", { text: "/tag" })).tag, "12迭代");
+  await post(base + "/messages", { ...command, text: "/tag 另一迭代" }, 403);
   assert.equal(calls, 0);
   await post(base + "/messages", { text: "请核对日历", actorId: user.id, taskTag: "伪造", creatorId: bob.id, clientMessageId: "client-direct-id-1234" });
   for (let i = 0; i < 300 && (calls < 2 || engine.active.size); i++) await sleep(10);
@@ -243,7 +264,13 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   assert.ok(task, JSON.stringify((await store.messages(al.session.id)).slice(-4)));
   assert.equal(task.creatorId, alice.id);
   assert.equal(task.tag, "12迭代");
+  await post(base + "/messages", { text: "/tag clear" }, 403);
+  headers = owner;
   assert.equal((await post(base + "/messages", { text: "/tag clear" })).tag, "");
+  assert.equal((await post(base + "/messages", command)).tag, "");
+  assert.equal((await employee.findTask(task.id))!.tag, "12迭代");
+  headers = aliceHeaders;
+  assert.equal((await get(base + "/chat")).taskTag, "");
   const personal = (await get(base + "/experience?userId=" + alice.id)).messages.map((m: any) => m.text);
   assert.ok(personal.includes("请核对日历") && personal.includes("已核对") && !personal.includes("原主人私聊"));
   const bobHeaders = await login("bob");
@@ -295,9 +322,12 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   await post(base + "/control", { action: "settings", name: "越权修改复核", deliveryReviewEnabled: true }, 403);
   assert.equal((await employee.profile()).deliveryReviewEnabled, false);
   await grant(alice.id, "revoked", false, 403);
+  await post(base + "/messages", { text: "/tag 越权" }, 403);
+  await post(base + "/tags", { ids: [task.id], tag: "校对" }, 403);
+  assert.equal((await employee.findTask(task.id))!.tag, "12迭代");
+  headers = owner;
   await post(base + "/tags", { ids: [task.id], tag: "校对" });
   assert.equal((await employee.findTask(task.id))!.tag, "校对");
-  headers = owner;
   await employee.toChat(myChat, oldRow!.task.group, {
     role: "assistant", delivery: true, text: "历史任务需要确认", taskNoticeId: "old-request",
     tasks: [{ id: oldId, title: "旧任务", status: "approval" }],
@@ -564,6 +594,8 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
       const id = (await employee.execute("", { action: "add", kind: "todo", key: group.id, text: "相同的任务" })).value.id;
       await employee.updateTask(id, task => {
         delete task.creatorId;
+        // This fixture represents a pre-sharing group row without an explicit tag.
+        delete task.tag;
         task.group = { groupId: group.id, name, hop: 0, byOwner: false, requester: author, sourceSeqs: [first.seq!] };
       });
       rooms.push({ id, session, seq: first.seq, messages: await store.messages(session) });
@@ -597,7 +629,10 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     assert.deepEqual(new Set(list.map((t: any) => t.id)), new Set(rooms.map(r => r.id)));
     assert.deepEqual(new Set(list.map((t: any) => t.tag)), new Set(origins));
     assert.ok(list.every((t: any) => t.creatorId === alice.id));
+    await post(base + "/tags", { ids: [rooms[0].id], tag: "自行归类" }, 403);
+    headers = owner;
     await post(base + "/tags", { ids: [rooms[0].id], tag: "自行归类" });
+    headers = aliceHeaders;
     await migrateBotGroups(store);
     assert.equal((await get(base + "/tasks/" + rooms[0].id)).tag, "自行归类");
     assert.deepEqual(await get(base + "/legacy?q=同一条请求"), history);
@@ -644,7 +679,11 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     await migrateBotGroups(store);
     const tempHeaders = await login("temp");
     const newDM = (await get(base + "/chat")).session.id;
+    await post(base + "/messages", { text: "/tag 新工作" }, 403);
+    headers = owner;
     await post(base + "/messages", { text: "/tag 新工作" });
+    headers = tempHeaders;
+    assert.equal((await post(base + "/messages", { text: "/tag" })).tag, "新工作");
     const later = await store.messages(newDM);
     assert.ok(later.length);
     headers = owner;
@@ -1065,6 +1104,100 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     assert.equal(reshared.canEditPrinciples, true);
     assert.equal(reshared.canEditSettings, false);
   });
+  await t.test("owner tag applies to shared task creation across entry points; scope and send-time snapshot stay fenced", async () => {
+    headers = owner;
+    const tagged = await post("/employees", { name: "共享标签专用", cwd: dir });
+    const sibling = await post("/employees", { name: "隔离标签", cwd: dir });
+    const route = "/employees/" + tagged.id, siblingRoute = "/employees/" + sibling.id;
+    const worker = await engine.employee.for(tagged.id), otherWorker = await engine.employee.for(sibling.id);
+    const ownerSession = (await get(route + "/chat")).session.id;
+    const siblingTask = (await otherWorker.execute("", { action: "add", kind: "todo", text: "另一个 Bot" })).value.id;
+    const historical = (await worker.execute("", { action: "add", kind: "todo", text: "新标签之前" })).value.id;
+    await post(route + "/messages", { text: "/tag 第一轮" });
+    await post(siblingRoute + "/messages", { text: "/tag 独立" });
+    await post(route + "/sharing", { userId: alice.id, access: "use", settings: true });
+    await post(route + "/sharing", { userId: observer.id, access: "read" });
+    headers = aliceHeaders;
+    assert.equal((await get("/employees")).find((e: any) => e.id === tagged.id).taskTag, "第一轮");
+    assert.equal((await get(route)).taskTag, "第一轮");
+    assert.equal((await get(route)).chatSession || "", "", "tag does not require opening member DM");
+    const memberTask = (await post(route, { action: "add", kind: "todo", text: "共享待办", tag: "伪造", taskTag: "伪造" })).id;
+    assert.equal((await worker.findTask(memberTask))!.tag, "第一轮");
+    assert.equal((await worker.findTask(memberTask))!.creatorId, alice.id);
+    await get(siblingRoute, 404);
+    await post(route + "/tags", { ids: [memberTask], tag: "越权" }, 403);
+    const memberSession = (await get(route + "/chat")).session.id;
+    assert.notEqual(memberSession, ownerSession);
+    await post(route + "/messages", { text: "/tag 越权", ownerId: user.id, actorId: user.id }, 403);
+    headers = owner;
+    await post(route + "/tags", { ids: [memberTask, siblingTask], tag: "不允许" }, 404);
+    assert.equal((await worker.findTask(memberTask))!.tag, "第一轮");
+    assert.equal((await otherWorker.findTask(siblingTask))!.tag, undefined);
+    assert.equal((await worker.findTask(historical))!.tag, undefined);
+    assert.equal((await get(siblingRoute)).taskTag, "独立");
+    await post(route + "/messages", { text: "/tag 第二轮" });
+    const scheduled = await worker.createSchedule({ text: "测试日程", dueAt: Date.now() + 3600000 }, { actorId: user.id });
+    assert.equal((await worker.findTask(scheduled.id))!.tag, "第二轮");
+    const intake = await worker.intake({ id: "fixture-nova", item: { kind: "assignment", id: "fixture-nova" },
+      at: Date.now(), kind: "assignment", text: "外部派单", userInitiated: true });
+    assert.equal((await worker.findTask(intake.taskId!))!.tag, "第二轮");
+    // Device credentials are synthetic; exercise the actual client-chat HTTP handler.
+    const authorize = instance.clientSockets.authorize;
+    let deviceActor = alice.id;
+    instance.clientSockets.authorize = async () => ({ userId: deviceActor, clientId: "fixture-local-agent" } as any);
+    try {
+      const device = (op: string, data: object, expected = 200) => post("/local-agent/chat/" + op, { thread: "employee:" + tagged.id, ...data }, expected);
+      headers = aliceHeaders;
+      assert.equal((await device("messages", {})).taskTag, "第二轮");
+      await device("send", { text: "/tag 设备伪造", actorId: user.id }, 403);
+      assert.equal((await device("send", { text: "/tag" })).tag, "第二轮");
+      deviceActor = user.id;
+      headers = owner;
+      assert.equal((await device("send", { text: "/tag 第三轮" })).tag, "第三轮");
+      assert.equal((await device("threads", {})).employees.find((e: any) => e.id === tagged.id).taskTag, "第三轮");
+    } finally { instance.clientSockets.authorize = authorize; }
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const prevProvider = engine.providers.chat;
+    let dmCalls = 0, deadline: ReturnType<typeof setTimeout> | undefined;
+    engine.providers.chat = async () => {
+      if (++dmCalls === 1) {
+        entered(); await gate;
+        return { role: "assistant", calls: [{ id: "shared-tag-create", name: "employee_task_create", arguments: { instructions: "异步共享任务" } }] };
+      }
+      return { role: "assistant", text: "已派单" };
+    };
+    try {
+      headers = aliceHeaders;
+      await post(route + "/messages", { text: "异步创建调查任务", taskTag: "用户伪造", clientMessageId: "tag-snapshot-msg-001" });
+      await Promise.race([started, new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => reject(Error("DM did not start")), 5000);
+      })]);
+      headers = owner;
+      await post(route + "/messages", { text: "/tag 第四轮" });
+      release();
+      for (let i = 0; i < 400 && (dmCalls < 2 || engine.active.has(memberSession)); i++) await sleep(10);
+      const created = (await worker.state()).tasks.find(t => t.text === "异步共享任务");
+      assert.equal(created?.creatorId, alice.id);
+      assert.equal(created?.tag, "第三轮");
+      assert.equal((await get(route)).taskTag, "第四轮");
+      assert.equal((await worker.findTask(memberTask))!.tag, "第一轮");
+      await post(route + "/tags", { ids: [memberTask], tag: "主人整理历史" });
+      headers = aliceHeaders;
+      assert.equal((await get(route + "/tasks/" + memberTask)).tag, "主人整理历史");
+    } finally { if (deadline) clearTimeout(deadline); release(); engine.providers.chat = prevProvider; }
+    await login("observer");
+    assert.equal((await get(route)).taskTag, "第四轮");
+    assert.equal((await get("/employees")).find((e: any) => e.id === tagged.id).taskTag, "第四轮");
+    headers = owner;
+    await post(route + "/sharing", { userId: alice.id, access: "revoked" });
+    headers = aliceHeaders;
+    await get(route, 404);
+    assert.ok(!(await get("/employees")).some((e: any) => e.id === tagged.id));
+    assert.equal(await eventAllowed(alice, { type: "employee_changed", data: { employeeId: tagged.id } }), false);
+  });
+
   await t.test("inline structured questions are fenced across private and shared HTTP controls", async () => {
     const { taskNoticeId } = await import("../server/core/employee");
     const { assistChoicePayload, assistPromptKey } = await import("../shared/task-assist");

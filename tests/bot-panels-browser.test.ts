@@ -548,3 +548,91 @@ test("private chat follows delayed replies and late layout unless reading histor
     await vite.close();await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100});
   }
 });
+
+test("owner-controlled shared tags render consistently without member edit controls on mobile and desktop", {
+  skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 70000,
+}, async () => {
+  const results = new Map<number, string>(), dir = await mkdtemp(join(tmpdir(), "bot-tags-ui-"));
+  const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <div id="fixture" style="height:600px;display:flex;flex-direction:column;min-width:0"></div><script type="module">
+  import { createApp, h, nextTick, reactive, vaporInteropPlugin } from "vue";
+  import EmployeeChat from "/web/src/EmployeeChat.vue";
+  import EmployeeTasks from "/web/src/EmployeeTasks.vue";
+  import "/web/src/style.css";
+  const host=document.querySelector("#fixture"), q=s=>host.querySelector(s);
+  const wait=ms=>new Promise(r=>setTimeout(r,ms)), settle=async()=>{await nextTick();await wait(30);await nextTick()};
+  const check=(v,why)=>{if(!v)throw Error(why + " / " + host.textContent.slice(0,180));};
+  let app;
+  async function mount(component, props) {
+    app?.unmount();
+    app=createApp({render:()=>h(component,{...props})}).use(vaporInteropPlugin);
+    app.mount(host); await settle();
+  }
+  async function until(fn, why){for(let i=0;i<100;i++){if(fn())return;await wait(30)}throw Error(why)}
+  const report=body=>fetch("/owner-tag-result?width="+innerWidth,{method:"POST",body});
+  try {
+    let serverTag="旧迭代";
+    const calls=[];
+    const api=async(path,method,data)=>{
+      if(method==="POST"){calls.push([path,data]);return {ok:true};}
+      return {taskTag:serverTag,session:{id:"dm",employeeId:"bot"},messages:[],hasMore:false,lastSeq:0,running:false};
+    };
+    const dm=reactive({employeeId:"bot",userId:"actor",name:"Bot",active:true,shared:false,canManage:true,tag:serverTag,
+      api,composer:{text:"",attachments:[]},tasks:[],revision:0});
+    await mount(EmployeeChat,dm);
+    await until(()=>q(".bot-context strong"),"Owner label missing");
+    check(q(".bot-context strong").textContent.includes("旧迭代") && q(".bot-context strong").title.includes("/tag clear"),"owner tag title");
+    check(q(".composer-hint").textContent.includes("设置共享标签"),"owner command hint");
+    dm.shared=true;dm.canManage=false;await settle();
+    check(q(".bot-context strong").title.includes("原主人") && !q(".bot-context strong").title.includes("clear"),"shared owner-only title");
+    check(q(".tag-policy").textContent.includes("仅原主人可修改"),"member ownership policy");
+    check(q(".composer-hint").textContent.includes("查询共享标签"),"member query command hint");
+    serverTag="新版迭代";dm.tag=serverTag;dm.revision++;
+    await until(()=>q(".bot-context strong")?.textContent.includes("新版迭代"),"live update from owner settings missing");
+    check(q(".bot-context").scrollWidth<=q(".bot-context").clientWidth+1,"tag strip overflows");
+    serverTag="";dm.tag="";dm.revision++;await until(()=>!q(".bot-context strong"),"owner clear not reflected in member");
+    check(q(".tag-policy").textContent.includes("未设置"),"empty shared tag policy");
+    const task={id:"t1",text:"成员创建的历史任务",tag:"旧迭代",status:"done",createdAt:1000,finishedAt:2000};
+    const taskProps=reactive({employeeId:"bot",api,filter:"history",history:[task],running:[],waiting:[],attention:[],
+      activeTag:"新版迭代",canEditTags:true,readonly:false,act:async()=>true});
+    await mount(EmployeeTasks,taskProps);
+    const edit=()=>Array.from(host.querySelectorAll("button")).find(b=>b.textContent.trim()==="改标签");
+    check(!!edit(),"owner historical tag editor missing");
+    check(q(".active-task-tag").textContent.includes("新版迭代") && host.textContent.includes("旧迭代"),"active label and historical task classification distinct");
+    edit().click();await settle();
+    const field=q('input[aria-label="新标签"]');check(!!field,"owner editor not opened");
+    field.value="主人新归类";field.dispatchEvent(new Event("input",{bubbles:true}));await settle();
+    field.closest("form").requestSubmit();await until(()=>calls.some(c=>c[0]==="/employees/bot/tags"),"owner tag edit request missing");
+    const post=calls.find(c=>c[0]==="/employees/bot/tags");check(post[1].ids[0]==="t1" && post[1].tag==="主人新归类","task edit binds exact task");
+    taskProps.canEditTags=false;await settle();
+    check(!edit()&&!q('input[aria-label="新标签"]'),"member must not gain edit controls");
+    check(q(".active-task-tag").textContent.includes("新版迭代") && host.textContent.includes("旧迭代"),"member sees both tags");
+    taskProps.readonly=true;await settle();
+    check(!edit()&&q(".active-task-tag").textContent.includes("新版迭代"),"read-only member sees shared tag");
+    check(q(".task-toolbar").scrollWidth<=q(".task-toolbar").clientWidth+1,"tag toolbar overflows");
+    app.unmount();app=null;await report("ok");
+  }catch(err){app?.unmount();await report(String(err?.stack||err));}
+  </script>`;
+  const vite = await createServer({configFile:false,root:process.cwd(),logLevel:"error",plugins:[vue(),{
+    name:"owner-tag-fixture",configureServer(server) {
+      server.middlewares.use(async(req,res,next)=>{
+        const url=new URL(req.url!,"http://localhost");
+        if(url.pathname==="/owner-tag-result"){let body="";for await(const part of req)body+=part;
+          results.set(Number(url.searchParams.get("width")),body);res.end();return;}
+        if(url.pathname==="/owner-tag-frame"){res.setHeader("Content-Type","text/html");res.end(await server.transformIndexHtml(req.url!,html));return;}
+        if(url.pathname==="/owner-tag-test"){res.setHeader("Content-Type","text/html");res.end('<body style="margin:0"><iframe style="display:block;border:0;width:390px;height:650px" src="/owner-tag-frame"></iframe><iframe style="display:block;border:0;width:1280px;height:650px" src="/owner-tag-frame"></iframe>');return;}
+        next();
+      });
+    }
+  }],server:{host:"127.0.0.1",port:0,watch:null}});
+  let browser: ReturnType<typeof spawn> | undefined;
+  try {
+    await vite.listen();const addr=vite.httpServer!.address();assert(addr&&typeof addr!=="string");
+    browser=spawn(process.env.VEGA_CHROME_PATH||"chromium",["--headless=new","--no-sandbox","--disable-dev-shm-usage","--no-first-run","--window-size=1440,1600","--user-data-dir="+dir,`http://127.0.0.1:${addr.port}/owner-tag-test`],{stdio:"ignore",windowsHide:true});
+    for(let i=0;i<550&&results.size<2;i++)await new Promise(r=>setTimeout(r,100));
+    assert.deepEqual([...results].sort(([a],[b])=>a-b),[[390,"ok"],[1280,"ok"]]);
+  }finally{
+    if(browser&&browser.exitCode===null){const closed=new Promise(r=>browser!.once("exit",r));browser.kill();await closed;}
+    await vite.close();await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100});
+  }
+});
