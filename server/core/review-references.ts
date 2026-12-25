@@ -16,7 +16,7 @@ export class ReviewReferences {
   private aliases = new Map<string, string>();
   private ids = new Map<string, string>();
 
-  constructor(rows: readonly { ref: string; ok?: boolean }[], private sources: ReturnType<typeof receiptNamespaces>) {
+  constructor(rows: readonly { ref: string; ok?: boolean }[], private sources: ReturnType<typeof receiptNamespaces>, private phaseAliases?: ReadonlyMap<string,string>) {
     rows.forEach(({ ref, ok }, i) => {
       if (ok === false) return;
       const id = "R" + (i + 1);
@@ -51,10 +51,13 @@ export class ReviewReferences {
     if (!match) return;
     const [, prefix, label, marker, digits] = match;
     const n = String(Number(digits));
-    const source = prefix || label ? this.sources.resolve(prefix || label)
+    const exactMain = (prefix === "main" || label === "main") &&
+      (this.ids.has("main#"+n) || this.phaseAliases?.has("main#"+n));
+    const source = exactMain ? "main" : prefix || label ? this.sources.resolve(prefix || label)
       : marker === "m" && digits.length >= 5 ? "main" : this.sources.unique.get(n);
     const full = source + "#" + n;
-    return source && this.ids.has(full) ? full : undefined;
+    const canonical = this.phaseAliases?.get(full) || full;
+    return source && this.ids.has(canonical) ? canonical : undefined;
   }
 
   normalize(refs: unknown): unknown {

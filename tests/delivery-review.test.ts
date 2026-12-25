@@ -792,7 +792,12 @@ test("main message citations expand the exact comparison and complete rows on an
       return JSON.stringify({ passed: false, basis: "receipts", refs: [], missing: ["missing date"] });
     });
     await review.check(task, rows, delivery);
-    const evidence = "[m00009] 统计，m00060 比较，m00061/m00062";
+    const evidence = "[m00009] 统计，m00060 比较";
+    const invalid = await review.check(task, rows, { ...delivery, evidence: evidence+"，m00061/m00062" });
+    assert(!invalid.passed);
+    assert.match(invalid.missing.join(""),/main#61/);
+    assert.match(invalid.missing.join(""),/main#62/);
+    assert.equal(inputs.length,1,"invalid explicit refs are rejected before a second review call");
     assert(!(await review.check(task, rows, { ...delivery, evidence })).passed);
     assert.deepEqual(inputs[1].receipts.map((p: any) => p.ref).sort(), ["main#60", "main#9"]);
     assert.equal(inputs[1].receipts.find((r: any) => r.ref === "main#9").result, values);
