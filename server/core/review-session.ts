@@ -361,13 +361,43 @@ export class ReviewWindow {
       return "READ "+(this.phaseAliases?.get(full)||full)+" "+offset;
     });
     const seen=new Set<string>();
+    // Reject a duplicate/alias of an already returned request before starting
+    // any read I/O. Invalid batches never create new authority.
     for(const line of batch){
       const key=canonical(line);
       if(budget.visited.has(key)||seen.has(key)){error="read_duplicate";break;}
       seen.add(key);
-      const result=await this.read(line,commit);
-      if(typeof result==="string"){error=result;break;}
-      results.push(result);
+    }
+    // Independent requests in this single model turn can prefetch concurrently.
+    // Each command collects its own effects: no citation, range, cursor, budget
+    // or checkpoint is published until the entire batch succeeds in input order.
+    // LIST/NOTE/FIND NEXT (and malformed commands) remain ordered barriers.
+    const independent=(line:string)=>
+      /^READ \S{1,160} (?:0|[1-9]\d{0,10})$/.test(line) ||
+      /^FIND (?!NEXT(?: |$)).{1,160}$/.test(line);
+    const fetch=async(line:string)=>{
+      const effects:(()=>void)[]=[];
+      const result=await this.read(line,effects);
+      return {result,effects};
+    };
+    let i=0;
+    while(i<batch.length&&!error){
+      const parallel=independent(batch[i]!);
+      const lines=[batch[i++]!];
+      while(parallel&&i<batch.length&&independent(batch[i]!))lines.push(batch[i++]!);
+      // Drain every started read even if one rejects/cancels. Only the first
+      // failure in original order determines the correction, as for serial reads.
+      const fetched=await Promise.allSettled(lines.map(fetch));
+      // Transport/abort exceptions are not a model formatting correction.
+      // A speculative source failure cannot be masked by a prior bad command.
+      const prepared=fetched.map(item=>{
+        if(item.status==="rejected")throw item.reason;
+        return item.value;
+      });
+      for(const {result,effects} of prepared){
+        if(typeof result==="string"){error=result;break;}
+        results.push(result);commit.push(...effects);
+      }
     }
     if(!await this.current())throw new ReviewDecisionError("invalid_scope");
     budget.spent+=error?1:results.length;

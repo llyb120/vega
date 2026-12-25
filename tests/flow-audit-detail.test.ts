@@ -20,7 +20,56 @@ import { flowCallStages } from "../web/src/stage-flow.js";
 import { fixturePacket, fixtureReview } from "./model-text-fixture";
 import { browserFixtureResult } from "./browser-fixture-result";
 
-test("Engine persists redacted delivery audit details across READ, refusal, and approval while keeping non-admin model redaction and clean flow-calls", { timeout: 30000 }, async () => {
+// The unprivileged flow index is metadata, not an audit material export.
+// Assert its complete schema, values and synthetic private markers. Bare "8080"
+// is not a secret identifier: legitimate timestamps and opaque IDs may include it.
+function assertCleanAuditFlow(flow: Awaited<ReturnType<typeof readFlowCalls>>, lastSeq: number, privateDir: string) {
+  const digestId = /^review-[0-9a-f]{64}$/;
+  const callId = /^[0-9a-z]{11}-[0-9a-z]{8}-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  assert.deepEqual(Object.keys(flow).sort(), ["calls","reviewGroups","truncated"]);
+  assert.equal(flow.truncated, false);
+  assert.equal(flow.calls.length, 3);
+  const groupIds = new Set<string>();
+  for (const call of flow.calls) {
+    const keys = ["anchor","at","endedAt","id","reviewGroupId","reviewGroupKind","role","status"];
+    if (call.retry !== undefined) { keys.push("retry"); assert.equal(call.retry,true); }
+    assert.deepEqual(Object.keys(call).sort(), keys.sort(), "raw call metadata must not gain content-bearing or unapproved fields");
+    assert.match(call.id,callId);
+    assert.match(call.reviewGroupId || "",digestId);
+    groupIds.add(call.reviewGroupId!);
+    assert.equal(call.reviewGroupKind,"delivery");
+    assert.equal(call.role,"audit");
+    assert.equal(call.status,"returned");
+    assert.ok(Number.isSafeInteger(call.anchor) && call.anchor >= 0 && call.anchor <= lastSeq);
+    assert.ok(Number.isSafeInteger(call.at) && call.at > 0);
+    assert.ok(Number.isSafeInteger(call.endedAt) && call.endedAt! >= call.at);
+  }
+  assert.equal(groupIds.size,2);
+  assert.deepEqual(Object.keys(flow.reviewGroups!).sort(), [...groupIds].sort());
+  for (const [id,group] of Object.entries(flow.reviewGroups!)) {
+    assert.deepEqual(Object.keys(group).sort(), ["at","endedAt","id","kind","status","verdict"],
+      "group metadata must not gain provider text, token, path or auth material");
+    assert.equal(group.id,id);
+    assert.match(id,digestId);
+    assert.equal(group.kind,"delivery");
+    assert.equal(group.status,"returned");
+    assert.ok(group.verdict==="passed" || group.verdict==="gaps");
+    assert.ok(Number.isSafeInteger(group.at) && group.at > 0);
+    assert.ok(Number.isSafeInteger(group.endedAt) && group.endedAt! >= group.at);
+  }
+  const serialized = JSON.stringify(flow);
+  for (const marker of ["secret-audit-judge","https://unused.test",privateDir,"config.json","port.json",
+    "port=8080",'"port":8080',"监听端口","version=2.4.0","核对初稿","复核修订稿"])
+    assert.ok(!serialized.includes(marker), "private model/URL/file/receipt or audit text must not enter the flow index: "+marker);
+}
+
+for (const collisionClock of [false,true]) test("Engine persists redacted delivery audit details across READ, refusal, and approval while keeping non-admin model redaction and clean flow-calls"+(collisionClock?" / harmless timestamp and opaque-ID digits":""), { timeout: 30000 }, async (t) => {
+  if (collisionClock) {
+    const nativeNow=Date.now, start=nativeNow();
+    // Real Engine call timing, with a monotonic epoch shifted to contain 8080.
+    // This reliably fails the old whole-JSON bare-substring assertion.
+    t.mock.method(Date,"now",()=>1798080000000+nativeNow()-start);
+  }
   const dir = await mkdtemp(join(tmpdir(), "vega-flow-audit-"));
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
@@ -173,9 +222,28 @@ test("Engine persists redacted delivery audit details across READ, refusal, and 
       assert.ok(manifest?.state === "recorded", "real engine call archives visible inputs");
       assert.ok(manifest.components.some(c => c.source === "input"));
     }
-    assert.deepEqual(flow.calls.map((c) => c.role), ["audit", "audit", "audit"]);
-    assert.ok(!JSON.stringify(flow).includes("secret-audit-judge"));
-    assert.ok(!JSON.stringify(flow).includes("8080"));
+    const lastSeq = await store.lastSeq(task.workSession);
+    assertCleanAuditFlow(flow,lastSeq,dir);
+    if (collisionClock) {
+      assert.ok(flow.calls.some(c=>String(c.at).includes("8080")), "real metadata contains the formerly forbidden timestamp digits");
+      assert.ok(JSON.stringify(flow).includes("8080"), "the old whole-JSON digit check would reject this valid index");
+      // A cryptographic digest can also contain these four digits, independently of input content.
+      const safe = structuredClone(flow);
+      const oldGroup = safe.calls[0].reviewGroupId!;
+      const collisionId = "review-"+"a".repeat(60)+"8080";
+      const group = safe.reviewGroups![oldGroup];
+      delete safe.reviewGroups![oldGroup];
+      safe.reviewGroups![collisionId] = {...group,id:collisionId};
+      for (const call of safe.calls) if (call.reviewGroupId===oldGroup) call.reviewGroupId=collisionId;
+      assertCleanAuditFlow(safe,lastSeq,dir);
+      // Negative controls: content leaked under a new field, disguised under an
+      // allowed identity, as a raw numeric port, or inside a group is rejected.
+      assert.throws(()=>assertCleanAuditFlow({...safe,port:8080} as typeof safe,lastSeq,dir));
+      assert.throws(()=>assertCleanAuditFlow({...safe,calls:[{...safe.calls[0],id:"port=8080"},...safe.calls.slice(1)]},lastSeq,dir));
+      assert.throws(()=>assertCleanAuditFlow({...safe,calls:[Object.assign({},safe.calls[0],{input:"secret-audit-judge"}),...safe.calls.slice(1)]},lastSeq,dir));
+      assert.throws(()=>assertCleanAuditFlow({...safe,calls:[{...safe.calls[0],anchor:8080},...safe.calls.slice(1)]},lastSeq,dir));
+      assert.throws(()=>assertCleanAuditFlow({...safe,reviewGroups:{...safe.reviewGroups,[collisionId]:Object.assign({},safe.reviewGroups![collisionId],{token:"https://unused.test:8080"})}},lastSeq,dir));
+    }
 
     // 2. Summaries enrich StageFlowTree nodes with verdict preview & jumpSeq
     const rootSession = await store.session(task.workSession);
