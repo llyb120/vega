@@ -270,7 +270,7 @@ test("task delivery quotes its originating chat message, carries a task link and
     const full = "Full verified evidence\n" + "Trace details that belong to the task record.\n".repeat(60);
     employee.runtime.run = async () => {
       await employee.execute(job.id, { action: "progress", text: "verified endpoint", plan: [{ content: "verify endpoint", status: "completed" }] });
-      await assert.rejects(employee.execute(job.id, { action: "complete", deliverableRef: [], text: full, summary: "x".repeat(401) }), /summary/);
+      await assert.rejects(employee.execute(job.id, { action: "complete", deliverableRef: [], text: full, summary: "x".repeat(8001) }), /summary/);
       await employee.execute(job.id, { action: "complete", deliverableRef: [], text: full, summary: "**结论**：地址已确认。\n- 未修改配置或重试请求。" });
     };
     await employee.update((state) => { state.tasks[0].status = "running"; });
@@ -384,15 +384,15 @@ test("complete still rejects blocked/failed/in_progress steps and hints cancelle
 
 test("complete summary feedback reports character counts and preserves the previous result until a valid correction", async () => {
   const { store, engine, employee } = await fixture();
-  const boundary = "字".repeat(200) + "😀".repeat(200);
+  const boundary = "字".repeat(220) + "😀".repeat(220);
   try {
     const created = await employee.execute("", { action: "add", kind: "todo", text: "Verify result" });
     await employee.update(state => { Object.assign(state.tasks[0], { status: "running", plan: [{ content: "verify", status: "completed" }], summary: "previous summary", completion: "previous evidence" }); });
     employee.busy.set(created.value.id, { computer: false, session: "" });
     const before = structuredClone((await employee.state()).tasks[0]);
-    for (const { summary, length } of [{ summary: "", length: 0 }, { summary: " \n\t", length: 3 }, { summary: boundary + "。", length: 401 }, { summary: boundary + " ", length: 401 }, { summary: 42, length: 0 }]) {
+    for (const { summary, length } of [{ summary: "", length: 0 }, { summary: " \n\t", length: 3 }, { summary: "字".repeat(8001), length: 8001 }, { summary: "😀".repeat(8001), length: 8001 }, { summary: 42, length: 0 }]) {
       await assert.rejects(employee.execute(created.value.id, { action: "complete", deliverableRef: [], text: "new verified evidence", summary }), {
-        message: new RegExp(`Delivery summary requires 1–400 characters; received ${length}.*请先填写或精简summary`),
+        message: new RegExp(`Delivery summary requires 1–8000 characters; received ${length}.*请先填写或精简summary`),
       });
       assert.deepEqual((await employee.state()).tasks[0], before);
     }
@@ -496,7 +496,7 @@ test("the concise delivery field cannot bypass credential redaction", async () =
     employee.busy.set(created.value.id, { computer: false, session: session.id });
     const redactor = new Redactor(); redactor.add("private-test-token"); engine.redactors.set(session.id, redactor);
     const tools = await Tools.create(engine, session, await engine.config(), new AbortController().signal, () => {}), model = await engine.catalog.resolve(await engine.config(), sceneModels(await engine.config(), "lightweight")[0]);
-    assert.equal((await tools.definitions(model)).find(tool => tool.name === "task_complete")!.parameters.properties.summary.maxLength, 400);
+    assert.equal((await tools.definitions(model)).find(tool => tool.name === "task_complete")!.parameters.properties.summary.maxLength, 8000);
     await assert.rejects(tools.execute({ id: "complete", ...employeeCall({ action: "complete", deliverableRef: [], text: "verified result", summary: "The private-test-token works" }) }, model), /task_complete 的 summary 含有密码本凭据内容/);
     await assert.rejects(tools.execute({ id: "outline", name: "task_complete", arguments: { evidence: "verified", outlineReview: [{ requirement: "verify", status: "met", evidence: "private-test-token" }] } }, model), /task_complete 的 outlineReview\[0\]\.evidence 含有密码本凭据内容/);
     assert.equal((await employee.state()).tasks[0].completion, undefined);

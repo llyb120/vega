@@ -132,5 +132,6 @@ jobs:
             tests/interim-delivery-browser.test.ts \
             tests/delivery-version-fold.test.ts \
             tests/delivery-versions-browser.test.ts \
+            tests/delivery-summary-browser.test.ts \
             tests/flow-audit-detail.test.ts \
             tests/task-artifacts-tab.test.ts

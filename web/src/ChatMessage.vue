@@ -155,10 +155,23 @@ const bodyText = computed(() => {
   return text;
 });
 const replyExpanded = ref(false);
+const longDeliveryReceipt = computed(() => {
+  const m = props.message;
+  return m.role === "assistant" && !!m.delivery && (m.conclusion === "success" || !!m.deliveryQuality) && !m.error && !m.streaming;
+});
+const receiptParts = computed(() => {
+  const body = String(bodyText.value || "");
+  const action = longDeliveryReceipt.value ? body.indexOf("\n\n**下一步**：") : -1;
+  // Keep the host's canonical next action (and following caveats) visible.
+  // The full original stays in bodyText for copying/export and history.
+  return action > 0 && body.length > 800
+    ? { lead: body.slice(0, action), tail: body.slice(action + 2) }
+    : { lead: body, tail: "" };
+});
 const longReply = computed(() => {
   const m = props.message;
-  return m.role === "assistant" && !m.delivery && !m.deliveryVersion && !m.error && !m.streaming &&
-    !legacyOutput.value && String(bodyText.value || "").length > 800;
+  return m.role === "assistant" && (longDeliveryReceipt.value || !m.delivery && !m.deliveryVersion) && !m.error && !m.streaming &&
+    !legacyOutput.value && receiptParts.value.lead.length > 800;
 });
 const isHistoryVersionCard = computed(() => isHistoryDeliveryVersionMessage(props.message));
 const versionEntries = computed(() => (isHistoryVersionCard.value ? entriesFromMessage(props.message) : []));
@@ -726,11 +739,12 @@ onBeforeUnmount(() => {
         </div>
         <template v-else-if="bodyText">
           <div :class="['chat-reply-fold', { collapsed: longReply && !replyExpanded }]">
-            <MessageText :annotate-image="canReviewReport ? openReport : undefined" :text="bodyText" :report="!!(message.delivery || archiveRow?.delivery)" :streaming="message.streaming" :archive-base="archiveBase" />
+            <MessageText :annotate-image="canReviewReport ? openReport : undefined" :text="receiptParts.lead" :report="!!(message.delivery || archiveRow?.delivery)" :streaming="message.streaming" :archive-base="archiveBase" />
           </div>
           <button v-if="longReply" class="chat-bubble-link chat-report-toggle" type="button" :aria-expanded="replyExpanded" @click="replyExpanded = !replyExpanded">
-            {{ replyExpanded ? "收起正文" : `展开正文 · ${bodyText.length} 字符` }}
+            {{ replyExpanded ? "收起正文" : `展开正文 · ${receiptParts.lead.length} 字符` }}
           </button>
+          <MessageText v-if="receiptParts.tail" :text="receiptParts.tail" :report="true" :archive-base="archiveBase" />
         </template>
         <div v-if="archiveRow?.tasks?.length" class="chat-bubble-links">
           <span v-for="task in archiveRow.tasks" :key="task.id" class="archived-task">

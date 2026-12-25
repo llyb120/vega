@@ -143,14 +143,23 @@ test("nextAction is optional, canonical, validated before coding verification, a
   const maxAction = "🌟".repeat(120);
   const maxArgs = { evidence: "原始记录", summary: maxLead, nextAction: maxAction };
   assert.equal([...map("task_complete", maxArgs, task).args.summary].length, 400);
+  for (const length of [403,416,450,900]) {
+    const full = "实际结论：" + "文".repeat(length - 5);
+    assert.equal(map("task_complete", { evidence:"已核对", summary: full, deliverableRefs: [] }, task).args.summary, full);
+    assert.equal(completionInputError({ evidence:"已核对", summary: full, deliverableRefs: [] }), undefined);
+  }
+  const longNext = {...maxArgs, summary:maxLead + "字", nextAction:maxAction+"!"};
+  assert.equal(map("task_complete", longNext, task).args.summary, longNext.summary + "\n\n**下一步**：" + longNext.nextAction);
+  assert.equal(completionInputError(longNext), undefined);
   for (const invalid of [
     { ...args, summary: undefined },
     { ...args, summary: "已完成。" },
     { ...args, summary: "| A | B |\n| --- | --- |" },
     { ...args, nextAction: " " },
     { ...args, nextAction: "确认后执行。\n第二行。" },
-    { ...maxArgs, nextAction: maxAction + "!" },
-    { ...maxArgs, summary: maxLead + "字" },
+    { ...maxArgs, nextAction: "字".repeat(1001) },
+    { ...maxArgs, summary: "字".repeat(8001) },
+    { ...maxArgs, summary: "字".repeat(8000) },
     { outlineReviewRetry: "r1", outlineReview: [{ changedStep: 1, status: "met", evidence: "ok" }], nextAction },
   ]) {
     assert.throws(() => map("task_complete", invalid, task), ArgumentError);
