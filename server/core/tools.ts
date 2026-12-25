@@ -144,9 +144,9 @@ import {
   recallAcrossScope,
   searchAcrossScope,
   templateBriefKey,
-  frameEvidenceSources, mainCoverage, upsertTaskBriefNote,
+  frameEvidenceSources, frameRecoveryCurrent, mainCoverage, upsertTaskBriefNote,
 } from "./phase-context";
-import { EVIDENCE_LIMIT, EVIDENCE_GUIDE, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH, COVERAGE_SOURCE_LIMIT, coverageAnchors, type CoverageIssue } from "./coverage";
+import { EVIDENCE_LIMIT, EVIDENCE_GUIDE, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH, COVERAGE_SOURCE_LIMIT, coverageAnchors, canonicalMainSeq, localCoverageReference, receiptDigest, type CoverageIssue } from "./coverage";
 import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode } from "./config";
 import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
 import { omitPlaceholders } from "./tool-args";
@@ -1460,7 +1460,7 @@ export class Tools {
               ...(this.session.asyncCoordinator ? ["evidence"] : []),
             ] },
             ...(this.session.asyncCoordinator && {
-              query: { type: "string", description: "op=evidence 按专家回执 ref、检查项、网址或原文筛选本轮主会话、浏览器与 UI 原始观察。省略则分页查看全部索引。" },
+              query: { type: "string", description: "op=evidence 按真实 ref、检查项、网址或原文查已有观察。candidateOnly 是未验收专家的原始成功观察，可用于定位剩余问题、不可直接登记 verified；省略则分页查看索引。" },
               offset: { type: "integer", minimum: 0 },
             }),
             ...(hasCoverage ? {
@@ -1884,11 +1884,11 @@ export class Tools {
     };
   }
   /** Build an in-memory Redactor from any vault entries previously fetched via vault_get in this session (catches cross-turn/cross-cycle leaks in compress). */
-  private async sessionVaultRedactor(strict = false): Promise<Redactor | undefined> {
+  private async sessionVaultRedactor(strict = false, sourceIds?: readonly string[]): Promise<Redactor | undefined> {
     if (!this.session.employeeId) return undefined;
     if (typeof this.engine.employeeFor !== "function"){if(strict)throw Error("历史凭据保护不可用");return undefined;}
     try {
-      const sessionIds = [...new Set([this.session.id, phaseRootId(this.session)].filter(Boolean))];
+      const sessionIds = [...new Set((sourceIds || [this.session.id, phaseRootId(this.session)]).filter(Boolean))];
       const ids = new Set<string>();
       for (const sid of sessionIds) {
         const messages = await this.engine.store.messages(sid);
@@ -2705,18 +2705,97 @@ export class Tools {
         const offset = a.offset ?? 0;
         assert(Number.isSafeInteger(offset) && offset >= 0, "evidence.offset 无效");
         const query = String(a.query ?? "").trim().toLowerCase();
-        const stages = await frameEvidenceSources(this.engine.store,root,currentTask,undefined,currentTask.workKind!=="coding");
-        // Page lazily across real sources, with bounded previews and exact IDs.
+        const exactMain=canonicalMainSeq(query);
+        const rootGeneration=(await retiredContext(this.engine.store,root.id))?.generation;
+        const includeRoot=currentTask.workKind!=="coding" || exactMain!==undefined;
+        // A canonical source query only filters the already-authorized ledger;
+        // it never loads an arbitrary session. Don't scan unrelated phases or
+        // pay for their historic vault guards on an exact receipt lookup.
+        const explicit=/^(main|[a-f0-9]{32})#[1-9]\d*$/.exec(query)?.[1];
+        const stages = await frameEvidenceSources(this.engine.store,root,currentTask,explicit?new Set([explicit]):undefined,includeRoot,currentTask.workKind!=="coding","discover");
+        // Only the discovery view may return stopped, unaccepted observations.
+        // Preserve actual scope, no proof authority is granted by this packet.
         let limited=stages.length>32,total=0,items:ReturnType<typeof frameReceiptItems>["items"]=[],remainingOffset=offset;
+        const candidateSources=new Map<string,{source:typeof stages[number];refs:string[]}>();
+        const localOriginals=new Map<number,Readonly<Message>>();
+        const localMatches:number[]=[];
+        const combine=(...guards:(Redactor|undefined)[])=>{
+          const combined=new Redactor();
+          for(const guard of guards)for(const value of guard?.values||[])combined.add(value);
+          return combined;
+        };
+        let protectedVault:Redactor|undefined, vaultAvailable=true;
+        // Caller/root historic secrets still apply. For new candidate rows,
+        // unavailable historical protection fails closed rather than exposing
+        // otherwise hidden observations. Old accepted projection is unchanged.
+        try{protectedVault=await this.sessionVaultRedactor(true);}
+        catch{vaultAvailable=false;}
         for(const source of stages.slice(0,32)){
-          const page=frameReceiptItems(source.rows,source.id,source.items,query,redact,remainingOffset,16-items.length);
+          this.signal.throwIfAborted();
+          let localRefs:Set<number>|undefined, candidateRedact:Redactor|undefined;
+          if(source.recovery){
+            // The source itself is selected by the authenticated frame ledger,
+            // never by a caller-supplied session id. Apply its own historical
+            // credential redaction as well as caller/root redaction.
+            if(!vaultAvailable){limited=true;continue;}
+            try {
+              const historic=await this.sessionVaultRedactor(true,[source.id]);
+              candidateRedact=combine(redact,this.engine.redactors.get(root.id),this.engine.redactors.get(this.session.id),
+                this.engine.redactors.get(source.id),protectedVault,historic);
+            } catch {limited=true;continue;}
+          } else if(source.id==="main"){
+            if(vaultAvailable){
+              candidateRedact=combine(redact,this.engine.redactors.get(root.id),this.engine.redactors.get(this.session.id),protectedVault);
+              const known=new Map(source.items.filter(i=>i.status==="verified").flatMap(i=>coverageAnchors(i)
+                .flatMap(a=>!a.ref&&a.receiptDigest?[[a.seq,a.receiptDigest] as const]:[])));
+              const candidates=source.rows.filter(row=>row.seq && !indexedReceipt(row) &&
+                (row.seq===exactMain || known.get(row.seq)===receiptDigest(row)) &&
+                localCoverageReference(row,Math.max(root.checkpointSeq||0,currentTask.cycleBoundarySeq||0),
+                  known.get(row.seq)===receiptDigest(row)));
+              const fresh=new Map((await this.engine.store.messagesBySeqs(root.id,candidates.map(r=>r.seq!))).map(r=>[r.seq,r]));
+              localRefs=new Set(candidates.flatMap(r=>isDeepStrictEqual(fresh.get(r.seq),r)?[r.seq!]:[]));
+              for(const row of candidates)if(localRefs.has(row.seq!))localOriginals.set(row.seq!,row);
+            }
+          }
+          const page=frameReceiptItems(source.rows,source.id,source.items,query,redact,remainingOffset,16-items.length,
+            {localRefs,candidateRedact,recovery:source.recovery});
+          if(source.recovery&&page.candidateRefs.length)candidateSources.set(source.id,{source,refs:page.candidateRefs});
+          else if(source.id==="main")for(const ref of page.candidateRefs)localMatches.push(canonicalMainSeq(ref)!);
           limited ||= page.limited;
           remainingOffset=Math.max(0,remainingOffset-page.total);
           total+=page.total; items.push(...page.items);
         }
-        for (const guard of [redact, this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()])
+        // Validate the actual new projections immediately before exposure.
+        // If a source changed, don't reveal even stale query-match counts.
+        const refresh=()=>({value:{total:0,offset,items:[],more:false,limited:true,refreshRequired:true,
+          nextAction:"原始观察的任务帧、权限或执行状态已变化，请刷新当前证据索引。"}});
+        for(const {source,refs} of candidateSources.values()){
+          if(!await frameRecoveryCurrent(this.engine.store,root,currentTask,source,refs))return refresh();
+          const guard=this.engine.redactors.get(source.id);
+          if(guard)items=items.map(i=>i.candidateOnly&&i.ref.startsWith(source.id+"#")?guard.value(i):i);
+        }
+        if(localMatches.length){
+          const now=await this.engine.store.session(root.id).catch(()=>undefined), live=await this.engine.store.employeeTask(currentTask.id);
+          const cut=await retiredContext(this.engine.store,root.id);
+          if(!now || now.phaseParent || now.stageSource || now.taskId!==root.taskId || now.ownerId!==root.ownerId || now.employeeId!==root.employeeId ||
+            now.groupId!==root.groupId || now.taskGroupId!==root.taskGroupId || now.botUserId!==root.botUserId ||
+            now.checkpointSeq!==root.checkpointSeq || !live || live.employee!==root.employeeId ||
+            live.task.workSession!==root.id || live.task.revision!==currentTask.revision ||
+            live.task.runSeq!==currentTask.runSeq || live.task.cycleBoundarySeq!==currentTask.cycleBoundarySeq ||
+            !isDeepStrictEqual(live.task.owner,currentTask.owner) || !isDeepStrictEqual(live.task.group,currentTask.group) ||
+            cut?.whole || cut?.generation!==rootGeneration) return refresh();
+          for(let i=0;i<localMatches.length;i+=256){
+            const batch=localMatches.slice(i,i+256);
+            const fresh=new Map((await this.engine.store.messagesBySeqs(root.id,batch)).map(r=>[r.seq,r]));
+            if(batch.some(seq=>!isDeepStrictEqual(fresh.get(seq),localOriginals.get(seq))))return refresh();
+          }
+        }
+        for (const guard of [redact, this.engine.redactors.get(root.id), this.engine.redactors.get(this.session.id), vaultAvailable ? protectedVault : await this.sessionVaultRedactor()])
           if (guard) items = guard.value(items);
-        return { value: { total, offset, items, more: offset + items.length < total, ...(limited && {limited:true}) } };
+        const guidance=items.some(i=>i.candidateOnly||i.localReferenceOnly) ?
+          "candidateOnly 仅为同一任务帧中已停止专家的真实成功工具观察，不是阶段、清单或交付已验收；用原回执定位剩余缺口，优先续接同一原专家，不重放已成功操作，不能把候选直接登记 verified。localReferenceOnly 是主会话本地观察的精确引用，不新增最终证明资格。" : undefined;
+        return { value: { total, offset, items, more: offset + items.length < total, ...(limited && {limited:true}),
+          ...(guidance&&{observationGuide:guidance}) } };
       }
       if (op === "read") {
         let brief = await loadTaskBrief(this.engine.store, rootId);
