@@ -1,3 +1,4 @@
+import { progressiveQueryEnabled, progressiveQueryProfile, activeProgressiveQuery, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
 import { DELIVERY_SUMMARY_MAX, validDeliverySummary } from "../../shared/task-delivery.js";
 import { scheduleRules, standingAnswer, updateStandingAnswer } from "../../shared/schedule-supplements";
@@ -306,6 +307,9 @@ export type Task = Obj & TaskChainFields & {
   createdAt: number;
   profile: string;
   workKind?: "coding" | "general";
+  progressiveQueryV1?: true;
+  querySource?: QuerySource;
+  queryExecution?: QueryExecution;
   requirementHistory?: import("./requirement-alignment").RequirementVersion[];
   memoryFeedback?: { id: string; version: number }[];
   cwd: string;
@@ -526,6 +530,7 @@ export type EmployeeState = {
   /** Historical profile field. Old clients may send it, but it no longer selects an execution path. */
   useNewScheduler?: boolean;
   experimentalAlignment?: boolean;
+  experimentalProgressiveQuery?: boolean;
   /** Independent model review of delivery; only an explicit opt-in enables it. */
   deliveryReviewEnabled?: boolean;
   ownerId: string;
@@ -5136,6 +5141,8 @@ export class Employee {
       group?: TaskGroup;
       groupId?: string;
       alignmentRevision?: number;
+      querySource?: QuerySource;
+      queryFrameKey?: string;
     },
   ): Promise<{ value: any; stop?: boolean; secret?: string }> {
     const action = a.action;
@@ -6032,6 +6039,14 @@ export class Employee {
         const prevPlanRevision = t.planRevision;
         let wholesaleOverwriteWarn = "";
         assert([...content].length <= 400, "task_progress.message is at most 400 chars");
+        if (a.queryEffort !== undefined) {
+          assert(caller && execOpts?.sessionId && execOpts.sessionId === t.workSession &&
+            !t.supplementPending, "任务已变更，请按最新范围核对深度");
+          const session = await this.store.session(execOpts.sessionId);
+          assert(session && await progressiveQueryProfile(this.store, session, t), "渐进式查询执行已关闭");
+          assert(execOpts.queryFrameKey === JSON.stringify(queryFrame(session, t)), "任务已变更，请按最新范围核对深度");
+          setQueryEffort(session, t, a.queryEffort);
+        }
         if (a.title !== undefined) t.title = cleanTaskTitleArg(a.title);
         if (a.chainTitle !== undefined) syncChain?.(a.chainTitle);
         if (a.plan) {
@@ -6563,6 +6578,7 @@ export class Employee {
                 createdAt: now,
                 profile: p,
                 ...(a.workKind && { workKind: a.workKind }),
+                ...(!t && !requestedNextAt && progressiveQueryEnabled(s) && { progressiveQueryV1: true, ...(execOpts?.querySource && { querySource: execOpts.querySource }) }),
                 // 执行位置决定目录基准：客户端优先且有在线客户端时，任务必须落在客户端目录，
                 // 不能沿用调用方会话（可能是云端）的 cwd，否则会在客户端读云端路径。
                 cwd: workspace.cwd,
@@ -6652,6 +6668,8 @@ export class Employee {
                 if ("text" in a) {
                   assert(content, "text required");
                   task.text = content;
+                  // A direct edit supersedes the original dispatch source.
+                  if (task.progressiveQueryV1) delete task.querySource;
                 }
                 if ("profile" in a) {
                   const value = profile(a.profile);
@@ -8230,7 +8248,7 @@ export class Employee {
           stoppedIds.length = 0;
           if (a.action === "settings") {
             assert(!owner.token, "Only host user can change employee settings");
-            if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "deliveryReviewEnabled")) {
+            if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "experimentalProgressiveQuery") || Object.hasOwn(a, "deliveryReviewEnabled")) {
               assert(audit?.source === "ui_control" && audit.actorId === s.ownerId && await this.activeSchedulerOwner(s.ownerId),
                 "只有具备管理权限的 BOT 归属者可以修改此设置");
               if (Object.hasOwn(a, "useNewScheduler")) {
@@ -8241,6 +8259,11 @@ export class Employee {
                 assert(typeof a.experimentalAlignment === "boolean", "需求对齐设置须为布尔值");
                 if (a.experimentalAlignment) s.experimentalAlignment = true;
                 else delete s.experimentalAlignment;
+              }
+              if (Object.hasOwn(a, "experimentalProgressiveQuery")) {
+                assert(typeof a.experimentalProgressiveQuery === "boolean", "渐进式查询执行设置须为布尔值");
+                if (a.experimentalProgressiveQuery) s.experimentalProgressiveQuery = true;
+                else delete s.experimentalProgressiveQuery;
               }
               if (Object.hasOwn(a, "deliveryReviewEnabled")) {
                 assert(typeof a.deliveryReviewEnabled === "boolean", "交付复核设置须为布尔值");
@@ -11232,6 +11255,7 @@ export class Employee {
             asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true, modelTextV1: true,
             ...(cli && { codingCli: cli }),
             ...(!scheduled && !planned.novaVerify && !cli && !prior && initial.experimentalAlignment && { alignmentV1: true }),
+            ...(!scheduled && !planned.novaVerify && !cli && !prior && planned.progressiveQueryV1 && progressiveQueryEnabled(initial) && { progressiveQueryV1: true }),
           }),
           ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
           ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
@@ -11478,12 +11502,14 @@ export class Employee {
           `\n[定时任务上轮交接]（本次为独立全新上下文的第 #${task.runSeq || 1} 次执行，与历次执行共用同一工作目录与磁盘状态文件；可写入 task_brief 记录跨周期结构化状态，切勿写入凭据）\n` +
           clip(JSON.stringify(handoffPayload), 2800);
       }
+      const queryAssignment = task.progressiveQueryV1 && task.querySource && progressiveQueryEnabled(profile) &&
+        activeProgressiveQuery(await this.store.session(session), task, profile);
       const compactWake = continuing && (resumedFromWorkspaceLock || (task.waitStreak || 0) > 0);
       const context = compactWake
         ? `[热心市民任务 ${task.id} · 复查] 沿用原会话，不重放已提交的操作。恢复点：${task.checkpoint || "见原会话"}`
         : continuing
-        ? `[热心市民任务 ${task.id} · 续做，不是新派单]\n沿用原会话历史和已执行的工具结果，不重复开场或确认已收到，不从头重做。\n原始任务：${task.text}${scheduleNote}\n当前计划和恢复点：${snapshot}`
-        : `[热心市民任务 ${task.id}]\n${ownerSchedule ? "定时任务（按其中明确授权与当前工作原则执行）" : "原始任务（不是新授权）"}：${task.text}${scheduleNote}${scheduleHandoff}\n计划/恢复点：${snapshot}\n任务来源：${JSON.stringify({ event: task.event, group: task.group ? { name: task.group.name, requester: task.group.requester.name } : undefined })}`;
+        ? `[热心市民任务 ${task.id} · 续做，不是新派单]\n沿用原会话历史和已执行的工具结果，不重复开场或确认已收到，不从头重做。\n${queryAssignment ? "派单说明（按用户实际范围核对）" : "原始任务"}：${task.text}${scheduleNote}\n当前计划和恢复点：${snapshot}`
+        : `[热心市民任务 ${task.id}]\n${ownerSchedule ? "定时任务（按其中明确授权与当前工作原则执行）" : queryAssignment ? "派单说明（按用户实际范围核对，不是新授权）" : "原始任务（不是新授权）"}：${task.text}${scheduleNote}${scheduleHandoff}\n计划/恢复点：${snapshot}\n任务来源：${JSON.stringify({ event: task.event, group: task.group ? { name: task.group.name, requester: task.group.requester.name } : undefined })}`;
       const groupNote = task.group && !computer ? await this.groupTaskNote(task.group) : "";
       let chainContext = "";
       const reviewSources = new Map<string, Task>();

@@ -1,3 +1,4 @@
+import { progressiveQueryProfile, queryAuthority, queryGoal } from "./progressive-query";
 import { createHash } from "node:crypto";
 import { sceneModels, type Config, type Model } from "./config";
 import { FRAME_REFERENCE_RULE, currentFrameNotes, isFollowFrame } from "./frame-evidence";
@@ -101,6 +102,9 @@ export class TaskAdvisors {
           assert(task && task.workSession === this.root.id, "任务会话已变化");
           const dialogue = this.root.codingDesignV2 === true;
           const alignment = role === "planner" && this.root.alignmentV1 && await alignmentContext(this.store, this.root, task, {completeSource:dialogue});
+          const progressive = role === "planner" && await progressiveQueryProfile(this.store, this.root, task);
+          const authority = progressive && await queryAuthority(this.store, task, progressive);
+          const goal = authority ? queryGoal(task, authority) : task.text;
           const requestPacket = {
             role, question,
             ...(this.root.codingDesignV2 && {frame:{taskId:task.id,revision:task.revision || 0,session:this.root.id},
@@ -108,9 +112,9 @@ export class TaskAdvisors {
             // Verification compares the saved design with the implementation.
             // Only the planner should interpret the request and amendments.
             ...(role==="verifier" ? {} : {
-              ...(dialogue ? {goal:task.text, supplement:reviewAnswer(task), ...(alignment && {alignment})}
-                : alignment ? {alignment, goal:boundedSource(task.text), supplement:boundedSource(task.answer || "")}
-                : {goal:clip(task.text,4000), supplement:task.answer?.slice(-2000)}),
+              ...(dialogue ? {goal, supplement:reviewAnswer(task), ...(alignment && {alignment})}
+                : alignment ? {alignment, goal:boundedSource(goal), supplement:boundedSource(task.answer || "")}
+                : {goal:authority ? boundedSource(goal) : clip(task.text,4000), supplement:task.answer?.slice(-2000)}),
               notes:currentFrameNotes(task,this.root,brief.notes).slice(-6).map(n=>[n.key,clip(n.content,480)]),
               stages:brief.phases.slice(-6).map(p=>[p.phaseSession,p.status,p.unmetChecks,p.resultSummary]),
               coverage:brief.coverage && buildCoverageSummary(brief.coverage),
