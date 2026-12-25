@@ -22,6 +22,7 @@ const props = defineProps({
   canExecute: Boolean,
   canCreateBot: { type: Boolean, default: undefined },
   botCreation: Object,
+  showTutorial: Boolean,
   groups: Array,
   chats: Array,
   legacyGroups: Boolean,
@@ -37,7 +38,7 @@ const props = defineProps({
   running: Object,
   currentRoot: String,
 });
-const emit = defineEmits(["choose", "open-tasks", "open-group", "create", "navigate", "logout", "close", "expand", "select-session", "remove-session", "notify-feedback"]);
+const emit = defineEmits(["choose", "open-tasks", "open-group", "create", "navigate", "logout", "close", "expand", "select-session", "remove-session", "notify-feedback", "tutorial"]);
 const notifyLabel = computed(() => {
   if (!notificationSupported.value) return "当前环境不支持浏览器系统通知（需要 HTTPS 或 localhost）";
   if (notificationPermission.value === "denied") return "浏览器已屏蔽系统通知 · 请在地址栏网站权限中允许";
@@ -406,6 +407,7 @@ const createButtonTitle = computed(() => {
     </nav>
 
     <footer class="sidebar-footer">
+      <button v-if="showTutorial" type="button" class="nav-item" title="继续新手教学" aria-label="继续新手教学" @click="emit('tutorial')"><span class="nav-icon"><Icon name="sparkles" /></span><span class="nav-label">继续教学</span></button>
       <div ref="clientStatusRef" class="client-status">
         <button type="button" class="nav-item" :aria-expanded="clientOpen" :title="clientStatus" @click="clientOpen = !clientOpen">
           <span class="nav-icon"><Icon name="laptop" /><span :class="['avatar-dot', !clientReady ? '' : clients?.length ? 'ok' : 'idle']" aria-hidden="true"></span></span>

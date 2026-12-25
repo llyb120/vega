@@ -41,6 +41,7 @@ jobs:
           node --import tsx --test --test-timeout=30000
           tests/mcp-status-and-oauth.test.ts
           tests/auth-cookies.test.ts
+          tests/onboarding.test.ts
           tests/external-mcp.test.ts
           tests/nova-schedulers.test.ts
           tests/nova-handoff-catalog.test.ts
@@ -135,5 +136,6 @@ jobs:
             tests/delivery-version-fold.test.ts \
             tests/delivery-versions-browser.test.ts \
             tests/delivery-summary-browser.test.ts \
+            tests/onboarding-browser.test.ts \
             tests/flow-audit-detail.test.ts \
             tests/task-artifacts-tab.test.ts
