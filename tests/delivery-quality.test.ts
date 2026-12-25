@@ -645,3 +645,20 @@ test("a real refused task_complete returns original-source candidates without re
   assert.equal(submissions.at(-1).gapList.items[0].id,gapList.items[0].id);
   assert.notEqual(detail.status,"done");
 });
+
+test("authored over-target summary is a complete receipt, not replaced by evidence or truncated", () => {
+  for (const length of [403,416,450,900,1600]) {
+    const summary = "合成核对结果：" + "甲".repeat(length) + "最后一句不能丢。";
+    const next = "建议核对下一步，注意权限。";
+    const full = summary + "\n\n**下一步**：" + next;
+    const task = {summary:full, completion:"较短的辅助证据", deliverable:"# 另有完整正文", caveats:["未经生产验证。"]};
+    const notice = deliveryNotice(task);
+    assert(notice.body.includes(full));
+    assert(notice.body.includes("未经生产验证。"));
+    assert(!notice.body.includes("…"));
+    assert.equal(task.summary,full);
+  }
+  // A long report with no real summary is still a detail artifact, not copied
+  // into the conversation by the relaxed authored-summary rules.
+  assert.equal(deliveryNotice({summary:"已完成",deliverable:"文".repeat(900)}).body,"完整报告请在任务详情中查看。");
+});

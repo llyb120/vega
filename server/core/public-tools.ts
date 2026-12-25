@@ -10,7 +10,7 @@ import type { Tool } from "./provider";
 import type { Obj } from "./util";
 import { omittable } from "./tool-args";
 import { MEMORY_CLAIM_MAX } from "./memory";
-import { deliveryAnswer } from "../../shared/task-delivery.js";
+import { deliveryAnswer, DELIVERY_SUMMARY_MAX, DELIVERY_NEXT_ACTION_MAX } from "../../shared/task-delivery.js";
 
 const revisionSpec = () => obj({
   base: str("由 readReport/readStepOutput 返回的当前精确基线", {minLength:1,maxLength:128}),
@@ -396,7 +396,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       // Browser work uses browser_agent; isolated task_relay_computer is retired.
       out.push(tool("task_complete",
         "交付并结束当前任务。核对实做回执和最新要求，有计划时须先核验计划。" +
-        "仅可单独调用或跟在 task_progress / memory_propose 后同拍收尾。计划重写或有 cancelled 时必填 outlineReview；outline_review_incomplete 带 outlineReviewRetry 时只补缺项。evidence 写实际结果与验证证据；summary 直接回答问题并保留重要限制（简单任务可用一句话，上限 400 字）；" +
+        "仅可单独调用或跟在 task_progress / memory_propose 后同拍收尾。计划重写或有 cancelled 时必填 outlineReview；outline_review_incomplete 带 outlineReviewRetry 时只补缺项。evidence 写实际结果与验证证据；summary 直接回答问题并保留重要限制（简单任务可用一句话；通常 80–160 字，400 字只是参考，不必为字数反复核算，完整答案一次提交）；" +
         (ctx.novaVerification ? "" : "正文若有实际下一步，在 nextAction 单列最关键的后续行动；没有则省略。需要用户选择才能继续当前任务时调用 task_ask_user，需授权时走 task_request_approval，不能靠交付代替。") +
         "若有交付的代码分支，最终报告正文与 summary 均须明确写明交付分支名（多仓按仓库分别列出）。步骤产物不会自动算作最终正文；deliverableRefs 可省略（自动选用尚未作为步骤产物交出的最新较长正文，含本条正文），或填正文 assistant seq（工具回执取 textRef 值）；确实无单独正文时传 []（若已有未交出正文会退回确认一次）。已有报告改稿先 task_progress.readReport 分页读取，优先 revision.edits 修改局部；如需整体重新写正文则用 deliverableRefs 指向完整新版，检查删减是否符合用户要求。成功后立即结束本轮。",
         { evidence: str("完整提交必填：实际结果与验证证据，1–8000 字。每个核查结论单列一行，写明对象、范围、实际结果，并在该行标注支持它的本轮原始回执（如 main#42）；区分预演和实做、样本和全量，不重复正文或粘贴日志。补交缺项时省略", { minLength: 1, maxLength: 8000 }),
@@ -407,8 +407,8 @@ export function employeeTools(ctx: ToolContext): Tool[] {
             evidence: str("实际回执、验证证据或不适用/未完成的原因", { minLength: 1, maxLength: 2000 }),
           }, ["status", "evidence"]) },
           outlineReviewRetry: str("仅补交缺项时复制最近一次 outline_review_incomplete 的同名字段；只传此字段及缺项 outlineReview，不传 evidence、summary 或 deliverableRefs", { minLength: 1, maxLength: 100 }),
-          summary: str("聊天答案和详情开头，1–400 字。用通俗的话先说结果或决定性阻碍，再交代影响判断的关键依据和限制，通常 80–160 字即可；简单问题一句话。与正文一致，不用状态、表格或详情指引开场。有交付的代码分支须写明分支名。" + (ctx.novaVerification ? "" : "实际下一步单列 nextAction，不重复过程和正文。"), { minLength: 1, maxLength: 400 }),
-          ...(!ctx.novaVerification && { nextAction: str("可选：最值得让用户立即看到的下一步，1–120 字、单段。正文已有实际行动建议时须填入：谁做什么、推荐哪种做法及关键前提；无需后续则省略，不填“无”或泛泛的继续关注。与本轮结论和正文一致，不虚构已安排执行的动作、承诺、选择、授权或凭据。需决定才能继续当前工作时先 task_ask_user，需授权时先 task_request_approval。不含固定标题；宿主会单列加粗下一步，与 summary 合并后不得超过 400 字。", { minLength: 1, maxLength: 120 }) }),
+          summary: str("聊天答案和详情开头。用通俗的话先说结果或决定性阻碍，再交代影响判断的关键依据和限制，通常 80–160 字即可；简单问题一句话。400 字只是简洁参考；不为字数调用工具或反复改稿。必要的完整答案直接提交。与正文一致，不用状态、表格或详情指引开场。有交付的代码分支须写明分支名。" + (ctx.novaVerification ? "" : "实际下一步单列 nextAction，不重复过程和正文。"), { minLength: 1, maxLength: DELIVERY_SUMMARY_MAX }),
+          ...(!ctx.novaVerification && { nextAction: str("可选：最值得让用户立即看到的下一步，通常不超过120字、单段（无需核算字数）。正文已有实际行动建议时须填入：谁做什么、推荐哪种做法及关键前提；无需后续则省略，不填“无”或泛泛的继续关注。与本轮结论和正文一致，不虚构已安排执行的动作、承诺、选择、授权或凭据。需决定才能继续当前工作时先 task_ask_user，需授权时先 task_request_approval。不含固定标题；宿主会单列加粗下一步，不因普通篇幅截断或拒绝。", { minLength: 1, maxLength: DELIVERY_NEXT_ACTION_MAX }) }),
           chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），交付时可整体设定或微调并同步到该链全部节点", { minLength: 1, maxLength: 80 }),
           revision: revisionSpec(),
           deliverableRefs: { type: "array", maxItems: 20, items: { type: "integer", minimum: 1 }, description: "可选；正文 assistant 消息编号（用回执 textRef 的值）；省略则选用尚未作为步骤产物交出的最新较长正文；仅无单独最终正文时传 []" },
@@ -455,8 +455,8 @@ export function completionSummary(args: Obj): string | undefined {
   if (args.outlineReviewRetry != null && args.outlineReviewRetry !== "")
     return fail("复核补交只传 outlineReviewRetry 和缺项 outlineReview；修改下一步须完整重新提交。");
   if (typeof args.nextAction !== "string" || !args.nextAction.trim() ||
-      [...args.nextAction].length > 120 || /[\x00-\x1f\x7f]/.test(args.nextAction))
-    return fail("nextAction 须为 1–120 字的非空单段文字。");
+      [...args.nextAction].length > DELIVERY_NEXT_ACTION_MAX || /[\x00-\x1f\x7f]/.test(args.nextAction))
+    return fail("nextAction 须为非空单段文字（安全上限 " + DELIVERY_NEXT_ACTION_MAX + " 字）。");
   const action = args.nextAction.trim();
   // Providers sometimes populate optional fields with a placeholder despite the
   // description. A clear absence of follow-up is not an action.
@@ -477,8 +477,8 @@ export function completionSummary(args: Obj): string | undefined {
   if (!deliveryAnswer({ summary: lead }).answer)
     return fail("填写 nextAction 时 summary 须先直接回答问题（不能只写交付状态或表格）。");
   const summary = lead + tail;
-  if ([...summary].length > 400)
-    return fail("summary 与 nextAction 合并后须为 1–400 字（含下一步标签、换行和标点）；精简摘要，不要截断或重写正文。");
+  if ([...summary].length > DELIVERY_SUMMARY_MAX)
+    return fail("summary 与 nextAction 合并后异常过长（安全上限 " + DELIVERY_SUMMARY_MAX + " 字）。完整报告放正文，保留关键答案和行动，不要重写或截断已存正文。");
   return summary;
 }
 

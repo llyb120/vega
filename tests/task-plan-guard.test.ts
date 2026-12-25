@@ -130,7 +130,7 @@ test("复核补交可按本次缺项序号引用含替换字符的历史步骤",
     const item = { changedStep: 1, status: "met", evidence: "已核对两条请求体" };
     await assert.rejects(employee.execute(id, { ...delivery, outlineReview: [{ ...item, changedStep: 2 }] }), /有效序号/);
     await assert.rejects(employee.execute(id, { ...delivery, outlineReview: [{ ...item, requirement }] }), /不能和 requirement 同时填写/);
-    await assert.rejects(employee.execute(id, { ...delivery, summary: "字".repeat(405), outlineReview: [{ ...item, changedStep: 2 }] }), /Delivery summary requires 1–400 characters[\s\S]*另外：[\s\S]*有效序号/);
+    await assert.rejects(employee.execute(id, { ...delivery, summary: "字".repeat(8001), outlineReview: [{ ...item, changedStep: 2 }] }), /Delivery summary requires 1–8000 characters[\s\S]*另外：[\s\S]*有效序号/);
     const draft = await employee.execute(id, { ...delivery, text: "复验完成", outlineReview: [
       { requirement: "验收并保留抓包证据", status: "met", evidence: "抓包回执已保存" },
     ] });
@@ -458,9 +458,9 @@ test("删去步骤末尾 task_complete 动作字样不触发假 outlineReview；
       { content: "汇总中文报告", status: "completed" },
     ] });
     await assert.rejects(
-      employee.execute(id, { action: "complete", text: "证据", summary: "字".repeat(410) }),
+      employee.execute(id, { action: "complete", text: "证据", summary: "字".repeat(8001) }),
       (e: any) => {
-        assert.match(e.message, /Delivery summary requires 1–400 characters/);
+        assert.match(e.message, /Delivery summary requires 1–8000 characters/);
         assert.match(e.message, new RegExp(`deliverableRefs:\\[${report.seq}\\]`));
         assert.match(e.message, /严禁重写正文/);
         return true;

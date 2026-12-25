@@ -40,14 +40,14 @@ test("real SQLite reopen and model/history independence: latest explicit design 
     await g.prepare(t,control);
     assert.match(g.missingWorkerDesign([])!,/实现方案 v1/);
     assert.match((await savedCodingDesign(store,root,t))!,/既有|existingApi/);
-    assert.equal((await g.before(t,close("a".repeat(401)),control))?.value.code,"coding_summary_invalid");
+    assert.equal((await g.before(t,close("a".repeat(8001)),control))?.value.code,"coding_summary_invalid");
     const invalid = close("Summary A");
     Object.assign(invalid[0].arguments, {outlineReview: [{requirement:"a",status:"met"},{requirement:"b",status:"met"}]});
     const rejected = await g.before(t,invalid,control);
     assert.equal(rejected?.value.code,"coding_delivery_invalid");
     assert.match(JSON.stringify(rejected?.value), /0、1/);
     assert.equal(verifies,0);
-    assert.equal((await g.before(t,close("Summary A"),control))?.codingAdvice?.status,"reviewed");
+    assert.equal((await g.before(t,close("Summary A " + "字".repeat(440)),control))?.codingAdvice?.status,"reviewed");
     assert.equal((await g.before(t,close("Unrelated rewriting of the report"),control))?.codingAdvice,undefined);
     assert.equal(plans,1); assert.equal(verifies,1);
     t.revision=2;t.lastSupplement="Use newApprovedApi rather than existingApi.";
