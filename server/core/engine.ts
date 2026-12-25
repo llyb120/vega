@@ -4298,7 +4298,7 @@ export class Engine {
         // Strip provider metadata before both persistence and the live event.
         if (reply.sticker || reply.bubbleParts) { const { sticker, bubbleParts, ...clean } = reply; reply = clean; }
         const { finishReason: _rawFinishReason, diagnostics: _rawDiagnostics,
-          deliveryReviewEnabled: _ignoredReviewPolicy, deliveryReviewMode: _ignoredReviewMode, ...replyWithoutDiag } = reply;
+          deliveryReviewEnabled: _ignoredReviewPolicy, deliveryReviewMode: _ignoredReviewMode, experimentalCausalChain: _ignoredCausalChain, ...replyWithoutDiag } = reply;
         const dmReplyToSeq = isEmployeeDm && dmTurnUserSeq > 0 ? dmTurnUserSeq : undefined;
         const dmTopicTaskId = isEmployeeDm
           ? (dmCreatedIds.size ? (dmCreatedIds.size === 1 ? [...dmCreatedIds][0] : undefined) : dmTurnTopicTaskId ?? (dmTurnTaskIds.size === 1 ? [...dmTurnTaskIds][0] : undefined) ?? (matched.length === 1 ? matched[0].id : undefined))
@@ -4326,13 +4326,15 @@ export class Engine {
           // Freeze the authoritative Bot policy with the host's proposed tool batch.
           // All later gates and the actual delivery use this same snapshot, even if
           // settings change during the verifier or during attachment collection.
-          const deliveryReviewMode = worker && tools!.deliveryReview && session!.taskId &&
+          const deliveryPolicy = worker && tools!.deliveryReview && session!.taskId &&
             reply.calls?.some(c => c.name === "task_complete" && offered.has(c.name))
-              ? effectiveDeliveryReviewMode(await worker.profile()) : undefined;
+              ? await worker.profile() : undefined;
+          const deliveryReviewMode = deliveryPolicy ? effectiveDeliveryReviewMode(deliveryPolicy) : undefined;
           const deliveryReviewEnabled = deliveryReviewMode === undefined ? undefined : deliveryReviewMode !== "off";
           return this.store.append(key, {
             ...redactMessage(replyWithoutDiag, redact),
             ...(deliveryReviewEnabled !== undefined && { deliveryReviewEnabled, deliveryReviewMode }),
+            ...(deliveryPolicy?.experimentalCausalChain === true && deliveryReviewEnabled && { experimentalCausalChain: true as const }),
             ...(sticker ? { sticker } : {}),
             ...(bubbleParts ? { bubbleParts } : {}),
             ...(safeFinishReason ? { finishReason: safeFinishReason } : {}),
@@ -4433,6 +4435,7 @@ export class Engine {
         tools.deliveryReviewEnabled = calls.some(c => c.name === "task_complete")
           ? savedReply.deliveryReviewEnabled !== false : undefined;
         tools.deliveryReviewMode = tools.deliveryReviewEnabled !== undefined ? effectiveDeliveryReviewMode({ deliveryReviewMode:savedReply.deliveryReviewMode, deliveryReviewEnabled:savedReply.deliveryReviewEnabled!==false }) : undefined;
+        tools.experimentalCausalChain = tools.deliveryReviewEnabled && savedReply.experimentalCausalChain === true ? true : undefined;
         tools.deliveryReviewAttemptId = tools.deliveryReviewEnabled !== undefined ? String(savedReply.seq) : undefined;
         // Refresh the plan/understanding on the next turn without loading the task for unrelated tool calls.
         if (session.alignmentV1 && calls.some(c => c.name === "task_progress" || c.name === "task_ask_user") ||

@@ -586,6 +586,7 @@ export class Tools {
   /** Frozen at the start of the current completion batch, before the coding gate. */
   deliveryReviewEnabled?: boolean;
   deliveryReviewMode?: import("../../shared/delivery-review-mode").DeliveryReviewMode;
+  experimentalCausalChain?: true;
   deliveryReviewAttemptId?: string;
   alignmentRevision?: number;
   queryFrameKey?: string;
@@ -3370,7 +3371,7 @@ export class Tools {
         ...(artifactSourceIds.length ? { artifactSourceIds } : {}),
         auditSource: execOrigin,
         ...(this.deliveryReview ? { deliveryReview: this.deliveryReview, reviewAttempts: attempts } : {}),
-        ...(a.action === "complete" && this.deliveryReviewEnabled !== undefined && { deliveryReviewEnabled: this.deliveryReviewEnabled, deliveryReviewMode: this.deliveryReviewMode, deliveryReviewAttemptId: this.deliveryReviewAttemptId, deliveryReviewCallId:hostCallId }),
+        ...(a.action === "complete" && this.deliveryReviewEnabled !== undefined && { deliveryReviewEnabled: this.deliveryReviewEnabled, deliveryReviewMode: this.deliveryReviewMode, ...(this.experimentalCausalChain && { experimentalCausalChain: true as const }), deliveryReviewAttemptId: this.deliveryReviewAttemptId, deliveryReviewCallId:hostCallId }),
         ...(a.alignment && { alignmentRevision: this.alignmentRevision }),
         ...(querySource && { querySource }),
         ...(a.queryEffort && { queryFrameKey: this.queryFrameKey }),

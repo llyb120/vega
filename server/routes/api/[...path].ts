@@ -1586,8 +1586,12 @@ export default defineEventHandler(async (event) => {
         check(false, 404, "Browser route not found");
       }
       if (path[2] === "control" && method === "POST") {
-        if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "experimentalProgressiveQuery") || Object.hasOwn(a, "deliveryReviewEnabled") || Object.hasOwn(a, "deliveryReviewMode"))
+        if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "experimentalProgressiveQuery") || Object.hasOwn(a, "experimentalCausalChain") || Object.hasOwn(a, "deliveryReviewEnabled") || Object.hasOwn(a, "deliveryReviewMode"))
           check(a.action === "settings", 403, "仅保存 BOT 设置时允许提交这些字段");
+        if (Object.hasOwn(a, "experimentalCausalChain")) {
+          check(access.mine && user.role !== "viewer", 403, "只有具备管理权限的 BOT 归属者可以修改因果链报告设置");
+          check(typeof a.experimentalCausalChain === "boolean", 400, "因果链报告设置须为布尔值");
+        }
         if (Object.hasOwn(a, "deliveryReviewEnabled") || Object.hasOwn(a, "deliveryReviewMode"))
           check(access.mine && user.role !== "viewer", 403, "只有具备管理权限的 BOT 归属者可以修改交付复核设置");
         if (Object.hasOwn(a, "deliveryReviewMode"))
@@ -1631,7 +1635,7 @@ export default defineEventHandler(async (event) => {
         }
         const canManage = user.role !== "viewer" && state.ownerId === user.id;
         const canConfigure = !!user.id && canManage;
-        const { enabled, workStart, workEnd, useNewScheduler, experimentalAlignment, experimentalProgressiveQuery, deliveryReviewEnabled, deliveryReviewMode, ...visible } = state;
+        const { enabled, workStart, workEnd, useNewScheduler, experimentalAlignment, experimentalProgressiveQuery, experimentalCausalChain, deliveryReviewEnabled, deliveryReviewMode, ...visible } = state;
         const project = await interimDisplay(store, visible.tasks);
         const scoped = visible.tasks.map(task => requirementView(project(task, employee.employeeId), alignmentEnabled(state), query.get("stepSummaries") === "1"));
         const tasks = (query.get("stepSummaries") === "1" ? scoped.map(query.get("chatSummaries") === "1" ? chatTaskSummary : withoutStepOutputs) : scoped).map(sanitizeTaskForDisplay);
@@ -1654,7 +1658,7 @@ export default defineEventHandler(async (event) => {
           ...(access.readOnly && { alerts: await botAlerts(store, base.id, user.id) }),
           // Read-only capability for older clients that still gate continuous chat on this field.
           ...(access.writable && { useNewScheduler: true }),
-          ...(canManage && { experimentalAlignment: experimentalAlignment === true, experimentalProgressiveQuery: experimentalProgressiveQuery === true, deliveryReviewEnabled: effectiveDeliveryReviewMode({ deliveryReviewMode, deliveryReviewEnabled }) !== "off", deliveryReviewMode: effectiveDeliveryReviewMode({ deliveryReviewMode, deliveryReviewEnabled }) }),
+          ...(canManage && { experimentalAlignment: experimentalAlignment === true, experimentalProgressiveQuery: experimentalProgressiveQuery === true, experimentalCausalChain: experimentalCausalChain === true, deliveryReviewEnabled: effectiveDeliveryReviewMode({ deliveryReviewMode, deliveryReviewEnabled }) !== "off", deliveryReviewMode: effectiveDeliveryReviewMode({ deliveryReviewMode, deliveryReviewEnabled }) }),
           sleeping: Boolean(state.sleeping),
           ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
           ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),
