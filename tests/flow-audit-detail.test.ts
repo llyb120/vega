@@ -176,7 +176,7 @@ test("Engine persists redacted delivery audit details across READ, refusal, and 
     const stages = flowCallStages({ ...flow, summaries });
     assert.equal(stages.length, 3);
     assert.equal(stages[0].callVerdict, "gaps");
-    assert.match(stages[0].preview, /缺口.*8080/);
+    assert.match(stages[0].preview, /1 项缺口/);
     assert.equal(stages[1].callVerdict, "read_request");
     assert.match(stages[1].preview, /只读补查 READ main#/);
     assert.equal(stages[2].callVerdict, "passed");
@@ -190,7 +190,10 @@ test("Engine persists redacted delivery audit details across READ, refusal, and 
     assert.equal(firstForMember.model, OPAQUE_ADMIN_MODEL_LABEL);
     assert.equal(firstForMember.attempt?.model, OPAQUE_ADMIN_MODEL_LABEL);
     assert.ok(!JSON.stringify(firstForMember).includes("secret-audit-judge"));
-    assert.deepEqual(firstForMember.submission.outcome?.missing, ["尚未读取 port.json 核实监听端口号 8080，请补充读取后交付。"]);
+    assert.ok(firstForMember.submission.outcome?.verdict === "gaps");
+    assert.equal(firstForMember.submission.outcome.missingCount, 1);
+    assert.ok(firstForMember.submission.finalOutcome?.verdict === "gaps");
+    assert.deepEqual(firstForMember.submission.finalOutcome.missing, ["尚未读取 port.json 核实监听端口号 8080，请补充读取后交付。"]);
     assert.equal(firstForMember.submission.summary, "已读取 config.json 版本号。");
     assert.match(firstForMember.submission.deliverable || "", /配置核对初稿/);
     assert.match(firstForMember.transcript.thinking || "", /尚未核查 port\.json/);
@@ -213,9 +216,12 @@ test("Engine persists redacted delivery audit details across READ, refusal, and 
     assert.equal(thirdForAdmin.model, "p/secret-audit-judge");
     assert.equal(thirdForAdmin.submission.outcome?.verdict, "passed");
     assert.equal(thirdForAdmin.submission.outcome?.basis, "receipts");
-    assert.ok((thirdForAdmin.submission.outcome?.refs?.length || 0) >= 1);
-    assert.equal(thirdForAdmin.submission.outcome?.refs?.[0].sessionId, task.workSession);
-    assert.equal(thirdForAdmin.submission.outcome?.refs?.[0].tool, "read");
+    assert.ok(thirdForAdmin.submission.outcome?.verdict === "passed");
+    assert.ok((thirdForAdmin.submission.outcome.refCount || 0) >= 1);
+    assert.deepEqual(thirdForAdmin.submission.outcome?.refs, []);
+    assert.ok(thirdForAdmin.submission.finalOutcome?.verdict === "passed");
+    assert.equal(thirdForAdmin.submission.finalOutcome.refs?.[0].sessionId, task.workSession);
+    assert.equal(thirdForAdmin.submission.finalOutcome.refs?.[0].tool, "read");
     assert.match(thirdForAdmin.submission.deliverable || "", /监听端口为 `8080`/);
     assert.match(thirdForAdmin.transcript.thinking || "", /均与 read 回执一致/);
     assert.ok((thirdForAdmin.transcript.history?.length || 0) >= 2, "persists ReviewWindow READ turn history");
@@ -231,7 +237,7 @@ test("Engine persists redacted delivery audit details across READ, refusal, and 
   }
 });
 
-test("historical sessions without flow-audit records reconstruct audit verdict, deliverableRef body, missing gaps, and receipt citations", async () => {
+test("historical traces without exact attempt IDs retain their proposal, not guessed verdicts or citations", async () => {
   const store = await Store.open(":memory:");
   try {
     const root = await store.newSession({ ownerId: "u1", employeeId: "e1", taskId: "t-hist", asyncCoordinator: true });
@@ -288,18 +294,105 @@ test("historical sessions without flow-audit records reconstruct audit verdict, 
 
     const detail = await readFlowCallDetail(store, root, "legacy-call-1", { id: "u1", role: "operator" });
     assert.ok(detail && detail.mode !== "advisor");
-    assert.equal(detail.verdict, "passed");
+    assert.equal(detail.verdict, "unknown");
     assert.equal(detail.jumpSeq, completeToolMsg.seq);
-    assert.equal(detail.model, OPAQUE_ADMIN_MODEL_LABEL);
+    assert.equal(detail.model, undefined);
     assert.equal(detail.transcript.historicalOnly, true);
     assert.equal(detail.submission.summary, "api-pod 运行正常");
     assert.match(detail.submission.deliverable || "", /部署核查报告/);
-    assert.equal(detail.submission.outcome?.refs?.[0].seq, 3);
-    assert.equal(detail.submission.outcome?.refs?.[0].tool, "bash");
+    assert.equal(detail.submission.outcome, undefined);
+    assert.equal(detail.submission.finalOutcome, undefined);
+    assert.equal(detail.attempt, undefined);
     assert.ok(!JSON.stringify(detail.submission.caveats).includes("[阶段审计"), "internal phase-audit tags are humanized");
   } finally {
     await store.close();
   }
+});
+
+test("same-anchor audit calls show only exact host decisions, never a model PASS or sibling's overall result", async t => {
+  const store = await Store.open(":memory:");
+  t.after(() => store.close());
+  const root = await store.newSession({ cwd: process.cwd() });
+  const other = await store.newSession({ cwd: process.cwd() });
+  await store.append(root.id, { role: "user", text: "fixture" });
+  const receipt = await store.append(root.id, { role: "tool", name: "read", text: "fixture receipt" });
+  const ref = "main#" + receipt.seq;
+  const ids = ["early", "rejected", "reread", "accepted", "duplicate", "preview"];
+  for (const [index, id] of ids.entries()) {
+    await store.save("flow-call:" + root.id, id, { id, role: "audit", at: index + 1, anchor: 1, status: "returned" });
+    const parsedReply = id === "reread" ? { kind: "read_request", command: "READ " + ref }
+      : id === "preview" ? { kind: "preview", safe: true, facts: [{ text: "fixture fact", refs: [ref] }] }
+      : { kind: "verdict", passed: true, basis: "receipts", refs: [ref], missing: [] };
+    await store.save(flowAuditKind(root.id), id, { id, role: "audit", mode: id === "preview" ? "preview" : "review",
+      at: index + 1, status: "returned", parsedReply });
+  }
+  const viewer = { id: "u", role: "operator" };
+  const get = async (id: string) => {
+    const d = await readFlowCallDetail(store, root, id, viewer);
+    assert.ok(d && d.mode !== "advisor");
+    return d;
+  };
+  assert.equal((await get("early"))?.verdict, "unknown");
+  assert.equal((await get("early"))?.submission?.outcome, undefined);
+  const base = { section: 1, retry: false, inputChars: 30, elapsedMs: 10, outcome: "received" } as const;
+  const mark = (flowCallId: string, overrides: object = {}) => ({...base, flowCallId, ...overrides});
+  const tries = [
+    // The order deliberately differs from call creation/return order.
+    mark("accepted", { verdict: "passed", hostDecision: { basis: "receipts", refCount: 1, missingCount: 0 } }),
+    mark("duplicate", { verdict: "passed" }),
+    mark("reread"), mark("rejected", { outcome: "failed", failure: "invalid_refs" }),
+    mark("duplicate", { verdict: "gaps" }),
+    { ...base, verdict: "passed" }, // Unlinked historical result is not a match.
+  ];
+  await store.append(root.id, { role: "tool", name: "task_complete", text: JSON.stringify({ ok: true, review: { basis: "receipts", refs: [ref] } }),
+    diagnostics: { attempts: tries.length, deliveryReview: tries as any } });
+  await store.append(other.id, { role: "tool", name: "task_complete", text: '{"ok":true}',
+    diagnostics: { attempts: 1, deliveryReview: [mark("early", { verdict: "passed" })] as any } });
+  const calls = (await readFlowCalls(store, root.id)).calls;
+  const summaries = await buildFlowCallSummaries(store, root, calls);
+  assert.equal(summaries.early.verdict, "unknown");
+  assert.equal(summaries.rejected.verdict, "unavailable");
+  assert.equal(summaries.reread.verdict, "read_request");
+  assert.equal(summaries.accepted.verdict, "passed");
+  assert.equal(summaries.duplicate.verdict, "unknown");
+  assert.equal(summaries.preview.verdict, "preview");
+  assert.match(summaries.preview.preview || "", /宿主验收未归档/);
+  assert.equal((await get("early"))?.submission?.outcome, undefined);
+  assert.equal((await get("early"))?.submission?.finalOutcome, undefined);
+  const rejected = await get("rejected");
+  assert.equal(rejected?.verdict, "unavailable");
+  assert.equal(rejected?.transcript?.parsedReply?.kind, "verdict");
+  assert.equal(rejected?.submission?.outcome?.verdict, "unavailable");
+  assert.deepEqual(rejected?.submission?.outcome?.refs, []);
+  assert.equal(rejected?.submission?.finalOutcome?.verdict, "passed"); // overall, not the rejected call
+  assert.equal((await get("reread"))?.submission?.outcome, undefined);
+  const accepted = await get("accepted");
+  assert.ok(accepted.submission.outcome?.verdict === "passed");
+  assert.equal(accepted.submission.outcome.refCount, 1);
+  assert.deepEqual(accepted?.submission?.outcome?.refs, []);
+  assert.ok(accepted.submission.finalOutcome?.verdict === "passed");
+  assert.equal(accepted.submission.finalOutcome.refs?.[0]?.ref, ref);
+  assert.equal(accepted?.attempt?.flowCallId, "flow:accepted");
+  assert.equal((await get("duplicate"))?.attempt, undefined);
+});
+
+test("synthetic legacy receipt retains only its own explicit outcome, without borrowing overall references", async t => {
+  const store = await Store.open(":memory:");
+  t.after(() => store.close());
+  const root = await store.newSession({ cwd: process.cwd() });
+  const receipt = await store.append(root.id, { role: "tool", name: "task_complete",
+    text: JSON.stringify({ ok: true, review: { basis: "receipts", refs: ["main#1"] } }),
+    diagnostics: { attempts: 2, deliveryReview: [
+      { section: 1, retry: false, inputChars: 10, elapsedMs: 12, outcome: "received" },
+      { section: 1, retry: false, inputChars: 11, elapsedMs: 13, outcome: "received", verdict: "passed" },
+    ] } });
+  const first = await readFlowCallDetail(store, root, "audit-receipt-" + receipt.seq + "-0", { id: "u", role: "operator" });
+  const last = await readFlowCallDetail(store, root, "audit-receipt-" + receipt.seq + "-1", { id: "u", role: "operator" });
+  assert.ok(first && first.mode !== "advisor" && last && last.mode !== "advisor");
+  assert.equal(first.verdict, "unknown");
+  assert.equal(first?.submission?.outcome, undefined);
+  assert.equal(last?.verdict, "passed");
+  assert.deepEqual(last?.submission?.outcome?.refs, []);
 });
 
 const chromeBinary =
@@ -330,11 +423,13 @@ const browserFixture = String.raw`
       truncated: false,
       calls: [
         { id: "audit-1", role: "audit", at: 1735000010000, endedAt: 1735000016000, anchor: 3, status: "returned" },
-        { id: "audit-2", role: "audit", at: 1735000030000, endedAt: 1735000035000, anchor: 6, status: "returned", retry: false }
+        { id: "audit-2", role: "audit", at: 1735000030000, endedAt: 1735000035000, anchor: 6, status: "returned", retry: false },
+        { id: "audit-3", role: "audit", at: 1735000031000, endedAt: 1735000032000, anchor: 6, status: "returned" }
       ],
       summaries: {
         "audit-1": { verdict: "gaps", jumpSeq: 4, preview: "退回补证 · 1 项缺口：缺少退款金额核对回执" },
-        "audit-2": { verdict: "passed", jumpSeq: 7, preview: "审计通过 · 核实回执 1 条" }
+        "audit-2": { verdict: "passed", jumpSeq: 7, preview: "审计通过 · 核实回执 1 条" },
+        "audit-3": { verdict: "unknown", jumpSeq: 7, preview: "模型返回通过 · 无确切宿主判定" }
       }
     },
     hasMore: false,
@@ -408,7 +503,8 @@ const browserFixture = String.raw`
         summary: "完成收退款核对",
         evidence: "实读 ledger.csv 确认 pay=1000, refund=50",
         deliverable: "## 对账终稿\n\n实收 \x601000\x60 元，退款 \x6050\x60 元。",
-        outcome: {
+        outcome: { verdict: "passed", basis: "receipts", refCount: 1, refs: [], missing: [] },
+        finalOutcome: {
           verdict: "passed",
           deliveryQuality: "full",
           basis: "receipts",
@@ -424,6 +520,14 @@ const browserFixture = String.raw`
         reply: "REVIEW\tPASS\nBASIS\treceipts\nREFS\tR1\nEND",
         input: "goal: 请核对支付与退款流水"
       }
+    },
+    "audit-3": {
+      call: { id: "audit-3", flowCallId: "flow:audit-3", role: "audit", status: "returned", at: 1735000031000, anchor: 6 },
+      rootSessionId: "s-main", mode: "review", verdict: "unknown",
+      summaryText: "模型返回通过 · 无确切宿主判定",
+      submission: {},
+      transcript: { historicalOnly: false, parsedReply: { kind: "verdict", passed: true, basis: "receipts", refs: ["R1"], missing: [] },
+        reply: "REVIEW\tPASS\nBASIS\treceipts\nREFS\tR1\nEND" }
     }
   };
 
@@ -493,7 +597,7 @@ const browserFixture = String.raw`
     await settle();
 
     const auditButtons = [...aside.querySelectorAll(".list-stage-btn.audit")];
-    check(auditButtons.length === 2, "Expected 2 交付审计 buttons in list view, got " + auditButtons.length);
+    check(auditButtons.length === 3, "Expected 3 交付审计 buttons in list view, got " + auditButtons.length);
     // Default newestFirst=true puts audit-2 first
     const secondAuditBtn = auditButtons.find(b => b.textContent.includes("审计通过")) || auditButtons[0];
     secondAuditBtn.click();
@@ -514,6 +618,15 @@ const browserFixture = String.raw`
     const step3 = host.querySelector("details.tool-step[data-msg-seq='3']");
     check(step3 && step3.open, "Jumping to 主控 #3 did not auto-unfold TurnProcess/ToolSteps and open tool-step #3");
     check(step3.textContent.includes("pay=1000, refund=50"), "Opened tool-step #3 does not display receipt content");
+
+    // A parsed PASS with no linked host verdict must not render the pass card/ref chips.
+    const unknown = [...aside.querySelectorAll(".list-stage-btn.audit")].find(b => b.textContent.includes("无确切宿主判定"));
+    check(unknown, "Unlinked model PASS was not labelled unknown");
+    unknown.click();
+    await settle();
+    const current = host.querySelector("[data-testid='flow-call-detail-view']");
+    check(current && current.textContent.includes("模型原始判定：通过") && current.textContent.includes("无确切宿主判定"), "Unknown model PASS details missing");
+    check(!current.querySelector(".audit-pass-box") && !current.querySelector(".ref-chip"), "Unlinked model PASS was presented as a verified pass");
 
     app.unmount();
   }

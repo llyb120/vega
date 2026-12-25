@@ -1,3 +1,4 @@
+import { reviewFirstPacket, receiptWindows, FIRST_PACKET_GUIDE } from "./review-first-packet";
 import { indexedReceipt } from "./frame-receipt-index";
 import { checkedExcerpt, combinedExcerpt, interimLine, type CheckedExcerpt } from "./interim-delivery";
 import { locateGaps, type GapList } from "./review-gaps";
@@ -276,8 +277,18 @@ export function decisionFields(raw: string, citations?: ReviewReferences, modelT
       !Array.isArray(result.refs) || !Array.isArray(result.missing) ||
       !result.missing.every((v: unknown) => typeof v === "string" && v.trim()) ||
       result.passed !== (result.missing.length === 0)) throw new ReviewDecisionError("invalid_shape");
+  if (modelText && result.passFacts && !citations) throw new ReviewDecisionError("invalid_refs");
   if (citations) {
     result.refs = citations.normalize(result.refs);
+    if (modelText && result.passFacts) {
+      // These explanations confer no authority. Only independently issued,
+      // successful aliases also claimed in the overall decision are allowed.
+      const declared = new Set(result.refs);
+      for (const fact of result.passFacts) {
+        fact.refs = citations.strictShortRefs(fact.refs);
+        if (fact.refs.some((ref:string) => !declared.has(ref))) throw new ReviewDecisionError("invalid_refs");
+      }
+    }
     citations.normalizeItems(result.resolved, modelText);
     // Optional hints must not erase the mandatory refusal. Their individual
     // refs are filtered by checkedExcerpt and reviewedClaims.
@@ -1505,12 +1516,23 @@ export class DeliveryReview {
         .sort((a, b) => Number(matches.has(b)) - Number(matches.has(a)));
       const passages = pageEvidence(group, raw, [user, supplement, evidence, report].join("\n"));
       const perPage = new Map(passages.map(p => [p.proof, p]));
+      // The initial question only: do not change frozen JSON or the
+      // append/resume, multi-section, code, or special approval paths.
+      const firstPacket = modelText && !coding && jobs.length===1 && !resume && !delta && !priorGaps?.length &&
+        !scope.length && !unresolved.length && !phases.length && !mainInventory && !inventories.size &&
+        !delivery.waived.length && !delivery.waivedStages?.length && !delivery.prospectivePartial &&
+        !delivery.memoryCandidates?.length && !files.length && body.length+delivery.summary.length<=6000
+        ? reviewFirstPacket(evidence,group,raw,matches) : undefined;
       const priority = [...direct, ...retainedSources, ...pageSamples, ...helperReceipts, ...latestReads, ...currentCommands,
         ...latest.values(), ...recentMain, ...related, ...failures, ...covered, ...summaries];
       const required = new Set(priority.filter(p => !split || browser(p) === pageGroup));
       const compact = coding && !scope.length && !unresolved.length && !mainInventory && !inventories.size && !split;
       const samples = [...new Set([...required, ...matches.keys(), ...perPage.keys(), ...group.slice(-24).reverse()])]
         .slice(0, compact ? Math.max(16, required.size) : split ? Math.max(12, required.size) : Math.max(24, direct.length + pageSamples.length));
+      // Explicit conflicts and failed outcomes must not disappear behind a
+      // successful match. Failed rows remain uncitable. Additional results,
+      // including those outside this small initial window, keep their READ path.
+      for (const p of firstPacket?.focus.keys() ?? []) if (!samples.includes(p)) samples.push(p);
       for (const p of incremental || recheckSources || []) if (!samples.includes(p)) samples.push(p);
       for (const p of anchors.keys()) if (group.includes(p) && !samples.includes(p)) samples.push(p);
       for (const p of gapHits.keys()) if (!samples.includes(p)) samples.push(p);
@@ -1525,7 +1547,7 @@ export class DeliveryReview {
         const recent = new Set(group.slice(-6));
         for (let i = samples.length - 1; i >= 0 && background.length < 6; i--) {
           const p = samples[i];
-          if (required.has(p) || recent.has(p) || matches.has(p) || gapHits.has(p) || anchors.has(p) ||
+          if (required.has(p) || firstPacket?.focus.has(p) || recent.has(p) || matches.has(p) || gapHits.has(p) || anchors.has(p) ||
               !isSource(p) || p.completedFor || p.covers?.length || p.pinnedGit || p.probes?.length ||
               (p.processExit !== undefined && p.processExit !== 0) ||
               (p.tool !== "read" && p.tool !== "bash") || p.result.length < 240) continue;
@@ -1593,6 +1615,14 @@ export class DeliveryReview {
           return { ref: p.ref, ok: p.ok, tool: p.tool, ...(p.lastSeenUrl && { lastSeenUrl: p.lastSeenUrl }), ...(p.geometry && { geometry: p.geometry }),
             ...(p.temporaryStylePatch && {temporaryStylePatch:true}), ...(p.offlineSandbox && {offlineSandbox:true}), result: anchor };
         }
+        const focus = firstPacket?.focus.get(p);
+        if (focus && useSession && full && !whole.has(p) && extra >= 2048 && !anchor && !p.covers?.length && !p.probes?.length && !browser(p)) {
+          const windows = receiptWindows(full, focus, match?.excerpt);
+          if (windows) {
+            extra -= windows.excerpts.reduce((n,w)=>n+w.text.length,0);
+            return {...p, result:windows, truncated:true};
+          }
+        }
         if (whole.has(p) && full) {
           shown.add(p.ref);
           return { ...p, result: full, ...(!linked.has(p) && { match: task.scheduleTemplateId && match ? { terms: match.terms } : match }) };
@@ -1646,6 +1676,7 @@ export class DeliveryReview {
       const citations = new ReviewReferences(slots, sources);
       const input = this.redact.value({
         ...goal,
+        ...(firstPacket && { evidenceIndex:firstPacket.links, evidenceIndexGuide:FIRST_PACKET_GUIDE }),
         ...(reopened && {reopened:{refs:reopened,instruction:"上一轮不能排除跨段影响。请用以下新增原文和本段依据重新核对；缺引用不代表无关，矛盾、状态和口径未解决不得通过。"}}),
         ...(incremental && index===tail && {appendReview:{
           priorText,changedPages:changed,refs:incremental.map(p=>p.ref), prior:orderedPasses().filter(p=>reuseIds.has(p.index)).map(p=>({page:"P"+(p.index+1),refs:p.refs})),
@@ -1826,6 +1857,8 @@ export class DeliveryReview {
             }
             if (incremental && index===tail && !modelText) impactClear = fields.impact === "CLEAR";
             fields.refs = await citations.repair(fields.refs, valid, packet => requests.repairReferences(packet, index + 1), modelText);
+            if (modelText && fields.passFacts?.some((fact:{refs:string[]}) => fact.refs.some(ref =>
+                !valid.has(ref) || scopedSources.has(ref.split("#")[0])))) throw new ReviewDecisionError("invalid_refs");
             const decision = parseDecision(fields, valid, resolvedScope(), prior.instruction);
             if (decision.passed && unresolved.length && (!Array.isArray(fields.acceptedLimits) ||
                 !unresolved.every(u => fields.acceptedLimits.includes(u.key)))) {
@@ -1871,8 +1904,6 @@ export class DeliveryReview {
       if (incremental && index===tail && decision.passed && (!decision.refs.some(r=>incremental.some(p=>p.ref===r)) || decision.basis!=="receipts")) impactClear=false;
       if (resume && decision.passed && (!supported || decision.basis !== "receipts")) {
         // Never lose the real gaps to an unsupported change of vote.
-        const rejected = attempts.findLast(a => !a.referenceRepair && a.section === index + 1);
-        if (rejected) rejected.verdict = "gaps";
         return failed!.decision;
       }
       if (decision.passed && needsProof && (!supported || ((split || scope.length) && decision.basis !== "receipts"))) {
@@ -1886,8 +1917,6 @@ export class DeliveryReview {
         if (facts.length) decision.interim = { ...decision.interim, facts }; else delete decision.interim;
       }
       decision.refs = [...new Set([...decision.refs, ...priorRefs])].slice(0, 24);
-      const attempt = attempts.findLast(a => !a.referenceRepair && a.section === index + 1);
-      if (attempt) attempt.verdict = decision.passed ? "passed" : "gaps";
       const answer = answerOnly && decision.basis === "answer" && !decision.refs.length;
       if (sectionKey && !(large && index === tail) && decision.passed && (answer || (decision.basis === "receipts" && supported))) {
         passes.set(index, { index, digest: sectionKey, refs: decision.refs, ...(answer && { answer: true }),
@@ -1902,13 +1931,26 @@ export class DeliveryReview {
     try {
       let stopped = false;
       const runSection = async (index: number, start = 0) => {
+        const first = attempts.length;
+        const ownAttempt = () => attempts.slice(first).findLast(a => a.section === index + 1 && !a.referenceRepair);
         try {
           if (!(await currentSources())) throw new ReviewDecisionError("invalid_scope");
           const result = await review(jobs[index], index, start);
           // Do not retain a completed verdict from a changed or revoked source.
           if (!(await currentSources())) throw new ReviewDecisionError("invalid_scope");
+          const attempt = ownAttempt();
+          if (attempt) {
+            attempt.verdict = result.passed ? "passed" : "gaps";
+            if (attempt.outcome === "received") attempt.hostDecision = {
+              basis:result.basis, refCount:result.refs.length, missingCount:result.missing.length,
+            };
+          }
           results[index] = result;
         } catch (error) {
+          const attempt = ownAttempt();
+          if (attempt?.outcome === "received" && error instanceof ReviewDecisionError) {
+            attempt.outcome = "failed"; attempt.failure = error.code;
+          }
           this.signal.throwIfAborted();
           // Only isolated protocol errors can let the already-in-flight
           // independent peer finish. Provider outages, user cancellation,

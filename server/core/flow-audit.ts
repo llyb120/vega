@@ -1,6 +1,6 @@
 import { formatUserFacingPhaseAuditStep, sanitizeUserFacingPhaseAuditText } from "../../shared/phase-audit-display";
 import { FLOW_MAX, readFlowCalls, type FlowCall } from "./flow-calls";
-import type { ReviewAttempt } from "./review-requests";
+import { REVIEW_FAILURES, type ReviewAttempt } from "./review-requests";
 import { parsePreviewText, parseReferenceText, parseReviewText } from "./review-text";
 import type { Message, Session, Store } from "./store";
 import { ADVISOR_HISTORY } from "./task-advisors";
@@ -74,7 +74,7 @@ export type FlowAuditStored = {
 };
 
 export type FlowCallSummary = {
-  verdict?: "passed" | "gaps" | "unavailable" | "read_request" | "reference_repair" | "preview" | "running";
+  verdict?: "passed" | "gaps" | "unavailable" | "read_request" | "reference_repair" | "preview" | "running" | "unknown";
   mode?: AuditCallMode | "precheck" | "advisor";
   section?: number;
   totalSections?: number;
@@ -320,13 +320,57 @@ export async function saveFlowAuditEnd(
   }
 }
 
+// A transport response is not a host verdict. New attempts carry the exact
+// flow-call ID; older traced calls cannot be matched by order or anchor/time.
+// Synthetic legacy receipt nodes already encode an exact message/attempt index.
+type AuditAttempt = ReviewAttempt & {
+  flowCallId?: string;
+  precheck?: boolean;
+  hostDecision?: { basis: "receipts" | "answer"; refCount: number; missingCount: number };
+};
+type AuditAttemptLocation = { seq: number; index: number; attempt: AuditAttempt };
+export function indexAuditAttempts(rows: readonly { seq?: number; attempts?: readonly AuditAttempt[] }[]) {
+  const byId = new Map<string, AuditAttemptLocation | undefined>();
+  const add = (id: string, location: AuditAttemptLocation) => {
+    byId.set(id, byId.has(id) ? undefined : location);
+  };
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row.seq) || !Array.isArray(row.attempts)) continue;
+    for (const [index, attempt] of row.attempts.entries()) {
+      if (!attempt || attempt.outcome === "reused") continue;
+      const location = { seq: row.seq!, index, attempt };
+      add("audit-receipt-" + row.seq + "-" + index, location);
+      if (typeof attempt.flowCallId === "string" && attempt.flowCallId && !attempt.flowCallId.startsWith("audit-receipt-"))
+        add(attempt.flowCallId, location);
+    }
+  }
+  return byId;
+}
+export function exactAuditAttempt(call: FlowCall, index: ReturnType<typeof indexAuditAttempts>) {
+  const match = index.get(call.id);
+  if (!match || Boolean(match.attempt.precheck) !== (call.role === "precheck") ||
+      Boolean(call.receipt) !== call.id.startsWith("audit-receipt-")) return undefined;
+  return match;
+}
+export function hostAuditVerdict(call: FlowCall, attempt?: AuditAttempt, traceStatus?: FlowAuditStored["status"]): "passed" | "gaps" | "unavailable" | "unknown" {
+  // A parsed provider answer may be internally well-formed while host
+  // citation/scope/coverage validation rejects it. No record = unknown.
+  if (call.status === "failed" || call.status === "stopped" || call.status === "no_result" || traceStatus === "failed" || traceStatus === "stopped") return "unavailable";
+  if (call.status !== "returned" && !(call.receipt && call.status === "gaps")) return "unknown";
+  if (!attempt) return "unknown";
+  // Repair calls do not cast a vote. A failed/invalid attempt cannot pass.
+  if (attempt.outcome !== "received" || attempt.failure) return "unavailable";
+  if (attempt.referenceRepair) return "unknown";
+  if (attempt.verdict === "passed" || attempt.verdict === "gaps") return attempt.verdict;
+  return "unknown";
+}
+
 type SubmissionCorrelation = {
   callRow?: Readonly<Message>;
   callArgs?: Record<string, any>;
   toolRow?: Readonly<Message>;
-  callOrdinal: number;
-  matchedAttempt?: ReviewAttempt;
-  allAttempts: ReviewAttempt[];
+  matchedAttempt?: AuditAttempt;
+  allAttempts: AuditAttempt[];
   attemptCallIds: (string | undefined)[];
 };
 
@@ -334,16 +378,13 @@ function findAuditSubmission(
   call: FlowCall,
   allCalls: readonly FlowCall[],
   rows: readonly Readonly<Message>[],
+  attemptIndex: ReturnType<typeof indexAuditAttempts>,
 ): SubmissionCorrelation {
-  let toolRow: Readonly<Message> | undefined;
-  let receiptAttemptIndex: number | undefined;
-
-  const receiptMatch = /^audit-receipt-(\d+)-(\d+)$/.exec(call.id);
-  if (receiptMatch) {
-    const seq = Number(receiptMatch[1]);
-    receiptAttemptIndex = Number(receiptMatch[2]);
-    toolRow = rows.find((m) => m.seq === seq && m.role === "tool");
-  } else {
+  const exact = exactAuditAttempt(call, attemptIndex);
+  let toolRow = exact ? rows.find(m => m.seq === exact.seq && m.role === "tool") : undefined;
+  // Anchor proximity may help locate the *submission*, but does not establish
+  // which call voted on it. Never use this navigation fallback for a verdict.
+  if (!toolRow && !call.receipt) {
     const nextCompleteIdx = rows.findIndex(
       (m) => (m.seq || 0) >= Math.max(1, call.anchor) && m.role === "tool" && (m.name === "task_complete" || Boolean(m.diagnostics?.deliveryReview?.length)),
     );
@@ -374,40 +415,17 @@ function findAuditSubmission(
     if (matchedCall?.arguments && typeof matchedCall.arguments === "object") callArgs = matchedCall.arguments;
   }
 
-  const allAttempts = Array.isArray(toolRow?.diagnostics?.deliveryReview)
-    ? toolRow!.diagnostics!.deliveryReview!
-    : [];
-
-  // Group sibling flow calls belonging to this same submission window.
-  const prevCompleteSeq = toolRow
-    ? (rows.findLast((m) => (m.seq || 0) < (toolRow!.seq || 0) && m.role === "tool" && m.name === "task_complete")?.seq || 0)
-    : (rows.findLast((m) => (m.seq || 0) <= call.anchor && m.role === "tool" && m.name === "task_complete")?.seq || 0);
-  const upperAnchor = toolRow?.seq ?? Number.MAX_SAFE_INTEGER;
-  const siblingCalls = allCalls.filter(
-    (c) => c.role === call.role && c.anchor >= prevCompleteSeq && c.anchor <= upperAnchor,
-  );
-  const callOrdinal = Math.max(0, siblingCalls.findIndex((c) => c.id === call.id));
-
-  let matchedAttempt: ReviewAttempt | undefined;
+  const allAttempts: AuditAttempt[] = Array.isArray(toolRow?.diagnostics?.deliveryReview) ? toolRow!.diagnostics!.deliveryReview! : [];
   const attemptCallIds: (string | undefined)[] = new Array(allAttempts.length).fill(undefined);
-  const wantPrecheck = call.role === "precheck";
-  let netIdx = 0;
-  for (let i = 0; i < allAttempts.length; i++) {
-    const a = allAttempts[i];
-    if (!a || Boolean((a as any).precheck) !== wantPrecheck) continue;
-    if (a.outcome === "reused") continue;
-    const linkedCall = siblingCalls[netIdx];
-    if (linkedCall) attemptCallIds[i] = "flow:" + linkedCall.id;
-    if (receiptAttemptIndex === undefined && netIdx === callOrdinal) {
-      matchedAttempt = a;
+  if (toolRow) {
+    // Links also require a visible flow node, not just an arbitrary string in a receipt.
+    for (const candidate of allCalls) {
+      if (candidate.role !== "audit" && candidate.role !== "precheck") continue;
+      const link = exactAuditAttempt(candidate, attemptIndex);
+      if (link && link.seq === toolRow.seq) attemptCallIds[link.index] = "flow:" + candidate.id;
     }
-    netIdx++;
   }
-  if (receiptAttemptIndex !== undefined && allAttempts[receiptAttemptIndex]) {
-    matchedAttempt = allAttempts[receiptAttemptIndex];
-  }
-
-  return { callRow, callArgs, toolRow, callOrdinal, matchedAttempt, allAttempts, attemptCallIds };
+  return { callRow, callArgs, toolRow, matchedAttempt: exact?.attempt, allAttempts, attemptCallIds };
 }
 
 function parseSubmissionToolOutcome(toolRow: Readonly<Message> | undefined) {
@@ -497,7 +515,7 @@ function sanitizeAttemptForViewer(
   viewerCtx: { ownerId?: string; viewerId?: string },
   linkedFlowCallId?: string,
 ) {
-  const { model, ...rest } = attempt;
+  const { model, flowCallId: _flowCallId, hostDecision: _hostDecision, ...rest } = attempt as AuditAttempt;
   const safeModel = typeof model === "string"
     ? redactModelForViewer(model, isAdmin, viewerCtx)
     : undefined;
@@ -521,7 +539,6 @@ function summarizeAuditCall(
   call: FlowCall,
   stored: FlowAuditStored | undefined,
   corr: SubmissionCorrelation,
-  outcome: ReturnType<typeof parseSubmissionToolOutcome>,
 ): FlowCallSummary {
   const jumpSeq = corr.toolRow?.seq || corr.callRow?.seq || (Number.isFinite(call.anchor) && call.anchor > 0 ? call.anchor : undefined);
   const section = stored?.section || corr.matchedAttempt?.section || call.section;
@@ -529,147 +546,55 @@ function summarizeAuditCall(
   const readStep = stored?.readStep || corr.matchedAttempt?.read;
   const backup = Boolean(stored?.backup || corr.matchedAttempt?.backup);
   const secTag = section ? (totalSections && totalSections > 1 ? `第 ${section}/${totalSections} 段` : `第 ${section} 段`) : "";
-
-  if (call.status === "running") {
-    const modeNote = stored?.mode === "reference_repair"
-      ? "引用修复中"
-      : stored?.mode === "preview"
-        ? "阶段摘录复核中"
-        : readStep
-          ? `第 ${readStep} 次补读续审中`
-          : "正在核对交付材料";
-    return {
-      verdict: "running",
-      mode: stored?.mode || (call.role === "precheck" ? "precheck" : "review"),
-      ...(section ? { section } : {}),
-      ...(totalSections ? { totalSections } : {}),
-      ...(readStep ? { readStep } : {}),
-      ...(backup ? { backup: true } : {}),
-      ...(jumpSeq ? { jumpSeq } : {}),
-      preview: [secTag, backup && "备用模型", modeNote].filter(Boolean).join(" · "),
-    };
-  }
-
-  if (stored?.mode === "reference_repair" || corr.matchedAttempt?.referenceRepair) {
-    return {
-      verdict: "reference_repair",
-      mode: "reference_repair",
-      ...(section ? { section } : {}),
-      ...(backup ? { backup: true } : {}),
-      ...(jumpSeq ? { jumpSeq } : {}),
-      preview: [secTag, "引用编号整理修复"].filter(Boolean).join(" · "),
-    };
-  }
-
-  if (stored?.mode === "preview" || outcome?.verdict === "coding_gate") {
-    const p = stored?.parsedReply?.kind === "preview" ? stored.parsedReply : undefined;
-    const label = p
-      ? (p.safe ? `阶段摘录通过（核实 ${p.facts?.length || 0} 条局部事实）` : "阶段摘录未通过")
-      : "编码阶段摘录复核";
-    return {
-      verdict: "preview",
-      mode: "preview",
-      ...(jumpSeq ? { jumpSeq } : {}),
-      preview: label,
-    };
-  }
-
-  if (stored?.parsedReply?.kind === "read_request") {
-    return {
-      verdict: "read_request",
-      mode: stored.mode,
-      ...(section ? { section } : {}),
-      ...(totalSections ? { totalSections } : {}),
-      ...(readStep ? { readStep } : {}),
-      ...(backup ? { backup: true } : {}),
-      ...(jumpSeq ? { jumpSeq } : {}),
-      preview: [secTag, `只读补查 ${stored.parsedReply.command}`].filter(Boolean).join(" · "),
-    };
-  }
-
-  if (stored?.parsedReply?.kind === "verdict") {
-    const v = stored.parsedReply;
-    if (v.passed) {
-      const refCount = outcome?.verdict === "passed" && outcome.refs.length ? outcome.refs.length : v.refs.length;
-      const basisNote = v.basis === "answer" ? "正文直接满足" : refCount ? `核实回执 ${refCount} 条` : "回执核验通过";
-      return {
-        verdict: "passed",
-        mode: stored.mode,
-        ...(section ? { section } : {}),
-        ...(totalSections ? { totalSections } : {}),
-        ...(readStep ? { readStep } : {}),
-        ...(backup ? { backup: true } : {}),
-        ...(jumpSeq ? { jumpSeq } : {}),
-        preview: [secTag, backup && "备用模型", totalSections && totalSections > 1 ? "本段通过" : "审计通过", basisNote].filter(Boolean).join(" · "),
-      };
-    }
-    const firstGap = v.missing[0] ? clip(v.missing[0].replace(/\s+/g, " "), 72) : "";
-    return {
-      verdict: "gaps",
-      mode: stored.mode,
-      ...(section ? { section } : {}),
-      ...(totalSections ? { totalSections } : {}),
-      ...(readStep ? { readStep } : {}),
-      ...(backup ? { backup: true } : {}),
-      ...(jumpSeq ? { jumpSeq } : {}),
-      preview: [secTag, `发现 ${v.missing.length} 项缺口${firstGap ? "：" + firstGap : ""}`].filter(Boolean).join(" · "),
-    };
-  }
-
-  // Fallback to correlated attempt & task_complete outcome (covers all historical sessions!).
   const att = corr.matchedAttempt;
-  if (att?.verdict === "passed" || (outcome?.verdict === "passed" && call.status === "returned")) {
-    const refCount = outcome?.verdict === "passed" ? outcome.refs.length : 0;
-    const basisNote = outcome?.verdict === "passed"
-      ? (outcome.basis === "answer" ? "正文直接满足" : refCount ? `核实回执 ${refCount} 条` : "回执核验通过")
-      : "";
-    return {
-      verdict: "passed",
-      mode: call.role === "precheck" ? "precheck" : "review",
-      ...(section ? { section } : {}),
-      ...(readStep ? { readStep } : {}),
-      ...(backup ? { backup: true } : {}),
-      ...(jumpSeq ? { jumpSeq } : {}),
-      preview: [secTag, backup && "备用模型", "审计通过", basisNote].filter(Boolean).join(" · "),
-    };
-  }
-
-  if (att?.verdict === "gaps" || outcome?.verdict === "gaps") {
-    const gaps = outcome?.verdict === "gaps" ? outcome.missing : [];
-    const firstGap = gaps[0] ? clip(gaps[0].replace(/\s+/g, " "), 72) : "";
-    const countLabel = gaps.length ? `退回补证 · ${gaps.length} 项缺口` : "发现证据缺口";
-    return {
-      verdict: "gaps",
-      mode: call.role === "precheck" ? "precheck" : "review",
-      ...(section ? { section } : {}),
-      ...(readStep ? { readStep } : {}),
-      ...(backup ? { backup: true } : {}),
-      ...(jumpSeq ? { jumpSeq } : {}),
-      preview: [secTag, `${countLabel}${firstGap ? "：" + firstGap : ""}`].filter(Boolean).join(" · "),
-    };
-  }
-
-  if (call.status === "failed" || call.status === "stopped" || outcome?.verdict === "unavailable") {
-    const reason = stored?.userError
-      || (outcome?.verdict === "unavailable" && outcome.missing[0] ? clip(outcome.missing[0], 72) : "");
-    return {
-      verdict: "unavailable",
-      mode: call.role === "precheck" ? "precheck" : "review",
-      ...(section ? { section } : {}),
-      ...(readStep ? { readStep } : {}),
-      ...(backup ? { backup: true } : {}),
-      ...(jumpSeq ? { jumpSeq } : {}),
-      preview: [secTag, backup && "备用模型", reason || "复核调用未完成"].filter(Boolean).join(" · "),
-    };
-  }
-
-  return {
-    mode: call.role === "precheck" ? "precheck" : "review",
+  const verdict = hostAuditVerdict(call, att, stored?.status);
+  const meta = {
+    mode: stored?.mode || (call.role === "precheck" ? "precheck" as const : "review" as const),
     ...(section ? { section } : {}),
+    ...(totalSections ? { totalSections } : {}),
     ...(readStep ? { readStep } : {}),
     ...(backup ? { backup: true } : {}),
     ...(jumpSeq ? { jumpSeq } : {}),
   };
+  const summary = (v: FlowCallSummary["verdict"], note: string): FlowCallSummary =>
+    ({ ...meta, verdict: v, preview: [secTag, backup && "备用模型", note].filter(Boolean).join(" · ") });
+
+  if (call.status === "running") {
+    const modeNote = stored?.mode === "reference_repair" ? "引用修复中"
+      : stored?.mode === "preview" ? "阶段摘录复核中"
+      : readStep ? `第 ${readStep} 次补读续审中` : "正在核对交付材料";
+    return summary("running", modeNote);
+  }
+
+  // A returned transport can still be rejected by the host parser or scope gate.
+  if (verdict === "unavailable") {
+    const reason = stored?.userError || (att?.failure && REVIEW_FAILURES[att.failure]) || "复核调用未完成";
+    return summary("unavailable", reason);
+  }
+  if (stored?.mode === "reference_repair" || att?.referenceRepair)
+    return { ...summary("reference_repair", "引用编号整理修复"), mode: "reference_repair" };
+
+  if (stored?.mode === "preview") {
+    const p = stored.parsedReply?.kind === "preview" ? stored.parsedReply : undefined;
+    const label = p ? (p.safe ? "模型建议展示阶段摘录（宿主验收未归档）" : "模型不建议展示阶段摘录") : "编码阶段摘录复核";
+    return { ...summary("preview", label), mode: "preview" };
+  }
+  if (stored?.parsedReply?.kind === "read_request")
+    return summary("read_request", `只读补查 ${stored.parsedReply.command}`);
+
+  if (verdict === "passed") {
+    const d = att?.hostDecision;
+    const n = Number.isSafeInteger(d?.refCount) && d!.refCount >= 0 ? d!.refCount : 0;
+    const note = d?.basis === "answer" ? "正文直接满足" : n ? `核实回执 ${n} 条` : "";
+    return summary("passed", [totalSections && totalSections > 1 ? "宿主接受本段判定" : "宿主接受审计通过判定", note].filter(Boolean).join(" · "));
+  }
+  if (verdict === "gaps") {
+    const count = att?.hostDecision?.missingCount;
+    return summary("gaps", Number.isSafeInteger(count) && count! > 0 ? `宿主判定 ${count} 项缺口` : "宿主判定证据缺口");
+  }
+  const v = stored?.parsedReply;
+  const modelNote = v?.kind === "verdict" ? (v.passed ? "模型返回通过" : "模型返回退回") : "调用已返回";
+  return summary("unknown", modelNote + " · 无确切宿主判定");
 }
 
 export async function buildFlowCallSummaries(
@@ -686,17 +611,18 @@ export async function buildFlowCallSummaries(
   const storedById = new Map<string, FlowAuditStored>();
   for (const row of auditRows) {
     try {
-      storedById.set(row.id, JSON.parse(row.data) as FlowAuditStored);
+      const saved = JSON.parse(row.data) as FlowAuditStored;
+      if (saved.id === row.id && saved.role === "audit") storedById.set(row.id, saved);
     } catch {}
   }
   const rows = shared.rows;
   const out: Record<string, FlowCallSummary> = {};
+  const attemptIndex = indexAuditAttempts(rows.filter(m => m.role === "tool").map(m => ({ seq: m.seq, attempts: m.diagnostics?.deliveryReview })));
   for (const call of calls) {
     if (call.role === "audit" || call.role === "precheck") {
       const stored = storedById.get(call.id);
-      const corr = findAuditSubmission(call, calls, rows);
-      const outcome = parseSubmissionToolOutcome(corr.toolRow);
-      out[call.id] = summarizeAuditCall(call, stored, corr, outcome);
+      const corr = findAuditSubmission(call, calls, rows, attemptIndex);
+      out[call.id] = summarizeAuditCall(call, stored, corr);
     } else if ((call.role === "planner" || call.role === "verifier") && !call.sessionId) {
       const hit = rows.find(
         (m) =>
@@ -731,7 +657,7 @@ export async function readFlowCallDetail(
   const isAdmin = viewer.role === "admin";
   const viewerCtx = { ownerId: rootSession.ownerId, viewerId: viewer.id };
 
-  const [flow, stored, shared, siblings, empTask] = await Promise.all([
+  const [flow, candidateStored, shared, siblings, empTask] = await Promise.all([
     readFlowCalls(store, rootId),
     store.object<FlowAuditStored>(flowAuditKind(rootId), callId).catch(() => undefined),
     store.sharedMessages(rootId).catch(() => ({ rows: [] as Readonly<Message>[] })),
@@ -741,6 +667,7 @@ export async function readFlowCallDetail(
 
   const call = flow.calls.find((c) => c.id === callId);
   if (!call) return undefined;
+  const stored = candidateStored?.id === call.id && candidateStored.role === "audit" ? candidateStored : undefined;
 
   const rows = shared.rows;
 
@@ -792,15 +719,17 @@ export async function readFlowCallDetail(
   }
 
   // Delivery audit / precheck flowCall
-  const corr = findAuditSubmission(call, flow.calls, rows);
-  const outcome = parseSubmissionToolOutcome(corr.toolRow);
-  const summaryMeta = summarizeAuditCall(call, stored, corr, outcome);
+  const attemptIndex = indexAuditAttempts(rows.filter(m => m.role === "tool").map(m => ({ seq: m.seq, attempts: m.diagnostics?.deliveryReview })));
+  const corr = findAuditSubmission(call, flow.calls, rows, attemptIndex);
+  // Overall submission outcome is separate from this call's decision.
+  const outcome = corr.matchedAttempt ? parseSubmissionToolOutcome(corr.toolRow) : undefined;
+  const summaryMeta = summarizeAuditCall(call, stored, corr);
 
   const stageById = new Map(siblings.filter((s) => s.phaseRole).map((s) => [s.id, s]));
   const rowBySeq = new Map<number, Readonly<Message>>();
   for (const r of rows) if (Number.isSafeInteger(r.seq)) rowBySeq.set(r.seq!, r);
 
-  const resolveRefMeta = (ref: string) => {
+  const resolveRefMeta = (ref: string): { ref: string; label: string; sessionId?: string; seq?: number; tool?: string } => {
     const [source, seqRaw] = String(ref || "").split("#");
     const seq = Number(seqRaw);
     if (source === "main" && Number.isSafeInteger(seq) && seq > 0) {
@@ -859,18 +788,7 @@ export async function readFlowCallDetail(
     sanitizeAttemptForViewer(a, isAdmin, viewerCtx, corr.attemptCallIds[idx]),
   );
 
-  const verifiedRefs = outcome?.verdict === "passed"
-    ? outcome.refs.map(resolveRefMeta)
-    : stored?.parsedReply?.kind === "verdict" && stored.parsedReply.passed
-      ? stored.parsedReply.refs.map(resolveRefMeta)
-      : [];
-
-  const missingGaps = outcome && (outcome.verdict === "gaps" || outcome.verdict === "unavailable") && outcome.missing.length
-    ? outcome.missing
-    : stored?.parsedReply?.kind === "verdict" && !stored.parsedReply.passed
-      ? stored.parsedReply.missing
-      : [];
-
+  const host = corr.matchedAttempt?.hostDecision;
   const section = stored?.section || corr.matchedAttempt?.section || call.section;
   const totalSections = stored?.totalSections;
   const readStep = stored?.readStep || corr.matchedAttempt?.read;
@@ -882,19 +800,13 @@ export async function readFlowCallDetail(
 
   const jumpSeq = corr.toolRow?.seq || corr.callRow?.seq || (Number.isFinite(call.anchor) && call.anchor > 0 ? call.anchor : undefined);
 
-  const resolvedOutcome = outcome
-    ? {
-        ...outcome,
-        refs: verifiedRefs,
-        missing: missingGaps,
-      }
-    : missingGaps.length || verifiedRefs.length
-      ? {
-          verdict: missingGaps.length ? ("gaps" as const) : ("passed" as const),
-          basis: stored?.parsedReply?.kind === "verdict" ? stored.parsedReply.basis : undefined,
-          refs: verifiedRefs,
-          missing: missingGaps,
-        }
+  const finalOutcome = outcome?.verdict === "passed" ? { ...outcome, refs: outcome.refs.map(resolveRefMeta) } : outcome;
+  const resolvedOutcome = summaryMeta.verdict === "passed" || summaryMeta.verdict === "gaps"
+    ? { verdict: summaryMeta.verdict, ...(host ? { basis: host.basis } : {}), refs: [] as ReturnType<typeof resolveRefMeta>[], missing: [] as string[],
+        ...(summaryMeta.verdict === "passed" && Number.isSafeInteger(host?.refCount) && host!.refCount >= 0 ? { refCount: host!.refCount } : {}),
+        ...(summaryMeta.verdict === "gaps" && Number.isSafeInteger(host?.missingCount) && host!.missingCount >= 0 ? { missingCount: host!.missingCount } : {}) }
+    : summaryMeta.verdict === "unavailable" && corr.matchedAttempt?.failure
+      ? { verdict: "unavailable" as const, refs: [], missing: [REVIEW_FAILURES[corr.matchedAttempt.failure] || "宿主未接受本次判定"] }
       : undefined;
 
   return {
@@ -931,6 +843,7 @@ export async function readFlowCallDetail(
       ...(rawCaveats?.length ? { caveats: rawCaveats } : {}),
       ...(mergedFiles.length ? { files: mergedFiles } : {}),
       outcome: resolvedOutcome,
+      ...(finalOutcome ? { finalOutcome } : {}),
     },
     ...(safeAttempt ? { attempt: safeAttempt } : {}),
     ...(safeAttempts.length ? { attempts: safeAttempts } : {}),
