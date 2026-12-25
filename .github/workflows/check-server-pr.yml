@@ -69,6 +69,7 @@ jobs:
           tests/audit-text-protocol.test.ts
           tests/delivery-review.test.ts
           tests/delivery-review-attempt-policy.test.ts
+          tests/delivery-review-default.test.ts
           tests/v1-features-integration.test.ts
           tests/delivery-diff.test.ts
           tests/interim-delivery.test.ts

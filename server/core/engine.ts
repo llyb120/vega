@@ -108,6 +108,7 @@ import { Context, estimate, ACP_GUIDE, sinceNewSession } from "./context";
 import { APPUSE_TOOLS } from "./appuse-tools";
 import { DesktopObservations } from "./desktop-observations";
 import { conversationHint, conversationIndex, conversationTip } from "./delivery-checkpoint";
+import { migrateDeliveryReviewDefaultOff } from "./delivery-review-policy";
 import { Employee, activeBlockingGate, formatMemoriesForPrompt, taskMemories, ended, isScheduleTemplate, taskSummary, canChainFrom, type EmployeeRuntime, type EmployeeTaskTriggerEvent, type Task } from "./employee";
 import { isAutoCleanableUnverified, searchMemories, recallMemories, type MemoryRecord } from "./memory";
 import { MEMORY_AUDIT_BATCH_SIZE, MemoryAuditor, type MemoryAuditEmployeeSnapshot } from "./memory-audit";
@@ -1187,6 +1188,7 @@ export class Engine {
 
   /** Load the vault key and budget before accepting turns. */
   static async create(store: Store, catalog: Catalog, chrome: Chrome) {
+    await migrateDeliveryReviewDefaultOff(store);
     const engine = new Engine(store, catalog, chrome);
     // Key files a crashed run left behind (KeyFiles removes them when a run ends).
     await rm(keyDir(store.files.root), { recursive: true, force: true });
@@ -4363,7 +4365,7 @@ export class Engine {
           // settings change during the verifier or during attachment collection.
           const deliveryReviewEnabled = worker && tools!.deliveryReview && session!.taskId &&
             reply.calls?.some(c => c.name === "task_complete" && offered.has(c.name))
-              ? (await worker.profile()).deliveryReviewEnabled !== false : undefined;
+              ? (await worker.profile()).deliveryReviewEnabled === true : undefined;
           return this.store.append(key, {
             ...redactMessage(replyWithoutDiag, redact),
             ...(deliveryReviewEnabled !== undefined && { deliveryReviewEnabled }),

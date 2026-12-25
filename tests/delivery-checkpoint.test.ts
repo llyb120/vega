@@ -31,6 +31,7 @@ async function fixture(t: TestContext) {
       models: Object.fromEntries(["main", "code", "review"].map(id => [id, { limit: { context: 128000, output: 8192 } }])) } },
   });
   const employee = await engine.employee.for((await engine.employee.create({ name: "Checkpoint", cwd: process.cwd() }, "owner")).id);
+  await employee.updateProfile(p => { p.deliveryReviewEnabled = true; });
   const toggle = (useNewScheduler: boolean) => employee.control({ action: "settings", useNewScheduler },
     undefined, true, undefined, { source: "ui_control", actorId: "owner" });
   const queue = async (text: string, parentTaskId?: string, relation = "follow_up") => {

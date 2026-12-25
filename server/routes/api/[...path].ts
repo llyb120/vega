@@ -1623,7 +1623,7 @@ export default defineEventHandler(async (event) => {
           ...(access.readOnly && { alerts: await botAlerts(store, base.id, user.id) }),
           // Read-only capability for older clients that still gate continuous chat on this field.
           ...(access.writable && { useNewScheduler: true }),
-          ...(canManage && { experimentalAlignment: experimentalAlignment === true, deliveryReviewEnabled: deliveryReviewEnabled !== false }),
+          ...(canManage && { experimentalAlignment: experimentalAlignment === true, deliveryReviewEnabled: deliveryReviewEnabled === true }),
           sleeping: Boolean(state.sleeping),
           ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
           ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),

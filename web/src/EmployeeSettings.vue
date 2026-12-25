@@ -22,8 +22,8 @@ const emit = defineEmits(["save", "toggle-sleep", "save-sleep-schedule", "copy",
 const experimentalAlignment = ref(false);
 const alignmentEnabled = (emp) => emp?.experimentalAlignment === true;
 let lastSyncedAlignment = false;
-const deliveryReviewEnabled = ref(true);
-const reviewEnabled = (emp) => emp?.deliveryReviewEnabled !== false;
+const deliveryReviewEnabled = ref(false);
+const reviewEnabled = (emp) => emp?.deliveryReviewEnabled === true;
 let lastSyncedReview = true;
 const draftName = ref("");
 const draftInstruction = ref("");
@@ -307,7 +307,7 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
           </div>
           <div class="alignment-choice delivery-review-choice">
             <label><input type="checkbox" v-model="deliveryReviewEnabled" :disabled="saving" /> 交付复核</label>
-            <p class="hint">默认开启。关闭后不调用独立交付复核模型，编码规划器、验证器和必要的安全、证据及确认检查仍保留。未经复核的交付会明确标记。</p>
+            <p class="hint">默认关闭。关闭时不调用独立交付复核模型，编码规划器、验证器和必要的安全、证据及确认检查仍保留。未经复核的交付会明确标记。</p>
             <p class="hint">保存后从下一次提交或重试起生效，不中断正在进行的复核。</p>
           </div>
           <div v-if="leaveConfirm" class="unsaved-bar" role="alert">

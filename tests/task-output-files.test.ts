@@ -29,6 +29,7 @@ async function fixture(t: TestContext, client = false) {
   await store.put("config", { scenes: { lightweight: ["fixture/model"] }, provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test", models: { model: { limit: { context: 128000, output: 8192 } } } } } });
   for (const user of [owner, guest, outsider]) await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", user.id, user.id, "x", "operator", 0, Date.now(), 0);
   const employee = await engine.employee.for((await engine.employee.create({ name: "Builder", cwd }, owner.id)).id);
+  await employee.updateProfile(p => { p.deliveryReviewEnabled = true; });
   const chat = await employee.chat(owner.id);
   const created = await employee.execute("", { action: "add", kind: "todo", text: "生成步骤产物并继续" });
   if (client) engine.localAgents.connect(owner.id, { clientId, instance: "a".repeat(32), name: "本机", cwd: "C:\\work", platform: "windows" });

@@ -306,6 +306,7 @@ for (const interrupted of [false, true]) {
     const { engine, store, views } = await fixture(t);
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
     const employee = await engine.employee.for((await engine.employee.create({ name: "Inventory" }, "owner")).id);
+    await employee.updateProfile(p => { p.deliveryReviewEnabled = true; });
     await employee.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "owner" });
     const items = Array.from({ length: 10 }, (_, i) => ({ id: "模块" + (i + 1) }));
     const result = "十个视图均已核实，模块10还支持按状态筛选。";
@@ -630,6 +631,7 @@ test("one shared browser phase drains two lookups, publishes both original recei
   const { engine, store, views } = await fixture(t);
   await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
   const employee = await engine.employee.for((await engine.employee.create({ name: "Pool" }, "owner")).id);
+  await employee.updateProfile(p => { p.deliveryReviewEnabled = true; });
   await employee.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "owner" });
   let main = 0, specialist = 0;
   const result = "已实查两个模块的筛选项";

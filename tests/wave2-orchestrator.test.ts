@@ -38,6 +38,7 @@ async function employeeFixture() {
   };
   const employee = new Employee(store, new Vault(store), runtime);
   employee.closed = true;
+  await employee.updateProfile(p => { p.deliveryReviewEnabled = true; });
   const created = await employee.execute("", { action: "add", kind: "todo", text: "明确要求先等待外部回应再实施开发并验证" });
   const id = created.value.id as string;
   const session = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: id, scene: "lightweight" });
@@ -75,6 +76,7 @@ async function engineFixture(cwd: string, extraConfig: Record<string, any> = {})
     ...extraConfig,
   });
   const employee = await engine.employee.for((await engine.employee.create({ name: "Wave2 Emp", cwd }, "owner")).id);
+  await employee.updateProfile(p => { p.deliveryReviewEnabled = true; });
   await workerOwner(store);
   const add = async (text: string, profile = "lightweight") => {
     const created = await employee.execute("", { action: "add", kind: "todo", text, profile });

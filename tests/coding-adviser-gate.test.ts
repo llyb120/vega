@@ -195,6 +195,7 @@ test("legacy resume after failed verifier and failed planner restores the saved 
   try {
     const employee=(await engine.employee.create({name:"fixture"},"owner")).id;
     const emp=await engine.employee.for(employee);
+    await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
     const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"实现示例",workKind:"coding"});
     const root=await store.newSession({taskId:id,ownerId:"owner",employeeId:employee,asyncCoordinator:true,codingAdvisersV1:true,codingDesignV2:true});
     const user="保留原始输入，用户原文也可能提到上次结果。";
@@ -272,6 +273,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
     await store.put("config",{model:"p/test",scenes:{lightweight:["p/test"],coding:["p/test"],...roles},
       provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:Object.fromEntries(["test","review"].map(k=>[k,{modalities:{input:["text"]},limit:{context:128000,output:8192}}]))}}});
     const emp=await engine.employee.for((await engine.employee.create({name:"例",cwd:dir}, "owner")).id);
+    await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
     const chat=await emp.chat("owner");
     let firstPacket="", manuallyResumed=false;
@@ -519,6 +521,7 @@ test("ui_polish decouples from planner/verifier, preserves coding main proofs, i
       },
     });
     const emp = await engine.employee.for((await engine.employee.create({ name: "UI精调测试", cwd: dir }, "owner")).id);
+    await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
 
     // 1. In an already-coding task before planning, delegate(scene="ui_polish") does NOT trigger planner, whereas real code writes still require planner
