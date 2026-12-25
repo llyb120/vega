@@ -378,7 +378,7 @@ function onScroll() {
   const current = version, first = messages.value[0]?.seq;
   void loadOlder().then(() => { if (current === version && messages.value[0]?.seq !== first) onScroll(); });
 }
-async function exportSession(mode) {
+async function exportSession() {
   if (!canExport() || exporting.value || !record.value) return;
   const sessionId = props.sessionId;
   if (!sessionId || record.value.session?.id !== sessionId) return;
@@ -386,10 +386,9 @@ async function exportSession(mode) {
   exporting.value = true;
   const link = document.createElement("a");
   try {
-    const experts = mode === "experts";
-    const url = exportUrl(sessionId) + (experts ? "?diagnostics=1" : "");
+    const url = exportUrl(sessionId) + "?diagnostics=include";
     // Lightweight GET pre-check validates auth & session existence without buffering or timing out the stream.
-    const check = await fetch(url + (experts ? "&check=1" : "?check=1"), { method: "GET", credentials: "same-origin" });
+    const check = await fetch(url + "&check=1", { method: "GET", credentials: "same-origin" });
     if (!check.ok) {
       const reason =
         check.status === 401 ? "登录状态已失效，请重新登录"
@@ -400,7 +399,7 @@ async function exportSession(mode) {
     }
     if (sessionId !== props.sessionId || !canExport() || record.value?.session?.id !== sessionId) return;
     link.href = url;
-    link.download = experts ? safeExportName(sessionId).replace(/^vega-session-/, "vega-experts-") : safeExportName(sessionId);
+    link.download = safeExportName(sessionId);
     document.body.append(link);
     link.click();
   } catch (e) {
@@ -579,8 +578,7 @@ onBeforeUnmount(() => { sessionReads.cancel(); flowDetailAbort?.abort(); version
       <button v-if="stages.length > 1" type="button" class="sm" :aria-pressed="flowOpen" title="切换右侧执行流程树" aria-label="切换执行流程树" @click="flowOpen = !flowOpen"><Icon name="graph" :size="14" /><span class="hide-mobile">流程树</span><span class="stage-badge">{{ stages.length }}</span></button>
       <button v-if="debug && !selectedFlowCallId" type="button" class="sm" :aria-pressed="raw" :aria-label="raw ? '整理视图' : '原始消息'" @click="raw = !raw"><Icon name="code" :size="14" /><span class="hide-mobile">{{ raw ? '整理视图' : '原始消息' }}</span></button>
     </div>
-    <button v-if="debug || admin" type="button" class="sm" :disabled="exporting || !record" title="导出该会话的全部记录（JSON）" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" /><span>{{ exporting ? '导出中…' : '导出' }}<span v-if="!exporting" class="hide-mobile">会话</span></span></button>
-    <button v-if="(debug || admin) && record && !session?.phaseParent && !session?.stageSource" type="button" class="sm" :disabled="exporting" title="导出规划器、验证器和交付复核的诊断记录。可能含业务内容，分享前请检查。" aria-label="导出专家诊断（JSON）" @click="exportSession('experts')"><Icon name="download" :size="14" /><span>专家诊断</span></button>
+    <button v-if="debug || admin" type="button" class="sm" :disabled="exporting || !record" title="导出会话（JSON）；根会话含专家诊断，分享前请检查" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" /><span>{{ exporting ? '导出中…' : '导出' }}<span v-if="!exporting" class="hide-mobile">会话</span></span></button>
     <button type="button" class="sm" :disabled="busy || flowCallBusy" title="刷新记录" aria-label="刷新记录" @click="onRefreshClick"><Icon name="refresh" :size="14" /><span class="hide-mobile">刷新记录</span></button>
   </PageHeader>
   <div class="session-body">
@@ -610,7 +608,7 @@ onBeforeUnmount(() => { sessionReads.cancel(); flowDetailAbort?.abort(); version
     />
     <template v-else>
     <p v-if="errorsOnly && errorSummary" class="callout info session-note" role="status">已加载记录中有{{ errorSummary }}</p>
-    <p class="callout info session-note"><Icon name="lock" :size="14" /><span>只读执行记录；如需补充、审批或续做，请返回这位热心市民的工作区。这里不能输入或重放操作。<template v-if="debug || admin">导出该会话截至导出时的全部原始消息、阶段索引、工具参数与本地路径，分享前请脱敏；图片仅保留引用。</template></span></p>
+    <p class="callout info session-note"><Icon name="lock" :size="14" /><span>只读执行记录；如需补充、审批或续做，请返回这位热心市民的工作区。这里不能输入或重放操作。<template v-if="debug || admin">导出含原始消息、工具参数与本地路径，图片仅保留引用。根会话还包含脱敏的专家诊断；文件仍可能含业务内容，分享前请检查。</template></span></p>
     <dl v-if="debug && session" class="debug-metadata"><dt>Session ID</dt><dd>{{ session.id }}</dd><dt>热心市民 / 任务</dt><dd>{{ session.employeeId }} / {{ session.taskId || '沟通会话' }}</dd><dt>会话场景</dt><dd>{{ session.scene || 'lightweight' }}</dd><dt>执行位置</dt><dd>{{ session.localAgent ? (session.clientName || session.clientId) : '服务端' }} · {{ session.cwd }}</dd></dl>
     <div v-if="error" class="banner error" role="alert">
       <span>{{ error }}</span>

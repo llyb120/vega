@@ -142,27 +142,16 @@ test("frontend export uses native streaming download endpoint without props.api 
   await state.exportSession();
   assert.deepEqual(paths, ["/debug/sessions/session-fixture?limit=60"], "export must not invoke 30s-bounded props.api");
   assert.equal(state.fetches.length, 1);
-  assert.equal(state.fetches[0].url, "/api/debug/sessions/session-fixture/export?check=1");
+  assert.equal(state.fetches[0].url, "/api/debug/sessions/session-fixture/export?diagnostics=include&check=1");
   assert.equal(state.fetches[0].init.method, "GET");
   assert.equal(state.fetches[0].init.credentials, "same-origin");
   assert.equal(state.links.length, 1);
-  assert.equal(state.links[0].href, "/api/debug/sessions/session-fixture/export");
+  assert.equal(state.links[0].href, "/api/debug/sessions/session-fixture/export?diagnostics=include");
   assert.equal(state.links[0].download, "vega-session-session-fixture.json");
   assert.equal(state.links[0].clicked, true);
   assert.equal(state.links[0].removed, true);
   assert.equal(state.exporting.value, false);
   assert.equal(state.messages.value.length, 60, "export does not alter displayed messages");
-});
-
-test("expert diagnostics explicitly use their own preflight, attachment and download name", async () => {
-  const state = mount(async () => fixture());
-  await state.refresh();
-  await state.exportSession("experts");
-  assert.equal(state.fetches[0].url, "/api/debug/sessions/session-fixture/export?diagnostics=1&check=1");
-  assert.equal(state.links[0].href, "/api/debug/sessions/session-fixture/export?diagnostics=1");
-  assert.equal(state.links[0].download, "vega-experts-session-fixture.json");
-  assert.equal(state.links[0].clicked, true);
-  assert.match(source, /aria-label="导出专家诊断（JSON）"/);
 });
 
 test("frontend export state is isolated from refresh busy state during live SSE updates", async () => {
@@ -202,7 +191,8 @@ test("export is admin/debug-only, disabled until loaded, and reports HTTP/click/
   await state.exportSession();
   assert.equal(state.links.length, 0);
   assert.match(source, /<button v-if="debug \|\| admin"[^>]*:disabled="exporting \|\| !record"[^>]*aria-label="导出会话（JSON）"[^>]*@click="exportSession"/);
-  assert.match(source, /<template v-if="debug \|\| admin">导出该会话截至导出时的全部原始消息、阶段索引、工具参数与本地路径，分享前请脱敏；图片仅保留引用。<\/template>/);
+  assert.ok(!source.includes('aria-label="导出专家诊断（JSON）"'), "one export action");
+  assert.match(source, /根会话还包含脱敏的专家诊断；文件仍可能含业务内容，分享前请检查/);
   assert.match(appSource, /<EmployeeSessionView[^>]*:admin="isAdmin"/);
 
   for (const [label, opts, expected] of [

@@ -103,50 +103,53 @@ function attempt(a: any) {
     elapsedMs: natural(a.elapsedMs), firstOutputMs: natural(a.firstOutputMs), firstTextMs: natural(a.firstTextMs), thinkingMs: natural(a.thinkingMs), httpStatus: natural(a.httpStatus) };
 }
 
-export function createExpertExport(store: Store, root: Session, canRead: (child: Session) => Promise<boolean>, gzip = false) {
-  const aborter = new AbortController(), signal = aborter.signal;
-  async function* chunks() {
-    if (root.phaseParent || root.stageSource) throw Error("Root session required");
-    const { calls, truncated } = await readFlowCalls(store, root.id);
-    const selected = calls.filter(c => c.role === "planner" || c.role === "verifier" || c.role === "audit");
-    let bytes = 0, budgetOmissions = 0, unavailableCalls = 0;
-    yield JSON.stringify({ schema: "vega.expert-diagnostics", version: 1, rootSessionId: id(root.id),
-      coverage: { kind: "bounded_persisted_records_not_provider_replay", callIndexLimit: FLOW_MAX, callIndexTruncated: truncated,
-        auditInputChars: 48000, auditReplyChars: 32000, auditHistoryTurns: 16, auditHistoryTotalChars: 36000,
-        advisorTurnsPerRun: MAX_TURNS, advisorCharsPerMessage: ADVISER_CHARS, detailByteLimit: MAX_BODY_BYTES,
-        omitted: ["private_reasoning","system_prompts","provider_payloads","tool_parameters","files_and_images"],
-        notice: "仅含已保存且可归属的可见内容；旧记录可能缺失或截断。不保证业务内容匿名，分享前请检查。" } }).slice(0,-1) + ',"calls":[';
-    for (const [index, c] of selected.entries()) {
-      signal.throwIfAborted();
-      let detail;
-      if (bytes >= MAX_BODY_BYTES) detail = unavailable("export_detail_budget");
-      else if (c.receipt) detail = unavailable("historical_receipt_only");
-      else if (c.role === "audit") {
-        const row = await store.object<FlowAuditStored>(flowAuditKind(root.id), c.id);
-        detail = auditDetail(row?.role === "audit" && row.id === c.id ? row : undefined);
-      } else detail = await advisorDetail(store, root, c, canRead);
-      const size = Buffer.byteLength(JSON.stringify(detail));
-      if (bytes + size > MAX_BODY_BYTES) { detail = unavailable("export_detail_budget"); bytes = MAX_BODY_BYTES; }
-      else bytes += size;
-      if (detail.coverage === "unavailable") unavailableCalls++;
-      if ("reason" in detail && detail.reason === "export_detail_budget") budgetOmissions++;
-      yield (index ? "," : "") + JSON.stringify({ index, callId: id(c.id), role: c.role,
-        at: natural(c.at), parentSeq: natural(c.anchor), endedAt: natural(c.endedAt),
-        elapsedMs: c.endedAt && c.endedAt >= c.at ? c.endedAt-c.at : undefined, retry: c.retry === true,
-        status: choice(c.status, ["running","returned","failed","stopped","no_result","planned","reviewed","gaps"]), detail });
-    }
+// Shared, bounded JSON stream: request the same redacted records in either export format.
+export async function* expertExportChunks(store: Store, root: Session, canRead: (child: Session) => Promise<boolean>, signal: AbortSignal) {
+  signal.throwIfAborted();
+  if (root.phaseParent || root.stageSource) throw Error("Root session required");
+  const { calls, truncated } = await readFlowCalls(store, root.id);
+  const selected = calls.filter(c => c.role === "planner" || c.role === "verifier" || c.role === "audit");
+  let bytes = 0, budgetOmissions = 0, unavailableCalls = 0;
+  yield JSON.stringify({ schema: "vega.expert-diagnostics", version: 1, rootSessionId: id(root.id),
+    coverage: { kind: "bounded_persisted_records_not_provider_replay", callIndexLimit: FLOW_MAX, callIndexTruncated: truncated,
+      auditInputChars: 48000, auditReplyChars: 32000, auditHistoryTurns: 16, auditHistoryTotalChars: 36000,
+      advisorTurnsPerRun: MAX_TURNS, advisorCharsPerMessage: ADVISER_CHARS, detailByteLimit: MAX_BODY_BYTES,
+      omitted: ["private_reasoning","system_prompts","provider_payloads","tool_parameters","files_and_images"],
+      notice: "仅含已保存且可归属的可见内容；旧记录可能缺失或截断。不保证业务内容匿名，分享前请检查。" } }).slice(0,-1) + ',"calls":[';
+  for (const [index, c] of selected.entries()) {
     signal.throwIfAborted();
-    // Receipts do not always contain call IDs. Keep independent exact root/seq references, never pair by time.
-    const evidence = await store.flowReceiptRows(root.id, Number.MAX_SAFE_INTEGER, ATTEMPT_ROWS + 1);
-    const receipts = evidence.slice(0,ATTEMPT_ROWS).flatMap(r => {
-      let attempts; try { attempts = JSON.parse(r.reviews || "[]"); } catch { return []; }
-      return Array.isArray(attempts) && attempts.length ? [{ parentSeq: Number(r.seq), attempts: attempts.slice(0,ATTEMPTS_PER_ROW).map(attempt),
-        truncated: attempts.length > ATTEMPTS_PER_ROW }] : [];
-    });
-    yield '],"submissionReceipts":' + JSON.stringify(receipts) + ',"summary":' + JSON.stringify({ indexedCalls: selected.length,
-      unavailableCalls, budgetOmissions, receiptRowsLimit: ATTEMPT_ROWS, receiptRowsTruncated: evidence.length > ATTEMPT_ROWS }) + '}';
+    let detail;
+    if (bytes >= MAX_BODY_BYTES) detail = unavailable("export_detail_budget");
+    else if (c.receipt) detail = unavailable("historical_receipt_only");
+    else if (c.role === "audit") {
+      const row = await store.object<FlowAuditStored>(flowAuditKind(root.id), c.id);
+      detail = auditDetail(row?.role === "audit" && row.id === c.id ? row : undefined);
+    } else detail = await advisorDetail(store, root, c, canRead);
+    const size = Buffer.byteLength(JSON.stringify(detail));
+    if (bytes + size > MAX_BODY_BYTES) { detail = unavailable("export_detail_budget"); bytes = MAX_BODY_BYTES; }
+    else bytes += size;
+    if (detail.coverage === "unavailable") unavailableCalls++;
+    if ("reason" in detail && detail.reason === "export_detail_budget") budgetOmissions++;
+    yield (index ? "," : "") + JSON.stringify({ index, callId: id(c.id), role: c.role,
+      at: natural(c.at), parentSeq: natural(c.anchor), endedAt: natural(c.endedAt),
+      elapsedMs: c.endedAt && c.endedAt >= c.at ? c.endedAt-c.at : undefined, retry: c.retry === true,
+      status: choice(c.status, ["running","returned","failed","stopped","no_result","planned","reviewed","gaps"]), detail });
   }
-  const src = Readable.from(chunks(), { objectMode: false });
+  signal.throwIfAborted();
+  // Receipts do not always contain call IDs. Keep independent exact root/seq references, never pair by time.
+  const evidence = await store.flowReceiptRows(root.id, Number.MAX_SAFE_INTEGER, ATTEMPT_ROWS + 1);
+  const receipts = evidence.slice(0,ATTEMPT_ROWS).flatMap(r => {
+    let attempts; try { attempts = JSON.parse(r.reviews || "[]"); } catch { return []; }
+    return Array.isArray(attempts) && attempts.length ? [{ parentSeq: Number(r.seq), attempts: attempts.slice(0,ATTEMPTS_PER_ROW).map(attempt),
+      truncated: attempts.length > ATTEMPTS_PER_ROW }] : [];
+  });
+  yield '],"submissionReceipts":' + JSON.stringify(receipts) + ',"summary":' + JSON.stringify({ indexedCalls: selected.length,
+    unavailableCalls, budgetOmissions, receiptRowsLimit: ATTEMPT_ROWS, receiptRowsTruncated: evidence.length > ATTEMPT_ROWS }) + '}';
+}
+
+export function createExpertExport(store: Store, root: Session, canRead: (child: Session) => Promise<boolean>, gzip = false) {
+  const aborter = new AbortController();
+  const src = Readable.from(expertExportChunks(store, root, canRead, aborter.signal), { objectMode: false });
   const stream = gzip ? src.pipe(createGzip()) : src;
   if (stream !== src) src.on("error", e => stream.destroy(e));
   return { stream, abort() { aborter.abort(); src.destroy(); if (stream !== src) stream.destroy(); } };

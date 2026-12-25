@@ -87,7 +87,7 @@ import { CLIENT_BODY_LIMIT } from "../../core/client-socket";
 import { installBrowserExtension } from "../../core/local-extension";
 import { assert, filterAsync, id, object, type Obj } from "../../core/util";
 import { Context } from "../../core/context";
-import { createExpertExport, expertExportName } from "../../core/expert-export";
+import { createExpertExport, expertExportChunks, expertExportName } from "../../core/expert-export";
 import { createSessionExportStream, safeExportFilename } from "../../core/session-export";
 import { loadTaskBrief } from "../../core/phase-context";
 import { maskedConfig, mergeSecrets, modelEntries } from "../../core/config";
@@ -874,9 +874,11 @@ export default defineEventHandler(async (event) => {
         const narrator = session.groupId && !session.employeeId && !session.taskId
           ? (await engine.groups.get(session.groupId))?.narrator?.session : undefined;
         check(session.employeeId || session.taskId || narrator === session.id, 404, "Debug session not found");
-        const experts = getRequestURL(event).searchParams.get("diagnostics") === "1";
+        const query = getRequestURL(event).searchParams;
+        const experts = query.get("diagnostics") === "1"; // Keep the standalone v1 API.
+        const combined = query.get("diagnostics") === "include" && !session.phaseParent && !session.stageSource;
         if (experts) check(!session.phaseParent && !session.stageSource, 404, "Expert diagnostics require the root session");
-        if (getRequestURL(event).searchParams.get("check") === "1") {
+        if (query.get("check") === "1") {
           return { ok: true };
         }
         setHeader(event, "Content-Type", "application/json; charset=utf-8");
@@ -888,9 +890,18 @@ export default defineEventHandler(async (event) => {
           setHeader(event, "Content-Encoding", "gzip");
           setHeader(event, "Vary", "Accept-Encoding");
         }
+        const canReadChild = (child: Session) => auth.canDebugDialog(user, child);
         const exported = experts
-          ? createExpertExport(store, session, child => auth.canDebugDialog(user, child), useGzip)
-          : createSessionExportStream(engine, session, { canWrite: false, gzip: useGzip });
+          ? createExpertExport(store, session, canReadChild, useGzip)
+          : createSessionExportStream(engine, session, {
+            canWrite: false, gzip: useGzip,
+            // Raw phase transcripts must never bypass the diagnostic section's root/viewer boundaries.
+            canReadPhase: async child => child.phaseParent === session.id && child.stageSource === session.id &&
+              child.ownerId === session.ownerId && child.employeeId === session.employeeId && child.taskId === session.taskId &&
+              child.groupId === session.groupId && child.taskGroupId === session.taskGroupId &&
+              child.botUserId === session.botUserId && await canReadChild(child),
+            ...(combined && { expertDiagnostics: signal => expertExportChunks(store, session, canReadChild, signal) }),
+          });
         event.node.res.once("close", () => exported.abort());
         return exported.stream;
       }

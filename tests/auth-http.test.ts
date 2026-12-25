@@ -577,7 +577,18 @@ test(
         const { session: foreignSession } = await ok(chatPath, "GET", undefined, a);
         const detail = `/debug/sessions/${foreignSession.id}`;
         const history = await Store.open(db);
+        let phaseId: string;
         try {
+          const root = await history.session(employeeSession.id);
+          const link = { cwd: dir, taskId: root.taskId, ownerId: root.ownerId, employeeId: root.employeeId,
+            phaseParent: root.id, stageSource: root.id, phaseRole: "planner" as const };
+          const phase = await history.phaseStage(root, "planner", "planner", "synthetic/test-model", 1, "fixture-planner");
+          phaseId = phase.id;
+          await history.append(phase.id, {role: "user", text: "same-scope child fixture"});
+          const foreignPhase = await history.newSession({...link, botUserId: "another-viewer"});
+          await history.append(foreignPhase.id, {role: "user", text: "must-not-export-foreign-child"});
+          const missingId = "00000000000-00000002-00000000-0000-4000-8000-000000000002";
+          await history.save("flow-call:" + root.id, missingId, {id:missingId, role:"audit", at:2, anchor:2, status:"returned"});
           await history.append(foreignSession.id, { role: "user", text: "Alice's private debug fixture" });
           await history.append(foreignSession.id, { role: "tool", name: "fixture", text: "stored tool output" });
         } finally {
@@ -616,21 +627,38 @@ test(
         assert.equal(exportHead.status, 405);
         await exportHead.arrayBuffer();
         assert.equal((await ok(detail + "/export?check=1", "GET", undefined, admin)).ok, true);
-        const diagRoute = "/debug/sessions/" + employeeSession.id + "/export?diagnostics=1";
-        for (const suffix of ["", "&check=1"]) {
-          assert.equal((await req(diagRoute + suffix)).r.status, 401);
-          assert.equal((await req(diagRoute + suffix,"GET",undefined,a)).r.status, 403);
-          assert.equal((await req("/debug/sessions/" + legacy.id + "/export?diagnostics=1" + suffix,"GET",undefined,admin)).r.status, 404);
+        const route = "/debug/sessions/" + employeeSession.id + "/export";
+        const combinedRoute = route + "?diagnostics=include", diagRoute = route + "?diagnostics=1";
+        for (const mode of ["1", "include"]) {
+          for (const suffix of ["", "&check=1"]) {
+            const query = "?diagnostics=" + mode + suffix;
+            assert.equal((await req(route + query)).r.status, 401);
+            assert.equal((await req(route + query,"GET",undefined,a)).r.status, 403);
+            assert.equal((await req("/debug/sessions/" + legacy.id + "/export" + query,"GET",undefined,admin)).r.status, 404);
+          }
         }
-        assert.equal((await ok(diagRoute + "&check=1", "GET", undefined, admin)).ok, true);
+        assert.deepEqual(await ok(combinedRoute + "&check=1", "GET", undefined, admin), {ok:true});
+        assert.deepEqual(await ok(diagRoute + "&check=1", "GET", undefined, admin), {ok:true});
         const diag = await req(diagRoute, "GET", undefined, admin);
         assert.equal(diag.r.status, 200);
         assert.match(diag.r.headers.get("content-disposition")!, /vega-experts-/);
-        assert.equal(diag.value.calls[0].detail.reply.text, "fixture conclusion");
-        assert.doesNotMatch(JSON.stringify(diag.value), /must-not-export/);
-        const ordinary = await ok("/debug/sessions/" + employeeSession.id + "/export", "GET", undefined, admin);
+        assert.equal(diag.value.calls.find((c: any) => c.callId === exportId).detail.reply.text, "fixture conclusion");
+        assert.ok(diag.value.calls.some((c: any) => c.detail.reason === "no_exact_call_record"));
+        const {r: download, value: combined} = await req(combinedRoute, "GET", undefined, admin);
+        assert.equal(download.status, 200);
+        assert.match(download.headers.get("content-disposition")!, /vega-session-/);
+        assert.equal(combined.phaseTranscripts[phaseId][0].text, "same-scope child fixture");
+        assert.doesNotMatch(JSON.stringify(combined), /must-not-export/);
+        const {expertDiagnostics, exportedAt, ...originalFields} = combined;
+        assert.deepEqual(expertDiagnostics, diag.value);
+        const ordinary = await ok(route, "GET", undefined, admin);
         assert.ok(ordinary.session && Array.isArray(ordinary.messages));
-        assert.equal(ordinary.schema, undefined);
+        assert.deepEqual(originalFields, (({exportedAt, ...rest}) => rest)(ordinary));
+        const childRoute = "/debug/sessions/" + phaseId + "/export";
+        const child = await ok(childRoute + "?diagnostics=include", "GET", undefined, admin);
+        assert.equal(child.session.id, phaseId);
+        assert.equal(child.expertDiagnostics, undefined);
+        assert.equal((await req(childRoute + "?diagnostics=1", "GET", undefined, admin)).r.status, 404);
         assert.equal((await req(detail + "/delete", "POST", {}, admin)).r.status, 404);
         assert.equal((await req(detail + "/messages", "POST", { text: "must not run" }, admin)).r.status, 404);
         assert.equal((await req(`/sessions/${foreignSession.id}/delete`, "POST", {}, admin)).r.status, 404);
