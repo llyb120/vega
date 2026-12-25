@@ -152,6 +152,18 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         bot.experimentalAlignment = false; await nextTick();
         bot.experimentalAlignment = true; await nextTick();
         check(experiment().checked && saveButton.disabled, 'passive alignment refresh is clean');
+        const progressive = () => document.querySelector('.progressive-query-choice input');
+        check(progressive() && !progressive().checked && saveButton.disabled, 'gradual query is default off');
+        progressive().click(); await nextTick();
+        saveButton.click(); await nextTick();
+        check(draft.experimentalProgressiveQuery === true && !('experimentalAlignment' in draft) && !('deliveryReviewEnabled' in draft), 'save only gradual query switch');
+        bot.experimentalProgressiveQuery = true; await nextTick();
+        check(progressive().checked && saveButton.disabled, 'saved gradual query survives profile refresh');
+        progressive().click(); await nextTick();
+        saveButton.click(); await nextTick();
+        check(draft.experimentalProgressiveQuery === false && !('experimentalAlignment' in draft), 'gradual query can independently disable');
+        bot.experimentalProgressiveQuery = false; await nextTick();
+        check(!progressive().checked && saveButton.disabled, 'gradual query stays off on refresh');
         const review = () => document.querySelector('.delivery-review-choice input');
         check(review() && !review().checked && saveButton.disabled, 'unset and new Bots default delivery review to off');
         review().click(); await nextTick();

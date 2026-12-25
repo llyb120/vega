@@ -1220,6 +1220,7 @@ export class Providers {
           current.meta.latest = persisted.latest;
         }
         current.meta.sections = persisted?.sections;
+        if (typeof persisted?.progressiveQueryDispatch === "boolean") current.meta.progressiveQueryDispatch = persisted.progressiveQueryDispatch;
         current.hydrated = true;
         current.savedJson = JSON.stringify({
           snapshots: Object.fromEntries(current.snapshots),
@@ -1238,9 +1239,9 @@ export class Providers {
     const { anchor } = dynamicBoundaryAnchor(messages);
     return current.snapshots.has(anchor);
   }
-  async dynamicPromptPersisted(store: Store, session: string, messages: Message[], text: string, notice = "", mcpCatalog?: string, sections?: DynamicSections, principles?: { frozen: string; current: string }) {
+  async dynamicPromptPersisted(store: Store, session: string, messages: Message[], text: string, notice = "", mcpCatalog?: string, sections?: DynamicSections, principles?: { frozen: string; current: string }, progressiveQueryDispatch?: boolean) {
     const current = await this.hydrateDynamicEntry(store, session);
-    const result = attachDynamic(messages, text, current.snapshots, notice, mcpCatalog, current.meta, sections, principles);
+    const result = attachDynamic(messages, text, current.snapshots, notice, mcpCatalog, current.meta, sections, principles, progressiveQueryDispatch);
     const updated = current;
     const record = {
       snapshots: Object.fromEntries(updated.snapshots),

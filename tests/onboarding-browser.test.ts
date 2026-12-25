@@ -140,5 +140,11 @@ test("real application entry, onboarding controls and authorized settings paths 
       const result = await browserFixtureResult(browser, origin + "/.tmp/" + basename(dir) + "/index.html", join(dir,"chrome-"+width), { width, height: 900, timeoutMs: 55000 });
       assert.equal(result, "PASS " + width);
     }
-  } finally { await server.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally {
+    await server.close();
+    // Chromium's auxiliary processes can finish profile writes just after
+    // the browser exits. Match the bounded cleanup used by other real-browser
+    // fixtures; persistent deletion errors still fail the test.
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });
