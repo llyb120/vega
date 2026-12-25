@@ -1,4 +1,5 @@
 <script setup vapor>
+import { ordinaryDeliveryBody } from "../../shared/delivery-receipt-marker";
 import { finalChatNoticeBody } from "../../shared/chat-version-cards";
 import { availableChatStickerImage } from "../../shared/employee-stickers";
 import { stepOutputTitle } from "../../shared/step-output.js";
@@ -132,7 +133,9 @@ const receipt = computed(() => {
 // (including deletion) but don't label an accepted partial result as complete.
 const deliveryLabel = (id, status) => {
   const task = taskInfoOf(id);
-  if (status !== "done" || props.message.tasks?.[0]?.id !== id) return taskLabel(task?.status === status ? task : status);
+  if (status !== "done" || props.message.tasks?.[0]?.id !== id ||
+      !(props.message.delivery || props.message.archiveRow?.delivery) ||
+      !(props.message.deliveryQuality || receipt.value || props.message.deliveryVersion)) return taskLabel(task?.status === status ? task : status);
   const partial = props.message.deliveryQuality === "partial" || receipt.value?.partial;
   const review = props.message.deliveryReviewStatus || props.message.deliveryVersion?.status;
   if (["skipped_by_setting", "skipped_low_risk"].includes(review)) return (partial ? "部分交付" : "已交付") + "·未复核";
@@ -159,8 +162,9 @@ const bodyText = computed(() => {
     if (text === marker.trim()) text = "";
     else if (text?.endsWith(marker)) text = text.slice(0, -marker.length);
   }
-  return text;
+  return ordinaryDeliveryBody(m,text);
 });
+const ordinaryTailHidden = computed(() => ordinaryDeliveryBody(props.message, chatReceiptText(props.message)) !== chatReceiptText(props.message));
 const replyExpanded = ref(false);
 const longDeliveryReceipt = computed(() => {
   const m = props.message;
@@ -352,6 +356,7 @@ const bubbleSegments = computed(() => {
     m.role !== "assistant" ||
     m.error ||
     m.delivery ||
+    ordinaryTailHidden.value ||
     m.deliveryVersion ||
     isHistoryVersionCard.value ||
     legacyOutput.value ||
