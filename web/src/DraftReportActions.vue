@@ -19,7 +19,7 @@ const label = computed(() => {
   if (!v) return props.draft?.version ? "阶段稿 · 待确认" : "草稿 · 未验收";
   const name = "V" + v.number + " " + deliveryVersionKindLabel(v.number, v.status);
   return name + " · " + deliveryVersionStatusLabel(v.status) +
-    (["final","accepted","unverified"].includes(v.status) ? "" : " · 未验收");
+    (["final","accepted","unverified","skipped_by_setting"].includes(v.status) ? "" : " · 未验收");
 });
 let pending;
 function reset() {

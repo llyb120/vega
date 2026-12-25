@@ -209,6 +209,13 @@ export type Message = {
   /** Immutable snapshot offered to a human; not an execution or approval grant. */
   interimVersion?: string;
   deliveryVersion?: import("../../shared/delivery-version-history").DeliveryVersionRef;
+  /** Host-owned requirement interpretation identity; never accepts a user/tool-provided version. */
+  requirementNoticeVersion?: import("../../shared/chat-version-cards").RequirementNoticeVersion;
+  /** API-only projection of version peers from the same already-authorized source chat. */
+  chatVersionPeers?: import("../../shared/chat-version-cards").ChatVersionPeer[];
+  chatVersionManifest?: import("../../shared/delivery-version-history").DeliveryVersionRef[];
+  chatVersionAlias?:string;
+
   /** Historical non-final delivery versions merged in place inside one chat message. */
   deliveryVersionHistory?: import("../../shared/delivery-version-history").DeliveryVersionEntry[];
   /** True once the deliverable version family has settled (e.g., final delivery published). */
@@ -1783,6 +1790,19 @@ export class Store {
       const m = this.parseMessage(row);
       if (match(m)) return m;
     }
+  }
+  /** Select only task notice candidates for the requested chat families. The session
+   * has already been authorized by the caller; no worker/private conversation is joined. */
+  async chatVersionNotices(key: string, taskIds: readonly string[]): Promise<Message[]> {
+    if (!taskIds.length) return [];
+    const list = taskIds.map(()=>"?").join(",");
+    const topic = this.json("$.topicTaskId");
+    const first = this.db.dialect === "sqlite" ? "json_extract(data,'$.tasks[0].id')" : "JSON_UNQUOTE(JSON_EXTRACT(data,'$.tasks[0].id'))";
+    const version = this.json("$.deliveryVersion"), requirement = this.json("$.requirementNoticeVersion");
+    return (await this.all(`SELECT seq,data FROM messages WHERE session=? AND actor='$task-notice'
+      AND COALESCE(${topic},${first}) IN (${list})
+      AND (${version} IS NOT NULL OR ${requirement} IS NOT NULL OR ${this.json("$.text")} LIKE '**需求理解 · V%')
+      ORDER BY seq`,key,...taskIds)).map(r=>this.parseMessage(r));
   }
   /** The message a sender already stored under its idempotency key (actorId + clientMessageId). */
   async clientMessage(key: string, actor: string, client: string) {

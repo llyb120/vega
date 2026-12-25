@@ -1,4 +1,5 @@
 <script setup vapor>
+import { finalChatNoticeBody } from "../../shared/chat-version-cards";
 import { availableChatStickerImage } from "../../shared/employee-stickers";
 import { stepOutputTitle } from "../../shared/step-output.js";
 import MessageText from "./MessageText.vue";
@@ -20,7 +21,7 @@ import { taskLabel, taskTone, shortTime } from "./task-status";
 import { cleanTaskTitle, taskDisplayTitle } from "./conversation";
 import { chainEdgeLabel } from "../../shared/task-chain";
 import PressMention from "./PressMention.vue";
-import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
+import { canPreviewHtml, deliveryVersionPath, exportTitleOf } from "./export-meta.js";
 import { previewHtml } from "./html-preview.js";
 import { taskExportMarkdown } from "./task-result-format.js";
 import { exportResult } from "./export-result.js";
@@ -105,7 +106,7 @@ function onStickerError(event) {
   }
 }
 const mine = computed(() => props.message.role === "user" && (!props.message.author || props.message.author.id === props.viewerId));
-const source = computed(() => props.quotable && quoteOf(props.message));
+const source = computed(() => props.quotable && currentVersionVisible.value && quoteOf(props.message));
 const replyLabel = computed(() => props.message.author ? "回复" : "引用");
 const quoteName = computed(() => props.message.quote?.author?.name || (props.message.quote?.role === "user" ? "我" : props.name));
 // Earlier step outputs were saved inside the chat body; present them as cards without rewriting history.
@@ -159,22 +160,24 @@ const longDeliveryReceipt = computed(() => {
   const m = props.message;
   return m.role === "assistant" && !!m.delivery && (m.conclusion === "success" || !!m.deliveryQuality) && !m.error && !m.streaming;
 });
-const receiptParts = computed(() => {
-  const body = String(bodyText.value || "");
-  const action = longDeliveryReceipt.value ? body.indexOf("\n\n**下一步**：") : -1;
+function splitReceiptBody(text, terminalReceipt) {
+  const body = String(text || "");
+  const action = terminalReceipt ? body.indexOf("\n\n**下一步**：") : -1;
   // Keep the host's canonical next action (and following caveats) visible.
-  // The full original stays in bodyText for copying/export and history.
+  // The full original stays in bodyText/activeVersionBody for copy and history.
   return action > 0 && body.length > 800
     ? { lead: body.slice(0, action), tail: body.slice(action + 2) }
     : { lead: body, tail: "" };
-});
+}
+const receiptParts = computed(() => splitReceiptBody(bodyText.value, longDeliveryReceipt.value));
 const longReply = computed(() => {
   const m = props.message;
   return m.role === "assistant" && (longDeliveryReceipt.value || !m.delivery && !m.deliveryVersion) && !m.error && !m.streaming &&
     !legacyOutput.value && receiptParts.value.lead.length > 800;
 });
-const isHistoryVersionCard = computed(() => isHistoryDeliveryVersionMessage(props.message));
-const versionEntries = computed(() => (isHistoryVersionCard.value ? entriesFromMessage(props.message) : []));
+const versionCard = computed(() => props.message.chatVersionCard);
+const isHistoryVersionCard = computed(() => Boolean(versionCard.value) || isHistoryDeliveryVersionMessage(props.message));
+const versionEntries = computed(() => versionCard.value?.entries || (isHistoryVersionCard.value ? entriesFromMessage(props.message) : []));
 const selectedVersionId = ref("");
 watch(() => [props.message?.seq, props.message?.clientMessageId], () => { replyExpanded.value = false; });
 watch(() => `${props.message?.seq ?? ""}\0${props.message?.clientMessageId ?? ""}`, () => { selectedVersionId.value = ""; });
@@ -188,12 +191,42 @@ const activeVersionIndex = computed(() => {
   return list.length - 1;
 });
 const activeVersion = computed(() => (activeVersionIndex.value >= 0 ? versionEntries.value[activeVersionIndex.value] : null));
+const currentVersionVisible = computed(() => !versionCard.value ||
+  (activeVersion.value?.id === versionCard.value.latestId && !props.message.chatVersionPeerOnly));
+const requirementCard = computed(() => versionCard.value?.kind === "requirement");
+const historicalMedia = computed(() => currentVersionVisible.value ? null : activeVersion.value?.media);
 const activeVersionSettled = computed(() => Boolean(activeVersion.value?.settled || props.message.deliveryVersionSettled));
-const activeVersionKind = computed(() => (activeVersion.value ? deliveryVersionKindLabel(activeVersion.value.number, activeVersion.value.status) : ""));
-const activeVersionStatusText = computed(() => (activeVersion.value ? deliveryVersionStatusLabel(activeVersion.value.status, activeVersionSettled.value) : ""));
-const activeVersionStatusTone = computed(() => (activeVersion.value ? deliveryVersionStatusTone(activeVersion.value.status, activeVersionSettled.value) : "neutral"));
+const activeVersionKind = computed(() => requirementCard.value ? "需求理解" : (activeVersion.value ? deliveryVersionKindLabel(activeVersion.value.number, activeVersion.value.status) : ""));
+const activeVersionStatusText = computed(() => requirementCard.value ? (currentVersionVisible.value ? "最新版" : "历史版本") : (activeVersion.value ? deliveryVersionStatusLabel(activeVersion.value.status, versionCard.value ? false : activeVersionSettled.value) : ""));
+const activeVersionStatusTone = computed(() => requirementCard.value ? "info" : (activeVersion.value ? deliveryVersionStatusTone(activeVersion.value.status, versionCard.value ? false : activeVersionSettled.value) : "neutral"));
 const activeVersionOriginalStatus = computed(() => (activeVersion.value ? deliveryVersionStatusLabel(activeVersion.value.status, false) : ""));
-const activeVersionBody = computed(() => (activeVersion.value ? displayDeliveryVersionBody(activeVersion.value.text, activeVersionSettled.value) : ""));
+const activeVersionBody = computed(() => {
+  const v=activeVersion.value;
+  if(!v)return "";
+  if(requirementCard.value)return String(v.text||"").replace(/^\*\*需求理解 · V\d+\*\*\s*/, "");
+  if(v.manifestOnly)return "此版正文保存在交付历史中，可查看对应版本。";
+  if(versionCard.value && ["final","accepted","unverified","skipped_by_setting"].includes(v.status)) {
+    // The version-card header already labels this receipt. Do not remove a
+    // similarly named title from the actual report or double-strip history.
+    return currentVersionVisible.value ? finalChatNoticeBody(bodyText.value,props.message.deliveryVersion) : v.text;
+  }
+  return displayDeliveryVersionBody(v.text, activeVersionSettled.value);
+});
+// Terminal notices now live inside the latest-position card. Preserve the
+// ordinary receipt's long-summary/next-action UI on the selected exact version.
+const terminalVersionReceipt = computed(() => Boolean(versionCard.value && activeVersion.value &&
+  !activeVersion.value.manifestOnly && ["final","accepted","unverified","skipped_by_setting"].includes(activeVersion.value.status)));
+const versionReceiptParts = computed(() => splitReceiptBody(activeVersionBody.value, terminalVersionReceipt.value));
+const longVersionReceipt = computed(() => terminalVersionReceipt.value && versionReceiptParts.value.lead.length > 800);
+const versionExpanded = ref(false);
+watch(() => activeVersion.value?.id, () => { versionExpanded.value = false; });
+function selectVersionFromJump(event) {
+  const seq=event.detail?.seq;
+  if(!Number.isSafeInteger(seq))return;
+  const entry=versionEntries.value.findLast(v=>v.seq===seq);
+  if(entry)selectedVersionId.value=entry.id===versionEntries.value.at(-1)?.id?"":entry.id;
+}
+
 
 function stepVersion(delta) {
   const list = versionEntries.value;
@@ -217,7 +250,7 @@ function stepVersion(delta) {
 
 const copyableText = computed(() => {
   if (isHistoryVersionCard.value && activeVersion.value) {
-    const heading = "**" + formatDeliveryVersionHeading(activeVersion.value.number, activeVersion.value.status, activeVersionSettled.value) + "**";
+    const heading = requirementCard.value ? "**需求理解 · V"+activeVersion.value.number+"**" : "**" + formatDeliveryVersionHeading(activeVersion.value.number, activeVersion.value.status, activeVersionSettled.value) + "**";
     return [heading, activeVersionBody.value].filter(Boolean).join("\n\n").trim();
   }
   return String(props.message.delivery ? bodyText.value : props.message.displayText || props.message.text || "").trim();
@@ -266,12 +299,12 @@ const versionLink = computed(() => {
   const message = props.message;
   const version = isHistoryVersionCard.value ? activeVersion.value : message.deliveryVersion;
   const taskId = message.tasks?.[0]?.id || message.topicTaskId;
-  if (props.hideDeliveryVersions || message.role !== "assistant" || !version?.id || !taskId ||
+  if (requirementCard.value || archiveRow.value && !props.reportApi || props.hideDeliveryVersions || message.role !== "assistant" || !version?.id || !taskId ||
       !Number.isSafeInteger(version.number) || version.number < 1 || statusOf({ id: taskId }) === "deleted") return null;
   return { taskId, versionId: version.id, number: version.number };
 });
 const quickActions = computed(() => {
-  if (!props.quotable || props.message.role !== "assistant" || !Array.isArray(props.message.quickActions)) return [];
+  if (!currentVersionVisible.value || !props.quotable || props.message.role !== "assistant" || !Array.isArray(props.message.quickActions)) return [];
   return props.message.quickActions.filter((action) => action && typeof action.label === "string" && typeof action.command === "string" && action.label.trim() && action.command.trim());
 });
 const quickActionUsed = ref(false);
@@ -399,15 +432,44 @@ const archiveEmployeeId = computed(() => {
   return (!props.message.author || props.message.author.kind === "employee") ? props.employeeId : "";
 });
 const archiveBase = computed(() => filesArchiveBase(archiveEmployeeId.value, archiveTaskId.value));
-const canExport = computed(() => reportReceipt.value && (!!exportMarkdown.value || canLazyLoadExport.value));
-const canPreview = computed(() => reportReceipt.value && (canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
+const versionDetail = ref(null), versionReadError = ref(""), versionReadBusy = ref(false);
+let versionReadRequest;
+function resetVersionRead() {
+  versionReadRequest?.abort();
+  versionReadRequest=undefined;
+  versionDetail.value=null;
+  versionReadError.value="";
+  versionReadBusy.value=false;
+}
+watch([()=>activeVersion.value?.id,linkedTaskId,archiveEmployeeId,()=>props.groupId],resetVersionRead,{flush:"sync"});
+onBeforeUnmount(resetVersionRead);
+const exactVersionPath=computed(()=>versionLink.value && archiveEmployeeId.value ?
+  deliveryVersionPath({employeeId:archiveEmployeeId.value,taskId:versionLink.value.taskId,groupId:props.groupId},versionLink.value.versionId):"");
+const canReadExactVersion=computed(()=>Boolean(props.reportApi && exactVersionPath.value && (!currentVersionVisible.value||archiveRow.value)));
+async function readExactVersion(){
+  if(!canReadExactVersion.value||versionReadBusy.value)return;
+  const path=exactVersionPath.value, wanted=activeVersion.value?.id;
+  if(versionDetail.value){versionDetail.value=null;return;}
+  const request=versionReadRequest=new AbortController();
+  versionReadBusy.value=true;versionReadError.value="";
+  try{
+    const detail=await props.reportApi(path,"GET",undefined,{signal:request.signal});
+    if(request.signal.aborted)return;
+    if(detail?.id!==wanted||path!==exactVersionPath.value)throw Error("原版本已不可见");
+    versionDetail.value=detail;
+  }catch(error){if(!request.signal.aborted)versionReadError.value=error?.message||"读取版本失败";}
+  finally{if(versionReadRequest===request){versionReadBusy.value=false;versionReadRequest=undefined;}}
+}
+
+const canExport = computed(() => currentVersionVisible.value && reportReceipt.value && (!!exportMarkdown.value || canLazyLoadExport.value));
+const canPreview = computed(() => currentVersionVisible.value && reportReceipt.value && (canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
 const exportTitle = computed(() => exportTitleOf(linkedTask.value?.text || props.message.tasks?.[0]?.title));
 // Delivery bubbles contain a short receipt. Fetch the full report and its current
 // annotation version only when requested, including for historical messages.
 const reportTask = ref(null), initialImage = ref(null);
 const canReviewReport = computed(() => {
   const snapshot = linkedTaskSnapshot.value;
-  return props.reportApi && props.employeeId && props.message.delivery && snapshot?.id &&
+  return currentVersionVisible.value && props.reportApi && props.employeeId && props.message.delivery && snapshot?.id &&
     (snapshot.status === "done" || receipt.value) && statusOf(snapshot) === "done";
 });
 // Use the live task for the labels and the bound reply. Earlier messages
@@ -415,7 +477,7 @@ const canReviewReport = computed(() => {
 const answering = ref(false), answeredNotice = ref(""), choiceError = ref("");
 const choiceTask = computed(() => {
   const m = props.message;
-  if (archiveRow.value || (isHistoryVersionCard.value && (activeVersionSettled.value || activeVersion.value?.seq !== m.seq)) || !m.taskNoticeId || !props.reportApi || !props.employeeId || m.role !== "assistant" ||
+  if (!currentVersionVisible.value || archiveRow.value || (isHistoryVersionCard.value && !requirementCard.value && (activeVersionSettled.value || activeVersion.value?.seq !== m.seq)) || !m.taskNoticeId || !props.reportApi || !props.employeeId || m.role !== "assistant" ||
       answeredNotice.value === m.taskNoticeId || linkedTaskSnapshot.value?.status !== "waiting") return;
   const t = taskInfoOf(linkedTaskId.value);
   if (!inlineTaskAssist(t) || !(props.groupId ? t.canApprove : props.canAnswer) ||
@@ -441,7 +503,7 @@ const acceptingInterim = ref(false), acceptedVersion = ref(""), interimError = r
 const activeInterimVersion = computed(() => (isHistoryVersionCard.value ? activeVersion.value?.interimVersion : props.message.interimVersion));
 const canReviewDraft = computed(() => {
   const t = linkedTask.value;
-  if (!t?.unverifiedDraftVersion || !["waiting", "review_paused"].includes(t.status) ||
+  if (!currentVersionVisible.value || !t?.unverifiedDraftVersion || !["waiting", "review_paused"].includes(t.status) ||
       linkedTaskSnapshot.value?.status !== t.status || t.canControl === false || t.canDecideFinalOffer === false) return false;
   if (isHistoryVersionCard.value && (activeVersionSettled.value || activeVersionIndex.value !== versionEntries.value.length - 1)) return false;
   const version = versionLink.value?.versionId;
@@ -451,11 +513,11 @@ const canReviewDraft = computed(() => {
 const draftVersion = computed(() => {
   if (!versionLink.value) return;
   const version = isHistoryVersionCard.value ? activeVersion.value : props.message.deliveryVersion;
-  if (version && !["final","accepted","unverified"].includes(version.status)) return version;
+  if (version && (!currentVersionVisible.value || !["final","accepted","unverified","skipped_by_setting"].includes(version.status))) return version;
 });
 const offered = computed(() => {
   const t = linkedTask.value, v = activeInterimVersion.value;
-  return props.reportApi && v && props.message.progress && t?.interimDelivery?.version === v && !t?.interimDelivery?.previewOnly &&
+  return currentVersionVisible.value && props.reportApi && v && props.message.progress && t?.interimDelivery?.version === v && !t?.interimDelivery?.previewOnly &&
     ["running", "waiting"].includes(t.status) && (props.groupId ? t.canControl : props.canAcceptInterim) && acceptedVersion.value !== v;
 });
 async function acceptInterim() {
@@ -649,7 +711,7 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <article ref="cardEl" class="chat-message" :class="[mine ? 'user' : 'assistant', { continued, authored: !!message.author }, groupPosClass]" :data-message-seq="message.seq" tabindex="-1">
+  <article ref="cardEl" class="chat-message" :class="[mine ? 'user' : 'assistant', { continued, authored: !!message.author }, groupPosClass]" :data-message-seq="message.seq" tabindex="-1" @vega-select-version="selectVersionFromJump">
     <span v-if="!mine && continued" class="chat-avatar spacer" aria-hidden="true"></span>
     <span v-else-if="!mine" class="chat-avatar-wrap">
       <button v-if="openAuthor" type="button" class="chat-avatar author-link" :aria-label="groupId ? '在群里 @' + sender.name + ' 对话' : '打开和 ' + sender.name + ' 的聊天'" :title="groupId ? '在群里 @' + sender.name + ' 对话' : '打开和 ' + sender.name + ' 的聊天'" @click="emit('author', sender.id)"><PressMention :name="sender.name" :disabled="!pressable" @press="emit('mention', $event)"><EmployeeAvatar :employee-id="sender.id" :name="sender.name" :avatar="sender.avatar" /></PressMention></button>
@@ -665,7 +727,7 @@ onBeforeUnmount(() => {
         <button v-if="copyableText" type="button" class="chat-reply" :class="{ done: copied }" :aria-label="copied ? '已复制' : '复制消息'" :title="copied ? '已复制' : '复制'" @click="copyMessage"><Icon :name="copied ? 'check' : 'copy'" :size="13" /><span class="reply-label">{{ copied ? '已复制' : '复制' }}</span></button>
         <button v-if="canRefill" type="button" class="chat-reply" aria-label="重新编辑这条消息" title="回填到输入框重新编辑" @click="emit('refill', message)"><Icon name="edit" :size="13" /><span class="reply-label">重新编辑</span></button>
         <button v-if="source" type="button" class="chat-reply" :aria-label="replyLabel + '这条消息'" :title="replyLabel" @click="emit('quote', source)"><Icon name="reply" :size="13" /><span class="reply-label">{{ replyLabel }}</span></button>
-        <button v-if="rememberable && !mine && message.text" type="button" class="chat-reply" :class="{ done: rememberState === 'saved' }" :disabled="rememberState !== 'idle'" :aria-busy="rememberState === 'saving'" :aria-label="rememberState === 'saved' ? '已记住这句' : '记住这句'" :title="rememberState === 'saved' ? '已记住' : '记住这句'" @click="onRememberClick"><span v-if="rememberState === 'saving'" class="spinner mini-spinner" aria-hidden="true"></span><Icon v-else :name="rememberState === 'saved' ? 'check' : 'memory'" :size="13" /><span class="reply-label">{{ rememberState === 'saving' ? '保存中…' : rememberState === 'saved' ? '已记住' : '记住' }}</span></button>
+        <button v-if="currentVersionVisible && rememberable && !mine && message.text" type="button" class="chat-reply" :class="{ done: rememberState === 'saved' }" :disabled="rememberState !== 'idle'" :aria-busy="rememberState === 'saving'" :aria-label="rememberState === 'saved' ? '已记住这句' : '记住这句'" :title="rememberState === 'saved' ? '已记住' : '记住这句'" @click="onRememberClick"><span v-if="rememberState === 'saving'" class="spinner mini-spinner" aria-hidden="true"></span><Icon v-else :name="rememberState === 'saved' ? 'check' : 'memory'" :size="13" /><span class="reply-label">{{ rememberState === 'saving' ? '保存中…' : rememberState === 'saved' ? '已记住' : '记住' }}</span></button>
       </div>
       <button v-if="message.quote" type="button" class="chat-quote" :aria-label="'跳转到 ' + quoteName + ' 的消息：' + message.quote.text" @click="emit('jump', message.quote.seq)"><Icon name="reply" :size="12" /><strong>{{ quoteName }}</strong><span>{{ message.quote.text }}</span></button>
       <div v-if="message.taskRefs?.length" class="chat-task-refs">
@@ -706,7 +768,7 @@ onBeforeUnmount(() => {
         <div v-if="groupId && message.historicalRead && message.groupEvent === 'reply'" class="chat-receipt" role="note">
           <Icon name="clock" :size="14" />历史任务记录 · 本轮未重新实测
         </div>
-        <div v-if="receipt" class="chat-receipt" :class="{ partial: receipt.partial }">
+        <div v-if="receipt && currentVersionVisible" class="chat-receipt" :class="{ partial: receipt.partial }">
           <Icon :name="receipt.partial ? 'alert' : 'check'" :size="14" />{{ receipt.label }}
           <span v-if="message.files?.length">{{ message.files.length }} 个文件</span>
           <span v-if="message.preview?.url">网页预览</span>
@@ -735,7 +797,13 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div v-if="activeVersionBody" class="chat-vh-body">
-            <MessageText :text="activeVersionBody" :archive-base="archiveBase" />
+            <div :class="['chat-reply-fold', { collapsed: longVersionReceipt && !versionExpanded }]">
+              <MessageText :text="versionReceiptParts.lead" :archive-base="archiveBase" :report="!requirementCard" :annotate-image="canReviewReport ? openReport : undefined" />
+            </div>
+            <button v-if="longVersionReceipt" class="chat-bubble-link chat-report-toggle" type="button" :aria-expanded="versionExpanded" @click="versionExpanded = !versionExpanded">
+              {{ versionExpanded ? "收起正文" : `展开正文 · ${versionReceiptParts.lead.length} 字符` }}
+            </button>
+            <MessageText v-if="versionReceiptParts.tail" :text="versionReceiptParts.tail" :archive-base="archiveBase" :report="true" :annotate-image="canReviewReport ? openReport : undefined" />
           </div>
         </div>
         <template v-else-if="bodyText">
@@ -752,9 +820,9 @@ onBeforeUnmount(() => {
             <Icon name="tasks" :size="13" />{{ task.title }}
           </span>
         </div>
-        <img v-for="(image, index) in message.images || []" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" title="点击查看大图" loading="lazy" decoding="async" @click="openImageFromEvent($event, $event.currentTarget.closest('.chat-bubble'))" />
-        <FileCard v-for="(file, index) in message.files || []" :key="'f' + index" :file="file" :annotate-image="canReviewReport ? openReport : undefined" />
-        <PreviewCard v-if="message.preview" :preview="message.preview" />
+        <img v-for="(image, index) in (currentVersionVisible ? message.images : historicalMedia?.images) || []" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" title="点击查看大图" loading="lazy" decoding="async" @click="openImageFromEvent($event, $event.currentTarget.closest('.chat-bubble'))" />
+        <FileCard v-for="(file, index) in (currentVersionVisible ? message.files : historicalMedia?.files) || []" :key="'f' + index" :file="file" :annotate-image="canReviewReport ? openReport : undefined" />
+        <PreviewCard v-if="currentVersionVisible ? message.preview : historicalMedia?.preview" :preview="currentVersionVisible ? message.preview : historicalMedia?.preview" />
         <template v-if="showStepLink && stepOutput">
           <FileCard v-for="(file, index) in stepOutput.files || []" :key="'sf' + (file.url || file.blobId || index)" :file="file" />
           <PreviewCard v-if="stepOutput.preview" :preview="stepOutput.preview" />
@@ -772,11 +840,20 @@ onBeforeUnmount(() => {
         <button v-if="offered" type="button" class="chat-bubble-link" :disabled="acceptingInterim" @click="acceptInterim">接受这版并停止补证</button>
         <p v-if="interimError" class="chat-export-error" role="alert">{{ interimError }}</p>
         <div v-if="hasBubbleLinks" class="chat-bubble-links">
-          <button v-if="versionLink" type="button" class="chat-bubble-link chat-version-link" @click="emit('task', versionLink.taskId, { view: 'artifacts', versionId: versionLink.versionId })">
+          <button v-if="versionLink && !archiveRow" type="button" class="chat-bubble-link chat-version-link" @click="emit('task', versionLink.taskId, { view: 'artifacts', versionId: versionLink.versionId })">
             <Icon name="layers" :size="14" />
             <span class="chat-link-text">查看第 {{ versionLink.number }} 版</span>
             <Icon name="right" :size="13" />
           </button>
+          <button v-if="canReadExactVersion" type="button" class="chat-bubble-link" :disabled="versionReadBusy" @click="readExactVersion">
+            <Icon name="file" :size="14" />{{ versionDetail ? "收起本版全文" : versionReadBusy ? "正在读取…" : "查看本版全文与附件" }}
+          </button>
+          <p v-if="versionReadError" role="alert">{{ versionReadError }}</p>
+          <div v-if="versionDetail?.id === activeVersion?.id" class="chat-vh-body">
+            <MessageText :text="versionDetail.text" report :archive-base="archiveBase" />
+            <a v-for="(file, index) in versionDetail.files || []" :key="index" class="chat-bubble-link"
+              :href="'/api' + exactVersionPath + '/files/' + index" :download="file.name">{{ file.name }}</a>
+          </div>
           <button v-if="showStepLink" type="button" class="chat-bubble-link chat-step-output" :aria-label="'查看步骤产物：' + (stepLinkLabel || '任务详情')" :disabled="!canOpenStep && (!loadStepOutput || stepLoading)" @click="openStep">
             <Icon name="file" :size="13" />
             <span class="chat-link-text">步骤产物<template v-if="stepOutput.step"> · 第 {{ stepOutput.step }} 步</template>：{{ stepLinkLabel }}<template v-if="!canOpenStep && stepLoading">（正在读取…）</template></span>
@@ -798,7 +875,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-      <img v-if="sticker && allBubblesShown" :key="stickerIdentity + sticker.src" :data-sticker-message="stickerIdentity" class="chat-sticker" :src="sticker.src" :alt="sticker.alt" width="112" height="112"
+      <img v-if="sticker && currentVersionVisible && allBubblesShown" :key="stickerIdentity + sticker.src" :data-sticker-message="stickerIdentity" class="chat-sticker" :src="sticker.src" :alt="sticker.alt" width="112" height="112"
         loading="lazy" decoding="async" @error="onStickerError" />
       <StepOutput v-if="!hideStepOutput && stepOutput && !showStepLink" :output="stepOutput" :readonly="!!archiveRow" :archive-base="archiveBase" :employee-id="employeeId" :task-id="linkedTaskId" :group-id="groupId || linkedTask?.group?.groupId" :initially-open="!!loadedStep" />
       <p v-if="!hideStepOutput && stepError" class="chat-step-error" role="alert">{{ stepError }}</p>

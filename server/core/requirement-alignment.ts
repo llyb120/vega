@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { taskDialogSource } from "./bot-sharing";
 import type { EmployeeProfile, Task } from "./employee";
 import type { Message, Session, Store } from "./store";
@@ -168,4 +169,29 @@ export function validateDecision(assist: Obj | undefined) {
     options.filter(o => o.recommended === true).length === 1 &&
     !options.some(o => o.partialDelivery || o.waiveSteps) && !assist?.credential && !assist?.fields &&
     !assist?.multiSelect && assist?.allowCustom !== false, "需求分歧请给出至少两个方向，推荐一项，允许自填。审批、凭据和部分交付请走原流程");
+}
+
+/** Pure host identity; excludes mutable user revision so a supplement can update
+ * the existing understanding, but binds the execution frame and retired generation. */
+export function requirementNoticeVersion(employee:string, task:Task, version:RequirementVersion, generation?:string) {
+  const family=createHash("sha256").update(JSON.stringify([employee,task.id,task.owner?.token,task.group?.groupId,
+    task.workSession,generation,task.runSeq,task.cycleBoundaryAt,task.cycleBoundarySeq,"requirement-notice"])).digest("hex");
+  const text=version.question ? undefined : [
+    "**需求理解 · V"+version.version+"**",
+    version.goal && "**目标**　"+version.goal,
+    version.finding && "**判断**　"+version.finding,
+    version.constraints && "**限制**　"+version.constraints,
+    version.assumptions && "**待确认假设**　"+version.assumptions,
+    version.acceptance && "**验收方式**　"+version.acceptance,
+    version.counterexample && "**容易漏掉**　"+version.counterexample,
+    version.change && "**本次调整**　"+version.change,
+    version.preview && "**先交付**　"+version.preview,
+  ].filter(Boolean).join("\n\n");
+  return {family,number:version.version,id:family+":"+version.version,...(text&&{text})};
+}
+/** Historical notices can be recognized by their exact original host fingerprint,
+ * never by a markdown heading or a version number by itself. */
+export function legacyUnderstandingNoticeId(employee:string,task:Task,version:RequirementVersion){
+  return createHash("sha256").update(JSON.stringify([employee,task.id,task.runSeq,task.cycleBoundaryAt,task.cycleBoundarySeq,
+    "alignment",[version.revision,version.version,"understanding"]])).digest("hex");
 }

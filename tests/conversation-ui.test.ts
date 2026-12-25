@@ -8,7 +8,7 @@ import { createChatHistory, mergeMessages } from "../web/src/chat-history.js";
 import { turnStats, formatTokens, formatDuration, employeeChatMessages, continuesPrevious, chatCardVisibility, hasChatArtifactTarget, messageTaskId, taskAccentColor, cleanTaskTitle, taskDisplayTitle } from "../web/src/conversation.js";
 import { attachmentPayload, clearAttachments, isImage, useAttachmentInput } from "../web/src/attachments.js";
 import { createOutboxStore, useOutbox } from "../web/src/use-outbox.js";
-import { foldDeliveryVersionMessages } from "../shared/delivery-version-history";
+import { foldChatVersionCards } from "../shared/chat-version-cards";
 import { useStickBottom } from "../web/src/use-stick-bottom.js";
 
 test("TurnProcess tooltip displays net input and each cache bucket exactly once", () => {
@@ -38,7 +38,7 @@ function mount(api: any = async () => ({ messages: [], running: false }), crypto
     transcript: ref(null), listEl: ref(null), input: ref(null), busy: ref(false), uploading: ref(false), artifactSession: ref(""),
     props: { employeeId: "fixture", api, composer: reactive({ text: "", attachments: [], quote: undefined, taskRefs: [] }) },
     employeeChatMessages, continuesPrevious, chatCardVisibility, attachmentPayload, clearAttachments, isImage, mergeMessages,
-    foldDeliveryVersionMessages, activeTag: ref(""), useOutbox, sharedOutboxStore: outboxStore, useStickBottom, seenSeq: () => 0, markSeen: () => {},
+    foldChatVersionCards, activeTag: ref(""), useOutbox, sharedOutboxStore: outboxStore, useStickBottom, seenSeq: () => 0, markSeen: () => {},
   };
   const methods = vm.runInNewContext([
     between("const draft = computed", "const visible ="),

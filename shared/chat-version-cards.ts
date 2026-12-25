@@ -1,0 +1,215 @@
+import {
+  deliveryVersionFamilyKey, deliveryVersionTaskId, entriesFromMessage, foldDeliveryVersionMessages,
+  hasValidDeliveryVersion, isFinalDeliveryVersionStatus, formatDeliveryVersionHeading, type FoldDeliveryVersionOptions,
+  type DeliveryVersionRef,
+} from "./delivery-version-history";
+
+/** Host-issued identity; a version number alone never identifies a task frame. */
+export type RequirementNoticeVersion = { family: string; number: number; id: string; text?:string };
+type VisibleMedia = {files?:Row[];images?:Row[];preview?:Row};
+export type ChatVersionEntry = {
+  id: string; number: number; status?: string; text: string; seq?: number; at?: number;
+  kind: "requirement" | "delivery"; revisionFamily?: string; deliverableId?: string;
+  interimVersion?: string; settled?: boolean; manifestOnly?: boolean; media?:VisibleMedia;
+};
+type Row = Record<string, any>;
+export type ChatVersionPeer = {
+  seq: number; at?: number; updatedAt?: number; role: "assistant"; text?: string; topicTaskId: string;
+  taskNoticeId?: string; author?: { kind: string; id: string; name?: string };
+  tasks?: {id:string;title:string;status?:string}[];
+  requirementNoticeVersion?: RequirementNoticeVersion; deliveryVersion?: DeliveryVersionRef;
+  deliveryVersionHistory?: ReturnType<typeof entriesFromMessage>; deliveryVersionSettled?: boolean;
+  interimVersion?: string; progress?:boolean; delivery?:boolean; decisionSeq?:number;
+  deliveryQuality?:string; deliveryReviewStatus?:string;
+  chatVersionManifest?: DeliveryVersionRef[]; media?:VisibleMedia; chatVersionAlias?:string;
+};
+
+export function chatVersionKind(row: Row): "requirement" | "delivery" | undefined {
+  if (!row || row.role !== "assistant" || row.notice || row.stepOutput || row.groupChoice || !deliveryVersionTaskId(row)) return;
+  const v = row.requirementNoticeVersion;
+  if (v && typeof v.family === "string" && v.family && typeof v.id === "string" && v.id && Number.isSafeInteger(v.number) && v.number > 0) return "requirement";
+  if (hasValidDeliveryVersion(row.deliveryVersion) || row.deliveryVersionHistory?.some(hasValidDeliveryVersion)) return "delivery";
+}
+
+export function chatVersionKey(row: Row): string {
+  const kind = chatVersionKind(row);
+  if (!kind) return "";
+  const scope = row.archiveRow?.versionScope || row.versionScope || "live";
+  const sender = row.author?.kind && row.author?.id ? row.author.kind + ":" + row.author.id : "assistant";
+  if(kind==="delivery"&&!row.deliveryVersion?.revisionFamily&&!row.taskNoticeId&&!row.chatVersionAlias)return "";
+  if(kind==="delivery"&&row.chatVersionAlias&&!row.deliveryVersion?.revisionFamily)return JSON.stringify([scope,sender,deliveryVersionTaskId(row),kind,row.chatVersionAlias]);
+  return kind === "requirement"
+    ? JSON.stringify([scope, sender, deliveryVersionTaskId(row), kind, row.requirementNoticeVersion.family])
+    : JSON.stringify([scope, kind, deliveryVersionFamilyKey(row)]);
+}
+
+function mediaOf(row:Row,inline=true):VisibleMedia|undefined{
+  if(row.media)return row.media;
+  const files=(row.files||[]).flatMap(({name,url,blobId,mime,size}:Row)=>
+    typeof name==="string"&&(typeof url==="string"&&/^\/api\/(files|blobs)\//.test(url)||typeof blobId==="string")
+      ? [{name,url,blobId,mime,size}]:[]);
+  const images=(row.images||[]).flatMap(({url,blobId,mime,data}:Row)=>
+    typeof url==="string"&&/^\/api\/(files|blobs)\//.test(url)||typeof blobId==="string"
+      ? [{url,blobId,mime}]:inline&&typeof data==="string"&&/^image\/(png|jpeg|gif|webp|avif)$/i.test(mime||"")?[{mime,data}]:[]);
+  const preview=row.preview?.url?.startsWith("/preview/")?{url:row.preview.url,title:row.preview.title,fileCount:row.preview.fileCount,totalBytes:row.preview.totalBytes}:undefined;
+  return files.length||images.length||preview?{files,images,preview}:undefined;
+}
+
+/** Strip precisely the one banner versionNotice adds to a terminal chat
+ * receipt; V1 final/skipped receipts deliberately have no host banner. A
+ * similarly named report heading is left intact, including an identical
+ * heading immediately following the host banner. */
+export function finalChatNoticeBody(text:string, version?:DeliveryVersionRef):string {
+  if(!hasValidDeliveryVersion(version)||!isFinalDeliveryVersionStatus(version.status)||
+    (version.number===1&&(version.status==="final"||version.status==="skipped_by_setting")))return text;
+  const heading="**"+formatDeliveryVersionHeading(version.number,version.status)+"**";
+  for(const newline of ["\n\n","\r\n\r\n"])if(text.startsWith(heading+newline))return text.slice(heading.length+newline.length);
+  return text;
+}
+
+function chatEntry(row: Row): ChatVersionEntry[] {
+  const kind = chatVersionKind(row), seq = row.seq ?? row.archiveRow?.seq;
+  if (kind === "requirement") {
+    const v = row.requirementNoticeVersion;
+    return [{id:v.id, number:v.number, kind, text:String(v.text || row.text || ""), seq, at:row.updatedAt || row.at,media:mediaOf(row)}];
+  }
+  if (kind === "delivery") {
+    const entries = entriesFromMessage(row);
+    return entries.map(e=>({...e, kind, seq:e.seq ?? seq,
+      ...(e.id===row.deliveryVersion?.id && {media:mediaOf(row)}),
+      ...(e.id === row.deliveryVersion?.id && isFinalDeliveryVersionStatus(e.status) && (row.delivery || row.archiveRow?.delivery)
+        ? { text: finalChatNoticeBody(String(row.text || e.text),row.deliveryVersion), at: row.updatedAt || e.at || row.at } : {})}));
+  }
+  return [];
+}
+
+/** Only copy these public fields from a peer already visible in the exact source chat. Never copy raw model data. */
+export function chatVersionPeer(row: Row): ChatVersionPeer | undefined {
+  const kind=chatVersionKind(row);
+  if (!kind || !Number.isSafeInteger(row.seq) || row.seq < 1) return;
+  const {seq,at,updatedAt,text,taskNoticeId,deliveryVersion,deliveryVersionSettled,interimVersion,progress,delivery,
+    decisionSeq,deliveryQuality,deliveryReviewStatus,requirementNoticeVersion}=row;
+  return {seq,at,updatedAt,role:"assistant",text,topicTaskId:deliveryVersionTaskId(row),
+    tasks:row.tasks?.map(({id,title,status}:Row)=>({id,title,status})),
+    ...(row.author?.kind && row.author?.id && {author:{kind:row.author.kind,id:row.author.id,name:row.author.name}}),
+    taskNoticeId,deliveryVersion:deliveryVersion && {id:deliveryVersion.id,number:deliveryVersion.number,status:deliveryVersion.status,
+      ...(deliveryVersion.deliverableId && {deliverableId:deliveryVersion.deliverableId}),
+      ...(deliveryVersion.revisionFamily && {revisionFamily:deliveryVersion.revisionFamily})},
+    deliveryVersionHistory:kind==="delivery" ? entriesFromMessage(row) : undefined,chatVersionAlias:row.chatVersionAlias,
+    requirementNoticeVersion,deliveryVersionSettled,interimVersion,progress,delivery,decisionSeq,deliveryQuality,deliveryReviewStatus,media:mediaOf(row,false)};
+}
+
+export function withLegacyVersionAliases<T extends Row>(rows:readonly T[]):T[] {
+  const scopes=new Map<string,Map<string,Set<string>>>();
+  for(const row of rows){
+    if(chatVersionKind(row)!=="delivery"||row.deliveryVersion?.revisionFamily||!row.taskNoticeId)continue;
+    const scope=JSON.stringify([row.archiveRow?.versionScope||row.versionScope||"live",row.author?.kind,row.author?.id,deliveryVersionTaskId(row)]);
+    const map=scopes.get(scope)||new Map<string,Set<string>>();
+    const ids=entriesFromMessage(row).map(v=>v.id);
+    const set=new Set([row.taskNoticeId]);
+    for(const id of ids)for(const n of map.get(id)||[])set.add(n);
+    for(const [id,old] of map)if([...old].some(n=>set.has(n)))map.set(id,set);
+    for(const id of ids)map.set(id,set);
+    scopes.set(scope,map);
+  }
+  return rows.map(row=>{
+    if(chatVersionKind(row)!=="delivery"||row.deliveryVersion?.revisionFamily)return row;
+    const scope=JSON.stringify([row.archiveRow?.versionScope||row.versionScope||"live",row.author?.kind,row.author?.id,deliveryVersionTaskId(row)]);
+    const group=entriesFromMessage(row).flatMap(v=>[...(scopes.get(scope)?.get(v.id)||[])]);
+    if(new Set(group).size<2)return row;
+    return {...row,chatVersionAlias:[...new Set(group)].sort()[0]};
+  });
+}
+
+function mergeEntries(earlier: ChatVersionEntry[], incoming: ChatVersionEntry[]) {
+  const entries = new Map(earlier.map(v=>[v.id,v]));
+  for(const v of incoming){
+    const prev=entries.get(v.id);
+    if(prev && v.manifestOnly) continue;
+    entries.set(v.id, prev ? {...prev,...v,text:v.text||prev.text,seq:v.seq??prev.seq,manifestOnly:!!v.manifestOnly && !!prev.manifestOnly,
+      // Never regress a published acceptance to a stale draft on a cached page.
+      media:v.media??prev.media,status:prev.kind==="delivery" && isFinalDeliveryVersionStatus(prev.status) && !isFinalDeliveryVersionStatus(v.status) ? prev.status : v.status} : v);
+  }
+  return [...entries.values()].sort((a,b)=>a.number-b.number || (a.seq||0)-(b.seq||0) || a.id.localeCompare(b.id));
+}
+const seqOf = (m:Row)=>m.seq ?? m.archiveRow?.seq ?? -1;
+const rank = (m:Row)=>Math.max(...chatEntry(m).map(e=>e.number),-1);
+function later(a:Row,b:Row) {
+  return rank(a)>rank(b)||rank(a)===rank(b)&&(seqOf(a)>seqOf(b)||seqOf(a)===seqOf(b)&&(a.updatedAt||a.at||0)>=(b.updatedAt||b.at||0));
+}
+
+/**
+ * Display-only projection. Original rows/cursors are untouched. Attached peers
+ * come exclusively from the authorized source conversation and allow a row on
+ * another page to choose the same single latest slot. A peer manifest provides
+ * immutable historical version links without substituting a newer report body.
+ */
+export function foldChatVersionCards<T extends Row>(messages: readonly T[], options: FoldDeliveryVersionOptions = {}): T[] {
+  // Retain the existing live-review projection but build families from the raw
+  // notices, not the old earliest-slot draft/final folding.
+  const reviewing=foldDeliveryVersionMessages<Row>([],options).filter(m=>m.liveKey);
+  const raw:Row[]=withLegacyVersionAliases([...messages,...reviewing]);
+  const buckets=new Map<string,{rows:Row[];anchor:Row;entries:ChatVersionEntry[];seqs:Set<number>;rawAnchor?:Row}>();
+  for(const row of raw){
+    const key=chatVersionKey(row);
+    if(!key)continue;
+    const bucket=buckets.get(key)||{rows:[],anchor:row,entries:[],seqs:new Set<number>()};
+    bucket.rows.push(row);
+    const scope=row.archiveRow?.versionScope||row.versionScope;
+    // Peers have no arbitrary fields and no cross-room identities.
+    const peers=Array.isArray(row.chatVersionPeers) ? row.chatVersionPeers.map((p:Row)=>({...p,...(scope&&{versionScope:scope})})) : [];
+    for(const source of [...peers,row]){
+      if(chatVersionKey(source)!==key)continue;
+      if(Number.isSafeInteger(seqOf(source))&&seqOf(source)>0) bucket.seqs.add(seqOf(source));
+      bucket.entries=mergeEntries(bucket.entries,chatEntry(source));
+      if(later(source,bucket.anchor))bucket.anchor=source;
+      if(chatVersionKind(source)==="delivery") {
+        // Manifest-only records are previously published versions of this
+        // exact host lineage. Full body and assets are loaded by immutable ID.
+        for(const v of source.chatVersionManifest||[])if(hasValidDeliveryVersion(v)&&
+          v.revisionFamily===source.deliveryVersion?.revisionFamily && v.revisionFamily &&
+          (v.deliverableId||"default")===(source.deliveryVersion?.deliverableId||"default") &&
+          isFinalDeliveryVersionStatus(v.status)&&v.number<=Math.max(...chatEntry(source).map(e=>e.number))){
+          bucket.entries=mergeEntries(bucket.entries,[{...v,kind:"delivery",text:"",manifestOnly:true}]);
+        }
+      }
+    }
+    buckets.set(key,bucket);
+  }
+  const replacements=new Map<Row,Row>();
+  const removed=new Set<Row>();
+  const virtual:Row[]=[];
+  for(const [key,bucket] of buckets){
+    if(!bucket.entries.length)continue;
+    const latest=bucket.entries.at(-1)!;
+    // When the peer is also loaded, prefer the real row (full attachments,
+    // current action tokens). Never attach an older row's files to a new peer.
+    const loaded=bucket.rows.findLast(r=>seqOf(r)===seqOf(bucket.anchor) && rank(r)===rank(bucket.anchor) &&
+      (r.updatedAt||r.at||0)>=(bucket.anchor.updatedAt||bucket.anchor.at||0));
+    const base=loaded||bucket.anchor;
+    const actualLatest=chatEntry(base).some(e=>e.id===latest.id);
+    const archive=bucket.rows[0].archiveRow;
+    if(bucket.rows.length===1&&loaded&&bucket.entries.length===1&&latest.kind==="delivery"&&isFinalDeliveryVersionStatus(latest.status))continue;
+    // A host in-place upsert keeps the original sequence and time even when
+    // a later revision is published after a new user message. Move only the
+    // displayed card, never a raw row/cursor, and only with a confirmed
+    // multi-version report lineage and a real server update timestamp.
+    const movedAt=actualLatest&&latest.kind==="delivery"&&bucket.entries.length>1&&
+      typeof base.deliveryVersion?.revisionFamily==="string"&&base.deliveryVersion.revisionFamily&&
+      Number.isFinite(base.at)&&Number.isFinite(base.updatedAt)&&base.updatedAt>base.at
+      ? base.updatedAt as number:undefined;
+    const projected:Row={...base,...(movedAt&&{at:movedAt,chatVersionDisplayAt:movedAt}),chatVersionCard: { key,kind:latest.kind,entries:bucket.entries,latestId:latest.id },
+      ...(archive && {archiveRow:{...archive,seq:seqOf(base),versionScope:archive.versionScope},archiveKey:"version:"+key,seq:undefined}),
+      ...(archive ? {} : {foldedSeqs:[...bucket.seqs].filter(n=>n>0)}),
+      ...(loaded&&actualLatest?{}:{chatVersionPeerOnly:true,files:undefined,images:undefined,preview:undefined,quote:undefined,quickActions:undefined})};
+    for(const r of bucket.rows) removed.add(r);
+    if(loaded&&!movedAt) replacements.set(loaded,projected);
+    else virtual.push(projected);
+  }
+  const out=raw.flatMap(r=>replacements.has(r)?[replacements.get(r)!]:removed.has(r)?[]:[r]);
+  for(const row of virtual){
+    const target=out.findIndex(m=>row.archiveRow||row.chatVersionDisplayAt ? Number.isFinite(m.at)&&m.at>(row.at||0) : Number.isSafeInteger(m.seq)&&m.seq>row.seq);
+    if(target<0)out.push(row);else out.splice(target,0,row);
+  }
+  return out as T[];
+}

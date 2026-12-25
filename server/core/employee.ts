@@ -1,5 +1,6 @@
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
 import { DELIVERY_SUMMARY_MAX, validDeliverySummary } from "../../shared/task-delivery.js";
+import { requirementNoticeVersion } from "./requirement-alignment";
 import { scheduleRules, standingAnswer, updateStandingAnswer } from "../../shared/schedule-supplements";
 import { codingInterimBound, codingInterimWatermark, interimLine, interimDisplay, interimProofCurrent, interimEnabled, currentInterim, makeInterim, interimText, canOfferInterim, type InterimDelivery } from "./interim-delivery";
 import {
@@ -6169,8 +6170,9 @@ export class Employee {
         const previous = a.alignment && t.requirementHistory?.findLast(v => v.finding && !v.question);
         const version = a.alignment && await recordUnderstanding(t);
         const notice = version && alignmentMessage(version, previous);
-        const notifyUnderstanding = () => this.toChat(t.group ? undefined : chatSession, t.group, {
+        const notifyUnderstanding = async () => this.toChat(t.group ? undefined : chatSession, t.group, {
           role: "assistant", text: notice, progress: true,
+          requirementNoticeVersion: requirementNoticeVersion(this.employeeId,t,version,(await retiredContext(this.store,t.workSession!))?.generation),
           taskNoticeId: taskNoticeId(this.employeeId, t, "alignment", { step: version.version, fingerprint: "understanding" }),
           tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }],
         }, false);
@@ -12165,8 +12167,13 @@ export class Employee {
               .slice(0, 2)
               .map((img) => ({ mime: "image/jpeg", url: img.url }))
           : [];
+        const understanding=task.requirementHistory?.at(-1);
+        const questionVersion=task.status==="waiting" && !version && understanding?.question &&
+          understanding.revision===(task.revision||0) && understanding.question===clip(task.waiting||"",400) && task.workSession
+          ? requirementNoticeVersion(this.employeeId,task,understanding,(await retiredContext(this.store,task.workSession))?.generation) : undefined;
         const message: Message = {
           role: "assistant",
+          ...(questionVersion&&{requirementNoticeVersion:questionVersion}),
           ...versionNotice(receipt?.text ?? ("**" + (adviserFailure ? "系统校验中断" : task.group ? "需要处理" : "需要你处理") + "**\n\n" + body), version),
           ...(held && { interimVersion: held.version, progress: true }),
           ...(task.status === "waiting" && { decisionSeq: task.attentionSeq }),
