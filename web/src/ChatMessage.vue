@@ -446,6 +446,11 @@ onBeforeUnmount(resetVersionRead);
 const exactVersionPath=computed(()=>versionLink.value && archiveEmployeeId.value ?
   deliveryVersionPath({employeeId:archiveEmployeeId.value,taskId:versionLink.value.taskId,groupId:props.groupId},versionLink.value.versionId):"");
 const canReadExactVersion=computed(()=>Boolean(props.reportApi && exactVersionPath.value && (!currentVersionVisible.value||archiveRow.value)));
+// Missing IDs must not compare equal: ordinary task/step notices have no
+// selected version or detail. Keep the exact-version body gated by its read path.
+const showExactVersionDetail = computed(() => Boolean(canReadExactVersion.value && versionDetail.value &&
+  activeVersion.value && versionDetail.value.id === activeVersion.value.id));
+watch(canReadExactVersion, allowed => { if (!allowed) resetVersionRead(); }, { flush: "sync" });
 async function readExactVersion(){
   if(!canReadExactVersion.value||versionReadBusy.value)return;
   const path=exactVersionPath.value, wanted=activeVersion.value?.id;
@@ -454,7 +459,7 @@ async function readExactVersion(){
   versionReadBusy.value=true;versionReadError.value="";
   try{
     const detail=await props.reportApi(path,"GET",undefined,{signal:request.signal});
-    if(request.signal.aborted)return;
+    if(request.signal.aborted||!canReadExactVersion.value)return;
     if(detail?.id!==wanted||path!==exactVersionPath.value)throw Error("原版本已不可见");
     versionDetail.value=detail;
   }catch(error){if(!request.signal.aborted)versionReadError.value=error?.message||"读取版本失败";}
@@ -849,9 +854,9 @@ onBeforeUnmount(() => {
             <Icon name="file" :size="14" />{{ versionDetail ? "收起本版全文" : versionReadBusy ? "正在读取…" : "查看本版全文与附件" }}
           </button>
           <p v-if="versionReadError" role="alert">{{ versionReadError }}</p>
-          <div v-if="versionDetail?.id === activeVersion?.id" class="chat-vh-body">
-            <MessageText :text="versionDetail.text" report :archive-base="archiveBase" />
-            <a v-for="(file, index) in versionDetail.files || []" :key="index" class="chat-bubble-link"
+          <div v-if="showExactVersionDetail" class="chat-vh-body">
+            <MessageText :text="versionDetail?.text || ''" report :archive-base="archiveBase" />
+            <a v-for="(file, index) in versionDetail?.files || []" :key="index" class="chat-bubble-link"
               :href="'/api' + exactVersionPath + '/files/' + index" :download="file.name">{{ file.name }}</a>
           </div>
           <button v-if="showStepLink" type="button" class="chat-bubble-link chat-step-output" :aria-label="'查看步骤产物：' + (stepLinkLabel || '任务详情')" :disabled="!canOpenStep && (!loadStepOutput || stepLoading)" @click="openStep">

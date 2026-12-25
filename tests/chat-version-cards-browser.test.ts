@@ -29,7 +29,7 @@ const rows=ref([plain,{...current,chatVersionPeers:[chatVersionPeer(old),chatVer
 const task={id:"requirement",title:"任务意图",status:"waiting",waiting:"需求选择 2",attentionSeq:2,waitingNoticeId:"r-new",createdAt:1000,
   waitingAssist:{kind:"choice",capturedAt:123,options:[{label:"选择新方案",value:"next"},{label:"保持现状",value:"hold"}]}};
 const tasks=ref([task,{id:"report",title:"报告",status:"waiting",deliveryVersions:[draft.deliveryVersion,accepted.deliveryVersion,failed.deliveryVersion]}]);
-const calls=[],links=[],errors=[];
+const calls=[],links=[],errors=[], allowRead=ref(true);
 async function api(path,method,payload){
   calls.push([path,method,payload]);
   if(method==="POST")return {};
@@ -38,7 +38,7 @@ async function api(path,method,payload){
 }
 const app=createApp({render:()=>h("main",{class:"chat-scroll"},
   foldChatVersionCards(rows.value).map(m=>h(ChatMessage,{key:m.chatVersionCard?.key||m.seq,message:m,name:"BOT",employeeId:"e",tasks:tasks.value,
-    taskStatus:{requirement:"waiting",report:"waiting"},canAnswer:true,canAcceptInterim:true,quotable:true,reportApi:api,onTask:(id,target)=>links.push([id,target])})))});
+    taskStatus:{requirement:"waiting",report:"waiting"},canAnswer:true,canAcceptInterim:true,quotable:true,reportApi:allowRead.value?api:undefined,onTask:(id,target)=>links.push([id,target])})))});
 app.use(vaporInteropPlugin); app.config.errorHandler=e=>errors.push(String(e));app.mount(root);
 const turn=async()=>{await nextTick();await new Promise(r=>setTimeout(r,15));await nextTick();check(!errors.length,errors.join(";"))};
 const card=seq=>root.querySelector('[data-message-seq="'+seq+'"]');
@@ -61,6 +61,11 @@ const open=(el,label)=>{const b=[...el.querySelectorAll("button")].find(b=>b.get
   open(card(8),"查看本版全文与附件");await turn();
   check(calls.at(-1)[0]==="/employees/e/tasks/report/delivery-versions/report2"&&card(8).textContent.includes("历史精确正文 report2"),"wrong historical version read");
   check(card(8).querySelector('a[download="report2.bin"]')?.getAttribute("href")==="/api/employees/e/tasks/report/delivery-versions/report2/files/0","wrong historical file");
+  allowRead.value=false;await turn();
+  check(!card(8).textContent.includes("历史精确正文 report2")&&!card(8).querySelector('a[download="report2.bin"]'),"revoked version reader retained body or links");
+  allowRead.value=true;await turn();
+  check(!card(8).textContent.includes("历史精确正文 report2"),"restored reader reused a stale detail without an authorized fetch");
+  open(card(8),"查看本版全文与附件");await turn();
   card(8).dispatchEvent(new CustomEvent("vega-select-version",{detail:{seq:2}}));await turn();
   check(card(8).querySelector(".chat-version-card").dataset.versionId==="report1"&&!card(8).textContent.includes("历史精确正文 report2"),"old quote did not select exact version or retained wrong body");
   const final=report(10,4,"final");
@@ -87,6 +92,13 @@ const open=(el,label)=>{const b=[...el.querySelectorAll("button")].find(b=>b.get
   check(!card(5).querySelector(".assist-option"),"read-only task offered active decision");
   const widths=[...root.querySelectorAll(".chat-version-card,.chat-vh-nav,.chat-vh-btn")].map(el=>el.getBoundingClientRect());
   check(widths.every(r=>r.right<=document.documentElement.clientWidth+1&&r.left>=0),"mobile or desktop overflow");
+
+  // A regular task notification has a footer but no version identity. Missing
+  // version/detail IDs must never mount the exact report body (undefined===undefined).
+  rows.value=[...rows.value,{role:"assistant",seq:12,at:1022,text:"普通任务通知无版本",tasks:[{id:"plain",title:"普通任务",status:"running"}]}];
+  await turn();
+  check(card(12)?.textContent.includes("普通任务通知无版本")&&card(12).querySelector(".chat-task-link"),"ordinary non-version task footer crashed");
+  check(!card(12).querySelector(".chat-vh-body")&&!card(12).querySelector(".chat-version-card"),"ordinary task created a false version detail");
   check(!calls.some(c=>c[1]==="POST"),"version navigation must not submit an action");
   result.textContent="PASS";
 })().catch(e=>result.textContent="FAIL "+(e.stack||e.message));
