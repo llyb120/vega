@@ -21,7 +21,7 @@ const props = defineProps({
   employees: Array,
   tokenBudget: Object,
 });
-const emit = defineEmits(["saved", "error", "notice", "tab", "budget-updated"]);
+const emit = defineEmits(["saved", "error", "notice", "tab", "budget-updated", "restart-tutorial"]);
 const TRIGGERS = ["triggers", "触发器", "zap", "热心市民发送消息、任务结论或生成新产物时调用接口"];
 const PRINCIPLES = ["principles", "公共工作原则", "scroll", "当前账号名下的热心市民共用"];
 const ADMIN_SECTIONS = [["providers", "服务商", "server", "模型服务商与可用模型"], ["scenes", "场景模型", "layers", "不同工作场景使用的模型"], ["scheduler", "任务调度", "tasks", "全站和每位热心市民的并发上限"], ["token-budget", "预算与熔断", "shield", "每日 Token 与金额（USD）预算上限与熔断保护"], PRINCIPLES, ["external-mcp", "对外 MCP", "plug", "让外部客户端与热心市民或群聊对话"], ["vault", "密码本", "key", "加密保存账号、密钥和 SSH 私钥，可指定适用的热心市民"], TRIGGERS];
@@ -49,7 +49,9 @@ watch(section, (id) => {
 });
 </script>
 <template>
-  <PageHeader :title="admin ? '系统设置' : '设置'" :subtitle="sections.find((entry) => entry[0] === section)?.[3] || ''" />
+  <PageHeader :title="admin ? '系统设置' : '设置'" :subtitle="sections.find((entry) => entry[0] === section)?.[3] || ''">
+    <button type="button" class="sm" @click="emit('restart-tutorial')"><Icon name="sparkles" :size="15" />重新观看教学</button>
+  </PageHeader>
   <div class="settings-layout">
     <nav class="settings-nav" aria-label="设置分类">
       <button v-for="[id, label, icon] in sections" :key="id" type="button" :class="{ selected: section === id }" :aria-current="section === id ? 'page' : undefined" @click="section = id">
