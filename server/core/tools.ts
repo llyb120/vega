@@ -2954,7 +2954,7 @@ export class Tools {
       for (const guard of [this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()])
         assert(!guard || guard.text(raw) === raw, "禁止将凭据或私密信息写入需求理解");
     }
-    this.refuseSecrets(tool, { text: a.text, association:a.association, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, assist: a.assist }, publicArgs);
+    this.refuseSecrets(tool, { text: a.text, association:a.association, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, revision:a.revision, assist: a.assist }, publicArgs);
     const employee = await this.engine.employeeFor(this.session);
     const source = this.session.employeeId && !this.session.taskId
       ? await latestUserInput(this.engine.store, this.session.id, !!await retiredContext(this.engine.store, this.session.id))
@@ -3395,6 +3395,7 @@ export class Tools {
       result.secret = JSON.stringify({ ...credential, scopeSite: scope });
     }
     return { value: result.value, stop: result.stop, secret: result.secret,
+      ...((a.readReport!==undefined||a.readStepOutput!==undefined)&&{historicalRead:true as const}),
       ...(attempts.length ? { diagnostics: { attempts: attempts.length, deliveryReview: attempts } } : {}),
       task: source && a.action === "add" && a.kind === "todo" ? await taskLink(result.value.id, false, result.value.exists === true) : undefined };
   }

@@ -35,11 +35,12 @@ export async function bodyJSON(event: H3Event, max: number) {
 }
 const client = (event: H3Event) =>
   event.node.req.socket.remoteAddress || "unknown";
-const publicSession = (p: Principal) => ({
+const publicSession = async (p: Principal) => ({
   user: p.user,
   csrfToken: p.csrf,
   expiresAt: p.expiresAt,
   setupRequired: false,
+  onboarding: await app().auth.onboarding(p.user.id),
 });
 export async function authRoute(event: H3Event, path: string[]) {
   const { auth } = app();
@@ -63,6 +64,12 @@ export async function authRoute(event: H3Event, path: string[]) {
         return publicSession(result.principal);
       }
       const p = principal(event);
+      if (action === "onboarding" && method === "POST" && path.length === 2) {
+        const body = await bodyJSON(event, 1024);
+        // The authenticated principal is the only account this route can change.
+        check(Object.keys(body).every(key => key === "action" || key === "revision"), 400, "Unexpected onboarding parameter");
+        return { onboarding: await auth.updateOnboarding(p.user.id, body.action, body.revision) };
+      }
       if (action === "logout" && method === "POST") {
         await auth.logout(p.hash);
         clearLogin(event);

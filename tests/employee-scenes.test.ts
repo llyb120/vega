@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Store, TASK_BRIEF_KIND } from "../server/core/store";
 import { Engine } from "../server/core/engine";
+import { AbortableSlotQueue } from "../server/core/slot-queue";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
@@ -1379,9 +1380,23 @@ test("recoverPending preserves child phaseSession, evidence, and code restorePoi
   }
 });
 
-test("parallel browser delegates respect the per-task limit of two even with a higher override", async () => {
+test("parallel browser delegates respect the per-task limit of two even with a higher override", async t => {
   const { store, engine, add, segment } = await fixture();
   engine.maxBrowserConcurrentOverride = 3;
+  // This fixture checks the per-task coordinator limit, not profile-wide
+  // resource pressure. Real BrowserCapacity can intentionally allow only one
+  // cloud browser (one CPU, busy host or low memory). Provide *three* available
+  // shared slots so concurrent work is possible but the fixture cannot mask
+  // an erroneous coordinator limit of three. Pressure/abort/idle cleanup are
+  // tested separately with real BrowserCapacity.
+  t.mock.method(Chrome, "configuredMaxHeadlessTabs", () => 3);
+  const availableProfileSlots = new AbortableSlotQueue(3);
+  let admissions = 0;
+  t.mock.method(engine as any, "admitBrowser", async (_session: unknown, _slots: number, _call: unknown, signal: AbortSignal) => {
+    await availableProfileSlots.acquire(signal);
+    admissions++;
+    return () => availableProfileSlots.release();
+  });
   let activeBrowsers = 0, peakBrowsers = 0, completedBrowsers = 0;
   let releaseWave!: () => void;
   const waveReady = new Promise<void>((resolve) => { releaseWave = resolve; });
@@ -1437,6 +1452,9 @@ test("parallel browser delegates respect the per-task limit of two even with a h
     const job = await segment(await add("parallel multi-page browser checks"));
     assert.equal(job.status, "waiting", JSON.stringify((await store.messages(job.workSession!)).slice(-3)).slice(-1400));
     assert.equal(completedBrowsers, 5);
+    assert.equal(admissions, 5, "all delegates used the available shared profile");
+    assert.equal(availableProfileSlots.activeCount, 0);
+    assert.equal(availableProfileSlots.queuedCount, 0);
     assert.equal(peakBrowsers, 2, "a task must not exceed two simultaneous browser experts even with a higher override");
     assert.deepEqual(noticesSeen, [true, true, true, true, true]);
   } finally {

@@ -1,13 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { basename, join } from "node:path";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { promisify } from "node:util";
 import { createServer } from "vite";
 import vue from "@vitejs/plugin-vue";
-
-const run = promisify(execFile);
+import { browserFixtureResult } from "./browser-fixture-result";
 
 test("MCP settings confirm automatically by callback channel or manually by proof", {
   skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 60000,
@@ -107,8 +104,8 @@ test("MCP settings confirm automatically by callback channel or manually by proo
     const address = server.httpServer!.address();
     assert(address && typeof address !== "string");
     const browser = process.env.VEGA_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
-    const { stdout } = await run(browser, ["--headless=new", "--no-first-run", "--no-default-browser-check", "--no-sandbox", "--disable-gpu", "--user-data-dir=" + join(dir, "profile"), "--virtual-time-budget=10000", "--dump-dom", `http://127.0.0.1:${address.port}/.tmp/${basename(dir)}/index.html`], { timeout: 45000, maxBuffer: 4 << 20, windowsHide: true });
-    const report = stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1];
+    const report = await browserFixtureResult(browser,
+      `http://127.0.0.1:${address.port}/.tmp/${basename(dir)}/index.html`, join(dir, "profile"));
     assert.equal(report, "ok", report || "fixture did not return a result");
   } finally {
     await server.close();

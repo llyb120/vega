@@ -10,8 +10,9 @@ import { Chrome } from '../server/core/chrome';
 import { ChromeBridge } from '../server/core/chrome-bridge';
 import { Subscriptions } from '../server/core/subscriptions';
 import { classifyAdaptiveReview, typedReceiptReport, ADAPTIVE_REVIEW_KIND } from '../server/core/adaptive-delivery-review';
+import { completionSummary } from '../server/core/public-tools';
 import { fixturePacket, fixtureReview } from './model-text-fixture';
-import {readDeliveryVersion,readReviewRetryProposal} from '../server/core/delivery-versions';
+import {loadRevisionBase,readDeliveryVersion,readReviewRetryProposal} from '../server/core/delivery-versions';
 import {effectiveDeliveryReviewMode} from '../shared/delivery-review-mode';
 import {changeShare,botAlerts,sharedTask} from '../server/core/bot-sharing';
 import {readFlowCalls} from '../server/core/flow-calls';
@@ -91,23 +92,28 @@ async function fixture(text='撰写一份仅供我自己参考的草稿') {
 for(const mode of ['pass','gaps','unavailable','accept','supplement','restart','share','lost_author'] as const) test('real Engine + SQLite deferred review / '+mode,{timeout:30000},async t=>{
   const f=await fixture();t.after(f.cleanup);
   const {emp,store,engine,taskId,actor,chat}=f;let worker=0,review=0;
+  const summary=mode==='pass'?'Synthetic draft. '+ '柔和语气的练习段落；'.repeat(90):'Synthetic draft';
+  const nextAction=mode==='pass'?'如果需要，'+'可以再调整文字语气，'.repeat(20)+'最后确认表述。':undefined;
+  const expectedSummary=completionSummary({summary,nextAction});
+  if(mode==='pass'){assert(summary.length>800);assert(nextAction!.length>120);assert(expectedSummary?.endsWith(nextAction!));}
   let started!:()=>void, unblock!:()=>void;
   const entered=new Promise<void>(resolve=>started=resolve), delay=new Promise<void>(resolve=>unblock=resolve);
   engine.providers.chat=async(_model,_system,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
     if(scene==='delivery-review'){
       review++; started(); await delay;
       if(mode==='unavailable')return {role:'assistant',text:'invalid verdict'};
-      const packet=fixturePacket(rows.at(-1)!.text!);assert.equal(packet.proposal.summary,'Synthetic draft');
+      const packet=fixturePacket(rows.at(-1)!.text!);assert.equal(packet.proposal.summary,expectedSummary);
       return {role:'assistant',text:fixtureReview(rows.at(-1)!.text!,{passed:mode!=='gaps',basis:'answer',refs:[],missing:mode==='gaps'?['正文缺少约定内容']:[]})};
     }
     assert.equal(++worker,1,'main work must not replay');
-    return {role:'assistant',calls:[{id:'submit',name:'task_complete',arguments:{summary:'Synthetic draft',evidence:'Draft text only, no outside claim.',deliverableRefs:[]}}]};
+    return {role:'assistant',calls:[{id:'submit',name:'task_complete',arguments:{summary,...(nextAction&&{nextAction}),evidence:'Draft text only, no outside claim.',deliverableRefs:[]}}]};
   };
   await emp.run(await f.task());
   const pending=await f.task();
   assert.equal(pending.status,'review_paused',JSON.stringify({result:pending.result,waiting:pending.waiting,error:pending.error}));
   assert.equal(pending.deliveryReviewStatus,'pending_review');assert.equal(review,0);assert.equal(worker,1);
-  const pointer=pending.pendingDeliveryReview!; assert(pointer); const version=pending.deliveryVersions!.at(-1)!; assert.equal(version.status,'reviewing');
+  const pointer=pending.pendingDeliveryReview!; assert(pointer); const version=pending.deliveryVersions!.at(-1)!; assert.equal(version.status,'reviewing');assert(version.revisionFamily);
+  assert.equal((await loadRevisionBase(store,emp.employeeId,pending))?.id,version.id);
   const chatBefore=(await store.messages(chat.id)).filter(m=>m.deliveryReviewStatus==='pending_review');assert.equal(chatBefore.length,1);assert(!chatBefore[0].conclusion);assert.match(chatBefore[0].text!,/Synthetic draft/);
   if(mode==='restart')await emp.updateTask(taskId,x=>{x.pendingDeliveryReview!.lease={token:'lost-process',until:Date.now()-10};});
   const running=(emp as any).runAdaptiveReview(taskId,pointer.id,new AbortController().signal);
@@ -123,6 +129,7 @@ for(const mode of ['pass','gaps','unavailable','accept','supplement','restart','
     assert.equal(await emp.deliveryVersion(taskId,version.id,undefined,'reader'),undefined);
     const visible=sharedTask((await emp.taskDetail(taskId))!,false);assert(!visible.deliveryVersions?.length);assert(!visible.partialReport);
     const member=sharedTask((await emp.taskDetail(taskId))!,true);assert.equal(member.canDecideFinalOffer,false);assert.equal(member.deliveryReviewStatus,undefined);assert.equal(member.deliveryReviewReason,undefined);
+    assert.equal(await loadRevisionBase(store,emp.employeeId,(await f.task())),undefined,'a private draft must not become a shared revision base');
     await assert.rejects(emp.control({action:'accept_unverified_draft',id:taskId,text:pending.unverifiedDraftVersion},undefined,true,undefined,actor));
   }
   if(mode==='supplement')await emp.control({action:'answer',id:taskId,text:'新增要求，保留原稿但补充内容。'},undefined,true,undefined,actor);
@@ -134,8 +141,15 @@ for(const mode of ['pass','gaps','unavailable','accept','supplement','restart','
   const result=await f.task();assert.equal(worker,1);assert.equal(review,1);
   assert.equal(await store.object(ADAPTIVE_REVIEW_KIND,taskId),undefined);
   if(mode==='pass'||mode==='restart') {
-    assert.equal(result.status,'done');assert.equal(result.deliveryVersions!.at(-1)!.status,'final');assert.equal(result.summary,'Synthetic draft');
+    assert.equal(result.status,'done');assert.equal(result.deliveryVersions!.at(-1)!.status,'final');assert.equal(result.summary,expectedSummary);
+    assert.equal(result.deliveryVersions!.at(-1)!.id,version.id);assert.equal(result.deliveryVersions!.at(-1)!.revisionFamily,version.revisionFamily);
+    assert.equal((await loadRevisionBase(store,emp.employeeId,result))?.id,version.id);
     const cards=(await store.messages(chat.id)).filter(m=>m.taskNoticeId===chatBefore[0].taskNoticeId);assert.equal(cards.length,1);assert.equal(cards[0].seq,chatBefore[0].seq);assert.equal(cards[0].conclusion,'success');
+    if(mode==='pass'){
+      assert(cards[0].text?.includes(nextAction!),'final receipt retains the whole authored next action');
+      const archived=await readDeliveryVersion(store,emp.employeeId,result,version.id);
+      assert(archived&&'text'in archived&&archived.text.includes(expectedSummary!));
+    }
   } else if(mode==='accept') {assert.equal(result.status,'done');assert.equal(result.deliveryQuality,'partial');assert.equal(result.deliveryVersions!.at(-1)!.status,'unverified');}
   else if(mode==='share') {assert.equal(result.status,'review_paused');assert.notEqual(result.deliveryVersions!.at(-1)!.status,'final');assert.equal((await botAlerts(store,emp.employeeId,'reader')).length,0);assert.equal(await emp.deliveryVersion(taskId,version.id,undefined,'reader'),undefined);assert.ok(await emp.deliveryVersion(taskId,version.id,undefined,'owner'));assert.equal(await readReviewRetryProposal(store,emp.employeeId,result,version.id),undefined);}
   else if(mode==='supplement') {assert.equal(result.status,'queued');assert.notEqual(result.deliveryVersions!.at(-1)!.status,'final');}

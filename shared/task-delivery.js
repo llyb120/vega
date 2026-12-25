@@ -1,3 +1,9 @@
+// 400 and 120 characters are guidance, not delivery gates. Much higher
+// limits protect storage/rendering without making models count ordinary answers.
+export const DELIVERY_SUMMARY_MAX = 8000;
+export const DELIVERY_NEXT_ACTION_MAX = 1000;
+export const validDeliverySummary = value => typeof value === "string" && !!value.trim() && [...value].length <= DELIVERY_SUMMARY_MAX;
+
 /** Only standalone receipts. "已核实 A …" or "未完成 …" can carry real information. */
 export function isDeliveryStatusOnly(text) {
   const value = text.trim();
@@ -37,8 +43,8 @@ function normalizeSummary(original) {
 }
 
 // Keep a whole accepted answer. A Markdown table need not have outer pipes.
-function shortAnswer(text) {
-  if (!text || text.length > 800 || [...text].length > 400 || isDeliveryStatusOnly(text)) return "";
+function shortAnswer(text, maxChars = 400) {
+  if (!text || text.length > maxChars * 2 || [...text].length > maxChars || isDeliveryStatusOnly(text)) return "";
   if (/^(?:#{1,6}\s|!\[)/.test(text) || /^[ \t]*(?:```|~~~|>|\|)/m.test(text)) return "";
   if (/^[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?$/m.test(text)) return "";
   return text;
@@ -52,7 +58,7 @@ export function deliveryAnswer(task) {
   const summary = normalizeSummary(original);
   const body = clean(task?.deliverable);
   const evidence = withoutCaveats(clean(task?.completion), caveats);
-  const answer = shortAnswer(summary) || shortAnswer(body) || shortAnswer(evidence) ||
+  const answer = shortAnswer(summary, DELIVERY_SUMMARY_MAX) || shortAnswer(body) || shortAnswer(evidence) ||
     (!body && !evidence && (!summary || isDeliveryStatusOnly(summary)) ? shortAnswer(clean(task?.result)) : "");
   return { answer, partial, caveats, summary, original };
 }

@@ -1,3 +1,4 @@
+import { stepRevisionDisplay } from "./step-revision-display";
 import { projectChatSticker } from "../../shared/employee-stickers";
 import { check } from "./auth";
 import { BOT_ARCHIVE, BOT_SHARE, botMigration, migrationForGroup, type Archive, type MigratedGrant } from "./bot-group-migration";
@@ -595,14 +596,32 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
     "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats", "deliveryVersions", "interimDelivery", "stepOutputCount",
     "continuousDelivery", "hasReviewDraft", "reportOmitted", "artifactVersion", "requirement", "requirementAlignment", "creatorId", "creatorName", "tag",
   ];
+  // The caller has already applied requirementView with the BOT's live
+  // alignment setting and the requested detail/summary scope. Share only
+  // the audience-facing fields of those stored versions, not raw chat sources
+  // or internal planner/worker state that might be present on a persisted row.
+  const versionFields = [
+    "goal", "finding", "constraints", "assumptions", "acceptance",
+    "counterexample", "preview", "change", "question",
+  ];
+  const requirementHistory = Array.isArray(task.requirementHistory) ? task.requirementHistory.flatMap(version =>
+    version && Number.isSafeInteger(version.version) && Number.isSafeInteger(version.revision) && Number.isFinite(version.at) ? [{
+      version: version.version, revision: version.revision, at: version.at,
+      ...Object.fromEntries(versionFields.filter(k => typeof version[k] === "string").map(k => [k, version[k]])),
+    }] : []) : [];
   return {
     ...Object.fromEntries(fields.filter(k => k in task && !(privateDraft&&["unverifiedDraftVersion","waiting","waitingAssist","hasReviewDraft","deliveryReviewStatus","deliveryReviewReason"].includes(k))).map(k => [k, k==="deliveryVersions" ? (task[k]||[]).filter((v:any)=>!v.ownerOnly) : task[k]])),
+    ...(!privateDraft && requirementHistory.length > 0 && {
+      requirementHistory,
+      revision: Number.isSafeInteger(task.revision) ? task.revision : 0,
+      ...(task.supplementPending === true && { supplementPending: true }),
+    }),
     ...(reviewable && { partialReport: {
       kind: draft.kind, unverifiedVersion: draft.unverifiedVersion, text: draft.text,
       summary: draft.summary, caveats: draft.caveats, refs: draft.refs,
       files: draft.files?.map(({ name, url, mime, size }: FileRef) => ({ name, url, mime, size })),
     } }),
-    ...(task.stepOutputs && { stepOutputs: task.stepOutputs.map(({ step, label, explicitLabel, text, files, preview, at }: any) => ({ step, label, ...(explicitLabel ? { explicitLabel: true } : {}), text, files, preview, at })) }),
+    ...(task.stepOutputs && { stepOutputs: task.stepOutputs.map((output:any) => ({ step:output.step, label:output.label, ...(output.explicitLabel ? { explicitLabel: true } : {}), ...stepRevisionDisplay(task,output), text:output.text, files:output.files, preview:output.preview, at:output.at })) }),
     canControl: writable, canApprove: writable, canDecideFinalOffer: writable&&!privateDraft, isOwner: false,
     canViewBrowser: browser, canOperateBrowser: writable && browser, canSubmitCredential: false,
   };

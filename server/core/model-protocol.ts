@@ -12,7 +12,7 @@ const record = (v: unknown): v is Packet => v !== null && typeof v === "object" 
 // Actual newlines are only inserted by the renderer. Blocks use an indent on
 // *every* line including blank and trailing lines. Even embedded END/REF,
 // bidi controls, bare CR and tab cannot construct a new record or table cell.
-function escaped(s: string): string {
+export function escapedModelText(s: string): string {
   return s.replace(/[\\\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, ch =>
     ch === "\\" ? "\\\\" : ch === "\r" ? "\\r" : ch === "\n" ? "\\n" : ch === "\t" ? "\\t" :
       "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
@@ -20,11 +20,11 @@ function escaped(s: string): string {
 function label(s: string) {
   // Keys usually come from typed host records; occasionally a key is a
   // user-controlled name. It too must stay a single unambiguous field.
-  return /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(s) ? s : JSON.stringify(escaped(s));
+  return /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(s) ? s : JSON.stringify(escapedModelText(s));
 }
 function atom(v: unknown): string {
   if (typeof v === "string") {
-    const text = escaped(v);
+    const text = escapedModelText(v);
     // Preserve the distinction between scalar strings and host metadata.
     if (!text || /^(?:true|false|null|\||\[\]|\{\}|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)$/i.test(text) || /^['"]/.test(text))
       return "'" + text;
@@ -44,7 +44,7 @@ export function renderModelText(data: unknown): string {
     const name = pad + key;
     if (typeof value === "string" && value.includes("\n")) {
       lines.push(name + " |");
-      for (const line of value.split("\n")) lines.push(pad + " " + escaped(line));
+      for (const line of value.split("\n")) lines.push(pad + " " + escapedModelText(line));
     } else if (scalar(value) || value === undefined) {
       lines.push(name + " " + atom(value === undefined ? null : value));
     } else if (Array.isArray(value) && !value.length) lines.push(name + " []");

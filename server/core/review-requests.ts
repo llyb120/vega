@@ -33,6 +33,7 @@ export const REVIEW_FAILURES = {
   read_format: "连续三次补读无效，最后一次指令格式错误",
   read_count: "复核补读超过本段 12 轮上限（含纠错）",
   read_size: "复核补读超过本段 48000 字符上限",
+  read_no_progress: "连续补读未获得新的原文范围或查询进展，已停止。已有证据保留；请修正具体缺口。",
   invalid: "复核结论格式或引用无效",
   invalid_json: "复核模型未返回可读取的 JSON 判定",
   invalid_shape: "复核模型返回的判定字段缺失或互相矛盾",
@@ -62,7 +63,7 @@ function failureKind(error: unknown, row: ReviewAttempt): keyof typeof REVIEW_FA
 
 // Stored on the tool row, never in the model's receipt. No prompt or generated text.
 export class ReviewDecisionError extends Error {
-  constructor(readonly code: ReadIssue | "read_count" | "read_size" | "invalid_json" | "invalid_shape" | "invalid_refs" | "invalid_scope", readonly detail?: ShapeIssue) {
+  constructor(readonly code: ReadIssue | "read_count" | "read_size" | "read_no_progress" | "invalid_json" | "invalid_shape" | "invalid_refs" | "invalid_scope", readonly detail?: ShapeIssue) {
     super(REVIEW_FAILURES[code]);
   }
 }
@@ -74,7 +75,7 @@ export type ReviewAttempt = {
   hostDecision?: {basis:"receipts"|"answer"; refCount:number; missingCount:number};
   backup?: true; finishReason?: string; read?: number; readCorrection?: ReadIssue;
   referenceRepair?: true; reducedThinking?: boolean; emptyRecovery?: true; verdict?: "passed" | "gaps";
-  outputBudget?: number; outputTokens?: number; failure?: keyof typeof REVIEW_FAILURES; httpStatus?: number;
+  outputBudget?: number; outputTokens?: number; contextWindow?:number; contextReserve?:number; systemTokens?:number; failure?: keyof typeof REVIEW_FAILURES; httpStatus?: number;
   elapsedMs: number; firstOutputMs?: number; firstTextMs?: number; thinkingMs?: number;
   outcome: "received" | "reused" | "failed" | "cancelled" | "first_output" | "idle" | "total" | "handoff" | "upstream_timeout";
 };
@@ -163,7 +164,9 @@ export class ReviewRequests {
       for (;;) {
         const reply = await this.request(input, section, false, window?.turn(), continuation?.prior);
         const attempt = () => this.attempts.findLast(a => a.section === section && !a.referenceRepair)!;
-        const next = await window?.follow(input, reply, attempt().emptyRecovery ? RECOVERY_HINT : undefined);
+        const observed=attempt();
+        const next = await window?.follow(input, reply, observed.emptyRecovery ? RECOVERY_HINT : undefined,
+          observed.contextWindow ? {contextTokens:observed.contextWindow,reserveTokens:observed.contextReserve??1024,systemTokens:observed.systemTokens} : undefined);
         if (next) { input = next; continue; }
         const turn = window?.turn();
         const history = [...(turn?.history ?? continuation?.prior ?? [])];
@@ -178,7 +181,7 @@ export class ReviewRequests {
             history.push({ role: "assistant", text: previous });
             last = hint;
             return this.run(hint, section, {
-              ...(turn ? {turn:{...turn, history:history.slice()}} : {formatHistory:history.slice()}),
+              ...(turn ? {turn:{...turn, fit:undefined, history:history.slice()}} : {formatHistory:history.slice()}),
               backup:attempt().backup, formatRound:round,
             });
           },
@@ -269,6 +272,10 @@ export class ReviewRequests {
         }
         if (typeof data === "number" && Number.isSafeInteger(data) && data >= 0) {
           if (type === "review_budget" && data > 0) attempt.outputBudget = data;
+          if(type==="review_actual_input_chars")attempt.inputChars=data;
+          if(type==="review_context_window"&&data>0)attempt.contextWindow=data;
+          if(type==="review_context_reserve"&&data>0)attempt.contextReserve=data;
+          if(type==="review_system_tokens"&&data>0)attempt.systemTokens=data;
           if (type === "review_usage") attempt.outputTokens = data;
           return;
         }

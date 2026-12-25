@@ -1,3 +1,4 @@
+import { stepRevisionDisplay } from "./step-revision-display";
 import { BOT_ARCHIVE } from "./bot-sharing";
 import { GROUP_CHOICE_WINDOW, openGroupChoices } from "../../shared/group-choice";
 import { choiceKey, groupChoice, type GroupChoice } from "./group-choice";
@@ -1313,7 +1314,7 @@ export class Groups {
       ...(!mine && canApprove && task.status === "stopped" && task.reviewHold?.refs.length &&
         task.reviewHold.session === task.workSession && task.reviewHold.revision === (task.revision || 0) && { hasReviewDraft: true }),
       ...(!mine && task.status === "done" && !task.result && task.deliverable ? { deliverable: task.deliverable } : {}),
-      ...(!mine && task.stepOutputs ? { stepOutputs: task.stepOutputs.map(({ step, label, explicitLabel, text, files, preview, at }: Obj) => ({ step, label, ...(explicitLabel ? { explicitLabel: true } : {}), text, files, ...(preview ? { preview } : {}), at })) } : {}),
+      ...(!mine && task.stepOutputs ? { stepOutputs: task.stepOutputs.map((output:Obj) => ({ step:output.step, label:output.label, ...(output.explicitLabel ? { explicitLabel: true } : {}), ...stepRevisionDisplay(task,output), text:output.text, files:output.files, ...(output.preview ? { preview:output.preview } : {}), at:output.at })) } : {}),
       ...(!mine && currentInterim(task,true) && { interimDelivery: { version: task.interimDelivery!.version,
         facts: task.interimDelivery!.facts.map(f => ({ text: f.text })), limits: task.interimDelivery!.limits,
         ...(task.interimDelivery!.previewOnly && { previewOnly: true }),

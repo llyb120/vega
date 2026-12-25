@@ -471,7 +471,7 @@ function annotated(result) {
   if (result.id) emit("select-task", result.id);
   else if (result.quoteTask) emit("quote-task", { task: props.task, intent: props.task.status === "done" ? "follow_up" : "retry", annotated: true });
 }
-const stepOutputEntries = computed(() => stepOutputTimeline(props.task.stepOutputs, props.task.id));
+const stepOutputEntries = computed(() => stepOutputTimeline(props.task.stepOutputs, props.task.id, props.task));
 const stepIcon = { completed: "check", in_progress: "play", blocked: "alert" };
 const delivery = computed(() => deliveryView(props.task, parseTaskResultSections(props.task)));
 const parsedResult = computed(() => delivery.value.sections);

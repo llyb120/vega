@@ -756,6 +756,110 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     assert.equal(restored.taskTag, "新工作");
   });
 
+  await t.test("shared BOT intent preserves visible requirement versions and current alignment state without exposing private task context", async () => {
+    const { addUnderstanding } = await import("../server/core/requirement-alignment");
+    headers = owner;
+    const intentBot = await post("/employees", { name: "共享意图回归", cwd: dir });
+    const route = "/employees/" + intentBot.id;
+    const worker = await engine.employee.for(intentBot.id);
+    await post(route + "/control", { action: "settings", experimentalAlignment: true });
+    await post(route + "/sharing", { userId: alice.id, access: "use" });
+    await post(route + "/sharing", { userId: bob.id, access: "read" });
+    await post(route + "/sharing", { userId: observer.id, access: "read" });
+    const observerHeaders = await login("observer");
+
+    const id = (await worker.execute("", { action: "add", kind: "todo", text: "验证任务意图" })).value.id;
+    const emptyId = (await worker.execute("", { action: "add", kind: "todo", text: "普通任务没有意图历史" })).value.id;
+    await worker.updateTask(id, task => {
+      task.revision = 3;
+      addUnderstanding(task, {
+        goal: "共享成员可读本任务意图", acceptance: "移动端可看到意图页", counterexample: "仍然找不到意图页",
+        constraints: "仅查看本任务", finding: "记录来自任务的理解版本",
+      });
+      task.revision = 4;
+      const second = addUnderstanding(task, {
+        goal: "可查看修订前后意图", acceptance: "展示 V1、V2 和对比", counterexample: "只看到最新版本",
+        constraints: "仅查看本任务", assumptions: "用户尚未确认", preview: "先展示最新理解", change: "补充版本对比",
+      }, "是否继续调整？")!;
+      // Hidden legacy metadata must not be forwarded by a broad allowlist.
+      Object.assign(second, { privateSource: "fixture-raw-source", hiddenExpert: "fixture-expert-transcript" });
+      task.answer = "fixture-private-answer";
+      task.chatSource = { session: "fixture-private-chat", seq: 100 };
+      task.workSession = "fixture-private-worker";
+      task.supplementPending = true;
+    });
+    const stored = (await worker.findTask(id))!;
+    const expected = stored.requirementHistory!.map(({ version, revision, at, goal, finding, constraints, assumptions, acceptance, counterexample, preview, change, question }) =>
+      JSON.parse(JSON.stringify({ version, revision, at, goal, finding, constraints, assumptions, acceptance, counterexample, preview, change, question })));
+    const compact = "?stepSummaries=1&chatSummaries=1";
+    const checkProjection = (task: any, canControl: boolean, oldVersions: boolean) => {
+      assert.deepEqual(task.requirementHistory, oldVersions ? expected : expected.slice(-1));
+      assert.equal(task.revision, 4);
+      assert.equal(task.supplementPending, true);
+      assert.equal(task.canControl, canControl);
+      assert.equal(task.canSubmitCredential, false);
+      for (const key of ["answer", "chatSource", "workSession", "privateSource", "hiddenExpert"])
+        assert.equal(task[key], undefined, key + " escaped the shared projection");
+      assert.doesNotMatch(JSON.stringify(task.requirementHistory), /fixture-(?:raw-source|expert-transcript|private)/);
+    };
+    for (const [header, writable] of [[aliceHeaders, true], [bobHeaders, false], [observerHeaders, false]] as const) {
+      headers = header;
+      checkProjection(await get(route + "/tasks/" + id), writable, true);
+      checkProjection((await get(route + compact)).tasks.find((t: any) => t.id === id), writable, false);
+      // The full task-list page itself renders detail, so the non-compact
+      // list retains the same authorized versions as the owner's task page.
+      checkProjection((await get(route)).tasks.find((t: any) => t.id === id), writable, true);
+      assert.equal((await get(route + "/tasks/" + emptyId)).requirementHistory, undefined);
+      if (!writable) await post(route + "/control", { id, action: "resume", text: "只读成员不能纠正意图" }, 403);
+    }
+    headers = owner;
+    const fullOwner = await get(route + "/tasks/" + id);
+    assert.equal(fullOwner.requirementHistory.length, 2);
+    assert.equal(fullOwner.revision, 4);
+    assert.equal((await get(route + compact)).tasks.find((t: any) => t.id === id).requirementHistory.length, 1);
+    const outsider = await instance.auth.add({ username: "intent-outsider", role: "operator", password });
+    assert.ok(outsider.id);
+    await login("intent-outsider");
+    await get(route + compact, 404);
+    await get(route + "/tasks/" + id, 404);
+
+    // Read-only requests cannot alter anything, and hiding the experiment only
+    // affects presentation. Previously saved versions appear again when enabled.
+    const afterRead = (await worker.findTask(id))!;
+    assert.equal(afterRead.answer, stored.answer);
+    assert.equal(afterRead.revision, stored.revision);
+    assert.deepEqual(afterRead.requirementHistory, stored.requirementHistory);
+    await worker.updateTask(id, task => { task.supplementPending = false; });
+    headers = aliceHeaders;
+    const settled = await get(route + "/tasks/" + id);
+    assert.equal(settled.supplementPending, undefined);
+    assert.equal(settled.revision, settled.requirementHistory.at(-1).revision);
+    headers = owner;
+    await post(route + "/control", { action: "settings", experimentalAlignment: false });
+    for (const header of [owner, aliceHeaders, bobHeaders, observerHeaders]) {
+      headers = header;
+      assert.equal((await get(route + "/tasks/" + id)).requirementHistory, undefined);
+      assert.equal((await get(route + compact)).tasks.find((t: any) => t.id === id).requirementHistory, undefined);
+    }
+    assert.equal((await worker.findTask(id))!.requirementHistory!.length, 2);
+    headers = owner;
+    await post(route + "/control", { action: "settings", experimentalAlignment: true });
+    // The writable member can use the existing correction path on the same
+    // task. It advances the real revision, not the model's interpretation.
+    await worker.updateTask(id, task => { delete task.workSession; });
+    headers = aliceHeaders;
+    await post(route + "/control", { id, action: "resume", text: "补充共享意图" });
+    const corrected = await get(route + "/tasks/" + id);
+    assert.equal(corrected.revision, 5);
+    assert.equal(corrected.supplementPending, true);
+    assert.deepEqual(corrected.requirementHistory, expected);
+    headers = owner;
+    await post(route + "/sharing", { userId: alice.id, access: "revoked" });
+    headers = aliceHeaders;
+    await get(route + "/tasks/" + id, 404);
+    headers = bobHeaders;
+    assert.deepEqual((await get(route + "/tasks/" + id)).requirementHistory, expected);
+  });
   await t.test("active-only sharing roster, search-to-add, granular skill/mcp/principles/browser checkboxes, and blocked schedules/memories", async () => {
     headers = owner;
     const fresh = await post("/employees", { name: "青松", instruction: "初始原则", cwd: dir });

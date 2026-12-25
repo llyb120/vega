@@ -19,6 +19,7 @@ export type DeliveryVersionRef = {
   number: number;
   status: DeliveryVersionStatus;
   deliverableId?: string;
+  revisionFamily?: string;
   deliveryReviewReason?: string[];
 };
 
@@ -30,6 +31,7 @@ export type DeliveryVersionEntry = {
   at?: number;
   interimVersion?: string;
   deliverableId?: string;
+  revisionFamily?: string;
   deliveryReviewReason?: string[];
   settled?: boolean;
   seq?: number;
@@ -118,6 +120,36 @@ export function deliveryVersionDeliverableId(version?: { deliverableId?: string 
   return raw || DEFAULT_DELIVERABLE_ID;
 }
 
+/** An opaque host identity is required to claim report supersession across task frames. */
+function identifiedRevisionFamily(version: DeliveryVersionRef) {
+  const family = typeof version.revisionFamily === "string" ? version.revisionFamily.trim() : "";
+  return family ? JSON.stringify(["host", family, deliveryVersionDeliverableId(version)]) : "";
+}
+export function deliveryRevisionRows<T extends DeliveryVersionRef>(versions: readonly T[]) {
+  const families = new Map<string, { latest: T; delivered?: T; confirmed?: T; index: number }>();
+  return versions.map((version,index)=>{
+    const identity=identifiedRevisionFamily(version);
+    // Legacy snapshots without a reliable frame binding remain independently available.
+    const key=identity||JSON.stringify(["unbound", index]);
+    const family=families.get(key)??{latest:version,index:-1};
+    const prior=versions[family.index];
+    const previous=prior&&version.number-prior.number===index-family.index?prior:null;
+    family.latest=version; family.index=index;
+    if(isFinalDeliveryVersionStatus(version.status))family.delivered=version;
+    if(version.status==="final"||version.status==="accepted")family.confirmed=version;
+    families.set(key,family);
+    return {version,previous,family,identified:Boolean(identity)};
+  }).reverse().map(({version,previous,family,identified})=>{
+    const current=version===family.latest, delivered=version===family.delivered, confirmed=version===family.confirmed;
+    return {version,previous,historical:!current&&!delivered&&!confirmed,
+      label:!identified?"独立版本":current?"最新版":delivered?"最近已交付":confirmed?"最近已确认交付":`历史版本 · 已被 V${family.latest.number} 替代`};
+  });
+}
+export function deliveryRevisionSize(version:{bodyChars?:number;chars?:number}) {
+  if(typeof version.bodyChars==="number"&&Number.isSafeInteger(version.bodyChars)&&version.bodyChars>=0)return `正文 ${version.bodyChars.toLocaleString()} 字符`;
+  return typeof version.chars==="number"&&Number.isSafeInteger(version.chars)&&version.chars>=0?`快照 ${version.chars.toLocaleString()} 字符`:"";
+}
+
 export function deliveryVersionTaskId(message: Record<string, any> | null | undefined): string {
   if (!message || message.notice) return "";
   if (typeof message.topicTaskId === "string" && message.topicTaskId.trim()) return message.topicTaskId.trim();
@@ -128,7 +160,7 @@ export function deliveryVersionTaskId(message: Record<string, any> | null | unde
 }
 
 /**
- * Canonical version-family identity: `(senderScope, taskId, deliverableId)`.
+ * Canonical chat version lineage: sender + task + host lineage, or historical notice scope.
  * - Different tasks (even in the same chain or group chat) have different `taskId`s -> never merged.
  * - Different employees in a group chat have different `senderScope` -> never merged.
  * - Different deliverables on the same task have different `deliverableId` -> never merged.
@@ -143,8 +175,8 @@ export function deliveryVersionFamilyKey(message: Record<string, any> | null | u
   if (!taskId) return "";
   const author = message.author;
   const sender = author?.kind && author?.id ? `${author.kind}:${author.id}` : "assistant";
-  const deliverableId = deliveryVersionDeliverableId(ref);
-  return `${sender}\0${taskId}\0${deliverableId}`;
+  const family = identifiedRevisionFamily(ref) || JSON.stringify(["legacy-chat", deliveryVersionDeliverableId(ref), typeof message.taskNoticeId === "string" ? message.taskNoticeId : ""]);
+  return JSON.stringify([sender, taskId, family]);
 }
 
 export function isFinalDeliveryVersionMessage(message: Record<string, any> | null | undefined): boolean {
@@ -186,6 +218,7 @@ export function entriesFromMessage(message: Record<string, any>): DeliveryVersio
       ...(typeof raw.at === "number" && Number.isFinite(raw.at) ? { at: raw.at } : {}),
       ...(typeof raw.interimVersion === "string" && raw.interimVersion ? { interimVersion: raw.interimVersion } : {}),
       ...(item.deliverableId ? { deliverableId: item.deliverableId } : {}),
+      ...(item.revisionFamily ? { revisionFamily: item.revisionFamily } : {}),
       ...(Array.isArray(item.deliveryReviewReason) && { deliveryReviewReason: item.deliveryReviewReason }),
       ...(raw.settled || settled ? { settled: true } : {}),
       ...(Number.isSafeInteger(raw.seq) ? { seq: raw.seq } : {}),
@@ -202,6 +235,7 @@ export function entriesFromMessage(message: Record<string, any>): DeliveryVersio
     ...(typeof message.at === "number" && Number.isFinite(message.at) ? { at: message.at } : {}),
     ...(typeof message.interimVersion === "string" && message.interimVersion ? { interimVersion: message.interimVersion } : {}),
     ...(v.deliverableId ? { deliverableId: v.deliverableId } : {}),
+    ...(v.revisionFamily ? { revisionFamily: v.revisionFamily } : {}),
     ...(Array.isArray(v.deliveryReviewReason) && { deliveryReviewReason: v.deliveryReviewReason }),
     ...(settled ? { settled: true } : {}),
     ...(Number.isSafeInteger(message.seq) ? { seq: message.seq } : {}),
@@ -232,6 +266,7 @@ export function mergeDeliveryVersionEntries(
         at: item.at ?? prev.at,
         interimVersion: item.status === "reviewing" ? undefined : item.interimVersion ?? prev.interimVersion,
         deliverableId: item.deliverableId ?? prev.deliverableId,
+        revisionFamily: item.revisionFamily ?? prev.revisionFamily,
         deliveryReviewReason: item.deliveryReviewReason ?? prev.deliveryReviewReason,
         settled: Boolean(prev.settled || item.settled),
         seq: item.seq ?? prev.seq,
@@ -319,7 +354,12 @@ export function foldDeliveryVersionMessages<T extends Record<string, any>>(
 ): T[] {
   if (!Array.isArray(messages)) return [];
   const finalIds = new Set(messages.filter(m => isFinalDeliveryVersionMessage(m)).map(m => JSON.stringify([deliveryVersionTaskId(m), m.deliveryVersion?.id])));
-  const live = reviewingRows(options).filter(m => !finalIds.has(JSON.stringify([deliveryVersionTaskId(m),m.deliveryVersion?.id])));
+  const live = reviewingRows(options).filter(m => !finalIds.has(JSON.stringify([deliveryVersionTaskId(m),m.deliveryVersion?.id]))).map(row=>{
+    if(row.deliveryVersion?.revisionFamily)return row;
+    const matches=messages.filter(m=>deliveryVersionTaskId(m)===deliveryVersionTaskId(row)&&
+      (m.deliveryVersion?.id===row.deliveryVersion?.id||m.deliveryVersionHistory?.some((v:any)=>v.id===row.deliveryVersion?.id))&&m.taskNoticeId);
+    return matches.length===1?{...row,taskNoticeId:matches[0].taskNoticeId}:row;
+  });
   const { taskById, taskStatus } = options;
 
   const out: any[] = [];
@@ -407,6 +447,7 @@ export function foldDeliveryVersionMessages<T extends Record<string, any>>(
       number: latest.number,
       status: latest.status,
       ...(latest.deliverableId ? { deliverableId: latest.deliverableId } : {}),
+      ...(latest.revisionFamily ? { revisionFamily: latest.revisionFamily } : {}),
       ...(Array.isArray(latest.deliveryReviewReason) && { deliveryReviewReason: latest.deliveryReviewReason }),
     };
     const mergedTasks = bucket.latestMsg.tasks || anchor.tasks;
@@ -419,6 +460,7 @@ export function foldDeliveryVersionMessages<T extends Record<string, any>>(
       Boolean(anchor.deliveryVersionSettled) !== isSettled ||
       anchor.deliveryVersion?.id !== latestVersionRef.id ||
       anchor.deliveryVersion?.status !== latestVersionRef.status ||
+      anchor.deliveryVersion?.revisionFamily !== latestVersionRef.revisionFamily ||
       anchor.interimVersion !== latestInterim;
 
     if (needsCopy) {

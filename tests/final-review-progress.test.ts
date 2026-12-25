@@ -290,6 +290,26 @@ test("million-character review isolates both groups, joins ordered findings and 
     writing--;
   };
   let reject = true;
+  // The two workers independently await current-source checks before their
+  // first reviewer request. A single setImmediate is not a rendezvous: even
+  // genuinely parallel workers may reach their first requests on different
+  // event-loop turns. Hold P1 and P32 until both real requests have entered.
+  const firstPages = new Set<number>();
+  let releaseFirstPages!: () => void;
+  const bothFirstPages = new Promise<void>(resolve => { releaseFirstPages = resolve; });
+  const awaitPeer = async (page: number) => {
+    assert(!firstPages.has(page), "first group request must not repeat");
+    firstPages.add(page);
+    if (firstPages.size === 2) releaseFirstPages();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([bothFirstPages, new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(Error("parallel review did not enter both P1 and P32")), 10_000);
+      })]);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
+  };
   const ask: ReviewRequest = async (raw, _signal, _retry, {turn}) => {
     const packet = JSON.parse(raw);
     const history = turn!.history;
@@ -300,8 +320,12 @@ test("million-character review isolates both groups, joins ordered findings and 
     const page = packet.section.index;
     pages.push(page);
     peak = Math.max(peak, ++active);
-    await new Promise(resolve => setImmediate(resolve));
-    active--;
+    try {
+      if (page === 1 || page === 32) await awaitPeer(page);
+      await new Promise(resolve => setImmediate(resolve));
+    } finally {
+      active--;
+    }
     if (page === 32) {
       assert.equal(history.length, 0);
       assert.equal(packet.snapshot.precedingExcerpts.at(-1).page, "P31");
@@ -323,6 +347,7 @@ test("million-character review isolates both groups, joins ordered findings and 
     .check(task, rows, { ...delivery, body });
   const first = await run();
   assert.deepEqual(first.missing, ["核实单位"]);
+  assert.deepEqual([...firstPages].sort((a,b)=>a-b), [1,32]);
   assert.equal(peak, 2);
   assert.equal(peakWrites, 1);
   assert.equal(pages.at(-1), 63);
@@ -364,25 +389,26 @@ test("a failed group stops its sibling, keeps untouched checkpoints and preserve
   assert.deepEqual(pages.sort(), [1,2,3,4,8,9]);
 });
 
-test("READ and FIND share a per-page cap, with a separate serialized size ceiling and no backup vote", async t => {
+test("more than twelve pages and 48000 characters may be read; no-progress still stops without a backup vote", async t => {
   const { store, root, task, parent } = await fixture(t);
-  const rows: Message[] = [{role:"tool",seq:1,name:"read",text:"x".repeat(60000)}];
-  for (const mode of ["last","excess","wide"]) {
+  const rows: Message[] = [{role:"tool",seq:1,name:"read",text:"x".repeat(100000)}];
+  for (const mode of ["complete","stalled"]) {
     const attempts: ReviewAttempt[] = [];
-    const remaining: number[] = [];
-    const ask: ReviewRequest = async (raw, _signal, _retry, {turn}) => {
-      const n = turn!.read;
-      if (n) remaining.push(JSON.parse(raw).readsLeft);
-      if (mode === "wide") return "READ main#1 " + (4096*n);
-      if (mode === "last" && n === 12) return JSON.stringify({passed:true,basis:"receipts",refs:["R1"],missing:[]});
-      return n === 0 ? "READ main#1 0" : "FIND term" + n;
+    const remaining: unknown[] = [];
+    let calls=0;
+    const ask: ReviewRequest = async (raw) => {
+      const n=calls++;
+      if(n)remaining.push(JSON.parse(raw).readsLeft);
+      if(mode==="stalled")return n===0?"READ main#1 0":"FIND absent-"+n;
+      if(n===25)return JSON.stringify({passed:true,basis:"receipts",refs:["R1"],missing:[]});
+      return "READ main#1 "+4096*n;
     };
     const verdict = await new DeliveryReview(store, root, parent.signal, ask, new Redactor(), "primary","backup")
       .check(task, rows, delivery, attempts);
-    assert.equal(verdict.passed, mode === "last");
-    assert.equal(attempts.length, mode === "wide" ? 12 : 13);
-    assert.deepEqual(remaining, Array.from({length:attempts.length-1}, (_, i) => 11-i));
-    if (!verdict.passed) assert.equal(attempts.at(-1)?.failure, mode === "wide" ? "read_size" : "read_count");
+    assert.equal(verdict.passed,mode==="complete");
+    assert.equal(attempts.length,mode==="complete"?26:6);
+    assert(remaining.every(r=>r===null),"there is no fixed lifetime read count");
+    if(!verdict.passed)assert.equal(attempts.at(-1)?.failure,"read_no_progress");
     assert(!attempts.some(a => a.backup));
   }
 });
@@ -410,7 +436,7 @@ test("parallel text sessions isolate read budgets, standby history and citations
     }
     if (page === 1 || page === 3) {
       assert.doesNotMatch(JSON.stringify(history), page === 1 ? /needle3-/ : /needle1-/);
-      if (read < 12) return "FIND needle"+page+"-"+read;
+      if (read < 12) return "READ P"+(1+((Math.floor(read/3)+(page===3?2:0))%4))+" "+((read%3)*4096);
     }
     return "REVIEW\tPASS\nBASIS\treceipts\nREFS\tR1\nEND";
   };
@@ -425,14 +451,17 @@ test("parallel text sessions isolate read budgets, standby history and citations
 
 test("an interrupted read chain restarts at its page, keeping the other group's completed pages", async t => {
   const {store, root, task, parent} = await fixture(t);
-  let outage = true;
+  let outage = true, resumedOffset=0;
   const body = "文".repeat(65000);
   const ask: ReviewRequest = async (raw, _signal, _retry, {turn}) => {
     const n = turn!.read;
-    const page = JSON.parse(n ? turn!.history.at(-2*n)!.text! : raw).section.index;
-    if (page === 2 && n < 12) {
+    const packet=JSON.parse(n ? turn!.history.at(-2*n)!.text! : raw);
+    const page=packet.section.index;
+    if(page===2&&!outage&&n===0){resumedOffset=packet.snapshot.retrievalCheckpoint?.ranges||0;assert.equal(resumedOffset,6);}
+    if (page === 2 && n + resumedOffset < 12) {
       if (outage && n === 6) throw Error("outage");
-      return "FIND word"+n;
+      const offset=n+resumedOffset;
+      return "READ P"+(1+Math.floor(offset/3))+" "+(4096*(offset%3));
     }
     return JSON.stringify({passed:true,basis:"answer",refs:[],missing:[]});
   };
@@ -449,8 +478,8 @@ test("an interrupted read chain restarts at its page, keeping the other group's 
   assert((await run()).passed);
   assert.equal(attempts.filter(a=>a.outcome==="reused").length,3);
   const fresh = attempts.filter(a=>a.outcome!=="reused");
-  assert.deepEqual(fresh.map(a=>a.section),[...Array(13).fill(2),5]);
-  assert.deepEqual(fresh.slice(0,13).map(a=>a.read || 0), Array.from({length:13},(_,i)=>i));
+  assert.deepEqual(fresh.map(a=>a.section),[...Array(7).fill(2),5]);
+  assert.deepEqual(fresh.slice(0,7).map(a=>a.read || 0), Array.from({length:7},(_,i)=>i));
 });
 
 test("a duplicate after one read can be corrected without losing the original material or replaying an invalid reply", async t => {
@@ -477,7 +506,8 @@ test("a duplicate after one read can be corrected without losing the original ma
     assert.deepEqual(result.refs, ["main#1"]);
     assert.equal(packets[1].snapshotRead.next,4096);
     assert.match(packets[4].snapshotRead.result,/^second-window/);
-    assert.deepEqual(packets.slice(1).map(p=>p.readsLeft),[11,10,9,8,7,6]);
+    assert.deepEqual(packets.slice(1).map(p=>p.readsLeft),Array(6).fill(null));
+    assert.deepEqual(packets.slice(1).map(p=>p.readCount),[1,2,3,4,5,6]);
     assert.deepEqual(packets.slice(1).map(p=>p.readError),[undefined,"read_duplicate","read_format",undefined,"read_target","read_offset"]);
     assert(packets.filter(p=>p.readError).every(p=>p.hint && !p.snapshotRead && !p.cite));
     assert.deepEqual(attempts.map(a=>a.read || 0),[0,1,1,1,2,2,2]);
@@ -512,7 +542,7 @@ test("correction before the first successful read remains on standby, only withi
   assert.equal(attempts.find(a=>a.readCorrection)?.read,undefined);
 });
 
-test("corrective turns do not authorize omitted receipts, re-vote a refusal or extend the round cap", async t => {
+test("corrective turns do not authorize omitted receipts, re-vote a refusal or evade the no-progress guard", async t => {
   const {root, store, task, parent} = await fixture(t);
   const rows: Message[] = Array.from({length:42}, (_, i) => ({role:"tool",seq:i+1,name:"read",text:"inventory "+i}));
   for (const mode of ["invalid","refusal","limit"]) {
@@ -534,8 +564,8 @@ test("corrective turns do not authorize omitted receipts, re-vote a refusal or e
     assert.equal(attempts[1].readCorrection,"read_offset");
     assert(!attempts.some(a=>a.backup));
     if (mode === "refusal") assert.deepEqual(result.missing,["核实单位"]);
-    else assert.equal(attempts.at(-1)?.failure,mode === "limit" ? "read_count" : "invalid_refs");
-    assert.equal(calls,mode === "limit" ? 13 : 2);
+    else assert.equal(attempts.at(-1)?.failure,mode === "limit" ? "read_no_progress" : "invalid_refs");
+    assert.equal(calls,mode === "limit" ? 5 : 2);
   }
 });
 
@@ -669,7 +699,7 @@ test("a previous gap locates hidden original text without counting it as fresh e
   assert.deepEqual(packets[1].newRefs,["main#2"]);
 });
 
-test("batched reads preserve order, original provenance and the 12-command cap in both protocols", async t => {
+test("batched reads preserve order and provenance beyond twelve commands in both protocols", async t => {
   const { root, store, task, parent } = await fixture(t);
   const rows: Message[] = Array.from({ length: 40 }, (_, i) => ({
     role: "tool", seq: i + 1, name: "read", text: "distinct item " + (i + 1) + ".",
@@ -681,24 +711,22 @@ test("batched reads preserve order, original provenance and the 12-command cap i
     const ask: ReviewRequest = async input => {
       const p = fixturePacket(input);
       packets.push(p);
-      if (packets.length <= 3) {
+      if (packets.length <= (excess?4:3)) {
         const base = 4 * (packets.length - 1);
         return "READ BATCH " + JSON.stringify(["READ main#"+(base+1)+" 0", "FIND item "+(base+2)+".",
           "READ main#"+(base+3)+" 0", "READ main#"+(base+4)+" 0"]);
       }
-      if (excess) return "FIND extra";
       const cite = p.snapshotRead.batch[1].hits[0].cite;
       return text ? approved.replace("R1",cite) : JSON.stringify({ passed:true, basis:"receipts", refs:[cite], missing:[] });
     };
     const result = await new DeliveryReview(store,root,parent.signal,ask,new Redactor(),"primary","backup")
       .check(task,rows,delivery,attempts);
-    assert.equal(result.passed,!excess);
-    if (result.passed) assert.deepEqual(result.refs,["main#10"]);
-    else assert.equal(attempts.at(-1)?.failure,"read_count");
-    assert.equal(packets.length,4);
+    assert(result.passed,JSON.stringify(result));
+    assert.deepEqual(result.refs,[excess?"main#14":"main#10"]);
+    assert.equal(packets.length,excess?5:4);
     assert.match(packets[0].snapshot.readGuide,/READ BATCH/);
-    assert.deepEqual(packets.slice(1).map(p=>p.readsLeft),[8,4,0]);
-    assert.deepEqual(attempts.map(a=>a.read ?? 0),[0,4,8,12]);
+    assert.deepEqual(packets.slice(1).map(p=>p.readsLeft),Array(excess?4:3).fill(null));
+    assert.deepEqual(attempts.map(a=>a.read ?? 0),excess?[0,4,8,12,16]:[0,4,8,12]);
     assert.deepEqual(packets[1].snapshotRead.batch.map((item:any)=>item.ref ?? item.hits[0].ref),
       ["main#1","main#2","main#3","main#4"]);
   }
@@ -720,7 +748,8 @@ test("a rejected batch grants no hidden citations, retains no command and consum
     assert(!(await review.check(task,rows,delivery)).passed);
     assert.equal(packets.length,2);
     assert(packets[1].readError && !packets[1].snapshotRead);
-    assert.equal(packets[1].readsLeft,11);
+    assert.equal(packets[1].readsLeft,null);
+    assert.equal(packets[1].readCount,1);
     assert.doesNotMatch(history,/invalid-path|READ main#1 0|entry 0"/);
   }
 });
@@ -756,8 +785,8 @@ test("automatic retrieval reuses standby history, citations and budget, requirin
     assert.deepEqual(packets[2].newRefs,["main#1"]);
     assert.deepEqual(packets[2].receipts.map((p:any)=>p.ref),["main#1"]);
     assert.notEqual(packets[2].receipts[0].cite,packets[1].snapshotRead.cite);
-    assert.equal(packets[2].readsLeft,11);
-    assert.equal(packets[3].readsLeft,10);
+    assert.equal(packets[2].readsLeft,null);
+    assert.equal(packets[3].readsLeft,null);
     assert.equal(packets[3].readError,"read_duplicate");
   }
 });

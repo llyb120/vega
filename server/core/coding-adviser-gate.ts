@@ -14,6 +14,7 @@ import type { Outcome } from "./tools";
 import { isTokenBudgetTrippedError } from "./token-budget";
 import { ProviderError } from "./provider";
 import { completionInputError } from "./public-tools";
+import { DELIVERY_SUMMARY_MAX, validDeliverySummary } from "../../shared/task-delivery.js";
 import { clip, type Redactor } from "./util";
 
 // The session, not the current employee setting, owns the scheduler contract.
@@ -590,7 +591,7 @@ export function isCodePlanReviewCall(c: Call): boolean {
   return false;
 }
 
-function hasRealStepOutput(output: unknown): output is { step?: unknown; label?: unknown; text?: unknown; ref?: unknown; paths?: unknown; preview?: unknown } {
+function hasRealStepOutput(output: unknown): output is { step?: unknown; label?: unknown; text?: unknown; ref?: unknown; paths?: unknown; preview?: unknown; revision?: unknown } {
   if (!output || typeof output !== "object" || Array.isArray(output)) return false;
   const o = output as Record<string, unknown>;
   const hasText = typeof o.text === "string" && o.text.trim().length > 0;
@@ -598,7 +599,7 @@ function hasRealStepOutput(output: unknown): output is { step?: unknown; label?:
   const hasPaths = Array.isArray(o.paths) && o.paths.length > 0;
   const hasPreview = Boolean(o.preview && typeof o.preview === "object" && !Array.isArray(o.preview) &&
     Object.values(o.preview as Record<string, unknown>).some((v) => typeof v === "string" && v.trim().length > 0));
-  return hasText || hasRef || hasPaths || hasPreview;
+  return hasText || hasRef || hasPaths || hasPreview || Boolean(o.revision && typeof o.revision === "object");
 }
 
 function extractedWriteBody(c: Call): string {
@@ -631,6 +632,11 @@ async function batchPublishesCodePlan(
       const body = typeof out.text === "string" && out.text.trim()
         ? out.text.trim()
         : (typeof out.ref === "number" ? resolveStepOutputBody(await rows(), out) : "");
+      if(out.revision){
+        const prior=(task.stepOutputs||[]).findLast((v:any)=>v.step===out.step&&v.explicitLabel===true&&v.label===label);
+        const revisionText=[label||"",msg,String(prior?.text||""),JSON.stringify(out.revision)].join("\n");
+        if(isCoding||isCodeChangePlanText(revisionText,label))return true;
+      }
       const codeSignal = isCoding || hasCodeContext([label || "", msg, body].join("\n"));
       if (Array.isArray(out.paths) && out.paths.some((p) => typeof p === "string" && isCodeChangePlanPath(p, codeSignal))) return true;
       if (body && isCodeChangePlanText(body, label)) return true;
@@ -1103,7 +1109,7 @@ export class CodingAdviserGate {
     const final = calls.find(closeout);
     if (final && this.root.codingDesignV2) {
       const summary = final.arguments.summary;
-      const badSummary = summary !== undefined && (typeof summary !== "string" || !summary.trim() || [...summary].length > 400);
+      const badSummary = summary !== undefined && !validDeliverySummary(summary);
       const invalid = completionInputError(final.arguments);
       const hint = !workPending && !final.arguments.files && !final.arguments.preview && !final.arguments.outlineReviewRetry
         ? await this.preflight?.(task) : undefined;
@@ -1112,7 +1118,7 @@ export class CodingAdviserGate {
       const fresh = hint && hint !== this.lastPreflight;
       this.lastPreflight = hint;
       if (badSummary || invalid || fresh) return blocked(badSummary ? "coding_summary_invalid" : "coding_delivery_invalid",
-        [badSummary && "summary 须为 1–400 字。", invalid && this.redact.text(invalid), hint,
+        [badSummary && ("summary 须为非空字符串，安全上限 " + DELIVERY_SUMMARY_MAX + " 字。"), invalid && this.redact.text(invalid), hint,
           "本批未执行。保留正文和已有回执，一次修正上述问题后再提交，无需重做任务。"].filter(Boolean).join("\n"));
     }
     const live = () => this.isLive(task, scope, signal);
