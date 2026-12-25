@@ -1,3 +1,4 @@
+import { supportsProgressiveQuery } from "./progressive-query";
 import { scopedFramePhase } from "./frame-evidence";
 import { planGapContinuation, type GapList } from "./review-gaps";
 import { indexedReceipt, frameReceiptItems } from "./frame-receipt-index";
@@ -587,6 +588,7 @@ export class Tools {
   deliveryReviewMode?: import("../../shared/delivery-review-mode").DeliveryReviewMode;
   deliveryReviewAttemptId?: string;
   alignmentRevision?: number;
+  queryFrameKey?: string;
   batchYield?: BatchYieldCoordinator;
   private credentials: CredentialBinding[] = [];
   private vaultUsedInRun = false;
@@ -918,6 +920,7 @@ export class Tools {
     return {
       kind: "task",
       ...(this.session.asyncCoordinator && { asyncCoordinator: true }),
+      ...(supportsProgressiveQuery(this.session) && { progressiveQueryV1: true }),
       ...(this.session.novaChecks && { novaVerification: true }),
       taskId: this.session.taskId,
       // Only the isolated relay session lacks task_complete; a main task that switched to computer in its own session still delivers.
@@ -1062,6 +1065,7 @@ export class Tools {
       kind: (this.session.taskId ? "task" : this.session.employeeId ? "chat" : "normal") as ToolContext["kind"], computer: isolatedComputer,
       ...(this.session.asyncCoordinator && { asyncCoordinator: true }),
       ...(supportsAlignment(this.session) && { alignmentV1: true }),
+      ...(supportsProgressiveQuery(this.session) && { progressiveQueryV1: true }),
       ...(this.session.novaChecks && { novaVerification: true }),
       ...(this.session.groupId && this.session.employeeId && !this.session.taskId && { group: true }),
     } : undefined; // Wire schemas are stable; executeInner uses the actual caller's ToolContext.
@@ -2947,6 +2951,10 @@ export class Tools {
   }
   private async employee(internal: Internal, tool = "", publicArgs: Obj = {}, hostCallId?:string): Promise<Outcome> {
     let a = internal.args;
+    if (a.queryEffort !== undefined) {
+      assert(supportsProgressiveQuery(this.session) && this.queryFrameKey !== undefined, "本轮未开启渐进式查询执行");
+      this.refuseSecrets(tool, { queryEffort: a.queryEffort }, publicArgs);
+    }
     if (a.alignment !== undefined) {
       assert(supportsAlignment(this.session) && this.alignmentRevision !== undefined, "本轮未开启需求对齐，请省略 alignment");
       this.refuseSecrets(tool, { alignment: a.alignment }, publicArgs);
@@ -3340,6 +3348,10 @@ export class Tools {
     const execOrigin: MemoryOrigin = this.session.taskId ? "model_task" : "model_chat";
     const auditActorId = source?.actorId || source?.group?.from?.id || this.session.ownerId;
     const auditActorName = source?.group?.from?.name;
+    const querySource = immediate && directRequest && (original || source)?.role === "user" &&
+      !a.parentTaskId && !source?.quote && !source?.taskRefs?.length && !source?.topicTaskId &&
+      (!split || item && (original || source)?.text?.includes(item))
+      ? { session: this.session.id, seq: (original || source)!.seq!, ...(split && { split: true as const, item }) } : undefined;
     const attempts: import("./review-requests").ReviewAttempt[] = [];
     const result = await employee.execute(
       this.session.taskId || "",
@@ -3360,6 +3372,8 @@ export class Tools {
         ...(this.deliveryReview ? { deliveryReview: this.deliveryReview, reviewAttempts: attempts } : {}),
         ...(a.action === "complete" && this.deliveryReviewEnabled !== undefined && { deliveryReviewEnabled: this.deliveryReviewEnabled, deliveryReviewMode: this.deliveryReviewMode, deliveryReviewAttemptId: this.deliveryReviewAttemptId, deliveryReviewCallId:hostCallId }),
         ...(a.alignment && { alignmentRevision: this.alignmentRevision }),
+        ...(querySource && { querySource }),
+        ...(a.queryEffort && { queryFrameKey: this.queryFrameKey }),
         sessionId: this.session.id,
         actorId: auditActorId,
         ...(auditActorName ? { actorName: auditActorName } : {}),

@@ -89,6 +89,27 @@ async function fixture(text='撰写一份仅供我自己参考的草稿') {
   emp.busy.set(taskId,{session:'',computer:false});
   return {dir,store,engine,emp,actor,chat,taskId,task:async()=>(await emp.findTask(taskId))!,cleanup:async()=>{emp.busy.delete(taskId);await engine.close();await store.close();await rm(dir,{recursive:true,force:true});}};
 }
+test('progressive execution and adaptive review are independently authorized, persisted settings', {timeout:30000},async t=>{
+  const f=await fixture();t.after(f.cleanup);const {emp,actor,store}=f;
+  const save=(args:Record<string,unknown>,who=actor)=>emp.control({action:'settings',...args},undefined,true,undefined,who);
+  const check=async(progressive:boolean,mode:string)=>{
+    const saved=await emp.profile();
+    assert.equal(saved.experimentalProgressiveQuery===true,progressive);
+    assert.equal(saved.deliveryReviewMode,mode);
+    assert.equal(saved.deliveryReviewEnabled,mode!=='off');
+  };
+  await check(false,'auto');
+  await save({experimentalProgressiveQuery:true});await check(true,'auto');
+  await save({deliveryReviewEnabled:true});await check(true,'auto'); // stale client cannot overwrite the selected mode
+  await save({deliveryReviewMode:'off'});await check(true,'off');
+  await save({deliveryReviewMode:'strict',experimentalProgressiveQuery:false});await check(false,'strict');
+  await assert.rejects(save({deliveryReviewMode:'auto',experimentalProgressiveQuery:true},{...actor,actorId:'other'}),/管理权限/);
+  await assert.rejects(save({deliveryReviewMode:'auto',experimentalProgressiveQuery:'true'}),/布尔值/);
+  await check(false,'strict');
+  await store.run("UPDATE web_users SET role='viewer' WHERE id='owner'");
+  await assert.rejects(save({deliveryReviewMode:'auto',experimentalProgressiveQuery:true}),/管理权限/);
+  await check(false,'strict');
+});
 for(const mode of ['pass','gaps','unavailable','accept','supplement','restart','share','lost_author'] as const) test('real Engine + SQLite deferred review / '+mode,{timeout:30000},async t=>{
   const f=await fixture();t.after(f.cleanup);
   const {emp,store,engine,taskId,actor,chat}=f;let worker=0,review=0;
