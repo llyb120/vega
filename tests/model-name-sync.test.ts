@@ -6,33 +6,35 @@ import { modelEntries } from "../server/core/config";
 import { Catalog } from "../server/core/catalog";
 import { alignOpendesignEco, convertCatalog } from "../server/core/model-capabilities";
 
-test("refresh follows upstream; explicit and ambiguous historical aliases are retained until reset", () => {
+test("refresh follows upstream; historical labels follow the directory; explicit aliases stay pinned", () => {
   const refresh = (saved: Record<string, any>, name: string) => mergeCatalogModels({ v: { name } }, saved);
   const auto = refresh({}, "Directory");
   assert.deepEqual(auto.v, { name:"Directory", nameSource:"catalog", catalogName:"Directory" });
   assert.equal(refresh(auto, "Renamed").v.name, "Renamed");
   assert.equal(refresh({v:{name:"Directory"}}, "Directory").v.nameSource,"catalog");
   const legacy = refresh({v:{name:"Legacy", contextSource:"catalog"}}, "Directory");
-  assert.deepEqual([legacy.v.name, legacy.v.catalogName, legacy.v.nameSource], ["Legacy","Directory","manual"]);
-  assert.equal(refresh(legacy,"Next").v.name,"Legacy");
+  assert.deepEqual([legacy.v.name, legacy.v.catalogName, legacy.v.nameSource], ["Directory","Directory","catalog"]);
+  assert.equal(refresh(legacy,"Next").v.name,"Next");
   const pinned = structuredClone(auto);
   editModelName(pinned.v,"Directory"); // Explicit alias even if spelled identically.
   assert.equal(refresh(pinned,"Next").v.name,"Directory");
   const oldClient = structuredClone(auto);
   oldClient.v.name = "Edited elsewhere";
-  assert.equal(refresh(oldClient,"Next").v.name, "Edited elsewhere");
-  assert.equal(refresh(oldClient,"Next").v.nameSource,"manual");
-  for (const row of [auto,legacy]) {
+  assert.equal(refresh(oldClient,"Next").v.name, "Next");
+  assert.equal(refresh(oldClient,"Next").v.nameSource,"catalog");
+  for (const row of [auto,pinned]) {
     for (const directory of [{}, {v:{}}, {v:{name:"  "}}]) {
       const saved = mergeCatalogModels(directory, row);
       assert.equal(saved.v.name,row.v.name);
       assert.equal(saved.v.catalogName,"Directory");
-      assert.equal(refresh(saved,"Returned").v.name, row===auto?"Returned":"Legacy");
+      assert.equal(refresh(saved,"Returned").v.name, row===auto?"Returned":"Directory");
     }
   }
-  useCatalogName(legacy.v);
-  assert.equal(legacy.v.name,"Directory");
-  assert.equal(refresh(legacy,"Next").v.name,"Next");
+  useCatalogName(pinned.v);
+  assert.equal(pinned.v.name,"Directory");
+  assert.equal(refresh(pinned,"Next").v.name,"Next");
+  const fallback = mergeCatalogModels({v:{name:"Fallback"}}, {v:{name:"Legacy"}}, "raw", {});
+  assert.deepEqual(fallback.v, {name:"Legacy"});
   const unknown = {name:"Unknown"};
   useCatalogName(unknown);
   assert.equal(mergeCatalogModels({}, {v:unknown}).v.name,"Unknown");

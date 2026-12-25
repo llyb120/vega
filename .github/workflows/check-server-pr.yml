@@ -63,6 +63,7 @@ jobs:
           tests/delivery-quality.test.ts
           tests/review-requests.test.ts
           tests/model-name-sync.test.ts
+          tests/provider-name-refresh.test.ts
           tests/model-protocol.test.ts
           tests/model-receipt.test.ts
           tests/audit-text-protocol.test.ts

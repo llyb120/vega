@@ -1,3 +1,4 @@
+import { discoverAndRefreshProviderNames } from "./provider-name-refresh";
 import { scopedFramePhase } from "./frame-evidence";
 import { projectHostReceipt } from "./model-receipt";
 import { activeBotMember, taskConversationUser } from "./bot-sharing";
@@ -1509,6 +1510,21 @@ export class Engine {
     }
     const sysCfg = await this.systemConfig().catch(() => undefined);
     return configuredModelCost(sysCfg?.provider, usage);
+  }
+  async discoverProviderModels(id: string, provider: Obj, userId?: string): Promise<Obj> {
+    const result = await discoverAndRefreshProviderNames(this.store, this.catalog, id, provider,
+      userId ? { model: "", provider: {} } : await this.systemConfig(), userId);
+    if (!result.updatedNames) return result;
+    if (userId) {
+      this.userConfigVersions.set(userId, (this.userConfigVersions.get(userId) || 0) + 1);
+      this.effectiveConfigCache.delete(userId);
+      this.emit({ type: "config_changed", targetUser: userId, data: { scope: "user" } });
+      return { ...result, config: await this.userConfigView(userId) };
+    }
+    this.systemConfigVersion = (this.systemConfigVersion || 0) + 1;
+    this.effectiveConfigCache.clear();
+    this.emit({ type: "config_changed", data: { scope: "system" } });
+    return { ...result, config: maskedConfig(await this.systemConfig()) };
   }
   async saveUserConfig(userId: string, input: SaveUserConfigInput) {
     const view = await saveUserConfigCore(this.store, userId, input, {

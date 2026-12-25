@@ -1,4 +1,4 @@
-import { keepOwnNameSource, syncCatalogName } from "./model-names";
+import { keepOwnNameSource, observedName, syncCatalogName } from "./model-names";
 
 export const REASONING_EFFORT_PRESETS = [
   "none",
@@ -225,6 +225,7 @@ function mergeSingleCatalogAndSavedModel(
   dyn: Record<string, any>,
   saved: Record<string, any>,
   source: "raw" | "discovery",
+  label: unknown,
 ): Record<string, any> {
   const dynHasVariants = isPlainRecord(dyn.variants) && Object.keys(dyn.variants).length > 0;
   const savedHasVariants = isPlainRecord(saved.variants) && Object.keys(saved.variants).length > 0;
@@ -258,7 +259,7 @@ function mergeSingleCatalogAndSavedModel(
     merged.variants = dyn.variants;
   }
   // Discovery already merged any local alias; never treat that alias as the directory label.
-  return syncCatalogName(merged, saved, source === "discovery" ? dyn.catalogName : dyn.name);
+  return syncCatalogName(merged, saved, label);
 }
 
 /**
@@ -270,7 +271,10 @@ export function mergeCatalogModels(
   catalogModels: Record<string, any> = {},
   savedModels: Record<string, any> = {},
   source: "raw" | "discovery" = "raw",
+  observedNames?: Record<string, string>,
 ): Record<string, any> {
+  const label = (id: string, row: Record<string, any>) => observedNames === undefined
+    ? (source === "discovery" ? row.catalogName : row.name) : observedName(observedNames, id);
   const savedByLower = new Map<string, string>();
   for (const savedKey of Object.keys(savedModels)) {
     const lower = savedKey.toLowerCase();
@@ -290,12 +294,12 @@ export function mergeCatalogModels(
       }
       continue;
     }
-    out[catKey] = source === "raw" && isPlainRecord(dyn) ? syncCatalogName(dyn, undefined, dyn.name) : dyn;
+    out[catKey] = source === "raw" && isPlainRecord(dyn) ? syncCatalogName(dyn, undefined, label(catKey, dyn)) : dyn;
   }
   for (const [savedKey, saved] of Object.entries(savedModels)) {
     const dyn = matchedCatalogBySaved.get(savedKey);
     if (dyn && isPlainRecord(saved)) {
-      out[savedKey] = mergeSingleCatalogAndSavedModel(dyn, saved, source);
+      out[savedKey] = mergeSingleCatalogAndSavedModel(dyn, saved, source, label(savedKey, dyn));
     } else {
       out[savedKey] = saved;
     }
