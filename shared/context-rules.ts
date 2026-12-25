@@ -1,10 +1,34 @@
 export type ContextRule = { keyword: string; context: number };
 export type ContextRuleDraft = { keyword: string; context: string };
 
+export const DEFAULT_CHAT_CONTEXT_BUDGET = 128_000;
+export const MIN_CHAT_CONTEXT_BUDGET = 16_000;
+
 export function parseContextTokens(text: string): number | null {
   const match = /^(\d+)(k)?$/i.exec(text.trim());
   const tokens = match ? Number(match[1]) * (match[2] ? 1000 : 1) : NaN;
   return Number.isSafeInteger(tokens) && tokens > 0 ? tokens : null;
+}
+
+export function formatContextTokens(tokens: number): string {
+  return Number.isSafeInteger(tokens) && tokens >= 1000 && tokens % 1000 === 0
+    ? `${tokens / 1000}K`
+    : String(tokens);
+}
+
+export function validateChatContextBudget(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < MIN_CHAT_CONTEXT_BUDGET) {
+    throw Error(`沟通会话压缩预算必须是至少 ${MIN_CHAT_CONTEXT_BUDGET} tokens 的整数（如 128K 或 128000）`);
+  }
+  return value;
+}
+
+export function resolveChatContextBudget(config?: { chatContextBudget?: unknown } | null): number {
+  const raw = config?.chatContextBudget;
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= MIN_CHAT_CONTEXT_BUDGET
+    ? raw
+    : DEFAULT_CHAT_CONTEXT_BUDGET;
 }
 
 export function validateContextRules(value: unknown): ContextRule[] {

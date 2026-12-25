@@ -1,10 +1,18 @@
 <script setup vapor>
 import Icon from "./Icon.vue";
 import { computed, ref, watch } from "vue";
+import {
+  DEFAULT_CHAT_CONTEXT_BUDGET,
+  MIN_CHAT_CONTEXT_BUDGET,
+  formatContextTokens,
+  parseContextTokens,
+} from "../../shared/context-rules";
 import { stripUserPrefix } from "../../shared/user-config";
 const props = defineProps({ api: Function, config: Object, models: Array, personal: Boolean });
 const emit = defineEmits(["saved", "error", "notice", "open-providers"]);
 const executor = ref("model"), inheritCli = ref(true);
+const chatBudgetInput = ref(formatContextTokens(DEFAULT_CHAT_CONTEXT_BUDGET)),
+  inheritChatBudget = ref(true);
 const busy = ref(false),
   reuseAdmin = ref(true),
   sceneModes = ref({ lightweight: "inherit", computer: "inherit", ui_polish: "inherit", scheduler_main: "override", planner: "override", verifier: "override", audit: "override" }),
@@ -115,12 +123,35 @@ const incomplete = computed(() =>
     })
     .map(([, label]) => label),
 );
+const adminChatBudget = computed(() => {
+  const raw = props.config?.adminChatContextBudget;
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= MIN_CHAT_CONTEXT_BUDGET
+    ? raw
+    : DEFAULT_CHAT_CONTEXT_BUDGET;
+});
+const adminChatBudgetLabel = computed(() => formatContextTokens(adminChatBudget.value));
+function parseValidChatBudget(text) {
+  const parsed = parseContextTokens(String(text ?? ""));
+  return parsed !== null && parsed >= MIN_CHAT_CONTEXT_BUDGET ? parsed : null;
+}
+function normalizeChatBudgetInput() {
+  const parsed = parseValidChatBudget(chatBudgetInput.value);
+  if (parsed !== null) chatBudgetInput.value = formatContextTokens(parsed);
+}
+function toggleInheritChatBudget(checked) {
+  inheritChatBudget.value = checked;
+  if (checked) chatBudgetInput.value = adminChatBudgetLabel.value;
+}
 watch(
   () => [props.config, props.personal],
   () => {
     if (props.personal) {
       inheritCli.value = props.config?.inheritCodingExecutor ?? (props.config?.scenes?.coding?.mode !== "override");
       reuseAdmin.value = props.config?.reuseAdmin !== false;
+      const ownBudget = props.config?.chatContextBudget;
+      const hasOwnBudget = typeof ownBudget === "number" && Number.isSafeInteger(ownBudget) && ownBudget >= MIN_CHAT_CONTEXT_BUDGET;
+      inheritChatBudget.value = !hasOwnBudget;
+      chatBudgetInput.value = formatContextTokens(hasOwnBudget ? ownBudget : adminChatBudget.value);
       const nextModes = {};
       const nextChoices = {};
       for (const [key] of scenes.value) {
@@ -139,6 +170,12 @@ watch(
       return;
     }
     executor.value = props.config?.codingExecutor || "model";
+    const sysBudget = props.config?.chatContextBudget;
+    chatBudgetInput.value = formatContextTokens(
+      typeof sysBudget === "number" && Number.isSafeInteger(sysBudget) && sysBudget >= MIN_CHAT_CONTEXT_BUDGET
+        ? sysBudget
+        : DEFAULT_CHAT_CONTEXT_BUDGET,
+    );
     choices.value = Object.fromEntries(
       scenes.value.map(([key]) => {
         if (key === "audit") return [key, buildAuditChoices(props.config?.scenes)];
@@ -212,7 +249,15 @@ async function save() {
         emit("error", "以下自定义场景尚未选择个人模型，请选择模型或切换为「复用管理员配置」：" + incomplete.value.join("、"));
         return;
       }
-      const allInherit = inheritCli.value && scenes.value.every(([key]) => sceneModes.value[key] !== "override");
+      let personalBudget = null;
+      if (!inheritChatBudget.value) {
+        personalBudget = parseValidChatBudget(chatBudgetInput.value);
+        if (personalBudget === null) {
+          emit("error", "请输入不小于 16K 的上下文预算，例如 128K 或 128000。");
+          return;
+        }
+      }
+      const allInherit = inheritCli.value && inheritChatBudget.value && scenes.value.every(([key]) => sceneModes.value[key] !== "override");
       const auditMode = sceneModes.value.audit === "override" ? "override" : "inherit";
       const scenesPayload = {
         ...Object.fromEntries(
@@ -237,15 +282,22 @@ async function save() {
       const saved = await props.api("/me/config", "POST", {
         reuseAdmin: allInherit,
         inheritCodingExecutor: inheritCli.value,
+        chatContextBudget: personalBudget,
         scenes: scenesPayload,
       });
       emit("saved", saved);
       emit("notice", allInherit ? "已保存：全部场景复用管理员配置" : "个人场景模型已保存");
       return;
     }
+    const adminBudget = parseValidChatBudget(chatBudgetInput.value);
+    if (adminBudget === null) {
+      emit("error", "请输入不小于 16K 的上下文预算，例如 128K 或 128000。");
+      return;
+    }
     const next = JSON.parse(JSON.stringify(props.config || {}));
     delete next.model;
     next.codingExecutor = executor.value;
+    next.chatContextBudget = adminBudget;
     next.scenes = {
       ...Object.fromEntries(
         scenes.value.map(([key]) => [
@@ -376,6 +428,40 @@ async function save() {
             <button v-if="choices[key].length < maxSceneModels(key)" type="button" class="sm ghost add-model" @click="choices[key].push({ model: '' })"><Icon name="plus" :size="14" />{{ choices[key].length ? "备用模型" : "选择模型" }}</button>
           </template>
         </template>
+        <details v-if="key === 'lightweight'" class="chat-budget-option">
+          <summary>沟通会话压缩预算</summary>
+          <template v-if="!personal">
+            <label class="budget-field">
+              <span>上下文预算</span>
+              <input
+                v-model="chatBudgetInput"
+                type="text"
+                aria-label="沟通会话上下文预算"
+                placeholder="如 128K 或 128000"
+                :aria-invalid="parseValidChatBudget(chatBudgetInput) === null"
+                @blur="normalizeChatBudgetInput"
+              />
+            </label>
+            <p class="hint">仅用于热心市民私聊和群聊的历史上下文压缩。较小的预算有助于降低长会话响应延迟，但会更早压缩历史内容。默认 128K（最小 16K），不超过模型实际窗口。</p>
+          </template>
+          <p v-else-if="reuseAdmin" class="hint">当前随管理员配置（{{ adminChatBudgetLabel }}）。切换为自定义配置后可单独调整沟通会话压缩预算。</p>
+          <template v-else>
+            <label class="budget-inherit"><input type="checkbox" :checked="inheritChatBudget" aria-label="沟通会话压缩预算跟随管理员" @change="toggleInheritChatBudget($event.target.checked)" /> 跟随管理员（当前 {{ adminChatBudgetLabel }}）</label>
+            <label class="budget-field">
+              <span>上下文预算</span>
+              <input
+                v-model="chatBudgetInput"
+                type="text"
+                aria-label="沟通会话上下文预算"
+                placeholder="如 128K 或 128000"
+                :disabled="inheritChatBudget"
+                :aria-invalid="!inheritChatBudget && parseValidChatBudget(chatBudgetInput) === null"
+                @blur="normalizeChatBudgetInput"
+              />
+            </label>
+            <p class="hint">仅用于热心市民私聊和群聊的历史上下文压缩，不影响任务主控与子阶段专家窗口（最小 16K）。</p>
+          </template>
+        </details>
         <details v-if="key === 'scheduler_main'" class="cli-option">
           <summary>外部编码 CLI（可选）</summary>
           <template v-if="!personal">
@@ -390,9 +476,12 @@ async function save() {
   </section>
 </template>
 <style scoped>
-.cli-option { margin-top: 10px; }
-.cli-option summary { cursor: pointer; }
-.cli-option[open] summary { margin-bottom: 8px; }
+.cli-option, .chat-budget-option { margin-top: 10px; }
+.cli-option summary, .chat-budget-option summary { cursor: pointer; }
+.cli-option[open] summary, .chat-budget-option[open] summary { margin-bottom: 8px; }
+.chat-budget-option .budget-inherit { display: inline-flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+.chat-budget-option .budget-field { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.chat-budget-option .budget-field input { width: 140px; max-width: 100%; min-width: 0; box-sizing: border-box; }
 .callout { margin-bottom: 14px; }
 .reuse-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-2); }
 .reuse-banner.ok { border-color: color-mix(in srgb, var(--ok) 35%, var(--border)); background: color-mix(in srgb, var(--ok-soft) 55%, var(--surface)); }

@@ -1,7 +1,7 @@
 import type { Obj } from "./util";
 import { assert, expand, httpURL, object, clone } from "./util";
 import { validateMcpServer } from "../../shared/mcp-config";
-import { modelContext, validateContextRules } from "../../shared/context-rules";
+import { modelContext, validateChatContextBudget, validateContextRules } from "../../shared/context-rules";
 import { normalizeModelCost, validateModelCost } from "../../shared/model-cost";
 import { resolveEffectiveModelVariants, validateReasoningEfforts } from "../../shared/reasoning-efforts";
 import {
@@ -74,6 +74,8 @@ export type Config = {
   scheduler?: SchedulerConfig;
   phaseBudgets?: PhaseBudgetsConfig;
   codingExecutor?: "model" | "codex" | "antigravity";
+  /** ACP context compression budget in tokens for employee chat sessions (default 128_000). */
+  chatContextBudget?: number;
 };
 export type EffectiveConfig = Config & {
   _userId?: string;
@@ -612,6 +614,7 @@ export function normalizeLegacyConfig(config: Config): Config {
 export function validateConfig(c: Config) {
   normalizeLegacyConfig(c);
   validateCodingExecutor(c.codingExecutor);
+  validateChatContextBudget(c.chatContextBudget);
   validatePhaseBudgets(c.phaseBudgets);
   for (const [pid, p] of Object.entries(c.provider || {})) {
     if (p.api !== undefined) {

@@ -29,7 +29,7 @@ import { expandBuiltin } from "./builtins";
 import { SCENE_KEYS, SCHEDULER_SCENES, externalCoding, isVisionRequiredScene, sceneAvailable, uiPolishCandidateModels, uiPolishPrimaryModel, validateCodingExecutor, validateProviderPricing, validateProviderReasoningEfforts, requireSceneModel, sceneModels, sceneModelSelection, maskedConfig, mergeSecrets, resolveContextMode, normalizeLegacyConfig, resolvePhaseBudget, schedulerLimits, DEFAULT_GLOBAL_SLOTS, DEFAULT_PER_EMPLOYEE_SLOTS } from "./config";
 import { configuredModelCost } from "./model-prices";
 import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
-import { validateContextRules } from "../../shared/context-rules";
+import { resolveChatContextBudget, validateChatContextBudget, validateContextRules } from "../../shared/context-rules";
 
 import { employeeConfig, migrateEmployeeCapabilities } from "./employee-capabilities";
 import { credentialValues } from "./credentials";
@@ -1568,6 +1568,13 @@ export class Engine {
     const previous = typeof this.systemConfig === "function" ? await this.systemConfig() : await this.config();
     if (next.codingExecutor === undefined) next.codingExecutor = previous.codingExecutor;
     validateCodingExecutor(next.codingExecutor);
+    if ((next as Obj).chatContextBudget === null) {
+      delete next.chatContextBudget;
+    } else if (next.chatContextBudget === undefined) {
+      if (previous.chatContextBudget !== undefined) next.chatContextBudget = previous.chatContextBudget;
+    } else {
+      validateChatContextBudget(next.chatContextBudget);
+    }
     mergeSecrets(next, previous);
     assert(next.provider && typeof next.provider === "object", "provider required");
     for (const [pid, p] of Object.entries(next.provider)) {
@@ -2348,13 +2355,17 @@ export class Engine {
     precomputed?: { runtime?: Message[]; promptView?: Message[]; baseTokens?: number; modelKey?: string; sections?: DynamicSections },
   ) {
     const ctx = tools.context,
+      isChat = isEmployeeChatSession(tools.session),
+      effectiveWindow = isChat
+        ? Math.min(model.contextWindow, resolveChatContextBudget(tools.config))
+        : model.contextWindow,
       promptView = precomputed?.promptView ?? (await ctx.promptView()),
       runtime = precomputed?.runtime ?? (await this.providers.dynamicPromptPersisted(this.store, ctx.dynamicKey, promptView, dynamic, "", tools.catalogForView(promptView), precomputed?.sections)),
       baseTokens = precomputed?.baseTokens ?? (estimate(system) + this.estimateDefs(await tools.definitions(model))),
       modelKey = precomputed?.modelKey ?? this.modelAccountingKey(model);
     await ctx.configure(
-            model.contextWindow,
-            Math.min(model.maxOutputTokens, model.contextWindow / 4),
+            effectiveWindow,
+            Math.min(model.maxOutputTokens, effectiveWindow / 4),
             baseTokens,
             modelKey,
             runtime.filter(m => m.runtime === "dynamic").reduce((n, m) => n + estimate(m), 0),
@@ -2415,17 +2426,37 @@ export class Engine {
           throw err;
         }
       };
-      const receipt = await ctx.emergency(force, summarize, redactSummary, planSummary ? { planSummary } : undefined);
-      if (budgetTrippedError) throw budgetTrippedError;
-      if (receipt.status === "applied") {
+      const maxAttempts = isChat && !force ? 4 : 1;
+      let appliedReceipt: Obj | undefined;
+      let lastReceipt: Obj | undefined;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const receipt = await ctx.emergency(force, summarize, redactSummary, planSummary ? { planSummary } : undefined);
+        if (budgetTrippedError) throw budgetTrippedError;
+        lastReceipt = receipt;
+        if (receipt.status !== "applied") break;
+        appliedReceipt = appliedReceipt
+          ? {
+              ...receipt,
+              sourceTokens: appliedReceipt.sourceTokens,
+              savedTokens: (Number(appliedReceipt.savedTokens) || 0) + (Number(receipt.savedTokens) || 0),
+              truncated: (Number(appliedReceipt.truncated) || 0) + (Number(receipt.truncated) || 0),
+              foldedMessages: (Number(appliedReceipt.foldedMessages) || 0) + (Number(receipt.foldedMessages) || 0),
+              mechanical: Boolean(appliedReceipt.mechanical || receipt.mechanical),
+            }
+          : receipt;
+        if ((Number(receipt.savedTokens) || 0) <= 0) break;
+        if (attempt + 1 >= maxAttempts || !(await ctx.shouldEmergency())) break;
+      }
+      if (appliedReceipt) {
         this.providers.resetCheckpoints(tools.session.id);
         this.emit({
           type: "compacted",
           session: tools.session.id,
-          data: receipt,
+          data: appliedReceipt,
         });
+        return appliedReceipt;
       }
-      return receipt;
+      return lastReceipt;
   }
   async recoverPending(session: string, reason?: "stopped" | "error" | "restart", detail?: string, settleChildren = true) {
     const rows = sinceNewSession((await this.store.sharedMessages(session)).rows as Message[]),
@@ -3920,10 +3951,11 @@ export class Engine {
           });
           if (compacted?.status === "applied") view = await projectView();
         } else {
-          await this.compact(tools, model, system, false, dynamic, {
+          const compacted = await this.compact(tools, model, system, false, dynamic, {
             sections, baseTokens,
             modelKey: lastModelKey,
           });
+          if (compacted?.status === "applied") initialCanonicalView = undefined;
           view = await projectView();
         }
         if (resolveContextMode(config) === "acp") {

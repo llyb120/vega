@@ -1,5 +1,10 @@
 import presets from "../../shared/provider-presets.json";
-import { validateContextRules } from "../../shared/context-rules";
+import {
+  MIN_CHAT_CONTEXT_BUDGET,
+  resolveChatContextBudget,
+  validateChatContextBudget,
+  validateContextRules,
+} from "../../shared/context-rules";
 import {
   OPAQUE_ADMIN_MODEL_LABEL,
   OPAQUE_OTHER_USER_MODEL_LABEL,
@@ -116,6 +121,11 @@ function normalizeStoredUserConfig(raw: Obj): UserConfig {
   return {
     ...base,
     ...(typeof raw.inheritCodingExecutor === "boolean" && {inheritCodingExecutor: raw.inheritCodingExecutor}),
+    ...(typeof raw.chatContextBudget === "number" &&
+    Number.isSafeInteger(raw.chatContextBudget) &&
+    raw.chatContextBudget >= MIN_CHAT_CONTEXT_BUDGET
+      ? { chatContextBudget: raw.chatContextBudget }
+      : {}),
     reuseAdmin,
     provider,
     scenes,
@@ -403,6 +413,8 @@ export async function getUserConfigView(
   return {
     reuseAdmin: userConfig.reuseAdmin,
     inheritCodingExecutor: userConfig.inheritCodingExecutor ?? (userConfig.scenes?.coding?.mode !== "override"),
+    ...(userConfig.chatContextBudget !== undefined ? { chatContextBudget: userConfig.chatContextBudget } : {}),
+    adminChatContextBudget: resolveChatContextBudget(systemConfig),
     provider: maskUserProviders(userConfig.provider),
     scenes,
     adminSceneReady: computeAdminSceneReady(systemConfig),
@@ -415,6 +427,7 @@ export type SaveUserConfigInput = {
   scenes?: Partial<Record<SceneKey, UserSceneConfig | SceneModelRow[]>>;
   codingExecutor?: string;
   inheritCodingExecutor?: boolean;
+  chatContextBudget?: number | null;
 };
 
 export async function saveUserConfig(
@@ -432,6 +445,12 @@ export async function saveUserConfig(
 
   assert(input.inheritCodingExecutor === undefined || typeof input.inheritCodingExecutor === "boolean", "Invalid external CLI preference");
   const previous = await getUserConfig(store, userId);
+  const nextChatContextBudget =
+    input.chatContextBudget === null
+      ? undefined
+      : input.chatContextBudget !== undefined
+        ? validateChatContextBudget(input.chatContextBudget)
+        : previous.chatContextBudget;
   const reuseAdmin =
     input.reuseAdmin === undefined ? previous.reuseAdmin : Boolean(input.reuseAdmin);
 
@@ -561,6 +580,7 @@ export async function saveUserConfig(
     inheritCodingExecutor: input.inheritCodingExecutor ?? (input.scenes?.coding !== undefined
       ? nextScenes.coding?.mode !== "override"
       : previous.inheritCodingExecutor ?? (previous.scenes?.coding?.mode !== "override")),
+    ...(nextChatContextBudget !== undefined ? { chatContextBudget: nextChatContextBudget } : {}),
     provider: sealedProviders,
     scenes: nextScenes,
     updatedAt: Date.now(),
@@ -665,8 +685,10 @@ export async function resolveEffectiveConfig(
     ? await unsealUserProviders(store, userId, userConfig.provider || {})
     : {};
 
+  const effectiveChatContextBudget = userConfig.chatContextBudget ?? systemConfig.chatContextBudget;
   return {
     ...systemConfig,
+    ...(effectiveChatContextBudget !== undefined ? { chatContextBudget: effectiveChatContextBudget } : {}),
     provider: sysProviders,
     scenes: effectiveScenes,
     codingExecutor: (userConfig.inheritCodingExecutor ?? (sceneOrigin.coding !== "override")) ? systemConfig.codingExecutor : "model",

@@ -84,6 +84,7 @@ export type UserConfig = {
   version: 1;
   reuseAdmin: boolean;
   inheritCodingExecutor?: boolean;
+  chatContextBudget?: number;
   provider: Record<string, Record<string, any>>;
   scenes: Partial<Record<SceneKey, UserSceneConfig>>;
   updatedAt?: number;
@@ -94,6 +95,8 @@ export type AdminSceneReady = Record<SceneKey, boolean>;
 export type UserConfigView = {
   reuseAdmin: boolean;
   inheritCodingExecutor?: boolean;
+  chatContextBudget?: number;
+  adminChatContextBudget: number;
   provider: Record<string, Record<string, any>>;
   scenes: Record<SceneKey, { mode: UserSceneMode; models: SceneModelRow[] }>;
   adminSceneReady: AdminSceneReady;
