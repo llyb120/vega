@@ -78,6 +78,9 @@ export type FlowAuditStored = {
 
 export type FlowCallSummary = {
   verdict?: "passed" | "gaps" | "unavailable" | "read_request" | "reference_repair" | "preview" | "running" | "unknown";
+  /** Only a verified historical submission receipt, never proximity. */
+  reviewGroupId?: string;
+  reviewGroupVerdict?: "passed" | "gaps" | "unavailable";
   mode?: AuditCallMode | "precheck" | "advisor";
   section?: number;
   totalSections?: number;
@@ -435,6 +438,25 @@ function findAuditSubmission(
   return { callRow, callArgs, toolRow, matchedAttempt: exact?.attempt, allAttempts, attemptCallIds };
 }
 
+/** Pre-grouping history: a unique exact host attempt on a real task_complete
+ * receipt and its unique earlier authored call are sufficient to group.
+ * Never use findAuditSubmission's navigation-only anchor fallback. */
+function legacyReviewGroup(call: FlowCall, stored: FlowAuditStored | undefined, rows: readonly Readonly<Message>[],
+  index: ReturnType<typeof indexAuditAttempts>) {
+  if (call.role !== "audit" || call.reviewGroupId || stored?.mode === "preview") return;
+  const exact = exactAuditAttempt(call, index);
+  const tool = exact && rows.find(m => m.seq === exact.seq && m.role === "tool" && m.name === "task_complete");
+  if (!tool?.callId || tool.codingGate || tool.retiredContextReceipt) return;
+  const authors = rows.filter(m => m.role === "assistant" && !m.error && !m.runtime && !m.retiredContextReceipt &&
+    (m.seq || 0) > 0 && (m.seq || 0) < exact!.seq && m.calls?.some(c => c.id === tool.callId));
+  if (authors.length !== 1) return;
+  const matching = authors[0].calls!.filter(c => c.id === tool.callId);
+  if (matching.length !== 1 || matching[0].name !== "task_complete") return;
+  const verdict = parseSubmissionToolOutcome(tool)?.verdict;
+  return { reviewGroupId: "legacy-review-" + exact!.seq,
+    ...(verdict === "passed" || verdict === "gaps" || verdict === "unavailable" ? { reviewGroupVerdict: verdict } : {}) };
+}
+
 function parseSubmissionToolOutcome(toolRow: Readonly<Message> | undefined) {
   if (!toolRow) return undefined;
   const raw = String(toolRow.text || "").trim();
@@ -453,8 +475,14 @@ function parseSubmissionToolOutcome(toolRow: Readonly<Message> | undefined) {
   }
   try {
     const parsed = JSON.parse(raw);
+    if (parsed?.code === "delivery_review_pending") return { verdict: "pending" as const, code: "delivery_review_pending" };
     if (parsed?.ok === true) {
       const review = parsed.review && typeof parsed.review === "object" ? parsed.review : undefined;
+      // Completion/partial offers without an explicit independent review are not a passed audit.
+      if (review?.basis !== "answer" && review?.basis !== "receipts") return {
+        verdict: "not_reviewed" as const, pendingAcceptance: parsed.requiresAcceptance === true,
+        reviewStatus: typeof review?.status === "string" ? review.status : undefined,
+      };
       return {
         verdict: "passed" as const,
         deliveryQuality: parsed.deliveryQuality === "partial" ? ("partial" as const) : ("full" as const),
@@ -629,7 +657,8 @@ export async function buildFlowCallSummaries(
     if (call.role === "audit" || call.role === "precheck") {
       const stored = storedById.get(call.id);
       const corr = findAuditSubmission(call, calls, rows, attemptIndex);
-      out[call.id] = summarizeAuditCall(call, stored, corr);
+      const legacyGroup = legacyReviewGroup(call, stored, rows, attemptIndex);
+      out[call.id] = { ...summarizeAuditCall(call, stored, corr), ...legacyGroup };
     } else if ((call.role === "planner" || call.role === "verifier") && !call.sessionId) {
       const hit = rows.find(
         (m) =>
@@ -820,6 +849,7 @@ export async function readFlowCallDetail(
     call: {
       id: call.id,
       flowCallId: "flow:" + call.id,
+      ...(call.reviewGroupId && { reviewGroupId: call.reviewGroupId }),
       role: call.role,
       status: call.status,
       at: call.at,

@@ -539,13 +539,13 @@ const stages = computed(() => {
       }
       return {
         ...enriched,
-        current: selectedFlowCallId.value === fc.id,
+        current: selectedFlowCallId.value === fc.id || fc.reviewMembers?.some(m => m.id === selectedFlowCallId.value),
       };
     });
   return items.concat(extraCalls);
 });
 const selectedFlowCallStage = computed(() =>
-  selectedFlowCallId.value ? stages.value.find((s) => s.flowCall && s.id === selectedFlowCallId.value) || null : null,
+  selectedFlowCallId.value ? stages.value.find((s) => s.flowCall && (s.id === selectedFlowCallId.value || s.reviewMembers?.some(m => m.id === selectedFlowCallId.value))) || null : null,
 );
 watch(
   () => [props.sessionId, props.revision],
@@ -601,6 +601,7 @@ onBeforeUnmount(() => { sessionReads.cancel(); flowDetailAbort?.abort(); version
       v-if="selectedFlowCallId"
       :detail="flowCallDetail"
       :fallback-stage="selectedFlowCallStage"
+      :selected-call-id="selectedFlowCallId"
       :busy="flowCallBusy"
       :error="flowCallError"
       :archive-base="archiveBase"

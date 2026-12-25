@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "../server/core/store";
-import { readFlowCalls, tracedFlowCall } from "../server/core/flow-calls";
+import { readFlowCalls, tracedFlowCall, reviewFlowScope, finishReviewFlow } from "../server/core/flow-calls";
 import { flowCallStages, layoutStageFlow, buildStageList, filterStages } from "../web/src/stage-flow.js";
 
 test("typed historical receipts only: audit/precheck separate, no false gate/config/cache/retry, no private data",async()=>{
@@ -67,4 +67,66 @@ test("graph, list and search use one chronological set; calls never pretend to b
   assert.match(calls[2].taskSummary,/重试/);
   assert.deepEqual(filterStages(stages,{kind:"audit"}).map((s:any)=>s.kind),["main","audit"]);
   assert.equal(filterStages(stages,{onlyParallel:true}).length,1);
+});
+
+test("one logical review holds parallel, READ/format/backup interactions and is live between calls; raw details never collapse", async () => {
+  const store=await Store.open(":memory:");
+  try{
+    const id=(await store.newSession({taskId:"t",employeeId:"e"})).id;
+    const other=(await store.newSession({taskId:"t-other",employeeId:"e"})).id;
+    const sig=new AbortController().signal;
+    const flow=reviewFlowScope(id,"delivery","review-fixture-one");
+    const unopened=reviewFlowScope(id,"delivery","review-no-transport");
+    await finishReviewFlow(store,unopened,"returned","passed");
+    assert.equal((await readFlowCalls(store,id)).calls.length,0);
+    assert.deepEqual(await store.objects("flow-review:"+id),[]);
+    let release!:()=>void, ready!:()=>void;
+    const gate=new Promise<void>(r=>{release=r}), saving=new Promise<void>(r=>{ready=r});
+    const first=tracedFlowCall(store,id,"audit",sig,false,ready,async()=>gate,flow);
+    await saving;
+    await tracedFlowCall(store,id,"audit",sig,false,()=>{},async()=> "parallel",flow);
+    let rows=await readFlowCalls(store,id);
+    assert.equal(rows.calls.length,2);
+    assert.equal(flowCallStages(rows).length,1);
+    assert.equal(rows.reviewGroups![flow.id].status,"running");
+    release(); await first;
+    assert.equal(flowCallStages(await readFlowCalls(store,id))[0].running,true,"live between requests");
+    await assert.rejects(tracedFlowCall(store,id,"audit",sig,false,()=>{},async()=>{throw Error("failed");},flow));
+    await tracedFlowCall(store,id,"audit",sig,true,()=>{},async()=> "backup",flow);
+    await finishReviewFlow(store,flow,"returned","passed");
+    rows=await readFlowCalls(store,id);
+    assert.equal(rows.calls.length,4);
+    const stage=flowCallStages(rows)[0];
+    assert.equal(stage.reviewMembers.length,4);
+    assert.equal(stage.callVerdict,"passed");
+    assert.match(stage.resultSummary,/异常 1 次/);
+    assert(rows.calls.every(c=>c.reviewGroupId===flow.id));
+    const restarted=reviewFlowScope(id,"delivery",flow.id);
+    await tracedFlowCall(store,id,"audit",sig,false,()=>{},async()=> "restart exact submission",restarted);
+    assert.equal(flowCallStages(await readFlowCalls(store,id)).length,1);
+    await finishReviewFlow(store,flow,"failed","unavailable"); // stale finisher cannot overwrite restart
+    assert.equal((await readFlowCalls(store,id)).reviewGroups![flow.id].status,"running");
+    await finishReviewFlow(store,restarted,"returned","gaps");
+    const second=reviewFlowScope(id,"delivery","review-fixture-new-submission");
+    await tracedFlowCall(store,id,"audit",sig,false,()=>{},async()=> "new revision",second);
+    await finishReviewFlow(store,second,"returned","passed");
+    await tracedFlowCall(store,other,"audit",sig,false,()=>{},async()=> "wrong root",restarted);
+    assert.equal((await readFlowCalls(store,other)).calls[0].reviewGroupId,undefined);
+    const preview=reviewFlowScope(id,"preview","review-fixture-preview");
+    await tracedFlowCall(store,id,"audit",sig,false,()=>{},async()=> "optional preview",preview);
+    await finishReviewFlow(store,preview,"returned","preview");
+    rows=await readFlowCalls(store,id);
+    assert.equal(rows.calls.length,7);
+    assert.equal(flowCallStages(rows).length,3);
+    await store.save("flow-review:"+id,"orphan-review",{id:"orphan-review",kind:"delivery",token:"old",at:1,status:"running"});
+    await store.save("flow-call:"+id,"orphan-call",{id:"orphan-call",role:"audit",at:1,anchor:1,status:"returned",reviewGroupId:"orphan-review",reviewGroupKind:"delivery"});
+    assert.equal((await readFlowCalls(store,id)).reviewGroups!["orphan-review"].status,"no_result");
+    await store.clearSessionHistory(id);
+    assert.deepEqual(await store.objects("flow-review:"+id),[]);
+    const final=reviewFlowScope(id,"delivery");
+    await tracedFlowCall(store,id,"audit",sig,false,()=>{},async()=>{},final);
+    await finishReviewFlow(store,final,"returned","passed");
+    await store.deleteSession(id);
+    assert.deepEqual(await store.objects("flow-review:"+id),[]);
+  } finally { await store.close(); }
 });

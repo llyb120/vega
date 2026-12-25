@@ -128,6 +128,7 @@ export async function* expertExportChunks(store: Store, root: Session, canRead: 
     const exact = c.role === "audit" ? exactAuditAttempt(c, attemptIndex) : undefined;
     const hostVerdict = c.role === "audit" ? hostAuditVerdict(c, exact?.attempt, traceStatus) : undefined;
     yield (index ? "," : "") + JSON.stringify({ index, callId: id(c.id), role: c.role,
+      ...(c.reviewGroupId ? { reviewGroupId: id(c.reviewGroupId), reviewGroupKind: c.reviewGroupKind } : {}),
       ...(hostVerdict ? { hostVerdict, ...(exact ? { hostAttempt: { parentSeq: exact.seq, attemptIndex: exact.index } } : {}) } : {}),
       at: natural(c.at), parentSeq: natural(c.anchor), endedAt: natural(c.endedAt),
       elapsedMs: c.endedAt && c.endedAt >= c.at ? c.endedAt-c.at : undefined, retry: c.retry === true,

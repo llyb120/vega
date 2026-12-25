@@ -1382,7 +1382,7 @@ export class Store {
     for (const s of await this.sessionFamily(key)) {
       this.rowCache.delete(s.id);
       await this.deleteDynamicPrompts(s.id);
-      await this.run("DELETE FROM objects WHERE kind IN (?,?,?,?) OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + s.id, "flow-audit:" + s.id, "flow-audit-input:" + s.id, "flow-audit-input-chunk:" + s.id, s.id);
+      await this.run("DELETE FROM objects WHERE kind IN (?,?,?,?,?) OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + s.id, "flow-review:" + s.id, "flow-audit:" + s.id, "flow-audit-input:" + s.id, "flow-audit-input-chunk:" + s.id, s.id);
       await this.run("DELETE FROM objects WHERE kind IN (?,?,?)","review-evidence-source:"+s.id,"review-evidence-chunk:"+s.id,"review-evidence-checkpoint:"+s.id);
       await this.remove(MSG_UPDATES_KIND, s.id);
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
@@ -1406,7 +1406,7 @@ export class Store {
       // 已读位置是按 seq 记的：新历史从 1 重新数，旧位置留着会让以后的未读永远算成 0。
       await this.run("DELETE FROM objects WHERE kind='read' AND id LIKE ?", "%/" + key);
       await this.remove("context-state", key);
-      await this.run("DELETE FROM objects WHERE kind IN (?,?,?,?) OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + key, "flow-audit:" + key, "flow-audit-input:" + key, "flow-audit-input-chunk:" + key, key);
+      await this.run("DELETE FROM objects WHERE kind IN (?,?,?,?,?) OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + key, "flow-review:" + key, "flow-audit:" + key, "flow-audit-input:" + key, "flow-audit-input-chunk:" + key, key);
       await this.run("DELETE FROM objects WHERE kind IN (?,?,?)","review-evidence-source:"+key,"review-evidence-chunk:"+key,"review-evidence-checkpoint:"+key);
       await this.remove(MSG_UPDATES_KIND, key);
       if (existing.phaseRole) await this.remove(TASK_BRIEF_KIND, key);
