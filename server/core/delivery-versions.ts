@@ -1,3 +1,4 @@
+import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
 import type { Task } from "./employee";
 import type { Message, Store } from "./store";
 import type { CollectedPreview } from "./previews";
@@ -30,6 +31,7 @@ export type DeliveryVersion = {
   reviewSkipped?: true;
   status: DeliveryVersionStatus;
   deliverableId?: string;
+  phaseReceiptAliases?: PhaseReceiptAlias[];
 };
 type VersionFile = { name: string; size: number; digest: string; blob: string };
 type Snapshot = {
@@ -45,6 +47,7 @@ type Snapshot = {
   draftKey?: string;
   missing?: string[];
   retryProposal?: ReviewRetryProposal;
+  phaseReceiptAliases?: PhaseReceiptAlias[];
   text: string;
 };
 const KIND = "delivery-version";
@@ -156,7 +159,7 @@ function matches(row: Snapshot, employee: string, task: Task) {
 
 // Called under the task writer lock, after validation against the current scope.
 // Only the immediately preceding version is eligible for reuse (A → B → A).
-export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles, draftBody?: string, missing?: string[], skippedBySetting = false, retryProposal?: ReviewRetryProposal) {
+export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles, draftBody?: string, missing?: string[], skippedBySetting = false, retryProposal?: ReviewRetryProposal, phaseReceiptAliases?: PhaseReceiptAlias[]) {
   const session = task.workSession;
   if (!session || !text || task.silent || task.novaVerify || task.schedule?.repeat || task.supplementPending) return;
   const cut = await retiredContext(store, session);
@@ -172,23 +175,30 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
     if (prior && matches(prior, employee, task) && prior.session === session && prior.generation === cut?.generation &&
         (prior.text === text || (!retryProposal && sameReport && draftKey === prior.draftKey)) &&
         (!retryProposal || !prior.retryProposal || partialDigest(retryProposal) === partialDigest(prior.retryProposal)) &&
+        (phaseReceiptAliases === undefined || partialDigest(prior.phaseReceiptAliases || []) === partialDigest(phaseReceiptAliases) ||
+          (!prior.phaseReceiptAliases?.length && !isFinalDeliveryVersionStatus(last.status))) &&
         (prior.files?.length || 0) === (attachments?.files.length || 0) &&
         !prior.files?.some((file, i) => file.name !== attachments?.files[i].name || file.digest !== attachments?.files[i].digest)) {
       // Leave the published text immutable: retries may paraphrase the summary
       // or add evidence notes without changing the report the user received.
-      if (missing?.length || prior.missing || retryProposal) {
+      if (missing?.length || prior.missing || retryProposal || phaseReceiptAliases !== undefined) {
         const { missing: _previous, ...snapshot } = prior;
-        await store.save(KIND, last.id, { ...snapshot, ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }) });
+        await store.save(KIND, last.id, { ...snapshot, ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }),
+          ...(phaseReceiptAliases !== undefined && {phaseReceiptAliases}) });
+      }
+      if(phaseReceiptAliases !== undefined) {
+        if(phaseReceiptAliases.length)last.phaseReceiptAliases=phaseReceiptAliases;
+        else delete last.phaseReceiptAliases;
       }
       last.status = status;
       return { version: last, created: false };
     }
   }
   if (last?.status === "reviewing") last.status = "unavailable";
-  const version: DeliveryVersion = { id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status, ...(skippedBySetting && { reviewSkipped: true }) };
+  const version: DeliveryVersion = { id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status, ...(skippedBySetting && { reviewSkipped: true }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}) };
   await store.save(KIND, version.id, {
     employee, task: task.id, owner: deliveryOwnerBinding(task.owner?.token), group: task.group?.groupId,
-    session, generation: cut?.generation, ...(draftKey && { draftKey }), ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }), text, ...(attachments?.files.length && { files: attachments.files }),
+    session, generation: cut?.generation, ...(draftKey && { draftKey }), ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), text, ...(attachments?.files.length && { files: attachments.files }),
   } satisfies Snapshot);
   if (attachments?.files.length) store.afterCommit(() => attachments.committed());
   (task.deliveryVersions ??= []).push(version);
@@ -209,7 +219,7 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
   }
   const ownerId = await store.archiveOwnerId(["employees", employee]);
   const text = await store.files.resolveTaskScreenshots({ employeeId: employee, taskId: task.id, ownerId }, row.text);
-  return { id: versionId, text, ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size }) => ({ name, size })) }) };
+  return { id: versionId, text, ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size }) => ({ name, size })) }) };
 }
 
 export async function removeDeliveryVersions(store: Store, task: Task) {

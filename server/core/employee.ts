@@ -1,3 +1,4 @@
+import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
 import { scheduleRules, standingAnswer, updateStandingAnswer } from "../../shared/schedule-supplements";
 import { codingInterimBound, codingInterimWatermark, interimLine, interimDisplay, interimProofCurrent, interimEnabled, currentInterim, makeInterim, interimText, canOfferInterim, type InterimDelivery } from "./interim-delivery";
 import {
@@ -5200,8 +5201,8 @@ export class Employee {
     const versionFiles = new VersionFiles();
     let preResolvedTexts: { summary: string; completion: string; deliverable: string } | undefined;
     let proposedPartial: { fence: string; caveats: string[]; waived: { index: number; content: string }[]; fileDigests: string[] } | undefined;
-    let checkedDelivery: { scope: string; basis: string; refs: string[]; excluded?: Exclusion[]; resolved?: ScopeResolution[]; receiptScopeCurrent?: () => Promise<boolean> } | undefined;
-    let uncheckedDelivery: { scope: string; receiptScopeCurrent: () => Promise<boolean>; fence?: string; objections: string[] } | undefined;
+    let checkedDelivery: { scope: string; basis: string; refs: string[]; excluded?: Exclusion[]; resolved?: ScopeResolution[]; phaseReceiptAliases?: PhaseReceiptAlias[]; receiptScopeCurrent?: () => Promise<boolean> } | undefined;
+    let uncheckedDelivery: { scope: string; receiptScopeCurrent: () => Promise<boolean>; fence?: string; objections: string[]; phaseReceiptAliases?: PhaseReceiptAlias[] } | undefined;
     let reviewedMemories: PendingMemory[] = [];
     let stagedStepOutput: StagedStepOutput | undefined;
     let stagedCommitted = false;
@@ -5428,7 +5429,7 @@ export class Employee {
                   const objection = current.deliveryObjection;
                   const objections = objection && objection.session === current.workSession && objection.revision === (current.revision || 0) &&
                     objection.cycle === (current.cycleBoundarySeq || 0) ? objection.missing : [];
-                  uncheckedDelivery = { scope: scope(), receiptScopeCurrent, objections,
+                  uncheckedDelivery = { scope: scope(), receiptScopeCurrent, objections,phaseReceiptAliases:verdict.phaseReceiptAliases,
                     fence: proposedPartial?.fence || (objections.length ? await partialFence(this.store, this.employeeId,
                       profileSnapshot!.ownerId, current, principlesText(profileSnapshot!.instruction), cited.refs) : undefined) };
                 } else if (!verdict.passed || !("basis" in verdict)) {
@@ -5527,7 +5528,7 @@ export class Employee {
                         bodyDigest:partialDigest([cited.refs,cited.texts]), caveats:caveatsCheck.caveats,
                         outlineReview:review,
                         fileReviewPaths:(files || []).map(file=>(file as {reviewPath?:string}).reviewPath || null),
-                      } : undefined) : undefined;
+                      } : undefined, verdict.phaseReceiptAliases) : undefined;
                     const questions = shareable && !proposedPartial ? deliveryQuestions(deliverableRaw) : [];
                     delete t.replyRepair;
                     if (!unavailable && !lengthIssue) {
@@ -5693,7 +5694,7 @@ export class Employee {
                       "撤回断言须同步修正正文与摘要，仅改 caveats 无效。不得省略用户要求。不要询问是否继续补证，真正缺少用户决策、信息或权限时再具体提问。" +
                       ("cached" in verdict && verdict.cached ? "本次复用了上次结论。请引用尚未展示的原始结果编号（如 m00042 或 main#42），或直接修正正文，勿反复提交相同内容。" : "") } };
                 } else {
-                  checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded, resolved: verdict.resolved, receiptScopeCurrent };
+                  checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded, resolved: verdict.resolved, phaseReceiptAliases:verdict.phaseReceiptAliases,receiptScopeCurrent };
                   reviewedMemories = reviewedMemories.filter(m => verdict.approvedMemories?.includes(m.id));
                 }
               }
@@ -6709,7 +6710,7 @@ export class Employee {
                 await this.discardUnverifiedDraft(t);
                 const saved = await saveDeliveryVersion(this.store, this.employeeId, t,
                   versionText(offer.summary, replyBody(t, offer.summary, offer.deliverable, offer.completion), offer.caveats, versionFiles),
-                  "partial", versionFiles, undefined, missing, true);
+                  "partial", versionFiles, undefined, missing, true,undefined,uncheckedDelivery.phaseReceiptAliases);
                 if (!saved) throw Error(UNVERIFIED_DRAFT_STALE);
                 await this.store.save(UNVERIFIED_DRAFT_KIND, t.id, offer);
                 t.unverifiedDraftVersion = offer.version;
@@ -6748,7 +6749,7 @@ export class Employee {
                     cleanupDirs: writtenDeliverables.map(file => file.dir),
                   };
                   await saveDeliveryVersion(this.store, this.employeeId, t, versionText(stagedComplete.summary,
-                    replyBody(t, stagedComplete.summary, stagedComplete.deliverable, stagedComplete.completion), offer.caveats, versionFiles), "partial", versionFiles);
+                    replyBody(t, stagedComplete.summary, stagedComplete.deliverable, stagedComplete.completion), offer.caveats, versionFiles), "partial", versionFiles,undefined,undefined,false,undefined,checkedDelivery.phaseReceiptAliases);
                   await this.store.save(PARTIAL_OFFER_KIND, t.id, offer);
                   t.partialOfferVersion = offer.version;
                   t.partialReportRefs = offer.refs;
@@ -7068,13 +7069,14 @@ export class Employee {
               }
               // The scheduler may still receive a supplement before committing the final result.
               await saveDeliveryVersion(this.store, this.employeeId, t,
-                versionText(t.summary, replyBody(t, t.summary, t.deliverable, resolvedEvidenceForVersion), caveats, versionFiles), "draft", versionFiles, undefined, undefined, !!uncheckedDelivery);
+                versionText(t.summary, replyBody(t, t.summary, t.deliverable, resolvedEvidenceForVersion), caveats, versionFiles), "draft", versionFiles, undefined, undefined, !!uncheckedDelivery,undefined,
+                (checkedDelivery ?? uncheckedDelivery)?.phaseReceiptAliases);
               stop = true;
               return {
                 ok: true,
                 deliveryQuality,
-                ...(uncheckedDelivery && { review: { status: "skipped_by_setting" } }),
-                ...(checkedDelivery ? { review: { basis: checkedDelivery.basis, refs: checkedDelivery.refs, ...(checkedDelivery.excluded && { excluded: checkedDelivery.excluded }), ...(checkedDelivery.resolved && { resolved: checkedDelivery.resolved }) } } : {}),
+                ...(uncheckedDelivery && { review: { status: "skipped_by_setting", ...(uncheckedDelivery.phaseReceiptAliases?.length&&{phaseReceiptAliases:uncheckedDelivery.phaseReceiptAliases}) } }),
+                ...(checkedDelivery ? { review: { basis: checkedDelivery.basis, refs: checkedDelivery.refs, ...(checkedDelivery.phaseReceiptAliases?.length&&{phaseReceiptAliases:checkedDelivery.phaseReceiptAliases}), ...(checkedDelivery.excluded && { excluded: checkedDelivery.excluded }), ...(checkedDelivery.resolved && { resolved: checkedDelivery.resolved }) } } : {}),
                 ...(caveats?.length ? { caveats } : {}),
                 ...(previewRef ? { previewUrl: previewRef.url } : {}),
                 next: uncheckedDelivery ? "Delivered without independent review (disabled for this submission). Do not repeat any actions." : deliveryQuality === "partial"
