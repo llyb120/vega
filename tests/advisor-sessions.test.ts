@@ -55,6 +55,7 @@ for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2
     });
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
     const emp = await engine.employee.for((await engine.employee.create({ name: "乙", cwd: dir }, "owner")).id);
+    await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
     await emp.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "owner" });
     const { value: { id } } = await emp.execute("", {
       action: "add",
@@ -609,6 +610,7 @@ test("non-admin opaque planner HTTP 400 preserves status in CodingAdviserGate, l
     // Non-admin user triggers opaque system-provider error sanitization in Engine.run().
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "member1", "member1", "unused", "operator", 0, Date.now(), 0);
     const emp = await engine.employee.for((await engine.employee.create({ name: "乙", cwd: dir }, "member1")).id);
+    await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
     await emp.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "member1" });
     const { value: { id } } = await emp.execute("", {
       action: "add",
@@ -718,6 +720,7 @@ test("advisor child sessions perform bounded retries on transient errors and fal
     });
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
     const emp = await engine.employee.for((await engine.employee.create({ name: "乙", cwd: dir }, "owner")).id);
+    await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
     await emp.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "owner" });
     const { value: { id } } = await emp.execute("", { action: "add", kind: "todo", text: "重试测试", workKind: "coding" });
 
@@ -899,6 +902,7 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
     });
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
     const emp = await engine.employee.for((await engine.employee.create({ name: "乙", cwd: dir }, "owner")).id);
+    await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
     await emp.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "owner" });
     const { value: { id } } = await emp.execute("", {
       action: "add",
@@ -1059,6 +1063,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
       });
       await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
       const emp = await engine.employee.for((await engine.employee.create({ name: "研发全流程", cwd: dir }, "owner")).id);
+      await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
       const targetFile = join(dir, "src", "FilterBar.tsx");
       await mkdir(join(dir, "src"), { recursive: true });
       await writeFile(targetFile, "export const MIN_DATE = '2025-12-24';\n");
@@ -1288,6 +1293,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
       });
       await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
       const emp = await engine.employee.for((await engine.employee.create({ name: "纯调研方案", cwd: dir }, "owner")).id);
+      await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
       const targetFile = join(dir, "src", "export.ts");
       await mkdir(join(dir, "src"), { recursive: true });
       const originalSource = "export function writeExcel(rows: string[][]) { return rows; }\n";
@@ -1444,6 +1450,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
       });
       await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
       const emp = await engine.employee.for((await engine.employee.create({ name: "未分类方案落盘", cwd: dir }, "owner")).id);
+      await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
       const targetFile = join(dir, "src", "export.ts");
       const planDocFile = join(dir, "docs", "export-change-plan.md");
       await mkdir(join(dir, "src"), { recursive: true });

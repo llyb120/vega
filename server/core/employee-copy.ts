@@ -864,6 +864,7 @@ export async function copyEmployeeToUser(
         instruction: latestSource.instruction || "",
         ownerId: targetUserId,
         enabled: true,
+        deliveryReviewEnabled: false,
         sleeping: copiedSleeping,
         ...(copiedSleeping ? { sleepSource: "schedule" as const } : {}),
         ...(copiedSleepSchedule ? { sleepSchedule: { ...copiedSleepSchedule } } : {}),

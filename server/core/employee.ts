@@ -26,7 +26,7 @@ import { join, resolve, posix, win32 } from "node:path";
 import { realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { taskTabsFinished } from "./task-browser-tabs";
-import { STEP_OUTPUT_RULE } from "./public-tools";
+import { completionSummary, STEP_OUTPUT_RULE } from "./public-tools";
 import { fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { archiveTasks, deletedTasks, dmDispatchReceipt, dmSourceSeq, updateBusinessLink } from "./task-routing";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory } from "./retired-task-history";
@@ -520,7 +520,7 @@ export type EmployeeState = {
   /** Historical profile field. Old clients may send it, but it no longer selects an execution path. */
   useNewScheduler?: boolean;
   experimentalAlignment?: boolean;
-  /** Independent model review of delivery; legacy Bot profiles default to enabled. */
+  /** Independent model review of delivery; only an explicit opt-in enables it. */
   deliveryReviewEnabled?: boolean;
   ownerId: string;
   executionCwds?: Record<string, string>;
@@ -2340,7 +2340,7 @@ export class Employee {
         createdAt,
       });
       const s = await employee.profile();
-      Object.assign(s, { name: trimmedName, avatar, instruction: a.instruction || "", ownerId, cwd, enabled: true, sleeping: false, workStart: "00:00", workEnd: "00:00" });
+      Object.assign(s, { name: trimmedName, avatar, instruction: a.instruction || "", ownerId, cwd, enabled: true, deliveryReviewEnabled: false, sleeping: false, workStart: "00:00", workEnd: "00:00" });
       await employee.save(s);
       await initEmployeeSoul(this.store, key, ownerId);
       return s;
@@ -3593,6 +3593,8 @@ export class Employee {
         Array.isArray(args.deliverableRefs) && !args.deliverableRefs.length) return;
     const caveats = validateCaveatsArg(args.caveats);
     if (!caveats.ok) return;
+    let summary: string | undefined;
+    try { summary = completionSummary(args); } catch { return; }
     const history = await modelHistoryRows(this.store, sid);
     const stepOutputs = (task.stepOutputs || []).filter((output: Obj) => output.session === sid);
     const cited = resolveDeliverable(history.rows, args.deliverableRefs, { ...deliveryWindow(task), stepOutputs,
@@ -3605,7 +3607,7 @@ export class Employee {
     ]);
     const archive = { employeeId: this.employeeId, taskId: task.id, ownerId: session?.ownerId };
     const [resolvedSummary, resolvedBody] = await Promise.all([
-      this.store.files.resolveTaskScreenshots(archive, String(args.summary || "")),
+      this.store.files.resolveTaskScreenshots(archive, String(summary || "")),
       this.store.files.resolveTaskScreenshots(archive, body),
     ]);
     const proposal = versionText(resolvedSummary, resolvedBody, caveats.caveats);
@@ -3938,6 +3940,7 @@ export class Employee {
       instruction: "",
       ownerId: "",
       enabled: true,
+      deliveryReviewEnabled: false,
       sleeping: false,
       public: false,
       workStart: "00:00",
@@ -5161,7 +5164,7 @@ export class Employee {
     };
     const profileSnapshot = ["list", "complete", "progress", "memory_propose", "remember"].includes(action) ? await this.profile() : undefined;
     const skipReview = action === "complete" && !!execOpts?.deliveryReview &&
-      (execOpts.deliveryReviewEnabled ?? profileSnapshot?.deliveryReviewEnabled) === false;
+      (execOpts.deliveryReviewEnabled ?? profileSnapshot?.deliveryReviewEnabled) !== true;
     const workPrinciples = ["list", "complete", "memory_propose", "remember"].includes(action) ? await getWorkPrinciples(this.store, profileSnapshot!.ownerId) : "";
     const principlesText = (sInstruction: unknown) => effectiveWorkPrinciples(workPrinciples, sInstruction);
     let retryGuard: (() => Promise<boolean>) | undefined;

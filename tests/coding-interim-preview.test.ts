@@ -27,6 +27,7 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
         provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:Object.fromEntries(["m","v","a"].map(k=>[k,{modalities:{input:["text"]},limit:{context:128000,output:8192}}]))}}});
       await db.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
       const emp=await engine.employee.for((await engine.employee.create({name:"preview",cwd:dir},"owner")).id);
+      await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
       const actor={source:"ui_control" as const,actorId:"owner"};
       if (mode === "legacy") await emp.updateProfile(p => { p.useNewScheduler = false; });
       if (mode === "disabled during proposal")

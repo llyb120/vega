@@ -166,6 +166,7 @@ test("server upserts 5 historical drafts in place, tracks updatedAfter sync acro
   await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
   const employeeId = (await engine.employee.create({ name: "乙" }, "owner")).id;
   const emp = await engine.employee.for(employeeId);
+  await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
   const chat = await emp.chat("owner");
 
   const mkTask = async (title: string) => {
@@ -342,6 +343,7 @@ test("group chat upserts delivery version history in place with messageUpdated=t
   const owner = { id: "owner", username: "owner", role: "admin" as const };
   const employeeId = (await engine.employee.create({ name: "群乙" }, "owner")).id;
   const emp = await engine.employee.for(employeeId);
+  await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
   const created = await engine.groups.create(owner, { name: "交付测试群", users: ["member"], employees: [employeeId] });
   const group = (await engine.groups.get(created.id))!;
 
