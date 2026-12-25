@@ -63,6 +63,7 @@ test("task Markdown and archived images render inside desktop and narrow detail 
       createVaporApp(TaskDetail, { task, act: async () => true }).mount(host);
       try {
         document.querySelectorAll('details').forEach(element => { element.open = true; element.dispatchEvent(new Event('toggle')); });
+        document.querySelectorAll('.step-toggle-body[aria-expanded="false"]').forEach(btn => btn.click());
         await nextTick();
         const images = [...host.querySelectorAll('img')];
         await Promise.all(images.map(image => { image.loading = 'eager'; return image.decode(); }));
@@ -101,9 +102,14 @@ test("task Markdown and archived images render inside desktop and narrow detail 
         groupProps.members = [{ id: 'other', name: '同事', mine: false, tasks: [{ ...groupTask, stepOutputs: [{ step: 1, label: '设计用例', text: '**新增步骤产物**' }] }] }];
         await nextTick(); await nextTick();
         const unfoldOutput = async (root) => {
-          const details = root.querySelector('.step-output-content');
-          details.open = true;
-          details.dispatchEvent(new Event('toggle'));
+          const toggleBtn = root.querySelector('.step-toggle-body');
+          if (toggleBtn) {
+            if (toggleBtn.getAttribute('aria-expanded') !== 'true') toggleBtn.click();
+          } else {
+            const details = root.querySelector('.step-output-content');
+            details.open = true;
+            details.dispatchEvent(new Event('toggle'));
+          }
           await nextTick();
         };
         // Shared tasks show their step outputs in the artifacts tab.
@@ -141,20 +147,22 @@ test("task Markdown and archived images render inside desktop and narrow detail 
         result.exportMarkdown = exported && exported.type.startsWith('text/markdown') && await exported.text() === output.text;
         const first = task.stepOutputs[0], file = output.files[0], otherFile = { ...file, blobId: 'blob-' + '3'.repeat(32) };
         first.files = [file];
-        const supplement = { step: first.step, label: first.label, text: '**同标题的新产物**\\n\\n![追加截图](' + ${JSON.stringify(url)} + ')', files: [file, otherFile] };
-        task.stepOutputs.push(supplement, { ...supplement }, { step: first.step, label: '同序号的不同标题', text: '独立保留' });
+        const supplement = { step: first.step, label: first.label, explicitLabel: true, text: '**同标题的新产物**\\n\\n![追加截图](' + ${JSON.stringify(url)} + ')', files: [file, otherFile] };
+        task.stepOutputs.push(supplement, { ...supplement }, { step: first.step, label: '同序号的不同标题', explicitLabel: true, text: '独立保留' });
         await nextTick();
-        const cards = host.querySelectorAll('.step-outputs > .step-output'), combined = cards[0];
-        await unfoldOutput(combined);
-        result.mergedOutput = cards.length === 2 && combined.textContent.includes('边界场景') && !!combined.querySelector('img[alt="追加截图"]');
-        const links = [...combined.querySelectorAll('.file-card')].map((node) => node.getAttribute('href'));
-        result.mergedFiles = links.length === 2 && [file, otherFile].every((item) => links.some((link) => link?.includes(item.blobId)));
+        const cards = host.querySelectorAll('.step-outputs .step-output'), newest = cards[0], updated = cards[1], oldest = cards[3];
+        await unfoldOutput(updated);
+        await unfoldOutput(oldest);
+        result.mergedOutput = cards.length === 4 && newest.textContent.includes('同序号的不同标题') && !updated.textContent.includes('边界场景') && !!updated.querySelector('img[alt="追加截图"]') && oldest.textContent.includes('边界场景');
+        const links = [...updated.querySelectorAll('.file-card')].map((node) => node.getAttribute('href'));
+        const oldestLinks = [...oldest.querySelectorAll('.file-card')].map((node) => node.getAttribute('href'));
+        result.mergedFiles = links.length === 2 && oldestLinks.length === 1 && [file, otherFile].every((item) => links.some((link) => link?.includes(item.blobId)));
         exported = undefined;
-        combined.querySelector('.step-output-export button[aria-expanded]').click();
+        updated.querySelector('.step-output-export button[aria-expanded]').click();
         await nextTick();
-        [...combined.querySelectorAll('.step-output-menu button')].find(button => button.textContent === 'Markdown').click();
+        [...updated.querySelectorAll('.step-output-menu button')].find(button => button.textContent === 'Markdown').click();
         await new Promise(resolve => setTimeout(resolve, 100));
-        result.mergedExport = exported?.type.startsWith('text/markdown') && await exported.text() === [first.text, supplement.text].join('\\n\\n---\\n\\n');
+        result.mergedExport = exported?.type.startsWith('text/markdown') && await exported.text() === supplement.text;
         task.status = 'approval';
         await nextTick();
         result.approval = host.querySelector('.attention-block .markdown strong')?.textContent === '确认操作';

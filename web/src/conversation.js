@@ -1,3 +1,5 @@
+import { resolveStepOutputIndex } from "../../shared/step-output.js";
+
 // Older sessions stored unmarked receipts as model inputs. Only recognize the full
 // host envelope, never a quoted command, user supplement or ordinary chat message.
 function isBackgroundReceipt(m, historical) {
@@ -101,8 +103,7 @@ export function messageTaskId(message) {
 export function hasChatArtifactTarget(task, target) {
   if (!task || task.id !== target.taskId) return false;
   if (target.versionId) return !!task.deliveryVersions?.some(version => version.id === target.versionId);
-  return Array.isArray(task.stepOutputs) && task.stepOutputs.some(output =>
-    (target.step == null || output?.step === target.step) && (!target.label || output?.label === target.label));
+  return resolveStepOutputIndex(task.stepOutputs, target) >= 0;
 }
 
 const TASK_ACCENTS = ["#3b6de0", "#0d8a72", "#7c4dff", "#c47000", "#c93b6b", "#0881a3", "#3f8629", "#933ea8"];
@@ -181,31 +182,23 @@ export function continuesPrevious(previous, message) {
   return messageTaskId(previous) === messageTaskId(message);
 }
 
-export function chatCardVisibility(messages, taskStatus) {
-  const visibility = new Array(messages.length), later = new Map();
+export function chatCardVisibility(messages, _taskStatus) {
+  const visibility = new Array(messages.length), later = new Set();
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i], next = messages[i + 1];
     if (message.role !== "assistant" || message.notice) { later.clear(); continue; }
     if (message.author?.id !== next?.author?.id || message.author?.kind !== next?.author?.kind) later.clear();
     const tasks = message.tasks || [], related = new Set(tasks.map((task) => task.id));
     related.add(message.topicTaskId);
-    for (const id of later.keys()) if (!related.has(id)) later.delete(id);
+    for (const id of [...later]) if (!related.has(id)) later.delete(id);
 
     const hiddenTaskIds = new Set();
     for (const { id } of tasks) {
       if (!id) continue;
       if (later.has(id)) hiddenTaskIds.add(id);
-      else later.set(id, new Set());
+      else later.add(id);
     }
-    const taskId = tasks[0]?.id, status = taskStatus?.[taskId], output = message.stepOutput, steps = later.get(taskId);
-    let hideStepOutput = false;
-    // Historical cards can be the only way to open the original artifact after a task is deleted.
-    if (steps && status && status !== "deleted" && !output?.legacy && output?.step > 0 && output.label) {
-      const key = JSON.stringify([output.step, output.label]);
-      hideStepOutput = steps.has(key);
-      steps.add(key);
-    }
-    if (hiddenTaskIds.size || hideStepOutput) visibility[i] = { hiddenTaskIds, hideStepOutput };
+    if (hiddenTaskIds.size) visibility[i] = { hiddenTaskIds, hideStepOutput: false };
   }
   return visibility;
 }

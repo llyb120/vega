@@ -3,8 +3,9 @@ import type { Store } from "./store";
 import type { FileRef } from "./attachments";
 import type { PreviewRef } from "./previews";
 import { chainAncestors } from "../../shared/task-chain";
+import { stepOutputTitle } from "../../shared/step-output.js";
 
-type Publication = { step?: number; label?: string; text?: string; files?: FileRef[]; preview?: PreviewRef };
+type Publication = { step?: number; label?: string; explicitLabel?: boolean; text?: string; files?: FileRef[]; preview?: PreviewRef; at?: number };
 const privateStage = (t: Task) => t.continuousDelivery === true && !t.group && !t.schedule && !t.scheduleTemplateId && !t.spawnedFromScheduleTemplateId;
 const title = (t: Task) => String(t.title || t.text || "").trim().replace(/\s+/g, " ").slice(0, 120);
 
@@ -30,7 +31,17 @@ function stage(t: Task) {
   const steps = outputs.flatMap((output, index) => {
     const body = Boolean(output.text?.trim());
     const refs = assets(output.files, output.preview);
-    return body || refs.files.length || refs.preview ? [{ index, step: output.step, label: output.label, body, ...refs }] : [];
+    if (!body && !refs.files.length && !refs.preview) return [];
+    const displayTitle = stepOutputTitle(output, "");
+    return [{
+      index,
+      step: output.step,
+      label: output.label,
+      ...(displayTitle && displayTitle !== output.label ? { title: displayTitle } : {}),
+      ...(typeof output.at === "number" && output.at > 0 ? { at: output.at } : {}),
+      body,
+      ...refs,
+    }];
   });
   return {
     id: t.id, number: t.chainSeq, title: title(t), status: t.status,

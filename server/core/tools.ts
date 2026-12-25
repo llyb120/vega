@@ -2040,7 +2040,8 @@ export class Tools {
             Object.values(p as Obj).every(v => v == null || (typeof v === "string" && !v.trim())));
         // Unused provider placeholders must not turn same-reply progress prose into an artifact.
         if (Number.isInteger(output.step) && output.step >= 0 && output.step <= 50 &&
-            Object.keys(output).every(k => ["step", "text", "paths", "ref", "preview"].includes(k)) &&
+            Object.keys(output).every(k => ["step", "label", "text", "paths", "ref", "preview"].includes(k)) &&
+            (output.label == null || (typeof output.label === "string" && output.label.length <= 120 && !output.label.trim())) &&
             (output.text == null || (typeof output.text === "string" && output.text.length <= 64000 && !output.text.trim())) &&
             (output.ref == null || output.ref === 0) &&
             (output.paths == null || (Array.isArray(output.paths) && !output.paths.length)) &&

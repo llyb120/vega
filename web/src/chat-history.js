@@ -12,7 +12,15 @@ export async function loadStepOutput(api, path, seq, sessionId, expected) {
   if (expected) {
     const actual = message && stepSummary(message);
     const expectedTask = expected.tasks?.[0]?.id, actualTask = actual?.tasks?.[0]?.id;
-    if (!actual || actual.stepOutput?.step !== expected.stepOutput?.step || actual.stepOutput?.label !== expected.stepOutput?.label || expectedTask !== actualTask)
+    const expOut = expected.stepOutput, actOut = actual?.stepOutput;
+    if (
+      !actual ||
+      actOut?.step !== expOut?.step ||
+      actOut?.label !== expOut?.label ||
+      (expOut?.index != null && actOut?.index !== expOut.index) ||
+      (expOut?.at != null && actOut?.at !== expOut.at) ||
+      expectedTask !== actualTask
+    )
       throw Error("原产物已变化或不存在，请刷新会话后再试");
   }
   if (output && typeof output === "object" && !output.omitted) return output;

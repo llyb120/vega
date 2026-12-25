@@ -1,6 +1,7 @@
 <script setup vapor>
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
-import { taskLabel } from "./task-status";
+import { shortTime, taskLabel } from "./task-status";
+import { formatBeijing } from "../../shared/time";
 import { filesArchiveBase } from "./markdown.js";
 import { taskExportMarkdown } from "./task-result-format.js";
 import MessageText from "./MessageText.vue";
@@ -46,6 +47,7 @@ async function read() {
   }
 }
 const report = computed(() => detail.value && (taskExportMarkdown(detail.value) || detail.value.summary));
+const orderedSteps = computed(() => [...(props.stage.steps || [])].reverse());
 function stepText(step) {
   const source = detail.value?.stepOutputs?.[step.index];
   return source && source.step === step.step && source.label === step.label ? source.text : "";
@@ -73,16 +75,28 @@ function stepText(step) {
       <PreviewCard v-if="stage.preview" :preview="stage.preview" />
       <FileCard v-for="file in stage.files" :key="file.blobId || file.url" :file="file" />
     </div>
-    <div v-for="step in stage.steps" :key="step.index" class="publication">
-      <span class="kind">{{ step.step ? '第 ' + step.step + ' 步' : '步骤产物' }}</span>
-      <strong v-if="step.label">{{ step.label }}</strong>
-      <details v-if="step.body" @toggle="$event.target.open && read()">
-        <summary>查看步骤正文</summary>
-        <MessageText v-if="stepText(step)" :text="stepText(step)" report :archive-base="archive" />
-        <p v-else-if="detail">步骤内容已更新，请查看原任务。</p>
-      </details>
-      <PreviewCard v-if="step.preview" :preview="step.preview" />
-      <FileCard v-for="file in step.files" :key="file.blobId || file.url" :file="file" />
+    <div v-if="orderedSteps.length" class="publication stage-steps">
+      <div class="stage-steps-head">
+        <span class="kind">步骤产物</span>
+        <span class="stage-steps-count">共 {{ orderedSteps.length }} 项</span>
+      </div>
+      <ol class="version-list">
+        <li v-for="step in orderedSteps" :key="step.index" class="version-entry">
+          <div class="step-row-head">
+            <span class="step-number">产物 {{ (step.index ?? 0) + 1 }}</span>
+            <span v-if="step.step" class="kind">第 {{ step.step }} 步</span>
+            <strong v-if="step.title || step.label">{{ step.title || step.label }}</strong>
+            <time v-if="step.at" class="step-time" :title="formatBeijing(step.at)">{{ shortTime(step.at) }}</time>
+          </div>
+          <details v-if="step.body" @toggle="$event.target.open && read()">
+            <summary>查看步骤正文</summary>
+            <MessageText v-if="stepText(step)" :text="stepText(step)" report :archive-base="archive" />
+            <p v-else-if="detail">步骤内容已更新，请查看原任务。</p>
+          </details>
+          <PreviewCard v-if="step.preview" :preview="step.preview" />
+          <FileCard v-for="file in step.files" :key="file.blobId || file.url" :file="file" />
+        </li>
+      </ol>
     </div>
     <p v-if="!stage.report && !stage.preview && !stage.files.length && !stage.steps.length && !stage.deliveryVersions?.length">此阶段暂无产物</p>
     <p v-if="busy" role="status">正在加载正文…</p>
@@ -100,6 +114,16 @@ header .link { margin-left: auto; }
 .partial { color: var(--warning, #a05a0e); }
 .publication { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border); }
 .kind { font-size: 12px; color: var(--text-2); margin-right: 8px; }
+.stage-steps-head, .step-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.stage-steps-head { margin-bottom: 8px; }
+.stage-steps-head .kind, .step-row-head .kind { margin-right: 0; }
+.stage-steps-count, .step-time { margin-left: auto; font-size: 11px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.version-list { margin: 0; padding: 0; list-style: none; }
+.version-entry { position: relative; margin-left: 4px; padding: 0 0 11px 14px; border-left: 1px solid var(--border-strong); min-width: 0; }
+.version-entry:last-child { border-left-color: transparent; padding-bottom: 0; }
+.version-entry::before { content: ""; position: absolute; top: 7px; left: -4px; width: 7px; height: 7px; border: 1px solid var(--border-strong); border-radius: 50%; background: var(--surface); }
+.version-entry:first-child::before { border-color: var(--accent); background: var(--accent); }
+.step-number { color: var(--accent-text); font: 600 12px var(--mono); }
 summary { cursor: pointer; color: var(--accent-text); margin-top: 4px; }
 p { color: var(--text-2); margin: 6px 0 0; }
 </style>

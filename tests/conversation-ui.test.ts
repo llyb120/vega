@@ -5,7 +5,7 @@ import vm from "node:vm";
 import { webcrypto } from "node:crypto";
 import { computed, nextTick, reactive, ref, shallowRef, watch } from "vue";
 import { createChatHistory, mergeMessages } from "../web/src/chat-history.js";
-import { turnStats, formatTokens, formatDuration, employeeChatMessages, continuesPrevious, chatCardVisibility, messageTaskId, taskAccentColor, cleanTaskTitle, taskDisplayTitle } from "../web/src/conversation.js";
+import { turnStats, formatTokens, formatDuration, employeeChatMessages, continuesPrevious, chatCardVisibility, hasChatArtifactTarget, messageTaskId, taskAccentColor, cleanTaskTitle, taskDisplayTitle } from "../web/src/conversation.js";
 import { attachmentPayload, clearAttachments, isImage, useAttachmentInput } from "../web/src/attachments.js";
 import { createOutboxStore, useOutbox } from "../web/src/use-outbox.js";
 import { foldDeliveryVersionMessages } from "../shared/delivery-version-history";
@@ -22,7 +22,7 @@ test("TurnProcess tooltip displays net input and each cache bucket exactly once"
   assert.equal(title, "输入 55 / 输出 7 / 缓存输入 8.0k / 缓存写入 100 tokens");
 });
 
-const chat = readFileSync("web/src/EmployeeChat.vue", "utf8");
+const chat = readFileSync("web/src/EmployeeChat.vue", "utf8").replaceAll("\r\n", "\n");
 const between = (start: string, end: string) => {
   const i = chat.indexOf(start), j = chat.indexOf(end, i >= 0 ? i : 0);
   if (i < 0 || j < 0) throw Error(`Missing slice markers: ${JSON.stringify(start)} -> ${JSON.stringify(end)}`);
@@ -56,30 +56,34 @@ function mount(api: any = async () => ({ messages: [], running: false }), crypto
   };
 }
 
-test("连续讨论只隐藏较早的相同任务和产物入口，不改原消息", () => {
+test("连续讨论只隐藏较早的相同任务入口，保留每次独立步骤产物入口且不改原消息", () => {
   const task = { id: "t1", status: "running" }, other = { id: "t2", status: "running" };
-  const first = { role: "assistant", text: "开始核对", tasks: [task, other], stepOutput: { step: 5, label: "构建核对" } };
-  const extra = { ...first, tasks: [task], stepOutput: { step: 5, label: "另一项核对" } };
+  const first = { role: "assistant", text: "开始核对", tasks: [task, other], stepOutput: { step: 5, label: "构建核对", index: 0, at: 100 } };
+  const extra = { ...first, tasks: [task], stepOutput: { step: 5, label: "另一项核对", index: 1, at: 200 } };
   const note = { role: "assistant", text: "继续核对", topicTaskId: task.id };
-  const last = { ...first, text: "核对完成", tasks: [task] };
+  const last = { ...first, text: "核对完成", tasks: [task], stepOutput: { step: 5, label: "构建核对", index: 2, at: 300 } };
   const rows = [first, extra, note], status = { t1: "running", t2: "running" };
-  assert.equal(chatCardVisibility(rows, status)[0].hideStepOutput, false, "尚无相同入口时不能隐藏");
+  assert.equal(Boolean(chatCardVisibility(rows, status)[0]?.hideStepOutput), false, "步骤产物入口始终保留");
   const all = [...rows, last], original = structuredClone(all), cards = chatCardVisibility(all, status);
   assert.deepEqual([...cards[0].hiddenTaskIds], [task.id]);
-  assert.equal(cards[0].hideStepOutput, true);
+  assert.equal(cards[0].hideStepOutput, false, "同名更新的较早版本产物入口仍保留可单独跳转");
   assert.equal(cards[1].hideStepOutput, false, "同序号不同标题的产物仍显示");
   assert.equal(cards[3], undefined, "保留实际携带入口的最后一条消息");
   assert.deepEqual(all, original, "原消息仍可用于引用和历史产物");
+
+  const loadedTask = { id: "t1", stepOutputs: [{ step: 5, label: "构建核对", at: 100 }] };
+  assert.equal(hasChatArtifactTarget(loadedTask, { taskId: "t1", step: 5, label: "构建核对", index: 0, at: 100 }), true);
+  assert.equal(hasChatArtifactTarget(loadedTask, { taskId: "t1", step: 5, label: "构建核对", index: 2, at: 300 }), false, "新版产物尚未水合时触发重新拉取任务详情");
 });
 
-test("卡片去重不跨用户、作者或任务边界，也不隐藏已删除任务的独立档案", () => {
+test("卡片去重不跨用户、作者或任务边界，且步骤产物入口始终可见", () => {
   const t1 = { id: "t1", status: "running" }, t2 = { id: "t2", status: "running" };
   const first = { role: "assistant", author: { kind: "employee", id: "a" }, tasks: [t1], stepOutput: { step: 1, label: "报告" } };
   const last = { ...first, text: "最新报告" }, status = { t1: "running", t2: "running" };
   for (const boundary of [{ ...first, author: { kind: "employee", id: "b" } }, { ...first, role: "user" }, { ...first, notice: true }, { ...first, tasks: [t2] }])
     assert.equal(chatCardVisibility([first, boundary, last], status)[0], undefined);
-  assert.equal(chatCardVisibility([first, last], { t1: "deleted" })[0].hideStepOutput, false);
-  assert.equal(chatCardVisibility([first, { ...last, stepOutput: { step: 2, label: "报告" } }], status)[0].hideStepOutput, false);
+  assert.equal(Boolean(chatCardVisibility([first, last], { t1: "deleted" })[0]?.hideStepOutput), false);
+  assert.equal(Boolean(chatCardVisibility([first, { ...last, stepOutput: { step: 2, label: "报告" } }], status)[0]?.hideStepOutput), false);
 });
 
 test("pasting an image feeds the attachment picker, but text paste keeps its native behavior", async () => {

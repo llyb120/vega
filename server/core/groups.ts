@@ -1311,7 +1311,7 @@ export class Groups {
       ...(!mine && canApprove && task.status === "stopped" && task.reviewHold?.refs.length &&
         task.reviewHold.session === task.workSession && task.reviewHold.revision === (task.revision || 0) && { hasReviewDraft: true }),
       ...(!mine && task.status === "done" && !task.result && task.deliverable ? { deliverable: task.deliverable } : {}),
-      ...(!mine && task.stepOutputs ? { stepOutputs: task.stepOutputs.map(({ step, label, text, files, preview, at }: Obj) => ({ step, label, text, files, ...(preview ? { preview } : {}), at })) } : {}),
+      ...(!mine && task.stepOutputs ? { stepOutputs: task.stepOutputs.map(({ step, label, explicitLabel, text, files, preview, at }: Obj) => ({ step, label, ...(explicitLabel ? { explicitLabel: true } : {}), text, files, ...(preview ? { preview } : {}), at })) } : {}),
       ...(!mine && currentInterim(task,true) && { interimDelivery: { version: task.interimDelivery!.version,
         facts: task.interimDelivery!.facts.map(f => ({ text: f.text })), limits: task.interimDelivery!.limits,
         ...(task.interimDelivery!.previewOnly && { previewOnly: true }),

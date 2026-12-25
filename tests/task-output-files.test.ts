@@ -337,3 +337,39 @@ test("new scheduler audits the collected attachment and retries only the judge w
   assert.deepEqual(task.deliverableFiles.map((item: any) => item.name), ["report.md", "a.txt", "b.txt", "c.txt"]);
   assert.equal((await f.store.readArchiveFile(task.deliverableFiles[0]))!.data.toString(), content);
 });
+
+test("同一步骤多份独立产物与同名更新各自保留独立文件快照，相同提交保持幂等且不扩大访问权限", async (t) => {
+  const f = await fixture(t);
+  const specFile = join(f.cwd, "spec.csv");
+  const casesFile = join(f.cwd, "cases.csv");
+  await writeFile(specFile, "col1,col2\nv1,100\n");
+  await writeFile(casesFile, "tc,expect\nTC-01,pass\n");
+
+  const r1 = await f.invoke({ step: 1, label: "调研数据表", paths: [specFile] });
+  assert.equal(r1.result.value.stepOutput.duplicate, false);
+
+  // Exact retry with same label + file bytes is deduplicated
+  const r1Dup = await f.invoke({ step: 1, label: "调研数据表", paths: [specFile] });
+  assert.equal(r1Dup.result.value.stepOutput.duplicate, true);
+
+  // Another independent artifact on the same step keeps its own file snapshot
+  const r2 = await f.invoke({ step: 1, label: "测试用例表", paths: [casesFile] });
+  assert.equal(r2.result.value.stepOutput.duplicate, false);
+
+  // Overwrite spec.csv on disk and submit an updated version under the same label: v1 snapshot stays intact!
+  await writeFile(specFile, "col1,col2\nv2,200\n");
+  const r3 = await f.invoke({ step: 1, label: "调研数据表", paths: [specFile] });
+  assert.equal(r3.result.value.stepOutput.duplicate, false);
+
+  const task = (await f.employee.findTask(f.job))!;
+  assert.equal(task.stepOutputs.length, 3);
+  assert.equal((await f.store.readArchiveFile(task.stepOutputs[0].files[0]))!.data.toString(), "col1,col2\nv1,100\n");
+  assert.equal((await f.store.readArchiveFile(task.stepOutputs[1].files[0]))!.data.toString(), "tc,expect\nTC-01,pass\n");
+  assert.equal((await f.store.readArchiveFile(task.stepOutputs[2].files[0]))!.data.toString(), "col1,col2\nv2,200\n");
+
+  for (const out of task.stepOutputs) {
+    const parsed = f.store.files.parseUrl(out.files[0].url)!;
+    assert(await f.auth.canFile(owner, parsed.parts));
+    assert(!await f.auth.canFile(outsider, parsed.parts));
+  }
+});

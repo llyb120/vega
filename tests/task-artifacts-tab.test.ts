@@ -13,6 +13,8 @@ import { compileScript, compileStyle, compileTemplate, parse } from "@vue/compil
 test("artifact tab and step-output click navigation SFCs compile cleanly and EmployeeChat forwards artifact targets on the active topic", async () => {
   const files = [
     "web/src/TaskDetail.vue",
+    "web/src/StepOutput.vue",
+    "web/src/StepOutputTimeline.vue",
     "web/src/RequirementHistory.vue",
     "web/src/ConversationArtifacts.vue",
     "web/src/ArtifactStage.vue",
@@ -185,8 +187,9 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
     preview: { title: "优化报告预览", url: "/preview/opt" },
     deliverableFiles: [{ name: "benchmark.csv", size: 128, mime: "text/csv", blobId: "blob-" + "a".repeat(32) }],
     stepOutputs: [
-      { step: 3, label: "产出详版调研报告（含基线耗时量化证据）", text: "### 调研基线\n\n**STEP3_MARKER_CONTENT**" },
-      { step: 4, label: "产出详版测试用例设计（每条含前置条件/操作步骤/预期结果）", text: "### 测试用例\n\n**STEP4_MARKER_CONTENT**" },
+      { step: 3, label: "产出详版调研报告（含基线耗时量化证据）", explicitLabel: true, at: 1000, text: "### 调研基线\n\n**STEP3_V1_CONTENT**" },
+      { step: 4, label: "产出详版测试用例设计（每条含前置条件/操作步骤/预期结果）", explicitLabel: true, at: 2000, text: "### 测试用例\n\n**STEP4_MARKER_CONTENT**" },
+      { step: 3, label: "产出详版调研报告（含基线耗时量化证据）", explicitLabel: true, at: 3000, text: "### 调研基线修订\n\n**STEP3_V2_CONTENT**" },
     ],
   };
   const summaryTask = { ...fullTask, stepOutputs: undefined };
@@ -206,8 +209,9 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
     canControl: true,
     createdAt: now - 50000,
     stepOutputs: [
-      { step: 1, label: "初版口径核对", text: "**GRP_STEP1_BODY**" },
-      { step: 2, label: "终版验收清单", text: "**GRP_STEP2_BODY**" },
+      { step: 1, label: "初版口径核对", explicitLabel: true, at: 100, text: "**GRP_STEP1_BODY**" },
+      { step: 2, label: "终版验收清单", explicitLabel: true, at: 200, text: "**GRP_STEP2_V1_BODY**" },
+      { step: 2, label: "终版验收清单", explicitLabel: true, at: 201, text: "**GRP_STEP2_V2_BODY**" },
     ],
   };
 
@@ -275,7 +279,7 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
           tabLabels,
           artifactsSelected: artifactsTabBtn.getAttribute('aria-selected') === 'true',
           hasDeliverables: !!tabsHost.querySelector('.task-artifacts-pane .deliverable-artifacts'),
-          stepCardCount: tabsHost.querySelectorAll('.task-artifacts-pane .step-outputs > .step-output').length,
+          stepCardCount: tabsHost.querySelectorAll('.task-artifacts-pane .step-outputs .step-output').length,
         };
 
         const scheduleHost = document.createElement("div");
@@ -354,6 +358,127 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
         reqApp.unmount();
         reqHost.remove();
 
+        // 1c. Historical 5-record single-step task & explicit-label 5-record timeline + diff + index-0/index-4 targeting
+        const timelineHost = document.createElement('div');
+        timelineHost.className = 'box';
+        document.body.appendChild(timelineHost);
+        const sharedStepDesc = '输出详版调研报告、详版测试用例、详版改动方案三份独立产物';
+        const histAnnotations = [];
+        const histTask = reactive({
+          id: 'tc0052405719d443891db919e306a36af',
+          title: '【PC情报】【优化】对roblox页面做优化',
+          text: '优化 Roblox 页面日期与导出',
+          status: 'waiting',
+          createdAt: Date.now() - 80000,
+          plan: [{ content: sharedStepDesc, status: 'in_progress' }],
+          stepOutputs: [
+            { step: 1, label: sharedStepDesc, at: 1000, text: '# 详版调研报告｜Roblox\\n\\n初版报告正文 A' },
+            { step: 1, label: sharedStepDesc, at: 2000, text: '# 详版调研报告（修订版 v2）｜Roblox\\n\\n修订版正文 B' },
+            { step: 1, label: sharedStepDesc, at: 3000, text: '# 详版测试用例（定稿）｜Roblox\\n\\nTC-01 用例正文 C' },
+            { step: 1, label: sharedStepDesc, at: 4000, text: '# 详版改动方案（定稿）｜Roblox\\n\\n改动方案正文 D' },
+            { step: 1, label: sharedStepDesc, at: 5000, text: '# 详版调研报告（定稿 v3）｜Roblox\\n\\n跨度口径 B 定稿 E' },
+          ],
+          artifactReviews: [
+            { target: 0, version: 1, notes: [{ start: 0, quote: '初版', comment: 'c0' }] },
+            { target: 4, version: 1, notes: [{ start: 0, quote: '定稿', comment: 'c4a' }, { start: 2, quote: '口径', comment: 'c4b' }] },
+          ],
+        });
+        const histTarget = ref(null);
+        const histApp = createApp({
+          render: () => h(TaskDetail, {
+            task: histTask,
+            employeeId: 'emp-1',
+            artifactTarget: histTarget.value,
+            act: async (action, payload) => { histAnnotations.push([action, payload]); return { ok: true }; },
+          }),
+        });
+        histApp.use(vaporInteropPlugin).mount(timelineHost);
+        await nextTick();
+        // Verify detail view renders all 5 timeline nodes newest-first
+        const detailStepNodes = [...timelineHost.querySelectorAll('.step-outputs .version-entry')];
+        const detailIndices = detailStepNodes.map(el => Number(el.getAttribute('data-output-index')));
+        const detailTitles = detailStepNodes.map(el => el.querySelector('.step-output-title')?.textContent.trim());
+        const detailNoDiff = !timelineHost.querySelector('.step-toggle-diff');
+        // Switch to 产物 tab
+        const histArtTab = [...timelineHost.querySelectorAll('.task-view-tabs [role="tab"]')].find(el => el.textContent.includes('产物'));
+        const histTabLabel = histArtTab?.textContent.trim();
+        histArtTab.click();
+        await nextTick();
+        const artNodes = [...timelineHost.querySelectorAll('.task-artifacts-pane .step-outputs .version-entry')];
+        const lazyBeforeOpen = !timelineHost.querySelector('.task-artifacts-pane')?.textContent.includes('TC-01 用例正文 C');
+        // Open ONLY node index 2 (产物 3: 测试用例, which is artNodes[2])
+        artNodes[2].querySelector('.step-toggle-body').click();
+        await nextTick();
+        const singleBodyIsolated = artNodes[2].textContent.includes('TC-01 用例正文 C')
+          && !artNodes[2].textContent.includes('跨度口径 B 定稿 E')
+          && !artNodes[0].textContent.includes('跨度口径 B 定稿 E');
+        const noteBadges = artNodes.map(el => el.querySelector('.annotate')?.textContent.trim());
+
+        // Intercept real HTML preview form submissions on two independent timeline nodes (产物 5 vs 产物 3)
+        const previewSubmissions = [];
+        const origFormSubmit = HTMLFormElement.prototype.submit;
+        HTMLFormElement.prototype.submit = function () {
+          const data = Object.fromEntries([...this.querySelectorAll('input')].map(inp => [inp.name, inp.value]));
+          previewSubmissions.push({ action: this.getAttribute('action'), title: data.title, html: data.html });
+        };
+        try {
+          artNodes[0].querySelector('.step-output-preview').click();
+          artNodes[2].querySelector('.step-output-preview').click();
+        } finally {
+          HTMLFormElement.prototype.submit = origFormSubmit;
+        }
+        const previewIsolated = previewSubmissions.length === 2
+          && previewSubmissions[0].title.includes('详版调研报告（定稿 v3）')
+          && previewSubmissions[0].html.includes('跨度口径 B 定稿 E')
+          && !previewSubmissions[0].html.includes('TC-01 用例正文 C')
+          && !previewSubmissions[0].html.includes('初版报告正文 A')
+          && previewSubmissions[1].title.includes('详版测试用例（定稿）')
+          && previewSubmissions[1].html.includes('TC-01 用例正文 C')
+          && !previewSubmissions[1].html.includes('跨度口径 B 定稿 E');
+
+        // Upgrade to explicit-label artifacts and verify diff pairing + exact index 0 targeting
+        histTask.stepOutputs = [
+          { step: 1, label: '详版调研报告', explicitLabel: true, at: 1000, text: '# 详版调研报告\\n第一行不变\\n旧口径：不限跨度' },
+          { step: 1, label: '详版调研报告', explicitLabel: true, at: 2000, text: '# 详版调研报告\\n第一行不变\\n新口径：最多 1 年（v2）' },
+          { step: 1, label: '详版测试用例', explicitLabel: true, at: 3000, text: '# 详版测试用例\\nTC-01' },
+          { step: 1, label: '详版改动方案', explicitLabel: true, at: 4000, text: '# 详版改动方案\\nDownloadPage.tsx' },
+          { step: 1, label: '详版调研报告', explicitLabel: true, at: 5000, text: '# 详版调研报告\\n第一行不变\\n最终口径：2024-10-11 且跨度 1 年（v3）' },
+        ];
+        await nextTick();
+        const expNodes = [...timelineHost.querySelectorAll('.task-artifacts-pane .step-outputs .version-entry')];
+        const diffVisibility = expNodes.map(el => !!el.querySelector('.step-toggle-diff'));
+        expNodes[0].querySelector('.step-toggle-diff').click();
+        await nextTick();
+        const v3DiffHeader = expNodes[0].querySelector('.diff-summary strong')?.textContent.trim();
+        const v3DiffHasChange = expNodes[0].textContent.includes('最终口径') && expNodes[0].textContent.includes('新口径');
+        // Target index 0 (oldest version, 产物 1) explicitly — verify falsy 0 is never dropped
+        histTarget.value = { view: 'artifacts', taskId: histTask.id, step: 1, label: '详版调研报告', index: 0, at: 1000, tick: 1 };
+        await nextTick();
+        const targetedIndex0 = timelineHost.querySelector('.task-artifacts-pane .version-entry[data-output-index="0"] .step-output.targeted') !== null;
+        // Target index 4 (newest version, 产物 5) explicitly
+        histTarget.value = { view: 'artifacts', taskId: histTask.id, step: 1, label: '详版调研报告', index: 4, at: 5000, tick: 2 };
+        await nextTick();
+        const targetedIndex4 = timelineHost.querySelector('.task-artifacts-pane .version-entry[data-output-index="4"] .step-output.targeted') !== null
+          && timelineHost.querySelector('.task-artifacts-pane .version-entry[data-output-index="0"] .step-output.targeted') === null;
+
+        const stepTimelineCheck = {
+          histTabLabel,
+          detailIndices,
+          detailTitles,
+          detailNoDiff,
+          lazyBeforeOpen,
+          singleBodyIsolated,
+          previewIsolated,
+          noteBadges,
+          diffVisibility,
+          v3DiffHeader,
+          v3DiffHasChange,
+          targetedIndex0,
+          targetedIndex4,
+        };
+        histApp.unmount();
+        timelineHost.remove();
+
         // 2. Empty TaskDetail still exposes 产物 tab and shows empty-state shortcut back to 详情
         const emptyHost = document.querySelector('#empty-host');
         createVaporApp(TaskDetail, { task: emptyTask, readonly: true }).mount(emptyHost);
@@ -399,13 +524,13 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
         const onlyIndex = requests.length === 1;
         old.querySelectorAll('summary')[0].click();
         old.querySelectorAll('summary')[1].click();
-        const textOpened = !!await waitFor(() => old.textContent.includes("原始报告内容") && old.textContent.includes("STEP3_MARKER_CONTENT"));
+        const textOpened = !!await waitFor(() => old.textContent.includes("原始报告内容") && old.textContent.includes("STEP3_V1_CONTENT"));
         old.querySelector('header button').click();
         stagesHost.querySelector('.stage-history nav button').click();
         const branch = !!await waitFor(() => stagesHost.querySelector('.artifact-stage')?.textContent.includes("阶段 4"));
         stagesHost.querySelectorAll('.stage-filter button')[1].click();
         await nextTick();
-        const current = stagesHost.querySelectorAll('.step-outputs > .step-output').length;
+        const current = stagesHost.querySelectorAll('.step-outputs .step-output').length;
         const historyCheck = { lazy, onlyIndex, hasLabels, narrow, textOpened, source, current, requests, branch };
         historyApp.unmount();
 
@@ -423,10 +548,10 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
           {
             seq: 1,
             role: 'assistant',
-            text: '已完成调研基线采样',
+            text: '已完成调研基线初版采样',
             topicTaskId: fullTask.id,
             tasks: [{ id: fullTask.id, title: fullTask.title, status: 'done' }],
-            stepOutput: { step: 3, label: fullTask.stepOutputs[0].label, omitted: true },
+            stepOutput: { step: 3, label: fullTask.stepOutputs[0].label, index: 0, at: 1000, omitted: true },
           },
           {
             seq: 2,
@@ -434,9 +559,17 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
             text: '详版测试用例已产出',
             topicTaskId: fullTask.id,
             tasks: [{ id: fullTask.id, title: fullTask.title, status: 'done' }],
-            stepOutput: { step: 4, label: fullTask.stepOutputs[1].label, omitted: true },
+            stepOutput: { step: 4, label: fullTask.stepOutputs[1].label, index: 1, at: 2000, omitted: true },
           },
-          ...receipts(fullTask, 3),
+          {
+            seq: 3,
+            role: 'assistant',
+            text: '调研基线已修订为第二版',
+            topicTaskId: fullTask.id,
+            tasks: [{ id: fullTask.id, title: fullTask.title, status: 'done' }],
+            stepOutput: { step: 3, label: fullTask.stepOutputs[2].label, index: 2, at: 3000, omitted: true },
+          },
+          ...receipts(fullTask, 4),
         ];
         const dmApi = async (path) => {
           if (path.includes('/chat')) {
@@ -497,16 +630,22 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
         dmApp.use(vaporInteropPlugin).mount(dmHost);
 
         // Wait until topic messages AND WorkPanel detail view finish mounting (initially in 详情 tab!)
-        await waitFor(() => dmHost.querySelectorAll('.chat-step-output').length === 2 && dmHost.querySelector('.work-panel .task-detail'));
+        await waitFor(() => dmHost.querySelectorAll('.chat-step-output').length === 3 && dmHost.querySelector('.work-panel .task-detail'));
         const dmInitialTab = dmHost.querySelector('.work-panel .task-view-tabs [aria-selected="true"]')?.textContent.trim();
 
-        // Click Step 3 link while ALREADY in topic t-opt
+        // Click Step 3 V1 link (index 0) while ALREADY in topic t-opt
         dmHost.querySelectorAll('.chat-step-output')[0].click();
-        await waitFor(() => !!dmHost.querySelector('.work-panel .task-artifacts-pane .step-output.targeted'));
+        await waitFor(() => !!dmHost.querySelector('.work-panel .task-artifacts-pane .version-entry[data-output-index="0"] .step-output.targeted'));
         const dmAfterStep3 = {
           activeTab: dmHost.querySelector('.work-panel .task-view-tabs [aria-selected="true"]')?.textContent.trim(),
+          targetedIndex: Number(dmHost.querySelector('.work-panel .task-artifacts-pane .step-output.targeted')?.closest('.version-entry')?.getAttribute('data-output-index')),
           targetedTitle: dmHost.querySelector('.work-panel .task-artifacts-pane .step-output.targeted .step-output-title')?.textContent.trim(),
         };
+
+        // Click Step 3 V2 link (same step & label, index 2) -> must highlight data-output-index="2", NOT 0!
+        dmHost.querySelectorAll('.chat-step-output')[2].click();
+        await waitFor(() => !!dmHost.querySelector('.work-panel .task-artifacts-pane .version-entry[data-output-index="2"] .step-output.targeted'));
+        const dmStep3V2TargetedIndex = Number(dmHost.querySelector('.work-panel .task-artifacts-pane .step-output.targeted')?.closest('.version-entry')?.getAttribute('data-output-index'));
 
         // Hide WorkPanel, then click Step 4 link: WorkPanel must reopen on 产物 tab highlighting Step 4!
         dmState.panelHidden = true;
@@ -517,7 +656,7 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
           return el && el.textContent.includes('测试用例');
         });
         const dmStep4Targeted = dmHost.querySelector('.work-panel .task-artifacts-pane .step-output.targeted .step-output-title')?.textContent.trim();
-        dmHost.querySelector('.work-panel .task-artifacts-pane .step-output.targeted .step-output-content summary')?.click();
+        dmHost.querySelector('.work-panel .task-artifacts-pane .step-output.targeted .step-toggle-body')?.click();
         await waitFor(() => dmHost.querySelector('.work-panel .task-artifacts-pane')?.textContent.includes('STEP4_MARKER_CONTENT'));
         const dmStep4BodyOpened = dmHost.querySelector('.work-panel .task-artifacts-pane')?.textContent.includes('STEP4_MARKER_CONTENT');
         // A newly published version may arrive before the task list or detail refresh. The older
@@ -552,14 +691,23 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
           {
             seq: 1,
             role: 'assistant',
-            text: '第 2 步完成',
+            text: '第 2 步初版完成',
             topicTaskId: groupTask.id,
             author: { kind: 'employee', id: 'e1', name: '开发' },
             tasks: [{ id: groupTask.id, title: groupTask.title, status: 'done' }],
-            stepOutput: { step: 2, label: groupTask.stepOutputs[1].label, omitted: true },
+            stepOutput: { step: 2, label: groupTask.stepOutputs[1].label, index: 1, at: 200, omitted: true },
           },
-          ...receipts(groupTask, 2).map(m => ({ ...m, author: { kind: 'employee', id: 'e1', name: '开发' } })),
-          { seq: 4, role: 'assistant', text: '版本回执', progress: true, topicTaskId: groupTask.id,
+          {
+            seq: 2,
+            role: 'assistant',
+            text: '第 2 步二版完成',
+            topicTaskId: groupTask.id,
+            author: { kind: 'employee', id: 'e1', name: '开发' },
+            tasks: [{ id: groupTask.id, title: groupTask.title, status: 'done' }],
+            stepOutput: { step: 2, label: groupTask.stepOutputs[2].label, index: 2, at: 201, omitted: true },
+          },
+          ...receipts(groupTask, 3).map(m => ({ ...m, author: { kind: 'employee', id: 'e1', name: '开发' } })),
+          { seq: 5, role: 'assistant', text: '版本回执', progress: true, topicTaskId: groupTask.id,
             author: { kind: 'employee', id: 'e1', name: '开发' }, tasks: [{ id: groupTask.id, title: groupTask.title, status: 'done' }] },
         ];
         const gApi = async (path) => {
@@ -583,13 +731,19 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
           }),
         });
         groupApp.use(vaporInteropPlugin).mount(groupHost);
-        await waitFor(() => !!groupHost.querySelector('.chat-step-output') && !!groupHost.querySelector('.group-work .task-detail'));
-        groupHost.querySelector('.chat-step-output').click();
-        await waitFor(() => !!groupHost.querySelector('.group-work .task-artifacts-pane .step-output.targeted'));
+        await waitFor(() => groupHost.querySelectorAll('.chat-step-output').length === 2 && !!groupHost.querySelector('.group-work .task-detail'));
+        groupHost.querySelectorAll('.chat-step-output')[0].click();
+        await waitFor(() => !!groupHost.querySelector('.group-work .task-artifacts-pane .version-entry[data-output-index="1"] .step-output.targeted'));
+        const firstGroupTargetIdx = Number(groupHost.querySelector('.group-work .task-artifacts-pane .step-output.targeted')?.closest('.version-entry')?.getAttribute('data-output-index'));
+        groupHost.querySelectorAll('.chat-step-output')[1].click();
+        await waitFor(() => !!groupHost.querySelector('.group-work .task-artifacts-pane .version-entry[data-output-index="2"] .step-output.targeted'));
+        const secondGroupTargetIdx = Number(groupHost.querySelector('.group-work .task-artifacts-pane .step-output.targeted')?.closest('.version-entry')?.getAttribute('data-output-index'));
         const groupCheck = {
           stillInTopic: gState.selectedTask?.taskId === groupTask.id && !!groupHost.querySelector('.group-chat-tabs .topic-tab[aria-pressed="true"]')?.textContent.includes(groupTask.title),
           activeTab: groupHost.querySelector('.group-work .task-view-tabs [aria-selected="true"]')?.textContent.trim(),
           targetedTitle: groupHost.querySelector('.group-work .task-artifacts-pane .step-output.targeted .step-output-title')?.textContent.trim(),
+          firstGroupTargetIdx,
+          secondGroupTargetIdx,
         };
         groupTask.deliveryVersions = versions;
         const groupLinks = [...groupHost.querySelectorAll('.chat-version-link')];
@@ -630,11 +784,13 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
         document.querySelector('#result').textContent = JSON.stringify({
           tabViewCheck, ruleGroups,
           progTabCheck,
+          stepTimelineCheck,
           historyCheck,
           emptyPaneVisible,
           emptyReturnedToDetail,
           dmInitialTab,
           dmAfterStep3,
+          dmStep3V2TargetedIndex,
           dmStep4Targeted,
           dmStep4BodyOpened,
           dmStayedInAllChat,
@@ -694,22 +850,43 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
     assert.equal(parsed.error, undefined, parsed.error);
     assert.deepEqual(parsed.ruleGroups, [["替换全部长期补充：新目录", "按日期排序"], ["已归档", "旧目录"]]);
     assert.deepEqual(parsed.tabViewCheck, {
-      tabLabels: ["详情", "产物4", "浏览器"],
+      tabLabels: ["详情", "产物5", "浏览器"],
       artifactsSelected: true,
       hasDeliverables: true,
-      stepCardCount: 2,
+      stepCardCount: 3,
     });
     assert.deepEqual(parsed.progTabCheck, {
-      progTabLabels: ["详情", "意图V2", "产物4", "浏览器"],
+      progTabLabels: ["详情", "意图V2", "产物5", "浏览器"],
       secondTabSelected: true,
       renderedVersions: [2, 1],
       latestExpandedOnTop: true,
       olderExpandedAndDiffShown: true,
       reqActions: [["resume", "支持直接补充需求"]],
     });
+    assert.deepEqual(parsed.stepTimelineCheck, {
+      histTabLabel: "产物5",
+      detailIndices: [4, 3, 2, 1, 0],
+      detailTitles: [
+        "详版调研报告（定稿 v3）｜Roblox",
+        "详版改动方案（定稿）｜Roblox",
+        "详版测试用例（定稿）｜Roblox",
+        "详版调研报告（修订版 v2）｜Roblox",
+        "详版调研报告｜Roblox",
+      ],
+      detailNoDiff: true,
+      lazyBeforeOpen: true,
+      singleBodyIsolated: true,
+      previewIsolated: true,
+      noteBadges: ["批注 · 2", "批注", "批注", "批注", "批注 · 1"],
+      diffVisibility: [true, false, false, true, false],
+      v3DiffHeader: "产物 2 → 产物 5",
+      v3DiffHasChange: true,
+      targetedIndex0: true,
+      targetedIndex4: true,
+    });
     assert.equal(parsed.dmStayedInAllChat, true, "manual switch to 全部对话 must not auto-revert when selectedTask refreshes");
     assert.deepEqual(parsed.historyCheck, {
-      lazy: true, onlyIndex: true, hasLabels: true, narrow: true, textOpened: true, source: "old", current: 2,
+      lazy: true, onlyIndex: true, hasLabels: true, narrow: true, textOpened: true, source: "old", current: 3,
       branch: true,
       requests: [`/employees/emp-1/tasks/${fullTask.id}/artifacts`, "/employees/emp-1/tasks/old", "/employees/emp-1/tasks/branch/artifacts"],
     });
@@ -717,16 +894,20 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
     assert.equal(parsed.emptyReturnedToDetail, true);
     assert.equal(parsed.dmInitialTab, "详情");
     assert.deepEqual(parsed.dmAfterStep3, {
-      activeTab: "产物4",
+      activeTab: "产物5",
+      targetedIndex: 0,
       targetedTitle: fullTask.stepOutputs[0].label,
     });
+    assert.equal(parsed.dmStep3V2TargetedIndex, 2);
     assert.equal(parsed.dmStep4Targeted, fullTask.stepOutputs[1].label);
     assert.equal(parsed.dmStep4BodyOpened, true);
     assert.deepEqual(parsed.choiceCheck,{count:1,text:"B",quoteSeq:2,clientId:true,hidden:true});
     assert.deepEqual(parsed.groupCheck, {
       stillInTopic: true,
-      activeTab: "产物2",
+      activeTab: "产物3",
       targetedTitle: groupTask.stepOutputs[1].label,
+      firstGroupTargetIdx: 1,
+      secondGroupTargetIdx: 2,
     });
     assert.deepEqual(parsed.versionCheck, {
       visibleReceipts: ["查看第 1 版", "查看第 2 版"], firstDraftExpanded: true, dmFirstVersion: true,

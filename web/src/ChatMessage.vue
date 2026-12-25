@@ -1,5 +1,6 @@
 <script setup vapor>
 import { chatStickerImage } from "../../shared/employee-stickers";
+import { stepOutputTitle } from "../../shared/step-output.js";
 import MessageText from "./MessageText.vue";
 import UserMessage from "./UserMessage.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
@@ -238,6 +239,7 @@ const groupPosClass = computed(() => (props.groupPos ? "pos-" + props.groupPos :
 const stepTask = computed(() => typeof props.message.stepOutput === "object" && !props.message.stepOutput?.legacy ? props.message.tasks?.[0] : undefined);
 const canOpenStep = computed(() => !!stepTask.value && statusOf(stepTask.value) !== "deleted");
 const showStepLink = computed(() => !props.hideStepOutput && !!stepOutput.value && (canOpenStep.value || (stepOutput.value.omitted && !loadedStep.value)));
+const stepLinkLabel = computed(() => stepOutputTitle(stepOutput.value, stepOutput.value?.label || ""));
 const versionLink = computed(() => {
   const message = props.message;
   const version = isHistoryVersionCard.value ? activeVersion.value : message.deliveryVersion;
@@ -265,6 +267,8 @@ async function openStep() {
       view: "artifacts",
       ...(out?.step != null ? { step: out.step } : {}),
       ...(out?.label ? { label: out.label } : {}),
+      ...(Number.isSafeInteger(out?.index) && out.index >= 0 ? { index: out.index } : {}),
+      ...(Number.isSafeInteger(out?.at) && out.at > 0 ? { at: out.at } : {}),
     });
     return;
   }
@@ -689,9 +693,9 @@ onBeforeUnmount(() => {
             <span class="chat-link-text">查看第 {{ versionLink.number }} 版</span>
             <Icon name="right" :size="13" />
           </button>
-          <button v-if="showStepLink" type="button" class="chat-bubble-link chat-step-output" :aria-label="'查看步骤产物：' + (stepOutput.label || '任务详情')" :disabled="!canOpenStep && (!loadStepOutput || stepLoading)" @click="openStep">
+          <button v-if="showStepLink" type="button" class="chat-bubble-link chat-step-output" :aria-label="'查看步骤产物：' + (stepLinkLabel || '任务详情')" :disabled="!canOpenStep && (!loadStepOutput || stepLoading)" @click="openStep">
             <Icon name="file" :size="13" />
-            <span class="chat-link-text">步骤产物<template v-if="stepOutput.step"> · 第 {{ stepOutput.step }} 步</template>：{{ stepOutput.label }}<template v-if="!canOpenStep && stepLoading">（正在读取…）</template></span>
+            <span class="chat-link-text">步骤产物<template v-if="stepOutput.step"> · 第 {{ stepOutput.step }} 步</template>：{{ stepLinkLabel }}<template v-if="!canOpenStep && stepLoading">（正在读取…）</template></span>
             <Icon name="right" :size="13" />
           </button>
           <button v-for="task in footerTasks" :key="task.id" type="button" class="chat-bubble-link chat-task-link" :data-task-id="task.id" :disabled="statusOf(task) === 'deleted'" :aria-label="(statusOf(task) === 'deleted' ? '任务已删除：' : '查看任务：') + task.title" @click="emit('task', task.id)">

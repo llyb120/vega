@@ -2,7 +2,7 @@
 import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
-import StepOutput from "./StepOutput.vue";
+import StepOutputTimeline from "./StepOutputTimeline.vue";
 import DeliveryVersions from "./DeliveryVersions.vue";
 import DraftReportActions from "./DraftReportActions.vue";
 import ConversationArtifacts from "./ConversationArtifacts.vue";
@@ -15,6 +15,7 @@ import RequirementHistory from "./RequirementHistory.vue";
 import TaskChainTree from "./TaskChainTree.vue";
 import ScheduleRunHistory from "./ScheduleRunHistory.vue";
 import { safeExternalUrl } from "../../shared/task-assist";
+import { resolveStepOutputIndex, stepOutputTimeline } from "../../shared/step-output.js";
 import { formatBeijing } from "../../shared/time";
 import { scheduleRules } from "../../shared/schedule-supplements";
 import { formatRepeatLabel } from "../../shared/schedule-calendar";
@@ -463,29 +464,7 @@ function annotated(result) {
   if (result.id) emit("select-task", result.id);
   else if (result.quoteTask) emit("quote-task", { task: props.task, intent: props.task.status === "done" ? "follow_up" : "retry", annotated: true });
 }
-const mergedStepOutputs = computed(() => {
-  const groups = new Map();
-  for (const output of props.task.stepOutputs || []) {
-    const key = JSON.stringify([props.task.id, output.step, output.label]);
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(output);
-  }
-  return [...groups].map(([key, parts]) => {
-    const targets = parts.map(part => props.task.stepOutputs.indexOf(part));
-    if (parts.length === 1) return { key, targets, output: parts[0] };
-    const text = [...new Set(parts.map((part) => part.text).filter((text) => text?.trim()))].join("\n\n---\n\n");
-    const seen = new Set();
-    const files = parts.flatMap((part) => part.files || []).filter((file) => {
-      const id = file.url || file.blobId;
-      if (!id) return true;
-      if (seen.has(id)) return false;
-      seen.add(id);
-      return true;
-    });
-    const preview = [...parts].reverse().find((part) => part.preview)?.preview;
-    return { key, targets, output: { ...parts[0], text, files, ...(preview ? { preview } : {}) } };
-  });
-});
+const stepOutputEntries = computed(() => stepOutputTimeline(props.task.stepOutputs, props.task.id));
 const stepIcon = { completed: "check", in_progress: "play", blocked: "alert" };
 const delivery = computed(() => deliveryView(props.task, parseTaskResultSections(props.task)));
 const parsedResult = computed(() => delivery.value.sections);
@@ -500,29 +479,20 @@ const artifacts = computed(() => {
   });
   return { files, count: files.length + Number(!!props.task.preview?.url) };
 });
-const artifactTabCount = computed(() => mergedStepOutputs.value.length + artifacts.value.count + (props.task?.deliveryVersions?.length || 0));
+const artifactTabCount = computed(() => (props.task?.stepOutputs?.length || 0) + artifacts.value.count + (props.task?.deliveryVersions?.length || 0));
 const showArtifactsTab = computed(() => !isTemplate.value || artifactTabCount.value > 0 || activeView.value === "artifacts");
-function findArtifactIndex(target) {
-  if (!target || !mergedStepOutputs.value.length) return -1;
-  const exact = mergedStepOutputs.value.findIndex(
-    (item) => (target.step == null || item.output?.step === target.step) && (!target.label || item.output?.label === target.label),
-  );
-  if (exact >= 0) return exact;
-  if (target.label) {
-    const byLabel = mergedStepOutputs.value.findIndex((item) => item.output?.label === target.label);
-    if (byLabel >= 0) return byLabel;
-  }
-  if (target.step != null) {
-    const byStep = mergedStepOutputs.value.findIndex((item) => item.output?.step === target.step);
-    if (byStep >= 0) return byStep;
-  }
-  return -1;
-}
-watch([activeView, pendingArtifactTarget, mergedStepOutputs], ([view, target]) => {
+watch([activeView, pendingArtifactTarget, stepOutputEntries, () => props.loadingArtifacts], ([view, target, entries, loading]) => {
   if (view !== "artifacts" || !target || target.versionId) return;
-  const idx = findArtifactIndex(target);
-  if (idx < 0) return;
-  const key = mergedStepOutputs.value[idx].key;
+  const rawIndex = resolveStepOutputIndex(props.task?.stepOutputs, target);
+  if (rawIndex < 0) {
+    if (!loading && entries.length && target.index == null && target.at == null) {
+      pendingArtifactTarget.value = null;
+    }
+    return;
+  }
+  const entryIdx = entries.findIndex((item) => item.index === rawIndex);
+  if (entryIdx < 0) return;
+  const key = entries[entryIdx].key;
   pendingArtifactTarget.value = null;
   highlightedArtifactKey.value = key;
   clearTimeout(artifactHighlightTimer);
@@ -530,7 +500,8 @@ watch([activeView, pendingArtifactTarget, mergedStepOutputs], ([view, target]) =
     if (highlightedArtifactKey.value === key) highlightedArtifactKey.value = "";
   }, 2600);
   void nextTick(() => {
-    const el = artifactsStepsEl.value?.querySelectorAll?.(".step-output")?.[idx];
+    const root = artifactsStepsEl.value?.$el || artifactsStepsEl.value;
+    const el = root?.querySelector?.(`[data-output-index="${rawIndex}"] .step-output`) || root?.querySelectorAll?.(".step-output")?.[entryIdx];
     el?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
   });
 }, { immediate: true });
@@ -703,7 +674,7 @@ async function runScheduleAction(action) {
           <button v-if="hasStageReport" type="button" class="link" @click="activeView = 'detail'">
             {{ task.chainSeq ? '阶段 ' + task.chainSeq + ' · ' : '' }}查看结论报告
           </button>
-          <p v-if="loadingArtifacts && !mergedStepOutputs.length" class="detail-note artifacts-state" role="status">正在加载产物…</p>
+          <p v-if="loadingArtifacts && !stepOutputEntries.length" class="detail-note artifacts-state" role="status">正在加载产物…</p>
           <section v-if="artifacts.count" class="detail-section deliverable-artifacts">
             <h3>交付产物<span class="plan-count">{{ artifacts.count }}</span></h3>
             <div class="deliverable-cards">
@@ -711,10 +682,20 @@ async function runScheduleAction(action) {
               <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" :annotate-image="annotateDeliveryImage" />
             </div>
           </section>
-          <section v-if="mergedStepOutputs.length" ref="artifactsStepsEl" class="detail-section step-outputs">
-            <h3>步骤产物<span class="plan-count">{{ mergedStepOutputs.length }}</span></h3>
-            <StepOutput v-for="{ key, output, targets } in mergedStepOutputs" :key="key" :class="{ targeted: highlightedArtifactKey === key }" :can-annotate="canAnnotate" :note-count="noteCount(targets)" @annotate="openAnnotations(targets, $event)" :output="output" :archive-base="archiveBase" :employee-id="employeeId" :task-id="task?.id" :group-id="groupId || task?.group?.groupId" />
-          </section>
+          <StepOutputTimeline
+            v-if="stepOutputEntries.length"
+            ref="artifactsStepsEl"
+            :entries="stepOutputEntries"
+            :highlighted-key="highlightedArtifactKey"
+            :can-annotate="canAnnotate"
+            :note-count="noteCount"
+            :archive-base="archiveBase"
+            :employee-id="employeeId"
+            :task-id="task?.id"
+            :group-id="groupId || task?.group?.groupId"
+            :csrf="csrf"
+            @annotate="(index, image) => openAnnotations([index], image)"
+          />
           <div v-if="!loadingArtifacts && !artifactTabCount && !hasStageReport" class="artifacts-empty">
             <Icon name="file" :size="20" />
             <p v-if="task.result">暂无步骤产物或交付附件；最终交付正文可在「详情」页查看。</p>
@@ -1080,10 +1061,18 @@ async function runScheduleAction(action) {
       </ol>
     </section>
 
-    <section v-if="mergedStepOutputs.length" class="detail-section step-outputs">
-      <h3>步骤产物</h3>
-      <StepOutput v-for="{ key, output, targets } in mergedStepOutputs" :key="key" :can-annotate="canAnnotate" :note-count="noteCount(targets)" @annotate="openAnnotations(targets, $event)" :output="output" :archive-base="archiveBase" :employee-id="employeeId" :task-id="task?.id" :group-id="groupId || task?.group?.groupId" />
-    </section>
+    <StepOutputTimeline
+      v-if="stepOutputEntries.length"
+      :entries="stepOutputEntries"
+      :can-annotate="canAnnotate"
+      :note-count="noteCount"
+      :archive-base="archiveBase"
+      :employee-id="employeeId"
+      :task-id="task?.id"
+      :group-id="groupId || task?.group?.groupId"
+      :csrf="csrf"
+      @annotate="(index, image) => openAnnotations([index], image)"
+    />
 
     <section v-if="!readonly && task.status === 'done' && suggestions.length && saveMemory" class="detail-section settle">
       <h3>沉淀为记忆</h3>

@@ -11,7 +11,7 @@ import type { Obj } from "./util";
 import { omittable } from "./tool-args";
 import { MEMORY_CLAIM_MAX } from "./memory";
 
-export const STEP_OUTPUT_RULE = "只有已有可独立使用的成果，或用户明确要求单独导出、或工作原则/任务明确要求产出步骤产物时，才填写 stepOutput；一旦某步骤明确要求产出阶段性成果（如调研报告、方案、测试用例等），须在该步骤完成时立即通过 stepOutput 输出（Markdown 图文报告填 stepOutput.text，勿仅落盘成 .md 等到 task_complete 才交）。验证类产物须有具体结论和可核对的证据（交互验收优先提供关键操作视频，静态核对可用截图、实测数据或测试输出），不只说‘已验证’。续做记录、处理范围、分支状态和排查进度等过程信息默认只写 message，省略 stepOutput；无产物要求的步骤不逐步凑数。";
+export const STEP_OUTPUT_RULE = "只有已有可独立使用的成果，或用户明确要求单独导出、或工作原则/任务明确要求产出步骤产物时，才填写 stepOutput；一旦某步骤明确要求产出阶段性成果（如调研报告、方案、测试用例等），须在该步骤完成时立即通过 stepOutput 输出（Markdown 图文报告填 stepOutput.text，勿仅落盘成 .md 等到 task_complete 才交）。同一步骤需交付多份独立产物时，每份分别调用一次 task_progress 并填写各自的 stepOutput.label；更新已有产物时，沿用该产物的 stepOutput.label 提交完整新版正文或文件（系统按独立时间轴保留历史版本），勿将多份独立产物或新旧版本拼接到同一份正文中。验证类产物须有具体结论和可核对的证据（交互验收优先提供关键操作视频，静态核对可用截图、实测数据或测试输出），不只说‘已验证’。续做记录、处理范围、分支状态和排查进度等过程信息默认只写 message，省略 stepOutput；无产物要求的步骤不逐步凑数。";
 
 /**
  * Model-facing tools are narrow, per-purpose schemas. Each one maps onto the existing internal
@@ -258,6 +258,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         tellUser: { type: "boolean", description: "兼容旧请求。普通进度只更新任务，不发聊天消息。可独立使用的阶段结果用 stepOutput；需要协助或审批时按对应流程提出。" },
         stepOutput: obj({
           step: int("当前完整计划中的步骤序号，从 1 开始，不是数组下标或消息编号", { minimum: 1, maximum: 50 }),
+          label: str("可选：该独立产物的简短名称（1–120 字，如「详版调研报告」「详版测试用例」；写产物本身名称，不附带版本号，省略时默认取当前计划步骤描述；同一步骤有多份独立产物或后续更新同一产物时应填写并沿用同一名称）", { minLength: 1, maxLength: 120 }),
           text: str("可选：产物的完整 Markdown 正文（含站内截图的阶段报告优先用此字段，界面可直接看图并支持带图导出 HTML/PDF），不写进对话正文", { minLength: 1, maxLength: 64000 }),
           ref: int("可选：已写出的产物正文消息编号，或包含 textRef 的工具回执编号；与 text 二选一", { minimum: 1 }),
           paths: { type: "array", minItems: 1, maxItems: 16, items: str("产物文件绝对路径或当前任务 browser_video 返回的 video.url", { minLength: 1, maxLength: 4096 }), description: "可选：本步骤生成的文件（如 .zip、.xlsx、.pdf、构建包等二进制/非 Markdown 报告文件），系统读取并保存快照供用户下载；接受当前执行端工作区或云端用户 home/tmp 内的普通文件，单个不超过 25MiB、合计不超过 64MiB。含站内截图（/api/files/、/api/blobs/ 或截图文件名）的 Markdown 报告勿写成 .md 附件，改用 stepOutput.text；不要包含凭据。" },

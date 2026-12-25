@@ -2,6 +2,7 @@
 // UTF-16 textContent units, so repeated phrases and inline markup are unambiguous.
 import { taskExportMarkdown } from "../web/src/task-result-format.js";
 import { filesArchiveBase, renderMarkdown } from "../web/src/markdown.js";
+import { stepOutputTitle } from "./step-output.js";
 
 export const DELIVERY = -1;
 export const MAX_COMMENTS = 20;
@@ -30,12 +31,15 @@ type Artifact = {
   completion?: string;
   deliverableFiles?: ArtifactFile[];
   preview?: { title?: string; url: string };
-  stepOutputs?: { step: number; label: string; text?: string; files?: Artifact["deliverableFiles"]; preview?: Artifact["preview"] }[];
+  stepOutputs?: { step: number; label: string; explicitLabel?: boolean; at?: number; text?: string; files?: Artifact["deliverableFiles"]; preview?: Artifact["preview"] }[];
 };
 
 export function artifactLabel(task: Artifact, target: number) {
   const output = task.stepOutputs?.[target];
-  return target === DELIVERY ? "最终结论报告" : output ? `第 ${output.step} 步 · ${output.label}（产物 ${target + 1}）` : "";
+  if (target === DELIVERY) return "最终结论报告";
+  if (!output) return "";
+  const title = stepOutputTitle(output, output.label || "步骤产物");
+  return `第 ${output.step} 步 · ${title}（产物 ${target + 1}）`;
 }
 
 export function imageFileURL(file: ArtifactFile) {

@@ -33,6 +33,7 @@ test("聊天产物卡跳到对应任务，历史产物和任务详情只在展�
       "@employee": resolve(root, "web/src/EmployeeChat.vue"),
       "@group": resolve(root, "web/src/GroupChat.vue"),
       "@cache": resolve(root, "web/src/chat-cache.js"),
+      "@stepSummary": resolve(root, "shared/step-output.js"),
     } },
     server: { host: "127.0.0.1", port: 0, fs: { allow: [root, dir] } },
   });
@@ -71,17 +72,22 @@ async function reportApi(path, method, body) {
 }
 import EmployeeChat from "@employee";
 import GroupChat from "@group";
+import { stepSummary } from "@stepSummary";
 const clicked = ref([]), requests = ref([]), selectedTask = ref(null);
-const output = { step: 1, label: "设计结果", text: "ONLY_IN_ARTIFACT " + "报告正文 ".repeat(200) };
-const message = (id) => ({ role: "assistant", text: "已生成", stepOutput: output, tasks: [{ id, title: "工作", status: "running" }] });
+const output = { step: 1, label: "设计结果", explicitLabel: true, at: 100, text: "ONLY_IN_ARTIFACT " + "报告正文 ".repeat(200) };
+const outputV2 = { step: 1, label: "设计结果", explicitLabel: true, at: 101, text: "ONLY_IN_ARTIFACT 第二版 " + "报告正文 ".repeat(200) };
+const message = (id, out = output, idx = 0) => ({ role: "assistant", text: "已生成", stepOutput: { ...out, index: idx }, tasks: [{ id, title: "工作", status: "running" }] });
 const legacy = { role: "assistant", text: "**步骤产物（任务未完成）**\\n\\n旧报告\\n\\nONLY_IN_ARTIFACT 旧正文", stepOutput: true, tasks: [{ id: "old", title: "旧任务" }] };
-const groupMessage = { ...message('group-task'), seq: 1, author: { kind: 'employee', id: 'worker', name: '热心市民小周' } };
-const groupDeleted = { ...message('removed'), seq: 2, author: groupMessage.author };
+const groupMessage = { ...message('group-task', output, 0), seq: 1, author: { kind: 'employee', id: 'worker', name: '热心市民小周' } };
+const groupDeleted = { ...message('removed', output, 0), seq: 2, author: groupMessage.author };
 const groupLegacy = { ...legacy, seq: 3, author: groupMessage.author };
-const compact = (row) => ({ ...row, stepOutput: { step: row.stepOutput.step, label: row.stepOutput.label, omitted: true } });
-const repeated = (row, start) => [start, start + 1].map((seq) => compact({ ...row, seq, text: '核对进度 ' + seq }));
-const compactLegacy = { ...groupLegacy, text: '步骤产物已保存。', stepOutput: { step: 0, label: '旧报告', omitted: true, legacy: true } };
-const task = { id: 'group-task', text: '工作', status: 'running', createdAt: Date.now(), stepOutputs: [output], canControl: false };
+const compact = (row) => stepSummary(row);
+const repeated = (row, start) => [
+  compact({ ...row, seq: start, text: '核对进度 ' + start, stepOutput: { ...output, index: 0 } }),
+  compact({ ...row, seq: start + 1, text: '核对进度 ' + (start + 1), stepOutput: { ...outputV2, index: 1 } }),
+];
+const compactLegacy = stepSummary({ ...groupLegacy, seq: 3 });
+const task = { id: 'group-task', text: '工作', status: 'running', createdAt: Date.now(), stepOutputs: [output, outputV2], canControl: false };
 const group = { name: '测试群', users: [{ id: 'viewer', name: '成员' }], employees: [{ id: 'worker', name: '热心市民小周', mine: false }], running: [] };
 async function api(path) {
   requests.value.push(path);
@@ -90,7 +96,7 @@ async function api(path) {
     return { session: { id: 'chat' }, messages, hasMore: false };
   }
   if (path.startsWith('/groups/fixture/messages')) {
-    const messages = path.includes('before=3') ? [groupDeleted] : path.includes('before=4') ? [groupLegacy] : path.includes('topicTaskId=') ? [compact(groupMessage)] : [compact(groupMessage), compact(groupDeleted), compactLegacy, ...repeated(groupMessage, 4)];
+    const messages = path.includes('before=3') ? [groupDeleted] : path.includes('before=4') ? [groupLegacy] : path.includes('topicTaskId=') ? [compact(groupMessage), ...repeated(groupMessage, 4)] : [compact(groupMessage), compact(groupDeleted), compactLegacy, ...repeated(groupMessage, 4)];
     return { group, messages, taskStatus: { 'group-task': 'running', removed: 'deleted', old: 'deleted' } };
   }
   if (path === '/groups/fixture/tasks/worker/group-task') return task;
@@ -135,7 +141,7 @@ const q = (selector) => document.querySelector(selector);
 for (let i = 0; i < 80 && !(q('#employee .chat-step-output') && q('#groupnav .chat-step-output')); i++) await new Promise(resolve => setTimeout(resolve, 50));
 const row = (view, seq) => q('#' + view + ' [data-message-seq="' + seq + '"]');
 const keepsLatestCards = (view, seq) => row(view, seq)?.querySelector('.chat-bubble')?.textContent.includes('核对进度') &&
-  !row(view, seq).querySelector('.chat-step-output,.chat-task-link') &&
+  !!row(view, seq).querySelector('.chat-step-output') && !row(view, seq).querySelector('.chat-task-link') &&
   !!row(view, seq + 1)?.querySelector('.chat-step-output') && !!row(view, seq + 1)?.querySelector('.chat-task-link');
 const before = {
   privateRepeats: keepsLatestCards('employee', 3), groupRepeats: keepsLatestCards('groupnav', 4),
@@ -248,12 +254,16 @@ if (q("#review .review-body")?.textContent !== "初稿" || !q("#review .review-a
 q("#review [aria-label=关闭批注]").click();
 await nextTick();
 q("#private .chat-step-output")?.click(); q("#group .chat-step-output")?.click();
-row('employee', 4)?.querySelector('.chat-step-output')?.click(); row('groupnav', 5)?.querySelector('.chat-step-output')?.click();
+row('employee', 4)?.querySelector('.chat-step-output')?.click(); row('groupnav', 4)?.querySelector('.chat-step-output')?.click();
 await nextTick();
-for (let i = 0; i < 80 && !q('#groupnav .task-detail .step-output-content summary'); i++) await new Promise(resolve => setTimeout(resolve, 50));
+for (let i = 0; i < 80 && !q('#groupnav .task-detail .version-entry[data-output-index="0"] .step-output.targeted'); i++) await new Promise(resolve => setTimeout(resolve, 50));
+const groupTargetedFirst = Number(q('#groupnav .task-detail .step-output.targeted')?.closest('.version-entry')?.getAttribute('data-output-index'));
+row('groupnav', 5)?.querySelector('.chat-step-output')?.click();
+for (let i = 0; i < 80 && !q('#groupnav .task-detail .version-entry[data-output-index="1"] .step-output.targeted'); i++) await new Promise(resolve => setTimeout(resolve, 50));
+const groupTargetedSecond = Number(q('#groupnav .task-detail .step-output.targeted')?.closest('.version-entry')?.getAttribute('data-output-index'));
 const groupTask = q('#groupnav .task-detail')?.dataset.taskId || '';
 const groupBodyBefore = !!q('#groupnav .task-detail')?.textContent.includes(marker);
-q("#deleted summary")?.click(); q("#legacy summary")?.click(); q("#detail summary")?.click(); q("#groupnav .task-detail .step-output-content summary")?.click();
+q("#deleted summary")?.click(); q("#legacy summary")?.click(); q("#detail summary")?.click(); q("#groupnav .task-detail .step-toggle-body")?.click();
 // The native details toggle is asynchronous. Check the expanded view before leaving the task.
 for (let i = 0; i < 40 && !q("#groupnav .step-outputs")?.textContent.includes(marker); i++) await new Promise(resolve => setTimeout(resolve, 25));
 const groupOpened = !!q("#groupnav .task-detail .step-outputs")?.textContent.includes(marker);
@@ -270,7 +280,7 @@ q("#detail .step-output-export button")?.click(); await nextTick();
 document.querySelector("#result").textContent = JSON.stringify({ ...before, clicked: q("#clicked").textContent,
   deletedOpened: q("#deleted").textContent.includes(marker), legacyOpened: q("#legacy").textContent.includes(marker),
   detailOpened: q("#detail").textContent.includes(marker), exportFormats: q("#detail .step-output-menu")?.querySelectorAll("button").length,
-  groupTask, groupBodyBefore, groupOpened,
+  groupTask, groupBodyBefore, groupOpened, groupTargetedFirst, groupTargetedSecond,
   privateOldOpened: !!q('#employee [data-message-seq="2"]')?.textContent.includes(marker),
   groupOldOpened: !!q('#groupnav [data-message-seq="2"]')?.textContent.includes(marker),
   groupLegacyOpened: !!q('#groupnav [data-message-seq="3"]')?.textContent.includes(marker),
@@ -292,7 +302,7 @@ await fetch('/__done');`);
       deletedBody: false, legacyBody: false, detailBody: false, detailExport: true, employeeLink: true, groupNavLink: true,
       fullRequestedBefore: false, privateOldBody: false, groupOldBody: false, groupLegacyBody: false,
       clicked: "child|private:private|group:group|employee:private", deletedOpened: true, legacyOpened: true, detailOpened: true, exportFormats: 5,
-      groupTask: "group-task", groupBodyBefore: false, groupOpened: true,
+      groupTask: "group-task", groupBodyBefore: false, groupOpened: true, groupTargetedFirst: 0, groupTargetedSecond: 1,
       privateOldOpened: true, groupOldOpened: true, groupLegacyOpened: true, fullRequests: 3, cacheHasBody: false, cacheLegacy: true,
     });
   } finally {

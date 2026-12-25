@@ -12,6 +12,7 @@ import { redactMessageForViewer } from "../server/core/user-config";
 import { check, Auth } from "../server/core/auth";
 import { BOT_ARCHIVE } from "../server/core/bot-sharing";
 import { chatHistory, withoutStepOutputs } from "../server/core/chat-page";
+import { resolveStepOutputIndex } from "../shared/step-output.js";
 import { Store } from "../server/core/store";
 import { Engine } from "../server/core/engine";
 import { Tools } from "../server/core/tools";
@@ -332,8 +333,11 @@ test("公开工具接收步骤产物参数，缺失步骤或非法引用不会�
   assert.match(schema.properties.stepOutput.description, /用户明确要求单独导出/);
   assert.match(schema.properties.stepOutput.description, /stepOutput\.text/);
   assert.match(schema.properties.stepOutput.properties.paths.description, /stepOutput\.text/);
-  const args = checkArgs(schema, { message: "已设计", stepOutput: { step: 1, text: "产物", paths: ["dist/app.zip"] } });
-  assert.deepEqual(toInternal("task_progress", args, context).args, { action: "progress", text: "已设计", stepOutput: { step: 1, text: "产物", paths: ["dist/app.zip"] } });
+  const args = checkArgs(schema, { message: "已设计", stepOutput: { step: 1, label: "详版调研报告", text: "产物", paths: ["dist/app.zip"] } });
+  assert.deepEqual(toInternal("task_progress", args, context).args, { action: "progress", text: "已设计", stepOutput: { step: 1, label: "详版调研报告", text: "产物", paths: ["dist/app.zip"] } });
+  const emptyLabelArgs = checkArgs(schema, { message: "已设计", stepOutput: { step: 1, label: "", text: "产物" } });
+  assert.deepEqual(toInternal("task_progress", emptyLabelArgs, context).args, { action: "progress", text: "已设计", stepOutput: { step: 1, text: "产物" } });
+  assert.throws(() => checkArgs(schema, { message: "已设计", stepOutput: { step: 1, label: "长".repeat(121), text: "产物" } }), /120/);
   const complete = employeeTools(context).find((tool) => tool.name === "task_complete")!;
   assert.match(complete.description, /步骤产物不会自动算作最终正文/);
   assert.match(complete.parameters.properties.files.description, /stepOutput\.text/);
@@ -377,7 +381,7 @@ test("群聊成员能看到步骤产物但不能取得私有会话引用，产�
     const call = (parts: string[], user: any, query = "") => route(["groups", group.id, ...parts], "GET", {}, { user }, new URLSearchParams(query));
     const page = await call(["messages"], guest, "limit=200&stepSummaries=1");
     const card = page.messages.find((row: any) => row.stepOutput);
-    assert.deepEqual(card.stepOutput, { step: 1, label: plan[0].content, omitted: true });
+    assert.deepEqual(card.stepOutput, { step: 1, label: plan[0].content, index: 0, at: shared.stepOutputs[0].at, omitted: true });
     assert(!JSON.stringify(page).includes(body.text!));
     const original = await call(["messages"], guest, `before=${card.seq + 1}&limit=1`);
     assert.equal(original.messages[0].stepOutput.text, body.text, "an authorized member can fetch the original on demand");
@@ -431,5 +435,132 @@ test("含阶段报告/测试用例的步骤未交 stepOutput 即推进或完成�
       plan: completedWithoutOutput.map((s, idx) => idx === 3 ? { ...s, status: "in_progress" } : s),
     });
     assert.equal(r3.value.next, "Continue the current step");
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("同一步骤可分别提交多份显式命名独立产物并独立追加更新，不同标题相同正文不误去重，周期截断同步平移批注目标", async () => {
+  const { store, engine, employee, chat } = await fixture();
+  try {
+    const created = await employee.execute("", { action: "add", kind: "todo", text: "输出三份独立产物并按需修订" });
+    const id = created.value.id;
+    const session = await store.newSession({ employeeId: employee.employeeId, taskId: id, ownerId: "u1", cwd: process.cwd() });
+    const multiPlan = [
+      { content: "输出详版调研报告、详版测试用例、详版改动方案三份独立产物", status: "in_progress" },
+    ];
+    await employee.update((state) => { Object.assign(state.tasks[0], { status: "running", workSession: session.id, plan: multiPlan }); });
+    employee.busy.set(id, { computer: false, session: session.id });
+
+    let callSeq = 0;
+    const submitStep = async (stepOutput: any, msg = "提交产物") => {
+      const callId = `multi-${++callSeq}`;
+      await store.append(session.id, {
+        role: "assistant",
+        model: "fixture/model",
+        text: "",
+        calls: [{ id: callId, name: "task_progress", arguments: { message: msg, stepOutput } }],
+      });
+      return (await employee.execute(id, { action: "progress", text: msg, stepOutput })).value;
+    };
+
+    // Whitespace-only explicit label is rejected at input boundary.
+    await assert.rejects(submitStep({ step: 1, label: "  \n ", text: "# 空标题" }), /stepOutput\.label/);
+
+    // 5 independent submissions on step 1: 3 artifacts + 2 updates of 详版调研报告
+    const r1 = await submitStep({ step: 1, label: "  详版调研报告  ", text: "# 详版调研报告\n初稿" }, "初版报告");
+    assert.equal(r1.stepOutput.duplicate, false);
+    // Exact retry is idempotent
+    const r1Dup = await submitStep({ step: 1, label: "详版调研报告", text: "# 详版调研报告\n初稿" }, "重试初版报告");
+    assert.equal(r1Dup.stepOutput.duplicate, true);
+
+    await submitStep({ step: 1, label: "详版调研报告", text: "# 详版调研报告（修订版 v2）\n补充口径" }, "报告 v2");
+    await submitStep({ step: 1, label: "详版测试用例", text: "共用模板正文" }, "测试用例");
+    // Distinct artifact label with identical body text MUST save AND emit its own chat notice!
+    await submitStep({ step: 1, label: "详版改动方案", text: "共用模板正文" }, "改动方案");
+    await submitStep({ step: 1, label: "详版调研报告", text: "# 详版调研报告（定稿 v3）\n最终口径 B" }, "报告 v3");
+
+    const savedTask = (await employee.findTask(id))!;
+    assert.equal(savedTask.stepOutputs.length, 5);
+    assert.deepEqual(
+      savedTask.stepOutputs.map((o: any) => [o.step, o.label, o.explicitLabel]),
+      [
+        [1, "详版调研报告", true],
+        [1, "详版调研报告", true],
+        [1, "详版测试用例", true],
+        [1, "详版改动方案", true],
+        [1, "详版调研报告", true],
+      ],
+    );
+    assert.equal(savedTask.stepOutputs[0].text, "# 详版调研报告\n初稿", "初版不被新版覆盖");
+    assert.equal(savedTask.stepOutputs[4].text, "# 详版调研报告（定稿 v3）\n最终口径 B");
+
+    const chatCards = (await store.messages(chat.id)).filter((m) => m.stepOutput);
+    assert.equal(chatCards.length, 5, "每次独立产出与更新都生成各自的聊天入口（含同正文不同标题产物）");
+    assert.deepEqual(
+      chatCards.map((m: any) => [m.stepOutput.index, m.stepOutput.label, m.stepOutput.at]),
+      savedTask.stepOutputs.map((o: any, idx: number) => [idx, o.label, o.at]),
+    );
+
+    const summaryPage = await chatHistory(store, chat.id, new URLSearchParams("limit=20&stepSummaries=1"));
+    const summarySteps = summaryPage.messages.filter((m) => m.stepOutput).map((m) => m.stepOutput);
+    assert.equal(summarySteps.length, 5);
+    assert.deepEqual(summarySteps[0], {
+      step: 1,
+      label: "详版调研报告",
+      index: 0,
+      at: savedTask.stepOutputs[0].at,
+      omitted: true,
+    });
+    assert(!JSON.stringify(summaryPage).includes("最终口径 B"));
+
+    // Recurring task rolling truncation (>50) shifts surviving artifactReviews targets, keeps DELIVERY (-1),
+    // and guarantees strictly monotonic `at` even when Date.now() returns the exact same millisecond.
+    await employee.update((state) => {
+      const t = employee.task(state, id);
+      t.schedule = { dueAt: Date.now() + 3600_000, repeat: { kind: "interval", everyMinutes: 60 }, request: "巡检" };
+      t.stepOutputs = Array.from({ length: 49 }, (_, i) => ({
+        step: 1,
+        label: `产物-${i}`,
+        explicitLabel: true,
+        text: `body-${i}`,
+        session: session.id,
+        ref: i + 1,
+        fingerprint: `fp-${i}`,
+        at: 1000 + i,
+      }));
+      delete t.lastStepOutputAt;
+      t.artifactReviews = [
+        { target: -1, version: 1, notes: [{ start: 0, quote: "总结", comment: "保留交付批注" }] },
+        { target: 0, version: 1, notes: [{ start: 0, quote: "body-0", comment: "将被截断淘汰" }] },
+        { target: 5, version: 2, notes: [{ start: 0, quote: "body-5", comment: "应平移到下标 4" }] },
+      ];
+    });
+    const realDateNow = Date.now;
+    const frozenMs = 2000;
+    Date.now = () => frozenMs;
+    try {
+      // Append 50th (index 49) and 51st (triggers splice of index 0, shifting 50th -> 48 and 51st -> 49) in the same millisecond!
+      await submitStep({ step: 1, label: "同名巡检报告", text: "同毫秒初稿" }, "第50条");
+      await submitStep({ step: 1, label: "同名巡检报告", text: "同毫秒修订" }, "第51条");
+      // Roll 49 more times so "同毫秒初稿" is evicted while "同毫秒修订" survives at index 0!
+      for (let k = 0; k < 49; k++) {
+        await submitStep({ step: 1, label: `后续-${k}`, text: `later-${k}` }, `后续 ${k}`);
+      }
+    } finally {
+      Date.now = realDateNow;
+    }
+    const rolled = (await employee.findTask(id))!;
+    assert.equal(rolled.stepOutputs.length, 50);
+    assert.equal(rolled.stepOutputs[0].text, "同毫秒修订");
+    const allChatSteps = (await chatHistory(store, chat.id, new URLSearchParams("limit=200&stepSummaries=1")))
+      .messages.filter((m) => (m.stepOutput as any)?.label === "同名巡检报告")
+      .map((m) => m.stepOutput as any);
+    assert.equal(allChatSteps.length, 2);
+    assert.notEqual(allChatSteps[0].at, allChatSteps[1].at, "same-millisecond writes receive distinct monotonic at");
+    assert.equal(resolveStepOutputIndex(rolled.stepOutputs, allChatSteps[0]), -1, "evicted same-ms card does not mis-jump to surviving revision");
+    assert.equal(resolveStepOutputIndex(rolled.stepOutputs, allChatSteps[1]), 0, "surviving same-ms card resolves to shifted index 0");
+    assert.deepEqual(
+      rolled.artifactReviews?.map((r: any) => [r.target, r.notes[0].comment]),
+      [[-1, "保留交付批注"]],
+    );
   } finally { await engine.close(); await store.close(); }
 });

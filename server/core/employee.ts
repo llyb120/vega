@@ -77,7 +77,8 @@ import {
   isCloudContainerRoot,
 } from "./cloud";
 import { annotationContext, annotationInstruction, isReportSave, readRelatedReviews, saveArtifactReview } from "./artifact-annotations";
-import type { ArtifactReview } from "../../shared/artifact-annotations";
+import { DELIVERY, type ArtifactReview } from "../../shared/artifact-annotations";
+import { nextStepOutputAt } from "../../shared/step-output.js";
 import { chainAncestors, sortChainTasks, type TaskChainFields, type TaskEdgeKind } from "../../shared/task-chain";
 import { deliveryAnswer, isDeliveryStatusOnly } from "../../shared/task-delivery.js";
 import {
@@ -853,6 +854,12 @@ function cleanChainTitleArg(value: unknown): string {
   assert(title.length >= 1 && [...title].length <= 80, "任务链需求名称需要 1–80 字");
   return title;
 }
+function cleanStepOutputLabelArg(value: unknown): string {
+  assert(typeof value === "string", "stepOutput.label 必须是字符串");
+  const label = value.replace(/\s+/g, " ").trim();
+  assert(label.length >= 1 && [...label].length <= 120, "stepOutput.label 需要 1–120 字");
+  return label;
+}
 const at = (ms: unknown) => (typeof ms === "number" && ms > 0 ? beijingDateTime(ms) : undefined);
 /** One line per task for employee_status: enough to spot duplicates and pick a taskId; the full record is one taskId away. */
 export const taskSummary = (t: Task) =>
@@ -1412,8 +1419,8 @@ function findPhaseAuditContradictions(
 }
 // Bind a notification to a durable event, independent of wording, transport
 // retries or the wall clock of the sender. Recurring children have their own id.
-export function taskNoticeId(employeeId: string, task: Partial<Task>, kind: "delivery" | "waiting" | "approval" | "step" | "adviser_failure" | "alignment", step?: { step: number; fingerprint: string }) {
-  const event = step ? [task.revision || 0, step.step, step.fingerprint]
+export function taskNoticeId(employeeId: string, task: Partial<Task>, kind: "delivery" | "waiting" | "approval" | "step" | "adviser_failure" | "alignment", step?: { step: number; fingerprint: string; label?: string }) {
+  const event = step ? (step.label !== undefined ? [task.revision || 0, step.step, step.fingerprint, step.label] : [task.revision || 0, step.step, step.fingerprint])
     : kind === "adviser_failure" ? [task.revision || 0,task.finishedAt]
     : kind === "delivery" ? task.completedRevision ?? task.revision ?? 0
     : [task.attentionSeq || 0, task.pendingActionApproval?.actionId];
@@ -5143,6 +5150,7 @@ export class Employee {
       expectedRevision: number;
       step: number;
       label: string;
+      explicitLabel?: true;
       session: string;
       ref: number;
       text: string;
@@ -5713,6 +5721,7 @@ export class Employee {
         const effectivePlan: Obj[] = a.plan ? validateAndNormalizePlan(a.plan) : (current.plan || []);
         const output = a.stepOutput;
         assert(output && typeof output === "object" && !Array.isArray(output) && Number.isSafeInteger(output.step) && output.step > 0 && output.step <= effectivePlan.length, "stepOutput.step 必须是当前计划的有效步骤序号");
+        const explicitLabel = output.label !== undefined ? cleanStepOutputLabelArg(output.label) : undefined;
         assert(output.ref === undefined || (Number.isSafeInteger(output.ref) && output.ref > 0), "stepOutput.ref 必须是正文消息编号");
         assert(output.text === undefined || (typeof output.text === "string" && output.text.trim() && [...output.text].length <= 64000), "步骤产物文本需要 1–64000 字");
         assert(output.ref === undefined || output.text === undefined, "stepOutput.text 和 ref 只能选一个：已有完整产物文本就保留 text、删掉 ref；引用已写出的正文才用 ref。只报进度请省略整个 stepOutput。");
@@ -5734,7 +5743,7 @@ export class Employee {
         // External file I/O runs OUTSIDE store.transaction so Db.writer is never blocked by disk writes.
         const text = await this.store.files.resolveTaskScreenshots({ employeeId: this.employeeId, taskId: current.id, ownerId: profileSnapshot!.ownerId }, rawText);
         const ref = output.ref ? body!.seq! : source!.seq!;
-        const label = effectivePlan[output.step - 1].content;
+        const label = explicitLabel ?? effectivePlan[output.step - 1].content;
         const fingerprint = createHash("sha256").update(JSON.stringify([
           text,
           ...stepFiles.map((file) => [file.name, createHash("sha256").update(file.data).digest("hex")]),
@@ -5783,6 +5792,7 @@ export class Employee {
           expectedRevision: current.revision || 0,
           step: output.step,
           label,
+          ...(explicitLabel !== undefined ? { explicitLabel: true } : {}),
           session,
           ref,
           text,
@@ -5962,7 +5972,7 @@ export class Employee {
           // Re-verify revision atomically inside the short commit tx before attaching externally staged files/preview.
           assert((t.revision || 0) === staged.expectedRevision, "Task revision changed while staging step output; retry task_progress against the latest task state.");
           assert(staged.step > 0 && staged.step <= (t.plan?.length || 0), "stepOutput.step 必须是当前计划的有效步骤序号");
-          const label = t.plan[staged.step - 1].content;
+          const label = staged.explicitLabel ? staged.label : t.plan[staged.step - 1].content;
           const outputs: Obj[] = t.stepOutputs ||= [];
           const duplicate = outputs.find((item) => item.session === staged.session && item.step === staged.step && item.label === label &&
             (item.fingerprint === staged.fingerprint || (!item.fingerprint && !stepFiles.length && !preview && !item.files?.length && !item.preview && item.text === staged.text)));
@@ -5970,18 +5980,31 @@ export class Employee {
           if (duplicate && notice) await notifyUnderstanding();
           if (!duplicate) {
             if (t.schedule?.repeat) {
-              if (outputs.length >= 50) outputs.splice(0, outputs.length - 49);
+              if (outputs.length >= 50) {
+                const removed = outputs.length - 49;
+                outputs.splice(0, removed);
+                if (Array.isArray(t.artifactReviews)) {
+                  t.artifactReviews = t.artifactReviews.flatMap((r: any) =>
+                    r.target === DELIVERY ? [r] : Number.isInteger(r.target) && r.target >= removed ? [{ ...r, target: r.target - removed }] : [],
+                  );
+                  if (!t.artifactReviews.length) delete t.artifactReviews;
+                }
+              }
             } else {
               assert(outputs.length < 50, "一个任务最多保存 50 条步骤产物");
             }
-            const artifact = { step: staged.step, label, text: staged.text, ...(staged.files.length ? { files: staged.files } : {}), ...(previewRef ? { preview: previewRef } : {}) };
-            outputs.push({ ...artifact, session: staged.session, ref: staged.ref, fingerprint: staged.fingerprint, at: now });
+            const outputAt = nextStepOutputAt(now, Math.max(Number(t.lastStepOutputAt || 0), Number(outputs.at(-1)?.at || 0)));
+            t.lastStepOutputAt = outputAt;
+            const artifact = { step: staged.step, label, ...(staged.explicitLabel ? { explicitLabel: true as const } : {}), text: staged.text, ...(staged.files.length ? { files: staged.files } : {}), ...(previewRef ? { preview: previewRef } : {}) };
+            outputs.push({ ...artifact, session: staged.session, ref: staged.ref, fingerprint: staged.fingerprint, at: outputAt });
+            const chatArtifact = { ...artifact, index: outputs.length - 1, at: outputAt };
+            const noticeStep = { step: staged.step, fingerprint: staged.fingerprint, label };
             const message = notice ? notice + "\n\n" + content : content;
             let posted = false;
             if (chatSession || t.group) {
               const quote = !t.group && t.chatSource?.session === chatSession && await this.store.message(chatSession!, t.chatSource.seq) ? await this.store.quote(chatSession!, t.chatSource.seq) : undefined;
               // The artifact and its source-chat card must commit together.
-              posted = await this.toChat(chatSession, t.group, { role: "assistant", text: message, quote, progress: true, stepOutput: artifact, taskNoticeId: taskNoticeId(this.employeeId, t, "step", staged), tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
+              posted = await this.toChat(chatSession, t.group, { role: "assistant", text: message, quote, progress: true, stepOutput: chatArtifact, taskNoticeId: taskNoticeId(this.employeeId, t, "step", noticeStep), tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
             }
             if (!posted) {
               const taskId = t.id, taskTitle = t.title || t.text.slice(0, 80), taskStatus = t.status;
@@ -5992,8 +6015,8 @@ export class Employee {
                 taskId,
                 taskTitle,
                 taskStatus,
-                stepOutput: artifact,
-                at: now,
+                stepOutput: chatArtifact,
+                at: outputAt,
               }));
             }
             stagedCommitted = true;

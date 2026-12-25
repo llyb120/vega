@@ -561,7 +561,7 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
       summary: draft.summary, caveats: draft.caveats, refs: draft.refs,
       files: draft.files?.map(({ name, url, mime, size }: FileRef) => ({ name, url, mime, size })),
     } }),
-    ...(task.stepOutputs && { stepOutputs: task.stepOutputs.map(({ step, label, text, files, preview, at }: any) => ({ step, label, text, files, preview, at })) }),
+    ...(task.stepOutputs && { stepOutputs: task.stepOutputs.map(({ step, label, explicitLabel, text, files, preview, at }: any) => ({ step, label, ...(explicitLabel ? { explicitLabel: true } : {}), text, files, preview, at })) }),
     canControl: writable, canApprove: writable, canDecideFinalOffer: writable, isOwner: false,
     canViewBrowser: browser, canOperateBrowser: writable && browser, canSubmitCredential: false,
   };
