@@ -38,6 +38,7 @@ import { coverageCycle, loadTaskBrief } from "./phase-context";
 import { REVIEW_LEDGER_KIND, type Message, type Session, type Store } from "./store";
 import { parseShellSegmentsForWriteCheck } from "./shell-policy";
 import { isTokenBudgetTrippedError } from "./token-budget";
+import { buildCausalLedger, causalSection, CAUSAL_CHAIN_VERSION } from "./task-causal-chain";
 import { clip, type Redactor } from "./util";
 
 // Coordination, bookkeeping and rereading an old receipt cannot prove new work.
@@ -96,6 +97,8 @@ type Delivery = {
   evidence: string; summary: string; body: string; files: ReviewFile[];
   memoryCandidates?: { id: string; claim: string; evidence?: string }[];
   caveats?: string[]; waived: string[]; waivedStages?: string[]; prospectivePartial?: true;
+  /** Host opt-in frozen with this exact proposal; absent for legacy/off. */
+  causalChain?: true;
 };
 export type Proof = {
   ref: string; tool: string; ok: boolean; target?: string; result: string;
@@ -975,7 +978,8 @@ export class DeliveryReview {
       ...(alignment && { alignment }),
       boundary, waived: delivery.waived, ...(delivery.prospectivePartial && { prospectivePartial: true }) };
     const goalKey = digest([goal, design, this.session.id, this.session.checkpointSeq, retirement,
-      task.planRevision, task.approval, task.approvedPartial, task.approvedActions, delivery.waivedStages]);
+      task.planRevision, task.approval, task.approvedPartial, task.approvedActions, delivery.waivedStages,
+      ...(delivery.causalChain === true && !localOnly ? [CAUSAL_CHAIN_VERSION] : [])]);
     const previous = !reopened && this.previous?.goal === goalKey ? this.previous : undefined;
     const brief = await loadTaskBrief(this.store, this.session.id);
     const frameNotes = currentFrameNotes(task,this.session,brief.notes);
@@ -1265,6 +1269,15 @@ export class DeliveryReview {
       if (missing.length) return { passed: false, basis: "receipts", refs: [], missing, receiptScopeCurrent: currentSources,...aliasMetadata };
       return { skippedBySetting: true, receiptScopeCurrent: currentSources,...aliasMetadata };
     }
+    const proposal = phaseRefs.mappings.length ? digest([delivery,phaseRefs.mappings]) : digest(delivery);
+    const causal = delivery.causalChain === true ? buildCausalLedger(this.session, task, boundary, proposal, retirement,
+      [{session:this.session,rows:recent,after:boundary,retirement},...entries.flatMap(e => {
+        if(!e || delivery.waivedStages?.includes(e.stage.id) || scopedSources.has(e.stage.id))return [];
+        const first=e.stage.phaseRuns?.find(run=>run.seq>boundary);
+        return [{session:e.stage,rows:e.stageRows,after:Math.max((first?.startMsgSeq||1)-1,e.stage.checkpointSeq||0),retirement:e.sourceCut}];
+      })],
+      proofs.filter(p=>queryCatalog.canQuery(p)),queryCatalog,checkResults) : undefined;
+    const causalKey = causal && digest([causal.frame.scope,causal.events]);
     // Hash potentially large raw results once. The observation is stable
     // across identical reruns, the exact key also binds the row and job.
     const observationKeys = new Map<Proof, string>();
@@ -1276,8 +1289,7 @@ export class DeliveryReview {
     }));
     const sourceCuts = entries.map(entry => entry && [entry.stage.id, entry.sourceCut]);
     const context = digest([phases, frameNotes, mainInventory, ledger, scope, prior.seq, sourceCuts, helpers.map(f => [f.seq, f.use?.ref])]);
-    const key = digest([context, [...fingerprints.values()]]);
-    const proposal = phaseRefs.mappings.length ? digest([delivery,phaseRefs.mappings]) : digest(delivery);
+    const key = digest([context, [...fingerprints.values()], ...(causalKey ? [causalKey] : [])]);
 
     const seen = new Map(proofs.map(p => [p.ref, fingerprints.get(p)!]));
     const known = new Set(observationKeys.values());
@@ -1498,7 +1510,7 @@ export class DeliveryReview {
       { role: "assistant", text: this.redact.text(priorGaps.join("\n")).slice(0, 2000) },
     ] : [];
     const snapshotPages = parts.map((p, i) => ({ page: "P" + (i + 1), file: p.file || "正文" }));
-    const useSession = resume ? !!resume.budget : split || parts.length > 1 || selected.length > 24 || queryCatalog.hasExpanded() || queryCatalog.files().length>0 ||
+    const useSession = resume ? !!resume.budget : !!causal?.events.length || split || parts.length > 1 || selected.length > 24 || queryCatalog.hasExpanded() || queryCatalog.files().length>0 ||
       selected.some(p => (raw.get(p)?.length || 0) > 8192);
     const modelText = usesModelText(this.session);
     // Only an identical question with a receipt-backed gap in the final page
@@ -1609,6 +1621,11 @@ export class DeliveryReview {
       const compact = coding && !scope.length && !unresolved.length && !mainInventory && !inventories.size && !split;
       const samples = [...new Set([...required, ...matches.keys(), ...perPage.keys(), ...group.slice(-24).reverse()])]
         .slice(0, compact ? Math.max(16, required.size) : split ? Math.max(12, required.size) : Math.max(24, direct.length + pageSamples.length));
+      const causalChain=causal && causalSection(causal,group,new Set(direct.map(p=>p.ref)),plannedChecks,digest([body, file, delivery.summary]));
+      if(causalChain && !resume) {
+        const negativeRefs=new Set(causalChain.events.filter(e=>e.state==="failure").map(e=>e.ref));
+        for(const p of group)if(negativeRefs.has(p.ref)&&!samples.includes(p))samples.push(p);
+      }
       // Explicit conflicts and failed outcomes must not disappear behind a
       // successful match. Failed rows remain uncitable. Additional results,
       // including those outside this small initial window, keep their READ path.
@@ -1756,10 +1773,11 @@ export class DeliveryReview {
       const citations = new ReviewReferences(slots, sources,phaseRefs.aliases);
       const readCheckpointKind="review-evidence-checkpoint:"+this.session.id;
       const readCheckpointKey=digest(["review-query-v2",this.reviewerKey,modelText,goalKey,proposal,index,digest([body,file]),
-        group.map(p=>fingerprints.get(p)),sourceCuts]);
+        group.map(p=>fingerprints.get(p)),sourceCuts,...(causalKey?[causalKey]:[])]);
       const savedReadCheckpoint=useSession&&this.session.asyncCoordinator ? await this.store.object<ReadCheckpoint>(readCheckpointKind,readCheckpointKey).catch(()=>undefined) : undefined;
       const readCheckpoint=safeReadCheckpoint(savedReadCheckpoint,this.redact);
       const input = this.redact.value({
+        ...(causalChain && {causalChain}),
         ...(phaseRefs.mappings.length && {receiptAliases:phaseRefs.mappings,
           receiptAliasGuide:"仅这些宿主精确映射可用。projection 为主会话旧引用（m00042 同 main#42）；ref 为真实原始专家工具回执。READ 直接使用 ref，判定引用该回执发放的 cite；不能把专家投影摘要当作证明。"}),
         ...goal,
@@ -1894,7 +1912,7 @@ export class DeliveryReview {
       });
       // A previous success only covers the same review question and source
       // material. Refresh the real evidence and validate each ref on every run.
-      const sectionKey = resumable ? digest([REVIEW_SESSION_RULES, modelText ? DELIVERY_REVIEW_TEXT_RULES : DELIVERY_REVIEW_RULES, this.reviewerKey, goalKey, sourceCuts, index, jobs.length,
+      const sectionKey = resumable ? digest([...(causalKey?[causalKey]:[]), REVIEW_SESSION_RULES, modelText ? DELIVERY_REVIEW_TEXT_RULES : DELIVERY_REVIEW_RULES, this.reviewerKey, goalKey, sourceCuts, index, jobs.length,
         { ...input, priorGaps: undefined, revisionRule: undefined, ...(input.snapshot&&{snapshot:{...input.snapshot,retrievalCheckpoint:undefined}}) },
         delivery.files.map(f => [f.name, f.sha256]), (split ? selected : group).map(p => fingerprints.get(p))]) : undefined;
       // Cross-page reads also bind the decision to the entire proposal.
@@ -1936,6 +1954,7 @@ export class DeliveryReview {
           await this.store.save(readCheckpointKind,readCheckpointKey,state).catch(()=>{});
         }}) : undefined;
       const packet = resume ? {
+        ...(causalChain && {causalChain}),
         recheck: input.recheck, previousRefs: input.previousRefs, newRefs: input.newRefs,
         receipts: input.receipts,
         browserGuide: input.browserGuide, gapGuide: input.gapGuide,

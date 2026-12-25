@@ -64,6 +64,7 @@ jobs:
           tests/async-coordinator.test.ts
           tests/final-review-progress.test.ts
           tests/durable-review-evidence.test.ts
+          tests/task-causal-chain.test.ts
           tests/coverage.test.ts
           tests/delivery-quality.test.ts
           tests/review-requests.test.ts

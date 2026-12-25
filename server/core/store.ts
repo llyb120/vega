@@ -291,6 +291,8 @@ export type Message = {
    * Older attempts without this field retain the default (review enabled). */
   deliveryReviewEnabled?: boolean;
   deliveryReviewMode?: import("../../shared/delivery-review-mode").DeliveryReviewMode;
+  /** Host-frozen opt-in, absent in older and disabled submissions. */
+  experimentalCausalChain?: true;
   /** Host-owned link to the delegating assistant message in this session (survives task suspension). */
   agentPhase?: AgentPhase;
   codingAdvice?: {role: "planner" | "verifier"; status: "planned" | "needs_recon" | "reviewed" | "gaps" | "unavailable"; scope: string; designRevision?: number; planArchive?: string; findings?: import("./coding-design").Finding[]; phaseSession?: string; startMsgSeq?: number};
@@ -1949,7 +1951,7 @@ export class Store {
     if(!author||author.role!=="assistant"||author.error||author.runtime||author.retiredContextReceipt||
       author.deliveryReviewMode!=="auto"||author.deliveryReviewEnabled!==true||author.calls?.length!==1||
       call?.name!=="task_complete"||call.id!==callId)return;
-    return {seq,callId,digest:createHash("sha256").update(JSON.stringify([key,author.seq,author.at,call])).digest("hex")};
+    return {seq,callId,digest:createHash("sha256").update(JSON.stringify([key,author.seq,author.at,call,...(author.experimentalCausalChain===true?["causal-index-v1"]:[])])).digest("hex")};
   }
   private async adaptivePendingRow(key:string,jobId:string,binding:AdaptiveReviewCallBinding|undefined,recover:boolean) {
     if(!binding||!jobId)return;

@@ -162,6 +162,12 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         check(draft.experimentalProgressiveQuery === false && !('experimentalAlignment' in draft) && !('deliveryReviewMode' in draft), 'gradual query can independently disable');
         bot.experimentalProgressiveQuery = false; await nextTick();
         check(!progressive().checked && saveButton.disabled, 'gradual query stays off on refresh');
+        const causal = () => document.querySelector('.causal-chain-choice input');
+        check(causal() && !causal().checked && saveButton.disabled, 'causal index defaults off');
+        causal().click(); await nextTick();saveButton.click();await nextTick();
+        check(draft.experimentalCausalChain === true && !('deliveryReviewMode' in draft) && !('experimentalProgressiveQuery' in draft), 'causal index saves independently');
+        bot.experimentalCausalChain = true;await nextTick();
+        check(causal().checked && saveButton.disabled, 'causal index survives passive profile refresh');
         const review = mode => document.querySelector('.delivery-review-choice input[value="'+mode+'"]');
         check(review('off')?.checked && saveButton.disabled, 'unset Bot defaults delivery review to off');
         review('auto').click(); await nextTick();
@@ -169,7 +175,7 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         saveButton.click(); await nextTick();
         check(draft.deliveryReviewMode === 'auto' && !('experimentalAlignment' in draft) && !('experimentalProgressiveQuery' in draft) && bot.deliveryReviewMode === undefined, 'auto saved without mutating other settings');
         bot.deliveryReviewMode = 'auto'; bot.deliveryReviewEnabled = true; await nextTick();
-        check(review('auto').checked && saveButton.disabled, 'auto persists on reload');
+        check(review('auto').checked && causal().checked && saveButton.disabled, 'auto persists on reload without changing causal index');
         progressive().click(); await nextTick(); saveButton.click(); await nextTick();
         check(draft.experimentalProgressiveQuery === true && !('deliveryReviewMode' in draft) && review('auto').checked, 'enabling gradual query preserves auto review');
         bot.experimentalProgressiveQuery = true; await nextTick();
@@ -187,6 +193,7 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
           check([...profile.querySelectorAll('.review-mode-option')].every(row=>row.scrollWidth <= row.clientWidth+1),'review modes fit '+width); }
         bot.canManage = false; await nextTick();
         check(!document.querySelector('.delivery-review-choice'), 'shared non-manager cannot configure review mode');
+        check(!document.querySelector('.causal-chain-choice'), 'shared non-manager cannot configure causal index');
         const panel = document.body.appendChild(document.createElement('div'));
         const updates = [], job = reactive({ id:'job', revision:2, status:'running', requirementHistory:[
           {version:1,revision:1,at:100,goal:'只统计已知页面'},
@@ -231,7 +238,7 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         await nextTick();
         check(document.querySelector('#chat .chat-task-link')?.textContent.includes('已交付·未复核'), 'unreviewed status is displayed on the completed task card');
         check(!document.querySelector('#chat .markdown-body')?.textContent.includes('已交付·未复核'), 'status is not duplicated in the report');
-        check(innerWidth === 360, 'actual narrow viewport must be 360px');
+        check(innerWidth === Number(new URLSearchParams(location.search).get('width')), 'actual viewport must match test');
         result.textContent = 'ok';
       } catch (error) { result.textContent = error.stack || String(error); }
     `);
@@ -240,8 +247,10 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
     assert(address && typeof address !== "string");
     const url = `http://127.0.0.1:${address.port}/.tmp/${basename(dir)}/index.html`;
     const browser = process.env.VEGA_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
-    const report = await browserFixtureResult(browser, url, join(dir, "profile"), { width: 360, height: 900, timeoutMs: 45000 });
-    assert.equal(report, "ok", report || "fixture did not return a result");
+    for(const width of [360,1280]){
+      const report=await browserFixtureResult(browser,url+"?width="+width,join(dir,"profile-"+width),{width,height:900,timeoutMs:24000});
+      assert.equal(report,"ok",width+"px: "+report);
+    }
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
