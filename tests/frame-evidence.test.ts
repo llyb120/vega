@@ -43,6 +43,7 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
     await db.put("config",{model:"p/m",scenes:{lightweight:["p/m"],planner:["p/p"],verifier:["p/v"],audit:["p/a"]},provider:{p:{api:"openai-completions",baseURL:"https://unused.test",
       models:Object.fromEntries(["m","p","v","a"].map(k=>[k,{modalities:{input:["text"]},limit:{context:128000,output:8192}}]))}}});
     const emp=await engine.employee.for((await engine.employee.create({name:"frame-fixture",cwd:repo},"owner")).id);
+    await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
     await emp.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
     const absent="f".repeat(aHead.length);
     let frame:"A"|"B"|"C"="A", turns=0, auditsB=0, verifiedB=0, inheritedSeq=0, repaired=false, checkedPin=false;

@@ -26,7 +26,7 @@ const ask = () => call("question", "task_ask_user", { question: "如何呈现同
   options: [{label:"同一任务卡内分阶段", recommended:true}, {label:"多张卡折叠为一组"}], allowCustom:true });
 const reply = (o: unknown) => ({ role: "assistant", text: JSON.stringify(o) });
 
-async function fixture(t: TestContext, workKind = "general", text = "请写一份任务聚合的简短说明。") {
+async function fixture(t: TestContext, workKind = "general", text = "请写一份任务聚合的简短说明。", review = true) {
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
@@ -35,6 +35,7 @@ async function fixture(t: TestContext, workKind = "general", text = "请写一�
     provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{m:{modalities:{input:["text"]},limit:{context:128000,output:8192}}}}} });
   await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","operator",0,Date.now(),0);
   const emp = await engine.employee.for((await engine.employee.create({name:"示例",experimentalAlignment:true},"owner")).id);
+  if (review) await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
   const chat = await emp.chat("owner");
   const id: string = (await emp.execute("", {action:"add",kind:"todo",text,workKind})).value.id;
   const settings = (flags: Record<string,unknown>, who = actor) => emp.control({action:"settings", ...flags}, undefined, true, undefined, who);
@@ -69,17 +70,17 @@ test("per-BOT experiment requires an active manager, normalizes off and cannot b
   await assert.rejects(settings({experimentalAlignment:true}), /管理权限/);
 });
 
-test("delivery review setting defaults on, requires the active Bot owner and is per-Bot", async t => {
-  const {settings,emp,engine,store} = await fixture(t);
+test("delivery review setting defaults off, requires the active Bot owner and is per-Bot", async t => {
+  const {settings,emp,engine,store} = await fixture(t, undefined, undefined, false);
   const second = await engine.employee.for((await engine.employee.create({name:"另一个示例"},"owner")).id);
-  assert.equal((await emp.profile()).deliveryReviewEnabled, undefined);
-  assert.notEqual((await second.profile()).deliveryReviewEnabled, false);
+  assert.equal((await emp.profile()).deliveryReviewEnabled, false);
+  assert.equal((await second.profile()).deliveryReviewEnabled, false);
   await assert.rejects(settings({deliveryReviewEnabled:"false"}), /布尔值/);
-  await assert.rejects(settings({deliveryReviewEnabled:false},{...actor,actorId:"outsider"}), /管理权限/);
-  await assert.rejects(emp.control({action:"settings",deliveryReviewEnabled:false}), /管理权限/);
+  await assert.rejects(settings({deliveryReviewEnabled:true},{...actor,actorId:"outsider"}), /管理权限/);
+  await assert.rejects(emp.control({action:"settings",deliveryReviewEnabled:true}), /管理权限/);
   await settings({deliveryReviewEnabled:false});
   assert.equal((await emp.profile()).deliveryReviewEnabled, false);
-  assert.notEqual((await second.profile()).deliveryReviewEnabled, false);
+  assert.equal((await second.profile()).deliveryReviewEnabled, false);
   await settings({experimentalAlignment:true});
   assert.equal((await emp.profile()).deliveryReviewEnabled, false);
   await settings({deliveryReviewEnabled:true});

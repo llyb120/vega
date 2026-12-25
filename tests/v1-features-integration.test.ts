@@ -644,7 +644,7 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     assert.equal(aliceProfile0.status, 200);
     assert.equal(aliceProfile0.body.useNewScheduler, true);
     assert.equal(aliceProfile0.body.experimentalAlignment, false);
-    assert.equal(aliceProfile0.body.deliveryReviewEnabled, true);
+    assert.equal(aliceProfile0.body.deliveryReviewEnabled, false);
     assert.equal((await alice.post(`/employees/${botId}/control`, { action: "stop", deliveryReviewEnabled: false })).status, 403);
     assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", deliveryReviewEnabled: false })).status, 200);
     assert.equal((await alice.get(`/employees/${botId}`)).body.deliveryReviewEnabled, false);

@@ -52,6 +52,7 @@ test("Engine persists redacted delivery audit details across READ, refusal, and 
     // Non-admin task owner to verify opaque admin audit model redaction
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "member1", "member1", "unused", "operator", 0, Date.now(), 0);
     const emp = await engine.employee.for((await engine.employee.create({ name: "审计员", cwd: dir }, "member1")).id);
+    await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
     await emp.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "member1" });
     const { value: { id } } = await emp.execute("", {
       action: "add",

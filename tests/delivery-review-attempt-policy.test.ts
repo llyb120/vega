@@ -66,13 +66,14 @@ test("completion snapshots the current Bot setting once; later changes and provi
     assert.equal(rows.filter(r=>r.role==="tool" && r.callId==="submit").length, 1);
     return task;
   };
-  // Undefined historical setting => enabled. Disabling after the snapshot does
-  // not interrupt review; enabling after an off snapshot does not launch one.
-  assert.equal((await employee.profile()).deliveryReviewEnabled, undefined);
+  // New Bot defaults off; re-enabling after the frozen off snapshot does not
+  // launch a review, and disabling after the on snapshot does not interrupt it.
+  assert.equal((await employee.profile()).deliveryReviewEnabled, false);
+  await run(false,true,true);
+  assert.equal(audits,0);
   await run(true,false,false);
   assert.equal(audits,1);
-  await run(false,true,true);
-  assert.equal(audits,1);
+  await setting(true);
   await run(true,true,false);
   assert.equal(audits,2);
   assert.equal(count,3);
@@ -102,6 +103,7 @@ test("explicit retry restores fenced archive without rerunning tools: "+mode, {t
   await store.put("config",{model:"p/main",scenes:{lightweight:["p/main"],audit:["p/a"]},
     provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:Object.fromEntries(["main","a"].map(k=>[k,{limit:{context:128000,output:8192}}]))}}});
   const emp=await engine.employee.for((await engine.employee.create({name:"Retry archive",cwd:dir},"owner")).id);
+  await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
   const actor={source:"ui_control" as const,actorId:"owner"};
   const taskId=(await emp.execute("",{action:"add",kind:"todo",text:"Read the fixture and report the result."})).value.id;
   let retry=false, turns=0, auditCalls=0, retryRound=0, sends=0;

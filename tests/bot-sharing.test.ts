@@ -291,9 +291,9 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   await post(base + "/control", { action: "settings", useNewScheduler: true }, 403);
   assert.equal((await get(base)).canEditSettings, true);
   assert.equal("deliveryReviewEnabled" in (await get(base)), false);
-  await post(base + "/control", { action: "settings", deliveryReviewEnabled: false }, 403);
-  await post(base + "/control", { action: "settings", name: "越权修改复核", deliveryReviewEnabled: false }, 403);
-  assert.notEqual((await employee.profile()).deliveryReviewEnabled, false);
+  await post(base + "/control", { action: "settings", deliveryReviewEnabled: true }, 403);
+  await post(base + "/control", { action: "settings", name: "越权修改复核", deliveryReviewEnabled: true }, 403);
+  assert.equal((await employee.profile()).deliveryReviewEnabled, false);
   await grant(alice.id, "revoked", false, 403);
   await post(base + "/tags", { ids: [task.id], tag: "校对" });
   assert.equal((await employee.findTask(task.id))!.tag, "校对");
@@ -384,6 +384,7 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   assert.equal(await store.clientMessage(myChat, alice.id, command.clientMessageId), undefined);
 
   await t.test("shared reviewers can open and accept the current draft, including a scheduled run", async () => {
+    await employee.updateProfile(p => { p.deliveryReviewEnabled = true; });
     const viewerHeaders = headers;
     for (const scheduled of [false, true]) {
       headers = owner;

@@ -20,12 +20,13 @@ export const gap = "缺少 B 的实际回购金额，无法判断谁的股息加
 const cash = "现金股息率 A 为 5%，B 为 3%。营业利润率 A 为 18%，B 为 12%。";
 const total = "计入回购后，A 为 6%，B 为 8%。";
 
-type Mode = "full" | "partial" | "legacy" | "refused" | "failure" | "timeout";
+type Mode = "full" | "partial" | "legacy" | "refused" | "failure" | "timeout" | "skipped";
 
 export interface DeliveryFixture {
   text: string;
   documents: string;
   summary: string;
+  nextAction?: string;
   evidence: string;
   body?: string;
   caveats?: string[];
@@ -67,7 +68,8 @@ export async function runComparison(mode: Mode) {
 }
 
 export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full") {
-  const { text, documents, summary, evidence, body = "", caveats } = fixture;
+  const { text, documents, summary: rawSummary, nextAction, evidence, body = "", caveats } = fixture;
+  const summary = rawSummary + (nextAction ? "\n\n**下一步**：" + nextAction : "");
   const store = await Store.open(":memory:");
   const dir = await mkdtemp(join(tmpdir(), "vega-delivery-case-"));
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
@@ -83,6 +85,8 @@ export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full")
     const employee = await engine.employee.for((await engine.employee.create({ name: "样例" }, "owner")).id);
     // Legacy describes the report format. Every submission now requires an active owner and a review.
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
+    assert.equal((await employee.profile()).deliveryReviewEnabled, false);
+    if (mode !== "skipped") await employee.control({ action: "settings", deliveryReviewEnabled: true }, undefined, true, undefined, { source: "ui_control", actorId: "owner" });
     const chat = await employee.chat("owner");
     const id: string = (await employee.execute("", { action: "add", kind: "todo", text })).value.id;
     const old = "**部分交付**\n\n旧答复，仍缺凭证。[原文](" + sources[0] + ")";
@@ -106,7 +110,7 @@ export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full")
       if (++turns === 1) return { role: "assistant", model: model.selection, calls: [{ id: "read", name: "read", arguments: { path } }] };
       if (turns > 4) throw Error("unexpected extra worker turn");
       return { role: "assistant", model: model.selection, text: turns === 2 ? body : "",
-        calls: [{ id: "submit" + turns, name: "task_complete", arguments: { summary, evidence, ...(caveats && { caveats }) } }] };
+        calls: [{ id: "submit" + turns, name: "task_complete", arguments: { summary: rawSummary, ...(nextAction && { nextAction }), evidence, ...(caveats && { caveats }) } }] };
     };
     await employee.update(s => { employee.task(s, id).status = "running"; });
     employee.busy.set(id, { session: "", computer: false });
@@ -122,10 +126,11 @@ export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full")
     assert.match(workerRules, /简单查询一句话/);
     assert.match(summaryRule, /直接回答|先说结果/);
     assert.doesNotMatch(workerRules + summaryRule, /两三个关键事实|分别说清谁占优/);
-    assert.deepEqual(judges, mode === "timeout" ? ["p/test", "p/backup"] : ["p/test"]);
+    assert.deepEqual(judges, mode === "skipped" ? [] : mode === "timeout" ? ["p/test", "p/backup"] : ["p/test"]);
     assert.equal(reviews.length, judges.length);
     for (const review of reviews) {
       assert.equal(review.proposal.summary, summary);
+      if (nextAction) assert.match(review.summaryGuide, /下一步是建议或待办而非已执行或获授权/);
       assert.equal(review.proposal.body, body);
       assert.equal(review.proposal.evidence, evidence);
       assert.deepEqual(review.proposal.caveats, caveats);

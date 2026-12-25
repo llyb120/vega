@@ -1777,6 +1777,12 @@ export class DeliveryReview {
           }),
           newRefs: samples.filter(p => p.ok && additions?.has(p)).map(p => p.ref) } : {}),
         ...(limit && { replyGuide: "回复字数上限为 " + limit + " 字。核对实际回复和限制。evidence 用于核查，不与有效摘要重复计数。仍须检查全部要求和事实依据。" }),
+        // Keep historical system prompt bytes and cache prefixes unchanged.
+        // New protocol submissions and explicitly authored next actions carry
+        // this proposal-specific instruction as data in the current review input.
+        ...((modelText || delivery.summary.includes("\n\n**下一步**：")) && {
+          summaryGuide: "摘要须与当前交付结论、实际限制及正文中明确的关键后续行动相符。下一步是建议或待办而非已执行或获授权；若有实质影响的遗漏或冲突，要求修正摘要，不新增用户要求。没有实际后续行动不必写下一步，不因格式或标题退回。",
+        }),
         proposal: { summary: delivery.summary, evidence, files: pageGroup ? files.map(f => ({ name: f.name })) : files,
           caveats: delivery.caveats, waivedStages: delivery.waivedStages, body },
       });

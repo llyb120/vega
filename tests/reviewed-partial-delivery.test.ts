@@ -10,6 +10,7 @@ import { Engine } from "../server/core/engine";
 import { REVIEW_MEMORY_KIND, Store } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 import { DeliveryReview } from "../server/core/delivery-review";
+import { completionSummary } from "../server/core/public-tools";
 import { PARTIAL_OFFER_KIND, UNVERIFIED_DRAFT_KIND, type ReviewedPartial, type UnverifiedDraftOffer } from "../server/core/partial-delivery";
 import { Redactor } from "../server/core/util";
 
@@ -28,6 +29,7 @@ async function fixture(partial = true, asyncCoordinator = true) {
   await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
   const employeeId=(await engine.employee.create({name:"审核版"}, "owner")).id;
   const emp=await engine.employee.for(employeeId);
+  await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
   const chat=await emp.chat("owner");
   const id=(await emp.execute("",{action:"add",kind:"todo",text:context})).value.id;
   const session=await store.newSession({taskId:id,employeeId,ownerId:"owner",asyncCoordinator});
@@ -57,7 +59,8 @@ async function fixture(partial = true, asyncCoordinator = true) {
 }
 test("partial confirmation freezes, accepts exactly once, preserves body plus attachment, and never invokes a provider on click", async t=>{
   const f=await fixture(); t.after(f.cleanup);
-  const proposal=await f.submit(f.allow,[{name:"retained.txt",data:Buffer.from(retained)}]);
+  const summary = completionSummary({ summary: retained, nextAction: "第二份样本可用后再补充核查。" })!;
+  const proposal=await f.submit(f.allow,[{name:"retained.txt",data:Buffer.from(retained)}],summary);
   assert.equal(proposal.value.status,"approval");
   assert.equal(f.asks.length,1);
   assert.equal(f.asks[0].prospectivePartial,true);
@@ -67,6 +70,8 @@ test("partial confirmation freezes, accepts exactly once, preserves body plus at
   assert(version);
   const saved=(await f.store.object<ReviewedPartial>(PARTIAL_OFFER_KIND,pending.id))!;
   assert.equal(saved.version,version);
+  assert.equal(saved.summary, summary);
+  assert.equal(f.asks[0].proposal.summary, summary);
   const details=await f.emp.taskDetail(f.id);
   assert.equal(details?.partialReport.version,version);
   assert.deepEqual(details?.partialReport.caveats,[caveat,"未完成："+omit]);
@@ -81,7 +86,7 @@ test("partial confirmation freezes, accepts exactly once, preserves body plus at
   assert.equal((await f.control({action:"accept_partial",text:version})).duplicate,true);
   const done=await f.task();
   assert.equal(f.asks.length,1); assert.equal(done.status,"done");
-  assert.equal(done.deliveryQuality,"partial");assert.equal(done.summary,retained);
+  assert.equal(done.deliveryQuality,"partial");assert.equal(done.summary,summary);
   assert.match(done.deliverable,/7 个/);assert.deepEqual(done.caveats,[caveat,"未完成："+omit]);
   assert.equal(done.deliverableFiles[0].name,"retained.txt");
   const final=(await f.store.messages(f.chat.id)).filter(m=>m.deliveryQuality==="partial");
@@ -90,6 +95,7 @@ test("partial confirmation freezes, accepts exactly once, preserves body plus at
   assert.equal(final[0].deliveryVersion?.id, pending.deliveryVersions?.[0].id);
   assert.notEqual(final[0].deliveryVersion?.id, version);
   assert.equal(final.length,1);assert.equal(final[0].files?.[0].name,"retained.txt");
+  assert(final[0].text?.includes(summary));
   assert.equal(await f.store.object(PARTIAL_OFFER_KIND,f.id),undefined);
 });
 for (const change of ["proof","execution","body","group-route"] as const) test("reject a stale or misrouted partial version: "+change,async t=>{
@@ -169,7 +175,8 @@ test("review pause stages a fenced unverified draft that an authorized UI user c
   await f.emp.execute(f.id, { action: "memory_propose", claim: "未复核草稿不得自动沉淀记忆", memoryKind: "environment", evidence: retained },
     undefined, undefined, [], undefined, { deliveryReview: bad });
   assert.ok(await f.store.object(REVIEW_MEMORY_KIND, f.session.id));
-  const paused = await f.submit(bad, [{ name: "draft.txt", data: Buffer.from(retained) }]);
+  const summary = completionSummary({ summary: retained, nextAction: "第二份样本可用后再补充核查。" })!;
+  const paused = await f.submit(bad, [{ name: "draft.txt", data: Buffer.from(retained) }], summary);
   assert.equal(paused.value.code, "delivery_review_unavailable");
   const held = await f.task();
   const version = held.unverifiedDraftVersion;
@@ -177,6 +184,7 @@ test("review pause stages a fenced unverified draft that an authorized UI user c
   assert(version && version.startsWith("draft-"));
   const saved = (await f.store.object<UnverifiedDraftOffer>(UNVERIFIED_DRAFT_KIND, f.id))!;
   assert.equal(saved.version, version);
+  assert.equal(saved.summary, summary);
   const detail = await f.emp.taskDetail(f.id);
   assert.equal(detail?.partialReport.kind, "draft");
   assert.equal(detail?.partialReport.unverifiedVersion, version);
@@ -201,6 +209,7 @@ test("review pause stages a fenced unverified draft that an authorized UI user c
   assert.equal(done.deliveryQuality, "partial");
   assert.equal(done.unverifiedDraftVersion, undefined);
   assert.equal(done.acceptedUnverifiedDraft, version);
+  assert.equal(done.summary, summary);
   assert.match(done.deliverable, /7 个/);
   assert.equal(done.deliverableFiles?.[0]?.name, "draft.txt");
   assert(done.caveats?.some((c: string) => /未经独立复核/.test(c)));
@@ -213,6 +222,7 @@ test("review pause stages a fenced unverified draft that an authorized UI user c
   assert.equal(chatDeliveries[0].deliveryVersion?.id, held.deliveryVersions?.[0].id);
   assert.notEqual(chatDeliveries[0].deliveryVersion?.id, version);
   assert.equal(chatDeliveries.length, 1);
+  assert(chatDeliveries[0].text?.includes(summary));
   assert.equal(chatDeliveries[0].files?.[0]?.name, "draft.txt");
 });
 
@@ -658,18 +668,23 @@ test("the coding verifier and delivery judge share one report without an extra p
     const f = await fixture(false);
     t.after(f.cleanup);
     const task = await f.task();
-    const finish = await f.emp.beginCodingReport(task,{summary:retained, evidence:"main#1", deliverableRefs:[f.ref], caveats:[caveat]},f.allow);
+    const args = { summary: retained, nextAction: "建议在第二份样本可用后补充核查。", evidence: "main#1", deliverableRefs: [f.ref], caveats: [caveat] };
+    const summary = completionSummary(args)!;
+    const finish = await f.emp.beginCodingReport(task,args,f.allow);
     assert(finish);
     const live = (await f.task()).deliveryVersions![0];
     assert.equal(live.status,"reviewing");
     assert.equal(f.asks.length,0);
     await finish({value:{code:ready ? "coding_review_ready" : "coding_verifier_gaps"}});
     if (ready) {
-      await f.submit(f.allow);
+      await f.submit(f.allow, [], summary);
       assert.equal(f.asks.length,1);
+      assert.equal(f.asks[0].proposal.summary, summary);
     }
     const versions = (await f.task()).deliveryVersions!;
     assert.deepEqual(versions.map(v=>v.id),[live.id]);
+    const saved = await f.emp.deliveryVersion(f.id, live.id);
+    assert(saved && "text" in saved && saved.text?.includes(summary));
     assert.equal(versions[0].status,ready ? "draft" : "gaps");
     assert.equal((await f.store.messages(f.chat.id)).filter(m=>m.deliveryVersion).length,ready ? 0 : 1);
   }

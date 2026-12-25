@@ -1337,6 +1337,7 @@ test("2-hop T_spawn closure, template manage guards, one-shot supplement preserv
 test("a held delivery fails only its own four-hour slot and never replays its actions", async () => {
   const box = await makeHarness();
   try {
+    await box.employee.updateProfile(p => { p.deliveryReviewEnabled = true; });
     const start = beijingTimestamp(2026, 11, 24, 5, 59);
     const template = await box.employee.createSchedule({
       title: "巡检", text: "查询告警并推送，无命中静默。回复不超过 200 字，不要贴日志。",
