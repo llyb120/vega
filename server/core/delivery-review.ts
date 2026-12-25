@@ -1,3 +1,4 @@
+import { progressiveQueryProfile, queryAuthority, queryGoal } from "./progressive-query";
 import { reviewFirstPacket, receiptWindows, FIRST_PACKET_GUIDE } from "./review-first-packet";
 import { indexedReceipt } from "./frame-receipt-index";
 import { checkedExcerpt, combinedExcerpt, interimLine, type CheckedExcerpt } from "./interim-delivery";
@@ -809,8 +810,12 @@ export class DeliveryReview {
     const eligible = candidate.receipts.filter(p=>primary.has(p.ref));
     const supplement = reviewAnswer(task);
     if (!eligible.length || !omissions.length || omissions.length > 24 || task.text.length > 8000 || supplement.length > 8000) return;
+    const progressive = await progressiveQueryProfile(this.store, this.session, task);
+    const authority = progressive && await queryAuthority(this.store, task, progressive);
+    const goal = authority ? queryGoal(task, authority) : task.text;
+    if (goal.length > 8000) return;
     const citations = new ReviewReferences(eligible, receiptNamespaces(eligible));
-    const input = this.redact.value({ task:task.text, supplement,
+    const input = this.redact.value({ task:goal, supplement,
       receipts:citations.label(eligible), omissions:omissions.map(({id,description,reason},i)=>({index:i+1,id,description,reason})) });
     const request = new ReviewRequests(this.signal,
       (input,signal,retry,progress)=>this.ask(input,signal,retry,progress,true), [], this.backupModel);
@@ -905,6 +910,8 @@ export class DeliveryReview {
       return false;
     });
     const alignment = this.session.alignmentV1 && await alignmentContext(this.store, this.session, task, {completeSource:true});
+    const progressive = await progressiveQueryProfile(this.store, this.session, task);
+    const authority = progressive && await queryAuthority(this.store, task, progressive);
     const design = hasCodingDesign(this.session)
       ? await currentCodingDesign(this.store, this.session, task, { implementationOnly: true, hasSourceMutation })
       : undefined;
@@ -921,7 +928,7 @@ export class DeliveryReview {
       : [];
     // Every section and recheck needs the same complete goal. If the request
     // exceeds a provider's context window, its normal budget check fails closed.
-    const goal = { taskId:task.id, ...(coding && { plannedChecks, checkResults }), revision: task.revision || 0, user: task.text, supplement: reviewAnswer(task),
+    const goal = { taskId:task.id, ...(coding && { plannedChecks, checkResults }), revision: task.revision || 0, user: authority ? queryGoal(task, authority) : task.text, supplement: reviewAnswer(task),
       ...(alignment && { alignment }),
       boundary, waived: delivery.waived, ...(delivery.prospectivePartial && { prospectivePartial: true }) };
     const goalKey = digest([goal, design, this.session.id, this.session.checkpointSeq, retirement,

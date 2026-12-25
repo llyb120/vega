@@ -1,3 +1,4 @@
+import { progressiveQueryProfile, queryAuthority, queryGoal } from "./progressive-query";
 import { scopedFramePhase } from "./frame-evidence";
 import { indexedReceipt, originalFrameRows } from "./frame-receipt-index";
 import { scheduleRules } from "../../shared/schedule-supplements";
@@ -966,6 +967,16 @@ export async function buildPhaseContextBrief(
     : derivePhasesFromParentMessages(parentRows, redact);
   const priorPhases = phases.filter((p) => p.phaseSession !== opts.currentPhaseSession);
   const { goal, supplements } = extractTaskGoalAndSupplements(parentRows, opts.task, redact);
+  // Only the active main frame may project this dialog source into its own
+  // specialists. Old/disabled/CLI/foreign contexts retain the original brief.
+  let scopedGoal: string | undefined;
+  if (opts.task?.progressiveQueryV1 && !opts.forCli) {
+    const root = await store.session(parentSessionId);
+    const profile = root && await progressiveQueryProfile(store, root, opts.task);
+    const authority = profile && await queryAuthority(store, opts.task, profile);
+    if (authority) scopedGoal = safeText(queryGoal(opts.task, authority), 16000, redact);
+  }
+
   const parentHighlights = opts.forCli ? [] : extractParentToolHighlights(parentRows, redact);
 
   const hasPlan = Array.isArray(opts.task?.plan) && opts.task!.plan.length > 0;
@@ -992,7 +1003,9 @@ export async function buildPhaseContextBrief(
       : "以下信息来自主控任务、共享账本及前序阶段真实回执；已有事实请直接复用，需查看完整原文时优先调用 phase_context / search_context(scope=\"parent\"|\"phases\") / recall(scope=\"parent\"|\"phase\")，禁止重复拉取已获取的需求单/截图/文档或从零重复摸底。",
   ];
 
-  if (goal) {
+  if (scopedGoal) {
+    sections.push("## 当前任务范围（仅作背景；本阶段只核验主控实际派发的事项）\n" + scopedGoal);
+  } else if (goal) {
     sections.push(`## 原始任务目标${opts.task?.title ? `（${oneLine(opts.task.title, 80, redact)}）` : ""}\n${goal}`);
   }
   if (supplements.length) {

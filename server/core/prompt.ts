@@ -251,8 +251,12 @@ export function boostPrompts(system: string, dynamic: string, frozen: boolean, c
 }
 
 export type DynamicSections = Partial<Record<"agentsHash" | "skillsHash" | "phaseBriefHash" | "memoryHash", string>>;
+const QUERY_DISPATCH_GUIDE = "[渐进式查询执行 · 派单] 保留用户真实对象、范围、时效、交付形式和明确的深度要求。instructions 只写本项分工、必要限制和合理定位；调查方法、推测、额外维度不是新增验收项。用户只问一个事实，不要替他扩成全面调研。独立多项沿用 requestItem 精确原文和共同约束，不把其他项派给本项。真实深查、多依赖或风险可以在原任务中渐进升级，不另派任务。";
+const QUERY_DISPATCH_OFF = "[渐进式查询执行已关闭] 忽略此前实验派单提示，按原有派单方式工作。";
 export type DynamicPromptMeta = {
   sections?: DynamicSections;
+  /** Host-only experiment epoch; never inferred from arbitrary chat text. */
+  progressiveQueryDispatch?: boolean;
   /** Latest non-empty primary dynamic prompt text (preserved onto fold blocks like Nova context.rs:704-710). */
   latest?: string;
 };
@@ -359,6 +363,7 @@ export function attachDynamic(
   meta?: DynamicPromptMeta,
   sections?: DynamicSections,
   principles?: { frozen: string; current: string },
+  progressiveQueryDispatch?: boolean,
 ): Message[] {
   const { anchors, boundary, anchor, isToolBoundary } = dynamicBoundaryAnchor(messages);
   const live = new Set(anchors.length ? anchors : ["empty"]);
@@ -438,6 +443,17 @@ export function attachDynamic(
     if (!existing.some((m) => m.runtime === "dynamic" && !m.name && m.text === notice)) {
       append({ role: "user", text: notice, runtime: "dynamic" });
     }
+  }
+  // Persist experiment state and its explicit newest directive together. The
+  // never-enabled OFF path adds neither metadata nor prompt bytes. ACP can
+  // remove an earlier anchor; replay the most recent directive only if lost.
+  if (meta && (progressiveQueryDispatch === true || meta.progressiveQueryDispatch !== undefined)) {
+    const next = progressiveQueryDispatch ?? meta.progressiveQueryDispatch!;
+    const directive = next ? QUERY_DISPATCH_GUIDE : QUERY_DISPATCH_OFF;
+    const latest = [...live].flatMap(key=>snapshots.get(key) || []).findLast(row=>row.name === "progressive_query_dispatch" && row.runtime === "dynamic");
+    if (latest?.text !== directive || meta.progressiveQueryDispatch !== next)
+      append({ role:"user", name:"progressive_query_dispatch", text:directive, runtime:"dynamic" });
+    meta.progressiveQueryDispatch = next;
   }
   if (principles) {
     const latest = anchors.flatMap(key => snapshots.get(key) || []).findLast(row => row.name === "principles");
