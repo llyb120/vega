@@ -153,13 +153,7 @@ test("all TaskDetail hosts are audited and align top-right close with back navig
     .filter((file) => file.endsWith(".vue") && file !== "TaskDetail.vue")
     .filter((file) => readFileSync(join("web/src", file), "utf8").includes("TaskDetail.vue"))
     .sort();
-  assert.deepEqual(hosts, ["EmployeeTasks.vue", "GroupChat.vue", "GroupWork.vue", "WorkPanel.vue"]);
-
-  // GroupChat town TaskDetail overlay aligns left back button and top-right close with closeTownTask (returning to underlying Town modal).
-  const groupChatSource = readFileSync("web/src/GroupChat.vue", "utf8");
-  const townTaskHeader = sliceBetween(groupChatSource, '<header class="town-task-head">', "</header>");
-  assert(townTaskHeader.includes('class="sm ghost town-task-back-btn"'), "GroupChat town TaskDetail renders explicit back button when opened from a Town modal");
-  assert(townTaskHeader.includes('@click="closeTownTask"'), "GroupChat town TaskDetail routes both back and top-right close through closeTownTask");
+  assert.deepEqual(hosts, ["EmployeeTasks.vue", "GroupWork.vue", "WorkPanel.vue"]);
 
   // TaskDetail itself has no close button; EmployeeTasks only uses TaskDetail's mobile back button.
   assert(!taskDetailSource.includes('name="close"'), "TaskDetail.vue should not render a conflicting close button");

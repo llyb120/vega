@@ -11,21 +11,14 @@ import {
   isValidClockHHMM,
   validateSleepSchedule,
 } from "../shared/sleep-schedule";
-import {
-  formatNpcRestBadge,
-  formatNpcSleepPill,
-  formatNpcSleepStatus,
-} from "../web/src/town-ui.js";
 
 const employeeSettingsVue = readFileSync("web/src/EmployeeSettings.vue", "utf8");
-const townNpcDrawerVue = readFileSync("web/src/TownNpcDrawer.vue", "utf8");
 const employeeChatVue = readFileSync("web/src/EmployeeChat.vue", "utf8");
 const appVue = readFileSync("web/src/App.vue", "utf8");
 
-test("EmployeeSettings, TownNpcDrawer, EmployeeChat, and App compile cleanly as Vue 3.6 Vapor SFCs", () => {
+test("EmployeeSettings, EmployeeChat, and App compile cleanly as Vue 3.6 Vapor SFCs", () => {
   const files: Array<[string, string]> = [
     ["EmployeeSettings.vue", employeeSettingsVue],
-    ["TownNpcDrawer.vue", townNpcDrawerVue],
     ["EmployeeChat.vue", employeeChatVue],
     ["App.vue", appVue],
   ];
@@ -174,7 +167,7 @@ test("EmployeeSettings.vue runtime state: status badges, overnight preview, star
   assert.equal(vmState.draftRangeLabel.value, "23:00–次日 08:00");
   assert.equal(
     vmState.schedulePreviewText.value,
-    "每日 23:00 至次日 08:00 自动进入睡眠，在群里会直接回卧室睡觉；睡眠期间可随时点击「一键叫醒」手动关闭睡眠。",
+    "每日 23:00 至次日 08:00 自动进入睡眠；睡眠期间可随时点击「一键叫醒」手动关闭睡眠。",
   );
   assert.equal(vmState.sleepScheduleDirty.value, false);
   assert.equal(vmState.canSaveSleepSchedule.value, false);
@@ -237,7 +230,7 @@ test("EmployeeSettings.vue runtime state: status badges, overnight preview, star
   assert.equal(vmState.isOvernightDraft.value, false);
   assert.equal(
     vmState.schedulePreviewText.value,
-    "每日 13:00 至 15:00 自动进入睡眠，在群里会直接回卧室睡觉；睡眠期间可随时点击「一键叫醒」手动关闭睡眠。",
+    "每日 13:00 至 15:00 自动进入睡眠；睡眠期间可随时点击「一键叫醒」手动关闭睡眠。",
   );
   assert.equal(vmState.canSaveSleepSchedule.value, true);
   vmState.onSaveSleepSchedule();
@@ -377,41 +370,4 @@ test("App.vue toggleEmployeeSleep and saveEmployeeSleepSchedule send exact contr
   nextEmployeeState = { id: "emp-1", sleeping: false, sleepSource: undefined, sleepWakeUntil: undefined };
   await handlers.toggleEmployeeSleep(false);
   assert.equal(toasts.at(-1), "已叫醒热心市民");
-});
-
-test("town-ui.js and TownNpcDrawer.vue render bedroom-sleep copy, schedule range, single banner, and owner 一键叫醒", () => {
-  // town-ui.js pure helpers
-  assert.equal(formatNpcSleepStatus({ sleeping: false }), "");
-  assert.equal(formatNpcSleepStatus({ sleeping: true }), "🌙 正在卧室安睡");
-  assert.equal(formatNpcSleepStatus({ sleeping: true, zone: "bedroom", bedId: "bed_2" }), "🌙 正在卧室安睡（2号床）");
-  assert.equal(formatNpcSleepStatus({ sleeping: true, zone: "residence", bedId: null }), "🌙 正在休闲区安睡");
-  assert.equal(
-    formatNpcSleepStatus({
-      sleeping: true,
-      zone: "bedroom",
-      bedId: "bed_1",
-      sleepSource: "schedule",
-      sleepSchedule: { enabled: true, start: "23:00", end: "08:00" },
-    }),
-    "🌙 正在卧室安睡（1号床） · 定时睡眠 23:00–次日 08:00",
-  );
-  assert.equal(
-    formatNpcSleepPill({
-      sleeping: true,
-      sleepSource: "schedule",
-      sleepSchedule: { enabled: true, start: "23:00", end: "08:00" },
-    }),
-    "定时睡眠 23:00–次日 08:00",
-  );
-  assert.equal(formatNpcSleepPill({ sleeping: true, sleepSource: "manual" }), "睡眠中");
-  assert.equal(formatNpcRestBadge({ sleeping: true, restState: "sleep", bedId: "bed_1" }), "");
-
-  // TownNpcDrawer.vue mutually exclusive single sleep banner + owner 一键叫醒
-  assert.match(townNpcDrawerVue, /formatNpcSleepStatus/);
-  assert.match(townNpcDrawerVue, /formatNpcSleepPill/);
-  assert.match(townNpcDrawerVue, /<div v-if="isSleeping" class="drawer-sleep-strip" role="status">/);
-  assert.match(townNpcDrawerVue, /<div v-else-if="isScheduledResting" class="rest-status-bar" role="status">/);
-  assert.match(townNpcDrawerVue, /v-if="isMine && !readonly"[\s\S]*?@click="toggleSleep\(false\)"[\s\S]*?一键叫醒/);
-  assert.match(townNpcDrawerVue, /!props\.readonly && !isSleeping\.value && isScheduledResting\.value/);
-  assert.doesNotMatch(townNpcDrawerVue, /EmployeeSettings/);
 });

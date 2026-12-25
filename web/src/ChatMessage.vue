@@ -67,6 +67,7 @@ const props = defineProps({
   mentionAuthor: Boolean,
   selfTint: Object,
   moodWeather: String,
+  visibleBubbleCount: { type: Number, default: 0 },
 });
 const emit = defineEmits(["quote", "jump", "task", "retry", "remember", "author", "mention", "refill", "quick-action"]);
 // In a group, long-pressing an employee's avatar @mentions it in the composer (mentionAuthor); a tap still opens it.
@@ -267,6 +268,52 @@ function triggerQuickAction(action) {
   emit("quick-action", action);
 }
 const hasBubbleLinks = computed(() => versionLink.value || showStepLink.value || footerTasks.value.length > 0 || quickActions.value.length > 0);
+const bubbleSegments = computed(() => {
+  const m = props.message;
+  if (
+    props.groupId ||
+    m.role !== "assistant" ||
+    m.error ||
+    m.delivery ||
+    m.deliveryVersion ||
+    isHistoryVersionCard.value ||
+    legacyOutput.value ||
+    receipt.value ||
+    m.images?.length ||
+    m.files?.length ||
+    m.preview ||
+    stepOutput.value ||
+    hasBubbleLinks.value ||
+    choiceTask.value ||
+    canReviewDraft.value ||
+    offered.value ||
+    archiveRow.value?.tasks?.length ||
+    !Array.isArray(m.bubbleParts) ||
+    m.bubbleParts.length < 2 ||
+    m.bubbleParts.length > 3
+  ) {
+    return null;
+  }
+  const clean = m.bubbleParts.map((part) => String(part || "").trim()).filter(Boolean);
+  return clean.length >= 2 ? clean : null;
+});
+const shownBubbleSegments = computed(() => {
+  const all = bubbleSegments.value;
+  if (!all) return null;
+  const limit = props.visibleBubbleCount > 0 ? Math.min(all.length, props.visibleBubbleCount) : all.length;
+  return all.slice(0, limit);
+});
+const allBubblesShown = computed(() => {
+  const all = bubbleSegments.value;
+  if (!all || !shownBubbleSegments.value) return true;
+  return shownBubbleSegments.value.length >= all.length;
+});
+function segmentPosClass(idx, total) {
+  if (total <= 1) return "";
+  if (idx === 0) return "seg-first";
+  if (idx === total - 1) return "seg-last";
+  return "seg-middle";
+}
 async function openStep() {
   if (canOpenStep.value) {
     const out = stepOutput.value;
@@ -615,7 +662,27 @@ onBeforeUnmount(() => {
           <span class="ref-title">{{ taskDisplayTitle(resolvedTaskMap.get(ref.id) || ref) || ref.id }}</span>
         </button>
       </div>
-      <div class="chat-bubble" :class="{ failed: message.error, tinted: !!tint, 'has-topic': !!topicContext?.color && !message.error }" :style="bubbleStyle" :role="message.error ? 'alert' : undefined">
+      <template v-if="shownBubbleSegments">
+        <div
+          v-for="(segment, segIdx) in shownBubbleSegments"
+          :key="segIdx"
+          class="chat-bubble chat-bubble-segment"
+          :class="[{ 'has-topic': segIdx === 0 && !!topicContext?.color }, segmentPosClass(segIdx, shownBubbleSegments.length)]"
+          :style="segIdx === 0 ? bubbleStyle : undefined"
+        >
+          <button v-if="segIdx === 0 && showTopicHeader" type="button" class="chat-topic-header" :class="{ 'chat-task-link': promotedTopicTask }" :data-task-id="promotedTopicTask ? topicContext.id : undefined" :disabled="topicDeleted" :title="topicContext.title || topicTitle" :aria-label="(topicDeleted ? '任务已删除：' : '查看任务话题：') + topicTitle" @click="emit('task', topicContext.id)">
+            <i class="topic-dot" :style="{ background: topicContext.color }" aria-hidden="true"></i>
+            <span class="chat-link-text">{{ topicTitle }}</span>
+            <span v-if="topicStatus" :class="['badge', taskTone(topicStatus)]">{{ deliveryLabel(topicContext.id, topicStatus) }}</span>
+            <Icon v-if="!topicDeleted" name="right" :size="13" />
+          </button>
+          <MessageText :text="segment" :archive-base="archiveBase" />
+        </div>
+        <div v-if="!allBubblesShown" class="chat-bubble seg-typing" aria-hidden="true">
+          <span class="seg-typing-dots"><i></i><i></i><i></i></span>
+        </div>
+      </template>
+      <div v-else class="chat-bubble" :class="{ failed: message.error, tinted: !!tint, 'has-topic': !!topicContext?.color && !message.error }" :style="bubbleStyle" :role="message.error ? 'alert' : undefined">
         <button v-if="showTopicHeader" type="button" class="chat-topic-header" :class="{ 'chat-task-link': promotedTopicTask }" :data-task-id="promotedTopicTask ? topicContext.id : undefined" :disabled="topicDeleted" :title="topicContext.title || topicTitle" :aria-label="(topicDeleted ? '任务已删除：' : '查看任务话题：') + topicTitle" @click="emit('task', topicContext.id)">
           <i class="topic-dot" :style="{ background: topicContext.color }" aria-hidden="true"></i>
           <span class="chat-link-text">{{ topicTitle }}</span>
@@ -721,7 +788,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-      <img v-if="sticker" :key="stickerIdentity + sticker.src" :data-sticker-message="stickerIdentity" class="chat-sticker" :src="sticker.src" :alt="sticker.alt" width="112" height="112"
+      <img v-if="sticker && allBubblesShown" :key="stickerIdentity + sticker.src" :data-sticker-message="stickerIdentity" class="chat-sticker" :src="sticker.src" :alt="sticker.alt" width="112" height="112"
         loading="lazy" decoding="async" @error="onStickerError" />
       <StepOutput v-if="!hideStepOutput && stepOutput && !showStepLink" :output="stepOutput" :readonly="!!archiveRow" :archive-base="archiveBase" :employee-id="employeeId" :task-id="linkedTaskId" :group-id="groupId || linkedTask?.group?.groupId" :initially-open="!!loadedStep" />
       <p v-if="!hideStepOutput && stepError" class="chat-step-error" role="alert">{{ stepError }}</p>
@@ -820,6 +887,17 @@ onBeforeUnmount(() => {
 .chat-reply:disabled { opacity: .85; cursor: default; }
 .mini-spinner { width: 11px; height: 11px; border-width: 1.5px; }
 .chat-bubble { justify-self: start; min-width: 0; max-width: 100%; padding: 9px 13px; border-radius: 4px 14px 14px 14px; background: var(--assistant-bubble-bg, var(--surface-2)); box-shadow: var(--assistant-bubble-shadow, none); line-height: 1.65; overflow-wrap: anywhere; }
+.chat-bubble-segment { animation: rise-in .14s ease-out; }
+.chat-bubble-segment.seg-first { border-radius: 4px 14px 14px 4px; }
+.chat-bubble-segment.seg-middle { border-radius: 4px 14px 14px 4px; }
+.chat-bubble-segment.seg-last { border-radius: 4px 14px 14px 14px; }
+.seg-typing { padding: 7px 11px; border-radius: 4px 14px 14px 14px; }
+.seg-typing-dots { display: flex; align-items: center; gap: 4px; height: 19px; }
+.seg-typing-dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--muted); animation: seg-typing 1.1s ease-in-out infinite; }
+.seg-typing-dots i:nth-child(2) { animation-delay: .15s; }
+.seg-typing-dots i:nth-child(3) { animation-delay: .3s; }
+@keyframes seg-typing { 0%, 60%, 100% { opacity: .3; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-2px); } }
+@media (prefers-reduced-motion: reduce) { .chat-bubble-segment { animation: none; } .seg-typing-dots i { animation: none; opacity: .7; } }
 .chat-bubble.has-topic { border-radius: 6px 14px 14px 6px; box-shadow: inset 3px 0 var(--topic-color); }
 /* Stacked bubbles use explicit groupPos classes (pos-first/pos-middle/pos-last) to avoid expensive :has() sibling invalidation. */
 .chat-message.continued:not(.pos-first):not(.pos-middle):not(.pos-last):not(.pos-single) .chat-bubble { border-radius: 2px 6px 14px 14px; }

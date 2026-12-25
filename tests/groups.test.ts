@@ -672,11 +672,8 @@ test("group avatars open in-group @-chat for every group employee (not private D
   assert.match(chat, /:open-author="canChatMember\(message\.author\)"/);
   assert.match(chat, /@author="openGroupMemberChat\(\$event\)"/);
   assert.match(chat, /provide\("mentions", \{ people: mentionPeople, open: \(id\) => openGroupMemberChat\(id\) \}\);/);
-  assert.match(chat, /@open-employee="openGroupMemberChat\(\$event\)"/);
-  assert.match(chat, /@open-private-employee="emit\('open-employee', \$event\)"/);
-  // Only the explicit 1v1 unread owned-bot shortcut from GroupPixelTown may emit open-employee.
   const openEmployeeEmits = chat.match(/emit\(["']open-employee["']/g) || [];
-  assert.equal(openEmployeeEmits.length, 1, "GroupChat must route group member chat to in-group @-chat and only emit open-employee for explicit 1v1 private-chat shortcuts");
+  assert.equal(openEmployeeEmits.length, 0, "GroupChat must route group member chat to in-group @-chat rather than emitting private DM navigation");
   assert.match(sidebar, /const unreadLabel = \(n\) => n > 99 \? "99\+" : String\(n\);/);
   assert.equal((sidebar.match(/class="unread"/g) || []).length, 2);
   assert.match(

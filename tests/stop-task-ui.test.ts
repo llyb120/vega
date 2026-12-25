@@ -12,7 +12,6 @@ const employeeTasksSource = readFileSync("web/src/EmployeeTasks.vue", "utf8");
 const workPanelSource = readFileSync("web/src/WorkPanel.vue", "utf8");
 const groupChatSource = readFileSync("web/src/GroupChat.vue", "utf8");
 const groupWorkSource = readFileSync("web/src/GroupWork.vue", "utf8");
-const townDrawerSource = readFileSync("web/src/TownNpcDrawer.vue", "utf8");
 const styleSource = readFileSync("web/src/style.css", "utf8");
 
 function between(src: string, start: string, end: string) {
@@ -342,7 +341,7 @@ test("GroupChat.vue loadWork ignores out-of-order pre-stop responses and stop(e)
   assert.equal(stopCtx.error.value, "网络超时");
 });
 
-test("SFC contracts cover TaskDetail stopping/evidence UI, WorkPanel refresh, GroupWork/TownNpcDrawer feedback, and CSS prose wrapping", () => {
+test("SFC contracts cover TaskDetail stopping/evidence UI, WorkPanel refresh, GroupWork feedback, and CSS prose wrapping", () => {
   // TaskDetail.vue: activeAction + 停止中… spinner + parseTaskResultSections + collapsible 验证证据 + break-word prose.
   assert.match(taskDetailSource, /const .*activeAction = ref\(""\)/);
   assert.match(taskDetailSource, /activeAction\.value = action;/);
@@ -371,12 +370,6 @@ test("SFC contracts cover TaskDetail stopping/evidence UI, WorkPanel refresh, Gr
   // GroupWork.vue & GroupChat.vue: stop response inspected and surfaced via notice/toast.
   assert.match(groupWorkSource, /emit\("notice", stopTaskFeedbackMessage\(result\)\)/);
   assert.match(groupChatSource, /@notice="showNotice"/);
-  assert.match(groupChatSource, /showNotice\(stopTaskFeedbackMessage\(result\)\)/);
-
-  // TownNpcDrawer.vue: stoppingReply persists until isRunningInGroup clears (with 10s fallback).
-  assert.match(townDrawerSource, /watch\(\[isRunningInGroup, employeeId\]/);
-  assert.match(townDrawerSource, /stoppingReplyTimer = setTimeout/);
-  assert.match(townDrawerSource, /if \(!isRunningInGroup\.value\) clearStoppingReply\(\)/);
 
   // App.vue: plain session stop button has stoppingSession disabled + 停止中… state.
   assert.match(appSource, /const stoppingSession = ref\(false\)/);

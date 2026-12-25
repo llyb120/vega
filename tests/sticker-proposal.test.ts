@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { StickerProjection, stickerTurnHint, stickerTurnKey } from "../server/core/sticker-proposal";
+import { opaqueHasStickerText, StickerProjection, stickerTurnHint, stickerTurnKey } from "../server/core/sticker-proposal";
 
 import { STICKER_KINDS } from "../shared/employee-stickers";
 
@@ -60,4 +60,116 @@ test("no control text leaks and malformed, repeated, wrong-turn, nonterminal and
   assert.notEqual(key, stickerTurnKey("session","alice",8));
   assert.notEqual(key, stickerTurnKey("session","bob",7));
   assert.equal(key, stickerTurnKey("session","alice",7));
+});
+
+test("multi-bubble divider [[bubble:key]] splits 2–3 casual segments across arbitrary delta boundaries and composes with stickers", () => {
+  const bMark = `[[bubble:${key}]]`;
+  const parseFull = (parts: string[]) => {
+    const stream = new StickerProjection(key);
+    const result = parts.map((x) => stream.push(x)).join("");
+    const { tail, kind, bubbles } = stream.finish();
+    return { text: result + tail, kind, bubbles };
+  };
+
+  const hint = stickerTurnHint(key);
+  assert.equal(hint.match(/\[\[bubble:/g)?.length, 1);
+  assert.equal(hint.match(/\[\[rx:/g)?.length, 1);
+
+  for (const nl of ["\n", "\r\n", "\r"]) {
+    const raw2 = `辛苦啦……${nl}${bMark}${nl}今天又忙了一整天？${nl}${mark}`;
+    for (let i = 0; i <= raw2.length; i++) {
+      assert.deepEqual(parseFull([raw2.slice(0, i), raw2.slice(i)]), {
+        text: `辛苦啦……${nl}今天又忙了一整天？`,
+        kind: "cheer",
+        bubbles: ["辛苦啦……", "今天又忙了一整天？"],
+      });
+    }
+    assert.deepEqual(parseFull([...raw2]), {
+      text: `辛苦啦……${nl}今天又忙了一整天？`,
+      kind: "cheer",
+      bubbles: ["辛苦啦……", "今天又忙了一整天？"],
+    });
+
+    const raw3 = `真的假的？！${nl}${bMark}${nl}太可以了你${nl}${bMark}${nl}今晚必须加鸡腿`;
+    for (let i = 0; i <= raw3.length; i += 3) {
+      assert.deepEqual(parseFull([raw3.slice(0, i), raw3.slice(i)]), {
+        text: `真的假的？！${nl}太可以了你${nl}今晚必须加鸡腿`,
+        kind: undefined,
+        bubbles: ["真的假的？！", "太可以了你", "今晚必须加鸡腿"],
+      });
+    }
+  }
+});
+
+test("malformed, wrong-key, excessive (>3), empty, fenced, heading, list or long bubble markers strip control lines without creating broken bubbles", () => {
+  const bMark = `[[bubble:${key}]]`;
+  const wrongBubble = `[[bubble:${stickerTurnKey("other", "alice", 7)}]]`;
+  const run = (raw: string) => {
+    const stream = new StickerProjection(key);
+    const out = [...raw].map((ch) => stream.push(ch)).join("");
+    const { tail, kind, bubbles } = stream.finish();
+    return { text: out + tail, kind, bubbles };
+  };
+
+  for (const sample of [
+    bMark,
+    `${bMark}\n后半句`,
+    `前半句\n${bMark}`,
+    `前半句\n${bMark}\n\n${bMark}\n后半句`,
+    `一\n${bMark}\n二\n${bMark}\n三\n${bMark}\n四`,
+    `前半句\n${wrongBubble}\n后半句`,
+    `前半句\n${bMark} 同行尾巴\n后半句`,
+    ` inline ${bMark}\n后半句`,
+    `> 引用\n${bMark}\n后半句`,
+    "说明\n```txt\n" + bMark + "\n```\n后半句",
+    `# 标题不能拆成闲聊气泡\n${bMark}\n第二句`,
+    `- 检查配置\n${bMark}\n- 重启服务`,
+    `* 第一项\n${bMark}\n* 第二项`,
+    `+ 第一项\n${bMark}\n+ 第二项`,
+    `1. 检查配置\n${bMark}\n2. 重启服务`,
+    `1) 检查配置\n${bMark}\n2) 重启服务`,
+    `${"很长的技术解释".repeat(25)}\n${bMark}\n收尾`,
+    `前半句\n[[bubble:123`,
+  ]) {
+    const res = run(sample);
+    assert.ok(!res.text.includes("[[bubble:"), `leaked bubble control marker in: ${sample} -> ${res.text}`);
+    assert.equal(res.bubbles, undefined, `unexpected bubbles for: ${sample}`);
+  }
+
+  // Markdown lists keep their canonical text completely intact while staying a single bubble.
+  assert.deepEqual(run(`1. 检查配置\n${bMark}\n2. 重启服务`), {
+    text: "1. 检查配置\n2. 重启服务",
+    kind: undefined,
+    bubbles: undefined,
+  });
+  assert.deepEqual(run(`- 检查配置\n${bMark}\n- 重启服务`), {
+    text: "- 检查配置\n- 重启服务",
+    kind: undefined,
+    bubbles: undefined,
+  });
+
+  // Protected non-control examples in fenced code blocks, blockquotes or inline code survive verbatim without producing multi-bubbles.
+  for (const literalExample of [
+    "示例如下：\n```text\n[[bubble:example]]\n```",
+    "示例如下：\n```text\n[[bubble:<turnKey>]]\n```\n请按需解析。",
+    "说明：在代码里写 `[[bubble:example]]` 即可，不会触发拆气泡。",
+    "> 协议示例：[[bubble:example]]",
+  ]) {
+    for (let i = 0; i <= literalExample.length; i++) {
+      const stream = new StickerProjection(key);
+      const out = stream.push(literalExample.slice(0, i)) + stream.push(literalExample.slice(i));
+      const done = stream.finish();
+      assert.equal(out + done.tail, literalExample, `split at ${i} altered protected example`);
+      assert.equal(done.bubbles, undefined);
+    }
+    assert.deepEqual(run(literalExample), {
+      text: literalExample,
+      kind: undefined,
+      bubbles: undefined,
+    });
+  }
+
+  assert.equal(opaqueHasStickerText({ type: "thinking", thinking: `先拆一句 ${bMark}` }), true);
+  assert.equal(opaqueHasStickerText({ type: "reasoning", summary: [{ text: `贴纸 ${mark}` }] }), true);
+  assert.equal(opaqueHasStickerText({ type: "thinking", thinking: "普通思考过程" }), false);
 });

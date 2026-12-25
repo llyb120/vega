@@ -12,22 +12,6 @@ import {
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const PUBLIC_DIR = resolve(REPO_ROOT, "web", "public");
 const MANGA_MANIFEST_PATH = resolve(PUBLIC_DIR, "avatars", "manga", "manifest.json");
-const OFFICE_MANIFEST_PATH = resolve(PUBLIC_DIR, "office-25d", "manifest.json");
-
-const EXPECTED_EMPLOYEE_25D_IDS = [
-  "coder_m",
-  "designer_f",
-  "scientist_f",
-  "strategist_m",
-  "musician_f",
-  "mentor_f",
-  "maker_m",
-  "runner_m",
-  "barista_m",
-  "barista_f",
-  "explorer_f",
-  "tech_m",
-] as const;
 
 function resolveMangaPath(entry: unknown, label: string): string {
   const src = typeof entry === "string" ? entry : (entry as any)?.src;
@@ -35,16 +19,6 @@ function resolveMangaPath(entry: unknown, label: string): string {
   assert.ok(
     src.startsWith("/avatars/manga/") && src.endsWith(".webp"),
     `${label}: path must be under /avatars/manga/ and end with .webp, got "${src}"`,
-  );
-  return resolve(PUBLIC_DIR, src.replace(/^\/+/, ""));
-}
-
-function resolveOfficePath(entry: unknown, label: string): string {
-  const src = typeof entry === "string" ? entry : (entry as any)?.src;
-  assert.equal(typeof src, "string", `${label}: expected string path or { src }`);
-  assert.ok(
-    src.startsWith("/office-25d/") && src.endsWith(".webp"),
-    `${label}: path must be under /office-25d/ and end with .webp, got "${src}"`,
   );
   return resolve(PUBLIC_DIR, src.replace(/^\/+/, ""));
 }
@@ -643,57 +617,5 @@ test("avatar-assets.js weak-network queue caps concurrency <= 6, prioritizes act
     (globalThis as any).Image = origImage;
     globalThis.setTimeout = origSetTimeout;
     globalThis.clearTimeout = origClearTimeout;
-  }
-});
-
-test("2.5D office employee characters expose valid walk/actions garment recolor masks matching sheet dimensions", async () => {
-  const manifest = loadJson(OFFICE_MANIFEST_PATH);
-  assert.equal(typeof manifest.characters, "object", "office-25d manifest.characters missing");
-
-  for (const charId of EXPECTED_EMPLOYEE_25D_IDS) {
-    const entry = manifest.characters[charId];
-    assert.ok(entry, `office-25d manifest.characters.${charId} missing`);
-
-    const walkMaskSrc = entry.walkMask ?? entry.walk?.maskSrc ?? entry.walk?.mask;
-    const actionsMaskSrc = entry.actionsMask ?? entry.actions?.maskSrc ?? entry.actions?.mask;
-    assert.ok(walkMaskSrc, `office-25d ${charId} missing walkMask`);
-    assert.ok(actionsMaskSrc, `office-25d ${charId} missing actionsMask`);
-
-    for (const [kind, sheetEntry, maskSrc] of [
-      ["walk", entry.walk, walkMaskSrc],
-      ["actions", entry.actions, actionsMaskSrc],
-    ] as const) {
-      const basePath = resolveOfficePath(sheetEntry.src, `${charId}.${kind}`);
-      const maskPath = resolveOfficePath(maskSrc, `${charId}.${kind}Mask`);
-      assert.equal(existsSync(maskPath), true, `${charId}:${kind}Mask missing at ${maskPath}`);
-      assert.ok(statSync(maskPath).size > 128, `${charId}:${kind}Mask unexpectedly tiny`);
-
-      const baseMeta = await sharp(basePath).metadata();
-      const maskMeta = await sharp(maskPath).metadata();
-      assert.equal(maskMeta.format, "webp", `${charId}:${kind}Mask must be webp`);
-      assert.equal(maskMeta.width, baseMeta.width, `${charId}:${kind}Mask width mismatch`);
-      assert.equal(maskMeta.height, baseMeta.height, `${charId}:${kind}Mask height mismatch`);
-
-      const baseBuf = await sharp(basePath).ensureAlpha().raw().toBuffer();
-      const maskBuf = await sharp(maskPath).ensureAlpha().raw().toBuffer();
-
-      let opaque = 0;
-      let maskedOpaque = 0;
-      for (let i = 0; i < baseBuf.length; i += 4) {
-        if (baseBuf[i + 3] >= 128) {
-          opaque++;
-          if (Math.max(maskBuf[i], maskBuf[i + 1]) >= 96) maskedOpaque++;
-        }
-      }
-      const coverage = maskedOpaque / Math.max(1, opaque);
-      assert.ok(
-        coverage >= 0.01,
-        `${charId}:${kind}Mask garment coverage too low (${(coverage * 100).toFixed(2)}%)`,
-      );
-      assert.ok(
-        coverage <= 0.80,
-        `${charId}:${kind}Mask garment coverage too broad (${(coverage * 100).toFixed(2)}% — may include skin/hair)`,
-      );
-    }
   }
 });

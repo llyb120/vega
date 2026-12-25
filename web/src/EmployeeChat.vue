@@ -158,6 +158,83 @@ const stick = useStickBottom(transcript, { content: chatColumn, active: () => pr
 
 let disposed = false, turn = 0;
 
+// Ephemeral live playback for newly arrived multi-bubble casual replies (single message, 1..3 visual bubbles).
+const bubblePlayback = ref(null);
+let bubbleTimer = 0;
+const playedBubbleKeys = new Set();
+
+function bubbleRevealDelayMs(nextSegment) {
+  const len = String(nextSegment || "").trim().length;
+  return Math.max(520, Math.min(1250, 480 + len * 18));
+}
+
+function syncBubbleLayout() {
+  void nextTick(() => {
+    if (disposed) return;
+    measureRenderedRows();
+    if (stick.stickToBottom.value) {
+      pinVirtualTail();
+      void stick.scrollToBottom();
+    }
+  });
+}
+
+function stopBubblePlayback() {
+  if (bubbleTimer) {
+    clearTimeout(bubbleTimer);
+    bubbleTimer = 0;
+  }
+  if (bubblePlayback.value) {
+    bubblePlayback.value = null;
+    syncBubbleLayout();
+  }
+}
+
+function scheduleNextBubble(sessionId, seq, parts) {
+  if (bubbleTimer) {
+    clearTimeout(bubbleTimer);
+    bubbleTimer = 0;
+  }
+  const cur = bubblePlayback.value;
+  if (!cur || cur.session !== sessionId || cur.seq !== seq || cur.visibleCount >= parts.length) {
+    bubblePlayback.value = null;
+    return;
+  }
+  const delay = bubbleRevealDelayMs(parts[cur.visibleCount]);
+  bubbleTimer = setTimeout(() => {
+    bubbleTimer = 0;
+    const live = bubblePlayback.value;
+    if (disposed || !live || live.session !== sessionId || live.seq !== seq) return;
+    const nextCount = live.visibleCount + 1;
+    if (nextCount >= parts.length) {
+      bubblePlayback.value = null;
+    } else {
+      bubblePlayback.value = { ...live, visibleCount: nextCount };
+      scheduleNextBubble(sessionId, seq, parts);
+    }
+    syncBubbleLayout();
+  }, delay);
+}
+
+function startBubblePlayback(sessionId, message) {
+  if (!sessionId || !message || message.role !== "assistant" || !Number.isSafeInteger(message.seq)) return;
+  const parts = Array.isArray(message.bubbleParts)
+    ? message.bubbleParts.map((part) => String(part || "").trim()).filter(Boolean)
+    : [];
+  if (parts.length < 2 || parts.length > 3) return;
+  if (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const playKey = `${sessionId}:${message.seq}`;
+  if (playedBubbleKeys.has(playKey)) return;
+  playedBubbleKeys.add(playKey);
+  if (playedBubbleKeys.size > 64) {
+    const oldest = playedBubbleKeys.values().next().value;
+    if (oldest !== undefined) playedBubbleKeys.delete(oldest);
+  }
+  stopBubblePlayback();
+  bubblePlayback.value = { session: sessionId, seq: message.seq, visibleCount: 1, total: parts.length };
+  scheduleNextBubble(sessionId, message.seq, parts);
+}
+
 // Uninterrupted target-scoped outbox persisted in sharedOutboxStore across tab switches/unmounts.
 const outboxCtrl = useOutbox({
   key: () => {
@@ -749,6 +826,7 @@ async function refreshTopic(apply, syncRunning = true, signal) {
 async function chooseView(nextMode) {
   const target = nextMode === "topic" && selectedTopic.value ? "topic" : "main";
   if (viewMode.value === target) return;
+  stopBubblePlayback();
   saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
   viewMode.value = target;
   resetVirtualWindow();
@@ -847,7 +925,11 @@ watch(
   { flush: "post" },
 );
 function onChatVisible() {
-  if (!document.hidden && props.active) {
+  if (document.hidden) {
+    stopBubblePlayback();
+    return;
+  }
+  if (props.active) {
     confirmTail();
     void refresh();
   }
@@ -1201,9 +1283,46 @@ async function refresh(apply, syncRunning = true, event) {
   const prevRunning = running.value;
   const prevVisibleCount = foldedRows.value.length;
   const prevLastSeq = history.lastSeq();
+  const liveTurnUpdate = event?.type === "message_end" || (prevRunning && typeof apply === "function");
+  const maybeArmLiveBubbles = (incoming) => {
+    if (disposed || !Array.isArray(incoming) || !incoming.length) return;
+    if (bubblePlayback.value && incoming.some((m) => Number.isSafeInteger(m?.seq) && m.seq > bubblePlayback.value.seq)) {
+      stopBubblePlayback();
+    }
+    if (
+      !liveTurnUpdate ||
+      props.active === false ||
+      inTopic.value ||
+      !settled ||
+      (typeof document !== "undefined" && document.hidden) ||
+      incoming.length !== 1
+    ) {
+      return;
+    }
+    const msg = incoming[0];
+    const sid = history.session || event?.session || "";
+    if (!sid || !msg || msg.role !== "assistant" || !Number.isSafeInteger(msg.seq) || msg.seq <= prevLastSeq) return;
+    startBubblePlayback(sid, msg);
+  };
   try {
     const appended = event?.chatRow && history.append(event.session, event.chatRow);
-    const added = appended ? [event.chatRow] : await history.newer(apply, syncRunning);
+    let added;
+    if (appended) {
+      artifactSession.value = history.session;
+      added = event.chatRow.seq > prevLastSeq ? [event.chatRow] : [];
+      maybeArmLiveBubbles(added);
+    } else if (liveTurnUpdate) {
+      added = await history.newer((incoming) => {
+        artifactSession.value = history.session;
+        maybeArmLiveBubbles(incoming);
+        apply?.(incoming);
+      }, syncRunning);
+    } else {
+      added = await history.newer(apply, syncRunning);
+      if (bubblePlayback.value && added?.some((m) => Number.isSafeInteger(m?.seq) && m.seq > bubblePlayback.value.seq)) {
+        stopBubblePlayback();
+      }
+    }
     if (typeof retryTail !== "undefined") { retryTail.reset(); void nextTick(confirmTail); }
     artifactSession.value = history.session;
     if (disposed) return;
@@ -1283,6 +1402,7 @@ function removeComposerFile(index) {
 
 async function send() {
   if (props.readonly || uploading.value || switchingTopic.value || (!draft.value.trim() && !files.value.length)) return;
+  stopBubblePlayback();
   error.value = "";
   const items = [...files.value];
   const refs = [...taskRefs.value];
@@ -1405,6 +1525,7 @@ watch(() => props.revision, () => {
 
 watch(() => props.active, async (isActive, wasActive) => {
   if (wasActive && !isActive) {
+    stopBubblePlayback();
     saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
     return;
   }
@@ -1431,6 +1552,7 @@ watch(
   async ([nextId, nextTickVal], [prevId, prevTickVal]) => {
     if (nextId) {
       if (nextId === prevId && (nextTickVal === prevTickVal || (viewMode.value === "topic" && topicState.value.taskId === nextId))) return;
+      stopBubblePlayback();
       saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
       viewMode.value = "topic";
       resetVirtualWindow();
@@ -1469,6 +1591,7 @@ watch(() => props.event, () => { topicEventTouch++; }, { flush: "sync" });
 watch(() => props.event, handleEvent, { flush: "sync" });
 onMounted(load);
 onBeforeUnmount(() => {
+  stopBubblePlayback();
   saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
   disposed = true;
   clearTimeout(errorTimer);
@@ -1567,6 +1690,7 @@ function getEmployeeScroll(key) {
                 :message="row.message"
                 :continued="row.continued"
                 :group-pos="row.groupPos"
+                :visible-bubble-count="bubblePlayback && bubblePlayback.session === artifactSession && bubblePlayback.seq === row.message.seq ? bubblePlayback.visibleCount : 0"
                 :mood-weather="row.index === lastBotAvatarIndex ? moodWeather : ''"
                 :hidden-task-ids="row.cards?.hiddenTaskIds"
                 :hide-step-output="row.cards?.hideStepOutput"

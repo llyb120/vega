@@ -235,13 +235,4 @@ test("UI performance contracts stay wired across App, GroupChat, GroupWork, Grou
   const recolor = readFileSync("web/src/avatar-recolor.js", "utf8");
   const recolorTail = recolor.slice(recolor.indexOf("export function recolorCanvasWithMask"));
   assert.doesNotMatch(recolorTail, /getContext\([^)]*willReadFrequently/);
-
-  const strip = readFileSync("web/src/TownStreetStrip.vue", "utf8");
-  assert.doesNotMatch(strip, /backdrop-filter:\s*blur\(14px\)/);
-
-  for (const enginePath of ["web/src/office-engine-25d.js", "web/src/office-engine-pixel.js"]) {
-    const src = readFileSync(enginePath, "utf8");
-    assert.match(src, /scheduleNextTick/);
-    assert.match(src, /isMobilePerf \|\| stripMode \? 1\.5 : 2/);
-  }
 });

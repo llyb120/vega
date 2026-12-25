@@ -1,5 +1,5 @@
 // Shared multi-pointer pan / inertia / pinch-zoom / wheel-zoom / flyTo camera controller.
-// Used by both `GroupTerritoryMap.vue` (SVG overscan layer) and `town-engine.js` (Pure Canvas 2D pixel town).
+// Used by `GroupTerritoryMap.vue` (SVG overscan layer).
 // Zero Vue dependency so imperative Canvas engines and Vapor SFCs share the exact same camera ergonomics.
 
 function clamp(v, lo, hi) {

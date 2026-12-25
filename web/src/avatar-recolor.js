@@ -1,6 +1,5 @@
 // Shared 3-Stop Anime Cel-Ramp Mask Recolorer
-// Used by BOTH 2D illustrated manga avatars (`avatar-assets.js` / `pixel-avatar.js`)
-// AND 2.5D office characters (`office-assets-25d.js` / `office-colleague-25d.js`).
+// Used by 2D illustrated manga avatars (`avatar-assets.js` / `pixel-avatar.js`).
 //
 // Guarantees:
 // - 100% Node-testable pure pixel math (`buildAnimeColorRamp`, `recolorImageDataWithMask`).

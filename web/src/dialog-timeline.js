@@ -34,6 +34,7 @@ export function dialogMessage(row) {
   return {
     archiveRow: row, role: row.role, text: row.text, at: row.at, error: row.error,
     stepOutput, preview: row.preview, sticker: row.sticker,
+    ...(Array.isArray(row.bubbleParts) && row.bubbleParts.length >= 2 ? { bubbleParts: row.bubbleParts } : {}),
     files: media(row.files), images: media(row.images, true),
   };
 }

@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
  * `VaporComponentInstance` initializes `this.rawSlots = normalizedRawSlots || EMPTY_OBJ`
  * using the module-global frozen `EMPTY_OBJ`. When `defineVaporAsyncComponent`'s
  * `createInnerComp` forwards `parent.rawSlots` (which is `EMPTY_OBJ` for slotless async
- * components like `GroupChat`, `TownStreetStrip`, `GroupTerritoryMap`, `GroupStarMap`),
+ * components like `GroupChat`, `GroupTerritoryMap`, `GroupStarMap`),
  * `normalizeRawSlots(EMPTY_OBJ)` executes `rawSlotsOwnerMap.set(EMPTY_OBJ, getScopeOwner())`.
  *
  * Because `EMPTY_OBJ` is a module-global singleton that is never garbage-collected,

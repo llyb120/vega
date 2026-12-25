@@ -165,8 +165,6 @@ import { usageScope } from "./request-usage";
 import { opaqueHasStickerText, StickerProjection, stickerTurnHint, stickerTurnKey } from "./sticker-proposal";
 import type { StickerKind } from "../../shared/employee-stickers";
 import { reserveChatSticker, seriousStickerContext, buildHiddenToneHint, flushSoulUpdates, isTechnicalCorrection, queueObserveUserMessage } from "./soul";
-import { TownSimulation } from "./town-sim";
-import { buildTownChatContext, clearEmployeeEpisodic } from "./town-memory";
 
 function modelScene(config: Config, session: Pick<Session, "scene" | "asyncCoordinator" | "phaseRole">) {
   return session.asyncCoordinator && !session.phaseRole && session.scene === "lightweight" &&
@@ -597,7 +595,6 @@ export class Engine {
   triggers: Triggers;
   /** Group chats: users and their employees working together (groups.ts). */
   groups: Groups;
-  town: TownSimulation;
   public readonly memoryAuditor: MemoryAuditor;
   localAgents = new LocalAgents((value) => {
     const eventType = (value as Obj)?.type;
@@ -1332,7 +1329,6 @@ export class Engine {
         profileKeyForSession: (s) => (s.ownerId ? this.browserProfileKey(s.ownerId) : s.employeeId || undefined),
       });
     };
-    this.town = new TownSimulation(this);
     this.memoryAuditor = new MemoryAuditor({
       getEmployeeSnapshot: async (employeeId) => {
         const emp = await this.employee.for(employeeId).catch(() => undefined);
@@ -1838,9 +1834,6 @@ export class Engine {
     if (!redact) {
       this.events.emit("event", e);
       this.notifyTaskbar(e);
-      if (e.type === "employee_changed" && typeof e.data?.employeeId === "string" && !e.data.deleted) {
-        void this.town?.observeEmployeeChanged(e.data.employeeId).catch(() => {});
-      }
       return;
     }
     let data = redact.value(e.data);
@@ -1854,9 +1847,6 @@ export class Engine {
       };
     this.events.emit("event", { ...e, data });
     this.notifyTaskbar(e);
-    if (e.type === "employee_changed" && typeof e.data?.employeeId === "string" && !e.data.deleted) {
-      void this.town?.observeEmployeeChanged(e.data.employeeId).catch(() => {});
-    }
   }
 
   private scheduleTaskbarPush(userId?: string, clientId?: string) {
@@ -2057,9 +2047,6 @@ export class Engine {
         await this.store.saveSession(target);
       }
       const input = { ...message, chatClientId, ...(senderClientId ? { senderClientId } : {}) };
-      if (target.groupId && target.employeeId && !target.taskId && message.group?.seq) {
-        this.town?.observeGroupMemberTurn(target.groupId, message.group.seq, target.employeeId);
-      }
       // A group turn has one requester and one authorization. Coalescing multiple arrivals into steer
       // would execute all calls under the last speaker. Serialize only this member's group session.
       if (target.groupId && target.employeeId && !target.taskId && message.group) {
@@ -2100,7 +2087,6 @@ export class Engine {
     for (const timer of this.taskbarPushTimers.values()) clearTimeout(timer);
     this.taskbarPushTimers.clear();
     this.employee.close("Server shutting down");
-    this.town.close();
     await this.memoryAuditor.close();
     await this.taskTabs.close();
     this.localAgents.close();
@@ -2180,7 +2166,6 @@ export class Engine {
                 const name = (await employee.profile()).name;
                 await employee.forget();
                 await this.store.remove("employee-thoughts", key);
-                await clearEmployeeEpisodic(this.store, key);
                 await removeEmployeePreviews(this.store, key);
                 droppedHandoffs = await this.handoffs.dropEmployee(key, taskIds);
                 if (ownerId) await this.triggers.dropEmployee(ownerId, key);
@@ -2630,7 +2615,7 @@ export class Engine {
       error: any;
     // A member's turn in a group chat: its latest text goes to the group when the turn ends.
     let inspectedHistory = false, otherTool = false;
-    let said = "", hop = input?.hop || 0, answered = false, turnStarted = false, townPrivateUserText = "";
+    let said = "", hop = input?.hop || 0, answered = false, turnStarted = false;
     let workspaceDirty = false;
     const ABORT_CHECKPOINT_GRACE_MS = 250;
     let pendingCheckpoint: Promise<void> | undefined;
@@ -3135,7 +3120,6 @@ export class Engine {
       let deferredTransientRelease = bashRunning(key);
       const employee = worker ? await worker.profile() : undefined;
       let soulObservedSeq: number | undefined;
-      let townChatInjectedSeq: number | undefined;
       let correctionAuditedSeq: number | undefined;
       const hadFrozenSystem = Boolean(session.frozenSystem);
       // One-time versioned prefix upgrade for legacy sessions.
@@ -3529,7 +3513,8 @@ export class Engine {
                 !latestChat.files?.length && !latestChat.images?.length && !latestChat.assistChoice &&
                 !latestChat.taskInput && !latestChat.notice && !latestChat.phaseWork && !latestChat.decisionSeq &&
                 !latestChat.tasks?.length && !latestChat.delivery && !latestChat.progress && !latestChat.backgroundReceipt &&
-                !!latestChat.text?.trim() && !seriousStickerContext(latestChat.text) && !latestChat.text.includes("[[rx:")
+                !!latestChat.text?.trim() && !seriousStickerContext(latestChat.text) &&
+                !latestChat.text.includes("[[rx:") && !latestChat.text.includes("[[bubble:")
                 ? stickerTurnKey(key, dmActor, latestChat.seq) : undefined;
               dmReactionTaskId = undefined;
               dmTurnTopicTaskId = latestChat.topicTaskId;
@@ -3539,8 +3524,6 @@ export class Engine {
             }
             if (worker && !session.taskId && !session.groupId && latestUser?.seq && latestUser.seq !== soulObservedSeq && latestUser.runtime !== "turn_aborted") {
               soulObservedSeq = latestUser.seq;
-              townPrivateUserText = String(latestUser.text || "");
-              void this.town?.observePrivateChatStart(worker.employeeId).catch(() => {});
               dmObservation = queueObserveUserMessage(this.store, {
                 employeeId: worker.employeeId,
                 ownerId: employeeProfile?.ownerId || session.ownerId,
@@ -3828,16 +3811,6 @@ export class Engine {
               userText: toneChannel === "private" ? latestChat?.text : undefined,
             }).catch(() => "");
             if (toneHint) dynamic += "\n" + toneHint;
-            // Living-town context tail: strictly private 1v1 chat ONLY (never task/phase/group) & change-gated.
-            if (!session.taskId && !session.groupId && latestUser?.seq && latestUser.seq !== townChatInjectedSeq && latestUser.runtime !== "turn_aborted") {
-              townChatInjectedSeq = latestUser.seq;
-              const townHint = await buildTownChatContext(this.store, {
-                employeeId: worker.employeeId,
-                sessionId: session.id,
-                userText: String(latestUser.text || ""),
-              }).catch(() => "");
-              if (townHint) dynamic += "\n" + townHint;
-            }
           }
         }
         if (!canSkipDynamic && /\/variant\/niu-m$/.test(session.model || "")) dynamic += "\n\n" + BOOST;
@@ -3870,7 +3843,7 @@ export class Engine {
           const media = await tools!.context.state();
           nativeFallback = !!media.videoNativeFallback;
           return Promise.all(canonicalView.map(async (m, index) => {
-            if (m.cliActivity || m.diagnostics || m.sticker) { const { cliActivity, diagnostics, sticker, ...rest } = m; m = rest; }
+            if (m.cliActivity || m.diagnostics || m.sticker || m.bubbleParts) { const { cliActivity, diagnostics, sticker, bubbleParts, ...rest } = m; m = rest; }
             if (m.images?.length) m = this.applyImageOverrides(m, media.sanitizedImages);
             if (m.role === "tool" && m.privateResultRef && !m.error) {
               let secret = secrets.get(m.privateResultRef);
@@ -3984,6 +3957,7 @@ export class Engine {
         const reactionKey = !wrapUpTurn && !combinedPhaseNotice && !state.phase &&
           !dmTurnTaskIds.size && !dmCreatedIds.size ? dmReactionKey : undefined;
         let proposal: StickerKind | undefined;
+        let proposedBubbles: string[] | undefined;
         const emptyRecoveryHint = session.phaseRole
           ? "[运行提示：上一段生成未返回正文或工具调用，不能算完成。请继续执行本阶段委派任务中尚未完成的必要工具调用与核验；已执行的操作以历史工具结果为准，不得重放；仅当全部目标完成或遇到真实阻塞需以 [BLOCKED] 交回时再汇报结论。]"
           : "[运行提示：上一段生成未返回正文或工具调用，不能算完成。根据原始授权继续：回复用户，或调用尚未执行且必要的工具；已执行的操作以历史工具结果为准，不得重放。]";
@@ -4007,7 +3981,7 @@ export class Engine {
             }
             // Each upstream retry gets a fresh decoder. Nothing from a failed attempt is committed.
             const live = dmActor ? new StickerProjection(reactionKey) : undefined;
-            const thought = live ? new StickerProjection() : undefined; // redact, never select from reasoning
+            const thought = live ? new StickerProjection(reactionKey) : undefined; // redact, never select from reasoning
             let sawText = false, streamOpen = true;
             const stream: Emit = live ? (type, data) => {
               if (!streamOpen || control.signal.aborted) return;
@@ -4035,15 +4009,15 @@ export class Engine {
             if (live) {
               const thoughtTail = thought!.finish().tail;
               if (thoughtTail) emit("thinking_delta", thoughtTail);
-              if (reply.thinking?.includes("[[r")) {
-                const projection = new StickerProjection();
+              if (reply.thinking?.includes("[[r") || reply.thinking?.includes("[[b")) {
+                const projection = new StickerProjection(reactionKey);
                 const clean = projection.push(reply.thinking) + projection.finish().tail;
                 if (clean !== reply.thinking) reply = { ...reply, thinking: clean, signature: undefined };
               }
               if (reply.opaque?.some(opaqueHasStickerText)) {
                 reply = { ...reply, opaque: reply.opaque.filter(block => !opaqueHasStickerText(block)) };
               }
-              const { tail, kind: streamedKind } = live.finish();
+              const { tail, kind: streamedKind, bubbles: streamedBubbles } = live.finish();
               if (tail) emit("text_delta", tail);
               // A nonstreaming provider has no deltas. Its final text is the authority for
               // committing a sticker; never use a preview, provisional delta or provider sticker.
@@ -4052,9 +4026,14 @@ export class Engine {
               const body = final.push(rawText);
               const cleaned = final.finish();
               reply = { ...reply, text: body + cleaned.tail };
+              const sameBubbles = (a?: string[], b?: string[]) =>
+                a === b || (!!a && !!b && a.length === b.length && a.every((item, idx) => item === b[idx]));
               // Retries keep the turn key stable for caching. A proxy can replay a previous
               // attempt's entire successful-looking frame: deliver text, never its optional picture.
               proposal = turnAttempts === 1 && !reply.calls?.length && (!sawText || cleaned.kind === streamedKind) ? cleaned.kind : undefined;
+              proposedBubbles = turnAttempts === 1 && !reply.calls?.length && (!sawText || sameBubbles(cleaned.bubbles, streamedBubbles))
+                ? cleaned.bubbles
+                : undefined;
               if (!reply.text?.trim() && !reply.calls?.length && !reply.images?.length && !reply.files?.length && !reply.preview && rawText.trim()) {
                 // A control line is never a replacement for a reply.
                 reply = { ...reply, text: "模型没有返回回复正文，请重试。", error: true };
@@ -4069,7 +4048,6 @@ export class Engine {
           } catch (e: any) {
             control.signal.throwIfAborted();
             if (isTokenBudgetTrippedError(e)) throw e;
-            void this.town?.observeUpstreamError(e).catch(() => {});
             if (e.kind === "repetitive") throw e;
             const isByteLimit =
               e?.kind === "byte_limit" ||
@@ -4350,18 +4328,20 @@ export class Engine {
         }
         dmAcknowledgement = "";
         // Strip provider metadata before both persistence and the live event.
-        if (reply.sticker) { const { sticker, ...clean } = reply; reply = clean; }
+        if (reply.sticker || reply.bubbleParts) { const { sticker, bubbleParts, ...clean } = reply; reply = clean; }
         const { finishReason: _rawFinishReason, diagnostics: _rawDiagnostics,
           deliveryReviewEnabled: _ignoredReviewPolicy, ...replyWithoutDiag } = reply;
         const dmReplyToSeq = isEmployeeDm && dmTurnUserSeq > 0 ? dmTurnUserSeq : undefined;
         const dmTopicTaskId = isEmployeeDm
           ? (dmCreatedIds.size ? (dmCreatedIds.size === 1 ? [...dmCreatedIds][0] : undefined) : dmTurnTopicTaskId ?? (dmTurnTaskIds.size === 1 ? [...dmTurnTaskIds][0] : undefined) ?? (matched.length === 1 ? matched[0].id : undefined))
           : undefined;
-        const reaction = isEmployeeDm && proposal && (!dmTopicTaskId || dmTopicTaskId === dmReactionTaskId) && !dmTurnTaskIds.size && !dmCreatedIds.size &&
+        const dmCasualEligible = isEmployeeDm && (!dmTopicTaskId || dmTopicTaskId === dmReactionTaskId) && !dmTurnTaskIds.size && !dmCreatedIds.size &&
           !state.phase && !state.steer.length && !reply.calls?.length && !reply.error && !reply.images?.length &&
           !reply.files?.length && !reply.preview && reply.role === "assistant" &&
           (!safeFinishReason || /^(stop|end_turn|complete|completed)$/i.test(safeFinishReason)) &&
-          reply.text?.trim() ? proposal : undefined;
+          Boolean(reply.text?.trim());
+        const reaction = dmCasualEligible && proposal ? proposal : undefined;
+        const bubbleParts = dmCasualEligible && !dmTopicTaskId && proposedBubbles ? proposedBubbles.map((part) => String(redact.value(part))) : undefined;
         dmReactionKey = undefined; // No follow-up after a tool call, dispatch or approval.
         if (reaction) await dmObservation;
         // Serialize the generation check with the append; a delete may commit
@@ -4385,6 +4365,7 @@ export class Engine {
             ...redactMessage(replyWithoutDiag, redact),
             ...(deliveryReviewEnabled !== undefined && { deliveryReviewEnabled }),
             ...(sticker ? { sticker } : {}),
+            ...(bubbleParts ? { bubbleParts } : {}),
             ...(safeFinishReason ? { finishReason: safeFinishReason } : {}),
             ...(replyDiagnostics ? { diagnostics: replyDiagnostics } : {}),
             agentPhase: state.phase,
@@ -4404,6 +4385,7 @@ export class Engine {
             ...reply,
             ...(savedReply.seq ? { seq: savedReply.seq, at: savedReply.at } : {}),
             ...(savedReply.sticker ? { sticker: savedReply.sticker } : {}),
+            ...(savedReply.bubbleParts ? { bubbleParts: savedReply.bubbleParts } : {}),
             ...(dmReplyToSeq ? { replyToSeq: dmReplyToSeq } : {}),
             ...(dmTopicTaskId ? { topicTaskId: dmTopicTaskId } : {}),
           },
@@ -5226,9 +5208,6 @@ export class Engine {
         if (session?.groupId && session.employeeId && !session.taskId) {
           if (!answered && !error && said) await this.groups.replied(session, session.employeeId, said, [], hop, false, undefined, inspectedHistory && !otherTool).catch(() => {});
           this.groups.changed(session.groupId);
-        }
-        if (session?.employeeId && !session.taskId && !session.groupId && !session.phaseRole && !this.closing) {
-          void this.town?.observePrivateChatEnd(session.employeeId, townPrivateUserText).catch(() => {});
         }
       }
     }

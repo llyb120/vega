@@ -30,16 +30,7 @@ import { markSeen, seenSeq } from "./seen.js";
 import PressMention from "./PressMention.vue";
 import { getGroupDrafts, persistGroupDraftsSoon } from "./group-drafts.js";
 import { createGroupMapModeController, groupMapUserKey } from "./group-map-pref.js";
-import {
-  createGroupStageModeController,
-  createOfficeStyleController,
-  loadTownStripCollapsed,
-  saveTownStripCollapsed,
-} from "./town-stage-pref.js";
 import { theme } from "./theme.js";
-import { chainTasks } from "../../shared/task-chain";
-import { needsAttention } from "./task-status";
-import { stopTaskFeedbackMessage } from "./stop-task-state.js";
 import { useOutbox, sharedOutboxStore } from "./use-outbox.js";
 import { useStickBottom } from "./use-stick-bottom.js";
 import { mentionSignature } from "./markdown.js";
@@ -47,9 +38,6 @@ import { openImageLightbox } from "./image-lightbox.js";
 import { commandTextForBot, isImeEvent, hasActionModifier } from "./mention.js";
 import { foldDeliveryVersionMessages } from "../../shared/delivery-version-history";
 
-const GroupPixelTown = defineVaporAsyncComponent(() => import("./GroupPixelTown.vue"));
-const TownStreetStrip = defineVaporAsyncComponent(() => import("./TownStreetStrip.vue"));
-const TaskDetail = defineVaporAsyncComponent(() => import("./TaskDetail.vue"));
 const EmployeeCapabilities = defineVaporAsyncComponent(() => import("./EmployeeCapabilities.vue"));
 
 // One group chat (or, without groupId, the form that creates one). Live updates arrive as `revision` bumps.
@@ -64,11 +52,9 @@ const props = defineProps({
   selectedTask: Object,
   myEmployees: Array,
   revision: Number,
-  townEvent: Object,
-  employeeEvent: Object,
   active: { type: Boolean, default: true },
 });
-const emit = defineEmits(["changed", "created", "closed", "open-employee", "open-task", "inspect", "cancel", "read", "task-change", "open-browser", "open-settings", "town-subscribe", "employee-created"]);
+const emit = defineEmits(["changed", "created", "closed", "open-employee", "open-task", "inspect", "cancel", "read", "task-change", "open-browser", "open-settings", "employee-created"]);
 
 // Work panel: side-by-side from 768px (GroupWork stops overlaying); drawers stay closed until opened.
 const roomy = () => typeof matchMedia === "function" && matchMedia("(min-width: 768px)").matches;
@@ -278,7 +264,6 @@ const mentionPeople = computed(() => {
   lastMentionList = next;
   return next;
 });
-const pixelTownRef = ref(null);
 provide("mentions", { people: mentionPeople, open: (id) => openGroupMemberChat(id) });
 
 // Authors carry ids and names; avatars Map is passed directly to ChatMessage without shallow-copying message rows.
@@ -958,7 +943,7 @@ function triggerRevisionRefresh() {
   lastRevisionRunAt = Date.now();
   void run(() => load(false, { incremental: true }));
   const hasWaitingTask = Object.values(taskStatus.value || {}).includes("waiting");
-  if (refreshWorkPending && (work.value || stageMode.value === "town" || hasWaitingTask)) void run(loadWork);
+  if (refreshWorkPending && (work.value || hasWaitingTask)) void run(loadWork);
   refreshWorkPending = false;
 }
 
@@ -1482,10 +1467,6 @@ function selectBot(employeeId) {
 function openGroupMemberChat(employeeId) {
   if (!employeeId || !group.value?.employees?.some((e) => e.id === employeeId)) return;
   panel.value = false;
-  if (stageMode.value === "town") {
-    pixelTownRef.value?.openNpcDrawer?.(employeeId);
-    return;
-  }
   focusBot(employeeId);
 }
 function toggleMapFullscreen() {
@@ -1559,12 +1540,12 @@ function openTask(message, taskId, target) {
   });
 }
 
-// 工作面板: the group's tasks by member, fetched when work panel is open or pixel town stage is active.
+// 工作面板: the group's tasks by member, fetched when work panel is open.
 let workReq = 0;
 const workReads = liveRead(fetchWork);
 function loadWork() { return workReads(props.groupId); }
 async function fetchWork(signal) {
-  if (!props.groupId || (!work.value && stageMode.value !== "town")) return;
+  if (!props.groupId || !work.value) return;
   const id = props.groupId;
   const req = ++workReq;
   workLoading.value = true;
@@ -1660,7 +1641,7 @@ watch([work, () => props.groupId], ([open, id]) => {
 watch(
   () => [props.groupId, Object.values(taskStatus.value || {}).filter((st) => st === "waiting").length],
   ([id, waitingCount]) => {
-    if (id && waitingCount > 0 && !work.value && stageMode.value !== "town" && (props.myEmployees || []).length) {
+    if (id && waitingCount > 0 && !work.value && (props.myEmployees || []).length) {
       void run(loadWork);
     }
   },
@@ -1700,166 +1681,13 @@ function onGroupCredentialSubmitted(res) {
   void run(loadWork);
   emit("changed");
 }
-
-async function onTownCredentialSubmitted(res) {
-  onGroupCredentialSubmitted(res);
-  await loadTownTaskDetail();
-}
 watch(() => props.revision, () => { scheduleRevisionRefresh(); });
 watch([viewMode, historyKey], () => { error.value = ""; });
 
-// Modern Office Studio full-screen primary stage ("town" default vs "classic"), per-user style pref & TaskDetail modal overlay.
-const stageModePref = createGroupStageModeController(props.user);
-const officeStylePref = createOfficeStyleController(props.user);
-const stageMode = ref(stageModePref.getMode());
-const officeStyle = ref(officeStylePref.getStyle());
-const stripCollapsed = ref(loadTownStripCollapsed(props.user));
-
-function setOfficeStyle(nextStyle) {
-  officeStyle.value = officeStylePref.selectStyle(nextStyle, props.user);
-}
-
-function setStageMode(nextMode) {
-  const mode = stageModePref.selectMode(nextMode, props.user);
-  stageMode.value = mode;
-  if (mode === "town") {
-    panel.value = false;
-  } else {
-    closeTownTask();
-  }
-}
-
-function toggleStageMode() {
-  setStageMode(stageMode.value === "town" ? "classic" : "town");
-}
-
-function toggleStripCollapsed() {
-  stripCollapsed.value = !stripCollapsed.value;
-  saveTownStripCollapsed(props.user, stripCollapsed.value);
-}
-
-watch(() => groupMapUserKey(props.user), () => {
-  stageMode.value = stageModePref.syncUser(props.user);
-  officeStyle.value = officeStylePref.syncUser(props.user);
-  stripCollapsed.value = loadTownStripCollapsed(props.user);
-}, { flush: "sync" });
-
-watch(() => props.groupId, (id) => {
-  stageMode.value = stageModePref.syncGroup(props.user);
-  officeStyle.value = officeStylePref.syncGroup(props.user);
+watch(() => props.groupId, () => {
   groupArtifactFocus.value = null;
-  closeTownTask();
   closeCapabilities();
-  if (id && stageMode.value === "town") void run(loadWork);
 });
-
-watch([stageMode, () => props.groupId], ([mode, id]) => {
-  if (id && mode === "town") void run(loadWork);
-}, { immediate: true });
-
-watch(
-  [() => props.groupId, () => props.active, stageMode, stripCollapsed],
-  ([id, isActive, mode, collapsed]) => {
-    const wantTown = !!id && isActive && (mode === "town" || !collapsed);
-    emit("town-subscribe", wantTown ? id : "none");
-  },
-  { immediate: true },
-);
-
-// Town TaskDetail modal overlay (used when clicking urgent [!], Board, NPC Drawer, Trophy or Street Strip alerts)
-const townTaskKey = ref(null); // { employeeId, taskId, title?, returnLabel? }
-const townTaskDetail = ref(null);
-const townTaskLoading = ref(false);
-const townTaskError = ref("");
-let townTaskReq = 0;
-
-const townTaskChainTasks = computed(() => {
-  if (!townTaskDetail.value?.chainId || !townTaskKey.value) return [];
-  const memberTasks = (workMembers.value || []).find((m) => m.id === townTaskKey.value.employeeId)?.tasks || [];
-  const merged = new Map(memberTasks.map((t) => [t.id, t]));
-  merged.set(townTaskDetail.value.id, townTaskDetail.value);
-  return chainTasks([...merged.values()], townTaskDetail.value.chainId);
-});
-
-const townTaskOwned = computed(() =>
-  Boolean(townTaskKey.value && (workMembers.value || []).some((m) => m.mine && m.id === townTaskKey.value.employeeId)),
-);
-
-const townTaskPath = (key) =>
-  `/groups/${encodeURIComponent(props.groupId)}/tasks/${encodeURIComponent(key.employeeId)}/${encodeURIComponent(key.taskId)}`;
-
-const townDetails = liveRead(fetchTownDetail);
-function loadTownTaskDetail() {
-  return townDetails(townTaskKey.value ? townTaskPath(townTaskKey.value) : "");
-}
-async function fetchTownDetail(signal) {
-  const key = townTaskKey.value;
-  const req = ++townTaskReq;
-  if (!key || !props.groupId) {
-    townTaskDetail.value = null;
-    townTaskError.value = "";
-    townTaskLoading.value = false;
-    return;
-  }
-  const existing = (workMembers.value || []).find((m) => m.id === key.employeeId)?.tasks?.find((t) => t.id === key.taskId);
-  if (existing && (!townTaskDetail.value || townTaskDetail.value.id !== key.taskId)) {
-    townTaskDetail.value = existing;
-  }
-  townTaskLoading.value = true;
-  townTaskError.value = "";
-  try {
-    const task = await props.api(townTaskPath(key), "GET", undefined, { signal, priority: "high" });
-    if (!signal.aborted && req === townTaskReq && townTaskKey.value?.taskId === key.taskId) {
-      townTaskDetail.value = task;
-    }
-  } catch (e) {
-    if (!signal.aborted && req === townTaskReq) {
-      townTaskError.value = e?.message || "加载任务详情失败";
-      if ([403, 404].includes(e?.status)) closeTownTask();
-    }
-  } finally {
-    if (req === townTaskReq) townTaskLoading.value = false;
-  }
-}
-
-function openTownTask(selection) {
-  if (!selection?.taskId) return;
-  let employeeId = selection.employeeId;
-  if (!employeeId) {
-    const ownerMember = (workMembers.value || []).find((m) => (m.tasks || []).some((t) => t.id === selection.taskId));
-    employeeId = ownerMember?.id;
-  }
-  if (!employeeId && selection.message?.author?.kind === "employee") {
-    employeeId = selection.message.author.id;
-  }
-  if (!employeeId) {
-    const meta = taskMeta.value[selection.taskId] || workTaskLookup.value.get(selection.taskId);
-    employeeId = meta?.employeeId;
-  }
-  if (!employeeId) {
-    error.value = "未找到该任务对应的热心市民";
-    return;
-  }
-  const returnLabel = typeof selection.returnLabel === "string"
-    ? selection.returnLabel
-    : (selection.preserveReturn ? (townTaskKey.value?.returnLabel || "") : "");
-  const artifactTarget = selection?.target?.view === "artifacts"
-    ? { ...selection.target, taskId: selection.taskId, tick: ++groupArtifactFocusSeq }
-    : null;
-  townTaskKey.value = { employeeId, taskId: selection.taskId, title: selection.title || "", returnLabel, artifactTarget };
-  void loadTownTaskDetail();
-}
-
-function openTownAlertByEmployee(employeeId) {
-  if (!employeeId) return;
-  const member = (workMembers.value || []).find((m) => m.id === employeeId);
-  const urgent = (member?.tasks || []).find((t) => needsAttention(t.status)) || member?.tasks?.[0];
-  if (urgent) {
-    openTownTask({ employeeId, taskId: urgent.id, title: taskDisplayTitle(urgent) });
-  } else {
-    selectBot(employeeId);
-  }
-}
 
 const capBot = ref(null);
 function openCapabilities(bot) {
@@ -1894,88 +1722,14 @@ watch(
   },
 );
 
-function closeTownTask() {
-  townDetails.cancel();
-  townTaskReq++;
-  townTaskKey.value = null;
-  townTaskDetail.value = null;
-  townTaskError.value = "";
-  townTaskLoading.value = false;
-}
-
-async function controlTownTask(action, text) {
-  const key = townTaskKey.value;
-  const isAttentionAction = action === "approve" || action === "reject" || action === "answer";
-  if (!key || readonly.value || !(townTaskDetail.value?.canControl || (isAttentionAction && townTaskDetail.value?.canApprove))) return false;
-  if (action === "remove" && !confirm("永久删除此任务记录？")) return false;
-  if (action === "redispatch" && !confirm("重新派发为新任务？此前外部操作不会回滚。")) return false;
-  if (action === "seal" && !confirm("封存此任务？封存后不能再恢复、续做或重新派发，只能查看或删除。")) return false;
-  townTaskError.value = "";
-  try {
-    const result = await props.api(townTaskPath(key), "POST", {
-      action: action === "reject" ? "approve" : action,
-      ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}),
-      ...(action === "answer" && text?.assistChoice ? { text: text.text, assistChoice: text.assistChoice } : action === "annotate" ? { review: text } : action === "rename_chain" ? { chainTitle: text } : text ? { text } : {}),
-      ...(action === "redispatch" ? { confirmed: true } : {}),
-      ...(action === "seal" ? { manual: true } : {}),
-    });
-    if (action === "stop") {
-      showNotice(stopTaskFeedbackMessage(result));
-    }
-    if (townTaskKey.value?.taskId === key.taskId) {
-      if (action === "remove") closeTownTask();
-      else if (action === "redispatch" && result?.id) openTownTask({ employeeId: key.employeeId, taskId: result.id, preserveReturn: true });
-      else await loadTownTaskDetail();
-    }
-    void run(loadWork);
-    return action === "annotate" ? result : true;
-  } catch (e) {
-    if (action === "annotate") throw e;
-    if (!e?.aborted) townTaskError.value = e?.message || (action === "stop" ? "停止任务失败，请稍后重试" : "操作失败");
-    return false;
-  }
-}
-
-function selectTownChainTask(taskId) {
-  const member = (workMembers.value || []).find((m) => (m.tasks || []).some((t) => t.id === taskId));
-  openTownTask({ employeeId: member?.id || townTaskKey.value?.employeeId, taskId, preserveReturn: true });
-}
-
-watch(workMembers, (next, previous) => {
-  const key = townTaskKey.value;
-  if (!key) return;
-  const summary = (members) => members.find(m => m.id === key.employeeId)?.tasks?.find(t => t.id === key.taskId);
-  if (JSON.stringify(summary(next)) !== JSON.stringify(summary(previous))) void loadTownTaskDetail();
-});
-
-watch(topic, (sel) => {
-  if (sel?.taskId && stageMode.value === "town") {
-    openTownTask(sel);
-  }
-});
-
-function onStageShortcut(event) {
+function onCapKeydown(event) {
   if (!props.groupId || !props.active || isImeEvent(event)) return;
-  if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && String(event.key).toLowerCase() === "w") {
-    event.preventDefault();
-    event.stopPropagation();
-    toggleStageMode();
-    return;
-  }
   if (event.key === "Escape" && capBot.value) {
     if (typeof document !== "undefined" && document.querySelector(".group-cap-modal .skill-detail")) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     event.stopPropagation();
     closeCapabilities();
-    return;
-  }
-  if (event.key === "Escape" && townTaskKey.value) {
-    if (typeof document !== "undefined" && document.querySelector(".vega-lightbox, .annotation-dialog[open], .town-task-modal [role='menu']")) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    event.stopPropagation();
-    closeTownTask();
   }
 }
 
@@ -1999,7 +1753,7 @@ watch(() => props.active, async (isActive, wasActive) => {
     if (props.groupId && !history.value) {
       pendingInactiveRefresh = false;
       void run(() => load(false));
-      if (work.value || stageMode.value === "town") void run(loadWork);
+      if (work.value) void run(loadWork);
     } else if (pendingInactiveRefresh || summaryLast > loadedLast) {
       pendingInactiveRefresh = false;
       triggerRevisionRefresh();
@@ -2015,7 +1769,7 @@ onMounted(() => {
   document.addEventListener("visibilitychange", visibility);
   window.addEventListener("pageshow", visibility);
   window.addEventListener("focus", onGroupFocus);
-  window.addEventListener("keydown", onStageShortcut, true);
+  window.addEventListener("keydown", onCapKeydown, true);
   if (props.groupId) void run(() => load(false));
   else void loadDirectory();
 });
@@ -2027,8 +1781,6 @@ onBeforeUnmount(() => {
   readReceipts.cancel();
   historyRequest++;
   workReq++;
-  townDetails.cancel();
-  townTaskReq++;
   clearAllStoppingIds();
   clearTimeout(errorTimer);
   clearTimeout(noticeTimer);
@@ -2038,12 +1790,11 @@ onBeforeUnmount(() => {
   window.removeEventListener("pageshow", visibility);
   window.removeEventListener("focus", onGroupFocus);
   document.removeEventListener("keydown", onPanelKeydown, true);
-  window.removeEventListener("keydown", onStageShortcut, true);
-  emit("town-subscribe", "none");
+  window.removeEventListener("keydown", onCapKeydown, true);
 });
 </script>
 <template>
-  <section class="group-workspace" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'">
+  <section class="group-workspace">
     <template v-if="!groupId">
       <PageHeader title="发起群聊" subtitle="与同事和热心市民一起协作，在群里 @ 对应成员即可请对方回应。" back="返回" @back="emit('cancel')" />
       <div class="page-scroll create-page">
@@ -2061,57 +1812,17 @@ onBeforeUnmount(() => {
       </div>
     </template>
     <template v-else>
-      <div v-if="stageMode === 'town'" class="town-stage-wrap">
-        <GroupPixelTown
-          ref="pixelTownRef"
-          :api="api"
-          :csrf="csrf"
-          :user="user"
-          :group="displayGroup"
-          :group-id="groupId"
-          :my-employees="myEmployees"
-          :office-style="officeStyle"
-          :work-members="workMembers"
-          :work-loading="workLoading"
-          :messages="mergedRows"
-          :avatars="avatars"
-          :task-status="taskStatus"
-          :work-task-lookup="workTaskLookup"
-          :town-event="townEvent"
-          :employee-event="employeeEvent"
-          :readonly="readonly"
-          :active="active && stageMode === 'town'"
-          :task-detail-open="Boolean(townTaskKey || capBot)"
-          @switch-classic="setStageMode('classic')"
-          @update:office-style="setOfficeStyle"
-          @open-panel="panel = !panel"
-          @open-task="openTownTask"
-          @open-capabilities="openCapabilities"
-          @open-employee="openGroupMemberChat($event)"
-          @open-private-employee="emit('open-employee', $event)"
-          @refresh-group="run(() => load(false, { incremental: true }))"
-          @refresh-work="run(loadWork)"
-          @notice="showNotice"
-          @error="error = $event"
-        />
-        <p v-if="error" class="town-banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
-        <p v-if="notice" class="town-banner notice" role="status"><span>{{ notice }}</span><button class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
-      </div>
-      <template v-else>
-        <PageHeader :title="groupDisplayName || '群聊'" :subtitle="group ? `${group.users.length} 位用户 · ${group.employees.length} 位热心市民` : ''">
-          <template #title-extra><span v-if="group" class="header-avatar"><GroupAvatar :group="group" /></span></template>
-          <button type="button" class="sm town-enter-btn" aria-label="进入全屏工作室" title="进入全屏工作室 (Alt+W)" @click="setStageMode('town')"><Icon name="home" :size="15" /><span class="hide-mobile">工作室空间</span></button>
-          <button type="button" class="sm" :class="{ active: panel }" :aria-expanded="panel" aria-label="群成员与公告" title="群成员与公告" @click="panel = !panel"><Icon name="users" :size="15" /><span class="hide-mobile">群成员与公告</span></button>
-          <button type="button" class="sm" :class="{ active: work && workMode === 'territory' }" :aria-expanded="work && workMode === 'territory'" aria-label="疆域图" title="疆域图" @click="toggleWork"><Icon name="globe" :size="15" /><span class="hide-mobile">疆域图</span></button>
-          <button type="button" class="sm" :class="{ active: work && workMode === 'star' }" :aria-expanded="work && workMode === 'star'" aria-label="星空图" title="星空图" @click="toggleStarMap"><Icon name="sparkles" :size="15" /><span class="hide-mobile">星空图</span></button>
-          <button type="button" class="sm" :class="{ active: work && workMode === 'list' }" :aria-expanded="work && workMode === 'list'" aria-label="任务面板" title="传统任务面板" @click="toggleTaskPanel"><Icon name="tasks" :size="15" /><span class="hide-mobile">任务面板</span></button>
-        </PageHeader>
-        <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
-        <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
-      </template>
-      <div class="group-body" :class="{ 'town-overlay-host': stageMode === 'town' }">
+      <PageHeader :title="groupDisplayName || '群聊'" :subtitle="group ? `${group.users.length} 位用户 · ${group.employees.length} 位热心市民` : ''">
+        <template #title-extra><span v-if="group" class="header-avatar"><GroupAvatar :group="group" /></span></template>
+        <button type="button" class="sm" :class="{ active: panel }" :aria-expanded="panel" aria-label="群成员与公告" title="群成员与公告" @click="panel = !panel"><Icon name="users" :size="15" /><span class="hide-mobile">群成员与公告</span></button>
+        <button type="button" class="sm" :class="{ active: work && workMode === 'territory' }" :aria-expanded="work && workMode === 'territory'" aria-label="疆域图" title="疆域图" @click="toggleWork"><Icon name="globe" :size="15" /><span class="hide-mobile">疆域图</span></button>
+        <button type="button" class="sm" :class="{ active: work && workMode === 'star' }" :aria-expanded="work && workMode === 'star'" aria-label="星空图" title="星空图" @click="toggleStarMap"><Icon name="sparkles" :size="15" /><span class="hide-mobile">星空图</span></button>
+        <button type="button" class="sm" :class="{ active: work && workMode === 'list' }" :aria-expanded="work && workMode === 'list'" aria-label="任务面板" title="传统任务面板" @click="toggleTaskPanel"><Icon name="tasks" :size="15" /><span class="hide-mobile">任务面板</span></button>
+      </PageHeader>
+      <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
+      <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
+      <div class="group-body">
         <section
-          v-if="stageMode === 'classic'"
           class="group-chat"
           :class="{ 'with-work': work && !!group && !panel, collapsed: mapFullscreen && mapMode, 'is-dragging': dragging && !readonly }"
           @dragenter="!readonly && dragenter($event)"
@@ -2119,21 +1830,6 @@ onBeforeUnmount(() => {
           @dragleave="!readonly && dragleave($event)"
           @drop="!readonly && drop($event)"
         >
-          <TownStreetStrip
-            :api="api"
-            :user="user"
-            :group-id="groupId"
-            :group-name="groupDisplayName"
-            :office-style="officeStyle"
-            :town-event="townEvent"
-            :collapsed="stripCollapsed"
-            :active="active && !(mapFullscreen && mapMode)"
-            :initial-citizen-count="displayGroup?.employees?.length || 0"
-            @toggle-collapse="toggleStripCollapsed"
-            @enter-town="setStageMode('town')"
-            @select-npc="selectBot"
-            @select-alert="openTownAlertByEmployee"
-          />
           <nav v-if="topic" class="group-chat-tabs" aria-label="群聊视图">
             <button type="button" :aria-pressed="!activeTopic && !activeBotId" :aria-busy="historyLoading && switching && !historyKey" @click="chooseView('main')">{{ historyLoading && switching && !historyKey ? '加载主聊天…' : '主聊天' }}</button>
             <button type="button" class="topic-tab" :aria-pressed="activeTopic?.taskId === topic.taskId" :aria-busy="historyLoading && switching && historyKey.startsWith('topic:')" :title="topicTitle" @click="chooseView('topic')"><span>{{ historyLoading && switching && historyKey.startsWith('topic:') ? '加载话题…' : '话题' }}</span><span v-if="topicTitle" class="topic-title">{{ topicTitle }}</span></button>
@@ -2290,17 +1986,14 @@ onBeforeUnmount(() => {
             <p class="composer-hint">{{ activeTopic ? '发送到当前任务话题，同步显示在主聊天 · # 引用任务 · /new 用新任务执行' : activeBot ? `直达「${activeBot.name}」治所 · 发送自动 @ · /new 用新任务执行` : '回复消息、@ 热心市民或 # 引用任务 · /new 用新任务执行 · 支持拖拽/粘贴附件' }} · Enter 发送 · Shift + Enter 换行</p>
           </form>
         </section>
-        <template v-if="stageMode === 'classic'">
-          <GroupWork v-if="work && group" :active="active && stageMode === 'classic'" :group="group" :members="workMembers" :loading="workLoading" :api="api" :csrf="csrf" :group-id="groupId" :focus="taskFocus" :artifact-focus="groupArtifactFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" :map-kind="workMode" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @notice="showNotice" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
-        </template>
+        <GroupWork v-if="work && group" :active="active" :group="group" :members="workMembers" :loading="workLoading" :api="api" :csrf="csrf" :group-id="groupId" :focus="taskFocus" :artifact-focus="groupArtifactFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" :map-kind="workMode" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @notice="showNotice" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
         <div
           v-if="panel && group"
           class="group-panel-backdrop"
-          :class="{ 'over-town': stageMode === 'town' }"
           aria-hidden="true"
           @click="panel = false"
         ></div>
-        <aside v-if="panel && group" class="group-panel" :class="{ 'over-town': stageMode === 'town' }" aria-label="群成员与公告">
+        <aside v-if="panel && group" class="group-panel" aria-label="群成员与公告">
           <div class="panel-head">
             <h3>群成员与公告</h3>
             <button type="button" class="icon sm" aria-label="关闭群成员面板" title="关闭 (Esc)" @click="panel = false"><Icon name="close" :size="14" /></button>
@@ -2393,87 +2086,15 @@ onBeforeUnmount(() => {
           </section>
         </aside>
       </div>
-      <div v-if="townTaskKey" class="town-task-backdrop" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="presentation" @click.self="closeTownTask">
-        <section class="town-task-modal" role="dialog" aria-modal="true" aria-label="任务详情与战术支援">
-          <header class="town-task-head">
-            <div class="town-task-title">
-              <button
-                v-if="townTaskKey.returnLabel"
-                type="button"
-                class="sm ghost town-task-back-btn"
-                :aria-label="townTaskKey.returnLabel"
-                :title="`${townTaskKey.returnLabel} (Esc)`"
-                @click="closeTownTask"
-              >
-                <Icon name="back" :size="14" />
-                <span>{{ townTaskKey.returnLabel }}</span>
-              </button>
-              <span v-else aria-hidden="true">📜</span>
-              <h3>{{ townTaskDetail ? taskDisplayTitle(townTaskDetail) : (townTaskKey.title || "任务详情") }}</h3>
-            </div>
-            <div class="town-task-head-actions">
-              <button
-                v-if="townTaskOwned"
-                type="button"
-                class="sm ghost"
-                @click="emit('open-task', { employeeId: townTaskKey.employeeId, taskId: townTaskKey.taskId })"
-              >
-                <Icon name="external" :size="13" />
-                <span>在市民页打开</span>
-              </button>
-              <button
-                type="button"
-                class="icon sm"
-                :aria-label="townTaskKey.returnLabel || '关闭任务详情'"
-                :title="townTaskKey.returnLabel ? `${townTaskKey.returnLabel} (Esc)` : '关闭 (Esc)'"
-                @click="closeTownTask"
-              >
-                <Icon name="close" :size="15" />
-              </button>
-            </div>
-          </header>
-          <p v-if="townTaskError" class="banner error" role="alert">
-            <span>{{ townTaskError }}</span>
-            <button type="button" class="sm" :disabled="townTaskLoading" @click="loadTownTaskDetail">重试</button>
-          </p>
-          <div class="town-task-body">
-            <div v-if="townTaskLoading && !townTaskDetail" class="town-task-loading">正在加载任务详情…</div>
-            <TaskDetail
-              v-else-if="townTaskDetail"
-              :task="townTaskDetail"
-              :chain-tasks="townTaskChainTasks"
-              :act="controlTownTask"
-              :readonly="!townTaskDetail.canControl || readonly"
-              :can-approve="!!townTaskDetail.canApprove && !readonly"
-              :employee-id="townTaskKey.employeeId"
-              :group-id="groupId"
-              :api="api"
-              :csrf="csrf"
-              :can-open-browser="true"
-              :can-operate-browser="!!townTaskDetail.canOperateBrowser && !readonly"
-              :can-open-all-tabs="townTaskOwned"
-              :can-submit-credential="townTaskOwned && !!townTaskDetail.canSubmitCredential && !readonly"
-              :artifact-target="townTaskKey.artifactTarget"
-              :loading-artifacts="townTaskLoading"
-              @inspect="emit('inspect', { employeeId: townTaskKey.employeeId, taskId: townTaskKey.taskId, session: $event })"
-              @select-task="selectTownChainTask"
-              @quote-task="quoteTask({ ...$event, memberId: townTaskKey.employeeId }); closeTownTask()"
-              @open-browser="emit('open-browser', $event)"
-              @open-settings="emit('open-settings', $event)"
-              @credential-submitted="onTownCredentialSubmitted"
-            />
-          </div>
-        </section>
-      </div>
-      <div v-if="capBot" class="town-task-backdrop group-cap-backdrop" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="presentation" @click.self="closeCapabilities">
-        <section class="town-task-modal group-cap-modal" role="dialog" aria-modal="true" :aria-label="capBot.name + ' 工作原则、技能与 MCP 配置'">
-          <header class="town-task-head">
-            <div class="town-task-title">
+      <div v-if="capBot" class="group-cap-backdrop" :data-cap-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="presentation" @click.self="closeCapabilities">
+        <section class="group-cap-modal" role="dialog" aria-modal="true" :aria-label="capBot.name + ' 工作原则、技能与 MCP 配置'">
+          <header class="group-cap-head">
+            <div class="group-cap-title">
               <span class="cap-modal-avatar"><EmployeeAvatar :employee-id="capBot.id" :name="capBot.name" :avatar="capBot.avatar" /></span>
               <h3>{{ capBot.name }} · 工作原则 / 技能 / MCP</h3>
               <span v-if="!capBot.mine" class="badge">{{ capBot.ownerName ? capBot.ownerName + '的热心市民' : '群管理员协作' }}</span>
             </div>
-            <div class="town-task-head-actions">
+            <div class="group-cap-head-actions">
               <button
                 v-if="capBot.mine && !readonly"
                 type="button"
@@ -2492,7 +2113,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </header>
-          <div class="town-task-body group-cap-body">
+          <div class="group-cap-body">
             <EmployeeCapabilities
               :key="groupId + ':' + capBot.id"
               :api="api"
@@ -2518,30 +2139,16 @@ onBeforeUnmount(() => {
 .group-cred-body { flex: 1 1 auto; min-height: 0; min-width: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 8px; }
 .group-cred-q { flex: none; margin: 0; padding: 0 2px; color: var(--text-2); font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-height: 90px; overflow-y: auto; }
 @media (max-width: 767px) { .group-cred-dock { width: calc(100% - 16px); margin: 0 8px 6px; } }
-.town-stage-wrap { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
-.town-banner { position: absolute; top: 56px; left: 50%; z-index: 44; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border: 1px solid rgba(15, 23, 42, 0.1); border-radius: 999px; font-size: 12px; font-weight: 600; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14); backdrop-filter: blur(12px) saturate(140%); }
-.town-banner.error { background: rgba(254, 242, 242, 0.94); color: #b91c1c; border-color: rgba(220, 38, 38, 0.34); }
-.town-banner.notice { background: rgba(255, 255, 255, 0.9); color: #15181e; }
-[data-town-theme="dark"] .town-banner.notice { background: rgba(18, 24, 41, 0.9); color: #eef2ff; border-color: rgba(148, 174, 240, 0.2); box-shadow: 0 10px 30px rgba(2, 5, 14, 0.52); }
-.town-enter-btn { border-color: rgba(40, 96, 225, 0.3) !important; background: var(--accent-soft) !important; color: var(--accent-text) !important; font-weight: 600; }
-[data-town-theme="dark"] .town-enter-btn { border-color: rgba(122, 162, 255, 0.36) !important; background: rgba(122, 162, 255, 0.16) !important; color: #c7d9ff !important; }
-.group-body.town-overlay-host { flex: 0; min-height: 0; }
-.group-panel.over-town { position: absolute; top: 0; right: 0; bottom: 0; z-index: 52; box-shadow: -12px 0 36px rgba(15, 23, 42, 0.22); }
-.town-task-backdrop { position: fixed; inset: 0; z-index: 64; display: grid; place-items: center; padding: 18px; background: rgba(15, 23, 42, 0.36); backdrop-filter: blur(10px); }
-.town-task-backdrop[data-town-theme="dark"] { background: rgba(5, 8, 18, 0.64); }
-.town-task-modal { display: flex; flex-direction: column; width: min(880px, 100%); max-height: min(88vh, 790px); overflow: hidden; border: 1px solid rgba(15, 23, 42, 0.1); border-radius: 18px; background: var(--surface); color: var(--text); box-shadow: 0 24px 68px rgba(15, 23, 42, 0.2), 0 4px 16px rgba(15, 23, 42, 0.06); }
-.town-task-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid rgba(15, 23, 42, 0.08); background: rgba(248, 250, 252, 0.92); color: #15181e; }
-[data-town-theme="dark"] .town-task-modal { border-color: rgba(148, 174, 240, 0.18); box-shadow: 0 28px 72px rgba(2, 5, 14, 0.68); }
-[data-town-theme="dark"] .town-task-head { background: rgba(15, 20, 36, 0.94); color: #eef2ff; border-bottom-color: rgba(148, 174, 240, 0.14); }
-.town-task-title { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
-.town-task-title h3 { margin: 0; font-size: 14.5px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.town-task-back-btn { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 0 10px 0 6px; border: 1px solid rgba(15, 23, 42, 0.12); border-radius: 999px; background: rgba(255, 255, 255, 0.86); color: #1f2937; font-size: 12.5px; font-weight: 600; white-space: nowrap; }
-.town-task-back-btn:hover { border-color: rgba(40, 96, 225, 0.35); background: #ffffff; color: #1c4cbc; }
-[data-town-theme="dark"] .town-task-back-btn { border-color: rgba(148, 174, 240, 0.22); background: rgba(30, 41, 66, 0.85); color: #e2e8f0; }
-[data-town-theme="dark"] .town-task-back-btn:hover { border-color: rgba(122, 162, 255, 0.48); background: rgba(40, 56, 90, 0.95); color: #ffffff; }
-.town-task-head-actions { display: flex; align-items: center; gap: 6px; flex: none; }
-.town-task-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
-.town-task-loading { padding: 36px; text-align: center; color: var(--muted); font-size: 13px; }
+.group-cap-backdrop { position: fixed; inset: 0; z-index: 68; display: grid; place-items: center; padding: 18px; background: rgba(15, 23, 42, 0.36); backdrop-filter: blur(10px); }
+.group-cap-backdrop[data-cap-theme="dark"] { background: rgba(5, 8, 18, 0.64); }
+.group-cap-modal { display: flex; flex-direction: column; width: min(960px, 100%); max-height: min(88vh, 790px); overflow: hidden; border: 1px solid rgba(15, 23, 42, 0.1); border-radius: 18px; background: var(--surface); color: var(--text); box-shadow: 0 24px 68px rgba(15, 23, 42, 0.2), 0 4px 16px rgba(15, 23, 42, 0.06); }
+.group-cap-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid rgba(15, 23, 42, 0.08); background: rgba(248, 250, 252, 0.92); color: #15181e; }
+.group-cap-backdrop[data-cap-theme="dark"] .group-cap-modal { border-color: rgba(148, 174, 240, 0.18); box-shadow: 0 28px 72px rgba(2, 5, 14, 0.68); }
+.group-cap-backdrop[data-cap-theme="dark"] .group-cap-head { background: rgba(15, 20, 36, 0.94); color: #eef2ff; border-bottom-color: rgba(148, 174, 240, 0.14); }
+.group-cap-title { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
+.group-cap-title h3 { margin: 0; font-size: 14.5px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-cap-head-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.group-cap-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; padding: 0; }
 .group-workspace :deep(.page-header .actions button.active) { border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)); background: var(--accent-soft); color: var(--accent-text); }
 .group-workspace :deep(.page-header .actions button.active:hover:not(:disabled)) { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 78%, var(--accent) 22%); color: var(--accent-text); }
 .header-avatar { display: inline-grid; width: 24px; height: 24px; border-radius: 6px; overflow: hidden; }
@@ -2646,9 +2253,6 @@ onBeforeUnmount(() => {
 .member-cap-btn { flex: none; gap: 3px; height: 24px; padding: 0 7px; font-size: 11px; white-space: nowrap; }
 .member-collab-btn { flex: none; gap: 3px; height: 24px; padding: 0 7px; font-size: 11px; white-space: nowrap; color: var(--muted); }
 .member-collab-btn.active { color: var(--accent-text); background: var(--accent-soft); }
-.group-cap-backdrop { z-index: 68; }
-.group-cap-modal { width: min(960px, 100%); }
-.group-cap-body { padding: 0; }
 .group-cap-body :deep(.capabilities) { padding: 16px 20px 24px; }
 .cap-modal-avatar { display: inline-grid; flex: none; width: 24px; height: 24px; overflow: hidden; border-radius: 7px; background: var(--accent-soft); }
 button.member-name { cursor: pointer; }
@@ -2669,7 +2273,6 @@ legend { padding: 0 4px; color: var(--text-2); font-size: 12px; }
   .group-workspace { position: relative; }
 }
 @media (max-width: 767px) {
-  .town-banner { top: calc(max(8px, env(safe-area-inset-top, 0px)) + 96px); max-width: calc(100vw - 24px); }
   .chat-column { padding: 12px 12px 4px; }
   .replying-bar { width: calc(100% - 16px); margin: 0 8px 6px; }
   .chat-composer { width: calc(100% - 16px); margin: 0 8px max(8px, env(safe-area-inset-bottom, 0px)); border-radius: 12px; }
@@ -2685,9 +2288,6 @@ legend { padding: 0 4px; color: var(--text-2); font-size: 12px; }
     backdrop-filter: blur(2px);
     animation: fade-in .15s ease;
   }
-  [data-town-theme="dark"] .group-panel-backdrop {
-    background: rgba(4, 7, 16, 0.56);
-  }
   .group-panel {
     position: fixed;
     top: var(--app-top, 0px);
@@ -2699,35 +2299,31 @@ legend { padding: 0 4px; color: var(--text-2); font-size: 12px; }
     padding-right: max(16px, env(safe-area-inset-right, 0px));
     padding-bottom: max(16px, env(safe-area-inset-bottom, 0px));
   }
-  .town-task-backdrop {
+  .group-cap-backdrop {
     padding: 0;
   }
-  .town-task-modal {
+  .group-cap-modal {
     width: 100%;
     height: var(--app-height, 100dvh);
     max-height: var(--app-height, 100dvh);
     border: 0;
     border-radius: 0;
   }
-  .town-task-head {
+  .group-cap-head {
     padding-top: max(12px, env(safe-area-inset-top, 0px));
     padding-left: max(14px, env(safe-area-inset-left, 0px));
     padding-right: max(14px, env(safe-area-inset-right, 0px));
   }
-  .town-task-body {
+  .group-cap-body {
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
 }
 @media (pointer: coarse) {
   .panel-head .icon.sm,
-  .town-task-head .icon.sm {
+  .group-cap-head .icon.sm {
     width: 40px;
     min-width: 40px;
     min-height: 40px;
-  }
-  .town-task-back-btn {
-    min-height: 38px;
-    padding: 0 12px 0 8px;
   }
 }
 </style>

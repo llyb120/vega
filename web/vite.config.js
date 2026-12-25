@@ -49,12 +49,6 @@ export default defineConfig(() => {
             if (/\/web\/src\/pixel-(?:avatar|rig(?:-angles)?|roles-[\w-]+)\.js$/.test(file)) {
               return "pixel-avatar";
             }
-            if (
-              /\/shared\/(?:town-[\w-]+|office-layout)\.ts$/.test(file)
-              || /\/web\/src\/(?:town-(?:engine|pathfinding|ui|stage-pref)|chibi-locomotion|use-map-camera)\.js$/.test(file)
-            ) {
-              return "pixel-town";
-            }
           },
         },
       },

@@ -49,7 +49,6 @@ import { judgeGroupIntent } from "../server/core/group-dispatch";
 import { verifyVaultUse } from "../server/core/vault-use";
 import { runPolaris } from "../server/core/polaris";
 import { generateTriggerScript } from "../server/core/trigger-script";
-import { TownDramaEngine, normalizeBudgetLedger } from "../server/core/town-drama";
 import { MemoryAuditor } from "../server/core/memory-audit";
 import { redactSseEventForViewer } from "../server/core/user-config";
 import { eventAllowed } from "../server/core/http-auth";
@@ -526,40 +525,7 @@ test("all auxiliary LLM entry points and Tools.runCodingCLI are blocked with zer
     (e: any) => isTokenBudgetTrippedError(e) && /熔断/.test(e.message),
   );
 
-  // 6) town-drama: graceful silent fallback to zero-token template (no throw, 0 upstream calls)
-  const drama = new TownDramaEngine({
-    store,
-    providers: engine.providers,
-    catalog: engine.catalog,
-    config: () => engine.systemConfig(),
-    emit: () => {},
-  });
-  const fakeTown: any = {
-    vividness: "vivid",
-    budget: normalizeBudgetLedger(undefined, "vivid", Date.now()),
-    dramas: [],
-    rumorBoard: { rumors: [], reactions: [] },
-    tavernTopics: { topics: [] },
-    chronicles: [],
-  };
-  await drama.generateStreetBubble({
-    groupId: "g1",
-    town: fakeTown,
-    townHour: 10,
-    actor: {
-      employeeId: "e1",
-      name: "小明",
-      soul: { personality: "warm" } as any,
-      mood: "calm" as any,
-      world: { zone: "plaza", activity: "strolling" } as any,
-    },
-    paused: false,
-    userId: "alice",
-    verifyState: async () => true,
-    onTokensUsed: async () => {},
-  });
-
-  // 7) memory-audit: graceful silent skip (0 upstream calls)
+  // 6) memory-audit: graceful silent skip (0 upstream calls)
   const auditor = new MemoryAuditor({
     getEmployeeSnapshot: async () => ({
       id: "e1",

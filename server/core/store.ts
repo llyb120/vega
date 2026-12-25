@@ -182,6 +182,8 @@ export type TaskInputProjection = {
 export type Message = {
   /** Host-selected visual for this assistant reply. Not a file or model input. */
   sticker?: import("../../shared/employee-stickers").ChatSticker;
+  /** Validated 2–3 short bubble segments for casual private chat replies; canonical `text` remains authoritative. */
+  bubbleParts?: string[];
   /** ACP repair metadata; absent for previously cached receipts. Indices are 1-based. */
   acpRejected?: number[] | "all";
   seq?: number;

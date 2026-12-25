@@ -2757,11 +2757,6 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
     const unread = a.through !== undefined ? await store.unread(user.id, group.session, { readSeq: seq }) : 0;
     return { seq, unread };
   }
-  // Town viewport presence heartbeat is allowed for read-only accounts too (membership checked).
-  if (path[2] === "town" && path[3] === "viewport" && path.length === 4 && method === "POST") {
-    await groups.mine(user, path[1]);
-    return { ok: true, ...engine.town.reportViewport(user.id, path[1], a) };
-  }
   const leaving = method === "POST" && path.length === 5 && path[2] === "users" && path[3] === user.id && path[4] === "delete";
   const groupTaskBrowserRead =
     method === "POST" &&
@@ -2772,87 +2767,6 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   if (method !== "GET" && !leaving && !groupTaskBrowserRead) check(user.role !== "viewer", 403, "只读账号不能在群聊中操作");
   if (path.length === 1 && method === "POST") return await groups.create(user, a);
   const id = path[1];
-  if (path[2] === "town") {
-    if (path[3] === "snapshot" && path.length === 4 && method === "GET") return await engine.town.getSnapshot(user, id);
-    if (path[3] === "settings" && path.length === 4 && method === "POST") {
-      // Immutable per-group layout: always strip/ignore layoutSeed & randomizeLayout
-      const { layoutSeed: _ls, randomizeLayout: _rl, ...safePatch } = a;
-      return await engine.town.updateSettings(user, id, safePatch);
-    }
-    if (path[3] === "board-post" && path.length === 4 && method === "POST") {
-      const group = await groups.mine(user, id);
-      const input = await inputMessage({ text: typeof a.text === "string" ? a.text : "", images: a.images, files: a.files, quoteSeq: a.quoteSeq }, store, group.session, user.id);
-      return await engine.town.postToBoard(user, id, {
-        ...input,
-        text: input.text || "",
-        targetEmployeeIds: Array.isArray(a.targetEmployeeIds) ? a.targetEmployeeIds : undefined,
-        clientMessageId: typeof a.clientMessageId === "string" ? a.clientMessageId : undefined,
-      });
-    }
-    if (path[3] === "tavern-topic" && path.length === 4 && method === "POST") {
-      await groups.mine(user, id);
-      throw createError({
-        statusCode: 410,
-        statusMessage: "茶水间话题圆桌功能已停用",
-        data: { disabled: true, feature: "tavern_topic" },
-      });
-    }
-    if (path[3] === "side-quests") {
-      if (path.length === 4 && method === "GET") {
-        await groups.mine(user, id);
-        return [];
-      }
-      if (path.length === 4 && method === "POST") {
-        await groups.mine(user, id);
-        throw createError({
-          statusCode: 410,
-          statusMessage: "趣味支线功能已停用",
-          data: { disabled: true, feature: "side_quest" },
-        });
-      }
-      if (path.length === 6 && path[5] === "choose" && method === "POST") {
-        await groups.mine(user, id);
-        throw createError({
-          statusCode: 410,
-          statusMessage: "趣味支线功能已停用",
-          data: { disabled: true, feature: "side_quest" },
-        });
-      }
-    }
-    if (path[3] === "trophies" && path.length === 4) {
-      if (method === "GET") return await engine.town.listTrophies(user, id);
-      if (method === "POST") return await engine.town.claimTrophy(user, id, a);
-    }
-    if (path[3] === "chronicles" && path.length === 4 && method === "GET") {
-      const daysParam = query.get("days");
-      const limitParam = query.get("limit");
-      const employeeIdParam = query.get("employeeId");
-      return await engine.town.getChronicles(user, id, {
-        markRead: query.get("markRead") === "1",
-        ...(daysParam !== null && daysParam !== "" ? { days: Number(daysParam) } : {}),
-        ...(limitParam !== null && limitParam !== "" ? { limit: Number(limitParam) } : {}),
-        ...(employeeIdParam ? { employeeId: employeeIdParam } : {}),
-      });
-    }
-    if (path[3] === "npcs" && path[5] === "dossier" && path.length === 6 && method === "GET") {
-      return await engine.town.getNpcDossier(user, id, path[4]);
-    }
-    if (path[3] === "npcs" && path[5] === "wake" && path.length === 6 && method === "POST") {
-      return await engine.town.wakeNpc(user, id, path[4], {
-        reason: typeof a.reason === "string" ? a.reason : undefined,
-        durationMs: typeof a.durationMs === "number" ? a.durationMs : undefined,
-        destination: a.destination === "coffee" || a.destination === "desk" ? a.destination : undefined,
-      });
-    }
-    if (path[3] === "wake-all" && path.length === 4 && method === "POST") {
-      return await engine.town.wakeAllNpcs(user, id, {
-        reason: typeof a.reason === "string" ? a.reason : undefined,
-        durationMs: typeof a.durationMs === "number" ? a.durationMs : undefined,
-        destination: a.destination === "coffee" || a.destination === "desk" ? a.destination : undefined,
-      });
-    }
-    throw createError({ statusCode: 404, statusMessage: "Town route not found" });
-  }
   if (path.length === 2 && method === "GET") return await groups.view(await groups.mine(user, id), user);
   if (path.length === 3 && path[2] === "update" && method === "POST") return await groups.update(user, id, a);
   if (path.length === 3 && path[2] === "delete" && method === "POST") return await groups.remove(user, id);

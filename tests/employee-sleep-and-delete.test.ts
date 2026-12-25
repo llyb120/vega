@@ -1221,23 +1221,6 @@ test("sleep audit regressions: boot race (BUG-1), run/steer races (BUG-2/3), bac
     } finally {
       await auditor.close();
     }
-
-    // --- BUG-6b: TownSimulation.generateChronicleForGroup skips LLM when all group bots are sleeping ---
-    const sleepGroupSummary = await engine.groups.create(
-      { id: "u1", role: "operator" },
-      { name: "全员睡眠群", employees: [botE.employeeId] },
-    );
-    const sleepGroup = (await engine.groups.get(sleepGroupSummary.id))!;
-    const town = await engine.town.ensureTownState(sleepGroup.id, nowTs);
-    let dramaChronicleCalls = 0;
-    const origGenChronicle = (engine.town as any).drama.generateChronicle.bind((engine.town as any).drama);
-    (engine.town as any).drama.generateChronicle = async (...args: any[]) => {
-      dramaChronicleCalls += 1;
-      return origGenChronicle(...args);
-    };
-    const skippedChronicle = await engine.town.generateChronicleForGroup(sleepGroup, town, 2, 4, nowTs);
-    assert.equal(skippedChronicle, undefined, "BUG-6b: 全员睡眠群不应生成虚构活动编年史");
-    assert.equal(dramaChronicleCalls, 0, "BUG-6b: 全员睡眠群不得触发编年史 LLM 调用");
   } finally {
     engine.providers.chat = origChat;
     engine.employee.closed = true;

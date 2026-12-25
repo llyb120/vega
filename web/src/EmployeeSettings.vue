@@ -159,7 +159,7 @@ const schedulePreviewText = computed(() => {
   if (!draftSleepEnabled.value || !scheduleValidation.value.ok) return "";
   const { start, end } = scheduleValidation.value.value;
   const span = start > end ? `${start} 至次日 ${end}` : `${start} 至 ${end}`;
-  return `每日 ${span} 自动进入睡眠，在群里会直接回卧室睡觉；睡眠期间可随时点击「一键叫醒」手动关闭睡眠。`;
+  return `每日 ${span} 自动进入睡眠；睡眠期间可随时点击「一键叫醒」手动关闭睡眠。`;
 });
 
 const canSaveSleepSchedule = computed(() =>

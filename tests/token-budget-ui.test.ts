@@ -26,7 +26,6 @@ const appVue = readFileSync("web/src/App.vue", "utf8");
 const iconVue = readFileSync("web/src/Icon.vue", "utf8");
 const employeeChatVue = readFileSync("web/src/EmployeeChat.vue", "utf8");
 const groupChatVue = readFileSync("web/src/GroupChat.vue", "utf8");
-const townDrawerVue = readFileSync("web/src/TownNpcDrawer.vue", "utf8");
 const chatMessageVue = readFileSync("web/src/ChatMessage.vue", "utf8");
 const tokenStatsVue = readFileSync("web/src/TokenStatsView.vue", "utf8");
 const providerSettingsVue = readFileSync("web/src/ProviderSettings.vue", "utf8");
@@ -210,13 +209,6 @@ test("Chat outbox hooks, ChatMessage, and TokenStatsView budget chip (cost, toke
   );
   assert.match(grpOutbox, /\bonError:\s*\(/, "GroupChat useOutbox must wire onError");
   assert.match(grpOutbox, /error\.value\s*=/);
-
-  const drawerOutbox = townDrawerVue.slice(
-    townDrawerVue.indexOf("const outboxCtrl = useOutbox("),
-    townDrawerVue.indexOf("const outbox = outboxCtrl.items;"),
-  );
-  assert.match(drawerOutbox, /\bonError:\s*\(/, "TownNpcDrawer useOutbox must wire onError");
-  assert.match(drawerOutbox, /errorMsg\.value\s*=/);
 
   assert.match(chatMessageVue, /class="chat-send-error"/);
   assert.match(chatMessageVue, /message\.sendError/);

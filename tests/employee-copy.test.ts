@@ -18,7 +18,6 @@ import { skillKind } from "../server/core/skills";
 import { uploadSkill } from "../server/core/skill-upload";
 import { BOND_KIND, PERSONALITIES, SOUL_KIND, bondStorageId, createBond, peerKeyForUser } from "../server/core/soul";
 import { Store } from "../server/core/store";
-import { NPC_EPISODIC_KIND, NPC_LIFE_KIND } from "../server/core/town-memory";
 import { Vault } from "../server/core/vault";
 import { id } from "../server/core/util";
 
@@ -296,8 +295,6 @@ test("copyEmployeeToUser deep-copies profile, avatar, skills, sanitized MCP, act
     });
     const aliceBond = { ...createBond(sourceBot.employeeId, f.alice.id, true, 1000), affinity: 88, totalTurns: 75 };
     await f.store.save(BOND_KIND, bondStorageId(sourceBot.employeeId, aliceBond.peerKey), aliceBond);
-    await f.store.save(NPC_EPISODIC_KIND, sourceBot.employeeId, { version: 1, employeeId: sourceBot.employeeId, entries: [{ id: "ep1", summary: "群聊八卦" }] });
-    await f.store.save(NPC_LIFE_KIND, sourceBot.employeeId, { version: 1, activeArcId: "pet_orange_cat_vaccine" });
     await f.store.save("employee-thoughts", sourceBot.employeeId, { text: "old thoughts" });
 
     // Alice's Vault entries (1 employee-bound, 1 account-wide) — MUST NOT be copied!
@@ -426,12 +423,10 @@ test("copyEmployeeToUser deep-copies profile, avatar, skills, sanitized MCP, act
     assert.equal(bobBond.totalTurns, 0);
     assert.equal(await f.store.object(BOND_KIND, bondStorageId(copiedBot.employeeId, peerKeyForUser(f.alice.id))), undefined);
 
-    // 10. Verify Vault, Town memory, thoughts strictly excluded; meta + provisioned + SSE updated
+    // 10. Verify Vault and legacy thoughts strictly excluded; meta + provisioned + SSE updated
     assert.deepEqual(await f.vaults.book(f.bob.id).list(), []);
     const aliceVaultEntry = (await f.store.object<any>("vault:user:" + f.alice.id, vScoped.id))!;
     assert.deepEqual(aliceVaultEntry.employees, [sourceBot.employeeId]);
-    assert.equal(await f.store.object(NPC_EPISODIC_KIND, copiedBot.employeeId), undefined);
-    assert.equal(await f.store.object(NPC_LIFE_KIND, copiedBot.employeeId), undefined);
     assert.equal(await f.store.object("employee-thoughts", copiedBot.employeeId), undefined);
 
     assert.equal(await f.store.countEmployeeMeta(f.bob.id), 1);

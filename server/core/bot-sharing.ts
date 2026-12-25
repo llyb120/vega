@@ -442,10 +442,16 @@ export function dialogRow(row: Readonly<Message>, origin = "") {
   const text = row.displayText || row.text || "";
   if (!text && !row.files?.length && !row.images?.length && !row.tasks?.length && !row.stepOutput && !row.preview) return [];
   const output = typeof row.stepOutput === "object" ? row.stepOutput : undefined;
+  const bubbleParts = row.role === "assistant" && Array.isArray(row.bubbleParts) &&
+    row.bubbleParts.length >= 2 && row.bubbleParts.length <= 3 &&
+    row.bubbleParts.every((part) => typeof part === "string" && part.trim().length > 0)
+      ? row.bubbleParts
+      : undefined;
   return [{
     role: row.role, at: row.at, seq: row.seq, origin, text,
     delivery: row.delivery, error: row.error, preview: dialogPreview(row.preview),
     sticker: projectChatSticker(row.sticker),
+    ...(bubbleParts ? { bubbleParts } : {}),
     legacyStep: row.stepOutput === true || undefined, stepNumber: output?.step, stepPreview: dialogPreview(output?.preview),
     archiveTaskId: row.tasks?.[0]?.id || row.topicTaskId || (row.taskRefs?.length === 1 ? row.taskRefs[0].id : undefined),
     files: [...(row.files || []), ...(output?.files || [])].map(({name, url, blobId, mime, size}) => ({name, url, blobId, mime, size})),

@@ -1,4 +1,4 @@
-import { activeBotMember, BOT_ARCHIVE } from "./bot-sharing";
+import { activeBotMember } from "./bot-sharing";
 import {
   getCookie,
   getHeader,
@@ -9,16 +9,6 @@ import {
 } from "h3";
 import { app, authenticated } from "./application";
 import { AuthError, check, equal, type Principal, type User } from "./auth";
-const TOWN_EVENT_TYPES = new Set([
-  "npc_intent",
-  "npc_bubble",
-  "npc_encounter_script",
-  "board_reactions",
-  "town_event",
-  "town_chronicle",
-  "town_side_quest",
-  "town_trophy",
-]);
 export const COOKIE = "vega_session";
 export const HTML_PREVIEW_FORM_MAX_BYTES = 48 << 20;
 export function isHtmlPreviewFormPost(event: H3Event, path: string) {
@@ -199,12 +189,6 @@ export async function gate(event: H3Event, path: string) {
   if (/^\/api\/files\/.+/.test(path) && event.method === "GET") return;
   if (role === "operator" && path === "/api/uploads" && event.method === "POST") return;
   if (path === "/api/previews/html" && event.method === "POST") return;
-  // Living-town routes under groups: authenticated members may read and report viewport; mutations require operator/admin (membership verified in groupRoute).
-  if (/^\/api\/groups\/[^/]+\/town(?:\/|$)/.test(path)) {
-    const viewerAllowed = event.method === "GET" || (/^\/api\/groups\/[^/]+\/town\/viewport$/.test(path) && event.method === "POST");
-    check(role !== "viewer" || viewerAllowed, 403, "只读账号不能修改小镇状态或触发剧场消耗");
-    return;
-  }
   // Group chats check membership (and read-only accounts) themselves; everyone has an avatar of their own.
   if (/^\/api\/groups(?:\/|$)/.test(path)) return;
   // 本人的密码本及个人工作原则：属于账号，不要求管理员权限。
@@ -257,15 +241,6 @@ export async function eventAllowed(user: User, value: any) {
   if (value.session) {
     try {
       return await auth.canRead(user, await app().store.session(value.session));
-    } catch {
-      return false;
-    }
-  }
-  if (TOWN_EVENT_TYPES.has(value.type) && typeof value.data?.groupId === "string") {
-    try {
-      if (await app().store.object(BOT_ARCHIVE, value.data.groupId)) return false;
-      const group = await app().engine.groups.get(value.data.groupId);
-      return !!group && group.users.includes(user.id);
     } catch {
       return false;
     }

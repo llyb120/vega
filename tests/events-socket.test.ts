@@ -225,7 +225,7 @@ test("chat changes follow in-place subscription updates without enabling token s
   t.after(() => f.hub.closeAll());
   const page = await f.open({ query: "&chat=s:old" });
   const principal = f.hub.sessions.get(page.channel.id)!.principal;
-  await f.hub.subscribeByChannel(page.channel.id, principal, [], "none", "s:dm");
+  await f.hub.subscribeByChannel(page.channel.id, principal, [], "s:dm");
   const data = { role: "assistant", seq: 3, at: Date.now(), text: "hello" };
   for (const session of ["old", "dm"]) emit(f, { type: "message_end", session, data });
   for (const extra of [{ tasks: [{ id: "t" }] }, { files: [{}] }, { calls: [{}] }, { text: "大".repeat(3000) }]) {

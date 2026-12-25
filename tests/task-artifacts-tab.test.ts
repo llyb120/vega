@@ -23,8 +23,6 @@ test("artifact tab and step-output click navigation SFCs compile cleanly and Emp
     "web/src/EmployeeChat.vue",
     "web/src/GroupChat.vue",
     "web/src/GroupWork.vue",
-    "web/src/TownNpcDrawer.vue",
-    "web/src/TownTavernModal.vue",
     "web/src/App.vue",
   ];
   for (const file of files) {
@@ -85,7 +83,7 @@ test("artifact tab and step-output click navigation SFCs compile cleanly and Emp
   assert.deepEqual(emitted[0].args, ["t1", { view: "artifacts", step: 3, label: "产出详版调研报告" }]);
 });
 
-test("chat navigation passes the selected version through the private mobile rail and the town task drawer", () => {
+test("chat navigation passes the selected version through the private mobile rail", () => {
   function handler(file: string, name: string, context: Record<string, unknown>) {
     const source = readFileSync("web/src/" + file, "utf8").replaceAll("\r\n", "\n");
     const start = source.indexOf(`function ${name}(`);
@@ -102,13 +100,6 @@ test("chat navigation passes the selected version through the private mobile rai
   openPrivate("t", target);
   assert.equal(rail.value, true);
   assert.deepEqual({ ...privateFocus.value }, { ...target, taskId: "t", tick: 2 });
-
-  const drawer = ref();
-  const openTown = handler("GroupChat.vue", "openTownTask", {
-    townTaskKey: drawer, groupArtifactFocusSeq: 0, loadTownTaskDetail: () => {},
-  });
-  openTown({ taskId: "t", employeeId: "e", target });
-  assert.deepEqual({ ...drawer.value.artifactTarget }, { ...target, taskId: "t", tick: 1 });
 });
 
 test("TaskDetail exposes 意图 as the second tab for progressive requirement tasks and renders every requirement version", async () => {

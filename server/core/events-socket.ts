@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto";
 import { AuthError, check, type Auth, type Principal } from "./auth";
 import type { Engine } from "./engine";
 import { eventAllowed } from "./http-auth";
-import { SseChannels, WORLD_EPHEMERAL_HIGH_WATER, sseFrame, type Request, type SendOptions, type Wire } from "./sse";
+import { SseChannels, sseFrame, type Request, type SendOptions, type Wire } from "./sse";
 import { assert, type Obj } from "./util";
-import { TOWN_EPHEMERAL_EVENTS, isTownEventType } from "../../shared/town-types";
 import { isUnreadAssistantMessage } from "./store";
 import { redactSseEventForViewer } from "./user-config";
+import { projectChatSticker } from "../../shared/employee-stickers";
 
 type Socket = Wire;
 type Ticket = { hash: string; until: number };
@@ -34,8 +34,6 @@ export type EventsOptions = {
 /** Only the conversation(s) a page shows need token streams and per-tool detail. */
 const STREAM = new Set(["text_delta", "thinking_delta", "tool_start", "tool_parallel", "context_budget"]);
 const DELTAS = new Set(["text_delta", "thinking_delta"]);
-/** High-frequency living-town movement intents skip the 5000-msg replay buffer and shed first on backpressure. */
-export const WORLD_EPHEMERAL = TOWN_EPHEMERAL_EVENTS;
 const SOFT_BUFFER = 1 << 20,
   HARD_BUFFER = 8 << 20;
 
@@ -54,7 +52,17 @@ function liveRow(raw: Obj) {
     || m.deliveryVersion || m.deliveryVersionHistory?.length || m.updatedAt) return;
   const { seq, at, role, text, clientMessageId, actorId, replyToSeq } = m;
   const author = m.author && { kind: m.author.kind, id: m.author.id, name: m.author.name };
-  const row = { seq, at, role, text, clientMessageId, actorId, replyToSeq, author };
+  const bubbleParts = !group && role === "assistant" && Array.isArray(m.bubbleParts) &&
+    m.bubbleParts.length >= 2 && m.bubbleParts.length <= 3 &&
+    m.bubbleParts.every((part: unknown) => typeof part === "string" && part.trim().length > 0 && part.length <= 200)
+      ? m.bubbleParts
+      : undefined;
+  const sticker = !group && role === "assistant" ? projectChatSticker(m.sticker) : undefined;
+  const row = {
+    seq, at, role, text, clientMessageId, actorId, replyToSeq, author,
+    ...(sticker ? { sticker } : {}),
+    ...(bubbleParts ? { bubbleParts } : {}),
+  };
   if (Buffer.byteLength(JSON.stringify(row)) > 8192) return;
   return { key: group ? "g:" + raw.data.groupId : "s:" + session, session, row };
 }
@@ -174,7 +182,6 @@ export class EventsSocket {
     this.auth.events.on("revoke", session.revoke);
     session.subscribe((url.searchParams.get("sessions") || "").split(",").filter(Boolean));
     session.subscribeChat(url.searchParams.get("chat"));
-    session.subscribeTown(url.searchParams.get("town"));
     const [epoch, since] = (url.searchParams.get("since") || "").split(":"),
       from = Number(since),
       first = this.log[0]?.seq ?? this.seq + 1,
@@ -188,7 +195,6 @@ export class EventsSocket {
     let chat = "";
     const subscribeChat = (key: unknown) => { chat = typeof key === "string" && /^[sg]:[\w-]{1,100}$/.test(key) ? key : ""; };
     const subscribed = new Set<string>(),
-      townGroups = new Set<string>(),
       allowed = new Map<string, { ok: boolean; until: number }>(),
       close = (code = 1000, reason = "连接已关闭") => {
         if (!this.sessions.has(socket.id)) return;
@@ -206,10 +212,9 @@ export class EventsSocket {
         // A downgrade or revocation invalidates already subscribed dialogs before
         // later messages are delivered, even within the five-second cache window.
         if (value.type === "bot_share_changed" && value.targetUser === principal.user.id) allowed.clear();
-        // Session, employee and town group events dominate; their permission is stable for a few seconds.
+        // Session and employee events dominate; their permission is stable for a few seconds.
         const key = value.targetUser ? ""
           : typeof value.session === "string" ? "s:" + value.session
-          : typeof value.data?.groupId === "string" && isTownEventType(value.type) ? "g:" + value.data.groupId
           : typeof value.data?.employeeId === "string" && !value.data.deleted ? (value.type === "employee_changed" ? "summary:" : "e:") + value.data.employeeId
           : "";
         const hit = key && allowed.get(key);
@@ -222,19 +227,11 @@ export class EventsSocket {
       ordered = (fn: () => unknown) => { tail = tail.then(fn).catch(() => {}); },
       deliver = (entry: Entry, live?: ReturnType<typeof liveRow>) => ordered(async () => {
         if (!this.sessions.has(socket.id)) return;
-        const ephemeral = WORLD_EPHEMERAL.has(entry.value.type);
-        if (ephemeral) {
-          if (townMode === "none") return;
-          const gid = entry.value.data?.groupId;
-          if (townMode === "groups" && (!gid || !townGroups.has(gid))) return;
-        }
         const data = STREAM.has(entry.value.type);
         if (data && !subscribed.has(entry.value.session)) return;
         if (!(await permitted(entry.value))) return;
         const buffered = socket.buffered;
         if (buffered > HARD_BUFFER) return close(4408, "网络拥堵，实时连接已重置");
-        // High-frequency world intents shed first before token streams; reliable town drama stays on lane 0.
-        if (ephemeral && buffered > WORLD_EPHEMERAL_HIGH_WATER) return;
         // A slow link sheds token streams first; message_end/done still arrive and trigger a refresh.
         if (buffered > SOFT_BUFFER && data) return;
         const isAdmin = principal.user.role === "admin";
@@ -260,7 +257,7 @@ export class EventsSocket {
         }
         socket.send(
           payload,
-          ephemeral ? { ephemeral: true, frame } : data ? { data: true, key: entry.value.session, frame } : { frame },
+          data ? { data: true, key: entry.value.session, frame } : { frame },
         );
       }),
       subscribe = (ids: unknown) => {
@@ -269,34 +266,16 @@ export class EventsSocket {
           for (const id of ids.slice(0, 16))
             if (typeof id === "string" && /^[\w-]{1,80}$/.test(id)) subscribed.add(id);
       },
-      subscribeTown = (raw: unknown) => {
-        townGroups.clear();
-        if (raw === null || raw === undefined || raw === "" || raw === "all") {
-          townMode = "all";
-          return;
-        }
-        if (raw === "none" || raw === "0" || raw === "off" || raw === false) {
-          townMode = "none";
-          return;
-        }
-        const list = Array.isArray(raw) ? raw : String(raw).split(",");
-        for (const item of list.slice(0, 16)) {
-          const id = String(item || "").trim();
-          if (/^[\w-]{1,80}$/.test(id)) townGroups.add(id);
-        }
-        townMode = townGroups.size > 0 ? "groups" : "none";
-      },
       logout = (hash: string) => {
         if (hash === principal.hash) close(4401, "登录已失效");
       },
       revoke = (userId: string) => {
         if (userId === principal.user.id) close(4401, "账号权限已变化");
       };
-    let townMode: "all" | "groups" | "none" = "all";
-    return { close, send, deliver, ordered, subscribe, subscribeChat, subscribeTown, cacheAllowed, logout, revoke, principal, subscribed, townGroups, get buffered() { return socket.buffered; } };
+    return { close, send, deliver, ordered, subscribe, subscribeChat, cacheAllowed, logout, revoke, principal, subscribed, get buffered() { return socket.buffered; } };
   }
   /** In-place subscription update for an active SSE channel (verifies channel ownership and per-session read permission). */
-  async subscribeByChannel(channelId: string, principal: Principal, ids: unknown, town?: unknown, chat?: unknown): Promise<string[]> {
+  async subscribeByChannel(channelId: string, principal: Principal, ids: unknown, chat?: unknown): Promise<string[]> {
     check(typeof channelId === "string" && channelId.length > 0 && channelId.length <= 128, 400, "Invalid realtime channel");
     check(Array.isArray(ids), 400, "Invalid sessions list");
     check(ids.length <= 32, 400, "Too many subscribed sessions");
@@ -316,20 +295,8 @@ export class EventsSocket {
     }
     const unique: string[] = [];
     const seen = new Set<string>();
-    let inlineTown: string[] | "none" | undefined;
     for (const id of ids) {
       check(typeof id === "string" && /^[\w-]{1,80}$/.test(id), 400, "Invalid session id");
-      if (id === "town_none") {
-        inlineTown = "none";
-        continue;
-      }
-      if (id.startsWith("town_")) {
-        if (inlineTown !== "none") {
-          inlineTown = inlineTown || [];
-          inlineTown.push(id.slice("town_".length));
-        }
-        continue;
-      }
       if (!seen.has(id) && unique.length < 16) {
         seen.add(id);
         unique.push(id);
@@ -353,8 +320,6 @@ export class EventsSocket {
     check(live && live === session && live.principal.hash === principal.hash, 404, "实时连接已失效，请重新连接");
     live.subscribe(allowedIds);
     if (chat !== undefined) live.subscribeChat(chat);
-    if (town !== undefined) live.subscribeTown(town);
-    else if (inlineTown !== undefined) live.subscribeTown(inlineTown);
     return allowedIds;
   }
   /** Engine event intake: merge token deltas briefly, keep per-session order, number and fan out. */
@@ -384,12 +349,6 @@ export class EventsSocket {
     }
   }
   private publish(value: Obj, live?: ReturnType<typeof liveRow>) {
-    // High-frequency ephemeral world movement intents skip the 5000-msg replay buffer and global seq counter.
-    if (WORLD_EPHEMERAL.has(value.type)) {
-      const entry: Entry = { seq: 0, at: Date.now(), value };
-      for (const session of [...this.sessions.values()]) session.deliver(entry);
-      return;
-    }
     const seq = ++this.seq,
       entry: Entry = { seq, at: Date.now(), value: { ...value, seq } };
     this.log.push(entry);
