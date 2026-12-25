@@ -34,15 +34,16 @@ function mount(api: any = async () => ({ messages: [], running: false }), crypto
   const outboxStore = createOutboxStore();
   const context: any = {
     console, ref, shallowRef, computed, watch, crypto, nextTick, setTimeout, clearTimeout, Float64Array,
-    history, messages, olderReferences, running, stopping, waking, hasMore, error: ref(""), notice: ref(""),
+    emit: () => {}, history, messages, olderReferences, running, stopping, waking, hasMore, error: ref(""), notice: ref(""),
     transcript: ref(null), listEl: ref(null), input: ref(null), busy: ref(false), uploading: ref(false), artifactSession: ref(""),
-    props: { employeeId: "fixture", api, composer: reactive({ text: "", attachments: [], quote: undefined, taskRefs: [] }) },
+    props: { employeeId: "fixture", userId: "fixture-user", active: true, api, composer: reactive({ text: "", attachments: [], quote: undefined, taskRefs: [] }) },
     employeeChatMessages, continuesPrevious, chatCardVisibility, attachmentPayload, clearAttachments, isImage, mergeMessages,
     foldChatVersionCards, activeTag: ref(""), useOutbox, sharedOutboxStore: outboxStore, useStickBottom, seenSeq: () => 0, markSeen: () => {},
   };
   const methods = vm.runInNewContext([
     between("const draft = computed", "const visible ="),
     between("const visible =", "// 我发出的消息"),
+    between("function confirmChatSession(session,", "async function loadTopic"),
     between("async function refresh(apply", "const {\n  uploading,"),
     between("async function send()", "async function stop()"),
     between("function handleEvent(event)", "let pendingRevisionRefresh"),

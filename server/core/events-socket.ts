@@ -385,7 +385,9 @@ export class EventsSocket {
         session.close(4408, "网络拥堵，实时连接已重置");
         continue;
       }
-      session.send(heartbeat, { frame });
+      // A heartbeat promises replay safety through its cursor. Put it behind
+      // preceding ACL-checked control events rather than overtaking the queue.
+      session.ordered(() => session.send(heartbeat, { frame }));
     }
   }
   close(id: string) {

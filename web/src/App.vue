@@ -992,9 +992,34 @@ watch(inspectedSession, () => { inspectedModel.value = ""; }, { flush: "sync" })
 // Token streams and per-tool detail are pushed only for the conversations on screen.
 // EmployeeChat renders persisted messages (not raw STREAM deltas), so exclude employee.chatSession.
 const subscribedSessions = computed(() => [...new Set([current.value?.id, inspectedSession.value].filter(Boolean))]);
+// A successful authorized chat GET may lazily create a new owner/member DM
+// after the Bot summary was loaded. Bind even an empty DM before its first
+// reply arrives; a late list/detail snapshot must not erase that binding.
+const confirmedEmployeeChat = shallowRef(null);
+watch([() => user.value?.id, selectedEmployee, employeeChatEpoch], () => { confirmedEmployeeChat.value = null; }, { flush: "sync" });
+const selectedChatSession = computed(() => confirmedEmployeeChat.value ? confirmedEmployeeChat.value.session :
+  ((employee.value?.id === selectedEmployee.value ? employee.value?.chatSession : "") ||
+    selectedEmployeeSummary.value?.chatSession || ""));
+function bindEmployeeChatSession(userId, employeeId, session, epoch, reset = false) {
+  if (epoch !== employeeChatEpoch.value || userId !== user.value?.id || employeeId !== selectedEmployee.value ||
+      employee.value?.id !== employeeId || typeof session !== "string") return;
+  confirmedEmployeeChat.value = { session };
+  if (employee.value.chatSession !== session) employee.value.chatSession = session;
+  const row = selectedEmployeeSummary.value;
+  if (row && (row.chatSession !== session || reset)) {
+    // Preserve no unread/receipt watermarks from a replaced conversation.
+    if (row.chatSession) unread.resetSession(row.chatSession);
+    row.chatSession = session;
+  }
+}
+function onEmployeeChatReceived(employeeId, session, seq, epoch) {
+  if (epoch !== employeeChatEpoch.value || employeeId !== selectedEmployee.value ||
+      !session || confirmedEmployeeChat.value?.session !== session || selectedChatSession.value !== session) return;
+  unread.received(employeeId, session, seq);
+}
 const focusedChat = computed(() => {
   if (view.value === "group" && selectedGroup.value && !selectedGroupTask.value?.session) return "g:" + selectedGroup.value;
-  if (view.value === "employee" && !employeeSession.value && employee.value?.chatSession) return "s:" + employee.value.chatSession;
+  if (view.value === "employee" && !employeeSession.value && selectedChatSession.value) return "s:" + selectedChatSession.value;
   return "";
 });
 let subscribedKey = "";
@@ -1145,6 +1170,12 @@ function openEventSocket(url, generation) {
           if (e.network) ws.close();
           else if (!e.aborted) error.value = e.message;
         });
+      // Replay can omit a lifecycle frame already overtaken on another data
+      // lane. The visible persisted chat still reconciles once on reconnect.
+      if ((reconnect || url.searchParams.has("since")) && value.replayed) {
+        if (view.value === "employee" && !employeeSession.value) employeeChatVersion.value++;
+        if (view.value === "group" && selectedGroup.value && !selectedGroupTask.value?.session) groupRevision.value++;
+      }
       return;
     }
     if (value.type === "heartbeat" || value.type === "pong") {
@@ -1871,9 +1902,7 @@ function handleEvent(event) {
     else if (["message_end", "scene", "error", "done"].includes(event.type)) inspectedModel.value = "";
   }
   if (view.value === "debug" && ["started", "message_end", "tool_end", "done", "employee_changed"].includes(event.type)) debugRevision.value++;
-  const selectedChatSession =
-    employee.value?.chatSession || selectedEmployeeSummary.value?.chatSession || "";
-  if (event.session && event.session === selectedChatSession) {
+  if (event.session && event.session === selectedChatSession.value) {
     employeeEvent.value = event;
     // Belt-and-suspenders: bump only the private-chat revision so EmployeeSchedule/EmployeeSessionView don't thrash.
     if (!event.chatRow && ["user", "steer"].includes(event.type)) {
@@ -3552,6 +3581,7 @@ const unread = useUnread(
                 :api="api"
                 :user-id="user.id"
                 :employee-id="selectedEmployee"
+                :chat-epoch="employeeChatEpoch"
                 :name="employee.name"
                 :avatar="employee.avatar"
                 :readonly="!canExecute || !!employee.readOnly"
@@ -3564,7 +3594,8 @@ const unread = useUnread(
                 :composer="employeeComposers[selectedEmployee]"
                 :revision="employeeChatVersion"
                 :event="employeeEvent"
-                @received="unread.received"
+                @received="onEmployeeChatReceived"
+                @chat-session="bindEmployeeChatSession"
                 :tasks="employee.tasks"
                 :task-by-id="employeeTaskById"
                 :selected-task="selectedChatTopic"

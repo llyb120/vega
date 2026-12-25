@@ -155,7 +155,9 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   };
   const employee = await engine.employee.for(bot.id), base = "/employees/" + bot.id;
   const myChat = (await get(base + "/chat")).session.id;
+  assert.deepEqual(await get(base + "/chat?tail=1"), {session:{id:myChat},lastSeq:0,updateRev:0,running:false});
   await store.append(myChat, { role: "user", actorId: user.id, text: "原主人私聊" });
+  assert.deepEqual(await get(base + "/chat?tail=1"), {session:{id:myChat},lastSeq:1,updateRev:0,running:false});
   assert.deepEqual((await get(base + "/experience?userId=" + user.id)).messages.map((m: any) => m.text), ["原主人私聊"]);
   const old = await post("/groups", { name: "旧项目", employees: [bot.id], users: [alice.id, bob.id, observer.id] });
   const other = await post("/groups", { name: "另一个群", employees: [bot.id], users: [alice.id] });
@@ -194,6 +196,8 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   const al = await get(base + "/chat");
   assert.deepEqual(al.messages, []);
   assert.notEqual(al.session.id, myChat);
+  assert.deepEqual(await get(base + "/chat?tail=1&session=" + myChat), {session:{id:al.session.id},lastSeq:0,updateRev:0,running:false},
+    "head probe uses the authenticated member's separate DM; never an arbitrary requested session");
   assert.equal(await eventAllowed(alice, { session: myChat }), false);
   assert.equal(await eventAllowed(user, { session: al.session.id }), false);
   assert.equal(await eventAllowed(alice, { session: al.session.id }), true);
@@ -380,6 +384,7 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   assert.equal(ro.alerts[0].text, "需要协助");
   await get(base + "/tasks/" + task.id);
   await get(base + "/chat", 403);
+  await get(base + "/chat?tail=1", 403);
   await get(base + "/legacy", 403);
   await get(base + "/legacy?timeline=1", 403);
   for (const [suffix, body] of [["/messages", command], ["/chat/read", {}], ["/cancel", {}], ["/control", { action: "stop", id: task.id }],
@@ -393,6 +398,7 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   await migrateBotGroups(store);
   headers = bobHeaders;
   await get(base, 404);
+  await get(base + "/chat?tail=1", 404);
   assert.ok(!(await get("/employees")).some((e: any) => e.id === bot.id));
   headers = aliceHeaders;
   employee.runtime.run = async () => {

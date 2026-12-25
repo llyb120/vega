@@ -48,7 +48,7 @@ export function mergeMessages(current, incoming) {
 export function createChatHistory({ api, path, messages, running, hasMore, moodWeather, pageSize = CHAT_PAGE_SIZE, cache }) {
   let session = "", stream = 0, queue = Promise.resolve(), generation = 0, disposed = false;
   let olderRequest, historyEpoch = 0, verified = false, updateRev = 0;
-  const controller = new AbortController();
+  let controller = new AbortController();
   let pendingNewer = null;
   let activeNewer = null;
   const enqueue = (job) => { const next = queue.then(job, job); queue = next.catch(() => {}); return next; };
@@ -56,14 +56,20 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
   const valid = (current) => !disposed && current === generation && (!cache || cache.valid());
   const contiguous = (rows) => rows.every((row, i) => i === 0 || row.seq === rows[i - 1].seq + 1);
   function reset() { historyEpoch++; verified = false; updateRev = 0; session = ""; messages.value = []; hasMore.value = false; running.value = false; if (moodWeather) moodWeather.value = ""; }
+  function resetForDialog(nextSession) {
+    reset(); generation++; pendingNewer = null; activeNewer = null;
+    controller.abort(); controller = new AbortController();
+    if (nextSession) void cache?.put(nextSession, [], true);
+  }
+  function invalidateAccess() {
+    resetForDialog();
+    void cache?.clear();
+  }
   async function request(url, current) {
     try { return await api(url, "GET", undefined, { signal: controller.signal }); }
     catch (error) {
       if (valid(current) && [401, 403, 404].includes(error.status)) {
-        reset(); generation++;
-        pendingNewer = null;
-        activeNewer = null;
-        void cache?.clear();
+        invalidateAccess();
       }
       throw error;
     }
@@ -113,10 +119,10 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     return added;
   }
   /** Coalesce concurrent and queued `newer()` calls so bursts (send + SSE user + revision) issue a single GET. */
-  function scheduleNewer(apply, syncRunning = true) {
+  function scheduleNewer(apply, syncRunning = true, fresh = false) {
     const wantSync = syncRunning !== false;
     const hasApply = typeof apply === "function";
-    if (!pendingNewer && activeNewer && activeNewer.generation === generation && !hasApply && activeNewer.stream === stream) {
+    if (!fresh && !pendingNewer && activeNewer && activeNewer.generation === generation && !hasApply && activeNewer.stream === stream) {
       return activeNewer.promise;
     }
     if (pendingNewer && pendingNewer.generation === generation) {
@@ -177,7 +183,10 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     lastSeq,
     get verified() { return verified; },
     get session() { return session; },
+    get updateRev() { return updateRev; },
+    get historyEpoch() { return historyEpoch; },
     touch() { stream++; return stream; },
+    invalidateAccess, resetForDialog,
     get stream() { return stream; },
     load(onCached) {
       const current = ++generation;
@@ -202,7 +211,7 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
       });
     },
     /** syncRunning: false for stream-driven fetches: only done (via apply) may end typing. */
-    newer: (apply, syncRunning) => scheduleNewer(apply, syncRunning),
+    newer: (apply, syncRunning, fresh) => scheduleNewer(apply, syncRunning, fresh),
     // A slow scrollback must never hold the live tail behind its HTTP response.
     older(applyWrap) {
       if (olderRequest) return olderRequest;
