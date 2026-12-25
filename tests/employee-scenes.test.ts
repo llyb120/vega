@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { Store, TASK_BRIEF_KIND } from "../server/core/store";
 import { Engine } from "../server/core/engine";
 import { AbortableSlotQueue } from "../server/core/slot-queue";
+import { AsyncCoordinator } from "../server/core/async-coordinator";
+import { isSuccessfulObservation } from "../server/core/agent-phase";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
@@ -1743,7 +1745,7 @@ test("async coordinator handles a question and resumes that UI scope before its 
         return call("early", "task_complete", { summary: "过早交付", evidence: "无", deliverableRefs: [] });
       }
       if (turns === 3) {
-        assert(rows.some(m => m.callId === "early" && m.error));
+        assert(rows.some(m => m.callId === "early" && m.error && m.text?.includes("coding_verify_pending")));
         return call("stale", "send_message", { target: workId, replyTo: "stale", message: "错误答复" });
       }
       if (turns === 4) {
@@ -2718,4 +2720,131 @@ test("long delivery uses a read-only multi-turn audit without exposing review co
     assert(packets.some(p => p.roles.length === 1 && p.messages[0] === follow.messages[0]));
     assert(!(await store.messages(task.workSession!)).some(m => m.text?.includes("READ P2 0")));
   } finally { await engine.close(); await store.close(); }
+});
+
+test("real worker receives a ready expert result after a nonexecuted late message, without replay", {timeout:30000}, async t=>{
+  const {engine,store,employee,add,segment}=await fixture();
+  await employee.updateProfile(p=>{p.deliveryReviewEnabled=false;});
+  let firstReady!:()=>void,start!:()=>void,release!:()=>void;
+  const returned=new Promise<void>(r=>firstReady=r), started=new Promise<void>(r=>start=r), held=new Promise<void>(r=>release=r);
+  // Observe the real queue append, not a delay or simulated tool result.
+  const finish=(AsyncCoordinator.prototype as any).finish;
+  t.mock.method(AsyncCoordinator.prototype as any,"finish",function(this:AsyncCoordinator,...args:any[]){
+    finish.apply(this,args);firstReady();
+  });
+  let main=0,childRuns=0;
+  try{
+    engine.providers.chat=async(model,_system,_prompt,_defs,signal,_emit,id,_cache,_defer,_scope,scene)=>{
+      assert.notEqual(scene,"delivery-review");
+      if(model.selection==="p/vision"){
+        childRuns++;start();
+        await waitForFixtureSignal(held,t.signal,signal);
+        return {role:"assistant",text:"[BLOCKED] 真实专家结束，此处未执行外部操作。"};
+      }
+      const rows=await store.messages(id!);
+      switch(++main){
+        case 1:return call("open-expert","delegate",{scene:"computer",scope:"one",task:"只读核对页面",continueWork:true});
+        case 2:{
+          await waitForFixtureSignal(started,t.signal,signal);
+          release();
+          await waitForFixtureSignal(returned,t.signal,signal);
+          const work=rows.find(r=>r.callId==="open-expert"&&r.role==="tool")!.phaseWork!;
+          assert(work);
+          return call("late","send_message",{target:work.id,message:"再核对一下"});
+        }
+        case 3:{
+          const deferred=rows.find(r=>r.callId==="late")!;
+          const real=rows.find(r=>r.role==="user"&&r.phaseWork)!;
+          assert(deferred&&!deferred.error&&!deferred.phaseWork&&!isSuccessfulObservation(deferred,true));
+          assert.equal(JSON.parse(deferred.text!).status,"result_ready");
+          assert.equal(JSON.parse(deferred.text!).executed,false);
+          assert(real.seq!>deferred.seq!);
+          assert.equal(rows.filter(r=>r.role==="user"&&r.phaseWork).length,1);
+          assert.equal(childRuns,1);
+          return call("wait","task_wait",{checkpoint:"已有结果，等人工决定",delayMinutes:5});
+        }
+        default:throw Error("unexpected extra turn "+main);
+      }
+    };
+    const task=await segment(await add("检查指定页面"));
+    assert.equal(task.status,"deferred",JSON.stringify((await store.messages(task.workSession!)).slice(-3)));
+    assert.equal(main,3);assert.equal(childRuns,1);assert(!task.completion);
+  }finally{release();await engine.close();await store.close();}
+});
+
+for(const mode of ["result","steer","cancel","coding"] as const) test("task completion waits on a real expert event and never replays: "+mode,{timeout:30000},async t=>{
+  const {engine,store,employee,add,segment}=await fixture();
+  await employee.updateProfile(p=>{p.deliveryReviewEnabled=false;});
+  let start!:()=>void,release!:()=>void,waiting!:()=>void;
+  const started=new Promise<void>(r=>start=r),held=new Promise<void>(r=>release=r),entered=new Promise<void>(r=>waiting=r);
+  const originalWait=AsyncCoordinator.prototype.wait;
+  // Signal when the production coordinator actually installed its wake callback.
+  t.mock.method(AsyncCoordinator.prototype,"wait",function(this:AsyncCoordinator,state:any,signal:AbortSignal){
+    const pending=originalWait.call(this,state,signal);
+    if(this.busy&&state.wakeBackground)waiting();
+    return pending;
+  });
+  let main=0,childRuns=0,rootId="";
+  let running:Promise<Task>|undefined;
+  const steer="新要求：先暂停当前任务，不要提交此前的结果";
+  try{
+    engine.providers.chat=async(model,_system,_prompt,_defs,signal,_emit,id,_cache,_defer,_scope,scene)=>{
+      assert.notEqual(scene,"delivery-review");
+      if(model.selection==="p/vision"){
+        childRuns++;start();
+        await waitForFixtureSignal(held,t.signal,signal);
+        return {role:"assistant",text:"[BLOCKED] 专家已结束，未执行外部操作。"};
+      }
+      rootId=id!;
+      switch(++main){
+        case 1:return call("busy-delegate","delegate",{scene:"computer",scope:"page",task:"查询页面",continueWork:true});
+        case 2:
+          await waitForFixtureSignal(started,t.signal,signal);
+          return call("premature","task_complete",{summary:"不应交付的旧总结",evidence:"尚无回执",deliverableRefs:[]});
+        case 3:{
+          assert.notEqual(mode,"cancel","cancelled wait must not run another model");
+          const rows=await store.messages(rootId);
+          const pending=rows.find(r=>r.callId==="premature")!;
+          assert(pending);
+          assert.equal(Boolean(pending.error),mode==="coding","the existing coding gate refusal is not reclassified");
+          const receipt=JSON.parse(pending.text!);
+          assert.equal(receipt.code,mode==="coding"?"coding_verify_pending":"experts_pending");
+          assert.equal(receipt.ok,false);assert.equal(receipt.executed,false);
+          assert(!isSuccessfulObservation(pending,true));
+          if(mode==="result"||mode==="coding") assert(rows.some(r=>r.role==="user"&&r.phaseWork&&r.seq!>pending.seq!));
+          else {
+            assert(rows.some(r=>r.role==="user"&&r.runtime==="steer"&&r.text===steer));
+            assert(!rows.some(r=>r.role==="user"&&r.phaseWork),"user steer may wake before the expert finishes");
+          }
+          return call("new-decision","task_wait",{checkpoint:"按当前要求暂停",delayMinutes:5});
+        }
+        default:throw Error("unexpected polling model turn "+main);
+      }
+    };
+    const task=await add("检索页面并据实际情况交付","lightweight",mode==="coding"?"coding":"general");
+    running=segment(task);
+    await waitForFixtureSignal(entered,t.signal);
+    const before=await store.messages(rootId);
+    const pending=before.find(r=>r.role==="tool"&&r.callId==="premature")!;
+    assert(pending&&Boolean(pending.error)===(mode==="coding")&&JSON.parse(pending.text!).executed===false);
+    const current=await employee.findTask(task.id);
+    assert.equal(current?.status,"running");assert(!current?.completion);assert(!current?.deliverable);
+    assert.equal(main,2);assert.equal(childRuns,1);
+    assert.equal(typeof engine.active.get(rootId)?.wakeBackground,"function");
+    if(mode==="result"||mode==="coding")release();
+    else if(mode==="steer")engine.steer(rootId,{role:"user",text:steer,actorId:"owner"});
+    else engine.cancel(rootId);
+    const result=await running;
+    const after=await store.messages(rootId);
+    assert.equal(main,mode==="cancel"?2:3);
+    assert.equal(childRuns,1);
+    assert.equal(after.filter(r=>r.role==="tool"&&r.name==="task_complete").length,1);
+    assert(!result.completion&&!result.deliverable);
+    assert.notEqual(result.status,"done");
+    const chat=await employee.chat("owner");
+    assert(!(await store.messages(chat.id)).some(r=>r.delivery),"no premature user-facing report");
+  }finally{
+    if(rootId&&engine.active.has(rootId))engine.cancel(rootId);
+    release();await running?.catch(()=>{});await engine.close();await store.close();
+  }
 });
