@@ -1,12 +1,83 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { promisify } from "node:util";
+import { setTimeout as sleep } from "node:timers/promises";
+import WebSocket from "ws";
 import { createServer } from "vite";
 import vue from "@vitejs/plugin-vue";
-const run=promisify(execFile);
+// Chrome's desktop headless window has a minimum width (500px in Chrome 159).
+// Set the actual CSS viewport via CDP instead of trusting --window-size or
+// loosening the mobile assertion. Wait for the real rendered fixture result.
+async function browserFixture(binary:string, profile:string, url:string, width:number):Promise<string> {
+  const child=spawn(binary,["--headless=new","--no-sandbox","--disable-gpu","--no-first-run",
+    "--no-default-browser-check","--remote-debugging-port=0","--user-data-dir="+profile,"about:blank"],
+    {stdio:["ignore","ignore","pipe"],windowsHide:true});
+  let socket:WebSocket|undefined;
+  let port="", stderr="", startError:Error|undefined;
+  child.on("error",error=>{startError=error});
+  child.stderr!.on("data",chunk=>{
+    stderr=(stderr+String(chunk)).slice(-8192);
+    port ||= stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/)?.[1]||"";
+  });
+  try {
+    const started=Date.now()+10000;
+    while(!port && Date.now()<started) {
+      if(startError) throw startError;
+      assert.equal(child.exitCode,null,"Chrome exited before opening DevTools");
+      try {port=(await readFile(join(profile,"DevToolsActivePort"),"utf8")).split("\n")[0].trim()} catch {}
+      if(!port) await sleep(50);
+    }
+    assert(/^\d+$/.test(port),"Chrome DevTools did not start");
+    const pages=await (await fetch(`http://127.0.0.1:${port}/json/list`,{signal:AbortSignal.timeout(5000)})).json() as {type:string,webSocketDebuggerUrl:string}[];
+    const page=pages.find(target=>target.type==="page");
+    assert(page?.webSocketDebuggerUrl,"Chrome has no page target");
+    socket=new WebSocket(page.webSocketDebuggerUrl,{handshakeTimeout:5000});
+    await once(socket,"open");
+    const ws=socket;
+    let seq=0;
+    const pending=new Map<number,{resolve:(value:any)=>void,reject:(error:Error)=>void,timer:NodeJS.Timeout}>();
+    ws.on("message",raw=>{
+      const message=JSON.parse(raw.toString()),call=pending.get(message.id);
+      if(!call)return;
+      pending.delete(message.id);clearTimeout(call.timer);
+      if(message.error)call.reject(Error(message.error.message));else call.resolve(message.result);
+    });
+    ws.on("error",error=>{
+      for(const call of pending.values()){clearTimeout(call.timer);call.reject(error)}
+      pending.clear();
+    });
+    const command=(method:string,params:Record<string,unknown>={})=>new Promise<any>((resolve,reject)=>{
+      const id=++seq,timer=setTimeout(()=>{pending.delete(id);reject(Error(method+" timed out"))},5000);
+      pending.set(id,{resolve,reject,timer});
+      ws.send(JSON.stringify({id,method,params}));
+    });
+    await command("Emulation.setDeviceMetricsOverride",{width,height:900,deviceScaleFactor:1,mobile:width<768});
+    await command("Page.navigate",{url});
+    const deadline=Date.now()+25000;
+    while(Date.now()<deadline){
+      const reply=await command("Runtime.evaluate",{
+        expression:`location.href===${JSON.stringify(url)} ? (document.querySelector('#result')?.textContent || '') : ''`,
+        returnByValue:true,
+      });
+      const report=reply.result?.value;
+      if(typeof report==="string"&&report&&report!=="pending")return report;
+      await sleep(75);
+    }
+    throw Error("fixture did not return a result");
+  } finally {
+    socket?.terminate();
+    if(child.exitCode===null&&child.signalCode===null&&!startError){
+      const exited=once(child,"exit").then(()=>true);
+      child.kill("SIGTERM");
+      if(!(await Promise.race([exited,sleep(2000,false)]))){
+        child.kill("SIGKILL");await exited;
+      }
+    }
+  }
+}
 
 test("adaptive report review: authorized draft is immediately readable, remains unaccepted, and keeps its exact link after settlement", {skip:process.env.VEGA_TEST_CHROME!=="1",timeout:90000},async()=>{
   const root=process.cwd(),temp=join(root,".tmp"); await mkdir(temp,{recursive:true});
@@ -79,8 +150,8 @@ test("adaptive report review: authorized draft is immediately readable, remains 
     for(const width of [390,1280]){
       const url:string=`http://127.0.0.1:${address.port}/.tmp/${basename(dir)}/index.html?width=${width}`;
       const browser=process.env.VEGA_CHROME_PATH||"C:/Program Files/Google/Chrome/Application/chrome.exe";
-      const {stdout}:{stdout:string}=await run(browser,["--headless=new","--no-sandbox","--disable-gpu",`--window-size=${width},900`,"--user-data-dir="+join(dir,`profile-${width}`),"--virtual-time-budget=10000","--dump-dom",url],{timeout:45000,maxBuffer:4<<20,windowsHide:true});
-      const report:string|undefined=stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1]; assert.equal(report,"ok",`${width}px: ${report||"fixture did not return a result"}`);
+      const report=await browserFixture(browser,join(dir,`profile-${width}`),url,width);
+      assert.equal(report,"ok",`${width}px: ${report}`);
     }
   }finally{await server.close();await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100})}
 });
