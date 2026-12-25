@@ -14,6 +14,7 @@ import type { Outcome } from "./tools";
 import { isTokenBudgetTrippedError } from "./token-budget";
 import { ProviderError } from "./provider";
 import { completionInputError } from "./public-tools";
+import { DELIVERY_SUMMARY_MAX, validDeliverySummary } from "../../shared/task-delivery.js";
 import { clip, type Redactor } from "./util";
 
 // The session, not the current employee setting, owns the scheduler contract.
@@ -1103,7 +1104,7 @@ export class CodingAdviserGate {
     const final = calls.find(closeout);
     if (final && this.root.codingDesignV2) {
       const summary = final.arguments.summary;
-      const badSummary = summary !== undefined && (typeof summary !== "string" || !summary.trim() || [...summary].length > 400);
+      const badSummary = summary !== undefined && !validDeliverySummary(summary);
       const invalid = completionInputError(final.arguments);
       const hint = !workPending && !final.arguments.files && !final.arguments.preview && !final.arguments.outlineReviewRetry
         ? await this.preflight?.(task) : undefined;
@@ -1112,7 +1113,7 @@ export class CodingAdviserGate {
       const fresh = hint && hint !== this.lastPreflight;
       this.lastPreflight = hint;
       if (badSummary || invalid || fresh) return blocked(badSummary ? "coding_summary_invalid" : "coding_delivery_invalid",
-        [badSummary && "summary 须为 1–400 字。", invalid && this.redact.text(invalid), hint,
+        [badSummary && ("summary 须为非空字符串，安全上限 " + DELIVERY_SUMMARY_MAX + " 字。"), invalid && this.redact.text(invalid), hint,
           "本批未执行。保留正文和已有回执，一次修正上述问题后再提交，无需重做任务。"].filter(Boolean).join("\n"));
     }
     const live = () => this.isLive(task, scope, signal);

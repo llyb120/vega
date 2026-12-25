@@ -141,6 +141,7 @@ test("replanned task checks the original outline, waits for clarification, then 
 
 test("export replay: 429 inside isolated browser_agent returns error to lightweight coordinator, retries cleanly, writes body once and delivers once with every screenshot", async () => {
   const { store, engine, employee, driver, add, segment, deliveries } = await fixture();
+  await employee.updateProfile(p => { p.deliveryReviewEnabled = false; });
   const selected: string[] = [];
   let phase = 0, bodySeq = 0;
   engine.providers.chat = withReviewer(async (model, _system, messages, definitions) => {
@@ -180,16 +181,12 @@ test("export replay: 429 inside isolated browser_agent returns error to lightwei
       assert(!prompt.includes("TC46"), "the body is not echoed into the resume prompt");
       return plan("completed", "completed");
     }
-    // Summary over 400 chars with [], as in the export: rejected by the schema first.
+    // Ordinary over-target summary reaches the actual existing body guard.
     if (phase === 9) return call("c1", "employee", { action: "complete", deliverableRef: [], text: "证据：TAPD 与 DataBrain 只读核对。", summary: "长".repeat(467) });
     if (phase === 10) {
-      assert(lastTool(messages, "task_complete").error);
-      return call("c2", "employee", { action: "complete", deliverableRef: [], text: "证据：TAPD 与 DataBrain 只读核对。", summary: "方案已交付。" });
-    }
-    if (phase === 11) {
       const refused = lastTool(messages, "task_complete");
       assert(refused.error && refused.text.includes(`deliverableRefs:[${bodySeq}]`) && refused.text.includes("不要重写"), refused.text);
-      return call("c3", "employee", { action: "complete", deliverableRef: [bodySeq], text: "证据：TAPD 与 DataBrain 只读核对。", summary: "方案已交付。" });
+      return call("c2", "employee", { action: "complete", deliverableRef: [bodySeq], text: "证据：TAPD 与 DataBrain 只读核对。", summary: "方案已交付。" });
     }
     throw Error("unexpected extra model turn " + phase);
   });
@@ -201,9 +198,9 @@ test("export replay: 429 inside isolated browser_agent returns error to lightwei
     const work = job.workSession!;
     job = await segment(job);
     assert.equal(job.status, "done");
-    assert.equal(phase, 11);
+    assert.equal(phase, 10);
     assert.deepEqual(driver.length, 1, "one browser operation, nothing replayed");
-    assert.deepEqual(selected, ["p/light", "p/light", "p/vision", "p/light", "p/vision", "p/vision", "p/light", "p/light", "p/light", "p/light", "p/light"]);
+    assert.deepEqual(selected, ["p/light", "p/light", "p/vision", "p/light", "p/vision", "p/vision", "p/light", "p/light", "p/light", "p/light"]);
 
     assert.equal(job.deliverable, BODY);
     assert.deepEqual(job.deliverableRefs, [bodySeq]);
@@ -216,7 +213,8 @@ test("export replay: 429 inside isolated browser_agent returns error to lightwei
     assert(!rows.some(m => m.role === "assistant" && !m.model && m.text?.includes("TC46") && m.text !== rows.at(-1)!.text), "no recovery message repeats the body");
     const sent = await deliveries();
     assert.equal(sent.length, 1, "one delivery to the chat");
-    assert.equal(sent[0].text, job.completion + "\n\n**已交付**");
+    assert.equal(job.deliveryReviewStatus, "skipped_by_setting");
+    assert.equal(sent[0].text, job.completion + "\n\n**已交付·未复核**");
     assert.equal(sent[0].tasks?.[0]?.id, job.id);
 
     const session = await store.session(work);
@@ -414,3 +412,69 @@ test("employee task_complete: [] with a written body is refused once naming it, 
     assert.equal(task.deliverableNeeded, undefined);
   } finally { await engine.close(); await store.close(); }
 });
+
+for (const review of [false, true]) {
+  test("ordinary over-target answer succeeds on first real Engine submission / review=" + review, async () => {
+    const { store, engine, employee, add, segment, deliveries } = await fixture();
+    const summary = ("合成故事：小狐狸在森林中发现一个小小的星星，并和朋友一起回家。".repeat(20)).slice(0, 440);
+    const nextAction = "如果想继续这个创作，可以给小狐狸设计下一段冒险。";
+    const expected = summary + "\n\n**下一步**：" + nextAction;
+    let main = 0, audits = 0;
+    try {
+      await employee.updateProfile(p => { p.deliveryReviewEnabled = review; });
+      const job = await add("写一则虚构故事");
+      const scripted = withReviewer(async (_model, _system, _rows, defs) => {
+        assert.equal(++main, 1, "never call the main model again to count or shorten");
+        const summarySchema = defs.find(d => d.name === "task_complete")!.parameters.properties.summary;
+        assert.equal(summarySchema.maxLength, 8000);
+        return call("long-answer", "task_complete", { evidence:"本次为文本创作，无外部行动。", summary, nextAction, deliverableRefs:[] });
+      });
+      engine.providers.chat = async function(...args) {
+        if (args[10] === "delivery-review") audits++;
+        return scripted.apply(this,args);
+      };
+      withModel(engine);
+      const done = await segment(job);
+      assert.equal(done.status,"done",JSON.stringify({waiting:done.waiting,result:done.result}));
+      assert.equal(main,1);
+      assert.equal(audits,review?1:0);
+      assert.equal(done.summary,expected);
+      const rows = await store.messages(done.workSession!);
+      const receipts = rows.filter(r=>r.role==="tool"&&r.name==="task_complete");
+      assert.equal(receipts.length,1);
+      assert.equal(JSON.parse(receipts[0].text!).ok,true);
+      assert(!receipts[0].error);
+      const sent = await deliveries();
+      assert.equal(sent.length,1);
+      assert(sent[0].text!.includes(expected),"complete accepted answer remains in visible chat");
+    } finally {await engine.close(); await store.close();}
+  });
+
+  test("over-target answer does not bypass real invalid evidence gate / review=" + review, async () => {
+    const { store, engine, employee, add, segment } = await fixture();
+    const summary = "合成创作：" + "小狐狸继续寻找星星。".repeat(40);
+    let main = 0, audits = 0;
+    try {
+      await employee.updateProfile(p => { p.deliveryReviewEnabled = review; });
+      const job = await add("写一则虚构故事");
+      const scripted = withReviewer(async (_model,_system,rows) => {
+        if (++main===1) return call("bad-evidence","task_complete",{summary,evidence:"main#999999",deliverableRefs:[]});
+        assert.equal(main,2);
+        const refused = lastTool(rows,"task_complete");
+        assert(refused?.error);
+        assert.match(refused.text,/999999|无效/);
+        return call("correct-evidence","task_complete",{summary,evidence:"本次为文本创作，无外部行动。",deliverableRefs:[]});
+      });
+      engine.providers.chat = async function(...args) {
+        if(args[10]==="delivery-review") audits++;
+        return scripted.apply(this,args);
+      };
+      withModel(engine);
+      const done = await segment(job);
+      assert.equal(done.status,"done",JSON.stringify({waiting:done.waiting,result:done.result}));
+      assert.equal(done.summary,summary);
+      assert.equal(main,2);
+      assert.equal(audits,review?1:0,"invalid host reference must never invoke a model reviewer");
+    } finally {await engine.close();await store.close();}
+  });
+}

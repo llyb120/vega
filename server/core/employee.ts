@@ -1,4 +1,5 @@
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
+import { DELIVERY_SUMMARY_MAX, validDeliverySummary } from "../../shared/task-delivery.js";
 import { scheduleRules, standingAnswer, updateStandingAnswer } from "../../shared/schedule-supplements";
 import { codingInterimBound, codingInterimWatermark, interimLine, interimDisplay, interimProofCurrent, interimEnabled, currentInterim, makeInterim, interimText, canOfferInterim, type InterimDelivery } from "./interim-delivery";
 import {
@@ -5323,8 +5324,7 @@ export class Employee {
             const stepOutputs = (current.stepOutputs || []).filter((output: Obj) => output.session === current.workSession);
             const excludeAuto = stepOutputs.map((output: Obj) => output.ref);
             const planOk = this.planReady(current, execOpts?.deliveryReview);
-            const length = typeof summary === "string" ? [...summary].length : 0;
-            const summaryValid = summary === undefined || (typeof summary === "string" && !!summary.trim() && length <= 400);
+            const summaryValid = summary === undefined || validDeliverySummary(summary);
             const cited = evidence && planOk
               ? resolveDeliverable(sessionRows, deliverableRef, { since, sinceSeq, exactRefs: !!execOpts?.deliveryReview, confirmEmpty: current.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs })
               : { error: "skip", texts: [] as string[], refs: [] as number[] };
@@ -6611,8 +6611,8 @@ export class Employee {
                 `task_complete requires a settled plan for the latest requirements and result evidence. 尚未交付：evidence=${evidence ? "非空" : "空"}，plan=${t.plan?.length || 0}步，未验证步骤=${pending.join("、") || "无"}，planRevision=${t.planRevision || 0}，revision=${t.revision || 0}。请在evidence补齐实际结果与验证证据；未完成步骤继续执行，真实验证后再用task_progress提交对应最新要求的完整plan。${settleHint}${bodySavedHint}`,
               );
               const length = typeof summary === "string" ? [...summary].length : 0;
-              const summaryError = summary !== undefined && !(typeof summary === "string" && summary.trim() && length <= 400)
-                ? `Delivery summary requires 1–400 characters; received ${length} (type: ${typeof summary}). 尚未交付：summary须为非空、非全空白的字符串，中英文、标点、空格与换行均计数。请先填写或精简summary，直接回答问题，保留重要限制与需用户处理事项；完整证据放evidence，不要原样重试或直接截断。`
+              const summaryError = summary !== undefined && !validDeliverySummary(summary)
+                ? `Delivery summary requires 1–${DELIVERY_SUMMARY_MAX} characters; received ${length} (type: ${typeof summary}). 尚未交付：summary须为非空字符串；仅异常过长时需将完整报告放正文。请先填写或精简summary，直接回答问题，保留重要限制与需用户处理事项；完整证据放evidence，不要原样重试或直接截断。`
                 : "";
               const cited = resolveDeliverable(sessionRows, deliverableRef, { since, sinceSeq, exactRefs: !!execOpts?.deliveryReview, confirmEmpty: t.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs });
               if (cited.error) {

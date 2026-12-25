@@ -1,0 +1,56 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import vue from "@vitejs/plugin-vue";
+import { build } from "vite";
+import { browserFixtureResult } from "./browser-fixture-result";
+
+const fixture = String.raw`
+import {createApp,h,nextTick,vaporInteropPlugin} from "vue";
+import ChatMessage from "../web/src/ChatMessage.vue";
+import "../web/src/style.css";
+const check=(x,m)=>{if(!x)throw Error(m)};
+const short="当前结果："+ "甲".repeat(440)+"末尾保留";
+const lead="关键结论。\n\n"+"核查细节，原文未删除。\n\n".repeat(120)+"最后一句必须保留。";
+const action="建议核对实际权限后执行。";
+const caveat="注意：正式环境尚未核验。";
+const full=lead+"\n\n**下一步**："+action+"\n\n"+caveat;
+const make=(seq,text)=>({seq,role:"assistant",at:1000+seq,delivery:true,deliveryQuality:"full",conclusion:"success",text});
+const app=createApp({render:()=>h("main",{class:"chat-column"},[make(1,short),make(2,full)].map(message=>h(ChatMessage,{key:message.seq,message,name:"BOT"})))});
+app.use(vaporInteropPlugin);const errors=[];app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
+const pause=async()=>{await nextTick();await new Promise(r=>setTimeout(r,30));await nextTick();check(!errors.length,errors.join(";"));};
+(async()=>{
+ await pause();
+ const one=document.querySelector('[data-message-seq="1"]'),two=document.querySelector('[data-message-seq="2"]');
+ check(innerWidth===390||innerWidth===1280,"wrong viewport");
+ check(one.textContent.includes("末尾保留")&&!one.querySelector(".chat-report-toggle"),"ordinary 440-character answer must remain visible");
+ const block=two.querySelector(".chat-reply-fold"),button=two.querySelector(".chat-report-toggle");
+ check(block.classList.contains("collapsed")&&button.getAttribute("aria-expanded")==="false","long receipt is not folded");
+ check(block.textContent.includes("最后一句必须保留。"),"long receipt has been actually truncated, not visually collapsed");
+ check(!block.textContent.includes(action)&&two.textContent.split(action).length===2&&two.textContent.includes(caveat),"nextAction or caveat hidden or duplicated in collapsed block");
+ button.click();await pause();
+ check(!block.classList.contains("collapsed")&&button.getAttribute("aria-expanded")==="true"&&block.textContent.includes("最后一句必须保留。"),"cannot expand complete original answer");
+ button.click();await pause();
+ check(block.classList.contains("collapsed"),"cannot fold again");
+ document.querySelector("#result").textContent="PASS";
+})().catch(e=>document.querySelector("#result").textContent="FAIL "+(e.stack||e.message));
+`;
+test("real Chromium long delivery keeps complete answer and visible next action; ordinary over-target answer is open",{skip:process.env.VEGA_TEST_CHROME!=="1",timeout:90000},async()=>{
+ const dir=await mkdtemp(join(tmpdir(),"vega-summary-receipt-"));
+ const entry=resolve("tests/__delivery_summary_fixture__.js");
+ const assets=new Map<string,{type:string,body:Buffer|string}>();
+ const server=createServer((req,res)=>{const a=assets.get(req.url||"/");res.writeHead(a?200:404,{"content-type":a?.type||"text/plain"});res.end(a?.body);});
+ try {
+  await build({configFile:false,logLevel:"silent",plugins:[vue(),{name:"delivery-summary-fixture",resolveId:id=>id===entry?id:undefined,load:id=>id===entry?fixture:undefined}],
+    define:{"process.env.NODE_ENV":'"production"',__VEGA_BUILD_VERSION__:'"fixture"',__VEGA_BUILD_TIME__:'"fixture"'},
+    build:{lib:{entry,name:"summary",formats:["iife"],fileName:()=>"fixture.js",cssFileName:"fixture"},rollupOptions:{output:{inlineDynamicImports:true}},outDir:dir}});
+  assets.set("/fixture.js",{type:"text/javascript",body:await readFile(join(dir,"fixture.js"))});
+  assets.set("/fixture.css",{type:"text/css",body:await readFile(join(dir,"fixture.css"))});
+  assets.set("/",{type:"text/html;charset=utf-8",body:'<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/fixture.css"><main id="app"></main><output id="result">pending</output><script src="/fixture.js"></script>'});
+  await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));const addr=server.address();assert(addr&&typeof addr!=="string");
+  for(const width of [390,1280])assert.equal(await browserFixtureResult(process.env.VEGA_CHROME_PATH||"chromium","http://127.0.0.1:"+addr.port+"/",join(dir,"profile-"+width),{width,height:844,timeoutMs:30000}),"PASS","viewport "+width);
+ }finally{if(server.listening)await new Promise<void>(r=>server.close(()=>r()));await rm(dir,{recursive:true,force:true,maxRetries:3});}
+});
