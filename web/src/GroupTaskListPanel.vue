@@ -150,8 +150,10 @@ function open(member, task) {
               </button>
               <div v-if="isExpanded(group)" class="group-chain-nodes">
                 <div v-for="node in group.nodes" :key="node.id" class="chain-node-row" :class="{ cancelled: node.task?.status === 'cancelled', missing: node.missing }">
-                  <span v-for="(openGuide, gi) in node.guides" :key="gi" class="guide" :class="{ open: openGuide }" aria-hidden="true"></span>
-                  <span v-if="node.depth > 0" class="branch-join" :class="{ last: node.isLast }" aria-hidden="true"></span>
+                  <span v-if="node.depth > 0" class="chain-indent" aria-hidden="true">
+                    <span v-for="(openGuide, gi) in node.guides" :key="gi" class="guide" :class="{ open: openGuide }"></span>
+                    <span class="branch-join" :class="{ last: node.isLast }"></span>
+                  </span>
                   <button v-if="!node.missing" type="button" class="chain-node-item" :data-task-id="node.id" :title="node.task.text" @click="open(member, node.task)">
                     <span :class="['state-dot', taskTone(node.task.status)]" aria-hidden="true"></span>
                     <span v-if="node.task.chainSeq" class="chain-seq">#{{ node.task.chainSeq }}</span>
@@ -525,17 +527,25 @@ function open(member, task) {
 .chain-node-row.cancelled .chain-node-item {
   opacity: 0.66;
 }
+/* Match the task tab and work panel: deep decorative guides can shrink. */
+.chain-indent {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(26%, 140px);
+}
 .guide {
   position: relative;
-  flex: none;
+  flex: 0 1 14px;
   width: 14px;
+  min-width: 0;
 }
 .guide.open::before {
   content: "";
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 6px;
+  left: 50%;
   border-left: 1.5px solid var(--border-strong);
 }
 .branch-join {
