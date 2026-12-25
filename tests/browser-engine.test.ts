@@ -745,3 +745,30 @@ test("concurrent browser_tabs(action=\"open\") from distinct sessions overlap an
     if (prevMode !== undefined) process.env.VEGA_BROWSER_MODE = prevMode;
   }
 });
+
+test("formatView distinguishes CSS viewport, crop rectangle and output image pixels", async (t: TestContext) => {
+  const store = await Store.open(":memory:");
+  t.after(()=>store.close());
+  await store.saveSession({id:"owner",title:"",cwd:".",createdAt:0});
+  const chrome=new Chrome(store,new ChromeBridge(),"");
+  const screenshotB64=(await sharp({create:{width:800,height:600,channels:3,background:{r:220,g:230,b:240}}}).jpeg().toBuffer()).toString("base64");
+  const raw={url:"https://example.test/",title:"Example",viewport:[800,600,1],items:[],text:"Loaded",screenshotB64};
+  const full=await chrome.formatView("owner","C1-1",raw);
+  assert.deepEqual(full.cssViewport,[800,600]);
+  assert.deepEqual(full.imagePixelSize,[800,600]);
+  assert.deepEqual(full.viewport,[800,600]);
+  assert.equal(full.cropRect,undefined);
+  const cropped=await chrome.formatView("owner","C1-1",{...raw,zoomCss:[300,20,160,90]});
+  assert.deepEqual(cropped.cssViewport,[800,600]);
+  assert.deepEqual(cropped.cropRect,[300,20,160,90]);
+  assert.deepEqual(cropped.imagePixelSize,[160,90]);
+  assert.deepEqual(cropped.viewport,[160,90]);
+  assert.equal(cropped.images[0].x,300);
+  assert.equal(cropped.images[0].pixelWidth,160);
+  const {screenshotB64: _shot, ...noShot}=raw;
+  for (const viewport of [undefined, [], [800], [0,600], [800,-1], [NaN,600], [800,Infinity], ["800",600]]) {
+    const unknown=await chrome.formatView("owner","C1-1",{...noShot,viewport});
+    assert.equal(unknown.cssViewport,undefined, "unobserved fallback dimensions must not be evidence");
+    if (viewport === undefined) assert.deepEqual(unknown.viewport,[1280,800], "legacy fallback stays unchanged");
+  }
+});
