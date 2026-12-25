@@ -552,7 +552,7 @@ test("P2 ui-snapshot-sandbox: rewrites asset URLs, materializes offline bundle, 
 
 // ---------- Config, Fallback Routing, Evidence & Frontend Integration ----------
 
-test("ui_polish scene config: vision-only validation, no spawn, and explicit -> vision coding -> computer fallback", () => {
+test("ui_polish scene config: vision-only validation, no spawn, and explicit -> image-capable main/lightweight -> computer fallback", () => {
   assert.ok(SCENE_KEYS.includes("ui_polish"));
   assert.equal(isVisionRequiredScene("ui_polish"), true);
 
@@ -581,10 +581,11 @@ test("ui_polish scene config: vision-only validation, no spawn, and explicit -> 
   assert.equal(uiPolishPrimaryModel(cfgExplicit), "p1/vision-ui");
   assert.equal(boundSceneModel(cfgExplicit, { scene: "ui_polish" }), "p1/vision-ui");
 
-  // Priority 2: when scenes.ui_polish is empty, prefer image-capable coding model over computer
+  // Priority 2: when scenes.ui_polish is empty, prefer image-capable main model over computer
   const cfgVisionCoding = makeConfig({
     lightweight: ["p1/text-only"],
-    coding: ["p1/text-only", "p1/vision-code"],
+    scheduler_main: ["p1/text-only", "p1/vision-code"],
+    coding: ["p1/vision-ui"],
     computer: ["p1/vision-comp"],
     ui_polish: [],
   });
@@ -592,14 +593,19 @@ test("ui_polish scene config: vision-only validation, no spawn, and explicit -> 
   assert.equal(uiPolishPrimaryModel(cfgVisionCoding), "p1/vision-code");
   assert.equal(boundSceneModel(cfgVisionCoding, { scene: "ui_polish" }), "p1/vision-code");
   assert.deepEqual(uiPolishCandidateModels(cfgVisionCoding), ["p1/text-only", "p1/vision-code", "p1/vision-comp"]);
+  const viaLight = makeConfig({ scheduler_main: ["p1/text-only"], lightweight: ["p1/vision-ui"], coding: ["p1/vision-code"], computer: ["p1/vision-comp"] });
+  assert.equal(uiPolishPrimaryModel(viaLight), "p1/vision-ui");
+  const archivedOnly = makeConfig({ scheduler_main: ["p1/text-only"], lightweight: [], coding: ["p1/vision-code"], computer: [] });
+  assert.equal(sceneAvailable(archivedOnly, "ui_polish"), false);
 
-  // Priority 3: when coding has no vision models, fall back to computer
+  // Priority 3: when main/lightweight have no vision models, fall back to computer
   const cfgComputerFallback = makeConfig({
     lightweight: ["p1/text-only"],
     coding: ["p1/text-only"],
     computer: ["p1/vision-comp"],
     ui_polish: [],
   });
+  cfgComputerFallback.scenes!.coding = ["p1/vision-ui"]; // Archived list is intentionally ignored.
   assert.equal(sceneAvailable(cfgComputerFallback, "ui_polish"), true);
   assert.equal(uiPolishPrimaryModel(cfgComputerFallback), "p1/vision-comp");
   assert.equal(boundSceneModel(cfgComputerFallback, { scene: "ui_polish" }), "p1/vision-comp");

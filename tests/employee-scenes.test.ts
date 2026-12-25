@@ -34,12 +34,12 @@ function waitForFixtureSignal(event: Promise<void>, ...signals: AbortSignal[]) {
 }
 
 
-async function fixture(activeOwner = true) {
+async function fixture(activeOwner = true, mainPool: string[] = []) {
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
   if (activeOwner) await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
-  await store.put("config", { model: "p/code", scenes: { lightweight: ["p/light"], coding: ["p/code"], planner: ["p/light"], verifier: ["p/light"], computer: ["p/vision"] }, provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: Object.fromEntries(["light", "code", "vision", "failed"].map(id => [id, { modalities: { input: id === "vision" ? ["text", "image"] : ["text"] }, limit: { context: 128000, output: 8192 } }])) } } });
+  await store.put("config", { model: "p/code", scenes: { lightweight: ["p/light"], coding: ["p/archived"], ...(mainPool.length && {scheduler_main: mainPool}), planner: ["p/light"], verifier: ["p/light"], computer: ["p/vision"] }, provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: Object.fromEntries(["light", "code", "vision", "failed"].map(id => [id, { modalities: { input: id === "vision" ? ["text", "image"] : ["text"] }, limit: { context: 128000, output: 8192 } }])) } } });
   const employee = await engine.employee.for((await engine.employee.create({ name: "Scene employee" }, "owner")).id);
   const add = async (text: string, profile = "lightweight", workKind: "general" | "coding" = profile === "coding" ? "coding" : "general") => {
     const created = await employee.execute("", { action: "add", kind: "todo", text, profile, workKind });
@@ -154,7 +154,7 @@ test("CLI coding handoff needs no coding model and returns to the coordinator", 
 });
 
 for (const cli of [false, true]) test(`coding returns to lightweight before browser verification (${cli ? "CLI" : "model"})`, async () => {
-  const { store, engine, manual } = await fixture();
+  const { store, engine, manual } = await fixture(true, ["p/code"]);
   const { Tools } = await import("../server/core/tools");
   const original = Tools.prototype.runCodingCLI;
   const requests: string[] = [];
@@ -195,7 +195,7 @@ for (const cli of [false, true]) test(`coding returns to lightweight before brow
 });
 
 for (const cli of [false, true]) test(`lightweight coordinates browser findings, authorized fixes and rechecks (${cli ? 'CLI' : 'model'})`, async () => {
-  const { store, engine, manual } = await fixture();
+  const { store, engine, manual } = await fixture(true, ["p/code"]);
   const { Tools } = await import('../server/core/tools');
   const original = Tools.prototype.runCodingCLI;
   const route: string[] = [];
@@ -230,7 +230,7 @@ for (const cli of [false, true]) test(`lightweight coordinates browser findings,
 });
 
 test("isolated browser and code phases return structured evidence without polluting coordinator history or leaking bash/task tools", async () => {
-  const { store, engine, manual } = await fixture();
+  const { store, engine, manual } = await fixture(true, ["p/code"]);
   (engine as any).chromeFor = async () => ({
     execute: async () => ({
       tabTag: "C1-1",
@@ -389,7 +389,7 @@ test("legacy caller frames stay inert and undeclared switches cannot change mode
 });
 
 test("lightweight stays unavailable when its scene models are empty (no default-model fallback)", async () => {
-  const { store, engine, employee, add, segment } = await fixture();
+  const { store, engine, employee, add, segment } = await fixture(true, ["p/code"]);
   const config = await engine.config(); config.scenes!.lightweight = []; await store.put("config", config);
   try {
     const job = await add("只读代码分析后查询状态");
@@ -466,7 +466,7 @@ test("mid-phase user steer interrupts an active browser_agent cleanly and hands 
 });
 
 test("ordinary manual sessions and isolated computer task sessions cannot use the employee-only lightweight transition", async () => {
-  const { store, engine, employee, add } = await fixture();
+  const { store, engine, employee, add } = await fixture(true, ["p/code"]);
   try {
     for (const computer of [false, true]) {
       const task = computer ? await add("browser-only work") : undefined;
@@ -486,7 +486,7 @@ test("ordinary manual sessions and isolated computer task sessions cannot use th
 });
 
 test("employee communication reselects the configured lightweight model instead of keeping a stale coding selection", async () => {
-  const { store, engine, employee } = await fixture();
+  const { store, engine, employee } = await fixture(true, ["p/code"]);
   try {
     const chat = await employee.chat("owner");
     chat.model = "p/code"; chat.scene = "coding"; await store.saveSession(chat);
@@ -528,7 +528,7 @@ const chromeNames = (definitions: { name: string }[]) => definitions.filter(tool
 
 test("a scene covered by the current preferred model stays reachable: code_agent is offered and executes an isolated coding phase", async () => {
   const { store, engine, manual } = await fixture();
-  const config = await engine.config(); config.scenes!.coding = ["p/light", "p/code"]; await store.put("config", config);
+  const config = await engine.config(); config.scenes!.scheduler_main = ["p/light", "p/code"]; await store.put("config", config);
   let phase = 0;
   engine.providers.chat = async (model, _system, messages, definitions) => {
     assert.equal(model.selection, "p/light");
@@ -738,7 +738,7 @@ test("one model for every scene: lightweight coordinator delegates code_agent th
 });
 
 test("Fork-Join phase barrier: mixed coordinator + concurrent code_agent/browser_agent run together while standalone tools still cannot mix with phases", async () => {
-  const { store, engine, manual } = await fixture();
+  const { store, engine, manual } = await fixture(true, ["p/code"]);
   const config = await engine.config();
   config.scheduler = { globalSlots: 4, perEmployeeSlots: 4 };
   await store.put("config", config);
@@ -1170,7 +1170,7 @@ test("browser_agent loop guard trips after repeated stale navigation without sho
 });
 
 test("code_agent loop guard trips on repeated identical failing tool calls and forces [BLOCKED] wrap-up", async () => {
-  const { store, engine, manual } = await fixture();
+  const { store, engine, manual } = await fixture(true, ["p/code"]);
   let coordTurn = 0, codeTurn = 0;
   engine.providers.chat = async (model, _system, messages, definitions) => {
     if (model.selection === "p/light") {
@@ -1258,7 +1258,7 @@ test("queued task after task_wait writes queueReason instead of stale checkpoint
 test("code_agent applies 3-tier OOM stop-loss (remind -> ban retries -> circuit break) and emits restorePoint ledger", async () => {
   const { store, engine, manual } = await fixture();
   const config = await engine.config();
-  config.scenes!.coding = ["p/code"];
+  config.scenes!.scheduler_main = ["p/code"];
   await store.put("config", config);
 
   const oomCmd = `node -e "console.log('services/datamap: compile: signal: killed'); process.exit(1)"`;

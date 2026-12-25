@@ -360,20 +360,28 @@ export function sceneModelRows(config: Config | { scenes?: Record<string, SceneM
   const ids = config?.scenes?.[scene];
   return Array.isArray(ids) ? ids.map((row) => sceneModelSelection(row, scene)).filter((row): row is SceneModelSelection => !!row) : [];
 }
+export function mainExecutionModels(config: Config): string[] {
+  const main = sceneModels(config, "scheduler_main");
+  return main.length ? main : sceneModels(config, "lightweight");
+}
 export function sceneModels(config: Config, scene: string): string[] {
+  // "coding" remains a historical scene / standalone expert role, not a separately
+  // configurable model pool. Storage readers use sceneModelRows for the raw rows.
+  if (scene === "coding") return mainExecutionModels(config);
   return sceneModelRows(config, scene).map((row) => row.model);
 }
 /**
  * Ordered candidate model selections for `ui_polish`:
  * 1) explicitly configured `scenes.ui_polish` models;
- * 2) fallback to `scenes.coding` models (filtered to image-capable at resolve time);
+ * 2) fallback to main and lightweight models (filtered to image-capable at resolve time);
  * 3) fallback to `scenes.computer` models (always image-capable).
  */
 export function uiPolishCandidateModels(config: Config): string[] {
   return [
     ...new Set([
       ...sceneModels(config, "ui_polish"),
-      ...sceneModels(config, "coding"),
+      ...sceneModels(config, "scheduler_main"),
+      ...sceneModels(config, "lightweight"),
       ...sceneModels(config, "computer"),
     ]),
   ];
@@ -381,13 +389,13 @@ export function uiPolishCandidateModels(config: Config): string[] {
 /**
  * Resolve the primary image-capable model selection for `ui_polish`:
  * 1) explicitly configured `scenes.ui_polish[0]`;
- * 2) first `scenes.coding` model that supports images;
+ * 2) first main or lightweight model that supports images;
  * 3) `scenes.computer[0]`.
  */
 export function uiPolishPrimaryModel(config: Config): string | undefined {
   const explicit = sceneModels(config, "ui_polish")[0];
   if (explicit) return explicit;
-  for (const id of sceneModels(config, "coding")) {
+  for (const id of [...sceneModels(config, "scheduler_main"), ...sceneModels(config, "lightweight")]) {
     try {
       if (resolveModel(config, id).supportsImages) return id;
     } catch {
@@ -620,6 +628,7 @@ export function validateConfig(c: Config) {
         Array.isArray(models),
       "Invalid scene",
     );
+    if (scene === "coding") continue; // Archived rows need not resolve after a provider is removed.
     for (const row of models) {
       const selection = sceneModelSelection(row, scene);
       if (!selection) continue;

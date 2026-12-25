@@ -476,11 +476,11 @@ test("async JS script sandbox blocks host escape, SSRF, timeouts before/after aw
   } finally { await close(); }
 });
 
-test("one-click script generation calls the coding model and auto-repairs invalid async scripts in dry-run mode", async () => {
+test("one-click script generation calls the main model and auto-repairs invalid async scripts in dry-run mode", async () => {
   const { store, engine, close } = await fixture();
   try {
     await store.put("config", {
-      scenes: { lightweight: ["fixture/light"], coding: ["fixture/coder"] },
+      scenes: { lightweight: ["fixture/light"], scheduler_main: ["fixture/coder"], coding: ["fixture/retired"] },
       provider: {
         fixture: {
           api: "openai-completions",
@@ -534,7 +534,7 @@ test("one-click script generation calls the coding model and auto-repairs invali
 
     assert.equal(liveNetworkCalled, false, "script validation during generation must use dry-run http and never hit live network");
     assert.equal(calls.length, 2, "must auto-repair failed draft in one retry");
-    assert.equal(calls[0].model, "fixture/coder", "must use the coding scene model");
+    assert.equal(calls[0].model, "fixture/coder", "must use the main execution model");
     assert.equal(calls[0].scene, "trigger-script");
     assert.match(calls[0].cacheKey, /^trigger-script:/);
     assert.equal(calls[0].cacheKey, calls[1].cacheKey);
@@ -572,12 +572,12 @@ test("one-click script generation calls the coding model and auto-repairs invali
     await assert.rejects(triggersApi(engine.triggers, { ...alice, role: "viewer" }, "POST", ["generate-script"], { prompt: "test" }), /只读/);
     await assert.rejects(triggersApi(engine.triggers, { ...alice, role: "viewer" }, "POST", ["test-script"], { script: "return;" }), /只读/);
 
-    // Missing coding model reports a clear error (when codingExecutor is model).
+    // An archived coding choice is not a live fallback or a prerequisite.
     await store.put("config", {
-      scenes: { lightweight: ["fixture/light"], coding: [] },
+      scenes: { lightweight: [], coding: ["fixture/light"] },
       provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test", models: { light: { limit: { context: 128000, output: 8192 } } } } },
     });
-    await assert.rejects(triggersApi(engine.triggers, alice, "POST", ["generate-script"], { prompt: "test" }), /编码模型/);
+    await assert.rejects(triggersApi(engine.triggers, alice, "POST", ["generate-script"], { prompt: "test" }), /主执行模型/);
   } finally { await close(); }
 });
 

@@ -18,14 +18,14 @@ test("scene model search filters names, ids and variants without weakening the v
     { entries, props: { personal: false }, stripUserPrefix: (s: string) => s.replace(/^user:/, "") },
   );
   const ids = (key: string, query: string) => Array.from(matchingEntries(key, query), (row: any) => row.id);
-  assert.deepEqual(ids("coding", "  ALPHA "), ["alpha/chat"]);
-  assert.deepEqual(ids("coding", "variant/high"), ["beta/vision/variant/high"]);
+  assert.deepEqual(ids("scheduler_main", "  ALPHA "), ["alpha/chat"]);
+  assert.deepEqual(ids("scheduler_main", "variant/high"), ["beta/vision/variant/high"]);
   assert.deepEqual(ids("computer", ""), ["beta/vision", "beta/vision/variant/high"]);
   assert.deepEqual(ids("computer", "alpha"), []);
-  assert.deepEqual(ids("coding", "not found"), []);
-  assert.equal(selectedLabel("coding", "alpha/chat"), "Alpha · alpha/chat");
+  assert.deepEqual(ids("scheduler_main", "not found"), []);
+  assert.equal(selectedLabel("scheduler_main", "alpha/chat"), "Alpha · alpha/chat");
   assert.equal(selectedLabel("computer", "alpha/chat"), "alpha/chat（暂不可用）");
-  assert.equal(selectedLabel("coding", "gone"), "gone（暂不可用）");
+  assert.equal(selectedLabel("scheduler_main", "gone"), "gone（暂不可用）");
   assert.match(source, /v-model="selection\.query"/);
   assert.match(source, /selection\.model && !matchingEntries\(key, selection\.query\)\.some/, "filtering must retain the selected value");
   assert.match(source, /没有匹配的模型/);

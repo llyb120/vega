@@ -535,7 +535,8 @@ export class Catalog {
       }
     };
     recordSelection(cfg?.model);
-    for (const sceneVal of Object.values(cfg?.scenes || {})) {
+    for (const [sceneKey, sceneVal] of Object.entries(cfg?.scenes || {})) {
+      if (sceneKey === "coding") continue; // Archived lists do not pin obsolete models in active pickers.
       const list = Array.isArray(sceneVal)
         ? sceneVal
         : sceneVal && typeof sceneVal === "object" && Array.isArray((sceneVal as any).models)

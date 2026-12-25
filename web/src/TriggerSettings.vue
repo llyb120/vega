@@ -260,12 +260,12 @@ onBeforeUnmount(() => { disposed = true; });
           <div class="script-ai-box">
             <div class="script-ai-head">
               <span class="script-ai-title"><Icon name="code" :size="14" />一键编写脚本</span>
-              <span class="hint">调用编码模型生成并校验异步脚本</span>
+              <span class="hint">使用主执行模型生成脚本并校验；未单独设置时使用沟通与任务起步模型</span>
             </div>
             <textarea v-model="scriptPrompt" name="trigger-script-prompt" rows="2" maxlength="4000" placeholder="描述何时触发以及要调用什么接口，例如：任务结论成功或失败时推送结果到企业微信，有新产物生成时把产物标题、预览链接和任务链接推到另一个群" @keydown.ctrl.enter.prevent="generateScript" @keydown.meta.enter.prevent="generateScript"></textarea>
             <div class="script-ai-actions">
               <small class="hint">如不想向模型暴露真实密钥，可在需求中写占位符，生成后再替换；已有脚本时会按新要求改写。</small>
-              <button type="button" name="trigger-script-generate" class="primary sm" :disabled="busy || generating || !scriptPrompt.trim()" @click="generateScript"><Icon name="zap" :size="14" />{{ generating ? '编码模型编写中…' : '一键编写' }}</button>
+              <button type="button" name="trigger-script-generate" class="primary sm" :disabled="busy || generating || !scriptPrompt.trim()" @click="generateScript"><Icon name="zap" :size="14" />{{ generating ? '脚本编写中…' : '一键编写' }}</button>
             </div>
             <p v-if="generatedInfo" class="script-ai-result">已由 <code>{{ generatedInfo.model }}</code> 生成：{{ generatedInfo.summary }}</p>
           </div>
