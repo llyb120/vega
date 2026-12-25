@@ -175,3 +175,105 @@ test("archive old page retains exact V1/V2 authored headings beside the latest p
     assert.equal(projected[0].seq,undefined,"read-only archive never becomes a live message cursor");
   }
 });
+
+test("adaptive terminal statuses preserve exact reasons and stale provisional state cannot replace a final peer",()=>{
+  const make=(seq:number,id:string,n:number,status:"reviewing"|"program_validated"|"skipped_low_risk"|"final",reason?:string[])=>{
+    const ref={id,number:n,status,revisionFamily:"frame-A",...(reason&&{deliveryReviewReason:reason})};
+    const content="整版正文 "+id+"\n\n**下一步**：保留真实限制。";
+    return {...revision(seq,id,n,status),...versionNotice(content,ref),delivery:status!=="reviewing",
+      ...(status==="reviewing"&&{deliveryReviewStatus:"pending_review",deliveryReviewReason:reason})};
+  };
+  const pending=make(1,"pending",1,"reviewing",["private_provisional"]),program=make(3,"program",2,"program_validated",["program_proof"]),
+    low=make(5,"low",3,"skipped_low_risk",["low_risk_text"]);
+  const result=foldChatVersionCards([{...low,chatVersionPeers:[chatVersionPeer(pending),chatVersionPeer(program),chatVersionPeer(low)]}]) as Row[];
+  assert.equal(result.length,1);
+  const versions=result[0].chatVersionCard.entries as ChatVersionEntry[];
+  assert.deepEqual(versions.map(v=>[v.status,v.deliveryReviewReason]),[["reviewing",["private_provisional"]],["program_validated",["program_proof"]],["skipped_low_risk",["low_risk_text"]]]);
+  assert.match(versions[1]!.text,/^整版正文 program/);assert.match(versions[2]!.text,/\*\*下一步\*\*/);
+  // Same immutable ID transitions from pending to final in a rerender, and
+  // a delayed old peer cannot restore private/pending reasons or status.
+  const delivered=make(7,"pending",1,"final");
+  const next=foldChatVersionCards([{...delivered,chatVersionPeers:[chatVersionPeer(pending),chatVersionPeer(delivered)]}]) as Row[];
+  const settled=next[0].chatVersionCard?.entries?.find((v:ChatVersionEntry)=>v.id==="pending")||next[0].deliveryVersion;
+  assert.equal(settled.status,"final");assert(!settled.deliveryReviewReason?.includes("private_provisional"));
+});
+test("owner-only adaptive drafts never enter another shared chat's peer index, including forged number and nested history",async t=>{
+  const store=await Store.open(":memory:");t.after(()=>store.close());
+  const owner=await store.newSession({employeeId:"e",ownerId:"owner"});
+  const member=await store.newSession({employeeId:"e",ownerId:"owner",botUserId:"other"});
+  const draft={id:"private-owner",number:1,status:"reviewing",revisionFamily:"frame-A",ownerOnly:"owner",chars:100,at:1,deliveryReviewReason:["private_provisional"]};
+  const delivered={id:"public",number:2,status:"program_validated",revisionFamily:"frame-A",chars:100,at:2,deliveryReviewReason:["program_proof"]};
+  const task={id:"task",owner:{token:"",name:"owner"},chatSource:{session:owner.id,seq:1},createdAt:1,text:"synthetic",status:"done",deliveryVersions:[draft,delivered]} as unknown as Task;
+  await store.putEmployeeTask("e","task",true,1,JSON.stringify(task));
+  const privateRow={...revision(1,draft.id,1,"reviewing"),text:"PRIVATE_OWNER_FIXTURE",delivery:false,progress:true,deliveryReviewStatus:"pending_review",deliveryReviewReason:draft.deliveryReviewReason};
+  await store.append(owner.id,privateRow as Message);
+  await store.append(owner.id,revision(2,delivered.id,2,delivered.status) as Message);
+  const ownerRows=await store.messages(owner.id);
+  const exactOwner=await chatVersionIndex(store,owner.id,ownerRows);
+  assert(JSON.stringify(exactOwner).includes("PRIVATE_OWNER_FIXTURE"));
+  // Inject an impossible accidental peer into a synthetic member's exact
+  // source set to prove the index itself fails closed, not just dispatch.
+  await store.append(member.id,{...privateRow,deliveryVersion:{...privateRow.deliveryVersion,number:999}} as Message);
+  const publicRow={...revision(2,delivered.id,2,delivered.status),text:"PUBLIC_RESULT",delivery:true,
+    deliveryVersionHistory:[{...draft,text:"PRIVATE_OWNER_NESTED_FIXTURE"},{...delivered,text:"PUBLIC_RESULT"}]};
+  await store.append(member.id,publicRow as unknown as Message);
+  const memberRows=await store.messages(member.id);
+  const indexed=await chatVersionIndex(store,member.id,memberRows);
+  assert.equal(indexed.length,1);
+  assert(!JSON.stringify(indexed).includes("PRIVATE_OWNER"));
+  assert(!JSON.stringify(indexed).includes("private-owner"));
+  assert(!JSON.stringify(indexed).includes("private_provisional"));
+  assert.equal(indexed[0]!.deliveryVersion?.status,"program_validated");
+  assert.deepEqual(indexed[0]!.deliveryVersion?.deliveryReviewReason,["program_proof"]);
+});
+
+test("out-of-order same-ID final and provisional receipts retain exact final body, next action, files, seq and latest anchor",()=>{
+  const pendingRef={id:"same",number:1,status:"reviewing" as const,revisionFamily:"frame-A",deliveryReviewReason:["private_provisional"]};
+  const deliveredRef={...pendingRef,status:"final" as const,deliveryReviewReason:undefined};
+  const latestRef={id:"next",number:2,status:"program_validated" as const,revisionFamily:"frame-A",deliveryReviewReason:["program_proof"]};
+  const privateText="PRIVATE_PROVISIONAL_STALE_TEXT",finalText="FINAL SUMMARY\n\n**下一步**：FINAL NEXT";
+  const stale={...revision(17,"same",1,"reviewing"),...versionNotice(privateText,pendingRef),updatedAt:9999,delivery:false,progress:true,
+    files:[{name:"private-stale.txt",url:"/api/files/private-stale.txt",size:1}]};
+  const final={...revision(7,"same",1,"final"),...versionNotice(finalText,deliveredRef),updatedAt:1050,delivery:true,
+    files:[{name:"exact-final.txt",url:"/api/files/exact-final.txt",size:12}]};
+  const latest={...revision(20,"next",2,"program_validated"),...versionNotice("NEWEST",latestRef),delivery:true};
+  const check=(e:ChatVersionEntry)=>{
+    assert.equal(e.status,"final");assert.equal(e.text,finalText);assert.equal(e.seq,7);
+    assert.equal(e.media?.files?.[0]?.name,"exact-final.txt");assert(!e.deliveryReviewReason?.includes("private_provisional"));
+  };
+  for(const peers of [[chatVersionPeer(final),chatVersionPeer(stale)],[chatVersionPeer(stale),chatVersionPeer(final)]]){
+    const rows=foldChatVersionCards([{...latest,chatVersionPeers:peers}]) as Row[];
+    assert.equal(rows.length,1);assert.equal(rows[0].seq,20);
+    check(rows[0].chatVersionCard.entries.find((v:ChatVersionEntry)=>v.id==="same"));
+    assert(!JSON.stringify(rows[0].chatVersionCard).includes(privateText));
+  }
+  // A terminal notice that intentionally has no attachments must not inherit
+  // provisional files simply because the new entry omitted media.
+  const noFiles={...final,files:[]};
+  for(const peers of [[chatVersionPeer(noFiles),chatVersionPeer(stale)],[chatVersionPeer(stale),chatVersionPeer(noFiles)]]){
+    const rows=foldChatVersionCards([{...latest,chatVersionPeers:peers}]) as Row[];
+    const e=rows[0].chatVersionCard.entries.find((v:ChatVersionEntry)=>v.id==="same");
+    assert.equal(e.text,finalText);assert.equal(e.status,"final");assert.equal(e.seq,7);assert(!e.media?.files?.length);
+  }
+  // Only a confirmed immutable final manifest is available. Show no stale
+  // draft body or file as final; the exact version can be retrieved by ID.
+  const manifest=foldChatVersionCards([{...stale,chatVersionManifest:[deliveredRef]}]) as Row[];
+  assert.equal(manifest.length,1);
+  assert.equal(manifest[0].chatVersionCard.entries[0].status,"final");
+  assert.equal(manifest[0].chatVersionCard.entries[0].manifestOnly,true);
+  assert.equal(manifest[0].chatVersionCard.entries[0].text,"");
+  assert.equal(manifest[0].chatVersionPeerOnly,true);assert(!manifest[0].files?.length);
+  // Only a stale cached row is loaded. A later-updated nonterminal peer
+  // may neither become the card's anchor nor supply its top-level files.
+  for(const seq of [7,17]){
+    const page=foldChatVersionCards([{...stale,seq,chatVersionPeers:[chatVersionPeer(final)]}]) as Row[];
+    assert.equal(page.length,1);assert.equal(page[0].seq,7);assert.equal(page[0].deliveryVersion.status,"final");
+    assert.equal(page[0].chatVersionPeerOnly,true);assert(!page[0].files?.length);
+    check(page[0].chatVersionCard.entries[0]);
+  }
+  // In-place terminal row can still carry a cached same-ID draft history.
+  // Its actual final notice, not that stale history, defines the canonical body.
+  const finalWithHistory={...final,deliveryVersionHistory:[{...pendingRef,text:privateText,seq:17}]};
+  const history=foldChatVersionCards([{...latest,chatVersionPeers:[chatVersionPeer(finalWithHistory)]}]) as Row[];
+  check(history[0].chatVersionCard.entries.find((v:ChatVersionEntry)=>v.id==="same"));
+});

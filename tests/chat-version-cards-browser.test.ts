@@ -12,13 +12,13 @@ const fixture=String.raw`
 import {createApp,h,ref,nextTick,vaporInteropPlugin} from "vue";
 import ChatMessage from "../web/src/ChatMessage.vue";
 import {foldChatVersionCards,chatVersionPeer} from "../shared/chat-version-cards";
-import {formatDeliveryVersionHeading} from "../shared/delivery-version-history";
+import {formatDeliveryVersionHeading,isFinalDeliveryVersionStatus} from "../shared/delivery-version-history";
 import "../web/src/style.css";
 const root=document.getElementById("app"), result=document.getElementById("result");
 const check=(ok,msg)=>{if(!ok)throw Error(msg)};
 const req=(seq,n,notice)=>({role:"assistant",seq,at:1000+seq,text:"需求选择 "+n,delivery:true,taskNoticeId:notice,decisionSeq:n,
   requirementNoticeVersion:{id:"req:"+n,family:"req",number:n},tasks:[{id:"requirement",title:"任务意图",status:"waiting"}],topicTaskId:"requirement"});
-const report=(seq,n,status)=>({role:"assistant",seq,at:1000+seq,text:(["final","accepted","unverified","skipped_by_setting"].includes(status)&&!(n===1&&["final","skipped_by_setting"].includes(status))?"**"+formatDeliveryVersionHeading(n,status)+"**\n\n":"")+"报告结论 V"+n,taskNoticeId:"report-"+n,
+const report=(seq,n,status)=>({role:"assistant",seq,at:1000+seq,text:(isFinalDeliveryVersionStatus(status)&&!(n===1&&["final","skipped_by_setting"].includes(status))?"**"+formatDeliveryVersionHeading(n,status)+"**\n\n":"")+"报告结论 V"+n,taskNoticeId:"report-"+n,
   delivery:true,deliveryVersion:{id:"report"+n,number:n,status,revisionFamily:"report-frame"},topicTaskId:"report",
   tasks:[{id:"report",title:"报告",status:status==="final"?"done":"waiting"}],
   files:[{name:"V"+n+".txt",url:"/api/files/V"+n+".txt",size:10}]});
@@ -38,7 +38,7 @@ async function api(path,method,payload){
 }
 const app=createApp({render:()=>h("main",{class:"chat-scroll"},
   foldChatVersionCards(rows.value).map(m=>h(ChatMessage,{key:m.chatVersionCard?.key||m.seq,message:m,name:"BOT",employeeId:"e",tasks:tasks.value,
-    taskStatus:{requirement:"waiting",report:"waiting"},canAnswer:true,canAcceptInterim:true,quotable:true,reportApi:allowRead.value?api:undefined,onTask:(id,target)=>links.push([id,target])})))});
+    taskStatus:{requirement:"waiting",report:"waiting",adaptive:"done"},canAnswer:true,canAcceptInterim:true,quotable:true,reportApi:allowRead.value?api:undefined,onTask:(id,target)=>links.push([id,target])})))});
 app.use(vaporInteropPlugin); app.config.errorHandler=e=>errors.push(String(e));app.mount(root);
 const turn=async()=>{await nextTick();await new Promise(r=>setTimeout(r,15));await nextTick();check(!errors.length,errors.join(";"))};
 const card=seq=>root.querySelector('[data-message-seq="'+seq+'"]');
@@ -99,6 +99,41 @@ const open=(el,label)=>{const b=[...el.querySelectorAll("button")].find(b=>b.get
   await turn();
   check(card(12)?.textContent.includes("普通任务通知无版本")&&card(12).querySelector(".chat-task-link"),"ordinary non-version task footer crashed");
   check(!card(12).querySelector(".chat-vh-body")&&!card(12).querySelector(".chat-version-card"),"ordinary task created a false version detail");
+  // Actual adaptive status labels/reason must belong to the selected version,
+  // not the latest message. Both successful shortcut outcomes are terminal.
+  const adaptive=(seq,n,status,reason)=>{
+    const row=report(seq,n,status);
+    return {...row,taskNoticeId:"adaptive-"+n,topicTaskId:"adaptive",
+      text:(isFinalDeliveryVersionStatus(status)?"**"+formatDeliveryVersionHeading(n,status)+"**\n\n":"")+"版本正文 "+n+"\n"+("原稿文字完整保留。\n\n").repeat(95)+"\n\n**下一步**：真实后续 "+n,
+      delivery:isFinalDeliveryVersionStatus(status),deliveryQuality:isFinalDeliveryVersionStatus(status)?"full":undefined,conclusion:isFinalDeliveryVersionStatus(status)?"success":undefined,
+      deliveryVersion:{id:"adaptive-v"+n,number:n,status,revisionFamily:"adaptive-frame",deliveryReviewReason:[reason]},
+      deliveryReviewReason:[reason],deliveryReviewStatus:status==="reviewing"?"pending_review":status,
+      tasks:[{id:"adaptive",title:"自适应复核",status:status==="reviewing"?"running":"done"}]};
+  };
+  const p1=adaptive(14,1,"reviewing","private_provisional"),p2=adaptive(15,2,"program_validated","program_proof"),p3=adaptive(16,3,"skipped_low_risk","low_risk_text");
+  tasks.value=[...tasks.value,{id:"adaptive",title:"自适应复核",status:"done",deliveryVersions:[p1.deliveryVersion,p2.deliveryVersion,p3.deliveryVersion]}];
+  // A delayed older state for the SAME immutable program-validated report
+  // has a different body and file and newer transport timestamp.
+  const oldProgram={...p2,updatedAt:9999,text:"PRIVATE_STALE_PROGRAM",delivery:false,deliveryQuality:undefined,
+    deliveryReviewReason:["private_provisional"],deliveryReviewStatus:"pending_review",
+    deliveryVersion:{...p2.deliveryVersion,status:"reviewing",deliveryReviewReason:["private_provisional"]},files:[{name:"stale-private.txt",url:"/api/files/stale-private.txt",size:1}]};
+  rows.value=[...rows.value,{...p3,chatVersionPeers:[chatVersionPeer(p1),chatVersionPeer(p2),chatVersionPeer(oldProgram),chatVersionPeer(p3)]}];await turn();
+  check(!card(14)&&!card(15)&&card(16),"adaptive versions not folded into latest slot");
+  function checkAdaptiveTerminal(n,label,reason){
+    const el=card(16),v=el.querySelector(".chat-version-card");
+    check(v.dataset.versionId==="adaptive-v"+n&&v.textContent.includes(label)&&v.textContent.includes(reason),"wrong adaptive version state or reason "+v.textContent.slice(0,250));
+    const lead=v.querySelector(".chat-reply-fold");
+    check(lead.classList.contains("collapsed")&&!lead.textContent.includes("下一步")&&v.textContent.includes("真实后续 "+n),"terminal adaptive nextAction lost or hidden");
+    check(!v.textContent.includes("后台复核中 · 草稿未验收")&&!el.textContent.includes("PRIVATE_STALE_PROGRAM")&&!el.textContent.includes("stale-private.txt"),"terminal adaptive result relabeled pending or replaced by stale body/file");
+  }
+  checkAdaptiveTerminal(3,"低风险 · 未进行 AI 复核","低风险任务，无需独立模型复核");
+  open(card(16),"上一版");await turn();
+  checkAdaptiveTerminal(2,"程序校验 · 未调用 AI 复核","程序已核验本次结果的确定性证据");
+  open(card(16),"上一版");await turn();
+  check(card(16).querySelector(".chat-version-card").dataset.versionId==="adaptive-v1"&&card(16).textContent.includes("后台复核中 · 草稿未验收"),"pending draft mislabeled terminal");
+  check(!card(16).querySelector(".chat-vh-body .chat-reply-fold.collapsed")&&!card(16).textContent.includes("程序校验 · 未调用 AI 复核"),"pending draft falsely settled or folded");
+  open(card(16),"下一版");await turn();checkAdaptiveTerminal(2,"程序校验 · 未调用 AI 复核","程序已核验本次结果的确定性证据");
+
   check(!calls.some(c=>c[1]==="POST"),"version navigation must not submit an action");
   result.textContent="PASS";
 })().catch(e=>result.textContent="FAIL "+(e.stack||e.message));

@@ -474,13 +474,13 @@ onBeforeUnmount(() => {
             <label v-if="batchMode && canBatchHistory" class="task-batch-check" @click.stop>
               <input type="checkbox" :checked="selectedSet.has(group.task.id)" :disabled="bulkBusy" :aria-label="'选择任务 ' + taskDisplayTitle(group.task)" @change="toggleSelectTask(group.task.id)" />
             </label>
-            <button type="button" class="task-item" :data-row="group.task.id" :class="{ selected: selected?.id === group.task.id, attention: needsAttention(group.task.status), checked: batchMode && selectedSet.has(group.task.id) }" :aria-current="selected?.id === group.task.id ? 'true' : undefined" @click="batchMode && canBatchHistory ? toggleSelectTask(group.task.id) : emit('select', group.task.id)">
-              <span :class="['dot', isScheduleRun(group.task) ? scheduleRunStatusTone(group.task) : taskTone(group.task.status), { pulse: group.task.status === 'running' }]" aria-hidden="true"></span>
+            <button type="button" class="task-item" :data-row="group.task.id" :class="{ selected: selected?.id === group.task.id, attention: needsAttention(group.task), checked: batchMode && selectedSet.has(group.task.id) }" :aria-current="selected?.id === group.task.id ? 'true' : undefined" @click="batchMode && canBatchHistory ? toggleSelectTask(group.task.id) : emit('select', group.task.id)">
+              <span :class="['dot', isScheduleRun(group.task) ? scheduleRunStatusTone(group.task) : taskTone(group.task), { pulse: isRunningTask(group.task) }]" aria-hidden="true"></span>
               <span class="task-main">
                 <span v-if="isScheduleRun(group.task)" class="schedule-run-pill"><Icon name="repeat" :size="11" />定时 #{{ group.task.runSeq || '?' }}<template v-if="group.task.templateTitle"> · {{ group.task.templateTitle }}</template></span>
                 <strong>{{ taskDisplayTitle(group.task) }}</strong>
-                <span class="task-meta"><span :class="['status-text', isScheduleRun(group.task) ? scheduleRunStatusTone(group.task) : taskTone(group.task.status)]">{{ isScheduleRun(group.task) ? scheduleRunStatusLabel(group.task) : taskLabel(group.task.status) }}</span><span v-if="isPartialDelivery(group.task)" class="partial-delivery-pill">部分交付</span><span>{{ location(group.task) }}</span><time>{{ shortTime(group.task.scheduleFiredAt || group.task.createdAt) }}</time></span>
-                <span v-if="needsAttention(group.task.status)" class="task-ask"><span class="clamp">{{ group.task.status === 'approval' ? group.task.approval : group.task.waiting }}</span></span>
+                <span class="task-meta"><span :class="['status-text', isScheduleRun(group.task) ? scheduleRunStatusTone(group.task) : taskTone(group.task)]">{{ isScheduleRun(group.task) ? scheduleRunStatusLabel(group.task) : taskLabel(group.task) }}</span><span v-if="isPartialDelivery(group.task)" class="partial-delivery-pill">部分交付</span><span>{{ location(group.task) }}</span><time>{{ shortTime(group.task.scheduleFiredAt || group.task.createdAt) }}</time></span>
+                <span v-if="needsAttention(group.task)" class="task-ask"><span class="clamp">{{ group.task.status === 'approval' ? group.task.approval : group.task.waiting }}</span></span>
                 <span v-else-if="group.task.progress?.length" class="task-note">{{ group.task.progress.at(-1).text }}</span>
               </span>
               <span v-if="planProgress(group.task.plan)" class="task-plan" :title="`计划 ${planProgress(group.task.plan).done}/${planProgress(group.task.plan).total}`"><span class="ring" :style="{ '--p': planProgress(group.task.plan).percent }"></span>{{ planProgress(group.task.plan).done }}/{{ planProgress(group.task.plan).total }}</span>
@@ -499,7 +499,7 @@ onBeforeUnmount(() => {
                 :aria-current="selected?.id === group.template.id ? 'true' : undefined"
                 @click="batchMode && canBatchHistory && isEnded(group.template.status) ? toggleSelectTask(group.template.id) : emit('select', group.template.id)"
               >
-                <span :class="['dot', scheduleTemplateStatusTone(group.template, group.activeRun), { pulse: Boolean(group.activeRun && isRunningTask(group.activeRun.status)) }]" aria-hidden="true"></span>
+                <span :class="['dot', scheduleTemplateStatusTone(group.template, group.activeRun), { pulse: Boolean(group.activeRun && isRunningTask(group.activeRun)) }]" aria-hidden="true"></span>
                 <span class="task-main">
                   <span class="schedule-tag-line">
                     <span class="schedule-repeat-badge"><Icon name="repeat" :size="11" />{{ formatRepeatLabel(group.template.schedule?.repeat) }}</span>
@@ -520,25 +520,25 @@ onBeforeUnmount(() => {
               type="button"
               class="schedule-active-child"
               :data-row="group.activeRun.id"
-              :class="{ selected: selected?.id === group.activeRun.id, attention: needsAttention(group.activeRun.status) }"
+              :class="{ selected: selected?.id === group.activeRun.id, attention: needsAttention(group.activeRun) }"
               :aria-current="selected?.id === group.activeRun.id ? 'true' : undefined"
               @click="emit('select', group.activeRun.id)"
             >
-              <span :class="['dot', taskTone(group.activeRun.status), { pulse: isRunningTask(group.activeRun.status) }]" aria-hidden="true"></span>
+              <span :class="['dot', taskTone(group.activeRun), { pulse: isRunningTask(group.activeRun) }]" aria-hidden="true"></span>
               <span class="active-child-seq">#{{ group.activeRun.runSeq || '?' }}</span>
-              <span class="active-child-label">{{ taskLabel(group.activeRun.status) }}</span>
-              <span class="active-child-note truncate">{{ needsAttention(group.activeRun.status) ? (group.activeRun.approval || group.activeRun.waiting) : (group.activeRun.progress?.at(-1)?.text || '正在执行本轮定时任务…') }}</span>
+              <span class="active-child-label">{{ taskLabel(group.activeRun) }}</span>
+              <span class="active-child-note truncate">{{ needsAttention(group.activeRun) ? (group.activeRun.approval || group.activeRun.waiting) : (group.activeRun.progress?.at(-1)?.text || '正在执行本轮定时任务…') }}</span>
               <Icon name="right" :size="12" />
             </button>
           </div>
           <div v-else class="task-chain-group" role="listitem" :class="{ attention: group.hasAttention, expanded: isExpanded(group) }">
             <button type="button" class="chain-group-head" :aria-expanded="isExpanded(group)" @click="toggleChain(group.chainId, isExpanded(group))">
-              <span :class="['dot', taskTone(group.headTask.status), { pulse: group.headTask.status === 'running' }]" aria-hidden="true"></span>
+              <span :class="['dot', taskTone(group.headTask), { pulse: isRunningTask(group.headTask) }]" aria-hidden="true"></span>
               <span class="chain-group-main">
                 <strong>{{ group.chainTitle || taskDisplayTitle(group.headTask) || group.headTask.text }}</strong>
                 <span class="chain-group-meta">
                   <span class="chain-badge"><template v-if="asConversation(group)">对话 · {{ group.count }} 条记录</template><template v-else>任务链 · {{ group.count }} 节点<template v-if="group.branched"> · {{ group.branchCount }} 分支</template></template></span>
-                  <span :class="['status-text', taskTone(group.headTask.status)]">{{ taskLabel(group.headTask.status) }}</span>
+                  <span :class="['status-text', taskTone(group.headTask)]">{{ taskLabel(group.headTask) }}</span>
                 </span>
               </span>
               <Icon :name="isExpanded(group) ? 'down' : 'right'" :size="14" />
@@ -550,15 +550,15 @@ onBeforeUnmount(() => {
                 <label v-if="!node.missing && batchMode && canBatchHistory && isEnded(node.task.status)" class="task-batch-check chain-check" @click.stop>
                   <input type="checkbox" :checked="selectedSet.has(node.id)" :disabled="bulkBusy" :aria-label="'选择任务 ' + (taskDisplayTitle(node.task) || node.task.text)" @change="toggleSelectTask(node.id)" />
                 </label>
-                <button v-if="!node.missing" type="button" class="task-item chain-node" :data-row="node.id" :class="{ selected: selected?.id === node.id, attention: needsAttention(node.task.status), checked: batchMode && selectedSet.has(node.id) }" :aria-current="selected?.id === node.id ? 'true' : undefined" @click="batchMode && canBatchHistory && isEnded(node.task.status) ? toggleSelectTask(node.id) : emit('select', node.id)">
-                  <span :class="['dot', taskTone(node.task.status), { pulse: node.task.status === 'running' }]" aria-hidden="true"></span>
+                <button v-if="!node.missing" type="button" class="task-item chain-node" :data-row="node.id" :class="{ selected: selected?.id === node.id, attention: needsAttention(node.task), checked: batchMode && selectedSet.has(node.id) }" :aria-current="selected?.id === node.id ? 'true' : undefined" @click="batchMode && canBatchHistory && isEnded(node.task.status) ? toggleSelectTask(node.id) : emit('select', node.id)">
+                  <span :class="['dot', taskTone(node.task), { pulse: isRunningTask(node.task) }]" aria-hidden="true"></span>
                   <span class="task-main">
                     <span class="chain-node-line">
                       <span v-if="!asConversation(group) && node.task.chainSeq" class="chain-seq">#{{ node.task.chainSeq }}</span>
                       <span v-if="!asConversation(group) && edgeText(node)" class="chain-edge" :class="node.edgeKind">{{ edgeText(node) }}</span>
                       <strong>{{ taskDisplayTitle(node.task) || node.task.text }}</strong>
                     </span>
-                    <span class="task-meta"><span :class="['status-text', taskTone(node.task.status)]">{{ taskLabel(node.task.status) }}</span><span v-if="isPartialDelivery(node.task)" class="partial-delivery-pill">部分交付</span><span>{{ location(node.task) }}</span><time>{{ shortTime(node.task.createdAt) }}</time></span>
+                    <span class="task-meta"><span :class="['status-text', taskTone(node.task)]">{{ taskLabel(node.task) }}</span><span v-if="isPartialDelivery(node.task)" class="partial-delivery-pill">部分交付</span><span>{{ location(node.task) }}</span><time>{{ shortTime(node.task.createdAt) }}</time></span>
                   </span>
                 </button>
                 <span v-else class="chain-missing-node">已删除的前置任务</span>

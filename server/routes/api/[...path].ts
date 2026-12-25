@@ -1,4 +1,5 @@
 import { chatVersionIndex } from "../../core/chat-version-index";
+import { effectiveDeliveryReviewMode, isDeliveryReviewMode } from "../../../shared/delivery-review-mode";
 import { botMigration } from "../../core/bot-group-migration";
 import {
   botAccess, botAlerts, botDialog, BOT_ARCHIVE, BOT_SHARE, changeShare, cleanTag, currentTag, dialogHistory,
@@ -6,6 +7,7 @@ import {
 } from "../../core/bot-sharing";
 import { readFlowCalls } from "../../core/flow-calls";
 import { buildFlowCallSummaries, readFlowCallDetail } from "../../core/flow-audit";
+import { readAuditInputManifest, readAuditInputChunk } from "../../core/audit-input-archive";
 import { conversationArtifacts } from "../../core/conversation-artifacts";
 import { updateEmployeeAvatar, updateUserAvatar } from "../../core/employee-avatar";
 import { employeeMoodWeather } from "../../core/soul";
@@ -911,7 +913,27 @@ export default defineEventHandler(async (event) => {
         const narrator = session.groupId && !session.employeeId && !session.taskId
           ? (await engine.groups.get(session.groupId))?.narrator?.session : undefined;
         check(session.employeeId || session.taskId || narrator === session.id, 404, "Debug session not found");
-        return await sessionRecord(engine, session, getRequestURL(event).searchParams, false, user);
+        const query = getRequestURL(event).searchParams;
+        const archive = query.get("auditInput");
+        if (archive !== null) {
+          // No normal-session fallback or implicit parent redirect. This is the
+          // same admin/debug ACL as diagnostic export, checked on every page.
+          check(!session.phaseParent && !session.stageSource && !!session.taskId, 404, "Audit root not found");
+          const rawCall = query.get("flowCall")?.trim().replace(/^flow:/, "") || "";
+          check(rawCall && rawCall.length <= 128, 404, "Audit call not found");
+          if (archive === "manifest") {
+            const manifest = await readAuditInputManifest(store, session, rawCall);
+            check(manifest, 404, "Audit input not found");
+            return manifest;
+          }
+          check(archive === "chunk", 400, "Invalid audit input request");
+          const component = query.get("component"), page = query.get("page");
+          check(component !== null && page !== null && /^(0|[1-9]\d{0,8})$/.test(component) && /^(0|[1-9]\d{0,8})$/.test(page), 400, "Invalid audit input page");
+          const chunk = await readAuditInputChunk(store, session, rawCall, Number(component), Number(page));
+          check(chunk, 404, "Audit input page not retained");
+          return chunk;
+        }
+        return await sessionRecord(engine, session, query, false, user);
       }
       const query = getRequestURL(event).searchParams;
       const paged = query.has("limit") || query.has("offset") || query.get("paged") === "1";
@@ -1311,12 +1333,12 @@ export default defineEventHandler(async (event) => {
       }
       if (path[2] === "tasks" && path[4] === "delivery-versions" && method === "GET" &&
           (path.length === 6 || (path.length === 8 && path[6] === "files"))) {
-        return sendDeliveryVersion(event, await employee.deliveryVersion(path[3], path[5], path[7]));
+        return sendDeliveryVersion(event, await employee.deliveryVersion(path[3], path[5], path[7], user.id));
       }
       if (path[2] === "tasks" && path[4] === "artifacts" && path.length === 5 && method === "GET") {
         setHeader(event, "Cache-Control", "no-store");
         check(access.writable || access.readOnly, 403, "没有对话产物访问权限");
-        const index = await conversationArtifacts(store, employee.employeeId, decodeURIComponent(path[3]));
+        const index = await conversationArtifacts(store, employee.employeeId, decodeURIComponent(path[3]), user.id);
         check(index, 404, "对话不存在");
         return index;
       }
@@ -1564,10 +1586,12 @@ export default defineEventHandler(async (event) => {
         check(false, 404, "Browser route not found");
       }
       if (path[2] === "control" && method === "POST") {
-        if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "experimentalProgressiveQuery") || Object.hasOwn(a, "deliveryReviewEnabled"))
+        if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "experimentalProgressiveQuery") || Object.hasOwn(a, "deliveryReviewEnabled") || Object.hasOwn(a, "deliveryReviewMode"))
           check(a.action === "settings", 403, "仅保存 BOT 设置时允许提交这些字段");
-        if (Object.hasOwn(a, "deliveryReviewEnabled"))
+        if (Object.hasOwn(a, "deliveryReviewEnabled") || Object.hasOwn(a, "deliveryReviewMode"))
           check(access.mine && user.role !== "viewer", 403, "只有具备管理权限的 BOT 归属者可以修改交付复核设置");
+        if (Object.hasOwn(a, "deliveryReviewMode"))
+          check(isDeliveryReviewMode(a.deliveryReviewMode), 400, "交付复核模式须为 strict、auto 或 off");
         if (a.action === "settings") check(access.settings || access.principles, 403, "只有热心市民的管理者可以修改设置");
         if (a.action === "fire") check(false, 400, "职责配置已移除");
         if (["resume", "redispatch", "annotate"].includes(String(a.action || "")) && !isReportSave(a)) {
@@ -1607,7 +1631,7 @@ export default defineEventHandler(async (event) => {
         }
         const canManage = user.role !== "viewer" && state.ownerId === user.id;
         const canConfigure = !!user.id && canManage;
-        const { enabled, workStart, workEnd, useNewScheduler, experimentalAlignment, experimentalProgressiveQuery, deliveryReviewEnabled, ...visible } = state;
+        const { enabled, workStart, workEnd, useNewScheduler, experimentalAlignment, experimentalProgressiveQuery, deliveryReviewEnabled, deliveryReviewMode, ...visible } = state;
         const project = await interimDisplay(store, visible.tasks);
         const scoped = visible.tasks.map(task => requirementView(project(task, employee.employeeId), alignmentEnabled(state), query.get("stepSummaries") === "1"));
         const tasks = (query.get("stepSummaries") === "1" ? scoped.map(query.get("chatSummaries") === "1" ? chatTaskSummary : withoutStepOutputs) : scoped).map(sanitizeTaskForDisplay);
@@ -1630,7 +1654,7 @@ export default defineEventHandler(async (event) => {
           ...(access.readOnly && { alerts: await botAlerts(store, base.id, user.id) }),
           // Read-only capability for older clients that still gate continuous chat on this field.
           ...(access.writable && { useNewScheduler: true }),
-          ...(canManage && { experimentalAlignment: experimentalAlignment === true, experimentalProgressiveQuery: experimentalProgressiveQuery === true, deliveryReviewEnabled: deliveryReviewEnabled === true }),
+          ...(canManage && { experimentalAlignment: experimentalAlignment === true, experimentalProgressiveQuery: experimentalProgressiveQuery === true, deliveryReviewEnabled: effectiveDeliveryReviewMode({ deliveryReviewMode, deliveryReviewEnabled }) !== "off", deliveryReviewMode: effectiveDeliveryReviewMode({ deliveryReviewMode, deliveryReviewEnabled }) }),
           sleeping: Boolean(state.sleeping),
           ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
           ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),

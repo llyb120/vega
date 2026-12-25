@@ -1,13 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { promisify } from "node:util";
 import { createServer } from "vite";
 import vue from "@vitejs/plugin-vue";
 
-const run = promisify(execFile);
+import { browserFixtureResult } from "./browser-fixture-result";
 
 test("scene model search and deleted task cards work in the rendered UI", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 60000 }, async () => {
   const root = process.cwd(), temp = join(root, ".tmp");
@@ -156,28 +154,39 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         check(progressive() && !progressive().checked && saveButton.disabled, 'gradual query is default off');
         progressive().click(); await nextTick();
         saveButton.click(); await nextTick();
-        check(draft.experimentalProgressiveQuery === true && !('experimentalAlignment' in draft) && !('deliveryReviewEnabled' in draft), 'save only gradual query switch');
+        check(draft.experimentalProgressiveQuery === true && !('experimentalAlignment' in draft) && !('deliveryReviewEnabled' in draft) && !('deliveryReviewMode' in draft), 'save only gradual query switch');
         bot.experimentalProgressiveQuery = true; await nextTick();
         check(progressive().checked && saveButton.disabled, 'saved gradual query survives profile refresh');
         progressive().click(); await nextTick();
         saveButton.click(); await nextTick();
-        check(draft.experimentalProgressiveQuery === false && !('experimentalAlignment' in draft), 'gradual query can independently disable');
+        check(draft.experimentalProgressiveQuery === false && !('experimentalAlignment' in draft) && !('deliveryReviewMode' in draft), 'gradual query can independently disable');
         bot.experimentalProgressiveQuery = false; await nextTick();
         check(!progressive().checked && saveButton.disabled, 'gradual query stays off on refresh');
-        const review = () => document.querySelector('.delivery-review-choice input');
-        check(review() && !review().checked && saveButton.disabled, 'unset and new Bots default delivery review to off');
-        review().click(); await nextTick();
-        check(review().checked && !saveButton.disabled, 'review is independently configurable');
+        const review = mode => document.querySelector('.delivery-review-choice input[value="'+mode+'"]');
+        check(review('off')?.checked && saveButton.disabled, 'unset Bot defaults delivery review to off');
+        review('auto').click(); await nextTick();
+        check(review('auto').checked && !saveButton.disabled, 'intelligent review is explicitly opt-in');
         saveButton.click(); await nextTick();
-        check(draft.deliveryReviewEnabled === true && !('experimentalAlignment' in draft) && bot.deliveryReviewEnabled === undefined, 'opt-in is explicitly saved without modifying other settings');
+        check(draft.deliveryReviewMode === 'auto' && !('experimentalAlignment' in draft) && !('experimentalProgressiveQuery' in draft) && bot.deliveryReviewMode === undefined, 'auto saved without mutating other settings');
+        bot.deliveryReviewMode = 'auto'; bot.deliveryReviewEnabled = true; await nextTick();
+        check(review('auto').checked && saveButton.disabled, 'auto persists on reload');
+        progressive().click(); await nextTick(); saveButton.click(); await nextTick();
+        check(draft.experimentalProgressiveQuery === true && !('deliveryReviewMode' in draft) && review('auto').checked, 'enabling gradual query preserves auto review');
+        bot.experimentalProgressiveQuery = true; await nextTick();
+        review('off').click(); await nextTick(); saveButton.click(); await nextTick();
+        check(draft.deliveryReviewMode === 'off' && !('experimentalProgressiveQuery' in draft) && progressive().checked, 'off is independently configurable');
+        delete bot.deliveryReviewMode; bot.deliveryReviewEnabled = false; await nextTick();
+        check(review('off').checked && saveButton.disabled, 'legacy off persists on reload');
         bot.deliveryReviewEnabled = true; await nextTick();
-        check(review().checked && saveButton.disabled, 'on persists on reload');
-        bot.deliveryReviewEnabled = false; await nextTick();
-        check(!review().checked && saveButton.disabled, 'passive review refresh is clean');
-        bot.deliveryReviewEnabled = true; await nextTick();
-        review().click(); await nextTick();
+        check(review('strict').checked && saveButton.disabled, 'legacy on refresh is clean');
+        review('auto').click(); await nextTick();
         bot.name = 'Bot renamed'; await nextTick();
-        check(!review().checked && !saveButton.disabled, 'unrelated update preserves unsaved review setting');
+        check(review('auto').checked && !saveButton.disabled, 'unrelated refresh preserves unsaved review mode');
+        const profile = document.querySelector('#profile');
+        for (const width of [320,390,1280]) { profile.style.width=width+'px'; await nextTick();
+          check([...profile.querySelectorAll('.review-mode-option')].every(row=>row.scrollWidth <= row.clientWidth+1),'review modes fit '+width); }
+        bot.canManage = false; await nextTick();
+        check(!document.querySelector('.delivery-review-choice'), 'shared non-manager cannot configure review mode');
         const panel = document.body.appendChild(document.createElement('div'));
         const updates = [], job = reactive({ id:'job', revision:2, status:'running', requirementHistory:[
           {version:1,revision:1,at:100,goal:'只统计已知页面'},
@@ -222,6 +231,7 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         await nextTick();
         check(document.querySelector('#chat .chat-task-link')?.textContent.includes('已交付·未复核'), 'unreviewed status is displayed on the completed task card');
         check(!document.querySelector('#chat .markdown-body')?.textContent.includes('已交付·未复核'), 'status is not duplicated in the report');
+        check(innerWidth === 360, 'actual narrow viewport must be 360px');
         result.textContent = 'ok';
       } catch (error) { result.textContent = error.stack || String(error); }
     `);
@@ -230,8 +240,7 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
     assert(address && typeof address !== "string");
     const url = `http://127.0.0.1:${address.port}/.tmp/${basename(dir)}/index.html`;
     const browser = process.env.VEGA_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
-    const { stdout } = await run(browser, ["--headless=new", "--no-first-run", "--no-default-browser-check", "--no-sandbox", "--disable-gpu", "--window-size=360,900", "--user-data-dir=" + join(dir, "profile"), "--virtual-time-budget=10000", "--dump-dom", url], { timeout: 45000, maxBuffer: 4 << 20, windowsHide: true });
-    const report = stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1];
+    const report = await browserFixtureResult(browser, url, join(dir, "profile"), { width: 360, height: 900, timeoutMs: 45000 });
     assert.equal(report, "ok", report || "fixture did not return a result");
   } finally {
     await server.close();

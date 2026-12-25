@@ -606,11 +606,12 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
   // Only taskDetail resolves the fenced offer. Never substitute an unfenced
   // preview, a historical version or the ordinary report for manual approval.
   const draft = task.partialReport;
-  const reviewable = writable && (task.status === "waiting" || task.status === "review_paused") &&
+  const privateDraft=task.deliveryVersions?.at(-1)?.ownerOnly;
+  const reviewable = !privateDraft && writable && (task.status === "waiting" || task.status === "review_paused") &&
     task.unverifiedDraftVersion && draft?.kind === "draft" && draft.unverifiedVersion === task.unverifiedDraftVersion;
   const fields = [
     "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "attentionSeq", "waitingNoticeId", "partialReviewRequired",
-    "partialDelivery", "partialOfferVersion", "unverifiedDraftVersion", "deliveryQuality", "caveats", "progress", "plan", "result",
+    "partialDelivery", "partialOfferVersion", "unverifiedDraftVersion", "deliveryQuality", "deliveryReviewStatus", "deliveryReviewReason", "caveats", "progress", "plan", "result",
     "completion", "summary", "checkpoint", "error", "deliverableFiles", "deliverable", "preview", "artifactReviews", "chainId",
     "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle", "schedule", "scheduleTemplateId", "runSeq", "silent",
     "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats", "deliveryVersions", "interimDelivery", "stepOutputCount",
@@ -630,8 +631,8 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
       ...Object.fromEntries(versionFields.filter(k => typeof version[k] === "string").map(k => [k, version[k]])),
     }] : []) : [];
   return {
-    ...Object.fromEntries(fields.filter(k => k in task).map(k => [k, task[k]])),
-    ...(requirementHistory.length > 0 && {
+    ...Object.fromEntries(fields.filter(k => k in task && !(privateDraft&&["unverifiedDraftVersion","waiting","waitingAssist","hasReviewDraft","deliveryReviewStatus","deliveryReviewReason"].includes(k))).map(k => [k, k==="deliveryVersions" ? (task[k]||[]).filter((v:any)=>!v.ownerOnly) : task[k]])),
+    ...(!privateDraft && requirementHistory.length > 0 && {
       requirementHistory,
       revision: Number.isSafeInteger(task.revision) ? task.revision : 0,
       ...(task.supplementPending === true && { supplementPending: true }),
@@ -642,7 +643,7 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
       files: draft.files?.map(({ name, url, mime, size }: FileRef) => ({ name, url, mime, size })),
     } }),
     ...(task.stepOutputs && { stepOutputs: task.stepOutputs.map((output:any) => ({ step:output.step, label:output.label, ...(output.explicitLabel ? { explicitLabel: true } : {}), ...stepRevisionDisplay(task,output), text:output.text, files:output.files, preview:output.preview, at:output.at })) }),
-    canControl: writable, canApprove: writable, canDecideFinalOffer: writable, isOwner: false,
+    canControl: writable, canApprove: writable, canDecideFinalOffer: writable&&!privateDraft, isOwner: false,
     canViewBrowser: browser, canOperateBrowser: writable && browser, canSubmitCredential: false,
   };
 }

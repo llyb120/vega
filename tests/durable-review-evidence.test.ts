@@ -20,6 +20,7 @@ import {createHash} from "node:crypto";
 import {renderModelText} from "../server/core/model-protocol";
 import {redactReviewWireText} from "../server/core/review-redaction";
 import {saveReviewEvidence,openReviewEvidence,evidenceChunkKind,evidenceSourceKind} from "../server/core/review-evidence-store";
+import {auditInputManifestKind,auditInputChunkKind,readAuditInputManifest,readAuditInputChunk} from "../server/core/audit-input-archive";
 
 const verdict=(refs:string[])=>JSON.stringify({passed:true,basis:"receipts",refs,missing:[]});
 const detail=("A".repeat(4096)+"\n").repeat(25);
@@ -54,9 +55,36 @@ test("real Engine stores complete large tool evidence and reads more than 48k an
     const emp=await engine.employee.for((await engine.employee.create({name:"fixture",cwd:dir},"owner")).id);
     await emp.updateProfile(p=>{p.deliveryReviewEnabled=true;});
     let taskId:string,turns=0,ref="",audits=0,received="",rolling=false,cite="",stages=0,standby=false,failedOver=false;
+    const capturedCalls=new Set<string>();
+    let capturedRotated=false,capturedBackup=false;
     engine.providers.chat=async(model,_system,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
       if(scene==="delivery-review"){
         audits++;
+        // Both persisted evidence and the diagnostic archive must refer to the actual
+        // fitted messages of this provider call, including recovery/rotated history.
+        const current=(await emp.findTask(taskId))!;
+        const root=await store.session(current.workSession!);
+        const manifests=await store.all("SELECT id FROM objects WHERE kind=?",auditInputManifestKind(root.id));
+        const fresh=manifests.filter(row=>!capturedCalls.has(row.id));
+        assert.equal(fresh.length,1,"one durable diagnostic snapshot per actual audit call");
+        const callId=fresh[0].id as string;capturedCalls.add(callId);
+        const archive=await readAuditInputManifest(store,root,callId);
+        assert(archive?.state==="recorded");
+        assert.equal(archive.originalChars,rows.reduce((n,row)=>n+(row.text?.length||0),0));
+        assert.equal(archive.historyOmitted,0);
+        assert.equal(archive.components.length,rows.length);
+        for(const part of archive.components)
+          assert.equal(part.originalChars,rows[part.index].text?.length||0,"diagnostic history must be the exact transmitted fitted window");
+        const rotated=rows.some(row=>row.text?.includes("上下文已滚动"));
+        if((rotated&&!capturedRotated)||(model.selection==="p/b"&&!capturedBackup)||audits===1){
+          for(const part of archive.components){
+            if(part.omitted||part.redacted||part.truncated)continue;
+            let visible="";
+            for(let page=0;page<part.pages;page++)visible+=(await readAuditInputChunk(store,root,callId,part.index,page))!.text;
+            assert.equal(visible,rows[part.index].text,"no pre-fit history reconstructed or falsely counted as sent");
+          }
+          capturedRotated||=rotated;capturedBackup||=model.selection==="p/b";
+        }
         if(audits===10&&!failedOver){failedOver=true;throw Error("synthetic provider outage");}
         if(model.selection==="p/b")standby=true;
         if(rows.some(r=>r.text?.includes("上下文已滚动")))rolling=true;
@@ -102,6 +130,12 @@ test("real Engine stores complete large tool evidence and reads more than 48k an
     assert(rolling,"actual configured model context triggered rolling retrieval; no unlimited prompt growth");
     assert(standby,"real configured smaller backup continued the same query window");
     assert(audits>15);assert.equal(turns,2,"no tool replay");
+    assert(capturedRotated&&capturedBackup,"diagnostics include the real rolled context and standby call");
+    assert.equal(capturedCalls.size,audits);
+    const root=await store.session(task.workSession!);
+    await store.clearSessionHistory(root.id);
+    for(const kind of [auditInputManifestKind(root.id),auditInputChunkKind(root.id),evidenceSourceKind(root.id),evidenceChunkKind(root.id),"review-evidence-checkpoint:"+root.id])
+      assert.equal((await store.all("SELECT id FROM objects WHERE kind=?",kind)).length,0,"both audit archives must follow task history retirement");
   }finally{await engine.close();await store.close();await rm(dir,{recursive:true,force:true});}
 });
 

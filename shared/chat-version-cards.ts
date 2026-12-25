@@ -3,6 +3,7 @@ import {
   hasValidDeliveryVersion, isFinalDeliveryVersionStatus, formatDeliveryVersionHeading, type FoldDeliveryVersionOptions,
   type DeliveryVersionRef,
 } from "./delivery-version-history";
+import { deliveryReviewReasonText } from "./delivery-review-mode";
 
 /** Host-issued identity; a version number alone never identifies a task frame. */
 export type RequirementNoticeVersion = { family: string; number: number; id: string; text?:string };
@@ -10,7 +11,7 @@ type VisibleMedia = {files?:Row[];images?:Row[];preview?:Row};
 export type ChatVersionEntry = {
   id: string; number: number; status?: string; text: string; seq?: number; at?: number;
   kind: "requirement" | "delivery"; revisionFamily?: string; deliverableId?: string;
-  interimVersion?: string; settled?: boolean; manifestOnly?: boolean; media?:VisibleMedia;
+  interimVersion?: string; settled?: boolean; manifestOnly?: boolean; media?:VisibleMedia; deliveryReviewReason?:string[];
 };
 type Row = Record<string, any>;
 export type ChatVersionPeer = {
@@ -20,7 +21,7 @@ export type ChatVersionPeer = {
   requirementNoticeVersion?: RequirementNoticeVersion; deliveryVersion?: DeliveryVersionRef;
   deliveryVersionHistory?: ReturnType<typeof entriesFromMessage>; deliveryVersionSettled?: boolean;
   interimVersion?: string; progress?:boolean; delivery?:boolean; decisionSeq?:number;
-  deliveryQuality?:string; deliveryReviewStatus?:string;
+  deliveryQuality?:string; deliveryReviewStatus?:string; deliveryReviewReason?:string[];
   chatVersionManifest?: DeliveryVersionRef[]; media?:VisibleMedia; chatVersionAlias?:string;
 };
 
@@ -74,7 +75,14 @@ function chatEntry(row: Row): ChatVersionEntry[] {
     return [{id:v.id, number:v.number, kind, text:String(v.text || row.text || ""), seq, at:row.updatedAt || row.at,media:mediaOf(row)}];
   }
   if (kind === "delivery") {
-    const entries = entriesFromMessage(row);
+    let entries = entriesFromMessage(row);
+    // An in-place host settlement can still carry its old history array on
+    // a cached row. The direct terminal notice is the immutable publication,
+    // not the earlier same-ID history entry.
+    if(hasValidDeliveryVersion(row.deliveryVersion)&&isFinalDeliveryVersionStatus(row.deliveryVersion.status)&&(row.delivery||row.archiveRow?.delivery)){
+      const direct=entriesFromMessage({...row,deliveryVersionHistory:undefined})[0];
+      if(direct)entries=[...entries.filter(e=>e.id!==direct.id),direct];
+    }
     return entries.map(e=>({...e, kind, seq:e.seq ?? seq,
       ...(e.id===row.deliveryVersion?.id && {media:mediaOf(row)}),
       ...(e.id === row.deliveryVersion?.id && isFinalDeliveryVersionStatus(e.status) && (row.delivery || row.archiveRow?.delivery)
@@ -83,20 +91,24 @@ function chatEntry(row: Row): ChatVersionEntry[] {
   return [];
 }
 
+const publicReasonCodes=(codes:unknown):string[]|undefined=>Array.isArray(codes)
+  ? codes.filter(code=>typeof code==="string"&&deliveryReviewReasonText([code])) : undefined;
+
 /** Only copy these public fields from a peer already visible in the exact source chat. Never copy raw model data. */
 export function chatVersionPeer(row: Row): ChatVersionPeer | undefined {
   const kind=chatVersionKind(row);
   if (!kind || !Number.isSafeInteger(row.seq) || row.seq < 1) return;
   const {seq,at,updatedAt,text,taskNoticeId,deliveryVersion,deliveryVersionSettled,interimVersion,progress,delivery,
-    decisionSeq,deliveryQuality,deliveryReviewStatus,requirementNoticeVersion}=row;
+    decisionSeq,deliveryQuality,deliveryReviewStatus,deliveryReviewReason,requirementNoticeVersion}=row;
   return {seq,at,updatedAt,role:"assistant",text,topicTaskId:deliveryVersionTaskId(row),
     tasks:row.tasks?.map(({id,title,status}:Row)=>({id,title,status})),
     ...(row.author?.kind && row.author?.id && {author:{kind:row.author.kind,id:row.author.id,name:row.author.name}}),
     taskNoticeId,deliveryVersion:deliveryVersion && {id:deliveryVersion.id,number:deliveryVersion.number,status:deliveryVersion.status,
       ...(deliveryVersion.deliverableId && {deliverableId:deliveryVersion.deliverableId}),
-      ...(deliveryVersion.revisionFamily && {revisionFamily:deliveryVersion.revisionFamily})},
-    deliveryVersionHistory:kind==="delivery" ? entriesFromMessage(row) : undefined,chatVersionAlias:row.chatVersionAlias,
-    requirementNoticeVersion,deliveryVersionSettled,interimVersion,progress,delivery,decisionSeq,deliveryQuality,deliveryReviewStatus,media:mediaOf(row,false)};
+      ...(deliveryVersion.revisionFamily && {revisionFamily:deliveryVersion.revisionFamily}),
+      ...(publicReasonCodes(deliveryVersion.deliveryReviewReason)?.length&&{deliveryReviewReason:publicReasonCodes(deliveryVersion.deliveryReviewReason)})},
+    deliveryVersionHistory:kind==="delivery" ? entriesFromMessage(row).map(v=>({...v,deliveryReviewReason:publicReasonCodes(v.deliveryReviewReason)})) : undefined,chatVersionAlias:row.chatVersionAlias,
+    requirementNoticeVersion,deliveryVersionSettled,interimVersion,progress,delivery,decisionSeq,deliveryQuality,deliveryReviewStatus,deliveryReviewReason:publicReasonCodes(deliveryReviewReason),media:mediaOf(row,false)};
 }
 
 export function withLegacyVersionAliases<T extends Row>(rows:readonly T[]):T[] {
@@ -125,16 +137,36 @@ function mergeEntries(earlier: ChatVersionEntry[], incoming: ChatVersionEntry[])
   const entries = new Map(earlier.map(v=>[v.id,v]));
   for(const v of incoming){
     const prev=entries.get(v.id);
+    const prevFinal=prev?.kind==="delivery"&&isFinalDeliveryVersionStatus(prev.status);
+    const incomingFinal=v.kind==="delivery"&&isFinalDeliveryVersionStatus(v.status);
+    // A real settlement is the exact canonical notice, not a partial update
+    // to the provisional body/attachments. A final manifest without a real
+    // final notice gives only an exact read link, never an old draft's body.
+    if(prev?.kind==="delivery"&&!prevFinal&&incomingFinal){entries.set(v.id,v);continue;}
     if(prev && v.manifestOnly) continue;
+    // A late pre-settlement view of the same immutable version cannot replace
+    // ANY part of a finalized receipt: body, next action, exact file identity,
+    // published sequence and review reason all belong to the winning notice.
+    if(prevFinal&&!incomingFinal) continue;
     entries.set(v.id, prev ? {...prev,...v,text:v.text||prev.text,seq:v.seq??prev.seq,manifestOnly:!!v.manifestOnly && !!prev.manifestOnly,
-      // Never regress a published acceptance to a stale draft on a cached page.
-      media:v.media??prev.media,status:prev.kind==="delivery" && isFinalDeliveryVersionStatus(prev.status) && !isFinalDeliveryVersionStatus(v.status) ? prev.status : v.status} : v);
+      media:v.media??prev.media,deliveryReviewReason:v.deliveryReviewReason ?? (v.status===prev.status ? prev.deliveryReviewReason : undefined)} : v);
   }
   return [...entries.values()].sort((a,b)=>a.number-b.number || (a.seq||0)-(b.seq||0) || a.id.localeCompare(b.id));
 }
 const seqOf = (m:Row)=>m.seq ?? m.archiveRow?.seq ?? -1;
 const rank = (m:Row)=>Math.max(...chatEntry(m).map(e=>e.number),-1);
+// For the same newest immutable version, a delivered source beats a delayed
+// in-progress cache row independently of its sequence or update timestamp.
+function terminalPreference(a:Row,b:Row):boolean|undefined {
+  const newest=(row:Row)=>chatEntry(row).sort((x,y)=>y.number-x.number||(y.seq||0)-(x.seq||0))[0];
+  const av=newest(a),bv=newest(b);
+  if(av?.kind!=="delivery"||bv?.kind!=="delivery"||av.id!==bv.id||av.number!==bv.number)return;
+  const aFinal=isFinalDeliveryVersionStatus(av.status),bFinal=isFinalDeliveryVersionStatus(bv.status);
+  if(aFinal!==bFinal)return aFinal;
+}
 function later(a:Row,b:Row) {
+  const preference=terminalPreference(a,b);
+  if(preference!==undefined)return preference;
   return rank(a)>rank(b)||rank(a)===rank(b)&&(seqOf(a)>seqOf(b)||seqOf(a)===seqOf(b)&&(a.updatedAt||a.at||0)>=(b.updatedAt||b.at||0));
 }
 
@@ -185,11 +217,13 @@ export function foldChatVersionCards<T extends Row>(messages: readonly T[], opti
     // When the peer is also loaded, prefer the real row (full attachments,
     // current action tokens). Never attach an older row's files to a new peer.
     const loaded=bucket.rows.findLast(r=>seqOf(r)===seqOf(bucket.anchor) && rank(r)===rank(bucket.anchor) &&
-      (r.updatedAt||r.at||0)>=(bucket.anchor.updatedAt||bucket.anchor.at||0));
+      terminalPreference(r,bucket.anchor)!==false && (terminalPreference(r,bucket.anchor)===true||
+      (r.updatedAt||r.at||0)>=(bucket.anchor.updatedAt||bucket.anchor.at||0)));
     const base=loaded||bucket.anchor;
-    const actualLatest=chatEntry(base).some(e=>e.id===latest.id);
+    const actualLatest=chatEntry(base).some(e=>e.id===latest.id&&
+      (!isFinalDeliveryVersionStatus(latest.status)||isFinalDeliveryVersionStatus(e.status)));
     const archive=bucket.rows[0].archiveRow;
-    if(bucket.rows.length===1&&loaded&&bucket.entries.length===1&&latest.kind==="delivery"&&isFinalDeliveryVersionStatus(latest.status))continue;
+    if(bucket.rows.length===1&&loaded&&actualLatest&&bucket.entries.length===1&&latest.kind==="delivery"&&isFinalDeliveryVersionStatus(latest.status))continue;
     // A host in-place upsert keeps the original sequence and time even when
     // a later revision is published after a new user message. Move only the
     // displayed card, never a raw row/cursor, and only with a confirmed

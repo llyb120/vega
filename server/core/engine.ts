@@ -1,4 +1,5 @@
 import { progressiveQueryEnabled, activeProgressiveQuery, supportsProgressiveQuery, queryAuthority, queryNotice, queryEffort, queryFrame, QUERY_SOFT_CHECK } from "./progressive-query";
+import { effectiveDeliveryReviewMode } from "../../shared/delivery-review-mode";
 import { discoverAndRefreshProviderNames } from "./provider-name-refresh";
 import { scopedFramePhase } from "./frame-evidence";
 import { projectHostReceipt } from "./model-receipt";
@@ -1244,6 +1245,17 @@ export class Engine {
       recoverSession: (s, reason) => this.settleInterruptedSession(s, reason),
       steer: (session, message) => this.steer(session, message),
       taskFinished: (id) => this.taskTabs.finish(id),
+      reviewDelivery: async (sessionId, task, rows, proposal, rendered, attempts, signal) => {
+        signal.throwIfAborted();
+        const session = await this.store.session(sessionId);
+        assert(session.id === task.workSession && session.taskId === task.id && session.asyncCoordinator && !session.phaseParent && !session.relayComputer, "后台复核会话不匹配");
+        // This path has no tools, no main model, and no workspace effects. Only previously persisted,
+        // already sanitized rows from the exact task can be passed by the worker queue.
+        const redact = new Redactor();
+        const audit = this.makeDeliveryReview(session, signal, await this.config(session),
+          (type, data) => this.emit({type, session:session.id, taskId:task.id, data}), redact);
+        return audit.check(task, rows, proposal, attempts, rendered);
+      },
       discardTaskContext: (sessions) => { for (const session of sessions) this.providers.reset(session); },
       holdTaskCleanup: (id) => this.taskTabs.hold(id),
       emit: (type, data, session?, targetUser?) => this.emit({ type, data, session, ...(targetUser ? { targetUser } : {}) }),
@@ -1659,7 +1671,7 @@ export class Engine {
   /** Forward only committed, user-visible employee messages, never task-session internals. */
   employeeMessage(employeeId: string, sessionId: string, message: Message, group?: { id: string; name: string }) {
     const text = String(message.displayText || message.text || "");
-    if (message.role !== "assistant" || message.notice || !message.seq || (!text.trim() && !message.images?.length && !message.files?.length && !message.tasks?.length && !message.stepOutput && !message.preview)) return;
+    if (message.role !== "assistant" || message.notice || ["pending_review","review_gaps","review_unavailable"].includes(message.deliveryReviewStatus || "") || !message.seq || (!text.trim() && !message.images?.length && !message.files?.length && !message.tasks?.length && !message.stepOutput && !message.preview)) return;
     this.afterTriggerCommit(async () => {
         // Member DMs are private. Never forward them to the owner's external triggers.
         const dialog = await this.store.session(sessionId).catch(() => undefined);
@@ -2988,103 +3000,7 @@ export class Engine {
           () => this.browserCooldownMs(session!));
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
         await coordinator.restore(this.store);
-        // Old audit arrays may have unused entries. Only an explicit backup opts into failover.
-        const auditModel = sceneModels(config, "audit")[0] || sceneModels(config, "lightweight")[0];
-        const auditBackup = sceneModels(config, "audit_backup")[0];
-        const ask: ReviewRequest = async (input, signal, retry, progress, previewOnly) => {
-          const selection = progress.backupModel || auditModel;
-          if (!selection) throw Error("未配置可用的交付审计模型");
-          const repair = progress.referenceRepair;
-          signal.throwIfAborted();
-          progress.select(selection);
-          const judge = await this.catalog.resolve(await this.config(session!), selection);
-          signal.throwIfAborted();
-          const rules = sessionUsesModelText(session)
-            ? (repair ? REFERENCE_REPAIR_TEXT_RULES : previewOnly ? CODING_PREVIEW_TEXT_RULES : DELIVERY_REVIEW_TEXT_RULES)
-            : (repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : DELIVERY_REVIEW_RULES);
-          // Query windows rotate before the actual selected model runs out
-          // of context. Backup models may have different windows.
-          const system=progress.turn?rules+"\n"+REVIEW_SESSION_RULES:rules;
-          progress.emit("review_context_window",judge.contextWindow);
-          progress.emit("review_context_reserve",Math.min(judge.maxOutputTokens,Math.max(1024,Math.floor(judge.contextWindow/8))));
-          const capacity={contextTokens:judge.contextWindow,reserveTokens:Math.min(judge.maxOutputTokens,Math.max(1024,Math.floor(judge.contextWindow/8))),
-            systemTokens:Math.ceil([...system].reduce((n,c)=>n+(c.charCodeAt(0)>127?1:0.25),0))+128};
-          progress.emit("review_system_tokens",capacity.systemTokens);
-          const visibleInput=redactReviewWireText(input,redact);
-          const fitted=progress.turn?.fit?.(visibleInput+(progress.recoveryHint||""),capacity);
-          const priorVisible=(fitted??progress.turn?.history??progress.formatHistory)?.map(row=>({...row,text:row.text===undefined?undefined:redactReviewWireText(row.text,redact)}));
-          const messages:Message[]=[...(priorVisible??[]),{role:"user",text:visibleInput}];
-          if(progress.recoveryHint)messages.push({role:"user",text:progress.recoveryHint});
-          progress.emit("review_actual_input_chars",messages.reduce((n,m)=>n+(m.text?.length||0),0));
-          const auditMode: AuditCallMode = repair
-            ? "reference_repair"
-            : previewOnly
-              ? "preview"
-              : progress.turn?.read
-                ? "read_continuation"
-                : "review";
-          const priorHistory = priorVisible;
-          let trackedAudit: FlowAuditStored | undefined;
-          const reply = await tracedFlowCall(this.store, key, "audit", signal,
-            retry, () => emit("flow_changed"), async (_attach, callId) => {
-              // Persist the actual transport call ID on its exact host attempt.
-              // No positional correlation: READs, repairs and parallel sections can finish out of order.
-              if (callId) progress.emit("review_flow_call_id", callId);
-              trackedAudit = await saveFlowAuditStart(this.store, key, callId, {
-                mode: auditMode,
-                section: progress.section,
-                readStep: progress.turn?.read,
-                retry,
-                backup: Boolean(progress.backupModel),
-                recoveryHint: progress.recoveryHint,
-                judge,
-                input:visibleInput,
-                history: priorHistory,
-                redact,
-              });
-              try {
-                return await this.providers.chat(
-                  judge,
-                  progress.turn ? rules + "\n" + REVIEW_SESSION_RULES : rules,
-                  messages, [], signal, progress.emit, "",
-                  (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : progress.turn ? "audit-session:" : "audit:") + session!.promptCacheKey,
-                  false, usageScope(session!), previewOnly ? "delivery-preview" : "delivery-review",
-                );
-              } catch (err) {
-                await saveFlowAuditEnd(this.store, key, trackedAudit, {
-                  status: signal.aborted ? "stopped" : "failed",
-                  error: err,
-                  judge,
-                  redact,
-                });
-                throw err;
-              }
-            });
-          if (reply.usage?.output) progress.emit("review_usage", reply.usage.output);
-          if (!reply.text?.trim()) {
-            const emptyErr = new ProviderError("Empty review", 0, "empty",
-              { emptyKind: reply.thinking?.trim() || reply.usage?.output ? "silent_thinking" : "zero_output" });
-            await saveFlowAuditEnd(this.store, key, trackedAudit, {
-              status: "failed",
-              thinking: reply.thinking,
-              usage: reply.usage,
-              error: emptyErr,
-              judge,
-              redact,
-            });
-            throw emptyErr;
-          }
-          await saveFlowAuditEnd(this.store, key, trackedAudit, {
-            status: "returned",
-            thinking: reply.thinking,
-            reply: reply.text,
-            usage: reply.usage,
-            judge,
-            redact,
-          });
-          return reply.text;
-        };
-        tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, ask, redact, auditModel, auditBackup);
+        tools.deliveryReview = this.makeDeliveryReview(session, control.signal, config, emit, redact);
       }
       // First definitions and system are committed together before provider I/O.
       tools.coalesceSessionSave = true;
@@ -4382,7 +4298,7 @@ export class Engine {
         // Strip provider metadata before both persistence and the live event.
         if (reply.sticker || reply.bubbleParts) { const { sticker, bubbleParts, ...clean } = reply; reply = clean; }
         const { finishReason: _rawFinishReason, diagnostics: _rawDiagnostics,
-          deliveryReviewEnabled: _ignoredReviewPolicy, ...replyWithoutDiag } = reply;
+          deliveryReviewEnabled: _ignoredReviewPolicy, deliveryReviewMode: _ignoredReviewMode, ...replyWithoutDiag } = reply;
         const dmReplyToSeq = isEmployeeDm && dmTurnUserSeq > 0 ? dmTurnUserSeq : undefined;
         const dmTopicTaskId = isEmployeeDm
           ? (dmCreatedIds.size ? (dmCreatedIds.size === 1 ? [...dmCreatedIds][0] : undefined) : dmTurnTopicTaskId ?? (dmTurnTaskIds.size === 1 ? [...dmTurnTaskIds][0] : undefined) ?? (matched.length === 1 ? matched[0].id : undefined))
@@ -4410,12 +4326,13 @@ export class Engine {
           // Freeze the authoritative Bot policy with the host's proposed tool batch.
           // All later gates and the actual delivery use this same snapshot, even if
           // settings change during the verifier or during attachment collection.
-          const deliveryReviewEnabled = worker && tools!.deliveryReview && session!.taskId &&
+          const deliveryReviewMode = worker && tools!.deliveryReview && session!.taskId &&
             reply.calls?.some(c => c.name === "task_complete" && offered.has(c.name))
-              ? (await worker.profile()).deliveryReviewEnabled === true : undefined;
+              ? effectiveDeliveryReviewMode(await worker.profile()) : undefined;
+          const deliveryReviewEnabled = deliveryReviewMode === undefined ? undefined : deliveryReviewMode !== "off";
           return this.store.append(key, {
             ...redactMessage(replyWithoutDiag, redact),
-            ...(deliveryReviewEnabled !== undefined && { deliveryReviewEnabled }),
+            ...(deliveryReviewEnabled !== undefined && { deliveryReviewEnabled, deliveryReviewMode }),
             ...(sticker ? { sticker } : {}),
             ...(bubbleParts ? { bubbleParts } : {}),
             ...(safeFinishReason ? { finishReason: safeFinishReason } : {}),
@@ -4515,6 +4432,7 @@ export class Engine {
         // host-owned; absent metadata in older records means enabled.
         tools.deliveryReviewEnabled = calls.some(c => c.name === "task_complete")
           ? savedReply.deliveryReviewEnabled !== false : undefined;
+        tools.deliveryReviewMode = tools.deliveryReviewEnabled !== undefined ? effectiveDeliveryReviewMode({ deliveryReviewMode:savedReply.deliveryReviewMode, deliveryReviewEnabled:savedReply.deliveryReviewEnabled!==false }) : undefined;
         tools.deliveryReviewAttemptId = tools.deliveryReviewEnabled !== undefined ? String(savedReply.seq) : undefined;
         // Refresh the plan/understanding on the next turn without loading the task for unrelated tool calls.
         if (session.alignmentV1 && calls.some(c => c.name === "task_progress" || c.name === "task_ask_user") ||
@@ -6335,6 +6253,108 @@ export class Engine {
         if (!started) no(e);
       });
     });
+  }
+
+  private makeDeliveryReview(session: Session, signal: AbortSignal, config: Config, emit: Emit, redact: Redactor) {
+    const key = session.id;
+    // Old audit arrays may have unused entries. Only an explicit backup opts into failover.
+    const auditModel = sceneModels(config, "audit")[0] || sceneModels(config, "lightweight")[0];
+    const auditBackup = sceneModels(config, "audit_backup")[0];
+    const ask: ReviewRequest = async (input, signal, retry, progress, previewOnly) => {
+      const selection = progress.backupModel || auditModel;
+      if (!selection) throw Error("未配置可用的交付审计模型");
+      const repair = progress.referenceRepair;
+      signal.throwIfAborted();
+      progress.select(selection);
+      const judge = await this.catalog.resolve(await this.config(session!), selection);
+      signal.throwIfAborted();
+      const rules = sessionUsesModelText(session)
+        ? (repair ? REFERENCE_REPAIR_TEXT_RULES : previewOnly ? CODING_PREVIEW_TEXT_RULES : DELIVERY_REVIEW_TEXT_RULES)
+        : (repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : DELIVERY_REVIEW_RULES);
+      // Query windows rotate before the actual selected model runs out
+      // of context. Backup models may have different windows.
+      const system=progress.turn?rules+"\n"+REVIEW_SESSION_RULES:rules;
+      progress.emit("review_context_window",judge.contextWindow);
+      progress.emit("review_context_reserve",Math.min(judge.maxOutputTokens,Math.max(1024,Math.floor(judge.contextWindow/8))));
+      const capacity={contextTokens:judge.contextWindow,reserveTokens:Math.min(judge.maxOutputTokens,Math.max(1024,Math.floor(judge.contextWindow/8))),
+        systemTokens:Math.ceil([...system].reduce((n,c)=>n+(c.charCodeAt(0)>127?1:0.25),0))+128};
+      progress.emit("review_system_tokens",capacity.systemTokens);
+      const visibleInput=redactReviewWireText(input,redact);
+      const fitted=progress.turn?.fit?.(visibleInput+(progress.recoveryHint||""),capacity);
+      const priorVisible=(fitted??progress.turn?.history??progress.formatHistory)?.map(row=>({...row,text:row.text===undefined?undefined:redactReviewWireText(row.text,redact)}));
+      const messages:Message[]=[...(priorVisible??[]),{role:"user",text:visibleInput}];
+      if(progress.recoveryHint)messages.push({role:"user",text:progress.recoveryHint});
+      progress.emit("review_actual_input_chars",messages.reduce((n,m)=>n+(m.text?.length||0),0));
+      const auditMode: AuditCallMode = repair
+        ? "reference_repair"
+        : previewOnly
+          ? "preview"
+          : progress.turn?.read
+            ? "read_continuation"
+            : "review";
+      const priorHistory = priorVisible;
+      let trackedAudit: FlowAuditStored | undefined;
+      const reply = await tracedFlowCall(this.store, key, "audit", signal,
+        retry, () => emit("flow_changed"), async (_attach, callId) => {
+          // Persist the actual transport call ID on its exact host attempt.
+          // No positional correlation: READs, repairs and parallel sections can finish out of order.
+          if (callId) progress.emit("review_flow_call_id", callId);
+          trackedAudit = await saveFlowAuditStart(this.store, key, callId, {
+            mode: auditMode,
+            section: progress.section,
+            readStep: progress.turn?.read,
+            retry,
+            backup: Boolean(progress.backupModel),
+            recoveryHint: progress.recoveryHint,
+            judge,
+            input:visibleInput,
+            history: priorHistory,
+            archiveRoot:session,
+            redact,
+          });
+          try {
+            return await this.providers.chat(
+              judge,
+              progress.turn ? rules + "\n" + REVIEW_SESSION_RULES : rules,
+              messages, [], signal, progress.emit, "",
+              (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : progress.turn ? "audit-session:" : "audit:") + session!.promptCacheKey,
+              false, usageScope(session!), previewOnly ? "delivery-preview" : "delivery-review",
+            );
+          } catch (err) {
+            await saveFlowAuditEnd(this.store, key, trackedAudit, {
+              status: signal.aborted ? "stopped" : "failed",
+              error: err,
+              judge,
+              redact,
+            });
+            throw err;
+          }
+        });
+      if (reply.usage?.output) progress.emit("review_usage", reply.usage.output);
+      if (!reply.text?.trim()) {
+        const emptyErr = new ProviderError("Empty review", 0, "empty",
+          { emptyKind: reply.thinking?.trim() || reply.usage?.output ? "silent_thinking" : "zero_output" });
+        await saveFlowAuditEnd(this.store, key, trackedAudit, {
+          status: "failed",
+          thinking: reply.thinking,
+          usage: reply.usage,
+          error: emptyErr,
+          judge,
+          redact,
+        });
+        throw emptyErr;
+      }
+      await saveFlowAuditEnd(this.store, key, trackedAudit, {
+        status: "returned",
+        thinking: reply.thinking,
+        reply: reply.text,
+        usage: reply.usage,
+        judge,
+        redact,
+      });
+      return reply.text;
+    };
+    return new DeliveryReview(this.store, session, signal, ask, redact, auditModel, auditBackup);
   }
 
   private resolveTurnQuantum(cacheRead: number): { maxMs: number; maxTurns: number } {

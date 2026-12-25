@@ -1,4 +1,5 @@
 <script setup vapor>
+import { deliveryReviewLabel, deliveryReviewReasonText } from "../../shared/delivery-review-mode";
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from "vue";
 import { diffDeliveryText } from "./delivery-diff.js";
 import { deliveryRevisionRows, deliveryRevisionSize, deliveryVersionKindLabel } from "../../shared/delivery-version-history";
@@ -43,7 +44,16 @@ const props = defineProps({
 });
 const statusLabels = {
   reviewing: "复核中", draft: "待交付", preview: "已核实的编码阶段摘录", gaps: "复核未通过 · 待补证", unavailable: "复核未完成", partial: "阶段稿待确认",
+  program_validated: "程序校验 · 未调用 AI 复核", skipped_low_risk: "低风险 · 未进行 AI 复核",
   skipped_by_setting: "已交付·未复核", accepted: "已部分交付", unverified: "已部分交付 · 未复核",
+};
+const versionStatusLabel = version => {
+  if (deliveryReviewReasonText(version.deliveryReviewReason)) {
+    if (version.status === "unavailable") return deliveryReviewLabel("review_unavailable");
+    if (version.status === "gaps") return deliveryReviewLabel("review_gaps");
+    if (version.status === "reviewing" && version.deliveryReviewReason.includes("private_provisional")) return deliveryReviewLabel("pending_review");
+  }
+  return statusLabels[version.status] || "复核状态未知";
 };
 const rows = computed(() => deliveryRevisionRows(props.versions || []));
 const panelId = useId(), section = ref(null);
@@ -137,10 +147,11 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
             <span class="version-number">V{{ row.version.number }}</span>
             <span class="revision-tag">{{ row.label }}</span>
             <strong>{{ deliveryVersionKindLabel(row.version.number, row.version.status) }}</strong>
-            <span v-if="row.version.status !== 'final'" :class="['version-status', row.version.status]">{{ statusLabels[row.version.status] || '复核状态未知' }}</span>
+            <span v-if="row.version.status !== 'final'" :class="['version-status', row.version.status]">{{ versionStatusLabel(row.version) }}</span>
           </div>
           <div class="version-meta"><time v-if="row.version.at">{{ shortTime(row.version.at) }}</time><span v-if="deliveryRevisionSize(row.version)">{{ deliveryRevisionSize(row.version) }}</span></div>
         </div>
+        <p v-if="deliveryReviewReasonText(row.version.deliveryReviewReason)" class="version-review-reason">{{ deliveryReviewReasonText(row.version.deliveryReviewReason) }}</p>
         <div class="version-actions">
           <button type="button" class="sm" :aria-expanded="expanded(row.version.id, 'body')" :aria-controls="expanded(row.version.id, 'body') ? panelId : undefined" @click="toggle(row, 'body')">
             {{ expanded(row.version.id, 'body') ? '收起正文' : '查看正文' }}
@@ -176,7 +187,7 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
             <p v-else class="notice">本版正文为空。</p>
             <div v-if="result.files?.length" class="draft-files">
               <h4>版本附件</h4>
-              <p v-if="['reviewing', 'gaps', 'unavailable', 'unverified'].includes(row.version.status)" class="file-caution">本版尚未通过完整复核，使用附件前请核对内容。</p>
+              <p v-if="['reviewing', 'gaps', 'unavailable', 'unverified', 'program_validated', 'skipped_low_risk', 'skipped_by_setting'].includes(row.version.status)" class="file-caution">本版尚未通过完整复核，使用附件前请核对内容。</p>
               <a v-for="(file, index) in result.files" :key="index" :href="'/api' + versionPath(row.version.id) + '/files/' + index" :download="file.name">
                 <Icon name="download" :size="14" /><span>{{ file.name }}</span><small>{{ formatBytes(file.size) }}</small>
               </a>
@@ -234,7 +245,9 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
 .review-gaps { color: var(--text); overflow-wrap: anywhere; margin: 8px 0 12px; }
 .review-gaps summary { color: var(--warn); font-weight: 600; cursor: pointer; }
 .review-gaps li { margin: 5px 0; line-height: 1.6; }
-.version-status.skipped_by_setting, .version-status.unavailable, .version-status.unverified, .version-status.partial, .version-status.accepted { background: var(--warn-soft); color: var(--warn); }
+.version-review-reason { margin:4px 0; font-size:12px; line-height:1.5; color:var(--text-2); overflow-wrap:anywhere; }
+.version-status.program_validated { background:var(--info-soft); color:var(--info); }
+.version-status.skipped_low_risk, .version-status.skipped_by_setting, .version-status.unavailable, .version-status.unverified, .version-status.partial, .version-status.accepted { background: var(--warn-soft); color: var(--warn); }
 .version-meta { gap: 3px 8px; color: var(--text-2); font-size: 11px; font-variant-numeric: tabular-nums; }
 .version-meta time + span::before { content: '·'; margin-right: 8px; }
 .version-actions { margin-top: 6px; gap: 4px; }

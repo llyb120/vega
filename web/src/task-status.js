@@ -1,3 +1,5 @@
+import { isPendingDeliveryReview } from "../../shared/delivery-review-mode";
+
 // 任务状态的统一文案与色调，供任务列表、详情、工作面板共用。
 export const TASK_LABELS = {
   queued: "排队中",
@@ -6,6 +8,7 @@ export const TASK_LABELS = {
   deferred: "等待外部结果",
   waiting: "待补充信息",
   review_paused: "核查暂停",
+  review_pending: "后台复核中",
   approval: "待你确认",
   done: "已完成",
   failed: "失败",
@@ -19,18 +22,20 @@ export const TASK_LABELS = {
   blocked: "受阻",
 };
 const TONES = {
-  running: "info", recovering: "info", in_progress: "info",
+  running: "info", recovering: "info", in_progress: "info", review_pending: "info",
   waiting: "warn", approval: "warn", blocked: "warn",
   done: "ok", completed: "ok",
   failed: "danger",
 };
-export const taskTone = (status) => TONES[status] || "neutral";
-export const taskLabel = (status) => TASK_LABELS[status] || status || "";
+// UI-only status; never mutate the persisted scheduler state or send this value to an action API.
+export const taskDisplayStatus = (task) => typeof task === "string" ? task : isPendingDeliveryReview(task) ? "review_pending" : task?.status;
+export const taskTone = (task) => TONES[taskDisplayStatus(task)] || "neutral";
+export const taskLabel = (task) => TASK_LABELS[taskDisplayStatus(task)] || taskDisplayStatus(task) || "";
 /** Actively being worked on right now: the statuses the shared mapping shows in the "info" tone. */
 export const isInProgress = (status) => taskTone(status) === "info";
-export const isEnded = (status) => ["done", "failed", "cancelled", "stopped", "sealed"].includes(status);
-export const needsAttention = (status) => ["waiting", "approval"].includes(status);
-export const isRunningTask = (status) => ["running", "recovering"].includes(status);
+export const isEnded = (status) => ["done", "failed", "cancelled", "stopped", "sealed"].includes(taskDisplayStatus(status));
+export const needsAttention = (status) => ["waiting", "approval"].includes(taskDisplayStatus(status));
+export const isRunningTask = (status) => ["running", "recovering", "review_pending"].includes(taskDisplayStatus(status));
 export const isWaitingTask = (status) => !isEnded(status) && !needsAttention(status) && !isRunningTask(status);
 export function taskFilterOf(status) {
   if (isEnded(status)) return "history";
@@ -62,37 +67,38 @@ export const isScheduleRun = (task) => Boolean(task?.scheduleTemplateId);
 export const isSilentScheduleRun = (task) => Boolean(task?.scheduleTemplateId && task?.silent && task?.status === "done");
 
 export function scheduleTemplateStatusLabel(task, activeRun) {
-  const activeStatus = activeRun?.status || task?.scheduleStats?.activeRunStatus;
+  const activeStatus = taskDisplayStatus(activeRun) || task?.scheduleStats?.activeRunStatus;
   if (activeStatus && !isEnded(activeStatus)) {
     if (needsAttention(activeStatus)) return taskLabel(activeStatus);
+    if (activeStatus === "review_pending") return taskLabel(activeStatus);
     if (isRunningTask(activeStatus)) return "执行中";
     if (activeStatus === "queued") return "准备执行";
     if (activeStatus === "deferred") return "本轮等待外部结果";
   }
   if (task?.status === "deferred") return "待触发";
   if (task?.status === "stopped") return "已暂停";
-  return taskLabel(task?.status);
+  return taskLabel(task);
 }
 
 export function scheduleTemplateStatusTone(task, activeRun) {
-  const activeStatus = activeRun?.status || task?.scheduleStats?.activeRunStatus;
+  const activeStatus = taskDisplayStatus(activeRun) || task?.scheduleStats?.activeRunStatus;
   if (activeStatus && !isEnded(activeStatus)) {
     return taskTone(activeStatus);
   }
   if (task?.status === "deferred") return "info";
   if (task?.status === "stopped") return "neutral";
-  return taskTone(task?.status);
+  return taskTone(task);
 }
 
 export function scheduleRunStatusLabel(task) {
   if (task?.silent && task?.status === "done") return "静默完成";
   if (task?.delivered && task?.status === "done") return "已交付";
-  return taskLabel(task?.status);
+  return taskLabel(task);
 }
 
 export function scheduleRunStatusTone(task) {
   if (task?.silent && task?.status === "done") return "neutral";
-  return taskTone(task?.status);
+  return taskTone(task);
 }
 
 export function formatScheduleStatsSummary(stats) {
