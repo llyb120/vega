@@ -1,5 +1,5 @@
 <script setup vapor>
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import Icon from "./Icon.vue";
 const props = defineProps({ api: Function, employees: { type: Array, default: () => [] } });
 const emit = defineEmits(["error", "notice"]);
@@ -57,9 +57,21 @@ const blank = () => ({ name: "", enabled: true, condition: "employee_message", a
 const entries = ref([]), groups = ref([]), form = ref(blank()), busy = ref(false), droppedAt = ref(null);
 const scriptPrompt = ref(""), generating = ref(false), generatedInfo = ref(null);
 const showTest = ref(false), testing = ref(false), testResult = ref(null);
+const editingGroups = ref([]);
+// 仅当当前编辑的触发器存在有效群聊绑定时展示群聊项；新建或清空群聊保存后不再展示。
+const showGroups = computed(() => editingGroups.value.length > 0);
 const testInput = ref({ type: "task_conclusion", message: TEST_DEFAULTS.task_conclusion, isGroup: false, delivery: false, outcome: "success", artifactKind: "step_output", artifactLabel: "调研报告" });
 let disposed = false;
+function boundGroupIds(scope) {
+  if (!Array.isArray(scope?.groups)) return [];
+  return scope.groups.filter((id) => typeof id === "string" && id.trim().length > 0);
+}
 function conditionLabel(condition) { return CONDITION_LABELS[condition] || CONDITION_LABELS.employee_message; }
+function conditionHint(condition) {
+  if (condition === "task_conclusion") return CONDITION_HINTS.task_conclusion;
+  if (condition === "artifact_created") return CONDITION_HINTS.artifact_created;
+  return showGroups.value ? CONDITION_HINTS.employee_message : "热心市民发送任意可见消息时触发。";
+}
 function scriptEventsLabel(events) {
   const list = Array.isArray(events) && events.length ? events : ["employee_message"];
   return list.map((name) => EVENT_SHORT_LABELS[name] || name).join("、");
@@ -81,11 +93,17 @@ async function run(fn) {
   finally { busy.value = false; }
 }
 async function load() {
-  const [value, joined] = await Promise.all([props.api(base), props.api("/groups")]);
-  if (!disposed) { entries.value = value.triggers; droppedAt.value = value.droppedAt; groups.value = joined; }
+  const [value, joined] = await Promise.all([props.api(base), Promise.resolve(props.api("/groups")).catch(() => [])]);
+  if (!disposed) {
+    entries.value = Array.isArray(value?.triggers) ? value.triggers : [];
+    droppedAt.value = value?.droppedAt ?? null;
+    groups.value = Array.isArray(joined) ? joined : [];
+  }
 }
 function reset() {
   form.value = blank();
+  editingGroups.value = [];
+  testInput.value.isGroup = false;
   scriptPrompt.value = "";
   generatedInfo.value = null;
   testResult.value = null;
@@ -100,19 +118,25 @@ function setMode(mode) {
 }
 function edit(item) {
   const mode = item.mode || "template";
+  const savedEmployees = Array.isArray(item.scope?.employees)
+    ? item.scope.employees.filter((id) => typeof id === "string" && id.trim().length > 0)
+    : [];
+  const savedGroups = boundGroupIds(item.scope);
   form.value = {
     ...item,
     mode,
     condition: CONDITION_LABELS[item.condition] ? item.condition : "employee_message",
     action: mode === "script" ? "script" : "http",
     scopeMode: item.scope ? "selected" : "all",
-    employees: [...(item.scope?.employees || [])],
-    groups: [...(item.scope?.groups || [])],
+    employees: [...savedEmployees],
+    groups: [...savedGroups],
     url: item.url || "",
     headers: "",
     body: item.body || DEFAULT_BODY,
     script: item.script || "",
   };
+  editingGroups.value = [...savedGroups];
+  if (!savedGroups.length) testInput.value.isGroup = false;
   scriptPrompt.value = "";
   generatedInfo.value = null;
   testResult.value = null;
@@ -121,7 +145,13 @@ function edit(item) {
 function missing(list, selected) { return selected.filter((id) => !list.some((item) => item.id === id)); }
 function scopeLabel(scope) {
   if (!scope) return "我名下的所有热心市民";
-  return [...scope.employees.map((id) => "热心市民：" + (props.employees.find((item) => item.id === id)?.name || "已不可用")), ...scope.groups.map((id) => "群聊：" + (groups.value.find((item) => item.id === id)?.name || "已不可用"))].join("、");
+  const employeeLabels = (Array.isArray(scope.employees) ? scope.employees : []).map(
+    (id) => "热心市民：" + (props.employees.find((item) => item.id === id)?.name || "已不可用"),
+  );
+  const groupLabels = boundGroupIds(scope).map(
+    (id) => "群聊：" + (groups.value.find((item) => item.id === id)?.name || "已不可用"),
+  );
+  return [...employeeLabels, ...groupLabels].join("、");
 }
 function prettyJson(raw) {
   try { return JSON.stringify(JSON.parse(raw), null, 2); } catch { return raw || ""; }
@@ -156,13 +186,14 @@ async function testScript() {
   testResult.value = null;
   try {
     const type = testInput.value.type || "employee_message";
+    const isGroup = showGroups.value && Boolean(testInput.value.isGroup);
     const event = {
       type,
       message: testInput.value.message,
       employeeName: props.employees[0]?.name || "热心市民小周",
       employeeId: props.employees[0]?.id || "emp_test",
-      isGroup: testInput.value.isGroup,
-      groupName: testInput.value.isGroup ? (groups.value[0]?.name || "项目群") : "",
+      isGroup,
+      groupName: isGroup ? (groups.value[0]?.name || "项目群") : "",
     };
     if (type === "employee_message") {
       event.delivery = testInput.value.delivery;
@@ -199,9 +230,13 @@ async function testScript() {
 }
 async function save() {
   const { scopeMode, employees, groups: selectedGroups, ...input } = form.value;
-  if (scopeMode === "selected" && !employees.length && !selectedGroups.length) { emit("error", "请至少选择一位热心市民或一个群聊"); return; }
+  const activeGroups = showGroups.value ? boundGroupIds({ groups: selectedGroups }) : [];
+  if (scopeMode === "selected" && !employees.length && !activeGroups.length) {
+    emit("error", showGroups.value ? "请至少选择一位热心市民或一个群聊" : "请至少选择一位热心市民");
+    return;
+  }
   if (input.mode === "script" && !String(input.script || "").trim()) { emit("error", "请填写 JS 脚本"); return; }
-  input.scope = scopeMode === "selected" ? { employees, groups: selectedGroups } : null;
+  input.scope = scopeMode === "selected" ? { employees, ...(activeGroups.length ? { groups: activeGroups } : {}) } : null;
   await run(async () => {
     await props.api(base, "POST", input);
     if (disposed) return;
@@ -236,20 +271,20 @@ onBeforeUnmount(() => { disposed = true; });
         <label v-if="form.mode === 'template'">触发条件<select v-model="form.condition" name="trigger-condition"><option value="employee_message">热心市民发送消息</option><option value="task_conclusion">热心市民发送任务结论</option><option value="artifact_created">有新产物生成</option></select></label>
         <label v-if="form.mode === 'template'">执行动作<select v-model="form.action"><option value="http">调用接口（POST JSON）</option></select></label>
         <label class="check trigger-enabled"><input v-model="form.enabled" type="checkbox" />启用触发器</label>
-        <small v-if="form.mode === 'template'" class="span-2 hint condition-hint">{{ CONDITION_HINTS[form.condition] || CONDITION_HINTS.employee_message }}</small>
-        <label class="span-2">触发范围<select v-model="form.scopeMode" name="trigger-scope"><option value="all">我名下的所有热心市民</option><option value="selected">指定热心市民或群聊</option></select></label>
+        <small v-if="form.mode === 'template'" class="span-2 hint condition-hint">{{ conditionHint(form.condition) }}</small>
+        <label class="span-2">触发范围<select v-model="form.scopeMode" name="trigger-scope"><option value="all">我名下的所有热心市民</option><option value="selected">{{ showGroups ? '指定热心市民或群聊' : '指定热心市民' }}</option></select></label>
         <div v-if="form.scopeMode === 'selected'" class="span-2 targets">
           <fieldset><legend>热心市民</legend><div class="choices">
             <p v-if="!employees.length && !form.employees.length" class="hint">你还没有热心市民</p>
             <label v-for="item in employees" :key="item.id" class="check"><input v-model="form.employees" type="checkbox" :value="item.id" /><span>{{ item.name }}</span></label>
             <label v-for="id in missing(employees, form.employees)" :key="id" class="check"><input v-model="form.employees" type="checkbox" :value="id" /><span>已不可用：{{ id }}</span></label>
           </div></fieldset>
-          <fieldset><legend>群聊</legend><div class="choices">
+          <fieldset v-if="showGroups" name="trigger-groups"><legend>群聊</legend><div class="choices">
             <p v-if="!groups.length && !form.groups.length" class="hint">还没有你加入的群聊</p>
             <label v-for="item in groups" :key="item.id" class="check"><input v-model="form.groups" type="checkbox" :value="item.id" /><span>{{ item.name }}</span></label>
             <label v-for="id in missing(groups, form.groups)" :key="id" class="check"><input v-model="form.groups" type="checkbox" :value="id" /><span>已不可用：{{ id }}</span></label>
           </div></fieldset>
-          <small class="hint">匹配任一所选对象即可触发。选中热心市民时，私聊和群聊中的发言都可触发；选中群聊时，只匹配你名下热心市民的发言，不包含其他成员的发言。已不可用的对象请取消勾选后保存。</small>
+          <small class="hint">{{ showGroups ? '匹配任一所选对象即可触发。选中热心市民时，私聊和群聊中的发言都可触发；选中群聊时，只匹配你名下热心市民的发言，不包含其他成员的发言。已不可用的对象请取消勾选后保存。' : '匹配任一所选热心市民即可触发。已不可用的对象请取消勾选后保存。' }}</small>
         </div>
         <template v-if="form.mode === 'template'">
           <label class="span-2">接口地址<input v-model="form.url" name="trigger-webhook-url" type="url" autocomplete="off" spellcheck="false" :required="!form.id" maxlength="4096" :placeholder="form.id ? '留空保留原地址' : 'https://…'" /></label>
@@ -304,7 +339,7 @@ onBeforeUnmount(() => { disposed = true; });
             </div>
             <label>示例消息 / 摘要内容<textarea v-model="testInput.message" name="trigger-test-message" rows="3" maxlength="16000" placeholder="输入一段模拟的回复、任务结论或产物摘要"></textarea></label>
             <div class="script-test-bar">
-              <label class="check"><input v-model="testInput.isGroup" type="checkbox" /><span>群聊场景</span></label>
+              <label v-if="showGroups" class="check"><input v-model="testInput.isGroup" name="trigger-test-is-group" type="checkbox" /><span>群聊场景</span></label>
               <label v-if="testInput.type === 'employee_message'" class="check"><input v-model="testInput.delivery" type="checkbox" /><span>任务交付</span></label>
               <button type="button" name="trigger-script-test" class="sm" :disabled="busy || testing || !String(form.script || '').trim()" @click="testScript">{{ testing ? '运行中…' : '模拟试跑（不真实发请求）' }}</button>
             </div>

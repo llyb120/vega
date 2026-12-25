@@ -1225,11 +1225,11 @@ export class Engine {
     this.vault = new Vault(store);
     this.triggers = new Triggers(store, this.vault, async (userId, scope) => {
       const employees = await this.employee.all();
-      for (const id of scope.employees) {
+      for (const id of scope.employees || []) {
         const employee = employees.find((item) => item.employeeId === id && !item.deleting && !item.deleted);
         if (!employee || (await employee.profile()).ownerId !== userId) return false;
       }
-      for (const id of scope.groups) if (!(await this.groups.get(id))?.users.includes(userId)) return false;
+      for (const id of scope.groups || []) if (!(await this.groups.get(id))?.users.includes(userId)) return false;
       return true;
     }, (userId, input, runtime, dryRunHttp) => generateTriggerScript(this, userId, input, runtime, dryRunHttp));
     const runtime: EmployeeRuntime = {

@@ -38,7 +38,7 @@ export type TriggerCondition = TriggerEventType;
 const TRIGGER_CONDITION_SET = new Set<string>(TRIGGER_CONDITIONS);
 export type TriggerMode = "template" | "script";
 type Secret = { url: string; headers: string; body: string; script?: string; siteOrigin?: string };
-type TriggerScope = { employees: string[]; groups: string[] };
+export type TriggerScope = { employees: string[]; groups?: string[] | null };
 type Trigger = {
   id: string;
   name: string;
@@ -509,15 +509,21 @@ export class Triggers {
         );
         condition = "script";
       }
-      const selected = input.scope === undefined ? old?.scope : input.scope;
       let scope: TriggerScope | undefined;
-      if (selected != null) {
-        check(typeof selected === "object" && !Array.isArray(selected), 400, "触发范围无效");
+      if (input.scope === undefined) {
+        scope = old?.scope;
+      } else if (input.scope != null) {
+        check(typeof input.scope === "object" && !Array.isArray(input.scope), 400, "触发范围无效");
+        const selected = input.scope as Obj;
         const validIds = (values: unknown, max: number) => Array.isArray(values) && values.length <= max && values.every((value) => typeof value === "string" && value.length > 0 && value.length <= 128);
-        check(validIds(selected.employees, 50) && validIds(selected.groups, 100), 400, "触发范围无效");
-        scope = { employees: [...new Set(selected.employees as string[])], groups: [...new Set(selected.groups as string[])] };
-        check(scope.employees.length || scope.groups.length, 400, "请至少选择一位热心市民或一个群聊");
-        if (input.scope !== undefined) check(await this.canScope(userId, scope), 400, "只能选择你名下的热心市民或已加入的群聊");
+        const rawEmployees = selected.employees == null ? [] : selected.employees;
+        const rawGroups = selected.groups == null || selected.groups === "" ? [] : selected.groups;
+        check(validIds(rawEmployees, 50) && validIds(rawGroups, 100), 400, "触发范围无效");
+        const employees = [...new Set(rawEmployees as string[])];
+        const groups = [...new Set(rawGroups as string[])];
+        scope = { employees, ...(groups.length ? { groups } : {}) };
+        check(employees.length || groups.length, 400, groups.length ? "请至少选择一位热心市民或一个群聊" : "请至少选择一位热心市民");
+        check(await this.canScope(userId, scope), 400, groups.length ? "只能选择你名下的热心市民或已加入的群聊" : "只能选择你名下的热心市民");
       }
       const previous: Secret | undefined = old && await this.vault.openObject(old.secret, this.aad(userId, old.id));
       let url = "";
@@ -691,12 +697,13 @@ export class Triggers {
       }
       changed = true;
       const employees = record.scope.employees.filter((id) => id !== employeeId);
-      const groups = record.scope.groups || [];
+      const groups = Array.isArray(record.scope.groups) ? record.scope.groups.filter((id) => typeof id === "string" && id.length > 0) : [];
       const enabled = employees.length > 0 || groups.length > 0 ? record.enabled : false;
+      const nextScope: TriggerScope = record.scope.groups !== undefined ? { employees, groups: record.scope.groups } : { employees };
       const nextRecord: Trigger = {
         ...record,
         enabled,
-        scope: { employees, groups },
+        scope: nextScope,
         updatedAt: Date.now(),
       };
       updatedRecords.push(nextRecord);
@@ -758,7 +765,7 @@ export class Triggers {
       (item) =>
         item.enabled &&
         matchesEventType(item, eventType) &&
-        (!item.scope || item.scope.employees.includes(event.employeeId) || (!!event.groupId && item.scope.groups.includes(event.groupId))),
+        (!item.scope || (item.scope.employees || []).includes(event.employeeId) || (!!event.groupId && (item.scope.groups || []).includes(event.groupId))),
     );
     // One failed subscription must not drop still-running siblings from pending during shutdown.
     await Promise.allSettled(entries.map(async (entry) => {
