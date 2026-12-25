@@ -7,6 +7,7 @@ import StepRevisionDiff from "./StepRevisionDiff.vue";
 import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
 import MessageText from "./MessageText.vue";
+import { fileVerificationAssets, verificationAnchored } from "./verification-media.js";
 import { shortTime } from "./task-status.js";
 import { formatBeijing } from "../../shared/time";
 import { stepOutputTitle } from "../../shared/step-output.js";
@@ -136,7 +137,7 @@ async function runPreview() {
         <span v-if="charCount">正文 {{ charCount.toLocaleString() }} 字符</span>
       </div>
     </div>
-    <RevisionAssets :files="output.files" :preview="output.preview" :historical="historical" :focused="focused" :annotate-image="annotateImage" />
+    <RevisionAssets :files="output.files" :body="output.text" :preview="output.preview" :historical="historical" :focused="focused" :annotate-image="annotateImage" />
     <div v-if="output.text || canDiff || (!readonly && (canAnnotate || noteCount))" class="version-actions">
       <button v-if="output.text" type="button" class="sm step-toggle-body" :aria-expanded="panelMode === 'body'" @click="toggleMode('body')">
         {{ panelMode === "body" ? "收起内容" : "查看内容" }}
@@ -169,7 +170,7 @@ async function runPreview() {
     </div>
     <div v-if="panelMode === 'body' && output.text" class="version-panel step-output-body-panel">
       <div class="draft-body draft-preview">
-        <MessageText :annotate-image="annotateImage" :text="output.text" report :archive-base="archiveBase" />
+        <MessageText :annotate-image="annotateImage" :text="output.text" report :archive-base="archiveBase" :verification-media="fileVerificationAssets(output.files,archiveBase)" />
       </div>
     </div>
     <StepRevisionDiff v-else-if="panelMode === 'diff' && canDiff && previous" :previous="previous" :number="number" :text="output.text" />
@@ -180,10 +181,10 @@ async function runPreview() {
     <strong class="step-output-title">{{ displayTitle }}</strong>
     <details v-if="output.text" class="step-output-content" :open="initiallyOpen" @toggle="contentOpen = $event.target.open">
       <summary>查看内容</summary>
-      <MessageText v-if="contentOpen" :annotate-image="annotateImage" :text="output.text" report :archive-base="archiveBase" />
+      <MessageText v-if="contentOpen" :annotate-image="annotateImage" :text="output.text" report :archive-base="archiveBase" :verification-media="fileVerificationAssets(output.files,archiveBase)" />
     </details>
     <PreviewCard v-if="output.preview" :preview="output.preview" />
-    <div v-if="output.files?.length" class="step-output-files"><FileCard v-for="(file, index) in output.files" :key="file.url || file.blobId || index" :file="file" :annotate-image="annotateImage" /></div>
+    <div v-if="output.files?.length" class="step-output-files"><FileCard v-for="(file, index) in output.files" :key="file.url || file.blobId || index" :file="file" :download-only="verificationAnchored(file,output.text)" :annotate-image="annotateImage" /></div>
     <div v-if="!readonly && (output.text || canAnnotate || noteCount)" ref="exportWrap" class="step-output-export">
       <button v-if="canAnnotate || noteCount" type="button" class="ghost sm annotate" @click="emit('annotate')"><Icon name="edit" :size="14" />批注{{ noteCount ? " · " + noteCount : "" }}</button>
       <template v-if="output.text">

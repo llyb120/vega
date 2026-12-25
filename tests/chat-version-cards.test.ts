@@ -201,8 +201,8 @@ test("owner-only adaptive drafts never enter another shared chat's peer index, i
   const store=await Store.open(":memory:");t.after(()=>store.close());
   const owner=await store.newSession({employeeId:"e",ownerId:"owner"});
   const member=await store.newSession({employeeId:"e",ownerId:"owner",botUserId:"other"});
-  const draft={id:"private-owner",number:1,status:"reviewing",revisionFamily:"frame-A",ownerOnly:"owner",chars:100,at:1,deliveryReviewReason:["private_provisional"]};
-  const delivered={id:"public",number:2,status:"program_validated",revisionFamily:"frame-A",chars:100,at:2,deliveryReviewReason:["program_proof"]};
+  const draft={id:"private-owner",number:1,status:"reviewing",revisionFamily:"frame-A",ownerOnly:"owner",chars:100,at:1,deliveryReviewReason:["private_provisional"],verificationVideos:[{index:0,digest:"a".repeat(64),sourceUrl:"/api/files/employees/e/task/media/verification-"+"a".repeat(64)+".mp4",size:1024}]};
+  const delivered={id:"public",number:2,status:"program_validated",revisionFamily:"frame-A",chars:100,at:2,deliveryReviewReason:["program_proof"],verificationVideos:[{index:0,digest:"b".repeat(64),sourceUrl:"/api/files/employees/e/task/media/verification-"+"b".repeat(64)+".mp4",size:1024}]};
   const task={id:"task",owner:{token:"",name:"owner"},chatSource:{session:owner.id,seq:1},createdAt:1,text:"synthetic",status:"done",deliveryVersions:[draft,delivered]} as unknown as Task;
   await store.putEmployeeTask("e","task",true,1,JSON.stringify(task));
   const privateRow={...revision(1,draft.id,1,"reviewing"),text:"PRIVATE_OWNER_FIXTURE",delivery:false,progress:true,deliveryReviewStatus:"pending_review",deliveryReviewReason:draft.deliveryReviewReason};
@@ -222,9 +222,9 @@ test("owner-only adaptive drafts never enter another shared chat's peer index, i
   assert.equal(indexed.length,1);
   assert(!JSON.stringify(indexed).includes("PRIVATE_OWNER"));
   assert(!JSON.stringify(indexed).includes("private-owner"));
-  assert(!JSON.stringify(indexed).includes("private_provisional"));
+  assert(!JSON.stringify(indexed).includes("private_provisional"));assert(!JSON.stringify(indexed).includes("a".repeat(64)));
   assert.equal(indexed[0]!.deliveryVersion?.status,"program_validated");
-  assert.deepEqual(indexed[0]!.deliveryVersion?.deliveryReviewReason,["program_proof"]);
+  assert.deepEqual(indexed[0]!.deliveryVersion?.deliveryReviewReason,["program_proof"]);assert.equal(indexed[0]!.deliveryVersion?.verificationVideos?.[0]?.digest,"b".repeat(64));
 });
 
 test("out-of-order same-ID final and provisional receipts retain exact final body, next action, files, seq and latest anchor",()=>{
@@ -276,4 +276,23 @@ test("out-of-order same-ID final and provisional receipts retain exact final bod
   const finalWithHistory={...final,deliveryVersionHistory:[{...pendingRef,text:privateText,seq:17}]};
   const history=foldChatVersionCards([{...latest,chatVersionPeers:[chatVersionPeer(finalWithHistory)]}]) as Row[];
   check(history[0].chatVersionCard.entries.find((v:ChatVersionEntry)=>v.id==="same"));
+});
+
+test("exact version video manifests and file metadata survive authorized peers, with no substitution from a later revision",()=>{
+  const video=(n:number)=>{
+    const digest=String(n).repeat(64),sourceUrl="/api/files/employees/e/task/media/verification-"+digest+".mp4";
+    const verificationMedia={sourceUrl,digest,size:1024,frame:"frame-A",durationSec:1};
+    const row=revision(n*10,"video"+n,n,"final");
+    return {...row,deliveryVersion:{...row.deliveryVersion,verificationVideos:[{index:0,sourceUrl,digest,size:1024}]},
+      files:[{name:"verification-"+digest+".mp4",url:"/api/files/employees/e/task/deliverables/del-"+n+"/verification-"+digest+".mp4",size:1024,verificationMedia:{...verificationMedia,privateFixture:"never project"}}]};
+  };
+  const old=video(1),latest=video(2),peer=chatVersionPeer(old)!;
+  assert.deepEqual(peer.deliveryVersion!.verificationVideos,old.deliveryVersion.verificationVideos);
+  assert.equal(peer.media!.files![0].verificationMedia.digest,"1".repeat(64));
+  assert.equal((peer.media!.files![0].verificationMedia as Row).privateFixture,undefined);
+  const rows=foldChatVersionCards([{...latest,chatVersionPeers:[peer,chatVersionPeer(latest)]}]) as Row[];
+  assert.equal(rows.length,1);
+  const entries=rows[0].chatVersionCard.entries as ChatVersionEntry[];
+  assert.deepEqual(entries.map(v=>[v.id,v.verificationVideos?.[0].digest]),[["video1","1".repeat(64)],["video2","2".repeat(64)]]);
+  assert.equal(entries[0]!.media!.files![0].verificationMedia.digest,"1".repeat(64));
 });

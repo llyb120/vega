@@ -10,7 +10,7 @@ import { sanitizeImageBuffer } from "./image-sanitize";
 import { attachmentMime, isVideoExtension, isVideoMime, VIDEO_UPLOAD_MAX_BYTES } from "./media";
 
 /** A file attached to a message: stored directly as a file under the conversation/task directory (legacy rows may carry `blobId`). */
-export type FileRef = { name: string; mime: string; size: number; url?: string; path?: string; blobId?: string };
+export type FileRef = { name: string; mime: string; size: number; url?: string; path?: string; blobId?: string; verificationMedia?: import("../../shared/verification-media").VerificationMedia };
 export type Attachments = { images: NonNullable<Message["images"]>; files: FileRef[] };
 
 export function fileRefKey(ref: { url?: string; path?: string; blobId?: string } | undefined): string {

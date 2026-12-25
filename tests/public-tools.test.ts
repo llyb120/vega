@@ -471,3 +471,11 @@ test("recurringRun & recurringSpawn share tool schemas but forbid rescheduling &
   const taskTools = await Tools.create(fakeEngine, taskSession, cfg, new AbortController().signal, () => {});
   await assert.rejects(taskTools.execute({ id: "b1", name: "bash", arguments: { command: "sleep 60" } }, {} as any), /sleep|休眠|定时|轮询/i);
 });
+
+
+test("browser recording captions accept a short prospective expectation and retain opt-out without altering the action",()=>{
+  const args={steps:[{op:"click",id:1}],record:true,notes:"展开筛选",expectation:"显示筛选选项"};
+  assert.deepEqual(map("browser_act",args).args,{operation:"browser_act",...args});
+  assert.deepEqual(map("browser_video",{clips:["clip-123"],captions:false}).args,{operation:"browser_video",clips:["clip-123"],captions:false});
+  assert.throws(()=>map("browser_act",{...args,expectation:"x".repeat(121)}),/expectation/);
+});

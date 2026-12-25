@@ -1,3 +1,4 @@
+import { verificationVideoAnchors } from "../../shared/verification-media";
 import type { Task } from './employee';
 import type { Message, AdaptiveReviewCallBinding } from './store';
 import type { DeliveryReviewMode, DeliveryReviewStatus } from '../../shared/delivery-review-mode';
@@ -111,6 +112,10 @@ export function classifyAdaptiveReview(input: {mode:DeliveryReviewMode; task:Tas
   if (mode==='off') return {route:'host',status:'skipped_by_setting',reasons:['manual_off']};
   const strict=(reason:string):AdaptiveReviewDecision=>({route:'strict',reasons:[reason]});
   if (mode==='strict') return strict('required_review');
+  // Even if a producer has not materialized attachment bytes yet, a video
+  // anchor is not a plain-text draft. Keep adaptive AUTO on synchronous review.
+  // Manual OFF still runs the host's existing provenance/file preflight.
+  if (verificationVideoAnchors([proposal.summary,proposal.body].filter(Boolean).join("\n")).length) return strict('required_review');
   if (blocked(task,proposal) || input.codingDesign || input.preview || input.priorRisk || !userText || !privateOwner || /决策|要不要|是否应|验收|证明|审批|授权|发布|提交|买入|卖出|付款|执行|安全|合规|诊断|风险|\b(?:approve|verify|submit|publish|recommend|decide|execute|diagnose|authorize)\b/iu.test(userText+"\n"+task.text)) return strict(task.deliveryObjection?'prior_objection':'required_review');
   const observed=observations(task,rows);
   if (!observed) return strict('unknown_evidence');

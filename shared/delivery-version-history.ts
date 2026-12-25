@@ -1,5 +1,5 @@
 import { isPendingDeliveryReview } from "./delivery-review-mode";
-
+import type { VersionVerificationMedia } from "./verification-media";
 export type DeliveryVersionStatus =
   | "preview"
   | "reviewing"
@@ -21,6 +21,7 @@ export type DeliveryVersionRef = {
   deliverableId?: string;
   revisionFamily?: string;
   deliveryReviewReason?: string[];
+  verificationVideos?:VersionVerificationMedia[];
 };
 
 export type DeliveryVersionEntry = {
@@ -33,6 +34,7 @@ export type DeliveryVersionEntry = {
   deliverableId?: string;
   revisionFamily?: string;
   deliveryReviewReason?: string[];
+  verificationVideos?:VersionVerificationMedia[];
   settled?: boolean;
   seq?: number;
 };
@@ -220,6 +222,7 @@ export function entriesFromMessage(message: Record<string, any>): DeliveryVersio
       ...(item.deliverableId ? { deliverableId: item.deliverableId } : {}),
       ...(item.revisionFamily ? { revisionFamily: item.revisionFamily } : {}),
       ...(Array.isArray(item.deliveryReviewReason) && { deliveryReviewReason: item.deliveryReviewReason }),
+      ...(item.verificationVideos?.length&&{verificationVideos:item.verificationVideos}),
       ...(raw.settled || settled ? { settled: true } : {}),
       ...(Number.isSafeInteger(raw.seq) ? { seq: raw.seq } : {}),
     });
@@ -237,6 +240,7 @@ export function entriesFromMessage(message: Record<string, any>): DeliveryVersio
     ...(v.deliverableId ? { deliverableId: v.deliverableId } : {}),
     ...(v.revisionFamily ? { revisionFamily: v.revisionFamily } : {}),
     ...(Array.isArray(v.deliveryReviewReason) && { deliveryReviewReason: v.deliveryReviewReason }),
+    ...(v.verificationVideos?.length&&{verificationVideos:v.verificationVideos}),
     ...(settled ? { settled: true } : {}),
     ...(Number.isSafeInteger(message.seq) ? { seq: message.seq } : {}),
   }];
@@ -268,6 +272,7 @@ export function mergeDeliveryVersionEntries(
         deliverableId: item.deliverableId ?? prev.deliverableId,
         revisionFamily: item.revisionFamily ?? prev.revisionFamily,
         deliveryReviewReason: item.deliveryReviewReason ?? prev.deliveryReviewReason,
+        verificationVideos:item.verificationVideos??prev.verificationVideos,
         settled: Boolean(prev.settled || item.settled),
         seq: item.seq ?? prev.seq,
       });
@@ -280,7 +285,7 @@ export function mergeDeliveryVersionEntries(
 
 export function syncEntriesWithTaskVersions(
   entries: readonly DeliveryVersionEntry[],
-  taskVersions?: readonly { id: string; status: DeliveryVersionStatus; number?: number; at?: number; deliveryReviewReason?: string[] }[],
+  taskVersions?: readonly { id: string; status: DeliveryVersionStatus; number?: number; at?: number; deliveryReviewReason?: string[]; verificationVideos?:VersionVerificationMedia[] }[],
   settled = false,
 ): DeliveryVersionEntry[] {
   const liveById = new Map((taskVersions || []).map((v) => [v.id, v]));
@@ -291,11 +296,13 @@ export function syncEntriesWithTaskVersions(
     const nextStatus = stale ? entry.status : live?.status ?? entry.status;
     const nextSettled = Boolean(settled || entry.settled);
     const reason = stale ? entry.deliveryReviewReason : live?.deliveryReviewReason ?? entry.deliveryReviewReason;
-    if (nextStatus === entry.status && Boolean(entry.settled) === nextSettled && reason === entry.deliveryReviewReason) return entry;
+    const verificationVideos=stale?entry.verificationVideos:live?.verificationVideos??entry.verificationVideos;
+    if (nextStatus === entry.status && Boolean(entry.settled) === nextSettled && reason === entry.deliveryReviewReason && verificationVideos===entry.verificationVideos) return entry;
     return {
       ...entry,
       status: nextStatus,
       ...(reason && { deliveryReviewReason: reason }),
+      ...(verificationVideos?.length&&{verificationVideos}),
       ...(nextSettled ? { settled: true } : {}),
     };
   });
@@ -449,6 +456,7 @@ export function foldDeliveryVersionMessages<T extends Record<string, any>>(
       ...(latest.deliverableId ? { deliverableId: latest.deliverableId } : {}),
       ...(latest.revisionFamily ? { revisionFamily: latest.revisionFamily } : {}),
       ...(Array.isArray(latest.deliveryReviewReason) && { deliveryReviewReason: latest.deliveryReviewReason }),
+      ...(latest.verificationVideos?.length&&{verificationVideos:latest.verificationVideos}),
     };
     const mergedTasks = bucket.latestMsg.tasks || anchor.tasks;
     const latestInterim = latest.interimVersion ?? bucket.latestMsg.interimVersion;
@@ -461,6 +469,7 @@ export function foldDeliveryVersionMessages<T extends Record<string, any>>(
       anchor.deliveryVersion?.id !== latestVersionRef.id ||
       anchor.deliveryVersion?.status !== latestVersionRef.status ||
       anchor.deliveryVersion?.revisionFamily !== latestVersionRef.revisionFamily ||
+      JSON.stringify(anchor.deliveryVersion?.verificationVideos)!==JSON.stringify(latestVersionRef.verificationVideos) ||
       anchor.interimVersion !== latestInterim;
 
     if (needsCopy) {

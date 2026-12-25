@@ -13,6 +13,9 @@ const fixture = String.raw`
   import TaskDetail from "../web/src/TaskDetail.vue";
   import ArtifactStage from "../web/src/ArtifactStage.vue";
   import DeliveryVersions from "../web/src/DeliveryVersions.vue";
+  import ChatMessage from "../web/src/ChatMessage.vue";
+  import StepOutput from "../web/src/StepOutput.vue";
+  import MessageText from "../web/src/MessageText.vue";
   import "../web/src/style.css";
 
   const host = document.getElementById("app");
@@ -299,7 +302,75 @@ const fixture = String.raw`
     old.querySelector(".historical-assets summary").click();await new Promise(r=>setTimeout(r,80));await settle();check(old.querySelector("img")||old.textContent.includes("基线图.png"),"Old image inaccessible");
     app.unmount();
   }
-  run().then(checkAttachments).then(checkFamilies).then(checkStageFamilies).then(() => result.textContent = "PASS", error => result.textContent = String(error));
+  async function checkVerificationPlayback(){
+    const hash="e".repeat(64),base="/api/files/employees/e1/media-task",name="verification-"+hash+".mp4";
+    const source=base+"/media/"+name, archived=base+"/deliverables/step-1/"+name;
+    const text="先检查筛选条件。\n\n![视频：筛选与结果核验]("+source+")\n\n确认核验结果。";
+    const verificationMedia={sourceUrl:source,digest:hash,size:2048,frame:"fixture-frame",durationSec:2};
+    const file={name,mime:"video/mp4",size:2048,url:archived,verificationMedia};
+    const output={step:1,label:"筛选结果",explicitLabel:true,revisionFamily:"stage-family",at:111,index:0,text,files:[file]};
+    const version={id:"v1",number:1,at:112,status:"final",chars:text.length,bodyChars:text.length,revisionFamily:"report-family",verificationVideos:[{index:0,sourceUrl:source,size:2048,digest:hash}]};
+    const historicalSrc="/api/employees/e1/tasks/media-task/delivery-versions/v1/files/0?inline=1";
+    const task={id:"media-task",text:"筛选验证",status:"done",createdAt:1000,result:text,deliverable:text,deliverableFiles:[file],stepOutputs:[output]};
+    const api=async path=>path.endsWith("/v1")?{id:"v1",text,files:[file]}:task;
+    const mount=async(Component,props)=>{
+      const current=ref(props);
+      const app=createApp({render:()=>h(Component,current.value)});app.use(vaporInteropPlugin);
+      app.config.errorHandler=e=>errors.push(String(e));app.mount(host);await settle();
+      return {app,current};
+    };
+    function videoAt(root,src,scope){
+      const players=root.querySelectorAll("video");
+      check(players.length===1,scope+": expected exactly one inline player, got "+players.length);
+      const video=players[0];
+      check(video.getAttribute("src")===src&&video.controls&&video.playsInline&&video.preload==="none"&&!video.autoplay,
+        scope+": unsafe/non-lazy player or incorrect version source "+video.outerHTML);
+      const before=root.textContent.indexOf("先检查"), after=root.textContent.indexOf("确认核验");
+      check(before>=0&&after>before,scope+": report body omitted");
+      const rootHtml=root.innerHTML;
+      check(rootHtml.indexOf("先检查")<rootHtml.indexOf("<video")&&rootHtml.indexOf("<video")<rootHtml.indexOf("确认核验"),scope+": video not at Markdown anchor");
+      check(fits(video),scope+": video overflows viewport");
+    }
+    async function testViewport(width){
+      window.frameElement.width=String(width);
+      await new Promise(r=>setTimeout(r,100));await settle();
+      check(innerWidth===width,"Incorrect media viewport "+innerWidth);
+      let m=await mount(StepOutput,{output,archiveBase:base,employeeId:"e1",taskId:task.id,timeline:true,number:1,initiallyOpen:true});
+      videoAt(host,archived+"?inline=1","StepOutput");m.app.unmount();
+      m=await mount(ArtifactStage,{stage:{id:task.id,status:"done",title:"筛选",files:[],steps:[{...output,text:undefined,body:true}]},api,employeeId:"e1"});
+      host.querySelector(".stage-steps details summary").click();await new Promise(r=>setTimeout(r,80));await settle();
+      videoAt(host,archived+"?inline=1","ArtifactStage");m.app.unmount();
+      m=await mount(DeliveryVersions,{versions:[version],employeeId:"e1",taskId:task.id,api,targetVersion:"v1"});
+      await settle();videoAt(host,historicalSrc,"exact history version");
+      m.current.value={...m.current.value,versions:[{...version,id:"v2",verificationVideos:[]}],targetVersion:"v2",api:async()=>({id:"v2",text,files:[{name,size:file.size}]})};
+      await settle();check(!host.querySelector("video"),"New unbound history version reused prior authorization");
+      check(host.textContent.includes("本版未绑定可播放视频"),"Missing unbound fallback");
+      m.app.unmount();
+      m=await mount(ChatMessage,{message:{role:"assistant",text,delivery:true,topicTaskId:task.id,files:[file]},employeeId:"e1",name:"Bot"});
+      videoAt(host,archived+"?inline=1","ChatMessage");m.app.unmount();
+      // #158 keeps a long answer folded but always shows its next action.
+      // Media in whichever visible fragment owns the Markdown anchor must
+      // retain the same exact version-scoped authorization, never duplicate.
+      const longLead="检查结果："+("已逐项核对并记录。").repeat(130);
+      const receiptText=longLead+"\n\n**下一步**：\n\n"+text;
+      m=await mount(ChatMessage,{message:{role:"assistant",text:receiptText,delivery:true,deliveryQuality:"full",conclusion:"success",topicTaskId:task.id,files:[file]},employeeId:"e1",name:"Bot"});
+      check(host.querySelector(".chat-reply-fold.collapsed"),"over-target receipt not folded");
+      check(host.querySelector(".chat-report-toggle")?.textContent.includes("展开正文"),"fold control missing");
+      check(host.querySelectorAll("video").length===1&&host.querySelector("video").getAttribute("src")===archived+"?inline=1","nextAction media missing or duplicated");
+      check(!host.querySelector(".chat-reply-fold video"),"nextAction video rendered in hidden lead");
+      check(host.textContent.includes("下一步"),"next action not visible");
+      host.querySelector(".chat-report-toggle").click();await settle();
+      check(!host.querySelector(".chat-reply-fold.collapsed")&&host.querySelectorAll("video").length===1,"unfold lost exact inline media or duplicated it");
+      m.app.unmount();
+      m=await mount(TaskDetail,{task,employeeId:"e1",api});
+      videoAt(host,archived+"?inline=1","TaskDetail");m.app.unmount();
+      m=await mount(MessageText,{text,archiveBase:base,verificationMedia:[]});
+      check(!host.querySelector("video,img")&&host.textContent.includes("本版未绑定可播放视频"),"Unbound marker was playable");
+      m.app.unmount();
+    }
+    await testViewport(390);await testViewport(1280);
+  }
+  run().then(checkAttachments).then(checkFamilies).then(checkStageFamilies).then(checkVerificationPlayback).then(() => result.textContent = "PASS", error => result.textContent = String(error));
 `;
 
 test("mobile task artifacts locate linked revisions, compare Chinese edits and reauthorize version bodies and file links", {
