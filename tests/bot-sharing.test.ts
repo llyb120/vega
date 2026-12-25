@@ -325,6 +325,27 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   await post(base + "/control", { action: "settings", deliveryReviewEnabled: true }, 403);
   await post(base + "/control", { action: "settings", name: "越权修改复核", deliveryReviewEnabled: true }, 403);
   assert.equal((await employee.profile()).deliveryReviewEnabled, false);
+  // Even a shared settings manager cannot read/change the owner-only
+  // experimental audit mode, including mixed settings updates.
+  assert.equal("experimentalCausalChain" in (await get(base)),false);
+  await post(base + "/control", { action:"settings", experimentalCausalChain:true },403);
+  await post(base + "/control", { action:"settings", name:"forbidden", experimentalCausalChain:true },403);
+  headers=owner;
+  assert.equal((await get(base)).experimentalCausalChain,false);
+  await post(base + "/control", { action:"settings", experimentalCausalChain:"true" },400);
+  await post(base + "/control", { action:"settings", experimentalCausalChain:true });
+  const enabledCausal=await get(base);
+  assert.equal(enabledCausal.experimentalCausalChain,true);
+  assert.equal(enabledCausal.deliveryReviewEnabled,false);
+  assert.equal(enabledCausal.experimentalProgressiveQuery,false);
+  headers=bobHeaders;
+  assert.equal("experimentalCausalChain" in (await get(base)),false);
+  await post(base + "/control", { action:"settings", experimentalCausalChain:false },403);
+  headers=owner;
+  assert.equal((await get(base)).experimentalCausalChain,true);
+  await post(base + "/control", { action:"settings", experimentalCausalChain:false });
+  assert.equal((await get(base)).experimentalCausalChain,false);
+  headers=bobHeaders;
   await grant(alice.id, "revoked", false, 403);
   await post(base + "/messages", { text: "/tag 越权" }, 403);
   await post(base + "/tags", { ids: [task.id], tag: "校对" }, 403);

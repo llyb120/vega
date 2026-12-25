@@ -26,6 +26,9 @@ let lastSyncedAlignment = false;
 const experimentalProgressiveQuery = ref(false);
 const progressiveEnabled = (emp) => emp?.experimentalProgressiveQuery === true;
 let lastSyncedProgressive = false;
+const experimentalCausalChain = ref(false);
+const causalEnabled = (emp) => emp?.experimentalCausalChain === true;
+let lastSyncedCausal = false;
 const deliveryReviewMode = ref("off");
 const reviewMode = effectiveDeliveryReviewMode;
 let lastSyncedReview = "off";
@@ -68,6 +71,8 @@ function syncFromProp() {
   experimentalAlignment.value = lastSyncedAlignment;
   lastSyncedProgressive = progressiveEnabled(props.employee);
   experimentalProgressiveQuery.value = lastSyncedProgressive;
+  lastSyncedCausal = causalEnabled(props.employee);
+  experimentalCausalChain.value = lastSyncedCausal;
   lastSyncedReview = reviewMode(props.employee);
   deliveryReviewMode.value = lastSyncedReview;
   draftName.value = props.employee?.name ?? "";
@@ -86,6 +91,7 @@ function syncSleepScheduleFromProp() {
 const dirty = computed(() =>
   experimentalAlignment.value !== alignmentEnabled(props.employee) ||
   experimentalProgressiveQuery.value !== progressiveEnabled(props.employee) ||
+  (canEditReview.value && experimentalCausalChain.value !== causalEnabled(props.employee)) ||
   (canEditReview.value && deliveryReviewMode.value !== reviewMode(props.employee)) ||
   draftName.value !== (props.employee?.name ?? "") ||
   draftInstruction.value !== (props.employee?.instruction ?? ""),
@@ -188,7 +194,7 @@ watch(() => props.employee?.id, () => {
 }, { immediate: true });
 
 watch(
-  () => [props.employee, props.employee?.name, props.employee?.instruction, props.employee?.experimentalAlignment, props.employee?.experimentalProgressiveQuery, props.employee?.deliveryReviewEnabled, props.employee?.deliveryReviewMode],
+  () => [props.employee, props.employee?.name, props.employee?.instruction, props.employee?.experimentalAlignment, props.employee?.experimentalProgressiveQuery, props.employee?.experimentalCausalChain, props.employee?.deliveryReviewEnabled, props.employee?.deliveryReviewMode],
   ([emp]) => {
     if ((savedRef && emp !== savedRef) || !dirty.value) {
       savedRef = null;
@@ -201,6 +207,8 @@ watch(
     lastSyncedAlignment = alignmentEnabled(emp);
     if (experimentalProgressiveQuery.value === lastSyncedProgressive) experimentalProgressiveQuery.value = progressiveEnabled(emp);
     lastSyncedProgressive = progressiveEnabled(emp);
+    if (experimentalCausalChain.value === lastSyncedCausal) experimentalCausalChain.value = causalEnabled(emp);
+    lastSyncedCausal = causalEnabled(emp);
     if (deliveryReviewMode.value === lastSyncedReview) deliveryReviewMode.value = reviewMode(emp);
     lastSyncedReview = reviewMode(emp);
   },
@@ -238,6 +246,8 @@ function onSave() {
     payload.experimentalAlignment = experimentalAlignment.value;
   if (experimentalProgressiveQuery.value !== progressiveEnabled(props.employee))
     payload.experimentalProgressiveQuery = experimentalProgressiveQuery.value;
+  if (canEditReview.value && experimentalCausalChain.value !== causalEnabled(props.employee))
+    payload.experimentalCausalChain = experimentalCausalChain.value;
   if (canEditReview.value && deliveryReviewMode.value !== reviewMode(props.employee))
     payload.deliveryReviewMode = deliveryReviewMode.value;
   const emp = props.employee;
@@ -326,6 +336,11 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
             <label><input type="checkbox" v-model="experimentalProgressiveQuery" :disabled="saving" /> 渐进式查询执行 <span>实验功能</span></label>
             <p class="hint">默认关闭。能用可靠的必要证据直接回答时尽快交付；遇到明确深查需求、关键缺口或风险时在原任务中深入，不把可选建议当作硬要求。保留编码规划验证、授权及复核设置。</p>
             <p class="hint">开启后适用于新建、非定时的普通任务。关闭后从下一轮起停止实验，不改变已有历史。</p>
+          </div>
+          <div v-if="canEditReview" class="alignment-choice causal-chain-choice">
+            <label><input type="checkbox" v-model="experimentalCausalChain" :disabled="saving" /> 因果链报告 <span>实验功能</span></label>
+            <p class="hint">默认关闭。开启后，送审时按当前任务帧的真实回执生成精简因果索引，方便定位证据与未确认的关联。不是验收判定，不增加执行期模型调用，也不替代原始证据。</p>
+            <p class="hint">仅在实际交付复核时生效，可在专家诊断查看；关闭 AI 复核时不增加审计请求。</p>
           </div>
           <fieldset v-if="canEditReview" class="alignment-choice delivery-review-choice" :disabled="saving">
             <legend>交付复核</legend>
