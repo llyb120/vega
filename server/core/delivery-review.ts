@@ -63,7 +63,7 @@ const delivery_review_rules = (text: boolean) => [
   "section 表示分段并行复核。结合全篇提纲、摘要、清单和证据检查整体范围，逐项核实当前正文片段，不因其他片段未展开而判缺失。核对 probes 实查字面量与结果、断言是否一致，不得仅凭变量名推断。",
   text ? "若有 memoryCandidates，仅对原始回执直接支持且适合长期复用的记忆，在通过时附 APPROVE_MEMORY 记录列出对应 id。存疑则省略，不因记忆存疑而拒绝无关正文。" : "若有 memoryCandidates，仅对原始回执直接支持且适合长期复用的记忆，在通过时附 approvedMemories 数组列出对应 id。存疑则省略，不因记忆存疑而拒绝无关正文。",
   "逐项核查需求、代码、测试、数据、页面或视觉验收的覆盖范围。查全要有范围依据，对照清单、反向查漏说明和回执。covers 仅是回执关联的部分清单项，一条批量查询可以覆盖多个对象。改码后须有适用的最新验证，过期或失败的测试不能证明通过。不要增加用户未要求的功能。",
-  "纯写作、解释等由正文直接满足的请求可用 answer。涉及外部事实或实际操作须用 receipts 并引用相关成功回执的 cite。以整单最终成果与原始回执为准（UI 精调阶段内部过程状态不单独作为门槛，但其声称完成的修改或页面效果仍须对应真实原始回执；标有 temporaryStylePatch 或 offlineSandbox 的回执仅为调试试调记录，不能证明真实页面最终结果）。未豁免的调查/执行专家阶段宣称的结论必须有实际回执支持。文件名本身不能证明内容。缺少实做时用 receipts 指出具体缺口。仅需改写正文或撤回过度声称时用 answer。",
+  text ? "纯写作、解释等由正文直接满足的请求可用 answer。涉及外部事实或实际操作须用 receipts 并引用相关成功回执的 cite。以整单最终成果与原始回执为准（UI 精调阶段内部过程状态不单独作为门槛，但其声称完成的修改或页面效果仍须对应真实原始回执；标有 temporaryStylePatch 或 offlineSandbox 的回执仅为调试试调记录，不能证明真实页面最终结果）。未豁免的调查/执行专家阶段宣称的结论必须有实际回执支持。文件名本身不能证明内容。缺少实做时用 receipts 指出具体缺口。仅需改写正文或撤回过度声称时用 answer。" : "纯写作、解释等由正文直接满足的请求可用 answer。涉及外部事实或实际操作须用 receipts 并引用相关成功回执的 cite。未豁免的专家阶段必须有实际回执支持。文件名本身不能证明内容。缺少实做时用 receipts 指出具体缺口。仅需改写正文或撤回过度声称时用 answer。",
   text ? "若有 scopeReview，逐项对比真实用户补充、后续新增回执与旧核查缺口。若补充明确撤销或收窄了该项且成品未使用该项无依据结论，返回 EXCLUDED 记录（引用补充原文）；新增要求、催促、模型自述不能撤销任何检查。若后续新增的原始成功回执已实质补查并验证该项，返回 RESOLVED 记录（引用新增成功回执）（仅限真正补齐该项的后续原始回执，不得引用旧失败阶段或无关回执）。混合阶段只排除明确撤销的部分，其余逐项核对真实回执。scopeReview 中所有缺口都已通过 EXCLUDED 或 RESOLVED 交代才可通过；不能判断或仍有未覆盖项就返回 REVIEW + TAB + FAIL，并具体指出当前仍需的证据。不得仅凭取消说明证明剩余工作。" : "若有 scopeReview，逐项对比真实用户补充、后续新增回执与旧核查缺口。若补充明确撤销或收窄了该项且成品未使用该项无依据结论，在 excluded 返回 {id:缺口编号,quote:从 latestInstruction 或 scopeSupplements 原样复制的连续原文}；新增要求、催促、模型自述不能撤销任何检查。若后续新增的原始成功回执已实质补查并验证该项，在 resolved 返回 {id:缺口编号,refs:[新增成功回执cite]}（仅限真正补齐该项的后续原始回执，不得引用旧失败阶段或无关回执）。混合阶段只排除明确撤销的部分，其余逐项核对真实回执。scopeReview 中所有缺口都已通过 excluded 或 resolved 交代才可通过；不能判断或仍有未覆盖项就返回 passed:false，并具体指出当前仍需的证据。不得仅凭取消说明证明剩余工作。",
   text ? "若仅是可补证的缺口，且已有可独立交付的结论，可在拒绝判定附 FACT 和 LIMIT 记录。facts 最多3条简明用户结论，每条必须有当前原始成功回执，不能是草稿摘抄、工具日志、计划或自述。limits 按 missing 每项从1编号，简述其影响。仅输出可向任务原受众公开的信息，禁凭据、路径、命令、原始日志。无法确认或有权限、安全、审批、数据保密疑虑不附 interim，不因初稿放宽最终验收。" : "若仅是可补证的缺口，且已有可独立交付的结论，可在拒绝判定附 interim:{facts:[{text,refs}],limits:[{index,text}]}。facts 最多3条简明用户结论，每条必须有当前原始成功回执，不能是草稿摘抄、工具日志、计划或自述。limits 按 missing 每项从1编号，简述其影响。仅输出可向任务原受众公开的信息，禁凭据、路径、命令、原始日志。无法确认或有权限、安全、审批、数据保密疑虑不附 interim，不因初稿放宽最终验收。",
   "prospectivePartial=true 是待确认的候选版本，用户尚未同意任何放弃。只为候选版本复核明确标为 waived 之外的剩余要求；逐项确认保留的正文、摘要、回执及附件不再声称已完成放弃项，实际缺失均如实列在 caveats，不把未知或未授权行为视为成功。此判定仅允许发出同一版本的确认卡，不是批准、授权或交付。只在该版本若获用户明确确认即可原样交付时通过。",
@@ -1143,12 +1143,15 @@ export class DeliveryReview {
       t.supplementPending,t.lastSupplement,t.text,t.answer,t.owner,t.group,t.approvedPartial,t.approvedActions]);
     const expectedTask = taskFence(task);
     const persistedTask = await this.store.employeeTask(task.id);
+    // Independent evidence checks may inspect a detached task projection. Its
+    // local fence and the durable task fence are distinct snapshots; neither
+    // may change while the review is in flight.
+    const expectedPersisted = persistedTask && taskFence(persistedTask.task);
     const currentSources = async () => {
       if (taskFence(task) !== expectedTask) return false;
-      if (persistedTask) {
-        const record = await this.store.employeeTask(task.id);
-        if (!record || record.employee !== persistedTask.employee || taskFence(record.task) !== expectedTask) return false;
-      }
+      const record = await this.store.employeeTask(task.id);
+      if (record?.employee !== persistedTask?.employee ||
+          (record && taskFence(record.task)) !== expectedPersisted) return false;
       const cuts = await Promise.all([retiredContext(this.store, this.session.id),
         ...entries.map(entry => entry && retiredContext(this.store, entry.stage.id))]);
       if(cuts[0]?.generation !== retirement || !entries.every((entry,i)=>!entry || cuts[i+1]?.generation===entry.sourceCut)) return false;
@@ -1681,6 +1684,10 @@ export class DeliveryReview {
           ? "逐项核对正文中的网页事实、记录标识和截图引用。其他分段负责文件、命令、计算与全局验收。"
           : "负责全文、用户要求、整体覆盖、文件和计算。网页事实及逐项截图引用由并行分段核实。两段均通过才可交付。" } }
           : outline && { section: { index: index + 1, total: parts.length, file, outline } }),
+        ...(!modelText && (entries.some(e => e?.phase.role === "ui_polish_agent") ||
+          group.some(p => p.tool.startsWith("ui_") || p.temporaryStylePatch || p.offlineSandbox)) && {
+          uiWholeTaskRule: "以整单最终成果与原始回执为准。UI 精调阶段内部过程状态不单独作为门槛，但其声称完成的修改或页面效果仍须对应真实原始回执；标有 temporaryStylePatch 或 offlineSandbox 的回执仅为调试试调记录，不能证明真实页面最终结果。未豁免的调查/执行专家阶段宣称的结论必须有实际回执支持。"
+        }),
         ...((split || group.some(p => browser(p))) && { geometryGuide: "browser_view 的 viewport 是旧版图像坐标尺寸，不一定是页面 CSS 视口。cssViewport 为布局视口；cropRect 为 CSS 裁剪区域 [x,y,width,height]；imagePixelSize 为输出图片像素。旧回执仅有 viewport 与 images[].x/y/width/height/pixelWidth/pixelHeight 时，结合裁剪请求及同标签其他观测判断，未知 CSS 视口不得推断其改变。不同尺寸的裁剪图不等于变更页面视口；仍须核对实际捕获对象、坐标与状态，元数据不证明像素内容。" }),
         ...(anchors.size && (!split || pageGroup) && {
           captureRule: "截图链接仅证明捕获。priorObservation 是同一会话、标签和网址的先前观察。downloads 是浏览器历史去重后的记录，核对状态、来源、时间和字节数。下载编号与页面 UUID 含义不同，禁止仅凭顺序或链接推断对应关系。",

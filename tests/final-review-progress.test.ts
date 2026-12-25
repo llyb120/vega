@@ -1255,9 +1255,12 @@ test("local format failure lets an independent in-flight section finish and reus
   assert(calls.includes(1) && calls.includes(2));
 });
 
-test("a format-error checkpoint cannot survive a source revision or user cancellation", async t => {
-  for (const cancel of [false,true]) {
+test("a format-error checkpoint cannot survive a source revision, stored owner change or user cancellation", async t => {
+  for (const mode of ["local-revision","stored-revision","stored-owner","stored-employee","deleted","cancel"]) {
     const {root,store,task,parent}=await fixture(t);
+    const durable=structuredClone(task);
+    let storedEmployee=root.employeeId!, deleted=false;
+    store.employeeTask=async()=>deleted?undefined:{employee:storedEmployee,task:structuredClone(durable)};
     root.modelTextV1=true;
     const rows:Message[]=[{role:"tool",seq:1,name:"read",text:"inventory"}];
     let enter!:()=>void, release!:()=>void;
@@ -1271,9 +1274,14 @@ test("a format-error checkpoint cannot survive a source revision or user cancell
     const pending=checker.check(task,rows,{...delivery,body:"a".repeat(16000)+"b".repeat(1000)});
     await ready;
     await new Promise(r=>setImmediate(r));
-    if(cancel) parent.abort(); else task.revision=1;
+    if(mode==="cancel") parent.abort();
+    else if(mode==="local-revision") task.revision=1;
+    else if(mode==="stored-revision") durable.revision=1;
+    else if(mode==="stored-owner") durable.owner={...durable.owner,token:"another-owner"};
+    else if(mode==="stored-employee") storedEmployee="another-employee";
+    else deleted=true;
     release();
-    if(cancel) await assert.rejects(pending); else assert(!(await pending).passed);
+    if(mode==="cancel") await assert.rejects(pending); else assert(!(await pending).passed);
     assert.equal(await store.object(REVIEW_LEDGER_KIND,root.id),undefined);
   }
 });

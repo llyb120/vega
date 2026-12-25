@@ -1821,6 +1821,8 @@ test("whole-task DeliveryReview ignores ui_polish_agent internal phase blocks wh
       const dirtyProof = input.receipts.find((p: Proof) => p.ref === `${uiStage.id}#${dirtyPatchedObs.seq}`);
       assert.notEqual(dirtyProof?.browserCheck, true, "observation under active ui_style_patch must never be marked browserCheck");
       assert.deepEqual(input.phases || [], [], "ui_polish_agent internal phase metadata must not clutter whole-task audit phases");
+      assert.match(input.uiWholeTaskRule, /UI 精调阶段内部过程状态不单独作为门槛/);
+      assert.match(input.uiWholeTaskRule, /temporaryStylePatch 或 offlineSandbox/);
       return verdict([cleanProof.cite, input.receipts.find((p: Proof) => p.ref === "main#6").cite]);
     }).check(task, rowsWithPostEditUi, delivery);
     assert.equal(passedReview.passed, true, JSON.stringify(passedReview.missing));
