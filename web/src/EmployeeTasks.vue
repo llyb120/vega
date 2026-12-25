@@ -545,8 +545,10 @@ onBeforeUnmount(() => {
             </button>
             <div v-if="isExpanded(group)" class="chain-group-nodes">
               <div v-for="node in group.nodes" :key="node.id" class="chain-node-row" :class="{ cancelled: node.task?.status === 'cancelled', missing: node.missing }">
-                <span v-for="(open, gi) in (asConversation(group) ? [] : node.guides)" :key="gi" class="guide" :class="{ open }" aria-hidden="true"></span>
-                <span v-if="!asConversation(group) && node.depth > 0" class="branch-join" :class="{ last: node.isLast }" aria-hidden="true"></span>
+                <span v-if="!asConversation(group) && node.depth > 0" class="chain-indent" aria-hidden="true">
+                  <span v-for="(open, gi) in node.guides" :key="gi" class="guide" :class="{ open }"></span>
+                  <span class="branch-join" :class="{ last: node.isLast }"></span>
+                </span>
                 <label v-if="!node.missing && batchMode && canBatchHistory && isEnded(node.task.status)" class="task-batch-check chain-check" @click.stop>
                   <input type="checkbox" :checked="selectedSet.has(node.id)" :disabled="bulkBusy" :aria-label="'选择任务 ' + (taskDisplayTitle(node.task) || node.task.text)" @change="toggleSelectTask(node.id)" />
                 </label>
@@ -651,15 +653,17 @@ onBeforeUnmount(() => {
 .chain-group-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; }
 .chain-badge { padding: 0 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-weight: 500; }
 .chain-group-nodes { padding: 4px 6px 6px; border-top: 1px solid var(--border); background: var(--surface); }
-.chain-node-row { display: flex; align-items: stretch; }
+.chain-node-row { display: flex; align-items: stretch; min-width: 0; }
 .chain-node-row.cancelled .chain-node { opacity: .66; }
-.guide { position: relative; flex: none; width: 14px; }
-.guide.open::before { content: ""; position: absolute; top: 0; bottom: 0; left: 6px; border-left: 1.5px solid var(--border-strong); }
+/* Deep branch guides are decorative; reserve room for the actual task. */
+.chain-indent { display: flex; flex: 0 1 auto; min-width: 0; max-width: min(26%, 140px); }
+.guide { position: relative; flex: 0 1 14px; width: 14px; min-width: 0; }
+.guide.open::before { content: ""; position: absolute; top: 0; bottom: 0; left: 50%; border-left: 1.5px solid var(--border-strong); }
 .branch-join { position: relative; flex: none; width: 14px; }
 .branch-join::before { content: ""; position: absolute; top: 0; bottom: 0; left: 6px; border-left: 1.5px solid var(--border-strong); }
 .branch-join.last::before { bottom: 50%; }
 .branch-join::after { content: ""; position: absolute; top: 50%; left: 6px; right: 2px; border-top: 1.5px solid var(--border-strong); }
-.task-item.chain-node { flex: 1; padding: 7px 8px; }
+.task-item.chain-node { flex: 1; min-width: 0; padding: 7px 8px; }
 .chain-node-line { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .chain-node-line strong { flex: 1; min-width: 0; -webkit-line-clamp: 1; }
 .chain-seq { flex: none; color: var(--muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
