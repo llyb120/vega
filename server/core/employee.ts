@@ -540,6 +540,7 @@ export type EmployeeState = {
   useNewScheduler?: boolean;
   experimentalAlignment?: boolean;
   experimentalProgressiveQuery?: boolean;
+  experimentalCausalChain?: boolean;
   /** Independent model review of delivery; only an explicit opt-in enables it. */
   deliveryReviewEnabled?: boolean;
   deliveryReviewMode?: DeliveryReviewMode;
@@ -5388,6 +5389,7 @@ export class Employee {
       /** Captured by the host for this submission, never accepted from model/user arguments. */
       deliveryReviewEnabled?: boolean;
       deliveryReviewMode?: DeliveryReviewMode;
+      experimentalCausalChain?: true;
       deliveryReviewAttemptId?: string;
       deliveryReviewCallId?: string;
       origin?: MemoryOrigin;
@@ -5785,6 +5787,7 @@ export class Employee {
                   ...(!proposedPartial && reviewedMemories.length && { memoryCandidates: reviewedMemories.map(({ id, input }) =>
                     ({ id, claim: input.claim, evidence: input.evidence?.slice(0, 400) })) }),
                   summary: summaryRaw, evidence, body: deliverableRaw, caveats: proposedPartial?.caveats ?? caveatsCheck.caveats,
+                  ...(execOpts.experimentalCausalChain === true && !skipReview && { causalChain: true as const }),
                   files: execOpts.deliveryReview.files(files || []),
                   ...(proposedPartial && { prospectivePartial: true }),
                   waived: [...new Set([...approvedStages.map(p => p.descriptor), ...(accepted || proposedPartial ? unmet.map(item => item.content) : [])])],
@@ -8535,7 +8538,7 @@ export class Employee {
           stoppedIds.length = 0;
           if (a.action === "settings") {
             assert(!owner.token, "Only host user can change employee settings");
-            if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "experimentalProgressiveQuery") || Object.hasOwn(a, "deliveryReviewEnabled") || Object.hasOwn(a, "deliveryReviewMode")) {
+            if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "experimentalProgressiveQuery") || Object.hasOwn(a, "experimentalCausalChain") || Object.hasOwn(a, "deliveryReviewEnabled") || Object.hasOwn(a, "deliveryReviewMode")) {
               assert(audit?.source === "ui_control" && audit.actorId === s.ownerId && await this.activeSchedulerOwner(s.ownerId),
                 "只有具备管理权限的 BOT 归属者可以修改此设置");
               if (Object.hasOwn(a, "useNewScheduler")) {
@@ -8551,6 +8554,11 @@ export class Employee {
                 assert(typeof a.experimentalProgressiveQuery === "boolean", "渐进式查询执行设置须为布尔值");
                 if (a.experimentalProgressiveQuery) s.experimentalProgressiveQuery = true;
                 else delete s.experimentalProgressiveQuery;
+              }
+              if (Object.hasOwn(a, "experimentalCausalChain")) {
+                assert(typeof a.experimentalCausalChain === "boolean", "因果链报告设置须为布尔值");
+                if (a.experimentalCausalChain) s.experimentalCausalChain = true;
+                else delete s.experimentalCausalChain;
               }
               if (Object.hasOwn(a, "deliveryReviewMode")) {
                 assert(isDeliveryReviewMode(a.deliveryReviewMode), "交付复核模式无效");
