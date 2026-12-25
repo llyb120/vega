@@ -371,3 +371,156 @@ test("actual persisted retrieval checkpoint only restores canonical refs and omi
   assert(!(await second.check(f.task,await f.store.messages(f.root.id),f.delivery)).passed);
   assert(seen);
 });
+
+// Exercise actual SQLite archived sources through the real review window. The
+// gate fails on the former serial implementation, rather than relying on a
+// wall-clock speed threshold or pretending synchronous P/F slices are faster.
+async function parallelFixture(){
+  const f=await fixture();
+  const secondText="SECOND_SOURCE "+"B".repeat(22000);
+  const second=await seed(f.store,f.root,secondText,"synthetic-second-source");
+  const proofs=[f,second].map(s=>({ref:s.ref,tool:"read",ok:true,result:s.row.text!} satisfies Proof));
+  const rawMap=new Map(proofs.map(p=>[p,p.result]));
+  const redact=new Redactor(),controller=new AbortController();
+  const catalog=new ReviewEvidenceCatalog(f.store,rawMap,redact,controller.signal,
+    [{session:f.root,rows:[f.row,second.row]}],proofs,[]);
+  await catalog.initialize();
+  return {...f,second,secondText,proofs,rawMap,redact,controller,catalog};
+}
+const batchRead=(...commands:string[])=>"READ BATCH "+JSON.stringify(commands);
+
+test("same-turn independent archive reads overlap actual asynchronous SQLite retrieval and commit cites in input order",{timeout:10000},async t=>{
+  const f=await parallelFixture();t.after(()=>f.store.close());
+  const original=f.store.object.bind(f.store);
+  let inFlight=0,peak=0,starts=0,opened:string[]=[],finished:string[]=[];
+  let release!:()=>void,secondFinished!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  const reverse=new Promise<void>(resolve=>{secondFinished=resolve;});
+  const timer=setTimeout(()=>release(),1500);t.after(()=>clearTimeout(timer));
+  f.store.object=async function<T=any>(kind:string,key:string):Promise<T|undefined>{
+    if(kind!==evidenceChunkKind(f.root.id))return original<T>(kind,key);
+    const index=++starts;opened.push(key);peak=Math.max(peak,++inFlight);
+    try {
+      if(index===2)release();
+      await gate;
+      if(index===1)await Promise.race([reverse,new Promise<void>(resolve=>setTimeout(resolve,250))]);
+      const result=await original<T>(kind,key);
+      finished.push(key);
+      if(index===2)secondFinished();
+      return result;
+    } finally{inFlight--;}
+  };
+  const cites:string[]=[],checkpoints:ReadCheckpoint[]=[];
+  const w=new ReviewWindow([],f.proofs,f.rawMap,f.redact,p=>{cites.push(p.ref);return "R"+cites.length;},
+    [],false,()=>f.catalog.current(),undefined,[],undefined,{catalog:f.catalog,persist:async s=>{checkpoints.push(structuredClone(s));}});
+  const p=JSON.parse((await w.follow("synthetic goal",batchRead("READ "+f.second.ref+" 0","READ "+f.ref+" 0")))!);
+  assert.equal(peak,2,"both real archives must enter retrieval before either finishes");
+  assert.equal(starts,2);
+  assert.notEqual(opened[0],opened[1]);assert.deepEqual(finished,[opened[1],opened[0]],"reverse completion actually occurred");
+  assert.deepEqual(cites,[f.second.ref,f.ref]);assert.deepEqual(p.snapshotRead.batch.map((r:any)=>[r.ref,r.cite,r.result]),
+    [[f.second.ref,"R1",f.secondText.slice(0,4096)],[f.ref,"R2",raw.slice(0,4096)]]);
+  assert.equal(p.readCount,2);assert.equal(checkpoints.length,1);
+  assert.deepEqual(checkpoints[0]!.ranges.map(r=>r.ref),cites);
+  for(const range of checkpoints[0]!.ranges)assert.equal(range.hash,createHash("sha256").update(range.ref===f.ref?raw.slice(0,4096):f.secondText.slice(0,4096)).digest("hex"));
+  assert.equal(w.turn().read,2);
+  // Same immutable source can be read at different offsets; integrity/redaction
+  // transitions remain serialized, not two competing verifyAll/read operations.
+  f.store.object=async function<T=any>(kind:string,key:string):Promise<T|undefined>{
+    if(kind!==evidenceChunkKind(f.root.id))return original<T>(kind,key);
+    peak=Math.max(peak,++inFlight);
+    try{await new Promise(resolve=>setTimeout(resolve,10));return await original<T>(kind,key);}finally{inFlight--;}
+  };
+  peak=0;
+  const same=JSON.parse((await w.follow("next",batchRead("READ "+f.ref+" 4096","READ "+f.ref+" 8192")))!);
+  assert.equal(peak,1);assert.deepEqual(same.snapshotRead.batch.map((r:any)=>r.start),[4096,8192]);
+  assert.equal(w.turn().read,4);
+});
+
+test("concurrent batch failures and canonical duplicates grant no citations, checkpoints, ranges or progress",{timeout:10000},async t=>{
+  const f=await parallelFixture();t.after(()=>f.store.close());
+  const original=f.store.object.bind(f.store);let readIO=0;
+  f.store.object=async function<T=any>(kind:string,key:string):Promise<T|undefined>{
+    if(kind===evidenceChunkKind(f.root.id))readIO++;
+    return original<T>(kind,key);
+  };
+  const cites:string[]=[],checkpoints:ReadCheckpoint[]=[];
+  const aliases=new Map([["stage-alias#9",f.ref]]);
+  const w=new ReviewWindow([],f.proofs,f.rawMap,f.redact,p=>{cites.push(p.ref);return "R"+cites.length;},
+    [],false,()=>f.catalog.current(),undefined,[],aliases,{catalog:f.catalog,persist:async s=>{checkpoints.push(structuredClone(s));}});
+  const duplicate=JSON.parse((await w.follow("goal",batchRead("READ "+f.ref+" 0","READ stage-alias#9 0")))!);
+  assert.equal(duplicate.readError,"read_duplicate");assert.equal(readIO,0);
+  const invalid=JSON.parse((await w.follow("goal",batchRead("READ "+f.second.ref+" 0","READ unauthorized#9 0")))!);
+  assert.equal(invalid.readError,"read_target");assert.equal(invalid.readCount,2);assert(!invalid.snapshotRead);
+  assert.deepEqual(cites,[]);assert.deepEqual(checkpoints,[]);assert.equal(w.turn().read,0);
+  assert.equal(w.budget.visited.size,0);assert.deepEqual(w.budget.ranges,[]);assert.equal(w.budget.stalled,2);
+  assert.doesNotMatch(JSON.stringify(w.turn().history),/SECOND_SOURCE|unauthorized#9|READ BATCH/);
+  const valid=JSON.parse((await w.follow("goal",batchRead("READ "+f.second.ref+" 0","READ "+f.ref+" 0")))!);
+  assert.equal(valid.readCount,4);assert.deepEqual(cites,[f.second.ref,f.ref]);assert.equal(checkpoints.length,1);
+  assert.equal(w.budget.stalled,0);
+});
+
+test("in-flight batch scope changes and abort drain both sources without granting any result",{timeout:10000},async t=>{
+  for(const cancel of [false,true]){
+    const f=await parallelFixture();
+    try{
+      const original=f.store.object.bind(f.store);
+      let active=0,started=0,valid=true,committed=0,persisted=0;
+      let release!:()=>void;const gate=new Promise<void>(resolve=>{release=resolve;});
+      const timer=setTimeout(()=>release(),1000);
+      try{
+        f.store.object=async function<T=any>(kind:string,key:string):Promise<T|undefined>{
+          if(kind!==evidenceChunkKind(f.root.id))return original<T>(kind,key);
+          ++active;
+          try{
+            if(++started===2){valid=false;if(cancel)f.controller.abort();release();}
+            await gate;
+            return await original<T>(kind,key);
+          }finally{--active;}
+        };
+        const w=new ReviewWindow([],f.proofs,f.rawMap,f.redact,()=>{committed++;return "R1";},[],false,
+          async()=>valid&&await f.catalog.current(),undefined,[],undefined,{catalog:f.catalog,persist:async()=>{persisted++;}});
+        await assert.rejects(w.follow("goal",batchRead("READ "+f.ref+" 0","READ "+f.second.ref+" 0")));
+        assert.equal(started,2);assert.equal(active,0,"all reads drained before error is propagated");
+        assert.equal(committed,0);assert.equal(persisted,0);assert.deepEqual(w.budget.ranges,[]);
+        assert.equal(w.budget.spent,0);assert.equal(w.budget.visited.size,0);assert.deepEqual(w.turn().history,[]);
+      }finally{clearTimeout(timer);}
+    }finally{await f.store.close();}
+  }
+});
+
+test("mixed batch keeps prior-only scope, NOTE and FIND NEXT dependencies with no extra model turns",{timeout:30000},async t=>{
+  const f=await parallelFixture();t.after(()=>f.store.close());
+  // A NOTE can't bootstrap its own proof from an uncommitted sibling READ.
+  const w=new ReviewWindow([],f.proofs,f.rawMap,f.redact,()=>"R1",[],false,()=>f.catalog.current(),undefined,[],undefined,{catalog:f.catalog});
+  assert.equal(JSON.parse((await w.follow("goal",batchRead("READ "+f.second.ref+" 0","NOTE "+f.second.ref+" 0 SECOND_SOURCE")) )!).readError,"read_target");
+  assert.deepEqual(w.budget.ranges,[]);assert.deepEqual(w.budget.notes,[]);
+  assert.equal(JSON.parse((await w.follow("goal",batchRead("READ "+f.second.ref+" 0","FIND NEXT "+"a".repeat(32))))!).readError,"read_target");
+  assert.deepEqual(w.budget.ranges,[]);
+  const first=JSON.parse((await w.follow("goal",batchRead("READ "+f.second.ref+" 0","FIND FIND_SENTINEL")))!);
+  assert.equal(first.snapshotRead.batch[0].ref,f.second.ref);
+  const cursor=first.snapshotRead.batch[1].nextCursor;
+  assert.equal(typeof cursor,"string");
+  const next=JSON.parse((await w.follow("goal",batchRead("NOTE "+f.second.ref+" 0 SECOND_SOURCE","FIND NEXT "+cursor,"READ "+f.second.ref+" 4096")))!);
+  assert.equal(next.snapshotRead.batch[0].note.quote,"SECOND_SOURCE");
+  assert(next.snapshotRead.batch[1].hits.some((r:any)=>r.result.includes("FIND_SENTINEL")));
+  assert.equal(next.snapshotRead.batch[2].start,4096);
+  assert.equal(w.turn().read,5);
+  // True DeliveryReview orchestration with SQLite archive refs and mixed batch,
+  // one model request asks for the two reads and one supplies the final verdict.
+  for(const modelText of [false,true]){
+    f.root.modelTextV1=modelText?true:undefined;
+    let turns=0;
+    const result=await new DeliveryReview(f.store,f.root,f.controller.signal,async input=>{
+      const packet=fixturePacket(input);
+      if(++turns===1)return batchRead("READ "+f.ref+" 49150","FIND SECOND_SOURCE");
+      assert.equal(turns,2);
+      const [left,right]=packet.snapshotRead.batch;
+      assert.equal(left.ref,f.ref);assert(left.result.includes(needle));
+      const hit=right.hits.find((item:any)=>item.ref===f.second.ref);
+      assert(hit?.result.includes("SECOND_SOURCE"));
+      return modelText?"REVIEW\tPASS\nBASIS\treceipts\nREFS\t"+left.cite+"\t"+hit.cite+"\nEND":verdict([left.cite,hit.cite]);
+    },new Redactor()).check(f.task,await f.store.messages(f.root.id),f.delivery);
+    assert(result.passed,JSON.stringify(result));assert.equal(turns,2);
+    assert.deepEqual(new Set(result.refs),new Set([f.ref,f.second.ref]));
+  }
+});
