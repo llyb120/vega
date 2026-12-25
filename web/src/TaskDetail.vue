@@ -11,6 +11,7 @@ import { DELIVERY } from "../../shared/artifact-annotations";
 import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
 import TaskAssistCard from "./TaskAssistCard.vue";
+import { inlineTaskAssist, partialTaskAssist } from "../../shared/task-assist";
 import RequirementHistory from "./RequirementHistory.vue";
 import TaskChainTree from "./TaskChainTree.vue";
 import ScheduleRunHistory from "./ScheduleRunHistory.vue";
@@ -55,7 +56,7 @@ const effectiveCanOperateBrowser = computed(() =>
 const effectiveCanOpenAllTabs = computed(() =>
   props.canOpenAllTabs !== undefined ? !!props.canOpenAllTabs : !props.groupId && !!props.canOpenBrowser,
 );
-const canHandleAttention = computed(() => (props.canApprove !== undefined ? props.canApprove : !props.readonly));
+const canHandleAttention = computed(() => (props.canApprove !== undefined ? props.canApprove : !props.readonly && props.task?.canApprove !== false && props.task?.canControl !== false));
 const liveVersion = computed(() => {
   const latest = props.task.deliveryVersions?.at(-1);
   return props.task.status === "running" && !props.task.supplementPending && ["reviewing", "gaps"].includes(latest?.status) ? latest : null;
@@ -63,8 +64,7 @@ const liveVersion = computed(() => {
 const showPartial = computed(() => props.task.partialReport?.kind === "draft" || (props.task.status === "approval" && !!props.task.partialDelivery) ||
   (props.task.status === "stopped" && !!(props.task.reviewHold?.refs?.length || props.task.hasReviewDraft || props.task.partialReport?.text)) ||
   (props.task.status === "review_paused" && (!!props.task.unverifiedDraftVersion || props.task.waitingAssist?.reviewDraft)) ||
-  (props.task.status === "waiting" && (!!props.task.unverifiedDraftVersion || props.task.waitingAssist?.reviewDraft || props.task.waitingAssist?.options?.some(opt => opt.partialDelivery) ||
-    props.task.waiting?.includes("接受当前已有结论作为最终交付"))));
+  (props.task.status === "waiting" && (!!props.task.unverifiedDraftVersion || props.task.waitingAssist?.reviewDraft || partialTaskAssist(props.task))));
 const draft = ref(null), draftLoading = ref(false), draftError = ref(""), confirmUnverifiedDraft = ref(false);
 // Private task projections do not carry group-specific permission flags.
 const canDecideFinalOffer = computed(() => props.task.canControl !== false && props.task.canDecideFinalOffer !== false);
@@ -643,6 +643,7 @@ async function runScheduleAction(action) {
         <TaskAssistCard
           v-if="task.status === 'waiting' && !task.partialReviewRequired"
           :task="task"
+          :bind-question="inlineTaskAssist(task)"
           :archive-base="archiveBase"
           :api="api"
           :employee-id="employeeId"
@@ -977,6 +978,7 @@ async function runScheduleAction(action) {
     <TaskAssistCard
       v-else-if="task.status === 'waiting'"
       :task="task"
+      :bind-question="inlineTaskAssist(task)"
       :archive-base="archiveBase"
       :api="api"
       :employee-id="employeeId"

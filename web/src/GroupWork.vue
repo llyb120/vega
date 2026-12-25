@@ -112,7 +112,7 @@ async function control(action, text) {
   if (action === "seal" && !confirm("封存此任务？封存后不能再恢复、续做或重新派发，只能查看或删除。")) return false;
   error.value = "";
   try {
-    const result = await props.api(taskPath(key), "POST", { action: action === "reject" ? "approve" : action, ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}), ...(action === "answer" && text?.assistChoice ? { text: text.text, assistChoice: text.assistChoice } : action === "annotate" ? { review: text } : action === "rename_chain" ? { chainTitle: text } : text ? { text } : {}), ...(action === "redispatch" ? { confirmed: true } : {}), ...(action === "seal" ? { manual: true } : {}) });
+    const result = await props.api(taskPath(key), "POST", { action: action === "reject" ? "approve" : action, ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}), ...(action === "answer" && (text?.assistChoice || text?.expectedPrompt !== undefined) ? { text: text.text, assistChoice: text.assistChoice, expectedPrompt: text.expectedPrompt } : action === "annotate" ? { review: text } : action === "rename_chain" ? { chainTitle: text } : text ? { text } : {}), ...(action === "redispatch" ? { confirmed: true } : {}), ...(action === "seal" ? { manual: true } : {}) });
     if (action === "stop") {
       emit("notice", stopTaskFeedbackMessage(result));
     }

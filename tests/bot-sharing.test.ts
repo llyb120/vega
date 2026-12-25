@@ -960,4 +960,75 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     assert.equal(reshared.canEditPrinciples, true);
     assert.equal(reshared.canEditSettings, false);
   });
+  await t.test("inline structured questions are fenced across private and shared HTTP controls", async () => {
+    const { taskNoticeId } = await import("../server/core/employee");
+    const { assistChoicePayload, assistPromptKey } = await import("../shared/task-assist");
+    headers = owner;
+    const askBot = await post("/employees", { name: "问答回归", cwd: dir });
+    const url = "/employees/" + askBot.id;
+    const worker = await engine.employee.for(askBot.id);
+    const ownerChat = (await get(url + "/chat")).session.id;
+    await post(url + "/sharing", { userId: alice.id, access: "use" });
+    await post(url + "/sharing", { userId: bob.id, access: "read" });
+    const id = (await worker.execute("", { action: "add", kind: "todo", text: "问答回归" })).value.id;
+    const wait = async (stamp: number, fields = false) => {
+      await worker.updateTask(id, t => {
+        t.status = "waiting";
+        t.waiting = "请选择前端构建口径";
+        t.waitingAssist = fields ? { kind: "form", capturedAt: stamp, fields: [{ key: "branch", label: "分支", required: true, type: "select", options: ["master", "release"] }] }
+          : { kind: "choice", capturedAt: stamp, options: [
+            { label: "只看 develop", value: "develop" }, { label: "消费别的分支", value: "other", needsDetail: true },
+          ] };
+      });
+      return (await worker.findTask(id))!;
+    };
+    const task = await wait(200);
+    const notice = taskNoticeId(worker.employeeId, task, "waiting");
+    // Simulate the old computer/non-choice notice without decisionSeq. API
+    // uses current task identity rather than rewriting historical messages.
+    await worker.toChat(ownerChat, undefined, { role: "assistant", text: task.waiting, delivery: true,
+      taskNoticeId: notice, tasks: [{ id, title: task.text, status: "waiting" }] }, true);
+    const ownerView = (await get(url + "?chatSummaries=1&stepSummaries=1")).tasks.find((t: any) => t.id === id);
+    assert.equal(ownerView.waitingNoticeId, notice);
+    assert.equal(ownerView.waitingAssist.options[1].needsDetail, true);
+    headers = aliceHeaders;
+    const sharedView = (await get(url + "?chatSummaries=1&stepSummaries=1")).tasks.find((t: any) => t.id === id);
+    assert.equal(sharedView.waitingNoticeId, notice);
+    assert.equal(sharedView.canApprove, true);
+    assert.equal(sharedView.canSubmitCredential, false);
+    assert.equal((await get(url + "/tasks/" + id)).waitingNoticeId, notice);
+    const control = { id, action: "answer", text: "伪造", expectedPrompt: assistPromptKey(task),
+      assistChoice: assistChoicePayload(task, { selectedOptions: [1], customText: "release" }) };
+    headers = bobHeaders;
+    assert.equal((await get(url)).tasks.find((t: any) => t.id === id).canApprove, false);
+    await post(url + "/control", control, 403);
+    const send = (header: Record<string, string>, payload: object) => fetch(origin + "/api" + url + "/control",
+      { method: "POST", headers: header, body: JSON.stringify(payload) });
+    const replies = await Promise.all([send(owner, control), send(aliceHeaders, control)]);
+    assert.equal(replies.filter(r => r.status === 200).length, 1);
+    const resumed = (await worker.findTask(id))!;
+    assert.equal(resumed.lastAssistChoice!.options[0].label, "消费别的分支");
+    assert.match(resumed.answer!, /补充说明：release/);
+    const newer = await wait(201, true);
+    headers = owner;
+    const newerView = (await get(url)).tasks.find((t: any) => t.id === id);
+    assert.notEqual(newerView.waitingNoticeId, notice);
+    const stale = await send(owner, { id, action: "answer", text: "分支：stale", expectedPrompt: assistPromptKey(task) });
+    assert.notEqual(stale.status, 200);
+    assert.equal((await worker.findTask(id))!.status, "waiting");
+    const form = { id, action: "answer", text: "伪造", expectedPrompt: assistPromptKey(newer),
+      assistChoice: assistChoicePayload(newer, { fieldValues: { branch: "new 自定义" } }, true) };
+    const invalidForm = await send(owner, { ...form, assistChoice: { ...form.assistChoice, fieldValues: { branch: "" } } });
+    assert.notEqual(invalidForm.status, 200);
+    assert.equal((await worker.findTask(id))!.status, "waiting");
+    await worker.updateTask(id, t => { t.waiting = "分支及构建口径已变化"; });
+    const replaced = (await worker.findTask(id))!;
+    assert.notEqual(taskNoticeId(worker.employeeId, replaced, "waiting"), newerView.waitingNoticeId);
+    assert.notEqual((await send(owner, form)).status, 200);
+    await post(url + "/control", { ...form, expectedPrompt: assistPromptKey(replaced),
+      assistChoice: assistChoicePayload(replaced, { fieldValues: { branch: "new 自定义" } }, true) });
+    assert.match((await worker.findTask(id))!.answer!, /分支：new 自定义/);
+    assert.doesNotMatch((await worker.findTask(id))!.answer!, /伪造/);
+  });
+
 });

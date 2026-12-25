@@ -1,16 +1,18 @@
 <script setup vapor>
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch, useId } from "vue";
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
 import CredentialAssistForm from "./CredentialAssistForm.vue";
 import { openImageLightbox } from "./image-lightbox.js";
 import {
   assistChoicePayload,
+  assistPromptKey,
   defaultAssistHint,
   defaultAssistTitle,
   defaultQuickActions,
   defaultSettingsLabel,
   formatAssistAnswer,
+  inlineTaskAssist,
   safeExternalUrl,
 } from "../../shared/task-assist";
 
@@ -24,12 +26,18 @@ const props = defineProps({
   busy: Boolean,
   canOpenBrowser: Boolean,
   canSubmitCredential: Boolean,
+  compact: Boolean,
+  questionShown: Boolean,
+  bindQuestion: Boolean,
 });
 
 const emit = defineEmits(["submit", "open-browser", "open-settings", "credential-submitted"]);
 
+const formId = useId();
 const selectedOptions = ref([]);
 const fieldValues = ref({});
+const customFields = ref({});
+const customDrafts = ref({});
 const verificationCode = ref("");
 const customText = ref("");
 const validationError = ref("");
@@ -43,6 +51,7 @@ const title = computed(() => assist.value?.title || defaultAssistTitle(kind.valu
 const hint = computed(() => assist.value?.hint || defaultAssistHint(assist.value || undefined));
 const options = computed(() => assist.value?.options || []);
 const fields = computed(() => assist.value?.fields || []);
+const allowCustomFields = computed(() => inlineTaskAssist(props.task));
 const images = computed(() => assist.value?.images || []);
 const browser = computed(() => assist.value?.browser || null);
 const quickActions = computed(() => defaultQuickActions(assist.value || undefined));
@@ -99,6 +108,10 @@ function resetState() {
     else nextFields[field.key] = "";
   }
   fieldValues.value = nextFields;
+  customFields.value = Object.fromEntries(fields.value.filter(field =>
+    allowCustomFields.value && field.type === "select" && field.options?.length && nextFields[field.key] &&
+      !field.options.includes(nextFields[field.key])).map(field => [field.key, true]));
+  customDrafts.value = Object.fromEntries(Object.keys(customFields.value).map(key => [key, nextFields[key]]));
   verificationCode.value = "";
   customText.value = "";
   validationError.value = "";
@@ -109,6 +122,7 @@ function resetState() {
 const assistFingerprint = computed(() =>
   JSON.stringify([
     props.task?.id || "",
+    props.task?.attentionSeq || 0,
     props.task?.waiting || "",
     props.task?.waitingAssist || null,
   ]),
@@ -146,14 +160,40 @@ function updateField(key, value) {
   fieldValues.value = { ...fieldValues.value, [key]: value };
 }
 
+function replyPayload(text, assistChoice) {
+  return props.bindQuestion ? { text, ...(assistChoice && { assistChoice }), expectedPrompt: assistPromptKey(props.task) }
+    : assistChoice ? { text, assistChoice } : text;
+}
+function selectValue(field) {
+  if (customFields.value[field.key]) return "custom";
+  const index = field.options.indexOf(fieldValues.value[field.key]);
+  return index < 0 ? "" : "preset:" + index;
+}
+function updateSelect(field, choice) {
+  const key = field.key;
+  if (choice === "custom" && allowCustomFields.value) {
+    customFields.value = { ...customFields.value, [key]: true };
+    updateField(key, customDrafts.value[key] || "");
+    return;
+  }
+  if (customFields.value[key]) customDrafts.value = { ...customDrafts.value, [key]: fieldValues.value[key] };
+  customFields.value = { ...customFields.value, [key]: false };
+  const value = choice.startsWith("preset:") ? field.options[Number(choice.slice(7))] : "";
+  updateField(key, value || "");
+}
 function submitQuick(reply) {
   if (props.readonly || props.busy) return;
   validationError.value = "";
-  emit("submit", reply);
+  emit("submit", replyPayload(reply));
 }
 
 function submitStructured() {
   if (props.readonly || props.busy) return;
+  const missingCustom = fields.value.find(field => customFields.value[field.key] && !String(fieldValues.value[field.key] || "").trim());
+  if (missingCustom) {
+    validationError.value = "请填写自定义答案：" + missingCustom.label;
+    return;
+  }
   const input = {
     selectedOptions: selectedOptions.value,
     fieldValues: fieldValues.value,
@@ -166,8 +206,8 @@ function submitStructured() {
     return;
   }
   validationError.value = "";
-  const assistChoice = assistChoicePayload(props.task, input);
-  emit("submit", assistChoice ? { text: result.text, assistChoice } : result.text);
+  const assistChoice = assistChoicePayload(props.task, input, props.bindQuestion);
+  emit("submit", replyPayload(result.text, assistChoice));
 }
 
 function submitManual() {
@@ -178,7 +218,7 @@ function submitManual() {
     return;
   }
   validationError.value = "";
-  emit("submit", text);
+  emit("submit", replyPayload(text));
 }
 
 function openBrowserTab() {
@@ -224,7 +264,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="attention-block assist-card" :class="'kind-' + kind">
+  <section class="attention-block assist-card"  :class="['kind-' + kind, { compact }]">
     <header class="assist-head">
       <h3><Icon :name="headerIcon" :size="16" /><span>{{ title }}</span></h3>
       <div class="assist-badges">
@@ -235,7 +275,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div class="assist-question">
+    <div v-if="!questionShown" class="assist-question">
       <slot><MessageText :text="task.waiting" :archive-base="archiveBase" /></slot>
     </div>
 
@@ -244,7 +284,7 @@ onBeforeUnmount(() => {
       <span>{{ hint }}</span>
     </p>
 
-    <div v-if="images.length" class="assist-media" :class="{ 'is-qr': kind === 'qr_login' }">
+    <div v-if="images.length && !questionShown" class="assist-media" :class="{ 'is-qr': kind === 'qr_login' }">
       <figure v-for="(img, idx) in images" :key="img.url + ':' + idx" class="assist-figure">
         <button type="button" class="assist-img-btn" :title="'点击放大查看' + (img.caption ? '：' + img.caption : '')" @click="openAssistImage(idx, $event)">
           <img :src="img.url" :alt="img.caption || '协助截图'" loading="lazy" decoding="async" />
@@ -357,12 +397,13 @@ onBeforeUnmount(() => {
             <span>{{ field.label }}<em v-if="field.required" class="req">*</em></span>
             <select
               v-if="field.type === 'select' && field.options?.length"
-              :value="fieldValues[field.key] ?? ''"
+              :value="selectValue(field)"
               :disabled="busy"
-              @change="updateField(field.key, $event.target.value)"
+              @change="updateSelect(field, $event.target.value)"
             >
               <option value="">{{ field.placeholder || '请选择…' }}</option>
-              <option v-for="item in field.options" :key="item" :value="item">{{ item }}</option>
+              <option v-for="(item, idx) in field.options" :key="idx" :value="'preset:' + idx">{{ item }}</option>
+              <option v-if="allowCustomFields" value="custom">自定义答案</option>
             </select>
             <textarea
               v-else-if="field.type === 'textarea'"
@@ -385,14 +426,18 @@ onBeforeUnmount(() => {
               @input="updateField(field.key, $event.target.value)"
             />
           </label>
+          <input v-if="allowCustomFields && field.type === 'select' && customFields[field.key]"
+            class="assist-custom-field" type="text" :value="fieldValues[field.key] ?? ''" :disabled="busy"
+            :aria-label="'自定义答案：' + field.label" :placeholder="'请输入自定义答案（必填）'" maxlength="4000"
+            @input="updateField(field.key, $event.target.value)" @keydown="onTextareaKeydown($event, submitStructured)" />
           <small v-if="field.description" class="hint">{{ field.description }}</small>
         </div>
       </div>
 
       <form v-if="isVerificationOnly" class="assist-code-form" @submit.prevent="submitStructured">
-        <label :for="'code-' + task.id" class="sr-only">验证码</label>
+        <label :for="'code-' + formId" class="sr-only">验证码</label>
         <input
-          :id="'code-' + task.id"
+          :id="'code-' + formId"
           v-model="verificationCode"
           type="text"
           class="code-input mono"
@@ -422,9 +467,9 @@ onBeforeUnmount(() => {
 
       <form v-if="hasStructuredInput" class="assist-submit-form" @submit.prevent="submitStructured">
         <template v-if="showCustomSupplement">
-          <label :for="'answer-' + task.id" class="sr-only">补充说明</label>
+          <label :for="'answer-' + formId" class="sr-only">补充说明</label>
           <textarea
-            :id="'answer-' + task.id"
+            :id="'answer-' + formId"
             v-model="customText"
             rows="2"
             maxlength="8000"
@@ -445,7 +490,7 @@ onBeforeUnmount(() => {
         <summary>{{ isCredentialKind ? '改用文字回复（请勿在此输入密码或密钥）' : '手动输入回复内容' }}</summary>
         <form class="assist-manual-form" @submit.prevent="submitManual">
           <textarea
-            :id="'answer-' + task.id"
+            :id="'answer-' + formId"
             v-model="customText"
             rows="2"
             maxlength="8000"
@@ -461,9 +506,9 @@ onBeforeUnmount(() => {
       </details>
 
       <form v-else class="assist-manual-form" @submit.prevent="submitManual">
-        <label class="sr-only" :for="'answer-' + task.id">你的回复</label>
+        <label class="sr-only" :for="'answer-' + formId">你的回复</label>
         <textarea
-          :id="'answer-' + task.id"
+          :id="'answer-' + formId"
           v-model="customText"
           rows="3"
           maxlength="8000"
@@ -482,6 +527,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.assist-card.compact { min-width: 0; gap: 8px; padding: 10px; margin: 0; }
 .assist-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 14px 16px; border: 1px solid var(--warn-border); border-radius: var(--r-lg); background: var(--warn-soft); }
 .assist-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .assist-head h3 { display: flex; align-items: center; gap: 6px; color: var(--warn); font-size: 13.5px; }

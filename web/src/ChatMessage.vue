@@ -12,7 +12,8 @@ import PreviewCard from "./PreviewCard.vue";
 import DraftReportActions from "./DraftReportActions.vue";
 import StepOutput from "./StepOutput.vue";
 import ArtifactAnnotations from "./ArtifactAnnotations.vue";
-import { assistChoicePayload } from "../../shared/task-assist";
+import TaskAssistCard from "./TaskAssistCard.vue";
+import { inlineTaskAssist } from "../../shared/task-assist";
 import { DELIVERY } from "../../shared/artifact-annotations";
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { taskLabel, taskTone, shortTime } from "./task-status";
@@ -400,23 +401,22 @@ const canReviewReport = computed(() => {
 const answering = ref(false), answeredNotice = ref(""), choiceError = ref("");
 const choiceTask = computed(() => {
   const m = props.message;
-  if (!m.decisionSeq || !m.taskNoticeId || !props.reportApi || !props.employeeId || m.role !== "assistant" ||
+  if (archiveRow.value || (isHistoryVersionCard.value && (activeVersionSettled.value || activeVersion.value?.seq !== m.seq)) || !m.taskNoticeId || !props.reportApi || !props.employeeId || m.role !== "assistant" ||
       answeredNotice.value === m.taskNoticeId || linkedTaskSnapshot.value?.status !== "waiting") return;
-  const t = taskInfoOf(linkedTaskId.value), assist = t?.waitingAssist;
-  if (t?.status !== "waiting" || t.attentionSeq !== m.decisionSeq || !(props.groupId ? t.canApprove : props.canAnswer) ||
-      (props.groupId && t.employeeId !== props.employeeId) || assist?.kind !== "choice" || assist.multiSelect ||
-      assist.fields?.length || !assist.options?.length || assist.options.some(o => o.needsDetail || o.partialDelivery)) return;
+  const t = taskInfoOf(linkedTaskId.value);
+  if (!inlineTaskAssist(t) || !(props.groupId ? t.canApprove : props.canAnswer) ||
+      t.canApprove === false || t.canControl === false ||
+      (props.groupId && t.employeeId !== props.employeeId) ||
+      t.waitingNoticeId !== m.taskNoticeId) return;
   return t;
 });
-async function answerChoice(index) {
+async function answerChoice(payload) {
   const task = choiceTask.value, notice = props.message.taskNoticeId;
   if (answering.value || !task) return;
-  const text = task.waitingAssist.options[index].label;
-  const assistChoice = assistChoicePayload(task, { selectedOptions: [index] });
   answering.value = true;
   choiceError.value = "";
   try {
-    await props.reportApi(reportPath(task.id, true), "POST", { id: task.id, action: "answer", text, assistChoice });
+    await props.reportApi(reportPath(task.id, true), "POST", { id: task.id, action: "answer", ...payload });
     answeredNotice.value = notice;
   } catch (error) {
     if (props.message.taskNoticeId === notice) choiceError.value = error?.message || "未能提交选择，请查看最新任务状态。";
@@ -750,13 +750,8 @@ onBeforeUnmount(() => {
             <strong>{{ option.key }}. {{ option.label }}</strong>
           </button>
         </div>
-        <div v-if="choiceTask" class="chat-decisions" role="group" aria-label="选择方案并继续">
-          <button v-for="(opt, idx) in choiceTask.waitingAssist.options" :key="idx" type="button"
-            class="chat-decision" :disabled="answering" @click="answerChoice(idx)">
-            <strong>{{ opt.label }}</strong>
-            <span v-if="opt.description && !choiceTask.waitingAssist.reviewDraft">{{ opt.description }}</span>
-          </button>
-        </div>
+        <TaskAssistCard v-if="choiceTask" :key="message.taskNoticeId" :task="choiceTask" compact question-shown bind-question :archive-base="archiveBase"
+          :busy="answering" @submit="answerChoice" @open-settings="emit('task', choiceTask.id)" />
         <p v-if="choiceTask && choiceError" class="chat-export-error" role="alert">{{ choiceError }}</p>
         <button v-if="canReviewDraft" type="button" class="chat-bubble-link" @click="emit('task', linkedTaskId)">人工审核并完成</button>
         <button v-if="offered" type="button" class="chat-bubble-link" :disabled="acceptingInterim" @click="acceptInterim">接受这版并停止补证</button>

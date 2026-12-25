@@ -148,8 +148,9 @@ const workTaskLookup = computed(() => {
     for (const task of member.tasks || [])
       map.set(task.id, { id: task.id, title: task.text, text: task.text, status: task.status, employeeId: member.id, employeeName: member.name,
         deliveryVersions: task.deliveryVersions, supplementPending: task.supplementPending, chainId: task.chainId, chainSeq: task.chainSeq, edgeKind: task.edgeKind,
-        ...(task.status === "waiting" && task.canApprove && task.waitingAssist?.kind === "choice" && {
-          canApprove: true, attentionSeq: task.attentionSeq, waitingAssist: task.waitingAssist,
+        ...(task.status === "waiting" && task.canApprove && {
+          canApprove: true, canControl: task.canControl, attentionSeq: task.attentionSeq, waitingAssist: task.waitingAssist,
+          waiting: task.waiting, waitingNoticeId: task.waitingNoticeId, partialDelivery: task.partialDelivery, partialReviewRequired: task.partialReviewRequired,
         }) });
   return map;
 });

@@ -348,24 +348,42 @@ export type AssistChoice = {
   fieldValues?: FormatAssistInput["fieldValues"]; customText?: string; verificationCode?: string;
 };
 export type ChoiceReceipt = { prompt: number | string; options: { index: number; key: string; label: string }[] };
-const promptKey = (task: AssistQuestion) => task.attentionSeq ? `attention:${task.attentionSeq}:${task.waitingAssist?.capturedAt ?? 0}` : task.waitingAssist?.capturedAt ?? task.waiting ?? "";
+export const assistPromptKey = (task: AssistQuestion) => task.attentionSeq ? `attention:${task.attentionSeq}:${task.waitingAssist?.capturedAt ?? 0}` : task.waitingAssist?.capturedAt ?? task.waiting ?? "";
+type AssistTask = AssistQuestion & { status?: string; partialDelivery?: unknown; partialReviewRequired?: unknown };
+/** Exact host-generated legacy prompt. Do not confuse a user's or model's
+ * quotation of its ordinary words with this special delivery decision. */
+export const LEGACY_SETTLE_CHOICE = "请选择：1) 接受当前已有结论作为最终交付；2) 说明仍需继续的具体步骤。回复前不会自动恢复执行。";
+/** Legacy "1/2" settle questions predate the explicit partialDelivery option flag. */
+export function partialTaskAssist(task: AssistTask | undefined) {
+  return Boolean(task?.partialDelivery || task?.partialReviewRequired ||
+    task?.waiting?.includes(LEGACY_SETTLE_CHOICE) ||
+    task?.waitingAssist?.options?.some(o => o.partialDelivery || looksLikePartialDeliveryOption(o)));
+}
+/** Safe ordinary structured assistance; approval and partial delivery require their own versioned controls. */
+export function inlineTaskAssist(task: AssistTask | undefined) {
+  const a = task?.waitingAssist;
+  return Boolean(task?.status === "waiting" && a && a.kind !== "credential" && !a.credential && a.settingsRoute !== "vault" &&
+    !partialTaskAssist(task) &&
+    (a.options?.length || a.fields?.length));
+}
 const optionKey = (option: TaskAssistOption) => option.id || option.value || option.label;
 
-export function assistChoicePayload(task: AssistQuestion, input: FormatAssistInput): AssistChoice | undefined {
+export function assistChoicePayload(task: AssistQuestion, input: FormatAssistInput, allowFieldOnly = false): AssistChoice | undefined {
   const { selectedOptions, fieldValues, customText, verificationCode } = input;
-  if (!selectedOptions?.length) return;
-  return { taskId: task.id, prompt: promptKey(task),
-    refs: selectedOptions.map(index => ({ index, key: optionKey(task.waitingAssist!.options![index]!) })),
+  if (!selectedOptions?.length && !(allowFieldOnly && task.waitingAssist?.fields?.length && fieldValues)) return;
+  return { taskId: task.id, prompt: assistPromptKey(task),
+    refs: (selectedOptions || []).map(index => ({ index, key: optionKey(task.waitingAssist!.options![index]!) })),
     ...(fieldValues && Object.keys(fieldValues).length ? { fieldValues } : {}),
     ...(customText ? { customText } : {}), ...(verificationCode ? { verificationCode } : {}) };
 }
 
 /** Never take a label, waiver, or routing id from untrusted presentation text. */
 export function resolveAssistChoice(task: AssistQuestion, wire: AssistChoice) {
-  const assist = task.waitingAssist, options = assist?.options;
-  if (!assist || !wire || wire.taskId !== task.id || wire.prompt !== promptKey(task) || !options?.length ||
-      !Array.isArray(wire.refs) || !wire.refs.length || wire.refs.length > options.length ||
-      (!assist.multiSelect && wire.refs.length !== 1)) throw Error("选项已失效，请刷新当前任务");
+  const assist = task.waitingAssist, options = assist?.options || [];
+  const fieldsOnly = assist?.fields?.length && inlineTaskAssist({ ...task, status: "waiting" }) && !!wire?.fieldValues;
+  if (!assist || !wire || wire.taskId !== task.id || wire.prompt !== assistPromptKey(task) ||
+      !Array.isArray(wire.refs) || (!wire.refs.length && !fieldsOnly) || wire.refs.length > options.length ||
+      (!assist.multiSelect && wire.refs.length > 1)) throw Error("选项已失效，请刷新当前任务");
   const seen = new Set<number>();
   for (const ref of wire.refs) {
     if (!ref || !Number.isInteger(ref.index) || !options[ref.index] || seen.has(ref.index) ||
@@ -379,8 +397,8 @@ export function resolveAssistChoice(task: AssistQuestion, wire: AssistChoice) {
   const formatted = formatAssistAnswer(assist, { selectedOptions: [...seen], fieldValues: wire.fieldValues,
     customText: wire.customText, verificationCode: wire.verificationCode });
   if (!formatted.ok) throw Error(formatted.error);
-  const first = options[wire.refs[0]!.index]!;
-  const single = !assist.multiSelect && wire.refs.length === 1 && formatted.text === first.label.trim() ? first : undefined;
+  const first = wire.refs.length ? options[wire.refs[0]!.index] : undefined;
+  const single = first && !assist.multiSelect && wire.refs.length === 1 && formatted.text === first.label.trim() ? first : undefined;
   const receipt: ChoiceReceipt = { prompt: wire.prompt, options: wire.refs.map(({ index, key }) =>
     ({ index, key, label: options[index]!.label })) };
   return { text: formatted.text, single, receipt };
