@@ -148,6 +148,22 @@ test("verification media requires a current exact receipt, is bound only by publ
   assert.deepEqual(detail.phaseReceiptAliases,receiptAliases);
   const versionMap=versionVerificationAssets(version,{employeeId:bot.id,taskId},detail.files);
   assert.equal(versionMap[0].src,"/api"+versionPath+"/files/0?inline=1");
+  // An exact owner-only archive cannot become a playable private movie.
+  // The host never creates a provisional version with attachments or anchors.
+  await emp.updateTask(taskId,async current=>{
+    const count=current.deliveryVersions!.length;
+    assert.equal(await saveDeliveryVersion(store,bot.id,current,revised.text,"reviewing",vf,undefined,undefined,false,undefined,undefined,user.id),undefined);
+    assert.equal(await saveDeliveryVersion(store,bot.id,current,revised.text,"reviewing",undefined,revised.text,undefined,false,undefined,undefined,user.id),undefined);
+    assert.equal(current.deliveryVersions!.length,count);
+    // Deliberately simulate a bad/stale manifest flag to ensure the existing
+    // authenticated route still rejects playback for a nonowner.
+    current.deliveryVersions!.find(v=>v.id===version.id)!.ownerOnly=user.id;
+  });
+  const privateMovie=await request(versionMap[0].src,memberHeads,"bytes=8-23");
+  assert.equal(privateMovie.status,404);await privateMovie.arrayBuffer();
+  const ownerMovie=await request(versionMap[0].src,owner,"bytes=8-23");
+  assert.equal(ownerMovie.status,206);await ownerMovie.arrayBuffer();
+  await emp.updateTask(taskId,current=>{delete current.deliveryVersions!.find(v=>v.id===version.id)!.ownerOnly;});
   const vRange=await request(versionMap[0].src,memberHeads,"bytes=8-23");
   assert.equal(vRange.status,206);assert.equal(vRange.headers.get("content-type"),"video/mp4");
   assert.deepEqual(Buffer.from(await vRange.arrayBuffer()),bytes.subarray(8,24));

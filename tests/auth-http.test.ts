@@ -8,7 +8,8 @@ import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import sharp from "sharp";
 import { Store } from "../server/core/store";
-import { sleep } from "../server/core/util";
+import { sleep, Redactor } from "../server/core/util";
+import { archiveAuditInput } from "../server/core/audit-input-archive";
 type Login = { cookie: string; csrf: string; id: string };
 /**
  * 读一条 text/event-stream：按空行切帧，丢掉 `:` 开头的注释行（心跳），把每个 `data: ` 后的 JSON 交给 onMessage。
@@ -76,6 +77,17 @@ test(
     await seeded.save("flow-call:" + employeeSession.id, exportId, { id:exportId, role:"audit", at:1, anchor:1, status:"returned" });
     await seeded.save("flow-audit:" + employeeSession.id, exportId, { id:exportId, role:"audit", mode:"review",
       input:"fixture requirement", reply:"fixture conclusion", thinking:"must-not-export-fixture-thinking", adminError:"must-not-export-admin-details" });
+    const archiveFixture = "归档正文。".repeat(12000);
+    assert.ok(await archiveAuditInput(seeded,employeeSession.id,exportId,archiveFixture,
+      [{role:"assistant",text:"READ M4",thinking:"must-not-export-reasoning"},
+       {role:"user",text:"Authorization: Bearer must-not-export-credential"}], "继续复核", new Redactor()));
+    const privateArchiveRoot=await seeded.newSession({ cwd:dir, taskId:"private-fixture", botUserId:"private-fixture-user" });
+    await seeded.save("flow-call:"+privateArchiveRoot.id,exportId,{id:exportId,role:"audit",at:1,anchor:1,status:"returned"});
+    assert.ok(await archiveAuditInput(seeded,privateArchiveRoot.id,exportId,"private-fixture-body",[],undefined,new Redactor()));
+    // Keep this synthetic HTTP fixture offline. Discovery enriches from the public
+    // models.dev catalog if its stored metadata is stale. A fresh fixture cache
+    // leaves discovery dependent solely on the loopback provider defined below.
+    await seeded.put("models.dev", { at: Date.now(), data: { fixture: { models: {} } } });
     await seeded.close();
     let thinkingRequests = 0, triggerRequests = 0;
     const mock = createServer(async (req, res) => {
@@ -190,7 +202,7 @@ test(
           ...extra,
         },
         body: data ? JSON.stringify(data) : undefined,
-      });
+      }).catch(error => { throw new Error(`Fixture HTTP ${method} ${path} failed: ${error?.message || error}`); });
       const value = await r.json();
       return { r, value };
     };
@@ -537,6 +549,16 @@ test(
       assert.equal(triggerRequests, beforeDutyCalls, "duty writes do not invoke a trigger interpreter");
       const saved = await ok(`/employees/${team.id}`, "GET", undefined, admin);
       assert.equal(saved.duties, undefined);
+      assert.equal(saved.deliveryReviewMode,"off");assert.equal(saved.deliveryReviewEnabled,false);
+      assert.equal((await req(`/employees/${team.id}/control`,"POST",{action:"settings",deliveryReviewMode:"bad"},admin)).r.status,400);
+      await ok(`/employees/${team.id}/control`,"POST",{action:"settings",deliveryReviewMode:"auto"},admin);
+      let mode=await ok(`/employees/${team.id}`,"GET",undefined,admin);
+      assert.equal(mode.deliveryReviewMode,"auto");assert.equal(mode.deliveryReviewEnabled,true);
+      for(const other of [a,b,v])assert.ok([403,404].includes((await req(`/employees/${team.id}/control`,"POST",{action:"settings",deliveryReviewMode:"off"},other)).r.status));
+      await ok(`/employees/${team.id}/control`,"POST",{action:"settings",deliveryReviewEnabled:true},admin);
+      mode=await ok(`/employees/${team.id}`,"GET",undefined,admin);assert.equal(mode.deliveryReviewMode,"auto");
+      await ok(`/employees/${team.id}/control`,"POST",{action:"settings",deliveryReviewMode:"off"},admin);
+
       await ok(`/employees/${team.id}/control`, "POST", { action: "settings", instruction: "先核对现有实现，不扩大授权" }, admin);
       assert.equal((await ok(`/employees/${team.id}`, "GET", undefined, admin)).instruction, "先核对现有实现，不扩大授权");
       const avatarData = (await sharp({ create: { width: 32, height: 24, channels: 3, background: "#5577bb" } }).png().toBuffer()).toString("base64");
@@ -644,6 +666,27 @@ test(
         assert.match(diag.r.headers.get("content-disposition")!, /vega-experts-/);
         assert.equal(diag.value.calls.find((c: any) => c.callId === exportId).detail.reply.text, "fixture conclusion");
         assert.ok(diag.value.calls.some((c: any) => c.detail.reason === "no_exact_call_record"));
+        const archivePath="/debug/sessions/"+employeeSession.id+"?flowCall="+exportId+"&auditInput=";
+        const archived=await req(archivePath+"manifest","GET",undefined,admin);
+        assert.equal(archived.r.status,200); assert.equal(archived.r.headers.get("cache-control"),"no-store");
+        assert.equal(archived.value.state,"recorded");
+        assert.equal(archived.value.components[2].originalChars,archiveFixture.length);
+        assert.ok(archived.value.components[2].pages>=3);
+        let archiveText="";
+        for(let page=0;page<archived.value.components[2].pages;page++){
+          archiveText+=(await ok(archivePath+"chunk&component=2&page="+page,"GET",undefined,admin)).text;
+        }
+        assert.equal(archiveText,archiveFixture);
+        assert.equal((await req(archivePath+"manifest")).r.status,401);
+        for(const login of [a,b,v]) assert.equal((await req(archivePath+"chunk&component=2&page=0","GET",undefined,login)).r.status,403);
+        assert.equal((await req(archivePath+"chunk&component=2&page=-1","GET",undefined,admin)).r.status,400);
+        assert.equal((await req(archivePath+"chunk&component=1&page=0","GET",undefined,admin)).r.status,404);
+        assert.equal((await req(archivePath+"chunk&component=2&page=999","GET",undefined,admin)).r.status,404);
+        assert.equal((await req("/debug/sessions/"+privateArchiveRoot.id+"?flowCall="+exportId+"&auditInput=manifest","GET",undefined,admin)).r.status,404);
+        assert.equal((await req("/debug/sessions/"+phaseId+"?flowCall="+exportId+"&auditInput=manifest","GET",undefined,admin)).r.status,404);
+        const archiveExport=diag.value.calls.find((c:any)=>c.callId===exportId).detail.archive;
+        assert.equal(archiveExport.content.filter((x:any)=>x.component===2).map((x:any)=>x.text).join(""),archiveFixture);
+
         const {r: download, value: combined} = await req(combinedRoute, "GET", undefined, admin);
         assert.equal(download.status, 200);
         assert.match(download.headers.get("content-disposition")!, /vega-session-/);

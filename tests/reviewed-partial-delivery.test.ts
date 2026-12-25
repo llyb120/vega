@@ -706,7 +706,7 @@ test("disabled delivery review performs local checks, never calls the provider o
   const res = await f.submit(f.allow,[],retained,{deliverableRef:[freshRef],caveats:undefined});
   assert.equal(res.value.ok,true,JSON.stringify(res.value));
   assert.equal(res.value.deliveryQuality,"full");
-  assert.deepEqual(res.value.review,{status:"skipped_by_setting"});
+  assert.deepEqual(res.value.review,{status:"skipped_by_setting",reasons:["manual_off"]});
   assert.equal(f.asks.length,0);
   const done = await f.task();
   assert.equal(done.deliveryReviewStatus,"skipped_by_setting");
@@ -838,6 +838,7 @@ test("review and publication use the entire revised report, not merely the chang
   const short=await f.store.append(f.session.id,{role:"assistant",model:"p/t",text:"简要结论"});
   await assert.rejects(f.submit(f.allow,[],"简要结论",{deliverableRef:[short.seq]}),/少了 1 处图片引用/);
   assert.equal(f.asks.length,0,"guard must not call independent reviewer yet");
+  await f.emp.updateProfile(p=>{p.deliveryReviewMode="auto";p.deliveryReviewEnabled=true;});
   const receipt=await f.store.append(f.session.id,{role:"tool",name:"read",text:"更新核对：第一份样本现有8个项目。"});
   const applied=await f.submit(f.allow,[],"第一份样本中有 8 个可用项目。",{text:"更新核对，原始回执 main#"+receipt.seq,deliverableRef:undefined,revision:{base:baseline.id,edits:[{old:"7 个",new:"8 个"}]}});
   assert.equal(applied.value.ok,true,JSON.stringify(applied.value));assert.equal(f.asks.length,1);
