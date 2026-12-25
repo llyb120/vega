@@ -1,3 +1,5 @@
+import { revisionKey } from "./artifact-revision";
+import { unzipSync } from "fflate";
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
 import type { Task } from "./employee";
 import type { Message, Store } from "./store";
@@ -27,13 +29,15 @@ export type DeliveryVersion = {
   number: number;
   at: number;
   chars: number;
+  bodyChars?: number;
+  revisionFamily?: string;
   /** Keeps a skipped submission separate from an identical previously reviewed/failed one. */
   reviewSkipped?: true;
   status: DeliveryVersionStatus;
   deliverableId?: string;
   phaseReceiptAliases?: PhaseReceiptAlias[];
 };
-type VersionFile = { name: string; size: number; digest: string; blob: string };
+type VersionFile = { name: string; size: number; digest: string; blob: string; bytesDigest?:string };
 type Snapshot = {
   files?: VersionFile[];
   employee: string;
@@ -42,6 +46,10 @@ type Snapshot = {
   group?: string;
   session: string;
   generation?: string;
+  frame?: string;
+  body?: string;
+  requestKey?: string;
+  preview?: { index:number; title:string;entry:string; members:{path:string;digest:string;size:number}[] };
   // Only unapproved drafts can share a body identity. A subsequently approved
   // delivery must retain the exact final answer and limits.
   draftKey?: string;
@@ -63,6 +71,7 @@ export type ReviewRetryProposal = {
   // Previously checked attachment provenance, used as evidence identity only.
   // Never open these paths during a retry.
   fileReviewPaths?: (string | null)[];
+  revisionBody?: string;
 };
 export const REVIEW_RETRY_KIND = "delivery-review-retry";
 export type ReviewRetryPointer = {
@@ -72,13 +81,51 @@ export type ReviewRetryPointer = {
   echo: { after: number; answer: string };
 };
 
+/** Revision identity is scoped to the task frame, not to ordinary user supplements. */
+export function reportFrame(employee:string,task:Task, generation?:string) {
+  return revisionKey([employee,task.id,deliveryOwnerBinding(task.owner?.token),task.group?.groupId,task.workSession,generation,task.runSeq,task.cycleBoundaryAt,task.cycleBoundarySeq]);
+}
+export async function loadRevisionBase(store:Store,employee:string,task:Task,expected?:string) {
+  if(!task.workSession||task.novaVerify||await store.object(RETIRED_TASK_HISTORY,task.id))return;
+  const cut=await retiredContext(store,task.workSession);if(cut?.whole)return;
+  const family=reportFrame(employee,task,cut?.generation);
+  const version=task.deliveryVersions?.findLast(v=>v.revisionFamily===family&&v.bodyChars!==undefined);
+  if(!version)return;
+  if(expected!==undefined&&version.id!==expected)throw Error("修订基线已变化，请重新读取最新报告");
+  const row=await store.object<Snapshot>(KIND,version.id);
+  if(!row||!matches(row,employee,task)||row.session!==task.workSession||row.generation!==cut?.generation||row.frame!==family||typeof row.body!=="string")return;
+  return {id:version.id,family,row,body:row.body,fileNames:(row.files||[]).filter((_,i)=>i!==row.preview?.index).map(f=>f.name),hasPreview:!!row.preview,requestKey:row.requestKey};
+}
+export async function restoreRevisionMaterial(store:Store,base:NonNullable<Awaited<ReturnType<typeof loadRevisionBase>>>,keepFiles:string[],keepPreview:boolean) {
+  const files:{name:string;data:Buffer}[]=[];let preview:CollectedPreview|undefined;
+  for(const [i,f] of (base.row.files||[]).entries()){
+    const p=i===base.row.preview?.index?base.row.preview:undefined;
+    if(p?!keepPreview:!keepFiles.includes(f.name))continue;
+    const source=await store.blobData(f.blob);
+    if(!source||source.data.byteLength!==f.size)throw Error("原稿归档附件或预览不可用，请重新提供");
+    const data=Buffer.from(source.data);
+    if(!p){
+      if(partialFileDigest(data)!==f.digest)throw Error("原稿附件已变动，请重新提交");
+      files.push({name:f.name,data});continue;
+    }
+    if(!f.bytesDigest||partialFileDigest(data)!==f.bytesDigest)throw Error("原稿静态预览归档校验失败");
+    const archive=unzipSync(data),members=p.members;
+    if(Object.keys(archive).length!==members.length||!members.some(m=>m.path===p.entry))throw Error("原稿静态预览文件不完整");
+    const contents=members.map(m=>{const data=Buffer.from(archive[m.path]||[]);if(data.length!==m.size||partialFileDigest(data)!==m.digest)throw Error("原稿静态预览资源已变动");return {relPath:m.path,data};});
+    if(partialDigest([p.entry,contents.map(f=>[f.relPath,partialFileDigest(f.data)])])!==f.digest)throw Error("原稿静态预览归档校验失败");
+    preview={title:p.title,entry:p.entry,files:contents,totalBytes:contents.reduce((n,f)=>n+f.data.length,0)};
+  }
+  if(files.length!==keepFiles.length||keepPreview&&!preview)throw Error("原稿归档不完整，请重新提供");
+  return {files,preview};
+}
+
 async function retryVersion(store: Store, employee: string, task: Task, versionId: string) {
   if (task.deliveryVersions?.find(v => v.id === versionId)?.status !== "unavailable" ||
       task.novaVerify || await store.object(RETIRED_TASK_HISTORY, task.id)) return;
   const row = await store.object<Snapshot>(KIND, versionId);
   if (!row || !row.retryProposal || !matches(row, employee, task) || row.session !== task.workSession) return;
   const cut = await retiredContext(store, row.session);
-  if (cut?.whole || cut?.generation !== row.generation) return;
+  if (cut?.whole || cut?.generation !== row.generation || row.frame && row.frame !== reportFrame(employee,task,cut?.generation)) return;
   return row;
 }
 export async function readReviewRetryProposal(store: Store, employee: string, task: Task, versionId: string) {
@@ -103,6 +150,9 @@ export async function restoreReviewRetry(store: Store, employee: string, task: T
 // Stage bytes outside the task transaction. Reuse only the preceding snapshot's
 // own blobs, and release new ones if validation fails or the write rolls back.
 export class VersionFiles {
+  reportBody?: string;
+  requestKey?: string;
+  previewManifest?: Snapshot["preview"];
   files: VersionFile[] = [];
   private pending: string[] = [];
   private descriptions: string[] = [];
@@ -110,16 +160,18 @@ export class VersionFiles {
     if ((!files?.length && !preview) || task.silent || task.novaVerify || task.schedule?.repeat) return;
     const last = task.deliveryVersions?.at(-1);
     const prior = last && await store.object<Snapshot>(KIND, last.id);
-    const reusable = prior && matches(prior, employee, task) ? prior.files : undefined;
+    const cut=task.workSession?await retiredContext(store,task.workSession):undefined;
+    const reusable = prior && matches(prior, employee, task)&&prior.frame===reportFrame(employee,task,cut?.generation)&&!cut?.whole ? prior.files : undefined;
     let textBudget = 128000;
     const add = async (name: string, digest: string, bytes: () => Promise<Buffer>, text?: string) => {
       const existing = reusable?.find(f => f.digest === digest && f.name === name);
-      let file = existing;
+      const old=existing?.bytesDigest?await store.blobData(existing.blob):undefined;
+      let file = existing&&old&&old.data.byteLength===existing.size&&partialFileDigest(Buffer.from(old.data))===existing.bytesDigest?existing:undefined;
       if (!file) {
         const data = await bytes();
         const blob = await store.blob("application/octet-stream", data);
         this.pending.push(blob);
-        file = { name, size: data.length, blob, digest };
+        file = { name, size: data.length, blob, digest, bytesDigest:partialFileDigest(data) };
       }
       this.files.push(file);
       this.descriptions.push(name + " · " + file.size + " B · " + digest.slice(0, 12) + (text ? "\n" + text : ""));
@@ -130,6 +182,7 @@ export class VersionFiles {
       await add(safeFileName(name), partialFileDigest(data), async () => data, plain ? data.toString() : undefined);
     }
     if (preview) {
+      this.previewManifest={index:this.files.length,title:preview.title,entry:preview.entry,members:preview.files.map(f=>({path:f.relPath,size:f.data.length,digest:partialFileDigest(f.data)}))};
       const digest = partialDigest([preview.entry, preview.files.map(f => [f.relPath, partialFileDigest(f.data)])]);
       await add(safeFileName(preview.title || "preview") + ".zip", digest,
         () => zipAsync(Object.fromEntries(preview.files.map(f => [f.relPath, f.data])), { level: 0 }));
@@ -165,6 +218,8 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
   const cut = await retiredContext(store, session);
   if (cut?.whole) return;
   const last = task.deliveryVersions?.at(-1);
+  const frame=reportFrame(employee,task,cut?.generation);
+  const body=attachments?.reportBody ?? draftBody;
   const draftKey = (status === "gaps" || status === "reviewing" || status === "unavailable") && draftBody?.trim()
     ? partialDigest([task.revision || 0, task.cycleBoundarySeq || 0, draftBody.trim().replace(/\r\n/g, "\n")]) : undefined;
   const sameReport = draftKey && (last?.status === "gaps" || last?.status === "reviewing" || last?.status === "unavailable");
@@ -172,7 +227,7 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
   if (samePolicy && last && (status !== "reviewing" || !isFinalDeliveryVersionStatus(last.status)) &&
       (last.chars === text.length || sameReport)) {
     const prior = await store.object<Snapshot>(KIND, last.id);
-    if (prior && matches(prior, employee, task) && prior.session === session && prior.generation === cut?.generation &&
+    if (prior && matches(prior, employee, task) && prior.session === session && prior.generation === cut?.generation && prior.frame===frame && prior.body===body &&
         (prior.text === text || (!retryProposal && sameReport && draftKey === prior.draftKey)) &&
         (!retryProposal || !prior.retryProposal || partialDigest(retryProposal) === partialDigest(prior.retryProposal)) &&
         (phaseReceiptAliases === undefined || partialDigest(prior.phaseReceiptAliases || []) === partialDigest(phaseReceiptAliases) ||
@@ -195,10 +250,10 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
     }
   }
   if (last?.status === "reviewing") last.status = "unavailable";
-  const version: DeliveryVersion = { id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status, ...(skippedBySetting && { reviewSkipped: true }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}) };
+  const version: DeliveryVersion = { id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status, ...(body!==undefined&&{bodyChars:Array.from(body).length,revisionFamily:frame}), ...(skippedBySetting && { reviewSkipped: true }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}) };
   await store.save(KIND, version.id, {
     employee, task: task.id, owner: deliveryOwnerBinding(task.owner?.token), group: task.group?.groupId,
-    session, generation: cut?.generation, ...(draftKey && { draftKey }), ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), text, ...(attachments?.files.length && { files: attachments.files }),
+    session, generation: cut?.generation, frame, ...(body!==undefined&&{body}), ...(attachments?.requestKey&&{requestKey:attachments.requestKey}), ...(attachments?.previewManifest&&{preview:attachments.previewManifest}), ...(draftKey && { draftKey }), ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), text, ...(attachments?.files.length && { files: attachments.files }),
   } satisfies Snapshot);
   if (attachments?.files.length) store.afterCommit(() => attachments.committed());
   (task.deliveryVersions ??= []).push(version);
@@ -206,7 +261,8 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
 }
 
 export async function readDeliveryVersion(store: Store, employee: string, task: Task, versionId: string, fileIndex?: string) {
-  if (!task.deliveryVersions?.some(v => v.id === versionId) || task.novaVerify) return;
+  const version = task.deliveryVersions?.find(v => v.id === versionId);
+  if (!version || task.novaVerify) return;
   const row = await store.object<Snapshot>(KIND, versionId);
   if (!row || !matches(row, employee, task) || await store.object(RETIRED_TASK_HISTORY, task.id)) return;
   const cut = await retiredContext(store, row.session);
@@ -219,7 +275,7 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
   }
   const ownerId = await store.archiveOwnerId(["employees", employee]);
   const text = await store.files.resolveTaskScreenshots({ employeeId: employee, taskId: task.id, ownerId }, row.text);
-  return { id: versionId, text, ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size }) => ({ name, size })) }) };
+  return { id: versionId, text, ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size }) => ({ name, size })) }) };
 }
 
 export async function removeDeliveryVersions(store: Store, task: Task) {
@@ -233,7 +289,7 @@ export async function removeDeliveryVersions(store: Store, task: Task) {
   for (const key of keys) await store.dropOrphanBlob(key);
 }
 
-export function deliveryHistoryNoticeId(employeeId: string, task: Partial<Task>, deliverableId = "default") {
+export function deliveryHistoryNoticeId(employeeId: string, task: Partial<Task>, deliverableId = "default", revisionFamily?: string) {
   return createHash("sha256").update(JSON.stringify([
     employeeId,
     task.id,
@@ -241,11 +297,12 @@ export function deliveryHistoryNoticeId(employeeId: string, task: Partial<Task>,
     task.cycleBoundaryAt,
     task.cycleBoundarySeq,
     deliverableId.trim() || "default",
+    ...(revisionFamily ? ["revision-family",revisionFamily] : []),
     "delivery-version-history",
   ])).digest("hex");
 }
 
-export function deliveryFinalNoticeId(employeeId: string, task: Partial<Task>, deliverableId = "default") {
+export function deliveryFinalNoticeId(employeeId: string, task: Partial<Task>, deliverableId = "default", revisionFamily?: string) {
   return createHash("sha256").update(JSON.stringify([
     employeeId,
     task.id,
@@ -253,14 +310,15 @@ export function deliveryFinalNoticeId(employeeId: string, task: Partial<Task>, d
     task.cycleBoundaryAt,
     task.cycleBoundarySeq,
     deliverableId.trim() || "default",
+    ...(revisionFamily ? ["revision-family",revisionFamily] : []),
     "delivery-version-final",
   ])).digest("hex");
 }
 
 export function versionNotice(text: string, version?: DeliveryVersionRef | DeliveryVersion, opts?: { settled?: boolean }) {
   if (!version) return { text };
-  const { id, number, status, deliverableId } = version;
-  const ref: DeliveryVersionRef = { id, number, status, ...(deliverableId ? { deliverableId } : {}) };
+  const { id, number, status, deliverableId, revisionFamily } = version;
+  const ref: DeliveryVersionRef = { id, number, status, ...(deliverableId ? { deliverableId } : {}), ...(revisionFamily && { revisionFamily }) };
   // Keep an ordinary, first-pass delivery answer-first. Its version button still links to V1.
   if ((status === "final" || status === "skipped_by_setting") && number === 1) return { text, deliveryVersion: ref };
   const heading = formatDeliveryVersionHeading(number, status, opts?.settled);
@@ -274,8 +332,10 @@ export function buildHistoryVersionMessage(
   noticeId: string,
   opts?: { interimVersion?: string },
 ): Message {
+  const revisionFamily = task.deliveryVersions?.find(version => version.id === entry.id)?.revisionFamily;
   const incoming: DeliveryVersionEntry = {
     ...entry,
+    ...(revisionFamily && { revisionFamily }),
     text: stripVersionNoticeHeading(entry.text),
     ...(opts?.interimVersion ? { interimVersion: opts.interimVersion } : {}),
   };
@@ -287,6 +347,7 @@ export function buildHistoryVersionMessage(
     number: latest.number,
     status: latest.status,
     ...(latest.deliverableId ? { deliverableId: latest.deliverableId } : {}),
+    ...(latest.revisionFamily && { revisionFamily:latest.revisionFamily }),
   };
   const notice = versionNotice(latest.text, latestRef);
   const next: Message = {
@@ -320,16 +381,18 @@ export function buildSettledHistoryMessage(
     number: latest.number,
     status: latest.status,
     ...(latest.deliverableId ? { deliverableId: latest.deliverableId } : {}),
+    ...(latest.revisionFamily && { revisionFamily:latest.revisionFamily }),
   };
   const changed =
     !existing.deliveryVersionSettled ||
     existing.deliveryVersion?.id !== latestRef.id ||
     existing.deliveryVersion?.status !== latestRef.status ||
+    existing.deliveryVersion?.revisionFamily !== latestRef.revisionFamily ||
     existing.tasks?.[0]?.status !== task.status ||
     synced.length !== (existing.deliveryVersionHistory?.length || 0) ||
     synced.some((item, i) => {
       const prev = existing.deliveryVersionHistory?.[i];
-      return !prev || prev.id !== item.id || prev.status !== item.status || Boolean(prev.settled) !== Boolean(item.settled);
+      return !prev || prev.id !== item.id || prev.status !== item.status || prev.revisionFamily !== item.revisionFamily || Boolean(prev.settled) !== Boolean(item.settled);
     });
   if (!changed) return null;
   const settledBody = displayDeliveryVersionBody(latest.text, true);

@@ -10,8 +10,9 @@ import { Engine } from "../server/core/engine";
 import { REVIEW_MEMORY_KIND, Store } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 import { DeliveryReview } from "../server/core/delivery-review";
-import { completionSummary } from "../server/core/public-tools";
+import { completionSummary, employeeTools, checkArgs, toInternal } from "../server/core/public-tools";
 import { PARTIAL_OFFER_KIND, UNVERIFIED_DRAFT_KIND, type ReviewedPartial, type UnverifiedDraftOffer } from "../server/core/partial-delivery";
+import { loadRevisionBase,readDeliveryVersion,restoreRevisionMaterial } from "../server/core/delivery-versions";
 import { Redactor } from "../server/core/util";
 
 const retained = "第一份样本中有 7 个可用项目。";
@@ -22,6 +23,7 @@ const context = "独立核对两份样本；第一份以原始记录为准。";
 async function fixture(partial = true, asyncCoordinator = true) {
   const dir = await mkdtemp(join(tmpdir(),"vega-partial-review-"));
   const store = await Store.open(join(dir,"test.sqlite"));
+  await store.put("models.dev",{at:Date.now(),data:{}});
   const engine = await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
   engine.employee.closed = true;
   await store.put("config",{model:"p/t",scenes:{lightweight:["p/t"],coding:["p/t"],computer:["p/t"]},
@@ -797,4 +799,113 @@ test("disabled delivery review does not authorize nonexistent report references 
   assert(bad.value.missing.some((reason:string)=>reason.includes("main#999999")));
   assert.equal((await f.task()).deliveryReviewStatus,undefined);
   assert.equal(f.asks.length,0);
+});
+
+
+test("report revision preserves immutable binary and unedited text and fences cross-cycle reads", async t=>{
+  const f=await fixture(false);t.after(f.cleanup);
+  const bytes=Buffer.from([0,1,2,3,255]),first=await f.submit(undefined,[{name:"sample.bin",data:bytes}]);
+  assert.equal(first.value.ok,true);
+  let task=await f.task(),baseline=await loadRevisionBase(f.store,f.employeeId,task);
+  assert(baseline);assert.match(baseline.body,/7 个/);
+  assert.equal(baseline.fileNames[0],"sample.bin");
+  const restore=await restoreRevisionMaterial(f.store,baseline,["sample.bin"],false);
+  assert.deepEqual(restore.files[0].data,bytes);
+  // Same work session, same execution cycle, but a new requirement.
+  await f.emp.update(s=>{const t=f.emp.task(s,f.id);t.status="running";t.revision=(t.revision||0)+1;t.plan=[{content:"验证变更",status:"completed"}];t.planRevision=t.revision;});
+  const read=await f.emp.execute(f.id,{action:"progress",readReport:{offset:0}},undefined,undefined,[],undefined,{sessionId:f.session.id});
+  assert.equal(read.value.base,baseline.id);
+  const next=await f.submit(undefined,[],retained,{deliverableRef:undefined,revision:{base:baseline.id,edits:[{old:"7 个",new:"8 个"}]}});
+  assert.equal(next.value.ok,true,JSON.stringify(next.value));
+  task=await f.task();const edited=await loadRevisionBase(f.store,f.employeeId,task);
+  assert(edited);assert.match(edited.body,/8 个/);assert.match(edited.body,/第二份样本未验证/);
+  assert.deepEqual((await restoreRevisionMaterial(f.store,edited,["sample.bin"],false)).files[0].data,bytes);
+  const historical=await readDeliveryVersion(f.store,f.employeeId,task,baseline.id);
+  assert(historical&&"text" in historical);assert.match(historical.text,/7 个/);
+  await f.emp.update(s=>{const t=f.emp.task(s,f.id);t.cycleBoundarySeq=(t.cycleBoundarySeq||0)+100;});
+  assert.equal(await loadRevisionBase(f.store,f.employeeId,await f.task()),undefined);
+});
+
+test("review and publication use the entire revised report, not merely the changed sentence; loss and stale base are fenced",async t=>{
+  const f=await fixture(false);t.after(f.cleanup);
+  const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlKc9sAAAAASUVORK5CYII=","base64");
+  const imagePath=await f.store.files.write(f.session,"revision.png",png),image=f.store.files.url(imagePath);
+  const original=retained+"\n\n## 保留章节\n第一份样本已经查看实际原始记录，以下保留现场图片以供用户核对完整报告。\n\n![]("+image+")";
+  const row=await f.store.append(f.session.id,{role:"assistant",model:"p/t",text:original});
+  assert.equal((await f.submit(undefined,[{name:"record.bin",data:Buffer.from([1,2,3])}],retained,{deliverableRef:[row.seq]})).value.ok,true);
+  await f.emp.update(s=>{const t=f.emp.task(s,f.id);t.status="running";t.revision=(t.revision||0)+1;t.plan=[{content:"验证修订",status:"completed"}];t.planRevision=t.revision;});
+  const baseline=await loadRevisionBase(f.store,f.employeeId,await f.task());assert(baseline);
+  const short=await f.store.append(f.session.id,{role:"assistant",model:"p/t",text:"简要结论"});
+  await assert.rejects(f.submit(f.allow,[],"简要结论",{deliverableRef:[short.seq]}),/少了 1 处图片引用/);
+  assert.equal(f.asks.length,0,"guard must not call independent reviewer yet");
+  const receipt=await f.store.append(f.session.id,{role:"tool",name:"read",text:"更新核对：第一份样本现有8个项目。"});
+  const applied=await f.submit(f.allow,[],"第一份样本中有 8 个可用项目。",{text:"更新核对，原始回执 main#"+receipt.seq,deliverableRef:undefined,revision:{base:baseline.id,edits:[{old:"7 个",new:"8 个"}]}});
+  assert.equal(applied.value.ok,true,JSON.stringify(applied.value));assert.equal(f.asks.length,1);
+  assert.match(f.asks[0].proposal.body,/保留章节/);assert(f.asks[0].proposal.body.includes(image));
+  const done=await f.task(),head=await loadRevisionBase(f.store,f.employeeId,done);assert(head);assert.equal(done.deliverable,head.body);assert.match(head.body,/8 个/);assert(head.body.includes(image));
+  assert.deepEqual((await restoreRevisionMaterial(f.store,head,["record.bin"],false)).files[0].data,Buffer.from([1,2,3]));
+  assert.equal(f.asks[0].receipts.some((r:any)=>r.ref==="main#"+receipt.seq),true);
+  await f.emp.update(s=>{f.emp.task(s,f.id).status="running";});
+  await assert.rejects(f.submit(undefined,[],"另修",{deliverableRef:undefined,revision:{base:baseline.id,edits:[{old:"7 个",new:"9 个"}]}}),/基线已变化/);
+});
+
+test("an older in-flight review cannot commit a superseded report or failure after a different revision",async t=>{
+  const f=await fixture(false);t.after(f.cleanup);
+  assert.equal((await f.submit()).value.ok,true);
+  await f.emp.update(s=>{const t=f.emp.task(s,f.id);t.status="running";t.revision=(t.revision||0)+1;t.plan=[{content:"验证修订",status:"completed"}];t.planRevision=t.revision;});
+  const base=await loadRevisionBase(f.store,f.employeeId,await f.task());assert(base);
+  let entered!:()=>void,release!:()=>void;
+  const inReview=new Promise<void>(r=>entered=r),wait=new Promise<void>(r=>release=r);
+  const slow=new DeliveryReview(f.store,f.session,new AbortController().signal,
+    async(raw:string)=>{entered();await wait;return JSON.stringify({passed:true,basis:"receipts",refs:JSON.parse(raw).receipts.filter((r:any)=>r.ok).map((r:any)=>r.ref),missing:[]});},new Redactor());
+  const first=f.submit(slow,[],"第一份样本中有 8 个可用项目。",{deliverableRef:undefined,revision:{base:base.id,edits:[{old:"7 个",new:"8 个"}]}});
+  try{
+    await inReview;
+    const reviewing=await loadRevisionBase(f.store,f.employeeId,await f.task());assert(reviewing);assert.match(reviewing.body,/8 个/);
+    assert.equal((await f.submit(undefined,[],"第一份样本中有 9 个可用项目。",{deliverableRef:undefined,revision:{base:reviewing.id,edits:[{old:"8 个",new:"9 个"}]}})).value.ok,true);
+  } finally { release(); }
+  await assert.rejects(first,/Task is no longer running|修订基线|已变化|latest task/);
+  const task=await f.task();assert.match(task.deliverable,/9 个/);
+  const head=await loadRevisionBase(f.store,f.employeeId,task);assert.match(head!.body,/9 个/);
+});
+
+// Integration regression for the three independently approved changes.  A new
+// review-off Bot must still preserve an exact revised report, archived image and
+// binary attachment.  Its user-facing next action must match the actual new
+// revision and bypass neither the host checks nor the revision guard.
+test("review-off revision preserves assets with an answer-first next action", async t => {
+  const f = await fixture(false); t.after(f.cleanup);
+  await setDeliveryReview(f, false);
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlKc9sAAAAASUVORK5CYII=", "base64");
+  const image = f.store.files.url(await f.store.files.write(f.session, "revision.png", png));
+  const original = retained + "\n\n## 保留章节\n原始记录已经核对，可按附件和现场截图复查。\n\n![](" + image + ")";
+  const originalRef = (await f.store.append(f.session.id,{role:"assistant",model:"p/t",text:original})).seq!;
+  const bytes = Buffer.from([0,1,2,255]);
+  const initial = await f.submit(f.allow, [{name:"record.bin",data:bytes}], retained, {deliverableRef:[originalRef],caveats:undefined});
+  assert.equal(initial.value.ok, true, JSON.stringify(initial.value));
+  assert.equal(initial.value.review.status, "skipped_by_setting");
+  await f.emp.update(s => { const task=f.emp.task(s,f.id); task.status="running"; task.revision=(task.revision||0)+1; task.plan=[{content:"验证修订",status:"completed"}]; task.planRevision=task.revision; });
+  const base = await loadRevisionBase(f.store, f.employeeId, await f.task()); assert(base);
+  const read = await f.store.append(f.session.id,{role:"tool",name:"read",text:"再次核对确认8个项目。"});
+  const ctx = {kind:"task" as const};
+  const schema = employeeTools(ctx).find(x => x.name === "task_complete")!.parameters;
+  const invalid = (await f.store.append(f.session.id,{role:"assistant",model:"p/t",text:"项目8个"})).seq!;
+  await assert.rejects(f.submit(f.allow,[],"第一份样本已确认8个项目。",{deliverableRef:[invalid],caveats:undefined}), /少了 1 处图片引用/);
+  const args = {evidence:"本轮记录 main#"+read.seq,summary:"复核原始记录后确认8个项目。",nextAction:"建议用保留附件核对项目明细。",revision:{base:base.id,edits:[{old:"7 个",new:"8 个"}]}};
+  const mapped = toInternal("task_complete", checkArgs(schema,args), ctx).args;
+  assert.deepEqual(mapped.revision,args.revision);
+  const completed = await f.emp.execute(f.id,mapped,undefined,undefined,[],undefined,{deliveryReview:f.allow});
+  assert.equal(completed.value.ok,true,JSON.stringify(completed.value));
+  assert.equal(completed.value.review.status,"skipped_by_setting");
+  assert.equal(f.asks.length,0);
+  const done = await f.task();
+  assert.equal(done.summary,completionSummary(args));
+  assert.equal(done.deliveryReviewStatus,"skipped_by_setting");
+  const current = await loadRevisionBase(f.store,f.employeeId,done);assert(current);
+  assert.match(current.body,/8 个/);
+  assert.match(current.body,/保留章节/);
+  assert(current.body.includes(image));
+  assert.deepEqual((await restoreRevisionMaterial(f.store,current,["record.bin"],false)).files[0].data,bytes);
+  const archived=await readDeliveryVersion(f.store,f.employeeId,done,base.id);
+  assert(archived&&"text" in archived&&archived.text?.includes(retained));
 });

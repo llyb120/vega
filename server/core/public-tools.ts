@@ -12,7 +12,15 @@ import { omittable } from "./tool-args";
 import { MEMORY_CLAIM_MAX } from "./memory";
 import { deliveryAnswer, DELIVERY_SUMMARY_MAX, DELIVERY_NEXT_ACTION_MAX } from "../../shared/task-delivery.js";
 
-export const STEP_OUTPUT_RULE = "只有已有可独立使用的成果，或用户明确要求单独导出、或工作原则/任务明确要求产出步骤产物时，才填写 stepOutput；一旦某步骤明确要求产出阶段性成果（如调研报告、方案、测试用例等），须在该步骤完成时立即通过 stepOutput 输出（Markdown 图文报告填 stepOutput.text，勿仅落盘成 .md 等到 task_complete 才交；代码改动方案/改动计划作为阶段产物时，若当前会话启用了规划器 consult，须先取得规划器参与的有效方案后再输出，纯调研报告与纯测试用例不因此要求规划）。同一步骤需交付多份独立产物时，每份分别调用一次 task_progress 并填写各自的 stepOutput.label；更新已有产物时，沿用该产物的 stepOutput.label 提交完整新版正文或文件（系统按独立时间轴保留历史版本），勿将多份独立产物或新旧版本拼接到同一份正文中。验证类产物须有具体结论和可核对的证据（交互验收优先提供关键操作视频，静态核对可用截图、实测数据或测试输出），不只说‘已验证’。续做记录、处理范围、分支状态和排查进度等过程信息默认只写 message，省略 stepOutput；无产物要求的步骤不逐步凑数。";
+const revisionSpec = () => obj({
+  base: str("由 readReport/readStepOutput 返回的当前精确基线", {minLength:1,maxLength:128}),
+  edits: {type:"array",maxItems:32,items:obj({old:str("旧稿中唯一出现的原文片段",{minLength:1,maxLength:64000}),new:str("替换后的文字，空串表示删除",{maxLength:64000})},["old","new"])},
+  dropFiles: {type:"array",maxItems:16,items:str("确认删除的旧附件名",{minLength:1,maxLength:240})},
+  dropPreview: {type:"boolean",description:"明确移除旧静态预览"},
+  reason: str("有意删图、删章、缩短正文、移除附件或整体重写的原因",{minLength:1,maxLength:1200}),
+},["base"],"修订单份产物：优先精确编辑 old/new，其余正文及归档附件仍保留。整体替换允许说明删减理由后提交。");
+const revisionReadSpec = () => obj({base:str("分页时沿用首次返回的精确基线",{minLength:1,maxLength:128}),offset:int("Unicode 字符偏移",{minimum:0})},[]);
+export const STEP_OUTPUT_RULE = "只有已有可独立使用的成果，或用户明确要求单独导出、或工作原则/任务明确要求产出步骤产物时，才填写 stepOutput；一旦某步骤明确要求产出阶段性成果（如调研报告、方案、测试用例等），须在该步骤完成时立即通过 stepOutput 输出（Markdown 图文报告填 stepOutput.text，勿仅落盘成 .md 等到 task_complete 才交；代码改动方案/改动计划作为阶段产物时，若当前会话启用了规划器 consult，须先取得规划器参与的有效方案后再输出，纯调研报告与纯测试用例不因此要求规划）。同一步骤需交付多份独立产物时，每份分别调用一次 task_progress 并填写各自的 stepOutput.label；更新已有产物时，沿用该产物的 stepOutput.label，先用 readStepOutput 取精确旧稿基线并优先传 revision.edits，只改动有变化内容（系统按独立时间轴保留历史版本），勿将多份独立产物或新旧版本拼接到同一份正文中。验证类产物须有具体结论和可核对的证据（交互验收优先提供关键操作视频，静态核对可用截图、实测数据或测试输出），不只说‘已验证’。续做记录、处理范围、分支状态和排查进度等过程信息默认只写 message，省略 stepOutput；无产物要求的步骤不逐步凑数。";
 
 /**
  * Model-facing tools are narrow, per-purpose schemas. Each one maps onto the existing internal
@@ -259,7 +267,10 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           gate: str("可选：门禁类型；external_wait 表示需等待外部异步回应/作业结果，user_confirm 表示需用户确认/审批。存在未关闭门禁且有下游依赖步骤时，系统会拦截仓库/分支写入直至门禁满足或取消", { enum: ["external_wait", "user_confirm"] }),
         }, ["content", "status"]) },
         tellUser: { type: "boolean", description: "兼容旧请求。普通进度只更新任务，不发聊天消息。可独立使用的阶段结果用 stepOutput；需要协助或审批时按对应流程提出。" },
+        readReport: revisionReadSpec(),
+        readStepOutput: obj({step:int("当前计划中的步骤序号",{minimum:1,maximum:50}),label:str("已有产物名称",{minLength:1,maxLength:120}),base:str("分页时指定基线",{minLength:1,maxLength:128}),offset:int("Unicode 字符偏移",{minimum:0})},["step","label"],"只读当前任务帧的产物原稿，不能作为新证据"),
         stepOutput: obj({
+          revision: revisionSpec(),
           step: int("当前完整计划中的步骤序号，从 1 开始，不是数组下标或消息编号", { minimum: 1, maximum: 50 }),
           label: str("可选：该独立产物的简短名称（1–120 字，如「详版调研报告」「详版测试用例」；写产物本身名称，不附带版本号，省略时默认取当前计划步骤描述；同一步骤有多份独立产物或后续更新同一产物时应填写并沿用同一名称）", { minLength: 1, maxLength: 120 }),
           text: str("可选：产物的完整 Markdown 正文（含站内截图的阶段报告优先用此字段，界面可直接看图并支持带图导出 HTML/PDF），不写进对话正文", { minLength: 1, maxLength: 64000 }),
@@ -387,7 +398,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         "交付并结束当前任务。核对实做回执和最新要求，有计划时须先核验计划。" +
         "仅可单独调用或跟在 task_progress / memory_propose 后同拍收尾。计划重写或有 cancelled 时必填 outlineReview；outline_review_incomplete 带 outlineReviewRetry 时只补缺项。evidence 写实际结果与验证证据；summary 直接回答问题并保留重要限制（简单任务可用一句话；通常 80–160 字，400 字只是参考，不必为字数反复核算，完整答案一次提交）；" +
         (ctx.novaVerification ? "" : "正文若有实际下一步，在 nextAction 单列最关键的后续行动；没有则省略。需要用户选择才能继续当前任务时调用 task_ask_user，需授权时走 task_request_approval，不能靠交付代替。") +
-        "若有交付的代码分支，最终报告正文与 summary 均须明确写明交付分支名（多仓按仓库分别列出）。步骤产物不会自动算作最终正文；deliverableRefs 可省略（自动选用尚未作为步骤产物交出的最新较长正文，含本条正文），或填正文 assistant seq（工具回执取 textRef 值）；确实无单独正文时传 []（若已有未交出正文会退回确认一次）。成功后立即结束本轮。",
+        "若有交付的代码分支，最终报告正文与 summary 均须明确写明交付分支名（多仓按仓库分别列出）。步骤产物不会自动算作最终正文；deliverableRefs 可省略（自动选用尚未作为步骤产物交出的最新较长正文，含本条正文），或填正文 assistant seq（工具回执取 textRef 值）；确实无单独正文时传 []（若已有未交出正文会退回确认一次）。已有报告改稿先 task_progress.readReport 分页读取，优先 revision.edits 修改局部；如需整体重新写正文则用 deliverableRefs 指向完整新版，检查删减是否符合用户要求。成功后立即结束本轮。",
         { evidence: str("完整提交必填：实际结果与验证证据，1–8000 字。每个核查结论单列一行，写明对象、范围、实际结果，并在该行标注支持它的本轮原始回执（如 main#42）；区分预演和实做、样本和全量，不重复正文或粘贴日志。补交缺项时省略", { minLength: 1, maxLength: 8000 }),
           outlineReview: { type: "array", minItems: 1, maxItems: 100, description: "计划重写或有 cancelled 步骤时必填：逐项对照原始任务、工作原则和最新要求，并复核 task_progress/回执中的 changedSteps。每项必须二选一填写 changedStep 或 requirement（不可都省、不可同填）；若本拍刚改计划且未知 changedSteps 序号，先等 task_progress 返回或直接填 requirement 原文。带 outlineReviewRetry 补交时只填该回执缺项。", items: obj({
             requirement: str("一项用户要求、工作原则或 changedSteps 原文（与 changedStep 二选一，不可都省、不可同填）", { minLength: 1, maxLength: 500 }),
@@ -399,6 +410,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           summary: str("聊天答案和详情开头。用通俗的话先说结果或决定性阻碍，再交代影响判断的关键依据和限制，通常 80–160 字即可；简单问题一句话。400 字只是简洁参考；不为字数调用工具或反复改稿。必要的完整答案直接提交。与正文一致，不用状态、表格或详情指引开场。有交付的代码分支须写明分支名。" + (ctx.novaVerification ? "" : "实际下一步单列 nextAction，不重复过程和正文。"), { minLength: 1, maxLength: DELIVERY_SUMMARY_MAX }),
           ...(!ctx.novaVerification && { nextAction: str("可选：最值得让用户立即看到的下一步，通常不超过120字、单段（无需核算字数）。正文已有实际行动建议时须填入：谁做什么、推荐哪种做法及关键前提；无需后续则省略，不填“无”或泛泛的继续关注。与本轮结论和正文一致，不虚构已安排执行的动作、承诺、选择、授权或凭据。需决定才能继续当前工作时先 task_ask_user，需授权时先 task_request_approval。不含固定标题；宿主会单列加粗下一步，不因普通篇幅截断或拒绝。", { minLength: 1, maxLength: DELIVERY_NEXT_ACTION_MAX }) }),
           chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），交付时可整体设定或微调并同步到该链全部节点", { minLength: 1, maxLength: 80 }),
+          revision: revisionSpec(),
           deliverableRefs: { type: "array", maxItems: 20, items: { type: "integer", minimum: 1 }, description: "可选；正文 assistant 消息编号（用回执 textRef 的值）；省略则选用尚未作为步骤产物交出的最新较长正文；仅无单独最终正文时传 []" },
           files: { type: "array", minItems: 1, maxItems: 16, items: str("交付文件绝对路径或当前任务 browser_video 返回的 video.url", { minLength: 1, maxLength: 4096 }), description: "可选：最终交付给用户下载的文件列表（如压缩包、表格、PDF/DOCX、构建包等二进制/非 Markdown 报告文件），系统保存快照并在聊天和任务详情提供下载；含站内截图的 Markdown 报告应直接写进最终回复正文或阶段 stepOutput.text，勿写成 .md 附件导致下载后裂图；接受工作区或云端个人目录/临时目录内普通文件，单个 ≤25MiB、合计 ≤64MiB，勿含凭据" },
           caveats: { type: "array", minItems: 1, maxItems: 12, items: str("未验证、受限或延后项说明，1–240 字", { minLength: 1, maxLength: 240 }), description: "可选：精简列出本次交付中未验证、受环境限制或延后处理的注意事项（非空时系统将标注本次交付为部分交付）" },
@@ -586,7 +598,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         default: return employee({ action: "stop", id }, "task");
       }
     }
-    case "task_progress": return employee(defined({ action: "progress", text: a.message, association:a.association, title: a.title, chainTitle: a.chainTitle, plan: a.plan, tellUser: a.tellUser, stepOutput: a.stepOutput, alignment: a.alignment }));
+    case "task_progress": return employee(defined({ action: "progress", text: a.message, association:a.association, title: a.title, chainTitle: a.chainTitle, plan: a.plan, tellUser: a.tellUser, stepOutput: a.stepOutput, readReport:a.readReport, readStepOutput:a.readStepOutput, alignment: a.alignment }));
     case "task_reschedule":
       if (!ctx.taskId) throw new ArgumentError("task_reschedule 只能在任务会话中使用");
       if (ctx.recurringRun || ctx.recurringSpawn)
@@ -619,7 +631,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
     case "task_relay_computer": return employee({ action: "relay", scene: "computer", text: a.handoff });
     case "task_complete": {
       if (a.evidence === undefined && a.outlineReviewRetry === undefined) throw new ArgumentError("参数 缺少必填字段 evidence（仅补交复核缺项时可省略）");
-      return employee(defined({ action: "complete", text: a.evidence, summary: completionSummary(a), chainTitle: a.chainTitle, deliverableRef: a.deliverableRefs, outlineReview: a.outlineReview, outlineReviewRetry: a.outlineReviewRetry, files: a.files, caveats: a.caveats, preview: a.preview }));
+      return employee(defined({ action: "complete", text: a.evidence, summary: completionSummary(a), chainTitle: a.chainTitle, deliverableRef: a.deliverableRefs, outlineReview: a.outlineReview, outlineReviewRetry: a.outlineReviewRetry, revision: a.revision, files: a.files, caveats: a.caveats, preview: a.preview }));
     }
     case "memory_search": return employee(defined({ action: "memory_search", query: a.query, status: a.status, memoryScene: a.memoryScene }));
     case "memory_propose": return employee(defined({ action: "memory_propose", claim: a.claim, memoryKind: a.memoryKind, scope: a.scope, tags: a.tags, memoryScene: a.memoryScene, evidence: a.evidence, id: a.memoryId, pinned: a.pinned }));

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
@@ -25,6 +25,7 @@ import { checkArgs, employeeTools, toInternal } from "../server/core/public-tool
 
 async function fixture() {
   const store = await Store.open(":memory:");
+  await store.put("models.dev",{at:Date.now(),data:{}});
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
   await store.put("config", { scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"] }, provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test", models: { model: { limit: { context: 128000, output: 8192 } } } } } });
@@ -506,6 +507,7 @@ test("同一步骤可分别提交多份显式命名独立产物并独立追加�
     assert.deepEqual(summarySteps[0], {
       step: 1,
       label: "详版调研报告",
+      revisionFamily:savedTask.stepOutputs[0].revisionFamily,
       index: 0,
       at: savedTask.stepOutputs[0].at,
       omitted: true,
@@ -563,4 +565,75 @@ test("同一步骤可分别提交多份显式命名独立产物并独立追加�
       [[-1, "保留交付批注"]],
     );
   } finally { await engine.close(); await store.close(); }
+});
+
+test("阶段产物按精确基线修订，完整保留已归档正文图片附件及网页资源", async()=>{
+  const {store,engine,employee,chat}=await fixture();
+  try{
+    const created=await employee.execute("",{action:"add",kind:"todo",text:"修订图文方案"});
+    const id=created.value.id;
+    const session=await store.newSession({employeeId:employee.employeeId,taskId:id,ownerId:"u1",cwd:process.cwd()});
+    await employee.update(state=>Object.assign(state.tasks[0],{status:"running",workSession:session.id,plan}));
+    employee.busy.set(id,{computer:false,session:session.id});
+    const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA/0AAAAASUVORK5CYII=","base64");
+    const shot=await store.files.write(session,"test.png",png), bytes=Buffer.from("immutable attachment");
+    const html=Buffer.from('<link rel="stylesheet" href="style.css"><img src="assets/img.png"><h1>preview</h1>'),css=Buffer.from("h1{color:red}");
+    const preview={title:"网页",entry:"index.html",files:[{relPath:"index.html",data:html},{relPath:"style.css",data:css},{relPath:"assets/img.png",data:png}],totalBytes:html.length+css.length+png.length};
+    const initial="# 方案\n\n修改这一处\n\n"+"保留原始段落。📷".repeat(700)+"\n\n![结果]("+store.files.url(shot)+")";
+    let n=0;
+    const submit=async(output:object,files:{name:string;data:Buffer}[]=[],web?:typeof preview)=>{
+      const call={id:"rev-"+ ++n,name:"task_progress",arguments:{message:"更新方案",stepOutput:output}};
+      await store.append(session.id,{role:"assistant",model:"fixture/model",calls:[call]});
+      return (await employee.execute(id,{action:"progress",text:"更新方案",stepOutput:output},undefined,undefined,files,web)).value;
+    };
+    const read=async(label="实施报告",offset?:number,base?:string)=>(await employee.execute(id,{action:"progress",readStepOutput:{step:1,label,offset,base}})).value;
+    const first=await submit({step:1,label:"实施报告",text:initial,paths:["report.txt"],preview:{dir:"fixture"}},[{name:"report.txt",data:bytes}],preview);
+    const origin=(await employee.findTask(id))!,page=await read();
+    assert.equal(page.base,first.stepOutput.base);assert.deepEqual(page.fileNames,["report.txt"]);
+    const tail=await read("实施报告",page.nextOffset,page.base);
+    assert.equal(page.text+tail.text,origin.stepOutputs[0].text);
+    await assert.rejects(read("实施报告",page.nextOffset),/绑定/);
+    assert.equal((await employee.findTask(id))!.progress.length,origin.progress.length);
+    await assert.rejects(submit({step:1,label:"实施报告",text:"短稿"}),/少了.*图片引用/);
+    const revision={base:page.base,edits:[{old:"修改这一处",new:"已修订这一处"}]};
+    const archived=store.files.preview(employee.employeeId,id,origin.stepOutputs[0].preview.id), image=join(archived,"assets","img.png"),style=join(archived,"style.css");
+    await rm(image);
+    assert.deepEqual(await readFile(join(archived,"index.html")),html);
+    await assert.rejects(submit({step:1,label:"实施报告",revision}),/预览.*文件已缺失或改变/);
+    await symlink(shot,image);
+    await assert.rejects(submit({step:1,label:"实施报告",revision}),/预览.*文件已缺失或改变/);
+    await rm(image);await writeFile(image,png);
+    await writeFile(style,Buffer.from("h1{color:tan}"));
+    await assert.rejects(submit({step:1,label:"实施报告",revision}),/预览.*文件已缺失或改变/);
+    await writeFile(style,css);
+    const manifest=origin.stepOutputs[0].previewManifest;
+    await employee.update(state=>{delete state.tasks[0].stepOutputs[0].previewManifest});
+    await assert.rejects(submit({step:1,label:"实施报告",revision:{...revision,base:(await read()).base}}),/无.*可验证|缺少完整可验证/);
+    await employee.update(state=>{state.tasks[0].stepOutputs[0].previewManifest=manifest});
+    assert.equal((await employee.findTask(id))!.stepOutputs.length,1);
+    const next=await submit({step:1,label:"实施报告",revision});
+    const saved=(await employee.findTask(id))!;
+    assert.equal(saved.stepOutputs.length,2);
+    assert.equal(saved.stepOutputs[1].text,origin.stepOutputs[0].text.replace("修改这一处","已修订这一处"));
+    assert.equal(saved.stepOutputs[0].revisionFamily,saved.stepOutputs[1].revisionFamily);
+    assert.deepEqual(saved.stepOutputs[1].files,origin.stepOutputs[0].files);
+    assert.deepEqual(saved.stepOutputs[1].preview,origin.stepOutputs[0].preview);
+    assert.deepEqual(await readFile(image),png);assert.deepEqual(await readFile(style),css);
+    assert.deepEqual(await store.files.read(saved.stepOutputs[1].files[0].path,"u1"),bytes);
+    const again=await submit({step:1,label:"实施报告",revision});
+    assert.equal(again.stepOutput.duplicate,true);assert.equal(again.stepOutput.ref,next.stepOutput.ref);
+    await assert.rejects(read("实施报告",page.nextOffset,page.base),/基线/);
+    await assert.rejects(submit({step:1,label:"实施报告",revision:{base:page.base,edits:[{old:"修改这一处",new:"过期并发"}]}}),/基线/);
+    const latest=await read();
+    await assert.rejects(submit({step:1,label:"其它产物",revision:{base:latest.base,edits:[{old:"已修订",new:"越界"}]}}),/基线/);
+    await assert.rejects(employee.execute(id,{action:"progress",readStepOutput:{step:1,label:"实施报告"}},undefined,undefined,undefined,undefined,{sessionId:"foreign"}),/当前任务会话/);
+    await submit({step:1,label:"实施报告",text:"有意删除后的简版",revision:{base:latest.base,dropFiles:["report.txt"],dropPreview:true,reason:"用户只需简版，明确移除正文图片和旧附件预览"}});
+    const outputs=(await employee.findTask(id))!.stepOutputs;
+    assert.equal(outputs.length,3);assert.equal(outputs[2].files,undefined);assert.equal(outputs[2].preview,undefined);
+    assert.deepEqual(await readFile(image),png);assert.deepEqual(await store.files.read(outputs[0].files[0].path,"u1"),bytes);
+    await submit({step:1,label:"独立成果",text:"独立内容"});
+    assert.equal((await read("独立成果")).text,"独立内容");
+    assert.notEqual((await employee.findTask(id))!.stepOutputs[3].revisionFamily,outputs[2].revisionFamily);
+    assert.equal((await store.messages(chat.id)).filter(m=>m.stepOutput).length,4);
+  }finally{await engine.close();await store.close()}
 });

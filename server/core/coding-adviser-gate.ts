@@ -591,7 +591,7 @@ export function isCodePlanReviewCall(c: Call): boolean {
   return false;
 }
 
-function hasRealStepOutput(output: unknown): output is { step?: unknown; label?: unknown; text?: unknown; ref?: unknown; paths?: unknown; preview?: unknown } {
+function hasRealStepOutput(output: unknown): output is { step?: unknown; label?: unknown; text?: unknown; ref?: unknown; paths?: unknown; preview?: unknown; revision?: unknown } {
   if (!output || typeof output !== "object" || Array.isArray(output)) return false;
   const o = output as Record<string, unknown>;
   const hasText = typeof o.text === "string" && o.text.trim().length > 0;
@@ -599,7 +599,7 @@ function hasRealStepOutput(output: unknown): output is { step?: unknown; label?:
   const hasPaths = Array.isArray(o.paths) && o.paths.length > 0;
   const hasPreview = Boolean(o.preview && typeof o.preview === "object" && !Array.isArray(o.preview) &&
     Object.values(o.preview as Record<string, unknown>).some((v) => typeof v === "string" && v.trim().length > 0));
-  return hasText || hasRef || hasPaths || hasPreview;
+  return hasText || hasRef || hasPaths || hasPreview || Boolean(o.revision && typeof o.revision === "object");
 }
 
 function extractedWriteBody(c: Call): string {
@@ -632,6 +632,11 @@ async function batchPublishesCodePlan(
       const body = typeof out.text === "string" && out.text.trim()
         ? out.text.trim()
         : (typeof out.ref === "number" ? resolveStepOutputBody(await rows(), out) : "");
+      if(out.revision){
+        const prior=(task.stepOutputs||[]).findLast((v:any)=>v.step===out.step&&v.explicitLabel===true&&v.label===label);
+        const revisionText=[label||"",msg,String(prior?.text||""),JSON.stringify(out.revision)].join("\n");
+        if(isCoding||isCodeChangePlanText(revisionText,label))return true;
+      }
       const codeSignal = isCoding || hasCodeContext([label || "", msg, body].join("\n"));
       if (Array.isArray(out.paths) && out.paths.some((p) => typeof p === "string" && isCodeChangePlanPath(p, codeSignal))) return true;
       if (body && isCodeChangePlanText(body, label)) return true;
