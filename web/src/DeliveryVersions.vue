@@ -166,6 +166,11 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
               <summary>待核查 {{ result.missing.length }} 项</summary>
               <ol><li v-for="(gap, i) in result.missing" :key="i">{{ gap }}</li></ol>
             </details>
+            <details v-if="result.phaseReceiptAliases?.length" class="review-gaps">
+              <summary>原始专家证据映射 · {{ result.phaseReceiptAliases.length }} 条</summary>
+              <p class="file-caution">保留本版原文；以下为宿主校验的对应关系，不代表该条结论已经复核通过。</p>
+              <ul><li v-for="a in result.phaseReceiptAliases" :key="a.projection"><code>{{ a.projection }}</code> → <code class="break-ref">{{ a.ref }}</code></li></ul>
+            </details>
             <div v-if="result.text && bodyMode(row.version.id) === 'preview'" class="draft-body draft-preview">
               <MessageText :text="result.text" report :archive-base="filesArchiveBase(employeeId, taskId)" />
             </div>
@@ -204,6 +209,7 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
 </template>
 
 <style scoped>
+.break-ref { overflow-wrap: anywhere; }
 .delivery-versions { min-width: 0; margin-top: 12px; color: var(--text); }
 .versions-heading, .entry-header, .version-identity, .version-meta, .version-actions, .diff-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .versions-heading { gap: 6px; margin-bottom: 10px; }

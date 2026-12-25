@@ -408,6 +408,8 @@ export class AsyncCoordinator {
         status: v.status || (outcome.error ? "error" : "returned"), executor: v.executor,
         checkpointed: v.checkpointed, question: v.question,
         result: v.question ? undefined : phaseResult(String(v.result || v.reason || v.error || v.next || "")),
+        ...(work.stage && outcome.observationSeq && { originalObservation: work.stage + "#" + outcome.observationSeq,
+          observationGuide: "本条主会话消息是专家投影，不是独立回执。核对真实工具结果后引用 originalObservation 或 observations.ref；不要使用这条主会话 m 编号作证。"}),
         ...(v.observations?.length && { observations: v.observations,
           next: "交付引用 observations 的 ref。主清单可传 {id,status:'verified',ref,evidence:对应原文}，优先复用 checks 中的 quote。片段不全不能断言不存在，按需用 task_brief(op=evidence) 或 phase_context 核对原文。" }),
         verificationStatus: v.verificationStatus, unmetChecks: v.unmetChecks,

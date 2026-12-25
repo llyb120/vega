@@ -87,7 +87,7 @@ export function receiptNamespaces(selected: readonly { ref: string }[]) {
 // Only resolve against the host's current-cycle observations. A bare #n in
 // evidence needs an unambiguous namespace. Markdown headings are not citations.
 export function citedSources<T extends Observation>(selected: T[], evidence: string, body: string,
-  validate?: { summary: string; invalid: Set<string> }) {
+  validate?: { summary: string; invalid: Set<string> }, phaseAliases?: ReadonlyMap<string,string>) {
   const index = new Map<string, T>();
   for (const p of selected) if (isSource(p)) {
     index.set(p.ref, p);
@@ -111,7 +111,12 @@ export function citedSources<T extends Observation>(selected: T[], evidence: str
       const n = String(Number(digits)), start = hit.index!;
       const grouped = priorEnd >= 0 && /^[ \t]*[\/+、,，][ \t]*$/.test(text.slice(priorEnd, start));
       let source: string | undefined;
-      if (prefix) source = resolve(prefix);
+      // A projection can be the only main-session citation: there need not
+      // be any successful main tool in the sampled proof namespace. Resolve
+      // explicitly named main only from the actual source/host alias index.
+      if ((prefix === "main" || label === "main") &&
+          (index.has("main#"+n) || phaseAliases?.has("main#"+n))) source = "main";
+      else if (prefix) source = resolve(prefix);
       else if (label) source = resolve(label);
       else if (marker === "m" && digits.length >= 5) source = "main";
       else if (grouped) source = priorSource;
@@ -122,7 +127,8 @@ export function citedSources<T extends Observation>(selected: T[], evidence: str
       const namedReceipt = !!validate && /(?:回执(?:编号)?|证据(?:编号)?|\breceipts?(?:\s+id)?)\s*[:：]?\s*[`(（\[]?$/i.test(before);
       if (namedReceipt && !source && marker === "#" && !prefix && !label)
         source = unique.get(n);
-      const proof = source && index.get(source + "#" + n);
+      const original = source && source + "#" + n;
+      const proof = original && index.get(phaseAliases?.get(original) || original);
       if (validate) {
         // Strict mode reports broken *receipts*, not project-local links, PRs,
         // Markdown headings, CSS colors or bare numbers in source snippets.

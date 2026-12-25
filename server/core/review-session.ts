@@ -69,7 +69,7 @@ export class ReviewWindow {
     private redact: Redactor, private authorize: (proof: Proof) => string | undefined,
     private prior: Message[], private modelText: boolean, private current: () => Promise<boolean>,
     readonly budget: ReadBudget = { visited: new Set(), spent: 0, retained: 0 },
-    private crossGroup: Proof[] = [],
+    private crossGroup: Proof[] = [], private phaseAliases?: ReadonlyMap<string,string>,
   ) {
     this.lookup = new Map(group.filter(p => p.ok).map(p => [p.ref, p]));
   }
@@ -114,8 +114,16 @@ export class ReviewWindow {
         commit.push(() => { this.crossRead = true; });
         return { page: id, file: part.file && this.redact.text(part.file), ...this.slice(part.body, start, READ_SIZE) };
       }
-      const proof = this.lookup.get(id);
+      const old = /^m(\d{5,10})$/.exec(id);
+      const full = old ? "main#" + Number(old[1]) : id;
+      const canonical = this.phaseAliases?.get(full) || full;
+      const local = this.lookup.get(canonical);
+      // Only a positively resolved projection can directly open its current
+      // cross-group original; ordinary cross-group references still use FIND.
+      const projectionTarget = !!this.phaseAliases && [...this.phaseAliases.values()].includes(canonical);
+      const proof = local || (projectionTarget ? this.crossGroup.find(p => p.ref === canonical && p.ok) : undefined);
       if (!proof) return "read_target";
+      if (!local) commit.push(() => { this.lookup.set(proof.ref,proof); this.crossRead=true; });
       return this.receipt(proof, start, READ_SIZE, commit) ?? "read_offset";
     }
     const find = /^FIND (.{1,160})$/.exec(command);
@@ -165,8 +173,15 @@ export class ReviewWindow {
     const commit: (() => void)[] = [];
     const results: Record<string, unknown>[] = [];
     let error: ReadIssue | undefined = batch.length ? undefined : "read_format";
+    const canonical = (line:string) => line.replace(/^READ (\S+) (\d+)$/, (all,id,offset) => {
+      const m=/^m(\d{5,10})$/.exec(id), full=m?"main#"+Number(m[1]):id;
+      return "READ "+(this.phaseAliases?.get(full)||full)+" "+offset;
+    });
+    const seen = new Set<string>();
     for (const line of batch) {
-      if (budget.visited.has(line) || batch.indexOf(line) !== results.length) { error = "read_duplicate"; break; }
+      const key=canonical(line);
+      if (budget.visited.has(key) || seen.has(key)) { error = "read_duplicate"; break; }
+      seen.add(key);
       const result = this.read(line, commit);
       if (typeof result === "string") { error = result; break; }
       results.push(result);
@@ -188,7 +203,7 @@ export class ReviewWindow {
       this.consecutiveErrors = 0;
       this.correction = undefined;
       for (const apply of commit) apply();
-      for (const line of batch) budget.visited.add(line);
+      for (const line of batch) budget.visited.add(canonical(line));
       assistant = this.redact.text(batch.length === 1 ? command : BATCH_PREFIX + JSON.stringify(batch));
       packet = { snapshotRead: results.length === 1 ? results[0] : { batch: results }, readsLeft };
     }
