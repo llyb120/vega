@@ -61,6 +61,35 @@ test("audit rereads, recovery, absent/foreign traces, safe receipts and stored b
   assert.equal(d.submissionReceipts[0].attempts[1].thinkingMs,830); assert.equal(d.submissionReceipts[0].attempts[2].thinkingMs,undefined); assert.equal(d.submissionReceipts[0].parentSeq,1);
   assert.doesNotMatch(JSON.stringify(d),/NEVER-|fixture@example/i);
 });
+test("export distinguishes exact host decisions from model returns, even within one submission", async t => {
+  const s = await Store.open(":memory:"); t.after(() => s.close());
+  const root = await s.newSession({cwd:process.cwd()});
+  await s.save("flow-call-cutover", root.id, 0);
+  for (let n = 1; n <= 4; n++) {
+    const id = cid(n);
+    await s.save("flow-call:" + root.id,id,{id,role:"audit",at:n,anchor:1,status:"returned"});
+    await s.save(flowAuditKind(root.id),id,{id,role:"audit",mode:"review",input:"fixture",reply:"REVIEW PASS",parsedReply:{kind:"verdict",passed:true,basis:"receipts",refs:["R1"]}});
+  }
+  const base = {section:1,retry:false,inputChars:8,elapsedMs:1,outcome:"received"} as const;
+  const attempts = [
+    {...base,flowCallId:cid(3),verdict:"passed",hostDecision:{basis:"receipts",refCount:1,missingCount:0,raw:"NEVER-HOST-SECRET"}},
+    {...base,flowCallId:cid(2),failure:"invalid_refs",outcome:"failed"},
+    {...base,flowCallId:cid(4),verdict:"passed"},
+    {...base,flowCallId:cid(4),verdict:"gaps"},
+    {...base,verdict:"passed"}, // unlinked receipt
+  ];
+  await s.append(root.id,{role:"tool",name:"task_complete",text:'{"ok":true}',diagnostics:{attempts:attempts.length,deliveryReview:attempts as any}});
+  const data=await pack(s,root);
+  assert.deepEqual(data.calls.map((x:any)=>x.hostVerdict),["unknown","unavailable","passed","unknown"]);
+  assert.ok(data.calls.every((x:any)=>x.detail.parsed.passed));
+  assert.equal(data.calls[2].hostAttempt.attemptIndex,0);
+  assert.equal(data.calls[1].hostAttempt.attemptIndex,1);
+  assert.equal(data.calls[0].hostAttempt,undefined);
+  assert.equal(data.calls[3].hostAttempt,undefined);
+  assert.equal(data.submissionReceipts[0].attempts[0].flowCallId,cid(3));
+  assert.doesNotMatch(JSON.stringify(data),/NEVER-HOST-SECRET/);
+});
+
 test("call index cap is explicit; synthetic old receipts do not imply full tracing", async t=>{
   const s=await Store.open(":memory:");t.after(()=>s.close());const r=await s.newSession({cwd:process.cwd()});
   await s.append(r.id,{role:"tool",name:"task_complete",text:"-",at:10,diagnostics:{attempts:1,deliveryReview:[

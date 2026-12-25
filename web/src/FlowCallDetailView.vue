@@ -88,9 +88,9 @@ const verdictMeta = computed(() => {
     return { label: "审计执行中", tone: "info", live: true };
   }
   const v = d?.verdict || props.fallbackStage?.callVerdict;
-  if (v === "passed") return { label: "审计通过", tone: "ok", live: false };
+  if (v === "passed") return { label: "宿主接受审计通过判定", tone: "ok", live: false };
   if (v === "gaps") {
-    const count = d?.submission?.outcome?.missing?.length || 0;
+    const count = d?.submission?.outcome?.missingCount || d?.submission?.outcome?.missing?.length || 0;
     return { label: count ? `退回补证 · ${count} 项待核查` : "发现证据缺口", tone: "err", live: false };
   }
   if (v === "read_request") return { label: "只读补查材料", tone: "info", live: false };
@@ -98,11 +98,12 @@ const verdictMeta = computed(() => {
   if (v === "preview") {
     const safe = d?.transcript?.parsedReply?.kind === "preview" ? d.transcript.parsedReply.safe : undefined;
     return {
-      label: safe === true ? "阶段摘录通过" : safe === false ? "阶段摘录未通过" : "阶段摘录复核",
-      tone: safe === true ? "ok" : "info",
+      label: safe === true ? "模型建议阶段摘录" : safe === false ? "模型不建议阶段摘录" : "阶段摘录复核",
+      tone: "info",
       live: false,
     };
   }
+  if (v === "unknown") return { label: "无确切宿主判定", tone: "muted", live: false };
   if (v === "unavailable" || status === "failed" || status === "stopped") {
     return { label: status === "stopped" ? "审计已中断" : "复核未完成", tone: "warn", live: false };
   }
@@ -144,7 +145,7 @@ const hasProposal = computed(() => {
 });
 
 const basisLabel = computed(() => {
-  const b = outcome.value?.basis || (parsedReply.value?.kind === "verdict" ? parsedReply.value.basis : "");
+  const b = outcome.value?.basis;
   if (b === "receipts") return "原始执行回执核验（receipts）";
   if (b === "answer") return "正文内容直接满足（answer）";
   return "";
@@ -283,9 +284,9 @@ function formatAttemptRow(attempt) {
 
         <!-- Coding Interim Preview result -->
         <div v-else-if="parsedReply?.kind === 'preview'" class="audit-verdict-block">
-          <p><strong>阶段摘录判定：</strong>{{ parsedReply.safe ? "允许展示已核实的阶段局部事实" : "存在未涵盖风险或缺少独立回执支持，不展示阶段摘录" }}</p>
+          <p><strong>模型阶段摘录建议（非宿主验收）：</strong>{{ parsedReply.safe ? "建议展示局部事实；宿主验收结果未归档" : "存在未涵盖风险或缺少独立回执支持，模型不建议展示" }}</p>
           <div v-if="parsedReply.facts?.length" class="audit-sublist">
-            <strong>已核实局部事实</strong>
+            <strong>模型给出的局部事实</strong>
             <ul>
               <li v-for="(f, i) in parsedReply.facts" :key="i">
                 {{ f.text }}
@@ -310,6 +311,11 @@ function formatAttemptRow(attempt) {
           </p>
         </div>
 
+        <!-- A raw answer can be rejected by the host. Keep model and host outcomes separate. -->
+        <p v-if="parsedReply?.kind === 'verdict'" class="hint">
+          模型原始判定：{{ parsedReply.passed ? "通过" : "退回" }}；{{ detail.verdict === 'unknown' ? '无确切宿主判定记录' : detail.verdict === 'unavailable' ? '本次未通过宿主验收' : '宿主判定见下方' }}。
+        </p>
+
         <!-- Missing evidence / Refusal gaps -->
         <div v-if="outcome?.missing?.length" class="audit-gaps-box">
           <div class="gaps-head">
@@ -323,16 +329,17 @@ function formatAttemptRow(attempt) {
         </div>
 
         <!-- Passed verdict details -->
-        <div v-else-if="outcome?.verdict === 'passed' || (parsedReply?.kind === 'verdict' && parsedReply.passed)" class="audit-pass-box">
+        <div v-else-if="outcome?.verdict === 'passed' && detail.verdict === 'passed'" class="audit-pass-box">
           <div class="pass-row">
             <span v-if="basisLabel"><strong>核验依据：</strong>{{ basisLabel }}</span>
+            <span v-if="Number.isFinite(outcome?.refCount)"><strong>本次判定有效引用：</strong>{{ outcome.refCount }} 条</span>
             <span v-if="outcome?.deliveryQuality">
               <strong>交付质量：</strong>{{ outcome.deliveryQuality === 'partial' ? '部分交付（含已披露未验证项）' : '完整交付' }}
             </span>
           </div>
 
-          <div v-if="outcome?.refs?.length" class="audit-refs-block">
-            <strong>已核实的执行回执引用（{{ outcome.refs.length }} 条）</strong>
+          <div v-if="!detail.submission?.finalOutcome && outcome?.refs?.length" class="audit-refs-block">
+            <strong>本次可确切归属的执行回执引用（{{ outcome.refs.length }} 条）</strong>
             <div class="ref-chips">
               <template v-for="r in outcome.refs" :key="r.ref">
                 <button
@@ -371,6 +378,8 @@ function formatAttemptRow(attempt) {
           </div>
         </div>
 
+        <p v-else-if="detail.verdict === 'gaps'" class="audit-empty-note">宿主判定本次有证据缺口。具体说明见本轮提交整体结果及审计模型原文。</p>
+        <p v-else-if="detail.verdict === 'unknown'" class="audit-empty-note">调用返回不等于验收通过。只有可确切归属本次调用的宿主判定才会显示为通过或退回。</p>
         <p
           v-else-if="detail.call?.status === 'running'"
           class="audit-empty-note"
@@ -379,6 +388,47 @@ function formatAttemptRow(attempt) {
           v-else-if="!parsedReply && !detail.transcript?.error"
           class="audit-empty-note"
         >该次调用已完成响应返回（详见下方送审内容与执行指标）。</p>
+
+        <div v-if="detail.submission?.finalOutcome" class="audit-sublist">
+          <p class="hint">
+            <strong>本轮提交整体结果：</strong>{{ detail.submission.finalOutcome.verdict === 'passed'
+              ? (detail.submission.finalOutcome.deliveryQuality === 'partial' ? '部分交付' : '已交付')
+              : detail.submission.finalOutcome.verdict === 'unavailable' ? '复核未完成' : detail.submission.finalOutcome.verdict === 'gaps' ? '尚有缺口' : '编码阶段摘录' }}。此结果不代表每次模型调用都已通过。
+          </p>
+          <div v-if="detail.submission.finalOutcome.verdict === 'passed' && detail.submission.finalOutcome.refs?.length" class="audit-refs-block">
+            <strong>本轮提交验收引用（{{ detail.submission.finalOutcome.refs.length }} 条）</strong>
+            <div class="ref-chips">
+              <template v-for="r in detail.submission.finalOutcome.refs" :key="r.ref">
+                <button v-if="r.sessionId && r.seq" type="button" class="ref-chip clickable"
+                  :title="`点击跳转到 ${r.label} 查看原始回执`"
+                  @click="emit('jump-to-seq', r.sessionId, r.seq)">
+                  <span>{{ r.label }}</span><code v-if="r.tool">{{ r.tool }}</code>
+                </button>
+                <span v-else class="ref-chip"><code>{{ r.label || r.ref }}</code></span>
+              </template>
+            </div>
+          </div>
+          <ol v-if="detail.submission.finalOutcome.missing?.length">
+            <li v-for="(gap, i) in detail.submission.finalOutcome.missing" :key="i">{{ gap }}</li>
+          </ol>
+          <p v-if="detail.submission.finalOutcome.next" class="hint">{{ detail.submission.finalOutcome.next }}</p>
+          <template v-if="detail.submission.finalOutcome.excluded?.length">
+            <strong>本轮整体豁免/收窄项</strong>
+            <ul>
+              <li v-for="(ex, i) in detail.submission.finalOutcome.excluded" :key="i">
+                <code>{{ ex.id }}</code> — 引用原文：“{{ ex.quote }}”
+              </li>
+            </ul>
+          </template>
+          <template v-if="detail.submission.finalOutcome.resolved?.length">
+            <strong>本轮整体补证闭环项</strong>
+            <ul>
+              <li v-for="(rs, i) in detail.submission.finalOutcome.resolved" :key="i">
+                <code>{{ rs.id }}</code> — 补证回执：<code>{{ (rs.refs || []).join("、") }}</code>
+              </li>
+            </ul>
+          </template>
+        </div>
       </section>
 
       <!-- Multi-attempt table when a submission involved multiple sections, reads, or backup failover -->
@@ -463,7 +513,7 @@ function formatAttemptRow(attempt) {
 
         <p v-if="detail.transcript?.historicalOnly" class="callout info historical-note">
           <Icon name="info" :size="14" />
-          <span>该次审计执行于历史版本会话中，上方已从主控提交回执完整还原审计结论、缺口/引用回执、耗时诊断与送审内容（历史记录未单独存档模型原始推理流）。</span>
+          <span>该次审计执行于历史版本会话中，仅显示可确切归属的审计判定；历史记录未单独存档模型原文，不能推定该调用已通过。</span>
         </p>
 
         <template v-else>

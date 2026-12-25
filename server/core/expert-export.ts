@@ -1,7 +1,7 @@
 import { Readable } from "node:stream";
 import { createGzip } from "node:zlib";
 import { FLOW_MAX, readFlowCalls, type FlowCall } from "./flow-calls";
-import { flowAuditKind, type FlowAuditStored } from "./flow-audit";
+import { exactAuditAttempt, flowAuditKind, hostAuditVerdict, indexAuditAttempts, type FlowAuditStored } from "./flow-audit";
 import { REVIEW_FAILURES } from "./review-requests";
 import type { Session, Store } from "./store";
 import { safeExportFilename } from "./session-export";
@@ -95,7 +95,7 @@ async function advisorDetail(store: Store, root: Session, call: FlowCall, canRea
 }
 function attempt(a: any) {
   if (!a || typeof a !== "object") return {};
-  return { section: natural(a.section), readStep: natural(a.read), retry: a.retry === true, backup: a.backup === true,
+  return { flowCallId: id(a.flowCallId), section: natural(a.section), readStep: natural(a.read), retry: a.retry === true, backup: a.backup === true,
     model: modelName(a.model), failure: typeof a.failure === "string" && Object.hasOwn(REVIEW_FAILURES, a.failure) ? a.failure as string : undefined,
     outcome: choice(a.outcome, ["received","reused","failed","cancelled","first_output","idle","total","handoff","upstream_timeout"]),
     verdict: choice(a.verdict, ["passed","gaps"]), finishReason: choice(a.finishReason, ["stop","length","end_turn","max_tokens","tool_calls","content_filter"]),
@@ -109,40 +109,54 @@ export async function* expertExportChunks(store: Store, root: Session, canRead: 
   if (root.phaseParent || root.stageSource) throw Error("Root session required");
   const { calls, truncated } = await readFlowCalls(store, root.id);
   const selected = calls.filter(c => c.role === "planner" || c.role === "verifier" || c.role === "audit");
+  // Link only persisted, explicit attempt IDs (or exact legacy receipt
+  // indices). Export remains bounded and never uses nearest-call guesses.
+  const evidence = await store.flowReceiptRows(root.id, Number.MAX_SAFE_INTEGER, ATTEMPT_ROWS + 1);
+  const attemptsByRow = evidence.slice(0, ATTEMPT_ROWS).flatMap(r => {
+    try {
+      const attempts = JSON.parse(r.reviews || "[]");
+      return Array.isArray(attempts) && attempts.length ? [{ seq: Number(r.seq), attempts: attempts.slice(0, ATTEMPTS_PER_ROW),
+        truncated: attempts.length > ATTEMPTS_PER_ROW }] : [];
+    } catch { return []; }
+  });
+  const attemptIndex = indexAuditAttempts(attemptsByRow);
   let bytes = 0, budgetOmissions = 0, unavailableCalls = 0;
   yield JSON.stringify({ schema: "vega.expert-diagnostics", version: 1, rootSessionId: id(root.id),
     coverage: { kind: "bounded_persisted_records_not_provider_replay", callIndexLimit: FLOW_MAX, callIndexTruncated: truncated,
       auditInputChars: 48000, auditReplyChars: 32000, auditHistoryTurns: 16, auditHistoryTotalChars: 36000,
       advisorTurnsPerRun: MAX_TURNS, advisorCharsPerMessage: ADVISER_CHARS, detailByteLimit: MAX_BODY_BYTES,
       omitted: ["private_reasoning","system_prompts","provider_payloads","tool_parameters","files_and_images"],
-      notice: "仅含已保存且可归属的可见内容；旧记录可能缺失或截断。不保证业务内容匿名，分享前请检查。" } }).slice(0,-1) + ',"calls":[';
+      notice: "仅含已保存且可归属的可见内容；parsed 表示模型原始判定，hostVerdict 表示可确切归属的宿主判定。unknown 不代表通过或失败；旧记录可能缺失或截断。不保证业务内容匿名，分享前请检查。" } }).slice(0,-1) + ',"calls":[';
   for (const [index, c] of selected.entries()) {
     signal.throwIfAborted();
     let detail;
+    let traceStatus: FlowAuditStored["status"] | undefined;
     if (bytes >= MAX_BODY_BYTES) detail = unavailable("export_detail_budget");
     else if (c.receipt) detail = unavailable("historical_receipt_only");
     else if (c.role === "audit") {
       const row = await store.object<FlowAuditStored>(flowAuditKind(root.id), c.id);
-      detail = auditDetail(row?.role === "audit" && row.id === c.id ? row : undefined);
+      const exactTrace = row?.role === "audit" && row.id === c.id ? row : undefined;
+      traceStatus = exactTrace?.status;
+      detail = auditDetail(exactTrace);
     } else detail = await advisorDetail(store, root, c, canRead);
     const size = Buffer.byteLength(JSON.stringify(detail));
     if (bytes + size > MAX_BODY_BYTES) { detail = unavailable("export_detail_budget"); bytes = MAX_BODY_BYTES; }
     else bytes += size;
     if (detail.coverage === "unavailable") unavailableCalls++;
     if ("reason" in detail && detail.reason === "export_detail_budget") budgetOmissions++;
+    const exact = c.role === "audit" ? exactAuditAttempt(c, attemptIndex) : undefined;
+    const hostVerdict = c.role === "audit" ? hostAuditVerdict(c, exact?.attempt, traceStatus) : undefined;
     yield (index ? "," : "") + JSON.stringify({ index, callId: id(c.id), role: c.role,
+      ...(hostVerdict ? { hostVerdict, ...(exact ? { hostAttempt: { parentSeq: exact.seq, attemptIndex: exact.index } } : {}) } : {}),
       at: natural(c.at), parentSeq: natural(c.anchor), endedAt: natural(c.endedAt),
       elapsedMs: c.endedAt && c.endedAt >= c.at ? c.endedAt-c.at : undefined, retry: c.retry === true,
       status: choice(c.status, ["running","returned","failed","stopped","no_result","planned","reviewed","gaps"]), detail });
   }
   signal.throwIfAborted();
   // Receipts do not always contain call IDs. Keep independent exact root/seq references, never pair by time.
-  const evidence = await store.flowReceiptRows(root.id, Number.MAX_SAFE_INTEGER, ATTEMPT_ROWS + 1);
-  const receipts = evidence.slice(0,ATTEMPT_ROWS).flatMap(r => {
-    let attempts; try { attempts = JSON.parse(r.reviews || "[]"); } catch { return []; }
-    return Array.isArray(attempts) && attempts.length ? [{ parentSeq: Number(r.seq), attempts: attempts.slice(0,ATTEMPTS_PER_ROW).map(attempt),
-      truncated: attempts.length > ATTEMPTS_PER_ROW }] : [];
-  });
+  const receipts = attemptsByRow.map(row => ({
+    parentSeq: row.seq, attempts: row.attempts.map(attempt), truncated: row.truncated,
+  }));
   yield '],"submissionReceipts":' + JSON.stringify(receipts) + ',"summary":' + JSON.stringify({ indexedCalls: selected.length,
     unavailableCalls, budgetOmissions, receiptRowsLimit: ATTEMPT_ROWS, receiptRowsTruncated: evidence.length > ATTEMPT_ROWS }) + '}';
 }

@@ -6,7 +6,7 @@ export const REVIEW_TEXT_FORMAT = [
   "严格只输出纯文本协议，不使用 JSON、Markdown、代码围栏或解释。每行一个记录，字段以真实 TAB 分隔；正文中的反斜线、换行、回车和制表符依次用 \\\\、\\n、\\r、\\t 表示；其余不可见控制字符用 \\uXXXX 表示。",
   "首行 REVIEW\tPASS 或 REVIEW\tFAIL。第二行 BASIS\treceipts 或 BASIS\tanswer。第三行 REFS（后接零或多个 TAB 分隔的引用编号）。FAIL 至少一条 MISSING\t具体缺口，PASS 不得有 MISSING。",
   "可选记录（每项单独一行，不适用则省略）：EXCLUDED\t缺口id\t补充原文；RESOLVED\t缺口id\tR编号（可追加 TAB R编号）；REPAIR\t缺口序号\t正文原文；ACCEPT_LIMIT\tkey；APPROVE_MEMORY\tid；VERIFIED_CLAIM\t完整句子\tR编号（可追加 TAB R编号）；FACT\t局部事实\tR编号（可追加 TAB R编号）；LIMIT\t遗漏序号\t影响说明。",
-  "最后一行必须为 END。不要输出其他记录；缺口序号从1开始，引用必须是当前批次 cite。FACT/LIMIT 对应 interim，拒绝时才可附。",
+  "最后一行必须为 END。不要输出其他记录；缺口序号从1开始，引用必须是当前批次 cite。FACT 统一为事实及其成功引用。PASS 可附 FACT 说明判定，每个引用须在 REFS 内；不产生局部交付或已验证结论。FAIL 的局部交付必须同时给 FACT 和 LIMIT。PASS 不得附 LIMIT 或 REPAIR。",
 ].join("\n");
 
 export const PREVIEW_TEXT_FORMAT = "严格只输出纯文本协议，不使用 JSON、Markdown 或解释。真实 TAB 分隔字段。正文反斜线、换行、回车、制表符依次用 \\\\、\\n、\\r、\\t 表示；其余不可见控制字符用 \\uXXXX 表示。首行 PREVIEW\tSAFE 或 PREVIEW\tUNSAFE。SAFE 时每条事实一行 FACT\t局部事实\tR编号（可追加 TAB R编号），每条限制一行 LIMIT\t遗漏序号\t影响说明。UNSAFE 不附任何记录。最后一行必须为 END。";
@@ -94,7 +94,7 @@ export function parseReviewText(raw:string):Record<string,any>{
   for (const [i, [type,...args]] of extra.entries()) {
     const line = i + 4;
     last.set(type, line);
-    if ((passed ? ["MISSING","REPAIR","FACT","LIMIT"] : ["EXCLUDED","RESOLVED","ACCEPT_LIMIT","APPROVE_MEMORY"]).includes(type))
+    if ((passed ? ["MISSING","REPAIR","LIMIT"] : ["EXCLUDED","RESOLVED","ACCEPT_LIMIT","APPROVE_MEMORY"]).includes(type))
       return shape(line, type, "conflict");
     try {
       switch (type) {
@@ -122,13 +122,13 @@ export function parseReviewText(raw:string):Record<string,any>{
   }
   if (!passed && !missing.length) return shape(4, "MISSING", "missing");
   if (repairs.some(r=>r.index>missing.length)) return shape(last.get("REPAIR")!, "REPAIR", "pair");
-  if (!!facts.length !== !!limits.length || (limits.length && limits.length !== missing.length))
+  if (!passed && (!!facts.length !== !!limits.length || (limits.length && limits.length !== missing.length)))
     return shape(last.get("LIMIT") ?? last.get("FACT")!, limits.length ? "LIMIT" : "FACT", "pair");
   return {passed,basis:basis[1],refs:refs.slice(1),missing,
     ...(excluded.length&&{excluded}),...(resolved.length&&{resolved}),
     ...(repairs.length&&{repairs}),...(acceptedLimits.length&&{acceptedLimits}),
     ...(approvedMemories.length&&{approvedMemories}),
-    ...(verifiedClaims.length&&{verifiedClaims}),...(facts.length&&{interim:{facts,limits}})};
+    ...(verifiedClaims.length&&{verifiedClaims}),...(facts.length && (passed ? {passFacts:facts} : {interim:{facts,limits}}))};
 }
 
 export function parsePreviewText(raw:string){

@@ -3006,6 +3006,9 @@ export class Engine {
           let trackedAudit: FlowAuditStored | undefined;
           const reply = await tracedFlowCall(this.store, key, "audit", signal,
             retry, () => emit("flow_changed"), async (_attach, callId) => {
+              // Persist the actual transport call ID on its exact host attempt.
+              // No positional correlation: READs, repairs and parallel sections can finish out of order.
+              if (callId) progress.emit("review_flow_call_id", callId);
               trackedAudit = await saveFlowAuditStart(this.store, key, callId, {
                 mode: auditMode,
                 section: progress.section,
