@@ -6,11 +6,11 @@ export function stickerTurnKey(session: string, actor: string, seq: number) {
   return createHash("sha256").update(JSON.stringify([session, actor, seq])).digest("hex").slice(0, 10);
 }
 export function stickerTurnHint(key: string) {
-  return `[仅限本轮普通私聊·可选贴纸] 先正常回答。像朋友一样，遇到值得一起庆祝（包括刚完成的任务）、致谢、一起笑或道晚安的时刻，可以随正文附一张角色贴纸；对方直接想要一张时也可以选，日常事务只回文字。结合性格和心情选合适的一种，和正文里用不用 emoji 无关。要发就另起最后一行原样选一项：[[rx:${key}:cheer]] 庆祝、[[rx:${key}:thanks]] 致谢、[[rx:${key}:laugh]] 共笑、[[rx:${key}:cozy]] 安心。只写选中的标记，不写标签说明。不为派单、进度、出错、纠正、严肃倾诉或讨论标记本身发贴纸。`;
+  return `[仅限本轮普通私聊·可选贴纸] 先正常回答，像朋友一样按语境、性格和心情酌情附图；文字足够就不发，直接索要时也可选。选项：thanks致谢、cheer庆祝（包括真正完成的任务）、laugh共笑、cozy安心、hello问候、ok收到、think思索、surprise惊讶、confused疑惑、sorry轻松致歉、sweat尴尬冒汗、cry玩笑式委屈、angry对事气鼓鼓（绝不对用户）、proud小得意、shy害羞、hug抱抱、comfort温柔安慰、tired困倦、goodbye道别、busy忙碌。只选符合当前语境的动作，不假装情绪或已完成工作。要发就在正文最后另起一行写 [[rx:${key}:cheer]]（cheer换成所选英文类型），只写一个标记。不要为派单、进度、出错、纠正、严肃倾诉或讨论标记本身发贴纸。`;
 }
 
 const prefix = "[[rx:";
-const complete = /^\[\[rx:([a-f0-9]{10}):(cheer|thanks|laugh|cozy)\]\]$/;
+const complete = /^\[\[rx:([a-f0-9]{10}):([a-z]+)\]\]$/;
 
 // One streaming projection for live deltas AND canonical final text. Holds only a
 // possible introducer, bounded control frame and one line separator; never a whole reply.

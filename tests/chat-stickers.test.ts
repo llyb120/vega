@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import sharp from "sharp";
 import { PIXEL_AVATAR_ROLES } from "../shared/employee-avatars";
-import { chatStickerImage, STICKER_KINDS } from "../shared/employee-stickers";
+import { availableChatStickerImage, chatStickerImage, projectChatSticker, stickerForRole, STICKER_KINDS, LEGACY_STICKER_KINDS, STICKER_VARIANTS } from "../shared/employee-stickers";
 import { socialCue, stickerAllowed, stickerPreference } from "../server/core/chat-reactions";
 import { Store } from "../server/core/store";
 import {
@@ -18,19 +18,52 @@ const employeeId = "test", ownerId = "owner";
 const soul = { ...rollSoul(employeeId, now), personality: "cheerful_joker" as const, traits: [],
   baseline: PERSONALITIES.cheerful_joker.baseline, mood: { valence: 14, arousal: 12, updatedAt: now } };
 
-test("all four die-cut reactions for every citizen are distinct and local", async () => {
+test("all twenty die-cut reactions for every citizen are distinct and local", async () => {
   const hashes = new Set();
   for (const role of PIXEL_AVATAR_ROLES) for (const kind of STICKER_KINDS) {
-    const image = chatStickerImage({ role: role.id, kind });
+    const image = chatStickerImage(stickerForRole(role.id, kind));
     assert.ok(image?.alt.includes(role.name));
     const data = await readFile(new URL("../web/public" + image!.src, import.meta.url));
     const info = await sharp(data).metadata();
     assert.deepEqual([info.width, info.height, info.hasAlpha, info.format], [256, 256, true, "webp"]);
     hashes.add(createHash("sha256").update(data).digest("hex"));
   }
-  assert.equal(hashes.size, 80);
+  assert.equal(PIXEL_AVATAR_ROLES.length, 20);
+  assert.equal(STICKER_KINDS.length, 20);
+  assert.equal(hashes.size, 400);
   assert.equal(chatStickerImage({ role: "../outside", kind: "thanks" } as any), undefined);
   assert.equal(chatStickerImage({ role: "chef", kind: "__proto__" } as any), undefined);
+});
+
+test("new variants preserve old frontend rendering and safely fall back on failed pictures", () => {
+  // Exact previous frontend URL resolution: it recognizes only the four legacy keys
+  // and ignores added fields. No variant name or arbitrary URL can enter its path.
+  const oldImage = (sticker: any) =>
+    ["thanks", "cheer", "laugh", "cozy"].includes(sticker.kind) && PIXEL_AVATAR_ROLES.some(r => r.id === sticker.role)
+      ? `/avatars/stickers/${sticker.role}-${sticker.kind}.webp` : undefined;
+  for (const role of PIXEL_AVATAR_ROLES) {
+    for (const kind of STICKER_KINDS) {
+      const stored = stickerForRole(role.id, kind);
+      assert.deepEqual(projectChatSticker(stored), stored);
+      assert(LEGACY_STICKER_KINDS.includes(stored.kind));
+      if (STICKER_VARIANTS.includes(kind as any)) assert.equal(stored.variant, kind);
+      else assert(!Object.hasOwn(stored, "variant"));
+      const primary = chatStickerImage(stored)!;
+      assert.equal(primary.src, `/avatars/stickers/${role.id}-${kind}.webp`);
+      const old = oldImage(stored);
+      assert(old);
+      assert.equal(chatStickerImage(stored, true)?.src, old);
+      const fallback = availableChatStickerImage(stored, [primary.src]);
+      assert.equal(fallback?.src, primary.src === old ? undefined : old);
+      assert.equal(availableChatStickerImage(stored, [primary.src, old!]), undefined);
+      assert.deepEqual(availableChatStickerImage(stored, []), primary);
+    }
+  }
+  for (const kind of ["confused", "sorry", "sweat", "cry", "angry", "tired"] as const) {
+    assert.equal(stickerForRole("coder", kind).kind, "cozy");
+  }
+  assert.deepEqual(projectChatSticker({ role:"coder",kind:"cozy",variant:"../outside",url:"https://other.invalid" } as any), {role:"coder",kind:"cozy"});
+  assert.deepEqual(projectChatSticker({ role:"coder",kind:"cheer",variant:"cry" } as any), {role:"coder",kind:"cheer"});
 });
 
 test("quick tone cues and preference phrases still inform the existing soul", () => {
@@ -57,6 +90,12 @@ test("a semantic proposal needs no second lottery or friendship tier; opt-out al
   assert(stickerAllowed("laugh", { ...friend, stage: "stranger" }, now));
   assert(stickerAllowed("cheer", { ...friend, stage: "wary" }, now));
   assert(!stickerAllowed("cheer", { ...friend, stickersMuted: true }, now));
+  assert(!stickerAllowed("hug", { ...friend, stickersMuted: true }, now));
+  const recent = { ...friend, totalTurns: 3, lastSticker: {at: now - 1000, turn: 1, kind: "cry" as const} };
+  assert(!stickerAllowed("comfort", recent, now), "related variants cannot bypass repetition throttling");
+  assert(!stickerAllowed("cozy", recent, now));
+  assert(stickerAllowed("proud", recent, now));
+  assert(!stickerAllowed("proud", { ...recent, totalTurns: 2 }, now));
 });
 
 test("DM stickers suppress bursts and retries without a daily quota or a mandatory cooldown", async t => {

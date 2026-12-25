@@ -1,5 +1,5 @@
 <script setup vapor>
-import { chatStickerImage } from "../../shared/employee-stickers";
+import { availableChatStickerImage } from "../../shared/employee-stickers";
 import { stepOutputTitle } from "../../shared/step-output.js";
 import MessageText from "./MessageText.vue";
 import UserMessage from "./UserMessage.vue";
@@ -88,13 +88,20 @@ function lookupAvatar(id, fallback = "") {
 // In a group every message carries its author (a user or an employee, avatar filled in by avatars Map or the author snapshot);
 // only the viewer's own messages sit on the right. A private chat has no authors: user messages are mine, the rest the employee's.
 const archiveRow = computed(() => props.message.archiveRow);
-const brokenSticker = ref("");
+const failedStickerSources = ref([]);
+const stickerIdentity = computed(() => JSON.stringify([props.employeeId, props.message.origin, props.message.seq, props.message.at, props.message.sticker?.role, props.message.sticker?.kind, props.message.sticker?.variant]));
+watch(stickerIdentity, () => { failedStickerSources.value = []; });
 const sticker = computed(() => {
   const m = props.message;
   if (props.groupId || m.role !== "assistant" || m.error || !m.sticker) return;
-  const image = chatStickerImage(m.sticker);
-  return image && image.src !== brokenSticker.value ? image : undefined;
+  return availableChatStickerImage(m.sticker, failedStickerSources.value);
 });
+function onStickerError(event) {
+  const src = event.currentTarget?.getAttribute("src");
+  if (event.currentTarget?.dataset.stickerMessage === stickerIdentity.value && src && src === sticker.value?.src && !failedStickerSources.value.includes(src)) {
+    failedStickerSources.value = [...failedStickerSources.value, src];
+  }
+}
 const mine = computed(() => props.message.role === "user" && (!props.message.author || props.message.author.id === props.viewerId));
 const source = computed(() => props.quotable && quoteOf(props.message));
 const replyLabel = computed(() => props.message.author ? "回复" : "引用");
@@ -714,8 +721,8 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-      <img v-if="sticker" class="chat-sticker" :src="sticker.src" :alt="sticker.alt" width="112" height="112"
-        loading="lazy" decoding="async" @error="brokenSticker = sticker?.src || ''" />
+      <img v-if="sticker" :key="stickerIdentity + sticker.src" :data-sticker-message="stickerIdentity" class="chat-sticker" :src="sticker.src" :alt="sticker.alt" width="112" height="112"
+        loading="lazy" decoding="async" @error="onStickerError" />
       <StepOutput v-if="!hideStepOutput && stepOutput && !showStepLink" :output="stepOutput" :readonly="!!archiveRow" :archive-base="archiveBase" :employee-id="employeeId" :task-id="linkedTaskId" :group-id="groupId || linkedTask?.group?.groupId" :initially-open="!!loadedStep" />
       <p v-if="!hideStepOutput && stepError" class="chat-step-error" role="alert">{{ stepError }}</p>
       <div v-if="message.sendStatus" class="chat-send-status" :role="message.sendStatus === 'failed' ? 'alert' : 'status'">

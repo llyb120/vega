@@ -1,3 +1,4 @@
+import { projectChatSticker } from "../../shared/employee-stickers";
 import { check } from "./auth";
 import { BOT_ARCHIVE, BOT_SHARE, botMigration, migrationForGroup, type Archive, type MigratedGrant } from "./bot-group-migration";
 export { BOT_ARCHIVE, BOT_SHARE } from "./bot-group-migration";
@@ -439,7 +440,7 @@ export function dialogRow(row: Readonly<Message>, origin = "") {
   return [{
     role: row.role, at: row.at, seq: row.seq, origin, text,
     delivery: row.delivery, error: row.error, preview: dialogPreview(row.preview),
-    sticker: row.sticker && { role: row.sticker.role, kind: row.sticker.kind },
+    sticker: projectChatSticker(row.sticker),
     legacyStep: row.stepOutput === true || undefined, stepNumber: output?.step, stepPreview: dialogPreview(output?.preview),
     archiveTaskId: row.tasks?.[0]?.id || row.topicTaskId || (row.taskRefs?.length === 1 ? row.taskRefs[0].id : undefined),
     files: [...(row.files || []), ...(output?.files || [])].map(({name, url, blobId, mime, size}) => ({name, url, blobId, mime, size})),
