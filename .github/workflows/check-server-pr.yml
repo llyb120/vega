@@ -72,6 +72,7 @@ jobs:
           tests/provider-name-refresh.test.ts
           tests/model-protocol.test.ts
           tests/model-receipt.test.ts
+          tests/ordinary-delivery-marker.test.ts
           tests/audit-text-protocol.test.ts
           tests/delivery-review.test.ts
           tests/delivery-review-attempt-policy.test.ts

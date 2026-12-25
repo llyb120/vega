@@ -1,3 +1,4 @@
+import { modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { progressiveQueryEnabled, activeProgressiveQuery, supportsProgressiveQuery, queryAuthority, queryNotice, queryEffort, queryFrame, QUERY_SOFT_CHECK } from "./progressive-query";
 import { effectiveDeliveryReviewMode } from "../../shared/delivery-review-mode";
 import { discoverAndRefreshProviderNames } from "./provider-name-refresh";
@@ -3828,7 +3829,7 @@ export class Engine {
               }
               if (secret) return { ...m, text: secret };
             }
-            m = projectHostReceipt(m, sessionUsesModelText(session, m.seq), redact);
+            m = projectHostReceipt(modelDeliveryTail(m), sessionUsesModelText(session, m.seq), redact);
             if (m.role !== "user") return m;
             let text = m.group ? m.text || "" : expandBuiltin(m) || m.text || "";
             const quoted = m.quote && await modelHistoryMessage(this.store, key, m.quote.seq);
@@ -4296,7 +4297,7 @@ export class Engine {
         }
         dmAcknowledgement = "";
         // Strip provider metadata before both persistence and the live event.
-        if (reply.sticker || reply.bubbleParts) { const { sticker, bubbleParts, ...clean } = reply; reply = clean; }
+        if (reply.sticker || reply.bubbleParts || reply.hostDeliveryTailV1) { const { sticker, bubbleParts, hostDeliveryTailV1, ...clean } = reply; reply = clean; }
         const { finishReason: _rawFinishReason, diagnostics: _rawDiagnostics,
           deliveryReviewEnabled: _ignoredReviewPolicy, deliveryReviewMode: _ignoredReviewMode, experimentalCausalChain: _ignoredCausalChain, ...replyWithoutDiag } = reply;
         const dmReplyToSeq = isEmployeeDm && dmTurnUserSeq > 0 ? dmTurnUserSeq : undefined;

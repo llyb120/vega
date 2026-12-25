@@ -1,3 +1,4 @@
+import { markHostDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { progressiveQueryEnabled, progressiveQueryProfile, activeProgressiveQuery, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
 import { DELIVERY_SUMMARY_MAX, validDeliverySummary } from "../../shared/task-delivery.js";
@@ -2640,6 +2641,8 @@ export class Employee {
     wake: boolean,
   ): Promise<boolean> {
     let posted: boolean;
+    // Mark only genuine final host publications; never rewrite old stored receipts.
+    if (task.status === "done" || isFinalDeliveryVersionStatus(message.deliveryVersion?.status)) message = markHostDeliveryTail(message);
     // Compact receipts must retain the exact immutable manifest identity. Never infer it from a different version.
     const ref=message.deliveryVersion;
     const manifest=ref&&task.deliveryVersions?.find(v=>v.id===ref.id&&v.number===ref.number&&v.status===ref.status);
