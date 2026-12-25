@@ -1,7 +1,7 @@
 import { discoverAndRefreshProviderNames } from "./provider-name-refresh";
 import { scopedFramePhase } from "./frame-evidence";
 import { projectHostReceipt } from "./model-receipt";
-import { activeBotMember, taskConversationUser } from "./bot-sharing";
+import { activeBotMember, taskConversationUser, currentTag } from "./bot-sharing";
 import { latestUserInput, correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
 import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { tracedFlowCall } from "./flow-calls";
@@ -2033,7 +2033,11 @@ export class Engine {
       }
       if (target.employeeId) {
         const employee = await this.employee.for(target.employeeId).catch(() => undefined);
-        if (employee && (await employee.profile()).sleeping) {
+        const profile = employee ? await employee.profile() : undefined;
+        if (profile && !target.groupId && !target.taskId && message.taskTag === undefined) {
+          message = { ...message, taskTag: await currentTag(this.store, profile) };
+        }
+        if (profile?.sleeping) {
           // 睡眠模式开启时：私聊消息仅保存不触发回复（不调用模型、不解析定时、不触发任何功能）；群聊/任务会话静默跳过。
           if (!target.groupId && !target.taskId && (message.text || message.images?.length || message.files?.length)) {
             const saved = await this.store.append(session, { ...message, role: "user" });

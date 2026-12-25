@@ -28,7 +28,7 @@ import { buildScheduleAwareGroups } from "./schedule-runs";
 import { reconcileOptimisticStatus } from "./stop-task-state.js";
 import { chainEdgeLabel, chainTasks } from "../../shared/task-chain";
 import { taskDisplayTitle } from "./conversation.js";
-const props = defineProps({ continuous: Boolean, running: Array, attention: Array, waiting: Array, history: Array, focusedTask: Object, hasMoreHistory: Boolean, totalHistory: Number, loadingMoreHistory: Boolean, filter: String, focus: String, readonly: Boolean, canManageSchedule: Boolean, act: Function, saveMemory: Function, employeeId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean });
+const props = defineProps({ continuous: Boolean, running: Array, attention: Array, waiting: Array, history: Array, focusedTask: Object, hasMoreHistory: Boolean, totalHistory: Number, loadingMoreHistory: Boolean, filter: String, focus: String, readonly: Boolean, canEditTags: Boolean, activeTag: String, canManageSchedule: Boolean, act: Function, saveMemory: Function, employeeId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean });
 const emit = defineEmits(["filter", "select", "inspect", "chat", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "changed", "credential-submitted", "load-more-history"]);
 const list = ref(null);
 const media = window.matchMedia("(min-width: 1024px)"), twoPane = ref(media.matches);
@@ -436,6 +436,7 @@ onBeforeUnmount(() => {
         <div class="segmented" role="group" aria-label="筛选任务">
           <button v-for="[id, label, count] in filters" :key="id" type="button" :class="{ selected: filter === id }" :aria-pressed="filter === id" @click="emit('filter', id)">{{ label }}<span :class="['count', id === 'attention' && count ? 'warn' : '']">{{ count }}</span></button>
         </div>
+        <p v-if="activeTag" class="active-task-tag">新任务共享标签 <strong># {{ activeTag }}</strong></p>
         <div v-if="all.length" class="tag-filter">
           <select v-if="tags.some(Boolean)" v-model="tagFilter" aria-label="按标签筛选">
             <option :value="null">全部标签</option>
@@ -445,7 +446,7 @@ onBeforeUnmount(() => {
             <option value="">全部创建人</option>
             <option v-for="[id, name] in creators" :key="id" :value="id">{{ name }}</option>
           </select>
-          <TaskTagEditor v-if="!readonly && visible.length" :key="selected?.id || filter" :api="api" :employee-id="employeeId" :tasks="visible" :selected="selected" @changed="emit('changed')" />
+          <TaskTagEditor v-if="!readonly && canEditTags && visible.length" :key="selected?.id || filter" :api="api" :employee-id="employeeId" :tasks="visible" :selected="selected" @changed="emit('changed')" />
         </div>
         <div v-if="batchMode && canBatchHistory" class="batch-bar">
           <label class="batch-check-all">
@@ -573,7 +574,8 @@ onBeforeUnmount(() => {
         <div v-if="!visible.length" class="empty-state">
           <Icon name="inbox" :size="28" />
           <strong>{{ filter === 'attention' ? '没有需要你处理的事项' : filter === 'waiting' ? '没有等待中的任务' : filter === 'history' ? '还没有结束的任务' : '暂时没有进行中的任务' }}</strong>
-          <span v-if="!readonly">在对话中发送 /tag 标签名，可为后续新任务设置标签。</span>
+          <span v-if="!readonly && canEditTags">在对话中发送 /tag 标签名，可为本 Bot 所有后续新任务设置标签。</span>
+          <span v-else-if="!readonly">新任务标签由 Bot 原主人统一设置。</span>
           <button v-if="!readonly && filter !== 'history'" type="button" class="sm" @click="emit('chat')">去对话交代</button>
         </div>
       </div>
@@ -708,6 +710,8 @@ onBeforeUnmount(() => {
 .tag-heading { display: flex; gap: 8px; align-items: baseline; font-size: 12px; margin: 10px 0 6px; padding: 4px 8px; overflow-wrap: anywhere; color: var(--accent); }
 .tag-heading span { color: var(--muted); }
 .tag-heading::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+.active-task-tag { margin: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.active-task-tag strong { color: var(--accent); }
 .tag-filter { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .tag-filter select { flex: 1; min-width: 88px; width: 0; font-size: 12px; }
 </style>
