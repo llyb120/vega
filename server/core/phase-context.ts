@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { progressiveQueryProfile, queryAuthority, queryGoal } from "./progressive-query";
 import { scopedFramePhase } from "./frame-evidence";
 import { indexedReceipt, originalFrameRows } from "./frame-receipt-index";
@@ -26,7 +27,7 @@ import type { Task } from "./employee";
 import { alignmentProfile, currentUnderstanding, ALIGNMENT_RULE } from "./requirement-alignment";
 import { annotationContext, readRelatedReviews, stepReviews } from "./artifact-annotations";
 import { DELIVERY } from "../../shared/artifact-annotations";
-import { COVERAGE_BATCH, mergeCoverage, type Coverage, type CoverageItem } from "./coverage";
+import { COVERAGE_BATCH, coverageAnchors, mergeCoverage, receiptDigest, type Coverage, type CoverageItem, type CoverageIssue } from "./coverage";
 import { TASK_BRIEF_KIND, type Message, type Session, type Store } from "./store";
 import { assert, clip, Redactor, type Obj } from "./util";
 import { beijingDateTime } from "../../shared/time";
@@ -278,11 +279,13 @@ export async function browserEvidenceSources(store:Store,root:Session,task:Task,
 }
 // Phase receipts and notes can arrive during verification. Only merge the delta under the transaction.
 export async function mainCoverage(store: Store, session: Session, task: Task, delta?: Obj,
-  assignments?: ReadonlyMap<string, CoverageItem>) {
+  assignments?: ReadonlyMap<string, CoverageItem>, issues?: CoverageIssue[], expected?: ReadonlyMap<string,ReadonlyMap<string,string>>) {
   assert(session.asyncCoordinator && !session.phaseRole && session.id === task.workSession, "任务会话已变化");
   const items: Obj[] = Array.isArray(delta?.items) ? delta.items : [];
-  const rows = items.some(i => (i?.status === "verified" || i?.status === "unconfirmed") && !i.ref) ? await readRows(store, session.id) : [];
-  const refs = new Set<string>(items.flatMap(i => typeof i?.ref === "string" ? [i.ref] : []));
+  const itemSources = (i: Obj) => [...(i?.evidence != null ? [i] : []), ...(Array.isArray(i?.sources) ? i.sources : [])];
+  const rows = items.some(i => (i?.status === "verified" || i?.status === "unconfirmed") &&
+    itemSources(i).some(q=>!q?.ref)) ? await readRows(store, session.id) : [];
+  const refs = new Set<string>(items.flatMap(i => itemSources(i).flatMap(q=>typeof q?.ref === "string" ? [q.ref] : [])));
   const shared = new Map<string, Readonly<Message>>();
   if (refs.size) {
     const stages = await frameEvidenceSources(store,session,task,new Set([...refs].map(ref=>ref.split("#")[0])),
@@ -303,10 +306,34 @@ export async function mainCoverage(store: Store, session: Session, task: Task, d
       const live: Task | undefined = (await store.employeeTask(task.id))?.task;
       if (!live || live.status !== "running" || live.revision !== task.revision || live.workSession !== session.id ||
           coverageCycle(live.id, live) !== cycle) return state;
+      if(expected){
+        // The normal transcript cache is append-only. Before applying an
+        // async worker's prepared result use actual primary-key rows, and
+        // require both the authorized snapshot and fresh bytes to match.
+        const groups=new Map<string,{ref:string;seq:number;digest:string}[]>();
+        for(const [ref,row] of shared){
+          const split=ref.lastIndexOf("#"), source=ref.slice(0,split), key=source==="main"?session.id:source;
+          if(!row.seq)continue;
+          const entries=groups.get(key)||[];
+          entries.push({ref,seq:row.seq,digest:receiptDigest(row)});groups.set(key,entries);
+        }
+        for(const [key,entries] of groups){
+          const actual=new Map((await store.messagesBySeqs(key,entries.map(e=>e.seq))).map(row=>[row.seq,row]));
+          for(const entry of entries){const row=actual.get(entry.seq);
+            // receiptDigest intentionally hashes evidence content, not
+            // eligibility fields (error/private/retired/codingGate etc.).
+            // A fresh row must retain the whole scoped host observation.
+            if(!row || row.role!=="tool" || receiptDigest(row)!==entry.digest ||
+              !isDeepStrictEqual(row,shared.get(entry.ref)))shared.delete(entry.ref);
+          }
+        }
+      }
       const pending = new Map(state.items.filter(i => i.status === "pending" && i.lookup).map(i => [i.id, i.lookup]));
-      delta = { items: items.filter(i => pending.has(i.id) && pending.get(i.id) === assignments.get(i.id)?.lookup && shared.has(i.ref)) };
+      delta = { items: items.filter(i => pending.has(i.id) && pending.get(i.id) === assignments.get(i.id)?.lookup && itemSources(i).length > 0 &&
+        itemSources(i).every(q=>{const original=shared.get(q.ref);return !!original &&
+          (!expected || !expected.get(i.id)?.size || expected.get(i.id)?.get(q.ref)===receiptDigest(original));})) };
     }
-    const coverage = mergeCoverage(state, delta, rows, true, { shared, research: task.workKind !== "coding" });
+    const coverage = mergeCoverage(state, delta, rows, true, { shared, research: task.workKind !== "coding", issues });
     if (coverage !== state) await store.save(TASK_BRIEF_KIND, session.id,
       { ...brief, taskId: session.taskId, coverage, updatedAt: Date.now() });
     return coverage;
@@ -349,12 +376,18 @@ export class BrowserCheckPool {
           this.current = await take();
       },
       async publish(stage: string, state: Coverage) {
-        const items = state.items.filter(i => i.seq && assignments.has(i.id) &&
-          (i.status === "verified" || i.status === "unconfirmed")).map(i => ({
+        const eligible = state.items.filter(i => i.seq && assignments.has(i.id) &&
+          (i.status === "verified" || i.status === "unconfirmed"));
+        // A late observation with the same words but a different durable row
+        // must not silently replace one of a worker's settled source digests.
+        const expected=new Map(eligible.map(i=>[i.id,new Map(coverageAnchors(i).flatMap(a=>
+          a.receiptDigest ? [[stage+"#"+a.seq,a.receiptDigest] as const] : []))]));
+        const items = eligible.map(i => ({
             id: i.id, status: i.status, evidence: i.evidence, reason: i.reason, ref: stage + "#" + i.seq,
+            ...(i.additionalEvidence?.length && { sources: coverageAnchors(i).slice(1).map(a=>({ evidence:a.evidence, ref: stage + "#" + a.seq })) }),
           }));
         for (let start = 0; start < items.length; start += COVERAGE_BATCH)
-          await mainCoverage(store, root, task, { items: items.slice(start, start + COVERAGE_BATCH) }, assignments);
+          await mainCoverage(store, root, task, { items: items.slice(start, start + COVERAGE_BATCH) }, assignments, undefined, expected);
       },
       release() { for (const id of assignments.keys()) held.delete(id); },
     };
@@ -381,10 +414,10 @@ export async function openPhaseCoverage(
   const run = {
     state: brief.coverage,
     checks,
-    async update(delta: Obj) {
+    async update(delta: Obj, issues?: CoverageIssue[]) {
       const rows = Array.isArray(delta.items) && delta.items.some((i: Obj) => i?.status === "verified" || i?.status === "unconfirmed")
         ? await readRows(store, stage.id) : [];
-      const options = { research: !!task && task.workKind !== "coding" && stage.phaseRole === "browser_agent" };
+      const options = { research: !!task && task.workKind !== "coding" && stage.phaseRole === "browser_agent", issues };
       let next = mergeCoverage(run.state, delta, rows, stage.asyncCoordinator, options);
       if (checks?.current) {
         const prior = checks.current;
