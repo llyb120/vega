@@ -146,13 +146,14 @@ export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Mess
       continue;
     }
     assert(!needsReceipt || seq, `${id} 缺少本阶段成功工具回执中的原文；请引用短原文或截图 URL，无法确认则保留 pending`);
-    const fingerprint = receipt ? receiptDigest(receipt) : undefined;
+    const original = receipt || (extended && seq ? rows.find(r=>r.seq===seq && r.role==="tool") : undefined);
+    const fingerprint = original ? receiptDigest(original) : undefined;
     if (old && old.seq === seq && old.status === status && old.evidence === evidence && old.ref === ref &&
         old.receiptDigest === fingerprint && old.reason === reason) continue;
     items.set(id, { id, status, ...(evidence && { evidence }), ...(seq && { seq }),
       ...(lookup && { lookup }),
       ...(optional && { optional }), ...(reason && { reason }),
-      ...(ref && { ref, receiptDigest: fingerprint }) });
+      ...(ref && { ref }), ...(fingerprint && { receiptDigest:fingerprint }) });
     changed = true;
   }
   assert(items.size <= MAX_ITEMS, `清单最多 ${MAX_ITEMS} 个对象，请按模块合并检查范围，勿截断后宣称查全`);

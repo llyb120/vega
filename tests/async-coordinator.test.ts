@@ -32,10 +32,10 @@ test("restart reconstructs an undelivered question once, never replays accepted 
     for (const w of [work, lost, done]) {
       await store.append(root.id, { role: "tool", phaseWork: w, name: "delegate", text: "accepted" });
     }
-    const stage = await store.newSession({ phaseParent: root.id, stageSource: root.id,
+    const stage = await store.newSession({ phaseParent: root.id, stageSource: root.id, taskId:root.taskId,ownerId:root.ownerId,employeeId:root.employeeId,
       phaseRole: "ui_polish_agent", phaseSeq: 1, phaseCallId: "front" });
     await store.append(stage.id, { role: "tool", name: "ask_parent", text: "which branch?" });
-    const saved = await store.newSession({ phaseParent: root.id, stageSource: root.id,
+    const saved = await store.newSession({ phaseParent: root.id, stageSource: root.id, taskId:root.taskId,ownerId:root.ownerId,employeeId:root.employeeId,
       phaseRole: "ui_polish_agent", phaseSeq: 1, phaseCallId: "done" });
     await store.save("task_brief", root.id, { phases: [{ phaseSession: saved.id, role: "ui_polish_agent",
       seq: 1, callId: "done", resultSummary: "committed before crash", status: "completed" }] });
@@ -75,7 +75,7 @@ test("old frozen coding receipts remain readable, but neither delegate nor send_
   const root = await store.newSession({...parent});
   const make = () => new AsyncCoordinator(root, 2, async () => assert.fail("coding stage started"), assert.fail, passthrough);
   try {
-    const stage = await store.newSession({stageSource:root.id, phaseParent:root.id, phaseRole:"code_agent", phaseSeq:7, phaseCallId:"old"});
+    const stage = await store.newSession({stageSource:root.id, phaseParent:root.id, taskId:root.taskId,ownerId:root.ownerId,employeeId:root.employeeId, phaseRole:"code_agent", phaseSeq:7, phaseCallId:"old"});
     const w = {id:"old-work",phase:{name:"code_agent" as const,seq:7,callId:"old"},readOnly:true,coverage:false};
     await store.append(root.id,{role:"tool",name:"delegate",phaseWork:w,text:"accepted"});
     await store.append(stage.id,{role:"tool",name:"ask_parent",text:"old question"});
@@ -268,4 +268,34 @@ test("isolated pending workers resume after the extended CDP cooldown without a 
     await drain();
     assert.deepEqual(started, ["a", "b"]);
   } finally { release(); await coordinator.close(); }
+});
+
+test("accepted history-only gap batch interrupted at startup does not redispatch or lose its fence",async()=>{
+  const store=await Store.open(":memory:");
+  try{
+    const root=await store.newSession({...parent});
+    const child=await store.phaseStage(root,"browser_agent","computer","p/vision",4,"original");
+    const make=()=>new AsyncCoordinator(root,2,async()=>{throw Error("interrupted supplement was replayed");},assert.fail,passthrough);
+    const old={id:"w-history",phase:{name:"browser_agent" as const,seq:4,callId:"original"},
+      readOnly:false,coverage:false,stage:child.id};
+    const key="B-history";
+    const w={...old,phase:{...old.phase,seq:9,callId:"history-gap"},gapBatch:{key,source:child.id}};
+    // The accepted continuation was committed but the process stopped before
+    // its completion; restoration must never replay that accepted operation.
+    await store.append(root.id,{role:"tool",name:"send_message",phaseWork:w,text:"accepted"});
+    await store.append(root.id,{role:"user",phaseWork:old,text:"original result"});
+    // Rewrite in chronological order: latest receipt pending.
+    await store.append(root.id,{role:"tool",name:"send_message",phaseWork:w,text:"accepted"});
+    child.phaseSeq=9;child.phaseCallId="history-gap";
+    child.phaseRuns!.push({seq:9,callId:"history-gap",startedAt:9,resumed:true,startMsgSeq:1,gapReviewOnly:true});
+    await store.saveSession(child);
+    const restored=make();await restored.restore(store);
+    const events:Message[]=[];await restored.flush(store,row=>events.push(row));
+    assert.equal(events.length,1);assert.match(events[0].text!,/interrupted/);
+    assert.equal((await store.session(child.id)).phaseRuns!.at(-1)!.gapReviewOnly,true);
+    const duplicate=restored.accept({name:"send_message",id:"duplicate",arguments:{target:old.id,gapBatch:key}},
+      {key,source:child.id,target:old.id,message:"核对现有材料"});
+    assert.equal(duplicate.value.status,"already_requested");
+    assert(!restored.busy);
+  }finally{await store.close();}
 });

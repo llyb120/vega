@@ -3,21 +3,21 @@
 import type { Proof } from "./delivery-review";
 import { isSource } from "./delivery-evidence";
 
-export type AppendSeal = { version: 1; question: string; count: number; old: string; pages: string };
+export type AppendSeal = { version: 2; question:string; observations:[string,string][]; pages:string; bodies:string[] };
 type Hash = (v: unknown) => string;
 
-// MVP: one current-frame chronology, only well-identified file reads or direct
+// Current-frame chronologies, only well-identified file reads or direct
 // browser captures. Writes, expert summary records and ambiguous paths/states
 // fall through to the normal gate. An origin or filename match is deliberately
 // conservative: same URL does not imply same rendered state.
 function resource(p: Proof, raw: Map<Proof,string>) {
-  if (!isSource(p) || p.navigationError || !/^main#[1-9]\d*$/.test(p.ref)) return;
+  if (!isSource(p) || p.navigationError || !/^[-\w]+#[1-9]\d*$/.test(p.ref)) return;
   if (p.tool === "read") {
     const path = p.target;
     if (!path || path.length >= 160 || /[\x00-\x1f…]/u.test(path)) return;
     const name = path.replace(/\\/g, "/").split("/").pop()?.normalize("NFC").toLowerCase();
     if (name && name !== "." && name !== "..") return "file:" + name;
-  } else if (p.tool === "browser_view" || p.tool === "browser_eval") {
+  } else if (p.tool === "browser_view" || p.tool === "browser_eval" || p.tool === "browser_act" || p.tool === "browser_tabs") {
     try {
       const data = JSON.parse(raw.get(p) || "");
       if (typeof data.url !== "string" || !/^https?:\/\//i.test(data.url) || data.viewError ||
@@ -27,31 +27,37 @@ function resource(p: Proof, raw: Map<Proof,string>) {
   }
 }
 
-export function sealAppend(question: string, sections: unknown, proofs: Proof[],
-  fingerprints: Map<Proof,string>, raw: Map<Proof,string>, hash: Hash): AppendSeal | undefined {
-  if (!proofs.length || proofs.length > 256 || !proofs.every(p => resource(p,raw))) return;
-  return {version:1,question,count:proofs.length,old:hash(proofs.map(p=>fingerprints.get(p))),pages:hash(sections)};
+export function sealAppend(question:string, sections:unknown, proofs:Proof[],
+  fingerprints:Map<Proof,string>, raw:Map<Proof,string>, hash:Hash, bodies:string[]): AppendSeal|undefined {
+  if (!proofs.length || proofs.length>256 || !proofs.every(p=>resource(p,raw))) return;
+  return {version:2,question,observations:proofs.map(p=>[p.ref,fingerprints.get(p)!]),pages:hash(sections),bodies};
 }
-
-export function appendSources(seal: AppendSeal | undefined, question: string, sections: unknown,
-  proofs: Proof[], fingerprints: Map<Proof,string>, raw: Map<Proof,string>, hash: Hash) {
-  if (!seal || seal.version !== 1 || seal.question !== question || !Number.isSafeInteger(seal.count) ||
-      seal.count < 1 || seal.count > 256 || proofs.length <= seal.count || proofs.length > seal.count + 4 ||
-      seal.pages !== hash(sections)) return;
-  const before = proofs.slice(0,seal.count), added = proofs.slice(seal.count);
-  if (seal.old !== hash(before.map(p=>fingerprints.get(p)))) return;
-  const seen = new Set(before.map(p=>resource(p,raw)));
-  const last = Number(before.at(-1)!.ref.split("#")[1]);
-  let bytes = 0;
-  for (const p of added) {
-    const id = resource(p,raw), txt = raw.get(p);
-    if (!id || seen.has(id) || Number(p.ref.split("#")[1]) <= last || !txt ||
-        (bytes += txt.length) > 8000 || txt.length > 4000) return;
+export function appendSources(seal:AppendSeal|undefined, question:string, sections:unknown,
+  proofs:Proof[], fingerprints:Map<Proof,string>, raw:Map<Proof,string>, hash:Hash) {
+  if (!seal || seal.version!==2 || seal.question!==question || !Array.isArray(seal.observations) ||
+      seal.observations.length<1 || seal.observations.length>256 || proofs.length<seal.observations.length ||
+      proofs.length>seal.observations.length+4 || seal.pages!==hash(sections) || !Array.isArray(seal.bodies)) return;
+  const old=new Map(seal.observations);
+  if(old.size!==seal.observations.length) return;
+  const before=proofs.filter(p=>old.has(p.ref)), added=proofs.filter(p=>!old.has(p.ref));
+  if(before.length!==old.size || before.some(p=>old.get(p.ref)!==fingerprints.get(p) || !resource(p,raw))) return;
+  const seen=new Set(before.map(p=>resource(p,raw)));
+  const cuts=new Map<string,number>();
+  for(const p of before) {
+    const [source,seq]=p.ref.split("#");
+    cuts.set(source,Math.max(cuts.get(source)||0,Number(seq)));
+  }
+  let bytes=0;
+  for(const p of added) {
+    const id=resource(p,raw),txt=raw.get(p),[source,seq]=p.ref.split("#");
+    // A new independently assigned phase changes the question seal; otherwise
+    // source membership must already have been authenticated by the caller.
+    if(!id || seen.has(id) || !cuts.has(source) || Number(seq)<=cuts.get(source)! ||
+      !txt || (bytes+=txt.length)>8000 || txt.length>4000) return;
     seen.add(id);
   }
   return added;
 }
-
 // The last judge must be able to see a contradictory number buried anywhere.
 // All text is provided, not a summary or a lexical-match sample. Compact only
 // exact duplicate lines and consecutive identical line IDs (including blanks).

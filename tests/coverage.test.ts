@@ -688,3 +688,146 @@ test("one shared browser phase drains two lookups, publishes both original recei
   assert.equal(snapshots[0].mainCoverage.verified, 2);
   for (const { ref } of inventory.items) assert(ref && snapshots[0].receipts.some((r: any) => r.ref === ref));
 });
+
+test("one same-frame expert batch reuses current browser/UI/main originals and survives restart without redispatch", async t=>{
+  const {engine,store}=await fixture(t);
+  const {AsyncCoordinator}=await import("../server/core/async-coordinator");
+  const {DeliveryReview,receipts}=await import("../server/core/delivery-review");
+  const {recordPhaseInBrief}=await import("../server/core/phase-context");
+  const {locateGaps}=await import("../server/core/review-gaps");
+  const root=await store.newSession({taskId:"evidence-v2",employeeId:"bot",ownerId:"alice",asyncCoordinator:true,
+    phaseToolsFrozen:["browser_agent","ui_polish_agent"],scene:"lightweight",model:"p/light"});
+  const task:Task={id:root.taskId!,workSession:root.id,status:"running",revision:1,text:"核实结算单位和布局条件",
+    profile:"lightweight",createdAt:1,cwd:root.cwd,owner:{name:"alice",token:"alice"}};
+  const save=()=>store.putEmployeeTask("bot",task.id,true,1,JSON.stringify(task));
+  await save();
+  (engine as any).employeeFor=async()=>({findTask:async()=>task});
+  const signal=new AbortController().signal;
+  const executions:any[]=[];
+  const make=()=>new AsyncCoordinator(root,2,async call=>{
+    executions.push(call.arguments);
+    return {outcome:{value:{status:"completed",result:"原始回执中尚缺单位"}},stageId:call.arguments.resumePhase};
+  },assert.fail,s=>s);
+  const original=make();original.seq=10;
+  const w=original.accept({id:"browser-initial",name:"delegate",arguments:{scene:"computer",task:"核对原表",scope:"settlement"}}).phaseWork!;
+  const browser=await store.phaseStage(root,"browser_agent","computer","p/vision",10,"browser-initial");
+  const ui=await store.phaseStage(root,"ui_polish_agent","ui_polish","p/vision",11,"ui-initial");
+  for(const stage of [browser,ui]) await recordPhaseInBrief(store,root.id,{phaseSession:stage.id,role:stage.phaseRole!,
+    seq:stage.phaseSeq!,callId:stage.phaseCallId,status:"completed",task:"核对",result:"已阅读"});
+  const mk=async(stage:string,name:string,text:string)=>await store.append(stage,{role:"tool",name,text});
+  const b=await mk(browser.id,"browser_eval",JSON.stringify({url:"https://example.test/settle",text:"settlement currency label and settlement effective date"}));
+  const u=await mk(ui.id,"ui_inspect_styles",JSON.stringify({url:"https://example.test/layout",text:"layout content width 640px"}));
+  const m=await mk(root.id,"read","original ledger footer");
+  const hidden=await store.append(browser.id,{role:"tool",name:"browser_eval",text:"private footer",privateResultRef:"private"});
+  await mk(browser.id,"task_complete","summary not original");
+  await store.append(root.id,{role:"user",phaseWork:{...w,stage:browser.id},phaseObservation:true as any,text:"结果"});
+  const co=make();await co.restore(store);
+  const tools=await Tools.create(engine,root,await engine.config(),signal,()=>{});
+  tools.coordinator=co;
+  const model=await engine.catalog.resolve(await engine.config(),"p/light");
+  const exec=(id:string,name:string,args:Record<string,any>)=>tools.execute({id,name,arguments:args},model);
+  const indexed=(await exec("evidence","task_brief",{op:"evidence"})).value.items;
+  const browserRef=browser.id+"#"+b.seq,uiRef=ui.id+"#"+u.seq,mainRef="main#"+m.seq;
+  assert(indexed.some((p:any)=>p.ref===browserRef));
+  assert(indexed.some((p:any)=>p.ref===uiRef));
+  assert(indexed.some((p:any)=>p.ref===mainRef));
+  assert(!indexed.some((p:any)=>p.ref===browser.id+"#"+hidden.seq));
+  await assert.rejects(mainCoverage(store,root,task,{items:[{id:"foreign",status:"verified",ref:"another#2",evidence:"layout content width 640px"}]}));
+  const coverage=await mainCoverage(store,root,task,{items:[
+    {id:"unit",status:"verified",evidence:"settlement currency label",ref:browserRef},
+    {id:"layout",status:"verified",evidence:"layout content width 640px",ref:uiRef},
+    {id:"footer",status:"verified",evidence:"original ledger footer",ref:mainRef}
+  ],review:"核对当前要求"});
+  assert(coverage.items.every(item=>item.ref&&item.receiptDigest));
+  let audits=0;
+  const review=new DeliveryReview(store,root,signal,async input=>{
+    audits++;const packet=fixturePacket(input);
+    assert.equal(packet.mainCoverage.verified,3);
+    for(const ref of [browserRef,uiRef,mainRef]) assert(packet.receipts.some((r:any)=>r.ref===ref));
+    return fixtureReview(input,{passed:true,basis:"receipts",refs:[browserRef,uiRef,mainRef],missing:[]});
+  },new Redactor(),"audit");
+  const outcome=await review.check(task,await store.messages(root.id),{body:"核实原表、布局和页脚",summary:"已查原表",evidence:[browserRef,uiRef,mainRef].join(" "),files:[],waived:[]});
+  assert(outcome.passed,JSON.stringify(outcome));assert.equal(audits,1);
+  const raw=new Map(),proof=receipts(await store.messages(browser.id),browser.id,0,raw,[]).filter(p=>p.ref===browserRef);
+  const gaps=["核实「settlement currency label」的单位","核实「settlement effective date」的日期"];
+  const list=locateGaps(root.id,gaps,gaps.join("\n"),proof,raw,new Redactor(),[],new Map([[browser.id,w.id]]));
+  // One receipt can anchor multiple independent missing facts. Explicit
+  // candidates must be bound to the live refusal and the current task version.
+  const batch=list.batches[0]; assert(batch && batch.workId===w.id);
+  task.reviewFailures={scope:"fixture",count:1,trackedGaps:list.items.map(i=>({id:i.id,status:i.status})),
+    gapRevision:1,gapCycle:0};
+  await save();
+  await store.append(root.id,{role:"tool",name:"task_complete",text:JSON.stringify({code:"delivery_evidence_missing",missing:gaps,gapList:list})});
+  const bad={target:w.id,gapBatch:batch.id,message:"arbitrary operation"};
+  await assert.rejects(exec("bad","send_message",bad));
+  const send=await exec("batch","send_message",{target:w.id,gapBatch:batch.id});
+  assert.equal(send.value.status,"accepted");assert.equal(send.phaseWork!.stage,browser.id);
+  assert.equal((await exec("same","send_message",{target:w.id,gapBatch:batch.id})).value.status,"already_requested");
+  await store.append(root.id,{role:"tool",name:"send_message",phaseWork:send.phaseWork,text:"accepted"});
+  co.launch();
+  await co.wait({steer:[]},signal); await co.flush(store,()=>{});
+  assert.equal(executions.length,1);assert.equal(executions[0].resumePhase,browser.id);
+  assert.equal(executions[0].hostGapReview,true);
+  assert(executions[0].task.includes("仅阅读和核对") && executions[0].task.includes("settlement"));
+  const after=make();await after.restore(store);tools.coordinator=after;
+  assert.equal((await exec("restart","send_message",{target:w.id,gapBatch:batch.id})).value.status,"already_requested");
+  task.revision=2; await save();
+  await assert.rejects(exec("stale","send_message",{target:w.id,gapBatch:batch.id}));
+  assert.equal(executions.length,1);
+  assert.equal((await store.sessionsByStageSource(root.id)).length,2);
+  // A process restart may enter Tools.create without a phaseOpts object.
+  // The durable phase-run marker must suppress MCP initialization as well.
+  ui.phaseRuns!.at(-1)!.gapReviewOnly=true;await store.saveSession(ui);
+  const formerMcp=engine.mcpFor;let mcpCalls=0;
+  engine.mcpFor=async(...args:Parameters<typeof formerMcp>)=>{mcpCalls++;return formerMcp.apply(engine,args);};
+  const readonlyTools=await Tools.create(engine,await store.session(ui.id),await engine.config(),signal,()=>{});
+  assert(readonlyTools.gapReviewOnly);assert.equal(mcpCalls,0);
+  assert(!(await readonlyTools.definitions()).some(d=>["browser_act","browser_eval","write","bash","delegate","send_message"].includes(d.name)));
+  for(const name of ["browser_act","browser_eval","write","bash","delegate","send_message"])
+    await assert.rejects(readonlyTools.execute({id:"blocked",name,arguments:{}},model),/只读已有/);
+  await assert.rejects(readonlyTools.execute({id:"blocked",name:"task_brief",arguments:{op:"set",key:"unexpected",content:"unexpected"}},model),/只读已有/);
+  await assert.rejects(readonlyTools.execute({id:"blocked",name:"recall",arguments:{scope:"parent"}},model),/只读已有/);
+  await assert.rejects(readonlyTools.execute({id:"blocked",name:"phase_context",arguments:{op:"read_phase",phaseSession:browser.id}},model),/只读已有/);
+});
+
+test("frame evidence rejects same-owner same-task experts from another viewer, group or source, before model review",async t=>{
+  const {engine,store}=await fixture(t);
+  const {frameEvidenceSources,recordPhaseInBrief}=await import("../server/core/phase-context");
+  const {DeliveryReview}=await import("../server/core/delivery-review");
+  const root=await store.newSession({ownerId:"alice",employeeId:"shared-bot",taskId:"shared-task",
+    groupId:"room",taskGroupId:"room-thread",botUserId:"viewer-a",asyncCoordinator:true});
+  const task:Task={id:root.taskId!,workSession:root.id,status:"running",createdAt:1,cwd:root.cwd,
+    profile:"lightweight",text:"核对原始证据",owner:{name:"alice",token:"alice"}};
+  await store.putEmployeeTask(root.employeeId!,task.id,true,1,JSON.stringify(task));
+  const sources=[];
+  for(const [i,override] of [{},{groupId:"other-room"},{taskGroupId:"other-thread"},{botUserId:"viewer-b"},
+    {stageSource:"other-root"},{stageSource:undefined},{botUserId:undefined}].entries()){
+    const child=await store.phaseStage(root,i%2?"browser_agent":"ui_polish_agent",i%2?"computer":"ui_polish","p/vision",i+1,"call-"+i);
+    assert.equal(child.botUserId,root.botUserId);
+    Object.assign(child,override);await store.saveSession(child);
+    await store.append(child.id,{role:"tool",name:"browser_eval",text:"private synthetic observation "+i});
+    await recordPhaseInBrief(store,root.id,{phaseSession:child.id,role:child.phaseRole!,seq:i+1,callId:"call-"+i,
+      status:"completed",task:"read",result:"complete"});
+    sources.push(child.id);
+  }
+  assert.deepEqual((await frameEvidenceSources(store,root,task)).map(s=>s.id).sort(),["main",sources[0]].sort());
+  await assert.rejects(frameEvidenceSources(store,{...root,botUserId:"viewer-b"},task));
+  (engine as any).employeeFor=async()=>({findTask:async()=>task});
+  for(const id of sources.slice(1)){
+    const tools=await Tools.create(engine,await store.session(id),await engine.config(),new AbortController().signal,()=>{});
+    await assert.rejects(tools.execute({id:"foreign",name:"task_brief",arguments:{op:"evidence"}},await engine.catalog.resolve(await engine.config(),"p/vision")),/任务会话已变化/);
+  }
+  for(const ref of sources.slice(1).map(id=>id+"#1"))
+    await assert.rejects(mainCoverage(store,root,task,{items:[{id:"blocked",status:"verified",ref,evidence:"private synthetic observation"}]}));
+  await mainCoverage(store,root,task,{items:[{id:"allowed",status:"verified",ref:sources[0]+"#1",evidence:"private synthetic observation 0"}],review:"检查"});
+  let calls=0;
+  const review=new DeliveryReview(store,root,new AbortController().signal,async()=>{calls++;throw Error("foreign receipt reached auditor");},new Redactor(),"audit");
+  const result=await review.check(task,await store.messages(root.id),{summary:"已查",body:"已查",evidence:sources[1]+"#1",files:[],waived:[]});
+  assert(!result.passed);assert.equal(calls,0);assert.match(result.missing.join(" "),/缺少可核实的本轮专家会话/);
+  // Genuine old unshared records with phaseParent and legacy brief metadata remain usable.
+  const legacy=await store.newSession({ownerId:"alice",employeeId:"private-bot",taskId:"legacy-task",asyncCoordinator:true});
+  const child=await store.newSession({ownerId:legacy.ownerId,employeeId:legacy.employeeId,taskId:legacy.taskId,
+    phaseParent:legacy.id,phaseRole:"browser_agent",phaseSeq:1});
+  await recordPhaseInBrief(store,legacy.id,{phaseSession:child.id,role:"browser_agent",seq:1,status:"completed",task:"旧检查",result:"已读"});
+  assert((await frameEvidenceSources(store,legacy,{...task,id:legacy.taskId!,workSession:legacy.id})).some(s=>s.id===child.id));
+});

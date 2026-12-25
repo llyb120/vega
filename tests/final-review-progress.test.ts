@@ -1049,6 +1049,18 @@ test("append-only current-frame report uses the last independent review as its g
   async function run(c:Case) {
     const {root,store,task,parent}=await fixture(t), record=recordTools(store,root);
     const web=(lang:string)=>({tab:"t",url:"https://example.test/board",text:"state "+lang});
+
+    let expert:any;
+    if(c.kind.startsWith("multi")){
+      const {recordPhaseInBrief}=await import("../server/core/phase-context");
+      for(let n=0;n<2;n++){
+        const stage=await store.newSession({taskId:root.taskId,employeeId:root.employeeId,ownerId:root.ownerId,
+          phaseParent:root.id,phaseRole:"browser_agent",phaseSeq:n+1});
+        await recordPhaseInBrief(store,root.id,{phaseSession:stage.id,role:"browser_agent",seq:n+1,status:"completed",task:"verify market "+n,result:"observed"});
+        await recordTools(store,stage)("browser_view",{tab:"t"},{tab:"t",url:"https://market"+n+".test/board",text:"quote table "+n});
+        if(n===1)expert=stage;
+      }
+    }
     const baseline=c.kind==="state" ? await record("browser_view",{tab:"t"},web("en")) :
       await record("read",{path:"quote.csv"},{text:"price, quote for 3 items"});
     root.modelTextV1=c.text ? true : undefined;
@@ -1062,12 +1074,12 @@ test("append-only current-frame report uses the last independent review as its g
       if(d) {
         assert.equal(i,8);
         assert(raw.includes("currency=USD") || raw.includes("contradiction"));
-        assert.equal(x.appendReview.prior.length,7);
+        assert.equal(x.appendReview.prior.length,c.kind==="middle"||c.kind==="head"||c.kind==="multiexpert"?6:7);
         const original = x.appendReview.priorText;
         const recovered = original.pages.map((p:any)=>p.runs.flatMap((r:any)=>Array.isArray(r)?
           Array(r[1]).fill(original.lines[r[0]]):[original.lines[r]]).join("\n")).join("");
-        assert.equal(recovered,body.slice(0,recovered.length));
-        assert(recovered.includes("Market 3: audited quantity = 73 shares"));
+        assert.equal(recovered,proposal.body.slice(0,recovered.length));
+        assert(/Market 3: (?:audited|revised) quantity = 73 shares/.test(recovered));
         assert(!raw.includes("contradiction") || recovered.includes("73 shares"));
       }
       const ok = i!==8 || pass>0 && c.kind!=="irrelevant" && c.kind!=="same" && c.kind!=="replay" && c.kind!=="conflict";
@@ -1087,11 +1099,16 @@ test("append-only current-frame report uses the last independent review as its g
     assert(seal.append,"missing seal "+JSON.stringify(seal).slice(0,180));
     await store.append(root.id,{role:"tool",name:"task_complete",text:JSON.stringify({code:"delivery_evidence_missing",missing:initial.missing})});
     if(c.kind==="full") await review.invalidateProgress();
-    if(c.kind==="state") addition=await record("browser_view",{tab:"t"},web("zh"));
-    else if(c.kind!=="same") addition=await record("read",{path:c.kind==="replay"?"quote.csv":"settlement-unit.csv"},
+    if(expert){
+      const r=await recordTools(store,expert)("browser_view",{tab:"t"},{tab:"t",url:c.kind==="multi-state"?
+        "https://market1.test/board":"https://settlement.test/currency",text:"currency=USD; explicitly observed current market 1"});
+      addition=expert.id+"#"+r.split("#")[1];
+    } else if(c.kind==="state") addition=await record("browser_view",{tab:"t"},web("zh"));
+    else if(c.kind!=="same" && c.kind!=="same-restart") addition=await record("read",{path:c.kind==="replay"?"quote.csv":"settlement-unit.csv"},
       {text:c.kind==="replay"?"price, quote for 3 items":c.kind==="irrelevant"?"currency=USD for unrelated instrument":
         c.kind==="conflict"?"contradiction: Market 3 audited quantity = 0 shares; currency=USD":"currency=USD for the 3 original items"});
     if(c.kind==="head") proposal.body="Q"+proposal.body.slice(1);
+    if(c.kind==="middle"||c.kind==="multiexpert") proposal.body=proposal.body.replace("Market 3: audited quantity","Market 3: revised quantity");
     if(c.kind==="tail") proposal.body+="; now confirmed";
     if(c.kind==="requirement") task.text+=" and compare all providers";
     if(c.kind==="attachment") (proposal as any).files=[{name:"new.txt",size:3,sha256:"new",text:"new"}];
@@ -1110,7 +1127,10 @@ test("append-only current-frame report uses the last independent review as its g
   t.diagnostic("synthetic 8-section retry: "+JSON.stringify({fast:[fast.calls,fast.chars],full:[slow.calls,slow.chars]})+" (requests/initial characters; not latency)");
   await run({kind:"tail",count:1});
   await run({kind:"text",count:1,text:true});
-  await run({kind:"head",count:8});
+  await run({kind:"head",count:2});
+  await run({kind:"middle",count:2});
+  await run({kind:"multiexpert",count:2});
+  await run({kind:"multi-state",count:8});
   await run({kind:"state",count:8});
   await run({kind:"requirement",count:8});
   await run({kind:"attachment",count:8});
@@ -1118,11 +1138,12 @@ test("append-only current-frame report uses the last independent review as its g
   await run({kind:"nomarker",count:9});
   await run({kind:"conflict",count:9,result:false});
   await run({kind:"same",count:0,result:false});
+  await run({kind:"same-restart",count:0,result:false});
   await run({kind:"replay",count:0,result:false});
 });
 
 test("gap candidates stay scoped, printed once per source batch and never count as validation", async()=>{
-  const {locateGaps,trackGapStatus}=await import("../server/core/review-gaps");
+  const {locateGaps,trackGapStatus,planGapContinuation}=await import("../server/core/review-gaps");
   const mk=(ref:string,id:string,ok=true)=>({ref,tool:"read",ok,result:"invoice currency baseline",covers:[{id}]});
   const proofs=[mk("client-123#1","invoice.active"),mk("client-123#2","invoice.active"),
     mk("client-123#3","invoice.closed"),mk("client-123#4","invoice.active",false)];
@@ -1135,8 +1156,14 @@ test("gap candidates stay scoped, printed once per source batch and never count 
   assert.deepEqual(gaps.items[0].fields,["invoice currency"]);
   assert.notEqual(gaps.items[0].id,gaps.items[1].id);
   assert.equal(gaps.items[2].status,"not_located");
-  assert.deepEqual(gaps.batches,[{source:"client-123",workId:"work7",refs:["client-123#1","client-123#2"],
+  assert.deepEqual(gaps.batches.map(({id,fingerprints,...batch})=>batch),[{source:"client-123",workId:"work7",refs:["client-123#1","client-123#2"],
     gaps:[gaps.items[0].id,gaps.items[1].id]}]);
+  const batch=gaps.batches[0],open=new Set(gaps.items.map(i=>i.id)),current=new Map(proofs.map(p=>[p.ref,p.result]));
+  const plan=planGapContinuation(gaps,[gap1,gap2,"无名缺口"],batch.id!,"work7","client-123",current,open)!;
+  assert(plan.message.includes(gap1) && plan.message.includes(gap2));
+  assert(!planGapContinuation(gaps,[gap1,gap2],batch.id!,"foreign","client-123",current,open));
+  current.set("client-123#1","state changed");
+  assert(!planGapContinuation(gaps,[gap1,gap2],batch.id!,"work7","client-123",current,open));
   assert.equal(inspect([gap2,gap1+"。"]).items[1].id,gaps.items[0].id);
   assert.notEqual(inspect([gap1],"f2").items[0].id,gaps.items[0].id);
   const separate=inspect(["PR #42 缺字段","PR #52 缺字段","还需 1.5 mg","还需 15 mg"]).items;

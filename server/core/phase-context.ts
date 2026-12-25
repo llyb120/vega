@@ -1,3 +1,5 @@
+import { scopedFramePhase } from "./frame-evidence";
+import { indexedReceipt, originalFrameRows } from "./frame-receipt-index";
 import { scheduleRules } from "../../shared/schedule-supplements";
 import { hostQuestionPacket, projectHostReceipt } from "./model-receipt";
 import { renderModelText, usesModelText } from "./model-protocol";
@@ -214,29 +216,43 @@ export const coverageCycle = (taskId?: string, task?: Task) =>
 
 // Use the host's current phase ledger, not the ids or summaries supplied by a model.
 // Reading the original rows on demand also respects retirement and checkpoint fences.
-export async function browserEvidenceSources(store: Store, root: Session, task: Task, wanted?: Set<string>) {
+export async function frameEvidenceSources(store: Store, root: Session, task: Task, wanted?: Set<string>, mainAndUi=true) {
   assert(root.asyncCoordinator && !root.phaseRole && root.id === task.workSession && root.taskId === task.id,
     "任务会话已变化");
+  const live=await store.session(root.id);
+  assert(!live.phaseParent && !live.stageSource && live.taskId===root.taskId && live.ownerId===root.ownerId &&
+    live.employeeId===root.employeeId && live.groupId===root.groupId && live.taskGroupId===root.taskGroupId &&
+    live.botUserId===root.botUserId && live.checkpointSeq===root.checkpointSeq,"任务会话已变化");
   const boundary = Math.max(task.cycleBoundarySeq || 0, root.checkpointSeq || 0);
   const brief = await loadTaskBrief(store, root.id);
-  const phases = brief.phases.filter(p => p.role === "browser_agent" && p.seq > boundary &&
+  const phases = brief.phases.filter(p => (p.role === "browser_agent" || mainAndUi && p.role === "ui_polish_agent") && p.seq > boundary &&
     p.status === "completed" && !p.checkpointed && p.verificationStatus !== "unverified" &&
     (!wanted || wanted.has(p.phaseSession)));
   const sources = await Promise.all(phases.map(async p => {
     const stage = await store.session(p.phaseSession).catch(() => undefined);
-    if (!stage || stage.phaseParent !== root.id || stage.taskId !== task.id || stage.phaseRole !== p.role ||
-        stage.ownerId !== root.ownerId || stage.employeeId !== root.employeeId || stage.phaseSeq !== p.seq ||
+    if (!stage || !scopedFramePhase(root,stage,true) || stage.taskId !== task.id || stage.phaseRole !== p.role || stage.phaseSeq !== p.seq ||
         stage.phaseCallId !== p.callId || stage.turnInProgress) return;
+    if ((await retiredContext(store,stage.id))?.whole) return;
     const first = stage.phaseRuns?.find(r => r.seq > boundary);
     if (stage.phaseRuns?.length && !first) return;
     const after = Math.max((first?.startMsgSeq || 1) - 1, stage.checkpointSeq || 0);
     const rows = (await readRows(store, stage.id)).filter(row => (row.seq || 0) > after);
     const coverage = (await loadTaskBrief(store, stage.id)).coverage;
+    const current=await store.session(stage.id).catch(()=>undefined);
+    if(!current || !scopedFramePhase(root,current,true) || current.phaseRole!==stage.phaseRole ||
+      current.phaseSeq!==stage.phaseSeq || current.phaseCallId!==stage.phaseCallId || current.turnInProgress) return;
     return { id: stage.id, rows, items: coverage?.cycle === coverageCycle(task.id, task) ? coverage.items : [] };
   }));
-  return sources.filter(s => s !== undefined);
+  const out=sources.filter(s=>s!==undefined);
+  if(mainAndUi && (!wanted || wanted.has("main")) && !(await retiredContext(store,root.id))?.whole)
+    out.unshift({id:"main",rows:(await readRows(store,root.id)).filter(r=>(r.seq||0)>boundary),
+      items:brief.coverage?.cycle===coverageCycle(task.id,task)?brief.coverage.items:[]});
+  return out;
 }
 
+export async function browserEvidenceSources(store:Store,root:Session,task:Task,wanted?:Set<string>) {
+  return frameEvidenceSources(store,root,task,wanted,false);
+}
 // Phase receipts and notes can arrive during verification. Only merge the delta under the transaction.
 export async function mainCoverage(store: Store, session: Session, task: Task, delta?: Obj,
   assignments?: ReadonlyMap<string, CoverageItem>) {
@@ -246,10 +262,11 @@ export async function mainCoverage(store: Store, session: Session, task: Task, d
   const refs = new Set<string>(items.flatMap(i => typeof i?.ref === "string" ? [i.ref] : []));
   const shared = new Map<string, Readonly<Message>>();
   if (refs.size) {
-    const stages = await browserEvidenceSources(store, session, task, new Set([...refs].map(ref => ref.split("#")[0])));
-    for (const stage of stages) for (const row of stage.rows) {
+    const stages = await frameEvidenceSources(store,session,task,new Set([...refs].map(ref=>ref.split("#")[0])),
+      task.workKind!=="coding");
+    for (const stage of stages) for (const row of originalFrameRows(stage.rows)) {
       const ref = stage.id + "#" + row.seq;
-      if (refs.has(ref) && row.name?.startsWith("browser_")) shared.set(ref, row);
+      if (refs.has(ref) && (indexedReceipt(row) || task.workKind==="coding" && row.name?.startsWith("browser_"))) shared.set(ref,row);
     }
   }
   const cycle = coverageCycle(session.taskId, task);

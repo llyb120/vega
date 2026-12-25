@@ -382,7 +382,7 @@ export type Task = Obj & TaskChainFields & {
   replyRepair?: { scope: string; attempts: number; best: number; stalled: number };
   reviewFailures?: {
     scope: string; count: number; repeats?: number;
-    issueScope?: string; issues?: { key: string; unchanged: number }[]; trackedGaps?: {id:string;status:string}[];
+    issueScope?: string; issues?: { key: string; unchanged: number }[]; trackedGaps?: {id:string;status:string}[]; gapRevision?:number; gapSupplement?:string; gapCycle?:number;
   };
   waitStreak?: number;
   /** Monotonic task_wait deferral count for this run (never reset by task_progress). */
@@ -5510,7 +5510,7 @@ export class Employee {
                       });
                       const trackedGaps = "gapList" in verdict && verdict.gapList ?
                         trackGapStatus(t.reviewFailures?.issueScope===issueScope ? t.reviewFailures.trackedGaps||[] : [],verdict.gapList) : undefined;
-                      t.reviewFailures = { scope: failureScope, count, repeats, issueScope, issues, ...(trackedGaps && {trackedGaps}) };
+                      t.reviewFailures = { scope: failureScope, count, repeats, issueScope, issues, ...(trackedGaps && {trackedGaps,gapRevision:t.revision,gapSupplement:t.lastSupplement,gapCycle:t.cycleBoundarySeq||0}) };
                       const holding = count >= 3 || repeats >= 2 || issues.some(item => item.unchanged >= 2);
                       // Persist the offered version and its source-chat notification atomically.
                       // No raw draft or undocumented worker assertion can become a receipt.
@@ -5644,7 +5644,7 @@ export class Employee {
                         ? "第 " + verdict.retractable.join("、") + " 项涉及额外断言，若非用户要求，优先撤回或标为未确认。" : "") +
                       ("basis" in verdict && (verdict.basis === "answer" || verdict.retractable?.length === verdict.missing.length)
                         ? "只修正正文和摘要中不准确的说法，引用新正文。不要重跑已经完成的操作。"
-                        : ("gapList" in verdict && verdict.gapList ? "gapList 为本帧缺口清单。按 batches 批读现有原始回执，不是通过证明。not_located 不等于事实不存在；确实还缺才按同一来源合批补查，有 workId 时续用原专家，不新开任务。只改受影响的正文，不重写已核实段落。" : "") + "先查已有原始结果并引用编号。按缺口逐项比对对象、版本和实际结果，确实缺失时只补授权范围内的最小核查，不重复写入或重新派单。") +
+                        : ("gapList" in verdict && verdict.gapList ? "gapList 为本帧缺口清单。按 batches 批读现有原始回执，不是通过证明。not_located 不等于事实不存在；有 workId 的批次可用 send_message(target=workId,gapBatch=id) 宿主自动合批原专家核对已取回执并去重；确实还缺才在用户授权范围内按同一对象合批补查，不新开任务。只改受影响的正文，不重写已核实段落。" : "") + "先查已有原始结果并引用编号。按缺口逐项比对对象、版本和实际结果，确实缺失时只补授权范围内的最小核查，不重复写入或重新派单。") +
                       "撤回断言须同步修正正文与摘要，仅改 caveats 无效。不得省略用户要求。不要询问是否继续补证，真正缺少用户决策、信息或权限时再具体提问。" +
                       ("cached" in verdict && verdict.cached ? "本次复用了上次结论。请引用尚未展示的原始结果编号（如 m00042 或 main#42），或直接修正正文，勿反复提交相同内容。" : "") } };
                 } else {

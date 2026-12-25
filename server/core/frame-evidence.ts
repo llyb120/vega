@@ -18,3 +18,17 @@ export function framePinnedCommits(task: {text:string;answer?:unknown}) {
   return new Set((task.text+"\n"+(typeof task.answer==="string" ? task.answer : "")).toLowerCase()
     .match(/\b(?:[a-f0-9]{64}|[a-f0-9]{40})\b/g) || []);
 }
+
+/** Exact host session/viewer linkage, never inferred from model text or a URL.
+ * Old unshared phases may have only phaseParent. A legacy fallback is limited
+ * to that format and is never valid for shared or grouped viewers. Callers
+ * must also require the corresponding current task's persisted phase record.
+ */
+export function scopedFramePhase(root:Session, child:Session, legacyUnshared=false) {
+  const source=child.stageSource===root.id ||
+    (legacyUnshared && child.stageSource===undefined && !child.phaseRuns?.length &&
+      !root.groupId && !root.taskGroupId && !root.botUserId);
+  return source && child.id!==root.id && child.phaseParent===root.id &&
+    child.taskId===root.taskId && child.employeeId===root.employeeId && child.ownerId===root.ownerId &&
+    child.groupId===root.groupId && child.taskGroupId===root.taskGroupId && child.botUserId===root.botUserId;
+}

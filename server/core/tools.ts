@@ -1,3 +1,6 @@
+import { scopedFramePhase } from "./frame-evidence";
+import { planGapContinuation, type GapList } from "./review-gaps";
+import { indexedReceipt, frameReceiptItems } from "./frame-receipt-index";
 import { reviewAnswer } from "./review-input";
 import { scheduleRules, standingAnswer } from "../../shared/schedule-supplements";
 import { renderModelText, usesModelText } from "./model-protocol";
@@ -138,7 +141,7 @@ import {
   recallAcrossScope,
   searchAcrossScope,
   templateBriefKey,
-  browserEvidenceSources, mainCoverage, upsertTaskBriefNote,
+  frameEvidenceSources, mainCoverage, upsertTaskBriefNote,
 } from "./phase-context";
 import { EVIDENCE_LIMIT, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH } from "./coverage";
 import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode } from "./config";
@@ -406,7 +409,7 @@ export function markdownHasInternalImages(name: string, data: Buffer): boolean {
 }
 import type { Config, Model } from "./config";
 import type { Tool } from "./provider";
-import { browserObservations, type DeliveryReview } from "./delivery-review";
+import { type DeliveryReview } from "./delivery-review";
 import { REVIEW_RETRY_KIND, type ReviewRetryPointer } from "./delivery-versions";
 import { ROLES } from "./task-advisors";
 import { MAIN_OWNS_CODING, SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
@@ -546,6 +549,7 @@ export function sessionExposesMcp(session: Pick<Session, "employeeId" | "taskId"
   return true;
 }
 
+const GAP_REVIEW_TOOLS = new Set(["phase_context","task_brief","recall","search_context","context_budget","acp_status"]);
 export class Tools {
   coverage?: PhaseCoverage;
 
@@ -575,6 +579,7 @@ export class Tools {
   actorId?: string;
   batchCalls?: Call[];
   coordinator?: AsyncCoordinator;
+  gapReviewOnly=false;
   codingGate?: CodingAdviserGate;
   deliveryReview?: DeliveryReview;
   /** Frozen at the start of the current completion batch, before the coding gate. */
@@ -625,10 +630,13 @@ export class Tools {
       && (!this.session.taskId || this.session.asyncCoordinator === true)
       && !(this.session.employeeId && !this.session.taskId);
   }
-  static async create(engine: Engine, session: Session, config: Config, signal: AbortSignal, emit: (type: string, data: any) => void) {
+  static async create(engine: Engine, session: Session, config: Config, signal: AbortSignal, emit: (type: string, data: any) => void, gapReviewOnly=false) {
     const context = await Context.open(engine.store, session.id, resolveContextMode(config), session.scene);
-    const mcp = sessionExposesMcp(session) ? await engine.mcpFor(session, config) : undefined;
-    return new Tools(engine, session, config, signal, emit, context, mcp);
+    const onlyHistory=gapReviewOnly || session.phaseRuns?.at(-1)?.gapReviewOnly===true;
+    const mcp = !onlyHistory && sessionExposesMcp(session) ? await engine.mcpFor(session, config) : undefined;
+    const tools=new Tools(engine, session, config, signal, emit, context, mcp);
+    tools.gapReviewOnly=onlyHistory;
+    return tools;
   }
   private constructor(
     public engine: Engine,
@@ -1067,6 +1075,7 @@ export class Tools {
       this.session.taskId || "",
       this.session.scene || "",
       !!this.session.relayComputer,
+      this.gapReviewOnly,
       !!this.session.localAgent,
       this.session.localPlatform || "",
       offersPhase,
@@ -1364,7 +1373,8 @@ export class Tools {
           schema("send_message", "补充事实或续做。答疑须提供原 questionId。", {
             target: { type: "string", description: "本任务 workId，普通续做只填 target 和 message，不能把 phaseSession 当成 replyTo" }, message: { type: "string", maxLength: 8000 },
             replyTo: { type: "string" }, contextRefs: contextRefsProp, continueWork: more,
-          }, ["target", "message"]),
+            gapBatch:{type:"string",description:"本帧 task_complete 返回的批次 ID；仅传 target+gapBatch，宿主合批续用原专家核对现有回执，不重复执行。"},
+          }, ["target"]),
         );
       } else for (const [scene, name, desc] of [
         ["coding", "code_agent", "委派隔离的编码专家完成大块工程任务：业务代码编写/修改、深度跨文件排错与审查、构建测试、复杂合入或多轮脚本开发（涉及需结合真实页面渲染效果排查或调优的前端样式/布局/视觉任务优先交 ui_polish_agent）；查目录/git状态/SHA/worktree/读少量文件等快速细碎检查由主控用 read/bash 直接完成，勿为此冷启动 code_agent。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅完整原文；需要续做同一领域或从中断/blocked/queued 恢复时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）挂载原文，并在 task 中写清本轮目标、条目范围、授权边界与校验标准（不含凭据）；仅跨独立仓库/worktree 或边界隔离的前后端模块才同批并发最多 2 个 code_agent（同轮默认并发上限 2，超出自动排队）；同仓库/同目录/同批文件的只读取证与源码分析严禁拆成多路 code_agent，优先由单个 code_agent 用 polaris、并行 read 或批处理脚本几轮扫完，勿把已授权流程逐级切碎；完成后返回结论与宿主核验的文件/命令 evidence。"],
@@ -1438,7 +1448,7 @@ export class Tools {
               ...(this.session.asyncCoordinator ? ["evidence"] : []),
             ] },
             ...(this.session.asyncCoordinator && {
-              query: { type: "string", description: "op=evidence 按专家回执 ref、检查项、网址或原文筛选本轮浏览器证据。省略则分页查看全部索引。" },
+              query: { type: "string", description: "op=evidence 按专家回执 ref、检查项、网址或原文筛选本轮主会话、浏览器与 UI 原始观察。省略则分页查看全部索引。" },
               offset: { type: "integer", minimum: 0 },
             }),
             ...(hasCoverage ? {
@@ -1544,6 +1554,7 @@ export class Tools {
           command:{type:"string",enum:[...this.session.novaChecks!]},
         }, ["command"]));
     }
+    if(this.gapReviewOnly) result=result.filter(d=>GAP_REVIEW_TOOLS.has(d.name));
     deepFreeze(result);
     this.defsCache = { key: cacheKey, defs: result };
     return result;
@@ -1907,6 +1918,11 @@ export class Tools {
     }
   }
   private async executeInner(call: Call, model: Model): Promise<Outcome> {
+    if(this.gapReviewOnly) assert(GAP_REVIEW_TOOLS.has(call.name) &&
+      (call.name!=="task_brief" || call.arguments.op==="evidence") &&
+      (call.name!=="phase_context" || call.arguments.op==="read_phase" && call.arguments.phaseSession===this.session.id) &&
+      (!["recall","search_context"].includes(call.name) || call.arguments.scope===undefined || call.arguments.scope==="self"),
+      "此补证批次只读已有会话原始材料与本帧索引，不允许跨会话探查、新取证、写入、派单或操作外部系统");
     this.signal.throwIfAborted();
     assert(!Object.hasOwn(call.arguments || {}, "__invalidJson"), "工具参数不是合法 JSON 对象，本次调用未执行。请修正 __invalidJson 中的原始参数后重新调用；字符串值必须加双引号（如 \"none\"），不要重放已成功的工具调用。");
     if (this.session.novaChecks) {
@@ -1978,6 +1994,31 @@ export class Tools {
       if (call.name === "delegate" || call.name === "send_message") {
         assert(!this.coordinator.conflicts(call, "workspace") || !hasPendingBash(this.session.id),
           "先收取主控后台命令结果再委派可写专家。只读工作和浏览器操作可并行。");
+        if(call.name==="send_message" && call.arguments.gapBatch!==undefined){
+          const a=call.arguments;
+          assert(Object.keys(a).every(k=>["target","gapBatch","continueWork","_after"].includes(k)) &&
+            typeof a.gapBatch==="string" && typeof a.target==="string", "gapBatch 只接受当前工作编号与批次编号");
+          const task=(await this.engine.store.employeeTask(this.session.taskId!))?.task as Task|undefined;
+          assert(task && task.workSession===this.session.id && task.status==="running" && task.workKind!=="coding", "本帧补证已变化");
+          const rows=(await this.engine.store.sharedMessages(this.session.id)).rows;
+          const boundary=Math.max(task.cycleBoundarySeq||0,this.session.checkpointSeq||0);
+          const refusal=rows.findLast(m=>m.role==="tool" && m.name==="task_complete" && (m.seq||0)>boundary &&
+            !m.privateResultRef && !m.skillReplayHash && !m.historicalRead && !m.retiredContextReceipt);
+          let data:{missing:string[];gapList:GapList}|undefined;
+          try {const r=JSON.parse(refusal?.text||"");if(r.code==="delivery_evidence_missing" && r.gapList) data=r;}catch{}
+          assert(data && Array.isArray(data.missing),"未找到当前可续补的复核缺口");
+          const batch=data.gapList.batches.find(b=>b.id===a.gapBatch && b.workId===a.target);
+          assert(batch && batch.source!=="main","批次未绑定本帧原专家");
+          const stages=await frameEvidenceSources(this.engine.store,this.session,task,new Set([batch.source]));
+          const source=stages.find(s=>s.id===batch.source);
+          assert(source,"原专家尚未完成或上下文已变化");
+          const current=new Map(source.rows.filter(indexedReceipt).map(r=>[source.id+"#"+r.seq,r.text!]));
+          assert(task.reviewFailures?.gapRevision===task.revision && task.reviewFailures?.gapSupplement===task.lastSupplement && task.reviewFailures?.gapCycle===(task.cycleBoundarySeq||0), "缺口版本或要求已变化");
+          const open=new Set(task.reviewFailures?.trackedGaps?.filter(g=>g.status==="inspect_existing").map(g=>g.id)||[]);
+          const plan=planGapContinuation(data.gapList,data.missing,a.gapBatch,a.target,batch.source,current,open);
+          assert(plan,"补证回执或缺口已变化，请按最新清单处理");
+          return this.coordinator.accept(call,plan);
+        }
         return this.coordinator.accept(call);
       }
       if (call.name === "task_complete") {
@@ -2619,16 +2660,22 @@ export class Tools {
         assert(this.session.asyncCoordinator && currentTask, "本轮未启用共享证据");
         const root = await this.engine.store.session(rootId);
         assert(root.ownerId === this.session.ownerId && root.employeeId === this.session.employeeId &&
-          this.session.taskId === root.taskId, "任务会话已变化");
+          this.session.taskId === root.taskId && (this.session.id===root.id || scopedFramePhase(root,this.session,true)), "任务会话已变化");
         const offset = a.offset ?? 0;
         assert(Number.isSafeInteger(offset) && offset >= 0, "evidence.offset 无效");
         const query = String(a.query ?? "").trim().toLowerCase();
-        const stages = await browserEvidenceSources(this.engine.store, root, currentTask);
-        const found = stages.flatMap(s => browserObservations(s.rows, s.id, "", "", s.items, query));
-        let items = found.slice(offset, offset + 16);
+        const stages = await frameEvidenceSources(this.engine.store,root,currentTask,undefined,currentTask.workKind!=="coding");
+        // Page lazily across real sources, with bounded previews and exact IDs.
+        let limited=stages.length>32,total=0,items:ReturnType<typeof frameReceiptItems>["items"]=[],remainingOffset=offset;
+        for(const source of stages.slice(0,32)){
+          const page=frameReceiptItems(source.rows,source.id,source.items,query,redact,remainingOffset,16-items.length);
+          limited ||= page.limited;
+          remainingOffset=Math.max(0,remainingOffset-page.total);
+          total+=page.total; items.push(...page.items);
+        }
         for (const guard of [redact, this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()])
           if (guard) items = guard.value(items);
-        return { value: { total: found.length, offset, items, more: offset + items.length < found.length } };
+        return { value: { total, offset, items, more: offset + items.length < total, ...(limited && {limited:true}) } };
       }
       if (op === "read") {
         let brief = await loadTaskBrief(this.engine.store, rootId);

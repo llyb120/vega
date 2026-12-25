@@ -1,3 +1,4 @@
+import { indexedReceipt } from "./frame-receipt-index";
 import { checkedExcerpt, combinedExcerpt, interimLine, type CheckedExcerpt } from "./interim-delivery";
 import { locateGaps, type GapList } from "./review-gaps";
 import { sealAppend, appendSources, priorPageText, type AppendSeal } from "./review-append";
@@ -19,7 +20,7 @@ import { CLAIM_GUIDE, claimLines, reviewedClaims, type ReviewedClaim } from "./r
 import { browserIndex } from "./review-browser-index";
 import { browserCitations } from "./review-browser-citations";
 import { isPinnedGitAttempt } from "./coding-receipt-scope";
-import { currentFrameNotes, framePinnedCommits } from "./frame-evidence";
+import { currentFrameNotes, framePinnedCommits, scopedFramePhase } from "./frame-evidence";
 import { alignmentContext } from "./requirement-alignment";
 import type { Task } from "./employee";
 import { versionText } from "./delivery-versions";
@@ -573,14 +574,16 @@ export function checkInventory(
 ) {
   const counts = buildCoverageSummary(coverage);
   const byRef = new Map(proofs.filter(p => p.ok).map(p => [p.ref, p]));
+  const bySeq=new Map(rows.filter(r=>r.role==="tool").map(r=>[r.seq,r]));
   let lookups = 0;
   for (const item of coverage.items) {
     if (item.status !== "verified" && item.status !== "unconfirmed") continue;
     const proof = byRef.get(item.ref ?? source + "#" + item.seq);
     const origin = item.ref && shared?.get(item.ref);
-    if (!proof || (item.status === "unconfirmed" && (!item.optional || !item.reason || !item.evidence ||
+    const local=item.seq && bySeq.get(item.seq);
+    if (!proof || (!item.ref && item.receiptDigest && (!local || receiptDigest(local)!==item.receiptDigest)) || (item.status === "unconfirmed" && (!item.optional || !item.reason || !item.evidence ||
         !isSource(proof) || proof.navigationError)) || (item.ref && (source !== "main" || !origin || origin.seq !== item.seq ||
-        !proof.tool.startsWith("browser_") || proof.navigationError || !isSource(proof) || receiptDigest(origin) !== item.receiptDigest))) {
+        !(proof.tool.startsWith("browser_") || indexedReceipt(origin)) || proof.navigationError || !isSource(proof) || receiptDigest(origin) !== item.receiptDigest))) {
       gaps.push(item.id + " 缺少本轮有效的核查回执");
       continue;
     }
@@ -903,8 +906,7 @@ export class DeliveryReview {
     });
     const entries = await Promise.all(relevant.map(async phase => {
       const stage = await this.store.session(phase.phaseSession).catch(() => undefined);
-      if (!stage || stage.phaseParent !== this.session.id || stage.taskId !== task.id ||
-          stage.ownerId !== this.session.ownerId || stage.employeeId !== this.session.employeeId || stage.phaseRole !== phase.role) return;
+      if (!stage || !scopedFramePhase(this.session,stage,true) || stage.taskId !== task.id || stage.phaseRole !== phase.role) return;
       const firstRun = stage.phaseRuns?.find(run => run.seq > boundary);
       if (boundary && !firstRun && (stage.phaseSeq || 0) <= boundary) return;
       // Filter and fence against the same history generation. Re-read the
@@ -927,7 +929,7 @@ export class DeliveryReview {
       }
       const { stage, phase, stageProofs, coverage } = entry;
       const waived = delivery.waivedStages?.includes(phase.phaseSession);
-      if (imported.size && !waived && phase.role === "browser_agent" && phase.status === "completed" &&
+      if (imported.size && !waived && (phase.role === "browser_agent" || !coding && phase.role === "ui_polish_agent") && phase.status === "completed" &&
           !phase.checkpointed && phase.verificationStatus !== "unverified" && !stage.turnInProgress &&
           stage.phaseSeq === phase.seq && stage.phaseCallId === phase.callId) {
         for (const row of entry.stageRows) {
@@ -950,6 +952,10 @@ export class DeliveryReview {
       phases.push({ id: stage.id, role: stage.phaseRole, status: phase.status, task: phase.taskSummary,
         verification: phase.verificationStatus, unmet: phase.unmetChecks, changed: phase.filesChanged?.slice(-10),
         passed: phase.passedChecks, failed: phase.failedChecks, coverage: summary });
+    }
+    if(!coding) for(const row of recent) {
+      const ref="main#"+row.seq;
+      if(imported.has(ref) && indexedReceipt(row)) shared.set(ref,row);
     }
     const mainCoverage = mainInventory && checkInventory(mainInventory, "main", "主会话", proofs, mainIssues, rows, shared);
     if (mainIssues.length) gapFor("main", mainIssues.join("；"), mainInventory);
@@ -1003,7 +1009,14 @@ export class DeliveryReview {
     const currentSources = async () => {
       const cuts = await Promise.all([retiredContext(this.store, this.session.id),
         ...entries.map(entry => entry && retiredContext(this.store, entry.stage.id))]);
-      return cuts[0]?.generation === retirement && entries.every((entry, i) => !entry || cuts[i + 1]?.generation === entry.sourceCut);
+      if(cuts[0]?.generation !== retirement || !entries.every((entry,i)=>!entry || cuts[i+1]?.generation===entry.sourceCut)) return false;
+      const live=await this.store.session(this.session.id).catch(()=>undefined);
+      if(!live || live.taskId!==this.session.taskId || live.ownerId!==this.session.ownerId || live.employeeId!==this.session.employeeId ||
+        live.groupId!==this.session.groupId || live.taskGroupId!==this.session.taskGroupId || live.botUserId!==this.session.botUserId) return false;
+      const current=await Promise.all(entries.map(entry=>entry&&this.store.session(entry.stage.id).catch(()=>undefined)));
+      return entries.every((entry,i)=>!entry || !!current[i] && scopedFramePhase(live,current[i]!,true) &&
+        current[i]!.phaseRole===entry.stage.phaseRole && current[i]!.phaseSeq===entry.stage.phaseSeq &&
+        current[i]!.phaseCallId===entry.stage.phaseCallId);
     };
     const changedContext = () => ({ passed: false, basis: "receipts" as const, refs: [], receiptScopeCurrent: currentSources,
       missing: ["当前任务上下文已变化，请从本帧重新验收。"] });
@@ -1253,19 +1266,36 @@ export class DeliveryReview {
     // Only an identical question with a receipt-backed gap in the final page
     // qualifies. Never promote an answer-only or cross-page/READ decision.
     const appendTrial = !reopened && large && jobs.length <= 12 && resumable && !coding && !unresolved.length &&
-      !delivery.prospectivePartial && !delivery.caveats?.length && !phases.length && !scopedSources.size && !task.scheduleTemplateId;
-    const appendQuestion = appendTrial ? digest(["append-v1", REVIEW_SESSION_RULES,
-      modelText ? DELIVERY_REVIEW_TEXT_RULES : DELIVERY_REVIEW_RULES, modelText, progressKey, { ...delivery,body:undefined }, context, outline,
-      jobs.map((p,i)=>[p.file, i === tail && !p.file ? null : digest(p.body)]), [...this.redact.values].sort()]) : undefined;
-    const completePrefix = (ps: SectionPass[]) => ps.length === tail && ps.every((p,i) => p.index===i &&
-      p.local && !p.whole && !p.answer && p.refs.length && p.refs.every(r => {
-        const source = proofIndex.get(r);
+      !delivery.prospectivePartial && !delivery.caveats?.length && !scopedSources.size && !task.scheduleTemplateId;
+    const bodyKeys = jobs.map(p=>digest([p.file,p.body]));
+    const appendQuestion = appendTrial ? digest(["append-v2", REVIEW_SESSION_RULES,
+      modelText ? DELIVERY_REVIEW_TEXT_RULES : DELIVERY_REVIEW_RULES,modelText,progressKey,{...delivery,body:undefined},context,
+      jobs.map(p=>p.file),[...this.redact.values].sort()]) : undefined;
+    const safePass = (p:SectionPass) => p.index>=0 && p.index<tail && p.local && !p.whole && !p.answer &&
+      p.refs.length && p.refs.every(r=>{
+        const source=proofIndex.get(r);
         return !!source && isSource(source) && !source.navigationError;
-      }));
-    const add = appendQuestion && progress?.refusal && priorGaps?.length && digest(priorGaps) === progress.refusal &&
-      completePrefix(saved) ? appendSources(progress.append,appendQuestion,saved,proofs,fingerprints,raw,digest) : undefined;
-    const priorText = add && priorPageText(parts.slice(0,tail));
-    const incremental = priorText ? add : undefined;
+      });
+    const add = appendQuestion && progress?.refusal && priorGaps?.length && digest(priorGaps)===progress.refusal &&
+      progress.append?.bodies?.length===bodyKeys.length && saved.every(safePass) ?
+      appendSources(progress.append,appendQuestion,saved,proofs,fingerprints,raw,digest):undefined;
+    const reused = add && progress?.append && saved.filter(p=>progress.append!.bodies[p.index]===bodyKeys[p.index]);
+    const changed = add && progress?.append && bodyKeys.flatMap((hash,i)=>progress.append!.bodies[i]!==hash?[i+1]:[]);
+    if(add && !add.length && !changed?.length && priorGaps?.length && progress?.refusal) {
+      // A persisted exact refusal is not approval. Every original fingerprint,
+      // requirement, report page and source membership still matches. No model
+      // call on repeated identical delivery after restart.
+      if(!(await currentSources())) return changedContext();
+      const candidates=proofs.filter(p=>isSource(p) && !p.navigationError && !scopedSources.has(p.ref.split("#")[0]));
+      return withReceiptScope({passed:false,basis:"receipts",refs:[],missing:priorGaps,cached:true,
+        gapList:locateGaps(goalKey,priorGaps,original,candidates,raw,this.redact,
+          [...new Set([...(mainInventory?.items.map(i=>i.id)||[]),...candidates.flatMap(p=>p.covers?.map(c=>c.id)||[])])],
+          new Map(recent.flatMap(r=>r.role==="user" && r.phaseWork?.stage && r.phaseWork.id &&
+            entries.some(e=>e?.stage.id===r.phaseWork!.stage)?[[r.phaseWork.stage,r.phaseWork.id] as [string,string]]:[]))) });
+    }
+    const priorText = reused?.length && (add!.length || changed?.length) ? priorPageText(parts.slice(0,tail)):undefined;
+    const incremental = priorText && reused ? add : undefined;
+    const reuseIds = new Set(incremental && reused ? reused.map(p=>p.index):[]);
     const recheckSources = reopened && proofs.filter(p=>reopened.includes(p.ref));
     let impactClear = false;
     const sources = receiptNamespaces(proofs);
@@ -1297,7 +1327,7 @@ export class DeliveryReview {
       return history.slice(-2 * depth);
     };
     const review = async ({ body, file }: { body: string; file?: string }, index: number, start = 0) => {
-      if (incremental && index < tail) {
+      if (incremental && reuseIds.has(index)) {
         const prev = passes.get(index)!;
         attempts.push({section:index+1,outcome:"reused",retry:false,inputChars:0,elapsedMs:0,verdict:"passed"});
         return {passed:true,basis:"receipts" as const,refs:prev.refs,missing:[]};
@@ -1455,9 +1485,9 @@ export class DeliveryReview {
       const input = this.redact.value({
         ...goal,
         ...(reopened && {reopened:{refs:reopened,instruction:"上一轮不能排除跨段影响。请用以下新增原文和本段依据重新核对；缺引用不代表无关，矛盾、状态和口径未解决不得通过。"}}),
-        ...(incremental && {appendReview:{
-          priorText,refs:incremental.map(p=>p.ref), prior:orderedPasses().map(p=>({page:"P"+(p.index+1),refs:p.refs})),
-          instruction:"本轮只有列出的原始回执是新增的；逐个比对所有已过段与用户要求，检查跨来源矛盾、对象状态、时间与单位。目录与摘录不是完整正文，需时 READ P 页或原始回执。不因未引用就认定无关。不明确或影响之前任何段，须要求全审。可明确排除影响时才确认 CLEAR，旧缺口必须有相关新增成功回执才能通过。" +
+        ...(incremental && index===tail && {appendReview:{
+          priorText,changedPages:changed,refs:incremental.map(p=>p.ref), prior:orderedPasses().filter(p=>reuseIds.has(p.index)).map(p=>({page:"P"+(p.index+1),refs:p.refs})),
+          instruction:"本轮列出新增原始回执及变更正文段；逐个比对所有复用段与用户要求，检查跨来源矛盾、对象状态、时间与单位。目录与摘录不是完整正文，需时 READ P 页或原始回执。不因未引用就认定无关。不明确或影响之前任何段，须要求全审。可明确排除影响时才确认 CLEAR，旧证据缺口必须有相关新增成功回执才能通过。仅撤回额外无依据断言时，须仍满足原要求。" +
             (modelText ? "正常判定前独立一行写 IMPACT CLEAR 或 IMPACT FULL。" : "正常判定额外填 impact 字段 CLEAR 或 FULL。")
         }}),
         ...(useSession && { snapshot: {
@@ -1597,7 +1627,7 @@ export class DeliveryReview {
         : await requests.decide(modelText ? renderModelText(packet) : JSON.stringify(packet), index + 1,
           async (reply, format) => {
             let fields;
-            if (incremental && modelText) {
+            if (incremental && index===tail && modelText) {
               const impact = /^IMPACT ([A-Z]+)(?:\r?\n|$)/.exec(reply);
               impactClear = impact?.[1] === "CLEAR";
               if (impact) reply = reply.slice(impact[0].length);
@@ -1606,11 +1636,11 @@ export class DeliveryReview {
             try { fields = decisionFields(reply, citations, modelText); }
             catch (error) {
               if (!modelText || !(error instanceof ReviewDecisionError) || !error.detail) throw error;
-              if (incremental) impactClear = false;
+              if (incremental && index===tail) impactClear = false;
               const fixed = await recoverVerdict(reply, error.detail, format, this.redact, currentSources);
               fields = decisionFields(fixed, citations, true);
             }
-            if (incremental && !modelText) impactClear = fields.impact === "CLEAR";
+            if (incremental && index===tail && !modelText) impactClear = fields.impact === "CLEAR";
             fields.refs = await citations.repair(fields.refs, valid, packet => requests.repairReferences(packet, index + 1), modelText);
             const decision = parseDecision(fields, valid, resolvedScope(), prior.instruction);
             if (decision.passed && unresolved.length && (!Array.isArray(fields.acceptedLimits) ||
@@ -1652,7 +1682,7 @@ export class DeliveryReview {
         const [source, seq] = p.ref.split("#");
         return !scopedSources.has(source) || !!p.covers?.length || (source === "main" && Number(seq) > mainCutoff);
       });
-      if (incremental && decision.passed && (!decision.refs.some(r=>incremental.some(p=>p.ref===r)) || decision.basis!=="receipts")) impactClear=false;
+      if (incremental && index===tail && decision.passed && (!decision.refs.some(r=>incremental.some(p=>p.ref===r)) || decision.basis!=="receipts")) impactClear=false;
       if (resume && decision.passed && (!supported || decision.basis !== "receipts")) {
         // Never lose the real gaps to an unsupported change of vote.
         const rejected = attempts.findLast(a => !a.referenceRepair && a.section === index + 1);
@@ -1677,7 +1707,7 @@ export class DeliveryReview {
         passes.set(index, { index, digest: sectionKey, refs: decision.refs, ...(answer && { answer: true }),
           ...((hit ? hit.local : window && window.budget.spent === 0 && !decision.interim && !decision.excluded?.length && !decision.resolved?.length) && {local:true}),
           ...((window?.crossRead || (hit && hit.whole)) && { whole: proposal }) });
-        if (large && !hit) await checkpoint();
+        if (large && !hit && !incremental) await checkpoint();
       }
       return decision;
     };
@@ -1773,9 +1803,9 @@ export class DeliveryReview {
       if (large && resumable && decision.passed) await this.invalidateProgress();
       else {
         const prefix = orderedPasses();
-        const append = appendQuestion && completePrefix(prefix) && results.slice(0,-1).every(r=>r.passed) &&
-          !results[tail].passed && results[tail].basis === "receipts"
-          ? sealAppend(appendQuestion,prefix,proofs,fingerprints,raw,digest):undefined;
+        const append = appendQuestion && prefix.length && prefix.every(safePass) &&
+          results.some(r=>!r.passed && r.basis==="receipts") && results.every(r=>r.passed || r.basis==="receipts")
+          ? sealAppend(appendQuestion,prefix,proofs,fingerprints,raw,digest,bodyKeys):undefined;
         await this.saveProgress(progressKey, progress, decision.passed ? [] : prefix, decision.missing, append);
       }
       // Before sending the worker back for more work, use the first specific
@@ -1802,7 +1832,7 @@ export class DeliveryReview {
     } catch (error) {
       this.signal.throwIfAborted();
       if (isTokenBudgetTrippedError(error)) throw error;
-      if (resumable) await checkpoint();
+      if (resumable && !incremental) await checkpoint();
       return { passed: false, unavailable: true, receiptScopeCurrent: currentSources, missing: [requests.failureMessage(error)] };
     } finally {
       requests.close();

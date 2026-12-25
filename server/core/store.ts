@@ -401,6 +401,7 @@ export type Session = {
 };
 export type PhaseRun = {
   seq: number;
+  gapReviewOnly?:true;
   callId?: string;
   role?: "planner" | "verifier";
   taskSummary?: string;
@@ -2114,6 +2115,7 @@ export class Store {
         ...(clientName ? { clientName } : {}),
       }],
       ownerId: source.ownerId,
+      botUserId:source.botUserId,
       employeeId: source.employeeId,
       taskId: source.taskId,
       ...(source.groupId ? { groupId: source.groupId } : {}),
