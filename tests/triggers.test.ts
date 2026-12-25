@@ -88,9 +88,33 @@ test("trigger scopes match selected employees or groups by ID without crossing a
     await assert.rejects(engine.triggers.save(alice.id, hook("other", scope([other.employeeId], []))), /你名下的热心市民/);
     await assert.rejects(engine.triggers.save(alice.id, hook("other-group", scope([], [privateGroup.id]))), /已加入的群聊/);
     await assert.rejects(engine.triggers.save(alice.id, { ...input, scope: { employees: "wrong", groups: [] } }), /范围无效/);
+    // Omitting groups (or passing null/empty groups) is valid and persists without writing a groups binding.
+    const empOnly = await engine.triggers.save(alice.id, hook("no-groups-key", { employees: [one.employeeId] } as any));
+    assert.deepEqual(empOnly.scope, { employees: [one.employeeId] });
+    const rawEmpOnly = await store.object<any>("trigger:user:u1", empOnly.id);
+    assert.equal("groups" in rawEmpOnly.scope, false, "new trigger must not write groups field by default");
+    const nullGroups = await engine.triggers.save(alice.id, { ...hook("no-groups-null", { employees: [one.employeeId], groups: null } as any), id: empOnly.id });
+    assert.deepEqual(nullGroups.scope, { employees: [one.employeeId] });
+    const emptyStrGroups = await engine.triggers.save(alice.id, { ...hook("no-groups-str", { employees: [one.employeeId], groups: "" } as any), id: empOnly.id });
+    assert.deepEqual(emptyStrGroups.scope, { employees: [one.employeeId] });
+    await engine.triggers.remove(alice.id, empOnly.id);
+    // Legacy DB records keep existing groups field intact when read/toggled/partially updated without scope, and missing/null/empty groups behave as no-group.
+    const legacyBound = await engine.triggers.save(alice.id, hook("legacy-bound", scope([one.employeeId], [group.id])));
+    assert.deepEqual(legacyBound.scope, { employees: [one.employeeId], groups: [group.id] });
+    await engine.triggers.setEnabled(alice.id, legacyBound.id, false);
+    await engine.triggers.setEnabled(alice.id, legacyBound.id, true);
+    await engine.triggers.save(alice.id, { ...input, id: legacyBound.id, name: "旧群聊保留", url: "", headers: "" });
+    assert.deepEqual((await engine.triggers.list(alice.id)).find((item) => item.id === legacyBound.id)!.scope, { employees: [one.employeeId], groups: [group.id] });
+    const clearedLegacy = await engine.triggers.save(alice.id, { ...hook("legacy-bound", scope([one.employeeId], [])), id: legacyBound.id });
+    assert.deepEqual(clearedLegacy.scope, { employees: [one.employeeId] });
+    const rawNullRecord = await store.object<any>("trigger:user:u1", legacyBound.id);
+    rawNullRecord.scope = { employees: [one.employeeId], groups: null };
+    await store.save("trigger:user:u1", legacyBound.id, rawNullRecord);
+    assert.deepEqual((await engine.triggers.list(alice.id)).find((item) => item.id === legacyBound.id)!.scope, { employees: [one.employeeId], groups: null });
+    await engine.triggers.remove(alice.id, legacyBound.id);
     // An older client that omits scope must not turn a restricted trigger into an unrestricted one.
     await engine.triggers.save(alice.id, { ...input, id: selected.id, url: "", headers: "" });
-    assert.deepEqual((await engine.triggers.list(alice.id)).find((item) => item.id === selected.id)!.scope, scope([one.employeeId], []));
+    assert.deepEqual((await engine.triggers.list(alice.id)).find((item) => item.id === selected.id)!.scope, { employees: [one.employeeId] });
     const sent: { url: string; text: string }[] = [];
     engine.triggers.post = async (url, _headers, body) => { sent.push({ url, text: JSON.parse(body).text.content }); };
     await one.toChat((await one.chat(alice.id)).id, undefined, { role: "assistant", text: "私聊一" }, false);
@@ -298,6 +322,10 @@ test("the trigger settings route and form are available to personal settings", (
   assert.match(component, /on\("task_conclusion"/);
   assert.match(component, /on\("artifact_created"/);
   assert.match(component, /一键编写脚本/);
+  assert.match(component, /const showGroups = computed\(\(\) => editingGroups\.value\.length > 0\)/);
+  assert.match(component, /<fieldset v-if="showGroups" name="trigger-groups">/);
+  assert.match(component, /<label v-if="showGroups" class="check"><input v-model="testInput\.isGroup"/);
+  assert.match(component, /showGroups \? '指定热心市民或群聊' : '指定热心市民'/);
 });
 
 test("async JS script triggers take over condition and HTTP actions with precompiled caching and non-blocking concurrency", async () => {
