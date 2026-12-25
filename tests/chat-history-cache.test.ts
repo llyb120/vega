@@ -146,3 +146,22 @@ test("stream events during cache hydration prevent a delayed snapshot from clear
   await loading;
   assert.equal(state.running.value, true);
 });
+
+test("a denied lightweight head invalidates every pending history read even before its body arrives", async () => {
+  let release!: (value: any) => void;
+  let calls=0;
+  const state = fixture(async (_path: string) => {
+    if (calls++) return new Promise(resolve => { release = resolve; });
+    return { session: { id: "chat-a" }, messages: [], lastSeq: 2, running: false };
+  });
+  await state.history.load();
+  const read = state.history.newer();
+  await tick();
+  state.history.invalidateAccess();
+  release({ session: { id: "chat-a" }, messages: [message(3, "no longer authorized")], lastSeq: 3 });
+  await read;
+  assert.deepEqual(state.messages.value, []);
+  assert.equal(state.history.verified, false);
+  assert.equal(state.history.session, "");
+  assert.equal(state.cache.valid(), false);
+});

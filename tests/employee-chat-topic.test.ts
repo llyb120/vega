@@ -331,7 +331,7 @@ test("EmployeeChat topic mode isolates drafts, outbox, sends topicTaskId, toggle
     { seq: 2, role: "user", text: "查一下灰度", topicTaskId: "t1" },
     { seq: 5, role: "assistant", text: "正在排查灰度日志", topicTaskId: "t1" },
   ];
-  let failTopic404 = false;
+  let failTopic404 = false, dialogId = "s1", updateRev = 3;
 
   const api = async (path: string, method = "GET", body?: any) => {
     if (method === "POST") {
@@ -351,8 +351,8 @@ test("EmployeeChat topic mode isolates drafts, outbox, sends topicTaskId, toggle
       const after = q.get("after");
       const rows = after !== null ? topicRows.filter((m) => m.seq > Number(after)) : topicRows;
       return {
-        session: { id: "s1" },
-        messages: rows,
+        session: { id: dialogId },
+        updateRev, messages: rows,
         hasMore: false,
         lastSeq: topicRows.at(-1)?.seq || 0,
         running: false,
@@ -361,7 +361,8 @@ test("EmployeeChat topic mode isolates drafts, outbox, sends topicTaskId, toggle
       };
     }
     return {
-      session: { id: "s1" },
+      session: { id: dialogId },
+      updateRev,
       messages: [
         { seq: 1, role: "user", text: "无关闲聊" },
         ...topicRows,
@@ -449,6 +450,7 @@ test("EmployeeChat topic mode isolates drafts, outbox, sends topicTaskId, toggle
     getEmployeeScroll: (k: string) => scrollMem.get(k),
     ready: true,
     fillViewport: async () => {},
+    clearArchive: () => {},
   };
 
   const ctrl = vm.runInNewContext(
@@ -538,7 +540,25 @@ test("EmployeeChat topic mode isolates drafts, outbox, sends topicTaskId, toggle
     assert.equal(ctrl.viewMode.value, "topic", "explicit openTick increment re-enters topic");
     assert.equal(ctrl.inTopic.value, true);
 
-    // 6. 404 on deleted/missing task gracefully exits topic mode and emits exit-topic.
+    // 6. The replacement DM has *higher* seqs but a lower update revision.
+    // The old topic's incremental read must never merge the new session into it.
+    dialogId = "s2"; updateRev = 1;
+    topicRows = [
+      { seq: 4, role: "user", text: "新会话较早的行", topicTaskId: "t1" },
+      { seq: 12, role: "assistant", text: "新会话最后一行", topicTaskId: "t1" },
+    ];
+    await ctrl.refresh(); await nextTick();
+    assert.equal(ctrl.topicState.value.session, "s2");
+    assert.equal(ctrl.topicState.value.updateRev, 1);
+    assert.deepEqual(ctrl.displayed.value.map((r: any) => r.message.text), ["新会话较早的行", "新会话最后一行"]);
+    assert.equal(history.verified, false, "old main history is invalidated immediately");
+    assert.deepEqual(messages.value, []);
+    assert.ok(gets.at(-1)?.includes("limit=") && !gets.at(-1)?.includes("after="), "range must be reloaded on a new identity");
+    await ctrl.chooseView("main"); await nextTick();
+    assert.equal(history.session, "s2");
+    assert.ok(!ctrl.displayed.value.some((r: any) => r.message.text === "正在排查灰度日志"), "old scope cannot reappear on main view");
+
+    // 7. 404 on deleted/missing task gracefully exits topic mode and emits exit-topic.
     props.selectedTask = { taskId: "t-missing", title: "已删除任务", openTick: 3 };
     await nextTick();
     await new Promise((r) => setTimeout(r, 10));

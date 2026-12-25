@@ -1422,6 +1422,15 @@ export default defineEventHandler(async (event) => {
         const hasTopicTaskId = query.has("topicTaskId");
         const rawTopicTaskId = hasTopicTaskId ? (query.get("topicTaskId")?.trim() || "") : "";
         const session = await botDialog(employee, user);
+        // A visible client can detect a missed notification without downloading
+        // messages, task versions, files, weather, or scanning a long topic.
+        if (query.get("tail") === "1") {
+          setHeader(event, "Cache-Control", "no-store");
+          const [lastSeq, updates] = await Promise.all([
+            store.lastSeq(session.id), store.updatedMessageSeqs(session.id, Number.MAX_SAFE_INTEGER),
+          ]);
+          return { session: { id: session.id }, lastSeq, updateRev: updates.rev, running: engine.active.has(session.id) };
+        }
         const scoped = hasTopicTaskId ? await employee.topicMessages(rawTopicTaskId, session.id) : undefined;
         const fullExport = !hasTopicTaskId && !query.has("limit") && !query.has("before") && !query.has("after");
         const [history, moodWeather] = await Promise.all([

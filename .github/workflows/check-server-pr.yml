@@ -101,6 +101,15 @@ jobs:
           tests/task-plan-guard.test.ts
           tests/delivery-checkpoint.test.ts
           tests/retired-task-history.test.ts
+      - name: Chat realtime recovery, scoped read receipts and cached history
+        run: >-
+          node --import tsx --test --test-concurrency=1 --test-timeout=30000
+          tests/events-socket.test.ts
+          tests/weak-network.test.ts
+          tests/chat-history-cache.test.ts
+          tests/conversation-ui.test.ts
+          tests/employee-chat-topic.test.ts
+          tests/unread-vapor.test.ts
       - name: Private chat sticker selection, streaming and persistence
         run: >-
           node --import tsx --test --test-concurrency=1 --test-timeout=30000
@@ -144,6 +153,7 @@ jobs:
             tests/delivery-summary-browser.test.ts \
             tests/onboarding-browser.test.ts \
             tests/chat-version-cards-browser.test.ts \
+            tests/mobile-chat-tail-browser.test.ts \
             tests/adaptive-review-browser.test.ts \
             tests/flow-audit-detail.test.ts \
             tests/task-artifacts-tab.test.ts

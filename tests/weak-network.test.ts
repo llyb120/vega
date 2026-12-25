@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { liveRead } from "../web/src/live-read.js";
 import { createChatHistory } from "../web/src/chat-history.js";
+import { createChatTailProbe, classifyChatHead } from "../web/src/chat-tail.js";
 
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 function gate() {
@@ -80,4 +81,57 @@ test("cached text can render immediately but cannot be acknowledged before serve
   assert.equal(history.verified, true);
   assert(history.append("chat", { seq: 3 }));
   history.dispose();
+});
+
+test("an acknowledged tail invalidation must read again after an older successful in-flight snapshot", async () => {
+  const older = gate(), paths: string[] = [], messages = { value: [] as any[] };
+  let count = 0;
+  const history = createChatHistory({ path: () => "/chat", messages, hasMore: { value: false }, running: { value: false },
+    api: async (path: string) => {
+      paths.push(path); const n = count++;
+      if (n === 1) await older.wait;
+      return { session: { id: "chat" }, messages: n === 0 ? [{seq:1}] : n === 1 ? [] : [{seq:2}], lastSeq: n < 2 ? 1 : 2 };
+    }
+  });
+  await history.load();
+  const old = history.newer();
+  await flush();
+  const fresh = history.newer(undefined, true, true);
+  older.release();
+  await Promise.all([old, fresh]);
+  assert.equal(paths.length, 3);
+  assert.equal(history.lastSeq(), 2, "a pre-commit empty GET must not swallow a later invalidation");
+  history.dispose();
+});
+
+test("tail reconciliation is single-flight, can be cancelled, and resumes only while visible", async () => {
+  const first=gate(), next=gate(), reads: AbortSignal[]=[];
+  let visible=true, busy=true;
+  const probe=createChatTailProbe({eligible:()=>visible,busy:()=>busy,fastMs:10,idleMs:1000,
+    probe:async(signal:AbortSignal)=>{reads.push(signal);await (reads.length===1?first.wait:next.wait);}});
+  try{
+    probe.kick();
+    for(let i=0;i<100&&!reads.length;i++)await new Promise(r=>setTimeout(r,5));
+    assert.equal(reads.length,1);
+    for(let i=0;i<20;i++)probe.kick();
+    await new Promise(r=>setTimeout(r,30));assert.equal(reads.length,1,"bursts do not overlap reads");
+    visible=false;probe.pause();
+    assert(reads[0].aborted);first.release();
+    await new Promise(r=>setTimeout(r,30));assert.equal(reads.length,1,"hidden or offline view must not poll");
+    visible=true;probe.wake();
+    for(let i=0;i<100&&reads.length<2;i++)await new Promise(r=>setTimeout(r,5));
+    assert.equal(reads.length,2);busy=false;
+    next.release();await flush();probe.pause();
+  }finally{probe.pause();first.release();next.release();}
+});
+
+test("slow head behind a newer pushed row is stale, not a conversation reset", () => {
+  const before={session:"dm",lastSeq:10,updateRev:2}, live={session:"dm",lastSeq:11,updateRev:3};
+  const head=(session:string,lastSeq:number,updateRev:number)=>({session:{id:session},lastSeq,updateRev});
+  assert.equal(classifyChatHead(before,live,head("dm",10,2)),"stale");
+  assert.equal(classifyChatHead(before,live,head("dm",9,2)),"reset");
+  assert.equal(classifyChatHead(before,live,head("dm",10,1)),"reset");
+  assert.equal(classifyChatHead(before,live,head("other",20,1)),"reset");
+  assert.equal(classifyChatHead(before,{session:"new",lastSeq:20,updateRev:0},head("dm",10,2)),"stale");
+  assert.equal(classifyChatHead(before,live,head("dm",11,3)),"current");
 });

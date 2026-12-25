@@ -167,6 +167,7 @@ test("heartbeats re-check logins and reset a page that stopped reading; the per-
     alive = await f.open(),
     dead = await f.open();
   await f.hub.beat();
+  await settle();
   assert.equal(alive.sent.at(-1).type, "heartbeat");
   const third = await f.open();
   await settle();
@@ -179,6 +180,27 @@ test("heartbeats re-check logins and reset a page that stopped reading; the per-
   assert(dead.sent.some((v) => v.type === "closed" && v.code === 4408), "a peer that stopped reading is reset");
   assert.equal(f.hub.sessions.size, 2, "the wedged page is gone, the healthy ones stay");
   assert(alive.sent.at(-1).type === "heartbeat");
+});
+
+test("heartbeat cursor cannot overtake a committed chat reply waiting on authorization", async t => {
+  const f = fixture(), page = await f.open();
+  t.after(() => f.hub.closeAll());
+  await settle();
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>(r => { release = r; }), started = new Promise<void>(r => { entered = r; });
+  f.hub.allow = async (_user, event) => {
+    if (event.type === "message_end") { entered(); await gate; }
+    return true;
+  };
+  emit(f, { type: "message_end", session: "late", data: { seq: 5, at: 1, role: "assistant", text: "persisted" } });
+  await started;
+  await f.hub.beat();
+  await settle();
+  assert(!page.sent.some(v => v.type === "heartbeat"), "heartbeat must not advertise the not-yet-delivered reply cursor");
+  release();
+  await settle();
+  assert.deepEqual(page.sent.slice(-2).map(v => v.type), ["message_end", "heartbeat"]);
+  assert.equal(page.sent.at(-1).seq, page.sent.at(-2).seq);
 });
 
 test("a slow page sheds token streams first and is reset when its buffer keeps growing", async () => {

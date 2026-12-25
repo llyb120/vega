@@ -2,6 +2,7 @@
 import { archivePage, dialogTimeline, dialogTint } from "./dialog-timeline.js";
 import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, nextTick } from "vue";
 import { liveRead, retryRead } from "./live-read.js";
+import { createChatTailProbe, classifyChatHead } from "./chat-tail.js";
 import ChatMessage from "./ChatMessage.vue";
 import CredentialAssistForm from "./CredentialAssistForm.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
@@ -35,6 +36,7 @@ const props = defineProps({
   api: Function,
   userId: String,
   employeeId: String,
+  chatEpoch: Number,
   name: String,
   avatar: String,
   revision: Number,
@@ -64,7 +66,7 @@ const slashCommands = computed(() => [
   },
 ]);
 watch(() => props.tag, value => { activeTag.value = value || ""; });
-const emit = defineEmits(["received", "task", "exit-topic", "open-settings", "wake", "credential-submitted"]);
+const emit = defineEmits(["received", "chat-session", "task", "exit-topic", "open-settings", "wake", "credential-submitted"]);
 
 const messages = shallowRef([]);
 const olderReferences = shallowRef([]);
@@ -165,7 +167,9 @@ const scrollKey = () => (props.employeeId ? `${props.userId || ""}:${props.emplo
 const chatColumn = ref(null);
 const stick = useStickBottom(transcript, { content: chatColumn, active: () => props.active !== false });
 
-let disposed = false, turn = 0;
+let disposed = false, turn = 0, tailDenied = false;
+let dialogGeneration = 0, boundDialogSession = "", announcedDialogSession = "";
+const mountedChatEpoch = props.chatEpoch;
 
 // Ephemeral live playback for newly arrived multi-bubble casual replies (single message, 1..3 visual bubbles).
 const bubblePlayback = ref(null);
@@ -271,7 +275,10 @@ const outboxCtrl = useOutbox({
   },
   onSent: async (_message, _result, ctx) => {
     if (ctx.isCurrent() && !disposed) {
-      await refresh();
+      // The POST accepts the input, not the future reply. Check its tail even
+      // when the push channel appears open but this turn's events were missed.
+      if (typeof tailProbe !== "undefined") tailProbe.kick();
+      await refresh(undefined, true, undefined, true);
       if (stick.stickToBottom.value) {
         pinVirtualTail();
         await stick.scrollToBottom();
@@ -627,22 +634,64 @@ function topicChatPath(taskId, query) {
   return `/employees/${props.employeeId}/chat?topicTaskId=${encodeURIComponent(taskId)}&${query}&stepSummaries=1`;
 }
 
+function denyChatAccess(cause) {
+  if (disposed || tailDenied) return;
+  tailDenied = true;
+  dialogGeneration++; boundDialogSession = "";
+  history.invalidateAccess();
+  topicReads.cancel(); topicLoadSeq++; topicCache.clear();
+  topicState.value = { taskId: "", messages: [], hasMore: false, loaded: false, lastSeq: 0, loading: false, olderError: "" };
+  olderReferences.value = []; clearArchive(false);
+  artifactSession.value = "";
+  emit("chat-session", props.userId, props.employeeId, "", mountedChatEpoch);
+  error.value = cause?.message || "没有此对话的读取权限";
+}
+
+function confirmChatSession(session, source = "main", reset = false) {
+  if (disposed || tailDenied || typeof session !== "string" || !session) return;
+  const previous = boundDialogSession || (source !== "main" && history.verified ? history.session : "");
+  if (reset || (previous && previous !== session)) {
+    dialogGeneration++;
+    // Scope local caches and late GETs to the authorized conversation, not
+    // its numeric seq: a replacement DM may already have a higher seq.
+    topicCache.clear();
+    olderReferences.value = [];
+    clearArchive();
+    if (source !== "main") { history.resetForDialog(session); mainDirty = true; }
+    if (source !== "topic") {
+      topicReads.cancel(); topicLoadSeq++;
+      topicState.value = { taskId: "", messages: [], hasMore: false, loaded: false, lastSeq: 0, loading: false, olderError: "" };
+      if (source === "main" && inTopic.value) void loadTopic(activeTopicId.value, { resetScroll: false, forceFull: true });
+    }
+  }
+  boundDialogSession = session;
+  artifactSession.value = session;
+  if (props.active && (announcedDialogSession !== session || reset)) {
+    announcedDialogSession = session;
+    emit("chat-session", props.userId, props.employeeId, session, mountedChatEpoch, reset);
+  }
+}
+
 async function loadTopic(taskId, { resetScroll = true, forceFull = false, apply, syncRunning = true } = {}) {
-  if (!taskId || !props.employeeId || disposed) {
+  if (!taskId || !props.employeeId || disposed || tailDenied) {
     apply?.([]);
     return;
   }
   const req = ++topicLoadSeq;
   const touch = topicEventTouch;
-  const cached = !forceFull ? topicCache.get(taskId) : undefined;
-  const isCurrent = () => !disposed && req === topicLoadSeq && inTopic.value && activeTopicId.value === taskId;
+  let generation = dialogGeneration;
+  const savedEntry = !forceFull ? topicCache.get(taskId) : undefined;
+  const cached = savedEntry?.session && (!boundDialogSession || savedEntry.session === boundDialogSession) ? savedEntry : undefined;
+  const isCurrent = () => !disposed && !tailDenied && generation === dialogGeneration && req === topicLoadSeq && inTopic.value && activeTopicId.value === taskId;
   if (cached) {
     topicState.value = {
       taskId,
+      session: cached.session, verified: false,
       messages: cached.messages,
       hasMore: cached.hasMore,
       loaded: true,
       lastSeq: cached.lastSeq,
+      updateRev: cached.updateRev || 0,
       loading: true,
       olderError: "",
     };
@@ -673,7 +722,8 @@ async function loadTopic(taskId, { resetScroll = true, forceFull = false, apply,
       const revParam = prevUpdateRev > 0 ? `&updatedAfter=${prevUpdateRev}` : "";
       res = await props.api(topicChatPath(taskId, `after=${last}${revParam}`));
       if (!isCurrent()) return;
-      if (Number.isSafeInteger(res?.lastSeq) && res.lastSeq < last) {
+      if ((res?.session?.id && res.session.id !== cached?.session) ||
+          (Number.isSafeInteger(res?.lastSeq) && res.lastSeq < last)) {
         usedIncremental = false;
         res = await props.api(topicChatPath(taskId, `limit=${TOPIC_PAGE_SIZE}`));
         if (!isCurrent()) return;
@@ -684,7 +734,11 @@ async function loadTopic(taskId, { resetScroll = true, forceFull = false, apply,
     }
     mergeServerTaskStatus(res?.taskStatus);
     mergeServerTaskMeta(res?.taskMeta);
-    if (res?.session?.id) artifactSession.value = res.session.id;
+    const session = res?.session?.id || "";
+    if (session) {
+      confirmChatSession(session, "topic");
+      generation = dialogGeneration;
+    }
     const incoming = res?.messages || [];
     const merged = usedIncremental
       ? (incoming.length ? mergeMessages(topicState.value.messages, incoming) : topicState.value.messages)
@@ -697,6 +751,7 @@ async function loadTopic(taskId, { resetScroll = true, forceFull = false, apply,
     const nextUpdateRev = Number.isSafeInteger(res?.updateRev) ? Math.max(usedIncremental ? prevUpdateRev : 0, res.updateRev) : (usedIncremental ? prevUpdateRev : 0);
     topicState.value = {
       taskId,
+      session, verified: !!session,
       messages: merged,
       hasMore: nextHasMore,
       loaded: true,
@@ -705,7 +760,7 @@ async function loadTopic(taskId, { resetScroll = true, forceFull = false, apply,
       loading: false,
       olderError: "",
     };
-    rememberTopicCache(taskId, { messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq, updateRev: nextUpdateRev });
+    rememberTopicCache(taskId, { session, messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq, updateRev: nextUpdateRev });
     if (syncRunning && touch === topicEventTouch && typeof res?.running === "boolean") {
       running.value = res.running;
     }
@@ -735,25 +790,32 @@ async function loadTopic(taskId, { resetScroll = true, forceFull = false, apply,
         }
       }
     }
+    return true;
   } catch (e) {
-    if (!isCurrent()) return;
+    if (!isCurrent()) return false;
     topicState.value = { ...topicState.value, loading: false, loaded: true };
-    if ([400, 403, 404].includes(e?.status)) {
+    if ([401, 403].includes(e?.status)) {
+      denyChatAccess(e);
+      return false;
+    }
+    if ([400, 404].includes(e?.status)) {
       handleInvalidTopic(taskId);
+      if (typeof tailProbe !== "undefined") tailProbe.wake();
       apply?.([]);
-      return;
+      return false;
     }
     if (!e?.network) {
       error.value = e?.message || String(e);
       apply?.([]);
     }
+    return false;
   }
 }
 
 const topicReads = liveRead((signal, apply, syncRunning) => refreshTopic(apply, syncRunning, signal));
 async function refreshTopic(apply, syncRunning = true, signal) {
   const taskId = activeTopicId.value;
-  if (!taskId || disposed) {
+  if (!taskId || disposed || tailDenied) {
     apply?.([]);
     return;
   }
@@ -763,7 +825,9 @@ async function refreshTopic(apply, syncRunning = true, signal) {
   }
   const req = ++topicLoadSeq;
   const touch = topicEventTouch;
-  const isCurrent = () => !disposed && req === topicLoadSeq && inTopic.value && activeTopicId.value === taskId;
+  let generation = dialogGeneration;
+  const expectedSession = topicState.value.session;
+  const isCurrent = () => !disposed && !tailDenied && generation === dialogGeneration && req === topicLoadSeq && inTopic.value && activeTopicId.value === taskId;
   const last = topicState.value.lastSeq || 0;
   const prevUpdateRev = topicState.value.updateRev || 0;
   const prevTop = transcript.value?.scrollTop ?? 0;
@@ -774,14 +838,19 @@ async function refreshTopic(apply, syncRunning = true, signal) {
     const revParam = prevUpdateRev > 0 ? `&updatedAfter=${prevUpdateRev}` : "";
     let res = await props.api(topicChatPath(taskId, usedIncremental ? `after=${last}${revParam}` : `limit=${TOPIC_PAGE_SIZE}`), "GET", undefined, { signal });
     if (!isCurrent()) return;
-    if (usedIncremental && Number.isSafeInteger(res?.lastSeq) && res.lastSeq < last) {
+    if (usedIncremental && ((res?.session?.id && res.session.id !== expectedSession) ||
+        (Number.isSafeInteger(res?.lastSeq) && res.lastSeq < last))) {
       usedIncremental = false;
       res = await props.api(topicChatPath(taskId, `limit=${TOPIC_PAGE_SIZE}`));
       if (!isCurrent()) return;
     }
     mergeServerTaskStatus(res?.taskStatus);
     mergeServerTaskMeta(res?.taskMeta);
-    if (res?.session?.id) artifactSession.value = res.session.id;
+    const session = res?.session?.id || "";
+    if (session) {
+      confirmChatSession(session, "topic");
+      generation = dialogGeneration;
+    }
     const incoming = res?.messages || [];
     const merged = usedIncremental
       ? (incoming.length ? mergeMessages(topicState.value.messages, incoming) : topicState.value.messages)
@@ -794,6 +863,7 @@ async function refreshTopic(apply, syncRunning = true, signal) {
     const nextUpdateRev = Number.isSafeInteger(res?.updateRev) ? Math.max(usedIncremental ? prevUpdateRev : 0, res.updateRev) : (usedIncremental ? prevUpdateRev : 0);
     topicState.value = {
       taskId,
+      session, verified: !!session,
       messages: merged,
       hasMore: nextHasMore,
       loaded: true,
@@ -802,7 +872,7 @@ async function refreshTopic(apply, syncRunning = true, signal) {
       loading: false,
       olderError: "",
     };
-    rememberTopicCache(taskId, { messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq, updateRev: nextUpdateRev });
+    rememberTopicCache(taskId, { session, messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq, updateRev: nextUpdateRev });
     if (syncRunning && touch === topicEventTouch && typeof res?.running === "boolean") {
       running.value = res.running;
     }
@@ -818,17 +888,24 @@ async function refreshTopic(apply, syncRunning = true, signal) {
         void stick.notifyNewMessages(addedVisible);
       }
     }
+    return true;
   } catch (e) {
-    if (!isCurrent()) return;
-    if ([400, 403, 404].includes(e?.status)) {
+    if (!isCurrent()) return false;
+    if ([401, 403].includes(e?.status)) {
+      denyChatAccess(e);
+      return false;
+    }
+    if ([400, 404].includes(e?.status)) {
       handleInvalidTopic(taskId);
+      if (typeof tailProbe !== "undefined") tailProbe.wake();
       apply?.([]);
-      return;
+      return false;
     }
     if (!e?.network) {
       error.value = e?.message || String(e);
       apply?.([]);
     }
+    return false;
   }
 }
 
@@ -838,6 +915,7 @@ async function chooseView(nextMode) {
   stopBubblePlayback();
   saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
   viewMode.value = target;
+  history.touch();
   resetVirtualWindow();
   if (target === "topic" && selectedTopic.value?.taskId) {
     topicDirty = false;
@@ -886,10 +964,7 @@ const history = createChatHistory({
       if (typeof res?.taskTag === "string") activeTag.value = res.taskTag;
       return res;
     } catch (e) {
-      if ([401, 403, 404].includes(e.status)) {
-        olderReferences.value = [];
-        clearArchive(false);
-      }
+      if ([401, 403, 404].includes(e.status) && !args[2]?.signal?.aborted) denyChatAccess(e);
       throw e;
     }
   },
@@ -902,18 +977,76 @@ const history = createChatHistory({
 });
 
 const retryTail = retryRead(() => void refresh(), () => props.active && !disposed && !document.hidden);
+let observedTail = "";
+const tailEligible = () => props.active && !disposed && !tailDenied && hydrated.value &&
+  !document.hidden && navigator.onLine !== false;
+function verifiedWatermark() {
+  const state = topicState.value;
+  const session = boundDialogSession || (history.verified ? history.session : "") || (state.verified ? state.session : "");
+  const main = history.verified && history.session === session;
+  const topic = state.verified && state.session === session;
+  return { session, lastSeq: Math.max(main ? history.lastSeq() : 0, topic ? state.lastSeq || 0 : 0),
+    updateRev: Math.max(main ? history.updateRev : 0, topic ? state.updateRev || 0 : 0) };
+}
+const tailProbe = createChatTailProbe({
+  eligible: tailEligible,
+  busy: () => running.value || outboxCtrl.hasPending.value,
+  async probe(signal) {
+    const topic = activeTopicId.value, target = props.employeeId, before = verifiedWatermark();
+    let generation = dialogGeneration;
+    const current = () => !signal.aborted && tailEligible() && generation === dialogGeneration && props.employeeId === target && activeTopicId.value === topic;
+    let head;
+    try {
+      head = await props.api(`/employees/${encodeURIComponent(target)}/chat?tail=1`, "GET", undefined,
+        { signal, timeout: 8000, priority: "low" });
+    } catch (e) {
+      // Revocation may also arrive while push is unavailable. Immediately
+      // invalidate pending reads and both main/topic caches, even if the user
+      // is currently viewing a topic. A network failure only backs off.
+      if (current() && [401, 403, 404].includes(e?.status)) denyChatAccess(e);
+      return false;
+    }
+    if (!current() || !head?.session?.id || !Number.isSafeInteger(head.lastSeq) ||
+        !Number.isSafeInteger(head.updateRev) || typeof head.running !== "boolean") return false;
+    const exact = JSON.stringify([head.session.id, head.lastSeq, head.updateRev]);
+    const relation = classifyChatHead(before, verifiedWatermark(), head);
+    if (relation === "stale") return undefined;
+    if (relation === "reset") {
+      confirmChatSession(head.session.id, "probe", true);
+      generation = dialogGeneration;
+      observedTail = "";
+    }
+    const mainHasHead = !topic && history.verified && history.session === head.session.id &&
+      history.lastSeq() === head.lastSeq && history.updateRev === head.updateRev;
+    const known = (mainHasHead || observedTail === exact) && head.running === running.value;
+    if (known) { observedTail = exact; return undefined; }
+    // A lightweight probe is only an invalidation: never advance the real
+    // message/update or read-receipt cursors to the probe's raw maximum.
+    // Queue a fresh read even if an earlier GET is still in flight.
+    const synced = await refresh(undefined, true, undefined, true);
+    if (!current() || synced !== true) return false;
+    observedTail = exact;
+    return true;
+  },
+});
+watch([() => props.active, () => props.employeeId, activeTopicId, hydrated], () => {
+  tailProbe.pause();
+  observedTail = "";
+  if (tailEligible()) tailProbe.start();
+}, { flush: "post" });
+watch(running, value => { if (value && tailEligible()) tailProbe.kick(); });
 function confirmedTailSeq() {
-  return inTopic.value
-    ? Math.max(history.lastSeq(), topicState.value.loaded ? (topicState.value.lastSeq || 0) : 0)
-    : history.lastSeq();
+  if (!inTopic.value) return history.verified ? history.lastSeq() : 0;
+  const state = topicState.value;
+  if (!state.verified || !state.session || state.taskId !== activeTopicId.value) return 0;
+  return Math.max(state.lastSeq || 0, history.verified && history.session === state.session ? history.lastSeq() : 0);
 }
 function confirmTail() {
-  if (disposed || !props.active || document.hidden) return;
-  const session = history.session || artifactSession.value;
-  const readyToConfirm = inTopic.value ? (topicState.value.loaded && !!session) : (history.verified && !!session);
-  if (!readyToConfirm) return;
+  if (disposed || tailDenied || !props.active || document.hidden) return;
+  const session = inTopic.value ? (topicState.value.verified && topicState.value.session) : (history.verified && history.session);
+  if (!session || session !== boundDialogSession) return;
   const seq = confirmedTailSeq();
-  if (seq > 0) emit("received", props.employeeId, session, seq);
+  if (seq > 0) emit("received", props.employeeId, session, seq, mountedChatEpoch);
 }
 watch(
   () => [props.active, inTopic.value, lastSeq.value, topicState.value.loaded, topicState.value.lastSeq, artifactSession.value],
@@ -927,7 +1060,7 @@ watch(
     const tail = confirmedTailSeq();
     if (summaryLast > tail) {
       pendingRevisionRefresh = false;
-      void refresh();
+      void refresh(undefined, true, undefined, true);
     } else if (summaryUnread > 0 && tail > 0) {
       confirmTail();
     }
@@ -935,13 +1068,15 @@ watch(
   { flush: "post" },
 );
 function onChatVisible() {
-  if (document.hidden) {
+  if (document.hidden || navigator.onLine === false) {
+    tailProbe.pause();
     stopBubblePlayback();
     return;
   }
   if (props.active) {
     confirmTail();
-    void refresh();
+    void refresh(undefined, true, undefined, true);
+    tailProbe.start();
   }
 }
 function onChatFocus() {
@@ -957,12 +1092,17 @@ onMounted(() => {
   document.addEventListener("visibilitychange", onChatVisible);
   window.addEventListener("pageshow", onChatVisible);
   window.addEventListener("focus", onChatFocus);
+  window.addEventListener("online", onChatVisible);
+  window.addEventListener("offline", onChatVisible);
 });
 onBeforeUnmount(() => {
+  tailProbe.pause();
   retryTail.reset();
   document.removeEventListener("visibilitychange", onChatVisible);
   window.removeEventListener("pageshow", onChatVisible);
   window.removeEventListener("focus", onChatFocus);
+  window.removeEventListener("online", onChatVisible);
+  window.removeEventListener("offline", onChatVisible);
 });
 
 function onLoadTask(taskId) {
@@ -1032,26 +1172,30 @@ async function revealSeqInDom(seq) {
 }
 
 async function jumpTo(seq, fromTopic = false) {
-  if (!Number.isSafeInteger(seq) || seq < 1 || seq === Number.MAX_SAFE_INTEGER) return;
+  if (tailDenied || !Number.isSafeInteger(seq) || seq < 1 || seq === Number.MAX_SAFE_INTEGER) return;
+  const generation = dialogGeneration, session = boundDialogSession;
+  const currentQuote = () => !disposed && !tailDenied && generation === dialogGeneration && session === boundDialogSession;
   await nextTick();
   let target = await revealSeqInDom(seq);
   // Page linearly at most 3 pages; older quotes are fetched directly by seq anchor.
   let pages = 0;
-  while (!target && pages < MAX_JUMP_PAGES && (inTopic.value ? activeHasMore.value : hasMore.value) && (activeMessages.value[0]?.seq ?? Infinity) > seq && !disposed) {
+  while (currentQuote() && !target && pages < MAX_JUMP_PAGES && (inTopic.value ? activeHasMore.value : hasMore.value) && (activeMessages.value[0]?.seq ?? Infinity) > seq && !disposed) {
     const first = activeMessages.value[0]?.seq;
     await loadOlder(true);
     pages++;
     target = await revealSeqInDom(seq);
     if (activeMessages.value[0]?.seq === first) break;
   }
+  if (!currentQuote()) return;
   if (!target && inTopic.value && !fromTopic && !disposed) {
     await chooseView("main");
+    if (!currentQuote()) return;
     return jumpTo(seq, true);
   }
   if (!target && !inTopic.value && !disposed) {
     try {
       const page = await props.api(`/employees/${props.employeeId}/chat?before=${seq + 1}&limit=1&stepSummaries=1`);
-      if (disposed) return;
+      if (!currentQuote() || !session || page?.session?.id !== session) return;
       mergeServerTaskStatus(page?.taskStatus);
       mergeServerTaskMeta(page?.taskMeta);
       const source = page?.messages?.find((row) => row.seq === seq);
@@ -1064,6 +1208,7 @@ async function jumpTo(seq, fromTopic = false) {
       return;
     }
   }
+  if (!currentQuote()) return;
   if (!target) { error.value = "原消息暂不可见或已不存在"; return; }
   stick.unlock();
   target.dispatchEvent(new CustomEvent("vega-select-version", { detail: { seq } }));
@@ -1089,7 +1234,7 @@ function clearArchive(canLoad = true) {
   archiveFailed.value = false;
 }
 async function loadArchive() {
-  if (disposed || inTopic.value || archiveRequest || !hasArchivePage.value) return;
+  if (disposed || tailDenied || inTopic.value || archiveRequest || !hasArchivePage.value) return;
   const controller = archiveRequest = new AbortController();
   archiveLoading.value = true;
   archiveFailed.value = false;
@@ -1100,6 +1245,7 @@ async function loadArchive() {
     if (disposed || controller.signal.aborted || !props.hasHistory) return;
     const added = archivePage(page.messages, offset);
     const apply = () => {
+      if (disposed || tailDenied || controller.signal.aborted) return;
       archiveMore.value = !!added.length && (page.hasMore ?? offset + added.length < page.total);
       archivedRows.value = added.concat(archivedRows.value);
     };
@@ -1143,29 +1289,41 @@ async function applyOlderPage(apply) {
 
 /** Prepend one older page while keeping the message under the reader's eyes exactly where it was. */
 async function loadOlder(liveOnly = false) {
-  if (loadingOlder.value || !activeHasMore.value || disposed) return;
+  if (loadingOlder.value || !activeHasMore.value || disposed || tailDenied) return;
   if (inTopic.value) {
     const taskId = activeTopicId.value;
-    const first = topicState.value.messages[0]?.seq;
-    if (!taskId || !first || topicState.value.taskId !== taskId) return;
+    const first = topicState.value.messages[0]?.seq, session = topicState.value.session, generation = dialogGeneration;
+    if (!taskId || !first || !session || topicState.value.taskId !== taskId) return;
     loadingOlder.value = true;
     topicState.value = { ...topicState.value, olderError: "" };
     try {
       const res = await props.api(topicChatPath(taskId, `before=${first}&limit=${TOPIC_PAGE_SIZE}`));
-      if (disposed || !inTopic.value || activeTopicId.value !== taskId || topicState.value.messages[0]?.seq !== first) return;
+      if (disposed || tailDenied || generation !== dialogGeneration || !inTopic.value || activeTopicId.value !== taskId || topicState.value.messages[0]?.seq !== first) return;
+      if (res?.session?.id !== session) {
+        if (res?.session?.id) {
+          confirmChatSession(res.session.id, "probe", true);
+          void loadTopic(taskId, { resetScroll: false, forceFull: true });
+        }
+        return;
+      }
       mergeServerTaskStatus(res?.taskStatus);
       mergeServerTaskMeta(res?.taskMeta);
       await applyOlderPage(() => {
+        if (disposed || tailDenied || generation !== dialogGeneration || topicState.value.session !== session) return;
         const merged = mergeMessages(res?.messages || [], topicState.value.messages);
         const nextHasMore = (res?.messages?.length || 0) > 0 && Boolean(res?.hasMore);
         const nextLastSeq = Math.max(topicState.value.lastSeq || 0, merged.at(-1)?.seq || 0);
         topicState.value = { ...topicState.value, messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq };
-        rememberTopicCache(taskId, { messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq });
+        rememberTopicCache(taskId, { session, messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq, updateRev: topicState.value.updateRev });
       });
     } catch (e) {
-      if (!disposed && !e?.network) {
-        if ([400, 403, 404].includes(e?.status)) handleInvalidTopic(taskId);
-        else {
+      if (!disposed && !tailDenied && generation === dialogGeneration &&
+          inTopic.value && activeTopicId.value === taskId && topicState.value.session === session && !e?.network) {
+        if ([401, 403].includes(e?.status)) denyChatAccess(e);
+        else if ([400, 404].includes(e?.status)) {
+          handleInvalidTopic(taskId);
+          tailProbe.wake();
+        } else {
           topicState.value = { ...topicState.value, olderError: e?.message || String(e) };
           error.value = e?.message || String(e);
         }
@@ -1233,7 +1391,7 @@ async function load() {
     void loadTopic(selectedTopic.value.taskId, { resetScroll: true });
     void history.load().then(() => {
       if (!disposed) {
-        artifactSession.value = history.session || artifactSession.value;
+        if (history.verified) confirmChatSession(history.session);
         settled = true;
         baseSeq = lastSeq.value;
         void nextTick(confirmTail);
@@ -1259,7 +1417,7 @@ async function load() {
       cachedTop = transcript.value?.scrollTop ?? 0;
       if (virtualActive.value) scheduleVirtualSync();
     });
-    artifactSession.value = history.session;
+    if (history.verified) confirmChatSession(history.session);
     void nextTick(confirmTail);
     hydrated.value = true;
     if (disposed) return;
@@ -1286,7 +1444,9 @@ async function load() {
 }
 
 /** Fetch only messages after the newest one we hold; `apply` runs in the same tick as the merge. */
-async function refresh(apply, syncRunning = true, event) {
+async function refresh(apply, syncRunning = true, event, fresh = false) {
+  if (tailDenied) return false;
+  const generation = dialogGeneration, historyEpoch = history.historyEpoch;
   if (inTopic.value && typeof refreshTopic === "function") {
     return topicReads(activeTopicId.value, apply, syncRunning);
   }
@@ -1327,16 +1487,18 @@ async function refresh(apply, syncRunning = true, event) {
         artifactSession.value = history.session;
         maybeArmLiveBubbles(incoming);
         apply?.(incoming);
-      }, syncRunning);
+      }, syncRunning, fresh);
     } else {
-      added = await history.newer(apply, syncRunning);
+      added = await history.newer(apply, syncRunning, fresh);
       if (bubblePlayback.value && added?.some((m) => Number.isSafeInteger(m?.seq) && m.seq > bubblePlayback.value.seq)) {
         stopBubblePlayback();
       }
     }
+    if (disposed || tailDenied || generation !== dialogGeneration) return false;
     if (typeof retryTail !== "undefined") { retryTail.reset(); void nextTick(confirmTail); }
     artifactSession.value = history.session;
-    if (disposed) return;
+    if (history.verified) confirmChatSession(history.session, "main", historyEpoch !== history.historyEpoch);
+    if (inTopic.value) return true; // never move the topic viewport for a late main-chat read
     if (typeof markTopicDirty === "function" && added?.length) markTopicDirty();
     const addedVisible = Math.max(0, foldedRows.value.length - prevVisibleCount);
     const grew = addedVisible > 0 || (added?.length > 0 && history.lastSeq() > prevLastSeq) || (!prevRunning && running.value);
@@ -1349,10 +1511,12 @@ async function refresh(apply, syncRunning = true, event) {
         void stick.notifyNewMessages(addedVisible);
       }
     }
+    return true;
   } catch (e) {
     if (!disposed && !props.active) pendingRevisionRefresh = true;
     if (!disposed && typeof retryTail !== "undefined") retryTail.failed(e);
     if (!disposed && !e.network && !e.aborted) { error.value = e.message; apply?.([]); }
+    return false;
   }
 }
 
@@ -1412,7 +1576,7 @@ function removeComposerFile(index) {
 }
 
 async function send() {
-  if (props.readonly || uploading.value || switchingTopic.value || (!draft.value.trim() && !files.value.length)) return;
+  if (tailDenied || props.readonly || uploading.value || switchingTopic.value || (!draft.value.trim() && !files.value.length)) return;
   stopBubblePlayback();
   error.value = "";
   const items = [...files.value];
@@ -1531,7 +1695,7 @@ watch(() => props.revision, () => {
     pendingRevisionRefresh = true;
     return;
   }
-  void refresh();
+  void refresh(undefined, true, undefined, true);
 });
 
 watch(() => props.active, async (isActive, wasActive) => {
@@ -1541,6 +1705,8 @@ watch(() => props.active, async (isActive, wasActive) => {
     return;
   }
   if (isActive && wasActive === false) {
+    if (inTopic.value && topicState.value.verified) confirmChatSession(topicState.value.session, "topic");
+    else if (history.verified) confirmChatSession(history.session);
     const saved = getEmployeeScroll(currentScrollKey());
     if (saved != null) {
       await stick.restoreScrollPosition(saved);
@@ -1566,6 +1732,7 @@ watch(
       stopBubblePlayback();
       saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
       viewMode.value = "topic";
+      history.touch();
       resetVirtualWindow();
       await loadTopic(nextId, { resetScroll: true });
       return;
@@ -1574,6 +1741,8 @@ watch(
       const wasInTopic = viewMode.value === "topic";
       if (wasInTopic) saveEmployeeScroll(topicScrollKey(prevId), stick.saveScrollPosition());
       topicLoadSeq++;
+      history.touch();
+      topicReads.cancel();
       viewMode.value = "main";
       topicState.value = { taskId: "", messages: [], hasMore: false, loaded: false, lastSeq: 0, loading: false, olderError: "" };
       if (wasInTopic) {
