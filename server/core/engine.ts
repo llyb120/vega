@@ -1,6 +1,8 @@
 import { discoverAndRefreshProviderNames } from "./provider-name-refresh";
 import { scopedFramePhase } from "./frame-evidence";
 import { projectHostReceipt } from "./model-receipt";
+import { saveReviewEvidence, type ReviewEvidencePointer } from "./review-evidence-store";
+import { redactReviewWireText } from "./review-redaction";
 import { activeBotMember, taskConversationUser, currentTag } from "./bot-sharing";
 import { latestUserInput, correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
 import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
@@ -2996,11 +2998,23 @@ export class Engine {
           progress.select(selection);
           const judge = await this.catalog.resolve(await this.config(session!), selection);
           signal.throwIfAborted();
-          const messages: Message[] = [...(progress.turn?.history ?? progress.formatHistory ?? []), { role: "user", text: input }];
-          if (progress.recoveryHint) messages.push({ role: "user", text: progress.recoveryHint });
           const rules = sessionUsesModelText(session)
             ? (repair ? REFERENCE_REPAIR_TEXT_RULES : previewOnly ? CODING_PREVIEW_TEXT_RULES : DELIVERY_REVIEW_TEXT_RULES)
             : (repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : DELIVERY_REVIEW_RULES);
+          // Query windows rotate before the actual selected model runs out
+          // of context. Backup models may have different windows.
+          const system=progress.turn?rules+"\n"+REVIEW_SESSION_RULES:rules;
+          progress.emit("review_context_window",judge.contextWindow);
+          progress.emit("review_context_reserve",Math.min(judge.maxOutputTokens,Math.max(1024,Math.floor(judge.contextWindow/8))));
+          const capacity={contextTokens:judge.contextWindow,reserveTokens:Math.min(judge.maxOutputTokens,Math.max(1024,Math.floor(judge.contextWindow/8))),
+            systemTokens:Math.ceil([...system].reduce((n,c)=>n+(c.charCodeAt(0)>127?1:0.25),0))+128};
+          progress.emit("review_system_tokens",capacity.systemTokens);
+          const visibleInput=redactReviewWireText(input,redact);
+          const fitted=progress.turn?.fit?.(visibleInput+(progress.recoveryHint||""),capacity);
+          const priorVisible=(fitted??progress.turn?.history??progress.formatHistory)?.map(row=>({...row,text:row.text===undefined?undefined:redactReviewWireText(row.text,redact)}));
+          const messages:Message[]=[...(priorVisible??[]),{role:"user",text:visibleInput}];
+          if(progress.recoveryHint)messages.push({role:"user",text:progress.recoveryHint});
+          progress.emit("review_actual_input_chars",messages.reduce((n,m)=>n+(m.text?.length||0),0));
           const auditMode: AuditCallMode = repair
             ? "reference_repair"
             : previewOnly
@@ -3008,7 +3022,7 @@ export class Engine {
               : progress.turn?.read
                 ? "read_continuation"
                 : "review";
-          const priorHistory = progress.turn?.history ?? progress.formatHistory;
+          const priorHistory = priorVisible;
           let trackedAudit: FlowAuditStored | undefined;
           const reply = await tracedFlowCall(this.store, key, "audit", signal,
             retry, () => emit("flow_changed"), async (_attach, callId) => {
@@ -3023,7 +3037,7 @@ export class Engine {
                 backup: Boolean(progress.backupModel),
                 recoveryHint: progress.recoveryHint,
                 judge,
-                input,
+                input:visibleInput,
                 history: priorHistory,
                 redact,
               });
@@ -6174,6 +6188,7 @@ export class Engine {
     const maxBytes = call.name === "polaris" ? POLARIS_OUTPUT_MAX_BYTES : TOOL_OUTPUT_CONTEXT_MAX_BYTES;
     let text = raw;
     let planArchive: string | undefined;
+    let reviewEvidence:ReviewEvidencePointer|undefined;
     if (Buffer.byteLength(raw) > maxBytes) {
       // Provider IDs can embed long signatures; hash the filename, keeping the original ID in history.
       const ext = isPlainText ? ".txt" : ".json";
@@ -6197,6 +6212,8 @@ export class Engine {
           : undefined;
         text = compactedPhase ?? archivedResult(call.name, value, raw, path, warning);
       }
+      if(sessionObj.taskId&&!o.error&&!o.privateResultRef&&!o.historicalRead&&!o.secret)
+        reviewEvidence=await saveReviewEvidence(this.store,sessionObj,call,raw,text,value?.truncated===true||value?.previewTruncated===true||value?.inlineTruncated===true);
     }
     return {
       role: "tool",
@@ -6214,6 +6231,7 @@ export class Engine {
       ...(o.coverageRecorded ? { coverageRecorded: true } : {}),
       ...(o.diagnostics && { diagnostics: redact.value(o.diagnostics) }),
       ...(o.consultation ? { consultation: o.consultation } : {}),
+      ...(reviewEvidence && {reviewEvidence}),
       ...(o.privateResultRef ? { privateResultRef: o.privateResultRef } : {}),
       ...(call.name === "read" && o.secret ? { skillReplayHash: createHash("sha256").update(o.secret).digest("hex") } : {}),
       text,

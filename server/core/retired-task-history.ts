@@ -437,6 +437,7 @@ export async function retireTaskHistory(store: Store, employee: string, tasks: r
       retainedSources: [...new Set([...(old?.retainedSources || []).filter(seq => !cut.sources.has(seq)), ...cut.retainedSources])],
       groupSources: [...new Set([...(old?.groupSources || []), ...cut.groupSources])],
     } satisfies SessionCut);
+    if(old?.whole||cut.whole)await store.run("DELETE FROM objects WHERE kind IN (?,?,?)","review-evidence-source:"+sid,"review-evidence-chunk:"+sid,"review-evidence-checkpoint:"+sid);
     const context = states.get(sid) ?? await store.object<ContextPointer>("context-state", sid);
     // Discard ambiguous derivatives, rebuild from surviving original messages.
     const folds = await store.all("SELECT id FROM folds WHERE session=?", sid);
