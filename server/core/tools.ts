@@ -453,6 +453,8 @@ export type Outcome = {
   adviserStop?: "configuration" | "technical" | "format"; // Only the host adviser gate sets this.
   diagnostics?: Message["diagnostics"];
   coverageRecorded?: boolean;
+  /** Host-only: wait for a coordinator event after committing this batch's receipts. */
+  awaitCoordinator?: true;
   historicalRead?: true;
   consultation?: import("./task-advisors").Consultation;
   phaseWork?: Work;
@@ -2043,8 +2045,14 @@ export class Tools {
         return this.coordinator.accept(call);
       }
       if (call.name === "task_complete") {
-        assert(!this.coordinator.busy, "专家仍在执行或结果未送达，请等待回执");
+        // A question already delivered to the parent may be what unblocks
+        // the remaining experts. Do not sleep instead of asking for its answer.
         assert(!this.coordinator.unanswered.length, "请先处理专家问题 " + this.coordinator.unanswered.map(w => w.questionId).join(", "));
+        if (this.coordinator.busy) return {
+          value: { ok: false, executed: false, code: "experts_pending", status: "waiting_for_experts",
+            next: "本次交付未执行。宿主等待首个专家事件或用户新指令；收到实际回执后重新判断是否交付，无需轮询或重写已有正文。" },
+          awaitCoordinator: true,
+        };
       }
     }
     const split = CHROME_TOOLS.has(call.name) || EMPLOYEE_TOOLS.has(call.name) || VAULT_TOOLS.has(call.name) || APPUSE_TOOLS.has(call.name);

@@ -4472,6 +4472,12 @@ export class Engine {
             }
             cachedAssigned = undefined;
             if (gate.pause) { await handlePause(session, [gate]); return; }
+            // Keep the coding gate's existing decision and receipts. When its
+            // reason is outstanding expert work rather than a failed review,
+            // wait for the same real event used by normal asynchronous dispatch.
+            if (coordinator?.busy && !coordinator.unanswered.length && eligible.some(c=>c.name==="task_complete") &&
+                ["coding_plan_pending","coding_verify_pending"].includes(gate.value.code))
+              await coordinator.wait(state, control.signal);
             continue;
           }
         }
@@ -4628,7 +4634,7 @@ export class Engine {
             }
             if (phaseMeta.has(i)) return;
             settled.add(i);
-            const { secret, background, diagnostics, ...publicResult } = outcome;
+            const { secret, background, diagnostics, awaitCoordinator: _awaitCoordinator, ...publicResult } = outcome;
             emit("tool_end", { call: calls[i], outcome: publicResult });
           }, runPhase, worker, abortPhases, guardTaskHistory);
         } finally { cleanupPhase?.(); }
@@ -4676,6 +4682,7 @@ export class Engine {
           if (await refreshDm()) continue;
           throw Error("任务上下文已清理，保留已发生操作的原始回执；不会重放");
         }
+        const awaitExpertEvent = !stop && !!coordinator && !outcomes.some(o=>o.error) && outcomes.some(o=>o.awaitCoordinator);
         const waitForPhase = !stop && coordinator?.launch(
           calls.some((call, i) => call.name === "task_progress" && outcomes[i].error),
         );
@@ -4849,7 +4856,12 @@ export class Engine {
             }
           }
         } else if (!session.phaseRole && !stop && !forceWrapUpReason) {
-          const stallReason = loopGuard.observe(reply.calls, outcomes);
+          // The host event wait already prevents polling. Don't count this
+          // nonterminal deferred submission as a failed/stalled operation.
+          const stallReason = awaitExpertEvent ? (() => {
+            const observed = reply.calls.map((call,i)=>({call,outcome:outcomes[i]})).filter(r=>!r.outcome.awaitCoordinator);
+            return loopGuard.observe(observed.map(r=>r.call), observed.map(r=>r.outcome));
+          })() : loopGuard.observe(reply.calls, outcomes);
           if (stallReason) {
             rtState.coordinatorLoopNudges++;
             if (rtState.coordinatorLoopNudges === 1) {
@@ -4967,7 +4979,7 @@ export class Engine {
         // model request sees it immediately, instead of ending and hoping a relaunch wins the race.
         sliceTurns++;
         if (stop && !state.steer.length) return;
-        if (waitForPhase && !outcomes.some(o => o.error)) await coordinator!.wait(state, control.signal);
+        if (awaitExpertEvent || (waitForPhase && !outcomes.some(o => o.error))) await coordinator!.wait(state, control.signal);
         // Yield Point 1: Cooperative turn-boundary time-slicing (zero overhead when uncontended; skips physical-desktop computer tasks).
         if (
           scheduled &&
@@ -6209,7 +6221,7 @@ export class Engine {
     await this.store.append(key, row);
     const context = this.active.get(key)?.context;
     if (context) this.budget(key, context, emit);
-    const { secret, background, diagnostics, ...publicResult } = o;
+    const { secret, background, diagnostics, awaitCoordinator: _awaitCoordinator, ...publicResult } = o;
     if (event) emit("tool_end", { call, outcome: publicResult });
   }
   private async appendOutcomes(
@@ -6241,7 +6253,7 @@ export class Engine {
     for (const [i, o] of outcomes.entries()) {
       stop ||= !!o.stop;
       if (!settled.has(i)) {
-        const { secret, background, diagnostics, ...publicResult } = o;
+        const { secret, background, diagnostics, awaitCoordinator: _awaitCoordinator, ...publicResult } = o;
         emit("tool_end", { call: calls[i], outcome: publicResult });
       }
     }

@@ -109,7 +109,7 @@ export class AsyncCoordinator {
   get assignments() {
     return [...this.bindings.values()].filter(w => w.phase.name !== "code_agent" && (this.pending(w.id) || w.questionId))
       .map(w => ({ workId: w.id, scope: w.scope, scene: w.phase.name,
-        status: w.questionId ? "awaiting_parent" : this.stages.has(w.id) ? "running" : "pending" }));
+        status: this.ready.some(r=>r.work.id===w.id) ? "result_ready" : w.questionId ? "awaiting_parent" : this.stages.has(w.id) ? "running" : "pending" }));
   }
   get unanswered() { return [...this.bindings.values()].filter(w => w.phase.name !== "code_agent" && w.questionId); }
   private pending(id: string) {
@@ -198,6 +198,12 @@ export class AsyncCoordinator {
         assert(prior.stage===gap.source && !prior.questionId,"补证只能续做当前帧原专家");
         if(this.gapDispatches.has(gap.key)) return {value:{status:"already_requested",workId:prior.id,gapBatch:gap.key}};
       }
+      // finish() can enqueue the outcome before the running/stage maps are
+      // cleared. A supplement must not be sent to that already-finished
+      // session or treated as a new continuation before the parent reads it.
+      if (this.ready.some(r => r.work.id === prior.id))
+        return { value: { ok: false, executed: false, status: "result_ready", workId: prior.id,
+          next: "专家已有新结果待阅。本次补充未发送、未续做；先阅读宿主即将送达的回执，仍有缺口时再决定是否续做。" } };
       const stage = this.stages.get(prior.id);
       if (stage && this.running.has(prior.id) && !gap) {
         assert(!a.contextRefs, "运行中仅接受文本补充");

@@ -299,3 +299,57 @@ test("accepted history-only gap batch interrupted at startup does not redispatch
     assert(!restored.busy);
   }finally{await store.close();}
 });
+
+test("a ready result is not a running expert or permission to reopen its work", async () => {
+  const store = await Store.open(":memory:");
+  const root = await store.newSession(parent);
+  const runs:string[] = [],steers:string[] = [];
+  let duringReturn:string|undefined, workId="";
+  const coordinator = new AsyncCoordinator(root,2,async (call,_phase,_control,onStage)=>{
+    runs.push(call.id); onStage("stage-"+call.id);
+    return {outcome:{value:{status:"blocked",result:"real returned result"}},stageId:"stage-"+call.id};
+  },(_id,text)=>steers.push(text),passthrough,undefined,undefined,async call=>()=>{
+    // Admission is released after finish() queues the result but before the
+    // running/stage maps are cleaned. Neither branch may steer that session.
+    if(call.id==="first")duringReturn=coordinator.accept({
+      name:"send_message",id:"during-return",arguments:{target:workId,message:"late supplement"},
+    }).value.status;
+  });
+  try {
+    coordinator.seq=1;
+    const dispatch=request("first",{scene:"computer"});
+    const original=coordinator.accept(dispatch).phaseWork!;
+    workId=original.id;
+    await store.append(root.id,{role:"tool",name:"delegate",phaseWork:original,text:"accepted"});
+    coordinator.launch();
+    await coordinator.wait({steer:[]},signal);
+    assert(coordinator.busy);
+    assert.equal(coordinator.assignments[0].status,"result_ready");
+    assert.equal(duringReturn,"result_ready","ready must win even before the live stage map is cleared");
+    const reply=(id:string,target:string=original.id,args:Record<string,unknown>={})=>({
+      name:"send_message",id,arguments:{target,message:"补充检查",...args},
+    });
+    assert.throws(()=>coordinator.accept(reply("unknown","other-work")),/无效/);
+    assert.throws(()=>coordinator.accept(reply("invalid-reply",original.id,{replyTo:"other-stage"})),/replyTo/);
+    const response=coordinator.accept(reply("late-message"));
+    assert.equal(response.value.status,"result_ready");
+    assert.equal(response.value.ok,false);
+    assert.equal(response.value.executed,false);
+    assert(!response.error&&!response.phaseWork&&!response.stop);
+    assert.deepEqual(steers,[]);
+    assert.equal(coordinator.launch(),false);
+    const rows:Message[]=[];
+    await coordinator.flush(store,row=>rows.push(row));
+    assert.equal(rows.length,1);
+    assert.match(rows[0].text!,/real returned result/);
+    assert.deepEqual(runs,["first"],"reading the existing result never reopens work");
+    assert(!coordinator.busy);
+    const explicit=coordinator.accept(reply("fresh-message"));
+    assert.equal(explicit.value.status,"accepted");
+    coordinator.launch();
+    await coordinator.wait({steer:[]},signal);
+    await coordinator.flush(store,row=>rows.push(row));
+    assert.deepEqual(runs,["first","fresh-message"],"only a new explicit call may resume");
+    assert.equal(rows.length,2);
+  }finally{await coordinator.close();await store.close();}
+});
