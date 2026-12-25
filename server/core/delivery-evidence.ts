@@ -21,6 +21,8 @@ export type ReviewFile = {
   reviewPath?: string;
   // Host only. Send the redacted report in sections, never as a second inline preview.
   report?: string;
+  /** Full captured textual attachment, available only by READ F<n>. */
+  queryText?: string;
   text?: string; truncated?: boolean;
 };
 
@@ -41,6 +43,7 @@ export function reviewFiles(files: { name: string; data: Buffer; reviewPath?: st
       const large = !report && data.length > limit * 4;
       const raw = large ? data.subarray(0, limit * 2).toString() + "…" + data.subarray(-limit * 2).toString() : data.toString();
       const text = redact.text(raw);
+      if(large)info.queryText=redact.text(data.toString());
       if (large || text.length > limit) {
         const half = Math.floor((limit - 1) / 2);
         info.text = text.slice(0, half) + "…" + text.slice(-half);
