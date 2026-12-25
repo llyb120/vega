@@ -26,6 +26,8 @@ import { markSeen, seenSeq } from "./seen.js";
 import EmployeeHeader from "./EmployeeHeader.vue";
 import WorkPanel from "./WorkPanel.vue";
 import AppSidebar from "./AppSidebar.vue";
+import OnboardingGuide from "./OnboardingGuide.vue";
+import { ONBOARDING_EXAMPLE } from "../../shared/onboarding";
 import PageHeader from "./PageHeader.vue";
 import ThemeSwitch from "./ThemeSwitch.vue";
 import Icon from "./Icon.vue";
@@ -265,6 +267,9 @@ const authenticated = ref(false),
   notice = ref(""),
   view = ref("employee");
 watch(view, closeNavigation);
+const onboarding = ref(null), onboardingReady = ref(false), onboardingBusy = ref(false);
+const onboardingScope = ref(0);
+
 const ALERT_DISMISS_MS = 6000;
 let noticeTimer, errorTimer, employeeErrorTimer;
 let errorToastHovered = false;
@@ -873,6 +878,110 @@ async function httpApi(path, method = "GET", data, options) {
 const inspectedSession = computed(() => view.value === "debug" ? pageSub.value : view.value === "group" ? selectedGroupTask.value?.session : employeeSession.value);
 const groupWorkspaceActive = computed(() => view.value === "group" && !selectedGroupTask.value?.session);
 const employeeWorkspaceActive = computed(() => view.value === "employee" && !inspectedSession.value);
+const tutorialBot = computed(() => selectedEmployeeSummary.value && employee.value.id === selectedEmployee.value
+  ? { ...selectedEmployeeSummary.value, ...employee.value }
+  : selectedEmployeeSummary.value);
+const tutorialCanChat = computed(() => !!tutorialBot.value && canExecute.value && !tutorialBot.value.readOnly);
+const tutorialHasDraft = computed(() => {
+  const c = employeeComposers.value[selectedEmployee.value];
+  return !!(c?.text?.trim() || c?.attachments?.length || c?.taskRefs?.length || c?.quote);
+});
+const tutorialCanTools = computed(() => tutorialCanChat.value && !!(tutorialBot.value.mine || tutorialBot.value.canEditSkills || tutorialBot.value.canEditMcp));
+const tutorialCanBrowser = computed(() => tutorialCanChat.value && !!(tutorialBot.value.canManage || tutorialBot.value.canAccessBrowser));
+const showOnboarding = computed(() => authenticated.value && onboardingReady.value && onboarding.value?.status === "active"
+  && (employeeWorkspaceActive.value && !employeeSession.value || view.value === "settings"));
+async function onboardingAction(action) {
+  if (!authenticated.value || onboardingBusy.value) return;
+  const scope = onboardingScope.value, owner = user.value?.id;
+  onboardingBusy.value = true;
+  try {
+    const change = revision => api("/auth/onboarding", "POST", { action, revision }, { timeout: 10000 });
+    let result = await change(onboarding.value?.revision ?? 0);
+    if (scope !== onboardingScope.value || owner !== user.value?.id) return;
+    // Two devices can advance simultaneously. Never replay stale "next" clicks;
+    // an explicit restart must really return to the first step.
+    if (action === "restart" && result.onboarding && (result.onboarding.step !== 1 || result.onboarding.status !== "active")) {
+      result = await change(result.onboarding.revision);
+      if (scope !== onboardingScope.value || owner !== user.value?.id) return;
+    }
+    onboarding.value = result.onboarding || null;
+    if (action === "restart" && (onboarding.value?.step !== 1 || onboarding.value?.status !== "active")) {
+      toast("教学进度刚刚在另一端发生变化，请再次点击重新观看教学。");
+      return;
+    }
+    if (["restart", "resume"].includes(action) && onboarding.value?.status === "active") {
+      // Rewatching is not navigation. Keep the live settings form mounted,
+      // including unsaved values; only an explicit guide navigation may leave it.
+      if (view.value !== "settings") {
+        employeeSession.value = "";
+        view.value = "employee";
+      }
+      closeNavigation();
+    }
+  } catch (err) {
+    if (scope === onboardingScope.value && owner === user.value?.id) toast("教学进度暂未保存，可稍后再试。不影响其他操作。");
+  } finally {
+    if (scope === onboardingScope.value) onboardingBusy.value = false;
+  }
+}
+function reopenOnboarding() {
+  if (onboarding.value?.status === "paused") return onboardingAction("resume");
+  if (onboarding.value?.status === "active") {
+    if (view.value !== "settings") {
+      employeeSession.value = "";
+      view.value = "employee";
+    }
+    closeNavigation();
+    return;
+  }
+  return onboardingAction("restart");
+}
+async function tutorialCreate() {
+  if (!canCreateBot.value || employees.value.length) return;
+  creatingEmployee.value = true;
+  openEmployee();
+  await nextTick();
+  document.querySelector(".create-page input")?.focus();
+}
+function tutorialChoose() {
+  if (!tutorialBot.value) return;
+  if (narrow.value) void openNavigation();
+  else void chooseEmployee(tutorialBot.value.id);
+}
+async function tutorialExample() {
+  const id = tutorialBot.value?.id;
+  const owner = user.value?.id;
+  if (!id || !tutorialCanChat.value || tutorialHasDraft.value) return;
+  await chooseEmployee(id);
+  if (owner !== user.value?.id || id !== selectedEmployee.value || !tutorialCanChat.value || employeeTab.value !== "chat") return;
+  // Return to the ordinary composer, never submit a message or change an existing draft.
+  onWorkPanelSelectTask("");
+  const c = employeeComposers.value[id];
+  if (!c || tutorialHasDraft.value) return;
+  c.text = ONBOARDING_EXAMPLE;
+  c.focusTick = (c.focusTick || 0) + 1;
+}
+function tutorialTasks() {
+  const id = tutorialBot.value?.id;
+  if (id) void chooseEmployeeTasks(id).then(() => {
+    // Teach the real existing tabs. Prefer a task with results if there is no work in progress.
+    if (selectedEmployee.value === id && employeeTab.value === "tasks")
+      showTasks(activeTasks.value.length ? defaultTaskFilter() : historyTasks.value.length ? "history" : "active");
+  });
+}
+async function tutorialSettings(sub) {
+  if (sub === "vault" || sub === "scenes" && canExecute.value) {
+    openAssistSettings(sub);
+    return;
+  }
+  const id = tutorialBot.value?.id;
+  const owner = user.value?.id;
+  if (!id || !(sub === "capabilities" && tutorialCanTools.value || sub === "browser" && tutorialCanBrowser.value)) return;
+  await chooseEmployee(id);
+  if (owner !== user.value?.id || selectedEmployee.value !== id) return;
+  if (employeeTabs.value.some(([tab]) => tab === sub)) await employeeTabChanged(sub);
+}
+
 const groupWorkspaceMounted = ref(false);
 const employeeWorkspaceMounted = ref(false);
 watch(groupWorkspaceActive, (active) => { if (active) groupWorkspaceMounted.value = true; }, { immediate: true, flush: "sync" });
@@ -1185,6 +1294,10 @@ async function groupClosed() {
   view.value = "employee";
 }
 async function enter(result) {
+  onboardingScope.value++;
+  onboardingReady.value = false;
+  onboardingBusy.value = false;
+  onboarding.value = result.onboarding || null;
   user.value = result.user;
   if (result.eventCursor) eventCursor = result.eventCursor;
   setupRequired.value = false;
@@ -1265,6 +1378,7 @@ async function enter(result) {
 
   // Base data & landing view are ready: release splash immediately so EmployeeChat/GroupChat can paint from IDB.
   authChecking.value = false;
+  onboardingReady.value = true;
 
   // Fetch only the landing view's detail concurrently (non-employee routes never block on refreshEmployee).
   let detailPromise = Promise.resolve();
@@ -1312,6 +1426,10 @@ async function login() {
   authBusy.value = false;
 }
 function resetLogin() {
+  onboardingScope.value++;
+  onboarding.value = null;
+  onboardingReady.value = false;
+  onboardingBusy.value = false;
   routeReady = false;
   if (typeof clearAllOutboxes === "function") clearAllOutboxes();
   if (typeof sessionFetchController !== "undefined") { sessionFetchController?.abort(); sessionFetchController = null; }
@@ -3195,6 +3313,7 @@ const unread = useUnread(
         :can-execute="canExecute"
         :can-create-bot="canCreateBot"
         :bot-creation="botCreation"
+        :show-tutorial="onboardingReady && onboarding && ['active', 'paused'].includes(onboarding.status)"
         :groups="employeeGroups"
         :legacy-groups="legacyGroups"
         :chats="groups"
@@ -3220,6 +3339,7 @@ const unread = useUnread(
         @select-session="(s) => { closeNavigation(); attempt(() => selectSession(s)); }"
         @remove-session="removeSession"
         @notify-feedback="toast($event)"
+        @tutorial="reopenOnboarding"
       />
     </aside>
     <section class="workspace" :inert="navigationOpen">
@@ -3228,6 +3348,11 @@ const unread = useUnread(
         <span>{{ circuitBreakerBannerText }}</span>
         <button v-if="isAdmin && !(view === 'settings' && pageSub === 'token-budget')" type="button" class="sm primary" @click="openAssistSettings('token-budget')">前往设置 · 手动启动</button>
       </div>
+      <OnboardingGuide v-if="showOnboarding" :state="onboarding" :busy="onboardingBusy"
+        :bot="tutorialBot" :can-create="canCreateBot" :can-chat="tutorialCanChat" :has-draft="tutorialHasDraft" :in-settings="view === 'settings'"
+        :can-models="canExecute" :can-tools="tutorialCanTools" :can-browser="tutorialCanBrowser"
+        @action="onboardingAction" @open-create="tutorialCreate" @choose-bot="tutorialChoose"
+        @example="tutorialExample" @tasks="tutorialTasks" @settings="tutorialSettings" />
       <template v-if="view === 'chat'">
         <PageHeader :title="conversationTitle" :subtitle="current ? (current.cwd || project) : '随时开始一个新对话'">
           <template #title-extra><span v-if="current?.phaseRole" class="pill">阶段记录</span><span v-if="isRunning" class="pill green"><span class="dot ok pulse"></span>执行中</span></template>
@@ -3558,7 +3683,7 @@ const unread = useUnread(
       <TokenStatsView v-else-if="view === 'usage'" :api="api" :admin="isAdmin" :self-id="user.id" :token-budget="tokenBudget" @open-budget="openAssistSettings('token-budget')" />
       <BrowserView v-else-if="view === 'browser' && isAdmin" :api="api" :csrf="csrfToken" :active="view === 'browser'" />
       <ExperiencesView v-else-if="view === 'experiences'" :api="api" :tab="pageSub" @tab="setPageTab" />
-      <SettingsView v-else-if="view === 'settings'" :api="api" :config="config" :user-id="user.id" :models="catalogModels" :tab="pageSub" :admin="isAdmin" :can-execute="canExecute" :employees="myEmployees" :token-budget="tokenBudget" @tab="setPageTab" @saved="onSettingsSaved" @budget-updated="onTokenBudgetUpdated" @error="error = $event" @notice="notice = $event" />
+      <SettingsView v-else-if="view === 'settings'" :api="api" :config="config" :user-id="user.id" :models="catalogModels" :tab="pageSub" :admin="isAdmin" :can-execute="canExecute" :employees="myEmployees" :token-budget="tokenBudget" @restart-tutorial="onboardingAction('restart')" @tab="setPageTab" @saved="onSettingsSaved" @budget-updated="onTokenBudgetUpdated" @error="error = $event" @notice="notice = $event" />
     </section>
     <div v-if="takeoverRequests.length" class="takeover-stack" role="alertdialog" aria-modal="false" aria-label="热心市民申请控制 Chrome">
       <div class="takeover-card">

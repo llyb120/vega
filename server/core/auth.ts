@@ -7,6 +7,7 @@ import {
 import { activeBotMember, canReadArchiveMedia, BOT_ARCHIVE, BOT_SHARE } from "./bot-sharing";
 import { EventEmitter } from "node:events";
 import type { Store, Session } from "./store";
+import { newOnboarding, transitionOnboarding, type OnboardingAction, type OnboardingState } from "../../shared/onboarding";
 export type Role = "admin" | "operator" | "viewer";
 export type User = {
   id: string;
@@ -234,7 +235,25 @@ export class Auth {
       });
     });
   }
+  async onboarding(userId: string): Promise<OnboardingState | null> {
+    return await this.store.object<OnboardingState>("user-onboarding", userId) ?? null;
+  }
+  async updateOnboarding(userId: string, action: unknown, revision: unknown) {
+    check(typeof action === "string" && ["next", "back", "pause", "resume", "skip", "restart"].includes(action), 400, "Invalid onboarding action");
+    check(typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0, 400, "Invalid onboarding revision");
+    return await this.store.transaction(async () => {
+      const current = await this.onboarding(userId);
+      const next = transitionOnboarding(current, action as OnboardingAction, revision);
+      if (next && next !== current) await this.store.save("user-onboarding", userId, next);
+      return next;
+    });
+  }
   async issue(user: User) {
+    // Existing accounts never acquire a tutorial simply by updating Vega.
+    // First successful sign-in is the sole automatic enrollment; persist before lastLogin.
+    if (user.lastLogin === 0) await this.store.transaction(async () => {
+      if (!await this.onboarding(user.id)) await this.store.save("user-onboarding", user.id, newOnboarding());
+    });
     const token = randomBytes(32).toString("base64url"),
       hash = digest(token),
       csrf = randomBytes(32).toString("base64url"),
