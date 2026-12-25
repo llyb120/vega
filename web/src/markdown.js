@@ -1,3 +1,5 @@
+import { verificationVideoLabel } from "../../shared/verification-media";
+import { safeVerificationAssets, verificationAssetSignature } from "./verification-media.js";
 import { ARCHIVE_URL_RE, ARCHIVE_URL_WITH_BASE_RE, archivePathURL, taskScreenshotURL, normalizeLocalArchiveURL, inlineArchiveImage } from "../../shared/markdown-archive-image.js";
 const ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
 const MARK = String.fromCharCode(0);
@@ -143,7 +145,7 @@ function imageURL(rawValue) {
  * user and per group). Employees the reader can open become links; `link: false` (users, other people's employees in
  * a group) renders a highlighted mention only.
  */
-let mentionPattern, mentionIds, archiveBase, archiveDebug = false;
+let mentionPattern, mentionIds, archiveBase, archiveDebug = false, verificationAssets;
 function useMentions(people, sig) {
   const resolved = resolveMentions(people, sig);
   mentionPattern = resolved.pattern;
@@ -408,9 +410,15 @@ export function renderInline(text, { report = false, cell = false } = {}) {
       /!\[([^\]\n]*)\]\([ \t]*(?:<([^<>\n]+)>|((?:\\[()\\]|[^()\s\\]|\([^()\s]*\))+))(?:[ \t]+(?:"([^"\n]*)"|'([^'\n]*)'))?[ \t]*\)/g,
       (match, alt, bracketed, bare, doubleTitle, singleTitle, offset, str) => {
         if (isPrecededByOddBackslashes(str, offset)) return match;
-        const url = imageURL((bracketed || bare).replace(/\\([()\\])/g, "$1"));
-        if (!url) return protect(escape(match), match);
+        const rawUrl=(bracketed||bare).replace(/\\([()\\])/g,"$1");
         alt = alt.replace(TOKEN, (_, i) => fragments[i].plain);
+        if(verificationVideoLabel(alt)){
+          const asset=verificationAssets?.get(rawUrl);
+          if(!asset)return protect('<span class="md-video-unavailable">'+escape(alt)+'（本版未绑定可播放视频，请查看附件）</span>',alt);
+          return protect('<span class="md-verification-video"><video controls playsinline preload="none" src="'+escape(asset.src)+'" aria-label="'+escape(alt)+'"></video><span class="md-video-label">'+escape(alt)+'</span></span>',alt);
+        }
+        const url = imageURL(rawUrl);
+        if (!url) return protect(escape(match), match);
         const title = (doubleTitle ?? singleTitle)?.replace(TOKEN, (_, i) => fragments[i].plain);
         return protect(`<img src="${escape(url)}" alt="${escape(alt)}"${title === undefined ? "" : ` title="${escape(title)}"`} loading="lazy" decoding="async" referrerpolicy="no-referrer">`, alt);
       },
@@ -540,7 +548,9 @@ export function renderMarkdown(text, options = {}) {
   const report = Boolean(options.report);
   const sig = typeof options.mentionSig === "string" ? options.mentionSig : mentionSignature(options.mentions);
   const useCache = !options.streaming && str.length <= MAX_MARKDOWN_CACHE_CHARS;
-  const cacheKey = useCache ? `${report ? "1" : "0"}|${debug ? "1" : "0"}|${sig.length}:${sig}|${base.length}:${base}|${str}` : "";
+  const media=safeVerificationAssets(options.verificationMedia);
+  const mediaSig=verificationAssetSignature(media);
+  const cacheKey = useCache ? `${report ? "1" : "0"}|${debug ? "1" : "0"}|${sig.length}:${sig}|${base.length}:${base}|${mediaSig.length}:${mediaSig}|${str}` : "";
 
   if (useCache) {
     const hit = markdownCache.get(cacheKey);
@@ -554,6 +564,7 @@ export function renderMarkdown(text, options = {}) {
   useMentions(options.mentions, sig);
   archiveBase = base || undefined;
   archiveDebug = debug;
+  verificationAssets=new Map(media.map(a=>[a.sourceUrl,a]));
   let result;
   try {
     result = renderBlocks(str, report);
@@ -562,6 +573,7 @@ export function renderMarkdown(text, options = {}) {
     mentionIds = undefined;
     archiveBase = undefined;
     archiveDebug = false;
+    verificationAssets=undefined;
   }
 
   if (useCache) {

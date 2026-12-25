@@ -4,6 +4,7 @@ import { finalChatNoticeBody } from "../../shared/chat-version-cards";
 import { availableChatStickerImage } from "../../shared/employee-stickers";
 import { stepOutputTitle } from "../../shared/step-output.js";
 import MessageText from "./MessageText.vue";
+import { fileVerificationAssets,versionVerificationAssets,verificationAnchored } from "./verification-media.js";
 import UserMessage from "./UserMessage.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 import UserAvatar from "./UserAvatar.vue";
@@ -500,6 +501,35 @@ async function readExactVersion(){
   finally{if(versionReadRequest===request){versionReadBusy.value=false;versionReadRequest=undefined;}}
 }
 
+// Verification movies follow the immutable selected version, never its neighboring
+// family's latest files. A lost historical read capability must also remove
+// a previously visible player; the playback route rechecks server authorization.
+const videoScope=computed(()=>({employeeId:archiveEmployeeId.value,taskId:archiveTaskId.value,groupId:props.groupId}));
+const historicalVideoAllowed=computed(()=>archiveRow.value
+  ? canReadExactVersion.value&&!versionReadError.value
+  : !versionCard.value||currentVersionVisible.value||(canReadExactVersion.value&&!versionReadError.value));
+const historyVideoAssets=computed(()=>!requirementCard.value&&historicalVideoAllowed.value
+  ? versionVerificationAssets(activeVersion.value,videoScope.value)
+  : []);
+const exactDetailVideoAssets=computed(()=>showExactVersionDetail.value
+  ? versionVerificationAssets(activeVersion.value,videoScope.value,versionDetail.value.files)
+  : []);
+const bodyVideoAssets=computed(()=>props.message.deliveryVersion?.id
+  ? versionVerificationAssets(props.message.deliveryVersion,videoScope.value)
+  : fileVerificationAssets(props.message.files,archiveBase.value));
+const displayedFiles=computed(()=>{
+  const files=(currentVersionVisible.value?props.message.files:historicalMedia.value?.files)||[];
+  if(!isHistoryVersionCard.value)return files;
+  return files.flatMap(file=>{
+    if(!file.verificationMedia)return [file];
+    if(!historicalVideoAllowed.value)return [];
+    // Even a movie attached outside the body uses its own version archive,
+    // and must not resolve to an unselected version or a live capture URL.
+    const bound=historyVideoAssets.value.find(a=>a.sourceUrl===file.verificationMedia.sourceUrl&&a.digest===file.verificationMedia.digest&&a.size===file.size);
+    return bound?[{...file,url:bound.src.replace(/\?inline=1$/,"")}]:[{...file,verificationMedia:undefined}];
+  });
+});
+
 const canExport = computed(() => currentVersionVisible.value && reportReceipt.value && (!!exportMarkdown.value || canLazyLoadExport.value));
 const canPreview = computed(() => currentVersionVisible.value && reportReceipt.value && (canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
 const exportTitle = computed(() => exportTitleOf(linkedTask.value?.text || props.message.tasks?.[0]?.title));
@@ -838,23 +868,23 @@ onBeforeUnmount(() => {
           <p v-if="reviewReason" class="chat-review-reason">{{ reviewReason }}</p>
           <div v-if="activeVersionBody" class="chat-vh-body">
             <div :class="['chat-reply-fold', { collapsed: longVersionReceipt && !versionExpanded }]">
-              <MessageText :text="versionReceiptParts.lead" :archive-base="archiveBase" :report="!requirementCard" :annotate-image="canReviewReport ? openReport : undefined" />
+              <MessageText :text="versionReceiptParts.lead" :verification-media="historyVideoAssets" :archive-base="archiveBase" :report="!requirementCard" :annotate-image="canReviewReport ? openReport : undefined" />
             </div>
             <button v-if="longVersionReceipt" class="chat-bubble-link chat-report-toggle" type="button" :aria-expanded="versionExpanded" @click="versionExpanded = !versionExpanded">
               {{ versionExpanded ? "收起正文" : `展开正文 · ${versionReceiptParts.lead.length} 字符` }}
             </button>
-            <MessageText v-if="versionReceiptParts.tail" :text="versionReceiptParts.tail" :archive-base="archiveBase" :report="true" :annotate-image="canReviewReport ? openReport : undefined" />
+            <MessageText v-if="versionReceiptParts.tail" :text="versionReceiptParts.tail" :verification-media="historyVideoAssets" :archive-base="archiveBase" :report="true" :annotate-image="canReviewReport ? openReport : undefined" />
           </div>
         </div>
         <template v-else-if="bodyText">
           <p v-if="deliveryReviewLabel(reviewState) && reviewState !== 'skipped_by_setting'" class="chat-review-state" role="note">{{ deliveryReviewLabel(reviewState) }}<small v-if="reviewReason">{{ reviewReason }}</small></p>
           <div :class="['chat-reply-fold', { collapsed: longReply && !replyExpanded }]">
-            <MessageText :annotate-image="canReviewReport ? openReport : undefined" :text="receiptParts.lead" :report="!!(message.delivery || archiveRow?.delivery)" :streaming="message.streaming" :archive-base="archiveBase" />
+            <MessageText :annotate-image="canReviewReport ? openReport : undefined" :text="receiptParts.lead" :verification-media="bodyVideoAssets" :report="!!(message.delivery || archiveRow?.delivery)" :streaming="message.streaming" :archive-base="archiveBase" />
           </div>
           <button v-if="longReply" class="chat-bubble-link chat-report-toggle" type="button" :aria-expanded="replyExpanded" @click="replyExpanded = !replyExpanded">
             {{ replyExpanded ? "收起正文" : `展开正文 · ${receiptParts.lead.length} 字符` }}
           </button>
-          <MessageText v-if="receiptParts.tail" :text="receiptParts.tail" :report="true" :archive-base="archiveBase" />
+          <MessageText v-if="receiptParts.tail" :text="receiptParts.tail" :verification-media="bodyVideoAssets" :report="true" :archive-base="archiveBase" />
         </template>
         <div v-if="archiveRow?.tasks?.length" class="chat-bubble-links">
           <span v-for="task in archiveRow.tasks" :key="task.id" class="archived-task">
@@ -862,7 +892,7 @@ onBeforeUnmount(() => {
           </span>
         </div>
         <img v-for="(image, index) in (currentVersionVisible ? message.images : historicalMedia?.images) || []" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" title="点击查看大图" loading="lazy" decoding="async" @click="openImageFromEvent($event, $event.currentTarget.closest('.chat-bubble'))" />
-        <FileCard v-for="(file, index) in (currentVersionVisible ? message.files : historicalMedia?.files) || []" :key="'f' + index" :file="file" :annotate-image="canReviewReport ? openReport : undefined" />
+        <FileCard v-for="(file, index) in displayedFiles" :key="'f' + index" :file="file" :download-only="verificationAnchored(file,isHistoryVersionCard?activeVersionBody:bodyText)" :annotate-image="canReviewReport ? openReport : undefined" />
         <PreviewCard v-if="currentVersionVisible ? message.preview : historicalMedia?.preview" :preview="currentVersionVisible ? message.preview : historicalMedia?.preview" />
         <template v-if="showStepLink && stepOutput">
           <FileCard v-for="(file, index) in stepOutput.files || []" :key="'sf' + (file.url || file.blobId || index)" :file="file" />
@@ -891,7 +921,7 @@ onBeforeUnmount(() => {
           </button>
           <p v-if="versionReadError" role="alert">{{ versionReadError }}</p>
           <div v-if="showExactVersionDetail" class="chat-vh-body">
-            <MessageText :text="versionDetail?.text || ''" report :archive-base="archiveBase" />
+            <MessageText :text="versionDetail?.text || ''" report :archive-base="archiveBase" :verification-media="exactDetailVideoAssets" />
             <a v-for="(file, index) in versionDetail?.files || []" :key="index" class="chat-bubble-link"
               :href="'/api' + exactVersionPath + '/files/' + index" :download="file.name">{{ file.name }}</a>
           </div>

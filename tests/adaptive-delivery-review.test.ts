@@ -73,6 +73,24 @@ test('fiction and private draft are distinct from factual claims or risky intent
   assert.equal(classify({rows:[],userText:fiction},{text:fiction+'：扩展任务范围'}).route,'strict');
 });
 
+test('verification video anchors never enter adaptive plain-text paths, even without explicit files',()=>{
+  const draft='撰写一份仅供我自己参考的草稿',fiction='写一则虚构故事';
+  const marker='![视频：核验](/api/files/employees/e/t/media/verification-'+'a'.repeat(64)+'.mp4)';
+  for(const text of [draft,fiction]){
+    const plain={...proposal,body:'普通正文',summary:'摘要',evidence:'草稿',files:[]};
+    const expected=text===draft?'deferred':'host';
+    assert.equal(classify({rows:[],userText:text,proposal:plain},{text}).route,expected);
+    for(const field of ['body','summary'] as const){
+      const anchored={...plain,[field]:marker};
+      assert.equal(classify({rows:[],userText:text,proposal:anchored},{text}).route,'strict');
+      assert.equal(classify({mode:'off',rows:[],userText:text,proposal:anchored},{text}).status,'skipped_by_setting');
+    }
+    // A documentation example inside code is not a video publication.
+    assert.equal(classify({rows:[],userText:text,proposal:{...plain,body:'`'+marker+'`'}},{text}).route,expected);
+    assert.equal(classify({rows:[],userText:text,proposal:{...plain,files:[{name:'verification.mp4'}]}},{text}).route,'strict');
+  }
+});
+
 async function fixture(text='撰写一份仅供我自己参考的草稿') {
   const dir=await mkdtemp(join(tmpdir(),'vega-adaptive-'));
   const store=await Store.open(join(dir,'fixture.sqlite'));
