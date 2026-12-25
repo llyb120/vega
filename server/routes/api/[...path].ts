@@ -1,3 +1,4 @@
+import { chatVersionIndex } from "../../core/chat-version-index";
 import { effectiveDeliveryReviewMode, isDeliveryReviewMode } from "../../../shared/delivery-review-mode";
 import { botMigration } from "../../core/bot-group-migration";
 import {
@@ -1442,7 +1443,7 @@ export default defineEventHandler(async (event) => {
           ? await employee.taskInfoMap(referencedTaskIds)
           : { taskStatus: {}, taskMeta: {} };
         const isAdmin = access.mine && user.role === "admin";
-        const rawMessages = fullExport ? history.messages : history.messages.map(slimMessage);
+        const rawMessages = fullExport ? history.messages : (await chatVersionIndex(store, session.id, history.messages, scoped)).map(slimMessage);
         const messages = isAdmin
           ? rawMessages
           : rawMessages.map((m) => redactMessageForViewer(m, false, { ownerId: profile.ownerId, viewerId: user.id }));
@@ -2614,7 +2615,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
           }
       }
       const isAdmin = !session.botUserId && user.role === "admin";
-      const rawMessages = (page.messages || []).map(slimMessage);
+      const rawMessages = (await chatVersionIndex(store, session.id, page.messages || [])).map(slimMessage);
       const messages = isAdmin
         ? rawMessages
         : rawMessages.map((m) => redactMessageForViewer(m, false, { ownerId: profile.ownerId, viewerId: user.id }));
@@ -2634,7 +2635,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
     ]);
     const isAdmin = user.role === "admin";
     const employeeOwners = new Map((view.employees || []).map((p) => [p.id, p.ownerId]));
-    const rawGroupMessages = (page.messages || []).map(slimMessage);
+    const rawGroupMessages = (await chatVersionIndex(store, group.session, page.messages || [])).map(slimMessage);
     const messages = isAdmin
       ? rawGroupMessages
       : rawGroupMessages.map((m) => {
@@ -2644,7 +2645,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
               ? m.author.id
               : undefined;
           return redactMessageForViewer(user.role === "viewer" && ownerId !== user.id && (m.deliveryVersion || m.deliveryVersionHistory)
-                ? { ...m, deliveryVersion: undefined, deliveryVersionHistory: undefined, deliveryVersionSettled: undefined } : m, false, { ownerId, viewerId: user.id });
+                ? { ...m, deliveryVersion: undefined, deliveryVersionHistory: undefined, deliveryVersionSettled: undefined, chatVersionPeers:undefined, chatVersionManifest:undefined,chatVersionAlias:undefined } : m, false, { ownerId, viewerId: user.id });
         });
     return { thread, title: group.name, authors, running: Object.values(group.memberSessions || {}).some((s) => engine.active.has(String(s))), readSeq, ...page, messages };
   }
@@ -2819,7 +2820,7 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
       ]);
       const isAdmin = user.role === "admin";
       const employeeOwners = new Map((view.employees || []).map((p) => [p.id, p.ownerId]));
-      const rawMessages = fullExport ? page.messages : page.messages.map(slimMessage);
+      const rawMessages = fullExport ? page.messages : (await chatVersionIndex(store, group.session, page.messages, scoped)).map(slimMessage);
       const messages = isAdmin
         ? rawMessages
         : rawMessages.map((m) => {
@@ -2829,7 +2830,7 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
                 ? m.author.id
                 : undefined;
             return redactMessageForViewer(user.role === "viewer" && ownerId !== user.id && (m.deliveryVersion || m.deliveryVersionHistory)
-                ? { ...m, deliveryVersion: undefined, deliveryVersionHistory: undefined, deliveryVersionSettled: undefined } : m, false, { ownerId, viewerId: user.id });
+                ? { ...m, deliveryVersion: undefined, deliveryVersionHistory: undefined, deliveryVersionSettled: undefined, chatVersionPeers:undefined, chatVersionManifest:undefined,chatVersionAlias:undefined } : m, false, { ownerId, viewerId: user.id });
           });
       return { ...page, messages, group: view, taskStatus, taskMeta };
     }

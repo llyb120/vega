@@ -59,6 +59,7 @@ jobs:
           tests/employee-scenes.test.ts
           tests/requirement-alignment.test.ts
           tests/progressive-query.test.ts
+          tests/chat-version-cards.test.ts
           tests/engine-phase-recovery.test.ts
           tests/async-coordinator.test.ts
           tests/final-review-progress.test.ts
@@ -142,6 +143,7 @@ jobs:
             tests/delivery-versions-browser.test.ts \
             tests/delivery-summary-browser.test.ts \
             tests/onboarding-browser.test.ts \
+            tests/chat-version-cards-browser.test.ts \
             tests/adaptive-review-browser.test.ts \
             tests/flow-audit-detail.test.ts \
             tests/task-artifacts-tab.test.ts

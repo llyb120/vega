@@ -33,6 +33,13 @@ export function dialogMessage(row) {
   } : undefined);
   return {
     archiveRow: row, role: row.role, text: row.text, at: row.at, error: row.error,
+    ...(row.versionPeer && row.versionScope ? {
+      versionScope:row.versionScope, topicTaskId:row.versionPeer.topicTaskId,
+      deliveryVersion:row.versionPeer.deliveryVersion, deliveryVersionHistory:row.versionPeer.deliveryVersionHistory,
+      requirementNoticeVersion:row.versionPeer.requirementNoticeVersion,
+      deliveryVersionSettled:row.versionPeer.deliveryVersionSettled, taskNoticeId:row.versionPeer.taskNoticeId,
+      chatVersionPeers:row.versionPeers, chatVersionAlias:row.versionPeer.chatVersionAlias,
+    } : {}),
     stepOutput, preview: row.preview, sticker: row.sticker,
     ...(Array.isArray(row.bubbleParts) && row.bubbleParts.length >= 2 ? { bubbleParts: row.bubbleParts } : {}),
     files: media(row.files), images: media(row.images, true),

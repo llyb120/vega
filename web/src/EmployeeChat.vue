@@ -27,7 +27,7 @@ import { useStickBottom } from "./use-stick-bottom.js";
 import { openImageLightbox } from "./image-lightbox.js";
 import { isImeEvent, hasActionModifier, DEFAULT_SLASH_COMMANDS } from "./mention.js";
 import { formatSleepScheduleRange } from "../../shared/sleep-schedule";
-import { foldDeliveryVersionMessages } from "../../shared/delivery-version-history";
+import { foldChatVersionCards } from "../../shared/chat-version-cards";
 
 const props = defineProps({
   shared: Boolean, tag: String, hasHistory: Boolean,
@@ -341,7 +341,7 @@ const mergedRows = computed(() => {
   return outboxCtrl.merge(base);
 });
 
-const foldedRows = computed(() => foldDeliveryVersionMessages(mergedRows.value, {
+const foldedRows = computed(() => foldChatVersionCards(mergedRows.value, {
   taskById: effectiveTaskById.value,
   reviewing: { topic: activeTopicId.value, session: artifactSession.value, userId: props.userId },
   taskStatus: taskStatus.value,
@@ -349,7 +349,7 @@ const foldedRows = computed(() => foldDeliveryVersionMessages(mergedRows.value, 
 
 const timeline = computed(() => inTopic.value || !props.hasHistory || !archivedRows.value.length
   ? foldedRows.value
-  : dialogTimeline(foldedRows.value, archivedRows.value, liveStart.value, archiveMore.value && !archiveFailed.value, olderReferences.value));
+  : dialogTimeline(foldedRows.value, foldChatVersionCards(archivedRows.value), liveStart.value, archiveMore.value && !archiveFailed.value, olderReferences.value));
 
 // 「新」分界：进来时上次看到的位置之后是新的；来了新消息就收起（切出再进来也不会再出现）。
 const newFrom = seenSeq(props.userId, props.employeeId);
@@ -1066,6 +1066,7 @@ async function jumpTo(seq, fromTopic = false) {
   }
   if (!target) { error.value = "原消息暂不可见或已不存在"; return; }
   stick.unlock();
+  target.dispatchEvent(new CustomEvent("vega-select-version", { detail: { seq } }));
   target.scrollIntoView({ block: "center", behavior: "instant" });
   target.focus({ preventScroll: true });
   scheduleVirtualSync();
@@ -1315,7 +1316,7 @@ async function refresh(apply, syncRunning = true, event) {
     startBubblePlayback(sid, msg);
   };
   try {
-    const appended = event?.chatRow && history.append(event.session, event.chatRow);
+    const appended = event?.chatRow && !event.chatRow.deliveryVersion && !event.chatRow.requirementNoticeVersion && history.append(event.session, event.chatRow);
     let added;
     if (appended) {
       artifactSession.value = history.session;

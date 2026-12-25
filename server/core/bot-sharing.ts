@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { chatVersionIndex } from "./chat-version-index";
+import { chatVersionPeer, chatVersionKind } from "../../shared/chat-version-cards";
 import { stepRevisionDisplay } from "./step-revision-display";
 import { projectChatSticker } from "../../shared/employee-stickers";
 import { check } from "./auth";
@@ -466,7 +469,7 @@ function dialogPreview(preview: Message["preview"]) {
 
 // Whitelist user-visible content only. Never return model messages, reasoning,
 // mutable choice cards, grants, private paths or the underlying session.
-export function dialogRow(row: Readonly<Message>, origin = "") {
+export function dialogRow(row: Readonly<Message>, origin = "", versionScope = "") {
   if (row.notice || row.backgroundReceipt || (row.role !== "user" && row.role !== "assistant")) return [];
   const text = row.displayText || row.text || "";
   if (!text && !row.files?.length && !row.images?.length && !row.tasks?.length && !row.stepOutput && !row.preview) return [];
@@ -476,8 +479,20 @@ export function dialogRow(row: Readonly<Message>, origin = "") {
     row.bubbleParts.every((part) => typeof part === "string" && part.trim().length > 0)
       ? row.bubbleParts
       : undefined;
+  // Archive readers only see the same published messages; no live question
+  // or acceptance tokens. The opaque room scope prevents matching two rooms
+  // sharing their name or sequence numbers.
+  const safePeer=(value:any)=>{
+    const {decisionSeq:_decision,interimVersion:_interim,chatVersionManifest:_manifest,author:_author,...peer}=value;
+    return {...peer,
+      chatVersionAlias:peer.chatVersionAlias?createHash("sha256").update(versionScope+":"+peer.chatVersionAlias).digest("hex"):undefined,
+      taskNoticeId:peer.taskNoticeId?createHash("sha256").update(versionScope+":"+peer.taskNoticeId).digest("hex"):undefined,
+      deliveryVersionHistory:peer.deliveryVersionHistory?.map(({interimVersion:_i,...v}:any)=>v)};
+  };
+  const version=versionScope&&chatVersionKind(row)&&chatVersionPeer(row);
   return [{
     role: row.role, at: row.at, seq: row.seq, origin, text,
+    ...(version?{versionScope,versionPeer:safePeer(version),versionPeers:row.chatVersionPeers?.map(safePeer)}:{}),
     delivery: row.delivery, error: row.error, preview: dialogPreview(row.preview),
     sticker: projectChatSticker(row.sticker),
     ...(bubbleParts ? { bubbleParts } : {}),
@@ -511,11 +526,14 @@ export async function dialogHistory(store: Store, share: Pick<BotShare, "employe
     // sequence order before the stable time sort (timestamps can tie).
     const origin = share.sourceLabels?.[groupId] ?? archive.name;
     const room: ReturnType<typeof dialogRow> = [];
+    const scope=createHash("sha256").update(JSON.stringify([share.employeeId,userId,groupId,"archive"])).digest("hex");
+    const authorizedSeqs=new Set(seqs);
     let end = seqs.length;
     while (end > 0 && room.length < recentPerGroup) {
       const start = Math.max(0, end - Math.min(500, recentPerGroup - room.length));
-      const rows = await store.messagesBySeqs(archive.session, seqs.slice(start, end));
-      for (let j = rows.length - 1; j >= 0; j--) room.push(...dialogRow(rows[j], origin));
+      const raw = await store.messagesBySeqs(archive.session, seqs.slice(start, end));
+      const rows = await chatVersionIndex(store,archive.session,raw,undefined,authorizedSeqs);
+      for (let j = rows.length - 1; j >= 0; j--) room.push(...dialogRow(rows[j], origin,scope));
       end = start;
     }
     for (let j = room.length - 1; j >= 0; j--) result.push(room[j]);
@@ -525,7 +543,10 @@ export async function dialogHistory(store: Store, share: Pick<BotShare, "employe
     const speaker = session.botUserId || session.ownerId;
     check(session.employeeId === share.employeeId && session.ownerId === share.ownerId &&
       speaker === userId && !session.taskId && !session.groupId, 404, "对话不存在");
-    for (const row of (await store.sharedMessages(live)).rows) result.push(...dialogRow(row));
+    const raw=(await store.sharedMessages(live)).rows;
+    const rows=await chatVersionIndex(store,live,raw,raw);
+    const scope=createHash("sha256").update(JSON.stringify([share.employeeId,userId,live,"experience"])).digest("hex");
+    for (const row of rows) result.push(...dialogRow(row,"",scope));
   }
   return result.sort((a,b) => (a.at || 0) - (b.at || 0));
 }
