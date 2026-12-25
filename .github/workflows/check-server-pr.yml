@@ -163,6 +163,7 @@ jobs:
             tests/delivery-version-fold.test.ts \
             tests/delivery-versions-browser.test.ts \
             tests/delivery-summary-browser.test.ts \
+            tests/delivery-receipt-fallback.test.ts \
             tests/onboarding-browser.test.ts \
             tests/chat-version-cards-browser.test.ts \
             tests/mobile-chat-tail-browser.test.ts \
