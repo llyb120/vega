@@ -1,6 +1,7 @@
 import type { Model } from "./config";
 import type { Session } from "./store";
 import { object, request, type Obj } from "./util";
+import { routeDispatcher } from "./route";
 import { isUserScopedSelection, type ProviderScope } from "../../shared/user-config";
 
 export type UsageScope = {
@@ -216,7 +217,8 @@ export class RequestMeter {
     this.lastUpstreamHost = undefined;
     if (this.save)
       this.active = { requestId, at: Date.now(), modelId: this.model.id, raw: {}, final: false, cacheTrace };
-    const response = await request(url, init, 0);
+    const dispatcher = routeDispatcher(this.model.preset, this.model.autoRoute, url);
+    const response = await request(url, dispatcher ? { ...init, dispatcher } : init, 0);
     const upstreamCallId = extractUpstreamCallId(response.headers);
     const upstreamHost = extractUpstreamHost(response.headers);
     this.lastUpstreamCallId = upstreamCallId;

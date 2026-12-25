@@ -3,9 +3,10 @@ import { statSync, readFileSync } from "node:fs";
 import { resolve, relative, isAbsolute, sep } from "node:path";
 import { realpath, readFile, stat } from "node:fs/promises";
 import { zip, type AsyncZipOptions, type AsyncZippable } from "fflate";
-import { fetch as proxyFetch } from "undici";
+import { fetch as proxyFetch, type Dispatcher } from "undici";
 import { dispatcher as proxyDispatcher } from "./proxy";
 export type Obj = Record<string, any>;
+export type HttpRequestInit = RequestInit & { dispatcher?: Dispatcher };
 export const id = (prefix = "") => prefix + randomUUID().replaceAll("-", "");
 export const clone = <T>(v: T): T => structuredClone(v);
 /** Array.filter with an async predicate: checks run concurrently, order is kept. */
@@ -125,11 +126,11 @@ export async function readPrefix(
 }
 export async function request(
   url: string,
-  init: RequestInit = {},
+  init: HttpRequestInit = {},
   timeout = 180000,
   headersTimeout = 180000,
 ): Promise<Response> {
-  const dispatcher = await proxyDispatcher();
+  const dispatcher = init.dispatcher ?? (await proxyDispatcher());
   // Nova gives model streams 180s for response headers, then a fresh 180s idle budget per chunk.
   const controller = timeout === 0 ? new AbortController() : undefined;
   const timer = controller
@@ -160,7 +161,7 @@ export async function request(
 }
 export async function jsonRequest(
   url: string,
-  init: RequestInit = {},
+  init: HttpRequestInit = {},
   timeout = 30000,
 ) {
   const r = await request(url, init, timeout);

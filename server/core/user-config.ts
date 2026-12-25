@@ -27,6 +27,7 @@ import {
   resolveModel,
   sceneAvailable,
   sceneModelSelection,
+  validateProviderAutoRoute,
   validateProviderPricing,
   validateProviderReasoningEfforts,
   type Config,
@@ -243,6 +244,7 @@ function validateUserProvider(providerId: string, raw: Obj) {
     }
   }
   validateProviderPricing(raw, providerId);
+  validateProviderAutoRoute(raw, providerId);
   validateProviderReasoningEfforts(raw, providerId);
 }
 

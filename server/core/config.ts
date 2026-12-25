@@ -221,6 +221,7 @@ export type Model = {
   reasoning?: boolean;
   localAuth?: string;
   opencodeGateway?: boolean;
+  autoRoute?: boolean;
   cost?: Obj;
   trustReportedCost?: boolean;
   options: Obj;
@@ -513,6 +514,7 @@ export function resolveModel(
   else if (opencodeGateway) opts.thinkingFormat = "opencode";
   const explicitCost = normalizeModelCost(m.cost);
   const trustReportedCost = Boolean(p.trustReportedCost ?? p.options?.trustReportedCost);
+  const autoRoute = p.preset === "opendesign" && p.options?.autoRoute === true;
   return {
     selection,
     providerScope: userScoped ? "user" : "system",
@@ -536,6 +538,7 @@ export function resolveModel(
       m.supportsVideo ?? m.modalities?.input?.includes("video") ?? false,
     localAuth: allowLocalAuth ? p.localAuth : undefined,
     opencodeGateway,
+    ...(autoRoute ? { autoRoute: true } : {}),
     ...(explicitCost ? { cost: explicitCost } : {}),
     ...(trustReportedCost ? { trustReportedCost: true } : {}),
     options: opts,
@@ -555,6 +558,13 @@ export function validateProviderPricing(provider: Obj, providerId = "provider") 
     const normalized = validateModelCost(entry.cost, `${providerId}/${modelId}.cost`);
     if (normalized) entry.cost = normalized;
     else delete entry.cost;
+  }
+}
+/** Validate provider-level `options.autoRoute` connection flag. */
+export function validateProviderAutoRoute(provider: Obj, providerId = "provider") {
+  if (!provider || typeof provider !== "object") return;
+  if (provider.options && typeof provider.options === "object" && provider.options.autoRoute !== undefined) {
+    assert(typeof provider.options.autoRoute === "boolean", `${providerId}.options.autoRoute must be a boolean`);
   }
 }
 /** Validate per-model manual `reasoningEfforts` and `reasoningEffortOverride` fields. */
@@ -606,6 +616,7 @@ export function validateConfig(c: Config) {
     }
     validateContextRules(p.contextRules);
     validateProviderPricing(p, pid);
+    validateProviderAutoRoute(p, pid);
     validateProviderReasoningEfforts(p, pid);
   }
   if (c.model) resolveModel(c);
@@ -698,6 +709,7 @@ const clientKeys = new Set([
   "codebuddyPackage",
   "codebuddyProxy",
   "trustReportedCost",
+  "autoRoute",
 ]);
 export function wireOptions(m: Model) {
   const opts: Obj = {};

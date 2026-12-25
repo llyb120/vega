@@ -22,6 +22,7 @@ import {
   resolveEffectiveModelVariants,
 } from "../../shared/reasoning-efforts";
 import { Subscriptions } from "./subscriptions";
+import { routeDispatcher } from "./route";
 import {
   assert,
   bounded,
@@ -396,7 +397,8 @@ export class Catalog {
             h["anthropic-version"] = "2023-06-01";
           let data: Obj;
           try {
-            data = await jsonRequest(current.href, { headers: h });
+            const dispatcher = routeDispatcher(p.preset, p.options?.autoRoute, current.href);
+            data = await jsonRequest(current.href, dispatcher ? { headers: h, dispatcher } : { headers: h });
           } catch (e) {
             if (
               !entriesAll.length &&

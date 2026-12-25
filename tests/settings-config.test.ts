@@ -39,7 +39,7 @@ function vaultFunction(name: string, scope: any) {
   return runInNewContext(`(${source})`, scope);
 }
 function settingsFunction(name: string, scope: any) {
-  const source = (["provider", "discover", "limitValue", "moveContextRule", "contextPreview"].includes(name) ? providers : ["saveMcp", "addMcp", "removeMcp", "loadMcp", "onMcpPaste", "applyExtractedEntries"].includes(name) ? capabilities : settings).match(new RegExp(`(?:async )?function ${name}\\([^]*?\\n}`))?.[0];
+  const source = (["provider", "edit", "choosePreset", "discover", "limitValue", "moveContextRule", "contextPreview"].includes(name) ? providers : ["saveMcp", "addMcp", "removeMcp", "loadMcp", "onMcpPaste", "applyExtractedEntries"].includes(name) ? capabilities : settings).match(new RegExp(`(?:async )?function ${name}\\([^]*?\\n}`))?.[0];
   assert(source, name);
   return runInNewContext(`(${source})`, scope);
 }
@@ -62,6 +62,7 @@ test("model discovery uses the draft key or retains the unchanged saved key in e
       buddy: { get value() { return scope.preset.value === "codebuddy"; } }, site: { value: "global" },
       discoverEndpoint: { value: "/providers/discover" },
       apiKey: { value: masked.options?.apiKey || masked.apiKey || "" },
+      autoRoute: { value: false },
       modelMap: { value: {} }, contextRules: { value: [] }, options: { value: "{}" }, headers: { value: "{}" },
       catalogContextModels, mergeCatalogModels, serializeContextRules,
       copy: structuredClone, run: async (fn: any) => fn(), emit() {},
@@ -98,6 +99,7 @@ test("provider rules serialize, reorder and preserve manual overrides without re
     draft: { value: { keep: true } }, id: { value: "p" }, name: { value: "Provider" },
     preset: { value: "openai-compatible" }, apiType: { value: "openai-completions" },
     baseURL: { value: "https://provider.example/v1" }, source: { value: undefined }, apiKey: { value: "__stored_secret__" },
+    autoRoute: { value: false },
     buddy: { get value() { return scope.preset.value === "codebuddy"; } }, site: { value: "global" },
     options: { value: "{}" }, headers: { value: "{}" }, copy: structuredClone,
     contextRules: { value: [{ keyword: " haiku ", context: "100k" }, { keyword: "claude", context: "200K" }] },
@@ -485,4 +487,102 @@ test("legacy { model, allowSpawn: true } scene rows load cleanly and normalize b
     await engine.close();
     await store.close();
   }
+});
+
+test("ProviderSettings exposes autoRoute switch only for opendesign and serializes without leaking into advanced JSON", () => {
+  assert.match(providers, /v-if="preset === 'opendesign'"[^>]*auto-route-option/);
+  assert.match(providers, /自动选择最优线路/);
+  const presetsList = [
+    { id: "opendesign", name: "OpenDesign", baseURL: "https://amr-link.open-design.ai/v1" },
+    { id: "openai-compatible", name: "OpenAI 兼容", baseURL: "" },
+    { id: "deepseek", name: "DeepSeek", baseURL: "https://api.deepseek.com" },
+  ];
+  const scope: any = {
+    availablePresets: { value: presetsList },
+    providers: { value: [] },
+    creating: { value: true },
+    selected: { value: "" },
+    id: { value: "" },
+    name: { value: "" },
+    preset: { value: "openai-compatible" },
+    apiType: { value: "openai-completions" },
+    lastApiType: { value: "openai-completions" },
+    baseURL: { value: "" },
+    apiKey: { value: "" },
+    autoRoute: { value: false },
+    modelMap: { value: {} },
+    draft: { value: {} },
+    site: { value: "global" },
+    login: { value: null },
+    loginError: { value: "" },
+    headers: { value: "{}" },
+    options: { value: "{}" },
+    contextRules: { value: [] },
+    query: { value: "" },
+    editingModel: { value: "" },
+    customEffortDraft: { value: {} },
+    props: { personal: false },
+    source: { value: undefined },
+    buddy: { get value() { return scope.preset.value === "codebuddy"; } },
+    isPersonalBlockedPreset: () => false,
+    validateContextRules: () => [],
+    serializeContextRules,
+    stopPolling() {},
+    flatten: (m: any) => structuredClone(m || {}),
+    copy: structuredClone,
+  };
+  const edit = settingsFunction("edit", scope);
+  const choosePreset = settingsFunction("choosePreset", scope);
+  const buildProvider = settingsFunction("provider", scope);
+
+  // 1. New OpenDesign provider defaults to autoRoute off and omits options.autoRoute cleanly.
+  edit("", {});
+  scope.preset.value = "opendesign";
+  choosePreset();
+  scope.apiKey.value = "sk-od";
+  assert.equal(scope.autoRoute.value, false);
+  let built = buildProvider();
+  assert.equal(Object.hasOwn(built.options, "autoRoute"), false);
+
+  // 2. Enabling autoRoute writes options.autoRoute = true.
+  scope.autoRoute.value = true;
+  built = buildProvider();
+  assert.equal(built.options.autoRoute, true);
+
+  // 3. Editing saved OpenDesign with autoRoute: true loads switch = true and strips autoRoute from advanced options textarea.
+  edit("od", {
+    preset: "opendesign",
+    name: "OpenDesign",
+    api: "openai-completions",
+    options: { baseURL: "https://amr-link.open-design.ai/v1", apiKey: "__stored_secret__", autoRoute: true, temperature: 0.2 },
+  });
+  assert.equal(scope.autoRoute.value, true);
+  assert.equal(Object.hasOwn(JSON.parse(scope.options.value), "autoRoute"), false);
+  assert.equal(JSON.parse(scope.options.value).temperature, 0.2);
+
+  // 4. Turning off an already-configured autoRoute persists explicit false (does not leave stale true).
+  scope.autoRoute.value = false;
+  built = buildProvider();
+  assert.equal(built.options.autoRoute, false);
+
+  // 5. Editing saved OpenDesign with explicit autoRoute: false preserves false when kept off.
+  edit("od", built);
+  assert.equal(scope.autoRoute.value, false);
+  assert.equal(buildProvider().options.autoRoute, false);
+
+  // 6. Hand-typing autoRoute in advanced JSON textarea cannot override the dedicated switch.
+  scope.options.value = JSON.stringify({ autoRoute: true, temperature: 0.3 });
+  assert.equal(scope.autoRoute.value, false);
+  built = buildProvider();
+  assert.equal(built.options.autoRoute, false);
+  assert.equal(built.options.temperature, 0.3);
+
+  // 7. Switching preset resets autoRoute and strips options.autoRoute completely.
+  scope.autoRoute.value = true;
+  scope.preset.value = "deepseek";
+  choosePreset();
+  assert.equal(scope.autoRoute.value, false);
+  scope.options.value = JSON.stringify({ autoRoute: true });
+  built = buildProvider();
+  assert.equal(Object.hasOwn(built.options, "autoRoute"), false);
 });

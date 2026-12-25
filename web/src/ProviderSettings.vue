@@ -27,6 +27,7 @@ const presets = ref([]),
   lastApiType = ref("openai-completions"),
   baseURL = ref(""),
   apiKey = ref(""),
+  autoRoute = ref(false),
   modelMap = ref({}),
   draft = ref({}),
   busy = ref(false),
@@ -171,6 +172,7 @@ function edit(key, raw) {
     availablePresets.value.find((p) => p.id === preset.value)?.baseURL ||
     "";
   apiKey.value = raw?.options?.apiKey || raw?.apiKey || "";
+  autoRoute.value = preset.value === "opendesign" && raw?.options?.autoRoute === true;
   modelMap.value = flatten(raw?.models || {});
   contextRules.value = rules.map((rule) => ({ keyword: rule.keyword, context: String(rule.context) }));
   headers.value = JSON.stringify(
@@ -181,6 +183,7 @@ function edit(key, raw) {
   const o = { ...raw?.options };
   delete o.baseURL;
   delete o.apiKey;
+  delete o.autoRoute;
   delete o.headers;
   if (buddy.value) delete o.codebuddySource;
   options.value = JSON.stringify(o, null, 2);
@@ -232,6 +235,7 @@ function flatten(models, prefix = "") {
 }
 function choosePreset() {
   site.value = "global";
+  autoRoute.value = false;
   const p = availablePresets.value.find((p) => p.id === preset.value);
   baseURL.value = p?.baseURL || "";
   apiType.value = /minimax|kimi-code/.test(preset.value)
@@ -345,10 +349,18 @@ function provider() {
     }
     delete row.baseURL;
     delete row.headers;
+    delete row.options.autoRoute;
+    if (
+      row.preset === "opendesign" &&
+      (autoRoute.value || Object.hasOwn(draft.value?.options || {}, "autoRoute"))
+    ) {
+      row.options.autoRoute = autoRoute.value;
+    }
   } else {
     delete row.api;
     delete row.options.baseURL;
     delete row.options.apiKey;
+    delete row.options.autoRoute;
     delete row.options.headers;
   }
   if (buddy.value) row.options.codebuddySource = source.value;
@@ -770,6 +782,10 @@ onBeforeUnmount(() => {
               <p v-if="apiType === 'auto'" class="hint span-2 auto-protocol-hint">自适应模式：Anthropic / Claude 模型默认使用 <code>v1/messages</code> 协议，其余模型使用 OpenAI Chat 协议；展开模型仍可单独覆盖。</p>
               <p v-else-if="apiType === 'manual'" class="hint span-2 auto-protocol-hint">手动模式：各模型独立设置接口格式，展开下方模型逐个调整（未指定时默认 OpenAI Chat）。</p>
               <label class="span-2">API Key<input v-model="apiKey" type="password" autocomplete="off" :placeholder="apiKey === '__stored_secret__' ? '已保存，留原值保留' : personal ? '输入 API Key（不支持环境变量模板）' : 'API Key 或 {env:NAME}'" /></label>
+              <div v-if="preset === 'opendesign'" class="span-2 auto-route-option">
+                <label class="check"><input v-model="autoRoute" type="checkbox" />自动选择最优线路</label>
+                <p class="hint">绕过服务器系统代理，直连并自动优选就近边缘 IP；仅在服务器可直连 OpenDesign 时开启。</p>
+              </div>
             </template>
           </div>
           <div v-if="!personal && source" class="provider-login">
@@ -902,6 +918,8 @@ onBeforeUnmount(() => {
 .form-section legend { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; padding: 0; color: var(--text); font-size: 13px; font-weight: 600; }
 .provider-login { display: grid; gap: 10px; margin-top: 12px; }
 .auto-protocol-hint { margin: -4px 0 0; }
+.auto-route-option { display: grid; gap: 4px; justify-items: start; }
+.auto-route-option .hint { margin: 0; }
 .login-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .login-progress > div { display: grid; gap: 6px; justify-items: start; }
 .model-tools { display: flex; gap: 6px; margin-bottom: 8px; }
