@@ -2,6 +2,7 @@
 import { availableChatStickerImage } from "../../shared/employee-stickers";
 import { stepOutputTitle } from "../../shared/step-output.js";
 import MessageText from "./MessageText.vue";
+import { fileVerificationAssets,versionVerificationAssets,verificationAnchored } from "./verification-media.js";
 import UserMessage from "./UserMessage.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 import UserAvatar from "./UserAvatar.vue";
@@ -399,6 +400,11 @@ const archiveEmployeeId = computed(() => {
   return (!props.message.author || props.message.author.kind === "employee") ? props.employeeId : "";
 });
 const archiveBase = computed(() => filesArchiveBase(archiveEmployeeId.value, archiveTaskId.value));
+const videoScope=computed(()=>({employeeId:archiveEmployeeId.value,taskId:archiveTaskId.value,groupId:props.groupId}));
+const historyVideoAssets=computed(()=>versionVerificationAssets(activeVersion.value,videoScope.value));
+const bodyVideoAssets=computed(()=>props.message.deliveryVersion?.id
+  ? versionVerificationAssets(props.message.deliveryVersion,videoScope.value)
+  : fileVerificationAssets(props.message.files,archiveBase.value));
 const canExport = computed(() => reportReceipt.value && (!!exportMarkdown.value || canLazyLoadExport.value));
 const canPreview = computed(() => reportReceipt.value && (canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
 const exportTitle = computed(() => exportTitleOf(linkedTask.value?.text || props.message.tasks?.[0]?.title));
@@ -735,17 +741,17 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div v-if="activeVersionBody" class="chat-vh-body">
-            <MessageText :text="activeVersionBody" :archive-base="archiveBase" />
+            <MessageText :text="activeVersionBody" :archive-base="archiveBase" :verification-media="historyVideoAssets" />
           </div>
         </div>
         <template v-else-if="bodyText">
           <div :class="['chat-reply-fold', { collapsed: longReply && !replyExpanded }]">
-            <MessageText :annotate-image="canReviewReport ? openReport : undefined" :text="receiptParts.lead" :report="!!(message.delivery || archiveRow?.delivery)" :streaming="message.streaming" :archive-base="archiveBase" />
+            <MessageText :annotate-image="canReviewReport ? openReport : undefined" :text="receiptParts.lead" :verification-media="bodyVideoAssets" :report="!!(message.delivery || archiveRow?.delivery)" :streaming="message.streaming" :archive-base="archiveBase" />
           </div>
           <button v-if="longReply" class="chat-bubble-link chat-report-toggle" type="button" :aria-expanded="replyExpanded" @click="replyExpanded = !replyExpanded">
             {{ replyExpanded ? "收起正文" : `展开正文 · ${receiptParts.lead.length} 字符` }}
           </button>
-          <MessageText v-if="receiptParts.tail" :text="receiptParts.tail" :report="true" :archive-base="archiveBase" />
+          <MessageText v-if="receiptParts.tail" :text="receiptParts.tail" :verification-media="bodyVideoAssets" :report="true" :archive-base="archiveBase" />
         </template>
         <div v-if="archiveRow?.tasks?.length" class="chat-bubble-links">
           <span v-for="task in archiveRow.tasks" :key="task.id" class="archived-task">
@@ -753,7 +759,7 @@ onBeforeUnmount(() => {
           </span>
         </div>
         <img v-for="(image, index) in message.images || []" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" title="点击查看大图" loading="lazy" decoding="async" @click="openImageFromEvent($event, $event.currentTarget.closest('.chat-bubble'))" />
-        <FileCard v-for="(file, index) in message.files || []" :key="'f' + index" :file="file" :annotate-image="canReviewReport ? openReport : undefined" />
+        <FileCard v-for="(file, index) in message.files || []" :key="'f' + index" :file="file" :download-only="verificationAnchored(file,isHistoryVersionCard?activeVersionBody:bodyText)" :annotate-image="canReviewReport ? openReport : undefined" />
         <PreviewCard v-if="message.preview" :preview="message.preview" />
         <template v-if="showStepLink && stepOutput">
           <FileCard v-for="(file, index) in stepOutput.files || []" :key="'sf' + (file.url || file.blobId || index)" :file="file" />

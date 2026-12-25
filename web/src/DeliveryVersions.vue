@@ -9,6 +9,7 @@ import DraftReportActions from "./DraftReportActions.vue";
 import { deliveryVersionPath } from "./export-meta.js";
 import { filesArchiveBase } from "./markdown.js";
 import MessageText from "./MessageText.vue";
+import { versionVerificationAssets } from "./verification-media.js";
 
 const VIEW_PREF_KEY = "vega:delivery-version-view";
 const MAX_VIEW_PREFS = 200;
@@ -170,7 +171,7 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
               <ul><li v-for="a in result.phaseReceiptAliases" :key="a.projection"><code>{{ a.projection }}</code> → <code class="break-ref">{{ a.ref }}</code></li></ul>
             </details>
             <div v-if="result.text && bodyMode(row.version.id) === 'preview'" class="draft-body draft-preview">
-              <MessageText :text="result.text" report :archive-base="filesArchiveBase(employeeId, taskId)" />
+              <MessageText :text="result.text" report :archive-base="filesArchiveBase(employeeId, taskId)" :verification-media="versionVerificationAssets(row.version,{employeeId,taskId,groupId},result.files)" />
             </div>
             <pre v-else-if="result.text" class="draft-body draft-raw">{{ result.text }}</pre>
             <p v-else class="notice">本版正文为空。</p>

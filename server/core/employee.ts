@@ -30,6 +30,8 @@ import { createHash } from "node:crypto";
 import { taskTabsFinished } from "./task-browser-tabs";
 import { completionSummary, STEP_OUTPUT_RULE } from "./public-tools";
 import { assertRevisionImages, materializeRevision, readRevisionPage, revisionKey } from "./artifact-revision";
+import { bindPublicationMedia, type PublicationFile } from "./verification-media";
+import { verificationVideoAnchors } from "../../shared/verification-media";
 import { fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { archiveTasks, deletedTasks, dmDispatchReceipt, dmSourceSeq, updateBusinessLink } from "./task-routing";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory, deliveryOwnerBinding } from "./retired-task-history";
@@ -1499,7 +1501,7 @@ const stripCompleteActionSuffix = (step: string) =>
   step.trim().replace(/[，,、；;\s]*(?:并|然后|最后)?(?:单独)?(?:调用|使用)?\s*task_complete(?:\s*交付)?\s*$/i, "").trim();
 type OutlineDraft = {
   token: string; scope: string; evidence: string; summary?: string; deliverableRef?: number | number[];
-  files?: { name: string; data: Buffer }[]; preview?: CollectedPreview; caveats?: string[];
+  files?: PublicationFile[]; preview?: CollectedPreview; caveats?: string[];
   review: Obj[]; missing: string[]; revision?:unknown;
 };
 
@@ -2621,8 +2623,8 @@ export class Employee {
     const ref=message.deliveryVersion;
     const manifest=ref&&task.deliveryVersions?.find(v=>v.id===ref.id&&v.number===ref.number&&v.status===ref.status);
     if(manifest&&ref){
-      const {id,number,status,deliverableId,revisionFamily}=manifest;
-      message={...message,deliveryVersion:{id,number,status,...(deliverableId&&{deliverableId}),...(revisionFamily&&{revisionFamily})}};
+      const {id,number,status,deliverableId,revisionFamily,verificationVideos}=manifest;
+      message={...message,deliveryVersion:{id,number,status,...(deliverableId&&{deliverableId}),...(revisionFamily&&{revisionFamily}),...(verificationVideos?.length&&{verificationVideos})}};
     }
     const useFamilyFinal = Boolean(
       message.delivery &&
@@ -3617,7 +3619,7 @@ export class Employee {
       const row = t.deliveryVersions?.find(v => v.id === pending.id);
       if (row?.status !== "reviewing") return;
       if (pending.created && !await readDeliveryVersion(this.store, this.employeeId, t, row.id)) {
-        await removeDeliveryVersions(this.store, { ...t, deliveryVersions: [row] });
+        await removeDeliveryVersions(this.store, { ...t, deliveryVersions: [row] }, t.deliveryVersions!.filter(v => v.id !== row.id));
         t.deliveryVersions = t.deliveryVersions!.filter(v => v.id !== row.id);
         if (!t.deliveryVersions.length) delete t.deliveryVersions;
       } else row.status = "unavailable";
@@ -3640,7 +3642,7 @@ export class Employee {
     const cited = resolveDeliverable(history.rows, args.deliverableRefs, { ...deliveryWindow(task), stepOutputs,
       excludeAuto: stepOutputs.map((output: Obj) => output.ref), exactRefs:true, confirmEmpty:task.deliverableNeeded?.emptyGuard });
     const body = cited.texts.join("\n\n");
-    if (cited.error || !body.trim() || deliveryChoice(body)) return;
+    if (cited.error || !body.trim() || deliveryChoice(body) || verificationVideoAnchors(String(summary||"")+"\n"+body).length) return;
     const [git, session] = await Promise.all([
       this.collectTaskGitAudit(task, [...history.rows]),
       this.store.session(sid).catch(() => undefined),
@@ -5114,7 +5116,7 @@ export class Employee {
     a: Obj,
     owner: Owner = { token: "", name: "" },
     boundExecution?: { execution: Execution; cwd: string; note?: string; deviceOnly?: boolean },
-    stepFiles: { name: string; data: Buffer }[] = [],
+    stepFiles: PublicationFile[] = [],
     preview?: CollectedPreview,
     execOpts?: {
       taskTag?: string;
@@ -5266,7 +5268,8 @@ export class Employee {
     let stagedComplete: StagedComplete | undefined;
     const versionFiles = new VersionFiles();
     let recoveredRevisionBody:string|undefined;
-    let revisionMaterial:{base:string;family:string;body:string;files:{name:string;data:Buffer}[];preview?:CollectedPreview;source:string;requestKey?:string}|undefined;
+    let boundCompleteFiles:PublicationFile[]|undefined;
+    let revisionMaterial:{base:string;family:string;body:string;files:PublicationFile[];preview?:CollectedPreview;source:string;requestKey?:string}|undefined;
     const readSource=(rows:readonly Message[],ref:unknown,options:Parameters<typeof resolveDeliverable>[2],revision:Obj|undefined)=>{
       // Editing material is never presented as assistant/tool evidence. Keep only
       // actual current-window references and require normal independent review.
@@ -5424,7 +5427,7 @@ export class Employee {
                 const replay=reqKey!==undefined&&reqKey===base.requestKey;
                 const edited=revision?.edits||revision&&deliverableRef===undefined?undefined:cited.texts.join("\n\n");
                 const material=replay?{body:base.body,keepFiles:base.fileNames.filter(n=>!names.includes(n)),keepPreview:base.hasPreview&&!collectedPreview}:
-                  materializeRevision({base:base.id,body:base.body,fileNames:base.fileNames,hasPreview:base.hasPreview},{body:edited,revision,fileNames:names,hasPreview:!!collectedPreview},scoped);
+                  materializeRevision({base:base.id,body:base.body,fileNames:base.fileNames,hasPreview:base.hasPreview,verificationFiles:(base.row.files||[]).flatMap(f=>f.verificationMedia?[{name:f.name,sourceUrl:f.verificationMedia.sourceUrl}]:[])},{body:edited,revision,fileNames:names,hasPreview:!!collectedPreview},scoped);
                 await assertRevisionImages(this.store,{...scoped,session:current.workSession!,attachments:current.attachments},base.body,material.body);
                 const inherited=await restoreRevisionMaterial(this.store,base,material.keepFiles,material.keepPreview);
                 files=[...(files||[]),...inherited.files]; collectedPreview=collectedPreview||inherited.preview;
@@ -5469,6 +5472,9 @@ export class Employee {
             let preResolvedCompletion = evidence;
             let preResolvedDeliverable = preDeliverableRaw;
             if (readyToStage || (!execOpts?.deliveryReview && unmet.length && !gitUnapproved.length)) {
+              files=await bindPublicationMedia(this.store,this.employeeId,current,preSummaryRaw+"\n\n"+preDeliverableRaw,files||[],[],revision?.dropFiles);
+              boundCompleteFiles=files;
+              if(revisionMaterial)revisionMaterial.files=files;
               [, [preResolvedSummary, preResolvedCompletion, preResolvedDeliverable]] = await Promise.all([
                 versionFiles.stage(this.store, this.employeeId, current, files, collectedPreview),
                 Promise.all([preSummaryRaw, evidence, preDeliverableRaw].map((text) => this.store.files.resolveTaskScreenshots(preArchive, text))),
@@ -5586,7 +5592,7 @@ export class Employee {
                           const token = id("del-");
                           const path = await this.store.files.write(fileScope, join("deliverables", token, safeName), file.data);
                           writtenDeliverables.push({ dir: join(this.store.files.dir(fileScope), "deliverables", token), ownerId: profileSnapshot!.ownerId });
-                          draftFiles.push({ name: safeName, mime: "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path) });
+                          draftFiles.push({ name: safeName, mime: file.verificationMedia ? "video/mp4" : "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path), ...(file.verificationMedia&&{verificationMedia:file.verificationMedia}) });
                           draftFileDigests.push(partialFileDigest(file.data));
                         }
                       }
@@ -5820,7 +5826,7 @@ export class Employee {
                   const token = id("del-");
                   const path = await this.store.files.write(fileScope, join("deliverables", token, safeName), file.data);
                   writtenDeliverables.push({ dir: join(this.store.files.dir(fileScope), "deliverables", token), ownerId: profileSnapshot!.ownerId });
-                  refs.push({ name: safeName, mime: "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path) });
+                  refs.push({ name: safeName, mime: file.verificationMedia ? "video/mp4" : "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path), ...(file.verificationMedia&&{verificationMedia:file.verificationMedia}) });
                 }
                 stagedFiles = refs;
               }
@@ -5927,12 +5933,13 @@ export class Employee {
         }else if(prior){
           const oldFiles=(prior.files||[]) as FileRef[];
           if(output.revision)assert(new Set(oldFiles.map(f=>f.name)).size===oldFiles.length&&new Set(hashes.map(f=>f[0])).size===hashes.length,"产物附件重名，请完整重交");
-          const material=materializeRevision({base:base!,body:String(prior.text||""),fileNames:oldFiles.map(f=>f.name),hasPreview:!!prior.preview},
+          const material=materializeRevision({base:base!,body:String(prior.text||""),fileNames:oldFiles.map(f=>f.name),hasPreview:!!prior.preview,verificationFiles:oldFiles.flatMap(f=>f.verificationMedia?[{name:f.name,sourceUrl:f.verificationMedia.sourceUrl}]:[])},
             {body:supplied?rawText:undefined,revision:output.revision,fileNames:hashes.map(f=>f[0]),hasPreview:!!preview},scope);
           rawText=material.body;
           for(const f of oldFiles)if(material.keepFiles.includes(f.name)){await retainFile(prior,f);retained.push(f)}
           if(material.keepPreview){const kept=await retainPreview(prior);retainedPreview=kept.existing;retainedManifest=kept.manifest}
         }else assert(!output.revision,"修订基线不存在或不属于当前产物，请重新读取");
+        stepFiles=await bindPublicationMedia(this.store,this.employeeId,current,rawText,stepFiles,replay?prior!.files||[]:retained,output.revision?.dropFiles);
         assert([...rawText].length<=64000,"步骤产物正文最多 64000 字");
         assert(retained.length+stepFiles.length<=16&&retained.reduce((n,f)=>n+f.size,0)+stepFiles.reduce((n,f)=>n+f.data.length,0)<=64*(1<<20),"修订后附件最多16个、64MiB");
         assert(rawText.trim()||stepFiles.length||preview||retained.length||retainedPreview||replay,"步骤产物需要非空文本、文件或静态预览");
@@ -5975,7 +5982,7 @@ export class Employee {
             const token = id("step-");
             const path = await this.store.files.write(fileScope, join("deliverables", token, safeName), file.data);
             writtenDeliverables.push({ dir: join(this.store.files.dir(fileScope), "deliverables", token), ownerId: profileSnapshot!.ownerId });
-            const saved={name:safeName,mime:"application/octet-stream",size:file.data.length,path,url:this.store.files.url(path)};
+            const saved={name:safeName,mime:file.verificationMedia?"video/mp4":"application/octet-stream",size:file.data.length,path,url:this.store.files.url(path),...(file.verificationMedia&&{verificationMedia:file.verificationMedia})};
             files.push(saved);fileDigests[fileRefKey(saved)]=partialFileDigest(file.data);
           }
           if (preview) {
@@ -6770,7 +6777,7 @@ export class Employee {
               const evidence = draft?.evidence ?? content;
               const summary = draft ? draft.summary : a.summary;
               const deliverableRef = draft ? draft.deliverableRef : a.deliverableRef;
-              const files = revisionMaterial?.files ?? (draft ? draft.files : (stepFiles.length ? stepFiles : undefined));
+              let files = boundCompleteFiles ?? revisionMaterial?.files ?? (draft ? draft.files : (stepFiles.length ? stepFiles : undefined));
               const collectedPreview = revisionMaterial?.preview ?? (draft ? draft.preview : preview);
               const revision=(draft?.revision ?? a.revision) as Obj|undefined;
               const caveatsCheck = validateCaveatsArg(draft ? draft.caveats : a.caveats);
@@ -6805,6 +6812,8 @@ export class Employee {
                   partialDigest([cited.refs,cited.texts])===revisionMaterial.source&&!cited.error,"修订基线或本轮证据已变化，请重新读取");
                 cited.texts=revisionMaterial.body?[revisionMaterial.body]:[];
               }
+              if (!cited.error) files = await bindPublicationMedia(this.store,this.employeeId,t,
+                (typeof summary==="string"?summary:"")+"\n\n"+cited.texts.join("\n\n"),files||[],[],(revision as Obj|undefined)?.dropFiles);
               if (cited.error) {
                 // The refusal rolls this transaction back; only this record is kept (see the catch around update).
                 refused = {
@@ -7232,7 +7241,7 @@ export class Employee {
                     const token = id("del-");
                     const path = await this.store.files.write(fileScope, join("deliverables", token, safeName), file.data);
                     writtenDeliverables.push({ dir: join(this.store.files.dir(fileScope), "deliverables", token), ownerId: s.ownerId });
-                    refs.push({ name: safeName, mime: "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path) });
+                    refs.push({ name: safeName, mime: file.verificationMedia ? "video/mp4" : "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path), ...(file.verificationMedia&&{verificationMedia:file.verificationMedia}) });
                   }
                   t.deliverableFiles = refs;
                 } else {

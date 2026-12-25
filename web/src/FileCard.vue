@@ -2,9 +2,10 @@
 import Icon from "./Icon.vue";
 import { imageFileURL } from "../../shared/artifact-annotations";
 import { fileUrl, formatSize, isVideo, videoUrl } from "./attachments.js";
+import { legacyVerificationDownload } from "./verification-media.js";
 // A message's attached file: name and size, downloadable once stored (an unsent outbox copy has no blobId yet).
 // Stored video files also render an inline HTML5 player alongside the download link.
-defineProps({ file: Object, debug: Boolean, annotateImage: Function });
+defineProps({ file: Object, debug: Boolean, annotateImage: Function, downloadOnly:Boolean });
 </script>
 <template>
   <div v-if="annotateImage && imageFileURL(file)" class="file-image-wrap">
@@ -13,8 +14,8 @@ defineProps({ file: Object, debug: Boolean, annotateImage: Function });
     </a>
     <button type="button" class="sm image-annotate" @click="annotateImage({ url: imageFileURL(file), label: file.name, file: true })"><Icon name="edit" :size="14" />框选批注</button>
   </div>
-  <div v-else-if="(file.url || file.blobId) && isVideo(file)" class="file-video-wrap">
-    <video class="file-video" controls preload="metadata" :src="videoUrl(file, debug)"></video>
+  <div v-else-if="(file.url || file.blobId) && isVideo(file) && !downloadOnly && !legacyVerificationDownload(file)" class="file-video-wrap">
+    <video class="file-video" controls playsinline :preload="file.verificationMedia ? 'none' : 'metadata'" :src="videoUrl(file, debug)"></video>
     <a class="file-card" :href="fileUrl(file, debug)" :download="file.name" :title="'下载 ' + file.name"><Icon name="file" :size="18" /><span class="file-name">{{ file.name }}</span><small>{{ formatSize(file.size) }}</small><Icon name="download" :size="14" /></a>
   </div>
   <a v-else-if="file.url || file.blobId" class="file-card" :href="fileUrl(file, debug)" :download="file.name" :title="'下载 ' + file.name"><Icon name="file" :size="18" /><span class="file-name">{{ file.name }}</span><small>{{ formatSize(file.size) }}</small><Icon name="download" :size="14" /></a>

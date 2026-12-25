@@ -1,3 +1,4 @@
+import type { VersionVerificationMedia } from "./verification-media";
 export type DeliveryVersionStatus =
   | "preview"
   | "reviewing"
@@ -16,6 +17,7 @@ export type DeliveryVersionRef = {
   status: DeliveryVersionStatus;
   deliverableId?: string;
   revisionFamily?: string;
+  verificationVideos?:VersionVerificationMedia[];
 };
 
 export type DeliveryVersionEntry = {
@@ -27,6 +29,7 @@ export type DeliveryVersionEntry = {
   interimVersion?: string;
   deliverableId?: string;
   revisionFamily?: string;
+  verificationVideos?:VersionVerificationMedia[];
   settled?: boolean;
   seq?: number;
 };
@@ -210,6 +213,7 @@ export function entriesFromMessage(message: Record<string, any>): DeliveryVersio
       ...(typeof raw.interimVersion === "string" && raw.interimVersion ? { interimVersion: raw.interimVersion } : {}),
       ...(item.deliverableId ? { deliverableId: item.deliverableId } : {}),
       ...(item.revisionFamily ? { revisionFamily: item.revisionFamily } : {}),
+      ...(item.verificationVideos?.length&&{verificationVideos:item.verificationVideos}),
       ...(raw.settled || settled ? { settled: true } : {}),
       ...(Number.isSafeInteger(raw.seq) ? { seq: raw.seq } : {}),
     });
@@ -226,6 +230,7 @@ export function entriesFromMessage(message: Record<string, any>): DeliveryVersio
     ...(typeof message.interimVersion === "string" && message.interimVersion ? { interimVersion: message.interimVersion } : {}),
     ...(v.deliverableId ? { deliverableId: v.deliverableId } : {}),
     ...(v.revisionFamily ? { revisionFamily: v.revisionFamily } : {}),
+    ...(v.verificationVideos?.length&&{verificationVideos:v.verificationVideos}),
     ...(settled ? { settled: true } : {}),
     ...(Number.isSafeInteger(message.seq) ? { seq: message.seq } : {}),
   }];
@@ -256,6 +261,7 @@ export function mergeDeliveryVersionEntries(
         interimVersion: item.status === "reviewing" ? undefined : item.interimVersion ?? prev.interimVersion,
         deliverableId: item.deliverableId ?? prev.deliverableId,
         revisionFamily: item.revisionFamily ?? prev.revisionFamily,
+        verificationVideos:item.verificationVideos??prev.verificationVideos,
         settled: Boolean(prev.settled || item.settled),
         seq: item.seq ?? prev.seq,
       });
@@ -268,7 +274,7 @@ export function mergeDeliveryVersionEntries(
 
 export function syncEntriesWithTaskVersions(
   entries: readonly DeliveryVersionEntry[],
-  taskVersions?: readonly { id: string; status: DeliveryVersionStatus; number?: number; at?: number }[],
+  taskVersions?: readonly { id: string; status: DeliveryVersionStatus; number?: number; at?: number; verificationVideos?:VersionVerificationMedia[] }[],
   settled = false,
 ): DeliveryVersionEntry[] {
   const liveById = new Map((taskVersions || []).map((v) => [v.id, v]));
@@ -276,10 +282,12 @@ export function syncEntriesWithTaskVersions(
     const live = liveById.get(entry.id);
     const nextStatus = live?.status ?? entry.status;
     const nextSettled = Boolean(settled || entry.settled);
-    if (nextStatus === entry.status && Boolean(entry.settled) === nextSettled) return entry;
+    const verificationVideos=live?.verificationVideos??entry.verificationVideos;
+    if (nextStatus === entry.status && Boolean(entry.settled) === nextSettled && verificationVideos===entry.verificationVideos) return entry;
     return {
       ...entry,
       status: nextStatus,
+      ...(verificationVideos?.length&&{verificationVideos}),
       ...(nextSettled ? { settled: true } : {}),
     };
   });
@@ -430,6 +438,7 @@ export function foldDeliveryVersionMessages<T extends Record<string, any>>(
       status: latest.status,
       ...(latest.deliverableId ? { deliverableId: latest.deliverableId } : {}),
       ...(latest.revisionFamily ? { revisionFamily: latest.revisionFamily } : {}),
+      ...(latest.verificationVideos?.length&&{verificationVideos:latest.verificationVideos}),
     };
     const mergedTasks = bucket.latestMsg.tasks || anchor.tasks;
     const latestInterim = latest.interimVersion ?? bucket.latestMsg.interimVersion;
@@ -442,6 +451,7 @@ export function foldDeliveryVersionMessages<T extends Record<string, any>>(
       anchor.deliveryVersion?.id !== latestVersionRef.id ||
       anchor.deliveryVersion?.status !== latestVersionRef.status ||
       anchor.deliveryVersion?.revisionFamily !== latestVersionRef.revisionFamily ||
+      JSON.stringify(anchor.deliveryVersion?.verificationVideos)!==JSON.stringify(latestVersionRef.verificationVideos) ||
       anchor.interimVersion !== latestInterim;
 
     if (needsCopy) {

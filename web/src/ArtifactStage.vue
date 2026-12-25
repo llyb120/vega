@@ -5,6 +5,7 @@ import { formatBeijing } from "../../shared/time";
 import { filesArchiveBase } from "./markdown.js";
 import { taskExportMarkdown } from "./task-result-format.js";
 import MessageText from "./MessageText.vue";
+import { fileVerificationAssets, verificationAnchored } from "./verification-media.js";
 import FileCard from "./FileCard.vue";
 import DeliveryVersions from "./DeliveryVersions.vue";
 import PreviewCard from "./PreviewCard.vue";
@@ -60,10 +61,11 @@ async function toggleDiff(row){
   if(diffIndex.value!==-1)await read();
 }
 function prior(row){const step=row.previous.output;return {number:step.index+1,output:{text:stepText(step)}};}
-function stepText(step) {
+function stepSource(step) {
   const source = detail.value?.stepOutputs?.[step.index];
-  return source && source.step === step.step && source.label === step.label && (!step.at || source.at===step.at) && (!step.revisionFamily||source.revisionFamily===step.revisionFamily) ? source.text : "";
+  return source && source.step === step.step && source.label === step.label && (!step.at || source.at===step.at) && (!step.revisionFamily||source.revisionFamily===step.revisionFamily) ? source : undefined;
 }
+const stepText=step=>stepSource(step)?.text||"";
 </script>
 
 <template>
@@ -81,11 +83,11 @@ function stepText(step) {
       <span class="kind">阶段交付</span>
       <details v-if="stage.report" @toggle="$event.target.open && read()">
         <summary>结论报告</summary>
-        <MessageText v-if="report" :text="report" report :archive-base="archive" />
+        <MessageText v-if="report" :text="report" report :archive-base="archive" :verification-media="fileVerificationAssets(detail.deliverableFiles,archive)" />
         <p v-else-if="detail">报告内容已更新，请查看原任务。</p>
       </details>
       <PreviewCard v-if="stage.preview" :preview="stage.preview" />
-      <FileCard v-for="file in stage.files" :key="file.blobId || file.url" :file="file" />
+      <FileCard v-for="file in stage.files" :key="file.blobId || file.url" :file="file" :download-only="verificationAnchored(file,report)" />
     </div>
     <div v-if="orderedSteps.length" class="publication stage-steps">
       <div class="stage-steps-head">
@@ -104,13 +106,13 @@ function stepText(step) {
           </div>
           <details v-if="row.output.body" @toggle="$event.target.open && read()">
             <summary>查看步骤正文</summary>
-            <MessageText v-if="stepText(row.output)" :text="stepText(row.output)" report :archive-base="archive" />
+            <MessageText v-if="stepText(row.output)" :text="stepText(row.output)" report :archive-base="archive" :verification-media="fileVerificationAssets(stepSource(row.output)?.files,archive)" />
             <p v-else-if="detail">步骤内容已更新，请查看原任务。</p>
           </details>
           <button v-if="canDiff(row)" type="button" class="sm ghost" :aria-expanded="diffIndex===row.output.index" @click="toggleDiff(row)">{{diffIndex===row.output.index?'收起对比':'与上一版对比'}}</button>
           <StepRevisionDiff v-if="diffIndex===row.output.index && detail && stepText(row.output)&&prior(row).output.text" :previous="prior(row)" :number="row.output.index+1" :text="stepText(row.output)" />
           <p v-else-if="diffIndex===row.output.index&&detail">对应版本已更新，请查看原任务。</p>
-          <RevisionAssets :files="row.output.files" :preview="row.output.preview" :historical="historical(row)" />
+          <RevisionAssets :files="row.output.files" :body="stepText(row.output)" :preview="row.output.preview" :historical="historical(row)" />
         </li>
       </ol>
     </div>

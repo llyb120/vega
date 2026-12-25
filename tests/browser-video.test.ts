@@ -315,3 +315,132 @@ test("a movie receipt is carried through both browser roles and never counts as 
     assert.ok(!("videos" in extractPhaseEvidence(role, [{ ...row, name: "browser_eval" }]).evidence));
   }
 });
+
+test("caption text uses actual driver operations, never raw inputs, credentials or URLs; bilingual layout stays bounded",async()=>{
+  const {captureClipCaption,safeCaptionText,wrapCaption}=await import("../server/core/browser-video-caption");
+  const metadata=captureClipCaption([{op:"click"},{op:"type",text:"private-typed-fixture"},{op:"scroll"}],
+    "已填写 private-typed-fixture","出现筛选后的结果列表",[],undefined,2);
+  assert.deepEqual(metadata,{action:"点击、填写",expectation:"出现筛选后的结果列表"},"unexecuted operation and raw entered value omitted");
+  for(const unsafe of [
+    "打开 https://example.invalid/?password=fixture",
+    "验证 user@example.invalid", "验证码 123456","手机 13800138000",
+    "凭据 fixtureVaultSecret","选择 fixtureRuntimeSecret", "身份证 123456789012345678",
+    "Authorization: Bearer private-token", "打开 example.invalid/private-orders", "查看 internal.service", "检查内部路径 reports/orders", "检查 /restricted-dir", "核实「张三」", "张三", "查看客户 林测试", "查看 林测试 的记录", "查看订单 A123", "筛选关联项目 XYZ", "查看客户记录",
+  ])assert.equal(safeCaptionText(unsafe,[{site:"https://example.invalid",values:["fixtureVaultSecret"]}],v=>v.replace("fixtureRuntimeSecret","[hidden]")),undefined);
+  assert.equal(safeCaptionText("核对中文筛选结果 / Filter results"),"核对中文筛选结果 / Filter results");
+  const genericUi=["打开筛选面板","确认筛选条件已生效","打开下拉菜单","切换页签","检查弹出窗口","提交表单","Open filter panel","Open dropdown menu","Switch tab","Check popup","Submit form"];
+  for(const phrase of genericUi){
+    assert.equal(safeCaptionText(phrase),phrase);
+    assert.equal(safeCaptionText(phrase,[],()=>"[hidden]"),undefined,"public words may still equal a known secret");
+    assert.equal(safeCaptionText(phrase+" 林测试"),undefined);
+  }
+  const wrapped=wrapCaption("这是一段需要换行的中文描述 and this English phrase should remain readable with very long content",16,2);
+  assert.equal(wrapped.length,2);assert(wrapped[1].endsWith("…"));
+});
+
+test("caption cues follow the exact compacted clip timeline; a static first failure is shown, duplicate failures not mislabeled or replayed",async()=>{
+  const {captureClipCaption,captionTimeline}=await import("../server/core/browser-video-caption");
+  const clips=new BrowserClips();
+  const black=await jpeg("black"),green=await jpeg("#00ff00"),same=await jpeg("#01ff00"),same2=await jpeg("#00fe01"),blue=await jpeg("blue");
+  const meta=(intent:string)=>({trail:["click-1"],caption:captureClipCaption([{op:"click"}],intent,"显示对应状态",[])});
+  const start=clips.remember(act(black,green),1,meta("进入目标页面"))!;
+  const firstFailure=clips.remember(act(green,same,{ok:false,error:"private-raw-error-do-not-show",completed:1}),2,meta("触发保存"))!;
+  const duplicate=clips.remember(act(same,same2,{ok:false,error:"private-raw-error-do-not-show",completed:1}),2,meta("触发保存"))!;
+  const fixed=clips.remember(act(same2,blue),1,meta("修正后重新检查"))!;
+  assert(start&&firstFailure&&duplicate&&fixed);
+  const selected=clips.list();
+  const trimmed=await planVideoTimeline(selected,undefined,undefined,true);
+  const observations=new Map(trimmed.stats.clips.map(c=>[c.clipId,c.observation]));
+  const {frames,cues,totalFrames}=captionTimeline(trimmed.timeline,selected,trimmed.stats.fps,observations);
+  assert(cues.some(c=>c.clipId===firstFailure&&c.phase==="both"&&c.rows.some(r=>r.text.includes("完成 1/2 步"))));
+  assert(cues.some(c=>c.clipId===firstFailure&&c.rows.some(r=>r.text.includes("首尾画面无明显变化"))));
+  assert(cues.some(c=>c.clipId===fixed&&c.phase==="result"&&c.rows.some(r=>r.text.includes("首尾画面有明显变化"))));
+  assert(captionTimeline(trimmed.timeline,selected,trimmed.stats.fps).cues.some(c=>c.rows.some(r=>r.text==="实际观察：未确认")));
+  assert(cues.filter(c=>c.phase!=="action").every(c=>c.rows.some(r=>r.text.includes("业务结果未由本片段独立核验"))));
+  assert(!cues.some(c=>c.clipId===duplicate));
+  assert(cues.some(c=>c.clipId===fixed&&c.phase==="result"));
+  assert(!JSON.stringify(cues).includes("private-raw-error"));
+  let cursor=0;
+  for(const frame of frames){
+    const cue=cues.find(c=>c.startFrame<=cursor&&cursor<c.endFrame);
+    assert.equal(cue?.clipId,frame.cue?.clipId);
+    if(cue){assert.equal(frame.clipId,cue.clipId);assert(cursor+frame.count<=cue.endFrame);}
+    cursor+=frame.count;
+  }
+  assert.equal(cursor,totalFrames);
+  assert(totalFrames<trimmed.stats.totalOutputFrames+Math.round(4*3.5*trimmed.stats.fps),"no old wall clock wait inserted");
+  const plain=await planVideoTimeline(selected);
+  assert(!plain.timeline.some(f=>f.clipId===firstFailure),"opt-out retains prior static clip trimming");
+});
+
+test("real H264 captioned MP4 keeps full page unobscured, Chinese/English glyphs visible and opt-out plain in landscape and portrait",async t=>{
+  const bins=await findFfmpegBinaries();if(!bins)return t.skip("FFmpeg unavailable");
+  const dir=await mkdtemp(join(tmpdir(),"vega-caption-video-"));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const files=new Files(dir), session={id:"s",taskId:"caption-video-fixture",employeeId:"e"} as Session;
+  const ff=promisify(execFile);
+  const {captureClipCaption}=await import("../server/core/browser-video-caption");
+  for(const [width,height] of [[640,360],[320,640]] as const){
+    const first=await jpeg("#20aa50",width,height),last=await jpeg("#2955ee",width,height);
+    const meta={caption:captureClipCaption([{op:"click"}],"打开筛选面板 Filter panel","页面应显示对应结果",[])};
+    const encode=async(captions:boolean)=>{
+      const clips=new BrowserClips();const clipId=clips.remember(act(first,last),1,meta)!;
+      const movie=await clips.export([clipId],files,session,AbortSignal.timeout(30000),undefined,captions);
+      assert(movie);assert.equal(movie.captioned,captions);
+      const path=join(dir,`movie-${width}-${captions}.mp4`);
+      await writeFile(path,(await verificationAttachment(files,session,movie.url)).data);
+      const probe=JSON.parse((await ff(bins.ffprobe,["-v","error","-show_streams","-of","json",path])).stdout).streams[0];
+      assert.equal(probe.codec_name,"h264");assert.equal(probe.width,width);
+      assert(captions?probe.height>height:probe.height===height,"caption canvas should preserve full un-cropped screenshot");
+      const decoded=async(second:string)=>{
+        const {stdout}=await ff(bins.ffmpeg,["-v","error","-ss",second,"-i",path,"-frames:v","1","-f","image2pipe","-c:v","png","-"],{encoding:"buffer",maxBuffer:4<<20});
+        return sharp(stdout).removeAlpha().raw().toBuffer();
+      };
+      if(captions){
+        const begin=await decoded("0.2"),end=await decoded(String(Math.max(0.1,movie.durationSec-0.2)));
+        const center=((height>>1)*width+(width>>1))*3;
+        assert(begin[center+1]>130&&begin[center+1]>begin[center+2]+70,"original green screenshot remains unchanged");
+        assert(end[center+2]>180&&end[center+2]>end[center+1]+70,"original final blue screenshot remains unchanged");
+        const footerStart=width*height*3;
+        let bright=0,changed=0;
+        for(let i=footerStart;i<begin.length;i+=3){
+          if(begin[i]>135&&begin[i+1]>135&&begin[i+2]>135)bright++;
+          if(Math.max(Math.abs(begin[i]-end[i]),Math.abs(begin[i+1]-end[i+1]),Math.abs(begin[i+2]-end[i+2]))>28)changed++;
+        }
+        assert(bright>30,"Chinese/English text pixels must be visible");
+        assert(changed>30,"execution outcome subtitle must replace prospective caption at the correct final frame");
+      }
+      return movie;
+    };
+    const annotated=await encode(true),plain=await encode(false);
+    assert(annotated.durationSec>=plain.durationSec);
+    assert(annotated.durationSec<=plain.durationSec+3,"only short readable opening/result holds are added");
+  }
+});
+
+
+test("caption guard covers current worker, phase root and historically retrieved vault entries, including unavailable guard fail-closed",async()=>{
+  const {guardedCaptionRedactor,safeCaptionText,captureClipCaption}=await import("../server/core/browser-video-caption");
+  const {Redactor}=await import("../server/core/util");
+  const {Tools}=await import("../server/core/tools");
+  const root=new Redactor(),own=new Redactor(),rootValue="打开预览",ownValue="查看附件",oldValue="检查状态";
+  root.add(rootValue);own.add(ownValue);
+  const reads:string[]=[];let protectedKeys:string[]=[];
+  // Exercise the real historic vault guard against only the two synthetic
+  // session IDs holding previously retrieved credential IDs.
+  const tool={session:{id:"child",phaseParent:"root",employeeId:"employee"},
+    engine:{store:{messages:async(id:string)=>{reads.push(id);return [{role:"assistant",calls:[{name:"vault_get",arguments:{credentialId:id+"-key"}}]}];}},
+      employeeFor:async()=>({vault:{redactionContents:async(ids:Set<string>)=>{protectedKeys=[...ids];return [oldValue,"筛选条件"];}}})}};
+  const vault=await (Tools.prototype as any).sessionVaultRedactor.call(tool,true);
+  assert.deepEqual(reads,["child","root"]);assert.deepEqual(protectedKeys,["child-key","root-key"]);
+  const guards=guardedCaptionRedactor(()=>[own,root,vault]);
+  for(const value of [rootValue,ownValue,oldValue,"筛选条件"]){
+    assert.equal(safeCaptionText("核对结果 "+value),"核对结果 "+value,"otherwise-safe text must be rejected specifically by the secret guard");
+    assert.equal(safeCaptionText("核对结果 "+value,[],guards),undefined);
+  }
+  assert.equal(safeCaptionText("核对筛选结果",[],guards),"核对筛选结果");
+  const missing={...tool,engine:{...tool.engine,employeeFor:async()=>({vault:{redactionContents:async()=>[oldValue]}})}};
+  await assert.rejects((Tools.prototype as any).sessionVaultRedactor.call(missing,true),/历史凭据保护/);
+  const blocked=guardedCaptionRedactor(()=>[own,root],false);
+  assert.deepEqual(captureClipCaption([{op:"click"}],"核对筛选","列表显示",[],blocked),{action:"点击"});
+  assert.equal(safeCaptionText("核对筛选结果",[],guardedCaptionRedactor(()=>{throw Error("unavailable");})),undefined);
+});

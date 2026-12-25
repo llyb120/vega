@@ -1,3 +1,4 @@
+import { committedArchiveMedia, verifiedVideoBuffer } from "../../core/verification-media";
 import { botMigration } from "../../core/bot-group-migration";
 import {
   botAccess, botAlerts, botDialog, BOT_ARCHIVE, BOT_SHARE, changeShare, cleanTag, currentTag, dialogHistory,
@@ -57,7 +58,7 @@ import { authRoute, bodyForm, bodyJSON } from "../../core/http-auth-routes";
 import { AuthError, check, type Principal, type User } from "../../core/auth";
 import { basename, extname, join } from "node:path";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, open, rename, rm } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { once } from "node:events";
 import { Readable } from "node:stream";
 import { createHash } from "node:crypto";
@@ -538,6 +539,11 @@ function sendDeliveryVersion(event: H3Event, version: Awaited<ReturnType<typeof 
   check(version, 404, "交付版本不存在或已失效");
   if (!version.download) return version;
   setHeader(event, "X-Content-Type-Options", "nosniff");
+  if ("verificationVideo" in version.download && version.download.verificationVideo && getRequestURL(event).searchParams.get("inline")==="1") {
+    setHeader(event,"Content-Type","video/mp4");
+    setHeader(event,"Accept-Ranges","bytes");
+    return sendStreamSource(event,version.download.source,{allowRange:true,rangeHeader:String(getRequestHeaders(event).range||"")});
+  }
   setHeader(event, "Content-Type", "application/octet-stream");
   setHeader(event, "Content-Disposition", `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(version.download.name)}`);
   return sendStreamSource(event, version.download.source);
@@ -555,7 +561,25 @@ async function sendArchiveFile(event: H3Event, store: Store, file: string, parts
     return sendStreamSource(event, source);
   }
   const url = getRequestURL(event);
-  if (url.searchParams.get("inline") === "1") {
+  // Verification movies are never inferred from their extension or served
+  // from a raw, unsubmitted capture URL. Historical media with no manifest
+  // remains a safe download. Recheck the exact committed bytes before play.
+  const verificationName=/^(?:verification-[a-f0-9]{64}|浏览器验证-[a-f0-9]{8})\.mp4$/i.test(basename(file));
+  if (verificationName) {
+    setHeader(event,"Cache-Control","no-store");
+    if(url.searchParams.get("inline")==="1"){
+      const media=await committedArchiveMedia(store,parts);
+      if(media){
+        check(source.size===media.size&&source.size<=ATTACHMENT_BYTES,404,"验证视频不可用");
+        const bytes=source.kind==="local"?await readFile(source.path):Buffer.from(await source.cloud.fs.readFile(source.path));
+        const verified=verifiedVideoBuffer(media,bytes);
+        check(verified,404,"验证视频已变化");
+        setHeader(event,"Content-Type","video/mp4");
+        setHeader(event,"Accept-Ranges","bytes");
+        return sendStreamSource(event,verified,{allowRange:true,rangeHeader:String(getRequestHeaders(event).range||"")});
+      }
+    }
+  } else if (url.searchParams.get("inline") === "1") {
     const videoMime = isVideoExtension(extname(file))
       ? videoMimeForPath(file)
       : sniffVideoBytes(await readSourcePrefix(source, VIDEO_PREFIX_BYTES));

@@ -1,5 +1,6 @@
 import { normalizeAction } from "./browser-actions";
 import { canRecord, type BrowserClips } from "./browser-video";
+import { captureClipCaption } from "./browser-video-caption";
 import { processScreenshot, ShotMapping, type DeliveredShot, type SomBox } from "./browser-annotate";
 import { validatePlan, literalMet, runCandidates, bindStep, chains, runState, type Candidate } from "./browser-run";
 import { assertCredentialInput, credentialOrigins, vaultSite, type CredentialBinding } from "./credentials";
@@ -40,6 +41,8 @@ export type TabHooks = {
   /** True for delegated task browser experts, independent of coverage/reporting mode. */
   browserExpert?: boolean;
   clips?: BrowserClips;
+  captionRedact?: (text:string)=>string;
+  prepareCaptionRedact?: ()=>Promise<(text:string)=>string>;
 };
 async function recordOpened(hooks: TabHooks | undefined, tag: string) {
   if (!hooks || !tag) return;
@@ -2938,9 +2941,16 @@ export class Chrome {
             out.viewError = String(res.viewError);
           }
           if (args.record === true) {
+            let captionRedact=hooks?.captionRedact;
+            if(record&&res.recording&&(args.notes||args.expectation)&&hooks?.prepareCaptionRedact){
+              // Historical vault guard is loaded only for an actual recorded
+              // act with model-supplied caption text, never for ordinary navigation.
+              try { captionRedact=await hooks.prepareCaptionRedact(); } catch { captionRedact=()=>""; }
+            }
             const clipId = record && !tabSig.aborted && hooks?.clips?.remember(res, mappedSteps.length, {
               trail,
               url: String(res.view?.url || prevSnap?.url || ""),
+              caption:captureClipCaption(mappedSteps,args.notes,args.expectation,credentials,captionRedact,Math.max(0,Number(res.completed)||0)),
             });
             return clipId ? { clipId, ...out } : { videoSkipped: "无可用视频片段，沿用本次观察，勿重放操作", ...out };
           }

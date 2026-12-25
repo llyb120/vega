@@ -2,6 +2,7 @@
 import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
+import { fileVerificationAssets, verificationAnchored } from "./verification-media.js";
 import StepOutputTimeline from "./StepOutputTimeline.vue";
 import DeliveryVersions from "./DeliveryVersions.vue";
 import DraftReportActions from "./DraftReportActions.vue";
@@ -680,7 +681,7 @@ async function runScheduleAction(action) {
             <h3>交付产物<span class="plan-count">{{ artifacts.count }}</span></h3>
             <div class="deliverable-cards">
               <PreviewCard v-if="task.preview?.url" :preview="task.preview" />
-              <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" :annotate-image="annotateDeliveryImage" />
+              <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" :download-only="verificationAnchored(file, [delivery?.lead,parsedResult?.mainContent,draft?.text].filter(Boolean).join('\n'))" :annotate-image="annotateDeliveryImage" />
             </div>
           </section>
           <StepOutputTimeline
@@ -921,7 +922,7 @@ async function runScheduleAction(action) {
       <details v-else-if="draft?.text" :open="unverifiedDraftReady || task.status !== 'review_paused' && (!task.waitingAssist?.reviewDraft || !['choice', 'form'].includes(task.waitingAssist.kind))">
         <summary>查看报告正文<span v-if="draft.refs?.length"> · #{{ draft.refs.join("、#") }}</span></summary>
         <p v-if="draft.summary">{{ draft.summary }}</p>
-        <div class="result-box" tabindex="0"><MessageText :text="draft.text" :archive-base="archiveBase" report /></div>
+        <div class="result-box" tabindex="0"><MessageText :text="draft.text" :archive-base="archiveBase" report :verification-media="fileVerificationAssets(draft.files,archiveBase)" /></div>
         <section v-if="draft.caveats?.length" aria-label="这一版的限制"><strong>这一版的限制</strong>
           <ul><li v-for="caveat in draft.caveats" :key="caveat">{{ caveat }}</li></ul>
         </section>
@@ -1014,7 +1015,7 @@ async function runScheduleAction(action) {
       </div>
       <p v-if="exportError" class="export-error" role="alert">{{ exportError }}</p>
       <div class="result-box" :class="{ failed: task.status === 'failed' }">
-        <MessageText v-if="delivery.lead" class="delivery-lead" :text="delivery.lead" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
+        <MessageText v-if="delivery.lead" class="delivery-lead" :text="delivery.lead" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" :verification-media="fileVerificationAssets(artifacts.files,archiveBase)" />
         <div v-if="delivery.partial" class="delivery-caveats">
           <strong><Icon name="alert" :size="14" />未覆盖或待验证</strong>
           <ul v-if="delivery.caveats.length">
@@ -1026,7 +1027,7 @@ async function runScheduleAction(action) {
           <h4>交付产物 <span>{{ artifacts.count }}</span></h4>
           <div class="deliverable-cards">
             <PreviewCard v-if="task.preview?.url" :preview="task.preview" />
-            <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" :annotate-image="annotateDeliveryImage" />
+            <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" :download-only="verificationAnchored(file, [delivery?.lead,parsedResult?.mainContent,draft?.text].filter(Boolean).join('\n'))" :annotate-image="annotateDeliveryImage" />
           </div>
         </div>
         <details v-if="parsedResult.mainContent" class="result-evidence result-body">
@@ -1034,7 +1035,7 @@ async function runScheduleAction(action) {
             <span class="result-evidence-label">交付正文</span>
           </summary>
           <div class="result-evidence-body">
-            <MessageText class="delivery-body" :text="parsedResult.mainContent" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
+            <MessageText class="delivery-body" :text="parsedResult.mainContent" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" :verification-media="fileVerificationAssets(artifacts.files,archiveBase)" />
           </div>
         </details>
         <details v-if="parsedResult.evidenceContent" class="result-evidence" :open="!parsedResult.mainContent">

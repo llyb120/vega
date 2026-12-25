@@ -1,4 +1,6 @@
 import { revisionKey } from "./artifact-revision";
+import { verifiedVideoBuffer, type PublicationFile } from "./verification-media";
+import type { VerificationMedia, VersionVerificationMedia } from "../../shared/verification-media";
 import { unzipSync } from "fflate";
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
 import type { Task } from "./employee";
@@ -31,13 +33,14 @@ export type DeliveryVersion = {
   chars: number;
   bodyChars?: number;
   revisionFamily?: string;
+  verificationVideos?:VersionVerificationMedia[];
   /** Keeps a skipped submission separate from an identical previously reviewed/failed one. */
   reviewSkipped?: true;
   status: DeliveryVersionStatus;
   deliverableId?: string;
   phaseReceiptAliases?: PhaseReceiptAlias[];
 };
-type VersionFile = { name: string; size: number; digest: string; blob: string; bytesDigest?:string };
+type VersionFile = { name: string; size: number; digest: string; blob: string; bytesDigest?:string; verificationMedia?:VerificationMedia };
 type Snapshot = {
   files?: VersionFile[];
   employee: string;
@@ -97,7 +100,7 @@ export async function loadRevisionBase(store:Store,employee:string,task:Task,exp
   return {id:version.id,family,row,body:row.body,fileNames:(row.files||[]).filter((_,i)=>i!==row.preview?.index).map(f=>f.name),hasPreview:!!row.preview,requestKey:row.requestKey};
 }
 export async function restoreRevisionMaterial(store:Store,base:NonNullable<Awaited<ReturnType<typeof loadRevisionBase>>>,keepFiles:string[],keepPreview:boolean) {
-  const files:{name:string;data:Buffer}[]=[];let preview:CollectedPreview|undefined;
+  const files:PublicationFile[]=[];let preview:CollectedPreview|undefined;
   for(const [i,f] of (base.row.files||[]).entries()){
     const p=i===base.row.preview?.index?base.row.preview:undefined;
     if(p?!keepPreview:!keepFiles.includes(f.name))continue;
@@ -106,7 +109,7 @@ export async function restoreRevisionMaterial(store:Store,base:NonNullable<Await
     const data=Buffer.from(source.data);
     if(!p){
       if(partialFileDigest(data)!==f.digest)throw Error("原稿附件已变动，请重新提交");
-      files.push({name:f.name,data});continue;
+      files.push({name:f.name,data,...(f.verificationMedia&&{verificationMedia:f.verificationMedia})});continue;
     }
     if(!f.bytesDigest||partialFileDigest(data)!==f.bytesDigest)throw Error("原稿静态预览归档校验失败");
     const archive=unzipSync(data),members=p.members;
@@ -134,14 +137,14 @@ export async function readReviewRetryProposal(store: Store, employee: string, ta
 export async function restoreReviewRetry(store: Store, employee: string, task: Task, versionId: string) {
   const row = await retryVersion(store, employee, task, versionId);
   if (!row?.retryProposal) return;
-  const files: {name: string; data:Buffer; reviewPath?:string}[] = [];
+  const files: PublicationFile[] = [];
   for (const [i, file] of (row.files || []).entries()) {
     const source = await store.blobData(file.blob);
     if (!source || source.data.byteLength !== file.size) return;
     const data = Buffer.from(source.data);
     if (partialFileDigest(data) !== file.digest) return;
     const reviewPath = row.retryProposal.fileReviewPaths?.[i];
-    files.push({ name:file.name, data, ...(reviewPath && {reviewPath}) });
+    files.push({ name:file.name, data, ...(reviewPath && {reviewPath}), ...(file.verificationMedia&&{verificationMedia:file.verificationMedia}) });
   }
   return { proposal: row.retryProposal, files };
 }
@@ -156,30 +159,32 @@ export class VersionFiles {
   files: VersionFile[] = [];
   private pending: string[] = [];
   private descriptions: string[] = [];
-  async stage(store: Store, employee: string, task: Task, files?: { name: string; data: Buffer }[], preview?: CollectedPreview) {
+  async stage(store: Store, employee: string, task: Task, files?: PublicationFile[], preview?: CollectedPreview) {
     if ((!files?.length && !preview) || task.silent || task.novaVerify || task.schedule?.repeat) return;
     const last = task.deliveryVersions?.at(-1);
     const prior = last && await store.object<Snapshot>(KIND, last.id);
     const cut=task.workSession?await retiredContext(store,task.workSession):undefined;
     const reusable = prior && matches(prior, employee, task)&&prior.frame===reportFrame(employee,task,cut?.generation)&&!cut?.whole ? prior.files : undefined;
     let textBudget = 128000;
-    const add = async (name: string, digest: string, bytes: () => Promise<Buffer>, text?: string) => {
+    const add = async (name: string, digest: string, bytes: () => Promise<Buffer>, text?: string, verificationMedia?:VerificationMedia) => {
       const existing = reusable?.find(f => f.digest === digest && f.name === name);
       const old=existing?.bytesDigest?await store.blobData(existing.blob):undefined;
       let file = existing&&old&&old.data.byteLength===existing.size&&partialFileDigest(Buffer.from(old.data))===existing.bytesDigest?existing:undefined;
       if (!file) {
         const data = await bytes();
-        const blob = await store.blob("application/octet-stream", data);
+        const blob = await store.blob(verificationMedia?"video/mp4":"application/octet-stream", data);
         this.pending.push(blob);
         file = { name, size: data.length, blob, digest, bytesDigest:partialFileDigest(data) };
       }
+      if(verificationMedia)file={...file,verificationMedia};
+      else if(file.verificationMedia){const {verificationMedia:_,...ordinary}=file;file=ordinary;}
       this.files.push(file);
       this.descriptions.push(name + " · " + file.size + " B · " + digest.slice(0, 12) + (text ? "\n" + text : ""));
     };
-    for (const { name, data } of files || []) {
+    for (const { name, data, verificationMedia } of files || []) {
       const plain = /\.(?:md|markdown|txt|rst|csv|tsv)$/i.test(name) && data.length <= textBudget && !data.includes(0) && isUtf8(data);
       if (plain) textBudget -= data.length;
-      await add(safeFileName(name), partialFileDigest(data), async () => data, plain ? data.toString() : undefined);
+      await add(safeFileName(name), partialFileDigest(data), async () => data, plain ? data.toString() : undefined, verificationMedia);
     }
     if (preview) {
       this.previewManifest={index:this.files.length,title:preview.title,entry:preview.entry,members:preview.files.map(f=>({path:f.relPath,size:f.data.length,digest:partialFileDigest(f.data)}))};
@@ -233,7 +238,7 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
         (phaseReceiptAliases === undefined || partialDigest(prior.phaseReceiptAliases || []) === partialDigest(phaseReceiptAliases) ||
           (!prior.phaseReceiptAliases?.length && !isFinalDeliveryVersionStatus(last.status))) &&
         (prior.files?.length || 0) === (attachments?.files.length || 0) &&
-        !prior.files?.some((file, i) => file.name !== attachments?.files[i].name || file.digest !== attachments?.files[i].digest)) {
+        !prior.files?.some((file, i) => file.name !== attachments?.files[i].name || file.digest !== attachments?.files[i].digest || JSON.stringify(file.verificationMedia)!==JSON.stringify(attachments?.files[i].verificationMedia))) {
       // Leave the published text immutable: retries may paraphrase the summary
       // or add evidence notes without changing the report the user received.
       if (missing?.length || prior.missing || retryProposal || phaseReceiptAliases !== undefined) {
@@ -250,7 +255,8 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
     }
   }
   if (last?.status === "reviewing") last.status = "unavailable";
-  const version: DeliveryVersion = { id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status, ...(body!==undefined&&{bodyChars:Array.from(body).length,revisionFamily:frame}), ...(skippedBySetting && { reviewSkipped: true }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}) };
+  const verificationVideos=attachments?.files.flatMap((f,index)=>f.verificationMedia?[{index,sourceUrl:f.verificationMedia.sourceUrl,digest:f.verificationMedia.digest,size:f.verificationMedia.size}]:[]);
+  const version: DeliveryVersion = { ...(verificationVideos?.length&&{verificationVideos}), id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status, ...(body!==undefined&&{bodyChars:Array.from(body).length,revisionFamily:frame}), ...(skippedBySetting && { reviewSkipped: true }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}) };
   await store.save(KIND, version.id, {
     employee, task: task.id, owner: deliveryOwnerBinding(task.owner?.token), group: task.group?.groupId,
     session, generation: cut?.generation, frame, ...(body!==undefined&&{body}), ...(attachments?.requestKey&&{requestKey:attachments.requestKey}), ...(attachments?.previewManifest&&{preview:attachments.previewManifest}), ...(draftKey && { draftKey }), ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), text, ...(attachments?.files.length && { files: attachments.files }),
@@ -270,21 +276,33 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
   if (fileIndex !== undefined) {
     const file = /^(0|[1-9]\d*)$/.test(fileIndex) && row.files?.[Number(fileIndex)];
     if (!file) return;
+    if(file.verificationMedia){
+      const bytes=await store.blobData(file.blob);
+      const source=bytes&&verifiedVideoBuffer(file.verificationMedia,Buffer.from(bytes.data));
+      return source?{download:{name:file.name,source,verificationVideo:true as const}}:undefined;
+    }
     const source = await store.blobSource(file.blob);
     return source ? { download: { name: file.name, source } } : undefined;
   }
   const ownerId = await store.archiveOwnerId(["employees", employee]);
   const text = await store.files.resolveTaskScreenshots({ employeeId: employee, taskId: task.id, ownerId }, row.text);
-  return { id: versionId, text, ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size }) => ({ name, size })) }) };
+  return { id: versionId, text, ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size, verificationMedia }) => ({ name, size, ...(verificationMedia&&{verificationMedia}) })) }) };
 }
 
-export async function removeDeliveryVersions(store: Store, task: Task) {
+export async function removeDeliveryVersions(store: Store, task: Task, preserve: DeliveryVersion[] = []) {
   const keys = new Set<string>();
   for (const item of task.deliveryVersions || []) {
     const row = await store.object<Snapshot>(KIND, item.id);
     if (!row || row.task !== task.id) continue;
     for (const file of row.files || []) keys.add(file.blob);
     await store.remove(KIND, item.id);
+  }
+  // A newer snapshot may reuse the exact attachment blob of an older version.
+  // A partial discard must not invalidate historical playback/download.
+  for (const item of preserve) {
+    const row = await store.object<Snapshot>(KIND, item.id);
+    if (!row || row.task !== task.id) continue;
+    for (const file of row.files || []) keys.delete(file.blob);
   }
   for (const key of keys) await store.dropOrphanBlob(key);
 }
@@ -317,8 +335,8 @@ export function deliveryFinalNoticeId(employeeId: string, task: Partial<Task>, d
 
 export function versionNotice(text: string, version?: DeliveryVersionRef | DeliveryVersion, opts?: { settled?: boolean }) {
   if (!version) return { text };
-  const { id, number, status, deliverableId, revisionFamily } = version;
-  const ref: DeliveryVersionRef = { id, number, status, ...(deliverableId ? { deliverableId } : {}), ...(revisionFamily && { revisionFamily }) };
+  const { id, number, status, deliverableId, revisionFamily, verificationVideos } = version;
+  const ref: DeliveryVersionRef = { id, number, status, ...(deliverableId ? { deliverableId } : {}), ...(revisionFamily && { revisionFamily }), ...(verificationVideos?.length&&{verificationVideos}) };
   // Keep an ordinary, first-pass delivery answer-first. Its version button still links to V1.
   if ((status === "final" || status === "skipped_by_setting") && number === 1) return { text, deliveryVersion: ref };
   const heading = formatDeliveryVersionHeading(number, status, opts?.settled);
@@ -332,10 +350,12 @@ export function buildHistoryVersionMessage(
   noticeId: string,
   opts?: { interimVersion?: string },
 ): Message {
-  const revisionFamily = task.deliveryVersions?.find(version => version.id === entry.id)?.revisionFamily;
+  const exact=task.deliveryVersions?.find(version => version.id === entry.id);
+  const revisionFamily=exact?.revisionFamily;
   const incoming: DeliveryVersionEntry = {
     ...entry,
     ...(revisionFamily && { revisionFamily }),
+    ...(exact?.verificationVideos?.length&&{verificationVideos:exact.verificationVideos}),
     text: stripVersionNoticeHeading(entry.text),
     ...(opts?.interimVersion ? { interimVersion: opts.interimVersion } : {}),
   };
@@ -348,6 +368,7 @@ export function buildHistoryVersionMessage(
     status: latest.status,
     ...(latest.deliverableId ? { deliverableId: latest.deliverableId } : {}),
     ...(latest.revisionFamily && { revisionFamily:latest.revisionFamily }),
+    ...(latest.verificationVideos?.length&&{verificationVideos:latest.verificationVideos}),
   };
   const notice = versionNotice(latest.text, latestRef);
   const next: Message = {
@@ -382,6 +403,7 @@ export function buildSettledHistoryMessage(
     status: latest.status,
     ...(latest.deliverableId ? { deliverableId: latest.deliverableId } : {}),
     ...(latest.revisionFamily && { revisionFamily:latest.revisionFamily }),
+    ...(latest.verificationVideos?.length&&{verificationVideos:latest.verificationVideos}),
   };
   const changed =
     !existing.deliveryVersionSettled ||
