@@ -5,7 +5,7 @@ import { indexedReceipt, originalFrameRows } from "./frame-receipt-index";
 import { scheduleRules } from "../../shared/schedule-supplements";
 import { hostQuestionPacket, projectHostReceipt } from "./model-receipt";
 import { renderModelText, usesModelText } from "./model-protocol";
-import { inheritedNoteIdentity, modelHistoryRows, retiredContext } from "./retired-task-history";
+import { filterRetiredRows, inheritedNoteIdentity, modelHistoryRows, retiredContext } from "./retired-task-history";
 import {
   buildCodeCheckpointLedger,
   evaluatePhaseVerification,
@@ -27,7 +27,7 @@ import type { Task } from "./employee";
 import { alignmentProfile, currentUnderstanding, ALIGNMENT_RULE } from "./requirement-alignment";
 import { annotationContext, readRelatedReviews, stepReviews } from "./artifact-annotations";
 import { DELIVERY } from "../../shared/artifact-annotations";
-import { COVERAGE_BATCH, coverageAnchors, mergeCoverage, receiptDigest, type Coverage, type CoverageItem, type CoverageIssue } from "./coverage";
+import { COVERAGE_BATCH, canonicalMainSeq, coverageAnchors, localCoverageReference, mergeCoverage, receiptDigest, type Coverage, type CoverageItem, type CoverageIssue } from "./coverage";
 import { TASK_BRIEF_KIND, type Message, type Session, type Store } from "./store";
 import { assert, clip, Redactor, type Obj } from "./util";
 import { beijingDateTime } from "../../shared/time";
@@ -217,6 +217,24 @@ export async function legacyWorkHandoff(store: Store, task: Task, employeeId: st
 export const coverageCycle = (taskId?: string, task?: Task) =>
   JSON.stringify([taskId, task?.runSeq, task?.cycleBoundarySeq ?? 0]);
 
+export type FrameRecoverySource = {
+  phaseStatus:string; verificationStatus?:PhaseVerificationStatus; phaseSeq:number; callId?:string;
+  checkpointSeq?:number; sourceGeneration?:string; rootGeneration?:string; lastSeq:number; runs:string;
+  pendingIds:string[];
+};
+export type FrameEvidenceSource = {
+  id:string; rows:readonly Readonly<Message>[]; items:CoverageItem[]; recovery?:FrameRecoverySource;
+};
+const acceptedEvidencePhase=(p:TaskBriefPhaseEntry)=>
+  p.status==="completed" && !p.checkpointed && (p.role==="ui_polish_agent" || p.verificationStatus!=="unverified");
+const recoveryEvidencePhase=(p:TaskBriefPhaseEntry)=>p.role==="browser_agent" && !p.checkpointed &&
+  (p.status==="blocked" || p.status==="error" || p.status==="completed" && p.verificationStatus==="unverified");
+function sameEvidenceRoot(root:Session, live:Session|undefined){
+  return !!live && !live.phaseParent && !live.stageSource && live.taskId===root.taskId && live.ownerId===root.ownerId &&
+    live.employeeId===root.employeeId && live.groupId===root.groupId && live.taskGroupId===root.taskGroupId &&
+    live.botUserId===root.botUserId && live.checkpointSeq===root.checkpointSeq;
+}
+
 // Use the host's current phase ledger, not the ids or summaries supplied by a model.
 // Reading the original rows on demand also respects retirement and checkpoint fences.
 export async function frameEvidenceSources(
@@ -226,32 +244,35 @@ export async function frameEvidenceSources(
   wanted?: Set<string>,
   includeMain = true,
   includeUi = includeMain,
-) {
+  purpose: "accepted" | "discover" = "accepted",
+): Promise<FrameEvidenceSource[]> {
   assert(root.asyncCoordinator && !root.phaseRole && root.id === task.workSession && root.taskId === task.id,
     "任务会话已变化");
   const live=await store.session(root.id);
-  assert(!live.phaseParent && !live.stageSource && live.taskId===root.taskId && live.ownerId===root.ownerId &&
-    live.employeeId===root.employeeId && live.groupId===root.groupId && live.taskGroupId===root.taskGroupId &&
-    live.botUserId===root.botUserId && live.checkpointSeq===root.checkpointSeq,"任务会话已变化");
+  assert(sameEvidenceRoot(root,live),"任务会话已变化");
+  const rootCut=purpose==="discover"?await retiredContext(store,root.id):undefined;
   const boundary = Math.max(task.cycleBoundarySeq || 0, root.checkpointSeq || 0);
   const brief = await loadTaskBrief(store, root.id);
   const phases = brief.phases.filter(p =>
     (p.role === "browser_agent" || (includeUi && p.role === "ui_polish_agent")) &&
     p.seq > boundary &&
-    p.status === "completed" &&
-    !p.checkpointed &&
-    (p.role === "ui_polish_agent" || p.verificationStatus !== "unverified") &&
+    (acceptedEvidencePhase(p) || purpose==="discover" && !rootCut?.whole && recoveryEvidencePhase(p)) &&
     (!wanted || wanted.has(p.phaseSession)));
-  const sources = await Promise.all(phases.map(async p => {
+  const sources = await Promise.all(phases.map(async (p):Promise<FrameEvidenceSource|undefined> => {
+    const recovery=purpose==="discover" && !acceptedEvidencePhase(p);
     const stage = await store.session(p.phaseSession).catch(() => undefined);
     if (!stage || !scopedFramePhase(root,stage,true) || stage.taskId !== task.id || stage.phaseRole !== p.role || stage.phaseSeq !== p.seq ||
         stage.phaseCallId !== p.callId || stage.turnInProgress) return;
-    if ((await retiredContext(store,stage.id))?.whole) return;
+    const cut=await retiredContext(store,stage.id);
+    if (cut?.whole) return;
     const first = stage.phaseRuns?.find(r => r.seq > boundary);
     if (stage.phaseRuns?.length && !first) return;
     const after = Math.max((first?.startMsgSeq || 1) - 1, stage.checkpointSeq || 0);
-    const stageRows = (await readRows(store, stage.id)).filter(row => (row.seq || 0) > after);
-    const dirty = p.role === "ui_polish_agent" ? findDirtyUiObservationSeqs(stageRows) : undefined;
+    // Recovery is a NEW read-only projection, never a shared/accepted
+    // receipt source. Use fresh rows rather than relying on append-only cache.
+    const raw = recovery ? await store.messages(stage.id) : undefined;
+    const stageRows = (raw ? filterRetiredRows(raw,cut) : await readRows(store, stage.id)).filter(row => (row.seq || 0) > after);
+    const dirty = p.role === "ui_polish_agent" || recovery ? findDirtyUiObservationSeqs(stageRows) : undefined;
     const rows = dirty && (dirty.dirtyPatchSeqs.size || dirty.sandboxSeqs.size)
       ? stageRows.filter(row => row.seq === undefined || (!dirty.dirtyPatchSeqs.has(row.seq) && !dirty.sandboxSeqs.has(row.seq)))
       : stageRows;
@@ -259,9 +280,23 @@ export async function frameEvidenceSources(
     const current=await store.session(stage.id).catch(()=>undefined);
     if(!current || !scopedFramePhase(root,current,true) || current.phaseRole!==stage.phaseRole ||
       current.phaseSeq!==stage.phaseSeq || current.phaseCallId!==stage.phaseCallId || current.turnInProgress) return;
-    return { id: stage.id, rows, items: coverage?.cycle === coverageCycle(task.id, task) ? coverage.items : [] };
+    const items=coverage?.cycle === coverageCycle(task.id, task) ? coverage.items : [];
+    if (recovery) {
+      if(current.checkpointSeq!==stage.checkpointSeq || (await retiredContext(store,stage.id))?.generation!==cut?.generation)return;
+      // A successful individual observation does not qualify a failed stage.
+      // The recovery packet deliberately contains no accepted coverage links.
+      return {id:stage.id,rows,items:[],recovery:{
+        phaseStatus:p.status,verificationStatus:p.verificationStatus,phaseSeq:p.seq,callId:p.callId,
+        checkpointSeq:stage.checkpointSeq,sourceGeneration:cut?.generation,rootGeneration:rootCut?.generation,
+        lastSeq:raw?.at(-1)?.seq||0,runs:JSON.stringify(stage.phaseRuns||[]),pendingIds:items.filter(i=>i.status==="pending"||i.status==="blocked").slice(0,8).map(i=>i.id),
+      }};
+    }
+    return { id: stage.id, rows, items };
   }));
   const out=sources.filter(s=>s!==undefined);
+  // Keep established accepted results ahead of recovery-only leads, so the
+  // old pagination/index budget cannot be displaced by unfinished phases.
+  if(purpose==="discover")out.sort((a,b)=>Number(!!a.recovery)-Number(!!b.recovery));
   if(includeMain && (!wanted || wanted.has("main")) && !(await retiredContext(store,root.id))?.whole) {
     const rootRows = (await readRows(store,root.id)).filter(r=>(r.seq||0)>boundary);
     const dirtyRoot = findDirtyUiObservationSeqs(rootRows);
@@ -274,6 +309,42 @@ export async function frameEvidenceSources(
   return out;
 }
 
+/** Called just before publishing a new recovery page. No model-provided
+ * session id is trusted; the rows were selected by frameEvidenceSources.
+ * A stale/retired/reassigned source is refreshed, not displayed or verified. */
+export async function frameRecoveryCurrent(store:Store,root:Session,task:Task,source:FrameEvidenceSource,refs:readonly string[]){
+  const r=source.recovery;if(!r)return false;
+  const live=await store.session(root.id).catch(()=>undefined);
+  const record=await store.employeeTask(task.id);
+  const rootCut=await retiredContext(store,root.id);
+  if(!sameEvidenceRoot(root,live) || rootCut?.whole || rootCut?.generation!==r.rootGeneration ||
+    !record || record.employee!==root.employeeId || record.task.workSession!==root.id ||
+    record.task.revision!==task.revision || record.task.status!==task.status ||
+    coverageCycle(record.task.id,record.task)!==coverageCycle(task.id,task) ||
+    !isDeepStrictEqual(record.task.owner,task.owner) || !isDeepStrictEqual(record.task.group,task.group))return false;
+  const stage=await store.session(source.id).catch(()=>undefined);
+  const cut=await retiredContext(store,source.id);
+  const entry=(await loadTaskBrief(store,root.id)).phases.find(p=>p.phaseSession===source.id);
+  if(!stage || !scopedFramePhase(root,stage,true) || stage.phaseRole!=="browser_agent" || stage.turnInProgress ||
+     stage.phaseSeq!==r.phaseSeq || stage.phaseCallId!==r.callId || stage.checkpointSeq!==r.checkpointSeq ||
+     JSON.stringify(stage.phaseRuns||[])!==r.runs ||
+     cut?.whole || cut?.generation!==r.sourceGeneration || !entry || !recoveryEvidencePhase(entry) ||
+     entry.seq!==r.phaseSeq || entry.callId!==r.callId || entry.status!==r.phaseStatus ||
+     entry.verificationStatus!==r.verificationStatus ||
+     await store.lastSeq(source.id)!==r.lastSeq)return false;
+  const prefix=source.id+"#";
+  const rows=new Map(source.rows.map(row=>[row.seq,row]));
+  const seqs=refs.map(ref=>ref.startsWith(prefix)?Number(ref.slice(prefix.length)):NaN);
+  if(!seqs.every(n=>Number.isSafeInteger(n)&&n>0))return false;
+  // Match counts include candidates outside the visible page. Read their
+  // exact primary-key rows too, in bounded batches.
+  for(let i=0;i<seqs.length;i+=256){
+    const batch=seqs.slice(i,i+256);
+    const actual=new Map((await store.messagesBySeqs(source.id,batch)).map(row=>[row.seq,row]));
+    if(!batch.every(s=>{const now=actual.get(s);return !!now && indexedReceipt(now) && isDeepStrictEqual(now,rows.get(s));}))return false;
+  }
+  return true;
+}
 export async function browserEvidenceSources(store:Store,root:Session,task:Task,wanted?:Set<string>) {
   return frameEvidenceSources(store,root,task,wanted,false,false);
 }
@@ -287,12 +358,29 @@ export async function mainCoverage(store: Store, session: Session, task: Task, d
     itemSources(i).some(q=>!q?.ref)) ? await readRows(store, session.id) : [];
   const refs = new Set<string>(items.flatMap(i => itemSources(i).flatMap(q=>typeof q?.ref === "string" ? [q.ref] : [])));
   const shared = new Map<string, Readonly<Message>>();
+  const localRefs = new Map<string, Readonly<Message>>();
+  const mainRefs=new Set([...refs].filter(ref=>canonicalMainSeq(ref)!==undefined));
+  const rootCut=mainRefs.size?await retiredContext(store,session.id):undefined;
   if (refs.size) {
     const stages = await frameEvidenceSources(store,session,task,new Set([...refs].map(ref=>ref.split("#")[0])),
       task.workKind!=="coding",true);
     for (const stage of stages) for (const row of originalFrameRows(stage.rows)) {
       const ref = stage.id + "#" + row.seq;
       if (refs.has(ref) && (indexedReceipt(row) || task.workKind==="coding" && row.name?.startsWith("browser_"))) shared.set(ref,row);
+    }
+    // Do not import shell output through the cross-phase receipt path.
+    // A canonical main#N missing from that whitelist can still be the exact
+    // original LOCAL coverage anchor, including an ordinary finished bash.
+    if(mainRefs.size && [...mainRefs].some(ref=>!shared.has(ref))){
+      const main=stages.find(s=>s.id==="main") || (await frameEvidenceSources(store,session,task,new Set(["main"]),true,false))[0];
+      const known=new Map((main?.items||[]).filter(i=>i.status==="verified").flatMap(i=>coverageAnchors(i)
+        .flatMap(a=>!a.ref&&a.receiptDigest?[[a.seq,a.receiptDigest] as const]:[])));
+      const since=Math.max(task.cycleBoundarySeq||0,session.checkpointSeq||0);
+      for(const row of main?.rows||[]){
+        const ref="main#"+row.seq;
+        if(mainRefs.has(ref) && !shared.has(ref) &&
+          localCoverageReference(row,since,known.get(row.seq!)===receiptDigest(row)))localRefs.set(ref,row);
+      }
     }
   }
   const cycle = coverageCycle(session.taskId, task);
@@ -301,6 +389,30 @@ export async function mainCoverage(store: Store, session: Session, task: Task, d
     const state: Coverage = brief.coverage?.cycle === cycle ? brief.coverage :
       { cycle, since: task.cycleBoundarySeq || 0, revision: 0, items: [] };
     if (!delta) return state;
+    if(mainRefs.size){
+      // Recheck the current root scope/frame and the actual SQLite PK rows,
+      // including eligibility fields, not merely cached content or the text.
+      const live=await store.session(session.id).catch(()=>undefined);
+      const record=await store.employeeTask(task.id);
+      const cut=await retiredContext(store,session.id);
+      const recordCurrent=!!record && record.employee===session.employeeId && record.task.workSession===session.id &&
+        record.task.status==="running" && record.task.revision===task.revision &&
+        coverageCycle(record.task.id,record.task)===cycle && isDeepStrictEqual(record.task.owner,task.owner) &&
+        isDeepStrictEqual(record.task.group,task.group);
+      const current=!!live && !live.phaseParent && !live.stageSource && live.taskId===session.taskId &&
+        live.ownerId===session.ownerId && live.employeeId===session.employeeId && live.groupId===session.groupId &&
+        live.taskGroupId===session.taskGroupId && live.botUserId===session.botUserId && live.checkpointSeq===session.checkpointSeq &&
+        cut?.generation===rootCut?.generation && !cut?.whole &&
+        (!record || recordCurrent);
+      const persisted=current ? new Map((await store.messagesBySeqs(session.id,[...mainRefs].map(ref=>canonicalMainSeq(ref)!))).map(row=>[row.seq,row])) : new Map();
+      for(const ref of mainRefs){
+        const actual=persisted.get(canonicalMainSeq(ref)!);
+        if(!actual || !isDeepStrictEqual(actual,shared.get(ref)))shared.delete(ref);
+        // The newly supported local fallback requires an extant persisted
+        // task. Do not resurrect coverage using a stale in-memory Task.
+        if(!recordCurrent || !actual || !isDeepStrictEqual(actual,localRefs.get(ref)))localRefs.delete(ref);
+      }
+    }
     if (assignments) {
       // A worker finishing late cannot replace a coordinator's newer result.
       const live: Task | undefined = (await store.employeeTask(task.id))?.task;
@@ -333,7 +445,7 @@ export async function mainCoverage(store: Store, session: Session, task: Task, d
         itemSources(i).every(q=>{const original=shared.get(q.ref);return !!original &&
           (!expected || !expected.get(i.id)?.size || expected.get(i.id)?.get(q.ref)===receiptDigest(original));})) };
     }
-    const coverage = mergeCoverage(state, delta, rows, true, { shared, research: task.workKind !== "coding", issues });
+    const coverage = mergeCoverage(state, delta, rows, true, { shared, localRefs, research: task.workKind !== "coding", issues });
     if (coverage !== state) await store.save(TASK_BRIEF_KIND, session.id,
       { ...brief, taskId: session.taskId, coverage, updatedAt: Date.now() });
     return coverage;

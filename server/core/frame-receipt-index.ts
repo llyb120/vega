@@ -2,6 +2,8 @@ import type { Message } from "./store";
 import { isSuccessfulObservation } from "./agent-phase";
 import { coverageAnchors, EVIDENCE_GUIDE, receiptDigest, type CoverageItem, type CoverageAnchor } from "./coverage";
 import type { Redactor } from "./util";
+import type { FrameRecoverySource } from "./phase-context";
+import { containsSensitiveEnvelope } from "./review-evidence-store";
 
 // Only primary observations. Agent summaries, UI actions/writes, screenshots
 // without a textual observation, and replayed/private tool results are excluded.
@@ -37,25 +39,47 @@ export function originalFrameRows(rows:readonly Readonly<Message>[]) {
     return true;
   });
 }
+// Newly discoverable projections must not expose an unknown auth envelope
+// or credential-bearing URL. Registered secrets are redacted on whole rows
+// before matching, not merely after a 600-character excerpt is cut.
+function sensitiveProjection(text:string){
+  return containsSensitiveEnvelope(text) ||
+    /https?:\/\/[^\s"'<>{}]*[?&](?:token|access_token|refresh_token|auth|authorization|api[_-]?key|code|password|secret|signature|sig|session|jwt)=[^\s&#"'<>{}]+/i.test(text) ||
+    /https?:\/\/[^\s/:@]+:[^\s/@]+@/i.test(text);
+}
+export type FrameReceiptItem = {ref:string;tool:string;target?:string;state:string;excerpt:string;checks:{id:string;quote?:string}[];
+  candidateOnly?:true;phaseStatus?:string;verificationStatus?:string;pendingIds?:string[];
+  localReferenceOnly?:true};
+type FrameReceiptOptions = { localRefs?: ReadonlySet<number>; candidateRedact?:Redactor; recovery?:FrameRecoverySource };
 export function frameReceiptItems(rows:readonly Readonly<Message>[], source:string, items:CoverageItem[], query:string,
-  redact:Redactor|undefined, offset=0, limit=16) {
+  redact:Redactor|undefined, offset=0, limit=16, opts:FrameReceiptOptions={}) {
   const checks=new Map<string,(CoverageAnchor&{id:string})[]>();
   for(const item of items) if(item.status==="verified") for(const a of coverageAnchors(item)) {
     const ref=a.ref||source+"#"+a.seq;
     if(!checks.has(ref)) checks.set(ref,[]);
     checks.get(ref)!.push({...a,id:item.id});
   }
-  const found:{ref:string;tool:string;target?:string;state:string;excerpt:string;checks:{id:string;quote?:string}[]}[]=[];
+  const found:FrameReceiptItem[]=[];
+  // Every matching new candidate contributes to total, even outside the
+  // visible page. The caller must revalidate them before disclosing counts.
+  const candidateRefs:string[]=[];
   const calls=new Map<string,Record<string,unknown>>();
   let skipped=0, budget=2*1024*1024, limited=false;
   for(const m of rows) for(const c of m.calls||[]) calls.set(c.id,c.arguments);
   const original=originalFrameRows(rows);
   for(let i=original.length-1;i>=0 && budget>0;i--) {
     const row=original[i];
-    if(!indexedReceipt(row)) continue;
-    if(row.text!.length>budget){limited=true;continue;}
-    budget-=row.text!.length;
+    const indexed=indexedReceipt(row);
+    const local=source==="main" && !indexed && !!row.seq && opts.localRefs?.has(row.seq)===true;
+    if((!indexed&&!local) || !row.text) continue;
+    const candidate=local||!!opts.recovery;
+    if(candidate&&!opts.candidateRedact)continue;
+    const guard=candidate?opts.candidateRedact:redact;
+    if(row.text.length>budget){limited=true;continue;}
+    budget-=row.text.length;
     const ref=source+"#"+row.seq, digest=receiptDigest(row), args=calls.get(row.callId||"");
+    const text=guard?.text(row.text)??row.text;
+    if(candidate&&sensitiveProjection(text))continue;
     // No raw args or command strings in the projection. URL/tab state is an
     // observation, not durable identity across navigation; retain per-ref digest.
     let target:string|undefined;
@@ -66,14 +90,20 @@ export function frameReceiptItems(rows:readonly Readonly<Message>[], source:stri
     } catch {}
     if(!target && row.name==="read" && typeof args?.path==="string") target=args.path;
     const linked=(checks.get(ref)||[]).filter(c=>!c.receiptDigest || c.receiptDigest===digest).map(c=>({id:c.id,quote:c.evidence?.slice(0,EVIDENCE_GUIDE),...(c.evidence&&c.evidence.length>EVIDENCE_GUIDE&&{quoteTruncated:true})}));
-    const text=redact?.text(row.text!)??row.text!;
-    const safeTarget=target && (redact?.text(target)??target);
-    const safeChecks=redact?.value(linked)??linked;
+    const safeTarget=target && (guard?.text(target)??target);
+    if(candidate && safeTarget && sensitiveProjection(safeTarget))continue;
+    const safeChecks=opts.recovery?[]:guard?.value(linked)??linked;
     const q=query.toLowerCase(), at=text.toLowerCase().indexOf(q);
-    if(q && at<0 && ![ref,safeTarget,...safeChecks.map(c=>c.id)].some(t=>t?.toLowerCase().includes(q))) continue;
+    const exactRef=/^(?:main|[a-f0-9]{32})#[1-9]\d*$/.test(q);
+    if(exactRef ? ref.toLowerCase()!==q : q && at<0 && ![ref,safeTarget,...safeChecks.map(c=>c.id)].some(t=>t?.toLowerCase().includes(q))) continue;
+    if(candidate)candidateRefs.push(ref);
     if(skipped++<offset || found.length>=limit) continue;
     found.push({ref,tool:row.name!,target:safeTarget?.slice(0,320),state:digest,
-      excerpt:text.slice(Math.max(0,at-180),Math.max(0,at-180)+600),checks:safeChecks});
+      excerpt:text.slice(Math.max(0,at-180),Math.max(0,at-180)+600),checks:safeChecks,
+      ...(local&&{localReferenceOnly:true as const}),
+      ...(opts.recovery&&{candidateOnly:true as const,phaseStatus:opts.recovery.phaseStatus,
+        verificationStatus:opts.recovery.verificationStatus||"unknown",
+        ...(opts.recovery.pendingIds.length&&{pendingIds:guard?.value(opts.recovery.pendingIds)??opts.recovery.pendingIds})})});
   }
-  return {total:skipped,items:found,limited:limited || budget<=0};
+  return {total:skipped,items:found,limited:limited || budget<=0,candidateRefs};
 }
