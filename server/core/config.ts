@@ -311,6 +311,8 @@ export function modelEntries(models: Obj, prefix = ""): Record<string, Obj> {
         "reasoningEffortOverride",
         "contextWindow",
         "contextSource",
+        "nameSource",
+        "catalogName",
         "supportsImages",
         "supportsVideo",
         "cost",

@@ -1,3 +1,4 @@
+import { mergeCatalogModels } from "../shared/reasoning-efforts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -62,7 +63,7 @@ test("model discovery uses the draft key or retains the unchanged saved key in e
       discoverEndpoint: { value: "/providers/discover" },
       apiKey: { value: masked.options?.apiKey || masked.apiKey || "" },
       modelMap: { value: {} }, contextRules: { value: [] }, options: { value: "{}" }, headers: { value: "{}" },
-      catalogContextModels, serializeContextRules,
+      catalogContextModels, mergeCatalogModels, serializeContextRules,
       copy: structuredClone, run: async (fn: any) => fn(), emit() {},
       props: { api: async (path: string, method: string, body: any) => {
         assert.equal(path, "/providers/discover", "discovery must not save the provider");

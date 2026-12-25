@@ -1823,8 +1823,7 @@ export default defineEventHandler(async (event) => {
         );
         const prepared = await prepareUserProviderForDiscover(store, user.id, a.id, a.provider);
         const p = await engine.catalog.provider(prepared, { model: "", provider: {} }, { scope: "user", userId: user.id });
-        const models = await engine.catalog.discoverModels(p, { scope: "user", userId: user.id });
-        return { models };
+        return await engine.catalog.discoverModels(p, { scope: "user", userId: user.id });
       }
       if (path[2] === "models" && path.length === 3 && method === "GET") {
         const force = getRequestURL(event).searchParams.get("force") === "true";
@@ -2311,9 +2310,8 @@ export default defineEventHandler(async (event) => {
         const sysCfg = await engine.systemConfig();
         const raw = structuredClone(a.provider);
         mergeSecrets(raw, sysCfg.provider?.[a.id]);
-        const p = await engine.catalog.provider(raw, sysCfg),
-          models = await engine.catalog.discoverModels(p);
-        return { models };
+        const p = await engine.catalog.provider(raw, sysCfg);
+        return await engine.catalog.discoverModels(p);
       }
       if (path[1] === "presets") {
         setHeader(event, "Cache-Control", "private, max-age=3600");

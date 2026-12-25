@@ -62,6 +62,7 @@ jobs:
           tests/coverage.test.ts
           tests/delivery-quality.test.ts
           tests/review-requests.test.ts
+          tests/model-name-sync.test.ts
           tests/model-protocol.test.ts
           tests/model-receipt.test.ts
           tests/audit-text-protocol.test.ts
@@ -124,6 +125,7 @@ jobs:
             tests/task-assist-choice-browser.test.ts \
             tests/employee-session-toolbar-browser.test.ts \
             tests/bot-panels-browser.test.ts \
+            tests/model-name-ui-browser.test.ts \
             tests/scene-settings-browser.test.ts \
             tests/interim-delivery-browser.test.ts \
             tests/delivery-version-fold.test.ts \

@@ -350,7 +350,7 @@ test("ProviderSettings UI helpers toggle presets, add/remove custom efforts, see
     normalizeReasoningEfforts,
     orderReasoningEfforts,
     resolveEffectiveModelVariants,
-    catalogContextModels,
+    catalogContextModels, mergeCatalogModels,
     serializeContextRules,
     copy: structuredClone,
     run: async (fn: any) => fn(),

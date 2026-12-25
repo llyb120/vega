@@ -1,3 +1,4 @@
+import { keepOwnNameSource } from "../../shared/model-names";
 import builtinModelCapabilities from "../../shared/builtin-model-capabilities.json";
 import { stripDateSnapshotSuffix } from "../../shared/reasoning-efforts";
 import { resolveEffectiveProtocol } from "../../shared/user-config";
@@ -461,10 +462,10 @@ export function alignOpendesignEco(models: Obj): Obj {
     if (!current || typeof current !== "object") continue;
     const existingName = typeof current.name === "string" ? current.name.trim() : "";
     const keepName =
-      existingName && existingName.toLowerCase() !== key.toLowerCase()
+      existingName && (current.nameSource === "manual" || !!current.catalogName || existingName.toLowerCase() !== key.toLowerCase())
         ? existingName
         : "DeepSeek V4.1 Flash Eco";
-    models[key] = {
+    models[key] = keepOwnNameSource({
       ...structuredClone(base),
       ...current,
       name: keepName,
@@ -478,7 +479,7 @@ export function alignOpendesignEco(models: Obj): Obj {
             : undefined,
       options: { ...(base.options ? structuredClone(base.options) : {}), ...(current.options || {}) },
       limit: { ...(base.limit ? structuredClone(base.limit) : {}), ...(current.limit || {}) },
-    };
+    }, current);
   }
   return models;
 }
