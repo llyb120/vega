@@ -1,4 +1,7 @@
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
+import { adaptiveReviewPendingValue } from "./store";
+import { effectiveDeliveryReviewMode, isDeliveryReviewMode, deliveryReviewLabel, type DeliveryReviewMode, type DeliveryReviewStatus } from "../../shared/delivery-review-mode";
+import { classifyAdaptiveReview, frozenProposalHash, ADAPTIVE_REVIEW_KIND, type PendingDeliveryReview, type PendingReviewPointer } from "./adaptive-delivery-review";
 import { scheduleRules, standingAnswer, updateStandingAnswer } from "../../shared/schedule-supplements";
 import { codingInterimBound, codingInterimWatermark, interimLine, interimDisplay, interimProofCurrent, interimEnabled, currentInterim, makeInterim, interimText, canOfferInterim, type InterimDelivery } from "./interim-delivery";
 import {
@@ -446,7 +449,10 @@ export type Task = Obj & TaskChainFields & {
   attentionSeq?: number;
   /** Explicit delivery completeness indicator derived at task_complete ("full" | "partial"). */
   deliveryQuality?: "full" | "partial";
-  deliveryReviewStatus?: "skipped_by_setting";
+  deliveryReviewStatus?: DeliveryReviewStatus;
+  deliveryReviewReason?: string[];
+  /** Immutable host queue record, not a model-provided decision. */
+  pendingDeliveryReview?: PendingReviewPointer;
   /** A later technical failure or changed setting must not erase a known objection in the same frame. */
   deliveryObjection?: { session: string; revision: number; cycle: number; missing: string[] };
   /** Compact list of unverified/deferred caveats submitted at task_complete. */
@@ -472,6 +478,7 @@ type SchedulerProbe = {
   hasPhase2: boolean;
   hasDeferredQuantum: boolean;
   nextWakeAt: number;
+  pendingAdaptive?: Task[];
   desk?: Presence;
 };
 export type TickResult = {
@@ -523,6 +530,7 @@ export type EmployeeState = {
   experimentalAlignment?: boolean;
   /** Independent model review of delivery; only an explicit opt-in enables it. */
   deliveryReviewEnabled?: boolean;
+  deliveryReviewMode?: DeliveryReviewMode;
   ownerId: string;
   executionCwds?: Record<string, string>;
   /** 任务接力：本地客户端与云端之间的交接策略（handoffs.ts）。 */
@@ -903,6 +911,7 @@ export const taskSummary = (t: Task) =>
     delivered: t.delivered || undefined,
     deliveryQuality: t.deliveryQuality === "partial" ? "partial" : undefined,
     deliveryReviewStatus: t.deliveryReviewStatus,
+    deliveryReviewReason: t.deliveryReviewReason,
     templateTitle: t.templateTitle || undefined,
     excerpt: excerpt(t.text, 120),
     result: excerpt(t.summary || t.result, 200) || undefined,
@@ -1430,9 +1439,13 @@ export function taskNoticeId(employeeId: string, task: Partial<Task>, kind: "del
 }
 
 /** Only read the accepted task snapshot. Never summarize a draft or a tool log. */
+function deliveryReviewSuffix(status?: DeliveryReviewStatus) {
+  const label=deliveryReviewLabel(status);
+  return !label ? "" : (status==="skipped_by_setting" ? "·" : " · ")+label;
+}
 export function deliveryNotice(task: Partial<Task>) {
   const { answer, partial, caveats } = deliveryAnswer(task);
-  const heading = (partial ? "部分交付" : "已交付") + (task.deliveryReviewStatus === "skipped_by_setting" ? "·未复核" : "");
+  const heading = (partial ? "部分交付" : "已交付") + deliveryReviewSuffix(task.deliveryReviewStatus);
   const report = String(task.deliverable || "").trim();
   const evidence = String(task.completion || task.result || "").trim();
   const source = report || evidence;
@@ -1456,9 +1469,9 @@ function deliveryConclusion(task: Task) {
   const lead = answer || (!isDeliveryStatusOnly(summary) && summary) || "";
   const main = report || (!lead ? task.result : "");
   const parts = [main === lead || main?.startsWith(lead + "\n") ? "" : lead, main];
-  const skipped = task.deliveryReviewStatus === "skipped_by_setting";
-  if (skipped && !partial) parts.push("**已交付·未复核**");
-  if (partial) parts.push([skipped ? "**部分交付·未复核**" : "**部分交付**", ...caveats.filter(item => !parts.some(part => part?.includes(item))).map(item => "- " + item)].join("\n"));
+  const skipped = ["skipped_by_setting","program_validated","skipped_low_risk"].includes(task.deliveryReviewStatus||"");
+  if (skipped && !partial) parts.push("**已交付"+deliveryReviewSuffix(task.deliveryReviewStatus)+"**");
+  if (partial) parts.push([skipped ? "**部分交付"+deliveryReviewSuffix(task.deliveryReviewStatus)+"**" : "**部分交付**", ...caveats.filter(item => !parts.some(part => part?.includes(item))).map(item => "- " + item)].join("\n"));
   return parts.filter(Boolean).join("\n\n") || "已完成，详情见任务。";
 }
 
@@ -1885,6 +1898,7 @@ export type EmployeeRuntime = {
   /** Queue a user message on a running session; the current tool or model output finishes first. */
   steer?: (session: string, message: Message) => void;
   taskFinished?: (taskId: string) => void;
+  reviewDelivery?: (sessionId: string, task: Task, rows: readonly Readonly<Message>[], proposal: Parameters<DeliveryReview["check"]>[2], rendered: string, attempts: import("./review-requests").ReviewAttempt[], signal: AbortSignal) => ReturnType<DeliveryReview["check"]>;
   discardTaskContext?: (sessions: readonly string[]) => void;
   holdTaskCleanup?: (taskId: string) => Promise<() => void>;
   emit: (type: string, data?: any, session?: string, targetUser?: string) => void;
@@ -1940,6 +1954,7 @@ const SLEEP_TIMER_MIN_MS = 250;
 export class Employee {
   busy = new Map<string, { computer: boolean; session: string; outlineDraft?: OutlineDraft }>();
   private activeReviewRetryClaims = new Set<string>();
+  private activeAdaptiveReviews = new Map<string, {employee:Employee; jobId:string; abort:AbortController}>();
   private stoppingTasks = new Map<string, number>();
   private sleepCancelledTasks = new Set<string>();
   writers = new Map<string, WorkspaceWriter>();
@@ -2464,8 +2479,9 @@ export class Employee {
     });
   }
   private async saveTaskRows(s: EmployeeProfile) {
+    for(const task of ((s as EmployeeState).tasks||[])) if(task.pendingDeliveryReview && (task.status!=="review_paused"||task.supplementPending||task.revision!==undefined&&task.revision!==task.pendingDeliveryReview.revision)) await this.discardUnverifiedDraft(task);
     const { moved, removed } = await saveRows(this.store, this.employeeId, s, (task) => !ended(task.status));
-    for (const task of removed) await removeDeliveryVersions(this.store, task as Task);
+    for (const task of removed) { await removeDeliveryVersions(this.store, task as Task); await this.store.remove(ADAPTIVE_REVIEW_KIND,task.id); }
     const finished = moved.filter((task) => taskTabsFinished(task.status));
     if (finished.length) this.store.afterCommit(() => { for (const task of finished) this.runtime.taskFinished?.(task.id); });
     const groups = new Set([...moved, ...removed].map((task) => task.group?.groupId).filter(Boolean) as string[]);
@@ -2602,6 +2618,7 @@ export class Employee {
       (task.status === "done" || (message.deliveryVersion && isFinalDeliveryVersionStatus(message.deliveryVersion.status))),
     );
     if (useFamilyFinal) {
+      let settlingAdaptiveCard=false;
       const noticeId = deliveryFinalNoticeId(this.employeeId, task, message.deliveryVersion?.deliverableId);
       posted = await this.upsertNoticeToChat(
         chatSession,
@@ -2618,15 +2635,24 @@ export class Employee {
             const sameFiles = JSON.stringify(existing.files || []) === JSON.stringify(message.files || []);
             const samePreview = existing.preview?.id === message.preview?.id;
             if (sameText && sameVersion && sameQuality && sameFiles && samePreview) return null;
+            settlingAdaptiveCard ||= !!existing.deliveryReviewStatus && ["pending_review","review_gaps","review_unavailable"].includes(existing.deliveryReviewStatus) && message.conclusion==="success";
           }
           return {
             ...(existing ? { ...existing } : {}),
             ...message,
+            ...(existing?.deliveryReviewStatus === "pending_review" || existing?.deliveryReviewStatus === "review_gaps" || existing?.deliveryReviewStatus === "review_unavailable" ?
+              {progress:false, deliveryReviewStatus:message.deliveryReviewStatus, deliveryReviewReason:message.deliveryReviewReason} : {}),
             taskNoticeId: noticeId,
           };
         },
         wake, { message, broadcast: true },
       );
+      // The in-place final update is a new conclusion, not a second message or a replay of work.
+      // The provisional row was deliberately excluded from employee triggers.
+      if(settlingAdaptiveCard && chatSession && !task.group){
+        const final=await this.store.clientMessage(chatSession,"$task-notice",noticeId);
+        if(final?.conclusion==="success" && final.delivery) this.store.afterCommit(()=>this.runtime.message?.(this.employeeId,chatSession,final));
+      }
     } else {
       posted = await this.toChat(chatSession, task.group, message, wake);
     }
@@ -2800,7 +2826,7 @@ export class Employee {
         hasPhase2 = true;
       }
     }
-    return { sleeping: false, ownerId, hasTasks: true, hasMaintenance, hasPhase1, hasPhase2, hasDeferredQuantum, nextWakeAt, desk };
+    return { sleeping: false, ownerId, hasTasks: true, hasMaintenance, hasPhase1, hasPhase2, hasDeferredQuantum, nextWakeAt, desk, pendingAdaptive:probeTasks.filter(t=>t.status==="review_paused" && t.deliveryReviewStatus==="pending_review" && t.pendingDeliveryReview) };
   }
   private async promoteDeferredQuantum() {
     await this.store.transaction(async () => {
@@ -2863,6 +2889,7 @@ export class Employee {
       }));
       const entries = probes.filter((entry): entry is Entry => !!entry);
       if (this.closed) return;
+      this.dispatchAdaptiveReviews(entries);
 
       const activeEntries = entries.filter((e) => !e.sleeping && e.hasTasks);
       const allByOwner = new Map<string, Entry[]>();
@@ -3428,9 +3455,9 @@ export class Employee {
     };
   }
   // Resolve only on the detail route, never copy a long draft into task lists, chat or prompts.
-  async deliveryVersion(taskId: string, versionId: string, fileIndex?: string) {
+  async deliveryVersion(taskId: string, versionId: string, fileIndex?: string, viewerId?:string) {
     const task = await this.findTask(taskId);
-    if (task) return readDeliveryVersion(this.store, this.employeeId, task, versionId, fileIndex);
+    if (task && !task.deliveryVersions?.some(v=>v.id===versionId && v.ownerOnly && v.ownerOnly!==viewerId)) return readDeliveryVersion(this.store, this.employeeId, task, versionId, fileIndex);
   }
   async partialReport(task: Task) {
     if (task.status === "approval" && task.partialOfferVersion) {
@@ -3543,7 +3570,229 @@ export class Employee {
     delete t.partialOfferVersion;
   }
 
+  /** Park a plain, private, already-preflighted report. The raw proposal is in an owner-bound object, never the task list. */
+  private async parkAdaptiveDelivery(task:Task, profile:EmployeeProfile, candidate:Parameters<DeliveryReview["check"]>[2],
+    snapshotText:string, rendered:string, summary:string, completion:string, deliverable:string, refs:number[], bodyDigest:string, review:Record<string,unknown>[]|undefined,
+    scopeCurrent:()=>Promise<boolean>, audit:DeliveryReview,authorSeq:number,callId:string|undefined) {
+    const owner=profile.ownerId;
+    if(!owner || !task.workSession || !profile.chatSession || !this.runtime.reviewDelivery || !snapshotText.trim() || !callId) return;
+    return this.updateTask(task.id,async t=>{
+      audit.assertActive();
+      if(t.status!=="running" || t.workSession!==task.workSession || t.revision!==task.revision || t.planRevision!==task.planRevision ||
+        t.cycleBoundarySeq!==task.cycleBoundarySeq || t.pendingDeliveryReview || t.deliveryObjection || t.reviewHold ||
+        t.supplementPending || t.group || t.owner.token || !await scopeCurrent()) return;
+      const live=await this.profile();
+      if(live.ownerId!==owner || live.chatSession!==profile.chatSession || await getShare(this.store,live) || !await this.activeSchedulerOwner(owner)) return;
+      const principles=effectiveWorkPrinciples(await getWorkPrinciples(this.store,owner),live.instruction);
+      const fence=await partialFence(this.store,this.employeeId,owner,t,principles,refs);
+      if(!fence) return;
+      if(authorSeq<=(t.cycleBoundarySeq||0))return;
+      const authorCall=await this.store.captureAdaptiveReviewCall(t.workSession!,authorSeq,callId);
+      if(!authorCall || (await this.store.lastMessage(t.workSession!,"assistant"))?.seq!==authorSeq)return;
+      // No body-equivalence shortcut: the visible immutable text must be this exact submission.
+      const saved=await saveDeliveryVersion(this.store,this.employeeId,t,snapshotText,"reviewing",undefined,undefined,undefined,false,
+        {fence,evidence:candidate.evidence,summary:candidate.summary,refs,bodyDigest,outlineReview:review},undefined,owner);
+      if(!saved) return;
+      const archive=await readDeliveryVersion(this.store,this.employeeId,t,saved.version.id);
+      if(!archive || !("text" in archive) || archive.text!==snapshotText) {saved.version.status="unavailable";return;}
+      const job:PendingDeliveryReview={id:id("ar-"), ownerId:owner,employeeId:this.employeeId,taskId:t.id,sessionId:t.workSession,
+        revision:t.revision||0,cycle:t.cycleBoundarySeq||0,versionId:saved.version.id,fence,authorCall,proposal:candidate,rendered,
+        summary,completion,deliverable,refs,review,proposalHash:""};
+      job.proposalHash=frozenProposalHash(job);
+      const offer:UnverifiedDraftOffer={version:id("draft-"),fence,ownerId:owner,employeeId:this.employeeId,taskId:t.id,
+        reason:"后台复核尚未完成",refs,summary,completion,deliverable,caveats:["本版本尚未进行完独立复核。"],files:[],fileDigests:[],cleanupDirs:[]};
+      await this.store.save(ADAPTIVE_REVIEW_KIND,t.id,job);
+      await this.store.save(UNVERIFIED_DRAFT_KIND,t.id,offer);
+      t.pendingDeliveryReview={id:job.id,ownerId:owner,versionId:job.versionId,sessionId:job.sessionId,revision:job.revision,cycle:job.cycle};
+      t.unverifiedDraftVersion=offer.version;
+      t.reviewHold={session:t.workSession,revision:job.revision,refs,versionId:job.versionId};
+      t.deliveryReviewStatus="pending_review";t.deliveryReviewReason=["private_provisional"];
+      saved.version.deliveryReviewReason=t.deliveryReviewReason;
+      t.status="review_paused";t.nextCheckAt=0;t.waiting="正文已保存，正在后台独立复核；尚未验收。";
+      delete t.waitingAssist; delete t.completion; delete t.deliveredThroughSeq;
+      // Same family ID as the final delivery; all changes update the one bubble, no extra trigger/push.
+      const noticeId=deliveryFinalNoticeId(this.employeeId,t,saved.version.deliverableId);
+      const message:Message={role:"assistant",...versionNotice("**待复核稿（尚未验收）**\n\n"+snapshotText,saved.version),
+        delivery:false,progress:true,deliveryReviewStatus:"pending_review",deliveryReviewReason:t.deliveryReviewReason,
+        tasks:[{id:t.id,title:t.title||t.text.slice(0,80),status:t.status}]};
+      await this.upsertNoticeToChat(live.chatSession,t,noticeId,()=>message,false,{message,broadcast:false});
+      return job.id;
+    },{notify:true,schedule:true});
+  }
+
+  private async adaptiveFence(t:Task, job:PendingDeliveryReview, profile:EmployeeProfile, lease:string) {
+    const pointer=t.pendingDeliveryReview;
+    if(!pointer || pointer.id!==job.id || pointer.versionId!==job.versionId || pointer.lease?.token!==lease || pointer.lease.until<=Date.now() ||
+      t.status!=="review_paused" || t.deliveryReviewStatus!=="pending_review" || t.workSession!==job.sessionId || (t.revision||0)!==job.revision ||
+      (t.cycleBoundarySeq||0)!==job.cycle || t.deliveryVersions?.at(-1)?.id!==job.versionId || t.deliveryVersions.at(-1)?.status!=="reviewing" ||
+      t.supplementPending || t.group || t.owner.token || profile.ownerId!==job.ownerId || job.employeeId!==this.employeeId || job.taskId!==t.id ||
+      frozenProposalHash(job)!==job.proposalHash || this.deleting || this.deleted || this.resetting || profile.sleeping || await getShare(this.store,profile) ||
+      !await this.activeSchedulerOwner(job.ownerId)) return false;
+    const stored=await this.store.object<PendingDeliveryReview>(ADAPTIVE_REVIEW_KIND,t.id);
+    if(!stored || partialDigest(stored)!==partialDigest(job)) return false;
+    return await partialFence(this.store,this.employeeId,job.ownerId,t,effectiveWorkPrinciples(await getWorkPrinciples(this.store,job.ownerId),profile.instruction),job.refs)===job.fence;
+  }
+
+  /** Bounded independent queue. Durable claim in the task row; abandoned claims expire after restart.
+   * Only this root's review pool is occupied, never a main execution slot or a workspace lock. */
+  private dispatchAdaptiveReviews(entries: (SchedulerProbe & {employee:Employee})[]) {
+    const root=this.root||this;
+    const candidates=entries.flatMap(e=>(e.pendingAdaptive||[]).map(task=>({employee:e.employee,task})));
+    for(const [taskId,live] of root.activeAdaptiveReviews) {
+      if(!candidates.some(c=>c.task.id===taskId&&c.task.pendingDeliveryReview?.id===live.jobId&&c.employee===live.employee)) live.abort.abort();
+    }
+    for(const {employee,task} of candidates) {
+      const pointer=task.pendingDeliveryReview!;
+      if(root.activeAdaptiveReviews.size>=2) break;
+      if(!employee.runtime.reviewDelivery || root.activeAdaptiveReviews.has(task.id) || [...root.activeAdaptiveReviews.values()].some(v=>v.employee===employee)) continue;
+      if(employee.busy.has(task.id) || employee.runtime.isRunning(pointer.sessionId)) {root.wake(Date.now()+500);continue;}
+      if(pointer.lease && pointer.lease.until>Date.now()) {root.wake(pointer.lease.until);continue;}
+      const abort=new AbortController();
+      root.activeAdaptiveReviews.set(task.id,{employee,jobId:pointer.id,abort});
+      const active=employee.runAdaptiveReview(task.id,pointer.id,abort.signal).catch(()=>{}).finally(()=>{
+        if(root.activeAdaptiveReviews.get(task.id)?.abort===abort) root.activeAdaptiveReviews.delete(task.id);
+        root.wake(Date.now());
+      });
+      root.inFlightRuns.add(active);void active.finally(()=>root.inFlightRuns.delete(active));
+    }
+  }
+
+  private async runAdaptiveReview(taskId:string,jobId:string,signal:AbortSignal) {
+    const token=id("review-lease-"); const leaseMs=30_000;
+    const claimed=await this.updateTask(taskId,t=>{
+      const p=t.pendingDeliveryReview;
+      if(signal.aborted||!p||p.id!==jobId||t.status!=="review_paused"||t.deliveryReviewStatus!=="pending_review"||p.lease&&p.lease.until>Date.now())return false;
+      p.lease={token,until:Date.now()+leaseMs};return true;
+    },{notify:false,schedule:false}).catch(()=>false);
+    if(!claimed)return;
+    let timer:ReturnType<typeof setInterval>|undefined;
+    const stop=new AbortController(); const reviewSignal=AbortSignal.any([signal,stop.signal]);
+    try {
+      const task=await this.findTask(taskId), job=await this.store.object<PendingDeliveryReview>(ADAPTIVE_REVIEW_KIND,taskId), profile=await this.profile();
+      if(!task||!job||job.id!==jobId){
+        if(task)await this.updateTask(taskId,t=>{if(t.pendingDeliveryReview?.id===jobId&&t.pendingDeliveryReview.lease?.token===token){
+          delete t.pendingDeliveryReview; t.deliveryReviewStatus="review_unavailable";t.waiting="后台复核记录缺失，原稿保留。";
+          const v=t.deliveryVersions?.at(-1);if(v?.status==="reviewing")v.status="unavailable";
+        }},{notify:true,schedule:false}).catch(()=>{});
+        return;
+      }
+      if(!await this.adaptiveFence(task,job,profile,token)) {
+        if(!signal.aborted&&!profile.sleeping){
+          if(profile.ownerId!==job.ownerId||await getShare(this.store,profile)||!await this.activeSchedulerOwner(job.ownerId))await this.updateTask(taskId,async t=>{
+            if(t.pendingDeliveryReview?.id===jobId&&t.pendingDeliveryReview.lease?.token===token){await this.discardUnverifiedDraft(t);t.deliveryReviewStatus="review_unavailable";t.waiting="后台复核归属或权限已变化，已停止。";}
+          },{notify:true,schedule:false}).catch(()=>{});
+          else await this.settleAdaptiveReview(taskId,job,token,undefined,[],"任务范围或原始材料已变化，后台复核已停止。",false);
+        }
+        return;
+      }
+      // Establish/recover the host receipt under the task writer fence,
+      // before spending a reviewer call on a proposal with an uncertain author.
+      const receiptReady=await this.updateTask(taskId,async t=>{
+        const live=await this.profile();
+        return !reviewSignal.aborted && await this.adaptiveFence(t,job,live,token) &&
+          await this.store.ensureAdaptiveReviewReceipt(job.sessionId,job.id,job.authorCall);
+      },{notify:false,schedule:false}).catch(()=>false);
+      if(!receiptReady){
+        if(!reviewSignal.aborted)await this.settleAdaptiveReview(taskId,job,token,undefined,[],"原始提交调用或宿主复核回执缺失，无法确认此版，原稿仍未验收。",false);
+        return;
+      }
+      timer=setInterval(()=>void this.updateTask(taskId,t=>{
+        const p=t.pendingDeliveryReview;
+        if(!p||p.id!==jobId||p.lease?.token!==token||t.status!=="review_paused") {stop.abort();return;}
+        p.lease.until=Date.now()+leaseMs;
+      },{notify:false,schedule:false}).catch(()=>stop.abort()),leaseMs/3);timer.unref?.();
+      const rows=(await modelHistoryRows(this.store,job.sessionId)).rows;
+      const attempts:import("./review-requests").ReviewAttempt[]=[];
+      let verdict:Awaited<ReturnType<DeliveryReview["check"]>>|undefined;
+      try{verdict=await this.runtime.reviewDelivery!(job.sessionId,task,rows,job.proposal,job.rendered,attempts,reviewSignal);}catch{ /* unavailable, never PASS */ }
+      if(reviewSignal.aborted || this.closed || this.isBudgetPaused() && !verdict)return;
+      await this.settleAdaptiveReview(taskId,job,token,verdict,attempts,undefined,true);
+    } finally {
+      if(timer)clearInterval(timer);
+      await this.updateTask(taskId,t=>{if(t.pendingDeliveryReview?.id===jobId&&t.pendingDeliveryReview.lease?.token===token)delete t.pendingDeliveryReview.lease;},{notify:false,schedule:false}).catch(()=>{});
+    }
+  }
+
+  private async settleAdaptiveReview(taskId:string,job:PendingDeliveryReview,token:string,verdict:Awaited<ReturnType<DeliveryReview["check"]>>|undefined,
+    attempts:import("./review-requests").ReviewAttempt[],reason?:string,verifyFence=true) {
+    await this.updateTask(taskId,async t=>{
+      const p=t.pendingDeliveryReview,live=await this.profile(),version=t.deliveryVersions?.at(-1);
+      if(!p||p.id!==job.id||p.lease?.token!==token||p.lease.until<Date.now()||t.status!=="review_paused"||t.deliveryReviewStatus!=="pending_review"||
+        version?.id!==job.versionId||version.status!=="reviewing"||t.revision!==job.revision&&!(t.revision===undefined&&job.revision===0)||t.workSession!==job.sessionId||
+        t.supplementPending||live.sleeping||this.closed)return;
+      if(live.ownerId!==job.ownerId||t.group||t.owner.token||await getShare(this.store,live)||!await this.activeSchedulerOwner(job.ownerId)){
+        await this.discardUnverifiedDraft(t);t.deliveryReviewStatus="review_unavailable";t.waiting="后台复核归属或权限已变化，已停止。";return;
+      }
+      const valid=verifyFence&&await this.adaptiveFence(t,job,live,token)&&!verdict?.phaseReceiptAliases?.length&&(!verdict?.receiptScopeCurrent||await verdict.receiptScopeCurrent());
+      const proposedPass=valid&&verdict?.passed===true&&"basis" in verdict;
+      const proposedMissing=proposedPass?[]:valid&&verdict?.missing?.length?verdict.missing.map(x=>clip(sanitizeUserFacingPhaseAuditText(x),400)).slice(0,24):[reason||"后台复核未能形成有效判定，原稿保留。"];
+      const proposedStatus=proposedPass?"final":valid&&verdict&&!('unavailable' in verdict)?"gaps":"unavailable";
+      // A model PASS never becomes delivery without the exact host receipt.
+      const recorded=await this.store.settleAdaptiveReviewReceipt(job.sessionId,job.id,job.authorCall,
+        proposedPass&&verdict&&"basis" in verdict?{ok:true,deliveryQuality:"full",review:{basis:verdict.basis,refs:verdict.refs}}:
+        {ok:false,code:proposedStatus==="gaps"?"delivery_evidence_missing":"delivery_review_unavailable",missing:proposedMissing},attempts,valid);
+      const passed=proposedPass&&recorded;
+      const status=recorded?proposedStatus:"unavailable";
+      const missing=recorded?proposedMissing:[reason||"原始提交调用或宿主复核回执缺失，无法确认此版，原稿仍未验收。"];
+      delete t.pendingDeliveryReview;await this.store.remove(ADAPTIVE_REVIEW_KIND,t.id);
+      version.status=status;delete version.deliveryReviewReason;
+      if(!passed){
+        const archived=await readDeliveryVersion(this.store,this.employeeId,t,version.id);
+        if(archived && "text" in archived) await saveDeliveryVersion(this.store,this.employeeId,t,archived.text,status,undefined,undefined,missing,false,undefined,undefined,job.ownerId);
+      }
+      this.store.afterCommit(()=>this.runtime.emit("flow_changed",undefined,job.sessionId));
+      if(passed){
+        delete version.ownerOnly;
+        t.status="done";t.nextCheckAt=0;t.finishedAt=Date.now();t.summary=job.summary;t.completion=job.completion;t.deliverable=job.deliverable;t.deliverableRefs=job.refs;
+        const main=job.deliverable.trim()||job.summary.trim();
+        t.result=main && main!==job.completion ? main+"\n\n---\n\n**验证证据**\n\n"+job.completion : job.completion;
+        t.deliveryQuality="full";t.completedRevision=t.revision||0;
+        if(job.review)t.outlineReview=job.review; t.baselinePlan=(t.plan||[]).map(toBaselinePlanEntry);
+        delete t.outlineReviewRequired;delete t.outlineReferences;delete t.gateProgress;delete t.deliveryReviewStatus;delete t.deliveryReviewReason;
+        delete t.deliveryObjection;delete t.reviewHold;delete t.reviewFailures;delete t.waitingAssist;delete t.deliverableNeeded;delete t.settleNudges;delete t.waitStreak;delete t.unverifiedReport;
+        t.waiting="";t.approval="";this.clearRecovery(t);this.clearBackgroundWait(t);clearActionApprovalState(t);
+        await this.discardUnverifiedDraft(t);await this.store.remove(REVIEW_MEMORY_KIND,job.sessionId);
+        const appended=await this.store.append(job.sessionId,{role:"assistant",text:deliveryConclusion(t)});t.deliveredThroughSeq=appended.seq;
+        const notice=deliveryNotice(t);const message:Message={role:"assistant",...versionNotice(notice.text,version),delivery:true,progress:false,conclusion:"success",deliveryQuality:"full",
+          ...(notice.inlineReport&&{inlineReport:notice.inlineReport}),...(t.deliverable&&{hasDeliverable:true}),
+          tasks:[{id:t.id,title:t.title||t.text.slice(0,80),status:"done"}]};
+        // The old progress message carries a 'pending' marker. Explicitly clear it on update.
+        await this.publishFinalDeliveryToChat(live.chatSession,t,{...message,deliveryReviewStatus:undefined,deliveryReviewReason:undefined},false);
+        this.store.afterCommit(()=>{this.releaseWorkspace(t.id,false,undefined,true);this.runtime.taskFinished?.(t.id);});
+      }else{
+        t.deliveryReviewStatus=status==="gaps"?"review_gaps":"review_unavailable";t.deliveryReviewReason=["required_review"];
+        version.deliveryReviewReason=t.deliveryReviewReason;
+        if(status==="gaps") {t.deliveryObjection={session:job.sessionId,revision:job.revision,cycle:job.cycle,missing}; if(t.reviewHold)t.reviewHold.repair=true;}
+        // Preserve the frozen version and original user acceptance capability only while the fence remains valid.
+        if(!valid||!recorded)await this.discardUnverifiedDraft(t);
+        else {const offer=await this.store.object<UnverifiedDraftOffer>(UNVERIFIED_DRAFT_KIND,t.id);if(offer && offer.version===t.unverifiedDraftVersion)await this.store.save(UNVERIFIED_DRAFT_KIND,t.id,{...offer,reason:missing[0],missing,caveats:[...offer.caveats,...missing]});}
+        t.waiting=(status==="gaps"?"复核发现缺口，原稿仍未验收。":"后台复核未完成，原稿已保留。")+"\n"+missing.join("\n");
+        t.waitingAssist={title:"继续复核",allowCustom:true,reviewDraft:true,quickActions:[{label:status==="gaps"?"继续补证":"重试复核",reply:status==="gaps"?"继续补证":"重试复核",tone:"primary"}]};
+        const archive=await readDeliveryVersion(this.store,this.employeeId,t,version.id);
+        const message:Message={role:"assistant",...versionNotice(t.waiting+(archive&&"text" in archive?"\n\n"+archive.text:""),version),delivery:false,progress:true,
+          deliveryReviewStatus:t.deliveryReviewStatus,deliveryReviewReason:t.deliveryReviewReason,tasks:[{id:t.id,title:t.title||t.text.slice(0,80),status:t.status}]};
+        await this.upsertNoticeToChat(live.chatSession,t,deliveryFinalNoticeId(this.employeeId,t,version.deliverableId),()=>message,false,{message,broadcast:false});
+      }
+    },{schedule:true,notify:true}).catch(()=>{});
+  }
+
   private async discardUnverifiedDraft(t: Task) {
+    const pending=t.pendingDeliveryReview;
+    if(pending){
+      delete t.pendingDeliveryReview; await this.store.remove(ADAPTIVE_REVIEW_KIND,t.id);
+      if(t.deliveryReviewStatus==="pending_review"){delete t.deliveryReviewStatus;delete t.deliveryReviewReason;}
+      const version=t.deliveryVersions?.find(v=>v.id===pending.versionId);if(version?.status==="reviewing")version.status="unavailable";
+      const profile=await this.profile();
+      if(version && profile.ownerId===pending.ownerId && profile.chatSession){
+        const dialog=await this.store.session(profile.chatSession).catch(()=>undefined);
+        // Update only the already-existing original owner DM, never run the shared notice router here.
+        if(dialog?.ownerId===pending.ownerId && dialog.employeeId===this.employeeId && !dialog.botUserId && !dialog.groupId && !dialog.taskId){
+          const changed=await this.store.upsertTaskNotice(profile.chatSession,deliveryFinalNoticeId(this.employeeId,t,version.deliverableId),existing=>
+            existing?.deliveryVersion?.id===version.id&&existing.deliveryReviewStatus==="pending_review"?{...existing,...versionNotice("后台复核已停止，原稿保留。",version),deliveryReviewStatus:"review_unavailable",deliveryReviewReason:undefined}:null);
+          if(changed)this.store.afterCommit(()=>this.runtime.emit("message_end",changed.row,profile.chatSession));
+        }
+      }
+    }
     if (!t.unverifiedDraftVersion) return;
     const offer = await this.store.object<UnverifiedDraftOffer>(UNVERIFIED_DRAFT_KIND, t.id);
     if (offer?.employeeId === this.employeeId && offer.taskId === t.id && offer.version === t.unverifiedDraftVersion) {
@@ -4291,6 +4540,7 @@ export class Employee {
       const prevBackoffYield = Boolean(task.backoffYield);
       const prevGroupId = task.group?.groupId || "";
       const value = await fn(task);
+      if(task.pendingDeliveryReview && (task.status!=="review_paused"||task.supplementPending||task.revision!==undefined&&task.revision!==task.pendingDeliveryReview.revision)) await this.discardUnverifiedDraft(task);
       if ((task.status !== prevStatus && (task.status === "waiting" || task.status === "approval")) ||
           (task.status === "waiting" && prevStatus === "waiting" && prevQuestion !== JSON.stringify([task.waiting, task.waitingAssist])))
         task.attentionSeq = (task.attentionSeq || 0) + 1;
@@ -4465,6 +4715,7 @@ export class Employee {
     this.clearSlotContention();
     for (const run of this.busy.values()) this.runtime.cancel(run.session, reason);
     this.cancelSuspensions(reason);
+    for (const item of (this.root || this).activeAdaptiveReviews.values()) if (item.employee===this || !this.root) item.abort.abort();
     if (!this.root) for (const employee of this.members.values()) employee.close(reason);
   }
   private scheduleSleepTimer(earliestNext: number, now: number) {
@@ -5087,7 +5338,9 @@ export class Employee {
       reviewAttempts?: import("./review-requests").ReviewAttempt[];
       /** Captured by the host for this submission, never accepted from model/user arguments. */
       deliveryReviewEnabled?: boolean;
+      deliveryReviewMode?: DeliveryReviewMode;
       deliveryReviewAttemptId?: string;
+      deliveryReviewCallId?: string;
       origin?: MemoryOrigin;
       sessionId?: string;
       actorId?: string;
@@ -5165,8 +5418,10 @@ export class Employee {
       }
     };
     const profileSnapshot = ["list", "complete", "progress", "memory_propose", "remember"].includes(action) ? await this.profile() : undefined;
-    const skipReview = action === "complete" && !!execOpts?.deliveryReview &&
-      (execOpts.deliveryReviewEnabled ?? profileSnapshot?.deliveryReviewEnabled) !== true;
+    const reviewMode = effectiveDeliveryReviewMode(execOpts?.deliveryReviewMode !== undefined || execOpts?.deliveryReviewEnabled !== undefined ? execOpts : profileSnapshot);
+    const skipReview = action === "complete" && !!execOpts?.deliveryReview && reviewMode === "off";
+    let hostReviewStatus: DeliveryReviewStatus = "skipped_by_setting";
+    let hostReviewReasons = skipReview ? ["manual_off"] : undefined as string[] | undefined;
     const workPrinciples = ["list", "complete", "memory_propose", "remember"].includes(action) ? await getWorkPrinciples(this.store, profileSnapshot!.ownerId) : "";
     const principlesText = (sInstruction: unknown) => effectiveWorkPrinciples(workPrinciples, sInstruction);
     let retryGuard: (() => Promise<boolean>) | undefined;
@@ -5404,10 +5659,6 @@ export class Employee {
                 const limits = proposedPartial?.caveats ?? caveatsCheck.caveats;
                 const proposal = versionText(preResolvedSummary, body, limits, versionFiles);
                 const renderedReply = versionFiles.files.length ? versionText(preResolvedSummary, body, limits) : proposal;
-                // A preview grants no approval and is never a delivery receipt.
-                if (!skipReview && preHistory && (deliverableRaw || versionFiles.files.length) && !replyLengthIssue(current, () => renderedReply))
-                  reviewing = await this.startReport(current, preHistory, preGitAudit, execOpts.deliveryReview,
-                    proposal, deliverableRaw || summaryRaw, versionFiles);
                 const proposalInput: Parameters<DeliveryReview["check"]>[2] = {
                   ...(!proposedPartial && reviewedMemories.length && { memoryCandidates: reviewedMemories.map(({ id, input }) =>
                     ({ id, claim: input.claim, evidence: input.evidence?.slice(0, 400) })) }),
@@ -5418,9 +5669,38 @@ export class Employee {
                   waivedStages: [...approvedStages, ...(proposedPartial ? prePhaseAudit.anomalies.filter(p =>
                     proposedPartial!.waived.some(step => step.content === p.descriptor)) : [])].map(p => p.phaseSession),
                 };
-                const verdict = skipReview
-                  ? await execOpts.deliveryReview.preflight(current, sessionRows, proposalInput, renderedReply)
-                  : await execOpts.deliveryReview.check(current, sessionRows, proposalInput, execOpts.reviewAttempts, renderedReply);
+                // Determine the host route using current, owner-authored intent and actual tool receipts.
+                // A model may not elect a route; even a fast-path still runs the existing deterministic preflight.
+                const privateOwner = reviewMode==="auto" && !current.group && !current.owner.token && (!current.creatorId || current.creatorId===profileSnapshot!.ownerId) &&
+                  current.chatSource?.session===profileSnapshot!.chatSession && !await getShare(this.store,profileSnapshot!);
+                const authoredRequest=reviewMode==="auto" && privateOwner && current.chatSource?.session
+                  ? await this.store.message(current.chatSource.session,current.chatSource.seq) : undefined;
+                const rawUser=authoredRequest?.role==="user" && (!authoredRequest.actorId || authoredRequest.actorId===profileSnapshot!.ownerId) ? authoredRequest.text : undefined;
+                const sess=reviewMode==="auto" ? await this.store.session(current.workSession!) : undefined;
+                const route=classifyAdaptiveReview({mode: activeRetryClaim || current.reviewHold || current.reviewFailures || current.deliveryObjection ? (skipReview?"off":"strict") : reviewMode,
+                  task:current, proposal:proposalInput, rows:sessionRows, userText:rawUser, privateOwner,
+                  codingDesign:current.workKind==="coding", canDefer:!!sess && !!this.runtime.reviewDelivery && !!preHistory && !sess.localAgent && !sess.localBrowser &&
+                    !!profileSnapshot!.chatSession && !current.stepOutputs?.length && !current.hadRecovery,
+                  preview:!!collectedPreview, priorRisk:!!preGitAudit?.unapprovedHighRisk.length || !!prePhaseAudit?.anomalies.length || !!preGitAudit?.pushedRefs.length || !!preGitAudit?.highRiskOps.length || !!preGitAudit?.createdBranches.length || !!proposedPartial });
+                hostReviewReasons=route.reasons;
+                if (route.route==="host") { hostReviewStatus=route.status!; }
+                // A preview grants no approval and is never a delivery receipt.
+                if (route.route==="strict" && preHistory && (deliverableRaw || versionFiles.files.length) && !replyLengthIssue(current, () => renderedReply))
+                  reviewing = await this.startReport(current, preHistory, preGitAudit, execOpts.deliveryReview,proposal, deliverableRaw || summaryRaw, versionFiles);
+                let verdict = route.route==="strict"
+                  ? await execOpts.deliveryReview.check(current, sessionRows, proposalInput, execOpts.reviewAttempts, renderedReply)
+                  : await execOpts.deliveryReview.preflight(current, sessionRows, proposalInput, renderedReply);
+                if (reviewMode==="auto" && route.route!=="strict" && "skippedBySetting" in verdict && verdict.phaseReceiptAliases?.length) {
+                  hostReviewReasons=["required_review"];
+                  verdict=await execOpts.deliveryReview.check(current,sessionRows,proposalInput,execOpts.reviewAttempts,renderedReply);
+                }
+                if (route.route==="deferred" && "skippedBySetting" in verdict) {
+                  const deferred=await this.parkAdaptiveDelivery(current, profileSnapshot!, proposalInput, proposal, renderedReply,
+                    preResolvedSummary,preResolvedCompletion,preResolvedDeliverable,cited.refs,partialDigest([cited.refs,cited.texts]),review,verdict.receiptScopeCurrent,execOpts.deliveryReview,Number(execOpts.deliveryReviewAttemptId),execOpts.deliveryReviewCallId);
+                  if(deferred) return {stop:true,value:adaptiveReviewPendingValue(deferred)};
+                  // Failed capture must not become a bypass. Same proposal, ordinary audit.
+                  verdict=await execOpts.deliveryReview.check(current,sessionRows,proposalInput,execOpts.reviewAttempts,renderedReply);
+                }
                 const receiptScopeCurrent = async () => !!current.workSession &&
                   (await modelHistoryRows(this.store, current.workSession)).revision === preHistory?.revision &&
                   (!verdict.receiptScopeCurrent || await verdict.receiptScopeCurrent()) &&
@@ -6722,7 +7002,7 @@ export class Employee {
                 this.clearRecovery(t); this.note(s, t, "confirm", "系统", t.waiting);
                 if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
                 stagedCommitted = true; stop = true;
-                return { ok: true, status: "waiting", requiresAcceptance: true, review: { status: "skipped_by_setting" },
+                return { ok: true, status: "waiting", requiresAcceptance: true, review: { status: hostReviewStatus, reasons:hostReviewReasons },
                   next: "未交付，等待用户确认指定的未复核草稿。不要重新执行。" };
               }
               if (unmet.length && !accepted && (!execOpts?.deliveryReview || !unapprovedGitSteps(preGitAudit).length)) {
@@ -6855,7 +7135,8 @@ export class Employee {
               delete t.unverifiedReport;
               await this.discardUnverifiedDraft(t);
               t.deliveryQuality = deliveryQuality;
-              if (uncheckedDelivery) t.deliveryReviewStatus = "skipped_by_setting"; else delete t.deliveryReviewStatus;
+              if (uncheckedDelivery) { t.deliveryReviewStatus = hostReviewStatus; t.deliveryReviewReason=hostReviewReasons; }
+              else {delete t.deliveryReviewStatus; t.deliveryReviewReason=hostReviewReasons;}
               if (checkedDelivery) delete t.deliveryObjection;
               delete t.reviewHold;
               delete t.reviewFailures;
@@ -7068,18 +7349,19 @@ export class Employee {
                 stagedCommitted = true;
               }
               // The scheduler may still receive a supplement before committing the final result.
-              await saveDeliveryVersion(this.store, this.employeeId, t,
+              const savedVersion=await saveDeliveryVersion(this.store, this.employeeId, t,
                 versionText(t.summary, replyBody(t, t.summary, t.deliverable, resolvedEvidenceForVersion), caveats, versionFiles), "draft", versionFiles, undefined, undefined, !!uncheckedDelivery,undefined,
                 (checkedDelivery ?? uncheckedDelivery)?.phaseReceiptAliases);
+              if(savedVersion && hostReviewReasons) savedVersion.version.deliveryReviewReason=hostReviewReasons;
               stop = true;
               return {
                 ok: true,
                 deliveryQuality,
-                ...(uncheckedDelivery && { review: { status: "skipped_by_setting", ...(uncheckedDelivery.phaseReceiptAliases?.length&&{phaseReceiptAliases:uncheckedDelivery.phaseReceiptAliases}) } }),
+                ...(uncheckedDelivery && { review: { status: hostReviewStatus, reasons:hostReviewReasons, ...(uncheckedDelivery.phaseReceiptAliases?.length&&{phaseReceiptAliases:uncheckedDelivery.phaseReceiptAliases}) } }),
                 ...(checkedDelivery ? { review: { basis: checkedDelivery.basis, refs: checkedDelivery.refs, ...(checkedDelivery.phaseReceiptAliases?.length&&{phaseReceiptAliases:checkedDelivery.phaseReceiptAliases}), ...(checkedDelivery.excluded && { excluded: checkedDelivery.excluded }), ...(checkedDelivery.resolved && { resolved: checkedDelivery.resolved }) } } : {}),
                 ...(caveats?.length ? { caveats } : {}),
                 ...(previewRef ? { previewUrl: previewRef.url } : {}),
-                next: uncheckedDelivery ? "Delivered without independent review (disabled for this submission). Do not repeat any actions." : deliveryQuality === "partial"
+                next: uncheckedDelivery ? "Delivered after host validation without independent model review. Do not repeat any actions." : deliveryQuality === "partial"
                   ? "Task delivered as partial (caveats or unverified/incomplete items recorded); the scheduler saves and delivers the conclusion. End this turn now."
                   : "Task verified; the scheduler saves and delivers the conclusion. End this turn now.",
                 memorySuggestions: suggestions,
@@ -8031,7 +8313,7 @@ export class Employee {
           stoppedIds.length = 0;
           if (a.action === "settings") {
             assert(!owner.token, "Only host user can change employee settings");
-            if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "deliveryReviewEnabled")) {
+            if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "deliveryReviewEnabled") || Object.hasOwn(a, "deliveryReviewMode")) {
               assert(audit?.source === "ui_control" && audit.actorId === s.ownerId && await this.activeSchedulerOwner(s.ownerId),
                 "只有具备管理权限的 BOT 归属者可以修改此设置");
               if (Object.hasOwn(a, "useNewScheduler")) {
@@ -8043,9 +8325,15 @@ export class Employee {
                 if (a.experimentalAlignment) s.experimentalAlignment = true;
                 else delete s.experimentalAlignment;
               }
-              if (Object.hasOwn(a, "deliveryReviewEnabled")) {
+              if (Object.hasOwn(a, "deliveryReviewMode")) {
+                assert(isDeliveryReviewMode(a.deliveryReviewMode), "交付复核模式无效");
+                s.deliveryReviewMode=a.deliveryReviewMode;
+                s.deliveryReviewEnabled=a.deliveryReviewMode!=="off";
+              } else if (Object.hasOwn(a, "deliveryReviewEnabled")) {
                 assert(typeof a.deliveryReviewEnabled === "boolean", "交付复核设置须为布尔值");
+                const previous=effectiveDeliveryReviewMode(s);
                 s.deliveryReviewEnabled = a.deliveryReviewEnabled;
+                if (a.deliveryReviewEnabled !== (previous!=="off") || !s.deliveryReviewMode) s.deliveryReviewMode=a.deliveryReviewEnabled?"strict":"off";
               }
             }
             const wasSleeping = Boolean(s.sleeping);
@@ -8285,6 +8573,8 @@ export class Employee {
               assert(group && group.users.includes(actor) && group.employees.some(e => e.id === this.employeeId && e.ownerId === s.ownerId),
                 "请在原群聊确认此版本；群聊成员或负责人员已变化");
             }
+            const privateDraft=t.deliveryVersions?.find(v=>v.id===t.reviewHold?.versionId)?.ownerOnly;
+            if(privateDraft)assert(actor===privateDraft && s.ownerId===privateDraft && !await getShare(this.store,s),"该私有草稿的归属或共享范围已变化，不能接受");
             assert(typeof a.text === "string" && !!a.text, "缺少未复核草稿版本");
             if (t.status === "done" && t.acceptedUnverifiedDraft === a.text)
               return { ok: true, status: "done", deliveryQuality: "partial", duplicate: true };
@@ -8321,7 +8611,14 @@ export class Employee {
             if (offer.skippedBySetting) {
               t.deliveryReviewStatus = "skipped_by_setting";
               if (version) version.status = "skipped_by_setting";
-            } else if (version?.status === "unavailable" || version?.status === "gaps") version.status = "unverified";
+            } else if (version?.status === "unavailable" || version?.status === "gaps" || version?.status === "reviewing") version.status = "unverified";
+            if (t.pendingDeliveryReview) { await this.store.remove(ADAPTIVE_REVIEW_KIND,t.id); delete t.pendingDeliveryReview; }
+            // The same immutable private draft can be explicitly accepted after gaps/unavailability.
+            // Preserve its unverified version and concrete caveats, not a stale "still pending/failed" task status.
+            if (privateDraft && ["pending_review","review_gaps","review_unavailable"].includes(t.deliveryReviewStatus || "")) {
+              delete t.deliveryReviewStatus; delete t.deliveryReviewReason;
+            }
+            if(version)delete version.ownerOnly;
             t.acceptedUnverifiedDraft = offer.version; delete t.unverifiedDraftVersion;
             await this.discardPartialOffer(t);
             delete t.partialDelivery; delete t.partialReportRefs;
@@ -11689,7 +11986,7 @@ export class Employee {
                       : t.completion;
                     t.result = result;
                     const version = t.deliveryVersions?.at(-1);
-                    if (version?.status === "draft") version.status = t.deliveryReviewStatus ?? "final";
+                    if (version?.status === "draft") version.status = t.deliveryReviewStatus === "program_validated" || t.deliveryReviewStatus === "skipped_low_risk" || t.deliveryReviewStatus === "skipped_by_setting" ? t.deliveryReviewStatus : "final";
                     // Commit the conclusion and its boundary with the accepted revision,
                     // before releasing the workspace or allowing follow-ups to start.
                     if (reviewsDelivery && t.continuousDelivery && t.workSession && !t.group && !t.schedule && !t.scheduleTemplateId && !t.spawnedFromScheduleTemplateId) {
@@ -11908,7 +12205,9 @@ export class Employee {
         : currentTask;
       if (task?.status === "running" && (this.stopping || this.root?.stopping)) return;
       if (task && taskTabsFinished(task.status)) this.runtime.taskFinished?.(task.id);
-      if (startedRun && session && task) {
+      // The parked task has an exact submit receipt and creator-only draft
+      // card; a second assistant pause turn would break the recoverable pair.
+      if (startedRun && session && task && !task.pendingDeliveryReview) {
         const conclusion = task.status === "done"
           ? deliveryConclusion(task)
           : task.status === "stopped" ? (result || task.result || "用户停止：续做前核对外部操作，不要重放。")
@@ -11958,7 +12257,7 @@ export class Employee {
         // waiting/approval keep the full prompt so the user can answer from the bubble.
         const receipt = delivered ? deliveryNotice(task) : undefined;
         const latest = task.deliveryVersions?.at(-1);
-        const version = latest && ((delivered && (latest.status === "final" || latest.status === "skipped_by_setting")) ||
+        const version = latest && ((delivered && (isFinalDeliveryVersionStatus(latest.status))) ||
           (task.status === "waiting" && task.reviewHold?.versionId === latest.id) ||
           (task.status === "approval" && task.partialDelivery && !isRiskPartial(task) && latest.status === "partial"))
           ? latest : undefined;
@@ -11980,7 +12279,7 @@ export class Employee {
           ...versionNotice(receipt?.text ?? ("**" + (adviserFailure ? "系统校验中断" : task.group ? "需要处理" : "需要你处理") + "**\n\n" + body), version),
           ...(held && { interimVersion: held.version, progress: true }),
           ...(task.status === "waiting" && { decisionSeq: task.attentionSeq }),
-          ...(receipt && { deliveryQuality: receipt.partial ? "partial" : "full", ...(task.deliveryReviewStatus && { deliveryReviewStatus: task.deliveryReviewStatus }) }),
+          ...(receipt && { deliveryQuality: receipt.partial ? "partial" : "full", ...(task.deliveryReviewStatus && { deliveryReviewStatus: task.deliveryReviewStatus, deliveryReviewReason:task.deliveryReviewReason }) }),
           ...(receipt?.inlineReport && !repeatDelivered && { inlineReport: receipt.inlineReport }),
           quote,
           delivery: !adviserFailure,

@@ -1,5 +1,5 @@
 <script setup vapor>
-import { computed, ref, watch } from "vue";
+import { computed, ref, watch, onBeforeUnmount } from "vue";
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
 import FileCard from "./FileCard.vue";
@@ -15,17 +15,56 @@ const props = defineProps({
   expandVersion: { type: Number, default: 0 },
   debug: { type: Boolean, default: false },
   formatAttempt: { type: Function, default: null },
+  loadInputArchive: { type: Function, default: null },
 });
 const emit = defineEmits(["back-to-main", "jump-to-seq", "select-call", "retry"]);
 
 const bodyMode = ref("preview");
 const folds = ref({});
+const inputArchive = ref(null), archivePage = ref(null), archiveBusy = ref(false), archiveError = ref("");
+let archiveRequest = null;
+function clearArchive() {
+  archiveRequest?.abort();
+  archiveRequest = null;
+  inputArchive.value = null;
+  archivePage.value = null;
+  archiveBusy.value = false;
+  archiveError.value = "";
+}
+onBeforeUnmount(clearArchive);
+async function requestArchive(component, page) {
+  if (!props.loadInputArchive || !props.detail?.rootSessionId || !props.detail?.call?.id) return;
+  archiveRequest?.abort();
+  const ctrl = new AbortController();
+  archiveRequest = ctrl;
+  archiveBusy.value = true;
+  archiveError.value = "";
+  try {
+    const value = await props.loadInputArchive({ rootSessionId: props.detail.rootSessionId,
+      callId: props.detail.call.id, component, page, signal: ctrl.signal });
+    if (ctrl.signal.aborted || archiveRequest !== ctrl) return;
+    if (component === undefined) { inputArchive.value = value; archivePage.value = null; }
+    else archivePage.value = value;
+  } catch (err) {
+    if (!ctrl.signal.aborted && archiveRequest === ctrl) archiveError.value = err?.message || "读取归档失败";
+  } finally {
+    if (archiveRequest === ctrl) archiveBusy.value = false;
+  }
+}
+const archiveSource = { input: "本次送审数据包", history: "前序复核上下文", recovery: "空结论恢复提示" };
+const archiveReason = { sensitive_content: "含敏感字段，已省略本条", non_visible_role: "非可见消息，未归档",
+  component_size_limit: "超过单条扫描上限", call_size_limit: "超过单次归档上限", non_text: "无可见文本" };
+const archiveState = { historical_not_archived: "历史版本未归档完整入参，不可还原",
+  expired_or_missing: "归档已被保留限额清理或缺失", capture_failed: "此次调用未能保存完整入参" };
+const chars = n => Number.isFinite(n) ? n.toLocaleString() : "未知";
+
 
 watch(
   () => props.detail?.call?.id,
   () => {
     bodyMode.value = "preview";
     folds.value = {};
+    clearArchive();
   },
 );
 
@@ -507,6 +546,32 @@ function formatAttemptRow(attempt) {
         </div>
       </section>
 
+      <section v-if="loadInputArchive && detail.transcript?.inputArchiveAvailable" class="audit-card" aria-label="完整送审入参归档">
+        <h3>完整送审入参归档</h3>
+        <p class="hint">保存本次调用前宿主实际提交的可见文本（包含补读对话），不含系统提示词、私有推理、图片/文件数据或供应商请求体。链接、路径及敏感内容已脱敏，业务内容仍需谨慎分享。</p>
+        <button v-if="!inputArchive" type="button" class="sm" :disabled="archiveBusy" @click="requestArchive()">{{ archiveBusy ? '读取中…' : '查看归档' }}</button>
+        <p v-if="archiveError" role="alert" class="hint">{{ archiveError }}</p>
+        <p v-if="inputArchive && inputArchive.state !== 'recorded'" role="status" class="hint">{{ archiveState[inputArchive.state] || '此调用无可用归档' }}</p>
+        <template v-if="inputArchive?.state === 'recorded'">
+          <p class="hint">保存 {{ chars(inputArchive.savedChars) }} / 原始 {{ chars(inputArchive.originalChars) }} 字符；脱敏会改变长度。<span v-if="inputArchive.historyOmitted">此前 {{ inputArchive.historyOmitted }} 条上下文超出保留上限。</span></p>
+          <ol class="input-archive-list">
+            <li v-for="c in inputArchive.components" :key="c.index">
+              <strong>{{ archiveSource[c.source] }} · #{{ c.index + 1 }}</strong>
+              <small>{{ c.role === 'assistant' ? '审计模型' : c.role === 'user' ? '宿主材料' : '已排除' }} · {{ chars(c.savedChars) }} / {{ chars(c.originalChars) }} 字符<span v-if="c.redacted"> · 已脱敏</span><span v-if="c.truncated"> · 已截断</span><span v-if="c.omitted"> · {{ archiveReason[c.omitted] || '未保存' }}</span></small>
+              <button v-if="c.pages" type="button" class="sm ghost" :disabled="archiveBusy" @click="requestArchive(c.index,0)">查看原文（{{ c.pages }} 页）</button>
+              <div v-if="archivePage?.component === c.index" class="archive-page">
+                <div class="section-head-row">
+                  <button type="button" class="sm ghost" :disabled="archiveBusy || archivePage.page <= 0" @click="requestArchive(c.index, archivePage.page - 1)">上一页</button>
+                  <span role="status">{{ archivePage.page + 1 }} / {{ archivePage.pages }}</span>
+                  <button type="button" class="sm ghost" :disabled="archiveBusy || archivePage.page + 1 >= archivePage.pages" @click="requestArchive(c.index, archivePage.page + 1)">下一页</button>
+                </div>
+                <pre class="raw-pre">{{ archivePage.text }}</pre>
+              </div>
+            </li>
+          </ol>
+        </template>
+      </section>
+
       <!-- Model Thinking & Raw Audit Transcript -->
       <section class="audit-card">
         <h3>审计模型推理与交互原文</h3>
@@ -583,6 +648,10 @@ function formatAttemptRow(attempt) {
 </template>
 
 <style scoped>
+.input-archive-list { padding: 0; list-style: none; }
+.input-archive-list li { border-top: 1px solid var(--border); padding: 8px 0; overflow-wrap: anywhere; }
+.input-archive-list small { display: block; margin: 4px 0; color: var(--muted); }
+.archive-page { margin: 6px 0; min-width: 0; }
 .flow-audit-view { display: flex; flex-direction: column; gap: 14px; padding-bottom: 24px; color: var(--text); }
 .audit-card { padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--r-lg, 12px); background: var(--surface); }
 .audit-card h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; color: var(--text); }

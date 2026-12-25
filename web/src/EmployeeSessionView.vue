@@ -191,6 +191,13 @@ async function loadFlowCallDetail(flowCallId = selectedFlowCallId.value, { silen
     if (reqId === flowDetailReq) flowCallBusy.value = false;
   }
 }
+async function loadAuditInputArchive({ rootSessionId, callId, component, page, signal }) {
+  if (!canExport() || !rootSessionId || !callId) throw Error("需要诊断权限");
+  const qs = new URLSearchParams({ flowCall: callId, auditInput: component === undefined ? "manifest" : "chunk" });
+  if (component !== undefined) { qs.set("component", String(component)); qs.set("page", String(page)); }
+  return await props.api("/debug/sessions/" + encodeURIComponent(rootSessionId) + "?" + qs,
+    "GET", undefined, { signal, priority: "high" });
+}
 function openFlowCall(flowCallId) {
   const id = String(flowCallId || "").trim();
   if (!id) return;
@@ -601,6 +608,7 @@ onBeforeUnmount(() => { sessionReads.cancel(); flowDetailAbort?.abort(); version
       :expand-version="expandVersion"
       :debug="debug"
       :format-attempt="reviewTiming"
+      :load-input-archive="canExport() ? loadAuditInputArchive : null"
       @back-to-main="backToMainFromFlowCall"
       @jump-to-seq="(sid, seq) => onOpenStage(sid, { runId: sid, sessionId: sid, startMsgSeq: seq })"
       @select-call="openFlowCall"

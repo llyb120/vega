@@ -16,7 +16,8 @@ import TaskAssistCard from "./TaskAssistCard.vue";
 import { inlineTaskAssist } from "../../shared/task-assist";
 import { DELIVERY } from "../../shared/artifact-annotations";
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
-import { taskLabel, taskTone, shortTime } from "./task-status";
+import { deliveryReviewLabel, deliveryReviewReasonText, isPendingDeliveryReview } from "../../shared/delivery-review-mode";
+import { taskDisplayStatus, taskLabel, taskTone, shortTime } from "./task-status";
 import { cleanTaskTitle, taskDisplayTitle } from "./conversation";
 import { chainEdgeLabel } from "../../shared/task-chain";
 import PressMention from "./PressMention.vue";
@@ -127,9 +128,12 @@ const receipt = computed(() => {
 // A finished task may only cover part of the request. Keep live status changes
 // (including deletion) but don't label an accepted partial result as complete.
 const deliveryLabel = (id, status) => {
-  if (status !== "done" || props.message.tasks?.[0]?.id !== id) return taskLabel(status);
+  const task = taskInfoOf(id);
+  if (status !== "done" || props.message.tasks?.[0]?.id !== id) return taskLabel(task?.status === status ? task : status);
   const partial = props.message.deliveryQuality === "partial" || receipt.value?.partial;
-  if (props.message.deliveryReviewStatus === "skipped_by_setting") return (partial ? "部分交付" : "已交付") + "·未复核";
+  const review = props.message.deliveryReviewStatus || props.message.deliveryVersion?.status;
+  if (["skipped_by_setting", "skipped_low_risk"].includes(review)) return (partial ? "部分交付" : "已交付") + "·未复核";
+  if (review === "program_validated") return (partial ? "部分交付" : "已交付") + "·程序校验";
   return partial ? "部分交付" : taskLabel(status);
 };
 const groupChoice = computed(() => {
@@ -177,7 +181,24 @@ const activeVersionIndex = computed(() => {
 const activeVersion = computed(() => (activeVersionIndex.value >= 0 ? versionEntries.value[activeVersionIndex.value] : null));
 const activeVersionSettled = computed(() => Boolean(activeVersion.value?.settled || props.message.deliveryVersionSettled));
 const activeVersionKind = computed(() => (activeVersion.value ? deliveryVersionKindLabel(activeVersion.value.number, activeVersion.value.status) : ""));
-const activeVersionStatusText = computed(() => (activeVersion.value ? deliveryVersionStatusLabel(activeVersion.value.status, activeVersionSettled.value) : ""));
+const pendingReviewCard = computed(() => activeVersion.value?.status === "reviewing" && !activeVersionSettled.value &&
+  (props.message.deliveryReviewStatus === "pending_review" || activeVersion.value?.deliveryReviewReason?.includes("private_provisional")));
+const activeVersionStatusText = computed(() => {
+  const version = activeVersion.value;
+  if (!version) return "";
+  if (pendingReviewCard.value) return deliveryReviewLabel("pending_review");
+  if (!activeVersionSettled.value && deliveryReviewReasonText(version.deliveryReviewReason)) {
+    if (version.status === "gaps") return deliveryReviewLabel("review_gaps");
+    if (version.status === "unavailable") return deliveryReviewLabel("review_unavailable");
+  }
+  return deliveryVersionStatusLabel(version.status, activeVersionSettled.value);
+});
+const reviewState = computed(() => isHistoryVersionCard.value
+  ? pendingReviewCard.value ? "pending_review" : activeVersion.value?.status === "gaps" ? "review_gaps" : activeVersion.value?.status === "unavailable" ? "review_unavailable" : activeVersion.value?.status
+  : props.message.deliveryReviewStatus || props.message.deliveryVersion?.status);
+const reviewReason = computed(() => deliveryReviewReasonText(isHistoryVersionCard.value
+  ? activeVersion.value?.deliveryReviewReason || (pendingReviewCard.value ? props.message.deliveryReviewReason : undefined)
+  : props.message.deliveryVersion?.deliveryReviewReason || props.message.deliveryReviewReason));
 const activeVersionStatusTone = computed(() => (activeVersion.value ? deliveryVersionStatusTone(activeVersion.value.status, activeVersionSettled.value) : "neutral"));
 const activeVersionOriginalStatus = computed(() => (activeVersion.value ? deliveryVersionStatusLabel(activeVersion.value.status, false) : ""));
 const activeVersionBody = computed(() => (activeVersion.value ? displayDeliveryVersionBody(activeVersion.value.text, activeVersionSettled.value) : ""));
@@ -217,6 +238,10 @@ const ownAuthorAvatar = computed(() => props.message.author ? lookupAvatar(props
 // My own bubbles take the color of the employee I am talking to (the chat view passes it); their replies stay neutral.
 const tint = computed(() => (mine.value && !props.message.error ? props.selfTint : undefined));
 const statusOf = (task) => props.taskStatus?.[task.id] ?? (props.tasks ? "deleted" : task.status);
+const displayStatusOf = (task) => {
+  const raw = statusOf(task), info = taskInfoOf(task.id);
+  return info?.status === raw ? taskDisplayStatus(info) : raw;
+};
 const taskInfoOf = (taskId) => {
   if (!taskId) return undefined;
   if (props.taskById) return typeof props.taskById.get === "function" ? props.taskById.get(taskId) : props.taskById[taskId];
@@ -427,7 +452,7 @@ const acceptingInterim = ref(false), acceptedVersion = ref(""), interimError = r
 const activeInterimVersion = computed(() => (isHistoryVersionCard.value ? activeVersion.value?.interimVersion : props.message.interimVersion));
 const canReviewDraft = computed(() => {
   const t = linkedTask.value;
-  if (!t?.unverifiedDraftVersion || !["waiting", "review_paused"].includes(t.status) ||
+  if (!t?.unverifiedDraftVersion || isPendingDeliveryReview(t) || !["waiting", "review_paused"].includes(t.status) ||
       linkedTaskSnapshot.value?.status !== t.status || t.canControl === false || t.canDecideFinalOffer === false) return false;
   if (isHistoryVersionCard.value && (activeVersionSettled.value || activeVersionIndex.value !== versionEntries.value.length - 1)) return false;
   const version = versionLink.value?.versionId;
@@ -720,11 +745,13 @@ onBeforeUnmount(() => {
               <button type="button" class="chat-vh-btn" :disabled="activeVersionIndex >= versionEntries.length - 1" aria-label="下一版" title="下一版" @click="stepVersion(1)"><Icon name="right" :size="13" /></button>
             </div>
           </div>
+          <p v-if="reviewReason" class="chat-review-reason">{{ reviewReason }}</p>
           <div v-if="activeVersionBody" class="chat-vh-body">
             <MessageText :text="activeVersionBody" :archive-base="archiveBase" />
           </div>
         </div>
         <template v-else-if="bodyText">
+          <p v-if="deliveryReviewLabel(reviewState) && reviewState !== 'skipped_by_setting'" class="chat-review-state" role="note">{{ deliveryReviewLabel(reviewState) }}<small v-if="reviewReason">{{ reviewReason }}</small></p>
           <div :class="['chat-reply-fold', { collapsed: longReply && !replyExpanded }]">
             <MessageText :annotate-image="canReviewReport ? openReport : undefined" :text="bodyText" :report="!!(message.delivery || archiveRow?.delivery)" :streaming="message.streaming" :archive-base="archiveBase" />
           </div>
@@ -772,7 +799,7 @@ onBeforeUnmount(() => {
             <span v-if="task.runSeq || resolvedTaskMap.get(task.id)?.runSeq" class="chat-chain-tag">定时 #{{ task.runSeq || resolvedTaskMap.get(task.id).runSeq }}</span>
             <span v-else-if="resolvedTaskMap.get(task.id)?.chainSeq" class="chat-chain-tag">#{{ resolvedTaskMap.get(task.id).chainSeq }}<template v-if="resolvedTaskMap.get(task.id)?.edgeKind"> {{ chainEdgeLabel(resolvedTaskMap.get(task.id).edgeKind) }}</template></span>
             <span class="chat-link-text">任务：{{ taskDisplayTitle(resolvedTaskMap.get(task.id) || task) }}</span>
-            <span v-if="statusOf(task)" :class="['badge', taskTone(statusOf(task))]">{{ deliveryLabel(task.id, statusOf(task)) }}</span>
+            <span v-if="statusOf(task)" :class="['badge', taskTone(displayStatusOf(task))]">{{ deliveryLabel(task.id, statusOf(task)) }}</span>
             <Icon v-if="statusOf(task) !== 'deleted'" name="right" :size="13" />
           </button>
           <div v-if="quickActions.length" class="chat-quick-actions">
@@ -976,6 +1003,8 @@ onBeforeUnmount(() => {
 .chat-bubble-link > .icon-svg { flex: none; opacity: .85; }
 .chat-bubble-link > .icon-svg:last-child { color: var(--faint); }
 .chat-bubble-link > .badge { flex: none; }
+.chat-review-state, .chat-review-reason { margin:0 0 5px; padding:5px 8px; border-left:2px solid var(--border-strong); color:var(--text-2); font-size:12px; overflow-wrap:anywhere; }
+.chat-review-state small { display:block; margin-top:4px; }
 .chat-version-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; min-width: 0; max-width: 100%; }
 .chat-vh-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; min-width: 0; max-width: 100%; }
 .chat-vh-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; max-width: 100%; flex: 1 1 auto; }

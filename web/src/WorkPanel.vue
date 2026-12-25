@@ -2,6 +2,7 @@
 import { tagGroups } from "./task-tags.js";
 import { conversationGroups, hasChatArtifactTarget } from "./conversation.js";
 import { liveRead } from "./live-read.js";
+import { deliveryReviewLabel, isPendingDeliveryReview } from "../../shared/delivery-review-mode";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import TaskDetail from "./TaskDetail.vue";
@@ -158,7 +159,7 @@ const edgeText = (node) => {
   if (!label) return "";
   return node.retryOfSeq ? `${label} #${node.retryOfSeq}` : label;
 };
-const note = (task) => task.status === "waiting" || task.status === "review_paused" ? task.waiting : task.status === "approval" ? task.approval : task.summary || task.progress?.at(-1)?.text || task.queueReason || task.checkpoint || "";
+const note = (task) => isPendingDeliveryReview(task) ? "草稿已保存，待后台复核；查看详情可先阅读。" : task.status === "waiting" || task.status === "review_paused" ? task.waiting : task.status === "approval" ? task.approval : task.summary || task.progress?.at(-1)?.text || task.queueReason || task.checkpoint || "";
 function taskMeta(task) {
   const local = task?.execution?.localAgent ? (task.execution.clientName || "本机") : "";
   if (task?.group?.name) return local ? `群聊「${task.group.name}」· ${local}` : `群聊「${task.group.name}」`;
@@ -167,6 +168,7 @@ function taskMeta(task) {
 function taskSignals(task) {
   if (!task) return [];
   const tags = [];
+  if (task.status === "done" && deliveryReviewLabel(task.deliveryReviewStatus)) tags.push({ icon:"alert", text:deliveryReviewLabel(task.deliveryReviewStatus) });
   if (task.preview?.url) tags.push({ icon: "globe", text: "预览" });
   const files = task.deliverableFiles?.length || 0;
   if (files > 0) tags.push({ icon: "file", text: `${files} 文件` });
@@ -455,9 +457,9 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
           <div v-if="group.tag !== undefined && (!index || group.tag !== grouped[index - 1].tag)" class="tag-heading">
             <strong>{{ group.tag ? '# ' + group.tag : '未标记' }}</strong><span>{{ group.tagCount }}</span>
           </div>
-          <article v-if="group.kind === 'single' && needsAttention(group.task.status)" class="attention-card" :data-task-id="group.task.id" :aria-busy="busy === group.task.id">
+          <article v-if="group.kind === 'single' && needsAttention(group.task)" class="attention-card" :data-task-id="group.task.id" :aria-busy="busy === group.task.id">
             <span class="task-row-head">
-              <span class="task-state warn"><i class="state-dot" aria-hidden="true"></i>{{ taskLabel(group.task.status) }}<template v-if="isScheduleRun(group.task)"> · 定时 #{{ group.task.runSeq || '?' }}</template></span>
+              <span class="task-state warn"><i class="state-dot" aria-hidden="true"></i>{{ taskLabel(group.task) }}<template v-if="isScheduleRun(group.task)"> · 定时 #{{ group.task.runSeq || '?' }}</template></span>
               <time>{{ shortTime(group.task.scheduleFiredAt || group.task.createdAt) }}</time>
             </span>
             <button type="button" class="task-title" :title="group.task.text" @click="selectTask(group.task.id)">{{ brief(taskDisplayTitle(group.task)) }}</button>
@@ -493,9 +495,9 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
             </div>
             <form v-else-if="!readonly && !inlineTaskAssist(group.task) && !partialTaskAssist(group.task) && group.task.status === 'waiting'" class="answer" @submit.prevent="run(group.task, 'answer')"><textarea v-model="answers[group.task.id]" rows="2" maxlength="8000" required :aria-label="'回复：' + group.task.text" placeholder="补充信息后，热心市民会继续处理原任务（Ctrl+Enter 提交）" @keydown="onAnswerKeydown($event, group.task)"></textarea><button class="primary sm" :disabled="!!busy || !answers[group.task.id]?.trim()">回复并继续</button></form>
           </article>
-          <button v-else-if="group.kind === 'single'" type="button" class="task-row" :class="[taskTone(group.task.status), { ended: isEnded(group.task.status) }]" :data-task-id="group.task.id" :title="group.task.text" @click="selectTask(group.task.id)">
+          <button v-else-if="group.kind === 'single'" type="button" class="task-row" :class="[taskTone(group.task), { ended: isEnded(group.task.status) }]" :data-task-id="group.task.id" :title="group.task.text" @click="selectTask(group.task.id)">
             <span class="task-row-head">
-              <span class="task-state"><i class="state-dot" aria-hidden="true"></i>{{ taskLabel(group.task.status) }}</span>
+              <span class="task-state"><i class="state-dot" aria-hidden="true"></i>{{ taskLabel(group.task) }}</span>
               <time>{{ taskTime(group.task) }}</time>
             </span>
             <strong>{{ taskDisplayTitle(group.task) }}</strong>
@@ -522,16 +524,16 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
               </span>
             </button>
             <button v-if="group.activeRun" type="button" class="panel-schedule-active" :data-task-id="group.activeRun.id" @click="selectTask(group.activeRun.id)">
-              <span :class="['state-dot', taskTone(group.activeRun.status)]" aria-hidden="true"></span>
-              <span>#{{ group.activeRun.runSeq || '?' }} {{ taskLabel(group.activeRun.status) }}</span>
-              <span class="truncate">{{ group.activeRun.progress?.at(-1)?.text || '查看本次运行' }}</span>
+              <span :class="['state-dot', taskTone(group.activeRun)]" aria-hidden="true"></span>
+              <span>#{{ group.activeRun.runSeq || '?' }} {{ taskLabel(group.activeRun) }}</span>
+              <span class="truncate">{{ isPendingDeliveryReview(group.activeRun) ? '草稿待复核' : group.activeRun.progress?.at(-1)?.text || '查看本次运行' }}</span>
               <Icon name="right" :size="12" />
             </button>
           </div>
-          <div v-else class="group-chain-card" :class="[taskTone(group.headTask.status), { attention: group.hasAttention, expanded: isExpanded(group), ended: isEnded(group.headTask.status) && !group.hasActive && !group.hasAttention }]">
+          <div v-else class="group-chain-card" :class="[taskTone(group.headTask), { attention: group.hasAttention, expanded: isExpanded(group), ended: isEnded(group.headTask.status) && !group.hasActive && !group.hasAttention }]">
             <button type="button" class="group-chain-head" :aria-expanded="isExpanded(group)" :title="group.headTask.text" @click="toggleChain(group.chainId, isExpanded(group))">
               <span class="task-row-head">
-                <span class="task-state"><i :class="['state-dot', taskTone(group.headTask.status)]" aria-hidden="true"></i>{{ taskLabel(group.headTask.status) }}</span>
+                <span class="task-state"><i :class="['state-dot', taskTone(group.headTask)]" aria-hidden="true"></i>{{ taskLabel(group.headTask) }}</span>
                 <time>{{ taskTime(group.headTask) }}</time>
               </span>
               <strong class="chain-card-title">{{ taskDisplayTitle(group.headTask) }}</strong>
@@ -549,11 +551,11 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
                 <span v-for="(open, gi) in (asConversation(group) ? [] : node.guides)" :key="gi" class="guide" :class="{ open }" aria-hidden="true"></span>
                 <span v-if="!asConversation(group) && node.depth > 0" class="branch-join" :class="{ last: node.isLast }" aria-hidden="true"></span>
                 <button v-if="!node.missing" type="button" class="chain-node-item" :data-task-id="node.id" :title="node.task.text" @click="selectTask(node.id)">
-                  <span :class="['state-dot', taskTone(node.task.status)]" aria-hidden="true"></span>
+                  <span :class="['state-dot', taskTone(node.task)]" aria-hidden="true"></span>
                   <span v-if="!asConversation(group) && node.task.chainSeq" class="chain-seq">#{{ node.task.chainSeq }}</span>
                   <span v-if="!asConversation(group) && edgeText(node)" class="chain-edge" :class="node.edgeKind">{{ edgeText(node) }}</span>
                   <span class="chain-node-title">{{ taskDisplayTitle(node.task) }}</span>
-                  <span class="chain-node-status">{{ taskLabel(node.task.status) }}</span>
+                  <span class="chain-node-status">{{ taskLabel(node.task) }}</span>
                 </button>
                 <span v-else class="chain-missing-node">已删除的前置任务</span>
               </div>

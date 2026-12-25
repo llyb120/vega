@@ -584,6 +584,7 @@ export class Tools {
   deliveryReview?: DeliveryReview;
   /** Frozen at the start of the current completion batch, before the coding gate. */
   deliveryReviewEnabled?: boolean;
+  deliveryReviewMode?: import("../../shared/delivery-review-mode").DeliveryReviewMode;
   deliveryReviewAttemptId?: string;
   alignmentRevision?: number;
   batchYield?: BatchYieldCoordinator;
@@ -2098,10 +2099,10 @@ export class Tools {
           // Repeated creates may save pending work without entering employee().
           this.refuseSecrets(call.name, { text: a.text }, rest);
           result = await this.engine.groups.createOnce(this.session.id, source.group, a.parentTaskId,
-            () => this.employee(internal!, call.name, rest),
+            () => this.employee(internal!, call.name, rest,call.id),
             a.nextAt === undefined && a.nextCheckInMinutes === undefined ? a.text : undefined);
         }
-      } else result = await this.employee(internal, call.name, rest);
+      } else result = await this.employee(internal, call.name, rest,call.id);
       // A structured refusal is still an unsuccessful tool call. Keep its recovery
       // instructions in the transcript and let the loop guard see the failure.
       if (this.deliveryReview && result.value?.ok === false &&
@@ -2944,7 +2945,7 @@ export class Tools {
     }
     return files;
   }
-  private async employee(internal: Internal, tool = "", publicArgs: Obj = {}): Promise<Outcome> {
+  private async employee(internal: Internal, tool = "", publicArgs: Obj = {}, hostCallId?:string): Promise<Outcome> {
     let a = internal.args;
     if (a.alignment !== undefined) {
       assert(supportsAlignment(this.session) && this.alignmentRevision !== undefined, "本轮未开启需求对齐，请省略 alignment");
@@ -3357,7 +3358,7 @@ export class Tools {
         ...(artifactSourceIds.length ? { artifactSourceIds } : {}),
         auditSource: execOrigin,
         ...(this.deliveryReview ? { deliveryReview: this.deliveryReview, reviewAttempts: attempts } : {}),
-        ...(a.action === "complete" && this.deliveryReviewEnabled !== undefined && { deliveryReviewEnabled: this.deliveryReviewEnabled, deliveryReviewAttemptId: this.deliveryReviewAttemptId }),
+        ...(a.action === "complete" && this.deliveryReviewEnabled !== undefined && { deliveryReviewEnabled: this.deliveryReviewEnabled, deliveryReviewMode: this.deliveryReviewMode, deliveryReviewAttemptId: this.deliveryReviewAttemptId, deliveryReviewCallId:hostCallId }),
         ...(a.alignment && { alignmentRevision: this.alignmentRevision }),
         sessionId: this.session.id,
         actorId: auditActorId,

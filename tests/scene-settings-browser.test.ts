@@ -152,20 +152,28 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         bot.experimentalAlignment = false; await nextTick();
         bot.experimentalAlignment = true; await nextTick();
         check(experiment().checked && saveButton.disabled, 'passive alignment refresh is clean');
-        const review = () => document.querySelector('.delivery-review-choice input');
-        check(review() && !review().checked && saveButton.disabled, 'unset and new Bots default delivery review to off');
-        review().click(); await nextTick();
-        check(review().checked && !saveButton.disabled, 'review is independently configurable');
+        const review = mode => document.querySelector('.delivery-review-choice input[value="'+mode+'"]');
+        check(review('off')?.checked && saveButton.disabled, 'unset Bot defaults delivery review to off');
+        review('auto').click(); await nextTick();
+        check(review('auto').checked && !saveButton.disabled, 'intelligent review is explicitly opt-in');
         saveButton.click(); await nextTick();
-        check(draft.deliveryReviewEnabled === true && !('experimentalAlignment' in draft) && bot.deliveryReviewEnabled === undefined, 'opt-in is explicitly saved without modifying other settings');
+        check(draft.deliveryReviewMode === 'auto' && !('experimentalAlignment' in draft) && bot.deliveryReviewMode === undefined, 'auto saved without mutating other settings');
+        bot.deliveryReviewMode = 'auto'; bot.deliveryReviewEnabled = true; await nextTick();
+        check(review('auto').checked && saveButton.disabled, 'auto persists on reload');
+        review('off').click(); await nextTick(); saveButton.click(); await nextTick();
+        check(draft.deliveryReviewMode === 'off', 'off is independently configurable');
+        delete bot.deliveryReviewMode; bot.deliveryReviewEnabled = false; await nextTick();
+        check(review('off').checked && saveButton.disabled, 'legacy off persists on reload');
         bot.deliveryReviewEnabled = true; await nextTick();
-        check(review().checked && saveButton.disabled, 'on persists on reload');
-        bot.deliveryReviewEnabled = false; await nextTick();
-        check(!review().checked && saveButton.disabled, 'passive review refresh is clean');
-        bot.deliveryReviewEnabled = true; await nextTick();
-        review().click(); await nextTick();
+        check(review('strict').checked && saveButton.disabled, 'legacy on refresh is clean');
+        review('auto').click(); await nextTick();
         bot.name = 'Bot renamed'; await nextTick();
-        check(!review().checked && !saveButton.disabled, 'unrelated update preserves unsaved review setting');
+        check(review('auto').checked && !saveButton.disabled, 'unrelated refresh preserves unsaved review mode');
+        const profile = document.querySelector('#profile');
+        for (const width of [320,390,1280]) { profile.style.width=width+'px'; await nextTick();
+          check([...profile.querySelectorAll('.review-mode-option')].every(row=>row.scrollWidth <= row.clientWidth+1),'review modes fit '+width); }
+        bot.canManage = false; await nextTick();
+        check(!document.querySelector('.delivery-review-choice'), 'shared non-manager cannot configure review mode');
         const panel = document.body.appendChild(document.createElement('div'));
         const updates = [], job = reactive({ id:'job', revision:2, status:'running', requirementHistory:[
           {version:1,revision:1,at:100,goal:'只统计已知页面'},

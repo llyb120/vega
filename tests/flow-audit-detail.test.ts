@@ -167,6 +167,13 @@ test("Engine persists redacted delivery audit details across READ, refusal, and 
     // 1. Audit never creates extra child sessions in sessionsByStageSource and never leaks text into readFlowCalls
     assert.equal((await store.sessionsByStageSource(task.workSession)).length, 0);
     const flow = await readFlowCalls(store, task.workSession);
+    const { readAuditInputManifest } = await import("../server/core/audit-input-archive");
+    const auditRoot = await store.session(task.workSession);
+    for (const call of flow.calls) {
+      const manifest = await readAuditInputManifest(store, auditRoot, call.id);
+      assert.ok(manifest?.state === "recorded", "real engine call archives visible inputs");
+      assert.ok(manifest.components.some(c => c.source === "input"));
+    }
     assert.deepEqual(flow.calls.map((c) => c.role), ["audit", "audit", "audit"]);
     assert.ok(!JSON.stringify(flow).includes("secret-audit-judge"));
     assert.ok(!JSON.stringify(flow).includes("8080"));
@@ -485,7 +492,8 @@ const browserFixture = String.raw`
         historicalOnly: false,
         thinking: "检查 ledger.csv 回执发现 refund=50 未在初稿出现。",
         reply: "REVIEW\tFAIL\nBASIS\treceipts\nREFS\nMISSING\t缺少退款金额 50 元的核对说明与回执引用。\nEND",
-        input: "goal: 请核对支付与退款流水"
+        input: "goal: 请核对支付与退款流水",
+        inputArchiveAvailable: true
       }
     },
     "audit-2": {
@@ -536,6 +544,15 @@ const browserFixture = String.raw`
     apiCalls.push(path);
     const u = new URL(path, "http://vega.local");
     const flowId = u.searchParams.get("flowCall");
+    if (u.searchParams.get("auditInput")) {
+      check(u.pathname === "/debug/sessions/s-main" && flowId === "audit-1", "archive must use exact debug root/call");
+      if(u.searchParams.get("auditInput")==="manifest") return {state:"recorded",savedChars:123,originalChars:150,historyOmitted:1,components:[
+        {index:1,source:"input",role:"user",pages:2,savedChars:123,originalChars:123},
+        {index:2,source:"history",role:"assistant",pages:0,savedChars:0,originalChars:27,omitted:"sensitive_content"}
+      ]};
+      const page=Number(u.searchParams.get("page")), component=Number(u.searchParams.get("component"));
+      return {component,page,pages:2,text:"archive fixture page "+page};
+    }
     if (flowId) {
       check(auditDetails[flowId], "Unknown flowCall " + flowId);
       return auditDetails[flowId];
@@ -553,7 +570,7 @@ const browserFixture = String.raw`
 
   async function run() {
     const app = createApp({
-      render: () => h(EmployeeSessionView, { api, sessionId: "s-main", revision: 1 })
+      render: () => h(EmployeeSessionView, { api, sessionId: "s-main", revision: 1, admin:true })
     });
     app.use(vaporInteropPlugin);
     app.config.errorHandler = (err) => errors.push(String(err));
@@ -583,6 +600,14 @@ const browserFixture = String.raw`
     check(detailView.textContent.includes("对账初稿") && detailView.textContent.includes("1000"),
       "Audited proposal markdown missing");
     check(detailView.textContent.includes("REVIEW\tFAIL"), "Raw audit model reply missing");
+    const archiveBox=detailView.querySelector("[aria-label='完整送审入参归档']");
+    check(archiveBox && !apiCalls.some(p=>p.includes("auditInput=")), "archive must not load eagerly");
+    archiveBox.querySelector("button").click(); await settle();
+    check(archiveBox.textContent.includes("含敏感字段") && archiveBox.textContent.includes("123 / 原始 150"),"missing archive loss/size metadata");
+    [...archiveBox.querySelectorAll("button")].find(b=>b.textContent.includes("查看原文")).click(); await settle();
+    check(archiveBox.querySelector("pre").textContent==="archive fixture page 0","first archive page");
+    [...archiveBox.querySelectorAll("button")].find(b=>b.textContent==="下一页").click(); await settle();
+    check(archiveBox.querySelector("pre").textContent==="archive fixture page 1" && !archiveBox.textContent.includes("archive fixture page 0"),"archive page should replace view without giant concatenation");
 
     // Toggle "全部展开" to verify thinking & input folds open cleanly
     const expandBtn = [...host.querySelectorAll("button")].find(b => b.textContent.trim() === "全部展开");

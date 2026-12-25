@@ -1309,7 +1309,7 @@ export class Groups {
     return {
       ...(mine ? displayTask : Object.fromEntries(shared.filter((key) => key in displayTask).map((key) => [key, displayTask[key]]))),
       ...(task.status === "waiting" && { waitingNoticeId: taskNoticeId(employeeId, task, "waiting") }),
-      ...(!mine && canApprove && task.deliveryVersions?.length && { deliveryVersions: task.deliveryVersions }),
+      ...(!mine && canApprove && task.deliveryVersions?.length && { deliveryVersions: task.deliveryVersions.filter(v=>!v.ownerOnly) }),
       ...(!mine && canApprove && task.status === "stopped" && task.reviewHold?.refs.length &&
         task.reviewHold.session === task.workSession && task.reviewHold.revision === (task.revision || 0) && { hasReviewDraft: true }),
       ...(!mine && task.status === "done" && !task.result && task.deliverable ? { deliverable: task.deliverable } : {}),
@@ -1352,6 +1352,7 @@ export class Groups {
   async deliveryVersion(viewer: Viewer, groupId: string, employeeId: string, taskId: string, versionId: string, fileIndex?: string) {
     const access = await this.taskAccess(viewer, groupId, employeeId, taskId);
     check(access.canApprove || access.mine, 403, "无权查看交付版本");
+    check(!access.task.deliveryVersions?.some(v=>v.id===versionId&&v.ownerOnly&&v.ownerOnly!==viewer.id),404,"交付版本不存在");
     const version = await readDeliveryVersion(this.store, employeeId, access.task, versionId, fileIndex);
     check(version, 404, "交付版本不存在或已失效");
     return version;

@@ -15,6 +15,7 @@ import { inlineTaskAssist, partialTaskAssist } from "../../shared/task-assist";
 import RequirementHistory from "./RequirementHistory.vue";
 import TaskChainTree from "./TaskChainTree.vue";
 import ScheduleRunHistory from "./ScheduleRunHistory.vue";
+import { deliveryReviewLabel, deliveryReviewReasonText, isPendingDeliveryReview } from "../../shared/delivery-review-mode";
 import { safeExternalUrl } from "../../shared/task-assist";
 import { resolveStepOutputIndex, stepOutputTimeline } from "../../shared/step-output.js";
 import { formatBeijing } from "../../shared/time";
@@ -57,14 +58,20 @@ const effectiveCanOpenAllTabs = computed(() =>
   props.canOpenAllTabs !== undefined ? !!props.canOpenAllTabs : !props.groupId && !!props.canOpenBrowser,
 );
 const canHandleAttention = computed(() => (props.canApprove !== undefined ? props.canApprove : !props.readonly && props.task?.canApprove !== false && props.task?.canControl !== false));
+const reviewPending = computed(() => isPendingDeliveryReview(props.task));
+const reviewLabel = computed(() => deliveryReviewLabel(props.task.deliveryReviewStatus));
+const reviewReason = computed(() => deliveryReviewReasonText(props.task.deliveryReviewReason));
 const liveVersion = computed(() => {
   const latest = props.task.deliveryVersions?.at(-1);
-  return props.task.status === "running" && !props.task.supplementPending && ["reviewing", "gaps"].includes(latest?.status) ? latest : null;
+  const failedDraft = !showPartial.value && ["review_paused", "waiting"].includes(props.task.status) &&
+    ["review_unavailable", "review_gaps"].includes(props.task.deliveryReviewStatus) && ["gaps", "unavailable"].includes(latest?.status);
+  const activeDraft = (props.task.status === "running" || reviewPending.value) && ["reviewing", "gaps"].includes(latest?.status);
+  return !props.task.supplementPending && (activeDraft || failedDraft) ? latest : null;
 });
-const showPartial = computed(() => props.task.partialReport?.kind === "draft" || (props.task.status === "approval" && !!props.task.partialDelivery) ||
+const showPartial = computed(() => !reviewPending.value && (props.task.partialReport?.kind === "draft" || (props.task.status === "approval" && !!props.task.partialDelivery) ||
   (props.task.status === "stopped" && !!(props.task.reviewHold?.refs?.length || props.task.hasReviewDraft || props.task.partialReport?.text)) ||
   (props.task.status === "review_paused" && (!!props.task.unverifiedDraftVersion || props.task.waitingAssist?.reviewDraft)) ||
-  (props.task.status === "waiting" && (!!props.task.unverifiedDraftVersion || props.task.waitingAssist?.reviewDraft || partialTaskAssist(props.task))));
+  (props.task.status === "waiting" && (!!props.task.unverifiedDraftVersion || props.task.waitingAssist?.reviewDraft || partialTaskAssist(props.task)))));
 const draft = ref(null), draftLoading = ref(false), draftError = ref(""), confirmUnverifiedDraft = ref(false);
 // Private task projections do not carry group-specific permission flags.
 const canDecideFinalOffer = computed(() => props.task.canControl !== false && props.task.canDecideFinalOffer !== false);
@@ -85,7 +92,7 @@ async function loadPartialReport() {
   draft.value = task.partialReport || null;
   draftLoading.value = false;
   draftError.value = "";
-  if (!showPartial.value || draft.value || !canHandleAttention.value || !api || !employeeId) return;
+  if ((!showPartial.value && !reviewPending.value) || draft.value || !canHandleAttention.value || !api || !employeeId) return;
   const employee = encodeURIComponent(employeeId), id = encodeURIComponent(task.id);
   const path = groupId ? "/groups/" + encodeURIComponent(groupId) + "/tasks/" + employee + "/" + id
     : "/employees/" + employee + "/tasks/" + id + "?stepSummaries=1";
@@ -100,7 +107,7 @@ async function loadPartialReport() {
     if (request === draftRequest) draftLoading.value = false;
   }
 }
-watch([showPartial, canHandleAttention, () => props.employeeId, () => props.groupId, () => props.task.id,
+watch([showPartial, reviewPending, canHandleAttention, () => props.employeeId, () => props.groupId, () => props.task.id,
   () => props.task.waiting, () => props.task.approval, () => props.task.partialOfferVersion, () => props.task.unverifiedDraftVersion, () => props.task.partialReport?.text], loadPartialReport, { immediate: true });
 watch([() => props.task.id, () => props.task.status, () => props.task.unverifiedDraftVersion], () => {
   confirmUnverifiedDraft.value = false;
@@ -421,19 +428,19 @@ const displayStatusLabel = computed(() =>
     ? scheduleTemplateStatusLabel(props.task, props.activeScheduleRun)
     : isChildRun.value
       ? scheduleRunStatusLabel(props.task)
-      : taskLabel(props.task.status),
+      : taskLabel(props.task),
 );
 const displayStatusTone = computed(() =>
   isTemplate.value
     ? scheduleTemplateStatusTone(props.task, props.activeScheduleRun)
     : isChildRun.value
       ? scheduleRunStatusTone(props.task)
-      : taskTone(props.task.status),
+      : taskTone(props.task),
 );
 const displayPulse = computed(() =>
   isTemplate.value
     ? Boolean(activeChildStatus.value && isRunningTask(activeChildStatus.value))
-    : props.task.status === "running",
+    : isRunningTask(props.task),
 );
 const repeatRuleLabel = computed(() => (props.task?.schedule?.repeat ? formatRepeatLabel(props.task.schedule.repeat) : ""));
 const scheduleStatsText = computed(() => formatScheduleStatsSummary(props.task?.scheduleStats));
@@ -725,7 +732,7 @@ async function runScheduleAction(action) {
         <span v-if="task.creatorName" class="detail-note">创建人 · {{ task.creatorName }}</span>
         <span v-if="task.status !== 'done' || !isPartialDelivery(task)" :class="['badge', displayStatusTone]"><span :class="['dot', displayStatusTone, { pulse: displayPulse }]" aria-hidden="true"></span>{{ displayStatusLabel }}</span>
         <span v-if="isPartialDelivery(task)" class="badge warn" title="该任务以部分交付方式完成，存在未覆盖或未验证项">部分交付</span>
-        <span v-if="task.status === 'done' && task.deliveryReviewStatus === 'skipped_by_setting'" class="badge warn" title="按提交时的 Bot 设置跳过了交付复核">未复核</span>
+        <span v-if="reviewLabel && (task.status === 'done' || ['review_unavailable','review_gaps'].includes(task.deliveryReviewStatus) && !reviewPending)" :class="['badge', task.deliveryReviewStatus === 'program_validated' ? 'info' : 'warn']" :title="reviewReason || reviewLabel">{{ reviewLabel }}</span>
         <span v-if="isTemplate && repeatRuleLabel" class="badge info"><Icon name="repeat" :size="12" />{{ repeatRuleLabel }}</span>
         <span v-if="task.execution" class="badge"><Icon :name="task.execution.localAgent || task.execution.localBrowser ? 'laptop' : 'server'" :size="12" />文件系统 {{ task.execution?.localAgent ? (task.execution.clientName || '已绑定设备') : (clients?.length ? '云端（可本机协同）' : '云端') }} · 浏览器 {{ task.execution?.localBrowser ? (task.execution.browserClientName || task.execution.clientName || '已绑定设备') : '云端' }}</span>
         <time class="detail-time">{{ formatBeijing(task.scheduleFiredAt || task.createdAt) }}</time>
@@ -911,7 +918,20 @@ async function runScheduleAction(action) {
     </details>
     <TaskChainTree v-else-if="chainTasks.length > 1" :tasks="chainTasks" :current-id="task.id" :can-rename="!readonly && !!act" @select="emit('select-task', $event)" @rename="renameChainTitle" />
 
-    <DeliveryVersions v-if="liveVersion && canHandleAttention && api" :versions="[liveVersion]" :title="task.title || task.text"
+    <section v-if="reviewPending" class="detail-section pending-review" aria-label="后台复核中" role="status">
+      <h3><span class="dot info pulse" aria-hidden="true"></span> 后台复核中 · 草稿未验收</h3>
+      <p>报告已保存，可先查看本版正文。独立复核将在后台完成，结果会更新到对应版本，无需在此等待或重试。</p>
+      <p v-if="reviewReason" class="hint">{{ reviewReason }}</p>
+      <div v-if="canDeliverUnverifiedDraft && unverifiedDraftReady" class="actions">
+        <button type="button" :disabled="busy" :aria-expanded="confirmUnverifiedDraft" @click="confirmUnverifiedDraft = !confirmUnverifiedDraft">接受本版草稿并停止复核</button>
+      </div>
+      <div v-if="confirmUnverifiedDraft && unverifiedDraftReady" class="unverified-draft-confirm" role="alert">
+        <p>请先核对本版正文。确认将作为部分交付结束任务，本版本不会被标记为 AI 复核通过，也不会执行或批准其他操作。</p>
+        <button type="button" class="primary sm" :disabled="busy" @click="run('accept_unverified_draft', task.unverifiedDraftVersion)">确认接受本版</button>
+        <button type="button" class="sm" :disabled="busy" @click="confirmUnverifiedDraft = false">取消</button>
+      </div>
+    </section>
+    <DeliveryVersions v-if="liveVersion && (canHandleAttention || reviewPending || ['review_unavailable','review_gaps'].includes(task.deliveryReviewStatus)) && api" :versions="[liveVersion]" :title="task.title || task.text"
       :task-id="task.id" :employee-id="employeeId" :api="api" :group-id="groupId" :csrf="csrf"
       :target-version="liveVersion.id" inline />
     <section v-else-if="showPartial && canHandleAttention" class="detail-section draft-report">
@@ -948,10 +968,10 @@ async function runScheduleAction(action) {
       <p v-for="f in task.interimDelivery.facts" :key="f.text">{{ f.text }}</p>
       <strong>还没核实</strong>
       <ul><li v-for="limit in task.interimDelivery.limits" :key="limit">{{ limit }}</li></ul>
-      <p>{{ task.interimDelivery.retainedAfterFailure ? '本次终审未给出可用判定，这些仍是阶段结论，不是最终交付。' : task.status === 'running' ? '后台继续补证，有新结论会再交付。' : '补证已暂停，可查看下方提示。' }}</p>
+      <p>{{ task.interimDelivery.retainedAfterFailure ? '本次终审未给出可用判定，这些仍是阶段结论，不是最终交付。' : reviewPending ? '后台正在复核新稿；以上仅为阶段结论。' : task.status === 'running' ? '后台继续补证，有新结论会再交付。' : '补证已暂停，可查看下方提示。' }}</p>
       <button v-if="!readonly && act && !task.interimDelivery.previewOnly" type="button" :disabled="busy" @click="run('accept_interim', task.interimDelivery.version)">{{ task.status === 'review_paused' ? '接受这版阶段结论' : '接受这版并停止补证' }}</button>
     </section>
-    <section v-if="task.status === 'review_paused'" class="detail-section" aria-label="核查暂停">
+    <section v-if="task.status === 'review_paused' && !reviewPending" class="detail-section" aria-label="核查暂停">
       <h3>核查暂停</h3>
       <MessageText :text="draft?.reviewMessage || task.waiting" :archive-base="archiveBase" />
       <div v-if="canHandleAttention && act" class="actions">
@@ -1139,7 +1159,7 @@ async function runScheduleAction(action) {
         <button v-if="!isTemplate && (['cancelled', 'stopped'].includes(task.status) || resumable)" type="button" :class="{ primary: ['cancelled', 'stopped'].includes(task.status) }" :disabled="busy" @click="emit('quote-task', { task, intent: 'retry' })"><Icon name="refresh" :size="14" />{{ continuous ? '重新尝试' : '分支重做' }}</button>
         <button v-if="!ended || task.status === 'done' || isTemplate" type="button" :disabled="busy" @click="emit('quote-task', { task })"><Icon name="reply" :size="14" />引用</button>
         <button v-if="!isTemplate && ended && task.status !== 'sealed'" type="button" :disabled="busy" @click="run('redispatch')"><Icon name="refresh" :size="14" />重新派发</button>
-        <button v-if="task.status !== 'sealed' && task.status !== 'running' && !(isTemplate && hasActiveChild)" type="button" :disabled="busy" title="封存后禁止恢复、续做或重新派发" @click="run('seal')"><Icon name="lock" :size="14" />封存</button>
+        <button v-if="task.status !== 'sealed' && task.status !== 'running' && !reviewPending && !(isTemplate && hasActiveChild)" type="button" :disabled="busy" title="封存后禁止恢复、续做或重新派发" @click="run('seal')"><Icon name="lock" :size="14" />封存</button>
         <button v-if="ended && !canControlSchedule" type="button" class="danger-text" :disabled="busy" @click="run('remove')"><Icon name="trash" :size="14" />删除记录</button>
       </template>
     </footer>

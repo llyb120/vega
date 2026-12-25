@@ -7,6 +7,7 @@ import { ADVISOR_HISTORY } from "./task-advisors";
 import { redactModelForViewer, sanitizeOpaqueProviderError } from "./user-config";
 import type { Model } from "./config";
 import { clip, type Redactor } from "./util";
+import { archiveAuditInput } from "./audit-input-archive";
 
 export const flowAuditKind = (sessionId: string) => "flow-audit:" + sessionId;
 
@@ -59,6 +60,8 @@ export type FlowAuditStored = {
   history?: { role: "user" | "assistant"; text: string }[];
   input?: string;
   recoveryHint?: string;
+  /** New transport-visible input archive. Undefined on historical traces. */
+  archiveCapture?: boolean;
   thinking?: string;
   reply?: string;
   parsedReply?: ParsedAuditReply;
@@ -230,18 +233,22 @@ export async function saveFlowAuditStart(
     judge: Model;
     input: string;
     history?: readonly Message[];
+    /** The root used to construct the provider call; binds archival permission. */
+    archiveRoot?: Session;
     redact: Redactor;
   },
 ): Promise<FlowAuditStored | undefined> {
   if (!callId) return undefined;
   try {
     const meta = extractInputMetadata(opts.input, opts.redact, opts.section);
+    const archiveCapture = await archiveAuditInput(store, sessionId, callId, opts.input, opts.history, opts.recoveryHint, opts.redact, opts.archiveRoot);
     const record: FlowAuditStored = {
       id: callId,
       role: "audit",
       mode: opts.mode,
       at: Date.now(),
       status: "running",
+      archiveCapture,
       ...(meta.section ? { section: meta.section } : {}),
       ...(meta.totalSections ? { totalSections: meta.totalSections } : {}),
       ...(meta.sectionFile ? { sectionFile: meta.sectionFile } : {}),
@@ -849,6 +856,8 @@ export async function readFlowCallDetail(
     ...(safeAttempts.length ? { attempts: safeAttempts } : {}),
     transcript: {
       historicalOnly: !stored,
+      // Only the authorized debug route can expand the independently retained archive.
+      ...(isAdmin && { inputArchiveAvailable: true }),
       ...(stored?.parsedReply ? { parsedReply: stored.parsedReply } : {}),
       ...(stored?.thinking ? { thinking: stored.thinking } : {}),
       ...(stored?.reply ? { reply: stored.reply } : {}),

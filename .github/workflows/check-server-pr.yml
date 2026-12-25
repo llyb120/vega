@@ -50,6 +50,7 @@ jobs:
           tests/scoped-design-worker.test.ts
           tests/flow-calls.test.ts
           tests/flow-audit-detail.test.ts
+          tests/audit-input-archive.test.ts
           tests/employee-session-ui.test.ts
           tests/coding-adviser-gate.test.ts
           tests/frame-evidence.test.ts
@@ -69,6 +70,9 @@ jobs:
           tests/audit-text-protocol.test.ts
           tests/delivery-review.test.ts
           tests/delivery-review-attempt-policy.test.ts
+          tests/adaptive-delivery-review.test.ts
+          tests/adaptive-review-ui-projection.test.ts
+          tests/adaptive-review-browser.test.ts
           tests/delivery-review-default.test.ts
           tests/v1-features-integration.test.ts
           tests/delivery-diff.test.ts
@@ -132,5 +136,6 @@ jobs:
             tests/interim-delivery-browser.test.ts \
             tests/delivery-version-fold.test.ts \
             tests/delivery-versions-browser.test.ts \
+            tests/adaptive-review-browser.test.ts \
             tests/flow-audit-detail.test.ts \
             tests/task-artifacts-tab.test.ts

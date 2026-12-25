@@ -18,6 +18,7 @@ import ResourcesView from "./ResourcesView.vue";
 import { SseSocket } from "./sse-socket.js";
 import { formatBeijing } from "../../shared/time";
 import { isRunningTask, isWaitingTask, needsAttention } from "./task-status";
+import { isDeliveryReviewMode } from "../../shared/delivery-review-mode";
 import { stopTaskFeedbackMessage } from "./stop-task-state.js";
 import EmployeeChat from "./EmployeeChat.vue";
 import { clearChatCache, pruneChatCache } from "./chat-cache.js";
@@ -675,9 +676,9 @@ const activeTasks = computed(() =>
 const historyTasks = computed(() =>
   (employee.value.tasks || []).filter((t) => ended(t.status)).toReversed(),
 );
-const attentionTasks = computed(() => activeTasks.value.filter((task) => needsAttention(task.status)));
-const runningTasks = computed(() => activeTasks.value.filter((task) => isRunningTask(task.status)));
-const waitingTasks = computed(() => activeTasks.value.filter((task) => isWaitingTask(task.status)));
+const attentionTasks = computed(() => activeTasks.value.filter((task) => needsAttention(task)));
+const runningTasks = computed(() => activeTasks.value.filter((task) => isRunningTask(task)));
+const waitingTasks = computed(() => activeTasks.value.filter((task) => isWaitingTask(task)));
 const visibleEmployeeTasks = computed(() =>
   employeeTaskFilter.value === "history" ? historyTasks.value
     : employeeTaskFilter.value === "attention" ? attentionTasks.value
@@ -2778,7 +2779,7 @@ async function saveEmployeeSettings(payload) {
       name: nextName,
       instruction: nextInstruction,
       ...(typeof payload?.experimentalAlignment === "boolean" ? { experimentalAlignment: payload.experimentalAlignment } : {}),
-      ...(typeof payload?.deliveryReviewEnabled === "boolean" ? { deliveryReviewEnabled: payload.deliveryReviewEnabled } : {}),
+      ...(isDeliveryReviewMode(payload?.deliveryReviewMode) ? { deliveryReviewMode: payload.deliveryReviewMode } : {}),
     }, { forceReplace: true });
     if (ok !== false) toast("热心市民的设置已保存");
   }); } finally { employeeSaving.value = false; }

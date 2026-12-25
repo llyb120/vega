@@ -584,25 +584,26 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
   // Only taskDetail resolves the fenced offer. Never substitute an unfenced
   // preview, a historical version or the ordinary report for manual approval.
   const draft = task.partialReport;
-  const reviewable = writable && (task.status === "waiting" || task.status === "review_paused") &&
+  const privateDraft=task.deliveryVersions?.at(-1)?.ownerOnly;
+  const reviewable = !privateDraft && writable && (task.status === "waiting" || task.status === "review_paused") &&
     task.unverifiedDraftVersion && draft?.kind === "draft" && draft.unverifiedVersion === task.unverifiedDraftVersion;
   const fields = [
     "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "attentionSeq", "waitingNoticeId", "partialReviewRequired",
-    "partialDelivery", "partialOfferVersion", "unverifiedDraftVersion", "deliveryQuality", "caveats", "progress", "plan", "result",
+    "partialDelivery", "partialOfferVersion", "unverifiedDraftVersion", "deliveryQuality", "deliveryReviewStatus", "deliveryReviewReason", "caveats", "progress", "plan", "result",
     "completion", "summary", "checkpoint", "error", "deliverableFiles", "deliverable", "preview", "artifactReviews", "chainId",
     "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle", "schedule", "scheduleTemplateId", "runSeq", "silent",
     "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats", "deliveryVersions", "interimDelivery", "stepOutputCount",
     "continuousDelivery", "hasReviewDraft", "reportOmitted", "artifactVersion", "requirement", "requirementAlignment", "creatorId", "creatorName", "tag",
   ];
   return {
-    ...Object.fromEntries(fields.filter(k => k in task).map(k => [k, task[k]])),
+    ...Object.fromEntries(fields.filter(k => k in task && !(privateDraft&&["unverifiedDraftVersion","waiting","waitingAssist","hasReviewDraft","deliveryReviewStatus","deliveryReviewReason"].includes(k))).map(k => [k, k==="deliveryVersions" ? (task[k]||[]).filter((v:any)=>!v.ownerOnly) : task[k]])),
     ...(reviewable && { partialReport: {
       kind: draft.kind, unverifiedVersion: draft.unverifiedVersion, text: draft.text,
       summary: draft.summary, caveats: draft.caveats, refs: draft.refs,
       files: draft.files?.map(({ name, url, mime, size }: FileRef) => ({ name, url, mime, size })),
     } }),
     ...(task.stepOutputs && { stepOutputs: task.stepOutputs.map(({ step, label, explicitLabel, text, files, preview, at }: any) => ({ step, label, ...(explicitLabel ? { explicitLabel: true } : {}), text, files, preview, at })) }),
-    canControl: writable, canApprove: writable, canDecideFinalOffer: writable, isOwner: false,
+    canControl: writable, canApprove: writable, canDecideFinalOffer: writable&&!privateDraft, isOwner: false,
     canViewBrowser: browser, canOperateBrowser: writable && browser, canSubmitCredential: false,
   };
 }

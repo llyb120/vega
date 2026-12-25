@@ -704,7 +704,7 @@ test("disabled delivery review performs local checks, never calls the provider o
   const res = await f.submit(f.allow,[],retained,{deliverableRef:[freshRef],caveats:undefined});
   assert.equal(res.value.ok,true,JSON.stringify(res.value));
   assert.equal(res.value.deliveryQuality,"full");
-  assert.deepEqual(res.value.review,{status:"skipped_by_setting"});
+  assert.deepEqual(res.value.review,{status:"skipped_by_setting",reasons:["manual_off"]});
   assert.equal(f.asks.length,0);
   const done = await f.task();
   assert.equal(done.deliveryReviewStatus,"skipped_by_setting");

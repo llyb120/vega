@@ -1,4 +1,5 @@
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
+import { getShare } from "./bot-sharing";
 import type { Task } from "./employee";
 import type { Message, Store } from "./store";
 import type { CollectedPreview } from "./previews";
@@ -29,6 +30,9 @@ export type DeliveryVersion = {
   chars: number;
   /** Keeps a skipped submission separate from an identical previously reviewed/failed one. */
   reviewSkipped?: true;
+  deliveryReviewReason?: string[];
+  /** Private provisional draft: not accessible to members added after the capture. */
+  ownerOnly?: string;
   status: DeliveryVersionStatus;
   deliverableId?: string;
   phaseReceiptAliases?: PhaseReceiptAlias[];
@@ -73,8 +77,16 @@ export type ReviewRetryPointer = {
 };
 
 async function retryVersion(store: Store, employee: string, task: Task, versionId: string) {
-  if (task.deliveryVersions?.find(v => v.id === versionId)?.status !== "unavailable" ||
+  const version=task.deliveryVersions?.find(v=>v.id===versionId);
+  if (version?.status !== "unavailable" ||
       task.novaVerify || await store.object(RETIRED_TASK_HISTORY, task.id)) return;
+  if(version.ownerOnly){
+    // A creator-only adaptive report cannot become a new shared task's
+    // retry input after ownership or sharing changes.
+    const owner=await store.archiveOwnerId(["employees",employee]);
+    const session=task.workSession?await store.session(task.workSession).catch(()=>undefined):undefined;
+    if(!owner||owner!==version.ownerOnly||session?.ownerId!==owner||task.group||task.owner?.token||await getShare(store,{id:employee,ownerId:owner}))return;
+  }
   const row = await store.object<Snapshot>(KIND, versionId);
   if (!row || !row.retryProposal || !matches(row, employee, task) || row.session !== task.workSession) return;
   const cut = await retiredContext(store, row.session);
@@ -159,7 +171,7 @@ function matches(row: Snapshot, employee: string, task: Task) {
 
 // Called under the task writer lock, after validation against the current scope.
 // Only the immediately preceding version is eligible for reuse (A → B → A).
-export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles, draftBody?: string, missing?: string[], skippedBySetting = false, retryProposal?: ReviewRetryProposal, phaseReceiptAliases?: PhaseReceiptAlias[]) {
+export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles, draftBody?: string, missing?: string[], skippedBySetting = false, retryProposal?: ReviewRetryProposal, phaseReceiptAliases?: PhaseReceiptAlias[], ownerOnly?:string) {
   const session = task.workSession;
   if (!session || !text || task.silent || task.novaVerify || task.schedule?.repeat || task.supplementPending) return;
   const cut = await retiredContext(store, session);
@@ -168,7 +180,7 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
   const draftKey = (status === "gaps" || status === "reviewing" || status === "unavailable") && draftBody?.trim()
     ? partialDigest([task.revision || 0, task.cycleBoundarySeq || 0, draftBody.trim().replace(/\r\n/g, "\n")]) : undefined;
   const sameReport = draftKey && (last?.status === "gaps" || last?.status === "reviewing" || last?.status === "unavailable");
-  const samePolicy = skippedBySetting ? last?.reviewSkipped && !isFinalDeliveryVersionStatus(last.status) : !last?.reviewSkipped;
+  const samePolicy = last?.ownerOnly === ownerOnly && (skippedBySetting ? last?.reviewSkipped && !isFinalDeliveryVersionStatus(last.status) : !last?.reviewSkipped);
   if (samePolicy && last && (status !== "reviewing" || !isFinalDeliveryVersionStatus(last.status)) &&
       (last.chars === text.length || sameReport)) {
     const prior = await store.object<Snapshot>(KIND, last.id);
@@ -195,7 +207,7 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
     }
   }
   if (last?.status === "reviewing") last.status = "unavailable";
-  const version: DeliveryVersion = { id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status, ...(skippedBySetting && { reviewSkipped: true }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}) };
+  const version: DeliveryVersion = { id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status, ...(skippedBySetting && { reviewSkipped: true }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), ...(ownerOnly&&{ownerOnly}) };
   await store.save(KIND, version.id, {
     employee, task: task.id, owner: deliveryOwnerBinding(task.owner?.token), group: task.group?.groupId,
     session, generation: cut?.generation, ...(draftKey && { draftKey }), ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), text, ...(attachments?.files.length && { files: attachments.files }),
@@ -259,8 +271,8 @@ export function deliveryFinalNoticeId(employeeId: string, task: Partial<Task>, d
 
 export function versionNotice(text: string, version?: DeliveryVersionRef | DeliveryVersion, opts?: { settled?: boolean }) {
   if (!version) return { text };
-  const { id, number, status, deliverableId } = version;
-  const ref: DeliveryVersionRef = { id, number, status, ...(deliverableId ? { deliverableId } : {}) };
+  const { id, number, status, deliverableId, deliveryReviewReason } = version;
+  const ref: DeliveryVersionRef = { id, number, status, ...(deliverableId ? { deliverableId } : {}), ...(deliveryReviewReason?.length && {deliveryReviewReason}) };
   // Keep an ordinary, first-pass delivery answer-first. Its version button still links to V1.
   if ((status === "final" || status === "skipped_by_setting") && number === 1) return { text, deliveryVersion: ref };
   const heading = formatDeliveryVersionHeading(number, status, opts?.settled);
