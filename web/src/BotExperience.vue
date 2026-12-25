@@ -4,6 +4,7 @@ import ChatMessage from "./ChatMessage.vue";
 import UserAvatar from "./UserAvatar.vue";
 import Icon from "./Icon.vue";
 import { dialogMessage, dialogTint } from "./dialog-timeline.js";
+import { foldChatVersionCards } from "../../shared/chat-version-cards";
 import { continuesPrevious } from "./conversation";
 
 const props = defineProps({ api: Function, employeeId: String, name: String, avatar: String, viewer: Object, owner: Boolean });
@@ -23,9 +24,10 @@ const loading = ref(true), error = ref("");
 const date = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "long", day: "numeric" });
 const selfTint = computed(() => dialogTint(props.avatar, props.employeeId));
 const displayed = computed(() => {
-  const continued = rows.value.map((row, i, all) => i > 0 && row.date === all[i-1].date &&
+  const folded=foldChatVersionCards(rows.value).map(row=>({...row,date:row.at?date.format(row.at):"",key:row.archiveKey||row.key}));
+  const continued = folded.map((row, i, all) => i > 0 && row.date === all[i-1].date &&
     row.archiveRow.origin === all[i-1].archiveRow.origin && continuesPrevious(all[i-1], row));
-  return rows.value.map((message, i) => ({
+  return folded.map((message, i) => ({
     message, continued: continued[i],
     groupPos: continued[i] ? (continued[i+1] ? "middle" : "last") : (continued[i+1] ? "first" : "single"),
   }));
@@ -162,9 +164,9 @@ async function load(older = false) {
             <Icon name="clock" :size="14" />{{ loading ? '正在读取…' : '查看更早的消息' }}
           </button>
           <template v-for="(row, i) in displayed" :key="row.message.key">
-            <div v-if="row.message.date && row.message.date !== rows[i - 1]?.date" class="date">{{ row.message.date }}</div>
+            <div v-if="row.message.date && row.message.date !== displayed[i - 1]?.message.date" class="date">{{ row.message.date }}</div>
             <ChatMessage :message="row.message" :name="name" :employee-id="employeeId" :avatar="avatar"
-              :self-tint="selfTint" :continued="row.continued" :group-pos="row.groupPos" />
+              :report-api="api" :self-tint="selfTint" :continued="row.continued" :group-pos="row.groupPos" />
           </template>
         </div>
       </div>

@@ -36,7 +36,7 @@ import { useStickBottom } from "./use-stick-bottom.js";
 import { mentionSignature } from "./markdown.js";
 import { openImageLightbox } from "./image-lightbox.js";
 import { commandTextForBot, isImeEvent, hasActionModifier } from "./mention.js";
-import { foldDeliveryVersionMessages } from "../../shared/delivery-version-history";
+import { foldChatVersionCards } from "../../shared/chat-version-cards";
 
 const EmployeeCapabilities = defineVaporAsyncComponent(() => import("./EmployeeCapabilities.vue"));
 
@@ -340,7 +340,7 @@ const mergedRows = computed(() => {
   return outboxCtrl.merge(base);
 });
 
-const foldedRows = computed(() => foldDeliveryVersionMessages(mergedRows.value, {
+const foldedRows = computed(() => foldChatVersionCards(mergedRows.value, {
   taskById: chatTaskLookup.value,
   reviewing: { group: true, botId: activeBotId.value, topic: activeTopic.value?.taskId },
   taskStatus: taskStatus.value,
@@ -1108,7 +1108,8 @@ async function jumpTo(seq) {
     if (!current()) return;
     if (!target) throw Error("原消息暂不可见或已不存在");
     stick.unlock();
-    target.scrollIntoView({ block: "center", behavior: "instant" });
+    target.dispatchEvent(new CustomEvent("vega-select-version", { detail: { seq } }));
+  target.scrollIntoView({ block: "center", behavior: "instant" });
     target.focus({ preventScroll: true });
     scrollTop = root.scrollTop;
     scheduleVirtualSync();
