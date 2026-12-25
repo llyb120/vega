@@ -9,6 +9,7 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
+import { Tools } from "../server/core/tools";
 import { fixturePacket, fixtureReview } from "./model-text-fixture";
 import { readDeliveryVersion, REVIEW_RETRY_KIND, type ReviewRetryPointer } from "../server/core/delivery-versions";
 
@@ -88,8 +89,8 @@ test("completion snapshots the current Bot setting once; later changes and provi
   assert.equal(audits,2);
 });
 
-for(const mode of ["exact","stale","interrupted"] as const)
-test("explicit off-policy retry restores fenced archive without rerunning tools: "+mode, {timeout:30000}, async t=>{
+for(const mode of ["exact","stale","interrupted","reviewed"] as const)
+test("explicit retry restores fenced archive without rerunning tools: "+mode, {timeout:30000}, async t=>{
   const store = await Store.open(":memory:");
   const dir = await mkdtemp(join(tmpdir(), "delivery-retry-original-"));
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
@@ -103,16 +104,40 @@ test("explicit off-policy retry restores fenced archive without rerunning tools:
   const emp=await engine.employee.for((await engine.employee.create({name:"Retry archive",cwd:dir},"owner")).id);
   const actor={source:"ui_control" as const,actorId:"owner"};
   const taskId=(await emp.execute("",{action:"add",kind:"todo",text:"Read the fixture and report the result."})).value.id;
-  let retry=false, turns=0, auditCalls=0, retryRound=0;
+  let retry=false, turns=0, auditCalls=0, retryRound=0, sends=0;
+  if(mode==="reviewed"){
+    const original=Tools.prototype.execute;
+    t.mock.method(Tools.prototype,"execute",async function(this:Tools,...args:Parameters<typeof original>){
+      if(args[0].name==="bash" && args[0].arguments.command==="MOCK_TEST_NOTIFY"){
+        sends++;
+        return {value:{exitCode:0,stdout:"accepted=true; code=0; target=synthetic-room"}};
+      }
+      return original.apply(this,args);
+    });
+  }
   engine.providers.chat=async(_model,_system,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
-    if(scene==="delivery-review"){auditCalls++;return {role:"assistant",text:"Invalid review response"};}
+    if(scene==="delivery-review"){
+      auditCalls++;
+      if (mode==="reviewed" && retry) {
+        const packet=fixturePacket(rows.at(-1)!.text!);
+        const sent=packet.receipts.find((r:any)=>r.ok && r.tool==="bash" && JSON.stringify(r.result).includes("synthetic-room"));
+        assert.ok(sent,"the retry must read the original dispatch receipt");
+        return {role:"assistant",text:["REVIEW\tPASS","BASIS\treceipts","REFS\t"+sent.cite,
+          "FACT\tSynthetic recipient accepted the notification.\t"+sent.cite,"END"].join("\n")};
+      }
+      return {role:"assistant",text:"Invalid review response"};
+    }
     if(retry){
       assert.equal(++turns,1,"retry must not redo work");
-      return {role:"assistant",calls:[{id:"retry-"+(++retryRound),name:"task_complete",arguments:{
+      return {role:"assistant",calls:[{id:"retry-"+(++retryRound),name:"task_complete",arguments:mode==="reviewed"?{
+        summary:"Original summary",evidence:"Original evidence from the source.",files:[path],
+        deliverableRefs:[rows.find(r=>r.role==="assistant" && r.text==="Original complete report.")!.seq!],
+      }:{
         summary:"Incorrect reconstruction",evidence:"Incorrect evidence",deliverableRefs:[],files:[join(dir,"missing.txt")],
       }}]};
     }
-    if(++turns===1)return {role:"assistant",calls:[{id:"read",name:"read",arguments:{path}}]};
+    if(++turns===1)return {role:"assistant",calls:mode==="reviewed"
+      ? [{id:"notify",name:"bash",arguments:{command:"MOCK_TEST_NOTIFY"}},{id:"read",name:"read",arguments:{path}}] : [{id:"read",name:"read",arguments:{path}}]};
     if(turns===2)return {role:"assistant",model:_model.selection,text:"Original complete report.",calls:[{id:"progress",name:"task_progress",arguments:{message:"Draft ready"}}]};
     assert.equal(turns,3);
     const reportRef=rows.find(r=>r.role==="assistant" && r.text==="Original complete report.")!.seq;
@@ -134,8 +159,8 @@ test("explicit off-policy retry restores fenced archive without rerunning tools:
   assert.ok(held.unverifiedDraftVersion);
   assert.ok(auditCalls>0);
   const reviewCount=auditCalls;
-  await writeFile(path,"changed workspace bytes");
-  await emp.control({action:"settings",deliveryReviewEnabled:false},undefined,true,undefined,actor);
+  if (mode!=="reviewed") await writeFile(path,"changed workspace bytes");
+  await emp.control({action:"settings",deliveryReviewEnabled:mode==="reviewed"},undefined,true,undefined,actor);
   const control=await emp.control({action:"answer",id:taskId,text:"重试复核"},undefined,true,undefined,actor);
   assert.equal((await emp.findTask(taskId))!.status,"queued",JSON.stringify(control));
   assert.equal((await emp.findTask(taskId))!.unverifiedDraftVersion,undefined);
@@ -147,7 +172,7 @@ test("explicit off-policy retry restores fenced archive without rerunning tools:
     await store.save(REVIEW_RETRY_KIND,taskId,{...pointer,claim:"crashed-attempt"});
   retry=true;turns=0;
   let done=await run();
-  if(mode!=="exact"){
+  if(mode==="stale" || mode==="interrupted"){
     assert.equal(done.status,"waiting","stale or interrupted archive cannot accept replacement report");
     assert.ok(done.reviewHold?.versionId===prior.id);
     assert.equal(auditCalls,reviewCount);
@@ -164,12 +189,12 @@ test("explicit off-policy retry restores fenced archive without rerunning tools:
     done=await run();
   }
   assert.equal(done.status,"done",JSON.stringify({error:done.error,result:done.result,logs:(await store.messages(done.workSession!)).slice(-4).map(r=>r.text)}));
-  assert.equal(auditCalls,reviewCount);
-  assert.equal(done.deliveryReviewStatus,"skipped_by_setting");
+  assert.equal(auditCalls,reviewCount+(mode==="reviewed"?1:0));
+  assert.equal(done.deliveryReviewStatus,mode==="reviewed"?undefined:"skipped_by_setting");
   assert.equal(done.summary,"Original summary");
   assert.match(done.deliverable || "",/Original complete report/);
   assert.match(done.completion || "",/Original evidence/);
-  assert.equal(done.deliveryVersions!.find(v=>v.id===prior.id)!.status,"unavailable");
+  assert.equal(done.deliveryVersions!.find(v=>v.id===prior.id)!.status,mode==="reviewed"?"final":"unavailable");
   const oldDraft=await readDeliveryVersion(store,emp.employeeId,done,prior.id);
   assert.ok(oldDraft && "text" in oldDraft && oldDraft.text.includes("Original complete report."));
   const oldFile=await readDeliveryVersion(store,emp.employeeId,done,prior.id,"0");
@@ -180,6 +205,10 @@ test("explicit off-policy retry restores fenced archive without rerunning tools:
   assert.equal((await store.files.read(attachment.path!,"owner")).toString(),"original archived bytes");
   const log=await store.messages(done.workSession!);
   assert.equal(log.filter(r=>r.name==="read"&&r.role==="tool").length,1);
+  if(mode==="reviewed"){
+    assert.equal(sends,1,"audit-only retry never replays the synthetic send");
+    assert.equal(log.filter(r=>r.name==="bash"&&r.callId==="notify"&&r.role==="tool").length,1);
+  }
   assert.equal(log.filter(r=>r.callId?.startsWith("retry-")&&r.role==="tool").length,mode==="interrupted"?2:1);
-  assert.equal(await store.object(REVIEW_RETRY_KIND,taskId),undefined,"settled attempt consumes its claim atomically");
+  if (mode!=="reviewed") assert.equal(await store.object(REVIEW_RETRY_KIND,taskId),undefined,"settled off-policy attempt consumes its claim atomically");
 });

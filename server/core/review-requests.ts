@@ -70,6 +70,8 @@ export class ReviewDecisionError extends Error {
 export type ReviewAttempt = {
   section: number; retry: boolean; model?: string; inputChars: number;
   formatIssue?: FormatNote; formatRound?: number;
+  flowCallId?: string;
+  hostDecision?: {basis:"receipts"|"answer"; refCount:number; missingCount:number};
   backup?: true; finishReason?: string; read?: number; readCorrection?: ReadIssue;
   referenceRepair?: true; reducedThinking?: boolean; emptyRecovery?: true; verdict?: "passed" | "gaps";
   outputBudget?: number; outputTokens?: number; failure?: keyof typeof REVIEW_FAILURES; httpStatus?: number;
@@ -257,6 +259,10 @@ export class ReviewRequests {
       },
       emit: (type, data) => {
         if (settled || signal.aborted) return;
+        if (type === "review_flow_call_id" && typeof data === "string" && /^[a-zA-Z0-9_-]{1,160}$/.test(data)) {
+          attempt.flowCallId ??= data;
+          return;
+        }
         if (type === "review_finish" && typeof data === "string" && data) {
           attempt.finishReason = FINISH_REASONS.has(data) ? data : "other";
           return;
