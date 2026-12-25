@@ -594,8 +594,26 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
     "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats", "deliveryVersions", "interimDelivery", "stepOutputCount",
     "continuousDelivery", "hasReviewDraft", "reportOmitted", "artifactVersion", "requirement", "requirementAlignment", "creatorId", "creatorName", "tag",
   ];
+  // The caller has already applied requirementView with the BOT's live
+  // alignment setting and the requested detail/summary scope. Share only
+  // the audience-facing fields of those stored versions, not raw chat sources
+  // or internal planner/worker state that might be present on a persisted row.
+  const versionFields = [
+    "goal", "finding", "constraints", "assumptions", "acceptance",
+    "counterexample", "preview", "change", "question",
+  ];
+  const requirementHistory = Array.isArray(task.requirementHistory) ? task.requirementHistory.flatMap(version =>
+    version && Number.isSafeInteger(version.version) && Number.isSafeInteger(version.revision) && Number.isFinite(version.at) ? [{
+      version: version.version, revision: version.revision, at: version.at,
+      ...Object.fromEntries(versionFields.filter(k => typeof version[k] === "string").map(k => [k, version[k]])),
+    }] : []) : [];
   return {
     ...Object.fromEntries(fields.filter(k => k in task).map(k => [k, task[k]])),
+    ...(requirementHistory.length > 0 && {
+      requirementHistory,
+      revision: Number.isSafeInteger(task.revision) ? task.revision : 0,
+      ...(task.supplementPending === true && { supplementPending: true }),
+    }),
     ...(reviewable && { partialReport: {
       kind: draft.kind, unverifiedVersion: draft.unverifiedVersion, text: draft.text,
       summary: draft.summary, caveats: draft.caveats, refs: draft.refs,
