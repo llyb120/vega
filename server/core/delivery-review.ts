@@ -12,7 +12,8 @@ import {
   browserMatches, gapExcerpts, citedSources, receiptNamespaces, isSource, linkEvidence, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, type ReviewFile,
 } from "./delivery-evidence";
 import { recoverVerdict } from "./review-verdict";
-import { ReviewWindow, REVIEW_SESSION_RULES, READ_GUIDE, canReadMore, type ReadBudget } from "./review-session";
+import { ReviewWindow, REVIEW_SESSION_RULES, READ_GUIDE, canReadMore, safeReadCheckpoint, type ReadBudget, type ReadCheckpoint } from "./review-session";
+import { ReviewEvidenceCatalog } from "./review-evidence-query";
 import { ReviewDecisionError, ReviewRequests, type ReviewRequest, type ReviewAttempt } from "./review-requests";
 import { CITATION_RULE, CITATION_TEXT_RULE, ReviewReferences } from "./review-references";
 import { renderModelText, usesModelText } from "./model-protocol";
@@ -1168,8 +1169,14 @@ export class DeliveryReview {
     // original strict meaning. A phase projection never becomes a receipt.
     const mainSources = new Set(proofs.filter(isSource).flatMap(p=>[p.ref,...(p.completedFor||[])]));
     const invalidMain = [...authoredMainRefs].filter(n=>!mainSources.has("main#"+n)&&!phaseRefs.aliases.has("main#"+n));
+    const queryCatalog=new ReviewEvidenceCatalog(this.store,raw,this.redact,this.signal,
+      [{session:this.session,rows:recent},...entries.flatMap(e=>e?[{session:e.stage,rows:e.stageRows}]:[])],
+      proofs.filter(p=>!scopedSources.has(p.ref.split("#")[0])&&!p.temporaryStylePatch&&!p.offlineSandbox),delivery.files);
+    // The index opens host capture manifests only; full evidence chunks stay
+    // on disk until a READ/FIND or final cited-source integrity check.
+    if(!localOnly)await queryCatalog.initialize();
     const currentSources = async () => {
-      if (taskFence(task) !== expectedTask || !await phaseRefs.current()) return false;
+      if (taskFence(task) !== expectedTask || !await phaseRefs.current() || !await queryCatalog.current()) return false;
       const record = await this.store.employeeTask(task.id);
       if (record?.employee !== persistedTask?.employee ||
           (record && taskFence(record.task)) !== expectedPersisted) return false;
@@ -1213,7 +1220,7 @@ export class DeliveryReview {
     const observationKeys = new Map<Proof, string>();
     const fingerprints = new Map(proofs.map(p => {
       const { ref, receivedAt, completedFor, ...content } = p;
-      const observation = digest([ref.split("#")[0], content, raw.get(p), identity.get(ref)]);
+      const observation = digest([ref.split("#")[0], content, raw.get(p), identity.get(ref),queryCatalog.identity(p)]);
       if (p.ok) observationKeys.set(p, observation);
       return [p, digest([observation, ref, receivedAt, completedFor])] as const;
     }));
@@ -1227,7 +1234,7 @@ export class DeliveryReview {
     const repeatScope = digest([goalKey, context, [...known].sort()]);
     const withReceiptScope = (decision: Decision) => ({ ...decision, repeatScope, receiptScopeCurrent: currentSources,...aliasMetadata });
     const identical = previous?.evidence === key && previous.proposal === proposal;
-    if (identical && previous.decision.passed) return withReceiptScope(previous.decision);
+    if (identical && previous.decision.passed && await queryCatalog.verifyReferences(previous.decision.refs)) return withReceiptScope(previous.decision);
     const body = bodyClaims(delivery);
     const original = [body, delivery.summary.trim()].filter(Boolean).join("\n");
     const fileKey = digest(delivery.files.map(f => [f.name, f.sha256]));
@@ -1370,7 +1377,7 @@ export class DeliveryReview {
     const helperReceipts = selected.filter(p => scratchUses.has(p) || plannedRefs.has(p.ref) ||
       (p.pinnedGit && plannedChecks.some(c => c.commit === p.pinnedGit?.commit)));
     const covered = selected.filter(p => p.covers?.length).slice(-8);
-    const files = delivery.files.slice(0, 24).map(({ reviewPath, report, ...file }) => {
+    const files = delivery.files.slice(0, 24).map(({ reviewPath, report, queryText, ...file }) => {
       // A full text report is already reviewed losslessly in proposal.body.
       // Keep a small cross-section preview. CSV and preview-only files still
       // need their original allowance because they have no separate section.
@@ -1433,7 +1440,7 @@ export class DeliveryReview {
       if (await currentSources()) await this.saveProgress(progressKey, progress, orderedPasses());
     });
     const answerOnly = large && !needsProof && !proofs.length && !unresolved.length && !delivery.prospectivePartial;
-    const proofIndex = new Map(selected.map(p => [p.ref, p]));
+    const proofIndex = new Map(proofs.map(p => [p.ref, p]));
     // Preserve only host-validated progress across page boundaries. Previous
     // R labels, raw assistant text and old snapshots must not become evidence.
     const initialHistory: Message[] = priorGaps?.length ? [
@@ -1441,7 +1448,7 @@ export class DeliveryReview {
       { role: "assistant", text: this.redact.text(priorGaps.join("\n")).slice(0, 2000) },
     ] : [];
     const snapshotPages = parts.map((p, i) => ({ page: "P" + (i + 1), file: p.file || "正文" }));
-    const useSession = resume ? !!resume.budget : split || parts.length > 1 || selected.length > 24 ||
+    const useSession = resume ? !!resume.budget : split || parts.length > 1 || selected.length > 24 || queryCatalog.hasExpanded() || queryCatalog.files().length>0 ||
       selected.some(p => (raw.get(p)?.length || 0) > 8192);
     const modelText = usesModelText(this.session);
     // Only an identical question with a receipt-backed gap in the final page
@@ -1697,6 +1704,11 @@ export class DeliveryReview {
       const issued = new Set(slots.map(row => row.ref));
       for (const p of samples) if (!issued.has(p.ref)) slots.push({ ref: p.ref, ok: p.ok });
       const citations = new ReviewReferences(slots, sources,phaseRefs.aliases);
+      const readCheckpointKind="review-evidence-checkpoint:"+this.session.id;
+      const readCheckpointKey=digest(["review-query-v2",this.reviewerKey,modelText,goalKey,proposal,index,digest([body,file]),
+        group.map(p=>fingerprints.get(p)),sourceCuts]);
+      const savedReadCheckpoint=useSession&&this.session.asyncCoordinator ? await this.store.object<ReadCheckpoint>(readCheckpointKind,readCheckpointKey).catch(()=>undefined) : undefined;
+      const readCheckpoint=safeReadCheckpoint(savedReadCheckpoint,this.redact);
       const input = this.redact.value({
         ...(phaseRefs.mappings.length && {receiptAliases:phaseRefs.mappings,
           receiptAliasGuide:"仅这些宿主精确映射可用。projection 为主会话旧引用（m00042 同 main#42）；ref 为真实原始专家工具回执。READ 直接使用 ref，判定引用该回执发放的 cite；不能把专家投影摘要当作证明。"}),
@@ -1710,6 +1722,8 @@ export class DeliveryReview {
         }}),
         ...(useSession && { snapshot: {
           pages: parts.length, receipts: group.length, readGuide: READ_GUIDE,
+          ...(queryCatalog.files().length&&{attachmentDirectory:queryCatalog.files()}),
+          ...(readCheckpoint?.ranges.length&&{retrievalCheckpoint:{ranges:readCheckpoint.ranges.length,last:readCheckpoint.ranges.slice(-8),notes:readCheckpoint.notes.slice(-8),instruction:"上次中断前已读范围和短引仅供继续查询，没有通过判定。可 LIST READS 0 或重读具体原文。"}}),
           ...(split && { crossGroupGuide: "FIND 可补读本帧另一分组合法原始回执。匹配 requestParameter 仅为请求参数（target/requestedUrls），不能证明请求成功；需核对同条回执实际 result。observedPageUrl 为此前实见页面线索，不替代本次结果。用返回的 cite 引用，其他分组选段不能替代本组验证。" }),
           ...(background.length && { background, backgroundRule: "目录预览不可作证。涉及结论或冲突时用 READ 加 ref 和偏移量补读原文，再引用返回的 cite。" }),
           directory: snapshotPages.slice(Math.max(0, index - 3), index + 5),
@@ -1831,15 +1845,16 @@ export class DeliveryReview {
       // A previous success only covers the same review question and source
       // material. Refresh the real evidence and validate each ref on every run.
       const sectionKey = resumable ? digest([REVIEW_SESSION_RULES, modelText ? DELIVERY_REVIEW_TEXT_RULES : DELIVERY_REVIEW_RULES, this.reviewerKey, goalKey, sourceCuts, index, jobs.length,
-        { ...input, priorGaps: undefined, revisionRule: undefined },
+        { ...input, priorGaps: undefined, revisionRule: undefined, ...(input.snapshot&&{snapshot:{...input.snapshot,retrievalCheckpoint:undefined}}) },
         delivery.files.map(f => [f.name, f.sha256]), (split ? selected : group).map(p => fingerprints.get(p))]) : undefined;
       // Cross-page reads also bind the decision to the entire proposal.
-      const hit = sectionKey && !(large && index === tail) && saved.find(s =>
+      let hit = sectionKey && !(large && index === tail) && saved.find(s =>
         s.index === index && s.digest === sectionKey && (!s.whole || s.whole === proposal) &&
         (s.answer ? answerOnly : s.refs.every(ref => {
           const proof = proofIndex.get(ref);
           return proof?.ok;
         }) && s.refs.some(ref => isSource(proofIndex.get(ref)!) && (!split || browser(proofIndex.get(ref)!) === pageGroup))));
+      if(hit&&!await queryCatalog.verifyReferences(hit.refs))hit=undefined;
       const refusalDigest = sectionKey && digest(["section-refusal-v1", sectionKey, key, proposal, goalKey, [...this.redact.values].sort()]);
       const rejected = refusalDigest && !reopened && !incremental && progress?.rejected?.find(r =>
         r.index === index && r.digest === refusalDigest && r.refs.every(ref => proofIndex.get(ref)?.ok) &&
@@ -1861,10 +1876,15 @@ export class DeliveryReview {
       const aliasTargets=new Set(phaseRefs.aliases.values());
       const crossGroup=[...new Set([
         ...(split ? selected.filter(p => browser(p) !== pageGroup && eligible(p) && !p.temporaryStylePatch && !p.offlineSandbox) : []),
+        ...(delta ? proofs.filter(p=>!group.includes(p)&&eligible(p)&&!p.temporaryStylePatch&&!p.offlineSandbox) : []),
         ...proofs.filter(p=>aliasTargets.has(p.ref)&&!group.includes(p)&&eligible(p)&&!p.temporaryStylePatch&&!p.offlineSandbox),
       ])];
       const window = useSession && !hit ? new ReviewWindow(parts, resume ? proofs : group, raw, this.redact, include,
-        resume?.history ?? historyFor(index, start), modelText, currentSources, resume?.budget,crossGroup,phaseRefs.aliases) : undefined;
+        resume?.history ?? historyFor(index, start), modelText, currentSources, resume?.budget,crossGroup,phaseRefs.aliases,
+        {catalog:queryCatalog,checkpoint:readCheckpoint,persist:async state=>{
+          if(!this.session.asyncCoordinator||!await currentSources())return;
+          await this.store.save(readCheckpointKind,readCheckpointKey,state).catch(()=>{});
+        }}) : undefined;
       const packet = resume ? {
         recheck: input.recheck, previousRefs: input.previousRefs, newRefs: input.newRefs,
         receipts: input.receipts,
@@ -1924,6 +1944,8 @@ export class DeliveryReview {
             remember: history => { continuation = { history, slots, budget: window?.budget }; },
           } : undefined);
       this.signal.throwIfAborted();
+      if(parsed.passed&&!await queryCatalog.verifyReferences(parsed.refs))
+        throw new ReviewDecisionError("invalid_refs");
       if (!(await currentSources())) throw new ReviewDecisionError("invalid_scope");
       let decision = this.redact.value(parsed);
       // A cancelled stage by itself cannot prove remaining work. Retain verified items
@@ -2072,6 +2094,7 @@ export class DeliveryReview {
         decision.approvedMemories = delivery.memoryCandidates.filter(m =>
           results.every(r => r.basis === "receipts" && r.approvedMemories?.includes(m.id))).map(m => m.id);
       }
+      if (decision.passed&&!await queryCatalog.verifyReferences(decision.refs))return withReceiptScope({passed:false,basis:"receipts",refs:[],missing:["原始证据归档已缺失、变更或无法核实，请重新取得授权证据，不得使用旧回执。"]});
       if (!(await currentSources())) return changedContext();
       this.signal.throwIfAborted();
       // A validated quote can guide editing, never waive work. Surface only
