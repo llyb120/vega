@@ -178,9 +178,9 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
     preview: { title: "优化报告预览", url: "/preview/opt" },
     deliverableFiles: [{ name: "benchmark.csv", size: 128, mime: "text/csv", blobId: "blob-" + "a".repeat(32) }],
     stepOutputs: [
-      { step: 3, label: "产出详版调研报告（含基线耗时量化证据）", explicitLabel: true, at: 1000, text: "### 调研基线\n\n**STEP3_V1_CONTENT**" },
-      { step: 4, label: "产出详版测试用例设计（每条含前置条件/操作步骤/预期结果）", explicitLabel: true, at: 2000, text: "### 测试用例\n\n**STEP4_MARKER_CONTENT**" },
-      { step: 3, label: "产出详版调研报告（含基线耗时量化证据）", explicitLabel: true, at: 3000, text: "### 调研基线修订\n\n**STEP3_V2_CONTENT**" },
+      { step: 3, label: "产出详版调研报告（含基线耗时量化证据）", explicitLabel: true, revisionFamily:"fixture-frame", at: 1000, text: "### 调研基线\n\n**STEP3_V1_CONTENT**" },
+      { step: 4, label: "产出详版测试用例设计（每条含前置条件/操作步骤/预期结果）", explicitLabel: true, revisionFamily:"fixture-frame", at: 2000, text: "### 测试用例\n\n**STEP4_MARKER_CONTENT**" },
+      { step: 3, label: "产出详版调研报告（含基线耗时量化证据）", explicitLabel: true, revisionFamily:"fixture-frame", at: 3000, text: "### 调研基线修订\n\n**STEP3_V2_CONTENT**" },
     ],
   };
   const summaryTask = { ...fullTask, stepOutputs: undefined };
@@ -200,9 +200,9 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
     canControl: true,
     createdAt: now - 50000,
     stepOutputs: [
-      { step: 1, label: "初版口径核对", explicitLabel: true, at: 100, text: "**GRP_STEP1_BODY**" },
-      { step: 2, label: "终版验收清单", explicitLabel: true, at: 200, text: "**GRP_STEP2_V1_BODY**" },
-      { step: 2, label: "终版验收清单", explicitLabel: true, at: 201, text: "**GRP_STEP2_V2_BODY**" },
+      { step: 1, label: "初版口径核对", explicitLabel: true, revisionFamily:"fixture-frame", at: 100, text: "**GRP_STEP1_BODY**" },
+      { step: 2, label: "终版验收清单", explicitLabel: true, revisionFamily:"fixture-frame", at: 200, text: "**GRP_STEP2_V1_BODY**" },
+      { step: 2, label: "终版验收清单", explicitLabel: true, revisionFamily:"fixture-frame", at: 201, text: "**GRP_STEP2_V2_BODY**" },
     ],
   };
 
@@ -429,11 +429,11 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
 
         // Upgrade to explicit-label artifacts and verify diff pairing + exact index 0 targeting
         histTask.stepOutputs = [
-          { step: 1, label: '详版调研报告', explicitLabel: true, at: 1000, text: '# 详版调研报告\\n第一行不变\\n旧口径：不限跨度' },
-          { step: 1, label: '详版调研报告', explicitLabel: true, at: 2000, text: '# 详版调研报告\\n第一行不变\\n新口径：最多 1 年（v2）' },
-          { step: 1, label: '详版测试用例', explicitLabel: true, at: 3000, text: '# 详版测试用例\\nTC-01' },
-          { step: 1, label: '详版改动方案', explicitLabel: true, at: 4000, text: '# 详版改动方案\\nDownloadPage.tsx' },
-          { step: 1, label: '详版调研报告', explicitLabel: true, at: 5000, text: '# 详版调研报告\\n第一行不变\\n最终口径：2024-10-11 且跨度 1 年（v3）' },
+          { step: 1, label: '详版调研报告', explicitLabel: true, revisionFamily:"fixture-frame", at: 1000, text: '# 详版调研报告\\n第一行不变\\n旧口径：不限跨度' },
+          { step: 1, label: '详版调研报告', explicitLabel: true, revisionFamily:"fixture-frame", at: 2000, text: '# 详版调研报告\\n第一行不变\\n新口径：最多 1 年（v2）' },
+          { step: 1, label: '详版测试用例', explicitLabel: true, revisionFamily:"fixture-frame", at: 3000, text: '# 详版测试用例\\nTC-01' },
+          { step: 1, label: '详版改动方案', explicitLabel: true, revisionFamily:"fixture-frame", at: 4000, text: '# 详版改动方案\\nDownloadPage.tsx' },
+          { step: 1, label: '详版调研报告', explicitLabel: true, revisionFamily:"fixture-frame", at: 5000, text: '# 详版调研报告\\n第一行不变\\n最终口径：2024-10-11 且跨度 1 年（v3）' },
         ];
         await nextTick();
         const expNodes = [...timelineHost.querySelectorAll('.task-artifacts-pane .step-outputs .version-entry')];

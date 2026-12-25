@@ -1,3 +1,4 @@
+import { stepRevisionDisplay } from "./step-revision-display";
 import { projectChatSticker } from "../../shared/employee-stickers";
 import { check } from "./auth";
 import { BOT_ARCHIVE, BOT_SHARE, botMigration, migrationForGroup, type Archive, type MigratedGrant } from "./bot-group-migration";
@@ -573,7 +574,7 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
       summary: draft.summary, caveats: draft.caveats, refs: draft.refs,
       files: draft.files?.map(({ name, url, mime, size }: FileRef) => ({ name, url, mime, size })),
     } }),
-    ...(task.stepOutputs && { stepOutputs: task.stepOutputs.map(({ step, label, explicitLabel, text, files, preview, at }: any) => ({ step, label, ...(explicitLabel ? { explicitLabel: true } : {}), text, files, preview, at })) }),
+    ...(task.stepOutputs && { stepOutputs: task.stepOutputs.map((output:any) => ({ step:output.step, label:output.label, ...(output.explicitLabel ? { explicitLabel: true } : {}), ...stepRevisionDisplay(task,output), text:output.text, files:output.files, preview:output.preview, at:output.at })) }),
     canControl: writable, canApprove: writable, canDecideFinalOffer: writable, isOwner: false,
     canViewBrowser: browser, canOperateBrowser: writable && browser, canSubmitCredential: false,
   };

@@ -322,6 +322,7 @@ async function openStep() {
       view: "artifacts",
       ...(out?.step != null ? { step: out.step } : {}),
       ...(out?.label ? { label: out.label } : {}),
+      ...(out?.revisionFamily&&{revisionFamily:out.revisionFamily}),
       ...(Number.isSafeInteger(out?.index) && out.index >= 0 ? { index: out.index } : {}),
       ...(Number.isSafeInteger(out?.at) && out.at > 0 ? { at: out.at } : {}),
     });
