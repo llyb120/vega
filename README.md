@@ -117,7 +117,7 @@ docker run -d --name vega --shm-size=1g \
 | provider | OpenAI Chat Completions、Responses、Anthropic Messages；多工具分片、原生参数、厂商 thinking 格式、签名思考/无签名重试、缓存断点、图片历史、输出预算、代理动态切换 |
 | Responses | 每会话 4 scope / 总计 512 的 30 分钟 continuation 缓存、前缀/认证指纹、lease 防旧请求覆盖、无效 previous_response_id 仅完整重试一次、场景/压缩后重置；普通跨轮保留原生推理状态，`store:false` 回放不携带上游 item ID |
 | 本地订阅 | CodeBuddy、WorkBuddy、Devin 原生接入，及 Codex / Claude Code 只读 CLI 订阅或自定义 API；不是用通用 API 地址冒充专有协议 |
-| 场景 / Stage | 场景在同一会话切模型、显式 caller follow-up；普通聊天结束/失败恢复原场景，热心市民在同一任务中保留编码场景。Stage 独立历史，每轮引用来源的用户提示词和结论 |
+| 场景 / Stage | 场景在同一会话切模型、显式 caller follow-up；普通聊天结束/失败恢复原场景，热心市民的编码任务由主执行模型完成，不切换独立编码阶段。Stage 独立历史，每轮引用来源的用户提示词和结论 |
 | 上下文 | 自动摘要与 billion-context/acp-kernel 风格 ACP；摘要沿用用户语言，保留决策理由、否决方案、未验证风险与执行证据，归并摘要时也不混淆计划与成功；稳定原子单元引用、45%/75% 压力/增长提醒、T1/T2/T3 精炼、92%/输入硬上限应急截断与机械轮廓、provider usage 实测锚点；原文/嵌套账本可逆，fork 复制账本但隔离状态 |
 | 内置命令 | `/skill:name`、`/plan`、`/easy`、`/setup`、`/stage`；SQLite 配置虚拟路径有当轮显式授权/修改分区约束 |
 | 工具 | read / bash / edit / write（路径用绝对路径；命令也可在同一次调用中先 cd 到绝对路径）、同会话持久 MCP 渐进发现、Chrome、employee。**不提供 Polaris / Jianlai** |
@@ -147,7 +147,7 @@ docker run -d --name vega --shm-size=1g \
       }
     }
   },
-  "scenes": {"lightweight": ["openai/gpt-4.1"], "coding": ["openai/gpt-4.1"], "computer": ["openai/gpt-4.1"]},
+  "scenes": {"lightweight": ["openai/gpt-4.1"], "scheduler_main": ["openai/gpt-4.1"], "computer": ["openai/gpt-4.1"]},
   "contextMode": "acp",
   "mcp": {},
   "image": {"baseURL": "", "apiKey": "", "models": []}

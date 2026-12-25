@@ -4,11 +4,11 @@ import { computed, ref, watch } from "vue";
 import { stripUserPrefix } from "../../shared/user-config";
 const props = defineProps({ api: Function, config: Object, models: Array, personal: Boolean });
 const emit = defineEmits(["saved", "error", "notice", "open-providers"]);
-const executor = ref("model");
+const executor = ref("model"), inheritCli = ref(true);
 const busy = ref(false),
   reuseAdmin = ref(true),
-  sceneModes = ref({ lightweight: "inherit", coding: "inherit", computer: "inherit", ui_polish: "inherit", scheduler_main: "override", planner: "override", verifier: "override", audit: "override" }),
-  choices = ref({ lightweight: [], coding: [], computer: [], ui_polish: [], scheduler_main: [], planner: [], verifier: [], audit: [] });
+  sceneModes = ref({ lightweight: "inherit", computer: "inherit", ui_polish: "inherit", scheduler_main: "override", planner: "override", verifier: "override", audit: "override" }),
+  choices = ref({ lightweight: [], computer: [], ui_polish: [], scheduler_main: [], planner: [], verifier: [], audit: [] });
 const schedulerRoles = {
   scheduler_main: ["主执行模型", "在一个长程会话内完成编码、测试和交付。留空沿用沟通与任务起步模型。", "管理员未单独配置（沿用沟通与任务起步模型）· 可切换为「使用我的模型」"],
   planner: ["规划器", "为编码任务制定实现方案和验收标准。留空沿用主执行模型。", "管理员未单独配置（沿用主执行模型）· 可切换为「使用我的模型」"],
@@ -19,7 +19,6 @@ const modelLabel = (label) => label.endsWith("模型") ? label : label + "模型
 const maxSceneModels = (key) => key === "audit" ? 2 : Infinity;
 const scenes = computed(() => [
   ["lightweight", "沟通与任务起步"],
-  ["coding", "编码"],
   ["computer", "浏览器操作"],
   ["ui_polish", "UI 视觉精调"],
   ...Object.entries(schedulerRoles).map(([key, [label]]) => [key, label]),
@@ -112,7 +111,7 @@ const incomplete = computed(() =>
         if (reuseAdmin.value || sceneModes.value[key] !== "override") return false;
         return !optionalScene(key) && !choices.value[key].some((row) => row.model);
       }
-      return !optionalScene(key) && !(key === "coding" && executor.value !== "model") && !choices.value[key].some((row) => row.model);
+      return !optionalScene(key) && !choices.value[key].some((row) => row.model);
     })
     .map(([, label]) => label),
 );
@@ -120,7 +119,7 @@ watch(
   () => [props.config, props.personal],
   () => {
     if (props.personal) {
-      executor.value = "model";
+      inheritCli.value = props.config?.inheritCodingExecutor ?? (props.config?.scenes?.coding?.mode !== "override");
       reuseAdmin.value = props.config?.reuseAdmin !== false;
       const nextModes = {};
       const nextChoices = {};
@@ -213,7 +212,7 @@ async function save() {
         emit("error", "以下自定义场景尚未选择个人模型，请选择模型或切换为「复用管理员配置」：" + incomplete.value.join("、"));
         return;
       }
-      const allInherit = scenes.value.every(([key]) => sceneModes.value[key] !== "override");
+      const allInherit = inheritCli.value && scenes.value.every(([key]) => sceneModes.value[key] !== "override");
       const auditMode = sceneModes.value.audit === "override" ? "override" : "inherit";
       const scenesPayload = {
         ...Object.fromEntries(
@@ -237,6 +236,7 @@ async function save() {
       };
       const saved = await props.api("/me/config", "POST", {
         reuseAdmin: allInherit,
+        inheritCodingExecutor: inheritCli.value,
         scenes: scenesPayload,
       });
       emit("saved", saved);
@@ -273,7 +273,7 @@ async function save() {
     <div class="card-head row">
       <div>
         <h3>{{ personal ? "我的场景模型" : "场景模型" }}</h3>
-        <p class="hint">{{ personal ? "支持按场景使用你的个人模型，或随时一键复用管理员配置。" : "轻量与浏览器场景使用模型；编码场景也可以直接交给工作区所在端的 CLI。" }}</p>
+        <p class="hint">{{ personal ? "支持按场景使用你的个人模型，或随时一键复用管理员配置。" : "设置沟通、任务主控与各专家使用的模型。编码任务由主控负责，规划器提供方案，验证器核对实现。" }}</p>
       </div>
       <button class="primary sm" :disabled="busy" @click="save">保存场景</button>
     </div>
@@ -306,7 +306,7 @@ async function save() {
         <header>
           <div class="scene-title">
             <h4>{{ label }}</h4>
-            <span v-if="!personal" class="hint">{{ key === 'coding' && executor !== 'model' ? '外部 CLI' : choices[key].filter((row) => row.model).length ? choices[key].filter((row) => row.model).length + ' 个模型' : emptySceneBadge(key) }}</span>
+            <span v-if="!personal" class="hint">{{ choices[key].filter((row) => row.model).length ? choices[key].filter((row) => row.model).length + ' 个模型' : emptySceneBadge(key) }}</span>
             <span v-else class="hint">{{ isInheriting(key) ? '复用管理员' : choices[key].filter((row) => row.model).length ? choices[key].filter((row) => row.model).length + ' 个个人模型' : (optionalScene(key) ? emptySceneBadge(key) : '未选模型') }}</span>
           </div>
           <div v-if="personal" class="mode-switch" role="group" :aria-label="modelLabel(label) + '来源'">
@@ -330,9 +330,8 @@ async function save() {
         </header>
         <p v-if="schedulerRoles[key]" class="hint">{{ schedulerRoles[key][1] }}</p>
         <p v-else-if="key === 'lightweight'" class="hint">新任务与沟通会话从这里起步；留空则无法运行。</p>
-        <p v-else-if="key === 'coding'" class="hint">实际进入编码工作时才升级；后续按需求继续编码或回到轻量，原任务历史不变。</p>
         <p v-else-if="key === 'computer'" class="hint">仅显示支持图片的模型；留空则无法启动浏览器执行。</p>
-        <p v-else-if="key === 'ui_polish'" class="hint">可选：用于前端界面样式、布局与视觉调优/核验（仅显示支持图片的模型）；留空时自动回退到支持图片的编码模型或浏览器模型。</p>
+        <p v-else-if="key === 'ui_polish'" class="hint">可选：用于前端界面样式、布局与视觉调优/核验（仅显示支持图片的模型）；留空时依次尝试支持图片的主执行模型、沟通与任务起步模型、浏览器模型。</p>
 
         <template v-if="isInheriting(key)">
           <p v-if="adminSceneReady[key] === true" class="opaque-status ok">
@@ -350,13 +349,11 @@ async function save() {
         </template>
 
         <template v-else>
-          <label v-if="!personal && key === 'coding'">执行方式 <select v-model="executor"><option value="model">Vega 模型</option><option value="codex">Codex CLI</option><option value="antigravity">Antigravity CLI（反重力）</option></select></label>
-          <p v-if="!personal && key === 'coding' && executor !== 'model'" class="hint">请在工作区所在机器安装并登录 {{ executor === 'codex' ? 'codex' : 'agy' }}，加入执行账号的 PATH。编码交接会发送给该 CLI；不会自动切换设备或回退到模型。</p>
           <div v-if="personal && !entries.length" class="personal-empty-models">
             <span class="hint">{{ schedulerRoles[key] ? "你还没有配置个人服务商模型；此角色留空时按默认规则回退，也可添加个人服务商或切回「复用管理员配置」。" : "你还没有配置个人服务商模型。请先添加个人服务商并获取模型，或切回「复用管理员配置」。" }}</span>
             <button type="button" class="sm" @click="emit('open-providers')"><Icon name="server" :size="13" />前往「我的服务商」</button>
           </div>
-          <template v-else-if="key !== 'coding' || executor === 'model'">
+          <template v-else>
             <ol class="scene-rows">
               <li v-for="(selection, n) in choices[key]" :key="n" class="scene-row">
                 <span class="scene-rank">{{ n + 1 }}</span>
@@ -379,11 +376,23 @@ async function save() {
             <button v-if="choices[key].length < maxSceneModels(key)" type="button" class="sm ghost add-model" @click="choices[key].push({ model: '' })"><Icon name="plus" :size="14" />{{ choices[key].length ? "备用模型" : "选择模型" }}</button>
           </template>
         </template>
+        <details v-if="key === 'scheduler_main'" class="cli-option">
+          <summary>外部编码 CLI（可选）</summary>
+          <template v-if="!personal">
+            <label>编码工具 <select v-model="executor" aria-label="外部编码 CLI"><option value="model">不使用，由主控实现</option><option value="codex">Codex CLI</option><option value="antigravity">Antigravity CLI</option></select></label>
+            <p class="hint">选择后可在工作区所在端调用已安装并登录的 CLI。它只负责实现，不替换主执行模型、规划器或验证器。</p>
+          </template>
+          <p v-else-if="reuseAdmin" class="hint">当前随管理员配置。切换为自定义配置后可单独停用外部 CLI。</p>
+          <label v-else><input type="checkbox" v-model="inheritCli" /> 允许使用管理员配置的外部 CLI</label>
+        </details>
       </article>
     </div>
   </section>
 </template>
 <style scoped>
+.cli-option { margin-top: 10px; }
+.cli-option summary { cursor: pointer; }
+.cli-option[open] summary { margin-bottom: 8px; }
 .callout { margin-bottom: 14px; }
 .reuse-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-2); }
 .reuse-banner.ok { border-color: color-mix(in srgb, var(--ok) 35%, var(--border)); background: color-mix(in srgb, var(--ok-soft) 55%, var(--surface)); }

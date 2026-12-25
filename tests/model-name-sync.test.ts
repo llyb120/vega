@@ -68,7 +68,7 @@ test("real directory display names are not inferred from version numbers; both r
   const system=await catalog.list(cfg);
   assert.ok(system.some(row=>row.id==="x/"+d && row.name==="Flash"));
   assert.ok(system.some(row=>row.id==="x/"+o && row.name==="Old model"));
-  const personal=await catalog.listUserModels({provider:{x:p},scenes:{coding:["user:x/"+d+"/variant/high"]}},"fixture");
+  const personal=await catalog.listUserModels({provider:{x:p},scenes:{scheduler_main:["user:x/"+d+"/variant/high"],coding:["user:x/"+o]}},"fixture");
   assert.ok(personal.some(row=>row.id==="user:x/"+d && row.name==="Flash"));
   const resolved=await catalog.resolve(cfg);
   assert.equal(resolved.id,d);

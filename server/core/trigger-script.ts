@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import { check } from "./auth";
-import { externalCoding, sceneModels } from "./config";
+import { mainExecutionModels } from "./config";
 import { redactModelForViewer, sanitizeOpaqueProviderError } from "./user-config";
 import type { Engine } from "./engine";
 import type { Message } from "./store";
@@ -1204,11 +1204,8 @@ export async function generateTriggerScript(
 
   const isAdmin = await engine.isAdminUser(userId);
   const config = await engine.configForUser(userId);
-  let selections = sceneModels(config, "coding").filter(Boolean);
-  if (!selections.length && externalCoding(config)) {
-    selections = sceneModels(config, "lightweight").filter(Boolean);
-  }
-  check(selections.length > 0, 400, "请先在「设置 → 场景模型」中配置编码模型");
+  const selections = mainExecutionModels(config);
+  check(selections.length > 0, 400, "请先在「设置 → 场景模型」中配置主执行模型或沟通与任务起步模型");
 
   const payload: Record<string, unknown> = { requirement: prompt };
   if (typeof input.name === "string" && input.name.trim()) payload.triggerName = input.name.trim().slice(0, 80);
@@ -1246,7 +1243,7 @@ export async function generateTriggerScript(
             );
             continue;
           }
-          throw Error("编码模型未返回有效的 JS 脚本");
+          throw Error("脚本生成模型未返回有效的 JS 脚本");
         }
         const issue = await verifyGeneratedScript(runtime, extracted.script, dryRunHttp);
         if (!issue) {
@@ -1273,5 +1270,5 @@ export async function generateTriggerScript(
   if (!isAdmin && lastError && !isTokenBudgetTrippedError(lastError) && typeof lastError === "object" && (lastError as any).providerScope === "system") {
     throw Error(sanitizeOpaqueProviderError(lastError, "system", false));
   }
-  throw lastError || Error("编码模型生成脚本失败，请稍后重试");
+  throw lastError || Error("生成脚本失败，请稍后重试");
 }

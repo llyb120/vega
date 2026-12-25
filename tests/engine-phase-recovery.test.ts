@@ -30,7 +30,8 @@ async function createPhaseTestEngine() {
     model: "",
     scenes: {
       lightweight: ["p/light"],
-      coding: ["p/code"],
+      coding: ["p/retired"],
+      scheduler_main: ["p/code"],
       planner: ["p/light"], verifier: ["p/light"],
       computer: ["p/vision"],
       ui_polish: ["p/vision"],
@@ -64,18 +65,18 @@ async function createPhaseTestEngine() {
   return { engine, store, config };
 }
 
-test("disabling coding during a run retains its offered schema but refuses to dispatch the frozen tool", async t => {
+test("disabling the browser scene during a run retains its offered schema but refuses to dispatch the frozen tool", async t => {
   const {engine, store, config} = await createPhaseTestEngine();
   t.after(async () => { await engine.close(); await store.close(); });
   const parent = await store.newSession({scene:"lightweight", model:"p/light"});
   let calls = 0;
   engine.providers.chat = async (_m, _s, rows, tools, _sig, _emit, key) => {
-    assert.equal(key, parent.id); assert(tools.some(t => t.name === "code_agent"));
+    assert.equal(key, parent.id); assert(tools.some(t => t.name === "browser_agent"));
     if (++calls === 1) {
-      await store.put("config", {...config, scenes:{...config.scenes, coding:[]}});
+      await store.put("config", {...config, scenes:{...config.scenes, computer:[]}});
       return {role:"assistant", calls:[{id:"inspect",name:"context_budget",arguments:{}}]};
     }
-    if (calls === 2) return {role:"assistant",calls:[{id:"removed",name:"code_agent",arguments:{task:"run after removal"}}]};
+    if (calls === 2) return {role:"assistant",calls:[{id:"removed",name:"browser_agent",arguments:{task:"run after removal"}}]};
     const result = rows.findLast(r => r.callId === "removed");
     assert(result?.error); assert.match(result.text || "", /未配置/);
     return {role:"assistant",text:"stage disabled"};
