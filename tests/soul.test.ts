@@ -486,6 +486,40 @@ test("a DM reaction survives history exactly once without entering later model c
   }
 });
 
+test("expanded DM stickers survive live SSE and persistent history, with legacy kinds and exact variants", async t => {
+  const {store, engine} = await createFixture();
+  t.after(async()=>{await engine.close();await store.close();});
+  let calls = 0;
+  for (const [kind, fallback, text] of [["hug","thanks","抱抱！"], ["proud","cheer","今天真不错！"], ["angry","cozy","这只小猫又打翻杯子啦！"]] as const) {
+    const owner = "owner";
+    const bot = await engine.employee.create({name:"小夜"+kind,avatar:"pixel:coder:blue"},owner);
+    const chat = await (await engine.employee.for(bot.id)).chat(owner);
+    const soul = await ensureSoul(store,bot.id);
+    await store.save(SOUL_KIND,bot.id,{...soul,traits:["emoji_none"]});
+    engine.providers.chat = async (...args) => {
+      calls++;
+      const key = args[13]?.match(/\[\[rx:([a-f0-9]{10}):cheer\]\]/)?.[1];
+      assert(key);
+      return {role:"assistant",text:`自然回复。\n[[rx:${key}:${kind}]]`};
+    };
+    const ended = new Promise<any>((resolve,reject)=>{
+      const timer=setTimeout(()=>{engine.events.off("event",onEvent);reject(Error("no final DM reply"));},3000);
+      function onEvent(e:any){if(e.session===chat.id && e.type==="message_end" && e.data?.role==="assistant"){engine.events.off("event",onEvent);clearTimeout(timer);resolve(e.data);}}
+      engine.events.on("event",onEvent);
+    });
+    await engine.submitChat(chat.id,{role:"user",text,actorId:owner});
+    const live = await ended;
+    while(engine.active.has(chat.id)) await new Promise(r=>setTimeout(r,2));
+    const expected={role:"coder",kind:fallback,variant:kind};
+    assert.equal(live.text,"自然回复。");
+    assert.deepEqual(live.sticker,expected);
+    assert.deepEqual((await store.message(chat.id,live.seq))?.sticker,expected);
+    assert.deepEqual((await store.messages(chat.id)).find(row=>row.seq===live.seq)?.sticker,expected);
+    assert.equal((await ensureBond(store,bot.id,owner,true)).lastSticker?.kind,kind);
+  }
+  assert.equal(calls,3,"no secondary model call");
+});
+
 test("real DM submissions can celebrate a full delivery, but not progress, another DM or a stale result", async t => {
   const { store, engine } = await createFixture();
   t.after(async () => { await engine.close(); await store.close(); });

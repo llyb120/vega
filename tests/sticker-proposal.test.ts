@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { StickerProjection, stickerTurnKey } from "../server/core/sticker-proposal";
+import { StickerProjection, stickerTurnHint, stickerTurnKey } from "../server/core/sticker-proposal";
+
+import { STICKER_KINDS } from "../shared/employee-stickers";
 
 const key = stickerTurnKey("session", "alice", 7);
 const mark = `[[rx:${key}:cheer]]`;
@@ -26,6 +28,16 @@ test("every split of native text deltas produces the same visible message and se
   assert.equal(stream.finish().kind, "cheer");
 });
 
+test("all 20 kinds are visible in one prompt and select only a terminal key-matched frame", () => {
+  const hint = stickerTurnHint(key);
+  assert.equal(STICKER_KINDS.length, 20);
+  assert.equal(hint.match(/\[\[rx:/g)?.length, 1, "one scoped example instead of twenty repeated frames");
+  for (const kind of STICKER_KINDS) {
+    assert(hint.includes(kind), kind);
+    const raw = `正常回复\n[[rx:${key}:${kind}]]`;
+    for (let i = 0; i <= raw.length; i++) assert.deepEqual(parse([raw.slice(0,i),raw.slice(i)]), ["正常回复", kind]);
+  }
+});
 test("ordinary content, punctuation, Markdown and whitespace round-trip untouched", () => {
   for (const s of ["", "[", "普通回复", "ad[", "a\r\nb\r", "\n\n", "[[ordinary]]", "\n\n正文\n\n", "中文 [[ 和普通形容词", "a\rb\n", "x\n[foo](url)"]) {
     assert.deepEqual(parse([...s]), [s, undefined]);

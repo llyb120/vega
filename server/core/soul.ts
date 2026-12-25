@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomInt } from "node:crypto";
 import { beijingDateTime, beijingParts } from "../../shared/time";
 import type { MoodWeatherId } from "../../shared/mood-weather";
 import { parseBotAvatar, parsePixelAvatar, resolvePixelAvatar, PIXEL_AVATAR_ROLES } from "../../shared/employee-avatars";
-import type { ChatSticker, StickerKind } from "../../shared/employee-stickers";
+import { stickerForRole, type ChatSticker, type StickerKind } from "../../shared/employee-stickers";
 import { socialCue, stickerAllowed, stickerPreference } from "./chat-reactions";
 import type { Store } from "./store";
 
@@ -1001,7 +1001,7 @@ export async function reserveChatSticker(
   if (!role) return;
   bond.lastSticker = { at: now, turn: bond.totalTurns, kind, ...(source ? { source } : {}) };
   await store.save(BOND_KIND, key, bond);
-  return { role: role.id, kind };
+  return stickerForRole(role.id, kind);
 }
 
 export async function ensureSoul(store: Store, employeeId: string, now = Date.now()): Promise<EmployeeSoul> {

@@ -65,6 +65,12 @@ test("read-only dialog previews retain presentation fields without paths or acti
   assert.ok(!JSON.stringify(card).includes("private"));
 });
 
+test("read-only dialog retains the exact new sticker variant without unsafe metadata", () => {
+  const [card] = dialogRow({role:"assistant",text:"抱抱",sticker:{role:"chef",kind:"thanks",variant:"hug",url:"https://other.invalid"} as any});
+  assert.deepEqual(dialogMessage(card).sticker, {role:"chef",kind:"thanks",variant:"hug"});
+  const [bad] = dialogRow({role:"assistant",text:"抱抱",sticker:{role:"chef",kind:"thanks",variant:"../outside"} as any});
+  assert.deepEqual(dialogMessage(bad).sticker, {role:"chef",kind:"thanks"});
+});
 test("archived turns interleave by time and keep live message identities and source ties", () => {
   const live = [{ seq: 1, at: 5 }, { seq: 2, at: 15 }, { seq: 3, at: 30 }, { clientMessageId: "pending" }];
   const same = { role: "user", text: "same", seq: 1, at: 10 };
