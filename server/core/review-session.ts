@@ -36,6 +36,15 @@ export function canReadMore(budget: ReadBudget) {
   return budget.spent < MAX_READS && budget.retained + READ_SIZE * 2 <= MAX_RETAINED;
 }
 
+// Lookup request URLs only without userinfo/query/fragment. The exact raw
+// result remains independent; known credentials are redacted before matching.
+function safeTarget(target: string, redact: Redactor) {
+  return redact.text(target).replace(/https?:\/\/[^\s"'<>|$()\\]+/gi, value => {
+    try { const url = new URL(value); return url.username || url.password ? "[URL credential omitted]" : url.origin + url.pathname; }
+    catch { return "[invalid URL]"; }
+  });
+}
+
 function commands(line: string): string[] | undefined {
   if (!line.startsWith(BATCH_PREFIX)) return [line];
   if (line.length > 2048 || /[\r\n]/.test(line)) return;
@@ -60,6 +69,7 @@ export class ReviewWindow {
     private redact: Redactor, private authorize: (proof: Proof) => string | undefined,
     private prior: Message[], private modelText: boolean, private current: () => Promise<boolean>,
     readonly budget: ReadBudget = { visited: new Set(), spent: 0, retained: 0 },
+    private crossGroup: Proof[] = [],
   ) {
     this.lookup = new Map(group.filter(p => p.ok).map(p => [p.ref, p]));
   }
@@ -75,8 +85,12 @@ export class ReviewWindow {
     if (start >= text.length) return;
     // Keep the provenance flags on additional reads. A write or self-read
     // cannot become independent evidence just because it was retrieved later.
-    const { result, covers, probes, requestedUrls, ...meta } = p;
-    const item = { ...this.redact.value(meta), cite: undefined as string | undefined, ...this.slice(text, start, width) };
+    const { result, covers, probes, requestedUrls, target, lastSeenUrl, ...meta } = p;
+    const item = { ...this.redact.value(meta),
+      ...(target && { target: safeTarget(target, this.redact) }),
+      ...(lastSeenUrl && { lastSeenUrl: safeTarget(lastSeenUrl, this.redact) }),
+      ...(requestedUrls?.length && { requestedUrls: this.redact.value(requestedUrls) }),
+      cite: undefined as string | undefined, ...this.slice(text, start, width) };
     commit.push(() => { item.cite = this.authorize(p); });
     return item;
   }
@@ -106,15 +120,35 @@ export class ReviewWindow {
     }
     const find = /^FIND (.{1,160})$/.exec(command);
     if (!find) return "read_format";
-    const hits = [];
-    for (const p of this.group) {
-      if (!p.ok) continue;
-      const text = this.redact.text(this.raw.get(p) ?? p.result);
-      const at = text.indexOf(find[1]);
-      if (at < 0) continue;
-      hits.push(this.receipt(p, Math.max(0, at - 240), 800, commit));
-      if (hits.length === 5) break;
-    }
+    // Search the existing authorized frame receipts, not paths or arbitrary
+    // sessions. Keep the local-first order, but reserve space for a matching
+    // independent group so repeated DOM text cannot hide a cross-group source.
+    const lookup = (proofs: Proof[], max: number, cross: boolean) => {
+      const hits: Record<string, unknown>[] = [];
+      let added = 0;
+      for (const p of proofs) {
+        if (added >= max) break;
+        if (!p.ok) continue;
+        const text = this.redact.text(this.raw.get(p) ?? p.result);
+        const at = text.indexOf(find[1]);
+        const requested = [p.target && safeTarget(p.target, this.redact),
+          ...this.redact.value(p.requestedUrls ?? [])].filter((value): value is string => !!value);
+        const observed = p.lastSeenUrl && safeTarget(p.lastSeenUrl, this.redact);
+        const matchesRequest = requested.some(value => value.includes(find[1]));
+        if (at < 0 && !matchesRequest && !observed?.includes(find[1])) continue;
+        const item = this.receipt(p, Math.max(0, at - 240), 800, commit);
+        if (!item) continue;
+        hits.push(Object.assign(item, cross ? { crossGroup: true } : {},
+          at < 0 ? { matchField: matchesRequest ? "requestParameter" : "observedPageUrl" } : {}));
+        // An explicit FIND may grant subsequent READ of the discovered receipt.
+        // The staged commit runs only when the entire batch validates.
+        if (cross) commit.push(() => { this.lookup.set(p.ref, p); this.crossRead = true; });
+        added++;
+      }
+      return hits;
+    };
+    const cross = lookup(this.crossGroup, 2, true);
+    const hits = [...lookup(this.group, 5 - cross.length, false), ...cross];
     return { hits, limit: 5 };
   }
 

@@ -106,6 +106,9 @@ export type Proof = {
   requestedUrls?: string[];
   receivedAt?: string;
   navigationError?: string;
+  geometry?: { cssViewport?: number[]; cropRect?: number[]; imagePixelSize?: number[] };
+  temporaryStylePatch?: true;
+  offlineSandbox?: true;
 };
 export type Exclusion = { id: string; quote: string };
 export type ScopeResolution = { id: string; refs: string[] };
@@ -115,7 +118,8 @@ type ClaimRepair = { missing: string; quote: string };
 type Continuation = { history: Message[]; slots: { ref: string; ok: boolean }[]; budget?: ReadBudget };
 type Recovery = { hits: Map<string, string>; resume?: Continuation };
 type SectionPass = { index: number; digest: string; refs: string[]; whole?: string; answer?: true; local?: true };
-type FinalProgress = { scope: string; sections: SectionPass[]; refusal?: string; append?: AppendSeal };
+type SectionRefusal = { index: number; digest: string; basis: Decision["basis"]; refs: string[]; gaps: string[] };
+type FinalProgress = { scope: string; sections: SectionPass[]; refusal?: string; append?: AppendSeal; rejected?: SectionRefusal[] };
 type Decision = { gapList?: GapList; repairs?: ClaimRepair[]; retractable?: number[]; interim?: CheckedExcerpt; cached?: boolean; excluded?: Exclusion[]; resolved?: ScopeResolution[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
 
 // Existing plans had no browser basis. Only reinterpret explicit page checks,
@@ -357,6 +361,20 @@ function requestUrls(commands: string[]) {
   return [...urls].slice(0, 12);
 }
 
+// Compact geometry survives receipt excerpts. Old exports never described the
+// CSS layout viewport when the screenshot was cropped; do not guess it.
+function screenshotGeometry(page: any, cropRequested: boolean): Proof["geometry"] {
+  const numbers = (value: unknown, count: number, positiveFrom = 0): number[] | undefined =>
+    Array.isArray(value) && value.length === count && value.every((n, i) =>
+      typeof n === "number" && Number.isFinite(n) && (i < positiveFrom || n > 0)) ? value : undefined;
+  const image = Array.isArray(page?.images) && page.images.length === 1 ? page.images[0] : undefined;
+  const cssViewport = numbers(page?.cssViewport, 2);
+  const imagePixelSize = numbers(page?.imagePixelSize, 2) ?? numbers([image?.pixelWidth, image?.pixelHeight], 2);
+  const cropRect = numbers(page?.cropRect, 4, 2) ??
+    (cropRequested && imagePixelSize ? numbers([image?.x, image?.y, image?.width, image?.height], 4, 2) : undefined);
+  return cssViewport || cropRect || imagePixelSize ? { cssViewport, cropRect, imagePixelSize } : undefined;
+}
+
 export function receipts(rows: readonly Readonly<Message>[], source: string, after: number, raw: Map<Proof, string>, files: ReviewFile[], pins?: ReadonlySet<string>,
   identity?: Map<string, string>) {
   const calls = new Map<string, Record<string, any>>();
@@ -396,13 +414,16 @@ export function receipts(rows: readonly Readonly<Message>[], source: string, aft
       else if (job && row.text?.startsWith("已交给运行时按事件等待（job_id=")) job.refs.push(ref);
     }
     const completedFor = linked?.flatMap(job => job.refs);
-    const requestedUrls = linked && requestUrls(linked.map(job => job.command));
+    const requestedUrls = requestUrls(linked ? linked.map(job => job.command) : row.name === "bash" && typeof a?.command === "string" ? [a.command] : []);
     if (linked) for (const [id, job] of jobs) if (linked.includes(job)) jobs.delete(id);
     let navigationError: string | undefined;
     let lastSeenUrl: string | undefined;
+    let geometry: Proof["geometry"];
     if (row.name?.startsWith("browser_") && row.text && row.text.length <= 64000) {
       try {
         const page = JSON.parse(row.text);
+        if (ok && row.name === "browser_view") geometry = screenshotGeometry(page,
+          !!a?.zoom && typeof a.zoom === "object" && Object.values(a.zoom).some(n => typeof n === "number" && n > 0));
         if (ok && page?.url === "chrome-error://chromewebdata/" && typeof page.text === "string")
           navigationError = page.text.slice(0, 480);
         if (typeof page?.tab === "string") {
@@ -430,6 +451,7 @@ export function receipts(rows: readonly Readonly<Message>[], source: string, aft
       ...(row.name === "bash" && typeof a?.command === "string" && /[;|&\n]/.test(a.command) && { compound: true as const }),
       ...(probes && { probes }),
       ...(lastSeenUrl && { lastSeenUrl }),
+      ...(geometry && { geometry }),
       ...(typeof target === "string" ? { target: clip(target, 160) } : {}),
       result: (row.text?.length || 0) > 320 ? row.text!.slice(0, 210) + "…" + row.text!.slice(-110) : row.text || "" });
     if (ok && row.text) raw.set(proofs.at(-1)!, row.text);
@@ -723,18 +745,22 @@ export class DeliveryReview {
           await this.store.object(RETIRED_TASK_HISTORY, this.session.taskId!)) return;
       const sections = saved.sections.filter(s => s && Number.isInteger(s.index) && typeof s.digest === "string" &&
         Array.isArray(s.refs) && (s.answer === true ? !s.refs.length : s.refs.length > 0) && s.refs.length <= 24 && s.refs.every(r => typeof r === "string"));
-      return { scope, sections, refusal: saved.refusal, append:saved.append };
+      const rejected = Array.isArray(saved.rejected) ? saved.rejected.filter(s => s && Number.isInteger(s.index) &&
+        typeof s.digest === "string" && ["receipts","answer"].includes(s.basis) &&
+        Array.isArray(s.refs) && s.refs.length <= 24 && s.refs.every(r => typeof r === "string") &&
+        Array.isArray(s.gaps) && !!s.gaps.length && s.gaps.length <= 64 && s.gaps.every(g => /^[a-f0-9]{64}$/.test(g))) : [];
+      return { scope, sections, refusal: saved.refusal, append:saved.append, rejected };
     } catch { return; } // An unavailable checkpoint always falls back to a fresh review.
   }
 
-  private async saveProgress(scope: string | undefined, previous: FinalProgress | undefined, sections: SectionPass[], missing?: string[], append?: AppendSeal) {
+  private async saveProgress(scope: string | undefined, previous: FinalProgress | undefined, sections: SectionPass[], missing?: string[], append?: AppendSeal, rejected?: SectionRefusal[]) {
     if (!scope || this.signal.aborted) return;
     const refusal = missing === undefined ? previous?.refusal : missing.length ? digest(missing) : undefined;
-    if (!refusal && !sections.length) {
+    if (!refusal && !sections.length && !rejected?.length) {
       if (previous) await this.invalidateProgress();
       return;
     }
-    await this.store.save(REVIEW_LEDGER_KIND, this.session.id, { scope, sections, refusal, ...(append && {append}) } satisfies FinalProgress).catch(() => {});
+    await this.store.save(REVIEW_LEDGER_KIND, this.session.id, { scope, sections, refusal, ...(append && {append}), ...(rejected?.length && {rejected}) } satisfies FinalProgress).catch(() => {});
   }
 
   private priorGaps(saved: FinalProgress | undefined, rows: readonly Readonly<Message>[]) {
@@ -1052,6 +1078,10 @@ export class DeliveryReview {
       gapFor(id, workId + " " + (work?.scope || "") + " 中断或缺少本轮核查清单，需核对原始回执");
     }
     const excludedPageRefs = new Set<string>([...dirtyUiPatchRefs, ...sandboxUiRefs]);
+    for (const proof of proofs) {
+      if (dirtyUiPatchRefs.has(proof.ref)) proof.temporaryStylePatch = true;
+      if (sandboxUiRefs.has(proof.ref) || /^(?:browser_|ui_)/.test(proof.tool) && isSandboxObservation(proof, raw)) proof.offlineSandbox = true;
+    }
     const stageMeta = new Map<string, { seq: number; completed: boolean }>();
     const pageRefs = new Set<string>();
     const lastEdit = (messages: readonly Readonly<Message>[]) => messages.findLast(r =>
@@ -1109,7 +1139,16 @@ export class DeliveryReview {
       gaps.push("本轮没有可引用的成功执行回执。请核对失败或未完成的操作并补充有效结果：" + refs);
     }
     if (gaps.length) return { passed: false, basis: "receipts" as const, refs: [], missing: [...new Set(gaps)] };
+    const taskFence = (t: Task) => digest([t.id,t.workSession,t.status,t.revision,t.planRevision,t.cycleBoundarySeq,
+      t.supplementPending,t.lastSupplement,t.text,t.answer,t.owner,t.group,t.approvedPartial,t.approvedActions]);
+    const expectedTask = taskFence(task);
+    const persistedTask = await this.store.employeeTask(task.id);
     const currentSources = async () => {
+      if (taskFence(task) !== expectedTask) return false;
+      if (persistedTask) {
+        const record = await this.store.employeeTask(task.id);
+        if (!record || record.employee !== persistedTask.employee || taskFence(record.task) !== expectedTask) return false;
+      }
       const cuts = await Promise.all([retiredContext(this.store, this.session.id),
         ...entries.map(entry => entry && retiredContext(this.store, entry.stage.id))]);
       if(cuts[0]?.generation !== retirement || !entries.every((entry,i)=>!entry || cuts[i+1]?.generation===entry.sourceCut)) return false;
@@ -1353,7 +1392,9 @@ export class DeliveryReview {
       .map(s => [s.index, s]));
     const orderedPasses = () => [...passes.values()].sort((a, b) => a.index - b.index);
     let writing = Promise.resolve();
-    const checkpoint = () => writing = writing.then(() => this.saveProgress(progressKey, progress, orderedPasses()));
+    const checkpoint = () => writing = writing.then(async () => {
+      if (await currentSources()) await this.saveProgress(progressKey, progress, orderedPasses());
+    });
     const answerOnly = large && !needsProof && !proofs.length && !unresolved.length && !delivery.prospectivePartial;
     const proofIndex = new Map(selected.map(p => [p.ref, p]));
     // Preserve only host-validated progress across page boundaries. Previous
@@ -1363,7 +1404,7 @@ export class DeliveryReview {
       { role: "assistant", text: this.redact.text(priorGaps.join("\n")).slice(0, 2000) },
     ] : [];
     const snapshotPages = parts.map((p, i) => ({ page: "P" + (i + 1), file: p.file || "正文" }));
-    const useSession = resume ? !!resume.budget : parts.length > 1 || selected.length > 24 ||
+    const useSession = resume ? !!resume.budget : split || parts.length > 1 || selected.length > 24 ||
       selected.some(p => (raw.get(p)?.length || 0) > 8192);
     const modelText = usesModelText(this.session);
     // Only an identical question with a receipt-backed gap in the final page
@@ -1404,6 +1445,20 @@ export class DeliveryReview {
     const sources = receiptNamespaces(proofs);
     const requests = new ReviewRequests(this.signal, this.ask, attempts, this.backupModel);
     const results: Decision[] = [];
+    const rejectedSections = new Map<number, SectionRefusal>();
+    const localFailures = new Map<number, string>();
+    // Rejected sections are only reusable for the exact entire proposal,
+    // original receipt fingerprints, scope, and reviewer. Gap text stays in
+    // the normal task_complete receipt, never in a separate model-output cache.
+    const lastUnavailable = recent.findLast(m => m.role === "tool" && m.name === "task_complete" &&
+      !m.privateResultRef && !m.skillReplayHash && m.text?.includes("delivery_review_unavailable"));
+    const priorRejections = new Map<string,string>();
+    if (lastUnavailable?.text && lastUnavailable.text.length <= 48000) try {
+      const data = JSON.parse(lastUnavailable.text);
+      if (data?.code === "delivery_review_unavailable" && Array.isArray(data.missing))
+        for (const g of data.missing) if (typeof g === "string" && g.length <= 300 && this.redact.text(g) === g)
+          priorRejections.set(digest(g), g);
+    } catch { /* Unavailable or changed transcript; re-review instead. */ }
     const pageExcerpts = large ? jobs.map(({ body, file }, i) => ({
       page: "P" + (i + 1), file, excerpt: clip(body, 240),
     })) : [];
@@ -1532,7 +1587,8 @@ export class DeliveryReview {
         const anchor = anchors.get(p);
         if (anchor && !sectionRefs.has(p) && !p.covers?.length && !p.probes?.length) {
           shown.add(p.ref);
-          return { ref: p.ref, ok: p.ok, tool: p.tool, ...(p.lastSeenUrl && { lastSeenUrl: p.lastSeenUrl }), result: anchor };
+          return { ref: p.ref, ok: p.ok, tool: p.tool, ...(p.lastSeenUrl && { lastSeenUrl: p.lastSeenUrl }), ...(p.geometry && { geometry: p.geometry }),
+            ...(p.temporaryStylePatch && {temporaryStylePatch:true}), ...(p.offlineSandbox && {offlineSandbox:true}), result: anchor };
         }
         if (whole.has(p) && full) {
           shown.add(p.ref);
@@ -1595,6 +1651,7 @@ export class DeliveryReview {
         }}),
         ...(useSession && { snapshot: {
           pages: parts.length, receipts: group.length, readGuide: READ_GUIDE,
+          ...(split && { crossGroupGuide: "FIND 可补读本帧另一分组合法原始回执。匹配 requestParameter 仅为请求参数（target/requestedUrls），不能证明请求成功；需核对同条回执实际 result。observedPageUrl 为此前实见页面线索，不替代本次结果。用返回的 cite 引用，其他分组选段不能替代本组验证。" }),
           ...(background.length && { background, backgroundRule: "目录预览不可作证。涉及结论或冲突时用 READ 加 ref 和偏移量补读原文，再引用返回的 cite。" }),
           directory: snapshotPages.slice(Math.max(0, index - 3), index + 5),
           ...(large && start > 0 && index - start < depth && {
@@ -1624,6 +1681,7 @@ export class DeliveryReview {
           ? "逐项核对正文中的网页事实、记录标识和截图引用。其他分段负责文件、命令、计算与全局验收。"
           : "负责全文、用户要求、整体覆盖、文件和计算。网页事实及逐项截图引用由并行分段核实。两段均通过才可交付。" } }
           : outline && { section: { index: index + 1, total: parts.length, file, outline } }),
+        ...((split || group.some(p => browser(p))) && { geometryGuide: "browser_view 的 viewport 是旧版图像坐标尺寸，不一定是页面 CSS 视口。cssViewport 为布局视口；cropRect 为 CSS 裁剪区域 [x,y,width,height]；imagePixelSize 为输出图片像素。旧回执仅有 viewport 与 images[].x/y/width/height/pixelWidth/pixelHeight 时，结合裁剪请求及同标签其他观测判断，未知 CSS 视口不得推断其改变。不同尺寸的裁剪图不等于变更页面视口；仍须核对实际捕获对象、坐标与状态，元数据不证明像素内容。" }),
         ...(anchors.size && (!split || pageGroup) && {
           captureRule: "截图链接仅证明捕获。priorObservation 是同一会话、标签和网址的先前观察。downloads 是浏览器历史去重后的记录，核对状态、来源、时间和字节数。下载编号与页面 UUID 含义不同，禁止仅凭顺序或链接推断对应关系。",
         }),
@@ -1650,8 +1708,8 @@ export class DeliveryReview {
         })), scratchRule: "核对临时文件的实际用途和命令结果。命令提及文件名不证明运行成功，不能代替对交付物的验证。" } : {}),
         ...(covered.length && { coverageRule: "核对 covers 中每条 quote 是否支持对应的 id，特别是对象和范围。readBackOf 标记本轮写出文件的回读，可证明文件内容，不能单独证明外部事实。引用错配时请指出具体项。" }),
         repeatRule: sharedResults ? "sameResultAs 指向本批内容完全相同的回执。仅复用其结果原文，各次执行保留自己的 ref。" : undefined,
-        ...(linked.size || failures.length || samples.some(p => p.completedFor) ? {
-          receiptGuide: "m00042 对应 main#42，非相邻消息。completedFor 是已完成命令的启动或等待编号，只引用实际结果的 cite。requestedUrls 为请求参数，receivedAt 为回执入库时间，不能当作逐页成功或精确抓取时刻。navigationError 仅可证明访问异常。按每条原文实际内容核对，编号有误时指出正确来源。",
+        ...(linked.size || failures.length || samples.some(p => p.completedFor || p.requestedUrls?.length) ? {
+          receiptGuide: "m00042 对应 main#42，非相邻消息。completedFor 是已完成命令的启动或等待编号，只引用实际结果的 cite。target/requestedUrls 为请求参数，receivedAt 为回执入库时间，不能当作逐页成功或精确抓取时刻。navigationError 仅可证明访问异常。按每条原文实际内容核对，编号有误时指出正确来源。",
         } : {}),
         receipts: citations.label(observations.map((p, i) => {
           const excerpt = gapHits.get(samples[i]);
@@ -1705,14 +1763,23 @@ export class DeliveryReview {
       // material. Refresh the real evidence and validate each ref on every run.
       const sectionKey = resumable ? digest([REVIEW_SESSION_RULES, modelText ? DELIVERY_REVIEW_TEXT_RULES : DELIVERY_REVIEW_RULES, this.reviewerKey, goalKey, sourceCuts, index, jobs.length,
         { ...input, priorGaps: undefined, revisionRule: undefined },
-        delivery.files.map(f => [f.name, f.sha256]), group.map(p => fingerprints.get(p))]) : undefined;
+        delivery.files.map(f => [f.name, f.sha256]), (split ? selected : group).map(p => fingerprints.get(p))]) : undefined;
       // Cross-page reads also bind the decision to the entire proposal.
       const hit = sectionKey && !(large && index === tail) && saved.find(s =>
         s.index === index && s.digest === sectionKey && (!s.whole || s.whole === proposal) &&
         (s.answer ? answerOnly : s.refs.every(ref => {
           const proof = proofIndex.get(ref);
-          return proof?.ok && (!split || browser(proof) === pageGroup);
-        }) && s.refs.some(ref => isSource(proofIndex.get(ref)!))));
+          return proof?.ok;
+        }) && s.refs.some(ref => isSource(proofIndex.get(ref)!) && (!split || browser(proofIndex.get(ref)!) === pageGroup))));
+      const refusalDigest = sectionKey && digest(["section-refusal-v1", sectionKey, key, proposal, goalKey, [...this.redact.values].sort()]);
+      const rejected = refusalDigest && !reopened && !incremental && progress?.rejected?.find(r =>
+        r.index === index && r.digest === refusalDigest && r.refs.every(ref => proofIndex.get(ref)?.ok) &&
+        r.gaps.every(g => priorRejections.has(g)));
+      if (rejected) {
+        rejectedSections.set(index, rejected);
+        attempts.push({ section:index+1, outcome:"reused", retry:false, inputChars:0, elapsedMs:0, verdict:"gaps" });
+        return { passed:false, basis:rejected.basis, refs:rejected.refs, missing:rejected.gaps.map(g=>priorRejections.get(g)!) };
+      }
       const include = (proof: Proof) => {
         if (!samples.includes(proof)) samples.push(proof);
         valid.add(proof.ref);
@@ -1723,7 +1790,8 @@ export class DeliveryReview {
       };
       if (hit) for (const ref of hit.refs) include(proofIndex.get(ref)!);
       const window = useSession && !hit ? new ReviewWindow(parts, resume ? proofs : group, raw, this.redact, include,
-        resume?.history ?? historyFor(index, start), modelText, currentSources, resume?.budget) : undefined;
+        resume?.history ?? historyFor(index, start), modelText, currentSources, resume?.budget,
+        split ? selected.filter(p => browser(p) !== pageGroup && eligible(p) && !p.temporaryStylePatch && !p.offlineSandbox) : []) : undefined;
       const packet = resume ? {
         recheck: input.recheck, previousRefs: input.previousRefs, newRefs: input.newRefs,
         receipts: input.receipts,
@@ -1781,6 +1849,7 @@ export class DeliveryReview {
             remember: history => { continuation = { history, slots, budget: window?.budget }; },
           } : undefined);
       this.signal.throwIfAborted();
+      if (!(await currentSources())) throw new ReviewDecisionError("invalid_scope");
       let decision = this.redact.value(parsed);
       // A cancelled stage by itself cannot prove remaining work. Retain verified items
       // in a mixed stage and independent observations from the current task.
@@ -1788,6 +1857,7 @@ export class DeliveryReview {
       const supported = samples.some(p => {
         if (!p.ok || !decision.refs.includes(p.ref) || (additions && !additions.has(p))) return false;
         if ((matches.size || split) && !isSource(p)) return false;
+        if (split && browser(p) !== pageGroup) return false;
         const [source, seq] = p.ref.split("#");
         return !scopedSources.has(source) || !!p.covers?.length || (source === "main" && Number(seq) > mainCutoff);
       });
@@ -1818,10 +1888,31 @@ export class DeliveryReview {
           ...((window?.crossRead || (hit && hit.whole)) && { whole: proposal }) });
         if (large && !hit && !incremental) await checkpoint();
       }
+      if (refusalDigest && !decision.passed && decision.missing.length && decision.missing.length <= 64)
+        rejectedSections.set(index, { index, digest:refusalDigest, basis:decision.basis, refs:decision.refs, gaps:decision.missing.map(digest) });
       return decision;
     };
     try {
       let stopped = false;
+      const runSection = async (index: number, start = 0) => {
+        try {
+          if (!(await currentSources())) throw new ReviewDecisionError("invalid_scope");
+          const result = await review(jobs[index], index, start);
+          // Do not retain a completed verdict from a changed or revoked source.
+          if (!(await currentSources())) throw new ReviewDecisionError("invalid_scope");
+          results[index] = result;
+        } catch (error) {
+          this.signal.throwIfAborted();
+          // Only isolated protocol errors can let the already-in-flight
+          // independent peer finish. Provider outages, user cancellation,
+          // source/scope changes and global token budget still stop all work.
+          if (jobs.length < 2 || !(error instanceof ReviewDecisionError) ||
+              !["invalid_shape","invalid_json","invalid_refs"].includes(error.code)) throw error;
+          if (!(await currentSources())) throw new ReviewDecisionError("invalid_scope");
+          stopped = true;
+          localFailures.set(index, requests.failureMessage(error));
+        }
+      };
       const pair = async (workers: Promise<void>[]) => {
         try {
           await Promise.all(workers);
@@ -1834,11 +1925,11 @@ export class DeliveryReview {
       };
       if (large) {
         const group = async (start: number, end: number) => {
-          for (let i = start; i < end && !stopped; i++) results[i] = await review(jobs[i], i, start);
+          for (let i = start; i < end && !stopped; i++) await runSection(i, start);
         };
         await pair([group(0, middle), group(middle, tail)]);
-        results[tail] = await review(jobs[tail], tail);
-        if (incremental && !impactClear) {
+        if (!stopped) await runSection(tail);
+        if (!localFailures.size && incremental && !impactClear) {
           // Nonlocal or unknown impact reopens ALL sections. The pooled review
           // still sees every original/new observation; no external tools replay.
           return await this.evaluate(task, rows, delivery, attempts, retirement, undefined, false, incremental.map(p=>p.ref));
@@ -1848,10 +1939,25 @@ export class DeliveryReview {
         const worker = async () => {
           while (!stopped && cursor < jobs.length) {
             const index = cursor++;
-            results[index] = await review(jobs[index], index);
+            await runSection(index);
           }
         };
         await pair(Array.from({ length: Math.min(2, jobs.length) }, worker));
+      }
+      if (localFailures.size) {
+        if (!(await currentSources())) return changedContext();
+        this.signal.throwIfAborted();
+        if (resumable && !incremental) {
+          // Await any earlier serialized checkpoint before preserving the
+          // exact completed section decisions. Unverified sections have no vote.
+          await writing;
+          await this.saveProgress(progressKey, progress, orderedPasses(), undefined, undefined,
+            [...rejectedSections.values()].sort((a,b)=>a.index-b.index));
+        }
+        return { passed:false, unavailable:true, receiptScopeCurrent:currentSources, missing:[...new Set([
+          ...[...localFailures].sort(([a],[b])=>a-b).map(([index, reason])=>"第 "+(index+1)+" 段："+reason),
+          ...results.flatMap(r=>r.missing),
+        ])] };
       }
       // A recheck sometimes returns its change log alongside real gaps. Only
       // suppress explicit closure notes in a mixed refusal. Never infer PASS.
@@ -1941,7 +2047,8 @@ export class DeliveryReview {
     } catch (error) {
       this.signal.throwIfAborted();
       if (isTokenBudgetTrippedError(error)) throw error;
-      if (resumable && !incremental) await checkpoint();
+      if (!(await currentSources())) return changedContext();
+      if (resumable && !incremental && !(error instanceof ReviewDecisionError && error.code === "invalid_scope")) await checkpoint();
       return { passed: false, unavailable: true, receiptScopeCurrent: currentSources, missing: [requests.failureMessage(error)] };
     } finally {
       requests.close();

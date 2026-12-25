@@ -42,6 +42,24 @@ export async function recoverVerdict(raw: string, original: ShapeIssue, ctx: For
     ctx.note({ ...original, action: "normalized" });
     return text;
   }
+  // Some judges copy the REPAIR/LIMIT ordinal into MISSING. Only strip
+  // a redundant, contiguous sequence from an explicitly refused, terminated
+  // verdict. The strict parser must still accept every other record unchanged.
+  if (error.field === "MISSING" && error.reason === "fields" &&
+      text.startsWith("REVIEW\tFAIL\n") && text.endsWith("\nEND")) {
+    const lines = text.split("\n");
+    const gaps = lines.filter(line => line.startsWith("MISSING\t"));
+    if (gaps.length && gaps.every((line, i) => {
+      const fields = line.split("\t");
+      return fields.length === 3 && fields[1] === String(i + 1) && !!fields[2].trim();
+    })) {
+      const normalized = lines.map(line => line.replace(/^MISSING\t[1-9]\d*\t/, "MISSING\t")).join("\n");
+      if (!issue(normalized)) {
+        ctx.note({ ...error, action: "normalized" });
+        return normalized;
+      }
+    }
+  }
   const stop = (problem: ShapeIssue): never => {
     ctx.note({ ...problem, action: "stopped" });
     throw new ReviewDecisionError("invalid_shape", problem);

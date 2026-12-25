@@ -1179,3 +1179,134 @@ test("global-impact directory never hides unique lines or silently truncates lar
   for(const p of result.pages) assert.equal(p.runs.flatMap(r=>Array.isArray(r)?Array(r[1]).fill(result.lines[r[0]]):[result.lines[r]]).join("\n"),page);
   assert.equal(priorPageText([{body:"z".repeat(50000)}]),undefined);
 });
+
+test("explicit numbered MISSING records normalize only an exact sequential refusal", async t => {
+  const numbered = "REVIEW\tFAIL\nBASIS\treceipts\nREFS\tR1\nMISSING\t1\t核实第一项\nMISSING\t2\t核实第二项\nREPAIR\t1\t核实配置\nEND";
+  const ok = await simulateVerdict(t, [numbered, approved]);
+  assert.equal(ok.calls.length, 1);
+  assert.equal(ok.attempts[0].formatIssue?.action, "normalized");
+  assert.equal(ok.attempts[0].verdict, "gaps");
+  assert.deepEqual(ok.result.missing, ["核实第一项","核实第二项"]);
+  for (const bad of [numbered.replace("MISSING\t2", "MISSING\t3"),
+    numbered.replace("MISSING\t2\t", "MISSING\t"),
+    numbered.replace("FAIL", "PASS"), numbered.replace("REFS\tR1", "REFS\tR99"),
+    numbered.slice(0,-4), numbered.replace("REPAIR\t1", "REPAIR\t9")]) {
+    const result = await simulateVerdict(t, [bad, approved]);
+    assert(!result.result.passed);
+    assert.equal(result.calls.length, 1);
+  }
+});
+
+test("local format failure lets an independent in-flight section finish and reuses exact validated rejection only", async t => {
+  const {root,store,task,parent} = await fixture(t);
+  root.modelTextV1 = true;
+  const rows:Message[] = [{role:"tool",seq:1,name:"read",text:"result inventory"}];
+  const proposal = {...delivery, body:"a".repeat(16000)+"b".repeat(1000)};
+  let mode = "failure";
+  const calls:number[] = [];
+  let entered!:()=>void;
+  let ready = new Promise<void>(resolve=>entered=resolve);
+  let unblock!:()=>void;
+  let settled = new Promise<void>(resolve=>unblock=resolve);
+  const run = async (body = proposal.body) => {
+    const attempts:ReviewAttempt[]=[];
+    const checker = new DeliveryReview(store, root, parent.signal, async(raw,signal) => {
+      const packet=fixturePacket(raw), index=packet.section.index;
+      calls.push(index);
+      if(mode==="failure" && index===1) {
+        entered();
+        await settled;
+        signal.throwIfAborted();
+        return refused.replace("核实单位","核实真实缺口");
+      }
+      if(mode==="failure" && index===2) {
+        await ready;
+        return "REVIEW\tPASS\nBASIS\treceipts\nREFS\tR1\nMISSING\t1\t格式冲突\nEND";
+      }
+      return approved;
+    },new Redactor(),"audit");
+    const pending=checker.check(task,rows,{...proposal,body},attempts);
+    if(mode==="failure") {
+      await ready;
+      await new Promise(resolve=>setImmediate(resolve));
+      // Without isolation the healthy in-flight request is aborted before release.
+      unblock();
+    }
+    return {result:await pending,attempts};
+  };
+  const first = await run();
+  assert(!first.result.passed && "unavailable" in first.result);
+  assert(first.result.missing.some(g=>g.includes("第 2 段")));
+  assert(first.result.missing.includes("核实真实缺口"));
+  assert(first.attempts.some(a=>a.section===1&&a.verdict==="gaps"));
+  const ledger=await store.object<any>(REVIEW_LEDGER_KIND,root.id);
+  assert.equal(ledger.rejected.length,1);
+  assert.doesNotMatch(JSON.stringify(ledger),/核实真实缺口/);
+  rows.push({role:"tool",seq:2,name:"task_complete",text:JSON.stringify({code:"delivery_review_unavailable",missing:first.result.missing})});
+  calls.length=0; mode="retry";
+  const retry=await run();
+  assert(!retry.result.passed);
+  assert.deepEqual(retry.result.missing,["核实真实缺口"]);
+  assert.deepEqual(calls,[2]);
+  assert(retry.attempts.some(a=>a.section===1&&a.outcome==="reused"&&a.verdict==="gaps"));
+  // Changed content cannot reuse the earlier technical checkpoint rejection.
+  calls.length=0;
+  assert((await run(proposal.body+"changed")).result.passed);
+  assert(calls.includes(1) && calls.includes(2));
+});
+
+test("a format-error checkpoint cannot survive a source revision or user cancellation", async t => {
+  for (const cancel of [false,true]) {
+    const {root,store,task,parent}=await fixture(t);
+    root.modelTextV1=true;
+    const rows:Message[]=[{role:"tool",seq:1,name:"read",text:"inventory"}];
+    let enter!:()=>void, release!:()=>void;
+    const ready=new Promise<void>(r=>enter=r), settled=new Promise<void>(r=>release=r);
+    const checker=new DeliveryReview(store,root,parent.signal,async(raw,signal)=>{
+      const page=fixturePacket(raw).section.index;
+      if(page===1) { enter(); await settled; signal.throwIfAborted(); return approved; }
+      await ready;
+      return "REVIEW\tPASS\nBASIS\treceipts\nREFS\tR1\nMISSING\t1\tinvalid\nEND";
+    },new Redactor(),"audit");
+    const pending=checker.check(task,rows,{...delivery,body:"a".repeat(16000)+"b".repeat(1000)});
+    await ready;
+    await new Promise(r=>setImmediate(r));
+    if(cancel) parent.abort(); else task.revision=1;
+    release();
+    if(cancel) await assert.rejects(pending); else assert(!(await pending).passed);
+    assert.equal(await store.object(REVIEW_LEDGER_KIND,root.id),undefined);
+  }
+});
+
+test("completed pass survives only a local format error on its peer, retaining the original receipt", async t=>{
+  const {root,store,task,parent}=await fixture(t);
+  root.modelTextV1=true;
+  const rows:Message[]=[{role:"tool",seq:1,name:"read",text:"original verified receipt"}];
+  const proposal={...delivery,body:"a".repeat(16000)+"b".repeat(1000)};
+  let fail=true;
+  const calls:number[]=[];
+  let enter!:()=>void, release!:()=>void;
+  const ready=new Promise<void>(r=>enter=r), settled=new Promise<void>(r=>release=r);
+  const run=async()=>{
+    const attempts:ReviewAttempt[]=[];
+    const pending=new DeliveryReview(store,root,parent.signal,async(raw,signal)=>{
+      const index=fixturePacket(raw).section.index;
+      calls.push(index);
+      if(fail&&index===1){enter();await settled;signal.throwIfAborted();return approved;}
+      if(fail&&index===2){await ready;return "REVIEW\tPASS\nBASIS\treceipts\nREFS\tR1\nMISSING\t1\tconflict\nEND";}
+      return approved;
+    },new Redactor(),"audit").check(task,rows,proposal,attempts);
+    if(fail){await ready;await new Promise(r=>setImmediate(r));release();}
+    return {result:await pending,attempts};
+  };
+  const first=await run();
+  assert(!first.result.passed && "unavailable" in first.result);
+  assert(first.attempts.some(a=>a.section===1 && a.verdict==="passed"));
+  const saved=await store.object<any>(REVIEW_LEDGER_KIND,root.id);
+  assert.deepEqual(saved.sections.map((s:any)=>[s.index,s.refs]),[[0,["main#1"]]]);
+  fail=false;calls.length=0;
+  const retry=await run();
+  assert(retry.result.passed);
+  assert.deepEqual(calls,[2]);
+  assert(retry.attempts.some(a=>a.section===1&&a.outcome==="reused"));
+});

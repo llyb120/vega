@@ -2318,6 +2318,10 @@ export class Chrome {
     const snapId = id();
     const cssW = Math.max(1, Number(raw?.viewport?.[0]) || 1280);
     const cssH = Math.max(1, Number(raw?.viewport?.[1]) || 800);
+    // Rendering fallback dimensions are not an observed layout viewport.
+    const cssViewport = Array.isArray(raw?.viewport) &&
+      [raw.viewport[0], raw.viewport[1]].every(n => typeof n === "number" && Number.isFinite(n) && n > 0)
+      ? [raw.viewport[0], raw.viewport[1]] : undefined;
     const baseCss: [number, number, number, number] =
       Array.isArray(raw?.visualViewport) && raw.visualViewport.length === 4
         ? [
@@ -2537,7 +2541,12 @@ export class Chrome {
       snapshotId: snapId,
       url: pageUrl,
       title: String(raw?.title || ""),
+      // Keep the legacy image-coordinate viewport for existing click clients.
+      // Layout assertions use CSS viewport; image pixels and crop are separate.
       viewport: vpOut,
+      ...(cssViewport && { cssViewport }),
+      ...(cropCss && { cropRect: mapping ? [mapping.cssX, mapping.cssY, mapping.cssWidth, mapping.cssHeight] : cropCss }),
+      ...(mapping && { imagePixelSize: [mapping.pixelWidth, mapping.pixelHeight] }),
       scroll: [scrollYOut, scrollTotalOut],
       elements: lines.join("\n"),
       text: String(raw?.text || ""),

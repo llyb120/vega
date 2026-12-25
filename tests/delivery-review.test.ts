@@ -1986,3 +1986,84 @@ test("whole-task DeliveryReview ignores ui_polish_agent internal phase blocks wh
     await store.close();
   }
 });
+
+test("split reviewers can locate an authorized cross-group receipt without granting guessed or foreign cites", async t => {
+  const {root,store,task,signal,redact}=await fixture();
+  t.after(()=>store.close());
+  const child=await store.newSession({phaseParent:root.id,phaseRole:"browser_agent",taskId:task.id,employeeId:root.employeeId,ownerId:root.ownerId});
+  await recordPhaseInBrief(store,root.id,{phaseSession:child.id,seq:2,role:"browser_agent",status:"completed",task:"核查",result:"已查看"});
+  const old="foreign version private marker";
+  const refs:string[]=[];
+  for(let i=0;i<10;i++){
+    const uuid="abcdef88-1234-1111-bbbb-1234567890"+String(i).padStart(2,"0");
+    const url="https://example.test/page/"+uuid;
+    refs.push(uuid);
+    await store.append(child.id,{role:"tool",name:"browser_view",text:JSON.stringify({tab:"a",url,text:"页面版本 "+i})});
+  }
+  const actual=await store.append(child.id,{role:"tool",name:"browser_eval",text:JSON.stringify({tab:"a",value:"observed-new-version"})});
+  await store.append(child.id,{role:"tool",name:"browser_eval",text:old,privateResultRef:"private"});
+  await store.append(child.id,{role:"tool",name:"browser_eval",text:old,error:true});
+  const rows:Message[]=[
+    {seq:1,role:"assistant",calls:[{id:"cmd",name:"bash",arguments:{command:"curl https://example.test/assets/new-version.css?private=never"}}]},
+    {seq:2,role:"tool",name:"bash",callId:"cmd",text:"HTTP 200 size=123"},
+    {seq:3,role:"tool",name:"read",text:"manifest stable"},
+    {seq:4,role:"tool",name:"read",text:old,privateResultRef:"private"}
+  ];
+  const packets:any[][]=[[],[]];
+  const checker=new DeliveryReview(store,root,signal.signal,async(raw,_s,_r,{turn})=>{
+    const packet=JSON.parse(raw);
+    const section=packet.section?.index ?? JSON.parse(turn!.history[0].text!).section.index;
+    const history=packets[section-1];
+    history.push(packet);
+    if(history.length===1) return section===1 ? "FIND observed-new-version" : "FIND new-version.css";
+    if(history.length===2){
+      const hit=packet.snapshotRead.hits.find((h:any)=>h.crossGroup);
+      assert(hit?.cite);
+      if(section===1) {
+        assert.equal(hit.ref,child.id+"#"+actual.seq);
+        assert.match(hit.result,/observed-new-version/);
+      } else {
+        assert.equal(hit.ref,"main#2");
+        assert.equal(hit.matchField,"requestParameter");
+        assert.match(hit.result,/HTTP 200 size=123/);
+        assert.deepEqual(hit.requestedUrls,["https://example.test/assets/new-version.css"]);
+        assert.doesNotMatch(hit.target,/private=never/);
+      }
+      // A metadata match does not let the judge read an undiscovered receipt
+      // from the opposite section by guessing its ref.
+      return section===1 ? "READ "+child.id+"#1 0" : "READ main#3 0";
+    }
+    if(history.length===3) {
+      assert.equal(packet.readError,"read_target");
+      return "FIND private=never";
+    }
+    if(history.length===4) {
+      assert.deepEqual(packet.snapshotRead.hits,[]);
+      return "FIND foreign version private marker";
+    }
+    assert.deepEqual(packet.snapshotRead.hits,[]);
+    const initial=history[0].receipts.find((p:any)=>p.ok);
+    const cross=history[1].snapshotRead.hits.find((h:any)=>h.crossGroup);
+    return verdict([initial.cite,cross.cite]);
+  },redact);
+  const result=await checker.check(task,rows,{...delivery,body:refs.join("\n")});
+  assert(result.passed,JSON.stringify(result));
+  assert.equal(packets[0].length,5);
+  assert.equal(packets[1].length,5);
+  assert(packets.every(p=>p[0].snapshot.crossGroupGuide));
+});
+
+test("cropped legacy capture geometry is retained in receipt projection without claiming a layout viewport", async t=>{
+  const {root,store,task,reviewer}=await fixture();
+  t.after(()=>store.close());
+  let packet:any;
+  const rows:Message[]=[
+    {role:"assistant",seq:1,calls:[{id:"view",name:"browser_view",arguments:{zoom:{x:300,y:20,width:160,height:90}}}]},
+    {role:"tool",seq:2,name:"browser_view",callId:"view",text:JSON.stringify({tab:"a",url:"https://example.test/",viewport:[160,90],
+      text:"x".repeat(9000),images:[{pixelWidth:160,pixelHeight:90,x:300,y:20,width:160,height:90}]})},
+  ];
+  const result=await reviewer(data=>{packet=data; return verdict(["main#2"])}).check(task,rows,delivery);
+  assert(result.passed);
+  assert.match(packet.geometryGuide,/不一定是页面 CSS 视口/);
+  assert.deepEqual(packet.receipts[0].geometry,{cropRect:[300,20,160,90],imagePixelSize:[160,90]});
+});
