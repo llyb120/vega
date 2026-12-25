@@ -407,3 +407,179 @@ test("transient employee and toast error banners auto-dismiss and clear on tab s
   assert(empChat.includes("let errorTimer;") && empChat.includes("watch(error,"));
   assert(grpChat.includes("let errorTimer;") && grpChat.includes("watch([viewMode, historyKey], () => { error.value = \"\"; });"));
 });
+
+test("shared bot settings tab is available to all recipients (including unprivileged and readOnly) without hijacking settings back to tasks", async () => {
+  const selectedEmployee = ref("eb");
+  const employeeTab = ref("chat");
+  const employee = ref<any>({
+    id: "eb",
+    mine: false,
+    readOnly: false,
+    canManage: false,
+    canEditSettings: false,
+    canEditPrinciples: false,
+    canEditSkills: false,
+    canEditMcp: false,
+    canAccessBrowser: false,
+  });
+  const tabsCtrl = vm.runInNewContext(
+    between("const employeeTabs = computed(() => {", "async function openBotAlert(") + "\n({ employeeTabs })",
+    { computed, watch, employee, employeeTab, selectedEmployee },
+  );
+
+  // 1. Unprivileged "use" recipient still gets "settings" tab to return share.
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(tabsCtrl.employeeTabs.value.map(([id]: [string]) => id))),
+    ["chat", "tasks", "experience", "settings"],
+  );
+  employeeTab.value = "settings";
+  await nextTick();
+  assert.equal(employeeTab.value, "settings");
+  employeeTab.value = "sharing";
+  await nextTick();
+  assert.equal(employeeTab.value, "chat", "disallowed tab falls back to chat for writable recipient");
+
+  // 2. Read-only recipient gets ONLY ["tasks", "settings"] and can stay on "settings".
+  employee.value = { ...employee.value, readOnly: true };
+  await nextTick();
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(tabsCtrl.employeeTabs.value)),
+    [["tasks", "任务"], ["settings", "设置"]],
+  );
+  assert.equal(employeeTab.value, "tasks", "switching from chat when becoming readOnly lands on tasks");
+  employeeTab.value = "settings";
+  await nextTick();
+  assert.equal(employeeTab.value, "settings", "readOnly recipient stays on settings tab");
+  employeeTab.value = "experience";
+  await nextTick();
+  assert.equal(employeeTab.value, "tasks", "invalid tab for readOnly recipient falls back to tasks");
+
+  // 3. loadEmployee preserves "settings" tab on background/initial load for readOnly recipient, while redirecting "chat" to "tasks".
+  const roBot = { id: "eb", name: "只读市民", mine: false, readOnly: true, activeTasks: 0 };
+  const roCtx: any = {
+    mergeChatSnapshot,
+    user: ref({ id: "alice" }),
+    selectedEmployee: ref("eb"),
+    employees: ref([]),
+    activeTaskCount: ref(0),
+    employee: ref({}),
+    pruneChatCache: async () => {},
+    patchEmployeeMetaInLists() {},
+    employeeSession: ref(""),
+    employeeTab: ref("settings"),
+    employeeTaskFocus: ref(""),
+    employeeComposers: ref({}),
+    api: async (path: string) => (path === "/employees" ? [roBot] : { ...roBot, tasks: [] }),
+  };
+  const { loadEmployee: roLoad } = vm.runInNewContext(
+    between("let employeeLoadVersion =", "function employeeApi(") + "\n({ loadEmployee })",
+    roCtx,
+  );
+  await roLoad();
+  assert.equal(roCtx.employeeTab.value, "settings", "refresh on readOnly settings must not hijack back to tasks");
+  roCtx.employeeTab.value = "chat";
+  await roLoad();
+  assert.equal(roCtx.employeeTab.value, "tasks", "default chat tab redirects to tasks for readOnly recipient");
+
+  // 4. Template only mounts BotSharedSettings for mine === false, never for owner.
+  assert(source.includes("v-if=\"employeeTab === 'settings' && employee.mine === false && selectedEmployee && employee.id === selectedEmployee\""));
+  assert(source.includes("v-if=\"employee.readOnly && employeeTab === 'tasks' && employee.alerts?.length\""));
+});
+
+test("leaveEmployeeShare enforces confirmation, surfaces failure for retry, cleans cache/drafts, and guards concurrent bot switches", async () => {
+  const calls: any[] = [], cleared: any[] = [], toasts: string[] = [], prompts: string[] = [];
+  let shouldConfirm = false;
+  let apiImpl: (...args: any[]) => Promise<any> = async (...args) => { calls.push(args); return { ok: true }; };
+  const context: any = {
+    user: ref({ id: "bob" }),
+    selectedEmployee: ref("ea"),
+    employees: ref([{ id: "ea", name: "山茶" }, { id: "eb", name: "青松" }]),
+    employee: ref({ id: "ea", name: "山茶", mine: false }),
+    employeeLeaving: ref(false),
+    employeeLoadVersion: 0,
+    employeeComposers: ref({ ea: { text: "shared draft" }, eb: { text: "keep draft" } }),
+    employeeSession: ref("sess-ea"),
+    employeeTab: ref("settings"),
+    employeeTaskFocus: ref("t1"),
+    employeeError: ref(""),
+    confirm: (msg: string) => { prompts.push(msg); return shouldConfirm; },
+    api: (...args: any[]) => apiImpl(...args),
+    clearChatCache: async (...args: any[]) => { cleared.push(args); },
+    toast: (msg: string) => { toasts.push(msg); },
+    loadEmployee: async () => {
+      const next = context.employees.value[0];
+      context.selectedEmployee.value = next?.id || "";
+      context.employee.value = next ? { ...next, tasks: [] } : { tasks: [], memories: [], runs: [] };
+    },
+  };
+  const leave = vm.runInNewContext(
+    between("async function leaveEmployeeShare(", "function syncEmployeeSleepToList(") + "\nleaveEmployeeShare",
+    context,
+  );
+
+  // 1. Owner bot (mine: true) is ignored without confirmation or request.
+  context.employee.value = { id: "ea", name: "山茶", mine: true };
+  await leave("ea", "山茶");
+  assert.equal(prompts.length, 0);
+  assert.equal(calls.length, 0);
+
+  // 2. Cancelling confirmation sends no request and leaves selection & draft intact.
+  context.employee.value = { id: "ea", name: "山茶", mine: false };
+  shouldConfirm = false;
+  await leave("ea", "山茶");
+  assert.equal(prompts.length, 1);
+  assert(prompts[0].includes("山茶") && prompts[0].includes("退回"));
+  assert.equal(calls.length, 0);
+  assert.equal(context.selectedEmployee.value, "ea");
+  assert.equal(context.employeeTab.value, "settings");
+
+  // 3. Failed API request keeps current bot selected for retry and reports error.
+  shouldConfirm = true;
+  apiImpl = async (...args) => { calls.push(args); throw Error("网络异常"); };
+  await leave("ea", "山茶");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), ["/employees/ea/sharing", "POST", { userId: "bob", access: "revoked" }]);
+  assert.equal(context.employeeError.value, "网络异常");
+  assert.equal(context.selectedEmployee.value, "ea");
+  assert.equal(context.employeeComposers.value.ea.text, "shared draft");
+  assert.equal(context.employeeLeaving.value, false);
+
+  // 4. Successful return clears ea's cache & draft, keeps eb's draft, toasts, and switches to eb.
+  calls.length = 0;
+  context.employeeError.value = "";
+  apiImpl = async (...args) => { calls.push(args); return { ok: true }; };
+  await leave("ea", "山茶");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(cleared, [["bob", "ea"]]);
+  assert.equal(context.employeeComposers.value.ea, undefined);
+  assert.equal(context.employeeComposers.value.eb.text, "keep draft");
+  assert.equal(context.selectedEmployee.value, "eb");
+  assert.equal(toasts.at(-1), "已退回「山茶」的共享");
+  assert.equal(context.employeeLeaving.value, false);
+
+  // 5. Returning the last remaining bot enters empty state cleanly; switching bots mid-flight never wipes the newly selected bot.
+  context.employees.value = [{ id: "eb", name: "青松" }, { id: "ec", name: "修竹" }];
+  context.selectedEmployee.value = "eb";
+  context.employee.value = { id: "eb", name: "青松", mine: false };
+  context.employeeComposers.value = { eb: { text: "drop eb" }, ec: { text: "keep ec" } };
+  let finishLeave!: (v: any) => void;
+  apiImpl = (...args) => {
+    calls.push(args);
+    return new Promise((resolve) => { finishLeave = resolve; });
+  };
+  const pendingLeave = leave("eb", "青松");
+  assert.equal(context.employeeLeaving.value, true);
+  // Simulate user switching to "ec" while POST /sharing for "eb" is in flight.
+  context.selectedEmployee.value = "ec";
+  context.employee.value = { id: "ec", name: "修竹", mine: true };
+  context.employeeSession.value = "sess-ec";
+  context.employeeTab.value = "memories";
+  context.loadEmployee = async () => {};
+  finishLeave({ ok: true });
+  await pendingLeave;
+  assert.equal(context.selectedEmployee.value, "ec", "must not overwrite new bot selection");
+  assert.equal(context.employeeSession.value, "sess-ec");
+  assert.equal(context.employeeTab.value, "memories");
+  assert.equal(context.employeeComposers.value.eb, undefined);
+  assert.equal(context.employeeComposers.value.ec.text, "keep ec");
+});

@@ -352,7 +352,7 @@ const employee = ref({
   employeeSaving = ref(false),
   employeeSleepSaving = ref(false),
   employeeSleepScheduleSaving = ref(false),
-  employeeDeleting = ref(false), employeeResetting = ref(""),
+  employeeDeleting = ref(false), employeeResetting = ref(""), employeeLeaving = ref(false),
   workRailOpen = ref(false),
   employeeMenu = ref(null),
   debugRevision = ref(0),
@@ -696,7 +696,7 @@ const employeeStatus = computed(() =>
 );
 const employeeTabs = computed(() => {
   const bot = employee.value;
-  if (bot.readOnly) return [["tasks", "任务"]];
+  if (bot.readOnly) return [["tasks", "任务"], ...(bot.mine === false ? [["settings", "设置"]] : [])];
   return [
     ["chat", "对话"],
     ["tasks", "任务"],
@@ -706,11 +706,12 @@ const employeeTabs = computed(() => {
     ...(bot.mine || bot.canEditSkills || bot.canEditMcp ? [["capabilities", "技能 / MCP"]] : []),
     ["experience", "经历"],
     ...(bot.canManage ? [["sharing", "共享"]] : []),
-    ...(bot.canEditSettings || bot.canEditPrinciples || bot.canManage ? [["settings", "设置"]] : []),
+    ...(bot.mine === false || bot.canEditSettings || bot.canEditPrinciples || bot.canManage ? [["settings", "设置"]] : []),
   ];
 });
 watch([
   employeeTab,
+  () => employee.value.mine,
   () => employee.value.readOnly,
   () => employee.value.canEditSettings,
   () => employee.value.canEditPrinciples,
@@ -719,8 +720,9 @@ watch([
   () => employee.value.canAccessBrowser,
 ], () => {
   if (employee.value.id !== selectedEmployee.value) return;
-  if (employee.value.readOnly) employeeTab.value = "tasks";
-  else if (employee.value.mine === false && !employeeTabs.value.some(([tab]) => tab === employeeTab.value)) employeeTab.value = "chat";
+  if (employee.value.mine === false && !employeeTabs.value.some(([tab]) => tab === employeeTab.value)) {
+    employeeTab.value = employee.value.readOnly ? "tasks" : "chat";
+  }
 });
 async function openBotAlert(alert) {
   const id = selectedEmployee.value;
@@ -1251,7 +1253,7 @@ async function enter(result) {
       if (employee.value.readOnly) {
         employeeSession.value = "";
         employeeTaskFocus.value = route.task || "";
-        employeeTab.value = "tasks";
+        employeeTab.value = !route.task && route.tab === "settings" ? "settings" : "tasks";
       } else if (route.session) {
         employeeSession.value = route.session;
         employeeTab.value = "chat";
@@ -1298,8 +1300,8 @@ async function enter(result) {
       if (route.task) {
         await openEmployeeTask(route.task);
       } else if (route.tab && !employeeTabs.value.some(([tab]) => tab === employeeTab.value)) {
-        employeeTab.value = "chat";
-        resetEmployeeVisitedTabs("chat");
+        employeeTab.value = employee.value.readOnly ? "tasks" : "chat";
+        resetEmployeeVisitedTabs(employeeTab.value);
       }
     });
   }
@@ -2207,10 +2209,19 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
         throw e;
       }
       if (user.value?.id !== owner || request !== employeeLoadVersion || epoch < employeeLoadEpoch) return;
-      void pruneChatCache(owner, list.map((entry) => entry.id));
+      const visibleIds = new Set(list.map((entry) => entry.id));
+      void pruneChatCache(owner, [...visibleIds]);
+      for (const cid of Object.keys(employeeComposers.value || {})) {
+        if (!visibleIds.has(cid)) delete employeeComposers.value[cid];
+      }
       employees.value = mergeEmployeeList(list).map(wrapRow);
       activeTaskCount.value = list.reduce((count, item) => count + (item.activeTasks || 0), 0);
-      id = list.find((entry) => entry.id === selectedEmployee.value)?.id || list[0]?.id || "";
+      const prevSelected = selectedEmployee.value;
+      id = list.find((entry) => entry.id === prevSelected)?.id || list[0]?.id || "";
+      if (id !== prevSelected) {
+        employeeTaskFocus.value = "";
+        if (!id) employeeTab.value = "chat";
+      }
       selectedEmployee.value = id;
     }
     if (!id) {
@@ -2219,7 +2230,7 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       return;
     }
     prepareEmployee(id);
-    if (employee.value.readOnly && !includeOutputs) {
+    if (employee.value.readOnly && employeeTab.value !== "settings" && !includeOutputs) {
       employeeTab.value = "tasks";
       return await loadEmployee(passive, forceReplace, { skipList: true, fresh: true });
     }
@@ -2930,6 +2941,41 @@ function applySharedSettings(id, changes) {
   }
   if ("sleeping" in changes) syncEmployeeSleepToList(id);
 }
+async function leaveEmployeeShare(id = employee.value.id, name = employee.value.name) {
+  if (employeeLeaving.value || !id || id !== selectedEmployee.value || employee.value.mine !== false) return;
+  const label = name || "这位热心市民";
+  if (!confirm(`确定要退回「${label}」的共享吗？\n\n退回后，你将无法再访问这位热心市民，需要原主人重新共享才能恢复访问。\n此操作不会删除热心市民，也不会影响其他成员。`)) return;
+  const viewerId = user.value?.id;
+  if (!viewerId) return;
+  employeeLeaving.value = true;
+  try {
+    await api(`/employees/${encodeURIComponent(id)}/sharing`, "POST", { userId: viewerId, access: "revoked" });
+  } catch (error) {
+    employeeError.value = error.message;
+    employeeLeaving.value = false;
+    return;
+  }
+  try {
+    if (user.value?.id !== viewerId) return;
+    employeeLoadVersion++;
+    void clearChatCache(viewerId, id);
+    delete employeeComposers.value[id];
+    employees.value = employees.value.filter((entry) => entry.id !== id);
+    if (selectedEmployee.value === id) {
+      selectedEmployee.value = "";
+      employee.value = { tasks: [], memories: [], runs: [] };
+      employeeSession.value = "";
+      employeeTab.value = "chat";
+      employeeTaskFocus.value = "";
+    }
+    toast(`已退回「${label}」的共享`);
+    await loadEmployee(false, false, { fresh: true });
+  } catch (error) {
+    employeeError.value = error.message;
+  } finally {
+    employeeLeaving.value = false;
+  }
+}
 function syncEmployeeSleepToList(id) {
   const idx = employees.value.findIndex((e) => e.id === id);
   if (idx < 0) return;
@@ -3134,9 +3180,9 @@ async function applyRoute(route) {
       const id = employees.value.some((e) => e.id === route.employee) ? route.employee : selectedEmployee.value;
       const taskId = route.session ? "" : route.task || "";
       if (id && (id !== selectedEmployee.value || creatingEmployee.value || employee.value.id !== id)) await chooseEmployee(id, taskId);
-      else if (!route.session || view.value !== "employee") { creatingEmployee.value = false; employeeSession.value = ""; employeeTaskFocus.value = taskId; employeeTab.value = taskId ? "tasks" : "chat"; view.value = "employee"; }
+      else if (!route.session || view.value !== "employee") { creatingEmployee.value = false; employeeSession.value = ""; employeeTaskFocus.value = taskId; employeeTab.value = taskId || employee.value.readOnly ? "tasks" : "chat"; view.value = "employee"; }
       if (id && selectedEmployee.value === id) {
-        if (route.session) openEmployee(route.session);
+        if (route.session && !employee.value.readOnly) openEmployee(route.session);
         else if (route.task) await openEmployeeTask(route.task);
         else if (employeeTabs.value.some(([tab]) => tab === route.tab)) employeeTab.value = route.tab;
       }
@@ -3367,7 +3413,7 @@ const unread = useUnread(
       <div v-if="groupWorkspaceMounted" v-show="groupWorkspaceActive" class="workspace-keep-pane">
         <GroupChat :api="api" :csrf="csrfToken" :user="user" :can-execute="canExecute" :group-id="selectedGroup" :group-summary="selectedGroupSummary" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :message-event="groupMessageEvent" :town-event="townEvent" :employee-event="drawerEmployeeEvent" :active="groupWorkspaceActive" @task-change="setGroupTask" @changed="loadGroupsSoon()" @employee-created="refreshEmployeeListSoon(); bootstrapSoon()" @town-subscribe="setTownSubscribe" @created="groupCreated" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="setGroupTask($event)" @read="unread.groupRead" />
       </div>
-      <section v-if="employeeWorkspaceMounted" v-show="employeeWorkspaceActive" class="employee-workspace" :aria-busy="employeeDeleting">
+      <section v-if="employeeWorkspaceMounted" v-show="employeeWorkspaceActive" class="employee-workspace" :aria-busy="employeeDeleting || employeeLeaving">
         <template v-if="(creatingEmployee || !employees.length)">
           <PageHeader :title="canCreateBot ? '召唤热心市民' : '热心市民'" :subtitle="canCreateBot ? '取个名字，交代工作方向，就可以开始了。' : ''" :back="employees.length ? '返回' : ''" @back="creatingEmployee = false" />
           <div class="page-scroll create-page">
@@ -3476,10 +3522,10 @@ const unread = useUnread(
               <BotExperience :key="user.id + ':' + selectedEmployee" :api="api" :employee-id="selectedEmployee" :name="employee.name" :avatar="employee.avatar" :viewer="user" :owner="employee.mine" />
             </div>
           </div>
-          <div v-if="employeeTab === 'settings' && !employee.mine && (employee.canEditSettings || employee.canEditPrinciples)" class="page-scroll">
-            <BotSharedSettings :key="selectedEmployee" :api="api" :employee="employee" @changed="applySharedSettings" />
+          <div v-if="employeeTab === 'settings' && employee.mine === false && selectedEmployee && employee.id === selectedEmployee" class="page-scroll">
+            <BotSharedSettings :key="selectedEmployee" :api="api" :employee="employee" :leaving="employeeLeaving" @changed="applySharedSettings" @leave="leaveEmployeeShare" />
           </div>
-          <details v-if="employee.readOnly && employee.alerts?.length" class="bot-alerts">
+          <details v-if="employee.readOnly && employeeTab === 'tasks' && employee.alerts?.length" class="bot-alerts">
             <summary>任务通知 · {{ employee.alerts.filter(a => !a.read).length }} 条未读</summary>
             <button v-for="alert in employee.alerts" :key="alert.id" type="button" class="ghost" @click="openBotAlert(alert)">
               <strong>{{ alert.read ? '' : '● ' }}{{ alert.title }}</strong>

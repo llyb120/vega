@@ -2,10 +2,11 @@
 import { computed, reactive, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 
-const props = defineProps({ employee: Object, api: Function });
-const emit = defineEmits(["changed"]);
-const allowBasic = computed(() => props.employee?.canEditSettings !== false);
-const allowPrinciples = computed(() => props.employee?.canEditPrinciples !== false);
+const props = defineProps({ employee: Object, api: Function, leaving: Boolean });
+const emit = defineEmits(["changed", "leave"]);
+const allowBasic = computed(() => props.employee?.canEditSettings === true);
+const allowPrinciples = computed(() => props.employee?.canEditPrinciples === true);
+const canEdit = computed(() => allowBasic.value || allowPrinciples.value);
 const fields = () => ({
   name: props.employee.name || "",
   instruction: props.employee.instruction || "",
@@ -36,7 +37,7 @@ const changes = computed(() => {
 const dirty = computed(() => Object.keys(changes.value).length > 0);
 
 async function save() {
-  if (busy.value || !dirty.value || (allowBasic.value && !draft.name.trim())) return;
+  if (busy.value || props.leaving || !dirty.value || (allowBasic.value && !draft.name.trim())) return;
   busy.value = true;
   error.value = "";
   const id = props.employee.id, patch = { ...changes.value };
@@ -55,44 +56,63 @@ async function save() {
 </script>
 
 <template>
-  <form class="card shared-settings" @submit.prevent="save">
-    <div class="section-heading">
-      <h3>共享设置</h3>
-      <span v-if="dirty" class="badge">未保存</span>
-    </div>
-    <div class="form-grid">
-      <label v-if="allowBasic">名称<input v-model="draft.name" maxlength="80" :disabled="busy" required /></label>
-      <label v-if="allowPrinciples">
-        <span>工作原则</span>
-        <textarea
-          v-model="draft.instruction"
-          rows="8"
-          maxlength="8000"
-          :disabled="busy"
-          placeholder="专属工作原则仅适用于这位热心市民，会补充在其归属用户的公共工作原则之后。"
-        ></textarea>
-      </label>
-    </div>
-    <div v-if="allowBasic" class="sleep">
-      <span><Icon name="moon" :size="16" />睡眠模式</span>
-      <button type="button" class="ghost execution-switch" role="switch" aria-label="睡眠模式"
-        :aria-checked="draft.sleeping" :disabled="busy" @click="draft.sleeping = !draft.sleeping">
-        <span class="execution-track"></span>
-      </button>
-    </div>
-    <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <div class="actions end">
-      <span v-if="saved" class="saved" role="status"><Icon name="check" :size="15" />已保存</span>
-      <button type="submit" class="primary" :disabled="busy || !dirty || (allowBasic && !draft.name.trim())">{{ busy ? '正在保存…' : '保存设置' }}</button>
-    </div>
-  </form>
+  <div class="shared-settings">
+    <form v-if="canEdit" class="card" @submit.prevent="save">
+      <div class="section-heading">
+        <h3>共享设置</h3>
+        <span v-if="dirty" class="badge">未保存</span>
+      </div>
+      <div class="form-grid">
+        <label v-if="allowBasic">名称<input v-model="draft.name" maxlength="80" :disabled="busy || leaving" required /></label>
+        <label v-if="allowPrinciples">
+          <span>工作原则</span>
+          <textarea
+            v-model="draft.instruction"
+            rows="8"
+            maxlength="8000"
+            :disabled="busy || leaving"
+            placeholder="专属工作原则仅适用于这位热心市民，会补充在其归属用户的公共工作原则之后。"
+          ></textarea>
+        </label>
+      </div>
+      <div v-if="allowBasic" class="sleep">
+        <span><Icon name="moon" :size="16" />睡眠模式</span>
+        <button type="button" class="ghost execution-switch" role="switch" aria-label="睡眠模式"
+          :aria-checked="draft.sleeping" :disabled="busy || leaving" @click="draft.sleeping = !draft.sleeping">
+          <span class="execution-track"></span>
+        </button>
+      </div>
+      <p v-if="error" class="error" role="alert">{{ error }}</p>
+      <div class="actions end">
+        <span v-if="saved" class="saved" role="status"><Icon name="check" :size="15" />已保存</span>
+        <button type="submit" class="primary" :disabled="busy || leaving || !dirty || (allowBasic && !draft.name.trim())">{{ busy ? '正在保存…' : '保存设置' }}</button>
+      </div>
+    </form>
+
+    <section class="card danger-zone">
+      <div class="section-heading">
+        <h3>退回共享</h3>
+      </div>
+      <p class="hint">退回后，你将无法再访问这位热心市民，需由原主人重新共享才能恢复访问。此操作不会删除热心市民，也不影响原主人和其他成员。</p>
+      <div class="actions end leave-actions">
+        <button type="button" class="danger" :disabled="busy || leaving" @click="emit('leave', employee.id, employee.name)">
+          <Icon name="logout" :size="15" />{{ leaving ? '正在退回…' : '退回共享' }}
+        </button>
+      </div>
+    </section>
+  </div>
 </template>
 
 <style scoped>
-.shared-settings { max-width: var(--read-w); margin: auto; }
-.section-heading { min-height: 24px; margin-bottom: 16px; }
+.shared-settings { display: grid; gap: 12px; max-width: var(--read-w); margin: 0 auto; }
+.shared-settings > .card + .card { margin-top: 0; }
+.section-heading { min-height: 24px; margin-bottom: 12px; }
 .sleep, .sleep > span, .saved { display: flex; align-items: center; gap: 6px; }
 .sleep { justify-content: space-between; padding-block: 10px; border-block: 1px solid var(--border); margin-block: 16px; }
 .error { margin-bottom: 12px; color: var(--danger); overflow-wrap: anywhere; }
 .saved { color: var(--ok); margin-right: auto; }
+.danger-zone { border-color: var(--danger-border); }
+.danger-zone h3 { color: var(--danger); }
+.danger-zone .hint { line-height: 1.6; }
+.leave-actions { margin-top: 14px; }
 </style>

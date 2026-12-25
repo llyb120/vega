@@ -98,8 +98,10 @@ export async function changeShare(employee: Employee, viewer: Viewer, input: Rec
   const store = employee.store;
   return store.transaction(async () => {
     const p = await employee.profile();
-    check(viewer.role !== "viewer" && viewer.id === p.ownerId, 403, "只有原主人可以管理共享");
     const { userId, access, settings, principles, skills, mcp, browser } = input;
+    const owner = viewer.role !== "viewer" && viewer.id === p.ownerId;
+    const leaving = !!viewer.id && viewer.id !== p.ownerId && userId === viewer.id && access === "revoked";
+    check(owner || leaving, 403, "只有原主人可以管理共享");
     check(typeof userId === "string" && !!userId && userId !== p.ownerId &&
       (access === "use" || access === "read" || access === "revoked"), 400, "共享对象或权限无效");
     for (const flag of [settings, principles, skills, mcp, browser]) {
@@ -110,6 +112,9 @@ export async function changeShare(employee: Employee, viewer: Viewer, input: Rec
     check(access !== "use" || user?.role !== "viewer", 403, "只读账号仅可查看任务");
     const share: BotShare = await getShare(store, p) ?? { employeeId: p.id, ownerId: p.ownerId, members: [], sources: [] };
     let member = share.members.find(m => m.userId === userId);
+    if (leaving) {
+      check(share.employeeId === p.id && !!member && member.access !== "revoked", 404, "没有此共享成员");
+    }
     const prev = memberPermissions(member);
     if (!member) {
       check(access !== "revoked", 404, "没有此共享成员");

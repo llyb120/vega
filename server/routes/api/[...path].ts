@@ -1047,7 +1047,6 @@ export default defineEventHandler(async (event) => {
       const profile = { ...base, chatSession: access.mine ? base.chatSession : access.writable ? access.member?.session : undefined };
       const query = getRequestURL(event).searchParams;
       if (path[2] === "sharing" && path.length === 3) {
-        check(access.mine && access.writable, 403, "只有原主人可以管理共享");
         if (method === "POST") {
           const member = await changeShare(employee, user, a);
           if (member.access !== "use" && member.session) engine.cancel(member.session);
@@ -1055,7 +1054,7 @@ export default defineEventHandler(async (event) => {
           const account = (await auth.users()).find(u => u.id === member.userId);
           // Only the recipient's own access changed. Owner tabs can patch one row
           // without invalidating their workspace. Never send the private session.
-          engine.emit({ type: "bot_share_changed", targetUser: user.id, data: {
+          engine.emit({ type: "bot_share_changed", targetUser: base.ownerId, data: {
             employeeId: base.id,
             member: {
               id: member.userId,
@@ -1067,6 +1066,7 @@ export default defineEventHandler(async (event) => {
           engine.emit({ type: "bot_share_changed", targetUser: member.userId, data: { employeeId: base.id } });
           return { ok: true };
         }
+        check(access.mine && access.writable, 403, "只有原主人可以管理共享");
         check(method === "GET", 405, "GET required");
         const allUsers = (await auth.users()).filter(u => u.id !== user.id);
         const byId = new Map(allUsers.map(u => [u.id, u]));

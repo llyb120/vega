@@ -16,7 +16,7 @@ import apiHandler from "../server/routes/api/[...path]";
 import { Redactor, sleep } from "../server/core/util";
 import { DeliveryReview } from "../server/core/delivery-review";
 import { ensureBond } from "../server/core/soul";
-import { BOT_ARCHIVE, migrateBotGroups, getShare, dialogRow, sharedTask } from "../server/core/bot-sharing";
+import { BOT_ARCHIVE, migrateBotGroups, getShare, changeShare, dialogRow, sharedTask } from "../server/core/bot-sharing";
 import { BOT_RESTORED, botMigration, rollbackBotGroups } from "../server/core/bot-group-migration";
 import { eventAllowed } from "../server/core/http-auth";
 import { archivePage, dialogTimeline, dialogMessage } from "../web/src/dialog-timeline.js";
@@ -846,5 +846,118 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     await post(route + "/sharing", { userId: alice.id, access: "revoked" });
     assert.deepEqual((await get(route + "/sharing")).users.map((u: any) => u.id), [observer.id]);
     assert.deepEqual((await get(route + "/sharing?q=ali")).users.map((u: any) => u.id), [alice.id]);
+
+    // 8. Recipient self-return (leave share) across use, read, viewer accounts + privilege boundaries & SSE events.
+    const outsider = await instance.auth.add({ username: "outsider", role: "operator", password });
+    await post(route + "/sharing", {
+      userId: alice.id,
+      access: "use",
+      settings: true,
+      principles: true,
+      skills: true,
+      mcp: true,
+      browser: true,
+    });
+    await post(route + "/sharing", { userId: bob.id, access: "read" });
+
+    // Open Alice's DM session and inject an alert for Bob so we can verify cleanup & cancellation.
+    headers = aliceHeaders;
+    const aliceDm = (await get(route + "/chat")).session.id;
+    await store.save("bot-alerts", fresh.id + ":" + bob.id, [
+      { id: "a1", taskId: freshTask.id, at: Date.now(), title: "提醒", text: "测试提醒", status: "waiting" },
+    ]);
+
+    // Alice (shared member) cannot list sharing, escalate/downgrade herself, edit own flags, or revoke another member.
+    await get(route + "/sharing", 403);
+    await get(route + "/sharing?q=bob", 403);
+    await post(route + "/sharing", { userId: alice.id, access: "use", settings: false }, 403);
+    await post(route + "/sharing", { userId: alice.id, access: "read" }, 403);
+    await post(route + "/sharing", { userId: bob.id, access: "revoked" }, 403);
+    await post(route + "/sharing", { userId: user.id, access: "revoked" }, 403);
+
+    // Unshared outsider cannot view or return share.
+    await login("outsider");
+    await post(route + "/sharing", { userId: outsider.id, access: "revoked" }, 404);
+    await assert.rejects(changeShare(freshWorker, outsider, { userId: outsider.id, access: "revoked" }), /没有此共享成员/);
+
+    // Alice actively returns her "use" share -> cancels active DM turn, revokes all permissions, emits SSE to owner & Alice.
+    headers = aliceHeaders;
+    const cancelledSessions: string[] = [];
+    const origCancel = engine.cancel.bind(engine);
+    engine.cancel = (sid: string) => { cancelledSessions.push(sid); return origCancel(sid); };
+    const leaveEvents: any[] = [];
+    const onLeaveEvent = (ev: any) => { if (ev.type === "bot_share_changed") leaveEvents.push(ev); };
+    engine.events.on("event", onLeaveEvent);
+    try {
+      await post(route + "/sharing", { userId: alice.id, access: "revoked", settings: true });
+    } finally {
+      engine.events.off("event", onLeaveEvent);
+      engine.cancel = origCancel;
+    }
+    assert.deepEqual(cancelledSessions, [aliceDm]);
+    assert.deepEqual(leaveEvents.map(({ targetUser, data }) => [targetUser, data]), [
+      [user.id, {
+        employeeId: fresh.id,
+        member: {
+          id: alice.id,
+          username: "alice",
+          role: "operator",
+          disabled: false,
+          access: "revoked",
+          settings: false,
+          principles: false,
+          skills: false,
+          mcp: false,
+          browser: false,
+        },
+      }],
+      [alice.id, { employeeId: fresh.id }],
+    ]);
+    assert.equal(await eventAllowed(alice, { session: aliceDm }), false);
+    await get(route, 404);
+    assert.ok(!(await get("/employees")).some((e: any) => e.id === fresh.id));
+    // Returning again after already revoked returns 404.
+    await post(route + "/sharing", { userId: alice.id, access: "revoked" }, 404);
+    await assert.rejects(changeShare(freshWorker, alice, { userId: alice.id, access: "revoked" }), /没有此共享成员/);
+
+    // Owner's bot & remaining members (bob, observer) are untouched; owner roster no longer lists alice.
+    headers = owner;
+    assert.equal((await get(route)).name, "青松协作版");
+    assert.deepEqual((await get(route + "/sharing")).users.map((u: any) => [u.id, u.access]), [
+      [observer.id, "read"],
+      [bob.id, "read"],
+    ]);
+    const persistedAfterAliceLeft = (await getShare(store, await freshWorker.profile()))!;
+    const aliceRecord = persistedAfterAliceLeft.members.find((m) => m.userId === alice.id)!;
+    assert.equal(aliceRecord.access, "revoked");
+    assert.equal(aliceRecord.migration, undefined);
+    assert.deepEqual(
+      [aliceRecord.settings, aliceRecord.principles, aliceRecord.skills, aliceRecord.mcp, aliceRecord.browser],
+      [false, false, false, false, false],
+    );
+
+    // Bob ("read" member) returns share -> clears alerts and drops access.
+    headers = bobHeaders;
+    assert.equal((await get(route)).alerts.length, 1);
+    await post(route + "/sharing", { userId: bob.id, access: "revoked" });
+    await get(route, 404);
+    assert.equal(await store.object("bot-alerts", fresh.id + ":" + bob.id), undefined);
+
+    // Observer ("viewer" role account with "read" share) can also return share despite viewer write restrictions.
+    await login("observer");
+    await post(route + "/sharing", { userId: observer.id, access: "use" }, 403);
+    await post(route + "/sharing", { userId: observer.id, access: "revoked" });
+    await get(route, 404);
+    assert.ok(!(await get("/employees")).some((e: any) => e.id === fresh.id));
+
+    // Owner sees empty active roster and can re-share to Alice normally.
+    headers = owner;
+    assert.deepEqual((await get(route + "/sharing")).users, []);
+    await post(route + "/sharing", { userId: alice.id, access: "use", principles: true });
+    headers = aliceHeaders;
+    const reshared = await get(route);
+    assert.equal(reshared.mine, false);
+    assert.equal(reshared.canEditPrinciples, true);
+    assert.equal(reshared.canEditSettings, false);
   });
 });

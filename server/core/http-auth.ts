@@ -180,7 +180,7 @@ export async function gate(event: H3Event, path: string) {
     return;
   }
   if (/^\/api\/employees(?:\/|$)/.test(path) && (role === "operator" || event.method === "GET")) return;
-  if (/^\/api\/employees\/[^/]+\/alerts$/.test(path) && event.method === "POST") return;
+  if (/^\/api\/employees\/[^/]+\/(?:alerts|sharing)$/.test(path) && event.method === "POST") return;
   if (path === "/api/usage" && event.method === "GET") return;
   if (path === "/api/experiences" && event.method === "GET") return;
   if (

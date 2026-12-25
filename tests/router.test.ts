@@ -263,3 +263,21 @@ test("workspace file manager is accessible to every role outside the admin navig
   assert(sidebar.indexOf('title="文件管理"') < sidebar.indexOf('<template v-if="isAdmin">'));
   assert(!source.includes("view === 'workspace' && isAdmin"));
 });
+
+test("readOnly shared bot routes preserve /settings while blocking session or disallowed tab URLs", async () => {
+  const s = app("https://vega.test/employees/ea/settings");
+  s.c.employee.value = { id: "ea", mine: false, readOnly: true };
+  s.c.employeeTabs.value = [["tasks"], ["settings"]];
+  await s.c.applyRoute(parseRoute("https://vega.test/employees/ea/settings"));
+  s.c.start();
+  s.c.syncRoute(true);
+  assert.equal(s.c.employeeTab.value, "settings");
+  assert.equal(s.location.pathname, "/employees/ea/settings");
+
+  // Navigating to root or disallowed tab or session falls back to tasks (never opens private session or chat).
+  await s.c.applyRoute(parseRoute("https://vega.test/employees/ea/memories"));
+  assert.equal(s.c.employeeTab.value, "tasks");
+  await s.c.applyRoute(parseRoute("https://vega.test/employees/ea/sessions/s1"));
+  assert.equal(s.c.employeeSession.value, "");
+  assert.equal(s.c.employeeTab.value, "tasks");
+});

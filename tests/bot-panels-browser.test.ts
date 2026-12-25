@@ -36,7 +36,7 @@ test("shared BOT grants save in place and read-only histories stay scoped to the
       const find = (s, el = root) => el.querySelector(s);
       const input = (el, value) => { el.value = value; el.dispatchEvent(new Event('input', { bubbles: true })); };
       const change = (el, value) => { el.value = value; el.dispatchEvent(new Event('change', { bubbles: true })); };
-      const employee = reactive({ id: 'b', name: 'bot', instruction: 'initial' });
+      const employee = reactive({ id: 'b', name: 'bot', instruction: 'initial', mine: false, canEditSettings: true, canEditPrinciples: true });
       const users = Array.from({ length: 12 }, (_, i) => ({
         id: String(i), username: 'member-' + i, role: i === 1 ? 'viewer' : 'operator',
         access: i === 0 ? 'use' : i === 1 ? 'read' : 'revoked',
@@ -178,10 +178,11 @@ test("shared BOT grants save in place and read-only histories stay scoped to the
         check(!find('input[type=file]') && !!find('.mcp-item'), 'mcp-only capability hides skill uploader and shows MCP editor');
         mcpOnlyCaps.unmount();
 
-        let payload;
+        let payload, leftArgs = null, controlPosts = 0;
         const settings = fixture(BotSharedSettings, { employee,
-          api: async (_path, _method, body) => { payload = body; return {ok: true}; },
+          api: async (_path, _method, body) => { controlPosts++; payload = body; return {ok: true}; },
           onChanged: (id, changes) => { if (id === employee.id) Object.assign(employee, changes); },
+          onLeave: (id, name) => { leftArgs = [id, name]; },
         });
         settings.mount(root);
         input(find('input'), 'updated');
@@ -191,23 +192,62 @@ test("shared BOT grants save in place and read-only histories stay scoped to the
         await settle();
         check(payload.name === 'updated' && !('instruction' in payload) && employee.name === 'updated', 'send changed fields only');
         check(find('textarea').value === 'remote' && find('button.primary').disabled, 'keep external updates and acknowledge save');
+        check(!!find('.danger-zone button.danger'), 'full shared settings also renders return-share button');
+        find('.danger-zone button.danger').click();
+        await settle();
+        check(controlPosts === 1 && leftArgs?.[0] === 'b' && leftArgs?.[1] === 'updated', 'return-share button emits leave without submitting settings form');
         settings.unmount();
 
-        // Principles-only shared settings hides name & sleep switch and only edits work principles.
-        const principlesOnlyEmp = reactive({ id: 'b', name: 'bot', instruction: 'init', canEditSettings: false, canEditPrinciples: true });
+        // Basic-only shared settings shows name & sleep switch + return-share, hiding work principles.
+        const basicOnlyEmp = reactive({ id: 'b', name: 'basic-bot', instruction: 'init', mine: false, canEditSettings: true, canEditPrinciples: false });
+        const basicPanel = fixture(BotSharedSettings, { employee: basicOnlyEmp, api: async () => ({ ok: true }) });
+        basicPanel.mount(root);
+        await settle();
+        check(!!find('input') && !!find('[role=switch]') && !find('textarea') && !!find('.danger-zone button.danger'), 'basic-only mode hides principles and keeps return-share');
+        basicPanel.unmount();
+
+        // Principles-only shared settings hides name & sleep switch and only edits work principles + return-share.
+        const principlesOnlyEmp = reactive({ id: 'b', name: 'bot', instruction: 'init', mine: false, canEditSettings: false, canEditPrinciples: true });
         const principlesPanel = fixture(BotSharedSettings, { employee: principlesOnlyEmp,
           api: async (_path, _method, body) => { payload = body; return { ok: true }; },
           onChanged: (_id, changes) => Object.assign(principlesOnlyEmp, changes),
         });
         principlesPanel.mount(root);
         await settle();
-        check(!find('input') && !find('[role=switch]') && !!find('textarea'), 'principles-only mode hides basic settings');
+        check(!find('input') && !find('[role=switch]') && !!find('textarea') && !!find('.danger-zone button.danger'), 'principles-only mode hides basic settings and keeps return-share');
         input(find('textarea'), 'updated principles');
         await settle();
         find('button.primary').click();
         await settle();
         check(payload.instruction === 'updated principles' && !('name' in payload), 'principles-only mode saves instruction');
         principlesPanel.unmount();
+
+        // No-edit-permission & implicit-undefined shared settings renders ONLY return-share card without form, inputs, or save button.
+        for (const noPermEmp of [
+          reactive({ id: 'b-ro', name: '只读市民', mine: false, readOnly: true, canEditSettings: false, canEditPrinciples: false }),
+          reactive({ id: 'b-implicit', name: '未显式授权市民', mine: false }),
+        ]) {
+          let emittedLeave = null;
+          const leaveOnlyPanel = fixture(BotSharedSettings, {
+            employee: noPermEmp,
+            leaving: noPermEmp.id === 'b-implicit',
+            api: async () => { throw Error('must not call settings save'); },
+            onLeave: (id, name) => { emittedLeave = [id, name]; },
+          });
+          leaveOnlyPanel.mount(root);
+          await settle();
+          check(!find('form') && !find('input') && !find('textarea') && !find('[role=switch]') && !find('button.primary'), 'unprivileged shared settings hides form and inputs');
+          const leaveBtn = find('.danger-zone button.danger');
+          check(!!leaveBtn, 'unprivileged shared settings shows return-share button');
+          if (noPermEmp.id === 'b-implicit') {
+            check(leaveBtn.disabled && leaveBtn.textContent.includes('正在退回'), 'leaving prop disables button and shows progress label');
+          } else {
+            leaveBtn.click();
+            await settle();
+            check(emittedLeave?.[0] === 'b-ro' && emittedLeave?.[1] === '只读市民', 'leave-only button emits target id and name');
+          }
+          leaveOnlyPanel.unmount();
+        }
 
         let stale, last;
         const message = (text, origin) => ({text, role:'user', files:[], seq:1, at:1000, origin});
