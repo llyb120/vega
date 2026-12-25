@@ -146,7 +146,7 @@ import {
   templateBriefKey,
   frameEvidenceSources, mainCoverage, upsertTaskBriefNote,
 } from "./phase-context";
-import { EVIDENCE_LIMIT, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH } from "./coverage";
+import { EVIDENCE_LIMIT, EVIDENCE_GUIDE, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH, COVERAGE_SOURCE_LIMIT, coverageAnchors, type CoverageIssue } from "./coverage";
 import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode } from "./config";
 import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
 import { omitPlaceholders } from "./tool-args";
@@ -1464,15 +1464,23 @@ export class Tools {
             ...(hasCoverage ? {
               items: {
                 type: "array", maxItems: COVERAGE_BATCH,
-                description: "op=coverage 本阶段增量。先批量登记稳定 id，后续只传变化。verified 引用本阶段已返回工具的短原文或截图 URL，blocked 写原因。省略 items 和 review 可分页读。",
+                description: this.session.asyncCoordinator
+                  ? "op=coverage 本阶段增量。先批量登记稳定 id，后续只传变化。verified 直接引用本阶段已返回工具的连续原文或截图 URL，blocked 写原因。多条独立原文用 sources，不要拼接一段未经逐条印证的总结。短原文只是建议，无需数精确字数。省略 items 和 review 可分页读。"
+                  : "op=coverage 本阶段增量。先批量登记稳定 id，后续只传变化。verified 引用本阶段已返回工具的短原文或截图 URL，blocked 写原因。省略 items 和 review 可分页读。",
                 items: { type: "object", required: ["id"], properties: {
                   id: { type: "string", maxLength: 120 },
                   status: { type: "string", enum: ["pending", "verified", "blocked", ...(research ? ["unconfirmed"] : [])] },
                   ...(research && {
                     optional: { type: "boolean", description: "仅首次登记普通调研的非必要扩展项时可选。用户要求、查全范围、编码和核心事实均不可选。" },
-                    reason: { type: "string", maxLength: 300, description: "unconfirmed 须说明实查范围及未能确认的原因，同时附成功回执原文 evidence。" },
+                    reason: { type: "string", maxLength: this.session.asyncCoordinator ? 1000 : 300, description: "unconfirmed 须说明实查范围及未能确认的原因，同时附成功回执原文 evidence。" },
                   }),
-                  evidence: { type: "string", maxLength: this.session.asyncCoordinator ? EVIDENCE_LIMIT : 240 },
+                  evidence: { type: "string", maxLength: this.session.asyncCoordinator ? EVIDENCE_LIMIT : 240,
+                    ...(this.session.asyncCoordinator && { description: "已取得的连续原文或截图 URL；简短优先，不必精确计字或强制单行。不要把综合结论作为一条原文。" }) },
+                  ...(this.session.asyncCoordinator && {
+                    sources: { type:"array", maxItems:COVERAGE_SOURCE_LIMIT, description:"verified 的多个独立原文；可替代 evidence，或补充更多确切引用，全部逐条核对。",
+                      items:{type:"object",required:["evidence"],properties:{evidence:{type:"string",maxLength:EVIDENCE_LIMIT},
+                        ...(!this.activePhaseRole && {ref:{type:"string",description:"本轮有效原始回执 main#seq 或 phaseSession#seq"}})}} },
+                  }),
                   ...(this.session.asyncCoordinator && !this.activePhaseRole && {
                     lookup: { type: "string", maxLength: 1200, description: "独立只读浏览器调查的具体问题和入口，登记后可由 sharedChecks 专家动态领取。禁止用于有依赖或会修改状态的操作。" },
                     ref: { type: "string", description: "引用本轮浏览器专家原始回执 phaseSession#seq，evidence 必须取自该条回执" },
@@ -2628,17 +2636,18 @@ export class Tools {
         }
         const reading = a.items == null && a.review == null;
         const delta = { items: a.items, review: a.review, ...(finish ? { result: a.result } : {}) };
+        const evidenceIssues: CoverageIssue[] = [];
         if (!reading) {
           for (const guard of [redact, this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()]) {
             assert(!guard || isDeepStrictEqual(guard.value(delta), delta), "禁止将凭据或密钥写入覆盖清单");
           }
           this.signal.throwIfAborted();
-          if (!main) await this.coverage!.update(delta);
+          if (!main) await this.coverage!.update(delta, evidenceIssues);
         }
         const currentTask = main && await (await this.engine.employeeFor(this.session)).findTask(this.session.taskId!);
         assert(!main || currentTask, "任务已不存在");
         const state = currentTask
-          ? await mainCoverage(this.engine.store, this.session, currentTask, reading ? undefined : delta)
+          ? await mainCoverage(this.engine.store, this.session, currentTask, reading ? undefined : delta, undefined, evidenceIssues)
           : this.coverage!.state;
         const summary = buildCoverageSummary(state);
         const unmatched = this.session.asyncCoordinator && Array.isArray(a.items)
@@ -2649,7 +2658,15 @@ export class Tools {
         // Link ONLY host-confirmed inputs, never echo caller-supplied references.
         const requestedIds = new Set<string>(Array.isArray(a.items) ? a.items.map((x:Obj)=>String(x.id).trim()) : []);
         const matchedSources = state.items.filter(item=>requestedIds.has(item.id) && item.status==="verified" && item.seq)
-          .map(item=>({id:item.id,ref:item.ref || (main?"main":this.session.id)+"#"+item.seq}));
+          .flatMap(item=>[...new Set(coverageAnchors(item).map(a=>a.ref || (main?"main":this.session.id)+"#"+a.seq))].map(ref=>({id:item.id,ref})));
+        let issueNotes = evidenceIssues.map(i=>({...i, ...(i.matches&&{matches:i.matches.map(a=>({
+          ref:a.ref || (main?"main":this.session.id)+"#"+a.seq,
+          quote:a.evidence?.slice(0,EVIDENCE_GUIDE), ...(a.evidence && a.evidence.length>EVIDENCE_GUIDE&&{quoteTruncated:true}),
+        }))})}));
+        // Recheck the live redactors when an async DB update finishes. Hints
+        // only quote the authorized input but a credential can be registered meanwhile.
+        for(const guard of [this.engine.redactors.get(rootId),this.engine.redactors.get(this.session.id)])
+          if(guard)issueNotes=guard.value(issueNotes);
         const recorded = matchedSources.length ? {matchedSources} : {};
         // A partial or blocked inventory stays open. Only a complete, cited inventory can end this phase.
         if (finish && !checkCoverage(summary).length)
@@ -2657,11 +2674,13 @@ export class Tools {
         return { ...(main && state.items.length ? { coverageRecorded: true } : {}), value: { ...summary, revision: state.revision, ...recorded,
           ...(this.coverage?.checks && { assignment: this.coverage.checks.current || null,
             instruction: this.coverage.checks.current ? "只核查当前 assignment，按其 id 回填，宿主自动续派。" : "本次分配结束，核对自己的清单后提交 review 和 result。" }),
+          ...(issueNotes.length && { evidenceIssues:issueNotes }),
           ...(unmatched.length && { unmatched, nextAction: "已保存其余回执。只补 unmatched，直接引用成功工具的连续原文或完整截图 URL。未核实项不能标为完成。" }),
           ...(main && summary.total && !summary.pending && !summary.blocked && !summary.reviewed && {
             nextAction: "所有核查项已关联回执。对照原要求反向查漏，并用 task_brief(op=coverage, review=查漏依据) 补交复核说明后再交付，无需重报 items。",
           }),
-          ...(reading && { offset, items: state.items.slice(offset, offset + 16), review: state.review }) } };
+          ...(reading && { offset, items: state.items.slice(offset, offset + 16).map(i=>({...i, ...(i.evidence&&i.evidence.length>EVIDENCE_GUIDE&&{evidence:i.evidence.slice(0,EVIDENCE_GUIDE),evidenceTruncated:true,evidenceChars:i.evidence.length}),
+             ...(i.additionalEvidence&&{additionalEvidence:i.additionalEvidence.map(a=>({...a,...(a.evidence&&a.evidence.length>EVIDENCE_GUIDE&&{evidence:a.evidence.slice(0,EVIDENCE_GUIDE),evidenceTruncated:true,evidenceChars:a.evidence.length})}))})})), review: state.review }) } };
       }
       const currentTask = this.session.taskId && this.session.employeeId && typeof this.engine.employeeFor === "function"
         ? await (await this.engine.employeeFor(this.session)).findTask(this.session.taskId).catch(() => undefined)

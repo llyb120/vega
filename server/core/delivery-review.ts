@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
 import { buildCodeCheckpointLedger, checkCoverage, findDirtyUiObservationSeqs, isSuccessfulObservation, isUiSandboxUrl } from "./agent-phase";
-import { buildCoverageSummary, receiptDigest, type Coverage } from "./coverage";
+import { buildCoverageSummary, coverageAnchors, EVIDENCE_GUIDE, receiptDigest, type Coverage } from "./coverage";
 import {
   browserMatches, gapExcerpts, citedSources, receiptNamespaces, isSource, linkEvidence, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, type ReviewFile,
 } from "./delivery-evidence";
@@ -529,11 +529,14 @@ export function browserObservations(rows: readonly Readonly<Message>[], stage: s
   // Bound preview text, never the index. An older extraction may be the only
   // record of a fact even when a later visit to that URL scored higher.
   const indexed = new Map<string, { id: string; quote: string; unconfirmed?: string }[]>();
-  for (const item of checks) {
-    if (!item.seq || !item.evidence || item.ref) continue;
-    const ref = stage + "#" + item.seq;
+  const sourceRows = new Map(rows.filter(r=>r.role==="tool").map(r=>[r.seq,r]));
+  for (const item of checks) for (const anchor of coverageAnchors(item)) {
+    if (!anchor.evidence || anchor.ref) continue;
+    const origin=sourceRows.get(anchor.seq);
+    if(anchor.receiptDigest && (!origin || receiptDigest(origin)!==anchor.receiptDigest))continue;
+    const ref = stage + "#" + anchor.seq;
     const items = indexed.get(ref) || [];
-    items.push({ id: item.id, quote: item.evidence, ...(item.status === "unconfirmed" && { unconfirmed: item.reason }) });
+    items.push({ id: item.id, quote: clip(anchor.evidence,EVIDENCE_GUIDE), ...(item.status === "unconfirmed" && { unconfirmed: item.reason }) });
     indexed.set(ref, items);
   }
   const index = [...new Set([...byProof.keys(), ...matches.keys(), ...evals.reverse(), ...sources])].filter(p => !query ||
@@ -651,32 +654,39 @@ export function checkInventory(
   let lookups = 0;
   for (const item of coverage.items) {
     if (item.status !== "verified" && item.status !== "unconfirmed") continue;
-    const proof = byRef.get(item.ref ?? source + "#" + item.seq);
-    const origin = item.ref && shared?.get(item.ref);
-    const local=item.seq && bySeq.get(item.seq);
-    if (!proof || (!item.ref && item.receiptDigest && (!local || receiptDigest(local)!==item.receiptDigest)) || (item.status === "unconfirmed" && (!item.optional || !item.reason || !item.evidence ||
-        !isSource(proof) || proof.navigationError)) || (item.ref && (source !== "main" || !origin || origin.seq !== item.seq ||
-        !(proof.tool.startsWith("browser_") || indexedReceipt(origin)) || proof.navigationError || !isSource(proof) || receiptDigest(origin) !== item.receiptDigest))) {
+    const anchors = coverageAnchors(item);
+    const valid = anchors.map(anchor => {
+      const proof = byRef.get(anchor.ref ?? source + "#" + anchor.seq);
+      const origin = anchor.ref && shared?.get(anchor.ref);
+      const local = bySeq.get(anchor.seq);
+      if (!proof || (!anchor.ref && anchor.receiptDigest && (!local || receiptDigest(local)!==anchor.receiptDigest)) ||
+          (item.status === "unconfirmed" && (!item.optional || !item.reason || !anchor.evidence || !isSource(proof) || proof.navigationError)) ||
+          (anchor.ref && (source !== "main" || !origin || origin.seq !== anchor.seq ||
+           !(proof.tool.startsWith("browser_") || indexedReceipt(origin)) || proof.navigationError || !isSource(proof) || receiptDigest(origin) !== anchor.receiptDigest)))
+        return;
+      return { proof, anchor };
+    });
+    if (!valid.length || valid.some(v=>!v)) {
       gaps.push(item.id + " 缺少本轮有效的核查回执");
       continue;
     }
-    // A long batch preview often omits the very line used for a check. Pair the
-    // host-matched excerpt with its claim so the auditor can check relevance.
-    const anchor = { id: clip(item.id, 60), ...(item.evidence ? { quote: clip(item.evidence, 120) } : {}) };
-    const covers = proof.covers ??= [];
-    if ((item.ref || covers.length < 8) && !covers.some(c => c.id === anchor.id && c.quote === anchor.quote))
-      covers.push(anchor);
-    // A more recent report readback can contain an exact copy of an earlier
-    // observation. Include that successful source too, within the sampling budget.
-    const quote = item.evidence;
-    if (proof.readBackOf && quote && lookups++ < 8) {
-      const earlier = rows.findLast(row => {
-        if (!row.seq || row.seq <= coverage.since || row.seq >= item.seq! || row.role !== "tool") return false;
-        const p = byRef.get(source + "#" + row.seq);
-        return p && !p.readBackOf && p.tool !== "write" && p.tool !== "edit" && row.text?.includes(quote);
-      });
-      const original = earlier && byRef.get(source + "#" + earlier.seq);
-      if (original && (original.covers ??= []).length < 8) original.covers.push(anchor);
+    // A multi-source item is covered only by ALL of its actual current
+    // anchors. Do not promote a partly stale item via its first result.
+    for(const match of valid) {
+      const {proof,anchor:originalAnchor}=match!;
+      const anchor = { id: clip(item.id, 60), ...(originalAnchor.evidence ? { quote: clip(originalAnchor.evidence, 120) } : {}) };
+      const covers = proof.covers ??= [];
+      if ((originalAnchor.ref || covers.length < 8) && !covers.some(c=>c.id===anchor.id&&c.quote===anchor.quote)) covers.push(anchor);
+      const quote=originalAnchor.evidence;
+      if (proof.readBackOf && quote && lookups++ < 8) {
+        const earlier = rows.findLast(row => {
+          if (!row.seq || row.seq <= coverage.since || row.seq >= originalAnchor.seq || row.role !== "tool") return false;
+          const p = byRef.get(source + "#" + row.seq);
+          return p && !p.readBackOf && p.tool !== "write" && p.tool !== "edit" && row.text?.includes(quote);
+        });
+        const original = earlier && byRef.get(source + "#" + earlier.seq);
+        if (original && (original.covers ??= []).length < 8) original.covers.push(anchor);
+      }
     }
   }
   if (checkCoverage(counts).length) gaps.push(label + " 覆盖检查未闭合，已核实 " + counts.verified + "/" + counts.total +
@@ -1066,7 +1076,7 @@ export class DeliveryReview {
       const coverage = saved.coverage?.cycle === coverageCycle(stage.taskId, task) ? saved.coverage : undefined;
       return { stage, phase, stageProofs, coverage, stageRows, sourceCut: cut?.generation };
     }));
-    const imported = new Set(mainInventory?.items.flatMap(i => i.ref ? [i.ref] : []));
+    const imported = new Set(mainInventory?.items.flatMap(i => coverageAnchors(i).flatMap(a=>a.ref?[a.ref]:[])));
     const shared = new Map<string, Readonly<Message>>();
     const dirtyUiPatchRefs = new Set<string>();
     const sandboxUiRefs = new Set<string>();

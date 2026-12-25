@@ -1,6 +1,6 @@
 import type { Message } from "./store";
 import { isSuccessfulObservation } from "./agent-phase";
-import { receiptDigest, type CoverageItem } from "./coverage";
+import { coverageAnchors, EVIDENCE_GUIDE, receiptDigest, type CoverageItem, type CoverageAnchor } from "./coverage";
 import type { Redactor } from "./util";
 
 // Only primary observations. Agent summaries, UI actions/writes, screenshots
@@ -39,11 +39,11 @@ export function originalFrameRows(rows:readonly Readonly<Message>[]) {
 }
 export function frameReceiptItems(rows:readonly Readonly<Message>[], source:string, items:CoverageItem[], query:string,
   redact:Redactor|undefined, offset=0, limit=16) {
-  const checks=new Map<string,CoverageItem[]>();
-  for(const item of items) if(item.seq && item.status==="verified") {
-    const ref=item.ref||source+"#"+item.seq;
+  const checks=new Map<string,(CoverageAnchor&{id:string})[]>();
+  for(const item of items) if(item.status==="verified") for(const a of coverageAnchors(item)) {
+    const ref=a.ref||source+"#"+a.seq;
     if(!checks.has(ref)) checks.set(ref,[]);
-    checks.get(ref)!.push(item);
+    checks.get(ref)!.push({...a,id:item.id});
   }
   const found:{ref:string;tool:string;target?:string;state:string;excerpt:string;checks:{id:string;quote?:string}[]}[]=[];
   const calls=new Map<string,Record<string,unknown>>();
@@ -65,7 +65,7 @@ export function frameReceiptItems(rows:readonly Readonly<Message>[], source:stri
       else if (typeof data?.url === "string") target = data.url;
     } catch {}
     if(!target && row.name==="read" && typeof args?.path==="string") target=args.path;
-    const linked=(checks.get(ref)||[]).filter(c=>!c.receiptDigest || c.receiptDigest===digest).map(c=>({id:c.id,quote:c.evidence}));
+    const linked=(checks.get(ref)||[]).filter(c=>!c.receiptDigest || c.receiptDigest===digest).map(c=>({id:c.id,quote:c.evidence?.slice(0,EVIDENCE_GUIDE),...(c.evidence&&c.evidence.length>EVIDENCE_GUIDE&&{quoteTruncated:true})}));
     const text=redact?.text(row.text!)??row.text!;
     const safeTarget=target && (redact?.text(target)??target);
     const safeChecks=redact?.value(linked)??linked;

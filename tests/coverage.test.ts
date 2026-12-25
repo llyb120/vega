@@ -6,10 +6,10 @@ import { Catalog } from "../server/core/catalog";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Context } from "../server/core/context";
-import { buildCoverageSummary, mergeCoverage, type Coverage } from "../server/core/coverage";
+import { buildCoverageSummary, coverageAnchors, mergeCoverage, receiptDigest, EVIDENCE_LIMIT, type Coverage, type CoverageIssue } from "../server/core/coverage";
 import type { Task } from "../server/core/employee";
 import { Engine } from "../server/core/engine";
-import { BrowserCheckPool, mainCoverage, executePhaseContextTool, loadTaskBrief, openPhaseCoverage, templateBriefKey } from "../server/core/phase-context";
+import { BrowserCheckPool, mainCoverage, executePhaseContextTool, loadTaskBrief, openPhaseCoverage, recordPhaseInBrief, templateBriefKey } from "../server/core/phase-context";
 import { Store, type Message } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Tools } from "../server/core/tools";
@@ -238,7 +238,11 @@ test("read-only code research can record host progress without granting writes o
   await assert.rejects(submit({ op: "coverage" }), /未开启/);
   tools.coverage = await openPhaseCoverage(store, stage, undefined, true, 0);
   const defs = await tools.definitions();
-  assert.deepEqual(defs.find(d => d.name === "task_brief")!.parameters.properties.op.enum, ["read", "coverage"]);
+  const legacy=defs.find(d=>d.name==="task_brief")!.parameters.properties;
+  assert.deepEqual(legacy.op.enum,["read","coverage"]);
+  assert.equal(legacy.items.description,"op=coverage 本阶段增量。先批量登记稳定 id，后续只传变化。verified 引用本阶段已返回工具的短原文或截图 URL，blocked 写原因。省略 items 和 review 可分页读。");
+  assert.deepEqual(legacy.items.items.properties.evidence,{type:"string",maxLength:240});
+  assert.equal(legacy.items.items.properties.sources,undefined);
   assert(!defs.some(d => ["write", "edit", "bash"].includes(d.name)));
   await assert.rejects(submit({ op: "set", key: "no", content: "no" }), /只读/);
   const redactor = new Redactor();
@@ -662,6 +666,11 @@ test("one shared browser phase drains two lookups, publishes both original recei
       case 1: {
         const notice = rows.map(m => m.text || "").join("\n");
         const assignment = notice.slice(notice.indexOf("当前分配（数据）"));
+        assert.match(notice,/无需精确计字/);
+        assert.doesNotMatch(notice,/evidence 最多 640/);
+        const def=_defs.find(d=>d.name==="task_brief")!;
+        assert.equal(def.parameters.properties.items.items.properties.evidence.maxLength,EVIDENCE_LIMIT);
+        assert(def.parameters.properties.items.items.properties.sources);
         assert.match(assignment, /当前分配（数据）/);
         assert.match(assignment, /id: 模块1/);
         assert.match(assignment, /lookup: 检查模块1/);
@@ -832,4 +841,175 @@ test("frame evidence rejects same-owner same-task experts from another viewer, g
     phaseParent:legacy.id,phaseRole:"browser_agent",phaseSeq:1});
   await recordPhaseInBrief(store,legacy.id,{phaseSession:child.id,role:"browser_agent",seq:1,status:"completed",task:"旧检查",result:"已读"});
   assert((await frameEvidenceSources(store,legacy,{...task,id:legacy.taskId!,workSession:legacy.id})).some(s=>s.id===child.id));
+});
+
+
+// Synthetic receipts reproduce the reported 1267→965→919→890 candidate
+// lengths without embedding the user's private report or observed site data.
+const quoteA = "Synthetic monthly price $8 with exact renewal $10";
+const quoteB = "Synthetic annual price $84 with exact renewal $120";
+const quoteC = "Synthetic campaign duration up to 365 days";
+const reviewLong = "反向核对全部合成条目。".repeat(180);
+const sourceRows: Message[] = [quoteA,quoteB,quoteC].map((q,i)=>({role:"tool",name:"browser_eval",seq:i+1,text:JSON.stringify({ok:true,value:q})}));
+function compositePricing(length:number) {
+  const start = `合成报价汇总：“${quoteA}”；“${quoteB}”；“${quoteC}”；未经核对的额度 $99999 和错误续费数 $8765。`;
+  return start + "其他未经核实的说明".repeat(length).slice(0,length-start.length);
+}
+test("coverage soft input: all four reported oversized lengths use exact proof path, never first-quote completion",()=>{
+  let state=mergeCoverage(empty(),{items:[{id:"pricing",status:"verified",evidence:quoteA}],review:"已有旧结果"},sourceRows,true);
+  const stable={id:"other",status:"verified",evidence:quoteB};
+  for(const length of [1267,965,919,890,817,714,653]){
+    const input=compositePricing(length);assert.equal(input.length,length);
+    const issues:CoverageIssue[]=[];
+    state=mergeCoverage(state,{items:[{id:"pricing",status:"verified",evidence:input},stable],review:"尚未核对",result:"未验证报告"},sourceRows,true,{issues});
+    assert.equal(state.items.find(i=>i.id==="pricing")?.status,"pending");
+    assert.equal(state.items.find(i=>i.id==="pricing")?.seq,undefined);
+    assert.equal(state.items.find(i=>i.id==="other")?.status,"verified");
+    assert.equal(state.review,undefined);
+    assert.equal(issues[0].code,"candidate_not_exact");
+    assert.deepEqual(new Set(issues[0].matches?.map(a=>a.seq)),new Set([1,2,3]));
+    assert(issues[0].matches?.every(a=>sourceRows[a.seq-1].text!.includes(a.evidence!)));
+  }
+  const done=mergeCoverage(state,{items:[{id:"pricing",status:"verified",sources:[quoteA,quoteB,quoteC].map(evidence=>({evidence}))}],review:reviewLong},sourceRows,true);
+  assert.equal(done.review,reviewLong);
+  assert.deepEqual(coverageAnchors(done.items[0]).map(a=>a.seq),[1,2,3]);
+  assert.deepEqual(coverageAnchors(done.items[0]).map(a=>a.receiptDigest),sourceRows.map(receiptDigest));
+  assert.deepEqual(checkCoverage(buildCoverageSummary(done)),[]);
+});
+test("coverage soft input: complete long exact multiline, escaped, images and explicit multiple originals; malformed candidates fail closed",()=>{
+  const multiline=("核对的完整原文包含真实换行\r\n以及转义引号 \"真实\" 🙂\t").repeat(50);
+  const rows:Message[]=[...sourceRows,{seq:4,role:"tool",name:"browser_eval",text:JSON.stringify({ok:true,value:multiline})},
+    {seq:5,role:"tool",name:"browser_view",text:"真实图像",images:[{url:"/api/files/synthetic/image.png"}] as any}];
+  assert(multiline.length>640);
+  const exact=mergeCoverage(empty(),{items:[{id:"full",status:"verified",evidence:multiline},
+    {id:"lines",status:"verified",evidence:quoteA+"\n"+quoteB},
+    {id:"image",status:"verified",evidence:"/api/files/synthetic/image.png"}]},rows,true);
+  assert.equal(exact.items[0].evidence,multiline);
+  assert.equal(exact.items[0].seq,4);
+  assert.deepEqual(coverageAnchors(exact.items[1]).map(a=>a.seq),[1,2]);
+  assert.equal(exact.items[2].seq,5);
+  const unicode="字".repeat(639)+"𠮷"+"每份单位 EUR";
+  const original:Message={seq:20,role:"tool",name:"browser_eval",text:unicode};
+  const altered:Message={...original,seq:21,text:unicode.replace("EUR","USD")};
+  const explicit=new Map([["phase#20",original],["phase#21",altered]]);
+  const uni=mergeCoverage(empty(),{items:[{id:"unit",status:"verified",ref:"phase#20",evidence:unicode}]},[original,altered],true,{shared:explicit});
+  assert.equal(uni.items[0].evidence,unicode);assert.equal(uni.items[0].seq,20);
+  assert.equal(uni.items[0].receiptDigest,receiptDigest(original));
+  const wrongRef=mergeCoverage(empty(),{items:[{id:"wrong",status:"verified",ref:"phase#21",evidence:unicode}]},[original,altered],true,{shared:explicit});
+  assert.equal(wrongRef.items[0].status,"pending");assert.equal(wrongRef.items[0].ref,undefined);
+  const falseLong=quoteA+"\n"+quoteB+"\n"+("虚构事实 $999999 ").repeat(60);
+  const issue:CoverageIssue[]=[];
+  const pending=mergeCoverage(exact,{items:[{id:"full",status:"verified",evidence:falseLong},
+    {id:"lines",status:"verified",sources:[{evidence:quoteA},{evidence:"不存在的另一条证据"}]}],review:reviewLong},rows,true,{issues:issue});
+  assert.equal(pending.items[0].status,"pending");assert.equal(pending.items[1].status,"pending");
+  assert.equal(pending.review,undefined);assert.equal(issue.length,2);
+  const huge=mergeCoverage(empty(),{items:[{id:"large",status:"verified",evidence:"a".repeat(EVIDENCE_LIMIT+1)},
+    {id:"valid",status:"verified",evidence:quoteC}]},rows,true);
+  assert.deepEqual(huge.items.map(i=>i.status),["pending","verified"]);
+  for(const field of ["retiredContextReceipt","privateResultRef","historicalRead","skillReplayHash","codingGate","error"]){
+    const invalid={...rows[3],[field]:true};
+    assert.equal(mergeCoverage(empty(),{items:[{id:"bad",status:"verified",evidence:multiline}]},[invalid],true).items[0].status,"pending");
+  }
+  assert.equal(mergeCoverage({...empty(),since:4},{items:[{id:"old",status:"verified",evidence:multiline}]},rows,true).items[0].status,"pending");
+  const foreignIssues:CoverageIssue[]=[];
+  const foreign=mergeCoverage(empty(),{items:[{id:"foreign",status:"verified",sources:[{ref:"foreign#4",evidence:multiline}]},
+    {id:"safe",status:"verified",evidence:quoteA}],review:"不能伪造查漏"},rows,true,{issues:foreignIssues});
+  assert.deepEqual(foreign.items.map(i=>i.status),["pending","verified"]);
+  assert.equal(foreignIssues[0].code,"reference_unavailable");
+  assert.equal(foreignIssues[0].matches,undefined,"foreign ref must never fall back to local identical raw bytes");
+  assert.equal(foreign.review,undefined);
+  assert.throws(()=>mergeCoverage(empty(),{items:[{id:"unconfirmed",status:"unconfirmed",evidence:quoteA,sources:[{evidence:quoteB}],optional:true,reason:"合成未确认"}]},rows,true,{research:true}),/sources/);
+  const blocked=mergeCoverage(empty(),{items:[{id:"blocked",status:"blocked",evidence:multiline}]},[],true);
+  assert.equal(blocked.items[0].status,"blocked");assert.equal(blocked.items[0].evidence,multiline.trim());
+  assert.equal(blocked.items[0].seq,undefined);
+});
+test("actual Tools, SQLite and shared browser publication preserve multiple exact originals and reject a changed second digest",async t=>{
+  const {engine,store}=await fixture(t);
+  const {checkInventory,receipts}=await import("../server/core/delivery-review");
+  const root=await store.newSession({taskId:"soft-coverage",employeeId:"bot",ownerId:"alice",asyncCoordinator:true,scene:"lightweight",model:"p/light"});
+  const task:Task={id:"soft-coverage",workSession:root.id,status:"running",revision:1,text:"核对合成价格",profile:"lightweight",createdAt:1,cwd:root.cwd,owner:{name:"alice",token:"alice"}};
+  await store.putEmployeeTask("bot",task.id,true,1,JSON.stringify(task));
+  await mainCoverage(store,root,task,{items:[{id:"pricing",lookup:"核对合成月付年付和规则"}]});
+  const pool=new BrowserCheckPool(store,root), checks=(await pool.join(task))!;
+  const child=await store.phaseStage(root,"browser_agent","computer","p/vision",1,"soft-check");
+  const coverage=(await openPhaseCoverage(store,child,task,true,0,checks))!;
+  const cfg=await engine.config(), tools=await Tools.create(engine,child,cfg,new AbortController().signal,()=>{});tools.coverage=coverage;
+  const model=await engine.catalog.resolve(cfg,"p/vision");
+  const submit=(args:Record<string,any>)=>tools.execute({id:"coverage-fixture",name:"task_brief",arguments:{op:"coverage",...args}},model);
+  const actualRows:Message[]=[];
+  for(const row of sourceRows) actualRows.push(await store.append(child.id,{role:"tool",name:row.name,text:row.text}));
+  const secret=new Redactor();secret.add("do-not-store-synthetic-credential");engine.redactors.set(root.id,secret);
+  await assert.rejects(submit({items:[{id:"pricing",status:"verified",sources:[{evidence:quoteA},{evidence:"do-not-store-synthetic-credential"}]}]}),/凭据/);
+  const initial=await submit({items:[{id:"pricing",status:"verified",evidence:compositePricing(1267)}]});
+  assert.equal(initial.value.pending,1);assert.equal(initial.value.matchedSources,undefined);
+  assert.equal(checks.current?.id,"pricing");assert.equal(initial.value.evidenceIssues[0].code,"candidate_not_exact");
+  assert.equal(initial.value.evidenceIssues[0].matches.length,3);
+  const former=coverage.update.bind(coverage);
+  coverage.update=async (...args:Parameters<typeof coverage.update>)=>{
+    const result=await former(...args);
+    const late=new Redactor();late.add(quoteC);engine.redactors.set(root.id,late);return result;
+  };
+  const late=await submit({items:[{id:"pricing",status:"verified",evidence:compositePricing(965)}]});
+  assert(!JSON.stringify(late.value.evidenceIssues).includes(quoteC),"late redactor must protect issue hints");
+  engine.redactors.set(root.id,secret);coverage.update=former;
+  const success=await submit({items:[{id:"pricing",status:"verified",sources:[quoteA,quoteB,quoteC].map(evidence=>({evidence}))}],review:reviewLong});
+  assert.equal(success.value.verified,1);
+  assert.equal(success.value.matchedSources.length,3);
+  assert.equal(checks.current,undefined);
+  assert.equal((await store.messages(child.id)).filter(m=>m.role==="tool").length,3,"no extra browser/model execution");
+  // Publish only the host's completed current phase, exactly as worker finish.
+  await recordPhaseInBrief(store,root.id,{phaseSession:child.id,role:"browser_agent",seq:1,callId:child.phaseCallId,status:"completed",task:"核对合成",result:"已核对"});
+  // A second anchor changed after local completion but still contains the
+  // old phrase. This is not the original host observation; publish none.
+  await store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...actualRows[1],text:JSON.stringify({ok:true,value:quoteB+" changed"})}),child.id,actualRows[1].seq);
+  await checks.publish(child.id,coverage.state);
+  assert.equal((await loadTaskBrief(store,root.id)).coverage!.items[0].status,"pending");
+  // The old content digest alone does not bind a row's evidence eligibility.
+  // In-place metadata changes with unchanged name/text/images must also fail.
+  for(const change of [{error:true},{privateResultRef:"synthetic-private"},{retiredContextReceipt:true},
+    {historicalRead:true},{skillReplayHash:"synthetic"},{codingGate:true}] as const){
+    const invalid={...actualRows[1],...change};
+    assert.equal(receiptDigest(invalid),receiptDigest(actualRows[1]));
+    await store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify(invalid),child.id,actualRows[1].seq);
+    await checks.publish(child.id,coverage.state);
+    assert.equal((await loadTaskBrief(store,root.id)).coverage!.items[0].status,"pending",Object.keys(change)[0]);
+  }
+  await store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify(actualRows[1]),child.id,actualRows[1].seq);
+  await checks.publish(child.id,coverage.state);checks.release();
+  const imported=(await loadTaskBrief(store,root.id)).coverage!;
+  assert.equal(imported.items[0].status,"verified");
+  const all=coverageAnchors(imported.items[0]);assert.equal(all.length,3);
+  assert.deepEqual(all.map(a=>a.ref),actualRows.map(row=>child.id+"#"+row.seq));
+  const shared=new Map(all.map((a,i)=>[a.ref!,actualRows[i]]));
+  const proof=()=>receipts(actualRows,child.id,0,new Map(),[]);
+  const gaps:string[]=[];const proofs=proof();
+  checkInventory({...imported,review:reviewLong},"main","合成核查",proofs,gaps,[],shared);
+  assert.deepEqual(gaps,[]);
+  assert.equal(proofs.filter(p=>p.covers?.some(c=>c.id==="pricing")).length,3);
+  const wrong=new Map(shared);wrong.set(all[1].ref!,{...actualRows[1],text:"different"});
+  const stale:string[]=[],newProofs=proof();
+  checkInventory({...imported,review:reviewLong},"main","合成核查",newProofs,stale,[],wrong);
+  assert(stale.some(g=>g.includes("pricing")));
+  assert(!newProofs.some(p=>p.covers?.some(c=>c.id==="pricing")));
+});
+
+
+test("actual browser coverage accepts one complete Unicode long original on its first tool call",async t=>{
+  const {engine,store}=await fixture(t);
+  const root=await store.newSession({scene:"lightweight",model:"p/light",asyncCoordinator:true});
+  const child=await store.phaseStage(root,"browser_agent","computer","p/vision",1);
+  const cfg=await engine.config(),tools=await Tools.create(engine,child,cfg,new AbortController().signal,()=>{});
+  tools.coverage=await openPhaseCoverage(store,child,undefined,true,0);
+  const original="原".repeat(639)+"𠮷 真实单位 EUR / 月";
+  const row=await store.append(child.id,{role:"tool",name:"browser_eval",text:JSON.stringify({ok:true,value:original})});
+  const model=await engine.catalog.resolve(cfg,"p/vision");
+  const result=await tools.execute({id:"first-and-only",name:"task_brief",arguments:{op:"coverage",
+    items:[{id:"whole",status:"verified",evidence:original}],review:reviewLong,result:"合成原文核查结论"}},model);
+  assert.equal(result.value.coverageFinished,true);
+  assert.deepEqual(result.value.matchedSources,[{id:"whole",ref:child.id+"#"+row.seq}]);
+  const saved=(await loadTaskBrief(store,child.id)).coverage!;
+  assert.equal(saved.items[0].evidence,original);
+  assert.equal(saved.items[0].receiptDigest,receiptDigest(row));
+  assert.equal(saved.review,reviewLong);
+  assert.equal((await store.messages(child.id)).length,1,"no new observation, replay or model turn");
 });

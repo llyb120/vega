@@ -3126,7 +3126,7 @@ export class Engine {
         const extra = session.asyncCoordinator
           ? "\n只引用实际回执中的原文或截图 URL，避免把归纳内容当成原文。补充改变范围时，停止范围外检查，不要为旧清单伪造完成记录。" +
             (session.phaseRole === "browser_agent"
-              ? "只查委派范围，复用 task_brief(op=evidence) 的已核实来源。同页尽量一次 browser_eval 批量提取完整行、单位、可见性和精确字面量，保留对象与结果对应关系。每项 evidence 最多 640 字，最终清单结论单独提交。" +
+              ? "只查委派范围，复用 task_brief(op=evidence) 的已核实来源。同页尽量一次 browser_eval 批量提取完整行、单位、可见性和精确字面量，保留对象与结果对应关系。优先简短连续原文或截图 URL，无需精确计字；多条独立原文用 sources 逐条引用，不要拼接主观总结。最终清单结论单独提交。" +
                 "仅普通调研的可选旁支可首次登记 optional=true，实查后仍无可靠依据用 unconfirmed 并附原文和调查范围 reason，明确披露未确认。必要项和查全不得降级。" +
                 (session.localBrowser ? "" : "优先在同一标签用 goto 连续核查，续做先确认旧标签仍存在。已取证的临时页及时关闭。导航默认返回 DOM 和正文，需图片时用 browser_view 或显式 view=true。不要重复已核实的范围。") : "")
           : "";
