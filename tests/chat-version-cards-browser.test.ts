@@ -38,7 +38,7 @@ async function api(path,method,payload){
 }
 const app=createApp({render:()=>h("main",{class:"chat-scroll"},
   foldChatVersionCards(rows.value).map(m=>h(ChatMessage,{key:m.chatVersionCard?.key||m.seq,message:m,name:"BOT",employeeId:"e",tasks:tasks.value,
-    taskStatus:{requirement:"waiting",report:"waiting",adaptive:"done"},canAnswer:true,canAcceptInterim:true,quotable:true,reportApi:allowRead.value?api:undefined,onTask:(id,target)=>links.push([id,target])})))});
+    taskStatus:{requirement:"waiting",report:"waiting",adaptive:"done",real:"done",active:"running"},canAnswer:true,canAcceptInterim:true,quotable:true,reportApi:allowRead.value?api:undefined,onTask:(id,target)=>links.push([id,target])})))});
 app.use(vaporInteropPlugin); app.config.errorHandler=e=>errors.push(String(e));app.mount(root);
 const turn=async()=>{await nextTick();await new Promise(r=>setTimeout(r,15));await nextTick();check(!errors.length,errors.join(";"))};
 const card=seq=>root.querySelector('[data-message-seq="'+seq+'"]');
@@ -134,6 +134,24 @@ const open=(el,label)=>{const b=[...el.querySelectorAll("button")].find(b=>b.get
   check(!card(16).querySelector(".chat-vh-body .chat-reply-fold.collapsed")&&!card(16).textContent.includes("程序校验 · 未调用 AI 复核"),"pending draft falsely settled or folded");
   open(card(16),"下一版");await turn();checkAdaptiveTerminal(2,"程序校验 · 未调用 AI 复核","程序已核验本次结果的确定性证据");
 
+  // A normal reply may imitate a previous host's decorative final marker.
+  // Only presentation hides this exact standalone suffix. Quote/code/user and
+  // trusted actual final receipt still retain their meaning and original data.
+  const marker="**已交付·未复核**", ordinaryText="普通沟通，任务仍在执行。\n\n"+marker;
+  const ordinary={role:"assistant",seq:20,text:ordinaryText,topicTaskId:"active",bubbleParts:["普通沟通，任务仍在执行。",marker]};
+  const userLiteral={role:"user",seq:21,text:ordinaryText};
+  const quoted={role:"assistant",seq:22,text:ordinaryText,quote:{seq:21,role:"user",text:"引用原文"}};
+  const code={role:"assistant",seq:23,text:"展示代码示例：\n\n\x60\x60\x60md\n\n"+marker+"\n\x60\x60\x60"};
+  const real={role:"assistant",seq:24,text:"真实交付内容。\n\n"+marker,delivery:true,conclusion:"success",deliveryQuality:"full",deliveryReviewStatus:"skipped_by_setting",taskNoticeId:"real-final",hostDeliveryTailV1:true,
+    tasks:[{id:"real",title:"真实任务",status:"done"}],deliveryVersion:{id:"real-version",number:1,status:"skipped_by_setting",revisionFamily:"real-frame"}};
+  tasks.value=[...tasks.value,{id:"real",title:"真实任务",status:"done",deliveryVersions:[real.deliveryVersion]},{id:"active",title:"执行中任务",status:"running"}];
+  rows.value=[...rows.value,ordinary,userLiteral,quoted,code,real];await turn();
+  check(card(20).textContent.includes("普通沟通")&&!card(20).textContent.includes("已交付·未复核"),"normal chat displayed a false terminal marker");
+  check(card(21).textContent.includes("已交付·未复核")&&card(22).textContent.includes("已交付·未复核")&&card(23).textContent.includes("已交付·未复核"),"literal user/quote/code content was changed");
+  check(card(24).textContent.includes("已交付·未复核")&&card(24).textContent.includes("真实交付内容"),"trusted final delivery marker lost");
+  check(ordinary.text===ordinaryText&&ordinary.bubbleParts[1]===marker,"original ordinary receipt was mutated");
+  let copiedLiteral="";Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async t=>{copiedLiteral=t}}});
+  open(card(20),"复制消息");await turn();check(copiedLiteral===ordinaryText,"ordinary copy lost the stored literal");
   check(!calls.some(c=>c[1]==="POST"),"version navigation must not submit an action");
   result.textContent="PASS";
 })().catch(e=>result.textContent="FAIL "+(e.stack||e.message));

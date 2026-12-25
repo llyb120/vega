@@ -247,6 +247,8 @@ export type Message = {
   delivery?: boolean;
   /** Host-provided quality of this delivery, independent of the task lifecycle status. */
   deliveryQuality?: "full" | "partial";
+  /** New true host receipt: strip only its exact machine tail from model history, not stored/UI text. */
+  hostDeliveryTailV1?: true;
   deliveryReviewStatus?: import("../../shared/delivery-review-mode").DeliveryReviewStatus;
   deliveryReviewReason?: string[];
   /** Host-set task conclusion marker on delivery/failure messages ("success" | "failed"); absent on waiting/approval prompts. */
