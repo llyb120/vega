@@ -314,7 +314,7 @@ export class Catalog {
             ].map((e) => [e, { reasoningEffort: e }]),
           );
           models[m.id] = {
-            name: m.name || m.id,
+            ...(m.name ? { name: m.name } : {}),
             limit: {
               context:
                 m.contextWindow?.defaultLength ||
@@ -547,9 +547,15 @@ export class Catalog {
   }
   async discoverModels(p: Obj, scope?: ProviderCatalogScope): Promise<Obj> {
     const fetched = await this.models(p, true, scope);
-    const merged = mergeCatalogModels(fetched.models, modelEntries(p.models));
+    const saved = modelEntries(p.models);
+    const merged = mergeCatalogModels(fetched.models, saved);
     const enriched = await this.enrichProviderModels(p, merged, true);
-    return dedupeProviderModels(enriched);
+    const models = dedupeProviderModels(enriched);
+    // Hidden, already-saved date snapshots still need their own labels, not another ID's.
+    const hiddenCatalogNames = Object.fromEntries(Object.keys(saved)
+      .filter(id => !Object.hasOwn(models, id) && typeof enriched[id]?.catalogName === "string")
+      .map(id => [id, enriched[id].catalogName]));
+    return { models, hiddenCatalogNames };
   }
   async resolve(config: Config | EffectiveConfig, selection = config.model) {
     const effective = config as EffectiveConfig;

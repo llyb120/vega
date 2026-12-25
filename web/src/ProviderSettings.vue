@@ -5,12 +5,14 @@ import { catalogContextModels, modelContext, parseContextTokens, serializeContex
 import {
   REASONING_EFFORT_PRESETS,
   effortLabel,
+  mergeCatalogModels,
   listEffectiveVariantKeys,
   normalizeEffortToken,
   normalizeReasoningEfforts,
   orderReasoningEfforts,
   resolveEffectiveModelVariants,
 } from "../../shared/reasoning-efforts";
+import { editModelName, syncCatalogName, useCatalogName } from "../../shared/model-names";
 import { isPersonalBlockedPreset, resolveEffectiveProtocol } from "../../shared/user-config";
 const confirm = window.confirm.bind(window);
 const props = defineProps({ api: Function, config: Object, userId: String, personal: Boolean });
@@ -213,6 +215,8 @@ function flatten(models, prefix = "") {
         "supportsVideo",
         "contextWindow",
         "contextSource",
+        "nameSource",
+        "catalogName",
         "cost",
         "localModel",
       ].some((k) => k in v)
@@ -380,41 +384,10 @@ async function discover() {
     });
     const incoming = catalogContextModels(result.models);
     const saved = modelMap.value || {};
-    const savedByLower = new Map();
-    for (const sk of Object.keys(saved)) {
-      const low = sk.toLowerCase();
-      if (!savedByLower.has(low)) savedByLower.set(low, sk);
-    }
-    const next = {};
-    const matchedIncoming = new Map();
-    for (const [k, m] of Object.entries(incoming)) {
-      if (Object.prototype.hasOwnProperty.call(saved, k)) {
-        matchedIncoming.set(k, m);
-        continue;
-      }
-      const ciKey = savedByLower.get(k.toLowerCase());
-      if (ciKey && !Object.prototype.hasOwnProperty.call(incoming, ciKey)) {
-        if (!matchedIncoming.has(ciKey)) matchedIncoming.set(ciKey, m);
-        continue;
-      }
-      next[k] = m;
-    }
-    for (const [sk, sv] of Object.entries(saved)) {
-      const inc = matchedIncoming.get(sk);
-      if (inc && sv && typeof sv === "object") {
-        const hasManualCtx = sv.contextSource !== "catalog" && Boolean(sv.limit?.context || sv.contextWindow);
-        const merged = {
-          ...inc,
-          ...sv,
-          ...(inc.limit || sv.limit ? { limit: { ...(inc.limit || {}), ...(sv.limit || {}) } } : {}),
-          ...(inc.options || sv.options ? { options: { ...(inc.options || {}), ...(sv.options || {}) } } : {}),
-        };
-        if (hasManualCtx && sv.contextSource === undefined) delete merged.contextSource;
-        if (inc.variants && Object.keys(inc.variants).length) merged.variants = copy(inc.variants);
-        next[sk] = merged;
-      } else {
-        next[sk] = sv;
-      }
+    const next = mergeCatalogModels(incoming, saved, "discovery");
+    for (const [key, label] of Object.entries(result.hiddenCatalogNames || {})) {
+      if (Object.hasOwn(saved, key) && !Object.hasOwn(incoming, key))
+        next[key] = syncCatalogName(next[key], saved[key], label);
     }
     modelMap.value = next;
     emit("notice", `已获取 ${Object.keys(result.models).length} 个模型`);
@@ -487,7 +460,7 @@ function addModel() {
   modelMap.value = {
     ...modelMap.value,
     [key]: modelMap.value[key] || {
-      name: key,
+      nameSource: "catalog",
       ...(apiType.value === "manual" ? { api: "openai-completions" } : {}),
       limit: { output: 32000 },
       modalities: { input: ["text"] },
@@ -836,7 +809,11 @@ onBeforeUnmount(() => {
               <span v-if="hasCustomCost(m)" class="badge">自定义价</span>
               <button type="button" class="icon sm" :aria-label="'移除 ' + key" title="移除" @click="{ const next = { ...modelMap }; delete next[key]; modelMap = next; }"><Icon name="close" :size="14" /></button>
               <div v-if="editingModel === key" class="model-edit" :class="{ 'with-protocol': !source }">
-                <label>显示名称<input v-model="m.name" /></label>
+                <div class="model-display-name">
+                  <label>显示名称<input :value="m.name || ''" :placeholder="m.catalogName || key" @input="editModelName(m, $event.target.value)" @change="!m.name?.trim() && useCatalogName(m)" /></label>
+                  <small class="hint">{{ m.nameSource === 'catalog' ? (m.catalogName ? '自动跟随目录' : '等待目录名称') : m.nameSource === 'manual' ? '保留当前名称' : '历史名称' }}<template v-if="m.catalogName && m.nameSource !== 'catalog'"> · 目录：{{ m.catalogName }}</template></small>
+                  <button v-if="m.nameSource !== 'catalog'" type="button" class="sm" @click="useCatalogName(m)">使用目录名称</button>
+                </div>
                 <label v-if="!source">接口格式<select :key="apiType + ':' + key" :value="modelApiValue(key, m)" :aria-label="'接口格式 ' + key" @change="setModelApi(key, $event.target.value)"><option v-if="apiType !== 'manual'" value="">跟随服务商（{{ inheritedProtocolLabel(key, m) }}）</option><option v-for="[value, label] in modelProtocols" :key="value" :value="value">{{ label }}</option></select></label>
                 <label>上下文长度<input :value="m.limit?.context || m.contextWindow || 200000" type="number" min="1024" @change="limitValue(key, 'context', $event.target.value)" /></label>
                 <label>输出上限<input :value="m.limit?.output || m.maxOutputTokens || 32000" type="number" min="32" @change="limitValue(key, 'output', $event.target.value)" /></label>
@@ -944,7 +921,10 @@ onBeforeUnmount(() => {
 .model-row.open .chev, .advanced[open] .chev { transform: rotate(90deg); }
 .model-edit { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; flex-basis: 100%; padding: 4px 6px 8px 28px; }
 .model-edit.with-protocol { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.model-edit > label { display: grid; gap: 4px; font-size: 12px; }
+.model-display-name { display: grid; align-content: start; justify-items: start; gap: 4px; min-width: 0; }
+.model-display-name label { width: 100%; min-width: 0; }
+.model-display-name small { overflow-wrap: anywhere; }
+.model-edit > label, .model-display-name label { display: grid; gap: 4px; font-size: 12px; }
 .badge.proto-responses { background: var(--accent-soft); color: var(--accent); }
 .model-flags { display: flex; gap: 16px; grid-column: 1 / -1; }
 .model-efforts { grid-column: 1 / -1; display: grid; gap: 6px; padding-top: 6px; border-top: 1px dashed var(--border); }

@@ -1,3 +1,5 @@
+import { keepOwnNameSource, syncCatalogName } from "./model-names";
+
 export const REASONING_EFFORT_PRESETS = [
   "none",
   "minimal",
@@ -222,6 +224,7 @@ export function listEffectiveVariantKeys(
 function mergeSingleCatalogAndSavedModel(
   dyn: Record<string, any>,
   saved: Record<string, any>,
+  source: "raw" | "discovery",
 ): Record<string, any> {
   const dynHasVariants = isPlainRecord(dyn.variants) && Object.keys(dyn.variants).length > 0;
   const savedHasVariants = isPlainRecord(saved.variants) && Object.keys(saved.variants).length > 0;
@@ -251,10 +254,11 @@ function mergeSingleCatalogAndSavedModel(
   if (hasExplicitSavedContext && saved.contextSource === undefined) {
     delete merged.contextSource;
   }
-  if (dynHasVariants && (!savedHasVariants || saved.contextSource === "catalog")) {
+  if (dynHasVariants && (source === "discovery" || !savedHasVariants || saved.contextSource === "catalog")) {
     merged.variants = dyn.variants;
   }
-  return merged;
+  // Discovery already merged any local alias; never treat that alias as the directory label.
+  return syncCatalogName(merged, saved, source === "discovery" ? dyn.catalogName : dyn.name);
 }
 
 /**
@@ -265,6 +269,7 @@ function mergeSingleCatalogAndSavedModel(
 export function mergeCatalogModels(
   catalogModels: Record<string, any> = {},
   savedModels: Record<string, any> = {},
+  source: "raw" | "discovery" = "raw",
 ): Record<string, any> {
   const savedByLower = new Map<string, string>();
   for (const savedKey of Object.keys(savedModels)) {
@@ -285,12 +290,12 @@ export function mergeCatalogModels(
       }
       continue;
     }
-    out[catKey] = dyn;
+    out[catKey] = source === "raw" && isPlainRecord(dyn) ? syncCatalogName(dyn, undefined, dyn.name) : dyn;
   }
   for (const [savedKey, saved] of Object.entries(savedModels)) {
     const dyn = matchedCatalogBySaved.get(savedKey);
     if (dyn && isPlainRecord(saved)) {
-      out[savedKey] = mergeSingleCatalogAndSavedModel(dyn, saved);
+      out[savedKey] = mergeSingleCatalogAndSavedModel(dyn, saved, source);
     } else {
       out[savedKey] = saved;
     }
@@ -375,7 +380,8 @@ function backfillDuplicateModelFields(
   if (winHasManualContext && winner.contextSource === undefined) {
     delete next.contextSource;
   }
-  return next;
+  if (!Object.hasOwn(winner, "name") && loser.nameSource === "manual") delete next.name;
+  return keepOwnNameSource(next, winner);
 }
 
 /**
