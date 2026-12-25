@@ -8,6 +8,7 @@ import { formatBeijing } from "../../shared/time";
 const props = defineProps({
   detail: { type: Object, default: null },
   fallbackStage: { type: Object, default: null },
+  selectedCallId: { type: String, default: "" },
   busy: { type: Boolean, default: false },
   error: { type: String, default: "" },
   archiveBase: { type: String, default: "" },
@@ -101,7 +102,12 @@ const MODE_LABELS = {
   advisor: "只读顾问调用",
 };
 
-const roleKey = computed(() => props.detail?.call?.role || props.fallbackStage?.kind || "audit");
+// The top card describes the selected raw call, not the aggregate verdict
+// while its exact detail request is still loading.
+const rawStage = computed(() => props.fallbackStage?.reviewGroup
+  ? props.fallbackStage.reviewMembers?.find(m => m.id === props.selectedCallId) || null
+  : props.fallbackStage);
+const roleKey = computed(() => props.detail?.call?.role || rawStage.value?.kind || "audit");
 const roleLabel = computed(() => ROLE_LABELS[roleKey.value] || "交付审计");
 
 const modeLabel = computed(() => {
@@ -122,11 +128,11 @@ const modeLabel = computed(() => {
 
 const verdictMeta = computed(() => {
   const d = props.detail;
-  const status = d?.call?.status || props.fallbackStage?.callStatus;
+  const status = d?.call?.status || rawStage.value?.callStatus;
   if (status === "running" || d?.verdict === "running") {
     return { label: "审计执行中", tone: "info", live: true };
   }
-  const v = d?.verdict || props.fallbackStage?.callVerdict;
+  const v = d?.verdict || rawStage.value?.callVerdict;
   if (v === "passed") return { label: "宿主接受审计通过判定", tone: "ok", live: false };
   if (v === "gaps") {
     const count = d?.submission?.outcome?.missingCount || d?.submission?.outcome?.missing?.length || 0;
@@ -160,7 +166,7 @@ const durationText = computed(() => {
 });
 
 const startedAtText = computed(() => {
-  const ts = props.detail?.call?.at || props.fallbackStage?.updated;
+  const ts = props.detail?.call?.at || rawStage.value?.updated;
   return ts ? formatBeijing(ts) : "";
 });
 
@@ -217,6 +223,25 @@ function formatAttemptRow(attempt) {
 
 <template>
   <div class="flow-audit-view" data-testid="flow-call-detail-view">
+    <section v-if="fallbackStage?.reviewGroup" class="audit-card review-group-card" data-testid="review-flow-group">
+      <div class="section-head-row">
+        <h3>{{ fallbackStage.title }} · 同一复核阶段</h3>
+        <span class="audit-tag">{{ fallbackStage.reviewMembers?.length || 0 }} 次调用</span>
+      </div>
+      <p>{{ fallbackStage.preview }}</p>
+      <details class="review-group-members">
+        <summary>展开内部调用记录</summary>
+        <ol class="attempts-list">
+          <li v-for="member in fallbackStage.reviewMembers || []" :key="member.id" class="attempt-item"
+            :class="{ current: member.id === selectedCallId }">
+            <span class="attempt-text">{{ member.taskSummary }}<small>{{ member.resultSummary }}</small></span>
+            <span v-if="member.id === selectedCallId" class="audit-tag accent">当前查看</span>
+            <button v-else type="button" class="sm ghost" @click="emit('select-call', member.id)">查看此次实际调用</button>
+          </li>
+        </ol>
+      </details>
+      <p v-if="fallbackStage.resultSummary?.includes('截断')" class="hint">原始索引可能已截断，仅展示当前可访问的实际调用。</p>
+    </section>
     <!-- Top Summary Card -->
     <section class="audit-card audit-hero" :class="roleKey">
       <div class="audit-hero-top">
@@ -233,8 +258,8 @@ function formatAttemptRow(attempt) {
         </span>
       </div>
 
-      <p v-if="detail?.summaryText || fallbackStage?.preview || fallbackStage?.resultSummary" class="audit-lead">
-        {{ detail?.summaryText || fallbackStage?.preview || fallbackStage?.resultSummary }}
+      <p v-if="detail?.summaryText || rawStage?.preview || rawStage?.resultSummary" class="audit-lead">
+        {{ detail?.summaryText || rawStage?.preview || rawStage?.resultSummary }}
       </p>
 
       <dl class="audit-meta-grid">
@@ -432,6 +457,8 @@ function formatAttemptRow(attempt) {
           <p class="hint">
             <strong>本轮提交整体结果：</strong>{{ detail.submission.finalOutcome.verdict === 'passed'
               ? (detail.submission.finalOutcome.deliveryQuality === 'partial' ? '部分交付' : '已交付')
+              : detail.submission.finalOutcome.verdict === 'pending' ? '正在后台复核，尚未验收'
+              : detail.submission.finalOutcome.verdict === 'not_reviewed' ? (detail.submission.finalOutcome.pendingAcceptance ? '仍待用户确认，未通过独立复核' : '已记录提交，未记录独立复核通过')
               : detail.submission.finalOutcome.verdict === 'unavailable' ? '复核未完成' : detail.submission.finalOutcome.verdict === 'gaps' ? '尚有缺口' : '编码阶段摘录' }}。此结果不代表每次模型调用都已通过。
           </p>
           <div v-if="detail.submission.finalOutcome.verdict === 'passed' && detail.submission.finalOutcome.refs?.length" class="audit-refs-block">
@@ -852,4 +879,10 @@ function formatAttemptRow(attempt) {
 @media (max-width: 600px) {
   .audit-meta-grid { grid-template-columns: 1fr; gap: 3px; }
 }
+
+.review-group-card { display: grid; gap: 8px; }
+.review-group-card p { margin: 0; }
+.review-group-members summary { cursor: pointer; font-weight: 600; padding-block: 6px; }
+.review-group-members .attempt-text { min-width: 0; overflow-wrap: anywhere; }
+.review-group-members .attempt-text small { display: block; color: var(--text-2); }
 </style>

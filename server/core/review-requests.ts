@@ -1,3 +1,4 @@
+import type { ReviewFlowScope } from "./flow-calls";
 import type { FormatContext, FormatNote } from "./review-verdict";
 import type { ShapeIssue } from "./review-text";
 import type { ReadIssue, ReviewTurn, ReviewWindow } from "./review-session";
@@ -81,6 +82,7 @@ export type ReviewAttempt = {
 };
 type Progress = {
   section?: number;
+  reviewFlow?: ReviewFlowScope;
   turn?: ReviewTurn;
   formatHistory?: ReviewTurn["history"];
   referenceRepair?: true;
@@ -100,7 +102,7 @@ export class ReviewRequests {
   private retried = false;
   private failures = new Map<unknown, ReviewAttempt>();
 
-  constructor(parent: AbortSignal, private ask: ReviewRequest, private attempts: ReviewAttempt[], private backupModel?: string) {
+  constructor(parent: AbortSignal, private ask: ReviewRequest, private attempts: ReviewAttempt[], private backupModel?: string, private reviewFlow?: ReviewFlowScope) {
     this.signal = AbortSignal.any([parent, this.stop.signal]);
   }
 
@@ -248,6 +250,7 @@ export class ReviewRequests {
     let timer = setTimeout(checkIdle, IDLE_MS);
     const progress: Progress = {
       section,
+      ...(this.reviewFlow && { reviewFlow: this.reviewFlow }),
       ...(turn && { turn }),
       ...(formatHistory && { formatHistory }),
       ...(referenceRepair && { referenceRepair: true }),

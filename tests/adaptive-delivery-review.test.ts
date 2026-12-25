@@ -157,6 +157,14 @@ for(const mode of ['pass','gaps','unavailable','accept','supplement','restart','
   if(mode==='restart')await emp.updateTask(taskId,x=>{x.pendingDeliveryReview!.lease={token:'lost-process',until:Date.now()-10};});
   const running=(emp as any).runAdaptiveReview(taskId,pointer.id,new AbortController().signal);
   await entered;
+  const liveReviewFlow=await readFlowCalls(store,pending.workSession!);
+  const liveReviewCalls=liveReviewFlow.calls.filter(c=>c.role==='audit');
+  assert.equal(liveReviewCalls.length,1);
+  const reviewGroup=liveReviewCalls[0].reviewGroupId;assert(reviewGroup);
+  assert.equal(liveReviewFlow.reviewGroups![reviewGroup].status,'running');
+  const activeDetail=await readFlowCallDetail(store,await store.session(pending.workSession!),liveReviewCalls[0].id,{id:'owner',role:'admin'});
+  assert(activeDetail&&activeDetail.mode!=='advisor');
+  assert.notEqual(activeDetail.submission.finalOutcome?.verdict,'passed','pending receipt must never imply acceptance');
   if(mode==='pass')await (emp as any).runAdaptiveReview(taskId,pointer.id,new AbortController().signal); // a second live claim must be a no-op
   if(mode==='accept'){
     await assert.rejects(emp.control({action:'accept_unverified_draft',id:taskId,text:pending.unverifiedDraftVersion},undefined,true,undefined,{...actor,actorId:'other'}));
@@ -178,6 +186,13 @@ for(const mode of ['pass','gaps','unavailable','accept','supplement','restart','
   }
   unblock(); await running;
   const result=await f.task();assert.equal(worker,1);assert.equal(review,1);
+  const settledReviewFlow=await readFlowCalls(store,pending.workSession!);
+  const settledReviewCalls=settledReviewFlow.calls.filter(c=>c.role==='audit');
+  assert(settledReviewCalls.length>=1);
+  assert(settledReviewCalls.every(c=>c.reviewGroupId===reviewGroup));
+  const groupResult=settledReviewFlow.reviewGroups![reviewGroup];
+  assert.notEqual(groupResult.status,'running');
+  if(mode==='pass'||mode==='restart')assert.equal(groupResult.verdict,'passed');
   assert.equal(await store.object(ADAPTIVE_REVIEW_KIND,taskId),undefined);
   if(mode==='pass'||mode==='restart') {
     assert.equal(result.status,'done');assert.equal(result.deliveryVersions!.at(-1)!.status,'final');assert.equal(result.summary,expectedSummary);
@@ -232,12 +247,12 @@ for(const mode of ['typed','fiction','bad_ref','bad_alias'] as const)test('real 
  };
  await f.emp.run(await f.task());const done=await f.task();
  assert.equal(done.status,'done',JSON.stringify({waiting:done.waiting,result:done.result,error:done.error,notes:(await f.store.messages(done.workSession!)).slice(-2).map(r=>r.text)}));
- if(mode!=='bad_ref'&&mode!=='bad_alias'){assert.equal(review,0,'fast path must not invoke a reviewer');assert.equal(done.deliveryReviewStatus,mode==='typed'?'program_validated':'skipped_low_risk');}
+ if(mode!=='bad_ref'&&mode!=='bad_alias'){assert.equal(review,0,'fast path must not invoke a reviewer');assert.equal(done.deliveryReviewStatus,mode==='typed'?'program_validated':'skipped_low_risk');assert(!(await readFlowCalls(f.store,done.workSession!)).calls.some(c=>c.role==='audit'),'program/skip creates no fictitious audit stage');}
  else {assert.equal(review,1,'host rejection invokes no model; corrected proposal after a known objection goes strict');assert.equal(done.deliveryReviewStatus,undefined);}
  if(mode==='bad_ref'||mode==='bad_alias'){const rows=await f.store.messages(done.workSession!);assert.ok(rows.some(r=>r.callId==='bad'&&r.error&&r.text?.includes('delivery_evidence_missing')),'mandatory preflight rejects invalid citation');}
 });
 
-for(const mode of ['ordinary','missing_receipt','missing_author','wrong_receipt'] as const)
+for(const mode of ['ordinary','during_call','missing_receipt','missing_author','wrong_receipt'] as const)
 test('durable task_complete receipt and SQLite/Engine restart / '+mode, {timeout:30000},async t=>{
  const f=await fixture();const {chat,emp,taskId,dir}=f;let worker=0;
  f.engine.providers.chat=async()=>{assert.equal(++worker,1);return {role:'assistant',calls:[{id:'submit',name:'task_complete',arguments:{summary:'Saved before restart',evidence:'Draft only.',deliverableRefs:[]}}]};};
@@ -246,6 +261,26 @@ test('durable task_complete receipt and SQLite/Engine restart / '+mode, {timeout
  assert.equal(job.authorCall.callId,'submit');
  const original=(await f.store.messages(job.sessionId)).filter(r=>r.role==='tool'&&r.callId==='submit');assert.equal(original.length,1);
  assert.equal(JSON.parse(original[0].text!).jobId,job.id);
+ let interruptedGroup:string|undefined;
+ if(mode==='during_call'){
+   let entered!:()=>void;const started=new Promise<void>(resolve=>entered=resolve);
+   f.engine.providers.chat=async(_m,_s,_rows,_d,signal,_emit,_k,_cache,_defer,_scope,scene)=>{
+     assert.equal(scene,'delivery-review');entered();
+     await new Promise<void>((_,reject)=>{
+       if(signal.aborted)reject(signal.reason);
+       else signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+     });
+     throw Error('unreachable');
+   };
+   const abort=new AbortController(),running=(emp as any).runAdaptiveReview(taskId,job.id,abort.signal);
+   await started;
+   const stage=await readFlowCalls(f.store,job.sessionId);
+   interruptedGroup=stage.calls.find(c=>c.role==='audit')?.reviewGroupId;assert(interruptedGroup);
+   assert.equal(stage.reviewGroups![interruptedGroup].status,'running');
+   abort.abort();await running;
+   assert.equal((await f.task()).pendingDeliveryReview?.id,job.id);
+   await emp.updateTask(taskId,x=>{x.pendingDeliveryReview!.lease={token:'lost-process',until:Date.now()-10};});
+ }
  // Reproduce the durable crash window in actual SQLite before a real Engine
  // restart. Missing author or mismatched receipt must fail closed.
  if(mode==='missing_receipt')await f.store.run('DELETE FROM messages WHERE session=? AND seq=?',job.sessionId,original[0].seq);
@@ -263,13 +298,22 @@ test('durable task_complete receipt and SQLite/Engine restart / '+mode, {timeout
  const settled=(await worker2.findTask(taskId))!;assert(!settled.pendingDeliveryReview);assert.equal(worker,1);
  const cards=(await store.messages(chat.id)).filter(r=>r.tasks?.some(x=>x.id===taskId)&&r.deliveryVersion);assert.equal(cards.length,1);
  const receipts=(await store.messages(job.sessionId)).filter(r=>r.role==='tool'&&r.callId==='submit');
- if(mode==='ordinary'||mode==='missing_receipt'){
+ if(mode==='ordinary'||mode==='during_call'||mode==='missing_receipt'){
    assert.equal(settled.status,'done');assert.equal(reviews,1);assert.equal(cards[0].conclusion,'success');
    assert.equal(settled.deliveryVersions!.at(-1)!.id,pending.deliveryVersions!.at(-1)!.id);
    assert.equal(receipts.length,1);const outcome=JSON.parse(receipts[0].text!);
    assert.equal(outcome.ok,true);assert.equal(outcome.initialStatus,'pending_review');assert.equal(outcome.jobId,job.id);
    assert.equal(outcome.recoveredPending,mode==='missing_receipt'?true:undefined);
-   const flow=(await readFlowCalls(store,job.sessionId)).calls.filter(c=>c.role==='audit');assert(flow.length);
+   const index=await readFlowCalls(store,job.sessionId),flow=index.calls.filter(c=>c.role==='audit');assert(flow.length);
+   const group=flow[0].reviewGroupId;assert(group);
+   assert(flow.every(c=>c.reviewGroupId===group));
+   if(mode==='during_call'){
+     assert.equal(group,interruptedGroup,'persisted job and author resume the existing stage');
+     assert.equal(flow.length,2,'both interrupted and resumed transport retained');
+     assert.equal(flow[0].status,'stopped');
+   }
+   assert.equal(index.reviewGroups![group].verdict,'passed');
+   assert.equal(index.reviewGroups![group].status,'returned');
    const last=await readFlowCallDetail(store,await store.session(job.sessionId),flow.at(-1)!.id,{id:'owner',role:'admin'});
    assert.equal((last as any)?.verdict,'passed');assert.equal((last as any)?.submission?.callSeq,job.authorCall.seq);assert.equal((last as any)?.submission?.resultSeq,receipts[0].seq);
  }else{

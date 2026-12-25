@@ -48,7 +48,7 @@ const CALL_STATE = { running: "调用中", returned: "已返回", failed: "调�
 // These nodes are observations, not child sessions. Labels are chosen locally from fixed codes.
 export function flowCallStages(flow) {
   const summaries = flow?.summaries && typeof flow.summaries === "object" ? flow.summaries : null;
-  return (flow?.calls || []).flatMap(c => {
+  const calls = (flow?.calls || []).flatMap(c => {
     if (!["planner","verifier","precheck","audit"].includes(c?.role) || !Object.hasOwn(CALL_STATE,c.status)) return [];
     const summary = summaries?.[c.id] || null;
     const label = ROLE_SEARCH_LABELS[c.role], state = CALL_STATE[c.status], started = formatStageTime(c.at);
@@ -62,7 +62,13 @@ export function flowCallStages(flow) {
       c.endedAt && "结束 " + formatStageTime(c.endedAt), elapsed, secLabel,
       c.retry && "重试", state].filter(Boolean).join(" · ");
     const preview = typeof summary?.preview === "string" && summary.preview.trim() ? summary.preview.trim() : "";
-    return [{ id: "flow:" + c.id, callId: c.id, kind: c.role, title: label, fullTitle: label, flowCall: true, callStatus: c.status,
+    const reviewGroupId = c.role === "audit" ? c.reviewGroupId || summary?.reviewGroupId : undefined;
+    return [{ id: "flow:" + c.id, callId: c.id, kind: c.role,
+      ...(typeof reviewGroupId === "string" && reviewGroupId && { reviewGroupId, reviewGroupKind: c.reviewGroupKind || "delivery",
+        ...(!c.reviewGroupId && summary?.reviewGroupVerdict && { legacyGroupVerdict: summary.reviewGroupVerdict }) }),
+      startedAt: Number.isFinite(c.at) ? c.at : undefined, endedAt: Number.isFinite(c.endedAt) ? c.endedAt : undefined,
+      receipt: !!c.receipt, retry: !!c.retry, backup: !!summary?.backup, reviewMode: summary?.mode,
+      section: secNum, readStep: summary?.readStep, title: label, fullTitle: label, flowCall: true, callStatus: c.status,
       anchor: Number.isFinite(c.anchor) ? c.anchor : null,
       ...(Number.isFinite(summary?.jumpSeq) ? { jumpSeq: summary.jumpSeq } : {}),
       ...(preview ? { preview } : {}),
@@ -76,6 +82,63 @@ export function flowCallStages(flow) {
       resultSummary: details, updated: c.at, status: c.status === "running" ? "running" : "idle",
       // Cursor position only; do not fabricate a parallel dispatch wave or a child session.
       flowOrder: c.anchor + (c.receipt ? 0 : 0.5), phaseSeq: null }];
+  });
+  // Only host attempt IDs or exact legacy receipt bindings may merge audit
+  // nodes. Time, label, parent-sequence proximity and parsed replies are not identity.
+  const groups = new Map();
+  for (const item of calls) {
+    if (!item.reviewGroupId) continue;
+    const key = item.reviewGroupKind + "\0" + item.reviewGroupId;
+    const list = groups.get(key) || [];
+    list.push(item);
+    groups.set(key, list);
+  }
+  const emitted = new Set();
+  return calls.flatMap(item => {
+    if (!item.reviewGroupId) return [item];
+    const key = item.reviewGroupKind + "\0" + item.reviewGroupId;
+    if (emitted.has(key)) return [];
+    emitted.add(key);
+    const members = groups.get(key);
+    // Preserve the exact link for a completed historical one-call receipt.
+    if (members.length === 1 && item.reviewGroupId.startsWith("legacy-review-")) return members;
+    const first = members[0], last = members[members.length - 1];
+    const representative = members.findLast(m => m.callStatus === "running") || last;
+    const saved = flow?.reviewGroups?.[item.reviewGroupId];
+    const meta = saved?.id === item.reviewGroupId && saved.kind === item.reviewGroupKind ? saved : null;
+    const live = members.some(m => m.callStatus === "running") || meta?.status === "running";
+    const incomplete = members.some(m => m.callStatus === "no_result");
+    const status = live ? "running" : meta?.status || (incomplete ? "no_result" : "returned");
+    const legacyOutcome = item.reviewGroupId.startsWith("legacy-review-") && members.every(m =>
+      m.legacyGroupVerdict === first.legacyGroupVerdict) ? first.legacyGroupVerdict : undefined;
+    const explicit = meta?.verdict || legacyOutcome;
+    const note = live ? "复核进行中"
+      : status === "no_result" ? "无结束记录"
+      : status === "stopped" ? "已中断"
+      : status === "failed" || explicit === "unavailable" ? "复核未完成"
+      : explicit === "passed" ? "宿主复核判定通过"
+      : explicit === "gaps" ? "宿主判定存在缺口"
+      : item.reviewGroupKind === "preview" ? "阶段摘录复核结束 · 非交付验收"
+      : "调用已记录 · 无确切整体判定";
+    const start = Number.isFinite(meta?.at) ? meta.at : !members.some(m => m.receipt) ? first.startedAt : undefined;
+    const end = Number.isFinite(meta?.endedAt) ? meta.endedAt :
+      !live && members.every(m => Number.isFinite(m.endedAt)) ? Math.max(...members.map(m => m.endedAt)) : undefined;
+    const ms = end - start;
+    const duration = ms >= 0 ? (ms < 1000 ? ms + " 毫秒" : (ms / 1000).toFixed(1) + " 秒") : "";
+    const failed = members.filter(m => ["failed","stopped","no_result"].includes(m.callStatus) || m.callVerdict === "unavailable").length;
+    const backup = members.filter(m => m.backup).length;
+    const count = members.length + " 次" + (flow?.truncated ? "已索引调用" : "内部调用");
+    const title = item.reviewGroupKind === "preview" ? "阶段摘录复核" : "交付审计";
+    return [{ ...first, id: "flow-review:" + encodeURIComponent(item.reviewGroupKind) + ":" + item.reviewGroupId,
+      callId: representative.callId, reviewGroup: true, reviewMembers: members,
+      title, fullTitle: title, callStatus: status, callVerdict: live ? "running" : explicit || "unknown",
+      running: live, status: live ? "running" : "idle",
+      taskSummary: [note, count, duration].filter(Boolean).join(" · "),
+      preview: note, resultSummary: [count, backup && "备用 " + backup + " 次", failed && "异常 " + failed + " 次",
+        duration, flow?.truncated && "原始调用索引可能截断"].filter(Boolean).join(" · "),
+      ...(start !== undefined ? { startedAt: start, updated: start } : {}),
+      endedAt: end, jumpSeq: representative.jumpSeq ?? first.jumpSeq,
+    }];
   });
 }
 
@@ -312,6 +375,7 @@ export function filterStages(rawStages, criteria = {}) {
         s.fullTitle,
         s.taskSummary,
         s.resultSummary,
+        ...(s.reviewMembers || []).flatMap(m => [m.callId, m.taskSummary, m.resultSummary]),
         ROLE_SEARCH_LABELS[k] || "",
         seqStr ? `#${seqStr}` : "",
         seqStr,

@@ -1,3 +1,4 @@
+import { reviewFlowScope, finishReviewFlow, type ReviewFlowScope, type ReviewFlowKind, type ReviewFlowVerdict } from "./flow-calls";
 import { progressiveQueryProfile, queryAuthority, queryGoal } from "./progressive-query";
 import { reviewFirstPacket, receiptWindows, FIRST_PACKET_GUIDE } from "./review-first-packet";
 import { indexedReceipt } from "./frame-receipt-index";
@@ -740,6 +741,7 @@ export class DeliveryReview {
     private store: Store, private session: Session, private signal: AbortSignal,
     private ask: ReviewRequest, private redact: Redactor, reviewer?: string,
     private backupModel?: string,
+    private reviewFlowChanged?: () => void,
   ) {
     if (this.backupModel === reviewer) this.backupModel = undefined;
     this.reviewerKey = reviewer && this.backupModel ? digest([reviewer, this.backupModel]) : reviewer;
@@ -804,6 +806,30 @@ export class DeliveryReview {
     if (missing.length) return missingFileNote(missing, this.redact);
   }
 
+  /** A real saved assistant submission is the only authority for resuming a group.
+   * Unbound older/internal callers get a fresh ID, never a nearest-message guess. */
+  private async reviewScope(task: Task, kind: ReviewFlowKind, source?: { seq: number; callId: string; digest?: string }) {
+    let id: string | undefined;
+    if (kind === "delivery" && task.workSession === this.session.id && task.id === this.session.taskId &&
+        source && Number.isSafeInteger(source.seq) && source.seq > 0 && source.callId) {
+      try {
+        const author = await this.store.message(this.session.id, source.seq);
+        const calls = author?.calls?.filter(c => c.id === source.callId) || [];
+        if (author?.role === "assistant" && !author.error && !author.runtime && !author.retiredContextReceipt &&
+            calls.length === 1 && calls[0].name === "task_complete") {
+          const authorDigest = digest([this.session.id, author.seq, author.at, calls[0]]);
+          if (!source.digest || source.digest === authorDigest) {
+            const cut = await retiredContext(this.store, this.session.id);
+            if (!cut?.whole) id = "review-" + digest([this.session.id, task.employeeId, task.id, task.workSession,
+              task.revision || 0, task.cycleBoundarySeq || 0, task.runSeq || 0, this.session.checkpointSeq || 0,
+              cut?.generation, source.seq, authorDigest]);
+          }
+        }
+      } catch { /* An unverified source gets its own independent review group. */ }
+    }
+    return reviewFlowScope(this.session.id, kind, id);
+  }
+
   // Never enter evaluate(), the normal verdict cache or the final audit checkpoint.
   async previewCoding(task: Task, rows: readonly Readonly<Message>[], candidate: CodingPreviewCandidate,
     omissions: { id: string; description: string; reason?: string }[]): Promise<CheckedExcerpt | undefined> {
@@ -820,11 +846,14 @@ export class DeliveryReview {
     const citations = new ReviewReferences(eligible, receiptNamespaces(eligible));
     const input = this.redact.value({ task:goal, supplement,
       receipts:citations.label(eligible), omissions:omissions.map(({id,description,reason},i)=>({index:i+1,id,description,reason})) });
+    const reviewFlow = await this.reviewScope(task, "preview");
     const request = new ReviewRequests(this.signal,
-      (input,signal,retry,progress)=>this.ask(input,signal,retry,progress,true), [], this.backupModel);
+      (input,signal,retry,progress)=>this.ask(input,signal,retry,progress,true), [], this.backupModel, reviewFlow);
+    let returned = false;
     try {
       const modelText = usesModelText(this.session);
       const reply = await request.request(modelText ? renderModelText(input) : JSON.stringify(input), 1);
+      returned = true;
       const raw = this.redact.value(modelText ? parsePreviewText(reply) : JSON.parse(reply.trim()
         .replace(/^```(?:json)?\s*|\s*```$/g, "")));
       this.assertActive();
@@ -853,13 +882,27 @@ export class DeliveryReview {
         })};
     } catch {
       // An optional preview cannot fail, suspend, or deliver the actual task.
-    } finally { request.close(); }
+    } finally {
+      request.close();
+      await finishReviewFlow(this.store, reviewFlow, this.signal.aborted ? "stopped" : returned ? "returned" : "failed", "preview", this.reviewFlowChanged);
+    }
   }
 
-  async check(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[] = [], renderedReply?: string): Promise<Verdict> {
-    const verdict = await this.inspect(task, rows, delivery, attempts, renderedReply, false);
-    if ("skippedBySetting" in verdict) throw new Error("Unexpected review policy");
-    return verdict;
+  async check(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[] = [], renderedReply?: string,
+    source?: { seq: number; callId: string; digest?: string }): Promise<Verdict> {
+    const reviewFlow = await this.reviewScope(task, "delivery", source);
+    let status: "returned" | "failed" | "stopped" = "failed";
+    let result: ReviewFlowVerdict = "unavailable";
+    try {
+      const verdict = await this.inspect(task, rows, delivery, attempts, renderedReply, false, reviewFlow);
+      if ("skippedBySetting" in verdict) throw new Error("Unexpected review policy");
+      status = "returned";
+      result = verdict.passed ? "passed" : "unavailable" in verdict && verdict.unavailable ? "unavailable" : "gaps";
+      return verdict;
+    } finally {
+      if (this.signal.aborted) { status = "stopped"; result = "unavailable"; }
+      await finishReviewFlow(this.store, reviewFlow, status, result, this.reviewFlowChanged);
+    }
   }
 
   /** Run the same host evidence checks, without issuing or caching an independent verdict. */
@@ -868,7 +911,7 @@ export class DeliveryReview {
   }
 
   private async inspect(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[],
-    renderedReply: string | undefined, localOnly: boolean): Promise<Verdict | LocalPreflight> {
+    renderedReply: string | undefined, localOnly: boolean, reviewFlow?: ReviewFlowScope): Promise<Verdict | LocalPreflight> {
     // A model projection can include previous deliveries. Never let those
     // rows back an audit, even if a caller supplies the entire timeline.
     const through = this.session.checkpointSeq;
@@ -885,11 +928,11 @@ export class DeliveryReview {
         replyTarget(issue.limit) + " 字以内，保留必要事实和限制。仅改回复，不重复查询、推送、写入或更新游标。"],
     };
     const active = filterRetiredRows(rows, cut);
-    return await this.evaluate(task, through ? active.filter(m => (m.seq || 0) > through) : active, delivery, attempts, cut?.generation, undefined, localOnly);
+    return await this.evaluate(task, through ? active.filter(m => (m.seq || 0) > through) : active, delivery, attempts, cut?.generation, undefined, localOnly, undefined, reviewFlow);
   }
 
   private async evaluate(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[],
-    retirement?: string, recovered?: Recovery, localOnly = false, reopened?: string[]): Promise<Verdict | LocalPreflight> {
+    retirement?: string, recovered?: Recovery, localOnly = false, reopened?: string[], reviewFlow?: ReviewFlowScope): Promise<Verdict | LocalPreflight> {
     this.signal.throwIfAborted();
     if (task.id !== this.session.taskId || task.workSession !== this.session.id) throw Error("交付上下文已变化");
     const boundary = Math.max(task.cycleBoundarySeq || 0, this.session.checkpointSeq || 0);
@@ -1506,7 +1549,7 @@ export class DeliveryReview {
     const recheckSources = reopened && proofs.filter(p=>reopened.includes(p.ref));
     let impactClear = false;
     const sources = receiptNamespaces(proofs);
-    const requests = new ReviewRequests(this.signal, this.ask, attempts, this.backupModel);
+    const requests = new ReviewRequests(this.signal, this.ask, attempts, this.backupModel, reviewFlow);
     const results: Decision[] = [];
     const rejectedSections = new Map<number, SectionRefusal>();
     const localFailures = new Map<number, string>();
@@ -2064,7 +2107,7 @@ export class DeliveryReview {
         if (!localFailures.size && incremental && !impactClear) {
           // Nonlocal or unknown impact reopens ALL sections. The pooled review
           // still sees every original/new observation; no external tools replay.
-          return await this.evaluate(task, rows, delivery, attempts, retirement, undefined, false, incremental.map(p=>p.ref));
+          return await this.evaluate(task, rows, delivery, attempts, retirement, undefined, false, incremental.map(p=>p.ref), reviewFlow);
         }
       } else {
         let cursor = 0;
@@ -2173,7 +2216,7 @@ export class DeliveryReview {
           // Keep the exact user/read prefix. Never replay free-form model output.
           continuation?.history.push({ role: "assistant", text: "本段退回，缺口见接下来的 recheck。" });
           return this.evaluate(task, rows, delivery, attempts, retirement,
-            { hits: new Map(hits.map(p => [p.ref, seen.get(p.ref)!])), resume: continuation });
+            { hits: new Map(hits.map(p => [p.ref, seen.get(p.ref)!])), resume: continuation }, false, undefined, reviewFlow);
         }
       }
       return withReceiptScope(publicDecision);
