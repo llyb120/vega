@@ -50,31 +50,86 @@ function stripCatalogVariantSuffix(id: string): string {
   return id.replace(/\[1m\]$|-1m$|-fast$|-paid$|:free$/, "");
 }
 
+type OwnerCatalogLookup =
+  | { kind: "hit"; model: Obj }
+  | { kind: "ambiguous" }
+  | { kind: "miss" };
+
+function presentModelName(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
 function findOwnerCatalogModel(
   catalog: Obj,
   owner: string,
   ckey: string,
   canonicalLower?: string,
-): Obj | undefined {
+): OwnerCatalogLookup {
   const ownerLower = owner.toLowerCase();
   const ckeyLower = ckey.toLowerCase();
   const providers = AUTHOR_PROVIDER_ALIASES[ownerLower] ?? [ownerLower];
-  for (const providerKey of providers) {
-    const models = catalog[providerKey]?.models;
-    if (!models || typeof models !== "object") continue;
-    if (models[ckey]) return models[ckey];
-    for (const [k, m] of Object.entries(models) as [string, any][]) {
-      if (k.toLowerCase() === ckeyLower) return m;
+  const providerModels = (providerKey: string): Obj | undefined => {
+    const direct = catalog[providerKey]?.models;
+    if (direct && typeof direct === "object") return direct;
+    for (const [k, v] of Object.entries(catalog) as [string, any][]) {
+      if (k.toLowerCase() === providerKey && v?.models && typeof v.models === "object") {
+        return v.models;
+      }
     }
-    if (canonicalLower) {
-      for (const m of Object.values(models) as any[]) {
-        if (typeof m?.canonical_model_id === "string" && m.canonical_model_id.toLowerCase() === canonicalLower) {
-          return m;
+    return undefined;
+  };
+  if (ckey) {
+    let deprecatedExact: Obj | undefined;
+    for (const providerKey of providers) {
+      const models = providerModels(providerKey);
+      if (!models) continue;
+      let exact: Obj | undefined =
+        models[ckey] && typeof models[ckey] === "object" ? models[ckey] : undefined;
+      if (!exact) {
+        for (const [k, m] of Object.entries(models) as [string, any][]) {
+          if (m && typeof m === "object" && k.toLowerCase() === ckeyLower) {
+            exact = m;
+            break;
+          }
+        }
+      }
+      if (exact) {
+        if (exact.status !== "deprecated") return { kind: "hit", model: exact };
+        deprecatedExact ??= exact;
+      }
+    }
+    if (deprecatedExact) return { kind: "hit", model: deprecatedExact };
+  }
+  if (canonicalLower) {
+    const seenMaps = new Set<Obj>();
+    const matches: Array<{ providerIdx: number; keyLower: string; model: Obj }> = [];
+    for (let i = 0; i < providers.length; i++) {
+      const models = providerModels(providers[i]);
+      if (!models || seenMaps.has(models)) continue;
+      seenMaps.add(models);
+      for (const [k, m] of Object.entries(models) as [string, any][]) {
+        if (
+          m &&
+          typeof m === "object" &&
+          typeof m.canonical_model_id === "string" &&
+          m.canonical_model_id.trim().toLowerCase() === canonicalLower
+        ) {
+          matches.push({ providerIdx: i, keyLower: k.toLowerCase(), model: m });
         }
       }
     }
+    if (matches.length) {
+      const active = matches.filter((entry) => entry.model.status !== "deprecated");
+      const pool = active.length ? active : matches;
+      const sameMirrorKey =
+        new Set(pool.map((entry) => entry.keyLower)).size === 1 &&
+        new Set(pool.map((entry) => entry.providerIdx)).size === pool.length;
+      return pool.length === 1 || sameMirrorKey
+        ? { kind: "hit", model: pool[0].model }
+        : { kind: "ambiguous" };
+    }
   }
-  return undefined;
+  return { kind: "miss" };
 }
 
 /**
@@ -152,14 +207,38 @@ export function catalogModel(catalog: Obj | undefined, id: string) {
 
   let bestRank = Infinity;
   let bestHasOpts = false;
+  let bestExactName: string | undefined;
   let bestModel: Obj | undefined;
-  const consider = (rank: number, candidate: Obj | undefined) => {
+
+  let fallbackExactRank = Infinity;
+  let fallbackExactHasOpts = false;
+  let fallbackExactName: string | undefined;
+
+  const recordExactName = (rank: number, candidate: Obj, exactName: string | undefined) => {
+    if (!exactName) return;
+    const hasOpts = Array.isArray(candidate.reasoning_options) && candidate.reasoning_options.length > 0;
+    if (
+      rank < fallbackExactRank ||
+      (rank === fallbackExactRank && hasOpts && !fallbackExactHasOpts)
+    ) {
+      fallbackExactRank = rank;
+      fallbackExactHasOpts = hasOpts;
+      fallbackExactName = exactName;
+    }
+  };
+
+  const consider = (rank: number, candidate: Obj | undefined, exactName?: string) => {
     if (!candidate || typeof candidate !== "object") return;
     const hasOpts = Array.isArray(candidate.reasoning_options) && candidate.reasoning_options.length > 0;
-    if (rank < bestRank || (rank === bestRank && hasOpts && !bestHasOpts)) {
+    const better =
+      rank < bestRank ||
+      (rank === bestRank && hasOpts && !bestHasOpts) ||
+      (rank === bestRank && hasOpts === bestHasOpts && Boolean(exactName) && !bestExactName);
+    if (better) {
       bestRank = rank;
       bestHasOpts = hasOpts;
       bestModel = candidate;
+      bestExactName = exactName;
     }
   };
 
@@ -174,18 +253,48 @@ export function catalogModel(catalog: Obj | undefined, id: string) {
       const canonical = typeof m.canonical_model_id === "string" ? m.canonical_model_id.trim() : "";
       const canonicalLower = canonical.toLowerCase();
       if (qualified === target) {
-        consider(0, m);
-      } else if (keyLower === target || (canonicalLower && canonicalLower === target)) {
+        const ownName = presentModelName(m.name);
+        recordExactName(0, m, ownName);
+        consider(0, m, ownName);
+      } else if (keyLower === target) {
+        const ownName = presentModelName(m.name);
         const slash = canonical.indexOf("/");
         if (slash > 0) {
           const owner = canonical.slice(0, slash);
           const ckey = canonical.slice(slash + 1);
           const ownerProviders = AUTHOR_PROVIDER_ALIASES[owner.toLowerCase()] ?? [owner.toLowerCase()];
           const native = ownerProviders.includes(providerLower);
-          const origin = native ? m : findOwnerCatalogModel(catalog, owner, ckey, canonicalLower);
-          consider(native || origin ? 1 : 2, origin || m);
+          if (native) {
+            recordExactName(1, m, ownName);
+            consider(1, m, ownName);
+          } else {
+            const lookup = findOwnerCatalogModel(catalog, owner, ckey, canonicalLower);
+            const origin = lookup.kind === "hit" ? lookup.model : undefined;
+            const rank = origin ? 1 : 2;
+            const resolved = origin || m;
+            recordExactName(rank, resolved, ownName);
+            consider(rank, resolved, ownName);
+          }
         } else {
-          consider(FIRST_PARTY_PROVIDERS.has(providerLower) ? 1 : 2, m);
+          const rank = FIRST_PARTY_PROVIDERS.has(providerLower) ? 1 : 2;
+          recordExactName(rank, m, ownName);
+          consider(rank, m, ownName);
+        }
+      } else if (canonicalLower && canonicalLower === target) {
+        const slash = canonical.indexOf("/");
+        if (slash > 0) {
+          const owner = canonical.slice(0, slash);
+          const ckey = canonical.slice(slash + 1);
+          const ownerProviders = AUTHOR_PROVIDER_ALIASES[owner.toLowerCase()] ?? [owner.toLowerCase()];
+          const native = ownerProviders.includes(providerLower);
+          const lookup = findOwnerCatalogModel(catalog, owner, ckey, canonicalLower);
+          if (lookup.kind === "hit") {
+            consider(1, lookup.model, undefined);
+          } else if (lookup.kind === "miss" && !native && m.status !== "deprecated") {
+            consider(2, m, undefined);
+          }
+        } else if (m.status !== "deprecated") {
+          consider(FIRST_PARTY_PROVIDERS.has(providerLower) ? 1 : 2, m, undefined);
         }
       }
     }
@@ -200,12 +309,19 @@ export function catalogModel(catalog: Obj | undefined, id: string) {
       const rest = target.slice(slash + 1);
       const aliases = AUTHOR_PROVIDER_ALIASES[prefix];
       if (aliases && rest) {
-        const direct = findOwnerCatalogModel(catalog, prefix, rest, `${aliases[0]}/${rest}`);
-        consider(1, direct);
+        const lookup = findOwnerCatalogModel(catalog, prefix, rest, `${aliases[0]}/${rest}`);
+        if (lookup.kind === "hit") {
+          consider(1, lookup.model, undefined);
+        }
       }
     }
   }
 
+  if (!bestModel) return undefined;
+  const resolvedName = bestExactName ?? fallbackExactName ?? presentModelName(bestModel.name);
+  if (resolvedName && resolvedName !== bestModel.name) {
+    return { ...bestModel, name: resolvedName };
+  }
   return bestModel;
 }
 export function configureReasoning(
@@ -328,7 +444,10 @@ export function convertCatalog(
           ? (info?.tool_call ?? true)
           : (hasTools ?? info?.tool_call ?? true);
     if (!toolCall) continue;
-    const name = entry.name || entry.display_name || info?.name;
+    const name =
+      presentModelName(entry.name) ||
+      presentModelName(entry.display_name) ||
+      presentModelName(info?.name);
     const endpoints = entry.supported_endpoints;
     let api: string | undefined;
     const hasExplicitEndpoints = Array.isArray(endpoints);

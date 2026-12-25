@@ -525,3 +525,258 @@ test("OpenDesign keeps models with partial supported_parameters; other providers
   assert.deepEqual(model.limit, { context: 1048000, output: 32000 });
   assert.deepEqual(model.modalities.input, ["text", "image"]);
 });
+
+test("canonical owner lookup disambiguates deprecated aliases and keeps exact-ID display names decoupled from capability origin", () => {
+  const dsOpts = [
+    { type: "toggle" },
+    { type: "effort", values: ["low", "high", "max"] },
+  ];
+  const makeDeepseekModels = (order: readonly ("exp" | "active" | "v4")[]) => {
+    const defs = {
+      exp: [
+        "deepseek-v4-flash-vision-exp",
+        {
+          name: "DeepSeek V4 Flash Vision Exp",
+          status: "deprecated",
+          canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+          modalities: { input: ["text", "image"] },
+          interleaved: { field: "reasoning_content" },
+          reasoning: true,
+          reasoning_options: dsOpts,
+        },
+      ],
+      active: [
+        "deepseek-flash",
+        {
+          name: "DeepSeek V4.1 Flash 1214",
+          canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+          modalities: { input: ["text", "image"] },
+          interleaved: { field: "reasoning_content" },
+          reasoning: true,
+          reasoning_options: dsOpts,
+        },
+      ],
+      v4: [
+        "deepseek-v4-flash",
+        {
+          name: "DeepSeek V4 Flash",
+          status: "deprecated",
+          canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+          modalities: { input: ["text", "image"] },
+          interleaved: { field: "reasoning_content" },
+          reasoning: true,
+          reasoning_options: dsOpts,
+        },
+      ],
+    } as const;
+    return Object.fromEntries(order.map((k) => structuredClone(defs[k])));
+  };
+
+  for (const order of [
+    ["exp", "active", "v4"],
+    ["v4", "exp", "active"],
+    ["active", "exp", "v4"],
+  ] as const) {
+    const catalog = {
+      amd: {
+        models: {
+          "DeepSeek-V4.1-Flash": {
+            name: "DeepSeek V4.1 Flash (AMD Stale)",
+            canonical_model_id: "deepseek/deepseek-v4.1-flash-1017",
+            modalities: { input: ["text", "image"] },
+            reasoning: true,
+            reasoning_options: [
+              { type: "effort", values: ["none", "minimal", "low", "medium", "high", "xhigh", "max"] },
+            ],
+          },
+        },
+      },
+      "tencent-tokenhub": {
+        models: {
+          "deepseek-v4.1-flash-1214": {
+            name: "DeepSeek V4.1 Flash 1214",
+            canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+            modalities: { input: ["text", "image"] },
+            reasoning: true,
+            reasoning_options: [
+              { type: "effort", values: ["none", "low", "medium", "high", "max"] },
+            ],
+          },
+        },
+      },
+      "channel-rolling": {
+        models: {
+          "deepseek-v4.1-flash": {
+            name: "DeepSeek V4.1 Flash",
+            canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+            modalities: { input: ["text", "image"] },
+            reasoning: true,
+            reasoning_options: [{ type: "effort", values: ["none", "low", "high"] }],
+          },
+          "nameless-1214": {
+            canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+            reasoning: true,
+          },
+        },
+      },
+      deepseek: { models: makeDeepseekModels(order) },
+    };
+    const snapshotBefore = structuredClone(catalog);
+
+    const converted = convertCatalog(
+      {
+        data: [
+          { id: "deepseek-v4.1-flash" },
+          { id: "deepseek-v4.1-flash-1214" },
+          { id: "deepseek-v4.1-flash-eco" },
+          { id: "deepseek-v4-flash-vision-exp" },
+          { id: "deepseek-v4-flash" },
+          { id: "nameless-1214" },
+        ],
+      },
+      undefined,
+      catalog,
+      "opendesign",
+      "openai-completions",
+    );
+
+    // 1. Dated snapshot keeps its exact channel display name (never Vision Exp) + active owner capabilities.
+    assert.equal(converted["deepseek-v4.1-flash-1214"].name, "DeepSeek V4.1 Flash 1214");
+    assert.deepEqual(Object.keys(converted["deepseek-v4.1-flash-1214"].variants), ["low", "high", "max"]);
+    assert.equal(converted["deepseek-v4.1-flash-1214"].options.requiresReasoningContentOnAssistantMessages, true);
+    assert.deepEqual(converted["deepseek-v4.1-flash-1214"].modalities.input, ["text", "image"]);
+
+    // 2. Rolling alias beats stale AMD 1017 mapping via valid 1214 owner, while keeping its own channel label ("DeepSeek V4.1 Flash").
+    assert.equal(converted["deepseek-v4.1-flash"].name, "DeepSeek V4.1 Flash");
+    assert.deepEqual(Object.keys(converted["deepseek-v4.1-flash"].variants), ["low", "high", "max"]);
+    assert.equal(converted["deepseek-v4.1-flash"].options.requiresReasoningContentOnAssistantMessages, true);
+
+    // 3. OpenDesign Eco still aligns capabilities and keeps its Eco display name.
+    assert.equal(converted["deepseek-v4.1-flash-eco"].name, "DeepSeek V4.1 Flash Eco");
+    assert.deepEqual(Object.keys(converted["deepseek-v4.1-flash-eco"].variants), ["low", "high", "max"]);
+    assert.equal(converted["deepseek-v4.1-flash-eco"].options.requiresReasoningContentOnAssistantMessages, true);
+
+    // 4. Explicit queries for deprecated aliases keep their own exact display names.
+    assert.equal(converted["deepseek-v4-flash-vision-exp"].name, "DeepSeek V4 Flash Vision Exp");
+    assert.equal(converted["deepseek-v4-flash"].name, "DeepSeek V4 Flash");
+
+    // 5. Exact channel without a name falls back to the uniquely disambiguated owner name.
+    assert.equal(converted["nameless-1214"].name, "DeepSeek V4.1 Flash 1214");
+
+    // 6. Direct full canonical ID lookup also goes through disambiguation instead of picking the first native alias.
+    assert.equal(catalogModel(catalog, "deepseek/deepseek-v4.1-flash-1214")?.name, "DeepSeek V4.1 Flash 1214");
+
+    // 7. Explicit gateway name (or display_name when name is blank) always wins over catalog name, and catalog input is never mutated.
+    const explicit = convertCatalog(
+      {
+        data: [
+          { id: "deepseek-v4.1-flash-1214", name: "Gateway Custom Label" },
+          { id: "deepseek-v4.1-flash", name: "   ", display_name: "Gateway Display Fallback" },
+        ],
+      },
+      undefined,
+      catalog,
+      "opendesign",
+    );
+    assert.equal(explicit["deepseek-v4.1-flash-1214"].name, "Gateway Custom Label");
+    assert.equal(explicit["deepseek-v4.1-flash"].name, "Gateway Display Fallback");
+    assert.deepEqual(catalog, snapshotBefore);
+  }
+
+  // Multi-provider owner aliases (e.g. zhipuai + zai): deprecated entry on primary alias yields to unique active entry on secondary alias,
+  // while distinct active keys across aliases remain ambiguous.
+  const multiAliasCatalog = {
+    zhipuai: {
+      models: {
+        "glm-old-alias": {
+          name: "GLM Old Deprecated",
+          status: "deprecated",
+          canonical_model_id: "zhipuai/glm-5.3-1201",
+          reasoning: true,
+          reasoning_options: [{ type: "effort", values: ["low"] }],
+        },
+      },
+    },
+    zai: {
+      models: {
+        "glm-current": {
+          name: "GLM-5.3",
+          canonical_model_id: "zhipuai/glm-5.3-1201",
+          reasoning: true,
+          reasoning_options: [{ type: "effort", values: ["low", "high", "max"] }],
+        },
+      },
+    },
+    reseller: {
+      models: {
+        "glm-5.3-1201": {
+          name: "GLM-5.3 1201",
+          canonical_model_id: "zhipuai/glm-5.3-1201",
+          reasoning: true,
+        },
+      },
+    },
+  };
+  const resolvedMulti = catalogModel(multiAliasCatalog, "glm-5.3-1201");
+  assert.equal(resolvedMulti?.name, "GLM-5.3 1201");
+  assert.deepEqual(resolvedMulti?.reasoning_options?.[0]?.values, ["low", "high", "max"]);
+  assert.equal(catalogModel(multiAliasCatalog, "zhipuai/glm-5.3-1201")?.name, "GLM-5.3");
+
+  const multiAliasConflict = {
+    zhipuai: {
+      models: {
+        "glm-a": {
+          name: "GLM A",
+          canonical_model_id: "zhipuai/glm-5.3-1201",
+          reasoning: true,
+          reasoning_options: [{ type: "effort", values: ["low"] }],
+        },
+      },
+    },
+    zai: {
+      models: {
+        "glm-b": {
+          name: "GLM B",
+          canonical_model_id: "zhipuai/glm-5.3-1201",
+          reasoning: true,
+          reasoning_options: [{ type: "effort", values: ["max"] }],
+        },
+      },
+    },
+  };
+  assert.equal(catalogModel(multiAliasConflict, "zhipuai/glm-5.3-1201"), undefined);
+
+  // Multiple non-deprecated owner entries sharing the same canonical_model_id: do not arbitrarily pick the first.
+  const ambiguousCatalog = {
+    deepseek: {
+      models: {
+        "alias-a": {
+          name: "Ambiguous Alias A",
+          canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+          reasoning: true,
+          reasoning_options: [{ type: "effort", values: ["low"] }],
+        },
+        "alias-b": {
+          name: "Ambiguous Alias B",
+          canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+          reasoning: true,
+          reasoning_options: [{ type: "effort", values: ["max"] }],
+        },
+      },
+    },
+    reseller: {
+      models: {
+        "deepseek-v4.1-flash-1214": {
+          name: "Reseller Exact 1214",
+          canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+          reasoning: true,
+          reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+        },
+      },
+    },
+  };
+  const keptExact = catalogModel(ambiguousCatalog, "deepseek-v4.1-flash-1214");
+  assert.equal(keptExact?.name, "Reseller Exact 1214");
+  assert.deepEqual(keptExact?.reasoning_options?.[0]?.values, ["low", "high"]);
+  assert.equal(catalogModel(ambiguousCatalog, "deepseek/deepseek-v4.1-flash-1214"), undefined);
+});

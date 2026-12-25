@@ -194,7 +194,7 @@ export class Catalog {
           headers,
           options: p.options,
           catalogRevision:
-            p.preset === "opendesign" ? "opendesign-tools-v2" : undefined,
+            p.preset === "opendesign" ? "opendesign-tools-v3" : undefined,
         }),
       )
       .digest("hex");
