@@ -1,3 +1,4 @@
+import { catalogLabels, observedName } from "../../shared/model-names";
 import { convertCatalog, enrichSavedModelsCapabilities, alignOpendesignEco } from "./model-capabilities";
 import { estimateCost, modelPriceIndex } from "./model-prices";
 import type { RequestUsage } from "./request-usage";
@@ -36,7 +37,7 @@ import {
   type Obj,
 } from "./util";
 type ModelsDev = { at: number; data: Obj };
-type CatalogEntry = { at: number; models: Obj; version?: string; raw?: Obj[] };
+type CatalogEntry = { at: number; models: Obj; version?: string; raw?: Obj[]; observedNames?: Record<string, string> };
 export type ProviderCatalogScope = { scope: "system" } | { scope: "user"; userId: string };
 const METADATA_TTL_MS = 6 * 60 * 60 * 1000;
 const MODEL_MEM_TTL_MS = 60 * 1000;
@@ -239,7 +240,7 @@ export class Catalog {
     p: Obj,
     force = false,
     scope?: ProviderCatalogScope,
-  ): Promise<{ models: Obj; version?: string; raw?: Obj[] }> {
+  ): Promise<Omit<CatalogEntry, "at">> {
     const identity = this.identity(p, scope);
     const now = Date.now();
     // Check 60s in-memory cache first before touching persistent DB storage.
@@ -284,7 +285,7 @@ export class Catalog {
       );
     }
     const task = (async (): Promise<CatalogEntry> => {
-      let models: Obj = {},
+      let models: Obj = {}, observedNames: Record<string, string> = {},
         version: string | undefined,
         raw: Obj[] | undefined;
       if (p.api === "codebuddy") {
@@ -348,6 +349,7 @@ export class Catalog {
             models[paidId].name = `${paidName} (Paid)`;
           }
         }
+        observedNames = catalogLabels(models); // before synthesizing the default-model label
         const defaultID = raw!.find((m) => m.id === p.options.codebuddyModel)?.id || raw![0].id;
         models[p.options.codebuddySource || "codebuddy"] = {
           ...models[defaultID],
@@ -465,6 +467,12 @@ export class Catalog {
           catalogID,
           p.api,
         );
+        // models.dev fallback, missing names and synthesized CLI aliases are not upstream renames.
+        if (availability) observedNames = Object.fromEntries(entriesAll.flatMap(entry => {
+          const name = entry.name || entry.display_name;
+          return typeof name === "string" && name.trim() && Object.hasOwn(models, entry.id)
+            ? [[entry.id, name]] : [];
+        }));
         for (const model of Object.values(models) as Obj[])
           if (!model.api && p.api && p.api !== "auto" && p.api !== "manual") model.api = p.api;
         if (p.localAuth === "claude-code") {
@@ -491,7 +499,7 @@ export class Catalog {
           }
         }
       }
-      const result: CatalogEntry = { at: Date.now(), models, version, raw };
+      const result: CatalogEntry = { at: Date.now(), models, version, raw, observedNames };
       this.cache.set(identity, result);
       if (background) {
         await this.store.save("model-cache", identity, result).catch(() => {});
@@ -537,7 +545,8 @@ export class Catalog {
       }
     };
     recordSelection(cfg?.model);
-    for (const sceneVal of Object.values(cfg?.scenes || {})) {
+    for (const [sceneKey, sceneVal] of Object.entries(cfg?.scenes || {})) {
+      if (sceneKey === "coding") continue; // Archived lists do not pin obsolete models in active pickers.
       const list = Array.isArray(sceneVal)
         ? sceneVal
         : sceneVal && typeof sceneVal === "object" && Array.isArray((sceneVal as any).models)
@@ -550,14 +559,15 @@ export class Catalog {
   async discoverModels(p: Obj, scope?: ProviderCatalogScope): Promise<Obj> {
     const fetched = await this.models(p, true, scope);
     const saved = modelEntries(p.models);
-    const merged = mergeCatalogModels(fetched.models, saved);
+    const observedNames = fetched.observedNames ?? catalogLabels(fetched.models);
+    const merged = mergeCatalogModels(fetched.models, saved, "raw", observedNames);
     const enriched = await this.enrichProviderModels(p, merged, true);
     const models = dedupeProviderModels(enriched);
     // Hidden, already-saved date snapshots still need their own labels, not another ID's.
     const hiddenCatalogNames = Object.fromEntries(Object.keys(saved)
-      .filter(id => !Object.hasOwn(models, id) && typeof enriched[id]?.catalogName === "string")
-      .map(id => [id, enriched[id].catalogName]));
-    return { models, hiddenCatalogNames };
+      .filter(id => !Object.hasOwn(models, id) && typeof observedName(observedNames, id) === "string")
+      .map(id => [id, observedName(observedNames, id)]));
+    return { models, hiddenCatalogNames, observedNames };
   }
   async resolve(config: Config | EffectiveConfig, selection = config.model) {
     const effective = config as EffectiveConfig;
@@ -574,7 +584,7 @@ export class Catalog {
         const p = await this.provider(rawProvider, config, scope);
         if (p.preset || !Object.keys(p.models || {}).length) {
           const dynamic = await this.models(p, false, scope);
-          p.models = mergeCatalogModels(catalogContextModels(dynamic.models), modelEntries(p.models));
+          p.models = mergeCatalogModels(catalogContextModels(dynamic.models), modelEntries(p.models), "raw", dynamic.observedNames);
         }
         p.models = await this.enrichProviderModels(p, modelEntries(p.models));
         const nextEffective: EffectiveConfig = {
@@ -601,7 +611,7 @@ export class Catalog {
         !Object.keys(p.models || {}).length
       ) {
         dynamic = await this.models(p, false, scope);
-        p.models = mergeCatalogModels(catalogContextModels(dynamic.models), modelEntries(p.models));
+        p.models = mergeCatalogModels(catalogContextModels(dynamic.models), modelEntries(p.models), "raw", dynamic.observedNames);
         if (p.api === "codebuddy") {
           const alias = p.options.codebuddySource || "codebuddy";
           // Old saved alias mappings must not override the current account's available default.
@@ -676,10 +686,8 @@ export class Catalog {
           const p = await this.provider(raw, dummyConfig, scope);
           let models = modelEntries(p.models);
           if (p.preset || !Object.keys(models).length) {
-            models = mergeCatalogModels(
-              catalogContextModels((await this.models(p, force, scope)).models),
-              models,
-            );
+            const fetched = await this.models(p, force, scope);
+            models = mergeCatalogModels(catalogContextModels(fetched.models), models, "raw", fetched.observedNames);
           }
           models = await this.enrichProviderModels(p, models, force);
           models = dedupeProviderModels(models, {
@@ -728,10 +736,8 @@ export class Catalog {
           const p = await this.provider(raw, config);
           let models = modelEntries(p.models);
           if (p.preset || !Object.keys(models).length) {
-            models = mergeCatalogModels(
-              catalogContextModels((await this.models(p, force)).models),
-              models,
-            );
+            const fetched = await this.models(p, force);
+            models = mergeCatalogModels(catalogContextModels(fetched.models), models, "raw", fetched.observedNames);
           }
           models = await this.enrichProviderModels(p, models, force);
           models = dedupeProviderModels(models, {

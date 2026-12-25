@@ -708,7 +708,7 @@ test("catalog.list, discoverModels, and SceneSettings deduplicate same-provider 
             // Case-variant + nested user override with custom name and cost
             OpenAI: {
               "GPT-5.4": {
-                name: "我的 GPT-5.4",
+                name: "我的 GPT-5.4", nameSource: "manual",
                 cost: { input: 2, output: 8 },
               },
             },

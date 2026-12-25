@@ -1,3 +1,4 @@
+import { discoverAndRefreshProviderNames } from "./provider-name-refresh";
 import { scopedFramePhase } from "./frame-evidence";
 import { projectHostReceipt } from "./model-receipt";
 import { activeBotMember, taskConversationUser } from "./bot-sharing";
@@ -185,7 +186,7 @@ export function boundSceneModel(config: Config, session: Pick<Session, "model" |
     const explicit = sceneModels(config, "ui_polish");
     const candidates = uiPolishCandidateModels(config);
     const primary = uiPolishPrimaryModel(config) || candidates[0];
-    assert(primary, "场景「ui_polish」及回退场景（coding/computer）均未配置支持图片的模型，请在设置中配置后再运行");
+    assert(primary, "场景「ui_polish」及回退场景（主执行、沟通与任务起步、浏览器）均未配置支持图片的模型，请在设置中配置后再运行");
     if (keepFallback(primary, candidates)) return hot!.model;
     if (session.employeeId) return primary;
     if (session.model && candidates.includes(session.model) && (!explicit.length || explicit.includes(session.model))) {
@@ -1510,6 +1511,21 @@ export class Engine {
     const sysCfg = await this.systemConfig().catch(() => undefined);
     return configuredModelCost(sysCfg?.provider, usage);
   }
+  async discoverProviderModels(id: string, provider: Obj, userId?: string): Promise<Obj> {
+    const result = await discoverAndRefreshProviderNames(this.store, this.catalog, id, provider,
+      userId ? { model: "", provider: {} } : await this.systemConfig(), userId);
+    if (!result.updatedNames) return result;
+    if (userId) {
+      this.userConfigVersions.set(userId, (this.userConfigVersions.get(userId) || 0) + 1);
+      this.effectiveConfigCache.delete(userId);
+      this.emit({ type: "config_changed", targetUser: userId, data: { scope: "user" } });
+      return { ...result, config: await this.userConfigView(userId) };
+    }
+    this.systemConfigVersion = (this.systemConfigVersion || 0) + 1;
+    this.effectiveConfigCache.clear();
+    this.emit({ type: "config_changed", data: { scope: "system" } });
+    return { ...result, config: maskedConfig(await this.systemConfig()) };
+  }
   async saveUserConfig(userId: string, input: SaveUserConfigInput) {
     const view = await saveUserConfigCore(this.store, userId, input, {
       catalog: this.catalog,
@@ -1588,7 +1604,7 @@ export class Engine {
         if (!row) continue;
         const selection = sceneModelSelection(row as any, scene);
         if (!selection) continue;
-        if (!(scene === "coding" && externalCoding(next))) {
+        if (scene !== "coding") {
           const model = await this.catalog.resolve(next, selection.model);
           assert(
             !isVisionRequiredScene(scene) || model.supportsImages,
@@ -3370,7 +3386,21 @@ export class Engine {
           await this.store.saveSession(session);
           emit("scene", { scene: session.scene, model: primary, reconfigured: true });
         }
-        let model = phaseOpts?.advisorModel || await this.catalog.resolve(config, session.model);
+        let model: Model = phaseOpts?.advisorModel || await this.catalog.resolve(config, session.model);
+        if (session.scene === "ui_polish" && !model.supportsImages) {
+          // The catalog can change after scene configuration / stage creation. Never
+          // start or resume a visual expert on a text-only model, even mid-run.
+          for (const id of uiPolishCandidateModels(latest)) {
+            if (id === model.selection) continue;
+            const candidate: Model | undefined = await this.catalog.resolve(latest, id).catch(() => undefined);
+            if (!candidate?.supportsImages) continue;
+            model = candidate;
+            session.model = candidate.selection;
+            await this.store.saveSession(session);
+            break;
+          }
+          assert(model.supportsImages, "UI 视觉精调需要支持图片的模型");
+        }
         tools.config = latest;
         const historyGeneration = await tools.context.refreshRetirement();
         let canonicalView: Message[] = await tools.context.promptView();
@@ -5343,7 +5373,7 @@ export class Engine {
       assert(
         ids?.length,
         targetScene === "ui_polish"
-          ? `场景「ui_polish」及回退场景（coding/computer）均未配置支持图片的模型，无法执行 ${specialist}；请在设置里为「UI 精调」或「浏览器操作」选择支持图片的模型。`
+          ? `场景「ui_polish」及回退场景（主执行、沟通与任务起步、浏览器）均未配置支持图片的模型，无法执行 ${specialist}；请在设置里为「UI 精调」或「浏览器操作」选择支持图片的模型。`
           : `场景「${targetScene}」未配置模型，无法执行 ${specialist}；请在设置里为该场景选择模型（${targetScene === "computer" ? "需支持图片，" : ""}与其他场景共用同一模型也可以）。这不是浏览器扩展连接问题。`,
       );
       const phaseOwnerIsAdmin = await this.isAdminUser(session.ownerId);
@@ -6529,11 +6559,11 @@ export class Engine {
         return { value: { error: msg }, text: msg, error: true };
       }
       if (name === "code_agent" && !sceneModels(tools.config, "coding").length && !externalCoding(tools.config)) {
-        const msg = "场景「coding」未配置模型或编码 CLI，无法启动 code_agent；请先在设置中配置。";
+        const msg = "主执行模型与沟通模型均未配置，且未启用外部编码 CLI，无法启动 code_agent。";
         return { value: { error: msg }, text: msg, error: true };
       }
       if (name === "ui_polish_agent" && !sceneAvailable(tools.config, "ui_polish")) {
-        const msg = "场景「ui_polish」及回退场景（coding/computer）均未配置支持图片的模型，无法启动 ui_polish_agent；请先在设置中为 UI 精调或浏览器操作选择支持图片的模型。";
+        const msg = "场景「ui_polish」及回退场景（主执行、沟通与任务起步、浏览器）均未配置支持图片的模型，无法启动 ui_polish_agent；请先在设置中为 UI 精调或浏览器操作选择支持图片的模型。";
         return { value: { error: msg }, text: msg, error: true };
       }
       const msg = `当前会话未授权工具：${name}；本步未执行`;

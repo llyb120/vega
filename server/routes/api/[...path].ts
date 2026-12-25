@@ -90,7 +90,7 @@ import { Context } from "../../core/context";
 import { createExpertExport, expertExportChunks, expertExportName } from "../../core/expert-export";
 import { createSessionExportStream, safeExportFilename } from "../../core/session-export";
 import { loadTaskBrief } from "../../core/phase-context";
-import { maskedConfig, mergeSecrets, modelEntries } from "../../core/config";
+import { maskedConfig, modelEntries } from "../../core/config";
 import { BotLimitError, getBotCreationSnapshot, getBotPolicy, saveBotPolicy } from "../../core/bot-policy";
 import { TokenBudgetTrippedError, parseTokenBudgetPatch } from "../../core/token-budget";
 import { summarizeTokenBudget } from "../../../shared/token-budget";
@@ -98,7 +98,6 @@ import { CopyEmployeeError, listCopyTargets } from "../../core/employee-copy";
 import {
   getUserConfig,
   listUserCatalogModels,
-  prepareUserProviderForDiscover,
   redactMessageForViewer,
   redactSessionForViewer,
   unsealUserProviders,
@@ -1821,9 +1820,7 @@ export default defineEventHandler(async (event) => {
           400,
           "服务商信息无效",
         );
-        const prepared = await prepareUserProviderForDiscover(store, user.id, a.id, a.provider);
-        const p = await engine.catalog.provider(prepared, { model: "", provider: {} }, { scope: "user", userId: user.id });
-        return await engine.catalog.discoverModels(p, { scope: "user", userId: user.id });
+        return await engine.discoverProviderModels(a.id, a.provider, user.id);
       }
       if (path[2] === "models" && path.length === 3 && method === "GET") {
         const force = getRequestURL(event).searchParams.get("force") === "true";
@@ -2307,11 +2304,7 @@ export default defineEventHandler(async (event) => {
           400,
           "服务商信息无效",
         );
-        const sysCfg = await engine.systemConfig();
-        const raw = structuredClone(a.provider);
-        mergeSecrets(raw, sysCfg.provider?.[a.id]);
-        const p = await engine.catalog.provider(raw, sysCfg);
-        return await engine.catalog.discoverModels(p);
+        return await engine.discoverProviderModels(a.id, a.provider);
       }
       if (path[1] === "presets") {
         setHeader(event, "Cache-Control", "private, max-age=3600");

@@ -396,13 +396,16 @@ async function discover() {
     });
     const incoming = catalogContextModels(result.models);
     const saved = modelMap.value || {};
-    const next = mergeCatalogModels(incoming, saved, "discovery");
+    const next = mergeCatalogModels(incoming, saved, "discovery", result.observedNames);
     for (const [key, label] of Object.entries(result.hiddenCatalogNames || {})) {
       if (Object.hasOwn(saved, key) && !Object.hasOwn(incoming, key))
         next[key] = syncCatalogName(next[key], saved[key], label);
     }
     modelMap.value = next;
-    emit("notice", `已获取 ${Object.keys(result.models).length} 个模型`);
+    if (result.config) emit("saved", result.config);
+    emit("notice", `已获取 ${Object.keys(result.models).length} 个模型` +
+      (result.nameRefresh === "draft" ? " · 服务商连接未保存或已变化，请保存当前配置后生效" :
+        result.updatedNames ? ` · 已自动更新 ${result.updatedNames} 个模型名称` : ""));
   });
 }
 async function save() {
@@ -724,14 +727,31 @@ async function localImport() {
 }
 watch(
   () => props.config?.provider,
-  () => {
-    if (
-      !creating.value &&
-      selected.value &&
-      props.config?.provider?.[selected.value] &&
-      !login.value
-    )
-      edit(selected.value, props.config.provider[selected.value]);
+  (providers, previous) => {
+    const key = selected.value;
+    if (creating.value || !key || !providers?.[key] || login.value) return;
+    const old = previous?.[key], current = providers[key];
+    const fields = ["name", "nameSource", "catalogName"];
+    const withoutNames = p => {
+      const out = copy(p);
+      out.models = flatten(out.models || {});
+      for (const row of Object.values(out.models)) for (const field of fields) delete row[field];
+      return JSON.stringify(out);
+    };
+    if (old && withoutNames(old) === withoutNames(current)) {
+      // A name-only update (including our own refresh's config event) must not reset other draft edits.
+      const before = flatten(old.models || {}), after = flatten(current.models || {});
+      for (const [id, row] of Object.entries(modelMap.value)) {
+        if (!before[id] || !after[id]) continue;
+        if (!fields.every(field => row[field] === before[id][field])) continue;
+        for (const field of fields) {
+          if (Object.hasOwn(after[id], field)) row[field] = after[id][field];
+          else delete row[field];
+        }
+      }
+      return;
+    }
+    edit(key, current);
   },
 );
 onMounted(

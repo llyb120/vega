@@ -355,9 +355,18 @@ test("dual-namespace user: vs system resolution, one-click reuse preservation, u
     assert.equal(lightModel.providerUserId, undefined);
     assert.equal(lightModel.apiKey, "sk-system-secret-key");
 
-    // ui_polish candidate chain walks effective scenes: image-capable user coding -> system computer
+    // ui_polish no longer reads the archived personal coding pool; the execution-time check skips text-only lightweight
     const polishCandidates = uiPolishCandidateModels(eff);
-    assert.deepEqual(polishCandidates, ["user:openai/gpt-custom-vision", "openai/gpt-5"]);
+    assert.deepEqual(polishCandidates, ["openai/gpt-5-mini", "openai/gpt-5"]);
+    const cliView = await getUserConfigView(store, sysCfg, u1.id);
+    assert.equal(cliView.inheritCodingExecutor, false);
+    assert.equal((await saveUserConfig(store, u1.id, {scenes: {scheduler_main: {mode: "override", models: []}}}, {systemConfig: sysCfg})).inheritCodingExecutor, false);
+    for (const allow of [true, false]) {
+      const v = await saveUserConfig(store, u1.id, {inheritCodingExecutor: allow}, {systemConfig: sysCfg});
+      assert.equal(v.inheritCodingExecutor, allow);
+      assert.equal((await resolveEffectiveConfig(sysCfg, await getUserConfig(store, u1.id), u1.id, store)).codingExecutor, allow ? "codex" : "model");
+      assert.deepEqual(v.scenes.coding.models, ["user:openai/gpt-custom-vision"]);
+    }
 
     // One-click reuseAdmin = true switches all scenes back to system while preserving saved providers & scenes!
     await saveUserConfig(store, u1.id, { reuseAdmin: true }, { systemConfig: sysCfg });

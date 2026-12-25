@@ -115,6 +115,7 @@ function normalizeStoredUserConfig(raw: Obj): UserConfig {
   }
   return {
     ...base,
+    ...(typeof raw.inheritCodingExecutor === "boolean" && {inheritCodingExecutor: raw.inheritCodingExecutor}),
     reuseAdmin,
     provider,
     scenes,
@@ -401,6 +402,7 @@ export async function getUserConfigView(
   }
   return {
     reuseAdmin: userConfig.reuseAdmin,
+    inheritCodingExecutor: userConfig.inheritCodingExecutor ?? (userConfig.scenes?.coding?.mode !== "override"),
     provider: maskUserProviders(userConfig.provider),
     scenes,
     adminSceneReady: computeAdminSceneReady(systemConfig),
@@ -412,6 +414,7 @@ export type SaveUserConfigInput = {
   provider?: Record<string, Obj>;
   scenes?: Partial<Record<SceneKey, UserSceneConfig | SceneModelRow[]>>;
   codingExecutor?: string;
+  inheritCodingExecutor?: boolean;
 };
 
 export async function saveUserConfig(
@@ -427,6 +430,7 @@ export async function saveUserConfig(
     "个人配置不支持切换外部编码 CLI，请使用模型模式或复用管理员配置",
   );
 
+  assert(input.inheritCodingExecutor === undefined || typeof input.inheritCodingExecutor === "boolean", "Invalid external CLI preference");
   const previous = await getUserConfig(store, userId);
   const reuseAdmin =
     input.reuseAdmin === undefined ? previous.reuseAdmin : Boolean(input.reuseAdmin);
@@ -522,7 +526,7 @@ export async function saveUserConfig(
     };
     for (const key of USER_SCENE_KEYS) {
       const sc = nextScenes[key];
-      if (!sc || sc.mode !== "override") continue;
+      if (!sc || sc.mode !== "override" || (key === "coding" && rawScenes?.coding === undefined)) continue;
       const rows = sc.models || [];
       if (key !== "ui_polish" && !isSchedulerSceneKey(key)) {
         assert(
@@ -552,6 +556,11 @@ export async function saveUserConfig(
   const toSave: UserConfig = {
     version: 1,
     reuseAdmin,
+    // The retired personal coding override opted out of the host CLI. Preserve that
+    // choice even when a provider cleanup prunes its old list or the new UI omits it.
+    inheritCodingExecutor: input.inheritCodingExecutor ?? (input.scenes?.coding !== undefined
+      ? nextScenes.coding?.mode !== "override"
+      : previous.inheritCodingExecutor ?? (previous.scenes?.coding?.mode !== "override")),
     provider: sealedProviders,
     scenes: nextScenes,
     updatedAt: Date.now(),
@@ -660,7 +669,7 @@ export async function resolveEffectiveConfig(
     ...systemConfig,
     provider: sysProviders,
     scenes: effectiveScenes,
-    codingExecutor: sceneOrigin.coding === "override" ? "model" : systemConfig.codingExecutor,
+    codingExecutor: (userConfig.inheritCodingExecutor ?? (sceneOrigin.coding !== "override")) ? systemConfig.codingExecutor : "model",
     _userId: userId,
     _systemProviders: sysProviders,
     _userProviders: unsealedUserProviders,
