@@ -1,3 +1,5 @@
+import { isPendingDeliveryReview } from "./delivery-review-mode";
+
 export type DeliveryVersionStatus =
   | "preview"
   | "reviewing"
@@ -8,7 +10,9 @@ export type DeliveryVersionStatus =
   | "final"
   | "accepted"
   | "unverified"
-  | "skipped_by_setting";
+  | "skipped_by_setting"
+  | "program_validated"
+  | "skipped_low_risk";
 
 export type DeliveryVersionRef = {
   id: string;
@@ -16,6 +20,7 @@ export type DeliveryVersionRef = {
   status: DeliveryVersionStatus;
   deliverableId?: string;
   revisionFamily?: string;
+  deliveryReviewReason?: string[];
 };
 
 export type DeliveryVersionEntry = {
@@ -27,6 +32,7 @@ export type DeliveryVersionEntry = {
   interimVersion?: string;
   deliverableId?: string;
   revisionFamily?: string;
+  deliveryReviewReason?: string[];
   settled?: boolean;
   seq?: number;
 };
@@ -42,19 +48,21 @@ export const DELIVERY_VERSION_STATUS_LABELS: Record<DeliveryVersionStatus, strin
   accepted: "已接受部分交付",
   unverified: "已按未复核草稿交付",
   skipped_by_setting: "已交付·未复核",
+  program_validated: "程序校验 · 未调用 AI 复核",
+  skipped_low_risk: "低风险 · 未进行 AI 复核",
 };
 
-const FINAL_STATUSES = new Set<DeliveryVersionStatus>(["final", "accepted", "unverified", "skipped_by_setting"]);
+const FINAL_STATUSES = new Set<DeliveryVersionStatus>(["final", "accepted", "unverified", "skipped_by_setting", "program_validated", "skipped_low_risk"]);
 const INTERACTIVE_TASK_STATUSES = new Set(["waiting", "approval"]);
 const DEFAULT_DELIVERABLE_ID = "default";
 
-export function isFinalDeliveryVersionStatus(status?: string): status is "final" | "accepted" | "unverified" | "skipped_by_setting" {
+export function isFinalDeliveryVersionStatus(status?: string): status is "final" | "accepted" | "unverified" | "skipped_by_setting" | "program_validated" | "skipped_low_risk" {
   return !!status && FINAL_STATUSES.has(status as DeliveryVersionStatus);
 }
 
 export function deliveryVersionKindLabel(number: number, status?: string): string {
   if (status === "final") return "最终稿";
-  if (status === "skipped_by_setting") return "交付稿";
+  if (status === "skipped_by_setting" || status === "program_validated" || status === "skipped_low_risk") return "交付稿";
   return number === 1 ? "初稿" : "修订稿";
 }
 
@@ -71,7 +79,8 @@ export function deliveryVersionStatusTone(status?: string, settled = false): "ok
   if (status === "final") return "ok";
   if (status === "preview" || status === "reviewing") return "info";
   if (status === "gaps") return "warn";
-  if (status === "unavailable" || status === "partial" || status === "accepted" || status === "unverified" || status === "skipped_by_setting") return "warn";
+  if (status === "unavailable" || status === "partial" || status === "accepted" || status === "unverified" || status === "skipped_by_setting" || status === "skipped_low_risk") return "warn";
+  if (status === "program_validated") return "info";
   return "neutral";
 }
 
@@ -210,6 +219,7 @@ export function entriesFromMessage(message: Record<string, any>): DeliveryVersio
       ...(typeof raw.interimVersion === "string" && raw.interimVersion ? { interimVersion: raw.interimVersion } : {}),
       ...(item.deliverableId ? { deliverableId: item.deliverableId } : {}),
       ...(item.revisionFamily ? { revisionFamily: item.revisionFamily } : {}),
+      ...(Array.isArray(item.deliveryReviewReason) && { deliveryReviewReason: item.deliveryReviewReason }),
       ...(raw.settled || settled ? { settled: true } : {}),
       ...(Number.isSafeInteger(raw.seq) ? { seq: raw.seq } : {}),
     });
@@ -226,6 +236,7 @@ export function entriesFromMessage(message: Record<string, any>): DeliveryVersio
     ...(typeof message.interimVersion === "string" && message.interimVersion ? { interimVersion: message.interimVersion } : {}),
     ...(v.deliverableId ? { deliverableId: v.deliverableId } : {}),
     ...(v.revisionFamily ? { revisionFamily: v.revisionFamily } : {}),
+    ...(Array.isArray(v.deliveryReviewReason) && { deliveryReviewReason: v.deliveryReviewReason }),
     ...(settled ? { settled: true } : {}),
     ...(Number.isSafeInteger(message.seq) ? { seq: message.seq } : {}),
   }];
@@ -256,6 +267,7 @@ export function mergeDeliveryVersionEntries(
         interimVersion: item.status === "reviewing" ? undefined : item.interimVersion ?? prev.interimVersion,
         deliverableId: item.deliverableId ?? prev.deliverableId,
         revisionFamily: item.revisionFamily ?? prev.revisionFamily,
+        deliveryReviewReason: item.deliveryReviewReason ?? prev.deliveryReviewReason,
         settled: Boolean(prev.settled || item.settled),
         seq: item.seq ?? prev.seq,
       });
@@ -268,18 +280,22 @@ export function mergeDeliveryVersionEntries(
 
 export function syncEntriesWithTaskVersions(
   entries: readonly DeliveryVersionEntry[],
-  taskVersions?: readonly { id: string; status: DeliveryVersionStatus; number?: number; at?: number }[],
+  taskVersions?: readonly { id: string; status: DeliveryVersionStatus; number?: number; at?: number; deliveryReviewReason?: string[] }[],
   settled = false,
 ): DeliveryVersionEntry[] {
   const liveById = new Map((taskVersions || []).map((v) => [v.id, v]));
   return entries.map((entry) => {
     const live = liveById.get(entry.id);
-    const nextStatus = live?.status ?? entry.status;
+    // A stale task-list refresh must not turn a delivered immutable version back into a draft.
+    const stale = isFinalDeliveryVersionStatus(entry.status) && live?.status && !isFinalDeliveryVersionStatus(live.status);
+    const nextStatus = stale ? entry.status : live?.status ?? entry.status;
     const nextSettled = Boolean(settled || entry.settled);
-    if (nextStatus === entry.status && Boolean(entry.settled) === nextSettled) return entry;
+    const reason = stale ? entry.deliveryReviewReason : live?.deliveryReviewReason ?? entry.deliveryReviewReason;
+    if (nextStatus === entry.status && Boolean(entry.settled) === nextSettled && reason === entry.deliveryReviewReason) return entry;
     return {
       ...entry,
       status: nextStatus,
+      ...(reason && { deliveryReviewReason: reason }),
       ...(nextSettled ? { settled: true } : {}),
     };
   });
@@ -305,7 +321,7 @@ function reviewingRows(options: FoldDeliveryVersionOptions) {
   const rows: Record<string, any>[] = [];
   if (!reviewing || !taskById) return rows;
   for (const t of taskById instanceof Map ? taskById.values() : Object.values(taskById)) {
-    if (!t?.id || t.status !== "running" || t.supplementPending || t.silent ||
+    if (!t?.id || (t.status !== "running" && !isPendingDeliveryReview(t)) || t.supplementPending || t.silent ||
         reviewing.topic && reviewing.topic !== t.id) continue;
     const version: (DeliveryVersionRef & { at?: number }) | undefined = t.deliveryVersions?.at(-1);
     if (version?.status !== "reviewing" || !hasValidDeliveryVersion(version)) continue;
@@ -317,7 +333,8 @@ function reviewingRows(options: FoldDeliveryVersionOptions) {
     }
     rows.push({
       liveKey: "review-" + version.id, role: "assistant", progress: true, at: version.at,
-      text: "报告已生成，可先查看全文。复核结束后会更新结果。",
+      text: isPendingDeliveryReview(t) ? "报告已生成，可先查看未验收草稿。后台复核结束后会更新结果。" : "报告已生成，可先查看全文。复核结束后会更新结果。",
+      ...(isPendingDeliveryReview(t) && { deliveryReviewStatus:"pending_review", deliveryReviewReason:t.deliveryReviewReason }),
       topicTaskId: t.id, tasks: [{ id: t.id, title: t.title || t.text, status: t.status }],
       deliveryVersion: version,
       ...(reviewing.group && { author: { kind: "employee", id: t.employeeId, name: t.employeeName } }),
@@ -336,7 +353,8 @@ export function foldDeliveryVersionMessages<T extends Record<string, any>>(
   options: FoldDeliveryVersionOptions = {},
 ): T[] {
   if (!Array.isArray(messages)) return [];
-  const live = reviewingRows(options).map(row=>{
+  const finalIds = new Set(messages.filter(m => isFinalDeliveryVersionMessage(m)).map(m => JSON.stringify([deliveryVersionTaskId(m), m.deliveryVersion?.id])));
+  const live = reviewingRows(options).filter(m => !finalIds.has(JSON.stringify([deliveryVersionTaskId(m),m.deliveryVersion?.id]))).map(row=>{
     if(row.deliveryVersion?.revisionFamily)return row;
     const matches=messages.filter(m=>deliveryVersionTaskId(m)===deliveryVersionTaskId(row)&&
       (m.deliveryVersion?.id===row.deliveryVersion?.id||m.deliveryVersionHistory?.some((v:any)=>v.id===row.deliveryVersion?.id))&&m.taskNoticeId);
@@ -430,6 +448,7 @@ export function foldDeliveryVersionMessages<T extends Record<string, any>>(
       status: latest.status,
       ...(latest.deliverableId ? { deliverableId: latest.deliverableId } : {}),
       ...(latest.revisionFamily ? { revisionFamily: latest.revisionFamily } : {}),
+      ...(Array.isArray(latest.deliveryReviewReason) && { deliveryReviewReason: latest.deliveryReviewReason }),
     };
     const mergedTasks = bucket.latestMsg.tasks || anchor.tasks;
     const latestInterim = latest.interimVersion ?? bucket.latestMsg.interimVersion;

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as localFs from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -239,7 +240,8 @@ export type Message = {
   delivery?: boolean;
   /** Host-provided quality of this delivery, independent of the task lifecycle status. */
   deliveryQuality?: "full" | "partial";
-  deliveryReviewStatus?: "skipped_by_setting";
+  deliveryReviewStatus?: import("../../shared/delivery-review-mode").DeliveryReviewStatus;
+  deliveryReviewReason?: string[];
   /** Host-set task conclusion marker on delivery/failure messages ("success" | "failed"); absent on waiting/approval prompts. */
   conclusion?: "success" | "failed";
   /** Host-set marker indicating a successful task delivery also produced a full deliverable document. */
@@ -279,6 +281,7 @@ export type Message = {
   /** Host-frozen policy for this task_complete batch, never supplied by a provider or tool argument.
    * Older attempts without this field retain the default (review enabled). */
   deliveryReviewEnabled?: boolean;
+  deliveryReviewMode?: import("../../shared/delivery-review-mode").DeliveryReviewMode;
   /** Host-owned link to the delegating assistant message in this session (survives task suspension). */
   agentPhase?: AgentPhase;
   codingAdvice?: {role: "planner" | "verifier"; status: "planned" | "needs_recon" | "reviewed" | "gaps" | "unavailable"; scope: string; designRevision?: number; planArchive?: string; findings?: import("./coding-design").Finding[]; phaseSession?: string; startMsgSeq?: number};
@@ -317,6 +320,12 @@ export type Message = {
   at?: number;
 };
 export type Call = { id: string; name: string; arguments: Record<string, any> };
+/** Host-owned binding to the saved single task_complete call; never model supplied. */
+export type AdaptiveReviewCallBinding = {seq:number;callId:string;digest:string};
+export function adaptiveReviewPendingValue(jobId:string) {
+  return {ok:true,code:"delivery_review_pending",jobId,next:"当前稿件已保留并进入独立后台复核，尚未最终交付。请结束本轮，不重复执行。"};
+}
+
 export type Session = {
   novaChecks?: string[];
   id: string;
@@ -1362,7 +1371,7 @@ export class Store {
     for (const s of await this.sessionFamily(key)) {
       this.rowCache.delete(s.id);
       await this.deleteDynamicPrompts(s.id);
-      await this.run("DELETE FROM objects WHERE kind IN (?,?) OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + s.id, "flow-audit:" + s.id, s.id);
+      await this.run("DELETE FROM objects WHERE kind IN (?,?,?,?) OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + s.id, "flow-audit:" + s.id, "flow-audit-input:" + s.id, "flow-audit-input-chunk:" + s.id, s.id);
       await this.run("DELETE FROM objects WHERE kind IN (?,?,?)","review-evidence-source:"+s.id,"review-evidence-chunk:"+s.id,"review-evidence-checkpoint:"+s.id);
       await this.remove(MSG_UPDATES_KIND, s.id);
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
@@ -1386,7 +1395,7 @@ export class Store {
       // 已读位置是按 seq 记的：新历史从 1 重新数，旧位置留着会让以后的未读永远算成 0。
       await this.run("DELETE FROM objects WHERE kind='read' AND id LIKE ?", "%/" + key);
       await this.remove("context-state", key);
-      await this.run("DELETE FROM objects WHERE kind IN (?,?) OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + key, "flow-audit:" + key, key);
+      await this.run("DELETE FROM objects WHERE kind IN (?,?,?,?) OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + key, "flow-audit:" + key, "flow-audit-input:" + key, "flow-audit-input-chunk:" + key, key);
       await this.run("DELETE FROM objects WHERE kind IN (?,?,?)","review-evidence-source:"+key,"review-evidence-chunk:"+key,"review-evidence-checkpoint:"+key);
       await this.remove(MSG_UPDATES_KIND, key);
       if (existing.phaseRole) await this.remove(TASK_BRIEF_KIND, key);
@@ -1910,6 +1919,55 @@ export class Store {
    * Updating preserves `seq` and original `at`, stamps `updatedAt`, invalidates `rowCache`,
    * and records the mutated `seq` in `msg-updates` so incremental `?after=` syncs pick it up.
    */
+  /** Only a persisted single-call auto proposal is recoverable; a mixed batch
+   * would require inventing the missing receipts of its other tool calls. */
+  async captureAdaptiveReviewCall(key:string,seq:number,callId:string):Promise<AdaptiveReviewCallBinding|undefined> {
+    if(!Number.isSafeInteger(seq)||seq<=0||!callId)return;
+    const author=await this.message(key,seq),call=author?.calls?.[0];
+    if(!author||author.role!=="assistant"||author.error||author.runtime||author.retiredContextReceipt||
+      author.deliveryReviewMode!=="auto"||author.deliveryReviewEnabled!==true||author.calls?.length!==1||
+      call?.name!=="task_complete"||call.id!==callId)return;
+    return {seq,callId,digest:createHash("sha256").update(JSON.stringify([key,author.seq,author.at,call])).digest("hex")};
+  }
+  private async adaptivePendingRow(key:string,jobId:string,binding:AdaptiveReviewCallBinding|undefined,recover:boolean) {
+    if(!binding||!jobId)return;
+    const actual=await this.captureAdaptiveReviewCall(key,binding.seq,binding.callId);
+    if(!actual||actual.digest!==binding.digest)return;
+    // No further controller turn belongs to this parked single call.
+    const rows=await this.all("SELECT seq,data FROM messages WHERE session=? AND seq>? ORDER BY seq LIMIT 2",key,binding.seq);
+    if(!rows.length&&recover) {
+      // A real persisted author and committed job establish pending; restore
+      // only the missing host append. No worker replay or synthetic model answer.
+      return this.append(key,{role:"tool",callId:binding.callId,name:"task_complete",
+        text:JSON.stringify({...adaptiveReviewPendingValue(jobId),recoveredPending:true})});
+    }
+    if(rows.length!==1)return;
+    const row=this.parseMessage(rows[0]);
+    if(row.role!=="tool"||row.callId!==binding.callId||row.name!=="task_complete"||row.error||row.retiredContextReceipt||!row.text)return;
+    try{const value=JSON.parse(row.text);if(value.ok===true&&value.code==="delivery_review_pending"&&value.jobId===jobId)return row;}catch{}
+  }
+  async ensureAdaptiveReviewReceipt(key:string,jobId:string,binding:AdaptiveReviewCallBinding|undefined) {
+    return this.transaction(async()=>Boolean(await this.adaptivePendingRow(key,jobId,binding,true)));
+  }
+  /** Final receipt and task acceptance share the writer transaction. A lost or
+   * mismatched authoring call is not an acceptance receipt. */
+  async settleAdaptiveReviewReceipt(key:string,jobId:string,binding:AdaptiveReviewCallBinding|undefined,
+    completed:Record<string,unknown>,attempts:import("./review-requests").ReviewAttempt[],recover:boolean) {
+    return this.transaction(async()=>{
+      const row=await this.adaptivePendingRow(key,jobId,binding,recover);
+      if(!row?.seq)return false;
+      const recoveredPending=JSON.parse(row.text!).recoveredPending===true;
+      const now=Date.now();
+      const last={...row,updatedAt:now,text:JSON.stringify({ ...completed, initialStatus:"pending_review", jobId, ...(recoveredPending&&{recoveredPending:true}) }), error: completed.ok===false,
+        diagnostics:{...row.diagnostics, attempts:attempts.length, deliveryReview:attempts}};
+      await this.run("UPDATE messages SET data=? WHERE session=? AND seq=?", JSON.stringify(last),key,row.seq);
+      await this.run("UPDATE sessions SET updated=? WHERE id=?",now,key);
+      const prev=(await this.object<MessageUpdatesRecord>(MSG_UPDATES_KIND,key))||{rev:0,entries:[]};
+      const rev=prev.rev+1;await this.save(MSG_UPDATES_KIND,key,{rev,entries:[...prev.entries.filter(e=>e.seq!==row.seq),{seq:row.seq,rev}].slice(-64)});
+      this.rowCache.delete(key); this.afterCommit(()=>this.rowCache.delete(key));
+      return true;
+    });
+  }
   async upsertTaskNotice(
     key: string,
     noticeId: string,

@@ -121,7 +121,7 @@ test("alias source identity rechecked after reviewer returns; changed run cannot
   assert(!result.passed,JSON.stringify(result));assert.equal(calls,1);
 });
 
-test("actual Engine SQLite completion stores original body plus validated lineage for strict/off", {timeout:30000},async()=>{
+test("actual Engine SQLite completion stores original body plus validated lineage for strict/off/auto", {timeout:30000},async()=>{
   const dir=await mkdtemp(join(tmpdir(),"vega-phase-alias-"));
   const store=await Store.open(join(dir,"state.sqlite"));
   const engine=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
@@ -148,11 +148,14 @@ test("actual Engine SQLite completion stores original body plus validated lineag
       return {role:"assistant",model:model.selection,calls:[{id:"complete-"+strict+"-"+turns,name:"task_complete",
         arguments:{summary:"Synthetic observations",evidence:seeded.citations.join(" / "),deliverableRefs:[reportRef]}}]};
     };
-    for(const review of [true,false]){
-      strict=review;turns=0;audits=0;
-      await emp.updateProfile(p=>{p.deliveryReviewEnabled=review;});
-      const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"Inspect four synthetic observations"});
-      taskId=id;await emp.update(s=>{emp.task(s,id).status="running";});
+    for(const mode of ["strict","off","auto"] as const){
+      strict=mode!=="off";turns=0;audits=0;
+      await emp.updateProfile(p=>{p.deliveryReviewEnabled=strict;p.deliveryReviewMode=mode;});
+      const request=mode==="auto"?"撰写一份仅供我自己参考的草稿":"Inspect four synthetic observations";
+      const chat=await emp.chat("owner");
+      const authored=await store.append(chat.id,{role:"user",actorId:"owner",text:request});
+      const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:request});
+      taskId=id;await emp.update(s=>{const task=emp.task(s,id);task.status="running";task.creatorId="owner";task.chatSource={session:chat.id,seq:authored.seq!};});
       emp.busy.set(id,{session:"",computer:false});
       await emp.run(emp.task(await emp.state(),id));
       const task=(await emp.findTask(id))!;
@@ -165,7 +168,8 @@ test("actual Engine SQLite completion stores original body plus validated lineag
       assert.deepEqual((archived as any).phaseReceiptAliases,seeded!.mappings);
       assert.equal((await store.message(task.workSession!,reportRef!))?.text,seeded!.body,"original authored row remains byte-exact");
       assert.equal((archived as any).text,"Synthetic observations\n\n"+seeded!.body.trim(),"existing whitespace-only archive normalization, no reference or report rewrite");
-      assert.equal(audits,review?1:0);
+      assert.equal(audits,strict?1:0);assert(!task.pendingDeliveryReview);
+      assert.equal(task.deliveryReviewStatus,strict?undefined:"skipped_by_setting");
     }
   }finally{await engine.close();await store.close();await rm(dir,{recursive:true,force:true});}
 });

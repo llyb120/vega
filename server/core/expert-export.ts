@@ -5,6 +5,8 @@ import { exactAuditAttempt, flowAuditKind, hostAuditVerdict, indexAuditAttempts,
 import { REVIEW_FAILURES } from "./review-requests";
 import type { Session, Store } from "./store";
 import { safeExportFilename } from "./session-export";
+import { cleanDiagnosticText as clean, diagnosticSensitive as sensitive } from "./diagnostic-redaction";
+import { exportAuditInput } from "./audit-input-archive";
 
 export const expertExportName = (id: string) => safeExportFilename(id).replace(/^vega-session-/, "vega-experts-");
 const MAX_BODY_BYTES = 8 * 1024 * 1024, MAX_TURNS = 32, ADVISER_CHARS = 12000;
@@ -13,35 +15,6 @@ const natural = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n)
 const choice = <T extends string>(s: unknown, choices: readonly T[]) => choices.find(x => x === s);
 const id = (s: unknown) => typeof s === "string" && /^(?:[a-f0-9]{32}|[0-9a-f-]{36}|[0-9a-z]{11}-[0-9a-z]{8}-[a-f0-9-]{36}|(?:audit-)?receipt-\d+(?:-\d+)?)$/i.test(s) ? s : undefined;
 const unavailable = (reason: string) => ({ coverage: "unavailable", reason });
-// Only plain visible user/assistant bodies enter here. Omit rather than try to extract
-// private blocks/secrets from mixed text, e.g. copied headers, model envelopes or data URIs.
-const sensitive = /(?:-----BEGIN [^\r\n]{0,50}PRIVATE KEY|\b(?:basic|bearer)\s+[\w+/.=~-]+|\b(?:password|passwd|authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|secret)\b["']?\s*[:=]|(?:\b(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|vmcp_|AKIA)[\w-]{6,})|\beyJ[\w-]{6,}\.[\w-]+\.[\w-]+|data:\s*[^,\r\n]{0,120}(?:base64|image\/)|(?:<\/?(?:think(?:ing)?|analysis|reasoning|system|developer)(?:\s|>)|["']role["']\s*:\s*["'](?:system|developer)["']|["']?(?:frozenSystem|systemPrompt|system_prompt|promptCacheKey|reasoning_content|thinking|adminError|opaque|vault|headers)["']?\s*[:=]))/i;
-// Recognize explicit secret fields (including nested/escaped JSON, environment
-// assignments, Markdown and YAML) and copied password-vault tool envelopes.
-// Do not remove a paragraph merely because it discusses cryptography or vault_get.
-const secretField = /(?:^|[^a-z\d])(?:private[ _-]?key|secret[ _-]?(?:access[ _-]?)?key|signing[ _-]?key|ssh[ _-]?key|(?:api|access|auth|bearer|refresh|session|client|github|aws|db)[ _-]?(?:key|secret|token|password)|passphrase)\b[\s\\'"`]*[:=：]/i;
-const vaultEnvelope = /\b(?:tool(?:[-_ ]?name)?|name|action|function|method|command|recipient|op)\b[\s\\'"`]*[:=：][\s\\'"`]*(?:[\w.-]{1,64}\.)?vault[-_](?:get|list)\b|\bvault[-_](?:get|list)\b[\s\\'"`]*[:=：]/i;
-const vaultReceipt = /\bvault[-_](?:get|list)\b/i;
-const receiptField = /\b(?:result|output|response|receipt|secret|data)\b[\s\\'"`]*[:=：]|(?:工具结果|返回值|回执|密钥)[\s\\'"`]*[:=：]/i;
-const clean = (value: unknown, cap: number) => {
-  if (typeof value !== "string" || !value.trim()) return undefined;
-  if (/(?:密码|密钥|令牌|凭据|授权码|验证码|系统提示词)\s*[:：=]|[A-Za-z0-9+/]{180,}={0,2}/.test(value) || /(?:<\|(?:im_start|start)\|>\s*(?:system|developer|analysis)|-----BEGIN (?:SYSTEM|DEVELOPER) PROMPT-----|(?:^|\n)\s*\[?(?:system|developer) (?:prompt|instructions)\]?\s*[:：])/i.test(value) || sensitive.test(value) || secretField.test(value) || vaultEnvelope.test(value) || (vaultReceipt.test(value) && receiptField.test(value))) return { omitted: "sensitive_content" };
-  const persistedClip = value.endsWith("\n[truncated]");
-  const clipped = value.length > cap || persistedClip;
-  const text = value
-    .replace(/\b(?:https?|file|ssh|s3|ftp|mongodb(?:\+srv)?|postgres(?:ql)?|mysql):\/\/[^\s"'<>)\]]+/gi, "[link]")
-    // Consume maximal address-like tokens exactly once. Searching for an optional
-    // '@' after an unanchored greedy local part repeatedly scanned entire Markdown
-    // rules (e.g. thousands of '-') when no address existed.
-    .replace(/[\w.+%@-]+/g, token => {
-      const at = token.indexOf("@");
-      return at > 0 && token.indexOf(".", at + 1) > at + 1 ? "[email]" : token;
-    })
-    .replace(/(?:[a-z]:[\\/]|\\\\[^\s\\/]+[\\/]|(?:^|(?<=[\s"'(=:\[]))\/(?!\/))[^\s"'<>)\]]+/gim, "[path]")
-    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[address]")
-    .replace(/(?:^|(?<![\w]))\+?\d[\d ()-]{7,}\d(?!\w)/g, "[number]");
-  return { text: text.slice(0, cap), ...(clipped && { truncated: true }) };
-};
 const modelName = (s: unknown) => typeof s === "string" && s.length <= 128 &&
   /^[a-z\d][a-z\d._ /-]*$/i.test(s) && !sensitive.test(s) ? s : undefined;
 
@@ -123,7 +96,7 @@ export async function* expertExportChunks(store: Store, root: Session, canRead: 
   let bytes = 0, budgetOmissions = 0, unavailableCalls = 0;
   yield JSON.stringify({ schema: "vega.expert-diagnostics", version: 1, rootSessionId: id(root.id),
     coverage: { kind: "bounded_persisted_records_not_provider_replay", callIndexLimit: FLOW_MAX, callIndexTruncated: truncated,
-      auditInputChars: 48000, auditReplyChars: 32000, auditHistoryTurns: 16, auditHistoryTotalChars: 36000,
+      auditInputChars: 48000, auditInputPreviewOnly: true, auditInputArchive: "host_visible_text_before_provider; bounded per call and export", auditReplyChars: 32000, auditHistoryTurns: 16, auditHistoryTotalChars: 36000,
       advisorTurnsPerRun: MAX_TURNS, advisorCharsPerMessage: ADVISER_CHARS, detailByteLimit: MAX_BODY_BYTES,
       omitted: ["private_reasoning","system_prompts","provider_payloads","tool_parameters","files_and_images"],
       notice: "仅含已保存且可归属的可见内容；parsed 表示模型原始判定，hostVerdict 表示可确切归属的宿主判定。unknown 不代表通过或失败；旧记录可能缺失或截断。不保证业务内容匿名，分享前请检查。" } }).slice(0,-1) + ',"calls":[';
@@ -138,6 +111,14 @@ export async function* expertExportChunks(store: Store, root: Session, canRead: 
       const exactTrace = row?.role === "audit" && row.id === c.id ? row : undefined;
       traceStatus = exactTrace?.status;
       detail = auditDetail(exactTrace);
+      if (exactTrace) {
+        const remaining = Math.max(0, MAX_BODY_BYTES - bytes - Buffer.byteLength(JSON.stringify(detail)) - 1024);
+        // The archive has its own manifest and page-wise omission counters.
+        // Avoid losing a correctly retained short preview to the export budget.
+        const archive = await exportAuditInput(store, root, c.id, remaining, signal);
+        if (archive && Buffer.byteLength(JSON.stringify(archive)) < remaining) detail = { ...detail, archive };
+        else if (archive) detail = { ...detail, archive: { state: "export_detail_budget", view: "authorized_paged_archive" } };
+      }
     } else detail = await advisorDetail(store, root, c, canRead);
     const size = Buffer.byteLength(JSON.stringify(detail));
     if (bytes + size > MAX_BODY_BYTES) { detail = unavailable("export_detail_budget"); bytes = MAX_BODY_BYTES; }

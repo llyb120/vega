@@ -26,7 +26,7 @@ function assets(files: FileRef[] = [], preview?: PreviewRef) {
   };
 }
 
-function stage(t: Task) {
+function stage(t: Task, viewerId?:string) {
   const delivered = t.status === "done" || (t.status === "sealed" && t.sealedFrom === "done");
   const outputs: Publication[] = t.stepOutputs || [];
   const steps = outputs.flatMap((output, index) => {
@@ -52,14 +52,14 @@ function stage(t: Task) {
     partial: delivered && (t.deliveryQuality === "partial" || !!t.caveats?.length),
     report: delivered && !!(t.result || t.summary || t.deliverable || t.completion),
     ...assets(delivered ? t.deliverableFiles : [], delivered ? t.preview : undefined),
-    ...(t.deliveryVersions?.length && { deliveryVersions: t.deliveryVersions }),
+    ...(t.deliveryVersions?.length && { deliveryVersions: t.deliveryVersions.filter(v=>!v.ownerOnly||v.ownerOnly===viewerId) }),
     steps,
   };
 }
 
 // Resolve from storage, not the currently loaded page of the sidebar. From an
 // earlier stage follow unique continuations only. At a fork the user chooses.
-export async function conversationArtifacts(store: Store, employee: string, taskId: string) {
+export async function conversationArtifacts(store: Store, employee: string, taskId: string, viewerId?:string) {
   const found = await store.employeeTask(taskId);
   if (found?.employee !== employee || !privateStage(found.task)) return;
   const anchor: Task = found.task;
@@ -84,7 +84,7 @@ export async function conversationArtifacts(store: Store, employee: string, task
     const next = (children.get(path.at(-1)!.id) || []).filter(t => !visited.has(t.id));
     if (next.length !== 1 || (!next[0].businessParentId && next[0].edgeKind !== "follow_up")) {
       return {
-        stages: path.map(stage),
+        stages: path.map(t=>stage(t,viewerId)),
         choices: next.map(t => ({ id: t.id, title: title(t), number: t.chainSeq })),
         incomplete: !!(path[0].businessParentId || path[0].parentId),
       };
