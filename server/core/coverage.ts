@@ -73,21 +73,38 @@ function sameAnchors(left: CoverageAnchor[] | undefined, right: CoverageAnchor[]
 
 // Anchor a short excerpt to a successful observation in THIS phase. A single
 // batch observation may legitimately cover many objects. No URL-count heuristic.
+export function coverageObservation(row: Readonly<Message>, since: number, extended: boolean) {
+  const m=row;
+  if (m.role !== "tool" || (m.seq ?? 0) <= since || (!SOURCES.has(m.name || "") && !(extended && WORK_SOURCES.has(m.name || "")))) return false;
+  if (extended && (m.privateResultRef || m.skillReplayHash || m.retiredContextReceipt || m.codingGate || m.historicalRead)) return false;
+  if (extended && m.name === "ui_spec_check" && !/"mode"\s*:\s*"preflight"/.test(m.text || "") &&
+    /"(?:failed|blocked|missing)"\s*:\s*[1-9]/.test(m.text || "")) return false;
+  if (extended && (m.name?.startsWith("ui_") || m.name?.startsWith("browser_")) && m.text) {
+    try {
+      const data = JSON.parse(m.text);
+      const pageUrl = typeof data?.pageUrl === "string" ? data.pageUrl : typeof data?.url === "string" ? data.url : "";
+      if (pageUrl && /\/(?:ui-sandbox|s)\/sb-/i.test(pageUrl)) return false;
+    } catch {}
+  }
+  return isSuccessfulObservation(m, extended);
+}
+/** Canonical main references are local identities, not an expanded shared
+ * receipt whitelist. Existing locally confirmed non-browser tools and actual
+ * completed shell observations may retain their original local eligibility. */
+export function localCoverageReference(row: Readonly<Message>, since: number, confirmed = false) {
+  const shell=row.name==="bash" || row.name==="bash_poll";
+  return (shell || confirmed) && coverageObservation(row,since,true) &&
+    (!shell || (!row.commandReceipt?.running && (row.commandReceipt?.exit===undefined || row.commandReceipt.exit===0)));
+}
+export function canonicalMainSeq(ref: unknown) {
+  if(typeof ref!=="string" || !/^main#[1-9]\d*$/.test(ref))return;
+  const seq=Number(ref.slice(5));
+  return Number.isSafeInteger(seq)?seq:undefined;
+}
 function observationLookup(rows: readonly Message[], since: number, extended: boolean) {
   const success = new Map<Message, boolean>();
   const eligible = (m: Message) => {
-    if (m.role !== "tool" || (m.seq ?? 0) <= since || (!SOURCES.has(m.name || "") && !(extended && WORK_SOURCES.has(m.name || "")))) return false;
-    if (extended && (m.privateResultRef || m.skillReplayHash || m.retiredContextReceipt || m.codingGate || m.historicalRead)) return false;
-    if (extended && m.name === "ui_spec_check" && !/"mode"\s*:\s*"preflight"/.test(m.text || "") &&
-      /"(?:failed|blocked|missing)"\s*:\s*[1-9]/.test(m.text || "")) return false;
-    if (extended && (m.name?.startsWith("ui_") || m.name?.startsWith("browser_")) && m.text) {
-      try {
-        const data = JSON.parse(m.text);
-        const pageUrl = typeof data?.pageUrl === "string" ? data.pageUrl : typeof data?.url === "string" ? data.url : "";
-        if (pageUrl && /\/(?:ui-sandbox|s)\/sb-/i.test(pageUrl)) return false;
-      } catch {}
-    }
-    if (!success.has(m)) success.set(m, isSuccessfulObservation(m, extended));
+    if (!success.has(m)) success.set(m, coverageObservation(m,since,extended));
     return success.get(m);
   };
   return (quote: string, exact = false) => {
@@ -131,7 +148,7 @@ function observationLookup(rows: readonly Message[], since: number, extended: bo
 // Apply one atomic delta. Rediscovering an id without a status is idempotent.
 // Explicit pending reopens a check, e.g. after discovering a hidden panel.
 export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Message[], extended = false,
-  options: { shared?: ReadonlyMap<string, Readonly<Message>>; research?: boolean; issues?: CoverageIssue[] } = {}): Coverage {
+  options: { shared?: ReadonlyMap<string, Readonly<Message>>; localRefs?: ReadonlyMap<string, Readonly<Message>>; research?: boolean; issues?: CoverageIssue[] } = {}): Coverage {
   const batch = delta.items ?? [];
   assert(Array.isArray(batch) && batch.length <= COVERAGE_BATCH, `coverage.items 每批最多 ${COVERAGE_BATCH} 项`);
   if (extended) {
@@ -197,18 +214,20 @@ export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Mess
     let badReference=false;
     const locate = (literal: string, explicitRef: unknown, exact: boolean, allowLines: boolean): CoverageAnchor[] | undefined => {
       const ref = explicitRef == null ? undefined : field(explicitRef, 160, "ref");
-      const receipt = ref && options.shared?.get(ref);
+      const sharedReceipt=ref && options.shared?.get(ref);
+      const localReceipt=ref && !sharedReceipt && options.localRefs?.get(ref);
+      const receipt=sharedReceipt || localReceipt;
       if (ref && !(extended && receipt && needsReceipt)) {
         badReference = true;
         if(extended && needsReceipt && (exact || batch.length>1))return;
         assert(false, id + " 引用的回执不属于当前有效任务范围");
       }
-      const search = receipt ? observationLookup([receipt], 0, true) : source;
+      const search = receipt ? observationLookup([receipt], localReceipt ? current.since : 0, true) : source;
       const find = (q: string, requireExact: boolean) => {
         const got = search(q, requireExact || !!receipt || uncertain);
         if (!got) return;
         const original = receipt || (extended && rows.find(r=>r.seq===got.seq && r.role==="tool"));
-        return { seq: got.seq, evidence: got.evidence, ...(ref && {ref}),
+        return { seq: got.seq, evidence: got.evidence, ...(ref && !localReceipt && {ref}),
           ...(original && {receiptDigest:receiptDigest(original)}) };
       };
       // Accept the entire literal first, including actual newlines and JSON

@@ -1013,3 +1013,222 @@ test("actual browser coverage accepts one complete Unicode long original on its 
   assert.equal(saved.review,reviewLong);
   assert.equal((await store.messages(child.id)).length,1,"no new observation, replay or model turn");
 });
+
+test("canonical main shell references round trip through actual coverage and read-only evidence without granting shared/final authority",async t=>{
+  const {engine,store}=await fixture(t);
+  const {AsyncCoordinator}=await import("../server/core/async-coordinator");
+  const {checkInventory,receipts}=await import("../server/core/delivery-review");
+  const {frameEvidenceSources}=await import("../server/core/phase-context");
+  const {frameReceiptItems,indexedReceipt}=await import("../server/core/frame-receipt-index");
+  const root=await store.newSession({ownerId:"alice",employeeId:"bot",taskId:"main-ref",asyncCoordinator:true,scene:"lightweight",model:"p/light"});
+  const task:Task={id:root.taskId!,workSession:root.id,status:"running",revision:1,text:"核对合成主会话回执",profile:"lightweight",createdAt:1,cwd:root.cwd,owner:{name:"alice",token:"alice"}};
+  const save=()=>store.putEmployeeTask("bot",task.id,true,1,JSON.stringify(task));await save();
+  (engine as any).employeeFor=async()=>({findTask:async()=>task});
+  let unexpected=0;
+  engine.providers.chat=async()=>{unexpected++;throw Error("no extra model turn");};
+  const signal=new AbortController().signal;
+  const config=await engine.config(),tools=await Tools.create(engine,root,config,signal,()=>{});
+  tools.coordinator=new AsyncCoordinator(root,2,async()=>{throw Error("no redispatch");},assert.fail,s=>s);
+  const model=await engine.catalog.resolve(config,"p/light");
+  const submit=(args:Record<string,any>)=>tools.execute({id:"main-fix",name:"task_brief",arguments:args},model);
+  const cover=(id:string,evidence:string,ref?:string)=>submit({op:"coverage",items:[{id,status:"verified",evidence,...(ref&&{ref})}]});
+  const literal="Synthetic original plan price 108 USD";
+  await store.append(root.id,{role:"assistant",calls:[{id:"shell-1",name:"bash",arguments:{command:"fixture private-command-argument"}}]});
+  const first=await store.append(root.id,{role:"tool",name:"bash",callId:"shell-1",text:literal+"\n[exit code: 0]"});
+  const other=await store.append(root.id,{role:"tool",name:"bash_poll",text:"Synthetic other exact result 219 USD\n[exit code: 0]"},19);
+  const firstRef="main#"+first.seq,otherRef="main#"+other.seq;
+  assert(!indexedReceipt(first),"do not expand the global original browser/read receipt whitelist");
+  const pre=await submit({op:"evidence",query:firstRef});
+  assert.deepEqual(pre.value.items.map((x:any)=>x.ref),[firstRef]);assert.equal(pre.value.items[0].localReferenceOnly,true);
+  assert.match(pre.value.observationGuide,/不新增最终证明资格/);
+  assert(!JSON.stringify(pre.value).includes("private-command-argument"));
+  const implicit=await cover("price",literal);
+  assert.deepEqual(implicit.value.matchedSources,[{id:"price",ref:firstRef}]);
+  const prior=(await loadTaskBrief(store,root.id)).coverage!;
+  assert.equal(prior.items[0].ref,undefined);
+  const explicit=await cover("price",literal,firstRef);
+  assert.deepEqual(explicit.value.matchedSources,implicit.value.matchedSources);
+  const again=(await loadTaskBrief(store,root.id)).coverage!;
+  assert.deepEqual(again,prior,"canonical exact main reference has same local identity and no unnecessary state revision");
+  const generic=await submit({op:"evidence",query:"synthetic original plan price"});
+  assert.deepEqual(generic.value.items.map((i:any)=>i.ref),[firstRef]);
+  const multi=await submit({op:"coverage",items:[{id:"combined",status:"verified",
+    sources:[{ref:firstRef,evidence:literal},{ref:otherRef,evidence:"Synthetic other exact result 219 USD"}]}],review:"核对合成数据"});
+  assert.equal(multi.value.verified,2);
+  const inventory=(await loadTaskBrief(store,root.id)).coverage!;
+  assert.deepEqual(coverageAnchors(inventory.items[1]).map(a=>a.seq),[first.seq,other.seq]);
+  assert(coverageAnchors(inventory.items[1]).every(a=>!a.ref&&a.receiptDigest));
+  const proof=receipts(await store.messages(root.id),"main",0,new Map(),[]);
+  const gaps:string[]=[];checkInventory(inventory,"main","local",proof,gaps,await store.messages(root.id));
+  assert.deepEqual(gaps,[],"same local coverage/final preflight rules, no new shared proof");
+  const ordinary=await frameEvidenceSources(store,root,task);
+  assert(!frameReceiptItems(ordinary[0].rows,"main",ordinary[0].items,firstRef,undefined).items.length);
+  await assert.rejects(cover("wrong",literal,otherRef),/成功工具/);
+  await assert.rejects(cover("bad",literal,"main#0"+first.seq),/有效任务范围/);
+  await assert.rejects(cover("cross",literal,"other-root#"+first.seq),/有效任务范围/);
+  for(const invalid of [
+    {text:"[job 3 running]\n"+literal},
+    {text:literal+"\n[exit code: 2]"},
+    {text:"[job 3 killed; exit code: -9]\n"+literal},
+    {text:literal,commandReceipt:{running:true as const}},
+    {text:literal,privateResultRef:"private"},
+    {text:literal,retiredContextReceipt:true as const},
+    {text:literal,historicalRead:true as const},
+    {text:literal,skillReplayHash:"synthetic"},
+    {text:literal,codingGate:true as const},
+    {text:literal,error:true as const},
+  ]){
+    const row=await store.append(root.id,{role:"tool",name:"bash",...invalid});
+    await assert.rejects(cover("invalid-"+row.seq,literal,"main#"+row.seq),/有效任务范围/);
+    const query=await submit({op:"evidence",query:"main#"+row.seq});
+    assert.equal(query.value.items.length,0);
+  }
+  // A previously stored root row changes metadata but not content; cached
+  // old model history cannot confer an explicit canonical reference.
+  await store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...first,error:true}),root.id,first.seq);
+  await assert.rejects(cover("stale",literal,firstRef),/有效任务范围/);
+  assert.equal((await submit({op:"evidence",query:firstRef})).value.items.length,0);
+  await store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify(first),root.id,first.seq);
+  const empty=await submit({op:"evidence",query:firstRef,offset:1});
+  assert.equal(empty.value.items.length,0);assert.equal(empty.value.total,1);
+  // Revoke the exact matching local receipt after its initial PK read. An
+  // off-page match must not expose even the stale count to the model.
+  const readExact=store.messagesBySeqs.bind(store);
+  let revoked=false;
+  store.messagesBySeqs=async (key,seqs)=>{
+    const actual=await readExact(key,seqs);
+    if(!revoked&&key===root.id&&seqs.includes(first.seq!)){
+      revoked=true;
+      await store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...first,privateResultRef:"revoked-root-fixture"}),root.id,first.seq);
+    }
+    return actual;
+  };
+  try{
+    const staleEmpty=await submit({op:"evidence",query:firstRef,offset:1});
+    assert.equal(revoked,true);assert.equal(staleEmpty.value.refreshRequired,true);
+    assert.equal(staleEmpty.value.items.length,0);assert.equal(staleEmpty.value.total,0);
+  }finally{
+    store.messagesBySeqs=readExact;
+    await store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify(first),root.id,first.seq);
+  }
+  // Coding does not gain a shared root proof; the exact local shell identity
+  // that the implicit coding coverage path already accepts remains usable.
+  task.workKind="coding";await save();
+  assert.equal((await cover("coding",literal,firstRef)).value.verified,3);
+  assert.equal((await loadTaskBrief(store,root.id)).coverage!.items.find(i=>i.id==="coding")!.ref,undefined);
+  task.cycleBoundarySeq=first.seq;task.runSeq=2;await save();
+  await assert.rejects(cover("old-frame",literal,firstRef),/有效任务范围/);
+  assert.equal((await submit({op:"evidence",query:firstRef})).value.items.length,0);
+  // A stale caller cannot re-create coverage after the durable task row is
+  // deleted, even when the session and an otherwise current shell row remain.
+  await store.deleteEmployeeTask(task.id);
+  const beforeDeletion=(await loadTaskBrief(store,root.id)).coverage;
+  await assert.rejects(cover("deleted-task","Synthetic other exact result 219 USD",otherRef),/有效任务范围/);
+  assert.deepEqual((await loadTaskBrief(store,root.id)).coverage,beforeDeletion);
+  assert.equal(unexpected,0);
+});
+
+test("actual stopped-browser recovery index is read-only, scoped, redacted, exact and not an accepted coverage source",async t=>{
+  const {engine,store}=await fixture(t);
+  const {frameEvidenceSources}=await import("../server/core/phase-context");
+  const {AsyncCoordinator}=await import("../server/core/async-coordinator");
+  const root=await store.newSession({ownerId:"alice",employeeId:"bot",taskId:"recovery-task",groupId:"room",taskGroupId:"thread",botUserId:"viewer",asyncCoordinator:true,scene:"lightweight",model:"p/light"});
+  const task:Task={id:root.taskId!,workSession:root.id,status:"running",revision:1,text:"核对合成浏览器数据",profile:"lightweight",createdAt:1,cwd:root.cwd,owner:{name:"alice",token:"alice"}};
+  const save=()=>store.putEmployeeTask("bot",task.id,true,1,JSON.stringify(task));await save();
+  const historicSecret="fixture-historic-account-secret-123";
+  const sourceSecret="fixture-live-source-secret-456";
+  let staleOnRead: (()=>Promise<void>)|undefined;
+  (engine as any).employeeFor=async()=>({findTask:async()=>task,vault:{redactionContents:async(ids:Set<string>)=>{
+    if(ids.has("historical-credential")&&staleOnRead){const run=staleOnRead;staleOnRead=undefined;await run();}
+    return [...ids].flatMap(id=>id==="historical-credential"?[historicSecret]:[]);
+  }}});
+  engine.providers.chat=async()=>{throw Error("recovery is host read-only");};
+  const signal=new AbortController().signal,config=await engine.config(),tools=await Tools.create(engine,root,config,signal,()=>{});
+  tools.coordinator=new AsyncCoordinator(root,2,async()=>{throw Error("no redispatch");},assert.fail,s=>s);
+  const model=await engine.catalog.resolve(config,"p/light");
+  const submit=(args:Record<string,any>)=>tools.execute({id:"candidate",name:"task_brief",arguments:args},model);
+  const make = async(seq:number,status:string,verificationStatus:"verified"|"unverified",over:Record<string,any>={},checkpointed=false)=>{
+    const stage=await store.phaseStage(root,"browser_agent","computer","p/vision",seq,"phase-"+seq);
+    Object.assign(stage,over);await store.saveSession(stage);
+    const row=await store.append(stage.id,{role:"tool",name:"browser_eval",text:JSON.stringify({ok:true,url:"https://example.test/sample",value:"synthetic observation "+seq})});
+    await recordPhaseInBrief(store,root.id,{phaseSession:stage.id,role:"browser_agent",seq,callId:"phase-"+seq,status,verificationStatus,checkpointed,
+      unmetChecks:verificationStatus==="unverified"?["coverage_pending"]:[],task:"合成核对",result:"untrusted self asserted complete"});
+    return {stage,row};
+  };
+  const accepted=await make(2,"completed","verified");
+  const blocked=await make(3,"blocked","unverified");
+  const incomplete=await make(4,"completed","unverified");
+  const crashed=await make(5,"error","unverified");
+  const active=await make(6,"blocked","unverified",{turnInProgress:true});
+  const checkpoint=await make(7,"blocked","unverified",{},true);
+  const foreign=await make(8,"blocked","unverified",{botUserId:"other-viewer"});
+  const retired=await make(9,"blocked","unverified");
+  await store.save("retired-session-context",retired.stage.id,{generation:"removed-fixture",whole:true,ids:[task.id],sources:[]});
+  const missingVault=await make(10,"blocked","unverified");
+  await store.append(missingVault.stage.id,{role:"assistant",calls:[{id:"unknown-vault",name:"vault_get",arguments:{credentialId:"unavailable-fixture"}}]});
+  const pending=await openPhaseCoverage(store,blocked.stage,task,true,0);await pending!.update({items:[{id:"remaining-fact"}]});
+  await store.append(blocked.stage.id,{role:"assistant",calls:[{id:"vault",name:"vault_get",arguments:{credentialId:"historical-credential"}}]});
+  const redactor=new Redactor();redactor.add(sourceSecret);engine.redactors.set(blocked.stage.id,redactor);
+  const secretObs=await store.append(blocked.stage.id,{role:"tool",name:"browser_eval",text:JSON.stringify({ok:true,value:"safe observation "+historicSecret+" "+sourceSecret})});
+  const badRows:Message[]=[];
+  for(const change of [{error:true},{privateResultRef:"private"},{historicalRead:true as const},{retiredContextReceipt:true as const},
+    {skillReplayHash:"synthetic"},{codingGate:true as const},{text:JSON.stringify({ok:false,value:"failed private fixture"})},
+    {text:JSON.stringify({ok:true,url:"https://example.test/ui-sandbox/sb-xyz",value:"sandbox fixture"})},
+    {text:JSON.stringify({ok:true,value:"password: unknown-synthetic-password"})},
+    {text:JSON.stringify({ok:true,url:"https://example.test/path?token=unknown-auth",value:"auth fixture"})}]){
+    badRows.push(await store.append(blocked.stage.id,{role:"tool",name:"browser_eval",text:"bad observation",...change}));
+  }
+  await store.append(blocked.stage.id,{role:"assistant",text:"untrusted self asserted complete"});
+  assert.deepEqual((await frameEvidenceSources(store,root,task)).map(s=>s.id),["main",accepted.stage.id]);
+  await mainCoverage(store,root,task,{items:[{id:"remaining-fact"}]});
+  const all=await submit({op:"evidence"});
+  const refs=all.value.items.map((i:any)=>i.ref);
+  const refOf=(f:typeof accepted)=>f.stage.id+"#"+f.row.seq;
+  assert(refs.includes(refOf(accepted)));
+  for(const f of [blocked,incomplete,crashed]) {
+    const found=all.value.items.find((i:any)=>i.ref===refOf(f));
+    assert(found&&found.candidateOnly,JSON.stringify(all.value));
+    assert.deepEqual(found.checks,[]);
+    assert.equal(found.verificationStatus,"unverified");
+  }
+  assert.equal(all.value.items.find((i:any)=>i.ref===refOf(accepted)).candidateOnly,undefined);
+  for(const f of [active,checkpoint,foreign,retired,missingVault]) assert(!refs.includes(refOf(f)));
+  for(const row of badRows) assert(!refs.includes(blocked.stage.id+"#"+row.seq));
+  assert(!JSON.stringify(all.value).includes("untrusted self asserted complete"));
+  assert.match(all.value.observationGuide,/不能把候选直接登记 verified/);
+  assert.deepEqual(all.value.items.find((i:any)=>i.ref===refOf(blocked)).pendingIds,["remaining-fact"]);
+  const secretRef=blocked.stage.id+"#"+secretObs.seq;
+  const safe=await submit({op:"evidence",query:secretRef});
+  assert.deepEqual(safe.value.items.map((i:any)=>i.ref),[secretRef]);
+  assert.match(safe.value.items[0].excerpt,/\[credential redacted\]/);
+  assert(!JSON.stringify(safe.value).includes(historicSecret));assert(!JSON.stringify(safe.value).includes(sourceSecret));
+  assert.equal((await submit({op:"evidence",query:historicSecret})).value.total,0);
+  assert.equal((await submit({op:"evidence",query:sourceSecret})).value.total,0);
+  // A recovery observation is only discoverable: it still cannot be imported
+  // into the main verified coverage item or close the outstanding phase.
+  await assert.rejects(mainCoverage(store,root,task,{items:[{id:"remaining-fact",status:"verified",ref:refOf(blocked),evidence:"synthetic observation 3"}]}),/有效任务范围/);
+  const rootInventory=(await loadTaskBrief(store,root.id)).coverage!;
+  assert.equal(rootInventory.items[0].status,"pending");
+  assert(checkCoverage(buildCoverageSummary(rootInventory)).includes("coverage_pending"));
+  assert.equal((await loadTaskBrief(store,root.id)).phases.find(p=>p.phaseSession===blocked.stage.id)?.status,"blocked");
+  assert.equal((await store.messages(root.id)).length,0,"reading candidates never appends a host proof/phase alias or model operation");
+  // After a fresh snapshot, a persisted row is changed during historical
+  // credential retrieval. Never return a stale candidate or match count.
+  staleOnRead=()=>store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...blocked.row,error:true}),blocked.stage.id,blocked.row.seq).then(()=>{});
+  const stale=await submit({op:"evidence",query:refOf(blocked)});
+  assert.equal(stale.value.refreshRequired,true);assert.equal(stale.value.items.length,0);assert.equal(stale.value.total,0);
+  await store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify(blocked.row),blocked.stage.id,blocked.row.seq);
+  assert.equal((await submit({op:"evidence",query:refOf(blocked)})).value.items.length,1);
+  const empty=await submit({op:"evidence",query:refOf(blocked),offset:1});
+  assert.equal(empty.value.total,1);assert.equal(empty.value.items.length,0);
+  // Even a match outside the page must be revalidated before its presence
+  // contributes to total. The original text and seq remain unchanged.
+  staleOnRead=()=>store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...blocked.row,privateResultRef:"revoked-fixture"}),blocked.stage.id,blocked.row.seq).then(()=>{});
+  const staleEmpty=await submit({op:"evidence",query:refOf(blocked),offset:1});
+  assert.equal(staleEmpty.value.refreshRequired,true);assert.equal(staleEmpty.value.total,0);assert.equal(staleEmpty.value.items.length,0);
+  await store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify(blocked.row),blocked.stage.id,blocked.row.seq);
+  // A fresh task frame excludes the old stopped expert observations.
+  task.cycleBoundarySeq=4;task.runSeq=2;await save();
+  assert.equal((await submit({op:"evidence",query:refOf(blocked)})).value.items.length,0);
+  assert.equal((await submit({op:"evidence",query:refOf(incomplete)})).value.items.length,0);
+});
