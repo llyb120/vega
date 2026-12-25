@@ -11,7 +11,7 @@ import type { Obj } from "./util";
 import { omittable } from "./tool-args";
 import { MEMORY_CLAIM_MAX } from "./memory";
 
-export const STEP_OUTPUT_RULE = "只有已有可独立使用的成果，或用户明确要求单独导出、或工作原则/任务明确要求产出步骤产物时，才填写 stepOutput；一旦某步骤明确要求产出阶段性成果（如调研报告、方案、测试用例等），须在该步骤完成时立即通过 stepOutput 输出（Markdown 图文报告填 stepOutput.text，勿仅落盘成 .md 等到 task_complete 才交）。同一步骤需交付多份独立产物时，每份分别调用一次 task_progress 并填写各自的 stepOutput.label；更新已有产物时，沿用该产物的 stepOutput.label 提交完整新版正文或文件（系统按独立时间轴保留历史版本），勿将多份独立产物或新旧版本拼接到同一份正文中。验证类产物须有具体结论和可核对的证据（交互验收优先提供关键操作视频，静态核对可用截图、实测数据或测试输出），不只说‘已验证’。续做记录、处理范围、分支状态和排查进度等过程信息默认只写 message，省略 stepOutput；无产物要求的步骤不逐步凑数。";
+export const STEP_OUTPUT_RULE = "只有已有可独立使用的成果，或用户明确要求单独导出、或工作原则/任务明确要求产出步骤产物时，才填写 stepOutput；一旦某步骤明确要求产出阶段性成果（如调研报告、方案、测试用例等），须在该步骤完成时立即通过 stepOutput 输出（Markdown 图文报告填 stepOutput.text，勿仅落盘成 .md 等到 task_complete 才交；代码改动方案/改动计划作为阶段产物时，若当前会话启用了规划器 consult，须先取得规划器参与的有效方案后再输出，纯调研报告与纯测试用例不因此要求规划）。同一步骤需交付多份独立产物时，每份分别调用一次 task_progress 并填写各自的 stepOutput.label；更新已有产物时，沿用该产物的 stepOutput.label 提交完整新版正文或文件（系统按独立时间轴保留历史版本），勿将多份独立产物或新旧版本拼接到同一份正文中。验证类产物须有具体结论和可核对的证据（交互验收优先提供关键操作视频，静态核对可用截图、实测数据或测试输出），不只说‘已验证’。续做记录、处理范围、分支状态和排查进度等过程信息默认只写 message，省略 stepOutput；无产物要求的步骤不逐步凑数。";
 
 /**
  * Model-facing tools are narrow, per-purpose schemas. Each one maps onto the existing internal
@@ -189,7 +189,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       ),
       runAt: beijing("开始时间；省略立即排队"), delayMinutes: delayMinutes("多久后开始"),
       profile,
-      workKind: str("按本次交付目标填写（与 profile 模型无关）：开发/修复/构建测试/工程验收/代码审查用 coding；简单查文件、业务数据调研、撰写报告或纯 UI 视觉精调/样式微调用 general（UI 视觉精调在阶段内自闭合）。", { enum: ["coding", "general"] }),
+      workKind: str("按本次最终交付目标填写（与 profile 模型无关）：实际开发/修复/构建测试/工程验收/代码审查用 coding；简单查文件、业务数据调研、撰写报告、纯 UI 视觉精调/样式微调或仅调研产出代码改动方案而不实施用 general（后者产出改动方案时仍由规划器参与，不触发代码实现验收；UI 视觉精调在阶段内自闭合）。", { enum: ["coding", "general"] }),
     };
     if (ctx.kind === "chat" && !ctx.group) createProps.requestItem = str(
       "仅在用户要求一条消息新建多项独立任务时，逐项调用，填本项在用户原文中的唯一短语或单号，原样保留在 instructions 中。重试沿用。同一需求的步骤、跨仓工作不拆单。",

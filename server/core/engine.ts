@@ -2913,11 +2913,12 @@ export class Engine {
           },
         }, redact);
         const gatePool = new AbortableSlotQueue(1);
-        if (session.codingAdvisersV1) codingGate = new CodingAdviserGate(this.store, session, async (role, question, signal, correction, summary) => {
+        if (session.codingAdvisersV1) codingGate = new CodingAdviserGate(this.store, session, async (role, question, signal, correction, summary, needsVerifier) => {
           if (role === "planner") {
             const cfg = await this.config(session!);
-            const missing = (["planner", "verifier"] as const).filter(role => !adviserModels(cfg, role, session!).length);
-            if (missing.length) throw new MissingAdviserConfiguration(missing);
+            const required: readonly AdvisorRole[] = needsVerifier === false ? ["planner"] : ["planner", "verifier"];
+            const missing = required.filter(r => !adviserModels(cfg, r, session!).length);
+            if (missing.length) throw new MissingAdviserConfiguration([...missing]);
           }
           return advisors!.consultDetailed(role, question, signal, gatePool, correction, summary);
         }, redact,

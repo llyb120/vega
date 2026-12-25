@@ -5,7 +5,7 @@ import { posix } from "node:path";
 import { isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
 import { FRAME_REFERENCE_RULE, framePinnedCommits, isFollowFrame } from "./frame-evidence";
 import { alignmentProfile, currentUnderstanding, supportsAlignment } from "./requirement-alignment";
-import type { Task } from "./employee";
+import { resolveCompletionBodies, resolveStepOutputBody, type Task } from "./employee";
 import { plannerContext } from "./planner-context";
 import { filterRetiredRows, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { CODING_ADVISER_GATE_KIND, type Call, type Message, type Session, type Store } from "./store";
@@ -23,7 +23,7 @@ export const hasCodingDesign = (s?: Session) => s?.asyncCoordinator === true && 
 
 export const WORK_KIND = {
   type: "string", enum: ["coding", "general"],
-  description: "按用户要的交付分类：开发、修复、工程构建/测试或代码审查用 coding；查询、调研、写报告等用 general。临时计算脚本不改变交付类型。未分类任务在第一次执行时给出一次，无需另作模型判断。",
+  description: "按用户要的最终交付分类：开发、修复、工程构建/测试或代码审查用 coding；查询、调研、写报告及只交付代码改动方案而不实施用 general（后者产出代码改动方案前仍须调用 planner，不触发代码实现验收）。临时计算脚本不改变交付类型。未分类任务在第一次执行时给出一次，无需另作模型判断。",
 };
 export const KIND_TOOLS = new Set(["bash", "read", "write", "edit", "mcp", "delegate", "code_agent", "ui_polish_agent", "task_progress", "task_complete", "consult"]);
 const digest = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
@@ -34,8 +34,10 @@ export type CodingPreviewCandidate = {
 type Kind = "coding" | "general";
 type GateState = { preparationHint?: string; retryVerification?: string; framePlan?: true; kind?: Kind; plan?: string; legacyPlan?: string; design?: Design; designReview?: DesignReview; correctedReviewKey?: string; reviewRepair?: ReviewRepair; verify?: { key: string; ready: boolean; note: string } };
 type AskResult = string | AdvisorResult;
-type Ask = (role: AdvisorRole, question: string, signal: AbortSignal, correction?: boolean, summary?: string) => Promise<AskResult>;
+type Ask = (role: AdvisorRole, question: string, signal: AbortSignal, correction?: boolean, summary?: string, needsVerifier?: boolean) => Promise<AskResult>;
 const normalizeAsk = (res: AskResult): AdvisorResult => typeof res === "string" ? { text: res } : res;
+const isCodingTask = (s: GateState | undefined, task: Task) =>
+  (s?.kind || task.workKind || (task.profile === "coding" ? "coding" : undefined)) === "coding";
 const blocked = (code: string, reason: string, pause = false): Outcome => ({
   value: { ok: false, executed: false, code, reason }, error: true, codingGate: true,
   ...(pause && { stop: true, pause: reason }),
@@ -43,9 +45,14 @@ const blocked = (code: string, reason: string, pause = false): Outcome => ({
 export const codingAdviserScope = (task: Task) => digest([task.id, task.workSession, task.text, task.revision || 0, task.lastSupplement, task.runSeq, task.cycleBoundarySeq,
   ...(task.requirementHistory?.length ? [task.requirementHistory.at(-1)!.version] : []),
   ...(isFollowFrame(task) ? ["frame-scoped-v1"] : [])]);
-export async function currentCodingDesign(store: Store, root: Session, task: Task) {
+export async function currentCodingDesign(store: Store, root: Session, task: Task, opts?: { implementationOnly?: boolean; hasSourceMutation?: boolean }) {
   const s = await store.object<GateState>(CODING_ADVISER_GATE_KIND, root.id);
-  return s?.plan === codingAdviserScope(task) ? s.design : undefined;
+  if (s?.plan !== codingAdviserScope(task)) return undefined;
+  if (opts?.implementationOnly && !isCodingTask(s, task)) {
+    const explicitlyGeneral = (s?.kind || task.workKind) === "general";
+    if (explicitlyGeneral || !opts.hasSourceMutation) return undefined;
+  }
+  return s.design;
 }
 export async function savedCodingDesign(store: Store, root: Session, task: Task) {
   const design = await currentCodingDesign(store, root, task);
@@ -431,6 +438,231 @@ export function isUiPolishCall(c: Call): boolean {
   return c.name === "ui_polish_agent" || (c.name === "delegate" && c.arguments?.scene === "ui_polish");
 }
 
+const CODE_FILE_REF_RE = /(?:^|[\s\x60'"(（【:：/\\])[A-Za-z0-9_@.-]+(?:[\\/][A-Za-z0-9_@.-]+)*\.(?:[cm]?[jt]sx?|vue|svelte|astro|py|pyi|go|rs|java|kt|kts|scala|c|cc|cpp|cxx|h|hh|hpp|cs|swift|dart|rb|php|lua|sql|graphql|gql|proto|css|scss|sass|less|html|json|ya?ml|toml|gradle|cmake|sh|ps1)\b/i;
+const CODE_DIR_REF_RE = /(?:^|[\s\x60'"(（【])(?:src|server|web|client|app|packages|crates|components|pages|routes|controllers|services|models|utils|core|lib|shared|v\d+)\/[A-Za-z0-9_./-]+/;
+const CODE_FENCE_RE = /^\s*\x60{3,}\s*(?:ts|tsx|typescript|js|jsx|javascript|vue|py|python|go|rust|rs|java|kt|kotlin|c|cpp|cs|csharp|rb|ruby|php|sql|diff|patch|css|scss|less|html|json|ya?ml|toml|sh|bash)\b/im;
+const CODE_SYMBOL_RE = /\b[A-Za-z_$][\w$]{2,}\s*\([^)\n]{0,60}\)|\x60[A-Za-z_$][\w$./:-]{2,}\x60/;
+const CODE_CONTEXT_TERM_RE = /(?:代码|源码|编码|前端|后端|前后端|组件|函数|方法|接口|字段|常量|类型|模块|代码仓库|数据库|表结构|打包|构建|分支|worktree|commit|行号|测试用例|\b(?:code\s+change|source\s+code|frontend|backend|refactor(?:ing)?)\b)/i;
+const NON_PLAN_TOP_TITLE_RE = /(?:调研报告|分析报告|排查报告|诊断报告|验收报告|测试报告|测试用例|用例设计|问题排查|现状分析|巡检报告|数据报告|research\s+report|test\s+cases?)/i;
+const PLAN_DEFERRAL_BODY_RE = /^(?:待(?:产品|需求方|用户)?(?:澄清|确认|回复|审核)|暂不|暂无|待定|略|无|TBD)[，,。.\s\w\u4e00-\u9fa5]{0,40}$/i;
+const PLAN_FUTURE_MENTION_RE = /(?:下一步|接下来|后续|稍后|随后|之后|待[^\n，,。]{0,16}后|等[^\n，,。]{0,16}后)(?:再)?(?:输出|产出|撰写|编写|制定|给出|提交)/;
+const PLAN_META_ASK_RE = /(?:是否需要|要不要|需不需要|需要我)[^\n？?。!！]{0,24}(?:额外)?(?:提供|产出|输出|撰写|制定|附带|给出)[^\n？?。!！]{0,16}(?:改动|修改|代码|实现|技术|改造|重构|开发)(?:方案|计划)\s*[？?]?/;
+export const PLAN_DOC_EXT_RE = /\.(?:md|markdown|mdx|txt|rst|adoc|docx?|pdf)$/i;
+
+function hasCodeAnchor(text: string): boolean {
+  if (!text) return false;
+  if (CODE_FILE_REF_RE.test(text) || CODE_DIR_REF_RE.test(text) || CODE_FENCE_RE.test(text)) return true;
+  return CODE_SYMBOL_RE.test(text) && CODE_CONTEXT_TERM_RE.test(text);
+}
+
+function hasCodeContext(text: string): boolean {
+  return hasCodeAnchor(text) || CODE_CONTEXT_TERM_RE.test(text);
+}
+
+function normalizeHeadingLine(rawLine: string): { text: string; level: number; explicit: boolean; inlineBody: string } {
+  const trimmed = rawLine.trim();
+  const md = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+  const boldInline = !md && /^\*\*([^*\n]{2,72})\*\*\s*(?:[：:]\s*(.*))?$/.exec(trimmed);
+  const colonSplit = !md && !boldInline && /^([^。！？!?\n：:]{2,48})[：:]\s*(.*)$/.exec(trimmed);
+  let rawHeading = md ? md[2] : boldInline ? boldInline[1] : colonSplit ? colonSplit[1] : trimmed;
+  let inlineBody = boldInline ? (boldInline[2] || "").trim() : colonSplit ? (colonSplit[2] || "").trim() : "";
+  if (md) {
+    const mdColon = /^([^：:]{2,48})[：:]\s*(.+)$/.exec(rawHeading);
+    if (mdColon) {
+      rawHeading = mdColon[1];
+      inlineBody = mdColon[2].trim();
+    }
+  }
+  const cleaned = rawHeading
+    .replace(/^(?:[-*+]\s+|\d+(?:\.\d+)*[.、)\s]+|[（(]?[一二三四五六七八九十\d]+[)）]?[、.\s]+)+/, "")
+    .replace(/[*_\x60]/g, "")
+    .trim();
+  return { text: cleaned, level: md ? md[1].length : 0, explicit: Boolean(md || boldInline || colonSplit), inlineBody };
+}
+
+function isPlanHeadingLabel(clean: string): boolean {
+  if (!clean || clean.length > 96) return false;
+  if (PLAN_FUTURE_MENTION_RE.test(clean)) return false;
+  if (/(?:待澄清|暂不|无需|不需要|是否需要|不提交|不出)/.test(clean)) return false;
+  if (/(?:现有|现行|当前|目前|原有|既有|历史|旧版|旧的)[^\n｜|：:（(]{0,10}(?:实现|技术|架构|设计)?(?:方案|逻辑|机制)/.test(clean) &&
+      !/(?:改动|修改|改造|重构|修复|变更)(?:方案|计划)/.test(clean)) {
+    return false;
+  }
+  return /^(?:[^｜|：:（(\n。！？!?]{0,24}?)?(?:(?:代码|源码|技术|工程|开发|前后端|前端|后端|系统|模块|详版|详细|整体|具体|最终|定稿|本次|拟定)\s*)*(?:(?:改动|修改|改造|重构|修复|变更|调整)(?:方案|计划)|(?:代码|源码|技术|开发|工程)(?:实现)?(?:方案|计划)|实现方案|实施方案)(?:$|[\s｜|：:（(—-])/.test(clean) ||
+    /^(?:[\w\s-]{0,28}\b)?(?:code\s+(?:change|modification)\s+plan|implementation\s+plan|modification\s+plan|change\s+plan|refactoring\s+plan|technical\s+(?:design|implementation)\s+plan)(?:$|[\s:|(\-—])/i.test(clean);
+}
+
+export function isCodeChangePlanPath(rawPath: string, hasContextualCodeSignal = false): boolean {
+  const slash = rawPath.trim().replaceAll("\\", "/");
+  const base = slash.split("/").at(-1) || "";
+  if (!base || !PLAN_DOC_EXT_RE.test(base)) return false;
+  const stem = base.replace(PLAN_DOC_EXT_RE, "");
+  if (NON_PLAN_TOP_TITLE_RE.test(stem) && !/(?:改动|修改|改造|重构|修复|变更)(?:方案|计划)/.test(stem)) return false;
+  const explicitCodeName =
+    /(?:(?:代码|源码|编码|开发|工程|前后端|前端|后端|接口|组件|模块)(?:[\w\u4e00-\u9fa5]{0,12})?(?:改动|修改|改造|重构|修复|变更|实现)(?:方案|计划)|重构(?:方案|计划))/.test(stem) ||
+    /(?:^|[-_.\s])(?:code[-_.\s]?(?:change|mod(?:ification)?)[-_.\s]?plan|implementation[-_.\s]?plan|refactor(?:ing)?[-_.\s]?plan|tech(?:nical)?[-_.\s]?(?:design[-_.\s]?|change[-_.\s]?)?plan|[a-z0-9]+[-_.](?:change|modification)[-_.]plan)(?:$|[-_.\s])/i.test(stem);
+  if (explicitCodeName) return true;
+  if (!hasContextualCodeSignal) return false;
+  return /(?:(?:详版|详细)?(?:改动|修改|改造|修复|变更|实现)(?:方案|计划))/.test(stem) ||
+    /(?:^|[-_.\s])(?:change[-_.\s]?plan|modification[-_.\s]?plan)(?:$|[-_.\s])/i.test(stem);
+}
+
+export function isCodeChangePlanText(rawText: string, explicitLabel?: string): boolean {
+  const text = rawText.trim();
+  if (!text) return false;
+  const codeContext = hasCodeContext(text) || (!!explicitLabel && hasCodeContext(explicitLabel));
+  if (!codeContext) return false;
+  if (explicitLabel) {
+    const cleanLabel = normalizeHeadingLine(explicitLabel).text;
+    if (isPlanHeadingLabel(cleanLabel) && text.replace(/\s+/g, "").length >= 20 && !PLAN_DEFERRAL_BODY_RE.test(text)) {
+      return true;
+    }
+  }
+  const lines = text.split(/\r?\n/);
+  const firstNonEmptyIdx = lines.findIndex((l) => l.trim().length > 0);
+  if (firstNonEmptyIdx < 0) return false;
+  for (let i = firstNonEmptyIdx; i < lines.length; i++) {
+    const info = normalizeHeadingLine(lines[i]);
+    if (!info.text || (!info.explicit && i !== firstNonEmptyIdx)) continue;
+    if (!isPlanHeadingLabel(info.text)) continue;
+    const bodyLines: string[] = info.inlineBody ? [info.inlineBody] : [];
+    for (let j = i + 1; j < lines.length; j++) {
+      if (info.level > 0) {
+        const nextMd = /^(#{1,6})\s+/.exec(lines[j].trim());
+        if (nextMd && nextMd[1].length <= info.level) break;
+      }
+      bodyLines.push(lines[j]);
+    }
+    const sectionBody = bodyLines.join("\n").trim();
+    if (sectionBody.replace(/\s+/g, "").length >= 20 &&
+        !PLAN_DEFERRAL_BODY_RE.test(sectionBody) &&
+        !PLAN_FUTURE_MENTION_RE.test(sectionBody)) {
+      return true;
+    }
+  }
+  if (!hasCodeAnchor(text)) return false;
+  const topTitle = normalizeHeadingLine(lines[firstNonEmptyIdx]).text;
+  const checkLabel = explicitLabel ? normalizeHeadingLine(explicitLabel).text : topTitle;
+  if (NON_PLAN_TOP_TITLE_RE.test(checkLabel) || NON_PLAN_TOP_TITLE_RE.test(topTitle)) return false;
+  if (/^(?:下一步|接下来|待[^\n]{0,16}后|等[^\n]{0,16}后|是否需要|要不要|本次只调研[^\n]{0,20}不(?:出|提交|制定))/.test(text)) return false;
+  if (/(?:方案|计划|\bplan\b)\s*(?:[（(][^)\n]*[)）])?(?:$|[｜|:：\s—-])/i.test(checkLabel) &&
+      /(?:修改|改动|重写|重构|新增|替换|移除|删除|调整)[^\n]{0,56}(?:[A-Za-z0-9_./-]+\.[A-Za-z0-9]+|\x60[^`\n]+\x60|函数|方法|组件|常量|字段|接口|逻辑)/.test(text)) {
+    return true;
+  }
+  const directiveMatches = text.match(/(?:^|\n)\s*(?:[-*+]|\d+[.、)])\s*[^\n]{0,80}(?:修改|改动|重写|重构|新增|调整)[^\n]{0,64}(?:[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|vue|py|go|rs|java|kt|cs|cpp|c|h|rb|php|sql|css|scss|less)\b|\x60[A-Za-z_$][\w$./:-]{2,}\x60)/gi);
+  return Boolean(directiveMatches && directiveMatches.length >= 2);
+}
+
+function isSubmittingPlanForReview(text: string): boolean {
+  if (!text) return false;
+  if (PLAN_META_ASK_RE.test(text) && !/(?:已(?:定稿|产出|输出|完成|写好|交付)|如下|以下)/.test(text)) return false;
+  if (/(?:请|请求|提交|提请|烦请|麻烦|等待|等你)[^\n。！？!?]{0,28}(?:审核|评审|审阅|确认|批阅|把关)[^\n]{0,72}(?:改动方案|改动计划|修改方案|修改计划|代码方案|代码改动|实现方案|改造方案|开发方案|技术方案)/.test(text)) return true;
+  if (/(?:改动方案|改动计划|修改方案|修改计划|代码改动方案|实现方案|改造方案|开发方案)[^\n。！？!?]{0,44}(?:已(?:定稿|产出|输出|完成|写好|整理|提交|交付)|请(?:审核|评审|审阅|确认)|请求(?:审核|评审|确认)|提交(?:审核|评审)|供(?:你|您)?(?:审核|评审|确认))/.test(text)) return true;
+  return /(?:拟|计划|准备|方案为|改法为|改动范围)[^\n]{0,80}(?:修改|改动|重构|新增|重写|调整)/.test(text) &&
+    /(?:按此方案|按该方案|按上述方案|按推荐方案(?:进入)?(?:开发|编码|实施)|(?:审核|确认)后进入(?:编码|开发|实施))/.test(text);
+}
+
+export function isCodePlanReviewCall(c: Call): boolean {
+  if (c.name === "task_request_approval") {
+    if (c.arguments?.actionId) return false;
+    const req = typeof c.arguments?.request === "string" ? c.arguments.request.trim() : "";
+    if (!req) return false;
+    if (isCodeChangePlanText(req)) return true;
+    if (/(?:强推|force[-\s]?push|reset\s+--hard|删除分支|删分支|生产发布|线上发布)/i.test(req) &&
+        !/(?:改动方案|改动计划|修改方案|实现方案)/.test(req)) return false;
+    return isSubmittingPlanForReview(req) && hasCodeContext(req);
+  }
+  if (c.name === "task_ask_user") {
+    if (c.arguments?.kind === "credential" || c.arguments?.kind === "settings" || c.arguments?.credential) return false;
+    const question = typeof c.arguments?.question === "string" ? c.arguments.question.trim() : "";
+    const title = typeof c.arguments?.title === "string" ? c.arguments.title.trim() : "";
+    if (isCodeChangePlanText(question, title || undefined)) return true;
+    if (PLAN_META_ASK_RE.test(question) && !/(?:已(?:定稿|产出|输出|完成|写好|交付)|如下|以下)/.test(question)) return false;
+    const optionText = Array.isArray(c.arguments?.options)
+      ? c.arguments.options.map((o: any) => [o?.label, o?.description].filter(Boolean).join(" ")).join("\n")
+      : "";
+    const fieldText = Array.isArray(c.arguments?.fields)
+      ? c.arguments.fields.map((f: any) => [f?.label, ...(Array.isArray(f?.options) ? f.options : [])].filter(Boolean).join(" ")).join("\n")
+      : "";
+    const combined = [title, question, optionText, fieldText].filter(Boolean).join("\n");
+    return isSubmittingPlanForReview(combined) && hasCodeContext(combined);
+  }
+  return false;
+}
+
+function hasRealStepOutput(output: unknown): output is { step?: unknown; label?: unknown; text?: unknown; ref?: unknown; paths?: unknown; preview?: unknown } {
+  if (!output || typeof output !== "object" || Array.isArray(output)) return false;
+  const o = output as Record<string, unknown>;
+  const hasText = typeof o.text === "string" && o.text.trim().length > 0;
+  const hasRef = typeof o.ref === "number" && Number.isSafeInteger(o.ref) && o.ref > 0;
+  const hasPaths = Array.isArray(o.paths) && o.paths.length > 0;
+  const hasPreview = Boolean(o.preview && typeof o.preview === "object" && !Array.isArray(o.preview) &&
+    Object.values(o.preview as Record<string, unknown>).some((v) => typeof v === "string" && v.trim().length > 0));
+  return hasText || hasRef || hasPaths || hasPreview;
+}
+
+function extractedWriteBody(c: Call): string {
+  if (c.name === "write") return typeof c.arguments?.content === "string" ? c.arguments.content : "";
+  if (c.name === "edit") {
+    const direct = typeof c.arguments?.newText === "string" ? c.arguments.newText
+      : typeof c.arguments?.replacement === "string" ? c.arguments.replacement : "";
+    const batch = Array.isArray(c.arguments?.edits)
+      ? c.arguments.edits.map((e: any) => typeof e?.newText === "string" ? e.newText : typeof e?.replacement === "string" ? e.replacement : "").join("\n")
+      : "";
+    return [direct, batch].filter(Boolean).join("\n");
+  }
+  return "";
+}
+
+async function batchPublishesCodePlan(
+  calls: readonly Call[],
+  task: Task,
+  isCoding: boolean,
+  loadRows: () => Promise<readonly Message[]>,
+  isSourcePath: (path: string) => boolean,
+): Promise<boolean> {
+  let cachedRows: readonly Message[] | undefined;
+  const rows = async () => cachedRows ??= await loadRows();
+  for (const c of calls) {
+    if (c.name === "task_progress" && hasRealStepOutput(c.arguments?.stepOutput)) {
+      const out = c.arguments.stepOutput;
+      const label = typeof out.label === "string" ? out.label.trim() : undefined;
+      const msg = typeof c.arguments?.message === "string" ? c.arguments.message : "";
+      const body = typeof out.text === "string" && out.text.trim()
+        ? out.text.trim()
+        : (typeof out.ref === "number" ? resolveStepOutputBody(await rows(), out) : "");
+      const codeSignal = isCoding || hasCodeContext([label || "", msg, body].join("\n"));
+      if (Array.isArray(out.paths) && out.paths.some((p) => typeof p === "string" && isCodeChangePlanPath(p, codeSignal))) return true;
+      if (body && isCodeChangePlanText(body, label)) return true;
+      continue;
+    }
+    if ((c.name === "write" || c.name === "edit") && typeof c.arguments?.path === "string" && !isSourcePath(c.arguments.path)) {
+      const path = c.arguments.path;
+      const body = extractedWriteBody(c);
+      const codeSignal = isCoding || hasCodeContext(body);
+      if (isCodeChangePlanPath(path, codeSignal) && (!body || !NON_PLAN_TOP_TITLE_RE.test(normalizeHeadingLine(body.split(/\r?\n/)[0] || "").text))) return true;
+      if (PLAN_DOC_EXT_RE.test(path) && body && isCodeChangePlanText(body)) return true;
+      continue;
+    }
+    if (c.name === "task_ask_user" || c.name === "task_request_approval") {
+      if (isCodePlanReviewCall(c)) return true;
+      continue;
+    }
+    if (c.name === "task_complete" && !c.arguments?.outlineReviewRetry) {
+      const summary = typeof c.arguments?.summary === "string" ? c.arguments.summary.trim() : "";
+      const evidence = typeof c.arguments?.evidence === "string" ? c.arguments.evidence.trim() : "";
+      if (summary && isCodeChangePlanText(summary)) return true;
+      const bodies = resolveCompletionBodies(await rows(), task, c.arguments?.deliverableRefs ?? c.arguments?.deliverableRef);
+      if (bodies.some((b) => isCodeChangePlanText(b))) return true;
+      const codeSignal = isCoding || hasCodeContext([summary, evidence, ...bodies].join("\n"));
+      if (Array.isArray(c.arguments?.files) && c.arguments.files.some((p: unknown) => typeof p === "string" && isCodeChangePlanPath(p, codeSignal))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isPrePlanAllowedCall(c: Call, windows: boolean): boolean {
   if (PRE_PLAN_TOOLS.has(c.name)) return true;
   if (c.name === "delegate" && c.arguments?.scene === "computer") return true;
@@ -530,6 +762,7 @@ export class CodingAdviserGate {
     let recon: PlannerReconNeeded | undefined;
     let meta: AdvisorResult = { text: "" };
     const summary = question ? "规划：" + clip(question, 120) : undefined;
+    const needsVerifier = isCodingTask(s, task);
     try {
       if (this.root.codingDesignV2) {
         const prior = !isFollowFrame(task) || s.framePlan ? s.design : undefined;
@@ -560,7 +793,7 @@ export class CodingAdviserGate {
         let candidate: {session: string; text: string} | undefined;
         for (const correction of [false, true]) {
           if (correction && !await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "规划期间任务已变更。");
-          meta = normalizeAsk(await this.ask("planner", request, signal, correction, summary));
+          meta = normalizeAsk(await this.ask("planner", request, signal, correction, summary, needsVerifier));
           try {
             const parsed = parsePlannerOutput(this.redact.text(meta.text), revision,
               candidate && candidate.session === meta.phaseSession ? candidate.text : undefined);
@@ -586,7 +819,7 @@ export class CodingAdviserGate {
           }
         }
       } else {
-        meta = normalizeAsk(await this.ask("planner", "编码开工前规划。根据当前用户目标给出简洁的实现方案、设计约束和关键风险，不执行工具，不新增授权。", signal, false, summary));
+        meta = normalizeAsk(await this.ask("planner", "编码开工前规划。根据当前用户目标给出简洁的实现方案、设计约束和关键风险，不执行工具，不新增授权。", signal, false, summary, needsVerifier));
         note = clip(this.redact.text(meta.text), 4200);
       }
     } catch (e) {
@@ -679,10 +912,15 @@ export class CodingAdviserGate {
     if (!question) return { error: true, value: { error: "consult 缺少有效的 question" } };
     const scope = codingAdviserScope(task);
     if (!await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "任务范围已变化，本批未执行；请按最新任务继续。");
-    if (s.kind !== "coding") {
-      s.kind = "coding";
-      await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
+    if (call.arguments?._workKind === "coding" || call.arguments?._workKind === "general") {
+      const nextKind: Kind = isCodingTask(s, task) || call.arguments._workKind === "coding" ? "coding" : "general";
+      delete call.arguments._workKind;
+      if (s.kind !== nextKind) {
+        s.kind = nextKind;
+        await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
+      }
     }
+    const coding = isCodingTask(s, task);
     if (role === "planner") {
       // A verifier protocol error is not a reason to fit a new plan to the
       // implementation. Release this guard after a real verdict or scope change.
@@ -709,7 +947,7 @@ export class CodingAdviserGate {
             ...(meta.phaseSession && { phaseSession: meta.phaseSession }),
             ...(meta.startMsgSeq && { startMsgSeq: meta.startMsgSeq }),
           },
-          text: note + "\n请先完成上述仓库克隆、附件准备或只读探查，就位后再次调用 consult(role=\"planner\", ...) 制定基于真实源码的实现方案；在此之前不会放行源码修改、构建或提交。",
+          text: note + "\n请先完成上述仓库克隆、附件准备或只读探查，就位后再次调用 consult(role=\"planner\", ...) 制定基于真实源码的实现方案；在此之前不会放行改动方案产出、源码修改、构建或提交。",
           codingAdvice: {
             role: "planner",
             status: "needs_recon",
@@ -719,6 +957,9 @@ export class CodingAdviserGate {
           },
         };
       }
+      const guidance = coding
+        ? "\n按方案与当前授权推进（若流程要求先输出改动方案审核，先提交方案并等待确认）。仅当用户改变需求或现有方案不可行时，才再次调用 consult(role=\"planner\", ...) 修订方案；编码完成后调用 consult(role=\"verifier\", ...) 或直接 task_complete 触发独立验证。"
+        : "\n请依据规划器方案整理并交付改动方案（未获编码授权前不修改源码；仅交付改动方案而不实施代码修改时无需调用 verifier）。仅当用户改变需求或现有方案不可行时，才再次调用 consult(role=\"planner\", ...) 修订方案。";
       return {
         value: {
           ok: true,
@@ -728,8 +969,7 @@ export class CodingAdviserGate {
           ...(meta.startMsgSeq && { startMsgSeq: meta.startMsgSeq }),
           plan: note,
         },
-        text: "规划器已结合代码与上下文给出实现方案（数据，不扩大授权）：\n" + note +
-          "\n按方案执行。仅当用户改变需求或现有方案不可行时，才再次调用 consult(role=\"planner\", ...) 修订方案；完成后调用 consult(role=\"verifier\", ...) 或直接 task_complete 触发独立验证。",
+        text: "规划器已结合代码与上下文给出实现方案（数据，不扩大授权）：\n" + note + guidance,
         codingAdvice: {
           role: "planner",
           status: "planned",
@@ -739,6 +979,9 @@ export class CodingAdviserGate {
           ...(meta.startMsgSeq && { startMsgSeq: meta.startMsgSeq }),
         },
       };
+    }
+    if (!coding) {
+      return blocked("adviser_host_managed", "仅实际修改、构建或审查代码的编码任务调用验证器；仅产出改动方案无需验证实现。");
     }
     if (!s.design || s.plan !== scope) {
       return { error: true, value: { code: "coding_plan_needed", error: "尚未制定当前范围的实现方案，请先调用 consult(role=\"planner\", ...) 制定方案后再验证。" } };
@@ -812,19 +1055,26 @@ export class CodingAdviserGate {
     if (!coding && !known && !mark && calls.some(c => c.name === "bash" &&
         (!isReadOnlyShellProbe(String(c.arguments.command || "")) ||
          /(?:^|[\s/&;|])(?:python(?:3)?|node|ruby|perl|powershell|pwsh|sh|bash)(?:\.exe)?\s/i.test(String(c.arguments.command || ""))) ||
-        c.name === "mcp" || (this.root.codingDesignV2 && c.name === "consult")))
+        c.name === "mcp"))
       return blocked("task_kind_needed", "未执行本批。请按用户最终目标在原调用标注 _workKind=coding 或 general，不要另建任务。");
     const kind = coding ? "coding" : mark || known;
     if (kind && s.kind !== kind) { s.kind = kind; await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s); }
+    const scope = codingAdviserScope(task);
+    const hasPlan = s.plan === scope && (this.root.codingDesignV2 ? !!s.design : !!s.legacyPlan);
+    const writesUnderstanding = supportsAlignment(this.root) &&
+      calls.some(c => (c.name === "task_progress" || c.name === "task_ask_user") && c.arguments.alignment);
+    const needPlanCheck = !hasPlan || (supportsAlignment(this.root) && (writesUnderstanding || !currentUnderstanding(task)));
+    const publishesCodePlan = this.root.codingDesignV2 && !hasConsult && needPlanCheck
+      ? await batchPublishesCodePlan(calls, task, coding, async () => (await modelHistoryRows(this.store, this.root.id)).rows, this.sourcePath)
+      : false;
     const windows = this.root.localPlatform === "windows" || /^[A-Za-z]:[\\/]/.test(this.root.cwd || "");
     if (supportsAlignment(this.root)) {
-      const writesUnderstanding = calls.some(c => (c.name === "task_progress" || c.name === "task_ask_user") && c.arguments.alignment);
       const multiStep = calls.some(c => c.name === "task_progress" && c.arguments.plan?.length > 1);
-      const needsUnderstanding = !currentUnderstanding(task) && (multiStep || coding || task.plan?.length > 1 || task.requirementHistory?.length);
+      const needsUnderstanding = !currentUnderstanding(task) && (multiStep || coding || publishesCodePlan || task.plan?.length > 1 || task.requirementHistory?.length);
       if ((writesUnderstanding || needsUnderstanding) && await alignmentProfile(this.store, this.root, task)) {
         // A plan can be needed to obtain the very material that defines the task.
         // Staging a deliverable is different from registering that plan.
-        const implementing = hasConsult || calls.some(c => !isPrePlanAllowedCall(c, windows));
+        const implementing = hasConsult || publishesCodePlan || calls.some(c => !isPrePlanAllowedCall(c, windows));
         if (writesUnderstanding && implementing)
           return blocked("alignment_batch", "请先单独提交需求理解，可同批只读探查。随后再咨询规划器、实施或交付。");
         if (!writesUnderstanding && (implementing || calls.some(c => c.name === "task_progress" && c.arguments.stepOutput)))
@@ -832,15 +1082,22 @@ export class CodingAdviserGate {
       }
     }
     if (hasConsult) {
-      if (!coding) return blocked("adviser_host_managed", "非编码任务不调用规划器或验证器。直接开展原工作，无需咨询。");
-      if (!this.root.codingDesignV2) return blocked("adviser_host_managed",
-        "编码任务的规划与验证由宿主按实际进度调用，不重复消费；执行你的下一步或提交结果。");
+      if (!this.root.codingDesignV2) return blocked("adviser_host_managed", !coding
+        ? "非编码任务不调用规划器或验证器。直接开展原工作，无需咨询。"
+        : "编码任务的规划与验证由宿主按实际进度调用，不重复消费；执行你的下一步或提交结果。");
       if (calls.length > 1) return blocked("consult_must_be_alone", "请单独调用 consult，不要与编码修改或交付同批发出。");
+      if (calls[0].arguments?.role === "verifier" && !coding)
+        return blocked("adviser_host_managed", "仅实际修改、构建或审查代码的编码任务调用验证器；仅产出改动方案无需验证实现。");
       if (calls[0].arguments?.role === "verifier" && workPending)
         return blocked("coding_verify_pending", "还有未交回的专家、问题或后台命令；先等待实际回执，再验证当前版本。");
       if (calls[0].arguments?.role === "planner" && workPending)
         return blocked("coding_plan_pending", "还有未交回的专家或后台命令（如仓库克隆、附件准备）；先等待实际回执就位，再咨询规划器制定方案。");
       return;
+    }
+    if (this.root.codingDesignV2 && publishesCodePlan && !hasPlan) {
+      if (workPending)
+        return blocked("coding_plan_pending", "本批尚未执行。还有未交回的专家或后台命令（如仓库克隆、附件准备）；请先等待实际回执就位，再调用 consult(role=\"planner\", ...) 制定方案后提交。");
+      return blocked("coding_plan_needed", "本批未执行。产出或提交代码改动方案前，须先单独调用 consult(role=\"planner\", question=...)，提供需求、源码位置和已确认约束；取得规划器方案后再整理提交。");
     }
     if (!coding || calls.every(c => ["task_ask_user", "task_request_approval", "task_wait", "task_reschedule"].includes(c.name))) return;
     const final = calls.find(closeout);
@@ -858,9 +1115,8 @@ export class CodingAdviserGate {
         [badSummary && "summary 须为 1–400 字。", invalid && this.redact.text(invalid), hint,
           "本批未执行。保留正文和已有回执，一次修正上述问题后再提交，无需重做任务。"].filter(Boolean).join("\n"));
     }
-    const scope = codingAdviserScope(task);
     const live = () => this.isLive(task, scope, signal);
-    if (s.plan !== scope || (this.root.codingDesignV2 ? !s.design : !s.legacyPlan)) {
+    if (!hasPlan) {
       if (calls.every(c => isUiPolishCall(c) || (this.root.codingDesignV2 && isPrePlanAllowedCall(c, windows)))) return;
       if (this.root.codingDesignV2 && workPending)
         return blocked("coding_plan_pending", "本批尚未执行。还有未交回的专家或后台命令（如仓库克隆、附件准备）；请先等待实际回执就位后再规划和实施。");

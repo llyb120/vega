@@ -1591,6 +1591,29 @@ const bodyLength = (m: Message) => [...String(m.text || "").trim()].length;
 /** Prefer the newest substantial authored body when the model omits deliverableRefs. */
 const latestBody = (candidates: Message[], minChars = BODY_CHARS) =>
   [...candidates].reverse().find((m) => bodyLength(m) >= minChars);
+export function resolveStepOutputBody(messages: readonly Message[], output: { text?: unknown; ref?: unknown }): string {
+  if (typeof output.text === "string" && output.text.trim()) return output.text.trim();
+  const rawRef = output.ref;
+  if (typeof rawRef === "number" && Number.isSafeInteger(rawRef) && rawRef > 0) {
+    const bySeq = new Map(messages.map((m) => [m.seq, m]));
+    let body = bySeq.get(rawRef);
+    if (body?.role === "tool") {
+      const via = toolTextRef(body);
+      body = via ? bySeq.get(via) : undefined;
+    }
+    return authored(body) ? String(body!.text).trim() : "";
+  }
+  return "";
+}
+export function resolveCompletionBodies(messages: readonly Message[], task: Task, deliverableRefs: unknown, exactRefs = true): string[] {
+  const { since, sinceSeq } = deliveryWindow(task);
+  const stepOutputs = (task.stepOutputs || []).filter((output: Obj) => output.session === task.workSession);
+  const excludeAuto = stepOutputs.map((output: Obj) => output.ref);
+  const cited = resolveDeliverable(messages, deliverableRefs, {
+    since, sinceSeq, exactRefs, confirmEmpty: task.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs,
+  });
+  return cited.error ? [] : cited.texts;
+}
 /** Resolve complete.deliverableRef: undefined = auto-pick, [] = no separate body, else cited messages in order.
  *  Tool-result seqs with textRef are remapped to that assistant body (models often confuse receipt # with textRef).
  *  [] while a body was written in the current delivery window is refused once (emptyGuard = that body's seq);

@@ -291,7 +291,7 @@ export function backgroundBashRule(yieldSecs = 15): string {
  * session's next send; from that turn onward the prefix stays 100% frozen & cache-stable.
  */
 export const SYSTEM_TAIL = "\n\n[会话专属上下文]\n";
-export const FROZEN_SYSTEM_VERSION = 6;
+export const FROZEN_SYSTEM_VERSION = 7;
 
 export type SessionFrozenToolRuleOptions = {
   hasWorkspaceProbe?: boolean;

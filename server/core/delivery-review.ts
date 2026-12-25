@@ -26,7 +26,7 @@ import type { Task } from "./employee";
 import { versionText } from "./delivery-versions";
 import { replyBody, replyLengthIssue, replyLimit, replyTarget, reviewAnswer } from "./review-input";
 export { addReviewReminder, reviewAnswer } from "./review-input";
-import { currentCodingDesign, hasCodingDesign, type CodingPreviewCandidate } from "./coding-adviser-gate";
+import { currentCodingDesign, hasCodingDesign, PLAN_DOC_EXT_RE, type CodingPreviewCandidate } from "./coding-adviser-gate";
 import { designEvidence, type Criterion } from "./coding-design";
 import { filterRetiredRows, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
 import { coverageCycle, loadTaskBrief } from "./phase-context";
@@ -846,13 +846,33 @@ export class DeliveryReview {
     this.signal.throwIfAborted();
     if (task.id !== this.session.taskId || task.workSession !== this.session.id) throw Error("交付上下文已变化");
     const boundary = Math.max(task.cycleBoundarySeq || 0, this.session.checkpointSeq || 0);
+    const recent = rows.filter(row => (row.seq ?? 0) > boundary);
+    const callPaths = new Map<string, { path: string; readOnly: boolean }>();
+    for (const row of recent) {
+      if (row.role !== "assistant") continue;
+      for (const c of row.calls || []) {
+        callPaths.set(c.id, {
+          path: typeof c.arguments?.path === "string" ? c.arguments.path.trim() : "",
+          readOnly: c.arguments?.readOnly === true,
+        });
+      }
+    }
+    const hasSourceMutation = recent.some(m => {
+      if (m.error || m.codingGate) return false;
+      if (m.phaseWork?.phase.name === "code_agent") return !m.phaseWork.readOnly;
+      const meta = m.callId ? callPaths.get(m.callId) : undefined;
+      if (m.name === "code_agent") return !meta?.readOnly;
+      if (m.name === "write" || m.name === "edit") return !!meta?.path && !PLAN_DOC_EXT_RE.test(meta.path);
+      return false;
+    });
     const alignment = this.session.alignmentV1 && await alignmentContext(this.store, this.session, task, {completeSource:true});
-    const design = hasCodingDesign(this.session) ? await currentCodingDesign(this.store, this.session, task) : undefined;
+    const design = hasCodingDesign(this.session)
+      ? await currentCodingDesign(this.store, this.session, task, { implementationOnly: true, hasSourceMutation })
+      : undefined;
     const plannedChecks = design?.criteria.filter(c => c.basis !== "implementation").map(auditCriterion) || [];
     const browserChecks = plannedChecks.filter(c => c.basis === "browser");
     const requireChecks = !delivery.waived.length && !delivery.caveats?.length;
     const requirePage = requireChecks && browserChecks.length > 0;
-    const recent = rows.filter(row => (row.seq ?? 0) > boundary);
     // Review the host observations independently of the verifier's findings.
     // Only checks on the current workspace revision can substantiate a result.
     const coding = !!design || task.workKind === "coding";

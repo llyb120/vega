@@ -1356,7 +1356,7 @@ export class Tools {
         const more = { type: "boolean", description: "还有可独立执行的工作时传 true，否则自动等待首个结果。" };
         const roles = this.session.codingDesignV2 ? ROLES : this.session.codingAdvisersV1 ? [] : this.session.advisorRolesFrozen;
         if (roles?.length) defs.push(schema("consult", this.session.codingDesignV2
-          ? "调用只读顾问子会话（自动续聊，同模型规划器与验证器共用会话）。planner 结合需求与真实源码制定/修订实现方案；verifier 只对照规划方案核查改动源码，证据由独立审计检查。仅编码任务可用，请单独调用。"
+          ? "调用只读顾问子会话（自动续聊，同模型规划器与验证器共用会话）。planner 结合需求与真实源码制定/修订代码改动或实现方案（调研阶段产出改动计划、或仅交付改动方案不实施，也须事先调用）；verifier 仅用于编码任务对照规划方案核查实际改动源码，证据由独立审计检查。请单独调用。"
           : "只读异步咨询。planner 规划，verifier 验证。同模型自动续聊，独立工作可并行。", {
           role: { type: "string", enum: roles }, question: { type: "string", ...(this.session.codingDesignV2 ? {} : {maxLength:8000}) },
           ...(!this.session.codingDesignV2 ? { continueWork: more } : {}),

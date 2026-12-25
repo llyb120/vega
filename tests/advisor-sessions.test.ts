@@ -1,7 +1,7 @@
 import { fixturePacket, fixtureReview } from "./model-text-fixture";
 import { readAdvisorPacket, readVerifierPacket } from "./advisor-packet-fixture";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -1031,5 +1031,501 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
     await engine.close();
     await store.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.ref reuses planner into implementation, and legacy V2 frozenSystem upgrades once; (2) plan-only task runs planner+audit without verifier or future check gaps even when verifier has no model", async () => {
+  const { FROZEN_SYSTEM_VERSION } = await import("../server/core/prompt");
+
+  // --- Workflow 1: Coding task with research report -> blocked change plan -> planner -> stepOutput.ref -> implementation -> verifier -> audit ---
+  {
+    const store = await Store.open(":memory:");
+    const dir = await mkdtemp(join(tmpdir(), "vega-research-plan-coding-"));
+    const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+    engine.employee.closed = true;
+    try {
+      await store.put("config", {
+        model: "p/main",
+        scenes: { lightweight: ["p/main"], coding: ["p/main"], planner: ["p/planner"], verifier: ["p/verifier"], audit: ["p/audit"] },
+        provider: {
+          p: {
+            api: "openai-completions",
+            baseURL: "https://unused.test",
+            models: Object.fromEntries(
+              ["main", "planner", "verifier", "audit"].map((k) => [k, { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } }]),
+            ),
+          },
+        },
+      });
+      await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
+      const emp = await engine.employee.for((await engine.employee.create({ name: "研发全流程", cwd: dir }, "owner")).id);
+      const targetFile = join(dir, "src", "FilterBar.tsx");
+      await mkdir(join(dir, "src"), { recursive: true });
+      await writeFile(targetFile, "export const MIN_DATE = '2025-12-24';\n");
+
+      const { value: { id } } = await emp.execute("", { action: "add", kind: "todo", text: "调研 FilterBar.tsx 输出调研报告和详版改动方案后放开日期下限到 2024-10-11", workKind: "coding" });
+      // Pre-create a V2 task session stamped with legacy frozenSystemVersion=6 to verify one-time upgrade to FROZEN_SYSTEM_VERSION (7).
+      const preRoot = await store.newSession({
+        taskId: id,
+        ownerId: "owner",
+        employeeId: emp.employeeId,
+        cwd: dir,
+        scene: "lightweight",
+        model: "p/main",
+        asyncCoordinator: true,
+        codingAdvisersV1: true,
+        codingDesignV2: true,
+        modelTextV1: true,
+        advisorRolesFrozen: ["planner", "verifier"],
+        phaseToolsFrozen: ["browser_agent", "ui_polish_agent"],
+        frozenSystem: "stale-v6-system-without-research-plan-rule",
+        frozenPrefixLayout: 1,
+        frozenSystemVersion: 6,
+      });
+      await emp.update((s) => {
+        const t = emp.task(s, id);
+        t.workSession = preRoot.id;
+        t.status = "running";
+      });
+
+      const observedSystems: string[] = [];
+      let mainTurns = 0;
+      const planSteps = [
+        { content: "调研源码并输出调研报告与改动方案", status: "in_progress" },
+        { content: "按方案修改 FilterBar.tsx", status: "pending" },
+      ];
+      const changePlanBody = "# 详版改动方案（定稿）\n\n1. 修改 `src/FilterBar.tsx` 中的 `MIN_DATE` 常量为 `'2024-10-11'`。\n2. 保持其余筛选逻辑不变。";
+
+      engine.providers.chat = async (model, system, rows, defs, _sig, _emit, _key, _cache, _defer, _scope, scene) => {
+        if (scene === "planner") {
+          const lastUserIdx = rows.findLastIndex((r: any) => r.role === "user");
+          const readRow = rows.slice(lastUserIdx + 1).find((r: any) => r.role === "tool" && r.name === "read" && !r.error);
+          if (!readRow) {
+            return { role: "assistant", model: model.selection, calls: [{ id: "p-r1", name: "read", arguments: { path: targetFile } }] };
+          }
+          assert.ok(readRow.text?.includes("2025-12-24"));
+          return {
+            role: "assistant",
+            model: model.selection,
+            text: "## 实现方案\n直接将 `src/FilterBar.tsx` 的 `MIN_DATE` 更新为 `'2024-10-11'`，不新增多余包装。",
+          };
+        }
+        if (scene === "verifier") {
+          const lastUserIdx = rows.findLastIndex((r: any) => r.role === "user");
+          const readRow = rows.slice(lastUserIdx + 1).find((r: any) => r.role === "tool" && r.name === "read" && !r.error);
+          if (!readRow) {
+            return { role: "assistant", model: model.selection, calls: [{ id: "v-r1", name: "read", arguments: { path: targetFile } }] };
+          }
+          assert.ok(readRow.text?.includes("2024-10-11"));
+          return { role: "assistant", model: model.selection, text: "**结论：通过。**\n`src/FilterBar.tsx` 已按方案更新 `MIN_DATE` 为 `'2024-10-11'`。" };
+        }
+        if (scene === "delivery-review") {
+          const packet = fixturePacket(rows.at(-1)!.text!);
+          return {
+            role: "assistant",
+            text: fixtureReview(rows.at(-1)!.text!, { passed: true, basis: "receipts", refs: packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }),
+          };
+        }
+
+        observedSystems.push(system);
+        mainTurns++;
+        assert.ok(mainTurns < 12);
+        assert.ok(defs.some((d: any) => d.name === "consult"));
+        if (mainTurns === 1) {
+          return {
+            role: "assistant",
+            model: model.selection,
+            calls: [
+              { id: "t1-read", name: "read", arguments: { path: targetFile } },
+              { id: "t1-plan", name: "task_progress", arguments: { message: "登记计划", plan: planSteps } },
+            ],
+          };
+        }
+        if (mainTurns === 2) {
+          // Pure research report passes without planner!
+          return {
+            role: "assistant",
+            model: model.selection,
+            calls: [{
+              id: "t2-report",
+              name: "task_progress",
+              arguments: {
+                message: "输出详版调研报告",
+                stepOutput: {
+                  step: 1,
+                  label: "详版调研报告",
+                  text: "# 详版调研报告\n\n现状：`src/FilterBar.tsx` 中 `MIN_DATE` 为 `'2025-12-24'`。",
+                },
+              },
+            }],
+          };
+        }
+        if (mainTurns === 3) {
+          // Author the change plan in assistant text and attempt to publish via stepOutput.text BEFORE consulting planner -> MUST BE BLOCKED!
+          return {
+            role: "assistant",
+            model: model.selection,
+            text: changePlanBody,
+            calls: [{
+              id: "t3-plan-out",
+              name: "task_progress",
+              arguments: {
+                message: "尝试直接输出改动方案",
+                stepOutput: { step: 1, label: "详版改动方案", text: changePlanBody },
+              },
+            }],
+          };
+        }
+        if (mainTurns === 4) {
+          const blockedOut = rows.findLast((r: any) => r.role === "tool" && r.name === "task_progress");
+          assert.ok(blockedOut?.codingGate && blockedOut.text?.includes("coding_plan_needed"), JSON.stringify(blockedOut));
+          const liveTask = (await emp.findTask(id))!;
+          assert.equal((liveTask.stepOutputs || []).filter((o: any) => o.label === "详版改动方案").length, 0, "blocked stepOutput must not be saved");
+          return {
+            role: "assistant",
+            model: model.selection,
+            calls: [{ id: "t4-consult", name: "consult", arguments: { role: "planner", question: "已确认 src/FilterBar.tsx 现状，请制定改动方案。" } }],
+          };
+        }
+        if (mainTurns === 5) {
+          // Now publish the change plan using stepOutput.ref pointing to the authored assistant message from Turn 3!
+          const authoredTurn = rows.find((r: any) => r.role === "assistant" && r.text === changePlanBody);
+          assert.ok(authoredTurn?.seq, "found authored change plan message seq");
+          return {
+            role: "assistant",
+            model: model.selection,
+            calls: [{
+              id: "t5-plan-ref",
+              name: "task_progress",
+              arguments: {
+                message: "基于规划器方案定稿改动方案",
+                plan: [
+                  { content: "调研源码并输出调研报告与改动方案", status: "completed" },
+                  { content: "按方案修改 FilterBar.tsx", status: "in_progress" },
+                ],
+                stepOutput: { step: 1, label: "详版改动方案", ref: authoredTurn.seq },
+              },
+            }],
+          };
+        }
+        if (mainTurns === 6) {
+          // Enter implementation directly — existing design v1 is reused without calling planner again!
+          return {
+            role: "assistant",
+            model: model.selection,
+            calls: [{ id: "t6-write", name: "write", arguments: { path: targetFile, content: "export const MIN_DATE = '2024-10-11';\n" } }],
+          };
+        }
+        if (mainTurns === 7) {
+          return {
+            role: "assistant",
+            model: model.selection,
+            calls: [
+              { id: "t7-read", name: "read", arguments: { path: targetFile } },
+              {
+                id: "t7-done-plan",
+                name: "task_progress",
+                arguments: {
+                  message: "代码修改完成",
+                  plan: [
+                    { content: "调研源码并输出调研报告与改动方案", status: "completed" },
+                    { content: "按方案修改 FilterBar.tsx", status: "completed" },
+                  ],
+                },
+              },
+            ],
+          };
+        }
+        return {
+          role: "assistant",
+          model: model.selection,
+          calls: [{ id: "t8-complete", name: "task_complete", arguments: { summary: "已完成调研方案与 FilterBar.tsx 日期下限修改。", evidence: "已写入并回读 src/FilterBar.tsx。" } }],
+        };
+      };
+
+      emp.busy.set(id, { session: preRoot.id, computer: false });
+      await emp.run(emp.task(await emp.state(), id));
+
+      const done = (await emp.findTask(id))!;
+      assert.equal(done.status, "done", JSON.stringify((await store.messages(preRoot.id)).slice(-6)));
+      assert.equal((done.stepOutputs || []).length, 2);
+      assert.deepEqual((done.stepOutputs || []).map((o: any) => o.label), ["详版调研报告", "详版改动方案"]);
+      const graph = await readFlowCalls(store, preRoot.id);
+      assert.deepEqual(graph.calls.map((c) => c.role), ["planner", "verifier", "audit"], "planner runs once before change-plan output and is reused for coding");
+
+      const upgradedSession = await store.session(preRoot.id);
+      assert.equal(upgradedSession.frozenSystemVersion, FROZEN_SYSTEM_VERSION);
+      assert.doesNotMatch(observedSystems[0], /stale-v6-system/);
+      assert.match(observedSystems[0], /调研阶段/);
+      assert.ok(observedSystems.every((s) => s === observedSystems[0]), "upgraded frozenSystem stays byte-identical across subsequent turns");
+    } finally {
+      await engine.close();
+      await store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // --- Workflow 2: Plan-only task (general) with NO verifier model configured + auto-picked deliverable body (deliverableRefs omitted) ---
+  {
+    const store = await Store.open(":memory:");
+    const dir = await mkdtemp(join(tmpdir(), "vega-research-plan-only-"));
+    const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+    engine.employee.closed = true;
+    try {
+      // Configure lightweight + planner + audit; leave verifier explicitly unconfigured ([]).
+      await store.put("config", {
+        model: "p/main",
+        scenes: { lightweight: ["p/main"], coding: ["p/main"], planner: ["p/planner"], verifier: [], audit: ["p/audit"] },
+        provider: {
+          p: {
+            api: "openai-completions",
+            baseURL: "https://unused.test",
+            models: Object.fromEntries(
+              ["main", "planner", "audit"].map((k) => [k, { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } }]),
+            ),
+          },
+        },
+      });
+      await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
+      const emp = await engine.employee.for((await engine.employee.create({ name: "纯调研方案", cwd: dir }, "owner")).id);
+      const targetFile = join(dir, "src", "export.ts");
+      await mkdir(join(dir, "src"), { recursive: true });
+      const originalSource = "export function writeExcel(rows: string[][]) { return rows; }\n";
+      await writeFile(targetFile, originalSource);
+
+      const { value: { id } } = await emp.execute("", {
+        action: "add",
+        kind: "todo",
+        text: "调研 src/export.ts 日期导出惊叹号原因并交付代码改动方案，不要修改代码",
+        profile: "coding",
+        workKind: "general",
+      });
+      const planOnlyRoot = await store.newSession({
+        taskId: id,
+        ownerId: "owner",
+        employeeId: emp.employeeId,
+        cwd: dir,
+        scene: "lightweight",
+        model: "p/main",
+        asyncCoordinator: true,
+        codingAdvisersV1: true,
+        codingDesignV2: true,
+        modelTextV1: true,
+        advisorRolesFrozen: ["planner"],
+        phaseToolsFrozen: ["browser_agent", "ui_polish_agent"],
+      });
+      await emp.update((s) => {
+        const t = emp.task(s, id);
+        t.workSession = planOnlyRoot.id;
+        t.status = "running";
+      });
+
+      let mainTurns = 0;
+      const longPlanReport =
+        "# 导出日期惊叹号调研与代码改动方案\n\n" +
+        "## 一、根因定位\n`src/export.ts` 中的 `writeExcel(rows)` 直接把日期作为字符串写入单元格，导致 Excel 提示文本日期警告。\n\n" +
+        "## 二、代码改动方案\n" +
+        "1. 修改 `src/export.ts` 的 `writeExcel()`：识别 `YYYY-MM-DD` 日期字符串，使用 `new Date(Date.UTC(y, m - 1, d))` 转换后写入工作表，并为对应单元格设置 `numFmt = 'yyyy-mm-dd'`。\n" +
+        "2. 对区间日期字符串（如 `2026-12-01~2026-12-07`）维持原字符串类型，避免影响汇总行和其他非日期列。\n" +
+        "3. 回滚与风险边界：仅在四个 Roblox 导出配置启用的日期列生效，不改动公共表格其他列格式。\n" +
+        "补充核对说明：".repeat(25);
+
+      engine.providers.chat = async (model, _sys, rows, _defs, _sig, _emit, _key, _cache, _defer, _scope, scene) => {
+        assert.notEqual(scene, "verifier", "plan-only general task must never invoke verifier");
+        if (scene === "planner") {
+          const lastUserIdx = rows.findLastIndex((r: any) => r.role === "user");
+          const readRow = rows.slice(lastUserIdx + 1).find((r: any) => r.role === "tool" && r.name === "read" && !r.error);
+          if (!readRow) {
+            return { role: "assistant", model: model.selection, calls: [{ id: "po-r1", name: "read", arguments: { path: targetFile } }] };
+          }
+          // Include future 命令验收 and 浏览器验收 criteria to prove DeliveryReview does NOT enforce them on a plan-only general task!
+          return {
+            role: "assistant",
+            model: model.selection,
+            text: "## 实现方案\n在 `src/export.ts` 的 `writeExcel()` 中对单日字符串转 UTC Date 并设置 `yyyy-mm-dd` 格式。\n- 命令验收：npm test\n- 浏览器验收：导出 Excel 检查无惊叹号",
+          };
+        }
+        if (scene === "delivery-review") {
+          const rawReviewInput = rows.at(-1)!.text!;
+          assert.doesNotMatch(rawReviewInput, /plannedChecks/, "plan-only task must not inject future implementation plannedChecks into DeliveryReview");
+          const packet = fixturePacket(rawReviewInput);
+          return {
+            role: "assistant",
+            text: fixtureReview(rawReviewInput, { passed: true, basis: "receipts", refs: packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }),
+          };
+        }
+
+        mainTurns++;
+        assert.ok(mainTurns < 10);
+        if (mainTurns === 1) {
+          return {
+            role: "assistant",
+            model: model.selection,
+            calls: [{ id: "po-m1", name: "read", arguments: { path: targetFile, _workKind: "general" } }],
+          };
+        }
+        if (mainTurns === 2) {
+          // Attempt to complete with auto-picked change-plan body (deliverableRefs omitted) BEFORE consulting planner -> MUST BE BLOCKED!
+          return {
+            role: "assistant",
+            model: model.selection,
+            text: longPlanReport,
+            calls: [{
+              id: "po-m2-complete",
+              name: "task_complete",
+              arguments: {
+                summary: "已调研 src/export.ts 并交付代码改动方案（未修改源码）。",
+                evidence: "已读取 src/export.ts 确认 writeExcel 直接写入字符串。",
+              },
+            }],
+          };
+        }
+        if (mainTurns === 3) {
+          const blockedComplete = rows.findLast((r: any) => r.role === "tool" && r.name === "task_complete");
+          assert.ok(blockedComplete?.codingGate && blockedComplete.text?.includes("coding_plan_needed"), JSON.stringify(blockedComplete));
+          return {
+            role: "assistant",
+            model: model.selection,
+            calls: [{ id: "po-m3-consult", name: "consult", arguments: { role: "planner", question: "已读 src/export.ts，请给出导出日期改动方案。" } }],
+          };
+        }
+        // Turn 4: Complete again omitting deliverableRefs (auto-picks saved longPlanReport) -> succeeds via audit without verifier!
+        const consultReply = rows.findLast((r: any) => r.role === "tool" && r.name === "consult");
+        assert.ok(!consultReply?.error && consultReply?.codingAdvice?.status === "planned", JSON.stringify(consultReply));
+        return {
+          role: "assistant",
+          model: model.selection,
+          calls: [{
+            id: "po-m4-complete",
+            name: "task_complete",
+            arguments: {
+              summary: "已结合规划器意见完成 src/export.ts 调研与代码改动方案交付（未修改源码）。",
+              evidence: "已读取 src/export.ts 并经规划器核实实现方案。",
+            },
+          }],
+        };
+      };
+
+      emp.busy.set(id, { session: planOnlyRoot.id, computer: false });
+      await emp.run(emp.task(await emp.state(), id));
+
+      const done = (await emp.findTask(id))!;
+      assert.equal(done.status, "done", JSON.stringify((await store.messages(done.workSession)).slice(-6)));
+      assert.equal(await readFile(targetFile, "utf8"), originalSource, "source file untouched in plan-only task");
+      assert.match(done.deliverable || "", /代码改动方案/);
+      const graph = await readFlowCalls(store, done.workSession);
+      assert.deepEqual(graph.calls.map((c) => c.role), ["planner", "audit"], "plan-only task runs planner and audit, never verifier");
+    } finally {
+      await engine.close();
+      await store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // --- Workflow 3: UNCLASSIFIED task (no workKind) -> planner (with future checks) -> write docs/export-change-plan.md -> task_complete -> audit -> done ---
+  {
+    const store = await Store.open(":memory:");
+    const dir = await mkdtemp(join(tmpdir(), "vega-unclassified-plan-doc-"));
+    const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+    engine.employee.closed = true;
+    try {
+      await store.put("config", {
+        model: "p/main",
+        scenes: { lightweight: ["p/main"], planner: ["p/planner"], verifier: ["p/verifier"], audit: ["p/audit"] },
+        provider: {
+          p: {
+            api: "openai-completions",
+            baseURL: "https://unused.test",
+            models: Object.fromEntries(
+              ["main", "planner", "verifier", "audit"].map((k) => [k, { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } }]),
+            ),
+          },
+        },
+      });
+      await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
+      const emp = await engine.employee.for((await engine.employee.create({ name: "未分类方案落盘", cwd: dir }, "owner")).id);
+      const targetFile = join(dir, "src", "export.ts");
+      const planDocFile = join(dir, "docs", "export-change-plan.md");
+      await mkdir(join(dir, "src"), { recursive: true });
+      await mkdir(join(dir, "docs"), { recursive: true });
+      const originalSource = "export function writeExcel(rows: string[][]) { return rows; }\n";
+      await writeFile(targetFile, originalSource);
+
+      // Notice: NO workKind passed on task creation AND no _workKind passed on any tool call!
+      const { value: { id } } = await emp.execute("", {
+        action: "add",
+        kind: "todo",
+        text: "调研 src/export.ts 并把代码改动方案写入 docs/export-change-plan.md，不改源码",
+      });
+
+      let mainTurns = 0;
+      const planDocContent = "# 代码改动方案\n\n修改前端导出组件与 `src/export.ts` 中的 `writeExcel()`，将单日日期转为 UTC Date 并设置 `yyyy-mm-dd` 格式。\n";
+
+      engine.providers.chat = async (model, _sys, rows, _defs, _sig, _emit, _key, _cache, _defer, _scope, scene) => {
+        assert.notEqual(scene, "verifier", "unclassified plan-doc-only task must never invoke verifier");
+        if (scene === "planner") {
+          const lastUserIdx = rows.findLastIndex((r: any) => r.role === "user");
+          const readRow = rows.slice(lastUserIdx + 1).find((r: any) => r.role === "tool" && r.name === "read" && !r.error);
+          if (!readRow) {
+            return { role: "assistant", model: model.selection, calls: [{ id: "u-pr1", name: "read", arguments: { path: targetFile } }] };
+          }
+          return {
+            role: "assistant",
+            model: model.selection,
+            text: "## 实现方案\n在 `src/export.ts` 中对日期字符串转换为 UTC Date。\n- 命令验收：npm test\n- 浏览器验收：导出检查无惊叹号",
+          };
+        }
+        if (scene === "delivery-review") {
+          const rawReviewInput = rows.at(-1)!.text!;
+          assert.doesNotMatch(rawReviewInput, /plannedChecks/, "writing docs/export-change-plan.md must not trigger implementation plannedChecks in DeliveryReview");
+          const packet = fixturePacket(rawReviewInput);
+          return {
+            role: "assistant",
+            text: fixtureReview(rawReviewInput, { passed: true, basis: "receipts", refs: packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }),
+          };
+        }
+
+        mainTurns++;
+        assert.ok(mainTurns < 10);
+        if (mainTurns === 1) {
+          return { role: "assistant", model: model.selection, calls: [{ id: "u-m1", name: "read", arguments: { path: targetFile } }] };
+        }
+        if (mainTurns === 2) {
+          // Unplanned write of docs/export-change-plan.md -> blocked by coding_plan_needed!
+          return { role: "assistant", model: model.selection, calls: [{ id: "u-m2", name: "write", arguments: { path: planDocFile, content: planDocContent } }] };
+        }
+        if (mainTurns === 3) {
+          const blockedWrite = rows.findLast((r: any) => r.role === "tool" && r.name === "write");
+          assert.ok(blockedWrite?.codingGate && blockedWrite.text?.includes("coding_plan_needed"), JSON.stringify(blockedWrite));
+          return { role: "assistant", model: model.selection, calls: [{ id: "u-m3", name: "consult", arguments: { role: "planner", question: "请结合 src/export.ts 给出改动方案。" } }] };
+        }
+        if (mainTurns === 4) {
+          return { role: "assistant", model: model.selection, calls: [{ id: "u-m4", name: "write", arguments: { path: planDocFile, content: planDocContent } }] };
+        }
+        if (mainTurns === 5) {
+          return { role: "assistant", model: model.selection, calls: [{ id: "u-m5", name: "read", arguments: { path: planDocFile } }] };
+        }
+        return {
+          role: "assistant",
+          model: model.selection,
+          calls: [{ id: "u-m6", name: "task_complete", arguments: { summary: "已将代码改动方案写入 docs/export-change-plan.md。", evidence: "已写入并回读 docs/export-change-plan.md，源码未修改。" } }],
+        };
+      };
+
+      await emp.update((s) => { emp.task(s, id).status = "running"; });
+      emp.busy.set(id, { session: "", computer: false });
+      await emp.run(emp.task(await emp.state(), id));
+
+      const done = (await emp.findTask(id))!;
+      assert.equal(done.status, "done", JSON.stringify((await store.messages(done.workSession)).slice(-6)));
+      assert.equal(await readFile(targetFile, "utf8"), originalSource, "source file untouched");
+      assert.equal(await readFile(planDocFile, "utf8"), planDocContent, "plan markdown written");
+      const graph = await readFlowCalls(store, done.workSession);
+      assert.deepEqual(graph.calls.map((c) => c.role), ["planner", "audit"], "unclassified plan-doc task runs planner + audit only");
+    } finally {
+      await engine.close();
+      await store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 });

@@ -851,3 +851,316 @@ test("ui_polish decouples from planner/verifier, preserves coding main proofs, i
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("research-phase code change plans require planner across stepOutput/ref/file/review/complete without blocking pure research or non-code plans", async () => {
+  const store = await Store.open(":memory:");
+  const repoDir = tmpdir();
+  try {
+    const root = await store.newSession({ taskId: "t-plan-gate", employeeId: "e", asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true, cwd: repoDir });
+    const task: Task = {
+      id: "t-plan-gate",
+      workSession: root.id,
+      workKind: "coding",
+      status: "running",
+      text: "调研 Roblox 页面并输出调研报告、测试用例、改动方案后开发",
+      createdAt: 1,
+      profile: "lightweight",
+      cwd: repoDir,
+      owner: { token: "", name: "fixture" },
+      plan: [
+        { content: "调研现状与需求澄清", status: "completed" },
+        { content: "输出详版调研报告、详版测试用例、详版改动方案", status: "in_progress" },
+      ],
+    };
+    store.employeeTask = async () => ({ task } as any);
+    let plannerMode: "recon" | "ready" = "recon";
+    const roles: string[] = [];
+    const makeGate = () => new CodingAdviserGate(store, root, async (role) => {
+      roles.push(role);
+      if (role === "planner") {
+        return plannerMode === "recon"
+          ? "待探查\n请先确认 FilterBar/index.tsx 的日期边界实现。"
+          : "## 实现方案\n复用 FilterBar/index.tsx 的 isDateValid，将下限放开到 2024-10-11 并保持跨度不超过 1 年。";
+      }
+      return "**结论：通过。**\n实际改动符合方案。";
+    }, new Redactor(), (p) => /\.(?:ts|tsx)$/.test(p));
+
+    const gate = makeGate();
+    // 1. Pure research probes, plan registration, alignment, pure research reports (even mentioning existing implementation),
+    //    pure test cases, clarification asks, and task_wait must NOT trigger or require planner.
+    assert.equal(await gate.before(task, [call("read", { path: join(repoDir, "src/FilterBar/index.tsx") })], signal), undefined);
+    assert.equal(await gate.before(task, [call("task_progress", {
+      message: "登记计划，下一步输出改动方案。",
+      plan: task.plan,
+    })], signal), undefined);
+    assert.equal(await gate.before(task, [call("task_progress", {
+      message: "记录需求理解",
+      alignment: { goal: "放开日期下限", counterexample: "跨度超 1 年未限制", acceptance: "- **下限** 2024-10-11 可选" },
+    })], signal), undefined);
+    assert.equal(await gate.before(task, [call("task_progress", {
+      message: "交付调研报告",
+      stepOutput: {
+        step: 2,
+        label: "详版调研报告",
+        text: "# 详版调研报告\n\n## 一、现状实测\n页面日期下限为 1 年前。\n\n## 二、现有实现方案分析\n`src/FilterBar/index.tsx` 第 85 行 `isDateValid()` 通过 `subtract(1, 'year')` 限制下限。",
+      },
+    })], signal), undefined);
+    assert.equal(await gate.before(task, [call("task_progress", {
+      message: "交付测试用例",
+      stepOutput: {
+        step: 2,
+        label: "详版测试用例",
+        text: "# 详版测试用例（定稿）\n\n### TC-01 日粒度下限放开\n- 前置：进入 Roblox 大盘 CCU\n- 预期：2024-10-11 可选，2024-10-10 置灰",
+      },
+    })], signal), undefined);
+    assert.equal(await gate.before(task, [call("task_ask_user", {
+      question: "单次查询跨度选 A（不限跨度）还是 B（最多 1 年）？",
+    })], signal), undefined);
+    assert.equal(await gate.before(task, [call("task_ask_user", {
+      question: "需要我在调研结束后额外提供一份改动方案吗？",
+    })], signal), undefined);
+    assert.equal(await gate.before(task, [call("task_wait", { checkpoint: "等待 TAPD 需求方回复澄清" })], signal), undefined);
+    assert.deepEqual(roles, []);
+
+    // 2. Unplanned code change plans are blocked across all publication & review entry points without spending planner turns.
+    const changePlanText = "# 详版改动方案（定稿）\n\n1. 修改 `src/FilterBar/index.tsx` 的 `isDateValid()`，将 `minDate` 改为 `2024-10-11`。\n2. 在 `handleDateChange()` 中限制跨度不超过 1 年。";
+    assert.equal((await gate.before(task, [call("task_progress", {
+      message: "出详版改动方案",
+      stepOutput: { step: 2, label: "详版改动方案", text: changePlanText },
+    })], signal))?.value.code, "coding_plan_needed");
+
+    const authoredMsg = await store.append(root.id, { role: "assistant", model: "p/test", text: changePlanText });
+    const receiptWithTextRef = await store.append(root.id, { role: "tool", name: "task_progress", text: JSON.stringify({ ok: true, textRef: authoredMsg.seq }) });
+    assert.equal((await gate.before(task, [call("task_progress", {
+      message: "通过正文 ref 提交改动方案",
+      stepOutput: { step: 2, ref: authoredMsg.seq },
+    })], signal))?.value.code, "coding_plan_needed");
+    assert.equal((await gate.before(task, [call("task_progress", {
+      message: "通过回执 textRef 提交改动方案",
+      stepOutput: { step: 2, ref: receiptWithTextRef.seq },
+    })], signal))?.value.code, "coding_plan_needed");
+
+    assert.equal((await gate.before(task, [call("task_progress", {
+      message: "合并报告与改动方案",
+      stepOutput: {
+        step: 2,
+        label: "调研报告",
+        text: "# 调研报告\n\n## 一、现状与原因\n导出列为字符串。\n\n## 二、代码改动方案\n修改 `src/DownloadPage/index.tsx` 中的 `setDownloadDataPlus()`，对 Date 实例设置 `numFmt = 'yyyy-mm-dd'`。",
+      },
+    })], signal))?.value.code, "coding_plan_needed");
+
+    assert.equal((await gate.before(task, [call("write", {
+      path: join(repoDir, "docs/代码改动方案.md"),
+      content: changePlanText,
+    })], signal))?.value.code, "coding_plan_needed");
+
+    assert.equal((await gate.before(task, [call("task_ask_user", {
+      question: "三份产物已定稿（调研报告 v3、详版测试用例、详版改动方案），请求审核后进入编码。",
+    })], signal))?.value.code, "coding_plan_needed");
+
+    assert.equal((await gate.before(task, [call("task_request_approval", {
+      request: "拟修改 `src/FilterBar/index.tsx` 的 `isDateValid()` 与跨度收敛逻辑，请确认是否按此方案实施。",
+    })], signal))?.value.code, "coding_plan_needed");
+
+    // Prose change plan without file extensions/backticks/parens AND plain approval request without file paths must ALSO be gated!
+    const prosePlanNoPaths = "# 代码改动方案\n\n修改前端日期筛选组件，将日期下限调整为固定日期，同时在导出函数中将单日日期转换为日期类型后写入单元格。";
+    assert.equal((await gate.before(task, [call("task_progress", {
+      message: "输出无文件名代码改动方案",
+      stepOutput: { step: 2, text: prosePlanNoPaths },
+    })], signal))?.value.code, "coding_plan_needed");
+    assert.equal((await gate.before(task, [call("task_request_approval", {
+      request: "请审核代码改动方案，确认后进入编码。",
+    })], signal))?.value.code, "coding_plan_needed");
+
+    assert.equal((await gate.before(task, [call("task_complete", {
+      summary: "已完成调研并输出改动方案。",
+      evidence: "已读取 FilterBar/index.tsx。",
+      deliverableRefs: [authoredMsg.seq],
+    })], signal))?.value.code, "coding_plan_needed");
+    assert.deepEqual(roles, [], "gate blocks unplanned change-plan publication without auto-accepting raw drafts");
+
+    // Batched consult + stepOutput is still rejected.
+    assert.equal((await gate.before(task, [
+      call("consult", { role: "planner", question: "制定方案" }),
+      call("task_progress", { message: "出方案", stepOutput: { step: 2, text: changePlanText } }),
+    ], signal))?.value.code, "consult_must_be_alone");
+
+    // 3. Planner returning needs_recon does NOT unlock change-plan publication.
+    await store.append(root.id, { role: "tool", name: "read", text: "1|export function isDateValid() { return true; }" });
+    const reconRes = await gate.consult(task, call("consult", { role: "planner", question: "制定改动方案" }), signal);
+    assert.equal(reconRes.value.status, "needs_recon");
+    assert.equal((await gate.before(task, [call("task_progress", {
+      message: "再试输出改动方案",
+      stepOutput: { step: 2, text: changePlanText },
+    })], signal))?.value.code, "coding_plan_needed");
+
+    // 4. Once planner returns a valid design, change-plan output, user review card, and same-scope code edits all reuse it.
+    plannerMode = "ready";
+    const plannedRes = await gate.consult(task, call("consult", { role: "planner", question: "源码已确认，请制定改动方案" }), signal);
+    assert.equal(plannedRes.value.designRevision, 1);
+    assert.equal(await gate.before(task, [call("task_progress", {
+      message: "出详版改动方案",
+      stepOutput: { step: 2, label: "详版改动方案", text: changePlanText },
+    })], signal), undefined);
+    assert.equal(await gate.before(task, [call("task_progress", {
+      message: "输出无文件名代码改动方案",
+      stepOutput: { step: 2, text: prosePlanNoPaths },
+    })], signal), undefined);
+    assert.equal(await gate.before(task, [call("task_request_approval", {
+      request: "请审核代码改动方案，确认后进入编码。",
+    })], signal), undefined);
+    assert.equal(await gate.before(task, [call("task_ask_user", {
+      question: "三份产物已定稿（调研报告 v3、详版测试用例、详版改动方案），请求审核后进入编码。",
+    })], signal), undefined);
+    assert.equal(await gate.before(task, [call("write", { path: join(repoDir, "src/FilterBar/index.tsx"), content: "export const ok = true;\n" })], signal), undefined);
+    assert.deepEqual(roles, ["planner", "planner"], "same-scope plan output + coding implementation reuse the single valid design");
+
+    // 5. Scope change invalidates the old design for new change-plan outputs.
+    task.revision = 2;
+    task.lastSupplement = "跨度超限改为直接置灰不可选";
+    assert.equal((await gate.before(task, [call("task_progress", {
+      message: "按新要求更新改动方案",
+      stepOutput: { step: 2, label: "详版改动方案", text: changePlanText },
+    })], signal))?.value.code, "coding_plan_needed");
+  } finally {
+    await store.close();
+  }
+});
+
+test("plan-only research tasks (general or unclassified) require planner for code change plans without promoting to coding or running verifier", async () => {
+  const repoDir = tmpdir();
+  for (const initialKind of ["general", "mark-general", "unclassified"] as const) {
+    const store = await Store.open(":memory:");
+    try {
+      const root = await store.newSession({ taskId: "t-" + initialKind, employeeId: "e", asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true, cwd: repoDir });
+      const task: Task = {
+        id: "t-" + initialKind,
+        workSession: root.id,
+        ...(initialKind === "general" ? { workKind: "general" } : {}),
+        status: "running",
+        text: "调研导出模块并给出一份代码改动方案（不修改代码）",
+        createdAt: 1,
+        profile: "lightweight",
+        cwd: repoDir,
+        owner: { token: "", name: "fixture" },
+        plan: [{ content: "调研并输出方案", status: "completed" }],
+      };
+      store.employeeTask = async () => ({ task } as any);
+      const roles: Array<{ role: string; needsVerifier?: boolean }> = [];
+      const gate = new CodingAdviserGate(store, root, async (role, _q, _sig, _corr, _sum, needsVerifier) => {
+        roles.push({ role, needsVerifier });
+        return role === "planner"
+          ? "## 实现方案\n修改 `src/export.ts` 的 `writeExcel()` 为日期列设置 Date 类型。\n- 命令验收：npm test"
+          : "**结论：通过。**\n已核实代码。";
+      }, new Redactor(), (p) => p.endsWith(".ts"));
+
+      // Non-code business plans and non-code plan filenames never trigger the code planner in general / unclassified tasks.
+      assert.equal(await gate.before(task, [call("task_progress", {
+        ...(initialKind === "mark-general" ? { _workKind: "general" } : {}),
+        message: "输出运营活动方案",
+        stepOutput: { step: 1, text: "# 双十一活动实施方案\n\n1. 调整首页活动排期与预算分配\n2. 投放渠道与复盘指标" },
+      })], signal), undefined);
+      assert.equal(await gate.before(task, [call("write", {
+        path: join(repoDir, "门店改造方案.md"),
+        content: "# 门店装修改造方案\n\n1. 更换门头灯箱\n2. 调整收银台动线布局",
+      })], signal), undefined);
+      assert.equal(await gate.before(task, [call("task_progress", {
+        message: "上传业务附件",
+        stepOutput: { step: 1, paths: [join(repoDir, "运营流程调整后的修改方案.docx"), join(repoDir, "仓库布局改造计划.pdf")] },
+      })], signal), undefined);
+      assert.equal(await gate.before(task, [call("task_complete", {
+        summary: "已提交仓库布局与门店改造方案。",
+        evidence: "现场勘查完成。",
+        files: [join(repoDir, "门店改造方案.md"), join(repoDir, "仓库布局改造计划.pdf")],
+      })], signal), undefined);
+      assert.equal(await gate.before(task, [call("task_progress", {
+        message: "记录延迟说明",
+        stepOutput: { step: 1, text: "代码改动方案：待需求方回复跨度口径澄清后再制定。" },
+      })], signal), undefined);
+      assert.equal(await gate.before(task, [call("task_complete", {
+        summary: "门店改造方案：更换门头灯箱并调整收银台动线布局，下周一开始施工。",
+        evidence: "现场勘查完成。",
+      })], signal), undefined);
+
+      // Unplanned code change plan delivery (including single-line colon plans in stepOutput.text / task_complete.summary, prose without filenames & explicit code plan filenames) is blocked even in general / unclassified tasks.
+      const singleLineCodePlan = "代码改动方案：修改前端日期筛选组件，将日期下限调整为固定日期，并在导出函数中将单日日期转换为日期类型。";
+      const mdSingleLineCodePlan = "## 代码改动方案：修改前端日期筛选组件，将日期下限调整为固定日期，并在导出函数中将单日日期转换为日期类型。";
+      assert.equal((await gate.before(task, [call("task_progress", {
+        message: "单行代码改动方案",
+        stepOutput: { step: 1, text: singleLineCodePlan },
+      })], signal))?.value.code, "coding_plan_needed");
+      assert.equal((await gate.before(task, [call("task_progress", {
+        message: "Markdown 单行代码改动方案",
+        stepOutput: { step: 1, text: mdSingleLineCodePlan },
+      })], signal))?.value.code, "coding_plan_needed");
+      assert.equal((await gate.before(task, [call("task_complete", {
+        summary: singleLineCodePlan,
+        evidence: "已读取前端日期与导出源码。",
+      })], signal))?.value.code, "coding_plan_needed");
+      const proseCodePlanNoFile = "# 代码改动方案\n\n修改前端日期筛选组件，将日期下限调整为固定日期，同时在导出函数中将单日日期转换为日期类型后写入单元格。";
+      assert.equal((await gate.before(task, [call("task_progress", {
+        message: "无文件名代码改动方案",
+        stepOutput: { step: 1, text: proseCodePlanNoFile },
+      })], signal))?.value.code, "coding_plan_needed");
+      assert.equal((await gate.before(task, [call("task_progress", {
+        message: "上传代码改动方案附件",
+        stepOutput: { step: 1, paths: [join(repoDir, "代码改动方案.md")] },
+      })], signal))?.value.code, "coding_plan_needed");
+      const codePlanDoc =
+        "# 代码改动方案\n\n" +
+        "1. 修改 `src/export.ts` 中的 `writeExcel()`，将单日日期字符串转为 UTC Date 并设置 `numFmt = 'yyyy-mm-dd'`。\n" +
+        "2. 保持区间日期字符串与非日期列原样输出，不改动公共表格默认样式与非 Roblox 导出页。\n" +
+        "补充实施边界与风险说明：".repeat(22);
+      const savedPlanMsg = await store.append(root.id, { role: "assistant", model: "p/test", text: codePlanDoc });
+      assert.equal((await gate.before(task, [call("write", { path: join(repoDir, "docs/export-change-plan.md"), content: codePlanDoc })], signal))?.value.code, "coding_plan_needed");
+      assert.equal((await gate.before(task, [call("task_complete", { summary: "已输出导出模块代码改动方案。", evidence: "已读 src/export.ts。", deliverableRefs: [savedPlanMsg.seq] })], signal))?.value.code, "coding_plan_needed");
+      assert.equal((await gate.before(task, [call("task_complete", { summary: "已输出导出模块代码改动方案。", evidence: "已读 src/export.ts。" })], signal))?.value.code, "coding_plan_needed");
+
+      // Proactive consult(planner) is allowed and does NOT promote GateState.kind to coding; needsVerifier is false.
+      await store.append(root.id, { role: "tool", name: "read", text: "1|export function writeExcel() {}" });
+      const consultCall = call("consult", {
+        role: "planner",
+        question: "结合 src/export.ts 给出代码改动方案",
+        ...(initialKind === "mark-general" ? { _workKind: "general" } : {}),
+      });
+      assert.equal(await gate.before(task, [consultCall], signal), undefined);
+      const planned = await gate.consult(task, consultCall, signal);
+      assert.equal(planned.value.ok, true);
+      assert.equal(planned.value.designRevision, 1);
+      assert.match(planned.text || "", /无需调用 verifier/);
+      assert.deepEqual(roles, [{ role: "planner", needsVerifier: false }]);
+
+      const savedState = await store.object<{ kind?: string }>(CODING_ADVISER_GATE_KIND, root.id);
+      assert.notEqual(savedState?.kind, "coding", "consulting planner must not implicitly promote task to coding");
+      assert.ok(await currentCodingDesign(store, root, task), "saved design remains readable for reuse");
+      assert.equal(await currentCodingDesign(store, root, task, { implementationOnly: true }), undefined, "plan-only design must not enter implementation audit");
+
+      // Explicit verifier remains disallowed while task is non-coding.
+      assert.equal((await gate.before(task, [call("consult", { role: "verifier", question: "核验" })], signal))?.value.code, "adviser_host_managed");
+      assert.equal((await gate.consult(task, call("consult", { role: "verifier", question: "核验" }), signal)).value.code, "adviser_host_managed");
+
+      // Writing the plan markdown, publishing single-line stepOutput/summary, and completing the plan-only task now succeed WITHOUT running verifier!
+      assert.equal(await gate.before(task, [call("task_progress", {
+        message: "单行代码改动方案",
+        stepOutput: { step: 1, text: singleLineCodePlan },
+      })], signal), undefined);
+      assert.equal(await gate.before(task, [call("task_progress", {
+        message: "Markdown 单行代码改动方案",
+        stepOutput: { step: 1, text: mdSingleLineCodePlan },
+      })], signal), undefined);
+      assert.equal(await gate.before(task, [call("write", { path: join(repoDir, "docs/export-change-plan.md"), content: codePlanDoc })], signal), undefined);
+      assert.equal(await gate.before(task, [call("task_complete", { summary: singleLineCodePlan, evidence: "已结合规划器结论整理方案。" })], signal), undefined);
+      assert.equal(roles.length, 1, "verifier must not run when completing a plan-only task");
+
+      // If the task later performs an actual repository source edit, it promotes to coding and requires verifier on completion.
+      assert.equal(await gate.before(task, [call("edit", { path: join(repoDir, "src/export.ts"), oldText: "{}", newText: "{ return 1; }" })], signal), undefined);
+      await store.append(root.id, { role: "assistant", calls: [call("read", { path: "src/export.ts" })] });
+      await store.append(root.id, { role: "tool", callId: "read", name: "read", text: "1|export function writeExcel() { return 1; }" });
+      const closeAfterEdit = await gate.before(task, [call("task_complete", { summary: "已完成代码修改。", evidence: "已回读 src/export.ts。" })], signal);
+      assert.equal(closeAfterEdit?.value.code, "coding_review_ready");
+      assert.deepEqual(roles.map((r) => r.role), ["planner", "verifier"]);
+    } finally {
+      await store.close();
+    }
+  }
+});
