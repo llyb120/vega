@@ -548,8 +548,10 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
             </button>
             <div v-if="isExpanded(group)" class="group-chain-nodes">
               <div v-for="node in group.nodes" :key="node.id" class="chain-node-row" :class="{ cancelled: node.task?.status === 'cancelled', missing: node.missing }">
-                <span v-for="(open, gi) in (asConversation(group) ? [] : node.guides)" :key="gi" class="guide" :class="{ open }" aria-hidden="true"></span>
-                <span v-if="!asConversation(group) && node.depth > 0" class="branch-join" :class="{ last: node.isLast }" aria-hidden="true"></span>
+                <span v-if="!asConversation(group) && node.depth > 0" class="chain-indent" aria-hidden="true">
+                  <span v-for="(open, gi) in node.guides" :key="gi" class="guide" :class="{ open }"></span>
+                  <span class="branch-join" :class="{ last: node.isLast }"></span>
+                </span>
                 <button v-if="!node.missing" type="button" class="chain-node-item" :data-task-id="node.id" :title="node.task.text" @click="selectTask(node.id)">
                   <span :class="['state-dot', taskTone(node.task)]" aria-hidden="true"></span>
                   <span v-if="!asConversation(group) && node.task.chainSeq" class="chain-seq">#{{ node.task.chainSeq }}</span>
@@ -684,10 +686,12 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .panel-more-bar { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 12px; padding: 8px 12px; border: 1px dashed var(--border); border-radius: var(--r-md); color: var(--muted); font-size: 12px; }
 .panel-more-bar .link { font-size: 12px; }
 .group-chain-nodes { padding: 4px 6px 6px; border-top: 1px solid var(--border); }
-.chain-node-row { display: flex; align-items: stretch; }
+.chain-node-row { display: flex; align-items: stretch; min-width: 0; }
 .chain-node-row.cancelled .chain-node-item { opacity: .66; }
-.guide { position: relative; flex: none; width: 14px; }
-.guide.open::before { content: ""; position: absolute; top: 0; bottom: 0; left: 6px; border-left: 1.5px solid var(--border-strong); }
+/* Deep branch guides are decorative; reserve room for the actual task. */
+.chain-indent { display: flex; flex: 0 1 auto; min-width: 0; max-width: min(26%, 140px); }
+.guide { position: relative; flex: 0 1 14px; width: 14px; min-width: 0; }
+.guide.open::before { content: ""; position: absolute; top: 0; bottom: 0; left: 50%; border-left: 1.5px solid var(--border-strong); }
 .branch-join { position: relative; flex: none; width: 14px; }
 .branch-join::before { content: ""; position: absolute; top: 0; bottom: 0; left: 6px; border-left: 1.5px solid var(--border-strong); }
 .branch-join.last::before { bottom: 50%; }

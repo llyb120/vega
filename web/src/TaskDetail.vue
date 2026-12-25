@@ -1169,7 +1169,10 @@ async function runScheduleAction(action) {
   </article>
 </template>
 <style scoped>
-.task-detail { display: flex; flex-direction: column; gap: 16px; min-height: 100%; padding: 20px 24px 0; outline: none; overflow-wrap: break-word; }
+.task-detail { display: flex; flex-direction: column; gap: 16px; min-width: 0; max-width: 100%; min-height: 100%; padding: 20px 24px 0; outline: none; overflow-wrap: anywhere; }
+/* Allow prose and long identifiers to wrap while the existing Markdown table
+ * and code block keep their own horizontal scrollers. */
+.task-detail :deep(.markdown-body) { min-width: 0; overflow-wrap: anywhere; }
 .task-detail.browser-mode { flex: 1 1 0; height: 100%; min-height: 400px; padding: 0; gap: 0; overflow: hidden; }
 .task-detail:not(:has(> .detail-foot button, > .detail-foot .hint)) { padding-bottom: 20px; }
 .task-detail.browser-mode:not(:has(> .detail-foot button, > .detail-foot .hint)) { padding-bottom: 0; }
@@ -1190,9 +1193,10 @@ async function runScheduleAction(action) {
 .task-browser-pane { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .detail-back { align-self: flex-start; margin: -4px 0 -4px -8px; color: var(--text-2); }
 .task-detail.browser-mode .detail-back { margin: 0 0 0 -6px; }
-.detail-head { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.detail-head { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .detail-title { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.4; }
-.detail-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.detail-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.detail-badges > .badge { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .detail-time { margin-left: auto; color: var(--muted); font-size: 12px; }
 .detail-note { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
 .handoff-note { align-items: flex-start; }
@@ -1213,7 +1217,7 @@ async function runScheduleAction(action) {
 .attention-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px 16px; border: 1px solid var(--warn-border); border-radius: var(--r-lg); background: var(--warn-soft); }
 .attention-block h3 { display: flex; align-items: center; gap: 6px; color: var(--warn); font-size: 13px; }
 .attention-block textarea { width: 100%; background-color: var(--input-bg, var(--surface)); }
-.detail-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.detail-section { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .detail-section h3 { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: .02em; }
 .plan-count { color: var(--text-2); font-weight: 500; }
 .progress-latest { padding: 10px 12px; border-left: 3px solid var(--accent); border-radius: 0 var(--r-md) var(--r-md) 0; background: var(--accent-softer); line-height: 1.6; }
@@ -1295,6 +1299,8 @@ async function runScheduleAction(action) {
 .meta-checkpoint-body :deep(.markdown-body pre) { overflow-x: auto; max-width: 100%; }
 .detail-foot { position: sticky; bottom: 0; z-index: 1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: auto; margin-inline: -24px; padding: 12px 24px max(12px, env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--border); background: var(--surface); }
 .detail-foot:not(:has(button, .hint)) { display: none; }
+.detail-foot > button { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.detail-foot .hint { min-width: 0; overflow-wrap: anywhere; }
 .detail-foot .spacer { flex: 1; }
 @media (max-width: 767px) {
   .task-detail { padding: 14px 14px 0; gap: 14px; }
