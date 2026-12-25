@@ -71,7 +71,7 @@ test("ChatMessage archiveBase resolves bare screenshots for topic replies, cross
   assert(slice.includes("archiveTaskId"));
 
   const evalArchive = (props: any) =>
-    vm.runInNewContext(setup, { props, computed, ref, filesArchiveBase, taskExportMarkdown: () => "" });
+    vm.runInNewContext(setup, { props, computed, ref, archiveRow: computed(() => props.message.archiveRow), filesArchiveBase, taskExportMarkdown: () => "" });
 
   const shot = "180bb1935d6e412294c774758e5463ca.jpg";
 

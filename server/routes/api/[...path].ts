@@ -74,7 +74,7 @@ import {
   type H3Event,
 } from "h3";
 import { app, employeeLive, type Application } from "../../core/application";
-import { ended, type Employee, type Task } from "../../core/employee";
+import { ended, taskNoticeId, type Employee, type Task } from "../../core/employee";
 import { ATTACHMENT_BYTES, safeFileName, storeAttachments, VIDEO_UPLOAD_MAX_BYTES } from "../../core/attachments";
 import { VIDEO_PREFIX_BYTES } from "../../../shared/transport-stream.js";
 import { attachmentMime, isVideoExtension, isVideoMime, sniffVideoBytes, videoMimeForPath } from "../../core/media";
@@ -1168,7 +1168,7 @@ export default defineEventHandler(async (event) => {
       }
       const displayTask = (task: Task, names?: Map<string, string>) => {
         const creatorId = taskCreator(task, base.ownerId);
-        const view = { ...task, creatorId, creatorName: names?.get(creatorId) || task.group?.requester.name || creatorId, tag: taskTag(task, share) };
+        const view = { ...task, ...(task.status === "waiting" && { waitingNoticeId: taskNoticeId(employee.employeeId, task, "waiting") }), creatorId, creatorName: names?.get(creatorId) || task.group?.requester.name || creatorId, tag: taskTag(task, share) };
         if (view.group && share?.sources.includes(view.group.groupId)) delete view.group;
         return access.mine ? view : sharedTask(view, access.writable, access.browser);
       };
@@ -2637,7 +2637,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
     const profile = await employee.profile();
     check(botAccess(profile, await getShare(store, profile), user).writable, 403, "没有操作权限");
     assert(["approve", "answer", "stop"].includes(String(a.action || "")), "Unsupported control action");
-    return await employee.control({ id: a.id, action: a.action, approved: a.approved, text: a.text, assistChoice: a.assistChoice }, { token: "", name: user.username || "用户" }, true, undefined, { source: "ui_control", actorId: user.id, actorName: user.username });
+    return await employee.control({ id: a.id, action: a.action, approved: a.approved, text: a.text, assistChoice: a.assistChoice, expectedPrompt: a.expectedPrompt }, { token: "", name: user.username || "用户" }, true, undefined, { source: "ui_control", actorId: user.id, actorName: user.username });
   }
   if (op === "send") {
     check(user.role !== "viewer", 403, "只读账号不能发送消息");

@@ -95,7 +95,8 @@ import {
   extractMarkdownImageUrls,
   inferAssistFromText,
   looksLikePartialDeliveryOption,
-  resolveAssistChoice,
+  LEGACY_SETTLE_CHOICE as SETTLE_CHOICE,
+  assistPromptKey, resolveAssistChoice,
   type ChoiceReceipt,
   resolveCredentialFields,
   safeExternalUrl,
@@ -1206,8 +1207,6 @@ function reviewWaiting(missing: string[], hasDraft: boolean, repeated = false, q
     quiet ? "尚未交付，无需回复。可在任务详情重新核查或补充信息。" : "尚未交付。可补充新要求。"].join("\n\n");
 }
 
-const SETTLE_CHOICE =
-  "请选择：1) 接受当前已有结论作为最终交付；2) 说明仍需继续的具体步骤。回复前不会自动恢复执行。";
 const settleAssist = (title: string): TaskAssist => ({
   kind: "choice",
   title,
@@ -4223,12 +4222,19 @@ export class Employee {
         ? await loadRows(this.store, this.employeeId, await this.profile(), { settleTaskId }) as EmployeeState
         : await this.state();
       const prevStatuses = new Map((s.tasks || []).map((t) => [t.id, t.status]));
+      const prevWaiting = new Map((s.tasks || []).filter(t => t.status === "waiting")
+        .map(t => [t.id, JSON.stringify([t.waiting, t.waitingAssist])]));
+
       const value = await fn(s);
       for (const task of s.tasks || []) {
         const prev = prevStatuses.get(task.id);
         if (prev && prev !== task.status && ["done", "failed", "waiting", "approval"].includes(task.status)) {
           if (task.status === "waiting" || task.status === "approval") task.attentionSeq = (task.attentionSeq || 0) + 1;
           transitions.push({ task: { ...task }, prevStatus: prev });
+        } else if (prev === "waiting" && task.status === "waiting" &&
+            prevWaiting.get(task.id) !== JSON.stringify([task.waiting, task.waitingAssist])) {
+          // A changed question must never inherit an already-rendered notice.
+          task.attentionSeq = (task.attentionSeq || 0) + 1;
         }
       }
       await this.save(s);
@@ -4272,6 +4278,7 @@ export class Employee {
       const task = row.task as Task;
       const before = JSON.stringify(task);
       const prevStatus = task.status;
+      const prevQuestion = prevStatus === "waiting" ? JSON.stringify([task.waiting, task.waitingAssist]) : undefined;
       const prevNextCheckAt = task.nextCheckAt;
       const prevWorkspaceWait = Boolean(task.workspaceWait);
       const prevBackgroundWait = Boolean(task.backgroundWait);
@@ -4279,7 +4286,8 @@ export class Employee {
       const prevBackoffYield = Boolean(task.backoffYield);
       const prevGroupId = task.group?.groupId || "";
       const value = await fn(task);
-      if (task.status !== prevStatus && (task.status === "waiting" || task.status === "approval"))
+      if ((task.status !== prevStatus && (task.status === "waiting" || task.status === "approval")) ||
+          (task.status === "waiting" && prevStatus === "waiting" && prevQuestion !== JSON.stringify([task.waiting, task.waitingAssist])))
         task.attentionSeq = (task.attentionSeq || 0) + 1;
       const after = JSON.stringify(task);
       if (after !== before) {
@@ -8354,6 +8362,12 @@ export class Employee {
           if (a.runningOnly && t.status !== "running") return {ok:false, status:t.status};
           if (t.status === "sealed")
             assert(["stop", "remove", "rename_chain"].includes(a.action), SEALED_MESSAGE);
+          // Bound UI replies must be fenced before special answer-to-stop/review
+          // handling as well as the ordinary answer path below.
+          if (a.action === "answer" && a.expectedPrompt !== undefined) {
+            assert(t.id === a.id && t.status === "waiting" && a.expectedPrompt === assistPromptKey(t),
+              "问题已变化，请刷新当前任务");
+          }
           // Resolve a standalone human instruction only on the current held
           // draft. Editing the report or asking to skip review never approves it.
           const closeReview = a.assistChoice === undefined && (a.action === "answer" || a.action === "resume") && (t.status === "waiting" || t.status === "review_paused") &&
@@ -8711,10 +8725,13 @@ export class Employee {
                 typeof a.text === "string" && a.text.trim(),
                 "Answer required",
               );
+              if (a.expectedPrompt !== undefined) {
+                assert(t.id === a.id && a.expectedPrompt === assistPromptKey(t), "问题已变化，请刷新当前任务");
+              }
               const chosen = a.assistChoice !== undefined ? resolveAssistChoice(t, a.assistChoice) : undefined;
               const answerText: string = chosen?.text ?? a.text.trim();
-              const noticeId = chosen ? taskNoticeId(this.employeeId, t, "waiting") : undefined;
-              const question = chosen ? t.waiting : undefined;
+              const noticeId = chosen || a.expectedPrompt !== undefined ? taskNoticeId(this.employeeId, t, "waiting") : undefined;
+              const question = noticeId ? t.waiting : undefined;
               if (chosen) t.lastAssistChoice = chosen.receipt;
               else delete t.lastAssistChoice;
               const commandText = chosen ? chosen.single?.value || chosen.single?.label : answerText;
@@ -11959,7 +11976,7 @@ export class Employee {
           role: "assistant",
           ...versionNotice(receipt?.text ?? ("**" + (adviserFailure ? "系统校验中断" : task.group ? "需要处理" : "需要你处理") + "**\n\n" + body), version),
           ...(held && { interimVersion: held.version, progress: true }),
-          ...(decision && { decisionSeq: task.attentionSeq }),
+          ...(task.status === "waiting" && { decisionSeq: task.attentionSeq }),
           ...(receipt && { deliveryQuality: receipt.partial ? "partial" : "full", ...(task.deliveryReviewStatus && { deliveryReviewStatus: task.deliveryReviewStatus }) }),
           ...(receipt?.inlineReport && !repeatDelivered && { inlineReport: receipt.inlineReport }),
           quote,

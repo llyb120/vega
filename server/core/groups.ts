@@ -6,7 +6,7 @@ import { filterRetiredRows, modelHistoryMessage, modelHistoryRows, retiredContex
 import { interimDisplay, currentInterim } from "./interim-delivery";
 import { alignmentEnabled, requirementView } from "./requirement-alignment";
 import type { Engine } from "./engine";
-import { ended, isScheduleTemplate, type Employee, type GroupAuthor, type Task, type TaskGroup } from "./employee";
+import { ended, isScheduleTemplate, taskNoticeId, type Employee, type GroupAuthor, type Task, type TaskGroup } from "./employee";
 import { check } from "./auth";
 import { isUnreadMessage, type Message, type Session } from "./store";
 import { nameKey, parseMentions } from "./names";
@@ -1282,6 +1282,7 @@ export class Groups {
     return this.canControlTask(viewer) && (mine || (task.group?.requester.kind === "user" && task.group.requester.id === viewer.id));
   }
   private taskView(
+    employeeId: string,
     task: Task,
     viewer: Viewer,
     mine: boolean,
@@ -1307,6 +1308,7 @@ export class Groups {
     const displayTask = sanitizeTaskForDisplay(requirementView(task, false));
     return {
       ...(mine ? displayTask : Object.fromEntries(shared.filter((key) => key in displayTask).map((key) => [key, displayTask[key]]))),
+      ...(task.status === "waiting" && { waitingNoticeId: taskNoticeId(employeeId, task, "waiting") }),
       ...(!mine && canApprove && task.deliveryVersions?.length && { deliveryVersions: task.deliveryVersions }),
       ...(!mine && canApprove && task.status === "stopped" && task.reviewHold?.refs.length &&
         task.reviewHold.session === task.workSession && task.reviewHold.revision === (task.revision || 0) && { hasReviewDraft: true }),
@@ -1358,6 +1360,7 @@ export class Groups {
     const access = await this.taskAccess(viewer, groupId, employeeId, taskId);
     const project = await interimDisplay(this.store, [access.task]);
     const view = this.taskView(
+      employeeId,
       project(access.task, employeeId),
       viewer,
       access.mine,
@@ -1405,7 +1408,7 @@ export class Groups {
     }
     const name = (await this.userRows([viewer.id])).get(viewer.id)?.name || "用户";
     return await employee.control(
-      { id: taskId, action: input.action, text: input.text, ...(input.action === "answer" && input.assistChoice !== undefined ? { assistChoice: input.assistChoice } : {}), ...(input.action === "annotate" ? { review: input.review } : {}), chainTitle: input.chainTitle, approved: input.approved, confirmed: input.confirmed, manual: input.manual },
+      { id: taskId, action: input.action, text: input.text, ...(input.action === "answer" && input.assistChoice !== undefined ? { assistChoice: input.assistChoice } : {}), ...(input.action === "answer" && input.expectedPrompt !== undefined ? { expectedPrompt: input.expectedPrompt } : {}), ...(input.action === "annotate" ? { review: input.review } : {}), chainTitle: input.chainTitle, approved: input.approved, confirmed: input.confirmed, manual: input.manual },
       { token: "", name },
       false,
       undefined,
@@ -1440,6 +1443,7 @@ export class Groups {
       const selectedDone = done.filter((t) => keptSet.has(t) || (!!t.chainId && activeChains.has(t.chainId)));
       const tasks = [...open, ...selectedDone].map((task) =>
         this.taskView(
+          person.id,
           project(task, person.id),
           viewer,
           mine,
@@ -1479,6 +1483,7 @@ export class Groups {
       const mine = person.ownerId === viewer.id;
       entries.push({
         task: this.taskView(
+          person.id,
           task,
           viewer,
           mine,

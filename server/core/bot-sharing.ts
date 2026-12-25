@@ -559,7 +559,7 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
   const reviewable = writable && (task.status === "waiting" || task.status === "review_paused") &&
     task.unverifiedDraftVersion && draft?.kind === "draft" && draft.unverifiedVersion === task.unverifiedDraftVersion;
   const fields = [
-    "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "attentionSeq",
+    "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "attentionSeq", "waitingNoticeId", "partialReviewRequired",
     "partialDelivery", "partialOfferVersion", "unverifiedDraftVersion", "deliveryQuality", "caveats", "progress", "plan", "result",
     "completion", "summary", "checkpoint", "error", "deliverableFiles", "deliverable", "preview", "artifactReviews", "chainId",
     "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle", "schedule", "scheduleTemplateId", "runSeq", "silent",

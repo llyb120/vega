@@ -367,7 +367,8 @@ test("only unlinked or ambiguous quotes fall back to contextual task search", as
     ];
     const prompts: string[] = [];
     f.engine.providers.chat = async (_model, _system, messages) => {
-      prompts.push(messages.findLast(m => m.role === "user")!.text!);
+      // Identical routing context may retain its prior dynamic anchor for cache reuse.
+      prompts.push(messages.findLast(m => m.runtime === "dynamic")!.text!);
       return { role: "assistant", text: "先回答，不自动执行。" };
     };
     for (const source of sources) {
@@ -394,7 +395,8 @@ test("quoting a task does not execute a question or override an explicit request
     const quote = await f.store.quote(f.chat.id, source.seq!);
     let calls = 0;
     f.engine.providers.chat = async (_model, _system, messages) => {
-      const input = messages.findLast(m => m.role === "user")!.text!;
+      // The newest user message is not necessarily the host routing context.
+      const input = messages.findLast(m => m.runtime === "dynamic")!.text!;
       assert.equal(JSON.parse(input.split("[本次引用关联任务] ")[1].split("\n")[0]).id, first.id);
       if (calls++ === 1) return call("stop-other", "employee", { action: "stop", id: second.id });
       return { role: "assistant", text: "已了解。" };

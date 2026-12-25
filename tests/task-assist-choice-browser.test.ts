@@ -27,7 +27,7 @@ test("task details and work panel post readable choices with stable keys on narr
         const out=document.getElementById("result");
         (async()=>{
           const key="continue_on_f2cf3a2", label="以新基线继续原任务";
-          const task={id:"task-7",text:"修复预览",status:"waiting",waiting:"是否切换基线？",attentionSeq:3,createdAt:100,waitingAssist:{
+          const task={id:"task-7",text:"修复预览",status:"waiting",waiting:"是否切换基线？",attentionSeq:3,waitingNoticeId:"n",createdAt:100,waitingAssist:{
             kind:"choice",capturedAt:123,options:[{label,value:key},{label:"保持原基线",value:"hold"}]}};
           const calls=[],errors=[];let app;
           async function mount(component,props){app?.unmount();app=createApp({render:()=>h(component,props)});
@@ -38,7 +38,7 @@ test("task details and work panel post readable choices with stable keys on narr
           await mount(TaskAssistCard,{task,onSubmit:payload=>calls.push(payload)});
           await tap(label);await tap("确认选择并继续");
           await mount(WorkPanel,{attention:[task],act:(target,action,payload)=>{check(target.id===task.id&&action==="answer","wrong control");calls.push(payload);return true;}});
-          await tap(label);
+          await tap(label);await tap("确认选择并继续");
           check(calls.length===2,"missing submits: "+calls.length);
           for(const c of calls){check(c.text===label && c.assistChoice.taskId===task.id && c.assistChoice.refs[0].key===key,"raw or unbound reply");}
           const decisionCalls=[];
@@ -48,19 +48,84 @@ test("task details and work panel post readable choices with stable keys on narr
             tasks:[{id:task.id,status:"waiting",title:"修复预览"}]},tasks:[decision],taskStatus:{[task.id]:"waiting"},
             name:"审查员",employeeId:"e",canAnswer:true,reportApi:async(...args)=>{decisionCalls.push(args);}};
           await mount(ChatMessage,props);
-          check(document.querySelectorAll(".chat-decision").length===2,"pending decision absent from chat");
-          await tap(label);
+          check(document.querySelectorAll(".assist-option").length===2,"pending decision absent from chat");
+          await tap(label);await tap("确认选择并继续");
           check(decisionCalls.length===1 && decisionCalls[0][0]==="/employees/e/control" && decisionCalls[0][1]==="POST" &&
             decisionCalls[0][2].action==="answer" && decisionCalls[0][2].assistChoice.prompt==="attention:3:123" &&
             decisionCalls[0][2].assistChoice.refs[0].key===key && !getButton(label),"missing, duplicate or unbound chat decision");
-          for(const change of [{canAnswer:false},{tasks:[{...decision,attentionSeq:4}]},{tasks:[{...decision,status:"done"}]},
+          for(const change of [{canAnswer:false},{tasks:[{...decision,attentionSeq:4,waitingNoticeId:"next-question"}]},{tasks:[{...decision,status:"done"}]},
             {groupId:"g",tasks:[{...decision,canApprove:false}]},{groupId:"g",tasks:[{...decision,employeeId:"other"}]}]){
             await mount(ChatMessage,{...props,...change});
-            check(!document.querySelector(".chat-decision"),"unauthorized or stale chat decision");
+            check(!document.querySelector(".assist-option"),"unauthorized or stale chat decision");
           }
           await mount(ChatMessage,{...props,groupId:"g"});
-          await tap("保持原基线");
+          await tap("保持原基线");await tap("确认选择并继续");
           check(decisionCalls[1][0]==="/groups/g/tasks/e/task-7" && decisionCalls[1][2].text==="保持原基线","wrong group decision");
+          const mixed={...task,waiting:"请选择前端构建口径，已核对分支与版本。",waitingAssist:{kind:"choice",capturedAt:123,options:[
+            {label:"前端只看 develop",value:"develop"},
+            {label:"构建消费别的仓库/分支",value:"other",needsDetail:true},
+            {label:"需要我新建前端 dev 分支",value:"dev",needsDetail:true}
+          ]}};
+          const mixedCalls=[];
+          const mixProps={...props,message:{...props.message,text:mixed.waiting,decisionSeq:undefined},tasks:[mixed],reportApi:async(path,method,payload)=>mixedCalls.push(payload)};
+          const note=async value=>{const area=document.querySelector(".assist-submit-form textarea");check(area,"missing explanation");area.value=value;area.dispatchEvent(new Event("input",{bubbles:true}));await nextTick();};
+          for(const [view,input] of [
+            [TaskDetail,{task:mixed,act:(a,p)=>{mixedCalls.push(p);return true;}}],
+            [WorkPanel,{attention:[mixed],act:(t,a,p)=>{mixedCalls.push(p);return true;}}],
+            [ChatMessage,mixProps]
+          ]){
+            await mount(view,input);
+            check(document.querySelectorAll(".assist-option").length===3,"mixed choices hidden");
+            check([...document.querySelectorAll(".assist-option")].every(b=>b.getBoundingClientRect().right<=innerWidth+1),"options overflow");
+            const prior=mixedCalls.length;
+            await tap("构建消费别的仓库/分支需补充说明");
+            await tap("确认选择并继续");
+            check(mixedCalls.length===prior && document.querySelector(".assist-submit-form .error"),"required note bypass");
+            await note("另一个仓库的 release 分支");await tap("确认选择并继续");
+            const reply=mixedCalls.at(-1);
+            check(mixedCalls.length===prior+1 && reply.text.includes("另一个仓库的 release 分支") && reply.assistChoice.refs[0].key==="other" &&
+              reply.expectedPrompt==="attention:3:123","structured reply lost");
+          }
+          await mount(ChatMessage,{...mixProps,message:{...mixProps.message,taskNoticeId:"old"}});
+          check(!document.querySelector(".assist-option"),"older message gained next question");
+          await mount(ChatMessage,{...mixProps,tasks:[{...mixed,canControl:false}]});
+          check(!document.querySelector(".assist-option"),"readonly shared task can answer");
+          const formTask={...task,waiting:"不要接受当前已有结论作为最终交付，请填写排期",waitingAssist:{kind:"form",capturedAt:123,fields:[{key:"branch",label:"分支",required:true,type:"select",options:["master","release"]},
+            {key:"scope",label:"范围",required:true,type:"select",options:["列表","详情"]},
+            {key:"review",label:"确认范围",type:"checkbox",required:true}]}};
+          const formCalls=[];
+          for(const [view,input] of [
+            [TaskDetail,{task:formTask,act:(a,p)=>{formCalls.push(p);return true;}}],
+            [WorkPanel,{attention:[formTask],act:(t,a,p)=>{formCalls.push(p);return true;}}],
+            [ChatMessage,{...props,tasks:[formTask],reportApi:async(path,method,payload)=>formCalls.push(payload)}]
+          ]){
+            await mount(view,input);
+            const selects=[...document.querySelectorAll(".assist-fields select")],checkbox=document.querySelector(".assist-fields input[type=checkbox]");
+            check(selects.length===2&&checkbox&&selects.every(s=>[...s.options].some(o=>o.textContent==="自定义答案")),"custom dropdown absent");
+            const prior=formCalls.length;
+            await tap("提交并继续");check(formCalls.length===prior,"required field bypass");
+            for(const select of selects){select.value="custom";select.dispatchEvent(new Event("change",{bubbles:true}));}checkbox.click();await nextTick();
+            const fields=[...document.querySelectorAll(".assist-custom-field")];
+            check(fields.length===2,"custom answers not independent");
+            await tap("提交并继续");check(formCalls.length===prior&&document.querySelector(".assist-submit-form .error").textContent.includes("自定义答案"),"blank custom answer bypass");
+            for(const [idx, value] of ["develop","全站"].entries()){fields[idx].value=value;fields[idx].dispatchEvent(new Event("input",{bubbles:true}));}
+            await nextTick();await tap("提交并继续");
+            const ans=formCalls.at(-1);
+            check(formCalls.length===prior+1&&ans.text.includes("分支：develop")&&ans.text.includes("范围：全站")&&ans.text.includes("确认范围：是")&&ans.expectedPrompt==="attention:3:123"&&ans.assistChoice.refs.length===0&&ans.assistChoice.fieldValues.scope==="全站","field-only reply lost");
+          }
+          const multi={...task,waitingAssist:{kind:"choice",multiSelect:true,capturedAt:123,options:[{label:"A 版本",value:"a"},{label:"B 版本",value:"b"}]}};
+          const multCalls=[];
+          await mount(ChatMessage,{...props,tasks:[multi],reportApi:async(path,method,payload)=>multCalls.push(payload)});
+          await tap("A 版本");await tap("B 版本");await tap("确认选择并继续");
+          check(multCalls.length===1&&multCalls[0].assistChoice.refs.map(x=>x.key).join(",")==="a,b","multi-select lost");
+          const oldSettle={...task,waiting:"请选择：1) 接受当前已有结论作为最终交付；2) 说明仍需继续的具体步骤。回复前不会自动恢复执行。",
+            waitingAssist:{kind:"choice",capturedAt:123,options:[{label:"接受当前已有结论作为最终交付",value:"1"},
+            {label:"继续完成剩余步骤（需补充说明）",value:"2",needsDetail:true}]}};
+          await mount(ChatMessage,{...props,tasks:[oldSettle]});
+          check(!document.querySelector(".assist-option"),"legacy unaudited settle rendered as normal chat choice");
+          await mount(WorkPanel,{attention:[oldSettle],act:()=>{throw Error("unsafe inline settle");}});
+          check(!document.querySelector(".assist-option")&&!document.querySelector(".attention-card .answer")&&getButton("查看详情并决定部分交付"),
+            "legacy settle must use dedicated task detail");
           const picks=[];
           const beforeTask={groupId:"g",viewerId:"user",quotable:true,pendingGroupChoice:true,name:"成员",
             message:{role:"assistant",author:{kind:"employee",id:"e",name:"成员"},seq:23,groupEvent:"reply",historicalRead:true,

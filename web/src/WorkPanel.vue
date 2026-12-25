@@ -5,6 +5,8 @@ import { liveRead } from "./live-read.js";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import TaskDetail from "./TaskDetail.vue";
+import TaskAssistCard from "./TaskAssistCard.vue";
+import { filesArchiveBase } from "./markdown.js";
 import TaskSearchModal from "./TaskSearchModal.vue";
 import { formatRepeatLabel } from "../../shared/schedule-calendar";
 import {
@@ -24,7 +26,7 @@ import {
 import { buildScheduleAwareGroups } from "./schedule-runs";
 import { taskDisplayTitle } from "./conversation.js";
 import { chainEdgeLabel, chainTasks, groupTasksByChain } from "../../shared/task-chain";
-import { assistChoicePayload, defaultQuickActions, defaultSettingsLabel } from "../../shared/task-assist";
+import { assistPromptKey, inlineTaskAssist, partialTaskAssist, defaultQuickActions, defaultSettingsLabel } from "../../shared/task-assist";
 const PANEL_ENDED_LIMIT = 20;
 const props = defineProps({ continuous: Boolean,
   attention: { type: Array, default: () => [] },
@@ -51,6 +53,20 @@ const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open
 const panelEl = ref(null);
 const answers = ref({}), busy = ref(""), filter = ref("all"), scopeFilter = ref("all"), selectedId = ref(""), fetchedSelected = ref(null), loadingSelected = ref(false), initialTaskView = ref("detail"), toggledChains = ref(new Map()), searchOpen = ref(false);
 let fetchSelectedSeq = 0, summaryAtDetailRead;
+const answeredQuestions = ref(new Map());
+function awaitingCard(task) {
+  return inlineTaskAssist(task) && answeredQuestions.value.get(task.id) !== assistPromptKey(task);
+}
+async function answerCard(task, reply) {
+  if (busy.value || !awaitingCard(task)) return;
+  const question = assistPromptKey(task);
+  busy.value = task.id;
+  try {
+    if (await props.act(task, "answer", reply) === true) {
+      answeredQuestions.value = new Map(answeredQuestions.value).set(task.id, question);
+    }
+  } finally { busy.value = ""; }
+}
 const openTasks = computed(() => [...props.attention, ...props.running, ...props.waiting]);
 const fullAllTasks = computed(() => [...openTasks.value, ...props.history]);
 const searchEntries = computed(() => fullAllTasks.value.map((task) => ({ task })));
@@ -255,7 +271,7 @@ async function run(task, action, replyText) {
   finally { busy.value = ""; }
 }
 function hasPartialDeliveryDecision(task) {
-  return Boolean(task?.partialDelivery || task?.waitingAssist?.options?.some((opt) => opt.partialDelivery));
+  return partialTaskAssist(task);
 }
 function canManualReviewDraft(task) {
   return Boolean(
@@ -266,15 +282,6 @@ function canManualReviewDraft(task) {
     task.canDecideFinalOffer !== false &&
     task.canControl !== false,
   );
-}
-function quickOptions(task) {
-  const assist = task?.waitingAssist;
-  if (!assist?.options?.length || assist.multiSelect || assist.fields?.length || assist.options.length > 4) return [];
-  if (assist.options.some((opt) => opt.needsDetail || opt.partialDelivery)) return [];
-  return assist.options;
-}
-function quickActionsForPanel(task) {
-  return quickOptions(task).length ? [] : defaultQuickActions(task?.waitingAssist).slice(0, 2);
 }
 function openBrowser(task) {
   const browser = task?.waitingAssist?.browser;
@@ -454,21 +461,26 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
               <time>{{ shortTime(group.task.scheduleFiredAt || group.task.createdAt) }}</time>
             </span>
             <button type="button" class="task-title" :title="group.task.text" @click="selectTask(group.task.id)">{{ brief(taskDisplayTitle(group.task)) }}</button>
-            <p class="attention-text" :title="group.task.status === 'approval' ? group.task.approval : group.task.waiting"><strong>{{ group.task.status === 'approval' ? '需要确认' : '需要补充' }}：</strong>{{ brief(group.task.status === 'approval' ? group.task.approval : group.task.waiting, 96) }}</p>
+            <p v-if="!inlineTaskAssist(group.task)" class="attention-text" :title="group.task.status === 'approval' ? group.task.approval : group.task.waiting"><strong>{{ group.task.status === 'approval' ? '需要确认' : '需要补充' }}：</strong>{{ brief(group.task.status === 'approval' ? group.task.approval : group.task.waiting, 96) }}</p>
             <button v-if="!canManualReviewDraft(group.task)" type="button" class="link detail" @click="selectTask(group.task.id)">{{ hasPartialDeliveryDecision(group.task) ? '查看详情并决定部分交付' : '查看详情' }}</button>
-            <div v-if="group.task.status === 'waiting' && group.task.waitingAssist?.images?.length" class="assist-thumb-row">
+            <TaskAssistCard v-if="awaitingCard(group.task)" :task="group.task" compact bind-question :archive-base="filesArchiveBase(employeeId, group.task.id)"
+              :readonly="readonly || group.task.canApprove === false || group.task.canControl === false" :busy="!!busy"
+              :api="api" :employee-id="employeeId" :can-open-browser="canOpenBrowser" :can-submit-credential="canSubmitCredential"
+              @submit="answerCard(group.task, $event)" @open-browser="openBrowser(group.task)"
+              @open-settings="emit('open-settings', $event)" @credential-submitted="emit('credential-submitted', $event)" />
+            <p v-else-if="inlineTaskAssist(group.task)" class="hint" role="status">已回复，等待任务状态更新。</p>
+            <div v-if="!inlineTaskAssist(group.task) && group.task.status === 'waiting' && group.task.waitingAssist?.images?.length" class="assist-thumb-row">
               <button type="button" class="assist-thumb-btn" title="查看详情大图" @click="selectTask(group.task.id)">
                 <img :src="group.task.waitingAssist.images[0].url" :alt="group.task.waitingAssist.images[0].caption || '协助截图'" loading="lazy" decoding="async" />
               </button>
               <span v-if="group.task.waitingAssist.kind === 'qr_login'" class="assist-thumb-note">因时效原因，如扫码失效可前往标签页操作</span>
             </div>
-            <div v-if="group.task.status === 'waiting' && (group.task.waitingAssist?.browser || (group.task.waitingAssist?.settingsRoute && !readonly))" class="assist-panel-links">
+            <div v-if="!inlineTaskAssist(group.task) && group.task.status === 'waiting' && (group.task.waitingAssist?.browser || (group.task.waitingAssist?.settingsRoute && !readonly))" class="assist-panel-links">
               <button v-if="group.task.waitingAssist?.browser && !group.task.execution?.localBrowser && canOpenBrowser" type="button" class="sm" :disabled="!!busy" @click="openBrowser(group.task)"><Icon name="external" :size="13" />前往标签页</button>
               <button v-if="group.task.waitingAssist?.settingsRoute && !readonly" type="button" class="sm" :disabled="!!busy" @click="emit('open-settings', group.task.waitingAssist.settingsRoute)"><Icon name="settings" :size="13" />{{ group.task.waitingAssist.settingsLabel || defaultSettingsLabel(group.task.waitingAssist.settingsRoute) }}</button>
             </div>
-            <div v-if="!readonly && group.task.status === 'waiting' && (quickOptions(group.task).length || defaultQuickActions(group.task.waitingAssist).length || canManualReviewDraft(group.task))" class="assist-panel-choices">
-              <button v-for="(opt, idx) in quickOptions(group.task)" :key="'opt-' + idx" type="button" class="sm" :class="{ primary: opt.recommended }" :disabled="!!busy" @click="run(group.task, 'answer', { text: opt.label, assistChoice: assistChoicePayload(group.task, { selectedOptions: [idx] }) })">{{ opt.label }}</button>
-              <button v-for="(actItem, idx) in quickActionsForPanel(group.task)" :key="'act-' + idx" type="button" class="sm" :class="actItem.tone === 'primary' ? 'primary' : ''" :disabled="!!busy" @click="run(group.task, 'answer', actItem.reply || actItem.label)">{{ actItem.label }}</button>
+            <div v-if="!readonly && group.task.status === 'waiting' && ((!inlineTaskAssist(group.task) && !partialTaskAssist(group.task) && defaultQuickActions(group.task.waitingAssist).length) || canManualReviewDraft(group.task))" class="assist-panel-choices">
+              <button v-for="(actItem, idx) in inlineTaskAssist(group.task) ? [] : defaultQuickActions(group.task.waitingAssist).slice(0, 2)" :key="'act-' + idx" type="button" class="sm" :class="actItem.tone === 'primary' ? 'primary' : ''" :disabled="!!busy" @click="run(group.task, 'answer', actItem.reply || actItem.label)">{{ actItem.label }}</button>
               <button v-if="canManualReviewDraft(group.task)" type="button" class="sm" :disabled="!!busy" @click="selectTask(group.task.id)">人工审核并完成</button>
             </div>
             <div v-if="!readonly && group.task.status === 'approval' && !group.task.partialDelivery" class="actions"><button type="button" class="primary sm" :disabled="!!busy" @click="run(group.task, 'approve')"><Icon name="check" :size="14" />批准执行</button><button type="button" class="sm" :disabled="!!busy" @click="run(group.task, 'reject')">驳回</button></div>
@@ -479,7 +491,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
               </template>
               <span v-else class="hint">需由归属用户录入凭据</span>
             </div>
-            <form v-else-if="!readonly && group.task.status === 'waiting'" class="answer" @submit.prevent="run(group.task, 'answer')"><textarea v-model="answers[group.task.id]" rows="2" maxlength="8000" required :aria-label="'回复：' + group.task.text" placeholder="补充信息后，热心市民会继续处理原任务（Ctrl+Enter 提交）" @keydown="onAnswerKeydown($event, group.task)"></textarea><button class="primary sm" :disabled="!!busy || !answers[group.task.id]?.trim()">回复并继续</button></form>
+            <form v-else-if="!readonly && !inlineTaskAssist(group.task) && !partialTaskAssist(group.task) && group.task.status === 'waiting'" class="answer" @submit.prevent="run(group.task, 'answer')"><textarea v-model="answers[group.task.id]" rows="2" maxlength="8000" required :aria-label="'回复：' + group.task.text" placeholder="补充信息后，热心市民会继续处理原任务（Ctrl+Enter 提交）" @keydown="onAnswerKeydown($event, group.task)"></textarea><button class="primary sm" :disabled="!!busy || !answers[group.task.id]?.trim()">回复并继续</button></form>
           </article>
           <button v-else-if="group.kind === 'single'" type="button" class="task-row" :class="[taskTone(group.task.status), { ended: isEnded(group.task.status) }]" :data-task-id="group.task.id" :title="group.task.text" @click="selectTask(group.task.id)">
             <span class="task-row-head">
