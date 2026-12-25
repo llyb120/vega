@@ -8,11 +8,15 @@ import MessageText from "./MessageText.vue";
 import FileCard from "./FileCard.vue";
 import DeliveryVersions from "./DeliveryVersions.vue";
 import PreviewCard from "./PreviewCard.vue";
+import ArtifactRevisionTag from "./ArtifactRevisionTag.vue";
+import RevisionAssets from "./RevisionAssets.vue";
+import StepRevisionDiff from "./StepRevisionDiff.vue";
+import {stepOutputTimeline} from "../../shared/step-output.js";
 
 const props = defineProps({ stage: Object, current: Boolean, api: Function, employeeId: String });
 defineEmits(["source"]);
 const archive = computed(() => filesArchiveBase(props.employeeId, props.stage.id));
-const detail = shallowRef(null), busy = ref(false), error = ref("");
+const detail = shallowRef(null), busy = ref(false), error = ref(""), diffIndex=ref(-1);
 let request;
 function reset() {
   request?.abort();
@@ -23,6 +27,7 @@ function reset() {
 onBeforeUnmount(reset);
 watch(() => props.stage, () => {
   const opened = busy.value || detail.value;
+  diffIndex.value=-1;
   reset();
   if (opened) void read();
 });
@@ -47,10 +52,17 @@ async function read() {
   }
 }
 const report = computed(() => detail.value && (taskExportMarkdown(detail.value) || detail.value.summary));
-const orderedSteps = computed(() => [...(props.stage.steps || [])].reverse());
+const orderedSteps = computed(() => stepOutputTimeline(props.stage.steps || [],props.stage.id));
+const historical = row=>row.revision>0&&row.revision<row.latestRevision;
+function canDiff(row){return row.output.body&&row.previous?.output?.body;}
+async function toggleDiff(row){
+  diffIndex.value=diffIndex.value===row.output.index?-1:row.output.index;
+  if(diffIndex.value!==-1)await read();
+}
+function prior(row){const step=row.previous.output;return {number:step.index+1,output:{text:stepText(step)}};}
 function stepText(step) {
   const source = detail.value?.stepOutputs?.[step.index];
-  return source && source.step === step.step && source.label === step.label ? source.text : "";
+  return source && source.step === step.step && source.label === step.label && (!step.at || source.at===step.at) && (!step.revisionFamily||source.revisionFamily===step.revisionFamily) ? source.text : "";
 }
 </script>
 
@@ -81,20 +93,24 @@ function stepText(step) {
         <span class="stage-steps-count">共 {{ orderedSteps.length }} 项</span>
       </div>
       <ol class="version-list">
-        <li v-for="step in orderedSteps" :key="step.index" class="version-entry">
+        <li v-for="row in orderedSteps" :key="row.key" class="version-entry" :class="{historical:historical(row),current:!historical(row)}">
           <div class="step-row-head">
-            <span class="step-number">产物 {{ (step.index ?? 0) + 1 }}</span>
-            <span v-if="step.step" class="kind">第 {{ step.step }} 步</span>
-            <strong v-if="step.title || step.label">{{ step.title || step.label }}</strong>
-            <time v-if="step.at" class="step-time" :title="formatBeijing(step.at)">{{ shortTime(step.at) }}</time>
+            <span class="step-number">产物 {{ (row.output.index ?? 0) + 1 }}</span>
+            <ArtifactRevisionTag :revision="row.revision" :latest-revision="row.latestRevision" />
+            <span v-if="row.output.step" class="kind">第 {{ row.output.step }} 步</span>
+            <strong v-if="row.output.title || row.output.label">{{ row.output.title || row.output.label }}</strong>
+            <time v-if="row.output.at" class="step-time" :title="formatBeijing(row.output.at)">{{ shortTime(row.output.at) }}</time>
+            <small v-if="Number.isSafeInteger(row.output.bodyChars)" class="step-chars">正文 {{ row.output.bodyChars.toLocaleString() }} 字符</small>
           </div>
-          <details v-if="step.body" @toggle="$event.target.open && read()">
+          <details v-if="row.output.body" @toggle="$event.target.open && read()">
             <summary>查看步骤正文</summary>
-            <MessageText v-if="stepText(step)" :text="stepText(step)" report :archive-base="archive" />
+            <MessageText v-if="stepText(row.output)" :text="stepText(row.output)" report :archive-base="archive" />
             <p v-else-if="detail">步骤内容已更新，请查看原任务。</p>
           </details>
-          <PreviewCard v-if="step.preview" :preview="step.preview" />
-          <FileCard v-for="file in step.files" :key="file.blobId || file.url" :file="file" />
+          <button v-if="canDiff(row)" type="button" class="sm ghost" :aria-expanded="diffIndex===row.output.index" @click="toggleDiff(row)">{{diffIndex===row.output.index?'收起对比':'与上一版对比'}}</button>
+          <StepRevisionDiff v-if="diffIndex===row.output.index && detail && stepText(row.output)&&prior(row).output.text" :previous="prior(row)" :number="row.output.index+1" :text="stepText(row.output)" />
+          <p v-else-if="diffIndex===row.output.index&&detail">对应版本已更新，请查看原任务。</p>
+          <RevisionAssets :files="row.output.files" :preview="row.output.preview" :historical="historical(row)" />
         </li>
       </ol>
     </div>
@@ -122,7 +138,10 @@ header .link { margin-left: auto; }
 .version-entry { position: relative; margin-left: 4px; padding: 0 0 11px 14px; border-left: 1px solid var(--border-strong); min-width: 0; }
 .version-entry:last-child { border-left-color: transparent; padding-bottom: 0; }
 .version-entry::before { content: ""; position: absolute; top: 7px; left: -4px; width: 7px; height: 7px; border: 1px solid var(--border-strong); border-radius: 50%; background: var(--surface); }
-.version-entry:first-child::before { border-color: var(--accent); background: var(--accent); }
+.version-entry.current::before { border-color: var(--accent); background: var(--accent); }
+.version-entry.historical { padding-bottom:8px; }
+.version-entry.historical .step-row-head :is(.step-number,strong){color:var(--text-2);font-weight:500;}
+.step-chars { font-size:11px;color:var(--text-2); }
 .step-number { color: var(--accent-text); font: 600 12px var(--mono); }
 summary { cursor: pointer; color: var(--accent-text); margin-top: 4px; }
 p { color: var(--text-2); margin: 6px 0 0; }

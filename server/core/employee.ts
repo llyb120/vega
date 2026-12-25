@@ -26,14 +26,16 @@ import { outsideTransaction } from "./db";
 import { trackGapStatus } from "./review-gaps";
 import { backgroundResultText, type TaskSuspension } from "./background-result";
 import { join, resolve, posix, win32 } from "node:path";
-import { realpath } from "node:fs/promises";
+import { realpath, readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { taskTabsFinished } from "./task-browser-tabs";
 import { completionSummary, STEP_OUTPUT_RULE } from "./public-tools";
+import { assertRevisionImages, materializeRevision, readRevisionPage, revisionKey } from "./artifact-revision";
 import { fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { archiveTasks, deletedTasks, dmDispatchReceipt, dmSourceSeq, updateBusinessLink } from "./task-routing";
-import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory } from "./retired-task-history";
-import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRef } from "./previews";
+import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory, deliveryOwnerBinding } from "./retired-task-history";
+import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRecord, type PreviewRef } from "./previews";
+import { createPreviewManifest, verifyArchivedPreviewManifest, type PreviewManifest } from "./stage-preview-manifest";
 import { choicePrompt, deliveryChoice, deliveryQuestions, questionNotice } from "./delivery-questions";
 import {
   buildHistoryVersionMessage,
@@ -41,7 +43,7 @@ import {
   deliveryFinalNoticeId,
   deliveryHistoryNoticeId,
   readDeliveryVersion,
-  readReviewRetryProposal, restoreReviewRetry, REVIEW_RETRY_KIND, type ReviewRetryPointer,
+  readReviewRetryProposal, restoreReviewRetry, loadRevisionBase, restoreRevisionMaterial, reportFrame, REVIEW_RETRY_KIND, type ReviewRetryPointer,
   removeDeliveryVersions,
   saveDeliveryVersion,
   versionNotice,
@@ -1425,6 +1427,21 @@ function findPhaseAuditContradictions(
 }
 // Bind a notification to a durable event, independent of wording, transport
 // retries or the wall clock of the sender. Recurring children have their own id.
+// Scoped editing material, never old proof or approval.
+function stepRevisionFamily(employee:string,task:Task,session:string,step:number,label:string,generation?:string){
+  return revisionKey(["step-output-family",employee,task.id,deliveryOwnerBinding(task.owner?.token),task.group?.groupId,session,generation,task.runSeq,task.cycleBoundarySeq,step,label]);
+}
+function sameStepFamily(employee:string,task:Task,session:string,step:number,label:string,generation:string|undefined,item:Obj){
+  return item.session===session&&item.step===step&&item.explicitLabel===true&&item.label===label&&item.generation===generation&&
+    item.runSeq===task.runSeq&&item.cycleBoundarySeq===task.cycleBoundarySeq&&(!item.revisionFamily||item.revisionFamily===stepRevisionFamily(employee,task,session,step,label,generation));
+}
+function stageRevisionCandidate(employee:string,task:Task,session:string,step:number,label:string,generation?:string):Obj|undefined{
+  return (task.stepOutputs||[]).findLast((item:Obj)=>sameStepFamily(employee,task,session,step,label,generation,item));
+}
+function stageRevisionBase(employee:string,task:Task,item:Obj|undefined,generation?:string){
+  return item?revisionKey(["step-output",stepRevisionFamily(employee,task,item.session,item.step,item.label,generation),item.ref,item.at,item.fingerprint,item.text,
+    (item.files||[]).map((f:FileRef)=>[f.name,f.size,fileRefKey(f)]),item.fileDigests,item.preview?.id,item.previewManifest]):undefined;
+}
 export function taskNoticeId(employeeId: string, task: Partial<Task>, kind: "delivery" | "waiting" | "approval" | "step" | "adviser_failure" | "alignment", step?: { step: number; fingerprint: string; label?: string }) {
   const event = step ? (step.label !== undefined ? [task.revision || 0, step.step, step.fingerprint, step.label] : [task.revision || 0, step.step, step.fingerprint])
     : kind === "adviser_failure" ? [task.revision || 0,task.finishedAt]
@@ -1488,7 +1505,7 @@ const stripCompleteActionSuffix = (step: string) =>
 type OutlineDraft = {
   token: string; scope: string; evidence: string; summary?: string; deliverableRef?: number | number[];
   files?: { name: string; data: Buffer }[]; preview?: CollectedPreview; caveats?: string[];
-  review: Obj[]; missing: string[];
+  review: Obj[]; missing: string[]; revision?:unknown;
 };
 
 // Use the same validation before a paid review and at commit, using the current scope each time.
@@ -2571,7 +2588,8 @@ export class Employee {
     entry: DeliveryVersionEntry,
     opts?: { interimVersion?: string },
   ): Promise<boolean> {
-    const noticeId = deliveryHistoryNoticeId(this.employeeId, task, entry.deliverableId);
+    const family=task.deliveryVersions?.find(v=>v.id===entry.id)?.revisionFamily;
+    const noticeId = deliveryHistoryNoticeId(this.employeeId, task, entry.deliverableId,family);
     return this.upsertNoticeToChat(
       chatSession,
       task,
@@ -2585,8 +2603,9 @@ export class Employee {
     chatSession: string | undefined,
     task: Task,
     deliverableId = "default",
+    revisionFamily?:string,
   ): Promise<boolean> {
-    const noticeId = deliveryHistoryNoticeId(this.employeeId, task, deliverableId);
+    const noticeId = deliveryHistoryNoticeId(this.employeeId, task, deliverableId,revisionFamily);
     return this.upsertNoticeToChat(
       chatSession,
       task,
@@ -2603,12 +2622,28 @@ export class Employee {
     wake: boolean,
   ): Promise<boolean> {
     let posted: boolean;
+    // Compact receipts must retain the exact immutable manifest identity. Never infer it from a different version.
+    const ref=message.deliveryVersion;
+    const manifest=ref&&task.deliveryVersions?.find(v=>v.id===ref.id&&v.number===ref.number&&v.status===ref.status);
+    if(manifest&&ref){
+      const {id,number,status,deliverableId,revisionFamily}=manifest;
+      message={...message,deliveryVersion:{id,number,status,...(deliverableId&&{deliverableId}),...(revisionFamily&&{revisionFamily})}};
+    }
     const useFamilyFinal = Boolean(
       message.delivery &&
       (task.status === "done" || (message.deliveryVersion && isFinalDeliveryVersionStatus(message.deliveryVersion.status))),
     );
+    let family=message.deliveryVersion?.revisionFamily;
+    if(useFamilyFinal&&!message.deliveryVersion&&task.workSession){
+      const cut=await retiredContext(this.store,task.workSession);
+      if(!cut?.whole){
+        const currentFamily=reportFrame(this.employeeId,task,cut?.generation);
+        const latest=task.deliveryVersions?.findLast(v=>v.revisionFamily===currentFamily);
+        if(latest&&isFinalDeliveryVersionStatus(latest.status))family=latest.revisionFamily;
+      }
+    }
     if (useFamilyFinal) {
-      const noticeId = deliveryFinalNoticeId(this.employeeId, task, message.deliveryVersion?.deliverableId);
+      const noticeId = deliveryFinalNoticeId(this.employeeId, task, message.deliveryVersion?.deliverableId,family);
       posted = await this.upsertNoticeToChat(
         chatSession,
         task,
@@ -2636,7 +2671,8 @@ export class Employee {
     } else {
       posted = await this.toChat(chatSession, task.group, message, wake);
     }
-    await this.syncDeliveryHistoryOnSettle(chatSession, task, message.deliveryVersion?.deliverableId);
+    await this.syncDeliveryHistoryOnSettle(chatSession, task, message.deliveryVersion?.deliverableId,family);
+    if(family)await this.syncDeliveryHistoryOnSettle(chatSession,task,message.deliveryVersion?.deliverableId);
     return posted;
   }
   /** The employee owning a task, if any. */
@@ -3567,7 +3603,7 @@ export class Employee {
   }
 
   private async startReport(task: Task, history: Awaited<ReturnType<typeof modelHistoryRows>>,
-      git: GitAuditEvidence | undefined, audit: DeliveryReview, proposal: string, body: string, files?: VersionFiles) {
+      git: GitAuditEvidence | undefined, audit: DeliveryReview, proposal: string, body: string, files?: VersionFiles, expectedBase?:string) {
     return this.updateTask(task.id, async t => {
       audit.assertActive();
       if (t.status !== "running" || !t.workSession || t.workSession !== task.workSession ||
@@ -3575,6 +3611,7 @@ export class Employee {
           t.revision !== task.revision || t.planRevision !== task.planRevision ||
           t.cycleBoundarySeq !== task.cycleBoundarySeq || !await this.mayShowReport(t, history.rows, git) ||
           (await modelHistoryRows(this.store, t.workSession)).revision !== history.revision) return;
+      if(expectedBase!==undefined&&(await loadRevisionBase(this.store,this.employeeId,t))?.id!==expectedBase)return;
       const saved = await saveDeliveryVersion(this.store, this.employeeId, t, proposal, "reviewing", files, body);
       if (saved) return { id: saved.version.id, created: saved.created };
     }, { schedule: false });
@@ -3596,7 +3633,7 @@ export class Employee {
   // report while it runs, but defer attachments until the normal file checks.
   async beginCodingReport(task: Task, args: Obj, audit: DeliveryReview) {
     const sid = task.workSession;
-    if (!sid || args.files?.length || args.preview || args.outlineReviewRetry || !args.evidence?.trim() ||
+    if (!sid || task.deliveryVersions?.some(v=>v.bodyChars!==undefined) || args.revision || args.files?.length || args.preview || args.outlineReviewRetry || !args.evidence?.trim() ||
         !this.planReady(task, audit) || task.supplementPending || task.pendingActionApproval || task.pendingGitDivergence ||
         Array.isArray(args.deliverableRefs) && !args.deliverableRefs.length) return;
     const caveats = validateCaveatsArg(args.caveats);
@@ -5140,6 +5177,29 @@ export class Employee {
       return { value: res };
     }
     const current = await this.authorizeTask(caller, a);
+    if(action==="progress"&&a.readStepOutput!==undefined){
+      assert(current&&caller&&Object.keys(a).every(k=>["action","text","readStepOutput"].includes(k)),"读取阶段产物须单独调用");
+      const req=a.readStepOutput;assert(req&&typeof req==="object"&&Number.isSafeInteger(req.step)&&req.step>=1&&req.step<=(current.plan?.length||0),"读取步骤无效");
+      assert(!req.offset||req.base,"分页读取须绑定首次返回的 base");
+      const label=cleanStepOutputLabelArg(req.label);
+      const session=this.busy.get(current.id)?.session||(current.side==="computer"?current.computerSession:current.workSession);
+      assert(session&&(!execOpts?.sessionId||execOpts.sessionId===session)&&(session===current.workSession||session===current.computerSession),"只能读取当前任务会话");
+      const cut=await retiredContext(this.store,session);
+      assert(!cut?.whole&&!await this.store.object(RETIRED_TASK_HISTORY,current.id),"任务产物已不可用");
+      const prior=stageRevisionCandidate(this.employeeId,current,session,req.step,label,cut?.generation);
+      assert(prior,"当前任务会话没有此名称的阶段产物");
+      const base=stageRevisionBase(this.employeeId,current,prior,cut?.generation)!;
+      assert(req.base===undefined||req.base===base,"版本基线已变化，请从头读取");
+      return {value:{ok:true,...readRevisionPage(base,String(prior.text||""),(prior.files||[]).map((f:FileRef)=>f.name),req.offset),hasPreview:!!prior.preview}};
+    }
+    if(action==="progress"&&a.readReport!==undefined){
+      assert(current&&caller===current.id&&execOpts?.sessionId===current.workSession&&this.busy.get(caller)?.session===current.workSession&&!a.stepOutput&&a.readStepOutput===undefined&&!a.plan&&!a.alignment,"只能在当前执行会话单独读取报告基线");
+      const args=a.readReport;assert(!args.offset||args.base,"分页读取须绑定首次返回的 base");
+      const base=await loadRevisionBase(this.store,this.employeeId,current,args.base);
+      if(!base)return {value:{ok:false,next:"当前任务帧尚无可编辑的独立正文快照；历史混合快照不能作为可编辑基线。"}};
+      return {value:{ok:true,...readRevisionPage(base.id,base.body,base.fileNames,args.offset),hasPreview:base.hasPreview}};
+    }
+
     if (action.startsWith("vault_")) {
       if (action === "vault_list")
         return { value: { entries: await this.vault.list(), tip: VAULT_USAGE } };
@@ -5201,13 +5261,32 @@ export class Employee {
       ref: number;
       text: string;
       fingerprint: string;
+      generation?: string;
+      revisionBase?: string;
+      revisionRequest?: string;
+      fileDigests: Record<string,string>;
+      previewManifest?: PreviewManifest;
       duplicate?: { ref: number; preview?: PreviewRef };
       files: FileRef[];
       preview?: PreviewRef;
     };
     let stagedComplete: StagedComplete | undefined;
     const versionFiles = new VersionFiles();
+    let recoveredRevisionBody:string|undefined;
+    let revisionMaterial:{base:string;family:string;body:string;files:{name:string;data:Buffer}[];preview?:CollectedPreview;source:string;requestKey?:string}|undefined;
+    const readSource=(rows:readonly Message[],ref:unknown,options:Parameters<typeof resolveDeliverable>[2],revision:Obj|undefined)=>{
+      // Editing material is never presented as assistant/tool evidence. Keep only
+      // actual current-window references and require normal independent review.
+      if(revision?.edits&&ref===undefined)return {declared:true,refs:[],texts:[],later:[]} as ReturnType<typeof resolveDeliverable>;
+      return resolveDeliverable(rows,ref,options);
+    };
+
     let preResolvedTexts: { summary: string; completion: string; deliverable: string } | undefined;
+    const revisionHeadCurrent=async (task:Task,allow?:string)=>{
+      if(!revisionMaterial)return true;
+      const live=await loadRevisionBase(this.store,this.employeeId,task);
+      return live?.family===revisionMaterial.family&&(live.id===revisionMaterial.base||live.id===allow&&live.body===revisionMaterial.body);
+    };
     let proposedPartial: { fence: string; caveats: string[]; waived: { index: number; content: string }[]; fileDigests: string[] } | undefined;
     let checkedDelivery: { scope: string; basis: string; refs: string[]; excluded?: Exclusion[]; resolved?: ScopeResolution[]; phaseReceiptAliases?: PhaseReceiptAlias[]; receiptScopeCurrent?: () => Promise<boolean> } | undefined;
     let uncheckedDelivery: { scope: string; receiptScopeCurrent: () => Promise<boolean>; fence?: string; objections: string[]; phaseReceiptAliases?: PhaseReceiptAlias[] } | undefined;
@@ -5280,12 +5359,13 @@ export class Employee {
               const proposal=restored.proposal;
               const rows=(await modelHistoryRows(this.store,pointer.session)).rows;
               const outputs=(current.stepOutputs || []).filter((o:Obj)=>o.session===pointer.session);
-              const cited=resolveDeliverable(rows,proposal.refs,{...deliveryWindow(current),exactRefs:true,
+              const cited=proposal.revisionBody!==undefined&&!proposal.refs.length?{refs:[],texts:[],error:undefined}:resolveDeliverable(rows,proposal.refs,{...deliveryWindow(current),exactRefs:true,
                 confirmEmpty:current.deliverableNeeded?.emptyGuard,stepOutputs:outputs,excludeAuto:outputs.map((o:Obj)=>o.ref)});
               if(cited.error || partialDigest([cited.refs,cited.texts])!==proposal.bodyDigest)
                 return await pauseReviewRetry("上次正文已变化，不能原样恢复。");
               a={action:"complete",text:proposal.evidence,summary:proposal.summary,
                 deliverableRef:proposal.refs,caveats:proposal.caveats,outlineReview:proposal.outlineReview};
+              recoveredRevisionBody=proposal.revisionBody;
               stepFiles=restored.files;preview=undefined;
             }
           }
@@ -5324,8 +5404,10 @@ export class Employee {
             const evidence = draft?.evidence ?? content;
             const summary = draft ? draft.summary : a.summary;
             const deliverableRef = draft ? draft.deliverableRef : a.deliverableRef;
-            const files = draft ? draft.files : (stepFiles.length ? stepFiles : undefined);
-            const collectedPreview = draft ? draft.preview : preview;
+            let files = draft ? draft.files : (stepFiles.length ? stepFiles : undefined);
+            let collectedPreview = draft ? draft.preview : preview;
+            const revision=(draft?.revision ?? a.revision) as Obj|undefined;
+            const citationRef=recoveredRevisionBody!==undefined&&Array.isArray(deliverableRef)&&!deliverableRef.length?undefined:deliverableRef;
             const caveatsCheck = validateCaveatsArg(draft ? draft.caveats : a.caveats);
             const sessionRows = preSessionRows;
             const stepOutputs = (current.stepOutputs || []).filter((output: Obj) => output.session === current.workSession);
@@ -5333,8 +5415,30 @@ export class Employee {
             const planOk = this.planReady(current, execOpts?.deliveryReview);
             const summaryValid = summary === undefined || validDeliverySummary(summary);
             const cited = evidence && planOk
-              ? resolveDeliverable(sessionRows, deliverableRef, { since, sinceSeq, exactRefs: !!execOpts?.deliveryReview, confirmEmpty: current.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs })
+              ? readSource(sessionRows, citationRef, { since, sinceSeq, exactRefs: !!execOpts?.deliveryReview, confirmEmpty: current.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs },recoveredRevisionBody!==undefined&&!citationRef?{edits:[]}:revision)
               : { error: "skip", texts: [] as string[], refs: [] as number[] };
+            if(evidence&&planOk&&!cited.error){
+              const base=await loadRevisionBase(this.store,this.employeeId,current);
+              const source=partialDigest([cited.refs,cited.texts]);
+              if(recoveredRevisionBody!==undefined){
+                assert(base&&base.body===recoveredRevisionBody,"原修订报告已变化");
+                revisionMaterial={base:base.id,family:base.family,body:base.body,files:files||[],preview:collectedPreview,source};
+              } else if(base){
+                const names=(files||[]).map(f=>safeFileName(f.name));
+                assert(new Set(names).size===names.length&&new Set(base.fileNames).size===base.fileNames.length,"产物附件重名，请完整重交并明确区分文件");
+                const scoped={employeeId:this.employeeId,taskId:current.id,ownerId:profileSnapshot!.ownerId};
+                const reqKey=revision?revisionKey([revision,cited.texts,names,(files||[]).map(f=>partialFileDigest(f.data)),collectedPreview&&[collectedPreview.entry,collectedPreview.files.map(f=>[f.relPath,partialFileDigest(f.data)])]]):undefined;
+                const replay=reqKey!==undefined&&reqKey===base.requestKey;
+                const edited=revision?.edits||revision&&deliverableRef===undefined?undefined:cited.texts.join("\n\n");
+                const material=replay?{body:base.body,keepFiles:base.fileNames.filter(n=>!names.includes(n)),keepPreview:base.hasPreview&&!collectedPreview}:
+                  materializeRevision({base:base.id,body:base.body,fileNames:base.fileNames,hasPreview:base.hasPreview},{body:edited,revision,fileNames:names,hasPreview:!!collectedPreview},scoped);
+                await assertRevisionImages(this.store,{...scoped,session:current.workSession!,attachments:current.attachments},base.body,material.body);
+                const inherited=await restoreRevisionMaterial(this.store,base,material.keepFiles,material.keepPreview);
+                files=[...(files||[]),...inherited.files]; collectedPreview=collectedPreview||inherited.preview;
+                assert(files.length<=16&&files.reduce((n,f)=>n+f.data.length,0)<=64*1024*1024,"继承后的附件超过数量或大小限制");
+                revisionMaterial={base:base.id,family:base.family,body:material.body,files,preview:collectedPreview,source,requestKey:reqKey};
+              } else assert(revision===undefined,"当前帧没有可编辑的报告基线，请勿引用历史任务");
+            }
             const { review, outlineError, unchecked } = resolveOutlineReview(a.outlineReview, draft, references);
             const needsReview = (current.outlineReviewRequired || unfinished.length > 0 || prePhaseDescriptors.length > 0) && !review;
             const unmet = unmetRequirements(current, review, sessionRows, !!execOpts?.deliveryReview);
@@ -5366,7 +5470,8 @@ export class Employee {
             );
             const preArchive = { employeeId: this.employeeId, taskId: current.id, ownerId: profileSnapshot!.ownerId };
             const preSummaryRaw = typeof summary === "string" ? summary.trim() : "";
-            const preDeliverableRaw = cited.texts.join("\n\n");
+            const preDeliverableRaw = revisionMaterial?.body ?? cited.texts.join("\n\n");
+            versionFiles.reportBody=preDeliverableRaw; versionFiles.requestKey=revisionMaterial?.requestKey;
             let preResolvedSummary = preSummaryRaw;
             let preResolvedCompletion = evidence;
             let preResolvedDeliverable = preDeliverableRaw;
@@ -5391,7 +5496,7 @@ export class Employee {
                   if (!t.workSession || t.workSession !== current.workSession || t.revision !== current.revision ||
                       t.planRevision !== current.planRevision || t.cycleBoundarySeq !== current.cycleBoundarySeq ||
                       t.group?.groupId !== current.group?.groupId ||
-                      (await modelHistoryRows(this.store, t.workSession)).revision !== preHistory?.revision) return false;
+                      (await modelHistoryRows(this.store, t.workSession)).revision !== preHistory?.revision||!await revisionHeadCurrent(t)) return false;
                   return this.holdDeliveryChoice(s, t, choice, cited.refs,
                     versionText(preResolvedSummary, preResolvedDeliverable, caveatsCheck.caveats, versionFiles), versionFiles);
                 });
@@ -5414,7 +5519,7 @@ export class Employee {
                 // A preview grants no approval and is never a delivery receipt.
                 if (!skipReview && preHistory && (deliverableRaw || versionFiles.files.length) && !replyLengthIssue(current, () => renderedReply))
                   reviewing = await this.startReport(current, preHistory, preGitAudit, execOpts.deliveryReview,
-                    proposal, deliverableRaw || summaryRaw, versionFiles);
+                    proposal, deliverableRaw || summaryRaw, versionFiles,revisionMaterial?.base);
                 const proposalInput: Parameters<DeliveryReview["check"]>[2] = {
                   ...(!proposedPartial && reviewedMemories.length && { memoryCandidates: reviewedMemories.map(({ id, input }) =>
                     ({ id, claim: input.claim, evidence: input.evidence?.slice(0, 400) })) }),
@@ -5517,7 +5622,7 @@ export class Employee {
                     if (t.status !== "running" || t.supplementPending || !t.workSession || t.workSession !== current.workSession ||
                         t.group?.groupId !== current.group?.groupId || t.revision !== current.revision ||
                         t.planRevision !== current.planRevision || t.cycleBoundarySeq !== current.cycleBoundarySeq ||
-                        !(await receiptScopeCurrent())) return undefined;
+                        !(await receiptScopeCurrent()) || !await revisionHeadCurrent(t,reviewing?.id)) return undefined;
                     if (repair) {
                       t.replyRepair = repair;
                       return false;
@@ -5532,7 +5637,7 @@ export class Employee {
                       unavailable ? "unavailable" : "gaps", versionFiles, deliverableRaw || summaryRaw, verdict.missing, false,
                       unavailable && stagedDraft && !collectedPreview ? {
                         fence:stagedDraft.fence, evidence, summary, refs:cited.refs,
-                        bodyDigest:partialDigest([cited.refs,cited.texts]), caveats:caveatsCheck.caveats,
+                        bodyDigest:partialDigest([cited.refs,cited.texts]), ...(revisionMaterial&&{revisionBody:revisionMaterial.body}), caveats:caveatsCheck.caveats,
                         outlineReview:review,
                         fileReviewPaths:(files || []).map(file=>(file as {reviewPath?:string}).reviewPath || null),
                       } : undefined, verdict.phaseReceiptAliases) : undefined;
@@ -5782,23 +5887,84 @@ export class Employee {
         }
         if (output.ref) assert(authored(body), "步骤产物需要本任务会话中模型写出的非空正文；不要猜 ref。可用回执中的 textRef，或删掉 ref 并用 text 提交完整产物。只报进度请省略整个 stepOutput。");
         else assert(source?.calls?.some((call) => call.name === "task_progress" && call.arguments?.stepOutput?.step === output.step), "未指定 ref 时，步骤产物必须与本次 task_progress 在同一条回复");
-        const rawText = output.text ?? body?.text ?? "";
-        assert([...rawText].length <= 64000, "步骤产物正文最多 64000 字，请分开提交");
-        assert(rawText.trim() || stepFiles.length || preview, "步骤产物需要非空文本、文件或静态预览：只更新进度请省略 stepOutput；要交产物请填写 text、paths、preview 或正文 ref。");
-        // External file I/O runs OUTSIDE store.transaction so Db.writer is never blocked by disk writes.
-        const text = await this.store.files.resolveTaskScreenshots({ employeeId: this.employeeId, taskId: current.id, ownerId: profileSnapshot!.ownerId }, rawText);
-        const ref = output.ref ? body!.seq! : source!.seq!;
-        const label = explicitLabel ?? effectivePlan[output.step - 1].content;
-        const fingerprint = createHash("sha256").update(JSON.stringify([
-          text,
-          ...stepFiles.map((file) => [file.name, createHash("sha256").update(file.data).digest("hex")]),
-          ...(preview ? [[preview.title, preview.entry, preview.files.map((f) => [f.relPath, createHash("sha256").update(f.data).digest("hex")])]] : []),
-        ])).digest("hex");
-        const existingOutputs: Obj[] = current.stepOutputs || [];
-        const preDuplicate = existingOutputs.find((item) => item.session === session && item.step === output.step && item.label === label &&
-          (item.fingerprint === fingerprint || (!item.fingerprint && !stepFiles.length && !preview && !item.files?.length && !item.preview && item.text === text)));
-        const files: FileRef[] = [];
-        let previewRef: PreviewRef | undefined = preDuplicate?.preview;
+        let rawText = output.text ?? body?.text ?? "";
+        const supplied=output.text!==undefined||output.ref!==undefined;
+        const label=explicitLabel??effectivePlan[output.step-1].content;
+        assert(!output.revision||explicitLabel,"修订必须填写已有的显式产物 label");
+        const cut=await retiredContext(this.store,session);
+        assert(!cut?.whole&&!await this.store.object(RETIRED_TASK_HISTORY,current.id),"任务产物已不可用");
+        assert(!execOpts?.sessionId||execOpts.sessionId===session,"只能交付当前任务会话");
+        const scope={employeeId:this.employeeId,taskId:current.id,ownerId:profileSnapshot!.ownerId,session,attachments:current.attachments};
+        const prior=explicitLabel?stageRevisionCandidate(this.employeeId,current,session,output.step,label,cut?.generation):undefined;
+        const base=stageRevisionBase(this.employeeId,current,prior,cut?.generation);
+        const hashes=stepFiles.map(f=>[safeFileName(f.name),partialFileDigest(f.data)]);
+        const suppliedManifest=preview?createPreviewManifest(preview):undefined;
+        const previewHash=preview?[preview.title,preview.entry,suppliedManifest!.map(f=>[f.path,f.digest])]:undefined;
+        const request=output.revision&&revisionKey([current.revision||0,output.revision,supplied?rawText:null,hashes,previewHash]);
+        const replay=prior&&request&&prior.revisionRequest===request;
+        const retained:FileRef[]=[];
+        const fileDigests:Record<string,string>={};
+        let retainedPreview:PreviewRef|undefined,retainedManifest:PreviewManifest|undefined;
+        const retainFile=async(item:Obj,f:FileRef)=>{
+          const a=f.url&&this.store.files.parseUrl(f.url);
+          assert(a&&a.parts[0]==="employees"&&a.parts[1]===this.employeeId&&a.parts[2]===current.id&&a.parts[3]==="deliverables"&&a.parts.length===6&&a.parts[5]===f.name,"旧附件不属于当前任务，请重新提供");
+          const expected=(item.fileDigests as Record<string,string>|undefined)?.[fileRefKey(f)];
+          // Old records lacking an independent content digest cannot prove
+          // the bytes are still those published. Explicitly resubmit instead.
+          assert(expected,"旧附件无可验证摘要，请完整重交或明确删除");
+          const source=await this.store.resolveArchiveFileSource(a.path,profileSnapshot!.ownerId);
+          assert(source&&source.size===f.size&&f.size<=(25<<20),"旧附件不可用或超出限制");
+          if(source.kind==="local")assert(await realpath(source.path)===source.path,"旧附件归档路径已变更");
+          const data=source.kind==="local"?await readFile(source.path):Buffer.from(await source.cloud.fs.readFile(source.path));
+          assert(data.length===f.size&&partialFileDigest(data)===expected,"旧附件内容已变，请重新提供");
+          fileDigests[fileRefKey(f)]=expected;
+        };
+        const retainPreview=async(item:Obj)=>{
+          const existing=item.preview as PreviewRef|undefined;
+          const record=existing&&await this.store.object<PreviewRecord>("preview",existing.id);
+          assert(record&&record.taskId===current.id&&record.employeeId===this.employeeId&&record.ownerId===(profileSnapshot!.ownerId||current.owner?.token||"")&&
+            record.groupId===current.group?.groupId&&record.url===existing!.url&&record.entry===existing!.entry&&record.fileCount===existing!.fileCount&&record.totalBytes===existing!.totalBytes,"旧预览已不可用，请重新提交");
+          const manifest=await verifyArchivedPreviewManifest(this.store,record,item.previewManifest);
+          return {existing:existing!,manifest};
+        };
+        if(replay){
+          rawText=prior!.text||"";
+          for(const f of prior!.files||[])await retainFile(prior!,f);
+          if(prior!.preview)await retainPreview(prior!);
+        }else if(prior){
+          const oldFiles=(prior.files||[]) as FileRef[];
+          if(output.revision)assert(new Set(oldFiles.map(f=>f.name)).size===oldFiles.length&&new Set(hashes.map(f=>f[0])).size===hashes.length,"产物附件重名，请完整重交");
+          const material=materializeRevision({base:base!,body:String(prior.text||""),fileNames:oldFiles.map(f=>f.name),hasPreview:!!prior.preview},
+            {body:supplied?rawText:undefined,revision:output.revision,fileNames:hashes.map(f=>f[0]),hasPreview:!!preview},scope);
+          rawText=material.body;
+          for(const f of oldFiles)if(material.keepFiles.includes(f.name)){await retainFile(prior,f);retained.push(f)}
+          if(material.keepPreview){const kept=await retainPreview(prior);retainedPreview=kept.existing;retainedManifest=kept.manifest}
+        }else assert(!output.revision,"修订基线不存在或不属于当前产物，请重新读取");
+        assert([...rawText].length<=64000,"步骤产物正文最多 64000 字");
+        assert(retained.length+stepFiles.length<=16&&retained.reduce((n,f)=>n+f.size,0)+stepFiles.reduce((n,f)=>n+f.data.length,0)<=64*(1<<20),"修订后附件最多16个、64MiB");
+        assert(rawText.trim()||stepFiles.length||preview||retained.length||retainedPreview||replay,"步骤产物需要非空文本、文件或静态预览");
+        const text=await this.store.files.resolveTaskScreenshots(scope,rawText);
+        if(prior)await assertRevisionImages(this.store,scope,String(prior.text||""),text);
+        if(output.revision&&output.ref){const w=deliveryWindow(current);assert((!w.sinceSeq||body!.seq!>w.sinceSeq)&&(!w.since||(body!.at||0)>w.since),"修订正文 ref 必须来自当前任务帧")}
+        if(output.revision)assert(source?.calls?.some(c=>c.name==="task_progress"&&c.arguments?.stepOutput?.step===output.step),"修订必须来自当前 task_progress 调用");
+        const ref=output.revision?source!.seq!:output.ref?body!.seq!:source!.seq!;
+        let fingerprint=replay?prior!.fingerprint:createHash("sha256").update(JSON.stringify([text,...stepFiles.map(f=>[f.name,partialFileDigest(f.data)]),...(previewHash?[previewHash]:[]),
+          ...retained.map(f=>[f.name,fileRefKey(f)]),...(retainedPreview?[retainedPreview.id]:[])])).digest("hex");
+        const existingOutputs:Obj[]=current.stepOutputs||[];
+        const same=(item:Obj)=>item.session===session&&item.step===output.step&&item.label===label&&!!item.explicitLabel===!!explicitLabel&&
+          (item.fingerprint===fingerprint||(!item.fingerprint&&!stepFiles.length&&!preview&&!item.files?.length&&!item.preview&&item.text===text));
+        const unchanged=prior&&!stepFiles.length&&!preview&&text===prior.text&&JSON.stringify(retained.map(fileRefKey))===JSON.stringify((prior.files||[]).map(fileRefKey))&&retainedPreview?.id===prior.preview?.id;
+        let preDuplicate=replay||unchanged?prior:explicitLabel?(prior&&same(prior)?prior:undefined):existingOutputs.find(same);
+        if(preDuplicate&&!replay&&(preview||stepFiles.length)){
+          try{ for(const f of preDuplicate.files||[])await retainFile(preDuplicate,f); if(preDuplicate.preview)await retainPreview(preDuplicate); }
+          catch{
+            // Identical uploaded bytes can repair an unavailable old archive; don't falsely dedupe.
+            fingerprint=revisionKey([fingerprint,"regenerate-archive",preDuplicate.at,preDuplicate.preview?.id,suppliedManifest]);
+            preDuplicate=undefined;
+          }
+        }
+        const files:FileRef[]=[...retained];
+        let previewRef:PreviewRef|undefined=preDuplicate?.preview??retainedPreview;
         if (!preDuplicate) {
           if (!current.schedule?.repeat) {
             assert(existingOutputs.length < 50, "一个任务最多保存 50 条步骤产物");
@@ -5816,7 +5982,8 @@ export class Employee {
             const token = id("step-");
             const path = await this.store.files.write(fileScope, join("deliverables", token, safeName), file.data);
             writtenDeliverables.push({ dir: join(this.store.files.dir(fileScope), "deliverables", token), ownerId: profileSnapshot!.ownerId });
-            files.push({ name: safeName, mime: "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path) });
+            const saved={name:safeName,mime:"application/octet-stream",size:file.data.length,path,url:this.store.files.url(path)};
+            files.push(saved);fileDigests[fileRefKey(saved)]=partialFileDigest(file.data);
           }
           if (preview) {
             previewRef = await materializePreview(this.store, {
@@ -5841,7 +6008,9 @@ export class Employee {
           session,
           ref,
           text,
-          fingerprint,
+          fingerprint,generation:cut?.generation,fileDigests,
+          ...(base&&{revisionBase:base}),...(request&&{revisionRequest:request}),
+          ...(suppliedManifest||retainedManifest?{previewManifest:suppliedManifest||retainedManifest}:{}),
           ...(preDuplicate ? { duplicate: { ref: preDuplicate.ref, preview: preDuplicate.preview } } : {}),
           files,
           preview: previewRef,
@@ -6027,8 +6196,16 @@ export class Employee {
           assert(staged.step > 0 && staged.step <= (t.plan?.length || 0), "stepOutput.step 必须是当前计划的有效步骤序号");
           const label = staged.explicitLabel ? staged.label : t.plan[staged.step - 1].content;
           const outputs: Obj[] = t.stepOutputs ||= [];
-          const duplicate = outputs.find((item) => item.session === staged.session && item.step === staged.step && item.label === label &&
-            (item.fingerprint === staged.fingerprint || (!item.fingerprint && !stepFiles.length && !preview && !item.files?.length && !item.preview && item.text === staged.text)));
+          const cut=await retiredContext(this.store,staged.session);
+          assert(!cut?.whole&&cut?.generation===staged.generation&&!await this.store.object(RETIRED_TASK_HISTORY,t.id)&&(staged.session===t.workSession||staged.session===t.computerSession),"任务会话已变更，请重新读取");
+          const prior=staged.explicitLabel?stageRevisionCandidate(this.employeeId,t,staged.session,staged.step,label,staged.generation):undefined;
+          const family=staged.explicitLabel?stepRevisionFamily(this.employeeId,t,staged.session,staged.step,label,staged.generation):undefined;
+          if(family)assert(stageRevisionBase(this.employeeId,t,prior,staged.generation)===staged.revisionBase,"阶段产物已有新版，请重新读取基线");
+          const same=(item:Obj)=>item.session===staged.session&&item.step===staged.step&&item.label===label&&!!item.explicitLabel===!!staged.explicitLabel&&
+            (item.fingerprint===staged.fingerprint||(!item.fingerprint&&!stepFiles.length&&!preview&&!item.files?.length&&!item.preview&&item.text===staged.text));
+          const duplicate=family?(prior&&(staged.duplicate||same(prior))?prior:undefined):outputs.find(same);
+          // Only update lineage metadata on positively identified legacy records.
+          if(family)for(const item of outputs)if(!item.revisionFamily&&sameStepFamily(this.employeeId,t,staged.session,staged.step,label,staged.generation,item))item.revisionFamily=family;
           let previewRef: PreviewRef | undefined = duplicate?.preview ?? staged.preview;
           if (duplicate && notice) await notifyUnderstanding();
           if (!duplicate) {
@@ -6048,10 +6225,14 @@ export class Employee {
             }
             const outputAt = nextStepOutputAt(now, Math.max(Number(t.lastStepOutputAt || 0), Number(outputs.at(-1)?.at || 0)));
             t.lastStepOutputAt = outputAt;
-            const artifact = { step: staged.step, label, ...(staged.explicitLabel ? { explicitLabel: true as const } : {}), text: staged.text, ...(staged.files.length ? { files: staged.files } : {}), ...(previewRef ? { preview: previewRef } : {}) };
-            outputs.push({ ...artifact, session: staged.session, ref: staged.ref, fingerprint: staged.fingerprint, at: outputAt });
+            const artifact = { step: staged.step, label, ...(staged.explicitLabel ? { explicitLabel: true as const, revisionFamily: family } : {}), text: staged.text, ...(staged.files.length ? { files: staged.files } : {}), ...(previewRef ? { preview: previewRef } : {}) };
+            outputs.push({ ...artifact, session: staged.session, ref: staged.ref, fingerprint: staged.fingerprint, at: outputAt,
+              generation:staged.generation,runSeq:t.runSeq,cycleBoundarySeq:t.cycleBoundarySeq,
+              ...(staged.revisionRequest&&{revisionRequest:staged.revisionRequest}),
+              ...(Object.keys(staged.fileDigests).length&&{fileDigests:staged.fileDigests}),
+              ...(staged.previewManifest&&{previewManifest:staged.previewManifest}) });
             const chatArtifact = { ...artifact, index: outputs.length - 1, at: outputAt };
-            const noticeStep = { step: staged.step, fingerprint: staged.fingerprint, label };
+            const noticeStep = { step: staged.step, fingerprint:family?revisionKey([staged.fingerprint,outputAt]):staged.fingerprint, label };
             const message = notice ? notice + "\n\n" + content : content;
             let posted = false;
             if (chatSession || t.group) {
@@ -6077,7 +6258,7 @@ export class Employee {
           const previewHint = previewRef
             ? " previewUrl 为绑定用户登录态的平台鉴权沙盒预览地址，供已登录用户打开（勿用无登录态浏览器猜测域名访问）；若这是最终交付网页，请在 task_complete.preview 再次提交以挂为主交付产物。"
             : "";
-          return { ok: true, ...(version && { requirementVersion: version.version }), stepOutput: { step: staged.step, ref: duplicate?.ref ?? staged.ref, duplicate: !!duplicate, ...(previewRef ? { previewUrl: previewRef.url } : {}) }, ...reviewHint,
+          return { ok: true, ...(version && { requirementVersion: version.version }), stepOutput: { step: staged.step, ref: duplicate?.ref ?? staged.ref, duplicate: !!duplicate, ...(family&&{base:stageRevisionBase(this.employeeId,t,duplicate||outputs.at(-1),staged.generation)}), ...(previewRef ? { previewUrl: previewRef.url } : {}) }, ...reviewHint,
             next: (duplicate ? "相同产物已交付，本次未重复发送；继续剩余步骤，最终单独调用 task_complete。" : "Step output saved; continue the remaining work, then complete the task separately.") + previewHint + wholesaleOverwriteWarn };
         }
         const settled = !!t.plan?.length && !planUnresolved(t.plan).length;
@@ -6596,7 +6777,7 @@ export class Employee {
                   return { ok: false, code: "outline_review_retry_expired", changedSteps: [...new Set([...outlineSteps(t), ...phaseDescriptors])], next: "复核草稿已失效；按当前任务和计划，用 evidence 和完整 outlineReview 重新交付，不传 outlineReviewRetry。" };
                 }
                 assert(a.text === undefined && a.summary === undefined && a.deliverableRef === undefined &&
-                  a.files === undefined && a.preview === undefined && a.caveats === undefined &&
+                  a.files === undefined && a.preview === undefined && a.caveats === undefined && a.revision===undefined &&
                   Array.isArray(a.outlineReview) && a.outlineReview.length,
                 "复核补交只传 outlineReviewRetry 和缺项 outlineReview；如需修改原交付内容，请完整提交。");
               } else if (run) {
@@ -6607,8 +6788,9 @@ export class Employee {
               const evidence = draft?.evidence ?? content;
               const summary = draft ? draft.summary : a.summary;
               const deliverableRef = draft ? draft.deliverableRef : a.deliverableRef;
-              const files = draft ? draft.files : (stepFiles.length ? stepFiles : undefined);
-              const collectedPreview = draft ? draft.preview : preview;
+              const files = revisionMaterial?.files ?? (draft ? draft.files : (stepFiles.length ? stepFiles : undefined));
+              const collectedPreview = revisionMaterial?.preview ?? (draft ? draft.preview : preview);
+              const revision=(draft?.revision ?? a.revision) as Obj|undefined;
               const caveatsCheck = validateCaveatsArg(draft ? draft.caveats : a.caveats);
               const caveats = caveatsCheck.caveats;
               const caveatsError = caveatsCheck.ok ? "" : (caveatsCheck.error || "caveats 参数无效。");
@@ -6632,7 +6814,15 @@ export class Employee {
               const summaryError = summary !== undefined && !validDeliverySummary(summary)
                 ? `Delivery summary requires 1–${DELIVERY_SUMMARY_MAX} characters; received ${length} (type: ${typeof summary}). 尚未交付：summary须为非空字符串；仅异常过长时需将完整报告放正文。请先填写或精简summary，直接回答问题，保留重要限制与需用户处理事项；完整证据放evidence，不要原样重试或直接截断。`
                 : "";
-              const cited = resolveDeliverable(sessionRows, deliverableRef, { since, sinceSeq, exactRefs: !!execOpts?.deliveryReview, confirmEmpty: t.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs });
+              const citationRef=recoveredRevisionBody!==undefined&&Array.isArray(deliverableRef)&&!deliverableRef.length?undefined:deliverableRef;
+              const cited = readSource(sessionRows, citationRef, { since, sinceSeq, exactRefs: !!execOpts?.deliveryReview, confirmEmpty: t.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs },recoveredRevisionBody!==undefined&&!citationRef?{edits:[]}:revision);
+              if(revisionMaterial){
+                const live=await loadRevisionBase(this.store,this.employeeId,t);
+                assert(!t.supplementPending&&t.revision===current!.revision&&t.planRevision===current!.planRevision&&live?.family===revisionMaterial.family&&
+                  (live.id===revisionMaterial.base||live.id===reviewing?.id&&live.body===revisionMaterial.body)&&
+                  partialDigest([cited.refs,cited.texts])===revisionMaterial.source&&!cited.error,"修订基线或本轮证据已变化，请重新读取");
+                cited.texts=revisionMaterial.body?[revisionMaterial.body]:[];
+              }
               if (cited.error) {
                 // The refusal rolls this transaction back; only this record is kept (see the catch around update).
                 refused = {
@@ -6673,7 +6863,7 @@ export class Employee {
               if (unchecked.length) {
                 // A draft lives only in this run; no rejected delivery is saved or published as a result.
                 const token = run && review ? id("r") : undefined;
-                if (run && token && review) run.outlineDraft = { token, scope: scope(), evidence, summary, deliverableRef, files, preview: collectedPreview, caveats, review, missing: unchecked };
+                if (run && token && review) run.outlineDraft = { token, scope: scope(), evidence, summary, deliverableRef, files:draft?draft.files:(stepFiles.length?stepFiles:undefined), preview:draft?draft.preview:preview, caveats, review, missing: unchecked, revision };
                 return {
                   ok: false, code: "outline_review_incomplete", changedSteps: unchecked,
                   ...(token ? { outlineReviewRetry: token } : {}),

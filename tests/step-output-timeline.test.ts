@@ -77,11 +77,11 @@ test("stepOutputTimeline splits historical same-step records into newest-first i
 
 test("stepOutputTimeline pairs same-step explicitLabel updates across interleaved independent artifacts", () => {
   const outputs = [
-    { step: 5, label: "详版调研报告", explicitLabel: true, at: 1000, text: "# 详版调研报告\n初稿 A" },
-    { step: 5, label: "详版调研报告", explicitLabel: true, at: 1000, text: "# 详版调研报告（v2）\n修订 B" },
-    { step: 5, label: "详版测试用例", explicitLabel: true, at: 2000, text: "# 详版测试用例\n用例 C" },
-    { step: 5, label: "详版改动方案", explicitLabel: true, at: 3000, text: "# 详版改动方案\n方案 D" },
-    { step: 5, label: "详版调研报告", explicitLabel: true, at: 4000, text: "# 详版调研报告（v3）\n定稿 E" },
+    { step: 5, label: "详版调研报告", explicitLabel: true, revisionFamily:"fixture-frame", at: 1000, text: "# 详版调研报告\n初稿 A" },
+    { step: 5, label: "详版调研报告", explicitLabel: true, revisionFamily:"fixture-frame", at: 1000, text: "# 详版调研报告（v2）\n修订 B" },
+    { step: 5, label: "详版测试用例", explicitLabel: true, revisionFamily:"fixture-frame", at: 2000, text: "# 详版测试用例\n用例 C" },
+    { step: 5, label: "详版改动方案", explicitLabel: true, revisionFamily:"fixture-frame", at: 3000, text: "# 详版改动方案\n方案 D" },
+    { step: 5, label: "详版调研报告", explicitLabel: true, revisionFamily:"fixture-frame", at: 4000, text: "# 详版调研报告（v3）\n定稿 E" },
   ];
 
   const entries = stepOutputTimeline(outputs, "t-explicit");
@@ -221,4 +221,17 @@ test("resolveStepOutputIndex and stepSummary preserve index 0, handle recurring 
     1798165000002,
     "subsequent same-millisecond or clock-skew write never reuses evicted timestamps",
   );
+});
+
+test("trusted step families keep mixed publications separate and never pair unbound legacy",()=>{
+  const step=(n:number,revisionFamily?:string)=>({step:2,label:"设计",explicitLabel:true,text:"设计"+n,at:n,revisionFamily});
+  const outputs=[step(1,"a"),step(2,"b"),step(3,"a"),step(4),step(5)];
+  const rows=stepOutputTimeline(outputs,"task");
+  assert.deepEqual(rows.map(r=>[r.number,r.previous?.number,r.revision,r.latestRevision]),[[5,undefined,0,0],[4,undefined,0,0],[3,1,2,2],[2,undefined,0,0],[1,undefined,1,2]]);
+  assert.equal(resolveStepOutputIndex(outputs,{step:2,label:"设计",at:3,revisionFamily:"b"}),-1);
+  assert.equal(stepSummary({stepOutput:{...outputs[0],index:0}}).stepOutput.revisionFamily,"a");
+  const legacy=[{...step(1),legacyRevisionScope:"session-a"},{...step(2),legacyRevisionScope:"session-b"},{...step(3),legacyRevisionScope:"session-a"}];
+  assert.equal(stepOutputTimeline(legacy,"t")[0].previous?.number,1);
+  const raw=[{...step(1),session:"reused"},{...step(2),session:"reused"}];
+  assert.equal(stepOutputTimeline(raw,"t",{cycleBoundaryAt:100})[0].previous,null);
 });

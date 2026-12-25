@@ -1,10 +1,12 @@
 <script setup vapor>
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
+import ArtifactRevisionTag from "./ArtifactRevisionTag.vue";
+import RevisionAssets from "./RevisionAssets.vue";
+import StepRevisionDiff from "./StepRevisionDiff.vue";
 import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
 import MessageText from "./MessageText.vue";
-import { diffDeliveryText } from "./delivery-diff.js";
 import { shortTime } from "./task-status.js";
 import { formatBeijing } from "../../shared/time";
 import { stepOutputTitle } from "../../shared/step-output.js";
@@ -17,6 +19,9 @@ const props = defineProps({
   output: Object,
   title: String,
   number: Number,
+  revision:Number,
+  latestRevision:Number,
+  focused:Boolean,
   previous: Object,
   canDiff: Boolean,
   timeline: Boolean,
@@ -33,10 +38,10 @@ const props = defineProps({
 const emit = defineEmits(["annotate"]);
 const annotateImage = computed(() => (!props.readonly && props.canAnnotate ? (image) => emit("annotate", image) : undefined));
 const displayTitle = computed(() => props.title || stepOutputTitle(props.output));
+const historical=computed(()=>props.revision>0&&props.latestRevision>props.revision);
 const charCount = computed(() => (props.output?.text ? [...props.output.text].length : 0));
 const exportOpen = ref(false), exporting = ref(false), contentOpen = ref(Boolean(props.initiallyOpen)), error = ref(""), exportWrap = ref(null);
 const panelMode = ref(props.initiallyOpen ? "body" : "");
-const pageSize = 120, visibleLines = ref(pageSize);
 const canPreview = computed(() => canPreviewHtml(props.output?.text));
 const ariaLabel = computed(() => {
   if (props.timeline && props.number) {
@@ -44,16 +49,8 @@ const ariaLabel = computed(() => {
   }
   return props.output?.step ? `第 ${props.output.step} 步产物` : "步骤产物";
 });
-const diffResult = computed(() => {
-  if (!props.timeline || panelMode.value !== "diff" || !props.canDiff) return null;
-  const prevText = props.previous?.output?.text;
-  const currText = props.output?.text;
-  if (!prevText || !currText) return null;
-  return diffDeliveryText(prevText, currText);
-});
 
 function toggleMode(mode) {
-  visibleLines.value = pageSize;
   panelMode.value = panelMode.value === mode ? "" : mode;
 }
 
@@ -126,22 +123,20 @@ async function runPreview() {
 </script>
 
 <template>
-  <article v-if="timeline" class="step-output in-timeline" :aria-label="ariaLabel">
+  <article v-if="timeline" class="step-output in-timeline" :class="{historical}" :aria-label="ariaLabel">
     <div class="entry-header">
       <div class="version-identity">
         <span v-if="number" class="version-number">产物 {{ number }}</span>
+        <ArtifactRevisionTag :revision="revision" :latest-revision="latestRevision" />
         <span v-if="output.step" class="step-badge">第 {{ output.step }} 步</span>
         <strong class="step-output-title">{{ displayTitle }}</strong>
       </div>
       <div v-if="output.at || charCount" class="version-meta">
         <time v-if="output.at" :title="formatBeijing(output.at)">{{ shortTime(output.at) }}</time>
-        <span v-if="charCount">{{ charCount.toLocaleString() }} 字符</span>
+        <span v-if="charCount">正文 {{ charCount.toLocaleString() }} 字符</span>
       </div>
     </div>
-    <PreviewCard v-if="output.preview" :preview="output.preview" />
-    <div v-if="output.files?.length" class="step-output-files">
-      <FileCard v-for="(file, index) in output.files" :key="file.url || file.blobId || index" :file="file" :annotate-image="annotateImage" />
-    </div>
+    <RevisionAssets :files="output.files" :preview="output.preview" :historical="historical" :focused="focused" :annotate-image="annotateImage" />
     <div v-if="output.text || canDiff || (!readonly && (canAnnotate || noteCount))" class="version-actions">
       <button v-if="output.text" type="button" class="sm step-toggle-body" :aria-expanded="panelMode === 'body'" @click="toggleMode('body')">
         {{ panelMode === "body" ? "收起内容" : "查看内容" }}
@@ -177,32 +172,7 @@ async function runPreview() {
         <MessageText :annotate-image="annotateImage" :text="output.text" report :archive-base="archiveBase" />
       </div>
     </div>
-    <div v-else-if="panelMode === 'diff' && diffResult && previous" class="version-panel step-output-diff-panel">
-      <div class="diff-summary">
-        <strong>产物 {{ previous.number }} → 产物 {{ number }}</strong>
-        <template v-if="diffResult.changed">
-          <span class="add-count">新增 {{ diffResult.added }} 行</span>
-          <span class="remove-count">删去 {{ diffResult.removed }} 行</span>
-        </template>
-        <span v-else>内容无变化</span>
-      </div>
-      <div v-if="diffResult.changed" class="diff-body">
-        <template v-for="(line, i) in diffResult.rows.slice(0, visibleLines)" :key="i">
-          <div v-if="line.type === 'skip'" class="diff-skip">省略 {{ line.count }} 行相同内容</div>
-          <div v-else :class="['diff-line', line.type]">
-            <span class="line-number" aria-hidden="true">{{ line.oldLine }}</span>
-            <span class="line-number" aria-hidden="true">{{ line.newLine }}</span>
-            <span class="line-sign">{{ line.type === "add" ? "+" : line.type === "remove" ? "−" : "" }}</span>
-            <span class="line-text">
-              <span v-for="(part, j) in line.parts" :key="j" :class="{ changed: part.changed }">{{ part.text }}</span>
-            </span>
-          </div>
-        </template>
-      </div>
-      <button v-if="diffResult.rows.length > visibleLines" type="button" class="sm ghost show-more" @click="visibleLines += pageSize">
-        显示更多变动（还剩 {{ diffResult.rows.length - visibleLines }} 行）
-      </button>
-    </div>
+    <StepRevisionDiff v-else-if="panelMode === 'diff' && canDiff && previous" :previous="previous" :number="number" :text="output.text" />
   </article>
 
   <article v-else class="step-output" :aria-label="ariaLabel">
@@ -236,6 +206,8 @@ async function runPreview() {
 <style scoped>
 .step-output { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); overflow-wrap: anywhere; }
 .step-output.in-timeline { padding: 0; border: 0; border-radius: 0; background: transparent; gap: 6px; }
+.step-output.in-timeline.historical { gap:3px; }
+.step-output.in-timeline.historical .entry-header :is(.version-number,.step-output-title) { color:var(--text-2);font-weight:500; }
 .step-output.in-timeline.targeted { border-radius: var(--r-md); padding: 6px 8px; margin: -6px -8px; background: color-mix(in srgb, var(--accent-soft, #eef4ff) 45%, transparent); outline: 1px solid var(--accent); }
 .step-output-head { display: flex; align-items: center; gap: 6px; color: var(--accent-text); font-size: 12px; font-weight: 600; }
 .step-output-title { font-size: 13px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }

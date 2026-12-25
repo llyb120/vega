@@ -150,6 +150,7 @@ test("server upserts 5 historical drafts in place, tracks updatedAfter sync acro
   const dir = await mkdtemp(join(tmpdir(), "vega-version-fold-srv-"));
   const dbPath = join(dir, "test.sqlite");
   let store = await Store.open(dbPath);
+  await store.put("models.dev",{at:Date.now(),data:{}});
   let engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
   t.after(async () => {
@@ -237,6 +238,8 @@ test("server upserts 5 historical drafts in place, tracks updatedAfter sync acro
   assert.deepEqual(t1Msgs[0].deliveryVersionHistory?.map((v) => v.number), [1, 2, 3, 4, 5]);
   assert.equal(t1Msgs[0].deliveryVersion?.number, 5);
   assert.equal(t1Msgs[0].deliveryVersionSettled, false);
+  const family=t1Msgs[0].deliveryVersion?.revisionFamily;
+  if(family){assert.ok(t1Msgs[0].deliveryVersionHistory?.every(v=>v.revisionFamily===family));assert.notEqual(t2Msgs[0].deliveryVersion?.revisionFamily,family);}
 
   // Incremental sync with ?after=lastSeq&updatedAfter=0 MUST return the updated t1 row (seq 1 <= lastSeq 3)!
   const tailSeq = beforeSettle.at(-1)!.seq!;
@@ -300,6 +303,7 @@ test("server upserts 5 historical drafts in place, tracks updatedAfter sync acro
   assert.equal(syncAfterSettle.messages[0].deliveryVersionSettled, true);
   assert.match(syncAfterSettle.messages[0].text!, /已结算/);
   assert.equal(syncAfterSettle.messages[1].delivery, true);
+  if(family)assert.equal(syncAfterSettle.messages[1].deliveryVersion?.revisionFamily,family);
   assert.match(syncAfterSettle.messages[1].text!, /修订说明/);
 
   // Simulate full restart: close store + engine and reopen SQLite from disk.
@@ -325,6 +329,7 @@ test("server upserts 5 historical drafts in place, tracks updatedAfter sync acro
 test("group chat upserts delivery version history in place with messageUpdated=true, unreadDelta=0, and scoped topic sync", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "vega-version-fold-grp-"));
   const store = await Store.open(join(dir, "test.sqlite"));
+  await store.put("models.dev",{at:Date.now(),data:{}});
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
   t.after(async () => {

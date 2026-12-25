@@ -74,3 +74,18 @@ test("missing ancestors and cycles stop at the known boundary without changing s
   assert.ok(cycle.incomplete);
   assert.deepEqual(cycle.stages.map(s => s.id), ["a", "b"]);
 });
+
+test("stage scope is opaque and old output with missing frame is not guessed",async t=>{
+ const {add,index}=await setup(t);
+ await add("x",1,{cycleBoundaryAt:100,stepOutputs:[
+   {step:1,label:"报告",explicitLabel:true,text:"旧稿",session:"private-session"},
+   {step:1,label:"报告",explicitLabel:true,text:"修订",revisionFamily:"known-family"},
+   {step:1,label:"报告",explicitLabel:true,text:"旧稿2",session:"private-session",cycleBoundaryAt:30},
+ ]});
+ const stage=(await index("x"))!.stages[0];
+ assert.equal(stage.steps[0].legacyRevisionScope,undefined);
+ assert.equal(stage.steps[1].revisionFamily,"known-family");
+ assert.match(stage.steps[2].legacyRevisionScope||"",/^[0-9a-f]{64}$/);
+ assert.equal(stage.steps[1].bodyChars,2);
+ assert.doesNotMatch(JSON.stringify(stage),/private-session|旧稿|修订/);
+});

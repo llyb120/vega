@@ -1,7 +1,7 @@
 <script setup vapor>
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from "vue";
 import { diffDeliveryText } from "./delivery-diff.js";
-import { deliveryVersionKindLabel } from "../../shared/delivery-version-history";
+import { deliveryRevisionRows, deliveryRevisionSize, deliveryVersionKindLabel } from "../../shared/delivery-version-history";
 import { shortTime } from "./task-status.js";
 import { formatBytes } from "./workspace-files.js";
 import Icon from "./Icon.vue";
@@ -45,10 +45,7 @@ const statusLabels = {
   reviewing: "复核中", draft: "待交付", preview: "已核实的编码阶段摘录", gaps: "复核未通过 · 待补证", unavailable: "复核未完成", partial: "阶段稿待确认",
   skipped_by_setting: "已交付·未复核", accepted: "已部分交付", unverified: "已部分交付 · 未复核",
 };
-const rows = computed(() => (props.versions || []).map((version, i, versions) => ({
-  version,
-  previous: versions[i - 1]?.number === version.number - 1 ? versions[i - 1] : null,
-})).reverse());
+const rows = computed(() => deliveryRevisionRows(props.versions || []));
 const panelId = useId(), section = ref(null);
 const selection = shallowRef(null), result = shallowRef(null), error = ref("");
 const bodyModes = ref(readViewPrefs());
@@ -134,14 +131,15 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
       <Icon name="layers" :size="16" /><h3>交付版本</h3><span>共 {{ rows.length }} 版</span>
     </header>
     <ol class="version-list">
-      <li v-for="row in rows" :key="row.version.id" class="version-entry">
+      <li v-for="row in rows" :key="row.version.id" class="version-entry" :class="row.historical ? 'revision-history' : 'revision-primary'">
         <div class="entry-header">
           <div class="version-identity">
             <span class="version-number">V{{ row.version.number }}</span>
+            <span class="revision-tag">{{ row.label }}</span>
             <strong>{{ deliveryVersionKindLabel(row.version.number, row.version.status) }}</strong>
             <span v-if="row.version.status !== 'final'" :class="['version-status', row.version.status]">{{ statusLabels[row.version.status] || '复核状态未知' }}</span>
           </div>
-          <div class="version-meta"><time v-if="row.version.at">{{ shortTime(row.version.at) }}</time><span>{{ row.version.chars.toLocaleString() }} 字符</span></div>
+          <div class="version-meta"><time v-if="row.version.at">{{ shortTime(row.version.at) }}</time><span v-if="deliveryRevisionSize(row.version)">{{ deliveryRevisionSize(row.version) }}</span></div>
         </div>
         <div class="version-actions">
           <button type="button" class="sm" :aria-expanded="expanded(row.version.id, 'body')" :aria-controls="expanded(row.version.id, 'body') ? panelId : undefined" @click="toggle(row, 'body')">
@@ -220,7 +218,14 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
 .version-entry { position: relative; margin-left: 4px; padding: 0 0 13px 15px; border-left: 1px solid var(--border-strong); }
 .version-entry:last-child { border-left-color: transparent; padding-bottom: 0; }
 .version-entry::before { content: ''; position: absolute; top: 7px; left: -4px; width: 7px; height: 7px; border: 1px solid var(--border-strong); border-radius: 50%; background: var(--surface); }
-.version-entry:first-child::before { border-color: var(--accent); background: var(--accent); }
+.version-entry.revision-primary::before { border-color: var(--accent); background: var(--accent); }
+.version-entry.revision-history { padding-bottom:9px; }
+.revision-primary .revision-tag { color:var(--accent-text); font-size:11px; font-weight:650; border:1px solid var(--accent); background:var(--accent-softer); border-radius:5px;padding:1px 6px; }
+.revision-history .revision-tag { color:var(--text-2); font-size:11px; background:var(--surface-2); border:1px solid var(--border); border-radius:5px;padding:1px 6px; }
+.revision-history .version-identity :is(.version-number,strong) { color:var(--text-2);font-weight:500; }
+.revision-history .version-actions { margin-top:3px; }
+.revision-history .version-status { background:var(--surface-2); color:var(--text-2); }
+.revision-history .version-panel { color:var(--text); }
 .entry-header { justify-content: space-between; }
 .version-identity { gap: 5px 8px; font-size: 13px; }
 .version-number { color: var(--accent-text); font: 600 12px var(--mono); }

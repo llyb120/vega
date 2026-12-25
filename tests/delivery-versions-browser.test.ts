@@ -11,6 +11,7 @@ import { browserFixtureResult } from "./browser-fixture-result";
 const fixture = String.raw`
   import { createApp, h, nextTick, ref, vaporInteropPlugin } from "vue";
   import TaskDetail from "../web/src/TaskDetail.vue";
+  import ArtifactStage from "../web/src/ArtifactStage.vue";
   import DeliveryVersions from "../web/src/DeliveryVersions.vue";
   import "../web/src/style.css";
 
@@ -43,7 +44,7 @@ const fixture = String.raw`
   const task = {
     id: "t1", text: "核验样本", status: "done", createdAt: 1000,
     deliveryVersions: ["first", "second", "third"].map((id, i) => ({
-      id, number: i + 1, at: 1000 + i, status: ["gaps", "unavailable", "final"][i], chars: bodies[id].length
+      id, number: i + 1, at: 1000 + i, status: ["gaps", "unavailable", "final"][i], chars: bodies[id].length, revisionFamily:"fixture-main"
     }))
   };
   async function api(path, method = "GET") {
@@ -213,7 +214,7 @@ const fixture = String.raw`
     }
     const app = createApp({ render: () => h(DeliveryVersions, {
       groupId, employeeId, taskId, api: groupApi, versions: snapshot.map((v, i) => ({
-        id: v.id, status: v.status, chars: v.text.length, number: i + 1, at: i + 1
+        id: v.id, status: v.status, chars: v.text.length, number: i + 1, at: i + 1, revisionFamily:"fixture-attachments"
       }))
     }) });
     app.use(vaporInteropPlugin);
@@ -268,7 +269,37 @@ const fixture = String.raw`
       !unverified.querySelector(".version-panel"), "Late response replaced the selected version");
     app.unmount();
   }
-  run().then(checkAttachments).then(() => result.textContent = "PASS", error => result.textContent = String(error));
+  async function checkFamilies() {
+    const versions = [
+      {id:"v1",number:1,status:"draft",chars:2030,revisionFamily:"frame-a"},{id:"v2",number:2,status:"final",bodyChars:21,chars:2040,revisionFamily:"frame-a"},
+      {id:"diagram",number:3,status:"draft",deliverableId:"diagram",bodyChars:0,chars:100,revisionFamily:"diagram-a"},{id:"v4",number:4,status:"reviewing",chars:2045,revisionFamily:"frame-a"},
+      {id:"other-frame",number:5,status:"final",revisionFamily:"frame-b"},{id:"unknown",number:6,status:"draft",chars:100},
+    ];
+    const calls=[],target=ref("");const api=async path=>{const id=path.split("/").pop();calls.push(id);return {id,text:"正文："+id}};
+    const app=createApp({render:()=>h(DeliveryVersions,{versions,employeeId:"e",taskId:"t",api,targetVersion:target.value})});app.use(vaporInteropPlugin);app.mount(host);await settle();
+    const [unknown,other,pending,diagram,published,old]=rows();
+    check(!unknown.classList.contains("revision-history")&&button(unknown,"上一版不可用").disabled,"Guessed unknown legacy");
+    check(!other.classList.contains("revision-history")&&button(other,"上一版不可用").disabled,"Crossed task frame");
+    check(!published.classList.contains("revision-history")&&published.textContent.includes("最近已交付")&&published.textContent.includes("正文 21 字符"),"Lost last published");
+    check(!diagram.classList.contains("revision-history")&&diagram.textContent.includes("正文 0 字符")&&button(diagram,"上一版不可用").disabled,"Linked unrelated diagram");
+    check(old.classList.contains("revision-history")&&old.textContent.includes("已被 V4 替代")&&old.textContent.includes("快照 "),"Unclear revision state");
+    button(pending,"与上一版对比").click();await settle();check(calls.join(",")==="v2,v4","Wrong predecessor");
+    target.value="v1";await settle();check(old.querySelector(".draft-body")?.textContent.includes("正文：v1")&&!pending.querySelector(".version-panel"),"Wrong historical link");
+    for(const theme of ["ink-dark","ink-light"]){document.documentElement.dataset.theme=theme;check(rows().every(fits)&&getComputedStyle(old.querySelector(".draft-body")).opacity==="1","Dimmed body or overflow");}
+    app.unmount();
+  }
+  async function checkStageFamilies(){
+    const outputs=[{step:2,label:"设计",explicitLabel:true,revisionFamily:"one",index:0,at:111,text:"早期基线",files:[{name:"基线图.png",url:"/fixture-art.png",mime:"image/png",size:10}]},{step:2,label:"设计",explicitLabel:true,revisionFamily:"other",index:1,at:112,text:"独立清单",files:[]},{step:2,label:"设计",explicitLabel:true,revisionFamily:"one",index:2,at:113,text:"当前版本",files:[]}];
+    const stage={id:"t2",title:"修订",status:"done",files:[],steps:outputs.map(({text,...meta})=>({...meta,body:true}))};
+    const calls=[];const api=async path=>{calls.push(path);return {id:"t2",status:"done",stepOutputs:outputs}};
+    const app=createApp({render:()=>h(ArtifactStage,{stage,api,employeeId:"e1"})});app.use(vaporInteropPlugin);app.mount(host);await settle();
+    const [latest,independent,old]=host.querySelectorAll(".stage-steps .version-entry");
+    check(!old.querySelector("img")&&old.classList.contains("historical")&&old.textContent.includes("已被 V2 替代")&&latest.textContent.includes("V2 · 最新版")&&!independent.classList.contains("historical")&&calls.length===0,"Bad stage family or eager assets");
+    button(latest,"与上一版对比").click();await settle();check(calls.join("")==="/employees/e1/tasks/t2"&&latest.querySelector(".diff-summary")?.textContent.includes("产物 1 → 产物 3")&&!latest.querySelector(".diff-body")?.textContent.includes("独立清单"),"Wrong stage predecessor");
+    old.querySelector(".historical-assets summary").click();await new Promise(r=>setTimeout(r,80));await settle();check(old.querySelector("img")||old.textContent.includes("基线图.png"),"Old image inaccessible");
+    app.unmount();
+  }
+  run().then(checkAttachments).then(checkFamilies).then(checkStageFamilies).then(() => result.textContent = "PASS", error => result.textContent = String(error));
 `;
 
 test("mobile task artifacts locate linked revisions, compare Chinese edits and reauthorize version bodies and file links", {

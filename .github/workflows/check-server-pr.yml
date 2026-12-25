@@ -75,6 +75,7 @@ jobs:
           tests/delivery-review-default.test.ts
           tests/v1-features-integration.test.ts
           tests/delivery-diff.test.ts
+          tests/artifact-revision.test.ts
           tests/interim-delivery.test.ts
           tests/reviewed-partial-delivery.test.ts
           tests/coding-interim-preview.test.ts

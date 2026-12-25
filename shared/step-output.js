@@ -64,41 +64,36 @@ export function stepOutputTitle(output, fallback = "步骤产物") {
  * pairing updates only when `step + explicit label` reliably identifies the same artifact.
  * @param {any[] | undefined | null} stepOutputs
  * @param {string} [taskId]
+ * @param {any} [taskFrame]
  */
-export function stepOutputTimeline(stepOutputs, taskId = "") {
+export function stepOutputTimeline(stepOutputs, taskId = "", taskFrame = undefined) {
   if (!Array.isArray(stepOutputs) || !stepOutputs.length) return [];
-  const lastByExplicitKey = new Map();
+  const families = new Map();
   const chronological = stepOutputs.map((output, index) => {
-    const cleanLabel = output?.explicitLabel === true ? cleanLine(output.label, 120) : "";
-    const explicitKey =
-      cleanLabel && Number.isSafeInteger(output?.step) && output.step > 0
-        ? JSON.stringify([output.step, cleanLabel])
-        : "";
-    const previous = explicitKey ? lastByExplicitKey.get(explicitKey) || null : null;
+    const label = output?.explicitLabel === true && typeof output.label === "string" ? output.label.trim() : "";
+    const knownLegacy = typeof output?.session === "string" && output.session &&
+      (taskFrame ? ["runSeq","cycleBoundaryAt","cycleBoundarySeq"].every(k=>taskFrame[k]==null||output[k]!=null) :
+       [output.runSeq,output.cycleBoundaryAt,output.cycleBoundarySeq].some(v=>v!=null));
+    const scope = output?.revisionFamily ? ["host", output.revisionFamily] :
+      output?.legacyRevisionScope ? ["legacy", output.legacyRevisionScope] :
+      knownLegacy
+        ? ["legacy-frame", output.session, output.generation ?? null, output.runSeq ?? null, output.cycleBoundarySeq ?? null, output.cycleBoundaryAt ?? null] : null;
+    const key = scope && label && Number.isSafeInteger(output.step) && output.step > 0 ? JSON.stringify([scope, output.step, label]) : "";
+    const family = key ? families.get(key) : null;
+    const previous = family?.at(-1) || null;
     const entry = {
-      key: `${taskId}:${index}:${output?.at || 0}`,
-      index,
-      number: index + 1,
-      step: output?.step || 0,
-      title: stepOutputTitle(output),
-      output,
-      previous,
-      canDiff: Boolean(
-        previous &&
-          String(previous.output?.text || "").trim() &&
-          String(output?.text || "").trim(),
-      ),
+      key: `${taskId}:${index}:${output?.at || 0}`, index, number: index + 1,
+      step: output?.step || 0, title: stepOutputTitle(output), output,
+      previous: previous && { index: previous.index, number: previous.number, title: previous.title, output: previous.output },
+      canDiff: Boolean(previous && String(previous.output?.text || "").trim() && String(output?.text || "").trim()),
+      revision: 0, latestRevision: 0,
     };
-    if (explicitKey) {
-      lastByExplicitKey.set(explicitKey, {
-        index: entry.index,
-        number: entry.number,
-        title: entry.title,
-        output,
-      });
-    }
+    if (key) { if (family) family.push(entry); else families.set(key, [entry]); }
     return entry;
   });
+  for (const family of families.values()) {
+    if (family.length > 1) family.forEach((entry, i) => { entry.revision = i + 1; entry.latestRevision = family.length; });
+  }
   return chronological.reverse();
 }
 
@@ -127,7 +122,8 @@ export function resolveStepOutputIndex(stepOutputs, target) {
   const matchesStepAndLabel = (/** @type {any} */ item) =>
     Boolean(item) &&
     (target.step == null || item.step === target.step) &&
-    (!target.label || item.label === target.label);
+    (!target.label || item.label === target.label) &&
+    (!target.revisionFamily || item.revisionFamily === target.revisionFamily);
   const hasIndex = Number.isSafeInteger(target.index) && target.index >= 0;
   const hasAt = Number.isSafeInteger(target.at) && target.at > 0;
   if (hasAt) {
@@ -161,6 +157,7 @@ export function stepSummary(/** @type {any} */ message) {
       stepOutput: {
         step: output.step,
         label: output.label,
+        ...(output.revisionFamily && { revisionFamily: output.revisionFamily }),
         ...(hasIndex ? { index: output.index } : {}),
         ...(hasAt ? { at: output.at } : {}),
         omitted: true,
