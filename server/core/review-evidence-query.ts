@@ -46,6 +46,10 @@ export class ReviewEvidenceCatalog {
   private touched=new Set<string>();
   private verified=new Set<string>();
   private redactionChecks=new Map<string,string>();
+  // Concurrent batch commands/sections can overlap on one immutable source.
+  // Keep that source's redaction, touched and unavailable transitions ordered;
+  // unrelated sources continue concurrently, with no duplicate verification.
+  private reading=new Map<string,Promise<void>>();
   private texts=new Map<string,{text:string;digest:string;preview:boolean}>();
   private fileTexts=new Map<string,{text:string;digest:string;name:string}>();
   constructor(private store:Store,private raw:Map<Proof,string>,private redact:Redactor,private signal:AbortSignal,
@@ -111,6 +115,19 @@ export class ReviewEvidenceCatalog {
   async read(p:Proof,start:number,width:number):Promise<QueryPage|undefined>{
     this.signal.throwIfAborted();
     if(!this.canQuery(p))return {unavailable:"out_of_scope"};
+    const previous=this.reading.get(p.ref);
+    const pending=(async()=>{
+      if(previous)await previous;
+      this.signal.throwIfAborted();
+      return this.readSource(p,start,width);
+    })();
+    const tail=pending.then(()=>{},()=>{});
+    this.reading.set(p.ref,tail);
+    try{return await pending;}
+    finally{if(this.reading.get(p.ref)===tail)this.reading.delete(p.ref);}
+  }
+  private async readSource(p:Proof,start:number,width:number):Promise<QueryPage|undefined>{
+    this.signal.throwIfAborted();
     const archive=this.opened.get(p.ref),state=this.archiveStates.get(p.ref);
     if(state)return {unavailable:state,sourceChars:this.sources.get(p.ref)?.row.reviewEvidence?.chars};
     if(archive){
