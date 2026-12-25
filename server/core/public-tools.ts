@@ -1,3 +1,4 @@
+import { QUERY_REASONS } from "./progressive-query";
 import browserTools from "../../shared/browser-tools.json";
 import {
   ASSIST_KINDS,
@@ -127,6 +128,7 @@ export type ToolContext = {
   kind: "normal" | "chat" | "task";
   asyncCoordinator?: boolean;
   alignmentV1?: boolean;
+  progressiveQueryV1?: boolean;
   /** Nova handoff checks are an isolated verification, not a user-facing task continuation. */
   novaVerification?: boolean;
   computer?: boolean;
@@ -242,7 +244,13 @@ export function employeeTools(ctx: ToolContext): Tool[] {
     } : {};
     out.push(tool("task_progress",
       "保存当前任务进度与计划（message ≤400 字；plan 1–50 步，总计 ≤8000 字，整体替换旧计划）。完整替换当前任务计划；推进时保留步骤原文、只更新状态。明确的外部等待或确认用 gate 和 dependsOn 建模。stepOutput 仅用于需要单独导出的成果。不结束本轮；回执 outlineReviewRequired=true 时交付前逐项复核 changedSteps。",
-      { ...alignment, ...(ctx.asyncCoordinator && !ctx.computer ? {
+      { ...alignment, ...(ctx.progressiveQueryV1 && ctx.asyncCoordinator && !ctx.computer ? {
+        queryEffort: obj({
+          effort: str("本帧核查深度；默认 auto，充分时可直接完成，不必登记 quick", { enum: ["quick", "deep"] }),
+          reason: str("深查原因：用户明确要求、必达证据缺口、来源冲突、真实依赖、决策风险；quick 为 sufficient", { enum: [...QUERY_REASONS] }),
+          detail: str("具体必要范围或证据缺口，不添加用户未要求的验收项", {minLength:1,maxLength:240}),
+        }, ["effort","reason","detail"], "仅随当前进度记录核查深度，不改变授权、工作类型、复核或计划门禁。"),
+      } : {}), ...(ctx.asyncCoordinator && !ctx.computer ? {
         association: obj({
           taskId: str("同一业务需求的前序任务 ID", {minLength:1,maxLength:128}),
           detach: {type:"boolean",description:"现场证明归属有误时传 true 解除关联并省略 taskId"},
@@ -586,7 +594,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         default: return employee({ action: "stop", id }, "task");
       }
     }
-    case "task_progress": return employee(defined({ action: "progress", text: a.message, association:a.association, title: a.title, chainTitle: a.chainTitle, plan: a.plan, tellUser: a.tellUser, stepOutput: a.stepOutput, alignment: a.alignment }));
+    case "task_progress": return employee(defined({ action: "progress", text: a.message, association:a.association, title: a.title, chainTitle: a.chainTitle, plan: a.plan, tellUser: a.tellUser, stepOutput: a.stepOutput, alignment: a.alignment, queryEffort: a.queryEffort }));
     case "task_reschedule":
       if (!ctx.taskId) throw new ArgumentError("task_reschedule 只能在任务会话中使用");
       if (ctx.recurringRun || ctx.recurringSpawn)

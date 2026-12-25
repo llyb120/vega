@@ -1,3 +1,4 @@
+import { progressiveQueryEnabled, activeProgressiveQuery, supportsProgressiveQuery, queryAuthority, queryNotice, queryEffort, queryFrame, QUERY_SOFT_CHECK } from "./progressive-query";
 import { discoverAndRefreshProviderNames } from "./provider-name-refresh";
 import { scopedFramePhase } from "./frame-evidence";
 import { projectHostReceipt } from "./model-receipt";
@@ -3335,6 +3336,8 @@ export class Engine {
       };
       let cachedAssigned: Task | undefined;
       let alignmentState: number | "off" | undefined;
+      let queryState = "", queryBatches = 0, queryNudged = false;
+      let queryEnabledLast = false;
       // Only legacy V1 sessions plan eagerly at Turn 0; V2 lets the coordinator fetch specs and set up
       // repos first, then invoke the read-only planner via consult() or automatically before mutations.
       if (codingGate && !session.codingDesignV2 && session.taskId) {
@@ -3378,7 +3381,7 @@ export class Engine {
           if (dmActor && steered.actorId === dmActor) dmHumanSeq = steered.seq;
           if (worker && steered.independentRequestSeq) await correctAssignment(worker, session, steered);
           await this.consumeWorkSteer(session, m);
-          if (session.alignmentV1) cachedAssigned = undefined;
+          if (session.alignmentV1 || supportsProgressiveQuery(session)) cachedAssigned = undefined;
           emit("steer", m);
         }
         if (coordinator) {
@@ -3857,7 +3860,33 @@ export class Engine {
             alignmentState = next;
           }
         }
-        const combinedPhaseNotice = [phaseNotice, alignmentHint, activeBgNotice].filter(Boolean).join("\n");
+        let queryHint = "";
+        const dispatchExperiment = !session.phaseRole && !session.taskId && employeeProfile
+          ? progressiveQueryEnabled(employeeProfile) : undefined;
+        if (supportsProgressiveQuery(session)) {
+          const active = !!assigned && activeProgressiveQuery(session, assigned, employeeProfile);
+          tools.queryFrameKey = active && assigned ? JSON.stringify(queryFrame(session, assigned)) : undefined;
+          if (active && assigned && employeeProfile) {
+            const frame = JSON.stringify(queryFrame(session, assigned));
+            const stateKey = frame + ":" + queryEffort(session, assigned);
+            if (!queryEnabledLast || queryState !== stateKey) {
+              if (!queryEnabledLast || !queryState.startsWith(frame + ":")) {
+                queryBatches = 0; queryNudged = false;
+              }
+              queryHint = redact.text(queryNotice(session, assigned, await queryAuthority(this.store, assigned, employeeProfile)));
+              queryState = stateKey;
+            }
+            if (queryBatches >= 2 && !queryNudged && queryEffort(session, assigned) !== "deep" && assigned.workKind !== "coding") {
+              queryNudged = true;
+              queryHint = [queryHint, QUERY_SOFT_CHECK].filter(Boolean).join("\n");
+            }
+          } else if (queryEnabledLast || queryState !== "off") {
+            queryHint = "[渐进式查询执行已关闭] 忽略此前实验提示，按原任务及原有工具、实际证据、工作原则和最新要求继续。省略 queryEffort。";
+            queryState = "off";
+          }
+          queryEnabledLast = active;
+        }
+        const combinedPhaseNotice = [phaseNotice, alignmentHint, activeBgNotice, queryHint].filter(Boolean).join("\n");
         let initialCanonicalView: Message[] | undefined = canonicalView;
         let nativeFallback = false;
         const prepareView = async () => {
@@ -3917,7 +3946,7 @@ export class Engine {
           const extraNotice = !phaseNoticeSent ? combinedPhaseNotice : "";
           const combinedNotice = [extraNotice, notice].filter(Boolean).join("\n");
           const prepared = await prepareView();
-          const rows = await this.providers.dynamicPromptPersisted(this.store, dynamicKey, prepared, dynamic, combinedNotice, tools!.catalogForView(prepared), sections, employeeProfile ? { frozen: session!.frozenPrinciples!, current: effectivePrinciples } : undefined);
+          const rows = await this.providers.dynamicPromptPersisted(this.store, dynamicKey, prepared, dynamic, combinedNotice, tools!.catalogForView(prepared), sections, employeeProfile ? { frozen: session!.frozenPrinciples!, current: effectivePrinciples } : undefined, dispatchExperiment);
           if (extraNotice) phaseNoticeSent = true;
           if (session!.employeeId) for (const row of rows) {
             if (row.runtime !== "dynamic") continue;
@@ -4488,8 +4517,10 @@ export class Engine {
           ? savedReply.deliveryReviewEnabled !== false : undefined;
         tools.deliveryReviewAttemptId = tools.deliveryReviewEnabled !== undefined ? String(savedReply.seq) : undefined;
         // Refresh the plan/understanding on the next turn without loading the task for unrelated tool calls.
-        if (session.alignmentV1 && calls.some(c => c.name === "task_progress" || c.name === "task_ask_user"))
+        if (session.alignmentV1 && calls.some(c => c.name === "task_progress" || c.name === "task_ask_user") ||
+            supportsProgressiveQuery(session) && calls.some(c => c.name === "task_progress" || c.name === "task_ask_user"))
           cachedAssigned = undefined;
+        if (queryEnabledLast && calls.some(c => !["task_progress", "task_ask_user", "task_complete", "task_wait", "task_request_approval", "task_reschedule"].includes(c.name))) queryBatches++;
         let codingReview: Outcome | undefined;
         if (codingGate && assigned) {
           const eligible = calls.filter(c => offered.has(c.name) && !Object.hasOwn(c.arguments || {}, "__invalidJson") &&

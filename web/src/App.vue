@@ -2207,9 +2207,11 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       employee.value.canConfigure = data.canConfigure;
       if (!data.canManage) {
         delete employee.value.experimentalAlignment;
+        delete employee.value.experimentalProgressiveQuery;
         employeeTab.value = "chat";
       } else {
         employee.value.experimentalAlignment = data.experimentalAlignment === true;
+        employee.value.experimentalProgressiveQuery = data.experimentalProgressiveQuery === true;
       }
     }
     patchEmployeeMetaInLists(id, { name: data.name, avatar: data.avatar || "" });
@@ -2778,6 +2780,7 @@ async function saveEmployeeSettings(payload) {
       name: nextName,
       instruction: nextInstruction,
       ...(typeof payload?.experimentalAlignment === "boolean" ? { experimentalAlignment: payload.experimentalAlignment } : {}),
+      ...(typeof payload?.experimentalProgressiveQuery === "boolean" ? { experimentalProgressiveQuery: payload.experimentalProgressiveQuery } : {}),
       ...(typeof payload?.deliveryReviewEnabled === "boolean" ? { deliveryReviewEnabled: payload.deliveryReviewEnabled } : {}),
     }, { forceReplace: true });
     if (ok !== false) toast("热心市民的设置已保存");

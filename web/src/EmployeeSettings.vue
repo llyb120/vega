@@ -22,6 +22,9 @@ const emit = defineEmits(["save", "toggle-sleep", "save-sleep-schedule", "copy",
 const experimentalAlignment = ref(false);
 const alignmentEnabled = (emp) => emp?.experimentalAlignment === true;
 let lastSyncedAlignment = false;
+const experimentalProgressiveQuery = ref(false);
+const progressiveEnabled = (emp) => emp?.experimentalProgressiveQuery === true;
+let lastSyncedProgressive = false;
 const deliveryReviewEnabled = ref(false);
 const reviewEnabled = (emp) => emp?.deliveryReviewEnabled === true;
 let lastSyncedReview = true;
@@ -56,6 +59,8 @@ function isScheduleDraftModifiedFromSync() {
 function syncFromProp() {
   lastSyncedAlignment = alignmentEnabled(props.employee);
   experimentalAlignment.value = lastSyncedAlignment;
+  lastSyncedProgressive = progressiveEnabled(props.employee);
+  experimentalProgressiveQuery.value = lastSyncedProgressive;
   lastSyncedReview = reviewEnabled(props.employee);
   deliveryReviewEnabled.value = lastSyncedReview;
   draftName.value = props.employee?.name ?? "";
@@ -73,6 +78,7 @@ function syncSleepScheduleFromProp() {
 
 const dirty = computed(() =>
   experimentalAlignment.value !== alignmentEnabled(props.employee) ||
+  experimentalProgressiveQuery.value !== progressiveEnabled(props.employee) ||
   deliveryReviewEnabled.value !== reviewEnabled(props.employee) ||
   draftName.value !== (props.employee?.name ?? "") ||
   draftInstruction.value !== (props.employee?.instruction ?? ""),
@@ -175,7 +181,7 @@ watch(() => props.employee?.id, () => {
 }, { immediate: true });
 
 watch(
-  () => [props.employee, props.employee?.name, props.employee?.instruction, props.employee?.experimentalAlignment, props.employee?.deliveryReviewEnabled],
+  () => [props.employee, props.employee?.name, props.employee?.instruction, props.employee?.experimentalAlignment, props.employee?.experimentalProgressiveQuery, props.employee?.deliveryReviewEnabled],
   ([emp]) => {
     if ((savedRef && emp !== savedRef) || !dirty.value) {
       savedRef = null;
@@ -186,6 +192,8 @@ watch(
       experimentalAlignment.value = alignmentEnabled(emp);
     }
     lastSyncedAlignment = alignmentEnabled(emp);
+    if (experimentalProgressiveQuery.value === lastSyncedProgressive) experimentalProgressiveQuery.value = progressiveEnabled(emp);
+    lastSyncedProgressive = progressiveEnabled(emp);
     if (deliveryReviewEnabled.value === lastSyncedReview) deliveryReviewEnabled.value = reviewEnabled(emp);
     lastSyncedReview = reviewEnabled(emp);
   },
@@ -221,6 +229,8 @@ function onSave() {
   const payload = { name: draftName.value, instruction: draftInstruction.value };
   if (experimentalAlignment.value !== alignmentEnabled(props.employee))
     payload.experimentalAlignment = experimentalAlignment.value;
+  if (experimentalProgressiveQuery.value !== progressiveEnabled(props.employee))
+    payload.experimentalProgressiveQuery = experimentalProgressiveQuery.value;
   if (deliveryReviewEnabled.value !== reviewEnabled(props.employee))
     payload.deliveryReviewEnabled = deliveryReviewEnabled.value;
   const emp = props.employee;
@@ -304,6 +314,11 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
             <label><input type="checkbox" v-model="experimentalAlignment" :disabled="saving" /> 渐进式需求对齐 <span>实验功能</span></label>
             <p class="hint">复杂任务会先说明目标和验收方式，遇到关键分歧再提问。可在任务详情查看各版理解，随时纠正方向。</p>
             <p class="hint">开启后适用于新建的普通任务。关闭后，从下一轮起停用，已发送的消息会保留。</p>
+          </div>
+          <div class="alignment-choice progressive-query-choice">
+            <label><input type="checkbox" v-model="experimentalProgressiveQuery" :disabled="saving" /> 渐进式查询执行 <span>实验功能</span></label>
+            <p class="hint">默认关闭。能用可靠的必要证据直接回答时尽快交付；遇到明确深查需求、关键缺口或风险时在原任务中深入，不把可选建议当作硬要求。保留编码规划验证、授权及复核设置。</p>
+            <p class="hint">开启后适用于新建、非定时的普通任务。关闭后从下一轮起停止实验，不改变已有历史。</p>
           </div>
           <div class="alignment-choice delivery-review-choice">
             <label><input type="checkbox" v-model="deliveryReviewEnabled" :disabled="saving" /> 交付复核</label>
