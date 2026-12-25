@@ -309,19 +309,22 @@ async function cdpQueryNodes(
   tabTag: string,
   selector: string,
   signal: AbortSignal,
-  opts: { skipEnable?: boolean } = {},
+  opts: { skipEnable?: boolean; rootNodeId?: number } = {},
 ): Promise<{ rootNodeId: number; nodeIds: number[] }> {
   if (!opts.skipEnable) {
     await enableCdpDomain(chrome, tabTag, "DOM.enable", signal);
   }
-  let doc: any;
-  try {
-    doc = await chrome.cdp(tabTag, "DOM.getDocument", { depth: 0, pierce: false }, undefined, signal);
-  } catch (err) {
-    throw enhanceCdpTimeoutError(err, "DOM.getDocument");
+  let rootNodeId = Number(opts.rootNodeId || 0);
+  if (!(rootNodeId > 0)) {
+    let doc: any;
+    try {
+      doc = await chrome.cdp(tabTag, "DOM.getDocument", { depth: 0, pierce: false }, undefined, signal);
+    } catch (err) {
+      throw enhanceCdpTimeoutError(err, "DOM.getDocument");
+    }
+    rootNodeId = Number(doc?.root?.nodeId || 0);
+    assert(rootNodeId > 0, "无法获取页面 DOM 根节点");
   }
-  const rootNodeId = Number(doc?.root?.nodeId || 0);
-  assert(rootNodeId > 0, "无法获取页面 DOM 根节点");
   let allFound: any;
   try {
     allFound = await chrome.cdp(tabTag, "DOM.querySelectorAll", { nodeId: rootNodeId, selector }, undefined, signal);
@@ -418,34 +421,74 @@ async function resolveElementRectForCapture(
           chosenNodeId = nodeIds[opts.index];
           chosenIdx = opts.index;
         }
-      } else if (nodeIds.length === 1 && opts.index === 0) {
-        chosenNodeId = nodeIds[0];
-        chosenIdx = 0;
-        if (opts.scrollIntoView) {
-          await chrome.cdp(tabTag, "DOM.scrollIntoViewIfNeeded", { nodeId: chosenNodeId }, undefined, signal).catch(() => {});
-          scrolledDuringPick = true;
-        }
-        const boxRes = await chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId: chosenNodeId }, undefined, signal).catch(() => undefined);
-        chosenBorderRect = quadToRect(boxRes?.model?.border || boxRes?.model?.content);
-        if (!chosenBorderRect || chosenBorderRect.width <= 0 || chosenBorderRect.height <= 0) {
-          chosenNodeId = 0;
-          chosenBorderRect = undefined;
-        }
       } else {
-        const cap = Math.min(nodeIds.length, 30);
-        let visibleFound = 0;
-        for (let i = 0; i < cap; i++) {
-          const nid = nodeIds[i];
-          const boxRes = await chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId: nid }, undefined, signal).catch(() => undefined);
-          const rect = quadToRect(boxRes?.model?.border || boxRes?.model?.content);
-          if (rect && rect.width > 0 && rect.height > 0) {
-            if (visibleFound === opts.index) {
-              chosenNodeId = nid;
-              chosenIdx = i;
-              chosenBorderRect = rect;
-              break;
+        // Check full CSS visibility (display / visibility / opacity / non-zero box) when Runtime.evaluate is available.
+        let jsVisibleIndices: number[] | undefined;
+        try {
+          const visProbe = await chrome.cdp(
+            tabTag,
+            "Runtime.evaluate",
+            {
+              expression: `(() => {
+                const list = Array.from(document.querySelectorAll(${JSON.stringify(selector)}));
+                const out = [];
+                for (let i = 0; i < list.length; i++) {
+                  const el = list[i];
+                  const r = el.getBoundingClientRect();
+                  if (!(r.width > 0 && r.height > 0)) continue;
+                  const cs = getComputedStyle(el);
+                  if (cs.display !== "none" && cs.visibility !== "hidden" && parseFloat(cs.opacity || "1") > 0) out.push(i);
+                }
+                return out;
+              })()`,
+              returnByValue: true,
+              timeout: 2500,
+            },
+            undefined,
+            signal,
+          );
+          if (Array.isArray(visProbe?.result?.value)) {
+            jsVisibleIndices = visProbe.result.value.map(Number).filter((n: number) => Number.isInteger(n) && n >= 0);
+          }
+        } catch {
+          jsVisibleIndices = undefined;
+        }
+
+        if (jsVisibleIndices !== undefined) {
+          const pickedDomIdx = jsVisibleIndices[opts.index];
+          if (pickedDomIdx !== undefined && pickedDomIdx < nodeIds.length) {
+            chosenNodeId = nodeIds[pickedDomIdx];
+            chosenIdx = pickedDomIdx;
+          }
+        } else if (nodeIds.length === 1 && opts.index === 0) {
+          chosenNodeId = nodeIds[0];
+          chosenIdx = 0;
+          if (opts.scrollIntoView) {
+            await chrome.cdp(tabTag, "DOM.scrollIntoViewIfNeeded", { nodeId: chosenNodeId }, undefined, signal).catch(() => {});
+            scrolledDuringPick = true;
+          }
+          const boxRes = await chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId: chosenNodeId }, undefined, signal).catch(() => undefined);
+          chosenBorderRect = quadToRect(boxRes?.model?.border || boxRes?.model?.content);
+          if (!chosenBorderRect || chosenBorderRect.width <= 0 || chosenBorderRect.height <= 0) {
+            chosenNodeId = 0;
+            chosenBorderRect = undefined;
+          }
+        } else {
+          const cap = Math.min(nodeIds.length, 30);
+          let visibleFound = 0;
+          for (let i = 0; i < cap; i++) {
+            const nid = nodeIds[i];
+            const boxRes = await chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId: nid }, undefined, signal).catch(() => undefined);
+            const rect = quadToRect(boxRes?.model?.border || boxRes?.model?.content);
+            if (rect && rect.width > 0 && rect.height > 0) {
+              if (visibleFound === opts.index) {
+                chosenNodeId = nid;
+                chosenIdx = i;
+                chosenBorderRect = rect;
+                break;
+              }
+              visibleFound++;
             }
-            visibleFound++;
           }
         }
       }
@@ -1637,6 +1680,93 @@ export type LayoutHealthAudit = {
   skippedReason?: string;
 };
 
+/** Compute standard CSS selector specificity (id * 1_000_000 + class/attr/pseudo-class * 1_000 + tag/pseudo-element). */
+function computeSelectorSpecificity(rawSelector: string): number {
+  let sel = String(rawSelector || "").trim();
+  if (!sel) return 0;
+  // :where(...) has zero specificity.
+  sel = sel.replace(/:where\([^()]*\)/gi, "");
+  // Unwrap :is(...), :not(...), :has(...) by picking the highest-specificity inner branch.
+  let guard = 0;
+  while (/:(?:is|not|has)\([^()]*\)/i.test(sel) && guard++ < 8) {
+    sel = sel.replace(/:(?:is|not|has)\(([^()]*)\)/gi, (_m, inner: string) => {
+      const branches = inner.split(",").map((b) => b.trim()).filter(Boolean);
+      if (!branches.length) return "";
+      let best = branches[0];
+      let bestScore = -1;
+      for (const b of branches) {
+        const sc = computeSelectorSpecificity(b);
+        if (sc > bestScore) {
+          bestScore = sc;
+          best = b;
+        }
+      }
+      return " " + best + " ";
+    });
+  }
+  let ids = 0;
+  let classes = 0;
+  let tags = 0;
+  // Count attribute selectors and strip them so inner tokens aren't double-counted.
+  sel = sel.replace(/\[[^\]]*\]/g, () => {
+    classes++;
+    return " ";
+  });
+  // Count double-colon and legacy single-colon pseudo-elements.
+  sel = sel.replace(/::[a-zA-Z_-][\w-]*|:(?:before|after|first-line|first-letter)\b/gi, () => {
+    tags++;
+    return " ";
+  });
+  // Strip functional pseudo-class parens after counting the pseudo-class itself.
+  sel = sel.replace(/:[a-zA-Z_-][\w-]*(?:\([^()]*\))?/g, () => {
+    classes++;
+    return " ";
+  });
+  for (const idMatch of sel.matchAll(/#[a-zA-Z_-][\w-]*/g)) {
+    if (idMatch[0]) ids++;
+  }
+  sel = sel.replace(/#[a-zA-Z_-][\w-]*/g, " ");
+  for (const clsMatch of sel.matchAll(/\.[a-zA-Z_-][\w-]*/g)) {
+    if (clsMatch[0]) classes++;
+  }
+  sel = sel.replace(/\.[a-zA-Z_-][\w-]*/g, " ");
+  // Remaining type selectors (excluding combinators and universal `*`).
+  for (const tok of sel.split(/[\s>+~|]+/)) {
+    const clean = tok.trim();
+    if (clean && clean !== "*" && /^[a-zA-Z][\w-]*$/.test(clean)) tags++;
+  }
+  return ids * 1_000_000 + classes * 1_000 + tags;
+}
+
+function pickMatchedRuleSelector(match: Obj): { selector?: string; specificity: number } {
+  const rule = match?.rule;
+  const selectors: any[] = Array.isArray(rule?.selectorList?.selectors) ? rule.selectorList.selectors : [];
+  const indices: number[] = Array.isArray(match?.matchingSelectors) ? match.matchingSelectors : [];
+  if (selectors.length && indices.length) {
+    let bestSel: string | undefined;
+    let bestSpec = -1;
+    for (const idx of indices) {
+      const text = typeof selectors[idx]?.text === "string" ? selectors[idx].text.trim() : "";
+      if (!text) continue;
+      const spec = computeSelectorSpecificity(text);
+      if (spec >= bestSpec) {
+        bestSpec = spec;
+        bestSel = text;
+      }
+    }
+    if (bestSel) return { selector: bestSel, specificity: bestSpec };
+  }
+  const full = String(rule?.selectorList?.text || "").trim() || undefined;
+  if (!full) return { selector: undefined, specificity: 0 };
+  const parts = full.split(",").map((s) => s.trim()).filter(Boolean);
+  let bestSpec = -1;
+  for (const p of parts) {
+    const sc = computeSelectorSpecificity(p);
+    if (sc >= bestSpec) bestSpec = sc;
+  }
+  return { selector: full, specificity: Math.max(0, bestSpec) };
+}
+
 /** Parse CDP CSS.getMatchedStylesForNode output into clean per-property cascade winners. */
 export function buildCascadeAttribution(
   matched: Obj | undefined,
@@ -1661,6 +1791,7 @@ export function buildCascadeAttribution(
     value: string;
     selector?: string;
     important: boolean;
+    specificity: number;
     sourceUrl?: string;
     line?: number;
     order: number;
@@ -1673,26 +1804,30 @@ export function buildCascadeAttribution(
   };
 
   let order = 0;
-  // Matched CSS rules (Chrome returns them roughly from least-specific to most-specific).
   for (const match of matched?.matchedCSSRules || []) {
     const rule = match?.rule;
     if (!rule?.style?.cssProperties) continue;
     const origin = String(rule.origin || "regular");
     const source: CascadeRuleAttribution["winnerSource"] =
       origin === "user-agent" ? "user-agent" : origin === "inspector" || origin === "injected" ? "injected" : "author";
-    const selector = String(rule.selectorList?.text || "").trim() || undefined;
+    const { selector, specificity } = pickMatchedRuleSelector(match);
     const sheetId = rule.styleSheetId ? String(rule.styleSheetId) : "";
     const sourceUrl = sheetId ? styleSheetUrls.get(sheetId) || (origin === "inspector" ? "<live-patch>" : undefined) : undefined;
     const line = typeof rule.selectorList?.range?.startLine === "number" ? rule.selectorList.range.startLine + 1 : undefined;
 
     for (const p of rule.style.cssProperties) {
-      if (!p?.name || p.disabled || p.parsedOk === false || !p.range) continue;
+      if (!p?.name || p.disabled || p.parsedOk === false) continue;
+      // Only skip synthetic longhands without range when an explicit declaration already exists on this rule.
       const name = String(p.name).toLowerCase();
+      if (!p.range && rule.style.cssProperties.some((other: any) => other !== p && other?.range && String(other.name).toLowerCase() === name)) {
+        continue;
+      }
       addCandidate(name, {
         source,
         value: String(p.value ?? "").trim(),
         selector,
         important: Boolean(p.important),
+        specificity,
         sourceUrl,
         line,
         order: ++order,
@@ -1705,53 +1840,55 @@ export function buildCascadeAttribution(
     addCandidate(name, {
       source: "inline",
       value,
-      selector: 'element.style (inline)',
+      selector: "element.style (inline)",
       important: inlineImportant.has(name),
+      specificity: 10_000_000,
       order: ++order,
     });
   }
 
-  // Inherited rules (lowest priority, closest ancestor wins).
+  // Inherited rules (lowest priority; closest ancestor wins, respecting specificity within the same ancestor depth).
   const inheritedEntries = Array.isArray(matched?.inherited) ? matched.inherited : [];
   for (let depth = 0; depth < inheritedEntries.length; depth++) {
     const inh = inheritedEntries[depth];
-    for (const p of inh?.inlineStyle?.cssProperties || []) {
-      if (!p?.name || p.disabled || p.parsedOk === false) continue;
-      const name = String(p.name).toLowerCase();
-      if (!byProp.has(name)) {
-        addCandidate(name, {
-          source: "inherited",
-          value: String(p.value ?? "").trim(),
-          selector: `ancestor[${depth + 1}] inline style`,
-          important: Boolean(p.important),
-          order: -1000 - depth,
-        });
-      }
-    }
+    let inhOrder = 0;
     for (const match of inh?.matchedCSSRules || []) {
       const rule = match?.rule;
       if (!rule?.style?.cssProperties) continue;
-      const selector = String(rule.selectorList?.text || "").trim() || `ancestor[${depth + 1}]`;
+      const { selector, specificity } = pickMatchedRuleSelector(match);
+      const label = selector || `ancestor[${depth + 1}]`;
       for (const p of rule.style.cssProperties) {
-        if (!p?.name || p.disabled || p.parsedOk === false || !p.range) continue;
+        if (!p?.name || p.disabled || p.parsedOk === false) continue;
         const name = String(p.name).toLowerCase();
-        if (!byProp.has(name)) {
-          addCandidate(name, {
-            source: "inherited",
-            value: String(p.value ?? "").trim(),
-            selector: `inherited from ${selector}`,
-            important: Boolean(p.important),
-            order: -2000 - depth,
-          });
-        }
+        addCandidate(name, {
+          source: "inherited",
+          value: String(p.value ?? "").trim(),
+          selector: `inherited from ${label}`,
+          important: Boolean(p.important),
+          specificity,
+          order: -(depth + 1) * 100_000_000 + (p.important ? 50_000_000 : 0) + specificity * 100 + (++inhOrder),
+        });
       }
+    }
+    for (const p of inh?.inlineStyle?.cssProperties || []) {
+      if (!p?.name || p.disabled || p.parsedOk === false) continue;
+      const name = String(p.name).toLowerCase();
+      addCandidate(name, {
+        source: "inherited",
+        value: String(p.value ?? "").trim(),
+        selector: `ancestor[${depth + 1}] inline style`,
+        important: Boolean(p.important),
+        specificity: 10_000_000,
+        order: -(depth + 1) * 100_000_000 + (p.important ? 60_000_000 : 40_000_000) + (++inhOrder),
+      });
     }
   }
 
   const rankOf = (c: Candidate) => {
     if (c.source === "inherited") return c.order;
-    const base = c.source === "inline" ? 4000 : c.source === "injected" ? 3000 : c.source === "author" ? 2000 : 1000;
-    return (c.important ? 10000 : 0) + base + c.order;
+    // Author and inspector/injected stylesheets share the author cascade tier so higher-specificity rules win accurately.
+    const originTier = c.source === "inline" ? 400_000_000_000 : c.source === "author" || c.source === "injected" ? 200_000_000_000 : 100_000_000_000;
+    return (c.important ? 1_000_000_000_000 : 0) + originTier + c.specificity * 10_000 + c.order;
   };
 
   const cascade: Record<string, CascadeRuleAttribution> = {};
@@ -1782,14 +1919,37 @@ export function buildCascadeAttribution(
   return { inlineStyles, cascade };
 }
 
-/** Container-scoped read-only health audit JS expression (strictly bounded, never scans full heavy DOM). */
-function buildHealthAuditExpression(selector: string, maxChildren: number, relativeTo?: string, includeSelectorSources = true): string {
+/** Batched container-scoped read-only health audit JS expression (1 round-trip, at most 1 stylesheet scan across all targets). */
+export function buildBatchHealthAuditExpression(
+  targets: readonly { selector: string; maxChildren: number; matchedIndex?: number }[],
+  relativeTo?: string,
+  includeSelectorSources = false,
+): string {
   return `(() => {
-    const root = document.querySelector(${JSON.stringify(selector)});
-    if (!root) return { found: false };
-    const relEl = ${relativeTo ? `document.querySelector(${JSON.stringify(relativeTo)})` : "null"};
+    const isElementVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) return false;
+      const cs = getComputedStyle(el);
+      return cs.display !== "none" && cs.visibility !== "hidden" && parseFloat(cs.opacity || "1") > 0;
+    };
+    const pickTarget = (selector, preferredIndex) => {
+      let list = [];
+      try { list = Array.from(document.querySelectorAll(selector)); } catch { return { el: null, matchCount: 0, matchedIndex: -1, visible: false }; }
+      if (!list.length) return { el: null, matchCount: 0, matchedIndex: -1, visible: false };
+      if (typeof preferredIndex === "number" && preferredIndex >= 0 && preferredIndex < list.length) {
+        const chosen = list[preferredIndex];
+        return { el: chosen, matchCount: list.length, matchedIndex: preferredIndex, visible: isElementVisible(chosen) };
+      }
+      for (let i = 0; i < list.length; i++) {
+        if (isElementVisible(list[i])) return { el: list[i], matchCount: list.length, matchedIndex: i, visible: true };
+      }
+      return { el: list[0], matchCount: list.length, matchedIndex: 0, visible: false };
+    };
+    const relPicked = ${relativeTo ? `pickTarget(${JSON.stringify(relativeTo)})` : "null"};
+    const relEl = relPicked ? relPicked.el : null;
     const relRect = relEl ? relEl.getBoundingClientRect() : null;
-    const matchCount = document.querySelectorAll(${JSON.stringify(selector)}).length;
+    const relativeToFound = ${relativeTo ? "Boolean(relEl)" : "true"};
     const cssPath = (el) => {
       if (!el || el.nodeType !== 1) return "";
       const tag = el.tagName.toLowerCase();
@@ -1799,205 +1959,236 @@ function buildHealthAuditExpression(selector: string, maxChildren: number, relat
         : "";
       return tag + cls;
     };
-    const r0 = root.getBoundingClientRect();
-    const cs0 = getComputedStyle(root);
-    const visible = r0.width > 0 && r0.height > 0 && cs0.display !== "none" && cs0.visibility !== "hidden" && parseFloat(cs0.opacity || "1") > 0;
-
-    // 1. Ancestor impact chain up to <html>
-    const ancestors = [];
-    let cur = root.parentElement;
-    let depth = 0;
-    while (cur && depth < 25) {
-      const cs = getComputedStyle(cur);
-      const flags = [];
-      if (cs.transform && cs.transform !== "none") flags.push("transform:" + cs.transform);
-      if (cs.zoom && cs.zoom !== "1" && cs.zoom !== "normal") flags.push("zoom:" + cs.zoom);
-      if (cs.filter && cs.filter !== "none") flags.push("filter:" + cs.filter);
-      if (cs.backdropFilter && cs.backdropFilter !== "none") flags.push("backdrop-filter:" + cs.backdropFilter);
-      if (["hidden", "clip", "scroll", "auto"].includes(cs.overflow) || ["hidden", "clip"].includes(cs.overflowX) || ["hidden", "clip"].includes(cs.overflowY)) {
-        flags.push("overflow:" + cs.overflowX + "/" + cs.overflowY);
-      }
-      if (cs.willChange && cs.willChange !== "auto") flags.push("will-change:" + cs.willChange);
-      if (cs.contain && cs.contain !== "none") flags.push("contain:" + cs.contain);
-      if (["fixed", "sticky", "absolute", "relative"].includes(cs.position) && (cs.zIndex !== "auto" || cs.position === "fixed" || cs.position === "sticky")) {
-        flags.push("position:" + cs.position + (cs.zIndex !== "auto" ? "(z=" + cs.zIndex + ")" : ""));
-      }
-      if (parseFloat(cs.opacity || "1") < 1) flags.push("opacity:" + cs.opacity);
-      if (flags.length) {
-        const ar = cur.getBoundingClientRect();
-        ancestors.push({
-          selector: cssPath(cur),
-          flags,
-          rect: { x: Math.round(ar.left * 10) / 10, y: Math.round(ar.top * 10) / 10, width: Math.round(ar.width * 10) / 10, height: Math.round(ar.height * 10) / 10 },
-        });
-      }
-      cur = cur.parentElement;
-      depth++;
-    }
-
-    // 2. Bounded descendant scan for overflows, occlusions, and hard walls
-    const occlusions = [];
-    const overflows = [];
-    const hardWalls = [];
-    const checkOverflow = (el) => {
-      if (overflows.length >= 20) return;
-      const cs = getComputedStyle(el);
-      const ox = el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0;
-      const oy = el.scrollHeight > el.clientHeight + 2 && el.clientHeight > 0 && (cs.overflowY === "hidden" || cs.overflowY === "clip");
-      if (ox || oy) {
-        overflows.push({
-          selector: cssPath(el),
-          axis: ox && oy ? "both" : ox ? "x" : "y",
-          scrollWidth: Math.round(el.scrollWidth),
-          clientWidth: Math.round(el.clientWidth),
-          scrollHeight: Math.round(el.scrollHeight),
-          clientHeight: Math.round(el.clientHeight),
-          overflowX: cs.overflowX,
-          overflowY: cs.overflowY,
-        });
-      }
-    };
-    checkOverflow(root);
-
-    const nodes = [root, ...Array.from(root.querySelectorAll("input, button, a, img, svg, [role], td, th, li, h1, h2, h3, h4, span, div")).slice(0, ${Math.max(10, Math.min(120, maxChildren * 2))})];
-    const seenOcc = new Set();
-    let svgHardcodedCount = 0;
-    let virtualizedRowCount = 0;
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 800;
+    const targets = ${JSON.stringify(targets)};
+    const resolvedRoots = targets.map((t) => pickTarget(t.selector, t.matchedIndex));
 
-    for (let i = 0; i < nodes.length; i++) {
-      const el = nodes[i];
-      if (i > 0) checkOverflow(el);
-      const tag = el.tagName.toLowerCase();
-
-      // Detect inline hardcoded SVG fill/stroke colors
-      if (tag === "svg" && svgHardcodedCount < 3) {
-        const painted = el.querySelectorAll("[fill], [stroke]");
-        for (const p of painted) {
-          const f = (p.getAttribute("fill") || "").trim();
-          const s = (p.getAttribute("stroke") || "").trim();
-          const isHardHex = (v) => /^#[0-9a-f]{3,8}$/i.test(v) || /^rgba?\\(/i.test(v);
-          if (isHardHex(f) || isHardHex(s)) {
-            svgHardcodedCount++;
-            hardWalls.push({
-              kind: "INLINE_SVG_COLOR",
-              selector: cssPath(el),
-              property: isHardHex(f) ? "fill" : "stroke",
-              detail: "内联 SVG 硬编码颜色（" + (isHardHex(f) ? "fill=" + f : "stroke=" + s) + "），外层 CSS color 无法直接改色",
-              recommendation: "建议将组件 SVG 改为 fill=currentColor 或暴露 CSS 变量，避免使用脆弱的 filter: brightness(0) invert(...) hack",
-            });
-            break;
-          }
-        }
-      }
-
-      // Detect react-window / virtualized list rows (position:absolute + inline height + inline top/transform)
-      if (el.style && el.style.height && el.style.position === "absolute" && (el.style.top || el.style.transform)) {
-        virtualizedRowCount++;
-      }
-
-      // Occlusion check via elementFromPoint on visible interactive/media elements inside viewport
-      if (occlusions.length < 15 && ["input", "button", "a", "img", "svg"].includes(tag) || (i === 0 && occlusions.length < 15)) {
-        const r = el.getBoundingClientRect();
-        if (r.width >= 4 && r.height >= 4 && r.right > 0 && r.bottom > 0 && r.left < vw && r.top < vh) {
-          const cx = Math.min(vw - 1, Math.max(0, r.left + r.width / 2));
-          const cy = Math.min(vh - 1, Math.max(0, r.top + r.height / 2));
-          const hit = document.elementFromPoint(cx, cy);
-          if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
-            const hr = hit.getBoundingClientRect();
-            const ix0 = Math.max(r.left, hr.left), iy0 = Math.max(r.top, hr.top);
-            const ix1 = Math.min(r.right, hr.right), iy1 = Math.min(r.bottom, hr.bottom);
-            const inter = Math.max(0, ix1 - ix0) * Math.max(0, iy1 - iy0);
-            const area = Math.max(1, r.width * r.height);
-            const ratio = Math.min(1, inter / area);
-            const key = cssPath(el) + "<-" + cssPath(hit);
-            if (ratio >= 0.15 && !seenOcc.has(key)) {
-              seenOcc.add(key);
-              occlusions.push({
-                selector: cssPath(el),
-                tag,
-                coveredBy: cssPath(hit),
-                coveredByZIndex: getComputedStyle(hit).zIndex,
-                occludedRatio: Math.round(ratio * 100) / 100,
-                rect: { x: Math.round(r.left * 10) / 10, y: Math.round(r.top * 10) / 10, width: Math.round(r.width * 10) / 10, height: Math.round(r.height * 10) / 10 },
-              });
-            }
-          }
-        }
-      }
-    }
-
-    if (virtualizedRowCount >= 2) {
-      hardWalls.push({
-        kind: "VIRTUALIZED_LIST_INLINE",
-        selector: cssPath(root),
-        property: "height",
-        detail: "检测到 " + virtualizedRowCount + " 个带内联 position:absolute + height/top 的虚拟列表项（如 react-window），外层 CSS 改行高会导致重叠或截断",
-        recommendation: "须在组件层修改 itemHeight / itemSize 属性（或暴露 prop），勿用纯外层 CSS 强改虚拟列表行高",
-      });
-    }
-
-    // Check if root itself or a visible overlapping popup is portaled directly under document.body
-    if (root.parentElement === document.body) {
-      hardWalls.push({
-        kind: "BODY_PORTAL_OVERLAY",
-        selector: cssPath(root),
-        detail: "目标元素直接挂载在 document.body 下（Portal 浮层），组件局部作用域 SCSS 选择器无法命中",
-        recommendation: "需确认浮层是否提供 popupClassName / getPopupContainer，避免给 body 挂全局类污染其他页面",
-      });
-    }
-
-    const rootOcc = occlusions.find((o) => o.selector === cssPath(root));
-    const rootOvf = {
-      overflowX: { overflow: root.scrollWidth > root.clientWidth + 1 && root.clientWidth > 0, scrollWidth: Math.round(root.scrollWidth), clientWidth: Math.round(root.clientWidth) },
-      overflowY: { overflow: root.scrollHeight > root.clientHeight + 2 && root.clientHeight > 0 && (cs0.overflowY === "hidden" || cs0.overflowY === "clip"), scrollHeight: Math.round(root.scrollHeight), clientHeight: Math.round(root.clientHeight) },
-    };
-
-    // Lightweight selector -> stylesheet href map for author rule attribution (only needed when cascade attribution is enabled).
-    const selectorSources = {};
+    // Single bounded stylesheet source scan shared across all matched roots in this batch.
+    const selectorSourcesByIdx = targets.map(() => ({}));
     if (${includeSelectorSources ? "true" : "false"}) {
       try {
-        const sheets = Array.from(document.styleSheets || []);
-        let inspectedRules = 0;
-        for (const sheet of sheets) {
-          if (inspectedRules > 4000) break;
-          const ownerNode = sheet.ownerNode;
-          const href = sheet.href || (ownerNode && ownerNode.getAttribute && ownerNode.getAttribute("data-vega-ui-patch") ? "<live-patch:" + ownerNode.getAttribute("data-vega-ui-patch") + ">" : "<inline-style>");
-          let rules;
-          try { rules = sheet.cssRules; } catch { continue; }
-          if (!rules) continue;
-          const walkRules = (list) => {
-            for (const rule of list) {
-              if (++inspectedRules > 4000) return;
-              if (rule.selectorText) {
-                try {
-                  if (root.matches(rule.selectorText)) {
-                    selectorSources[rule.selectorText.replace(/\\s+/g, " ").trim()] = href;
+        const activeRoots = resolvedRoots.map((r, idx) => (r.el ? { el: r.el, idx } : null)).filter(Boolean);
+        if (activeRoots.length) {
+          const sheets = Array.from(document.styleSheets || []);
+          let inspectedRules = 0;
+          for (const sheet of sheets) {
+            if (inspectedRules > 4000) break;
+            const ownerNode = sheet.ownerNode;
+            const href = sheet.href || (ownerNode && ownerNode.getAttribute && ownerNode.getAttribute("data-vega-ui-patch") ? "<live-patch:" + ownerNode.getAttribute("data-vega-ui-patch") + ">" : "<inline-style>");
+            let rules;
+            try { rules = sheet.cssRules; } catch { continue; }
+            if (!rules) continue;
+            const walkRules = (list) => {
+              for (const rule of list) {
+                if (++inspectedRules > 4000) return;
+                if (rule.selectorText) {
+                  const norm = rule.selectorText.replace(/\\s+/g, " ").trim();
+                  for (const item of activeRoots) {
+                    try {
+                      if (item.el.matches(rule.selectorText)) selectorSourcesByIdx[item.idx][norm] = href;
+                    } catch {}
                   }
-                } catch {}
-              } else if (rule.cssRules) {
-                walkRules(rule.cssRules);
+                } else if (rule.cssRules) {
+                  walkRules(rule.cssRules);
+                }
               }
-            }
-          };
-          walkRules(rules);
+            };
+            walkRules(rules);
+          }
         }
       } catch {}
     }
 
-    return {
-      found: true,
-      matchCount,
-      visible,
-      rect: { x: Math.round(r0.left * 10) / 10, y: Math.round(r0.top * 10) / 10, width: Math.round(r0.width * 10) / 10, height: Math.round(r0.height * 10) / 10 },
-      ...(relRect ? { relativeRect: { x: Math.round((r0.left - relRect.left) * 10) / 10, y: Math.round((r0.top - relRect.top) * 10) / 10, width: Math.round(r0.width * 10) / 10, height: Math.round(r0.height * 10) / 10 } } : {}),
-      rootOccludedRatio: rootOcc?.occludedRatio ?? 0,
-      rootOccludedBy: rootOcc?.coveredBy,
-      ...rootOvf,
-      selectorSources,
-      healthAudit: { occlusions, overflows, ancestors, hardWalls },
-    };
+    return targets.map((t, idx) => {
+      const picked = resolvedRoots[idx];
+      const root = picked.el;
+      if (!root) return { found: false, matchCount: 0, relativeToFound };
+      const r0 = root.getBoundingClientRect();
+      const cs0 = getComputedStyle(root);
+      const visible = picked.visible;
+
+      // 1. Ancestor impact chain up to <html>
+      const ancestors = [];
+      let cur = root.parentElement;
+      let depth = 0;
+      while (cur && depth < 25) {
+        const cs = getComputedStyle(cur);
+        const flags = [];
+        if (cs.transform && cs.transform !== "none") flags.push("transform:" + cs.transform);
+        if (cs.zoom && cs.zoom !== "1" && cs.zoom !== "normal") flags.push("zoom:" + cs.zoom);
+        if (cs.filter && cs.filter !== "none") flags.push("filter:" + cs.filter);
+        if (cs.backdropFilter && cs.backdropFilter !== "none") flags.push("backdrop-filter:" + cs.backdropFilter);
+        if (["hidden", "clip", "scroll", "auto"].includes(cs.overflow) || ["hidden", "clip"].includes(cs.overflowX) || ["hidden", "clip"].includes(cs.overflowY)) {
+          flags.push("overflow:" + cs.overflowX + "/" + cs.overflowY);
+        }
+        if (cs.willChange && cs.willChange !== "auto") flags.push("will-change:" + cs.willChange);
+        if (cs.contain && cs.contain !== "none") flags.push("contain:" + cs.contain);
+        if (["fixed", "sticky", "absolute", "relative"].includes(cs.position) && (cs.zIndex !== "auto" || cs.position === "fixed" || cs.position === "sticky")) {
+          flags.push("position:" + cs.position + (cs.zIndex !== "auto" ? "(z=" + cs.zIndex + ")" : ""));
+        }
+        if (parseFloat(cs.opacity || "1") < 1) flags.push("opacity:" + cs.opacity);
+        if (flags.length) {
+          const ar = cur.getBoundingClientRect();
+          ancestors.push({
+            selector: cssPath(cur),
+            flags,
+            rect: { x: Math.round(ar.left * 10) / 10, y: Math.round(ar.top * 10) / 10, width: Math.round(ar.width * 10) / 10, height: Math.round(ar.height * 10) / 10 },
+          });
+        }
+        cur = cur.parentElement;
+        depth++;
+      }
+
+      // 2. Bounded descendant scan for overflows, occlusions, and hard walls
+      const occlusions = [];
+      const overflows = [];
+      const hardWalls = [];
+      const checkOverflow = (el) => {
+        if (overflows.length >= 20) return;
+        const cs = getComputedStyle(el);
+        const ox = el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0;
+        const oy = el.scrollHeight > el.clientHeight + 2 && el.clientHeight > 0 && (cs.overflowY === "hidden" || cs.overflowY === "clip");
+        if (ox || oy) {
+          overflows.push({
+            selector: cssPath(el),
+            axis: ox && oy ? "both" : ox ? "x" : "y",
+            scrollWidth: Math.round(el.scrollWidth),
+            clientWidth: Math.round(el.clientWidth),
+            scrollHeight: Math.round(el.scrollHeight),
+            clientHeight: Math.round(el.clientHeight),
+            overflowX: cs.overflowX,
+            overflowY: cs.overflowY,
+          });
+        }
+      };
+      checkOverflow(root);
+
+      const maxScan = Math.max(10, Math.min(120, (t.maxChildren || 40) * 2));
+      const nodes = [root, ...Array.from(root.querySelectorAll("input, button, a, img, svg, [role], td, th, li, h1, h2, h3, h4, span, div")).slice(0, maxScan)];
+      const seenOcc = new Set();
+      let svgHardcodedCount = 0;
+      let virtualizedRowCount = 0;
+      let rootOcclusionSampled = false;
+      let rootOcclusionSkipReason = "";
+      let rootOccludedRatio = 0;
+      let rootOccludedBy = undefined;
+
+      for (let i = 0; i < nodes.length; i++) {
+        const el = nodes[i];
+        if (i > 0) checkOverflow(el);
+        const tag = el.tagName.toLowerCase();
+
+        if (tag === "svg" && svgHardcodedCount < 3) {
+          const painted = el.querySelectorAll("[fill], [stroke]");
+          for (const p of painted) {
+            const f = (p.getAttribute("fill") || "").trim();
+            const s = (p.getAttribute("stroke") || "").trim();
+            const isHardHex = (v) => /^#[0-9a-f]{3,8}$/i.test(v) || /^rgba?\\(/i.test(v);
+            if (isHardHex(f) || isHardHex(s)) {
+              svgHardcodedCount++;
+              hardWalls.push({
+                kind: "INLINE_SVG_COLOR",
+                selector: cssPath(el),
+                property: isHardHex(f) ? "fill" : "stroke",
+                detail: "内联 SVG 硬编码颜色（" + (isHardHex(f) ? "fill=" + f : "stroke=" + s) + "），外层 CSS color 无法直接改色",
+                recommendation: "建议将组件 SVG 改为 fill=currentColor 或暴露 CSS 变量，避免使用脆弱的 filter: brightness(0) invert(...) hack",
+              });
+              break;
+            }
+          }
+        }
+
+        if (el.style && el.style.height && el.style.position === "absolute" && (el.style.top || el.style.transform)) {
+          virtualizedRowCount++;
+        }
+
+        if ((occlusions.length < 15 && ["input", "button", "a", "img", "svg"].includes(tag)) || i === 0) {
+          const r = el.getBoundingClientRect();
+          const vx0 = Math.max(0, r.left), vy0 = Math.max(0, r.top);
+          const vx1 = Math.min(vw, r.right), vy1 = Math.min(vh, r.bottom);
+          const inViewport = r.width >= 4 && r.height >= 4 && (vx1 - vx0) >= 2 && (vy1 - vy0) >= 2;
+          if (!inViewport) {
+            if (i === 0) rootOcclusionSkipReason = "目标元素当前位于视口外或可见采样尺寸不足，未执行真实遮挡采样";
+          } else {
+            const cx = (vx0 + vx1) / 2;
+            const cy = (vy0 + vy1) / 2;
+            const hit = document.elementFromPoint(cx, cy);
+            if (!hit) {
+              if (i === 0) rootOcclusionSkipReason = "elementFromPoint 未返回有效命中节点，遮挡状态未确认";
+            } else {
+              if (i === 0) rootOcclusionSampled = true;
+              if (hit !== el && !el.contains(hit) && !hit.contains(el)) {
+                const hr = hit.getBoundingClientRect();
+                const ix0 = Math.max(r.left, hr.left), iy0 = Math.max(r.top, hr.top);
+                const ix1 = Math.min(r.right, hr.right), iy1 = Math.min(r.bottom, hr.bottom);
+                const inter = Math.max(0, ix1 - ix0) * Math.max(0, iy1 - iy0);
+                const area = Math.max(1, r.width * r.height);
+                const ratio = Math.min(1, inter / area);
+                const roundedRatio = Math.round(ratio * 100) / 100;
+                const coveredSelector = cssPath(hit);
+                if (i === 0 && ratio >= 0.15) {
+                  rootOccludedRatio = roundedRatio;
+                  rootOccludedBy = coveredSelector;
+                }
+                const key = cssPath(el) + "<-" + coveredSelector;
+                if (occlusions.length < 15 && ratio >= 0.15 && !seenOcc.has(key)) {
+                  seenOcc.add(key);
+                  occlusions.push({
+                    selector: cssPath(el),
+                    tag,
+                    coveredBy: coveredSelector,
+                    coveredByZIndex: getComputedStyle(hit).zIndex,
+                    occludedRatio: roundedRatio,
+                    rect: { x: Math.round(r.left * 10) / 10, y: Math.round(r.top * 10) / 10, width: Math.round(r.width * 10) / 10, height: Math.round(r.height * 10) / 10 },
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (virtualizedRowCount >= 2) {
+        hardWalls.push({
+          kind: "VIRTUALIZED_LIST_INLINE",
+          selector: cssPath(root),
+          property: "height",
+          detail: "检测到 " + virtualizedRowCount + " 个带内联 position:absolute + height/top 的虚拟列表项（如 react-window），外层 CSS 改行高会导致重叠或截断",
+          recommendation: "须在组件层修改 itemHeight / itemSize 属性（或暴露 prop），勿用纯外层 CSS 强改虚拟列表行高",
+        });
+      }
+
+      if (root.parentElement === document.body) {
+        hardWalls.push({
+          kind: "BODY_PORTAL_OVERLAY",
+          selector: cssPath(root),
+          detail: "目标元素直接挂载在 document.body 下（Portal 浮层），组件局部作用域 SCSS 选择器无法命中",
+          recommendation: "需确认浮层是否提供 popupClassName / getPopupContainer，避免给 body 挂全局类污染其他页面",
+        });
+      }
+
+      const rootOvf = {
+        overflowX: { overflow: root.scrollWidth > root.clientWidth + 1 && root.clientWidth > 0, scrollWidth: Math.round(root.scrollWidth), clientWidth: Math.round(root.clientWidth) },
+        overflowY: { overflow: root.scrollHeight > root.clientHeight + 2 && root.clientHeight > 0 && (cs0.overflowY === "hidden" || cs0.overflowY === "clip"), scrollHeight: Math.round(root.scrollHeight), clientHeight: Math.round(root.clientHeight) },
+      };
+
+      return {
+        found: true,
+        matchCount: picked.matchCount,
+        matchedIndex: picked.matchedIndex,
+        visible,
+        relativeToFound,
+        rect: { x: Math.round(r0.left * 10) / 10, y: Math.round(r0.top * 10) / 10, width: Math.round(r0.width * 10) / 10, height: Math.round(r0.height * 10) / 10 },
+        ...(relRect ? { relativeRect: { x: Math.round((r0.left - relRect.left) * 10) / 10, y: Math.round((r0.top - relRect.top) * 10) / 10, width: Math.round(r0.width * 10) / 10, height: Math.round(r0.height * 10) / 10 } } : {}),
+        ...(rootOcclusionSampled ? { rootOccludedRatio } : {}),
+        ...(rootOccludedBy ? { rootOccludedBy } : {}),
+        ...(rootOcclusionSkipReason ? { rootOcclusionUnverified: rootOcclusionSkipReason } : {}),
+        ...rootOvf,
+        selectorSources: selectorSourcesByIdx[idx],
+        healthAudit: { occlusions, overflows, ancestors, hardWalls },
+      };
+    });
   })()`;
 }
 
@@ -2006,9 +2197,11 @@ export type InspectStylesResult = {
   selector: string;
   found: boolean;
   matchCount: number;
+  matchedIndex?: number;
   visible: boolean;
   rect?: { x: number; y: number; width: number; height: number };
   relativeRect?: { x: number; y: number; width: number; height: number };
+  relativeToFound?: boolean;
   boxModel?: {
     content?: { x: number; y: number; width: number; height: number };
     padding?: { x: number; y: number; width: number; height: number };
@@ -2021,6 +2214,7 @@ export type InspectStylesResult = {
   cascade?: Record<string, CascadeRuleAttribution>;
   rootOccludedRatio?: number;
   rootOccludedBy?: string;
+  rootOcclusionUnverified?: string;
   rootOverflowX?: { overflow: boolean; scrollWidth: number; clientWidth: number };
   rootOverflowY?: { overflow: boolean; scrollHeight: number; clientHeight: number };
   healthAudit?: LayoutHealthAudit;
@@ -2046,31 +2240,41 @@ type InspectTarget = {
   maxChildren: number;
 };
 
-/** Zero-CDP-domain lightweight batch probe (1 Runtime.evaluate round-trip, no DOM.enable / CSS.enable overhead). */
+/** Zero-CDP-domain lightweight batch probe (1 Runtime.evaluate round-trip, visible-first matching, full CSSOM shorthands). */
 function buildLightStyleProbeExpression(
   targets: readonly { selector: string; properties: readonly string[] }[],
   relativeTo?: string,
 ): string {
   return `(() => {
-    const relEl = ${relativeTo ? `document.querySelector(${JSON.stringify(relativeTo)})` : "null"};
+    const isElementVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) return false;
+      const cs = getComputedStyle(el);
+      return cs.display !== "none" && cs.visibility !== "hidden" && parseFloat(cs.opacity || "1") > 0;
+    };
+    const pickTarget = (selector) => {
+      let list = [];
+      try { list = Array.from(document.querySelectorAll(selector)); } catch { return { el: null, matchCount: 0, matchedIndex: -1, visible: false }; }
+      if (!list.length) return { el: null, matchCount: 0, matchedIndex: -1, visible: false };
+      for (let i = 0; i < list.length; i++) {
+        if (isElementVisible(list[i])) return { el: list[i], matchCount: list.length, matchedIndex: i, visible: true };
+      }
+      return { el: list[0], matchCount: list.length, matchedIndex: 0, visible: false };
+    };
+    const relPicked = ${relativeTo ? `pickTarget(${JSON.stringify(relativeTo)})` : "null"};
+    const relEl = relPicked ? relPicked.el : null;
     const relRect = relEl ? relEl.getBoundingClientRect() : null;
+    const relativeToFound = ${relativeTo ? "Boolean(relEl)" : "true"};
     const round1 = (v) => Math.round(v * 10) / 10;
     const num = (v) => { const n = parseFloat(v || "0"); return Number.isFinite(n) ? n : 0; };
     const targets = ${JSON.stringify(targets)};
     return targets.map((t) => {
-      let el = null;
-      let matchCount = 0;
-      try {
-        const list = document.querySelectorAll(t.selector);
-        matchCount = list.length;
-        el = list[0] || null;
-      } catch {
-        return { found: false, matchCount: 0 };
-      }
-      if (!el) return { found: false, matchCount: 0 };
+      const picked = pickTarget(t.selector);
+      const el = picked.el;
+      if (!el) return { found: false, matchCount: 0, relativeToFound };
       const r = el.getBoundingClientRect();
       const cs = getComputedStyle(el);
-      const visible = r.width > 0 && r.height > 0 && cs.display !== "none" && cs.visibility !== "hidden" && parseFloat(cs.opacity || "1") > 0;
       const computedStyles = {};
       for (const prop of t.properties) {
         const v = cs.getPropertyValue(prop);
@@ -2093,8 +2297,10 @@ function buildLightStyleProbeExpression(
       const margin = { x: round1(r.left - ml), y: round1(r.top - mt), width: round1(r.width + ml + mr), height: round1(r.height + mt + mb) };
       return {
         found: true,
-        matchCount,
-        visible,
+        matchCount: picked.matchCount,
+        matchedIndex: picked.matchedIndex,
+        visible: picked.visible,
+        relativeToFound,
         rect,
         ...(relRect ? { relativeRect: { x: round1(r.left - relRect.left), y: round1(r.top - relRect.top), width: round1(r.width), height: round1(r.height) } } : {}),
         boxModel: { content, padding, border, margin },
@@ -2105,13 +2311,14 @@ function buildLightStyleProbeExpression(
   })()`;
 }
 
-function emptyInspectResult(tabTag: string, selector: string): InspectStylesResult {
+function emptyInspectResult(tabTag: string, selector: string, relativeToFound?: boolean): InspectStylesResult {
   return {
     tabTag,
     selector,
     found: false,
     matchCount: 0,
     visible: false,
+    ...(relativeToFound !== undefined ? { relativeToFound } : {}),
     computedStyles: {},
     inlineStyles: {},
     inlineBlockedProperties: [],
@@ -2119,7 +2326,28 @@ function emptyInspectResult(tabTag: string, selector: string): InspectStylesResu
   };
 }
 
-/** Shared batch inspector: uses zero-domain lightweight probe when cascade is off, or single shared DOM+CSS session with guaranteed cleanup when cascade is on. */
+function isInlineValueOverridden(inlineVal: string, computedVal: string | undefined): boolean {
+  if (!computedVal) return false;
+  const normIn = inlineVal.replace(/\s+/g, " ").trim().toLowerCase();
+  const normComp = computedVal.replace(/\s+/g, " ").trim().toLowerCase();
+  if (normIn === normComp) return false;
+  const inColor = parseCssColor(normIn);
+  const compColor = parseCssColor(normComp);
+  if (inColor && compColor) {
+    return (
+      Math.max(Math.abs(inColor.r - compColor.r), Math.abs(inColor.g - compColor.g), Math.abs(inColor.b - compColor.b)) > 2 ||
+      Math.abs(inColor.a - compColor.a) > 0.04
+    );
+  }
+  const inNum = parseFloat(normIn);
+  const compNum = parseFloat(normComp);
+  if (/^-?\d+(?:\.\d+)?(?:px)?$/.test(normIn) && /^-?\d+(?:\.\d+)?(?:px)?$/.test(normComp) && Number.isFinite(inNum) && Number.isFinite(compNum)) {
+    return Math.abs(inNum - compNum) > 0.5;
+  }
+  return true;
+}
+
+/** Shared batch inspector: uses zero-domain lightweight probe when cascade is off, or single shared DOM+CSS session with CSSOM measurement & guaranteed cleanup when cascade is on. */
 async function inspectTargets(
   chrome: Chrome,
   tabTag: string,
@@ -2128,7 +2356,35 @@ async function inspectTargets(
   signal: AbortSignal,
 ): Promise<InspectStylesResult[]> {
   const needCascade = targets.some((t) => t.includeCascade);
+  const needHealthAudit = targets.some((t) => t.includeHealthAudit);
   const relativeTo = opts.relativeTo;
+
+  const runBatchHealthAudit = async (
+    matchedIndices: readonly (number | undefined)[],
+    collectSources: boolean,
+  ): Promise<{ audits?: any[]; skippedReason?: string }> => {
+    if (!needHealthAudit) return {};
+    try {
+      const raw = await evalBounded<any>(
+        chrome,
+        tabTag,
+        buildBatchHealthAuditExpression(
+          targets.map((t, idx) => ({ selector: t.selector, maxChildren: t.maxChildren, matchedIndex: matchedIndices[idx] })),
+          relativeTo,
+          collectSources,
+        ),
+        signal,
+        Math.min(10000, 3500 + targets.length * 120),
+      );
+      if (Array.isArray(raw)) return { audits: raw };
+      if (raw && typeof raw === "object") return { audits: targets.map(() => raw) };
+      return {};
+    } catch (e: any) {
+      return {
+        skippedReason: String(e?.message || "主线程繁忙，已跳过动态布局体检（基础计算样式已返回）"),
+      };
+    }
+  };
 
   // Fast path: when no target asks for CDP cascade attribution, avoid DOM.enable/CSS.enable completely!
   if (!needCascade) {
@@ -2145,35 +2401,47 @@ async function inspectTargets(
       throw enhanceCdpTimeoutError(err, "轻量样式测量失败");
     }
 
+    const matchedIndices = targets.map((_, i) => {
+      const p = Array.isArray(probes) ? probes[i] : undefined;
+      return typeof p?.matchedIndex === "number" ? p.matchedIndex : undefined;
+    });
+    const { audits, skippedReason } = await runBatchHealthAudit(matchedIndices, false);
+
     const results: InspectStylesResult[] = [];
     for (let i = 0; i < targets.length; i++) {
       const target = targets[i];
       const base = Array.isArray(probes) ? probes[i] : undefined;
+      const relFound = typeof base?.relativeToFound === "boolean"
+        ? base.relativeToFound
+        : relativeTo
+          ? Boolean(base?.relativeRect)
+          : true;
       if (!base?.found) {
-        results.push(emptyInspectResult(tabTag, target.selector));
+        results.push(emptyInspectResult(tabTag, target.selector, relFound));
         continue;
       }
+      const computedStyles: Record<string, string> = base.computedStyles || {};
       const inlineStyles: Record<string, string> = base.inlineStyles || {};
-      const inlineBlockedProperties = target.properties.filter((p) => p in inlineStyles);
+      const inlineBlockedProperties = target.properties.filter(
+        (p) => p in inlineStyles && !isInlineValueOverridden(inlineStyles[p], computedStyles[p]),
+      );
       let healthAudit: LayoutHealthAudit = { occlusions: [], overflows: [], ancestors: [], hardWalls: [] };
       let matchCount = Number(base.matchCount) || 1;
+      const matchedIndex = typeof base.matchedIndex === "number" ? base.matchedIndex : undefined;
       let visible = Boolean(base.visible);
       let rect = base.rect;
       let relativeRect = base.relativeRect;
       let rootOccludedRatio: number | undefined;
       let rootOccludedBy: string | undefined;
+      let rootOcclusionUnverified: string | undefined;
       let rootOverflowX: { overflow: boolean; scrollWidth: number; clientWidth: number } | undefined;
       let rootOverflowY: { overflow: boolean; scrollHeight: number; clientHeight: number } | undefined;
 
       if (target.includeHealthAudit) {
-        try {
-          const audit = await evalBounded<any>(
-            chrome,
-            tabTag,
-            buildHealthAuditExpression(target.selector, target.maxChildren, relativeTo, false),
-            signal,
-            3500,
-          );
+        if (skippedReason) {
+          healthAudit.skippedReason = skippedReason;
+        } else {
+          const audit = audits?.[i];
           if (audit?.found) {
             matchCount = Number(audit.matchCount) || matchCount;
             visible = Boolean(audit.visible);
@@ -2181,12 +2449,11 @@ async function inspectTargets(
             if (audit.relativeRect) relativeRect = audit.relativeRect;
             if (typeof audit.rootOccludedRatio === "number") rootOccludedRatio = audit.rootOccludedRatio;
             if (typeof audit.rootOccludedBy === "string") rootOccludedBy = audit.rootOccludedBy;
+            if (typeof audit.rootOcclusionUnverified === "string") rootOcclusionUnverified = audit.rootOcclusionUnverified;
             if (audit.overflowX) rootOverflowX = audit.overflowX;
             if (audit.overflowY) rootOverflowY = audit.overflowY;
             if (audit.healthAudit) healthAudit = audit.healthAudit;
           }
-        } catch (e: any) {
-          healthAudit.skippedReason = String(e?.message || "主线程繁忙，已跳过动态布局体检（基础计算样式已返回）");
         }
       }
 
@@ -2215,15 +2482,18 @@ async function inspectTargets(
         selector: target.selector,
         found: true,
         matchCount,
+        ...(matchedIndex !== undefined && (matchCount > 1 || matchedIndex > 0) ? { matchedIndex } : {}),
         visible,
+        relativeToFound: relFound,
         ...(rect ? { rect } : {}),
         ...(relativeRect ? { relativeRect } : {}),
         ...(base.boxModel ? { boxModel: base.boxModel } : {}),
-        computedStyles: base.computedStyles || {},
+        computedStyles,
         inlineStyles,
         inlineBlockedProperties,
         ...(rootOccludedRatio !== undefined ? { rootOccludedRatio } : {}),
         ...(rootOccludedBy ? { rootOccludedBy } : {}),
+        ...(rootOcclusionUnverified ? { rootOcclusionUnverified } : {}),
         ...(rootOverflowX ? { rootOverflowX } : {}),
         ...(rootOverflowY ? { rootOverflowY } : {}),
         ...(target.includeHealthAudit ? { healthAudit } : {}),
@@ -2233,7 +2503,7 @@ async function inspectTargets(
     return results;
   }
 
-  // Cascade path: enable DOM + CSS ONCE, fetch document & relativeTo ONCE, and clean up domains in finally.
+  // Cascade path: enable DOM + CSS ONCE, collect unified CSSOM computed values & batch health audit, then fetch CDP matched rules on exact matched nodes.
   let domEnabled = false;
   let cssEnabled = false;
   let timedOut = false;
@@ -2252,60 +2522,152 @@ async function inspectTargets(
     const rootNodeId = Number(doc?.root?.nodeId || 0);
     assert(rootNodeId > 0, "无法获取页面 DOM 根节点");
 
+    // Collect authoritative CSSOM computedStyles (including shorthands) + visible-first matchedIndex + viewport rects in 1 round-trip when Runtime.evaluate is available.
+    let cssomProbes: any[] | undefined;
+    try {
+      const rawProbes = await evalBounded<any>(
+        chrome,
+        tabTag,
+        buildLightStyleProbeExpression(targets.map((t) => ({ selector: t.selector, properties: t.properties })), relativeTo),
+        signal,
+        4000,
+      );
+      if (Array.isArray(rawProbes)) cssomProbes = rawProbes;
+    } catch {
+      cssomProbes = undefined;
+    }
+
+    const matchedIndices = targets.map((_, i) => {
+      const p = cssomProbes?.[i];
+      return typeof p?.matchedIndex === "number" ? p.matchedIndex : undefined;
+    });
+    const { audits, skippedReason } = await runBatchHealthAudit(matchedIndices, true);
+
+    // Fallback viewport scroll offset & relativeTo rect when Runtime.evaluate is mocked/unavailable.
+    let scrollX = 0;
+    let scrollY = 0;
+    if (!cssomProbes) {
+      const metrics = await chrome.cdp(tabTag, "Page.getLayoutMetrics", {}, undefined, signal).catch(() => undefined);
+      const vp = metrics?.cssVisualViewport || metrics?.visualViewport || metrics?.cssLayoutViewport || metrics?.layoutViewport || {};
+      scrollX = Number(vp.pageX ?? 0) || 0;
+      scrollY = Number(vp.pageY ?? 0) || 0;
+    }
+
     let relBorderRect: { x: number; y: number; width: number; height: number } | undefined;
-    if (relativeTo) {
-      const relNode = await chrome.cdp(tabTag, "DOM.querySelector", { nodeId: rootNodeId, selector: relativeTo }, undefined, signal).catch((err) => {
+    let cdpRelFound = true;
+    if (relativeTo && !cssomProbes) {
+      const { nodeIds: relIds } = await cdpQueryNodes(chrome, tabTag, relativeTo, signal, { skipEnable: true, rootNodeId }).catch((err) => {
         if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "DOM.querySelector");
-        return undefined;
+        return { rootNodeId, nodeIds: [] as number[] };
       });
-      if (relNode?.nodeId) {
-        const relBoxRes = await chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId: relNode.nodeId }, undefined, signal).catch((err) => {
+      cdpRelFound = relIds.length > 0;
+      for (const relId of relIds.slice(0, 30)) {
+        const relBoxRes = await chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId: relId }, undefined, signal).catch((err) => {
           if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "DOM.getBoxModel");
           return undefined;
         });
-        relBorderRect = quadToRect(relBoxRes?.model?.border || relBoxRes?.model?.content);
+        const candidateRect = quadToRect(relBoxRes?.model?.border || relBoxRes?.model?.content);
+        if (candidateRect && (relIds.length === 1 || (candidateRect.width > 0 && candidateRect.height > 0))) {
+          relBorderRect = candidateRect;
+          break;
+        }
       }
     }
 
+    const toViewportRect = (r: { x: number; y: number; width: number; height: number } | undefined) =>
+      r
+        ? {
+            x: Math.round((r.x - scrollX) * 10) / 10,
+            y: Math.round((r.y - scrollY) * 10) / 10,
+            width: r.width,
+            height: r.height,
+          }
+        : undefined;
+
     const results: InspectStylesResult[] = [];
-    for (const target of targets) {
-      let foundNode: any;
+    for (let i = 0; i < targets.length; i++) {
+      const target = targets[i];
+      const probe = cssomProbes?.[i];
+      const audit = !skippedReason ? audits?.[i] : undefined;
+      const relFound = typeof probe?.relativeToFound === "boolean"
+        ? probe.relativeToFound
+        : typeof audit?.relativeToFound === "boolean"
+          ? audit.relativeToFound
+          : relativeTo
+            ? cdpRelFound
+            : true;
+
+      let nodeIds: number[] = [];
       try {
-        foundNode = await chrome.cdp(tabTag, "DOM.querySelector", { nodeId: rootNodeId, selector: target.selector }, undefined, signal);
+        ({ nodeIds } = await cdpQueryNodes(chrome, tabTag, target.selector, signal, { skipEnable: true, rootNodeId }));
       } catch (err) {
         if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "DOM.querySelector");
-        foundNode = undefined;
+        nodeIds = [];
       }
-      const nodeId = Number(foundNode?.nodeId || 0);
-      if (!nodeId) {
-        results.push(emptyInspectResult(tabTag, target.selector));
+
+      let preferredIdx = typeof probe?.matchedIndex === "number" && probe.matchedIndex >= 0
+        ? probe.matchedIndex
+        : typeof audit?.matchedIndex === "number" && audit.matchedIndex >= 0
+          ? audit.matchedIndex
+          : -1;
+      let preBoxRes: any;
+      if (preferredIdx < 0 && nodeIds.length > 1) {
+        const cap = Math.min(nodeIds.length, 30);
+        for (let k = 0; k < cap; k++) {
+          const candBox = await chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId: nodeIds[k] }, undefined, signal).catch((err) => {
+            if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "DOM.getBoxModel");
+            return undefined;
+          });
+          const candRect = quadToRect(candBox?.model?.border || candBox?.model?.content);
+          if (candRect && candRect.width > 0 && candRect.height > 0) {
+            preferredIdx = k;
+            preBoxRes = candBox;
+            break;
+          }
+        }
+      }
+      if (preferredIdx < 0) preferredIdx = 0;
+      const nodeId = nodeIds[preferredIdx] || nodeIds[0] || 0;
+      if (!nodeId && !probe?.found) {
+        results.push(emptyInspectResult(tabTag, target.selector, relFound));
         continue;
       }
 
-      const [boxRes, compRes, matchedRes] = await Promise.all([
-        chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId }, undefined, signal).catch((err) => {
-          if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "DOM.getBoxModel");
-          return undefined;
-        }),
-        chrome.cdp(tabTag, "CSS.getComputedStyleForNode", { nodeId }, undefined, signal).catch((err) => {
-          if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "CSS.getComputedStyleForNode");
-          return undefined;
-        }),
-        target.includeCascade
-          ? chrome.cdp(tabTag, "CSS.getMatchedStylesForNode", { nodeId }, undefined, signal).catch((err) => {
-              if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "CSS.getMatchedStylesForNode");
-              return undefined;
-            })
-          : Promise.resolve(undefined),
-      ]);
+      const [boxRes, compRes, matchedRes] = nodeId
+        ? await Promise.all([
+            preBoxRes
+              ? Promise.resolve(preBoxRes)
+              : chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId }, undefined, signal).catch((err) => {
+                  if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "DOM.getBoxModel");
+                  return undefined;
+                }),
+            probe?.computedStyles
+              ? Promise.resolve(undefined)
+              : chrome.cdp(tabTag, "CSS.getComputedStyleForNode", { nodeId }, undefined, signal).catch((err) => {
+                  if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "CSS.getComputedStyleForNode");
+                  return undefined;
+                }),
+            target.includeCascade
+              ? chrome.cdp(tabTag, "CSS.getMatchedStylesForNode", { nodeId }, undefined, signal).catch((err) => {
+                  if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "CSS.getMatchedStylesForNode");
+                  return undefined;
+                })
+              : Promise.resolve(undefined),
+          ])
+        : [undefined, undefined, undefined];
 
       const allComputed: Record<string, string> = {};
       for (const row of compRes?.computedStyle || []) {
         if (row?.name) allComputed[String(row.name).toLowerCase()] = String(row.value ?? "");
       }
+      if (probe?.computedStyles && typeof probe.computedStyles === "object") {
+        for (const [k, v] of Object.entries(probe.computedStyles)) {
+          if (typeof v === "string" && v) allComputed[k.toLowerCase()] = v;
+        }
+      }
       const computedStyles: Record<string, string> = {};
       for (const prop of target.properties) {
-        if (prop in allComputed) computedStyles[prop] = allComputed[prop];
+        if (prop in allComputed && allComputed[prop] !== "") computedStyles[prop] = allComputed[prop];
       }
 
       const styleSheetUrls = new Map<string, string>();
@@ -2315,63 +2677,62 @@ async function inspectTargets(
         if (sid && url) styleSheetUrls.set(sid, url);
       }
 
-      const { inlineStyles, cascade } = buildCascadeAttribution(matchedRes, allComputed, target.properties, styleSheetUrls);
-      const inlineBlockedProperties = Object.values(cascade)
-        .filter((c) => c.blockedByInline)
-        .map((c) => c.property);
+      const { inlineStyles: cdpInline, cascade } = buildCascadeAttribution(matchedRes, allComputed, target.properties, styleSheetUrls);
+      const inlineStyles = Object.keys(cdpInline).length ? cdpInline : (probe?.inlineStyles || {});
+      const inlineBlockedProperties = target.includeCascade
+        ? Object.values(cascade)
+            .filter((c) => c.blockedByInline)
+            .map((c) => c.property)
+        : target.properties.filter((p) => p in inlineStyles && !isInlineValueOverridden(inlineStyles[p], computedStyles[p]));
 
-      const borderRect = quadToRect(boxRes?.model?.border || boxRes?.model?.content);
+      const rawBorderRect = quadToRect(boxRes?.model?.border || boxRes?.model?.content);
+      const vpBorderRect = toViewportRect(rawBorderRect);
       const cdpRelativeRect =
-        borderRect && relBorderRect
+        rawBorderRect && relBorderRect
           ? {
-              x: Math.round((borderRect.x - relBorderRect.x) * 10) / 10,
-              y: Math.round((borderRect.y - relBorderRect.y) * 10) / 10,
-              width: borderRect.width,
-              height: borderRect.height,
+              x: Math.round((rawBorderRect.x - relBorderRect.x) * 10) / 10,
+              y: Math.round((rawBorderRect.y - relBorderRect.y) * 10) / 10,
+              width: rawBorderRect.width,
+              height: rawBorderRect.height,
             }
           : undefined;
 
       let healthAudit: LayoutHealthAudit = { occlusions: [], overflows: [], ancestors: [], hardWalls: [] };
-      let matchCount = 1;
-      let visible = Boolean(borderRect && borderRect.width > 0 && borderRect.height > 0 && allComputed.display !== "none" && allComputed.visibility !== "hidden");
-      let rect = borderRect;
-      let relativeRect = cdpRelativeRect;
+      let matchCount = Number(probe?.matchCount ?? nodeIds.length) || 1;
+      let visible = typeof probe?.visible === "boolean"
+        ? probe.visible
+        : Boolean(rawBorderRect && rawBorderRect.width > 0 && rawBorderRect.height > 0 && allComputed.display !== "none" && allComputed.visibility !== "hidden");
+      let rect = probe?.rect || vpBorderRect;
+      let relativeRect = probe?.relativeRect || cdpRelativeRect;
       let rootOccludedRatio: number | undefined;
       let rootOccludedBy: string | undefined;
+      let rootOcclusionUnverified: string | undefined;
       let rootOverflowX: { overflow: boolean; scrollWidth: number; clientWidth: number } | undefined;
       let rootOverflowY: { overflow: boolean; scrollHeight: number; clientHeight: number } | undefined;
 
       if (target.includeHealthAudit) {
-        try {
-          const probe = await evalBounded<any>(
-            chrome,
-            tabTag,
-            buildHealthAuditExpression(target.selector, target.maxChildren, relativeTo, target.includeCascade),
-            signal,
-            3500,
-          );
-          if (probe?.found) {
-            matchCount = Number(probe.matchCount) || 1;
-            visible = Boolean(probe.visible);
-            if (probe.rect) rect = probe.rect;
-            if (probe.relativeRect) relativeRect = probe.relativeRect;
-            if (typeof probe.rootOccludedRatio === "number") rootOccludedRatio = probe.rootOccludedRatio;
-            if (typeof probe.rootOccludedBy === "string") rootOccludedBy = probe.rootOccludedBy;
-            if (probe.overflowX) rootOverflowX = probe.overflowX;
-            if (probe.overflowY) rootOverflowY = probe.overflowY;
-            if (probe.healthAudit) healthAudit = probe.healthAudit;
-            if (probe.selectorSources && typeof probe.selectorSources === "object") {
-              for (const attr of Object.values(cascade)) {
-                if (!attr.sourceUrl && attr.winnerSource === "author" && attr.selector) {
-                  const norm = attr.selector.replace(/\s+/g, " ").trim();
-                  const found = probe.selectorSources[norm];
-                  if (typeof found === "string" && found) attr.sourceUrl = found;
-                }
+        if (skippedReason) {
+          healthAudit.skippedReason = skippedReason;
+        } else if (audit?.found) {
+          matchCount = Number(audit.matchCount) || matchCount;
+          visible = Boolean(audit.visible);
+          if (audit.rect) rect = audit.rect;
+          if (audit.relativeRect) relativeRect = audit.relativeRect;
+          if (typeof audit.rootOccludedRatio === "number") rootOccludedRatio = audit.rootOccludedRatio;
+          if (typeof audit.rootOccludedBy === "string") rootOccludedBy = audit.rootOccludedBy;
+          if (typeof audit.rootOcclusionUnverified === "string") rootOcclusionUnverified = audit.rootOcclusionUnverified;
+          if (audit.overflowX) rootOverflowX = audit.overflowX;
+          if (audit.overflowY) rootOverflowY = audit.overflowY;
+          if (audit.healthAudit) healthAudit = audit.healthAudit;
+          if (audit.selectorSources && typeof audit.selectorSources === "object") {
+            for (const attr of Object.values(cascade)) {
+              if (!attr.sourceUrl && attr.winnerSource === "author" && attr.selector) {
+                const norm = attr.selector.replace(/\s+/g, " ").trim();
+                const found = audit.selectorSources[norm];
+                if (typeof found === "string" && found) attr.sourceUrl = found;
               }
             }
           }
-        } catch (e: any) {
-          healthAudit.skippedReason = String(e?.message || "主线程繁忙，已跳过动态布局体检（基础 CDP 样式与级联归因已返回）");
         }
       }
 
@@ -2395,30 +2756,33 @@ async function inspectTargets(
         ancestorRiskCount: healthAudit.ancestors.length,
       };
 
+      const boxModel = probe?.boxModel || (boxRes?.model
+        ? {
+            content: toViewportRect(quadToRect(boxRes.model.content)),
+            padding: toViewportRect(quadToRect(boxRes.model.padding)),
+            border: toViewportRect(quadToRect(boxRes.model.border)),
+            margin: toViewportRect(quadToRect(boxRes.model.margin)),
+          }
+        : undefined);
+
       results.push({
         tabTag,
         selector: target.selector,
         found: true,
         matchCount,
+        ...(preferredIdx > 0 || matchCount > 1 ? { matchedIndex: preferredIdx } : {}),
         visible,
+        relativeToFound: relFound,
         ...(rect ? { rect } : {}),
         ...(relativeRect ? { relativeRect } : {}),
-        ...(boxRes?.model
-          ? {
-              boxModel: {
-                content: quadToRect(boxRes.model.content),
-                padding: quadToRect(boxRes.model.padding),
-                border: quadToRect(boxRes.model.border),
-                margin: quadToRect(boxRes.model.margin),
-              },
-            }
-          : {}),
+        ...(boxModel ? { boxModel } : {}),
         computedStyles,
         inlineStyles,
         inlineBlockedProperties,
         ...(target.includeCascade ? { cascade } : {}),
         ...(rootOccludedRatio !== undefined ? { rootOccludedRatio } : {}),
         ...(rootOccludedBy ? { rootOccludedBy } : {}),
+        ...(rootOcclusionUnverified ? { rootOcclusionUnverified } : {}),
         ...(rootOverflowX ? { rootOverflowX } : {}),
         ...(rootOverflowY ? { rootOverflowY } : {}),
         ...(target.includeHealthAudit ? { healthAudit } : {}),
@@ -2508,8 +2872,18 @@ export async function runSpecCheck(
     });
     spec = parsed.spec;
     figmaWarnings = parsed.warnings;
+    assert(spec.items.length > 0, figmaWarnings[0] || "未通过 selectorMap 匹配到任何可校验的 Figma 节点");
   } else {
     assert(false, "ui_spec_check 需要提供 spec（结构化设计契约 JSON）或 figmaNodes（Figma 节点树 JSON）");
+  }
+
+  // Validate unique item IDs upfront at external input boundary before hitting CDP.
+  const seenSpecIds = new Set<string>();
+  for (const item of spec.items) {
+    const itemId = typeof item?.id === "string" ? item.id.trim() : "";
+    assert(itemId, "spec.items 中的 item.id 不能为空");
+    assert(!seenSpecIds.has(itemId), `spec.items 中存在重复的 item.id: "${itemId}"`);
+    seenSpecIds.add(itemId);
   }
 
   const rootSelector = typeof args.rootSelector === "string" && args.rootSelector.trim()
@@ -2532,7 +2906,7 @@ export async function runSpecCheck(
         "overflow-y",
       ]),
     ],
-    includeCascade: mode === "preflight" || Boolean(item.styles && Object.keys(item.styles).length > 0),
+    includeCascade: mode === "preflight" || Boolean(item.box) || Boolean(item.styles && Object.keys(item.styles).length > 0),
     includeHealthAudit: true,
     maxChildren: 20,
   }));
@@ -2563,21 +2937,25 @@ export async function runSpecCheck(
     observed.set(item.id, {
       found: inspected.found,
       matchCount: inspected.matchCount,
+      matchedIndex: inspected.matchedIndex,
       rect: inspected.rect,
       relativeRect: inspected.relativeRect,
+      relativeToFound: inspected.relativeToFound,
       computedStyles: inspected.computedStyles,
       inlineStyles: inspected.inlineStyles,
       cascadeWinners,
       visible: inspected.visible,
-      occludedRatio: inspected.rootOccludedRatio ?? 0,
+      occludedRatio: inspected.rootOccludedRatio,
       occludedBy: inspected.rootOccludedBy,
-      overflowX: inspected.rootOverflowX ?? { overflow: false, scrollWidth: Math.round(inspected.rect?.width || 0), clientWidth: Math.round(inspected.rect?.width || 0) },
-      overflowY: inspected.rootOverflowY ?? { overflow: false, scrollHeight: Math.round(inspected.rect?.height || 0), clientHeight: Math.round(inspected.rect?.height || 0) },
+      occlusionUnverifiedReason: inspected.rootOcclusionUnverified,
+      overflowX: inspected.rootOverflowX,
+      overflowY: inspected.rootOverflowY,
+      healthAuditSkipped: inspected.healthAudit?.skippedReason,
       hardWalls: inspected.healthAudit?.hardWalls,
     });
   }
 
-  const evaluated = evaluateDesignSpec(spec, observed, { mode, figmaWarnings });
+  const evaluated = evaluateDesignSpec(spec, observed, { mode, figmaWarnings, rootSelector });
   return {
     tabTag: tab.tabTag,
     pageUrl: tab.url,

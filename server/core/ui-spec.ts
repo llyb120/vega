@@ -39,16 +39,20 @@ export type DesignSpec = {
 export type ObservedElementSpecData = {
   found: boolean;
   matchCount: number;
+  matchedIndex?: number;
   rect?: { x: number; y: number; width: number; height: number };
   relativeRect?: { x: number; y: number; width: number; height: number };
+  relativeToFound?: boolean;
   computedStyles?: Record<string, string>;
   inlineStyles?: Record<string, string>;
   cascadeWinners?: Record<string, { source: string; selector?: string; important?: boolean; blockedByInline?: boolean; sourceUrl?: string }>;
   visible?: boolean;
   occludedRatio?: number;
   occludedBy?: string;
+  occlusionUnverifiedReason?: string;
   overflowX?: { overflow: boolean; scrollWidth: number; clientWidth: number };
   overflowY?: { overflow: boolean; scrollHeight: number; clientHeight: number };
+  healthAuditSkipped?: string;
   hardWalls?: { kind: string; detail: string; property?: string; recommendation?: string }[];
 };
 
@@ -259,6 +263,54 @@ const LENGTH_PROPS = new Set([
   "left",
 ]);
 
+const BOX_SHORTHAND_PROPS = new Set([
+  "padding",
+  "margin",
+  "border-width",
+  "border-radius",
+  "inset",
+]);
+
+function parsePxTokens(raw: unknown, maxTokens: number): number[] | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw)) return [raw];
+  const str = String(raw ?? "").trim();
+  if (!str || str.includes("/")) return undefined;
+  const parts = str.split(/\s+/).filter(Boolean);
+  if (!parts.length || parts.length > maxTokens) return undefined;
+  const nums: number[] = [];
+  for (const part of parts) {
+    const n = parsePxNumber(part);
+    if (n === undefined) return undefined;
+    nums.push(n);
+  }
+  return nums;
+}
+
+function expandBoxQuad(nums: number[]): [number, number, number, number] {
+  if (nums.length === 1) return [nums[0], nums[0], nums[0], nums[0]];
+  if (nums.length === 2) return [nums[0], nums[1], nums[0], nums[1]];
+  if (nums.length === 3) return [nums[0], nums[1], nums[2], nums[1]];
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
+function expandColorQuad(raw: unknown): [RgbaColor, RgbaColor, RgbaColor, RgbaColor] | undefined {
+  const single = parseCssColor(raw);
+  if (single) return [single, single, single, single];
+  const str = String(raw ?? "").trim();
+  if (!str) return undefined;
+  const tokens = str.match(/#[0-9a-f]{3,8}|rgba?\([^)]+\)|[a-z]+/gi) || [];
+  if (tokens.length < 2 || tokens.length > 4) return undefined;
+  const parsed: RgbaColor[] = [];
+  for (const tok of tokens) {
+    const c = parseCssColor(tok);
+    if (!c) return undefined;
+    parsed.push(c);
+  }
+  if (parsed.length === 2) return [parsed[0], parsed[1], parsed[0], parsed[1]];
+  if (parsed.length === 3) return [parsed[0], parsed[1], parsed[2], parsed[1]];
+  return [parsed[0], parsed[1], parsed[2], parsed[3]];
+}
+
 function compareCssProperty(
   propKebab: string,
   expectedRaw: string | number,
@@ -297,6 +349,26 @@ function compareCssProperty(
         ...(!pass ? { diffDetail: `rgbDelta=${maxChannelDelta}, alphaDelta=${Math.round(alphaDelta * 100) / 100}` } : {}),
       };
     }
+    if (propKebab === "border-color") {
+      const expQ = expandColorQuad(expectedRaw);
+      const actQ = expandColorQuad(actualStr);
+      if (expQ && actQ) {
+        let maxRgb = 0;
+        let maxAlpha = 0;
+        for (let i = 0; i < 4; i++) {
+          if (expQ[i].a <= 0.01 && actQ[i].a <= 0.01) continue;
+          maxRgb = Math.max(maxRgb, Math.abs(expQ[i].r - actQ[i].r), Math.abs(expQ[i].g - actQ[i].g), Math.abs(expQ[i].b - actQ[i].b));
+          maxAlpha = Math.max(maxAlpha, Math.abs(expQ[i].a - actQ[i].a));
+        }
+        const pass = maxRgb <= colorTolerance && maxAlpha <= 0.04;
+        return {
+          pass,
+          expectedText: expQ.map(formatHexColor).join(" "),
+          actualText: actQ.map(formatHexColor).join(" "),
+          ...(!pass ? { diffDetail: `rgbDelta=${maxRgb}, alphaDelta=${Math.round(maxAlpha * 100) / 100}` } : {}),
+        };
+      }
+    }
   }
 
   if (propKebab === "font-weight") {
@@ -319,6 +391,50 @@ function compareCssProperty(
         pass: Math.abs(expO - actO) <= 0.03,
         expectedText: String(expO),
         actualText: String(actO),
+      };
+    }
+  }
+
+  if (BOX_SHORTHAND_PROPS.has(propKebab)) {
+    const expNums = parsePxTokens(expectedRaw, 4);
+    const actNums = parsePxTokens(actualStr, 4);
+    if (expNums && actNums) {
+      const expQ = expandBoxQuad(expNums);
+      const actQ = expandBoxQuad(actNums);
+      let worstDelta = 0;
+      for (let i = 0; i < 4; i++) {
+        const d = Math.round((actQ[i] - expQ[i]) * 100) / 100;
+        if (Math.abs(d) > Math.abs(worstDelta)) worstDelta = d;
+      }
+      const pass = Math.abs(worstDelta) <= tolerancePx;
+      const fmt = (nums: number[]) => nums.map((n) => `${Math.round(n * 100) / 100}px`).join(" ");
+      return {
+        pass,
+        expectedText: `${fmt(expNums)} ±${tolerancePx}`,
+        actualText: fmt(actNums),
+        ...(!pass ? { diffDetail: `maxDelta=${worstDelta > 0 ? "+" : ""}${worstDelta}px` } : {}),
+      };
+    }
+  }
+
+  if (propKebab === "gap") {
+    const expNums = parsePxTokens(expectedRaw, 2);
+    const actNums = parsePxTokens(actualStr, 2);
+    if (expNums && actNums) {
+      const expPair = expNums.length === 1 ? [expNums[0], expNums[0]] : [expNums[0], expNums[1]];
+      const actPair = actNums.length === 1 ? [actNums[0], actNums[0]] : [actNums[0], actNums[1]];
+      let worstDelta = 0;
+      for (let i = 0; i < 2; i++) {
+        const d = Math.round((actPair[i] - expPair[i]) * 100) / 100;
+        if (Math.abs(d) > Math.abs(worstDelta)) worstDelta = d;
+      }
+      const pass = Math.abs(worstDelta) <= tolerancePx;
+      const fmt = (nums: number[]) => nums.map((n) => `${Math.round(n * 100) / 100}px`).join(" ");
+      return {
+        pass,
+        expectedText: `${fmt(expNums)} ±${tolerancePx}`,
+        actualText: fmt(actNums),
+        ...(!pass ? { diffDetail: `maxDelta=${worstDelta > 0 ? "+" : ""}${worstDelta}px` } : {}),
       };
     }
   }
@@ -381,6 +497,10 @@ export function parseFigmaToDesignSpec(
     else if (first && typeof first === "object") rootNode = first;
   }
 
+  const rootNodeName = String(rootNode.name || rootNode.id || "root").trim();
+  const rootNodeId = String(rootNode.id || rootNodeName);
+  const resolvedRootSelector = selectorMap[rootNodeId] || selectorMap[rootNodeName] || options.rootSelector;
+  let warnedUnanchoredChildren = false;
   const rootBox = rootNode.absoluteBoundingBox as Obj | undefined;
   const originX = typeof rootBox?.x === "number" ? rootBox.x : 0;
   const originY = typeof rootBox?.y === "number" ? rootBox.y : 0;
@@ -474,11 +594,19 @@ export function parseFigmaToDesignSpec(
 
       const box: DesignSpecBox | undefined =
         bbox && typeof bbox.width === "number" && typeof bbox.height === "number"
-          ? {
-              ...(depth > 0 ? { x: Math.round((bbox.x - originX) * 10) / 10, y: Math.round((bbox.y - originY) * 10) / 10 } : {}),
-              width: Math.round(bbox.width * 10) / 10,
-              height: Math.round(bbox.height * 10) / 10,
-            }
+          ? (() => {
+              if (depth > 0 && !resolvedRootSelector && !warnedUnanchoredChildren) {
+                warnedUnanchoredChildren = true;
+                warnings.push("未指定 rootSelector（且根图层未映射选择器），子节点仅校验宽高与样式，跳过相对坐标 x/y");
+              }
+              return {
+                ...(depth > 0 && resolvedRootSelector
+                  ? { x: Math.round((bbox.x - originX) * 10) / 10, y: Math.round((bbox.y - originY) * 10) / 10 }
+                  : {}),
+                width: Math.round(bbox.width * 10) / 10,
+                height: Math.round(bbox.height * 10) / 10,
+              };
+            })()
           : undefined;
 
       items.push({
@@ -506,7 +634,7 @@ export function parseFigmaToDesignSpec(
     spec: {
       version: "1.0",
       name: String(rootNode.name || figmaInput.name || "Figma Design Spec"),
-      ...(options.rootSelector ? { rootSelector: options.rootSelector } : {}),
+      ...(resolvedRootSelector ? { rootSelector: resolvedRootSelector } : {}),
       tolerancePx: options.tolerancePx ?? 1,
       items,
     },
@@ -521,9 +649,19 @@ export function parseFigmaToDesignSpec(
 export function evaluateDesignSpec(
   spec: DesignSpec,
   observedByItemId: ReadonlyMap<string, ObservedElementSpecData>,
-  options: { mode?: "assert" | "preflight"; figmaWarnings?: string[] } = {},
+  options: { mode?: "assert" | "preflight"; figmaWarnings?: string[]; rootSelector?: string } = {},
 ): SpecEvaluationResult {
+  assert(spec && Array.isArray(spec.items) && spec.items.length > 0, "spec.items 必须为非空数组");
+  const seenSpecIds = new Set<string>();
+  for (const item of spec.items) {
+    const id = typeof item?.id === "string" ? item.id.trim() : "";
+    assert(id, "spec.items 中的 item.id 不能为空");
+    assert(!seenSpecIds.has(id), `spec.items 中存在重复的 item.id: "${id}"`);
+    seenSpecIds.add(id);
+  }
+
   const mode = options.mode || "assert";
+  const expectedRootSelector = (options.rootSelector ?? spec.rootSelector)?.trim() || undefined;
   const defaultTolPx = Number.isFinite(spec.tolerancePx) ? Math.max(0, Number(spec.tolerancePx)) : 1;
   const defaultColorTol = Number.isFinite(spec.colorTolerance) ? Math.max(0, Number(spec.colorTolerance)) : 3;
 
@@ -543,22 +681,90 @@ export function evaluateDesignSpec(
     const obs = observedByItemId.get(item.id);
     const tolPx = Number.isFinite(item.box?.tolerancePx) ? Math.max(0, Number(item.box!.tolerancePx)) : defaultTolPx;
     const colorTol = Number.isFinite(item.colorTolerance) ? Math.max(0, Number(item.colorTolerance)) : defaultColorTol;
+    const actualCount = obs?.found ? obs.matchCount : 0;
+    const hasCountRule = typeof item.count === "number" || typeof item.minCount === "number" || typeof item.maxCount === "number";
+    const needsElement = Boolean(
+      item.box ||
+      (item.styles && Object.keys(item.styles).length > 0) ||
+      item.mustBeVisible ||
+      item.noOverflowX ||
+      item.noOverflowY,
+    );
 
-    if (!obs || !obs.found) {
+    // Count assertions run first so `count: 0` / `maxCount: 0` pass cleanly when 0 elements match.
+    if (typeof item.count === "number") {
+      const pass = actualCount === item.count;
       assertions.push({
         itemId: item.id,
         selector: item.selector,
-        property: "exists",
-        expected: "matched element",
-        actual: "not found (0 matches)",
-        status: "MISSING",
-        reason: `页面中未找到选择器 ${item.selector}`,
+        property: "count",
+        expected: String(item.count),
+        actual: String(actualCount),
+        status: pass ? "PASS" : "FAIL",
       });
+    }
+    if (typeof item.minCount === "number") {
+      const pass = actualCount >= item.minCount;
+      assertions.push({
+        itemId: item.id,
+        selector: item.selector,
+        property: "minCount",
+        expected: `>=${item.minCount}`,
+        actual: String(actualCount),
+        status: pass ? "PASS" : "FAIL",
+      });
+    }
+    if (typeof item.maxCount === "number") {
+      const pass = actualCount <= item.maxCount;
+      assertions.push({
+        itemId: item.id,
+        selector: item.selector,
+        property: "maxCount",
+        expected: `<=${item.maxCount}`,
+        actual: String(actualCount),
+        status: pass ? "PASS" : "FAIL",
+      });
+    }
+
+    if (!obs || !obs.found) {
+      if (!hasCountRule || needsElement) {
+        assertions.push({
+          itemId: item.id,
+          selector: item.selector,
+          property: "exists",
+          expected: "matched element",
+          actual: "not found (0 matches)",
+          status: "MISSING",
+          reason: `页面中未找到选择器 ${item.selector}`,
+        });
+      } else {
+        reachableCount++;
+      }
       continue;
     }
 
+    const isInlineWinner = (prop: string, inlineVal?: string): boolean => {
+      if (!inlineVal) return false;
+      const compVal = obs.computedStyles?.[prop];
+      if (!compVal) return false;
+      const winner = obs.cascadeWinners?.[prop];
+      if (winner && winner.source !== "default") {
+        return Boolean(winner.blockedByInline);
+      }
+      // Without authoritative cascade attribution, never claim INLINE_STYLE_BLOCKED on general properties
+      // (an external !important with the same value could actually own the cascade); only allow explicit
+      // structural virtualized-list walls where JS inline geometry is structurally detected.
+      const hasStructuralInlineWall = (obs.hardWalls || []).some(
+        (w) => w.kind === "VIRTUALIZED_LIST_INLINE" && (!w.property || w.property === prop),
+      );
+      return hasStructuralInlineWall && compareCssProperty(prop, inlineVal, compVal, 0.5, 1).pass;
+    };
+
     let itemHasWall = false;
     for (const hw of obs.hardWalls || []) {
+      if (hw.kind === "INLINE_STYLE_BLOCKED" && hw.property && !isInlineWinner(hw.property, obs.inlineStyles?.[hw.property])) {
+        continue;
+      }
       itemHasWall = true;
       pushWall({
         itemId: item.id,
@@ -570,48 +776,26 @@ export function evaluateDesignSpec(
       });
     }
 
-    // Count assertions (e.g., 7 rows visible vs 8 rows)
-    if (typeof item.count === "number") {
-      const pass = obs.matchCount === item.count;
-      assertions.push({
-        itemId: item.id,
-        selector: item.selector,
-        property: "count",
-        expected: String(item.count),
-        actual: String(obs.matchCount),
-        status: pass ? "PASS" : "FAIL",
-      });
-    }
-    if (typeof item.minCount === "number") {
-      const pass = obs.matchCount >= item.minCount;
-      assertions.push({
-        itemId: item.id,
-        selector: item.selector,
-        property: "minCount",
-        expected: `>=${item.minCount}`,
-        actual: String(obs.matchCount),
-        status: pass ? "PASS" : "FAIL",
-      });
-    }
-    if (typeof item.maxCount === "number") {
-      const pass = obs.matchCount <= item.maxCount;
-      assertions.push({
-        itemId: item.id,
-        selector: item.selector,
-        property: "maxCount",
-        expected: `<=${item.maxCount}`,
-        actual: String(obs.matchCount),
-        status: pass ? "PASS" : "FAIL",
-      });
-    }
-
     // Geometry assertions (x, y, width, height)
     if (item.box) {
-      const rect = obs.relativeRect || obs.rect;
       for (const dim of ["x", "y", "width", "height"] as const) {
         const expVal = item.box[dim];
         if (typeof expVal !== "number") continue;
-        const actVal = rect?.[dim];
+        const isPos = dim === "x" || dim === "y";
+        if (isPos && expectedRootSelector && (obs.relativeToFound === false || !obs.relativeRect)) {
+          assertions.push({
+            itemId: item.id,
+            selector: item.selector,
+            property: dim,
+            expected: `${expVal}px ±${tolPx}`,
+            actual: "relative base unavailable",
+            status: "FAIL",
+            reason: `未找到相对基准容器 ${expectedRootSelector}，不能退化为视口坐标验证`,
+          });
+          continue;
+        }
+        const sourceRect = isPos ? (obs.relativeRect || obs.rect) : (obs.rect || obs.relativeRect);
+        const actVal = sourceRect?.[dim];
         if (typeof actVal !== "number") {
           assertions.push({
             itemId: item.id,
@@ -625,8 +809,13 @@ export function evaluateDesignSpec(
         }
         const delta = Math.round((actVal - expVal) * 10) / 10;
         const pass = Math.abs(delta) <= tolPx;
-        const inlineProp = dim === "width" || dim === "height" ? obs.inlineStyles?.[dim] : (dim === "y" ? obs.inlineStyles?.top || obs.inlineStyles?.transform : obs.inlineStyles?.left);
-        const blockedByInline = !pass && Boolean(inlineProp);
+        const inlinePropKey = dim === "width" || dim === "height"
+          ? dim
+          : dim === "y"
+            ? (obs.inlineStyles?.top ? "top" : "transform")
+            : "left";
+        const inlineProp = obs.inlineStyles?.[inlinePropKey];
+        const blockedByInline = !pass && Boolean(inlineProp) && isInlineWinner(inlinePropKey, inlineProp);
         if (blockedByInline) {
           itemHasWall = true;
           pushWall({
@@ -657,7 +846,7 @@ export function evaluateDesignSpec(
       const cmp = compareCssProperty(prop, expVal, obs.computedStyles?.[prop], tolPx, colorTol);
       const winner = obs.cascadeWinners?.[prop];
       const inlineVal = obs.inlineStyles?.[prop];
-      const blockedByInline = !cmp.pass && Boolean(inlineVal || winner?.blockedByInline);
+      const blockedByInline = !cmp.pass && isInlineWinner(prop, inlineVal);
       const svgWall = !cmp.pass && (prop === "color" || prop === "fill" || prop === "stroke") && (obs.hardWalls || []).some((w) => w.kind === "INLINE_SVG_COLOR");
 
       if (blockedByInline) {
@@ -700,10 +889,11 @@ export function evaluateDesignSpec(
       });
     }
 
-    // Visibility & occlusion check
+    // Visibility & occlusion check (never assume unobstructed when health audit was skipped/unavailable)
     if (item.mustBeVisible) {
       const occluded = typeof obs.occludedRatio === "number" && obs.occludedRatio >= 0.15;
-      const pass = obs.visible !== false && !occluded;
+      const occlusionUnverified = obs.visible !== false && (Boolean(obs.healthAuditSkipped) || typeof obs.occludedRatio !== "number");
+      const pass = obs.visible !== false && !occluded && !occlusionUnverified;
       assertions.push({
         itemId: item.id,
         selector: item.selector,
@@ -713,33 +903,62 @@ export function evaluateDesignSpec(
           ? "hidden / zero-size"
           : occluded
             ? `occluded ${Math.round((obs.occludedRatio || 0) * 100)}% by ${obs.occludedBy || "other element"}`
-            : "visible",
+            : occlusionUnverified
+              ? "unverified (occlusion audit unavailable)"
+              : "visible",
         status: pass ? "PASS" : "FAIL",
+        ...(occlusionUnverified
+          ? { reason: obs.healthAuditSkipped || obs.occlusionUnverifiedReason || "未取得遮挡检测结果，无法确认无遮挡" }
+          : {}),
       });
     }
 
-    // Overflow checks
-    if (item.noOverflowX && obs.overflowX) {
-      const pass = !obs.overflowX.overflow;
-      assertions.push({
-        itemId: item.id,
-        selector: item.selector,
-        property: "overflowX",
-        expected: `scrollWidth <= clientWidth (${obs.overflowX.clientWidth}px)`,
-        actual: `scrollWidth ${obs.overflowX.scrollWidth}px vs clientWidth ${obs.overflowX.clientWidth}px`,
-        status: pass ? "PASS" : "FAIL",
-      });
+    // Overflow checks (never assume no-overflow when measurement was skipped/unavailable)
+    if (item.noOverflowX) {
+      if (!obs.overflowX || obs.healthAuditSkipped) {
+        assertions.push({
+          itemId: item.id,
+          selector: item.selector,
+          property: "overflowX",
+          expected: "scrollWidth <= clientWidth",
+          actual: "unverified (overflow audit unavailable)",
+          status: "FAIL",
+          reason: obs.healthAuditSkipped || "未取得横向溢出测量结果，无法验证",
+        });
+      } else {
+        const pass = !obs.overflowX.overflow;
+        assertions.push({
+          itemId: item.id,
+          selector: item.selector,
+          property: "overflowX",
+          expected: `scrollWidth <= clientWidth (${obs.overflowX.clientWidth}px)`,
+          actual: `scrollWidth ${obs.overflowX.scrollWidth}px vs clientWidth ${obs.overflowX.clientWidth}px`,
+          status: pass ? "PASS" : "FAIL",
+        });
+      }
     }
-    if (item.noOverflowY && obs.overflowY) {
-      const pass = !obs.overflowY.overflow;
-      assertions.push({
-        itemId: item.id,
-        selector: item.selector,
-        property: "overflowY",
-        expected: `scrollHeight <= clientHeight (${obs.overflowY.clientHeight}px)`,
-        actual: `scrollHeight ${obs.overflowY.scrollHeight}px vs clientHeight ${obs.overflowY.clientHeight}px`,
-        status: pass ? "PASS" : "FAIL",
-      });
+    if (item.noOverflowY) {
+      if (!obs.overflowY || obs.healthAuditSkipped) {
+        assertions.push({
+          itemId: item.id,
+          selector: item.selector,
+          property: "overflowY",
+          expected: "scrollHeight <= clientHeight",
+          actual: "unverified (overflow audit unavailable)",
+          status: "FAIL",
+          reason: obs.healthAuditSkipped || "未取得纵向溢出测量结果，无法验证",
+        });
+      } else {
+        const pass = !obs.overflowY.overflow;
+        assertions.push({
+          itemId: item.id,
+          selector: item.selector,
+          property: "overflowY",
+          expected: `scrollHeight <= clientHeight (${obs.overflowY.clientHeight}px)`,
+          actual: `scrollHeight ${obs.overflowY.scrollHeight}px vs clientHeight ${obs.overflowY.clientHeight}px`,
+          status: pass ? "PASS" : "FAIL",
+        });
+      }
     }
 
     if (!itemHasWall) reachableCount++;

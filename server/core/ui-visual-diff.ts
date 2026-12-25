@@ -65,6 +65,13 @@ export type VisualDiffMetrics = {
   height: number;
   designOriginal: { width: number; height: number };
   actualOriginal: { width: number; height: number };
+  designCompared: { width: number; height: number };
+  actualCompared: { width: number; height: number };
+  scaleFactor: { x: number; y: number };
+  aspectRatioDelta: number;
+  aspectRatioMismatch?: boolean;
+  coordinateSpace: "aligned_canvas_px";
+  canvasToActualPx: { x: number; y: number };
   alignMode: VisualDiffAlignMode;
   pixelDiffRatio: number;
   meanChannelDiff: number;
@@ -98,7 +105,15 @@ async function decodeImage(
   buffer: Buffer,
   crop: VisualDiffCrop | undefined,
   label: string,
-): Promise<{ data: Buffer; width: number; height: number; origWidth: number; origHeight: number }> {
+): Promise<{
+  data: Buffer;
+  width: number;
+  height: number;
+  croppedWidth: number;
+  croppedHeight: number;
+  origWidth: number;
+  origHeight: number;
+}> {
   const meta = await sharp(buffer, { limitInputPixels: MAX_INPUT_PIXELS }).metadata();
   const origWidth = Number(meta.width) || 0;
   const origHeight = Number(meta.height) || 0;
@@ -123,6 +138,8 @@ async function decodeImage(
     curH = height;
   }
 
+  const croppedWidth = curW;
+  const croppedHeight = curH;
   const maxDim = Math.max(curW, curH);
   if (maxDim > MAX_WORK_EDGE) {
     const ratio = MAX_WORK_EDGE / maxDim;
@@ -132,7 +149,7 @@ async function decodeImage(
   }
 
   const { data, info } = await pipeline.raw().toBuffer({ resolveWithObject: true });
-  return { data, width: info.width, height: info.height, origWidth, origHeight };
+  return { data, width: info.width, height: info.height, croppedWidth, croppedHeight, origWidth, origHeight };
 }
 
 async function resizeRaw(raw: Buffer, srcW: number, srcH: number, dstW: number, dstH: number): Promise<Buffer> {
@@ -552,13 +569,47 @@ export async function computeVisualDiff(
   const colorDelta = regionColorDelta(rgbA, rgbB, w, 0, 0, w, h);
   const estimatedShift = estimateEdgeShift(edgeA, edgeB, w, 0, 0, w, h, 24);
 
-  // Verdict uses structural & color metrics primarily so differing text copy doesn't falsely scream "major_diff".
+  const scaleFactor = {
+    x: round4(actualDec.croppedWidth / Math.max(1, designDec.croppedWidth)),
+    y: round4(actualDec.croppedHeight / Math.max(1, designDec.croppedHeight)),
+  };
+  const designAspect = designDec.croppedWidth / Math.max(1, designDec.croppedHeight);
+  const actualAspect = actualDec.croppedWidth / Math.max(1, actualDec.croppedHeight);
+  const aspectRatioDelta = round4(Math.abs(actualAspect - designAspect) / Math.max(1e-6, designAspect));
+  const aspectRatioMismatch = aspectRatioDelta >= 0.08;
+  // In pad_top_left mode, images are padded rather than stretched to (w, h); preserve only work-edge downsampling.
+  const canvasToActualPx = alignMode === "pad_top_left"
+    ? {
+        x: round4(actualDec.croppedWidth / Math.max(1, actualDec.width)),
+        y: round4(actualDec.croppedHeight / Math.max(1, actualDec.height)),
+      }
+    : {
+        x: round4(actualDec.croppedWidth / Math.max(1, w)),
+        y: round4(actualDec.croppedHeight / Math.max(1, h)),
+      };
+
+  // Verdict uses structural, color & aspect-ratio metrics so differing text copy doesn't scream "major_diff",
+  // while non-uniform stretching cannot mask collapsed height/width as an unconditional "match".
   let verdict: VisualDiffMetrics["verdict"] = "match";
-  if (edgeSimilarity < 0.72 || structuralSimilarity < 0.75 || colorDelta > 0.14 || Math.abs(estimatedShift.dy) >= 6 || Math.abs(estimatedShift.dx) >= 6) {
+  if (
+    edgeSimilarity < 0.72 ||
+    structuralSimilarity < 0.75 ||
+    colorDelta > 0.14 ||
+    Math.abs(estimatedShift.dy) >= 6 ||
+    Math.abs(estimatedShift.dx) >= 6 ||
+    aspectRatioDelta >= 0.2
+  ) {
     verdict = "major_diff";
-  } else if (edgeSimilarity < 0.86 || structuralSimilarity < 0.87 || colorDelta > 0.06 || Math.abs(estimatedShift.dy) >= 2 || Math.abs(estimatedShift.dx) >= 2) {
+  } else if (
+    edgeSimilarity < 0.86 ||
+    structuralSimilarity < 0.87 ||
+    colorDelta > 0.06 ||
+    Math.abs(estimatedShift.dy) >= 2 ||
+    Math.abs(estimatedShift.dx) >= 2 ||
+    aspectRatioMismatch
+  ) {
     verdict = "noticeable_diff";
-  } else if (pixelDiffRatio > 0.02 || edgeSimilarity < 0.95 || colorDelta > 0.02) {
+  } else if (pixelDiffRatio > 0.02 || edgeSimilarity < 0.95 || colorDelta > 0.02 || aspectRatioDelta >= 0.03) {
     verdict = "minor_diff";
   }
 
@@ -567,6 +618,13 @@ export async function computeVisualDiff(
     height: h,
     designOriginal: { width: designDec.origWidth, height: designDec.origHeight },
     actualOriginal: { width: actualDec.origWidth, height: actualDec.origHeight },
+    designCompared: { width: designDec.croppedWidth, height: designDec.croppedHeight },
+    actualCompared: { width: actualDec.croppedWidth, height: actualDec.croppedHeight },
+    scaleFactor,
+    aspectRatioDelta,
+    ...(aspectRatioMismatch ? { aspectRatioMismatch: true } : {}),
+    coordinateSpace: "aligned_canvas_px",
+    canvasToActualPx,
     alignMode,
     pixelDiffRatio: round4(pixelDiffRatio),
     meanChannelDiff: Math.round(meanChannelDiff * 100) / 100,
@@ -764,8 +822,17 @@ export async function computeVisualDiff(
   }
 
   const diagnosis: string[] = [
-    `[${verdict.toUpperCase()}] aligned=${w}x${h} (${alignMode}), edgeSimilarity=${(edgeSimilarity * 100).toFixed(1)}%, structuralSimilarity=${(structuralSimilarity * 100).toFixed(1)}%, colorDelta=${(colorDelta * 100).toFixed(1)}%, pixelDiff=${(pixelDiffRatio * 100).toFixed(1)}%`,
+    `[${verdict.toUpperCase()}] aligned=${w}x${h} (${alignMode}, coords=aligned_canvas_px, canvasToActual=${canvasToActualPx.x}x/${canvasToActualPx.y}x), edgeSimilarity=${(edgeSimilarity * 100).toFixed(1)}%, structuralSimilarity=${(structuralSimilarity * 100).toFixed(1)}%, colorDelta=${(colorDelta * 100).toFixed(1)}%, pixelDiff=${(pixelDiffRatio * 100).toFixed(1)}%`,
   ];
+  if (aspectRatioMismatch) {
+    diagnosis.push(
+      `aspect_ratio_mismatch: design=${designDec.croppedWidth}x${designDec.croppedHeight} vs actual=${actualDec.croppedWidth}x${actualDec.croppedHeight} (scaleX=${scaleFactor.x}x, scaleY=${scaleFactor.y}x, aspectDelta=${(aspectRatioDelta * 100).toFixed(1)}%) — 宽高比不一致，请核查容器宽高塌陷/裁切范围或改用 pad_top_left 对齐`,
+    );
+  } else if (aspectRatioDelta >= 0.03) {
+    diagnosis.push(
+      `aspect_ratio_drift: design=${designDec.croppedWidth}x${designDec.croppedHeight} vs actual=${actualDec.croppedWidth}x${actualDec.croppedHeight} (scaleX=${scaleFactor.x}x, scaleY=${scaleFactor.y}x, aspectDelta=${(aspectRatioDelta * 100).toFixed(1)}%) — 存在轻度宽高比偏差（≥3%），已降级避免拉伸假匹配`,
+    );
+  }
   if (Math.abs(estimatedShift.dx) >= 2 || Math.abs(estimatedShift.dy) >= 2) {
     diagnosis.push(`global_shift: dx=${estimatedShift.dx > 0 ? "+" : ""}${estimatedShift.dx}px, dy=${estimatedShift.dy > 0 ? "+" : ""}${estimatedShift.dy}px (confidence=${estimatedShift.confidence})`);
   }

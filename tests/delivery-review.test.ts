@@ -5,7 +5,9 @@ import { resolveModel } from "../server/core/config";
 import { bodyFor } from "../server/core/provider";
 import { browserCitations } from "../server/core/review-browser-citations";
 import type { Proof } from "../server/core/delivery-review";
-import { Store, type Message } from "../server/core/store";
+import { CODING_ADVISER_GATE_KIND, Store, type Message } from "../server/core/store";
+import { parseDesign } from "../server/core/coding-design";
+import { codingAdviserScope } from "../server/core/coding-adviser-gate";
 import { mainCoverage, openPhaseCoverage, recordPhaseInBrief } from "../server/core/phase-context";
 import { Redactor } from "../server/core/util";
 import type { Task } from "../server/core/employee";
@@ -1622,5 +1624,365 @@ test("supplemental sources preserve independent checks but cannot replace their 
       assert.deepEqual(inputs[1].priorGaps,["缺年费凭据"]);
       assert.equal(inputs[1].proposal.body,report.body);
     }
+  }
+});
+
+test("whole-task DeliveryReview ignores ui_polish_agent internal phase blocks while rejecting temporary style patches, offline sandboxes, and pre-edit observations", async () => {
+  const { store, root, task, reviewer } = await fixture();
+  try {
+    root.codingDesignV2 = true;
+    task.workKind = "coding";
+    const planBrowser = async () => {
+      const design = parseDesign(
+        JSON.stringify({
+          approach: "调整卡片圆角与间距",
+          criteria: [
+            { decision: "更新卡片组件样式", acceptance: "修改 card.tsx", basis: "implementation" },
+            { decision: "真实页面验证圆角", acceptance: "页面实测圆角 12px", basis: "browser" },
+          ],
+        }),
+        1,
+      );
+      await store.save(CODING_ADVISER_GATE_KIND, root.id, {
+        kind: "coding",
+        framePlan: true,
+        plan: codingAdviserScope(task),
+        design,
+      });
+    };
+    await planBrowser();
+
+    const uiStage = await store.newSession({
+      phaseParent: root.id,
+      phaseSeq: 1,
+      phaseRole: "ui_polish_agent",
+      stageSource: root.id,
+      taskId: root.taskId,
+      ownerId: root.ownerId,
+      employeeId: root.employeeId,
+      asyncCoordinator: true,
+    });
+
+    // Leave ui_polish_agent with unverified status, unmetChecks, and an unclosed child coverage item ("pending"):
+    // whole-task DeliveryReview MUST NOT block on ui_polish_agent's internal phase state!
+    await recordPhaseInBrief(store, root.id, {
+      phaseSession: uiStage.id,
+      role: "ui_polish_agent",
+      seq: 1,
+      status: "completed",
+      verificationStatus: "unverified",
+      unmetChecks: ["ui_visual_recheck"],
+      task: "精调卡片圆角",
+      result: "已调整",
+    });
+    const childCov = (await openPhaseCoverage(store, uiStage, task, true, 0))!;
+    await store.append(uiStage.id, {
+      role: "tool",
+      name: "ui_spec_check",
+      text: JSON.stringify({ mode: "preflight", pageUrl: "https://app.example.test/cards", summary: { passed: 0, failed: 1, total: 1 } }),
+    });
+    await childCov.update({ items: [{ id: "内部未闭环项", status: "pending" }] });
+
+    // 1. Observation taken while ui_style_patch is active (even if cleared right after!) + observation on offline sandbox URL
+    await store.append(uiStage.id, {
+      role: "tool",
+      name: "ui_style_patch",
+      text: JSON.stringify({ op: "apply", patchId: "p1", activeCount: 1 }),
+    });
+    const dirtyPatchedObs = await store.append(uiStage.id, {
+      role: "tool",
+      name: "ui_capture_element",
+      text: JSON.stringify({ selector: ".card", url: "/api/files/cap-patched.png", pageUrl: "https://app.example.test/cards" }),
+    });
+    await store.append(uiStage.id, {
+      role: "tool",
+      name: "ui_style_patch",
+      text: JSON.stringify({ op: "clear", ok: true, activeCount: 0 }),
+    });
+    const sandboxObs = await store.append(uiStage.id, {
+      role: "tool",
+      name: "ui_inspect_styles",
+      text: JSON.stringify({
+        tabTag: "T-SB",
+        selector: ".card",
+        pageUrl: "http://127.0.0.1:43123/ui-sandbox/sb-99/index.html",
+        found: true,
+        computedStyles: { "border-radius": "12px" },
+      }),
+    });
+    const failedSpecObs = await store.append(uiStage.id, {
+      role: "tool",
+      name: "ui_spec_check",
+      text: JSON.stringify({
+        mode: "assert",
+        pass: false,
+        pageUrl: "https://app.example.test/cards",
+        summary: { passed: 0, failed: 1, total: 1 },
+        assertions: [{ id: "card", selector: ".card", property: "border-radius", status: "FAIL" }],
+      }),
+    });
+
+    // Main edits src/card.tsx AFTER those dirty/sandbox observations
+    const mainRows: Message[] = [
+      {
+        seq: 2,
+        role: "user",
+        phaseObservation: 1,
+        phaseWork: { id: "ui-work-1", phase: { name: "ui_polish_agent", seq: 1 }, stage: uiStage.id, readOnly: false, coverage: true },
+        text: '{"status":"completed"}',
+      },
+      { seq: 3, role: "assistant", calls: [{ id: "e1", name: "edit", arguments: { path: "src/card.tsx" } }] },
+      { seq: 4, role: "tool", callId: "e1", name: "edit", text: "+1 borderRadius: 12" },
+      { seq: 5, role: "assistant", calls: [{ id: "r1", name: "read", arguments: { path: "src/card.tsx" } }] },
+      { seq: 6, role: "tool", callId: "r1", name: "read", text: "1|borderRadius: 12" },
+    ];
+
+    // Dirty patched observation & offline sandbox observation MUST NOT satisfy D2 live browser check!
+    const blockedBeforeCleanLive = await reviewer(() => assert.fail("dirty patch or sandbox must not unlock browser check")).check(
+      task,
+      mainRows,
+      delivery,
+    );
+    assert.equal(blockedBeforeCleanLive.passed, false);
+    assert.match(blockedBeforeCleanLive.missing.join(" "), /D2.*浏览器/);
+    assert.doesNotMatch(blockedBeforeCleanLive.missing.join(" "), /ui-work-1|内部未闭环项|unverified/, "must not fail on ui_polish_agent internal phase state");
+
+    // Offline sandbox & failed assert spec check cannot be cited as verified mainCoverage items,
+    // whereas preflight spec check CAN be cited for baseline disclosure even on unverified ui_polish_agent
+    await assert.rejects(
+      mainCoverage(store, root, { ...task, workKind: "general" }, {
+        items: [{ id: "沙盒假证据", status: "verified", evidence: "12px", ref: `${uiStage.id}#${sandboxObs.seq}` }],
+      }),
+    );
+    await assert.rejects(
+      mainCoverage(store, root, { ...task, workKind: "general" }, {
+        items: [{ id: "失败断言", status: "verified", evidence: "FAIL", ref: `${uiStage.id}#${failedSpecObs.seq}` }],
+      }),
+    );
+    await assert.rejects(
+      mainCoverage(store, root, { ...task, workKind: "general" }, {
+        items: [{ id: "临时补丁截图", status: "verified", evidence: "cap-patched.png", ref: `${uiStage.id}#${dirtyPatchedObs.seq}` }],
+      }),
+    );
+
+    // 2. Resume ui_polish_agent after main's edit (run seq 7 > main#4) and append a clean post-edit, post-clear live observation (ui_capture_element)
+    const cleanLiveObs = await store.append(uiStage.id, {
+      role: "tool",
+      name: "ui_capture_element",
+      text: JSON.stringify({
+        selector: ".card",
+        url: "/api/files/cap-clean.png",
+        pageUrl: "https://app.example.test/cards",
+        cssRect: { x: 20, y: 40, width: 320, height: 160 },
+      }),
+    });
+    uiStage.phaseSeq = 7;
+    uiStage.phaseRuns = [
+      { seq: 1, startMsgSeq: 1, startedAt: 1, status: "completed", taskSummary: "初检" },
+      { seq: 7, startMsgSeq: cleanLiveObs.seq, startedAt: 2, status: "completed", taskSummary: "真页复测" },
+    ];
+    await store.saveSession(uiStage);
+    await recordPhaseInBrief(store, root.id, {
+      phaseSession: uiStage.id,
+      role: "ui_polish_agent",
+      seq: 7,
+      status: "completed",
+      verificationStatus: "unverified",
+      unmetChecks: ["ui_visual_recheck"],
+      task: "真页复测",
+      result: "已复测",
+    });
+    const rowsWithPostEditUi: Message[] = [
+      ...mainRows,
+      {
+        seq: 8,
+        role: "user",
+        phaseObservation: 2,
+        phaseWork: { id: "ui-work-2", phase: { name: "ui_polish_agent", seq: 7 }, stage: uiStage.id, readOnly: false, coverage: false },
+        text: '{"status":"completed"}',
+      },
+    ];
+
+    // Both coding and general tasks can cite clean ui_polish_agent live observations in mainCoverage even when uiStage verificationStatus === "unverified"
+    const covCited = await mainCoverage(store, root, task, {
+      items: [{ id: "卡片实测截图", status: "verified", evidence: "cap-clean.png", ref: `${uiStage.id}#${cleanLiveObs.seq}` }],
+      review: "已核对真实页面无损截图",
+    });
+    assert.equal(covCited.items[0].ref, `${uiStage.id}#${cleanLiveObs.seq}`);
+
+    // Now whole-task DeliveryReview passes, omits ui_polish_agent from `phases` metadata, keeps failedSpecObs visible in raw receipts,
+    // and marks cleanLiveObs as browserCheck=true (while dirtyPatchedObs is NOT browserCheck)!
+    let auditPayload: any;
+    const passedReview = await reviewer((input) => {
+      auditPayload = input;
+      const cleanProof = input.receipts.find((p: Proof) => p.ref === `${uiStage.id}#${cleanLiveObs.seq}`);
+      assert.ok(cleanProof, "clean live ui_capture_element receipt must be delivered to audit");
+      assert.equal(cleanProof.browserCheck, true);
+      const dirtyProof = input.receipts.find((p: Proof) => p.ref === `${uiStage.id}#${dirtyPatchedObs.seq}`);
+      assert.notEqual(dirtyProof?.browserCheck, true, "observation under active ui_style_patch must never be marked browserCheck");
+      assert.deepEqual(input.phases || [], [], "ui_polish_agent internal phase metadata must not clutter whole-task audit phases");
+      return verdict([cleanProof.cite, input.receipts.find((p: Proof) => p.ref === "main#6").cite]);
+    }).check(task, rowsWithPostEditUi, delivery);
+    assert.equal(passedReview.passed, true, JSON.stringify(passedReview.missing));
+    assert.ok(auditPayload);
+
+    // 3. If ui_polish_agent subsequently edits a CSS file without a newer live observation after that edit,
+    //    changedAt advances past cleanLiveObs so pre-edit cleanLiveObs is invalidated!
+    await store.append(uiStage.id, {
+      role: "assistant",
+      calls: [{ id: "ui-edit-late", name: "edit", arguments: { path: "src/card.css" } }],
+    });
+    await store.append(uiStage.id, {
+      role: "tool",
+      callId: "ui-edit-late",
+      name: "edit",
+      text: "+1 border-radius: 16px;",
+    });
+    await store.append(uiStage.id, {
+      role: "assistant",
+      calls: [{ id: "ui-read-late", name: "read", arguments: { path: "src/card.css" } }],
+    });
+    await store.append(uiStage.id, {
+      role: "tool",
+      callId: "ui-read-late",
+      name: "read",
+      text: "1|border-radius: 16px;",
+    });
+    const staleAfterChildEdit = await reviewer(() => assert.fail("pre-edit observation must not satisfy post-edit browser check")).check(
+      task,
+      rowsWithPostEditUi,
+      delivery,
+    );
+    assert.equal(staleAfterChildEdit.passed, false);
+    assert.match(staleAfterChildEdit.missing.join(" "), /D2.*浏览器/);
+
+    // 4. Missing pageUrl on ui_inspect_styles / ui_spec_check is kept as diagnostic history, NOT accepted as live pageRefs
+    const sourcelessInspect = await store.append(root.id, {
+      role: "tool",
+      name: "ui_inspect_styles",
+      text: JSON.stringify({ found: true, computedStyles: { "border-radius": "16px" } }),
+    });
+    const sourcelessSpec = await store.append(root.id, {
+      role: "tool",
+      name: "ui_spec_check",
+      text: JSON.stringify({ mode: "assert", summary: { total: 1, passed: 1, allPassed: true } }),
+    });
+    const rowsWithSourceless: Message[] = [
+      ...rowsWithPostEditUi,
+      { ...sourcelessInspect, seq: 12 },
+      { ...sourcelessSpec, seq: 13 },
+    ];
+    const rejectedSourceless = await reviewer(() => assert.fail("sourceless UI records must not unlock browser check")).check(
+      task,
+      rowsWithSourceless,
+      delivery,
+    );
+    assert.equal(rejectedSourceless.passed, false);
+    assert.match(rejectedSourceless.missing.join(" "), /D2.*浏览器/);
+
+    // 5. Async interleaving (P0-2): main#1 launches UI -> UI#2 edits CSS -> UI#3 captures screenshot -> main#4 edits src/card.tsx -> main#8 receives UI completion:
+    //    UI#3 predates main#4 (even though UI completion arrived at main#8), so UI#3 MUST NOT pass browserCheck;
+    //    appending a post-main#4, post-main#8 live observation restores pass!
+    const interleavedStage = await store.newSession({
+      phaseParent: root.id,
+      phaseSeq: 1,
+      phaseRole: "ui_polish_agent",
+      stageSource: root.id,
+      taskId: root.taskId,
+      ownerId: root.ownerId,
+      employeeId: root.employeeId,
+      asyncCoordinator: true,
+    });
+    interleavedStage.phaseRuns = [{ seq: 1, startMsgSeq: 1, startedAt: 10, status: "completed", taskSummary: "并行精调" }];
+    await store.saveSession(interleavedStage);
+    await store.append(interleavedStage.id, {
+      role: "assistant",
+      calls: [{ id: "il-e1", name: "edit", arguments: { path: "src/card.css" } }],
+    });
+    await store.append(interleavedStage.id, {
+      role: "tool",
+      callId: "il-e1",
+      name: "edit",
+      text: "+1 .card { gap: 12px; }",
+    });
+    await store.append(interleavedStage.id, {
+      role: "assistant",
+      calls: [{ id: "il-r1", name: "read", arguments: { path: "src/card.css" } }],
+    });
+    await store.append(interleavedStage.id, {
+      role: "tool",
+      callId: "il-r1",
+      name: "read",
+      text: "1|.card { gap: 12px; }",
+    });
+    await store.append(interleavedStage.id, {
+      role: "tool",
+      name: "ui_capture_element",
+      text: JSON.stringify({ selector: ".card", url: "/api/files/cap-early.png", pageUrl: "https://app.example.test/cards" }),
+    });
+    // Temporarily isolate brief phases to interleavedStage
+    await store.save("task_brief", root.id, {
+      parentSession: root.id,
+      taskId: root.taskId,
+      notes: [],
+      phases: [
+        {
+          phaseSession: interleavedStage.id,
+          role: "ui_polish_agent",
+          seq: 1,
+          status: "completed",
+          taskSummary: "并行精调",
+          resultSummary: "完成",
+          updatedAt: Date.now(),
+        },
+      ],
+      updatedAt: Date.now(),
+    });
+    const interleavedMainRows: Message[] = [
+      { seq: 3, role: "assistant", calls: [{ id: "m-e4", name: "edit", arguments: { path: "src/card.tsx" } }] },
+      { seq: 4, role: "tool", callId: "m-e4", name: "edit", text: "+1 borderRadius: 12" },
+      { seq: 5, role: "assistant", calls: [{ id: "m-r4", name: "read", arguments: { path: "src/card.tsx" } }] },
+      { seq: 6, role: "tool", callId: "m-r4", name: "read", text: "1|borderRadius: 12" },
+      {
+        seq: 8,
+        role: "user",
+        phaseObservation: 5,
+        phaseWork: { id: "il-w1", phase: { name: "ui_polish_agent", seq: 1 }, stage: interleavedStage.id, readOnly: false, coverage: false },
+        text: '{"status":"completed"}',
+      },
+    ];
+    const blockedInterleaved = await reviewer(() => assert.fail("interleaved pre-main-edit UI screenshot must not pass")).check(
+      task,
+      interleavedMainRows,
+      delivery,
+    );
+    assert.equal(blockedInterleaved.passed, false);
+    assert.match(blockedInterleaved.missing.join(" "), /D2.*浏览器/);
+
+    // Appending a post-completion live recheck (resumed run seq 9 > main#4 & > main#8) unlocks browser check
+    const postInterleavedCap = await store.append(interleavedStage.id, {
+      role: "tool",
+      name: "ui_capture_element",
+      text: JSON.stringify({ selector: ".card", url: "/api/files/cap-final.png", pageUrl: "https://app.example.test/cards" }),
+    });
+    interleavedStage.phaseSeq = 9;
+    interleavedStage.phaseRuns.push({ seq: 9, startMsgSeq: postInterleavedCap.seq, startedAt: 50, status: "completed", taskSummary: "最终复测" });
+    await store.saveSession(interleavedStage);
+    await recordPhaseInBrief(store, root.id, {
+      phaseSession: interleavedStage.id,
+      role: "ui_polish_agent",
+      seq: 9,
+      status: "completed",
+      task: "最终复测",
+      result: "已核实最终页面",
+    });
+    const unlockedInterleaved = await reviewer((input) => {
+      const finalProof = input.receipts.find((p: Proof) => p.ref === `${interleavedStage.id}#${postInterleavedCap.seq}`);
+      assert.equal(finalProof?.browserCheck, true);
+      return verdict([finalProof.cite, input.receipts.find((p: Proof) => p.ref === "main#6").cite]);
+    }).check(task, interleavedMainRows, delivery);
+    assert.equal(unlockedInterleaved.passed, true, JSON.stringify(unlockedInterleaved.missing));
+  } finally {
+    await store.close();
   }
 });

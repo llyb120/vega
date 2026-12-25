@@ -9,6 +9,7 @@ import {
   evaluatePhaseVerification,
   extractFinalPhaseText,
   extractPhaseEvidence,
+  findDirtyUiObservationSeqs,
   type BrowserPhaseEvidence,
   type CodeCheckpointLedger,
   type CodePhaseEvidence,
@@ -216,7 +217,14 @@ export const coverageCycle = (taskId?: string, task?: Task) =>
 
 // Use the host's current phase ledger, not the ids or summaries supplied by a model.
 // Reading the original rows on demand also respects retirement and checkpoint fences.
-export async function frameEvidenceSources(store: Store, root: Session, task: Task, wanted?: Set<string>, mainAndUi=true) {
+export async function frameEvidenceSources(
+  store: Store,
+  root: Session,
+  task: Task,
+  wanted?: Set<string>,
+  includeMain = true,
+  includeUi = includeMain,
+) {
   assert(root.asyncCoordinator && !root.phaseRole && root.id === task.workSession && root.taskId === task.id,
     "任务会话已变化");
   const live=await store.session(root.id);
@@ -225,8 +233,12 @@ export async function frameEvidenceSources(store: Store, root: Session, task: Ta
     live.botUserId===root.botUserId && live.checkpointSeq===root.checkpointSeq,"任务会话已变化");
   const boundary = Math.max(task.cycleBoundarySeq || 0, root.checkpointSeq || 0);
   const brief = await loadTaskBrief(store, root.id);
-  const phases = brief.phases.filter(p => (p.role === "browser_agent" || mainAndUi && p.role === "ui_polish_agent") && p.seq > boundary &&
-    p.status === "completed" && !p.checkpointed && p.verificationStatus !== "unverified" &&
+  const phases = brief.phases.filter(p =>
+    (p.role === "browser_agent" || (includeUi && p.role === "ui_polish_agent")) &&
+    p.seq > boundary &&
+    p.status === "completed" &&
+    !p.checkpointed &&
+    (p.role === "ui_polish_agent" || p.verificationStatus !== "unverified") &&
     (!wanted || wanted.has(p.phaseSession)));
   const sources = await Promise.all(phases.map(async p => {
     const stage = await store.session(p.phaseSession).catch(() => undefined);
@@ -236,7 +248,11 @@ export async function frameEvidenceSources(store: Store, root: Session, task: Ta
     const first = stage.phaseRuns?.find(r => r.seq > boundary);
     if (stage.phaseRuns?.length && !first) return;
     const after = Math.max((first?.startMsgSeq || 1) - 1, stage.checkpointSeq || 0);
-    const rows = (await readRows(store, stage.id)).filter(row => (row.seq || 0) > after);
+    const stageRows = (await readRows(store, stage.id)).filter(row => (row.seq || 0) > after);
+    const dirty = p.role === "ui_polish_agent" ? findDirtyUiObservationSeqs(stageRows) : undefined;
+    const rows = dirty && (dirty.dirtyPatchSeqs.size || dirty.sandboxSeqs.size)
+      ? stageRows.filter(row => row.seq === undefined || (!dirty.dirtyPatchSeqs.has(row.seq) && !dirty.sandboxSeqs.has(row.seq)))
+      : stageRows;
     const coverage = (await loadTaskBrief(store, stage.id)).coverage;
     const current=await store.session(stage.id).catch(()=>undefined);
     if(!current || !scopedFramePhase(root,current,true) || current.phaseRole!==stage.phaseRole ||
@@ -244,14 +260,20 @@ export async function frameEvidenceSources(store: Store, root: Session, task: Ta
     return { id: stage.id, rows, items: coverage?.cycle === coverageCycle(task.id, task) ? coverage.items : [] };
   }));
   const out=sources.filter(s=>s!==undefined);
-  if(mainAndUi && (!wanted || wanted.has("main")) && !(await retiredContext(store,root.id))?.whole)
-    out.unshift({id:"main",rows:(await readRows(store,root.id)).filter(r=>(r.seq||0)>boundary),
+  if(includeMain && (!wanted || wanted.has("main")) && !(await retiredContext(store,root.id))?.whole) {
+    const rootRows = (await readRows(store,root.id)).filter(r=>(r.seq||0)>boundary);
+    const dirtyRoot = findDirtyUiObservationSeqs(rootRows);
+    const cleanRootRows = dirtyRoot.dirtyPatchSeqs.size || dirtyRoot.sandboxSeqs.size
+      ? rootRows.filter(r => r.seq === undefined || (!dirtyRoot.dirtyPatchSeqs.has(r.seq) && !dirtyRoot.sandboxSeqs.has(r.seq)))
+      : rootRows;
+    out.unshift({id:"main",rows:cleanRootRows,
       items:brief.coverage?.cycle===coverageCycle(task.id,task)?brief.coverage.items:[]});
+  }
   return out;
 }
 
 export async function browserEvidenceSources(store:Store,root:Session,task:Task,wanted?:Set<string>) {
-  return frameEvidenceSources(store,root,task,wanted,false);
+  return frameEvidenceSources(store,root,task,wanted,false,false);
 }
 // Phase receipts and notes can arrive during verification. Only merge the delta under the transaction.
 export async function mainCoverage(store: Store, session: Session, task: Task, delta?: Obj,
@@ -263,7 +285,7 @@ export async function mainCoverage(store: Store, session: Session, task: Task, d
   const shared = new Map<string, Readonly<Message>>();
   if (refs.size) {
     const stages = await frameEvidenceSources(store,session,task,new Set([...refs].map(ref=>ref.split("#")[0])),
-      task.workKind!=="coding");
+      task.workKind!=="coding",true);
     for (const stage of stages) for (const row of originalFrameRows(stage.rows)) {
       const ref = stage.id + "#" + row.seq;
       if (refs.has(ref) && (indexedReceipt(row) || task.workKind==="coding" && row.name?.startsWith("browser_"))) shared.set(ref,row);

@@ -441,12 +441,7 @@ test("Runtime plan_gate_blocked guards coordinator mutations and UI delegation w
         return { role: "assistant", calls: [{id: "blk-ui", name: "delegate", arguments: { scene: "ui_polish", task: "调整页面样式" }}] };
       }
       if (coordTurn === 4) {
-        const planning = messages.findLast(m => m.callId === "blk-ui");
-        assert.equal(parseToolPacket(planning!.text!).code, "coding_plan_ready");
-        return { role: "assistant", calls: [{id: "retry-ui", name: "delegate", arguments: { scene: "ui_polish", task: "调整页面样式" }}] };
-      }
-      if (coordTurn === 5) {
-        const blocked = messages.findLast(m => m.role === "user" && m.phaseWork) ?? messages.findLast(m => m.callId === "retry-ui");
+        const blocked = messages.findLast(m => m.role === "user" && m.phaseWork) ?? messages.findLast(m => m.callId === "blk-ui");
         assert.match(blocked?.text || "", /门禁|plan_gate_blocked/);
         // Now suspend via task_wait bound to step 2
         return {

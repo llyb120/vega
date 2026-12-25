@@ -189,7 +189,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       ),
       runAt: beijing("开始时间；省略立即排队"), delayMinutes: delayMinutes("多久后开始"),
       profile,
-      workKind: str("按本次交付目标填写（与 profile 模型无关）：开发/修复/构建测试/工程验收/代码审查用 coding；简单查文件、业务数据调研或撰写报告用 general。", { enum: ["coding", "general"] }),
+      workKind: str("按本次交付目标填写（与 profile 模型无关）：开发/修复/构建测试/工程验收/代码审查用 coding；简单查文件、业务数据调研、撰写报告或纯 UI 视觉精调/样式微调用 general（UI 视觉精调在阶段内自闭合）。", { enum: ["coding", "general"] }),
     };
     if (ctx.kind === "chat" && !ctx.group) createProps.requestItem = str(
       "仅在用户要求一条消息新建多项独立任务时，逐项调用，填本项在用户原文中的唯一短语或单号，原样保留在 instructions 中。重试沿用。同一需求的步骤、跨仓工作不拆单。",

@@ -170,7 +170,7 @@ export const UI_POLISH_TOOL_DEFINITIONS: Tool[] = [
           type: "array",
           minItems: 1,
           maxItems: 3,
-          description: "可选：要生成的对比图类型，默认 ['sideBySide', 'onionSkin', 'diffHeatmap']",
+          description: "可选：要生成的对比图类型，默认生成 ['sideBySide', 'onionSkin', 'diffHeatmap'] 落盘且默认仅向模型上下文附加 1 张 sideBySide；显式指定时按所选附加",
           items: { type: "string", enum: ["sideBySide", "onionSkin", "diffHeatmap"] },
         },
       },

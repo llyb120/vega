@@ -427,6 +427,10 @@ function isPrePlanAllowedBash(command: string, windows: boolean): boolean {
   });
 }
 
+export function isUiPolishCall(c: Call): boolean {
+  return c.name === "ui_polish_agent" || (c.name === "delegate" && c.arguments?.scene === "ui_polish");
+}
+
 function isPrePlanAllowedCall(c: Call, windows: boolean): boolean {
   if (PRE_PLAN_TOOLS.has(c.name)) return true;
   if (c.name === "delegate" && c.arguments?.scene === "computer") return true;
@@ -608,8 +612,12 @@ export class CodingAdviserGate {
     const rows = (await this.store.sharedMessages(this.root.id)).rows.filter(r =>
       (r.seq || 0) > Math.max(task.cycleBoundarySeq || 0, this.root.checkpointSeq || 0) &&
       !r.privateResultRef && !r.skillReplayHash && !r.codingGate && !r.historicalRead);
-    const observationKey = digest([scope, this.root.ownerId, this.root.cwd, this.root.localAgent, this.root.clientId, rows.filter(r => r.phaseWork || r.backgroundJobs?.length ||
-      r.role === "tool" && ["read", "write", "edit", "bash", "bash_poll", "mcp", "code_agent", "ui_polish_agent", "delegate"].includes(r.name || "")).map(r => [r.seq, r.commandReceipt, r.backgroundJobs])]);
+    const uiCallIds = new Set(rows.flatMap(r => r.role === "assistant"
+      ? (r.calls || []).filter(isUiPolishCall).map(c => c.id) : []));
+    const observationKey = digest([scope, this.root.ownerId, this.root.cwd, this.root.localAgent, this.root.clientId, rows.filter(r =>
+      (r.phaseWork && r.phaseWork.phase.name === "code_agent") || r.backgroundJobs?.length ||
+      (r.role === "tool" && !uiCallIds.has(r.callId || "") && r.phaseWork?.phase.name !== "ui_polish_agent" &&
+        ["read", "write", "edit", "bash", "bash_poll", "mcp", "code_agent", "delegate"].includes(r.name || ""))).map(r => [r.seq, r.commandReceipt, r.backgroundJobs])]);
     if (this.observed?.key !== observationKey) {
       this.observed = { key: observationKey, evidence: await designEvidence(this.store, this.root, rows, this.redact) };
     }
@@ -792,8 +800,8 @@ export class CodingAdviserGate {
     // A model choice of lightweight is *not* a non-coding classification. Respect
     // an explicit general deliverable (e.g. a data analysis using a helper script).
     const known = s.kind || task.workKind || (task.profile === "coding" ? "coding" : undefined);
-    const explicitCode = calls.some(c => c.name === "delegate" && (c.arguments.scene === "ui_polish" || c.arguments.scene === "coding" && !c.arguments.readOnly) ||
-      c.name === "ui_polish_agent" || c.name === "code_agent" && !c.arguments.readOnly);
+    const explicitCode = calls.some(c => c.name === "delegate" && c.arguments.scene === "coding" && !c.arguments.readOnly ||
+      c.name === "code_agent" && !c.arguments.readOnly);
     const sourceMutation = (c: Call) => (c.name === "edit" || c.name === "write") &&
       typeof c.arguments.path === "string" && this.sourcePath(c.arguments.path);
     const projectWrite = calls.some(c => sourceMutation(c) &&
@@ -853,7 +861,7 @@ export class CodingAdviserGate {
     const scope = codingAdviserScope(task);
     const live = () => this.isLive(task, scope, signal);
     if (s.plan !== scope || (this.root.codingDesignV2 ? !s.design : !s.legacyPlan)) {
-      if (this.root.codingDesignV2 && calls.every(c => isPrePlanAllowedCall(c, windows))) return;
+      if (calls.every(c => isUiPolishCall(c) || (this.root.codingDesignV2 && isPrePlanAllowedCall(c, windows)))) return;
       if (this.root.codingDesignV2 && workPending)
         return blocked("coding_plan_pending", "本批尚未执行。还有未交回的专家或后台命令（如仓库克隆、附件准备）；请先等待实际回执就位后再规划和实施。");
       if (this.root.codingDesignV2 && calls.every(c => c.name === "bash" && typeof c.arguments.command === "string" &&

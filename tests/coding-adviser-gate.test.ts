@@ -13,7 +13,8 @@ import { Engine } from "../server/core/engine";
 import { CODING_ADVISER_GATE_KIND, Store } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 import { CodingAdviserGate, codingAdviserScope, currentCodingDesign, resumeInterruptedVerification } from "../server/core/coding-adviser-gate";
-import { parseDesign, parsePlannerOutput } from "../server/core/coding-design";
+import { designEvidence, parseDesign, parsePlannerOutput } from "../server/core/coding-design";
+import { recordPhaseInBrief } from "../server/core/phase-context";
 import { reviewAnswer } from "../server/core/delivery-review";
 import { readFlowCalls } from "../server/core/flow-calls";
 import { Redactor } from "../server/core/util";
@@ -73,12 +74,19 @@ test("verify the current implementation once per unchanged plan, reopen after ed
   await assert.rejects(g.before(t,[proposal()],ctl.signal));
   assert.deepEqual(roles,["planner","verifier","verifier","planner"]);
 }));
-test("general label cannot skip real project builds or repository source edits; issues and unknown scripts can declare intent", async()=>{
-  for (const action of [call("edit",{path:"src/main.ts"}), call("bash",{command:"npm run build"}), call("ui_polish_agent")])
+test("general label cannot skip real project builds or repository source edits; UI polish closes its own loop without advisers", async()=>{
+  for (const action of [call("edit",{path:"src/main.ts"}), call("bash",{command:"npm run build"})])
     await unit(async(g,t,_s,_id,roles)=>{
       t.workKind="general";
       assert.equal((await g.before(t,[action],signal))?.value.code,"coding_plan_ready");
       assert.deepEqual(roles,["planner"]);
+    });
+  for (const uiAction of [call("ui_polish_agent"), call("delegate",{scene:"ui_polish",task:"调整页面样式"})])
+    await unit(async(g,t,_s,_id,roles)=>{
+      assert.equal(await g.before(t,[uiAction],signal), undefined);
+      t.workKind="coding";
+      assert.equal(await g.before(t,[uiAction],signal), undefined);
+      assert.deepEqual(roles,[]);
     });
 });
 test("changed scope or cancellation while the adviser is running never authorizes a stale write or delivery", async () => {
@@ -489,4 +497,357 @@ test("download statistics alone are not a page body, a subsequent read grounds t
   rows[3].text="<html><title>移动端需求</title>新增分享按钮</html>";
   assert.equal(context().missing.length,0);
   assert.match(context().materials.at(-1)!.text,/新增分享按钮/);
+});
+
+test("ui_polish decouples from planner/verifier, preserves coding main proofs, invalidates audit checks on real UI edits, and skips pre-completion phase anomalies", async () => {
+  const store = await Store.open(":memory:");
+  const dir = await mkdtemp(join(tmpdir(), "vega-ui-polish-gate-"));
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  try {
+    await store.put("config", {
+      model: "p/test",
+      scenes: { lightweight: ["p/test"], coding: ["p/test"], ui_polish: ["p/test"], planner: ["p/test"], verifier: ["p/review"] },
+      provider: {
+        p: {
+          api: "openai-completions",
+          baseURL: "https://unused.test",
+          models: Object.fromEntries(
+            ["test", "review"].map((k) => [k, { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } }]),
+          ),
+        },
+      },
+    });
+    const emp = await engine.employee.for((await engine.employee.create({ name: "UI精调测试", cwd: dir }, "owner")).id);
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
+
+    // 1. In an already-coding task before planning, delegate(scene="ui_polish") does NOT trigger planner, whereas real code writes still require planner
+    await unit(async (g, t, _s, _id, roles) => {
+      t.workKind = "coding";
+      assert.equal(await g.before(t, [call("delegate", { scene: "ui_polish", task: "检查卡片圆角" })], signal), undefined);
+      assert.deepEqual(roles, [], "delegate(scene='ui_polish') must not trigger planner even on a coding task");
+      assert.equal((await g.before(t, [call("write", { path: "src/app.ts" })], signal))?.value.code, "coding_plan_ready");
+      assert.deepEqual(roles, ["planner"]);
+    });
+
+    // 2. End-to-end pure ui_polish task dispatched from chat via employee_task_create(workKind="general") -> startup prepare() -> delegate(scene="ui_polish") -> DeliveryReview:
+    //    ZERO planner/verifier invocations, and collectTaskPhaseAudit does not block on ui_polish_agent internal status!
+    const chatSession = await emp.chat("owner");
+    const chatTools = (await import("../server/core/public-tools")).employeeTools({ kind: "chat" });
+    const createToolDef = chatTools.find((d) => d.name === "employee_task_create");
+    assert.match(String((createToolDef?.parameters as any)?.properties?.workKind?.description || ""), /UI 视觉精调.*general/);
+    const { value: { id } } = await emp.execute("", {
+      action: "add",
+      kind: "todo",
+      text: "微调卡片视觉样式",
+      workKind: "general",
+      chatSession: chatSession.id,
+    });
+    const scenesCalled: string[] = [];
+    let mainTurn = 0;
+    engine.providers.chat = async (model, _sys, rows, defs, _sig, _emit, _key, _cache, _defer, _scope, scene) => {
+      scenesCalled.push(String(scene || "main"));
+      assert.notEqual(scene, "planner", "pure ui_polish task must never invoke planner");
+      assert.notEqual(scene, "verifier", "pure ui_polish task must never invoke verifier");
+      if (scene === "delivery-review") {
+        const info = fixturePacket(rows.at(-1)!.text!);
+        return { role: "assistant", text: fixtureReview(rows.at(-1)!.text!, { passed: true, basis: "receipts", refs: info.receipts.map((r: any) => r.ref), missing: [] }) };
+      }
+      const names = (defs || []).map((d: any) => d.name);
+      if (names.includes("ui_inspect_styles")) {
+        // Specialist session finishes without running a live recheck -> internal verificationStatus will be "unverified",
+        // proving neither collectTaskPhaseAudit nor DeliveryReview blocks whole-task completion on ui_polish_agent internal status!
+        if (!rows.some((r: any) => r.role === "tool" && r.name === "read")) {
+          const cssFile = join(dir, "card.css");
+          await writeFile(cssFile, ".card { border-radius: 12px; }\n");
+          return { role: "assistant", model: model.selection, calls: [{ id: "ui-r1", name: "read", arguments: { path: cssFile } }] };
+        }
+        return { role: "assistant", model: model.selection, text: "已读取并确认 .card 圆角为 12px。" };
+      }
+      mainTurn++;
+      if (mainTurn === 1) {
+        const delegator = names.includes("delegate")
+          ? { id: "del-ui-1", name: "delegate", arguments: { scene: "ui_polish", task: "检查 card.css 圆角定义" } }
+          : { id: "del-ui-1", name: "ui_polish_agent", arguments: { task: "检查 card.css 圆角定义" } };
+        return { role: "assistant", model: model.selection, calls: [delegator] };
+      }
+      const hasUiResult = rows.some(
+        (r: any) =>
+          (r.role === "tool" && r.name === "ui_polish_agent") ||
+          (r.role === "user" && r.phaseWork?.phase?.name === "ui_polish_agent" && r.phaseWork?.stage),
+      );
+      if (!hasUiResult) {
+        return { role: "assistant", model: model.selection, text: "等待 UI 精调阶段返回检查结果。" };
+      }
+      return {
+        role: "assistant",
+        model: model.selection,
+        calls: [{ id: "done-ui-1", name: "task_complete", arguments: { summary: "已核对 .card 圆角 12px。", evidence: "基于子阶段读取 card.css 回执。" } }],
+      };
+    };
+
+    await emp.update((s) => { emp.task(s, id).status = "running"; });
+    emp.busy.set(id, { session: "", computer: false });
+    await emp.run(emp.task(await emp.state(), id));
+    const finished = await emp.findTask(id);
+    const finishedLog = await store.messages(finished!.workSession!);
+    assert.equal(finished?.status, "done", JSON.stringify(finishedLog.slice(-6)));
+    assert.notEqual(finished?.workKind, "coding", "delegate(scene='ui_polish') must not promote task workKind to coding");
+    assert.ok(!scenesCalled.includes("planner") && !scenesCalled.includes("verifier"));
+    assert.ok(scenesCalled.includes("delivery-review"));
+
+    // Verify Employee.collectTaskPhaseAudit explicitly skips even an error/unverified/checkpointed ui_polish_agent entry
+    await recordPhaseInBrief(store, finished!.workSession!, {
+      phaseSession: "ui-stage-unverified",
+      role: "ui_polish_agent",
+      seq: 99,
+      status: "blocked",
+      checkpointed: true,
+      verificationStatus: "unverified",
+      unmetChecks: ["ui_visual_recheck", "ui_patches_active"],
+      task: "精调",
+      result: "中断",
+    });
+    const phaseAudit = await (emp as any).collectTaskPhaseAudit(finished);
+    assert.deepEqual(phaseAudit.anomalies, [], "collectTaskPhaseAudit must ignore ui_polish_agent internal phase anomalies");
+
+    // 3. Coding task designEvidence: ui_polish_agent edits never enter verifier implementation comparison;
+    //    pure-inspection ui_polish_agent preserves main's npm test proof; mutating ui_polish_agent invalidates checkResults under includeUiMutations
+    const root = await store.newSession({ taskId: "t-code-ui", ownerId: "owner", employeeId: emp.employeeId, codingDesignV2: true, cwd: dir });
+    const uiInspectStage = await store.newSession({
+      phaseParent: root.id,
+      phaseSeq: 1,
+      phaseRole: "ui_polish_agent",
+      stageSource: root.id,
+      taskId: root.taskId,
+      ownerId: "owner",
+      employeeId: emp.employeeId,
+      cwd: dir,
+    });
+    await store.append(uiInspectStage.id, {
+      role: "tool",
+      name: "ui_inspect_styles",
+      text: JSON.stringify({ tabTag: "T1", selector: ".btn", found: true, computedStyles: { height: "36px" } }),
+    });
+    const baseMainRows: any[] = [
+      { seq: 1, role: "assistant", calls: [{ id: "w1", name: "write", arguments: { path: "src/app.ts", content: "export const ok = 1;\n" } }] },
+      { seq: 2, role: "tool", callId: "w1", name: "write", text: "written" },
+      { seq: 3, role: "assistant", calls: [{ id: "r1", name: "read", arguments: { path: "src/app.ts" } }] },
+      { seq: 4, role: "tool", callId: "r1", name: "read", text: "1|export const ok = 1;" },
+      { seq: 5, role: "assistant", calls: [{ id: "b1", name: "bash", arguments: { command: "npm test" } }] },
+      { seq: 6, role: "tool", callId: "b1", name: "bash", text: "PASS", commandReceipt: { exit: 0 } },
+      {
+        seq: 7,
+        role: "user",
+        phaseObservation: 1,
+        phaseWork: { id: "ui-w1", phase: { name: "ui_polish_agent", seq: 1 }, stage: uiInspectStage.id, readOnly: false, coverage: false },
+        text: "[专家回执]\n{\"status\":\"completed\"}",
+      },
+    ];
+
+    const redact = new Redactor();
+    const verifierEvAfterInspect = await designEvidence(store, root, baseMainRows, redact);
+    const auditEvAfterInspect = await designEvidence(store, root, baseMainRows, redact, new Set(), { includeUiMutations: true });
+    assert.ok(verifierEvAfterInspect.proofs.some((p) => p.ref === "main#6" && p.kind === "verification"), "pure-inspection ui_polish_agent must not wipe main's passed npm test");
+    assert.ok(auditEvAfterInspect.proofs.some((p) => p.ref === "main#6" && p.kind === "verification"));
+
+    // Now add a second ui_polish_agent stage that actually edits src/panel.css after main#6 npm test
+    const uiMutateStage = await store.newSession({
+      phaseParent: root.id,
+      phaseSeq: 2,
+      phaseRole: "ui_polish_agent",
+      stageSource: root.id,
+      taskId: root.taskId,
+      ownerId: "owner",
+      employeeId: emp.employeeId,
+      cwd: dir,
+    });
+    uiMutateStage.phaseRuns = [{ seq: 2, startedAt: Date.now(), startMsgSeq: 1, status: "completed", taskSummary: "调整样式" }];
+    await store.saveSession(uiMutateStage);
+    await store.append(uiMutateStage.id, {
+      role: "assistant",
+      calls: [{ id: "ui-e1", name: "edit", arguments: { path: "src/panel.css" } }],
+    });
+    await store.append(uiMutateStage.id, {
+      role: "tool",
+      callId: "ui-e1",
+      name: "edit",
+      text: "+1 .panel { gap: 16px; }",
+      at: Date.now() + 10,
+    });
+    const rowsAfterUiEdit = [
+      ...baseMainRows,
+      {
+        seq: 8,
+        at: Date.now() + 20,
+        role: "user" as const,
+        phaseObservation: 2,
+        phaseWork: { id: "ui-w2", phase: { name: "ui_polish_agent" as const, seq: 2 }, stage: uiMutateStage.id, readOnly: false, coverage: false },
+        text: "[专家回执]\n{\"status\":\"completed\"}",
+      },
+    ];
+
+    const verifierEvAfterEdit = await designEvidence(store, root, rowsAfterUiEdit, redact);
+    assert.ok(
+      !verifierEvAfterEdit.proofs.some((p) => p.ref.startsWith(uiMutateStage.id)),
+      "ui_polish_agent edits must never enter verifier designEvidence implementation proofs",
+    );
+    const auditEvAfterEdit = await designEvidence(store, root, rowsAfterUiEdit, redact, new Set(), { includeUiMutations: true });
+    assert.ok(
+      !auditEvAfterEdit.proofs.some((p) => p.ref === "main#6" && p.kind === "verification"),
+      "workspace file mutation inside ui_polish_agent must invalidate stale pre-edit checkResults for DeliveryReview",
+    );
+
+    // 4. Five sequential UI delegations (UI#2 mutated, UI#3..UI#6 pure inspection + MCP read):
+    //    (a) UI#2 is NOT dropped by .slice(-4), so main#6 stays invalidated across 4 subsequent pure-inspection runs;
+    //    (b) A fresh main check after UI#2 survives 4 subsequent pure-inspection + MCP read UI runs!
+    const pureStages: any[] = [];
+    for (let idx = 0; idx < 4; idx++) {
+      const seqNum = 10 + idx;
+      const st = await store.newSession({
+        phaseParent: root.id,
+        phaseSeq: seqNum,
+        phaseRole: "ui_polish_agent",
+        stageSource: root.id,
+        taskId: root.taskId,
+        ownerId: "owner",
+        employeeId: emp.employeeId,
+        cwd: dir,
+      });
+      st.phaseRuns = [{ seq: seqNum, startedAt: Date.now() + 50 + idx, startMsgSeq: 1, status: "completed", taskSummary: "测量与设计稿读取" }];
+      await store.saveSession(st);
+      await store.append(st.id, {
+        role: "assistant",
+        calls: [{ id: `mcp-${idx}`, name: "mcp", arguments: { server: "figma", tool: "get_node" } }],
+      });
+      await store.append(st.id, {
+        role: "tool",
+        callId: `mcp-${idx}`,
+        name: "mcp",
+        text: "{\"cornerRadius\":12}",
+      });
+      await store.append(st.id, {
+        role: "tool",
+        name: "ui_inspect_styles",
+        text: JSON.stringify({ tabTag: "T1", pageUrl: "https://app.example.test", selector: ".panel", found: true, computedStyles: { gap: "16px" } }),
+      });
+      pureStages.push({
+        seq: 20 + idx,
+        role: "user" as const,
+        phaseObservation: idx + 3,
+        phaseWork: { id: `ui-pure-${idx}`, phase: { name: "ui_polish_agent" as const, seq: seqNum }, stage: st.id, readOnly: false, coverage: false },
+        text: "[专家回执]\n{\"status\":\"completed\"}",
+      });
+    }
+    const afterFiveUiRuns = await designEvidence(store, root, [...rowsAfterUiEdit, ...pureStages], redact, new Set(), { includeUiMutations: true });
+    assert.ok(
+      !afterFiveUiRuns.proofs.some((p) => p.ref === "main#6" && p.kind === "verification"),
+      "earlier mutating UI stage must not be evicted by 4 later read-only UI delegations",
+    );
+
+    const freshCheckRows = [
+      ...rowsAfterUiEdit,
+      { seq: 15, role: "assistant" as const, calls: [{ id: "b-fresh", name: "bash", arguments: { command: "npm test" } }] },
+      { seq: 16, role: "tool" as const, callId: "b-fresh", name: "bash", text: "PASS", commandReceipt: { exit: 0 } },
+      ...pureStages,
+    ];
+    const afterFreshPlusPureMcp = await designEvidence(store, root, freshCheckRows, redact, new Set(), { includeUiMutations: true });
+    assert.ok(
+      afterFreshPlusPureMcp.proofs.some((p) => p.ref === "main#16" && p.kind === "verification"),
+      "pure forensic UI delegations (including read-only MCP) must not wipe out main's fresh passed check",
+    );
+
+    // 5. Interleaved async UI mutation: UI starts BEFORE main edits + passes npm test, then UI mutates CSS and finishes AFTER main's npm test
+    const uiInterleaved = await store.newSession({
+      phaseParent: root.id,
+      phaseSeq: 30,
+      phaseRole: "ui_polish_agent",
+      stageSource: root.id,
+      taskId: root.taskId,
+      ownerId: "owner",
+      employeeId: emp.employeeId,
+      cwd: dir,
+    });
+    uiInterleaved.phaseRuns = [{ seq: 30, startedAt: 100, startMsgSeq: 1, status: "completed", taskSummary: "异步并行精调" }];
+    await store.saveSession(uiInterleaved);
+    await store.append(uiInterleaved.id, {
+      role: "assistant",
+      calls: [{ id: "ui-ie-1", name: "edit", arguments: { path: "src/panel.css" } }],
+    });
+    await store.append(uiInterleaved.id, {
+      role: "tool",
+      callId: "ui-ie-1",
+      name: "edit",
+      text: "+1 .panel { padding: 20px; }",
+      at: 300,
+    });
+    const interleavedRows: any[] = [
+      { seq: 31, at: 200, role: "assistant", calls: [{ id: "w-il", name: "write", arguments: { path: "src/app.ts", content: "export const ok = 2;\n" } }] },
+      { seq: 32, at: 210, role: "tool", callId: "w-il", name: "write", text: "Successfully wrote" },
+      { seq: 33, at: 240, role: "assistant", calls: [{ id: "b-il", name: "bash", arguments: { command: "npm test" } }] },
+      { seq: 34, at: 250, role: "tool", callId: "b-il", name: "bash", text: "PASS", commandReceipt: { exit: 0 } },
+      {
+        seq: 35,
+        at: 350,
+        role: "user",
+        phaseObservation: 9,
+        phaseWork: { id: "ui-il", phase: { name: "ui_polish_agent", seq: 30 }, stage: uiInterleaved.id, readOnly: false, coverage: false },
+        text: "[专家回执]\n{\"status\":\"completed\"}",
+      },
+    ];
+    const interleavedAuditEv = await designEvidence(store, root, interleavedRows, redact, new Set(), { includeUiMutations: true });
+    assert.ok(
+      !interleavedAuditEv.proofs.some((p) => p.ref === "main#34" && p.kind === "verification"),
+      "interleaved UI stage finishing after main's check with an internal edit must invalidate main#34",
+    );
+
+    // 6. Background check generation invalidation across mutating vs pure-inspection UI stages:
+    //    (a) Background check started before mutating UI stage and completed after via backgroundJobs -> NOT verification;
+    //    (b) Background check started before mutating UI stage and completed after via bash_poll -> NOT verification;
+    //    (c) Background check started before pure-inspection UI stage -> stays verification; fresh check started after mutating UI stage -> verification!
+    uiInspectStage.phaseRuns = [{ seq: 1, startedAt: 50, startMsgSeq: 1, status: "completed", taskSummary: "只读巡检" }];
+    await store.saveSession(uiInspectStage);
+
+    const bgAcrossUiRows: any[] = [
+      // Job 71 & Job 72 start before mutating uiInterleaved finishes
+      { seq: 40, role: "assistant", calls: [{ id: "bg-71", name: "bash", arguments: { command: "npm test", background: true } }] },
+      { seq: 41, role: "tool", callId: "bg-71", name: "bash", text: "running", commandReceipt: { job: 71, identity: "bg:71", running: true } },
+      { seq: 42, role: "assistant", calls: [{ id: "bg-72", name: "bash", arguments: { command: "npm run check", background: true } }] },
+      { seq: 43, role: "tool", callId: "bg-72", name: "bash", text: "running", commandReceipt: { job: 72, identity: "bg:72", running: true } },
+      // Mutating UI stage finishes at seq 44 -> must advance generation!
+      {
+        seq: 44,
+        at: 400,
+        role: "user",
+        phaseObservation: 10,
+        phaseWork: { id: "ui-mut-bg", phase: { name: "ui_polish_agent", seq: 30 }, stage: uiInterleaved.id, readOnly: false, coverage: false },
+        text: "[专家回执]\n{\"status\":\"completed\"}",
+      },
+      // Job 71 settles via backgroundJobs AFTER UI mutation
+      { seq: 45, role: "user", backgroundJobs: [{ id: 71, identity: "bg:71", exit: 0 }] },
+      // Job 72 settles via bash_poll AFTER UI mutation
+      { seq: 46, role: "assistant", calls: [{ id: "poll-72", name: "bash_poll", arguments: { job_id: 72 } }] },
+      { seq: 47, role: "tool", callId: "poll-72", name: "bash_poll", text: "PASS", commandReceipt: { job: 72, identity: "bg:72", exit: 0 } },
+      // Fresh Job 73 starts AFTER mutating UI stage, spans pure-inspection UI stage (seq 50), and settles at seq 51 -> MUST remain verification!
+      { seq: 48, role: "assistant", calls: [{ id: "bg-73", name: "bash", arguments: { command: "npm test", background: true } }] },
+      { seq: 49, role: "tool", callId: "bg-73", name: "bash", text: "running", commandReceipt: { job: 73, identity: "bg:73", running: true } },
+      {
+        seq: 50,
+        at: 450,
+        role: "user",
+        phaseObservation: 11,
+        phaseWork: { id: "ui-pure-bg", phase: { name: "ui_polish_agent", seq: 1 }, stage: uiInspectStage.id, readOnly: false, coverage: false },
+        text: "[专家回执]\n{\"status\":\"completed\"}",
+      },
+      { seq: 51, role: "user", backgroundJobs: [{ id: 73, identity: "bg:73", exit: 0 }] },
+    ];
+    const bgAuditEv = await designEvidence(store, root, bgAcrossUiRows, redact, new Set(), { includeUiMutations: true });
+    assert.equal(bgAuditEv.proofs.find((p) => p.ref === "main#45/job71")?.kind, "observation", "pre-UI-mutation backgroundJobs completion must not become verification");
+    assert.equal(bgAuditEv.proofs.find((p) => p.ref === "main#47")?.kind, "observation", "pre-UI-mutation bash_poll completion must not become verification");
+    assert.equal(bgAuditEv.proofs.find((p) => p.ref === "main#51/job73")?.kind, "verification", "post-mutation background check spanning pure UI inspection must stay verification");
+  } finally {
+    await engine.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

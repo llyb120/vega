@@ -27,9 +27,12 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
+import { Tools } from "../server/core/tools";
+import { UI_POLISH_READONLY_TOOLS } from "../server/core/ui-polish-tools";
 import { PhaseIndexTracker } from "../server/core/session-export";
 import {
   UiPatchRegistry,
+  buildBatchHealthAuditExpression,
   buildCascadeAttribution,
   buildSassCompileCommand,
   captureElement,
@@ -1336,4 +1339,655 @@ test("offline snapshot fetches CSS once, preserves cascade order, bounds assets 
   const manager = new UiSnapshotManager();
   await Promise.all([manager.ensureLoopbackServer(), manager.close()]);
   await assert.rejects(manager.ensureLoopbackServer(), /closed/);
+});
+
+test("ui_polish_agent self-closure: per-command check failure recovery, optional checks on pure style tweaks, and tool boundary", () => {
+  assert.deepEqual([...UI_POLISH_READONLY_TOOLS].sort(), ["ui_capture_element", "ui_sample_pixels"]);
+  const prompt = specialistSystemPrompt("ui_polish_agent");
+  assert.match(prompt, /按需选最小有效工具组合/);
+  assert.doesNotMatch(prompt, /强制 6 步工作流/);
+
+  const runCheck = (seq: number, command: string, exitCode: number) => [
+    { seq, role: "assistant" as const, calls: [{ id: `b-${seq}`, name: "bash", arguments: { command } }] },
+    { seq: seq + 1, role: "tool" as const, callId: `b-${seq}`, name: "bash", text: JSON.stringify({ exitCode, output: exitCode ? "build error" : "ok" }) },
+  ];
+  const editRow = (seq: number) => [
+    { seq, role: "assistant" as const, calls: [{ id: `e-${seq}`, name: "edit", arguments: { path: "src/card.css" } }] },
+    { seq: seq + 1, role: "tool" as const, callId: `e-${seq}`, name: "edit", text: "+1 border-radius: 8px;" },
+  ];
+  const liveInspect = (seq: number) => ({
+    seq,
+    role: "tool" as const,
+    name: "ui_inspect_styles",
+    text: JSON.stringify({ tabTag: "T1", selector: ".card", found: true, computedStyles: { "border-radius": "8px" } }),
+  });
+
+  const verify = (rows: any[]) =>
+    evaluatePhaseVerification("ui_polish_agent", extractPhaseEvidence("ui_polish_agent", rows).evidence);
+
+  // 1. Simple CSS edit + live recheck without running any build/test check succeeds without forcing a build command
+  assert.equal(verify([...editRow(1), liveInspect(3)]).verificationStatus, "verified");
+
+  // 2. If a check command fails, ui_polish_agent flags ui_check_failed
+  const withFailedBuild = [...editRow(1), ...runCheck(3, "npm run build", 1), liveInspect(5)];
+  assert.deepEqual(verify(withFailedBuild).unmetChecks, ["ui_check_failed"]);
+
+  // 3. Passing an unrelated check command does NOT mask the failed build command
+  const unrelatedPass = [...withFailedBuild, ...runCheck(6, "npm test", 0), liveInspect(8)];
+  assert.deepEqual(verify(unrelatedPass).unmetChecks, ["ui_check_failed"]);
+
+  // 4. Fixing code and re-running the same check command to pass clears ui_check_failed
+  const fixedBuild = [...unrelatedPass, ...editRow(9), ...runCheck(11, "npm run build", 0), liveInspect(13)];
+  const fixedVerdict = verify(fixedBuild);
+  assert.equal(fixedVerdict.verificationStatus, "verified");
+  assert.deepEqual(fixedVerdict.unmetChecks, []);
+
+  // 5. Host-delivered backgroundJobs (role: "user"): failed background check -> ui_check_failed;
+  //    different background check or early-terminated job (exit: null / bash_poll kill=true) does NOT clear;
+  //    same background check completing with exit=0 clears ui_check_failed!
+  const bgStart = (seq: number, command: string, job: number, identity: string) => [
+    { seq, role: "assistant" as const, calls: [{ id: `bg-${seq}`, name: "bash", arguments: { command, background: true } }] },
+    {
+      seq: seq + 1,
+      role: "tool" as const,
+      callId: `bg-${seq}`,
+      name: "bash",
+      text: JSON.stringify({ running: true, jobId: job }),
+      commandReceipt: { running: true as const, job, identity },
+    },
+  ];
+  const bgDeliver = (seq: number, id: number, identity: string, exit: number | null) => ({
+    seq,
+    role: "user" as const,
+    backgroundJobs: [{ id, identity, exit }],
+    text: "[后台结果]",
+  });
+  const bgKillPoll = (seq: number, job: number, identity: string) => [
+    { seq, role: "assistant" as const, calls: [{ id: `kp-${seq}`, name: "bash_poll", arguments: { job_id: job, kill: true } }] },
+    {
+      seq: seq + 1,
+      role: "tool" as const,
+      callId: `kp-${seq}`,
+      name: "bash_poll",
+      text: JSON.stringify({ killed: true, jobId: job }),
+      commandReceipt: { job, identity },
+    },
+  ];
+
+  const bgFailed = [...editRow(20), ...bgStart(22, "npm run build", 1, "id:1"), bgDeliver(24, 1, "id:1", 1), liveInspect(25)];
+  assert.deepEqual(verify(bgFailed).unmetChecks, ["ui_check_failed"]);
+
+  const bgOtherAndKilled = [
+    ...bgFailed,
+    ...bgStart(26, "npm test", 2, "id:2"),
+    bgDeliver(28, 2, "id:2", 0),
+    ...bgStart(29, "npm run build", 3, "id:3"),
+    ...bgKillPoll(31, 3, "id:3"),
+    ...bgStart(33, "npm run build", 4, "id:4"),
+    bgDeliver(35, 4, "id:4", null),
+    liveInspect(36),
+  ];
+  assert.deepEqual(verify(bgOtherAndKilled).unmetChecks, ["ui_check_failed"], "unrelated pass or early-terminated job must not clear ui_check_failed");
+
+  const bgRecovered = [...bgOtherAndKilled, ...bgStart(37, "npm run build", 5, "id:5"), bgDeliver(39, 5, "id:5", 0), liveInspect(40)];
+  assert.equal(verify(bgRecovered).verificationStatus, "verified");
+  assert.deepEqual(verify(bgRecovered).unmetChecks, []);
+});
+
+test("CSS specificity & !important attribution, CSSOM shorthands in cascade mode, visible-first matching, scrolled viewport rects, and batched 40-item health audit", async () => {
+  // 1. buildCascadeAttribution: higher specificity beats later rule; external !important beats non-important inline style
+  const attribution = buildCascadeAttribution(
+    {
+      inlineStyle: {
+        cssProperties: [
+          { name: "color", value: "rgb(239, 68, 68)" }, // overridden by external !important
+          { name: "height", value: "44px" }, // inline wins over regular external rule
+        ],
+      },
+      matchedCSSRules: [
+        {
+          matchingSelectors: [0],
+          rule: {
+            origin: "regular",
+            styleSheetId: "s1",
+            selectorList: { selectors: [{ text: ".panel .btn" }], text: ".panel .btn" },
+            style: {
+              cssProperties: [
+                { name: "padding-left", value: "20px", range: {} },
+                { name: "color", value: "rgb(37, 99, 235)", important: true, range: {} },
+                { name: "height", value: "36px", range: {} },
+              ],
+            },
+          },
+        },
+        {
+          matchingSelectors: [0],
+          rule: {
+            origin: "regular",
+            styleSheetId: "s1",
+            selectorList: { selectors: [{ text: ".btn" }], text: ".btn" },
+            style: {
+              cssProperties: [{ name: "padding-left", value: "8px", range: {} }],
+            },
+          },
+        },
+      ],
+    },
+    { "padding-left": "20px", color: "rgb(37, 99, 235)", height: "44px" },
+    ["padding-left", "color", "height"],
+    new Map([["s1", "https://dev.example.com/app.css"]]),
+  );
+  assert.equal(attribution.cascade["padding-left"].selector, ".panel .btn");
+  assert.equal(attribution.cascade["padding-left"].winnerValue, "20px");
+  assert.equal(attribution.cascade.color.winnerSource, "author");
+  assert.equal(attribution.cascade.color.important, true);
+  assert.equal(attribution.cascade.color.blockedByInline, undefined, "external !important overrides inline style");
+  assert.equal(attribution.cascade.height.winnerSource, "inline");
+  assert.equal(attribution.cascade.height.blockedByInline, true);
+
+  // 2. Cascade mode preserves CSSOM shorthands (border-radius, gap, padding, border-color) + visible-first node selection + scrolled viewport coords
+  const matchedStyleNodeIds: number[] = [];
+  const session: any = { id: "s-cascade-shorthand", ownerId: "u1" };
+  const makeMockChrome = (handler: (method: string, params: any) => any): any => ({
+    activeTabs: new Map([[session.id, "T1"]]),
+    tabOwners: new Map(),
+    snapshots: new Map(),
+    visualGate: { run: async (fn: () => Promise<any>) => await fn() },
+    claimTab: async () => {},
+    bridge: {
+      hideCursor: () => {},
+      request: async (op: string) =>
+        op === "tabs" ? { tabs: [{ tag: "T1", url: "https://dev.example.com/ui", title: "UI", active: true }] } : {},
+    },
+    cdp: async (_tab: string, method: string, params: any) => handler(method, params),
+  });
+
+  const chromeShorthand = makeMockChrome((method, params) => {
+    if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+    if (method === "DOM.querySelectorAll") {
+      if (params.selector === ".card") return { nodeIds: [201, 202] }; // 201 is hidden duplicate, 202 is visible
+      if (params.selector === ".container") return { nodeIds: [200] };
+    }
+    if (method === "Runtime.evaluate") {
+      // Simulate CSSOM probe returning index 1 (visible .card) with shorthand values & viewport coords after scrollY=300
+      if (String(params.expression).includes("computedStyles")) {
+        return {
+          result: {
+            value: [
+              {
+                found: true,
+                matchCount: 2,
+                matchedIndex: 1,
+                visible: true,
+                relativeToFound: true,
+                rect: { x: 40, y: 120, width: 320, height: 160 },
+                relativeRect: { x: 24, y: 32, width: 320, height: 160 },
+                computedStyles: {
+                  "border-radius": "12px",
+                  "border-width": "1px",
+                  "border-color": "rgb(229, 231, 235)",
+                  gap: "16px",
+                  padding: "16px 24px",
+                },
+                inlineStyles: {},
+              },
+            ],
+          },
+        };
+      }
+      return { result: { value: [] } };
+    }
+    if (method === "DOM.getBoxModel") {
+      // Document coordinates include scrollY=300 (y=420 in doc -> 120 in viewport)
+      return { model: { border: [40, 420, 360, 420, 360, 580, 40, 580] } };
+    }
+    if (method === "CSS.getComputedStyleForNode") {
+      // Real Chromium omits shorthand properties like border-radius / gap / padding here!
+      return { computedStyle: [{ name: "border-top-left-radius", value: "12px" }] };
+    }
+    if (method === "CSS.getMatchedStylesForNode") {
+      matchedStyleNodeIds.push(params.nodeId);
+      return { inlineStyle: { cssProperties: [] }, matchedCSSRules: [] };
+    }
+    return {};
+  });
+
+  const specShorthand = await runSpecCheck(
+    chromeShorthand,
+    session,
+    {
+      rootSelector: ".container",
+      includeHealthAudit: false,
+      spec: {
+        name: "shorthand-spec",
+        items: [
+          {
+            id: "card",
+            selector: ".card",
+            box: { x: 24, y: 32, width: 320, height: 160 },
+            styles: {
+              "border-radius": "12px",
+              "border-width": "1px",
+              "border-color": "#e5e7eb",
+              gap: "16px",
+              padding: "16px 24px",
+            },
+          },
+        ],
+      },
+    },
+    new AbortController().signal,
+  );
+  assert.equal(specShorthand.summary.allPassed, true, JSON.stringify(specShorthand.assertions));
+  assert.deepEqual(matchedStyleNodeIds, [202], "must query CSS.getMatchedStylesForNode on visible nodeId 202, not hidden duplicate 201");
+
+  // Pure-CDP fallback (when Runtime.evaluate returns undefined) still subtracts Page.getLayoutMetrics scroll offset and picks visible box
+  const chromeScrolledCdp = makeMockChrome((method, params) => {
+    if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+    if (method === "Page.getLayoutMetrics") return { cssVisualViewport: { pageX: 0, pageY: 300, clientWidth: 1280, clientHeight: 800 } };
+    if (method === "DOM.querySelectorAll") {
+      if (params.selector === ".container") return { nodeIds: [200] };
+      if (params.selector === ".card") return { nodeIds: [201, 202] };
+    }
+    if (method === "DOM.getBoxModel") {
+      if (params.nodeId === 200) return { model: { border: [16, 388, 616, 388, 616, 788, 16, 788] } };
+      if (params.nodeId === 201) return { model: { border: [0, 0, 0, 0, 0, 0, 0, 0] } }; // 0x0 hidden
+      if (params.nodeId === 202) return { model: { border: [40, 420, 360, 420, 360, 580, 40, 580] } };
+    }
+    if (method === "CSS.getComputedStyleForNode") return { computedStyle: [{ name: "height", value: "160px" }] };
+    if (method === "CSS.getMatchedStylesForNode") return { inlineStyle: { cssProperties: [] }, matchedCSSRules: [] };
+    return {};
+  });
+  const scrolledInspect: any = await inspectStyles(
+    chromeScrolledCdp,
+    session,
+    { selector: ".card", relativeTo: ".container", properties: ["height"], includeCascade: true, includeHealthAudit: false },
+    new AbortController().signal,
+  );
+  assert.deepEqual(scrolledInspect.rect, { x: 40, y: 120, width: 320, height: 160 }, "rect must be viewport-relative even when scrolled");
+  assert.deepEqual(scrolledInspect.relativeRect, { x: 24, y: 32, width: 320, height: 160 });
+
+  // 3. 40-item runSpecCheck batches health audit into at most 2 Runtime.evaluate calls and 1 DOM.getDocument call
+  let evalCalls = 0;
+  let getDocCalls = 0;
+  const items40 = Array.from({ length: 40 }, (_, i) => ({
+    id: `item-${i}`,
+    selector: `.item-${i}`,
+    mustBeVisible: true,
+    noOverflowX: true,
+    styles: { height: "32px" },
+  }));
+  const chrome40 = makeMockChrome((method, params) => {
+    if (method === "DOM.getDocument") {
+      getDocCalls++;
+      return { root: { nodeId: 1 } };
+    }
+    if (method === "DOM.querySelectorAll") return { nodeIds: [100 + Number(String(params.selector).split("-")[1] || 0)] };
+    if (method === "DOM.getBoxModel") return { model: { border: [0, 0, 120, 0, 120, 32, 0, 32] } };
+    if (method === "CSS.getMatchedStylesForNode") return { inlineStyle: { cssProperties: [] }, matchedCSSRules: [] };
+    if (method === "Runtime.evaluate") {
+      evalCalls++;
+      if (String(params.expression).includes("computedStyles")) {
+        return {
+          result: {
+            value: items40.map(() => ({
+              found: true,
+              matchCount: 1,
+              matchedIndex: 0,
+              visible: true,
+              relativeToFound: true,
+              rect: { x: 0, y: 0, width: 120, height: 32 },
+              computedStyles: { height: "32px" },
+              inlineStyles: {},
+            })),
+          },
+        };
+      }
+      return {
+        result: {
+          value: items40.map(() => ({
+            found: true,
+            matchCount: 1,
+            matchedIndex: 0,
+            visible: true,
+            relativeToFound: true,
+            rect: { x: 0, y: 0, width: 120, height: 32 },
+            rootOccludedRatio: 0,
+            overflowX: { overflow: false, scrollWidth: 120, clientWidth: 120 },
+            overflowY: { overflow: false, scrollHeight: 32, clientHeight: 32 },
+            healthAudit: { occlusions: [], overflows: [], ancestors: [], hardWalls: [] },
+          })),
+        },
+      };
+    }
+    return {};
+  });
+  const res40 = await runSpecCheck(
+    chrome40,
+    session,
+    { spec: { name: "batch-40", items: items40 }, includeHealthAudit: true },
+    new AbortController().signal,
+  );
+  assert.equal(res40.summary.allPassed, true);
+  assert.equal(getDocCalls, 1, "40-item spec check must call DOM.getDocument once");
+  assert.equal(evalCalls, 2, "40-item spec check must batch CSSOM probe + health audit into 2 Runtime.evaluate calls");
+});
+
+test("evaluateDesignSpec: health audit timeout fail-closed, missing rootSelector x/y fail, overridden inline not blocked, count=0, unique item.id, and multi-value shorthands", () => {
+  // 1. Duplicate item.id rejected at boundary
+  assert.throws(
+    () =>
+      evaluateDesignSpec(
+        {
+          items: [
+            { id: "dup", selector: ".a" },
+            { id: "dup", selector: ".b" },
+          ],
+        },
+        new Map(),
+      ),
+    /重复的 item\.id.*dup/,
+  );
+
+  // 2. count: 0 / maxCount: 0 passes when element is absent (found: false, matchCount: 0)
+  const absentSpec: DesignSpec = {
+    items: [
+      { id: "error-banner", selector: ".error-banner", count: 0 },
+      { id: "toast-cap", selector: ".error-toast", maxCount: 0 },
+    ],
+  };
+  const absentReport = evaluateDesignSpec(
+    absentSpec,
+    new Map<string, ObservedElementSpecData>([
+      ["error-banner", { found: false, matchCount: 0, visible: false, computedStyles: {}, inlineStyles: {} }],
+      ["toast-cap", { found: false, matchCount: 0, visible: false, computedStyles: {}, inlineStyles: {} }],
+    ]),
+  );
+  assert.equal(absentReport.summary.allPassed, true, JSON.stringify(absentReport.assertions));
+  assert.equal(absentReport.summary.missing, 0);
+
+  // 3. Health audit skipped/timed out fails mustBeVisible / noOverflowX / noOverflowY instead of false PASS
+  const skippedObs: ObservedElementSpecData = {
+    found: true,
+    matchCount: 1,
+    visible: true,
+    computedStyles: { height: "40px" },
+    inlineStyles: {},
+    healthAuditSkipped: "Runtime.evaluate timed out",
+  };
+  const skippedReport = evaluateDesignSpec(
+    {
+      items: [
+        { id: "row", selector: ".row", mustBeVisible: true, noOverflowX: true, noOverflowY: true, styles: { height: "40px" } },
+      ],
+    },
+    new Map([["row", skippedObs]]),
+  );
+  assert.equal(skippedReport.summary.allPassed, false);
+  const byProp = Object.fromEntries(skippedReport.assertions.map((a) => [a.property, a]));
+  assert.equal(byProp.visible.status, "FAIL");
+  assert.equal(byProp.overflowX.status, "FAIL");
+  assert.equal(byProp.overflowY.status, "FAIL");
+  assert.equal(byProp.height.status, "PASS");
+
+  // 4. Missing rootSelector fails relative x/y explicitly while width/height still pass
+  const missingRootReport = evaluateDesignSpec(
+    {
+      rootSelector: ".missing-root",
+      items: [{ id: "btn", selector: ".btn", box: { x: 16, y: 24, width: 120, height: 36 } }],
+    },
+    new Map<string, ObservedElementSpecData>([
+      [
+        "btn",
+        {
+          found: true,
+          matchCount: 1,
+          visible: true,
+          relativeToFound: false,
+          rect: { x: 16, y: 24, width: 120, height: 36 },
+          computedStyles: {},
+          inlineStyles: {},
+        },
+      ],
+    ]),
+  );
+  assert.equal(missingRootReport.summary.allPassed, false);
+  const rectByProp = Object.fromEntries(missingRootReport.assertions.map((a) => [a.property, a]));
+  assert.equal(rectByProp.x.status, "FAIL");
+  assert.match(rectByProp.x.reason || "", /missing-root/);
+  assert.equal(rectByProp.y.status, "FAIL");
+  assert.equal(rectByProp.width.status, "PASS");
+  assert.equal(rectByProp.height.status, "PASS");
+
+  // 5. Inline style overridden by external !important does NOT trigger false BLOCKED_BY_INLINE_STYLE; multi-value box/gap shorthands compare all 4 sides / 2 axes
+  const shorthandAndOverride = evaluateDesignSpec(
+    {
+      items: [
+        {
+          id: "pill",
+          selector: ".pill",
+          styles: {
+            color: "#2563eb",
+            padding: "12px",
+            "border-radius": "8px",
+            gap: "8px",
+          },
+        },
+      ],
+    },
+    new Map<string, ObservedElementSpecData>([
+      [
+        "pill",
+        {
+          found: true,
+          matchCount: 1,
+          visible: true,
+          computedStyles: {
+            color: "rgb(37, 99, 235)",
+            padding: "12px 24px",
+            "border-radius": "8px 8px 8px 8px",
+            gap: "8px 16px",
+          },
+          inlineStyles: { color: "rgb(239, 68, 68)" },
+          cascadeWinners: {
+            color: {
+              source: "author",
+              selector: ".pill.primary",
+              important: true,
+            },
+          },
+        },
+      ],
+    ]),
+  );
+  const pillMap = Object.fromEntries(shorthandAndOverride.assertions.map((a) => [a.property, a]));
+  assert.equal(pillMap.color.status, "PASS", "overridden inline style must not report BLOCKED_BY_INLINE_STYLE");
+  assert.equal(pillMap.padding.status, "FAIL", "12px (all 4 sides) must NOT match asymmetric 12px 24px");
+  assert.equal(pillMap["border-radius"].status, "PASS", "8px must match 8px 8px 8px 8px");
+  assert.equal(pillMap.gap.status, "FAIL", "8px (8px 8px) must NOT match 8px 16px");
+
+  // 6. P1-3 four inline-attribution cases on target width: 120px
+  const checkInlineCase = (obs: ObservedElementSpecData) =>
+    evaluateDesignSpec({ items: [{ id: "card", selector: ".card", styles: { width: "120px" } }] }, new Map([["card", obs]])).assertions[0];
+  // (a) External !important (100px !important) with identical inline value (style="width:100px") -> normal FAIL, NOT BLOCKED_BY_INLINE_STYLE
+  assert.equal(
+    checkInlineCase({
+      found: true,
+      matchCount: 1,
+      computedStyles: { width: "100px" },
+      inlineStyles: { width: "100px" },
+      cascadeWinners: { width: { source: "author", selector: ".card", important: true } },
+    }).status,
+    "FAIL",
+  );
+  // (b) Cascade result missing -> normal FAIL, NOT BLOCKED_BY_INLINE_STYLE
+  assert.equal(
+    checkInlineCase({
+      found: true,
+      matchCount: 1,
+      computedStyles: { width: "100px" },
+      inlineStyles: { width: "100px" },
+    }).status,
+    "FAIL",
+  );
+  // (c) Computed value missing -> normal FAIL, NOT BLOCKED_BY_INLINE_STYLE
+  assert.equal(
+    checkInlineCase({
+      found: true,
+      matchCount: 1,
+      computedStyles: {},
+      inlineStyles: { width: "100px" },
+      cascadeWinners: { width: { source: "inline", blockedByInline: true } },
+    }).status,
+    "FAIL",
+  );
+  // (d) Genuine inline winner proven by cascade -> BLOCKED_BY_INLINE_STYLE
+  assert.equal(
+    checkInlineCase({
+      found: true,
+      matchCount: 1,
+      computedStyles: { width: "100px" },
+      inlineStyles: { width: "100px" },
+      cascadeWinners: { width: { source: "inline", blockedByInline: true } },
+    }).status,
+    "BLOCKED_BY_INLINE_STYLE",
+  );
+
+  // 7. P1-2 four real DOM occlusion sampling states via buildBatchHealthAuditExpression:
+  //    off-viewport, elementFromPoint -> null, sampled unobstructed, and sampled occluded
+  const runDomAudit = (top: number, hitMode: "null" | "self" | "overlay") => {
+    const rootEl: any = {
+      nodeType: 1,
+      tagName: "DIV",
+      id: "hero",
+      className: "hero",
+      parentElement: null,
+      scrollWidth: 200,
+      clientWidth: 200,
+      scrollHeight: 60,
+      clientHeight: 60,
+      style: {},
+      getBoundingClientRect: () => ({ left: 20, top, right: 220, bottom: top + 60, width: 200, height: 60 }),
+      querySelectorAll: () => [],
+      contains: (other: any) => other === rootEl,
+    };
+    const overlayEl: any = {
+      nodeType: 1,
+      tagName: "DIV",
+      id: "mask",
+      className: "mask",
+      getBoundingClientRect: () => ({ left: 20, top, right: 170, bottom: top + 60, width: 150, height: 60 }),
+      contains: () => false,
+    };
+    const expr = buildBatchHealthAuditExpression([{ selector: "#hero", maxChildren: 10 }]);
+    const [res] = vm.runInNewContext(expr, {
+      window: { innerWidth: 1280, innerHeight: 800 },
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1", overflowX: "visible", overflowY: "visible", zIndex: "10" }),
+      document: {
+        body: {},
+        styleSheets: [],
+        querySelectorAll: (sel: string) => (sel === "#hero" ? [rootEl] : []),
+        elementFromPoint: () => (hitMode === "null" ? null : hitMode === "self" ? rootEl : overlayEl),
+      },
+    });
+    const specRes = evaluateDesignSpec(
+      { items: [{ id: "hero", selector: "#hero", mustBeVisible: true }] },
+      new Map([
+        [
+          "hero",
+          {
+            found: res.found,
+            matchCount: res.matchCount,
+            visible: res.visible,
+            occludedRatio: res.rootOccludedRatio,
+            occludedBy: res.rootOccludedBy,
+            occlusionUnverifiedReason: res.rootOcclusionUnverified,
+          },
+        ],
+      ]),
+    );
+    return { res, assertion: specRes.assertions[0] };
+  };
+
+  const offVp = runDomAudit(1200, "self");
+  assert.equal(offVp.res.rootOccludedRatio, undefined);
+  assert.equal(offVp.assertion.status, "FAIL", "off-viewport unsampled element must not false-PASS mustBeVisible");
+
+  const nullHit = runDomAudit(100, "null");
+  assert.equal(nullHit.res.rootOccludedRatio, undefined);
+  assert.equal(nullHit.assertion.status, "FAIL", "null elementFromPoint hit must not false-PASS mustBeVisible");
+
+  const clearHit = runDomAudit(100, "self");
+  assert.equal(clearHit.res.rootOccludedRatio, 0);
+  assert.equal(clearHit.assertion.status, "PASS");
+
+  const coveredHit = runDomAudit(100, "overlay");
+  assert.equal(coveredHit.res.rootOccludedRatio, 0.75);
+  assert.equal(coveredHit.assertion.status, "FAIL");
+});
+
+test("ui_visual_diff: aspect-ratio distortion guardrails, uniform 2x tolerance, aligned-canvas coordinates, and 1-image default attachment", async () => {
+  // 1. Uniform 1x vs 2x scale (200x100 vs 400x200) -> no aspect-ratio false alarm, verdict === "match"
+  const design1x = await makeTestPng(200, 100, (buf, w, h) => fillRect(buf, w, h, 0, 0, w, h, [37, 99, 235, 255]));
+  const actual2x = await makeTestPng(400, 200, (buf, w, h) => fillRect(buf, w, h, 0, 0, w, h, [37, 99, 235, 255]));
+  const uniformRes = await computeVisualDiff(design1x, actual2x);
+  assert.equal(Boolean(uniformRes.metrics.aspectRatioMismatch), false);
+  assert.equal(uniformRes.metrics.verdict, "match");
+  assert.equal(uniformRes.metrics.coordinateSpace, "aligned_canvas_px");
+  assert.deepEqual(uniformRes.metrics.canvasToActualPx, { x: 1, y: 1 });
+
+  // 2. Non-uniform height collapse (400x200 solid blue vs 400x100 solid blue): stretching would yield 0 pixel diff,
+  //    but aspectRatioMismatch MUST catch the 2x height collapse and refuse verdict === "match"!
+  const solid400x200 = await makeTestPng(400, 200, (buf, w, h) => fillRect(buf, w, h, 0, 0, w, h, [37, 99, 235, 255]));
+  const collapsed400x100 = await makeTestPng(400, 100, (buf, w, h) => fillRect(buf, w, h, 0, 0, w, h, [37, 99, 235, 255]));
+  const collapsedRes = await computeVisualDiff(solid400x200, collapsed400x100);
+  assert.equal(collapsedRes.metrics.aspectRatioMismatch, true);
+  assert.ok(collapsedRes.metrics.aspectRatioDelta > 0.4);
+  assert.notEqual(collapsedRes.metrics.verdict, "match", "collapsed aspect ratio must never report verdict=match");
+  assert.match(collapsedRes.diagnosis.join(" "), /宽高比/);
+
+  // 2b. pad_top_left mode keeps 1:1 actual pixel coordinates without treating padding as scaling
+  const paddedRes = await computeVisualDiff(solid400x200, design1x, { alignMode: "pad_top_left" });
+  assert.deepEqual(paddedRes.metrics.canvasToActualPx, { x: 1, y: 1 }, "pad_top_left must not divide actual width by padded canvas width");
+
+  // 3. Tools.execute("ui_visual_diff") attaches only 1 image (sideBySide) to Outcome.images while keeping all 3 files in outputs
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  try {
+    const cfg: Config = {
+      model: "openai/gpt-5.4",
+      provider: {
+        openai: {
+          api: "openai-responses",
+          models: { "gpt-5.4": { modalities: { input: ["text", "image"] } } },
+        },
+      },
+    };
+    const uiSession = await store.newSession({
+      phaseRole: "ui_polish_agent",
+      phaseParent: "parent-1",
+      cwd: process.cwd(),
+      scene: "ui_polish",
+    });
+    const dPath = await store.files.write(uiSession, "design.png", design1x);
+    const aPath = await store.files.write(uiSession, "actual.png", actual2x);
+    const uiTools = await Tools.create(engine, uiSession, cfg, new AbortController().signal, () => {});
+    const outcome = await uiTools.execute(
+      {
+        id: "vd-1",
+        name: "ui_visual_diff",
+        arguments: { design: store.files.url(dPath), actual: store.files.url(aPath) },
+      },
+      {} as any,
+    );
+    assert.equal(outcome.error, undefined);
+    assert.equal(outcome.images?.length, 1, "default ui_visual_diff should attach only 1 sideBySide image to model context");
+    assert.equal(outcome.images?.[0].url, outcome.value.outputs.sideBySide.url);
+    assert.ok(outcome.value.outputs.sideBySide.url);
+    assert.ok(outcome.value.outputs.onionSkin.url);
+    assert.ok(outcome.value.outputs.diffHeatmap.url);
+  } finally {
+    await engine.close();
+    await store.close();
+  }
 });

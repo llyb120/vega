@@ -3570,6 +3570,7 @@ export class Tools {
       const runTag = id().slice(0, 12);
       const outputs: Record<string, { path: string; url: string; mime: string }> = {};
       const images: NonNullable<Outcome["images"]> = [];
+      const explicitOutputs = Array.isArray(a.outputs) && a.outputs.length > 0;
       const order: VisualDiffOutputKind[] = ["sideBySide", "onionSkin", "diffHeatmap"];
       for (const kind of order) {
         const buf = computed.buffers[kind];
@@ -3577,10 +3578,15 @@ export class Tools {
         const path = await files.write(this.session, `ui-diff-${runTag}-${kind}.png`, buf);
         const url = files.url(path);
         outputs[kind] = { path, url, mime: "image/png" };
-        // Attach sideBySide and onionSkin (or diffHeatmap if explicitly requested alone) to model context.
-        if (kind !== "diffHeatmap" || (Array.isArray(a.outputs) && a.outputs.length === 1)) {
+        // Default attaches 1 composite comparison image (sideBySide) to model context to avoid vision token bloat;
+        // explicit `outputs` selection attaches what the caller asked for. All generated URLs remain in `outputs`.
+        if (explicitOutputs || kind === "sideBySide") {
           images.push({ mime: "image/png", path, url });
         }
+      }
+      if (!images.length) {
+        const first = Object.values(outputs)[0];
+        if (first) images.push({ mime: first.mime, path: first.path, url: first.url });
       }
       const value = {
         metrics: computed.metrics,

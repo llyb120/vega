@@ -2176,6 +2176,8 @@ export class Employee {
     }
     const anomalies: PhaseAuditAnomaly[] = [];
     for (const p of bySession.values()) {
+      // UI polish closes its own internal loop; task completion audits the whole task deliverable rather than this phase's internal status.
+      if (p.role === "ui_polish_agent") continue;
       const badStatus = ["paused_for_lock", "queued", "blocked", "error"].includes(p.status);
       const isCheckpointed = p.checkpointed === true;
       const isUnverified = p.verificationStatus === "unverified";

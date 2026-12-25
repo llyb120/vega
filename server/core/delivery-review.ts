@@ -5,7 +5,7 @@ import { sealAppend, appendSources, priorPageText, type AppendSeal } from "./rev
 import { createHash } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
-import { buildCodeCheckpointLedger, checkCoverage, isSuccessfulObservation } from "./agent-phase";
+import { buildCodeCheckpointLedger, checkCoverage, findDirtyUiObservationSeqs, isSuccessfulObservation, isUiSandboxUrl } from "./agent-phase";
 import { buildCoverageSummary, receiptDigest, type Coverage } from "./coverage";
 import {
   browserMatches, gapExcerpts, citedSources, receiptNamespaces, isSource, linkEvidence, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, type ReviewFile,
@@ -63,7 +63,7 @@ const delivery_review_rules = (text: boolean) => [
   "section 表示分段并行复核。结合全篇提纲、摘要、清单和证据检查整体范围，逐项核实当前正文片段，不因其他片段未展开而判缺失。核对 probes 实查字面量与结果、断言是否一致，不得仅凭变量名推断。",
   text ? "若有 memoryCandidates，仅对原始回执直接支持且适合长期复用的记忆，在通过时附 APPROVE_MEMORY 记录列出对应 id。存疑则省略，不因记忆存疑而拒绝无关正文。" : "若有 memoryCandidates，仅对原始回执直接支持且适合长期复用的记忆，在通过时附 approvedMemories 数组列出对应 id。存疑则省略，不因记忆存疑而拒绝无关正文。",
   "逐项核查需求、代码、测试、数据、页面或视觉验收的覆盖范围。查全要有范围依据，对照清单、反向查漏说明和回执。covers 仅是回执关联的部分清单项，一条批量查询可以覆盖多个对象。改码后须有适用的最新验证，过期或失败的测试不能证明通过。不要增加用户未要求的功能。",
-  "纯写作、解释等由正文直接满足的请求可用 answer。涉及外部事实或实际操作须用 receipts 并引用相关成功回执的 cite。未豁免的专家阶段必须有实际回执支持。文件名本身不能证明内容。缺少实做时用 receipts 指出具体缺口。仅需改写正文或撤回过度声称时用 answer。",
+  "纯写作、解释等由正文直接满足的请求可用 answer。涉及外部事实或实际操作须用 receipts 并引用相关成功回执的 cite。以整单最终成果与原始回执为准（UI 精调阶段内部过程状态不单独作为门槛，但其声称完成的修改或页面效果仍须对应真实原始回执；标有 temporaryStylePatch 或 offlineSandbox 的回执仅为调试试调记录，不能证明真实页面最终结果）。未豁免的调查/执行专家阶段宣称的结论必须有实际回执支持。文件名本身不能证明内容。缺少实做时用 receipts 指出具体缺口。仅需改写正文或撤回过度声称时用 answer。",
   text ? "若有 scopeReview，逐项对比真实用户补充、后续新增回执与旧核查缺口。若补充明确撤销或收窄了该项且成品未使用该项无依据结论，返回 EXCLUDED 记录（引用补充原文）；新增要求、催促、模型自述不能撤销任何检查。若后续新增的原始成功回执已实质补查并验证该项，返回 RESOLVED 记录（引用新增成功回执）（仅限真正补齐该项的后续原始回执，不得引用旧失败阶段或无关回执）。混合阶段只排除明确撤销的部分，其余逐项核对真实回执。scopeReview 中所有缺口都已通过 EXCLUDED 或 RESOLVED 交代才可通过；不能判断或仍有未覆盖项就返回 REVIEW + TAB + FAIL，并具体指出当前仍需的证据。不得仅凭取消说明证明剩余工作。" : "若有 scopeReview，逐项对比真实用户补充、后续新增回执与旧核查缺口。若补充明确撤销或收窄了该项且成品未使用该项无依据结论，在 excluded 返回 {id:缺口编号,quote:从 latestInstruction 或 scopeSupplements 原样复制的连续原文}；新增要求、催促、模型自述不能撤销任何检查。若后续新增的原始成功回执已实质补查并验证该项，在 resolved 返回 {id:缺口编号,refs:[新增成功回执cite]}（仅限真正补齐该项的后续原始回执，不得引用旧失败阶段或无关回执）。混合阶段只排除明确撤销的部分，其余逐项核对真实回执。scopeReview 中所有缺口都已通过 excluded 或 resolved 交代才可通过；不能判断或仍有未覆盖项就返回 passed:false，并具体指出当前仍需的证据。不得仅凭取消说明证明剩余工作。",
   text ? "若仅是可补证的缺口，且已有可独立交付的结论，可在拒绝判定附 FACT 和 LIMIT 记录。facts 最多3条简明用户结论，每条必须有当前原始成功回执，不能是草稿摘抄、工具日志、计划或自述。limits 按 missing 每项从1编号，简述其影响。仅输出可向任务原受众公开的信息，禁凭据、路径、命令、原始日志。无法确认或有权限、安全、审批、数据保密疑虑不附 interim，不因初稿放宽最终验收。" : "若仅是可补证的缺口，且已有可独立交付的结论，可在拒绝判定附 interim:{facts:[{text,refs}],limits:[{index,text}]}。facts 最多3条简明用户结论，每条必须有当前原始成功回执，不能是草稿摘抄、工具日志、计划或自述。limits 按 missing 每项从1编号，简述其影响。仅输出可向任务原受众公开的信息，禁凭据、路径、命令、原始日志。无法确认或有权限、安全、审批、数据保密疑虑不附 interim，不因初稿放宽最终验收。",
   "prospectivePartial=true 是待确认的候选版本，用户尚未同意任何放弃。只为候选版本复核明确标为 waived 之外的剩余要求；逐项确认保留的正文、摘要、回执及附件不再声称已完成放弃项，实际缺失均如实列在 caveats，不把未知或未授权行为视为成功。此判定仅允许发出同一版本的确认卡，不是批准、授权或交付。只在该版本若获用户明确确认即可原样交付时通过。",
@@ -128,19 +128,52 @@ function auditCriterion(c: Criterion): Criterion {
   return page && !local ? { ...c, basis: "browser" } : c;
 }
 
-function pageObservation(p: Proof, raw: Map<Proof,string>) {
-  if (!isSource(p) || p.navigationError) return false;
+function isSandboxObservation(p: Proof, raw: Map<Proof, string>): boolean {
+  if (isUiSandboxUrl(p.lastSeenUrl)) return true;
   const text = raw.get(p);
   if (!text) return false;
-  if (p.tool === "browser_act" || p.tool === "browser_tabs") return !!renderedPage(p.tool,text);
-  if (!["browser_eval","browser_view","ui_capture_element"].includes(p.tool)) return false;
   try {
     const data = JSON.parse(text);
-    if (data == null || data.viewError || /^chrome-error:/.test(data.url)) return false;
+    return isUiSandboxUrl(data?.pageUrl) || isUiSandboxUrl(data?.url);
+  } catch {
+    return false;
+  }
+}
+
+function pageObservation(p: Proof, raw: Map<Proof, string>, excludedRefs?: ReadonlySet<string>) {
+  if (!isSource(p) || p.navigationError || excludedRefs?.has(p.ref)) return false;
+  const text = raw.get(p);
+  if (!text || isSandboxObservation(p, raw)) return false;
+  if (p.tool === "browser_act" || p.tool === "browser_tabs") {
+    const rendered = renderedPage(p.tool, text);
+    return !!rendered && !isUiSandboxUrl(rendered.url);
+  }
+  if (!["browser_eval", "browser_view", "ui_capture_element", "ui_inspect_styles", "ui_spec_check", "ui_sample_pixels"].includes(p.tool)) {
+    return false;
+  }
+  try {
+    const data = JSON.parse(text);
+    if (data == null || data.viewError || data.ok === false || data.error) return false;
+    const obsUrl = typeof data.pageUrl === "string" ? data.pageUrl : typeof data.url === "string" ? data.url : "";
+    if (/^(?:about:blank|chrome-error:)/i.test(obsUrl) || isUiSandboxUrl(obsUrl)) return false;
+    if (p.tool === "ui_capture_element") {
+      return typeof data.pageUrl === "string" && !!data.pageUrl && typeof data.url === "string" && !!data.url;
+    }
+    if (p.tool === "ui_inspect_styles") {
+      return typeof data.pageUrl === "string" && !!data.pageUrl &&
+        (data.found === true || (Array.isArray(data.items) && data.items.some((it: any) => it?.found === true)));
+    }
+    if (p.tool === "ui_spec_check") {
+      return typeof data.pageUrl === "string" && !!data.pageUrl && Number(data.summary?.total) > 0;
+    }
+    if (p.tool === "ui_sample_pixels") {
+      return typeof data.pageUrl === "string" && !!data.pageUrl && !data.image &&
+        Boolean(data.summary || data.points?.length || data.rects?.length);
+    }
     if (data && typeof data === "object" && !Array.isArray(data))
       return Object.keys(data).some(k => !["ok","tab","status","success","tabTag","completed"].includes(k) && data[k] != null && data[k] !== "");
   } catch { /* Some browser tools return a plain text snapshot. */ }
-  return !!text.trim();
+  return p.tool === "browser_eval" || p.tool === "browser_view" ? !!text.trim() : false;
 }
 type Verdict = (Decision & { replyLength?: { count: number; limit: number }; repeatScope?: string; receiptScopeCurrent?: () => Promise<boolean> }) |
   { passed: false; unavailable: true; missing: string[]; receiptScopeCurrent?: () => Promise<boolean> };
@@ -350,7 +383,7 @@ export function receipts(rows: readonly Readonly<Message>[], source: string, aft
         ...(ok && git ? {pinnedGit:{commit:git.commit,tree:git.tree}} : {})});
       continue;
     }
-    const target = a && (a.path || a.command || a.tab || a.tool);
+    const target = a && (a.path || a.command || a.selector || (Array.isArray(a.selectors) ? a.selectors[0] : undefined) || a.tab || a.tool);
     const ok = !!completed || isWorkReceipt(row);
     let linked = completed;
     if (!ok && row.name === "bash" && !row.error && typeof a?.command === "string") {
@@ -824,7 +857,7 @@ export class DeliveryReview {
     // Only checks on the current workspace revision can substantiate a result.
     const coding = !!design || task.workKind === "coding";
     const checkResults = coding
-      ? (await designEvidence(this.store, this.session, recent, this.redact)).proofs
+      ? (await designEvidence(this.store, this.session, recent, this.redact, undefined, { includeUiMutations: true })).proofs
           .filter(p => p.kind === "verification").map(({ref, subject, detail}) => ({ref, subject, detail}))
       : [];
     // Every section and recheck needs the same complete goal. If the request
@@ -885,7 +918,8 @@ export class DeliveryReview {
     // A lost or evicted inventory must not silently turn a scoped investigation into an ordinary read.
     const inventories = new Map<string, string>();
     for (const { role, phaseWork: work } of rows) {
-      if (role === "user" && work?.stage && work.coverage && work.phase.seq > boundary && !delivery.waivedStages?.includes(work.stage))
+      if (role === "user" && work?.stage && work.coverage && work.phase.name !== "ui_polish_agent" &&
+          work.phase.seq > boundary && !delivery.waivedStages?.includes(work.stage))
         inventories.set(work.stage, work.id);
     }
     let needsProof = proofs.some(p => p.ok) || ((!!design || proofs.length > 0) && !delivery.waived.length);
@@ -921,18 +955,42 @@ export class DeliveryReview {
     }));
     const imported = new Set(mainInventory?.items.flatMap(i => i.ref ? [i.ref] : []));
     const shared = new Map<string, Readonly<Message>>();
+    const dirtyUiPatchRefs = new Set<string>();
+    const sandboxUiRefs = new Set<string>();
     for (const [index, entry] of entries.entries()) {
       if (!entry) {
-        const id = relevant[index].phaseSession;
-        if (!delivery.waivedStages?.includes(id)) gaps.push(id + " 缺少可核实的本轮专家会话");
+        const rel = relevant[index];
+        if (rel.role !== "ui_polish_agent" && !delivery.waivedStages?.includes(rel.phaseSession))
+          gaps.push(rel.phaseSession + " 缺少可核实的本轮专家会话");
         continue;
       }
       const { stage, phase, stageProofs, coverage } = entry;
       const waived = delivery.waivedStages?.includes(phase.phaseSession);
-      if (imported.size && !waived && (phase.role === "browser_agent" || !coding && phase.role === "ui_polish_agent") && phase.status === "completed" &&
+      const { dirtyPatchSeqs, sandboxSeqs } = findDirtyUiObservationSeqs(entry.stageRows);
+      for (const seq of dirtyPatchSeqs) dirtyUiPatchRefs.add(stage.id + "#" + seq);
+      for (const seq of sandboxSeqs) sandboxUiRefs.add(stage.id + "#" + seq);
+
+      if (phase.role === "ui_polish_agent") {
+        // UI polish closes its own internal loop: import its clean live observations and raw proofs
+        // for whole-task audit without enforcing phase-level verificationStatus/unmetChecks/coverage gates.
+        if (imported.size && !waived && !stage.turnInProgress &&
+            stage.phaseSeq === phase.seq && stage.phaseCallId === phase.callId) {
+          for (const row of entry.stageRows) {
+            if (!row.seq || dirtyPatchSeqs.has(row.seq) || sandboxSeqs.has(row.seq) || !indexedReceipt(row)) continue;
+            const ref = stage.id + "#" + row.seq;
+            if (imported.has(ref)) shared.set(ref, row);
+          }
+        }
+        inventories.delete(stage.id);
+        if (!waived) proofs.push(...stageProofs);
+        continue;
+      }
+
+      if (imported.size && !waived && phase.role === "browser_agent" && phase.status === "completed" &&
           !phase.checkpointed && phase.verificationStatus !== "unverified" && !stage.turnInProgress &&
           stage.phaseSeq === phase.seq && stage.phaseCallId === phase.callId) {
         for (const row of entry.stageRows) {
+          if (row.seq && (dirtyPatchSeqs.has(row.seq) || sandboxSeqs.has(row.seq))) continue;
           const ref = stage.id + "#" + row.seq;
           if (imported.has(ref)) shared.set(ref, row);
         }
@@ -964,7 +1022,7 @@ export class DeliveryReview {
     const limits = (source: string, coverage?: Coverage) => (coverage?.items || []).flatMap(i =>
       i.status === "unconfirmed" ? [{ id: i.id, ref: i.ref || source + "#" + i.seq, quote: i.evidence, reason: i.reason }] : []);
     const unresolved = [...limits("main", mainInventory), ...entries.flatMap(e =>
-      e && !delivery.waivedStages?.includes(e.stage.id) ? limits(e.stage.id, e.coverage) : [])]
+      e && e.phase.role !== "ui_polish_agent" && !delivery.waivedStages?.includes(e.stage.id) ? limits(e.stage.id, e.coverage) : [])]
       .map((item, i) => ({ ...item, key: "U" + (i + 1) }));
     if (unresolved.length && (design || task.workKind === "coding" || !this.session.asyncCoordinator))
       gaps.push("编码和完整验收不能以扩展调查未确认代替");
@@ -973,27 +1031,52 @@ export class DeliveryReview {
       const work = rows.find(m => m.phaseWork?.stage === id)?.phaseWork;
       gapFor(id, workId + " " + (work?.scope || "") + " 中断或缺少本轮核查清单，需核对原始回执");
     }
+    const excludedPageRefs = new Set<string>([...dirtyUiPatchRefs, ...sandboxUiRefs]);
     const stageMeta = new Map<string, { seq: number; completed: boolean }>();
     const pageRefs = new Set<string>();
     const lastEdit = (messages: readonly Readonly<Message>[]) => messages.findLast(r =>
       r.role === "tool" && (r.name === "edit" || r.name === "write") && !r.error && !r.codingGate)?.seq || 0;
-    const changedAt = browserChecks.length ? Math.max(boundary, lastEdit(recent)) : 0;
+    const mainLastEdit = lastEdit(recent);
+    const stageEditInfo = new Map<string, { childEditSeq: number; launchSeq: number; completionSeq: number }>();
+    for (const entry of entries) {
+      if (!entry || delivery.waivedStages?.includes(entry.stage.id)) continue;
+      const childEditSeq = lastEdit(entry.stageRows);
+      if (!childEditSeq) continue;
+      const editRun = entry.stage.phaseRuns?.findLast(run => (run.startMsgSeq ?? 1) <= childEditSeq);
+      const launchSeq = editRun?.seq ?? entry.stage.phaseSeq ?? entry.phase.seq;
+      if (launchSeq <= boundary) continue;
+      const completionSeq = recent.findLast(m =>
+        (m.role === "user" && m.phaseWork?.stage === entry.stage.id && m.phaseWork.phase.seq === launchSeq) ||
+        (m.role === "tool" && m.agentPhase?.seq === launchSeq && m.name === entry.phase.role)
+      )?.seq ?? launchSeq;
+      stageEditInfo.set(entry.stage.id, { childEditSeq, launchSeq, completionSeq });
+    }
+    const maxStageCompletionSeq = Math.max(0, ...[...stageEditInfo.values()].map(v => v.completionSeq));
+    const changedAt = browserChecks.length ? Math.max(boundary, mainLastEdit, maxStageCompletionSeq) : 0;
     const collectPages = (items: Proof[], after: number) => {
-      for (const p of items) if (Number(p.ref.split("#")[1]) > after && pageObservation(p,raw)) pageRefs.add(p.ref);
+      for (const p of items) if (Number(p.ref.split("#")[1]) > after && pageObservation(p, raw, excludedPageRefs)) pageRefs.add(p.ref);
     };
-    if (browserChecks.length) collectPages(proofs.filter(p=>p.ref.startsWith("main#")),changedAt);
+    if (browserChecks.length) collectPages(proofs.filter(p => p.ref.startsWith("main#")), changedAt);
     for (const entry of entries) {
       if (!entry) continue;
       const completed = entry.phase.status === "completed" && !entry.phase.checkpointed && entry.phase.verificationStatus !== "unverified";
       stageMeta.set(entry.stage.id, { seq: entry.phase.seq, completed });
-      if (!browserChecks.length || !completed || delivery.waivedStages?.includes(entry.stage.id) ||
-          !["browser_agent","ui_polish_agent"].includes(entry.phase.role)) continue;
-      // A resumed browser can contain an earlier deployment. Parent and child
-      // message numbers are unrelated, so translate through the run boundary.
+      const pageEligible = entry.phase.role === "ui_polish_agent"
+        ? !entry.stage.turnInProgress
+        : entry.phase.role === "browser_agent" && completed;
+      if (!browserChecks.length || !pageEligible || delivery.waivedStages?.includes(entry.stage.id)) continue;
+      // Causal barrier: a child observation is only provably post-edit when its run started
+      // strictly after all main edits AND strictly after all OTHER mutating child stages finished,
+      // and the observation seq is strictly after this child stage's own latest edit.
+      const otherStagesCompletion = Math.max(
+        0,
+        ...[...stageEditInfo.entries()].filter(([id]) => id !== entry.stage.id).map(([, info]) => info.completionSeq),
+      );
+      const externalBarrier = Math.max(boundary, mainLastEdit, otherStagesCompletion);
       const runs = entry.stage.phaseRuns;
-      const first = runs?.find(run => run.seq > changedAt);
-      if (runs?.length ? !first : (entry.stage.phaseSeq ?? entry.phase.seq) <= changedAt) continue;
-      collectPages(entry.stageProofs, Math.max((first?.startMsgSeq ?? 1)-1, lastEdit(entry.stageRows)));
+      const first = runs?.find(run => run.seq > externalBarrier);
+      if (runs?.length ? !first : (entry.stage.phaseSeq ?? entry.phase.seq) <= externalBarrier) continue;
+      collectPages(entry.stageProofs, Math.max((first?.startMsgSeq ?? 1) - 1, lastEdit(entry.stageRows)));
     }
     if (requirePage && !pageRefs.size)
       gaps.push(browserChecks.map(c=>c.id).join("、")+" 缺少本轮改动后的浏览器实测回执。请在目标页面核对实际结果，或如实披露未核实项。");
@@ -1556,7 +1639,13 @@ export class DeliveryReview {
           const alreadyShown = (whole.has(proof) && p.result === raw.get(proof)) ||
             (proof.tool === "ui_capture_element" && anchors.has(proof) && p.result !== undefined);
           const browserMatch = alreadyShown ? undefined : browserHits.get(proof);
-          const item = { ...p, ...(pageRefs.has(p.ref) && { browserCheck: true }), ...(browserMatch && { browserMatch }) };
+          const item = {
+            ...p,
+            ...(pageRefs.has(p.ref) && { browserCheck: true }),
+            ...(dirtyUiPatchRefs.has(p.ref) && { temporaryStylePatch: true }),
+            ...((sandboxUiRefs.has(p.ref) || isSandboxObservation(proof, raw)) && { offlineSandbox: true }),
+            ...(browserMatch && { browserMatch }),
+          };
           if (!excerpt || (typeof p.result === "string" && p.result.includes(excerpt))) return item;
           return { ...item, gapExcerpt: excerpt };
         })),

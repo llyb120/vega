@@ -6,12 +6,21 @@ import type { Redactor } from "./util";
 // Only primary observations. Agent summaries, UI actions/writes, screenshots
 // without a textual observation, and replayed/private tool results are excluded.
 const READS = new Set(["read","browser_view","browser_eval","browser_act","browser_tabs",
-  "ui_inspect_styles","ui_spec_check","ui_sample_pixels","ui_visual_diff","ui_snapshot_sandbox","appuse_view","appuse_elements"]);
+  "ui_capture_element","ui_inspect_styles","ui_spec_check","ui_sample_pixels","ui_visual_diff","appuse_view","appuse_elements"]);
+const SANDBOX_OR_ERROR_URL_RE = /^(?:about:blank|chrome-error:)|\/(?:ui-sandbox|s)\/sb-/i;
 export function indexedReceipt(m:Readonly<Message>) {
-  return m.role==="tool" && !!m.seq && READS.has(m.name||"") && !!m.text &&
+  if (!(m.role==="tool" && !!m.seq && READS.has(m.name||"") && !!m.text &&
     !m.privateResultRef && !m.skillReplayHash && !m.retiredContextReceipt && !m.codingGate && !m.historicalRead &&
-    !/chrome-error:\/\/|"(?:failed|blocked|missing)"\s*:\s*[1-9]/.test(m.text || "") &&
-    isSuccessfulObservation(m,true);
+    !/chrome-error:\/\//.test(m.text || "") &&
+    isSuccessfulObservation(m,true))) return false;
+  if (m.name?.startsWith("ui_") || m.name?.startsWith("browser_")) {
+    try {
+      const data = JSON.parse(m.text);
+      const pageUrl = typeof data?.pageUrl === "string" ? data.pageUrl : typeof data?.url === "string" ? data.url : "";
+      if (pageUrl && SANDBOX_OR_ERROR_URL_RE.test(pageUrl)) return false;
+    } catch {}
+  }
+  return true;
 }
 export function originalFrameRows(rows:readonly Readonly<Message>[]) {
   const calls=new Map<string,Record<string,unknown>>(), changed=new Set<string>();
@@ -50,7 +59,11 @@ export function frameReceiptItems(rows:readonly Readonly<Message>[], source:stri
     // No raw args or command strings in the projection. URL/tab state is an
     // observation, not durable identity across navigation; retain per-ref digest.
     let target:string|undefined;
-    try { const data=JSON.parse(row.text!); if(typeof data?.url==="string") target=data.url; } catch {}
+    try {
+      const data=JSON.parse(row.text!);
+      if (typeof data?.pageUrl === "string" && data.pageUrl) target = data.pageUrl;
+      else if (typeof data?.url === "string") target = data.url;
+    } catch {}
     if(!target && row.name==="read" && typeof args?.path==="string") target=args.path;
     const linked=(checks.get(ref)||[]).filter(c=>!c.receiptDigest || c.receiptDigest===digest).map(c=>({id:c.id,quote:c.evidence}));
     const text=redact?.text(row.text!)??row.text!;

@@ -146,9 +146,15 @@ function sketch(raw: string, redact: Redactor) {
 }
 
 const sourceTools = new Set(["write","edit","read"]);
-function isStage(row: Readonly<Message>) {
-  return row.role==="user" && !!row.phaseWork && !!row.agentPhase ||
-    row.role==="tool" && /^(?:code_agent|ui_polish_agent|delegate)$/.test(row.name||"");
+function isCodeStage(row: Readonly<Message>, call?: { name: string; arguments: Record<string, any> }) {
+  if (row.role === "user") return row.phaseWork?.phase.name === "code_agent" && !!row.agentPhase;
+  if (row.role !== "tool") return false;
+  if (row.name === "code_agent") return true;
+  return row.name === "delegate" && (row.phaseWork?.phase.name === "code_agent" || call?.arguments?.scene === "coding");
+}
+function isUiPolishCompletion(row: Readonly<Message>) {
+  return (row.role === "user" && row.phaseWork?.phase.name === "ui_polish_agent" && Boolean(row.agentPhase || row.phaseWork.stage)) ||
+    (row.role === "tool" && row.name === "ui_polish_agent");
 }
 type EvidenceWork = {lastMutation: number; changedPaths: Set<string>; sources: Map<string, Map<string,Proof>>; checks: Proof[]; context: Proof[]; artifacts: Map<string,Proof>; boundary: string; unknown: number;
   lines: Map<string,Map<number,string>>; hints: Map<string,EditHint>; incompletePaths?: true };
@@ -201,12 +207,20 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
     if (!r.seq || r.privateResultRef || r.skillReplayHash || r.codingGate || r.historicalRead) continue;
     if (r.role==="assistant") { for (const c of r.calls||[]) calls.set(c.id,c); continue; }
     const ref=prefix+"#"+r.seq, c=r.callId ? calls.get(r.callId) : undefined;
-    if (isStage(r)) {
+    if (isCodeStage(r, c)) {
       // A fresh specialist may have modified the same workspace; never reuse previous
       // source proofs across an opaque handoff. Native child receipts can repopulate it.
       if (r.role==="user" ? !r.phaseWork?.readOnly : !(c?.arguments?.readOnly)) {reset(w,ref);generation++;}
       stages?.get(r.seq)?.();
       if (r.role==="user" ? !r.phaseWork?.readOnly : !c?.arguments?.readOnly) w.lastMutation=Math.max(w.lastMutation,r.at||0);
+      continue;
+    }
+    if (isUiPolishCompletion(r)) {
+      const stageMutation = stages?.get(r.seq);
+      if (stageMutation) {
+        stageMutation();
+        generation++;
+      }
       continue;
     }
     if (r.role==="user" && r.backgroundJobs?.length) {
@@ -324,23 +338,103 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
     if (tool==="mcp") { w.lastMutation=Math.max(w.lastMutation,r.at||0); reset(w,ref);generation++; }
   }
 }
-export async function designEvidence(store:Store,root:Session,rows:readonly Readonly<Message>[],redact:Redactor,pins:ReadonlySet<string> = new Set()):Promise<DesignEvidence> {
+function hasUiWorkspaceMutation(rows: readonly Readonly<Message>[], stage: Session): boolean {
+  const side = stage.localAgent ? "client" : "cloud";
+  const binding = {
+    side,
+    clientId: stage.clientId,
+    cwd: stage.cwd || "",
+    windows: stage.localPlatform === "windows" || /^[A-Za-z]:[\\/]/.test(stage.cwd || ""),
+  };
+  const calls = new Map<string, { name: string; arguments: Record<string, any> }>();
+  const mutatingJobs = new Map<string, number>();
+  for (const r of rows) {
+    if (!r.seq || r.privateResultRef || r.skillReplayHash || r.codingGate || r.historicalRead) continue;
+    if (r.role === "assistant") {
+      for (const c of r.calls || []) calls.set(c.id, c);
+      continue;
+    }
+    if (r.role === "user" && r.backgroundJobs?.length) {
+      for (const j of r.backgroundJobs) {
+        if (mutatingJobs.get(j.identity) === j.id) return true;
+      }
+      continue;
+    }
+    if (r.role !== "tool" || !r.callId) continue;
+    const c = calls.get(r.callId);
+    if (!c || c.name !== r.name) continue;
+    if ((c.name === "write" || c.name === "edit") && !r.error) return true;
+    if (c.name === "bash") {
+      const cmd = typeof c.arguments.command === "string" ? c.arguments.command : "";
+      const loc = shellLocation(cmd, binding);
+      const scope = r.commandReceipt?.scope || loc.scope;
+      const mutating = !passiveInspection(loc.inner, scope.windows);
+      if (mutating) {
+        if (r.commandReceipt?.running && r.commandReceipt.identity && Number.isSafeInteger(r.commandReceipt.job) && !r.error) {
+          mutatingJobs.set(r.commandReceipt.identity, r.commandReceipt.job!);
+        }
+        return true;
+      }
+    }
+    if (c.name === "bash_poll" && r.commandReceipt?.identity && mutatingJobs.get(r.commandReceipt.identity) === r.commandReceipt.job) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function designEvidence(
+  store: Store,
+  root: Session,
+  rows: readonly Readonly<Message>[],
+  redact: Redactor,
+  pins: ReadonlySet<string> = new Set(),
+  opts?: { includeUiMutations?: boolean },
+): Promise<DesignEvidence> {
   const w=evidenceWork();
   const stages=new Map<number,()=>void>();
-  const candidates=rows.filter(r=>!r.privateResultRef && !r.codingGate && r.seq && isStage(r)).slice(-4);
+  const callMap=new Map<string,{name:string;arguments:Record<string,any>}>();
+  for (const r of rows) if (r.role==="assistant") for (const c of r.calls||[]) callMap.set(c.id,c);
+  const codeCandidates=rows.filter(r=>!r.privateResultRef && !r.codingGate && r.seq &&
+    isCodeStage(r, r.callId ? callMap.get(r.callId) : undefined)).slice(-4);
+  const uiCandidates=opts?.includeUiMutations
+    ? rows.filter(r=>!r.privateResultRef && !r.codingGate && r.seq && isUiPolishCompletion(r))
+    : [];
+  const candidates=[...codeCandidates, ...uiCandidates];
   await Promise.all(candidates.map(async r=>{
     let id=r.phaseWork?.stage;
     if (!id && r.text && r.role==="tool") { try { id=JSON.parse(r.text).phaseSession; } catch { return; } }
     if (!id || !/^[\w-]{1,120}$/.test(id)) return;
     const child=await store.session(id).catch(()=>undefined);
-    if (!child || child.phaseParent!==root.id || child.taskId!==root.taskId || child.ownerId!==root.ownerId || child.employeeId!==root.employeeId || !["code_agent","ui_polish_agent"].includes(child.phaseRole||"")) return;
+    const allowedRoles = opts?.includeUiMutations ? ["code_agent","ui_polish_agent"] : ["code_agent"];
+    if (!child || child.phaseParent!==root.id || child.taskId!==root.taskId || child.ownerId!==root.ownerId || child.employeeId!==root.employeeId || !allowedRoles.includes(child.phaseRole||"")) return;
     const sessionScope=(s:Session)=>scopeKey({side:s.localAgent?"client":"cloud",clientId:s.clientId,cwd:s.cwd||"",
       windows:s.localPlatform==="windows" || /^[A-Za-z]:[\\/]/.test(s.cwd||"")},s.cwd||"");
     if (sessionScope(child)!==sessionScope(root)) return;
-    const run=child.phaseRuns?.findLast(x=>x.seq===(r.agentPhase?.seq??child.phaseSeq) && (!r.callId || !x.callId || x.callId===r.callId));
+    const targetSeq=r.agentPhase?.seq??r.phaseWork?.phase.seq??child.phaseSeq;
+    const run=child.phaseRuns?.findLast(x=>x.seq===targetSeq && (!r.callId || !x.callId || x.callId===r.callId));
     if (!run) return;
     const end=child.phaseRuns?.find(x=>x.seq>run.seq)?.startMsgSeq;
     const childRows=(await store.sharedMessages(id)).rows.filter(m=>(m.seq||0)>=(run.startMsgSeq||1) && (!end || (m.seq||0)<end));
+    if (child.phaseRole === "ui_polish_agent") {
+      // Only invalidate older main checks when UI polish genuinely mutated workspace files/shell
+      // (pure UI/MCP forensic reads must not wipe main's passed checks); never cap by .slice(-4)
+      // and never skip invalidation on interleaved main+UI mutations.
+      if (!hasUiWorkspaceMutation(childRows, child)) return;
+      const uiProbe=evidenceWork();
+      project(uiProbe,childRows,child,id,redact);
+      stages.set(r.seq!,()=>{
+        const nonOverlapping = run.startedAt >= w.lastMutation;
+        invalidateChecks(w);
+        w.boundary=id+"#"+r.seq;
+        w.unknown++;
+        w.lastMutation=Math.max(w.lastMutation, uiProbe.lastMutation, r.at||0);
+        if (nonOverlapping) {
+          for (const chk of uiProbe.checks) w.checks.push(chk);
+        }
+      });
+      return;
+    }
     stages.set(r.seq!,()=>{
       // Never restore an old child read over a later main/sibling mutation when
       // overlapping native stages finish out of order. Ask for a fresh read instead.

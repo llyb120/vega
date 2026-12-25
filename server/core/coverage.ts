@@ -52,8 +52,16 @@ function observationLookup(rows: readonly Message[], since: number, extended: bo
   const success = new Map<Message, boolean>();
   const eligible = (m: Message) => {
     if (m.role !== "tool" || (m.seq ?? 0) <= since || (!SOURCES.has(m.name || "") && !(extended && WORK_SOURCES.has(m.name || "")))) return false;
-    if (extended && (m.privateResultRef || m.skillReplayHash || m.retiredContextReceipt || m.codingGate || m.historicalRead ||
-      (m.name === "ui_spec_check" && /"(?:failed|blocked|missing)"\s*:\s*[1-9]/.test(m.text || "")))) return false;
+    if (extended && (m.privateResultRef || m.skillReplayHash || m.retiredContextReceipt || m.codingGate || m.historicalRead)) return false;
+    if (extended && m.name === "ui_spec_check" && !/"mode"\s*:\s*"preflight"/.test(m.text || "") &&
+      /"(?:failed|blocked|missing)"\s*:\s*[1-9]/.test(m.text || "")) return false;
+    if (extended && (m.name?.startsWith("ui_") || m.name?.startsWith("browser_")) && m.text) {
+      try {
+        const data = JSON.parse(m.text);
+        const pageUrl = typeof data?.pageUrl === "string" ? data.pageUrl : typeof data?.url === "string" ? data.url : "";
+        if (pageUrl && /\/(?:ui-sandbox|s)\/sb-/i.test(pageUrl)) return false;
+      } catch {}
+    }
     if (!success.has(m)) success.set(m, isSuccessfulObservation(m, extended));
     return success.get(m);
   };
