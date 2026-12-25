@@ -342,7 +342,7 @@ function openStage(stage) {
       ? raw.jumpSeq
       : (Number.isFinite(raw.anchor) && raw.anchor > 0 ? raw.anchor : null);
     emit("open", rootId.value || stage.id, {
-      flowCallId: stage.id,
+      flowCallId: raw.reviewGroup ? "flow:" + raw.callId : stage.id,
       callId: raw.callId || String(stage.id).replace(/^flow:/, ""),
       kind: raw.kind,
       anchor: Number.isFinite(raw.anchor) ? raw.anchor : null,
@@ -954,7 +954,7 @@ function draw() {
       ctx.font = dense
         ? "600 11.5px system-ui, -apple-system, 'Segoe UI', sans-serif"
         : "600 12px system-ui, -apple-system, 'Segoe UI', sans-serif";
-      const primaryLine = node.stage.flowCall ? `${meta.label}调用` : `${meta.label}阶段`;
+      const primaryLine = node.stage.flowCall && !node.stage.reviewGroup ? `${meta.label}调用` : `${node.stage.reviewGroup ? node.stage.title : meta.label}阶段`;
       const topRightUsed = seqPillW + (resumePillW ? resumePillW + 4 : 0);
       const clippedPrimary = clipText(ctx, primaryLine, Math.max(40, availW - topRightUsed - 6));
       ctx.fillText(clippedPrimary, textX, node.y + node.h * 0.36);
@@ -1538,6 +1538,7 @@ watch(() => props.open, (isOpen) => {
       <div class="flow-call-detail-body">
         <div><strong>{{ roleOf(callDetail.kind).label }}</strong> · {{ callDetail.resultSummary }}</div>
         <small v-if="callDetail.preview" class="flow-call-preview">{{ callDetail.preview }}</small>
+        <small v-else-if="callDetail.reviewGroup">展开复核阶段可查看每一次实际调用、补读和原始诊断。</small>
         <small v-else-if="callDetail.callStatus === 'returned'">已返回表示收到响应，不代表验收通过。</small>
         <button
           v-if="rootId && (Number.isFinite(callDetail.jumpSeq) || Number.isFinite(callDetail.anchor))"

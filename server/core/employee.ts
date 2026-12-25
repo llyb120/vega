@@ -1922,7 +1922,7 @@ export type EmployeeRuntime = {
   /** Queue a user message on a running session; the current tool or model output finishes first. */
   steer?: (session: string, message: Message) => void;
   taskFinished?: (taskId: string) => void;
-  reviewDelivery?: (sessionId: string, task: Task, rows: readonly Readonly<Message>[], proposal: Parameters<DeliveryReview["check"]>[2], rendered: string, attempts: import("./review-requests").ReviewAttempt[], signal: AbortSignal) => ReturnType<DeliveryReview["check"]>;
+  reviewDelivery?: (sessionId: string, task: Task, rows: readonly Readonly<Message>[], proposal: Parameters<DeliveryReview["check"]>[2], rendered: string, attempts: import("./review-requests").ReviewAttempt[], signal: AbortSignal, author?: import("./store").AdaptiveReviewCallBinding) => ReturnType<DeliveryReview["check"]>;
   discardTaskContext?: (sessions: readonly string[]) => void;
   holdTaskCleanup?: (taskId: string) => Promise<() => void>;
   emit: (type: string, data?: any, session?: string, targetUser?: string) => void;
@@ -3747,7 +3747,7 @@ export class Employee {
       const rows=(await modelHistoryRows(this.store,job.sessionId)).rows;
       const attempts:import("./review-requests").ReviewAttempt[]=[];
       let verdict:Awaited<ReturnType<DeliveryReview["check"]>>|undefined;
-      try{verdict=await this.runtime.reviewDelivery!(job.sessionId,task,rows,job.proposal,job.rendered,attempts,reviewSignal);}catch{ /* unavailable, never PASS */ }
+      try{verdict=await this.runtime.reviewDelivery!(job.sessionId,task,rows,job.proposal,job.rendered,attempts,reviewSignal,job.authorCall);}catch{ /* unavailable, never PASS */ }
       if(reviewSignal.aborted || this.closed || this.isBudgetPaused() && !verdict)return;
       await this.settleAdaptiveReview(taskId,job,token,verdict,attempts,undefined,true);
     } finally {
@@ -5801,18 +5801,18 @@ export class Employee {
                 if (route.route==="strict" && preHistory && (deliverableRaw || versionFiles.files.length) && !replyLengthIssue(current, () => renderedReply))
                   reviewing = await this.startReport(current, preHistory, preGitAudit, execOpts.deliveryReview,proposal, deliverableRaw || summaryRaw, versionFiles,revisionMaterial?.base);
                 let verdict = route.route==="strict"
-                  ? await execOpts.deliveryReview.check(current, sessionRows, proposalInput, execOpts.reviewAttempts, renderedReply)
+                  ? await execOpts.deliveryReview.check(current, sessionRows, proposalInput, execOpts.reviewAttempts, renderedReply, {seq:Number(execOpts.deliveryReviewAttemptId),callId:execOpts.deliveryReviewCallId || ""})
                   : await execOpts.deliveryReview.preflight(current, sessionRows, proposalInput, renderedReply);
                 if (reviewMode==="auto" && route.route!=="strict" && "skippedBySetting" in verdict && verdict.phaseReceiptAliases?.length) {
                   hostReviewReasons=["required_review"];
-                  verdict=await execOpts.deliveryReview.check(current,sessionRows,proposalInput,execOpts.reviewAttempts,renderedReply);
+                  verdict=await execOpts.deliveryReview.check(current,sessionRows,proposalInput,execOpts.reviewAttempts,renderedReply,{seq:Number(execOpts.deliveryReviewAttemptId),callId:execOpts.deliveryReviewCallId || ""});
                 }
                 if (route.route==="deferred" && "skippedBySetting" in verdict) {
                   const deferred=await this.parkAdaptiveDelivery(current, profileSnapshot!, proposalInput, proposal, renderedReply,
                     preResolvedSummary,preResolvedCompletion,preResolvedDeliverable,cited.refs,partialDigest([cited.refs,cited.texts]),review,verdict.receiptScopeCurrent,execOpts.deliveryReview,Number(execOpts.deliveryReviewAttemptId),execOpts.deliveryReviewCallId);
                   if(deferred) return {stop:true,value:adaptiveReviewPendingValue(deferred)};
                   // Failed capture must not become a bypass. Same proposal, ordinary audit.
-                  verdict=await execOpts.deliveryReview.check(current,sessionRows,proposalInput,execOpts.reviewAttempts,renderedReply);
+                  verdict=await execOpts.deliveryReview.check(current,sessionRows,proposalInput,execOpts.reviewAttempts,renderedReply,{seq:Number(execOpts.deliveryReviewAttemptId),callId:execOpts.deliveryReviewCallId || ""});
                 }
                 const receiptScopeCurrent = async () => !!current.workSession &&
                   (await modelHistoryRows(this.store, current.workSession)).revision === preHistory?.revision &&

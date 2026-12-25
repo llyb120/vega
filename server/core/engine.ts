@@ -1245,7 +1245,7 @@ export class Engine {
       recoverSession: (s, reason) => this.settleInterruptedSession(s, reason),
       steer: (session, message) => this.steer(session, message),
       taskFinished: (id) => this.taskTabs.finish(id),
-      reviewDelivery: async (sessionId, task, rows, proposal, rendered, attempts, signal) => {
+      reviewDelivery: async (sessionId, task, rows, proposal, rendered, attempts, signal, author) => {
         signal.throwIfAborted();
         const session = await this.store.session(sessionId);
         assert(session.id === task.workSession && session.taskId === task.id && session.asyncCoordinator && !session.phaseParent && !session.relayComputer, "后台复核会话不匹配");
@@ -1254,7 +1254,7 @@ export class Engine {
         const redact = new Redactor();
         const audit = this.makeDeliveryReview(session, signal, await this.config(session),
           (type, data) => this.emit({type, session:session.id, taskId:task.id, data}), redact);
-        return audit.check(task, rows, proposal, attempts, rendered);
+        return audit.check(task, rows, proposal, attempts, rendered, author);
       },
       discardTaskContext: (sessions) => { for (const session of sessions) this.providers.reset(session); },
       holdTaskCleanup: (id) => this.taskTabs.hold(id),
@@ -6329,7 +6329,7 @@ export class Engine {
             });
             throw err;
           }
-        });
+        }, progress.reviewFlow);
       if (reply.usage?.output) progress.emit("review_usage", reply.usage.output);
       if (!reply.text?.trim()) {
         const emptyErr = new ProviderError("Empty review", 0, "empty",
@@ -6354,7 +6354,7 @@ export class Engine {
       });
       return reply.text;
     };
-    return new DeliveryReview(this.store, session, signal, ask, redact, auditModel, auditBackup);
+    return new DeliveryReview(this.store, session, signal, ask, redact, auditModel, auditBackup, () => emit("flow_changed"));
   }
 
   private resolveTurnQuantum(cacheRead: number): { maxMs: number; maxTurns: number } {
