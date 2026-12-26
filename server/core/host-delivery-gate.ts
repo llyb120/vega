@@ -366,7 +366,14 @@ export class HostDeliveryGate {
     const requirement = await checkTaskRequirements(this.store,this.session,task,sources.map(source=>({...source,
       invalidatedRefs,selfProducedRefs,toolOutputRefs:new Set([...outputRefs].filter(ref=>ref.startsWith((source.session.id===this.session.id?"main":source.session.id)+"#"))),
       allowedRefs:new Set([...eligibleRefs].filter(ref=>ref.startsWith((source.session.id===this.session.id?"main":source.session.id)+"#")))})),
-      normalizeCompletionCoverage(delivery.coverage)?.filter(link=>this.redact.text(JSON.stringify(link))===JSON.stringify(link)));
+      normalizeCompletionCoverage(delivery.coverage)?.filter(link=>this.redact.text(JSON.stringify(link))===JSON.stringify(link)).map(link=>{
+        // Reuse only a projection already authenticated from this delivery's
+        // explicit report/evidence citations. Do not add coverage refs to the
+        // alias search or hard gate, infer a source, or replace the quotation.
+        const ref=link.ref&&phaseRefs.aliases.get(link.ref);
+        const canonical=ref?{...link,ref}:link;
+        return canonical===link||this.redact.text(JSON.stringify(canonical))===JSON.stringify(canonical)?canonical:link;
+      }));
     let hostProof:HostProofSummaryV1|undefined;
     const currentSources = async () => {
       if (taskFence(task) !== expectedTask || !await phaseRefs.current() || !await requirement.current() ||
