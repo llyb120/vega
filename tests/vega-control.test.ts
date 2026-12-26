@@ -124,7 +124,7 @@ test("a card does not end a turn with other outstanding requests", async t => {
   const rows = await store.messages(chat.id);
   assert.equal(requests, 2);
   assert(rows.some(r => r.vegaControl?.status === "pending"));
-  assert.match(rows.at(-1)!.text, /只对当前/);
+  assert.match(rows.at(-1)?.text ?? "", /只对当前/);
 });
 
 test("configuration is restricted to web DMs and granted sections, including a fresh check after revocation", async t => {
