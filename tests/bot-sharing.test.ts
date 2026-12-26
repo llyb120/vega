@@ -19,15 +19,16 @@ import { partialDigest } from "../server/core/partial-delivery";
 import { Redactor, sleep } from "../server/core/util";
 import { HostDeliveryGate } from "../server/core/host-delivery-gate";
 import { ensureBond } from "../server/core/soul";
-import { BOT_ARCHIVE, migrateBotGroups, getShare, changeShare, dialogRow, sharedTask } from "../server/core/bot-sharing";
+import { BOT_ARCHIVE, migrateBotGroups, getShare, changeShare, dialogRow, sharedTask, botTagCatalog, registerBotTag, dropBotTag } from "../server/core/bot-sharing";
 import { BOT_RESTORED, botMigration, rollbackBotGroups } from "../server/core/bot-group-migration";
 import { eventAllowed } from "../server/core/http-auth";
 import { archivePage, dialogTimeline, dialogMessage } from "../web/src/dialog-timeline.js";
-import { tagGroups } from "../web/src/task-tags.js";
+import { tagGroups, sortedTaskTags } from "../web/src/task-tags.js";
+import { Store } from "../server/core/store";
 
 test("tag sections partition mixed chains and retain the original untagged layout", () => {
-  const first = { id: "1", chainId: "x", tag: "十一月" };
-  const next = { id: "2", chainId: "x", tag: "十二月" };
+  const first = { id: "1", chainId: "x", tag: "十一月", tagOrder: 1, tagCreatedAt: 100 };
+  const next = { id: "2", chainId: "x", tag: "十二月", tagOrder: 2, tagCreatedAt: 200 };
   const plain = { id: "3" };
   const build = (items: any[], source: any[]) => [{ items, source }];
   assert.deepEqual(tagGroups([plain], [plain], build), [{ items: [plain], source: [plain] }]);
@@ -36,23 +37,70 @@ test("tag sections partition mixed chains and retain the original untagged layou
   assert.deepEqual(groups[0].source, [next]);
 });
 
-test("tag sections sort newer active iterations above older attention iterations and ended sections", () => {
+test("tag sections and filter options use label creation, not open work or latest task activity", () => {
   const build = (items: any[]) => items.map((task) => ({ kind: "single", task }));
-  const olderAttention = { id: "t-1225-5", tag: "情报迭代1225", status: "waiting", createdAt: 1_000, progress: [{ at: 1_500, text: "待补充" }] };
-  const olderDone = { id: "t-1225-1", tag: "情报迭代1225", status: "done", createdAt: 500, finishedAt: 800 };
-  const newerDeferred = { id: "t-2701-1", tag: "情报迭代2701018", status: "deferred", createdAt: 1_200, progress: [{ at: 2_000, text: "等待外部结果" }] };
-  const endedNewerTag = { id: "t-1220-1", tag: "情报迭代1220", status: "done", createdAt: 2_500, finishedAt: 3_000 };
+  const olderAttention = { id: "t-1225-5", tag: "情报迭代1225", tagOrder: 1, tagCreatedAt: 50, status: "waiting", createdAt: 1_000, progress: [{ at: 1_500, text: "待补充" }] };
+  const olderDone = { id: "t-1225-1", tag: "情报迭代1225", tagOrder: 1, tagCreatedAt: 50, status: "done", createdAt: 500, finishedAt: 800 };
+  const newerDeferred = { id: "t-2701-1", tag: "情报迭代2701018", tagOrder: 2, tagCreatedAt: 100, status: "deferred", createdAt: 1_200, progress: [{ at: 2_000, text: "等待外部结果" }] };
+  const endedNewerTag = { id: "t-1220-1", tag: "情报迭代1220", tagOrder: 3, tagCreatedAt: 100, status: "done", createdAt: 2_500, finishedAt: 3_000 };
   const endedUntagged = { id: "t-plain-1", status: "done", createdAt: 3_500, finishedAt: 4_000 };
-  const idleScheduleTpl = { id: "t-sched", tag: "日常巡检", status: "deferred", createdAt: 100, schedule: { dueAt: 9_000, repeat: { kind: "daily" } } };
+  const idleScheduleTpl = { id: "t-sched", tag: "日常巡检", tagOrder: 4, status: "deferred", createdAt: 100, schedule: { dueAt: 9_000, repeat: { kind: "daily" } } };
 
   // WorkPanel concatenates [...attention, ...running, ...waiting, ...history], placing olderAttention ahead of newerDeferred.
   const visible = [olderAttention, newerDeferred, idleScheduleTpl, endedUntagged, endedNewerTag, olderDone];
   const groups = tagGroups(visible, visible, build);
   const tagOrder = [...new Set(groups.map((g: any) => g.tag))];
-  assert.deepEqual(tagOrder, ["情报迭代2701018", "情报迭代1225", "情报迭代1220", "日常巡检", ""]);
+  assert.deepEqual(tagOrder, ["情报迭代1220", "情报迭代2701018", "情报迭代1225", "日常巡检", ""]);
+  assert.deepEqual(sortedTaskTags(visible), tagOrder);
+  olderAttention.progress.push({at: 100_000, text: "new work"});
+  assert.deepEqual(sortedTaskTags([...visible].reverse()), tagOrder);
+  assert.deepEqual([...new Set(tagGroups([olderDone, endedNewerTag],visible,build).map((g:any)=>g.tag))], ["情报迭代1220", "情报迭代1225"]);
   // Within 情报迭代1225, original intra-tag order (attention first, history after) is preserved.
   const in1225 = groups.filter((g: any) => g.tag === "情报迭代1225").map((g: any) => g.task.id);
   assert.deepEqual(in1225, ["t-1225-5", "t-1225-1"]);
+});
+
+test("BOT tag catalog persists first creation and stable legacy order, including empty and reused labels", async t => {
+  const dir=await mkdtemp(join(tmpdir(),"vega-tag-order-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const file=join(dir,"tags.sqlite");
+  let store=await Store.open(file);
+  t.after(async()=>store.close());
+  const bot={id:"bot",ownerId:"alice"}, sibling={id:"sibling",ownerId:"alice"};
+  const put=(id:string, tag:string, at:number, owner=bot)=>store.putEmployeeTask(owner.id,id,false,at,JSON.stringify({id,tag,createdAt:at,status:"done",finishedAt:at+1}));
+  await put("old-1","Legacy",10);await put("old-2","Other old",20);
+  await put("recent-legacy","Legacy",100_000);
+  await put("unrelated","Outside",1,sibling);
+  // Clearing a pre-migration active label with no tasks must not turn
+  // selecting it again into a fresh creation.
+  const activeOnly={id:"active-only",ownerId:"alice"};
+  await store.save("bot-active-tag",JSON.stringify([activeOnly.ownerId,activeOnly.id]),{tag:"Just active"});
+  await registerBotTag(store,activeOnly,"",undefined,["Just active"]);
+  await store.save("bot-active-tag",JSON.stringify([activeOnly.ownerId,activeOnly.id]),{tag:""});
+  await registerBotTag(store,activeOnly,"Just active");
+  assert.equal((await botTagCatalog(store,activeOnly)).get("Just active")?.createdAt,undefined);
+  const legacy=await botTagCatalog(store,bot);
+  assert.equal(legacy.size,2);
+  assert.deepEqual([...legacy.values()].map(e=>[e.tag,e.createdAt,e.order]),[["Legacy",undefined,1],["Other old",undefined,2]]);
+  await registerBotTag(store,bot,"Legacy"); // Re-selecting legacy is not its creation.
+  await registerBotTag(store,bot,"Brand new");
+  const original=(await botTagCatalog(store,bot)).get("Brand new")!;
+  assert(Number.isFinite(original.createdAt));
+  await registerBotTag(store,bot,"Second new");
+  await put("new-work","Legacy",200_000);
+  await registerBotTag(store,bot,"Brand new");
+  assert.deepEqual((await botTagCatalog(store,bot)).get("Brand new"),original);
+  assert.equal((await botTagCatalog(store,bot)).get("Legacy")?.createdAt,undefined);
+  assert.equal((await botTagCatalog(store,sibling)).has("Brand new"),false);
+  assert.equal((await botTagCatalog(store,bot)).has("Outside"),false);
+  await store.deleteEmployeeTask("old-1");await store.deleteEmployeeTask("recent-legacy");
+  await store.close();
+  store=await Store.open(file);
+  assert.deepEqual((await botTagCatalog(store,bot)).get("Brand new"),original);
+  assert.equal((await botTagCatalog(store,bot)).get("Legacy")?.order,1);
+  await dropBotTag(store,bot);
+  assert.notEqual((await botTagCatalog(store,bot)).get("Brand new"),original);
+  assert.equal((await botTagCatalog(store,sibling)).has("Outside"),true);
 });
 
 test("read-only dialog previews retain presentation fields without paths or action payloads", () => {
@@ -1150,6 +1198,9 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     const memberTask = (await post(route, { action: "add", kind: "todo", text: "共享待办", tag: "伪造", taskTag: "伪造" })).id;
     assert.equal((await worker.findTask(memberTask))!.tag, "第一轮");
     assert.equal((await worker.findTask(memberTask))!.creatorId, alice.id);
+    const firstTagView = await get(route + "/tasks/" + memberTask);
+    assert(Number.isFinite(firstTagView.tagCreatedAt));
+    assert(Number.isSafeInteger(firstTagView.tagOrder));
     await get(siblingRoute, 404);
     await post(route + "/tags", { ids: [memberTask], tag: "越权" }, 403);
     const memberSession = (await get(route + "/chat")).session.id;
@@ -1164,6 +1215,13 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     await post(route + "/messages", { text: "/tag 第二轮" });
     const scheduled = await worker.createSchedule({ text: "测试日程", dueAt: Date.now() + 3600000 }, { actorId: user.id });
     assert.equal((await worker.findTask(scheduled.id))!.tag, "第二轮");
+    const secondTagView = await get(route + "/tasks/" + scheduled.id);
+    assert(secondTagView.tagCreatedAt >= firstTagView.tagCreatedAt);
+    assert(secondTagView.tagOrder > firstTagView.tagOrder);
+    await post(route + "/messages", { text: "/tag 第一轮" });
+    await post(route + "/messages", { text: "/tag 第二轮" });
+    assert.equal((await get(route + "/tasks/" + memberTask)).tagCreatedAt, firstTagView.tagCreatedAt);
+    assert.equal((await get(route + "/tasks/" + scheduled.id)).tagOrder, secondTagView.tagOrder);
     const intake = await worker.intake({ id: "fixture-nova", item: { kind: "assignment", id: "fixture-nova" },
       at: Date.now(), kind: "assignment", text: "外部派单", userInitiated: true });
     assert.equal((await worker.findTask(intake.taskId!))!.tag, "第二轮");
@@ -1212,6 +1270,11 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
       await post(route + "/tags", { ids: [memberTask], tag: "主人整理历史" });
       headers = aliceHeaders;
       assert.equal((await get(route + "/tasks/" + memberTask)).tag, "主人整理历史");
+      const retagged = await get(route + "/tasks/" + memberTask);
+      assert(retagged.tagOrder > secondTagView.tagOrder);
+      assert(retagged.tagCreatedAt >= secondTagView.tagCreatedAt);
+      const lists = await get(route);
+      assert.equal(lists.tasks.find((t:any)=>t.id===memberTask).tagOrder,retagged.tagOrder);
     } finally { if (deadline) clearTimeout(deadline); release(); engine.providers.chat = prevProvider; }
     await login("observer");
     assert.equal((await get(route)).taskTag, "第四轮");

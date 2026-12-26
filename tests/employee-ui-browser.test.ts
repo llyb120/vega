@@ -100,7 +100,7 @@ test("work panel mounts filters, grid cards, chain tree and inline task detail i
         host.querySelector('.work-filters [role="tab"]').click();
         data.attention = []; data.running = []; data.waiting = [];
         data.history = ['', 'A', 'A', 'A', 'B'].map((tag, i) => ({
-          id: 'tag-' + i, text: 'Fixture ' + i, tag, status: 'done', createdAt: i + 1,
+          id: 'tag-' + i, text: 'Fixture ' + i, tag, status: 'done', createdAt: i + 1, tagCreatedAt: tag === 'A' ? 100 : tag === 'B' ? 200 : undefined, tagOrder: tag === 'A' ? 1 : tag === 'B' ? 2 : undefined,
         }));
         await nextTick();
         const grid = host.querySelector('.task-grid'), layouts = [];
@@ -165,7 +165,7 @@ test("work panel mounts filters, grid cards, chain tree and inline task detail i
     assert.deepEqual(parsed.layouts.map((layout: any) => layout.cols), [3, 2, 1]);
     for (const layout of parsed.layouts) {
       assert.equal(layout.overflow, false);
-      assert.deepEqual(layout.groups, ["未标记", "# A", "# B"].map(name => ({ name, span: true, firstOnLeft: true, below: true })));
+      assert.deepEqual(layout.groups, ["# B", "# A", "未标记"].map(name => ({ name, span: true, firstOnLeft: true, below: true })));
     }
   } finally {
     await vite.close();

@@ -221,8 +221,56 @@ export async function configuredBotTag(store: Store, profile: Pick<Profile, "id"
 export async function currentTag(store: Store, profile: Pick<Profile, "id" | "ownerId" | "chatSession">) {
   return (await configuredBotTag(store, profile)) ?? "";
 }
+const BOT_TAG_CATALOG = "bot-tag-catalog";
+type BotTagEntry = { tag: string; order: number; createdAt?: number };
+type BotTagProfile = Pick<Profile, "id" | "ownerId" | "chatSession">;
+type BotTagCatalog = { entries: BotTagEntry[] };
+
+/** Label identity belongs to owner+BOT, not to each tagged task. Keep its
+ * first actual owner creation time. Legacy labels have unknown creation time;
+ * record their stable earliest-known task order once, without fabricating it. */
+export async function botTagCatalog(store: Store, profile: BotTagProfile, share?: BotShare, visibleTags: readonly string[] = [], create?: string) {
+  if (!profile.ownerId) return new Map<string, BotTagEntry>();
+  const key = botTagKey(profile);
+  const known = await store.object<BotTagCatalog>(BOT_TAG_CATALOG, key);
+  const knownEntries = new Map((known?.entries || []).map(entry => [entry.tag, entry]));
+  if (known && !visibleTags.some(tag => tag && !knownEntries.has(tag)) && (!create || knownEntries.has(create))) return knownEntries;
+  return store.transaction(async () => {
+    const saved = await store.object<BotTagCatalog>(BOT_TAG_CATALOG, key);
+    const entries = new Map((saved?.entries || []).map(entry => [entry.tag, entry]));
+    let lastOrder = (saved?.entries || []).reduce((n, e) => Math.max(n, e.order), 0), changed = !saved;
+    const add = (tag: string, createdAt?: number) => {
+      if (!tag || entries.has(tag)) return;
+      entries.set(tag, { tag, order: ++lastOrder, ...(createdAt !== undefined && { createdAt }) });
+      changed = true;
+    };
+    // Only first access or discovery of a missing name needs historical rows.
+    // Subsequent task creation, activity, settings and read-only projections
+    // do not touch its ordering. A previously unknown legacy name is not new.
+    if (!saved || visibleTags.some(tag => tag && !entries.has(tag)) || create && !entries.has(create)) {
+      const seeds = await store.employeeTaskTagSeeds(profile.id);
+      for (const seed of seeds) {
+        const tag = seed.tag !== null && seed.tag !== undefined ? seed.tag :
+          seed.groupId && share?.sources.includes(seed.groupId) ? share.sourceLabels?.[seed.groupId] ?? seed.groupName : "";
+        if (typeof tag === "string") add(tag);
+      }
+      const active = await configuredBotTag(store, profile);
+      if (active) add(active);
+      for (const tag of visibleTags) add(tag);
+    }
+    if (create) add(create, Date.now());
+    if (changed) await store.save(BOT_TAG_CATALOG, key, { entries: [...entries.values()] });
+    return entries;
+  });
+}
+export async function registerBotTag(store: Store, profile: BotTagProfile, tag: string, share?: BotShare, previousTags: readonly string[] = []) {
+  // Clearing an active tag or removing all its task assignments is not a
+  // label deletion. Seed any preexisting identity before changing it.
+  await botTagCatalog(store, profile, share, previousTags, tag || undefined);
+}
 export async function dropBotTag(store: Store, profile: Pick<Profile, "id" | "ownerId">) {
   await store.remove(BOT_ACTIVE_TAG, botTagKey(profile));
+  await store.remove(BOT_TAG_CATALOG, botTagKey(profile));
 }
 export async function tagCommand(employee: Employee, session: Session, viewer: Viewer, input: Record<string, any>) {
   const match = typeof input.text === "string" && /^\/tag(?:\s+([\s\S]*))?$/i.exec(input.text.trim());
@@ -245,7 +293,10 @@ export async function tagCommand(employee: Employee, session: Session, viewer: V
         return { id: session.id, seq: previous.seq, tag: await currentTag(store, profile), changed: false };
       }
     }
-    if (tag) await store.save(BOT_ACTIVE_TAG, botTagKey(profile), { tag: next });
+    if (tag) {
+      await registerBotTag(store, profile, next, await getShare(store, profile), [await currentTag(store, profile)]);
+      await store.save(BOT_ACTIVE_TAG, botTagKey(profile), { tag: next });
+    }
     const value = tag ? next : await currentTag(store, profile);
     const saved = await store.append(session.id, {
       role: "assistant", notice: true, actorId: viewer.id, tagCommand: tag, clientMessageId: input.clientMessageId,
@@ -615,7 +666,7 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
     "completion", "summary", "checkpoint", "error", "deliverableFiles", "deliverable", "preview", "artifactReviews", "chainId",
     "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle", "schedule", "scheduleTemplateId", "runSeq", "silent",
     "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats", "deliveryVersions", "interimDelivery", "stepOutputCount",
-    "continuousDelivery", "hasReviewDraft", "reportOmitted", "artifactVersion", "requirement", "requirementAlignment", "creatorId", "creatorName", "tag",
+    "continuousDelivery", "hasReviewDraft", "reportOmitted", "artifactVersion", "requirement", "requirementAlignment", "creatorId", "creatorName", "tag", "tagCreatedAt", "tagOrder",
   ];
   // The caller has already applied requirementView with the BOT's live
   // alignment setting and the requested detail/summary scope. Share only

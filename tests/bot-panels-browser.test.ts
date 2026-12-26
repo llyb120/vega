@@ -558,6 +558,7 @@ test("owner-controlled shared tags render consistently without member edit contr
   import { createApp, h, nextTick, reactive, vaporInteropPlugin } from "vue";
   import EmployeeChat from "/web/src/EmployeeChat.vue";
   import EmployeeTasks from "/web/src/EmployeeTasks.vue";
+  import WorkPanel from "/web/src/WorkPanel.vue";
   import "/web/src/style.css";
   const host=document.querySelector("#fixture"), q=s=>host.querySelector(s);
   const wait=ms=>new Promise(r=>setTimeout(r,ms)), settle=async()=>{await nextTick();await wait(30);await nextTick()};
@@ -592,10 +593,18 @@ test("owner-controlled shared tags render consistently without member edit contr
     check(q(".bot-context").scrollWidth<=q(".bot-context").clientWidth+1,"tag strip overflows");
     serverTag="";dm.tag="";dm.revision++;await until(()=>!q(".bot-context strong"),"owner clear not reflected in member");
     check(q(".tag-policy").textContent.includes("未设置"),"empty shared tag policy");
-    const task={id:"t1",text:"成员创建的历史任务",tag:"旧迭代",status:"done",createdAt:1000,finishedAt:2000};
+    const task={id:"t1",text:"成员创建的历史任务",tag:"旧迭代",tagCreatedAt:100,tagOrder:1,status:"done",createdAt:1000,finishedAt:2000};
     const taskProps=reactive({employeeId:"bot",api,filter:"history",history:[task],running:[],waiting:[],attention:[],
       activeTag:"新版迭代",canEditTags:true,readonly:false,act:async()=>true});
     await mount(EmployeeTasks,taskProps);
+    taskProps.history=[task,{id:"t2",text:"新标签旧任务",tag:"新版迭代",tagCreatedAt:200,tagOrder:2,status:"done",createdAt:1},{id:"t3",text:"普通任务",status:"done",createdAt:3000}];
+    await settle();
+    const tagOptions=()=>Array.from(q('select[aria-label="按标签筛选"]').options).map(o=>o.textContent);
+    check(JSON.stringify(tagOptions())===JSON.stringify(["全部标签","新版迭代","旧迭代","未标记"]),"task tag dropdown should use tag creation order");
+    task.finishedAt=9000;taskProps.history=[...taskProps.history].reverse();
+    await settle();
+    check(JSON.stringify(tagOptions())===JSON.stringify(["全部标签","新版迭代","旧迭代","未标记"]),"tag order changed after task activity/reload");
+    taskProps.history=[task];await settle();
     const edit=()=>Array.from(host.querySelectorAll("button")).find(b=>b.textContent.trim()==="改标签");
     check(!!edit(),"owner historical tag editor missing");
     check(q(".active-task-tag").textContent.includes("新版迭代") && host.textContent.includes("旧迭代"),"active label and historical task classification distinct");
@@ -610,6 +619,14 @@ test("owner-controlled shared tags render consistently without member edit contr
     taskProps.readonly=true;await settle();
     check(!edit()&&q(".active-task-tag").textContent.includes("新版迭代"),"read-only member sees shared tag");
     check(q(".task-toolbar").scrollWidth<=q(".task-toolbar").clientWidth+1,"tag toolbar overflows");
+    const panelProps=reactive({employeeId:"bot",history:[{id:"previous",text:"未分组",status:"done",createdAt:1000}],running:[],waiting:[],attention:[],act:async()=>true});
+    await mount(WorkPanel,panelProps);
+    panelProps.history=[task,{id:"panel-new",text:"新标签旧任务",tag:"新版迭代",tagCreatedAt:200,tagOrder:2,status:"done",createdAt:1},{id:"panel-plain",text:"未标记",status:"done",createdAt:3000}];
+    await settle();
+    const headings=()=>Array.from(host.querySelectorAll(".tag-heading strong")).map(h=>h.textContent);
+    check(JSON.stringify(headings())===JSON.stringify(["# 新版迭代","# 旧迭代","未标记"]),"WorkPanel tag creation order "+JSON.stringify(headings()));
+    panelProps.history=[...panelProps.history].reverse();panelProps.history.find(t=>t.id==="t1").finishedAt=100000;await settle();
+    check(JSON.stringify(headings())===JSON.stringify(["# 新版迭代","# 旧迭代","未标记"]),"WorkPanel order after task update "+JSON.stringify(headings()));
     app.unmount();app=null;await report("ok");
   }catch(err){app?.unmount();await report(String(err?.stack||err));}
   </script>`;

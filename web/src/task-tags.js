@@ -1,38 +1,31 @@
-import { isEnded, isScheduleTemplate } from "./task-status.js";
-
-function isOpenTagTask(task) {
-  return Boolean(task?.status && !isEnded(task.status) && !isScheduleTemplate(task));
+// Label order is BOT-wide creation metadata, never task status or activity.
+// Legacy labels without timestamps preserve the server's stable known order;
+// unmarked tasks are not tags and remain at the end.
+const labelKey = task => task.tag || "";
+function tagSort(a, b) {
+  if (!a.tag || !b.tag) return !a.tag === !b.tag ? 0 : a.tag ? -1 : 1;
+  if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt;
+  if (a.order !== b.order) return b.order - a.order;
+  return a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0;
 }
-
-export function taskActivityAt(task) {
-  if (!task) return 0;
-  let gateAt = 0;
-  if (task.gateProgress && typeof task.gateProgress === "object") {
-    for (const g of Object.values(task.gateProgress)) {
-      const at = Number(g?.waitAt || g?.armedAt) || 0;
-      if (at > gateAt) gateAt = at;
-    }
+export function sortedTaskTags(tasks) {
+  const tags = new Map();
+  for (const task of tasks) {
+    const tag = labelKey(task), entry = { tag,
+      createdAt: Number.isFinite(task.tagCreatedAt) ? task.tagCreatedAt : 0,
+      order: Number.isSafeInteger(task.tagOrder) ? task.tagOrder : 0 };
+    const old = tags.get(tag);
+    if (!old || tagSort(entry, old) < 0) tags.set(tag, entry);
   }
-  return Math.max(
-    Number(task.finishedAt) || 0,
-    Number(task.updatedAt) || 0,
-    Number(task.progress?.at?.(-1)?.at) || 0,
-    Number(task.deliveryVersions?.at?.(-1)?.at) || 0,
-    Number(task.interimDelivery?.at) || 0,
-    Number(task.requirementHistory?.at?.(-1)?.at) || 0,
-    gateAt,
-    Number(task.scheduleFiredAt) || 0,
-    Number(task.createdAt) || 0,
-  );
+  return [...tags.values()].sort(tagSort).map(entry => entry.tag);
 }
 
 // Partition before building chains so a later iteration on the same chain is
-// still discoverable under its own tag. Keep the original order within each tag,
-// while ordering tag sections by open-work presence and latest activity time.
+// still discoverable under its own tag. Keep the original order within each tag.
 export function tagGroups(visible, all, build) {
   const visibleByTag = new Map(), byTag = new Map();
   function push(map, task) {
-    const tag = task.tag || "";
+    const tag = labelKey(task);
     if (!map.has(tag)) map.set(tag, []);
     map.get(tag).push(task);
   }
@@ -40,29 +33,10 @@ export function tagGroups(visible, all, build) {
   if (!visibleByTag.size) return [];
   if (visibleByTag.size === 1 && visibleByTag.has("") && !all.some(t => t.tag)) return build(visible, all);
   for (const task of all) push(byTag, task);
-  const sections = [];
-  let order = 0;
-  for (const [tag, tasks] of visibleByTag) {
-    let hasOpen = false, openLatest = 0, allLatest = 0;
-    for (const task of tasks) {
-      const at = taskActivityAt(task);
-      if (at > allLatest) allLatest = at;
-      if (isOpenTagTask(task)) {
-        hasOpen = true;
-        if (at > openLatest) openLatest = at;
-      }
-    }
-    sections.push({ tag, tasks, order: order++, untagged: tag === "", hasOpen, openLatest, allLatest });
-  }
-  sections.sort((a, b) => {
-    if (a.hasOpen !== b.hasOpen) return a.hasOpen ? -1 : 1;
-    if (a.untagged !== b.untagged) return a.untagged ? 1 : -1;
-    if (a.hasOpen && a.openLatest !== b.openLatest) return b.openLatest - a.openLatest;
-    if (a.allLatest !== b.allLatest) return b.allLatest - a.allLatest;
-    return a.order - b.order;
-  });
   const groups = [];
-  for (const { tag, tasks } of sections) {
+  for (const tag of sortedTaskTags([...all, ...visible])) {
+    const tasks = visibleByTag.get(tag);
+    if (!tasks) continue;
     for (const group of build(tasks, byTag.get(tag) || tasks)) {
       groups.push({ ...group, tag, tagCount: tasks.length });
     }

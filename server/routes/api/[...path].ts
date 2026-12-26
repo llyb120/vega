@@ -4,7 +4,7 @@ import { committedArchiveMedia, verifiedVideoBuffer } from "../../core/verificat
 import { botMigration } from "../../core/bot-group-migration";
 import {
   botAccess, botAlerts, botDialog, BOT_ARCHIVE, BOT_SHARE, changeShare, cleanTag, currentTag, dialogHistory,
-  getShare, memberPermissions, sharedTask, tagCommand, taskCreator, taskTag, type BotShare,
+  getShare, memberPermissions, sharedTask, tagCommand, taskCreator, taskTag, botTagCatalog, registerBotTag, type BotShare,
 } from "../../core/bot-sharing";
 import { readFlowCalls } from "../../core/flow-calls";
 import { buildFlowCallSummaries, readFlowCallDetail } from "../../core/flow-audit";
@@ -1260,16 +1260,22 @@ export default defineEventHandler(async (event) => {
         const tag = cleanTag(a.tag);
         await store.transaction(async () => {
           // A foreign/deleted ID must not partially apply.
-          const ids = new Set<string>(a.ids);
-          for (const id of ids) check(await employee.findTask(id), 404, "任务不存在或不属于此 Bot");
+          const ids = new Set<string>(a.ids), previousTags: string[] = [];
+          for (const id of ids) {
+            const task = await employee.findTask(id);
+            check(task, 404, "任务不存在或不属于此 Bot");
+            previousTags.push(taskTag(task, share));
+          }
+          await registerBotTag(store, base, tag, share, previousTags);
           for (const id of ids) await employee.updateTask(id, t => { t.tag = tag; }, { schedule: false, notify: false });
         });
         engine.emit({ type: "employee_changed", data: { employeeId: base.id } });
         return { ok: true, tag };
       }
-      const displayTask = (task: Task, names?: Map<string, string>) => {
-        const creatorId = taskCreator(task, base.ownerId);
-        const view = { ...task, ...(task.status === "waiting" && { waitingNoticeId: taskNoticeId(employee.employeeId, task, "waiting") }), creatorId, creatorName: names?.get(creatorId) || task.group?.requester.name || creatorId, tag: taskTag(task, share) };
+      const displayTask = (task: Task, names?: Map<string, string>, tags?: Awaited<ReturnType<typeof botTagCatalog>>) => {
+        const creatorId = taskCreator(task, base.ownerId), tag = taskTag(task, share), tagEntry = tags?.get(tag);
+        const view = { ...task, ...(task.status === "waiting" && { waitingNoticeId: taskNoticeId(employee.employeeId, task, "waiting") }), creatorId, creatorName: names?.get(creatorId) || task.group?.requester.name || creatorId, tag,
+          tagOrder: tagEntry?.order, tagCreatedAt: tagEntry?.createdAt };
         if (view.group && share?.sources.includes(view.group.groupId)) delete view.group;
         return access.mine ? view : sharedTask(view, access.writable, access.browser);
       };
@@ -1426,7 +1432,8 @@ export default defineEventHandler(async (event) => {
         const stepSummaries = getRequestURL(event).searchParams.get("stepSummaries") === "1";
         const task = await employee.taskDetail(taskId, { stepSummaries });
         check(task, 404, "任务不存在");
-        return displayTask(requirementView(task, alignmentEnabled(profile)));
+        const tags = await botTagCatalog(store, base, share, [taskTag(task, share)]);
+        return displayTask(requirementView(task, alignmentEnabled(profile)), undefined, tags);
       }
       // 任务执行权：同一个任务同一时刻只在一个位置跑，交接是唯一改变它的方式。
       if (path[2] === "tasks" && path[4] === "handoff" && method === "POST") {
@@ -1722,6 +1729,7 @@ export default defineEventHandler(async (event) => {
         const scoped = visible.tasks.map(task => requirementView(project(task, employee.employeeId), alignmentEnabled(state), query.get("stepSummaries") === "1"));
         const tasks = (query.get("stepSummaries") === "1" ? scoped.map(query.get("chatSummaries") === "1" ? chatTaskSummary : withoutStepOutputs) : scoped).map(sanitizeTaskForDisplay);
         const names = new Map((await auth.users()).map(u => [u.id, u.username]));
+        const tags = await botTagCatalog(store, base, share, tasks.map(t => taskTag(t as Task, share)));
         return {
           ...(access.mine ? visible : {
             id: base.id, name: base.name, avatar: base.avatar, ownerId: base.ownerId, chatSession: profile.chatSession,
@@ -1745,7 +1753,7 @@ export default defineEventHandler(async (event) => {
           ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
           ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),
           ...(state.sleepWakeUntil ? { sleepWakeUntil: state.sleepWakeUntil } : {}),
-          tasks: tasks.map(t => displayTask(t as Task, names)),
+          tasks: tasks.map(t => displayTask(t as Task, names, tags)),
           totalFinishedTasks,
           hasMoreFinishedTasks,
           canManage,
