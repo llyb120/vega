@@ -493,28 +493,30 @@ const currentReportVersion = computed(() => {
     isFinalDeliveryVersionStatus(v.status) && v.hostAcceptance?.digest===a.digest);
   return matches.length===1?matches[0]:null;
 });
-const reportCausalPanelId=useId(), reportCausalEl=ref(null), reportCausalOpen=ref(false);
+const reportCausalPanelId=useId(), reportCausalEl=ref(null), reportCausalView=ref("");
+const reportCausalOpen=computed(()=>!!reportCausalView.value);
 const reportCausalLoading=ref(false), reportCausalUnavailable=ref(""), reportCausal=shallowRef(null);
 let reportCausalRequest;
 function closeReportCausal() {
   reportCausalRequest?.abort();reportCausalRequest=undefined;
-  reportCausalOpen.value=false;reportCausalLoading.value=false;
+  reportCausalView.value="";reportCausalLoading.value=false;
   reportCausalUnavailable.value="";reportCausal.value=null;
 }
 watch([()=>props.employeeId,()=>props.groupId,()=>props.api,()=>props.task?.id,()=>props.task?.status,
   ()=>props.task?.hostAcceptance?.digest,()=>props.task?.summary,()=>props.task?.deliverable,()=>props.task?.result,
   ()=>currentReportVersion.value?.id,activeView],closeReportCausal,{flush:"sync"});
 onBeforeUnmount(closeReportCausal);
-async function toggleReportCausal() {
-  if(reportCausalOpen.value){closeReportCausal();return;}
-  reportCausalOpen.value=true;
+async function openReportCausal(view = "graph") {
+  if(reportCausalLoading.value || reportCausal.value)return;
+  reportCausalUnavailable.value="";
+  reportCausalView.value=view;
   const version=currentReportVersion.value, digest=props.task?.hostAcceptance?.digest;
   if(!version){
     reportCausalUnavailable.value=digest
       ? "无法确认当前报告对应的冻结版本，未读取其他版本的因果链。"
       : "本版未留存可定位的因果链记录，不会从其他版本或执行记录重建。";
   } else if(!props.employeeId||!props.task?.id||!props.api){
-    reportCausalUnavailable.value="当前无法读取本版冻结的因果链。";
+    reportCausalUnavailable.value="当前无法读取本版核对详情。";
   } else {
     const controller=new AbortController(),signal=controller.signal;
     reportCausalRequest=controller;reportCausalLoading.value=true;
@@ -530,7 +532,7 @@ async function toggleReportCausal() {
         reportCausal.value={versionId:version.id,acceptance:detail.hostAcceptance,index:detail.hostCausalIndex,issues:detail.hostCoverageIssues,requirementSources:detail.hostRequirementSources,requirementClaims:detail.hostRequirementClaims};
       }
     } catch {
-      if(!signal.aborted&&reportCausalRequest===controller)reportCausalUnavailable.value="未能读取本版因果链。记录可能已不可用，或当前无权查看。";
+      if(!signal.aborted&&reportCausalRequest===controller)reportCausalUnavailable.value="未能读取本版核对详情。记录可能已不可用，或当前无权查看。";
     } finally {
       if(reportCausalRequest===controller)reportCausalLoading.value=false;
     }
@@ -1089,7 +1091,7 @@ async function runScheduleAction(action) {
       <div class="result-head">
         <h3 class="delivery-title"><Icon :name="task.status === 'failed' || delivery.partial ? 'alert' : 'file'" :size="16" />{{ task.status === 'failed' ? '失败原因' : task.status === 'done' ? '交付结果' : '任务结果' }}</h3>
         <div ref="exportWrap" class="result-export">
-          <button v-if="task.status === 'done'" type="button" class="ghost sm report-causal-link" :aria-expanded="reportCausalOpen" :aria-controls="reportCausalOpen ? reportCausalPanelId : undefined" @click="toggleReportCausal"><Icon name="layers" :size="14" />{{ reportCausalOpen ? '收起因果链' : '查看本版因果链' }}</button>
+          <button v-if="task.status === 'done'" type="button" class="ghost sm report-causal-link" :aria-expanded="reportCausalOpen" :aria-controls="reportCausalOpen ? reportCausalPanelId : undefined" @click="reportCausalOpen ? closeReportCausal() : openReportCausal()"><Icon name="layers" :size="14" />{{ reportCausalOpen ? '收起核对详情' : '查看本版因果链' }}</button>
           <button v-if="(task.status === 'done' && canAnnotate) || deliveryNotes" type="button" class="ghost sm annotate" :disabled="busy" @click="openAnnotations([DELIVERY])"><Icon name="edit" :size="14" />批注{{ deliveryNotes ? ' · ' + deliveryNotes : '' }}</button>
           <template v-if="canExport">
           <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出</button>
@@ -1138,11 +1140,15 @@ async function runScheduleAction(action) {
           </div>
         </details>
         <div v-if="task.status === 'done' && (task.hostAcceptance || reportCausalOpen)" ref="reportCausalEl" :id="reportCausalPanelId" class="report-causal-panel">
-          <p v-if="reportCausalLoading" class="detail-note" role="status">正在读取本版因果关系…</p>
-          <p v-else-if="reportCausalUnavailable" class="detail-note" role="status">{{ reportCausalUnavailable }}</p>
+          <p v-if="reportCausalLoading" class="detail-note" role="status">正在读取本版核对详情…</p>
+          <p v-else-if="reportCausalUnavailable" class="detail-note" role="status">
+            {{ reportCausalUnavailable }}
+            <button v-if="currentReportVersion && api" type="button" class="sm ghost" @click="openReportCausal(reportCausalView)">重试</button>
+          </p>
           <HostAcceptancePanel v-if="task.hostAcceptance" :acceptance="reportCausal?.acceptance || task.hostAcceptance"
             :causal-index="reportCausal?.index" :coverage-issues="reportCausal?.issues" :requirement-sources="reportCausal?.requirementSources" :requirement-claims="reportCausal?.requirementClaims"
-            :version-detail="!!reportCausal" :open-causal="!!reportCausal"
+            :version-detail="!!reportCausal" :open-causal="!!reportCausal && reportCausalView === 'graph'"
+            :load-detail="currentReportVersion && !reportCausalOpen ? openReportCausal : undefined"
             :version-id="reportCausal?.versionId || currentReportVersion?.id"
             :employee-id="employeeId" :task-id="task.id" :group-id="groupId" :api="api" />
         </div>
