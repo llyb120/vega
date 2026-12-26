@@ -8,7 +8,7 @@ import { DEFAULT_PHASE_BUDGET, type PhaseBudgetOverride } from "./config";
 import { CHROME_TOOLS, LEGACY_CHROME_TOOLS } from "./public-tools";
 import { checkLabel } from "./coding-receipt-scope";
 import { inspectDangerousGitCommand, type GitGuardHit } from "./shell-policy";
-import type { Message } from "./store";
+import type { Message, Session } from "./store";
 import type { CoverageSummary } from "./coverage";
 import { clip, Redactor, type Obj } from "./util";
 
@@ -20,6 +20,15 @@ const GIT_HEAD_KEY = "\0HEAD";
 const MAX_EVIDENCE_FILES = 40;
 
 const isBrowserToolName = (name: string) => CHROME_TOOLS.has(name) || LEGACY_CHROME_TOOLS.has(name);
+
+/** Correct the legacy frozen “close temporary tabs” instruction only where the
+ * engine actually invokes automatic phase cleanup. Do not change tab ownership,
+ * cleanup behavior, or a previously frozen system prompt. */
+export function browserTaskCleanupNotice(session: Pick<Session, "asyncCoordinator" | "taskId" | "phaseRole">, gapReviewOnly = false) {
+  if (!session.asyncCoordinator || !session.taskId || session.phaseRole !== "browser_agent" || gapReviewOnly) return "";
+  return "[宿主标签清理] 阶段正常收尾时，宿主会自动回收本阶段无需保留的自建临时标签；待续做的活跃标签、共享或固定标签以及暂停/登录待处理页面按原规则保留，整个任务结束时再按归属清理。已收齐必要证据就直接汇报，不为逐个关闭临时标签再开启模型轮次（本提示覆盖旧的收尾主动关闭要求）。仅在执行中需要腾出容量或用户明确要求关闭时主动关闭，已知互不依赖且有权关闭的多个临时标签同轮发出各自调用；不得擅自关闭其他任务或用户共享标签；用户明确要求关闭的标签仍按现有权限执行。";
+}
+
 
 export const UI_POLISH_TOOLS = new Set([
   "ui_capture_element",

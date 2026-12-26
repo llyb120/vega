@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../server/core/store";
 import { Engine } from "../server/core/engine";
+import { browserTaskCleanupNotice } from "../server/core/agent-phase";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
@@ -628,6 +629,17 @@ test("server idle browser reclaim preserves live tabs of task_wait/waiting tasks
   assert.equal(stopped, 4);
 });
 
+test("browser cleanup notice describes existing host cleanup only in eligible phases", () => {
+  const session = { asyncCoordinator: true as const, taskId: "example", phaseRole: "browser_agent" as const };
+  assert.match(browserTaskCleanupNotice(session), /宿主会自动回收本阶段无需保留的自建临时标签/);
+  assert.match(browserTaskCleanupNotice(session), /用户明确要求关闭的标签仍按现有权限执行/);
+  assert.match(browserTaskCleanupNotice(session), /共享或固定标签以及暂停\/登录待处理页面按原规则保留/);
+  assert.equal(browserTaskCleanupNotice(session,true), "");
+  assert.equal(browserTaskCleanupNotice({...session,asyncCoordinator:undefined}), "");
+  assert.equal(browserTaskCleanupNotice({...session,taskId:undefined}), "");
+  assert.equal(browserTaskCleanupNotice({...session,phaseRole:"ui_polish_agent"}), "");
+});
+
 test("async-coordinator browser_agent preserves its single active working tab across turns, closes extra ephemeral tabs, and cleans up on task done", async (t) => {
   const f = await fixture(t);
   await f.store.put("config", {
@@ -654,6 +666,8 @@ test("async-coordinator browser_agent preserves its single active working tab ac
 
   let parentTurn = 0;
   let workerTurn = 0;
+  const workerSystems = new Set<string>(), workerSchemas = new Set<string>();
+  let cleanupNotices = 0;
   f.engine.providers.chat = async (_m, _sys, _msgs, _defs, _sig, _emit, sessId) => {
     if (sessId === parent.id) {
       parentTurn++;
@@ -663,7 +677,11 @@ test("async-coordinator browser_agent preserves its single active working tab ac
       return { role: "assistant", text: "已收到回执，准备挂起定时复查。" };
     }
     workerTurn++;
+    workerSystems.add(_sys); workerSchemas.add(JSON.stringify(_defs));
+    if (_msgs.some(m=>m.text?.includes("[宿主标签清理]"))) cleanupNotices++;
     if (workerTurn === 1) {
+      assert(_msgs.some(m=>m.text?.includes("[宿主标签清理]")), "normal browser phase gets dynamic precedence over the frozen cleanup instruction");
+      assert(!_sys.includes("[宿主标签清理]"), "frozen prompt remains unchanged");
       return {
         role: "assistant",
         calls: [{ id: "o1", name: "browser_tabs", arguments: { action: "open", url: "https://temp.example.test/", view: false } }],
@@ -679,6 +697,14 @@ test("async-coordinator browser_agent preserves its single active working tab ac
   };
 
   await f.engine.run(parent.id, { role: "user", text: "帮我挂机学习课程" });
+  assert.equal(workerTurn,3,"only two opens and final reply; no model close turn");
+  assert.equal(workerSystems.size,1); assert.equal(workerSchemas.size,1);
+  assert(cleanupNotices>0);
+  const receipt = (await f.store.messages(parent.id)).find(m=>m.phaseWork?.stage);
+  const stage = receipt?.phaseWork?.stage;
+  assert(stage);
+  const workerRows=await f.store.messages(stage);
+  assert.equal(workerRows.filter(m=>m.role==="assistant").flatMap(m=>m.calls||[]).filter(c=>c.name==="browser_tabs"&&c.arguments.action==="close").length,0);
   // Extra ephemeral tab created-1 is closed immediately; active working tab created-2 stays open!
   assert.deepEqual(f.bridge.closed, ["created-1"]);
   assert(f.bridge.tabs.some((tab) => tab.tag === "created-2"), "active working tab must survive normal asyncCoordinator turn exit");
