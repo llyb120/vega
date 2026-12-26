@@ -547,6 +547,8 @@ const stages = computed(() => {
 const selectedFlowCallStage = computed(() =>
   selectedFlowCallId.value ? stages.value.find((s) => s.flowCall && (s.id === selectedFlowCallId.value || s.reviewMembers?.some(m => m.id === selectedFlowCallId.value))) || null : null,
 );
+const headerTitle = computed(() => selectedFlowCallStage.value ? `${selectedFlowCallStage.value.title}详情` : (session.value?.title || "热心市民会话记录"));
+const headerBack = computed(() => selectedFlowCallId.value ? "返回会话记录" : (props.backLabel || (props.debug ? "调试会话" : "返回工作区")));
 watch(
   () => [props.sessionId, props.revision],
   () => {
@@ -573,20 +575,25 @@ onBeforeUnmount(() => { sessionReads.cancel(); flowDetailAbort?.abort(); version
 <template>
   <PageHeader
     class="record-header"
-    :title="selectedFlowCallStage ? `${selectedFlowCallStage.title}详情` : (session?.title || '热心市民会话记录')"
+    :class="{ 'record-debug': debug && !selectedFlowCallId }"
+    :title="headerTitle"
     :subtitle="selectedFlowCallStage ? (session?.title || '只读审计记录') : (debug ? '调试会话' : (session?.phaseRole ? '阶段子记录' : '只读执行记录'))"
-    :back="selectedFlowCallId ? '返回会话记录' : (backLabel || (debug ? '调试会话' : '返回工作区'))"
+    :back="headerBack"
     @back="onHeaderBack"
   >
-    <template #title-extra><span :class="['badge', (selectedFlowCallStage ? selectedFlowCallStage.status === 'running' : running) ? 'info' : '']"><span v-if="selectedFlowCallStage ? selectedFlowCallStage.status === 'running' : running" class="dot info pulse"></span>{{ (selectedFlowCallStage ? selectedFlowCallStage.status === "running" : running) ? "执行中" : (selectedFlowCallStage ? "调用详情" : "执行记录") }}</span></template>
+    <template #back-label><span class="record-wide-label">{{ headerBack }}</span><span class="record-mobile-label">返回</span></template>
+    <template #title><span class="record-title-text" :title="headerTitle">{{ headerTitle }}</span></template>
+    <template #title-extra><span :class="['badge', 'record-status', (selectedFlowCallStage ? selectedFlowCallStage.status === 'running' : running) ? 'info' : '']"><span v-if="selectedFlowCallStage ? selectedFlowCallStage.status === 'running' : running" class="dot info pulse"></span>{{ (selectedFlowCallStage ? selectedFlowCallStage.status === "running" : running) ? "执行中" : (selectedFlowCallStage ? "调用详情" : "执行记录") }}</span></template>
     <div class="record-filters" role="group" aria-label="执行记录视图选项">
-      <button v-if="selectedFlowCallId || messages.length" type="button" class="sm" :aria-pressed="expandAll" :title="expandAll ? '收起全部过程与工具步骤' : '展开全部过程与工具步骤'" @click="toggleExpandAll">{{ expandAll ? "全部收起" : "全部展开" }}</button>
-      <button v-if="!selectedFlowCallId && messages.length" type="button" class="sm" :class="{ active: errorsOnly }" :aria-pressed="errorsOnly" :title="errorSummary || '仅显示失败/报错项'" @click="errorsOnly = !errorsOnly">仅看错误<span v-if="errorCount" class="stage-badge err">{{ errorCount }}</span></button>
-      <button v-if="stages.length > 1" type="button" class="sm" :aria-pressed="flowOpen" title="切换右侧执行流程树" aria-label="切换执行流程树" @click="flowOpen = !flowOpen"><Icon name="graph" :size="14" /><span class="hide-mobile">流程树</span><span class="stage-badge">{{ stages.length }}</span></button>
-      <button v-if="debug && !selectedFlowCallId" type="button" class="sm" :aria-pressed="raw" :aria-label="raw ? '整理视图' : '原始消息'" @click="raw = !raw"><Icon name="code" :size="14" /><span class="hide-mobile">{{ raw ? '整理视图' : '原始消息' }}</span></button>
+      <button v-if="selectedFlowCallId || messages.length" type="button" class="sm" :aria-pressed="expandAll" :aria-label="expandAll ? '全部收起' : '全部展开'" :title="expandAll ? '收起全部过程与工具步骤' : '展开全部过程与工具步骤'" @click="toggleExpandAll"><span class="record-expand-label" :data-short="expandAll ? '全收起' : '全展开'"><span>{{ expandAll ? "全部收起" : "全部展开" }}</span></span></button>
+      <button v-if="!selectedFlowCallId && messages.length" type="button" class="sm" :class="{ active: errorsOnly }" :aria-pressed="errorsOnly" :aria-label="errorCount ? `仅看错误（${errorCount}）` : '仅看错误'" :title="errorSummary || '仅显示失败/报错项'" @click="errorsOnly = !errorsOnly"><span class="record-wide-label">仅看错误</span><span class="record-mobile-label">错误</span><span v-if="errorCount" class="stage-badge err">{{ errorCount }}</span></button>
+      <button v-if="stages.length > 1" type="button" class="sm" :aria-pressed="flowOpen" title="切换右侧执行流程树" aria-label="切换执行流程树" @click="flowOpen = !flowOpen"><Icon name="graph" :size="14" class="record-detail-icon" /><span class="record-wide-label">流程树</span><span class="record-mobile-label">流程</span><span class="stage-badge">{{ stages.length }}</span></button>
+      <button v-if="debug && !selectedFlowCallId" type="button" class="sm" :aria-pressed="raw" :aria-label="raw ? '整理视图' : '原始消息'" @click="raw = !raw"><Icon name="code" :size="14" class="record-detail-icon" /><span class="record-raw-label" :data-short="raw ? '整理' : '原始'"><span>{{ raw ? '整理视图' : '原始消息' }}</span></span></button>
     </div>
-    <button v-if="debug || admin" type="button" class="sm" :disabled="exporting || !record" title="导出会话（JSON）；根会话含专家诊断，分享前请检查" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" /><span>{{ exporting ? '导出中…' : '导出' }}<span v-if="!exporting" class="hide-mobile">会话</span></span></button>
-    <button type="button" class="sm" :disabled="busy || flowCallBusy" title="刷新记录" aria-label="刷新记录" @click="onRefreshClick"><Icon name="refresh" :size="14" /><span class="hide-mobile">刷新记录</span></button>
+    <div class="record-utilities" role="group" aria-label="执行记录操作">
+      <button v-if="debug || admin" type="button" class="sm" :disabled="exporting || !record" :aria-busy="exporting" title="导出会话（JSON）；根会话含专家诊断，分享前请检查" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" :class="{ 'record-exporting-icon': exporting }" /><span v-if="exporting" class="spinner record-export-spinner" aria-hidden="true"></span><span class="record-wide-label">{{ exporting ? '导出中…' : '导出会话' }}</span><span class="record-mobile-label">导出</span></button>
+      <button type="button" class="sm" :disabled="busy || flowCallBusy" title="刷新记录" aria-label="刷新记录" @click="onRefreshClick"><Icon name="refresh" :size="14" /><span class="record-wide-label">刷新记录</span><span class="record-debug-refresh">刷新</span></button>
+    </div>
   </PageHeader>
   <div class="session-body">
     <section
@@ -750,7 +757,14 @@ onBeforeUnmount(() => { sessionReads.cancel(); flowDetailAbort?.abort(); version
   </div>
 </template>
 <style scoped>
-.record-filters { display: contents; }
+/* Preserve the desktop action row and intrinsic title spacing. A shrinking
+   title span makes long text ellipsis independently of its status badge. */
+.record-filters, .record-utilities { display: contents; }
+.record-title-text {
+  display: block; flex: 0 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.record-mobile-label, .record-debug-refresh, .record-export-spinner { display: none; }
 .session-body { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .employee-session { flex: 1; min-width: 0; padding: 20px 24px; background: var(--surface); overflow-anchor: none; }
 .session-inner { max-width: var(--read-w, 760px); width: 100%; margin: 0 auto; }
@@ -776,16 +790,54 @@ button.sm.active { border-color: var(--danger-border); background: var(--danger-
 }
 @media (max-width: 767px) {
   .employee-session { padding: 12px; }
-  /* Keep navigation/title on the first row. Only the view options scroll;
-     export and refresh remain visible even with the flow panel open. */
-  .record-header { flex-wrap: wrap; row-gap: 4px; }
-  .record-header :deep(.actions) { flex: 1 0 100%; min-width: 0; gap: 6px; }
-  .record-filters {
-    display: flex; align-items: center; gap: 6px; flex: 1 1 0; min-width: 0;
-    overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin;
-    padding: 2px; scroll-padding-inline: 2px;
+  .record-header :deep(.actions) { flex: 1 0 100%; }
+}
+@media (max-width: 767px), (max-width: 1023px) and (max-height: 500px) {
+  .record-header { flex-wrap: wrap; gap: 3px 6px; }
+  .record-header :deep(.page-back) {
+    margin-left: 0; padding-inline: 4px; gap: 3px; min-height: 36px;
   }
-  .record-filters > button, .record-header :deep(.actions > button) { flex: none; }
+  .record-header :deep(.page-title) { flex: 1 1 0; min-width: 0; }
+  .record-header :deep(.page-title h2) { gap: 4px; }
+  .record-title-text { flex: 1 1 auto; }
+  /* The subtitle already identifies the record kind. Only live status needs
+     a second badge beside the constrained title. */
+  .record-status:not(.info) { display: none; }
+  .record-wide-label, .record-detail-icon, .record-exporting-icon { display: none; }
+  .record-mobile-label { display: inline; }
+  /* Retain the original command text and explicit aria-label, shortening
+     only its visual presentation. */
+  .record-raw-label > span { display: none; }
+  .record-raw-label::after { content: attr(data-short); }
+  /* Keep the narrow toolbar's width stable while the export precheck runs. */
+  .record-export-spinner { display: inline-block; width: 14px; height: 14px; flex: none; }
+  /* All view controls participate in one wrapping row instead of competing
+     with fixed actions inside a clipped horizontal scroller. Keep the
+     adjacent export/refresh pair together, even if debug actions wrap. */
+  .record-header :deep(.actions) {
+    flex-wrap: wrap; min-width: 0; max-width: 100%; gap: 4px;
+  }
+  .record-utilities {
+    display: flex; align-items: center; flex: none; gap: 4px; margin-left: auto;
+  }
+  .record-filters > button, .record-utilities > button {
+    flex: none; min-width: 36px; min-height: 36px; height: 36px;
+    padding-inline: 6px; gap: 4px;
+  }
+  @media (pointer: coarse) {
+    .record-filters > button, .record-utilities > button { min-width: 40px; min-height: 40px; height: 40px; }
+  }
+}
+@media (max-width: 359px) {
+  .record-expand-label > span { display: none; }
+  .record-expand-label::after { content: attr(data-short); }
+  /* Six debug actions need two touch-target rows on the smallest phones.
+     Balance them rather than leaving a lone utility group on an empty row. */
+  .record-header.record-debug :deep(.actions) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: stretch; }
+  .record-header.record-debug .record-utilities { display: contents; }
+  .record-header.record-debug .record-filters > button,
+  .record-header.record-debug .record-utilities > button { width: 100%; }
+  .record-header.record-debug .record-debug-refresh { display: inline; }
 }
 @media (max-width: 600px) { .debug-metadata { grid-template-columns: 1fr; gap: 5px; } }
 </style>
