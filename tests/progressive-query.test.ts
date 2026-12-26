@@ -1,5 +1,6 @@
 import { buildPhaseContextBrief } from "../server/core/phase-context";
 import { HostDeliveryGate } from "../server/core/host-delivery-gate";
+import { ensureTaskRequirementSet } from "../server/core/task-requirements";
 import { Redactor } from "../server/core/util";
 import { readAdvisorPacket, readVerifierPacket } from "./advisor-packet-fixture";
 import { test, type TestContext } from "node:test";
@@ -14,7 +15,7 @@ import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { employeeTools, type ToolContext } from "../server/core/public-tools";
-import { queryAuthority, queryEffort, progressiveQueryProfile, activeProgressiveQuery, supportsProgressiveQuery, QUERY_SOFT_CHECK } from "../server/core/progressive-query";
+import { queryAuthority, queryEffort, progressiveQueryProfile, activeProgressiveQuery, supportsProgressiveQuery, QUERY_SOFT_CHECK, QUERY_PHASE_SCOPE_GUIDE } from "../server/core/progressive-query";
 import { botDialog, changeShare } from "../server/core/bot-sharing";
 import { fixturePacket, fixtureReview } from "./model-text-fixture";
 
@@ -79,6 +80,7 @@ test("default off is opt-in only; legacy tool serialization unchanged and no exp
   engine.providers.chat=async(_m,system,rows,defs)=>{
     systems.add(system); schemas.add(JSON.stringify(defs)); turns++;
     assert(!rows.some(row=>row.text?.includes("渐进式查询执行")));
+    assert(!rows.some(row=>row.text?.includes("重复解析静态 HTML")));
     assert(!defs.find(d=>d.name==="task_progress")?.parameters.properties.queryEffort);
     return complete();
   };
@@ -112,6 +114,7 @@ test("simple private query uses actual source, real observation and immediate fi
     const context=rows.map(r=>r.text||"").join("\n");
     assert.match(context,/当前任务对应的用户原话："查询样本当前值"/);
     assert.match(context,/新增调查建议或推测不视为用户要求的验收项/);
+    assert.match(context,/已委派浏览器专家核查同一目标时，主控不要再用 bash\/curl 抓取相同页面/);
     if(++main===1) return call("read","read",{path:join(dir,"fixture/value.txt")});
     assert.equal(main,2);
     assert.match(context,/当前值：25/);
@@ -305,12 +308,64 @@ test("stage expert sees scoped authority only for opted-in current frame; disabl
   const read=rows.find(row=>row.name==="read"&&!row.error)!;
   assert(read&&read.seq);
   const scoped=await buildPhaseContextBrief(store,session.id,{role:"browser_agent",task});
-  assert.match(scoped,/当前任务范围（仅作背景；本阶段只核验主控实际派发的事项）/);
+  assert.match(scoped,/当前任务范围（主控分工不得扩大原始范围）/);
+  assert(scoped.includes(QUERY_PHASE_SCOPE_GUIDE));
   assert.match(scoped,/当前任务对应的用户原话："只查询当前源声明"/);
   assert.match(scoped,/新增调查建议或推测不视为用户要求的验收项/);
+  const noSource=await buildPhaseContextBrief(store,session.id,{role:"browser_agent",task:{...task,querySource:undefined}});
+  assert(noSource.includes(QUERY_PHASE_SCOPE_GUIDE));
+  assert.match(noSource,/按当前任务记录，不推断未取得的对话原文/);
+  assert.match(noSource,/查询当前源声明并全面检查其他模块/);
+  assert.doesNotMatch(noSource,/当前任务对应的用户原话/);
+  const gap=await buildPhaseContextBrief(store,session.id,{role:"browser_agent",task,gapReviewOnly:true});
+  assert(!gap.includes(QUERY_PHASE_SCOPE_GUIDE));
+  assert.match(gap,/当前任务范围（仅作背景；本阶段只核验主控实际派发的事项）/);
+  const nonBrowser=await buildPhaseContextBrief(store,session.id,{role:"ui_polish_agent",task});
+  assert(!nonBrowser.includes(QUERY_PHASE_SCOPE_GUIDE));
   await settings(false);
   const legacy=await buildPhaseContextBrief(store,session.id,{role:"browser_agent",task});
   assert.match(legacy,/## 原始任务目标/);assert.doesNotMatch(legacy,/当前任务对应的用户原话/);
+  assert(!legacy.includes(QUERY_PHASE_SCOPE_GUIDE));
+  const oldFlag=await buildPhaseContextBrief(store,session.id,{role:"browser_agent",task:{...task,progressiveQueryV1:undefined}});
+  assert.equal(legacy,oldFlag);
+});
+
+test("long active expert context preserves latest actual supplement and fixed requirements before any clipped original scope",async t=>{
+  const {engine,settings,dispatch,run,store,emp}=await fixture(t);
+  await settings(true);
+  const mandatory = "请逐项核查以下2项问题：\n1. 甲站的当前价格\n2. 乙站的真实档位";
+  const original = mandatory + "\n\n" + "背景信息，仅供实际核查时参考。".repeat(1700);
+  assert(original.length>16000);
+  const [job]=(await dispatch(original,[{instructions:mandatory + "\n\n建议也可查看历史，不是用户新授权。",workKind:"general"}])).tasks;
+  let main=0;
+  const latest="最新补充：只看当前版本，甲站价格和乙站档位都要查，不许把任何一项降为可选。";
+  engine.providers.chat=async()=>{
+    if(++main===1)return call("progress","task_progress",{message:"准备核对两个必达项"});
+    if(main===2){
+      await emp.control({action:"resume",id:job.id,text:latest},undefined,true,undefined,actor);
+      return call("old","task_progress",{message:"旧范围，需刷新"});
+    }
+    assert(main<7);
+    return call("wait","task_ask_user",{question:"两个必达项的资料尚需确认，请确认访问入口。"});
+  };
+  const task=await run(job.id);assert.equal(task.status,"waiting");
+  const root=(await store.session(task.workSession!))!;
+  const req=await ensureTaskRequirementSet(store,root,task);
+  assert.equal(req?.items.length,2);
+  const scoped=await buildPhaseContextBrief(store,root.id,{role:"browser_agent",task});
+  assert(scoped.length<=16000);assert(scoped.includes(QUERY_PHASE_SCOPE_GUIDE));
+  assert(scoped.includes(latest),"新补充必须优先进入有界专家上下文");
+  assert.match(scoped,/宿主固定核查范围/);
+  for(const item of req!.items)assert(scoped.includes(item.id),"每个已登记必达项保留");
+  assert(scoped.indexOf(latest)<scoped.indexOf("当前任务范围"));
+  assert(scoped.indexOf(req!.items[0].id)<scoped.indexOf("当前任务范围"));
+  assert.match(scoped,/任务共享上下文已截断/);
+  assert.match(scoped,/不据截断摘录缩减范围/);
+  assert.match(scoped,/最新有效用户补充优先，明确改变的旧要求不再沿用，未变更的用户要求、当前任务及登记必达项保留/);
+  await settings(false);
+  const disabled=await buildPhaseContextBrief(store,root.id,{role:"browser_agent",task});
+  const oldFlag=await buildPhaseContextBrief(store,root.id,{role:"browser_agent",task:{...task,progressiveQueryV1:undefined}});
+  assert.equal(disabled,oldFlag);assert(!disabled.includes(QUERY_PHASE_SCOPE_GUIDE));
 });
 
 test("dispatch switch persists across real independent user turns and provider-cache restart; no source-text spoof",async t=>{

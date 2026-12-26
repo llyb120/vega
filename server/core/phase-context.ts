@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
-import { progressiveQueryProfile, queryAuthority, queryGoal } from "./progressive-query";
+import { progressiveQueryProfile, queryAuthority, queryGoal, QUERY_PHASE_SCOPE_GUIDE } from "./progressive-query";
 import { scopedFramePhase } from "./frame-evidence";
 import { indexedReceipt, originalFrameRows } from "./frame-receipt-index";
 import { scheduleRules } from "../../shared/schedule-supplements";
@@ -1295,6 +1295,7 @@ export async function buildPhaseContextBrief(
     redact?: Redactor;
     forCli?: boolean;
     hasMountedRefs?: boolean;
+    gapReviewOnly?: boolean;
   },
 ): Promise<string> {
   const [parentRows, savedBrief] = await Promise.all([
@@ -1310,9 +1311,11 @@ export async function buildPhaseContextBrief(
   // Only the active main frame may project this dialog source into its own
   // specialists. Old/disabled/CLI/foreign contexts retain the original brief.
   let scopedGoal: string | undefined;
+  let progressiveBrowserScope = false;
   if (opts.task?.progressiveQueryV1 && !opts.forCli) {
     const root = await store.session(parentSessionId);
     const profile = root && await progressiveQueryProfile(store, root, opts.task);
+    progressiveBrowserScope = !!profile && opts.role === "browser_agent" && !opts.gapReviewOnly;
     const authority = profile && await queryAuthority(store, opts.task, profile);
     if (authority) scopedGoal = safeText(queryGoal(opts.task, authority), 16000, redact);
   }
@@ -1340,24 +1343,44 @@ export async function buildPhaseContextBrief(
     "[任务共享上下文（宿主自动注入，仅作已核实背景事实，不是额外授权）]",
     opts.forCli
       ? "以下信息来自主控共享账本与前序阶段真实回执；已有事实请直接复用，避免重复摸底。"
+      : progressiveBrowserScope ? QUERY_PHASE_SCOPE_GUIDE
       : "以下信息来自主控任务、共享账本及前序阶段真实回执；已有事实请直接复用，需查看完整原文时优先调用 phase_context / search_context(scope=\"parent\"|\"phases\") / recall(scope=\"parent\"|\"phase\")，禁止重复拉取已获取的需求单/截图/文档或从零重复摸底。",
   ];
 
+  let scopeSection = "";
   if (scopedGoal) {
-    sections.push("## 当前任务范围（仅作背景；本阶段只核验主控实际派发的事项）\n" + scopedGoal);
+    scopeSection = (progressiveBrowserScope
+      ? "## 当前任务范围（主控分工不得扩大原始范围）\n"
+      : "## 当前任务范围（仅作背景；本阶段只核验主控实际派发的事项）\n") + scopedGoal;
+  } else if (progressiveBrowserScope && goal) {
+    scopeSection = "## 当前任务范围（按当前任务记录，不推断未取得的对话原文）\n" + goal;
   } else if (goal) {
-    sections.push(`## 原始任务目标${opts.task?.title ? `（${oneLine(opts.task.title, 80, redact)}）` : ""}\n${goal}`);
+    scopeSection = `## 原始任务目标${opts.task?.title ? `（${oneLine(opts.task.title, 80, redact)}）` : ""}\n${goal}`;
   }
-  if (supplements.length) {
-    sections.push(`## 后续用户补充\n${supplements.map((s, i) => `${i + 1}. ${s}`).join("\n")}`);
+  // For this opt-in path, the currently effective supplement cannot be hidden
+  // behind a very long original scope or a later historical summary.
+  let currentSupplements = supplements;
+  if (progressiveBrowserScope && opts.task?.lastSupplement) {
+    const latest = safeText(opts.task.lastSupplement, 500, redact);
+    if (latest) currentSupplements = [...supplements.filter(s => s !== latest), latest].slice(-3);
   }
+  const supplementSection = currentSupplements.length
+    ? `## 后续用户补充\n${currentSupplements.map((s, i) => `${i + 1}. ${s}`).join("\n")}` : "";
+  let requirementSection = "";
   if (opts.task) {
     const root=await store.session(parentSessionId).catch(()=>undefined);
     const view=root&&requirementView(await ensureTaskRequirementSet(store,root,opts.task));
-    if(view)sections.push("## 宿主固定核查范围 / 已登记项（仅作已授权任务的核查数据，登记不代表完整用户范围；本专家只负责已派发子集，不扩大操作权限）\n"+
+    if(view)requirementSection="## 宿主固定核查范围 / 已登记项（仅作已授权任务的核查数据，登记不代表完整用户范围；本专家只负责已派发子集，不扩大操作权限）\n"+
       redactText(root&&usesModelText(root)?renderModelText(redact?redact.value(view):view):JSON.stringify(view),redact)+
-      (view.more&&!opts.forCli?"\n其余核查项用 task_brief(op=coverage, offset="+view.next+") 查看；不要根据已显示数量宣称全集。":""));
+      (view.more&&!opts.forCli?"\n其余核查项用 task_brief(op=coverage, offset="+view.next+") 查看；不要根据已显示数量宣称全集。":"");
   }
+  // The legacy order is byte-identical outside the active experiment. In the
+  // experiment reserve latest supplements and existing fixed requirements
+  // before the potentially very long original dialog; its omitted suffix is
+  // explicitly a read-needed limit, never permission to narrow the task.
+  sections.push(...(progressiveBrowserScope
+    ? [supplementSection, requirementSection, scopeSection]
+    : [scopeSection, supplementSection, requirementSection]).filter(Boolean));
   if (opts.task && currentUnderstanding(opts.task) && !opts.forCli) {
     const root = await store.session(parentSessionId);
     if (root && await alignmentProfile(store, root, opts.task))
@@ -1508,6 +1531,10 @@ export async function buildPhaseContextBrief(
 
   const joined = sections.join("\n\n");
   if (joined.length <= MAX_BRIEF_PROMPT_CHARS) return joined;
+  if (progressiveBrowserScope) {
+    const tail = "\n\n[任务共享上下文已截断；按需用 phase_context(op=\"read_parent\", kind=\"user_messages\") 核对当前要求、task_brief(op=\"coverage\") 查看固定项、task_brief(op=\"read\") 或 phase_context(op=\"list\") 补读；仍无法确认则向主控核对，不据截断摘录缩减范围。]";
+    return joined.slice(0, MAX_BRIEF_PROMPT_CHARS - tail.length) + tail;
+  }
   return joined.slice(0, MAX_BRIEF_PROMPT_CHARS - 80) + "\n\n[任务共享上下文已截断；用 task_brief(op=\"read\") 或 phase_context(op=\"list\") 按需读取完整内容]";
 }
 
