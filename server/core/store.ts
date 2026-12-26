@@ -183,6 +183,9 @@ export type TaskInputProjection = {
 };
 
 export type Message = {
+  /** Host-only markers for a DM sent from Vega and a tool's reviewable settings receipt. */
+  webControl?: boolean;
+  vegaControl?: import("./vega-control").ControlCard;
   /** Host-selected visual for this assistant reply. Not a file or model input. */
   sticker?: import("../../shared/employee-stickers").ChatSticker;
   /** Validated 2–3 short bubble segments for casual private chat replies; canonical `text` remains authoritative. */
@@ -2237,22 +2240,31 @@ export class Store {
           updatedAt: now,
           taskNoticeId: noticeId,
         };
-        await this.run("UPDATE messages SET data=? WHERE session=? AND seq=?", JSON.stringify(row), key, existing.seq);
-        await this.run("UPDATE sessions SET updated=? WHERE id=?", now, key);
-        const prev = (await this.object<MessageUpdatesRecord>(MSG_UPDATES_KIND, key)) || { rev: 0, entries: [] };
-        const rev = (Number.isSafeInteger(prev.rev) ? prev.rev : 0) + 1;
-        const entries = [
-          ...(Array.isArray(prev.entries) ? prev.entries.filter((e) => e.seq !== existing.seq) : []),
-          { seq: existing.seq, rev },
-        ].slice(-64);
-        await this.save(MSG_UPDATES_KIND, key, { rev, entries });
-        this.rowCache.delete(key);
-        this.afterCommit(() => this.rowCache.delete(key));
+        await this.persistMessageUpdate(key, existing.seq, row, now);
         return { row, updated: true };
       }
       const row = await this.append(key, { ...next, taskNoticeId: noticeId });
       return { row, updated: false };
     });
+  }
+  async updateControlReceipt(key: string, row: Message) {
+    assert(this.db.inTransaction && row.seq && row.role === "tool" && row.name === "vega_control" && row.vegaControl,
+      "Invalid settings receipt");
+    const now = Date.now();
+    await this.persistMessageUpdate(key, row.seq, { ...row, updatedAt: now }, now);
+  }
+  private async persistMessageUpdate(key: string, seq: number, row: Message, now: number) {
+    await this.run("UPDATE messages SET data=? WHERE session=? AND seq=?", JSON.stringify(row), key, seq);
+    await this.run("UPDATE sessions SET updated=? WHERE id=?", now, key);
+    const prev = (await this.object<MessageUpdatesRecord>(MSG_UPDATES_KIND, key)) || { rev: 0, entries: [] };
+    const rev = (Number.isSafeInteger(prev.rev) ? prev.rev : 0) + 1;
+    const entries = [
+      ...(Array.isArray(prev.entries) ? prev.entries.filter((e) => e.seq !== seq) : []),
+      { seq: seq, rev },
+    ].slice(-64);
+    await this.save(MSG_UPDATES_KIND, key, { rev, entries });
+    this.rowCache.delete(key);
+    this.afterCommit(() => this.rowCache.delete(key));
   }
   private messageIndex(m: Message) {
     if (m.role === "assistant" && m.taskNoticeId) return ["$task-notice", m.taskNoticeId];

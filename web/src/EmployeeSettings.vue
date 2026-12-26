@@ -1,5 +1,7 @@
 <script setup vapor>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import PrincipleEditor from "./PrincipleEditor.vue";
+import { mergePrinciples, principleItems, principleIssue, samePrinciples } from "../../shared/work-principles";
 import Icon from "./Icon.vue";
 import EmployeeAvatarPicker from "./EmployeeAvatarPicker.vue";
 import {
@@ -26,7 +28,13 @@ const experimentalProgressiveQuery = ref(false);
 const progressiveEnabled = (emp) => emp?.experimentalProgressiveQuery === true;
 let lastSyncedProgressive = false;
 const draftName = ref("");
-const draftInstruction = ref("");
+let lastSyncedName = "";
+const draftInstruction = ref([]), savedInstruction = ref([]);
+const instructionDirty = computed(() => !samePrinciples(draftInstruction.value, savedInstruction.value));
+function syncInstruction() {
+  savedInstruction.value = principleItems(props.employee?.instruction, props.employee?.instructionItems);
+  draftInstruction.value = savedInstruction.value;
+}
 const leaveConfirm = ref(false);
 let savedRef = null;
 
@@ -58,8 +66,8 @@ function syncFromProp() {
   experimentalAlignment.value = lastSyncedAlignment;
   lastSyncedProgressive = progressiveEnabled(props.employee);
   experimentalProgressiveQuery.value = lastSyncedProgressive;
-  draftName.value = props.employee?.name ?? "";
-  draftInstruction.value = props.employee?.instruction ?? "";
+  draftName.value = lastSyncedName = props.employee?.name ?? "";
+  syncInstruction();
   leaveConfirm.value = false;
 }
 
@@ -75,7 +83,7 @@ const dirty = computed(() =>
   experimentalAlignment.value !== alignmentEnabled(props.employee) ||
   experimentalProgressiveQuery.value !== progressiveEnabled(props.employee) ||
   draftName.value !== (props.employee?.name ?? "") ||
-  draftInstruction.value !== (props.employee?.instruction ?? ""),
+  instructionDirty.value,
 );
 
 const sleepScheduleDirty = computed(() => {
@@ -175,13 +183,16 @@ watch(() => props.employee?.id, () => {
 }, { immediate: true });
 
 watch(
-  () => [props.employee, props.employee?.name, props.employee?.instruction, props.employee?.experimentalAlignment, props.employee?.experimentalProgressiveQuery],
+  () => [props.employee, props.employee?.name, props.employee?.instruction, props.employee?.instructionItems, props.employee?.experimentalAlignment, props.employee?.experimentalProgressiveQuery],
   ([emp]) => {
     if ((savedRef && emp !== savedRef) || !dirty.value) {
       savedRef = null;
       syncFromProp();
       return;
     }
+    if (draftName.value === lastSyncedName) draftName.value = emp?.name ?? "";
+    lastSyncedName = emp?.name ?? "";
+    if (!instructionDirty.value) syncInstruction();
     if (experimentalAlignment.value === lastSyncedAlignment) {
       experimentalAlignment.value = alignmentEnabled(emp);
     }
@@ -210,37 +221,27 @@ watch(
   },
 );
 
+// Failed saves must not cause a later unrelated refresh to replace the user's draft.
+watch(() => props.saving, saving => { if (!saving) savedRef = null; }, { flush: "post" });
 watch(dirty, (val) => {
   if (!val) leaveConfirm.value = false;
   emit("dirty", val);
 }, { immediate: true });
 
 function onSave() {
-  if (props.saving) return;
+  if (props.saving || principleIssue(draftInstruction.value)) return;
   leaveConfirm.value = false;
-  const payload = { name: draftName.value, instruction: draftInstruction.value };
+  const payload = { name: draftName.value };
+  if (instructionDirty.value) Object.assign(payload, {
+    instruction: mergePrinciples(draftInstruction.value), instructionItems: draftInstruction.value,
+    expectedInstructionItems: savedInstruction.value,
+  });
   if (experimentalAlignment.value !== alignmentEnabled(props.employee))
     payload.experimentalAlignment = experimentalAlignment.value;
   if (experimentalProgressiveQuery.value !== progressiveEnabled(props.employee))
     payload.experimentalProgressiveQuery = experimentalProgressiveQuery.value;
-  const emp = props.employee;
-  const prevName = emp?.name;
-  const prevInstruction = emp?.instruction;
-  savedRef = emp;
-  // Synchronously pass through for backward compatibility with legacy App.vue handler,
-  // then immediately restore so props/header are never mutated while in-flight or on error.
-  if (emp) {
-    emp.name = payload.name;
-    emp.instruction = payload.instruction;
-  }
-  try {
-    emit("save", payload);
-  } finally {
-    if (emp) {
-      emp.name = prevName;
-      emp.instruction = prevInstruction;
-    }
-  }
+  savedRef = props.employee;
+  emit("save", payload);
 }
 
 function onSaveSleepSchedule() {
@@ -298,7 +299,7 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
           <div class="card-head"><h3>热心市民资料 <span v-if="dirty" class="dirty-badge">未保存</span></h3><p class="hint">专属工作原则仅适用于这位热心市民，会补充在公共工作原则之后，不会替换或隐藏公共内容。保存后，续做、重新派发和新任务均使用当前原则。</p></div>
           <div class="form-grid">
             <label>姓名<input v-model="draftName" maxlength="80" required /></label>
-            <label>私有工作原则<textarea v-model="draftInstruction" rows="6" maxlength="8000" placeholder="例如：负责项目开发，先检查现有实现，完成后验证并汇报结果。"></textarea></label>
+            <div><h3>私有工作原则</h3><PrincipleEditor v-model="draftInstruction" :disabled="saving" /></div>
           </div>
           <div class="alignment-choice">
             <label><input type="checkbox" v-model="experimentalAlignment" :disabled="saving" /> 渐进式需求对齐 <span>实验功能</span></label>
@@ -317,10 +318,10 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
               <button type="button" class="sm danger-text" @click="confirmLeave">放弃并返回</button>
             </div>
           </div>
-          <div class="actions end form-actions">
+          <div class="actions end form-actions" :class="{ sticky: instructionDirty }">
             <button type="button" class="ghost" @click="onCancel">返回对话</button>
             <button v-if="dirty" type="button" class="ghost" :disabled="saving" @click="syncFromProp">重置</button>
-            <button class="primary" :disabled="saving || !dirty">{{ saving ? '保存中…' : '保存修改' }}</button>
+            <button class="primary" :disabled="saving || !dirty || !!principleIssue(draftInstruction)">{{ saving ? '保存中…' : '保存修改' }}</button>
           </div>
         </form>
         <section class="card sleep-card" :class="{ active: !!employee.sleeping }">
@@ -446,14 +447,16 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
 .alignment-choice input { width:16px; height:16px; margin:0; }
 .alignment-choice p { margin:6px 0 0; line-height:1.6; }
 .alignment-choice:not(.delivery-review-choice) label span { font-size:11px; font-weight:500; color:var(--accent); border:1px solid currentColor; border-radius:5px; padding:1px 5px; }
+.settings-page { container-type: inline-size; }
 .settings-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(300px, 1fr); gap: 16px; align-items: start; max-width: 1100px; }
-.main-col, .side { display: grid; gap: 16px; }
+.main-col, .side { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .main-col > .card + .card, .side > .card + .card { margin-top: 0; }
 .card-head { display: grid; gap: 2px; margin-bottom: 14px; }
 .card-head h3 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 14px; }
 .dirty-badge { padding: 1px 7px; border-radius: 999px; background: var(--warn-soft); color: var(--warn); font-size: 11px; font-weight: 500; }
 .unsaved-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 12px; padding: 8px 12px; border: 1px solid var(--warn-border); border-radius: var(--r-md); background: var(--warn-soft); color: var(--warn); font-size: 12px; }
 .unsaved-actions { display: flex; align-items: center; gap: 6px; }
+.form-actions.sticky { position: sticky; bottom: 0; z-index: 1; background: var(--surface); padding-block: 10px; margin-bottom: -10px; }
 .form-actions { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
 .sleep-card { display: grid; gap: 14px; }
 .sleep-card.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 35%, var(--surface)); }
@@ -492,6 +495,11 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
 .danger-zone { border-color: var(--danger-border); }
 .danger-zone h3 { color: var(--danger); }
 .danger-actions { display: grid; gap: 8px; }
+@container (max-width: 720px) {
+  .settings-grid { grid-template-columns: minmax(0, 1fr); }
+  .profile, .form-grid { min-width: 0; }
+  .form-actions, .sleep-row, .card-head { flex-wrap: wrap; }
+}
 @media (max-width: 1023px) { .settings-grid { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 639px) {
   .sleep-row { flex-direction: column; align-items: flex-start; }

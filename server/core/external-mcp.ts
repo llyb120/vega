@@ -118,6 +118,30 @@ async function assertBindings(engine: Engine, user: User, employees: string[], g
   }
 }
 
+export async function externalMcpControls(store: Store, ownerId: string) {
+  return (await store.objects<ExternalMcpRecord>(KIND))
+    .filter(item => item.ownerId === ownerId && item.tokenHash)
+    .map(({ id, name, enabled, updatedAt }) => ({ id, name, enabled, updatedAt }));
+}
+
+export async function updateExternalMcp(engine: Engine, user: User, configId: string, body: Obj) {
+  const store = engine.store;
+  return await store.transaction(async () => {
+    const current = await owned(store, user.id, configId);
+    if (body.name !== undefined) current.name = configName(body.name);
+    if (body.enabled !== undefined) current.enabled = flag(body.enabled, current.enabled);
+    if (body.employees !== undefined || body.groups !== undefined) {
+      current.employees = body.employees === undefined ? current.employees : idList(body.employees, "热心市民");
+      current.groups = body.groups === undefined ? current.groups : idList(body.groups, "群聊");
+      await assertBindings(engine, user, current.employees, current.groups);
+    }
+    check(body.name !== undefined || body.enabled !== undefined || body.employees !== undefined || body.groups !== undefined, 400, "没有要修改的内容");
+    current.updatedAt = Date.now();
+    await store.save(KIND, current.id, current);
+    return current;
+  });
+}
+
 export async function externalMcpApi(engine: Engine, user: User, method: string, path: string[], body: Obj, origin: string) {
   const store = engine.store;
   if (!path.length && method === "GET") {
@@ -169,20 +193,7 @@ export async function externalMcpApi(engine: Engine, user: User, method: string,
     return { config: toPublic(record, origin) };
   }
   if (path.length === 2 && path[1] === "update" && method === "POST") {
-    const record = await store.transaction(async () => {
-      const current = await owned(store, user.id, path[0]);
-      if (body.name !== undefined) current.name = configName(body.name);
-      if (body.enabled !== undefined) current.enabled = flag(body.enabled, current.enabled);
-      if (body.employees !== undefined || body.groups !== undefined) {
-        current.employees = body.employees === undefined ? current.employees : idList(body.employees, "热心市民");
-        current.groups = body.groups === undefined ? current.groups : idList(body.groups, "群聊");
-        await assertBindings(engine, user, current.employees, current.groups);
-      }
-      check(body.name !== undefined || body.enabled !== undefined || body.employees !== undefined || body.groups !== undefined, 400, "没有要修改的内容");
-      current.updatedAt = Date.now();
-      await store.save(KIND, current.id, current);
-      return current;
-    });
+    const record = await updateExternalMcp(engine, user, path[0], body);
     return { config: toPublic(record, origin) };
   }
   if (path.length === 2 && path[1] === "delete" && method === "POST") {

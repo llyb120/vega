@@ -3,6 +3,7 @@ import { archivePage, dialogTimeline, dialogTint } from "./dialog-timeline.js";
 import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, nextTick } from "vue";
 import { liveRead, retryRead } from "./live-read.js";
 import { createChatTailProbe, classifyChatHead } from "./chat-tail.js";
+import VegaControlCard from "./VegaControlCard.vue";
 import ChatMessage from "./ChatMessage.vue";
 import CredentialAssistForm from "./CredentialAssistForm.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
@@ -59,6 +60,8 @@ const activeTag = ref(props.tag || "");
 const canSetTag = computed(() => props.canManage && !props.readonly && !props.shared);
 const slashCommands = computed(() => [
   ...DEFAULT_SLASH_COMMANDS,
+  { id: "settings", name: "settings", command: "/settings", label: "/settings",
+    description: "用对话调整 Vega 设置和工作原则", insert: "帮我调整 Vega 设置，" },
   {
     id: "tag", name: "tag", command: "/tag", label: "/tag",
     description: canSetTag.value ? "设置 Bot 共享的新任务标签，clear 清除" : "查看 Bot 原主人设置的新任务标签",
@@ -66,7 +69,7 @@ const slashCommands = computed(() => [
   },
 ]);
 watch(() => props.tag, value => { activeTag.value = value || ""; });
-const emit = defineEmits(["received", "chat-session", "task", "exit-topic", "open-settings", "wake", "credential-submitted"]);
+const emit = defineEmits(["received", "chat-session", "task", "exit-topic", "open-settings", "open-control", "wake", "credential-submitted"]);
 
 const messages = shallowRef([]);
 const olderReferences = shallowRef([]);
@@ -1848,6 +1851,7 @@ function getEmployeeScroll(key) {
             <div v-if="!readonly" class="welcome-prompts">
               <button type="button" @click="draft = '帮我处理一项工作：'; input?.focus()"><Icon name="plus" :size="15" />交代新工作</button>
               <button type="button" @click="draft = '目前有哪些任务需要我处理？'; input?.focus()"><Icon name="tasks" :size="15" />看看工作进度</button>
+              <button type="button" @click="draft = '我可以直接在对话里调整哪些 Vega 设置？'; input?.focus()"><Icon name="settings" :size="15" />调整 Vega 设置</button>
             </div>
           </div>
           <p v-if="inTopic && topicState.loaded && !switchingTopic && !displayed.length && !outbox.length && !running" class="chat-notice topic-empty">还没有关联对话，可以直接在此围绕该任务讨论或补充。</p>
@@ -1855,7 +1859,10 @@ function getEmployeeScroll(key) {
           <div ref="listEl" class="chat-list">
             <div v-for="row in renderedRows" :key="row.key" class="chat-row" :data-v-key="row.key">
               <p v-if="newAt > 0 && row.index === newAt" :class="markGone ? 'chat-new gone' : 'chat-new'" role="separator" aria-label="新消息"><span>新</span></p>
-              <p v-if="row.message.notice" class="chat-notice" :data-message-seq="row.message.seq">{{ row.message.text }}</p>
+              <VegaControlCard v-if="row.message.vegaControl && !row.message.archiveRow" :api="api" :employee-id="employeeId" :message="row.message"
+                :readonly="readonly || row.message.vegaControl.actor !== userId || row.message.vegaControl.session !== artifactSession"
+                @open="emit('open-control', $event)" @changed="refresh(undefined, true, undefined, true)" />
+              <p v-else-if="row.message.notice" class="chat-notice" :data-message-seq="row.message.seq">{{ row.message.text }}</p>
               <ChatMessage
                 v-else-if="row.message.archiveRow"
                 :message="row.message"

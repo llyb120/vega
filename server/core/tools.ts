@@ -152,6 +152,7 @@ import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
 import { omitPlaceholders } from "./tool-args";
 import { cleanCheckoutKey, observeGit, shellLocation } from "./coding-receipt-scope";
 import { normalizeCompletionCoverage } from "./coverage-submission";
+import { controlTool, runVegaControl } from "./vega-control";
 import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type Internal, type ToolContext } from "./public-tools";
 import type { Session, Call, Message } from "./store";
 import { resolveAnnotationRegion } from "./artifact-annotations";
@@ -447,6 +448,8 @@ const taskNotRunningOutcome = (status?: string): Outcome => ({
 });
 
 export type Outcome = {
+  vegaControl?: Message["vegaControl"];
+  topicTaskId?: string;
   acpRejected?: Message["acpRejected"];
   shellEvidence?: Pick<NonNullable<Message["commandReceipt"]>,"scope"|"git">;
   codingAdvice?: Message["codingAdvice"];
@@ -1024,6 +1027,7 @@ export class Tools {
     const availability = this.availabilityRule();
     if (availability) parts.push(availability);
     if (ctx.kind === "normal" && names.has("employee_status")) parts.push(NORMAL_SESSION_EMPLOYEE_RULES);
+    if (names.has("vega_control")) parts.push("用户要查看或调整 Vega 自身设置、工作原则时，直接用 vega_control，不派单、不写入记忆。只按当前用户的明确请求生成改动，确认卡待用户点击时不可声称已生效。只查询时不生成改动。旧回执的 pending 仅表示当时待确认，需要核实是否已应用时重新 read。");
     if (ctx.kind === "chat" && !ctx.group) parts.push("用户明确要求多项独立任务时，可同批逐项调用 employee_task_create。每项写自己的目标、链接或单号和共同约束。分别填 requestItem，原文没有对应短语时省略并使用各自稳定的 dedupeKey。按不同任务 ID 确认建单。");
     if (ctx.kind === "chat" || (ctx.kind === "task" && ctx.member)) parts.push(ctx.member ? GUEST_RULES : OWNER_RULES);
     if (ctx.recurringSpawn) parts.push("[周期派生任务] 禁止再次派单或 task_reschedule。");
@@ -1338,6 +1342,7 @@ export class Tools {
         ),
       );
     if (ctx) defs.push(...employeeTools(ctx), ...vaultTools(ctx));
+    if (ctx?.kind === "chat" && !ctx.group && !this.activePhaseRole && !this.session.phaseRole) defs.push(controlTool());
     // 剑来用真实鼠标键盘操作本机桌面：只在 Windows 客户端、可写的会话里列出，不在服务端执行；阶段专家不操作原生桌面。
     // 与 Nova 一样按用途拆成窄工具：窄 schema 才不会被模型随手塞进无关字段（旧单个 appuse 就因此整批退回）。
     if (this.session.appuseFrozen && !this.session.readOnly && !this.activePhaseRole)
@@ -1561,7 +1566,7 @@ export class Tools {
     }
     let result = defs;
     if (this.session.employeeId && !this.session.taskId) {
-      result = defs.filter((def) => EMPLOYEE_TOOLS.has(def.name) || VAULT_TOOLS.has(def.name) || ["read", "compress", "decompress", "recall", "search_context", "context_budget", "acp_status"].includes(def.name));
+      result = defs.filter((def) => def.name === "vega_control" || EMPLOYEE_TOOLS.has(def.name) || VAULT_TOOLS.has(def.name) || ["read", "compress", "decompress", "recall", "search_context", "context_budget", "acp_status"].includes(def.name));
     } else if ((this.session.taskId || this.activePhaseRole === "browser_agent") && this.session.scene === "computer") {
       const strip = ["write", "edit", "mcp", "polaris"];
       result = defs.filter((def) => !strip.includes(def.name));
@@ -2015,6 +2020,16 @@ export class Tools {
     if (CHROME_TOOLS.has(call.name)) this.assertBrowserScene(call.name);
     const definition = (await this.definitions(model)).find((t) => t.name === call.name);
     assert(definition, "Tool unavailable in this scene");
+    if (call.name === "vega_control") {
+      const { _after, ...args } = call.arguments || {};
+      const request = checkArgs(definition.parameters, args);
+      const guards = [await this.sessionVaultRedactor(true), this.engine.redactors.get(this.session.id)];
+      const safe = (value: unknown) => guards.every(guard => !guard || JSON.stringify(guard.value(value)) === JSON.stringify(value));
+      assert(safe(args), "请在设置页面处理敏感信息");
+      const result = await runVegaControl(this.engine, this.session, request);
+      assert(safe(result.vegaControl), "设置包含敏感信息，请在设置页面处理");
+      return result;
+    }
     if (call.name === "ask_parent") {
       assert((this.batchCalls?.length ?? 1) === 1, "请单独提交问题");
       assert(!hasPendingBash(this.session.id), "请先收取后台命令结果再求助");

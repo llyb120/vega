@@ -4610,7 +4610,7 @@ export class Engine {
             }
             if (phaseMeta.has(i)) return;
             settled.add(i);
-            const { secret, background, diagnostics, awaitCoordinator: _awaitCoordinator, ...publicResult } = outcome;
+            const { secret, background, diagnostics, vegaControl: _control, awaitCoordinator: _awaitCoordinator, ...publicResult } = outcome;
             emit("tool_end", { call: calls[i], outcome: publicResult });
           }, runPhase, worker, abortPhases, guardTaskHistory);
         } finally { cleanupPhase?.(); }
@@ -6165,6 +6165,7 @@ export class Engine {
       role: "tool",
       callId: call.id,
       name: call.name,
+      ...(o.vegaControl && !o.error && call.name === "vega_control" && { vegaControl: o.vegaControl, topicTaskId: o.topicTaskId }),
       ...(o.acpRejected!==undefined && {acpRejected:o.acpRejected}),
       ...(o.phaseWork ? { phaseWork: redact.value(o.phaseWork) } : {}),
       ...((hasCodingDesign(session) || session?.phaseRole) && !o.codingGate && (call.name==="bash" || call.name==="bash_poll") && {
@@ -6202,7 +6203,7 @@ export class Engine {
     await this.store.append(key, row);
     const context = this.active.get(key)?.context;
     if (context) this.budget(key, context, emit);
-    const { secret, background, diagnostics, awaitCoordinator: _awaitCoordinator, ...publicResult } = o;
+    const { secret, background, diagnostics, vegaControl: _control, awaitCoordinator: _awaitCoordinator, ...publicResult } = o;
     if (event) emit("tool_end", { call, outcome: publicResult });
   }
   private async appendOutcomes(
@@ -6234,7 +6235,7 @@ export class Engine {
     for (const [i, o] of outcomes.entries()) {
       stop ||= !!o.stop;
       if (!settled.has(i)) {
-        const { secret, background, diagnostics, awaitCoordinator: _awaitCoordinator, ...publicResult } = o;
+        const { secret, background, diagnostics, vegaControl: _control, awaitCoordinator: _awaitCoordinator, ...publicResult } = o;
         emit("tool_end", { call: calls[i], outcome: publicResult });
       }
     }

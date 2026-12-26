@@ -287,7 +287,7 @@ export class TokenBudgetGuard {
     });
   }
 
-  async saveLimit(rawPatch: TokenBudgetPatch | number | string | null): Promise<TokenBudgetStatus> {
+  async saveLimit(rawPatch: TokenBudgetPatch | number | string | null, beforeWrite?: () => Promise<void>): Promise<TokenBudgetStatus> {
     let patch: TokenBudgetPatch;
     if (rawPatch !== null && typeof rawPatch === "object" && !Array.isArray(rawPatch)) {
       patch = parseTokenBudgetPatch(rawPatch as Record<string, unknown>);
@@ -306,6 +306,7 @@ export class TokenBudgetGuard {
         const win = beijingDayWindow(now);
         const totals = await this.store.dailyTokenUsageTotals(win.dayStartAt, win.nextResetAt);
 
+        await beforeWrite?.();
         let next: TokenBudgetState = {
           ...current,
           ...(patch.dailyLimit !== undefined ? { dailyLimit: patch.dailyLimit } : {}),
