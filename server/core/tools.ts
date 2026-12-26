@@ -2549,10 +2549,12 @@ export class Tools {
         ) {
           try {
             const employee = await this.engine.employeeFor(this.session);
+            const sshCommand = extractGitSshCommand(a.command, { windows: endpoint.windows });
             const captured = await captureGitRepoSnapshots(gitSyncOps, {
               runGit: this.makeReadOnlyGitRunner(endpoint),
               windows: endpoint.windows,
               defaultDir: endpoint.cwd || this.session.cwd,
+              sshCommand,
               existing: gitSyncSnapshots ?? (await employee.getFrameGitSnapshots(this.session.taskId)),
             });
             if (Object.keys(captured).length > 0) {

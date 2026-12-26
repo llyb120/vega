@@ -772,3 +772,158 @@ test("Scenario G (Reflog-pruned fallback & older-base regression): catches AI-ri
     await fx.cleanup();
   }
 });
+
+test("Regression: failed piped git push (exit 0) never poisons pushedBranches, and autoSetupMerge on origin/release never false-positives", async () => {
+  const { store, engine, close } = await createE2EFixture();
+  const fx = await createMultiCloneFixture();
+  try {
+    const created = await engine.employee.create({ name: "推送快照校验员" }, "u1");
+    const emp = await engine.employee.for(created.id);
+    const tRes = await emp.execute("", { action: "add", kind: "todo", text: "首次推送新功能分支" });
+    const tId = tRes.value.id as string;
+    const sess = await store.newSession({
+      cwd: fx.aiDir,
+      scene: "lightweight",
+      employeeId: emp.employeeId,
+      taskId: tId,
+      ownerId: "u1",
+      title: "pipe-push-regression",
+    });
+    await emp.updateTask(tId, (t) => {
+      t.status = "running";
+      t.workSession = sess.id;
+      t.cwd = fx.aiDir;
+    });
+    emp.busy.set(tId, { computer: false, session: sess.id });
+
+    const cfg = await engine.config(sess);
+    const model = await engine.catalog.resolve(cfg, "fixture/light");
+    const tools = await Tools.create(engine, sess, cfg, new AbortController().signal, () => {});
+    const newBranch = "version/270108/feat/ai-native-1120427644141328767";
+    try {
+      // 1. Cut brand-new feature branch from release@<sha> and make 1 local commit (never pushed to remote).
+      const relSha = gitSync(fx.aiDir, ["rev-parse", "release"]);
+      gitSync(fx.aiDir, ["checkout", "-b", newBranch, relSha]);
+      await writeFile(join(fx.aiDir, "ai-native.ts"), "export const feature = true;\n", "utf8");
+      gitSync(fx.aiDir, ["add", "ai-native.ts"]);
+      gitSync(fx.aiDir, ["commit", "-m", "feat: ai-native first commit"]);
+
+      // 2. Simulate first push attempt failing (e.g. broken URL / missing SSH key via --receive-pack=nonexistent)
+      //    while a trailing pipe / echo swallows the non-zero exit code so bash returns exitCode 0!
+      const swallowedFailCmd = IS_WIN
+        ? `git -C "${fx.aiDir}" push --receive-pack=vega-nonexistent-pack -u origin HEAD:refs/heads/${newBranch}; $global:LASTEXITCODE = 0; Write-Output "=== remote branch ==="`
+        : `git -C "${fx.aiDir}" push --receive-pack=vega-nonexistent-pack -u origin HEAD:refs/heads/${newBranch} 2>&1 | tail -8; echo "=== remote branch ==="`;
+      assert.equal(
+        inspectGitSyncOperations(swallowedFailCmd, { windows: IS_WIN }).some((op) => op.op === "push"),
+        true,
+      );
+      const failAttempt = await tools.execute(
+        { id: "p-1", name: "bash", arguments: { command: swallowedFailCmd } },
+        model,
+      );
+      assert.ok(!failAttempt.error, `swallowed failed push must return exit 0: ${JSON.stringify(failAttempt.value)}`);
+
+      const afterFailedPush = (await emp.findTask(tId))!;
+      const snapAfterFail = Object.values(afterFailedPush.gitSnapshots || {})[0];
+      assert.equal(
+        Boolean(snapAfterFail?.pushedBranches?.includes(`origin/${newBranch}`)),
+        false,
+        "failed piped push must NOT record unpushed branch into pushedBranches",
+      );
+
+      // 3. Second push attempt (with valid remote access) MUST succeed without false approval!
+      const realPushCmd = IS_WIN
+        ? `git -C "${fx.aiDir}" push -u origin HEAD:refs/heads/${newBranch}`
+        : `git -C "${fx.aiDir}" push -u origin HEAD:refs/heads/${newBranch} 2>&1 | tail -8`;
+      const secondAttempt = await tools.execute(
+        { id: "p-2", name: "bash", arguments: { command: realPushCmd } },
+        model,
+      );
+      assert.ok(!secondAttempt.error, `real first push must not trigger branch_divergence_conflict: ${JSON.stringify(secondAttempt.value)}`);
+
+      const afterRealPush = (await emp.findTask(tId))!;
+      const snapAfterReal = Object.values(afterRealPush.gitSnapshots || {})[0];
+      assert.equal(
+        Boolean(snapAfterReal?.pushedBranches?.includes(`origin/${newBranch}`)),
+        true,
+        "genuine push must record branch into pushedBranches",
+      );
+
+      // 4. Now if the branch IS genuinely deleted on remote out-of-band, pushing `HEAD` or explicit refspec IS caught!
+      gitSync(fx.userDir, ["push", "origin", `:${newBranch}`]);
+      const headPushAfterDelete = await tools.execute(
+        { id: "p-3", name: "bash", arguments: { command: `git -C "${fx.aiDir}" push origin HEAD` } },
+        model,
+      );
+      assert.equal(headPushAfterDelete.error, true, "`git push origin HEAD` on deleted branch must not bypass preflight");
+      assert.equal(headPushAfterDelete.value?.code, "git_divergence_check_required");
+      assert.equal(headPushAfterDelete.value?.anomaly, "remote_branch_deleted");
+    } finally {
+      await tools.close();
+      emp.releaseWorkspace(tId, false, undefined, true);
+      emp.busy.delete(tId);
+    }
+
+    // 5. `git checkout -b <feat> origin/release` auto-sets `branch.<feat>.merge = refs/heads/release`.
+    //    When `origin/release` advances on remote before `<feat>` is pushed, `<feat>` must NOT false-positive!
+    gitSync(fx.aiDir, ["checkout", "-b", "feat/from-origin-release", "origin/release"]);
+    await writeFile(join(fx.aiDir, "new-feat.ts"), "export const nf = 1;\n", "utf8");
+    gitSync(fx.aiDir, ["add", "new-feat.ts"]);
+    gitSync(fx.aiDir, ["commit", "-m", "feat: local work"]);
+
+    gitSync(fx.userDir, ["checkout", "release"]);
+    await writeFile(join(fx.userDir, "teammate-rel.ts"), "export const tr = 1;\n", "utf8");
+    gitSync(fx.userDir, ["add", "teammate-rel.ts"]);
+    gitSync(fx.userDir, ["commit", "-m", "teammate release merge"]);
+    gitSync(fx.userDir, ["push", "origin", "release"]);
+
+    const commitOnAutoMergeFeat = await evaluateGitSyncPreflight(
+      inspectGitSyncOperations(`git -C "${fx.aiDir}" commit -m "feat: more local work"`, { windows: IS_WIN }),
+      { runGit: localRunGit, windows: IS_WIN },
+    );
+    assert.equal(commitOnAutoMergeFeat.ok, true, "advancing origin/release must not block unpushed feature branch cut from origin/release");
+
+    const pushOnAutoMergeFeat = await evaluateGitSyncPreflight(
+      inspectGitSyncOperations(`git -C "${fx.aiDir}" push -u origin HEAD:refs/heads/feat/from-origin-release`, { windows: IS_WIN }),
+      { runGit: localRunGit, windows: IS_WIN },
+    );
+    assert.equal(pushOnAutoMergeFeat.ok, true, "first push of feature branch cut from origin/release must not block when origin/release advanced");
+
+    // 6. `--single-branch` clone (no wildcard fetch refspec, so push does not create local refs/remotes/origin/<feat>):
+    //    fallback `ls-remote` verification still records `pushedBranches` when push actually landed on remote!
+    const singleDir = join(fx.root, "single-branch-clone");
+    gitSync(fx.root, ["clone", "--single-branch", "--branch", "release", fx.remoteDir, singleDir]);
+    gitSync(singleDir, ["config", "user.email", "ai@vega.local"]);
+    gitSync(singleDir, ["config", "user.name", "Vega AI"]);
+    gitSync(singleDir, ["checkout", "-b", "feat/single-clone", "origin/release"]);
+    await writeFile(join(singleDir, "sb.ts"), "export const sb = 1;\n", "utf8");
+    gitSync(singleDir, ["add", "sb.ts"]);
+    gitSync(singleDir, ["commit", "-m", "feat: single-branch work"]);
+    gitSync(singleDir, ["push", "origin", "HEAD:refs/heads/feat/single-clone"]);
+
+    const sbSnap = await captureGitRepoSnapshots(
+      inspectGitSyncOperations(`git -C "${singleDir}" push origin HEAD:refs/heads/feat/single-clone`, { windows: IS_WIN }),
+      { runGit: localRunGit, windows: IS_WIN },
+    );
+    const sbEntry = Object.values(sbSnap)[0];
+    assert.ok(sbEntry?.pushedBranches?.includes("origin/feat/single-clone"), "single-branch clone push verified via ls-remote");
+    assert.ok(sbEntry?.remoteRefs?.["origin/feat/single-clone"], "single-branch clone records verified live SHA");
+
+    // 7. `git push --delete origin feat/single-clone` normalizes to `:feat/single-clone` and cleans up snapshot on merge.
+    gitSync(singleDir, ["push", "--delete", "origin", "feat/single-clone"]);
+    const delOps = inspectGitSyncOperations(`git -C "${singleDir}" push --delete origin feat/single-clone`, { windows: IS_WIN });
+    assert.deepEqual(delOps[0]?.refs, [":feat/single-clone"]);
+    const afterDelSnap = await captureGitRepoSnapshots(delOps, {
+      runGit: localRunGit,
+      windows: IS_WIN,
+      existing: sbSnap,
+    });
+    const afterDelEntry = Object.values(afterDelSnap)[0];
+    assert.equal(Boolean(afterDelEntry?.pushedBranches?.includes("origin/feat/single-clone")), false);
+    assert.equal(afterDelEntry?.remoteRefs?.["origin/feat/single-clone"], undefined);
+    assert.deepEqual(afterDelEntry?.removedRemoteBranches, ["origin/feat/single-clone"]);
+  } finally {
+    await fx.cleanup();
+    await close();
+  }
+});

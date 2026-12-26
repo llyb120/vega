@@ -42,6 +42,8 @@ export interface GitRepoSnapshot {
   remoteRefs: Record<string, string>;
   /** Remote branches (`<remote>/<branch>`) known to have been pushed in this task chain. */
   pushedBranches?: string[];
+  /** Transient `<remote>/<branch>` entries explicitly deleted in the latest push op (stripped on persist). */
+  removedRemoteBranches?: string[];
   updatedAt: number;
 }
 
@@ -876,6 +878,25 @@ function buildSymmetricDiagnosis(opts: {
 }
 
 /**
+ * Resolves the remote branch name that genuinely serves as `state.currentBranch`'s remote counterpart.
+ * When `git checkout -b <feat> origin/release` (or `origin/dev`) runs with Git's default
+ * `branch.autoSetupMerge=true`, Git sets `branch.<feat>.merge` to the base mainline/integration branch.
+ * That base branch is the fork point, NOT the feature branch's own remote counterpart.
+ */
+function resolveTrackedRemoteBranch(state: RepoState): string | undefined {
+  if (!state.upstreamBranch) return undefined;
+  if (state.upstreamBranch === state.currentBranch) return state.upstreamBranch;
+  if (
+    state.currentBranch &&
+    isFeatureOrWorkBranchName(state.currentBranch) &&
+    !isFeatureOrWorkBranchName(state.upstreamBranch)
+  ) {
+    return undefined;
+  }
+  return state.upstreamBranch;
+}
+
+/**
  * Checks whether the current local branch (or the `baseRef` of `branch_create`) has experienced
  * a remote non-FF rewrite, remote deletion, stale remote ref, or suspected cross-baseline rebuild.
  */
@@ -1052,26 +1073,38 @@ async function checkBranchSyncDivergence(
 
   // Case B: Active local branch `currentBranch` on commit / merge / pull / rebase / cherry-pick / push
   if (!state.currentBranch) return undefined;
+  const currentBranch = state.currentBranch;
 
-  // Safe non-destructive escape: pushing local work to a brand-new remote branch name distinct from `currentBranch`
+  const trackedUpstream = resolveTrackedRemoteBranch(state);
+  const targetBranch = trackedUpstream || currentBranch;
+
+  // Safe non-destructive escape: pushing local work to a brand-new remote branch name distinct from `currentBranch` / `targetBranch`
   // (e.g., user chose "keep local clean branch and push under a new name").
   if (op.op === "push" && op.refs.length > 0) {
     const allNewDistinctRefs = op.refs.every((spec) => {
-      const bare = spec.replace(/^\+/, "");
+      const bare = spec.replace(/^\+/, "").trim();
+      if (!bare || bare.startsWith(":")) return false;
       const colon = bare.indexOf(":");
-      const dst = stripRefNamespace(colon >= 0 ? bare.slice(colon + 1) : bare, remote);
-      return Boolean(dst) && dst !== state.currentBranch && !state.remoteRefs.has(dst);
+      const rawDst = colon >= 0 ? bare.slice(colon + 1).trim() : bare;
+      if (!rawDst || rawDst.startsWith("refs/tags/")) return false;
+      const dst = rawDst === "HEAD" ? currentBranch : stripRefNamespace(rawDst, remote);
+      return (
+        Boolean(dst) &&
+        dst !== currentBranch &&
+        dst !== targetBranch &&
+        !state.remoteRefs.has(dst) &&
+        !snapshot?.pushedBranches?.includes(`${remote}/${dst}`)
+      );
     });
     if (allNewDistinctRefs) return undefined;
   }
 
-  const targetBranch = state.upstreamBranch || state.currentBranch;
   const localSha = state.headSha;
   const trackingSha = state.remoteRefs.get(targetBranch);
   const snapKey = `${remote}/${targetBranch}`;
   const prevSnapSha = snapshot?.remoteRefs?.[snapKey];
   const wasPushedInFrame = Boolean(snapshot?.pushedBranches?.includes(snapKey));
-  const hadRemoteRelationship = Boolean(trackingSha || state.upstreamBranch || prevSnapSha || wasPushedInFrame);
+  const hadRemoteRelationship = Boolean(trackingSha || trackedUpstream || prevSnapSha || wasPushedInFrame);
 
   const liveProbe = await probeLiveRemoteHeads(state, [targetBranch], ctx);
   const liveSha = liveProbe.reachable ? liveProbe.heads[targetBranch] : undefined;
@@ -1086,7 +1119,7 @@ async function checkBranchSyncDivergence(
   // 1. Remote branch deleted!
   if (
     hadRemoteRelationship &&
-    ((liveProbe.reachable && !liveSha) || (!liveProbe.reachable && !trackingSha && (Boolean(state.upstreamBranch) || wasPushedInFrame)))
+    ((liveProbe.reachable && !liveSha) || (!liveProbe.reachable && !trackingSha && (Boolean(trackedUpstream) || wasPushedInFrame)))
   ) {
     const localSide = await auditOneSide(state, ctx.runGit, {
       ref: state.currentBranch,
@@ -1410,13 +1443,20 @@ export async function captureGitRepoSnapshots(
     runGit: GitRunner;
     windows?: boolean;
     defaultDir?: string;
+    sshCommand?: string;
     existing?: Record<string, GitRepoSnapshot>;
   },
 ): Promise<Record<string, GitRepoSnapshot>> {
+  interface PushCandidate {
+    remote?: string;
+    dstBranch: string;
+    isDelete?: boolean;
+  }
+
   const windows = Boolean(opts.windows);
   const dirs = new Set<string>();
   const createdBaseByDir = new Map<string, { branch?: string; baseRef?: string }>();
-  const pushedByDir = new Map<string, Set<string>>();
+  const pushCandidatesByDir = new Map<string, PushCandidate[]>();
 
   for (const op of ops) {
     // Never overwrite snapshot remoteRefs on `fetch` alone so non-FF remote rewrites remain detectable against `R_old`.
@@ -1429,20 +1469,31 @@ export async function captureGitRepoSnapshots(
       createdBaseByDir.set(norm, { branch: op.newBranch, baseRef: op.baseRef });
     }
     if (op.op === "push") {
-      const set = pushedByDir.get(norm) || new Set<string>();
-      const remote = op.remote || "origin";
+      const list = pushCandidatesByDir.get(norm) || [];
+      const fallbackRemote = op.remote || "origin";
       if (op.refs.length) {
         for (const spec of op.refs) {
-          const bare = spec.replace(/^\+/, "");
-          if (bare.startsWith(":")) continue;
+          const bare = spec.replace(/^\+/, "").trim();
+          if (!bare) continue;
+          if (bare.startsWith(":")) {
+            const rawDel = bare.slice(1).trim();
+            if (!rawDel || rawDel.startsWith("refs/tags/")) continue;
+            const delDst = stripRefNamespace(rawDel, fallbackRemote);
+            if (delDst && delDst !== "HEAD") {
+              list.push({ remote: op.remote, dstBranch: delDst, isDelete: true });
+            }
+            continue;
+          }
           const colon = bare.indexOf(":");
-          const dst = stripRefNamespace(colon >= 0 ? bare.slice(colon + 1) : bare, remote);
-          if (dst && dst !== "HEAD") set.add(`${remote}/${dst}`);
+          const rawDst = colon >= 0 ? bare.slice(colon + 1).trim() : bare;
+          if (!rawDst || rawDst.startsWith("refs/tags/")) continue;
+          const dst = rawDst === "HEAD" ? "__CURRENT__" : stripRefNamespace(rawDst, fallbackRemote);
+          if (dst) list.push({ remote: op.remote, dstBranch: dst });
         }
       } else {
-        set.add("__CURRENT__");
+        list.push({ remote: op.remote, dstBranch: "__CURRENT__" });
       }
-      pushedByDir.set(norm, set);
+      pushCandidatesByDir.set(norm, list);
     }
   }
 
@@ -1453,14 +1504,93 @@ export async function captureGitRepoSnapshots(
     if (!state) continue;
     const prev = findSnapshotForDir(opts.existing, state.normDir);
     const remote = state.remote || prev?.remote;
+    const trackedUpstream = resolveTrackedRemoteBranch(state);
     const remoteRefs: Record<string, string> = { ...(prev?.remoteRefs || {}) };
 
+    // Verify `git push` candidates against actual post-command refs instead of trusting shell exit code 0
+    // (pipelines like `git push ... 2>&1 | tail -8` or `; echo ...` return 0 even when `git push` failed!).
+    const pushedSet = new Set<string>(prev?.pushedBranches || []);
+    const removedRemoteSet = new Set<string>();
+    const verifiedPushBranchesOnDefaultRemote = new Set<string>();
+    const verifiedLiveHeads = new Map<string, string>();
+    const candidates = pushCandidatesByDir.get(dir) || pushCandidatesByDir.get(state.normDir) || [];
+
+    if (candidates.length > 0) {
+      const needsLiveVerifyByRemote = new Map<string, Set<string>>();
+      for (const cand of candidates) {
+        const pushRemote = cand.remote || remote;
+        if (!pushRemote) continue;
+        const dst =
+          cand.dstBranch === "__CURRENT__"
+            ? trackedUpstream || state.currentBranch
+            : cand.dstBranch;
+        if (!dst) continue;
+        const key = `${pushRemote}/${dst}`;
+
+        if (cand.isDelete) {
+          const stillTracked =
+            pushRemote === state.remote
+              ? state.remoteRefs.has(dst)
+              : Boolean(await resolveCommitSha(opts.runGit, state.topLevel, `refs/remotes/${pushRemote}/${dst}`));
+          if (!stillTracked) {
+            pushedSet.delete(key);
+            delete remoteRefs[key];
+            removedRemoteSet.add(key);
+          }
+          continue;
+        }
+
+        const localTrackingSha =
+          pushRemote === state.remote
+            ? state.remoteRefs.get(dst)
+            : await resolveCommitSha(opts.runGit, state.topLevel, `refs/remotes/${pushRemote}/${dst}`);
+        if (localTrackingSha) {
+          pushedSet.add(key);
+          removedRemoteSet.delete(key);
+          if (pushRemote === remote) verifiedPushBranchesOnDefaultRemote.add(dst);
+          else verifiedLiveHeads.set(key, localTrackingSha);
+        } else {
+          // Missing local `refs/remotes/<remote>/<branch>`: either `git push` failed behind a pipe,
+          // or the repo is a `--single-branch` clone without a wildcard fetch refspec.
+          const pending = needsLiveVerifyByRemote.get(pushRemote) || new Set<string>();
+          pending.add(dst);
+          needsLiveVerifyByRemote.set(pushRemote, pending);
+        }
+      }
+
+      const env = opts.sshCommand ? { GIT_SSH_COMMAND: opts.sshCommand } : undefined;
+      for (const [pushRemote, branchSet] of needsLiveVerifyByRemote.entries()) {
+        const branches = [...branchSet];
+        if (!branches.length) continue;
+        const lsRes = await opts.runGit(
+          state.topLevel,
+          ["ls-remote", "--heads", pushRemote, ...branches.map((b) => `refs/heads/${b}`)],
+          { env, timeoutMs: 6000 },
+        ).catch(() => undefined);
+        if (!lsRes?.ok || !lsRes.stdout.trim()) continue;
+        for (const line of lsRes.stdout.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const parts = trimmed.split(/\s+/);
+          if (parts.length >= 2 && HEX_SHA_RE.test(parts[0]) && parts[1].startsWith("refs/heads/")) {
+            const dst = parts[1].slice("refs/heads/".length);
+            if (!branchSet.has(dst)) continue;
+            const key = `${pushRemote}/${dst}`;
+            pushedSet.add(key);
+            removedRemoteSet.delete(key);
+            verifiedLiveHeads.set(key, parts[0]);
+          }
+        }
+      }
+    }
+
     if (remote) {
-      // Keep snapshot compact: store current branch, upstream, mainline & shared integration refs (cap 24).
+      // Keep snapshot compact: store current branch, upstream, verified pushed branches, mainline & shared integration refs (cap 24).
       const interesting = new Set<string>();
       if (state.currentBranch) interesting.add(state.currentBranch);
-      if (state.upstreamBranch) interesting.add(state.upstreamBranch);
+      if (trackedUpstream) interesting.add(trackedUpstream);
       if (state.defaultBranch) interesting.add(state.defaultBranch);
+      for (const b of verifiedPushBranchesOnDefaultRemote) interesting.add(b);
       for (const name of state.remoteRefs.keys()) {
         if (isMainlineBranchName(name) || isSharedIntegrationBranchName(name)) interesting.add(name);
       }
@@ -1480,12 +1610,23 @@ export async function captureGitRepoSnapshots(
           remoteRefs[key] = sha;
         }
       }
+      for (const [key, sha] of verifiedLiveHeads.entries()) {
+        const prevSha = remoteRefs[key];
+        if (
+          !prevSha ||
+          prevSha === sha ||
+          sha === state.headSha ||
+          (await isAncestor(opts.runGit, state.topLevel, prevSha, sha))
+        ) {
+          remoteRefs[key] = sha;
+        }
+      }
       // Trim to 24 entries keeping current/upstream first.
       const keys = Object.keys(remoteRefs);
       if (keys.length > 24) {
         const keep = new Set<string>([
           ...(state.currentBranch ? [`${remote}/${state.currentBranch}`] : []),
-          ...(state.upstreamBranch ? [`${remote}/${state.upstreamBranch}`] : []),
+          ...(trackedUpstream ? [`${remote}/${trackedUpstream}`] : []),
           ...(state.defaultBranch ? [`${remote}/${state.defaultBranch}`] : []),
         ]);
         for (const k of keys) {
@@ -1506,20 +1647,8 @@ export async function captureGitRepoSnapshots(
       baseSha = (await resolveCommitSha(opts.runGit, state.topLevel, createdInfo.baseRef)) || baseSha;
     }
 
-    const pushedSet = new Set<string>(prev?.pushedBranches || []);
-    const newlyPushed = pushedByDir.get(dir) || pushedByDir.get(state.normDir);
-    if (newlyPushed && remote) {
-      for (const p of newlyPushed) {
-        if (p === "__CURRENT__") {
-          if (state.upstreamBranch || state.currentBranch) {
-            pushedSet.add(`${remote}/${state.upstreamBranch || state.currentBranch}`);
-          }
-        } else {
-          pushedSet.add(p);
-        }
-      }
-    }
     const pushedBranches = [...pushedSet].slice(-16);
+    const removedRemoteBranches = [...removedRemoteSet];
 
     out[state.normDir] = {
       dir: state.normDir,
@@ -1530,6 +1659,7 @@ export async function captureGitRepoSnapshots(
       ...(baseSha ? { baseSha } : {}),
       remoteRefs,
       ...(pushedBranches.length ? { pushedBranches } : {}),
+      ...(removedRemoteBranches.length ? { removedRemoteBranches } : {}),
       updatedAt: now,
     };
   }

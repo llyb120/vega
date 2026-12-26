@@ -2135,13 +2135,24 @@ export class Employee {
         for (const [dir, snap] of entries) {
           if (!dir || !snap) continue;
           const prev = next[dir];
-          const pushed = [...new Set([...(prev?.pushedBranches || []), ...(snap.pushedBranches || [])])].slice(-16);
-          next[dir] = {
-            ...(prev || {}),
-            ...snap,
-            remoteRefs: { ...(prev?.remoteRefs || {}), ...(snap.remoteRefs || {}) },
-            ...(pushed.length ? { pushedBranches: pushed } : {}),
+          const removed = new Set(snap.removedRemoteBranches || []);
+          const { removedRemoteBranches: _removed, ...cleanSnap } = snap;
+          const mergedRemoteRefs: Record<string, string> = {
+            ...(prev?.remoteRefs || {}),
+            ...(cleanSnap.remoteRefs || {}),
           };
+          for (const key of removed) delete mergedRemoteRefs[key];
+          const pushed = [...new Set([...(prev?.pushedBranches || []), ...(cleanSnap.pushedBranches || [])])]
+            .filter((p) => !removed.has(p))
+            .slice(-16);
+          const nextEntry: GitRepoSnapshot = {
+            ...(prev || {}),
+            ...cleanSnap,
+            remoteRefs: mergedRemoteRefs,
+          };
+          if (pushed.length) nextEntry.pushedBranches = pushed;
+          else delete nextEntry.pushedBranches;
+          next[dir] = nextEntry;
         }
         const keys = Object.keys(next);
         if (keys.length > GIT_SNAPSHOTS_MAX) {

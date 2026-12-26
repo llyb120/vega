@@ -2701,6 +2701,7 @@ export function inspectGitSyncOperations(
       ops.push({ op: "cherry-pick", dir, refs, segment });
     } else if (sub === "push") {
       let isDryRun = false;
+      let isDelete = false;
       let repoOpt: string | undefined;
       const positionals: string[] = [];
       let afterDash = false;
@@ -2709,19 +2710,22 @@ export function inspectGitSyncOperations(
         if (afterDash) { positionals.push(a); continue; }
         if (a === "--") { afterDash = true; continue; }
         if (a === "--dry-run") { isDryRun = true; continue; }
+        if (a === "--delete") { isDelete = true; continue; }
         if (a === "--repo") { repoOpt = rest[i + 1]; i++; continue; }
         if (a.startsWith("--repo=")) { repoOpt = a.slice("--repo=".length); continue; }
         if (a === "-o" || a === "--push-option" || a === "--receive-pack" || a === "--exec") { i++; continue; }
         if (a.startsWith("--")) continue;
         if (a.startsWith("-") && a.length > 1) {
           if (a.slice(1).includes("n")) isDryRun = true;
+          if (a.slice(1).includes("d")) isDelete = true;
           continue;
         }
         positionals.push(a);
       }
       if (isDryRun) continue;
       const remote = positionals[0] || repoOpt;
-      const refs = positionals.slice(1);
+      const rawRefs = positionals.slice(1);
+      const refs = isDelete ? rawRefs.map((r) => (r.startsWith(":") ? r : `:${r}`)) : rawRefs;
       ops.push({ op: "push", dir, remote, refs, segment });
     } else if (sub === "commit") {
       if (rest.some((a) => a === "--dry-run")) continue;
