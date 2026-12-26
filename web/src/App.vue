@@ -2337,8 +2337,13 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       throw e;
     }
     if (user.value?.id !== owner || selectedEmployee.value !== id || request !== employeeLoadVersion || epoch < employeeLoadEpoch || includeOutputs !== (employeeTab.value === "tasks")) return;
-    if (forceReplace || data.mine === false || employeeTab.value !== "settings" || employee.value.id !== id) employee.value = data;
+    // A direct settings link starts from the compact sidebar row. Mount the editor only
+    // with the full profile, then keep its server snapshot current alongside local drafts.
+    if (forceReplace || data.mine === false || employeeTab.value !== "settings" || employee.value.id !== id || !employee.value.canManage) employee.value = data;
     else {
+      employee.value.name = data.name;
+      employee.value.instruction = data.instruction;
+      employee.value.instructionItems = data.instructionItems;
       employee.value.tasks = data.tasks;
       employee.value.totalFinishedTasks = data.totalFinishedTasks;
       employee.value.hasMoreFinishedTasks = data.hasMoreFinishedTasks;

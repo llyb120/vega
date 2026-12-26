@@ -38,7 +38,7 @@ async function fixture() {
       await engine.outcome(session.id, call, result, () => {}, new Redactor(), false, undefined, session);
       const seq = await store.lastSeq(session.id);
       return { seq, result, decide: (decision = "apply", actor = actorId) =>
-        decideVegaControl(engine, emp.employeeId, actor, { session: session.id, seq, decision }) };
+        decideVegaControl(engine, session.employeeId!, actor, { session: session.id, seq, decision }) };
     };
   }
   return { engine, store, emp, chat, sender, create, close: async () => { await engine.close(); await store.close(); } };
@@ -227,4 +227,59 @@ test("reorder, pause, edit and delete principles as a single reviewable change",
   await remove.decide();
   assert.equal((await emp.profile()).instruction, "");
   assert.equal((await emp.profile()).instructionItems?.[0].id, one.id);
+});
+
+test("personal models and fallback order stay separate from site settings", async t => {
+  const { engine, chat, sender, close } = await fixture();
+  t.after(close);
+  const admin = await sender(chat);
+  const model = { supportsImages: true, limit: { context: 128000, output: 4096 } };
+  const cfg = await engine.systemConfig();
+  cfg.provider.demo.models.backup = model;
+  await engine.saveConfig(cfg);
+  const catalog = (await admin({ action: "read", area: "providers" })).result.value;
+  assert(!JSON.stringify(catalog).includes("secret-fixture"));
+  assert(catalog.models.find((m: Obj) => m.id === "demo/backup"));
+  const order = ["demo/model", "demo/backup"];
+  await (await admin({ action: "propose", area: "scenes", changes: [{ key: "planner", value: order }] })).decide();
+  const bob = await engine.employee.for((await engine.employee.create({ name: "Bob" }, "bob")).id);
+  const user = await sender(await bob.chat("bob"));
+  const settings = (await user({ action: "read", area: "scenes" })).result.value;
+  assert(!JSON.stringify(settings).includes("demo/"));
+  await assert.rejects(user({ action: "read", area: "budget" }), /授权/);
+  await engine.saveUserConfig("bob", { reuseAdmin: false, provider: { personal: {
+    api: "openai-completions", baseURL: "https://example.test/v1", apiKey: "private-key", models: { first: model, second: model },
+  } } });
+  const own = (await user({ action: "read", area: "providers" })).result.value;
+  assert.doesNotMatch(JSON.stringify(own), /demo\/|private-key/);
+  assert(own.models.find((m: Obj) => m.id === "user:personal/first"));
+  const models = ["user:personal/first", "user:personal/second"];
+  const choose = await user({ action: "propose", area: "scenes", changes: [
+    { key: "planner", value: models }, { key: "chatContextBudget", value: 33000 },
+  ] });
+  await choose.decide();
+  const config = await engine.userConfigView("bob");
+  assert.deepEqual(config.scenes.planner.models, models);
+  assert.equal(config.chatContextBudget, 33000);
+  assert.deepEqual((await engine.systemConfig()).scenes?.planner, order);
+});
+
+test("a changed role and expired receipt block all fields in a batch", async t => {
+  const { store, chat, sender, emp, close } = await fixture();
+  t.after(close);
+  const send = await sender(chat);
+  const request = { action: "propose", area: "bot", changes: [
+    { key: "name", value: "小姚" }, { key: "sleepEnabled", value: true },
+    { key: "sleepStart", value: "21:15" }, { key: "sleepEnd", value: "07:00" },
+  ] };
+  const expired = await send(request);
+  const row = (await store.message(chat.id, expired.seq))!;
+  row.vegaControl!.expires = Date.now() - 1;
+  await store.transaction(() => store.updateControlReceipt(chat.id, row));
+  await assert.rejects(expired.decide(), /过期/);
+  const fresh = await send(request);
+  await store.run("UPDATE web_users SET role='viewer' WHERE id='alice'");
+  await assert.rejects(fresh.decide(), /权限/);
+  assert.equal((await emp.profile()).name, "小周");
+  assert(!(await emp.profile()).sleepSchedule?.enabled);
 });
