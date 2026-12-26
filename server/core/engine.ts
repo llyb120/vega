@@ -3110,17 +3110,21 @@ export class Engine {
         const extra = session.asyncCoordinator
           ? "\n只引用实际回执中的原文或截图 URL，避免把归纳内容当成原文。补充改变范围时，停止范围外检查，不要为旧清单伪造完成记录。" +
             (session.phaseRole === "browser_agent"
-              ? "只查委派范围，复用 task_brief(op=evidence) 的已核实来源。先复用导航和操作已返回的原生页面文本；公开资料缺关键原文时优先 browser_view(query=实际关键词) 定点获取，明确完整行、单位、可见性和字面量。确需技术检查或聚合才用 browser_eval，返回只是工具输出，不是独立原文。固定验收明确指定工具时按原条件执行。优先简短连续原文或截图 URL，无需精确计字；多条独立原文用 sources 逐条引用，不要拼接主观总结。最终清单结论单独提交。" +
-                "仅普通调研的可选旁支可首次登记 optional=true，实查后仍无可靠依据用 unconfirmed 并附原文和调查范围 reason，明确披露未确认。必要项和查全不得降级。" +
+              ? "只查委派范围，复用 task_brief(op=evidence) 的已核实来源。先复用导航和操作已返回的原生页面文本；公开资料缺关键原文时优先 browser_view(query=实际关键词) 定点获取，明确完整行、单位、可见性和字面量。确需技术检查或聚合才用 browser_eval，返回只是工具输出，不是独立原文。固定验收明确指定工具时按原条件执行。优先简短连续原文或截图 URL，无需精确计字；多条独立原文用 sources 逐条引用，不要拼接主观总结。" +
+                (tools.coverage.checks ? "只领取宿主分配的清单，保留真实失败和缺口。" : "最终清单结论单独提交。仅普通调研的可选旁支可首次登记 optional=true，实查后仍无可靠依据用 unconfirmed 并附原文和调查范围 reason，明确披露未确认。必要项和查全不得降级。") +
                 (session.localBrowser ? "" : "优先在同一标签用 goto 连续核查，续做先确认旧标签仍存在。已取证的临时页及时关闭。导航默认返回 DOM 和正文，需图片时用 browser_view 或显式 view=true。不要重复已核实的范围。") : "")
           : "";
         const renderCoverage = (value: unknown) => sessionUsesModelText(session)
           ? renderModelText(redact.value(value)) : JSON.stringify(value);
-        appendLoopNotice(COVERAGE_GUIDE + extra + (current.items.length
+        const coverageGuide=tools.coverage.checks
+          ? "共享浏览器分配只处理宿主已领取的核查项，不从目录重新登记全量清单，不另起旁支。按 assignment 原 id 提交真实工具原文或截图 URL；无可靠结果时说明边界，不伪造。每项只补真实缺口，最后一批可同传 result。只有宿主核对当前分配全部关闭时才省去形式 review；非整个任务查全或语义验证。"
+          : COVERAGE_GUIDE;
+        appendLoopNotice(coverageGuide + extra + (current.items.length
           ? "\n本阶段已保存的清单摘要（数据） " + renderCoverage(buildCoverageSummary(current)) : ""));
         if (tools.coverage.checks?.current) appendLoopNotice(
           "共享只读调查。只处理宿主当前分配的这一项，用 task_brief(op=coverage) 按原 id 引用回执，返回的 assignment 为下一项，直到为空再总结。不得自行领取其他项或执行写操作。当前分配（数据） " +
-          renderCoverage(tools.coverage.checks.current));
+          renderCoverage(tools.coverage.checks.current) +
+          "\n已分配项的真实回执均登记且 assignment 为空时，宿主可直接闭合本次分配（不是整个任务或语义复核）；可以在最后一批同传 result，无需另造 review 文字。");
       }
       if (session.asyncCoordinator && session.phaseRole === "browser_agent") {
         appendLoopNotice("按页面一次提取相关行、来源 URL 与对应原文，汇总表优先。已有原生正文直接引用；公开资料缺关键原文才用 browser_view(query) 定点，技术检查/聚合可用 browser_eval（仅工具输出），固定验收指定工具仍按原条件。独立只读页面可同轮批量打开，后续指定 tab；已有足够证据不重复翻页、定时等待或为可选关联增加调用。遇到登录、交互或用户指定的顺序按依赖执行。");
@@ -4395,7 +4399,7 @@ export class Engine {
             }
             const liveStatus = classifyPhaseStatus(session.phaseRole, reply.text || "", liveEvidence);
             if (liveStatus !== "blocked") {
-              if (tools.coverage) liveEvidence.coverage = buildCoverageSummary(tools.coverage.state);
+              if (tools.coverage) liveEvidence.coverage = await tools.coverage.summary();
               const liveVerification = evaluatePhaseVerification(session.phaseRole, liveEvidence);
               const exitNudge = buildPhaseExitSelfCheckNudge(session.phaseRole, liveVerification, liveEvidence.coverage, sessionUsesModelText(session));
               if (exitNudge) {
@@ -5677,7 +5681,9 @@ export class Engine {
       const allStageMessages = (await this.store.sharedMessages(stage.id)).rows;
       const turnMessages = startSeq > 0 ? allStageMessages.filter((m) => (m.seq || 0) > startSeq) : allStageMessages;
       const { evidence, activity } = extractPhaseEvidence(specialist, turnMessages, redact, stage.asyncCoordinator);
-      if (coverage) evidence.coverage = buildCoverageSummary(coverage.state);
+      const assignedClosure = coverage && await coverage.assignmentClosure();
+      if (coverage) evidence.coverage = {...buildCoverageSummary(coverage.state),
+        ...(assignedClosure ? {assignedItemsSettled:true as const} : {})};
       if (gitBefore && stage.cwd && !stage.localAgent && !stage.readOnly) {
         const gitChanged = await diffGitWorktreeFiles(gitBefore, stage.cwd).catch(() => []);
         if (gitChanged.length) mergeEvidenceFilesChanged(evidence, gitChanged);
@@ -5907,6 +5913,8 @@ export class Engine {
           ...(!pausedForLock && checkpointed && checkpointInfo?.trigger ? { checkpointTrigger: checkpointInfo.trigger } : {}),
           ...(phaseBudgetStats ? { budgetStats: phaseBudgetStats } : {}),
           verification: pausedForLock ? undefined : verification,
+          ...(assignedClosure && !outcome.error && outcome.value?.status==="completed" && !checkpointed &&
+            verification?.verificationStatus==="verified" ? {assignedClosure} : {}),
           task,
           result: briefResult,
           evidence,

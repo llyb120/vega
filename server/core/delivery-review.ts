@@ -3,7 +3,7 @@ import type { HostCoverageLink } from "../../shared/host-delivery-proof";
 import { posix, win32 } from "node:path";
 import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
 import { isSuccessfulObservation, isUiSandboxUrl, checkCoverage } from "./agent-phase";
-import { buildCoverageSummary, coverageAnchors, receiptDigest, EVIDENCE_GUIDE, type Coverage } from "./coverage";
+import { buildCoverageSummary, coverageAnchors, receiptDigest, EVIDENCE_GUIDE, type Coverage, type CoverageSummary } from "./coverage";
 import { indexedReceipt } from "./frame-receipt-index";
 import { containsSensitiveEnvelope } from "./review-evidence-store";
 import { isSource, focusedExcerpt, linkEvidence, pageExcerpt, renderedPage, type ReviewFile } from "./delivery-evidence";
@@ -658,9 +658,10 @@ export function missingFileNote(missing: {seq:number; path:string}[], redact: Re
 
 export function checkInventory(
   coverage: Coverage, source: string, label: string, proofs: Proof[], gaps: string[], rows: readonly Readonly<Message>[],
-  shared?: ReadonlyMap<string, Readonly<Message>>,
+  shared?: ReadonlyMap<string, Readonly<Message>>, hostAssigned?: true,
 ) {
-  const counts = buildCoverageSummary(coverage);
+  const counts:CoverageSummary={...buildCoverageSummary(coverage),
+    ...(source!=="main"&&hostAssigned?{assignedItemsSettled:true as const}:{})};
   const byRef = new Map(proofs.filter(p => p.ok).map(p => [p.ref, p]));
   const bySeq=new Map(rows.filter(r=>r.role==="tool").map(r=>[r.seq,r]));
   let lookups = 0;

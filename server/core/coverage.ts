@@ -351,4 +351,8 @@ export function buildCoverageSummary(state: Coverage) {
     obstacles: blocked.slice(0, 3).map(item => ({ id: item.id, reason: item.evidence })),
   };
 }
-export type CoverageSummary = ReturnType<typeof buildCoverageSummary>;
+export type CoverageSummary = ReturnType<typeof buildCoverageSummary> & {
+  /** Host-only, live closure of a browser pool's actually assigned IDs.
+   * This is not a model review, semantic verdict or task-wide completeness. */
+  assignedItemsSettled?: true;
+};

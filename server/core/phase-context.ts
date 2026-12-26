@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { createHash } from "node:crypto";
 import { progressiveQueryProfile, queryAuthority, queryGoal } from "./progressive-query";
 import { scopedFramePhase } from "./frame-evidence";
 import { indexedReceipt, originalFrameRows } from "./frame-receipt-index";
@@ -27,8 +28,9 @@ import type { Task } from "./employee";
 import { alignmentProfile, currentUnderstanding, ALIGNMENT_RULE } from "./requirement-alignment";
 import { annotationContext, readRelatedReviews, stepReviews } from "./artifact-annotations";
 import { DELIVERY } from "../../shared/artifact-annotations";
-import { COVERAGE_BATCH, canonicalMainSeq, coverageAnchors, localCoverageReference, mergeCoverage, receiptDigest, type Coverage, type CoverageItem, type CoverageIssue } from "./coverage";
+import { buildCoverageSummary, COVERAGE_BATCH, canonicalMainSeq, coverageAnchors, coverageObservation, localCoverageReference, mergeCoverage, receiptDigest, type Coverage, type CoverageItem, type CoverageIssue, type CoverageSummary } from "./coverage";
 import { ensureTaskRequirementSet, requiredIdsForSet, requirementAnchorValid, requirementView } from "./task-requirements";
+import { BOT_SHARE, type BotShare } from "./bot-sharing";
 import { TASK_BRIEF_KIND, type Message, type Session, type Store } from "./store";
 import { assert, clip, Redactor, type Obj } from "./util";
 import { beijingDateTime } from "../../shared/time";
@@ -78,6 +80,8 @@ export type TaskBriefPhaseEntry = {
   budgetStats?: TaskBriefPhaseBudgetStats;
   verificationStatus?: PhaseVerificationStatus;
   unmetChecks?: string[];
+  /** Host-stamped exact assignment closure, not a model review. */
+  assignedClosure?: HostAssignmentClosure;
   taskSummary: string;
   resultSummary: string;
   filesChanged?: string[];
@@ -466,6 +470,82 @@ export async function mainCoverage(store: Store, session: Session, task: Task, d
   });
 }
 
+/** Scope/digest only: no extra raw messages, prompts or proof grants. */
+type HostAssignmentClosure = {
+  version:1; scopeDigest:string; coverageDigest:string;
+  rootGeneration?:string; stageGeneration?:string;
+};
+const assignmentDigest=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
+function assignmentScope(root:Session,task:Task,stage:Session){
+  return assignmentDigest([root.id,root.taskId,root.ownerId,root.employeeId,root.groupId,root.taskGroupId,root.botUserId,
+    root.checkpointSeq,task.id,task.workSession,task.revision,task.planRevision,task.supplementPending,task.runSeq,task.cycleBoundarySeq,task.lastSupplement,
+    task.text,task.answer,task.owner,task.creatorId,task.group,task.workKind,task.attachments?.files,
+    stage.id,stage.phaseSeq,stage.phaseCallId,stage.checkpointSeq]);
+}
+function assignmentAnchorCurrent(row:Readonly<Message>|undefined,a:import("./coverage").CoverageAnchor,since:number){
+  if(!row||!a.evidence||!coverageObservation(row,since,true)||receiptDigest(row)!==a.receiptDigest)return false;
+  const quote=a.evidence, escaped=JSON.stringify(quote).slice(1,-1);
+  return !!(row.text?.includes(quote)||(escaped!==quote&&row.text?.includes(escaped))||row.images?.some(im=>im.url===quote));
+}
+async function assignmentActorCurrent(store:Store,root:Session,task:Task){
+  if(task.group)return false; // historical groups keep their existing gate
+  const actor=task.creatorId||root.botUserId;
+  if(!actor||actor===root.ownerId)return true;
+  const share=await store.object<BotShare>(BOT_SHARE,root.employeeId!);
+  return !!share && share.employeeId===root.employeeId && share.ownerId===root.ownerId &&
+    share.members.some(m=>m.userId===actor&&m.access==="use"&&m.browser===true);
+}
+
+/** Revalidate a prior host-assigned closure for final delivery. The normal
+ * checkInventory still validates EVERY source; this only removes the missing
+ * narrative-review formality for the same durably published exact assignment. */
+export async function assignmentClosureCurrent(store:Store,root:Session,task:Task,stage:Session,phase:TaskBriefPhaseEntry,
+    coverage:Coverage,main:Coverage|undefined):Promise<boolean>{
+  const cert=phase.assignedClosure;
+  if(!cert||cert.version!==1||task.supplementPending||task.novaVerify||task.workKind==="coding"||phase.role!=="browser_agent"||phase.status!=="completed"||
+      phase.checkpointed||phase.verificationStatus!=="verified"||phase.unmetChecks?.length||
+      phase.phaseSession!==stage.id||stage.phaseSeq!==phase.seq||stage.phaseCallId!==phase.callId||stage.turnInProgress||
+      !scopedFramePhase(root,stage)||!coverage.items.length||coverage.items.some(i=>i.status!=="verified"||!i.seq)||
+      coverage.cycle!==coverageCycle(task.id,task)||main?.cycle!==coverage.cycle||
+      cert.coverageDigest!==assignmentDigest(coverage)||cert.scopeDigest!==assignmentScope(root,task,stage))return false;
+  return store.transaction(async()=>{
+    const record=await store.employeeTask(task.id), liveRoot=await store.session(root.id).catch(()=>undefined),
+      liveStage=await store.session(stage.id).catch(()=>undefined);
+    if(!record||record.employee!==root.employeeId||record.task.status!=="running"||
+      !sameEvidenceRoot(root,liveRoot)||!liveStage||!scopedFramePhase(root,liveStage)||liveStage.turnInProgress||
+      liveStage.phaseSeq!==stage.phaseSeq||liveStage.phaseCallId!==stage.phaseCallId||
+      assignmentScope(root,record.task,liveStage)!==cert.scopeDigest||!await assignmentActorCurrent(store,root,record.task))return false;
+    const rootCut=await retiredContext(store,root.id),stageCut=await retiredContext(store,stage.id);
+    if(rootCut?.whole||stageCut?.whole||rootCut?.generation!==cert.rootGeneration||stageCut?.generation!==cert.stageGeneration)return false;
+    const freshBrief=await loadTaskBrief(store,root.id), freshPhase=freshBrief.phases.find(p=>p.phaseSession===stage.id);
+    const fresh=(await loadTaskBrief(store,stage.id)).coverage, freshMain=freshBrief.coverage;
+    if(!freshPhase||!isDeepStrictEqual(freshPhase,phase)||!fresh||assignmentDigest(fresh)!==cert.coverageDigest||
+       !freshMain||freshMain.cycle!==coverage.cycle)return false;
+    const anchors=coverage.items.flatMap(i=>coverageAnchors(i));
+    if(!anchors.length||anchors.some(a=>!a.receiptDigest||!a.evidence||a.ref))return false;
+    // Publication must have settled each exact assigned item on the root using
+    // the original child receipt; an omitted/failed publish isn't a closure.
+    for(const item of coverage.items){
+      const published=freshMain.items.find(i=>i.id===item.id&&i.status==="verified");
+      if(!published)return false;
+      const actual=coverageAnchors(published), originals=coverageAnchors(item);
+      if(actual.length<originals.length||originals.some(a=>!actual.some(p=>
+        p.ref===stage.id+"#"+a.seq&&p.seq===a.seq&&p.receiptDigest===a.receiptDigest&&p.evidence===a.evidence)))return false;
+    }
+    const seqs=[...new Set(anchors.map(a=>a.seq))], rows:Message[]=[];
+    for(let start=0;start<seqs.length;start+=256)rows.push(...await store.messagesBySeqs(stage.id,seqs.slice(start,start+256)));
+    if(stageCut){
+      const visible=new Set(filterRetiredRows(await store.messages(stage.id),stageCut).map(r=>r.seq));
+      if(seqs.some(seq=>!visible.has(seq)))return false;
+    }
+    const first=liveStage.phaseRuns?.findLast(r=>r.seq===phase.seq&&r.callId===phase.callId);
+    if(!first?.startMsgSeq)return false;
+    const since=Math.max(coverage.since,first.startMsgSeq-1,liveStage.checkpointSeq||0);
+    const bySeq=new Map(rows.map(r=>[r.seq,r]));
+    return anchors.every(a=>assignmentAnchorCurrent(bySeq.get(a.seq),a,since));
+  });
+}
+
 // One pool per running coordinator. Durable work and results live in coverage.
 // Reservations are held only for a live phase, so cancellation/restart leaves
 // no stale locks. Never redistribute interactive browser steps or UI sessions.
@@ -477,6 +557,7 @@ export class BrowserCheckPool {
     const { store, root, held } = this;
     assert(root.asyncCoordinator && root.id === task.workSession && task.id === root.taskId, "任务会话已变化");
     const cycle = coverageCycle(task.id, task);
+    const rootGeneration = (await retiredContext(store, root.id))?.generation;
     const assignments = new Map<string, CoverageItem>();
     const take = () => store.transaction(async () => {
       const live: Task | undefined = (await store.employeeTask(task.id))?.task;
@@ -493,6 +574,7 @@ export class BrowserCheckPool {
     });
     const first = await take();
     if (!first) return;
+    let released=false;
     return {
       current: first as CoverageItem | undefined,
       async advance(state: Coverage) {
@@ -500,6 +582,68 @@ export class BrowserCheckPool {
         const done = state.items.find(i => i.id === this.current!.id);
         if (done?.seq && (done.status === "verified" || done.status === "unconfirmed"))
           this.current = await take();
+      },
+      assigned(id: string) { return assignments.has(id); },
+      /** Recheck the actual persisted source, not a model's "review" label.
+       * The closure applies only to the assigned browser pool, never the
+       * whole user's task or an open-ended model-created inventory. */
+      async settled(stage: Session, state: Coverage, stageGeneration?: string) {
+        if (released || this.current || !assignments.size || task.supplementPending || task.novaVerify || task.workKind === "coding" || task.group ||
+            state.cycle !== cycle || state.items.length !== assignments.size ||
+            state.items.some(i => !assignments.has(i.id) || i.status !== "verified" || !i.seq)) return false;
+        return store.transaction(async () => {
+          const record = await store.employeeTask(task.id);
+          const live = record?.task, liveRoot = await store.session(root.id).catch(() => undefined);
+          const child = await store.session(stage.id).catch(() => undefined);
+          if (!live || record!.employee !== root.employeeId || live.status !== "running" ||
+              live.workSession !== root.id || live.revision !== task.revision ||
+              coverageCycle(live.id, live) !== cycle || live.creatorId !== task.creatorId ||
+              live.workKind !== task.workKind || !isDeepStrictEqual(live.owner, task.owner) ||
+              !isDeepStrictEqual(live.group, task.group) || !sameEvidenceRoot(root, liveRoot) ||
+              !child || !scopedFramePhase(root, child) || child.phaseRole !== "browser_agent" ||
+              child.phaseSeq !== stage.phaseSeq || child.phaseCallId !== stage.phaseCallId ||
+              child.checkpointSeq !== stage.checkpointSeq || !isDeepStrictEqual(child.phaseRuns, stage.phaseRuns) ||
+              (stage.phaseSeq || 0) <= Math.max(task.cycleBoundarySeq || 0, root.checkpointSeq || 0)) return false;
+          // For a shared Bot, verify that the creating member still has
+          // writable browser access. Older group tasks use their original gate.
+          if (!await assignmentActorCurrent(store,root,task)) return false;
+          const rootCut = await retiredContext(store,root.id), cut = await retiredContext(store,stage.id);
+          if (rootCut?.whole || rootCut?.generation !== rootGeneration || cut?.whole ||
+              cut?.generation !== stageGeneration) return false;
+          const main = (await loadTaskBrief(store,root.id)).coverage;
+          const saved = (await loadTaskBrief(store,stage.id)).coverage;
+          if (main?.cycle !== cycle || !isDeepStrictEqual(saved,JSON.parse(JSON.stringify(state))) ||
+              [...assignments].some(([id,item]) => !main.items.some(i =>
+                i.id === id && i.lookup === item.lookup && i.optional === item.optional && i.status === "pending"))) return false;
+          const currentRun = child.phaseRuns?.findLast(r => r.seq === child.phaseSeq && r.callId === child.phaseCallId);
+          if (!currentRun || !currentRun.startMsgSeq) return false;
+          const since = Math.max(state.since, (currentRun.startMsgSeq || 1) - 1, child.checkpointSeq || 0);
+          const anchors = state.items.flatMap(i=>coverageAnchors(i));
+          if (!anchors.length || anchors.some(a=>!a.receiptDigest || !a.evidence || a.ref || a.seq <= since)) return false;
+          // Fetch real primary-key rows and check both evidence bytes and
+          // positive eligibility; a cached transcript/digest alone is not proof.
+          const seqs = [...new Set(anchors.map(a=>a.seq))];
+          const rows: Message[] = [];
+          for(let start=0;start<seqs.length;start+=256)
+            rows.push(...await store.messagesBySeqs(stage.id,seqs.slice(start,start+256)));
+          // A changed retirement generation has already failed above.
+          // A pre-existing partial cut must also leave each source visible.
+          if (cut) {
+            const visible=new Set(filterRetiredRows(await store.messages(stage.id),cut).map(r=>r.seq));
+            if (seqs.some(seq=>!visible.has(seq))) return false;
+          }
+          const bySeq = new Map(rows.map(r=>[r.seq,r]));
+          if (anchors.some(a=>!assignmentAnchorCurrent(bySeq.get(a.seq),a,since))) return false;
+          const requirements = await ensureTaskRequirementSet(store,root,task);
+          // Genuine fixed user/typed contracts keep their original gate.
+          // This fast closure trims only the pool's model-registered lookup
+          // inventory; the root host still checks all authoritative items.
+          const required = requiredIdsForSet(requirements);
+          if (state.items.some(i=>required.has(i.id))) return false;
+          if(assignmentScope(root,task,stage)!==assignmentScope(root,live,child))return false;
+          return {version:1,scopeDigest:assignmentScope(root,task,stage),coverageDigest:assignmentDigest(state),
+            ...(rootGeneration&&{rootGeneration}),...(stageGeneration&&{stageGeneration})} satisfies HostAssignmentClosure;
+        });
       },
       async publish(stage: string, state: Coverage) {
         const eligible = state.items.filter(i => i.seq && assignments.has(i.id) &&
@@ -515,7 +659,7 @@ export class BrowserCheckPool {
         for (let start = 0; start < items.length; start += COVERAGE_BATCH)
           await mainCoverage(store, root, task, { items: items.slice(start, start + COVERAGE_BATCH) }, assignments, undefined, expected);
       },
-      release() { for (const id of assignments.keys()) held.delete(id); },
+      release() { released=true; for (const id of assignments.keys()) held.delete(id); },
     };
   }
 }
@@ -537,10 +681,34 @@ export async function openPhaseCoverage(
     brief.updatedAt = Date.now();
     await store.save(TASK_BRIEF_KIND, stage.id, brief);
   }
+  const stageGeneration = checks ? (await retiredContext(store,stage.id))?.generation : undefined;
   const run = {
     state: brief.coverage,
     checks,
+    async assignmentClosure() {
+      const summary=buildCoverageSummary(run.state);
+      return !summary.reviewed&&!summary.pending&&!summary.blocked&&checks
+        ? await checks.settled(stage,run.state,stageGeneration) : false;
+    },
+    async summary(): Promise<CoverageSummary> {
+      const summary = buildCoverageSummary(run.state);
+      if (await run.assignmentClosure()) return {...summary,assignedItemsSettled:true};
+      return summary;
+    },
     async update(delta: Obj, issues?: CoverageIssue[]) {
+      // The shared-pool lease is the only source of scope. Preserve unrelated
+      // original observations, but don't create new checks in someone else's
+      // assignment or force the model to repair/re-submit them.
+      const ignoredAssignments: string[] = [];
+      if(checks && Array.isArray(delta.items) && delta.items.length<=COVERAGE_BATCH){
+        const items=delta.items.filter((i:Obj)=>{
+          if(typeof i?.id!=="string" || !i.id.trim() || i.id.length>120 || /[\x00-\x1f]/.test(i.id))return true; // existing validator handles malformed input
+          if(checks.assigned(i.id.trim()))return true;
+          ignoredAssignments.push(i.id.trim());
+          return false;
+        });
+        delta={...delta,items};
+      }
       const rows = Array.isArray(delta.items) && delta.items.some((i: Obj) => i?.status === "verified" || i?.status === "unconfirmed")
         ? await readRows(store, stage.id) : [];
       const root=task&&stage.phaseParent?await store.session(stage.phaseParent).catch(()=>undefined):undefined;
@@ -560,9 +728,11 @@ export async function openPhaseCoverage(
           next = mergeCoverage(next, { items: [{ id, optional, status: "pending" }] }, [], true, options);
         }
       }
-      if (next === run.state) return;
-      await store.save(TASK_BRIEF_KIND, stage.id, { ...brief, coverage: next, updatedAt: Date.now() });
-      run.state = next;
+      if (next !== run.state) {
+        await store.save(TASK_BRIEF_KIND, stage.id, { ...brief, coverage: next, updatedAt: Date.now() });
+        run.state = next;
+      }
+      return ignoredAssignments;
     },
   };
   if (checks?.current) {
@@ -713,6 +883,7 @@ export async function recordPhaseInBrief(
     verification?: PhaseVerification;
     verificationStatus?: PhaseVerificationStatus;
     unmetChecks?: string[];
+    assignedClosure?: HostAssignmentClosure;
     task: string;
     result: string;
     evidence?: PhaseEvidence;
@@ -795,6 +966,8 @@ export async function recordPhaseInBrief(
     ...(budgetStats ? { budgetStats } : {}),
     ...(!lockPaused && verificationStatus ? { verificationStatus } : {}),
     ...(!lockPaused && unmetChecks?.length ? { unmetChecks } : {}),
+    ...(entry.assignedClosure && entry.role==="browser_agent" && entry.status==="completed" &&
+      !latestCheckpointed && verificationStatus==="verified" && !unmetChecks?.length ? {assignedClosure:entry.assignedClosure} : {}),
     taskSummary: oneLine(entry.task, 240, redact),
     resultSummary: safeText(entry.result, 700, redact),
     ...(filesChanged.length ? { filesChanged } : {}),
@@ -914,6 +1087,7 @@ export async function recordPhaseInBrief(
         if (reEvaluated.unmetChecks.length) merged.unmetChecks = reEvaluated.unmetChecks;
         else delete merged.unmetChecks;
       }
+      if(!nextEntry.assignedClosure)delete merged.assignedClosure;
       current.phases[existingIdx] = merged;
     } else {
       current.phases.push(nextEntry);

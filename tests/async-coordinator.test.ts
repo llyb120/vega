@@ -353,3 +353,88 @@ test("a ready result is not a running expert or permission to reopen its work", 
     assert.equal(rows.length,2);
   }finally{await coordinator.close();await store.close();}
 });
+
+test("exact active pinned browser scope deduplicates only the same current owned goal, mode and context", async()=>{
+  const store=await Store.open(":memory:");
+  const root=await store.newSession({...parent,ownerId:"alice",employeeId:"bot"});
+  const task={id:root.taskId!,workSession:root.id,status:"running",revision:3,planRevision:3,text:"real user goal",profile:"lightweight",
+    createdAt:1,cwd:root.cwd,owner:{name:"Alice",token:"fixture"},creatorId:"alice",plan:[{content:"Check original source",status:"pending"}]} as import("../server/core/employee").Task;
+  const started:string[]=[],notes:string[]=[];
+  let release!:()=>void;
+  const held=new Promise<void>(resolve=>{release=resolve;});
+  const make=()=>new AsyncCoordinator(root,2,async(call,_phase,_control,onStage)=>{
+    started.push(call.id);onStage("stage-"+call.id);await held;return {outcome:{value:{status:"completed"}},stageId:"stage-"+call.id};
+  },(_id,text)=>notes.push(text),passthrough,undefined,()=>2);
+  const c=make();
+  const req=(id:string,extra:Record<string,unknown>={})=>request(id,{scene:"computer",scope:"one",target:"cloud",task:"exact browser request",coverage:true,...extra});
+  try{
+    c.seq=1;
+    const first=c.accept(req("first"),undefined,task);
+    const same=c.accept(req("same"),undefined,task);
+    assert.equal(same.value.status,"already_in_progress");assert.equal(same.value.workId,first.phaseWork!.id);
+    assert.equal(same.awaitCoordinator,undefined);assert.equal(same.phaseWork,undefined);
+    const changed=[req("goal",{task:"different question"}),req("mode",{coverage:false}),req("ctx",{contextRefs:[{kind:"step_outputs"}]})];
+    for(const item of changed){const x=c.accept(item,undefined,task);assert.equal(x.value.status,"scope_busy");assert.equal(x.value.executed,false);assert(!x.phaseWork);}
+    for(const t of [{...task,revision:4},{...task,planRevision:4},{...task,plan:[{content:"Changed plan at same revision",status:"pending" as const}]},{...task,supplementPending:true},{...task,creatorId:"someone-else"}]){
+      const x=c.accept(req("new-frame"),undefined,t);assert.equal(x.value.status,"scope_busy");assert(!x.phaseWork);
+    }
+    const independent=c.accept(req("other",{scope:"independent",continueWork:true}),undefined,task);
+    assert(independent.phaseWork&&independent.phaseWork.id!==first.phaseWork!.id);
+    await store.append(root.id,{role:"tool",name:"delegate",phaseWork:first.phaseWork,text:"accepted"});
+    await store.append(root.id,{role:"tool",name:"delegate",phaseWork:independent.phaseWork,text:"accepted"});
+    assert.equal(c.launch(),false,"independent continueWork wins over duplicate wait");
+    await new Promise(resolve=>setImmediate(resolve));
+    c.seq=2;
+    assert.equal(c.accept(req("same-live"),undefined,task).value.status,"already_in_progress");
+    assert.equal(c.launch(),true,"duplicate-only batch waits for actual expert result via normal launch");
+    c.accept({id:"steer",name:"send_message",arguments:{target:first.phaseWork!.id,message:"authorized change"}});
+    assert(notes.length===1);
+    assert.equal(c.accept(req("old-goal"),undefined,task).value.status,"scope_busy");
+    release();await c.wait({steer:[]},signal);await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(c.accept(req("ready"),undefined,task).value.status,"result_ready");
+    await c.flush(store,()=>{});
+    assert.deepEqual(started,["first","other"]);
+    assert(c.accept(req("explicit-next"),undefined,task).phaseWork,"completed scope can be explicitly resumed");
+  }finally{release();await c.close();await store.close();}
+});
+
+test("same browser scope cannot bypass an outstanding expert question by changing coverage mode",async()=>{
+  const store=await Store.open(":memory:"),root=await store.newSession({...parent,ownerId:"alice",employeeId:"bot"});
+  const runs:string[]=[];
+  const c=new AsyncCoordinator(root,2,async(call,_phase,_control,onStage)=>{
+    runs.push(call.id);onStage("browser-stage");return {outcome:{value:{status:"blocked",question:"Need exact user input"}},stageId:"browser-stage"};
+  },assert.fail,passthrough);
+  try{
+    c.seq=1;
+    const original=c.accept(request("first",{scene:"computer",scope:"same",coverage:true})).phaseWork!;
+    c.launch();await c.wait(state,signal);await c.flush(store,()=>{});
+    const duplicate=c.accept(request("flag-changed",{scene:"computer",scope:"same",coverage:false}));
+    assert.equal(duplicate.value.status,"awaiting_parent");assert.equal(duplicate.value.workId,original.id);
+    assert.equal(duplicate.value.questionId,c.unanswered[0].questionId);assert(!duplicate.phaseWork);
+    assert.deepEqual(runs,["first"]);
+  }finally{await c.close();await store.close();}
+});
+
+test("restored ready browser work never certifies the old dispatch fingerprint or replays it",async()=>{
+  const store=await Store.open(":memory:"),root=await store.newSession({...parent,ownerId:"alice",employeeId:"bot"});
+  const task={id:root.taskId!,workSession:root.id,status:"running",revision:4,text:"current owned task",profile:"lightweight",
+    createdAt:1,cwd:root.cwd,owner:{name:"Alice",token:"fixture"},creatorId:"alice"} as import("../server/core/employee").Task;
+  const make=()=>new AsyncCoordinator(root,2,async()=>assert.fail("interrupted accepted work replayed"),assert.fail,passthrough);
+  const first=make(),resumed=make();
+  const req=(id:string)=>request(id,{scene:"computer",target:"cloud",scope:"one",task:"same request"});
+  try{
+    first.seq=1;
+    const initial=first.accept(req("old"),undefined,task).phaseWork!;
+    assert(initial.dispatchDigest);
+    await store.append(root.id,{role:"tool",name:"delegate",phaseWork:initial,text:"accepted"});
+    await resumed.restore(store);
+    resumed.seq=2;
+    const result=resumed.accept(req("same-after-restart"),undefined,task);
+    assert.equal(result.value.status,"result_ready");assert.equal(result.value.ok,false);assert.equal(result.value.workId,initial.id);
+    assert(!result.phaseWork&&!result.awaitCoordinator);
+    const received:Message[]=[];await resumed.flush(store,m=>received.push(m));
+    assert.equal(received.length,1);assert.match(received[0].text!,/interrupted/);
+    assert.equal(received[0].phaseWork?.dispatchDigest,undefined);
+    assert(resumed.accept(req("explicit-new"),undefined,task).phaseWork);
+  }finally{await first.close();await resumed.close();await store.close();}
+});
