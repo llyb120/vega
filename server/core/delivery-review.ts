@@ -463,11 +463,14 @@ export function browserObservations(rows: readonly Readonly<Message>[], stage: s
   // record of a fact even when a later visit to that URL scored higher.
   const indexed = new Map<string, { id: string; quote?: string; quoteTruncated?: true; quoteUnavailable?: true; quoteChars?: number; unconfirmed?: string }[]>();
   const sourceRows = new Map(rows.filter(r=>r.role==="tool").map(r=>[r.seq,r]));
-  const queryCalls=new Set(rows.flatMap(row=>(row.calls||[]).filter(call=>call.name==="browser_view"&&
+  const queryCalls=new Set(rows.flatMap(row=>(row.calls||[]).filter(call=>
+    (call.name==="browser_view"||(call.name==="browser_tabs"&&
+      (call.arguments?.action==="open"||call.arguments?.action==="goto")&&
+      !!call.arguments?.url&&call.arguments?.view!==false))&&
     typeof call.arguments?.query==="string"&&!!call.arguments.query.trim()).map(call=>call.id)));
   const queryPages=new Map<Readonly<Message>,{text:string}>();
   for(const row of sourceRows.values()){
-    if(row.name!=="browser_view")continue;
+    if(row.name!=="browser_view"&&row.name!=="browser_tabs")continue;
     const requested=!!row.callId&&queryCalls.has(row.callId);
     // An explicit query with an unreadable/partial receipt still must not
     // fall back to a raw JSON preview. A valid old query can be recognized
@@ -537,7 +540,7 @@ export function browserObservations(rows: readonly Readonly<Message>[], stage: s
     let nativeCandidate=false;
     let queryLimits: {scope:"viewport"|"all",scanLimited?:boolean,outputLimited?:boolean,unsupported?:true,textDisabled?:true}|undefined;
     const receiptPartial=partial(row);
-    if((nativePage||p.tool==="browser_view") && full.length<=64000 && row?.name===p.tool && row.text===full && indexedReceipt(row) &&
+    if((nativePage||p.tool==="browser_view"||(p.tool==="browser_tabs"&&returned)) && full.length<=64000 && row?.name===p.tool && row.text===full && indexedReceipt(row) &&
         !receiptPartial && !isSandboxObservation(p,raw) && !containsSensitiveEnvelope(full)) {
       try {
         const v=JSON.parse(full);
@@ -546,7 +549,7 @@ export function browserObservations(rows: readonly Readonly<Message>[], stage: s
         // A query describes the bounded visible-text search, not whether the
         // exact returned receipt was archived completely. No-match, omitted
         // frames and legacy unsupported clients do not prove absence.
-        const q=p.tool==="browser_view"&&identified?v.queryText:undefined;
+        const q=(p.tool==="browser_view"||p.tool==="browser_tabs")&&identified?v.queryText:undefined;
         if(q&&(q.scope==="viewport"||q.scope==="all"))queryLimits={
           scope:q.scope,...(typeof q.scanLimited==="boolean"&&{scanLimited:q.scanLimited}),
           ...(typeof q.outputLimited==="boolean"&&{outputLimited:q.outputLimited}),

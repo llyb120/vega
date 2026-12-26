@@ -682,3 +682,75 @@ test("navigation waits while the document is still loading, bounded, and reports
   await f.chrome.execute("owner", ".", { operation: "reload", tabTag: "tab", visual: "none", settleMs: 200 });
   assert(Date.now() - again < 1500);
 });
+
+
+test("explicit navigation keyword is one native observation; no-query, no-view and list retain wire semantics", async t => {
+  const f = await fixture(t);
+  const schema = CHROME_TOOL_DEFINITIONS.find(tool => tool.name === "browser_tabs")!.parameters;
+  const url = "https://example.test/offscreen";
+  const calls: Obj[] = [];
+  let legacy = false, failView = false;
+  const hooks = { inventory: true, exclusive: true, browserExpert: true, used: async () => {}, opened: async () => {} };
+  const view = (payload: Obj) => {
+    const query = payload.viewOpts?.query;
+    return {
+      url, title: "Fixture", viewport: [800, 600, 1], scroll: [0, 0, 800, 2000], items: [],
+      text: !legacy && query ? (query === "price" ? "Offscreen price: $8/month." : "") : "First visible heading.",
+      ...(!legacy && query ? { queryText: { scope: "all", scannedNodes: 12, matchedBlocks: query === "price" ? 1 : 0,
+        returnedBlocks: query === "price" ? 1 : 0, scanLimited: false, outputLimited: false, framesQueried: 1, framesOmitted: 0 } } : {}),
+    };
+  };
+  f.tabs[0].url = url;
+  f.tabs[0].title = "Fixture";
+  f.chrome.bridge.request = async (operation, args) => {
+    calls.push({ operation, ...structuredClone(args) });
+    if (operation === "tabs") return { tabs: f.tabs };
+    if (operation === "view") return view(args);
+    if (operation === "open" || operation === "goto" || operation === "select_tab") {
+      return { tabTag: "tab", tabs: f.tabs, ...(args.viewOpts ? (failView ? { viewError: "capture timed out" } : { view: view(args) }) : {}) };
+    }
+    throw Error("unexpected fixture command");
+  };
+  const nav = (args: Obj) => f.chrome.execute("owner", ".", toInternal("browser_tabs", checkArgs(schema, args), { kind: "normal" }).args, undefined, [], hooks);
+  // Controlled before/after: same observation, one fewer model-visible call
+  // and one fewer native bridge observation, not a wall-time prediction.
+  const ordinary = await nav({ action: "goto", tab: "tab", url });
+  assert.equal(ordinary.queryText, undefined);
+  assert.equal(ordinary.text, "First visible heading.");
+  const baseline = await f.chrome.execute("owner", ".", { operation: "browser_view", tab: "tab", query: "price", scope: "all", screenshot: false }, undefined, [], hooks);
+  assert.deepEqual(calls.map(x => x.operation), ["goto", "view"]);
+  calls.length = 0;
+  const combined = await nav({ action: "goto", tab: "tab", url, query: " price " });
+  assert.deepEqual(calls, [{ operation: "goto", tabTag: "tab", url, viewOpts: { screenshot: false, query: "price", scope: "all" } }]);
+  assert.equal(combined.text, baseline.text);
+  assert.deepEqual(combined.queryText, baseline.queryText);
+  assert(combined.snapshotId && combined.tab === "tab" && combined.url === url);
+  const missing = await nav({ action: "open", url, query: "unmatched" });
+  assert.equal(missing.text, "");
+  assert.equal(missing.queryText.matchedBlocks, 0);
+  assert.equal(f.chrome.activeTabs.get("owner"), "tab");
+  assert.equal(calls.at(-1)!.operation, "open");
+  assert.equal(calls.at(-1)!.viewOpts.query, "unmatched");
+  legacy = true;
+  const old = await nav({ action: "goto", url, query: "price" });
+  assert.equal(old.text, ordinary.text);
+  assert.deepEqual(old.queryText, { scope: "all", unsupported: true, scanLimited: true });
+  const suppressed = await nav({ action: "goto", url, query: "price", view: false });
+  assert.equal(calls.at(-1)!.viewOpts, undefined);
+  assert.equal(suppressed.queryText, undefined);
+  await nav({ action: "goto", url, query: "   " });
+  assert.deepEqual(calls.at(-1)!.viewOpts, { screenshot: false });
+  const listed = await nav({ action: "list", query: "Fixture" });
+  assert.equal(listed.tab, "tab");
+  assert.deepEqual(calls.at(-1)!.viewOpts, { screenshot: false });
+  await nav({ action: "switch", tab: "tab", query: "price", view: true });
+  assert.deepEqual(calls.at(-1)!.viewOpts, { screenshot: true });
+  legacy = false; failView = true;
+  const failed = await nav({ action: "goto", url, query: "price" });
+  assert.equal(failed.viewError, "capture timed out");
+  assert.equal(failed.queryText, undefined);
+  assert.equal(failed.snapshotId, undefined);
+  const count = calls.length;
+  await assert.rejects(f.chrome.execute("other", ".", { operation: "browser_tabs", action: "goto", tab: "tab", url, query: "price" }, undefined, [], hooks), /另一个并行会话占用/);
+  assert.equal(calls.length, count);
+});

@@ -2293,13 +2293,26 @@ test('real browser_view keyword query searches rendered sources through native w
   await navigate(url);
   harness=createHarness({onCdp:(method,params,_chrome,target)=>send(method,params,target)});
   harness.setTab({url,title:'Keyword fixture'});
+  // The service-worker Chrome tabs API shim forwards the navigate operation
+  // to the actual local browser, rather than preloading the target ourselves.
+  const ordinaryUpdate=harness.chrome.tabs.update;
+  harness.chrome.tabs.update=async(id,props)=>{
+    if(props.url){
+      harness.setTab({status:'loading'});
+      await navigate(props.url);
+      harness.setTab({url:props.url,status:'complete'});
+      harness.chrome.tabs.onUpdated.emit(id,{status:'complete',url:props.url},await harness.chrome.tabs.get(id));
+    }
+    return ordinaryUpdate(id,props);
+  };
   harness.scope.__runtimeFixture=runtime;
   runInNewContext(worker+'\npageRuntime=__runtimeFixture;headlessMode=true;globalThis.__exec=executeCommand;', harness.scope);
   const tab=(await harness.scope.__exec('tabs',{})).tabs[0].tag;
   const store=await Store.open(':memory:');
   t.after(()=>store.close());
   const root=await store.newSession({ownerId:'alice',employeeId:'default',taskId:'query-fixture',asyncCoordinator:true,scene:'lightweight',model:'p/m'});
-  const bridge={request:(op,args)=>harness.scope.__exec(op,args),hideCursor(){},close(){}};
+  const bridgeCalls=[];
+  const bridge={request:(op,args)=>{bridgeCalls.push({op,args:structuredClone(args)});return harness.scope.__exec(op,args);},hideCursor(){},close(){}};
   const host=new Chrome(store,bridge,'');
   // Real exclusive expert claim; a second owner must be rejected before CDP.
   await host.claimTab(root.id,tab,true);
@@ -2337,6 +2350,32 @@ test('real browser_view keyword query searches rendered sources through native w
   const source=requirementExcerptSource(row,'page');
   const quote='[Δ价格] Basic $8/month.';
   assert.equal(exactRequirementExcerpt(source,{start:source.indexOf(quote),chars:quote.length,digest:createHash('sha256').update(JSON.stringify(quote)).digest('hex')}),quote);
+
+  // Controlled actual navigation→native-view A/B. Browser context, observer,
+  // URL, query and output budget are identical. Only the model-visible
+  // operation count changes; wall-clock timing is deliberately not asserted.
+  const hooks={inventory:true,exclusive:true,browserExpert:true,used:async()=>{},opened:async()=>{}};
+  const goto=(query)=>host.execute(root.id,'.',{operation:'browser_tabs',action:'goto',tab,url,...(query?{query}:{})},undefined,[],hooks);
+  bridgeCalls.length=0;
+  const plainNavigation=await goto();
+  assert(!plainNavigation.text.includes('Basic'));
+  const baseline=await view('[δ价格]',{scope:'all'});
+  assert.deepEqual(bridgeCalls.map(x=>x.op),['goto','view']);
+  bridgeCalls.length=0;
+  const navQuery=await goto('[δ价格]');
+  assert.deepEqual(bridgeCalls.map(x=>x.op),['goto']);
+  assert.equal(navQuery.text,baseline.text);
+  assert.deepEqual(navQuery.queryText,baseline.queryText);
+  assert.notEqual(navQuery.snapshotId,baseline.snapshotId);
+  assert.equal(navQuery.url,url);assert.equal(navQuery.tab,tab);
+  await store.append(root.id,{role:'assistant',calls:[{id:'native-nav-query',name:'browser_tabs',arguments:{action:'goto',tab,url,query:'[δ价格]'}}]});
+  const navRow=await store.append(root.id,{role:'tool',name:'browser_tabs',callId:'native-nav-query',text:JSON.stringify(navQuery)});
+  const navSource=requirementExcerptSource(navRow,'page');
+  assert.equal(exactRequirementExcerpt(navSource,{start:navSource.indexOf(quote),chars:quote.length,digest:createHash('sha256').update(JSON.stringify(quote)).digest('hex')}),quote);
+  const different=await goto('a[b]');
+  assert.notEqual(different.snapshotId,navQuery.snapshotId);
+  assert.equal(different.text,'Literal a[b] tag.');
+  assert.equal(different.queryText.matchedBlocks,1);
   const viewport=await view('[δ价格]',{scope:'viewport'});
   assert.match(viewport.text,/Frame keyword/);
   assert(!viewport.text.includes('Basic'));
