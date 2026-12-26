@@ -133,6 +133,7 @@ export const TASK_COMMANDS = ["update", "set_instructions", "set_profile", "resc
 export const MEMORY_COMMANDS = ["confirm", "merge", "keep", "archive", "restore", "feedback", "pin", "unpin", "forget"];
 
 export type ToolContext = {
+  rsiChat?: boolean;
   /** normal: user session; chat: employee chat; task: employee task (main or computer side). */
   kind: "normal" | "chat" | "task";
   asyncCoordinator?: boolean;
@@ -204,6 +205,9 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       runAt: beijing("开始时间；省略立即排队"), delayMinutes: delayMinutes("多久后开始"),
       profile,
       workKind: str("按本次最终交付目标填写（与 profile 模型无关）：实际开发/修复/构建测试/工程验收/代码审查用 coding；简单查文件、业务数据调研、撰写报告、纯 UI 视觉精调/样式微调或仅调研产出代码改动方案而不实施用 general（后者产出改动方案时仍由规划器参与，不触发代码实现验收；UI 视觉精调在阶段内自闭合）。", { enum: ["coding", "general"] }),
+    };
+    if (ctx.rsiChat) createProps.continuous = {
+      type: "boolean", description: "仅当归属者明确委托持续找活、反复处理新事项时设为 true。以本条用户原文为范围，系统管理节奏。单次请求、讨论、指定时刻或周期的定时任务不传。",
     };
     if (ctx.kind === "chat" && !ctx.group) createProps.requestItem = str(
       "仅在用户要求一条消息新建多项独立任务时，逐项调用，填本项在用户原文中的唯一短语或单号，原样保留在 instructions 中。重试沿用。同一需求的步骤、跨仓工作不拆单。",
@@ -559,7 +563,7 @@ export const EMPLOYEE_TOOLS = new Set([
 ]);
 export const VAULT_TOOLS = new Set(["vault_list", "vault_get"]);
 /** Calls that suspend, hand off or end the turn: they must be the only call in a batch. */
-export const STANDALONE_TOOLS = new Set(["ask_parent", "task_request_approval", "task_ask_user", "task_wait", "task_reschedule", "task_relay_computer", "task_complete"]);
+export const STANDALONE_TOOLS = new Set(["rsi_batch", "ask_parent", "task_request_approval", "task_ask_user", "task_wait", "task_reschedule", "task_relay_computer", "task_complete"]);
 
 export type Internal = { tool: "chrome" | "employee"; args: Obj; target?: "task" };
 
@@ -596,7 +600,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         if (typeof a.dedupeKey !== "string" || !a.dedupeKey.trim())
           throw new ArgumentError("周期定时执行中派发独立任务必须提供业务唯一 dedupeKey");
       }
-      return employee(defined({ action: "add", kind: "todo", text: a.instructions, title: a.title, chainTitle: a.chainTitle, key: a.dedupeKey, requestItem: a.requestItem, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile, workKind: a.workKind }));
+      return employee(defined({ action: "add", kind: "todo", text: a.instructions, continuous: a.continuous, title: a.title, chainTitle: a.chainTitle, key: a.dedupeKey, requestItem: a.requestItem, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile, workKind: a.workKind }));
     case "employee_task_manage": {
       const r = a.request, id = a.taskId;
       switch (r.command) {

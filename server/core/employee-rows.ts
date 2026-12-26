@@ -20,7 +20,16 @@ export async function loadRows(store: Store, employee: string, state: Obj, opts?
     const current = await store.employeeTask(id);
     if (current?.employee !== employee) tasks = [];
     else if (current.task.scheduleTemplateId) tasks = await store.employeeTasks(employee);
-    else tasks = [{ id, data: JSON.stringify(current.task) }];
+    else {
+      tasks = [{ id, data: JSON.stringify(current.task) }];
+      // An RSI completion can advance its plan's next check. Keep the common
+      // path bounded and track both rows in the same transaction.
+      if (current.task.rsi?.kind === "work" && current.task.rsi.planId) {
+        const plan = await store.employeeTask(current.task.rsi.planId);
+        if (plan?.employee === employee && plan.task.rsi?.kind === "plan")
+          tasks.push({ id: plan.task.id, data: JSON.stringify(plan.task) });
+      }
+    }
   } else {
     tasks = await store.employeeTasks(employee);
   }

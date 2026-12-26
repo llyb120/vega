@@ -1733,7 +1733,7 @@ export default defineEventHandler(async (event) => {
         check(false, 404, "Browser route not found");
       }
       if (path[2] === "control" && method === "POST") {
-        if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "experimentalProgressiveQuery") || Object.hasOwn(a, "experimentalCausalChain") || Object.hasOwn(a, "deliveryReviewEnabled") || Object.hasOwn(a, "deliveryReviewMode"))
+        if (Object.hasOwn(a, "rsiEnabled") || Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "experimentalProgressiveQuery") || Object.hasOwn(a, "experimentalCausalChain") || Object.hasOwn(a, "deliveryReviewEnabled") || Object.hasOwn(a, "deliveryReviewMode"))
           check(a.action === "settings", 403, "仅保存 BOT 设置时允许提交这些字段");
         if (["experimentalCausalChain", "deliveryReviewEnabled", "deliveryReviewMode"].some(key => Object.hasOwn(a, key))) {
           check(access.mine && user.role !== "viewer", 403, "只有 BOT 归属者可以修改设置");
@@ -1778,7 +1778,7 @@ export default defineEventHandler(async (event) => {
         }
         const canManage = user.role !== "viewer" && state.ownerId === user.id;
         const canConfigure = !!user.id && canManage;
-        const { enabled, workStart, workEnd, useNewScheduler, experimentalAlignment, experimentalProgressiveQuery, experimentalCausalChain, deliveryReviewEnabled, deliveryReviewMode, ...visible } = state;
+        const { enabled, workStart, workEnd, useNewScheduler, rsiEnabled, experimentalAlignment, experimentalProgressiveQuery, experimentalCausalChain, deliveryReviewEnabled, deliveryReviewMode, ...visible } = state;
         const project = await interimDisplay(store, visible.tasks);
         const scoped = visible.tasks.map(task => requirementView(project(task, employee.employeeId), alignmentEnabled(state), query.get("stepSummaries") === "1"));
         const tasks = (query.get("stepSummaries") === "1" ? scoped.map(query.get("chatSummaries") === "1" ? chatTaskSummary : withoutStepOutputs) : scoped).map(sanitizeTaskForDisplay);
@@ -1802,7 +1802,7 @@ export default defineEventHandler(async (event) => {
           ...(access.readOnly && { alerts: await botAlerts(store, base.id, user.id) }),
           // Read-only capability for older clients that still gate continuous chat on this field.
           ...(access.writable && { useNewScheduler: true }),
-          ...(canManage && { experimentalAlignment: experimentalAlignment === true, experimentalProgressiveQuery: experimentalProgressiveQuery === true }),
+          ...(canManage && { rsiEnabled: rsiEnabled === true, experimentalAlignment: experimentalAlignment === true, experimentalProgressiveQuery: experimentalProgressiveQuery === true }),
           sleeping: Boolean(state.sleeping),
           ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
           ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),
