@@ -526,15 +526,16 @@ function excerptPointer(ref:string,format:RequirementExcerptPointer["format"],te
   if(containsSensitiveEnvelope(excerpt)||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(excerpt))return;
   return {ref,format,start,chars,digest:sha(excerpt)};
 }
-function statementPointer(receipt:ActualReceipt,statement:string,raw=false){
+function statementPointer(receipt:ActualReceipt,statement:string,raw=false,valueRawStart?:number|null){
   const original=raw?receipt.row.text:receipt.text;
   // The complete enclosing statement was already validated. A trailing
   // source newline/leading layout space is not part of its reported quote.
   // Strip only surrounding whitespace, never words or punctuation.
   statement=statement.trim();
   if(!original||!statement||statement.length>EXCERPT_MAX)return;
+  if(valueRawStart===null)return;
   const start=original.indexOf(statement);
-  if(start<0||original.indexOf(statement,start+1)>=0)return;
+  if(start<0||original.indexOf(statement,start+1)>=0||valueRawStart!==undefined&&start!==valueRawStart)return;
   const format=raw?"raw":receipt.row.name==="read"?"read":isNativeBrowser(receipt.row.name)?"page":"raw";
   return excerptPointer(receipt.ref,format,original,start,statement.length);
 }
@@ -653,7 +654,9 @@ export function requirementAnchorValid(set:RequirementSetV1|undefined,id:string,
 type CoverageLink={id:string;ref?:string;evidence?:string;claim?:string;requirementQuote?:string;outcome?:"observed"|"unconfirmed"|"not_disclosed"};
 export type RequirementEvidenceKind="tool_output"|"native_observation"|"typed_condition"|"typed_mismatch";
 type Outcome={state:HostRequirementState;investigated:boolean;linked:boolean;refs:string[]};
-type ActualReceipt={row:Readonly<Message>;origin:NonNullable<ReturnType<typeof callOrigin>>;source:RequirementEvidenceSource;ref:string;text?:string;replacementRead:boolean};
+type BrowserEvalLeaf={text:string;offset:number;length:number};
+type ActualReceipt={row:Readonly<Message>;origin:NonNullable<ReturnType<typeof callOrigin>>;source:RequirementEvidenceSource;ref:string;text?:string;replacementRead:boolean;
+  browserEvalLeaves?:readonly BrowserEvalLeaf[]|null};
 
 /** Observable source text only. No model-authored browser_eval/shell payload,
  * arbitrary returned "value" from JS, or a mere title grants topic coverage. */
@@ -725,6 +728,67 @@ function actualPassage(text:string,quote:string){
   const lines=quote.split("\n");
   if(lines.every(l=>/^\d+\|/.test(l)))return context(lines.map(l=>l.replace(/^\d+\|/,"")).join("\n"));
 }
+/** A browser execution's structured return is tool output, not page truth.
+ * Match a literal in one decoded value string, never in keys, surrounding
+ * metadata or a synthetic concatenation. Bound the whole traversal so an
+ * unexamined leaf cannot silently make a repeated quote appear unique.
+ * The raw leaf range is retained in memory only to reject fabricated offsets
+ * when JSON escaping means the decoded statement is not a raw substring. */
+function browserEvalValueLeaves(receipt:ActualReceipt,raw:string):readonly BrowserEvalLeaf[]|undefined{
+  if(receipt.browserEvalLeaves!==undefined)return receipt.browserEvalLeaves||undefined;
+  // Per-evaluation memo only: a batch of claims can cite the same receipt
+  // without parsing its complete JSON again. A failed traversal stays failed.
+  receipt.browserEvalLeaves=null;
+  const tree=strictTree(raw);if(tree?.type!=="object")return;
+  for(const k of ["ok","success"])if(prop(tree,k)&&prop(tree,k)?.value!==true)return;
+  for(const k of ["truncated","previewTruncated","inlineTruncated","partial","dryRun","dry_run"])
+    if(prop(tree,k)?.value===true)return;
+  if(["archivePath","archiveWarning","error","viewError","loadingHint"].some(k=>prop(tree,k)!==undefined))return;
+  const value=prop(tree,"value");if(!value)return;
+  let nodes=0;
+  const leaves:BrowserEvalLeaf[]=[];
+  const visit=(n:Node,depth:number):boolean=>{
+    if(++nodes>4096||depth>16)return false;
+    if(n.type==="string"){
+      const text=n.value;
+      if(leaves.length>=256||typeof text!=="string"||text.length>64*1024||!completeReceipt(receipt.row,text))return false;
+      leaves.push({text,offset:n.offset,length:n.length});return true;
+    }
+    if(n.type==="array")return (n.children||[]).every(x=>visit(x,depth+1));
+    if(n.type==="object")return (n.children||[]).every(p=>{
+      const [key,child]=p.children||[];
+      // The serialized envelope already passed the ordinary secret guard;
+      // reject a credential-shaped decoded key as well (including escapes).
+      return !!child&&typeof key?.value==="string"&&!/^(?:password|passwd|api[_-]?key|secret|access[_-]?token|refresh[_-]?token|private[_-]?key|cookie|authorization)$/i.test(key.value)&&visit(child,depth+1);
+    });
+    return n.type==="number"||n.type==="boolean"||n.type==="null";
+  };
+  if(!visit(value,0))return;
+  receipt.browserEvalLeaves=leaves;return leaves;
+}
+function browserEvalValuePassage(receipt:ActualReceipt,raw:string,evidence:string):{quote:string;valueRawStart:number|null}|undefined{
+  if(evidence.length<3||evidence.length>2048||containsSensitiveEnvelope(evidence))return;
+  const leaves=browserEvalValueLeaves(receipt,raw);if(!leaves)return;
+  let matched:BrowserEvalLeaf|undefined;
+  for(const leaf of leaves){
+    const at=leaf.text.indexOf(evidence);if(at<0)continue;
+    if(matched||leaf.text.indexOf(evidence,at+1)>=0)return;
+    matched=leaf;
+  }
+  if(!matched)return;
+  const {text,offset,length}=matched,quote=actualPassage(text,evidence);if(!quote)return;
+  const statement=quote.trim(),position=text.indexOf(statement);
+  // Raw locator is optional. Only a canonical serialized leaf can be mapped
+  // by an exact encoded-prefix length, and the selected statement itself
+  // must require no escaping. Do not point into an escape sequence or copy
+  // newly decoded characters into a public report/source projection.
+  let valueRawStart:number|null=null;
+  if(statement&&position>=0&&JSON.stringify(text)===raw.slice(offset,offset+length)&&JSON.stringify(statement).slice(1,-1)===statement){
+    const start=offset+1+JSON.stringify(text.slice(0,position)).length-2;
+    if(raw.slice(start,start+statement.length)===statement)valueRawStart=start;
+  }
+  return {quote,valueRawStart};
+}
 /** Explicit source links are literal provenance, not host semantic review.
  * A source question/conditional can be cited, but is not a result.
  * Negative disclosure is recognized only from an exact full-topic declaration
@@ -754,7 +818,8 @@ function nativeAnchor(row:Readonly<Message>,anchor:CoverageAnchor){
   const t=observationText(row),quote=t&&actualPassage(t,anchor.evidence);
   return quote&&!unresolvedStatement(quote)?quote:undefined;
 }
-function explicitSource(receipt:ActualReceipt,anchor:CoverageAnchor){
+type LinkedRequirementSource={kind:"native_observation"|"tool_output";quote:string;raw:boolean;valueRawStart?:number|null};
+function explicitSource(receipt:ActualReceipt,anchor:CoverageAnchor):LinkedRequirementSource|undefined{
   if(anchor.receiptDigest&&anchor.receiptDigest!==receiptDigest(receipt.row)||!anchor.evidence)return;
   const native=receipt.source.allowedRefs.has(receipt.ref)&&!receipt.source.selfProducedRefs?.has(receipt.ref)&&receipt.text;
   const quote=native&&actualPassage(native,anchor.evidence);
@@ -774,8 +839,14 @@ function explicitSource(receipt:ActualReceipt,anchor:CoverageAnchor){
   // be linked with that weaker kind, never upgraded to native.
   if(!receipt.source.toolOutputRefs?.has(receipt.ref)&&
       !["browser_eval","bash","bash_poll","mcp"].includes(receipt.row.name||""))return;
-  const raw=actualToolOutput(receipt.row),literal=raw&&actualPassage(raw,anchor.evidence);
-  return literal?{kind:"tool_output" as const,quote:literal,raw:true}:undefined;
+  const raw=actualToolOutput(receipt.row);
+  if(receipt.row.name==="browser_eval"){
+    if(!raw||receipt.source.selfProducedRefs?.has(receipt.ref))return;
+    const literal=browserEvalValuePassage(receipt,raw,anchor.evidence);
+    return literal?{kind:"tool_output",...literal,raw:true}:undefined;
+  }
+  const literal=raw&&actualPassage(raw,anchor.evidence);
+  return literal?{kind:"tool_output",quote:literal,raw:true}:undefined;
 }
 function summarize(scope:HostRequirementSummary["scope"],revision:number,set:RequirementSetV1|undefined,task:Task,
   items:readonly RequirementItemV1[],outcomes:ReadonlyMap<string,Outcome>,kinds:Readonly<Record<string,Record<string,RequirementEvidenceKind>>>):HostRequirementSummary{
@@ -975,7 +1046,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
       if(!refs.includes(a.ref)&&refs.length>=16)continue;
       reportEvidence[item.id]=[...new Set([...refs,a.ref])];
       (reportEvidenceKinds[item.id]??={})[a.ref]="tool_output";
-      const excerpt=excerptIds.has(item.id)&&statementPointer(receipt,source.quote,source.raw);
+      const excerpt=excerptIds.has(item.id)&&statementPointer(receipt,source.quote,source.raw,source.valueRawStart);
       if(excerpt)reportExcerpts[item.id]=[...(reportExcerpts[item.id]||[]),excerpt].slice(0,16);
     }
     if(isAuthoritativeRequirement(item)&&state!==(item.field?"condition_met":"observed"))
@@ -1009,7 +1080,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
       const state:HostRequirementState=linked.kind==="tool_output"||a.outcome==="unconfirmed"||unresolvedStatement(linked.quote)?"unknown":
         a.outcome==="not_disclosed"?(explicitUndisclosed(item.object.value.value,linked.quote)?"not_disclosed":"unknown"):"observed";
       results.push({receipt,state,kind:linked.kind,
-        excerpt:excerptIds.has(item.id)?statementPointer(receipt,linked.quote,linked.raw):undefined});
+        excerpt:excerptIds.has(item.id)?statementPointer(receipt,linked.quote,linked.raw,linked.valueRawStart):undefined});
     }
     const candidate=words.length>0&&clauses.length<=64&&automatic.some(receipt=>words.some(word=>hasTerm(receipt.text!,word)));
     // Do not discard contrary sources or suggest a claim was checked simply
@@ -1047,7 +1118,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
       }
       const linked=explicitSource(receipt,a.anchor);
       if(!linked||linked.kind!==kind)continue;
-      preferred.set(a.ref,excerptIds.has(id)?statementPointer(receipt,linked.quote,linked.raw):undefined);
+      preferred.set(a.ref,excerptIds.has(id)?statementPointer(receipt,linked.quote,linked.raw,linked.valueRawStart):undefined);
     }
     if(preferred.size){
       reportClaimRefs[id]=[...preferred.keys()].slice(0,16);
