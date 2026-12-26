@@ -1315,8 +1315,15 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
       await store.append(rootSession.id,{role:"assistant",calls:[{id:callId,name:"read",arguments:{path:"/fixture/synthetic.txt"}}]});
       const row=await store.append(rootSession.id,{role:"tool",callId,name:"read",text:raw});
       const task=(await worker.findTask(id))!;
+      const {emptyHostRequirementCounts}=await import("../shared/host-delivery-proof");
+      const counts=emptyHostRequirementCounts();counts.observed=1;counts.unknown=1;
+      const refKey="main#"+row.seq;
       const proof=await buildHostProofSummary(store,rootSession,task,{disposition:"host_checked",bodyDigest:partialDigest(body),
-        sources:[{session:rootSession,rows:await store.messages(rootSession.id),after:0}],proofs:[{ref:"main#"+row.seq,tool:"read",ok:true,result:raw}]},new Redactor(),new AbortController().signal);
+        requirements:{scope:"registered",requiredCount:2,counts,revision:task.revision||0,digest:partialDigest([callId,"registered fixture"]),
+          facts:[{id:"registered-item",label:"Synthetic registered requirement",state:"observed",requirementId:"registered-item",requirementSource:"model_registered",evidenceState:"linked",investigated:true},
+            {id:"unknown-item",label:"Synthetic missing result",state:"unknown",requirementId:"unknown-item",requirementSource:"model_registered",evidenceState:"unconfirmed",investigated:true}],
+          coverage:{version:1,denominator:2,evidenceCount:1,programVerifiedCount:0,investigatedCount:2,notDisclosedCount:0}},
+        reportEvidence:{"registered-item":[refKey]},sources:[{session:rootSession,rows:await store.messages(rootSession.id),after:0}],proofs:[{ref:refKey,tool:"read",ok:true,result:raw}]},new Redactor(),new AbortController().signal);
       assert.ok(proof);
       const result=await saveDeliveryVersion(store,created.id,task,body,"host_checked",undefined,body,undefined,false,undefined,undefined,undefined,proof);
       assert.ok(result);
@@ -1345,7 +1352,11 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     await get(page(first.id,first.ref),404);
     const publicDetail=await get(versionPath(first.id));
     assert.ok(publicDetail.hostAcceptance);
+    assert.equal(publicDetail.hostAcceptance.coverage.evidenceCount,1);assert.equal(publicDetail.hostAcceptance.coverage.programVerifiedCount,0);
+    assert.equal(publicDetail.hostAcceptance.facts[0].requirementSource,"model_registered");
     assert.ok(!JSON.stringify(publicDetail.hostAcceptance).includes("ORIGINAL_FIXTURE_ONE"));
+    const issues=publicDetail.hostCoverageIssues;
+    assert.equal(issues.total,1);assert.equal(issues.items[0].reason,"ambiguous_result");
     const graph=publicDetail.hostCausalIndex;
     assert.equal(graph?.events.length,1);assert.equal(graph.events[0].proofRef,first.ref);
     assert.ok(!JSON.stringify(graph).includes("ORIGINAL_FIXTURE_ONE")&&!JSON.stringify(graph).includes(rootSession.id));
@@ -1354,7 +1365,7 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     headers=aliceHeaders;assert.deepEqual((await get(versionPath(first.id))).hostCausalIndex,graph);
     headers=bobHeaders;assert.deepEqual((await get(versionPath(first.id))).hostCausalIndex,graph);
     await get(page(first.id,first.ref),404);
-    headers=await login("observer");assert.deepEqual((await get(versionPath(first.id))).hostCausalIndex,graph);
+    headers=await login("observer");const readOnlyDetail=await get(versionPath(first.id));assert.deepEqual(readOnlyDetail.hostCausalIndex,graph);assert.deepEqual(readOnlyDetail.hostCoverageIssues,issues);
     await get(page(first.id,first.ref),404);
     headers=owner;await post(url+"/sharing",{userId:alice.id,access:"revoked"});
     headers=aliceHeaders;await get(page(first.id,first.ref),404);

@@ -16,6 +16,7 @@ import { versionText } from "./delivery-versions";
 import { partialDigest } from "./partial-delivery";
 import { buildCausalLedger } from "./task-causal-chain";
 import { checkTaskRequirements } from "./task-requirements";
+import { normalizeCompletionCoverage } from "./coverage-submission";
 import { buildHostProofSummary, hostProofCurrent, type HostProofSource, type HostProofSummaryV1 } from "./host-proof";
 import type { Task } from "./employee";
 import type { Message, Session, Store } from "./store";
@@ -340,18 +341,23 @@ export class HostDeliveryGate {
     // session, READ/FIND, review cache or prior PASS participates.
     const allowedProofs = proofs.filter(p=>!scopedSources.has(p.ref.split("#")[0]) &&
       !delivery.waivedStages?.includes(p.ref.split("#")[0])&&!p.temporaryStylePatch&&!p.offlineSandbox);
-    const sources:HostProofSource[] = [{session:this.session,rows:recent,after:boundary,retirement}];
+    const sources:(HostProofSource & {coverage?:Coverage})[] = [{session:this.session,rows:recent,after:boundary,retirement,coverage:mainInventory}];
     for(const entry of entries) {
       if(!entry || scopedSources.has(entry.stage.id) || delivery.waivedStages?.includes(entry.stage.id)) continue;
       const first=entry.stage.phaseRuns?.find(run=>run.seq>boundary);
-      sources.push({session:entry.stage,rows:entry.stageRows,after:Math.max((first?.startMsgSeq||1)-1,entry.stage.checkpointSeq||0),retirement:entry.sourceCut});
+      sources.push({session:entry.stage,rows:entry.stageRows,after:Math.max((first?.startMsgSeq||1)-1,entry.stage.checkpointSeq||0),retirement:entry.sourceCut,coverage:entry.coverage});
     }
     const eligibleRefs = new Set(allowedProofs.filter(p=>isSource(p)&&!p.navigationError).map(p=>p.ref));
     const causal=buildCausalLedger(this.session,task,boundary,partialDigest(delivery.body),retirement,sources,allowedProofs,
       {canQuery:p=>allowedProofs.includes(p),describe:()=>({completeness:"inline"})},checkResults);
     const invalidatedRefs=new Set(causal.events.filter(event=>event.state==="invalidated").map(event=>event.ref));
+    // A read of an explicitly linked self-written file is an actual local
+    // observation, not an independent source for a research-topic result.
+    // Use the already computed exact relation; never infer from a path name.
+    const selfProducedRefs=new Set(causal.events.filter(event=>event.relation==="read_after_write").map(event=>event.ref));
     const requirement = await checkTaskRequirements(this.store,this.session,task,sources.map(source=>({...source,
-      invalidatedRefs,allowedRefs:new Set([...eligibleRefs].filter(ref=>ref.startsWith((source.session.id===this.session.id?"main":source.session.id)+"#")))})));
+      invalidatedRefs,selfProducedRefs,allowedRefs:new Set([...eligibleRefs].filter(ref=>ref.startsWith((source.session.id===this.session.id?"main":source.session.id)+"#")))})),
+      normalizeCompletionCoverage(delivery.coverage)?.filter(link=>this.redact.text(JSON.stringify(link))===JSON.stringify(link)));
     let hostProof:HostProofSummaryV1|undefined;
     const currentSources = async () => {
       if (taskFence(task) !== expectedTask || !await phaseRefs.current() || !await requirement.current() ||
@@ -405,7 +411,7 @@ export class HostDeliveryGate {
     const noSnapshot=task.novaVerify||task.silent||task.schedule?.repeat;
     if(!noSnapshot){
       hostProof=await buildHostProofSummary(this.store,this.session,task,{disposition,bodyDigest:partialDigest(delivery.body),
-        requirements:requirement.summary,requirementEvidence:requirement.requirementEvidence,sources,proofs:allowedProofs,checks:checkResults},this.redact,this.signal);
+        requirements:requirement.summary,requirementEvidence:requirement.requirementEvidence,reportEvidence:requirement.reportEvidence,sources,proofs:allowedProofs,checks:checkResults},this.redact,this.signal);
       if(!hostProof)return changedContext();
     }
     if(!await currentSources()) return changedContext();

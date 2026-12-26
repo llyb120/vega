@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { emptyHostRequirementCounts, type HostAcceptance, type HostCausalEvent, type HostCausalIndex, type HostCausalEndpoint, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
+import { emptyHostRequirementCounts, type HostAcceptance, type HostCoverageIssue, type HostCoverageIssues, type HostCausalEvent, type HostCausalIndex, type HostCausalEndpoint, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
 import type { Task } from "./employee";
 import type { Proof } from "./delivery-review";
 import type { Message, Session, Store } from "./store";
@@ -19,6 +19,8 @@ const DIGEST = /^[a-f0-9]{64}$/;
 const FACT_LIMIT = 48;
 const PAGE_SIZE = 4096;
 const CAUSAL_LIMIT = 48;
+const COVERAGE_ISSUE_SUMMARY_LIMIT = 8;
+const COVERAGE_ISSUE_DETAIL_LIMIT = 1024;
 export type HostProofSource = {session:Session;rows:readonly Readonly<Message>[];after:number;retirement?:string};
 type SourceBinding = {
   session:string; seq:number; authorSeq?:number; authorDigest?:string;
@@ -28,6 +30,9 @@ type SourceBinding = {
   causal?:{state:string;kind:string;rowHash:string;relation?:string;after?:string;invalidatedBy?:string;tool?:string};
   /** A bounded diagnostic-only binding, never an additional acceptance or raw capability. */
   causalOnly?:true;
+  /** New report-only link outside original observation/required scope. The
+   * raw route checks it afresh; this does not add a delivery gate. */
+  reportOnly?:true;
 };
 type FrameBinding = {
   session:string; scope:string; currentScope:string; generation?:string;
@@ -38,6 +43,8 @@ export type HostProofSummaryV1 = {
   bodyDigest:string; requirementDigest?:string; taskFence:string; sources:SourceBinding[];
   /** Only new snapshots know the actual eligible ledger denominator. */
   causalTotal?:number;
+  /** Safe exact version-only issue index, never copied wholesale to chat. */
+  coverageIssues?:HostCoverageIssues;
 };
 
 const stableScope = (s:Session) => partialDigest([s.id,s.ownerId,s.taskId,s.employeeId,s.groupId,s.taskGroupId,s.botUserId,s.phaseParent,s.stageSource,s.phaseRole]);
@@ -115,6 +122,20 @@ export function projectHostCausalIndex(proof:HostProofSummaryV1):HostCausalIndex
   const total=Number.isSafeInteger(proof.causalTotal)&&proof.causalTotal!>=events.length?proof.causalTotal!:null;
   return {version:1,completeness:total===null?"recorded_subset":"bounded",total,omitted:total===null?null:total-events.length,events};
 }
+/** Exact selected-version safe issue detail; no later rows, labels or
+ * coverage are recovered, and no model or raw session identifier is exposed. */
+export function projectHostCoverageIssues(proof:HostProofSummaryV1):HostCoverageIssues|undefined {
+  const value=proof.coverageIssues,summary=proof.acceptance.coverage?.issues;
+  if(!validHostProofSummary(proof)||!value||!summary||!Number.isSafeInteger(value.total)||value.total<0||
+      !Array.isArray(value.items)||value.items.length>COVERAGE_ISSUE_DETAIL_LIMIT||value.omitted!==value.total-value.items.length||value.omitted<0||
+      summary.total!==value.total||value.total>proof.acceptance.requiredCount||
+      (value.unnamedCount!==undefined&&(!Number.isSafeInteger(value.unnamedCount)||value.unnamedCount<0||value.unnamedCount+value.total>proof.acceptance.requiredCount)))return;
+  const states=new Set(["failed","not_disclosed","unknown","pending"]),reasons=new Set(["missing_result","ambiguous_result","invalidated","self_produced","condition_mismatch","source_not_disclosed"]);
+  if(value.items.some(i=>!i||typeof i.id!=="string"||!/^f-[a-f0-9]{64}$/.test(i.id)||typeof i.label!=="string"||i.label.length>180||
+      !states.has(i.state)||!reasons.has(i.reason)))return;
+  return {total:value.total,items:value.items.map(({id,label,state,reason})=>({id,label,state,reason})),omitted:value.omitted,
+    ...(value.unnamedCount!==undefined&&{unnamedCount:value.unnamedCount})};
+}
 function eligibleRawTool(name:string) {
   // Actual bounded data/operation results, never credentials, provider or
   // scheduler internals.  Generic MCP outputs/private advisor streams are not
@@ -160,7 +181,7 @@ async function archiveIdentity(store:Store,source:Session,row:Readonly<Message>,
  * This is a frozen observation manifest, not a second decision engine. */
 export async function buildHostProofSummary(store:Store,root:Session,task:Task,input:{
   disposition:HostAcceptance["kind"];bodyDigest:string;requirements?:HostRequirementSummary;
-  requirementEvidence?:Readonly<Record<string,readonly string[]>>;sources:readonly HostProofSource[];
+  requirementEvidence?:Readonly<Record<string,readonly string[]>>;reportEvidence?:Readonly<Record<string,readonly string[]>>;sources:readonly HostProofSource[];
   proofs:readonly Proof[];checks?:readonly {ref:string;subject:string;detail:string}[];
 },redact:Redactor,signal:AbortSignal):Promise<HostProofSummaryV1|undefined> {
   signal.throwIfAborted();
@@ -170,10 +191,16 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   if(!live||currentScope(live)!==currentScope(root)||cut?.whole||
      await store.archiveOwnerId(["employees",root.employeeId])!==root.ownerId)return;
   if(input.requirements){
-    const r=input.requirements, counts=Object.keys(emptyHostRequirementCounts()).map(k=>r.counts[k as keyof typeof r.counts]);
+    const r=input.requirements, counts=Object.keys(emptyHostRequirementCounts()).map(k=>r.counts[k as keyof typeof r.counts]??(k==="not_disclosed"&&!r.coverage?0:undefined));
     if(r.revision!==(task.revision||0)||!DIGEST.test(r.digest)||!["closed","registered","unknown"].includes(r.scope)||
-        !Number.isSafeInteger(r.requiredCount)||r.requiredCount<0||counts.some(n=>!Number.isSafeInteger(n)||n<0)||
-        counts.reduce((a,b)=>a+b,0)!==r.requiredCount)return;
+        !Number.isSafeInteger(r.requiredCount)||r.requiredCount<0||counts.some(n=>!Number.isSafeInteger(n)||n!<0)||
+        counts.reduce<number>((a,b)=>a+b!,0)!==r.requiredCount)return;
+    if(r.coverage){
+      const c=r.coverage, numbers=[c.evidenceCount,c.programVerifiedCount,c.investigatedCount,c.notDisclosedCount];
+      if(c.version!==1||c.denominator!==(r.scope==="unknown"||!r.requiredCount?null:r.requiredCount)||
+          numbers.some(n=>!Number.isSafeInteger(n)||n<0||n>r.requiredCount)||c.programVerifiedCount!==r.counts.condition_met||
+          c.notDisclosedCount!==r.counts.not_disclosed||c.programVerifiedCount>c.evidenceCount||c.evidenceCount>c.investigatedCount)return;
+    }
   }
   const sources=input.sources.filter(s=>frameLinked(root,s.session,task.id)&&s.session.phaseRole!=="planner"&&s.session.phaseRole!=="verifier");
   if(new Set(sources.map(s=>s.session.id)).size!==sources.length)return;
@@ -185,6 +212,10 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     if(!p.temporaryStylePatch&&!p.offlineSandbox)proofMap.set(p.ref,p);
   }
   const required=new Set(Object.values(input.requirementEvidence||{}).flat());
+  // Only first-page reported links need detail bindings. Metrics retain the
+  // full host-evaluated denominator/counts, independently of the 48-fact cap.
+  const reported=new Set((input.requirements?.facts||[]).slice(0,FACT_LIMIT).flatMap(f=>
+    (input.reportEvidence?.[f.requirementId||f.id]||[]).slice(0,1)));
   const ledger=buildCausalLedger(root,task,task.cycleBoundarySeq||0,input.bodyDigest,cut?.generation,sources,[...proofMap.values()],{
     canQuery:p=>proofMap.get(p.ref)===p,
     describe:p=>({ref:p.ref,tool:p.tool,completeness:"inline"}), // descriptive only; exact manifest below
@@ -194,12 +225,16 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   let omittedObservations=0;
   // Prefer required sources and counterevidence without letting successes
   // erase previous failures.  The display limit is separate from source guards.
-  const ordered=[...proofMap.values()].sort((a,b)=>Number(required.has(b.ref))-Number(required.has(a.ref))||Number(a.ok)-Number(b.ok));
+  const originalOrder=[...proofMap.values()].sort((a,b)=>Number(required.has(b.ref))-Number(required.has(a.ref))||Number(a.ok)-Number(b.ok));
+  const originalWindow=new Set(originalOrder.slice(0,FACT_LIMIT).map(p=>p.ref));
+  // Preserve priority of actual counterevidence. Additional report links
+  // may be retained beyond the ordinary window, never displace failures.
+  const ordered=originalOrder.slice().sort((a,b)=>Number(required.has(b.ref))-Number(required.has(a.ref))||Number(a.ok)-Number(b.ok)||Number(reported.has(b.ref))-Number(reported.has(a.ref)));
   for(const p of ordered){
     signal.throwIfAborted();
     // Only the bounded display projection plus all required anchors need
     // store I/O. Full source history remains durable and is not recirculated.
-    if(observationFacts.length>=FACT_LIMIT&&!required.has(p.ref)){omittedObservations++;continue;}
+    if(observationFacts.length>=FACT_LIMIT&&!required.has(p.ref)&&!reported.has(p.ref)){omittedObservations++;continue;}
     const m=/^(.+)#([1-9]\d*)$/.exec(p.ref);
     if(!m)continue;
     const s=sourceMap.get(m[1]!);if(!s)continue;
@@ -224,6 +259,7 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
       !containsSensitiveEnvelope(row.text)&&redact.text(row.text)===row.text);
     const binding:SourceBinding={session:source.id,seq,canonical:p.ref,proofRef,scope:stableScope(source),currentScope:currentScope(source),
       generation:sourceCut?.generation,rowDigest:rowDigest(row),runDigest:runDigest(source,seq),...identity,negative,required:required.has(p.ref),rawReadable,...author,
+      ...(!required.has(p.ref)&&reported.has(p.ref)&&!originalWindow.has(p.ref)&&{reportOnly:true as const}),
       ...(causal&&{causal:{state:causal.state,kind:causal.kind,rowHash:causal.rowHash,relation:causal.relation,after:causal.after,invalidatedBy:causal.invalidatedBy,tool:causalTool(causal.tool)}})};
     bindings.set(p.ref,binding);
     let detail=state==="failed"?"失败或未完成":state==="pending"?"仍在运行":state==="observed"?"已记录实际回执":"结果尚未确定";
@@ -241,10 +277,31 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   // source or one with a failed/pending receipt.
   for(const ref of required)if(!bindings.has(ref)||bindings.get(ref)?.negative)return;
   const requirements=input.requirements,requirementFacts=(requirements?.facts||[]).map(f=>{
-    const binding=(input.requirementEvidence?.[f.requirementId||f.id]||[]).map(ref=>bindings.get(ref)).find(Boolean);
-    return {id:safeId("requirement:"+f.id),label:safeLabel(f.label,redact),state:f.state,requirementId:f.requirementId||f.id,
+    const requirementId=f.requirementId||f.id;
+    const binding=[...(input.requirementEvidence?.[requirementId]||[]),...(input.reportEvidence?.[requirementId]||[])].map(ref=>bindings.get(ref)).find(Boolean);
+    return {id:safeId("requirement:"+f.id),label:safeLabel(f.label,redact),state:f.state,requirementId,
+      ...(f.requirementSource&&{requirementSource:f.requirementSource}),...(f.evidenceState&&{evidenceState:f.evidenceState}),
+      ...(f.investigated!==undefined&&{investigated:f.investigated}),
       ...(binding&&{availability:binding.availability,...(binding.rawReadable&&{proofRef:binding.proofRef})})} satisfies HostProofFact;
   });
+  const issueRows:HostCoverageIssue[]=requirements?.coverage?requirementFacts.slice().sort((a,b)=>
+    Number(b.requirementSource==="user_explicit")-Number(a.requirementSource==="user_explicit")||
+    Number(["failed","not_disclosed"].includes(b.state))-Number(["failed","not_disclosed"].includes(a.state))).flatMap(f=>{
+      if(!["failed","not_disclosed","unknown","pending"].includes(f.state)&&!(f.state==="observed"&&f.evidenceState!=="linked"))return [];
+      const state=f.state==="observed"?"unknown":f.state as HostCoverageIssue["state"];
+      // The exact original causal relation is a reason, not a claim of
+      // semantic satisfaction. Do not include raw quotes or tool errors.
+      const links=(input.reportEvidence?.[f.requirementId]||[]).map(ref=>causalByRef.get(ref));
+      const reason:HostCoverageIssue["reason"]=state==="failed"?"condition_mismatch":state==="not_disclosed"?"source_not_disclosed":
+        links.some(c=>c?.state==="invalidated")?"invalidated":links.some(c=>c?.relation==="read_after_write")?"self_produced":
+        f.investigated?"ambiguous_result":"missing_result";
+      return [{id:f.id,label:f.label,state,reason}];
+    }):[];
+  const coverageIssues:HostCoverageIssues|undefined=requirements?.coverage?{total:issueRows.length,items:issueRows.slice(0,COVERAGE_ISSUE_DETAIL_LIMIT),
+    omitted:Math.max(0,issueRows.length-COVERAGE_ISSUE_DETAIL_LIMIT),
+    ...(requirements.requiredCount>requirementFacts.length&&{unnamedCount:requirements.requiredCount-requirementFacts.length})}:undefined;
+  const coverage=coverageIssues&&requirements?.coverage?{...requirements.coverage,issues:{...coverageIssues,items:coverageIssues.items.slice(0,COVERAGE_ISSUE_SUMMARY_LIMIT),
+    omitted:coverageIssues.total-Math.min(COVERAGE_ISSUE_SUMMARY_LIMIT,coverageIssues.items.length)}}:undefined;
   const allFacts=[...requirementFacts,...observationFacts], facts=allFacts.slice(0,FACT_LIMIT);
   // Retain all required and all published source identities; omitted diagnostic
   // observations can be inspected in the ordinary historical record.
@@ -256,9 +313,9 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   const frozenSources=[...bindings.values()].flatMap(b=>b.required||exposed.has(b.proofRef)?[b]:savedCausal.has(b.canonical)?[{...b,causalOnly:true as const,rawReadable:false}]:[]);
   const result:HostProofSummaryV1={version:1,taskId:task.id,employeeId:root.employeeId,sessionId:root.id,ownerId:root.ownerId,
     creatorId:taskCreator(task,root.ownerId),scopeDigest,frame,generation:cut?.generation,revision:task.revision||0,bodyDigest:input.bodyDigest,
-    requirementDigest:requirements?.digest,taskFence:taskFence(task),sources:frozenSources,causalTotal:ledger.events.length,
+    requirementDigest:requirements?.digest,taskFence:taskFence(task),sources:frozenSources,causalTotal:ledger.events.length,...(coverageIssues&&{coverageIssues}),
     acceptance:{kind:input.disposition,semantic:"not_performed",factsVersion:1,scope:requirements?.scope||"unknown",
-      requiredCount:requirements?.requiredCount||0,counts:requirements?.counts||emptyHostRequirementCounts(),facts,
+      requiredCount:requirements?.requiredCount||0,counts:requirements?.counts||emptyHostRequirementCounts(),...(coverage&&{coverage}),facts,
       omittedCount:allFacts.length-facts.length+omittedObservations,digest:""}};
   result.acceptance.digest=proofSignature(result);
   return await hostProofCurrent(store,result,task,redact,signal)?result:undefined;
@@ -295,6 +352,10 @@ export async function hostProofCurrent(store:Store,p:HostProofSummaryV1,task:Tas
     // and published raw-source fence remain unchanged.
     if(b.causalOnly){
       if(b.required||b.rawReadable||p.acceptance.facts.some(f=>f.proofRef===b.proofRef))return false;
+      continue;
+    }
+    if(b.reportOnly){
+      if(b.required)return false;
       continue;
     }
     const actual=await sourceRow(store,p,b,root,true);if(!actual)return false;

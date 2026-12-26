@@ -382,3 +382,41 @@ test("causal graph reports its true bounded denominator and cannot fabricate omi
     assert.equal(projectHostCausalIndex(tampered),undefined);
   }finally{await store.close();}
 });
+
+
+test("coverage metrics and provenance freeze with the selected version, never inflate the visible 48-fact slice",async()=>{
+  const store=await Store.open(":memory:");
+  try{
+    const {root,task}=await fixture(store);
+    const r=await record(store,root,"1|synthetic result","coverage-record");
+    const old=await build(store,root,task,[r.proof]);assert.ok(old);
+    const v1=await publish(store,task,old);
+    const counts=emptyHostRequirementCounts();counts.observed=45;counts.unknown=10;
+    // This fixture exercises immutable projection, not the requirement
+    // evaluator; one batch observation may cover multiple known objects.
+    const facts:Array<HostRequirementSummary["facts"][number]>=Array.from({length:55},(_,i)=>({
+      id:"r"+i,label:"Synthetic registered topic "+i,requirementId:"r"+i,requirementSource:"model_registered",
+      state:i<45?"observed":"unknown",evidenceState:i<45?"linked":"unconfirmed",investigated:true,
+    }));
+    const requirements:HostRequirementSummary={scope:"registered",counts,requiredCount:55,facts,revision:0,digest:partialDigest("registered synthetic"),
+      coverage:{version:1,denominator:55,evidenceCount:45,programVerifiedCount:0,investigatedCount:55,notDisclosedCount:0}};
+    const reportEvidence=Object.fromEntries(facts.map(f=>[f.id,[r.proof.ref]]));
+    const next=await buildHostProofSummary(store,root,task,{disposition:"host_checked",bodyDigest:partialDigest(body),requirements,
+      reportEvidence,sources:[{session:root,rows:await store.messages(root.id),after:0}],proofs:[r.proof]},new Redactor(),signal);assert.ok(next);
+    const v2=await publish(store,task,next);
+    assert.equal(next.acceptance.facts.length,48);assert.equal(next.acceptance.coverage?.denominator,55);assert.equal(next.acceptance.coverage?.evidenceCount,45);
+    assert.equal(next.acceptance.coverage?.programVerifiedCount,0);assert.ok(next.acceptance.omittedCount>=7);
+    assert.ok(next.acceptance.facts.every(f=>f.requirementSource==="model_registered"&&f.evidenceState&&f.proofRef));
+    const view1=await readDeliveryVersion(store,"e",task,v1.id),view2=await readDeliveryVersion(store,"e",task,v2.id);
+    assert.ok(view1&&"hostAcceptance" in view1&&view2&&"hostAcceptance" in view2);
+    assert.equal(view1.hostAcceptance?.coverage,undefined);
+    assert.equal(view2.hostAcceptance?.coverage?.evidenceCount,requirements.coverage?.evidenceCount);
+    assert.equal(view2.hostAcceptance?.coverage?.issues?.total,10);assert.equal(view2.hostAcceptance?.coverage?.issues?.items.length,8);
+    assert.equal(view2.hostAcceptance?.coverage?.issues?.omitted,2);
+    assert.ok("hostCoverageIssues" in view2);assert.equal(view2.hostCoverageIssues?.items.length,10);assert.equal(view2.hostCoverageIssues?.omitted,0);
+    assert.ok(view2.hostCoverageIssues?.items.every(i=>i.reason==="ambiguous_result"));
+    assert.ok(!("hostCoverageIssues" in view1)||view1.hostCoverageIssues===undefined);
+    assert.deepEqual((await readHostProofSummary(store,"e",task,v1.id,"alice"))?.acceptance,old.acceptance);
+    assert.ok(!JSON.stringify(view2.hostAcceptance).includes("synthetic result"));
+  }finally{await store.close();}
+});

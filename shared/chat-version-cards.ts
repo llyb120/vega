@@ -5,6 +5,7 @@ import {
 } from "./delivery-version-history";
 import { verificationVideoDigest, type VersionVerificationMedia } from "./verification-media";
 import type {HostAcceptance} from "./host-delivery-proof";
+import { modelDeliveryTail } from "./delivery-receipt-marker";
 import { deliveryReviewReasonText } from "./delivery-review-mode";
 
 /** Host-issued identity; a version number alone never identifies a task frame. */
@@ -23,7 +24,7 @@ export type ChatVersionPeer = {
   requirementNoticeVersion?: RequirementNoticeVersion; deliveryVersion?: DeliveryVersionRef;
   deliveryVersionHistory?: ReturnType<typeof entriesFromMessage>; deliveryVersionSettled?: boolean;
   interimVersion?: string; progress?:boolean; delivery?:boolean; decisionSeq?:number;
-  deliveryQuality?:string; deliveryReviewStatus?:string; deliveryReviewReason?:string[];
+  deliveryQuality?:string; deliveryReviewStatus?:string; deliveryReviewReason?:string[]; hostDeliveryTailV1?:true;
   chatVersionManifest?: DeliveryVersionRef[]; media?:VisibleMedia; chatVersionAlias?:string;
 };
 
@@ -85,10 +86,11 @@ function chatEntry(row: Row): ChatVersionEntry[] {
       const direct=entriesFromMessage({...row,deliveryVersionHistory:undefined})[0];
       if(direct)entries=[...entries.filter(e=>e.id!==direct.id),direct];
     }
+    const terminalRow=["host_checked","host_partial"].includes(row.deliveryReviewStatus)?modelDeliveryTail(row):row;
     return entries.map(e=>({...e, kind, seq:e.seq ?? seq,
       ...(e.id===row.deliveryVersion?.id && {media:mediaOf(row)}),
       ...(e.id === row.deliveryVersion?.id && isFinalDeliveryVersionStatus(e.status) && (row.delivery || row.archiveRow?.delivery)
-        ? { text: finalChatNoticeBody(String(row.text || e.text),row.deliveryVersion), at: row.updatedAt || e.at || row.at } : {})}));
+        ? { text: finalChatNoticeBody(String(terminalRow.text || e.text),row.deliveryVersion), at: row.updatedAt || e.at || row.at } : {})}));
   }
   return [];
 }
@@ -105,7 +107,7 @@ export function chatVersionPeer(row: Row): ChatVersionPeer | undefined {
   return {seq,at,updatedAt,role:"assistant",text,topicTaskId:deliveryVersionTaskId(row),
     tasks:row.tasks?.map(({id,title,status}:Row)=>({id,title,status})),
     ...(row.author?.kind && row.author?.id && {author:{kind:row.author.kind,id:row.author.id,name:row.author.name}}),
-    taskNoticeId,deliveryVersion:deliveryVersion && {id:deliveryVersion.id,number:deliveryVersion.number,status:deliveryVersion.status,
+    taskNoticeId,...(row.hostDeliveryTailV1===true&&{hostDeliveryTailV1:true as const}),deliveryVersion:deliveryVersion && {id:deliveryVersion.id,number:deliveryVersion.number,status:deliveryVersion.status,
       ...(deliveryVersion.deliverableId && {deliverableId:deliveryVersion.deliverableId}),
       ...(deliveryVersion.revisionFamily && {revisionFamily:deliveryVersion.revisionFamily}),
       ...(publicReasonCodes(deliveryVersion.deliveryReviewReason)?.length&&{deliveryReviewReason:publicReasonCodes(deliveryVersion.deliveryReviewReason)}),

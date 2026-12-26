@@ -8,6 +8,7 @@ import {
 } from "../server/core/public-tools";
 import { EMPLOYEE_DECISION_RULES, EMPLOYEE_TASK_RULES } from "../server/core/prompt";
 import { MEMORY_CLAIM_MAX } from "../server/core/memory";
+import { normalizeCompletionCoverage } from "../server/core/coverage-submission";
 
 const all = (ctx: ToolContext) => [...employeeTools(ctx), ...vaultTools(ctx), ...CHROME_TOOL_DEFINITIONS];
 const schemaOf = (name: string, ctx: ToolContext) => {
@@ -478,4 +479,19 @@ test("browser recording captions accept a short prospective expectation and reta
   assert.deepEqual(map("browser_act",args).args,{operation:"browser_act",...args});
   assert.deepEqual(map("browser_video",{clips:["clip-123"],captions:false}).args,{operation:"browser_video",clips:["clip-123"],captions:false});
   assert.throws(()=>map("browser_act",{...args,expectation:"x".repeat(121)}),/expectation/);
+});
+
+
+test("optional final coverage reuses precise links; malformed or long diagnostics never reject an ordinary valid submission",()=>{
+  const ctx:ToolContext={kind:"task",asyncCoordinator:true};
+  const valid={id:"R-fixture",ref:"main#12",evidence:"保留实际原文",outcome:"unconfirmed",requirementQuote:"核查样本"};
+  const args={summary:"已核对实际样本",evidence:"读取了原始资料",deliverableRefs:[],coverage:[valid]};
+  assert.deepEqual(map("task_complete",args,ctx).args.coverage,[valid]);
+  assert.equal(completionInputError({ ...args,coverage:[valid,{...valid,evidence:"A".repeat(5000)},{...valid,ref:"../other"},{...valid,outcome:"condition_met"}]}),undefined);
+  assert.deepEqual(normalizeCompletionCoverage([valid,{...valid,evidence:"A".repeat(5000)},{...valid,ref:"../other"},{...valid,outcome:"condition_met"}]),[valid]);
+  assert.equal(normalizeCompletionCoverage([{...valid,evidence:"api_key: protected-fixture-value"}]),undefined);
+  assert.equal(normalizeCompletionCoverage({claim:"verified"}),undefined);
+  const nova:ToolContext={...ctx,novaVerification:true};
+  assert.equal((schemaOf("task_complete",nova) as any).properties.coverage,undefined);
+  assert.throws(()=>map("task_complete",args,nova),ArgumentError);
 });

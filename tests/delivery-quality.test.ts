@@ -459,12 +459,11 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
           const body = result.querySelector(".delivery-body");
           for (const section of result.querySelectorAll("details")) if (!section.open) section.querySelector("summary").click();
           const bubble = chat.querySelector(".chat-bubble");
-          const panels = bubble.querySelectorAll(".host-facts");
-          const facts = panels[0];
-          if (panels.length !== 1 || !facts || !facts.textContent.includes("未进行语义复核"))
-            throw Error("new delivery must have exactly one separate host facts panel and semantic disclosure");
+          const facts = result.querySelector(".host-facts");
+          if (bubble.querySelector(".host-facts") || bubble.querySelector(".coverage-rates") ||
+              !facts || !facts.textContent.includes("未进行语义复核"))
+            throw Error("detailed host facts belong to the task/version detail rather than the delivery message");
           const deliveryOnly = bubble.cloneNode(true);
-          deliveryOnly.querySelectorAll(".host-facts").forEach(node => node.remove());
           answers.push({
             chat: bubble.textContent.trim(),
             chatDelivery: deliveryOnly.textContent.trim(),

@@ -151,6 +151,7 @@ import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveConte
 import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
 import { omitPlaceholders } from "./tool-args";
 import { cleanCheckoutKey, observeGit, shellLocation } from "./coding-receipt-scope";
+import { normalizeCompletionCoverage } from "./coverage-submission";
 import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type Internal, type ToolContext } from "./public-tools";
 import type { Session, Call, Message } from "./store";
 import { resolveAnnotationRegion } from "./artifact-annotations";
@@ -2076,6 +2077,14 @@ export class Tools {
     if (split) {
       const { _after, ...publicArgs } = call.arguments || {};
       rest = publicArgs;
+      // The optional coverage association is presentation data; malformed or
+      // overlong excerpts must not restart a valid ordinary delivery. Nova
+      // retains the exact isolated schema and cannot submit the field.
+      if(call.name==="task_complete"&&(definition.parameters as Obj)?.properties?.coverage){
+        const guard=this.engine.redactors.get(this.session.id);
+        const links=normalizeCompletionCoverage(rest.coverage)?.filter(link=>!guard||guard.text(JSON.stringify(link))===JSON.stringify(link));
+        if(links?.length)rest.coverage=links;else delete rest.coverage;
+      }
       if (call.name === "task_progress" && rest.stepOutput && typeof rest.stepOutput === "object" && !Array.isArray(rest.stepOutput)) {
         const output = rest.stepOutput;
         const emptyPreview = (p: unknown) =>

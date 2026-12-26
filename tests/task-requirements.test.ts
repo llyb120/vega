@@ -320,3 +320,119 @@ test("initial co-upload of two same-name files is not inferred to be a replaceme
   const result=await f.check();assert.equal(result.requirements?.attachmentFences,undefined);
   assert.equal(result.summary.counts.observed,2);assert.deepEqual(result.gaps,[]);
 });
+
+test("five assigned prose topics reuse real receipts without registration or an extra gate",async t=>{
+  const assignment="原始任务（不是新授权）：用户说『重做查询』\n\n要查清：\n1. 套餐与价格（月付/年付、促销、高级档）\n2. 模型目录与倍率，重点示例模型\n3. 节能模式是什么\n4. 额度窗口（月/7天/5小时）与计费\n5. 官网关于限流与排队\n\n每项出处，短表和报告。";
+  const f=await fixture(t,assignment);
+  const set=await ensureTaskRequirementSet(f.store,f.root,f.task);
+  assert.equal(set?.scope,"registered");assert.equal(set?.items.length,5);
+  assert(set?.items.every(i=>i.requirementSource==="model_registered"&&i.kind==="clause"));
+  let result=await f.check();
+  assert.equal(result.summary.coverage?.denominator,5);
+  assert.equal(result.summary.coverage?.evidenceCount,0);
+  assert.deepEqual(result.gaps,[]);
+  const price=await f.append(f.root,"套餐价格：月付￥29，年付￥290");
+  await f.append(f.root,"节能模式是指降低能耗的运行方式");
+  await f.append(f.root,{tab:"T1",snapshotId:"real-snapshot",url:"https://example.test",title:"模型目录 2099",text:"欢迎"},"browser_view");
+  await f.append(f.root,"额度窗口 2026年");
+  await f.append(f.root,{value:"模型目录支持999个模型"},"browser_eval");
+  result=await f.check();
+  assert.equal(result.summary.coverage?.evidenceCount,2);
+  assert.equal(result.summary.coverage?.programVerifiedCount,0);
+  assert.equal(result.summary.counts.observed,2);
+  assert.deepEqual(result.gaps,[]);
+  // Optional diagnostics cannot force a fresh model round at delivery.
+  assert.equal(await result.current(),true);
+  const source=await f.source(),stale=await checkTaskRequirements(f.store,f.root,f.task,[{...source,invalidatedRefs:new Set(["main#"+price.seq])}]);
+  assert.equal(stale.summary.coverage?.evidenceCount,1);
+  assert.equal(stale.summary.counts.unknown,1);
+  assert.deepEqual(stale.gaps,[]);
+  const selfWritten=await checkTaskRequirements(f.store,f.root,f.task,[{...source,selfProducedRefs:new Set(["main#"+price.seq])}]);
+  assert.equal(selfWritten.summary.coverage?.evidenceCount,1);
+  assert.deepEqual(selfWritten.gaps,[]);
+  // Exact optional diagnostic evidence is frozen; an absent source does not
+  // impose a new hard gate. The historical raw proof route reauthorizes.
+  await f.store.append(f.root.id,{role:"assistant",text:"Another ordinary message."});
+  assert.equal(await result.current(),true);
+});
+
+test("topic-shaped page controls, unrelated quantities and generic predicates are candidate sources, not result coverage",async t=>{
+  const f=await fixture(t,"要查清：\n1. 套餐与价格（月付/年付）\n2. 产品目录：型号列表");
+  const set=(await ensureTaskRequirementSet(f.store,f.root,f.task))!;
+  const price=set.items[0],catalog=set.items[1];
+  const unrelated=["价格页面支持缩放","价格支持缩放","价格页显示100次操作","价格页布局未公开","产品目录页面提供帮助"];
+  const links=[];
+  for(const [index,line] of unrelated.entries()){
+    const row=await f.append(f.root,{tab:"T1",snapshotId:"snapshot-"+index,url:"https://example.test",text:line},"browser_view");
+    links.push({id:index===4?catalog.id:price.id,ref:"main#"+row.seq,evidence:line,outcome:"observed" as const});
+  }
+  let result=await f.check();
+  assert.equal(result.summary.coverage?.evidenceCount,0,"nearby generic words do not establish a result");
+  result=await checkTaskRequirements(f.store,f.root,f.task,[await f.source()],links);
+  assert.equal(result.summary.coverage?.evidenceCount,0,"an exact quote does not give a generic control semantic authority");
+  assert.equal(result.summary.counts.unknown,2);
+  assert.equal(result.summary.coverage?.programVerifiedCount,0);
+  assert.deepEqual(result.gaps,[]);
+  await f.append(f.root,"套餐价格：月付￥29");
+  await f.append(f.root,"产品目录包括型号「甲」「乙」");
+  result=await f.check();
+  assert.equal(result.summary.coverage?.evidenceCount,2,"direct concrete topical results remain linked");
+  assert.equal(result.summary.coverage?.programVerifiedCount,0);
+  assert.deepEqual(result.gaps,[]);
+});
+
+test("authenticated explicit prose can define an advisory denominator, without leaking original DM text",async t=>{
+  const f=await fixture(t);
+  await f.capture("请调查以下3项：\n1. 城市公交的班次间隔\n2. 公园开放时间和费用\n3. 博物馆预约方式与限制");
+  const set=await ensureTaskRequirementSet(f.store,f.root,f.task);
+  assert.equal(set?.scope,"closed");assert.equal(set?.items.length,3);
+  assert(set?.items.every(i=>i.requirementSource==="user_explicit"&&i.kind==="clause"));
+  await f.append(f.root,"公园费用：10元");
+  const result=await f.check();
+  assert.equal(result.summary.coverage?.denominator,3);
+  assert.equal(result.summary.coverage?.evidenceCount,1);
+  assert.equal(result.summary.coverage?.programVerifiedCount,0);
+  assert(result.summary.facts.every(x=>x.requirementSource==="user_explicit"&&/^用户明确事项 [123]$/.test(x.label)));
+  assert.deepEqual(result.gaps,[]);
+});
+
+test("optional final links require exact original current evidence; explicit unpublished results are not verification",async t=>{
+  const f=await fixture(t,"要查清：\n1. 限流策略\n2. 服务期限");
+  const set=await ensureTaskRequirementSet(f.store,f.root,f.task);
+  assert.equal(set?.items.length,2);
+  const limit=set!.items[0],term=set!.items[1];
+  const negative=await f.append(f.root,"限流策略尚未披露");
+  const other=await f.append(f.root,"服务期限 2025年");
+  await f.append(f.root,"服务期限支持多少天？");
+  await f.append(f.root,"服务期限概况，其他配置尚未披露。");
+  const question=await f.append(f.root,"服务期限为30天吗？");
+  const conditional=await f.append(f.root,"如果服务期限为30天，则需要另外确认。");
+  const wrong=await f.append(f.root,{value:"服务期限支持30天"},"browser_eval");
+  let result=await checkTaskRequirements(f.store,f.root,f.task,[await f.source()],[
+    {id:limit.id,ref:"main#"+negative.seq,evidence:"限流策略尚未披露",outcome:"not_disclosed"},
+    {id:term.id,ref:"main#"+other.seq,evidence:"服务期限为30天",outcome:"observed"},
+    {id:term.id,ref:"main#"+question.seq,evidence:"服务期限为30天",outcome:"observed"},
+    {id:term.id,ref:"main#"+conditional.seq,evidence:"服务期限为30天",outcome:"observed"},
+    {id:term.id,ref:"main#"+wrong.seq,evidence:"服务期限支持30天",outcome:"not_disclosed"}
+  ]);
+  assert.equal(result.summary.coverage?.evidenceCount,1);
+  assert.equal(result.summary.coverage?.notDisclosedCount,1);
+  assert.equal(result.summary.coverage?.programVerifiedCount,0);
+  assert.equal(result.summary.facts.find(x=>x.id===term.id)?.state,"unknown");
+  assert.deepEqual(result.gaps,[]);
+  assert.deepEqual(result.requirementEvidence,{});
+  assert(result.reportEvidence[limit.id]?.includes("main#"+negative.seq));
+  const source=await f.source(f.root,[]);
+  result=await checkTaskRequirements(f.store,f.root,f.task,[source],[{id:limit.id,ref:"main#"+negative.seq,evidence:"限流策略尚未披露"}]);
+  assert.equal(result.summary.coverage?.evidenceCount,0);
+  assert.equal(result.summary.coverage?.notDisclosedCount,0);
+});
+
+test("unknown task scope has no ratio or mandatory registration",async t=>{
+  const f=await fixture(t,"帮我研究一下这件事");
+  const result=await f.check();
+  assert.equal(result.summary.scope,"unknown");
+  assert.equal(result.summary.requiredCount,0);
+  assert.equal(result.summary.coverage?.denominator,null);
+  assert.deepEqual(result.gaps,[]);
+});

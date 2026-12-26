@@ -7,10 +7,10 @@ import { taskDialogSource, getShare } from "./bot-sharing";
 import { scopedFramePhase } from "./frame-evidence";
 import { modelHistoryMessage, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
 import { containsSensitiveEnvelope } from "./review-evidence-store";
-import { coverageObservation, receiptDigest, type CoverageAnchor } from "./coverage";
+import { coverageObservation, coverageAnchors, receiptDigest, type Coverage, type CoverageItem, type CoverageAnchor } from "./coverage";
 import { TASK_BRIEF_KIND, taskRequirementKind as kind, type Message, type Session, type Store } from "./store";
 import type { Task, EmployeeProfile } from "./employee";
-import { emptyHostRequirementCounts, type HostRequirementState, type HostRequirementSummary } from "../../shared/host-delivery-proof";
+import { emptyHostRequirementCounts, type HostRequirementState, type HostRequirementSummary, type HostProofFact } from "../../shared/host-delivery-proof";
 
 /** Fixed, host-owned acceptance denominator. A model's requirementHistory,
  * plan, task.text or self-described coverage is never proof of the universe. */
@@ -19,15 +19,15 @@ const LIMIT=1024, MAX_INPUT=128*1024, MAX_RECEIPT=512*1024;
 type Scalar={type:"string"|"number"|"boolean"|"null";value:string};
 type SourceConstraint={tool:"read"|"browser_view"|"browser_eval"|"mcp";target:string};
 type Binding={key:string;value:Scalar};
-export type RequirementItemV1={id:string;label:string;object:Binding;field?:string;expected?:Scalar;unit?:Binding;source?:SourceConstraint;span:{start:number;end:number;digest:string}};
-export type RequirementSetV1={version:1;taskId:string;revision:number;sourceScopeDigest:string;scope:"closed"|"registered"|"unknown";items:RequirementItemV1[];expectedCount?:number;frame:string;sourceDigest?:string;attachmentDigest?:string;attachmentFences?:AttachmentFence[];unavailable?:true};
+export type RequirementItemV1={id:string;label:string;object:Binding;kind?:"clause";requirementSource?:"user_explicit"|"model_registered";field?:string;expected?:Scalar;unit?:Binding;source?:SourceConstraint;span:{start:number;end:number;digest:string}};
+export type RequirementSetV1={version:1;taskId:string;revision:number;sourceScopeDigest:string;scope:"closed"|"registered"|"unknown";items:RequirementItemV1[];expectedCount?:number;frame:string;sourceDigest?:string;attachmentDigest?:string;attachmentFences?:AttachmentFence[];assignmentDigest?:string;unavailable?:true};
 type Parsed={scope:"closed"|"registered"|"unknown";items:RequirementItemV1[];expectedCount?:number;mode:"replace"|"add"};
 export type AuthenticatedRequirementInput={employeeId:string;ownerId:string;actorId:string;text:string;kind:"direct"|"supplement";source?:{session:string;seq:number}};
 type SourceFrame={session:string;seq:number};
 type AttachmentFence={name:string;current:FileRef;previous:FileRef[];after:SourceFrame};
 type Captured={identity:string;actor:string;sourceDigest:string;source?:{session:string;seq:number};sourceFrame?:SourceFrame;parsed:Parsed;kind:AuthenticatedRequirementInput["kind"]};
 type Head={revision:number;frame:string;key:string};
-type RequirementEvidenceSource={session:Session;rows:readonly Readonly<Message>[];allowedRefs:ReadonlySet<string>;invalidatedRefs?:ReadonlySet<string>};
+type RequirementEvidenceSource={session:Session;rows:readonly Readonly<Message>[];allowedRefs:ReadonlySet<string>;invalidatedRefs?:ReadonlySet<string>;selfProducedRefs?:ReadonlySet<string>;coverage?:Coverage};
 const identity=(task:Task,employee:string,owner:string)=>sha([task.id,employee,owner,task.owner,task.group?.groupId,task.creatorId]);
 const revisionOf=(task:Task)=>task.revision||0;
 const sourceDigest=(text:string)=>sha(text.replace(/\r\n?/g,"\n").trim());
@@ -76,6 +76,74 @@ function itemFrom(object:Binding,span:{start:number;end:number;digest:string},ex
   return {id,label,object,...extra,span};
 }
 const unknown=():Parsed=>({scope:"unknown",items:[],mode:"add"});
+/** Old typed objects were always authenticated requirements. Prose from a
+ * BOT dispatch is useful assigned scope, never authenticated user authority. */
+export function isAuthoritativeRequirement(item:RequirementItemV1){return item.requirementSource!=="model_registered";}
+export function requiredIdsForSet(set:RequirementSetV1|undefined){
+  return new Set((set?.items||[]).filter(isAuthoritativeRequirement).map(i=>i.id));
+}
+function safeClause(value:string){
+  return safeValue(value)&&!/(?:bearer\s+[A-Za-z0-9_-]{10,}|(?:密码|密钥|凭据|令牌)\s*[:=：]\s*\S+)/i.test(value)&&
+    !/(?:https?:\/\/|(?:^|\s)[A-Za-z]:[\\/]|\/(?:api\/|home\/|Users\/|etc\/|device\/|workspace\/)|[a-z0-9]{40,})/i.test(value);
+}
+function clauseLabel(value:string,id:string){
+  // Do not send arbitrary paths, links, credentials or long opaque values to
+  // shared task facts. The underlying source remains execution-only.
+  const safe=safeClause(value)&&/^[\p{L}\p{N}\p{Zs}（），。！？、；：·%￥$€£()?!,.;:/+—_-]+$/u.test(value);
+  return safe?value.slice(0,100):"核查事项 "+id.slice(2,10);
+}
+function clauseItem(value:string,span:RequirementItemV1["span"],origin:"user_explicit"|"model_registered"):RequirementItemV1|undefined{
+  if(!safeClause(value))return;
+  const id="R-"+sha(["clause",value]).slice(0,24);
+  return {id,label:clauseLabel(value,id),object:{key:"clause",value:{type:"string",value}},kind:"clause",requirementSource:origin,span};
+}
+/** Narrow positive list grammar for prose topics. A BOT-projected task can
+ * establish only the registered set; the current task.text is not the user.
+ * A heading in prose/examples/fenced code cannot turn into fixed scope. */
+function parseTopicList(text:string,origin:"user_explicit"|"model_registered"):Parsed {
+  if(!text||text.length>MAX_INPUT||containsSensitiveEnvelope(text))return unknown();
+  const rows=text.split("\n");let start=0,inside=false;
+  const sections:{index:number;offset:number;count?:number;replace:boolean}[]=[];
+  for(const [index,line] of rows.entries()){
+    const h=line.trim();
+    if(/^\s*(?:```|~~~)/.test(line)){inside=!inside;start+=line.length+1;continue;}
+    if(!inside&&!/^\s*[>]/.test(line)){
+      // Permit a real list header, not arbitrary numbered prose or a label
+      // merely mentioning examples. Free-form input stays registered/unknown.
+      const explicit=/^(?:(?:本次)?改为[：:]?\s*|(?:请\s*)?)(?:逐项|逐个|全部|完整)?(?:调查|核查|检查|查看|访问|观察|确认|验收|查清|分析|了解)以下\s*(?:(\d{1,4})\s*(?:个|项|点)\s*)?(?:对象|页面|条目|项目|项|问题|方面|要求|内容|事项|点)?\s*[：:]$/u.exec(h);
+      const directed=/^(?:请\s*)?(?:要查清|需要查清|需要核查|核查范围|调查内容|核查内容|验收要求|请完成以下事项|请调查以下问题|请核实以下内容)[：:]$/u.test(h);
+      if(explicit||directed)sections.push({index,offset:start+line.length+1,count:explicit?.[1]?Number(explicit[1]):undefined,replace:/^(?:本次)?改为/.test(h)});
+    }
+    start+=line.length+1;
+  }
+  if(sections.length!==1)return unknown();
+  const section=sections[0]!,items:RequirementItemV1[]=[];
+  start=section.offset;let lineIndex=section.index+1;
+  for(;lineIndex<rows.length;lineIndex++){
+    const line=rows[lineIndex]!;
+    if(!line.trim())break;
+    const match=/^\s*(?:(\d+)[.、)]|[-*])\s*(.+?)\s*$/u.exec(line);
+    if(!match||match[1]&&Number(match[1])!==items.length+1)break;
+    const item=clauseItem(match[2]!,{start,end:start+line.length,digest:sha(line)},origin);
+    if(!item)return unknown();
+    items.push(item);start+=line.length+1;
+    if(items.length>LIMIT)return unknown();
+  }
+  // A malformed/truncated list cannot silently drop numbered members.
+  if(/^\s*(?:\d+[.、)]|[-*])\s*\S/u.test(rows.slice(lineIndex).find(l=>l.trim())||""))return unknown();
+  const expected=section.count??items.length;
+  if(items.length<2||!expected||expected>LIMIT||expected<items.length||new Set(items.map(i=>i.id)).size!==items.length)return unknown();
+  // Old bare object-ID lists purely in a BOT dispatch are not a known
+  // authoritative inventory. Prose assignment topics are the new projection.
+  if(origin==="model_registered"&&/以下.*(?:对象|页面|条目|项目)/.test(rows[section.index]||"")&&
+      items.every(i=>safeName(i.object.value.value)||!!targetUrl(i.object.value.value)))return unknown();
+  const closed=origin==="user_explicit"&&section.index===0&&lineIndex===rows.length&&expected===items.length;
+  return {scope:closed?"closed":"registered",items,expectedCount:expected,mode:origin==="user_explicit"&&section.replace?"replace":"add"};
+}
+export function parseAssignedRequirements(text:string):Parsed{
+  return parseTopicList(text.replace(/\r\n?/g,"\n").trim(),"model_registered");
+}
+
 /** Only a complete explicit enumeration or explicit typed user contract may
  * establish a closed denominator. Natural-language interpretations remain open. */
 export function parseAuthenticatedRequirements(input:string):Parsed{
@@ -114,15 +182,15 @@ export function parseAuthenticatedRequirements(input:string):Parsed{
   if(newline<0)return unknown();
   const header=text.slice(0,newline);
   const h=/^(?:(?:本次)?改为[：:]?\s*|(?:请\s*)?)(?:逐项|逐个|全部|完整)?(?:核查|检查|查看|访问|观察)以下\s*(?:(\d{1,4})\s*(?:个|项)\s*)?(?:对象|页面|条目|项目|项)?\s*[：:]\s*$/u.exec(header);
-  if(!h)return unknown();
+  if(!h)return parseTopicList(text,"user_explicit");
   const lines=text.slice(newline+1).split("\n");
   if(!lines.length||lines.length>LIMIT)return unknown();
   const items:RequirementItemV1[]=[];let start=newline+1;
   for(const [idx,line] of lines.entries()){
     const match=/^\s*(?:(\d+)[.、)]|[-*])\s*(\S+)\s*$/u.exec(line);
-    if(!match||match[1]&&Number(match[1])!==idx+1)return unknown();
+    if(!match||match[1]&&Number(match[1])!==idx+1)return parseTopicList(text,"user_explicit");
     const value=match[2],url=targetUrl(value);
-    if(!url&&!safeName(value))return unknown();
+    if(!url&&!safeName(value))return parseTopicList(text,"user_explicit");
     const object:Binding={key:url?"url":"id",value:{type:"string",value:url||value}};
     items.push(itemFrom(object,{start,end:start+line.length,digest:sha(line)}));
     start+=line.length+1;
@@ -285,7 +353,7 @@ async function frameIdentity(store:Store,root:Session,task:Task){
     revisionOf(record.task)!==revisionOf(task)||record.task.runSeq!==task.runSeq||record.task.cycleBoundarySeq!==task.cycleBoundarySeq||
     record.task.planRevision!==task.planRevision||record.task.status!==task.status||record.task.supplementPending!==task.supplementPending||
     !isDeepStrictEqual(record.task.owner,task.owner)||!isDeepStrictEqual(record.task.group,task.group)||
-    attachmentDigest(record.task)!==attachmentDigest(task))return;
+    attachmentDigest(record.task)!==attachmentDigest(task)||sourceDigest(record.task.text||"")!==sourceDigest(task.text||""))return;
   const p=await profile(store,root.employeeId);
   if(!profileIdentity(p,root.employeeId,root.ownerId))return;
   const frame=sha([identity(task,root.employeeId,root.ownerId),root.id,root.botUserId,root.taskGroupId,root.groupId,
@@ -301,7 +369,7 @@ type SavedSet=RequirementSetV1&{authority?:Captured[]};
 export async function ensureTaskRequirementSet(store:Store,root:Session,task:Task):Promise<RequirementSetV1|undefined>{
   const context=await frameIdentity(store,root,task);if(!context)return;
   const revision=revisionOf(task),frame=context.frame,attachments=attachmentDigest(task),
-    key="set:"+revision+":"+frame+(attachmentFiles(task).length?":"+attachments:""),k=kind(task.id);
+    key="set:"+revision+":"+frame+(attachmentFiles(task).length?":"+attachments:"")+":scope-v2:"+sourceDigest(task.text||""),k=kind(task.id);
   const revalidate=async(saved:SavedSet)=>{
     for(const cap of saved.authority||[])if(!await capturedCurrent(store,task,context.p,cap,root.employeeId!))
       return {...saved,items:[],expectedCount:undefined,scope:"unknown" as const,...(saved.items.length&&{unavailable:true as const})};
@@ -314,7 +382,17 @@ export async function ensureTaskRequirementSet(store:Store,root:Session,task:Tas
   // to replace an established denominator. Revision advances preserve prior
   // exact items on an unknown/ordinary amendment, never infer deletion.
   const captured=await store.object<Captured>(k,"input:"+revision)||await initialInput(store,task,context.p,root.employeeId!);
-  const cap=await capturedCurrent(store,task,context.p,captured,root.employeeId!)?captured:undefined;
+  let cap=await capturedCurrent(store,task,context.p,captured,root.employeeId!)?captured:undefined;
+  // An existing immutable input may predate the richer parser. Reparse only
+  // its genuine exact source, never task.text on a mismatched digest.
+  if(cap&&!cap.parsed.items.length){
+    const source=cap.source?await modelHistoryMessage(store,cap.source.session,cap.source.seq):undefined;
+    const text=source?.text??(cap.kind==="direct"&&revision===0?task.text:cap.kind==="supplement"?task.lastSupplement:undefined);
+    if(typeof text==="string"&&sourceDigest(text)===cap.sourceDigest){
+      const parsed=parseAuthenticatedRequirements(text);
+      if(parsed.items.length)cap={...cap,parsed};
+    }
+  }
   return store.transaction(async()=>{
     const now=await frameIdentity(store,root,task);if(!now||now.evidenceFrame!==context.evidenceFrame)return;
     const already=await store.object<SavedSet>(k,key);if(already)return visible(await revalidate(already));
@@ -325,18 +403,24 @@ export async function ensureTaskRequirementSet(store:Store,root:Session,task:Tas
     // new user decision. Carry only the still-authorized source identities;
     // never carry their observations into this frame.
     const safePrior=prior&&await revalidate(prior);
-    const repeated=!!safePrior&&safePrior.revision===revision&&safePrior.sourceDigest===cap?.sourceDigest&&!safePrior.unavailable;
+    const repeated=!!safePrior&&safePrior.revision===revision&&safePrior.sourceDigest===cap?.sourceDigest&&!safePrior.unavailable&&
+      (cap?.parsed.items||[]).every(i=>safePrior.items.some(p=>p.id===i.id&&isAuthoritativeRequirement(p)));
     const replace=!repeated&&cap?.parsed.mode==="replace"&&cap.parsed.scope!=="unknown";
-    const previousItems=replace?[]:safePrior?.items||[];
+    const previousItems=replace?[]:(safePrior?.items||[]).filter(i=>cap?.parsed.scope==="closed"?isAuthoritativeRequirement(i):true);
     const newItems=repeated?[]:cap?.parsed.items||[];
-    const items=[...new Map([...previousItems,...newItems].map(item=>[item.id,item])).values()];
+    const userItems=[...new Map([...previousItems,...newItems].map(item=>[item.id,item])).values()];
+    // Explicit authenticated closed scope wins. Otherwise derive only a
+    // registered denominator from the current persisted BOT assignment.
+    const assigned=!userItems.some(isAuthoritativeRequirement)&&!safePrior?.unavailable&&!(captured&&!cap&&captured.parsed.items.length)
+      ?parseAssignedRequirements(task.text||""):unknown();
+    const items=[...new Map([...assigned.items,...userItems].map(item=>[item.id,item])).values()];
     // A later authenticated but unstructured amendment does not magically
     // confirm the prior universe remains exhaustive.
-    const scope=repeated?safePrior!.scope:cap?.parsed.scope==="closed"&&(replace||!previousItems.length)||prior?.scope==="closed"&&cap?.parsed.scope==="closed"?
+    const scope=assigned.items.length?"registered":repeated?safePrior!.scope:cap?.parsed.scope==="closed"&&(replace||!previousItems.length)||prior?.scope==="closed"&&cap?.parsed.scope==="closed"?
       "closed":items.length?"registered":"unknown";
     const missingPrior=replace?0:Math.max(0,(safePrior?.expectedCount||0)-(safePrior?.items.length||0));
     const missingNew=repeated?0:Math.max(0,(cap?.parsed.expectedCount||0)-newItems.length);
-    const expectedCount=items.length+missingPrior+missingNew||undefined;
+    const expectedCount=Math.max(items.length+missingPrior+missingNew,assigned.expectedCount||0)||undefined;
     const authority=[...new Map([...(replace?[]:safePrior?.authority||[]),...(cap?[cap]:[])].map(x=>[x.sourceDigest,x])).values()];
     const attachmentFences:AttachmentFence[]=[];
     for(const [name,group] of attachmentGroups(attachmentFiles(task))){
@@ -350,8 +434,8 @@ export async function ensureTaskRequirementSet(store:Store,root:Session,task:Tas
     }
     const saved:SavedSet={version:1,taskId:task.id,revision,frame,scope,items:items.slice(0,LIMIT),
       ...(attachmentFiles(task).length&&{attachmentDigest:attachments}),...(attachmentFences.length&&{attachmentFences}),
-      ...(expectedCount&&{expectedCount}),sourceScopeDigest:sha([frame,revision,authority.map(x=>[x.actor,x.sourceDigest,x.source]),attachments,attachmentFences]),
-      ...(cap&&{sourceDigest:cap.sourceDigest}),...(authority.length&&{authority}),...((captured&&!cap&&captured.parsed.items.length||safePrior?.unavailable)&&{unavailable:true as const})};
+      ...(expectedCount&&{expectedCount}),sourceScopeDigest:sha([frame,revision,authority.map(x=>[x.actor,x.sourceDigest,x.source]),attachments,attachmentFences,assigned.items.length?sourceDigest(task.text||""):undefined]),
+      ...(assigned.items.length&&{assignmentDigest:sourceDigest(task.text||"")}),...(cap&&{sourceDigest:cap.sourceDigest}),...(authority.length&&{authority}),...((captured&&!cap&&captured.parsed.items.length||safePrior?.unavailable)&&{unavailable:true as const})};
     await store.run("INSERT OR IGNORE INTO objects(kind,id,data) VALUES(?,?,?)",k,key,JSON.stringify(saved));
     await store.save(k,"head",{revision,frame,key} satisfies Head);
     return visible(saved);
@@ -367,7 +451,7 @@ export function requirementView(set:RequirementSetV1|undefined,offset=0,limit=32
   const items=[];
   let chars=0;
   for(const i of set.items.slice(start,start+width)){
-    const item={id:i.id,object:i.object,...(i.field&&{field:i.field,expected:i.expected}),...(i.unit&&{unit:i.unit}),
+    const item={id:i.id,object:i.object,...(i.kind==="clause"&&{kind:"clause",criterion:i.object.value.value}),requirementSource:isAuthoritativeRequirement(i)?"user_explicit":"model_registered",...(i.field&&{field:i.field,expected:i.expected}),...(i.unit&&{unit:i.unit}),
       ...(i.source&&{source:i.source}),label:i.label};
     const length=JSON.stringify(item).length;
     if(chars+length>8000)break;
@@ -432,7 +516,7 @@ function sourceMatches(item:RequirementItemV1,row:Readonly<Message>,rows:readonl
  * verification of the returned data's external truth. */
 type PreparedReceipt=ReturnType<typeof sourceJSON>;
 function observationFromParsed(item:RequirementItemV1,row:Readonly<Message>,rows:readonly Readonly<Message>[],json:PreparedReceipt,origin?:ReturnType<typeof callOrigin>):HostRequirementState|undefined{
-  if(!json||!sourceMatches(item,row,rows,json,origin))return;
+  if(item.kind==="clause"||!json||!sourceMatches(item,row,rows,json,origin))return;
   const matches=json.records.filter(n=>{
     const direct=scalar(prop(n,item.object.key),json.raw);
     if(scalarEqual(direct,item.object.value))return true;
@@ -514,108 +598,387 @@ function attachmentReadAllowed(set:RequirementSetV1|undefined,store:Store|undefi
 export function requirementAnchorValid(set:RequirementSetV1|undefined,id:string,anchors:readonly CoverageAnchor[],source:(anchor:CoverageAnchor)=>{row:Readonly<Message>;rows:readonly Readonly<Message>[];session?:Session} | undefined,store?:Store){
   const item=set?.items.find(i=>i.id===id);if(!item)return undefined;
   return anchors.some(a=>{const candidate=source(a);if(!candidate||!attachmentReadAllowed(set,store,candidate.session,candidate.row,callOrigin(candidate.row,candidate.rows)))return false;
+    if(item.kind==="clause"){
+      if(!coverageObservation(candidate.row,0,true)||!callOrigin(candidate.row,candidate.rows))return false;
+      const state=validTopicAnchor(candidate.row,a,terms(item.object.value.value));
+      return state==="observed"||state==="not_disclosed";
+    }
     const state=requirementObservation(item,candidate.row,candidate.rows);
     return state===(item.field?"condition_met":"observed");});
 }
-function summarize(scope:HostRequirementSummary["scope"],revision:number,set?:RequirementSetV1,states?:Map<string,HostRequirementState>):HostRequirementSummary{
-  const facts=(set?.items||[]).map(i=>({id:i.id,label:i.label,state:states?.get(i.id)||"pending" as HostRequirementState,requirementId:i.id}));
+type CoverageLink={id:string;ref:string;evidence:string;requirementQuote?:string;outcome?:"observed"|"unconfirmed"|"not_disclosed"};
+type Outcome={state:HostRequirementState;investigated:boolean;linked:boolean;refs:string[]};
+type ActualReceipt={row:Readonly<Message>;origin:NonNullable<ReturnType<typeof callOrigin>>;source:RequirementEvidenceSource;ref:string;text?:string;replacementRead:boolean};
+
+/** Observable source text only. No model-authored browser_eval/shell payload,
+ * arbitrary returned "value" from JS, or a mere title grants topic coverage. */
+function observationText(row:Readonly<Message>){
+  const raw=row.text||"";
+  if(!raw||raw.length>MAX_RECEIPT||!completeReceipt(row,raw))return;
+  if(row.name==="browser_view"||row.name==="browser_act"){
+    try{
+      const value=JSON.parse(raw);
+      if(!value||typeof value.tab!=="string"||!value.tab||typeof value.snapshotId!=="string"||!value.snapshotId||
+          typeof value.url!=="string"||!/^https?:\/\//i.test(value.url)||value.viewError||value.loadingHint||value.ok===false||value.executed===false||
+          /\/(?:ui-sandbox|s)\/sb-/i.test(value.url)||typeof value.text!=="string")return;
+      return value.text; // Never use page title alone as an answer.
+    }catch{return;}
+  }
+  if(row.name==="read"){
+    const lines=raw.split("\n");
+    return lines.every((line,i)=>line.startsWith((i+1)+"|"))?lines.map((line,i)=>line.slice(String(i+1).length+1)).join("\n"):raw;
+  }
+  if(row.name==="mcp")return raw;
+}
+/** Literal, language-aware topic anchors. Do not infer a translation or
+ * tailor a dictionary to a particular business domain. */
+function terms(value:string){
+  const cleaned=value.toLowerCase(),parts=cleaned.split(/[^\p{L}\p{N}-]+/u);
+  const segmenter=new Intl.Segmenter(undefined,{granularity:"word"});
+  const tokens=[...parts,...[...segmenter.segment(cleaned)].filter(x=>x.isWordLike).map(x=>x.segment)];
+  return [...new Set(tokens.map(t=>t.trim()).filter(t=>t.length>=2&&/\p{L}/u.test(t)&&
+    !/^(?:对象|事项|问题|内容|要求|明确|相关|情况|支持|查询|来源|全部|结果|信息|是否|什么|哪些|关于|重点|核查|调查|检查|查清|查看|确认|核实|每个|以及|需要|如何|范围|具体|the|and|for|about|with|what|which|check|investigate|whether|please)$/i.test(t)))].slice(0,32);
+}
+function hasTerm(text:string,term:string){
+  // Latin terms are tokens: "eco" may not match "economic", "plan" may
+  // not match "planet". CJK uses literal text, never fuzzy proximity.
+  if(/^[a-z][a-z0-9 -]*$/i.test(term)){
+    const escaped=term.replace(/[.*+?^\x24{}()|[\]\\]/g,"\\\x24&");
+    return new RegExp("(^|[^a-z0-9])"+escaped+"(?=$|[^a-z0-9])","i").test(text);
+  }
+  return text.toLowerCase().includes(term);
+}
+function actualPassage(text:string,quote:string){
+  if(quote.length<3||quote.length>2048||containsSensitiveEnvelope(quote))return;
+  const context=(needle:string)=>{
+    const at=text.indexOf(needle);
+    if(at<0||text.indexOf(needle,at+1)>=0)return;
+    // A continuous quote can omit a question mark or a conditional prefix.
+    // Check the complete enclosing source statement, never grant coverage
+    // from the cropped meaning. Long/ambiguous passages remain unconfirmed.
+    const boundary=(c:string)=>/[。！？!?；;\r\n]/.test(c);
+    let start=at,end=at+needle.length;
+    while(start>0&&!boundary(text[start-1])){
+      if(end-start>=2048)return;
+      start--;
+    }
+    if(!boundary(text[end-1])){
+      while(end<text.length&&!boundary(text[end])){
+        if(end-start>=2048)return;
+        end++;
+      }
+      if(end<text.length)end++;
+    }
+    return end-start<=2048?text.slice(start,end):undefined;
+  };
+  if(text.includes(quote))return context(quote);
+  // Runtime read lines have stable prefixes; allow exact de-prefixing,
+  // never reconstruct a different paragraph.
+  const lines=quote.split("\n");
+  if(lines.every(l=>/^\d+\|/.test(l)))return context(lines.map(l=>l.replace(/^\d+\|/,"")).join("\n"));
+}
+function topicState(text:string,keywords:readonly string[],allKeywords:readonly string[]=keywords):HostRequirementState|undefined {
+  // Match direct statements, not word co-occurrence. Keep question and
+  // clause boundaries intact; generic navigation/control text is at most
+  // a candidate source, even if the model specifically cites that quote.
+  if(/[。！？!?；;\r\n]/.test(text)){
+    const parts=text.split(/(?<=[。！？!?；;])|\r?\n/).map(part=>part.trim()).filter(Boolean);
+    const states=parts.map(part=>/[?？]$/.test(part)?
+      keywords.some(word=>hasTerm(part,word))?"unknown":undefined:
+      topicState(part.replace(/[。！？!?；;，,]+$/,""),keywords,allKeywords)).filter(Boolean);
+    const linked=[...new Set(states.filter(state=>state==="observed"||state==="not_disclosed"))];
+    return linked.length===1?linked[0]:states.length?"unknown":undefined;
+  }
+  const matched=keywords.filter(word=>hasTerm(text,word));
+  if(!matched.length)return;
+  if(text.length>360||/(?:是否|哪些|什么|如何|多少|为什么|\b(?:what|which|whether|how)\b)/i.test(text)||
+    /^(?:请|需要|拟|待|是否|如何|为什么|查清|确认|如果|若|假设|假如|例如|示例|可能|预计|并非|不是|不代表|what\b|which\b|whether\b|please\b|check\b|if\b|example\b|maybe\b)/i.test(text.trim()))return "unknown";
+  // Only split commas after checking the entire source sentence for
+  // questions or conditional/hypothetical language.
+  if(/[，,]/.test(text)){
+    const states=text.split(/[，,]/).map(part=>topicState(part.trim(),keywords,allKeywords)).filter(Boolean);
+    const linked=[...new Set(states.filter(state=>state==="observed"||state==="not_disclosed"))];
+    return linked.length===1?linked[0]:states.length?"unknown":undefined;
+  }
+  // A subject must end immediately before a predicate/value marker, not
+  // merely appear elsewhere in the sentence (价格页面 supports zoom != 价格).
+  const endsTopic=(prefix:string)=>{
+    const subject=prefix.trimEnd().toLowerCase();
+    return matched.some(word=>subject.endsWith(word)&&
+      (!/^[a-z][a-z0-9 -]*$/i.test(word)||!/\p{L}|\p{N}/u.test(subject.slice(-word.length-1,-word.length))));
+  };
+  const exactTopic=(suffix:string)=>matched.some(word=>suffix.trim().toLowerCase()===word);
+  for(const negative of text.matchAll(/(?:尚未公开|尚未披露|尚未公布|仍未公开|仍未披露|未公开|未披露|未公布|没有披露|不予披露|not (?:publicly )?(?:disclosed|published|specified)|undisclosed)/ig)){
+    const before=text.slice(0,negative.index),after=text.slice(negative.index+negative[0].length);
+    if(endsTopic(before)&&!after.trim()||exactTopic(after))return "not_disclosed";
+    return "unknown";
+  }
+  // Direct field/attribute + a concrete scalar. A number/unit somewhere
+  // near a topic (e.g. page interactions) is not a topical result.
+  for(const value of text.matchAll(/(?:[\x24￥¥€£]\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:元|美元|%|倍|小时|天|次|tokens?\b|credits?\b|requests?\b|ms\b|sec\b|usd\b|gb\b|mb\b|kg\b))/ig)){
+    const before=text.slice(0,value.index).trimEnd().replace(/(?:[：:=]|为|是|\bis|\bequals)\s*$/i,"").trimEnd();
+    if(endsTopic(before))return "observed";
+  }
+  // An explicit definition may link an exact topic to the source's stated
+  // meaning. It remains observation only, never semantic verification.
+  for(const definition of text.matchAll(/(?:是指|定义为|指的是|\bmeans\b|\brefers to\b|\bdefined as\b)/ig)){
+    if(endsTopic(text.slice(0,definition.index))&&
+      text.slice(definition.index+definition[0].length).replace(/[\s\p{P}]/gu,"").length>=3)return "observed";
+  }
+  // General predicates alone do not establish a result. Require a direct
+  // topical subject AND a distinct requested object/type, with a concrete
+  // named/list value stated in the source (quotes or an explicit list).
+  // Do not use a business-domain dictionary or infer arbitrary meanings.
+  const namedValue=(suffix:string)=>/[「『“"][^」』”"\r\n]{1,80}[」』”"]/.test(suffix)||
+    /[^\s\p{P}]{1,80}、[^\s\p{P}]{1,80}/u.test(suffix);
+  for(const relation of text.matchAll(/(?:支持|包含|提供|包括|\b(?:includes?|supports?|provides?)\b)/ig)){
+    const before=text.slice(0,relation.index),after=text.slice(relation.index+relation[0].length);
+    if(endsTopic(before)&&namedValue(after)&&allKeywords.some(word=>!hasTerm(before,word)&&hasTerm(after,word)))return "observed";
+  }
+  // A source may express the same direct typed/list result as label: value,
+  // without any relationship verb. Avoid accepting arbitrary free prose.
+  const field=text.match(/^(.{1,160}?)[：:]\s*(.{1,180})$/);
+  if(field&&endsTopic(field[1])&&/^(?:[「『“"]|[^\s\p{P}]{1,80}、)/u.test(field[2])&&namedValue(field[2]))return "observed";
+  return "unknown";
+}
+function validTopicAnchor(row:Readonly<Message>,anchor:CoverageAnchor,keyword:readonly string[]){
+  if(anchor.receiptDigest&&anchor.receiptDigest!==receiptDigest(row)||!anchor.evidence)return;
+  const t=observationText(row),quote=t&&actualPassage(t,anchor.evidence);
+  return quote?topicState(quote,keyword):undefined;
+}
+function summarize(scope:HostRequirementSummary["scope"],revision:number,set:RequirementSetV1|undefined,task:Task,
+  items:readonly RequirementItemV1[],outcomes:ReadonlyMap<string,Outcome>):HostRequirementSummary{
+  const facts:HostProofFact[]=items.map((i,index)=>{
+    const o=outcomes.get(i.id);
+    // Raw authenticated DM/supplement text may not be visible to shared
+    // viewers. Only a clause already present in the published task body gets
+    // its phrase label; otherwise use the safe ordinal, never leak source text.
+    const label=i.kind==="clause"&&!task.text.includes(i.object.value.value)?
+      (isAuthoritativeRequirement(i)?"用户明确事项 ":"已登记核查项 ")+(index+1):i.label;
+    return {id:i.id,label,state:o?.state||"pending",requirementId:i.id,
+      requirementSource:isAuthoritativeRequirement(i)?"user_explicit":"model_registered",
+      evidenceState:o?.linked?"linked":o?.investigated?"unconfirmed":"none",investigated:!!o?.investigated};
+  });
   const counts=emptyHostRequirementCounts();
   for(const f of facts)counts[f.state]++;
   const requiredCount=Math.max(facts.length,set?.expectedCount||0);
   counts.unknown+=requiredCount-facts.length;
-  const result={scope,requiredCount,counts,facts,revision};
+  const coverage={version:1 as const,denominator:scope==="unknown"||!requiredCount?null:requiredCount,
+    evidenceCount:facts.filter(f=>f.evidenceState==="linked").length,
+    programVerifiedCount:facts.filter(f=>f.state==="condition_met"&&f.evidenceState==="linked").length,
+    investigatedCount:facts.filter(f=>f.investigated).length,notDisclosedCount:facts.filter(f=>f.state==="not_disclosed").length};
+  const result={scope,requiredCount,counts,facts,revision,coverage};
   return {...result,digest:sha([result,set?.sourceScopeDigest])};
 }
-export async function checkTaskRequirements(store:Store,root:Session,task:Task,sources:readonly RequirementEvidenceSource[]){
+export async function checkTaskRequirements(store:Store,root:Session,task:Task,sources:readonly RequirementEvidenceSource[],submission:readonly CoverageLink[]=[]){
   const set=await ensureTaskRequirementSet(store,root,task);
-  const context=await frameIdentity(store,root,task),states=new Map<string,HostRequirementState>(),gaps:string[]=[];
-  const requirementEvidence:Record<string,readonly string[]>={};
+  const context=await frameIdentity(store,root,task),gaps:string[]=[];
+  const requirementEvidence:Record<string,readonly string[]>={},reportEvidence:Record<string,readonly string[]>={};
+  const outcomes=new Map<string,Outcome>();
   const snapshots:{session:Session;cut?:string;last:number;rows:Readonly<Message>[];phaseEntry?:unknown}[]=[];
-  const boundary=Math.max(task.cycleBoundarySeq||0,root.checkpointSeq||0);
-  const eligible:{source:RequirementEvidenceSource;rows:{row:Readonly<Message>;parsed:PreparedReceipt;origin:NonNullable<ReturnType<typeof callOrigin>>;replacementRead:boolean}[]}[]=[];
-  const brief=context?await store.object<{coverage?:{cycle:string;items:{id:string;status:string;optional?:true}[]};phases?:{phaseSession:string;seq:number;callId?:string;status:string;checkpointed?:boolean;verificationStatus?:string}[]}>(TASK_BRIEF_KIND,root.id):undefined;
-  if(context&&set?.items.length)for(const source of sources){
-    const s=source.session;
-    if(s.id!==root.id&&!scopedFramePhase(root,s,true)||s.taskId!==task.id)continue;
-    const entry=s.id!==root.id?brief?.phases?.find(p=>p.phaseSession===s.id):undefined;
-    if(s.id!==root.id){
-      if(s.turnInProgress||s.phaseSeq===undefined||s.phaseSeq<=boundary||entry?.seq!==s.phaseSeq||
-        entry.callId!==s.phaseCallId||entry.status!=="completed"||entry.checkpointed||entry.verificationStatus==="unverified")continue;
+  const boundary=Math.max(task.cycleBoundarySeq||0,root.checkpointSeq||0),cycle=JSON.stringify([task.id,task.runSeq,task.cycleBoundarySeq??0]);
+  const brief=context?await store.object<{coverage?:Coverage;phases?:{phaseSession:string;seq:number;callId?:string;status:string;checkpointed?:boolean;verificationStatus?:string}[]}>(TASK_BRIEF_KIND,root.id):undefined;
+  const selected:{source:RequirementEvidenceSource;floor:number;cut?:string;entry?:unknown;last:number;coverage?:Coverage}[]=[];
+  const items=[...(set?.items||[])],ids=new Map(items.map(i=>[i.id,i]));
+  const aliases=new Map<string,string>(),anchors=new Map<string,{ref:string;anchor:CoverageAnchor;outcome?:CoverageLink["outcome"]}[]>();
+  const mainCoverage=brief?.coverage?.cycle===cycle?brief.coverage:undefined;
+  const explicitScope=items.length>0||!!set?.expectedCount;
+  function registration(id:string,value:string,namespace:string,span?:RequirementItemV1["span"]){
+    if(explicitScope||items.length>=LIMIT||!safeClause(value))return;
+    // Stable registered ID is local to its actual source, not a guessed
+    // cross-expert merge. No model text creates a user-explicit contract.
+    const derived=clauseItem(value,span||{start:0,end:value.length,digest:sha(value)},"model_registered");
+    if(!derived)return;
+    derived.id="registered-"+sha([namespace,id,value]).slice(0,20);
+    if(!ids.has(derived.id)){ids.set(derived.id,derived);items.push(derived);}
+    return derived.id;
+  }
+  function associate(id:string,lookup:string|undefined,namespace:string,quote?:string){
+    if(ids.has(id))return id;
+    const same=items.filter(i=>i.kind==="clause"&&(i.object.value.value===id||i.object.value.value===lookup||i.object.value.value===quote));
+    if(same.length===1)return same[0].id;
+    // Free-form final links can name a uniquely present original clause from
+    // the current saved dispatch, but never invent an authoritative user item.
+    if(quote&&!explicitScope){
+      const normalized=task.text.replace(/\r\n?/g,"\n").trim(),at=normalized.indexOf(quote);
+      if(at>=0&&normalized.lastIndexOf(quote)===at&&quote.length>=4)
+        return registration(id,quote,"assignment",{start:at,end:at+quote.length,digest:sha(quote)});
     }
+    return;
+  }
+  function addAnchor(id:string,ref:string,anchor:CoverageAnchor,outcome?:CoverageLink["outcome"]){
+    if(!/^.+#[1-9]\d*$/.test(ref)||!Number.isSafeInteger(Number(ref.slice(ref.lastIndexOf("#")+1))))return;
+    const group=anchors.get(id)||[];
+    if(group.length>=64)return;
+    group.push({ref,anchor,outcome});anchors.set(id,group);
+  }
+  function registerCoverage(c:Coverage,prefix:string){
+    for(const i of c.items){
+      const id=associate(i.id,i.lookup,prefix)||(!i.optional?registration(i.id,i.lookup||i.id,prefix):undefined);
+      if(!id)continue;
+      // Alias a main-local registration only; unrelated expert same-named
+      // entries cannot silently merge into the coordinator's denominator.
+      if(prefix==="main")aliases.set(i.id,id);
+      if(i.status==="verified"||i.status==="unconfirmed")
+        for(const a of coverageAnchors(i))addAnchor(id,a.ref||prefix+"#"+a.seq,a,i.status==="unconfirmed"?"unconfirmed":undefined);
+    }
+  }
+  if(mainCoverage)registerCoverage(mainCoverage,"main");
+  if(context)for(const source of sources){
+    const s=source.session;
+    if(s.id!==root.id&&!scopedFramePhase(root,s,true)||s.taskId!==task.id||s.phaseRole==="planner"||s.phaseRole==="verifier")continue;
+    const entry=s.id!==root.id?brief?.phases?.find(p=>p.phaseSession===s.id):undefined;
+    if(s.id!==root.id&&(s.turnInProgress||s.phaseSeq===undefined||s.phaseSeq<=boundary||entry?.seq!==s.phaseSeq||
+        entry.callId!==s.phaseCallId||entry.status!=="completed"||entry.checkpointed||entry.verificationStatus==="unverified"))continue;
     const cut=await retiredContext(store,s.id);if(cut?.whole)continue;
-    const lastBefore=await store.lastSeq(s.id);
     const first=s.phaseRuns?.find(run=>run.seq>boundary);
     if(s.id!==root.id&&s.phaseRuns?.length&&!first)continue;
     const floor=s.id===root.id?boundary:Math.max(s.checkpointSeq||0,(first?.startMsgSeq||1)-1);
-    const candidates=source.rows.filter(r=>r.seq&&r.seq>floor&&source.allowedRefs.has(canonicalRef(root,s,r.seq))&&coverageObservation(r,floor,true));
+    const saved=s.id===root.id?mainCoverage:(await store.object<{coverage?:Coverage}>(TASK_BRIEF_KIND,s.id))?.coverage;
+    const coverage=saved?.cycle===cycle&&(!source.coverage||isDeepStrictEqual(source.coverage,saved))?saved:undefined;
+    if(s.id!==root.id&&coverage)registerCoverage(coverage,s.id);
+    selected.push({source,floor,cut:cut?.generation,entry,last:await store.lastSeq(s.id),coverage});
+  }
+  for(const link of submission.slice(0,64)){
+    if(!link||typeof link.id!=="string"||typeof link.ref!=="string"||typeof link.evidence!=="string")continue;
+    const id=ids.has(link.id)?link.id:aliases.get(link.id)||associate(link.id,undefined,"assignment",link.requirementQuote);
+    if(!id)continue;
+    const seq=Number(link.ref.slice(link.ref.lastIndexOf("#")+1));
+    addAnchor(id,link.ref,{ref:link.ref,seq,evidence:link.evidence},link.outcome);
+  }
+  const typedItems=items.filter(i=>i.kind!=="clause"),clauses=items.filter(i=>i.kind==="clause");
+  const anchorRefs=new Set([...anchors.values()].flatMap(a=>a.map(x=>x.ref))),actualByRef=new Map<string,ActualReceipt>();
+  const eligible:{source:RequirementEvidenceSource;rows:{row:Readonly<Message>;parsed:PreparedReceipt;origin:NonNullable<ReturnType<typeof callOrigin>>;replacementRead:boolean}[]}[]=[];
+  for(const selection of selected){
+    const {source:snapshotSource,floor,cut,entry,last,coverage}=selection,s=snapshotSource.session;
+    const candidates=snapshotSource.rows.filter(r=>{
+      if(!r.seq||r.seq<=floor||!coverageObservation(r,floor,true))return false;
+      const ref=canonicalRef(root,s,r.seq);
+      // A self-produced read is excluded by the existing isSource gate.
+      // Retain it solely as a clause diagnosis/attempt (never typed proof).
+      if(!snapshotSource.allowedRefs.has(ref))return !!clauses.length&&snapshotSource.selfProducedRefs?.has(ref)===true;
+      return typedItems.length&&["browser_view","browser_eval","read","mcp"].includes(r.name||"")||
+        clauses.length&&["browser_view","browser_act","read","mcp"].includes(r.name||"")||anchorRefs.has(ref);
+    });
     const rows:Readonly<Message>[]=[];
     for(let i=0;i<candidates.length;i+=256){const group=candidates.slice(i,i+256),actual=new Map((await store.messagesBySeqs(s.id,group.map(r=>r.seq!))).map(r=>[r.seq,r]));
       rows.push(...group.filter(r=>isDeepStrictEqual(actual.get(r.seq),r)));}
-    const prepared=rows.filter(row=>["browser_view","browser_eval","read","mcp"].includes(row.name||""))
-      .flatMap(row=>{
-        const origin=callOrigin(row,source.rows),parsed=sourceJSON(row);
-        const attachment=attachmentReadAllowed(set,store,s,row,origin);
-        return origin&&origin.row.seq!>floor&&parsed&&attachment?[{row,parsed,origin,replacementRead:attachment==="current"}]:[];
-      });
-    const authors=new Map(prepared.map(r=>[r.origin.row.seq!,r.origin.row]));
-    const validAuthors=new Set<number>();
+    const prepared=rows.flatMap(row=>{
+      const origin=callOrigin(row,snapshotSource.rows),attachment=attachmentReadAllowed(set,store,s,row,origin);
+      if(!origin||origin.row.seq!<=floor||!attachment)return [];
+      const ref=canonicalRef(root,s,row.seq!);
+      return [{row,origin,source:snapshotSource,ref,replacementRead:attachment==="current",
+        parsed:typedItems.length?sourceJSON(row):undefined,text:clauses.length?observationText(row):undefined}];
+    });
+    const authors=new Map(prepared.map(r=>[r.origin.row.seq!,r.origin.row])),valid=new Set<number>();
     const authorSeqs=[...authors.keys()];
     for(let i=0;i<authorSeqs.length;i+=256){const batch=authorSeqs.slice(i,i+256),actual=await store.messagesBySeqs(s.id,batch);
-      for(const a of actual)if(isDeepStrictEqual(a,authors.get(a.seq!)))validAuthors.add(a.seq!);}
-    if(lastBefore!==await store.lastSeq(s.id)){gaps.push("核查来源在读取期间变化，请刷新当前观察。");continue;}
-    const actualPrepared=prepared.filter(r=>validAuthors.has(r.origin.row.seq!));
-    if(actualPrepared.length){eligible.push({source,rows:actualPrepared});
-      snapshots.push({session:s,cut:cut?.generation,last:lastBefore,phaseEntry:entry,rows:[...new Map(actualPrepared.flatMap(x=>[[x.row.seq!,x.row] as const,[x.origin.row.seq!,x.origin.row] as const])).values()]});}
+      for(const a of actual)if(isDeepStrictEqual(a,authors.get(a.seq!)))valid.add(a.seq!);}
+    if(last!==await store.lastSeq(s.id)){
+      if(typedItems.some(isAuthoritativeRequirement))gaps.push("核查来源在读取期间变化，请刷新当前观察。");
+      continue;
+    }
+    const validPrepared=prepared.filter(r=>valid.has(r.origin.row.seq!));
+    for(const p of validPrepared)actualByRef.set(p.ref,p);
+    const typedPrepared=validPrepared.filter(p=>snapshotSource.allowedRefs.has(p.ref)&&p.parsed&&["browser_view","browser_eval","read","mcp"].includes(p.row.name||""));
+    if(typedPrepared.length)eligible.push({source:snapshotSource,rows:typedPrepared});
+    if(typedPrepared.length)snapshots.push({session:s,cut,last,phaseEntry:entry,
+      rows:[...new Map(typedPrepared.flatMap(x=>[[x.row.seq!,x.row] as const,[x.origin.row.seq!,x.origin.row] as const])).values()]});
   }
   const used=new Set<string>();
-  for(const item of set?.items||[]){
-    const results:{state:HostRequirementState;ref:string;authorRef:string}[]=[];
+  for(const item of typedItems){
+    const results:{state:HostRequirementState;ref:string;authorRef:string;valid:boolean}[]=[];
     for(const {source,rows} of eligible){
-      // Strictly within one source/run: use its last matching observation;
-      // differing independent stages cannot be temporally ordered here.
       for(const {row,parsed,origin,replacementRead} of rows.slice().reverse()){
         const state=observationFromParsed(item,row,source.rows,parsed,origin);
         if(!state)continue;
-        const ref=canonicalRef(root,source.session,row.seq!);
-        results.push({ref,authorRef:canonicalRef(root,source.session,origin.row.seq!),state:(item.field||replacementRead)&&source.invalidatedRefs?.has(ref)?"unknown":state});break;
+        const ref=canonicalRef(root,source.session,row.seq!),invalid=source.invalidatedRefs?.has(ref)===true;
+        results.push({ref,authorRef:canonicalRef(root,source.session,origin.row.seq!),state:(item.field||replacementRead)&&invalid?"unknown":state,valid:!invalid});break;
       }
     }
     const state=!results.length?"pending":new Set(results.map(x=>x.state)).size!==1?"unknown":results[0].state;
-    states.set(item.id,state);
+    const refs=results.map(r=>r.ref),linked=results.some(r=>r.valid)&&(state==="observed"||state==="condition_met"||state==="failed");
+    outcomes.set(item.id,{state,investigated:results.length>0,linked,refs});
     if(results.length){
-      if(state==="observed"||state==="condition_met")requirementEvidence[item.id]=results.map(r=>r.ref);
+      if(state==="observed"||state==="condition_met")requirementEvidence[item.id]=refs;
+      if(state!=="pending")reportEvidence[item.id]=refs;
       for(const r of results){used.add(r.ref);used.add(r.authorRef);}
     }
-    if(state!==(item.field?"condition_met":"observed"))gaps.push(item.id+" "+item.label+"："+(state==="pending"?"缺少同一对象的原始观察":state==="failed"?"原始字段与明确条件不一致":"证据不能确定该项或状态已变化"));
+    if(isAuthoritativeRequirement(item)&&state!==(item.field?"condition_met":"observed"))
+      gaps.push(item.id+" "+item.label+"："+(state==="pending"?"缺少同一对象的原始观察":state==="failed"?"原始字段与明确条件不一致":"证据不能确定该项或状态已变化"));
+  }
+  // Reuse original observations before looking for any model-linked hints.
+  // Literal source matching is bounded and advisory, never a new mandatory
+  // lookup or semantic model request. Exact typed checks above are unchanged.
+  const vocabulary=new Map(clauses.map(i=>[i.id,terms(i.object.value.value)]));
+  const common=new Map<string,number>();
+  for(const words of vocabulary.values())for(const w of words)common.set(w,(common.get(w)||0)+1);
+  const distinctive=new Map([...vocabulary].map(([id,words])=>[id,words.filter(w=>common.get(w)===1)]));
+  const automatic:ActualReceipt[]=[];
+  let characters=0;
+  for(const value of [...actualByRef.values()].reverse())if(value.text&&characters+value.text.length<=512*1024){
+    automatic.push(value);characters+=value.text.length;
+  }
+  for(const item of clauses){
+    const words=distinctive.get(item.id)||[],results:{receipt:ActualReceipt;state:HostRequirementState}[]=[];
+    // Exact existing root or accepted expert coverage and optional same-call
+    // links all resolve to original, current-frame authored receipt identities.
+    for(const a of anchors.get(item.id)||[]){
+      const receipt=actualByRef.get(a.ref);
+      if(!receipt||a.anchor.receiptDigest&&a.anchor.receiptDigest!==receiptDigest(receipt.row)||!a.anchor.evidence)continue;
+      const text=receipt.text,quote=text&&actualPassage(text,a.anchor.evidence);
+      if(!quote){
+        // Actual browser_eval or other non-source output may be an attempted
+        // observation, but not a proven corresponding source result.
+        if(receipt.row.text?.includes(a.anchor.evidence))results.push({receipt,state:"unknown"});
+        continue;
+      }
+      const state=topicState(quote,words,vocabulary.get(item.id));
+      results.push({receipt,state:state&&a.outcome!=="unconfirmed"&&!receipt.source.invalidatedRefs?.has(receipt.ref)&&!receipt.source.selfProducedRefs?.has(receipt.ref)?state:"unknown"});
+    }
+    if(words.length&&clauses.length<=64){
+      // A specific topic and a substantive verb/value/explicit-negative
+      // statement must be in the SAME actual source passage; never a heading,
+      // coincidence elsewhere on a page, or synthetic browser_eval value.
+      for(const receipt of automatic){
+        if(!receipt.text)continue;
+        let best:HostRequirementState|undefined;
+        for(const line of receipt.text.split(/\r?\n/)){
+          if(line.length>4000)continue;
+          const candidate=topicState(line,words,vocabulary.get(item.id));
+          if(candidate==="not_disclosed"||candidate==="observed"){best=candidate;break;}
+          // A heading can be a retrieval clue, but alone is not an actual investigation result.
+        }
+        if(best)results.push({receipt,state:receipt.source.invalidatedRefs?.has(receipt.ref)||receipt.source.selfProducedRefs?.has(receipt.ref)?"unknown":best});
+      }
+    }
+    // Do not erase contrary observed sources or collapse two independent
+    // stages by timestamp. A valid negative and positive conflict is unknown.
+    const effective=results.filter(r=>r.state==="observed"||r.state==="not_disclosed"),states=new Set(effective.map(r=>r.state));
+    const state:HostRequirementState=states.size===1?effective[0]!.state:results.length?"unknown":"pending";
+    const linked=state==="observed"||state==="not_disclosed";
+    const refs=[...new Set((linked?effective:results).map(r=>r.receipt.ref))].slice(0,16);
+    outcomes.set(item.id,{state,investigated:results.length>0,linked,refs});
+    if(refs.length){
+      reportEvidence[item.id]=refs;
+    }
+    // Natural-language scope is an honest diagnosis, not an additional
+    // independent audit gate. Do not force another LLM/tool round for it.
   }
   if(set?.unavailable)gaps.push("本轮已固定需求来源已不可核实，不能宣称完整交付。");
-  if(set&&(set.expectedCount||0)>set.items.length)gaps.push("用户明确要求 "+set.expectedCount+" 项，但目前只确定 "+set.items.length+" 个对象，需补齐实际范围。");
-  const hasRegistered=brief?.coverage?.cycle===JSON.stringify([task.id,task.runSeq,task.cycleBoundarySeq??0])&&!!brief.coverage.items.length;
-  const scope=set?.scope==="unknown"&&hasRegistered?"registered":set?.scope||"unknown";
-  let summary=summarize(scope,revisionOf(task),set,states);
-  if(scope==="registered"&&!set?.items.length&&hasRegistered){
-    // Existing model-registered coverage is useful progress, but does not
-    // prove the denominator or semantic condition. Its existing hard gate
-    // still independently rechecks registered anchors before delivery.
-    const facts=brief!.coverage!.items.filter(i=>!i.optional).map((item,index)=>({
-      id:"registered-"+sha(item.id).slice(0,20),label:"已登记核查项 "+(index+1),
-      state:(item.status==="verified"?"observed":item.status==="pending"?"pending":"unknown") as HostRequirementState,
-    }));
-    const counts=emptyHostRequirementCounts();for(const fact of facts)counts[fact.state]++;
-    const fields={scope:"registered" as const,revision:revisionOf(task),requiredCount:facts.length,counts,facts};
-    summary={...fields,digest:sha(fields)};
-  }
-  const expectedSet=sha(set),registeredDigest=scope==="registered"&&!set?.items.length&&hasRegistered?sha(brief?.coverage):undefined;
-  return {requirements:set,summary,gaps,requirementEvidence,current:async()=>{
+  if(set&&typedItems.some(isAuthoritativeRequirement)&&(set.expectedCount||0)>set.items.length)
+    gaps.push("用户明确要求 "+set.expectedCount+" 项，但目前只确定 "+set.items.length+" 个对象，需补齐实际范围。");
+  const scope=set?.scope==="closed"?"closed":items.length||set?.expectedCount?"registered":"unknown";
+  const summary=summarize(scope,revisionOf(task),set,task,items,outcomes),expectedSet=sha(set),
+    registeredDigest=mainCoverage?.items.length&&!typedItems.some(isAuthoritativeRequirement)?sha(mainCoverage):undefined;
+  return {requirements:set,summary,gaps,requirementEvidence,reportEvidence,current:async()=>{
     const freshContext=await frameIdentity(store,root,task);
     if(!context||!freshContext||freshContext.evidenceFrame!==context.evidenceFrame||sha(await ensureTaskRequirementSet(store,root,task))!==expectedSet){
-      // Detached legacy fixtures without scope remain compatible, but a live
-      // task whose attachments changed cannot accept an outdated denominator.
       const liveTask=(await store.employeeTask(task.id))?.task;
       return !set&&!context&&!freshContext&&(!liveTask||attachmentDigest(liveTask)===attachmentDigest(task));
     }
-    if(registeredDigest&&sha((await store.object<{coverage?:unknown}>(TASK_BRIEF_KIND,root.id))?.coverage)!==registeredDigest)return false;
-    const liveBrief=await store.object<{phases?:{phaseSession:string}[]}>(TASK_BRIEF_KIND,root.id);
+    const liveBrief=await store.object<{coverage?:Coverage;phases?:{phaseSession:string}[]}>(TASK_BRIEF_KIND,root.id);
+    if(registeredDigest&&sha(liveBrief?.coverage?.cycle===cycle?liveBrief.coverage:undefined)!==registeredDigest)return false;
     for(const snapshot of snapshots){
       const s=snapshot.session,live=await store.session(s.id).catch(()=>undefined),cut=await retiredContext(store,s.id);
       if(!live||live.ownerId!==s.ownerId||live.employeeId!==s.employeeId||live.taskId!==s.taskId||
