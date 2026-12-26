@@ -12,12 +12,13 @@ const props = defineProps({
   employee: Object,
   api: Function,
   saving: Boolean,
+  rsiSaving: Boolean,
   sleepSaving: Boolean,
   sleepScheduleSaving: Boolean,
   deleting: Boolean,
   resetting: String,
 });
-const emit = defineEmits(["save", "toggle-sleep", "save-sleep-schedule", "copy", "delete", "reset", "avatar", "cancel", "dirty"]);
+const emit = defineEmits(["save", "toggle-rsi", "toggle-sleep", "save-sleep-schedule", "copy", "delete", "reset", "avatar", "cancel", "dirty"]);
 
 const experimentalAlignment = ref(false);
 const alignmentEnabled = (emp) => emp?.experimentalAlignment === true;
@@ -323,6 +324,23 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
             <button class="primary" :disabled="saving || !dirty">{{ saving ? '保存中…' : '保存修改' }}</button>
           </div>
         </form>
+        <section v-if="employee.canManage" class="card rsi-row">
+          <h3>RSI 模式</h3>
+          <p id="rsi-hint" class="hint">按专属工作原则或私聊中的委托持续找活，自动安排时间。关闭后暂停 RSI 任务，保留进度。</p>
+          <button
+            type="button"
+            role="switch"
+            class="sleep-switch"
+            aria-label="RSI 模式"
+            aria-describedby="rsi-hint"
+            :aria-checked="employee.rsiEnabled === true"
+            :disabled="rsiSaving || saving || sleepBusy"
+            @click="emit('toggle-rsi', !employee.rsiEnabled)"
+          >
+            <span class="switch-track" :class="{ on: employee.rsiEnabled }" aria-hidden="true"><span class="switch-thumb"></span></span>
+            <span>{{ rsiSaving ? '切换中…' : employee.rsiEnabled ? '已开启' : '已关闭' }}</span>
+          </button>
+        </section>
         <section class="card sleep-card" :class="{ active: !!employee.sleeping }">
           <div class="sleep-row">
             <div class="card-head sleep-head">
@@ -455,6 +473,10 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
 .unsaved-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 12px; padding: 8px 12px; border: 1px solid var(--warn-border); border-radius: var(--r-md); background: var(--warn-soft); color: var(--warn); font-size: 12px; }
 .unsaved-actions { display: flex; align-items: center; gap: 6px; }
 .form-actions { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.rsi-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 14px; }
+.rsi-row h3 { font-size: 14px; }
+.rsi-row .hint { grid-column: 1 / -1; margin: 0; line-height: 1.55; }
+.rsi-row .sleep-switch { grid-column: 2; grid-row: 1; min-height: 40px; }
 .sleep-card { display: grid; gap: 14px; }
 .sleep-card.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 35%, var(--surface)); }
 .sleep-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }

@@ -347,6 +347,7 @@ export type Session = {
   scene?: string;
   stageSource?: string;
   taskId?: string;
+  rsiWork?: true;
   /** Recurring Schedule Template ID when `taskId` is a per-run child task; preserved in token_usage so pruned runs stay merged. */
   scheduleTemplateId?: string;
   employeeId?: string;
