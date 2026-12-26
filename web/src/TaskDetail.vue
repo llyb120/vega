@@ -5,6 +5,8 @@ import MessageText from "./MessageText.vue";
 import { fileVerificationAssets, verificationAnchored } from "./verification-media.js";
 import StepOutputTimeline from "./StepOutputTimeline.vue";
 import DeliveryVersions from "./DeliveryVersions.vue";
+import HostAcceptancePanel from "./HostAcceptancePanel.vue";
+import { displayDeliveryReviewLabel, displayDeliveryReviewReason } from "../../shared/delivery-review-mode";
 import DraftReportActions from "./DraftReportActions.vue";
 import ConversationArtifacts from "./ConversationArtifacts.vue";
 import ArtifactAnnotations from "./ArtifactAnnotations.vue";
@@ -60,12 +62,12 @@ const effectiveCanOpenAllTabs = computed(() =>
 );
 const canHandleAttention = computed(() => (props.canApprove !== undefined ? props.canApprove : !props.readonly && props.task?.canApprove !== false && props.task?.canControl !== false));
 const reviewPending = computed(() => isPendingDeliveryReview(props.task));
-const reviewLabel = computed(() => deliveryReviewLabel(props.task.deliveryReviewStatus));
-const reviewReason = computed(() => deliveryReviewReasonText(props.task.deliveryReviewReason));
+const reviewLabel = computed(() => displayDeliveryReviewLabel(props.task.deliveryReviewStatus));
+const reviewReason = computed(() => displayDeliveryReviewReason(props.task.deliveryReviewReason));
 const liveVersion = computed(() => {
   const latest = props.task.deliveryVersions?.at(-1);
   const failedDraft = !showPartial.value && ["review_paused", "waiting"].includes(props.task.status) &&
-    ["review_unavailable", "review_gaps"].includes(props.task.deliveryReviewStatus) && ["gaps", "unavailable"].includes(latest?.status);
+    ["review_unavailable", "review_gaps"].includes(props.task.deliveryReviewStatus) && ["gaps", "unavailable", "reviewing"].includes(latest?.status);
   const activeDraft = (props.task.status === "running" || reviewPending.value) && ["reviewing", "gaps"].includes(latest?.status);
   return !props.task.supplementPending && (activeDraft || failedDraft) ? latest : null;
 });
@@ -76,16 +78,26 @@ const showPartial = computed(() => !reviewPending.value && (props.task.partialRe
 const draft = ref(null), draftLoading = ref(false), draftError = ref(""), confirmUnverifiedDraft = ref(false);
 // Private task projections do not carry group-specific permission flags.
 const canDecideFinalOffer = computed(() => props.task.canControl !== false && props.task.canDecideFinalOffer !== false);
-const canDeliverUnverifiedDraft = computed(() => Boolean(
-  ["waiting", "review_paused"].includes(props.task.status) &&
-  props.task.unverifiedDraftVersion &&
-  !props.readonly &&
-  props.act &&
-  canDecideFinalOffer.value,
-));
-const unverifiedDraftReady = computed(() =>
-  canDeliverUnverifiedDraft.value && !!draft.value?.text && draft.value.unverifiedVersion === props.task.unverifiedDraftVersion,
+const specializedHold = computed(() => Boolean(props.task.reviewHold?.verifier || props.task.reviewHold?.decision || props.task.reviewHold?.replyTooLong || props.task.reviewHold?.repair));
+const retiredDraft = computed(() => !props.task.hostAcceptance && !specializedHold.value && !partialTaskAssist(props.task) &&
+  (reviewPending.value || props.task.deliveryReviewReason?.includes("retired_independent_review") ||
+   ["review_unavailable", "review_gaps"].includes(props.task.deliveryReviewStatus) ||
+   props.task.waitingAssist?.reviewDraft && props.task.waitingAssist?.quickActions?.some(action=>(action.reply||action.label)==="重试复核")) &&
+  // A genuine user choice/form (including an old coding decision) stays actionable.
+  (!["choice","form","credential","approval"].includes(props.task.waitingAssist?.kind) ||
+    props.task.deliveryReviewReason?.includes("retired_independent_review"))
 );
+// Preserve exact historic user acceptance and new explicit objection offers,
+ // never give an unreviewed provisional/migrated pending draft a bypass.
+const canAcceptUnverifiedOffer = computed(() => Boolean(
+  ["waiting","review_paused"].includes(props.task.status) && props.task.unverifiedDraftVersion &&
+  !props.readonly && props.act && canDecideFinalOffer.value && !reviewPending.value && props.task.deliveryReviewStatus !== "pending_review" &&
+  !props.task.deliveryReviewReason?.some(code=>code === "retired_independent_review" || code === "private_provisional") &&
+  (!props.task.hostAcceptance || props.task.hostAcceptance.kind === "host_partial")
+));
+const unverifiedDraftReady = computed(() => canAcceptUnverifiedOffer.value &&
+  !!draft.value?.text && draft.value.unverifiedVersion === props.task.unverifiedDraftVersion);
+watch([() => props.task.id, () => props.task.status, () => props.task.unverifiedDraftVersion, () => props.task.hostAcceptance?.digest], () => { confirmUnverifiedDraft.value = false; });
 let draftRequest = 0;
 async function loadPartialReport() {
   const request = ++draftRequest;
@@ -110,9 +122,6 @@ async function loadPartialReport() {
 }
 watch([showPartial, reviewPending, canHandleAttention, () => props.employeeId, () => props.groupId, () => props.task.id,
   () => props.task.waiting, () => props.task.approval, () => props.task.partialOfferVersion, () => props.task.unverifiedDraftVersion, () => props.task.partialReport?.text], loadPartialReport, { immediate: true });
-watch([() => props.task.id, () => props.task.status, () => props.task.unverifiedDraftVersion], () => {
-  confirmUnverifiedDraft.value = false;
-});
 const latestRequirement = computed(() => props.task?.requirementHistory?.at(-1) || null);
 const showRequirementsTab = computed(() => Boolean(latestRequirement.value));
 const hasRequirementQuestion = computed(() => Boolean(latestRequirement.value?.question && props.task?.status === "waiting"));
@@ -733,7 +742,7 @@ async function runScheduleAction(action) {
         <span v-if="task.creatorName" class="detail-note">创建人 · {{ task.creatorName }}</span>
         <span v-if="task.status !== 'done' || !isPartialDelivery(task)" :class="['badge', displayStatusTone]"><span :class="['dot', displayStatusTone, { pulse: displayPulse }]" aria-hidden="true"></span>{{ displayStatusLabel }}</span>
         <span v-if="isPartialDelivery(task)" class="badge warn" title="该任务以部分交付方式完成，存在未覆盖或未验证项">部分交付</span>
-        <span v-if="reviewLabel && (task.status === 'done' || ['review_unavailable','review_gaps'].includes(task.deliveryReviewStatus) && !reviewPending)" :class="['badge', task.deliveryReviewStatus === 'program_validated' ? 'info' : 'warn']" :title="reviewReason || reviewLabel">{{ reviewLabel }}</span>
+        <span v-if="reviewLabel && (task.status === 'done' || ['review_unavailable','review_gaps'].includes(task.deliveryReviewStatus) && !reviewPending)" :class="['badge', ['program_validated','host_checked'].includes(task.deliveryReviewStatus) ? 'info' : 'warn']" :title="reviewReason || reviewLabel">{{ reviewLabel }}</span>
         <span v-if="isTemplate && repeatRuleLabel" class="badge info"><Icon name="repeat" :size="12" />{{ repeatRuleLabel }}</span>
         <span v-if="task.execution" class="badge"><Icon :name="task.execution.localAgent || task.execution.localBrowser ? 'laptop' : 'server'" :size="12" />文件系统 {{ task.execution?.localAgent ? (task.execution.clientName || '已绑定设备') : (clients?.length ? '云端（可本机协同）' : '云端') }} · 浏览器 {{ task.execution?.localBrowser ? (task.execution.browserClientName || task.execution.clientName || '已绑定设备') : '云端' }}</span>
         <time class="detail-time">{{ formatBeijing(task.scheduleFiredAt || task.createdAt) }}</time>
@@ -919,27 +928,24 @@ async function runScheduleAction(action) {
     </details>
     <TaskChainTree v-else-if="chainTasks.length > 1" :tasks="chainTasks" :current-id="task.id" :can-rename="!readonly && !!act" @select="emit('select-task', $event)" @rename="renameChainTitle" />
 
-    <section v-if="reviewPending" class="detail-section pending-review" aria-label="后台复核中" role="status">
-      <h3><span class="dot info pulse" aria-hidden="true"></span> 后台复核中 · 草稿未验收</h3>
-      <p>报告已保存，可先查看本版正文。独立复核将在后台完成，结果会更新到对应版本，无需在此等待或重试。</p>
-      <p v-if="reviewReason" class="hint">{{ reviewReason }}</p>
-      <div v-if="canDeliverUnverifiedDraft && unverifiedDraftReady" class="actions">
-        <button type="button" :disabled="busy" :aria-expanded="confirmUnverifiedDraft" @click="confirmUnverifiedDraft = !confirmUnverifiedDraft">接受本版草稿并停止复核</button>
-      </div>
-      <div v-if="confirmUnverifiedDraft && unverifiedDraftReady" class="unverified-draft-confirm" role="alert">
-        <p>请先核对本版正文。确认将作为部分交付结束任务，本版本不会被标记为 AI 复核通过，也不会执行或批准其他操作。</p>
-        <button type="button" class="primary sm" :disabled="busy" @click="run('accept_unverified_draft', task.unverifiedDraftVersion)">确认接受本版</button>
-        <button type="button" class="sm" :disabled="busy" @click="confirmUnverifiedDraft = false">取消</button>
+    <section v-if="reviewPending" class="detail-section" aria-label="历史复核已停用">
+      <h3>历史复核已停用 · 原稿未验收</h3>
+      <p>原稿仍保留。此版本未完成独立语义复核；不会继续后台复核。</p>
+      <div v-if="canHandleAttention && act" class="actions">
+        <button type="button" :disabled="busy" @click="run('answer', '重新校验原稿')">重新校验原稿</button>
       </div>
     </section>
+    <HostAcceptancePanel v-if="task.hostAcceptance && task.status !== 'done'" :acceptance="task.hostAcceptance"
+      :version-id="task.deliveryVersions?.at(-1)?.hostAcceptance?.digest === task.hostAcceptance.digest ? task.deliveryVersions.at(-1).id : undefined"
+      :employee-id="employeeId" :task-id="task.id" :group-id="groupId" :api="api" />
     <DeliveryVersions v-if="liveVersion && (canHandleAttention || reviewPending || ['review_unavailable','review_gaps'].includes(task.deliveryReviewStatus)) && api" :versions="[liveVersion]" :title="task.title || task.text"
       :task-id="task.id" :employee-id="employeeId" :api="api" :group-id="groupId" :csrf="csrf"
       :target-version="liveVersion.id" inline />
     <section v-else-if="showPartial && canHandleAttention" class="detail-section draft-report">
-      <h3><Icon name="file" :size="16" />{{ task.partialOfferVersion ? '已复核的部分交付版本' : '未验收草稿' }} <span>尚未交付</span></h3>
+      <h3><Icon name="file" :size="16" />{{ task.partialOfferVersion ? '部分交付版本' : '未验收草稿' }} <span>尚未交付</span></h3>
       <p v-if="draftLoading" role="status">正在加载报告…</p>
       <p v-else-if="draftError" role="alert">{{ draftError }} <button type="button" class="sm" @click="loadPartialReport">重试</button></p>
-      <details v-else-if="draft?.text" :open="unverifiedDraftReady || task.status !== 'review_paused' && (!task.waitingAssist?.reviewDraft || !['choice', 'form'].includes(task.waitingAssist.kind))">
+      <details v-else-if="draft?.text" :open="retiredDraft || unverifiedDraftReady || (task.status !== 'review_paused' && (!task.waitingAssist?.reviewDraft || !['choice', 'form'].includes(task.waitingAssist.kind)))">
         <summary>查看报告正文<span v-if="draft.refs?.length"> · #{{ draft.refs.join("、#") }}</span></summary>
         <p v-if="draft.summary">{{ draft.summary }}</p>
         <div class="result-box" tabindex="0"><MessageText :text="draft.text" :archive-base="archiveBase" report :verification-media="fileVerificationAssets(draft.files,archiveBase)" /></div>
@@ -951,16 +957,14 @@ async function runScheduleAction(action) {
       <p v-else>当前没有可预览的独立报告正文。请核对下面的成果说明与未覆盖项，也可以要求先补充报告。</p>
       <DraftReportActions v-if="draft?.text && (!task.unverifiedDraftVersion || draft.unverifiedVersion === task.unverifiedDraftVersion)"
         :draft="draft" :employee-id="employeeId" :task-id="task.id" :group-id="groupId" :title="task.title || task.text" :csrf="csrf" />
-      <div v-if="canDeliverUnverifiedDraft" class="actions">
-        <button type="button" class="primary" :disabled="busy || !unverifiedDraftReady"
-          :aria-expanded="confirmUnverifiedDraft" @click="confirmUnverifiedDraft = !confirmUnverifiedDraft">人工审核并完成</button>
+      <p v-if="retiredDraft" class="hint">历史独立复核已退役，原稿尚未完成语义复核。可在下方重新校验原稿，不会执行独立模型复核。</p>
+      <div v-if="canAcceptUnverifiedOffer" class="actions">
+        <button type="button" :disabled="busy || !unverifiedDraftReady" :aria-expanded="confirmUnverifiedDraft" @click="confirmUnverifiedDraft = !confirmUnverifiedDraft">接受本版为部分交付</button>
       </div>
       <div v-if="confirmUnverifiedDraft && unverifiedDraftReady" class="unverified-draft-confirm" role="alert">
-        <p>请核对上方草稿、附件和未验证项。确认后任务将完成，保留「部分交付」标记和复核意见，不会写入长期记忆，也不会批准或执行其他操作。</p>
-        <div class="actions">
-          <button type="button" class="primary sm" :disabled="busy" @click="run('accept_unverified_draft', task.unverifiedDraftVersion)">确认完成任务</button>
-          <button type="button" class="sm" :disabled="busy" @click="confirmUnverifiedDraft = false">取消</button>
-        </div>
+        <p>确认接受此版的已知限制和未核实内容。此操作不是语义复核通过，也不会批准其他操作。</p>
+        <button type="button" class="primary sm" :disabled="busy" @click="run('accept_unverified_draft',task.unverifiedDraftVersion)">确认接受部分交付</button>
+        <button type="button" class="sm" :disabled="busy" @click="confirmUnverifiedDraft = false">取消</button>
       </div>
     </section>
     <section v-if="task.interimDelivery && ['running','waiting','review_paused'].includes(task.status) && !task.supplementPending && (task.interimDelivery.revision == null || task.interimDelivery.revision === (task.revision || 0))"
@@ -969,19 +973,19 @@ async function runScheduleAction(action) {
       <p v-for="f in task.interimDelivery.facts" :key="f.text">{{ f.text }}</p>
       <strong>还没核实</strong>
       <ul><li v-for="limit in task.interimDelivery.limits" :key="limit">{{ limit }}</li></ul>
-      <p>{{ task.interimDelivery.retainedAfterFailure ? '本次终审未给出可用判定，这些仍是阶段结论，不是最终交付。' : reviewPending ? '后台正在复核新稿；以上仅为阶段结论。' : task.status === 'running' ? '后台继续补证，有新结论会再交付。' : '补证已暂停，可查看下方提示。' }}</p>
+      <p>{{ task.interimDelivery.retainedAfterFailure ? '本次终审未给出可用判定，这些仍是阶段结论，不是最终交付。' : reviewPending ? '历史独立复核已停用；以上仅为阶段结论。' : task.status === 'running' ? '后台继续补证，有新结论会再交付。' : '补证已暂停，可查看下方提示。' }}</p>
       <button v-if="!readonly && act && !task.interimDelivery.previewOnly" type="button" :disabled="busy" @click="run('accept_interim', task.interimDelivery.version)">{{ task.status === 'review_paused' ? '接受这版阶段结论' : '接受这版并停止补证' }}</button>
     </section>
     <section v-if="task.status === 'review_paused' && !reviewPending" class="detail-section" aria-label="核查暂停">
       <h3>核查暂停</h3>
       <MessageText :text="draft?.reviewMessage || task.waiting" :archive-base="archiveBase" />
       <div v-if="canHandleAttention && act" class="actions">
-        <button type="button" :disabled="busy" @click="run('answer', '重新核查')">重新核查</button>
+        <button type="button" :disabled="busy" @click="run('answer', specializedHold ? '重新核查' : '重新校验原稿')">{{ specializedHold ? '重新核查' : '重新校验原稿' }}</button>
       </div>
     </section>
     <section v-if="task.status === 'approval'" class="attention-block">
       <h3><Icon name="alert" :size="16" />需要你确认</h3>
-      <MessageText :text="task.partialReviewRequired ? '这张旧卡没有通过独立复核，不能确认交付。可以继续原任务，保留已有报告，生成复核后的新版本。' : task.approval" :archive-base="archiveBase" />
+      <MessageText :text="task.partialReviewRequired ? '这张旧卡尚未满足交付条件。可继续原任务，保留已有报告并重新校验材料与证据。' : task.approval" :archive-base="archiveBase" />
       <div v-if="task.partialOfferVersion && !readonly && act && canDecideFinalOffer" class="actions">
         <button type="button" class="primary" :disabled="busy || draft?.version !== task.partialOfferVersion" @click="run('accept_partial',task.partialOfferVersion)"><Icon name="check" :size="16" />接受这版部分交付</button>
         <button type="button" :disabled="busy" @click="run('reject',task.partialOfferVersion)">继续原任务</button>
@@ -991,10 +995,15 @@ async function runScheduleAction(action) {
         <button type="button" :disabled="busy" @click="run('reject')">{{ task.partialDelivery ? '继续原任务' : '驳回' }}</button>
       </div>
     </section>
-    <section v-if="task.status === 'waiting' && task.partialReviewRequired" class="attention-block">
-      <h3>部分交付尚未复核</h3>
-      <p>可查看已保留的草稿。继续原任务后，可在不重做已完成工作的情况下复核已有成果。</p>
-      <button v-if="canHandleAttention" type="button" :disabled="busy" @click="run('answer','请保留现有正文，按原要求复核后再展示可交付版本。')">继续原任务</button>
+    <section v-if="task.status === 'waiting' && retiredDraft" class="attention-block" aria-label="历史原稿">
+      <h3>历史原稿 · 待宿主检查</h3>
+      <p>旧复核不再执行。重新校验保留原稿、原有缺口及证据；不会自动标记为语义复核通过。</p>
+      <button v-if="canHandleAttention && canDecideFinalOffer && act" type="button" :disabled="busy" @click="run('answer','重新校验原稿')">重新校验原稿</button>
+    </section>
+    <section v-else-if="task.status === 'waiting' && task.partialReviewRequired" class="attention-block">
+      <h3>部分交付仍需检查</h3>
+      <p>可查看已保留的草稿。继续原任务后，可在不重做已完成工作的情况下检查原有成果。</p>
+      <button v-if="canHandleAttention" type="button" :disabled="busy" @click="run('answer','请保留现有正文，按原要求检查材料和证据后再展示可交付版本。')">继续原任务</button>
     </section>
     <TaskAssistCard
       v-else-if="task.status === 'waiting'"
@@ -1067,6 +1076,9 @@ async function runScheduleAction(action) {
             <MessageText :text="parsedResult.evidenceContent" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
           </div>
         </details>
+        <HostAcceptancePanel v-if="task.hostAcceptance && task.status === 'done'" :acceptance="task.hostAcceptance"
+          :version-id="task.deliveryVersions?.at(-1)?.hostAcceptance?.digest === task.hostAcceptance.digest ? task.deliveryVersions.at(-1).id : undefined"
+          :employee-id="employeeId" :task-id="task.id" :group-id="groupId" :api="api" />
       </div>
     </section>
 

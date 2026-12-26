@@ -4,6 +4,7 @@ import {
   type DeliveryVersionRef,
 } from "./delivery-version-history";
 import { verificationVideoDigest, type VersionVerificationMedia } from "./verification-media";
+import type {HostAcceptance} from "./host-delivery-proof";
 import { deliveryReviewReasonText } from "./delivery-review-mode";
 
 /** Host-issued identity; a version number alone never identifies a task frame. */
@@ -12,7 +13,7 @@ type VisibleMedia = {files?:Row[];images?:Row[];preview?:Row};
 export type ChatVersionEntry = {
   id: string; number: number; status?: string; text: string; seq?: number; at?: number;
   kind: "requirement" | "delivery"; revisionFamily?: string; deliverableId?: string;
-  interimVersion?: string; settled?: boolean; manifestOnly?: boolean; media?:VisibleMedia; deliveryReviewReason?:string[]; verificationVideos?:VersionVerificationMedia[];
+  interimVersion?: string; settled?: boolean; manifestOnly?: boolean; media?:VisibleMedia; deliveryReviewReason?:string[]; verificationVideos?:VersionVerificationMedia[]; hostAcceptance?:HostAcceptance;
 };
 type Row = Record<string, any>;
 export type ChatVersionPeer = {
@@ -108,6 +109,7 @@ export function chatVersionPeer(row: Row): ChatVersionPeer | undefined {
       ...(deliveryVersion.deliverableId && {deliverableId:deliveryVersion.deliverableId}),
       ...(deliveryVersion.revisionFamily && {revisionFamily:deliveryVersion.revisionFamily}),
       ...(publicReasonCodes(deliveryVersion.deliveryReviewReason)?.length&&{deliveryReviewReason:publicReasonCodes(deliveryVersion.deliveryReviewReason)}),
+      ...(deliveryVersion.hostAcceptance&&{hostAcceptance:deliveryVersion.hostAcceptance}),
       ...(deliveryVersion.verificationVideos?.length&&{verificationVideos:deliveryVersion.verificationVideos})},
     deliveryVersionHistory:kind==="delivery" ? entriesFromMessage(row).map(v=>({...v,deliveryReviewReason:publicReasonCodes(v.deliveryReviewReason)})) : undefined,chatVersionAlias:row.chatVersionAlias,
     requirementNoticeVersion,deliveryVersionSettled,interimVersion,progress,delivery,decisionSeq,deliveryQuality,deliveryReviewStatus,deliveryReviewReason:publicReasonCodes(deliveryReviewReason),media:mediaOf(row,false)};
@@ -151,7 +153,7 @@ function mergeEntries(earlier: ChatVersionEntry[], incoming: ChatVersionEntry[])
     // published sequence and review reason all belong to the winning notice.
     if(prevFinal&&!incomingFinal) continue;
     entries.set(v.id, prev ? {...prev,...v,text:v.text||prev.text,seq:v.seq??prev.seq,manifestOnly:!!v.manifestOnly && !!prev.manifestOnly,
-      media:v.media??prev.media,deliveryReviewReason:v.deliveryReviewReason ?? (v.status===prev.status ? prev.deliveryReviewReason : undefined)} : v);
+      media:v.media??prev.media,deliveryReviewReason:v.deliveryReviewReason ?? (v.status===prev.status ? prev.deliveryReviewReason : undefined),hostAcceptance:v.hostAcceptance??(v.status===prev.status?prev.hostAcceptance:undefined)} : v);
   }
   return [...entries.values()].sort((a,b)=>a.number-b.number || (a.seq||0)-(b.seq||0) || a.id.localeCompare(b.id));
 }

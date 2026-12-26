@@ -148,7 +148,8 @@ function observationLookup(rows: readonly Message[], since: number, extended: bo
 // Apply one atomic delta. Rediscovering an id without a status is idempotent.
 // Explicit pending reopens a check, e.g. after discovering a hidden panel.
 export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Message[], extended = false,
-  options: { shared?: ReadonlyMap<string, Readonly<Message>>; localRefs?: ReadonlyMap<string, Readonly<Message>>; research?: boolean; issues?: CoverageIssue[] } = {}): Coverage {
+  options: { shared?: ReadonlyMap<string, Readonly<Message>>; localRefs?: ReadonlyMap<string, Readonly<Message>>; research?: boolean; issues?: CoverageIssue[];
+    requiredIds?:ReadonlySet<string>; requirementCheck?:(id:string,anchors:readonly CoverageAnchor[])=>boolean|undefined } = {}): Coverage {
   const batch = delta.items ?? [];
   assert(Array.isArray(batch) && batch.length <= COVERAGE_BATCH, `coverage.items 每批最多 ${COVERAGE_BATCH} 项`);
   if (extended) {
@@ -169,10 +170,15 @@ export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Mess
     const lookup = item.lookup != null ? field(item.lookup, 1200, "lookup") : old?.lookup;
     if (item.lookup != null) assert(extended && options.shared && (!old || lookup === old.lookup),
       "lookup 仅在主控首次登记独立浏览器调查项时填写");
-    const optional = old ? old.optional : item.optional === true ? true : undefined;
+    const fixed=options.requiredIds?.has(id)===true;
+    if(fixed)assert(item.optional!==true&&item.status!=="unconfirmed","宿主固定的必查项不能由主控降级为可选或未确认交付");
+    const optional = fixed ? undefined : old ? old.optional : item.optional === true ? true : undefined;
     if (item.optional != null) assert(typeof item.optional === "boolean" && (!item.optional ||
       (extended && options.research && optional)), "仅普通调查可在首次登记时标记扩展问题，不能降低已有要求");
-    if (old && item.status == null) continue;
+    if (old && item.status == null) {
+      if(fixed&&old.optional){items.set(id,{id,status:"pending",...(lookup&&{lookup})});changed=true;}
+      continue;
+    }
     const status = item.status ?? "pending";
     const uncertain = status === "unconfirmed";
     const needsReceipt = status === "verified" || uncertain;
@@ -206,7 +212,7 @@ export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Mess
     const clearPending = (issue?: CoverageIssue) => {
       unmatched = true;
       if (issue) options.issues?.push(issue);
-      if (old?.status !== "pending") {
+      if (old?.status !== "pending" || fixed&&old?.optional) {
         items.set(id, { id, status: "pending", ...(optional && { optional }), ...(lookup && { lookup }) });
         changed = true;
       }
@@ -295,6 +301,10 @@ export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Mess
         assert(false, `${id} 缺少本阶段成功工具回执中的原文；请引用短原文或截图 URL，无法确认则保留 pending`);
       }
       anchors = [...new Map(anchors.map(a=>[JSON.stringify([a.ref,a.seq,a.evidence]),a])).values()];
+      if(options.requirementCheck?.(id,anchors)===false){
+        clearPending({id,code:"source_not_exact",message:"此固定核查项必须匹配自己的真实对象、字段及明确验收条件。已有原文引用尚不足以证明此项，不得用其他对象的原文填补。"});
+        continue;
+      }
       assert(anchors.length <= COVERAGE_SOURCE_LIMIT, `coverage.items[${id}].sources 过多，请分为独立核查项`);
       evidence = anchors[0].evidence;
     } else if (item.ref != null) {

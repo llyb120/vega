@@ -82,17 +82,7 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
         }
         return answer({findings:[{id:"D1",status:frame==="B"&&!repaired?"deviation":"aligned",note:frame==="B"&&!repaired?"Current route implementation differs.":"Current source matches.",refs:[source.ref]}]});
       }
-      if(scene==="delivery-review"){
-        assert.notEqual(frame,"C","an unavailable explicit pinned criterion may not pass normal delivery");
-        const packet=fixturePacket(rows.at(-1)!.text!);
-        if(frame==="B"){
-          auditsB++;
-          assert.ok(repaired);
-          assert.doesNotMatch(JSON.stringify(packet),/frameAOnlyChoice|historical note sentinel|frame-a-retired/);
-          assert.ok(packet.receipts.every((r:any)=>Number(r.ref.split("#")[1])>inheritedSeq));
-        }
-        return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {passed:true,basis:"receipts",refs:packet.receipts.filter((p:any)=>p.ok).map((p:any)=>p.ref),missing:[]})};
-      }
+      if(scene==="delivery-review"){ throw Error("retired independent model audit invoked"); }
       assert.ok(++turns<12);
       const c=(name:string,args:Record<string,unknown>)=>({role:"assistant" as const,model:model.selection,calls:[{id:frame+turns,name,arguments:args}]});
       if(frame==="C"){
@@ -164,7 +154,7 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
     assert.notEqual(a.workSession,b.workSession);
     assert.ok((await db.session(b.workSession!)).checkpointSeq!>=inheritedSeq);
     assert.equal(verifiedB,2);
-    assert.equal(auditsB,1);
+    assert.equal(auditsB,0);
     assert.deepEqual(await db.messages(a.workSession!),aRows);
     frame="C";turns=0;
     const c=await run("Verify only these explicit local commit objects: "+aHead+" and "+absent+".",b.id,"waiting");
@@ -174,7 +164,7 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
     const roles=async (sid:string)=>(await readFlowCalls(db,sid)).calls.map(c=>c.role);
     for(const sid of [a.workSession!,b.workSession!]){
       const seen=await roles(sid);
-      assert.ok(seen.includes("planner")&&seen.includes("verifier")&&seen.includes("audit"));
+      assert.ok(seen.includes("planner")&&seen.includes("verifier")&&!seen.includes("audit"));
     }
   } finally {await engine.close();await db.close();await rm(dir,{recursive:true,force:true});}
 });

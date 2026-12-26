@@ -178,14 +178,7 @@ for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2
         };
       }
 
-      if (scene === "delivery-review") {
-        audits++;
-        const packet = fixturePacket(rows.at(-1)!.text!);
-        return {
-          role: "assistant",
-          text: fixtureReview(rows.at(-1)!.text!, { passed: true, basis: "receipts", refs: packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }),
-        };
-      }
+      if (scene === "delivery-review") { throw Error("retired independent model audit invoked"); }
 
       // Main coordinator workflow:
       assert.equal(system.split("[简洁编码]").length, 2);
@@ -287,7 +280,7 @@ for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2
     assert.equal(verifierSawPlannerHistory, true);
     assert.equal(plannerCalls, 2);
     assert.equal(verifierCalls, 1, "main readback must reuse the proactive verdict while still running the independent audit");
-    assert.equal(audits, 1);
+    assert.equal(audits, 0);
     assert.match(await readFile(targetFile, "utf8"), /meme_types/);
 
     // Verify ONE shared read-only child session across planner(high) -> planner(high) -> verifier(medium)!
@@ -320,7 +313,7 @@ for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2
 
     // Verify flowCalls record sessionId/startMsgSeq and UI expands shared session cleanly into clickable nodes!
     const flow = await readFlowCalls(store, task.workSession);
-    assert.deepEqual(flow.calls.map((c) => c.role), ["planner", "planner", "verifier", "audit"]);
+    assert.deepEqual(flow.calls.map((c) => c.role), ["planner", "planner", "verifier"]);
     assert.ok(flow.calls.slice(0, 3).every((c) => c.sessionId === shared.id && Number.isFinite(c.startMsgSeq)));
 
     const childStageInput = {
@@ -333,14 +326,14 @@ for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2
       updated: shared.createdAt,
     };
     const dedupedFlowCalls = flowCallStages(flow).filter((fc: any) => !(fc.sessionId && fc.sessionId === shared.id));
-    assert.deepEqual(dedupedFlowCalls.map((fc: any) => fc.kind), ["audit"], "flow calls backed by child session are deduplicated");
+    assert.deepEqual(dedupedFlowCalls.map((fc: any) => fc.kind), [], "flow calls backed by child session are deduplicated");
 
     const uiStages = expandPhaseRuns([{ id: task.workSession, title: "主控", kind: "main", current: true }, childStageInput, ...dedupedFlowCalls]);
     const advisorNodes = uiStages.filter((s: any) => s.kind === "planner" || s.kind === "verifier");
     assert.deepEqual(advisorNodes.map((s: any) => s.kind), ["planner", "planner", "verifier"]);
     assert.ok(advisorNodes.every((s: any) => !s.flowCall && s.sessionId === shared.id && Number.isFinite(s.startMsgSeq)));
-    assert.equal(layoutStageFlow(uiStages, { width: 800, height: 500 }).nodes.length, 5);
-    assert.equal(buildStageList(uiStages, { newestFirst: false }).waves.length, 4);
+    assert.equal(layoutStageFlow(uiStages, { width: 800, height: 500 }).nodes.length, 4);
+    assert.equal(buildStageList(uiStages, { newestFirst: false }).waves.length, 3);
     assert.equal(filterStages(uiStages, { kind: "verifier" }).filter((s: any) => s.kind !== "main").length, 1);
   } finally {
     await engine.close();
@@ -953,13 +946,7 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
           }),
         };
       }
-      if (scene === "delivery-review") {
-        const packet = fixturePacket(rows.at(-1)!.text!);
-        return {
-          role: "assistant",
-          text: fixtureReview(rows.at(-1)!.text!, { passed: true, basis: "receipts", refs: packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }),
-        };
-      }
+      if (scene === "delivery-review") { throw Error("retired independent model audit invoked"); }
 
       mainTurns++;
       assert.ok(mainTurns < 15);
@@ -1124,13 +1111,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
           assert.ok(readRow.text?.includes("2024-10-11"));
           return { role: "assistant", model: model.selection, text: "**结论：通过。**\n`src/FilterBar.tsx` 已按方案更新 `MIN_DATE` 为 `'2024-10-11'`。" };
         }
-        if (scene === "delivery-review") {
-          const packet = fixturePacket(rows.at(-1)!.text!);
-          return {
-            role: "assistant",
-            text: fixtureReview(rows.at(-1)!.text!, { passed: true, basis: "receipts", refs: packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }),
-          };
-        }
+        if (scene === "delivery-review") { throw Error("retired independent model audit invoked"); }
 
         observedSystems.push(system);
         mainTurns++;
@@ -1256,7 +1237,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
       assert.equal((done.stepOutputs || []).length, 2);
       assert.deepEqual((done.stepOutputs || []).map((o: any) => o.label), ["详版调研报告", "详版改动方案"]);
       const graph = await readFlowCalls(store, preRoot.id);
-      assert.deepEqual(graph.calls.map((c) => c.role), ["planner", "verifier", "audit"], "planner runs once before change-plan output and is reused for coding");
+      assert.deepEqual(graph.calls.map((c) => c.role), ["planner", "verifier"], "planner runs once before change-plan output and is reused for coding");
 
       const upgradedSession = await store.session(preRoot.id);
       assert.equal(upgradedSession.frozenSystemVersion, FROZEN_SYSTEM_VERSION);
@@ -1351,15 +1332,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
             text: "## 实现方案\n在 `src/export.ts` 的 `writeExcel()` 中对单日字符串转 UTC Date 并设置 `yyyy-mm-dd` 格式。\n- 命令验收：npm test\n- 浏览器验收：导出 Excel 检查无惊叹号",
           };
         }
-        if (scene === "delivery-review") {
-          const rawReviewInput = rows.at(-1)!.text!;
-          assert.doesNotMatch(rawReviewInput, /plannedChecks/, "plan-only task must not inject future implementation plannedChecks into DeliveryReview");
-          const packet = fixturePacket(rawReviewInput);
-          return {
-            role: "assistant",
-            text: fixtureReview(rawReviewInput, { passed: true, basis: "receipts", refs: packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }),
-          };
-        }
+        if (scene === "delivery-review") { throw Error("retired independent model audit invoked"); }
 
         mainTurns++;
         assert.ok(mainTurns < 10);
@@ -1420,7 +1393,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
       assert.equal(await readFile(targetFile, "utf8"), originalSource, "source file untouched in plan-only task");
       assert.match(done.deliverable || "", /代码改动方案/);
       const graph = await readFlowCalls(store, done.workSession);
-      assert.deepEqual(graph.calls.map((c) => c.role), ["planner", "audit"], "plan-only task runs planner and audit, never verifier");
+      assert.deepEqual(graph.calls.map((c) => c.role), ["planner"], "plan-only task runs planner and audit, never verifier");
     } finally {
       await engine.close();
       await store.close();
@@ -1482,15 +1455,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
             text: "## 实现方案\n在 `src/export.ts` 中对日期字符串转换为 UTC Date。\n- 命令验收：npm test\n- 浏览器验收：导出检查无惊叹号",
           };
         }
-        if (scene === "delivery-review") {
-          const rawReviewInput = rows.at(-1)!.text!;
-          assert.doesNotMatch(rawReviewInput, /plannedChecks/, "writing docs/export-change-plan.md must not trigger implementation plannedChecks in DeliveryReview");
-          const packet = fixturePacket(rawReviewInput);
-          return {
-            role: "assistant",
-            text: fixtureReview(rawReviewInput, { passed: true, basis: "receipts", refs: packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }),
-          };
-        }
+        if (scene === "delivery-review") { throw Error("retired independent model audit invoked"); }
 
         mainTurns++;
         assert.ok(mainTurns < 10);
@@ -1528,7 +1493,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
       assert.equal(await readFile(targetFile, "utf8"), originalSource, "source file untouched");
       assert.equal(await readFile(planDocFile, "utf8"), planDocContent, "plan markdown written");
       const graph = await readFlowCalls(store, done.workSession);
-      assert.deepEqual(graph.calls.map((c) => c.role), ["planner", "audit"], "unclassified plan-doc task runs planner + audit only");
+      assert.deepEqual(graph.calls.map((c) => c.role), ["planner"], "unclassified plan-doc task runs planner + audit only");
     } finally {
       await engine.close();
       await store.close();

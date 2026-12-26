@@ -2,21 +2,24 @@ import { createHash } from "node:crypto";
 import type { FileRef } from "./attachments";
 import type { Task } from "./employee";
 import { loadTaskBrief } from "./phase-context";
+import { requirementAttachmentFenceDigest } from "./task-requirements";
 import { modelHistoryRows, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
 import type { Message, Session, Store } from "./store";
 
 export const PARTIAL_OFFER_KIND = "reviewed-partial-offer";
 export const UNVERIFIED_DRAFT_KIND = "unverified-draft-offer";
-export const PARTIAL_REVIEW_REQUIRED = "这份部分交付尚未独立复核，未交付，也没有恢复执行。请继续原任务，保留已有正文，经复核后再确认新版本。";
-export const PARTIAL_OFFER_STALE = "这版部分交付已过期，未交付。请查看最新任务，必要时继续原任务生成复核后的新版本。";
-export const UNVERIFIED_DRAFT_STALE = "这版未复核草稿已过期，未交付。请查看最新任务状态，必要时点击“重试复核”。";
-export const PARTIAL_REVIEW_INSTRUCTION = "部分交付需要先复核保留的成果。保留已核实的内容。若原正文或摘要仍声称放弃项已完成，先修正正文和摘要，不能只改 caveats。使用 task_complete 引用修订后的正文和原始回执，在 outlineReview 将要放弃的真实未完成要求明确标为 unmet，并说明限制。不要通过求助选项让用户接受未经复核的草稿；正常的澄清仍可直接询问。";
+export const PARTIAL_REVIEW_REQUIRED = "这份部分交付尚未完成宿主校验，未交付，也没有恢复执行。请继续原任务，保留已有正文，检查原始回执后再确认新版本。";
+export const PARTIAL_OFFER_STALE = "这版部分交付已过期，未交付。请查看最新任务，必要时继续原任务生成经过宿主校验的新版本。";
+export const UNVERIFIED_DRAFT_STALE = "这版未复核草稿已过期，未交付。请查看最新任务状态，必要时点击“重新校验原稿”。";
+export const PARTIAL_REVIEW_INSTRUCTION = "部分交付需要先做宿主检查，保留真实回执与未核实范围。保留已核实的内容。若原正文或摘要仍声称放弃项已完成，先修正正文和摘要，不能只改 caveats。使用 task_complete 引用修订后的正文和原始回执，在 outlineReview 将要放弃的真实未完成要求明确标为 unmet，并说明限制。不要通过求助选项让用户接受未经宿主检查的草稿；正常的澄清仍可直接询问。";
 export const partialDigest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export const partialFileDigest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 export const isRiskPartial = (t: Task) => String(t.approval || "").startsWith("宿主 Git 审计检测到本轮执行了未经审批的高危 Git 操作");
 
 export type ReviewedPartial = {
   version: string; fence: string; ownerId: string; employeeId: string; taskId: string;
+  /** Host-attested immutable report id; absent on historical approvals. */
+  hostVersionId?: string;
   waived: { index: number; content: string }[]; refs: number[];
   summary: string; completion: string; deliverable: string; caveats: string[];
   files: FileRef[]; fileDigests: string[];
@@ -25,6 +28,8 @@ export type ReviewedPartial = {
 
 export type UnverifiedDraftOffer = {
   version: string; fence: string; ownerId: string; employeeId: string; taskId: string;
+  /** Host-attested immutable report id; absent on historical approvals. */
+  hostVersionId?: string;
   reason: string; refs: number[]; missing?: string[]; skippedBySetting?: true;
   summary: string; completion: string; deliverable: string; caveats: string[];
   files: FileRef[]; fileDigests: string[];
@@ -101,10 +106,12 @@ export async function partialFence(store: Store, employee: string, ownerId: stri
     }),
   ]);
   if (!base || phases.some(p => !p?.[0])) return;
+  const attachmentFence=await requirementAttachmentFenceDigest(store,task);
   return partialDigest([employee, ownerId, task.id, task.owner, task.group, task.chatSource, task.text,
     task.revision, task.planRevision, task.plan, task.outlineReferences, task.outlineReviewRequired,
     task.answer, task.lastSupplement, task.runSeq, task.cycleBoundaryAt, boundary, task.execution, task.cwd,
     task.blockedActions, task.approvedActions, task.approvedPartial, task.gateProgress,
     task.pendingGitDivergence, task.acknowledgedGitDivergences, task.stepOutputs, task.silent, principles,
-    brief.notes, brief.coverage, stages, base, phases, reportRefs]);
+    brief.notes, brief.coverage, stages, base, phases, reportRefs,
+    ...(attachmentFence?[attachmentFence]:[])]);
 }

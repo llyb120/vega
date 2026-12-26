@@ -63,259 +63,47 @@ function assertCleanAuditFlow(flow: Awaited<ReturnType<typeof readFlowCalls>>, l
     assert.ok(!serialized.includes(marker), "private model/URL/file/receipt or audit text must not enter the flow index: "+marker);
 }
 
-for (const collisionClock of [false,true]) test("Engine persists redacted delivery audit details across READ, refusal, and approval while keeping non-admin model redaction and clean flow-calls"+(collisionClock?" / harmless timestamp and opaque-ID digits":""), { timeout: 30000 }, async (t) => {
-  if (collisionClock) {
-    const nativeNow=Date.now, start=nativeNow();
-    // Real Engine call timing, with a monotonic epoch shifted to contain 8080.
-    // This reliably fails the old whole-JSON bare-substring assertion.
-    t.mock.method(Date,"now",()=>1798080000000+nativeNow()-start);
+test("historical stored audit attempts retain grouping and model redaction; scope metadata never leaks material",async t=>{
+  const store=await Store.open(":memory:");t.after(()=>store.close());
+  const root=await store.newSession({ownerId:"member1",employeeId:"e1",taskId:"t",asyncCoordinator:true});
+  await store.save("employee","e1",{ownerId:"member1"});
+  const at=1798080000000;
+  const groups=["review-"+"a".repeat(60)+"8080","review-"+"b".repeat(64)];
+  const ids=[1,2,3].map(i=>"0000000000"+i+"-0000000"+i+"-00000000-0000-4000-8000-00000000000"+i);
+  const one=await store.append(root.id,{role:"assistant",calls:[{id:"first",name:"task_complete",arguments:{summary:"核对初稿"}}]});
+  const fail=await store.append(root.id,{role:"tool",name:"task_complete",callId:"first",text:JSON.stringify({ok:false,code:"delivery_evidence_missing",missing:["缺少监听端口"]}),diagnostics:{attempts:1,deliveryReview:[{flowCallId:ids[0],section:1,retry:false,elapsedMs:20,inputChars:50,model:"p/secret-audit-judge",outcome:"received",verdict:"gaps",hostDecision:{basis:"receipts",refCount:0,missingCount:1}}]}});
+  const read=await store.append(root.id,{role:"tool",name:"read",text:"port=8080"});
+  const two=await store.append(root.id,{role:"assistant",calls:[{id:"second",name:"task_complete",arguments:{summary:"核对修订稿"}}]});
+  const final=await store.append(root.id,{role:"tool",name:"task_complete",callId:"second",text:JSON.stringify({ok:true,review:{basis:"receipts",refs:["main#"+read.seq]}}),diagnostics:{attempts:2,deliveryReview:[
+    {flowCallId:ids[1],section:1,retry:false,elapsedMs:10,inputChars:50,model:"p/secret-audit-judge",outcome:"received"},
+    {flowCallId:ids[2],section:1,retry:false,elapsedMs:20,inputChars:51,model:"p/secret-audit-judge",outcome:"received",verdict:"passed",hostDecision:{basis:"receipts",refCount:1,missingCount:0}}]}});
+  for(const [i,id] of ids.entries()){
+    const group=groups[i?1:0];
+    await store.save("flow-call:"+root.id,id,{id,role:"audit",at:at+i,endedAt:at+i+20,anchor:i?two.seq:one.seq,status:"returned",reviewGroupId:group,reviewGroupKind:"delivery"});
+    await store.save(flowAuditKind(root.id),id,{id,role:"audit",mode:i===2?"read_continuation":"review",at:at+i,endedAt:at+i+20,status:"returned",model:"p/secret-audit-judge",providerScope:"system",input:"Synthetic historical input port=8080",thinking:"Historical only",parsedReply:i===1?{kind:"read_request",command:"READ main#"+read.seq}:{kind:"verdict",passed:i===2,basis:"receipts",refs:i===2?["main#"+read.seq]:[],missing:i?[]:["缺少监听端口"]}});
   }
-  const dir = await mkdtemp(join(tmpdir(), "vega-flow-audit-"));
-  const store = await Store.open(":memory:");
-  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
-  engine.employee.closed = true;
-  try {
-    const sampleFile = join(dir, "config.json");
-    const portFile = join(dir, "port.json");
-    await writeFile(sampleFile, '{"version":"2.4.0","pad":"' + "x".repeat(8300) + '"}\n');
-    await writeFile(portFile, '{"port":8080,"pad":"' + "y".repeat(8300) + '"}\n');
-
-    await store.put("config", {
-      model: "p/main",
-      scenes: {
-        lightweight: ["p/main"],
-        audit: ["p/secret-audit-judge"],
-      },
-      provider: {
-        p: {
-          api: "openai-completions",
-          baseURL: "https://unused.test",
-          models: {
-            main: { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } },
-            "secret-audit-judge": { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } },
-          },
-        },
-      },
-    });
-    // Non-admin task owner to verify opaque admin audit model redaction
-    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "member1", "member1", "unused", "operator", 0, Date.now(), 0);
-    const emp = await engine.employee.for((await engine.employee.create({ name: "审计员", cwd: dir }, "member1")).id);
-    await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
-    await emp.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "member1" });
-    const { value: { id } } = await emp.execute("", {
-      action: "add",
-      kind: "todo",
-      text: "读取 config.json 并汇报版本号与端口。",
-    });
-
-    let mainTurn = 0;
-    let auditCallCount = 0;
-    engine.providers.chat = async (model, _sys, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-review") {
-        auditCallCount++;
-        const rawInput = rows.at(-1)!.text!;
-        const packet = fixturePacket(rawInput);
-        if (auditCallCount === 1) {
-          // 1st submission: refuse with explicit gap
-          return {
-            role: "assistant",
-            model: model.selection,
-            thinking: "核对初稿：只读取了版本号 2.4.0，尚未核查 port.json 端口号。",
-            text: fixtureReview(rawInput, {
-              passed: false,
-              basis: "receipts",
-              refs: [],
-              missing: ["尚未读取 port.json 核实监听端口号 8080，请补充读取后交付。"],
-            }),
-            usage: { input: 420, output: 68, totalTokens: 488 },
-          };
-        }
-        if (auditCallCount === 2) {
-          // 2nd submission turn 1: issue read-only session READ command on oversized config.json receipt!
-          const firstRef = packet.receipts.find((r: any) => r.ok)?.ref;
-          return {
-            role: "assistant",
-            model: model.selection,
-            thinking: "先用只读会话补读首条长回执确认完整版本号上下文。",
-            text: `READ ${firstRef} 0`,
-            usage: { input: 440, output: 18, totalTokens: 458 },
-          };
-        }
-        // 2nd submission turn 2: pass citing the new port.json read receipt
-        const packetText = rows.find((r) => r.role === "user" && r.text?.includes("receipts"))?.text || rawInput;
-        const priorPacket = fixturePacket(packetText);
-        const validRefs = priorPacket.receipts.filter((r: any) => r.ok).map((r: any) => r.ref);
-        return {
-          role: "assistant",
-          model: model.selection,
-          thinking: "复核修订稿：版本号 2.4.0 与端口 8080 均与 read 回执一致。",
-          text: fixtureReview(packetText, {
-            passed: true,
-            basis: "receipts",
-            refs: validRefs,
-            missing: [],
-          }),
-          usage: { input: 460, output: 52, totalTokens: 512 },
-        };
-      }
-
-      mainTurn++;
-      if (mainTurn === 1) {
-        return {
-          role: "assistant",
-          model: model.selection,
-          calls: [{ id: "c-read", name: "read", arguments: { path: sampleFile } }],
-        };
-      }
-      if (mainTurn === 2) {
-        return {
-          role: "assistant",
-          model: model.selection,
-          text: "## 配置核对初稿\n\n当前版本号为 `2.4.0`。",
-          calls: [{
-            id: "c-done-1",
-            name: "task_complete",
-            arguments: {
-              summary: "已读取 config.json 版本号。",
-              evidence: "已通过 read 读取 config.json。",
-            },
-          }],
-        };
-      }
-      if (mainTurn === 3) {
-        return {
-          role: "assistant",
-          model: model.selection,
-          calls: [{ id: "c-read-port", name: "read", arguments: { path: portFile } }],
-        };
-      }
-      return {
-        role: "assistant",
-        model: model.selection,
-        text: "## 配置核对终稿\n\n当前版本号为 `2.4.0`，监听端口为 `8080`。",
-        calls: [{
-          id: "c-done-2",
-          name: "task_complete",
-          arguments: {
-            summary: "已核实版本号 2.4.0 与端口 8080。",
-            evidence: "实读 config.json 与 port.json 确认 version=2.4.0、port=8080。",
-          },
-        }],
-      };
-    };
-
-    await emp.update((s) => { emp.task(s, id).status = "running"; });
-    emp.busy.set(id, { session: "", computer: false });
-    await emp.run(emp.task(await emp.state(), id));
-
-    const task = (await emp.findTask(id))!;
-    assert.equal(task.status, "done");
-    assert.equal(auditCallCount, 3);
-
-    // 1. Audit never creates extra child sessions in sessionsByStageSource and never leaks text into readFlowCalls
-    assert.equal((await store.sessionsByStageSource(task.workSession)).length, 0);
-    const flow = await readFlowCalls(store, task.workSession);
-    const { readAuditInputManifest } = await import("../server/core/audit-input-archive");
-    const auditRoot = await store.session(task.workSession);
-    for (const call of flow.calls) {
-      const manifest = await readAuditInputManifest(store, auditRoot, call.id);
-      assert.ok(manifest?.state === "recorded", "real engine call archives visible inputs");
-      assert.ok(manifest.components.some(c => c.source === "input"));
-    }
-    const lastSeq = await store.lastSeq(task.workSession);
-    assertCleanAuditFlow(flow,lastSeq,dir);
-    if (collisionClock) {
-      assert.ok(flow.calls.some(c=>String(c.at).includes("8080")), "real metadata contains the formerly forbidden timestamp digits");
-      assert.ok(JSON.stringify(flow).includes("8080"), "the old whole-JSON digit check would reject this valid index");
-      // A cryptographic digest can also contain these four digits, independently of input content.
-      const safe = structuredClone(flow);
-      const oldGroup = safe.calls[0].reviewGroupId!;
-      const collisionId = "review-"+"a".repeat(60)+"8080";
-      const group = safe.reviewGroups![oldGroup];
-      delete safe.reviewGroups![oldGroup];
-      safe.reviewGroups![collisionId] = {...group,id:collisionId};
-      for (const call of safe.calls) if (call.reviewGroupId===oldGroup) call.reviewGroupId=collisionId;
-      assertCleanAuditFlow(safe,lastSeq,dir);
-      // Negative controls: content leaked under a new field, disguised under an
-      // allowed identity, as a raw numeric port, or inside a group is rejected.
-      assert.throws(()=>assertCleanAuditFlow({...safe,port:8080} as typeof safe,lastSeq,dir));
-      assert.throws(()=>assertCleanAuditFlow({...safe,calls:[{...safe.calls[0],id:"port=8080"},...safe.calls.slice(1)]},lastSeq,dir));
-      assert.throws(()=>assertCleanAuditFlow({...safe,calls:[Object.assign({},safe.calls[0],{input:"secret-audit-judge"}),...safe.calls.slice(1)]},lastSeq,dir));
-      assert.throws(()=>assertCleanAuditFlow({...safe,calls:[{...safe.calls[0],anchor:8080},...safe.calls.slice(1)]},lastSeq,dir));
-      assert.throws(()=>assertCleanAuditFlow({...safe,reviewGroups:{...safe.reviewGroups,[collisionId]:Object.assign({},safe.reviewGroups![collisionId],{token:"https://unused.test:8080"})}},lastSeq,dir));
-    }
-
-    // 2. Summaries enrich StageFlowTree nodes with verdict preview & jumpSeq
-    const rootSession = await store.session(task.workSession);
-    const summaries = await buildFlowCallSummaries(store, rootSession, flow.calls);
-    const stages = flowCallStages({ ...flow, summaries });
-    assert.equal(stages.length, 2, "a refused submission and a new submission are two stages, not three transports");
-    assert.equal(stages[0].callVerdict, "gaps");
-    assert.equal(stages[1].callVerdict, "passed");
-    assert.equal(stages[0].reviewMembers.length, 1);
-    assert.equal(stages[1].reviewMembers.length, 2);
-    assert.notEqual(flow.calls[0].reviewGroupId, flow.calls[1].reviewGroupId);
-    assert.equal(flow.calls[1].reviewGroupId, flow.calls[2].reviewGroupId);
-    assert.equal(flow.reviewGroups![flow.calls[1].reviewGroupId!].verdict, "passed");
-    assert.match(stages[0].reviewMembers[0].preview, /1 项缺口/);
-    assert.equal(stages[1].reviewMembers[0].callVerdict, "read_request");
-    assert.match(stages[1].reviewMembers[0].preview, /只读补查 READ main#/);
-    assert.equal(stages[1].reviewMembers[1].callVerdict, "passed");
-    assert.match(stages[1].reviewMembers[1].preview, /审计通过/);
-    assert.ok(Number.isFinite(stages[0].jumpSeq) && stages[1].jumpSeq > stages[0].jumpSeq);
-
-    // 3. Non-admin owner reads full concrete audit content with opaque system model redacted
-    const firstForMember = await readFlowCallDetail(store, rootSession, flow.calls[0].id, { id: "member1", role: "operator" });
-    assert.ok(firstForMember && firstForMember.mode !== "advisor");
-    assert.equal(firstForMember.verdict, "gaps");
-    assert.equal(firstForMember.model, OPAQUE_ADMIN_MODEL_LABEL);
-    assert.equal(firstForMember.attempt?.model, OPAQUE_ADMIN_MODEL_LABEL);
-    assert.ok(!JSON.stringify(firstForMember).includes("secret-audit-judge"));
-    assert.ok(firstForMember.submission.outcome?.verdict === "gaps");
-    assert.equal(firstForMember.submission.outcome.missingCount, 1);
-    assert.ok(firstForMember.submission.finalOutcome?.verdict === "gaps");
-    assert.deepEqual(firstForMember.submission.finalOutcome.missing, ["尚未读取 port.json 核实监听端口号 8080，请补充读取后交付。"]);
-    assert.equal(firstForMember.submission.summary, "已读取 config.json 版本号。");
-    assert.match(firstForMember.submission.deliverable || "", /配置核对初稿/);
-    assert.match(firstForMember.transcript.thinking || "", /尚未核查 port\.json/);
-    assert.ok(firstForMember.transcript.reply);
-    assert.ok(firstForMember.transcript.input);
-    assert.equal(firstForMember.transcript.historicalOnly, false);
-
-    // 3b. Read-only READ call detail shows exact READ command
-    const readCallDetail = await readFlowCallDetail(store, rootSession, flow.calls[1].id, { id: "member1", role: "operator" });
-    assert.ok(readCallDetail && readCallDetail.mode !== "advisor");
-    assert.equal(readCallDetail.verdict, "read_request");
-    assert.equal(readCallDetail.transcript.parsedReply?.kind, "read_request");
-
-    // 4. Admin viewer sees exact audit model ID + READ history + clickable verified receipt refs on passed call
-    const thirdForAdmin = await readFlowCallDetail(store, rootSession, "flow:" + flow.calls[2].id, { id: "admin", role: "admin" });
-    assert.ok(thirdForAdmin && thirdForAdmin.mode !== "advisor");
-    assert.equal(thirdForAdmin.verdict, "passed");
-    assert.equal(thirdForAdmin.mode, "read_continuation");
-    assert.equal(thirdForAdmin.readStep, 1);
-    assert.equal(thirdForAdmin.model, "p/secret-audit-judge");
-    assert.equal(thirdForAdmin.submission.outcome?.verdict, "passed");
-    assert.equal(thirdForAdmin.submission.outcome?.basis, "receipts");
-    assert.ok(thirdForAdmin.submission.outcome?.verdict === "passed");
-    assert.ok((thirdForAdmin.submission.outcome.refCount || 0) >= 1);
-    assert.deepEqual(thirdForAdmin.submission.outcome?.refs, []);
-    assert.ok(thirdForAdmin.submission.finalOutcome?.verdict === "passed");
-    assert.equal(thirdForAdmin.submission.finalOutcome.refs?.[0].sessionId, task.workSession);
-    assert.equal(thirdForAdmin.submission.finalOutcome.refs?.[0].tool, "read");
-    assert.match(thirdForAdmin.submission.deliverable || "", /监听端口为 `8080`/);
-    assert.match(thirdForAdmin.transcript.thinking || "", /均与 read 回执一致/);
-    assert.ok((thirdForAdmin.transcript.history?.length || 0) >= 2, "persists ReviewWindow READ turn history");
-
-    // 5. clearSessionHistory & deleteSession remove flow-audit objects cleanly
-    assert.equal((await store.objects(flowAuditKind(task.workSession))).length, 3);
-    await store.clearSessionHistory(task.workSession);
-    assert.deepEqual(await store.objects(flowAuditKind(task.workSession)), []);
-  } finally {
-    await engine.close();
-    await store.close();
-    await rm(dir, { recursive: true, force: true });
-  }
+  for(const [i,id] of groups.entries())await store.save("flow-review:"+root.id,id,{id,kind:"delivery",at:at+i,endedAt:at+i+100,status:"returned",verdict:i?"passed":"gaps",token:"historical-host-token"});
+  const flow=await readFlowCalls(store,root.id),last=await store.lastSeq(root.id);
+  assertCleanAuditFlow(flow,last,"/private/historical");
+  assert(JSON.stringify(flow).includes("8080"),"legitimate timestamp/digest digits are not a leaked port");
+  assert.throws(()=>assertCleanAuditFlow({...flow,calls:[Object.assign({},flow.calls[0],{input:"secret-audit-judge"}),...flow.calls.slice(1)]},last,"/private/historical"));
+  assert.throws(()=>assertCleanAuditFlow({...flow,calls:[{...flow.calls[0],anchor:8080},...flow.calls.slice(1)]},last,"/private/historical"));
+  const summaries=await buildFlowCallSummaries(store,root,flow.calls);
+  assert.equal(summaries[ids[0]].verdict,"gaps");
+  assert.equal(summaries[ids[1]].verdict,"read_request");
+  assert.equal(summaries[ids[2]].verdict,"passed");
+  const stages=flowCallStages({...flow,summaries});
+  assert.equal(stages.length,2);assert.equal(stages[1].reviewMembers.length,2);
+  const member=await readFlowCallDetail(store,root,ids[0],{id:"member1",role:"operator"});
+  assert(member&&member.mode!=="advisor");
+  assert(!JSON.stringify(member).includes("secret-audit-judge"));
+  assert.equal(member.jumpSeq,fail.seq);
+  const admin=await readFlowCallDetail(store,root,ids[2],{id:"admin",role:"admin"});
+  assert(admin&&admin.mode!=="advisor");assert.equal(admin.model,"p/secret-audit-judge");assert.equal(admin.jumpSeq,final.seq);
+  assert(admin.submission.finalOutcome && "refs" in admin.submission.finalOutcome);
+  assert.equal(admin.submission.finalOutcome.refs?.[0]?.sessionId,root.id);
+  await store.clearSessionHistory(root.id);
+  assert.deepEqual(await store.objects(flowAuditKind(root.id)),[]);
 });
 
 test("historical traces without exact attempt IDs retain their proposal, not guessed verdicts or citations", async () => {

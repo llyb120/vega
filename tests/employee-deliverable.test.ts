@@ -5,6 +5,14 @@ import { MEMORY_CLAIM_MAX } from "../server/core/memory";
 import { Store } from "../server/core/store";
 import { Vault } from "../server/core/vault";
 import { employeeCall } from "./public-call";
+import { Engine } from "../server/core/engine";
+import { Catalog } from "../server/core/catalog";
+import { Subscriptions } from "../server/core/subscriptions";
+import { Chrome } from "../server/core/chrome";
+import { ChromeBridge } from "../server/core/chrome-bridge";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const body = "# 测试用例清单\n" + "TC-01 指标卡标题取管理端配置。\n".repeat(30);
 const session: any[] = [
@@ -233,33 +241,31 @@ test("task.result assembles summary + 验证证据 + completion when deliverable
     "确认这是迭代卡片：`情报 (1214-1225) w52`，项目 20427644，周期 2026-12-14 至 2026-12-25，下辖 12 条需求单。我再补齐 4 条描述被截断的需求，以便写清每个需求的推进方式。";
   const evidence = "iterations_get=ok；已为 11 条需求单调用 employee_task_create 建单。";
   const summary = "已为迭代 w52 拆分并创建 11 条需求开发任务。";
-  const runtime: EmployeeRuntime = {
-    run: async (session) => {
-      await store.append(session, { role: "assistant", model: "m", text: midNarration111, calls: [{ id: "g1", name: "stories_get", arguments: {} }] });
-      await store.append(session, { role: "tool", name: "stories_get", text: '{"ok":true}' });
-      const res = await employee.execute(taskId, {
-        action: "complete",
-        text: evidence,
-        summary,
-      });
-      assert.equal(res.value.ok, true);
-    },
-    cancel() {},
-    isRunning: () => false,
-    emit() {},
-    config: () => ({ scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] } }),
-    isolated: true,
+  const cwd=await mkdtemp(join(tmpdir(),"vega-deliverable-result-"));
+  const path=join(cwd,"synthetic-observations.txt");
+  await writeFile(path, evidence+"\n服务 200 OK。\n");
+  const engine=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
+  engine.employee.closed=true;
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","u1","u1","unused","operator",0,Date.now(),0);
+  await store.put("config",{model:"p/main",scenes:{lightweight:["p/main"]},provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{main:{limit:{context:128000,output:8192}}}}}});
+  const employee=await engine.employee.for((await engine.employee.create({name:"Result fixture",cwd},"u1")).id);
+  const chat=await employee.chat("u1");
+  const created=await employee.execute("",{action:"add",kind:"todo",text:"拆解迭代 w52"});
+  const taskId=created.value.id;
+  let phase=0, obsoleteAudits=0;
+  engine.providers.chat=async(model,_system,_rows,_defs,_signal,_emit,_sid,_cache,_defer,_scope,scene)=>{
+    if(scene==="delivery-review"||scene==="delivery-precheck"){obsoleteAudits++;throw Error("retired reviewer must not run");}
+    if(++phase===1)return {role:"assistant",model:model.selection,text:midNarration111,calls:[{id:"g1",name:"read",arguments:{path}}]};
+    assert.equal(phase,2);
+    return {role:"assistant",model:model.selection,calls:[{id:"done",name:"task_complete",arguments:{summary,evidence}}]};
   };
-  const employee = new Employee(store, new Vault(store), runtime);
-  employee.closed = true;
-  const chat = await employee.chat("u1");
-  const created = await employee.execute("", { action: "add", kind: "todo", text: "拆解迭代 w52" });
-  const taskId = created.value.id;
+  const segment=async(id:string)=>{
+    await employee.update(s=>{employee.task(s,id).status="running"});
+    employee.busy.set(id,{computer:false,session:""});
+    await employee.run(employee.task(await employee.state(),id));
+  };
   try {
-    await employee.update((s) => { employee.task(s, taskId).status = "running"; });
-    employee.busy.set(taskId, { computer: false, session: "" });
-    await employee.run(employee.task(await employee.state(), taskId));
-
+    await segment(taskId);
     const done = employee.task(await employee.state(), taskId);
     assert.equal(done.status, "done");
     assert.equal(done.deliverable, "", "111-char mid-task tool narration must not hijack deliverable");
@@ -274,16 +280,22 @@ test("task.result assembles summary + 验证证据 + completion when deliverable
     // When summary === completion, task.result stays deduplicated
     const created2 = await employee.execute("", { action: "add", kind: "todo", text: "简单核查" });
     const tid2 = created2.value.id;
-    runtime.run = async () => {
-      await employee.execute(tid2, { action: "complete", deliverableRef: [], text: "服务 200 OK。", summary: "服务 200 OK。" });
+    assert.equal(done.deliveryReviewStatus,"host_checked");
+    assert.equal(done.deliveryVersions?.at(-1)?.hostAcceptance?.semantic,"not_performed");
+    phase=0;
+    engine.providers.chat=async(_model,_system,_rows,_defs,_signal,_emit,_sid,_cache,_defer,_scope,scene)=>{
+      if(scene==="delivery-review"||scene==="delivery-precheck"){obsoleteAudits++;throw Error("retired reviewer must not run");}
+      if(++phase===1)return {role:"assistant",calls:[{id:"read2",name:"read",arguments:{path}}]};
+      assert.equal(phase,2);
+      return {role:"assistant",calls:[{id:"done2",name:"task_complete",arguments:{summary:"服务 200 OK。",evidence:"服务 200 OK。",deliverableRefs:[]}}]};
     };
-    await employee.update((s) => { employee.task(s, tid2).status = "running"; });
-    employee.busy.set(tid2, { computer: false, session: "" });
-    await employee.run(employee.task(await employee.state(), tid2));
+    await segment(tid2);
     assert.equal(employee.task(await employee.state(), tid2).result, "服务 200 OK。");
+    assert.equal(obsoleteAudits,0);
   } finally {
-    employee.close();
+    await engine.close();
     await store.close();
+    await rm(cwd,{recursive:true,force:true});
   }
 });
 

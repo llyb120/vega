@@ -1,0 +1,325 @@
+import { createHash } from "node:crypto";
+import { emptyHostRequirementCounts, type HostAcceptance, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
+import type { Task } from "./employee";
+import type { Proof } from "./delivery-review";
+import type { Message, Session, Store } from "./store";
+import { scopedFramePhase } from "./frame-evidence";
+import { deliveryOwnerBinding, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
+import { partialDigest } from "./partial-delivery";
+import { buildCausalLedger } from "./task-causal-chain";
+import { containsSensitiveEnvelope, isCounterEvidenceReceipt, openCounterEvidence, openReviewEvidence } from "./review-evidence-store";
+import { isLegacyEvidencePreview, type QueryPage } from "./review-evidence-query";
+import { getShare, taskCreator } from "./bot-sharing";
+import { Vault } from "./vault";
+import { credentialValues } from "./credentials";
+import { Redactor } from "./util";
+
+const hash = (text:string) => createHash("sha256").update(text).digest("hex");
+const DIGEST = /^[a-f0-9]{64}$/;
+const FACT_LIMIT = 48;
+const PAGE_SIZE = 4096;
+export type HostProofSource = {session:Session;rows:readonly Readonly<Message>[];after:number;retirement?:string};
+type SourceBinding = {
+  session:string; seq:number; authorSeq?:number; authorDigest?:string;
+  canonical:string; proofRef:string; scope:string; currentScope:string; generation?:string;
+  rowDigest:string; runDigest:string; sourceHash:string; archiveManifestHash?:string;
+  availability:HostProofAvailability; negative:boolean; required:boolean; rawReadable:boolean;
+  causal?:{state:string;kind:string;rowHash:string;relation?:string;after?:string;invalidatedBy?:string};
+};
+type FrameBinding = {
+  session:string; scope:string; currentScope:string; generation?:string;
+};
+export type HostProofSummaryV1 = {
+  version:1; acceptance:HostAcceptance; taskId:string; employeeId:string; sessionId:string; ownerId:string;
+  creatorId:string; scopeDigest:string; frame:FrameBinding; generation?:string; revision:number;
+  bodyDigest:string; requirementDigest?:string; taskFence:string; sources:SourceBinding[];
+};
+
+const stableScope = (s:Session) => partialDigest([s.id,s.ownerId,s.taskId,s.employeeId,s.groupId,s.taskGroupId,s.botUserId,s.phaseParent,s.stageSource,s.phaseRole]);
+const currentScope = (s:Session) => partialDigest([stableScope(s),s.checkpointSeq,s.phaseSeq,s.phaseCallId,s.phaseRuns]);
+const rowDigest = (r:Readonly<Message>) => partialDigest([r.seq,r.role,r.name,r.callId,r.text,r.error,r.at,r.reviewEvidence,r.commandReceipt,r.images,r.files,r.backgroundJobs,r.agentPhase,r.phaseWork,r.phaseObservation,r.privateResultRef,r.historicalRead,r.retiredContextReceipt,r.skillReplayHash,r.codingGate]);
+const taskFence = (t:Task) => partialDigest([t.id,t.workSession,t.revision||0,t.planRevision||0,t.runSeq,t.cycleBoundarySeq,t.cycleBoundaryAt,deliveryOwnerBinding(t.owner?.token),t.group?.groupId,t.creatorId,t.supplementPending,t.lastSupplement]);
+const authorizationScope = (root:Session,t:Task) => partialDigest([stableScope(root),t.id,deliveryOwnerBinding(t.owner?.token),t.group?.groupId,taskCreator(t,root.ownerId||"")]);
+const excluded = (r:Readonly<Message>) => !!(r.retiredContextReceipt||r.historicalRead||r.privateResultRef||r.skillReplayHash||r.codingGate);
+function phaseRun(s:Session,seq:number) {
+  const run=s.phaseRuns?.findLast(r=>(r.startMsgSeq||1)<=seq);
+  return run ? [run.seq,run.callId,run.role,run.startMsgSeq] : [s.phaseSeq,s.phaseCallId,s.phaseRole];
+}
+function runDigest(s:Session,seq:number){return partialDigest(phaseRun(s,seq));}
+function frameLinked(root:Session,source:Session,taskId:string) {
+  return source.taskId===taskId && (source.id===root.id ? stableScope(source)===stableScope(root) : scopedFramePhase(root,source,true));
+}
+function validProofRef(value:unknown):value is string { return typeof value==="string"&&/^pr-[a-f0-9]{64}$/.test(value); }
+function usable(availability:HostProofAvailability){return availability==="captured"||availability==="captured_partial"||availability==="inline";}
+function safeLabel(v:string,redact:Redactor) {
+  // No raw tool arguments or tool output are included in presentation facts.
+  const clean=redact.text(v).replace(/[\x00-\x1f\x7f]/g," ");
+  return containsSensitiveEnvelope(clean) ? "验收项（原文已隐藏）" : clean.slice(0,180);
+}
+function safeId(v:string) {return "f-"+hash(v);}
+function eligibleRawTool(name:string) {
+  // Actual bounded data/operation results, never credentials, provider or
+  // scheduler internals.  Generic MCP outputs/private advisor streams are not
+  // granted new raw access by a report.
+  return /^(?:read|glob|grep|ls|list_files|workspace_probe|polaris|write|edit|bash|bash_poll|browser_(?:view|act|eval|debug|tabs|download|navigate|open)|ui_(?:inspect|review|patch|screenshot))$/.test(name);
+}
+function proofSignature(p:HostProofSummaryV1) {
+  const {digest:_,...acceptance}=p.acceptance;
+  return partialDigest({...p,acceptance});
+}
+export function validHostProofSummary(p:HostProofSummaryV1|undefined):p is HostProofSummaryV1 {
+  return !!p&&p.version===1&&p.acceptance?.factsVersion===1&&p.acceptance.semantic==="not_performed"&&
+    ["host_checked","host_partial","host_gaps"].includes(p.acceptance.kind)&&DIGEST.test(p.acceptance.digest)&&
+    DIGEST.test(p.bodyDigest)&&p.acceptance.digest===proofSignature(p)&&Array.isArray(p.sources);
+}
+
+async function exactAuthor(store:Store,source:Session,rows:readonly Readonly<Message>[],row:Readonly<Message>) {
+  if(row.role!=="tool"||!row.callId||!row.seq)return;
+  const authored=rows.filter(m=>!excluded(m)&&m.role==="assistant"&&!m.error&&m.calls?.some(c=>c.id===row.callId));
+  if(authored.length!==1)return;
+  const issue=authored[0]!, call=issue.calls?.filter(c=>c.id===row.callId);
+  if(!issue.seq||issue.seq>=row.seq||call?.length!==1||call[0]!.name!==row.name||
+      runDigest(source,issue.seq)!==runDigest(source,row.seq)||rows.filter(m=>m.role==="tool"&&m.callId===row.callId).length!==1)return;
+  const saved=await store.message(source.id,issue.seq);
+  const authorDigest=partialDigest([issue.seq,issue.at,issue.calls]);
+  if(!saved||saved.role!=="assistant"||saved.error||excluded(saved)||partialDigest([saved.seq,saved.at,saved.calls])!==authorDigest)return;
+  return {authorSeq:issue.seq,authorDigest};
+}
+
+async function archiveIdentity(store:Store,source:Session,row:Readonly<Message>,signal:AbortSignal) {
+  if(row.reviewEvidence?.state==="sensitive_omitted")return {availability:"sensitive_omitted" as const,sourceHash:row.reviewEvidence.digest};
+  if(row.reviewEvidence){
+    const arch=await (isCounterEvidenceReceipt(row)?openCounterEvidence:openReviewEvidence)(store,source,row,signal).catch(()=>undefined);
+    signal.throwIfAborted();
+    if(!arch)return {availability:"archive_unavailable" as const,sourceHash:row.reviewEvidence.digest};
+    return {availability:arch.partial?"captured_partial" as const:"captured" as const,sourceHash:arch.digest,archiveManifestHash:arch.manifestHash};
+  }
+  const raw=row.text||"";
+  return {availability:containsSensitiveEnvelope(raw)?"sensitive_omitted" as const:isLegacyEvidencePreview(raw)?"preview_only" as const:"inline" as const,sourceHash:hash(raw)};
+}
+
+/** Build from the gate's already frame-filtered, host-obtained receipt set.
+ * This is a frozen observation manifest, not a second decision engine. */
+export async function buildHostProofSummary(store:Store,root:Session,task:Task,input:{
+  disposition:HostAcceptance["kind"];bodyDigest:string;requirements?:HostRequirementSummary;
+  requirementEvidence?:Readonly<Record<string,readonly string[]>>;sources:readonly HostProofSource[];
+  proofs:readonly Proof[];checks?:readonly {ref:string;subject:string;detail:string}[];
+},redact:Redactor,signal:AbortSignal):Promise<HostProofSummaryV1|undefined> {
+  signal.throwIfAborted();
+  if(!root.ownerId||!root.employeeId||root.id!==task.workSession||root.taskId!==task.id||
+     task.novaVerify||!DIGEST.test(input.bodyDigest)||task.supplementPending||await store.object(RETIRED_TASK_HISTORY,task.id))return;
+  const live=await store.session(root.id).catch(()=>undefined),cut=await retiredContext(store,root.id);
+  if(!live||currentScope(live)!==currentScope(root)||cut?.whole||
+     await store.archiveOwnerId(["employees",root.employeeId])!==root.ownerId)return;
+  if(input.requirements){
+    const r=input.requirements, counts=Object.keys(emptyHostRequirementCounts()).map(k=>r.counts[k as keyof typeof r.counts]);
+    if(r.revision!==(task.revision||0)||!DIGEST.test(r.digest)||!["closed","registered","unknown"].includes(r.scope)||
+        !Number.isSafeInteger(r.requiredCount)||r.requiredCount<0||counts.some(n=>!Number.isSafeInteger(n)||n<0)||
+        counts.reduce((a,b)=>a+b,0)!==r.requiredCount)return;
+  }
+  const sources=input.sources.filter(s=>frameLinked(root,s.session,task.id)&&s.session.phaseRole!=="planner"&&s.session.phaseRole!=="verifier");
+  if(new Set(sources.map(s=>s.session.id)).size!==sources.length)return;
+  const sourceMap=new Map(sources.map(s=>[s.session.id===root.id?"main":s.session.id,s]));
+  const scopeDigest=authorizationScope(root,task),frame={session:root.id,scope:stableScope(root),currentScope:currentScope(root),generation:cut?.generation};
+  const proofMap=new Map<string,Proof>(),ambiguous=new Set<string>();
+  for(const p of input.proofs){
+    if(proofMap.has(p.ref)||ambiguous.has(p.ref)){proofMap.delete(p.ref);ambiguous.add(p.ref);continue;}
+    if(!p.temporaryStylePatch&&!p.offlineSandbox)proofMap.set(p.ref,p);
+  }
+  const required=new Set(Object.values(input.requirementEvidence||{}).flat());
+  const ledger=buildCausalLedger(root,task,task.cycleBoundarySeq||0,input.bodyDigest,cut?.generation,sources,[...proofMap.values()],{
+    canQuery:p=>proofMap.get(p.ref)===p,
+    describe:p=>({ref:p.ref,tool:p.tool,completeness:"inline"}), // descriptive only; exact manifest below
+  },input.checks||[]);
+  const causalByRef=new Map(ledger.events.map(e=>[e.ref,e]));
+  const bindings=new Map<string,SourceBinding>(), observationFacts:HostProofFact[]=[];
+  let omittedObservations=0;
+  // Prefer required sources and counterevidence without letting successes
+  // erase previous failures.  The display limit is separate from source guards.
+  const ordered=[...proofMap.values()].sort((a,b)=>Number(required.has(b.ref))-Number(required.has(a.ref))||Number(a.ok)-Number(b.ok));
+  for(const p of ordered){
+    signal.throwIfAborted();
+    // Only the bounded display projection plus all required anchors need
+    // store I/O. Full source history remains durable and is not recirculated.
+    if(observationFacts.length>=FACT_LIMIT&&!required.has(p.ref)){omittedObservations++;continue;}
+    const m=/^(.+)#([1-9]\d*)$/.exec(p.ref);
+    if(!m)continue;
+    const s=sourceMap.get(m[1]!);if(!s)continue;
+    const seq=Number(m[2]), floor=Math.max(s.after,s.session.checkpointSeq||0,s.session.id===root.id?(task.cycleBoundarySeq||0):0);
+    if(!Number.isSafeInteger(seq)||seq<=floor)continue;
+    const row=s.rows.find(r=>r.seq===seq);
+    if(!row||excluded(row)||row.role!=="tool"&&!(row.role==="user"&&row.backgroundJobs?.length))continue;
+    const saved=await store.message(s.session.id,seq);
+    if(!saved||rowDigest(saved)!==rowDigest(row))continue;
+    const source=await store.session(s.session.id).catch(()=>undefined),sourceCut=await retiredContext(store,s.session.id);
+    if(!source||currentScope(source)!==currentScope(s.session)||sourceCut?.whole||sourceCut?.generation!==s.retirement)continue;
+    const author=await exactAuthor(store,source,s.rows,row);
+    const negative=isCounterEvidenceReceipt(row)||p.navigationError!==undefined;
+    // A host-returned error may be linked, never promoted by a matching string.
+    if(required.has(p.ref)&&(!p.ok||negative||row.role==="tool"&&!author))return;
+    const identity=await archiveIdentity(store,source,row,signal);
+    const labelTool=row.name&&/^[a-z][a-z0-9_]{0,48}$/.test(row.name)?row.name:row.backgroundJobs?.length?"后台进程":"工具";
+    const causal=causalByRef.get(p.ref);
+    const state=negative?"failed":row.commandReceipt?.running?"pending":p.ok&&(!causal||causal.state==="observed_at"||causal.state==="invalidated")?"observed":"unknown";
+    const proofRef="pr-"+partialDigest([scopeDigest,root.id,p.ref,rowDigest(row),identity.sourceHash,identity.archiveManifestHash]);
+    const rawReadable=!!(author&&row.name&&eligibleRawTool(row.name)&&row.text&&usable(identity.availability)&&
+      !containsSensitiveEnvelope(row.text)&&redact.text(row.text)===row.text);
+    const binding:SourceBinding={session:source.id,seq,canonical:p.ref,proofRef,scope:stableScope(source),currentScope:currentScope(source),
+      generation:sourceCut?.generation,rowDigest:rowDigest(row),runDigest:runDigest(source,seq),...identity,negative,required:required.has(p.ref),rawReadable,...author,
+      ...(causal&&{causal:{state:causal.state,kind:causal.kind,rowHash:causal.rowHash,relation:causal.relation,after:causal.after,invalidatedBy:causal.invalidatedBy}})};
+    bindings.set(p.ref,binding);
+    let detail=state==="failed"?"失败或未完成":state==="pending"?"仍在运行":state==="observed"?"已记录实际回执":"结果尚未确定";
+    if(Number.isInteger(row.commandReceipt?.exit))detail="进程退出码 "+row.commandReceipt!.exit+(state==="failed"?"（失败）":"（仅证明退出状态）");
+    else if(causal?.state==="invalidated")detail="曾观测到；后续状态可能变化，不能证明最终状态";
+    else if(state==="observed"&&causal?.relation==="read_after_write")detail="局部写入后的同目标读取（不证明最终内容）";
+    else if(state==="observed"&&causal?.relation==="same_tab_observed_later")detail="同一已绑定标签页的后续观察（不证明原因）";
+    else if(state==="observed"&&causal?.relation==="job_completed")detail="对应后台进程实际结束";
+    else if(p.pinnedGit&&p.ok&&row.commandReceipt?.git?.commit===p.pinnedGit.commit&&row.commandReceipt.git.tree===p.pinnedGit.tree)
+      detail="观察到指定本地 Git 对象（不证明合并或部署）";
+    observationFacts.push({id:safeId("observation:"+p.ref),label:safeLabel(labelTool+" · "+detail,redact),state,
+      availability:identity.availability,...(rawReadable&&{proofRef})});
+  }
+  // An authoritative requirement may never point at an absent/unresolved
+  // source or one with a failed/pending receipt.
+  for(const ref of required)if(!bindings.has(ref)||bindings.get(ref)?.negative)return;
+  const requirements=input.requirements,requirementFacts=(requirements?.facts||[]).map(f=>{
+    const binding=(input.requirementEvidence?.[f.requirementId||f.id]||[]).map(ref=>bindings.get(ref)).find(Boolean);
+    return {id:safeId("requirement:"+f.id),label:safeLabel(f.label,redact),state:f.state,requirementId:f.requirementId||f.id,
+      ...(binding&&{availability:binding.availability,...(binding.rawReadable&&{proofRef:binding.proofRef})})} satisfies HostProofFact;
+  });
+  const allFacts=[...requirementFacts,...observationFacts], facts=allFacts.slice(0,FACT_LIMIT);
+  // Retain all required and all published source identities; omitted diagnostic
+  // observations can be inspected in the ordinary historical record.
+  const exposed=new Set(facts.flatMap(f=>f.proofRef?[f.proofRef]:[]));
+  const frozenSources=[...bindings.values()].filter(b=>b.required||exposed.has(b.proofRef));
+  const result:HostProofSummaryV1={version:1,taskId:task.id,employeeId:root.employeeId,sessionId:root.id,ownerId:root.ownerId,
+    creatorId:taskCreator(task,root.ownerId),scopeDigest,frame,generation:cut?.generation,revision:task.revision||0,bodyDigest:input.bodyDigest,
+    requirementDigest:requirements?.digest,taskFence:taskFence(task),sources:frozenSources,
+    acceptance:{kind:input.disposition,semantic:"not_performed",factsVersion:1,scope:requirements?.scope||"unknown",
+      requiredCount:requirements?.requiredCount||0,counts:requirements?.counts||emptyHostRequirementCounts(),facts,
+      omittedCount:allFacts.length-facts.length+omittedObservations,digest:""}};
+  result.acceptance.digest=proofSignature(result);
+  return await hostProofCurrent(store,result,task,redact,signal)?result:undefined;
+}
+
+async function sourceRow(store:Store,p:HostProofSummaryV1,b:SourceBinding,root:Session,strict:boolean) {
+  const source=await store.session(b.session).catch(()=>undefined),cut=await retiredContext(store,b.session);
+  if(!source||!frameLinked(root,source,p.taskId)||stableScope(source)!==b.scope||strict&&currentScope(source)!==b.currentScope||
+      cut?.whole||cut?.generation!==b.generation||runDigest(source,b.seq)!==b.runDigest)return;
+  const row=await store.message(b.session,b.seq);
+  if(!row||excluded(row)||rowDigest(row)!==b.rowDigest)return;
+  if(b.authorSeq!==undefined){
+    const a=await store.message(b.session,b.authorSeq);
+    if(!a||a.role!=="assistant"||a.error||excluded(a)||partialDigest([a.seq,a.at,a.calls])!==b.authorDigest)return;
+  }
+  return {source,row};
+}
+
+/** Commit guard; unlike a historical reader it checks the live task revision,
+ * checkpoint and phase-run fence.  Only required sources need full bytes. */
+export async function hostProofCurrent(store:Store,p:HostProofSummaryV1,task:Task,redact:Redactor,signal:AbortSignal) {
+  signal.throwIfAborted();
+  if(!validHostProofSummary(p)||taskFence(task)!==p.taskFence||task.workSession!==p.sessionId||task.id!==p.taskId||
+      await store.object(RETIRED_TASK_HISTORY,p.taskId))return false;
+  const root=await store.session(p.sessionId).catch(()=>undefined),cut=await retiredContext(store,p.sessionId);
+  if(!root||currentScope(root)!==p.frame.currentScope||cut?.whole||cut?.generation!==p.generation||
+      authorizationScope(root,task)!==p.scopeDigest||await store.archiveOwnerId(["employees",p.employeeId])!==p.ownerId)return false;
+  for(const b of p.sources){
+    signal.throwIfAborted();
+    const actual=await sourceRow(store,p,b,root,true);if(!actual)return false;
+    const {source,row}=actual;
+    if(b.required&&b.negative)return false;
+    if(b.archiveManifestHash){
+      try{
+        const archive=await (isCounterEvidenceReceipt(row)?openCounterEvidence:openReviewEvidence)(store,source,row,signal);
+        if(!archive||archive.manifestHash!==b.archiveManifestHash||archive.digest!==b.sourceHash)return false;
+        if(b.required&&!await archive.verifyAll(redact.values.size?redact:undefined))return false;
+      }catch{signal.throwIfAborted();return false;}
+    }
+    if(b.required&&(!usable(b.availability)||redact.text(row.text||"")!==(row.text||"")))return false;
+  }
+  return true;
+}
+
+/** Current credentials are only used as an in-memory rejection guard.  On
+ * failure/missing keys do not reveal an allegedly original slice. */
+async function readGuard(store:Store,p:HostProofSummaryV1,source:Session,redact?:Redactor) {
+  const guard=new Redactor();for(const v of redact?.values||[])guard.add(v);
+  const ids=new Set<string>();
+  for(const sid of new Set([p.sessionId,source.id])){
+    for(const row of await store.messages(sid)){
+      if(row.role!=="assistant")continue;
+      for(const call of row.calls||[])if(call.name==="vault_get"){
+        const id=call.arguments?.credentialId??call.arguments?.id;
+        if(typeof id==="string"&&id.trim())ids.add(id.trim());
+      }
+    }
+  }
+  if(ids.size){
+    const vault=new Vault(store).scoped(p.employeeId,async()=>p.ownerId);
+    const values=await vault.redactionContents(ids);if(values.length!==ids.size)return;
+    for(const value of values){guard.add(value);for(const c of credentialValues(value))guard.add(c);}
+  }
+  // A JSON-escaped secret may be invisible to literal substitution.
+  for(const v of [...guard.values])guard.add(JSON.stringify(v).slice(1,-1));
+  return guard;
+}
+
+/** Only a frozen version manifest may supply a proof token; never a path or
+ * arbitrary session selector.  Caller must provide live task/version ACL. */
+export async function readHostProofSlice(store:Store,p:HostProofSummaryV1,task:Task,proofRef:string,offset:number,
+  viewerId:string,authorize:()=>Promise<boolean>,redact?:Redactor,signal:AbortSignal=new AbortController().signal,sourceRedactor?:(sessionId:string)=>Redactor|undefined):Promise<QueryPage|undefined>{
+  signal.throwIfAborted();
+  if(!validHostProofSummary(p)||!validProofRef(proofRef)||!Number.isSafeInteger(offset)||offset<0||!viewerId||
+      task.novaVerify||task.id!==p.taskId||!await authorize()||await store.object(RETIRED_TASK_HISTORY,p.taskId))return;
+  const b=p.sources.find(s=>s.proofRef===proofRef&&s.rawReadable);
+  if(!b||!p.acceptance.facts.some(f=>f.proofRef===proofRef))return;
+  const root=await store.session(p.sessionId).catch(()=>undefined),cut=await retiredContext(store,p.sessionId);
+  if(!root||stableScope(root)!==p.frame.scope||cut?.whole||cut?.generation!==p.generation||
+      authorizationScope(root,task)!==p.scopeDigest||await store.archiveOwnerId(["employees",p.employeeId])!==p.ownerId)return;
+  // A shared viewer may see the version facts without obtaining another
+  // member's raw work session. Only the original requestor, with live
+  // authority for this exact audience-scoped session can request its raw slice.
+  const access=async()=>viewerId===p.creatorId&&(viewerId===p.ownerId||
+    !!task.group && (root.taskGroupId===task.group.groupId||root.groupId===task.group.groupId)||
+    root.botUserId===viewerId&&!!(await getShare(store,{id:p.employeeId,ownerId:p.ownerId}))?.members.some(m=>m.userId===viewerId&&m.access==="use"));
+  if(!await access())return;
+  const actual=await sourceRow(store,p,b,root,false);if(!actual)return {unavailable:"archive_unavailable"};
+  const {source,row}=actual;let page:QueryPage|undefined;
+  const liveRedact=()=>{
+    const combined=new Redactor();
+    for(const r of [redact,sourceRedactor?.(p.sessionId),sourceRedactor?.(source.id)])for(const v of r?.values||[])combined.add(v);
+    return combined;
+  };
+  const redactionEpoch=partialDigest([...liveRedact().values].sort());
+  try{
+    let guard=await readGuard(store,p,source,liveRedact());if(!guard)return {unavailable:"sensitive_omitted"};
+    if(b.archiveManifestHash){
+      const archive=await (isCounterEvidenceReceipt(row)?openCounterEvidence:openReviewEvidence)(store,source,row,signal);
+      if(!archive||archive.digest!==b.sourceHash||archive.manifestHash!==b.archiveManifestHash)return {unavailable:"archive_unavailable"};
+      if(offset>=archive.chars)return;
+      if(guard.values.size&&!await archive.verifyAll(guard))return {unavailable:"sensitive_omitted"};
+      const result=await archive.read(offset,PAGE_SIZE);
+      page={...result,sourceHash:b.sourceHash,sourceChars:archive.chars,sourceCoverage:archive.partial?"host_received_partial":"host_received_complete"};
+      guard=await readGuard(store,p,source,liveRedact());
+      if(!guard||guard.values.size&&!await archive.verifyAll(guard)||!await archive.current(true))return {unavailable:"sensitive_omitted"};
+    }else{
+      const raw=row.text||"";
+      if(hash(raw)!==b.sourceHash||!usable(b.availability)||isLegacyEvidencePreview(raw))return {unavailable:"not_captured"};
+      if(containsSensitiveEnvelope(raw)||guard.text(raw)!==raw)return {unavailable:"sensitive_omitted"};
+      if(offset>=raw.length)return;
+      let start=offset,end=Math.min(raw.length,start+PAGE_SIZE);
+      if(start>0&&/[\uDC00-\uDFFF]/.test(raw[start]!))start--;
+      if(end<raw.length&&/[\uD800-\uDBFF]/.test(raw[end-1]!))end--;
+      const result=raw.slice(start,end);page={start,result,...(end<raw.length&&{next:end}),rangeHash:hash(result),sourceHash:b.sourceHash,sourceChars:raw.length};
+    }
+    if(!page||!("result" in page)||containsSensitiveEnvelope(page.result)||guard.text(page.result)!==page.result)return {unavailable:"sensitive_omitted"};
+  }catch{signal.throwIfAborted();return {unavailable:"archive_unavailable"};}
+  if(!await authorize()||!await access()||await store.object(RETIRED_TASK_HISTORY,p.taskId)||
+     !await sourceRow(store,p,b,root,false))return;
+  const live=await store.session(p.sessionId).catch(()=>undefined),latestCut=await retiredContext(store,p.sessionId);
+  if(!live||stableScope(live)!==p.frame.scope||latestCut?.whole||latestCut?.generation!==p.generation||
+      await store.archiveOwnerId(["employees",p.employeeId])!==p.ownerId)return;
+  if(redactionEpoch!==partialDigest([...liveRedact().values].sort()))return {unavailable:"sensitive_omitted"};
+  return page;
+}

@@ -1,4 +1,5 @@
 import { isPendingDeliveryReview } from "./delivery-review-mode";
+import type { HostAcceptance } from "./host-delivery-proof";
 import type { VersionVerificationMedia } from "./verification-media";
 export type DeliveryVersionStatus =
   | "preview"
@@ -12,7 +13,9 @@ export type DeliveryVersionStatus =
   | "unverified"
   | "skipped_by_setting"
   | "program_validated"
-  | "skipped_low_risk";
+  | "skipped_low_risk"
+  | "host_checked"
+  | "host_partial";
 
 export type DeliveryVersionRef = {
   id: string;
@@ -21,6 +24,7 @@ export type DeliveryVersionRef = {
   deliverableId?: string;
   revisionFamily?: string;
   deliveryReviewReason?: string[];
+  hostAcceptance?: HostAcceptance;
   verificationVideos?:VersionVerificationMedia[];
 };
 
@@ -34,6 +38,7 @@ export type DeliveryVersionEntry = {
   deliverableId?: string;
   revisionFamily?: string;
   deliveryReviewReason?: string[];
+  hostAcceptance?: HostAcceptance;
   verificationVideos?:VersionVerificationMedia[];
   settled?: boolean;
   seq?: number;
@@ -52,19 +57,21 @@ export const DELIVERY_VERSION_STATUS_LABELS: Record<DeliveryVersionStatus, strin
   skipped_by_setting: "已交付·未复核",
   program_validated: "程序校验 · 未调用 AI 复核",
   skipped_low_risk: "低风险 · 未进行 AI 复核",
+  host_checked: "已交付 · 未进行语义复核",
+  host_partial: "部分交付 · 未进行语义复核",
 };
 
-const FINAL_STATUSES = new Set<DeliveryVersionStatus>(["final", "accepted", "unverified", "skipped_by_setting", "program_validated", "skipped_low_risk"]);
+const FINAL_STATUSES = new Set<DeliveryVersionStatus>(["final", "accepted", "unverified", "skipped_by_setting", "program_validated", "skipped_low_risk", "host_checked", "host_partial"]);
 const INTERACTIVE_TASK_STATUSES = new Set(["waiting", "approval"]);
 const DEFAULT_DELIVERABLE_ID = "default";
 
-export function isFinalDeliveryVersionStatus(status?: string): status is "final" | "accepted" | "unverified" | "skipped_by_setting" | "program_validated" | "skipped_low_risk" {
+export function isFinalDeliveryVersionStatus(status?: string): status is "final" | "accepted" | "unverified" | "skipped_by_setting" | "program_validated" | "skipped_low_risk" | "host_checked" | "host_partial" {
   return !!status && FINAL_STATUSES.has(status as DeliveryVersionStatus);
 }
 
 export function deliveryVersionKindLabel(number: number, status?: string): string {
   if (status === "final") return "最终稿";
-  if (status === "skipped_by_setting" || status === "program_validated" || status === "skipped_low_risk") return "交付稿";
+  if (status === "skipped_by_setting" || status === "program_validated" || status === "skipped_low_risk" || status === "host_checked" || status === "host_partial") return "交付稿";
   return number === 1 ? "初稿" : "修订稿";
 }
 
@@ -76,13 +83,20 @@ export function deliveryVersionStatusLabel(status?: string, settled = false): st
   return "历史版本";
 }
 
+export function displayDeliveryVersionStatusLabel(version?: {status?: string; hostAcceptance?: HostAcceptance}, settled = false): string {
+  if (version?.hostAcceptance?.kind === "host_partial") return version.status === "host_partial" ? "部分交付 · 未进行语义复核" : version.status === "accepted" ? "已接受部分交付 · 未进行语义复核" : "部分交付待确认 · 未进行语义复核";
+  if (version?.hostAcceptance?.kind === "host_gaps") return "宿主核验有缺口";
+  if (version?.status === "reviewing") return "历史复核已停用 · 原稿未验收";
+  return deliveryVersionStatusLabel(version?.status, settled);
+}
+
 export function deliveryVersionStatusTone(status?: string, settled = false): "ok" | "warn" | "info" | "danger" | "neutral" {
   if (settled && !isFinalDeliveryVersionStatus(status)) return "ok";
   if (status === "final") return "ok";
   if (status === "preview" || status === "reviewing") return "info";
-  if (status === "gaps") return "warn";
+  if (status === "gaps" || status === "host_partial") return "warn";
   if (status === "unavailable" || status === "partial" || status === "accepted" || status === "unverified" || status === "skipped_by_setting" || status === "skipped_low_risk") return "warn";
-  if (status === "program_validated") return "info";
+  if (status === "program_validated" || status === "host_checked") return "info";
   return "neutral";
 }
 
@@ -138,7 +152,7 @@ export function deliveryRevisionRows<T extends DeliveryVersionRef>(versions: rea
     const previous=prior&&version.number-prior.number===index-family.index?prior:null;
     family.latest=version; family.index=index;
     if(isFinalDeliveryVersionStatus(version.status))family.delivered=version;
-    if(version.status==="final"||version.status==="accepted")family.confirmed=version;
+    if(version.status==="final"||(version.status==="accepted"&&!version.hostAcceptance))family.confirmed=version;
     families.set(key,family);
     return {version,previous,family,identified:Boolean(identity)};
   }).reverse().map(({version,previous,family,identified})=>{
@@ -222,6 +236,7 @@ export function entriesFromMessage(message: Record<string, any>): DeliveryVersio
       ...(item.deliverableId ? { deliverableId: item.deliverableId } : {}),
       ...(item.revisionFamily ? { revisionFamily: item.revisionFamily } : {}),
       ...(Array.isArray(item.deliveryReviewReason) && { deliveryReviewReason: item.deliveryReviewReason }),
+      ...(item.hostAcceptance && {hostAcceptance:item.hostAcceptance}),
       ...(item.verificationVideos?.length&&{verificationVideos:item.verificationVideos}),
       ...(raw.settled || settled ? { settled: true } : {}),
       ...(Number.isSafeInteger(raw.seq) ? { seq: raw.seq } : {}),
@@ -240,6 +255,7 @@ export function entriesFromMessage(message: Record<string, any>): DeliveryVersio
     ...(v.deliverableId ? { deliverableId: v.deliverableId } : {}),
     ...(v.revisionFamily ? { revisionFamily: v.revisionFamily } : {}),
     ...(Array.isArray(v.deliveryReviewReason) && { deliveryReviewReason: v.deliveryReviewReason }),
+    ...(v.hostAcceptance && {hostAcceptance:v.hostAcceptance}),
     ...(v.verificationVideos?.length&&{verificationVideos:v.verificationVideos}),
     ...(settled ? { settled: true } : {}),
     ...(Number.isSafeInteger(message.seq) ? { seq: message.seq } : {}),
@@ -272,6 +288,7 @@ export function mergeDeliveryVersionEntries(
         deliverableId: item.deliverableId ?? prev.deliverableId,
         revisionFamily: item.revisionFamily ?? prev.revisionFamily,
         deliveryReviewReason: item.deliveryReviewReason ?? prev.deliveryReviewReason,
+        hostAcceptance:item.hostAcceptance??(item.status===prev.status?prev.hostAcceptance:undefined),
         verificationVideos:item.verificationVideos??prev.verificationVideos,
         settled: Boolean(prev.settled || item.settled),
         seq: item.seq ?? prev.seq,
@@ -285,7 +302,7 @@ export function mergeDeliveryVersionEntries(
 
 export function syncEntriesWithTaskVersions(
   entries: readonly DeliveryVersionEntry[],
-  taskVersions?: readonly { id: string; status: DeliveryVersionStatus; number?: number; at?: number; deliveryReviewReason?: string[]; verificationVideos?:VersionVerificationMedia[] }[],
+  taskVersions?: readonly { id: string; status: DeliveryVersionStatus; number?: number; at?: number; deliveryReviewReason?: string[]; verificationVideos?:VersionVerificationMedia[]; hostAcceptance?:HostAcceptance }[],
   settled = false,
 ): DeliveryVersionEntry[] {
   const liveById = new Map((taskVersions || []).map((v) => [v.id, v]));
@@ -297,12 +314,14 @@ export function syncEntriesWithTaskVersions(
     const nextSettled = Boolean(settled || entry.settled);
     const reason = stale ? entry.deliveryReviewReason : live?.deliveryReviewReason ?? entry.deliveryReviewReason;
     const verificationVideos=stale?entry.verificationVideos:live?.verificationVideos??entry.verificationVideos;
-    if (nextStatus === entry.status && Boolean(entry.settled) === nextSettled && reason === entry.deliveryReviewReason && verificationVideos===entry.verificationVideos) return entry;
+    const hostAcceptance=stale?entry.hostAcceptance:live?.hostAcceptance??(nextStatus===entry.status?entry.hostAcceptance:undefined);
+    if (nextStatus === entry.status && Boolean(entry.settled) === nextSettled && reason === entry.deliveryReviewReason && verificationVideos===entry.verificationVideos && hostAcceptance===entry.hostAcceptance) return entry;
     return {
       ...entry,
       status: nextStatus,
       ...(reason && { deliveryReviewReason: reason }),
       ...(verificationVideos?.length&&{verificationVideos}),
+      hostAcceptance,
       ...(nextSettled ? { settled: true } : {}),
     };
   });
@@ -340,7 +359,7 @@ function reviewingRows(options: FoldDeliveryVersionOptions) {
     }
     rows.push({
       liveKey: "review-" + version.id, role: "assistant", progress: true, at: version.at,
-      text: isPendingDeliveryReview(t) ? "报告已生成，可先查看未验收草稿。后台复核结束后会更新结果。" : "报告已生成，可先查看全文。复核结束后会更新结果。",
+      text: "历史报告草稿已保留，独立复核已停用。可查看本版原稿。",
       ...(isPendingDeliveryReview(t) && { deliveryReviewStatus:"pending_review", deliveryReviewReason:t.deliveryReviewReason }),
       topicTaskId: t.id, tasks: [{ id: t.id, title: t.title || t.text, status: t.status }],
       deliveryVersion: version,
@@ -456,6 +475,7 @@ export function foldDeliveryVersionMessages<T extends Record<string, any>>(
       ...(latest.deliverableId ? { deliverableId: latest.deliverableId } : {}),
       ...(latest.revisionFamily ? { revisionFamily: latest.revisionFamily } : {}),
       ...(Array.isArray(latest.deliveryReviewReason) && { deliveryReviewReason: latest.deliveryReviewReason }),
+      ...(latest.hostAcceptance && {hostAcceptance:latest.hostAcceptance}),
       ...(latest.verificationVideos?.length&&{verificationVideos:latest.verificationVideos}),
     };
     const mergedTasks = bucket.latestMsg.tasks || anchor.tasks;
@@ -469,6 +489,7 @@ export function foldDeliveryVersionMessages<T extends Record<string, any>>(
       anchor.deliveryVersion?.id !== latestVersionRef.id ||
       anchor.deliveryVersion?.status !== latestVersionRef.status ||
       anchor.deliveryVersion?.revisionFamily !== latestVersionRef.revisionFamily ||
+      JSON.stringify(anchor.deliveryVersion?.hostAcceptance)!==JSON.stringify(latestVersionRef.hostAcceptance) ||
       JSON.stringify(anchor.deliveryVersion?.verificationVideos)!==JSON.stringify(latestVersionRef.verificationVideos) ||
       anchor.interimVersion !== latestInterim;
 

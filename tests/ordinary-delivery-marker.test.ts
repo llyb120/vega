@@ -43,26 +43,29 @@ test("real Engine/SQLite preserves old host prefix, isolates new final marker fr
   await emp.updateTask(old,v=>{v.status="done";v.deliveryQuality="full";v.deliveryReviewStatus="skipped_by_setting";v.summary="旧的合成结论";v.completion="合成文本";});
   const oldTask=(await emp.findTask(old))!,oldNotice=deliveryNotice(oldTask);
   const oldRow=await store.append(chat.id,{role:"assistant",text:oldNotice.text,delivery:true,deliveryQuality:"full",deliveryReviewStatus:"skipped_by_setting",conclusion:"success",taskNoticeId:taskNoticeId(emp.employeeId,oldTask,"delivery"),tasks:[{id:old,title:oldTask.text,status:"done"}]});
-  await emp.control({action:"settings",deliveryReviewMode:"off",experimentalProgressiveQuery:true},undefined,true,undefined,actor);
+  await assert.rejects(emp.control({action:"settings",deliveryReviewMode:"off"},undefined,true,undefined,actor), /复核设置已退役/);
+  await emp.control({action:"settings",experimentalProgressiveQuery:true},undefined,true,undefined,actor);
   await emp.updateTask(done,v=>{v.status="running"});emp.busy.set(done,{session:"",computer:false});
   engine.providers.chat=async()=>({role:"assistant",calls:[{id:"complete",name:"task_complete",arguments:{summary:"本次合成文本已确认。",evidence:"仅合成文本",deliverableRefs:[]}}]});
   try{await emp.run((await emp.findTask(done))!);}finally{emp.busy.delete(done);}
   const actual=(await store.messages(chat.id)).find(m=>m.tasks?.some(x=>x.id===done)&&m.conclusion==="success")!;
-  assert(actual&&actual.text?.endsWith(marker));assert.equal(actual.hostDeliveryTailV1,true);assert.equal((await emp.findTask(done))!.status,"done");
+  const hostMarker="**已交付 · 未进行语义复核**";
+  const ordinaryNow="普通沟通，任务仍在执行。\n\n"+hostMarker;
+  assert(actual&&actual.text?.endsWith(hostMarker));assert.equal(actual.deliveryReviewStatus,"host_checked");assert.equal(actual.hostDeliveryTailV1,true);assert.equal((await emp.findTask(done))!.status,"done");
   for(const id of [active,other]){await emp.updateTask(id,v=>{v.status="running"});emp.busy.set(id,{session:"",computer:false});}
   t.after(()=>{emp.busy.delete(active);emp.busy.delete(other);});
-  await emp.control({action:"settings",deliveryReviewMode:"auto"},undefined,true,undefined,actor);
+  await assert.rejects(emp.control({action:"settings",deliveryReviewMode:"auto"},undefined,true,undefined,actor), /复核设置已退役/);
   let calls=0;const snapshots:Message[][]=[];
-  engine.providers.chat=async(_m,_s,rows)=>{calls++;snapshots.push([...rows]);return {role:"assistant",text:ordinary};};
+  engine.providers.chat=async(_m,_s,rows)=>{calls++;snapshots.push([...rows]);return {role:"assistant",text:ordinaryNow};};
   await engine.run(chat.id,{role:"user",actorId:"owner",text:"只是沟通说明，原任务继续",topicTaskId:active});
   const reply=(await store.lastMessage(chat.id,"assistant"))!;
-  assert.equal(reply.text,ordinary);assert.equal(reply.topicTaskId,active);assert(!reply.delivery&&!reply.deliveryReviewStatus&&!reply.deliveryVersion&&!reply.hostDeliveryTailV1);
+  assert.equal(reply.text,ordinaryNow);assert.equal(reply.topicTaskId,active);assert(!reply.delivery&&!reply.deliveryReviewStatus&&!reply.deliveryVersion&&!reply.hostDeliveryTailV1);
   assert.equal(ordinaryDeliveryBody(reply,chatReceiptText(reply)),"普通沟通，任务仍在执行。");
   assert(snapshots[0].some(r=>r.role==="assistant"&&r.text?.includes(oldNotice.text)),"existing provider history prefix must remain exact");
-  const projected=snapshots[0].find(r=>r.role==="assistant"&&r.text?.includes("本次合成文本已确认。"));assert(projected&&!projected.text?.includes(marker),"new host decorative marker must not become model prose");
+  const projected=snapshots[0].find(r=>r.role==="assistant"&&r.text?.includes("本次合成文本已确认。"));assert(projected&&!projected.text?.includes(hostMarker),"new host decorative marker must not become model prose");
   // Explicit historical quote retains original literal, unlike unquoted prompt history.
   await engine.run(chat.id,{role:"user",actorId:"owner",text:"解释我引用的标记",quote:quoteOf(actual),topicTaskId:active});
-  assert(snapshots[1].some(r=>r.role==="user"&&r.text?.includes(marker)));
+  assert(snapshots[1].some(r=>r.role==="user"&&r.text?.includes(hostMarker)));
   assert.equal(calls,2,"ordinary reply guard adds no model call");
   assert.equal((await emp.findTask(active))!.status,"running");assert.equal((await emp.findTask(other))!.status,"running");
   assert.equal((await store.message(chat.id,oldRow.seq!))!.text,oldNotice.text);assert.equal((await store.message(chat.id,actual.seq!))!.text,actual.text);

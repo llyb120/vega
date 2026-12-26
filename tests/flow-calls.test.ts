@@ -69,7 +69,7 @@ test("graph, list and search use one chronological set; calls never pretend to b
   assert.equal(filterStages(stages,{onlyParallel:true}).length,1);
 });
 
-test("one logical review holds parallel, READ/format/backup interactions and is live between calls; raw details never collapse", async () => {
+test("historical logical review retains parallel, READ/format/backup raw details without showing retired model review as live", async () => {
   const store=await Store.open(":memory:");
   try{
     const id=(await store.newSession({taskId:"t",employeeId:"e"})).id;
@@ -88,9 +88,16 @@ test("one logical review holds parallel, READ/format/backup interactions and is 
     let rows=await readFlowCalls(store,id);
     assert.equal(rows.calls.length,2);
     assert.equal(flowCallStages(rows).length,1);
-    assert.equal(rows.reviewGroups![flow.id].status,"running");
+    assert.equal(rows.reviewGroups![flow.id].status,"running","synthetic historical transport is preserved");
+    assert.equal(flowCallStages(rows)[0].running,false);
+    assert.equal(flowCallStages(rows)[0].callStatus,"no_result");
+    assert.equal(flowCallStages(rows)[0].callVerdict,"unknown");
     release(); await first;
-    assert.equal(flowCallStages(await readFlowCalls(store,id))[0].running,true,"live between requests");
+    const between=flowCallStages(await readFlowCalls(store,id))[0];
+    assert.equal(between.running,false,"retired review is historical even between its old requests");
+    assert.equal(between.callStatus,"no_result");
+    assert.equal(between.callVerdict,"unknown");
+    assert.equal(between.reviewMembers.length,2);
     await assert.rejects(tracedFlowCall(store,id,"audit",sig,false,()=>{},async()=>{throw Error("failed");},flow));
     await tracedFlowCall(store,id,"audit",sig,true,()=>{},async()=> "backup",flow);
     await finishReviewFlow(store,flow,"returned","passed");
@@ -105,7 +112,10 @@ test("one logical review holds parallel, READ/format/backup interactions and is 
     await tracedFlowCall(store,id,"audit",sig,false,()=>{},async()=> "restart exact submission",restarted);
     assert.equal(flowCallStages(await readFlowCalls(store,id)).length,1);
     await finishReviewFlow(store,flow,"failed","unavailable"); // stale finisher cannot overwrite restart
-    assert.equal((await readFlowCalls(store,id)).reviewGroups![flow.id].status,"running");
+    const afterStale=await readFlowCalls(store,id);
+    assert.equal(afterStale.reviewGroups![flow.id].status,"running");
+    assert.equal(flowCallStages(afterStale)[0].running,false);
+    assert.equal(flowCallStages(afterStale)[0].callVerdict,"unknown");
     await finishReviewFlow(store,restarted,"returned","gaps");
     const second=reviewFlowScope(id,"delivery","review-fixture-new-submission");
     await tracedFlowCall(store,id,"audit",sig,false,()=>{},async()=> "new revision",second);

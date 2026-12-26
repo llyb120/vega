@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { designEvidence, parseDesign, parsePlannerOutput, reviewDesign, type DesignEvidence } from "../server/core/coding-design";
 import { CodingAdviserGate, savedCodingDesign } from "../server/core/coding-adviser-gate";
-import { DeliveryReview } from "../server/core/delivery-review";
+import { HostDeliveryGate } from "../server/core/host-delivery-gate";
 import { Store, type Message } from "../server/core/store";
 import { Redactor } from "../server/core/util";
 import type { Task } from "../server/core/employee";
@@ -235,7 +235,8 @@ test("repair allowance survives SQLite gate reload; a stale scope cannot initiat
 for (const prose of [false,true]) test((prose ? "prose" : "legacy JSON") + " verifier pass cannot supply missing or stale test evidence to the delivery audit", async () => {
   const store = await Store.open(":memory:");
   try {
-    const root = await store.newSession({taskId:"t",employeeId:"dev",asyncCoordinator:true,codingDesignV2:true,cwd:tmpdir()});
+    await store.save("employee","dev",{ownerId:"test"});
+    const root = await store.newSession({taskId:"t",ownerId:"test",employeeId:"dev",asyncCoordinator:true,codingDesignV2:true,cwd:tmpdir()});
     const user = "Implement route and run tests. " + "Full original details. ".repeat(260) + " Preserve shared routes.";
     const supplement = "Earlier constraint: do not replace the route. " + "Full supplement. ".repeat(150) + " Check the final workspace.";
     const task = {id:"t",status:"running",workSession:root.id,workKind:"coding",text:user,answer:supplement,
@@ -265,11 +266,11 @@ for (const prose of [false,true]) test((prose ? "prose" : "legacy JSON") + " ver
     ];
     for (const row of rows) await store.append(root.id,row);
     assert.equal((await gate.before(task,close("Tests pass"),control))?.value.code,"coding_review_ready");
-    const audit = new DeliveryReview(store,root,control,async()=>assert.fail("stale checks must be rejected before judging"),new Redactor());
+    const audit = new HostDeliveryGate(store,root,control,new Redactor());
     const full = {summary:"Tests pass",evidence:"The code is aligned",body:"",files:[],waived:[]};
     for (const input of [rows, rows.slice(2), [...rows,{...rows[0],seq:7},{...rows[1],seq:8,error:true,commandReceipt:{exit:1}}]]) {
       const result=await audit.check(task,input,full);
-      assert.equal(result.passed,false);
+      assert("missing" in result);
       assert.match(result.missing.join(" "),/检查项缺少当前工作区/);
     }
 
@@ -278,21 +279,10 @@ for (const prose of [false,true]) test((prose ? "prose" : "legacy JSON") + " ver
       {...rows[1],seq:8,callId:"fresh-check",text:"The current workspace check exited successfully"},
     ];
     for (const row of rerun) await store.append(root.id,row);
-    const observed: number[] = [];
-    const sectionalAudit = new DeliveryReview(store,root,control,async raw=>{
-      const input=JSON.parse(raw);
-      assert.equal(input.user,user);
-      assert.equal(input.supplement,supplement);
-      assert.equal(input.plannedChecks[0].id,"D2");
-      assert.deepEqual(input.checkResults.map((r: {ref:string})=>r.ref),["main#8"]);
-      assert(input.receipts.some((r: {ref:string})=>r.ref==="main#8"));
-      observed.push(input.section.index);
-      return JSON.stringify({passed:true,basis:"receipts",refs:["main#8"],missing:[]});
-    },new Redactor());
+    const sectionalAudit = new HostDeliveryGate(store,root,control,new Redactor());
     const result=await sectionalAudit.check(task,[...rows,...rerun],{...full,
       body:"第一部分：核对检查。\n"+"已有输出 ".repeat(3500)+"\n## 第二部分\n核对原始需求"});
-    assert.equal(result.passed,true);
-    assert.deepEqual(observed.sort(),[1,2]);
+    assert("hostChecked" in result);
   } finally { await store.close(); }
 });
 

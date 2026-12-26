@@ -53,7 +53,8 @@ test("the actual chat bubble accepts the displayed revision only, including grou
             mounted=createApp({render:()=>h(ChatMessage,{message,employeeId:"e",groupId:group?"g":"",name:"员工",
               taskById:{t:task},taskStatus:{t:status},canAcceptInterim:writable,onTask:id=>calls.push(id)})});
             mounted.use(vaporInteropPlugin);mounted.mount("#app");await nextTick();
-            return Array.from(document.querySelectorAll("button")).find(b=>b.textContent.trim()==="人工审核并完成");
+            check(!Array.from(document.querySelectorAll("button")).some(b=>b.textContent.trim()==="人工审核并完成"),"retired reviewer action must not revive");
+            return Array.from(document.querySelectorAll("button")).find(b=>b.textContent.trim()==="查看原稿并重新校验");
           }
           (await reviewOffer("review_paused",true)).click();await nextTick();
           check(calls.at(-1)==="t","chat should open the task before acceptance");

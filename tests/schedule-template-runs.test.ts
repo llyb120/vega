@@ -1,5 +1,5 @@
 import { test } from "node:test";
-import { DeliveryReview } from "../server/core/delivery-review";
+import { HostDeliveryGate } from "../server/core/host-delivery-gate";
 import { Redactor } from "../server/core/util";
 import assert from "node:assert/strict";
 import { Store } from "../server/core/store";
@@ -66,6 +66,20 @@ async function makeHarness() {
     }),
   });
   employee.wake = () => {};
+  // The fixture supplies a simulated runtime rather than Engine.run.
+  // Route completion through the actual production host gate boundary.
+  await employee.update(state=>{state.ownerId="owner";});
+  const execute=employee.execute.bind(employee);
+  employee.execute=async (...args:Parameters<typeof execute>)=>{
+    if(args[0] && args[1].action==="complete" && !args[6]?.hostDeliveryGate){
+      const task=await employee.findTask(args[0]);
+      if(task?.workSession){
+        const session=await store.session(task.workSession);
+        args[6]={...args[6],hostDeliveryGate:new HostDeliveryGate(store,session,new AbortController().signal,new Redactor())};
+      }
+    }
+    return execute(...args);
+  };
   return {
     store,
     employee,
@@ -81,7 +95,7 @@ async function makeHarness() {
   };
 }
 
-test("each scheduled delivery reads the current Bot review policy; the prior run stays unreviewed", async () => {
+test("each scheduled delivery uses host checks regardless of historical Bot review flags", async () => {
   const box = await makeHarness();
   try {
     const chat = await box.employee.chat("owner");
@@ -93,33 +107,30 @@ test("each scheduled delivery reads the current Bot review policy; the prior run
     box.employee.runtime.run = async sid => {
       const session = await box.store.session(sid);
       box.taskIds.push(session.taskId!);
-      const review = new DeliveryReview(box.store, session, new AbortController().signal, async () => {
-        asks++;
-        return "REVIEW\tPASS\nBASIS\tanswer\nREFS\nEND";
-      },new Redactor());
+      const review = new HostDeliveryGate(box.store, session, new AbortController().signal, new Redactor());
       const answer = `Fixture report ${box.taskIds.length}`;
       const result = await box.employee.execute(session.taskId!, { action:"complete",text:answer,
-        summary:answer,deliverableRef:[] },undefined,undefined,[],undefined,{deliveryReview:review});
+        summary:answer,deliverableRef:[] },undefined,undefined,[],undefined,{hostDeliveryGate:review});
       submissions.push(result.value);
     };
     for (const [i,enabled] of [false,true].entries()) {
-      await box.employee.control({action:"settings",deliveryReviewEnabled:enabled}, undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+      await box.employee.updateProfile(p=>{p.deliveryReviewEnabled=enabled;});
       const due = (await box.employee.findTask(tpl.id))!.schedule!.dueAt;
       await box.employee.tick(due);
       await until(() => box.taskIds.length===i+1 && !box.employee.busy.size);
       const child = (await box.employee.findTask(box.taskIds[i]))!;
       assert.equal(submissions[i]?.ok,true, JSON.stringify(submissions[i]) || child.result || child.error);
       assert.equal(child.status,"done",child.result || child.error);
-      assert.equal(child.deliveryReviewStatus,enabled?undefined:"skipped_by_setting");
-      assert.equal(child.deliveryVersions?.at(-1)?.status,enabled?"final":"skipped_by_setting");
-      assert.equal(asks,enabled?1:0);
+      assert.equal(child.hostAcceptance?.semantic,"not_performed");
+      assert.equal(child.deliveryVersions?.at(-1)?.hostAcceptance?.semantic,"not_performed");
+      assert.equal(asks,0);
     }
     const notices = async () => (await box.store.messages(chat.id)).filter(m => m.delivery && m.tasks?.some(t => box.taskIds.includes(t.id)));
     let entries = await notices();
     for (let i = 0; entries.length < 2 && i < 100; i++) { await sleep(10); entries = await notices(); }
     assert.equal(entries.length,2);
-    assert.match(entries[0].text!,/已交付·未复核/);
-    assert.doesNotMatch(entries[1].text!,/已交付·未复核/);
+    assert(entries[0].delivery);
+    assert(entries[1].delivery);
   } finally { await box.finish(); }
 });
 
@@ -253,8 +264,8 @@ test("Option B lifecycle: fresh workSession per run, shared workspace, O(1) hand
     const state = await box.employee.state();
     const mem = (state.memories as any[]).find((m) => m.id === "mem-patrol");
     assert.ok(mem);
-    assert.deepEqual(mem.stats?.corroboratedTaskIds || [], [tplId]);
-    assert.equal(mem.stats.recalledCount, 1);
+    assert.deepEqual(mem.stats?.corroboratedTaskIds || [], [], "host validation alone must not promote semantic memory corroboration");
+    assert.equal(mem.stats?.recalledCount || 0, 0);
     assert.notEqual(mem.provenance?.verifiedBy, "corroborated");
 
     // 6. Store pagination & top-level list exclusion
@@ -1350,15 +1361,12 @@ test("a held delivery fails only its own four-hour slot and never replays its ac
       calls.push(root.taskId!);
       if (calls.length !== 1) return; // no hits in subsequent windows
       await box.store.append(session, { role: "tool", name: "read", text: "模拟回执：命中 2，已推送，游标已更新" });
-      const review = new DeliveryReview(box.store, root, new AbortController().signal, async () => {
-        requests++;
-        throw Error("overlong drafts must not reach the model");
-      }, new Redactor());
+      const review = new HostDeliveryGate(box.store, root, new AbortController().signal, new Redactor());
       for (let i = 0; i < 3; i++) {
         const ref = (await box.store.append(session, { role: "assistant", model: "p/m", text: "详".repeat(339) + i })).seq!;
         const result = await box.employee.execute(root.taskId!, {
           action: "complete", text: "已推送", summary: "巡检", deliverableRef: [ref],
-        }, undefined, undefined, [], undefined, { deliveryReview: review });
+        }, undefined, undefined, [], undefined, { hostDeliveryGate: review });
         results.push(result.value);
       }
     };
@@ -1374,8 +1382,11 @@ test("a held delivery fails only its own four-hour slot and never replays its ac
       assert.equal(held.status, i === 1 ? "waiting" : "failed");
       assert(held.reviewHold?.refs.length);
       assert.equal(held.deliveryVersions?.length, 1);
-      assert.equal(held.replyRepair, undefined);
-      assert.equal(held.reviewFailures, undefined);
+      assert(held.replyRepair===undefined || held.replyRepair.attempts<=3);
+      // Historical repair counters are not active review jobs and cannot restart a settled slot.
+      assert.equal(held.pendingDeliveryReview,undefined);
+      assert(held.reviewFailures===undefined || held.reviewFailures.count<=3);
+      assert(!held.reviewFailures?.trackedGaps?.length,"reply length is not an evidence-gap verdict");
       assert(!held.delivered);
       assert.equal(tpl.scheduleStats!.failedRuns, i === 1 ? 0 : 1);
       assert.equal(tpl.scheduleStats!.silentRuns, i - 1);
@@ -1463,18 +1474,12 @@ test("scheduled executions and reviews use one active snapshot and retain local 
     assert.doesNotMatch(run.answer!, /旧范围|新版目录|同时保留日期/);
     const root = await box.store.session(run.workSession!);
     root.modelTextV1 = undefined;
-    const packets: any[] = [];
-    const review = new DeliveryReview(box.store, root, new AbortController().signal, async raw => {
-      packets.push(JSON.parse(raw));
-      return JSON.stringify({ passed: true, basis: "receipts", refs: ["main#1"], missing: [] });
-    }, new Redactor());
-    const verdict = await review.check(run, [{ seq: 1, role: "tool", name: "read", text: "已核对样例清单" }],
-      { summary: "核查结果", evidence: "main#1", body: "共两份文件", files: [], waived: [] });
-    assert(verdict.passed, JSON.stringify(verdict));
-    assert.equal(packets[0].user, "核查样例目录。");
-    assert.equal(packets[0].supplement, run.answer);
-    for (const item of [newer, extra, local]) assert.equal(packets[0].supplement.split(item).length, 2);
-    assert.doesNotMatch(JSON.stringify(packets), /旧范围|新版目录|同时保留日期/);
+    // Active user requirements and local supplements still feed the host
+    // requirement gate; historical replaced rules stay in the read-only history.
+    const {reviewAnswer}=await import("../server/core/review-input");
+    const supplement=reviewAnswer(run);
+    for (const item of [newer,extra,local]) assert.equal(supplement.split(item).length,2);
+    assert.doesNotMatch(supplement,/旧范围|新版目录|同时保留日期/);
   } finally { hold.release(); await box.finish(); }
 });
 

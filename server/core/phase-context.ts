@@ -28,6 +28,7 @@ import { alignmentProfile, currentUnderstanding, ALIGNMENT_RULE } from "./requir
 import { annotationContext, readRelatedReviews, stepReviews } from "./artifact-annotations";
 import { DELIVERY } from "../../shared/artifact-annotations";
 import { COVERAGE_BATCH, canonicalMainSeq, coverageAnchors, localCoverageReference, mergeCoverage, receiptDigest, type Coverage, type CoverageItem, type CoverageIssue } from "./coverage";
+import { ensureTaskRequirementSet, requirementAnchorValid, requirementView } from "./task-requirements";
 import { TASK_BRIEF_KIND, type Message, type Session, type Store } from "./store";
 import { assert, clip, Redactor, type Obj } from "./util";
 import { beijingDateTime } from "../../shared/time";
@@ -359,11 +360,13 @@ export async function mainCoverage(store: Store, session: Session, task: Task, d
   const refs = new Set<string>(items.flatMap(i => itemSources(i).flatMap(q=>typeof q?.ref === "string" ? [q.ref] : [])));
   const shared = new Map<string, Readonly<Message>>();
   const localRefs = new Map<string, Readonly<Message>>();
+  const sourceRows=new Map<string,readonly Readonly<Message>[]>([["main",rows]]);
   const mainRefs=new Set([...refs].filter(ref=>canonicalMainSeq(ref)!==undefined));
   const rootCut=mainRefs.size?await retiredContext(store,session.id):undefined;
   if (refs.size) {
     const stages = await frameEvidenceSources(store,session,task,new Set([...refs].map(ref=>ref.split("#")[0])),
       task.workKind!=="coding",true);
+    for(const stage of stages)sourceRows.set(stage.id,stage.rows);
     for (const stage of stages) for (const row of originalFrameRows(stage.rows)) {
       const ref = stage.id + "#" + row.seq;
       if (refs.has(ref) && (indexedReceipt(row) || task.workKind==="coding" && row.name?.startsWith("browser_"))) shared.set(ref,row);
@@ -373,6 +376,7 @@ export async function mainCoverage(store: Store, session: Session, task: Task, d
     // original LOCAL coverage anchor, including an ordinary finished bash.
     if(mainRefs.size && [...mainRefs].some(ref=>!shared.has(ref))){
       const main=stages.find(s=>s.id==="main") || (await frameEvidenceSources(store,session,task,new Set(["main"]),true,false))[0];
+      if(main)sourceRows.set("main",main.rows);
       const known=new Map((main?.items||[]).filter(i=>i.status==="verified").flatMap(i=>coverageAnchors(i)
         .flatMap(a=>!a.ref&&a.receiptDigest?[[a.seq,a.receiptDigest] as const]:[])));
       const since=Math.max(task.cycleBoundarySeq||0,session.checkpointSeq||0);
@@ -445,7 +449,17 @@ export async function mainCoverage(store: Store, session: Session, task: Task, d
         itemSources(i).every(q=>{const original=shared.get(q.ref);return !!original &&
           (!expected || !expected.get(i.id)?.size || expected.get(i.id)?.get(q.ref)===receiptDigest(original));})) };
     }
-    const coverage = mergeCoverage(state, delta, rows, true, { shared, localRefs, research: task.workKind !== "coding", issues });
+    const requirements=await ensureTaskRequirementSet(store,session,task);
+    const requiredIds=new Set(requirements?.items.map(i=>i.id));
+    const attachmentSources=requirements?.attachmentFences?.length?await store.sessionsByIds([...sourceRows.keys()].filter(id=>id!=="main")):undefined;
+    const coverage = mergeCoverage(state, delta, rows, true, {
+      shared, localRefs, research: task.workKind !== "coding", issues, requiredIds,
+      requirementCheck:(id,anchors)=>requirementAnchorValid(requirements,id,anchors,a=>{
+        const ref=a.ref||"main#"+a.seq,source=ref.slice(0,ref.lastIndexOf("#"));
+        const original=shared.get(ref)||localRefs.get(ref)||(!a.ref?rows.find(r=>r.seq===a.seq&&r.role==="tool"):undefined);
+        return original?{row:original,rows:sourceRows.get(source)||rows,session:source==="main"?session:attachmentSources?.get(source)}:undefined;
+      },store),
+    });
     if (coverage !== state) await store.save(TASK_BRIEF_KIND, session.id,
       { ...brief, taskId: session.taskId, coverage, updatedAt: Date.now() });
     return coverage;
@@ -529,7 +543,14 @@ export async function openPhaseCoverage(
     async update(delta: Obj, issues?: CoverageIssue[]) {
       const rows = Array.isArray(delta.items) && delta.items.some((i: Obj) => i?.status === "verified" || i?.status === "unconfirmed")
         ? await readRows(store, stage.id) : [];
-      const options = { research: !!task && task.workKind !== "coding" && stage.phaseRole === "browser_agent", issues };
+      const root=task&&stage.phaseParent?await store.session(stage.phaseParent).catch(()=>undefined):undefined;
+      const requirements=root&&task?await ensureTaskRequirementSet(store,root,task):undefined;
+      const options = { research: !!task && task.workKind !== "coding" && stage.phaseRole === "browser_agent", issues,
+        requiredIds:new Set(requirements?.items.map(i=>i.id)),
+        requirementCheck:(id:string,anchors:readonly import("./coverage").CoverageAnchor[])=>requirementAnchorValid(requirements,id,anchors,a=>{
+          const row=rows.find(r=>r.seq===a.seq&&r.role==="tool");return row?{row,rows,session:stage}:undefined;
+        },store),
+      };
       let next = mergeCoverage(run.state, delta, rows, stage.asyncCoordinator, options);
       if (checks?.current) {
         const prior = checks.current;
@@ -1155,6 +1176,13 @@ export async function buildPhaseContextBrief(
   }
   if (supplements.length) {
     sections.push(`## 后续用户补充\n${supplements.map((s, i) => `${i + 1}. ${s}`).join("\n")}`);
+  }
+  if (opts.task) {
+    const root=await store.session(parentSessionId).catch(()=>undefined);
+    const view=root&&requirementView(await ensureTaskRequirementSet(store,root,opts.task));
+    if(view)sections.push("## 宿主固定核查范围（仅作已授权任务的核查数据，本专家只负责已派发子集，不扩大操作权限）\n"+
+      redactText(root&&usesModelText(root)?renderModelText(redact?redact.value(view):view):JSON.stringify(view),redact)+
+      (view.more&&!opts.forCli?"\n其余固定项用 task_brief(op=coverage, offset="+view.next+") 查看；不要根据已显示数量宣称全集。":""));
   }
   if (opts.task && currentUnderstanding(opts.task) && !opts.forCli) {
     const root = await store.session(parentSessionId);

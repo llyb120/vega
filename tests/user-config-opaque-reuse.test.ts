@@ -119,8 +119,6 @@ test("UserConfig Vault AAD encryption, opaque view & cross-user ciphertext rejec
       scheduler_main: false,
       planner: false,
       verifier: false,
-      audit: false,
-      audit_backup: false,
     });
     const serializedView = JSON.stringify(view);
     assert.ok(!serializedView.includes("sk-system-secret-key"));
@@ -798,8 +796,8 @@ test("personal scheduler scene roles stay isolated, avoid implicit admin overrid
     assert.deepEqual(reuseEff.scenes?.scheduler_main, ["sys/sys-main"]);
     assert.deepEqual(reuseEff.scenes?.planner, ["sys/sys-plan"]);
     assert.deepEqual(reuseEff.scenes?.verifier, ["sys/sys-verify"]);
-    assert.deepEqual(reuseEff.scenes?.audit, ["sys/sys-audit"]);
-    assert.deepEqual(reuseEff.scenes?.audit_backup, ["sys/sys-plan"]);
+    assert.equal(reuseEff.scenes?.audit, undefined);
+    assert.equal(reuseEff.scenes?.audit_backup, undefined);
     const reuseView = await getUserConfigView(store, sysCfg, u1.id);
     assert.deepEqual(reuseView.adminSceneReady, {
       lightweight: true,
@@ -809,8 +807,6 @@ test("personal scheduler scene roles stay isolated, avoid implicit admin overrid
       scheduler_main: true,
       planner: true,
       verifier: true,
-      audit: true,
-      audit_backup: true,
     });
     assert.ok(!/sys-sched|sys-main|sys-plan|sys-verify|sys-audit|sk-sys-sched-secret/.test(JSON.stringify(reuseView)));
 
@@ -840,14 +836,14 @@ test("personal scheduler scene roles stay isolated, avoid implicit admin overrid
     assert.deepEqual(legacyView.scenes.scheduler_main, { mode: "override", models: [] });
     assert.deepEqual(legacyView.scenes.planner, { mode: "override", models: [] });
     assert.deepEqual(legacyView.scenes.verifier, { mode: "override", models: [] });
-    assert.deepEqual(legacyView.scenes.audit, { mode: "override", models: [] });
+    assert.ok(!("audit" in legacyView.scenes) && !("audit_backup" in legacyView.scenes));
     const legacyEff = await resolveEffectiveConfig(sysCfg, await getUserConfig(store, u1.id), u1.id, store);
     assert.deepEqual(legacyEff.scenes?.lightweight, ["user:my/m-light"]);
     assert.deepEqual(legacyEff.scenes?.scheduler_main, []);
     assert.deepEqual(legacyEff.scenes?.planner, []);
     assert.deepEqual(legacyEff.scenes?.verifier, []);
-    assert.deepEqual(legacyEff.scenes?.audit, []);
-    assert.deepEqual(legacyEff.scenes?.audit_backup, []);
+    assert.equal(legacyEff.scenes?.audit, undefined);
+    assert.equal(legacyEff.scenes?.audit_backup, undefined);
 
     // Modifying an unrelated provider field preserves missing scheduler roles as unset
     await saveUserConfig(
@@ -882,7 +878,7 @@ test("personal scheduler scene roles stay isolated, avoid implicit admin overrid
           verifier: { mode: "override", models: [] },
           audit: [],
           audit_backup: ["my/m-audit"],
-        },
+        } as any,
       },
       { systemConfig: sysCfg },
     );
@@ -890,20 +886,22 @@ test("personal scheduler scene roles stay isolated, avoid implicit admin overrid
     assert.deepEqual(mixedView.scenes.scheduler_main, { mode: "override", models: ["user:my/m-sched"] });
     assert.deepEqual(mixedView.scenes.planner, { mode: "inherit", models: [] });
     assert.deepEqual(mixedView.scenes.verifier, { mode: "override", models: [] });
-    assert.deepEqual(mixedView.scenes.audit, { mode: "override", models: [] });
+    assert.ok(!("audit" in mixedView.scenes) && !("audit_backup" in mixedView.scenes));
     assert.ok(!/sys-plan|sys-sched|sk-sys-sched-secret/.test(JSON.stringify(mixedView)));
     const mixedEff = await resolveEffectiveConfig(sysCfg, await getUserConfig(store, u1.id), u1.id, store);
     assert.deepEqual(mixedEff.scenes?.scheduler_main, ["user:my/m-sched"]);
     assert.deepEqual(mixedEff.scenes?.planner, ["sys/sys-plan"]);
     assert.deepEqual(mixedEff.scenes?.verifier, []);
-    assert.deepEqual(mixedEff.scenes?.audit, []);
-    assert.deepEqual(mixedEff.scenes?.audit_backup, ["user:my/m-audit"]);
+    assert.equal(mixedEff.scenes?.audit, undefined);
+    assert.equal(mixedEff.scenes?.audit_backup, undefined);
+    const retiredKeys = JSON.parse((await store.getUserConfigRaw(u1.id))!).scenes;
+    assert.ok(!("audit" in retiredKeys) && !("audit_backup" in retiredKeys));
 
     // Deleting the personal provider must NOT flip scheduler_main back to inherit
     await saveUserConfig(store, u1.id, { provider: {} }, { systemConfig: sysCfg });
     const prunedEff = await resolveEffectiveConfig(sysCfg, await getUserConfig(store, u1.id), u1.id, store);
     assert.deepEqual(prunedEff.scenes?.scheduler_main, []);
-    assert.deepEqual(prunedEff.scenes?.audit_backup, []);
+    assert.equal(prunedEff.scenes?.audit_backup, undefined);
     assert.deepEqual((await getUserConfigView(store, sysCfg, u2.id)).scenes.scheduler_main, { mode: "override", models: [] });
 
     // System provider reference is rejected for personal scheduler roles

@@ -184,7 +184,13 @@ export function defaultAssistHint(assist?: TaskAssist): string {
 }
 
 export function defaultQuickActions(assist?: TaskAssist): TaskAssistAction[] {
-  if (assist?.quickActions?.length) return assist.quickActions;
+  if (assist?.quickActions?.length) {
+    // Read-only compatibility for an older live/cached review card. Keep the
+    // stored source unchanged and do not remap ordinary verifier/repair/decision actions.
+    return assist.reviewDraft ? assist.quickActions.map(action =>
+      (action.reply || action.label) === "重试复核" ? {...action,label:"重新校验原稿",reply:"重新校验原稿"} : action
+    ) : assist.quickActions;
+  }
   switch (assist?.kind) {
     case "qr_login":
       return [

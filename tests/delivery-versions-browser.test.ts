@@ -165,7 +165,7 @@ const fixture = String.raw`
       button(selected[0], "HTML 预览").click();
       await settle();
       check(preview.get("taskId") === "t1" && preview.get("html").includes("共两项通过") &&
-        !preview.get("html").includes("改动汇总") && preview.get("title").includes("未验收"), "Preview used the wrong revision or lost its status");
+        !preview.get("html").includes("改动汇总") && preview.get("title").includes("复核未完成") && preview.get("title").includes("未验收"), "Preview used the wrong revision or lost its status");
       button(selected[0], "导出").click(); await settle();
       for (const fmt of ["HTML","PDF","DOCX","XLSX"]) check(fits(button(selected[0], fmt)), "Draft menu overflow " + fmt);
       button(selected[0], "HTML").click(); await settle();
@@ -181,19 +181,36 @@ const fixture = String.raw`
     const initial = { ...task.deliveryVersions[0], status: "reviewing" };
     const active = ref({ ...task, status: "running", deliveryVersions: [initial] });
     const gaps = Array.from({ length:15 }, (_,i) => "待核实第 " + (i+1) + " 个项目");
-    const liveApi = async path => ({...await api(path), ...(active.value.deliveryVersions[0].status === "gaps" && {missing:gaps})});
+    const liveApi = async path => ({...await api(path), ...(active.value.deliveryVersions[0].status === "gaps" && {missing:gaps,hostAcceptance:active.value.deliveryVersions[0].hostAcceptance})});
     const live = createApp({ render: () => h(TaskDetail, {task:active.value,employeeId:"e1",api:liveApi}) });
     live.use(vaporInteropPlugin);
     live.config.errorHandler = error => errors.push(String(error));
     live.mount(host);
     await settle();
     const panel = host.querySelector(".delivery-versions");
-    check(panel?.textContent.includes("复核中") && panel.querySelector(".draft-preview")?.textContent.includes("共一项通过"), "First version not shown during review");
-    check(fits(button(panel,"HTML 预览")) && fits(button(panel,"导出")), "Live draft controls missing or overflowing");
-    active.value = { ...active.value, deliveryVersions:[{...initial,status:"gaps"}] };
+    check(panel?.textContent.includes("历史复核已停用") && panel.querySelector(".draft-preview")?.textContent.includes("共一项通过"), "Historic unfinished version and its exact report must remain readable");
+    check(fits(button(panel,"HTML 预览")) && fits(button(panel,"导出")), "Historic draft controls missing or overflowing");
+    check(panel.querySelector(".draft-actions").getAttribute("aria-label").includes("历史复核已停用"),"Historic unfinished review export must not claim current review");
+    const hostAcceptance={kind:"host_gaps",semantic:"not_performed",factsVersion:1,scope:"unknown",requiredCount:0,
+      counts:{observed:0,condition_met:0,unknown:1,failed:0,pending:0,waived:0},facts:[],omittedCount:0,digest:"exact-held-version"};
+    active.value = { ...active.value, deliveryVersions:[{...initial,status:"gaps",hostAcceptance}] };
     await settle();
     check(host.querySelectorAll(".review-gaps li").length === gaps.length, "Missing review gaps after live status change");
     check(host.querySelector(".draft-preview")?.textContent.includes("共一项通过"), "Lost report on refusal");
+    const held=host.querySelector(".delivery-versions");
+    check(held.querySelector(".draft-actions").getAttribute("aria-label").includes("宿主核验有缺口") && held.querySelector(".draft-actions").getAttribute("aria-label").includes("未进行语义复核"),"Host gap action missing honest status");
+    let heldPreview,heldExport,heldFilename;
+    const submitHeld=HTMLFormElement.prototype.submit,createHeld=URL.createObjectURL,clickHeld=HTMLAnchorElement.prototype.click;
+    try {
+      HTMLFormElement.prototype.submit=function(){heldPreview=new FormData(this)};
+      URL.createObjectURL=blob=>{heldExport=blob;return "blob:held"};
+      HTMLAnchorElement.prototype.click=function(){heldFilename=this.download};
+      button(held,"HTML 预览").click();await settle();
+      const label=heldPreview.get("title");
+      check(label.includes("宿主核验有缺口") && label.includes("未进行语义复核") && !label.includes("复核中") && !label.includes("待补证") && heldPreview.get("html").includes("共一项通过") && !heldPreview.get("html").includes("共两项通过"),"Held exact host preview mislabeled or wrong version");
+      button(held,"导出").click();await settle();button(held,"HTML").click();await settle();
+      check(heldFilename.includes("宿主核验有缺口") && (await heldExport.text()).includes("共一项通过"),"Held same-version HTML export lost host status or original report");
+    } finally {HTMLFormElement.prototype.submit=submitHeld;URL.createObjectURL=createHeld;HTMLAnchorElement.prototype.click=clickHeld;}
     live.unmount();
   }
   async function checkAttachments() {

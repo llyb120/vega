@@ -1,4 +1,4 @@
-import { fixturePacket, fixtureReview } from "./model-text-fixture";
+import { reviewAnswer } from "../server/core/review-input";
 import { readAdvisorPacket, readVerifierPacket } from "./advisor-packet-fixture";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -35,7 +35,9 @@ async function fixture(t: TestContext, workKind = "general", text = "请写一�
     provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{m:{modalities:{input:["text"]},limit:{context:128000,output:8192}}}}} });
   await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","operator",0,Date.now(),0);
   const emp = await engine.employee.for((await engine.employee.create({name:"示例",experimentalAlignment:true},"owner")).id);
-  if (review) await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
+  // Deliberately seed an obsolete preference: it must not restore an
+  // independent reviewer in this release, even for old persisted clients.
+  if (review) await emp.updateProfile(p => { (p as any).deliveryReviewEnabled = true; (p as any).deliveryReviewMode = "strict"; });
   const chat = await emp.chat("owner");
   const id: string = (await emp.execute("", {action:"add",kind:"todo",text,workKind})).value.id;
   const settings = (flags: Record<string,unknown>, who = actor) => emp.control({action:"settings", ...flags}, undefined, true, undefined, who);
@@ -70,23 +72,16 @@ test("per-BOT experiment requires an active manager, normalizes off and cannot b
   await assert.rejects(settings({experimentalAlignment:true}), /管理权限/);
 });
 
-test("delivery review setting defaults off, requires the active Bot owner and is per-Bot", async t => {
-  const {settings,emp,engine,store} = await fixture(t, undefined, undefined, false);
-  const second = await engine.employee.for((await engine.employee.create({name:"另一个示例"},"owner")).id);
-  assert.equal((await emp.profile()).deliveryReviewEnabled, false);
-  assert.equal((await second.profile()).deliveryReviewEnabled, false);
-  await assert.rejects(settings({deliveryReviewEnabled:"false"}), /布尔值/);
-  await assert.rejects(settings({deliveryReviewEnabled:true},{...actor,actorId:"outsider"}), /管理权限/);
-  await assert.rejects(emp.control({action:"settings",deliveryReviewEnabled:true}), /管理权限/);
-  await settings({deliveryReviewEnabled:false});
-  assert.equal((await emp.profile()).deliveryReviewEnabled, false);
-  assert.equal((await second.profile()).deliveryReviewEnabled, false);
-  await settings({experimentalAlignment:true});
-  assert.equal((await emp.profile()).deliveryReviewEnabled, false);
-  await settings({deliveryReviewEnabled:true});
-  assert.equal((await emp.profile()).deliveryReviewEnabled, true);
-  await store.run("UPDATE web_users SET role='viewer' WHERE id='owner'");
-  await assert.rejects(settings({deliveryReviewEnabled:false}), /管理权限/);
+test("obsolete persisted review settings cannot start a delivery reviewer",async t=>{
+  const {engine,run,emp}=await fixture(t);
+  let turns=0;
+  engine.providers.chat=async (_m,_s,_r,_d,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+    assert.notEqual(scene,"delivery-review");
+    if(++turns>1)throw Error("unexpected model turn");
+    return done();
+  };
+  assert.equal((await run()).status,"done");
+  assert.equal(turns,1);
 });
 
 for (const mode of ["default","old-client","trial"]) test("simple work stays single-turn and gated: " + mode,async t => {
@@ -95,7 +90,7 @@ for (const mode of ["default","old-client","trial"]) test("simple work stays sin
   if (mode === "old-client") await settings({useNewScheduler:false});
   let turns = 0, offered = false, guided = false;
   engine.providers.chat = async (_model,_system,rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene) => {
-    if(scene === "delivery-review") return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {passed:true,basis:"answer",refs:[],missing:[]})};
+    assert.notEqual(scene,"delivery-review");
     offered = !!defs.find(d => d.name === "task_progress")?.parameters.properties.alignment;
     guided = rows.some(m => m.text?.includes("渐进式需求对齐"));
     if (++turns > 2) throw Error("unexpected retry");
@@ -134,17 +129,13 @@ test("understanding notices distinguish a decision from a restatement and show t
   assert.equal(alignmentMessage(echo), "");
 });
 
-test("source discovery can register a plan first, silent alignment still reaches the audit", async t => {
-  const {engine,enable,run,notices,log} = await fixture(t);
+test("source discovery can register a plan first; silent alignment remains current without a reviewer", async t => {
+  const {engine,enable,run,notices,log,store} = await fixture(t);
   await enable();
   const plan = [{content:"查看来源",status:"in_progress"},{content:"整理",status:"pending"}];
-  let turn = 0, audited = false;
+  let turn = 0;
   engine.providers.chat = async (_m,_s,_r,_d,_a,_e,_k,_c,_defer,_scope,scene) => {
-    if (scene === "delivery-review") {
-      const packet = fixturePacket(_r[0].text!);
-      audited = packet.alignment.understanding.counterexample === interpretation.counterexample;
-      return {role:"assistant",text:fixtureReview(_r[0].text!, {passed:true,basis:"receipts",refs:[packet.receipts[0].ref],missing:[]})};
-    }
+    assert.notEqual(scene,"delivery-review");
     switch (++turn) {
       case 1: return call("prepare","task_progress",{message:"先看来源",plan});
       case 2: return call("source","read",{path:join(process.cwd(),"web/src/task-status.js")});
@@ -162,11 +153,12 @@ test("source discovery can register a plan first, silent alignment still reaches
   assert.equal(task.status,"done",JSON.stringify(rows.slice(-4).map(m=>m.text?.slice(-190))));
   assert.equal(task.stepOutputs?.length || 0,0);
   assert.equal((await notices()).length,0);
-  assert.equal(audited,true);
+  const context=await alignmentContext(store,(await store.session(task.workSession!))!,task,{completeSource:true});
+  assert.equal(context?.understanding?.counterexample,interpretation.counterexample);
 });
 
-test("alignment persists once, sends a draft without stopping, steers the original task and audits the new interpretation",async t => {
-  // A head/tail-only projection would drop these restrictions from the final audit.
+test("alignment persists once, sends a draft without stopping and preserves complete new authoritative input",async t => {
+  // The retired audit transport must not imply losing the complete host input.
   const long = (marker: string) => "甲".repeat(9000) + marker + "乙".repeat(11000);
   const goal = long("原任务中段约束"), sourceText = long("派单原话中段约束") + "例子不能当作全部范围";
   const chunks = ["前".repeat(7000), "中".repeat(2000) + "补充中段约束" + "中".repeat(4900), "后".repeat(6300) + "包括历史任务"];
@@ -178,13 +170,10 @@ test("alignment persists once, sends a draft without stopping, steers the origin
   const source = await store.append(chat.id,{role:"user",actorId:"owner",text:sourceText});
   await emp.updateTask(id,job=>{job.chatSource={session:chat.id,seq:source.seq};job.chatSourceSeqs=[source.seq!];});
   let main=0;
-  const audits:any[] = [], views:string[] = [];
+  const views:string[] = [];
   const plan = [{content:"生成文案示例",status:"completed"},{content:"定稿",status:"in_progress"}];
   engine.providers.chat = async (_model,_system,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene) => {
-    if (scene==="delivery-review") {
-      audits.push(fixturePacket(rows[0].text!));
-      return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {passed:true,basis:"answer",refs:[],missing:[]})};
-    }
+    assert.notEqual(scene,"delivery-review");
     views.push(rows.map(r=>r.text).join("\n"));
     switch (++main) {
       case 1: return call("scope","task_progress",{message:"确定目标",alignment:{...interpretation,preview:"示例文案"},plan});
@@ -208,13 +197,13 @@ test("alignment persists once, sends a draft without stopping, steers the origin
   assert.deepEqual(task.requirementHistory?.map(v=>[v.version,v.goal]),[[1,interpretation.goal],[2,update.goal]]);
   assert.deepEqual((await notices()).map(m=>m.tasks?.[0].id),[id,id]);
   assert.equal((await store.messages(chat.id)).filter(m=>m.stepOutput).length,1);
-  assert.equal(audits.length,1);
-  assert.equal(audits[0].alignment.understanding.version,2);
-  assert.match(audits[0].alignment.original,/例子不能当作全部范围/);
-  assert.equal(audits[0].user,goal);
-  assert.equal(audits[0].alignment.original,sourceText);
-  for (const chunk of chunks) assert.ok(audits[0].supplement.includes(chunk));
-  assert.match(audits[0].supplement,/包括历史任务/);
+  const actualContext=await alignmentContext(store,(await store.session(task.workSession!))!,task,{completeSource:true});
+  assert.equal(actualContext?.understanding?.version,2);
+  assert.match(actualContext?.original||"",/例子不能当作全部范围/);
+  assert.equal(task.text,goal);
+  assert.equal(actualContext?.original,sourceText);
+  for (const chunk of chunks) assert.ok(reviewAnswer(task).includes(chunk));
+  assert.match(reviewAnswer(task),/包括历史任务/);
   assert.equal(requirementView(task,true,true).requirementHistory?.length,1);
   assert.equal(requirementView(task,false).requirementHistory,undefined);
   assert.equal((await emp.taskDetail(id))?.requirementHistory?.length,2);
@@ -233,12 +222,8 @@ test("shared BOT sends meaningful updates only to the creator, without echoing s
     task.chatSource = { session: dialog.id, seq: source.seq };
   });
   let turn = 0;
-  const originals: string[] = [];
   engine.providers.chat = async (_m, _s, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
-    if (scene === "delivery-review") {
-      originals.push(fixturePacket(rows[0].text!).alignment.original);
-      return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, { passed: true, basis: "answer", refs: [], missing: [] })};
-    }
+    assert.notEqual(scene,"delivery-review");
     switch (++turn) {
       case 1: return call("quiet", "task_progress", { message: "仅登记范围", alignment: { ...interpretation, finding: undefined } });
       case 2: return call("notice", "task_progress", { message: "有了判断", alignment: interpretation });
@@ -250,7 +235,8 @@ test("shared BOT sends meaningful updates only to the creator, without echoing s
   };
   const result = await run();
   assert.equal(result.status, "done");
-  assert.deepEqual(originals, [source.text]);
+  const actualContext=await alignmentContext(store,(await store.session(result.workSession!))!,result,{completeSource:true});
+  assert.equal(actualContext?.original,source.text);
   const progress = async (session: string) => (await store.messages(session)).filter(m => m.progress).map(m => m.text);
   assert.deepEqual(await progress(chat.id), []);
   const messages = await progress(dialog.id);
@@ -264,7 +250,7 @@ test("combined preview and updated understanding post a single message and retry
   await enable();
   let turn=0;
   engine.providers.chat=async (_m,_s,_r,_d,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
-    if(scene==="delivery-review") return {role:"assistant",text:fixtureReview(_r.at(-1)!.text!, {passed:true,basis:"answer",refs:[],missing:[]})};
+    assert.notEqual(scene,"delivery-review");
     if(++turn<=2) return call("draft"+turn,"task_progress",{
       message:"初稿供查看",alignment:interpretation,plan:[{content:"示例",status:"completed"}],
       stepOutput:{step:1,text:"把相关任务放在一个入口。"},
@@ -285,7 +271,7 @@ test("a genuine choice waits once, answer supersedes the proposal and only the c
   await emp.control({action:"resume",id,text:"必须保留导出功能"},undefined,true,undefined,actor);
   let turns=0;
   engine.providers.chat=async (_m,_s,_r,_d,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
-    if(scene==="delivery-review") return {role:"assistant",text:fixtureReview(_r.at(-1)!.text!, {passed:true,basis:"answer",refs:[],missing:[]})};
+    assert.notEqual(scene,"delivery-review");
     switch (++turns) {
       case 1: return ask();
       case 2: return call("after","task_progress",{message:"按选择调整",alignment:update});
@@ -315,10 +301,10 @@ test("a genuine choice waits once, answer supersedes the proposal and only the c
 test("turning off experimentalAlignment disables an opted-in worker without changing the cached prefix",async t=>{
   const {engine,enable,settings,run,store,emp,id,notices,log}=await fixture(t);
   await enable();
-  let main=0, packet:any;
+  let main=0;
   const prefixes=new Set<string>();
   engine.providers.chat=async (_m,system,rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
-    if(scene==="delivery-review") {packet=fixturePacket(rows[0].text!); return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {passed:true,basis:"answer",refs:[],missing:[]})};}
+    assert.notEqual(scene,"delivery-review");
     prefixes.add(JSON.stringify([system,defs]));
     switch(++main){
       case 1: return call("first","task_progress",{message:"初步理解",alignment:interpretation});
@@ -334,13 +320,12 @@ test("turning off experimentalAlignment disables an opted-in worker without chan
   assert.equal(job.status,"done",JSON.stringify((await log()).slice(-3)));
   assert.equal((await notices()).length,1);
   assert.equal(prefixes.size,1);
-  assert(!packet.alignment);
   assert.equal((await emp.findTask(id))?.requirementHistory?.length,1);
   assert.equal(await alignmentContext(store,(await store.session(job.workSession))!,job),undefined);
   assert.doesNotMatch(await buildPhaseContextBrief(store,job.workSession,{role:"browser_agent",task:job}),/## 当前需求理解/);
 });
 
-test("coding consult checks goal and counterexample first; planner and auditor see requirements, verifier only receives the current design",async t=>{
+test("coding consult checks goal and counterexample first; planner sees requirements and verifier only current design",async t=>{
   const {run,enable,engine,log}=await fixture(t,"coding","检查任务调度代码");
   await enable();
   let n=0;
@@ -357,11 +342,7 @@ test("coding consult checks goal and counterexample first; planner and auditor s
       const check=readVerifierPacket(packet.question);
       return reply({findings:check.requested.map((id:string)=>({id,status:"aligned",note:"确认入口",refs:[check.sources[0].ref]}))});
     }
-    if(scene==="delivery-review") {
-      const packet=fixturePacket(rows[0].text!);
-      seen.push("audit:"+packet.alignment.understanding.counterexample);
-      return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {passed:true,basis:"receipts",refs:[packet.receipts[0].ref],missing:[]})};
-    }
+    assert.notEqual(scene,"delivery-review");
     switch(++n){
       case 1: return call("early","consult",{role:"planner",question:"开始规划"});
       case 2: return call("read","read",{path:join(process.cwd(),"web/src/task-status.js")});
@@ -374,7 +355,7 @@ test("coding consult checks goal and counterexample first; planner and auditor s
   const task=await run(), rows=await log();
   assert.match(rows.find(m=>m.name==="consult")?.text || "",/alignment_needed/);
   assert.equal(task.status,"done",JSON.stringify(rows.slice(-6).map(m=>[m.name,m.text?.slice(-340)])));
-  assert.deepEqual(seen,["planner:"+interpretation.counterexample,"verifier:design-only","audit:"+interpretation.counterexample]);
+  assert.deepEqual(seen,["planner:"+interpretation.counterexample,"verifier:design-only"]);
   const oldKey=codingAdviserScope(task);
   addUnderstanding(task,update);
   assert.notEqual(oldKey,codingAdviserScope(task));

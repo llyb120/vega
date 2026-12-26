@@ -159,7 +159,7 @@ const edgeText = (node) => {
   if (!label) return "";
   return node.retryOfSeq ? `${label} #${node.retryOfSeq}` : label;
 };
-const note = (task) => isPendingDeliveryReview(task) ? "草稿已保存，待后台复核；查看详情可先阅读。" : task.status === "waiting" || task.status === "review_paused" ? task.waiting : task.status === "approval" ? task.approval : task.summary || task.progress?.at(-1)?.text || task.queueReason || task.checkpoint || "";
+const note = (task) => isPendingDeliveryReview(task) ? "历史复核已停用，原稿保留；可查看详情。" : task.status === "waiting" || task.status === "review_paused" ? task.waiting : task.status === "approval" ? task.approval : task.summary || task.progress?.at(-1)?.text || task.queueReason || task.checkpoint || "";
 function taskMeta(task) {
   const local = task?.execution?.localAgent ? (task.execution.clientName || "本机") : "";
   if (task?.group?.name) return local ? `群聊「${task.group.name}」· ${local}` : `群聊「${task.group.name}」`;
@@ -483,7 +483,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
             </div>
             <div v-if="!readonly && group.task.status === 'waiting' && ((!inlineTaskAssist(group.task) && !partialTaskAssist(group.task) && defaultQuickActions(group.task.waitingAssist).length) || canManualReviewDraft(group.task))" class="assist-panel-choices">
               <button v-for="(actItem, idx) in inlineTaskAssist(group.task) ? [] : defaultQuickActions(group.task.waitingAssist).slice(0, 2)" :key="'act-' + idx" type="button" class="sm" :class="actItem.tone === 'primary' ? 'primary' : ''" :disabled="!!busy" @click="run(group.task, 'answer', actItem.reply || actItem.label)">{{ actItem.label }}</button>
-              <button v-if="canManualReviewDraft(group.task)" type="button" class="sm" :disabled="!!busy" @click="selectTask(group.task.id)">人工审核并完成</button>
+              <button v-if="canManualReviewDraft(group.task)" type="button" class="sm" :disabled="!!busy" @click="selectTask(group.task.id)">查看原稿并重新校验</button>
             </div>
             <div v-if="!readonly && group.task.status === 'approval' && !group.task.partialDelivery" class="actions"><button type="button" class="primary sm" :disabled="!!busy" @click="run(group.task, 'approve')"><Icon name="check" :size="14" />批准执行</button><button type="button" class="sm" :disabled="!!busy" @click="run(group.task, 'reject')">驳回</button></div>
             <div v-else-if="group.task.status === 'waiting' && group.task.waitingAssist?.kind === 'credential'" class="assist-panel-links">
@@ -526,7 +526,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
             <button v-if="group.activeRun" type="button" class="panel-schedule-active" :data-task-id="group.activeRun.id" @click="selectTask(group.activeRun.id)">
               <span :class="['state-dot', taskTone(group.activeRun)]" aria-hidden="true"></span>
               <span>#{{ group.activeRun.runSeq || '?' }} {{ taskLabel(group.activeRun) }}</span>
-              <span class="truncate">{{ isPendingDeliveryReview(group.activeRun) ? '草稿待复核' : group.activeRun.progress?.at(-1)?.text || '查看本次运行' }}</span>
+              <span class="truncate">{{ isPendingDeliveryReview(group.activeRun) ? '历史稿未验收' : group.activeRun.progress?.at(-1)?.text || '查看本次运行' }}</span>
               <Icon name="right" :size="12" />
             </button>
           </div>

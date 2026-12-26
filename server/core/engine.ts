@@ -1,24 +1,19 @@
 import { modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { progressiveQueryEnabled, activeProgressiveQuery, supportsProgressiveQuery, queryAuthority, queryNotice, queryEffort, queryFrame, QUERY_SOFT_CHECK } from "./progressive-query";
-import { effectiveDeliveryReviewMode } from "../../shared/delivery-review-mode";
 import { discoverAndRefreshProviderNames } from "./provider-name-refresh";
 import { scopedFramePhase } from "./frame-evidence";
 import { projectHostReceipt } from "./model-receipt";
 import { saveReviewEvidence, type ReviewEvidencePointer } from "./review-evidence-store";
-import { redactReviewWireText } from "./review-redaction";
 import { activeBotMember, taskConversationUser, currentTag } from "./bot-sharing";
 import { latestUserInput, correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
 import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { tracedFlowCall } from "./flow-calls";
-import { saveFlowAuditEnd, saveFlowAuditStart, type AuditCallMode, type FlowAuditStored } from "./flow-audit";
 import { availableParallelism } from "node:os";
 import { BrowserCapacity } from "./browser-capacity";
-import { browserObservations, DeliveryReview, CODING_PREVIEW_RULES, DELIVERY_REVIEW_RULES, CODING_PREVIEW_TEXT_RULES, DELIVERY_REVIEW_TEXT_RULES, isWorkReceipt } from "./delivery-review";
+import { browserObservations, isWorkReceipt } from "./delivery-review";
+import { HostDeliveryGate } from "./host-delivery-gate";
 import { phaseResult } from "./delivery-evidence";
 import { renderModelText, usesModelText as sessionUsesModelText } from "./model-protocol";
-import { REFERENCE_REPAIR_RULES, REFERENCE_REPAIR_TEXT_RULES } from "./review-references";
-import { REVIEW_SESSION_RULES } from "./review-session";
-import type { ReviewRequest } from "./review-requests";
 import { TaskAdvisors, MissingAdviserConfiguration, adviserModels, type AdvisorRole } from "./task-advisors";
 import { CodingAdviserGate, codingAdviserScope, hasCodingDesign, savedCodingDesign } from "./coding-adviser-gate";
 import { MAIN_OWNS_CODING, AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES } from "./async-coordinator";
@@ -113,7 +108,6 @@ import { Context, estimate, ACP_GUIDE, sinceNewSession } from "./context";
 import { APPUSE_TOOLS } from "./appuse-tools";
 import { DesktopObservations } from "./desktop-observations";
 import { conversationHint, conversationIndex, conversationTip } from "./delivery-checkpoint";
-import { migrateDeliveryReviewDefaultOff } from "./delivery-review-policy";
 import { Employee, activeBlockingGate, formatMemoriesForPrompt, taskMemories, ended, isScheduleTemplate, taskSummary, canChainFrom, type EmployeeRuntime, type EmployeeTaskTriggerEvent, type Task } from "./employee";
 import { isAutoCleanableUnverified, searchMemories, recallMemories, type MemoryRecord } from "./memory";
 import { MEMORY_AUDIT_BATCH_SIZE, MemoryAuditor, type MemoryAuditEmployeeSnapshot } from "./memory-audit";
@@ -1193,7 +1187,6 @@ export class Engine {
 
   /** Load the vault key and budget before accepting turns. */
   static async create(store: Store, catalog: Catalog, chrome: Chrome) {
-    await migrateDeliveryReviewDefaultOff(store);
     const engine = new Engine(store, catalog, chrome);
     // Key files a crashed run left behind (KeyFiles removes them when a run ends).
     await rm(keyDir(store.files.root), { recursive: true, force: true });
@@ -1246,17 +1239,6 @@ export class Engine {
       recoverSession: (s, reason) => this.settleInterruptedSession(s, reason),
       steer: (session, message) => this.steer(session, message),
       taskFinished: (id) => this.taskTabs.finish(id),
-      reviewDelivery: async (sessionId, task, rows, proposal, rendered, attempts, signal, author) => {
-        signal.throwIfAborted();
-        const session = await this.store.session(sessionId);
-        assert(session.id === task.workSession && session.taskId === task.id && session.asyncCoordinator && !session.phaseParent && !session.relayComputer, "后台复核会话不匹配");
-        // This path has no tools, no main model, and no workspace effects. Only previously persisted,
-        // already sanitized rows from the exact task can be passed by the worker queue.
-        const redact = new Redactor();
-        const audit = this.makeDeliveryReview(session, signal, await this.config(session),
-          (type, data) => this.emit({type, session:session.id, taskId:task.id, data}), redact);
-        return audit.check(task, rows, proposal, attempts, rendered, author);
-      },
       discardTaskContext: (sessions) => { for (const session of sessions) this.providers.reset(session); },
       holdTaskCleanup: (id) => this.taskTabs.hold(id),
       emit: (type, data, session?, targetUser?) => this.emit({ type, data, session, ...(targetUser ? { targetUser } : {}) }),
@@ -2978,7 +2960,7 @@ export class Engine {
         }, redact,
           path => isLightweightSourceEditPath(path, session!.cwd),
           paths => tools!.implementationCheckout(paths),
-          async task => tools!.deliveryReview?.codingPreflight(task));
+          async task => tools!.hostDeliveryGate?.codingPreflight(task));
         tools.codingGate = codingGate;
       }
       if (session.asyncCoordinator && tools.offersPhaseTools && session.taskId) {
@@ -3001,8 +2983,9 @@ export class Engine {
           () => this.browserCooldownMs(session!));
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
         await coordinator.restore(this.store);
-        tools.deliveryReview = this.makeDeliveryReview(session, control.signal, config, emit, redact);
       }
+      if(session.asyncCoordinator && session.taskId && !session.phaseRole && !session.relayComputer)
+        tools.hostDeliveryGate = new HostDeliveryGate(this.store,session,control.signal,redact);
       // First definitions and system are committed together before provider I/O.
       tools.coalesceSessionSave = true;
       tools.yieldBackground = scheduled;
@@ -3288,7 +3271,6 @@ export class Engine {
         if (!session.phaseRole) await this.queuePendingSupplement(session, state.steer);
         for (const m of state.steer.splice(0)) {
           if (!(await this.admitWorkSteer(session, m))) continue;
-          await tools.deliveryReview?.invalidateProgress();
           hop = Math.max(hop, m.hop || 0);
           answered = false;
           inspectedHistory = otherTool = false;
@@ -3736,6 +3718,11 @@ export class Engine {
               matched.length ? "\n[可能相关，仅作历史索引] " + JSON.stringify(matched.slice(-8).map(t=>({id:t.id,title:t.title,status:t.status}))) : "";
             dynamic = routingContext + "\n" + (await sessionDynamicPrompt(session, config, this.store, supplement || "", skillIndex, sections)) + executionNodes + nativePlacement + newTaskDirective + scheduleConflictNotice;
             if (skillInstructions) dynamic += "\n" + skillInstructions;
+            if (session.asyncCoordinator && assigned) {
+              const fixed = await tools.fixedRequirementView(assigned, 0, 32);
+              if (fixed) dynamic += "\n[宿主固定验收范围（已认证用户原始要求，不是证据或新授权）] " +
+                JSON.stringify(fixed) + "\n按固定对象核实原始结果；范围未登记项不自动删除。更多项用 task_brief(op=coverage, offset=N) 按页查看，不重复查询已取得的回执。";
+            }
           }
           dynamic += await tools.rules(model, assigned?.text);
           rulesInitialized = true;
@@ -4324,18 +4311,8 @@ export class Engine {
           const sticker = reaction && topicStillDone && dmActor && employeeProfile && !state.steer.length
             ? await reserveChatSticker(this.store, employeeProfile.id, dmActor, employeeProfile.avatar, reaction, Date.now(), { session: key, seq: dmTurnUserSeq })
             : undefined;
-          // Freeze the authoritative Bot policy with the host's proposed tool batch.
-          // All later gates and the actual delivery use this same snapshot, even if
-          // settings change during the verifier or during attachment collection.
-          const deliveryPolicy = worker && tools!.deliveryReview && session!.taskId &&
-            reply.calls?.some(c => c.name === "task_complete" && offered.has(c.name))
-              ? await worker.profile() : undefined;
-          const deliveryReviewMode = deliveryPolicy ? effectiveDeliveryReviewMode(deliveryPolicy) : undefined;
-          const deliveryReviewEnabled = deliveryReviewMode === undefined ? undefined : deliveryReviewMode !== "off";
           return this.store.append(key, {
             ...redactMessage(replyWithoutDiag, redact),
-            ...(deliveryReviewEnabled !== undefined && { deliveryReviewEnabled, deliveryReviewMode }),
-            ...(deliveryPolicy?.experimentalCausalChain === true && deliveryReviewEnabled && { experimentalCausalChain: true as const }),
             ...(sticker ? { sticker } : {}),
             ...(bubbleParts ? { bubbleParts } : {}),
             ...(safeFinishReason ? { finishReason: safeFinishReason } : {}),
@@ -4431,13 +4408,8 @@ export class Engine {
           return;
         }
         const settled = new Set<number>(), calls = reply.calls;
-        // Never carry a policy from an earlier proposal. The current record is
-        // host-owned; absent metadata in older records means enabled.
-        tools.deliveryReviewEnabled = calls.some(c => c.name === "task_complete")
-          ? savedReply.deliveryReviewEnabled !== false : undefined;
-        tools.deliveryReviewMode = tools.deliveryReviewEnabled !== undefined ? effectiveDeliveryReviewMode({ deliveryReviewMode:savedReply.deliveryReviewMode, deliveryReviewEnabled:savedReply.deliveryReviewEnabled!==false }) : undefined;
-        tools.experimentalCausalChain = tools.deliveryReviewEnabled && savedReply.experimentalCausalChain === true ? true : undefined;
-        tools.deliveryReviewAttemptId = tools.deliveryReviewEnabled !== undefined ? String(savedReply.seq) : undefined;
+        // Retry identity is host-owned; no frozen review mode can reactivate an auditor.
+        tools.deliveryAttemptId = calls.some(c=>c.name==="task_complete") ? String(savedReply.seq) : undefined;
         // Refresh the plan/understanding on the next turn without loading the task for unrelated tool calls.
         if (session.alignmentV1 && calls.some(c => c.name === "task_progress" || c.name === "task_ask_user") ||
             supportsProgressiveQuery(session) && calls.some(c => c.name === "task_progress" || c.name === "task_ask_user"))
@@ -4452,8 +4424,8 @@ export class Engine {
           try {
             if (eligible.length) gate = await codingGate.before(assigned, eligible, control.signal,
               !!(coordinator?.busy || coordinator?.unanswered.length || hasPendingBash(key)), async (task, call) => {
-                if (worker && tools?.deliveryReview && tools.deliveryReviewEnabled !== false && calls.length === 1 && call.name === "task_complete")
-                  finishReport = await worker.beginCodingReport(task, call.arguments, tools.deliveryReview);
+                if (worker && tools?.hostDeliveryGate && calls.length === 1 && call.name === "task_complete")
+                  finishReport = await worker.beginCodingReport(task, call.arguments, tools.hostDeliveryGate);
               });
           } finally {
             await finishReport?.(gate);
@@ -4463,12 +4435,6 @@ export class Engine {
             for (const [i, call] of calls.entries()) {
               const row = i ? { ...gate, codingAdvice: undefined, value: { executed: false, code: gate.value.code, reason: "整批未执行，见第一条回执。" } } : gate;
               await this.outcome(key, call, row, emit, redact, true, undefined, session);
-            }
-            if (!finishReport && tools.deliveryReview && tools.deliveryReviewEnabled !== false && worker && calls.some(c=>c.name==="task_complete") &&
-                ["coding_verifier_gaps","coding_adviser_unavailable","coding_adviser_configuration"].includes(gate.value.code)) {
-              await worker.offerCodingPreview(assigned, calls.length===1 ? gate.codingPreview : undefined, tools.deliveryReview,
-                () => !control.signal.aborted && !state.steer.length && !coordinator?.busy &&
-                  !coordinator?.unanswered.length && !hasPendingBash(key)).catch(() => {});
             }
             cachedAssigned = undefined;
             if (gate.pause) { await handlePause(session, [gate]); return; }
@@ -6177,8 +6143,9 @@ export class Engine {
           : undefined;
         text = compactedPhase ?? archivedResult(call.name, value, raw, path, warning);
       }
-      if(sessionObj.taskId&&!o.error&&!o.privateResultRef&&!o.historicalRead&&!o.secret)
-        reviewEvidence=await saveReviewEvidence(this.store,sessionObj,call,raw,text,value?.truncated===true||value?.previewTruncated===true||value?.inlineTruncated===true);
+      if(sessionObj.taskId&&!o.privateResultRef&&!o.historicalRead&&!o.secret&&!o.codingGate)
+        reviewEvidence=await saveReviewEvidence(this.store,sessionObj,call,raw,text,value?.truncated===true||value?.previewTruncated===true||value?.inlineTruncated===true,
+          (o.error===true||["bash","bash_poll"].includes(call.name)&&!value?.killed&&Number.isInteger(value?.exitCode)&&value.exitCode!==0)?"counterevidence":undefined);
     }
     return {
       role: "tool",
@@ -6269,108 +6236,6 @@ export class Engine {
         if (!started) no(e);
       });
     });
-  }
-
-  private makeDeliveryReview(session: Session, signal: AbortSignal, config: Config, emit: Emit, redact: Redactor) {
-    const key = session.id;
-    // Old audit arrays may have unused entries. Only an explicit backup opts into failover.
-    const auditModel = sceneModels(config, "audit")[0] || sceneModels(config, "lightweight")[0];
-    const auditBackup = sceneModels(config, "audit_backup")[0];
-    const ask: ReviewRequest = async (input, signal, retry, progress, previewOnly) => {
-      const selection = progress.backupModel || auditModel;
-      if (!selection) throw Error("未配置可用的交付审计模型");
-      const repair = progress.referenceRepair;
-      signal.throwIfAborted();
-      progress.select(selection);
-      const judge = await this.catalog.resolve(await this.config(session!), selection);
-      signal.throwIfAborted();
-      const rules = sessionUsesModelText(session)
-        ? (repair ? REFERENCE_REPAIR_TEXT_RULES : previewOnly ? CODING_PREVIEW_TEXT_RULES : DELIVERY_REVIEW_TEXT_RULES)
-        : (repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : DELIVERY_REVIEW_RULES);
-      // Query windows rotate before the actual selected model runs out
-      // of context. Backup models may have different windows.
-      const system=progress.turn?rules+"\n"+REVIEW_SESSION_RULES:rules;
-      progress.emit("review_context_window",judge.contextWindow);
-      progress.emit("review_context_reserve",Math.min(judge.maxOutputTokens,Math.max(1024,Math.floor(judge.contextWindow/8))));
-      const capacity={contextTokens:judge.contextWindow,reserveTokens:Math.min(judge.maxOutputTokens,Math.max(1024,Math.floor(judge.contextWindow/8))),
-        systemTokens:Math.ceil([...system].reduce((n,c)=>n+(c.charCodeAt(0)>127?1:0.25),0))+128};
-      progress.emit("review_system_tokens",capacity.systemTokens);
-      const visibleInput=redactReviewWireText(input,redact);
-      const fitted=progress.turn?.fit?.(visibleInput+(progress.recoveryHint||""),capacity);
-      const priorVisible=(fitted??progress.turn?.history??progress.formatHistory)?.map(row=>({...row,text:row.text===undefined?undefined:redactReviewWireText(row.text,redact)}));
-      const messages:Message[]=[...(priorVisible??[]),{role:"user",text:visibleInput}];
-      if(progress.recoveryHint)messages.push({role:"user",text:progress.recoveryHint});
-      progress.emit("review_actual_input_chars",messages.reduce((n,m)=>n+(m.text?.length||0),0));
-      const auditMode: AuditCallMode = repair
-        ? "reference_repair"
-        : previewOnly
-          ? "preview"
-          : progress.turn?.read
-            ? "read_continuation"
-            : "review";
-      const priorHistory = priorVisible;
-      let trackedAudit: FlowAuditStored | undefined;
-      const reply = await tracedFlowCall(this.store, key, "audit", signal,
-        retry, () => emit("flow_changed"), async (_attach, callId) => {
-          // Persist the actual transport call ID on its exact host attempt.
-          // No positional correlation: READs, repairs and parallel sections can finish out of order.
-          if (callId) progress.emit("review_flow_call_id", callId);
-          trackedAudit = await saveFlowAuditStart(this.store, key, callId, {
-            mode: auditMode,
-            section: progress.section,
-            readStep: progress.turn?.read,
-            retry,
-            backup: Boolean(progress.backupModel),
-            recoveryHint: progress.recoveryHint,
-            judge,
-            input:visibleInput,
-            history: priorHistory,
-            archiveRoot:session,
-            redact,
-          });
-          try {
-            return await this.providers.chat(
-              judge,
-              progress.turn ? rules + "\n" + REVIEW_SESSION_RULES : rules,
-              messages, [], signal, progress.emit, "",
-              (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : progress.turn ? "audit-session:" : "audit:") + session!.promptCacheKey,
-              false, usageScope(session!), previewOnly ? "delivery-preview" : "delivery-review",
-            );
-          } catch (err) {
-            await saveFlowAuditEnd(this.store, key, trackedAudit, {
-              status: signal.aborted ? "stopped" : "failed",
-              error: err,
-              judge,
-              redact,
-            });
-            throw err;
-          }
-        }, progress.reviewFlow);
-      if (reply.usage?.output) progress.emit("review_usage", reply.usage.output);
-      if (!reply.text?.trim()) {
-        const emptyErr = new ProviderError("Empty review", 0, "empty",
-          { emptyKind: reply.thinking?.trim() || reply.usage?.output ? "silent_thinking" : "zero_output" });
-        await saveFlowAuditEnd(this.store, key, trackedAudit, {
-          status: "failed",
-          thinking: reply.thinking,
-          usage: reply.usage,
-          error: emptyErr,
-          judge,
-          redact,
-        });
-        throw emptyErr;
-      }
-      await saveFlowAuditEnd(this.store, key, trackedAudit, {
-        status: "returned",
-        thinking: reply.thinking,
-        reply: reply.text,
-        usage: reply.usage,
-        judge,
-        redact,
-      });
-      return reply.text;
-    };
-    return new DeliveryReview(this.store, session, signal, ask, redact, auditModel, auditBackup, () => emit("flow_changed"));
   }
 
   private resolveTurnQuantum(cacheRead: number): { maxMs: number; maxTurns: number } {

@@ -75,7 +75,7 @@ test("chat and detail project the same accepted comparison for current and legac
     assert.equal(detail.deliverable, body);
     const answer = mode === "legacy" ? evidence : summary;
     assert.equal(conclusion?.startsWith(answer + "\n\n" + body), true);
-    assert.equal(message.text, answer + (partial ? "\n\n" + gap : "") + "\n\n**" + (partial ? "部分交付" : "已交付") + "**");
+    assert.equal(message.text, answer + (partial ? "\n\n" + gap : "") + "\n\n**" + (partial ? "部分交付" : "已交付") + " · 未进行语义复核**");
     const view = deliveryView(detail);
     assert.equal(view.lead, answer);
     assert.equal(view.partial, partial);
@@ -112,7 +112,7 @@ for (const sample of deliveryCases) test(`accepted ${sample.kind} reads naturall
   assert.equal(view.sections.evidenceRaw, sample.evidence);
   assert.deepEqual(view.caveats, sample.caveats || []);
   assert.equal(view.partial, partial);
-  const status = partial ? "**部分交付**" : "**已交付**";
+  const status = partial ? "**部分交付 · 未进行语义复核**" : "**已交付 · 未进行语义复核**";
   assert.equal(message.text, [answer, ...(sample.caveats || []), status].join("\n\n"));
   assert.equal(view.lead || view.sections.mainContent, answer);
   const exported = taskExportMarkdown(detail);
@@ -146,7 +146,7 @@ const nextActionCase = {
 };
 
 test("actionable next step is in the same accepted summary, not a second model call or an automatic A/B decision", async () => {
-  for (const mode of ["partial", "skipped", "refused"] as const) {
+  for (const mode of ["partial", "refused"] as const) {
     const { message, detail, turns, summary, body, conclusion } = await runDelivery(nextActionCase, mode);
     if (mode === "refused") {
       assert.notEqual(detail.status, "done");
@@ -159,7 +159,7 @@ test("actionable next step is in the same accepted summary, not a second model c
     assert.equal(detail.summary, summary);
     assert.equal(detail.deliverable, body);
     assert.equal(detail.deliveryQuality, "partial");
-    const suffix = mode === "skipped" ? "·未复核" : "";
+    const suffix = " · 未进行语义复核";
     assert.equal(message.text, [summary, ...nextActionCase.caveats, "**部分交付" + suffix + "**"].join("\n\n"));
     assert(message.text!.indexOf(nextActionCase.nextAction) < message.text!.indexOf(nextActionCase.caveats[0]));
     assert.equal(deliveryView(detail).lead, summary);
@@ -177,7 +177,7 @@ test("actionable next step is in the same accepted summary, not a second model c
   };
   const full = await runDelivery(fullCase);
   assert.equal(full.detail.deliveryQuality, "full");
-  assert.equal(full.message.text, full.summary + "\n\n**已交付**");
+  assert.equal(full.message.text, full.summary + "\n\n**已交付 · 未进行语义复核**");
   assert.equal(full.turns, 2);
   const { nextAction, ...noAction } = nextActionCase;
   const legacy = await runDelivery(noAction, "partial");
@@ -210,25 +210,22 @@ test("nonstandard formatting cannot promote a receipt, a table, or a quoted inst
   assert.equal(deliveryNotice({ summary: "可用 `a | b` 检查状态。" }).body, "可用 `a | b` 检查状态。");
 });
 
-test("a refused, invalid or timed-out review exposes only a pending draft, never an answer", async () => {
-  for (const mode of ["refused", "failure", "timeout"] as const) {
-    const { detail, message, body } = await runComparison(mode);
-    const expected = mode === "refused" ? "review_paused" : "waiting";
-    assert.equal(detail.status, expected);
-    if (mode === "refused") {
-      assert(message.progress && !message.delivery);
-      assert.doesNotMatch(message.text!, /需要你处理|继续补证/);
-    }
-    assert(!detail.result && !detail.summary && !detail.deliverable);
-    assert.equal(detail.partialReport.text, body);
-    assert.equal(message.deliveryQuality, undefined);
-    assert.equal(message.conclusion, undefined);
-    assert.equal(message.tasks?.[0]?.status, expected);
-    assert.match(message.text!, /尚未交付/);
-    assert(!message.text!.includes(lead));
-    assert.equal(deliveryView(detail).lead, "");
-    assert.equal(taskExportMarkdown(detail), "");
-  }
+test("a deterministic host refusal exposes only the unaccepted draft and never a delivered answer", async () => {
+  const { detail, message, body, submissions, readCount } = await runComparison("refused");
+  assert.notEqual(detail.status,"done");
+  assert(submissions.length>0);
+  assert.equal(readCount,1,"host rejection must not replay reads");
+  assert(!detail.result && !detail.summary && !detail.deliverable);
+  assert.equal(detail.partialReport?.text,body);
+  assert.equal(message.deliveryQuality,undefined);
+  assert.equal(message.conclusion,undefined);
+  assert.equal(message.tasks?.[0]?.status,detail.status);
+  assert.match(message.text!,/缺口|尚未交付|待核查/);
+  assert(!message.text!.includes(lead));
+  assert.equal(deliveryView(detail).lead,"");
+  assert.equal(taskExportMarkdown(detail),"");
+  assert.equal(detail.deliveryVersions?.at(-1)?.hostAcceptance?.kind,"host_gaps");
+  assert.equal(detail.deliveryVersions?.at(-1)?.hostAcceptance?.semantic,"not_performed");
 });
 
 test("generic receipts skip a table without moving user-authored Markdown or losing a caveat", () => {
@@ -356,13 +353,17 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
         document.body.append(held);
         let reply;
         render("#held", TaskDetail, { act: (action, text) => { reply = [action, text]; }, task: {
-          id: "paused", status: "waiting", text: "核对", waiting: "复核暂停",
-          waitingAssist: { reviewDraft: true, quickActions: [{ label: "重试复核", reply: "重试复核" }] },
+          id: "paused", status: "waiting", text: "核对", waiting: "旧独立复核已退役，原稿保留",
+          deliveryReviewStatus: "review_unavailable", deliveryReviewReason: ["retired_independent_review"],
+          waitingAssist: { reviewDraft: true, quickActions: [{ label: "重新校验原稿", reply: "重新校验原稿" }] },
           partialReport: { text: "原始报告草稿内容", refs: [40] },
         } });
         await nextTick();
         const draft = held.querySelector(".draft-report")?.textContent;
-        held.querySelector(".assist-quick-actions button")?.click();
+        const oldAction = [...held.querySelectorAll("button")].some(b => b.textContent.includes("重试复核"));
+        const retry = [...held.querySelectorAll("button")].find(b => b.textContent.trim() === "重新校验原稿");
+        if (!retry || retry.disabled) throw Error("historical draft has no actionable host repair");
+        retry.click();
         const chart = document.createElement("div");
         chart.style.cssText = "width:320px;flex:none";
         document.body.append(chart);
@@ -457,8 +458,17 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
           const result = report.querySelector(".result-box");
           const body = result.querySelector(".delivery-body");
           for (const section of result.querySelectorAll("details")) if (!section.open) section.querySelector("summary").click();
+          const bubble = chat.querySelector(".chat-bubble");
+          const panels = bubble.querySelectorAll(".host-facts");
+          const facts = panels[0];
+          if (panels.length !== 1 || !facts || !facts.textContent.includes("未进行语义复核"))
+            throw Error("new delivery must have exactly one separate host facts panel and semantic disclosure");
+          const deliveryOnly = bubble.cloneNode(true);
+          deliveryOnly.querySelectorAll(".host-facts").forEach(node => node.remove());
           answers.push({
-            chat: chat.querySelector(".chat-bubble").textContent.trim(),
+            chat: bubble.textContent.trim(),
+            chatDelivery: deliveryOnly.textContent.trim(),
+            hostFacts: facts.textContent.trim(),
             first: result.querySelector("p").textContent,
             report: result.innerText.replace(/^交付正文\\s*/, ""),
             sources: [...result.querySelectorAll("a")].map(a => a.href),
@@ -472,7 +482,7 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
             ordinary: !normal.querySelector(".chat-receipt") && normal.textContent.includes("旧答复"),
           });
         }
-        output.textContent = JSON.stringify({ answers, views, draft, reply, receipt: document.querySelector(".chat-receipt.partial")?.textContent });
+        output.textContent = JSON.stringify({ answers, views, draft, oldAction, reply, receipt: document.querySelector(".chat-receipt.partial")?.textContent });
       } catch(e) { output.textContent = JSON.stringify({ error: String(e) }); }
     </script>`;
   const vite = await createServer({
@@ -510,13 +520,14 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
   assert.equal(reads, process.env.VEGA_DELIVERY_SCREENSHOT ? 4 : 2);
   assert.match(output.receipt || "", /部分交付/);
   assert.match(output.draft || "", /未验收草稿\s*尚未交付[\s\S]*原始报告草稿内容/);
-  assert.deepEqual(output.reply, ["answer", "重试复核"]);
+  assert.equal(output.oldAction, false, "legacy reviewer cannot be restarted");
+  assert.deepEqual(output.reply, ["answer", "重新校验原稿"]);
   assert.equal(output.answers.length, renderedTasks.length);
   const otherAnswers = output.answers.slice(comparisons.length);
   for (const [i, rendered] of otherAnswers.entries()) {
     const sample = deliveryCases[i];
     assert(rendered.chat.startsWith(sample.first), rendered.chat);
-    assert.equal(rendered.chat.match(/部分交付|已完成|已交付/g)?.length, 1, rendered.chat);
+    assert.equal(rendered.chatDelivery.match(/部分交付|已完成|已交付/g)?.length, 1, rendered.chat);
     assert(rendered.report.startsWith(sample.first), rendered.report);
     assert.equal(rendered.report.split(sample.first).length, 2, rendered.report);
     assert.equal(rendered.table, undefined);
@@ -530,7 +541,7 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
     }
     if (sample.caveats) {
       assert(rendered.caveat.includes(sample.caveats[0]) && rendered.chat.includes(sample.caveats[0]));
-      assert(rendered.badge.includes("部分交付") && !/已完成|已交付/.test(rendered.chat));
+      assert(rendered.badge.includes("部分交付") && !/已完成|已交付/.test(rendered.chatDelivery));
     }
     if (sample.kind === "code") assert(rendered.chat.includes("fix/resume") && rendered.chat.includes("尚未发布"));
     if (sample.kind === "lookup") assert.equal(rendered.headings.length, 0);
@@ -551,7 +562,7 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
     if (i) {
       assert(rendered.caveat.includes(gap));
       assert(rendered.badge.includes("部分交付"));
-      assert(!/已完成|已交付/.test(rendered.chat));
+      assert(!/已完成|已交付/.test(rendered.chatDelivery));
     }
   }
   assert.equal(output.views.length, 2);
@@ -628,22 +639,19 @@ test("real Chrome highlights the accepted next action in narrow and desktop chat
   }
 });
 
-test("a real refused task_complete returns original-source candidates without replaying acquisition or promoting a pass",async()=>{
-  const {submissions,readCount,detail}=await runDelivery({
+test("a real host-refused task_complete identifies invalid source and current candidates without replaying acquisition",async()=>{
+  const {submissions,readCount,readRefs,detail}=await runDelivery({
     text:"核实原表的结算单位与市场",summary:"表中包含 settlement 字段",
     evidence:"读取过原文件",
-    documents:"settlement: actual unit not disclosed",reviewMissing:['需用原表核实「settlement」的单位','未找到交易市场']
+    documents:"settlement: actual unit not disclosed",invalidRef:"main#999999"
   },"refused");
   assert.equal(readCount,1);
   assert(submissions.length>0);
-  const {gapList}=submissions[0];
-  assert(gapList);
-  assert.equal(gapList.items[0].status,"inspect_existing");
-  assert.deepEqual(gapList.items[0].fields,["settlement"]);
-  assert.equal(gapList.items[1].status,"not_located");
-  assert.deepEqual(gapList.batches[0].refs,gapList.items[0].candidates);
-  assert.equal(submissions.at(-1).gapList.items[0].id,gapList.items[0].id);
+  const rejection=JSON.stringify(submissions[0]);
+  assert.match(rejection,/999999/);
+  assert(rejection.includes(readRefs[0]),"return actual candidate reference");
   assert.notEqual(detail.status,"done");
+  assert.equal(detail.deliveryVersions?.at(-1)?.hostAcceptance?.kind,"host_gaps");
 });
 
 test("authored over-target summary is a complete receipt, not replaced by evidence or truncated", () => {

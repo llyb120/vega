@@ -1,6 +1,6 @@
 <script setup vapor>
 import { computed, onBeforeUnmount, ref, watch } from "vue";
-import { deliveryVersionKindLabel, deliveryVersionStatusLabel, isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
+import { deliveryVersionKindLabel, deliveryVersionStatusLabel, displayDeliveryVersionStatusLabel, isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 import { canPreviewHtml, deliveryVersionPath, exportTitleOf } from "./export-meta.js";
 import { filesArchiveBase } from "./markdown.js";
 import { previewHtml } from "./html-preview.js";
@@ -18,8 +18,11 @@ const label = computed(() => {
   const v = props.version;
   if (!v) return props.draft?.version ? "阶段稿 · 待确认" : "草稿 · 未验收";
   const name = "V" + v.number + " " + deliveryVersionKindLabel(v.number, v.status);
-  return name + " · " + deliveryVersionStatusLabel(v.status) +
-    (isFinalDeliveryVersionStatus(v.status) ? "" : " · 未验收");
+  const state = v.hostAcceptance || v.status === "reviewing"
+    ? displayDeliveryVersionStatusLabel(v) : deliveryVersionStatusLabel(v.status);
+  const semantic = v.hostAcceptance?.semantic === "not_performed" && !state.includes("未进行语义复核") ? " · 未进行语义复核" : "";
+  return name + " · " + state + semantic +
+    (isFinalDeliveryVersionStatus(v.status) || state.includes("未验收") ? "" : " · 未验收");
 });
 let pending;
 function reset() {

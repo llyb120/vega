@@ -85,7 +85,7 @@ const wait=async (fn,label,ms=9000)=>{const until=Date.now()+ms;while(Date.now()
  history.replaceState(null,'','/employees/'+bot);
  const app=createVaporApp(App);app.mount('#app');
  const node=await wait(()=>[...document.querySelectorAll('.chat-main .chat-message')].find(m=>m.textContent.includes(${JSON.stringify(conclusion)})),'real archived V1 receipt missing');
- check(node.textContent.includes(${JSON.stringify(action)})&&node.textContent.includes('未复核'),'action or skipped status absent');
+ check(node.textContent.includes(${JSON.stringify(action)})&&node.textContent.includes('未进行语义复核'),'action or host semantic status absent');
  check(!node.textContent.includes(${JSON.stringify(EMPTY_DELIVERY_RECEIPT)})&&!node.textContent.includes('详细核查输出'),'fallback/raw-report leaked');
  check(node.querySelector('.chat-version-link')?.textContent.includes('查看第 1 版'),'exact first-version link missing');
  check(node.scrollWidth<=node.clientWidth+2,'receipt exceeds chat width');
@@ -138,7 +138,7 @@ test("actual SQLite Engine redo, authenticated HTTP projection and App show miss
   await post("/auth/setup",{setupToken:env.VEGA_TOKEN,username:"owner-receipts",password:"fixture-receipts-password"});
   const bot=await post("/employees",{name:"交付测试",cwd:dir});
   const emp=await engine.employee.for(bot.id), profile=await emp.profile();
-  assert.equal(profile.deliveryReviewEnabled,false);
+  assert.equal(profile.deliveryReviewEnabled,undefined);assert.equal(profile.deliveryReviewMode,undefined);
   const chat=await emp.chat(profile.ownerId);
   const observation=join(dir,"observations.txt");await writeFile(observation,conclusion+"\n"+action);
   const allTurns:number[]=[];
@@ -147,7 +147,7 @@ test("actual SQLite Engine redo, authenticated HTTP projection and App show miss
     const id=result.value.id;
     let turns=0;
     engine.providers.chat=async(model,_system,_rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
-      assert.notEqual(scene,"delivery-review","review OFF must not call a second model");
+      assert.notEqual(scene,"delivery-review","host acceptance must not invoke an independent reviewer");
       if(++turns===1)return {role:"assistant",model:model.selection,calls:[{id:"read"+id,name:"read",arguments:{path:observation}}]};
       assert.equal(turns,2,"no artificial summary repair or replay");
       return {role:"assistant",model:model.selection,text:body,calls:[{id:"complete"+id,name:"task_complete",arguments:{
@@ -157,7 +157,7 @@ test("actual SQLite Engine redo, authenticated HTTP projection and App show miss
     await emp.update(s=>{emp.task(s,id).status="running";});
     emp.busy.set(id,{session:"",computer:false});await emp.run(emp.task(await emp.state(),id));
     const detail=(await emp.taskDetail(id))!;
-    assert.equal(detail.status,"done");assert.equal(detail.deliveryReviewStatus,"skipped_by_setting");
+    assert.equal(detail.status,"done");assert.equal(detail.deliveryReviewStatus,"host_checked");assert.equal(detail.hostAcceptance?.semantic,"not_performed");
     assert.equal(detail.deliverable,body);assert.equal(turns,2);allTurns.push(turns);
     const row=(await store.messages(chat.id)).findLast(m=>m.tasks?.[0]?.id===id&&m.delivery)!;
     assert(row&&row.taskNoticeId&&row.deliveryVersion);
@@ -176,9 +176,9 @@ test("actual SQLite Engine redo, authenticated HTTP projection and App show miss
   assert(taskExportMarkdown(redo.detail).includes(report));
   const version=redo.row.deliveryVersion!, original=(await readDeliveryVersion(store,bot.id,redo.detail,version.id))!;
   assert("text" in original&&original.text.includes(report));
-  // Emulate an existing pre-upgrade host publication, keeping its real exact
+  // Emulate a status-only host publication, keeping its real exact
   // immutable delivery snapshot, notice, frame, and review status.
-  const placeholder=EMPTY_DELIVERY_RECEIPT+"\n\n**已交付·未复核**";
+  const placeholder=EMPTY_DELIVERY_RECEIPT+"\n\n**已交付 · 未进行语义复核**";
   await store.upsertTaskNotice(chat.id,redo.row.taskNoticeId!,existing=>({...existing!,text:placeholder}));
   await store.append(chat.id,{role:"assistant",text:"普通沟通原文保持"});
   const raw=await store.messages(chat.id);
@@ -187,7 +187,7 @@ test("actual SQLite Engine redo, authenticated HTTP projection and App show miss
   const projected=page.messages.find((m:Message)=>m.seq===redo.row.seq);
   assert(projected.text.includes(conclusion)&&projected.text.includes(action),JSON.stringify(projected));
   assert.equal(projected.deliveryVersion.id,version.id);
-  assert.equal(projected.deliveryReviewStatus,"skipped_by_setting");
+  assert.equal(projected.deliveryReviewStatus,"host_checked");assert.equal(projected.deliveryVersion.hostAcceptance?.digest,version.hostAcceptance?.digest);
   assert.equal(JSON.stringify(await store.messages(chat.id)),before,"history/model cache is immutable");
   assert.equal(raw.find(r=>r.seq===redo.row.seq)!.text,placeholder);
   const folded=foldChatVersionCards(page.messages) as any[];

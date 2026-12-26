@@ -1,7 +1,6 @@
 <script setup vapor>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
-import { effectiveDeliveryReviewMode } from "../../shared/delivery-review-mode";
 import EmployeeAvatarPicker from "./EmployeeAvatarPicker.vue";
 import {
   DEFAULT_SLEEP_SCHEDULE,
@@ -26,18 +25,6 @@ let lastSyncedAlignment = false;
 const experimentalProgressiveQuery = ref(false);
 const progressiveEnabled = (emp) => emp?.experimentalProgressiveQuery === true;
 let lastSyncedProgressive = false;
-const experimentalCausalChain = ref(false);
-const causalEnabled = (emp) => emp?.experimentalCausalChain === true;
-let lastSyncedCausal = false;
-const deliveryReviewMode = ref("off");
-const reviewMode = effectiveDeliveryReviewMode;
-let lastSyncedReview = "off";
-const canEditReview = computed(() => props.employee?.mine !== false && props.employee?.canManage !== false && !props.employee?.readOnly);
-const reviewModes = [
-  { id: "strict", label: "严格复核", hint: "保持原有流程，交付前由独立 AI 复核。" },
-  { id: "auto", label: "智能复核", hint: "根据任务风险选择程序校验、低风险跳过或独立复核；适合的任务先展示未验收草稿，再后台复核。" },
-  { id: "off", label: "关闭 AI 复核（默认）", hint: "跳过独立模型复核，结果会明确标记未复核。" },
-];
 const draftName = ref("");
 const draftInstruction = ref("");
 const leaveConfirm = ref(false);
@@ -71,10 +58,6 @@ function syncFromProp() {
   experimentalAlignment.value = lastSyncedAlignment;
   lastSyncedProgressive = progressiveEnabled(props.employee);
   experimentalProgressiveQuery.value = lastSyncedProgressive;
-  lastSyncedCausal = causalEnabled(props.employee);
-  experimentalCausalChain.value = lastSyncedCausal;
-  lastSyncedReview = reviewMode(props.employee);
-  deliveryReviewMode.value = lastSyncedReview;
   draftName.value = props.employee?.name ?? "";
   draftInstruction.value = props.employee?.instruction ?? "";
   leaveConfirm.value = false;
@@ -91,8 +74,6 @@ function syncSleepScheduleFromProp() {
 const dirty = computed(() =>
   experimentalAlignment.value !== alignmentEnabled(props.employee) ||
   experimentalProgressiveQuery.value !== progressiveEnabled(props.employee) ||
-  (canEditReview.value && experimentalCausalChain.value !== causalEnabled(props.employee)) ||
-  (canEditReview.value && deliveryReviewMode.value !== reviewMode(props.employee)) ||
   draftName.value !== (props.employee?.name ?? "") ||
   draftInstruction.value !== (props.employee?.instruction ?? ""),
 );
@@ -194,7 +175,7 @@ watch(() => props.employee?.id, () => {
 }, { immediate: true });
 
 watch(
-  () => [props.employee, props.employee?.name, props.employee?.instruction, props.employee?.experimentalAlignment, props.employee?.experimentalProgressiveQuery, props.employee?.experimentalCausalChain, props.employee?.deliveryReviewEnabled, props.employee?.deliveryReviewMode],
+  () => [props.employee, props.employee?.name, props.employee?.instruction, props.employee?.experimentalAlignment, props.employee?.experimentalProgressiveQuery],
   ([emp]) => {
     if ((savedRef && emp !== savedRef) || !dirty.value) {
       savedRef = null;
@@ -207,10 +188,6 @@ watch(
     lastSyncedAlignment = alignmentEnabled(emp);
     if (experimentalProgressiveQuery.value === lastSyncedProgressive) experimentalProgressiveQuery.value = progressiveEnabled(emp);
     lastSyncedProgressive = progressiveEnabled(emp);
-    if (experimentalCausalChain.value === lastSyncedCausal) experimentalCausalChain.value = causalEnabled(emp);
-    lastSyncedCausal = causalEnabled(emp);
-    if (deliveryReviewMode.value === lastSyncedReview) deliveryReviewMode.value = reviewMode(emp);
-    lastSyncedReview = reviewMode(emp);
   },
 );
 
@@ -246,10 +223,6 @@ function onSave() {
     payload.experimentalAlignment = experimentalAlignment.value;
   if (experimentalProgressiveQuery.value !== progressiveEnabled(props.employee))
     payload.experimentalProgressiveQuery = experimentalProgressiveQuery.value;
-  if (canEditReview.value && experimentalCausalChain.value !== causalEnabled(props.employee))
-    payload.experimentalCausalChain = experimentalCausalChain.value;
-  if (canEditReview.value && deliveryReviewMode.value !== reviewMode(props.employee))
-    payload.deliveryReviewMode = deliveryReviewMode.value;
   const emp = props.employee;
   const prevName = emp?.name;
   const prevInstruction = emp?.instruction;
@@ -334,23 +307,9 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
           </div>
           <div class="alignment-choice progressive-query-choice">
             <label><input type="checkbox" v-model="experimentalProgressiveQuery" :disabled="saving" /> 渐进式查询执行 <span>实验功能</span></label>
-            <p class="hint">默认关闭。能用可靠的必要证据直接回答时尽快交付；遇到明确深查需求、关键缺口或风险时在原任务中深入，不把可选建议当作硬要求。保留编码规划验证、授权及复核设置。</p>
+            <p class="hint">默认关闭。能用可靠的必要证据直接回答时尽快交付；遇到明确深查需求、关键缺口或风险时在原任务中深入，不把可选建议当作硬要求。保留编码规划验证、授权及宿主事实检查。</p>
             <p class="hint">开启后适用于新建、非定时的普通任务。关闭后从下一轮起停止实验，不改变已有历史。</p>
           </div>
-          <div v-if="canEditReview" class="alignment-choice causal-chain-choice">
-            <label><input type="checkbox" v-model="experimentalCausalChain" :disabled="saving" /> 因果链报告 <span>实验功能</span></label>
-            <p class="hint">默认关闭。开启后，送审时按当前任务帧的真实回执生成精简因果索引，方便定位证据与未确认的关联。不是验收判定，不增加执行期模型调用，也不替代原始证据。</p>
-            <p class="hint">仅在实际交付复核时生效，可在专家诊断查看；关闭 AI 复核时不增加审计请求。</p>
-          </div>
-          <fieldset v-if="canEditReview" class="alignment-choice delivery-review-choice" :disabled="saving">
-            <legend>交付复核</legend>
-            <label v-for="mode in reviewModes" :key="mode.id" class="review-mode-option" :class="{ selected: deliveryReviewMode === mode.id }">
-              <input type="radio" name="delivery-review-mode" v-model="deliveryReviewMode" :value="mode.id" />
-              <span class="review-mode-copy"><strong>{{ mode.label }}</strong><small>{{ mode.hint }}</small></span>
-            </label>
-            <p class="hint">三种模式均保留编码规划器、验证器及必要的安全、证据和确认检查。程序校验不等于 AI 复核通过。</p>
-            <p class="hint">保存后从下一次提交或重试起生效，不中断正在进行的复核。</p>
-          </fieldset>
           <div v-if="leaveConfirm" class="unsaved-bar" role="alert">
             <span>你有未保存的修改，确定放弃并返回对话？</span>
             <div class="unsaved-actions">
@@ -485,13 +444,6 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
 .alignment-choice { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
 .alignment-choice label { display:flex; align-items:center; gap:8px; cursor:pointer; font-weight:600; }
 .alignment-choice input { width:16px; height:16px; margin:0; }
-.delivery-review-choice { border:0; border-top:1px solid var(--line); margin-inline:0; padding-inline:0; min-width:0; }
-.delivery-review-choice legend { padding:0 8px 0 0; font-weight:650; }
-.delivery-review-choice .review-mode-option { display:flex; gap:10px; align-items:flex-start; padding:10px 12px; border:1px solid var(--border); border-radius:8px; margin:6px 0; min-width:0; }
-.delivery-review-choice .review-mode-option.selected { border-color:var(--accent); background:var(--accent-soft); }
-.review-mode-option input { flex:0 0 16px; margin-top:2px; }
-.review-mode-copy { flex:1; display:grid; gap:4px; min-width:0; }
-.review-mode-copy small { color:var(--text-2); font-size:12px; line-height:1.5; font-weight:400; overflow-wrap:anywhere; }
 .alignment-choice p { margin:6px 0 0; line-height:1.6; }
 .alignment-choice:not(.delivery-review-choice) label span { font-size:11px; font-weight:500; color:var(--accent); border:1px solid currentColor; border-radius:5px; padding:1px 5px; }
 .settings-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(300px, 1fr); gap: 16px; align-items: start; max-width: 1100px; }

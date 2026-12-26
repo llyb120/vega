@@ -153,6 +153,7 @@ export function isUnreadMessage(m: Partial<Message> | undefined, user: string): 
 }
 export const DYNAMIC_PROMPTS_KIND = "dynamic-prompts";
 export const TASK_BRIEF_KIND = "task_brief";
+export const taskRequirementKind = (taskId:string) => "task-requirements-v1:" + taskId;
 export const REVIEW_MEMORY_KIND = "task-review-memories";
 export const REVIEW_LEDGER_KIND = "task-review-ledger";
 export const MSG_UPDATES_KIND = "msg-updates";
@@ -1653,7 +1654,15 @@ export class Store {
       extracted.hasActiveChild,
     );
   }
-  async deleteEmployeeTask(id: string) { await this.run("DELETE FROM employee_tasks WHERE id=?", id); }
+  async deleteEmployeeTask(id: string) {
+    // The derived requirement denominator has its own per-task object kind.
+    // Delete it with the task row; historical published reports/diagnostics
+    // have independent storage and must not be swept here.
+    await this.transaction(async()=>{
+      await this.run("DELETE FROM objects WHERE kind=?",taskRequirementKind(id));
+      await this.run("DELETE FROM employee_tasks WHERE id=?",id);
+    });
+  }
   /** One task without loading the employee's others. */
   async employeeTask(id: string): Promise<{ employee: string; task: any } | undefined> {
     const row = await this.one("SELECT employee,data FROM employee_tasks WHERE id=?", id);
@@ -1733,8 +1742,17 @@ export class Store {
   async updateEmployeeRun(id: number, data: string) { await this.run("UPDATE employee_runs SET data=? WHERE id=?", data, id); }
   async deleteEmployeeRun(id: number) { await this.run("DELETE FROM employee_runs WHERE id=?", id); }
   async dropEmployeeRows(employee: string) {
-    await this.run("DELETE FROM employee_tasks WHERE employee=?", employee);
-    await this.run("DELETE FROM employee_runs WHERE employee=?", employee);
+    await this.transaction(async()=>{
+      // Enumerate only this employee's actual task IDs. No namespace prefix
+      // or wildcard grant across other employees, tasks, or archived data.
+      const ids=await this.all("SELECT id FROM employee_tasks WHERE employee=?",employee);
+      for(let i=0;i<ids.length;i+=128){
+        const kinds=ids.slice(i,i+128).map(row=>taskRequirementKind(String(row.id)));
+        await this.run("DELETE FROM objects WHERE kind IN ("+kinds.map(()=>"?").join(",")+")",...kinds);
+      }
+      await this.run("DELETE FROM employee_tasks WHERE employee=?",employee);
+      await this.run("DELETE FROM employee_runs WHERE employee=?",employee);
+    });
   }
   private parseMessage(row: any): Message { return { ...JSON.parse(row.data), seq: Number(row.seq) }; }
   /**
@@ -1989,6 +2007,29 @@ export class Store {
       const prev=(await this.object<MessageUpdatesRecord>(MSG_UPDATES_KIND,key))||{rev:0,entries:[]};
       const rev=prev.rev+1;await this.save(MSG_UPDATES_KIND,key,{rev,entries:[...prev.entries.filter(e=>e.seq!==row.seq),{seq:row.seq,rev}].slice(-64)});
       this.rowCache.delete(key); this.afterCommit(()=>this.rowCache.delete(key));
+      return true;
+    });
+  }
+  /** Retire a parked legacy LLM review without inventing a successful delivery.
+   * Caller holds the task/job writer CAS; the exact persisted author/receipt
+   * binding is revalidated here and historical diagnostics remain unchanged. */
+  async retireAdaptiveReviewReceipt(key:string,jobId:string,binding:AdaptiveReviewCallBinding|undefined,recover=false) {
+    return this.transaction(async()=>{
+      const row=await this.adaptivePendingRow(key,jobId,binding,recover);
+      if(!row?.seq)return false;
+      const recoveredPending=JSON.parse(row.text!).recoveredPending===true;
+      const now=Date.now();
+      const last:Message={...row,updatedAt:now,error:true,text:JSON.stringify({
+        ok:false,code:"delivery_review_retired",initialStatus:"pending_review",jobId,
+        message:"独立交付复核已停用；原稿保留，尚未验收。可继续宿主核验。",
+        ...(recoveredPending&&{recoveredPending:true})
+      })};
+      await this.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify(last),key,row.seq);
+      await this.run("UPDATE sessions SET updated=? WHERE id=?",now,key);
+      const prev=(await this.object<MessageUpdatesRecord>(MSG_UPDATES_KIND,key))||{rev:0,entries:[]};
+      const rev=prev.rev+1;
+      await this.save(MSG_UPDATES_KIND,key,{rev,entries:[...prev.entries.filter(e=>e.seq!==row.seq),{seq:row.seq,rev}].slice(-64)});
+      this.rowCache.delete(key);this.afterCommit(()=>this.rowCache.delete(key));
       return true;
     });
   }

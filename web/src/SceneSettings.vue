@@ -15,16 +15,14 @@ const chatBudgetInput = ref(formatContextTokens(DEFAULT_CHAT_CONTEXT_BUDGET)),
   inheritChatBudget = ref(true);
 const busy = ref(false),
   reuseAdmin = ref(true),
-  sceneModes = ref({ lightweight: "inherit", computer: "inherit", ui_polish: "inherit", scheduler_main: "override", planner: "override", verifier: "override", audit: "override" }),
-  choices = ref({ lightweight: [], computer: [], ui_polish: [], scheduler_main: [], planner: [], verifier: [], audit: [] });
+  sceneModes = ref({ lightweight: "inherit", computer: "inherit", ui_polish: "inherit", scheduler_main: "override", planner: "override", verifier: "override" }),
+  choices = ref({ lightweight: [], computer: [], ui_polish: [], scheduler_main: [], planner: [], verifier: [] });
 const schedulerRoles = {
   scheduler_main: ["主执行模型", "在一个长程会话内完成编码、测试和交付。留空沿用沟通与任务起步模型。", "管理员未单独配置（沿用沟通与任务起步模型）· 可切换为「使用我的模型」"],
   planner: ["规划器", "为编码任务制定实现方案和验收标准。留空沿用主执行模型。", "管理员未单独配置（沿用主执行模型）· 可切换为「使用我的模型」"],
   verifier: ["验证器", "核对代码实现是否符合方案。与规划器同模型时共用会话。留空沿用主执行模型。", "管理员未单独配置（沿用主执行模型）· 可切换为「使用我的模型」"],
-  audit: ["交付审计", "独立核对成果、工作回执与覆盖范围，保留所选模型的推理设置。留空沿用沟通与任务起步模型；可添加 1 个备用模型，在主模型超时、请求失败或未返回正文时切换一次（缺证仍需补证）。", "管理员未单独配置（沿用沟通与任务起步模型，仍执行审计）· 可切换为「使用我的模型」"],
 };
 const modelLabel = (label) => label.endsWith("模型") ? label : label + "模型";
-const maxSceneModels = (key) => key === "audit" ? 2 : Infinity;
 const scenes = computed(() => [
   ["lightweight", "沟通与任务起步"],
   ["computer", "浏览器操作"],
@@ -45,22 +43,6 @@ function asRow(item) {
 }
 function rawSceneList(raw) {
   return raw && !Array.isArray(raw) ? (raw.models || []) : Array.isArray(raw) ? raw : [];
-}
-function buildAuditChoices(scenesCfg) {
-  const primary = rawSceneList(scenesCfg?.audit)[0];
-  const backup = rawSceneList(scenesCfg?.audit_backup)[0];
-  const primaryRow = primary ? asRow(primary) : undefined;
-  const backupRow = backup ? asRow(backup) : undefined;
-  if (backupRow?.model) return [primaryRow || { model: "" }, backupRow];
-  return primaryRow?.model ? [primaryRow] : [];
-}
-function auditSceneModels() {
-  const primary = choices.value.audit[0]?.model || "";
-  const backup = choices.value.audit[1]?.model || "";
-  return {
-    audit: primary ? [primary] : [],
-    audit_backup: backup && backup !== primary ? [backup] : [],
-  };
 }
 const entries = computed(
   () =>
@@ -163,7 +145,7 @@ watch(
               ? "override"
               : "inherit";
         const list = rawSceneList(raw);
-        nextChoices[key] = key === "audit" ? buildAuditChoices(props.config?.scenes) : list.map(asRow);
+        nextChoices[key] = list.map(asRow);
       }
       sceneModes.value = nextModes;
       choices.value = nextChoices;
@@ -178,7 +160,6 @@ watch(
     );
     choices.value = Object.fromEntries(
       scenes.value.map(([key]) => {
-        if (key === "audit") return [key, buildAuditChoices(props.config?.scenes)];
         const raw = props.config?.scenes?.[key];
         const list = Array.isArray(raw) ? raw : [];
         return [key, list.map(asRow)];
@@ -229,15 +210,6 @@ function setModel(key, n, model) {
 async function save() {
   busy.value = true;
   try {
-    if (!isInheriting("audit")) {
-      const backup = choices.value.audit[1]?.model;
-      const primary = choices.value.audit[0]?.model || (!isInheriting("lightweight") && choices.value.lightweight.find((row) => row.model)?.model);
-      if (backup && backup === primary) {
-        emit("error", "交付审计的备用模型与主模型相同，请选择其他模型或留空。");
-        return;
-      }
-    }
-    const { audit, audit_backup } = auditSceneModels();
     if (props.personal) {
       if (reuseAdmin.value) {
         const saved = await props.api("/me/config", "POST", { reuseAdmin: true });
@@ -258,16 +230,13 @@ async function save() {
         }
       }
       const allInherit = inheritCli.value && inheritChatBudget.value && scenes.value.every(([key]) => sceneModes.value[key] !== "override");
-      const auditMode = sceneModes.value.audit === "override" ? "override" : "inherit";
       const scenesPayload = {
         ...Object.fromEntries(
           scenes.value.map(([key]) => [
             key,
             {
               mode: sceneModes.value[key] === "override" ? "override" : "inherit",
-              models: key === "audit"
-                ? audit
-                : [
+              models: [
                     ...new Set(
                       choices.value[key]
                         .map((row) => row.model)
@@ -277,7 +246,6 @@ async function save() {
             },
           ]),
         ),
-        audit_backup: { mode: auditMode, models: audit_backup },
       };
       const saved = await props.api("/me/config", "POST", {
         reuseAdmin: allInherit,
@@ -302,10 +270,9 @@ async function save() {
       ...Object.fromEntries(
         scenes.value.map(([key]) => [
           key,
-          key === "audit" ? audit : [...new Set(choices.value[key].map((row) => row.model).filter(Boolean))],
+          [...new Set(choices.value[key].map((row) => row.model).filter(Boolean))],
         ]),
       ),
-      audit_backup,
     };
     if (incomplete.value.length) {
       emit("error", "请为全部场景配置至少一个模型后再保存（不再使用默认模型）：" + incomplete.value.join("、"));
@@ -425,7 +392,7 @@ async function save() {
                 </span>
               </li>
             </ol>
-            <button v-if="choices[key].length < maxSceneModels(key)" type="button" class="sm ghost add-model" @click="choices[key].push({ model: '' })"><Icon name="plus" :size="14" />{{ choices[key].length ? "备用模型" : "选择模型" }}</button>
+            <button type="button" class="sm ghost add-model" @click="choices[key].push({ model: '' })"><Icon name="plus" :size="14" />{{ choices[key].length ? "备用模型" : "选择模型" }}</button>
           </template>
         </template>
         <details v-if="key === 'lightweight'" class="chat-budget-option">

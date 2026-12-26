@@ -18,7 +18,6 @@ import ResourcesView from "./ResourcesView.vue";
 import { SseSocket } from "./sse-socket.js";
 import { formatBeijing } from "../../shared/time";
 import { isRunningTask, isWaitingTask, needsAttention } from "./task-status";
-import { isDeliveryReviewMode } from "../../shared/delivery-review-mode";
 import { stopTaskFeedbackMessage } from "./stop-task-state.js";
 import EmployeeChat from "./EmployeeChat.vue";
 import { clearChatCache, pruneChatCache } from "./chat-cache.js";
@@ -2356,12 +2355,10 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       if (!data.canManage) {
         delete employee.value.experimentalAlignment;
         delete employee.value.experimentalProgressiveQuery;
-        delete employee.value.experimentalCausalChain;
         employeeTab.value = "chat";
       } else {
         employee.value.experimentalAlignment = data.experimentalAlignment === true;
         employee.value.experimentalProgressiveQuery = data.experimentalProgressiveQuery === true;
-        employee.value.experimentalCausalChain = data.experimentalCausalChain === true;
       }
     }
     patchEmployeeMetaInLists(id, { name: data.name, avatar: data.avatar || "" });
@@ -2931,8 +2928,6 @@ async function saveEmployeeSettings(payload) {
       instruction: nextInstruction,
       ...(typeof payload?.experimentalAlignment === "boolean" ? { experimentalAlignment: payload.experimentalAlignment } : {}),
       ...(typeof payload?.experimentalProgressiveQuery === "boolean" ? { experimentalProgressiveQuery: payload.experimentalProgressiveQuery } : {}),
-      ...(typeof payload?.experimentalCausalChain === "boolean" ? { experimentalCausalChain: payload.experimentalCausalChain } : {}),
-      ...(isDeliveryReviewMode(payload?.deliveryReviewMode) ? { deliveryReviewMode: payload.deliveryReviewMode } : {}),
     }, { forceReplace: true });
     if (ok !== false) toast("热心市民的设置已保存");
   }); } finally { employeeSaving.value = false; }
