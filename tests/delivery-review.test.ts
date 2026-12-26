@@ -89,6 +89,17 @@ test("expert evidence keeps visible alternatives, their exact page and a separat
   assert.match(bundle[1].excerpt, /Alpha 1101/);
 });
 
+test("copy-ready native browser quotes come only from the returned body",()=>{
+  for(const name of ["browser_view","browser_act","browser_tabs"]){
+    const author:Message={role:"assistant",seq:1,calls:[{id:"call",name,arguments:{tab:"T1",action:"goto"}}]};
+    const title="Navigation title only",text='Plain "quoted" body text.';
+    const row:Message={role:"tool",seq:2,name,callId:"call",text:JSON.stringify({url:"https://example.test/",tab:"T1",snapshotId:"s",text,title})};
+    const checks=[title,text].map((evidence,i)=>({id:String(i),status:"verified" as const,seq:2,evidence}));
+    const observations=browserObservations([author,row],"a".repeat(32),"Read the page","",checks);
+    assert.deepEqual(observations[0]?.checks,[{id:"0",quoteUnavailable:true},{id:"1",quote:text}]);
+  }
+});
+
 test("browser handoff marks native candidates and actual tool output, and never offers a fabricated truncated quote",()=>{
   const stage="a".repeat(32),url="https://example.test/prices";
   const exact="官方价目页：基础档月付8元、年付80元。";
@@ -485,6 +496,11 @@ test("ordinary browser handoff prioritizes only an explicit same-turn reference 
     const a=run([author,rejected],explicit),b=run([author,rejected],"Source quote: “"+quote+"”");
     assert.deepEqual(a.map(x=>x.excerpt),b.map(x=>x.excerpt),"invalid/protected source gets only the unchanged legacy preview");
   }
+  const click={...author,calls:[{id:"view",name:"browser_act",arguments:{tab:"T1",steps:[{op:"click",index:0}]}}]};
+  const popup=(openedTabs:object[])=>({...row,name:"browser_act",text:JSON.stringify({ok:true,tab:"T2",openedTabs,url,text:body,snapshotId:"s2"})});
+  assert(run([click,popup([{tag:"T2"}])],explicit)[0].excerpt.includes(quote),"one host-opened controllable tab supplies the action's visible snapshot");
+  for(const opened of [[],[{tag:"T3"}],[{tag:"T2"},{tag:"T3"}],[{tag:"T2",controllable:false}]])
+    assert(!run([click,popup(opened)],explicit)[0].excerpt.includes(quote),"unbound or ambiguous tab switch");
   const wrongTab={...author,calls:[{...author.calls![0],arguments:{tab:"another",screenshot:false}}]};
   assert(!run([wrongTab,row],explicit)[0].excerpt.includes(quote),"mismatched actual tab cannot prioritize a new preview");
   const tabsAuthor={...author,calls:[{...author.calls![0],name:"browser_tabs",arguments:{action:"goto",tab:"T1",url,view:false}}]};

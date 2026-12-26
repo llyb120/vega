@@ -474,7 +474,7 @@ export class HostDeliveryGate {
     const noSnapshot=task.novaVerify||task.silent||task.schedule?.repeat;
     if(!noSnapshot){
       hostProof=await buildHostProofSummary(this.store,this.session,task,{disposition,bodyDigest:partialDigest(delivery.body),
-        requirements:requirement.summary,requirementEvidence:requirement.requirementEvidence,reportEvidence:requirement.reportEvidence,reportExcerpts:requirement.reportExcerpts,reportClaims:requirement.reportClaims,reportClaimRefs:requirement.reportClaimRefs,reportEvidenceKinds:requirement.reportEvidenceKinds,reportIssueReasons:requirement.reportIssueReasons,reportBody:delivery.body,reportSummary:delivery.summary,sources,proofs:allowedProofs,checks:checkResults},this.redact,this.signal);
+        requirements:requirement.summary,requirementEvidence:requirement.requirementEvidence,reportEvidence:requirement.reportEvidence,reportExcerpts:requirement.reportExcerpts,reportClaims:requirement.reportClaims,reportClaimRefs:requirement.reportClaimRefs,reportEvidenceKinds:requirement.reportEvidenceKinds,reportIssueReasons:requirement.reportIssueReasons,reportNotDisclosedRefs:requirement.reportNotDisclosedRefs,reportBody:delivery.body,reportSummary:delivery.summary,sources,proofs:allowedProofs,checks:checkResults},this.redact,this.signal);
       if(!hostProof)return changedContext();
     }
     if(!await currentSources()) return changedContext();

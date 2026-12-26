@@ -10,6 +10,7 @@ import { phaseResult } from "./delivery-evidence";
 import { buildCoverageSummary } from "./coverage";
 import { COMPLETION_ASSOCIATION_GUIDE } from "./coverage-submission";
 import { loadTaskBrief } from "./phase-context";
+import { stepReviews } from "./artifact-annotations";
 import { AbortableSlotQueue } from "./slot-queue";
 import type { AgentPhase, Call, Message, Session, Store } from "./store";
 import type { Outcome } from "./tools";
@@ -255,6 +256,13 @@ export class AsyncCoordinator {
           this.session.id,this.session.ownerId,this.session.employeeId,this.session.checkpointSeq,this.session.cwd,
           trustedTask.id,trustedTask.revision,trustedTask.planRevision,trustedTask.supplementPending,trustedTask.runSeq,trustedTask.cycleBoundarySeq,trustedTask.lastSupplement,
           trustedTask.text,trustedTask.answer,trustedTask.plan,trustedTask.owner,trustedTask.execution,trustedTask.attachments?.files,
+          // buildPhaseContextBrief injects recent step outputs and annotations
+          // even without explicit contextRefs. A new revision needs a steer.
+          trustedTask.stepOutputs?.length,
+          trustedTask.stepOutputs?.slice(-8).map((o:Record<string,unknown>)=>[
+            o.step,o.label,o.ref,o.at,o.fingerprint??[o.text,o.files],
+          ]),
+          stepReviews(trustedTask)?.map(r=>[r.target,r.version]),
           task,scope,cwd,opts.target,clientId,opts.readOnly,opts.coverage,
         ])).digest("hex");
       }

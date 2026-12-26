@@ -360,6 +360,9 @@ test("long active expert context preserves latest actual supplement and fixed re
   assert(scoped.indexOf(latest)<scoped.indexOf("当前任务范围"));
   assert(scoped.indexOf(req!.items[0].id)<scoped.indexOf("当前任务范围"));
   assert.match(scoped,/任务共享上下文已截断/);
+  assert.match(scoped,/全局固定项向主控核对/);
+  assert.match(scoped,/只显示本阶段清单/);
+  assert.doesNotMatch(scoped,/查看固定项|其余核查项用 task_brief/);
   assert.match(scoped,/不据截断摘录缩减范围/);
   assert.match(scoped,/最新有效用户补充优先，明确改变的旧要求不再沿用，未变更的用户要求、当前任务及登记必达项保留/);
   await settings(false);

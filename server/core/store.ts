@@ -192,6 +192,8 @@ export type Message = {
   bubbleParts?: string[];
   /** ACP repair metadata; absent for previously cached receipts. Indices are 1-based. */
   acpRejected?: number[] | "all";
+  /** Model-only citation label for new parallel observations. Old prompt prefixes stay unchanged. */
+  batchReceiptV1?: "main" | "phase";
   seq?: number;
   role: string;
   text?: string;
@@ -394,6 +396,8 @@ export type Session = {
   frozenPrinciples?: string;
   appuseFrozen?: boolean;
   phaseToolsFrozen?: string[];
+  /** New browser specialists advertise the existing open/goto query argument. */
+  navigationQueryV1?: true;
   /** Last prompt reference of the read-only conversation prefix. Local receipts start after it. */
   checkpointSeq?: number;
   /** Fixed when the task session is created. Never change a cached tool prefix mid-task. */
@@ -2429,6 +2433,7 @@ export class Store {
       promptCacheKey: placement?.promptCacheKey || promptRoute(`phase:${role}`, source.ownerId || source.employeeId || source.id, source.taskId || source.id),
       ...(source.asyncCoordinator ? { asyncCoordinator: true } : {}),
       ...(source.asyncCoordinator && source.modelTextV1 && { modelTextV1: true }),
+      ...(source.asyncCoordinator && role === "browser_agent" && { navigationQueryV1: true as const }),
       phaseRole: role,
       ...(placement?.advisorThreadKey ? { advisorThreadKey: placement.advisorThreadKey } : {}),
       phaseSeq: seq,

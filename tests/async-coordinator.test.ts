@@ -385,6 +385,14 @@ test("exact active pinned browser scope deduplicates only the same current owned
     assert.equal(c.launch(),false,"independent continueWork wins over duplicate wait");
     await new Promise(resolve=>setImmediate(resolve));
     c.seq=2;
+    const changedStep={...task,stepOutputs:[{step:1,text:"https://example.test/revised"}]};
+    const changedReview={...task,artifactReviews:[{target:0,version:2,notes:[]}]};
+    for(const updated of [changedStep,changedReview]){
+      const stale=c.accept(req("new-dependency"),undefined,updated);
+      assert.equal(stale.value.status,"scope_busy");
+      assert.match(stale.value.next,/send_message/);
+      assert.equal(stale.phaseWork,undefined);
+    }
     assert.equal(c.accept(req("same-live"),undefined,task).value.status,"already_in_progress");
     assert.equal(c.launch(),true,"duplicate-only batch waits for actual expert result via normal launch");
     c.accept({id:"steer",name:"send_message",arguments:{target:first.phaseWork!.id,message:"authorized change"}});

@@ -1,4 +1,4 @@
-// Nova Browser Page Runtime v9 (CDP Isolated World "nova", zero page globals).
+// Nova Browser Page Runtime v10 (CDP Isolated World "nova", zero page globals).
 // Provides:
 //   - Sleek Obsidian Cyber-Blade virtual mouse cursor (appears as soon as a session begins
 //     operating, stays continuously visible across clicks/waits/screenshots/navigations with zero blink,
@@ -10,7 +10,7 @@
 //     + safe blank outsidePoint finder (works in top frame AND nested iframes)
 //   - SPA primary scroll-container detector + guaranteed-effective scroll helper (top frame & iframes)
 (() => {
-  if (globalThis.__novaBrowser?.v === 9) return;
+  if (globalThis.__novaBrowser?.v === 10) return;
 
   const IGNORE = '[data-nova-ignore]';
   const isTop = window.top === window;
@@ -1035,7 +1035,7 @@
     const blocked = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION']);
     const semantic = 'tr,[role=row],li,[role=listitem],p,dt,dd,h1,h2,h3,h4,h5,h6,caption,pre';
     const groups = [];
-    let scannedChars = 0;
+    let scannedChars = 0, scannedElements = 0;
     let previous;
     const hiddenCache = new WeakMap();
     const hidden = el => {
@@ -1057,15 +1057,25 @@
       let nearest = null;
       for (let n = el; n && n !== document.body && n !== document.documentElement; n = parentOf(n)) {
         if (n.matches?.('tr,[role=row],li,[role=listitem]')) return n;
-        if (!nearest && (n.matches?.(semantic) || /^(DIV|SECTION|ARTICLE|TD|TH)$/.test(n.tagName))) nearest = n;
+        if (!nearest && (n.matches?.(semantic) || /^(block|flex|grid|table-cell|list-item|flow-root)$/.test(vis.styleOf(n).display))) nearest = n;
       }
-      return nearest || el;
+      return nearest || document.body || el;
     };
     scan: for (const root of roots) {
       previous = null;
       const start = root === document ? (document.body || document.documentElement) : root;
-      const walker = document.createTreeWalker(start, NodeFilter.SHOW_TEXT);
+      const walker = document.createTreeWalker(start, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
       for (let t; (t = walker.nextNode());) {
+        // A hard break or protected control separates source fragments even
+        // when it contains no text node of its own.
+        if (t.nodeType !== Node.TEXT_NODE) {
+          if (++scannedElements > 16000) {
+            status.scanLimited = true;
+            break scan;
+          }
+          if (t.tagName === 'BR' || blocked.has(t.tagName)) previous = null;
+          continue;
+        }
         if (status.scannedNodes >= 8000) {
           status.scanLimited = true;
           break scan;
@@ -1073,14 +1083,24 @@
         status.scannedNodes++;
         const p = t.parentElement || t.getRootNode()?.host;
         // Check protected/hidden ancestry before obtaining text.
-        if (!p || hidden(p)) continue;
+        if (!p || hidden(p)) {
+          previous = null;
+          continue;
+        }
         if (scannedChars + t.length > 512 * 1024) {
           status.scanLimited = true;
           break scan;
         }
         scannedChars += t.length;
-        if (!t.nodeValue?.trim()) continue;
         const block = blockOf(p);
+        if (!t.nodeValue?.trim()) {
+          // A separate whitespace node between inline elements is the actual
+          // word separator. Keep it without requiring a rect for layout-only
+          // whitespace between table cells or at a soft line wrap.
+          if (t.length && previous && previous.block === block)
+            previous.raw[previous.raw.length - 1] += ' ';
+          continue;
+        }
         if (!previous || previous.block !== block) {
           previous = { block, nodes: [], raw: [] };
           groups.push(previous);
@@ -1799,7 +1819,7 @@
   }
 
   const api = {
-    v: 9,
+    v: 10,
     observe,
     resolve,
     selectOption,
