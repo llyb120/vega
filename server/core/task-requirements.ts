@@ -1078,6 +1078,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     if(s.id!==root.id&&coverage)registerCoverage(coverage,s.id);
     selected.push({source,floor,cut:cut?.generation,entry,last:await store.lastSeq(s.id),coverage});
   }
+  const pendingTopics:{id:string;ref:string;evidence:string;claim:string;outcome?:CoverageLink["outcome"]}[]=[];
   for(const link of submission.slice(0,64)){
     if(!link||typeof link.id!=="string")continue;
     const paired=typeof link.ref==="string"&&typeof link.evidence==="string";
@@ -1085,7 +1086,11 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     const claim=typeof link.claim==="string"&&link.claim.trim()&&link.claim.length<=2048&&!containsSensitiveEnvelope(link.claim)?link.claim:undefined;
     if(!paired&&!claim)continue;
     const id=ids.has(link.id)?link.id:aliases.get(link.id)||associate(link.id,undefined,"assignment",link.requirementQuote);
-    if(!id)continue;
+    if(!id){
+      if(mainCoverage&&paired&&claim&&!link.requirementQuote&&!link.id.startsWith("R-")&&items.some(i=>i.topicSourceUrl))
+        pendingTopics.push({id:link.id,ref:link.ref!,evidence:link.evidence!,claim,outcome:link.outcome});
+      continue;
+    }
     if(claim){const group=claims.get(id)||new Set<string>();group.add(claim);claims.set(id,group);}
     if(paired){
       const ref=link.ref!,seq=Number(ref.slice(ref.lastIndexOf("#")+1));
@@ -1133,6 +1138,31 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     if(typedPrepared.length)eligible.push({source:snapshotSource,rows:typedPrepared});
     if(typedPrepared.length)snapshots.push({session:s,cut,last,phaseEntry:entry,
       rows:[...new Map(typedPrepared.flatMap(x=>[[x.row.seq!,x.row] as const,[x.origin.row.seq!,x.origin.row] as const])).values()]});
+  }
+  // A coordinator may track an explicit URL question with a local checklist
+  // ID. Resolve only a saved, authenticated observation of the same original
+  // passage. Never guess from ID spelling, item order, title or page visit.
+  const resolvedTopics=new Map<string,{link:typeof pendingTopics[number];saved:CoverageAnchor}|null>();
+  for(const link of pendingTopics){
+    const local=mainCoverage!.items.find(i=>i.id===link.id);
+    if(!local||local.optional||local.status!=="verified")continue;
+    const [saved,extra]=coverageAnchors(local),receipt=actualByRef.get(link.ref);
+    if(!receipt?.text||!saved?.receiptDigest||!saved.evidence||extra||
+        (saved.ref||"main#"+saved.seq)!==link.ref||saved.receiptDigest!==receiptDigest(receipt.row)||
+        !receipt.source.allowedRefs.has(link.ref)||receipt.source.selfProducedRefs?.has(link.ref))continue;
+    const url=nativeTopicUrl(receipt.row);
+    if(!url)continue;
+    const [item,other]=clauses.filter(i=>i.topicSourceUrl===url);
+    if(!item||other||item.requirementSource!=="user_explicit"||claims.has(item.id))continue;
+    const quote=actualPassage(receipt.text,link.evidence);
+    if(!quote||quote!==actualPassage(receipt.text,saved.evidence))continue;
+    resolvedTopics.set(item.id,resolvedTopics.has(item.id)?null:{link,saved});
+  }
+  for(const [id,match] of resolvedTopics){
+    if(!match)continue;
+    const {link,saved}=match;
+    claims.set(id,new Set([link.claim]));
+    addAnchor(id,link.ref,{...saved,evidence:link.evidence},link.outcome,link.claim,true);
   }
   const used=new Set<string>();
   for(const item of typedItems){

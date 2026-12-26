@@ -1008,3 +1008,51 @@ test("declared URL-question source cannot be satisfied by visiting a page, wrong
   assert.equal(sameChecked.summary.coverage?.sourceAssociationCount,2);
   assert.equal(sameChecked.summary.coverage?.programVerifiedCount,0);
 });
+
+test("verified main checklist ID may cite its one authenticated URL question only with the same original passage",async t=>{
+  const url=SOURCE_QUESTIONS_URLS[0];
+  for(const duplicate of [false,true]){
+    const text=duplicate?SOURCE_QUESTIONS_PROMPT.replace(SOURCE_QUESTIONS_URLS[1],url):SOURCE_QUESTIONS_PROMPT;
+    const f=await fixture(t,text);
+    await f.capture(text);
+    const fixed=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items[0];
+    const quote="The connection is not automatically closed.",claim="连接不会自动关闭。";
+    const row=await f.append(f.root,{tab:"T1",snapshotId:"one",url,text:quote+"\nOther statement."},"browser_view",{tab:"T1"});
+    const other=await f.append(f.root,{tab:"T1",snapshotId:"two",url,text:quote},"browser_view",{tab:"T1"});
+    const link={id:"local-name",ref:"main#"+row.seq,evidence:quote,claim};
+    const check=async(override:Partial<typeof link>={})=>checkTaskRequirements(f.store,f.root,f.task,[await f.source()],[{...link,...override}]);
+    assert.deepEqual((await check()).reportClaims,{});
+    const saved=await mainCoverage(f.store,f.root,f.task,{items:[{id:link.id,ref:link.ref,status:"verified",evidence:quote}]});
+    assert.equal(saved.items.find(i=>i.id===link.id)?.status,"verified");
+    const result=await check();
+    assert.equal(result.summary.coverage?.sourceAssociationCount,duplicate?0:1);
+    assert.equal(result.summary.coverage?.programVerifiedCount,0);
+    assert.deepEqual(result.reportClaimRefs,duplicate?{}:{[fixed.id]:[link.ref]});
+    for(const change of [{id:"guessed"},{ref:"main#"+other.seq},{evidence:"Other statement."}]){
+      assert.deepEqual((await check(change)).reportClaims,{});
+    }
+    const conflicting=await checkTaskRequirements(f.store,f.root,f.task,[await f.source()],[link,{...link,claim:"另一条结论。"}]);
+    assert.deepEqual(conflicting.reportClaims,{});
+    assert.deepEqual((await check({id:fixed.id})).reportClaimRefs,{[fixed.id]:[link.ref]});
+  }
+});
+
+test("a main checklist short ID can pair a completed browser expert receipt but never a blocked or foreign stage",async t=>{
+  const f=await fixture(t,SOURCE_QUESTIONS_PROMPT);
+  await f.capture(f.task.text);
+  const fixed=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items[0];
+  const stage=await f.store.phaseStage(f.root,"browser_agent","computer","p/m",2,"pages");
+  const evidence="The connection is not automatically closed.",id="connection";
+  const row=await f.append(stage,{tab:"T1",snapshotId:"one",url:SOURCE_QUESTIONS_URLS[0],text:evidence},
+    "browser_tabs",{action:"open",url:SOURCE_QUESTIONS_URLS[0],query:"connection"});
+  const phase={phaseSession:stage.id,role:"browser_agent" as const,seq:stage.phaseSeq!,callId:stage.phaseCallId!,task:"pages",result:"checked"};
+  await recordPhaseInBrief(f.store,f.root.id,{...phase,status:"completed",verificationStatus:"verified"});
+  const ref=stage.id+"#"+row.seq;
+  await mainCoverage(f.store,f.root,f.task,{items:[{id,status:"verified",ref,evidence}]});
+  const check=async(s=stage)=>checkTaskRequirements(f.store,f.root,f.task,[await f.source(),await f.source(s)],
+    [{id,ref,evidence,claim:"连接不会自动关闭。"}]);
+  assert.deepEqual((await check()).reportClaimRefs,{[fixed.id]:[ref]});
+  assert.deepEqual((await check({...stage,botUserId:"foreign"})).reportClaimRefs,{});
+  await recordPhaseInBrief(f.store,f.root.id,{...phase,status:"blocked",verificationStatus:"unverified"});
+  assert.deepEqual((await check()).reportClaimRefs,{});
+});
