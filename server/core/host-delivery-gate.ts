@@ -365,17 +365,18 @@ export class HostDeliveryGate {
     // Successful model-authored JS/shell/tool outputs are real execution
     // records, but cannot be promoted into native source truth or typed proof.
     const outputRefs=new Set(allowedProofs.filter(p=>eligibleRefs.has(p.ref)&&["browser_eval","bash","bash_poll","mcp"].includes(p.tool)).map(p=>p.ref));
+    const submission=normalizeCompletionCoverage(delivery.coverage,value=>this.redact.text(value))?.map(link=>{
+      // Reuse only a projection already authenticated from this delivery's
+      // explicit report/evidence citations. Do not add coverage refs to the
+      // alias search or hard gate, infer a source, or replace the quotation.
+      const ref=link.ref&&phaseRefs.aliases.get(link.ref);
+      const canonical=ref?{...link,ref}:link;
+      return canonical===link||this.redact.text(JSON.stringify(canonical))===JSON.stringify(canonical)?canonical:link;
+    });
     const requirement = await checkTaskRequirements(this.store,this.session,task,sources.map(source=>({...source,
       invalidatedRefs,selfProducedRefs,toolOutputRefs:new Set([...outputRefs].filter(ref=>ref.startsWith((source.session.id===this.session.id?"main":source.session.id)+"#"))),
       allowedRefs:new Set([...eligibleRefs].filter(ref=>ref.startsWith((source.session.id===this.session.id?"main":source.session.id)+"#")))})),
-      normalizeCompletionCoverage(delivery.coverage)?.filter(link=>this.redact.text(JSON.stringify(link))===JSON.stringify(link)).map(link=>{
-        // Reuse only a projection already authenticated from this delivery's
-        // explicit report/evidence citations. Do not add coverage refs to the
-        // alias search or hard gate, infer a source, or replace the quotation.
-        const ref=link.ref&&phaseRefs.aliases.get(link.ref);
-        const canonical=ref?{...link,ref}:link;
-        return canonical===link||this.redact.text(JSON.stringify(canonical))===JSON.stringify(canonical)?canonical:link;
-      }));
+      submission);
     let hostProof:HostProofSummaryV1|undefined;
     const currentSources = async () => {
       if (taskFence(task) !== expectedTask || !await phaseRefs.current() || !await requirement.current() ||
@@ -474,7 +475,7 @@ export class HostDeliveryGate {
     const noSnapshot=task.novaVerify||task.silent||task.schedule?.repeat;
     if(!noSnapshot){
       hostProof=await buildHostProofSummary(this.store,this.session,task,{disposition,bodyDigest:partialDigest(delivery.body),
-        requirements:requirement.summary,requirementEvidence:requirement.requirementEvidence,reportEvidence:requirement.reportEvidence,reportExcerpts:requirement.reportExcerpts,reportClaims:requirement.reportClaims,reportAssertions:requirement.reportAssertions,reportClaimRefs:requirement.reportClaimRefs,reportEvidenceKinds:requirement.reportEvidenceKinds,reportIssueReasons:requirement.reportIssueReasons,reportNotDisclosedRefs:requirement.reportNotDisclosedRefs,reportBody:delivery.body,reportSummary:delivery.summary,sources,proofs:allowedProofs,checks:checkResults},this.redact,this.signal);
+        reportSubmission:submission,requirements:requirement.summary,requirementEvidence:requirement.requirementEvidence,reportEvidence:requirement.reportEvidence,reportExcerpts:requirement.reportExcerpts,reportClaims:requirement.reportClaims,reportAssertions:requirement.reportAssertions,reportClaimRefs:requirement.reportClaimRefs,reportEvidenceKinds:requirement.reportEvidenceKinds,reportIssueReasons:requirement.reportIssueReasons,reportNotDisclosedRefs:requirement.reportNotDisclosedRefs,reportBody:delivery.body,reportSummary:delivery.summary,sources,proofs:allowedProofs,checks:checkResults},this.redact,this.signal);
       if(!hostProof)return changedContext();
     }
     if(!await currentSources()) return changedContext();

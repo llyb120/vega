@@ -1,6 +1,7 @@
 // Human-readable statements from one immutable authorized delivery version.
 // Every connection below is an exact saved factId/proofRef or validated causal
 // edge. No association is inferred from a matching label, text, or chronology.
+import {resultModel} from "./host-results.js";
 import {causalDisplay} from "./host-causal-display.js";
 
 const relationshipText = {
@@ -125,7 +126,7 @@ export function hostProofDisplay(display,issues,causalIndex,requirementSources,r
     const group=grouped.get(a.factId)||[];if(group.length>=8)continue;
     const proofRef=a.citationState!=="unlinked"&&/^pr-[a-f0-9]{64}$/.test(a.proofRef)&&grants.has(a.proofRef)?a.proofRef:undefined;
     // Malformed/missing grants cannot turn a raw quote into a displayed link.
-    group.push({factId:a.factId,claimId:a.claimId,text:a.text,surface:a.surface,citationState:proofRef?a.citationState:"unlinked",
+    group.push({factId:a.factId,claimId:a.claimId,text:a.text,surface:a.surface,basedOn:a.basedOn,citationState:proofRef?a.citationState:"unlinked",
       ...(proofRef&&{proofRef,evidenceText:shortText(a.evidenceText),freshness:a.freshness})});
     grouped.set(a.factId,group);
   }
@@ -151,9 +152,8 @@ export function hostProofDisplay(display,issues,causalIndex,requirementSources,r
       (linked && sourceCitation!=="unlinked" ||
         certifiedSource && (sourceCitation!=="tool_output" || !!quote || !!compatibleClaim));
     const fragments=grouped.get(fact.id)||[];
-    // #200 graph filters by the requirement, not by a claim's alleged
-    // causal meaning. Keep the previous selected record's exact links and
-    // add only the independently granted refs of these visible fragments.
+    // Operation diagnostics can list the affected requirements. They never
+    // supply an inference, verdict or source for a report statement.
     const relationRefs=new Set(meaningful&&fact.proofRef?[fact.proofRef]:[]);
     for(const a of fragments)if(a.proofRef)relationRefs.add(a.proofRef);
     if(fragments.length)for(const ref of relationRefs)fragmentRefs.add(ref);
@@ -175,7 +175,8 @@ export function hostProofDisplay(display,issues,causalIndex,requirementSources,r
     const evidenceQuoteLabel=evidenceQuote&&!claim&&certifiedSource
       ?sourceCitation==="tool_output"?"报告引用工具返回（待核实）":"本版报告引用原文（与原始记录逐字一致）"
       :"原始依据";
-    const row={...fact,assertions:fragments,...(fragments.length&&{relationProofRefs:[...relationRefs]}),...interpretation(fact,citation,source),claimText:claim?.text,
+    const row={...fact,assertions:fragments,...interpretation(fact,citation,source),claimText:claim?.text,
+      citationState:citation, evidenceText:quote, freshness:source?.freshness, notDisclosed:source?.notDisclosed===true, basedOn:claim?.basedOn,
       claimLinked:!!compatibleClaim,evidence,evidenceQuote,evidenceQuoteLabel,
       // Avoid repeating an exact sentence that is already both report and source.
       quoteIsClaim:!!quote&&!existing&&!!compatibleClaim&&claim.text===quote,
@@ -203,6 +204,6 @@ export function hostProofDisplay(display,issues,causalIndex,requirementSources,r
       reasonLabel:fact.claimText&&!fact.claimLinked?"这句话还没有对应的原始依据":"缺少可核对的原始依据",fact,claimText:fact.claimText});
   }
   const pending=unresolved.filter(x=>!x.fact?.meaningful || x.claimText&&!x.fact?.claimLinked || !["not_disclosed","failed"].includes(x.state));
-  return {cards,facts,unresolved,pending,fragmentRefs:[...fragmentRefs],
+  return {results:resultModel(facts),cards,facts,unresolved,pending,fragmentRefs:[...fragmentRefs],
     graph:causal.display,relations:causal.relations,relationCount:causal.relations.length,missingRelations:causal.missing};
 }

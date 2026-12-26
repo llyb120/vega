@@ -1,5 +1,5 @@
 import { QUERY_REASONS } from "./progressive-query";
-import { normalizeCompletionCoverage, FINAL_COVERAGE_LIMIT, FINAL_COVERAGE_EXCERPT_LIMIT, FINAL_COVERAGE_CLAIM_LIMIT } from "./coverage-submission";
+import { normalizeCompletionCoverage, FINAL_COVERAGE_LIMIT, FINAL_COVERAGE_EXCERPT_LIMIT, FINAL_COVERAGE_CLAIM_LIMIT, FINAL_PREMISE_LIMIT } from "./coverage-submission";
 import browserTools from "../../shared/browser-tools.json";
 import {
   ASSIST_KINDS,
@@ -434,6 +434,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           ...(ctx.asyncCoordinator && !ctx.novaVerification && {coverage:{type:"array",maxItems:FINAL_COVERAGE_LIMIT,
             description:"可选：随本次交付关联已登记事项的实际报告结论和本帧已有原始回执；claim 从本次 summary 或正文逐字复制可读结论，ref/evidence 只填实际取得的成对原始编号和原文。尚无可核对来源可只填 claim。无需另开调用、不重复取证、不强制登记；宿主仅核对引用是否真实存在，不判定语义通过。",
             items:obj({id:str("核查项稳定 ID",{minLength:1,maxLength:120}),claim:str("可选：本次 summary 或正文中实际交付的完整短结论，逐字引用；未验证也可记录，不添写内容",{minLength:1,maxLength:FINAL_COVERAGE_CLAIM_LIMIT}),ref:str("可选：同本项证据原文配对的当前原始回执编号",{minLength:1,maxLength:96}),
+              basedOn:{type:"array",minItems:1,maxItems:FINAL_PREMISE_LIMIT,items:str("本次其他结论的逐字完整 claim",{minLength:1,maxLength:FINAL_COVERAGE_CLAIM_LIMIT}),description:"可选：推导本条结论所用、各有直接来源的其他 claim；仅在已有材料足够时填写。"},
               evidence:str("可选：该回执的连续真实原文；与 ref 配对（短引）",{minLength:1,maxLength:FINAL_COVERAGE_EXCERPT_LIMIT}),
               requirementQuote:str("可选：新登记项对应实际派单/用户任务的原文短引；只登记已知范围，不是用户原话证明",{minLength:1,maxLength:1000}),
               outcome:str("可选：如已查仍不能确认或来源明确未披露，给出对应原文；不是判定",{enum:["observed","unconfirmed","not_disclosed"]})},["id"])}}),

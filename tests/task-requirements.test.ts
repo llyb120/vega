@@ -1224,3 +1224,65 @@ test("multi-fragment publication keeps #202 late-native ordering, per-source non
   assert.equal(fragments?.[0].proofRef,undefined);assert.equal(fragments?.[1].proofRef,fact.proofRef);
   assert.equal(fragments?.[1].evidenceText,nativeQuote);
 });
+
+test("real delivery gate freezes explicit premises for single claims and assertions only in their exact version",async t=>{
+  const {projectHostReportStatements}=await import("../server/core/host-proof");
+  const {saveDeliveryVersion,readDeliveryVersion,deliveryProofSlice}=await import("../server/core/delivery-versions");
+  const f=await fixture(t,"要查清：\n1. 月付价格与适用范围\n2. 年付价格\n3. 年付节省金额");
+  const [monthlyItem,annualItem,savingItem]=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items;
+  const qm="Monthly price is 8 yuan.",qa="Annual price is 80 yuan.";
+  const mr=await f.append(f.root,qm),ar=await f.append(f.root,qa);
+  const monthly={id:monthlyItem.id,claim:"月付价格为 8 元。",ref:"main#"+mr.seq,evidence:qm};
+  const annual={id:annualItem.id,claim:"年付价格为 80 元。",ref:"main#"+ar.seq,evidence:qa};
+  const saving={id:savingItem.id,claim:"一年省 16 元。"};
+  const delta={id:monthlyItem.id,claim:"月付十二个月花费 96 元。"};
+  const body=[monthly.claim,annual.claim,saving.claim,delta.claim].join("\n");
+  const {rows}=await f.source();
+  const check=async(coverage:NonNullable<Parameters<HostDeliveryGate["check"]>[2]["coverage"]>,text=body,redact=new Redactor())=>{
+    const gate=new HostDeliveryGate(f.store,f.root,new AbortController().signal,redact);
+    const checked=await gate.check(f.task,rows,{body:text,summary:text,evidence:"已读取两条价格记录。",waived:[],files:[],coverage});
+    assert("hostChecked" in checked);assert(checked.hostProof);return checked.hostProof;
+  };
+  const basedOn=[monthly.claim,annual.claim];
+  const old=await check([monthly,annual,saving,delta]);
+  const proof=await check([monthly,annual,{...saving,basedOn},{...delta,basedOn:[monthly.claim]}]);
+  assert.deepEqual(proof.acceptance.coverage,old.acceptance.coverage);
+  assert.deepEqual(proof.acceptance.facts,old.acceptance.facts);
+  assert.deepEqual(proof.sources,old.sources);
+  assert.equal(await f.store.lastSeq(f.root.id),rows.at(-1)!.seq);
+  assert.equal(old.requirementPremises,undefined);assert.equal(proof.requirementPremises?.length,2);
+  assert(!JSON.stringify(proof.requirementPremises).includes("元"));
+  assert(!JSON.stringify(proof.requirementPremises).includes("main#"));
+  const publish=async(p:typeof proof)=>{
+    const saved=await saveDeliveryVersion(f.store,"default",f.task,body,"host_checked",undefined,body,undefined,false,undefined,undefined,undefined,p);
+    assert(saved);await f.save();return saved.version;
+  };
+  const v1=await publish(old),v2=await publish(proof);
+  const detail=await readDeliveryVersion(f.store,"default",f.task,v2.id);
+  assert(detail&&"hostRequirementClaims" in detail);
+  const annualClaim=detail.hostRequirementClaims!.find(c=>c.text===annual.claim)!;
+  const savingClaim=detail.hostRequirementClaims!.find(c=>c.text===saving.claim)!;
+  const monthlyAssertion=detail.hostRequirementAssertions!.items.find(c=>c.text===monthly.claim)!;
+  const deltaAssertion=detail.hostRequirementAssertions!.items.find(c=>c.text===delta.claim)!;
+  assert.equal(savingClaim.citationState,"unlinked");assert.equal(deltaAssertion.citationState,"unlinked");
+  const m={factId:monthlyAssertion.factId,claimId:monthlyAssertion.claimId};
+  assert.deepEqual(savingClaim.basedOn,[m,{factId:annualClaim.factId}]);assert.deepEqual(deltaAssertion.basedOn,[m]);
+  assert.equal(JSON.stringify(await readDeliveryVersion(f.store,"default",f.task,v1.id)).includes("basedOn"),false);
+  assert.equal(JSON.stringify(f.task.deliveryVersions).includes("basedOn"),false);
+  assert.equal(await deliveryProofSlice(f.store,"default",f.task,v2.id,monthlyAssertion.proofRef!,0,"outsider",async()=>false),undefined);
+  assert.equal(await deliveryProofSlice(f.store,"default",f.task,v2.id,m.factId,0,"alice",async()=>true),undefined);
+  const hidden=projectHostReportStatements(proof,body,"```txt\n"+body);
+  assert(!JSON.stringify(hidden).includes("basedOn"));
+  const altered=structuredClone(proof);altered.requirementPremises![0]!.premises[0]!.factId="forged";
+  assert(!validHostProofSummary(altered));
+  const hiddenSource=new Redactor();hiddenSource.add(qa);
+  for(const p of [
+    await check([monthly,annual,{...saving,basedOn:[monthly.claim,"未提交的前提。"]},delta]),
+    await check([monthly,annual,{...saving,basedOn:[saving.claim]},delta]),
+    await check([{...monthly,basedOn:[saving.claim]},annual,{...saving,basedOn},delta]),
+    await check([monthly,annual,{...annual,ref:monthly.ref,evidence:monthly.evidence},{...saving,basedOn},delta]),
+    await check([monthly,annual,{...saving,basedOn},delta],body+"\n"+annual.claim),
+    await check([monthly,{...annual,ref:"main#99999"},{...saving,basedOn},delta]),
+    await check([monthly,annual,{...saving,basedOn},delta],body,hiddenSource),
+  ])assert.equal(p.requirementPremises,undefined);
+});

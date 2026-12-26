@@ -521,8 +521,8 @@ async function openReportCausal(view = "graph") {
   const version=currentReportVersion.value, digest=props.task?.hostAcceptance?.digest;
   if(!version){
     reportCausalUnavailable.value=digest
-      ? "无法确认当前报告对应的冻结版本，未读取其他版本的因果链。"
-      : "本版未留存可定位的因果链记录，不会从其他版本或执行记录重建。";
+      ? "无法确认当前报告对应的冻结版本，未读取其他版本的依据。"
+      : "本版未留存可定位的证据关系，不会从其他版本或执行记录重建。";
   } else if(!props.employeeId||!props.task?.id||!props.api){
     reportCausalUnavailable.value="当前无法读取本版核对详情。";
   } else {
@@ -1099,7 +1099,7 @@ async function runScheduleAction(action) {
       <div class="result-head">
         <h3 class="delivery-title"><Icon :name="task.status === 'failed' || delivery.partial ? 'alert' : 'file'" :size="16" />{{ task.status === 'failed' ? '失败原因' : task.status === 'done' ? '交付结果' : '任务结果' }}</h3>
         <div ref="exportWrap" class="result-export">
-          <button v-if="task.status === 'done'" type="button" class="ghost sm report-causal-link" :aria-expanded="reportCausalOpen" :aria-controls="reportCausalOpen ? reportCausalPanelId : undefined" @click="reportCausalOpen ? closeReportCausal() : openReportCausal()"><Icon name="layers" :size="14" />{{ reportCausalOpen ? '收起核对详情' : '查看本版因果链' }}</button>
+          <button v-if="task.status === 'done'" type="button" class="ghost sm report-causal-link" :aria-expanded="reportCausalOpen" :aria-controls="reportCausalOpen ? reportCausalPanelId : undefined" @click="reportCausalOpen ? closeReportCausal() : openReportCausal()"><Icon name="layers" :size="14" />{{ reportCausalOpen ? '收起核对详情' : '查看证据推导图' }}</button>
           <button v-if="(task.status === 'done' && canAnnotate) || deliveryNotes" type="button" class="ghost sm annotate" :disabled="busy" @click="openAnnotations([DELIVERY])"><Icon name="edit" :size="14" />批注{{ deliveryNotes ? ' · ' + deliveryNotes : '' }}</button>
           <template v-if="canExport">
           <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出</button>
