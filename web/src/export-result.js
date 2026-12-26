@@ -149,14 +149,14 @@ function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export async function downloadHtml({ title, request, markdown, filename, archiveBase } = {}) {
-  const doc = buildResultHtmlDocument({ title, request, markdown, archiveBase, images: await fetchArchivedImages(`${request || ""}\n\n${markdown || ""}`, fetch, archiveBase) });
+export async function downloadHtml({ title, request, markdown, filename, archiveBase, reading } = {}) {
+  const doc = buildResultHtmlDocument({ title, request, markdown, archiveBase, reading, images: await fetchArchivedImages(`${request || ""}\n\n${markdown || ""}`, fetch, archiveBase) });
   downloadBlob(new Blob([doc], { type: "text/html;charset=utf-8" }), (filename || exportBasename(title)) + ".html");
 }
 
-export async function printPdf({ title, request, markdown, archiveBase } = {}) {
+export async function printPdf({ title, request, markdown, archiveBase, reading } = {}) {
   // Embedded images are already decoded when print runs; lazy archive links in a hidden frame may never load.
-  const doc = buildResultHtmlDocument({ title, request, markdown, archiveBase, images: await fetchArchivedImages(`${request || ""}\n\n${markdown || ""}`, fetch, archiveBase) });
+  const doc = buildResultHtmlDocument({ title, request, markdown, archiveBase, reading, images: await fetchArchivedImages(`${request || ""}\n\n${markdown || ""}`, fetch, archiveBase) });
   const frame = document.createElement("iframe");
   frame.setAttribute("aria-hidden", "true");
   Object.assign(frame.style, { position: "fixed", right: "0", bottom: "0", width: "0", height: "0", border: "0" });
@@ -346,11 +346,11 @@ export async function downloadDocx({ title, request, markdown, filename } = {}) 
 }
 
 /** HTML and PDF fetch archived images first, so this returns a promise for every format. */
-export async function exportResult(format, { title, request, markdown, archiveBase, notice } = {}) {
+export async function exportResult(format, { title, request, markdown, archiveBase, notice, reading } = {}) {
   const filename = exportBasename(title);
   if (format === "md") return downloadBlob(new Blob([String(markdown || "")], { type: "text/markdown;charset=utf-8" }), filename + ".md");
-  if (format === "html") return downloadHtml({ title, request, markdown, filename, archiveBase });
-  if (format === "pdf") return printPdf({ title, request, markdown, archiveBase });
+  if (format === "html") return downloadHtml({ title, request, markdown, filename, archiveBase, reading });
+  if (format === "pdf") return printPdf({ title, request, markdown, archiveBase, reading });
   if (format === "docx") return downloadDocx({ title, request, markdown, filename });
   if (format === "xlsx") return downloadXlsx({ title, markdown, filename, notice });
   throw Error("不支持的导出格式");

@@ -1,3 +1,4 @@
+import { writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -11,7 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
  */
 export async function browserFixtureResult(
   browser: string, url: string, profile: string,
-  opts: { width?: number; height?: number; timeoutMs?: number } = {},
+  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string } = {},
 ): Promise<string> {
   const address = new URL(url);
   if (address.protocol !== "http:" || address.hostname !== "127.0.0.1")
@@ -85,7 +86,13 @@ export async function browserFixtureResult(
           expression: "document.getElementById('result')?.textContent", returnByValue: true,
         }, sessionId);
         const result = evaluation.result?.value;
-        if (typeof result === "string" && result.trim() && result !== "pending") return result;
+        if (typeof result === "string" && result.trim() && result !== "pending") {
+          if (opts.screenshot && result === "PASS") {
+            const shot = await call("Page.captureScreenshot", { format:"png", captureBeyondViewport:false }, sessionId);
+            await writeFile(opts.screenshot, Buffer.from(shot.data, "base64"));
+          }
+          return result;
+        }
       } catch (error) {
         // Navigation can briefly replace the blank document's execution context.
         // No fixture error, protocol timeout or browser shutdown is ignored.

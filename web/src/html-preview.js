@@ -222,8 +222,8 @@ function inlineArchivedImages(html, images, origin) {
 }
 
 // Exports are static: collapsed code folds open (print would hide them) and archived images are inlined or absolute.
-function exportBody(markdown, images, base, archiveBase, relativeArchives = false, report = false) {
-  const html = renderMarkdown(markdown || "", { archiveBase, report }).html.replace(/<details class="code-fold">/g, '<details class="code-fold" open>');
+function exportBody(markdown, images, base, archiveBase, relativeArchives = false, report = false, reading) {
+  const html = renderMarkdown(markdown || "", { archiveBase, report, readingMarks:reading?.marks, staticReferences:true }).html.replace(/<details class="code-fold">/g, '<details class="code-fold" open>');
   if (images) return inlineArchivedImages(html, images, base);
   return relativeArchives ? html : absoluteBlobSrc(html, base);
 }
@@ -233,18 +233,19 @@ function exportBody(markdown, images, base, archiveBase, relativeArchives = fals
  * images: from fetchArchivedImages, to embed archived images; without it they stay absolute links to this server
  * (or relative /api/... paths when relativeArchives is true for server-hosted HTML previews).
  */
-export function buildResultHtmlDocument({ title, request, markdown, origin, images, archiveBase, relativeArchives } = {}) {
+export function buildResultHtmlDocument({ title, request, markdown, origin, images, archiveBase, relativeArchives, reading } = {}) {
   const base = origin || (typeof location !== "undefined" ? location.origin : "");
   const heading = escapeXml(title || "任务结果");
   const asked = String(request || "").trim()
     ? `<section class="request markdown-body"><div class="request-label">原始要求</div>${exportBody(request, images, base, archiveBase, Boolean(relativeArchives))}</section>`
     : "";
+  const refs = reading?.sources?.length ? '<section aria-label="参考依据"><h2>参考依据</h2><p>以下是报告中的原句，不是来源引文。编号标明对应记录；据此作出的推断未经独立验证。导出文件不含受限原始记录。</p><ol>'+reading.sources.map(s=>'<li id="vega-ref-'+Number(s.n)+'" value="'+Number(s.n)+'">'+(s.text?'<b>报告原句：</b>'+escapeXml(s.text)+'<br>':'')+'出处类型：'+escapeXml(s.kind)+'。'+escapeXml(s.limit)+'</li>').join("")+'</ol></section>' : '';
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${heading}</title><style>${PRINT_CSS}</style></head>` +
-    `<body><h1 class="doc-title">${heading}</h1>${asked}<main class="markdown-body">${exportBody(markdown, images, base, archiveBase, Boolean(relativeArchives), true)}</main><script>${LIGHTBOX_SCRIPT}</script></body></html>`;
+    `<body><h1 class="doc-title">${heading}</h1>${asked}<main class="markdown-body">${exportBody(markdown, images, base, archiveBase, Boolean(relativeArchives), true, reading)}${refs}</main><script>${LIGHTBOX_SCRIPT}</script></body></html>`;
 }
 
-export function submitHtmlPreviewForm(fields, { action = "/api/previews/html", target = "_blank" } = {}) {
-  const form = document.createElement("form");
+export function submitHtmlPreviewForm(fields, { action = "/api/previews/html", target = "_blank", ownerDocument = document } = {}) {
+  const form = ownerDocument.createElement("form");
   form.method = "POST";
   form.action = action;
   form.target = target;
@@ -253,13 +254,13 @@ export function submitHtmlPreviewForm(fields, { action = "/api/previews/html", t
   form.style.display = "none";
   for (const [name, value] of Object.entries(fields)) {
     if (value === undefined || value === null || value === "") continue;
-    const input = document.createElement("input");
+    const input = ownerDocument.createElement("input");
     input.type = "hidden";
     input.name = name;
     input.value = String(value);
     form.appendChild(input);
   }
-  document.body.appendChild(form);
+  ownerDocument.body.appendChild(form);
   try {
     form.submit();
   } finally {
@@ -311,11 +312,11 @@ function resolvePreviewUrl(url) {
  * @param {number} [hooks.timeoutMs]
  */
 export async function previewHtml(
-  { title, request, markdown, archiveBase, origin, employeeId, taskId, groupId, csrf } = {},
+  { title, request, markdown, archiveBase, origin, employeeId, taskId, groupId, csrf, reading } = {},
   { open, fetcher, submitForm, timeoutMs = PREVIEW_FETCH_TIMEOUT_MS } = {},
 ) {
   if (!canPreviewHtml(markdown)) throw Error("当前产物不支持 HTML 预览");
-  const doc = buildResultHtmlDocument({ title, request, markdown, origin, archiveBase, relativeArchives: true });
+  const doc = buildResultHtmlDocument({ title, request, markdown, origin, archiveBase, reading, relativeArchives: true });
   const token = csrf ?? getPreviewCsrf();
   const fields = {
     title: title || "任务结果",

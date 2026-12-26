@@ -9,7 +9,7 @@ import Icon from "./Icon.vue";
 import DraftReportActions from "./DraftReportActions.vue";
 import { deliveryVersionPath } from "./export-meta.js";
 import { filesArchiveBase } from "./markdown.js";
-import MessageText from "./MessageText.vue";
+import ReportReading from "./ReportReading.vue";
 import HostAcceptancePanel from "./HostAcceptancePanel.vue";
 import { displayDeliveryReviewReason, displayDeliveryReviewLabel } from "../../shared/delivery-review-mode";
 import { displayDeliveryVersionStatusLabel } from "../../shared/delivery-version-history";
@@ -94,7 +94,7 @@ watch(rows, (entries, previous) => {
   if (!selection.value) return;
   const active = entries.find(row => row.version.id === selection.value.id);
   if (!active || (selection.value.mode === "diff" && active.previous?.id !== selection.value.previousId)) close();
-  else if (selection.value.mode === "body" && previous.find(row => row.version.id === active.version.id)?.version.status !== active.version.status)
+  else if (selection.value.mode === "body" && previous.some(row => row.version.id===active.version.id && (row.version.status!==active.version.status||row.version.hostAcceptance?.digest!==active.version.hostAcceptance?.digest)))
     void load(active, "body");
 });
 onBeforeUnmount(close);
@@ -121,6 +121,8 @@ async function load(row, mode) {
       if (!signal.aborted) result.value = { diff: diffDeliveryText(previous.text, current.text) };
     } else {
       const detail = await read(row.version.id, signal);
+      if (!signal.aborted && row.version.hostAcceptance?.digest && row.version.hostAcceptance.digest!==detail?.hostAcceptance?.digest)
+        throw Error("版本依据已更新，请重新打开。");
       if (!signal.aborted) result.value = detail;
     }
   } catch (e) {
@@ -177,11 +179,11 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
           <p v-else-if="!result" class="notice" role="status">正在读取版本…</p>
           <template v-else-if="selection.mode === 'body'">
             <div v-if="result.text && bodyMode(row.version.id) === 'preview'" class="draft-body draft-preview">
-              <MessageText :text="result.text" report :archive-base="filesArchiveBase(employeeId, taskId)" :verification-media="versionVerificationAssets(row.version,{employeeId,taskId,groupId},result.files)" />
+              <ReportReading :text="result.text" :detail="result" :version-id="row.version.id" :api="api" :employee-id="employeeId" :task-id="taskId" :group-id="groupId" :archive-base="filesArchiveBase(employeeId, taskId)" :verification-media="versionVerificationAssets(row.version,{employeeId,taskId,groupId},result.files)" />
             </div>
             <pre v-else-if="result.text" class="draft-body draft-raw">{{ result.text }}</pre>
             <p v-else class="notice">本版正文为空。</p>
-            <HostAcceptancePanel :acceptance="result.hostAcceptance" :causal-index="result.hostCausalIndex" :coverage-issues="result.hostCoverageIssues" :requirement-sources="result.hostRequirementSources" :requirement-claims="result.hostRequirementClaims" :requirement-assertions="result.hostRequirementAssertions" :report-citations="result.hostReportCitations" version-detail :version-id="row.version.id" :employee-id="employeeId" :task-id="taskId" :group-id="groupId" :api="api" />
+            <HostAcceptancePanel compact :acceptance="result.hostAcceptance" :causal-index="result.hostCausalIndex" :coverage-issues="result.hostCoverageIssues" :requirement-sources="result.hostRequirementSources" :requirement-claims="result.hostRequirementClaims" :requirement-assertions="result.hostRequirementAssertions" :report-citations="result.hostReportCitations" version-detail :version-id="row.version.id" :employee-id="employeeId" :task-id="taskId" :group-id="groupId" :api="api" />
             <details v-if="result.missing?.length" class="review-gaps" open>
               <summary>待核查 {{ result.missing.length }} 项</summary>
               <ol><li v-for="(gap, i) in result.missing" :key="i">{{ gap }}</li></ol>

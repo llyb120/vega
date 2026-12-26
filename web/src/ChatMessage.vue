@@ -8,6 +8,7 @@ import { finalChatNoticeBody } from "../../shared/chat-version-cards";
 import { availableChatStickerImage } from "../../shared/employee-stickers";
 import { stepOutputTitle } from "../../shared/step-output.js";
 import MessageText from "./MessageText.vue";
+import ReportReading from "./ReportReading.vue";
 import { fileVerificationAssets,versionVerificationAssets,verificationAnchored } from "./verification-media.js";
 import UserMessage from "./UserMessage.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
@@ -501,7 +502,7 @@ function resetVersionRead() {
   versionReadError.value="";
   versionReadBusy.value=false;
 }
-watch([()=>activeVersion.value?.id,linkedTaskId,archiveEmployeeId,()=>props.groupId],resetVersionRead,{flush:"sync"});
+watch([()=>activeVersion.value?.id,()=>activeVersion.value?.hostAcceptance?.digest,linkedTaskId,archiveEmployeeId,()=>props.groupId,()=>props.reportApi],resetVersionRead,{flush:"sync"});
 onBeforeUnmount(resetVersionRead);
 const exactVersionPath=computed(()=>versionLink.value && archiveEmployeeId.value ?
   deliveryVersionPath({employeeId:archiveEmployeeId.value,taskId:versionLink.value.taskId,groupId:props.groupId},versionLink.value.versionId):"");
@@ -520,7 +521,7 @@ async function readExactVersion(){
   try{
     const detail=await props.reportApi(path,"GET",undefined,{signal:request.signal});
     if(request.signal.aborted||!canReadExactVersion.value)return;
-    if(detail?.id!==wanted||path!==exactVersionPath.value)throw Error("原版本已不可见");
+    if(detail?.id!==wanted||path!==exactVersionPath.value||activeVersion.value?.hostAcceptance?.digest&&detail?.hostAcceptance?.digest!==activeVersion.value.hostAcceptance.digest)throw Error("原版本已不可见");
     versionDetail.value=detail;
   }catch(error){if(!request.signal.aborted)versionReadError.value=error?.message||"读取版本失败";}
   finally{if(versionReadRequest===request){versionReadBusy.value=false;versionReadRequest=undefined;}}
@@ -949,7 +950,7 @@ onBeforeUnmount(() => {
           </button>
           <p v-if="versionReadError" role="alert">{{ versionReadError }}</p>
           <div v-if="showExactVersionDetail" class="chat-vh-body">
-            <MessageText :text="versionDetail?.text || ''" report :archive-base="archiveBase" :verification-media="exactDetailVideoAssets" />
+            <ReportReading :text="versionDetail?.text || ''" :detail="versionDetail" :version-id="versionLink?.versionId" :api="reportApi" :employee-id="archiveEmployeeId" :task-id="versionLink?.taskId" :group-id="groupId" :archive-base="archiveBase" :verification-media="exactDetailVideoAssets" />
             <a v-for="(file, index) in versionDetail?.files || []" :key="index" class="chat-bubble-link"
               :href="'/api' + exactVersionPath + '/files/' + index" :download="file.name">{{ file.name }}</a>
           </div>

@@ -1,4 +1,5 @@
 <script setup vapor>
+import {reportReadingModel,staticReading} from "./report-reading.js";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { deliveryVersionKindLabel, deliveryVersionStatusLabel, displayDeliveryVersionStatusLabel, isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 import { canPreviewHtml, deliveryVersionPath, exportTitleOf } from "./export-meta.js";
@@ -76,7 +77,8 @@ async function run(format) {
     const limits = draft.caveats?.filter(line => !text.includes(line)) || [];
     const markdown = ["> **" + label.value + "**", lead && !text.startsWith(lead) ? lead : "", text,
       limits.length ? "### 注意事项与未验证项\n\n" + limits.map(line => "- " + line).join("\n") : ""].filter(Boolean).join("\n\n");
-    const params = { title: label.value + " · " + exportTitleOf(props.title, "任务报告"), markdown,
+    const reading=props.version && staticReading(reportReadingModel(draft,props.version.id),markdown);
+    const params = { reading, title: label.value + " · " + exportTitleOf(props.title, "任务报告"), markdown,
       notice: [label.value, ...limits].join("\n"), archiveBase: filesArchiveBase(props.employeeId, props.taskId) };
     if (format === "preview") {
       await previewHtml({ ...params, employeeId:props.employeeId, taskId:props.taskId,

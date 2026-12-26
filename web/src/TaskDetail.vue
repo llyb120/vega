@@ -2,6 +2,8 @@
 import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from "vue";
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
+import {reportReadingModel,staticReading} from "./report-reading.js";
+import ReportReading from "./ReportReading.vue";
 import { fileVerificationAssets, verificationAnchored } from "./verification-media.js";
 import StepOutputTimeline from "./StepOutputTimeline.vue";
 import DeliveryVersions from "./DeliveryVersions.vue";
@@ -44,7 +46,7 @@ import {
   taskTone,
 } from "./task-status";
 import { canPreviewHtml, deliveryVersionPath, exportTitleOf } from "./export-meta.js";
-import { previewHtml } from "./html-preview.js";
+import { previewHtml, submitHtmlPreviewForm } from "./html-preview.js";
 import { exportResult } from "./export-result.js";
 import { formatChunkLoadError } from "./chunk-recovery.js";
 import { filesArchiveBase } from "./markdown.js";
@@ -501,6 +503,34 @@ const currentReportVersion = computed(() => {
     isFinalDeliveryVersionStatus(v.status) && v.hostAcceptance?.digest===a.digest);
   return matches.length===1?matches[0]:null;
 });
+// A frozen publication is loaded only when its report is actually read.
+const readingDetail=shallowRef(null),readingBody=ref(null);let readingRequest,readingEpoch=0;
+function resetReading(){readingEpoch++;readingRequest?.controller.abort();readingRequest=undefined;readingDetail.value=null;}
+watch([()=>props.employeeId,()=>props.groupId,()=>props.task?.id,()=>props.api,()=>currentReportVersion.value?.id,
+  ()=>props.task?.hostAcceptance?.digest,()=>props.task?.summary,()=>props.task?.status,()=>props.task?.deliverable,()=>props.task?.result,activeView],resetReading,{flush:"sync"});
+onBeforeUnmount(resetReading);
+function loadReading(recheck=false,includeEmpty=false){
+  const v=currentReportVersion.value,a=props.task?.hostAcceptance,digest=a?.digest;
+  if(!includeEmpty&&Array.isArray(a?.facts)&&!a.omittedCount&&!a.facts.some(f=>f?.proofRef))return;
+  if(!v||!digest||!props.api||!props.employeeId||!props.task?.id)return;
+  if(readingRequest)return readingRequest.promise;
+  if(readingDetail.value&&!recheck)return readingDetail.value;
+  const controller=new AbortController(),epoch=readingEpoch;
+  const path=deliveryVersionPath({employeeId:props.employeeId,groupId:props.groupId,taskId:props.task.id},v.id);
+  const req={controller,promise:null};readingRequest=req;
+  req.promise=(async()=>{
+    try{
+      const d=await props.api(path,"GET",undefined,{signal:controller.signal});
+      if(epoch===readingEpoch&&!controller.signal.aborted&&d?.id===v.id&&typeof d.text==="string"&&d.hostAcceptance?.digest===digest){
+        readingDetail.value=d;return d;
+      }
+    }catch{}finally{if(readingRequest===req)readingRequest=undefined;}
+    if(epoch===readingEpoch)readingDetail.value=null;
+    return null;
+  })();
+  return req.promise;
+}
+watch([()=>currentReportVersion.value?.id,activeView,readingBody],()=>{if(readingBody.value?.open)void loadReading();},{flush:"post"});
 const reportCausalPanelId=useId(), reportCausalEl=ref(null), reportCausalView=ref("");
 const reportCausalOpen=computed(()=>!!reportCausalView.value);
 const reportCausalLoading=ref(false), reportCausalUnavailable=ref(""), reportCausal=shallowRef(null);
@@ -529,7 +559,7 @@ async function openReportCausal(view = "graph") {
     const controller=new AbortController(),signal=controller.signal;
     reportCausalRequest=controller;reportCausalLoading.value=true;
     try {
-      const detail=await props.api(deliveryVersionPath({employeeId:props.employeeId,taskId:props.task.id,groupId:props.groupId},version.id),"GET",undefined,{signal});
+      const detail=await loadReading(true,true);
       if(signal.aborted||reportCausalRequest!==controller)return;
       if(detail?.id!==version.id || typeof detail.text!=="string" ||
         detail.hostAcceptance?.digest!==digest || currentReportVersion.value?.id!==version.id){
@@ -555,6 +585,9 @@ const stepOutputEntries = computed(() => stepOutputTimeline(props.task.stepOutpu
 const stepIcon = { completed: "check", in_progress: "play", blocked: "alert" };
 const delivery = computed(() => deliveryView(props.task, parseTaskResultSections(props.task)));
 const parsedResult = computed(() => delivery.value.sections);
+watch([()=>currentReportVersion.value?.id,activeView,()=>delivery.value.lead,()=>parsedResult.value.mainContent],()=>{
+  if(activeView.value==="detail"&&delivery.value.lead&&!parsedResult.value.mainContent)void loadReading();
+},{immediate:true,flush:"post"});
 const artifacts = computed(() => {
   const seen = new Set();
   const files = (props.task.deliverableFiles || []).filter(file => {
@@ -599,40 +632,51 @@ const canExport = computed(() => !!exportMarkdown.value);
 const hasStageReport = computed(() => canShowStages.value && props.task.status === "done" &&
   (props.task.result || props.task.summary || canExport.value));
 const canPreview = computed(() => canPreviewHtml(exportMarkdown.value));
-async function runExport(format) {
-  if (exporting.value) return;
-  exporting.value = true;
-  exportError.value = "";
-  try {
-    await exportResult(format, { title: exportTitleOf(props.task.title || props.task.text), request: props.task.text, markdown: exportMarkdown.value, archiveBase: archiveBase.value });
-    exportOpen.value = false;
-  } catch (error) {
-    exportError.value = formatChunkLoadError(error);
-  } finally {
-    exporting.value = false;
-  }
+// Capture the clicked publication before any permission read: selection A can
+// change while its version request is in flight. Never resume by reading live B.
+function exportSnapshot(){
+  const epoch=readingEpoch,id=currentReportVersion.value?.id;
+  const params={title:exportTitleOf(props.task.title||props.task.text),request:props.task.text,markdown:exportMarkdown.value,
+    archiveBase:archiveBase.value,employeeId:props.employeeId,taskId:props.task.id,
+    groupId:props.groupId||props.task.group?.groupId,csrf:props.csrf||undefined};
+  return {params,scope:()=>epoch===readingEpoch&&params.markdown===exportMarkdown.value,
+    addReading(d){return {...params,reading:staticReading(reportReadingModel(d,id),params.markdown)};}};
 }
-async function runPreview() {
-  if (exporting.value || !canPreview.value) return;
-  exporting.value = true;
-  exportError.value = "";
-  try {
-    await previewHtml({
-      title: exportTitleOf(props.task.title || props.task.text),
-      request: props.task.text,
-      markdown: exportMarkdown.value,
-      archiveBase: archiveBase.value,
-      employeeId: props.employeeId,
-      taskId: props.task?.id,
-      groupId: props.groupId || props.task?.group?.groupId,
-      csrf: props.csrf || undefined,
-    });
-    exportOpen.value = false;
-  } catch (error) {
-    exportError.value = error?.message || String(error);
-  } finally {
-    exporting.value = false;
-  }
+async function runExport(format) {
+  if(exporting.value)return;
+  const snap=exportSnapshot();exporting.value=true;exportError.value="";
+  try{
+    let d;
+    if(["html","pdf"].includes(format))d=await loadReading(true);
+    if(!snap.scope())return;
+    if(d===null)throw Error("本版依据不可读取，请重新打开报告。");
+    await exportResult(format,snap.addReading(d));
+    if(snap.scope())exportOpen.value=false;
+  }catch(e){if(snap.scope())exportError.value=formatChunkLoadError(e);}
+  finally{exporting.value=false;}
+}
+async function runPreview(){
+  if(exporting.value||!canPreview.value)return;
+  const snap=exportSnapshot();exporting.value=true;exportError.value="";
+  let tab;
+  try{
+    const read=loadReading(true);
+    if(read?.then){
+      // Reserve a real target on the tap; publish via a native form within
+      // that window, not another window.open after the authorization request.
+      tab=window.open("","_blank");
+      if(!tab)throw Error("浏览器拦截了预览窗口，请允许弹出窗口后重试。");
+      tab.opener=null;tab.document.title="正在打开报告";tab.document.body.textContent="正在读取所选版本…";
+    }
+    const d=read?.then?await read:read;
+    if(!snap.scope()){tab?.close();return;}
+    if(d===null)throw Error("本版依据不可读取，请重新打开报告。");
+    if(tab?.closed)return;
+    const hooks=tab?{submitForm:(fields,options)=>submitHtmlPreviewForm(fields,{...options,target:"_self",ownerDocument:tab.document})}:undefined;
+    await previewHtml(snap.addReading(d),hooks);
+    if(snap.scope())exportOpen.value=false;
+  }catch(e){tab?.close();if(snap.scope())exportError.value=e?.message||String(e);}
+  finally{exporting.value=false;}
 }
 async function moveToClient() {
   if (busy.value || !clientId.value || !props.handoff) return;
@@ -1115,7 +1159,8 @@ async function runScheduleAction(action) {
       </div>
       <p v-if="exportError" class="export-error" role="alert">{{ exportError }}</p>
       <div class="result-box" :class="{ failed: task.status === 'failed' }">
-        <MessageText v-if="delivery.lead" class="delivery-lead" :text="delivery.lead" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" :verification-media="fileVerificationAssets(artifacts.files,archiveBase)" />
+        <ReportReading v-if="delivery.lead && !parsedResult.mainContent" class="delivery-lead" :detail="readingDetail" :version-id="currentReportVersion?.id" :api="api" :employee-id="employeeId" :task-id="task.id" :group-id="groupId" :text="delivery.lead" :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" :verification-media="fileVerificationAssets(artifacts.files,archiveBase)" />
+        <MessageText v-else-if="delivery.lead" class="delivery-lead" :text="delivery.lead" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" :verification-media="fileVerificationAssets(artifacts.files,archiveBase)" />
         <div v-if="delivery.partial" class="delivery-caveats">
           <strong><Icon name="alert" :size="14" />未覆盖或待验证</strong>
           <ul v-if="delivery.caveats.length">
@@ -1130,12 +1175,12 @@ async function runScheduleAction(action) {
             <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" :download-only="verificationAnchored(file, [delivery?.lead,parsedResult?.mainContent,draft?.text].filter(Boolean).join('\n'))" :annotate-image="annotateDeliveryImage" />
           </div>
         </div>
-        <details v-if="parsedResult.mainContent" class="result-evidence result-body" :open="!delivery.lead">
+        <details v-if="parsedResult.mainContent" ref="readingBody" class="result-evidence result-body" :open="!delivery.lead" @toggle="$event.currentTarget.open && loadReading()">
           <summary class="result-evidence-summary">
             <span class="result-evidence-label">交付正文</span>
           </summary>
           <div class="result-evidence-body">
-            <MessageText class="delivery-body" :text="parsedResult.mainContent" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" :verification-media="fileVerificationAssets(artifacts.files,archiveBase)" />
+            <ReportReading class="delivery-body" :text="parsedResult.mainContent" :detail="readingDetail" :version-id="currentReportVersion?.id" :api="api" :employee-id="employeeId" :task-id="task.id" :group-id="groupId" :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" :verification-media="fileVerificationAssets(artifacts.files,archiveBase)" />
           </div>
         </details>
         <details v-if="parsedResult.evidenceContent" class="result-evidence" :open="!parsedResult.mainContent">
@@ -1153,7 +1198,7 @@ async function runScheduleAction(action) {
             {{ reportCausalUnavailable }}
             <button v-if="currentReportVersion && api" type="button" class="sm ghost" @click="openReportCausal(reportCausalView)">重试</button>
           </p>
-          <HostAcceptancePanel v-if="task.hostAcceptance" :acceptance="reportCausal?.acceptance || task.hostAcceptance"
+          <HostAcceptancePanel v-if="task.hostAcceptance" :compact="!reportCausalOpen" :acceptance="reportCausal?.acceptance || task.hostAcceptance"
             :causal-index="reportCausal?.index" :coverage-issues="reportCausal?.issues" :requirement-sources="reportCausal?.requirementSources" :requirement-claims="reportCausal?.requirementClaims" :requirement-assertions="reportCausal?.requirementAssertions" :report-citations="reportCausal?.reportCitations"
             :version-detail="!!reportCausal" :open-causal="!!reportCausal && reportCausalView === 'graph'"
             :load-detail="currentReportVersion && !reportCausalOpen ? openReportCausal : undefined"
