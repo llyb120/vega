@@ -1,0 +1,4 @@
+/** Exact public, non-secret prompt used in the two authorized benchmark tasks.
+ * No live external requests are used in these deterministic regression tests. */
+export const SOURCE_QUESTIONS_PROMPT="仅查以下三个 Python 3.13 官方文档网页，给出三个独立结论：\n1. https://docs.python.org/3.13/library/sqlite3.html ：Connection 作为 with 上下文管理器退出时是否自动关闭连接？需要自动关闭时文档建议哪个工具？\n2. https://docs.python.org/3.13/library/zoneinfo.html ：ZoneInfo.clear_cache(only_keys=...) 会失效哪些缓存？传入不存在的 key 如何处理？\n3. https://docs.python.org/3.13/library/graphlib.html ：TopologicalSorter.prepare() 发现环时抛什么异常？是否仍可以取得不受环阻塞的节点？\n每项一条中文结论、一条不超过25个英文单词的对应原文短引和来源链接。只限这三个问题，基于实际打开的网页可见正文，不运行代码、不登录、不查询其他网站；无法确认则明确注明。";
+export const SOURCE_QUESTIONS_URLS=["https://docs.python.org/3.13/library/sqlite3.html","https://docs.python.org/3.13/library/zoneinfo.html","https://docs.python.org/3.13/library/graphlib.html"];

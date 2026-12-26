@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Store, type Session, type Message } from "../server/core/store";
 import type { Task } from "../server/core/employee";
-import { parseAuthenticatedRequirements, captureTaskRequirementInput, ensureTaskRequirementSet, checkTaskRequirements, requirementView, bindRequirementAttachmentInput, recordRequirementAttachmentChange, requirementExcerptSource, exactRequirementExcerpt, browserEvalQuoteStatus, BROWSER_EVAL_CONTEXT_POLICY, type BrowserEvalContextPolicy } from "../server/core/task-requirements";
+import { parseAssignedRequirements, parseAuthenticatedRequirements, captureTaskRequirementInput, ensureTaskRequirementSet, checkTaskRequirements, requirementView, bindRequirementAttachmentInput, recordRequirementAttachmentChange, requirementExcerptSource, exactRequirementExcerpt, browserEvalQuoteStatus, BROWSER_EVAL_CONTEXT_POLICY, type BrowserEvalContextPolicy } from "../server/core/task-requirements";
 import { mainCoverage, loadTaskBrief, recordPhaseInBrief, openPhaseCoverage, buildPhaseContextBrief } from "../server/core/phase-context";
 import { buildHostProofSummary, projectHostRequirementClaims, projectHostRequirementSources, validHostProofSummary, diagnoseFrozenBrowserEvalQuote } from "../server/core/host-proof";
 import { partialDigest } from "../server/core/partial-delivery";
 import { Redactor } from "../server/core/util";
+import { createHash } from "node:crypto";
+import { SOURCE_QUESTIONS_PROMPT, SOURCE_QUESTIONS_URLS } from "./source-question-fixture";
 
 function list(n:number,declared=n,prefix="item"){return "请逐项核查以下"+declared+"个对象：\n"+Array.from({length:n},(_,i)=>(i+1)+". "+prefix+(i+1)).join("\n");}
 async function fixture(t:any, taskText="普通任务"){
@@ -749,4 +751,170 @@ test("old signed frozen browser policy stays at 2KiB without modifying or upgrad
   assert.equal(projectHostRequirementClaims(legacy,claim)?.[0]?.citationState,"unlinked");
   await f.store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...row,text:JSON.stringify({ok:true,value:quote})}),f.root.id,row.seq);
   assert.equal(await diagnoseFrozenBrowserEvalQuote(f.store,legacy,f.task,f.root,"alice",ref,quote,authorize),"source_unavailable");
+});
+
+test("explicit numbered URL questions register authenticated clauses, not a semantic or closed scope",()=>{
+  const raw=SOURCE_QUESTIONS_PROMPT,parsed=parseAuthenticatedRequirements(raw);
+  assert.equal(parsed.scope,"registered");assert.equal(parsed.expectedCount,3);
+  assert.equal(parsed.items.length,3);
+  assert.deepEqual(parsed.items.map(i=>i.topicSourceUrl),SOURCE_QUESTIONS_URLS);
+  for(const [n,i] of parsed.items.entries()){
+    assert.equal(i.kind,"clause");assert.equal(i.requirementSource,"user_explicit");
+    assert(!i.label.includes("https://"));assert(!i.object.value.value.includes("https://"));
+    const original=raw.slice(i.span.start,i.span.end);
+    assert.equal(original,raw.split("\n")[n+1]);
+    assert.equal(i.span.digest,createHash("sha256").update(JSON.stringify(original)).digest("hex"));
+    assert(original.includes(i.object.value.value));
+  }
+  assert.deepEqual(parseAuthenticatedRequirements(raw.replace(/三个/g,"3个")).items.map(i=>i.id),parsed.items.map(i=>i.id));
+  assert.equal(parseAssignedRequirements(raw).scope,"unknown","model-authored task text cannot manufacture authenticated requirements");
+  const lines=raw.split("\n");
+  for(const value of [
+    raw.replace("以下三个","以下若干"),
+    raw.replace("以下三个","以下四个"),
+    raw.replace("给出三个","给出两个"),
+    raw.replace("仅查","例如查"),
+    raw.replace("2. https","3. https"),
+    raw.replace(SOURCE_QUESTIONS_URLS[0],SOURCE_QUESTIONS_URLS[0]+"?token=secret"),
+    raw.replace(SOURCE_QUESTIONS_URLS[0],SOURCE_QUESTIONS_URLS[0]+"#frag"),
+    raw.replace("https://docs.python.org/3.13/library/sqlite3.html","https://user:pw@docs.python.org/doc"),
+    raw.replace(SOURCE_QUESTIONS_URLS[0],"https://docs.python.org/token/abcdef"),
+    raw.replace(SOURCE_QUESTIONS_URLS[0],"https://docs.python.org/token=abcdef"),
+    raw.replace(SOURCE_QUESTIONS_URLS[0],"https://docs.python.org/access_token/abcdef"),
+    raw.replace(SOURCE_QUESTIONS_URLS[0],"https://docs.python.org/%74oken/abcdef"),
+    raw.replace(SOURCE_QUESTIONS_URLS[0],"https://docs.python.org/%73ecret/abcdef"),
+    raw.replace(SOURCE_QUESTIONS_URLS[0],"https://docs.python.org/hidden\\token/abcdef"),
+    raw.replace(lines[2],lines[1].replace("1. ","2. ")),
+    raw+"\n4. https://example.test/ ：第四个问题？",
+    raw+"\n调查以下2项：\n1. 新事项？\n2. 另一事项？",
+    raw+"\n每项之外还需核查额外数据。",
+    raw+"\n另外请获取新问题的答案。",
+    "> "+raw,
+    "```\n"+raw+"\n```",
+  ]){
+    const bad=parseAuthenticatedRequirements(value);
+    // Legacy explicit object/topic grammar remains available separately; no
+    // ambiguous input may create one of these authenticated URL-question IDs.
+    assert(!bad.items.some(i=>i.topicSourceUrl),value);
+  }
+  const repeated=raw.replace(SOURCE_QUESTIONS_URLS[1],SOURCE_QUESTIONS_URLS[0]);
+  const same=parseAuthenticatedRequirements(repeated);
+  assert.equal(same.items.length,3,"one source can contain independent questions");
+  assert.notEqual(same.items[0].id,same.items[1].id);
+  const cross=raw.replace(lines[2],lines[2].slice(0,lines[2].indexOf("：")+1)+parsed.items[0].object.value.value);
+  const compare=parseAuthenticatedRequirements(cross);
+  assert.equal(compare.items.length,3,"the same question at distinct declared sources remains two independent checks");
+  assert.notEqual(compare.items[0].id,compare.items[1].id);
+
+});
+
+test("authenticated source questions use original source authority; model text, split source and revoked source stay outside the new registered scope",async t=>{
+  const f=await fixture(t,SOURCE_QUESTIONS_PROMPT);
+  assert.equal((await ensureTaskRequirementSet(f.store,f.root,f.task))?.scope,"unknown");
+  const wrong=await fixture(t,SOURCE_QUESTIONS_PROMPT);
+  await wrong.capture(SOURCE_QUESTIONS_PROMPT,"direct","stranger");
+  assert.equal((await ensureTaskRequirementSet(wrong.store,wrong.root,wrong.task))?.scope,"unknown");
+  const mismatched=await fixture(t,"Unrelated task");
+  await mismatched.capture(SOURCE_QUESTIONS_PROMPT,"direct","alice");
+  assert.equal((await ensureTaskRequirementSet(mismatched.store,mismatched.root,mismatched.task))?.scope,"unknown");
+  const inherited=await fixture(t,SOURCE_QUESTIONS_PROMPT);
+  const historical=await inherited.store.append(inherited.chat.id,{role:"user",actorId:"alice",text:SOURCE_QUESTIONS_PROMPT});
+  inherited.task.chatSource={session:inherited.chat.id,seq:historical.seq!};inherited.task.origin="previous-task";await inherited.save();
+  assert.equal((await ensureTaskRequirementSet(inherited.store,inherited.root,inherited.task))?.scope,"unknown");
+  const anonymous=await fixture(t,SOURCE_QUESTIONS_PROMPT);
+  const legacy=await anonymous.store.append(anonymous.chat.id,{role:"user",text:SOURCE_QUESTIONS_PROMPT});
+  anonymous.task.chatSource={session:anonymous.chat.id,seq:legacy.seq!};await anonymous.save();
+  assert.equal((await ensureTaskRequirementSet(anonymous.store,anonymous.root,anonymous.task))?.scope,"unknown");
+  const split=await fixture(t,SOURCE_QUESTIONS_PROMPT);
+  const original=await split.store.append(split.chat.id,{role:"user",actorId:"alice",text:SOURCE_QUESTIONS_PROMPT});
+  split.task.chatSource={session:split.chat.id,seq:original.seq!};split.task.chatSourceSeqs=[original.seq!];split.task.dmDispatch={body:SOURCE_QUESTIONS_PROMPT,split:true};await split.save();
+  assert.equal((await ensureTaskRequirementSet(split.store,split.root,split.task))?.scope,"unknown");
+  const auth=await fixture(t,SOURCE_QUESTIONS_PROMPT);
+  const user=await auth.store.append(auth.chat.id,{role:"user",actorId:"alice",text:SOURCE_QUESTIONS_PROMPT});
+  auth.task.chatSource={session:auth.chat.id,seq:user.seq!};auth.task.chatSourceSeqs=[user.seq!];await auth.save();
+  const set=await ensureTaskRequirementSet(auth.store,auth.root,auth.task);
+  assert.equal(set?.scope,"registered");assert.equal(set?.items.length,3);
+  await auth.store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...user,actorId:"stranger"}),auth.chat.id,user.seq);
+  const revoked=await ensureTaskRequirementSet(auth.store,auth.root,auth.task);
+  assert.equal(revoked?.scope,"unknown");assert.equal(revoked?.items.length,0);assert.equal(revoked?.unavailable,true);
+});
+
+test("declared URL-question source cannot be satisfied by visiting a page, wrong-source literal, or arbitrary JS; final claims remain optional",async t=>{
+  const f=await fixture(t,SOURCE_QUESTIONS_PROMPT);
+  await f.capture(SOURCE_QUESTIONS_PROMPT);
+  const set=await ensureTaskRequirementSet(f.store,f.root,f.task);
+  assert.equal(set?.scope,"registered");assert.equal(set?.items.length,3);
+  const view=requirementView(set)!;
+  assert.deepEqual(view.items.map(i=>i.topicSourceUrl),SOURCE_QUESTIONS_URLS);
+  const literal="The connection is not automatically closed.";
+  const quote2="Keys that do not exist are ignored.";
+  const quote3="Nodes not blocked by a cycle remain available.";
+  const one=await f.append(f.root,{tab:"T1",snapshotId:"real-1",url:SOURCE_QUESTIONS_URLS[0],text:literal},"browser_view",{tab:"T1"});
+  const wrong=await f.append(f.root,{tab:"T2",snapshotId:"real-2",url:SOURCE_QUESTIONS_URLS[0],text:"ZoneInfo.clear_cache(only_keys=...) 会失效哪些缓存？\n"+quote2},"browser_view",{tab:"T2"});
+  const arbitrary=await f.append(f.root,{url:SOURCE_QUESTIONS_URLS[2],value:quote3},"browser_eval",{tab:"T3",code:"fixture"});
+  // Even exact target words on a different URL are not that investigation.
+  let checked=await f.check();
+  const items=set!.items;
+  assert.equal(checked.summary.facts.find(x=>x.id===items[1].id)?.state,"pending");
+  assert.equal(checked.summary.facts.find(x=>x.id===items[1].id)?.investigated,false);
+  assert.equal(checked.summary.facts.find(x=>x.id===items[2].id)?.state,"pending");
+  const visited=await f.append(f.root,{tab:"T3",snapshotId:"real-3",url:SOURCE_QUESTIONS_URLS[1],text:"Welcome"},"browser_view",{tab:"T3"});
+  checked=await f.check();
+  assert.equal(checked.summary.facts.find(x=>x.id===items[1].id)?.state,"unknown");
+  assert.equal(checked.summary.facts.find(x=>x.id===items[1].id)?.investigated,false);
+
+  assert.equal(checked.summary.requiredCount,3);assert.equal(checked.summary.coverage?.sourceAssociationCount,0);
+  assert.equal(checked.summary.coverage?.programVerifiedCount,0);assert.deepEqual(checked.gaps,[]);
+  checked=await checkTaskRequirements(f.store,f.root,f.task,[await f.source()],[
+    {id:items[0].id,claim:"连接不会自动关闭。",ref:"main#"+one.seq,evidence:literal},
+    {id:items[1].id,claim:"本项暂未确认。",ref:"main#"+wrong.seq,evidence:quote2},
+    {id:items[2].id,claim:"本项工具返回仍待核实。",ref:"main#"+arbitrary.seq,evidence:quote3},
+    {id:items[1].id,ref:"main#"+visited.seq,evidence:quote2},
+  ]);
+  assert.equal(checked.summary.coverage?.sourceAssociationCount,1);
+  assert.equal(checked.summary.coverage?.toolOutputAssociationCount,1);
+  assert.equal(checked.summary.coverage?.programVerifiedCount,0);
+  assert.equal(checked.summary.coverage?.evidenceCount,0);
+  assert.equal(checked.reportClaimRefs[items[1].id],undefined,"exact quote on another source cannot bind the declared URL");
+  assert.equal(checked.reportEvidenceKinds[items[0].id]["main#"+one.seq],"native_observation");
+  assert.equal(checked.reportEvidenceKinds[items[2].id]["main#"+arbitrary.seq],"tool_output");
+  assert.equal(checked.summary.facts.find(x=>x.id===items[0].id)?.investigated,true);
+  assert.equal(checked.summary.facts.find(x=>x.id===items[1].id)?.investigated,false);
+  assert.equal(checked.summary.facts.find(x=>x.id===items[2].id)?.investigated,true,"explicit actual tool return is only an attempt");
+  assert.equal(checked.summary.facts.find(x=>x.id===items[2].id)?.state,"unknown");
+  assert.equal(checked.summary.facts.find(x=>x.id===items[2].id)?.evidenceState,"unconfirmed");
+  assert.equal(checked.summary.coverage?.investigatedCount,2,"attempt count is not a count of visits to declared sources");
+
+  assert.deepEqual(checked.gaps,[],"no new blocking/retry condition for these semantic questions");
+  // Output-only associations retain the original signed-proof invariant:
+  // an actual attempted tool return can freeze as unconfirmed, never native.
+  const outputOnly=await checkTaskRequirements(f.store,f.root,f.task,[await f.source()],[
+    {id:items[2].id,claim:"本项工具返回仍待核实。",ref:"main#"+arbitrary.seq,evidence:quote3},
+  ]);
+  assert.equal(outputOnly.summary.coverage?.sourceAssociationCount,0);
+  assert.equal(outputOnly.summary.coverage?.toolOutputAssociationCount,1);
+  const report="本项工具返回仍待核实。",ref="main#"+arbitrary.seq;
+  const packet={disposition:"host_checked" as const,bodyDigest:partialDigest(report),reportBody:report,
+    requirements:outputOnly.summary,requirementEvidence:outputOnly.requirementEvidence,reportEvidence:outputOnly.reportEvidence,
+    reportExcerpts:outputOnly.reportExcerpts,reportClaims:outputOnly.reportClaims,reportClaimRefs:outputOnly.reportClaimRefs,
+    reportEvidenceKinds:outputOnly.reportEvidenceKinds,sources:[{...await f.source(),after:0}],
+    proofs:[{ref,tool:"browser_eval",ok:true,result:arbitrary.text!}]};
+  const proof=await buildHostProofSummary(f.store,f.root,f.task,packet,new Redactor(),new AbortController().signal);
+  assert.ok(proof);assert(validHostProofSummary(proof));
+  assert.equal(projectHostRequirementClaims(proof,report)?.[0]?.citationState,"tool_output");
+  assert.equal(proof.acceptance.coverage?.programVerifiedCount,0);
+  assert.equal(proof.acceptance.coverage?.sourceAssociationCount,0);
+  assert.equal(await buildHostProofSummary(f.store,f.root,f.task,{...packet,requirements:{...outputOnly.summary,
+    coverage:{...outputOnly.summary.coverage!,toolOutputAssociationCount:outputOnly.summary.requiredCount+1}}},
+    new Redactor(),new AbortController().signal),undefined,"original inflated-count guard remains");
+
+  const same=await fixture(t,SOURCE_QUESTIONS_PROMPT.replace(SOURCE_QUESTIONS_URLS[1],SOURCE_QUESTIONS_URLS[0]));
+  await same.capture(same.task.text);const sameSet=(await ensureTaskRequirementSet(same.store,same.root,same.task))!;
+  const shared=await same.append(same.root,{tab:"T1",snapshotId:"shared-1",url:SOURCE_QUESTIONS_URLS[0],text:literal+"\n"+quote2},"browser_view",{tab:"T1"});
+  const sameChecked=await checkTaskRequirements(same.store,same.root,same.task,[await same.source()],[
+    {id:sameSet.items[0].id,claim:"本项结论一",ref:"main#"+shared.seq,evidence:literal},
+    {id:sameSet.items[1].id,claim:"本项结论二",ref:"main#"+shared.seq,evidence:quote2},
+  ]);
+  assert.equal(sameChecked.summary.coverage?.sourceAssociationCount,2);
+  assert.equal(sameChecked.summary.coverage?.programVerifiedCount,0);
 });

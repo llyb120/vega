@@ -19,7 +19,7 @@ const LIMIT=1024, MAX_INPUT=128*1024, MAX_RECEIPT=512*1024;
 type Scalar={type:"string"|"number"|"boolean"|"null";value:string};
 type SourceConstraint={tool:"read"|"browser_view"|"browser_eval"|"mcp";target:string};
 type Binding={key:string;value:Scalar};
-export type RequirementItemV1={id:string;label:string;object:Binding;kind?:"clause";requirementSource?:"user_explicit"|"model_registered";field?:string;expected?:Scalar;unit?:Binding;source?:SourceConstraint;span:{start:number;end:number;digest:string}};
+export type RequirementItemV1={id:string;label:string;object:Binding;kind?:"clause";requirementSource?:"user_explicit"|"model_registered";topicSourceUrl?:string;field?:string;expected?:Scalar;unit?:Binding;source?:SourceConstraint;span:{start:number;end:number;digest:string}};
 export type RequirementSetV1={version:1;taskId:string;revision:number;sourceScopeDigest:string;scope:"closed"|"registered"|"unknown";items:RequirementItemV1[];expectedCount?:number;frame:string;sourceDigest?:string;attachmentDigest?:string;attachmentFences?:AttachmentFence[];assignmentDigest?:string;unavailable?:true};
 type Parsed={scope:"closed"|"registered"|"unknown";items:RequirementItemV1[];expectedCount?:number;mode:"replace"|"add"};
 export type AuthenticatedRequirementInput={employeeId:string;ownerId:string;actorId:string;text:string;kind:"direct"|"supplement";source?:{session:string;seq:number}};
@@ -140,6 +140,64 @@ function parseTopicList(text:string,origin:"user_explicit"|"model_registered"):P
   const closed=origin==="user_explicit"&&section.index===0&&lineIndex===rows.length&&expected===items.length;
   return {scope:closed?"closed":"registered",items,expectedCount:expected,mode:origin==="user_explicit"&&section.replace?"replace":"add"};
 }
+/** Positive explicit count: no approximate quantities, choices or implicit scope. */
+function sourceQuestionCount(value:string):number|undefined{
+  if(/^[1-9]\d{0,3}$/.test(value)){
+    const n=Number(value);return n<=LIMIT?n:undefined;
+  }
+  const digits:Record<string,number>={一:1,二:2,两:2,三:3,四:4,五:5,六:6,七:7,八:8,九:9};
+  if(value in digits)return digits[value];
+  const tens=/^([二三四五六七八九])?十([一二三四五六七八九])?$/.exec(value);
+  if(tens)return (tens[1]?digits[tens[1]]:1)*10+(tens[2]?digits[tens[2]]:0);
+}
+const sourceQuestionRow=/^\s*(\d+)[.、)]\s+(https?:\/\/[^\s：]+)(?:\s+[：:]?\s*|：\s*)(.+?)\s*$/u;
+/** Narrow positive grammar for explicit URL + question rows. Authenticated
+ * input only. Targets are data, never tool instructions, authorizations or
+ * proof that the question was answered. Even an exact count registers the
+ * enumerated questions, not an exhaustive interpretation of the request. */
+function parseNumberedSourceQuestions(text:string):Parsed|undefined{
+  const rows=text.split("\n");
+  // Leave the existing object, prose and typed grammars alone.
+  if(rows.length<3||!/^\s*1[.、)]\s+https?:\/\//u.test(rows[1]||""))return;
+  const header=/^(?:请\s*)?(?:(?:仅|只)\s*)?(?:(?:逐项|逐个|全部)\s*)?(?:调查|核查|检查|查看|访问|阅读|核实|确认|研究|查)以下\s*(\d{1,4}|[一二两三四五六七八九十]{1,3})\s*(?:个|项|条|份)\s*(.*?)\s*[：:]$/u.exec(rows[0].trim());
+  if(!header)return;
+  const count=sourceQuestionCount(header[1]);
+  if(!count||count<2||/[例示]|任选|可选|随机|或者|假设|可能|参考|不限|至少|大约|若干/u.test(rows[0]))return unknown();
+  const title=header[2].split(/[，,]/u).map(s=>s.trim());
+  if(title.length>2||title[0]&&!/^[^：:；;!?？。]{0,100}(?:网页|页面|文档|链接|问题|事项|条目)$/u.test(title[0]))return unknown();
+  if(title.length===2){
+    const output=/^(?:(?:分别|逐项)\s*)?(?:给出|提供|说明|回答)\s*(?:(\d{1,4}|[一二两三四五六七八九十]{1,3})\s*(?:个|项|条))?\s*(?:独立)?(?:结论|答案|结果)$/u.exec(title[1]);
+    if(!output||output[1]&&sourceQuestionCount(output[1])!==count)return unknown();
+  }
+  let start=rows[0].length+1;
+  const items:RequirementItemV1[]=[];
+  const questions=new Set<string>();
+  for(let n=1;n<=count;n++){
+    const line=rows[n];
+    if(!line)return unknown();
+    const row=sourceQuestionRow.exec(line);
+    if(!row||Number(row[1])!==n||row[1]!==String(n))return unknown();
+    const rawUrl=row[2],target=targetUrl(rawUrl),question=row[3],path=target?new URL(target).pathname:"";
+    const unique=JSON.stringify([target,question.replace(/\s+/g," ")]);
+    if(!target||/[%\\]/.test(rawUrl)||!/^\/[A-Za-z0-9._~/-]*$/.test(path)||!safeValue(rawUrl)||!safeValue(target)||!safeClause(question)||
+      !/[?？]$/u.test(question)||questions.has(unique)||
+      /(?:^|[\/._-])(?:password|passwd|credential|api[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|authorization|session[_-]?id)(?:[\/._-]|$)/i.test(path)||
+      /[a-z0-9_-]{40,}/i.test(path))return unknown();
+    const span={start,end:start+line.length,digest:sha(line)};
+    const item=clauseItem(question,span,"user_explicit");
+    if(!item)return unknown();
+    item.id="R-"+sha(["source-question",target,question]).slice(0,24);
+    item.topicSourceUrl=target;
+    items.push(item);questions.add(unique);start+=line.length+1;
+  }
+  // Output and limit descriptions are not extra questions or proof of
+  // completeness. Additional lists or ambiguous work stay unknown.
+  for(const tail of rows.slice(count+1).map(l=>l.trim()).filter(Boolean)){
+    if(!/^(?:每项|每条|每个|分别|输出|交付|回答|格式|只限|仅限|范围|限制|约束|要求|无法确认)/u.test(tail)||
+      /(?:https?:\/\/|另外|还有|还要|还需|还须|还应|额外|补充|新增|再查|并查|以及查|另查|(?:请|需要|必须|同时|并且)(?:调查|核查|查看|访问|查询)|例如|示例|至少|不限|任选|[?？])/u.test(tail))return unknown();
+  }
+  return {scope:"registered",items,expectedCount:count,mode:"add"};
+}
 export function parseAssignedRequirements(text:string):Parsed{
   return parseTopicList(text.replace(/\r\n?/g,"\n").trim(),"model_registered");
 }
@@ -176,6 +234,8 @@ export function parseAuthenticatedRequirements(input:string):Parsed{
     if(new Set(items.map(i=>i.id)).size!==items.length)return unknown();
     return {scope:"closed",items,mode};
   }
+  const questions=parseNumberedSourceQuestions(text);
+  if(questions)return questions;
   // Positive, explicit list grammar only. Do not guess at bullets inside an
   // ordinary prose request, code, a list of examples, or an open investigation.
   const newline=text.indexOf("\n");
@@ -200,6 +260,16 @@ export function parseAuthenticatedRequirements(input:string):Parsed{
   return {scope:expected===items.length?"closed":"registered",items,expectedCount:expected,
     mode:header.startsWith("改为")||header.startsWith("本次改为")?"replace":"add"};
 }
+/** New source-question authority is strictly input-bound. Inherited
+ * group/previous-task pointers can describe a larger request; do not
+ * interpret them as the current task's exact numbered checklist. */
+function scopedAuthenticatedRequirements(text:string,task:Task,kind:AuthenticatedRequirementInput["kind"],source?:AuthenticatedRequirementInput["source"]){
+  const parsed=parseAuthenticatedRequirements(text);
+  if(!parsed.items.some(i=>i.topicSourceUrl))return parsed;
+  if(kind==="direct"&&(task.dmDispatch?.split||
+    (source?(!!task.group||!!task.origin&&!task.dmDispatch):sourceDigest(task.text||"")!==sourceDigest(text))))return unknown();
+  return parsed;
+}
 function profileIdentity(p:EmployeeProfile|undefined,employee:string,owner:string){return !!p&&p.ownerId===owner&&(p.id===undefined||p.id===employee);}
 async function profile(store:Store,employee:string){return employee==="default"?store.get<EmployeeProfile|undefined>("employee",undefined):store.object<EmployeeProfile>("employee",employee);}
 async function actorAllowed(store:Store,task:Task,p:EmployeeProfile,actor:string){
@@ -212,10 +282,11 @@ async function actorAllowed(store:Store,task:Task,p:EmployeeProfile,actor:string
   if(actor===p.ownerId)return true;
   return actor===task.creatorId&&!!(await getShare(store,p))?.members.some(m=>m.userId===actor&&m.access==="use");
 }
-async function sourceCurrent(store:Store,ref:{session:string;seq:number},actor:string,digest:string){
+async function sourceCurrent(store:Store,ref:{session:string;seq:number},actor:string,digest:string,strictActor=false){
   const row=await modelHistoryMessage(store,ref.session,ref.seq);
   return !!row&&row.role==="user"&&(!row.actorId||row.actorId===actor)&&(!row.author||row.author.kind==="user"&&row.author.id===actor)&&
-    !row.privateResultRef&&!row.retiredContextReceipt&&typeof row.text==="string"&&sourceDigest(row.text)===digest;
+    !row.privateResultRef&&!row.retiredContextReceipt&&typeof row.text==="string"&&sourceDigest(row.text)===digest&&
+    (!strictActor||row.actorId===actor||row.author?.kind==="user"&&row.author.id===actor);
 }
 async function sourceBound(store:Store,task:Task,p:EmployeeProfile,ref:{session:string;seq:number}){
   if(task.group){const group=await store.object<import("./groups").Group>("group",task.group.groupId);return group?.session===ref.session;}
@@ -302,7 +373,7 @@ export async function captureTaskRequirementInput(store:Store,task:Task,input:Au
   const preCreate=inCallerTransaction&&input.kind==="direct"&&revision===0&&task.status==="queued"&&!session;
   const digest=sourceDigest(input.text);
   const value:Captured={identity:expectedIdentity,actor:actorId,sourceDigest:digest,
-    ...(input.source&&{source:input.source}),parsed:parseAuthenticatedRequirements(input.text),kind:input.kind};
+    ...(input.source&&{source:input.source}),parsed:scopedAuthenticatedRequirements(input.text,task,input.kind,input.source),kind:input.kind};
   await store.transaction(async()=>{
     if(revisionOf(task)!==revision||identity(task,employeeId,ownerId)!==expectedIdentity||
        task.workSession!==session||task.owner.token||await store.object(RETIRED_TASK_HISTORY,task.id))return;
@@ -315,7 +386,7 @@ export async function captureTaskRequirementInput(store:Store,task:Task,input:Au
       if(record.employee!==employeeId||identity(record.task,employeeId,ownerId)!==expectedIdentity||record.task.workSession!==session||
           priorRevision!==revision&&!(inCallerTransaction&&input.kind==="supplement"&&priorRevision+1===revision))return;
     }
-    if(input.source&&(!await sourceBound(store,task,p!,input.source)||!await sourceCurrent(store,input.source,actorId,digest)))return;
+    if(input.source&&(!await sourceBound(store,task,p!,input.source)||!await sourceCurrent(store,input.source,actorId,digest,value.parsed.items.some(i=>i.topicSourceUrl))))return;
     const id="input:"+revision;
     const old=await store.object<Captured>(kind(task.id),id);
     if(!old){
@@ -341,7 +412,7 @@ async function initialInput(store:Store,task:Task,p:EmployeeProfile,employee:str
   if(!row||row.role!=="user"||typeof row.text!=="string"||row.privateResultRef||row.retiredContextReceipt||
     row.actorId&&row.actorId!==actor||row.author&&(row.author.kind!=="user"||row.author.id!==actor))return;
   return {identity:identity(task,employee,p.ownerId!),actor,source:ref,sourceDigest:sourceDigest(row.text),
-    parsed:parseAuthenticatedRequirements(row.text),kind:"direct"};
+    parsed:scopedAuthenticatedRequirements(row.text,task,"direct",ref),kind:"direct"};
 }
 async function frameIdentity(store:Store,root:Session,task:Task){
   if(!root.employeeId||!root.ownerId||root.id!==task.workSession||root.taskId!==task.id||root.phaseRole||root.phaseParent||root.stageSource||
@@ -363,7 +434,7 @@ async function frameIdentity(store:Store,root:Session,task:Task){
 }
 async function capturedCurrent(store:Store,task:Task,p:EmployeeProfile,cap:Captured|undefined,employee:string){
   return !!cap&&cap.identity===identity(task,employee,p.ownerId!)&&await actorAllowed(store,task,p,cap.actor)&&
-    (!cap.source||await sourceBound(store,task,p,cap.source)&&await sourceCurrent(store,cap.source,cap.actor,cap.sourceDigest));
+    (!cap.source||await sourceBound(store,task,p,cap.source)&&await sourceCurrent(store,cap.source,cap.actor,cap.sourceDigest,cap.parsed.items.some(i=>i.topicSourceUrl)));
 }
 type SavedSet=RequirementSetV1&{authority?:Captured[]};
 export async function ensureTaskRequirementSet(store:Store,root:Session,task:Task):Promise<RequirementSetV1|undefined>{
@@ -389,8 +460,9 @@ export async function ensureTaskRequirementSet(store:Store,root:Session,task:Tas
     const source=cap.source?await modelHistoryMessage(store,cap.source.session,cap.source.seq):undefined;
     const text=source?.text??(cap.kind==="direct"&&revision===0?task.text:cap.kind==="supplement"?task.lastSupplement:undefined);
     if(typeof text==="string"&&sourceDigest(text)===cap.sourceDigest){
-      const parsed=parseAuthenticatedRequirements(text);
-      if(parsed.items.length)cap={...cap,parsed};
+      const parsed=scopedAuthenticatedRequirements(text,task,cap.kind,cap.source);
+      const candidate={...cap,parsed};
+      if(parsed.items.length&&await capturedCurrent(store,task,context.p,candidate,root.employeeId!))cap=candidate;
     }
   }
   return store.transaction(async()=>{
@@ -452,7 +524,7 @@ export function requirementView(set:RequirementSetV1|undefined,offset=0,limit=32
   let chars=0;
   for(const i of set.items.slice(start,start+width)){
     const item={id:i.id,object:i.object,...(i.kind==="clause"&&{kind:"clause",criterion:i.object.value.value}),requirementSource:isAuthoritativeRequirement(i)?"user_explicit":"model_registered",...(i.field&&{field:i.field,expected:i.expected}),...(i.unit&&{unit:i.unit}),
-      ...(i.source&&{source:i.source}),label:i.label};
+      ...(i.source&&{source:i.source}),...(i.topicSourceUrl&&{topicSourceUrl:i.topicSourceUrl}),label:i.label};
     const length=JSON.stringify(item).length;
     if(chars+length>8000)break;
     items.push(item);chars+=length;
@@ -646,7 +718,7 @@ export function requirementAnchorValid(set:RequirementSetV1|undefined,id:string,
       if(!coverageObservation(candidate.row,0,true)||!callOrigin(candidate.row,candidate.rows))return false;
       // Natural-language anchors prove that a real source quotation exists,
       // never that a generic term or source statement satisfies the topic.
-      return !!nativeAnchor(candidate.row,a);
+      return nativeTopicMatches(item,candidate.row)&&!!nativeAnchor(candidate.row,a);
     }
     const state=requirementObservation(item,candidate.row,candidate.rows);
     return state===(item.field?"condition_met":"observed");});
@@ -837,17 +909,26 @@ function explicitUndisclosed(topic:string,statement:string){
   const prefix=normalized.match(/^(?:(?:官方|来源|该来源|本来源|该页面|本页面|文档|the source|source)\s*)?(?:尚未公开|尚未披露|尚未公布|仍未公开|仍未披露|未公开|未披露|未公布|没有披露|不予披露|(?:has\s+)?not (?:publicly )?(?:disclosed|published|specified))\s*[：:]?\s*/i);
   return !!prefix&&sameSubject(normalized.slice(prefix[0].length));
 }
+/** Browser-produced top-level URL only. Nested arbitrary JS output cannot
+ * forge this identity. Unconstrained historical topics are not affected. */
+function nativeTopicUrl(row:Readonly<Message>){
+  if(!isNativeBrowser(row.name))return;
+  try{const body=JSON.parse(row.text||"");return typeof body?.url==="string"?targetUrl(body.url):undefined;}catch{return;}
+}
+function nativeTopicMatches(item:RequirementItemV1|undefined,row:Readonly<Message>){
+  return !item?.topicSourceUrl||nativeTopicUrl(row)===item.topicSourceUrl;
+}
 function nativeAnchor(row:Readonly<Message>,anchor:CoverageAnchor){
   if(anchor.receiptDigest&&anchor.receiptDigest!==receiptDigest(row)||!anchor.evidence)return;
   const t=observationText(row),quote=t&&actualPassage(t,anchor.evidence);
   return quote&&!unresolvedStatement(quote)?quote:undefined;
 }
 type LinkedRequirementSource={kind:"native_observation"|"tool_output";quote:string;raw:boolean;valueRawStart?:number|null};
-function explicitSource(receipt:ActualReceipt,anchor:CoverageAnchor):LinkedRequirementSource|undefined{
+function explicitSource(receipt:ActualReceipt,anchor:CoverageAnchor,item?:RequirementItemV1):LinkedRequirementSource|undefined{
   if(anchor.receiptDigest&&anchor.receiptDigest!==receiptDigest(receipt.row)||!anchor.evidence)return;
   const native=receipt.source.allowedRefs.has(receipt.ref)&&!receipt.source.selfProducedRefs?.has(receipt.ref)&&receipt.text;
   const quote=native&&actualPassage(native,anchor.evidence);
-  if(quote)return {kind:"native_observation" as const,quote,raw:false};
+  if(quote)return nativeTopicMatches(item,receipt.row)?{kind:"native_observation" as const,quote,raw:false}:undefined;
   // A real arbitrary-tool return can be linked as a tool output. A
   // self-written-file readback never becomes independent native evidence.
   if(!receipt.source.allowedRefs.has(receipt.ref)&&!receipt.source.toolOutputRefs?.has(receipt.ref))return;
@@ -1064,7 +1145,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     // A real explicit command/JS return may explain an unresolved typed
     // item, but cannot discharge it or widen the mechanical source gate.
     for(const a of anchors.get(item.id)||[]){
-      const receipt=actualByRef.get(a.ref),source=receipt&&explicitSource(receipt,a.anchor);
+      const receipt=actualByRef.get(a.ref),source=receipt&&explicitSource(receipt,a.anchor,item);
       if(!receipt||source?.kind!=="tool_output"||reportEvidenceKinds[item.id]?.[a.ref])continue;
       const refs=reportEvidence[item.id]||[];
       if(!refs.includes(a.ref)&&refs.length>=16)continue;
@@ -1085,6 +1166,13 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   for(const value of [...actualByRef.values()].reverse())if(value.text&&characters+value.text.length<=512*1024){
     automatic.push(value);characters+=value.text.length;
   }
+  // One bounded, frame-local index only when URL-bound questions exist;
+  // never reparse all receipts independently for every enumerated question.
+  const automaticByUrl=new Map<string,ActualReceipt[]>();
+  if(clauses.some(item=>item.topicSourceUrl))for(const receipt of automatic){
+    const url=nativeTopicUrl(receipt.row);if(!url)continue;
+    const group=automaticByUrl.get(url)||[];group.push(receipt);automaticByUrl.set(url,group);
+  }
   for(const item of clauses){
     const words=vocabulary.get(item.id)||[];
     const results:{receipt:ActualReceipt;state:HostRequirementState;kind:RequirementEvidenceKind;excerpt?:RequirementExcerptPointer}[]=[];
@@ -1096,7 +1184,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
       if(receipt?.source.selfProducedRefs?.has(receipt.ref)&&receipt.text&&a.anchor.evidence&&
           (!a.anchor.receiptDigest||a.anchor.receiptDigest===receiptDigest(receipt.row))&&
           actualPassage(receipt.text,a.anchor.evidence))selfProduced=true;
-      const linked=receipt&&explicitSource(receipt,a.anchor);
+      const linked=receipt&&explicitSource(receipt,a.anchor,item);
       if(!receipt||!linked)continue;
       // A native receipt is a real point-in-time observation even after a
       // subsequent navigation/state mutation. Its current freshness remains
@@ -1106,14 +1194,21 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
       results.push({receipt,state,kind:linked.kind,
         excerpt:excerptIds.has(item.id)?statementPointer(receipt,linked.quote,linked.raw,linked.valueRawStart):undefined});
     }
-    const candidate=words.length>0&&clauses.length<=64&&automatic.some(receipt=>words.some(word=>hasTerm(receipt.text!,word)));
+    // A generic keyword on another page is not even an investigation
+    // of this explicitly source-bound question. Arbitrary tool output keeps
+    // its weaker association and never supplies a native source identity.
+    const topicAutomatic=item.topicSourceUrl?automaticByUrl.get(item.topicSourceUrl)||[]:automatic;
+    const candidate=words.length>0&&clauses.length<=64&&topicAutomatic.some(receipt=>words.some(word=>hasTerm(receipt.text!,word)));
     // Do not discard contrary sources or suggest a claim was checked simply
     // because a model produced one. Candidate sources have no proof grant.
     const effective=results.filter(r=>r.state==="observed"||r.state==="not_disclosed"),states=new Set(effective.map(r=>r.state));
     const state:HostRequirementState=states.size===1?effective[0]!.state:
-      results.length||candidate||selfProduced||claims.has(item.id)||automatic.length?"unknown":"pending";
+      results.length||candidate||selfProduced||claims.has(item.id)||topicAutomatic.length?"unknown":"pending";
     const linked=state==="observed"||state==="not_disclosed";
     const refs=[...new Set(results.map(r=>r.receipt.ref))].slice(0,16);
+    // An explicit real tool output is an attempt, never an observation of
+    // the declared URL or proof of the question. Keep the existing attempt
+    // count and weaker tool_output label.
     outcomes.set(item.id,{state,investigated:results.length>0||candidate||selfProduced,linked,refs});
     if(selfProduced&&!results.some(r=>r.kind==="native_observation"))reportIssueReasons[item.id]="self_produced";
     if(refs.length){
@@ -1140,7 +1235,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
         if(ptr)preferred.set(a.ref,ptr);
         continue;
       }
-      const linked=explicitSource(receipt,a.anchor);
+      const linked=explicitSource(receipt,a.anchor,item);
       if(!linked||linked.kind!==kind)continue;
       preferred.set(a.ref,excerptIds.has(id)?statementPointer(receipt,linked.quote,linked.raw,linked.valueRawStart):undefined);
     }
