@@ -1027,7 +1027,12 @@ export class Tools {
     const availability = this.availabilityRule();
     if (availability) parts.push(availability);
     if (ctx.kind === "normal" && names.has("employee_status")) parts.push(NORMAL_SESSION_EMPLOYEE_RULES);
-    if (names.has("vega_control")) parts.push("用户要查看或调整 Vega 自身设置、工作原则时，直接用 vega_control，不派单、不写入记忆。只按当前用户的明确请求生成改动，确认卡待用户点击时不可声称已生效。只查询时不生成改动。旧回执的 pending 仅表示当时待确认，需要核实是否已应用时重新 read。");
+    if (names.has("vega_control")) parts.push([
+      "用户询问 Vega 设置、工作原则时用 vega_control，不派单、不写记忆。仅根据本轮明确请求提议可逆设置，原则范围不明先问公共还是私有。",
+      "危险操作不能代办、转派、用浏览器操作或变通。要求新建、复制、重置、删除 BOT 时只说明需手动操作，新建在侧栏的加号，删除和重置在该 BOT 设置的危险操作区域。不要开卡。",
+      "要求删除、清空工作原则时仅说明需用户在对应设置页手动完成，绝不能替换为停用、覆盖或拆分提议。全站设置、费用、接管、睡眠、凭据、授权及外发仅允许查询或提供手动入口。",
+      "只查询时不生成改动。提议后简短请用户核对卡片，确认前不能声称生效。撤回请点原卡片的「撤回变动」，不能反向改写。旧回执 pending 仅表示当时状态，核实是否生效或撤回必须重新 read。",
+    ].join("\n"));
     if (ctx.kind === "chat" && !ctx.group) parts.push("用户明确要求多项独立任务时，可同批逐项调用 employee_task_create。每项写自己的目标、链接或单号和共同约束。分别填 requestItem，原文没有对应短语时省略并使用各自稳定的 dedupeKey。按不同任务 ID 确认建单。");
     if (ctx.kind === "chat" || (ctx.kind === "task" && ctx.member)) parts.push(ctx.member ? GUEST_RULES : OWNER_RULES);
     if (ctx.recurringSpawn) parts.push("[周期派生任务] 禁止再次派单或 task_reschedule。");

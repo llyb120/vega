@@ -62,14 +62,14 @@ test("principle editor and private chat cards work on mobile and desktop", { ski
         check(button("保存修改").disabled, "saved state");
         editor.unmount();
         let posted, area;
-        const card = { actor: "self", session: "dm", area: "bot", label: "定时睡眠", status: "pending", scope: "热心市民 · 小周",
-          diff: [{ label: "睡眠开始", before: "22:00", after: "23:00" }], expires: Date.now() + 30000 };
-        const rows = [{ role:"user", seq:1, text:"调整为 23 点睡眠" }, { role:"tool", seq:2, name:"vega_control", text:"hidden", vegaControl:card },
-          { role:"tool", seq:3, name:"vega_control", text:"read only" }, { role:"assistant", seq:4, text:"请确认新的休息时间。" }];
+        const card = { actor: "self", session: "dm", area: "bot", label: "热心市民设置", receipt: "review-id", status: "pending", scope: "热心市民 · 小周",
+          diff: [{ label: "名称", before: "小周", after: "小陈" }], expires: Date.now() + 30000 };
+        const rows = [{ role:"user", seq:1, text:"把你的名字改成小陈" }, { role:"tool", seq:2, name:"vega_control", text:"hidden", vegaControl:card },
+          { role:"tool", seq:3, name:"vega_control", text:"read only" }, { role:"assistant", seq:4, text:"请确认新名称。" }];
         const chat = mount(EmployeeChat, { employeeId:"bot", userId:"self", name:"小周", tasks:[], active:true,
           composer:{ text:"", attachments:[] }, onOpenControl: value => { area = value; },
           api: async (path, method, data) => {
-            if (path.endsWith("/vega-control")) { posted = { path, method, data }; return { status:"applied" }; }
+            if (path.endsWith("/vega-control")) { posted = { path, method, data }; return { status:data.decision === "undo" ? "undone" : "applied" }; }
             return { session:{ id:"dm" }, messages:rows, lastSeq:4, hasMore:false };
           }});
         for(let i=0;i<50 && !button("确认应用");i++) await settle();
@@ -80,8 +80,11 @@ test("principle editor and private chat cards work on mobile and desktop", { ski
         check(area === "bot", "open correct page");
         await click("确认应用");
         check(posted.path === "/employees/bot/vega-control" && posted.method === "POST" && posted.data.seq === 2 &&
-          posted.data.session === "dm" && posted.data.decision === "apply" && !posted.data.changes, "decision uses server receipt");
+          posted.data.session === "dm" && posted.data.receipt === "review-id" && posted.data.decision === "apply" && !posted.data.changes, "decision uses server receipt");
         check(q(".control-card").textContent.includes("已应用") && !button("确认应用"), "show confirmed state");
+        await click("撤回变动");
+        check(posted.data.decision === "undo" && !posted.data.changes && posted.data.receipt === "review-id", "safe undo");
+        check(q(".control-card").textContent.includes("已撤回") && !button("撤回变动"), "undo status");
         chat.unmount();
         result.textContent = "ok";
       } catch (e) { result.textContent = e.stack || String(e); }

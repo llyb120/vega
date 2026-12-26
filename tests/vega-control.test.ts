@@ -38,7 +38,7 @@ async function fixture() {
       await engine.outcome(session.id, call, result, () => {}, new Redactor(), false, undefined, session);
       const seq = await store.lastSeq(session.id);
       return { seq, result, decide: (decision = "apply", actor = actorId) =>
-        decideVegaControl(engine, session.employeeId!, actor, { session: session.id, seq, decision }) };
+        decideVegaControl(engine, session.employeeId!, actor, { session: session.id, seq, receipt: result.vegaControl?.receipt, decision }) };
     };
   }
   return { engine, store, emp, chat, sender, create, close: async () => { await engine.close(); await store.close(); } };
@@ -88,7 +88,7 @@ test("a real conversation only proposes, approval binds to a single persisted di
   const row = rows.find(r => r.vegaControl);
   assert.equal(row?.vegaControl?.status, "pending", JSON.stringify(rows.map(m => m.text)));
   assert.equal(await getWorkPrinciples(store, "alice"), "");
-  const input = { session: chat.id, seq: row!.seq, decision: "apply", changes: [{ key: "add", content: "不能用客户端替换" }] };
+  const input = { session: chat.id, seq: row!.seq, receipt: row!.vegaControl!.receipt, decision: "apply", changes: [{ key: "add", content: "不能用客户端替换" }] };
   await assert.rejects(decideVegaControl(engine, emp.employeeId, "bob", input));
   const results = await Promise.allSettled([1, 2].map(() => decideVegaControl(engine, emp.employeeId, "alice", input)));
   assert.equal(results.filter(outcome => outcome.status === "fulfilled").length, 1, JSON.stringify(results));
@@ -98,6 +98,15 @@ test("a real conversation only proposes, approval binds to a single persisted di
   assert.equal(changed?.text, row!.text, "approval must not rewrite the frozen tool response");
   assert((await store.updatedMessageSeqs(chat.id)).seqs.includes(row!.seq!));
   assert.equal((await emp.state()).tasks.length, 0);
+  const undo = { ...input, decision: "undo" };
+  await assert.rejects(decideVegaControl(engine, emp.employeeId, "alice", { ...undo, receipt: "another" }));
+  await assert.rejects(decideVegaControl(engine, emp.employeeId, "bob", undo));
+  const undos = await Promise.allSettled([1, 2].map(() => decideVegaControl(engine, emp.employeeId, "alice", undo)));
+  assert.equal(undos.filter(outcome => outcome.status === "fulfilled").length, 1);
+  assert.equal(await getWorkPrinciples(store, "alice"), "");
+  assert.equal((await store.message(chat.id, row!.seq!))?.vegaControl?.status, "undone");
+  assert.equal(await store.object("vega-control-undo:" + chat.id, String(row!.seq)), undefined);
+  await assert.rejects(decideVegaControl(engine, emp.employeeId, "alice", input));
 });
 
 test("configuration is restricted to web DMs and granted sections, including a fresh check after revocation", async t => {
@@ -114,16 +123,18 @@ test("configuration is restricted to web DMs and granted sections, including a f
   const send = await sender(dialog);
   const areas = (await send({ action: "list" })).result.value.areas;
   assert(areas.privatePrinciples && !areas.bot && !areas.principles && !areas.scenes);
-  for (const area of ["bot", "principles", "mcp", "budget", "scenes", "scheduler", "triggers", "creation"])
+  for (const area of ["bot", "principles", "mcp", "budget", "scenes", "scheduler", "triggers"])
     await assert.rejects(send({ action: "read", area }), /授权/);
   await assert.rejects(send({ action: "read", area: "privatePrinciples", userId: "alice" }), /不接受字段/);
   const edit = await send({ action: "propose", area: "privatePrinciples", changes: [{ key: "update", id: "original", title: "新标题" }] });
   await changeShare(emp, owner, { userId: "bob", access: "use", settings: true, principles: false });
   await assert.rejects(edit.decide(), /权限/);
   await assert.rejects(send({ action: "propose", area: "bot", changes: [{ key: "experimentalAlignment", value: true }] }));
-  const sleep = await send({ action: "propose", area: "bot", changes: [{ key: "sleepStart", value: "21:00" }, { key: "sleepEnd", value: "07:30" }] });
-  await sleep.decide();
-  assert.equal((await emp.profile()).sleepSchedule?.start, "21:00");
+  const rename = await send({ action: "propose", area: "bot", changes: [{ key: "name", value: "小孙" }] });
+  await rename.decide();
+  await changeShare(emp, owner, { userId: "bob", access: "use", settings: false, principles: true });
+  await assert.rejects(rename.decide("undo"), /权限/);
+  assert.equal((await emp.profile()).name, "小孙");
   await changeShare(emp, owner, { userId: "bob", access: "read" });
   await assert.rejects(send({ action: "list" }), /权限/);
 });
@@ -137,7 +148,7 @@ test("settings use existing handlers, do not return secrets and never apply canc
   const open = await send({ action: "open", area: "vault" });
   assert.equal(open.result.vegaControl?.status, "open");
   await assert.rejects(open.decide());
-  for (const area of ["bot", "scenes", "mcp", "budget", "creation", "vault", "externalMcp", "triggers"]) {
+  for (const area of ["bot", "scenes", "mcp", "budget", "vault", "externalMcp", "triggers"]) {
     const { result } = await send({ action: "read", area });
     assert.doesNotMatch(JSON.stringify(result.value), /secret-fixture|office\.test|example\.test/);
   }
@@ -150,46 +161,40 @@ test("settings use existing handlers, do not return secrets and never apply canc
   const rename = await propose("bot", "name", "新名字");
   await emp.control({ action: "settings", name: "别人已修改" });
   await assert.rejects(rename.decide(), /已变化/);
-  await (await propose("scheduler", "globalSlots", 5)).decide();
-  assert.equal((await engine.systemConfig()).scheduler?.globalSlots, 5);
-  await (await propose("scenes", "chatContextBudget", 64000)).decide();
-  assert.equal((await engine.systemConfig()).chatContextBudget, 64000);
-  await (await propose("budget", "dailyLimit", 250000)).decide();
-  assert.equal((await engine.tokenBudget.getStatus()).dailyLimit, 250000);
-  await (await propose("mcp", "office", false)).decide();
-  const saved = await store.object<Obj>("employee-capabilities", emp.employeeId);
-  assert.equal(saved?.mcp.office.headers.Authorization, "secret-fixture");
-  assert.equal(saved?.mcp.office.enabled, false);
-  await (await propose("creation", "defaultMaxBotsPerUser", 6)).decide();
-  assert.equal((await store.get<Obj>("bot-policy", {})).defaultMaxBotsPerUser, 6);
+  for (const [area, key, value] of [
+    ["scheduler", "globalSlots", 5], ["scenes", "chatContextBudget", 64000], ["budget", "dailyLimit", 250000],
+    ["mcp", "office", false], ["vault", "name", "save"], ["bot", "sleeping", true], ["bot", "takeoverSeconds", 1],
+    ["bot", "sleepEnabled", true], ["bot", "idleMinutes", 0], ["sharing", "settings", true], ["skills", "enabled", true],
+  ] as const) await assert.rejects(propose(area, key, value));
+  assert.equal((await store.object<Obj>("employee-capabilities", emp.employeeId))?.mcp.office.enabled, undefined);
+  assert.equal((await engine.systemConfig()).scheduler?.globalSlots, undefined);
 });
 
-test("a new bot can start with separate principles and consumes quota only once", async t => {
-  const { sender, chat, store, engine, close } = await fixture();
+test("bot lifecycle and provisioning are unavailable even to administrators in a private chat", async t => {
+  const { sender, store, emp, chat, close } = await fixture();
   t.after(close);
   const send = await sender(chat);
-  const request = { action: "propose", area: "newBot", changes: [
-    { key: "name", value: "小明" }, { key: "add", title: "沟通", content: "使用中文" },
-    { key: "add", title: "测试", content: "记录结果", enabled: false },
-  ] };
-  const create = await send(request);
-  assert.equal(await store.countEmployeeMeta("alice"), 1);
-  const { createdBot } = await create.decide();
-  assert(createdBot);
-  const profile = await (await engine.employee.for(createdBot)).profile();
-  assert.equal(profile.name, "小明");
-  assert.equal(profile.instruction, "使用中文");
-  assert.equal(profile.instructionItems?.length, 2);
-  assert.equal((await store.message(chat.id, create.seq))?.vegaControl?.createdBot, createdBot);
-  await assert.rejects(create.decide());
-  assert.equal(await store.countEmployeeMeta("alice"), 2);
-  const changed = await send({ ...request, changes: [{ key: "name", value: "小李" }] });
-  await store.put("bot-policy", { globalMaxBots: 2 });
-  await assert.rejects(changed.decide(), /上限/);
-  assert.equal(await store.countEmployeeMeta("alice"), 2);
+  const areas = (await send({ action: "list" })).result.value.areas;
+  const before = await store.countEmployeeMeta("alice");
+  for (const area of ["newBot", "deleteBot", "copyBot", "resetBot", "creation"]) {
+    assert(!Object.hasOwn(areas, area));
+    for (const action of ["read", "open", "propose"]) {
+      await assert.rejects(send({ action, area, ...(action === "propose" && { changes: [{ key: "name", value: "小雨" }] }) }));
+    }
+  }
+  for (const key of ["create", "delete", "remove", "reset", "copy", "autoCreateDefaultBot"]) {
+    await assert.rejects(send({ action: "propose", area: "bot", changes: [{ key, value: true }] }));
+  }
+  const old = await send({ action: "propose", area: "bot", changes: [{ key: "name", value: "小雨" }] });
+  const row = (await store.message(chat.id, old.seq))!;
+  Object.assign(row.vegaControl!, { area: "newBot" });
+  await store.transaction(() => store.updateControlReceipt(chat.id, row));
+  await assert.rejects(old.decide(), /权限/);
+  assert.equal(await store.countEmployeeMeta("alice"), before);
+  assert.equal((await emp.profile()).name, "小周");
 });
 
-test("enable controls for existing webhooks and external MCP never expose URLs, header values or tokens", async t => {
+test("webhooks and external MCP are read-only and never expose URLs, headers or tokens", async t => {
   const { sender, chat, emp, engine, close } = await fixture();
   t.after(close);
   const send = await sender(chat);
@@ -200,22 +205,20 @@ test("enable controls for existing webhooks and external MCP never expose URLs, 
     enabled: false, url: "https://example.com/hook?key=secret", headers: '{"Authorization":"Bearer test-secret"}', body: JSON.stringify({ text: "{{message}}" }) });
   for (const [area, id, value] of [["externalMcp", mcp.config.id, false], ["triggers", trigger.id, true]] as const) {
     const { result } = await send({ action: "read", area });
-    assert.equal(result.value.fields[0].key, id);
+    const entries = result.value.triggers || result.value.configs;
+    assert.equal(entries[0].id, id);
     assert.doesNotMatch(JSON.stringify(result.value), /https:|secret|token|employees|headers/i);
-    const edit = await send({ action: "propose", area, changes: [{ key: id, value }] });
-    await edit.decide();
-    assert.equal((await send({ action: "read", area })).result.value.fields[0].value, value);
+    await assert.rejects(send({ action: "propose", area, changes: [{ key: id, value }] }), /手动/);
   }
-  const revoke = await send({ action: "propose", area: "externalMcp", changes: [{ key: mcp.config.id, value: true }] });
-  await externalMcpApi(engine, actor, "POST", [mcp.config.id, "revoke"], {}, origin);
-  await assert.rejects(revoke.decide());
 });
 
-test("reorder, pause, edit and delete principles as a single reviewable change", async t => {
+test("reorder, pause and edit together, then restore the original order, titles and state", async t => {
   const { sender, chat, emp, close } = await fixture();
   t.after(close);
   const send = await sender(chat);
   await emp.control({ action: "settings", instructionItems: [one, two] });
+  await assert.rejects(send({ action: "propose", area: "privatePrinciples", changes: [one, two].map(rule =>
+    ({ key: "update", id: rule.id, enabled: false })) }), /停用/);
   const edit = await send({ action: "propose", area: "privatePrinciples", changes: [
     { key: "move", id: two.id, position: 1 }, { key: "update", id: one.id, enabled: false },
     { key: "update", id: two.id, title: "验收", content: "列出验证结果" },
@@ -223,10 +226,40 @@ test("reorder, pause, edit and delete principles as a single reviewable change",
   await edit.decide();
   assert.equal((await emp.profile()).instruction, "列出验证结果");
   assert.equal((await emp.profile()).instructionItems?.[0].title, "验收");
-  const remove = await send({ action: "propose", area: "privatePrinciples", changes: [{ key: "remove", id: two.id }] });
-  await remove.decide();
-  assert.equal((await emp.profile()).instruction, "");
-  assert.equal((await emp.profile()).instructionItems?.[0].id, one.id);
+  await assert.rejects(send({ action: "propose", area: "privatePrinciples", changes: [{ key: "remove", id: two.id }] }));
+  await assert.rejects(send({ action: "propose", area: "privatePrinciples", changes: [
+    { key: "update", id: two.id, enabled: false },
+  ] }), /最后一条/);
+  await edit.decide("undo");
+  assert.deepEqual((await emp.profile()).instructionItems, [one, two]);
+  assert.equal((await emp.profile()).instruction, "先给结论\n\n列出测试");
+});
+
+test("undo is scoped to the changed settings and refuses to overwrite subsequent edits", async t => {
+  const { sender, chat, emp, store, close } = await fixture();
+  t.after(close);
+  const send = await sender(chat);
+  const patch = { action: "propose", area: "bot", changes: [{ key: "name", value: "小吴" }, { key: "experimentalAlignment", value: true }] };
+  const first = await send(patch);
+  await first.decide();
+  await emp.control({ action: "settings", idleMinutes: 20 });
+  await first.decide("undo");
+  assert.equal((await emp.profile()).name, "小周");
+  assert.equal((await emp.profile()).idleMinutes, 20);
+  assert(!(await emp.profile()).experimentalAlignment);
+  const second = await send(patch);
+  await second.decide();
+  await emp.control({ action: "settings", name: "新名字" });
+  await assert.rejects(second.decide("undo"), /未覆盖/);
+  assert.equal((await emp.profile()).name, "新名字");
+  assert((await emp.profile()).experimentalAlignment);
+  const rules = await send({ action: "propose", area: "principles", changes: [{ key: "add", title: "沟通", content: "使用中文" }] });
+  await rules.decide();
+  await savePrincipleItems(store, "alice", [one]);
+  await assert.rejects(rules.decide("undo"), /未覆盖/);
+  assert.equal(await getWorkPrinciples(store, "alice"), one.content);
+  await store.clearSessionHistory(chat.id);
+  assert.equal((await store.objects("vega-control-undo:" + chat.id)).length, 0);
 });
 
 test("personal models and fallback order stay separate from site settings", async t => {
@@ -241,7 +274,8 @@ test("personal models and fallback order stay separate from site settings", asyn
   assert(!JSON.stringify(catalog).includes("secret-fixture"));
   assert(catalog.models.find((m: Obj) => m.id === "demo/backup"));
   const order = ["demo/model", "demo/backup"];
-  await (await admin({ action: "propose", area: "scenes", changes: [{ key: "planner", value: order }] })).decide();
+  await engine.saveConfig({ ...cfg, scenes: { ...cfg.scenes, planner: order } });
+  await assert.rejects(admin({ action: "propose", area: "scenes", changes: [{ key: "planner", value: [...order].reverse() }] }));
   const bob = await engine.employee.for((await engine.employee.create({ name: "Bob" }, "bob")).id);
   const user = await sender(await bob.chat("bob"));
   const settings = (await user({ action: "read", area: "scenes" })).result.value;
@@ -254,6 +288,9 @@ test("personal models and fallback order stay separate from site settings", asyn
   assert.doesNotMatch(JSON.stringify(own), /demo\/|private-key/);
   assert(own.models.find((m: Obj) => m.id === "user:personal/first"));
   const models = ["user:personal/first", "user:personal/second"];
+  const original = [...models].reverse();
+  await engine.saveUserConfig("bob", { scenes: { planner: { mode: "override", models: original } } });
+  await assert.rejects(user({ action: "propose", area: "scenes", changes: [{ key: "planner", value: [models[0]] }] }));
   const choose = await user({ action: "propose", area: "scenes", changes: [
     { key: "planner", value: models }, { key: "chatContextBudget", value: 33000 },
   ] });
@@ -261,6 +298,9 @@ test("personal models and fallback order stay separate from site settings", asyn
   const config = await engine.userConfigView("bob");
   assert.deepEqual(config.scenes.planner.models, models);
   assert.equal(config.chatContextBudget, 33000);
+  await choose.decide("undo");
+  assert.deepEqual((await engine.userConfigView("bob")).scenes.planner.models, original);
+  assert.equal((await engine.userConfigView("bob")).chatContextBudget, undefined);
   assert.deepEqual((await engine.systemConfig()).scenes?.planner, order);
 });
 
@@ -269,8 +309,7 @@ test("a changed role and expired receipt block all fields in a batch", async t =
   t.after(close);
   const send = await sender(chat);
   const request = { action: "propose", area: "bot", changes: [
-    { key: "name", value: "小姚" }, { key: "sleepEnabled", value: true },
-    { key: "sleepStart", value: "21:15" }, { key: "sleepEnd", value: "07:00" },
+    { key: "name", value: "小姚" }, { key: "experimentalAlignment", value: true },
   ] };
   const expired = await send(request);
   const row = (await store.message(chat.id, expired.seq))!;
@@ -281,5 +320,5 @@ test("a changed role and expired receipt block all fields in a batch", async t =
   await store.run("UPDATE web_users SET role='viewer' WHERE id='alice'");
   await assert.rejects(fresh.decide(), /权限/);
   assert.equal((await emp.profile()).name, "小周");
-  assert(!(await emp.profile()).sleepSchedule?.enabled);
+  assert(!(await emp.profile()).experimentalAlignment);
 });

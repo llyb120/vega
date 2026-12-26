@@ -2410,14 +2410,11 @@ export class Employee {
       await initEmployeeSoul(this.store, key, ownerId);
       return s;
     });
-    const publish = async () => {
-      (this.root || this).members.set(key, employee);
-      if (cloud) await cloud.ensureDir(botWorkspaceRel(key)).catch(() => {});
-      await employee.emitChanged();
-    };
-    // A creation confirmed from chat shares the transaction with its receipt.
-    if (this.store.db.inTransaction) this.store.afterCommit(() => { void publish(); });
-    else await publish();
+    (this.root || this).members.set(key, employee);
+    if (cloud) {
+      await cloud.ensureDir(botWorkspaceRel(key)).catch(() => {});
+    }
+    await employee.emitChanged();
     return s;
   }
   /** 首次进入时按策略自动创建第一位热心市民；受限或已发放过（default_bot_provisioned=1）时静默跳过，不阻塞登录。 */

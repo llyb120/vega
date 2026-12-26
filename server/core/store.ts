@@ -1389,6 +1389,7 @@ export class Store {
       await this.run("DELETE FROM objects WHERE kind IN (?,?,?,?,?) OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + s.id, "flow-review:" + s.id, "flow-audit:" + s.id, "flow-audit-input:" + s.id, "flow-audit-input-chunk:" + s.id, s.id);
       await this.run("DELETE FROM objects WHERE kind IN (?,?,?)","review-evidence-source:"+s.id,"review-evidence-chunk:"+s.id,"review-evidence-checkpoint:"+s.id);
       await this.remove(MSG_UPDATES_KIND, s.id);
+      await this.run("DELETE FROM objects WHERE kind=?", "vega-control-undo:" + s.id);
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
       if ((s.asyncCoordinator || s.codingAdvisersV1) && !s.phaseRole) await this.remove("task-advisors", s.id);
       if (s.codingAdvisersV1 && !s.phaseRole) await this.remove(CODING_ADVISER_GATE_KIND, s.id);
@@ -1405,6 +1406,7 @@ export class Store {
     this.rowCache.delete(key);
     await this.transaction(async () => {
       await this.run("DELETE FROM messages WHERE session=?", key);
+      await this.run("DELETE FROM objects WHERE kind=?", "vega-control-undo:" + key);
       await this.run("DELETE FROM folds WHERE session=?", key);
       await this.run("DELETE FROM blob_access WHERE session=?", key);
       // 已读位置是按 seq 记的：新历史从 1 重新数，旧位置留着会让以后的未读永远算成 0。

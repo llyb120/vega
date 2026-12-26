@@ -2790,11 +2790,8 @@ async function completeAssistFromBrowser({ taskId, reply }) {
   }
 }
 function openControl(area) {
-  if (area?.createdBot) return chooseEmployee(area.createdBot);
-  if (area === "newBot" && canCreateBot.value) { creatingEmployee.value = true; return openEmployee(); }
   if (["account", "workspace", "resources", "usage"].includes(area)) { view.value = area; return; }
-  if (area === "tutorial") return onboardingAction("restart");
-  if (area === "creation" && isAdmin.value) { view.value = "account"; return; }
+  if (area === "tutorial") return openAssistSettings("principles");
   const tab = { bot: "settings", privatePrinciples: "settings", skills: "capabilities", mcp: "capabilities",
     schedule: "schedule", sharing: "sharing", memories: "memories", browser: "browser", tasks: "tasks", experience: "experience" }[area];
   if (tab && employeeTabs.value.some(([id]) => id === tab)) return employeeTabChanged(tab);
