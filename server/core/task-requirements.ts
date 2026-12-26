@@ -699,7 +699,14 @@ function hasTerm(text:string,term:string){
   }
   return text.toLowerCase().includes(term);
 }
-function actualPassage(text:string,quote:string){
+const SOURCE_CONTEXT_LIMIT=2048;
+// Only a complete, independently decoded browser_eval value string may use
+// the expanded context budget. The submitted literal, other source kinds,
+// displayed excerpt and receipt/leaf/traversal budgets remain unchanged.
+export const BROWSER_EVAL_CONTEXT_POLICY="complete_value_4k" as const;
+export type BrowserEvalContextPolicy="complete_value_2k"|typeof BROWSER_EVAL_CONTEXT_POLICY;
+const BROWSER_EVAL_CONTEXT_LIMIT=4096;
+function actualPassage(text:string,quote:string,contextLimit=SOURCE_CONTEXT_LIMIT){
   if(quote.length<3||quote.length>2048||containsSensitiveEnvelope(quote))return;
   const context=(needle:string)=>{
     const at=text.indexOf(needle);
@@ -710,17 +717,17 @@ function actualPassage(text:string,quote:string){
     const boundary=(c:string)=>/[。！？!?；;\r\n]/.test(c);
     let start=at,end=at+needle.length;
     while(start>0&&!boundary(text[start-1])){
-      if(end-start>=2048)return;
+      if(end-start>=contextLimit)return;
       start--;
     }
     if(!boundary(text[end-1])){
       while(end<text.length&&!boundary(text[end])){
-        if(end-start>=2048)return;
+        if(end-start>=contextLimit)return;
         end++;
       }
       if(end<text.length)end++;
     }
-    return end-start<=2048?text.slice(start,end):undefined;
+    return end-start<=contextLimit?text.slice(start,end):undefined;
   };
   if(text.includes(quote))return context(quote);
   // Runtime read lines have stable prefixes; allow exact de-prefixing,
@@ -768,7 +775,8 @@ function browserEvalValueLeaves(receipt:Pick<ActualReceipt,"row"|"browserEvalLea
 }
 type BrowserEvalQuoteCheck={status:"quote_outside_limits"|"value_unavailable"|"quote_absent"|"quote_repeated"|"context_exceeds_limit"}|
   {status:"literal_with_context";matched:BrowserEvalLeaf;quote:string};
-function checkBrowserEvalQuote(receipt:Pick<ActualReceipt,"row"|"browserEvalLeaves">,raw:string,evidence:string):BrowserEvalQuoteCheck {
+function checkBrowserEvalQuote(receipt:Pick<ActualReceipt,"row"|"browserEvalLeaves">,raw:string,evidence:string,
+  policy:BrowserEvalContextPolicy=BROWSER_EVAL_CONTEXT_POLICY):BrowserEvalQuoteCheck {
   if(evidence.length<3||evidence.length>2048||containsSensitiveEnvelope(evidence))return {status:"quote_outside_limits"};
   const leaves=browserEvalValueLeaves(receipt,raw);if(!leaves)return {status:"value_unavailable"};
   let matched:BrowserEvalLeaf|undefined;
@@ -778,21 +786,22 @@ function checkBrowserEvalQuote(receipt:Pick<ActualReceipt,"row"|"browserEvalLeav
     matched=leaf;
   }
   if(!matched)return {status:"quote_absent"};
-  const quote=actualPassage(matched.text,evidence);if(!quote)return {status:"context_exceeds_limit"};
+  const limit=policy===BROWSER_EVAL_CONTEXT_POLICY?BROWSER_EVAL_CONTEXT_LIMIT:SOURCE_CONTEXT_LIMIT;
+  const quote=actualPassage(matched.text,evidence,limit);if(!quote)return {status:"context_exceeds_limit"};
   return {status:"literal_with_context",matched,quote};
 }
 /** Diagnostic only: caller must authenticate the exact frozen receipt first.
  * This describes the stored literal and context, not why delivery rejected a
  * citation or whether the source supports any semantic claim. */
-export function browserEvalQuoteStatus(row:Readonly<Message>,evidence:string){
+export function browserEvalQuoteStatus(row:Readonly<Message>,evidence:string,policy:BrowserEvalContextPolicy=BROWSER_EVAL_CONTEXT_POLICY){
   const raw=actualToolOutput(row);
   return row.role==="tool"&&row.name==="browser_eval"&&!row.error&&raw
-    ?checkBrowserEvalQuote({row},raw,evidence).status:"value_unavailable" as const;
+    ?checkBrowserEvalQuote({row},raw,evidence,policy).status:"value_unavailable" as const;
 }
 function browserEvalValuePassage(receipt:ActualReceipt,raw:string,evidence:string):{quote:string;valueRawStart:number|null}|undefined{
   const result=checkBrowserEvalQuote(receipt,raw,evidence);if(result.status!=="literal_with_context")return;
   const {matched:{text,offset,length},quote}=result;
-  const statement=quote.trim(),position=text.indexOf(statement);
+  const statement=quote.trim(),position=statement.length<=EXCERPT_MAX?text.indexOf(statement):-1;
   // Raw locator is optional. Only a canonical serialized leaf can be mapped
   // by an exact encoded-prefix length, and the selected statement itself
   // must require no escaping. Do not point into an escape sequence or copy

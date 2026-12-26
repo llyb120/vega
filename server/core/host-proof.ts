@@ -14,7 +14,7 @@ import { Vault } from "./vault";
 import { credentialValues } from "./credentials";
 import { Redactor } from "./util";
 import { sanitizeUserFacingPhaseAuditText } from "../../shared/phase-audit-display";
-import { browserEvalQuoteStatus, exactRequirementExcerpt, requirementExcerptSource, type RequirementExcerptPointer } from "./task-requirements";
+import { BROWSER_EVAL_CONTEXT_POLICY, browserEvalQuoteStatus, exactRequirementExcerpt, requirementExcerptSource, type RequirementExcerptPointer } from "./task-requirements";
 
 const hash = (text:string) => createHash("sha256").update(text).digest("hex");
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -50,6 +50,10 @@ export type HostProofSummaryV1 = {
   version:1; acceptance:HostAcceptance; taskId:string; employeeId:string; sessionId:string; ownerId:string;
   creatorId:string; scopeDigest:string; frame:FrameBinding; generation?:string; revision:number;
   bodyDigest:string; requirementDigest?:string; taskFence:string; sources:SourceBinding[];
+  /** Absent in older signed snapshots: their browser_eval enclosing context
+   * used 2 KiB. Freeze the policy for later diagnostics; never reinterpret
+   * an old unlinked claim or recalculate its proof under a newer rule. */
+  browserEvalContextPolicy?:typeof BROWSER_EVAL_CONTEXT_POLICY;
   /** Only new snapshots know the actual eligible ledger denominator. */
   causalTotal?:number;
   /** Safe exact version-only issue index, never copied wholesale to chat. */
@@ -482,7 +486,7 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   }
   const result:HostProofSummaryV1={version:1,taskId:task.id,employeeId:root.employeeId,sessionId:root.id,ownerId:root.ownerId,
     creatorId:taskCreator(task,root.ownerId),scopeDigest,frame,generation:cut?.generation,revision:task.revision||0,bodyDigest:input.bodyDigest,
-    requirementDigest:requirements?.digest,taskFence:taskFence(task),sources:frozenSources,causalTotal:ledger.events.length,...(coverageIssues&&{coverageIssues}),...(requirementExcerpts.length&&{requirementExcerpts}),
+    requirementDigest:requirements?.digest,taskFence:taskFence(task),sources:frozenSources,browserEvalContextPolicy:BROWSER_EVAL_CONTEXT_POLICY,causalTotal:ledger.events.length,...(coverageIssues&&{coverageIssues}),...(requirementExcerpts.length&&{requirementExcerpts}),
     ...(requirementCitations.length&&{requirementCitations}),...(requirementClaims.length&&{requirementClaims}),
     ...(summary&& (requirementClaims.some(c=>c.part==="summary")||requirementExcerpts.some(e=>e.summaryStart!==undefined))&&
       {reportSummary:{chars:summary.length,digest:partialDigest(summary)}}),
@@ -664,5 +668,6 @@ export async function diagnoseFrozenBrowserEvalQuote(store:Store,p:HostProofSumm
     page.sourceChars!==actual.row.text.length||page.result!==actual.row.text||
     !await sourceRow(store,p,b,root,true)||!await authorize()||redactionFence()!==before)return "source_unavailable" as const;
   if(actual.row.name!=="browser_eval")return "source_not_supported" as const;
-  return browserEvalQuoteStatus(actual.row,evidence);
+  if(p.browserEvalContextPolicy!==undefined&&p.browserEvalContextPolicy!==BROWSER_EVAL_CONTEXT_POLICY)return "source_unavailable" as const;
+  return browserEvalQuoteStatus(actual.row,evidence,p.browserEvalContextPolicy??"complete_value_2k");
 }
