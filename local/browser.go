@@ -23,7 +23,7 @@ import (
 )
 
 const extensionOrigin = "chrome-extension://bhiemmbmefifaloapbcopihahhckolce"
-const extensionVersion = "0.2.10"
+const extensionVersion = "0.2.11"
 
 //go:embed page_runtime.js
 var embeddedPageRuntime string

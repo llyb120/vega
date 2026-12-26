@@ -2555,6 +2555,24 @@ export class Chrome {
       text: String(raw?.text || ""),
       observeMs: Number(raw?.observeMs) || 0,
     };
+    // Native query metadata is deliberately an allowlist of bounded counters,
+    // not arbitrary strings originating in a page or worker.
+    const queryText = raw?.queryText;
+    if (queryText && (queryText.scope === "all" || queryText.scope === "viewport")) {
+      const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+      out.queryText = {
+        scope: queryText.scope,
+        scannedNodes: count(queryText.scannedNodes),
+        matchedBlocks: count(queryText.matchedBlocks),
+        returnedBlocks: count(queryText.returnedBlocks),
+        scanLimited: queryText.scanLimited === true,
+        outputLimited: queryText.outputLimited === true,
+        ...(queryText.textDisabled === true ? { textDisabled: true } : {}),
+        ...(queryText.unsupported === true ? { unsupported: true } : {}),
+        framesQueried: count(queryText.framesQueried),
+        framesOmitted: count(queryText.framesOmitted),
+      };
+    }
     if (scrollHint) out.scrollHint = scrollHint;
     if (raw?.loadingState && (raw.loadingState.skeleton || raw.loadingState.blank || raw.loadingState.readyState !== "complete")) {
       out.loadingHint = raw.loadingState.media === true
@@ -2797,7 +2815,13 @@ export class Chrome {
             }
           }
           const raw = await this.bridge.request("view", { tabTag: tag, viewOpts }, tabSig);
-          return this.formatView(owner, tag, raw, annotate, trackStream);
+          const result = await this.formatView(owner, tag, raw, annotate, trackStream);
+          if (typeof args.query === "string" && args.query.trim() && !result.queryText) {
+            // Older local clients filtered interactive elements only. Their
+            // text is the unfiltered legacy prefix, not a complete search.
+            result.queryText = { scope: args.scope === "all" ? "all" : "viewport", unsupported: true, scanLimited: true };
+          }
+          return result;
         });
       }
 

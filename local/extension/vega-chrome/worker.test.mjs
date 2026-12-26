@@ -2191,3 +2191,192 @@ test('doAct aborts an active wait step immediately when cancelled for human take
   assert.equal(clicks.length, 0, 'subsequent click step must not run after abort');
   assert.ok(elapsed < 1500, `wait step should abort promptly instead of sleeping 5s (elapsed=${elapsed}ms)`);
 });
+
+// The browser is real Chromium (CDP); only the extension service-worker host
+// APIs are supplied by the existing harness.  The production worker and the
+// server browser_view entry point both execute unchanged.
+test('real browser_view keyword query searches rendered sources through native worker and host', {
+  timeout: 90000, skip: process.env.VEGA_TEST_CHROME !== '1',
+}, async t => {
+  const { spawn } = await import('node:child_process');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { existsSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createServer } = await import('node:http');
+  const { createHash } = await import('node:crypto');
+  const { default: WS } = await import('ws');
+  const { Chrome } = await import('../../../server/core/chrome.ts');
+  const { Store } = await import('../../../server/core/store.ts');
+  const { requirementExcerptSource, exactRequirementExcerpt } = await import('../../../server/core/task-requirements.ts');
+
+  const runtime = await readFile(new URL('../../page_runtime.js', import.meta.url), 'utf8');
+  assert.equal(runtime, await readFile(new URL('../../../server/assets/browser/page_runtime.js', import.meta.url), 'utf8'));
+  const worker = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const binary = process.env.VEGA_CHROME_PATH || ['/usr/bin/google-chrome','/usr/bin/chromium'].find(existsSync);
+  assert(binary, 'Set VEGA_CHROME_PATH');
+  const profile = await mkdtemp(join(tmpdir(),'vega-query-chromium-'));
+  const chromeProc = spawn(binary, ['--headless=new','--no-first-run','--no-default-browser-check','--remote-debugging-port=0',
+    '--no-sandbox','--disable-dev-shm-usage','--window-size=1000,700','--user-data-dir='+profile,'about:blank'], { stdio:'ignore' });
+  t.after(async () => {
+    chromeProc.kill('SIGTERM');
+    await new Promise(resolve => { if(chromeProc.exitCode!==null)resolve();else{chromeProc.once('exit',resolve);setTimeout(resolve,2000);} });
+    await rm(profile,{recursive:true,force:true}).catch(()=>{});
+  });
+  const server = createServer((req,res) => {
+    res.setHeader('Content-Type','text/html;charset=utf-8');
+    if(req.url==='/frame'){res.end('<p>Frame keyword [Δ价格] annual plan.</p>');return;}
+    if(req.url==='/hidden'){res.end('<p>FRAME_PRIVATE_XYZ</p>');return;}
+    if(req.url==='/partial'){res.end('<div style="height:90px">Exposed top</div><p>PARTIAL_FRAME_PRIVATE_XYZ</p>');return;}
+    if(req.url==='/scroll'){res.end('<div style="height:90px">Scroll top</div><p>SCROLL_FRAME_OK</p>');return;}
+    if(req.url==='/boundary'){
+      res.end('<!DOCTYPE html><title>Frame clipping fixture</title>'+
+        '<div style="width:480px;height:40px;overflow:hidden"><iframe src="/partial" width="460" height="200"></iframe></div>'+
+        '<div style="width:480px;height:40px;overflow:auto"><iframe src="/scroll" width="460" height="200"></iframe></div>');
+      return;
+    }
+    if(req.url==='/many'){res.end('<div>'+Array.from({length:8100},(_,i)=>'<span>ordinary '+i+'</span>').join('')+'</div><p>PAST_SCAN_CAP</p>'); return;}
+    res.end('<!DOCTYPE html><meta charset=utf-8><title>Keyword fixture</title><p>First rendered heading</p>'+
+      '<iframe src="/frame" width="480" height="85"></iframe><iframe style="display:none" src="/hidden"></iframe>'+
+      '<div style="width:200px"><input style="width:120px" type=password value="PASSWORD_PRIVATE_XYZ"><button style="width:30px" aria-label="clear">x</button></div><textarea hidden>TEXTAREA_PRIVATE_XYZ</textarea>'+
+      '<div style="display:none"><p>HIDDEN_PRIVATE_XYZ</p></div><div style="opacity:0">OPACITY_PRIVATE_XYZ</div>'+
+      '<div data-nova-ignore><p>IGNORED_PRIVATE_XYZ</p></div><div aria-hidden="true">ARIA_PRIVATE_XYZ</div>'+
+      '<div style="height:1px; overflow:hidden"><p>CLIPPED_PRIVATE_XYZ</p></div>'+
+      '<p style="pointer-events:none">Visible pointer-free keyword.</p><p><span>Split</span><span>Word</span> marker.</p>'+
+      Array.from({length:60},(_,i)=>'<p>'+('Unrelated content '+i+' ').repeat(12)+'</p>').join('')+
+      '<table><tr><td><span>[Δ价格] Basic</span></td><td>$8/month.</td></tr>'+
+      '<tr><td>[Δ价格] Pro</td><td>$18/month.</td></tr></table><p>Literal a[b] tag.</p>'+
+      '<div id="shadow"></div><script>document.querySelector("#shadow").attachShadow({mode:"open"}).innerHTML="<p>Shadow keyword [Δ价格].</p>";</script>');
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  const url='http://127.0.0.1:'+server.address().port+'/';
+  const pause=ms=>new Promise(resolve=>globalThis.setTimeout(resolve,ms));
+  let port;
+  for(let i=0;i<100;i++) {
+    try {port=Number((await readFile(join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0]); if(port)break;}catch{}
+    await pause(50);
+  }
+  assert(port,'Chromium remote debugging launched');
+  const targets=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
+  const ws=new WS(targets.find(x=>x.type==='page').webSocketDebuggerUrl);
+  await new Promise((resolve,reject)=>{ws.once('open',resolve);ws.once('error',reject);});
+  t.after(()=>ws.close());
+  let seq=0, harness;
+  const pending=new Map();
+  ws.on('message',raw=>{
+    const msg=JSON.parse(raw.toString());
+    if(msg.id){
+      const p=pending.get(msg.id);if(!p)return;
+      pending.delete(msg.id);clearTimeout(p.timer);
+      msg.error?p.reject(Error(msg.error.message)):p.resolve(msg.result);
+    }else if(msg.method&&harness){
+      harness.chrome.debugger.onEvent.emit({tabId:11,...(msg.sessionId?{sessionId:msg.sessionId}:{})},msg.method,msg.params);
+    }
+  });
+  const send=(method,params={},target={})=>new Promise((resolve,reject)=>{
+    const id=++seq,timer=setTimeout(()=>{pending.delete(id);reject(Error('CDP timeout '+method));},10000);
+    pending.set(id,{resolve,reject,timer});
+    ws.send(JSON.stringify({id,method,params,...(target.sessionId?{sessionId:target.sessionId}:{})}));
+  });
+  await send('Page.enable');
+  await send('Runtime.enable');
+  const navigate=async href=>{
+    await send('Page.navigate',{url:href});
+    for(let i=0;i<100;i++){
+      const r=await send('Runtime.evaluate',{expression:'[location.href,document.readyState]',returnByValue:true});
+      if(r.result?.value?.[0]===href&&r.result.value[1]==='complete')return;
+      await pause(30);
+    }
+    assert.fail('Fixture navigation not complete');
+  };
+  await navigate(url);
+  harness=createHarness({onCdp:(method,params,_chrome,target)=>send(method,params,target)});
+  harness.setTab({url,title:'Keyword fixture'});
+  harness.scope.__runtimeFixture=runtime;
+  runInNewContext(worker+'\npageRuntime=__runtimeFixture;headlessMode=true;globalThis.__exec=executeCommand;', harness.scope);
+  const tab=(await harness.scope.__exec('tabs',{})).tabs[0].tag;
+  const store=await Store.open(':memory:');
+  t.after(()=>store.close());
+  const root=await store.newSession({ownerId:'alice',employeeId:'default',taskId:'query-fixture',asyncCoordinator:true,scene:'lightweight',model:'p/m'});
+  const bridge={request:(op,args)=>harness.scope.__exec(op,args),hideCursor(){},close(){}};
+  const host=new Chrome(store,bridge,'');
+  // Real exclusive expert claim; a second owner must be rejected before CDP.
+  await host.claimTab(root.id,tab,true);
+  const view=(query,opts={})=>host.execute(root.id,'.',{operation:'browser_view',tab,screenshot:false,...(query===undefined?{}:{query}),...opts});
+  const old=await view(undefined,{scope:'all',maxTextChars:140});
+  assert.equal(old.queryText,undefined);
+  assert(old.text.length>=140); // legacy adds child-frame excerpts after the main prefix
+  assert.match(old.text,/^First rendered heading/);
+  // Whitespace-only queries are not a new mode.
+  const blank=await view('   ',{scope:'all',maxTextChars:140});
+  assert.equal(blank.text,old.text);assert.equal(blank.queryText,undefined);
+  // Updated runtime paired with an old worker keeps the legacy prefix; the
+  // server must not mistake missing feature metadata for a definitive search.
+  const ft=await send('Page.getFrameTree');
+  const world=await send('Page.createIsolatedWorld',{frameId:ft.frameTree.frame.id,worldName:'vega'});
+  const legacy=(await send('Runtime.evaluate',{contextId:world.executionContextId,expression:'__novaBrowser.observe({scope:"all",query:"[δ价格]",maxTextChars:140})',returnByValue:true})).result.value;
+  assert.equal(legacy.queryText,undefined);assert(!legacy.text.includes('Basic'));
+  const legacyHost=new Chrome(store,{request:async()=>legacy,hideCursor(){},close(){}},'');
+  const legacyView=await legacyHost.execute(root.id,'.',{operation:'browser_view',tab,query:'[δ价格]',scope:'all',screenshot:false});
+  assert.equal(legacyView.queryText.unsupported,true);assert.equal(legacyView.queryText.scanLimited,true);
+  const filtered=await view('[δ价格]',{scope:'all',maxTextChars:3000});
+  assert(filtered.snapshotId&&filtered.tab===tab&&filtered.url===url);
+  assert.equal(filtered.queryText.matchedBlocks,4);
+  assert.equal(filtered.queryText.returnedBlocks,4);
+  assert.equal(filtered.queryText.outputLimited,false);
+  assert.match(filtered.text,/\[Δ价格\] Basic \$8\/month\./);
+  assert.match(filtered.text,/\[Δ价格\] Pro \$18\/month\./);
+  assert.match(filtered.text,/Shadow keyword \[Δ价格\]/);
+  assert.match(filtered.text,/Frame keyword \[Δ价格\] annual plan/);
+  assert(!filtered.text.includes('Unrelated content'));
+  // Exact persisted native source remains a real citation, not a generated
+  // summary or a synthetic semantic pass.
+  await store.append(root.id,{role:'assistant',calls:[{id:'native-query',name:'browser_view',arguments:{tab,query:'[δ价格]',scope:'all'}}]});
+  const row=await store.append(root.id,{role:'tool',name:'browser_view',callId:'native-query',text:JSON.stringify(filtered)});
+  const source=requirementExcerptSource(row,'page');
+  const quote='[Δ价格] Basic $8/month.';
+  assert.equal(exactRequirementExcerpt(source,{start:source.indexOf(quote),chars:quote.length,digest:createHash('sha256').update(JSON.stringify(quote)).digest('hex')}),quote);
+  const viewport=await view('[δ价格]',{scope:'viewport'});
+  assert.match(viewport.text,/Frame keyword/);
+  assert(!viewport.text.includes('Basic'));
+  const literal=await view('a[b]',{scope:'all'});
+  assert.equal(literal.text,'Literal a[b] tag.');
+  assert.equal((await view('splitword',{scope:'all'})).text,'SplitWord marker.');
+  const pointer=await view('pointer-free',{scope:'all'});
+  assert.equal(pointer.text,'Visible pointer-free keyword.');
+  const missing=await view('DOES_NOT_EXIST_IN_FIXTURE',{scope:'all'});
+  assert.equal(missing.text,'');assert.equal(missing.queryText.matchedBlocks,0);
+  assert.equal(missing.queryText.outputLimited,false);assert.equal(missing.queryText.scanLimited,false);
+  const limited=await view('[δ价格]',{scope:'all',maxTextChars:21});
+  assert.equal(limited.queryText.matchedBlocks,4);
+  assert.equal(limited.queryText.outputLimited,true);
+  assert(limited.text.length<=21);assert(limited.queryText.returnedBlocks<4);
+  const disabled=await view('[δ价格]',{scope:'all',maxTextChars:0});
+  assert.equal(disabled.text,'');assert.equal(disabled.queryText.textDisabled,true);
+  const privateText=await view('PRIVATE_XYZ',{scope:'all'});
+  assert.equal(privateText.text,'');assert.equal(privateText.queryText.matchedBlocks,0);
+  assert(!privateText.elements.includes('PASSWORD_PRIVATE_XYZ'));
+  assert(!JSON.stringify(privateText).includes('FRAME_PRIVATE_XYZ'));
+  const shot=await view('pointer-free',{scope:'all',screenshot:true,annotate:false});
+  assert.equal(shot.text,pointer.text);assert(shot.images?.length===1);
+  const visitor=await store.newSession({ownerId:'other',employeeId:'default',scene:'lightweight',model:'p/m'});
+  await assert.rejects(host.execute(visitor.id,'.',{operation:'browser_view',tab,query:'[δ价格]',scope:'all',screenshot:false}),/另一个并行会话占用/);
+  // A frame hidden by a non-scrollable parent is not equivalent to a loaded,
+  // scrollable child page. Keep this separate from the complete no-match case.
+  await navigate(url+'boundary');
+  harness.setTab({url:url+'boundary'});
+  const clippedAll=await view('PARTIAL_FRAME_PRIVATE_XYZ',{scope:'all'});
+  assert.equal(clippedAll.text,'');assert.equal(clippedAll.queryText.matchedBlocks,0);
+  assert(clippedAll.queryText.framesOmitted>=1);assert.equal(clippedAll.queryText.scanLimited,true);
+  const clippedViewport=await view('PARTIAL_FRAME_PRIVATE_XYZ',{scope:'viewport'});
+  assert.equal(clippedViewport.text,'');assert.equal(clippedViewport.queryText.matchedBlocks,0);
+  const ordinaryScroll=await view('SCROLL_FRAME_OK',{scope:'all'});
+  assert.equal(ordinaryScroll.text,'SCROLL_FRAME_OK');assert.equal(ordinaryScroll.queryText.matchedBlocks,1);
+  // Large DOM reaches a disclosed bounded scan, never a definitive no-match.
+  await navigate(url+'many');
+  harness.setTab({url:url+'many'});
+  const huge=await view('PAST_SCAN_CAP',{scope:'all'});
+  assert.equal(huge.text,'');assert.equal(huge.queryText.scanLimited,true);
+  assert.equal(huge.queryText.matchedBlocks,0);assert.equal(huge.queryText.scannedNodes,8000);
+});

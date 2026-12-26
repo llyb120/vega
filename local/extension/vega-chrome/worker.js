@@ -1,4 +1,4 @@
-// Vega Chrome Extension v0.2.10 — Persistent WebSocket + HTTP Bridge + Atomic Pointer-Driven CDP Executor.
+// Vega Chrome Extension v0.2.11 — Persistent WebSocket + HTTP Bridge + Atomic Pointer-Driven CDP Executor.
 // Receives page_runtime.js from Vega on WS hello (single source of truth).
 let model, loading;
 const sockets = new Map(); // origin -> { origin, ws, open, callHost }
@@ -849,10 +849,11 @@ async function waitForLoad(tabId, budgetMs = 7000, expiresAt) {
   }
 }
 
-async function iframeTransform(tabId, chain) {
+async function iframeTransform(tabId, chain, queryScope) {
   let ox = 0, oy = 0, sx = 1, sy = 1;
   let clip = [0, 0, Infinity, Infinity];
   let hasClip = false;
+  let queryClip;
   for (const { childFrameId, parentSessionId } of chain) {
     const owner = await cdp(tabId, 'DOM.getFrameOwner', { frameId: childFrameId }, parentSessionId);
     const resolved = await cdp(tabId, 'DOM.resolveNode', { backendNodeId: owner.backendNodeId }, parentSessionId);
@@ -862,7 +863,25 @@ async function iframeTransform(tabId, chain) {
       const rectRes = await cdp(tabId, 'Runtime.callFunctionOn', {
         objectId,
         returnByValue: true,
-        functionDeclaration: 'function(){const r=this.getBoundingClientRect();const cs=getComputedStyle(this);const sx=this.offsetWidth?r.width/this.offsetWidth:1;const sy=this.offsetHeight?r.height/this.offsetHeight:1;const pl=parseFloat(cs.paddingLeft)||0,pt=parseFloat(cs.paddingTop)||0,pr=parseFloat(cs.paddingRight)||0,pb=parseFloat(cs.paddingBottom)||0;const bl=this.clientLeft||0,bt=this.clientTop||0;return [r.x+(bl+pl)*sx,r.y+(bt+pt)*sy,sx,sy,Math.max(0,(this.clientWidth-pl-pr)*sx),Math.max(0,(this.clientHeight-pt-pb)*sy)];}',
+        functionDeclaration: queryScope ? `function(){
+          const r=this.getBoundingClientRect(),cs=getComputedStyle(this);
+          const sx=this.offsetWidth?r.width/this.offsetWidth:1,sy=this.offsetHeight?r.height/this.offsetHeight:1;
+          const pl=parseFloat(cs.paddingLeft)||0,pt=parseFloat(cs.paddingTop)||0,pr=parseFloat(cs.paddingRight)||0,pb=parseFloat(cs.paddingBottom)||0;
+          const fx=r.x+((this.clientLeft||0)+pl)*sx,fy=r.y+((this.clientTop||0)+pt)*sy,w=Math.max(0,(this.clientWidth-pl-pr)*sx),h=Math.max(0,(this.clientHeight-pt-pb)*sy);
+          let bounds=[fx,fy,fx+w,fy+h];
+          const viewport=${queryScope === 'viewport'};
+          if(viewport) bounds=[Math.max(0,bounds[0]),Math.max(0,bounds[1]),Math.min(innerWidth,bounds[2]),Math.min(innerHeight,bounds[3])];
+          for(let n=this;n;n=n.assignedSlot||n.parentElement||n.getRootNode()?.host){
+            const st=getComputedStyle(n);
+            if(n.hidden||n.inert||n.hasAttribute('data-nova-ignore')||n.getAttribute('aria-hidden')==='true'||st.display==='none'||st.visibility==='hidden'||st.visibility==='collapse'||parseFloat(st.opacity)<=0.01||st.contentVisibility==='hidden'||/inset\\(\\s*100%|inset\\(\\s*50%/.test(st.clipPath||'')){bounds=null;break;}
+            if(n===this||n===document.body||n===document.documentElement)continue;
+            const x=viewport?/hidden|clip|scroll|auto/.test(st.overflowX):/hidden|clip/.test(st.overflowX);
+            const y=viewport?/hidden|clip|scroll|auto/.test(st.overflowY):/hidden|clip/.test(st.overflowY);
+            if(x||y){const q=n.getBoundingClientRect();bounds=[x?Math.max(bounds[0],q.left):bounds[0],y?Math.max(bounds[1],q.top):bounds[1],x?Math.min(bounds[2],q.right):bounds[2],y?Math.min(bounds[3],q.bottom):bounds[3]];}
+          }
+          if(bounds&&(bounds[0]>=bounds[2]||bounds[1]>=bounds[3]))bounds=null;
+          return [fx,fy,sx,sy,w,h,bounds];
+        }` : 'function(){const r=this.getBoundingClientRect();const cs=getComputedStyle(this);const sx=this.offsetWidth?r.width/this.offsetWidth:1;const sy=this.offsetHeight?r.height/this.offsetHeight:1;const pl=parseFloat(cs.paddingLeft)||0,pt=parseFloat(cs.paddingTop)||0,pr=parseFloat(cs.paddingRight)||0,pb=parseFloat(cs.paddingBottom)||0;const bl=this.clientLeft||0,bt=this.clientTop||0;return [r.x+(bl+pl)*sx,r.y+(bt+pt)*sy,sx,sy,Math.max(0,(this.clientWidth-pl-pr)*sx),Math.max(0,(this.clientHeight-pt-pb)*sy)];}',
       }, parentSessionId);
       const arr = rectRes?.result?.value || [0, 0, 1, 1];
       const fx = arr[0] ?? 0, fy = arr[1] ?? 0, fsx = arr[2] ?? 1, fsy = arr[3] ?? 1;
@@ -878,6 +897,18 @@ async function iframeTransform(tabId, chain) {
         clip = [fx, fy, fx + fcw, fy + fch];
         hasClip = true;
       }
+      if (queryScope) {
+        const bounds = arr[6];
+        if (bounds === undefined) throw Error('框架可见范围不可访问');
+        // In all-page mode a non-scrollable parent clip may hide a portion of
+        // the frame permanently. Do not search the whole child in that case.
+        if (queryScope === 'all' && bounds && (bounds[0] > fx + 1 || bounds[1] > fy + 1
+            || bounds[2] < fx + fcw - 1 || bounds[3] < fy + fch - 1)) throw Error('框架仅部分可见');
+        queryClip = !bounds || queryClip === null ? null : queryClip
+          ? [Math.max(bounds[0], fx + queryClip[0] * fsx), Math.max(bounds[1], fy + queryClip[1] * fsy),
+            Math.min(bounds[2], fx + queryClip[2] * fsx), Math.min(bounds[3], fy + queryClip[3] * fsy)]
+          : bounds;
+      }
       ox = fx + ox * fsx;
       oy = fy + oy * fsy;
       sx *= fsx;
@@ -886,7 +917,7 @@ async function iframeTransform(tabId, chain) {
       await cdp(tabId, 'Runtime.releaseObject', { objectId }, parentSessionId).catch(() => {});
     }
   }
-  return [ox, oy, sx, sy, clip];
+  return [ox, oy, sx, sy, clip, queryClip];
 }
 
 function collectChildFrames(node, cdpSid, parentChain, out) {
@@ -1022,6 +1053,7 @@ async function doView(tab, opts = {}, budgetOrExpiresAt) {
   const obsArg = JSON.stringify({
     scope: opts.scope || 'viewport',
     query: opts.query || '',
+    ...(String(opts.query || '').trim() ? { queryTextVersion: 1 } : {}),
     maxItems: opts.maxItems || 100,
     maxTextChars: opts.maxTextChars ?? 3000,
     idOffset: 0,
@@ -1040,6 +1072,13 @@ async function doView(tab, opts = {}, budgetOrExpiresAt) {
   }
   const items = Array.isArray(mainVal?.items) ? [...mainVal.items] : [];
   let text = mainVal?.text || '';
+  const queryScope = String(opts.query || '').trim() ? (opts.scope === 'all' ? 'all' : 'viewport') : '';
+  const rawMax = Number(opts.maxTextChars ?? 3000);
+  const queryMax = Number.isFinite(rawMax) ? Math.max(0, Math.min(20000, rawMax)) : 3000;
+  const queryText = queryScope ? (mainVal?.queryText
+    ? { ...mainVal.queryText, framesQueried: 1, framesOmitted: 0 }
+    : { scope: queryScope, unsupported: true, scanLimited: true, framesQueried: 0, framesOmitted: 1 })
+    : null;
   let overlay = mainVal?.overlay ?? null;
   let scrollInfo = mainVal?.scrollInfo ?? null;
   st.frameRoutes.clear();
@@ -1056,19 +1095,29 @@ async function doView(tab, opts = {}, budgetOrExpiresAt) {
       const fid = ctree?.frameTree?.frame?.id;
       if (fid && !children.some(c => c.frameId === fid)) {
         children.push({ frameId: fid, sessionId: child.sessionId, chain: [{ childFrameId: fid, parentSessionId: null }] });
-      }
+      } else if (!fid && queryText) queryText.framesOmitted++;
+
     }
     const baseOffset = items.reduce((m, it) => Math.max(m, Number(it.id) || 0), 0);
     const topVw = (mainVal?.viewport && mainVal.viewport[0]) || 1280;
     const topVh = (mainVal?.viewport && mainVal.viewport[1]) || 800;
+    if (queryText) {
+      if (!tree?.frameTree || children.length === 0) queryText.framesOmitted++;
+      queryText.framesOmitted += Math.max(0, children.length - 6);
+    }
     const childResults = await Promise.all(children.slice(0, 6).map(async (child, idx) => {
       try {
-        const [ox, oy, sx, sy, clip] = await iframeTransform(tab.id, child.chain);
+        const [ox, oy, sx, sy, clip, queryClip] = await iframeTransform(tab.id, child.chain, queryScope);
+        if (queryText && (!queryClip || queryClip[0] >= queryClip[2] || queryClip[1] >= queryClip[3] || sx <= 0 || sy <= 0)) return { outsideScope: true };
         const fArg = JSON.stringify({
           scope: opts.scope || 'viewport',
           query: opts.query || '',
+          ...(queryText ? { queryTextVersion: 1 } : {}),
           maxItems: 40,
-          maxTextChars: 1000,
+          maxTextChars: queryText ? queryMax : 1000,
+          ...(queryText && queryScope === 'viewport' ? { queryTextClip: [
+            (queryClip[0]-ox)/sx, (queryClip[1]-oy)/sy, (queryClip[2]-ox)/sx, (queryClip[3]-oy)/sy,
+          ] } : {}),
           idOffset: baseOffset + idx * 64,
         });
         const childTimeout = budget.remaining(6000, scaledReserve(budget, 300));
@@ -1083,7 +1132,11 @@ async function doView(tab, opts = {}, budgetOrExpiresAt) {
       }
     }));
     for (const entry of childResults) {
-      if (!entry) continue;
+      if (!entry) {
+        if (queryText) queryText.framesOmitted++;
+        continue;
+      }
+      if (entry.outsideScope) continue;
       const { child, ox, oy, sx, sy, clip, fval } = entry;
       for (const it of fval?.items || []) {
         const tx = ox + it.x * sx;
@@ -1127,9 +1180,31 @@ async function doView(tab, opts = {}, budgetOrExpiresAt) {
           st.scrollFrame = child;
         }
       }
-      if (fval?.text) text = text ? `${text}\n${fval.text}` : fval.text;
+      if (queryText && !queryText.unsupported) {
+        const childText = fval?.queryText;
+        if (!childText) {
+          queryText.framesOmitted++;
+          queryText.scanLimited = true;
+        } else {
+          queryText.framesQueried++;
+          queryText.scannedNodes += childText.scannedNodes || 0;
+          queryText.matchedBlocks += childText.matchedBlocks || 0;
+          queryText.scanLimited ||= childText.scanLimited === true;
+          queryText.outputLimited ||= childText.outputLimited === true;
+          // Each returned block is a complete line; retain it without slicing.
+          for (const line of String(fval?.text || '').split('\n').filter(Boolean)) {
+            if (text.length + (text ? 1 : 0) + line.length > queryMax) {
+              queryText.outputLimited = true;
+              continue;
+            }
+            text = text ? `${text}\n${line}` : line;
+            queryText.returnedBlocks++;
+          }
+        }
+      } else if (fval?.text) text = text ? `${text}\n${fval.text}` : fval.text;
     }
   }
+  if (queryText?.framesOmitted) queryText.scanLimited = true;
 
   let screenshotB64 = null, screenshotError = null;
   if (opts.screenshot !== false) {
@@ -1177,6 +1252,7 @@ async function doView(tab, opts = {}, budgetOrExpiresAt) {
     overlay,
     items,
     text,
+    ...(queryText ? { queryText } : {}),
     observeMs: mainVal?.observeMs || 0,
     screenshotB64,
     screenshotError,
@@ -1839,7 +1915,7 @@ async function executeCommand(op, args = {}, meta = {}) {
 
   if (op === 'status') {
     return {
-      version: chrome.runtime.getManifest?.().version || '0.2.10',
+      version: chrome.runtime.getManifest?.().version || '0.2.11',
       incognitoAllowed: await chrome.extension.isAllowedIncognitoAccess(),
     };
   }
@@ -2221,7 +2297,7 @@ async function executeCommand(op, args = {}, meta = {}) {
 
 const execute = command => executeCommand(command.operation, command.args || {}, { expiresAt: command.expiresAt });
 
-// -------------------- Dual Transport (WS v0.2.10 + HTTP Fallback) (Ports 47753-47762) --------------------
+// -------------------- Dual Transport (WS v0.2.11 + HTTP Fallback) (Ports 47753-47762) --------------------
 const newer = (a, b) => {
   const [x, y] = [a, b].map(v => String(v || '0').split('.').map(Number));
   for (let i = 0; i < 4; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);

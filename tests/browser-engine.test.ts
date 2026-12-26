@@ -82,7 +82,7 @@ test("ChromeBridge supports /health, /pair, /ws hello+command push+reply, and or
   const health = await (await fetch(`${base}/health`, { headers: { origin: extOrigin } })).json() as any;
   assert.equal(health.ok, true);
   assert.equal(health.app, "vega");
-  assert.equal(health.version, "0.2.10");
+  assert.equal(health.version, "0.2.11");
 
   const clientId = "11111111-1111-4111-8111-111111111111";
   const pairRes = await fetch(`${base}/pair`, {
@@ -132,7 +132,7 @@ test("ChromeBridge supports /health, /pair, /ws hello+command push+reply, and or
 
   const hello = await helloPromise;
   assert.equal(hello.type, "hello");
-  assert.equal(hello.version, "0.2.10");
+  assert.equal(hello.version, "0.2.11");
   assert.equal(hello.runtime, "/* runtime v6 */");
 
   const tabsRes = await bridge.request("tabs", {});

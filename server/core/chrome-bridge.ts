@@ -67,7 +67,7 @@ export class ChromeBridge {
   queued = new EventEmitter();
   onPoll?: () => void;
   onActivity?: () => void;
-  version = "0.2.10";
+  version = "0.2.11";
 
   constructor(public privateInstance = false, public runtime = "") {}
 

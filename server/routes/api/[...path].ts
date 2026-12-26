@@ -1,3 +1,4 @@
+import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
 import { deliveryProofSlice } from "../../core/delivery-versions";
 import { chatVersionIndex } from "../../core/chat-version-index";
 import { committedArchiveMedia, verifiedVideoBuffer } from "../../core/verification-media";
@@ -1236,7 +1237,7 @@ export default defineEventHandler(async (event) => {
       }
       if (!access.mine) {
         const taskRead = method === "GET" && (path.length === 2 ||
-          (path[2] === "tasks" && (path.length === 4 || ["delivery-versions", "artifacts"].includes(path[4]))));
+          (path[2] === "tasks" && (path.length === 4 || ["delivery-versions", "artifacts"].includes(path[4]) || path.length === 5 && path[4] === "performance")));
         const chat = (method === "GET" && path[2] === "chat" && path.length === 3) ||
           (method === "POST" && ((path.length === 3 && ["messages", "cancel"].includes(path[2])) || (path[2] === "chat" && path[3] === "read")));
         const operations = ["answer", "approve", "stop", "resume", "annotate", "redispatch", "rename_chain", "seal", "remove",
@@ -1424,6 +1425,34 @@ export default defineEventHandler(async (event) => {
         const index = await conversationArtifacts(store, employee.employeeId, decodeURIComponent(path[3]), user.id);
         check(index, 404, "对话不存在");
         return index;
+      }
+      // Aggregate-only observability; never grant access to a worker/raw chat,
+      // models, provider credentials, or a different delivery version.
+      if (path[2] === "tasks" && path[4] === "performance" && path.length === 5 && method === "GET") {
+        setHeader(event,"Cache-Control","no-store");
+        check(query.size===0,400,"任务统计只支持当前执行帧");
+        const taskId=decodeURIComponent(path[3]||"");
+        const authorizedTask=async()=>{
+          const currentUser=await auth.user(user.id);
+          if(!currentUser||currentUser.disabled||employee.deleting)return;
+          const currentProfile=await employee.profile();
+          const currentShare=await getShare(store,currentProfile);
+          const currentAccess=botAccess(currentProfile,currentShare,currentUser);
+          if(!currentAccess.visible)return;
+          const currentTask=await employee.findTask(taskId);
+          // Legacy group tasks have a separate audience; no implicit
+          // authority through a Bot share over their historical sessions.
+          if(!currentTask||currentTask.group||currentTask.deliveryVersions?.some(v=>v.ownerOnly&&v.ownerOnly!==currentUser.id))return;
+          return {task:currentTask,ownerId:currentProfile.ownerId,
+            chatSession:currentAccess.mine?currentProfile.chatSession:currentAccess.writable?currentAccess.member?.session:undefined};
+        };
+        const initial=await authorizedTask();
+        check(initial?.ownerId,404,"任务统计不存在");
+        const fence=performanceTaskFence(initial.task,initial.ownerId);
+        const result=await readTaskPerformance(store,employee.employeeId,initial.ownerId,initial.task,{id:user.id,chatSession:initial.chatSession});
+        const live=await authorizedTask();
+        check(live?.ownerId&&live.chatSession===initial.chatSession&&performanceTaskFence(live.task,live.ownerId)===fence,404,"任务统计已变化");
+        return result;
       }
       // 单条任务详情：O(1) 按 ID 读取完整任务（支持周期定时子任务，含 templateTitle），避免深链/导出退化为全量拉取。
       if (path[2] === "tasks" && path.length === 4 && path[3] !== "search" && method === "GET") {
