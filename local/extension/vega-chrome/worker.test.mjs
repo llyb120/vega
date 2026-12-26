@@ -2293,6 +2293,14 @@ test('real browser_view keyword query searches rendered sources through native w
   await navigate(url);
   harness=createHarness({onCdp:(method,params,_chrome,target)=>send(method,params,target)});
   harness.setTab({url,title:'Keyword fixture'});
+  // CDP drives the actual page; this harness does not install a content script.
+  // Chrome's message API returns a rejected Promise when there is no receiver.
+  // The production onUpdated handler deliberately tolerates that failure.
+  const miniappMessages=[];
+  harness.chrome.tabs.sendMessage=async(id,message)=>{
+    miniappMessages.push({id,message:structuredClone(message)});
+    throw Error('Could not establish connection. Receiving end does not exist.');
+  };
   // The service-worker Chrome tabs API shim forwards the navigate operation
   // to the actual local browser, rather than preloading the target ourselves.
   const ordinaryUpdate=harness.chrome.tabs.update;
@@ -2376,6 +2384,7 @@ test('real browser_view keyword query searches rendered sources through native w
   assert.notEqual(different.snapshotId,navQuery.snapshotId);
   assert.equal(different.text,'Literal a[b] tag.');
   assert.equal(different.queryText.matchedBlocks,1);
+  assert.deepEqual(miniappMessages,Array.from({length:3},()=>({id:11,message:{type:'miniapp-refresh'}})));
   const viewport=await view('[δ价格]',{scope:'viewport'});
   assert.match(viewport.text,/Frame keyword/);
   assert(!viewport.text.includes('Basic'));
