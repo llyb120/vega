@@ -5,6 +5,7 @@ import { liveRead } from "./live-read.js";
 import { deliveryReviewLabel, isPendingDeliveryReview } from "../../shared/delivery-review-mode";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
+import TabCount from "./TabCount.vue";
 import TaskDetail from "./TaskDetail.vue";
 import TaskAssistCard from "./TaskAssistCard.vue";
 import { filesArchiveBase } from "./markdown.js";
@@ -440,11 +441,11 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
     <div v-else class="panel-scroll">
       <div v-if="fullAllTasks.length" class="work-toolbar">
         <div class="work-filters" role="tablist" aria-label="任务筛选">
-          <button type="button" role="tab" :aria-selected="filter === 'all'" @click="filter = 'all'">全部<span>{{ fullAllTasks.length }}</span></button>
-          <button type="button" role="tab" :class="{ 'is-zero': !running.length }" :aria-selected="filter === 'active'" @click="filter = 'active'">进行中<span>{{ running.length }}</span></button>
-          <button type="button" role="tab" :class="{ 'is-zero': !attention.length, 'has-warn': attention.length > 0 }" :aria-selected="filter === 'attention'" @click="filter = 'attention'">待我处理<span>{{ attention.length }}</span></button>
-          <button type="button" role="tab" :class="{ 'is-zero': !waiting.length }" :aria-selected="filter === 'waiting'" @click="filter = 'waiting'">等待中<span>{{ waiting.length }}</span></button>
-          <button type="button" role="tab" :class="{ 'is-zero': !history.length }" :aria-selected="filter === 'ended'" @click="filter = 'ended'">已结束<span>{{ history.length }}</span></button>
+          <button type="button" role="tab" :aria-selected="filter === 'all'" @click="filter = 'all'">全部<TabCount :value="fullAllTasks.length" /></button>
+          <button type="button" role="tab" :class="{ 'is-zero': !running.length }" :aria-selected="filter === 'active'" @click="filter = 'active'">进行中<TabCount :value="running.length" /></button>
+          <button type="button" role="tab" :class="{ 'is-zero': !attention.length, 'has-warn': attention.length > 0 }" :aria-selected="filter === 'attention'" @click="filter = 'attention'">待我处理<TabCount :value="attention.length" /></button>
+          <button type="button" role="tab" :class="{ 'is-zero': !waiting.length }" :aria-selected="filter === 'waiting'" @click="filter = 'waiting'">等待中<TabCount :value="waiting.length" /></button>
+          <button type="button" role="tab" :class="{ 'is-zero': !history.length }" :aria-selected="filter === 'ended'" @click="filter = 'ended'">已结束<TabCount :value="history.length" /></button>
         </div>
         <div v-if="hasChainGroups || hasGroupTasks" class="work-scope-chips" aria-label="类型筛选">
           <button v-if="hasChainGroups" type="button" class="scope-chip" :class="{ active: scopeFilter === 'chain' }" @click="scopeFilter = scopeFilter === 'chain' ? 'all' : 'chain'">仅任务链</button>
@@ -594,7 +595,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .work-filters button.is-zero:not([aria-selected="true"]) { opacity: .52; }
 .work-filters button.is-zero:not([aria-selected="true"]):hover { opacity: .88; }
 .work-filters button.has-warn:not([aria-selected="true"]) { color: var(--warn); }
-.work-filters button span { font-size: 11px; opacity: .75; font-variant-numeric: tabular-nums; }
+.work-filters button > span { font-size: 11px; opacity: .75; font-variant-numeric: tabular-nums; }
 .work-filters button[aria-selected="true"] { background: var(--surface); color: var(--text); box-shadow: var(--sh-sm); }
 .work-scope-chips { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
 .scope-chip { min-height: 24px; padding: 0 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 11px; font-weight: 500; white-space: nowrap; transition: border-color .12s, color .12s, background .12s; }
@@ -713,16 +714,32 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 @media (max-width: 960px) { .shortcut-kbd { display: none; } }
 @media (max-width: 767px) {
   .work-panel.overlay { width: 100%; border-left: 0; }
-  .panel-head { height: 48px; padding: 0 4px 0 12px; gap: 4px; }
+}
+@media (max-width: 767px), (max-width: 1023px) and (max-height: 500px) {
+  .panel-head { height: 42px; padding: 0 4px 0 var(--mobile-gutter); gap: 4px; }
   .panel-head:has(.icon:first-child) { padding-left: 4px; }
   .panel-head h3 { white-space: nowrap; }
-  .panel-head .icon { width: 44px; min-height: 44px; }
-  .panel-head .link { padding: 0 4px; min-height: 44px; }
-  .panel-search-btn { min-height: 38px; }
+  .panel-head .icon { width: var(--mobile-control); min-height: var(--mobile-control); }
+  .panel-head .link { padding: 0 6px; min-height: var(--mobile-control); font-size: 13px; }
+  .panel-search-btn { min-height: var(--mobile-control); background: transparent; border: 0; padding: 0 6px; font-size: 13px; }
+  .panel-scroll.detail :deep(.task-detail:not(.browser-mode)) { padding: var(--mobile-gutter) var(--mobile-gutter) 0; }
+  .panel-scroll.detail :deep(.detail-foot) { margin-inline: calc(-1 * var(--mobile-gutter)); padding: 8px var(--mobile-gutter) max(8px, env(safe-area-inset-bottom, 0px)); }
   .panel-scroll:not(.detail) { padding-bottom: max(16px, env(safe-area-inset-bottom, 0px)); }
-  .work-filters { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); width: 100%; }
-  .work-filters button { flex-direction: column; min-width: 0; min-height: 44px; gap: 1px; padding: 0; }
-  .work-filters button span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .work-toolbar { margin-bottom: 8px; }
+  .work-filters { display: flex; width: 100%; padding: 2px; border-radius: var(--mobile-radius); background: var(--surface-3); }
+  .work-filters button { flex: 1 0 auto; min-height: var(--mobile-segment); gap: 3px; padding: 0; border-radius: 8px; }
+  .work-filters button.is-zero:not([aria-selected="true"]) { opacity: .8; }
+  :root[data-theme="ink-dark"] .work-filters { background: var(--bg-input); box-shadow: inset 0 0 0 1px var(--border); }
+  :root[data-theme="ink-dark"] .work-filters button[aria-selected="true"] { background: var(--surface-2); box-shadow: inset 0 0 0 1px rgb(158 184 255 / 22%); }
+  .task-grid { gap: 6px; }
+  .task-row { padding: 8px 10px; gap: 3px; border-radius: var(--mobile-radius); }
+  .task-row strong { font-size: 14px; }
+  .attention-card { padding: 8px 10px; gap: 5px; border-radius: var(--mobile-radius); }
+}
+@media (max-width: 359px) {
+  .work-filters { gap: 1px; }
+  .work-filters button { gap: 2px; }
+  .work-filters button > span { font-size: 10px; }
 }
 </style>
 
@@ -734,4 +751,10 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .tag-heading::after { content: ""; flex: 1; height: 1px; background: var(--border); }
 .tag-filter { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .tag-filter select { flex: 1; min-width: 88px; width: 0; font-size: 12px; }
+@media (max-width: 767px), (max-width: 1023px) and (max-height: 500px) {
+  .task-grid > .tag-heading { padding: 3px 4px; margin: 4px 0 0; align-items: center; }
+  .task-grid > .tag-heading:first-child { margin-top: 0; }
+  .tag-heading strong { min-width: 0; }
+  .tag-heading span { flex: none; }
+}
 </style>

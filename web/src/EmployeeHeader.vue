@@ -1,6 +1,7 @@
 <script setup vapor>
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
+import TabCount from "./TabCount.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 const props = defineProps({
   employee: Object,
@@ -96,7 +97,7 @@ onBeforeUnmount(() => {
     </div>
     <nav ref="nav" class="employee-tabs" aria-label="热心市民工作区">
       <button v-for="[id, label] in tabs" :key="id" type="button" :class="{ selected: tab === id, secondary: !shortcuts.includes(id) }" :aria-current="tab === id ? 'page' : undefined" @click="emit('tab', id)">
-        <Icon :name="icons[id]" :size="16" /><span class="tab-name">{{ label }}</span><span v-if="counts?.[id]" :class="['count', id === 'tasks' && counts.attention ? 'warn' : '']">{{ counts[id] }}</span>
+        <Icon :name="icons[id]" :size="16" /><span class="tab-name">{{ label }}</span><TabCount v-if="counts?.[id]" :value="counts[id]" :class="['count', id === 'tasks' && counts.attention ? 'warn' : '']" />
       </button>
       <button v-if="tabs.length > 3 || employee.canManage" type="button" class="more-tabs" aria-haspopup="dialog" aria-label="更多工作区和操作" @click="openSheet">
         <span>更多</span><Icon name="down" :size="14" />
@@ -124,9 +125,9 @@ onBeforeUnmount(() => {
         </div>
         <div class="sheet-grid">
           <button v-for="[id, label] in extraTabs" :key="id" type="button" :aria-current="tab === id ? 'page' : undefined" @click="closeSheet(); emit('tab', id)">
-            <Icon :name="icons[id]" :size="21" />
+            <Icon :name="icons[id]" :size="18" />
             <span>{{ label }}</span>
-            <span v-if="counts?.[id]" class="count">{{ counts[id] }}</span>
+            <TabCount v-if="counts?.[id]" :value="counts[id]" class="count" />
           </button>
         </div>
         <div v-if="employee.canManage" class="sheet-actions">
@@ -178,36 +179,42 @@ onBeforeUnmount(() => {
 .workspace-sheet { position: fixed; inset: auto 0 0; width: min(100%, 540px); max-width: 100%; max-height: min(90dvh, calc(var(--app-height, 100dvh) - 16px)); margin: 0 auto; padding: 0; border: 0; border-radius: 20px 20px 0 0; background: var(--bg-float, var(--surface)); color: var(--text); box-shadow: var(--sh-lg); overscroll-behavior: contain; }
 .workspace-sheet::backdrop { background: rgb(12 20 38 / 38%); }
 .sheet-inner { padding: 4px 16px max(12px, env(safe-area-inset-bottom, 0px)); }
-.sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 56px; }
-.sheet-head h3 { font-size: 16px; }
+.sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 48px; }
+.sheet-head h3 { font-size: 15px; }
 .sheet-head .icon { flex: none; width: 44px; min-height: 44px; margin-right: -8px; }
-.sheet-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.sheet-grid button { position: relative; flex-direction: column; min-height: 74px; padding: 6px 0; border: 0; border-radius: 12px; background: var(--surface-2); font-size: 13px; }
+.sheet-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.sheet-grid button { justify-content: flex-start; gap: 8px; min-height: 46px; padding: 0 10px; border: 0; border-radius: var(--mobile-radius); background: var(--surface-2); font-size: 13px; }
 .sheet-grid .icon-svg { color: var(--accent-text); }
-.sheet-grid .count { position: absolute; right: 4px; top: 4px; }
+.sheet-grid button:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.sheet-grid .count { margin-left: auto; }
 .sheet-grid [aria-current] { color: var(--accent-text); background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
-.sheet-actions { display: grid; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+.sheet-actions { display: grid; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
 .sheet-actions .popover-meta-text { margin: 0 4px 8px; }
-.sheet-actions button { justify-content: flex-start; gap: 12px; min-height: 46px; padding: 0 4px; }
+.sheet-actions button { justify-content: flex-start; gap: 8px; min-height: 42px; padding: 0 4px; font-size: 13px; }
 @media (max-width: 1099px) {
   .employee-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 8px 12px 0; }
   .identity { max-width: none; }
   .employee-tabs { grid-column: 1 / -1; grid-row: 2; height: 40px; margin: 0 -4px; }
 }
 @media (max-width: 767px) {
-  .employee-header { min-height: 0; gap: 0 8px; padding: 4px 10px 0; }
-  .header-menu { display: inline-flex; flex: none; width: 44px; min-height: 44px; }
-  .identity { gap: 8px; }
-  .identity-avatar { width: 34px; height: 34px; border-radius: 10px; }
+  .employee-header { min-height: 0; gap: 0 6px; padding: 2px var(--mobile-gutter) 0; }
+  .header-menu { display: inline-flex; flex: none; width: 40px; min-height: 44px; margin-left: -8px; }
+  .identity { gap: 6px; }
+  .identity-avatar { width: 32px; height: 32px; border-radius: var(--mobile-radius); }
   .identity-text { grid-template-columns: minmax(0, 1fr); }
+  .identity-status { gap: 4px; font-size: 11px; line-height: 1.35; }
+  .identity-status .dot { width: 6px; height: 6px; }
   .header-actions .popover, .work-toggle .count, .employee-tabs .secondary { display: none; }
-  .work-toggle { min-height: 44px; gap: 5px; font-size: 13px; color: var(--accent-text); }
-  .employee-tabs { height: 44px; margin: 0 -6px; padding: 0; gap: 0; }
-  .employee-tabs button { min-width: 0; flex: 1 1 0; gap: 4px; padding: 0 2px; }
+  .work-toggle { min-height: 44px; gap: 4px; padding: 0 8px; border-block: 6px solid transparent; border-inline: 0; border-radius: 10px / 14px; background-clip: padding-box; font-size: 12px; }
+  .work-toggle:hover:not(:disabled), .work-toggle[aria-pressed="true"] { background-clip: padding-box; }
+  .employee-tabs { height: var(--mobile-control); margin: 0 -6px; padding: 0; gap: 0; }
+  .employee-tabs button { min-width: 0; flex: 1 1 0; gap: 3px; padding: 0 2px; font-size: 13px; }
+  .employee-tabs .count, .sheet-grid .count { height: 16px; min-width: 16px; padding-inline: 4px; font-size: 10px; font-variant-numeric: tabular-nums; }
+  .employee-tabs button:has(.tab-name):nth-child(n+3) { flex-grow: 1.25; }
   .employee-tabs button .icon-svg { display: none; }
   .employee-tabs button .tab-name { overflow: hidden; text-overflow: ellipsis; }
   .employee-tabs button.selected { font-weight: 650; color: var(--accent-text); }
-  .employee-tabs button.selected::after { bottom: 0; left: 28%; right: 28%; height: 3px; border-radius: 3px; }
+  .employee-tabs button.selected::after { bottom: 0; left: 50%; transform: translateX(-50%); width: 32px; height: 2px; border-radius: 2px; }
   .employee-tabs .more-tabs { display: inline-flex; flex-grow: .8; }
   .employee-tabs .more-tabs .icon-svg { display: block; color: currentColor; }
 }

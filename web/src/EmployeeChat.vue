@@ -2085,25 +2085,29 @@ function getEmployeeScroll(key) {
 .attach-remove { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 20px; min-height: 20px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--muted); }
 .attach-remove:hover:not(:disabled) { background: var(--surface-3); color: var(--danger); }
 @media (max-width: 767px) {
-  .chat-column { padding: 12px 12px 4px; }
+  .chat-column { padding: 10px var(--mobile-gutter) 4px; }
   .chat-welcome { padding: 16px 0; }
   .chat-welcome h3 { font-size: 18px; }
-  .chat-typing { margin-bottom: 14px; }
+  .welcome-prompts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .welcome-prompts button { flex-direction: column; gap: 4px; padding: 8px 2px; border-radius: var(--mobile-radius); font-size: 12px; white-space: normal; }
+  .chat-typing { margin-bottom: 12px; }
+  .chat-typing .chat-avatar { border-radius: var(--mobile-radius); }
+  .chat-typing .chat-heading { min-height: 26px; }
   .chat-context { display: block; min-height: 0; max-height: 36%; overflow-y: auto; overscroll-behavior: contain; }
-  .chat-topic-tabs { gap: 4px; padding: 2px 8px; }
-  .chat-topic-tabs button { min-height: 40px; }
-  .chat-topic-tabs .topic-close { width: 40px; }
-  .jump-bottom-btn { min-height: 40px; }
-  .chat-composer { width: calc(100% - 16px); margin: 0 8px max(8px, env(safe-area-inset-bottom, 0px)); padding: 4px; border-radius: 18px; }
+  .chat-topic-tabs { gap: 4px; padding: 2px var(--mobile-gutter); }
+  .chat-topic-tabs button { min-height: var(--mobile-segment); }
+  .chat-topic-tabs .topic-close { width: var(--mobile-segment); min-height: var(--mobile-segment); }
+  .jump-bottom-btn { min-height: var(--mobile-control); }
+  .chat-composer { width: calc(100% - 2 * var(--mobile-gutter)); margin: 0 var(--mobile-gutter) max(8px, env(safe-area-inset-bottom, 0px)); padding: 2px; border-radius: 16px; }
   /* Keep both the input and submit button reachable as the visual viewport shrinks. */
   .composer-extras { display: flex; align-items: center; gap: 6px; padding: 0 4px; overflow-x: auto; overscroll-behavior-x: contain; }
   .composer-extras .attachments, .composer-extras :deep(.composer-task-refs) { display: contents; }
   .composer-extras :deep(.composer-quote) { flex: none; width: 86%; margin: 0; }
   .composer-extras:has(.upload-bar) > :not(.upload-bar) { display: none; }
   .upload-bar { flex: none; width: 100%; }
-  .attachment-chip { flex: none; max-width: min(82%, 220px); border-radius: 10px; }
-  .attach-remove { width: 36px; min-height: 36px; }
-  .attach-thumb { width: 36px; height: 36px; }
+  .attachment-chip { flex: none; max-width: min(82%, 220px); margin-top: 4px; border-radius: var(--mobile-radius); }
+  .attach-remove { width: 32px; min-height: 32px; }
+  .attach-thumb { width: 32px; height: 32px; }
   .upload-label { white-space: normal; overflow-wrap: anywhere; }
   .upload-cancel { min-height: 36px; }
   .chat-cred-dock { flex-shrink: 1; min-height: 0; width: calc(100% - 16px); margin: 0 8px 6px; max-height: min(56%, 420px); overflow-y: auto; }
@@ -2111,9 +2115,10 @@ function getEmployeeScroll(key) {
   .composer-row { gap: 2px; }
   .composer-row :deep(textarea.chat-draft) { min-height: 44px; max-height: clamp(44px, calc(var(--app-height, 100dvh) * .23), 160px); font-size: 16px; padding: 10px 2px; }
   .composer-row .attach, .composer-row .send { flex: none; width: 44px; min-height: 44px; border-radius: 14px; }
+  .composer-row .send { border: 4px solid transparent; background-clip: padding-box; box-shadow: none; }
   .composer-row .attach { position: relative; }
   .file-count { position: absolute; top: 0; right: 0; padding: 0 4px; border-radius: 10px; background: var(--accent); color: var(--on-accent, white); font-size: 11px; line-height: 16px; }
-  .composer-row .attach :deep(svg), .composer-row .send :deep(svg) { width: 21px; height: 21px; }
+  .composer-row .attach :deep(svg), .composer-row .send :deep(svg) { width: 19px; height: 19px; }
   .stop span { display: none; }
   .stop { flex: none; width: 44px; min-height: 44px; padding: 0; }
   .composer-hint { display: none; }

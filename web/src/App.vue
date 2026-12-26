@@ -3893,7 +3893,9 @@ const unread = useUnread(
 @media (max-width: 767px) {
   .employee-workspace > .page-scroll { padding: 12px; }
   .create-card { padding: 16px; margin-top: 0; }
-  .attention-strip { width: calc(100% - 16px); gap: 6px; margin-top: 6px; padding: 6px 8px; }
+  .attention-strip { width: calc(100% - 2 * var(--mobile-gutter)); min-height: var(--mobile-control); gap: 6px; margin-top: 6px; padding: 4px 8px; border-radius: var(--mobile-radius); }
+  .attention-strip strong { flex: none; font-size: 12px; }
+  .attention-strip span span { min-width: 0; }
   .attention-strip > span { display: flex; align-items: center; gap: 8px; }
   .circuit-breaker-banner { padding: 8px 12px; }
 }

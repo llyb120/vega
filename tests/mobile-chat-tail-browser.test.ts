@@ -89,10 +89,21 @@ async function checkMobileWorkspace() {
    check([...tabs.querySelectorAll('button:not(.more-tabs)')].every(el=>el.getClientRects().length),'missing desktop tab');
    return;
  }
- check(tabs.scrollWidth<=tabs.clientWidth+1 && bounds(more).height>=44,'workspace tabs do not fit');
+ const reachable=el=>{
+   const b=bounds(el);
+   return el.contains(document.elementFromPoint(b.left+b.width/2,b.top+b.height/2));
+ };
+ const shortcuts=[...tabs.querySelectorAll('button')].filter(el=>el.getClientRects().length);
+ check(tabs.scrollWidth<=tabs.clientWidth+1 && bounds(q('.employee-header')).height<=86,'workspace header too tall or clipped');
+ check(shortcuts.includes(more) && shortcuts.every(el=>bounds(el).height>=34 && bounds(el).height<=40 && reachable(el)),
+   'workspace shortcuts must fit on one compact, tappable row');
  more.click();
  const sheet=q('dialog.workspace-sheet[open]');
  check(sheet?.innerText.includes('设置') && sheet.innerText.includes('日程表'),'owner workspace actions inaccessible');
+ const actions=[...sheet.querySelectorAll('.sheet-grid button')];
+ check(actions.length>1 && bounds(actions[0]).top===bounds(actions[1]).top && actions.every(el=>
+   el.scrollWidth<=el.clientWidth+1 && bounds(el).height>=44 && bounds(el).height<=50 && reachable(el)),
+   'workspace actions misaligned or obscured');
  sheet.querySelector('.sheet-head button').click();
  check(!sheet.open,'workspace sheet did not dismiss');
  check(bounds(work).height>=44 && bounds(work).right<=innerWidth,'work panel trigger inaccessible');
@@ -142,6 +153,15 @@ async function release(n){const r=await native('/fixture/release?bot='+encodeURI
  await release(1);
  await wait(()=>lost>=2,'real completion frames were not lost by the fixture');
  await wait(()=>shown('第一条已经持久化')&&!document.querySelector('.chat-typing'),'first persisted reply invisible or typing stuck without second send',8000);
+ if(innerWidth<768){
+   const reply=document.querySelector('.chat-message.assistant'),heading=reply.querySelector('.chat-heading');
+   const actions=[...heading.querySelectorAll('.chat-reply')],bubble=reply.querySelector('.chat-bubble').getBoundingClientRect();
+   check(heading.getBoundingClientRect().height<=30 && actions.length && actions.every(el=>{
+     const b=el.getBoundingClientRect();
+     return b.width>=32 && b.height>=32 && b.bottom<=bubble.top+1 &&
+       el.contains(document.elementFromPoint(b.left+b.width/2,b.top+b.height/2));
+   }),'message actions too tall, overlapping the bubble or blocked');
+ }
  check(posts===1,'reconciliation re-sent the user message');
  check(tailReads>0,'fallback head probe did not run');
  drop=false;holdHead=true;

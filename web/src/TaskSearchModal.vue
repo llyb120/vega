@@ -663,13 +663,13 @@ onBeforeUnmount(() => {
   .search-field { font-size: 16px; }
   .search-filters { padding: 4px; gap: 4px; }
   .filter-chips { display: grid; width: 100%; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1px; }
-  .chip { padding: 0; min-height: 38px; min-width: 0; white-space: nowrap; border-radius: 10px; }
+  .chip { padding: 0; min-height: var(--mobile-segment); min-width: 0; white-space: nowrap; border-radius: 8px; }
   .member-chips { display: flex; flex-wrap: nowrap; overflow-x: auto; padding-left: 0; border-left: 0; }
   .member-chips .chip { flex: none; padding: 0 8px; }
   .search-results { min-height: 0; overscroll-behavior: contain; padding: 4px; }
   .search-item { padding: 8px; }
   .search-item-title { font-size: 14px; }
-  .search-foot { padding: 2px 108px 2px 12px; min-height: 46px; }
+  .search-foot { padding: 2px 108px 2px var(--mobile-gutter); min-height: 42px; }
   .silent-toggle-chip { position: absolute; bottom: 4px; right: 6px; padding: 0 6px; }
   .search-keys { display: none; }
 }
