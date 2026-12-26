@@ -97,7 +97,7 @@ function interpretation(fact,citation,source){
     return {badge:"指定条件未满足",tone:"failed"};
   if(citation==="typed_condition" || !citation && fact.state==="condition_met" && fact.evidenceState==="linked")
     return {badge:"指定条件已满足",tone:"condition_met"};
-  if(fact.state==="not_disclosed" && fact.evidenceState==="linked")
+  if(citation==="native_observation" && source?.notDisclosed===true && fact.state==="not_disclosed" && fact.evidenceState==="linked")
     return {badge:"来源未公开",tone:"unknown",summary:"来源未公开这项信息，不能推断实际数值或范围。"};
   if(citation==="tool_output")return {badge:"引用工具输出",tone:"unknown",summary:"仅核对到工具返回内容，报告结论仍待核实。"};
   if(source?.freshness==="current_state_unconfirmed")

@@ -98,6 +98,8 @@ export type HostRequirementSource = {
   factId:string;source:"main"|"expert";label:string;hasExcerpt?:true;evidenceText?:string;
   /** An actual tool output is not necessarily independent source truth. */
   citationState?:HostCitationState;
+  /** The selected native receipt explicitly declares non-disclosure for this item. */
+  notDisclosed?:true;
   /** A point-in-time record survives; its current state may not be established. */
   freshness?:"at_observation"|"current_state_unconfirmed";
 };

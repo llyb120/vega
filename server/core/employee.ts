@@ -72,7 +72,8 @@ import { Vault, VAULT_USAGE } from "./vault";
 import { externalCoding, requireSceneModel, schedulerLimits, type Config } from "./config";
 import { assertAndReserveBotInTx, BotLimitError, getBotCreationSnapshot, getBotPolicy } from "./bot-policy";
 import { isTokenBudgetTrippedError } from "./token-budget";
-import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
+import { mergePrinciples, principleItems, type PrincipleItem } from "../../shared/work-principles";
+import { effectiveWorkPrinciples, getWorkPrinciples, parsePrinciples, verifyPrincipleBase } from "./work-principles";
 import { extractGitAuditEvidence, type GitAuditEvidence } from "./agent-phase";
 import { FRAME_REFERENCE_RULE, isFollowFrame } from "./frame-evidence";
 import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-guard";
@@ -548,6 +549,7 @@ export type EmployeeState = {
   name: string;
   avatar?: string;
   instruction: string;
+  instructionItems?: PrincipleItem[];
   /** Historical profile field. Old clients may send it, but it no longer selects an execution path. */
   useNewScheduler?: boolean;
   experimentalAlignment?: boolean;
@@ -2345,6 +2347,7 @@ export class Employee {
   ) {
     assert(typeof a.name === "string" && a.name.trim() && a.name.length <= 80, "Employee name requires 1–80 characters");
     assert(a.avatar === undefined || isAvatarPreset(a.avatar), "Invalid employee avatar");
+    const items = a.instructionItems === undefined ? undefined : parsePrinciples(a.instructionItems);
     assert(a.instruction === undefined || (typeof a.instruction === "string" && a.instruction.length <= 8000), "Invalid employee instruction");
     assert(a.cwd === undefined || (typeof a.cwd === "string" && a.cwd.length <= 4096), "Invalid cwd");
     const mode = opts?.mode || "create";
@@ -2409,7 +2412,7 @@ export class Employee {
         createdAt,
       });
       const s = await employee.profile();
-      Object.assign(s, { name: trimmedName, avatar, instruction: a.instruction || "", ownerId, cwd, enabled: true, sleeping: false, workStart: "00:00", workEnd: "00:00" });
+      Object.assign(s, { name: trimmedName, avatar, instruction: items ? mergePrinciples(items) : a.instruction || "", ...(items && { instructionItems: items }), ownerId, cwd, enabled: true, sleeping: false, workStart: "00:00", workEnd: "00:00" });
       await employee.save(s);
       await initEmployeeSoul(this.store, key, ownerId);
       return s;
@@ -3991,7 +3994,7 @@ export class Employee {
 
     // 6. Forward closure + strip hidden tool/tool-only rows so pagination returns visible topic bubbles cleanly.
     const isHiddenToolRow = (m: Message) =>
-      m.role === "tool" ||
+      (m.role === "tool" && !m.vegaControl) ||
       m.role === "system" ||
       (m.role === "assistant" && !m.notice && !m.delivery && !m.progress && !m.text?.trim() && !m.images?.length && !m.files?.length && !m.tasks?.length);
 
@@ -8126,7 +8129,15 @@ export class Employee {
             }
             const prevName = s.name;
             const prevInstruction = s.instruction;
-            for (const key of ["name", "instruction", "cwd"] as const) if (key in a) s[key] = a[key].trim();
+            if ("instructionItems" in a) {
+              verifyPrincipleBase(principleItems(s.instruction, s.instructionItems), a.expectedInstructionItems);
+              s.instructionItems = parsePrinciples(a.instructionItems);
+              s.instruction = mergePrinciples(s.instructionItems);
+            } else if ("instruction" in a && a.instruction.trim() !== s.instruction) {
+              s.instruction = a.instruction.trim();
+              delete s.instructionItems;
+            }
+            for (const key of ["name", "cwd"] as const) if (key in a) s[key] = a[key].trim();
             if ("name" in a && s.name !== prevName) {
               await this.store.renameEmployeeMeta(this.employeeId, s.name);
             }
@@ -8170,7 +8181,7 @@ export class Employee {
             }
             await this.reconcileRsi(s, wasRsiEnabled, prevInstruction !== s.instruction, audit, now);
             const nowSleeping = Boolean(s.sleeping);
-            if ("instruction" in a && s.instruction !== prevInstruction && !nowSleeping) {
+            if (s.instruction !== prevInstruction && !nowSleeping) {
               this.store.afterCommit(() =>
                 this.auditor?.scheduleEmployeeAudit(this.employeeId, { principlesChanged: true, force: true }),
               );

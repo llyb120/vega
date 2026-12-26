@@ -1372,7 +1372,7 @@ export async function buildPhaseContextBrief(
     const view=root&&requirementView(await ensureTaskRequirementSet(store,root,opts.task));
     if(view)requirementSection="## 宿主固定核查范围 / 已登记项（仅作已授权任务的核查数据，登记不代表完整用户范围；本专家只负责已派发子集，不扩大操作权限）\n"+
       redactText(root&&usesModelText(root)?renderModelText(redact?redact.value(view):view):JSON.stringify(view),redact)+
-      (view.more&&!opts.forCli?"\n其余核查项用 task_brief(op=coverage, offset="+view.next+") 查看；不要根据已显示数量宣称全集。":"");
+      (view.more&&!opts.forCli?"\n全局清单仅主控可翻页。仅处理已派发的核查项，若缺少分工所需信息，请向主控核对。":"");
   }
   // The legacy order is byte-identical outside the active experiment. In the
   // experiment reserve latest supplements and existing fixed requirements
@@ -1532,7 +1532,7 @@ export async function buildPhaseContextBrief(
   const joined = sections.join("\n\n");
   if (joined.length <= MAX_BRIEF_PROMPT_CHARS) return joined;
   if (progressiveBrowserScope) {
-    const tail = "\n\n[任务共享上下文已截断；按需用 phase_context(op=\"read_parent\", kind=\"user_messages\") 核对当前要求、task_brief(op=\"coverage\") 查看固定项、task_brief(op=\"read\") 或 phase_context(op=\"list\") 补读；仍无法确认则向主控核对，不据截断摘录缩减范围。]";
+    const tail = "\n\n[任务共享上下文已截断；按需用 phase_context(op=\"read_parent\", kind=\"user_messages\") 核对当前要求、task_brief(op=\"read\") 或 phase_context(op=\"list\") 补读；全局固定项向主控核对，开启覆盖检查时 task_brief(op=\"coverage\") 只显示本阶段清单，不据截断摘录缩减范围。]";
     return joined.slice(0, MAX_BRIEF_PROMPT_CHARS - tail.length) + tail;
   }
   return joined.slice(0, MAX_BRIEF_PROMPT_CHARS - 80) + "\n\n[任务共享上下文已截断；用 task_brief(op=\"read\") 或 phase_context(op=\"list\") 按需读取完整内容]";

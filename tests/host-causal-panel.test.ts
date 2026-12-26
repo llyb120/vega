@@ -147,7 +147,7 @@ test("readable proof keeps exact named evidence and explicit relations together 
     {factId:"promo",source:"main",label:"公开资料",evidenceText:"基础款月付8元",hasExcerpt:true},
     {factId:"r-unknown",source:"main",evidenceText:"伪装匹配的需求 ID"},
     {factId:"unknown",source:"expert",evidenceText:"未确认值不能成为证明"},
-    {factId:"closed",source:"expert",evidenceText:"来源明确未公开窗口"},
+    {factId:"closed",source:"expert",evidenceText:"来源明确未公开窗口",citationState:"native_observation",notDisclosed:true},
     {factId:"missing",source:"main",evidenceText:"没有相应冻结事实"},
   ];
   const idx={version:1,completeness:"bounded",total:5,omitted:0,events:[
@@ -170,6 +170,11 @@ test("readable proof keeps exact named evidence and explicit relations together 
   assert.equal(v.cards[0].claimText,"基础款月付8元");
   assert.equal(v.cards[1].claimText,undefined);
   assert.equal(v.cards[2].id,"closed");
+  for(const citationState of ["native_observation","tool_output"]){
+    const mixed=hostProofDisplay(display,null,idx,[{factId:"closed",source:"expert",citationState,evidenceText:"Independent estimate"}],[]);
+    const card=mixed.cards.find(x=>x.id==="closed");
+    assert.equal(card?.badge,citationState==="tool_output"?"引用工具输出":"有原始记录","a requirement-level issue cannot be attributed to a different selected receipt");
+  }
   assert.equal(v.cards[0].evidence,"基础款月付8元");
   assert.equal(v.cards[0].evidenceQuote,true);
   assert.equal(v.cards[1].evidenceQuote,false);
@@ -333,7 +338,7 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         }
         if(path===prefix+"one")return {id:"one",text:"V1 精确正文\n基础款月付8元\n官方明确未公开额度窗口\n本报告另给出估算值",hostAcceptance:wrongDigest?v2.hostAcceptance:v1.hostAcceptance,hostCausalIndex:noIndex?undefined:wrongDigest?second:first,hostRequirementSources:[
           {factId:"req",source:"main",label:"读取公开资料",hasExcerpt:true,evidenceText:"基础款月付8元",citationState:"typed_condition"},
-          {factId:"negative",source:"expert",label:"公开来源",evidenceText:"官方明确未公开额度窗口",citationState:"native_observation",freshness:"at_observation"}
+          {factId:"negative",source:"expert",label:"公开来源",evidenceText:"官方明确未公开额度窗口",citationState:"native_observation",notDisclosed:true,freshness:"at_observation"}
         ],hostRequirementClaims:[
           {factId:"req",text:"基础款月付8元",citationState:"typed_condition"},
           {factId:"unknown-req",text:"本报告另给出估算值",citationState:"unlinked"}
@@ -388,6 +393,8 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         check(!requirement.textContent.includes("无关工具失败")&&execution.textContent.includes("无关工具失败")&&execution.textContent.includes("操作失败 / 未完成"),"tool failure counted as requirement failure");
         check(!execution.textContent.includes("确定性条件满足")&&!execution.querySelector(".coverage-rate"),"execution shows a coverage metric");
         check(!panel.querySelector(".proof-technical").open&&!panel.querySelector(".coverage-stats").open,"technical logs or statistics crowded the default explanation");
+        const pairing=panel.querySelectorAll(".proof-pairing p");
+        check(pairing.length===2&&pairing[0].textContent.includes("已检查交付条件")&&pairing[1].textContent.includes("2 项中，1 项已配对引文"),"acceptance and frozen claim pairing should be shown independently");
         const primary=requirement.querySelector(".proof-conclusion-list");
         check(primary.textContent.includes("基础款月付8元")&&primary.textContent.includes("官方明确未公开额度窗口")&&primary.textContent.includes("不能推断实际数值")&&primary.querySelector(".proof-graph-link"),"readable requirement fact and meaning/limit not combined");
         check(primary.querySelector(".proof-report-claim")?.textContent.includes("报告原句（亦见原始记录）")&&primary.textContent.split("基础款月付8元").length===2,"exact report claim/source duplicated or not distinguished");
@@ -451,6 +458,7 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         checkWidths(graph);
         r=await openVersion("two");panel=await factsOf(r);
         check(panel.textContent.includes("完整要求范围未知")&&panel.textContent.includes("未确定可统计的完整需求"),"unknown scope presented as complete");
+        check(!panel.querySelector(".proof-pairing"),"missing claims should not show a zero or stale pairing count");
         check(!panel.querySelector(".fact-counts")&&!panel.querySelector(".coverage-rate-track")&&!metric(panel,"coverage")&&!metric(panel,"verified")&&!panel.querySelector(".coverage-overview").textContent.includes("%"),"0/0 displayed as a percent or six zeros");
         check(panel.querySelector(".host-execution").textContent.includes("第二版工具失败")&&!panel.querySelector(".host-requirements").textContent.includes("第二版工具失败"),"unknown requirements polluted by tool receipts");
         check(!panel.textContent.includes("V1_ORIGINAL"),"raw proof crossed coverage version");

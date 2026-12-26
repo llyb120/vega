@@ -24,7 +24,8 @@ import { sanitizeTaskForDisplay } from "../../../shared/phase-audit-display";
 import type { UsageDimension, UsageQueryFilter, UsageSortKey } from "../../core/store";
 import { canConfigureEmployee, employeeCapabilities } from "../../core/employee-capabilities";
 import { submitTaskCredential } from "../../core/task-credential";
-import { getWorkPrinciples, setWorkPrinciples } from "../../core/work-principles";
+import { decideVegaControl } from "../../core/vega-control";
+import { savePrincipleItems, setWorkPrinciples, workPrincipleDocument } from "../../core/work-principles";
 import {
   browserTabs,
   browserScreenshot,
@@ -845,7 +846,7 @@ export default defineEventHandler(async (event) => {
     try {
       a = htmlPreviewForm
         ? await bodyForm(event, HTML_PREVIEW_FORM_MAX_BYTES)
-        : await bodyJSON(event, principlesRoute ? 1 << 16 : 90 << 20);
+        : await bodyJSON(event, principlesRoute ? 1 << 18 : 90 << 20);
     } catch (error) {
       if (htmlPreviewForm) return sendHtmlPreviewFormError(event, error);
       throw error;
@@ -1239,12 +1240,12 @@ export default defineEventHandler(async (event) => {
         const taskRead = method === "GET" && (path.length === 2 ||
           (path[2] === "tasks" && (path.length === 4 || ["delivery-versions", "artifacts"].includes(path[4]) || path.length === 5 && path[4] === "performance")));
         const chat = (method === "GET" && path[2] === "chat" && path.length === 3) ||
-          (method === "POST" && ((path.length === 3 && ["messages", "cancel"].includes(path[2])) || (path[2] === "chat" && path[3] === "read")));
+          (method === "POST" && ((path.length === 3 && ["messages", "cancel", "vega-control"].includes(path[2])) || (path[2] === "chat" && path[3] === "read")));
         const operations = ["answer", "approve", "stop", "resume", "annotate", "redispatch", "rename_chain", "seal", "remove",
           "accept_interim", "accept_partial", "accept_unverified_draft"];
         const settingKeys = Object.keys(a).filter(k => k !== "action");
         const settings = a.action === "settings" && settingKeys.length > 0 && settingKeys.every(k =>
-          k === "instruction" ? access.principles
+          ["instruction", "instructionItems", "expectedInstructionItems"].includes(k) ? access.principles
           : ["name", "sleeping", "sleepSchedule", "idleMinutes", "takeoverSeconds", "avatar"].includes(k) ? access.settings
           : false);
         const control = method === "POST" && path[2] === "control" && (operations.includes(a.action) || settings);
@@ -1686,7 +1687,7 @@ export default defineEventHandler(async (event) => {
         const sleeping = Boolean((await employee.profile()).sleeping);
         if (!sleeping) await engine.tokenBudget.assertCanInvoke();
         const message = {
-          ...await inputMessage(a, store, session.id, user.id), actorId: user.id, taskTag: await currentTag(store, base),
+          ...await inputMessage(a, store, session.id, user.id), actorId: user.id, webControl: true, taskTag: await currentTag(store, base),
           ...(newTask ? { newTask: true } : {}),
           ...(topicTaskId ? { topicTaskId } : {}),
           ...(taskRefs ? { taskRefs } : {}),
@@ -1731,6 +1732,10 @@ export default defineEventHandler(async (event) => {
         if (path[3] === "tool" && method === "POST") return await browser.execute("employee-view:" + user.id, profile.cwd, a);
         if (path.length === 3) return browser.bridge.status();
         check(false, 404, "Browser route not found");
+      }
+      if (path[2] === "vega-control" && path.length === 3 && method === "POST") {
+        check(access.writable && a.session === profile.chatSession, 403, "没有当前对话的设置权限");
+        return await decideVegaControl(engine, employee.employeeId, user.id, a);
       }
       if (path[2] === "control" && method === "POST") {
         if (Object.hasOwn(a, "rsiEnabled") || Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "experimentalProgressiveQuery") || Object.hasOwn(a, "experimentalCausalChain") || Object.hasOwn(a, "deliveryReviewEnabled") || Object.hasOwn(a, "deliveryReviewMode"))
@@ -1788,6 +1793,7 @@ export default defineEventHandler(async (event) => {
           ...(access.mine ? visible : {
             id: base.id, name: base.name, avatar: base.avatar, ownerId: base.ownerId, chatSession: profile.chatSession,
             ...((access.settings || access.principles) && { instruction: base.instruction }),
+            ...(access.principles && { instructionItems: base.instructionItems }),
             ...(access.settings && { idleMinutes: base.idleMinutes, takeoverSeconds: base.takeoverSeconds }),
           }),
           mine: access.mine,
@@ -1829,11 +1835,13 @@ export default defineEventHandler(async (event) => {
     }
     if (principlesRoute) {
       setHeader(event, "Cache-Control", "no-store");
-      if (method === "GET") return { workPrinciples: await getWorkPrinciples(store, user.id) };
+      if (method === "GET") return await workPrincipleDocument(store, user.id);
       check(method === "POST", 405, "GET or POST required");
-      const workPrinciples = await setWorkPrinciples(store, user.id, a.workPrinciples);
+      const result = "items" in a
+        ? await savePrincipleItems(store, user.id, a.items, a.expectedItems)
+        : { workPrinciples: await setWorkPrinciples(store, user.id, a.workPrinciples) };
       engine.memoryAuditor.scheduleOwnerAudit(user.id, { principlesChanged: true });
-      return { workPrinciples };
+      return result;
     }
     if (path[0] === "me" && path[1] === "workspace") {
       setHeader(event, "Cache-Control", "no-store");
@@ -3018,9 +3026,9 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
       if (method === "GET") {
         const access = await groups.employeeCapabilitiesAccess(user, id, employeeId);
         check(access.canEdit, 403, access.deniedMessage);
-        return { canEdit: access.canEdit, instruction: access.profile.instruction || "" };
+        return { canEdit: access.canEdit, instruction: access.profile.instruction || "", instructionItems: access.profile.instructionItems };
       }
-      if (method === "POST") return await groups.updateEmployeePrinciples(user, id, employeeId, a.instruction);
+      if (method === "POST") return await groups.updateEmployeePrinciples(user, id, employeeId, a.instruction, a.instructionItems, a.expectedInstructionItems);
     }
     if (path.length >= 5 && ["capabilities", "skills", "mcp"].includes(path[4])) {
       const employeeId = decodeURIComponent(path[3]);

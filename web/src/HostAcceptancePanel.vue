@@ -14,6 +14,15 @@ const issues = computed(() => hostDeliveryIssues(status.value, props.versionDeta
 const issueLimit = ref(8), cardLimit=ref(3), overviewEl=ref(null);
 const proofView=computed(()=>hostProofDisplay(display.value,issues.value,props.versionDetail?props.causalIndex:undefined,
   props.versionDetail?props.requirementSources:undefined,props.versionDetail?props.requirementClaims:undefined));
+const kind = computed(() => status.value?.kind === "host_gaps" ? "交付条件有缺口" : status.value?.kind === "host_partial" ? "部分成果" : "已检查交付条件");
+const claimPairing = computed(() => {
+  const paired = proofView.value.cards.filter(fact => fact.claimLinked).length;
+  const unpaired = proofView.value.unresolved.filter(issue => issue.claimText && !issue.fact?.claimLinked);
+  if (!paired && !unpaired.length) return;
+  const unlinked = new Set((props.requirementClaims || []).filter(claim => claim?.citationState === "unlinked").map(claim => claim.factId));
+  if (unpaired.some(issue => !unlinked.has(issue.fact?.id))) return;
+  return { total: paired + unpaired.length, paired };
+});
 const issuesEl = ref(null);
 const pendingPreview=computed(()=>proofView.value.pending.slice(0,2).map(x=>x.label).join("、"));
 function showIssues() {
@@ -116,6 +125,10 @@ const availabilityLabel = value => ({ captured: "已留存原始回执", capture
     </summary>
     <div class="host-facts-content">
       <ProofCoverage v-if="display" :display="display" :hide-semantic="hideSemantic" />
+      <div v-if="claimPairing" class="proof-pairing">
+        <p>{{ kind }}</p>
+        <p>有报告陈述的 {{ claimPairing.total }} 项中，{{ claimPairing.paired }} 项已配对引文。</p>
+      </div>
       <div v-if="versionDetail" class="proof-tabs" role="tablist" aria-label="核对依据与关联" @keydown="navigateTabs">
         <button v-for="tab in tabs" :key="tab.key" type="button" role="tab"
           :id="prefix + '-tab-' + tab.key" :aria-controls="prefix + '-' + tab.key"
@@ -296,6 +309,8 @@ const availabilityLabel = value => ({ captured: "已留存原始回执", capture
 .fact-provenance{display:flex;gap:4px 7px;flex-wrap:wrap;margin-top:4px;color:var(--muted)}.fact-provenance small{font-size:11px;overflow-wrap:anywhere}
 .source-info{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin-top:4px}.source-info small{color:var(--muted)}
 .proof-slice{margin-top:6px;min-width:0;overflow-wrap:anywhere}.proof-slice pre{white-space:pre-wrap;word-break:break-word;max-height:340px;overflow:auto;background:var(--surface-2);padding:8px;border-radius:6px;font-size:12px}
+.proof-pairing{display:flex;align-items:baseline;gap:5px 12px;flex-wrap:wrap;margin:10px 0;overflow-wrap:anywhere}
+.proof-pairing p:first-child{color:var(--text);font-weight:600}
 .proof-tabs,.proof-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
 .proof-tabs{border-bottom:1px solid var(--border)}
 .proof-tabs button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;min-height:38px;padding:0 10px;color:var(--text-2)}

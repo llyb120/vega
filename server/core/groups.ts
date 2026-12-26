@@ -565,19 +565,19 @@ export class Groups {
     await this.notice(groupId, `${actorName} ${actionLabel}热心市民「${employeeName}」的${subject}`);
   }
   /** Update a group bot's private 工作原则 (instruction): bot owner, or creator/admins when owner allows it (non-viewer). */
-  async updateEmployeePrinciples(viewer: Viewer, groupId: string, employeeId: string, instruction: unknown) {
+  async updateEmployeePrinciples(viewer: Viewer, groupId: string, employeeId: string, instruction: unknown, instructionItems?: unknown, expectedInstructionItems?: unknown) {
     const access = await this.employeeCapabilitiesAccess(viewer, groupId, employeeId);
     check(access.canEdit, 403, access.deniedMessage);
     check(typeof instruction === "string" && instruction.length <= 8000, 400, "工作原则须为不超过 8000 字的文本");
     const actorName = (await this.userRows([viewer.id])).get(viewer.id)?.name || "用户";
     await access.employee.control(
-      { action: "settings", instruction },
+      { action: "settings", instruction, ...(instructionItems !== undefined && { instructionItems, expectedInstructionItems }) },
       { token: "", name: actorName },
       false,
       undefined,
       { source: "ui_control", actorId: viewer.id, actorName },
     );
-    const trimmed = instruction.trim();
+    const trimmed = instructionItems === undefined ? instruction.trim() : (await access.employee.profile()).instruction;
     if (!access.isOwner && trimmed !== (access.profile.instruction || "").trim()) {
       await this.notifyCapabilityChange(groupId, viewer.id, access.profile.name, "更新了", "工作原则").catch(() => {});
     }

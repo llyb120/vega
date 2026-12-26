@@ -11,7 +11,7 @@ const between = (start: string, end: string) => source.slice(source.indexOf(star
 function employeeWorkspace(requested = "", list = [{ id: "ea", activeTasks: 0 }, { id: "eb", activeTasks: 0 }]) {
   const calls: string[] = [], notices: string[] = [];
   const context: any = {
-    mergeChatSnapshot,
+    mergeChatSnapshot, patchEmployeeMetaInLists() {},
     user: ref({ id: "alice" }), selectedEmployee: ref(requested), employees: ref([]), activeTaskCount: ref(0), employee: ref({}),
     employeeSessionVersion: ref(0), pruneChatCache: async () => {},
     employeeSession: ref(""), employeeEvent: ref(null), employeeTab: ref("chat"), employeeExecutionOpen: ref(false),
@@ -24,6 +24,24 @@ function employeeWorkspace(requested = "", list = [{ id: "ea", activeTasks: 0 },
   context.refreshEmployee = methods.loadEmployee;
   return { ...context, ...methods, calls, notices, setApi: (api: any) => { context.api = api; }, setPrune: (prune: any) => { context.pruneChatCache = prune; } };
 }
+
+test("opening settings from a compact sidebar row loads the full list of principles and refreshes its base", async () => {
+  const ws = employeeWorkspace("ea");
+  ws.employeeTab.value = "settings";
+  const rows = [
+    { id: "first", title: "核实", content: "先核实", enabled: true },
+    { id: "other", title: "归档", content: "记录依据", enabled: false },
+  ];
+  let title = "核实";
+  ws.setApi(async (path: string) => path === "/employees" ? [{ id: "ea", name: "小周" }] :
+    { id: "ea", name: "小周", canManage: true, mine: true, instruction: "先核实", instructionItems: [{ ...rows[0], title }, rows[1]] });
+  await ws.loadEmployee();
+  assert.deepEqual(ws.employee.value.instructionItems, rows);
+  assert.equal(ws.employee.value.instruction, "先核实");
+  title = "先核对版本";
+  await ws.loadEmployee(true);
+  assert.equal(ws.employee.value.instructionItems[0].title, title);
+});
 
 test("a requested employee (from the address bar) is loaded directly on refresh", async () => {
   const refreshed = employeeWorkspace("eb");

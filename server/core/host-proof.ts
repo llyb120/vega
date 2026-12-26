@@ -43,7 +43,7 @@ type FrameBinding = {
 // receipt can be opened, and the optional report range discloses no text
 // beyond the same already-authorized delivery body.
 type FrozenRequirementExcerpt=Omit<RequirementExcerptPointer,"ref">&{factId:string;proofRef:string;bodyStart?:number;summaryStart?:number};
-type FrozenRequirementCitation={factId:string;proofRef:string;kind:HostCitationState;freshness?:"at_observation"|"current_state_unconfirmed"};
+type FrozenRequirementCitation={factId:string;proofRef:string;kind:HostCitationState;notDisclosed?:true;freshness?:"at_observation"|"current_state_unconfirmed"};
 type FrozenRequirementClaim={factId:string;part:"body"|"summary";start:number;chars:number;digest:string;citationState:"unlinked"|HostCitationState};
 type FrozenSummaryPrefix={chars:number;digest:string};
 export type HostProofSummaryV1 = {
@@ -162,13 +162,98 @@ function exactPublishedSummary(proof:HostProofSummaryV1,versionText?:string){
   const text=versionText.slice(0,s.chars);
   return partialDigest(text)===s.digest&&(versionText.length===s.chars||versionText[s.chars]==="\n")?text:undefined;
 }
+// GFM also permits tables without outer pipes. Recognize those only when
+// a contiguous row group has a real header delimiter.
+function inMarkdownTable(text:string,lineStart:number,lineEnd:number) {
+  const delimiter=(row:string)=>{
+    const cells=row.trim().replace(/^\||\|$/g,"").split("|");
+    return cells.length>1&&cells.every(cell=>/^:?-+:?$/.test(cell.trim()));
+  };
+  const next=lineEnd+1;
+  if(next<text.length){
+    const end=text.indexOf("\n",next);
+    if(delimiter(text.slice(next,end===-1?text.length:end)))return true;
+  }
+  for(let end=lineStart-1;end>=0;){
+    const start=end?text.lastIndexOf("\n",end-1)+1:0;
+    const row=text.slice(start,end);
+    if(!row.includes("|"))break;
+    if(delimiter(row))return true;
+    end=start-1;
+  }
+  return false;
+}
+// A source label identifies the quoted text as a separate part of the
+// same report item. A bare pipe or parenthesis in prose has no such meaning.
+const sourceLabel=/(?:(?:逐字)?(?:英文|中文)?原文|(?:source[ \t]+)?quote)[ \t]*[:：][ \t]*/iu;
+const sourceLabelBefore=new RegExp("(?:^\\s*|[。！？!?｜|（(，,；;]\\s*|\\.\\s+)"+sourceLabel.source+"$","iu");
+const labeledSource=new RegExp("^"+sourceLabel.source+"\\S","iu");
+function sourceSuffix(right:string){
+  // A comma or semicolon on its own can introduce a condition. Only
+  // accept it when it introduces a separate, explicitly labelled quote.
+  if(/^[|｜，,；;]/.test(right))return labeledSource.test(right.slice(1).trimStart());
+  const close=right.startsWith("（")?"）":right.startsWith("(")?")":undefined;
+  return !!close&&right.endsWith(close)&&labeledSource.test(right.slice(1,-1).trim());
+}
+// A normal Markdown line wrap remains in the same paragraph. Otherwise
+// e.g. wrapping a line just after "not" could manufacture a positive claim.
+function reportLineBoundary(text:string,newline:number) {
+  if(newline<0||newline>=text.length-1)return true;
+  const start=newline?text.lastIndexOf("\n",newline-1)+1:0,next=text.indexOf("\n",newline+1);
+  const previous=text.slice(start,newline),following=text.slice(newline+1,next<0?text.length:next);
+  return !previous.trim()||!following.trim()||/(?: {2,}|\\)\r?$/.test(previous)||
+    /[。！？.!?]["”」']?$/.test(previous.trimEnd())||
+    /^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\||```|~~~)/.test(following)||
+    /^\s*(?:#{1,6}\s|\||```|~~~)/.test(previous);
+}
+// A signed offset proves which bytes were published. Check the surrounding
+// statement too, including when reading locators frozen by previous versions.
+function completePublishedStatement(text:string,start:number,quote:string,sourceQuote=false) {
+  const end=start+quote.length;
+  if(sourceQuote&&((text[start-1]==="“"&&text[end]==="”")||(text[start-1]==="「"&&text[end]==="」")||
+    (text[start-1]==='"'&&text[end]==='"')))return true;
+  const lineStart=start?text.lastIndexOf("\n",start-1)+1:0;
+  const newline=text.indexOf("\n",end);
+  let before=text.slice(lineStart,start),after=text.slice(end,newline<0?text.length:newline);
+  if(sourceQuote&&before.endsWith("`")&&after.startsWith("`")&&sourceLabelBefore.test(before.slice(0,-1)))return true;
+  // Bold or italic styling is transparent only when it wraps the whole
+  // statement. Retain all ordinary words, negations and qualifications.
+  const emphasis=["**","__","*","_"].find(marker=>before.endsWith(marker)&&after.startsWith(marker));
+  if(emphasis){before=before.slice(0,-emphasis.length);after=after.slice(emphasis.length);}
+  const left=before.trimEnd(),right=after.trimStart();
+  const leftPipe=/(?<!\\)\|$/.test(left),rightPipe=right.startsWith("|");
+  const table=(leftPipe||rightPipe)&&(before.trimStart().startsWith("|")||after.trimEnd().endsWith("|")||
+    inMarkdownTable(text,lineStart,newline<0?text.length:newline));
+  // A numbered item can identify its source with a short literal path.
+  // No arbitrary prose before a colon establishes a new claim boundary.
+  const pathLabel=before.length<=120&&/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\/[a-z0-9_-]+){1,4}\s*[:：]\s*$/i.test(before);
+  const listPrefix=!!left&&/^\s*(?:>\s*)*(?:(?:#{1,6}|[-*+]|\d+[.)])\s+)?$/.test(before);
+  const leftEdge=!left&&(table||reportLineBoundary(text,lineStart-1))||pathLabel||table&&leftPipe||listPrefix;
+  const rightEdge=!right&&(table||reportLineBoundary(text,newline))||table&&rightPipe||sourceSuffix(right);
+  const sentenceLeft=/[。！？!?]$/.test(left)||/\.\s+$/.test(before);
+  const sentenceRight=/[。！？!?]$/.test(quote)||quote.endsWith(".")&&/^\s/.test(after);
+  // A claim may omit its terminal full stop. A following digit/word
+  // after an ASCII dot is part of the same number/identifier.
+  const terminalStop=after.startsWith("。")||/^\.(?:\s|$)/.test(after);
+  return (leftEdge||sentenceLeft||sourceQuote&&sourceLabelBefore.test(before))&&(rightEdge||sentenceRight||terminalStop);
+}
+function publishedRange(text:string|undefined,quote:string,sourceQuote=false) {
+  if(!text)return;
+  const start=text.indexOf(quote);
+  return start>=0&&text.indexOf(quote,start+1)<0&&completePublishedStatement(text,start,quote,sourceQuote)?start:undefined;
+}
+function publishedExcerpt(text:string|undefined,locator:Pick<RequirementExcerptPointer,"chars"|"digest">,start:number|undefined,sourceQuote=false) {
+  if(!text||start===undefined)return;
+  const quote=exactRequirementExcerpt(text,{...locator,start});
+  return quote&&completePublishedStatement(text,start,quote,sourceQuote)?quote:undefined;
+}
 const citationKinds=new Set<HostCitationState>(["tool_output","native_observation","typed_condition","typed_mismatch"]);
 function exactCitation(proof:HostProofSummaryV1,f:HostProofFact){
   if(!f.proofRef||proof.sources.filter(s=>s.proofRef===f.proofRef&&s.rawReadable&&!s.causalOnly).length!==1)return;
   const matches=(proof.requirementCitations||[]).filter(c=>c.factId===f.id&&c.proofRef===f.proofRef&&citationKinds.has(c.kind));
   if(matches.length!==1)return;
   const c=matches[0]!;
-  return {citationState:c.kind,...((c.freshness==="at_observation"||c.freshness==="current_state_unconfirmed")&&{freshness:c.freshness})};
+  return {citationState:c.kind,...(c.kind==="native_observation"&&c.notDisclosed===true&&{notDisclosed:true as const}),...((c.freshness==="at_observation"||c.freshness==="current_state_unconfirmed")&&{freshness:c.freshness})};
 }
 export function projectHostRequirementSources(proof:HostProofSummaryV1,body?:string,versionText?:string):HostRequirementSource[]|undefined{
   if(!validHostProofSummary(proof))return;
@@ -188,8 +273,8 @@ export function projectHostRequirementSources(proof:HostProofSummaryV1,body?:str
     const label=kind|| (observations.length===1?observations[0]!.label:"已留存原始回执");
     const excerpts=(proof.requirementExcerpts||[]).filter(e=>e.factId===f.id&&e.proofRef===f.proofRef);
     const excerpt=excerpts.length===1?excerpts[0]:undefined;
-    const evidenceText=bodyValid&&excerpt?.bodyStart!==undefined?exactRequirementExcerpt(body,{...excerpt,start:excerpt.bodyStart}):
-      summary!==undefined&&excerpt?.summaryStart!==undefined?exactRequirementExcerpt(summary,{...excerpt,start:excerpt.summaryStart}):undefined;
+    const evidenceText=excerpt&&(publishedExcerpt(bodyValid?body:undefined,excerpt,excerpt.bodyStart,true)??
+      publishedExcerpt(summary,excerpt,excerpt.summaryStart,true));
     return [{factId:f.id,source:b.session===proof.sessionId?"main":"expert",label,...exactCitation(proof,f),...(excerpt&&{hasExcerpt:true as const}),...(evidenceText&&{evidenceText})} satisfies HostRequirementSource];
   });
   return sources.length?sources:undefined;
@@ -209,7 +294,8 @@ export function projectHostRequirementClaims(proof:HostProofSummaryV1,body?:stri
   for(const c of proof.requirementClaims.slice(0,FACT_LIMIT)){
     const f=facts.get(c.factId);
     if(!f||ambiguous.has(c.factId))continue;
-    const text=exactRequirementExcerpt(c.part==="body"&&bodyValid?body:c.part==="summary"?summary:undefined,c);
+    const part=c.part==="body"&&bodyValid?body:c.part==="summary"?summary:undefined;
+    const text=publishedExcerpt(part,c,c.start);
     if(!text)continue;
     const citation=exactCitation(proof,f),citationState=citation?.citationState===c.citationState?c.citationState:"unlinked";
     result.push({factId:c.factId,text,citationState});
@@ -280,6 +366,7 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   reportClaims?:Readonly<Record<string,string>>;
   reportClaimRefs?:Readonly<Record<string,readonly string[]>>;
   reportEvidenceKinds?:Readonly<Record<string,Readonly<Record<string,HostCitationState>>>>;
+  reportNotDisclosedRefs?:Readonly<Record<string,readonly string[]>>;
   reportIssueReasons?:Readonly<Record<string,"self_produced">>;sources:readonly HostProofSource[];
   proofs:readonly Proof[];checks?:readonly {ref:string;subject:string;detail:string}[];
 },redact:Redactor,signal:AbortSignal):Promise<HostProofSummaryV1|undefined> {
@@ -320,17 +407,12 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   // versionText starts with the final authored summary when it is not
   // already at the head of the report. Check that exact prefix on read.
   const summary=input.reportSummary!==undefined&&input.reportSummary.length<=512*1024?sanitizeUserFacingPhaseAuditText(input.reportSummary.trim()):undefined;
-  const uniqueRange=(text:string|undefined,quote:string)=>{
-    if(!text)return;
-    const at=text.indexOf(quote);
-    return at>=0&&text.indexOf(quote,at+1)<0?at:undefined;
-  };
   const visibleRequirements=(input.requirements?.facts||[]).slice(0,FACT_LIMIT);
   const publishedClaims=new Map<string,Omit<FrozenRequirementClaim,"factId"|"citationState">>(),preferredClaimRefs=new Map<string,string>();
   for(const f of visibleRequirements){
     const id=f.requirementId||f.id,claim=input.reportClaims?.[id];
     if(typeof claim!=="string"||!claim.trim()||claim.length>320||containsSensitiveEnvelope(claim)||redact.text(claim)!==claim)continue;
-    const bodyStart=uniqueRange(reportBody,claim),summaryStart=uniqueRange(summary,claim);
+    const bodyStart=publishedRange(reportBody,claim),summaryStart=publishedRange(summary,claim);
     const part=bodyStart!==undefined?"body":summaryStart!==undefined?"summary":undefined,start=bodyStart??summaryStart;
     if(!part||start===undefined)continue;
     publishedClaims.set(id,{part,start,chars:claim.length,digest:partialDigest(claim)});
@@ -460,6 +542,7 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     const b=f.proofRef?frozenSources.find(x=>x.proofRef===f.proofRef&&x.rawReadable&&!x.causalOnly):undefined;
     const kind=b?input.reportEvidenceKinds?.[f.requirementId]?.[b.canonical]:undefined;
     const citation=b&&kind&&citationKinds.has(kind)?{factId:f.id,proofRef:b.proofRef,kind,
+      ...(kind==="native_observation"&&input.reportNotDisclosedRefs?.[f.requirementId]?.includes(b.canonical)&&{notDisclosed:true as const}),
       ...(kind==="native_observation"&&{freshness:b.causal?.state==="invalidated"||b.causal?.state==="unknown"?"current_state_unconfirmed" as const:"at_observation" as const})} satisfies FrozenRequirementCitation:undefined;
     if(citation)requirementCitations.push(citation);
     const claim=publishedClaims.get(f.requirementId);
@@ -480,7 +563,7 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     if(!text||redact.text(text)!==text)continue;
     // A public excerpt is only a verbatim part of the same published body.
     // No raw text is copied into acceptance/task/chat or the snapshot.
-    const at=uniqueRange(reportBody,text),summaryStart=uniqueRange(summary,text);
+    const at=publishedRange(reportBody,text,true),summaryStart=publishedRange(summary,text,true);
     requirementExcerpts.push({factId:f.id,proofRef:f.proofRef,format:candidate.format,start:candidate.start,chars:candidate.chars,digest:candidate.digest,
       ...(at!==undefined&&{bodyStart:at}),...(summaryStart!==undefined&&{summaryStart})});
   }
@@ -645,29 +728,74 @@ export async function readHostProofSlice(store:Store,p:HostProofSummaryV1,task:T
 }
 
 
-/** Inspect a submitted literal only in an independently granted, immutable
- * receipt from this exact version. The ordinary raw-access and redaction
- * route is reused in memory; never return the raw page, refs, or quote. A
- * missing/changed/archived source stays unavailable, not a historical cause. */
-export async function diagnoseFrozenBrowserEvalQuote(store:Store,p:HostProofSummaryV1,task:Task,
-  root:Session,viewerId:string,ref:string,evidence:string,authorize:()=>Promise<boolean>,sourceRedactor?:(sessionId:string)=>Redactor|undefined){
-  if(viewerId!==p.creatorId||viewerId!==p.ownerId||p.sessionId!==root.id||
-    currentScope(root)!==p.frame.currentScope||!validHostProofSummary(p))return "source_unavailable" as const;
-  const b=p.sources.find(s=>s.canonical===ref&&s.rawReadable&&!s.causalOnly&&!s.negative);
-  if(!b)return "source_not_bound" as const;
+/** Inspect only complete, individually readable inline receipts. Never
+ * infer an association from a preview, a redacted result or an archive. */
+async function diagnosticRow(store:Store,p:HostProofSummaryV1,task:Task,root:Session,viewerId:string,b:SourceBinding,
+  authorize:()=>Promise<boolean>,sourceRedactor?: (sessionId:string)=>Redactor|undefined){
+  if(!b.rawReadable||b.causalOnly||b.negative)return;
   const actual=await sourceRow(store,p,b,root,true);
-  if(!actual)return "source_unavailable" as const;
+  if(!actual)return;
   // Deliberately support only exact complete inline bodies; an archive may
   // differ from the originally passed receipt.text used by citation matching.
-  if(!actual.row.text||actual.row.text.length>PAGE_SIZE||b.archiveManifestHash)return "source_unavailable" as const;
+  if(!actual.row.text||actual.row.text.length>PAGE_SIZE||b.archiveManifestHash)return;
   const redactionFence=()=>partialDigest([p.sessionId,actual.source.id].map(id=>[...sourceRedactor?.(id)?.values||[]].sort()));
   const before=redactionFence();
   const page=await readHostProofSlice(store,p,task,b.proofRef,0,viewerId,authorize,
     sourceRedactor?.(p.sessionId),undefined,sourceRedactor);
   if(!page||!("result" in page)||page.next!==undefined||page.sourceCoverage==="host_received_partial"||
     page.sourceChars!==actual.row.text.length||page.result!==actual.row.text||
-    !await sourceRow(store,p,b,root,true)||!await authorize()||redactionFence()!==before)return "source_unavailable" as const;
-  if(actual.row.name!=="browser_eval")return "source_not_supported" as const;
-  if(p.browserEvalContextPolicy!==undefined&&p.browserEvalContextPolicy!==BROWSER_EVAL_CONTEXT_POLICY)return "source_unavailable" as const;
-  return browserEvalQuoteStatus(actual.row,evidence,p.browserEvalContextPolicy??"complete_value_2k");
+    !await sourceRow(store,p,b,root,true)||!await authorize()||redactionFence()!==before)return;
+  return actual.row;
+}
+
+/** The batch hint is optional owner-only troubleshooting. It cannot change
+ * acceptance or grant a raw source. Require every call in the exact saved
+ * main read batch to be present and authorized before claiming uniqueness. */
+export async function diagnoseFrozenCitation(store:Store,p:HostProofSummaryV1,task:Task,
+  root:Session,viewerId:string,ref:string,evidence:string,authorize:()=>Promise<boolean>,sourceRedactor?:(sessionId:string)=>Redactor|undefined){
+  const unavailable={sourceStatus:"source_unavailable" as const};
+  if(viewerId!==p.creatorId||viewerId!==p.ownerId||p.sessionId!==root.id||
+    currentScope(root)!==p.frame.currentScope||!validHostProofSummary(p))return unavailable;
+  const b=p.sources.find(s=>s.canonical===ref&&s.rawReadable&&!s.causalOnly&&!s.negative);
+  if(!b)return {sourceStatus:"source_not_bound" as const};
+  const row=await diagnosticRow(store,p,task,root,viewerId,b,authorize,sourceRedactor);
+  if(!row)return unavailable;
+  if(row.name==="browser_eval"){
+    if(p.browserEvalContextPolicy!==undefined&&p.browserEvalContextPolicy!==BROWSER_EVAL_CONTEXT_POLICY)return unavailable;
+    return {sourceStatus:browserEvalQuoteStatus(row,evidence,p.browserEvalContextPolicy??"complete_value_2k")};
+  }
+  if(row.name!=="read"||b.session!==root.id||!b.authorSeq)return {sourceStatus:"source_not_supported" as const};
+  if(evidence.length<3||evidence.length>2048||containsSensitiveEnvelope(evidence))return {sourceStatus:"quote_outside_limits" as const};
+  const body=requirementExcerptSource(row,"read");
+  if(!body)return unavailable;
+  const at=body.indexOf(evidence);
+  if(at>=0)return {sourceStatus:body.indexOf(evidence,at+1)>=0?"quote_repeated" as const:"literal_in_read" as const};
+  const absent={sourceStatus:"quote_absent" as const};
+  const author=await store.message(root.id,b.authorSeq),calls=author?.calls;
+  if(!calls||calls.length<2||calls.length>8||calls.some(c=>c.name!=="read"))return absent;
+  const batch=p.sources.filter(s=>s.session===root.id&&s.authorSeq===b.authorSeq&&s.authorDigest===b.authorDigest);
+  const ids=new Set(calls.map(c=>c.id));
+  if(batch.length!==calls.length||ids.size!==calls.length)return absent;
+  const fence=()=>partialDigest([...(sourceRedactor?.(root.id)?.values||[])].sort());
+  const before=fence();
+  let match:string|undefined,repeated=false;
+  for(const candidate of batch){
+    const current=candidate===b?row:await diagnosticRow(store,p,task,root,viewerId,candidate,authorize,sourceRedactor);
+    if(!current?.callId||!ids.delete(current.callId)||candidate.canonical!=="main#"+candidate.seq)return absent;
+    const text=requirementExcerptSource(current,"read");
+    if(!text)return absent;
+    const index=text.indexOf(evidence);
+    if(index<0)continue;
+    if(match||text.indexOf(evidence,index+1)>=0)repeated=true;
+    match=candidate.canonical;
+  }
+  for(const candidate of batch)if(!await sourceRow(store,p,candidate,root,true))return unavailable;
+  if(!await authorize()||before!==fence())return unavailable;
+  if(repeated)return {sourceStatus:"batch_quote_ambiguous" as const};
+  return match?{sourceStatus:"batch_quote_unique" as const,suggestedRef:match}:absent;
+}
+
+export async function diagnoseFrozenBrowserEvalQuote(store:Store,p:HostProofSummaryV1,task:Task,
+  root:Session,viewerId:string,ref:string,evidence:string,authorize:()=>Promise<boolean>,sourceRedactor?:(sessionId:string)=>Redactor|undefined){
+  return (await diagnoseFrozenCitation(store,p,task,root,viewerId,ref,evidence,authorize,sourceRedactor)).sourceStatus;
 }

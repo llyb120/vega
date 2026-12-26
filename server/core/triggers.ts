@@ -485,6 +485,10 @@ export class Triggers {
       hasHeaders: secret.headers !== "{}",
     };
   }
+  /** For conversational settings, never open the encrypted destination, script or headers. */
+  async controls(userId: string) {
+    return (await this.store.objects<Trigger>(kind(userId))).map(({ id, name, enabled, updatedAt }) => ({ id, name, enabled, updatedAt }));
+  }
   async list(userId: string) {
     return await Promise.all((await this.store.objects<Trigger>(kind(userId))).map((record) => this.view(userId, record)));
   }

@@ -7,7 +7,7 @@ import { deliveryFinalNoticeId, readHostProofSummary, reportFrame } from "./deli
 import { partialDigest } from "./partial-delivery";
 import { containsSensitiveEnvelope } from "./review-evidence-store";
 import { normalizeCompletionCoverage } from "./coverage-submission";
-import { diagnoseFrozenBrowserEvalQuote, type HostProofSummaryV1 } from "./host-proof";
+import { diagnoseFrozenCitation, type HostProofSummaryV1 } from "./host-proof";
 import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 
 /**
@@ -240,8 +240,8 @@ async function completionCitationDiagnostics(store:Store,task:Task,root:Session,
       diagnostics.push({...base,sourceStatus:"not_normalized" as const});continue;
     }
     const link=links[0];
-    const sourceStatus=await diagnoseFrozenBrowserEvalQuote(store,proof,task,root,viewerId,link.ref!,link.evidence!,authorize,sourceRedactor);
-    diagnostics.push({...base,sourceStatus});
+    const diagnostic=await diagnoseFrozenCitation(store,proof,task,root,viewerId,link.ref!,link.evidence!,authorize,sourceRedactor);
+    diagnostics.push({...base,...diagnostic});
   }
   // Do not return classifications computed across a changing saved
   // submission or receipt. The original args digest was not frozen in

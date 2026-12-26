@@ -862,6 +862,7 @@ export async function copyEmployeeToUser(
         name: finalName,
         avatar: copiedAvatar,
         instruction: latestSource.instruction || "",
+        ...(latestSource.instructionItems && { instructionItems: structuredClone(latestSource.instructionItems) }),
         ownerId: targetUserId,
         enabled: true,
         deliveryReviewEnabled: false,

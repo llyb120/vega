@@ -1,5 +1,7 @@
 <script setup vapor>
 import { computed, reactive, ref, watch } from "vue";
+import PrincipleEditor from "./PrincipleEditor.vue";
+import { mergePrinciples, principleItems, principleIssue, samePrinciples } from "../../shared/work-principles";
 import Icon from "./Icon.vue";
 
 const props = defineProps({ employee: Object, api: Function, leaving: Boolean });
@@ -9,10 +11,16 @@ const allowPrinciples = computed(() => props.employee?.canEditPrinciples === tru
 const canEdit = computed(() => allowBasic.value || allowPrinciples.value);
 const fields = () => ({
   name: props.employee.name || "",
-  instruction: props.employee.instruction || "",
+
   sleeping: !!props.employee.sleeping,
 });
 const draft = reactive(fields());
+const currentItems = computed(() => principleItems(props.employee.instruction, props.employee.instructionItems));
+const items = ref(currentItems.value), base = ref(items.value);
+watch(currentItems, next => {
+  if (samePrinciples(items.value, base.value)) items.value = base.value = next;
+});
+watch(items, () => { saved.value = false; error.value = ""; }, { flush: "sync" });
 const busy = ref(false), saved = ref(false), error = ref("");
 // Keep unsaved edits when a background update arrives. Only send changed fields
 // so a name change won't undo someone else's updated instructions or sleep mode.
@@ -29,21 +37,28 @@ const changes = computed(() => {
     next.name = draft.name.trim();
     next.sleeping = draft.sleeping;
   }
-  if (allowPrinciples.value) {
-    next.instruction = draft.instruction.trim();
+  const patch = Object.fromEntries(Object.entries(next).filter(([key, value]) => value !== current[key]));
+  if (allowPrinciples.value && !samePrinciples(items.value, base.value)) {
+    patch.instruction = mergePrinciples(items.value);
+    patch.instructionItems = items.value;
+    patch.expectedInstructionItems = base.value;
   }
-  return Object.fromEntries(Object.entries(next).filter(([key, value]) => value !== current[key]));
+  return patch;
 });
 const dirty = computed(() => Object.keys(changes.value).length > 0);
 
 async function save() {
-  if (busy.value || props.leaving || !dirty.value || (allowBasic.value && !draft.name.trim())) return;
+  if (busy.value || props.leaving || !dirty.value || (allowPrinciples.value && principleIssue(items.value)) || (allowBasic.value && !draft.name.trim())) return;
   busy.value = true;
   error.value = "";
   const id = props.employee.id, patch = { ...changes.value };
   try {
     const result = await props.api("/employees/" + id + "/control", "POST", { action: "settings", ...patch });
-    Object.assign(draft, patch);
+    if (patch.instructionItems) {
+      base.value = patch.instructionItems;
+      delete patch.expectedInstructionItems;
+    }
+    for (const key of Object.keys(draft)) if (key in patch) draft[key] = patch[key];
     if ("sleeping" in patch) {
       const { sleeping, sleepSchedule, sleepSource, sleepWakeUntil } = result;
       Object.assign(patch, { sleeping, sleepSchedule, sleepSource, sleepWakeUntil });
@@ -64,16 +79,10 @@ async function save() {
       </div>
       <div class="form-grid">
         <label v-if="allowBasic">名称<input v-model="draft.name" maxlength="80" :disabled="busy || leaving" required /></label>
-        <label v-if="allowPrinciples">
-          <span>工作原则</span>
-          <textarea
-            v-model="draft.instruction"
-            rows="8"
-            maxlength="8000"
-            :disabled="busy || leaving"
-            placeholder="专属工作原则仅适用于这位热心市民，会补充在其归属用户的公共工作原则之后。"
-          ></textarea>
-        </label>
+        <div v-if="allowPrinciples">
+          <h3>私有工作原则</h3>
+          <PrincipleEditor v-model="items" :disabled="busy || leaving" />
+        </div>
       </div>
       <div v-if="allowBasic" class="sleep">
         <span><Icon name="moon" :size="16" />睡眠模式</span>
@@ -85,7 +94,7 @@ async function save() {
       <p v-if="error" class="error" role="alert">{{ error }}</p>
       <div class="actions end">
         <span v-if="saved" class="saved" role="status"><Icon name="check" :size="15" />已保存</span>
-        <button type="submit" class="primary" :disabled="busy || leaving || !dirty || (allowBasic && !draft.name.trim())">{{ busy ? '正在保存…' : '保存设置' }}</button>
+        <button type="submit" class="primary" :disabled="busy || leaving || !dirty || (allowPrinciples && !!principleIssue(items)) || (allowBasic && !draft.name.trim())">{{ busy ? '正在保存…' : '保存设置' }}</button>
       </div>
     </form>
 

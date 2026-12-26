@@ -1,18 +1,65 @@
 import type { Store } from "./store";
 import { assert } from "./util";
 
-/** Same length cap as a bot's private 工作原则 (`employee.instruction`). */
-export const WORK_PRINCIPLES_MAX = 8000;
+import { check } from "./auth";
+import {
+  MAX_PRINCIPLE_ITEMS, WORK_PRINCIPLES_MAX, mergePrinciples, principleItems,
+  principleIssue, samePrinciples, type PrincipleItem,
+} from "../../shared/work-principles";
+export { WORK_PRINCIPLES_MAX };
 const KIND = "user-work-principles";
+type Document = { items: PrincipleItem[]; workPrinciples: string };
+
+export function parsePrinciples(raw: unknown): PrincipleItem[] {
+  check(Array.isArray(raw) && raw.length <= MAX_PRINCIPLE_ITEMS, 400, "工作原则须为不超过 100 项的列表");
+  const seen = new Set<string>();
+  const items = raw.map(item => {
+    check(item && typeof item.id === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(item.id) && !seen.has(item.id),
+      400, "工作原则标识重复或无效");
+    seen.add(item.id);
+    check(typeof item.title === "string" && item.title.length <= 80 && !/[\r\n]/.test(item.title)
+      && typeof item.content === "string" && item.content.length <= WORK_PRINCIPLES_MAX
+      && (item.enabled === undefined || typeof item.enabled === "boolean"), 400, "标题最多 80 字，正文最多 8000 字");
+    return { id: item.id, title: item.title.trim(), content: item.content.trim(), enabled: item.enabled !== false };
+  });
+  const issue = principleIssue(items);
+  check(!issue, 400, issue);
+  return items;
+}
+
+export function verifyPrincipleBase(current: PrincipleItem[], expected: unknown) {
+  if (expected !== undefined) check(samePrinciples(parsePrinciples(current), parsePrinciples(expected)),
+    409, "工作原则已在其他地方修改，请重新加载后再编辑");
+}
+
+export async function workPrincipleDocument(store: Store, ownerId: string): Promise<Document> {
+  const saved = await store.object<string | Document>(KIND, ownerId) ?? "";
+  return typeof saved === "string" ? { items: principleItems(saved), workPrinciples: saved } : saved;
+}
 
 export async function getWorkPrinciples(store: Store, ownerId?: string) {
-  return ownerId ? (await store.object<string>(KIND, ownerId)) ?? "" : "";
+  return ownerId ? (await workPrincipleDocument(store, ownerId)).workPrinciples : "";
+}
+
+export async function savePrincipleItems(store: Store, ownerId: string, raw: unknown, expected?: unknown) {
+  const items = parsePrinciples(raw);
+  return store.transaction(async () => {
+    const previous = await workPrincipleDocument(store, ownerId);
+    verifyPrincipleBase(previous.items, expected);
+    const next = { items, workPrinciples: mergePrinciples(items) };
+    await store.save(KIND, ownerId, next);
+    return next;
+  });
 }
 
 export async function setWorkPrinciples(store: Store, ownerId: string, value: unknown) {
   assert(typeof value === "string" && value.length <= WORK_PRINCIPLES_MAX, "公共工作原则须为不超过 8000 字的文本");
   const text = value.trim();
-  await store.save(KIND, ownerId, text);
+  // An older client re-saving the same flattened text must not discard titles or paused items.
+  await store.transaction(async () => {
+    const saved = await store.object<string | Document>(KIND, ownerId);
+    if (typeof saved !== "object" || saved.workPrinciples !== text) await store.save(KIND, ownerId, text);
+  });
   return text;
 }
 

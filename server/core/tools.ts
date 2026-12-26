@@ -154,6 +154,7 @@ import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
 import { omitPlaceholders } from "./tool-args";
 import { cleanCheckoutKey, observeGit, shellLocation } from "./coding-receipt-scope";
 import { normalizeCompletionCoverage } from "./coverage-submission";
+import { controlTool, runVegaControl } from "./vega-control";
 import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type Internal, type ToolContext } from "./public-tools";
 import type { Session, Call, Message } from "./store";
 import { resolveAnnotationRegion } from "./artifact-annotations";
@@ -449,6 +450,8 @@ const taskNotRunningOutcome = (status?: string): Outcome => ({
 });
 
 export type Outcome = {
+  vegaControl?: Message["vegaControl"];
+  topicTaskId?: string;
   acpRejected?: Message["acpRejected"];
   shellEvidence?: Pick<NonNullable<Message["commandReceipt"]>,"scope"|"git">;
   codingAdvice?: Message["codingAdvice"];
@@ -1034,6 +1037,12 @@ export class Tools {
     const availability = this.availabilityRule();
     if (availability) parts.push(availability);
     if (ctx.kind === "normal" && names.has("employee_status")) parts.push(NORMAL_SESSION_EMPLOYEE_RULES);
+    if (names.has("vega_control")) parts.push([
+      "用户询问 Vega 设置、工作原则时用 vega_control，不派单、不写记忆。仅根据本轮明确请求提议可逆设置，原则范围不明先问公共还是私有。",
+      "危险操作不能代办、转派、用浏览器操作或变通。要求新建、复制、重置、删除 BOT 时只说明需手动操作，新建在侧栏的加号，删除和重置在该 BOT 设置的危险操作区域。不要开卡。",
+      "要求删除、清空工作原则时仅说明需用户在对应设置页手动完成，绝不能替换为停用、覆盖或拆分提议。全站设置、费用、RSI 开关、接管、睡眠、凭据、授权及外发仅允许查询或提供手动入口。",
+      "只查询时不生成改动。提议时不附重复文字，确认卡直接作为回复。还有其他要求待处理须传 more=true 继续。确认前不能声称生效。撤回请点原卡片的「撤回变动」，不能反向改写。旧回执 pending 仅表示当时状态，核实是否生效或撤回必须重新 read。",
+    ].join("\n"));
     if (ctx.kind === "chat" && !ctx.group) parts.push("用户明确要求多项独立任务时，可同批逐项调用 employee_task_create。每项写自己的目标、链接或单号和共同约束。分别填 requestItem，原文没有对应短语时省略并使用各自稳定的 dedupeKey。按不同任务 ID 确认建单。");
     if (ctx.kind === "chat" || (ctx.kind === "task" && ctx.member)) parts.push(ctx.member ? GUEST_RULES : OWNER_RULES);
     if (this.rsiMode === "chat") parts.push("[RSI 已开启] 归属者明确要求围绕某项目或来源持续找活、处理新增事项时，用 employee_task_create(continuous=true) 登记原始委托，无需询问间隔。不能根据普通单次请求或历史消息开启循环。明确指定时间的任务仍用原定时机制。");
@@ -1104,7 +1113,7 @@ export class Tools {
       !!this.session.localAgent,
       this.session.localPlatform || "",
       offersPhase,
-      this.session.phaseToolsFrozen, this.session.appuseFrozen, this.rsiMode,
+      this.session.phaseToolsFrozen, this.session.appuseFrozen, this.session.navigationQueryV1, this.rsiMode,
       ctx,
     ]);
     if (this.defsCache?.key === cacheKey) return this.defsCache.defs as Tool[];
@@ -1352,6 +1361,7 @@ export class Tools {
         ),
       );
     if (ctx) defs.push(...employeeTools(ctx), ...vaultTools(ctx));
+    if (ctx?.kind === "chat" && !ctx.group && !this.session.readOnly && !this.activePhaseRole && !this.session.phaseRole && (!this.rsiMode || this.rsiMode === "chat")) defs.push(controlTool());
     if (this.rsiMode === "work" && ctx?.kind === "task" && !ctx.computer && !this.activePhaseRole) defs.push(schema(
       "rsi_batch",
       "单独调用。仅为可安全共享的高成本操作协调同一委托的工作项。prepare 预告后继续干活，ready 固定输入并按需自动挂起。" +
@@ -1577,6 +1587,11 @@ export class Tools {
     for (const def of defs) {
       def.parameters = structuredClone(def.parameters);
       def.parameters.properties ??= {};
+      // Do not mutate the shared definitions or change a resumed stage's cached prefix.
+      if (browserAgent && this.session.navigationQueryV1 && def.name === "browser_tabs") {
+        def.parameters.properties.query.description =
+          "list 按标题或 URL 筛选标签。open/goto 时与 url 并列传入 query，在导航后检索已加载的可见正文。保留原网址，不要把检索词拼进 URL。";
+      }
       if (hasCodingAdvisers(this.session) && !this.activePhaseRole && !this.session.relayComputer && KIND_TOOLS.has(def.name))
         def.parameters.properties._workKind = WORK_KIND;
       if (!OMIT_AFTER_TOOLS.has(def.name)) {
@@ -1590,7 +1605,7 @@ export class Tools {
     }
     let result = defs;
     if (this.session.employeeId && !this.session.taskId) {
-      result = defs.filter((def) => EMPLOYEE_TOOLS.has(def.name) || VAULT_TOOLS.has(def.name) || ["read", "compress", "decompress", "recall", "search_context", "context_budget", "acp_status"].includes(def.name));
+      result = defs.filter((def) => def.name === "vega_control" || EMPLOYEE_TOOLS.has(def.name) || VAULT_TOOLS.has(def.name) || ["read", "compress", "decompress", "recall", "search_context", "context_budget", "acp_status"].includes(def.name));
     } else if ((this.session.taskId || this.activePhaseRole === "browser_agent") && this.session.scene === "computer") {
       const strip = ["write", "edit", "mcp", "polaris"];
       result = defs.filter((def) => !strip.includes(def.name));
@@ -2046,6 +2061,20 @@ export class Tools {
     if (CHROME_TOOLS.has(call.name)) this.assertBrowserScene(call.name);
     const definition = (await this.definitions(model)).find((t) => t.name === call.name);
     assert(definition, "Tool unavailable in this scene");
+    if (call.name === "vega_control") {
+      const { _after, ...args } = call.arguments || {};
+      const request = checkArgs(definition.parameters, args);
+      const guards = [await this.sessionVaultRedactor(true), this.engine.redactors.get(this.session.id)];
+      const safe = (value: unknown) => guards.every(guard => !guard || JSON.stringify(guard.value(value)) === JSON.stringify(value));
+      assert(safe(args), "请在设置页面处理敏感信息");
+      const result = await runVegaControl(this.engine, this.session, request);
+      assert(safe(result.vegaControl), "设置包含敏感信息，请在设置页面处理");
+      // The live card is the answer. A follow-up paragraph about a pending change would
+      // immediately become stale on approval. Keep mixed batches and follow-ups running.
+      if (result.vegaControl?.status === "pending" && !request.more && (this.batchCalls?.length ?? 1) === 1)
+        return { ...result, stop: true };
+      return result;
+    }
     if (call.name === "ask_parent") {
       assert((this.batchCalls?.length ?? 1) === 1, "请单独提交问题");
       assert(!hasPendingBash(this.session.id), "请先收取后台命令结果再求助");

@@ -118,6 +118,12 @@ async function assertBindings(engine: Engine, user: User, employees: string[], g
   }
 }
 
+export async function externalMcpControls(store: Store, ownerId: string) {
+  return (await store.objects<ExternalMcpRecord>(KIND))
+    .filter(item => item.ownerId === ownerId && item.tokenHash)
+    .map(({ id, name, enabled, updatedAt }) => ({ id, name, enabled, updatedAt }));
+}
+
 export async function externalMcpApi(engine: Engine, user: User, method: string, path: string[], body: Obj, origin: string) {
   const store = engine.store;
   if (!path.length && method === "GET") {

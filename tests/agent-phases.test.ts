@@ -328,6 +328,25 @@ test('outer browser_eval failure is not a milestone; existing error limit allows
   assert(!feedback.snapshot().seenTargets.some(key=>key.startsWith('eval:')));
   feedback.observe([view('bad2')],[{value:{...state.value,snapshotId:'new2'}}]);
   assert.equal(feedback.snapshot().turnWindow.at(-1)?.progressed,false);
+  const unchanged = createBrowserLoopGuard(4), evolving = createBrowserLoopGuard(4);
+  for (let i=0;i<5;i++) {
+    const call = view('retry'+i);
+    const result = {value:{...state.value,snapshotId:'snap'+i,text:'Unchanged page at 12:00:0'+i}};
+    const stop = unchanged.observe([call],[result]);
+    if (i<3) assert.equal(stop,null);
+    else assert.match(String(stop),/相同工具错误/);
+    const updated = {value:{...result.value,text:'Observed section '+['one','two','three','four','five'][i]}};
+    assert.equal(evolving.observe([call],[updated]),null);
+  }
+  const frozenImage = createBrowserLoopGuard(4), newImages = createBrowserLoopGuard(4);
+  for (let i=0;i<5;i++) {
+    const call = view('imageRetry'+i), image = {frameStream:'T1:viewport',url:'/api/files/original.jpg'};
+    const result = {value:{...state.value,text:'',snapshotId:'fresh'+i,images:[{...image,unchanged:i>0}]}};
+    const stop = frozenImage.observe([call],[result]);
+    if (i<3) assert.equal(stop,null);
+    else assert.match(String(stop),/相同工具错误/);
+    assert.equal(newImages.observe([call],[{value:{...result.value,images:[{...image,url:'/api/files/changed'+i+'.jpg'}]}}]),null);
+  }
   const notRequested=createProgressWatchdog({role:'browser_agent',maxDurationMs:0,maxTokens:0});
   notRequested.observe([broken],[state]);
   assert.equal(notRequested.snapshot().turnWindow.at(-1)?.progressed,false);
@@ -358,6 +377,43 @@ test('same-URL native navigation only exempts distinct queries with genuinely ne
   assert.equal(repeated.observe([query('a')],[reply(same)]),null);
   for(const q of ['b','c','d'])assert.equal(repeated.observe([query(q)],[reply(same)]),null);
   assert.match(String(repeated.observe([query('e')],[reply(same)])),/重复导航/);
+  // Identical row layouts can contain distinct, explicitly requested IDs.
+  for (const prefix of ['10000','123456789012']) {
+    const sku = createBrowserLoopGuard(4);
+    for (let i=1;i<=6;i++) {
+      const id = prefix+i;
+      assert.equal(sku.observe([query(id)],[reply('SKU '+id+' in stock')]),null);
+    }
+  }
+  // Changing the search term on the very same numeric row, or matching a
+  // volatile clock or duration, cannot manufacture a new observation.
+  for (const kind of ['same row','clock','duration','partial ID','background number']) {
+    const guard = createBrowserLoopGuard(4);
+    for (let i=1;i<=5;i++) {
+      const number = '10000'+i, words = 'a b c d e';
+      const line = kind==='same row' ? 'SKU 100001 100002 100003 100004 100005'
+        : kind==='clock' ? 'Last seen at 12:00:00.'+number
+        : kind==='duration' ? 'Elapsed '+number+' ms'
+        : kind==='partial ID' ? 'SKU '+number+'0'
+        : words+' counter '+number;
+      const term = kind==='background number' ? words.split(' ')[i-1] : number;
+      const reason = guard.observe([query(term)],[reply(line)]);
+      if (i<5) assert.equal(reason,null,kind);
+      else assert.match(String(reason),/重复导航/,kind);
+    }
+  }
+  // An observation that would exceed the remaining budget is neither
+  // credited nor partially committed to a restored guard.
+  const almostFull = createBrowserLoopGuard(4).snapshot();
+  almostFull.nativeQueryLineKeys = Array.from({length:4095},(_,i)=>i.toString(16).padStart(16,'0'));
+  const bounded = createBrowserLoopGuard(4,almostFull);
+  for (let i=1;i<=4;i++) {
+    const id = '10000'+i, reason = bounded.observe([query(id)],[reply('SKU '+id+' in stock')]);
+    assert.equal(bounded.snapshot().nativeQueryLineKeys?.length,4095);
+    assert.equal(bounded.snapshot().nativeQueryKeys,undefined);
+    if(i<4) assert.equal(reason,null);
+    else assert.match(String(reason),/重复导航/);
+  }
   // Earlier browser_view observations also prevent rebranding old text.
   const oldView=createBrowserLoopGuard(4);
   assert.equal(oldView.observe([{name:'browser_view',arguments:{query:'a',scope:'all'}}],[reply(same)]),null);
