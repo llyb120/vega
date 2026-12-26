@@ -2670,3 +2670,60 @@ for(const mode of ["result","steer","cancel","coding"] as const) test("task comp
     release();await running?.catch(()=>{});await engine.close();await store.close();
   }
 });
+
+
+// Scripted provider + real coordinator/tool definitions/SQLite. This checks the
+// available paths and their receipts, not natural-model selection rates or latency.
+for (const mode of ["fields", "page", "mixed"] as const) {
+  test("coordinator source routing: " + mode, async t => {
+    const {engine,store,employee,segment}=await fixture();
+    const cwd=await mkdtemp(join(tmpdir(),"vega-query-source-"));
+    t.after(async()=>{await engine.close();await store.close();await rm(cwd,{recursive:true,force:true});});
+    const path=join(cwd,"catalog.json"), url="https://fixture.example.test/status";
+    await writeFile(path,JSON.stringify({name:"Violet",edition:"Community"}));
+    const request=mode==="fields" ? "按 catalog.json 返回名称和版本。"
+      : mode==="page" ? "请用浏览器实际核实指定页面显示的开关状态："+url
+      : "查 catalog.json 的名称和开关状态；文件缺字段时只到指定页面核实缺项："+url;
+    const id=(await employee.execute("",{action:"add",kind:"todo",text:request,cwd,workKind:"general"})).value.id;
+    let browserCalls=0, browserTurns=0, mainTurns=0;
+    // Only the external browser transport is simulated. No network or actual screenshot.
+    t.mock.method(engine,"chromeFor",async()=>({
+      execute:async (_id:string,_cwd:string,args:Record<string,unknown>)=>{
+        assert.equal(args.operation,"browser_tabs");assert.equal(args.url,url);browserCalls++;
+        return {tab:"T1",snapshotId:"s1",url,text:"开关：启用"};
+      },
+    }));
+    engine.providers.chat=async (model,system,rows,defs)=>{
+      const has=(name:string)=>defs.some(d=>d.name===name);
+      if(model.selection==="p/vision") {
+        assert(has("browser_tabs"));assert(!has("bash"));assert(!has("mcp"));
+        if(++browserTurns===1) return call("view-page","browser_tabs",{action:"open",url});
+        assert.equal(browserTurns,2);
+        assert(rows.some(r=>r.name==="browser_tabs"&&!r.error&&r.text?.includes("开关：启用")));
+        return {role:"assistant",text:"在指定页面观察到开关：启用。"};
+      }
+      assert(mainTurns++<4,"no classification/re-read loop");
+      assert.match(system,/逐项按所需证据选来源/);
+      assert.match(system,/搜索摘要、接口或命令返回不等于页面实证/);
+      assert.match(system,/无需浏览器的项目不进该委派队列/);
+      assert(!has("browser_tabs"));assert(has("read"));assert(has("delegate"));
+      const direct=rows.find(r=>r.role==="tool"&&r.name==="read"&&!r.error);
+      if(mode!=="page"&&!direct) return call("catalog","read",{path});
+      if(direct) assert(direct.text?.includes("Violet")&&direct.text.includes("Community"));
+      const unresolved=mode==="page"||(mode==="mixed"&&!direct?.text?.includes("开关"));
+      if(unresolved&&!browserTurns) return call("only-gap","delegate",{
+        scene:"computer",scope:"toggle",task:"只核实页面显示的开关状态："+url});
+      const result=mode==="fields"?"Violet，Community。":mode==="page"?"页面显示开关启用。":"Violet；页面显示开关启用。";
+      return call("done","task_complete",{summary:result,evidence:result,deliverableRefs:[]});
+    };
+    const job=await segment(employee.task(await employee.state(),id),true);
+    const rows=await store.messages(job.workSession!);
+    assert.equal(job.status,"done",JSON.stringify({error:job.error,tail:rows.slice(-3)}));
+    const receipts=rows.filter(r=>r.role==="tool"&&!r.error);
+    assert.equal(receipts.filter(r=>r.name==="read").length,mode==="page"?0:1);
+    assert.equal(receipts.filter(r=>r.name==="delegate").length,mode==="fields"?0:1);
+    assert.equal(browserCalls,mode==="fields"?0:1);
+    assert.equal((await store.sessionsByStageSource(job.workSession!)).filter(s=>s.phaseRole==="browser_agent").length,mode==="fields"?0:1);
+    assert.equal(hostAcceptance(job).semantic,"not_performed");
+  });
+}

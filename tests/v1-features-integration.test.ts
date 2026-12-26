@@ -659,7 +659,7 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     assert.equal(aliceProfile0.status, 200);
     assert.equal(aliceProfile0.body.useNewScheduler, true);
     assert.equal(aliceProfile0.body.experimentalAlignment, false);
-    assert.equal(aliceProfile0.body.experimentalProgressiveQuery, false);
+    assert(!Object.hasOwn(aliceProfile0.body, "experimentalProgressiveQuery"));
     const retiredSettings = ["deliveryReviewEnabled", "deliveryReviewMode", "experimentalCausalChain"];
     const assertRetiredSettingsAbsent = (profile: any) => {
       assert.ok(profile && typeof profile === "object");
@@ -712,9 +712,9 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     assert.equal((await alice.post(`/employees/${botId}/control`, { action: "stop", experimentalProgressiveQuery: true })).status, 403);
     assert.equal((await reader.post(`/employees/${botId}/control`, { action: "settings", experimentalProgressiveQuery: true })).status, 403);
     assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", experimentalProgressiveQuery: true })).status, 200);
-    assert.equal((await alice.get(`/employees/${botId}`)).body.experimentalProgressiveQuery, true);
+    assert(!Object.hasOwn((await alice.get(`/employees/${botId}`)).body, "experimentalProgressiveQuery"));
     assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", experimentalProgressiveQuery: false })).status, 200);
-    assert.equal((await alice.get(`/employees/${botId}`)).body.experimentalProgressiveQuery, false);
+    assert(!Object.hasOwn((await alice.get(`/employees/${botId}`)).body, "experimentalProgressiveQuery"));
 
     const artifactsOn = await alice.get(`/employees/${botId}/tasks/nonexistent-task/artifacts`);
     assert.equal(artifactsOn.status, 404);

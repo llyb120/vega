@@ -1,4 +1,4 @@
-import { supportsProgressiveQuery } from "./progressive-query";
+import { supportsProgressiveQuery, type AdaptiveObservation } from "./progressive-query";
 import { scopedFramePhase } from "./frame-evidence";
 import { planGapContinuation, type GapList } from "./review-gaps";
 import { indexedReceipt, frameReceiptItems } from "./frame-receipt-index";
@@ -452,6 +452,8 @@ const taskNotRunningOutcome = (status?: string): Outcome => ({
 export type Outcome = {
   vegaControl?: Message["vegaControl"];
   topicTaskId?: string;
+  /** Ephemeral host metadata; never serialized, inferred from value, or passed by callers. */
+  adaptiveObservation?: AdaptiveObservation;
   acpRejected?: Message["acpRejected"];
   shellEvidence?: Pick<NonNullable<Message["commandReceipt"]>,"scope"|"git">;
   codingAdvice?: Message["codingAdvice"];
@@ -2792,7 +2794,10 @@ export class Tools {
         // A partial or blocked inventory stays open. Only a complete, cited inventory can end this phase.
         if (finish && !checkCoverage(summary).length)
           return { stop: true, value: { ...summary, revision: state.revision, ...recorded, coverageFinished: true } };
-        return { ...(main && state.items.length ? { coverageRecorded: true } : {}), value: { ...summary, revision: state.revision, ...recorded,
+        return { ...(main && state.items.length ? { coverageRecorded: true } : {}),
+          ...(main && this.session.adaptiveQueryV2 && {adaptiveObservation:{kind:"coverage" as const,
+            next:summary.next, blocked:summary.blocked, unresolved:summary.unconfirmed || 0, hasExact:matchedSources.length>0,
+            ...(evidenceIssues.length && {issue:evidenceIssues[0].code})}}), value: { ...summary, revision: state.revision, ...recorded,
           ...(this.coverage?.checks && { assignment: this.coverage.checks.current || null,
             instruction: this.coverage.checks.current ? "只核查当前 assignment，按其 id 回填，宿主自动续派。" :
               summary.assignedItemsSettled ? "宿主已闭合本次分配，可直接提交 result，不必另写 review；不是整个任务查全。" : "本次分配结束，核对自己的清单后提交 review 和 result。" }),
@@ -3663,6 +3668,7 @@ export class Tools {
       result.secret = JSON.stringify({ ...credential, scopeSite: scope });
     }
     return { value: result.value, stop: result.stop, secret: result.secret,
+      ...(this.session.adaptiveQueryV2 && result.adaptiveObservation && {adaptiveObservation:result.adaptiveObservation}),
       ...((a.readReport!==undefined||a.readStepOutput!==undefined)&&{historicalRead:true as const}),
       task: source && a.action === "add" && a.kind === "todo" ? await taskLink(result.value.id, false, result.value.exists === true) : undefined };
   }
@@ -4477,7 +4483,9 @@ export class Tools {
       return { value: { path, ...multi }, text: formatMultiReadText(multi) };
     }
     const sliced = textSlice(content, a.offset, a.limit);
-    return { value: { path, ...sliced }, text: formatReadText(sliced, a.offset) };
+    return { value: { path, ...sliced }, text: formatReadText(sliced, a.offset),
+      ...(this.session.adaptiveQueryV2 && {adaptiveObservation:{kind:sliced.truncated || sliced.hasMore || (a.offset ?? 1)!==1
+        ? "partial" as const : content.trim() ? "source" as const : "empty" as const}}) };
   }
   private async saveMediaImage(mime: string, data: Uint8Array): Promise<{ mime: string; path: string; url: string }> {
     const ext = extForMime(mime, ".png");

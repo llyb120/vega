@@ -1,5 +1,5 @@
 import { modelDeliveryTail } from "../../shared/delivery-receipt-marker";
-import { progressiveQueryEnabled, activeProgressiveQuery, supportsProgressiveQuery, queryAuthority, queryNotice, queryEffort, queryFrame, QUERY_SOFT_CHECK } from "./progressive-query";
+import { activeAdaptiveQuery, AdaptiveQueryHints, ADAPTIVE_START, type AdaptiveScope, queryGoal, activeProgressiveQuery, supportsProgressiveQuery, queryAuthority, queryNotice, queryEffort, queryFrame, QUERY_SOFT_CHECK } from "./progressive-query";
 import { discoverAndRefreshProviderNames } from "./provider-name-refresh";
 import { scopedFramePhase } from "./frame-evidence";
 import { projectHostReceipt } from "./model-receipt";
@@ -3253,6 +3253,7 @@ export class Engine {
       let alignmentState: number | "off" | undefined;
       let queryState = "", queryBatches = 0, queryNudged = false;
       let queryEnabledLast = false;
+      const adaptive = session.adaptiveQueryV2 ? new AdaptiveQueryHints() : undefined;
       // Only legacy V1 sessions plan eagerly at Turn 0; V2 lets the coordinator fetch specs and set up
       // repos first, then invoke the read-only planner via consult() or automatically before mutations.
       if (codingGate && !session.codingDesignV2 && session.taskId) {
@@ -3295,7 +3296,7 @@ export class Engine {
           if (dmActor && steered.actorId === dmActor) dmHumanSeq = steered.seq;
           if (worker && steered.independentRequestSeq) await correctAssignment(worker, session, steered);
           await this.consumeWorkSteer(session, m);
-          if (session.alignmentV1 || supportsProgressiveQuery(session)) cachedAssigned = undefined;
+          if (session.alignmentV1 || supportsProgressiveQuery(session) || adaptive) cachedAssigned = undefined;
           emit("steer", m);
         }
         if (coordinator) {
@@ -3370,6 +3371,7 @@ export class Engine {
         const sections: DynamicSections = {};
         let employeeProfile: Awaited<ReturnType<Employee["profile"]>> | undefined;
         let assigned: Task | undefined;
+        let adaptiveScope: AdaptiveScope | undefined;
         if (rtState.pendingGitConflictNotice) {
           rtState.pendingGitConflictNotice = false;
           if (!session.phaseRole && !forceWrapUpReason && canEscalateToCodeAgent(latest, session.model, tools)) {
@@ -3736,6 +3738,7 @@ export class Engine {
             if (skillInstructions) dynamic += "\n" + skillInstructions;
             if (session.asyncCoordinator && assigned) {
               const fixed = await tools.fixedRequirementView(assigned, 0, 32);
+              if (adaptive) adaptiveScope = fixed?.unavailable ? "unknown" : fixed?.scope ?? "unknown";
               if (fixed) dynamic += "\n[宿主固定验收范围及已登记核查项（仅固定来源是已认证用户要求；登记项不是全集，不是证据或新授权）] " +
                 JSON.stringify(fixed) + "\n更多项仅按需用 task_brief(op=coverage, offset=N) 查看，未确认如实说明。";
               if(!session.novaChecks)dynamic += "\n" + COMPLETION_ASSOCIATION_GUIDE;
@@ -3781,9 +3784,9 @@ export class Engine {
             alignmentState = next;
           }
         }
-        let queryHint = "";
-        const dispatchExperiment = !session.phaseRole && !session.taskId && employeeProfile
-          ? progressiveQueryEnabled(employeeProfile) : undefined;
+        let queryHint = "", adaptiveOpening = "", adaptiveHint = "";
+        const dispatchPolicy = !session.phaseRole && !session.taskId && !session.relayComputer && employeeProfile ? 2 as const : undefined;
+        let adaptiveFrame = "";
         if (supportsProgressiveQuery(session)) {
           const active = !!assigned && activeProgressiveQuery(session, assigned, employeeProfile);
           tools.queryFrameKey = active && assigned ? JSON.stringify(queryFrame(session, assigned)) : undefined;
@@ -3806,6 +3809,23 @@ export class Engine {
             queryState = "off";
           }
           queryEnabledLast = active;
+        }
+        if (adaptive && assigned && employeeProfile && activeAdaptiveQuery(session, assigned, employeeProfile)) {
+          adaptiveFrame=JSON.stringify([queryFrame(session,assigned),assigned.planRevision || 0]);
+          adaptive.begin(adaptiveFrame,adaptiveScope);
+          // Preserve the ordinary task's current context and inherited cache.
+          // Startup guidance belongs to the primary snapshot, not a trailing
+          // notice which hides the new task's continuation or approval scope.
+          // Coding still uses planner/verifier, with no lightweight advice.
+          if (assigned.workKind!=="coding" && assigned.profile!=="coding") {
+            if (!canSkipDynamic) {
+              const source=await queryAuthority(this.store,assigned,employeeProfile);
+              adaptiveOpening=[ADAPTIVE_START, source && redact.text(clip(queryGoal(assigned,source),8000))].filter(Boolean).join("\n");
+            }
+            const hint=redact.text(adaptive.hint(!!(coordinator?.busy || liveBashIds.length)));
+            if (canSkipDynamic) adaptiveHint=hint;
+            else adaptiveOpening=[adaptiveOpening,hint].filter(Boolean).join("\n");
+          }
         }
         const combinedPhaseNotice = [phaseNotice, alignmentHint, activeBgNotice, queryHint].filter(Boolean).join("\n");
         let initialCanonicalView: Message[] | undefined = canonicalView;
@@ -3871,10 +3891,11 @@ export class Engine {
         let phaseNoticeSent = false;
         const projectView = async (notice = "") => {
           const extraNotice = !phaseNoticeSent ? combinedPhaseNotice : "";
+          const extraAdaptive = !phaseNoticeSent ? adaptiveHint : "";
           const combinedNotice = [extraNotice, notice].filter(Boolean).join("\n");
           const prepared = await prepareView();
-          const rows = await this.providers.dynamicPromptPersisted(this.store, dynamicKey, prepared, dynamic, combinedNotice, tools!.catalogForView(prepared), sections, employeeProfile ? { frozen: session!.frozenPrinciples!, current: effectivePrinciples } : undefined, dispatchExperiment);
-          if (extraNotice) phaseNoticeSent = true;
+          const rows = await this.providers.dynamicPromptPersisted(this.store, dynamicKey, prepared, dynamic, combinedNotice, tools!.catalogForView(prepared), sections, employeeProfile ? { frozen: session!.frozenPrinciples!, current: effectivePrinciples } : undefined, dispatchPolicy, adaptiveOpening, extraAdaptive);
+          if (extraNotice || extraAdaptive) phaseNoticeSent = true;
           if (session!.employeeId) for (const row of rows) {
             if (row.runtime !== "dynamic") continue;
             for (const match of (row.text || "").matchAll(/已载入正文，不要再读取同一 SKILL\.md：\n<skill>\n([\s\S]*?)\n<\/skill>/g)) redact.add(match[1]);
@@ -4444,7 +4465,7 @@ export class Engine {
         tools.deliveryAttemptId = calls.some(c=>c.name==="task_complete") ? String(savedReply.seq) : undefined;
         // Refresh the plan/understanding on the next turn without loading the task for unrelated tool calls.
         if (session.alignmentV1 && calls.some(c => c.name === "task_progress" || c.name === "task_ask_user") ||
-            supportsProgressiveQuery(session) && calls.some(c => c.name === "task_progress" || c.name === "task_ask_user"))
+            (supportsProgressiveQuery(session) || adaptive) && calls.some(c => c.name === "task_progress" || c.name === "task_ask_user"))
           cachedAssigned = undefined;
         if (queryEnabledLast && calls.some(c => !["task_progress", "task_ask_user", "task_complete", "task_wait", "task_request_approval", "task_reschedule"].includes(c.name))) queryBatches++;
         let codingReview: Outcome | undefined;
@@ -4680,6 +4701,7 @@ export class Engine {
           if (await refreshDm()) continue;
           throw Error("任务上下文已清理，保留已发生操作的原始回执；不会重放");
         }
+        if (!stop && adaptiveFrame) adaptive?.record(adaptiveFrame,outcomes);
         const awaitExpertEvent = !stop && !!coordinator && !outcomes.some(o=>o.error) && outcomes.some(o=>o.awaitCoordinator);
         const waitForPhase = !stop && coordinator?.launch(
           calls.some((call, i) => call.name === "task_progress" && outcomes[i].error),

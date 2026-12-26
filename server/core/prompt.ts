@@ -252,11 +252,12 @@ export function boostPrompts(system: string, dynamic: string, frozen: boolean, c
 
 export type DynamicSections = Partial<Record<"agentsHash" | "skillsHash" | "phaseBriefHash" | "memoryHash", string>>;
 const QUERY_DISPATCH_GUIDE = "[渐进式查询执行 · 派单] 保留用户真实对象、范围、时效、交付形式和明确的深度要求。instructions 只写本项分工、必要限制和合理定位；调查方法、推测、额外维度不是新增验收项。用户只问一个事实，不要替他扩成全面调研。独立多项沿用 requestItem 精确原文和共同约束，不把其他项派给本项。真实深查、多依赖或风险可以在原任务中渐进升级，不另派任务。";
+const QUERY_BUILTIN_DISPATCH = "[查询范围 v2] 取代旧实验开关提示。不改变当前回复焦点、任务引用或审批限制。普通对话仍直接回复；仅当本来就需要派单时，按用户原本的问题、约束和明确深度分工，不把建议、推测或其他独立项追加为必达。";
 const QUERY_DISPATCH_OFF = "[渐进式查询执行已关闭] 忽略此前实验派单提示，按原有派单方式工作。";
 export type DynamicPromptMeta = {
   sections?: DynamicSections;
   /** Host-only experiment epoch; never inferred from arbitrary chat text. */
-  progressiveQueryDispatch?: boolean;
+  progressiveQueryDispatch?: boolean | 2;
   /** Latest non-empty primary dynamic prompt text (preserved onto fold blocks like Nova context.rs:704-710). */
   latest?: string;
 };
@@ -363,7 +364,9 @@ export function attachDynamic(
   meta?: DynamicPromptMeta,
   sections?: DynamicSections,
   principles?: { frozen: string; current: string },
-  progressiveQueryDispatch?: boolean,
+  progressiveQueryDispatch?: boolean | 2,
+  adaptiveOpening = "",
+  adaptiveHint = "",
 ): Message[] {
   const { anchors, boundary, anchor, isToolBoundary } = dynamicBoundaryAnchor(messages);
   const live = new Set(anchors.length ? anchors : ["empty"]);
@@ -391,12 +394,15 @@ export function attachDynamic(
       }
     }
   }
-  const part = (m: Message) => m.name === "agentsHash" || m.name === "skillsHash" || m.name === "phaseBriefHash" || m.name === "memoryHash";
+  const pinnedPart = (m: Message) => m.name === "agentsHash" || m.name === "skillsHash" || m.name === "phaseBriefHash" || m.name === "memoryHash";
+  // Opening guidance is anchored to a specific task input, not an ACP
+  // carry-forward section. Do not repin the previous task's original scope.
+  const part = (m: Message) => pinnedPart(m) || m.name === "adaptive_query_opening";
   // When a fold removes a section's anchor during a pure tool round there is no rebuild.
   const fold = anchors.findLast(key => key.startsWith("block:"));
   if (fold && meta?.sections) {
     for (const [key, rows] of snapshots) if (!live.has(key)) for (const row of rows) {
-      if (!part(row) || !row.text || createHash("sha256").update(row.text).digest("hex") !== meta.sections[row.name as keyof DynamicSections]) continue;
+      if (!pinnedPart(row) || !row.text || createHash("sha256").update(row.text).digest("hex") !== meta.sections[row.name as keyof DynamicSections]) continue;
       if (!anchors.some(a => snapshots.get(a)?.some(m => m.name === row.name && m.text === row.text)))
         snapshots.set(fold, [...(snapshots.get(fold) || []), row]);
     }
@@ -408,11 +414,29 @@ export function attachDynamic(
     if (candidate) latestSurviving = candidate;
   }
   const newBoundary = !!text && !snapshots.has(anchor);
+  const dispatch = meta && (progressiveQueryDispatch !== undefined || meta.progressiveQueryDispatch !== undefined)
+    ? progressiveQueryDispatch ?? meta.progressiveQueryDispatch! : undefined;
+  const dispatchText = dispatch === 2 ? QUERY_BUILTIN_DISPATCH : dispatch ? QUERY_DISPATCH_GUIDE : QUERY_DISPATCH_OFF;
+  const latestDispatch = dispatch === undefined ? undefined :
+    [...live].flatMap(key => snapshots.get(key) || []).findLast(row => row.name === "progressive_query_dispatch" && row.runtime === "dynamic")?.text;
+  const dispatchChanged = dispatch !== undefined &&
+    (meta!.progressiveQueryDispatch !== dispatch || latestDispatch !== dispatchText);
+  // A new, unsent snapshot is the safe place for the generic built-in rule.
+  // Keep the actual turn's routing/approval/quoted task context after it,
+  // including when the primary context would otherwise deduplicate.
+  const dispatchBeforeContext = dispatchChanged && dispatch === 2 && newBoundary;
+  // A resumed, already-sent V1/no-policy turn keeps its existing policy.
+  // Migrate at the next actual user boundary, not during a tool round.
+  const deferDispatch = dispatchChanged && dispatch === 2 && !newBoundary && meta?.progressiveQueryDispatch !== 2;
+  const attachOpening = !!adaptiveOpening && newBoundary &&
+    anchors.flatMap(key => snapshots.get(key) || []).findLast(m => m.name === "adaptive_query_opening")?.text !== adaptiveOpening;
   if (newBoundary) {
     const suffix = "\n\n" + BOOST;
     const body = (s: string) => s.endsWith(suffix) ? s.slice(0, -suffix.length) : s;
-    const duplicate = latestSurviving !== undefined && body(text) === body(latestSurviving);
+    const duplicate = !dispatchBeforeContext && !attachOpening && latestSurviving !== undefined && body(text) === body(latestSurviving);
     const added: Message[] = duplicate ? [] : [{ role: "user", text, runtime: "dynamic" }];
+    if (dispatchBeforeContext) added.unshift({ role:"user", name:"progressive_query_dispatch", text:dispatchText, runtime:"dynamic" });
+    if (attachOpening) added.push({ role:"user", name:"adaptive_query_opening", text:adaptiveOpening, runtime:"dynamic" });
     if (duplicate && !isToolBoundary && text.endsWith(suffix)) added.push({ role: "user", name: "boost", text: BOOST, runtime: "dynamic" });
     if (meta && !duplicate) meta.latest = text;
     for (const [name, value] of Object.entries(sections || {})) {
@@ -444,16 +468,29 @@ export function attachDynamic(
       append({ role: "user", text: notice, runtime: "dynamic" });
     }
   }
-  // Persist experiment state and its explicit newest directive together. The
-  // never-enabled OFF path adds neither metadata nor prompt bytes. ACP can
-  // remove an earlier anchor; replay the most recent directive only if lost.
-  if (meta && (progressiveQueryDispatch === true || meta.progressiveQueryDispatch !== undefined)) {
-    const next = progressiveQueryDispatch ?? meta.progressiveQueryDispatch!;
-    const directive = next ? QUERY_DISPATCH_GUIDE : QUERY_DISPATCH_OFF;
-    const latest = [...live].flatMap(key=>snapshots.get(key) || []).findLast(row=>row.name === "progressive_query_dispatch" && row.runtime === "dynamic");
-    if (latest?.text !== directive || meta.progressiveQueryDispatch !== next)
-      append({ role:"user", name:"progressive_query_dispatch", text:directive, runtime:"dynamic" });
-    meta.progressiveQueryDispatch = next;
+  // Result-driven hints are appended to the live tool boundary, but are
+  // not primary context snapshots. In a continued task the cache's primary
+  // identity must not become the previous task's last transient hint.
+  if (adaptiveHint && !(snapshots.get(last) || []).some(m => m.name === "adaptive_query_hint" && m.text === adaptiveHint))
+    append({ role:"user", name:"adaptive_query_hint", text:adaptiveHint, runtime:"dynamic" });
+  // Existing snapshots must not be rewritten. If an ACP tool round loses
+  // the directive or a historical experiment is resumed, append only on the
+  // still-existing tail rather than changing its previously sent prefix.
+  if (meta && dispatch !== undefined) {
+    if (deferDispatch) {
+      // ACP may have removed the previous experiment's real snapshot.
+      // Preserve its authenticated historical boolean policy for this old
+      // tool round, exactly as the legacy path would; never infer from user
+      // text and do not create a directive when there was no old policy.
+      const old = meta.progressiveQueryDispatch;
+      const oldDirective = typeof old === "boolean" ? old ? QUERY_DISPATCH_GUIDE : QUERY_DISPATCH_OFF : undefined;
+      if (oldDirective && latestDispatch !== oldDirective)
+        append({ role:"user", name:"progressive_query_dispatch", text:oldDirective, runtime:"dynamic" });
+    } else {
+      if (dispatchChanged && !dispatchBeforeContext)
+        append({ role:"user", name:"progressive_query_dispatch", text:dispatchText, runtime:"dynamic" });
+      meta.progressiveQueryDispatch = dispatch;
+    }
   }
   if (principles) {
     const latest = anchors.flatMap(key => snapshots.get(key) || []).findLast(row => row.name === "principles");
@@ -474,8 +511,13 @@ export function attachDynamic(
     if (!rows.some(part)) return rows;
     const sections = rows.filter(part).map(m => m.text);
     const rest = rows.filter(m => !part(m));
-    const first = rest[0];
-    if (first && (!first.name || first.name === "boost")) return [{ ...first, text: [...sections, first.text].join("\n") }, ...rest.slice(1)];
+    // The built-in dispatch rule may precede a newly constructed primary
+    // snapshot. Keep section materialization joined to that actual context,
+    // not a new standalone turn and never the generic dispatch directive.
+    const primaryIndex = rest[0]?.name === "progressive_query_dispatch" && rest[0].text === QUERY_BUILTIN_DISPATCH ? 1 : 0;
+    const primary = rest[primaryIndex];
+    if (primary && (!primary.name || primary.name === "boost"))
+      return [...rest.slice(0, primaryIndex), { ...primary, text: [...sections, primary.text].join("\n") }, ...rest.slice(primaryIndex + 1)];
     return [{ role: "user", text: sections.join("\n"), runtime: "dynamic" as const }, ...rest];
   };
   return messages.length ? messages.flatMap((m, i) => [m, ...materialize(anchors[i])]) : materialize("empty");

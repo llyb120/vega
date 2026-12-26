@@ -117,7 +117,6 @@ function bot(ctx: ControlContext, changes?: Change[]) {
   if (ctx.access.mine) {
     spec.rsiEnabled = { label: "RSI 持续工作模式", value: !!p.rsiEnabled };
     spec.experimentalAlignment = toggle("渐进式需求对齐", !!p.experimentalAlignment);
-    spec.experimentalProgressiveQuery = toggle("渐进式查询执行", !!p.experimentalProgressiveQuery);
   }
   return fields(spec, changes, patch => saveBot(ctx, patch), {
     hint: "睡眠可能中断任务，睡眠和接管设置请用户手动操作。只能修改 writable=true 的字段。",
