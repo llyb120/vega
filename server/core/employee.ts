@@ -1,7 +1,7 @@
 import { markHostDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { progressiveQueryEnabled, progressiveQueryProfile, activeProgressiveQuery, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
-import { DELIVERY_SUMMARY_MAX, validDeliverySummary } from "../../shared/task-delivery.js";
+import { DELIVERY_SUMMARY_MAX, validDeliverySummary, deliveryChatAnswer, EMPTY_DELIVERY_RECEIPT } from "../../shared/task-delivery.js";
 import { requirementNoticeVersion } from "./requirement-alignment";
 import { adaptiveReviewPendingValue } from "./store";
 import { effectiveDeliveryReviewMode, isDeliveryReviewMode, deliveryReviewLabel, type DeliveryReviewMode, type DeliveryReviewStatus } from "../../shared/delivery-review-mode";
@@ -1472,7 +1472,8 @@ function deliveryReviewSuffix(status?: DeliveryReviewStatus) {
   return !label ? "" : (status==="skipped_by_setting" ? "·" : " · ")+label;
 }
 export function deliveryNotice(task: Partial<Task>) {
-  const { answer, partial, caveats } = deliveryAnswer(task);
+  const { partial, caveats } = deliveryAnswer(task);
+  const answer = deliveryChatAnswer(task);
   const heading = (partial ? "部分交付" : "已交付") + deliveryReviewSuffix(task.deliveryReviewStatus);
   const report = String(task.deliverable || "").trim();
   const evidence = String(task.completion || task.result || "").trim();
@@ -1480,7 +1481,7 @@ export function deliveryNotice(task: Partial<Task>) {
   const missing = caveats.filter(item => !answer.includes(item));
   const limits = missing.length > 1 ? missing.map(item => "- " + item).join("\n") : missing[0];
   const artifact = task.preview?.title || task.deliverableFiles?.map((file: FileRef) => file.name).join("、");
-  const fallback = artifact || (source ? "完整报告请在任务详情中查看。" : "没有可单独引用的结论。");
+  const fallback = artifact || (source ? EMPTY_DELIVERY_RECEIPT : "没有可单独引用的结论。");
   const questions = report && report !== answer ? deliveryQuestions(report) : [];
   const notice = questions.some(q => !answer.includes(q.title)) ? questionNotice(questions) : "";
   const body = [answer || fallback, limits, notice].filter(Boolean).join("\n\n");

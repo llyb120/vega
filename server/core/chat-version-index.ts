@@ -1,9 +1,12 @@
 import type { Message, Store } from "./store";
 import type { Task } from "./employee";
-import { chatVersionKey, chatVersionKind, chatVersionPeer, withLegacyVersionAliases } from "../../shared/chat-version-cards";
+import { chatVersionKey, chatVersionKind, chatVersionPeer, finalChatNoticeBody, withLegacyVersionAliases } from "../../shared/chat-version-cards";
 import { deliveryVersionTaskId, isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 import { legacyUnderstandingNoticeId, requirementNoticeVersion } from "./requirement-alignment";
 import { retiredContext } from "./retired-task-history";
+import { readPublishedReportReceipt } from "./delivery-versions";
+import { EMPTY_DELIVERY_RECEIPT } from "../../shared/task-delivery.js";
+import { deliveryMarkerHeading } from "../../shared/delivery-receipt-marker";
 
 /**
  * Only for an authorized conversation display page. A peer must be a real row
@@ -83,6 +86,53 @@ export async function chatVersionIndex(store:Store, session:string, selected:rea
   let normalized=selected.map(normalize).filter((r):r is Message=>!!r);
   const all=new Map<number,Message>();
   for(const row of [...peers.filter(r=>!allowedSeqs||allowedSeqs.has(r.seq!)).map(normalize),...normalized])if(row?.seq)all.set(row.seq,row);
+  // Old host-generated empty receipts need not stay empty after upgrade.
+  // Enrich only an actual final publication already in this authorized live
+  // room; no extra task/draft content in archive-only migration projections.
+  // Never change storage, model history, sequence/timestamps or version state.
+  if(dialog && !dialog.taskId && !allowedSeqs){
+    const ownerChecks=new Map<string,Promise<string|undefined>>();
+    const excerpts=new Map<string,Promise<string>>();
+    for(const [seq,row] of all){
+      const v=row.deliveryVersion, hit=allowedTask(row);
+      if(!hit || !v || row.role!=="assistant" || !row.delivery || row.progress || row.error ||
+         row.displayText || row.conclusion!=="success" || !row.taskNoticeId ||
+         !row.deliveryQuality || row.inlineReport!=="report" ||
+         !isFinalDeliveryVersionStatus(v.status))continue;
+      const task=hit.task as Task, exact=task.deliveryVersions?.find(x=>x.id===v.id&&x.number===v.number&&x.status===v.status);
+      if(!exact || !versionVisible(exact) || !exact.revisionFamily || v.revisionFamily!==exact.revisionFamily ||
+         (v.deliverableId||"default")!==(exact.deliverableId||"default"))continue;
+      const body=finalChatNoticeBody(row.text||"",v);
+      if(!body.startsWith(EMPTY_DELIVERY_RECEIPT+"\n\n"))continue;
+      const review=row.deliveryReviewStatus || (["skipped_by_setting","program_validated","skipped_low_risk"].includes(v.status)?v.status as "skipped_by_setting"|"program_validated"|"skipped_low_risk":undefined);
+      if(!["full","partial"].includes(row.deliveryQuality) || !body.endsWith("\n\n**"+deliveryMarkerHeading(row.deliveryQuality,review)+"**"))continue;
+      if(dialog.groupId){
+        if(task.group?.groupId!==dialog.groupId)continue;
+      }else{
+        if(dialog.employeeId!==hit.employee)continue;
+        let owner=ownerChecks.get(hit.employee);
+        if(!owner){owner=store.archiveOwnerId(["employees",hit.employee]).catch(()=>undefined);ownerChecks.set(hit.employee,owner);}
+        if(!dialog.ownerId || await owner!==dialog.ownerId)continue;
+      }
+      // Only a persisted host notice can use this projection. Normalized refs
+      // may acquire missing old family metadata, never a conflicting lineage.
+      const original=await store.clientMessage(session,"$task-notice",row.taskNoticeId).catch(()=>undefined);
+      if(!original || original.seq!==seq || original.text!==row.text || original.role!=="assistant" ||
+         !original.delivery || original.conclusion!=="success" || original.inlineReport!=="report" ||
+         original.deliveryVersion?.id!==v.id || original.deliveryVersion.number!==v.number ||
+         original.deliveryVersion.status!==v.status ||
+         (original.deliveryVersion.revisionFamily&&original.deliveryVersion.revisionFamily!==exact.revisionFamily) ||
+         (original.deliveryVersion.deliverableId||"default")!==(exact.deliverableId||"default"))continue;
+      let receipt=excerpts.get(v.id);
+      if(!receipt){
+        receipt=readPublishedReportReceipt(store,hit.employee,task,v.id,dialog.groupId?undefined:dialog.botUserId||dialog.ownerId).catch(()=> "");
+        excerpts.set(v.id,receipt);
+      }
+      const text=await receipt;
+      if(text)all.set(seq,{...row,text:(row.text||"").slice(0,(row.text||"").length-body.length)+text+body.slice(EMPTY_DELIVERY_RECEIPT.length)});
+    }
+    normalized=normalized.map(row=>row.seq&&all.get(row.seq)||row);
+  }
   const byKey=new Map<string,NonNullable<ReturnType<typeof chatVersionPeer>>[]>();
   const aliased=withLegacyVersionAliases([...all.values()]);
   const aliases=new Map(aliased.map(row=>[row.seq,row.chatVersionAlias]));

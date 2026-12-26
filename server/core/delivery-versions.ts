@@ -1,4 +1,5 @@
 import { revisionKey } from "./artifact-revision";
+import { reportReceiptExcerpt } from "../../shared/task-delivery.js";
 import { verifiedVideoBuffer, type PublicationFile } from "./verification-media";
 import { verificationVideoAnchors, type VerificationMedia, type VersionVerificationMedia } from "../../shared/verification-media";
 import { unzipSync } from "fflate";
@@ -309,6 +310,22 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
   const ownerId = await store.archiveOwnerId(["employees", employee]);
   const text = await store.files.resolveTaskScreenshots({ employeeId: employee, taskId: task.id, ownerId }, row.text);
   return { id: versionId, text, ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size, verificationMedia }) => ({ name, size, ...(verificationMedia&&{verificationMedia}) })) }) };
+}
+
+/** Display-only recovery of an already-published, exact immutable report.
+ * Caller must have an authorized live conversation row for this same version.
+ * Do not use the live task's (possibly newer) report or old draft materials.
+ * Only the words present in both the body and published snapshot are quoted. */
+export async function readPublishedReportReceipt(store: Store, employee: string, task: Task, versionId: string, viewerId?: string) {
+  const version=task.deliveryVersions?.find(v=>v.id===versionId);
+  if(!version || !version.revisionFamily || !isFinalDeliveryVersionStatus(version.status) ||
+     version.ownerOnly && version.ownerOnly!==viewerId || task.novaVerify) return "";
+  const row=await store.object<Snapshot>(KIND,versionId);
+  if(!row || !matches(row,employee,task) || row.frame!==version.revisionFamily || !row.body ||
+     await store.object(RETIRED_TASK_HISTORY,task.id)) return "";
+  const cut=await retiredContext(store,row.session);
+  if(cut?.whole || cut?.generation!==row.generation) return "";
+  return reportReceiptExcerpt(row.body,row.text);
 }
 
 export async function removeDeliveryVersions(store: Store, task: Task, preserve: DeliveryVersion[] = []) {
