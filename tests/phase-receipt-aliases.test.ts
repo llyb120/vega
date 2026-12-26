@@ -9,6 +9,7 @@ import {readDeliveryVersion} from "../server/core/delivery-versions";
 import {recordPhaseInBrief} from "../server/core/phase-context";
 import {requestedMainRefs} from "../server/core/phase-receipt-aliases";
 import {Redactor} from "../server/core/util";
+import {projectHostRequirementClaims,validHostProofSummary} from "../server/core/host-proof";
 import type {Task} from "../server/core/employee";
 import {Engine} from "../server/core/engine";
 import {Catalog} from "../server/core/catalog";
@@ -162,5 +163,67 @@ test("explicit main ref spellings resolve an authorized projection without any s
     const result=await gate.check(f.task,rows,{...f.delivery,evidence:refs.join(" / "),body:"Synthetic findings: "+refs.join(" / "),summary:"Four synthetic original observations"});
     assert("hostChecked" in result,JSON.stringify(result));
     assert.deepEqual(result.phaseReceiptAliases,f.mappings);
+  }
+});
+
+test("structured completion links reuse only an already validated explicit projection alias",async t=>{
+  const f=await fixture();t.after(()=>f.store.close());
+  const gate=new HostDeliveryGate(f.store,f.root,new AbortController().signal,new Redactor());
+  const rows=await f.store.messages(f.root.id),claim="Synthetic sample zero is retained.";
+  const item={id:"sample-zero",requirementQuote:f.task.text,claim,evidence:"synthetic-0"};
+  const first=f.mappings[0]!;
+  const delivery={...f.delivery,body:f.delivery.body+"\n\n"+claim};
+  async function check(ref:string,source=delivery){
+    const checked=await gate.check(f.task,rows,{...source,coverage:[{...item,ref}]});
+    assert("hostChecked" in checked,JSON.stringify(checked));assert.ok(checked.hostProof);
+    const c=projectHostRequirementClaims(checked.hostProof,source.body)?.find(x=>x.text===claim);
+    assert.ok(c,"the author's exact claim must survive even without a paired source");
+    return {checked,claim:c,proof:checked.hostProof};
+  }
+  // Existing canonical ref is the reference result; the body already asks
+  // for exactly the same alias authentication in both runs.
+  const warm=await check(first.ref);assert.equal(warm.claim.citationState,"tool_output");
+  let reads:string[]=[];
+  const saved=f.store.messagesBySeqs.bind(f.store);
+  f.store.messagesBySeqs=async(...args:Parameters<typeof saved>)=>{reads.push(JSON.stringify(args));return saved(...args);};
+  let canonical,alias,expectedReads:string[];
+  try{
+    canonical=await check(first.ref);expectedReads=reads;reads=[];
+    alias=await check(first.projection);
+    assert.deepEqual(reads,expectedReads,"reusing an existing authenticated alias adds no receipt reads");
+  }finally{f.store.messagesBySeqs=saved;}
+  assert.equal(alias.claim.citationState,"tool_output");
+  assert.deepEqual(alias.proof,canonical.proof,"same real source, exact quote, unchanged proof grade and signature");
+  assert.equal(alias.proof.acceptance.semantic,"not_performed");
+  assert.equal(alias.proof.acceptance.coverage?.programVerifiedCount,0);
+  assert.equal(alias.proof.acceptance.coverage?.evidenceCount,0);
+  const fact=alias.proof.acceptance.facts.find(x=>x.id===alias.claim.factId);
+  assert.equal(alias.proof.sources.find(x=>x.proofRef===fact?.proofRef)?.canonical,first.ref);
+  const invalid=await check("main#99999");
+  assert.equal(invalid.claim.citationState,"unlinked","optional invalid ref must not start a new hard gate or borrow the earlier source");
+  const wrong=await check(f.mappings[1]!.projection);
+  assert.equal(wrong.claim.citationState,"unlinked","valid alias with a quotation from another receipt must not link");
+  const originalBody=f.mappings.map(m=>m.ref).join(" / ")+"\n\n"+claim;
+  const coverageOnly=await check(first.projection,{...delivery,evidence:f.mappings.map(m=>m.ref).join(" / "),body:originalBody});
+  assert.equal(coverageOnly.claim.citationState,"unlinked","coverage-only alias is not added to wanted projection refs");
+  assert.equal(coverageOnly.checked.phaseReceiptAliases,undefined);
+  const frozen=JSON.stringify(coverageOnly.proof);
+  await check(first.projection);
+  assert.equal(JSON.stringify(coverageOnly.proof),frozen);
+  assert(validHostProofSummary(coverageOnly.proof),"subsequent alias validation cannot rewrite a previous frozen proof");
+});
+
+test("invalid or foreign projection cannot become a structured claim source",async t=>{
+  for(const mode of ["noHost","foreign","stale"] as const){
+    const f=await fixture(mode);
+    try{
+      const claim="Synthetic sample zero is retained.",gate=new HostDeliveryGate(f.store,f.root,new AbortController().signal,new Redactor());
+      const delivery={...f.delivery,body:f.delivery.body+"\n\n"+claim,
+        coverage:[{id:"sample-zero",requirementQuote:f.task.text,claim,ref:f.mappings[0]!.projection,evidence:"synthetic-0"}]};
+      const checked=await gate.check(f.task,await f.store.messages(f.root.id),delivery);
+      assert("missing" in checked);
+      assert(!checked.phaseReceiptAliases?.some(a=>a.projection===f.mappings[0]!.projection));
+      if(checked.hostProof)assert.notEqual(projectHostRequirementClaims(checked.hostProof,delivery.body)?.find(c=>c.text===claim)?.citationState,"tool_output");
+    }finally{await f.store.close();}
   }
 });
