@@ -1,5 +1,5 @@
 import type { HostAcceptance } from "../../shared/host-delivery-proof";
-import { validHostProofSummary, readHostProofSlice, type HostProofSummaryV1 } from "./host-proof";
+import { validHostProofSummary, readHostProofSlice, projectHostCausalIndex, type HostProofSummaryV1 } from "./host-proof";
 import type { Redactor } from "./util";
 import type { QueryPage } from "./review-evidence-query";
 import { revisionKey } from "./artifact-revision";
@@ -324,8 +324,9 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
   }
   const ownerId = await store.archiveOwnerId(["employees", employee]);
   const text = await store.files.resolveTaskScreenshots({ employeeId: employee, taskId: task.id, ownerId }, row.text);
-  const hostAcceptance=version.hostAcceptance?(await readHostProofSummary(store,employee,task,versionId,version.ownerOnly))?.acceptance:undefined;
-  return { id: versionId, text, ...(hostAcceptance&&{hostAcceptance}), ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size, verificationMedia }) => ({ name, size, ...(verificationMedia&&{verificationMedia}) })) }) };
+  const proof=version.hostAcceptance?await readHostProofSummary(store,employee,task,versionId,version.ownerOnly):undefined;
+  const hostAcceptance=proof?.acceptance,hostCausalIndex=proof&&projectHostCausalIndex(proof);
+  return { id: versionId, text, ...(hostAcceptance&&{hostAcceptance}), ...(hostCausalIndex&&{hostCausalIndex}), ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size, verificationMedia }) => ({ name, size, ...(verificationMedia&&{verificationMedia}) })) }) };
 }
 
 /** Server-only frozen facts; callers control the existing task/version ACL.

@@ -9,7 +9,7 @@ import {Catalog} from "../server/core/catalog";
 import {Subscriptions} from "../server/core/subscriptions";
 import {Chrome} from "../server/core/chrome";
 import {ChromeBridge} from "../server/core/chrome-bridge";
-import {readHostProofSummary} from "../server/core/delivery-versions";
+import {readHostProofSummary,readDeliveryVersion} from "../server/core/delivery-versions";
 import {workerOwner} from "./worker-fixture";
 
 async function fixture(){
@@ -216,5 +216,34 @@ test("real worker and chat taskLink: a newer same-name upload cannot inherit old
     assert.equal(partial.hostAcceptance?.semantic,"not_performed");
     assert.equal(partial.hostAcceptance?.kind,"host_partial");
     assert(partial.unverifiedDraftVersion);
+  }finally{await f.close();}
+});
+
+// Real task execution (not a simulated provider review or a hand-authored
+// causal graph) must still produce only ordinary worker model calls.
+test("actual worker writes a version-bound causal index without independent model requests",{timeout:30000},async()=>{
+  const f=await fixture();let calls=0;
+  try{
+    const path=join(f.cwd,"causal.txt");
+    const job=await f.add("请在本地工作区写入一行样本文字，再读取核对。");
+    f.engine.providers.chat=async(model,_system,_rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert.notEqual(model.selection,"p/forbidden");assert(!/delivery-(?:review|preview)|^audit:/.test(scene||""));
+      switch(++calls){
+        case 1:return call("write","write",{path,content:"synthetic causal sample"});
+        case 2:return call("read","read",{path});
+        case 3:return call("done","task_complete",{summary:"已写入样本并读取核对",evidence:"实际执行本地文件写入、读取",deliverableRefs:[]});
+        default:throw Error("unexpected extra model call");
+      }
+    };
+    const task=await f.run(job.id);
+    assert.equal(task.status,"done",task.waiting||task.result);assert.equal(calls,3);
+    const v=task.deliveryVersions!.at(-1)!;
+    const selected=await readDeliveryVersion(f.store,f.employee.employeeId,task,v.id);
+    assert.ok(selected&&"text" in selected&&selected.hostCausalIndex);
+    const graph=selected.hostCausalIndex;
+    const writer=graph.events.find(e=>e.label==="写入文件"),reader=graph.events.find(e=>e.relation==="read_after_write");
+    assert.ok(writer&&reader,JSON.stringify(graph));assert.deepEqual(reader.after,{id:writer.id});
+    assert.equal(task.hostAcceptance?.semantic,"not_performed");assert.equal(graph.omitted,0);
+    assert.ok(!JSON.stringify(graph).includes(f.cwd));
   }finally{await f.close();}
 });
