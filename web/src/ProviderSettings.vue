@@ -12,6 +12,7 @@ import {
   orderReasoningEfforts,
   resolveEffectiveModelVariants,
 } from "../../shared/reasoning-efforts";
+import { modelOutput } from "../../shared/output-limit";
 import { editModelName, syncCatalogName, useCatalogName } from "../../shared/model-names";
 import { isPersonalBlockedPreset, resolveEffectiveProtocol } from "../../shared/user-config";
 const confirm = window.confirm.bind(window);
@@ -218,6 +219,8 @@ function flatten(models, prefix = "") {
         "supportsVideo",
         "contextWindow",
         "contextSource",
+        "maxOutputTokens",
+        "outputSource",
         "nameSource",
         "catalogName",
         "cost",
@@ -367,6 +370,8 @@ function provider() {
   if (!row.trustReportedCost) delete row.trustReportedCost;
   for (const m of Object.values(row.models || {})) {
     if (!m || typeof m !== "object") continue;
+    delete m.outputBudget;
+    delete m.providerOutputCap;
     if (!m.reasoningEffortOverride) delete m.reasoningEffortOverride;
     if (Array.isArray(m.reasoningEfforts)) {
       if (!m.reasoningEfforts.length && !m.reasoningEffortOverride) delete m.reasoningEfforts;
@@ -477,7 +482,7 @@ function addModel() {
     [key]: modelMap.value[key] || {
       nameSource: "catalog",
       ...(apiType.value === "manual" ? { api: "openai-completions" } : {}),
-      limit: { output: 32000 },
+      outputSource: "catalog",
       modalities: { input: ["text"] },
     },
   };
@@ -486,8 +491,32 @@ function addModel() {
 }
 function limitValue(key, field, value) {
   const m = modelMap.value[key];
+  if (field === "output") {
+    if (m.outputSource === "catalog" && m.limit?.output) m.catalogOutput = m.limit.output;
+    delete m.maxOutputTokens;
+    m.limit = { ...m.limit };
+    if (value === "") {
+      m.outputSource = "catalog";
+      if (m.catalogOutput) m.limit.output = m.catalogOutput;
+      else delete m.limit.output;
+    } else {
+      const tokens = Number(value);
+      if (!Number.isSafeInteger(tokens) || tokens <= 0) return;
+      m.limit.output = tokens;
+      m.outputSource = "manual";
+    }
+    return;
+  }
   m.limit = { ...m.limit, [field]: Number(value) };
-  if (field === "context") delete m.contextSource;
+  delete m.contextSource;
+}
+function outputHint(m) {
+  const raw = m.limit?.output || m.maxOutputTokens;
+  const effective = modelOutput(m);
+  if (effective < raw) return `服务商限制为 ${effective.toLocaleString()} tokens`;
+  if (!raw) return "未指定时跟随模型目录";
+  if (m.outputSource === "catalog") return "自动跟随模型目录";
+  return m.catalogOutput ? `手动设置 · 目录 ${m.catalogOutput.toLocaleString()} tokens` : "已保存的输出上限";
 }
 function hasCustomCost(model) {
   const c = model?.cost;
@@ -852,7 +881,11 @@ onBeforeUnmount(() => {
                 </div>
                 <label v-if="!source">接口格式<select :key="apiType + ':' + key" :value="modelApiValue(key, m)" :aria-label="'接口格式 ' + key" @change="setModelApi(key, $event.target.value)"><option v-if="apiType !== 'manual'" value="">跟随服务商（{{ inheritedProtocolLabel(key, m) }}）</option><option v-for="[value, label] in modelProtocols" :key="value" :value="value">{{ label }}</option></select></label>
                 <label>上下文长度<input :value="m.limit?.context || m.contextWindow || 200000" type="number" min="1024" @change="limitValue(key, 'context', $event.target.value)" /></label>
-                <label>输出上限<input :value="m.limit?.output || m.maxOutputTokens || 32000" type="number" min="32" @change="limitValue(key, 'output', $event.target.value)" /></label>
+                <label>输出上限<input :value="m.limit?.output || m.maxOutputTokens || ''" type="number" min="1" placeholder="自动" @change="limitValue(key, 'output', $event.target.value)" /></label>
+                <div class="context-preview">
+                  <span class="hint">{{ outputHint(m) }}</span>
+                  <button v-if="m.outputSource !== 'catalog' && (m.limit?.output || m.maxOutputTokens)" type="button" class="sm ghost" @click="limitValue(key, 'output', '')">恢复自动上限</button>
+                </div>
                 <div class="context-preview"><span class="hint">生效：{{ contextPreview(key, m) }}</span><button v-if="m.contextSource !== 'catalog' && (m.limit?.context || m.contextWindow)" type="button" class="sm ghost" :aria-label="'允许规则覆盖 ' + key" title="保留当前窗口为回退值，允许服务商规则覆盖；再次编辑窗口即恢复手动优先。" @click="m.contextSource = 'catalog'">允许规则覆盖</button></div>
                 <div class="model-flags"><label class="check"><input :checked="m.supportsImages || m.modalities?.input?.includes('image')" type="checkbox" @change="imageValue(key, $event.target.checked)" />支持图片</label><label class="check"><input :checked="m.supportsVideo || m.modalities?.input?.includes('video')" type="checkbox" @change="videoValue(key, $event.target.checked)" />支持视频</label><label class="check"><input v-model="m.reasoning" type="checkbox" />支持思考</label></div>
                 <div class="model-efforts">

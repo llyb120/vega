@@ -1,3 +1,4 @@
+import { mergeOutputLimit } from "./output-limit";
 import { keepOwnNameSource, observedName, syncCatalogName } from "./model-names";
 
 export const REASONING_EFFORT_PRESETS = [
@@ -252,6 +253,7 @@ function mergeSingleCatalogAndSavedModel(
         }
       : {}),
   };
+  mergeOutputLimit(merged, dyn, saved, source === "discovery");
   if (hasExplicitSavedContext && saved.contextSource === undefined) {
     delete merged.contextSource;
   }
@@ -384,6 +386,9 @@ function backfillDuplicateModelFields(
   if (winHasManualContext && winner.contextSource === undefined) {
     delete next.contextSource;
   }
+  // Snapshot-specific caps and manual settings belong only to their exact ID.
+  for (const key of ["providerOutputCap", "outputSource", "outputBudget", "catalogOutput"])
+    if (!Object.hasOwn(winner, key)) delete next[key];
   if (!Object.hasOwn(winner, "name") && loser.nameSource === "manual") delete next.name;
   return keepOwnNameSource(next, winner);
 }
@@ -400,7 +405,8 @@ export function dedupeProviderModels(
   const selectedIds = opts?.selectedIds;
   const hasUserCustomization = (m: Record<string, any>) =>
     Boolean(
-      m.reasoningEffortOverride ||
+      m.outputSource === "manual" ||
+        m.reasoningEffortOverride ||
         normalizeReasoningEfforts(m.reasoningEfforts).length > 0 ||
         (isPlainRecord(m.cost) && Object.keys(m.cost).length > 0) ||
         (m.contextSource !== "catalog" && (m.limit?.context || m.contextWindow)),

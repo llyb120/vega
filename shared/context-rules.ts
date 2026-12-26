@@ -53,7 +53,10 @@ export function serializeContextRules(rules: ContextRuleDraft[]): ContextRule[] 
 
 // 自动目录中的窗口不是手动覆盖；只标记来源，不改写原始窗口。
 export function catalogContextModels(models: Record<string, any> = {}): Record<string, any> {
-  return Object.fromEntries(Object.entries(models).map(([id, model]) => [id, { ...model, contextSource: "catalog" }]));
+  return Object.fromEntries(Object.entries(models).map(([id, model]) => [id, {
+    ...model, contextSource: "catalog",
+    ...(model.limit?.output && !model.outputSource ? { outputSource: "catalog" } : {}),
+  }]));
 }
 
 export function modelContext(provider: { contextRules?: unknown }, id: string, model: Record<string, any>) {

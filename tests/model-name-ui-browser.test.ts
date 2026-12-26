@@ -31,7 +31,7 @@ test("personal and system model settings: refresh, pin, reset and save the exact
   const catalog=new Catalog(store,{} as any);
   (catalog as any).modelMetadata=async()=>undefined;
   let label="";
-  catalog.models=async()=>({models:{"Vendor/Flash-latest":{name:label,variants:{high:{reasoningEffort:"high"}}}}});
+  catalog.models=async()=>({models:{"Vendor/Flash-latest":{name:label,limit:{output:64000},variants:{high:{reasoningEffort:"high"}}}}});
   const server=await createServer({configFile:false,root,plugins:[vue(),{
     name:"fixture-discovery",
     configureServer(s) {
@@ -116,6 +116,17 @@ test("personal and system model settings: refresh, pin, reset and save the exact
           check(row.name===current&&row.catalogName===current&&row.nameSource==='catalog','saved provenance');
           check(row.limit.output===4200&&row.reasoningEfforts[0]==='low'&&row.variants.high.reasoningEffort==='high'&&stored.model==='x/'+key+'/variant/high','other settings changed');
           check(refreshes===3,'unexpected provider call');
+          await open();
+          const output=()=>sel('.model-edit input[placeholder="自动"]');
+          check(output()?.value==='4200','unmarked manual output was overwritten');
+          btn('恢复自动上限').click();await nextTick();
+          check(output().value==='64000','reset should restore the latest directory value');
+          await save();
+          check(stored.provider.x.models[key].outputSource==='catalog','auto setting was not saved');
+          await open();
+          output().value='8192';output().dispatchEvent(new Event('change',{bubbles:true}));await nextTick();
+          await refresh();await save();
+          check(stored.provider.x.models[key].outputSource==='manual'&&stored.provider.x.models[key].limit.output===8192,'manual output lost when refreshing');
           app.unmount();
           if (!personal) {
             const listed=await (await fetch('/fixture/models',{method:'POST',body:JSON.stringify({config:stored})})).json();
