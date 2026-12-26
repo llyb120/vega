@@ -7,7 +7,7 @@ import { deliveryFinalNoticeId, readHostProofSummary, reportFrame } from "./deli
 import { partialDigest } from "./partial-delivery";
 import { containsSensitiveEnvelope } from "./review-evidence-store";
 import { normalizeCompletionCoverage } from "./coverage-submission";
-import { diagnoseFrozenCitation, frozenHostAssertionIndex, type HostProofSummaryV1 } from "./host-proof";
+import { diagnoseFrozenCitation, frozenHostAssertionIndex, frozenReportCitationIndex, type HostProofSummaryV1 } from "./host-proof";
 import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 
 /**
@@ -208,7 +208,7 @@ function summarizeBreakdown(b:ToolBreakdown){
 
 type CompletionClaimFields={coverageItems:number;claimFields:number;nonemptyStringClaimFields:number};
 type FrozenCompletionClaim={digest:string;chars:number;paired:boolean};
-type FrozenCompletionCounts={claimCount:number;pairedClaimCount:number;fragmentCount?:number;pairedFragmentCount?:number;unpairedFragmentCount?:number;omittedFragmentCount?:number};
+type FrozenCompletionCounts={claimCount:number;pairedClaimCount:number;fragmentCount?:number;pairedFragmentCount?:number;unpairedFragmentCount?:number;omittedFragmentCount?:number;reportCitationCount?:number};
 /** One index for both metrics and diagnostics, ordered as existing frozen
  * single statements followed by frozen report fragments. These are
  * statement counts, not requirement counts or semantic acceptance. */
@@ -216,8 +216,11 @@ function frozenCompletionClaimIndex(proof:HostProofSummaryV1){
   const single=(proof.requirementClaims||[]).map(c=>({digest:c.digest,chars:c.chars,paired:c.citationState!=="unlinked"}));
   const fragments=frozenHostAssertionIndex(proof);
   if(proof.requirementAssertions&&!fragments)return;
-  const claims=[...single,...(fragments?.items||[])];
+  const reportCitations=frozenReportCitationIndex(proof);
+  if(proof.reportCitations&&!reportCitations?.length)return;
+  const claims=[...single,...(fragments?.items||[]),...(reportCitations||[])];
   const version:FrozenCompletionCounts={claimCount:claims.length,pairedClaimCount:claims.filter(c=>c.paired).length};
+  if(reportCitations?.length)version.reportCitationCount=reportCitations.length;
   if(fragments){
     const paired=fragments.items.filter(c=>c.paired).length;
     Object.assign(version,{fragmentCount:fragments.items.length,pairedFragmentCount:paired,
