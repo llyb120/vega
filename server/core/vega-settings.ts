@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { check } from "./auth";
+import { ended } from "./employee";
 import { schedulerLimits } from "./config";
 import { externalMcpControls } from "./external-mcp";
 import { skillKind } from "./skills";
 import { listUserCatalogModels } from "./user-config";
 import { parsePrinciples, savePrincipleItems, workPrincipleDocument } from "./work-principles";
-import { principleItems, type PrincipleItem } from "../../shared/work-principles";
+import { mergePrinciples, principleItems, type PrincipleItem } from "../../shared/work-principles";
 import { DEFAULT_SLEEP_SCHEDULE } from "../../shared/sleep-schedule";
 import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, parsePixelAvatar } from "../../shared/employee-avatars";
 import { normalizeTokenBudgetState, TOKEN_BUDGET_SETTING_KEY } from "../../shared/token-budget";
@@ -114,6 +115,7 @@ function bot(ctx: ControlContext, changes?: Change[]) {
     takeoverSeconds: { label: "接管时间（秒）", value: p.takeoverSeconds },
   };
   if (ctx.access.mine) {
+    spec.rsiEnabled = { label: "RSI 持续工作模式", value: !!p.rsiEnabled };
     spec.experimentalAlignment = toggle("渐进式需求对齐", !!p.experimentalAlignment);
     spec.experimentalProgressiveQuery = toggle("渐进式查询执行", !!p.experimentalProgressiveQuery);
   }
@@ -176,10 +178,16 @@ export async function controlSettings(ctx: ControlContext, area: Area, changes?:
     case "privatePrinciples": {
       const account = area === "principles";
       const current = account ? (await workPrincipleDocument(store, user.id)).items : principleItems(profile.instruction, profile.instructionItems);
-      const view = { items: current, hint: "标题仅用于管理，按顺序合并已启用的正文，先公共后私有。编辑使用 id，移动使用 position。禁止代删、清空或将其替换成停用。不能停用最后一条、批量停用或拆分操作。" };
+      const view = { items: current, ...(!account && profile.rsiEnabled && { notice: "私有正文驱动持续任务，只能手动改动。标题可编辑。" }), hint: "标题仅用于管理，按顺序合并已启用的正文，先公共后私有。编辑使用 id，移动使用 position。禁止代删、清空或将其替换成停用。不能停用最后一条、批量停用或拆分操作。" };
       if (!changes && !restore) return { view };
       const { items, diff } = restore && "items" in restore
         ? { items: parsePrinciples(restore.items), diff: [] } : editPrinciples(current, changes!);
+      // A body change can stop an existing RSI plan (even while paused) or start a new one.
+      // Recheck on approval and on undo. A title change does not change the effective instruction.
+      if (!account && mergePrinciples(items) !== profile.instruction) {
+        check(!profile.rsiEnabled && !(await ctx.employee.state({ runs: false })).tasks.some(task => task.rsi && !ended(task.status)),
+          403, "私有工作原则关联了 RSI 持续工作，变更可能启动或停止任务，请在设置页手动调整");
+      }
       return { view, plan: { before: { items: current }, after: { items }, diff, apply: async () => {
         if (!account) return saveBot(ctx, { instructionItems: items, expectedInstructionItems: current });
         await savePrincipleItems(store, user.id, items, current);

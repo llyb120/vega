@@ -8,7 +8,7 @@ import type { Obj } from "./util";
 import { canPropose, controlSettings, type Change, type Snapshot } from "./vega-settings";
 
 const areas = {
-  bot: "名称、头像、睡眠、接管和实验功能",
+  bot: "名称、头像、睡眠、接管、RSI 和实验功能",
   privatePrinciples: "私有工作原则",
   principles: "公共工作原则",
   scenes: "场景模型、备用顺序、编码工具和上下文预算",
@@ -47,7 +47,7 @@ export type ControlCard = {
 export function controlTool(): Tool {
   return {
     name: "vega_control",
-    description: "在私聊中查看或调整 Vega。list 列出权限范围，read 查询当前值。仅按本轮用户明确要求 propose 可逆设置，用户点击确认后生效，可在原卡片撤回。未指明原则范围先问是公共还是私有。删除、清空只告知手动入口，严禁改成停用、覆盖或拆分提交。危险操作不得用其他工具或派任务代办。全站、授权、费用、睡眠、接管、外发、MCP 只能查或用 open 打开设置页。热心市民的新建、复制、重置、删除及清空数据仅说明手动操作，不调用工具。不得传密钥。",
+    description: "在私聊中查看或调整 Vega。list 列出权限范围，read 查询当前值。仅按本轮用户明确要求 propose 可逆设置，用户点击确认后生效，可在原卡片撤回。未指明原则范围先问是公共还是私有。删除、清空只告知手动入口，严禁改成停用、覆盖或拆分提交。危险操作不得用其他工具或派任务代办。全站、授权、费用、RSI 开关、睡眠、接管、外发、MCP 只能查或用 open 打开设置页。热心市民的新建、复制、重置、删除及清空数据仅说明手动操作，不调用工具。不得传密钥。",
     parameters: { type: "object", additionalProperties: false, required: ["action"], properties: {
       action: { type: "string", enum: ["list", "read", "propose", "open"] },
       area: { type: "string", enum: Object.keys(areas), description: "除 list 外必填。principles 为本人公共原则，privatePrinciples 只影响当前热心市民。" },

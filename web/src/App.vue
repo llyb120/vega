@@ -357,6 +357,7 @@ const employee = ref({
   employeeFocusedTask = ref(null),
   employeeScheduleEditTaskId = ref(""),
   employeeSaving = ref(false),
+  employeeRsiSaving = ref(false),
   employeeSleepSaving = ref(false),
   employeeSleepScheduleSaving = ref(false),
   employeeDeleting = ref(false), employeeResetting = ref(""), employeeLeaving = ref(false),
@@ -2360,10 +2361,12 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       employee.value.canManage = data.canManage;
       employee.value.canConfigure = data.canConfigure;
       if (!data.canManage) {
+        delete employee.value.rsiEnabled;
         delete employee.value.experimentalAlignment;
         delete employee.value.experimentalProgressiveQuery;
         employeeTab.value = "chat";
       } else {
+        employee.value.rsiEnabled = data.rsiEnabled === true;
         employee.value.experimentalAlignment = data.experimentalAlignment === true;
         employee.value.experimentalProgressiveQuery = data.experimentalProgressiveQuery === true;
       }
@@ -3091,6 +3094,23 @@ function syncEmployeeSleepToList(id) {
   });
   employees.value = nextList;
 }
+async function toggleEmployeeRsi(next) {
+  const id = employee.value.id;
+  if (!id || id !== selectedEmployee.value || !employee.value.canManage || employeeRsiSaving.value) return;
+  employeeRsiSaving.value = true;
+  try {
+    const saved = await control({ action: "settings", rsiEnabled: next }, { skipList: true });
+    if (!saved || id !== selectedEmployee.value || id !== employee.value.id || !employee.value.canManage) return;
+    if (saved.rsiEnabled !== next) {
+      error.value = "未能确认 RSI 模式状态，请刷新后重试";
+      return;
+    }
+    employee.value.rsiEnabled = saved.rsiEnabled;
+    toast(next ? "已开启 RSI 模式" : "已关闭 RSI 模式");
+  } finally {
+    employeeRsiSaving.value = false;
+  }
+}
 async function toggleEmployeeSleep(next) {
   if (employeeSleepSaving.value || employeeSleepScheduleSaving.value || employeeDeleting.value || !employee.value.id) return;
   const id = employee.value.id;
@@ -3710,11 +3730,13 @@ const unread = useUnread(
               :employee="employee"
               :api="api"
               :saving="employeeSaving"
+              :rsi-saving="employeeRsiSaving"
               :sleep-saving="employeeSleepSaving"
               :sleep-schedule-saving="employeeSleepScheduleSaving"
               :deleting="employeeDeleting"
               :resetting="employeeResetting"
               @save="saveEmployeeSettings"
+              @toggle-rsi="toggleEmployeeRsi"
               @toggle-sleep="toggleEmployeeSleep"
               @save-sleep-schedule="saveEmployeeSleepSchedule"
               @copy="copyModalOpen = true"

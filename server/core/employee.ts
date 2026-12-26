@@ -79,6 +79,8 @@ import { FRAME_REFERENCE_RULE, isFollowFrame } from "./frame-evidence";
 import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-guard";
 import type { GitGuardKind } from "./shell-policy";
 import type { MemoryAuditor } from "./memory-audit";
+import { refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, type Rsi } from "./rsi";
+import { applyRsiBatch, previewRsiStep, syncRsiGroups, rsiBatchPrompt, type RsiBatch } from "./rsi-batch";
 import { loadRows, loadTaskRows, baseRecord, saveRows } from "./employee-rows";
 import { deleteEmployeeSoul, initEmployeeSoul, observeTaskOutcome } from "./soul";
 import { assertNameFree } from "./names";
@@ -313,6 +315,7 @@ export const RECURRING_CHILD_MAX_BG_PARKS = 12;
 export const RECURRING_CHILD_MAX_SPAWNS = 5;
 export const RECURRING_MAX_CONSECUTIVE_HANDOFFS = 2;
 export type Task = Obj & TaskChainFields & {
+  rsi?: Rsi;
   id: string;
   title?: string;
   text: string;
@@ -349,6 +352,8 @@ export type Task = Obj & TaskChainFields & {
   attachments?: { images: NonNullable<Message["images"]>; files: NonNullable<Message["files"]> };
   /** 用户点名的定时。没有它，调度器不会为了找活而醒来。 */
   schedule?: ExplicitSchedule;
+  rsiBatch?: RsiBatch;
+  rsiParked?: boolean;
   /** Compact run statistics maintained on a recurring Schedule Template (`schedule.repeat && !scheduleTemplateId`). */
   scheduleStats?: ScheduleStats;
   /** Active standing user supplements persisted on a recurring Schedule Template and inherited by future child runs. */
@@ -549,6 +554,7 @@ export type EmployeeState = {
   useNewScheduler?: boolean;
   experimentalAlignment?: boolean;
   experimentalProgressiveQuery?: boolean;
+  rsiEnabled?: boolean;
   experimentalCausalChain?: boolean;
   /** Independent model review of delivery; only an explicit opt-in enables it. */
   deliveryReviewEnabled?: boolean;
@@ -900,7 +906,7 @@ export const taskSummary = (t: Task) =>
     title: t.title || undefined,
     status: t.status,
     sealedFrom: t.status === "sealed" && t.sealedFrom ? t.sealedFrom : undefined,
-    dedupeKey: t.key || undefined,
+    dedupeKey: t.rsi?.item || t.key || undefined,
     chainId: t.chainId || undefined,
     parentId: t.parentId || undefined,
     businessParentId: t.businessParentId || undefined,
@@ -910,7 +916,8 @@ export const taskSummary = (t: Task) =>
     branchLabel: t.branchLabel || undefined,
     chainTitle: t.chainTitle || undefined,
     isScheduleTemplate: isScheduleTemplate(t) || undefined,
-    scheduleRepeat: isScheduleTemplate(t) ? t.schedule!.repeat : undefined,
+    rsi: t.rsi?.kind,
+    scheduleRepeat: !t.rsi && isScheduleTemplate(t) ? t.schedule!.repeat : undefined,
     scheduleStats: isScheduleTemplate(t) ? t.scheduleStats : undefined,
     nextScheduledFireAt: isScheduleTemplate(t) && !ended(t.status) && t.schedule?.dueAt ? at(t.schedule.dueAt) : undefined,
     activeRun:
@@ -2527,6 +2534,22 @@ export class Employee {
       await this.saveTaskRows(s);
     });
   }
+  async rsiBatch(taskId: string, sessionId: string, req: any) {
+    return this.store.transaction(async () => {
+      const s = await loadTaskRows(this.store, this.employeeId, await this.profile(), "tick") as EmployeeState;
+      const task = s.tasks.find(t => t.id === taskId);
+      assert(s.rsiEnabled && !s.sleeping && task?.rsi?.kind === "work" && task.status === "running" &&
+        task.workSession === sessionId && !task.group && taskCreator(task, s.ownerId) === s.ownerId &&
+        !task.supplementPending && !task.backgroundWait, "仅当前有效的 RSI 工作任务可协调公共操作");
+      const session = await this.store.session(sessionId);
+      assert(session.employeeId === this.employeeId && session.taskId === taskId && session.ownerId === s.ownerId &&
+        !session.phaseRole && !session.readOnly && !session.relayComputer, "须由任务自己的主工作会话处理");
+      const value = await applyRsiBatch(this.store, s.tasks, task, session, req, Date.now());
+      await this.saveTaskRows(s);
+      this.store.afterCommit(() => { void this.emitChanged(); this.schedule(); });
+      return { value, stop: !!task.rsiParked };
+    });
+  }
   private async saveTaskRows(s: EmployeeProfile) {
     for(const task of ((s as EmployeeState).tasks||[])) if(task.pendingDeliveryReview)await this.retireLegacyDeliveryJob(task,s.ownerId);
     const { moved, removed } = await saveRows(this.store, this.employeeId, s, (task) => !ended(task.status));
@@ -2781,7 +2804,7 @@ export class Employee {
     }
     const root = this.root || this;
     let desk: Presence | undefined;
-    let hasMaintenance = false;
+    let hasMaintenance = !!profile.rsiEnabled && syncRsiGroups(probeTasks, now);
     let hasPhase1 = false;
     let hasPhase2 = false;
     let hasDeferredQuantum = false;
@@ -2796,6 +2819,7 @@ export class Employee {
       }
     }
     for (const task of probeTasks) {
+      if (task.rsi && !profile.rsiEnabled) continue;
       const session = task.side === "computer" ? task.computerSession : task.workSession;
       const marker = task.backgroundWait, live = this.suspensions.get(task.id);
       if (marker && isParked(task.status)) {
@@ -4313,6 +4337,8 @@ export class Employee {
       const value = await fn(s);
       for (const task of s.tasks || []) {
         const prev = prevStatuses.get(task.id);
+        if (s.rsiEnabled && task.rsi?.kind === "work" && prev && !ended(prev) && task.status === "done")
+          refillRsi(s.tasks, task, Date.now());
         if (prev && prev !== task.status && ["done", "failed", "waiting", "approval"].includes(task.status)) {
           if (task.status === "waiting" || task.status === "approval") task.attentionSeq = (task.attentionSeq || 0) + 1;
           transitions.push({ task: { ...task }, prevStatus: prev });
@@ -5091,6 +5117,8 @@ export class Employee {
       (t.status === "running" || allowedWhileWorkspaceWait) && this.busy.has(caller),
       "Task is no longer running",
     );
+    if (t.rsi?.kind === "scan")
+      assert(["list", "add", "help"].includes(action), "RSI 巡查只核对来源和派单，执行、验证与交付由独立工作项完成");
     if (MEMORY_ACTIONS.has(action) && t.group && !t.group.byOwner) {
       assert(false, "该群任务由非归属用户发起，长期记忆仅归属用户可用");
     }
@@ -6202,7 +6230,7 @@ export class Employee {
               const matched = s.tasks.filter((item) => {
                 if (scopeGroupId && item.group?.groupId !== scopeGroupId) return false;
                 if (!scope(item)) return false;
-                if (a.key && item.key !== a.key) return false;
+                if (a.key && item.key !== a.key && !(t?.rsi && item.rsi?.planId === t.rsi.planId && item.rsi.item === a.key)) return false;
                 if (templateFilter) {
                   if (item.scheduleTemplateId !== templateFilter) return false;
                   if (!includeSilent && item.silent && item.status === "done") return false;
@@ -6241,6 +6269,13 @@ export class Employee {
             }
             case "add": {
               assert(content, "text is required");
+              const rsi = t?.rsi?.kind === "scan" ? t.rsi : undefined;
+              const item = rsi ? String(a.key || "").trim() : undefined;
+              if (rsi) {
+                assert(s.rsiEnabled && s.tasks.some(plan => plan.id === rsi.planId && !ended(plan.status)), "RSI 已暂停");
+                assert(!a.parentTaskId && item && [...item].length <= 200, "持续工作须使用独立的业务去重键");
+                a = { ...a, key: "rsi:" + rsi.planId + ":" + createHash("sha256").update(item).digest("hex") };
+              }
               const p = profile(a.profile);
               assert(a.workKind == null || a.workKind === "general" || a.workKind === "coding", "Invalid workKind");
               assert(["lightweight", "coding"].includes(p), "Invalid profile");
@@ -6342,6 +6377,7 @@ export class Employee {
                 s.tasks.filter((t) => !ended(t.status)).length < 100,
                 "Active task capacity reached",
               );
+              if (rsi) assert(!rsiFull(s.tasks), "RSI 队列已满，请结束本轮，待已有事项完成后系统会自动续做");
               const requestedNextAt = requestedTime(a, now);
               const routing = execOpts?.routing || (dm && !source && !targetGroup && !t && !requestedNextAt ? {} : undefined);
               if (callerIsRecurring) {
@@ -6386,11 +6422,13 @@ export class Employee {
                 source,
                 base,
                 boundCwd: bound?.cwd,
-                explicitCwd: a.cwd,
-                callerTask: t,
+                explicitCwd: rsi ? undefined : a.cwd,
+                callerTask: rsi ? undefined : t,
               });
               const task: Task = {
                 id: taskId,
+                ...(rsi && a.sharedStep && { rsiBatch: previewRsiStep(a.sharedStep, now) }),
+                ...(rsi && { rsi: { kind: "work" as const, source: rsi.source, planId: rsi.planId, item }, proactive: true }),
                 creatorId: t ? taskCreator(t, s.ownerId) : execOpts?.actorId || s.ownerId,
                 tag: t ? t.tag : execOpts?.taskTag ?? (targetGroup ? undefined : await configuredBotTag(this.store, s)),
                 ...(a.title !== undefined ? { title: cleanTaskTitleArg(a.title) } : {}),
@@ -8020,8 +8058,9 @@ export class Employee {
           pendingSteer.current = undefined;
           stoppedIds.length = 0;
           if (a.action === "settings") {
+            const wasRsiEnabled = !!s.rsiEnabled;
             assert(!owner.token, "Only host user can change employee settings");
-            if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "experimentalProgressiveQuery")) {
+            if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "experimentalProgressiveQuery") || Object.hasOwn(a, "rsiEnabled")) {
               assert(audit?.source === "ui_control" && audit.actorId === s.ownerId && await this.activeSchedulerOwner(s.ownerId),
                 "只有具备管理权限的 BOT 归属者可以修改此设置");
               if (Object.hasOwn(a, "useNewScheduler")) {
@@ -8037,6 +8076,11 @@ export class Employee {
                 assert(typeof a.experimentalProgressiveQuery === "boolean", "渐进式查询执行设置须为布尔值");
                 if (a.experimentalProgressiveQuery) s.experimentalProgressiveQuery = true;
                 else delete s.experimentalProgressiveQuery;
+              }
+              if (Object.hasOwn(a, "rsiEnabled")) {
+                assert(typeof a.rsiEnabled === "boolean", "RSI 模式设置须为布尔值");
+                if (a.rsiEnabled) s.rsiEnabled = true;
+                else delete s.rsiEnabled;
               }
             }
             assert(!Object.hasOwn(a,"deliveryReviewMode")&&!Object.hasOwn(a,"deliveryReviewEnabled")&&!Object.hasOwn(a,"experimentalCausalChain"),
@@ -8135,6 +8179,7 @@ export class Employee {
                 }
               }
             }
+            await this.reconcileRsi(s, wasRsiEnabled, prevInstruction !== s.instruction, audit, now);
             const nowSleeping = Boolean(s.sleeping);
             if (s.instruction !== prevInstruction && !nowSleeping) {
               this.store.afterCommit(() =>
@@ -8151,6 +8196,7 @@ export class Employee {
             }
             return {
               ok: true,
+              ...(Object.hasOwn(a, "rsiEnabled") && { rsiEnabled: s.rsiEnabled === true }),
               sleeping: nowSleeping,
               sleepSchedule: s.sleepSchedule ? { ...s.sleepSchedule } : null,
               sleepSource: s.sleepSource ?? null,
@@ -8159,6 +8205,12 @@ export class Employee {
           }
           if (a.action === "fire") assert(false, "职责配置已移除");
           let t = this.task(s, a.id);
+          if (t.rsi && (a.action === "resume" || a.action === "answer")) {
+            const plan = s.tasks.find(item => item.id === t.rsi!.planId);
+            assert(s.rsiEnabled && plan && (t.rsi.source !== "principles" || plan.text === s.instruction?.trim()),
+              "RSI 已关闭或工作范围已变更");
+            if (t.rsi.kind !== "work") assert(audit?.actorId === s.ownerId, "只有 BOT 归属者可以调整持续委托");
+          }
           assert(
             !owner.token || t.owner.token === owner.token,
             "Only the assigning member may control this task",
@@ -9317,7 +9369,7 @@ export class Employee {
   private async loadScheduleData(startMs: number, endMs: number): Promise<{ tasks: Task[]; runs: ScheduleRunLike[] }> {
     await this.profile();
     const scheduledRows = await this.store.employeeScheduledTasks(this.employeeId);
-    const tasks = scheduledRows.map((row) => JSON.parse(row.data) as Task);
+    const tasks = scheduledRows.map((row) => JSON.parse(row.data) as Task).filter(t => !t.rsi);
     const scheduledIds = tasks.map((task) => task.id);
     const [runs, childRows] = startMs < endMs
       ? await Promise.all([
@@ -9490,6 +9542,82 @@ export class Employee {
     assert(due !== null, "当前设定的生效日期或时段内已无未来的触发时间，请调整日期或时段");
     return due;
   }
+  /** The scope is always the owner's original input, never a tool-generated instruction. */
+  async startRsi(actorId: string, text: string, session: string, seq: number) {
+    return this.update(async s => {
+      assert(s.rsiEnabled && actorId === s.ownerId && await this.activeSchedulerOwner(actorId), "RSI 未开启或无权发起");
+      assert(session === s.chatSession && text.length <= 8000 && rsiDirection(text), "请在自己的 BOT 私聊中明确持续工作的方向");
+      const source = await this.store.message(session, seq);
+      assert(source?.role === "user" && !source.group && source.actorId === actorId && source.text?.trim() === text,
+        "需要 BOT 归属者的原始委托");
+      const task = await this.addRsiPlan(s, text, "chat", Date.now(), {session, seq});
+      return { id: task.id, status: task.status, continuous: true, next: "已记录持续委托。系统自动安排检查和续做，不必询问周期或再派单。" };
+    });
+  }
+
+  private async addRsiPlan(s: EmployeeState, text: string, source: Rsi["source"], now: number, chatSource?: Task["chatSource"]) {
+    const existing = s.tasks.find(t => t.rsi?.kind === "plan" && t.text === text && !ended(t.status));
+    if (existing) return existing;
+    assert(s.tasks.filter(t => !ended(t.status)).length < 100, "Active task capacity reached");
+    const taskId = id("t");
+    const bound = this.bindExecution(s);
+    const workspace = this.resolveTaskWorkspace(s, { taskId, execution: bound.execution, boundCwd: bound.cwd });
+    const task: Task = {
+      id: taskId, employeeId: this.employeeId, creatorId: s.ownerId, tag: await configuredBotTag(this.store, s),
+      title: source === "principles" ? "RSI · 专属工作原则" : "RSI · " + excerpt(text, 48),
+      rsi: { kind: "plan", planId: taskId, source },
+      text, chatSource, status: "deferred", createdAt: now, profile: "lightweight",
+      cwd: workspace.cwd, workspaceId: workspace.workspaceId, execution: bound.execution,
+      owner: { token: s.ownerId || "", name: "" }, key: "rsi:" + taskId,
+      nextCheckAt: now, plan: [], progress: [], proactive: true,
+      schedule: { dueAt: now, repeat: { kind: "interval", everyMinutes: 15 }, request: text, byOwner: true },
+    };
+    s.tasks.push(task);
+    return task;
+  }
+
+  private async reconcileRsi(s: EmployeeState, wasEnabled: boolean, instructionChanged: boolean, actor?: ScheduleAuditActor, now = Date.now()) {
+    if (wasEnabled === !!s.rsiEnabled && !instructionChanged) return;
+    const owner = actor?.source === "ui_control" && actor.actorId === s.ownerId;
+    // An editor may change general principles, but cannot authorize unattended work.
+    if (instructionChanged && !owner) delete s.rsiEnabled;
+    for (const task of s.tasks) {
+      if (!task.rsi || ended(task.status)) continue;
+      const obsolete = task.rsi.source === "principles" && instructionChanged;
+      if (!obsolete && s.rsiEnabled) {
+        if (task.rsi.kind === "plan" && task.schedule && !wasEnabled) {
+          task.nextCheckAt = task.schedule.dueAt = now;
+          delete task.schedule.queuedFire;
+        }
+        continue;
+      }
+      if (obsolete) {
+        task.status = "stopped";
+        task.nextCheckAt = 0;
+        task.finishedAt = now;
+        task.result = "专属工作原则已变更，停止旧范围内的持续工作。";
+      } else if (task.status === "running") {
+        task.status = "queued";
+        task.nextCheckAt = 0;
+        task.queueReason = "RSI 已暂停，重新开启后先核对外部回执再继续。";
+      }
+      const suspended = this.suspensions.get(task.id);
+      if (task.backgroundWait) delete task.backgroundWait;
+      const sessions = [this.busy.get(task.id)?.session, task.workSession, task.computerSession].filter((id): id is string => !!id);
+      this.store.afterCommit(() => {
+        if (suspended) this.cancelSuspension(task.id, suspended.session, "RSI 已暂停");
+        if (this.busy.has(task.id)) {
+          this.sleepCancelledTasks.add(task.id);
+          for (const sid of new Set(sessions)) this.runtime.cancel(sid, "RSI 已暂停");
+        }
+        if (sessions.length) void this.runtime.cleanupTaskBackground?.(sessions, "RSI 已暂停");
+        this.releaseWorkspace(task.id, false, undefined, true);
+      });
+    }
+    if (s.rsiEnabled && owner && s.instruction?.trim())
+      await this.addRsiPlan(s, s.instruction.trim(), "principles", now);
+  }
+
   /** 从日程表新建定时会话，直接接入现有任务调度器。 */
   async createSchedule(a: Obj, owner: { token?: string; name?: string; actorId?: string } = {}, now = Date.now()) {
     assert(typeof a.text === "string" && a.text.trim() && a.text.length <= 8000, "请输入定时会话内容（1–8000 字）");
@@ -9563,6 +9691,7 @@ export class Employee {
       const isTemplate = isScheduleTemplate(t) && !isLegacyInFlightCycle(t);
       const activeChild = isTemplate ? this.activeChildOf(s, t.id) : undefined;
       const hasEdits = "title" in a || "text" in a || "repeat" in a || a.date !== undefined || a.time !== undefined || a.dueAt !== undefined;
+      assert(!t.rsi, "RSI 由系统自动安排，工作范围请通过私聊或专属工作原则调整");
       if (a.enabled === false && !hasEdits) {
         if (!ended(t.status)) {
           this.stopTaskInState(s, t, now);
@@ -9691,6 +9820,7 @@ export class Employee {
     return this.update((s) => {
       assert(!s.sleeping, "热心市民正在睡眠中，请先在设置中关闭睡眠模式后再执行");
       const t = this.task(s, taskId);
+      assert(!t.rsi, "RSI 由系统自动触发，请通过 BOT 设置管理");
       assert(!t.scheduleTemplateId, `该任务为定时执行的单次记录，请从所属定时模板 ${t.scheduleTemplateId} 触发`);
       assert(!!t.schedule, "该任务不是定时会话");
       assert(t.status !== "sealed", SEALED_MESSAGE);
@@ -10196,6 +10326,7 @@ export class Employee {
     const standingSupplements = standingAnswer(normalizeScheduleRules(template).active);
     const child: Task = {
       id: childId,
+      ...(template.rsi && { rsi: { kind: "scan" as const, planId: template.id, source: template.rsi.source } }),
       creatorId: taskCreator(template, s.ownerId), tag: template.tag,
       ...(template.title ? { title: template.title } : {}),
       text: template.text,
@@ -10305,6 +10436,7 @@ export class Employee {
     }
     if (!child._statsCounted) {
       child._statsCounted = true;
+      if (child.rsi?.kind === "scan") settleRsi(s.tasks, template, child, now);
       if (child.status === "done" && child.silent) stats.silentRuns++;
       else if (child.status === "done") stats.deliveredRuns++;
       else stats.failedRuns++;
@@ -10559,7 +10691,9 @@ export class Employee {
           s = await loadTaskRows(this.store, this.employeeId, await this.profile(), "all") as EmployeeState;
         }
         if (this.closed || root.stopping || this.deleting || this.deleted || this.resetting || s.sleeping || this.isDraining() || this.isBudgetPaused()) return;
+        if (s.rsiEnabled && syncRsiGroups(s.tasks, now)) changed = true;
         for (const task of s.tasks) {
+          if (task.rsi && !s.rsiEnabled) continue;
           const session = task.side === "computer" ? task.computerSession : task.workSession;
           const marker = task.backgroundWait, live = this.suspensions.get(task.id);
           if (marker && isParked(task.status)) {
@@ -10619,6 +10753,7 @@ export class Employee {
         // 只为已经记下的定时醒一次。正在跑的那一拍到点了就排队，不另开、不打断；模型 task_wait 跨周期则自动收口并交接恢复点。
         const autoSettledCleanup: Array<{ pruneSessions: string[]; childId: string; sessions: string[] }> = [];
         for (const t of s.tasks) {
+          if (t.rsi && !s.rsiEnabled) continue;
           const due = t.schedule?.repeat ? t.schedule.dueAt || 0 : 0;
           const hasQueuedFire = Boolean(t.schedule?.repeat && t.schedule.queuedFire);
           if ((!due && !hasQueuedFire) || ["stopped", "cancelled", "sealed", "done"].includes(t.status)) continue;
@@ -10711,6 +10846,7 @@ export class Employee {
         const rank = (t: Task) => {
           if (t.backgroundWait?.ready) return 0;
           if (t.quantumYield?.deferOnce) return 3;
+          if (t.rsi) return 2;
           if (now - queuedAt(t) >= FOREGROUND_PREFERENCE_MS) return 1;
           return t.quantumYield || t.schedule || t.scheduleTemplateId || t.proactive ? 2 : 1;
         };
@@ -10718,6 +10854,7 @@ export class Employee {
           || Number(!!a.quantumYield) - Number(!!b.quantumYield));
         let claimed = 0;
         for (const t of ordered) {
+          if (t.rsi && !s.rsiEnabled) continue;
           if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
             if (ended(t.status)) continue;
             if (this.activeChildOf(s, t.id)) continue;
@@ -10736,6 +10873,13 @@ export class Employee {
             }
             if (globalSlots <= 0 || localSlots <= 0) {
               resHasPhase2 = true;
+              continue;
+            }
+            if (t.rsi && rsiFull(s.tasks)) {
+              t.nextCheckAt = t.schedule!.dueAt = now + 10 * 60_000;
+              delete t.schedule!.queuedFire;
+              next = Math.min(next, t.nextCheckAt);
+              changed = true;
               continue;
             }
             const trigger = hasQueuedFire ? "queued_catchup" : "schedule";
@@ -10975,7 +11119,7 @@ export class Employee {
         planned = await this.findTask(job.id);
       assert(planned, "Task not found");
       const computer = planned.side === "computer";
-      if (initial.sleeping || planned.status !== "running" || this.isStoppingTask(planned.id) || this.sleepCancelledTasks.has(planned.id)) return;
+      if (initial.sleeping || (planned.rsi && !initial.rsiEnabled) || planned.status !== "running" || this.isStoppingTask(planned.id) || this.sleepCancelledTasks.has(planned.id)) return;
       const cfgOwnerId = planned.execution?.ownerId || initial.ownerId || undefined;
       if (cfgOwnerId !== (initial.ownerId || undefined) || (initial.ownerId && !await this.activeSchedulerOwner(initial.ownerId))) {
         schedulerPermissionRevoked = true;
@@ -11071,6 +11215,7 @@ export class Employee {
             ...(!scheduled && !planned.novaVerify && !cli && !prior && planned.progressiveQueryV1 && progressiveQueryEnabled(initial) && { progressiveQueryV1: true }),
           }),
           ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
+          ...(planned.rsi?.kind === "work" && { rsiWork: true as const }),
           ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
           promptCacheKey: promptRoute(planned.scheduleTemplateId ? "schedule" : "chain", planned.execution?.ownerId || initial.ownerId || this.employeeId,
             planned.scheduleTemplateId || planned.chainId || planned.id),
@@ -11131,7 +11276,7 @@ export class Employee {
         const row = await this.store.employeeTask(job.id);
         assert(row && row.employee === this.employeeId, "Task not found");
         const current = row.task as Task;
-        if (prof.sleeping || current.status !== "running" || this.isStoppingTask(current.id) || this.sleepCancelledTasks.has(current.id)) {
+        if (prof.sleeping || (current.rsi && !prof.rsiEnabled) || current.status !== "running" || this.isStoppingTask(current.id) || this.sleepCancelledTasks.has(current.id)) {
           return { aborted: true as const };
         }
         if ((computer ? current.computerSession : current.workSession) !== prior ||
@@ -11259,7 +11404,7 @@ export class Employee {
       const ownerSchedule =
         (!!task.schedule && task.schedule.byOwner !== false && (!task.group || task.group.byOwner)) ||
         (isRecurringChild && task.scheduleByOwner !== false && (!task.group || task.group.byOwner));
-      const scheduleNote = task.schedule || isRecurringChild
+      const scheduleNote = task.rsi ? "" : task.schedule || isRecurringChild
         ? "\n这是用户设定的定时任务，只做这一件已经记下的事，不要另找工作。" +
           (ownerSchedule
             ? "若本条定时说明或当前工作原则已明确长期授权特定操作（如按规则修复代码、提交推送开发分支、或向指定群/测试群/接口发送通知且无需询问确认），在明确授权的目标与范围内直接执行并推进，不要因历史会话曾询问过或通用对外发送提醒而反复调用 task_request_approval / task_ask_user。"
@@ -11318,11 +11463,16 @@ export class Employee {
       const queryAssignment = task.progressiveQueryV1 && task.querySource && progressiveQueryEnabled(profile) &&
         activeProgressiveQuery(await this.store.session(session), task, profile);
       const compactWake = continuing && (resumedFromWorkspaceLock || (task.waitStreak || 0) > 0);
-      const context = compactWake
+      let context = compactWake
         ? `[热心市民任务 ${task.id} · 复查] 沿用原会话，不重放已提交的操作。恢复点：${task.checkpoint || "见原会话"}`
         : continuing
         ? `[热心市民任务 ${task.id} · 续做，不是新派单]\n沿用原会话历史和已执行的工具结果，不重复开场或确认已收到，不从头重做。\n${queryAssignment ? "派单说明（按用户实际范围核对）" : "原始任务"}：${task.text}${scheduleNote}\n当前计划和恢复点：${snapshot}`
         : `[热心市民任务 ${task.id}]\n${ownerSchedule ? "定时任务（按其中明确授权与当前工作原则执行）" : queryAssignment ? "派单说明（按用户实际范围核对，不是新授权）" : "原始任务（不是新授权）"}：${task.text}${scheduleNote}${scheduleHandoff}\n计划/恢复点：${snapshot}\n任务来源：${JSON.stringify({ event: task.event, group: task.group ? { name: task.group.name, requester: task.group.requester.name } : undefined })}`;
+      if (task.rsi) {
+        const records = task.rsi.kind === "scan" ? (await this.state({runs: false})).tasks : [await this.findTask(task.rsi.planId)].filter((t): t is Task => !!t);
+        context += rsiPrompt(task, records);
+        if (task.rsi.kind === "work") context += rsiBatchPrompt(task);
+      }
       const groupNote = task.group && !computer ? await this.groupTaskNote(task.group) : "";
       let chainContext = "";
       const reviewSources = new Map<string, Task>();
@@ -11476,7 +11626,7 @@ export class Employee {
       if (limit) prompt += "\n[回复字数] 摘要、独立正文及注意事项合计上限 " + limit + " 字，建议控制在 " +
         replyTarget(limit) + " 字内。无独立正文时只在 summary 写完整答复，deliverableRefs 传 []，核查依据另放 evidence。";
       // Only attach concise launch guidance on the first turn of a session; full rules live in system prompt.
-      if (!continuing) {
+      if (!continuing && task.rsi?.kind !== "scan") {
         if (!computer && task.legacyWorkSession) prompt += await legacyWorkHandoff(this.store, task, this.employeeId, cfgOwnerId);
         prompt += computer
           ? "\n你在独立的电脑/Chrome会话，只做交接内容，完成后报告实际结果，不调用 task_complete。"

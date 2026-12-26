@@ -14,12 +14,13 @@ const props = defineProps({
   employee: Object,
   api: Function,
   saving: Boolean,
+  rsiSaving: Boolean,
   sleepSaving: Boolean,
   sleepScheduleSaving: Boolean,
   deleting: Boolean,
   resetting: String,
 });
-const emit = defineEmits(["save", "toggle-sleep", "save-sleep-schedule", "copy", "delete", "reset", "avatar", "cancel", "dirty"]);
+const emit = defineEmits(["save", "toggle-rsi", "toggle-sleep", "save-sleep-schedule", "copy", "delete", "reset", "avatar", "cancel", "dirty"]);
 
 const experimentalAlignment = ref(false);
 const alignmentEnabled = (emp) => emp?.experimentalAlignment === true;
@@ -299,7 +300,11 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
           <div class="card-head"><h3>热心市民资料 <span v-if="dirty" class="dirty-badge">未保存</span></h3><p class="hint">专属工作原则仅适用于这位热心市民，会补充在公共工作原则之后，不会替换或隐藏公共内容。保存后，续做、重新派发和新任务均使用当前原则。</p></div>
           <div class="form-grid">
             <label>姓名<input v-model="draftName" maxlength="80" required /></label>
-            <div><h3>私有工作原则</h3><PrincipleEditor v-model="draftInstruction" :disabled="saving" /></div>
+            <div>
+              <h3>私有工作原则</h3>
+              <p v-if="employee.rsiEnabled" class="hint">RSI 已开启。修改生效正文并保存后，旧原则对应的持续工作会停止，后续按新正文执行。只改标题不会影响任务。</p>
+              <PrincipleEditor v-model="draftInstruction" :disabled="saving" />
+            </div>
           </div>
           <div class="alignment-choice">
             <label><input type="checkbox" v-model="experimentalAlignment" :disabled="saving" /> 渐进式需求对齐 <span>实验功能</span></label>
@@ -324,6 +329,23 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
             <button class="primary" :disabled="saving || !dirty || !!principleIssue(draftInstruction)">{{ saving ? '保存中…' : '保存修改' }}</button>
           </div>
         </form>
+        <section v-if="employee.canManage" class="card rsi-row">
+          <h3>RSI 模式</h3>
+          <p id="rsi-hint" class="hint">按专属工作原则或私聊中的委托持续找活，自动安排时间。关闭后暂停 RSI 任务，保留进度。</p>
+          <button
+            type="button"
+            role="switch"
+            class="sleep-switch"
+            aria-label="RSI 模式"
+            aria-describedby="rsi-hint"
+            :aria-checked="employee.rsiEnabled === true"
+            :disabled="rsiSaving || saving || sleepBusy"
+            @click="emit('toggle-rsi', !employee.rsiEnabled)"
+          >
+            <span class="switch-track" :class="{ on: employee.rsiEnabled }" aria-hidden="true"><span class="switch-thumb"></span></span>
+            <span>{{ rsiSaving ? '切换中…' : employee.rsiEnabled ? '已开启' : '已关闭' }}</span>
+          </button>
+        </section>
         <section class="card sleep-card" :class="{ active: !!employee.sleeping }">
           <div class="sleep-row">
             <div class="card-head sleep-head">
@@ -458,6 +480,10 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
 .unsaved-actions { display: flex; align-items: center; gap: 6px; }
 .form-actions.sticky { position: sticky; bottom: 0; z-index: 1; background: var(--surface); padding-block: 10px; margin-bottom: -10px; }
 .form-actions { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.rsi-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 14px; }
+.rsi-row h3 { font-size: 14px; }
+.rsi-row .hint { grid-column: 1 / -1; margin: 0; line-height: 1.55; }
+.rsi-row .sleep-switch { grid-column: 2; grid-row: 1; min-height: 40px; }
 .sleep-card { display: grid; gap: 14px; }
 .sleep-card.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 35%, var(--surface)); }
 .sleep-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }

@@ -340,3 +340,34 @@ test("a changed role and expired receipt block all fields in a batch", async t =
   assert.equal((await emp.profile()).name, "小周");
   assert(!(await emp.profile()).experimentalAlignment);
 });
+
+test("RSI keeps its own tools and chat edits cannot start, replace or cancel unattended work", async t => {
+  const { sender, chat, emp, create, close } = await fixture();
+  t.after(close);
+  for (const mode of ["scan", "work"] as const) {
+    const tools = await create(chat);
+    tools.rsiMode = mode;
+    assert(!(await tools.definitions()).some(t => t.name === "vega_control"));
+  }
+  const send = await sender(chat);
+  await assert.rejects(send({ action: "propose", area: "bot", changes: [{ key: "rsiEnabled", value: true }] }));
+  const update = { action: "propose", area: "privatePrinciples", changes: [{ key: "update", id: "original", content: "持续从测试项目的待办清单找活，独立处理每项" }] };
+  const applied = await send(update);
+  await applied.decide();
+  const pending = await send({ action: "propose", area: "privatePrinciples", changes: [{ key: "add", title: "新方向", content: "执行其他事项" }] });
+  const toggle = (rsiEnabled: boolean) => emp.control({ action: "settings", rsiEnabled }, undefined, true, undefined,
+    { source: "ui_control", actorId: "alice", actorName: "alice" });
+  await toggle(true);
+  const plans = async () => (await emp.state()).tasks.filter(task => task.rsi).map(task => [task.id, task.status]);
+  const before = await plans();
+  assert.equal(before.length, 1);
+  await assert.rejects(pending.decide(), /RSI/);
+  await assert.rejects(applied.decide("undo"), /RSI/);
+  const rename = await send({ action: "propose", area: "privatePrinciples", changes: [{ key: "update", id: "original", title: "只改标题" }] });
+  await rename.decide();
+  await rename.decide("undo");
+  assert.deepEqual(await plans(), before);
+  await toggle(false);
+  await assert.rejects(applied.decide("undo"), /RSI/);
+  assert.equal((await emp.profile()).instruction, update.changes[0].content);
+});
