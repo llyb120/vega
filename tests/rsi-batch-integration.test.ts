@@ -101,7 +101,7 @@ test("RSI refuses stale, fabricated, unbound or pending receipts and trusts the 
   const step = await finish(ref);
   assert.equal(step.ok, false);
   assert.equal(b.rsiBatch?.ok, false);
-  assert.equal(b.rsiBatch?.ref, a.id + "#" + ref);
+  assert.equal(b.rsiBatch?.ref, a.id + "/messages/" + ref);
   assert.equal(b.status, "queued");
   assert.equal(a.status, "running");
   assert.equal(b.rsiParked, undefined);

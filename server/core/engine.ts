@@ -3934,7 +3934,16 @@ export class Engine {
         const emptyRecoveryHint = session.phaseRole
           ? "[运行提示：上一段生成未返回正文或工具调用，不能算完成。请继续执行本阶段委派任务中尚未完成的必要工具调用与核验；已执行的操作以历史工具结果为准，不得重放；仅当全部目标完成或遇到真实阻塞需以 [BLOCKED] 交回时再汇报结论。]"
           : "[运行提示：上一段生成未返回正文或工具调用，不能算完成。根据原始授权继续：回复用户，或调用尚未执行且必要的工具；已执行的操作以历史工具结果为准，不得重放。]";
-        for (let attempt = 0; attempt <= 5; attempt++) {
+        const rsiPlan = tools.rsiMode === "chat" && dmHumanSeq && dmHumanSeq === dmTurnUserSeq &&
+          !dmTurnTaskIds.size && !dmCreatedIds.size && !wrapUpTurn && await tools.context.retirementUnchanged(historyGeneration)
+          ? await tools.acceptRsiRequest(dmHumanSeq) : undefined;
+        if (rsiPlan) {
+          dmCreatedIds.add(rsiPlan.id);
+          mayHaveActed = true;
+          reply = { role: "assistant", text: "已记下这条持续委托。我会按你指定的范围找活，逐项核验后交付。可随时在 BOT 设置里关闭 RSI 暂停。" };
+          emit("message_start", { scene: session.scene });
+        }
+        for (let attempt = 0; !rsiPlan && attempt <= 5; attempt++) {
           emit("message_start", {
             model: model.selection,
             scene: session.scene,

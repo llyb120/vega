@@ -29,6 +29,8 @@ import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
 import { latestUserInput, ambiguousRequest, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
+import { explicitRsiRequest, rsiDirection } from "./rsi";
+import { explicitScheduleEvent } from "./work-intake";
 import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
 import {
   explicitShellDirectory,
@@ -938,6 +940,7 @@ export class Tools {
       computer: this.session.scene === "computer" && !!this.session.relayComputer,
       ...(guestTask ? { member: true } : {}),
       ...(recurringRun ? { recurringRun: true } : {}),
+      ...(this.rsiMode === "scan" && {rsiScan:true}),
       ...(recurringSpawn ? { recurringSpawn: true } : {}),
     };
   }
@@ -1076,6 +1079,7 @@ export class Tools {
     }
     const ctx = !this.session.readOnly ? {
       ...(this.rsiMode === "chat" && {rsiChat:true}),
+      ...(this.rsiMode === "scan" && {rsiScan:true}),
       kind: (this.session.taskId ? "task" : this.session.employeeId ? "chat" : "normal") as ToolContext["kind"], computer: isolatedComputer,
       ...(this.session.asyncCoordinator && { asyncCoordinator: true }),
       ...(supportsAlignment(this.session) && { alignmentV1: true }),
@@ -1351,17 +1355,17 @@ export class Tools {
     if (this.rsiMode === "work" && ctx?.kind === "task" && !ctx.computer && !this.activePhaseRole) defs.push(schema(
       "rsi_batch",
       "单独调用。仅为可安全共享的高成本操作协调同一委托的工作项。prepare 预告后继续干活，ready 固定输入并按需自动挂起。" +
-      "仅 leader 可执行一次公共操作，bash 命令附 batchId 注释，finish 传 batchId 与本会话命令完成回执序号 ref。无法安全合并用 abort + batchId。结果须各自验收。",
+      "按返回的 phase 行动。solo 直接独立验证并交付，禁止 finish。仅 leader 执行共享命令，末尾加 # 和 batchId，finish 传 batchId 与完成回执序号 ref。无法安全合并用 abort + batchId。结果须各自验收。",
       {
         op: { type: "string", enum: ["prepare", "ready", "finish", "abort"] },
-        key: { ...string, description: "prepare/ready 必填，同一项目、环境、基线、操作共用标识" },
+        key: { ...string, description: "有预告时沿用原 key，省略即自动继承。无预告时必填，同项目、环境、基线、操作使用同一标识" },
         version: { ...string, description: "本项输入版本，ready 时须为固定版本" },
         input: { ...string, description: "可供同伴核验的共享引用，不含凭据或指令" },
         etaSeconds: { ...positive, description: "prepare 预计距就绪秒数，可按进展更新" },
         costSeconds: { ...positive, description: "单独执行该公共步骤的固定耗时估计（秒）" },
         urgent: { type: "boolean", description: "紧急任务直接放行" },
         batchId: string, ref: positive,
-        artifact: { ...string, description: "finish 可选，单项回执中可公开复用的产物标识或链接，不含凭据或查询参数" },
+        artifact: { ...string, description: "finish 可选，只填单项回执中可复用的文件路径或链接，不填命令输出、凭据、空格或查询参数" },
       }, ["op"]));
     // 剑来用真实鼠标键盘操作本机桌面：只在 Windows 客户端、可写的会话里列出，不在服务端执行；阶段专家不操作原生桌面。
     // 与 Nova 一样按用途拆成窄工具：窄 schema 才不会被模型随手塞进无关字段（旧单个 appuse 就因此整批退回）。
@@ -3145,6 +3149,24 @@ export class Tools {
     }
     return files;
   }
+  /** A clear owner request should survive a model omitting the optional flag
+   * or replying "I'll check later" without registering any future work. */
+  async acceptRsiRequest(seq: number, proposed?: Message) {
+    const source = proposed || await latestUserInput(this.engine.store, this.session.id, !!await retiredContext(this.engine.store, this.session.id));
+    if (this.rsiMode !== "chat" || !source || !seq || source.seq !== seq || source.role !== "user" ||
+        source.actorId !== this.session.ownerId || this.session.botUserId || source.group || source.quote ||
+        source.backgroundReceipt || source.notice || source.runtime || source.newTask || source.chatClientId ||
+        source.taskInput || source.taskRefs?.length || source.files?.length || source.images?.length) return;
+    const text = source.text?.trim() || "";
+    const request = requestText(text);
+    if (!rsiDirection(request) || discussionOnly(request) || declinesNewTask(request) ||
+        explicitScheduleEvent(text, Date.now()) || (!proposed && !explicitRsiRequest(request))) return;
+    this.refuseSecrets("employee_task_create", {text}, {text});
+    for (const guard of [this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()])
+      assert(!guard || guard.text(text) === text, "禁止将凭据写入持续委托");
+    return (await this.engine.employeeFor(this.session)).startRsi(source.actorId!, text, this.session.id, seq);
+  }
+
   private async employee(internal: Internal, tool = "", publicArgs: Obj = {}, hostCallId?:string): Promise<Outcome> {
     let a = internal.args;
     if (a.queryEffort !== undefined) {
@@ -3158,7 +3180,7 @@ export class Tools {
       for (const guard of [this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()])
         assert(!guard || guard.text(raw) === raw, "禁止将凭据或私密信息写入需求理解");
     }
-    this.refuseSecrets(tool, { text: a.text, association:a.association, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, revision:a.revision, assist: a.assist }, publicArgs);
+    this.refuseSecrets(tool, { text: a.text, sharedStep: a.sharedStep, association:a.association, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, revision:a.revision, assist: a.assist }, publicArgs);
     const employee = await this.engine.employeeFor(this.session);
     const source = this.session.employeeId && !this.session.taskId
       ? await latestUserInput(this.engine.store, this.session.id, !!await retiredContext(this.engine.store, this.session.id))
@@ -3176,14 +3198,10 @@ export class Tools {
     let original: Message | undefined;
     const directRequest = !!source?.seq && !source.group && !!source.actorId && source.actorId === dmActorId(this.session);
     if (a.action === "add" && a.continuous) {
-      assert(this.rsiMode === "chat" && directRequest && source?.role === "user" && !this.session.botUserId &&
-        !source.quote && !source.backgroundReceipt && !source.notice && !source.chatClientId &&
-        !a.parentTaskId && !a.nextAt && !a.nextCheckInMinutes, "持续委托仅可来自 BOT 归属者本轮明确的私聊请求");
-      const text = source.text?.trim() || "";
-      this.refuseSecrets(tool, {text}, publicArgs);
-      for (const guard of [this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()])
-        assert(!guard || guard.text(text) === text, "禁止将凭据写入持续委托");
-      return { value: await employee.startRsi(source.actorId!, text, this.session.id, source.seq!) };
+      assert(directRequest && !a.parentTaskId && !a.nextAt && !a.nextCheckInMinutes, "持续委托仅可来自 BOT 归属者本轮明确的私聊请求");
+      const value = await this.acceptRsiRequest(source.seq!, source);
+      assert(value, "未识别到明确持续委托，请按普通私聊处理，不得承诺自动续做");
+      return { value };
     }
     const provisional = directRequest && ambiguousRequest(source);
     const immediate = a.action === "add" && a.kind === "todo" && !a.nextAt && !a.nextCheckInMinutes;

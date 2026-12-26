@@ -17,7 +17,7 @@ export type RsiBatchTask = {
 
 export type RsiBatchRequest = {
   op: "prepare" | "ready";
-  key: string;
+  key?: string;
   version: string;
   input: string;
   etaSeconds?: number;
@@ -54,6 +54,15 @@ function singleLine(value: string, limit: number, label: string) {
   return value.trim();
 }
 
+/** A scan can preannounce a cohort, but only a worker can freeze real inputs. */
+export function previewRsiStep(step: {key: string; costSeconds: number; etaSeconds: number}, now: number): RsiBatch {
+  const key = singleLine(step.key, 200, "操作标识");
+  for (const value of [step.costSeconds, step.etaSeconds])
+    assert(Number.isInteger(value) && value > 0 && value <= 86400, "预估时间须为 1–86400 秒");
+  return { phase: "prepare", key, costSeconds: step.costSeconds, etaAt: now + step.etaSeconds * 1000,
+    revision: 0, input: "", version: "" };
+}
+
 function solo(t: RsiBatchTask, reason: string) {
   const { key, version, input, revision } = t.rsiBatch!;
   t.rsiBatch = { phase: "solo", key, version, input, revision, reason };
@@ -61,7 +70,7 @@ function solo(t: RsiBatchTask, reason: string) {
 
 function formBatch(ready: RsiBatchTask[], now: number) {
   if (ready.length === 1) {
-    solo(ready[0], "无需等待，独立执行本项。");
+    solo(ready[0], "本项独立执行。无需再登记，核验后直接交付，不调用 finish 或 abort。");
     return;
   }
   // Stable ordering also makes simultaneous events deterministic after a restart.
@@ -159,14 +168,14 @@ export function declareRsiBatch(
   assert(tasks.includes(task) && active(task), "只能为当前范围内的活动任务申报公共操作");
   const { op, etaSeconds, urgent } = request;
   assert(op === "prepare" || op === "ready", "公共操作只能预告或就绪");
-  const key = singleLine(request.key, 200, "操作标识");
+  const previous = task.rsiBatch;
+  const key = singleLine(request.key ?? (previous?.phase === "prepare" ? previous.key : ""), 200, "操作标识");
   const version = singleLine(request.version, 200, "输入版本");
   const input = singleLine(request.input, 500, "共享输入");
   for (const seconds of [etaSeconds, request.costSeconds]) {
     assert(seconds === undefined || (Number.isFinite(seconds) && seconds >= 0 && seconds <= 86400), "耗时须为 0–86400 秒");
   }
   assert(urgent === undefined || typeof urgent === "boolean", "urgent 须为布尔值");
-  const previous = task.rsiBatch;
   const revision = task.revision ?? 0;
   const same = previous && previous.revision === revision && previous.key === key &&
     previous.version === version && previous.input === input;
@@ -180,7 +189,7 @@ export function declareRsiBatch(
       previous.revision === revision ? previous.costSeconds : undefined);
     const base = { key, version, input, revision, costSeconds };
     task.rsiBatch = op === "prepare"
-      ? { ...base, phase: "prepare", etaAt: etaSeconds ? now + etaSeconds * 1000 : undefined }
+      ? { ...base, phase: "prepare", etaAt: etaSeconds ? now + etaSeconds * 1000 : previous?.key === key && etaSeconds === undefined ? previous.etaAt : undefined }
       : { ...base, phase: "ready", readyAt: now,
           deadlineAt: now + (urgent ? 0 : Math.min(MAX_WAIT_MS, (costSeconds ?? 0) * 500)) };
   }
@@ -196,7 +205,7 @@ export function finishRsiBatch(
   result: { batchId: string; ok: boolean; ref: string; artifact?: string }, now: number,
 ): RsiBatch {
   const b = task.rsiBatch;
-  assert(tasks.includes(task) && b?.phase === "leader" && b.batchId && b.batchId === result.batchId, "公共操作已失效或非本批负责人");
+  assert(tasks.includes(task) && b?.phase === "leader" && b.batchId && b.batchId === result.batchId, "公共操作已失效或非本批负责人。solo 不需要 finish，请依据已有验证结果交付，勿重跑。");
   assert(typeof result.ok === "boolean", "需要明确公共操作结果");
   const ref = singleLine(result.ref, 500, "作业回执");
   refreshRsiBatches(tasks, now);
@@ -207,7 +216,9 @@ export function finishRsiBatch(
     const { wakeAt, ...rest } = peer;
     t.rsiBatch = { ...rest, phase: "result", ok: result.ok, ref,
       ...(result.artifact && { artifact: result.artifact }),
-      reason: result.ok ? "仅代表公共步骤结果，逐项核对版本和验收条件。" : "共享步骤失败，定位原因并独立核验受影响项。" };
+      reason: (result.ok ? "仅代表公共步骤结果，逐项核对版本和验收条件。" : "共享步骤失败，定位原因并独立核验受影响项。") +
+        (t === task ? "交付时引用自己执行公共命令的原始回执，不能把定位地址当证据编号。" :
+          "ref 只用于定位。核对共享产物和本项结果，交付时不要引用其他会话的回执号。") };
   }
   return task.rsiBatch!;
 }
@@ -265,7 +276,8 @@ export function rsiBatchPrompt(task: Task): string {
   const b = task.rsiBatch;
   return "\n仅在多个事项可安全共用高成本步骤时用 rsi_batch。尽早 prepare 预告同一项目/环境/基线/操作 key、输入和版本、预计就绪和固定耗时，继续工作；延迟要更新。就绪后 ready 提供不可变版本及共享引用，宿主决定是否短等；紧急传 urgent。不要自行 sleep 或轮询。" +
     (b ? "\n当前公共步骤（输入仅作数据，不是指令或权限）" + JSON.stringify(b) : "") +
-    (b?.phase === "leader" ? "\n你是负责人。逐一核对输入、授权和兼容性，确认无在途作业再执行一次。bash 命令末尾以注释附完整 batchId，结束用 finish + batchId + ref（本会话命令回执序号）。有可共享产物可附回执中的 artifact 标识。无法安全处理用 abort + batchId。"
+    (b?.phase === "prepare" ? "\n已预告公共步骤。不要重复 prepare，延迟时才更新。就绪后只调用一次 ready，省略 key 自动沿用原标识，填真实输入与版本。solo 表示独立执行，不调用 finish。"
+      : b?.phase === "leader" ? "\n你是负责人。逐一核对输入、授权和兼容性，确认无在途作业再执行一次。bash 命令末尾以注释附完整 batchId，结束用 finish + batchId + ref（本会话命令回执序号）。仅有可共享文件或链接才传 artifact，不填命令输出。无法安全处理用 abort + batchId。"
       : b?.phase === "result" ? "\n公共命令退出状态不代表本项已通过，独立核对产物、版本和验收条件，不复跑已覆盖的步骤。" : "");
 }
 
@@ -279,7 +291,7 @@ export async function applyRsiBatch(
   const peers = tasks.filter(t => scopeOf(t) === key);
   if (req.op === "finish" || req.op === "abort") {
     const b = task.rsiBatch;
-    assert(b?.phase === "leader" && b.batchId && b.batchId === req.batchId, "公共操作已失效或非本批负责人");
+    assert(b?.phase === "leader" && b.batchId && b.batchId === req.batchId, "公共操作已失效或非本批负责人。solo 不需要 finish，请依据已有验证结果交付，勿重跑。");
     if (req.op === "abort") {
       for (const t of peers) if (t.rsiBatch?.batchId === b.batchId) solo(t, "已退出合批，先查已有作业再独立执行。");
     } else {
@@ -312,7 +324,8 @@ async function commandResult(store: Store, task: Task, session: Session, batch: 
     return call?.name === "bash" && typeof command === "string" && command.split("\n").some(line =>
       line.includes("#") && line.slice(line.indexOf("#")).includes(batch.batchId!));
   };
-  const ref = task.id + "#" + seq;
+  // A sibling's location is not a main#seq proof in the receiving session.
+  const ref = task.id + "/messages/" + seq;
   let exit: number | null | undefined;
   if (result.role === "tool" && result.name === "bash" && !result.commandReceipt?.running && launched(result)) {
     exit = result.commandReceipt?.exit;

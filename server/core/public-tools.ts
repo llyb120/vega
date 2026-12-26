@@ -134,6 +134,7 @@ export const MEMORY_COMMANDS = ["confirm", "merge", "keep", "archive", "restore"
 
 export type ToolContext = {
   rsiChat?: boolean;
+  rsiScan?: boolean;
   /** normal: user session; chat: employee chat; task: employee task (main or computer side). */
   kind: "normal" | "chat" | "task";
   asyncCoordinator?: boolean;
@@ -205,6 +206,15 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       runAt: beijing("开始时间；省略立即排队"), delayMinutes: delayMinutes("多久后开始"),
       profile,
       workKind: str("按本次最终交付目标填写（与 profile 模型无关）：实际开发/修复/构建测试/工程验收/代码审查用 coding；简单查文件、业务数据调研、撰写报告、纯 UI 视觉精调/样式微调或仅调研产出代码改动方案而不实施用 general（后者产出改动方案时仍由规划器参与，不触发代码实现验收；UI 视觉精调在阶段内自闭合）。", { enum: ["coding", "general"] }),
+    };
+    if (ctx.rsiScan) createProps.sharedStep = {
+      type: "object", additionalProperties: false, required: ["key", "costSeconds", "etaSeconds"],
+      description: "多项可共用同一昂贵操作时必填。共用完全相同的 key，分别估计各项何时就绪。仅登记意向，不会触发构建。",
+      properties: {
+        key: str("项目/环境/基线/操作共同标识", { minLength: 1, maxLength: 200 }),
+        costSeconds: { type: "integer", minimum: 1, maximum: 86400, description: "单独执行公共操作预计耗时（秒）" },
+        etaSeconds: { type: "integer", minimum: 1, maximum: 86400, description: "本项预计还需多少秒可就绪" },
+      },
     };
     if (ctx.rsiChat) createProps.continuous = {
       type: "boolean", description: "仅当归属者明确委托持续找活、反复处理新事项时设为 true。以本条用户原文为范围，系统管理节奏。单次请求、讨论、指定时刻或周期的定时任务不传。",
@@ -600,7 +610,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         if (typeof a.dedupeKey !== "string" || !a.dedupeKey.trim())
           throw new ArgumentError("周期定时执行中派发独立任务必须提供业务唯一 dedupeKey");
       }
-      return employee(defined({ action: "add", kind: "todo", text: a.instructions, continuous: a.continuous, title: a.title, chainTitle: a.chainTitle, key: a.dedupeKey, requestItem: a.requestItem, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile, workKind: a.workKind }));
+      return employee(defined({ action: "add", kind: "todo", text: a.instructions, continuous: a.continuous, sharedStep: ctx.rsiScan ? a.sharedStep : undefined, title: a.title, chainTitle: a.chainTitle, key: a.dedupeKey, requestItem: a.requestItem, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile, workKind: a.workKind }));
     case "employee_task_manage": {
       const r = a.request, id = a.taskId;
       switch (r.command) {

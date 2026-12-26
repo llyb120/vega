@@ -28,7 +28,7 @@ test("RSI owner DM stores original scope, cannot invent or duplicate a loop, and
   const chat = await employee.chat("owner");
   const set = (rsiEnabled: boolean) => employee.control({ action: "settings", rsiEnabled }, undefined, true, undefined, { source: "ui_control", actorId: "owner" });
   let count = 0;
-  async function request(text: string, continuous: boolean, enabled = true) {
+  async function request(text: string, continuous: boolean, enabled = true, automatic = false) {
     let called = false, exposed = false;
     engine.providers.chat = async (_model, _system, _history, tools) => {
       if (called) return { role:"assistant", text:"操作结束。" } as any;
@@ -41,25 +41,29 @@ test("RSI owner DM stores original scope, cannot invent or duplicate a loop, and
       ] } as any;
     };
     await engine.run(chat.id, { role:"user", text, actorId:"owner" });
-    assert.equal(exposed, enabled);
+    assert.equal(called, !automatic);
+    if (!automatic) assert.equal(exposed, enabled);
     return (await employee.state()).tasks;
   }
   const goal = "持续从文档项目的待校对清单找活，完成一项后继续，只产出校对建议";
   assert.equal((await request(goal, true, false)).length, 0);
   await set(true);
   assert.equal((await employee.state()).tasks.length, 0);
-  for (const text of ["介绍一下 RSI 指标", "给文档项目添加持续集成", "停止从待办清单找活"])
+  for (const text of ["介绍一下 RSI 指标", "给文档项目添加持续集成", "停止从待办清单找活", "一直在报错，请帮我诊断一下", "如何持续从项目找活？", "解释“持续从文档中找活”"])
     assert.equal((await request(text, true)).length, 0);
-  const [plan] = await request(goal, true);
+  const [plan] = await request(goal, false, true, true);
   assert.equal(plan?.rsi?.kind, "plan");
   assert.equal(plan.rsi.source, "chat");
   assert.equal(plan.text, goal);
-  assert.equal((await request(goal, true)).length, 1);
+  assert.equal((await request(goal, false, true, true)).length, 1);
   const tasks = await request("独立整理一篇实验报告", false);
   assert.equal(tasks.length, 2);
   assert.equal(tasks[1].rsi, undefined);
+  const proposed = await request("文档来源 B 也需要长期跟进并校对", true);
+  assert.equal(proposed.length, 3);
+  assert.equal(proposed[2].text, "文档来源 B 也需要长期跟进并校对");
   await set(false);
-  assert.equal((await request("持续检查另一个来源", true, false)).length, 2);
+  assert.equal((await request("持续检查另一个来源", true, false)).length, 3);
 });
 
 test("a live scan can dispatch via the engine, without shell, mutations or direct delivery", async t => {
@@ -72,7 +76,8 @@ test("a live scan can dispatch via the engine, without shell, mutations or direc
     if (scanTools.length) return { role: "assistant", text: "已派发。" } as any;
     scanTools = tools.map(d => d.name);
     return { role: "assistant", text: "", calls: [
-      { id:"dispatch", name:"employee_task_create", arguments:{ instructions:"整理文档 A", dedupeKey:"docs/A" } },
+      { id:"dispatch", name:"employee_task_create", arguments:{ instructions:"整理文档 A", dedupeKey:"docs/A",
+        sharedStep:{ key:"docs/review", etaSeconds:60, costSeconds:180 } } },
     ] } as any;
   };
   await employee.tick();
@@ -81,5 +86,8 @@ test("a live scan can dispatch via the engine, without shell, mutations or direc
   assert.ok(scanTools.includes("employee_task_create"), JSON.stringify(tasks.map(t => [t.status,t.result])));
   for (const key of ["write","edit","bash","task_complete","employee_task_manage","rsi_batch"]) assert.ok(!scanTools.includes(key));
   assert.equal(tasks.filter(t => t.rsi?.item === "docs/A").length, 1);
+  const preview = tasks.find(t => t.rsi?.item === "docs/A")?.rsiBatch;
+  assert.equal(preview?.phase, "prepare");
+  assert.equal(preview?.key, "docs/review");
   assert.equal(tasks.find(t => t.rsi?.kind === "scan")?.silent, true);
 });

@@ -191,22 +191,20 @@ test("two RSI workers release slots for a shared build, resume after restart and
   const f = await fixture(t);
   await f.toggle(true);
   f.onTurn(async task => {
-    for (const key of ["A", "B"]) await f.bot.execute(task.id, item(key));
+    for (const key of ["A", "B"]) await f.bot.execute(task.id, {
+      ...item(key), sharedStep: {key:"project/build", etaSeconds:30, costSeconds:480},
+    });
+    assert.equal((await f.bot.execute(task.id, {action:"list", key:"B"})).value.taskCount, 1);
   });
   await f.tick(await f.due());
 
-  // Let B prepare before A becomes ready. A goes first and must be resumed as
-  // the leader even when the process restarts before it executes the build.
-  let releaseA = () => {}, releaseB = () => {};
-  const preparedB = new Promise<void>(resolve => { releaseA = resolve; });
+  // The scan preannounced both tasks. A can park before B runs a single tool.
+  let releaseB = () => {};
   const readyA = new Promise<void>(resolve => { releaseB = resolve; });
   f.onTurn(async task => {
     const a = task.rsi?.item === "A";
-    const req = { key: "project/build", version: task.id, input: "commit-" + task.id, costSeconds: 480 };
-    if (a) await preparedB;
-    else {
-      try { await f.bot.rsiBatch(task.id, task.workSession!, { ...req, op: "prepare", etaSeconds: 30 }); }
-      finally { releaseA(); }
+    const req = { version: task.id, input: "commit-" + task.id };
+    if (!a) {
       await readyA;
       t.mock.timers.setTime(Date.now() + 1000);
     }

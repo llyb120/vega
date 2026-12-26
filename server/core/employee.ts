@@ -79,7 +79,7 @@ import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-
 import type { GitGuardKind } from "./shell-policy";
 import type { MemoryAuditor } from "./memory-audit";
 import { refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, type Rsi } from "./rsi";
-import { applyRsiBatch, syncRsiGroups, rsiBatchPrompt, type RsiBatch } from "./rsi-batch";
+import { applyRsiBatch, previewRsiStep, syncRsiGroups, rsiBatchPrompt, type RsiBatch } from "./rsi-batch";
 import { loadRows, loadTaskRows, baseRecord, saveRows } from "./employee-rows";
 import { deleteEmployeeSoul, initEmployeeSoul, observeTaskOutcome } from "./soul";
 import { assertNameFree } from "./names";
@@ -6227,7 +6227,7 @@ export class Employee {
               const matched = s.tasks.filter((item) => {
                 if (scopeGroupId && item.group?.groupId !== scopeGroupId) return false;
                 if (!scope(item)) return false;
-                if (a.key && item.key !== a.key) return false;
+                if (a.key && item.key !== a.key && !(t?.rsi && item.rsi?.planId === t.rsi.planId && item.rsi.item === a.key)) return false;
                 if (templateFilter) {
                   if (item.scheduleTemplateId !== templateFilter) return false;
                   if (!includeSilent && item.silent && item.status === "done") return false;
@@ -6424,6 +6424,7 @@ export class Employee {
               });
               const task: Task = {
                 id: taskId,
+                ...(rsi && a.sharedStep && { rsiBatch: previewRsiStep(a.sharedStep, now) }),
                 ...(rsi && { rsi: { kind: "work" as const, source: rsi.source, planId: rsi.planId, item }, proactive: true }),
                 creatorId: t ? taskCreator(t, s.ownerId) : execOpts?.actorId || s.ownerId,
                 tag: t ? t.tag : execOpts?.taskTag ?? (targetGroup ? undefined : await configuredBotTag(this.store, s)),
