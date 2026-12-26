@@ -20,21 +20,23 @@ const unavailable = computed(() => {
       <strong>证据链覆盖率</strong>
       <span v-if="display.denominator">{{ display.scope === "registered" ? "仅统计已登记的" : "共" }} {{ display.denominator }} 项要求</span>
     </header>
-    <div v-if="display.denominator" class="coverage-rates">
-      <div v-for="rate in rates" :key="rate.key" class="coverage-rate" :data-rate="rate.key">
-        <span>{{ rate.label }}</span>
-        <span class="coverage-rate-track" aria-hidden="true"><i :style="{ width: rate.value.percent + '%' }"></i></span>
-        <span class="fraction">{{ rate.value.fraction }}</span>
-        <strong>{{ rate.value.percent }}%</strong>
-      </div>
+    <div class="coverage-rates">
+      <p v-if="!display.denominator" class="coverage-unavailable">{{ unavailable }}</p>
+      <template v-else>
+        <div v-for="rate in rates" :key="rate.key" class="coverage-rate" :data-rate="rate.key">
+          <span>{{ rate.label }}</span>
+          <span class="coverage-rate-track" aria-hidden="true"><i :style="{ width: rate.value.percent + '%' }"></i></span>
+          <span class="fraction">{{ rate.value.fraction }}</span>
+          <strong>{{ rate.value.percent }}%</strong>
+        </div>
+      </template>
     </div>
-    <p v-else class="coverage-unavailable">{{ unavailable }}</p>
     <p v-if="display.associationMetrics && display.sourceAssociationCount !== null" class="coverage-sources">
       <Icon name="file-text" :size="14" />{{ display.sourceAssociationCount }} 项引用原始来源，{{ display.toolOutputAssociationCount }} 项引用工具输出。<template v-if="display.sourceAssociationCount && display.toolOutputAssociationCount">两者可能重合。</template>
     </p>
     <p class="coverage-note">
       <template v-if="display.denominator">检查失败也算有结果。{{ display.associationMetrics ? "只引用原文的项目可能无法自动核对。" : "" }}比例不代表报告准确率。</template>
-      <template v-if="!hideSemantic">结论未经独立复核。</template>
+      <template v-if="!hideSemantic">本版未进行语义复核。</template>
     </p>
   </section>
 </template>

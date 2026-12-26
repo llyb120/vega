@@ -160,15 +160,17 @@ test("historical draft remains readable but retired; current host facts and orig
         check(facts && facts.textContent.includes('未进行语义复核'),'host details missing explicit status');
         check(document.querySelector('#detail .result-box')?.innerText.trim().startsWith('本轮真实结论。'),'task outcome must show the real conclusion before host facts: '+document.querySelector('#detail .result-box')?.innerText.slice(0,120));
         if(!facts.open){facts.querySelector('summary').click();await settle();}
-        check(facts.textContent.includes('不是全部潜在要求') && facts.textContent.includes('无法确定') && facts.textContent.includes('未知事实须保留'),'host scope/unknown facts dishonestly hidden');
+        check(facts.innerText.includes('仅统计已登记的 2 项要求') && facts.textContent.includes('可能还有未登记项') && facts.textContent.includes('无法确定') && facts.textContent.includes('未知事实须保留'),'host scope/unknown facts dishonestly hidden');
         check(document.querySelector('#work [data-task-id="t1"]')?.textContent.includes('未进行语义复核'),'work host status missing');
-        facts.querySelector('button').click();await settle();
+        const sourceButton=()=>facts.querySelector('.proof-conclusion .proof-source');
+        check(sourceButton()?.getAttribute('aria-label')==='查看原始回执','missing original source action');
+        sourceButton().click();await settle();
         check(facts.textContent.includes('SYNTHETIC ORIGINAL'),'source was not rendered');
         check(reads.some(p=>p.endsWith('/delivery-versions/v1/proof?ref=proof-v1&offset=0')),'wrong proof version URL');
         [...facts.querySelectorAll('button')].find(b=>b.textContent.includes('读取下一段')).click();await settle();
         check(facts.textContent.includes('SYNTHETIC ORIGINAL SECOND'),'paging did not retain authorized source');
-        facts.querySelector('button').click();await settle();proofAllowed=false;
-        facts.querySelector('button').click();await settle();
+        sourceButton().click();await settle();proofAllowed=false;
+        sourceButton().click();await settle();
         check(!facts.textContent.includes('SYNTHETIC ORIGINAL') && facts.textContent.includes('当前无权查看'),'revoked source access still shown');
         task.value={...task.value,hostAcceptance:{...host,digest:'another-version',facts:[]},deliveryVersions:[{...state(),hostAcceptance:{...host,digest:'another-version',facts:[]}}]};await settle();
         check(!document.querySelector('#detail .host-facts').textContent.includes('SYNTHETIC ORIGINAL'),'old source page leaked across version changes');
