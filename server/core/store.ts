@@ -1806,6 +1806,59 @@ export class Store {
       FROM messages WHERE session=? AND seq<=? AND (${role} IN ('tool','user') AND ${verdict} IN ('planned','reviewed','gaps')
         OR ${role}='tool' AND ${this.json("$.name")}='task_complete' AND ${reviews} IS NOT NULL) ORDER BY seq DESC LIMIT ?`, key, through, limit);
   }
+  /** Task-performance diagnostics: bounded host metadata only. The caller
+   * validates task/account/frame first. IDs below are internal join keys, not
+   * part of the public response. Never select transcript/payload/model names. */
+  async performanceRows(session: string, after: number, through: number, limit: number) {
+    const fields = ["role","at","runtime","error","codingGate","historicalRead","retiredContextReceipt",
+      "name","callId","diagnostics.modelElapsedMs","diagnostics.attempts","diagnostics.emptyRetries","diagnostics.retryLatencyMs",
+      "phaseWork.id","phaseWork.phase.seq","phaseWork.phase.callId","phaseWork.stage","phaseWork.queueMs","phaseWork.runMs"];
+    const aliases = ["role","at","runtime","error","codingGate","historicalRead","retired","name","callId","modelElapsedMs","attempts","emptyRetries","retryLatencyMs",
+      "workId","phaseSeq","phaseCallId","stage","queueMs","runMs"];
+    const projections = fields.map((field,i) => {
+      const expr=this.json("$."+field);
+      // Provider IDs can include arbitrary opaque data. An oversized key
+      // cannot be correlated safely, so report it as unavailable.
+      return ["role","runtime","name","callId","workId","phaseCallId","stage"].includes(aliases[i])
+        ? `CASE WHEN LENGTH(${expr})<=512 THEN ${expr} END AS ${aliases[i]}`
+        : `${expr} AS ${aliases[i]}`;
+    });
+    const callFields = Array.from({length:8},(_,i)=>["id","name"].map(field=>{
+      const path=`$.calls[${i}].${field}`;
+      const expr=this.db.dialect==="sqlite"?`json_extract(data,'${path}')`:`JSON_UNQUOTE(JSON_EXTRACT(data,'${path}'))`;
+      return `CASE WHEN LENGTH(${expr})<=512 THEN ${expr} END AS call${i}${field}`;
+    })).flat();
+    return this.all(`SELECT seq,${projections.join(",")},${callFields.join(",")},
+      ${this.jsonLength("$.calls")} AS callCount,CASE WHEN ${this.json("$.model")} IS NOT NULL THEN 1 ELSE 0 END AS hasModel
+      FROM messages WHERE session=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?`,session,after,through,limit);
+  }
+  async performanceStageSessions(root: string, limit: number): Promise<Session[]> {
+    const rows = await this.all("SELECT data FROM sessions WHERE source=? ORDER BY id LIMIT ?",root,limit);
+    return rows.map(row=>JSON.parse(row.data) as Session);
+  }
+  async performanceAdvisorLinks(root: string, limit: number) {
+    return this.all(`SELECT ${this.json("$.sessionId")} AS sessionId,${this.json("$.startMsgSeq")} AS startMsgSeq,
+      ${this.json("$.anchor")} AS anchor,${this.json("$.role")} AS role
+      FROM objects WHERE kind=? ORDER BY id LIMIT ?`,"flow-call:"+root,limit);
+  }
+  async performanceRuns(employee: string, task: string, session: string, limit: number) {
+    return this.all(`SELECT ${this.json("$.at")} AS at,${this.json("$.ended")} AS ended
+      FROM employee_runs WHERE employee=? AND task=? AND ${this.json("$.session") }=? ORDER BY id LIMIT ?`,employee,task,session,limit);
+  }
+  async performanceUsage(user: string, employee: string, task: string, sessions: readonly string[], from: number, through: number, limit: number) {
+    if(!sessions.length)return [];
+    const fields=["session","requestId","outcome","usageComplete","input","output","cacheRead","cacheWrite","total"];
+    return this.all(`SELECT at,${fields.map(field=>`${this.json("$."+field)} AS ${field}`).join(",")}
+      FROM token_usage WHERE user=? AND employee=? AND task=? AND at>=? AND at<=?
+      AND ${this.json("$.session")} IN (${sessions.map(()=>"?").join(",")}) ORDER BY at,id LIMIT ?`,
+      user,employee,task,from,through,...sessions,limit);
+  }
+  async performanceNotice(session: string, noticeId: string) {
+    return this.one(`SELECT ${this.json("$.at")} AS at,${this.json("$.updatedAt")} AS updatedAt,
+      ${this.json("$.topicTaskId")} AS taskId,${this.json("$.deliveryVersion.id")} AS versionId,
+      ${this.json("$.delivery")} AS delivery,${this.json("$.conclusion")} AS conclusion
+      FROM messages WHERE session=? AND actor='$task-notice' AND client=?`,session,noticeId);
+  }
   /** Indexed run range; never materialize private reasoning, tool payloads, or image/opaque blobs. */
   async diagnosticAdvisorRows(session: string, start: number, end: number, limit: number, chars: number) {
     const role = this.json("$.role"), text = this.json("$.text");

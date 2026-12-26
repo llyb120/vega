@@ -79,6 +79,7 @@ jobs:
           tests/audit-text-protocol.test.ts
           tests/receipt-first-audit.test.ts
           tests/task-requirements.test.ts
+          tests/task-performance.test.ts
           tests/adaptive-review-ui-projection.test.ts
           tests/adaptive-review-browser.test.ts
           tests/v1-features-integration.test.ts
@@ -152,6 +153,7 @@ jobs:
         run: |
           export VEGA_CHROME_PATH="$(command -v google-chrome)"
           "$VEGA_CHROME_PATH" --version
+          node --import tsx --test --test-concurrency=1 --test-timeout=90000 --test-name-pattern="real browser_view keyword query" local/extension/vega-chrome/worker.test.mjs
           node --import tsx --test --test-concurrency=1 --test-timeout=90000 \
             tests/mcp-oauth-settings-browser.test.ts \
             tests/mcp-oauth-callback-browser.test.ts \

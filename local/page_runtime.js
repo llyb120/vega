@@ -1,4 +1,4 @@
-// Nova Browser Page Runtime v8 (CDP Isolated World "nova", zero page globals).
+// Nova Browser Page Runtime v9 (CDP Isolated World "nova", zero page globals).
 // Provides:
 //   - Sleek Obsidian Cyber-Blade virtual mouse cursor (appears as soon as a session begins
 //     operating, stays continuously visible across clicks/waits/screenshots/navigations with zero blink,
@@ -10,7 +10,7 @@
 //     + safe blank outsidePoint finder (works in top frame AND nested iframes)
 //   - SPA primary scroll-container detector + guaranteed-effective scroll helper (top frame & iframes)
 (() => {
-  if (globalThis.__novaBrowser?.v === 8) return;
+  if (globalThis.__novaBrowser?.v === 9) return;
 
   const IGNORE = '[data-nova-ignore]';
   const isTop = window.top === window;
@@ -383,7 +383,7 @@
     return compact(hint, 60);
   }
 
-  function elementName(el, rect) {
+  function elementName(el, rect, protectQueryValues = false) {
     const base = rawElementName(el);
     const r = rect || el.getBoundingClientRect();
     if (r.width <= 42 && r.height <= 42 && GENERIC_ICON_RE.test(base)) {
@@ -393,7 +393,8 @@
         if (pr.width > 360 || pr.height > 58) break;
         const inp = p.querySelector('input:not([type=hidden]):not([type=checkbox]):not([type=radio]),textarea');
         if (inp && inp !== el) {
-          const inpHint = compact(inp.getAttribute('placeholder') || inp.getAttribute('aria-label') || inp.value || 'input', 36);
+          const sensitive = protectQueryValues && inp.tagName === 'INPUT' && (inp.type === 'password' || inp.type === 'hidden');
+          const inpHint = compact(inp.getAttribute('placeholder') || inp.getAttribute('aria-label') || (sensitive ? '' : inp.value) || 'input', 36);
           return `${base || 'clear'} (in input: ${inpHint})`;
         }
         const pt = compact(p.innerText || p.textContent || '', 44);
@@ -405,7 +406,7 @@
     return base;
   }
 
-  function focusedInfo() {
+  function focusedInfo(protectQueryValues = false) {
     const el = activeDeep();
     if (!el || el === document.body || el === document.documentElement) return null;
     const isPwd = el.tagName === 'INPUT' && el.type === 'password';
@@ -413,7 +414,7 @@
     return {
       tag: el.tagName.toLowerCase(),
       role: el.getAttribute('role') || undefined,
-      name: elementName(el) || undefined,
+      name: elementName(el, undefined, protectQueryValues) || undefined,
       editable: isEditable(el),
       value: rawVal === undefined ? undefined : (isPwd ? '***' : compact(rawVal, 120)),
     };
@@ -460,16 +461,21 @@
     };
   }
 
-  function collectRoots() {
+  function collectRoots(queryStatus) {
     const out = [document];
     const filter = makeElementFilter(null);
     for (let i = 0; i < out.length && out.length < 32; i++) {
       const walker = document.createTreeWalker(out[i], NodeFilter.SHOW_ELEMENT, filter);
       let n, budget = 0;
       while ((n = walker.nextNode()) && ++budget < 4000) {
-        if (n.shadowRoot && !n.hasAttribute?.('data-nova-ignore')) out.push(n.shadowRoot);
+        if (n.shadowRoot && !n.hasAttribute?.('data-nova-ignore')) {
+          if (queryStatus && out.length >= 32) queryStatus.scanLimited = true;
+          else out.push(n.shadowRoot);
+        }
       }
+      if (queryStatus && n) queryStatus.scanLimited = true;
     }
+    if (queryStatus && out.length >= 32) queryStatus.scanLimited = true;
     return out;
   }
 
@@ -1018,6 +1024,149 @@
     };
   }
 
+  // A query is a bounded observation of rendered text, not a search of hidden
+  // HTML, control values or the entire site. Scan before applying the output
+  // budget, so a long unrelated prefix cannot crowd out the requested term.
+  function queryVisibleText(roots, vis, scope, query, maxText, status, viewport) {
+    if (!maxText) {
+      status.textDisabled = true;
+      return '';
+    }
+    const blocked = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION']);
+    const semantic = 'tr,[role=row],li,[role=listitem],p,dt,dd,h1,h2,h3,h4,h5,h6,caption,pre';
+    const groups = [];
+    let scannedChars = 0;
+    let previous;
+    const hiddenCache = new WeakMap();
+    const hidden = el => {
+      if (!el) return false;
+      if (hiddenCache.has(el)) return hiddenCache.get(el);
+      const st = vis.styleOf(el);
+      const value = isIgnored(el) || blocked.has(el.tagName) || el.hidden || el.inert
+        || el.isContentEditable || el.getAttribute?.('aria-hidden') === 'true'
+        || st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse'
+        || parseFloat(st.opacity) <= 0.01 || st.contentVisibility === 'hidden'
+        || (st.clipPath && /inset\(\s*100%|inset\(\s*50%|rect\(\s*0(px)?\s*,\s*0(px)?/i.test(st.clipPath))
+        || (st.clip && /rect\(\s*0(px)?\s*,\s*0(px)?/i.test(st.clip))
+        || hidden(parentOf(el));
+      hiddenCache.set(el, Boolean(value));
+      return Boolean(value);
+    };
+    const blockOf = el => {
+      // Preserve a row/list item as a unit even if its cells use nested spans.
+      let nearest = null;
+      for (let n = el; n && n !== document.body && n !== document.documentElement; n = parentOf(n)) {
+        if (n.matches?.('tr,[role=row],li,[role=listitem]')) return n;
+        if (!nearest && (n.matches?.(semantic) || /^(DIV|SECTION|ARTICLE|TD|TH)$/.test(n.tagName))) nearest = n;
+      }
+      return nearest || el;
+    };
+    scan: for (const root of roots) {
+      previous = null;
+      const start = root === document ? (document.body || document.documentElement) : root;
+      const walker = document.createTreeWalker(start, NodeFilter.SHOW_TEXT);
+      for (let t; (t = walker.nextNode());) {
+        if (status.scannedNodes >= 8000) {
+          status.scanLimited = true;
+          break scan;
+        }
+        status.scannedNodes++;
+        const p = t.parentElement || t.getRootNode()?.host;
+        // Check protected/hidden ancestry before obtaining text.
+        if (!p || hidden(p)) continue;
+        if (scannedChars + t.length > 512 * 1024) {
+          status.scanLimited = true;
+          break scan;
+        }
+        scannedChars += t.length;
+        if (!t.nodeValue?.trim()) continue;
+        const block = blockOf(p);
+        if (!previous || previous.block !== block) {
+          previous = { block, nodes: [], raw: [] };
+          groups.push(previous);
+        }
+        // Inline spans can split a single word; table cells or block
+        // children are separate visual units, so place one separator there.
+        let unit = block;
+        for (let n = p; n && n !== block; n = parentOf(n)) {
+          if (n.matches?.('td,th,[role=cell],[role=gridcell],[role=columnheader],[role=rowheader]')
+              || /^(block|flex|grid|table-cell|list-item|flow-root)$/.test(vis.styleOf(n).display)) {unit = n; break;}
+        }
+        previous.nodes.push([t, p, unit]);
+        previous.raw.push(t.nodeValue.replace(/\s+/g, ' '));
+      }
+    }
+    const range = document.createRange();
+    const intersects = (r, bounds) => r.width > 0 && r.height > 0 && (!bounds
+      || Math.min(r.right, bounds[2]) > Math.max(r.left, bounds[0])
+      && Math.min(r.bottom, bounds[3]) > Math.max(r.top, bounds[1]));
+    const rendered = (t, p) => {
+      if (hidden(p)) return false;
+      let clip = scope === 'viewport' ? vis.ancestorClip(p) : null;
+      if (scope === 'viewport') {
+        if (!clip) return false;
+        clip = [Math.max(clip[0], viewport[0]), Math.max(clip[1], viewport[1]),
+          Math.min(clip[2], viewport[2]), Math.min(clip[3], viewport[3])];
+      }
+      // CSS overflow:hidden/clip does not expose scrollable content even in
+      // loaded-page scope. Normal scroll containers remain searchable in all.
+      for (let n = p; n && n !== document.body && n !== document.documentElement; n = parentOf(n)) {
+        const st = vis.styleOf(n);
+        const x = /^(hidden|clip)$/.test(st.overflowX), y = /^(hidden|clip)$/.test(st.overflowY);
+        if (!x && !y) continue;
+        const r = n.getBoundingClientRect();
+        const c = clip || [-Infinity, -Infinity, Infinity, Infinity];
+        clip = [x ? Math.max(c[0], r.left) : c[0], y ? Math.max(c[1], r.top) : c[1],
+          x ? Math.min(c[2], r.right) : c[2], y ? Math.min(c[3], r.bottom) : c[3]];
+      }
+      range.selectNodeContents(t);
+      const rects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0);
+      if (!rects.some(r => intersects(r, clip))) return false;
+      // Do not return an entire hidden/clipped text node because only one of
+      // its lines intersects the visible region. The previous non-query
+      // observation has intentionally not been changed.
+      if (clip && rects.some(r => r.left < clip[0] - 1 || r.top < clip[1] - 1
+          || r.right > clip[2] + 1 || r.bottom > clip[3] + 1)) {
+        status.scanLimited = true;
+        return false;
+      }
+      return true;
+    };
+    const out = [];
+    let used = 0;
+    for (const group of groups) {
+      // Avoid thousands of range/layout reads for unrelated text. The line
+      // contains actual text nodes (not inferred labels or generated values).
+      let line = '', previousUnit = null;
+      for (let i = 0; i < group.nodes.length; i++) {
+        const unit = group.nodes[i][2];
+        line += (previousUnit && previousUnit !== unit ? ' ' : '') + group.raw[i];
+        previousUnit = unit;
+      }
+      line = line.replace(/\s+/g, ' ').trim();
+      if (!line.toLowerCase().includes(query)) continue;
+      const visibility = group.nodes.map(([t,p]) => rendered(t,p));
+      // Never join across an invisible/clipped chunk and manufacture a
+      // continuous quoted statement. A partial row is not a complete match.
+      if (!visibility.every(Boolean)) {
+        if (visibility.some(Boolean)) status.scanLimited = true;
+        continue;
+      }
+      status.matchedBlocks++;
+      // Do not clip a row/statement in the middle and present the fragment as
+      // a complete source observation. Tell the caller to raise maxTextChars.
+      const need = line.length + (out.length ? 1 : 0);
+      if (used + need > maxText) {
+        status.outputLimited = true;
+        continue;
+      }
+      out.push(line);
+      used += need;
+      status.returnedBlocks++;
+    }
+    return out.join('\n');
+  }
+
   function observe(opts = {}) {
     keepAlive();
     const started = performance.now();
@@ -1029,7 +1178,9 @@
 
     nodes.clear();
     nextId = Number(opts.idOffset) || 0;
-    const allRoots = collectRoots();
+    const queryText = query && opts.queryTextVersion === 1 ? { scope, scannedNodes: 0, matchedBlocks: 0, returnedBlocks: 0,
+      scanLimited: false, outputLimited: false } : null;
+    const allRoots = collectRoots(queryText);
     const vis = createVisHelper(vw, vh);
 
     const seen = new Set();
@@ -1131,7 +1282,7 @@
         if (!isScroll) continue;
       }
 
-      const name = elementName(el, { width: rw, height: rh });
+      const name = elementName(el, { width: rw, height: rh }, Boolean(queryText));
       if ((el.tagName === 'DIV' || el.tagName === 'SPAN') && !name && !isEditable(el) && !isScroll && !el.querySelector('svg,img,canvas')) {
         continue;
       }
@@ -1139,7 +1290,8 @@
       const role = el.getAttribute('role') || (checkable ? el.type : el.tagName.toLowerCase());
       const href = el.tagName === 'A' ? compact(el.getAttribute('href') || '', 140) : '';
       if (query) {
-        const hay = `${name} ${role} ${href} ${el.value || ''}`.toLowerCase();
+        const privateValue = queryText && el.tagName === 'INPUT' && (el.type === 'password' || el.type === 'hidden');
+        const hay = `${name} ${role} ${href} ${privateValue ? '' : el.value || ''}`.toLowerCase();
         if (!hay.includes(query)) continue;
       }
 
@@ -1202,7 +1354,11 @@
     }
 
     let text = '';
-    if (maxText > 0) {
+    if (queryText) {
+      const clip = Array.isArray(opts.queryTextClip) && opts.queryTextClip.length === 4
+        ? opts.queryTextClip : [0, 0, vw, vh];
+      text = queryVisibleText(allRoots, vis, scope, query, maxText, queryText, clip);
+    } else if (maxText > 0) {
       const chunks = [];
       let used = 0, scannedTxt = 0;
       for (const root of allRoots) {
@@ -1248,10 +1404,11 @@
         containerId: primaryScrollItemId,
       },
       cursor: hasPos ? [Math.round(cx), Math.round(cy)] : null,
-      focused: focusedInfo(),
+      focused: focusedInfo(Boolean(queryText)),
       hasIframes,
       items,
       text,
+      ...(queryText ? { queryText } : {}),
       observeMs: Math.round(performance.now() - started),
     };
     const skel = detectSkeleton();
@@ -1642,7 +1799,7 @@
   }
 
   const api = {
-    v: 8,
+    v: 9,
     observe,
     resolve,
     selectOption,
