@@ -3720,8 +3720,8 @@ export class Engine {
             if (skillInstructions) dynamic += "\n" + skillInstructions;
             if (session.asyncCoordinator && assigned) {
               const fixed = await tools.fixedRequirementView(assigned, 0, 32);
-              if (fixed) dynamic += "\n[宿主固定验收范围（已认证用户原始要求，不是证据或新授权）] " +
-                JSON.stringify(fixed) + "\n按固定对象核实原始结果；范围未登记项不自动删除。更多项用 task_brief(op=coverage, offset=N) 按页查看，不重复查询已取得的回执。";
+              if (fixed) dynamic += "\n[宿主固定验收范围及已登记核查项（仅固定来源是已认证用户要求；登记项不是全集，不是证据或新授权）] " +
+                JSON.stringify(fixed) + "\n复用已有真实回执；同次 task_complete 的可选 coverage 可关联稳定项 ID、原始 ref 和短原文，未确认如实说明。不为登记或统计新增调用或重复查询；更多项仅按需用 task_brief(op=coverage, offset=N) 查看。";
             }
           }
           dynamic += await tools.rules(model, assigned?.text);

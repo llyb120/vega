@@ -148,11 +148,12 @@ test("historical draft remains readable but retired; current host facts and orig
         }
         refresh('done','host_checked',[]);
         const host={kind:'host_checked',semantic:'not_performed',factsVersion:1,scope:'registered',requiredCount:2,
-          counts:{condition_met:1,observed:0,pending:0,unknown:1,failed:0,waived:0},facts:[{id:'f1',label:'已读取的原始来源',state:'condition_met',proofRef:'proof-v1',availability:'captured'},{id:'f2',label:'未知事实须保留',state:'unknown'}],omittedCount:0,digest:'digest-v1'};
+          counts:{condition_met:1,observed:0,pending:0,unknown:1,failed:0,waived:0,not_disclosed:0},coverage:{version:1,denominator:2,evidenceCount:1,programVerifiedCount:1,investigatedCount:2,notDisclosedCount:0,issues:{total:1,omitted:0,items:[{id:'r2',label:'未知事实须保留',state:'unknown',reason:'ambiguous_result'}]}},facts:[{id:'f1',requirementId:'r1',label:'已读取的原始来源',state:'condition_met',proofRef:'proof-v1',availability:'captured',evidenceState:'linked'},{id:'f2',requirementId:'r2',label:'未知事实须保留',state:'unknown',evidenceState:'unconfirmed'},{id:'f3',label:'工具失败非需求缺口',state:'failed'}],omittedCount:0,digest:'digest-v1'};
         task.value={...task.value,summary:"本轮真实结论。",result:"详细合成报告正文，连续可查。",hostAcceptance:host,deliveryVersions:[{...state(),hostAcceptance:host}]};
         durable.value=[{role:'assistant',seq:3,delivery:true,topicTaskId:'t1',tasks:[{id:'t1',title:pending.title,status:'done'}],deliveryQuality:'full',text:'本轮真实正文。',deliveryReviewStatus:'host_checked',deliveryVersion:state()}];
         await settle();
-        check(document.querySelector('#chat .host-facts')?.textContent.includes('未进行语义复核'),'chat host status missing');
+        check(!document.querySelector('#chat .host-facts')&&!document.querySelector('#chat .coverage-rate'),'chat exposes internal acceptance panel');
+        check(document.querySelector('#chat .chat-delivery-gaps')?.textContent.includes('未知事实须保留')&&!document.querySelector('#chat').textContent.includes('工具失败非需求缺口'),'chat lacks concrete requirement limitation or leaks tool noise');
         const detailTab=[...document.querySelectorAll('#detail [role=tab]')].find(b=>b.textContent.trim()==='详情');
         check(detailTab,'task detail tab is accessible');detailTab.click();await settle();
         const facts=document.querySelector('#detail .host-facts');

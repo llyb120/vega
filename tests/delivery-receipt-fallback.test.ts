@@ -121,9 +121,11 @@ const wait=async (fn,label,ms=9000)=>{const until=Date.now()+ms;while(Date.now()
  history.replaceState(null,'','/employees/'+bot);
  const app=createVaporApp(App);app.mount('#app');
  const node=await wait(()=>[...document.querySelectorAll('.chat-main .chat-message')].find(m=>m.textContent.includes(${JSON.stringify(conclusion)})),'real archived V1 receipt missing');
- check(node.textContent.includes(${JSON.stringify(action)})&&node.textContent.includes('未进行语义复核'),'action or host semantic status absent');
+ check(node.textContent.includes(${JSON.stringify(action)}),'action absent from the actual receipt');
+ check(node.textContent.includes('已交付') && !node.textContent.includes('未进行语义复核') && !node.querySelector('.host-facts,.coverage-rates,.host-causal-index'),'delivery status missing or internal verification panel leaked into chat');
  check(!node.textContent.includes(${JSON.stringify(EMPTY_DELIVERY_RECEIPT)})&&!node.textContent.includes('详细核查输出'),'fallback/raw-report leaked');
- check(node.querySelector('.chat-version-link')?.textContent.includes('查看第 1 版'),'exact first-version link missing');
+ const exactLink=node.querySelector('.chat-version-link');
+ check(exactLink?.textContent.includes('查看第 1 版'),'exact first-version link missing');
  check(node.scrollWidth<=node.clientWidth+2,'receipt exceeds chat width');
  check(document.querySelector('.chat-main').innerText.includes('普通沟通原文保持'),'normal conversation changed');
  const newReceipt=await wait(()=>[...document.querySelectorAll('.chat-main .chat-message')].find(m=>m.textContent.includes('明确可用结论')),'valid summary missing');
@@ -132,6 +134,22 @@ const wait=async (fn,label,ms=9000)=>{const until=Date.now()+ms;while(Date.now()
  check(tableReceipt.textContent.includes('其他窗口未披露。') && tableReceipt.textContent.includes('下单前确认结算页。'),'whole results or action lost');
  check(!tableReceipt.textContent.includes('正文开头（原文节选）') && !tableReceipt.textContent.includes('各页记录及原始来源。'),'method or full body leaked');
  check(tableReceipt.scrollWidth<=tableReceipt.clientWidth+2,'conclusion receipt exceeds chat width');
+ // The user's concise conversation now intentionally omits internal host
+ // verification. Open the exact historical version through the real App
+ // and keep the original assurance: its truthful status and full details
+ // still exist, but no checklist or percentage crowds the answer.
+ exactLink.click();
+ const versionRow=await wait(()=>[...document.querySelectorAll('.delivery-versions .version-entry')].find(r=>
+   r.querySelector('.version-number')?.textContent.trim()==='V1' &&
+   r.querySelector('.version-panel .draft-preview')?.textContent.includes(${JSON.stringify(conclusion)}) &&
+   r.querySelector('.version-panel .host-facts')),'exact first-version detail and host facts absent');
+ const facts=versionRow.querySelector('.version-panel .host-facts');
+ check(facts.textContent.includes('未进行语义复核'),'true historical semantic status not available in version detail');
+ if(!facts.open){facts.querySelector('summary').click();await nextTick();}
+ check(facts.querySelector('.coverage-rates')?.getBoundingClientRect().width>0 &&
+   versionRow.querySelector('.version-panel .host-causal-index'),'requirement metrics or causal record not accessible in version detail');
+ check(versionRow.querySelector('.version-panel .draft-preview').textContent.includes('详细核查输出') &&
+   !versionRow.querySelector('.version-panel .draft-preview').textContent.includes('第二版：分页已修'),'exact complete report was lost or another version substituted');
  app.unmount();out.textContent='PASS';
 }catch(e){out.textContent='FAIL '+(e.stack||e.message);}})();
 `;

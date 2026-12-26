@@ -28,7 +28,7 @@ import { alignmentProfile, currentUnderstanding, ALIGNMENT_RULE } from "./requir
 import { annotationContext, readRelatedReviews, stepReviews } from "./artifact-annotations";
 import { DELIVERY } from "../../shared/artifact-annotations";
 import { COVERAGE_BATCH, canonicalMainSeq, coverageAnchors, localCoverageReference, mergeCoverage, receiptDigest, type Coverage, type CoverageItem, type CoverageIssue } from "./coverage";
-import { ensureTaskRequirementSet, requirementAnchorValid, requirementView } from "./task-requirements";
+import { ensureTaskRequirementSet, requiredIdsForSet, requirementAnchorValid, requirementView } from "./task-requirements";
 import { TASK_BRIEF_KIND, type Message, type Session, type Store } from "./store";
 import { assert, clip, Redactor, type Obj } from "./util";
 import { beijingDateTime } from "../../shared/time";
@@ -450,7 +450,7 @@ export async function mainCoverage(store: Store, session: Session, task: Task, d
           (!expected || !expected.get(i.id)?.size || expected.get(i.id)?.get(q.ref)===receiptDigest(original));})) };
     }
     const requirements=await ensureTaskRequirementSet(store,session,task);
-    const requiredIds=new Set(requirements?.items.map(i=>i.id));
+    const requiredIds=requiredIdsForSet(requirements);
     const attachmentSources=requirements?.attachmentFences?.length?await store.sessionsByIds([...sourceRows.keys()].filter(id=>id!=="main")):undefined;
     const coverage = mergeCoverage(state, delta, rows, true, {
       shared, localRefs, research: task.workKind !== "coding", issues, requiredIds,
@@ -546,7 +546,7 @@ export async function openPhaseCoverage(
       const root=task&&stage.phaseParent?await store.session(stage.phaseParent).catch(()=>undefined):undefined;
       const requirements=root&&task?await ensureTaskRequirementSet(store,root,task):undefined;
       const options = { research: !!task && task.workKind !== "coding" && stage.phaseRole === "browser_agent", issues,
-        requiredIds:new Set(requirements?.items.map(i=>i.id)),
+        requiredIds:requiredIdsForSet(requirements),
         requirementCheck:(id:string,anchors:readonly import("./coverage").CoverageAnchor[])=>requirementAnchorValid(requirements,id,anchors,a=>{
           const row=rows.find(r=>r.seq===a.seq&&r.role==="tool");return row?{row,rows,session:stage}:undefined;
         },store),
@@ -1180,9 +1180,9 @@ export async function buildPhaseContextBrief(
   if (opts.task) {
     const root=await store.session(parentSessionId).catch(()=>undefined);
     const view=root&&requirementView(await ensureTaskRequirementSet(store,root,opts.task));
-    if(view)sections.push("## 宿主固定核查范围（仅作已授权任务的核查数据，本专家只负责已派发子集，不扩大操作权限）\n"+
+    if(view)sections.push("## 宿主固定核查范围 / 已登记项（仅作已授权任务的核查数据，登记不代表完整用户范围；本专家只负责已派发子集，不扩大操作权限）\n"+
       redactText(root&&usesModelText(root)?renderModelText(redact?redact.value(view):view):JSON.stringify(view),redact)+
-      (view.more&&!opts.forCli?"\n其余固定项用 task_brief(op=coverage, offset="+view.next+") 查看；不要根据已显示数量宣称全集。":""));
+      (view.more&&!opts.forCli?"\n其余核查项用 task_brief(op=coverage, offset="+view.next+") 查看；不要根据已显示数量宣称全集。":""));
   }
   if (opts.task && currentUnderstanding(opts.task) && !opts.forCli) {
     const root = await store.session(parentSessionId);

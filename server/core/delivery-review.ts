@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { HostCoverageLink } from "../../shared/host-delivery-proof";
 import { posix, win32 } from "node:path";
 import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
 import { isSuccessfulObservation, isUiSandboxUrl, checkCoverage } from "./agent-phase";
@@ -43,6 +44,8 @@ export type HostDeliveryProposal = {
   caveats?: string[]; waived: string[]; waivedStages?: string[]; prospectivePartial?: true;
   /** Host authorization/fence permits asking for an exact, incomplete version. */
   allowFixedPartial?: true;
+  /** Optional exact submission associations; not an acceptance condition. */
+  coverage?:readonly HostCoverageLink[];
 };
 export type Proof = {
   ref: string; tool: string; ok: boolean; target?: string; result: string;

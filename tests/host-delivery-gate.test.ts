@@ -247,3 +247,86 @@ test("actual worker writes a version-bound causal index without independent mode
     assert.ok(!JSON.stringify(graph).includes(f.cwd));
   }finally{await f.close();}
 });
+
+
+// Anonymous equivalent of an ordinary five-topic research dispatch. The
+// actual user only requested a refreshed query; the Bot's expanded list is
+// useful registered scope, not a fabricated complete user denominator.
+test("real ordinary five-topic dispatch, read and complete: dual coverage without extra tool or model turns",{timeout:30000},async()=>{
+  const f=await fixture();let calls=0;
+  try{
+    const path=join(f.cwd,"catalog.txt");
+    const excerpts=["套餐价格：8元/月，基础档，促销至月底。","产品目录包括型号「甲」「乙」。","节能档支持型号「乙」。","官方未公开额度窗口。","排队说明页面支持缩放。"];
+    await writeFile(path,excerpts.join("\n"));
+    const assigned="重新调查服务资料。\n\n要查清：\n1. 套餐：月付价格和促销\n2. 产品目录：型号列表\n3. 节能档：支持型号\n4. 额度窗口\n5. 排队说明\n\n保留出处和原文。";
+    // Host stores a genuine, short original request; the expanded task text
+    // is model-authored. Do not manufacture user authority from that text.
+    const chat=await f.employee.chat("owner");
+    const request=await f.store.append(chat.id,{role:"user",actorId:"owner",text:"重新查询"});
+    const created=await f.employee.execute("",{action:"add",kind:"todo",text:assigned,cwd:f.cwd,workKind:"general"},undefined,undefined,[],undefined,{origin:"model_chat",actorId:"owner",auditSource:"model_chat"});
+    assert.ok(created.value.id);
+    await f.employee.updateTask(created.value.id,t=>{t.chatSource={session:chat.id,seq:request.seq!};});
+    const job=(await f.employee.findTask(created.value.id))!;
+    const {ensureTaskRequirementSet}=await import("../server/core/task-requirements");
+    f.engine.providers.chat=async(model,_system,_rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert.notEqual(model.selection,"p/forbidden");assert(!/delivery-(?:review|preview)|^audit:/.test(scene||""));
+      if(++calls===1)return call("catalog-read","read",{path});
+      assert.equal(calls,2,"no extra coverage planning/review/registration turn");
+      const task=(await f.employee.findTask(job.id))!,root=await f.store.session(task.workSession!);
+      const set=await ensureTaskRequirementSet(f.store,root,task);
+      assert.equal(set?.scope,"registered");assert.equal(set?.items.length,5);
+      const row=(await f.store.messages(root.id)).find(m=>m.name==="read"&&m.role==="tool")!;
+      assert.ok(row.text?.includes(excerpts[0]!));const ref="main#"+row.seq;
+      return call("done","task_complete",{summary:"查得前三项，额度窗口未公布，排队说明仍未确认。",evidence:"实际读取服务资料。",deliverableRefs:[],
+        coverage:[...set!.items.map((item,i)=>({id:item.id,ref,evidence:excerpts[i],outcome:i===3?"not_disclosed":"observed"})),
+          {id:set!.items[4].id,ref,evidence:"伪造不存在的排队结果",outcome:"observed"}]});
+    };
+    const done=await f.run(job.id);
+    assert.equal(done.status,"done",done.waiting||done.result);assert.equal(calls,2);
+    const acceptance=done.hostAcceptance;assert.ok(acceptance);
+    assert.equal(acceptance.scope,"registered");assert.equal(acceptance.requiredCount,5);
+    assert.ok(acceptance.coverage);assert.equal(acceptance.coverage.denominator,5);
+    assert.equal(acceptance.coverage.programVerifiedCount,0);assert.equal(acceptance.coverage.evidenceCount,4,JSON.stringify(acceptance));
+    assert.equal(acceptance.coverage.notDisclosedCount,1);assert.equal(acceptance.counts.not_disclosed,1);
+    assert.equal(acceptance.coverage.issues?.total,2);
+    assert.deepEqual(acceptance.coverage.issues?.items.map(x=>x.reason).sort(),["ambiguous_result","source_not_disclosed"]);
+    assert.ok(acceptance.facts.filter(f=>f.requirementId).every(f=>f.requirementSource==="model_registered"));
+    assert.equal(acceptance.counts.condition_met,0);assert.equal(acceptance.semantic,"not_performed");
+    const saved=done.deliveryVersions!.at(-1)!;
+    const detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,saved.id);
+    assert.ok(detail&&"hostAcceptance" in detail);assert.deepEqual(detail.hostAcceptance?.coverage,acceptance.coverage);
+    const rows=await f.store.messages(done.workSession!);
+    assert.equal(rows.filter(r=>r.role==="tool"&&r.name==="task_brief").length,0);
+    assert.equal(rows.filter(r=>r.role==="tool"&&r.name==="read").length,1);
+  }finally{await f.close();}
+});
+
+
+test("actual causal self-written then read content cannot become independent topical result evidence",{timeout:30000},async()=>{
+  const f=await fixture();let calls=0;
+  try{
+    const path=join(f.cwd,"model-generated.txt"), fabricated="价格：每月99元。";
+    const task=await f.add("请核查以下内容：\n1. 服务价格说明\n2. 排队说明");
+    const {ensureTaskRequirementSet}=await import("../server/core/task-requirements");
+    f.engine.providers.chat=async(model,_system,_rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert.notEqual(model.selection,"p/forbidden");assert(!/delivery-(?:review|preview)|^audit:/.test(scene||""));
+      switch(++calls){
+        case 1:return call("fake-write","write",{path,content:fabricated});
+        case 2:return call("fake-read","read",{path});
+        case 3:{
+          const live=(await f.employee.findTask(task.id))!,root=await f.store.session(live.workSession!);
+          const set=await ensureTaskRequirementSet(f.store,root,live);assert.equal(set?.items.length,2);
+          const r=(await f.store.messages(root.id)).find(m=>m.role==="tool"&&m.name==="read")!;
+          return call("done","task_complete",{summary:"没有独立来源确认，不能据自制样本下结论。",evidence:"仅写入并读回示例。",deliverableRefs:[],
+            coverage:[{id:set!.items[0]!.id,ref:"main#"+r.seq,evidence:fabricated,outcome:"observed"}]});
+        }
+        default:throw Error("must not introduce a new semantic audit round");
+      }
+    };
+    const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(calls,3);
+    assert.equal(done.hostAcceptance?.coverage?.evidenceCount,0);assert.equal(done.hostAcceptance?.coverage?.programVerifiedCount,0);
+    assert.ok(done.hostAcceptance?.coverage?.issues?.items.some(i=>i.reason==="self_produced"));
+    const detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,done.deliveryVersions!.at(-1)!.id);
+    assert.ok(detail&&"hostCausalIndex" in detail&&detail.hostCausalIndex?.events.some(e=>e.relation==="read_after_write"));
+  }finally{await f.close();}
+});

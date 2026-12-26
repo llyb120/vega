@@ -26,6 +26,8 @@ import { addReviewReminder, reviewAnswer, isNewWork, priorCoverage, type HostDel
 import type { HostDeliveryGate } from "./host-delivery-gate";
 import type { HostProofSummaryV1 } from "./host-proof";
 import type { HostAcceptance } from "../../shared/host-delivery-proof";
+import { normalizeCompletionCoverage } from "./coverage-submission";
+import type { HostCoverageLink } from "../../shared/host-delivery-proof";
 import { bindRequirementAttachmentInput, captureTaskRequirementInput } from "./task-requirements";
 import { refreshStandingRules, nextReplyRepair, replyBody, replyLengthIssue, replyLimit, replyTarget } from "./review-input";
 import { codingAdviserScope, continuationNote, resumeInterruptedVerification, } from "./coding-adviser-gate";
@@ -1530,7 +1532,7 @@ const stripCompleteActionSuffix = (step: string) =>
 type OutlineDraft = {
   token: string; scope: string; evidence: string; summary?: string; deliverableRef?: number | number[];
   files?: PublicationFile[]; preview?: CollectedPreview; caveats?: string[];
-  review: Obj[]; missing: string[]; revision?:unknown;
+  review: Obj[]; missing: string[]; revision?:unknown; coverage?:HostCoverageLink[];
 };
 
 // Use the same validation before a paid review and at commit, using the current scope each time.
@@ -5547,6 +5549,7 @@ export class Employee {
                 const renderedReply = versionFiles.files.length ? versionText(preResolvedSummary, body, limits) : proposal;
                 const proposalInput:HostDeliveryProposal = {
                   summary:summaryRaw,evidence,body:deliverableRaw,caveats:limits,
+                  ...(!current.novaVerify&&{coverage:normalizeCompletionCoverage(draft?draft.coverage:a.coverage)}),
                   files:execOpts.hostDeliveryGate.files(files||[]),
                   ...(proposedPartial&&{prospectivePartial:true}),
                   ...(!current.pendingActionApproval&&!current.pendingGitDivergence&&!current.novaVerify&&!current.schedule?.repeat&&!current.silent&&
@@ -6686,7 +6689,7 @@ export class Employee {
               if (unchecked.length) {
                 // A draft lives only in this run; no rejected delivery is saved or published as a result.
                 const token = run && review ? id("r") : undefined;
-                if (run && token && review) run.outlineDraft = { token, scope: scope(), evidence, summary, deliverableRef, files:draft?draft.files:(stepFiles.length?stepFiles:undefined), preview:draft?draft.preview:preview, caveats, review, missing: unchecked, revision };
+                if (run && token && review) run.outlineDraft = { token, scope: scope(), evidence, summary, deliverableRef, files:draft?draft.files:(stepFiles.length?stepFiles:undefined), preview:draft?draft.preview:preview, caveats, review, missing: unchecked, revision,coverage:normalizeCompletionCoverage(draft?draft.coverage:a.coverage) };
                 return {
                   ok: false, code: "outline_review_incomplete", changedSteps: unchecked,
                   ...(token ? { outlineReviewRetry: token } : {}),

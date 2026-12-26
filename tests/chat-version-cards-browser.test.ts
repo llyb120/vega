@@ -38,7 +38,7 @@ async function api(path,method,payload){
 }
 const app=createApp({render:()=>h("main",{class:"chat-scroll"},
   foldChatVersionCards(rows.value).map(m=>h(ChatMessage,{key:m.chatVersionCard?.key||m.seq,message:m,name:"BOT",employeeId:"e",tasks:tasks.value,
-    taskStatus:{requirement:"waiting",report:"waiting",adaptive:"done",real:"done",active:"running",media:"done"},canAnswer:true,canAcceptInterim:true,quotable:true,reportApi:allowRead.value?api:undefined,onTask:(id,target)=>links.push([id,target])})))});
+    taskStatus:{requirement:"waiting",report:"waiting",adaptive:"done",real:"done",active:"running",media:"done",host:"done"},canAnswer:true,canAcceptInterim:true,quotable:true,reportApi:allowRead.value?api:undefined,onTask:(id,target)=>links.push([id,target])})))});
 app.use(vaporInteropPlugin); app.config.errorHandler=e=>errors.push(String(e));app.mount(root);
 const turn=async()=>{await nextTick();await new Promise(r=>setTimeout(r,15));await nextTick();check(!errors.length,errors.join(";"))};
 const card=seq=>root.querySelector('[data-message-seq="'+seq+'"]');
@@ -204,6 +204,31 @@ const open=(el,label)=>{const b=[...el.querySelectorAll("button")].find(b=>b.get
   check(ordinary.text===ordinaryText&&ordinary.bubbleParts[1]===marker,"original ordinary receipt was mutated");
   let copiedLiteral="";Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async t=>{copiedLiteral=t}}});
   open(card(20),"复制消息");await turn();check(copiedLiteral===ordinaryText,"ordinary copy lost the stored literal");
+  // Current host deliveries are conclusions, not internal validation cards.
+  // Older retained host versions use their own immutable unresolved items.
+  const hostIssue=(id,label,state,reason)=>({id,label,state,reason});
+  const oldIssues=[hostIssue("h1","V1 的城市数据未披露","not_disclosed","source_not_disclosed"),hostIssue("h2","V1 的实测值","unknown","ambiguous_result"),hostIssue("h3","V1 的版本号","failed","condition_mismatch")];
+  const hostFacts=(issues,digest)=>({kind:"host_checked",factsVersion:1,semantic:"not_performed",scope:"registered",requiredCount:3,
+     counts:{pending:0,observed:0,condition_met:3-issues.length,failed:1,unknown:1,waived:0,not_disclosed:1},facts:[{id:"tool",label:"独立工具失败不是需求",state:"failed"}],
+     coverage:{version:1,denominator:3,evidenceCount:3,programVerifiedCount:3-issues.length,investigatedCount:3,notDisclosedCount:issues.length?1:0,issues:{total:issues.length,items:issues,omitted:0}},omittedCount:0,digest});
+  const hostRow=(seq,n,issues)=>({role:"assistant",seq,at:2000+seq,topicTaskId:"host",taskNoticeId:"host-"+n,
+    delivery:true,conclusion:"success",deliveryQuality:"full",deliveryReviewStatus:"host_checked",hostDeliveryTailV1:true,
+    text:"已得到实际结论 H"+n+"。\n\n**下一步**：直接继续 H"+n+"。\n\n**已交付 · 未进行语义复核**",
+    deliveryVersion:{id:"host-v"+n,number:n,status:"host_checked",revisionFamily:"host-frame",hostAcceptance:hostFacts(issues,"digest-"+n)},
+    tasks:[{id:"host",title:"结论交付",status:"done"}]});
+  const h1=hostRow(25,1,oldIssues),h2=hostRow(26,2,[]);
+  tasks.value=[...tasks.value,{id:"host",title:"结论交付",status:"done",deliveryVersions:[h1.deliveryVersion,h2.deliveryVersion]}];
+  rows.value=[...rows.value,{...h2,chatVersionPeers:[chatVersionPeer(h1),chatVersionPeer(h2)]}];await turn();
+  const hostCard=()=>card(26);
+  check(!card(25)&&hostCard().textContent.includes("已得到实际结论 H2")&&hostCard().textContent.includes("直接继续 H2"),"new host conclusion or nextAction missing");
+  check(!hostCard().querySelector(".host-facts")&&!hostCard().querySelector(".chat-delivery-gaps")&&!hostCard().textContent.includes("未进行语义复核"),"clean delivery has unnecessary internal verification card or repeated label");
+  open(hostCard(),"上一版");await turn();
+  const gaps=hostCard().querySelector(".chat-delivery-gaps");
+  check(gaps&&gaps.textContent.includes("V1 的城市数据未披露")&&gaps.textContent.includes("V1 的实测值")&&gaps.textContent.includes("另 1 项")&&!gaps.textContent.includes("V1 的版本号")&&!hostCard().querySelector(".coverage-rates"),"historical exact issues not concise or missing remainder");
+  check(!hostCard().textContent.includes("独立工具失败不是需求")&&!hostCard().textContent.includes("未进行语义复核")&&hostCard().textContent.includes("直接继续 H1"),"old host card leaked process noise or lost action");
+  const link=hostCard().querySelector(".chat-version-link");check(link,"missing issue/version detail link");link.click();await turn();check(links.at(-1)[1].versionId==="host-v1","issue detail selected other version");
+  open(hostCard(),"下一版");await turn();check(!hostCard().querySelector(".chat-delivery-gaps"),"old gaps leaked to newer cleared version");
+  check(hostCard().scrollWidth<=innerWidth+2,"compact limitation overflow");
   checkMovie(2); // ordinary reply presentation must not disturb the selected actual movie.
   check(!calls.some(c=>c[1]==="POST"),"version navigation must not submit an action");
   result.textContent="PASS";
