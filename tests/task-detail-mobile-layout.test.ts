@@ -13,6 +13,7 @@ import { browserFixtureResult } from "./browser-fixture-result";
 const fixture = String.raw`
 import { createApp, h, nextTick, ref, vaporInteropPlugin } from "vue";
 import EmployeeTasks from "../web/src/EmployeeTasks.vue";
+import EmployeeSchedule from "../web/src/EmployeeSchedule.vue";
 import WorkPanel from "../web/src/WorkPanel.vue";
 import GroupTaskListPanel from "../web/src/GroupTaskListPanel.vue";
 import "../web/src/style.css";
@@ -132,6 +133,31 @@ async function openFromList(id){
     scrollWidth:listPane.scrollWidth,clientWidth:listPane.clientWidth});
   row.click();await turn();
   check(article()?.dataset.taskId===id,"wrong selected task "+id);
+}
+async function checkScheduleLayout(){
+  if(innerWidth>959)return;
+  const app=createApp({render:()=>h(EmployeeSchedule,{
+    employeeId:"calendar-bot",canManage:true,api:async()=>({days:{},items:[],stats:{},upcoming:[]}),
+  })});
+  app.use(vaporInteropPlugin).mount("#app");await turn();
+  const host=document.querySelector(".schedule-layout"), q=s=>host.querySelector(s);
+  const last=host.querySelectorAll(".day-cell").item(41), stats=q(".schedule-stats"), title=q(".day-title-text h3 > span");
+  check(last && bounds(last).bottom<=bounds(q(".calendar-legend")).top && bounds(stats).bottom<=bounds(q(".day-head")).top,
+    "day pane covered the final weeks or calendar summary");
+  last.scrollIntoView({block:"center"});await turn();
+  check(last.contains(centerTarget(last))&&oneLine(title),"last calendar row unreachable or date squeezed into multiple lines");
+  const create=q(".day-actions .primary");
+  create.scrollIntoView({block:"center"});await turn();clickAtCenter(create);await turn();
+  const form=q(".schedule-form");
+  button(form,"每周").click();await turn();
+  const weekdays=[...form.querySelectorAll(".weekday-pill")];
+  check(weekdays.length===7&&weekdays.every(el=>oneLine(el)&&within(el,form)),"weekly schedule controls clipped");
+  button(form,"按间隔重复").click();await turn();
+  const windowMode=q('option[value="window"]').closest("select");
+  windowMode.value="window";windowMode.dispatchEvent(new Event("change",{bubbles:true}));await turn();
+  const times=[...form.querySelectorAll(".window-row input")];
+  check(times.length===2&&times.every(el=>within(el,form))&&host.scrollWidth<=host.clientWidth+1,"schedule form overflows");
+  app.unmount();
 }
 async function checkFiltersAndNavigation() {
   const selected = ref(""), status = ref("active");
@@ -309,6 +335,7 @@ async function checkFiltersAndNavigation() {
   groupApp.unmount();
   document.querySelector("#app").style.width="";
   await checkFiltersAndNavigation();
+  await checkScheduleLayout();
   result.textContent=JSON.stringify({observations,listRows});
 })().catch(e=>result.textContent=JSON.stringify({error:e.stack||String(e),observations,listRows}));
 `;
