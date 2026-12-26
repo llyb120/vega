@@ -700,6 +700,78 @@ test("shared browser checks use the next free worker, release interrupted work a
   a.release();
 });
 
+test("shared assignment host closure keeps evidence identity, lease, owner, frame and old review gate", async t => {
+  const { store } = await fixture(t);
+  const root = await store.newSession({ taskId:"shared-close", employeeId:"bot", ownerId:"alice", asyncCoordinator:true });
+  const task:Task={id:"shared-close",workSession:root.id,status:"running",revision:1,text:"查两个独立模块",profile:"lightweight",
+    createdAt:1,cwd:root.cwd,owner:{name:"Alice",token:"fixture"},creatorId:"bob"};
+  const save=(data:Task)=>store.putEmployeeTask("bot",data.id,true,1,JSON.stringify(data));
+  const {BOT_SHARE}=await import("../server/core/bot-sharing");
+  const share=(access:"use"|"read"|"revoked")=>store.save(BOT_SHARE,"bot",{ownerId:"alice",employeeId:"bot",members:[{userId:"bob",access,browser:true}],sources:[]});
+  await save(task);await share("use");
+  await mainCoverage(store,root,task,{items:[{id:"模块1",lookup:"查询模块一"}, {id:"模块2",lookup:"查询模块二"}]});
+  const pool=new BrowserCheckPool(store,root);
+  const a=await pool.join(task),b=await pool.join(task);
+  assert(a&&b);
+  const child=await store.phaseStage(root,"browser_agent","computer","p/vision",1,"real-browser");
+  const run=(await openPhaseCoverage(store,child,task,true,0,a))!;
+  const first=a.current!.id, other=b.current!.id;
+  assert.notEqual(first,other);
+  const row=await store.append(child.id,{role:"tool",name:"browser_view",text:JSON.stringify({url:"https://fixture.test",text:first+"筛选"})});
+  const ignored=await run.update({items:[checked(first),{id:other,status:"pending"},{id:"模型额外范围",status:"pending"}]});
+  assert.deepEqual(ignored,[other,"模型额外范围"]);
+  assert.equal(a.current,undefined); // the other worker has the remaining lease
+  assert.deepEqual(run.state.items.map(i=>i.id),[first]);
+  assert.equal(run.state.review,undefined);
+  assert.equal((await run.summary()).assignedItemsSettled,true);
+  assert.deepEqual(checkCoverage(await run.summary()),[]);
+  assert.deepEqual(checkCoverage(buildCoverageSummary(run.state)),["coverage_review"]);
+  // A new late source error or private/mutated original can't close the lease.
+  const replace=async(data:Message)=>store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify(data),child.id,row.seq);
+  for(const altered of [{...row,error:true},{...row,privateResultRef:"fixture"},{...row,text:"changed"}]){
+    await replace(altered);
+    assert.equal((await run.summary()).assignedItemsSettled,undefined);
+  }
+  await replace(row);
+  // Even an internally corrupted coverage item with the real row digest
+  // cannot invent a quote that is absent from that exact persisted row.
+  const originalState=run.state,savedBrief=await loadTaskBrief(store,child.id);
+  const {TASK_BRIEF_KIND}=await import("../server/core/phase-context");
+  run.state={...originalState,items:originalState.items.map(i=>({...i,evidence:"fabricated quote"}))};
+  await store.save(TASK_BRIEF_KIND,child.id,{...savedBrief,coverage:run.state});
+  assert.equal((await run.summary()).assignedItemsSettled,undefined);
+  run.state=originalState;await store.save(TASK_BRIEF_KIND,child.id,savedBrief);
+  assert.equal((await run.summary()).assignedItemsSettled,true);
+  await share("revoked");assert.equal((await run.summary()).assignedItemsSettled,undefined);
+  await share("use");
+  await save({...task,revision:2});assert.equal((await run.summary()).assignedItemsSettled,undefined);
+  await save(task);
+  const moved={...child,ownerId:"different-owner"};await store.saveSession(moved);
+  assert.equal((await run.summary()).assignedItemsSettled,undefined);
+  await store.saveSession(child);
+  assert.equal((await run.summary()).assignedItemsSettled,true);
+  const cert=await run.assignmentClosure();
+  assert(cert);
+  await recordPhaseInBrief(store,root.id,{phaseSession:child.id,role:"browser_agent",seq:child.phaseSeq!,callId:child.phaseCallId,
+    status:"completed",verificationStatus:"verified",task:"shared",result:"actual",assignedClosure:cert});
+  await a.publish(child.id,run.state);
+  const brief=await loadTaskBrief(store,root.id), phase=brief.phases.find(p=>p.phaseSession===child.id)!;
+  const {assignmentClosureCurrent}=await import("../server/core/phase-context");
+  const current=()=>assignmentClosureCurrent(store,root,task,child,phase,run.state,brief.coverage);
+  assert.equal(await current(),true,"exact published root receipt proves the same closure");
+  await share("revoked");assert.equal(await current(),false);
+  await share("use");
+  await replace({...row,error:true});assert.equal(await current(),false);
+  await replace(row);
+  for(const changed of [{...task,revision:2},{...task,planRevision:2},{...task,supplementPending:true}]){
+    await save(changed);assert.equal(await current(),false);
+  }
+  await save(task);
+  assert.equal(await current(),true);
+  a.release();assert.equal((await run.summary()).assignedItemsSettled,undefined);
+  b.release();
+});
+
 test("one shared browser phase drains two lookups, publishes both original receipts and makes the index searchable", { timeout: 15000 }, async t => {
   const { engine, store, views } = await fixture(t);
   await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
@@ -758,6 +830,79 @@ test("one shared browser phase drains two lookups, publishes both original recei
   const log = await store.messages(task.workSession!);
   assert.equal(task.status, "done", JSON.stringify(log.slice(-5).map(m => m.text?.slice(-380))));
   assert.equal(views(), 2);
+  const inventory = (await loadTaskBrief(store, task.workSession!)).coverage!;
+  assert.equal(inventory.items.length, 2);
+  assert.equal(inventory.items.filter(item=>item.status==="verified").length,2);
+  for (const { ref } of inventory.items) assert(ref);
+});
+
+test("host-closed shared browser phase submits last exact lookups and report without narrative review or extra model call", { timeout: 15000 }, async t => {
+  const { engine, store, views } = await fixture(t);
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
+  const employee = await engine.employee.for((await engine.employee.create({ name: "Pool" }, "owner")).id);
+  await employee.updateProfile(p => { p.deliveryReviewEnabled = true; });
+  await employee.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "owner" });
+  let main = 0, specialist = 0;
+  const result = "已实查两个模块的筛选项";
+  const snapshots: any[] = [];
+  engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+    if (scene === "delivery-review") { throw Error("retired independent model audit invoked"); }
+    if (model.selection === "p/light") {
+      switch (++main) {
+        case 1: return record("plan", [1, 2].map(i => ({ id: "模块" + i, lookup: "检查模块" + i })));
+        case 2: return call("pool", "delegate", { scene: "computer", task: "依照分配检查筛选项", sharedChecks: true });
+        case 3: return call("sources", "task_brief", { op: "evidence", query: "模块2" });
+        case 4:
+          assert.match(rows.find(m => m.callId === "sources" && m.role === "tool")!.text!, /items:\n/);
+          assert.equal(receipt(rows, "sources").items[0].checks[0].id, "模块2");
+          return record("review", [], "对照导航中的两个模块");
+        case 5:
+          assert.equal(receipt(rows, "review").verified, 2);
+          return call("done", "task_complete", { summary: result, evidence: result, deliverableRefs: [] });
+        default: throw Error("unexpected coordinator call");
+      }
+    }
+    switch (++specialist) {
+      case 1: {
+        const notice = rows.map(m => m.text || "").join("\n");
+        const assignment = notice.slice(notice.indexOf("当前分配（数据）"));
+        assert.match(notice,/无需精确计字/);
+        assert.doesNotMatch(notice,/evidence 最多 640/);
+        const def=_defs.find(d=>d.name==="task_brief")!;
+        assert.equal(def.parameters.properties.items.items.properties.evidence.maxLength,EVIDENCE_LIMIT);
+        assert(def.parameters.properties.items.items.properties.sources);
+        assert.match(assignment, /当前分配（数据）/);
+        assert.match(assignment, /id: 模块1/);
+        assert.match(assignment, /lookup: 检查模块1/);
+        assert(!assignment.includes('"lookup":"检查模块1"'));
+        return view(1);
+      }
+      case 2: return record("one", [checked("模块1")]);
+      case 3:
+        assert.match(rows.find(m => m.callId === "one" && m.role === "tool")!.text!, /assignment:\n/);
+        assert.equal(receipt(rows, "one").assignment.lookup, "检查模块2");
+        return view(2);
+      case 4: return call("two", "task_brief", { op: "coverage", items: [checked("模块2"),{id:"未分配旁支",status:"pending"}], result });
+      default: throw Error("unexpected specialist call");
+    }
+  };
+  const { value } = await employee.execute("", { action: "add", kind: "todo", text: "查看两个模块的筛选项" });
+  await employee.update(s => { employee.task(s, value.id).status = "running"; });
+  employee.busy.set(value.id, { computer: false, session: "" });
+  await employee.run(employee.task(await employee.state(), value.id));
+  const task = employee.task(await employee.state(), value.id);
+  const log = await store.messages(task.workSession!);
+  assert.equal(task.status, "done", JSON.stringify(log.slice(-5).map(m => m.text?.slice(-380))));
+  assert.equal(views(), 2);
+  assert.equal(specialist,4,"no invented review or follow-up model call");
+  const [stage]=await store.sessionsByStageSource(task.workSession!);
+  const raw=await store.messages(stage.id);
+  const finished=receipt(raw,"two");
+  assert.equal(finished.assignedItemsSettled,true);
+  assert.equal(finished.reviewed,false);
+  assert.equal(finished.coverageFinished,true);
+  assert.deepEqual(finished.ignoredAssignments,["未分配旁支"]);
+  assert.equal((await loadTaskBrief(store,stage.id)).coverage?.review,undefined);
   const inventory = (await loadTaskBrief(store, task.workSession!)).coverage!;
   assert.equal(inventory.items.length, 2);
   assert.equal(inventory.items.filter(item=>item.status==="verified").length,2);

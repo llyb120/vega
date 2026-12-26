@@ -146,7 +146,7 @@ import {
   templateBriefKey,
   frameEvidenceSources, frameRecoveryCurrent, mainCoverage, upsertTaskBriefNote,
 } from "./phase-context";
-import { EVIDENCE_LIMIT, EVIDENCE_GUIDE, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH, COVERAGE_SOURCE_LIMIT, coverageAnchors, canonicalMainSeq, localCoverageReference, receiptDigest, type CoverageIssue } from "./coverage";
+import { EVIDENCE_LIMIT, EVIDENCE_GUIDE, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH, COVERAGE_SOURCE_LIMIT, coverageAnchors, canonicalMainSeq, localCoverageReference, receiptDigest, type CoverageIssue, type CoverageSummary } from "./coverage";
 import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode } from "./config";
 import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
 import { omitPlaceholders } from "./tool-args";
@@ -2059,6 +2059,15 @@ export class Tools {
           assert(plan,"补证回执或缺口已变化，请按最新清单处理");
           return this.coordinator.accept(call,plan);
         }
+        // The coordinator never treats model-provided task identity as
+        // authority for idempotency. Only actual current owned task metadata
+        // can qualify an exactly pinned ordinary browser dispatch.
+        if(call.name==="delegate"&&call.arguments.scene==="computer"&&call.arguments.scope&&
+            !call.arguments.sharedChecks&&call.arguments.contextRefs===undefined&&call.arguments._after===undefined&&
+            (call.arguments.target==="cloud"||call.arguments.target==="client"&&call.arguments.clientId)&&this.session.taskId){
+          const record=await this.engine.store.employeeTask(this.session.taskId).catch(()=>undefined);
+          return this.coordinator.accept(call,undefined,record&&record.employee===this.session.employeeId?record.task:undefined);
+        }
         return this.coordinator.accept(call);
       }
       if (call.name === "task_complete") {
@@ -2666,25 +2675,26 @@ export class Tools {
         const finish = a.result != null;
         if (finish) {
           assert(this.canFinishInventory && typeof a.result === "string" && a.result.trim() && a.result.length <= 16000 &&
-            a.review != null, "查全后请同时提交查漏依据 review 和完整结论 result");
+            (a.review != null || this.coverage?.checks), "查全后请同时提交查漏依据 review 和完整结论 result");
           assert(!hasPendingBash(this.session.id) && (this.batchCalls?.length ?? 1) === 1, "请先收齐执行回执，单独提交最终清单和结论");
         }
-        const reading = a.items == null && a.review == null;
+        const reading = a.items == null && a.review == null && !finish;
         const delta = { items: a.items, review: a.review, ...(finish ? { result: a.result } : {}) };
         const evidenceIssues: CoverageIssue[] = [];
+        let ignoredAssignments: string[] = [];
         if (!reading) {
           for (const guard of [redact, this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()]) {
             assert(!guard || isDeepStrictEqual(guard.value(delta), delta), "禁止将凭据或密钥写入覆盖清单");
           }
           this.signal.throwIfAborted();
-          if (!main) await this.coverage!.update(delta, evidenceIssues);
+          if (!main) ignoredAssignments = await this.coverage!.update(delta, evidenceIssues);
         }
         const currentTask = main && await (await this.engine.employeeFor(this.session)).findTask(this.session.taskId!);
         assert(!main || currentTask, "任务已不存在");
         const state = currentTask
           ? await mainCoverage(this.engine.store, this.session, currentTask, reading ? undefined : delta, undefined, evidenceIssues)
           : this.coverage!.state;
-        const summary = buildCoverageSummary(state);
+        const summary: CoverageSummary = main ? buildCoverageSummary(state) : await this.coverage!.summary();
         const unmatched = this.session.asyncCoordinator && Array.isArray(a.items)
           ? a.items.filter((i: Obj) => (i.status === "verified" || i.status === "unconfirmed") &&
             state.items.some(item => item.id === i.id.trim() && item.status === "pending")).map((i: Obj) => i.id) : [];
@@ -2703,13 +2713,15 @@ export class Tools {
         for(const guard of [this.engine.redactors.get(rootId),this.engine.redactors.get(this.session.id)])
           if(guard)issueNotes=guard.value(issueNotes);
         const fixedRequirements = main && reading ? await this.fixedRequirementView(undefined, offset, 16) : undefined;
-        const recorded = { ...(matchedSources.length ? {matchedSources} : {}), ...(fixedRequirements ? {fixedRequirements} : {}) };
+        const recorded = { ...(matchedSources.length ? {matchedSources} : {}), ...(fixedRequirements ? {fixedRequirements} : {}),
+          ...(ignoredAssignments.length ? {ignoredAssignments,assignmentNotice:"非本次分配项不登记；真实工具回执仍保留，无需重新提交。"} : {}) };
         // A partial or blocked inventory stays open. Only a complete, cited inventory can end this phase.
         if (finish && !checkCoverage(summary).length)
           return { stop: true, value: { ...summary, revision: state.revision, ...recorded, coverageFinished: true } };
         return { ...(main && state.items.length ? { coverageRecorded: true } : {}), value: { ...summary, revision: state.revision, ...recorded,
           ...(this.coverage?.checks && { assignment: this.coverage.checks.current || null,
-            instruction: this.coverage.checks.current ? "只核查当前 assignment，按其 id 回填，宿主自动续派。" : "本次分配结束，核对自己的清单后提交 review 和 result。" }),
+            instruction: this.coverage.checks.current ? "只核查当前 assignment，按其 id 回填，宿主自动续派。" :
+              summary.assignedItemsSettled ? "宿主已闭合本次分配，可直接提交 result，不必另写 review；不是整个任务查全。" : "本次分配结束，核对自己的清单后提交 review 和 result。" }),
           ...(issueNotes.length && { evidenceIssues:issueNotes }),
           ...(unmatched.length && { unmatched, nextAction: "已保存其余回执。只补 unmatched，直接引用成功工具的连续原文或完整截图 URL。未核实项不能标为完成。" }),
           ...(main && summary.total && !summary.pending && !summary.blocked && !summary.reviewed && {

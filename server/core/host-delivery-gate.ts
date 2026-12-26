@@ -10,7 +10,7 @@ import { framePinnedCommits, scopedFramePhase } from "./frame-evidence";
 import { currentCodingDesign, hasCodingDesign, PLAN_DOC_EXT_RE } from "./coding-adviser-gate";
 import { designEvidence } from "./coding-design";
 import { filterRetiredRows, retiredContext } from "./retired-task-history";
-import { coverageCycle, loadTaskBrief } from "./phase-context";
+import { assignmentClosureCurrent, coverageCycle, loadTaskBrief } from "./phase-context";
 import { replyBody, replyLengthIssue, replyTarget } from "./review-input";
 import { versionText } from "./delivery-versions";
 import { partialDigest } from "./partial-delivery";
@@ -189,6 +189,7 @@ export class HostDeliveryGate {
     const shared = new Map<string, Readonly<Message>>();
     const dirtyUiPatchRefs = new Set<string>();
     const sandboxUiRefs = new Set<string>();
+    const assignmentClosures: {stage:Session;phase:(typeof brief.phases)[number];coverage:Coverage}[]=[];
     for (const [index, entry] of entries.entries()) {
       if (!entry) {
         const rel = relevant[index];
@@ -236,7 +237,11 @@ export class HostDeliveryGate {
           issues.push(clip(phase.taskSummary, 180) + " " + phase.status + " " + (phase.unmetChecks || []).join("、"));
       }
       if (coverage) inventories.delete(stage.id);
-      const summary = coverage && checkInventory(coverage, stage.id, clip(phase.taskSummary, 80), stageProofs, waived ? [] : issues, entry.stageRows);
+      const assignmentSettled = !!coverage && !waived &&
+        await assignmentClosureCurrent(this.store,this.session,task,stage,phase,coverage,mainInventory);
+      if(assignmentSettled&&coverage)assignmentClosures.push({stage,phase,coverage});
+      const summary = coverage && checkInventory(coverage, stage.id, clip(phase.taskSummary, 80), stageProofs, waived ? [] : issues,
+        entry.stageRows,undefined,assignmentSettled?true:undefined);
       if (!waived && issues.length && !inventories.has(stage.id)) gapFor(stage.id, issues.join("；"), coverage);
       proofs.push(...stageProofs);
 
@@ -376,9 +381,12 @@ export class HostDeliveryGate {
       if(!live || live.taskId!==this.session.taskId || live.ownerId!==this.session.ownerId || live.employeeId!==this.session.employeeId ||
         live.groupId!==this.session.groupId || live.taskGroupId!==this.session.taskGroupId || live.botUserId!==this.session.botUserId) return false;
       const current=await Promise.all(entries.map(entry=>entry&&this.store.session(entry.stage.id).catch(()=>undefined)));
-      return entries.every((entry,i)=>!entry || !!current[i] && scopedFramePhase(live,current[i]!,true) &&
+      if(!entries.every((entry,i)=>!entry || !!current[i] && scopedFramePhase(live,current[i]!,true) &&
         current[i]!.phaseRole===entry.stage.phaseRole && current[i]!.phaseSeq===entry.stage.phaseSeq &&
-        current[i]!.phaseCallId===entry.stage.phaseCallId);
+        current[i]!.phaseCallId===entry.stage.phaseCallId))return false;
+      for(const closed of assignmentClosures)if(!await assignmentClosureCurrent(this.store,this.session,task,
+        closed.stage,closed.phase,closed.coverage,mainInventory))return false;
+      return true;
     };
     const changedContext = () => ({ passed: false as const, basis: "receipts" as const, refs: [], receiptScopeCurrent: currentSources,
       missing: ["当前任务上下文已变化，请从本帧重新验收。"] });

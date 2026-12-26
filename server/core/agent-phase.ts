@@ -2760,7 +2760,7 @@ export function checkCoverage(summary: CoverageSummary): string[] {
   const missing: string[] = [];
   if (summary.pending) missing.push("coverage_pending");
   if (summary.blocked) missing.push("coverage_blocked");
-  if (!summary.pending && !summary.blocked && !summary.reviewed) missing.push("coverage_review");
+  if (!summary.pending && !summary.blocked && !summary.reviewed && !summary.assignedItemsSettled) missing.push("coverage_review");
   return missing;
 }
 

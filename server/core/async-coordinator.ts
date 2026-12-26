@@ -3,6 +3,8 @@ import type { GapContinuation } from "./review-gaps";
 import type { Consultation, TaskAdvisors } from "./task-advisors";
 import { isTokenBudgetTrippedError } from "./token-budget";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import type { Task } from "./employee";
 import { posix, win32 } from "node:path";
 import { phaseResult } from "./delivery-evidence";
 import { buildCoverageSummary } from "./coverage";
@@ -47,6 +49,8 @@ export type Work = {
   readOnly: boolean;
   coverage: boolean;
   sharedChecks?: true;
+  /** Host fingerprint of a pinned, exact ordinary browser dispatch. */
+  dispatchDigest?: string;
   stage?: string;
   questionId?: string;
   gapBatch?: {key:string;source:string};
@@ -129,8 +133,12 @@ export class AsyncCoordinator {
       const w = row.phaseWork;
       if (!w) continue;
       if(w.gapBatch) this.gapDispatches.add(w.gapBatch.key);
-      this.bindings.set(w.id, w);
-      if (row.role === "tool") pending.set(w.id, w);
+      // A restored acceptance may predate a persisted steering turn. It can
+      // recover the one existing outcome, but not assert identical dispatch.
+      const restored={...w};
+      delete restored.dispatchDigest;
+      this.bindings.set(w.id, restored);
+      if (row.role === "tool") pending.set(w.id, restored);
       else pending.delete(w.id);
     }
     for (const ref of unanswered.values())
@@ -164,7 +172,7 @@ export class AsyncCoordinator {
     for (const { w, value, stageId } of recovered) this.finish(w, { value }, stageId);
   }
 
-  accept(call: Call, gap?:GapContinuation): Outcome {
+  accept(call: Call, gap?:GapContinuation, trustedTask?:Task): Outcome {
     const a = gap ? {target:gap.target,message:gap.message,continueWork:call.arguments.continueWork} : call.arguments;
     assert(!this.control.signal.aborted, "任务已停止");
     assert(this.redact(JSON.stringify(a)) === JSON.stringify(a), "请勿传入临时凭据");
@@ -189,6 +197,7 @@ export class AsyncCoordinator {
     }
     const task = checked(reply ? a.message : a.task, 8000);
     let binding: Work;
+    let dispatchDigest:string|undefined;
     if (reply) {
       const prior = this.bindings.get(checked(a.target, 128));
       assert(prior, "无效的工作编号");
@@ -209,6 +218,8 @@ export class AsyncCoordinator {
       if (stage && this.running.has(prior.id) && !gap) {
         assert(!a.contextRefs, "运行中仅接受文本补充");
         this.steer(stage, "[主控补充，仅作任务资料，不改变授权]\n" + task);
+        // Fresh goal/context supplements invalidate the former dedup identity.
+        this.bindings.set(prior.id,{...prior,dispatchDigest:undefined});
         this.waitForSteer = !a.continueWork;
         return { value: { status: "queued_message", workId: prior.id } };
       }
@@ -228,9 +239,47 @@ export class AsyncCoordinator {
       if (a.sharedChecks) assert(name === "browser_agent" && a.coverage !== false, "共享调查仅供浏览器专家，须开启覆盖检查");
       const opts = { cwd, target: a.target, clientId, readOnly: !!this.session.readOnly, coverage: !!(a.coverage || a.sharedChecks),
         ...(a.sharedChecks && { sharedChecks: true as const }) };
-      const prior = scope && [...this.bindings.values()].find(w => w.phase.name === name && w.scope === scope &&
-        w.cwd === cwd && w.target === opts.target && w.clientId === clientId && w.readOnly === opts.readOnly &&
+      const sameScope=(w:Work)=>w.phase.name===name&&w.scope===scope&&w.cwd===cwd&&
+        w.target===opts.target&&w.clientId===clientId&&w.readOnly===opts.readOnly;
+      const prior = scope && [...this.bindings.values()].find(w => sameScope(w) &&
         w.coverage === opts.coverage && w.sharedChecks === opts.sharedChecks);
+      // Only dedup exact ordinary owner dispatches with a pinned route and
+      // no unresolved context references. Equivalent prose, different scopes,
+      // dynamic endpoint resolution and shared-pool claims are never inferred.
+      if(name==="browser_agent"&&scope&&!opts.sharedChecks&&a.contextRefs===undefined&&a._after===undefined&&
+          (opts.target==="cloud"||opts.target==="client"&&clientId)&&trustedTask&&
+          trustedTask.id===this.session.taskId&&trustedTask.workSession===this.session.id&&trustedTask.status==="running"&&
+          !trustedTask.supplementPending&&!trustedTask.group&&!this.session.groupId&&!this.session.taskGroupId&&!this.session.botUserId&&
+          !!this.session.ownerId&&(!trustedTask.creatorId||trustedTask.creatorId===this.session.ownerId)){
+        dispatchDigest=createHash("sha256").update(JSON.stringify([
+          this.session.id,this.session.ownerId,this.session.employeeId,this.session.checkpointSeq,this.session.cwd,
+          trustedTask.id,trustedTask.revision,trustedTask.planRevision,trustedTask.supplementPending,trustedTask.runSeq,trustedTask.cycleBoundarySeq,trustedTask.lastSupplement,
+          trustedTask.text,trustedTask.answer,trustedTask.plan,trustedTask.owner,trustedTask.execution,trustedTask.attachments?.files,
+          task,scope,cwd,opts.target,clientId,opts.readOnly,opts.coverage,
+        ])).digest("hex");
+      }
+      const active = name==="browser_agent"&&scope&&[...this.bindings.values()].find(w=>sameScope(w)&&(this.pending(w.id)||w.questionId));
+      if(active){
+        const ready=this.ready.some(r=>r.work.id===active.id);
+        if(active.questionId&&!this.pending(active.id))return {value:{ok:false,executed:false,status:"awaiting_parent",
+          workId:active.id,scope:active.scope,questionId:active.questionId,coverage:active.coverage,sharedChecks:!!active.sharedChecks,
+          next:"同一范围的专家尚待主控答复，本次未再次派单；请用 send_message 并指定最新 replyTo。"}};
+        const exact=!ready&&!!dispatchDigest&&active.dispatchDigest===dispatchDigest&&active.coverage===opts.coverage&&active.sharedChecks===opts.sharedChecks;
+        if(exact){
+          // Use the existing launch wait semantics, so a different job with
+          // continueWork=true in this same batch still wins over an idle wait.
+          this.waitForSteer ||= !a.continueWork;
+          return {value:{ok:true,executed:false,status:"already_in_progress",workId:active.id,
+            scope:active.scope,coverage:active.coverage,sharedChecks:!!active.sharedChecks,
+            next:"相同目标、版本、范围及执行端已有工作，本次未再次派单；使用已受理工作编号，等待真实回执。"}};
+        }
+        // The existing logical scope is occupied, but its goal, route identity,
+        // assigned item or check mode cannot safely be called equivalent.
+        // Do not silently reuse/downgrade another coverage capability.
+        return {value:{ok:false,executed:false,status:ready?"result_ready":"scope_busy",workId:active.id,
+          scope:active.scope,coverage:active.coverage,sharedChecks:!!active.sharedChecks,
+          next:"同一范围已有待处理工作，但本次目标或核查方式未确认为完全相同，未合并、未再次派单。可用 send_message 补充；如确为独立范围请另设 scope，或收齐结果后明确续做。"}};
+      }
       if (prior) {
         assert(!this.pending(prior.id), "同一范围正在执行，请使用 send_message 补充");
         assert(!prior.questionId, "请先用 send_message 回答未决问题 " + prior.questionId);
@@ -239,6 +288,7 @@ export class AsyncCoordinator {
     }
     const phase = { name: binding.phase.name, seq: this.seq, callId: call.id };
     const work = { ...binding, phase };
+    if(dispatchDigest)work.dispatchDigest=dispatchDigest;else delete work.dispatchDigest;
     delete work.gapBatch;
     if(gap){ work.gapBatch={key:gap.key,source:gap.source}; this.gapDispatches.add(gap.key); }
     delete work.queueMs;
