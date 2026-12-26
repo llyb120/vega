@@ -17,6 +17,7 @@ import { renderModelText, usesModelText as sessionUsesModelText } from "./model-
 import { TaskAdvisors, MissingAdviserConfiguration, adviserModels, type AdvisorRole } from "./task-advisors";
 import { CodingAdviserGate, codingAdviserScope, hasCodingDesign, savedCodingDesign } from "./coding-adviser-gate";
 import { MAIN_OWNS_CODING, AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES } from "./async-coordinator";
+import { COMPLETION_ASSOCIATION_GUIDE } from "./coverage-submission";
 import { AbortableSlotQueue } from "./slot-queue";
 import { cloudFor, cloudEnabled } from "./cloud";
 import { NEW_SESSION_NOTICE, NEW_TASK_NOTICE } from "./new-session";
@@ -3109,7 +3110,7 @@ export class Engine {
         const extra = session.asyncCoordinator
           ? "\n只引用实际回执中的原文或截图 URL，避免把归纳内容当成原文。补充改变范围时，停止范围外检查，不要为旧清单伪造完成记录。" +
             (session.phaseRole === "browser_agent"
-              ? "只查委派范围，复用 task_brief(op=evidence) 的已核实来源。同页尽量一次 browser_eval 批量提取完整行、单位、可见性和精确字面量，保留对象与结果对应关系。优先简短连续原文或截图 URL，无需精确计字；多条独立原文用 sources 逐条引用，不要拼接主观总结。最终清单结论单独提交。" +
+              ? "只查委派范围，复用 task_brief(op=evidence) 的已核实来源。先复用导航和操作已返回的原生页面文本；公开资料缺关键原文时优先 browser_view(query=实际关键词) 定点获取，明确完整行、单位、可见性和字面量。确需技术检查或聚合才用 browser_eval，返回只是工具输出，不是独立原文。固定验收明确指定工具时按原条件执行。优先简短连续原文或截图 URL，无需精确计字；多条独立原文用 sources 逐条引用，不要拼接主观总结。最终清单结论单独提交。" +
                 "仅普通调研的可选旁支可首次登记 optional=true，实查后仍无可靠依据用 unconfirmed 并附原文和调查范围 reason，明确披露未确认。必要项和查全不得降级。" +
                 (session.localBrowser ? "" : "优先在同一标签用 goto 连续核查，续做先确认旧标签仍存在。已取证的临时页及时关闭。导航默认返回 DOM 和正文，需图片时用 browser_view 或显式 view=true。不要重复已核实的范围。") : "")
           : "";
@@ -3122,7 +3123,7 @@ export class Engine {
           renderCoverage(tools.coverage.checks.current));
       }
       if (session.asyncCoordinator && session.phaseRole === "browser_agent") {
-        appendLoopNotice("按页面一次提取相关行与原文，给出来源 URL 和对应结论，汇总表优先。独立、无需前一步结果的只读页面可同轮批量打开，后续操作明确指定 tab。已有可见原文时不重复翻页或定时等待。遇到登录、交互或用户指定的顺序时按实际依赖执行。");
+        appendLoopNotice("按页面一次提取相关行、来源 URL 与对应原文，汇总表优先。已有原生正文直接引用；公开资料缺关键原文才用 browser_view(query) 定点，技术检查/聚合可用 browser_eval（仅工具输出），固定验收指定工具仍按原条件。独立只读页面可同轮批量打开，后续指定 tab；已有足够证据不重复翻页、定时等待或为可选关联增加调用。遇到登录、交互或用户指定的顺序按依赖执行。");
       }
       const gitConflictDelegationNotice =
         "[宿主委派提醒] 检测到 Git 合并/变基/拉取/推送冲突或分支分叉（请保持原任务切出基线不变，禁止擅自改写基线、重建同名分支或强推覆盖）。请立即委派给 code_agent 处理冲突排查与安全合入/cherry-pick，或向用户说明分叉情况并请求授权。";
@@ -3721,7 +3722,8 @@ export class Engine {
             if (session.asyncCoordinator && assigned) {
               const fixed = await tools.fixedRequirementView(assigned, 0, 32);
               if (fixed) dynamic += "\n[宿主固定验收范围及已登记核查项（仅固定来源是已认证用户要求；登记项不是全集，不是证据或新授权）] " +
-                JSON.stringify(fixed) + "\n复用已有真实回执；同次 task_complete 的可选 coverage 可关联稳定项 ID、原始 ref 和短原文，未确认如实说明。不为登记或统计新增调用或重复查询；更多项仅按需用 task_brief(op=coverage, offset=N) 查看。";
+                JSON.stringify(fixed) + "\n更多项仅按需用 task_brief(op=coverage, offset=N) 查看，未确认如实说明。";
+              if(!session.novaChecks)dynamic += "\n" + COMPLETION_ASSOCIATION_GUIDE;
             }
           }
           dynamic += await tools.rules(model, assigned?.text);

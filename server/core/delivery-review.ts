@@ -5,6 +5,7 @@ import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
 import { isSuccessfulObservation, isUiSandboxUrl, checkCoverage } from "./agent-phase";
 import { buildCoverageSummary, coverageAnchors, receiptDigest, EVIDENCE_GUIDE, type Coverage } from "./coverage";
 import { indexedReceipt } from "./frame-receipt-index";
+import { containsSensitiveEnvelope } from "./review-evidence-store";
 import { isSource, focusedExcerpt, linkEvidence, pageExcerpt, renderedPage, type ReviewFile } from "./delivery-evidence";
 import { checkedExcerpt, type CheckedExcerpt } from "./interim-delivery";
 import { type GapList } from "./review-gaps";
@@ -460,29 +461,108 @@ export function browserObservations(rows: readonly Readonly<Message>[], stage: s
   const { matches } = linkEvidence(task, result, "", evals, raw);
   // Bound preview text, never the index. An older extraction may be the only
   // record of a fact even when a later visit to that URL scored higher.
-  const indexed = new Map<string, { id: string; quote: string; unconfirmed?: string }[]>();
+  const indexed = new Map<string, { id: string; quote?: string; quoteTruncated?: true; quoteUnavailable?: true; quoteChars?: number; unconfirmed?: string }[]>();
   const sourceRows = new Map(rows.filter(r=>r.role==="tool").map(r=>[r.seq,r]));
+  const queryCalls=new Set(rows.flatMap(row=>(row.calls||[]).filter(call=>call.name==="browser_view"&&
+    typeof call.arguments?.query==="string"&&!!call.arguments.query.trim()).map(call=>call.id)));
+  const queryPages=new Map<Readonly<Message>,{text:string}>();
+  for(const row of sourceRows.values()){
+    if(row.name!=="browser_view")continue;
+    const requested=!!row.callId&&queryCalls.has(row.callId);
+    // An explicit query with an unreadable/partial receipt still must not
+    // fall back to a raw JSON preview. A valid old query can be recognized
+    // from its stored host metadata even if the issuing turn is unavailable.
+    if(!requested&&!row.text?.includes('"queryText"'))continue;
+    let value:any;
+    if(row.text&&row.text.length<=64000)try{value=JSON.parse(row.text);}catch{}
+    if(!requested&&value&&!Object.hasOwn(value,"queryText"))continue;
+    const text=typeof value?.text==="string"&&value.queryText?.textDisabled!==true&&
+      !containsSensitiveEnvelope(row.text||"")?value.text:"";
+    queryPages.set(row,{text});
+  }
+  // These flags describe the handoff, not new evidence authority. A rendered
+  // browser capture is only a native candidate; the final gate independently
+  // checks current frame, source identity, self-produced state and actual text.
+  const truncatedMarker=/\[truncated(?: \d+ bytes)?\]|\[Output truncated at|\[Showing lines |elided tool result/i;
+  const partials=new Map<Readonly<Message>,boolean>();
+  const partial=(row:Readonly<Message>|undefined)=>{
+    if(!row)return false;
+    if(partials.has(row))return partials.get(row)!;
+    let limited=!!row.reviewEvidence?.partial ||
+      (!!row.reviewEvidence && row.reviewEvidence.state!=="captured") || truncatedMarker.test(row.text||"");
+    // Older receipts may have retained only the explicit tool flags.
+    if(!limited&&row.text&&row.text.length<=64000)try{
+      const value=JSON.parse(row.text);
+      limited=value?.truncated===true||value?.previewTruncated===true||value?.inlineTruncated===true;
+    }catch{}
+    partials.set(row,limited);return limited;
+  };
   for (const item of checks) for (const anchor of coverageAnchors(item)) {
     if (!anchor.evidence || anchor.ref) continue;
     const origin=sourceRows.get(anchor.seq);
     if(anchor.receiptDigest && (!origin || receiptDigest(origin)!==anchor.receiptDigest))continue;
     const ref = stage + "#" + anchor.seq;
     const items = indexed.get(ref) || [];
-    items.push({ id: item.id, quote: clip(anchor.evidence,EVIDENCE_GUIDE), ...(item.status === "unconfirmed" && { unconfirmed: item.reason }) });
+    const quote=anchor.evidence,quoteChars=Array.from(quote).length;
+    const incomplete=quoteChars>EVIDENCE_GUIDE||partial(origin)||truncatedMarker.test(quote);
+    // Never append a fabricated marker to a quote the model is told to copy.
+    // A longer/partial passage can still be referenced but must not be offered
+    // as a copy-ready statement. Keep the existing exact short image references.
+    const queryPage=origin&&queryPages.get(origin);
+    const literal=!!origin && ((queryPage?queryPage.text.includes(quote):
+      origin.text?.includes(quote)||origin.text?.includes(JSON.stringify(quote).slice(1,-1))) ||
+      origin.images?.some(image=>image.url===quote));
+    const safe=literal&&!containsSensitiveEnvelope(quote);
+    items.push({id:item.id,...(incomplete?{quoteTruncated:true as const,quoteChars}:safe?{quote}:{quoteUnavailable:true as const}),
+      ...(item.status === "unconfirmed" && { unconfirmed: item.reason })});
     indexed.set(ref, items);
   }
+  const sourceRow=(p:Proof)=>sourceRows.get(Number(p.ref.slice(p.ref.lastIndexOf("#")+1)));
+  const queryPage=(p:Proof)=>{const row=sourceRow(p);return row&&queryPages.get(row);};
   const index = [...new Set([...byProof.keys(), ...matches.keys(), ...evals.reverse(), ...sources])].filter(p => !query ||
-    [p.ref, p.lastSeenUrl, raw.get(p), JSON.stringify(indexed.get(p.ref))].some(s => s?.toLowerCase().includes(query)));
+    [p.ref, p.lastSeenUrl, queryPage(p)?.text??raw.get(p), JSON.stringify(indexed.get(p.ref))].some(s => s?.toLowerCase().includes(query)));
   const width = Math.floor(16000 / Math.max(1, index.length));
   return index.map(p => {
     const page = byProof.get(p);
     const full = raw.get(p) || "";
-    const at = query ? full.toLowerCase().indexOf(query) : -1;
-    const text = at >= 0 ? full.slice(Math.max(0, at - Math.floor(width / 3))) : page?.text ?? matches.get(p)?.excerpt ?? p.result;
+    const returned=queryPage(p);
+    const searchable=returned?.text??full;
+    const at = query ? searchable.toLowerCase().indexOf(query) : -1;
+    const start=at>=0?Math.max(0,at-Math.floor(width/3)):0;
+    const text = at >= 0 ? searchable.slice(start) : returned?.text ?? page?.text ?? matches.get(p)?.excerpt ?? p.result;
     const chars = Array.from(text);
     const excerpt = chars.length <= width ? text : width ? chars.slice(0, width - 1).join("") + "…" : "";
-    return { ref: p.ref, lastSeenUrl: page?.url || p.lastSeenUrl || renderedPage(p.tool, full)?.url, excerpt, probes: p.probes,
-      ...(indexed.has(p.ref) && { checks: indexed.get(p.ref) }) };
+    const nativePage=renderedPage(p.tool,full);
+    const row=sourceRow(p);
+    let nativeCandidate=false;
+    let queryLimits: {scope:"viewport"|"all",scanLimited?:boolean,outputLimited?:boolean,unsupported?:true,textDisabled?:true}|undefined;
+    const receiptPartial=partial(row);
+    if((nativePage||p.tool==="browser_view") && full.length<=64000 && row?.name===p.tool && row.text===full && indexedReceipt(row) &&
+        !receiptPartial && !isSandboxObservation(p,raw) && !containsSensitiveEnvelope(full)) {
+      try {
+        const v=JSON.parse(full);
+        const identified=typeof v.tab==="string"&&!!v.tab&&typeof v.snapshotId==="string"&&!!v.snapshotId&&
+          !v.loadingHint&&v.executed!==false&&v.ok!==false;
+        // A query describes the bounded visible-text search, not whether the
+        // exact returned receipt was archived completely. No-match, omitted
+        // frames and legacy unsupported clients do not prove absence.
+        const q=p.tool==="browser_view"&&identified?v.queryText:undefined;
+        if(q&&(q.scope==="viewport"||q.scope==="all"))queryLimits={
+          scope:q.scope,...(typeof q.scanLimited==="boolean"&&{scanLimited:q.scanLimited}),
+          ...(typeof q.outputLimited==="boolean"&&{outputLimited:q.outputLimited}),
+          ...(q.unsupported===true&&{unsupported:true as const}),
+          ...(q.textDisabled===true&&{textDisabled:true as const}),
+        };
+        nativeCandidate=!!nativePage&&identified&&!queryLimits?.textDisabled;
+      } catch{}
+    }
+    const sourceKind=p.tool==="browser_eval"?"tool_output":nativeCandidate?"native_page_candidate":"unclassified";
+    // Even a complete tool receipt may intentionally be presented as a focused
+    // window. Distinguish that bounded preview from a partial captured receipt.
+    const excerptTruncated=chars.length>width||(returned?start>0:text!==full&&text!==nativePage?.text);
+    return { ref: p.ref, tool:p.tool, sourceKind, lastSeenUrl: page?.url || p.lastSeenUrl || nativePage?.url, excerpt, probes: p.probes,
+      ...(excerptTruncated&&{excerptTruncated:true as const}),...(receiptPartial&&{receiptPartial:true as const}),
+      ...(queryLimits&&{queryLimits}),...(indexed.has(p.ref) && { checks: indexed.get(p.ref) }) };
   });
 }
 
