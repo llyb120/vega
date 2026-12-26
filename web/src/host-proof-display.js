@@ -92,7 +92,7 @@ function interpretation(fact,citation,source){
     return {badge:"程序条件不满足",summary:"仅确认指定检查条件不匹配。"};
   if(citation==="typed_condition" || !citation && fact.state==="condition_met" && fact.evidenceState==="linked")
     return {badge:"程序条件满足",summary:"仅确认指定检查条件满足。"};
-  if(fact.state==="not_disclosed" && fact.evidenceState==="linked")
+  if(citation==="native_observation" && source?.notDisclosed===true && fact.state==="not_disclosed" && fact.evidenceState==="linked")
     return {badge:"来源明确未公开",summary:"只能确认该来源未公开；不能推断实际数值、范围或不存在。"};
   if(citation==="tool_output")return {badge:"工具回执",summary:"仅核对到工具返回内容，报告结论仍待核实。"};
   if(source?.freshness==="current_state_unconfirmed")

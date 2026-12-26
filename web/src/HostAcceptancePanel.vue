@@ -17,6 +17,14 @@ const issues = computed(() => hostDeliveryIssues(status.value, props.versionDeta
 const issueLimit = ref(8), cardLimit=ref(3), relationLimit=ref(3), overviewEl=ref(null);
 const proofView=computed(()=>hostProofDisplay(display.value,issues.value,props.versionDetail?props.causalIndex:undefined,
   props.versionDetail?props.requirementSources:undefined,props.versionDetail?props.requirementClaims:undefined));
+const claimPairing = computed(() => {
+  const paired = proofView.value.cards.filter(fact => fact.claimLinked).length;
+  const unpaired = proofView.value.unresolved.filter(issue => issue.claimText && !issue.fact?.claimLinked);
+  if (!paired && !unpaired.length) return;
+  const unlinked = new Set((props.requirementClaims || []).filter(claim => claim?.citationState === "unlinked").map(claim => claim.factId));
+  if (unpaired.some(issue => !unlinked.has(issue.fact?.id))) return;
+  return { total: paired + unpaired.length, paired };
+});
 const pendingPreview=computed(()=>proofView.value.pending.slice(0,2).map(x=>x.label).join("、"));
 const meaningfulRelations=computed(()=>proofView.value.relationships.filter(r=>r.process));
 const requirementSection={key:"requirements"},executionSection={key:"execution"},issueSection={key:"unresolved"};
@@ -79,6 +87,10 @@ const availabilityLabel = value => ({ captured: "已留存原始回执", capture
   <details v-if="status || versionDetail" ref="overviewEl" class="host-facts" :class="{compact, gaps: status?.kind === 'host_gaps'}" :open="openCausal || !compact">
     <summary><Icon name="layers" :size="15" /><strong>结论与依据</strong><span v-if="status" class="host-facts-note">{{ scopeBadge }}</span><span v-else class="host-facts-note">本版未留存证据摘要</span></summary>
     <div class="host-facts-content">
+      <div v-if="claimPairing" class="proof-pairing">
+        <p>本版交付检查 · {{ kind }}</p>
+        <p>本版有报告陈述的 {{ claimPairing.total }} 项中，{{ claimPairing.paired }} 项已配对引文。</p>
+      </div>
       <p v-if="status && !hideSemantic" class="proof-disclaimer">仅据本版留存记录；未进行语义复核。</p>
       <section class="host-fact-section host-requirements" aria-label="需求与结论依据">
         <p v-if="!proofView.cards.length" class="facts-empty">{{ versionDetail ? '尚无可核对的结论与原始依据对应；这不代表报告未作答。' : '依据对应尚待核对，不代表报告没有给出结果。' }}</p>
@@ -262,6 +274,7 @@ const availabilityLabel = value => ({ captured: "已留存原始回执", capture
 .fact-provenance{display:flex;gap:4px 7px;flex-wrap:wrap;margin-top:4px;color:var(--muted)}.fact-provenance small{font-size:11px;overflow-wrap:anywhere}
 .source-info{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin-top:4px}.source-info small{color:var(--muted)}
 .proof-slice{margin-top:6px;min-width:0;overflow-wrap:anywhere}.proof-slice pre{white-space:pre-wrap;word-break:break-word;max-height:340px;overflow:auto;background:var(--surface-2);padding:8px;border-radius:6px;font-size:12px}
+.proof-pairing p{margin:2px 0}
 .proof-disclaimer,.proof-limit{color:var(--muted);font-size:11px;line-height:1.4;overflow-wrap:anywhere}.proof-disclaimer{margin:5px 0 7px}.host-requirements{margin:6px 0}
 .proof-conclusion-list{display:grid;gap:6px}.proof-conclusion-list li{padding:7px 8px;border:1px solid var(--border);border-radius:8px;background:var(--surface)}
 .proof-card-heading{display:flex;align-items:baseline;gap:5px 8px;flex-wrap:wrap;color:var(--text);min-width:0}

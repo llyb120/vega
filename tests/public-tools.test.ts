@@ -276,6 +276,13 @@ test("browser definitions are a leading block of 8 tools only in eligible comput
       assert.equal(JSON.stringify(chrome(list)), expected);
       assert.equal(JSON.stringify(list.slice(0, CHROME_TOOL_DEFINITIONS.length)), expected, "browser block leads the list");
     }
+  const parent=await store.newSession({scene:"lightweight",employeeId:"e",taskId:"task",asyncCoordinator:true});
+  const phase=await store.phaseStage(parent,"browser_agent","computer","p/x",1);
+  const queryDoc=async(session:typeof phase)=>(await defs(session)).find(d=>d.name==="browser_tabs")!.parameters.properties.query.description;
+  assert.match(await queryDoc(phase),/open\/goto.*与 url 并列/);
+  assert.equal(await queryDoc(await store.session(phase.id)),await queryDoc(phase));
+  const old=await store.newSession({scene:"computer",phaseRole:"browser_agent",employeeId:"e",taskId:"task",asyncCoordinator:true});
+  assert.equal(await queryDoc(old),JSON.parse(expected)[0].parameters.properties.query.description);
   assert.equal(chrome(await defs(await store.newSession({ scene: "computer", readOnly: true }))).length, 0, "read-only sessions stay without browser tools");
   assert.equal(chrome(await defs(await store.newSession({ scene: "lightweight", employeeId: "e" }))).length, 0, "employee chat stays without browser tools");
 });

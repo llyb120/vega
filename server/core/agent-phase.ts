@@ -863,7 +863,7 @@ function shortHash(text: string): string {
 }
 
 /** Normalize volatile browser text (timestamps, clocks, durations, hashes, random file URLs, long numeric IDs) while preserving short structural labels. */
-function normalizeVolatileBrowserText(raw: string, opts?: { stripElementTags?: boolean }): string {
+function normalizeVolatileBrowserText(raw: string, opts?: { stripElementTags?: boolean; observedNumbers?: Set<string> }): string {
   let out = String(raw || "")
     .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, "<ts>")
     .replace(/\b\d{4}[/-]\d{1,2}[/-]\d{1,2}\b/g, "<date>")
@@ -872,8 +872,10 @@ function normalizeVolatileBrowserText(raw: string, opts?: { stripElementTags?: b
     .replace(/\d+(?:\.\d+)?\s*(?:毫秒|秒前|秒钟前|秒|分钟前|分钟|小时前)/g, "<dur>")
     .replace(/\/api\/files\/[^\s"'<>)]+/g, "<file>")
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<uuid>")
-    .replace(/\b[0-9a-f]{12,}\b/gi, "<hex>")
-    .replace(/\b\d{6,}\b/g, "<num>");
+    .replace(/\b[0-9a-f]{12,}\b|\b\d{6,}\b/gi, token => {
+      if (opts?.observedNumbers && /^\d+$/.test(token)) opts.observedNumbers.add(token);
+      return token.length >= 12 ? "<hex>" : "<num>";
+    });
   if (opts?.stripElementTags) {
     out = out.replace(/\[\d+\]/g, "[#]");
   }
@@ -970,7 +972,7 @@ function explicitNativeNavigationQuery(args: Record<string, any>) {
  * lines from an identified, successfully observed page. This is a progress
  * heuristic only, never evidence authority or a semantic pass. */
 function nativeQueryProgressKeys(call: { name: string; arguments?: Record<string, any> },
-    outcome: { value?: any; error?: boolean } | undefined) {
+    outcome: { value?: any; error?: boolean } | undefined, knownQueries: ReadonlySet<string>, knownLines: ReadonlySet<string>) {
   const args = call.arguments || {}, v = outcome?.value, meta = v?.queryText;
   const nav = call.name === "browser_tabs";
   const q = nav ? explicitNativeNavigationQuery(args) :
@@ -993,13 +995,37 @@ function nativeQueryProgressKeys(call: { name: string; arguments?: Record<string
     // A redirect or failed navigation must not reset the requested URL's guard.
     if(nav && normLoopUrl(new URL(args.url).href)!==url)return;
   } catch { return; }
-  const lines = new Set<string>();
+  const queryKey = shortHash(JSON.stringify([url,q]));
+  const newQuery = !knownQueries.has(queryKey);
+  const remaining = MAX_NATIVE_QUERY_LINE_KEYS - knownLines.size;
+  if (!remaining || (newQuery && knownQueries.size >= MAX_NATIVE_QUERY_KEYS)) return;
+  const newLines = new Set<string>();
+  let matched = false, freshMatch = false;
+  const add = (key: string, eligible: boolean) => {
+    if (!knownLines.has(key)) {
+      newLines.add(key);
+      freshMatch ||= eligible;
+    }
+    return newLines.size <= remaining;
+  };
+  const requestedNumbers = new Set(q.match(/\b\d{6,}\b/g) || []);
   for (const line of v.text.split(/\r?\n/)) {
     if (!line.toLowerCase().includes(q)) continue;
-    const normalized = normalizeVolatileBrowserText(line).toLowerCase();
-    if (normalized) lines.add(shortHash(JSON.stringify([url, normalized])));
+    const numbers = new Set<string>();
+    const normalized = normalizeVolatileBrowserText(line, { observedNumbers: numbers }).toLowerCase();
+    if (!normalized) continue;
+    const lineKey = shortHash(JSON.stringify([url, normalized]));
+    matched = true;
+    if (!add(lineKey, true)) return;
+    // Record every number already seen on this row, including passive views.
+    // Only a specifically requested whole number can distinguish another row
+    // of the same shape. Timestamps, durations and hashes were removed first.
+    for (const number of numbers) {
+      const key = shortHash(JSON.stringify([lineKey, number]));
+      if (!add(key, requestedNumbers.has(number))) return;
+    }
   }
-  if (lines.size) return { query: shortHash(JSON.stringify([url,q])), lines };
+  if (matched) return { queryKey, newLines, progressed: newQuery && freshMatch };
 }
 
 function callSignature(call: { name: string; arguments?: Record<string, any> }): string {
@@ -1195,10 +1221,21 @@ function errorOnlySignature(
   const parts: string[] = [];
   for (let i = 0; i < calls.length; i++) {
     const outcome = outcomes[i];
-    if (!isSubstantiveToolError(calls[i], outcome)) return "";
     const v = outcome?.value;
+    const failedWithView = failedBrowserEval(calls[i], outcome) && hasBrowserEvalFeedback(calls[i], v);
+    if (!failedWithView && !isSubstantiveToolError(calls[i], outcome)) return "";
     const msg = normalizeErrorText(v?.error || v?.reason || v?.status || v?.output || v || "error", 120);
-    parts.push(`${calls[i].name}:${msg}`);
+    // A fresh snapshot ID (or a different failing script) can still describe
+    // the same page. A materially different observation gets its own signature.
+    const feedback = failedWithView ? shortHash(JSON.stringify([
+      v.tab, normLoopUrl(v.url), normalizeVolatileBrowserText(v.title),
+      normalizeVolatileBrowserText(v.text), normalizeVolatileBrowserText(v.elements, { stripElementTags: true }),
+      // For an image-only view the host reuses the viewport image URL after
+      // comparing pixels. Untracked filenames and fresh snapshot IDs vary.
+      !String(v.text || '').trim() && !String(v.elements || '').trim() && Array.isArray(v.images)
+        ? v.images.filter((im: any) => im?.frameStream === v.tab + ":viewport").map((im: any) => im.url) : [],
+    ])) : "";
+    parts.push(`${calls[i].name}:${msg}${feedback && ":" + feedback}`);
   }
   return parts.sort().join("|");
 }
@@ -1235,16 +1272,12 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
   const nativeQueryKeys=restoreHashes(snap?.nativeQueryKeys,MAX_NATIVE_QUERY_KEYS);
   const nativeQueryLineKeys=restoreHashes(snap?.nativeQueryLineKeys,MAX_NATIVE_QUERY_LINE_KEYS);
   const rememberNativeQuery=(call:{name:string;arguments?:Record<string,any>},outcome:{value?:any;error?:boolean}|undefined)=>{
-    const keys=nativeQueryProgressKeys(call,outcome);
-    if(!keys)return false;
-    const newQuery=!nativeQueryKeys.has(keys.query),novelLines=[...keys.lines].filter(key=>!nativeQueryLineKeys.has(key));
-    // Conservatively stop exempting navigation when the bounded history fills.
-    // Eviction would let previously seen queries/results masquerade as novel.
-    if(nativeQueryKeys.size+(newQuery?1:0)>MAX_NATIVE_QUERY_KEYS ||
-        nativeQueryLineKeys.size+novelLines.length>MAX_NATIVE_QUERY_LINE_KEYS)return false;
-    nativeQueryKeys.add(keys.query);
-    for(const key of novelLines)nativeQueryLineKeys.add(key);
-    return newQuery&&novelLines.length>0;
+    // Commit only a complete observation that fits in the bounded history.
+    const keys = nativeQueryProgressKeys(call,outcome,nativeQueryKeys,nativeQueryLineKeys);
+    if (!keys) return false;
+    nativeQueryKeys.add(keys.queryKey);
+    for (const key of keys.newLines) nativeQueryLineKeys.add(key);
+    return keys.progressed;
   };
   let consecutiveWaitOnly = Number.isFinite(snap?.consecutiveWaitOnly) ? Math.max(0, Math.floor(snap!.consecutiveWaitOnly)) : 0;
   let consecutiveBashPollOnly = Number.isFinite(snap?.consecutiveBashPollOnly) ? Math.max(0, Math.floor(snap!.consecutiveBashPollOnly)) : 0;

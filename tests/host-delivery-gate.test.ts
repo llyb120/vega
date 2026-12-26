@@ -443,3 +443,76 @@ test("real direct UI add of identical benchmark questions registers scope withou
     assert.equal(systems.size,1);assert.equal(schemas.size,1);
   }finally{await f.close();}
 });
+
+test("parallel original reads expose distinct main refs without rewriting raw evidence or splitting ACP units",{timeout:30000},async()=>{
+  const f=await fixture();let calls=0;
+  try{
+    const paths=["catalog.txt","correction.txt"].map(name=>join(f.cwd,name));
+    const quotes=["当前月费是 37。","每周额度是 7。"];
+    await writeFile(paths[0],"旧月费是 29。");
+    await writeFile(paths[1],quotes.join("\n"));
+    const job=await f.add("要查清：\n1. 当前月费\n2. 每周额度");
+    const {units}=await import("../server/core/history");
+    const {readTaskPerformance}=await import("../server/core/task-performance");
+    f.engine.providers.chat=async(_model,_system,rows)=>{
+      if(++calls===1)return {role:"assistant",text:"",calls:paths.map((path,i)=>({name:"read",id:"read-"+i,arguments:{path}}))};
+      assert.equal(calls,2);
+      const task=(await f.employee.findTask(job.id))!,root=await f.store.session(task.workSession!);
+      const set=await ensureTaskRequirementSet(f.store,root,task);
+      assert.equal(set?.items.length,2);
+      const wire=rows.filter(m=>m.name==="read"&&m.role==="tool");
+      assert.equal(wire.length,2);
+      const refs=wire.map(m=>/^\[(main#\d+)\]/.exec(m.text||"")?.[1]);
+      assert.deepEqual(refs,wire.map(m=>"main#"+m.seq));
+      const raw=await f.store.messages(root.id);
+      const reads=raw.filter(m=>m.name==="read"&&m.role==="tool");
+      assert.equal(reads.length,2);
+      assert(!reads.some(m=>m.text?.includes("main#")));
+      assert.equal(units(raw).find(u=>u.ref===reads[0].seq)?.end,reads[1].seq);
+      return call("done","task_complete",{summary:quotes.join("\n"),evidence:"读取勘误。",
+        coverage:set!.items.map((item,i)=>({id:item.id,claim:quotes[i],evidence:quotes[i],ref:refs[1]}))});
+    };
+    const done=await f.run(job.id);
+    assert.equal(done.status,"done",done.waiting||done.result);
+    assert.equal(calls,2);
+    const perf=await readTaskPerformance(f.store,f.employee.employeeId,"owner",done,{id:"owner",authorizeAssociationDiagnostics:async()=>true});
+    assert.equal(perf.completionAssociations?.frozenVersion?.pairedClaimCount,2);
+  }finally{await f.close();}
+});
+
+test("owner diagnostics suggest only a unique same-batch original, never relink or grant an unreadable sibling",{timeout:30000},async()=>{
+  const f=await fixture();let calls=0;
+  try{
+    const paths=["first","second","third"].map(name=>join(f.cwd,name+".txt"));
+    const quotes=["当前月费是 37。","每周额度是 7。"];
+    for(const [i,body] of ["旧月费是 29。",quotes.join("\n"),quotes[1]].entries())await writeFile(paths[i],body);
+    const job=await f.add("要查清：\n1. 当前月费\n2. 每周额度");
+    const {readTaskPerformance}=await import("../server/core/task-performance");
+    let expectedRef="";
+    f.engine.providers.chat=async(_model,_system,rows)=>{
+      if(++calls===1)return {role:"assistant",text:"",calls:paths.map((path,i)=>({name:"read",id:"read-"+i,arguments:{path}}))};
+      assert.equal(calls,2);
+      const task=(await f.employee.findTask(job.id))!,root=await f.store.session(task.workSession!);
+      const set=await ensureTaskRequirementSet(f.store,root,task);
+      const reads=rows.filter(m=>m.name==="read"&&m.role==="tool");
+      expectedRef="main#"+reads[1].seq;
+      return call("done","task_complete",{summary:quotes.join("\n"),evidence:"读取勘误。",
+        coverage:set!.items.map((item,i)=>({id:item.id,claim:quotes[i],evidence:quotes[i],ref:"main#"+reads[0].seq}))});
+    };
+    const done=await f.run(job.id);
+    assert.equal(done.status,"done",done.waiting||done.result);
+    const diagnose=(allowed:boolean)=>readTaskPerformance(f.store,f.employee.employeeId,"owner",done,
+      {id:"owner",authorizeAssociationDiagnostics:async()=>allowed});
+    const perf=await diagnose(true);
+    assert.deepEqual(perf.completionAssociations?.frozenVersion,{claimCount:2,pairedClaimCount:0});
+    assert.deepEqual(perf.completionAssociations?.citationDiagnostics,[
+      {claimOrdinal:1,sourceStatus:"batch_quote_unique",suggestedRef:expectedRef},
+      {claimOrdinal:2,sourceStatus:"batch_quote_ambiguous"}]);
+    assert.equal((await diagnose(false)).completionAssociations?.citationDiagnostics,null);
+    const {Redactor}=await import("../server/core/util");
+    const redact=new Redactor();redact.add(quotes[1]);
+    const hidden=await readTaskPerformance(f.store,f.employee.employeeId,"owner",done,
+      {id:"owner",authorizeAssociationDiagnostics:async()=>true,sourceRedactor:()=>redact});
+    assert.equal(JSON.stringify(hidden.completionAssociations?.citationDiagnostics).includes("suggestedRef"),false);
+  }finally{await f.close();}
+});

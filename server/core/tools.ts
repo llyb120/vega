@@ -1104,7 +1104,7 @@ export class Tools {
       !!this.session.localAgent,
       this.session.localPlatform || "",
       offersPhase,
-      this.session.phaseToolsFrozen, this.session.appuseFrozen, this.rsiMode,
+      this.session.phaseToolsFrozen, this.session.appuseFrozen, this.session.navigationQueryV1, this.rsiMode,
       ctx,
     ]);
     if (this.defsCache?.key === cacheKey) return this.defsCache.defs as Tool[];
@@ -1577,6 +1577,11 @@ export class Tools {
     for (const def of defs) {
       def.parameters = structuredClone(def.parameters);
       def.parameters.properties ??= {};
+      // Do not mutate the shared definitions or change a resumed stage's cached prefix.
+      if (browserAgent && this.session.navigationQueryV1 && def.name === "browser_tabs") {
+        def.parameters.properties.query.description =
+          "list 按标题或 URL 筛选标签。open/goto 时与 url 并列传入 query，在导航后检索已加载的可见正文。保留原网址，不要把检索词拼进 URL。";
+      }
       if (hasCodingAdvisers(this.session) && !this.activePhaseRole && !this.session.relayComputer && KIND_TOOLS.has(def.name))
         def.parameters.properties._workKind = WORK_KIND;
       if (!OMIT_AFTER_TOOLS.has(def.name)) {

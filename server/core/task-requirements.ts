@@ -159,6 +159,10 @@ function parseNumberedSourceQuestions(text:string):Parsed|undefined{
   const rows=text.split("\n");
   // Leave the existing object, prose and typed grammars alone.
   if(rows.length<3||!/^\s*1[.、)]\s+https?:\/\//u.test(rows[1]||""))return;
+  // Bare URL inventories belong to the existing fixed-object grammar. Only
+  // yield when every row is a URL, so an incomplete or mixed question list
+  // cannot silently lose the malformed row and become authoritative.
+  if(rows.slice(1).every(line=>/^\s*(?:\d+[.、)]|[-*])\s*https?:\/\/[^\s：？?#]+\s*$/u.test(line)))return;
   const header=/^(?:请\s*)?(?:(?:仅|只)\s*)?(?:(?:逐项|逐个|全部)\s*)?(?:调查|核查|检查|查看|访问|阅读|核实|确认|研究|查)以下\s*(\d{1,4}|[一二两三四五六七八九十]{1,3})\s*(?:个|项|条|份)\s*(.*?)\s*[：:]$/u.exec(rows[0].trim());
   if(!header)return;
   const count=sourceQuestionCount(header[1]);
@@ -439,16 +443,24 @@ async function capturedCurrent(store:Store,task:Task,p:EmployeeProfile,cap:Captu
 type SavedSet=RequirementSetV1&{authority?:Captured[]};
 export async function ensureTaskRequirementSet(store:Store,root:Session,task:Task):Promise<RequirementSetV1|undefined>{
   const context=await frameIdentity(store,root,task);if(!context)return;
-  const revision=revisionOf(task),frame=context.frame,attachments=attachmentDigest(task),
-    key="set:"+revision+":"+frame+(attachmentFiles(task).length?":"+attachments:"")+":scope-v2:"+sourceDigest(task.text||""),k=kind(task.id);
+  const revision=revisionOf(task),frame=context.frame,attachments=attachmentDigest(task),k=kind(task.id);
+  const frameKey="set:"+revision+":"+frame+(attachmentFiles(task).length?":"+attachments:"");
+  const dispatchDigest=sourceDigest(task.text||"");
+  const key=frameKey+":scope-v3:"+dispatchDigest,legacyKey=frameKey+":scope-v2:"+dispatchDigest;
   const revalidate=async(saved:SavedSet)=>{
     for(const cap of saved.authority||[])if(!await capturedCurrent(store,task,context.p,cap,root.employeeId!))
       return {...saved,items:[],expectedCount:undefined,scope:"unknown" as const,...(saved.items.length&&{unavailable:true as const})};
     return saved;
   };
   const visible=(saved:SavedSet):RequirementSetV1=>{const {authority,...rest}=saved;return rest;};
-  const existing=await store.object<SavedSet>(k,key);
+  const cached=await store.objectsByIds<SavedSet>(k,[key,legacyKey]);
+  const existing=cached.get(key),legacy=cached.get(legacyKey);
   if(existing)return visible(await revalidate(existing));
+  // An earlier parser could freeze an empty set for an actual numbered URL
+  // inventory. Re-evaluate only live, empty sets backed by captured user input.
+  // Existing requirements and completed task scopes keep their original frame.
+  if(legacy&&(task.status!=="running"||legacy.scope!=="unknown"||legacy.items.length||
+      legacy.expectedCount||legacy.unavailable||!legacy.authority?.length))return visible(await revalidate(legacy));
   // Immutable per-revision sources; no ability for task_progress or a model
   // to replace an established denominator. Revision advances preserve prior
   // exact items on an unknown/ordinary amendment, never infer deletion.
@@ -592,6 +604,7 @@ type PreparedReceipt=ReturnType<typeof sourceJSON>;
 // any later reading. Never cut a substantive statement to fit the budget.
 export type RequirementExcerptPointer={ref:string;format:"read"|"page"|"raw";start:number;chars:number;digest:string};
 const EXCERPT_MAX=320;
+const REPORT_SOURCE_LIMIT=16;
 function excerptPointer(ref:string,format:RequirementExcerptPointer["format"],text:string,start:number,chars:number):RequirementExcerptPointer|undefined{
   if(!Number.isSafeInteger(start)||start<0||!Number.isSafeInteger(chars)||chars<1||chars>EXCERPT_MAX||start+chars>text.length)return;
   const excerpt=text.slice(start,start+chars);
@@ -893,11 +906,15 @@ function unresolvedStatement(text:string){
   return /[?？]/.test(text)||
     /^(?:请|需要|拟|待|是否|如何|为什么|查清|确认|如果|若|假设|假如|例如|示例|可能|预计|并非|不是|不代表|what\b|which\b|whether\b|please\b|check\b|if\b|example\b|maybe\b)/i.test(text.trim());
 }
-function explicitUndisclosed(topic:string,statement:string){
+function explicitUndisclosed(item:RequirementItemV1,statement:string){
   const normalized=statement.trim().replace(/[。！.!；;]+$/,"");
   if(unresolvedStatement(normalized))return false;
   // Only the complete registered subject + an actual explicit source
   // nondisclosure statement. No conclusion about all other sources.
+  // For a numbered source question, a terminal question mark belongs to
+  // the request. Keep the entire subject (including any subquestions).
+  const original=item.object.value.value;
+  const topic=item.topicSourceUrl?original.replace(/[?？]$/u,"").trimEnd():original;
   const subjects=[topic.trim(),topic.trim().replace(/^(?:关于|核查|调查|确认|了解)\s*/u,"")];
   const negative=/(?:尚未公开|尚未披露|尚未公布|仍未公开|仍未披露|未公开|未披露|未公布|没有披露|不予披露|(?:is\s+)?not (?:publicly )?(?:disclosed|published|specified)|undisclosed)$/i;
   const sameSubject=(value:string)=>subjects.some(subject=>subject&&value.trim().toLowerCase()===subject.toLowerCase());
@@ -992,6 +1009,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   const reportEvidenceKinds:Record<string,Record<string,RequirementEvidenceKind>>={};
   const reportClaims:Record<string,string>={},reportClaimRefs:Record<string,readonly string[]>={};
   const reportIssueReasons:Record<string,"self_produced">={};
+  const reportNotDisclosedRefs:Record<string,readonly string[]>={};
   const claims=new Map<string,Set<string>>();
   const outcomes=new Map<string,Outcome>();
   const snapshots:{session:Session;cut?:string;last:number;rows:Readonly<Message>[];phaseEntry?:unknown}[]=[];
@@ -1025,10 +1043,12 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     }
     return;
   }
-  function addAnchor(id:string,ref:string,anchor:CoverageAnchor,outcome?:CoverageLink["outcome"],claim?:string){
+  function addAnchor(id:string,ref:string,anchor:CoverageAnchor,outcome?:CoverageLink["outcome"],claim?:string,fromSubmission=false){
     if(!/^.+#[1-9]\d*$/.test(ref)||!Number.isSafeInteger(Number(ref.slice(ref.lastIndexOf("#")+1))))return;
     const group=anchors.get(id)||[];
-    if(group.length>=64)return;
+    // Saved coverage and the bounded final submission have independent
+    // budgets. A full saved inventory must not hide an explicit final pair.
+    if(!fromSubmission&&group.length>=64)return;
     group.push({ref,anchor,outcome,claim});anchors.set(id,group);
   }
   function registerCoverage(c:Coverage,prefix:string){
@@ -1069,7 +1089,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     if(claim){const group=claims.get(id)||new Set<string>();group.add(claim);claims.set(id,group);}
     if(paired){
       const ref=link.ref!,seq=Number(ref.slice(ref.lastIndexOf("#")+1));
-      addAnchor(id,ref,{ref,seq,evidence:link.evidence!},link.outcome,claim);
+      addAnchor(id,ref,{ref,seq,evidence:link.evidence!},link.outcome,claim,true);
     }
   }
   const typedItems=items.filter(i=>i.kind!=="clause"),clauses=items.filter(i=>i.kind==="clause");
@@ -1134,7 +1154,15 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     if(results.length){
       if(state==="observed"||state==="condition_met")requirementEvidence[item.id]=refs;
       if(state!=="pending")reportEvidence[item.id]=refs;
-      if(linked)reportExcerpts[item.id]=results.flatMap(r=>r.valid&&r.state===state&&r.excerpt?[r.excerpt]:[]).slice(0,16);
+      if(linked){
+        // Keep the usual display page and any exact record needed to check
+        // the bounded final submission, even for a large typed inventory.
+        const explicit=new Set((anchors.get(item.id)||[]).filter(a=>a.claim).map(a=>a.ref));
+        const pointers:RequirementExcerptPointer[]=[];
+        for(const r of results)if(r.valid&&r.state===state&&r.excerpt&&
+            (pointers.length<REPORT_SOURCE_LIMIT||explicit.has(r.ref)))pointers.push(r.excerpt);
+        reportExcerpts[item.id]=pointers;
+      }
       for(const r of results){
         if(r.valid&&r.state===state&&["condition_met","failed","observed"].includes(state)){
           (reportEvidenceKinds[item.id]??={})[r.ref]=state==="condition_met"?"typed_condition":state==="failed"?"typed_mismatch":"native_observation";
@@ -1148,11 +1176,11 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
       const receipt=actualByRef.get(a.ref),source=receipt&&explicitSource(receipt,a.anchor,item);
       if(!receipt||source?.kind!=="tool_output"||reportEvidenceKinds[item.id]?.[a.ref])continue;
       const refs=reportEvidence[item.id]||[];
-      if(!refs.includes(a.ref)&&refs.length>=16)continue;
-      reportEvidence[item.id]=[...new Set([...refs,a.ref])];
       (reportEvidenceKinds[item.id]??={})[a.ref]="tool_output";
+      if(!refs.includes(a.ref)&&refs.length>=REPORT_SOURCE_LIMIT)continue;
+      reportEvidence[item.id]=[...new Set([...refs,a.ref])];
       const excerpt=excerptIds.has(item.id)&&statementPointer(receipt,source.quote,source.raw,source.valueRawStart);
-      if(excerpt)reportExcerpts[item.id]=[...(reportExcerpts[item.id]||[]),excerpt].slice(0,16);
+      if(excerpt)reportExcerpts[item.id]=[...(reportExcerpts[item.id]||[]),excerpt];
     }
     if(isAuthoritativeRequirement(item)&&state!==(item.field?"condition_met":"observed"))
       gaps.push(item.id+" "+item.label+"："+(state==="pending"?"缺少同一对象的原始观察":state==="failed"?"原始字段与明确条件不一致":"证据不能确定该项或状态已变化"));
@@ -1190,7 +1218,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
       // subsequent navigation/state mutation. Its current freshness remains
       // invalidated in the causal ledger and in the typed checks above.
       const state:HostRequirementState=linked.kind==="tool_output"||a.outcome==="unconfirmed"||unresolvedStatement(linked.quote)?"unknown":
-        a.outcome==="not_disclosed"?(explicitUndisclosed(item.object.value.value,linked.quote)?"not_disclosed":"unknown"):"observed";
+        a.outcome==="not_disclosed"?(explicitUndisclosed(item,linked.quote)?"not_disclosed":"unknown"):"observed";
       results.push({receipt,state,kind:linked.kind,
         excerpt:excerptIds.has(item.id)?statementPointer(receipt,linked.quote,linked.raw,linked.valueRawStart):undefined});
     }
@@ -1205,7 +1233,10 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     const state:HostRequirementState=states.size===1?effective[0]!.state:
       results.length||candidate||selfProduced||claims.has(item.id)||topicAutomatic.length?"unknown":"pending";
     const linked=state==="observed"||state==="not_disclosed";
-    const refs=[...new Set(results.map(r=>r.receipt.ref))].slice(0,16);
+    // The default displayed source should support the recorded state even
+    // when earlier tool outputs were only inconclusive attempts.
+    const orderedResults=linked?[...effective,...results.filter(r=>r.state!==state)]:results;
+    const refs=[...new Set(orderedResults.map(r=>r.receipt.ref))].slice(0,REPORT_SOURCE_LIMIT);
     // An explicit real tool output is an attempt, never an observation of
     // the declared URL or proof of the question. Keep the existing attempt
     // count and weaker tool_output label.
@@ -1214,8 +1245,17 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     if(refs.length){
       reportEvidence[item.id]=refs;
       const kinds=reportEvidenceKinds[item.id]??={};
-      for(const result of results)if(refs.includes(result.receipt.ref)&&kinds[result.receipt.ref]!=="native_observation")kinds[result.receipt.ref]=result.kind;
-      reportExcerpts[item.id]=results.flatMap(r=>kinds[r.receipt.ref]===r.kind&&r.excerpt?[r.excerpt]:[]).slice(0,16);
+      // Count and disambiguate all validated associations before limiting
+      // presentation. This set is bounded by saved and final anchor budgets.
+      for(const result of results)if(kinds[result.receipt.ref]!=="native_observation")kinds[result.receipt.ref]=result.kind;
+      reportExcerpts[item.id]=orderedResults.flatMap(r=>kinds[r.receipt.ref]===r.kind&&r.excerpt?[r.excerpt]:[]);
+      if(state==="not_disclosed"){
+        // A fact-wide state cannot qualify a different source, or another
+        // statement from the same receipt. Ambiguous refs stay unattributed.
+        const negatives=new Set(effective.map(r=>r.receipt.ref));
+        for(const r of results)if(r.state!=="not_disclosed")negatives.delete(r.receipt.ref);
+        if(negatives.size)reportNotDisclosedRefs[item.id]=[...negatives];
+      }
     }
   }
   // Same exact claim and valid paired source only. A conflicting second
@@ -1240,12 +1280,30 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
       preferred.set(a.ref,excerptIds.has(id)?statementPointer(receipt,linked.quote,linked.raw,linked.valueRawStart):undefined);
     }
     if(preferred.size){
-      reportClaimRefs[id]=[...preferred.keys()].slice(0,16);
+      const pairedRefs=[...preferred.keys()];
+      reportClaimRefs[id]=pairedRefs.slice(0,REPORT_SOURCE_LIMIT);
+      // Only an unambiguous final pair can select a different displayed
+      // receipt. Keep all original mandatory typed sources independently.
+      if(pairedRefs.length===1&&!reportEvidence[id]?.includes(pairedRefs[0])){
+        const prior=reportEvidence[id]||[];
+        const typedCount=item?.kind==="clause"?0:(outcomes.get(id)?.refs.length||0);
+        const keep=Math.max(REPORT_SOURCE_LIMIT-1,typedCount);
+        reportEvidence[id]=[...prior.slice(0,keep),pairedRefs[0]];
+      }
       // When several real statements share a receipt, show the exact
       // paired claim's statement, never an unrelated earlier quotation.
       reportExcerpts[id]=[...[...preferred.values()].filter((p):p is RequirementExcerptPointer=>!!p),
-        ...(reportExcerpts[id]||[]).filter(p=>!preferred.has(p.ref))].slice(0,16);
+        ...(reportExcerpts[id]||[]).filter(p=>!preferred.has(p.ref))];
     }
+  }
+  // Store at most one locator per retained receipt. The first locator for
+  // each ref is the final-paired statement, or its default supporting quote.
+  for(const [id,pointers] of Object.entries(reportExcerpts)){
+    const retained=new Set(reportEvidence[id]),seen=new Set<string>();
+    reportExcerpts[id]=pointers.filter(p=>{
+      if(!retained.has(p.ref)||seen.has(p.ref))return false;
+      seen.add(p.ref);return true;
+    }).slice(0,REPORT_SOURCE_LIMIT);
   }
   if(set?.unavailable)gaps.push("本轮已固定需求来源已不可核实，不能宣称完整交付。");
   if(set&&typedItems.some(isAuthoritativeRequirement)&&(set.expectedCount||0)>set.items.length)
@@ -1253,7 +1311,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   const scope=set?.scope==="closed"?"closed":items.length||set?.expectedCount?"registered":"unknown";
   const summary=summarize(scope,revisionOf(task),set,task,items,outcomes,reportEvidenceKinds),expectedSet=sha(set),
     registeredDigest=mainCoverage?.items.length&&!typedItems.some(isAuthoritativeRequirement)?sha(mainCoverage):undefined;
-  return {requirements:set,summary,gaps,requirementEvidence,reportEvidence,reportExcerpts,reportEvidenceKinds,reportClaims,reportClaimRefs,reportIssueReasons,current:async()=>{
+  return {requirements:set,summary,gaps,requirementEvidence,reportEvidence,reportExcerpts,reportEvidenceKinds,reportClaims,reportClaimRefs,reportIssueReasons,reportNotDisclosedRefs,current:async()=>{
     const freshContext=await frameIdentity(store,root,task);
     if(!context||!freshContext||freshContext.evidenceFrame!==context.evidenceFrame||sha(await ensureTaskRequirementSet(store,root,task))!==expectedSet){
       const liveTask=(await store.employeeTask(task.id))?.task;

@@ -7,7 +7,7 @@ import {Store,type Session,type Message,adaptiveReviewPendingValue} from "../ser
 import type {Task} from "../server/core/employee";
 import type {Proof} from "../server/core/delivery-review";
 import {Redactor} from "../server/core/util";
-import {buildHostProofSummary,hostProofCurrent,validHostProofSummary,projectHostCausalIndex,projectHostRequirementClaims,type HostProofSummaryV1} from "../server/core/host-proof";
+import {buildHostProofSummary,hostProofCurrent,validHostProofSummary,projectHostCausalIndex,projectHostRequirementClaims,projectHostRequirementSources,type HostProofSummaryV1} from "../server/core/host-proof";
 import {saveDeliveryVersion,readDeliveryVersion,readHostProofSummary,deliveryProofSlice,versionNotice} from "../server/core/delivery-versions";
 import {saveReviewEvidence,openReviewEvidence,openCounterEvidence,evidenceChunkKind,evidenceSourceKind} from "../server/core/review-evidence-store";
 import {partialDigest} from "../server/core/partial-delivery";
@@ -509,4 +509,66 @@ test("summary-only exact published statements are independent of source truth, c
     assert.ok(page&&"result" in page);assert.equal(page.requirementExcerpts?.[0]?.text,raw);
     assert.equal(await deliveryProofSlice(store,"e",task,version,ref,0,"other",async()=>true),undefined);
   }finally{await store.close();}
+});
+
+test("freeze and project only complete report statements, including previous signed locators",async()=>{
+  const store=await Store.open(":memory:");
+  try {
+    const {root,task}=await fixture(store);
+    const whole="本产品不支持退款。",cropped="支持退款。",receipt=await record(store,root,whole,"policy");
+    const counts=emptyHostRequirementCounts();counts.observed=1;
+    const requirements:HostRequirementSummary={scope:"registered",requiredCount:1,revision:0,digest:partialDigest("policy"),counts,
+      facts:[{id:"policy",requirementId:"policy",label:"Policy",state:"observed",evidenceState:"linked"}]};
+    const freeze=async(body:string,claim:string,sourceQuote?:string)=>{
+      const source=sourceQuote?await record(store,root,"1|"+sourceQuote,"source-"+await store.lastSeq(root.id)):receipt;
+      const ref=source.proof.ref;
+      const p=await buildHostProofSummary(store,root,task,{disposition:"host_checked",requirements,bodyDigest:partialDigest(body),
+        reportBody:body,reportClaims:{policy:claim},reportClaimRefs:{policy:[ref]},reportEvidence:{policy:[ref]},
+        reportEvidenceKinds:{policy:{[ref]:"native_observation"}},
+        ...(sourceQuote&&{reportExcerpts:{policy:[{ref,format:"read" as const,start:0,chars:sourceQuote.length,digest:partialDigest(sourceQuote)}]}}),
+        sources:[{session:root,rows:await store.messages(root.id),after:0}],proofs:[source.proof]},new Redactor(),signal);
+      assert.ok(p);
+      return p;
+    };
+    for(const [body,claim] of [[whole,cropped],["Supports refunds only after approval.","Supports refunds"],
+      ["| Policy | Does not support refunds |","support refunds"],["备注：若支持退款。",cropped],["每月 37.5 credits。","每月 37"],["退款？","退款"],
+      ["本产品不\n支持退款。",cropped],["Supports refunds\nonly after approval.","Supports refunds"]]){
+      const p=await freeze(body,claim);
+      assert.equal(p.requirementClaims,undefined);
+    }
+    for(const [body,claim] of [[whole,whole],["情况如下。"+whole+"请留意。",whole],["## 退款政策","退款政策"],
+      ["- "+whole,whole],["| 项目 | **本产品不支持退款** |","本产品不支持退款"],["项目 | 状态\n---|---\n退款 | 当前未开放","当前未开放"],["Intro. Refunds are unavailable. Next.","Refunds are unavailable."]]){
+      const p=await freeze(body,claim);
+      assert.equal(projectHostRequirementClaims(p,body)?.[0].text,claim);
+    }
+    const claim="Basic 当前每月价格：37 credits/月（原 29 credits）",quote="The Basic monthly rate changed from 29 to 37 credits.";
+    const body="1. "+claim+"。原文："+quote, snapshot=await freeze(body,claim,quote);
+    assert.equal(projectHostRequirementClaims(snapshot,body)?.[0]?.text,claim);
+    assert.equal(projectHostRequirementSources(snapshot,body)?.[0]?.evidenceText,quote);
+    const seatClaim="Seat codes 标签后列出的座位编码是 12 和 34。",seatQuote="Seat codes: 12 34 only.";
+    const seatBody="1. /seats："+seatClaim+"逐字英文原文：`"+seatQuote+"`";
+    const seatProof=await freeze(seatBody,seatClaim,seatQuote);
+    assert.equal(projectHostRequirementClaims(seatProof,seatBody)?.[0]?.text,seatClaim);
+    assert.equal(projectHostRequirementSources(seatProof,seatBody)?.[0]?.evidenceText,seatQuote);
+    const price="Basic 当前每月价格：每月 37 credits（勘误把 29 改为 37）";
+    for(const suffix of ['｜原文："'+quote+'"',' | 原文："'+quote+'"','（原文：'+quote+'）']){
+      const text="1. "+price+suffix;
+      assert.equal(projectHostRequirementClaims(await freeze(text,price),text)?.[0]?.text,price);
+    }
+    for(const text of ["1. 尚未证实 /seats："+seatClaim,"1. /seats：不"+seatClaim,
+      "1. "+price+"｜除非本月有调整","1. "+price+"（条件待定）"]){
+      assert.equal((await freeze(text,text.includes(seatClaim)?seatClaim:price)).requirementClaims,undefined);
+    }
+    const combined=claim+'。原文："'+quote+'"',secondReport="1. "+combined;
+    assert.equal(projectHostRequirementClaims(await freeze(secondReport,combined),secondReport)?.[0]?.text,combined);
+    const legacy=await freeze(whole,whole);
+    legacy.requirementExcerpts=[{factId:legacy.requirementClaims![0]!.factId,proofRef:legacy.acceptance.facts[0]!.proofRef!,format:"read",
+      start:0,bodyStart:whole.indexOf(cropped),chars:cropped.length,digest:partialDigest(cropped)}];
+    const c=legacy.requirementClaims![0]!;
+    Object.assign(c,{start:whole.indexOf(cropped),chars:cropped.length,digest:partialDigest(cropped)});
+    const {digest:_,...acceptance}=legacy.acceptance;legacy.acceptance.digest=partialDigest({...legacy,acceptance});
+    assert.ok(validHostProofSummary(legacy));
+    assert.equal(projectHostRequirementClaims(legacy,whole),undefined);
+    assert.equal(projectHostRequirementSources(legacy,whole)?.[0]?.evidenceText,undefined);
+  } finally {await store.close();}
 });

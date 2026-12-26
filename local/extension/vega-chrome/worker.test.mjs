@@ -2235,6 +2235,10 @@ test('real browser_view keyword query searches rendered sources through native w
         '<div style="width:480px;height:40px;overflow:auto"><iframe src="/scroll" width="460" height="200"></iframe></div>');
       return;
     }
+    if(req.url==='/empty-nodes'){
+      res.end('<div hidden>'+'<br><input>'.repeat(8050)+'</div><p>PAST_ELEMENT_CAP</p>');
+      return;
+    }
     if(req.url==='/many'){res.end('<div>'+Array.from({length:8100},(_,i)=>'<span>ordinary '+i+'</span>').join('')+'</div><p>PAST_SCAN_CAP</p>'); return;}
     res.end('<!DOCTYPE html><meta charset=utf-8><title>Keyword fixture</title><p>First rendered heading</p>'+
       '<iframe src="/frame" width="480" height="85"></iframe><iframe style="display:none" src="/hidden"></iframe>'+
@@ -2243,6 +2247,9 @@ test('real browser_view keyword query searches rendered sources through native w
       '<div data-nova-ignore><p>IGNORED_PRIVATE_XYZ</p></div><div aria-hidden="true">ARIA_PRIVATE_XYZ</div>'+
       '<div style="height:1px; overflow:hidden"><p>CLIPPED_PRIVATE_XYZ</p></div>'+
       '<p style="pointer-events:none">Visible pointer-free keyword.</p><p><span>Split</span><span>Word</span> marker.</p>'+
+      '<p><span>New</span> <span>York</span></p><p>Price:<span>12</span> <span>34</span> USD</p>'+
+      '<p>Net<br>income</p><p>Left<span hidden>private</span>Right</p>'+
+      '<span>Direct</span> <b>inline</b><i>Text</i><br>'+
       Array.from({length:60},(_,i)=>'<p>'+('Unrelated content '+i+' ').repeat(12)+'</p>').join('')+
       '<table><tr><td><span>[Δ价格] Basic</span></td><td>$8/month.</td></tr>'+
       '<tr><td>[Δ价格] Pro</td><td>$18/month.</td></tr></table><p>Literal a[b] tag.</p>'+
@@ -2391,6 +2398,13 @@ test('real browser_view keyword query searches rendered sources through native w
   const literal=await view('a[b]',{scope:'all'});
   assert.equal(literal.text,'Literal a[b] tag.');
   assert.equal((await view('splitword',{scope:'all'})).text,'SplitWord marker.');
+  assert.equal((await view('new york',{scope:'all'})).text,'New York');
+  assert.equal((await view('12 34',{scope:'all'})).text,'Price:12 34 USD');
+  assert.equal((await view('income',{scope:'all'})).text,'income');
+  assert.equal((await view('direct inlinetext',{scope:'all'})).text,'Direct inlineText');
+  for (const joined of ['NewYork','1234','Netincome','Net income','LeftRight','Left Right']) {
+    assert.equal((await view(joined,{scope:'all'})).queryText.matchedBlocks,0,joined);
+  }
   const pointer=await view('pointer-free',{scope:'all'});
   assert.equal(pointer.text,'Visible pointer-free keyword.');
   const missing=await view('DOES_NOT_EXIST_IN_FIXTURE',{scope:'all'});
@@ -2427,4 +2441,10 @@ test('real browser_view keyword query searches rendered sources through native w
   const huge=await view('PAST_SCAN_CAP',{scope:'all'});
   assert.equal(huge.text,'');assert.equal(huge.queryText.scanLimited,true);
   assert.equal(huge.queryText.matchedBlocks,0);assert.equal(huge.queryText.scannedNodes,8000);
+  await navigate(url+'empty-nodes');
+  harness.setTab({url:url+'empty-nodes'});
+  const emptyNodes = await view('PAST_ELEMENT_CAP',{scope:'all'});
+  assert.equal(emptyNodes.text,'');
+  assert.equal(emptyNodes.queryText.scanLimited,true);
+  assert.equal(emptyNodes.queryText.scannedNodes,0);
 });

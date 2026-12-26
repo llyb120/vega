@@ -581,6 +581,24 @@ export function browserObservations(rows: readonly Readonly<Message>[], stage: s
     }catch{}
     partials.set(row,limited);return limited;
   };
+  // A native page receipt can include a title, URL, control labels and
+  // snapshot metadata. Only its decoded page text can supply a body quote.
+  const nativeTexts=new Map<Readonly<Message>,string>();
+  const pageText=(row:Readonly<Message>)=>{
+    if(!nativeTexts.has(row)){
+      let text="";
+      const full=row.text||"";
+      if(full.length<=64000&&indexedReceipt(row)&&!containsSensitiveEnvelope(full)){
+        try{
+          const page=JSON.parse(full);
+          if(renderedPage(row.name!,full)&&unambiguousHandoffEnvelope(full)&&!page.loadingHint&&
+            page.queryText?.textDisabled!==true)text=page.text;
+        }catch{}
+      }
+      nativeTexts.set(row,text);
+    }
+    return nativeTexts.get(row)!;
+  };
   for (const item of checks) for (const anchor of coverageAnchors(item)) {
     if (!anchor.evidence || anchor.ref) continue;
     const origin=sourceRows.get(anchor.seq);
@@ -589,12 +607,11 @@ export function browserObservations(rows: readonly Readonly<Message>[], stage: s
     const items = indexed.get(ref) || [];
     const quote=anchor.evidence,quoteChars=Array.from(quote).length;
     const incomplete=quoteChars>EVIDENCE_GUIDE||partial(origin)||truncatedMarker.test(quote);
-    // Never append a fabricated marker to a quote the model is told to copy.
-    // A longer/partial passage can still be referenced but must not be offered
-    // as a copy-ready statement. Keep the existing exact short image references.
-    const queryPage=origin&&queryPages.get(origin);
-    const literal=!!origin && ((queryPage?queryPage.text.includes(quote):
-      origin.text?.includes(quote)||origin.text?.includes(JSON.stringify(quote).slice(1,-1))) ||
+    // A partial quote is never copy-ready. Non-page tools can still
+    // reference their genuine tool results and image records.
+    const native=origin&&["browser_view","browser_act","browser_tabs"].includes(origin.name||"");
+    const literal=origin&&(native?pageText(origin).includes(quote):
+      origin.text?.includes(quote)||origin.text?.includes(JSON.stringify(quote).slice(1,-1))||
       origin.images?.some(image=>image.url===quote));
     const safe=literal&&!containsSensitiveEnvelope(quote);
     items.push({id:item.id,...(incomplete?{quoteTruncated:true as const,quoteChars}:safe?{quote}:{quoteUnavailable:true as const}),
@@ -631,11 +648,18 @@ export function browserObservations(rows: readonly Readonly<Message>[], stage: s
       try{
         const v=JSON.parse(full);
         if(!unambiguousHandoffEnvelope(full)||handoffDecodedSensitive(v)||v?.executed===false||v?.ok===false)continue;
-        if(author.args?.action!=="open"&&typeof author.args?.tab==="string"&&v?.tab!==undefined&&author.args.tab!==v.tab)continue;
+        const requestedTab=author.args?.tab;
+        if(typeof requestedTab==="string"&&requestedTab!==v.tab){
+          // Chrome attributes the snapshot to a new tab only for one
+          // controllable tab actually opened by this successful action.
+          const opened=proof.tool==="browser_act"&&v.ok===true&&Array.isArray(v.openedTabs)&&
+            v.openedTabs.length===1&&v.openedTabs[0]?.tag===v.tab&&v.openedTabs[0]?.controllable!==false;
+          const creating=proof.tool==="browser_tabs"&&author.args?.action==="open";
+          if(!opened&&!creating&&(proof.tool!=="browser_eval"||v.tab!==undefined))continue;
+        }
         if(proof.tool!=="browser_eval"){
           if(!renderedPage(proof.tool,full)||proof.tool==="browser_tabs"&&
             (!["open","goto"].includes(author.args?.action)||author.args?.view===false))continue;
-          if(author.args?.action!=="open"&&typeof author.args?.tab==="string"&&author.args.tab!==v.tab)continue;
           if(typeof v.tab!=="string"||!v.tab||typeof v.snapshotId!=="string"||!v.snapshotId||
             v.loadingHint||v.viewError||v.observationError||v.executed===false||v.ok===false||v.queryText?.textDisabled===true||
             typeof v.text!=="string")continue;

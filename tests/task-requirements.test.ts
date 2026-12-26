@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Store, type Session, type Message } from "../server/core/store";
+import { Store, taskRequirementKind, type Session, type Message } from "../server/core/store";
 import type { Task } from "../server/core/employee";
 import { parseAssignedRequirements, parseAuthenticatedRequirements, captureTaskRequirementInput, ensureTaskRequirementSet, checkTaskRequirements, requirementView, bindRequirementAttachmentInput, recordRequirementAttachmentChange, requirementExcerptSource, exactRequirementExcerpt, browserEvalQuoteStatus, BROWSER_EVAL_CONTEXT_POLICY, type BrowserEvalContextPolicy } from "../server/core/task-requirements";
 import { mainCoverage, loadTaskBrief, recordPhaseInBrief, openPhaseCoverage, buildPhaseContextBrief } from "../server/core/phase-context";
 import { buildHostProofSummary, projectHostRequirementClaims, projectHostRequirementSources, validHostProofSummary, diagnoseFrozenBrowserEvalQuote } from "../server/core/host-proof";
 import { partialDigest } from "../server/core/partial-delivery";
 import { Redactor } from "../server/core/util";
+import { HostDeliveryGate } from "../server/core/host-delivery-gate";
 import { createHash } from "node:crypto";
 import { SOURCE_QUESTIONS_PROMPT, SOURCE_QUESTIONS_URLS } from "./source-question-fixture";
 
@@ -545,16 +546,22 @@ test("same receipt does not confuse a raw title or earlier statement with an exa
   assert.equal(selected.summary.coverage?.evidenceCount,0);
 });
 
-test("saved coverage A cannot displace the exact final published statement's validated source B",async t=>{
+test("a full page of saved sources cannot displace or disambiguate the final claim's own sources",async t=>{
   const f=await fixture(t,"要查清：\n1. 套餐价格\n2. 模型倍率");
   const id=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items[0].id;
   const oldQuote="套餐价格：月付￥29。",newQuote="年付套餐价格：￥290。",claim="年付290元。";
   const add=(text:string)=>f.append(f.root,{tab:"T1",snapshotId:"fixture",url:"https://example.test/prices",text},"browser_view",{tab:"T1"});
   const a=await add(oldQuote),refA="main#"+a.seq;
-  await mainCoverage(f.store,f.root,f.task,{items:[{id,status:"verified",ref:refA,evidence:oldQuote}]});
+  const saved=[];
+  for(let n=1;n<=15;n++){
+    const evidence="第"+n+"档套餐报价。",row=await add(evidence);
+    saved.push({row,ref:"main#"+row.seq,evidence});
+  }
+  await mainCoverage(f.store,f.root,f.task,{items:[{id,status:"verified",ref:refA,evidence:oldQuote,
+    sources:saved.map(({ref,evidence})=>({ref,evidence}))}]});
   const b=await add(newQuote),refB="main#"+b.seq;
   const source=await f.source(),report=claim+"\n\n"+newQuote;
-  const proofs=[a,b].map(row=>({ref:"main#"+row.seq,tool:"browser_view",ok:true,result:row.text!}));
+  const proofs=[a,...saved.map(x=>x.row),b].map(row=>({ref:"main#"+row.seq,tool:"browser_view",ok:true,result:row.text!}));
   async function project(submission:Parameters<typeof checkTaskRequirements>[4]){
     const checked=await checkTaskRequirements(f.store,f.root,f.task,[source],submission);
     const snapshot=await buildHostProofSummary(f.store,f.root,f.task,{disposition:"host_checked",bodyDigest:partialDigest(report),reportBody:report,
@@ -567,7 +574,9 @@ test("saved coverage A cannot displace the exact final published statement's val
       citation:projectHostRequirementSources(snapshot,report)?.find(x=>x.factId===fact.id)};
   }
   const good=await project([{id,claim,ref:refB,evidence:newQuote}]);
-  assert.deepEqual(good.checked.reportEvidence[id],[refA,refB],"earlier saved coverage remains first in the actual requirement evaluator");
+  assert.equal(good.checked.reportEvidence[id][0],refA);
+  assert.equal(good.checked.reportEvidence[id].length,16);
+  assert(good.checked.reportEvidence[id].includes(refB));
   assert.deepEqual(good.checked.reportClaimRefs[id],[refB]);
   assert.equal(good.claim?.citationState,"native_observation");assert.equal(good.citation?.evidenceText,newQuote);
   assert.equal(good.snapshot.sources.find(x=>x.proofRef===good.fact.proofRef)?.canonical,refB);
@@ -751,6 +760,87 @@ test("old signed frozen browser policy stays at 2KiB without modifying or upgrad
   assert.equal(projectHostRequirementClaims(legacy,claim)?.[0]?.citationState,"unlinked");
   await f.store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...row,text:JSON.stringify({ok:true,value:quote})}),f.root.id,row.seq);
   assert.equal(await diagnoseFrozenBrowserEvalQuote(f.store,legacy,f.task,f.root,"alice",ref,quote,authorize),"source_unavailable");
+});
+
+test("bare numbered URL inventories retain the original fixed page checks",async t=>{
+  const url="https://example.test/a",other="https://example.test/b";
+  const text="请核查以下2个页面：\n1. "+url+"\n2. "+other;
+  const f=await fixture(t,text);
+  await f.capture(text);
+  await f.append(f.root,{url,tab:"T1",snapshotId:"s1",text:"Page A"},"browser_view",{tab:"T1"});
+  const result=await f.check();
+  assert.equal(result.summary.scope,"closed");
+  assert.equal(result.summary.requiredCount,2);
+  assert.equal(result.summary.counts.observed,1);
+  assert.equal(result.summary.counts.pending,1);
+  assert.equal(result.gaps.length,1);
+  for(const mixed of [text+" ：什么时候？",text.replace(url,url+" ：什么时候？"),text+"\n3. 额外事项？",
+    text.replace("2. ","3. "),text.replace(other,url),text.replace(other,other+"：什么时候？")]){
+    assert.equal(parseAuthenticatedRequirements(mixed).scope,"unknown",mixed);
+  }
+});
+
+test("an active legacy empty URL set can recover its still-authenticated input",async t=>{
+  const text="请查看以下2个页面：\n1. https://example.test/a\n2. https://example.test/b";
+  const f=await fixture(t,text);
+  await f.capture(text);
+  await ensureTaskRequirementSet(f.store,f.root,f.task);
+  const k=taskRequirementKind(f.task.id),head=await f.store.object(k,"head");
+  const set=await f.store.object(k,head.key),input=await f.store.object(k,"input:0");
+  const oldKey=head.key.replace(":scope-v3:",":scope-v2:");
+  const oldInput={...input,parsed:{scope:"unknown",items:[],mode:"add"}};
+  const oldSet={...set,scope:"unknown",items:[],expectedCount:undefined,authority:[oldInput]};
+  await f.store.save(k,oldKey,oldSet);
+  await f.store.save(k,"head",{...head,key:oldKey});
+  await f.store.save(k,"input:0",oldInput);
+  await f.store.remove(k,head.key);
+  const recovered=await ensureTaskRequirementSet(f.store,f.root,f.task);
+  assert.equal(recovered?.scope,"closed");assert.equal(recovered.items.length,2);
+  assert.equal((await f.store.object(k,oldKey)).scope,"unknown");
+});
+
+test("explicit nondisclosure must match the entire numbered question's subject and declared page",async t=>{
+  const url="https://example.test/a",other="https://example.test/b";
+  const text="请查看以下3个页面：\n1. "+url+" ：额度窗口？\n2. "+other+" ：额度窗口?\n3. "+url+" ：额度窗口？排队规则？";
+  const f=await fixture(t,text);await f.capture(text);
+  const set=(await ensureTaskRequirementSet(f.store,f.root,f.task))!;
+  const quote="官方未公开额度窗口。",uncertain="额度窗口怎样计算？";
+  const row=await f.append(f.root,{url,tab:"T1",snapshotId:"s1",text:quote+"\n"+uncertain},"browser_view",{tab:"T1"});
+  const ref="main#"+row.seq,source=await f.source();
+  const links=set.items.map(i=>({id:i.id,ref,evidence:quote,outcome:"not_disclosed" as const}));
+  const result=await checkTaskRequirements(f.store,f.root,f.task,[source],links);
+  assert.equal(result.summary.counts.not_disclosed,1);
+  assert.equal(result.summary.facts[0].state,"not_disclosed");
+  assert.deepEqual(result.reportNotDisclosedRefs,{[set.items[0].id]:[ref]});
+  const ambiguous=await checkTaskRequirements(f.store,f.root,f.task,[source],[...links,
+    {id:set.items[0].id,ref,evidence:uncertain,outcome:"unconfirmed"}]);
+  assert.equal(ambiguous.summary.counts.not_disclosed,1);
+  assert.deepEqual(ambiguous.reportNotDisclosedRefs,{});
+});
+
+test("a late native nondisclosure survives earlier tool outputs at the delivery gate",async t=>{
+  const f=await fixture(t,"要查清：\n1. 额度窗口\n2. 排队机制");
+  const id=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items[0].id,links=[];
+  for(let n=0;n<16;n++){
+    const evidence="脚本返回记录"+n+"。";
+    const row=await f.append(f.root,{value:evidence},"browser_eval",{tab:"T1",code:"fixture"});
+    links.push({id,ref:"main#"+row.seq,evidence});
+  }
+  const evidence="官方未公开额度窗口。";
+  const page=await f.append(f.root,{url:"https://example.test",tab:"T1",snapshotId:"s1",text:evidence},"browser_view",{tab:"T1"});
+  const ref="main#"+page.seq;links.push({id,ref,evidence,outcome:"not_disclosed" as const});
+  const {rows}=await f.source(),gate=new HostDeliveryGate(f.store,f.root,new AbortController().signal,new Redactor());
+  for(const coverage of [links.slice(1),links]){
+    const checked=await gate.check(f.task,rows,{body:"报告",summary:"报告",evidence:"已引用记录。",waived:[],files:[],coverage});
+    assert("hostChecked" in checked);
+    const snapshot=checked.hostProof!;
+    const metrics=snapshot.acceptance.coverage!;
+    assert.equal(metrics.sourceAssociationCount,1);
+    assert.equal(metrics.toolOutputAssociationCount,1);
+    assert.equal(metrics.notDisclosedCount,1);
+    const fact=snapshot.acceptance.facts.find(f=>f.requirementId===id)!;
+    assert.equal(snapshot.sources.find(s=>s.proofRef===fact.proofRef)?.canonical,ref);
+  }
 });
 
 test("explicit numbered URL questions register authenticated clauses, not a semantic or closed scope",()=>{
