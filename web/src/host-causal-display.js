@@ -2,7 +2,7 @@
 // Sequence numbers never imply an edge. Unknown, omitted and ambiguous endpoints
 // remain unlinked, even when another source happens to use the same identifier.
 export const causalStateLabels = {
-  observed_at: "当时已观察",
+  observed_at: "已记录",
   invalidated: "已失效",
   failure: "失败 / 未完成",
   unknown: "待确认",
@@ -53,7 +53,7 @@ export function causalDisplay(index) {
       duplicates.has(value.id) || duplicates.has(event.id)) return null;
     const target = byId.get(value.id);
     return target && target.groupKey === event.groupKey && (later ? target.order > event.order : target.order < event.order)
-      ? {key:target.key,label:target.label,order:target.order} : null;
+      ? {key:target.key,label:target.label,order:target.order,state:target.state} : null;
   };
   for (const event of events) {
     const edges = [];
@@ -63,7 +63,7 @@ export function causalDisplay(index) {
         kind:"after",
         label:relation || "关联类型未确定",
         target:relation ? endpoint(event,event.after,false) : null,
-        missing:relation ? "关联端点未留存或本版不可见" : "不生成未确定的关联",
+        missing:relation ? "前一条记录未保存或不可见" : "无法确认关联类型",
       });
     }
     if (event.state === "invalidated") {
@@ -71,7 +71,7 @@ export function causalDisplay(index) {
         kind:"invalidated",
         label:"使此前记录失效的后续记录",
         target:endpoint(event,event.invalidatedBy,true),
-        missing:event.invalidatedBy ? "失效端点未留存或本版不可见" : "影响来源未确定",
+        missing:event.invalidatedBy ? "后续记录未保存或不可见" : "影响来源未确定",
       });
     }
     event.edges = edges;
