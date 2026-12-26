@@ -437,3 +437,105 @@ test("cropped legacy capture preserves original geometry without claiming CSS vi
   assert.equal(captures.length,1);
   assert.deepEqual(captures[0].geometry,{cssViewport:undefined,cropRect:[300,20,160,90],imagePixelSize:[160,90]});
 });
+
+test("ordinary browser handoff prioritizes only an explicit same-turn reference and complete original native short quote inside the existing budget",()=>{
+  const stage="a".repeat(32),url="https://example.test/graph";
+  const quote="A cycle raises CycleError and unblocked nodes remain available.";
+  const body="Background.\n".repeat(2300)+quote+"\nRest.";
+  const author:Message={role:"assistant",seq:1,calls:[{id:"view",name:"browser_view",arguments:{tab:"T1",screenshot:false}}]};
+  const row:Message={role:"tool",seq:2,callId:"view",name:"browser_view",text:JSON.stringify({tab:"T1",snapshotId:"s1",url,text:body})};
+  const run=(rows:Message[],result:string,query="")=>browserObservations(rows,stage,"Investigate graph page",result,[],query);
+  const explicit="m00002 原文：“"+quote+"”";
+  const before=run([author,row],"Source quote: “"+quote+"”");
+  assert.equal(before.length,1);
+  assert.equal(before[0].sourceKind,"native_page_candidate");
+  assert(!before[0].excerpt.includes(quote),"reproduced: original quote at >24k was missing from ordinary bounded handoff");
+  const after=run([author,row],explicit);
+  assert.deepEqual(after.map(x=>x.ref),before.map(x=>x.ref));
+  assert.equal(after[0].sourceKind,before[0].sourceKind);
+  assert(after[0].excerpt.includes(quote));assert(body.includes(after[0].excerpt),"one contiguous observed page window, not assembled text");
+  assert.equal(after[0].excerptTruncated,true);
+  assert(after[0].excerpt.length<=before[0].excerpt.length,"prefer the short literal without inflating prompt bytes");
+  assert(run([author,row],stage+"#2 原文：“"+quote+"”")[0].excerpt.includes(quote));
+  const withoutPair=["```\n"+explicit+"\n```",explicit.replace("m00002","m00099"),explicit.replace("m00002","b".repeat(32)+"#2"),
+    'Nearby m00002 conclusion: “'+quote+'”', 'm00002 原文：“'+quote+' x”'];
+  for(const result of withoutPair)assert(!run([author,row],result)[0].excerpt.includes(quote),result);
+  assert(!run([row],explicit)[0].excerpt.includes(quote),"no actual unique call author");
+  const dupAuthor={...author,seq:1,calls:[...author.calls!,...author.calls!]};
+  assert(!run([dupAuthor,row],explicit)[0].excerpt.includes(quote));
+  const repeated={...row,text:JSON.stringify({tab:"T1",snapshotId:"s1",url,text:body+"\n"+quote})};
+  assert(!run([author,repeated],explicit)[0].excerpt.includes(quote),"literal repeated in source is not preferential");
+  const wrongKind={...row,callId:"other"};
+  assert(!run([author,wrongKind],explicit)[0].excerpt.includes(quote));
+  const protectedRows:Message[]=[
+    {...row,reviewEvidence:{id:"r",digest:"d",chars:body.length+500,partial:true,state:"captured"}},
+    {...row,reviewEvidence:{id:"r",digest:"d",chars:body.length+500,state:"captured"}},
+    {...row,text:JSON.stringify({tab:"T1",snapshotId:"s1",url,text:body,truncated:true})},
+    {...row,text:row.text!.replace('"text":','"text":"ambiguous duplicate","text":')},
+    {...row,text:row.text!.replace('"text":','"queryText":{"textDisabled":true,"textDisabled":false},"text":')},
+    {...row,text:row.text!.replace('"snapshotId":','"\\u0073ecret":"unrecognized","snapshotId":')},
+
+    {...row,text:JSON.stringify({tab:"T1",snapshotId:"s1",url:url+"?token=secret123",text:body})},
+    {...row,text:JSON.stringify({tab:"T1",snapshotId:"s1",url:url+"?%74oken=secret123",text:body})},
+    {...row,text:JSON.stringify({tab:"T1",snapshotId:"s1",url,text:"Background.\n".repeat(2300)+quote+"\nhttps://example.test/?%74oken=fixture-secret-value\nRest."})},
+    {...row,text:JSON.stringify({tab:"T1",snapshotId:"s1",url,text:body+"\nBearer Abcdef123456789"})},
+    {...row,error:true},{...row,historicalRead:true},{...row,retiredContextReceipt:true},{...row,privateResultRef:"private"},
+  ];
+  for(const rejected of protectedRows){
+    const a=run([author,rejected],explicit),b=run([author,rejected],"Source quote: “"+quote+"”");
+    assert.deepEqual(a.map(x=>x.excerpt),b.map(x=>x.excerpt),"invalid/protected source gets only the unchanged legacy preview");
+  }
+  const wrongTab={...author,calls:[{...author.calls![0],arguments:{tab:"another",screenshot:false}}]};
+  assert(!run([wrongTab,row],explicit)[0].excerpt.includes(quote),"mismatched actual tab cannot prioritize a new preview");
+  const tabsAuthor={...author,calls:[{...author.calls![0],name:"browser_tabs",arguments:{action:"goto",tab:"T1",url,view:false}}]};
+  const tabsRow={...row,name:"browser_tabs"};
+  assert.deepEqual(run([tabsAuthor,tabsRow],explicit).map(x=>x.excerpt),
+    run([tabsAuthor,tabsRow],"Source quote: “"+quote+"”").map(x=>x.excerpt),"view=false never upgrades preview");
+  const originalQuote="Background fact already present.";
+  const scattered={...row,text:JSON.stringify({tab:"T1",snapshotId:"s1",url,text:originalQuote+"\n"+body})};
+  const single=run([author,scattered],"m00002 原文：“"+originalQuote+"”");
+  assert(single[0].excerpt.includes(originalQuote));
+  const multi=run([author,scattered],explicit+"\nm00002 原文：“"+originalQuote+"”");
+  assert(multi[0].excerpt.includes(originalQuote),"another already-visible valid paired quotation cannot be lost");
+  const searchA=run([author,row],explicit,"Background"),searchB=run([author,row],"Source quote: “"+quote+"”","Background");
+  assert.deepEqual(searchA,searchB,"existing search projection is not a new handoff priority");
+  // Many current refs: never remove or reorder keys to favour a quote. The
+  // user-visible text budget is conserved even when the per-ref share shrinks.
+  const busyRows:Message[]=[];
+  for(let i=0;i<36;i++){
+    const id="i"+i;
+    busyRows.push({role:"assistant",seq:2*i+1,calls:[{id,name:"browser_view",arguments:{tab:"T"+i}}]});
+    busyRows.push({role:"tool",seq:2*i+2,callId:id,name:"browser_view",text:JSON.stringify({tab:"T"+i,snapshotId:"s"+i,url:"https://example.test/"+i,text:body})});
+  }
+  const longQuote="m00002 原文：“"+quote+"”";
+  const busy=run(busyRows,longQuote);
+  assert.equal(busy.length,36);assert.equal(new Set(busy.map(x=>x.ref)).size,36);
+  assert(busy.find(x=>x.ref===stage+"#2")?.excerpt.includes(quote));
+  assert(busy.reduce((n,x)=>n+Array.from(x.excerpt).length,0)<=16000);
+  const longLiteral="Exact paired statement "+ "word ".repeat(90)+"end.";
+  const longBody="Background.\n".repeat(2300)+longLiteral+"\nRest.";
+  busyRows[1]={...busyRows[1],text:JSON.stringify({tab:"T0",snapshotId:"s0",url:"https://example.test/0",text:longBody})};
+  const rebalanced=run(busyRows,"m00002 原文：“"+longLiteral+"”");
+  assert(!rebalanced.find(x=>x.ref===stage+"#2")?.excerpt.includes(longLiteral),"over-share quote cannot steal unrelated preview budget");
+  assert(rebalanced.reduce((n,x)=>n+Array.from(x.excerpt).length,0)<=16000);
+  assert.equal(rebalanced.length,36);
+
+});
+
+test("explicit tool-output quote priority reuses full unique decoded browser_eval value and never promotes native or metadata",()=>{
+  const stage="b".repeat(32),quote="A decoded source statement with exact values.";
+  const text="Background.\n".repeat(2300)+quote+"\n"+"Tail.\n".repeat(100);
+  const author:Message={role:"assistant",seq:1,calls:[{id:"eval",name:"browser_eval",arguments:{tab:"T1",code:"fixture"}}]};
+  const evalRow=(value:unknown,extra:object={}):Message=>({role:"tool",seq:2,callId:"eval",name:"browser_eval",text:JSON.stringify({ok:true,tab:"T1",...extra,value})});
+  const result="m00002 原文：“"+quote+"”";
+  const inspect=(row:Message,r=result)=>browserObservations([author,row],stage,"Lookup",r);
+  const accepted=inspect(evalRow([text]))[0];
+  assert.equal(accepted.sourceKind,"tool_output");
+  assert.equal(accepted.excerpt,quote,"copy exactly the validated decoded literal, not raw JSON metadata");
+  assert.equal(accepted.excerptTruncated,true);
+  for(const row of [evalRow("other",{title:quote}),evalRow([text,quote]),evalRow("x".repeat(4097)+quote),
+    evalRow([text],{truncated:true}),evalRow([text],{tab:"wrong"}),evalRow([text],{executed:false}),evalRow([text],{url:"https://example.test/?%61ccess_token=secret123"}),evalRow([text],{header:"\nBearer Abcdef123456789"}),evalRow([text],{header:"https://example.test/?token=secret123"})]){
+    const old=inspect(row,"Source quote: “"+quote+"”");
+    assert.deepEqual(inspect(row).map(x=>x.excerpt),old.map(x=>x.excerpt),"unmatched, ambiguous, overlong, partial or sensitive output must not win preview priority");
+  }
+});
