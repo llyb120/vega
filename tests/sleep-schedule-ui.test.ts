@@ -1,3 +1,4 @@
+import * as principles from "../shared/work-principles";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -136,6 +137,7 @@ test("EmployeeSettings.vue runtime state: status badges, overnight preview, star
       syncSleepScheduleFromProp,
     })`,
     {
+      ...principles,
       props: reactiveProps,
       emit: (name: string, payload?: any) => emitted.push([name, payload]),
       computed,

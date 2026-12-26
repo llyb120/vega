@@ -214,7 +214,7 @@ test("shared BOT grants save in place and read-only histories stay scoped to the
         });
         principlesPanel.mount(root);
         await settle();
-        check(!find('input') && !find('[role=switch]') && !!find('textarea') && !!find('.danger-zone button.danger'), 'principles-only mode hides basic settings and keeps return-share');
+        check(!find('input:not(.principle-title)') && !find('.sleep [role=switch]') && !!find('.principle-title') && !!find('textarea') && !!find('.danger-zone button.danger'), 'principles-only mode hides basic settings and keeps return-share');
         input(find('textarea'), 'updated principles');
         await settle();
         find('button.primary').click();

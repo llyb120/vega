@@ -11,6 +11,8 @@ import {
   shallowRef,
   watch,
 } from "vue";
+import PrincipleEditor from "./PrincipleEditor.vue";
+import { principleIssue } from "../../shared/work-principles";
 import BotSharing from "./BotSharing.vue";
 import BotExperience from "./BotExperience.vue";
 import BotSharedSettings from "./BotSharedSettings.vue";
@@ -387,7 +389,7 @@ const employee = ref({
   copyModalOpen = ref(false),
   summonedEmployee = ref(null),
   newEmployeeName = ref(""),
-  newEmployeeInstruction = ref(""),
+  newEmployeeInstruction = ref([]),
   employeeSession = ref(""),
   employeeSessionVersion = ref(0),
   employeeChatVersion = ref(0),
@@ -1527,7 +1529,7 @@ function resetLogin() {
   if (typeof loadingMoreHistory !== "undefined") loadingMoreHistory.value = false;
   creatingEmployee.value = false;
   newEmployeeName.value = "";
-  newEmployeeInstruction.value = "";
+  newEmployeeInstruction.value = [];
   employee.value = { tasks: [], memories: [], runs: [] };
   taskText.value = "";
   memoryText.value = "";
@@ -2336,8 +2338,13 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       throw e;
     }
     if (user.value?.id !== owner || selectedEmployee.value !== id || request !== employeeLoadVersion || epoch < employeeLoadEpoch || includeOutputs !== (employeeTab.value === "tasks")) return;
-    if (forceReplace || data.mine === false || employeeTab.value !== "settings" || employee.value.id !== id) employee.value = data;
+    // A direct settings link starts from the compact sidebar row. Mount the editor only
+    // with the full profile, then keep its server snapshot current alongside local drafts.
+    if (forceReplace || data.mine === false || employeeTab.value !== "settings" || employee.value.id !== id || !employee.value.canManage) employee.value = data;
     else {
+      employee.value.name = data.name;
+      employee.value.instruction = data.instruction;
+      employee.value.instructionItems = data.instructionItems;
       employee.value.tasks = data.tasks;
       employee.value.totalFinishedTasks = data.totalFinishedTasks;
       employee.value.hasMoreFinishedTasks = data.hasMoreFinishedTasks;
@@ -2439,9 +2446,9 @@ async function createEmployee() {
   employeeSaving.value = true;
   employeeError.value = "";
   try {
-    const created = await api("/employees", "POST", { name: newEmployeeName.value, instruction: newEmployeeInstruction.value, cwd: project.value });
+    const created = await api("/employees", "POST", { name: newEmployeeName.value, instructionItems: newEmployeeInstruction.value, cwd: project.value });
     newEmployeeName.value = "";
-    newEmployeeInstruction.value = "";
+    newEmployeeInstruction.value = [];
     summonedEmployee.value = created;
     background(bootstrapSoon());
     await chooseEmployee(created.id);
@@ -2785,6 +2792,17 @@ async function completeAssistFromBrowser({ taskId, reply }) {
     await openEmployeeTask(taskId);
   }
 }
+function openControl(area) {
+  if (["account", "workspace", "resources", "usage"].includes(area)) { view.value = area; return; }
+  if (area === "tutorial") return openAssistSettings("principles");
+  const tab = { bot: "settings", privatePrinciples: "settings", skills: "capabilities", mcp: "capabilities",
+    schedule: "schedule", sharing: "sharing", memories: "memories", browser: "browser", tasks: "tasks", experience: "experience" }[area];
+  if (tab && employeeTabs.value.some(([id]) => id === tab)) return employeeTabChanged(tab);
+  const sub = { principles: "principles", scenes: "scenes", scheduler: "scheduler", budget: "token-budget",
+    triggers: "triggers", externalMcp: "external-mcp", vault: "vault", providers: "providers" }[area];
+  if (sub) return openAssistSettings(sub);
+  toast("当前没有此项设置权限");
+}
 function openAssistSettings(sub) {
   if (sub === "scenes" && !isAdmin.value && !canExecute.value) {
     toast("只读账号无法配置场景模型");
@@ -2923,12 +2941,11 @@ async function saveEmployeeSettings(payload) {
   if (employeeSaving.value) return;
   employeeSaving.value = true;
   const nextName = payload && typeof payload === "object" && "name" in payload ? payload.name : employee.value.name;
-  const nextInstruction = payload && typeof payload === "object" && "instruction" in payload ? payload.instruction : employee.value.instruction;
   try { await attempt(async () => {
     const ok = await control({
       action: "settings",
       name: nextName,
-      instruction: nextInstruction,
+      ...(payload?.instructionItems && { instructionItems: payload.instructionItems, expectedInstructionItems: payload.expectedInstructionItems }),
       ...(typeof payload?.experimentalAlignment === "boolean" ? { experimentalAlignment: payload.experimentalAlignment } : {}),
       ...(typeof payload?.experimentalProgressiveQuery === "boolean" ? { experimentalProgressiveQuery: payload.experimentalProgressiveQuery } : {}),
     }, { forceReplace: true });
@@ -3549,13 +3566,13 @@ const unread = useUnread(
               </div>
               <div class="form-grid">
                 <label>热心市民的名字<input v-model="newEmployeeName" required maxlength="80" placeholder="例如：研发助手、运营搭档" autofocus /></label>
-                <label>工作方向<textarea v-model="newEmployeeInstruction" rows="5" maxlength="8000" placeholder="这位热心市民的专属工作原则，补充在公共工作原则之后。例如：负责项目开发，先检查现有实现，完成后验证并汇报结果。"></textarea></label>
+                <div><h3>私有工作原则（可选）</h3><PrincipleEditor v-model="newEmployeeInstruction" :disabled="employeeSaving" /></div>
               </div>
               <ul class="create-facts">
                 <li><Icon name="check" :size="14" />创建后即可接活，无需设置启用或工作时间</li>
                 <li><Icon name="check" :size="14" />独立的记忆、任务列表和浏览器会自动准备</li>
               </ul>
-              <div class="actions end"><button v-if="employees.length" type="button" class="ghost" @click="creatingEmployee = false">取消</button><button class="primary summon-submit-btn" :disabled="employeeSaving"><span v-if="!employeeSaving" class="summon-btn-star" aria-hidden="true">✦</span>{{ employeeSaving ? '正在召唤…' : '召唤热心市民' }}</button></div>
+              <div class="actions end"><button v-if="employees.length" type="button" class="ghost" @click="creatingEmployee = false">取消</button><button class="primary summon-submit-btn" :disabled="employeeSaving || !!principleIssue(newEmployeeInstruction)"><span v-if="!employeeSaving" class="summon-btn-star" aria-hidden="true">✦</span>{{ employeeSaving ? '正在召唤…' : '召唤热心市民' }}</button></div>
             </form>
           </div>
         </template>
@@ -3617,6 +3634,7 @@ const unread = useUnread(
                 :remember="employee.mine && canExecute ? saveMemory : undefined"
                 @task="openChatTaskTopic"
                 @exit-topic="onWorkPanelSelectTask('')"
+                @open-control="openControl"
                 @open-settings="(sub) => sub ? openAssistSettings(sub) : (employeeTab = 'settings')"
                 @wake="toggleEmployeeSleep(false)"
                 @credential-submitted="onCredentialSubmitted"

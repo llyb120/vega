@@ -84,12 +84,12 @@ export async function employeeCapabilities(
   if (method === "GET" && path[0] === "capabilities" && path.length === 1) {
     const masked = canEditMcp ? maskedConfig({ model: "", provider: {}, mcp: config.mcp || {} }).mcp : undefined;
     const oauthRecords = canEditMcp ? await listMcpOAuthRecords(store, id) : undefined;
-    const instruction = options.groupAccess && canEdit ? ((await employee.profile()).instruction || "") : undefined;
+    const profile = options.groupAccess && canEdit ? await employee.profile() : undefined;
     return {
       canEdit,
       canEditSkills,
       canEditMcp,
-      ...(instruction !== undefined ? { instruction } : {}),
+      ...(profile ? { instruction: profile.instruction || "", instructionItems: profile.instructionItems } : {}),
       skills: (await store.objects<Obj>(skillKind(id))).map((skill) => canEditSkills
         ? { id: skill.id, name: skill.name, description: skill.description, files: skill.assets?.map((asset: Obj) => asset.path) || ["SKILL.md"] }
         : { name: skill.name }),

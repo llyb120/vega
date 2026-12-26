@@ -219,7 +219,10 @@ test("personal settings expose shared principles to everyone without changing pr
   assert.match(page, /仅对你名下的热心市民生效/);
   assert.match(page, /api\("\/me\/work-principles", "POST"/);
   assert.doesNotMatch(page, /props\.config/);
-  assert.match(page, /maxlength="8000"/);
+  const editor = readFileSync("web/src/PrincipleEditor.vue", "utf8");
+  assert.match(page, /<PrincipleEditor/);
+  assert.match(editor, /maxlength="8000"/);
+  assert.match(editor, /合并预览/);
   assert.match(employee, /v-model="(?:employee\.instruction|draftInstruction)"/);
   assert.match(employee, /props\.employee\?\.instruction/);
   assert.match(employee, /私有工作原则/);
