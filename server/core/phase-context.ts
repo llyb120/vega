@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
-import { progressiveQueryProfile, queryAuthority, queryGoal, QUERY_PHASE_SCOPE_GUIDE } from "./progressive-query";
+import { queryAssignmentProfile, queryAuthority, queryGoal, QUERY_PHASE_SCOPE_GUIDE } from "./progressive-query";
 import { scopedFramePhase } from "./frame-evidence";
 import { indexedReceipt, originalFrameRows } from "./frame-receipt-index";
 import { scheduleRules } from "../../shared/schedule-supplements";
@@ -1312,9 +1312,9 @@ export async function buildPhaseContextBrief(
   // specialists. Old/disabled/CLI/foreign contexts retain the original brief.
   let scopedGoal: string | undefined;
   let progressiveBrowserScope = false;
-  if (opts.task?.progressiveQueryV1 && !opts.forCli) {
+  if ((opts.task?.progressiveQueryV1 || opts.task?.adaptiveQueryV2) && !opts.forCli) {
     const root = await store.session(parentSessionId);
-    const profile = root && await progressiveQueryProfile(store, root, opts.task);
+    const profile = root && await queryAssignmentProfile(store, root, opts.task);
     progressiveBrowserScope = !!profile && opts.role === "browser_agent" && !opts.gapReviewOnly;
     const authority = profile && await queryAuthority(store, opts.task, profile);
     if (authority) scopedGoal = safeText(queryGoal(opts.task, authority), 16000, redact);
@@ -1357,7 +1357,7 @@ export async function buildPhaseContextBrief(
   } else if (goal) {
     scopeSection = `## 原始任务目标${opts.task?.title ? `（${oneLine(opts.task.title, 80, redact)}）` : ""}\n${goal}`;
   }
-  // For this opt-in path, the currently effective supplement cannot be hidden
+  // For a scoped query path, the currently effective supplement cannot be hidden
   // behind a very long original scope or a later historical summary.
   let currentSupplements = supplements;
   if (progressiveBrowserScope && opts.task?.lastSupplement) {

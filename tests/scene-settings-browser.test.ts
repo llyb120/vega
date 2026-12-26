@@ -140,26 +140,12 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         bot.experimentalAlignment = false; await nextTick();
         bot.experimentalAlignment = true; await nextTick();
         check(experiment().checked && saveButton.disabled, 'passive alignment refresh is clean');
-        const progressive = () => document.querySelector('.progressive-query-choice input');
-        check(progressive() && !progressive().checked && saveButton.disabled, 'gradual query is default off');
-        progressive().click(); await nextTick();
-        saveButton.click(); await nextTick();
-        check(draft.experimentalProgressiveQuery === true && !('experimentalAlignment' in draft) && !('deliveryReviewEnabled' in draft) && !('deliveryReviewMode' in draft), 'save only gradual query switch');
-        bot.experimentalProgressiveQuery = true; await nextTick();
-        check(progressive().checked && saveButton.disabled, 'saved gradual query survives profile refresh');
-        progressive().click(); await nextTick();
-        saveButton.click(); await nextTick();
-        check(draft.experimentalProgressiveQuery === false && !('experimentalAlignment' in draft) && !('deliveryReviewMode' in draft), 'gradual query can independently disable');
-        bot.experimentalProgressiveQuery = false; await nextTick();
-        check(!progressive().checked && saveButton.disabled, 'gradual query stays off on refresh');
-        // Old settings may be returned by a stale client cache but must not be rendered or re-saved.
-        bot.experimentalCausalChain = true; bot.deliveryReviewMode = 'strict'; bot.deliveryReviewEnabled = true; await nextTick();
-        check(!document.querySelector('.causal-chain-choice') && !document.querySelector('.delivery-review-choice') && saveButton.disabled, 'retired settings never shown or dirty');
-        progressive().click(); await nextTick(); saveButton.click(); await nextTick();
-        check(draft.experimentalProgressiveQuery === true && !('experimentalCausalChain' in draft) && !('deliveryReviewMode' in draft) && !('deliveryReviewEnabled' in draft), 'remaining experiment saves without reviving retired settings');
-        bot.experimentalProgressiveQuery = true; await nextTick();
-        bot.deliveryReviewMode = 'auto'; await nextTick();
-        check(progressive().checked && saveButton.disabled, 'stale retired setting cannot modify active settings');
+        check(!document.querySelector('.progressive-query-choice'), 'no gradual query configuration');
+        bot.experimentalProgressiveQuery=true; bot.experimentalCausalChain=true; bot.deliveryReviewMode='strict'; bot.deliveryReviewEnabled=true; await nextTick();
+        check(!document.querySelector('.causal-chain-choice') && !document.querySelector('.delivery-review-choice') && saveButton.disabled,'stale cached settings never become dirty');
+        experiment().click(); await nextTick(); saveButton.click(); await nextTick();
+        check(draft.experimentalAlignment === false && !('experimentalProgressiveQuery' in draft) && !('deliveryReviewMode' in draft),'only independent alignment sent');
+        bot.experimentalAlignment=false; await nextTick();
         const profile = document.querySelector('#profile');
         for (const width of [320,390,1280]) { profile.style.width=width+'px'; await nextTick();
           check([...profile.querySelectorAll('.alignment-choice')].every(row=>row.scrollWidth <= row.clientWidth+1),'remaining settings fit '+width); }
@@ -218,7 +204,7 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
     assert(address && typeof address !== "string");
     const url = `http://127.0.0.1:${address.port}/.tmp/${basename(dir)}/index.html`;
     const browser = process.env.VEGA_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
-    for(const width of [360,1280]){
+    for(const width of [360,390,1280]){
       const report=await browserFixtureResult(browser,url+"?width="+width,join(dir,"profile-"+width),{width,height:900,timeoutMs:24000});
       assert.equal(report,"ok",width+"px: "+report);
     }

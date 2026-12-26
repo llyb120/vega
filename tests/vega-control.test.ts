@@ -257,6 +257,9 @@ test("undo is scoped to the changed settings and refuses to overwrite subsequent
   const { sender, chat, emp, store, close } = await fixture();
   t.after(close);
   const send = await sender(chat);
+  const info=(await send({action:"read",area:"bot"})).result.value;
+  assert(!JSON.stringify(info).includes("experimentalProgressiveQuery"));
+  await assert.rejects(send({action:"propose",area:"bot",changes:[{key:"experimentalProgressiveQuery",value:true}]}));
   const patch = { action: "propose", area: "bot", changes: [{ key: "name", value: "小吴" }, { key: "experimentalAlignment", value: true }] };
   const first = await send(patch);
   await first.decide();

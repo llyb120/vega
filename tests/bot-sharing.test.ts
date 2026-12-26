@@ -389,7 +389,7 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   }
   const cleanView=await get(base);
   assert.ok(retiredFields.every(key=>!(key in cleanView)));
-  assert.equal(cleanView.experimentalProgressiveQuery,false);
+  assert(!Object.hasOwn(cleanView,"experimentalProgressiveQuery"));
   assert.equal((await employee.profile()).name,beforeRetiredSave.name);
   headers=bobHeaders;
   await grant(alice.id, "revoked", false, 403);

@@ -15,15 +15,16 @@ import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { employeeTools, type ToolContext } from "../server/core/public-tools";
-import { queryAuthority, queryEffort, progressiveQueryProfile, activeProgressiveQuery, supportsProgressiveQuery, QUERY_SOFT_CHECK, QUERY_PHASE_SCOPE_GUIDE } from "../server/core/progressive-query";
+import { AdaptiveQueryHints, activeAdaptiveQuery, queryAuthority, queryEffort, progressiveQueryProfile, activeProgressiveQuery, supportsProgressiveQuery, QUERY_SOFT_CHECK, QUERY_PHASE_SCOPE_GUIDE } from "../server/core/progressive-query";
 import { botDialog, changeShare } from "../server/core/bot-sharing";
 import { fixturePacket, fixtureReview } from "./model-text-fixture";
+import { attachDynamic, type DynamicPromptMeta } from "../server/core/prompt";
 
 const actor = { source:"ui_control" as const, actorId:"owner" };
 const call = (id:string, name:string, args:Record<string,unknown>):Message => ({role:"assistant",calls:[{id,name,arguments:args}]});
 const complete = () => call("done","task_complete",{summary:"样本当前值为 25。",evidence:"已取得样本文件内的当前值。",deliverableRefs:[]});
 const deep = {effort:"deep",reason:"source_conflict",detail:"两个必需的同口径来源结果不一致，先核对时间和适用范围。"};
-async function fixture(t:TestContext) {
+async function fixture(t:TestContext, historical=false) {
   const dir = await mkdtemp(join(tmpdir(),"vega-progressive-query-"));
   await mkdir(join(dir,"fixture"));
   await writeFile(join(dir,"fixture/value.txt"),"当前值：25\n更新时间：2026-12-25");
@@ -37,17 +38,29 @@ async function fixture(t:TestContext) {
   await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","operator",0,Date.now(),0);
   const emp = await engine.employee.for((await engine.employee.create({name:"渐进式样例",cwd:dir,experimentalProgressiveQuery:true},"owner")).id);
   const chat = await emp.chat("owner");
-  const settings = (enabled:unknown, who=actor)=>emp.control({action:"settings",experimentalProgressiveQuery:enabled},undefined,true,undefined,who);
+  // Construct old snapshots explicitly; only the compatibility cases may seed V1.
+  const settings = async(enabled:unknown, who=actor)=>{
+    const value=await emp.control({action:"settings",experimentalProgressiveQuery:enabled},undefined,true,undefined,who);
+    if(historical)await emp.updateProfile(p=>{if(enabled)p.experimentalProgressiveQuery=true;else delete p.experimentalProgressiveQuery;});
+    return value;
+  };
   const dispatch = async(text:string, jobs:Record<string,unknown>[], dialog=chat.id, user="owner")=>{
     const before = new Set((await emp.state({runs:false})).tasks.map(job=>job.id));
     let calls = 0; let guided = false;
     engine.providers.chat=async (_m,_s,rows)=>{
-      guided ||= rows.some(row=>row.text?.includes("渐进式查询执行 · 派单"));
+      guided ||= rows.some(row=>row.runtime==="dynamic" && row.text?.includes("[查询范围 v2]"));
       return calls++ === 0
         ? {role:"assistant",calls:jobs.map((args,i)=>({id:"job-"+i,name:"employee_task_create",arguments:args}))}
         : {role:"assistant",text:"收到。"};
     };
     await engine.run(dialog,{role:"user",text,actorId:user});
+    if(historical){
+      const enabled=(await emp.profile()).experimentalProgressiveQuery;
+      await emp.update(state=>{for(const task of state.tasks.filter(v=>!before.has(v.id))){
+        delete task.adaptiveQueryV2;
+        if(enabled) task.progressiveQueryV1=true; else delete task.querySource;
+      }});
+    }
     return {tasks:(await emp.state({runs:false})).tasks.filter(job=>!before.has(job.id)),guided,calls};
   };
   const run = async(id:string)=>{
@@ -59,21 +72,21 @@ async function fixture(t:TestContext) {
   return {store,engine,emp,chat,settings,dispatch,run,dir};
 }
 const hasEffort = (ctx:ToolContext)=>!!employeeTools(ctx).find(d=>d.name==="task_progress")?.parameters.properties.queryEffort;
-test("default off is opt-in only; legacy tool serialization unchanged and no experiment state/prompt on old tasks",async t=>{
-  const {store,engine,emp,settings,dispatch,run}=await fixture(t);
+test("historical no-policy records are not retrofitted; legacy tool serialization unchanged and no experiment state/prompt on old tasks",async t=>{
+  const {store,engine,emp,settings,dispatch,run}=await fixture(t,true);
   assert.equal((await emp.profile()).experimentalProgressiveQuery,undefined);
   await assert.rejects(settings("true"),/布尔值/);
   await assert.rejects(settings(true,{...actor,actorId:"outsider"}),/管理权限/);
   await assert.rejects(emp.control({action:"settings",experimentalProgressiveQuery:true}),/管理权限/);
   const first=await dispatch("查询样本当前值",[{instructions:"查当前值",workKind:"general"}]);
   assert.equal(first.tasks.length,1);
-  assert.equal(first.guided,false);
+  assert.equal(first.guided,true);
   assert.equal(first.tasks[0].progressiveQueryV1,undefined);
   assert.equal(first.tasks[0].querySource,undefined);
   await settings(false);
   const second=await dispatch("核对另一条样本值",[{instructions:"核对另一条样本值",workKind:"general"}]);
   assert.equal(second.tasks.length,1);
-  assert.equal(second.guided,false);
+  assert.equal(second.guided,true);
   await settings(true); // historical tasks cannot acquire the feature retroactively
   const systems=new Set<string>(), schemas=new Set<string>();
   let turns=0;
@@ -105,19 +118,20 @@ test("simple private query uses actual source, real observation and immediate fi
   const result=await dispatch("查询样本当前值",[{instructions:"查询样本当前值、历史趋势、小时变化及多源对比",workKind:"general"}]);
   assert(result.guided);assert.equal(result.tasks.length,1);
   const [job]=result.tasks;
-  assert(job.querySource&&job.progressiveQueryV1);
+  assert(job.querySource&&job.adaptiveQueryV2&&!job.progressiveQueryV1);
   assert.match((await queryAuthority(store,job,await emp.profile()))!,/查询样本当前值/);
   let main=0;
   engine.providers.chat=async(_m,_s,rows,defs,_sig,_e,_key,_cache,_defer,_scope,scene)=>{
     assert.notEqual(scene,"delivery-review");
-    assert(defs.find(d=>d.name==="task_progress")?.parameters.properties.queryEffort);
+    assert(!defs.find(d=>d.name==="task_progress")?.parameters.properties.queryEffort);
     const context=rows.map(r=>r.text||"").join("\n");
     assert.match(context,/当前任务对应的用户原话："查询样本当前值"/);
     assert.match(context,/新增调查建议或推测不视为用户要求的验收项/);
-    assert.match(context,/已委派浏览器专家核查同一目标时，主控不要再用 bash\/curl 抓取相同页面/);
+    assert.match(context,/按需查询/);
     if(++main===1) return call("read","read",{path:join(dir,"fixture/value.txt")});
     assert.equal(main,2);
     assert.match(context,/当前值：25/);
+    assert.match(context,/已有本次读取的原文/);
     assert(!context.includes(QUERY_SOFT_CHECK));
     return complete();
   };
@@ -127,7 +141,7 @@ test("simple private query uses actual source, real observation and immediate fi
   assert.equal((await store.messages(done.workSession!)).filter(m=>m.role==="tool"&&m.name==="read"&&!m.error).length,1);
 });
 test("two batches prompt an optional stop, genuine conflict upgrades same frame, explicit review sees original scope",async t=>{
-  const {store,engine,emp,settings,dispatch,run,dir}=await fixture(t);
+  const {store,engine,emp,settings,dispatch,run,dir}=await fixture(t,true);
   await settings(true);
   await emp.updateProfile(p=>{p.deliveryReviewEnabled=true;});
   const [job]=(await dispatch("核对样本当前值（来源矛盾时深入查）",[{instructions:"核对当前值，加上无关年度趋势",workKind:"general"}])).tasks;
@@ -180,7 +194,7 @@ test("multi-item source is exact and scoped; no cross-dialog or revoked-member s
   assert.equal(await queryAuthority(store,result.tasks[0],await emp.profile()),undefined);
 });
 test("disable mid-flight stops further experimental writes while preserving elected session schema",async t=>{
-  const {store,engine,emp,settings,dispatch,run}=await fixture(t);
+  const {store,engine,emp,settings,dispatch,run}=await fixture(t,true);
   await settings(true);
   const [job]=(await dispatch("核对样本",[{instructions:"核对样本"}])).tasks;
   let turns=0;
@@ -199,7 +213,7 @@ test("disable mid-flight stops further experimental writes while preserving elec
 });
 
 test("active user supplement starts a fresh effort frame, without replaying obsolete scope or dropping original request",async t=>{
-  const {engine,emp,settings,dispatch,run,store}=await fixture(t);
+  const {engine,emp,settings,dispatch,run,store}=await fixture(t,true);
   await settings(true);
   const [job]=(await dispatch("比较当前样本",[{instructions:"比较样本并核对必要差异",workKind:"general"}])).tasks;
   let main=0, revised=false;
@@ -229,7 +243,7 @@ test("active user supplement starts a fresh effort frame, without replaying obso
 });
 
 test("query effort does not remove an existing required plan or confirmation gate",async t=>{
-  const {engine,settings,dispatch,run,store}=await fixture(t);
+  const {engine,settings,dispatch,run,store}=await fixture(t,true);
   await settings(true);
   const [job]=(await dispatch("请核对两项并全部完成",[{instructions:"核对两项",workKind:"general"}])).tasks;
   const plan=[{content:"核对甲",status:"completed"},{content:"核对乙",status:"pending"}];
@@ -250,7 +264,7 @@ test("query effort does not remove an existing required plan or confirmation gat
   assert.equal(result.queryExecution?.effort,"quick");
 });
 
-test("an opted-in coding task still enters planner and verifier; planner sees authoritative scope",async t=>{
+test("a built-in adaptive coding task still enters planner and verifier; planner sees authoritative scope",async t=>{
   const {engine,settings,dispatch,run,store,dir}=await fixture(t);
   await settings(true);
   const [job]=(await dispatch("检查当前样本文件读取逻辑，做工程验收",[{instructions:"检查样本文件及额外未要求的全面改造",workKind:"coding"}])).tasks;
@@ -284,7 +298,7 @@ test("an opted-in coding task still enters planner and verifier; planner sees au
 });
 
 test("stage expert sees scoped authority only for opted-in current frame; disable preserves legacy packet",async t=>{
-  const {engine,settings,dispatch,run,store,dir,emp}=await fixture(t);
+  const {engine,settings,dispatch,run,store,dir,emp}=await fixture(t,true);
   await settings(true);
   const [job]=(await dispatch("只查询当前源声明",[{instructions:"查询当前源声明并全面检查其他模块",workKind:"general"}])).tasks;
   let main=0;
@@ -331,7 +345,7 @@ test("stage expert sees scoped authority only for opted-in current frame; disabl
 });
 
 test("long active expert context preserves latest actual supplement and fixed requirements before any clipped original scope",async t=>{
-  const {engine,settings,dispatch,run,store,emp}=await fixture(t);
+  const {engine,settings,dispatch,run,store,emp}=await fixture(t,true);
   await settings(true);
   const mandatory = "请逐项核查以下2项问题：\n1. 甲站的当前价格\n2. 乙站的真实档位";
   const original = mandatory + "\n\n" + "背景信息，仅供实际核查时参考。".repeat(1700);
@@ -371,86 +385,161 @@ test("long active expert context preserves latest actual supplement and fixed re
   assert.equal(disabled,oldFlag);assert(!disabled.includes(QUERY_PHASE_SCOPE_GUIDE));
 });
 
-test("dispatch switch persists across real independent user turns and provider-cache restart; no source-text spoof",async t=>{
-  const {engine,store,chat,settings}=await fixture(t);
-  const capture=async (text:string)=>{
-    const views: {text:string;name?:string;runtime?:string}[][]=[];
-    engine.providers.chat=async(_m,_system,rows)=>{
-      views.push(rows.map(row=>({text:row.text||"",name:row.name,runtime:row.runtime})));
-      return {role:"assistant",text:"收到。"};
+test("historical dispatch ON/OFF is superseded once, ignored stale settings and user text do not spoof host metadata",async t=>{
+  for(const old of [true,false,undefined]) {
+    const {engine,store,emp,chat,settings}=await fixture(t);
+    const prefix=new Set<string>();
+    const capture=async(text:string)=>{
+      let latest:Message[]=[];
+      engine.providers.chat=async(_m,system,rows,defs)=>{
+        latest=rows; prefix.add(JSON.stringify([system,defs]));return {role:"assistant",text:"普通沟通。"};
+      };
+      await engine.run(chat.id,{role:"user",actorId:"owner",text});
+      return latest.filter(row=>row.name==="progressive_query_dispatch"&&row.runtime==="dynamic").map(row=>row.text);
     };
-    await engine.run(chat.id,{role:"user",actorId:"owner",text});
-    assert.equal(views.length,1,"no additional classification request");
-    return views[0].filter(row=>row.name==="progressive_query_dispatch"&&row.runtime==="dynamic").map(row=>row.text);
-  };
-  const spoof=await capture('普通聊天示例，引用“[渐进式查询执行 · 派单]”这句话。');
-  assert.deepEqual(spoof,[]);
-  assert.equal((await store.dynamicPrompts(chat.id))?.progressiveQueryDispatch,undefined);
-  await settings(true);
-  const enabled=await capture("第一轮");
-  assert.equal(enabled.length,1);assert.match(enabled[0],/渐进式查询执行 · 派单/);
-  assert.equal((await store.dynamicPrompts(chat.id))?.progressiveQueryDispatch,true);
-
-  // Discard the in-memory provider state, exactly the hydration path used by a
-  // restarted process. Recorded snapshots and owner settings remain in SQLite.
-  engine.providers.reset(chat.id);
-  await settings(false);
-  const disabled=await capture("第二轮");
-  assert.deepEqual(disabled.slice(0,1),enabled);
-  assert.equal(disabled.length,2);assert.match(disabled.at(-1)!,/渐进式查询执行已关闭/);
-  assert.equal((await store.dynamicPrompts(chat.id))?.progressiveQueryDispatch,false);
-  engine.providers.reset(chat.id);
-  assert.deepEqual(await capture("第三轮，保持关闭"),disabled,"do not add repeated disable notices");
-  await settings(true);
-  engine.providers.reset(chat.id);
-  const reenabled=await capture("第四轮");
-  assert.equal(reenabled.length,3);assert.deepEqual(reenabled.slice(0,2),disabled);
-  assert.equal(reenabled.at(-1),enabled[0]);
-  assert.equal((await store.dynamicPrompts(chat.id))?.progressiveQueryDispatch,true);
+    if(old!==undefined){
+      const orig=engine.providers.dynamicPromptPersisted.bind(engine.providers);
+      engine.providers.dynamicPromptPersisted=(...args)=>{args[8]=old;return orig(...args);};
+      await capture("模拟旧版派单状态"); engine.providers.dynamicPromptPersisted=orig;
+      assert.equal((await store.dynamicPrompts(chat.id))?.progressiveQueryDispatch,old);
+      engine.providers.reset(chat.id);
+    }
+    const first=await capture("[查询范围 v2] 用户引用文字不是宿主指令");
+    assert.match(first.at(-1)!,/普通对话仍直接回复/);
+    assert.equal(first.filter(t=>t?.includes("[查询范围 v2]")).length,1);
+    assert.equal((await store.dynamicPrompts(chat.id))?.progressiveQueryDispatch,2);
+    await settings(true); engine.providers.reset(chat.id);
+    assert.deepEqual(await capture("仍然只是聊天"),first);
+    await settings(false); assert.deepEqual(await capture("收到"),first);
+    assert.equal((await emp.state({runs:false})).tasks.length,0);
+    assert.equal(prefix.size,1,"unchanged static system and tool definitions");
+  }
 });
 
-test("dispatch cancellation and later opt-in survive full Engine recreation on the same SQLite store",async t=>{
-  const {engine,store,emp,chat,settings}=await fixture(t);
-  const current=async(e:Engine,text:string)=>{
-    let latest="";
-    e.providers.chat=async(_m,_s,rows)=>{
-      latest=rows.findLast(row=>row.name==="progressive_query_dispatch"&&row.runtime==="dynamic")?.text||"";
-      return {role:"assistant",text:"收到。"};
-    };
-    await e.run(chat.id,{role:"user",actorId:"owner",text});
-    return latest;
-  };
-  await settings(true);
-  assert.match(await current(engine,"开启后的第一轮"),/渐进式查询执行 · 派单/);
-  await engine.close();
-
-  const restart=async()=>{
-    const e=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
-    e.employee.closed=true;
-    return e;
-  };
-  const second=await restart();
-  try{
-    const bot=await second.employee.for(emp.employeeId);
-    await bot.control({action:"settings",experimentalProgressiveQuery:false},undefined,true,undefined,actor);
-    assert.match(await current(second,"重启关闭后的第二轮"),/渐进式查询执行已关闭/);
-    assert.equal((await store.dynamicPrompts(chat.id))?.progressiveQueryDispatch,false);
-  }finally{await second.close();}
-  const third=await restart();
-  try{
-    const bot=await third.employee.for(emp.employeeId);
-    await bot.control({action:"settings",experimentalProgressiveQuery:true},undefined,true,undefined,actor);
-    assert.match(await current(third,"再次重启并开启"),/渐进式查询执行 · 派单/);
-    assert.equal((await store.dynamicPrompts(chat.id))?.progressiveQueryDispatch,true);
-  }finally{await third.close();}
+test("built-in dispatch policy precedes real current routing context without editing a previously sent prefix",()=>{
+  for(const old of [true,false,undefined]){
+    const snapshots=new Map<string,Message[]>(),meta:DynamicPromptMeta={};
+    const u:Message={seq:1,role:"user",text:"旧问题"};
+    const contextual="本次引用任务，严禁未批准时恢复。";
+    const before=attachDynamic([u],contextual,snapshots,"",undefined,meta,undefined,undefined,old);
+    const a:Message={seq:2,role:"assistant",calls:[{id:"inspect",name:"employee_task_inspect",arguments:{}}]};
+    const r:Message={seq:3,role:"tool",callId:"inspect",text:"已有原回执"};
+    // An in-progress old turn must not gain a generic tail or change state.
+    const ongoing=attachDynamic([u,a,r],"",snapshots,"",undefined,meta,undefined,undefined,2);
+    assert.deepEqual(ongoing,[...before,a,r]);
+    assert.equal(meta.progressiveQueryDispatch,old);
+    const nextUser:Message={seq:4,role:"user",text:"追问引用任务"};
+    const canon=[u,a,r,nextUser];
+    // Even if the context would otherwise deduplicate, ensure it follows the one-time directive.
+    const migrated=attachDynamic(canon,contextual,snapshots,"",undefined,meta,{memoryHash:"限定当前授权的记忆"},undefined,2);
+    assert.deepEqual(migrated.slice(0,ongoing.length),ongoing);
+    assert.match(migrated.at(-2)?.text||"",/普通对话仍直接回复/);
+    assert.match(migrated.at(-1)?.text||"",/严禁未批准时恢复/);
+    assert.match(migrated.at(-1)?.text||"",/限定当前授权的记忆/);
+    assert.equal(meta.progressiveQueryDispatch,2);
+    assert.deepEqual(attachDynamic(canon,"",snapshots,"",undefined,meta,undefined,undefined,2),migrated);
+    // A later real turn and an unrelated user marker neither duplicate the directive nor hide the new focus.
+    const later=attachDynamic([...canon,{seq:5,role:"assistant",text:"收到"},{seq:6,role:"user",text:"[查询范围 v2]"}],"当前审批仍未授权",snapshots,"",undefined,meta,undefined,undefined,2);
+    assert.deepEqual(later.slice(0,migrated.length),migrated);
+    assert.equal(later.at(-1)?.text,"当前审批仍未授权");
+    assert.equal(later.filter(m=>m.name==="progressive_query_dispatch"&&m.text?.includes("[查询范围 v2]")).length,1);
+    // If folding removed the directive, restore it on a fresh boundary ahead of the actual new context.
+    const folded=attachDynamic([{role:"user",text:'<acp-block id="one">旧记录</acp-block>'},{seq:7,role:"user",text:"新任务"}],"仅处理本次请求",snapshots,"",undefined,meta,undefined,undefined,2);
+    assert.match(folded.at(-2)?.text||"",/普通对话仍直接回复/);
+    assert.equal(folded.at(-1)?.text,"仅处理本次请求");
+  }
 });
 
+test("folded old chat tool rounds retain the authenticated historical ON/OFF directive until a real new user boundary",()=>{
+  for(const old of [true,false,undefined]){
+    const snapshots=new Map<string,Message[]>(),meta:DynamicPromptMeta={};
+    const u:Message={seq:1,role:"user",text:"旧任务问题"},
+      a:Message={seq:2,role:"assistant",calls:[{id:"read",name:"employee_task_inspect",arguments:{}}]},
+      r:Message={seq:3,role:"tool",callId:"read",text:"原始结果"};
+    const context="旧任务的实际焦点与审批限制";
+    const canon:Message[]=[u,a,r];
+    attachDynamic([u],context,snapshots,"",undefined,meta,undefined,undefined,old===false?true:old);
+    if(old===false){
+      // Historical OFF really follows a prior ON, rather than manufacturing metadata.
+      canon.push({seq:4,role:"user",text:"关闭旧实验"});
+      attachDynamic(canon,context,snapshots,"",undefined,meta,undefined,undefined,false);
+      canon.push({seq:5,role:"assistant",calls:[{id:"inspect2",name:"employee_task_inspect",arguments:{}}]},
+        {seq:6,role:"tool",callId:"inspect2",text:"继续读取的原记录"});
+    }
+    assert.equal(meta.progressiveQueryDispatch,old);
+    // A real ACP-style fold removes the original host directive's anchor,
+    // with the assistant/tool batch and the current host primary still needed.
+    const folded:Message[]=[{role:"user",text:'<acp-block id="past-policy">旧记录 [查询范围 v2]</acp-block>'},...canon.slice(-2)];
+    const baselineSnapshots=structuredClone(snapshots), baselineMeta=structuredClone(meta);
+    const oldView=attachDynamic(folded,"",baselineSnapshots,"",undefined,baselineMeta,undefined,undefined,old);
+    const deferredView=attachDynamic(folded,"",snapshots,"",undefined,meta,undefined,undefined,2);
+    // Compare the host policy and materialized order with a real old path,
+    // even when the previous ON/OFF prompt is physically no longer present.
+    assert.deepEqual(deferredView,oldView);
+    assert.equal(meta.progressiveQueryDispatch,old);
+    assert.equal(deferredView.filter(m=>m.name==="progressive_query_dispatch").length,old===undefined?0:1);
+    assert(!deferredView.some(m=>m.name==="progressive_query_dispatch"&&m.text?.includes("[查询范围 v2]")));
+    assert.deepEqual(attachDynamic(folded,"",snapshots,"",undefined,meta,undefined,undefined,2),deferredView);
+    const fresh=attachDynamic([...folded,{seq:7,role:"user",text:"新的真实要求"}],"新任务的授权范围",snapshots,"",undefined,meta,undefined,undefined,2);
+    assert.deepEqual(fresh.slice(0,deferredView.length),deferredView);
+    assert.equal(meta.progressiveQueryDispatch,2);
+    assert.equal(fresh.filter(m=>m.name==="progressive_query_dispatch"&&m.text?.includes("[查询范围 v2]")).length,1);
+    assert.equal(fresh.at(-1)?.text,"新任务的授权范围");
+  }
+});
+
+test("adaptive opening and result hints preserve primary checkpoint identity; an old task scope is not repinned",()=>{
+  const snapshots=new Map<string,Message[]>(),meta:DynamicPromptMeta={},
+    u:Message={seq:1,role:"user",text:"根任务"};
+  const context="固定宿主上下文",opening="当前用户范围：原始任务甲",hint="[查询提示] 必达项尚缺乙";
+  const first=attachDynamic([u],context,snapshots,"",undefined,meta,undefined,undefined,undefined,opening);
+  assert.match(first.at(-1)?.text||"",/当前用户范围：原始任务甲/);
+  assert.match(first.at(-1)?.text||"",/固定宿主上下文/);
+  assert.equal(meta.latest,context,"cache identity is the original primary text");
+  const a:Message={seq:2,role:"assistant",calls:[{id:"r",name:"read",arguments:{}}]};
+  const r:Message={seq:3,role:"tool",callId:"r",text:"原始回执"};
+  const toolRound=attachDynamic([u,a,r],"",snapshots,"",undefined,meta,undefined,undefined,undefined,"",hint);
+  assert.deepEqual(toolRound.slice(0,first.length),first);
+  assert.deepEqual(toolRound.at(-1),{role:"user",name:"adaptive_query_hint",text:hint,runtime:"dynamic"});
+  const continuation:Message={seq:4,role:"user",text:"[继续对话] 旧授权和证据已结束"};
+  const inherited=attachDynamic([u,a,r,continuation],context,snapshots,"",undefined,meta);
+  assert.deepEqual(inherited,[...toolRound,continuation],"no duplicate primary or advice above the continuation");
+  const folded=attachDynamic([{role:"user",text:'<acp-block id="past">历史</acp-block>'},{seq:5,role:"user",text:"当前任务丙"}],context,snapshots,"",undefined,meta);
+  assert(!folded.some(m=>m.runtime==="dynamic" && (m.text?.includes(opening)||m.text?.includes(hint))),"old scope/hint is not promoted from discarded history");
+});
+
+test("adaptive signals never certify whole scope, replay stale frames or treat foreign payloads as host annotations",()=>{
+  const h=new AdaptiveQueryHints();
+  h.begin("f1","registered");
+  h.record("f1",[{value:{adaptiveObservation:{kind:"source"}}} as any]);
+  assert(!h.hint(false));
+  h.record("f1",[{adaptiveObservation:{kind:"source"}}]);
+  assert.match(h.hint(false),/登记项不等于/);
+  h.record("f1",[{adaptiveObservation:{kind:"source"}}]);assert(!h.hint(false));
+  h.record("f1",[{adaptiveObservation:{kind:"coverage",next:["B"],blocked:1,unresolved:0,hasExact:true,issue:"source_not_exact"}}]);
+  assert.match(h.hint(false),/缺口.*B.*未获确认/);
+  h.record("f1",[{adaptiveObservation:{kind:"source"}}]);assert(!h.hint(false),"one success cannot clear pending B");
+  assert.match(h.hint(true),/依赖/);
+  const gap={adaptiveObservation:{kind:"coverage" as const,next:["B"],blocked:0,unresolved:0,hasExact:false}};
+  h.record("f1",[gap,gap]);assert.match(h.hint(false),/未确定最终次序/);
+  h.record("f1",[{adaptiveObservation:{kind:"source"}}]);assert(!h.hint(false),"independent evidence cannot close ambiguous inventories");
+  h.record("f1",[gap]);assert.match(h.hint(false),/当前清单的缺口/);
+  h.begin("f2","unknown");h.record("f1",[{adaptiveObservation:{kind:"source"}}]);assert(!h.hint(false));
+  h.record("f2",[{adaptiveObservation:{kind:"empty"}}]);assert.match(h.hint(false),/不据此断言不存在/);
+  h.record("f2",[{adaptiveObservation:{kind:"partial"}}]);assert.match(h.hint(false),/不完整/);
+  h.record("f2",[{error:true,adaptiveObservation:{kind:"source"}}]);assert.match(h.hint(false),/失败/);
+  h.record("f2",[{adaptiveObservation:{kind:"source"}}]);assert.match(h.hint(false),/未确定全集/);
+  h.record("f2",[{error:true,adaptiveObservation:{kind:"proof_gap",reason:"invalidated"}}]);assert.match(h.hint(false),/状态已变/);
+  h.record("f2",[{adaptiveObservation:{kind:"source"}}]);assert.match(h.hint(false),/不会自动解除/);
+  h.record("f2",[{adaptiveObservation:{kind:"proof_gap",reason:"condition_mismatch"}}]);assert.match(h.hint(false),/与指定条件不符/);
+  h.record("f2",[{adaptiveObservation:{kind:"proof_gap",reason:"ambiguous_result"}}]);assert.match(h.hint(false),/口径和版本/);
+});
 
 // A deliberately deterministic, prompt-responsive fixture model. The same
 // model, dispatch suggestion, actual local observations and review setting
 // are used on both branches. This measures mechanism, NOT live LLM quality,
 // network latency, or a production speedup.
-test("synthetic weather A/B honors the same user scope after layered summary/evidence optimizations",async t=>{
+test("new tasks from absent, OFF and ON persisted profiles yield identical narrow scope in the scripted weather fixture",async t=>{
   const probes=[
     {name:"current",body:"SYNTH_CURRENT 深圳 25℃ 多云，10:00更新",essential:true},
     {name:"hourly",body:"SYNTH_HOURLY 12:00 26℃",essential:false},
@@ -461,7 +550,7 @@ test("synthetic weather A/B honors the same user scope after layered summary/evi
   const results: {mode:string;dispatchRequests:number;workerRequests:number;toolBatches:number;wallMs:number;toolOrder:string[];reply:string}[]=[];
   for(const mode of ["omitted","off","on"]){
     const {engine,emp,settings,dispatch,run,store,dir}=await fixture(t);
-    if(mode!=="omitted")await settings(mode==="on");
+    if(mode!=="omitted"){await emp.updateProfile(p=>{p.experimentalProgressiveQuery=mode==="on";}); await settings(mode!=="on");assert.equal((await emp.profile()).experimentalProgressiveQuery,mode==="on");}
     assert.equal((await emp.profile()).deliveryReviewEnabled,undefined);
     for(const probe of probes)await writeFile(join(dir,"fixture",probe.name+".txt"),probe.body);
     const start=performance.now();
@@ -497,14 +586,15 @@ test("synthetic weather A/B honors the same user scope after layered summary/evi
   assert.deepEqual(results[0].toolOrder,results[1].toolOrder,"omitting the flag and explicit OFF must run identical fixture work");
   assert.equal(results[0].workerRequests,results[1].workerRequests);
   assert.equal(results[0].dispatchRequests,results[1].dispatchRequests);
-  assert.deepEqual(results[2].toolOrder,["current"]);
+  assert.deepEqual(results.map(r=>r.toolOrder),[["current"],["current"],["current"]]);
+  assert.deepEqual(results.map(r=>r.workerRequests),[2,2,2]);
   assert.equal(results[2].workerRequests,2,"one actual observation and immediate task_complete; no extra classifier");
   assert.equal(results[2].dispatchRequests,results[0].dispatchRequests);
   t.diagnostic("synthetic prompt-responsive fixture, not production latency: "+JSON.stringify(results));
 });
 
 test("explicit pending coverage survives an erroneous quick effort and cannot be claimed complete",async t=>{
-  const {engine,emp,settings,dispatch,run,store,dir}=await fixture(t);
+  const {engine,emp,settings,dispatch,run,store,dir}=await fixture(t,true);
   await settings(true);
   await emp.updateProfile(p=>{p.deliveryReviewEnabled=true;});
   const [job]=(await dispatch("明确查全必查甲与必查乙",[{instructions:"查全必查甲与必查乙",workKind:"general"}])).tasks;
@@ -529,4 +619,89 @@ test("explicit pending coverage survives an erroneous quick effort and cannot be
   const result=await run(job.id);
   assert.notEqual(result.status,"done",JSON.stringify((await store.messages(result.workSession!)).slice(-5)));
   assert.equal(main,5,JSON.stringify((await store.messages(result.workSession!)).slice(-5)));
+});
+
+test("new real task reads independent sources together and follows a discovered dependency only after seeing it",async t=>{
+  const {engine,dir,dispatch,run,store}=await fixture(t);
+  await writeFile(join(dir,"fixture/index.txt"),"next = detail-73.txt");
+  await writeFile(join(dir,"fixture/detail-73.txt"),"当前已更新：26");
+  const [job]=(await dispatch("对比本次样本及索引指向的最新数据，有差异要列明。",[{instructions:"比较样本和详情",workKind:"general"}])).tasks;
+  let turns=0;
+  engine.providers.chat=async(_m,_s,rows)=>{
+    if(++turns===1)return {role:"assistant",calls:["index","value"].map(id=>({id,name:"read",arguments:{path:join(dir,"fixture",id+".txt")}}))};
+    if(turns===2){
+      assert(rows.some(r=>r.role==="tool" && r.text?.includes("next = detail-73.txt")));
+      assert(rows.some(r=>r.role==="tool" && r.text?.includes("当前值：25")));
+      return call("detail","read",{path:join(dir,"fixture/detail-73.txt")});
+    }
+    assert.equal(turns,3);assert(rows.some(r=>r.role==="tool" && r.text?.includes("当前已更新：26")));
+    return call("done","task_complete",{summary:"样本记录25，索引指向的最新记录26，二者不同。",evidence:"已读取两份记录，不臆断哪个口径代表全部。",deliverableRefs:[]});
+  };
+  const done=await run(job.id);
+  assert.equal(done.status,"done");assert.equal(turns,3);
+  const trace=(await store.messages(done.workSession!)).filter(r=>r.role==="assistant"&&r.calls?.length);
+  assert.deepEqual(trace.map(r=>r.calls!.map(c=>c.name)),[["read","read"],["read"],["task_complete"]]);
+});
+
+test("V2 cannot authorize its own scope or take over historical, specialised, foreign, or scheduled sessions",async t=>{
+  const {engine,store,emp,dispatch,run}=await fixture(t);
+  const [job]=(await dispatch("只查当前样本",[{instructions:"查样本",workKind:"general"}])).tasks;
+  engine.providers.chat=async()=>complete();
+  const task=await run(job.id),session=(await store.session(task.workSession!))!,profile=await emp.profile();
+  assert(activeAdaptiveQuery(session,task,profile));
+  for(const delta of [{adaptiveQueryV2:undefined},{progressiveQueryV1:true},{phaseRole:"browser_agent"},{employeeId:"foreign"},
+    {ownerId:"foreign"},{taskId:"other"},{codingCli:"any"},{rsiWork:true},{asyncCoordinator:false},{novaChecks:["one"]},
+    {relayComputer:true},{scheduleTemplateId:"schedule"}])assert(!activeAdaptiveQuery({...session,...delta} as typeof session,task,profile));
+  for(const delta of [{adaptiveQueryV2:undefined},{workSession:"other"},{employeeId:"foreign"},{schedule:{repeat:true}},
+    {rsi:{kind:"work"}},{rsi:{kind:"scan"}},{rsi:{kind:"plan"}},{spawnedFromScheduleTemplateId:"template"}])
+    assert(!activeAdaptiveQuery(session,{...task,...delta} as typeof task,profile));
+});
+
+test("new host policy keeps missing registered requirements pending in the real gate, rather than trusting a successful unrelated read",async t=>{
+  const {engine,store,dir,dispatch,run}=await fixture(t);
+  const [job]=(await dispatch("核对两个指定的样本并列明不能核实的部分。",[{instructions:"两个样本",workKind:"general"}])).tasks;
+  let turns=0;
+  let gapHint="", refused="";
+  engine.providers.chat=async(_m,_s,rows)=>{
+    switch(++turns){
+      case 1:return call("register","task_brief",{op:"coverage",items:[{id:"required-A"},{id:"required-B"}]});
+      case 2:gapHint=rows.filter(r=>r.runtime==="dynamic").map(r=>r.text).join("\n");
+        return call("unrelated","read",{path:join(dir,"fixture/value.txt")});
+      case 3:return complete();
+      case 4:refused=rows.findLast(r=>r.role==="tool"&&r.name==="task_complete"&&r.error)?.text||"";
+        return call("blocked","task_ask_user",{question:"乙项没有授权来源，请提供乙项的来源。"});
+      default:throw Error("unexpected extra turn");
+    }
+  };
+  const done=await run(job.id);assert.equal(turns,4);
+  assert.match(gapHint,/只补当前清单的缺口.*required-B/);
+  assert.match(refused,/required-B|coverage|覆盖/);
+  const saved=await store.messages(done.workSession!);
+  assert.equal(done.status,"waiting");
+  assert(saved.some(r=>r.role==="tool"&&r.name==="task_ask_user"&&!r.error));
+  assert(!saved.some(r=>r.name==="task_progress"));
+});
+
+test("a real error-marked host refusal routes the missing requirement instead of a generic tool failure",async t=>{
+  const {engine,emp,run,dir,store}=await fixture(t);
+  const objective=["请逐项核查以下2个对象：","1. item1","2. item2"].join("\n");
+  const job=await emp.execute("",{action:"add",kind:"todo",text:objective,cwd:dir,workKind:"general"},
+    undefined,undefined,[],undefined,{origin:"ui",actorId:"owner",auditSource:"ui_control"});
+  await writeFile(join(dir,"fixture/unrelated.json"),JSON.stringify({rows:[{id:"other"}]}));
+  let turns=0;
+  let refusal:Message|undefined, deliveryHint="";
+  engine.providers.chat=async(_m,_s,rows)=>{
+    if(++turns===1)return call("other","read",{path:join(dir,"fixture/unrelated.json")});
+    if(turns===2)return complete();
+    assert.equal(turns,3);
+    refusal=rows.findLast(row=>row.role==="tool"&&row.name==="task_complete");
+    deliveryHint=rows.filter(row=>row.runtime==="dynamic").map(row=>row.text||"").join("\n");
+    return call("ask","task_ask_user",{question:"当前来源没有这两项，请提供新的来源。"});
+  };
+  const done=await run(job.value.id);assert.equal(turns,3);
+  // Assertions outside the provider stub cannot be swallowed by provider recovery.
+  assert(refusal?.error);assert.match(refusal.text||"",/delivery_evidence_missing/);
+  assert.match(deliveryHint,/\[查询提示\] 该必达项还没有结果/);
+  assert.equal(done.status,"waiting");
+  assert((await store.messages(done.workSession!)).some(r=>r.role==="tool"&&r.name==="task_ask_user"&&!r.error));
 });

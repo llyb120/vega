@@ -1,4 +1,4 @@
-import { progressiveQueryProfile, queryAuthority, queryGoal } from "./progressive-query";
+import { queryAssignmentProfile, queryAuthority, queryGoal } from "./progressive-query";
 import { createHash } from "node:crypto";
 import { sceneModels, type Config, type Model } from "./config";
 import { FRAME_REFERENCE_RULE, currentFrameNotes, isFollowFrame } from "./frame-evidence";
@@ -102,7 +102,7 @@ export class TaskAdvisors {
           assert(task && task.workSession === this.root.id, "任务会话已变化");
           const dialogue = this.root.codingDesignV2 === true;
           const alignment = role === "planner" && this.root.alignmentV1 && await alignmentContext(this.store, this.root, task, {completeSource:dialogue});
-          const progressive = role === "planner" && await progressiveQueryProfile(this.store, this.root, task);
+          const progressive = role === "planner" && await queryAssignmentProfile(this.store, this.root, task);
           const authority = progressive && await queryAuthority(this.store, task, progressive);
           const goal = authority ? queryGoal(task, authority) : task.text;
           const requestPacket = {

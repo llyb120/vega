@@ -929,6 +929,23 @@ test("authenticated source questions use original source authority; model text, 
   assert.equal(revoked?.scope,"unknown");assert.equal(revoked?.items.length,0);assert.equal(revoked?.unavailable,true);
 });
 
+test("a direct HTTP tool return can be cited as tool output, never as the requested rendered page",async t=>{
+  const f=await fixture(t,SOURCE_QUESTIONS_PROMPT);
+  await f.capture(SOURCE_QUESTIONS_PROMPT);
+  const set=(await ensureTaskRequirementSet(f.store,f.root,f.task))!;
+  const quote="The connection is not automatically closed.";
+  const row=await f.append(f.root,{output:quote,exitCode:0},"bash",{command:"curl "+SOURCE_QUESTIONS_URLS[0]});
+  const ref="main#"+row.seq;
+  const source={...await f.source(f.root,[]),toolOutputRefs:new Set([ref])};
+  const checked=await checkTaskRequirements(f.store,f.root,f.task,[source],[
+    {id:set.items[0].id,claim:quote,ref,evidence:quote},
+  ]);
+  assert.equal(checked.reportEvidenceKinds[set.items[0].id]?.[ref],"tool_output");
+  assert.equal(checked.summary.coverage?.sourceAssociationCount,0);
+  assert.equal(checked.summary.coverage?.programVerifiedCount,0);
+  assert.equal(checked.summary.facts[0].evidenceState,"unconfirmed");
+});
+
 test("declared URL-question source cannot be satisfied by visiting a page, wrong-source literal, or arbitrary JS; final claims remain optional",async t=>{
   const f=await fixture(t,SOURCE_QUESTIONS_PROMPT);
   await f.capture(SOURCE_QUESTIONS_PROMPT);

@@ -1,5 +1,5 @@
 import { markHostDeliveryTail } from "../../shared/delivery-receipt-marker";
-import { progressiveQueryEnabled, progressiveQueryProfile, activeProgressiveQuery, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
+import { progressiveQueryEnabled, progressiveQueryProfile, activeQueryAssignment, type AdaptiveObservation, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
 import { DELIVERY_SUMMARY_MAX, validDeliverySummary, deliveryChatAnswer, EMPTY_DELIVERY_RECEIPT } from "../../shared/task-delivery.js";
 import { requirementNoticeVersion } from "./requirement-alignment";
@@ -324,6 +324,7 @@ export type Task = Obj & TaskChainFields & {
   profile: string;
   workKind?: "coding" | "general";
   progressiveQueryV1?: true;
+  adaptiveQueryV2?: true;
   querySource?: QuerySource;
   queryExecution?: QueryExecution;
   requirementHistory?: import("./requirement-alignment").RequirementVersion[];
@@ -5207,7 +5208,7 @@ export class Employee {
       querySource?: QuerySource;
       queryFrameKey?: string;
     },
-  ): Promise<{ value: any; stop?: boolean; secret?: string }> {
+  ): Promise<{ value: any; stop?: boolean; secret?: string; adaptiveObservation?:AdaptiveObservation }> {
     const action = a.action;
     assert(!this.deleting, "Employee is being deleted");
     assert(typeof action === "string", "employee action required");
@@ -5657,7 +5658,10 @@ export class Employee {
                     return {stop:paused,value:{ok:false,code:"delivery_reply_too_long",replyLength:lengthIssue,missing:verdict.missing,
                       next:"仅重新提交 task_complete，含限制合计至少删减 "+(lengthIssue.count-target)+" 字，目标 "+target+" 字；保留事实、数字、限制与原始回执，不重做。"}};
                   }
-                  return {stop:paused,value:{ok:false,code:"delivery_evidence_missing",missing:verdict.missing,
+                  // Route the existing, fenced gate finding. Never rerun the gate to generate a hint.
+                  const issue = current.adaptiveQueryV2 && verdict.hostProof?.coverageIssues?.items[0];
+                  return {stop:paused,...(!paused && issue && {adaptiveObservation:{kind:"proof_gap" as const,reason:issue.reason}}),
+                    value:{ok:false,code:"delivery_evidence_missing",missing:verdict.missing,
                     ...(!paused&&verdict.citationRepair&&{citationRepair:verdict.citationRepair}),
                     ...(!paused&&verdict.citationCandidates?.length&&{citationCandidates:verdict.citationCandidates}),
                     next:paused?"宿主核查已暂停，原稿未交付。不要重放已完成的工具。":verdict.citationRepair
@@ -5892,7 +5896,7 @@ export class Employee {
           assert(caller && execOpts?.sessionId && execOpts.sessionId === t.workSession &&
             !t.supplementPending, "任务已变更，请按最新范围核对深度");
           const session = await this.store.session(execOpts.sessionId);
-          assert(session && await progressiveQueryProfile(this.store, session, t), "渐进式查询执行已关闭");
+          assert(session?.progressiveQueryV1 && await progressiveQueryProfile(this.store, session, t), "渐进式查询执行已关闭");
           assert(execOpts.queryFrameKey === JSON.stringify(queryFrame(session, t)), "任务已变更，请按最新范围核对深度");
           setQueryEffort(session, t, a.queryEffort);
         }
@@ -6438,7 +6442,7 @@ export class Employee {
                 createdAt: now,
                 profile: p,
                 ...(a.workKind && { workKind: a.workKind }),
-                ...(!t && !requestedNextAt && progressiveQueryEnabled(s) && { progressiveQueryV1: true, ...(execOpts?.querySource && { querySource: execOpts.querySource }) }),
+                ...(!t && !source && !requestedNextAt && !targetGroup && !rsi && { adaptiveQueryV2: true, ...(execOpts?.querySource && { querySource: execOpts.querySource }) }),
                 // 执行位置决定目录基准：客户端优先且有在线客户端时，任务必须落在客户端目录，
                 // 不能沿用调用方会话（可能是云端）的 cwd，否则会在客户端读云端路径。
                 cwd: workspace.cwd,
@@ -6531,7 +6535,7 @@ export class Employee {
                   assert(content, "text required");
                   task.text = content;
                   // A direct edit supersedes the original dispatch source.
-                  if (task.progressiveQueryV1) delete task.querySource;
+                  if (task.progressiveQueryV1 || task.adaptiveQueryV2) delete task.querySource;
                 }
                 if ("profile" in a) {
                   const value = profile(a.profile);
@@ -8074,8 +8078,7 @@ export class Employee {
               }
               if (Object.hasOwn(a, "experimentalProgressiveQuery")) {
                 assert(typeof a.experimentalProgressiveQuery === "boolean", "渐进式查询执行设置须为布尔值");
-                if (a.experimentalProgressiveQuery) s.experimentalProgressiveQuery = true;
-                else delete s.experimentalProgressiveQuery;
+                // Stale clients may still post this retired setting. Never mutate a frozen V1 profile.
               }
               if (Object.hasOwn(a, "rsiEnabled")) {
                 assert(typeof a.rsiEnabled === "boolean", "RSI 模式设置须为布尔值");
@@ -11212,6 +11215,7 @@ export class Employee {
             asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true, modelTextV1: true,
             ...(cli && { codingCli: cli }),
             ...(!scheduled && !planned.novaVerify && !cli && !prior && initial.experimentalAlignment && { alignmentV1: true }),
+            ...(!scheduled && !planned.novaVerify && !planned.rsi && !planned.group && !cli && !prior && planned.adaptiveQueryV2 && { adaptiveQueryV2: true }),
             ...(!scheduled && !planned.novaVerify && !cli && !prior && planned.progressiveQueryV1 && progressiveQueryEnabled(initial) && { progressiveQueryV1: true }),
           }),
           ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
@@ -11460,8 +11464,8 @@ export class Employee {
           `\n[定时任务上轮交接]（本次为独立全新上下文的第 #${task.runSeq || 1} 次执行，与历次执行共用同一工作目录与磁盘状态文件；可写入 task_brief 记录跨周期结构化状态，切勿写入凭据）\n` +
           clip(JSON.stringify(handoffPayload), 2800);
       }
-      const queryAssignment = task.progressiveQueryV1 && task.querySource && progressiveQueryEnabled(profile) &&
-        activeProgressiveQuery(await this.store.session(session), task, profile);
+      const queryAssignment = task.querySource && (task.adaptiveQueryV2 || task.progressiveQueryV1 && progressiveQueryEnabled(profile)) &&
+        activeQueryAssignment(await this.store.session(session), task, profile);
       const compactWake = continuing && (resumedFromWorkspaceLock || (task.waitStreak || 0) > 0);
       let context = compactWake
         ? `[热心市民任务 ${task.id} · 复查] 沿用原会话，不重放已提交的操作。恢复点：${task.checkpoint || "见原会话"}`
