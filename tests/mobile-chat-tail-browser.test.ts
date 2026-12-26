@@ -81,6 +81,53 @@ const send=async text=>{
  composer.value=text;composer.dispatchEvent(new Event('input',{bubbles:true}));await nextTick();
  const form=composer.closest('form');check(form,'composer form missing');form.requestSubmit();
 };
+async function checkMobileWorkspace() {
+ const q=s=>document.querySelector(s), bounds=el=>el.getBoundingClientRect();
+ const tabs=q('.employee-tabs'), more=q('.more-tabs'), work=q('.work-toggle');
+ if(innerWidth>=768){
+   check(!more?.getClientRects().length,'mobile sheet trigger leaked to desktop');
+   check([...tabs.querySelectorAll('button:not(.more-tabs)')].every(el=>el.getClientRects().length),'missing desktop tab');
+   return;
+ }
+ check(tabs.scrollWidth<=tabs.clientWidth+1 && bounds(more).height>=44,'workspace tabs do not fit');
+ more.click();
+ const sheet=q('dialog.workspace-sheet[open]');
+ check(sheet?.innerText.includes('设置') && sheet.innerText.includes('日程表'),'owner workspace actions inaccessible');
+ sheet.querySelector('.sheet-head button').click();
+ check(!sheet.open,'workspace sheet did not dismiss');
+ check(bounds(work).height>=44 && bounds(work).right<=innerWidth,'work panel trigger inaccessible');
+ work.click();
+ const panel=await wait(()=>q('.work-panel.overlay'),'work panel not opened');
+ check(q('.chat-main').inert,'covered chat still interactive');
+ panel.querySelector('.panel-search-btn').click();
+ const field=await wait(()=>q('.search-field'),'search missing');
+ const style=document.documentElement.style, height=style.getPropertyValue('--app-height');
+ style.setProperty('--app-height','340px');
+ try {
+   await wait(()=>bounds(q('.search-foot')).bottom<=341,'search clipped below keyboard');
+   check(getComputedStyle(field).fontSize==='16px' && bounds(q('.search-foot')).bottom<=341,'search outside keyboard viewport');
+   const filters=q('.search-filters [role="tablist"]');
+   check(filters.scrollWidth<=filters.clientWidth+1,'status filters clipped');
+   q('[aria-label="关闭搜索面板"]').click();
+   tabs.querySelector('[aria-current="page"]').click();
+   await nextTick();
+   check(!q('.work-panel')&&!q('.chat-main').inert,'chat tab did not dismiss panel');
+   const draft=q('.chat-composer textarea'), input=q('.chat-composer input[type="file"]'), files=new DataTransfer();
+   for(let i=0;i<6;i++) files.items.add(new File(['example'], '很长的会议记录和文件名称'+i+'.txt',{type:'text/plain'}));
+   input.files=files.files;
+   input.dispatchEvent(new Event('change',{bubbles:true}));
+   draft.value='写一份摘要'.repeat(100);
+   draft.dispatchEvent(new Event('input',{bubbles:true}));
+   await wait(()=>q('.file-count')?.textContent==='6'&&!q('.upload-bar'),'attachment count missing');
+   await new Promise(requestAnimationFrame);
+   const extras=q('.composer-extras'), send=q('.chat-composer .send'), box=bounds(send);
+   check(getComputedStyle(draft).fontSize==='16px' && extras.scrollWidth>extras.clientWidth,'composer does not fit on mobile');
+   check(box.height>=44 && box.bottom<=340 && send.contains(document.elementFromPoint(box.left+box.width/2,box.top+box.height/2)),'submit blocked by keyboard or attachments '+JSON.stringify(box));
+   for(let i=0;i<6;i++){q('.attach-remove').click();await nextTick();}
+   check(!q('.attachment-chip'),'file removal failed');
+   draft.value=''; draft.dispatchEvent(new Event('input',{bubbles:true}));
+ } finally {style.setProperty('--app-height',height);}
+}
 async function release(n){const r=await native('/fixture/release?bot='+encodeURIComponent(bot)+'&turn='+n);check(r.ok,'real persisted reply failed: '+await r.text());}
 (async()=>{try{
  const login=await native('/api/auth/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'owner-mobile',password:'fixture-mobile-password'})});
@@ -89,6 +136,7 @@ async function release(n){const r=await native('/fixture/release?bot='+encodeURI
  const app=createVaporApp(App);app.mount('#app');
  await wait(()=>session&&document.querySelector('textarea[aria-label="发给热心市民的消息"]'),'initial authorized chat not hydrated');
  await wait(()=>focusBound,'empty DM was not bound to the focused SSE subscription');
+ await checkMobileWorkspace();
  await send('手机第一条');
  await wait(()=>posts===1&&firstBeforeReply,'first acknowledged GET did not precede reply commit');
  await release(1);

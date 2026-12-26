@@ -2,7 +2,7 @@
 import TaskTagEditor from "./TaskTagEditor.vue";
 import { tagGroups, sortedTaskTags } from "./task-tags.js";
 import { conversationGroups } from "./conversation.js";
-import { computed, onBeforeUnmount, onMounted, ref, watch, nextTick } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch, nextTick, useId } from "vue";
 import Icon from "./Icon.vue";
 import TaskDetail from "./TaskDetail.vue";
 import TaskSearchModal from "./TaskSearchModal.vue";
@@ -31,6 +31,7 @@ import { taskDisplayTitle } from "./conversation.js";
 const props = defineProps({ continuous: Boolean, running: Array, attention: Array, waiting: Array, history: Array, focusedTask: Object, hasMoreHistory: Boolean, totalHistory: Number, loadingMoreHistory: Boolean, filter: String, focus: String, readonly: Boolean, canEditTags: Boolean, activeTag: String, canManageSchedule: Boolean, act: Function, saveMemory: Function, employeeId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean });
 const emit = defineEmits(["filter", "select", "inspect", "chat", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "changed", "credential-submitted", "load-more-history"]);
 const list = ref(null);
+const detailPane = ref(null);
 const media = window.matchMedia("(min-width: 1024px)"), twoPane = ref(media.matches);
 const sync = () => { twoPane.value = media.matches; };
 media.addEventListener("change", sync);
@@ -100,10 +101,18 @@ const inStatus = computed(() =>
 );
 const all = computed(() => [...runningList.value, ...attentionList.value, ...waitingList.value, ...historyList.value]);
 const tagFilter = ref(null), creatorFilter = ref("");
+const filtersOpen = ref(false), filterPanelId = useId();
 const tags = computed(() => sortedTaskTags(all.value));
 const creators = computed(() => [...new Map(all.value.filter(t => t.creatorId).map(t => [t.creatorId, t.creatorName || t.creatorId])).entries()]);
+const hasFilters = computed(() => tags.value.some(Boolean) || creators.value.length > 1);
+const activeFilterCount = computed(() => Number(tagFilter.value !== null) + Number(Boolean(creatorFilter.value)));
 const visible = computed(() => inStatus.value.filter(t => (tagFilter.value === null || (t.tag || "") === tagFilter.value) &&
   (!creatorFilter.value || t.creatorId === creatorFilter.value)));
+const hasFilterPanel = computed(() => hasFilters.value || activeFilterCount.value || props.activeTag || (!props.readonly && props.canEditTags && visible.value.length));
+function clearFilters() {
+  tagFilter.value = null;
+  creatorFilter.value = "";
+}
 watch([tagFilter, creatorFilter], () => {
   exitBatchMode();
   if (props.focus && !visible.value.some(t => t.id === props.focus)) emit("select", "");
@@ -394,15 +403,25 @@ watch(() => props.filter, (next) => {
 });
 watch(() => props.employeeId, () => {
   exitBatchMode();
+  filtersOpen.value = false;
+  clearFilters();
   searchOpen.value = false;
   optimisticStatus.value = new Map();
   optimisticRemoved.value = new Set();
   preservedFocusedTask.value = null;
 });
-watch(() => props.focus, async (id) => {
-  if (!id) return;
+watch(() => props.focus, async (id, previous) => {
   await nextTick();
-  list.value?.querySelector(`[data-row="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest" });
+  if (twoPane.value) {
+    if (id) list.value?.querySelector(`[data-row="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest" });
+  } else if (id && detailPane.value) {
+    detailPane.value.scrollTop = 0;
+    detailPane.value.querySelector(".detail-back")?.focus({ preventScroll: true });
+  } else if (previous) {
+    const row = list.value?.querySelector(`[data-row="${CSS.escape(previous)}"]`);
+    row?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    row?.focus({ preventScroll: true });
+  }
 }, { immediate: true });
 function location(task) { return task.execution?.localAgent ? task.execution.clientName || "客户端" : "服务端"; }
 onMounted(() => window.addEventListener("keydown", onGlobalKeydown));
@@ -422,6 +441,9 @@ onBeforeUnmount(() => {
             <span>搜索任务标题、内容或 ID…</span>
             <kbd class="shortcut-kbd">Ctrl K</kbd>
           </button>
+          <button v-if="hasFilterPanel" type="button" class="task-filter-toggle" :class="{ applied: activeFilterCount }" :aria-controls="filterPanelId" :aria-expanded="filtersOpen" @click="filtersOpen = !filtersOpen">
+            {{ hasFilters || activeFilterCount ? "筛选" : "标签" }}<span v-if="activeFilterCount" class="count">{{ activeFilterCount }}</span><Icon name="down" :size="13" />
+          </button>
           <button
             v-if="canBatchHistory"
             type="button"
@@ -436,17 +458,20 @@ onBeforeUnmount(() => {
         <div class="segmented" role="group" aria-label="筛选任务">
           <button v-for="[id, label, count] in filters" :key="id" type="button" :class="{ selected: filter === id }" :aria-pressed="filter === id" @click="emit('filter', id)">{{ label }}<span :class="['count', id === 'attention' && count ? 'warn' : '']">{{ count }}</span></button>
         </div>
-        <p v-if="activeTag" class="active-task-tag">新任务共享标签 <strong># {{ activeTag }}</strong></p>
-        <div v-if="all.length" class="tag-filter">
-          <select v-if="tags.some(Boolean)" v-model="tagFilter" aria-label="按标签筛选">
-            <option :value="null">全部标签</option>
-            <option v-for="tag in tags" :key="tag" :value="tag">{{ tag || '未标记' }}</option>
-          </select>
-          <select v-if="creators.length > 1" v-model="creatorFilter" aria-label="按创建人筛选">
-            <option value="">全部创建人</option>
-            <option v-for="[id, name] in creators" :key="id" :value="id">{{ name }}</option>
-          </select>
-          <TaskTagEditor v-if="!readonly && canEditTags && visible.length" :key="selected?.id || filter" :api="api" :employee-id="employeeId" :tasks="visible" :selected="selected" @changed="emit('changed')" />
+        <div v-if="hasFilterPanel" :id="filterPanelId" class="task-filter-panel" :class="{ open: filtersOpen }">
+          <p v-if="activeTag" class="active-task-tag">新任务共享标签 <strong># {{ activeTag }}</strong></p>
+          <div v-if="all.length || activeFilterCount" class="tag-filter">
+            <select v-if="tags.some(Boolean)" v-model="tagFilter" aria-label="按标签筛选">
+              <option :value="null">全部标签</option>
+              <option v-for="tag in tags" :key="tag" :value="tag">{{ tag || '未标记' }}</option>
+            </select>
+            <select v-if="creators.length > 1" v-model="creatorFilter" aria-label="按创建人筛选">
+              <option value="">全部创建人</option>
+              <option v-for="[id, name] in creators" :key="id" :value="id">{{ name }}</option>
+            </select>
+            <TaskTagEditor v-if="!readonly && canEditTags && visible.length" :key="selected?.id || filter" :api="api" :employee-id="employeeId" :tasks="visible" :selected="selected" @changed="emit('changed')" />
+            <button v-if="activeFilterCount && visible.length" type="button" class="sm ghost clear-filters" @click="clearFilters">清除筛选</button>
+          </div>
         </div>
         <div v-if="batchMode && canBatchHistory" class="batch-bar">
           <label class="batch-check-all">
@@ -575,15 +600,21 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="!visible.length" class="empty-state">
           <Icon name="inbox" :size="28" />
-          <strong>{{ filter === 'attention' ? '没有需要你处理的事项' : filter === 'waiting' ? '没有等待中的任务' : filter === 'history' ? '还没有结束的任务' : '暂时没有进行中的任务' }}</strong>
-          <span v-if="!readonly && canEditTags">在对话中发送 /tag 标签名，可为本 Bot 所有后续新任务设置标签。</span>
-          <span v-else-if="!readonly">新任务标签由 Bot 原主人统一设置。</span>
-          <button v-if="!readonly && filter !== 'history'" type="button" class="sm" @click="emit('chat')">去对话交代</button>
+          <template v-if="activeFilterCount">
+            <strong>当前筛选下没有任务</strong>
+            <button type="button" class="sm" @click="clearFilters">清除筛选</button>
+          </template>
+          <template v-else>
+            <strong>{{ filter === 'attention' ? '没有需要你处理的事项' : filter === 'waiting' ? '没有等待中的任务' : filter === 'history' ? '还没有结束的任务' : '暂时没有进行中的任务' }}</strong>
+            <span v-if="!readonly && canEditTags">在对话中发送 /tag 标签名，可为本 Bot 所有后续新任务设置标签。</span>
+            <span v-else-if="!readonly">新任务标签由 Bot 原主人统一设置。</span>
+            <button v-if="!readonly && filter !== 'history'" type="button" class="sm" @click="emit('chat')">去对话交代</button>
+          </template>
         </div>
       </div>
       <p class="task-tip"><Icon name="zap" :size="13" />新任务先由轻量模型起步，涉及编码再在原会话升级。</p>
     </section>
-    <section class="task-detail-pane" aria-label="任务详情">
+    <section ref="detailPane" class="task-detail-pane" aria-label="任务详情">
       <TaskDetail v-if="selected" :key="selected.id" :task="selected" :active-schedule-run="selectedActiveScheduleRun" :chain-tasks="selectedChainTasks" :stage-history="selectedContinuous" :continuous="selectedContinuous && (!selected.chainId || asConversation(selected))" :employee-id="employeeId" :api="api" :csrf="csrf" :readonly="readonly" :can-manage-schedule="canManageSchedule" :back="!twoPane" :act="(action, answer) => handleTaskAction(selected, action, answer)" :clients="clients" :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined" :save-memory="saveMemory" :can-open-browser="canOpenBrowser" :can-submit-credential="canSubmitCredential" @inspect="emit('inspect', $event)" @back="emit('select', '')" @select-task="emit('select', $event)" @quote-task="emit('quote-task', $event)" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @edit-schedule="emit('edit-schedule', $event)" @schedule-changed="onDetailScheduleChanged" @credential-submitted="(res) => { emit('credential-submitted', res); emit('changed'); }" />
       <div v-else class="detail-empty"><Icon name="tasks" :size="32" /><p>选择左侧任务查看进度、计划与结果</p></div>
     </section>
@@ -702,10 +733,17 @@ onBeforeUnmount(() => {
   .tasks-layout.show-detail .task-detail-pane { display: block; }
   .tasks-layout.show-detail .task-detail-pane:has(.task-detail.browser-mode) { display: flex; }
 }
-@media (max-width: 767px) {
-  .task-toolbar { padding: 10px; }
+@media (max-width: 767px), (max-width: 1023px) and (max-height: 500px) {
+  .task-toolbar { padding: 8px 10px; gap: 6px; max-height: 60%; min-height: 0; overflow-y: auto; }
   .shortcut-kbd { display: none; }
-  .task-item { padding: 12px 10px; }
+  .task-toolbar-top > button, .segmented > button, .batch-bar button,
+  .batch-check-all, .task-batch-check, .chain-group-head, .schedule-active-child,
+  .task-item, .history-load-more button, .empty-state button { min-height: 44px; }
+  .segmented > button { flex-direction: column; gap: 1px; font-size: 13px; }
+  .task-batch-check, .task-batch-check.chain-check { min-width: 44px; padding: 0; }
+  .task-item { padding: 11px 10px; }
+  .task-main strong, .chain-group-main strong { font-size: 14px; }
+  .task-ask .clamp, .task-note { font-size: 13px; }
   .task-tip { display: none; }
 }
 </style>
@@ -716,6 +754,17 @@ onBeforeUnmount(() => {
 .tag-heading::after { content: ""; flex: 1; height: 1px; background: var(--border); }
 .active-task-tag { margin: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .active-task-tag strong { color: var(--accent); }
+.task-filter-toggle, .clear-filters { display: none; }
+.task-filter-panel { display: grid; gap: 8px; min-width: 0; }
 .tag-filter { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .tag-filter select { flex: 1; min-width: 88px; width: 0; font-size: 12px; }
+@media (max-width: 767px), (max-width: 1023px) and (max-height: 500px) {
+  .task-filter-toggle, .clear-filters { display: inline-flex; }
+  .task-filter-toggle { gap: 4px; padding: 0 8px; }
+  .task-filter-toggle[aria-expanded="true"] .icon-svg { transform: rotate(180deg); }
+  .task-filter-toggle.applied { color: var(--accent-text); background: var(--accent-soft); }
+  .task-filter-panel:not(.open) { display: none; }
+  .tag-filter :deep(button), .tag-filter :deep(input), .tag-filter :deep(select) { min-height: 44px; }
+  .tag-filter :deep(input), .tag-filter :deep(select) { font-size: 16px; }
+}
 </style>

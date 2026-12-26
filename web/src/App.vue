@@ -2571,7 +2571,7 @@ function quoteTaskInChat({ task, intent, annotated }) {
   const id = selectedEmployee.value;
   if (!id || !task?.id) return;
   prepareEmployee(id);
-  if (annotated || (continuousChat.value && task.continuousDelivery === true)) {
+  if (narrow.value || annotated || (continuousChat.value && task.continuousDelivery === true)) {
     // The task topic has its own draft. Display the main composer receiving this reference.
     onWorkPanelSelectTask("");
     workRailOpen.value = false;
@@ -2689,6 +2689,10 @@ function openGroupEmployee(id) {
   if (employees.value.some((entry) => entry.id === id)) void chooseEmployee(id);
 }
 async function employeeTabChanged(id) {
+  if (narrow.value && workRailOpen.value) {
+    workRailOpen.value = false;
+    selectedChatArtifactFocus.value = null;
+  }
   employeeTab.value = id;
   if (id === "tasks" && !employeeTaskFocus.value) {
     const current = employeeTaskFilter.value;
@@ -3218,6 +3222,9 @@ function bindWorkRailEscape(active) {
     workRailEscBound = true;
   }
 }
+watch([view, employeeTab, wide], () => {
+  if (wide.value || view.value !== "employee" || employeeTab.value !== "chat") workRailOpen.value = false;
+});
 watch(() => workRailOpen.value && !wide.value, (active) => {
   if (!active) {
     bindWorkRailEscape(false);
@@ -3316,6 +3323,7 @@ async function applyRoute(route) {
   }
 }
 function routeChanged() {
+  closeNavigation();
   if (user.value && routeReady) void applyRoute(parseRoute(window.location.href));
 }
 // Last, once all the state it reads exists.
@@ -3400,7 +3408,7 @@ const unread = useUnread(
         @open-tasks="chooseEmployeeTasks"
         @open-group="openGroup"
         @create="if (canCreateBot) { creatingEmployee = true; openEmployee(); }"
-        @navigate="view = $event"
+        @navigate="closeNavigation(); view = $event"
         @logout="logout"
         @close="closeNavigation"
         @expand="openNavigation"
@@ -3578,6 +3586,7 @@ const unread = useUnread(
         </template>
         <template v-else>
           <EmployeeHeader
+            :active="employeeWorkspaceActive"
             :employee="employee"
             :status="employeeStatus"
             :tone="employeeTone"
@@ -3602,11 +3611,12 @@ const unread = useUnread(
             class="employee-chat-layout"
             :class="{ 'panel-inline': wide && workPanelVisible }"
           >
-            <div class="chat-main">
-              <button v-if="attentionTasks.length && !workPanelVisible" type="button" class="attention-strip" @click="attentionTasks.length === 1 ? openChatTaskTopic(attentionTasks[0].id) : showTasks('attention')">
+            <div class="chat-main" :inert="!wide && workPanelVisible">
+              <button v-if="attentionTasks.length && !workPanelVisible" type="button" class="attention-strip" @click="attentionTasks.length === 1 ? openChatTaskTopic(attentionTasks[0].id, narrow ? { view: 'detail' } : undefined) : showTasks('attention')">
                 <Icon name="hand" :size="16" /><span><strong>{{ attentionTasks.length }} 项需要你处理</strong><span class="truncate">{{ attentionTasks[0].text }}</span></span><Icon name="right" :size="16" />
               </button>
               <EmployeeChat
+                :compact="narrow"
                 :shared="employee.mine === false" :tag="employee.taskTag" :has-history="employee.hasHistory"
                 :continuous="continuousChat"
                 :key="user.id + ':' + selectedEmployee + ':' + employeeChatEpoch"
@@ -3886,7 +3896,8 @@ const unread = useUnread(
 @media (max-width: 767px) {
   .employee-workspace > .page-scroll { padding: 12px; }
   .create-card { padding: 16px; margin-top: 0; }
-  .attention-strip { width: calc(100% - 16px); margin-top: 8px; }
+  .attention-strip { width: calc(100% - 16px); gap: 6px; margin-top: 6px; padding: 6px 8px; }
+  .attention-strip > span { display: flex; align-items: center; gap: 8px; }
   .circuit-breaker-banner { padding: 8px 12px; }
 }
 </style>

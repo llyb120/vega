@@ -1,9 +1,10 @@
 <script setup vapor>
-import { onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 const props = defineProps({
   employee: Object,
+  active: { type: Boolean, default: true },
   status: String,
   tone: String,
   tabs: Array,
@@ -18,6 +19,25 @@ const props = defineProps({
 });
 const emit = defineEmits(["tab", "copy", "delete", "toggle-work", "menu"]);
 const menu = ref(null);
+const sheet = ref(null);
+// Keep chat and tasks within reach. The third slot follows the current workspace.
+const shortcuts = computed(() => {
+  const ids = props.tabs.map(([id]) => id);
+  if (ids.length <= 3) return ids;
+  const pinned = ids.slice(0, 2);
+  return [...pinned, ids.includes(props.tab) && !pinned.includes(props.tab) ? props.tab : ids[2]];
+});
+const extraTabs = computed(() => props.tabs.filter(([id]) => id !== "chat" && id !== "tasks"));
+function openSheet() {
+  if (sheet.value?.open) return;
+  sheet.value?.showModal();
+}
+function closeSheet() {
+  if (sheet.value?.open) sheet.value.close();
+}
+// The workspace stays mounted when navigating away. A hidden modal would leave the page inert.
+watch([() => props.active, () => props.employee.id, () => props.tab], resetMenus);
+
 const nav = ref(null);
 // Owner tabs can appear after the profile loads, beyond the right edge on phones.
 watch([nav, () => props.tab, () => props.tabs?.length], () => {
@@ -53,7 +73,16 @@ function onMenuToggle(event) {
     detachMenuListeners();
   }
 }
-onBeforeUnmount(detachMenuListeners);
+const phone = window.matchMedia("(max-width: 767px)");
+function resetMenus() {
+  closeSheet();
+  close(menu);
+}
+phone.addEventListener("change", resetMenus);
+onBeforeUnmount(() => {
+  phone.removeEventListener("change", resetMenus);
+  detachMenuListeners();
+});
 </script>
 <template>
   <header class="employee-header">
@@ -66,12 +95,15 @@ onBeforeUnmount(detachMenuListeners);
       </div>
     </div>
     <nav ref="nav" class="employee-tabs" aria-label="热心市民工作区">
-      <button v-for="[id, label] in tabs" :key="id" type="button" :class="{ selected: tab === id }" :aria-current="tab === id ? 'page' : undefined" @click="emit('tab', id)">
-        <Icon :name="icons[id]" :size="16" /><span>{{ label }}</span><span v-if="counts?.[id]" :class="['count', id === 'tasks' && counts.attention ? 'warn' : '']">{{ counts[id] }}</span>
+      <button v-for="[id, label] in tabs" :key="id" type="button" :class="{ selected: tab === id, secondary: !shortcuts.includes(id) }" :aria-current="tab === id ? 'page' : undefined" @click="emit('tab', id)">
+        <Icon :name="icons[id]" :size="16" /><span class="tab-name">{{ label }}</span><span v-if="counts?.[id]" :class="['count', id === 'tasks' && counts.attention ? 'warn' : '']">{{ counts[id] }}</span>
+      </button>
+      <button v-if="tabs.length > 3 || employee.canManage" type="button" class="more-tabs" aria-haspopup="dialog" aria-label="更多工作区和操作" @click="openSheet">
+        <span>更多</span><Icon name="down" :size="14" />
       </button>
     </nav>
     <div class="header-actions">
-      <button v-if="showWork" type="button" class="ghost work-toggle" :aria-pressed="workOpen" :title="workOpen ? '收起工作面板' : '展开工作面板'" @click="emit('toggle-work')"><Icon name="panel" :size="16" /><span class="work-label">工作面板</span><span v-if="workCount" class="count warn">{{ workCount }}</span></button>
+      <button v-if="showWork" type="button" class="ghost work-toggle" :aria-pressed="workOpen" :aria-label="workOpen ? '收起工作面板' : '展开工作面板'" :title="workOpen ? '收起工作面板' : '展开工作面板'" @click="emit('toggle-work')"><Icon name="panel" :size="16" /><span class="work-label">工作面板</span><span v-if="workCount" class="count warn">{{ workCount }}</span></button>
       <details v-if="employee.canManage" ref="menu" class="popover" @toggle="onMenuToggle" @keydown.escape.prevent="close(menu)">
         <summary class="icon-summary" aria-label="热心市民的更多操作" title="更多"><Icon name="more" /></summary>
         <div class="popover-panel" role="menu">
@@ -84,6 +116,26 @@ onBeforeUnmount(detachMenuListeners);
         </div>
       </details>
     </div>
+    <dialog ref="sheet" class="workspace-sheet" aria-label="更多工作区和操作" @click.self="closeSheet" @keydown.esc.stop>
+      <div class="sheet-inner">
+        <div class="sheet-head">
+          <h3 class="truncate">{{ employee.name }}的工作区</h3>
+          <button type="button" class="icon" aria-label="关闭更多工作区" @click="closeSheet"><Icon name="close" /></button>
+        </div>
+        <div class="sheet-grid">
+          <button v-for="[id, label] in extraTabs" :key="id" type="button" :aria-current="tab === id ? 'page' : undefined" @click="closeSheet(); emit('tab', id)">
+            <Icon :name="icons[id]" :size="21" />
+            <span>{{ label }}</span>
+            <span v-if="counts?.[id]" class="count">{{ counts[id] }}</span>
+          </button>
+        </div>
+        <div v-if="employee.canManage" class="sheet-actions">
+          <p class="popover-meta-text">{{ employee.instruction || '把目标交给我，任务由我安排。' }}</p>
+          <button type="button" class="ghost" @click="closeSheet(); emit('copy')"><Icon name="copy" :size="17" />复制给他人</button>
+          <button type="button" class="ghost danger-item" :disabled="deleting" @click="closeSheet(); emit('delete')"><Icon name="trash" :size="17" />{{ deleting ? '正在删除…' : '删除热心市民' }}</button>
+        </div>
+      </div>
+    </dialog>
   </header>
 </template>
 <style scoped>
@@ -122,20 +174,41 @@ onBeforeUnmount(detachMenuListeners);
 .danger-item:hover:not(:disabled) { background: var(--danger-soft) !important; }
 .work-toggle { gap: 6px; padding: 0 8px; color: var(--text-2); }
 .work-toggle[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
+.employee-tabs .more-tabs { display: none; }
+.workspace-sheet { position: fixed; inset: auto 0 0; width: min(100%, 540px); max-width: 100%; max-height: min(90dvh, calc(var(--app-height, 100dvh) - 16px)); margin: 0 auto; padding: 0; border: 0; border-radius: 20px 20px 0 0; background: var(--bg-float, var(--surface)); color: var(--text); box-shadow: var(--sh-lg); overscroll-behavior: contain; }
+.workspace-sheet::backdrop { background: rgb(12 20 38 / 38%); }
+.sheet-inner { padding: 4px 16px max(12px, env(safe-area-inset-bottom, 0px)); }
+.sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 56px; }
+.sheet-head h3 { font-size: 16px; }
+.sheet-head .icon { flex: none; width: 44px; min-height: 44px; margin-right: -8px; }
+.sheet-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.sheet-grid button { position: relative; flex-direction: column; min-height: 74px; padding: 6px 0; border: 0; border-radius: 12px; background: var(--surface-2); font-size: 13px; }
+.sheet-grid .icon-svg { color: var(--accent-text); }
+.sheet-grid .count { position: absolute; right: 4px; top: 4px; }
+.sheet-grid [aria-current] { color: var(--accent-text); background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
+.sheet-actions { display: grid; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+.sheet-actions .popover-meta-text { margin: 0 4px 8px; }
+.sheet-actions button { justify-content: flex-start; gap: 12px; min-height: 46px; padding: 0 4px; }
 @media (max-width: 1099px) {
   .employee-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 8px 12px 0; }
   .identity { max-width: none; }
   .employee-tabs { grid-column: 1 / -1; grid-row: 2; height: 40px; margin: 0 -4px; }
 }
 @media (max-width: 767px) {
-  .employee-header { gap: 0 8px; padding: 6px 8px 0 12px; }
-  .header-menu { display: inline-flex; }
-  .identity-avatar { width: 32px; height: 32px; border-radius: 9px; }
-  .work-toggle { display: none; }
-  .employee-tabs { height: 44px; margin: 0 -8px 0 -12px; padding: 0 4px; }
-  .employee-tabs button { padding: 0 10px; }
+  .employee-header { min-height: 0; gap: 0 8px; padding: 4px 10px 0; }
+  .header-menu { display: inline-flex; flex: none; width: 44px; min-height: 44px; }
+  .identity { gap: 8px; }
+  .identity-avatar { width: 34px; height: 34px; border-radius: 10px; }
+  .identity-text { grid-template-columns: minmax(0, 1fr); }
+  .header-actions .popover, .work-toggle .count, .employee-tabs .secondary { display: none; }
+  .work-toggle { min-height: 44px; gap: 5px; font-size: 13px; color: var(--accent-text); }
+  .employee-tabs { height: 44px; margin: 0 -6px; padding: 0; gap: 0; }
+  .employee-tabs button { min-width: 0; flex: 1 1 0; gap: 4px; padding: 0 2px; }
   .employee-tabs button .icon-svg { display: none; }
-  .popover-panel { width: min(300px, calc(100vw - 24px)); }
-  .icon-summary { width: 40px; height: 40px; }
+  .employee-tabs button .tab-name { overflow: hidden; text-overflow: ellipsis; }
+  .employee-tabs button.selected { font-weight: 650; color: var(--accent-text); }
+  .employee-tabs button.selected::after { bottom: 0; left: 28%; right: 28%; height: 3px; border-radius: 3px; }
+  .employee-tabs .more-tabs { display: inline-flex; flex-grow: .8; }
+  .employee-tabs .more-tabs .icon-svg { display: block; color: currentColor; }
 }
 </style>

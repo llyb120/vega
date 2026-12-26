@@ -216,7 +216,7 @@ onBeforeUnmount(() => {
           v-model="query"
           type="text"
           class="search-field"
-          placeholder="搜索任务标题、需求内容、交付结果、步骤产出或任务 ID…"
+          placeholder="搜索任务、交付或 ID…" title="搜索任务标题、需求内容、交付结果、步骤产出或任务 ID"
           aria-label="搜索任务关键词"
         />
         <span v-if="searching" class="spinner" aria-hidden="true"></span>
@@ -323,7 +323,7 @@ onBeforeUnmount(() => {
             </template>
           </div>
 
-          <div v-if="hit.snippet" class="search-item-snippet">
+          <div v-if="hit.snippet && (hit.snippet !== hit.title || (hit.hitField && hit.hitField !== '标题'))" class="search-item-snippet">
             <span v-if="hit.hitField && hit.hitField !== '标题'" class="hit-badge">{{ hit.hitField }}</span>
             <span class="snippet-text">
               <template v-for="(part, si) in highlightParts(hit.snippet, query)" :key="si">
@@ -650,10 +650,27 @@ onBeforeUnmount(() => {
   font-size: 10.5px;
   line-height: 1;
 }
-@media (max-width: 640px) {
-  .task-search-backdrop { padding: 12px 8px; }
-  .task-search-modal { max-height: 86dvh; }
-  .member-chips { padding-left: 0; border-left: 0; }
+@media (max-width: 767px) {
+  .task-search-backdrop {
+    top: var(--app-top, 0px);
+    bottom: auto;
+    height: var(--app-height, 100dvh);
+    padding: max(8px, env(safe-area-inset-top, 0px)) 8px max(8px, env(safe-area-inset-bottom, 0px));
+  }
+  .task-search-modal { position: relative; height: 100%; max-height: 100%; }
+  .search-input-row { padding: 2px 4px 2px 12px; gap: 4px; }
+  .search-input-row button { min-height: 44px; min-width: 44px; }
+  .search-field { font-size: 16px; }
+  .search-filters { padding: 4px; gap: 4px; }
+  .filter-chips { display: grid; width: 100%; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1px; }
+  .chip { padding: 0; min-height: 38px; min-width: 0; white-space: nowrap; border-radius: 10px; }
+  .member-chips { display: flex; flex-wrap: nowrap; overflow-x: auto; padding-left: 0; border-left: 0; }
+  .member-chips .chip { flex: none; padding: 0 8px; }
+  .search-results { min-height: 0; overscroll-behavior: contain; padding: 4px; }
+  .search-item { padding: 8px; }
+  .search-item-title { font-size: 14px; }
+  .search-foot { padding: 2px 108px 2px 12px; min-height: 46px; }
+  .silent-toggle-chip { position: absolute; bottom: 4px; right: 6px; padding: 0 6px; }
   .search-keys { display: none; }
 }
 </style>

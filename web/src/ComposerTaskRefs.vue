@@ -28,4 +28,10 @@ const INTENT_LABEL = { follow_up: "继续交付", retry: "分支重做", fork: "
 .seq-tag { flex: none; color: var(--muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .task-ref-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-ref-remove { width: 20px; min-height: 20px; color: var(--muted); }
+@media (max-width: 767px) {
+  .composer-task-refs { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; }
+  .task-ref-chip { flex: none; max-width: 90%; }
+  .task-ref-open { min-height: 36px; }
+  .task-ref-chip .task-ref-remove { flex: none; width: 36px; min-height: 36px; }
+}
 </style>

@@ -104,7 +104,72 @@ async function openFromList(id){
   row.click();await turn();
   check(article()?.dataset.taskId===id,"wrong selected task "+id);
 }
+async function checkFiltersAndNavigation() {
+  const selected = ref(""), status = ref("active");
+  const sample = Array.from({length:24}, (_,i) => ({
+    id:"sample-"+i, title:"任务 "+i, text:wide.repeat(3), status:"running", createdAt:now,
+    tag:i%2 ? "整理" : "核对", creatorId:i%2 ? "a" : "b",
+    requirementHistory:[{version:3,text:"核对样本"}], workSession:"mock-session",
+    computerSession:"mock-browser",
+  }));
+  const app = createApp({ render:()=>h(EmployeeTasks, {
+    running:sample, attention:[], waiting:[], history:[], totalHistory:11234,
+    filter:status.value, focus:selected.value, employeeId:"sample-bot", api:async()=>({}),
+    canOpenBrowser:true, onFilter:value=>status.value=value, onSelect:id=>selected.value=id,
+  })});
+  app.use(vaporInteropPlugin).mount("#app");await turn();
+  const host=document.querySelector(".tasks-layout");
+  const panel=host.querySelector(".task-filter-panel"), toggle=host.querySelector(".task-filter-toggle");
+  const displayed=el=>el.getClientRects().length>0;
+  if(innerWidth>=1024) {
+    check(!displayed(toggle)&&displayed(panel)&&displayed(article()),"desktop task filter or detail pane lost");
+    app.unmount();return;
+  }
+  const statusButtons=[...host.querySelectorAll('[aria-label="筛选任务"] button')];
+  check(statusButtons.length===4&&statusButtons.every(el=>bounds(el).height>=44&&el.scrollWidth<=el.clientWidth+1),"mobile status hit areas or counts clipped");
+  check(!displayed(panel)&&toggle.getAttribute("aria-expanded")==="false","secondary filters occupy the initial phone view");
+  toggle.click();await turn();
+  check(displayed(panel)&&document.getElementById(toggle.getAttribute("aria-controls"))===panel,"filter disclosure target");
+  const choose=async(label,value)=>{
+    const select=panel.querySelector('select[aria-label="'+label+'"]');
+    check(bounds(select).height>=44&&parseFloat(getComputedStyle(select).fontSize)>=16,"filter too small "+label);
+    select.value=value;select.dispatchEvent(new Event("change",{bubbles:true}));await turn();
+  };
+  await choose("按标签筛选","核对");await choose("按创建人筛选","a");
+  toggle.click();await turn();
+  check(!displayed(panel)&&toggle.querySelector(".count")?.textContent==="2","collapsed filters lost applied count");
+  const empty=host.querySelector(".task-list .empty-state");
+  check(empty?.textContent.includes("当前筛选下没有任务"),"filtered empty state");
+  button(empty,"清除筛选").click();await turn();
+  check(host.querySelectorAll(".task-list [data-row]").length===sample.length&&!toggle.querySelector(".count"),"clear filters did not restore rows");
+  statusButtons.at(-1).click();await turn();
+  check(status.value==="history"&&statusButtons.at(-1).getAttribute("aria-pressed")==="true","status switch");
+  statusButtons[0].click();await turn();
+  const list=host.querySelector(".task-list"), row=host.querySelector('[data-row="sample-18"]');
+  row.scrollIntoView({block:"center"});
+  // Let the browser lay out newly visible rows before recording their position.
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  check(list.scrollTop>0,"fixture needs a scrolled list");
+  row.click();await turn();
+  const nav=article().querySelector(".task-view-bar"), back=nav.querySelector(".detail-back");
+  const tabs=[...nav.querySelectorAll('[role="tab"]')];
+  check(tabs.length===4&&tabs.every(el=>within(el,nav)&&bounds(el).height>=44&&Math.abs(bounds(el).top-bounds(back).top)<5),"detail tabs wrap or clip");
+  const p=pane();p.scrollTop=p.scrollHeight/2;
+  check(p.scrollTop>0,"fixture needs a long detail page");
+  const hitAtCenter=el=>{const r=bounds(el);return el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))};
+  check(hitAtCenter(back)&&tabs.every(hitAtCenter),"task navigation not reachable after scroll");
+  check(getComputedStyle(article().querySelector(".detail-foot")).position==="static","many footer actions cover task text");
+  tabs[1].click();await turn();
+  check(tabs[1].getAttribute("aria-selected")==="true"&&p.scrollTop===0,"switching tabs opened below the start of the intent");
+  back.click();await turn();
+  // Offscreen rows use estimated heights, so scrollTop can change as they render.
+  check(!article()&&list.scrollTop>0&&bounds(row).top>=bounds(list).top-1&&
+    bounds(row).bottom<=bounds(list).bottom+1&&document.activeElement===row,
+    "back lost the originating row or its focus");
+  app.unmount();
+}
 (async()=>{
+  if (innerWidth === 390) document.documentElement.dataset.theme = "ink-dark";
   await turn();
   await openFromList("active");observe("branched active");
   const rename=button(article(),"改名");check(rename,"chain rename missing");rename.click();await turn();
@@ -156,6 +221,9 @@ async function openFromList(id){
   checkListDeep('.classic-task-panel [data-task-id="deep-18"]',"group task list deep").click();await turn();
   check(selectedGroup.value?.taskId==="deep-18"&&selectedGroup.value.employeeId==="fixture-owner","group chain click opened wrong exact task");
   check(controls.length===0,"navigation triggered mutation");
+  groupApp.unmount();
+  document.querySelector("#app").style.width="";
+  await checkFiltersAndNavigation();
   result.textContent=JSON.stringify({observations,listRows});
 })().catch(e=>result.textContent=JSON.stringify({error:e.stack||String(e),observations,listRows}));
 `;
@@ -179,8 +247,8 @@ test("real Tasks tab keeps long branched/linear task detail and actions inside m
     await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));
     const addr=server.address();assert(addr&&typeof addr!=="string");
     const results=[];
-    for(const width of [360,390,1280]){
-      const report=await browserFixtureResult(process.env.VEGA_CHROME_PATH||"chromium","http://127.0.0.1:"+addr.port+"/",join(dir,"profile-"+width),{width,height:844,timeoutMs:35_000});
+    for(const [width,height] of [[320,568],[360,800],[390,844],[844,390],[1280,844]]){
+      const report=await browserFixtureResult(process.env.VEGA_CHROME_PATH||"chromium","http://127.0.0.1:"+addr.port+"/",join(dir,"profile-"+width),{width,height,timeoutMs:35_000});
       results.push({width,...JSON.parse(report)});
     }
     for(const report of results){

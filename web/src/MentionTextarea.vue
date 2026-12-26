@@ -312,4 +312,10 @@ defineExpose({ focus: () => box.value?.focus(), mention: mentionMember });
 .task-option-head, .cmd-option-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .task-option-note { color: var(--text-2); font-size: 11.5px; line-height: 1.4; }
 .seq-tag { flex: none; padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+@media (max-width: 767px) {
+  .mention-wrap .mention-menu { width: 100%; min-width: 0; max-width: 100%; max-height: min(260px, calc(var(--app-height, 100dvh) * .42)); }
+  .mention-menu li { min-height: 44px; align-content: center; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+  .mention-menu strong { font-size: 14px; }
+  .mention-menu small { font-size: 12px; }
+}
 </style>

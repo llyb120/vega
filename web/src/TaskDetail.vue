@@ -135,6 +135,14 @@ const resolveInitialView = () => {
   return "detail";
 };
 const activeView = ref(resolveInitialView());
+const detailRoot = ref(null);
+function selectView(view) {
+  if (view === activeView.value) return;
+  if (window.matchMedia("(max-width: 767px), (max-width: 1023px) and (max-height: 500px)").matches && detailRoot.value?.parentElement) {
+    detailRoot.value.parentElement.scrollTop = 0;
+  }
+  activeView.value = view;
+}
 const canShowStages = computed(() => props.stageHistory && props.task.continuousDelivery === true && props.employeeId && props.api && !props.groupId &&
   !props.task.group && !props.task.schedule && !props.task.scheduleTemplateId && !props.task.spawnedFromScheduleTemplateId);
 const multipleStages = computed(() => canShowStages.value && !!props.task.chainId);
@@ -682,14 +690,14 @@ async function runScheduleAction(action) {
 }
 </script>
 <template>
-  <article class="task-detail" :class="{ 'browser-mode': activeView === 'browser' && canShowBrowser }" :data-task-id="task.id" tabindex="-1" :aria-busy="busy">
+  <article ref="detailRoot" class="task-detail" :class="{ 'browser-mode': activeView === 'browser' && canShowBrowser }" :data-task-id="task.id" tabindex="-1" :aria-busy="busy">
     <div v-if="back || canShowBrowser || showRequirementsTab || showArtifactsTab" class="task-view-bar">
-      <button v-if="back" type="button" class="ghost sm detail-back" @click="emit('back')"><Icon name="back" :size="16" />全部任务</button>
+      <button v-if="back" type="button" class="ghost sm detail-back" title="返回任务列表" aria-label="返回任务列表" @click="emit('back')"><Icon name="back" :size="18" /><span>全部任务</span></button>
       <div v-if="canShowBrowser || showRequirementsTab || showArtifactsTab" class="segmented task-view-tabs" role="tablist" aria-label="任务页面">
-        <button type="button" role="tab" :class="{ selected: activeView === 'detail' }" :aria-selected="activeView === 'detail'" @click="activeView = 'detail'"><Icon name="tasks" :size="14" />详情</button>
-        <button v-if="showRequirementsTab" type="button" role="tab" :class="{ selected: activeView === 'requirements' }" :aria-selected="activeView === 'requirements'" @click="activeView = 'requirements'"><Icon name="layers" :size="14" />意图<span v-if="latestRequirement?.version" class="tab-count">V{{ latestRequirement.version }}</span><span v-if="hasRequirementQuestion" class="tab-dot" aria-hidden="true"></span></button>
-        <button v-if="showArtifactsTab" type="button" role="tab" :class="{ selected: activeView === 'artifacts' }" :aria-selected="activeView === 'artifacts'" @click="activeView = 'artifacts'"><Icon name="file" :size="14" />产物<span v-if="artifactTabCount && !multipleStages" class="tab-count">{{ artifactTabCount }}</span></button>
-        <button v-if="canShowBrowser" type="button" role="tab" :class="{ selected: activeView === 'browser' }" :aria-selected="activeView === 'browser'" @click="activeView = 'browser'"><Icon name="globe" :size="14" />浏览器<span v-if="hasAssistBrowser" class="tab-dot" aria-hidden="true"></span></button>
+        <button type="button" role="tab" :class="{ selected: activeView === 'detail' }" :aria-selected="activeView === 'detail'" @click="selectView('detail')"><Icon name="tasks" :size="14" />详情</button>
+        <button v-if="showRequirementsTab" type="button" role="tab" :class="{ selected: activeView === 'requirements' }" :aria-selected="activeView === 'requirements'" @click="selectView('requirements')"><Icon name="layers" :size="14" />意图<span v-if="latestRequirement?.version" class="tab-count">V{{ latestRequirement.version }}</span><span v-if="hasRequirementQuestion" class="tab-dot" aria-hidden="true"></span></button>
+        <button v-if="showArtifactsTab" type="button" role="tab" :class="{ selected: activeView === 'artifacts' }" :aria-selected="activeView === 'artifacts'" @click="selectView('artifacts')"><Icon name="file" :size="14" />产物<span v-if="artifactTabCount && !multipleStages" class="tab-count">{{ artifactTabCount }}</span></button>
+        <button v-if="canShowBrowser" type="button" role="tab" :class="{ selected: activeView === 'browser' }" :aria-selected="activeView === 'browser'" @click="selectView('browser')"><Icon name="globe" :size="14" />浏览器<span v-if="hasAssistBrowser" class="tab-dot" aria-hidden="true"></span></button>
       </div>
     </div>
     <div v-if="activeView === 'browser' && canShowBrowser" class="task-browser-pane">
@@ -1389,10 +1397,30 @@ async function runScheduleAction(action) {
 .detail-foot > button { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .detail-foot .hint { min-width: 0; overflow-wrap: anywhere; }
 .detail-foot .spacer { flex: 1; }
-@media (max-width: 767px) {
+@media (max-width: 767px), (max-width: 1023px) and (max-height: 500px) {
   .task-detail { padding: 14px 14px 0; gap: 14px; }
+  .task-detail.browser-mode { min-height: 0; }
+  .task-view-bar, .task-detail.browser-mode .task-view-bar {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    flex-wrap: nowrap;
+    gap: 4px;
+    margin: -14px -14px 0;
+    padding: 4px 10px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .task-detail.browser-mode .task-view-bar { margin: 0; }
+  .detail-back, .task-detail.browser-mode .detail-back { align-self: center; min-width: 44px; min-height: 44px; margin: 0; }
+  .task-view-bar:has(.task-view-tabs) .detail-back > span { display: none; }
+  .task-view-tabs { flex: 1; min-width: 0; }
+  .task-view-tabs > button { flex: 1 0 auto; min-height: 44px; padding: 0 5px; gap: 3px; font-size: 13px; }
+  .task-view-tabs > button .icon-svg { display: none; }
   .task-detail:not(:has(> .detail-foot button, > .detail-foot .hint)) { padding-bottom: max(16px, env(safe-area-inset-bottom, 0px)); }
   .detail-foot { margin-inline: -14px; padding: 10px 14px max(12px, env(safe-area-inset-bottom, 0px)); }
+  .detail-foot:has(> button:nth-of-type(4)), .detail-foot:has(.hint) { position: static; }
+  .detail-foot button, .attention-block button, .handoff button, .schedule-controls button { min-height: 44px; }
   .detail-foot .spacer { display: none; }
   .detail-foot .hint { flex-basis: 100%; }
 }

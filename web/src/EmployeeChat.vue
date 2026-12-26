@@ -34,6 +34,7 @@ import { foldChatVersionCards } from "../../shared/chat-version-cards";
 const props = defineProps({
   shared: Boolean, tag: String, hasHistory: Boolean,
   continuous: Boolean,
+  compact: Boolean,
   api: Function,
   userId: String,
   employeeId: String,
@@ -1558,6 +1559,16 @@ const {
   }
 });
 
+const extras = ref(null);
+watch([() => files.value?.length || 0, () => taskRefs.value.length, quoted, uploading], ([count, refs, quote, busy], [oldCount, oldRefs, oldQuote, wasBusy]) => {
+  if (!props.compact || !extras.value || busy) return;
+  if (count > oldCount || (wasBusy && count)) extras.value.scrollLeft = extras.value.scrollWidth;
+  else if (refs > oldRefs || (quote && quote !== oldQuote)) {
+    const item = extras.value.querySelector(quote !== oldQuote ? ".composer-quote" : ".task-ref-chip:last-child");
+    if (item) extras.value.scrollLeft += item.getBoundingClientRect().left - extras.value.getBoundingClientRect().left;
+  }
+}, { flush: "post" });
+
 function attachmentThumbSrc(file) {
   if (!file) return "";
   return file.previewUrl || file.url || (file.data ? `data:${file.mime};base64,${file.data}` : "");
@@ -1817,26 +1828,28 @@ function getEmployeeScroll(key) {
     @dragleave="!readonly && dragleave($event)"
     @drop="!readonly && drop($event)"
   >
-    <div class="bot-context" v-if="shared || activeTag">
-      <span v-if="shared">仅你和原主人可查看此私聊 · 任务共享</span>
-      <strong v-if="activeTag" :title="canSetTag ? '发送 /tag clear 清除共享标签' : '由 Bot 原主人设置，所有新任务共享'"># {{ activeTag }}</strong>
-      <span v-if="shared" class="tag-policy">{{ activeTag ? '新任务共享标签' : '新任务未设置共享标签' }} · 仅原主人可修改</span>
+    <div class="chat-context">
+      <div class="bot-context" v-if="shared || activeTag">
+        <span v-if="shared">仅你和原主人可查看此私聊 · 任务共享</span>
+        <strong v-if="activeTag" :title="canSetTag ? '发送 /tag clear 清除共享标签' : '由 Bot 原主人设置，所有新任务共享'"># {{ activeTag }}</strong>
+        <span v-if="shared" class="tag-policy">{{ activeTag ? '新任务共享标签' : '新任务未设置共享标签' }} · 仅原主人可修改</span>
+      </div>
+      <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button type="button" class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
+      <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button type="button" class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
+      <p v-if="sleeping" class="sleep-strip" role="status">
+        <span>{{ sleepBannerText }}</span>
+        <button v-if="canManage && !readonly" type="button" class="sm primary wake-btn" :disabled="waking" :aria-busy="waking" @click="wakeEmployee"><Icon name="sun" :size="13" />{{ waking ? '正在叫醒…' : '一键叫醒' }}</button>
+        <button v-if="canManage" type="button" class="link sm" @click="emit('open-settings')">前往设置</button>
+      </p>
+      <nav v-if="selectedTopic" class="chat-topic-tabs" aria-label="对话视图">
+        <button type="button" :aria-pressed="!inTopic" @click="chooseView('main')">全部对话</button>
+        <button type="button" class="topic-tab" :aria-pressed="inTopic" :aria-busy="topicState.loading && inTopic" :title="selectedTopicTitle" @click="chooseView('topic')">
+          <span>{{ topicState.loading && switchingTopic ? '加载话题…' : continuousTopic(selectedTopic.taskId) ? '当前对话' : '话题' }}</span>
+          <span v-if="selectedTopicTitle" class="topic-title">{{ selectedTopicTitle }}</span>
+        </button>
+        <button type="button" class="icon sm topic-close" aria-label="退出任务话题" title="返回全部对话并关闭任务详情" @click="exitTopic"><Icon name="close" :size="13" /></button>
+      </nav>
     </div>
-    <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button type="button" class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
-    <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button type="button" class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
-    <p v-if="sleeping" class="sleep-strip" role="status">
-      <span>{{ sleepBannerText }}</span>
-      <button v-if="canManage && !readonly" type="button" class="sm primary wake-btn" :disabled="waking" :aria-busy="waking" @click="wakeEmployee"><Icon name="sun" :size="13" />{{ waking ? '正在叫醒…' : '一键叫醒' }}</button>
-      <button v-if="canManage" type="button" class="link sm" @click="emit('open-settings')">前往设置</button>
-    </p>
-    <nav v-if="selectedTopic" class="chat-topic-tabs" aria-label="对话视图">
-      <button type="button" :aria-pressed="!inTopic" @click="chooseView('main')">全部对话</button>
-      <button type="button" class="topic-tab" :aria-pressed="inTopic" :aria-busy="topicState.loading && inTopic" :title="selectedTopicTitle" @click="chooseView('topic')">
-        <span>{{ topicState.loading && switchingTopic ? '加载话题…' : continuousTopic(selectedTopic.taskId) ? '当前对话' : '话题' }}</span>
-        <span v-if="selectedTopicTitle" class="topic-title">{{ selectedTopicTitle }}</span>
-      </button>
-      <button type="button" class="icon sm topic-close" aria-label="退出任务话题" title="返回全部对话并关闭任务详情" @click="exitTopic"><Icon name="close" :size="13" /></button>
-    </nav>
     <div class="chat-stage">
       <div ref="transcript" class="chat-scroll" aria-live="polite" :aria-busy="inTopic && topicState.loading && !topicState.loaded" @scroll.passive="onScroll">
         <div ref="chatColumn" class="chat-column">
@@ -1954,28 +1967,30 @@ function getEmployeeScroll(key) {
     </section>
     <p v-if="readonly" class="readonly-note"><Icon name="lock" :size="14" />当前账号只能查看这位热心市民的对话和任务。</p>
     <form v-else class="chat-composer" :class="{ dragging }" @paste="paste" @submit.prevent="send">
-      <ComposerTaskRefs :refs="taskRefs" @open="openMessageTask" @remove="removeTaskRef" />
-      <ComposerQuote v-if="quoted" :quote="quoted" :name="name" @jump="jumpTo" @remove="quoted = undefined" />
-      <div v-if="uploading" class="upload-bar" role="status" aria-live="polite">
-        <span class="spinner mini-spinner" aria-hidden="true"></span>
-        <span class="upload-label">正在读取/上传附件{{ uploadQueuedCount > 1 ? `（${uploadQueuedCount} 个）` : '' }}… {{ uploadProgress }}%</span>
-        <div class="upload-track" aria-hidden="true"><div class="upload-fill" :style="{ width: uploadProgress + '%' }"></div></div>
-        <button type="button" class="ghost sm upload-cancel" @click="cancelUpload">取消</button>
-      </div>
-      <div v-if="files.length" class="attachments">
-        <div v-for="(file, index) in files" :key="(file.previewUrl || file.name || '') + '-' + index" class="attachment-chip" :class="{ 'has-thumb': isImage(file) && attachmentThumbSrc(file) }">
-          <button v-if="isImage(file) && attachmentThumbSrc(file)" type="button" class="attach-thumb-btn" :title="'预览 ' + file.name" @click="previewAttachment(file, $event)">
-            <img :src="attachmentThumbSrc(file)" :alt="file.name" class="attach-thumb" />
-          </button>
-          <span v-else class="attach-file-icon" aria-hidden="true"><Icon :name="isImage(file) ? 'image' : 'file'" :size="12" /></span>
-          <span class="attach-name truncate" :title="file.name">{{ file.name }}</span>
-          <button type="button" class="attach-remove" :aria-label="'移除 ' + file.name" :title="'移除 ' + file.name" @click="removeComposerFile(index)"><Icon name="close" :size="12" /></button>
+      <div ref="extras" class="composer-extras">
+        <ComposerTaskRefs :refs="taskRefs" @open="openMessageTask" @remove="removeTaskRef" />
+        <ComposerQuote v-if="quoted" :quote="quoted" :name="name" @jump="jumpTo" @remove="quoted = undefined" />
+        <div v-if="uploading" class="upload-bar" role="status" aria-live="polite">
+          <span class="spinner mini-spinner" aria-hidden="true"></span>
+          <span class="upload-label">正在读取/上传附件{{ uploadQueuedCount > 1 ? `（${uploadQueuedCount} 个）` : '' }}… {{ uploadProgress }}%</span>
+          <div class="upload-track" aria-hidden="true"><div class="upload-fill" :style="{ width: uploadProgress + '%' }"></div></div>
+          <button type="button" class="ghost sm upload-cancel" @click="cancelUpload">取消</button>
+        </div>
+        <div v-if="files.length" class="attachments">
+          <div v-for="(file, index) in files" :key="(file.previewUrl || file.name || '') + '-' + index" class="attachment-chip" :class="{ 'has-thumb': isImage(file) && attachmentThumbSrc(file) }">
+            <button v-if="isImage(file) && attachmentThumbSrc(file)" type="button" class="attach-thumb-btn" :title="'预览 ' + file.name" @click="previewAttachment(file, $event)">
+              <img :src="attachmentThumbSrc(file)" :alt="file.name" class="attach-thumb" />
+            </button>
+            <span v-else class="attach-file-icon" aria-hidden="true"><Icon :name="isImage(file) ? 'image' : 'file'" :size="12" /></span>
+            <span class="attach-name truncate" :title="file.name">{{ file.name }}</span>
+            <button type="button" class="attach-remove" :aria-label="'移除 ' + file.name" :title="'移除 ' + file.name" @click="removeComposerFile(index)"><Icon name="close" :size="12" /></button>
+          </div>
         </div>
       </div>
       <div class="composer-row">
         <input ref="fileInput" type="file" hidden multiple @change="upload" />
-        <button type="button" class="icon attach" aria-label="添加附件" title="附件（支持拖拽或粘贴任意文件）" :disabled="uploading" @click="fileInput.click()"><Icon name="paperclip" /></button>
-        <MentionTextarea ref="input" v-model="draft" class="composer-input" :tasks="tasks || []" :commands="slashCommands" :auto-grow="true" rows="1" aria-label="发给热心市民的消息" :placeholder="continuousComposer ? '继续提问、补充要求或告诉我下一步…' : inTopic ? '回复当前任务话题，输入 # 可引用任务…' : '告诉我目标，输入 # 可引用任务，/ 查看命令…'" @keydown="keydown" @pick-task="addTaskRef" />
+        <button type="button" class="icon attach" aria-label="添加附件" title="附件（支持拖拽或粘贴任意文件）" :disabled="uploading" @click="fileInput.click()"><Icon name="paperclip" /><span v-if="compact && files.length" class="file-count">{{ files.length }}</span></button>
+        <MentionTextarea ref="input" v-model="draft" class="composer-input" :tasks="tasks || []" :commands="slashCommands" :auto-grow="true" rows="1" aria-label="发给热心市民的消息" :placeholder="compact ? (inTopic ? '回复当前话题…' : tasks?.length ? '发消息，# 引用任务' : '发消息，/ 查看命令') : continuousComposer ? '继续提问、补充要求或告诉我下一步…' : inTopic ? '回复当前任务话题，输入 # 可引用任务…' : '告诉我目标，输入 # 可引用任务，/ 查看命令…'" @keydown="keydown" @pick-task="addTaskRef" />
         <button v-if="running" type="button" class="stop" :disabled="stopping" :aria-busy="stopping" title="停止本轮" @click="stop"><Icon name="stop" :size="14" /><span>{{ stopping ? '停止中…' : '停止本轮' }}</span></button>
         <button class="primary send" :disabled="uploading || switchingTopic || (!draft.trim() && !files.length)" :aria-label="uploading ? '正在上传附件' : '发送'" :title="uploading ? '正在上传附件，请稍候…' : '发送'"><span v-if="uploading" class="spinner send-spinner" aria-hidden="true"></span><Icon v-else name="send" :size="18" /></button>
       </div>
@@ -1986,7 +2001,8 @@ function getEmployeeScroll(key) {
 </template>
 <style scoped>
 .employee-chat { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--chat-surface, var(--surface)); }
-.employee-chat > .banner { flex: none; }
+.chat-context { display: contents; }
+.chat-context > .banner { flex: none; }
 .sleep-strip { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; flex: none; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); font-size: 12px; }
 .wake-btn { gap: 5px; }
 .chat-topic-tabs { display: flex; flex: none; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--chat-surface, var(--surface)); }
@@ -2073,12 +2089,33 @@ function getEmployeeScroll(key) {
   .chat-welcome { padding: 16px 0; }
   .chat-welcome h3 { font-size: 18px; }
   .chat-typing { margin-bottom: 14px; }
-  .chat-composer { width: calc(100% - 16px); margin: 0 8px max(8px, env(safe-area-inset-bottom, 0px)); border-radius: 12px; }
-  .chat-cred-dock { width: calc(100% - 16px); margin: 0 8px 6px; }
-  .composer-row textarea { font-size: 16px; padding: 7px 2px; }
-  .attach, .send { width: 40px; min-height: 40px; }
+  .chat-context { display: block; min-height: 0; max-height: 36%; overflow-y: auto; overscroll-behavior: contain; }
+  .chat-topic-tabs { gap: 4px; padding: 2px 8px; }
+  .chat-topic-tabs button { min-height: 40px; }
+  .chat-topic-tabs .topic-close { width: 40px; }
+  .jump-bottom-btn { min-height: 40px; }
+  .chat-composer { width: calc(100% - 16px); margin: 0 8px max(8px, env(safe-area-inset-bottom, 0px)); padding: 4px; border-radius: 18px; }
+  /* Keep both the input and submit button reachable as the visual viewport shrinks. */
+  .composer-extras { display: flex; align-items: center; gap: 6px; padding: 0 4px; overflow-x: auto; overscroll-behavior-x: contain; }
+  .composer-extras .attachments, .composer-extras :deep(.composer-task-refs) { display: contents; }
+  .composer-extras :deep(.composer-quote) { flex: none; width: 86%; margin: 0; }
+  .composer-extras:has(.upload-bar) > :not(.upload-bar) { display: none; }
+  .upload-bar { flex: none; width: 100%; }
+  .attachment-chip { flex: none; max-width: min(82%, 220px); border-radius: 10px; }
+  .attach-remove { width: 36px; min-height: 36px; }
+  .attach-thumb { width: 36px; height: 36px; }
+  .upload-label { white-space: normal; overflow-wrap: anywhere; }
+  .upload-cancel { min-height: 36px; }
+  .chat-cred-dock { flex-shrink: 1; min-height: 0; width: calc(100% - 16px); margin: 0 8px 6px; max-height: min(56%, 420px); overflow-y: auto; }
+  .chat-cred-body { overflow: visible; }
+  .composer-row { gap: 2px; }
+  .composer-row :deep(textarea.chat-draft) { min-height: 44px; max-height: clamp(44px, calc(var(--app-height, 100dvh) * .23), 160px); font-size: 16px; padding: 10px 2px; }
+  .composer-row .attach, .composer-row .send { flex: none; width: 44px; min-height: 44px; border-radius: 14px; }
+  .composer-row .attach { position: relative; }
+  .file-count { position: absolute; top: 0; right: 0; padding: 0 4px; border-radius: 10px; background: var(--accent); color: var(--on-accent, white); font-size: 11px; line-height: 16px; }
+  .composer-row .attach :deep(svg), .composer-row .send :deep(svg) { width: 21px; height: 21px; }
   .stop span { display: none; }
-  .stop { width: 40px; min-height: 40px; padding: 0; }
+  .stop { flex: none; width: 44px; min-height: 44px; padding: 0; }
   .composer-hint { display: none; }
 }
 @media (pointer: coarse) { .composer-hint { display: none; } }
@@ -2088,4 +2125,7 @@ function getEmployeeScroll(key) {
 <style scoped>
 .bot-context { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 14px; color: var(--muted); font-size: 12px; border-bottom: 1px solid var(--border); }
 .bot-context strong { color: var(--accent); overflow-wrap: anywhere; }
+@media (max-width: 767px) {
+  .bot-context { gap: 2px 8px; padding: 4px 10px; max-height: 60px; flex-shrink: 0; overflow-y: auto; }
+}
 </style>

@@ -711,6 +711,19 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .panel-scroll.detail :deep(.detail-foot) { position: sticky; bottom: 0; z-index: 1; margin-inline: -16px; padding: 10px 16px max(10px, env(safe-area-inset-bottom, 0px)); background: var(--bg); }
 .panel-scroll.detail :deep(.detail-foot:not(:has(button, .hint))) { display: none; }
 @media (max-width: 960px) { .shortcut-kbd { display: none; } }
+@media (max-width: 767px) {
+  .work-panel.overlay { width: 100%; border-left: 0; }
+  .panel-head { height: 48px; padding: 0 4px 0 12px; gap: 4px; }
+  .panel-head:has(.icon:first-child) { padding-left: 4px; }
+  .panel-head h3 { white-space: nowrap; }
+  .panel-head .icon { width: 44px; min-height: 44px; }
+  .panel-head .link { padding: 0 4px; min-height: 44px; }
+  .panel-search-btn { min-height: 38px; }
+  .panel-scroll:not(.detail) { padding-bottom: max(16px, env(safe-area-inset-bottom, 0px)); }
+  .work-filters { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); width: 100%; }
+  .work-filters button { flex-direction: column; min-width: 0; min-height: 44px; gap: 1px; padding: 0; }
+  .work-filters button span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+}
 </style>
 
 <style scoped>
