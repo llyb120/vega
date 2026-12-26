@@ -88,7 +88,8 @@ export async function chatVersionIndex(store:Store, session:string, selected:rea
   let normalized=selected.map(normalize).filter((r):r is Message=>!!r);
   const all=new Map<number,Message>();
   for(const row of [...peers.filter(r=>!allowedSeqs||allowedSeqs.has(r.seq!)).map(normalize),...normalized])if(row?.seq)all.set(row.seq,row);
-  // Old host-generated empty receipts need not stay empty after upgrade.
+  // Old host-generated empty/opening receipts may improve if the exact
+  // immutable published report proves the complete previous excerpt.
   // Enrich only an actual final publication already in this authorized live
   // room; no extra task/draft content in archive-only migration projections.
   // Never change storage, model history, sequence/timestamps or version state.
@@ -105,7 +106,7 @@ export async function chatVersionIndex(store:Store, session:string, selected:rea
       if(!exact || !versionVisible(exact) || !exact.revisionFamily || v.revisionFamily!==exact.revisionFamily ||
          (v.deliverableId||"default")!==(exact.deliverableId||"default"))continue;
       const body=finalChatNoticeBody(row.text||"",v);
-      if(!body.startsWith(EMPTY_DELIVERY_RECEIPT+"\n\n"))continue;
+      if(!body.startsWith(EMPTY_DELIVERY_RECEIPT+"\n\n")&&!body.startsWith("**正文开头（原文节选）**\n\n"))continue;
       const review=row.deliveryReviewStatus || (["skipped_by_setting","program_validated","skipped_low_risk"].includes(v.status)?v.status as "skipped_by_setting"|"program_validated"|"skipped_low_risk":undefined);
       if(!["full","partial"].includes(row.deliveryQuality) || !body.endsWith("\n\n**"+deliveryMarkerHeading(row.deliveryQuality,review)+"**"))continue;
       if(dialog.groupId){
@@ -125,13 +126,14 @@ export async function chatVersionIndex(store:Store, session:string, selected:rea
          original.deliveryVersion.status!==v.status ||
          (original.deliveryVersion.revisionFamily&&original.deliveryVersion.revisionFamily!==exact.revisionFamily) ||
          (original.deliveryVersion.deliverableId||"default")!==(exact.deliverableId||"default"))continue;
-      let receipt=excerpts.get(v.id);
+      const receiptKey=JSON.stringify([v.id,body]);
+      let receipt=excerpts.get(receiptKey);
       if(!receipt){
-        receipt=readPublishedReportReceipt(store,hit.employee,task,v.id,dialog.groupId?undefined:dialog.botUserId||dialog.ownerId).catch(()=> "");
-        excerpts.set(v.id,receipt);
+        receipt=readPublishedReportReceipt(store,hit.employee,task,v.id,dialog.groupId?undefined:dialog.botUserId||dialog.ownerId,body).catch(()=> "");
+        excerpts.set(receiptKey,receipt);
       }
       const text=await receipt;
-      if(text)all.set(seq,{...row,text:(row.text||"").slice(0,(row.text||"").length-body.length)+text+body.slice(EMPTY_DELIVERY_RECEIPT.length)});
+      if(text)all.set(seq,{...row,text:(row.text||"").slice(0,(row.text||"").length-body.length)+text});
     }
     normalized=normalized.map(row=>row.seq&&all.get(row.seq)||row);
   }

@@ -32,6 +32,17 @@ const report = "# 重做版核查报告\n\n## 结论\n\n" + conclusion + "\n\n##
   "详细核查输出，含多条证据。".repeat(110) + "\n\n## 下一步\n\n" + action;
 const evidence = "按输入记录检查排序与分页；移动端未验证。".repeat(25);
 const report2 = report.replace(conclusion, "第二版：分页已修，移动端仍未验证。").replace(action,"第二版建议：仅补移动端。");
+// Synthetic report matching a real task's shape, not its content.
+const tableReport = ["本轮使用公开页面逐项核查，以下为原文记录。", "",
+  "| 项目 | 官网当前口径 | 出处与原文 |", "|---|---|---|",
+  "| 商品 | 基础款与增强款可用。 | /catalog |",
+  "| 价格 | 基础款 8 元；税费须结算时确认。 | /pricing \\| 官网原文 |",
+  "| 模式 | 两种模式；增强款限制尚未确认。 | /models |",
+  "| 配额 | 日配额 4 次；其他窗口未披露。 | /limits |",
+  "| 排队 | 等待时长未公开，不能认为无限等待。 | /queue |", "",
+  "**短要点**", "", "- 当前仅核查公开页面。", "- 不应推断未披露配额。", "",
+  "**下一步**：下单前确认结算页。", "", "## 详细来源", "", "各页记录及原始来源。".repeat(100)].join("\n");
+
 
 test("fallback quotes only accepted authored prose, never invents a conclusion/action from markup or evidence",()=>{
   const fallback=deliveryNotice({summary:"已完成。",completion:evidence,deliverable:report});
@@ -72,6 +83,31 @@ test("fallback quotes only accepted authored prose, never invents a conclusion/a
   assert.equal(deliveryNotice({summary:"已完成。",deliverable:"| 单位 | 值 |\n|---|---|\n| 甲 | 2 |"}).body,EMPTY_DELIVERY_RECEIPT);
 });
 
+test("explicit report conclusion columns and short points keep complete results, not methods or invented verdicts",()=>{
+  const answer=deliveryNotice({summary:tableReport}).body;
+  assert.match(answer,/报告要点（结论列原文）/);
+  for(const claim of ["基础款与增强款可用。","基础款 8 元；税费须结算时确认。","增强款限制尚未确认。","其他窗口未披露。","等待时长未公开，不能认为无限等待。","不应推断未披露配额。","下单前确认结算页。"]){assert(answer.includes(claim),claim);}
+  assert(!answer.includes("本轮使用公开页面逐项核查")&&!answer.includes("/pricing"));
+  assert.equal(deliveryChatAnswer({summary:"已确定真实摘要。\n\n**下一步**：继续核实。",deliverable:tableReport}),"已确定真实摘要。\n\n**下一步**：继续核实。");
+  const table=tableReport.split("\n\n")[1];
+  const escapedResult=table.replace("两种模式；增强款限制尚未确认。", "模式 A \\| 模式 B；限制尚未确认。");
+  assert(reportReceiptExcerpt(escapedResult).includes("模式 A \\| 模式 B；限制尚未确认。"));
+  for(const bad of [
+    "示例：以下仅为虚构数据。\n\n"+table,
+    "**示例**\n\n"+table+"\n\n**短要点**\n\n虚假的成功。",
+    "# 报告\n## 模板示例\n"+table,
+    "> "+table.replaceAll("\n","\n> "),
+    "```md\n"+table+"\n```",
+    table.replace("| 出处与原文 |","| 关键限制 |"),
+    table.replace("/pricing \\| 官网原文", "/pricing | 官网原文"),
+    table.replace("| 排队 | 等待时长未公开，不能认为无限等待。 | /queue |","| 排队 | 等待无限。 | /queue | 仍未验证 |"),
+    table+"\n\n"+table,
+  ])assert(!reportReceiptExcerpt(bad).includes("报告要点（结论列原文）"),bad);
+  assert(!reportReceiptExcerpt("**示例**\n\n**短要点**\n\n虚假的成功。").includes("报告要点（原文）"));
+  assert(!reportReceiptExcerpt(tableReport, tableReport.replace("基础款 8 元","[已脱敏]" )).includes("基础款 8 元"));
+  assert(reportReceiptExcerpt(tableReport,tableReport).includes("其他窗口未披露。"));
+});
+
 const fixture = `
 import {createVaporApp,nextTick} from 'vue';
 import App from '/web/src/App.vue';
@@ -92,6 +128,10 @@ const wait=async (fn,label,ms=9000)=>{const until=Date.now()+ms;while(Date.now()
  check(document.querySelector('.chat-main').innerText.includes('普通沟通原文保持'),'normal conversation changed');
  const newReceipt=await wait(()=>[...document.querySelectorAll('.chat-main .chat-message')].find(m=>m.textContent.includes('明确可用结论')),'valid summary missing');
  check(newReceipt.textContent.includes('实际后续建议'),'structured nextAction lost');
+ const tableReceipt=await wait(()=>[...document.querySelectorAll('.chat-main .chat-message')].find(m=>m.textContent.includes('基础款 8 元；税费须结算时确认。')),'real table conclusion receipt missing');
+ check(tableReceipt.textContent.includes('其他窗口未披露。') && tableReceipt.textContent.includes('下单前确认结算页。'),'whole results or action lost');
+ check(!tableReceipt.textContent.includes('正文开头（原文节选）') && !tableReceipt.textContent.includes('各页记录及原始来源。'),'method or full body leaked');
+ check(tableReceipt.scrollWidth<=tableReceipt.clientWidth+2,'conclusion receipt exceeds chat width');
  app.unmount();out.textContent='PASS';
 }catch(e){out.textContent='FAIL '+(e.stack||e.message);}})();
 `;
@@ -167,15 +207,36 @@ test("actual SQLite Engine redo, authenticated HTTP projection and App show miss
   const first=await run("初次核查","明确可用结论","初次报告。"+"内容。".repeat(160),"实际后续建议");
   const redo=await run("重做核查","已完成。",report,undefined,first.id);
   const missing=await run("独立核查",undefined,report2);
+  const summaryTable=await run("表格摘要",tableReport,"");
+  assert(summaryTable.row.text!.includes("基础款 8 元；税费须结算时确认。")&&!summaryTable.row.text!.includes("正文开头（原文节选）"));
+  const tabular=await run("表格核查","已完成。",tableReport);
+  assert(tabular.row.text!.includes("基础款 8 元；税费须结算时确认。")&&!tabular.row.text!.includes("正文开头（原文节选）"));
   assert.equal(redo.detail.retryOf,first.id);assert.equal(redo.detail.edgeKind,"retry");assert.equal(redo.detail.chainSeq,2);
   assert(redo.row.text!.includes(conclusion)&&redo.row.text!.includes(action));
   assert(missing.row.text!.includes("第二版：分页已修")&&missing.row.text!.includes("第二版建议：仅补移动端"));
-  assert.deepEqual(allTurns,[2,2,2]);
+  assert.deepEqual(allTurns,[2,2,2,2,2]);
   assert(!redo.row.text!.includes("详细核查输出"));
   assert.equal(redo.detail.summary,"已完成。");
   assert(taskExportMarkdown(redo.detail).includes(report));
   const version=redo.row.deliveryVersion!, original=(await readDeliveryVersion(store,bot.id,redo.detail,version.id))!;
   assert("text" in original&&original.text.includes(report));
+  // Emulate the old host-generated method excerpt from the exact frozen
+  // report. Upgrade only this read projection, not stored chat/model history.
+  const tablePrior=reportReceiptExcerpt(tableReport,tableReport,true)+"\n\n**已交付 · 未进行语义复核**";
+  assert(tablePrior.startsWith("**正文开头（原文节选）**"));
+  await store.upsertTaskNotice(chat.id,tabular.row.taskNoticeId!,existing=>({...existing!,text:tablePrior}));
+  const tableRaw=await store.messages(chat.id);
+  const tableIndexed=await chatVersionIndex(store,chat.id,tableRaw);
+  const tableProjected=tableIndexed.find(row=>row.seq===tabular.row.seq)!;
+  assert(tableProjected.text!.includes("报告要点（结论列原文）")&&tableProjected.text!.includes("其他窗口未披露。"));
+  assert.equal(JSON.stringify(await store.messages(chat.id)),JSON.stringify(tableRaw));
+  await emp.updateTask(tabular.id,x=>{x.deliverable=report2;x.summary="另一次当前结果";});
+  assert((await chatVersionIndex(store,chat.id,tableRaw)).find(row=>row.seq===tabular.row.seq)!.text!.includes("基础款 8 元"));
+  await emp.updateTask(tabular.id,x=>{x.deliverable=tableReport;x.summary="已完成。";});
+  await store.upsertTaskNotice(chat.id,tabular.row.taskNoticeId!,existing=>({...existing!,text:tablePrior.replace("本轮使用公开页面逐项核查","不同原文")}));
+  const forgedTable=await store.messages(chat.id);
+  assert((await chatVersionIndex(store,chat.id,forgedTable)).find(row=>row.seq===tabular.row.seq)!.text!.includes("不同原文"));
+  await store.upsertTaskNotice(chat.id,tabular.row.taskNoticeId!,existing=>({...existing!,text:tablePrior}));
   // Emulate a status-only host publication, keeping its real exact
   // immutable delivery snapshot, notice, frame, and review status.
   const placeholder=EMPTY_DELIVERY_RECEIPT+"\n\n**已交付 · 未进行语义复核**";

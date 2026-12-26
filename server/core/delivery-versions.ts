@@ -3,7 +3,7 @@ import { validHostProofSummary, readHostProofSlice, projectHostCausalIndex, type
 import type { Redactor } from "./util";
 import type { QueryPage } from "./review-evidence-query";
 import { revisionKey } from "./artifact-revision";
-import { reportReceiptExcerpt } from "../../shared/task-delivery.js";
+import { EMPTY_DELIVERY_RECEIPT, reportReceiptExcerpt } from "../../shared/task-delivery.js";
 import { verifiedVideoBuffer, type PublicationFile } from "./verification-media";
 import { verificationVideoAnchors, type VerificationMedia, type VersionVerificationMedia } from "../../shared/verification-media";
 import { unzipSync } from "fflate";
@@ -365,7 +365,7 @@ export async function deliveryProofSlice(store:Store,employee:string,task:Task,v
  * Caller must have an authorized live conversation row for this same version.
  * Do not use the live task's (possibly newer) report or old draft materials.
  * Only the words present in both the body and published snapshot are quoted. */
-export async function readPublishedReportReceipt(store: Store, employee: string, task: Task, versionId: string, viewerId?: string) {
+export async function readPublishedReportReceipt(store: Store, employee: string, task: Task, versionId: string, viewerId?: string, noticeBody?: string) {
   const version=task.deliveryVersions?.find(v=>v.id===versionId);
   if(!version || !version.revisionFamily || !isFinalDeliveryVersionStatus(version.status) ||
      version.ownerOnly && version.ownerOnly!==viewerId || task.novaVerify) return "";
@@ -374,7 +374,16 @@ export async function readPublishedReportReceipt(store: Store, employee: string,
      await store.object(RETIRED_TASK_HISTORY,task.id)) return "";
   const cut=await retiredContext(store,row.session);
   if(cut?.whole || cut?.generation!==row.generation) return "";
-  return reportReceiptExcerpt(row.body,row.text);
+  const projected=reportReceiptExcerpt(row.body,row.text);
+  if(noticeBody===undefined)return projected;
+  if(!projected)return "";
+  // Only upgrade the exact prior host excerpt. A snapshot which retained
+  // evidence but not the authored summary cannot authorize this replacement.
+  const old=noticeBody.startsWith(EMPTY_DELIVERY_RECEIPT+"\n\n")?EMPTY_DELIVERY_RECEIPT:
+    reportReceiptExcerpt(row.body,row.text,true);
+  if(!old || !noticeBody.startsWith(old+"\n\n") || old===projected ||
+     old!==EMPTY_DELIVERY_RECEIPT && (!old.startsWith("**正文开头（原文节选）**\n\n") || projected.startsWith("**正文开头（原文节选）**\n\n")))return "";
+  return projected+noticeBody.slice(old.length);
 }
 
 export async function removeDeliveryVersions(store: Store, task: Task, preserve: DeliveryVersion[] = []) {
