@@ -2,7 +2,7 @@ import type { Task } from "./employee";
 import type { Session, Store } from "./store";
 import { scopedFramePhase } from "./frame-evidence";
 import { deliveryOwnerBinding, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
-import { deliveryFinalNoticeId, reportFrame } from "./delivery-versions";
+import { deliveryFinalNoticeId, readHostProofSummary, reportFrame } from "./delivery-versions";
 import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 
 /**
@@ -41,18 +41,18 @@ export function performanceTaskFence(task:Task,ownerId:string) {
   return JSON.stringify([ownerId,task.id,task.workSession,task.computerSession,task.legacyWorkSession,task.previousSessions,
     task.revision||0,task.runSeq,task.cycleBoundarySeq,task.cycleBoundaryAt,task.createdAt,task.finishedAt,task.status,
     deliveryOwnerBinding(task.owner?.token),task.creatorId,task.group?.groupId,task.execution?.ownerId,
-    task.deliveryVersions?.map(v=>[v.id,v.status,v.ownerOnly,v.revisionFamily])]);
+    task.deliveryVersions?.map(v=>[v.id,v.status,v.ownerOnly,v.revisionFamily,v.hostAcceptance?.digest])]);
 }
 function sessionFence(s:Session){
   return JSON.stringify([s.id,s.ownerId,s.employeeId,s.taskId,s.groupId,s.taskGroupId,s.botUserId,s.phaseParent,s.stageSource,s.phaseRole,
     s.checkpointSeq,s.phaseSeq,s.phaseCallId,s.createdAt,s.phaseRuns?.map(r=>[r.seq,r.callId,r.role,r.startMsgSeq,r.startedAt,r.endedAt])]);
 }
 function callKeys(row:Row) {
-  const result:{id:string;name:string}[]=[];
+  const result:{id:string;name:string;index:number}[]=[];
   const count=number(row.callCount)??0;
   for(let i=0;i<Math.min(8,count);i++){
     const id=str(row["call"+i+"id"]),name=str(row["call"+i+"name"]);
-    if(id&&name)result.push({id,name});
+    if(id&&name)result.push({id,name,index:i});
   }
   return {calls:result,count,complete:count===result.length&&new Set(result.map(c=>c.id)).size===result.length};
 }
@@ -115,6 +115,73 @@ function taskBatches(rows:Row[],from:number,to:number):BatchResult {
   finish();return result;
 }
 
+type CompletionClaimFields={coverageItems:number;claimFields:number;nonemptyStringClaimFields:number};
+/** Missing frozen claims do not prove what the upstream model omitted or
+ * why a presentation link was rejected. Match the exact saved completion
+ * only through its unique host receipt and signed selected-version digest. */
+async function completionAssociations(store:Store,employeeId:string,ownerId:string,task:Task,root:Session,rows:Row[],
+  completeRows:boolean,viewerId:string){
+  const calls:{seq:number;id:string;index:number}[]=[],allIds=new Map<string,number>();
+  let complete=completeRows;
+  for(const row of rows){
+    if(row.role!=="assistant"||!usable(row))continue;
+    const seq=positive(row.seq),keys=callKeys(row);
+    if(!seq||!keys.complete)complete=false;
+    for(const call of keys.calls){
+      allIds.set(call.id,(allIds.get(call.id)||0)+1);
+      if(call.name==="task_complete"&&seq)calls.push({seq,id:call.id,index:call.index});
+    }
+  }
+  const counted=new Map<string,CompletionClaimFields>(),totals={coverageItems:0,claimFields:0,nonemptyStringClaimFields:0};
+  const MAX_COMPLETIONS=64;
+  if(calls.length>MAX_COMPLETIONS)complete=false;
+  for(const call of calls.slice(0,MAX_COMPLETIONS)){
+    const fields=await store.performanceCompletionClaimFields(root.id,call.seq,call.index,call.id).catch(()=>undefined);
+    if(!fields){complete=false;continue;}
+    counted.set(JSON.stringify([call.seq,call.index]),fields);
+    for(const k of Object.keys(totals) as (keyof CompletionClaimFields)[])totals[k]=add(totals[k],fields[k]);
+  }
+  const currentFrame={savedCompletionCalls:calls.length,countedCalls:counted.size,
+    fieldCounts:counted.size||(!calls.length&&complete)?totals:null,complete};
+  let frozenVersion:{claimCount:number;pairedClaimCount:number}|null=null,matchedSubmission:CompletionClaimFields|null=null;
+  let matchStatus:"no_current_frozen_version"|"unavailable"|"ambiguous"|"matched"="no_current_frozen_version";
+  const version=task.deliveryVersions?.at(-1);
+  if(version&&isFinalDeliveryVersionStatus(version.status)&&version.revisionFamily===reportFrame(employeeId,task)&&
+      (!version.ownerOnly||version.ownerOnly===viewerId)){
+    const proof=await readHostProofSummary(store,employeeId,task,version.id,viewerId).catch(()=>undefined);
+    if(proof&&proof.sessionId===root.id&&proof.ownerId===ownerId&&proof.revision===(task.revision||0)&&proof.generation===undefined){
+      const claims=proof.requirementClaims||[];
+      frozenVersion={claimCount:claims.length,pairedClaimCount:claims.filter(c=>c.citationState!=="unlinked").length};
+      matchStatus="unavailable";
+      if(completeRows&&calls.length<=MAX_COMPLETIONS&&rows.filter(r=>r.role==="assistant"&&usable(r)).every(r=>callKeys(r).complete)){
+        const receipts=rows.filter(r=>r.role==="tool"&&usable(r)&&r.name==="task_complete"&&!bool(r.error)&&
+          !bool(r.historicalRead)&&!bool(r.codingGate));
+        const matching:Row[]=[];
+        let incompleteReceipt=false;
+        for(const receipt of receipts.slice(0,MAX_COMPLETIONS+1)){
+          const seq=positive(receipt.seq),id=str(receipt.callId);
+          if(!seq||!id){incompleteReceipt=true;continue;}
+          const status=await store.performanceCompletionDigestMatch(root.id,seq,id,proof.acceptance.digest).catch(()=>"unavailable");
+          if(status==="matched")matching.push(receipt);
+          else if(status==="unavailable")incompleteReceipt=true;
+        }
+        if(matching.length>1)matchStatus="ambiguous";
+        else if(receipts.length<=MAX_COMPLETIONS&&!incompleteReceipt&&matching.length===1){
+          const receipt=matching[0],id=str(receipt.callId),seq=positive(receipt.seq)!;
+          const authors=calls.filter(c=>c.id===id&&c.seq<seq),returns=rows.filter(r=>r.role==="tool"&&usable(r)&&r.callId===id);
+          if(!id||allIds.get(id)!==1||returns.length!==1||authors.length!==1)matchStatus="ambiguous";
+          else{
+            const c=authors[0]!;
+            matchedSubmission=counted.get(JSON.stringify([c.seq,c.index]))||null;
+            if(matchedSubmission)matchStatus="matched";
+          }
+        }
+      }
+    }
+  }
+  return {currentFrame,frozenVersion,matchedSubmission,matchStatus};
+}
+
 export async function readTaskPerformance(store:Store,employeeId:string,ownerId:string,task:Task,
   viewer:{id:string;chatSession?:string},observedAt=Date.now()){
   const created=positive(task.createdAt),finished=terminal(task.status)?positive(task.finishedAt):undefined;
@@ -125,7 +192,7 @@ export async function readTaskPerformance(store:Store,employeeId:string,ownerId:
     taskWallMs,taskWallFinal:finished!==undefined&&finished<=observedAt};
   // No fabricated 0 measurements for an unbound, retired or legacy frame.
   const unavailable=(reason:string)=>({...base,state:"unavailable" as const,limitations:[reason],model:null,experts:null,tools:null,
-    usage:null,run:null,notice:null});
+    usage:null,run:null,notice:null,completionAssociations:null});
   if(!task.workSession||task.group||task.novaVerify||await store.object(RETIRED_TASK_HISTORY,task.id))return unavailable("no_authorized_current_frame");
   const root=await store.session(task.workSession).catch(()=>undefined);
   if(!root||root.employeeId!==employeeId||root.ownerId!==ownerId||root.taskId!==task.id||root.phaseParent||root.stageSource||
@@ -277,6 +344,7 @@ export async function readTaskPerformance(store:Store,employeeId:string,ownerId:
       if(unique.length>models.recordedAttempts)reasons.add("transport_requests_outside_recorded_turn_attempts");
     }else reasons.add("no_request_usage");
   }catch{reasons.add("request_usage_unavailable");}
+  const associations=await completionAssociations(store,employeeId,ownerId,task,root,rootRows,rawRoot.length<=MAX_ROWS&&rawRoot.every(r=>positive(r.at)!==undefined),viewer.id);
   // Only the viewer's own previously authorized dialog. Upserts preserve
   // the first row's at, so updatedAt is a current persisted version update,
   // never evidence of first notification, client arrival or reading.
@@ -312,5 +380,5 @@ export async function readTaskPerformance(store:Store,employeeId:string,ownerId:
       matchedCompletionBatches:completionSpans.length,matchedCompletionWallUpperBoundMs:completionSpans.length?union(completionSpans):null,
       completionWallUpperBoundMs:completionSpans.length&&tool.completionMatched===tool.completionProposed&&!reasons.has("row_limit")?union(completionSpans):null,
       lastMatchedCompletionUpperBoundMs:completionSpans.length?completionSpans.at(-1)!.end-completionSpans.at(-1)!.start:null},
-    usage,run,notice};
+    usage,run,notice,completionAssociations:associations};
 }

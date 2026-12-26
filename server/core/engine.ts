@@ -3127,7 +3127,7 @@ export class Engine {
           "\n已分配项的真实回执均登记且 assignment 为空时，宿主可直接闭合本次分配（不是整个任务或语义复核）；可以在最后一批同传 result，无需另造 review 文字。");
       }
       if (session.asyncCoordinator && session.phaseRole === "browser_agent") {
-        appendLoopNotice("按页面一次提取相关行、来源 URL 与对应原文，汇总表优先。已有原生正文直接引用；公开资料缺关键原文才用 browser_view(query) 定点，技术检查/聚合可用 browser_eval（仅工具输出），固定验收指定工具仍按原条件。独立只读页面可同轮批量打开，后续指定 tab；已有足够证据不重复翻页、定时等待或为可选关联增加调用。遇到登录、交互或用户指定的顺序按依赖执行。");
+        appendLoopNotice("按页面一次提取相关行、来源 URL 与对应原文，汇总表优先。已有导航/操作返回的原生正文直接引用；公开资料缺关键原文、需查已加载屏外文字或表格时优先 browser_view(query=实际关键词,scope=all,screenshot=false)，未命中或扫描/输出受限不代表不存在。确需技术检查/聚合才用 browser_eval（仅工具输出），不要两种方式重复获取同一内容；固定验收指定工具仍按原条件。独立只读页面可同轮批量打开，后续指定 tab；已有足够证据不重复翻页、定时等待或为可选关联增加调用。遇到登录、交互或用户指定的顺序按依赖执行。");
       }
       const gitConflictDelegationNotice =
         "[宿主委派提醒] 检测到 Git 合并/变基/拉取/推送冲突或分支分叉（请保持原任务切出基线不变，禁止擅自改写基线、重建同名分支或强推覆盖）。请立即委派给 code_agent 处理冲突排查与安全合入/cherry-pick，或向用户说明分叉情况并请求授权。";

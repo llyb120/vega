@@ -86,7 +86,7 @@ const availabilityLabel = value => ({ captured: "已留存原始回执", capture
           <li v-for="fact in proofView.cards.slice(0,cardLimit)" :key="fact.id" class="proof-conclusion">
             <div class="proof-card-heading"><strong class="fact-label">{{ fact.label }}</strong><span class="fact-state" :data-state="fact.state">{{ fact.badge }}</span></div>
             <p v-if="fact.claimLinked" class="proof-report-claim"><small>{{ fact.quoteIsClaim ? '报告原句（亦见原始记录）' : '报告称' }}</small>{{ fact.claimText }}</p>
-            <div class="proof-evidence" v-if="!fact.quoteIsClaim"><blockquote v-if="fact.evidenceQuote"><small>原始依据</small>{{ fact.evidence }}</blockquote><p v-else>{{ fact.evidence }}</p></div>
+            <div class="proof-evidence" v-if="!fact.quoteIsClaim"><blockquote v-if="fact.evidenceQuote"><small>{{ fact.evidenceQuoteLabel }}</small>{{ fact.evidence }}</blockquote><p v-else>{{ fact.evidence }}</p></div>
             <p v-if="fact.sourceText && (fact.evidenceQuote || fact.quoteIsClaim)" class="proof-source-caption">来源：{{ fact.sourceText }}</p>
             <ProofRelation v-for="relation in fact.related.slice(0,2)" :key="relation.key" :relation="relation" />
             <small v-if="fact.otherRelated || fact.related.length>2" class="proof-limit">其他关联见完整记录。</small>

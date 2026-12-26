@@ -312,10 +312,39 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     if(!p.temporaryStylePatch&&!p.offlineSandbox)proofMap.set(p.ref,p);
   }
   const required=new Set(Object.values(input.requirementEvidence||{}).flat());
-  // Only first-page reported links need detail bindings. Metrics retain the
-  // full host-evaluated denominator/counts, independently of the 48-fact cap.
-  const reported=new Set((input.requirements?.facts||[]).slice(0,FACT_LIMIT).flatMap(f=>
-    (input.reportEvidence?.[f.requirementId||f.id]||[]).slice(0,1)));
+  const reportBody=input.reportBody!==undefined&&input.reportBody.length<=512*1024&&partialDigest(input.reportBody)===input.bodyDigest?input.reportBody:undefined;
+  // versionText starts with the final authored summary when it is not
+  // already at the head of the report. Check that exact prefix on read.
+  const summary=input.reportSummary!==undefined&&input.reportSummary.length<=512*1024?sanitizeUserFacingPhaseAuditText(input.reportSummary.trim()):undefined;
+  const uniqueRange=(text:string|undefined,quote:string)=>{
+    if(!text)return;
+    const at=text.indexOf(quote);
+    return at>=0&&text.indexOf(quote,at+1)<0?at:undefined;
+  };
+  const visibleRequirements=(input.requirements?.facts||[]).slice(0,FACT_LIMIT);
+  const publishedClaims=new Map<string,Omit<FrozenRequirementClaim,"factId"|"citationState">>(),preferredClaimRefs=new Map<string,string>();
+  for(const f of visibleRequirements){
+    const id=f.requirementId||f.id,claim=input.reportClaims?.[id];
+    if(typeof claim!=="string"||!claim.trim()||claim.length>320||containsSensitiveEnvelope(claim)||redact.text(claim)!==claim)continue;
+    const bodyStart=uniqueRange(reportBody,claim),summaryStart=uniqueRange(summary,claim);
+    const part=bodyStart!==undefined?"body":summaryStart!==undefined?"summary":undefined,start=bodyStart??summaryStart;
+    if(!part||start===undefined)continue;
+    publishedClaims.set(id,{part,start,chars:claim.length,digest:partialDigest(claim)});
+    const refs=input.reportClaimRefs?.[id],ref=refs?.length===1?refs[0]:undefined;
+    // The exact final statement may explicitly cite a different source from
+    // an earlier saved coverage link. Prefer only its unique validated source;
+    // neither a claim-only statement nor multiple candidate refs choose one.
+    const kind=ref?input.reportEvidenceKinds?.[id]?.[ref]:undefined,actual=ref?proofMap.get(ref):undefined;
+    if(ref&&kind&&citationKinds.has(kind)&&input.reportEvidence?.[id]?.includes(ref)&&actual?.ok&&actual.navigationError===undefined)
+      preferredClaimRefs.set(id,ref);
+  }
+  // Only first-page reported links need detail bindings. Prefer the exact
+  // final paired source without growing the bounded per-item lookup budget.
+  // All mechanical required sources keep their original acceptance guards.
+  const reported=new Set(visibleRequirements.flatMap(f=>{
+    const id=f.requirementId||f.id,preferred=preferredClaimRefs.get(id);
+    return preferred?[preferred]:(input.reportEvidence?.[id]||[]).slice(0,1);
+  }));
   const ledger=buildCausalLedger(root,task,task.cycleBoundarySeq||0,input.bodyDigest,cut?.generation,sources,[...proofMap.values()],{
     canQuery:p=>proofMap.get(p.ref)===p,
     describe:p=>({ref:p.ref,tool:p.tool,completeness:"inline"}), // descriptive only; exact manifest below
@@ -378,7 +407,9 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   for(const ref of required)if(!bindings.has(ref)||bindings.get(ref)?.negative)return;
   const requirements=input.requirements,requirementFacts=(requirements?.facts||[]).map(f=>{
     const requirementId=f.requirementId||f.id;
-    const binding=[...(input.requirementEvidence?.[requirementId]||[]),...(input.reportEvidence?.[requirementId]||[])].map(ref=>bindings.get(ref)).find(Boolean);
+    const preferred=bindings.get(preferredClaimRefs.get(requirementId)||"");
+    const binding=preferred?.rawReadable&&!preferred.negative?preferred:
+      [...(input.requirementEvidence?.[requirementId]||[]),...(input.reportEvidence?.[requirementId]||[])].map(ref=>bindings.get(ref)).find(Boolean);
     return {id:safeId("requirement:"+f.id),label:safeLabel(f.label,redact),state:f.state,requirementId,
       ...(f.requirementSource&&{requirementSource:f.requirementSource}),...(f.evidenceState&&{evidenceState:f.evidenceState}),
       ...(f.investigated!==undefined&&{investigated:f.investigated}),
@@ -420,16 +451,6 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   // Check against the same exact source row already bound above; at most
   // one normalized source read in memory per reference/format, no I/O or model.
   const requirementExcerpts:FrozenRequirementExcerpt[]=[],requirementCitations:FrozenRequirementCitation[]=[],requirementClaims:FrozenRequirementClaim[]=[],normalized=new Map<string,string|undefined>();
-  const reportBody=input.reportBody!==undefined&&input.reportBody.length<=512*1024&&partialDigest(input.reportBody)===input.bodyDigest?input.reportBody:undefined;
-  // versionText starts with the final authored summary when it is not
-  // already at the head of the report. Check that exact prefix on read.
-  // The summary-only case is therefore independently addressable.
-  const summary=input.reportSummary!==undefined&&input.reportSummary.length<=512*1024?sanitizeUserFacingPhaseAuditText(input.reportSummary.trim()):undefined;
-  const uniqueRange=(text:string|undefined,quote:string)=>{
-    if(!text)return;
-    const at=text.indexOf(quote);
-    return at>=0&&text.indexOf(quote,at+1)<0?at:undefined;
-  };
   for(const f of facts){
     if(!f.requirementId)continue;
     const b=f.proofRef?frozenSources.find(x=>x.proofRef===f.proofRef&&x.rawReadable&&!x.causalOnly):undefined;
@@ -437,15 +458,12 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     const citation=b&&kind&&citationKinds.has(kind)?{factId:f.id,proofRef:b.proofRef,kind,
       ...(kind==="native_observation"&&{freshness:b.causal?.state==="invalidated"||b.causal?.state==="unknown"?"current_state_unconfirmed" as const:"at_observation" as const})} satisfies FrozenRequirementCitation:undefined;
     if(citation)requirementCitations.push(citation);
-    const claim=input.reportClaims?.[f.requirementId];
-    if(typeof claim==="string"&&claim.trim()&&claim.length<=320&&!containsSensitiveEnvelope(claim)&&redact.text(claim)===claim){
-      const digest=partialDigest(claim),bodyStart=uniqueRange(reportBody,claim),summaryStart=uniqueRange(summary,claim);
-      const part=bodyStart!==undefined?"body":summaryStart!==undefined?"summary":undefined;
-      const start=bodyStart??summaryStart;
-      // A requirement may have a real source independently; do not attribute
-      // it to this exact statement unless the same submission paired them.
-      const citationState=citation&&b&&input.reportClaimRefs?.[f.requirementId]?.includes(b.canonical)?citation.kind:"unlinked";
-      if(part&&start!==undefined)requirementClaims.push({factId:f.id,part,start,chars:claim.length,digest,citationState});
+    const claim=publishedClaims.get(f.requirementId);
+    if(claim){
+      // Independent earlier coverage can still be displayed, but may never be
+      // attributed to a final statement whose own source was absent/ambiguous.
+      const citationState=citation&&b&&!b.negative&&preferredClaimRefs.get(f.requirementId)===b.canonical?citation.kind:"unlinked";
+      requirementClaims.push({factId:f.id,...claim,citationState});
     }
     if(!f.proofRef||f.evidenceState!=="linked"&&citation?.kind!=="tool_output")continue;
     const candidate=b&&input.reportExcerpts?.[f.requirementId]?.find(e=>e.ref===b.canonical);

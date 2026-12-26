@@ -141,8 +141,17 @@ export function hostProofDisplay(display,issues,causalIndex,requirementSources,r
     const sourceText=source?shortText(source.label):undefined;
     const evidence=existing?"与「"+existing+"」使用同一条已列依据。":
       quote || sourceText || "留存的对应记录";
+    const evidenceQuote=!!quote&&!existing;
+    // The server exposes evidenceText for a certified reference only when the
+    // same short source quote is already present in this frozen report. Without
+    // an authored claim, explain that exact shared text, not a semantic verdict
+    // or a newly inferred conclusion. Historical quotes without a citation
+    // kind keep the original neutral source label.
+    const evidenceQuoteLabel=evidenceQuote&&!claim&&certifiedSource
+      ?sourceCitation==="tool_output"?"报告引用工具返回（待核实）":"本版报告引用原文（与原始记录逐字一致）"
+      :"原始依据";
     const row={...fact,...interpretation(fact,citation,source),claimText:claim?.text,
-      claimLinked:!!compatibleClaim,evidence,evidenceQuote:!!quote&&!existing,
+      claimLinked:!!compatibleClaim,evidence,evidenceQuote,evidenceQuoteLabel,
       // Avoid repeating an exact sentence that is already both report and source.
       quoteIsClaim:!!quote&&!existing&&!!compatibleClaim&&claim.text===quote,
       sourceText,hasExcerpt:source?.hasExcerpt===true,related:newRelations,

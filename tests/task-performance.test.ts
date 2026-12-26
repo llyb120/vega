@@ -140,7 +140,8 @@ test("real Engine task aggregate is authorized for its non-admin operator and sh
   assert.ok(taskId,"task creation returns exact ID");
   let calls=0;
   engine.providers.chat=async()=>{calls++;return {role:"assistant",text:"",model:"fixture/model",
-    calls:[{id:"done",name:"task_complete",arguments:{summary:"Synthetic result",evidence:"No external action required",deliverableRefs:[]}}]};};
+    calls:[{id:"done",name:"task_complete",arguments:{summary:"Synthetic result",evidence:"No external action required",deliverableRefs:[],
+      coverage:[{id:"unregistered",claim:"Synthetic result"},{id:"malformed",claim:123},{id:"no-claim"}]}}]};};
   await employee.update(s=>{employee.task(s,taskId).status="running";});
   const task=(await employee.findTask(taskId))!;
   employee.busy.set(task.id,{computer:false,session:""});await employee.run(task);
@@ -149,6 +150,12 @@ test("real Engine task aggregate is authorized for its non-admin operator and sh
   const own=await get(path);
   assert.equal(own.taskWallFinal,true);assert.equal(own.model.recordedRounds,1);assert.equal(own.model.recordedAttempts,1);
   assert.equal(own.tools.completionProposed,1);assert.equal(own.tools.completionMatched,1);
+  assert.equal(own.completionAssociations.matchStatus,"matched");
+  assert.deepEqual(own.completionAssociations.currentFrame,{savedCompletionCalls:1,countedCalls:1,
+    fieldCounts:{coverageItems:3,claimFields:2,nonemptyStringClaimFields:1},complete:true});
+  assert.deepEqual(own.completionAssociations.matchedSubmission,{coverageItems:3,claimFields:2,nonemptyStringClaimFields:1});
+  assert.deepEqual(own.completionAssociations.frozenVersion,{claimCount:0,pairedClaimCount:0});
+
   assert.equal(own.usage,null,"mock provider has no transport receipt");
   assert.doesNotMatch(JSON.stringify(own),/fixture\/model|Synthetic result|No external action/);
   assert.equal((await get(base+"/tasks/"+taskId)).performance,undefined,"detail does not automatically run or embed diagnostics");
@@ -184,6 +191,23 @@ test("real Engine task aggregate is authorized for its non-admin operator and sh
   const otherTask=await other.execute("",{action:"add",kind:"todo",text:"Other private task",cwd:dir},undefined,undefined,[],undefined,{origin:"ui",actorId:outsider.id});
   await get(base+"/tasks/"+otherTask.value.id+"/performance",404);
   const done=(await employee.findTask(taskId))!,fence=performanceTaskFence(done,operator.id);
+  // The same signed digest in two matching tool results is ambiguous, not
+  // a license to select whichever optional arguments look more complete.
+  const receipt=(await store.messages(done.workSession!)).find(r=>r.role==="tool"&&r.name==="task_complete");
+  assert.ok(receipt?.text);
+  const archive=await store.append(done.workSession!,{role:"tool",name:"task_complete",callId:"compacted-receipt",
+    text:JSON.stringify({...JSON.parse(receipt.text),archivePath:"private/archive.json",truncated:true}),at:done.finishedAt-1});
+  assert.equal(await store.performanceCompletionDigestMatch(done.workSession!,archive.seq!,"compacted-receipt",JSON.parse(receipt.text).hostAcceptance.digest),"unavailable");
+  const uncertain=await get(path);
+  assert.equal(uncertain.completionAssociations.matchStatus,"unavailable");
+  assert.equal(uncertain.completionAssociations.matchedSubmission,null);
+  assert.deepEqual(uncertain.completionAssociations.frozenVersion,{claimCount:0,pairedClaimCount:0});
+  await store.append(done.workSession!,{role:"tool",name:"task_complete",callId:receipt.callId,text:receipt.text,at:done.finishedAt-1});
+  const duplicate=await get(path);
+  assert.equal(duplicate.completionAssociations.matchStatus,"ambiguous");
+  assert.equal(duplicate.completionAssociations.matchedSubmission,null);
+  assert.deepEqual(duplicate.completionAssociations.frozenVersion,{claimCount:0,pairedClaimCount:0});
+
   await employee.updateTask(taskId,t=>{t.revision=(t.revision||0)+1;});
   assert.notEqual(performanceTaskFence((await employee.findTask(taskId))!,operator.id),fence);
   assert.equal(calls,1);

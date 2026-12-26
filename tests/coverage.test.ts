@@ -431,7 +431,9 @@ test("actual async specialist handoff carries explicit claim and original source
     }
     specialist++;
     if(specialist===1){
-      assert.match(system+" "+JSON.stringify(rows),/browser_view\(query/);
+      assert.match(JSON.stringify(rows),/browser_view\(query=实际关键词,scope=all,screenshot=false\)/);
+      assert.match(JSON.stringify(rows),/未命中或扫描\/输出受限不代表不存在/);
+      assert(!system.includes("scope=all,screenshot=false"),"native research preference must remain in dynamic model input");
       return record("scope",[{id:"套餐价格"},{id:"模型倍率"}]);
     }
     if(specialist===2)return call("native","browser_view",{tab:"T1",query:"价目页",screenshot:false});
@@ -452,6 +454,12 @@ test("actual async specialist handoff carries explicit claim and original source
   const {readDeliveryVersion}=await import("../server/core/delivery-versions");
   const selected=await readDeliveryVersion(store,employee.employeeId,task,task.deliveryVersions!.at(-1)!.id);
   assert.ok(selected&&"text" in selected&&selected.hostAcceptance);
+  const {readTaskPerformance}=await import("../server/core/task-performance");
+  const perf=await readTaskPerformance(store,employee.employeeId,"owner",task,{id:"owner"});
+  assert.equal(perf.completionAssociations?.matchStatus,"matched");
+  assert.deepEqual(perf.completionAssociations?.matchedSubmission,{coverageItems:2,claimFields:2,nonemptyStringClaimFields:2});
+  assert.deepEqual(perf.completionAssociations?.frozenVersion,{claimCount:2,pairedClaimCount:2});
+
   assert.equal(selected.hostAcceptance.coverage?.sourceAssociationCount,1);
   assert.equal(selected.hostAcceptance.coverage?.toolOutputAssociationCount,1);
   assert.equal(selected.hostAcceptance.coverage?.programVerifiedCount,0);

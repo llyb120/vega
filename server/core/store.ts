@@ -1832,6 +1832,64 @@ export class Store {
       ${this.jsonLength("$.calls")} AS callCount,CASE WHEN ${this.json("$.model")} IS NOT NULL THEN 1 ELSE 0 END AS hasModel
       FROM messages WHERE session=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?`,session,after,through,limit);
   }
+  /** Bounded SQL-only count of saved completion fields. No raw argument,
+   * claim or evidence content is selected. Index is host-projected metadata. */
+  async performanceCompletionClaimFields(session: string, seq: number, index: number, callId: string) {
+    assert(Number.isSafeInteger(index)&&index>=0&&index<8,"Invalid completion call index");
+    const sqlite=this.db.dialect==="sqlite",path=`$.calls[${index}].arguments.coverage`;
+    const extract=(field:string)=>sqlite?`json_extract(m.data,'${field}')`:`JSON_UNQUOTE(JSON_EXTRACT(m.data,'${field}'))`;
+    const callKey=extract(`$.calls[${index}].id`);
+    const where=`m.session=? AND m.seq=? AND ${extract("$.role")}='assistant'
+      AND ${extract(`$.calls[${index}].name`)}='task_complete' AND ${sqlite?callKey:`CAST(${callKey} AS BINARY)`}=?`;
+    const meta=await this.one(`SELECT ${sqlite?`json_type(m.data,'${path}')`:`JSON_TYPE(JSON_EXTRACT(m.data,'${path}'))`} AS coverageType
+      FROM messages m WHERE ${where}`,session,seq,callId);
+    if(!meta)return;
+    if(meta.coverageType==null)return {coverageItems:0,claimFields:0,nonemptyStringClaimFields:0};
+    if(String(meta.coverageType).toLowerCase()!=="array")return;
+    const size=await this.one(`SELECT ${sqlite?`json_array_length(m.data,'${path}')`:`JSON_LENGTH(m.data,'${path}')`} AS n
+      FROM messages m WHERE ${where}`,session,seq,callId);
+    if(size?.n==null)return;
+    const n=Number(size.n);
+    if(!Number.isSafeInteger(n)||n<0||n>256)return;
+    if(n===0)return {coverageItems:0,claimFields:0,nonemptyStringClaimFields:0};
+    // SQLite's json_each bare string values are not JSON documents.
+    const claimType=sqlite?"CASE WHEN c.type='object' THEN json_type(c.value,'$.claim') END":
+      `JSON_TYPE(JSON_EXTRACT(m.data,CONCAT('${path}[',c.ord-1,'].claim')))`;
+    const claimValue=sqlite?"CASE WHEN c.type='object' THEN json_extract(c.value,'$.claim') END":
+      `JSON_UNQUOTE(JSON_EXTRACT(m.data,CONCAT('${path}[',c.ord-1,'].claim')))`;
+    const join=sqlite?`json_each(m.data,'${path}') c`:
+      `JSON_TABLE(m.data,'${path}[*]' COLUMNS(ord FOR ORDINALITY)) c`;
+    const counts=await this.one(`SELECT COUNT(*) AS coverageItems,
+      COALESCE(SUM(CASE WHEN ${claimType} IS NOT NULL THEN 1 ELSE 0 END),0) AS claimFields,
+      COALESCE(SUM(CASE WHEN ${claimType}='${sqlite?"text":"STRING"}' AND LENGTH(${claimValue})>0 THEN 1 ELSE 0 END),0) AS nonemptyStringClaimFields
+      FROM messages m CROSS JOIN ${join} WHERE ${where}`,session,seq,callId);
+    const items=Number(counts?.coverageItems),fields=Number(counts?.claimFields),nonempty=Number(counts?.nonemptyStringClaimFields);
+    if(items!==n||!Number.isSafeInteger(fields)||!Number.isSafeInteger(nonempty)||nonempty<0||nonempty>fields||fields>n)return;
+    return {coverageItems:items,claimFields:fields,nonemptyStringClaimFields:nonempty};
+  }
+  /** Classify only an intact saved delivery receipt against an authorized
+   * frozen digest. An unreadable compacted receipt is NOT proof of a
+   * different submission. No archived content is opened or selected. */
+  async performanceCompletionDigestMatch(session:string,seq:number,callId:string,digest:string):Promise<"matched"|"different"|"unavailable">{
+    if(!/^[a-f0-9]{64}$/.test(digest))return "unavailable";
+    const sqlite=this.db.dialect==="sqlite",text=this.json("$.text"),callKey=this.json("$.callId");
+    const nested=(path:string)=>sqlite?`json_extract(${text},'${path}')`:`JSON_UNQUOTE(JSON_EXTRACT(${text},'${path}'))`;
+    const type=(path:string)=>sqlite?`json_type(${text},'${path}')`:`JSON_TYPE(JSON_EXTRACT(${text},'${path}'))`;
+    const savedDigest=nested("$.hostAcceptance.digest");
+    const validDigest=sqlite?`LENGTH(${savedDigest})=64 AND ${savedDigest} NOT GLOB '*[^a-f0-9]*'`:
+      `REGEXP_LIKE(${savedDigest},'^[a-f0-9]{64}$','c')`;
+    const archived=["$.archivePath","$.truncated","$.previewTruncated","$.inlineTruncated"].map(path=>`${type(path)} IS NOT NULL`).join(" OR ");
+    const row=await this.one(`SELECT CASE WHEN ${this.json("$.reviewEvidence")} IS NOT NULL OR ${this.json("$.privateResultRef")} IS NOT NULL
+      THEN 'unavailable' WHEN NOT COALESCE(${sqlite?"json_valid":"JSON_VALID"}(${text}),0) THEN 'unavailable'
+      WHEN ${archived} THEN 'unavailable'
+      WHEN ${sqlite?`${type("$.ok")}='false'`:`${type("$.ok")}='BOOLEAN' AND ${nested("$.ok")}='false'`} THEN 'different'
+      WHEN ${sqlite?`${type("$.ok")}='true'`:`${type("$.ok")}='BOOLEAN' AND ${nested("$.ok")}='true'`}
+        AND ${type("$.hostAcceptance.digest")}='${sqlite?"text":"STRING"}' AND ${validDigest}
+      THEN CASE WHEN ${sqlite?savedDigest:`CAST(${savedDigest} AS BINARY)`}=? THEN 'matched' ELSE 'different' END
+      ELSE 'unavailable' END AS outcome FROM messages WHERE session=? AND seq=? AND ${this.json("$.role")}='tool'
+      AND ${this.json("$.name")}='task_complete' AND ${sqlite?callKey:`CAST(${callKey} AS BINARY)`}=?`,digest,session,seq,callId);
+    return row?.outcome==="matched"||row?.outcome==="different"?row.outcome:"unavailable";
+  }
   async performanceStageSessions(root: string, limit: number): Promise<Session[]> {
     const rows = await this.all("SELECT data FROM sessions WHERE source=? ORDER BY id LIMIT ?",root,limit);
     return rows.map(row=>JSON.parse(row.data) as Session);
