@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { parseTree, type ParseError } from "jsonc-parser";
 import type { HostCoverageLink } from "../../shared/host-delivery-proof";
 import { posix, win32 } from "node:path";
 import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
@@ -19,6 +20,7 @@ import type { Message, Session } from "./store";
 import { parseShellSegmentsForWriteCheck } from "./shell-policy";
 import { clip, type Redactor } from "./util";
 import { reviewAnswer } from "./review-input";
+import { browserEvalQuoteStatus } from "./task-requirements";
 export { addReviewReminder, reviewAnswer } from "./review-input";
 
 // Coordination, bookkeeping and rereading an old receipt cannot prove new work.
@@ -451,6 +453,85 @@ export function pageEvidence(sources: Proof[], raw: Map<Proof, string>, query: s
   return [...primary, ...secondary];
 }
 
+/** Only a standalone explicit, same-stage receipt number with a short
+ * authored quotation is a candidate for preview priority. Text proximity,
+ * topic matching, foreign references and model-provided source identity grant
+ * nothing. The original receipt is checked below; this is not acceptance. */
+function explicitHandoffQuotes(result:string,stage:string){
+  const matches=new Map<number,string[]>();
+  let count=0,fenced=false;
+  const lines=result.slice(0,32000).split(/\r?\n/u);
+  if(result.length>32000)lines.pop(); // never invent a line boundary by clipping
+  for(const line of lines){
+    if(/^\s*(?:```|~~~)/.test(line)){fenced=!fenced;continue;}
+    if(fenced)continue;
+    const pair=/^\s*(?:[-*]\s+)?(?:\[(m\d{1,10}|[a-f0-9]{32}#[1-9]\d{0,9})\]|(m\d{1,10}|[a-f0-9]{32}#[1-9]\d{0,9}))\s+(?:原文|quote)\s*[：:]\s*(?:“([^”\r\n]+)”|「([^」\r\n]+)」|"([^"\r\n]+)")\s*$/iu.exec(line);
+    if(!pair)continue;
+    const ref=pair[1]||pair[2],quote=pair[3]||pair[4]||pair[5];
+    if(!ref||!quote||quote.length<3||Array.from(quote).length>EVIDENCE_GUIDE||handoffSensitive(quote))continue;
+    const match=/^m(\d+)$/i.exec(ref),seq=match?Number(match[1]):ref.startsWith(stage+"#")?Number(ref.slice(stage.length+1)):NaN;
+    if(!Number.isSafeInteger(seq)||seq<=0)continue;
+    const values=matches.get(seq)||[];
+    if(values.includes(quote))continue;
+    values.push(quote);matches.set(seq,values);
+    if(++count>=16)break;
+  }
+  return matches;
+}
+function handoffSensitive(text:string){
+  return containsSensitiveEnvelope(text)||
+    /https?:\/\/[^\s"'<>{}]*[?&][^\s"'<>{}&=]*%[0-9a-f]{2}[^\s"'<>{}&=]*=/i.test(text)||
+    /https?:\/\/[^\s"'<>{}]*\\/i.test(text)||
+    /https?:\/\/[^\s"'<>{}]*[?&](?:token|access_token|refresh_token|auth|authorization|api[_-]?key|code|password|secret|signature|sig|session|jwt)=[^\s&#"'<>{}]+/i.test(text)||
+    /https?:\/\/[^\s/:@]+:[^\s/@]+@/i.test(text);
+}
+/** Detect secret envelopes after JSON escape decoding too. Fail closed
+ * only for this optional preview priority, never change old source indexing. */
+function handoffDecodedSensitive(value:unknown){
+  const stack=[value];let count=0;
+  while(stack.length){
+    const item=stack.pop();
+    if(++count>4096)return true;
+    if(typeof item==="string"){if(handoffSensitive(item))return true;}
+    else if(item&&typeof item==="object"){
+      if(!Array.isArray(item)&&Object.keys(item).some(k=>/^(?:password|passwd|api[_-]?key|secret|access[_-]?token|refresh[_-]?token|private[_-]?key|cookie|authorization)$/i.test(k)))return true;
+      const values=Array.isArray(item)?item:Object.values(item);
+      if(values.length+stack.length+count>4096)return true;
+      stack.push(...values);
+    }
+  }
+  return false;
+}
+function unambiguousHandoffEnvelope(raw:string){
+  const errors:ParseError[]=[];
+  const tree=parseTree(raw,errors,{allowTrailingComma:false,disallowComments:true});
+  if(tree?.type!=="object"||errors.length)return false;
+  const stack=[tree];let count=0;
+  while(stack.length){
+    const node=stack.pop()!;
+    if(++count>4096)return false;
+    if(node.type==="object"){
+      const keys=(node.children||[]).map(p=>p.children?.[0]?.value);
+      if(!keys.every(k=>typeof k==="string")||new Set(keys).size!==keys.length)return false;
+    }
+    if(node.children){
+      if(stack.length+node.children.length+count>4096)return false;
+      stack.push(...node.children);
+    }
+  }
+  return true;
+}
+type HandoffQuote={quote:string;chars:number;visible?:string};
+/** The existing excerpt budget is reallocated to include exact paired
+ * statements; unchanged when there are no verified explicit pairs. Native
+ * content is one contiguous window; never assemble multiple quoted passages. */
+function handoffQuoteWindow(pair:HandoffQuote,width:number){
+  if(!pair.visible)return pair.quote;
+  const at=pair.visible.indexOf(pair.quote),free=Math.max(0,width-pair.chars);
+  const before=Array.from(pair.visible.slice(0,at)),left=before.slice(Math.max(0,before.length-Math.floor(free/2)));
+  const right=Array.from(pair.visible.slice(at+pair.quote.length)).slice(0,free-left.length);
+  return left.join("")+pair.quote+right.join("");
+}
 export function browserObservations(rows: readonly Readonly<Message>[], stage: string, task: string, result: string,
   checks: Coverage["items"] = [], query = "") {
   const raw = new Map<Proof, string>();
@@ -524,15 +605,88 @@ export function browserObservations(rows: readonly Readonly<Message>[], stage: s
   const queryPage=(p:Proof)=>{const row=sourceRow(p);return row&&queryPages.get(row);};
   const index = [...new Set([...byProof.keys(), ...matches.keys(), ...evals.reverse(), ...sources])].filter(p => !query ||
     [p.ref, p.lastSeenUrl, queryPage(p)?.text??raw.get(p), JSON.stringify(indexed.get(p.ref))].some(s => s?.toLowerCase().includes(query)));
-  const width = Math.floor(16000 / Math.max(1, index.length));
+  // Only in the normal specialist handoff, never change the explicit
+  // search path's query window. Keep all indexed refs and their original
+  // order, and validate without another model call or archive read.
+  const requested=query?new Map<number,string[]>():explicitHandoffQuotes(result,stage);
+  const preferred=new Map<Proof,HandoffQuote[]>();
+  if(requested.size){
+    const authors=new Map<string,{seq:number;name:string;args:Record<string,any>}|null>();
+    const toolCounts=new Map<string,number>(),seqCounts=new Map<number,number>();
+    for(const row of rows){
+      if(row.seq)seqCounts.set(row.seq,(seqCounts.get(row.seq)||0)+1);
+      if(row.role==="tool"&&row.callId)toolCounts.set(row.callId,(toolCounts.get(row.callId)||0)+1);
+      if(row.role!=="assistant"||!row.seq||row.error||row.privateResultRef||row.historicalRead||
+        row.retiredContextReceipt||row.skillReplayHash||row.codingGate)continue;
+      for(const call of row.calls||[])authors.set(call.id,authors.has(call.id)?null:{seq:row.seq,name:call.name,args:call.arguments});
+    }
+    for(const proof of index){
+      const row=sourceRow(proof),full=raw.get(proof),candidates=row?.seq?requested.get(row.seq):undefined;
+      const author=row?.callId&&authors.get(row.callId);
+      if(!row||!full||!candidates?.length||!author||author.seq>=row.seq!||author.name!==row.name||
+        toolCounts.get(row.callId!)!==1||seqCounts.get(row.seq!)!==1||row.name!==proof.tool||row.text!==full||!indexedReceipt(row)||
+        full.length>64000||partial(row)||row.reviewEvidence&&row.reviewEvidence.chars!==full.length||
+        handoffSensitive(full)||isSandboxObservation(proof,raw))continue;
+      let visible:string|undefined;
+      try{
+        const v=JSON.parse(full);
+        if(!unambiguousHandoffEnvelope(full)||handoffDecodedSensitive(v)||v?.executed===false||v?.ok===false)continue;
+        if(author.args?.action!=="open"&&typeof author.args?.tab==="string"&&v?.tab!==undefined&&author.args.tab!==v.tab)continue;
+        if(proof.tool!=="browser_eval"){
+          if(!renderedPage(proof.tool,full)||proof.tool==="browser_tabs"&&
+            (!["open","goto"].includes(author.args?.action)||author.args?.view===false))continue;
+          if(author.args?.action!=="open"&&typeof author.args?.tab==="string"&&author.args.tab!==v.tab)continue;
+          if(typeof v.tab!=="string"||!v.tab||typeof v.snapshotId!=="string"||!v.snapshotId||
+            v.loadingHint||v.viewError||v.observationError||v.executed===false||v.ok===false||v.queryText?.textDisabled===true||
+            typeof v.text!=="string")continue;
+          visible=v.text;
+        }
+      }catch{continue;}
+      for(const quote of candidates){
+        if(truncatedMarker.test(quote))continue;
+        // #190's strict whole decoded value/uniqueness/context policy is
+        // reused; raw JSON keys, metadata and fabricated page properties
+        // are never matching tool output.
+        if(visible!==undefined){
+          const at=visible.indexOf(quote);
+          if(at<0||visible.indexOf(quote,at+1)>=0)continue;
+        }else if(browserEvalQuoteStatus(row,quote)!=="literal_with_context")continue;
+        const pairs=preferred.get(proof)||[];
+        pairs.push({quote,chars:Array.from(quote).length,...(visible!==undefined&&{visible})});
+        preferred.set(proof,pairs);
+      }
+    }
+  }
+  const oldWidth=Math.floor(16000/Math.max(1,index.length));
   return index.map(p => {
+    const pairs=preferred.get(p)||[],width=oldWidth;
     const page = byProof.get(p);
     const full = raw.get(p) || "";
     const returned=queryPage(p);
     const searchable=returned?.text??full;
     const at = query ? searchable.toLowerCase().indexOf(query) : -1;
     const start=at>=0?Math.max(0,at-Math.floor(width/3)):0;
-    const text = at >= 0 ? searchable.slice(start) : returned?.text ?? page?.text ?? matches.get(p)?.excerpt ?? p.result;
+    const oldText = at >= 0 ? searchable.slice(start) : returned?.text ?? page?.text ?? matches.get(p)?.excerpt ?? p.result;
+    // Retain the existing allocation and every already-visible paired
+    // quotation. Prefer a contiguous new window only if it adds at least
+    // one valid quotation without losing another already-visible one.
+    // An over-budget or scattered quotation remains available by its ref.
+    const preview=(v:string)=>{const cs=Array.from(v);return cs.length<=width?v:width?cs.slice(0,width-1).join("")+"…":"";};
+    let text=oldText,pair:HandoffQuote|undefined;
+    if(pairs.length){
+      const baseline=preview(oldText),baselinePairs=pairs.filter(q=>baseline.includes(q.quote));
+      let bestCount=baselinePairs.length;
+      const oldChars=Array.from(oldText).length;
+      for(const candidate of pairs){
+        const budget=Math.min(width,EVIDENCE_GUIDE,Math.max(candidate.chars,oldChars));
+        if(candidate.chars>budget)continue;
+        const next=handoffQuoteWindow(candidate,budget);
+        if(handoffSensitive(next))continue;
+        if(!baselinePairs.every(q=>next.includes(q.quote)))continue;
+        const count=pairs.filter(q=>next.includes(q.quote)).length;
+        if(count>bestCount){text=next;pair=candidate;bestCount=count;}
+      }
+    }
     const chars = Array.from(text);
     const excerpt = chars.length <= width ? text : width ? chars.slice(0, width - 1).join("") + "…" : "";
     const nativePage=renderedPage(p.tool,full);
@@ -562,7 +716,7 @@ export function browserObservations(rows: readonly Readonly<Message>[], stage: s
     const sourceKind=p.tool==="browser_eval"?"tool_output":nativeCandidate?"native_page_candidate":"unclassified";
     // Even a complete tool receipt may intentionally be presented as a focused
     // window. Distinguish that bounded preview from a partial captured receipt.
-    const excerptTruncated=chars.length>width||(returned?start>0:text!==full&&text!==nativePage?.text);
+    const excerptTruncated=chars.length>width||(pair ? pair.visible!==text : returned?start>0:text!==full&&text!==nativePage?.text);
     return { ref: p.ref, tool:p.tool, sourceKind, lastSeenUrl: page?.url || p.lastSeenUrl || nativePage?.url, excerpt, probes: p.probes,
       ...(excerptTruncated&&{excerptTruncated:true as const}),...(receiptPartial&&{receiptPartial:true as const}),
       ...(queryLimits&&{queryLimits}),...(indexed.has(p.ref) && { checks: indexed.get(p.ref) }) };

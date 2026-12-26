@@ -14,6 +14,8 @@ import { Store, type Message } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Tools } from "../server/core/tools";
 import { Redactor } from "../server/core/util";
+import { ensureTaskRequirementSet } from "../server/core/task-requirements";
+import { SOURCE_QUESTIONS_PROMPT, SOURCE_QUESTIONS_URLS } from "./source-question-fixture";
 
 const empty = (): Coverage => ({ cycle: "one", since: 0, revision: 0, items: [] });
 const checked = (id: string) => ({ id, status: "verified", evidence: id + "筛选" });
@@ -1564,4 +1566,95 @@ test("actual stopped-browser recovery index is read-only, scoped, redacted, exac
   task.cycleBoundarySeq=4;task.runSeq=2;await save();
   assert.equal((await submit({op:"evidence",query:refOf(blocked)})).value.items.length,0);
   assert.equal((await submit({op:"evidence",query:refOf(incomplete)})).value.items.length,0);
+});
+
+test("controlled actual Engine A/B: explicit original quotes in ordinary expert handoff avoid one additional read batch before exact final association",{timeout:30000},async t=>{
+  const run=async(paired:boolean)=>{
+    const {engine,store}=await fixture(t);
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
+    const employee=await engine.employee.for((await engine.employee.create({name:"Paired handoff fixture"},"owner")).id);
+    await employee.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+    const added=await employee.execute("",{action:"add",kind:"todo",text:SOURCE_QUESTIONS_PROMPT,workKind:"general"},undefined,undefined,[],undefined,{origin:"ui",actorId:"owner",auditSource:"ui_control"});
+    const job=added.value.id,quotes=["The connection is not automatically closed; use closing to close it.",
+      "Only specified keys are removed; missing keys are ignored.",
+      "A cycle raises CycleError; unblocked nodes remain available."];
+    const claims=["连接不会自动关闭；使用closing。","清除指定键，不存在的键会被忽略。","环触发CycleError；仍可获得不受阻塞节点。"];
+    let main=0,expert=0,actualReads=0,stageId="",fixedIds:string[]=[],refs:string[]=[];
+    const mainSystems=new Set<string>(),expertSystems=new Set<string>();
+    (engine as any).chromeFor=async()=>({execute:async(_session:string,_cwd:string,a:any)=>{
+      assert.equal(a.operation,"browser_tabs");assert.equal(a.action,"open");
+      const i=SOURCE_QUESTIONS_URLS.indexOf(a.url);assert(i>=0);actualReads++;
+      return {tab:"T"+i,snapshotId:"long-result-"+i,url:a.url,text:"Background.\n".repeat(2300)+quotes[i]+"\nRest."};
+    }});
+    engine.providers.chat=async(model,system,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert(!/delivery-(?:review|preview)|^audit:/.test(scene||""));
+      if(model.selection==="p/light"){
+        mainSystems.add(system);
+        if(++main===1){
+          const task=(await employee.findTask(job))!,root=await store.session(task.workSession!);
+          const set=(await ensureTaskRequirementSet(store,root,task))!;
+          assert.equal(set.items.length,3);fixedIds=set.items.map(i=>i.id);
+          return call("delegate","delegate",{scene:"computer",scope:"docs",coverage:false,task:SOURCE_QUESTIONS_PROMPT+"\nIDs: "+fixedIds.join(",")});
+        }
+        const host=rows.findLast(m=>m.role==="user"&&m.phaseWork?.stage&&m.text?.includes("专家回执，仅供核验"))!;
+        assert.ok(host?.phaseWork?.stage);
+        stageId=host.phaseWork.stage!;
+        const task=(await employee.findTask(job))!;
+        const savedHost=(await store.messages(task.workSession!)).findLast(r=>r.role==="user"&&r.phaseWork?.stage===stageId&&r.text?.includes("专家回执，仅供核验"))!;
+        const event=JSON.parse(savedHost.text!.slice(savedHost.text!.indexOf("\n")+1));
+        const original=await store.messages(stageId);
+        refs=SOURCE_QUESTIONS_URLS.map(url=>stageId+"#"+original.find(r=>r.role==="tool"&&r.name==="browser_tabs"&&r.text?.includes(url))!.seq);
+        if(main===2){
+          // A scripted cautious coordinator requires the observed excerpt,
+          // not mere guesswork from a specialist's adjacent report prose.
+          const linked=refs.map((ref,i)=>event.observations?.find((o:any)=>o.ref===ref)?.excerpt?.includes(quotes[i]));
+          assert.deepEqual(linked,paired?[true,true,true]:[false,false,false]);
+          if(paired)for(let i=0;i<quotes.length;i++)assert(host.text?.includes(refs[i])&&host.text?.includes(quotes[i]),"actual model projection retains source reference and literal");
+          if(!paired)return {role:"assistant",calls:quotes.map((q,i)=>({id:"read-original-"+i,name:"task_brief",arguments:{op:"evidence",query:q}}))};
+        }else{
+          assert.equal(main,3);assert(!paired);
+          for(let i=0;i<quotes.length;i++){
+            const found=rows.findLast(r=>r.role==="tool"&&r.name==="task_brief"&&r.text?.includes(refs[i])&&r.text?.includes(quotes[i]));
+            assert.ok(found,"baseline extra evidence read recovers same original quote");
+          }
+        }
+        return call("done","task_complete",{summary:claims.join("\n"),evidence:refs.join("；"),deliverableRefs:[],
+          coverage:fixedIds.map((id,i)=>({id,claim:claims[i],ref:refs[i],evidence:quotes[i]}))});
+      }
+      expertSystems.add(system);
+      assert(!system.includes("m00042 原文：“实际返回的连续短句”"));
+      assert(rows.some(r=>r.text?.includes('m00042 原文：“实际返回的连续短句”')));
+      if(++expert===1)return {role:"assistant",calls:SOURCE_QUESTIONS_URLS.map((url,i)=>({id:"open-"+i,name:"browser_tabs",arguments:{action:"open",url}}))};
+      assert.equal(expert,2);
+      const lines=SOURCE_QUESTIONS_URLS.map((url,i)=>{
+        const observed=rows.find(r=>r.role==="tool"&&r.name==="browser_tabs"&&r.text?.includes(url));
+        assert(observed?.seq);
+        return paired?"m"+String(observed.seq).padStart(5,"0")+" 原文：“"+quotes[i]+"”":"Source quote: “"+quotes[i]+"”";
+      });
+      return {role:"assistant",text:lines.join("\n")};
+    };
+    await employee.update(s=>{employee.task(s,job).status="running";});
+    employee.busy.set(job,{computer:false,session:""});
+    await employee.run(employee.task(await employee.state(),job));
+    const done=employee.task(await employee.state(),job);
+    assert.equal(done.status,"done",JSON.stringify(done.waiting||done.result));
+    assert.equal(expert,2);assert.equal(actualReads,3);assert.equal(main,paired?2:3);
+    assert.equal(mainSystems.size,1);assert.equal(expertSystems.size,1);
+    const rootRows=await store.messages(done.workSession!);
+    assert.equal(rootRows.filter(r=>r.role==="tool"&&r.name==="delegate").length,1);
+    assert.equal(rootRows.filter(r=>r.role==="tool"&&r.name==="task_brief").length,paired?0:3);
+    const {readDeliveryVersion}=await import("../server/core/delivery-versions");
+    const selected=await readDeliveryVersion(store,employee.employeeId,done,done.deliveryVersions!.at(-1)!.id);
+    assert.ok(selected&&"text" in selected&&selected.hostAcceptance);
+    assert.equal(selected.hostAcceptance.requiredCount,3);
+    assert.equal(selected.hostAcceptance.coverage?.sourceAssociationCount,3);
+    assert.equal(selected.hostAcceptance.coverage?.programVerifiedCount,0);
+    assert.equal(selected.hostAcceptance.semantic,"not_performed");
+    assert.equal(selected.hostRequirementClaims?.length,3);
+    assert(selected.hostRequirementClaims?.every(c=>c.citationState==="native_observation"));
+    return {rounds:main+expert,reads:actualReads,associated:selected.hostAcceptance.coverage?.sourceAssociationCount};
+  };
+  const before=await run(false),after=await run(true);
+  assert.deepEqual(before,{rounds:5,reads:3,associated:3});
+  assert.deepEqual(after,{rounds:4,reads:3,associated:3});
 });
