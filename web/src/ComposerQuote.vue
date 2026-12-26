@@ -15,4 +15,9 @@ const emit = defineEmits(["jump", "remove"]);
 .composer-quote > button:nth-child(2) { display: grid; justify-content: stretch; flex: 1; gap: 1px; min-width: 0; height: auto; min-height: 0; padding: 2px 0; border: 0; background: transparent; font-weight: 400; text-align: left; }
 .composer-quote strong { color: var(--text-2); font-size: 11px; }
 .composer-quote span { overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 767px) {
+  .composer-quote > button:nth-child(2) { grid-template-columns: minmax(0, 1fr); }
+  .composer-quote strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .composer-quote .icon { flex: none; width: 36px; min-height: 36px; }
+}
 </style>

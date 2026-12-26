@@ -89,4 +89,8 @@ const title = computed(() => ["认识你的热心市民", "交代一个小目标
 }
 @media(max-width:340px) { .guide-pips { display:none; } }
 @media(max-height:500px) { .onboarding-guide { max-height:45vh; overflow:auto; } }
+@media(max-width:767px) {
+  /* A software keyboard can shrink the visual viewport without resizing the layout viewport. */
+  .onboarding-guide { max-height:clamp(56px, calc(var(--app-height, 100dvh) - 340px), 45%); overflow-y:auto; overscroll-behavior:contain; }
+}
 </style>
