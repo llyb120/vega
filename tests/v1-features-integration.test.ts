@@ -240,9 +240,19 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
       coding: ["openai/gpt-5"],
       computer: ["openai/gpt-5"],
       ui_polish: [],
+      // An older full config payload cannot revive either retired audit scene.
+      audit: ["openai/gpt-5"],
+      audit_backup: ["openai/gpt-5-mini"],
     },
   });
   assert.equal(sysSave.status, 200);
+  const assertNoAuditScenes = (value: any) => {
+    assert.ok(value && typeof value === "object");
+    assert.ok(!Object.hasOwn(value, "audit") && !Object.hasOwn(value, "audit_backup"));
+  };
+  assertNoAuditScenes(sysSave.body.scenes);
+  assertNoAuditScenes((await instance.engine.systemConfig()).scenes);
+  assertNoAuditScenes((await instance.store.get<{ scenes?: Record<string, unknown> }>("config", {})).scenes);
 
   // Operator allowed on static /providers/presets, strictly 403 on admin /providers/models (L-12)
   assert.equal((await alice.get("/providers/presets")).status, 200);
@@ -261,9 +271,8 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     scheduler_main: false,
     planner: false,
     verifier: false,
-    audit: false,
-    audit_backup: false,
   });
+  assertNoAuditScenes(meCfg1.body.adminSceneReady);
   const meCfgStr = JSON.stringify(meCfg1.body);
   assert.ok(!meCfgStr.includes("sk-sys-ultra-secret-999"));
   assert.ok(!meCfgStr.includes("internal-sys-llm"));
@@ -288,11 +297,17 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     scenes: {
       coding: { mode: "override", models: ["user:my-ds/deepseek-coder"] },
       lightweight: { mode: "inherit", models: [] },
+      audit: { mode: "override", models: ["user:my-ds/deepseek-coder"] },
+      audit_backup: { mode: "override", models: ["user:my-ds/deepseek-coder"] },
     },
   });
   assert.equal(meSave.status, 200);
   assert.equal(meSave.body.reuseAdmin, false);
   assert.equal(meSave.body.provider["my-ds"].apiKey, "__stored_secret__");
+  assertNoAuditScenes(meSave.body.scenes);
+  const storedPersonal = await instance.store.getUserConfigRaw(alice.id);
+  assert.ok(storedPersonal);
+  assertNoAuditScenes(JSON.parse(storedPersonal).scenes);
 
   const myModels = await alice.get("/me/providers/models");
   assert.equal(myModels.status, 200);
@@ -645,10 +660,15 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     assert.equal(aliceProfile0.body.useNewScheduler, true);
     assert.equal(aliceProfile0.body.experimentalAlignment, false);
     assert.equal(aliceProfile0.body.experimentalProgressiveQuery, false);
-    assert.equal(aliceProfile0.body.deliveryReviewEnabled, false);
+    const retiredSettings = ["deliveryReviewEnabled", "deliveryReviewMode", "experimentalCausalChain"];
+    const assertRetiredSettingsAbsent = (profile: any) => {
+      assert.ok(profile && typeof profile === "object");
+      for (const field of retiredSettings) assert.ok(!Object.hasOwn(profile, field), field + " must not revive");
+    };
+    assertRetiredSettingsAbsent(aliceProfile0.body);
     assert.equal((await alice.post(`/employees/${botId}/control`, { action: "stop", deliveryReviewEnabled: false })).status, 403);
-    assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", deliveryReviewEnabled: false })).status, 200);
-    assert.equal((await alice.get(`/employees/${botId}`)).body.deliveryReviewEnabled, false);
+    assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", deliveryReviewEnabled: false })).status, 410);
+    assertRetiredSettingsAbsent((await alice.get(`/employees/${botId}`)).body);
     assert.equal((await alice.post(`/employees/${botId}/control`, { action: "stop", experimentalAlignment: true })).status, 403);
     assert.equal((await bob.get(`/employees/${botId}`)).status, 404);
     assert.equal((await admin.get(`/employees/${botId}`)).status, 404);
@@ -676,9 +696,16 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     assert.equal(aliceProfileOn.status, 200);
     assert.equal(aliceProfileOn.body.useNewScheduler, true);
     assert.equal(aliceProfileOn.body.experimentalAlignment, false);
-    assert.equal(aliceProfileOn.body.deliveryReviewEnabled, false);
-    assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", deliveryReviewEnabled: true })).status, 200);
-    assert.equal((await alice.get(`/employees/${botId}`)).body.deliveryReviewEnabled, true);
+    assertRetiredSettingsAbsent(aliceProfileOn.body);
+    // Stale settings may not revive a separate reviewer or partly persist other edits.
+    for (const payload of [{ deliveryReviewEnabled: true }, { deliveryReviewMode: "strict" }, { deliveryReviewMode: "off" }, { experimentalCausalChain: true }]) {
+      assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", name: "retired-settings-must-not-save", ...payload })).status, 410);
+    }
+    const afterRejectedSettings = (await alice.get(`/employees/${botId}`)).body;
+    assertRetiredSettingsAbsent(afterRejectedSettings);
+    assert.equal(afterRejectedSettings.name, aliceProfileOn.body.name);
+    const storedProfile = await instance.store.object<Record<string, unknown>>("employee",botId);
+    assertRetiredSettingsAbsent(storedProfile);
     assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", experimentalAlignment: true })).status, 200);
     assert.equal((await alice.get(`/employees/${botId}`)).body.experimentalAlignment, true);
     assert.equal((await reader.post(`/employees/${botId}/control`, { action: "settings", experimentalAlignment: true })).status, 403);
@@ -730,7 +757,7 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     assert.equal("useNewScheduler" in viewerOwnedProfile.body, false);
     assert.equal("experimentalAlignment" in viewerOwnedProfile.body, false);
     assert.equal("experimentalProgressiveQuery" in viewerOwnedProfile.body, false);
-    assert.equal("deliveryReviewEnabled" in viewerOwnedProfile.body, false);
+    assertRetiredSettingsAbsent(viewerOwnedProfile.body);
     assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", deliveryReviewEnabled: false })).status, 403);
     assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: true })).status, 403);
     assert.equal((await alice.get(`/employees/${botId}/tasks/${taskId}/artifacts`)).status, 403);
