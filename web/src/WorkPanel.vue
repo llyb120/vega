@@ -708,7 +708,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .panel-scroll.detail :deep(.task-detail) { flex: 1 0 auto; padding: 12px 16px 0; min-height: 0; }
 .panel-scroll.detail:has(.task-detail.browser-mode) { overflow: hidden; }
 .panel-scroll.detail :deep(.task-detail.browser-mode) { flex: 1 1 0; padding: 0; overflow: hidden; }
-.panel-scroll.detail :deep(.detail-foot) { position: sticky; bottom: 0; z-index: 1; margin-inline: -16px; padding: 10px 16px max(10px, env(safe-area-inset-bottom, 0px)); background: var(--bg); }
+.panel-scroll.detail :deep(.detail-foot) { margin-inline: -16px; padding: 10px 16px max(10px, env(safe-area-inset-bottom, 0px)); background: var(--bg); }
 .panel-scroll.detail :deep(.detail-foot:not(:has(button, .hint))) { display: none; }
 @media (max-width: 960px) { .shortcut-kbd { display: none; } }
 @media (max-width: 767px) {

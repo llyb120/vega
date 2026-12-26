@@ -1419,7 +1419,8 @@ async function runScheduleAction(action) {
   .task-view-tabs > button .icon-svg { display: none; }
   .task-detail:not(:has(> .detail-foot button, > .detail-foot .hint)) { padding-bottom: max(16px, env(safe-area-inset-bottom, 0px)); }
   .detail-foot { margin-inline: -14px; padding: 10px 14px max(12px, env(safe-area-inset-bottom, 0px)); }
-  .detail-foot:has(> button:nth-of-type(4)), .detail-foot:has(.hint) { position: static; }
+  /* Let multi-row actions and response forms use the full scrollable area. */
+  .detail-foot:has(> button:nth-of-type(4), .hint), .task-detail:has(.assist-card) > .detail-foot { position: static; }
   .detail-foot button, .attention-block button, .handoff button, .schedule-controls button { min-height: 44px; }
   .detail-foot .spacer { display: none; }
   .detail-foot .hint { flex-basis: 100%; }

@@ -202,6 +202,11 @@ async function checkFiltersAndNavigation() {
   check(article()?.dataset.taskId==="deep-18","work panel did not open exact task");
   observe("narrow work panel");
   const close=document.querySelector('.work-panel button[aria-label="关闭任务详情"]');check(close,"work panel close missing");close.click();await turn();
+  if (innerWidth < 768) {
+    const filters=document.querySelector(".work-filters");
+    check(filters.scrollWidth<=filters.clientWidth+1 && [...filters.children].every(el=>within(el,filters)&&bounds(el).height>=44),
+      "work panel filters require horizontal scrolling");
+  }
   function checkListDeep(selector,label){
     const row=document.querySelector(selector);check(row,label+" missing deep node");
     const listPane=row.closest(".panel-scroll"),title=row.querySelector(".chain-node-title");check(title,label+" missing deep title");
@@ -211,6 +216,15 @@ async function checkFiltersAndNavigation() {
   }
   checkListDeep('.work-panel [data-task-id="deep-18"]',"work panel deep").click();await turn();
   check(article()?.dataset.taskId==="deep-18","work panel deep click opened wrong task");
+  if (innerWidth < 768) {
+    workFocus.value="second";await turn();
+    check(article()?.dataset.taskId==="second","work panel did not switch to completed task");
+    const footer=article().querySelector(".detail-foot");
+    check(footer.querySelectorAll("button").length>=4&&getComputedStyle(footer).position==="static",
+      "work panel pinned multiple rows of actions over delivery content");
+    pane().scrollTop=pane().scrollHeight;
+    check(bounds(footer).bottom<=bounds(pane()).bottom+1,"work panel actions not reachable");
+  }
   workApp.unmount();
   const selectedGroup=ref(null);
   const groupApp=createApp({render:()=>h(GroupTaskListPanel,{
