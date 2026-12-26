@@ -827,6 +827,9 @@ export function extractPhaseEvidence(
 export type LoopGuardSnapshot = {
   version: 1;
   staleNavCounts: Array<[string, number]>;
+  /** Bounded hashes of actual native keyword observations; optional for old checkpoints. */
+  nativeQueryKeys?: string[];
+  nativeQueryLineKeys?: string[];
   consecutiveWaitOnly: number;
   consecutiveBashPollOnly: number;
   history: Array<{
@@ -952,6 +955,51 @@ function compactLoopSteps(steps: readonly any[]) {
     ...(s?.dy !== undefined ? { dy: s.dy } : {}),
     ...(s?.ms !== undefined ? { ms: s.ms } : {}),
   }));
+}
+
+const MAX_NATIVE_QUERY_KEYS = 256;
+const MAX_NATIVE_QUERY_LINE_KEYS = 4096;
+function explicitNativeNavigationQuery(args: Record<string, any>) {
+  if ((args.action !== "open" && args.action !== "goto") || !args.url || args.view === false ||
+      typeof args.query !== "string") return "";
+  const q = args.query.trim().toLowerCase();
+  return q.length <= 2048 ? q : "";
+}
+
+/** A native keyword observation may be partial but must contain actual matched
+ * lines from an identified, successfully observed page. This is a progress
+ * heuristic only, never evidence authority or a semantic pass. */
+function nativeQueryProgressKeys(call: { name: string; arguments?: Record<string, any> },
+    outcome: { value?: any; error?: boolean } | undefined) {
+  const args = call.arguments || {}, v = outcome?.value, meta = v?.queryText;
+  const nav = call.name === "browser_tabs";
+  const q = nav ? explicitNativeNavigationQuery(args) :
+    call.name === "browser_view" && typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
+  if (!q || q.length > 2048 || outcome?.error || !v || v.ok === false || v.executed === false ||
+      v.viewError || v.loadingHint || v.pausedByHuman || v.status === "not_executed" ||
+      typeof v.snapshotId !== "string" || !v.snapshotId ||
+      typeof v.tab !== "string" || !v.tab ||
+      typeof v.url !== "string" || !/^https?:\/\//i.test(v.url) ||
+      !meta || meta.scope !== (nav || args.scope === "all" ? "all" : "viewport") ||
+      meta.unsupported === true || meta.textDisabled === true ||
+      !Number.isInteger(meta.returnedBlocks) || meta.returnedBlocks < 1 ||
+      !Number.isInteger(meta.matchedBlocks) || meta.matchedBlocks < meta.returnedBlocks ||
+      typeof v.text !== "string" || !v.text.trim() || v.text.length > 20000) return;
+  // open allocates a new tab; explicit goto/view must observe the requested tab.
+  if ((!nav || args.action==="goto") && typeof args.tab==="string" && args.tab && v.tab!==args.tab)return;
+  let url:string;
+  try {
+    url=normLoopUrl(new URL(v.url).href);
+    // A redirect or failed navigation must not reset the requested URL's guard.
+    if(nav && normLoopUrl(new URL(args.url).href)!==url)return;
+  } catch { return; }
+  const lines = new Set<string>();
+  for (const line of v.text.split(/\r?\n/)) {
+    if (!line.toLowerCase().includes(q)) continue;
+    const normalized = normalizeVolatileBrowserText(line).toLowerCase();
+    if (normalized) lines.add(shortHash(JSON.stringify([url, normalized])));
+  }
+  if (lines.size) return { query: shortHash(JSON.stringify([url,q])), lines };
 }
 
 function callSignature(call: { name: string; arguments?: Record<string, any> }): string {
@@ -1103,6 +1151,25 @@ export function normalizeErrorText(raw: unknown, max = 140): string {
 
 const READ_ONLY_EXIT1_RE = /(?:^|[;&|\n]\s*)(?:rg|grep|egrep|fgrep|git\s+grep|diff|cmp)\b/i;
 
+/** browser_eval wraps arbitrary script returns. Only the outer worker
+ * envelope's boolean false is an execution failure, never a nested value.ok. */
+function failedBrowserEval(call: { name: string }, outcome: { value?: any } | undefined) {
+  return call.name === "browser_eval" && outcome?.value?.ok === false;
+}
+
+/** An eval can fail while its separately requested post-action view succeeds.
+ * It must not get an eval milestone, but a genuine new browser observation
+ * should still be considered for progress. */
+function hasBrowserEvalFeedback(call: { arguments?: Record<string,any> }, value: any) {
+  return call.arguments?.view === true && typeof value?.snapshotId === "string" && !!value.snapshotId &&
+    typeof value.tab === "string" && !!value.tab && typeof value.url === "string" &&
+    /^https?:\/\//i.test(value.url) && !value.viewError && !value.loadingHint &&
+    value.executed !== false &&
+    ((typeof value.text === "string" && !!value.text.trim()) ||
+      (typeof value.elements === "string" && !!value.elements.trim()) ||
+      (Array.isArray(value.images) && value.images.some((image:any)=>typeof image?.url==="string"&&!!image.url)));
+}
+
 function isSubstantiveToolError(
   call: { name: string; arguments?: Record<string, any> },
   outcome: { value?: any; error?: boolean } | undefined,
@@ -1117,7 +1184,7 @@ function isSubstantiveToolError(
     }
     return !!outcome.error || (exitCode !== undefined && exitCode !== 0);
   }
-  return !!outcome.error;
+  return !!outcome.error || (failedBrowserEval(call,outcome) && !hasBrowserEvalFeedback(call,v));
 }
 
 function errorOnlySignature(
@@ -1163,6 +1230,22 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
   const browserNav = opts.browserNav ?? false;
   const snap = opts.initialSnapshot?.version === 1 ? opts.initialSnapshot : undefined;
   const staleNavCounts = new Map<string, number>(Array.isArray(snap?.staleNavCounts) ? snap.staleNavCounts : []);
+  const restoreHashes=(keys:string[]|undefined,max:number)=>
+    new Set(Array.isArray(keys)?keys.filter(key=>typeof key==="string"&&/^[a-f0-9]{16}$/.test(key)).slice(0,max):[]);
+  const nativeQueryKeys=restoreHashes(snap?.nativeQueryKeys,MAX_NATIVE_QUERY_KEYS);
+  const nativeQueryLineKeys=restoreHashes(snap?.nativeQueryLineKeys,MAX_NATIVE_QUERY_LINE_KEYS);
+  const rememberNativeQuery=(call:{name:string;arguments?:Record<string,any>},outcome:{value?:any;error?:boolean}|undefined)=>{
+    const keys=nativeQueryProgressKeys(call,outcome);
+    if(!keys)return false;
+    const newQuery=!nativeQueryKeys.has(keys.query),novelLines=[...keys.lines].filter(key=>!nativeQueryLineKeys.has(key));
+    // Conservatively stop exempting navigation when the bounded history fills.
+    // Eviction would let previously seen queries/results masquerade as novel.
+    if(nativeQueryKeys.size+(newQuery?1:0)>MAX_NATIVE_QUERY_KEYS ||
+        nativeQueryLineKeys.size+novelLines.length>MAX_NATIVE_QUERY_LINE_KEYS)return false;
+    nativeQueryKeys.add(keys.query);
+    for(const key of novelLines)nativeQueryLineKeys.add(key);
+    return newQuery&&novelLines.length>0;
+  };
   let consecutiveWaitOnly = Number.isFinite(snap?.consecutiveWaitOnly) ? Math.max(0, Math.floor(snap!.consecutiveWaitOnly)) : 0;
   let consecutiveBashPollOnly = Number.isFinite(snap?.consecutiveBashPollOnly) ? Math.max(0, Math.floor(snap!.consecutiveBashPollOnly)) : 0;
   const history: {
@@ -1187,6 +1270,8 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
 
   const reset = () => {
     staleNavCounts.clear();
+    nativeQueryKeys.clear();
+    nativeQueryLineKeys.clear();
     consecutiveWaitOnly = 0;
     consecutiveBashPollOnly = 0;
     history.length = 0;
@@ -1196,6 +1281,8 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
   const snapshot = (): LoopGuardSnapshot => ({
     version: 1,
     staleNavCounts: [...staleNavCounts.entries()],
+    ...(nativeQueryKeys.size?{nativeQueryKeys:[...nativeQueryKeys]}:{}),
+    ...(nativeQueryLineKeys.size?{nativeQueryLineKeys:[...nativeQueryLineKeys]}:{}),
     consecutiveWaitOnly,
     consecutiveBashPollOnly,
     history: history.map((e) => ({ ...e })),
@@ -1211,6 +1298,10 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
     ): string | null {
       if (!calls.length) return null;
 
+      // Only this batch's actually novel native keyword observations may
+      // distinguish a navigation's signature. Unsubstantiated query churn
+      // must not escape the existing alternating/cyclic operation guards.
+      const novelNativeNav = new Set<number>();
       if (browserNav) {
         let hasInteractiveProgress = false;
         let isWaitOnly = true;
@@ -1227,18 +1318,25 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
             if (ok && steps.some((s: any) => !isPassiveStep(s))) hasInteractiveProgress = true;
           } else {
             isWaitOnly = false;
-            if (ok && call.name === "browser_eval") hasInteractiveProgress = true;
+            if (ok && call.name === "browser_eval" && !failedBrowserEval(call,outcome)) hasInteractiveProgress = true;
           }
 
           if (call.name === "browser_tabs") {
             const action = args.action;
             if ((action === "open" || action === "goto") && args.url) {
               const key = "url:" + normLoopUrl(args.url);
-              staleNavCounts.set(key, (staleNavCounts.get(key) || 0) + 1);
+              if (rememberNativeQuery(call,outcome)) {
+                staleNavCounts.delete(key);
+                novelNativeNav.add(i);
+              } else staleNavCounts.set(key, (staleNavCounts.get(key) || 0) + 1);
             } else if (action === "reload") {
               const key = "reload:" + (normLoopUrl(outcome?.value?.url) || String(args.tab || "active"));
               staleNavCounts.set(key, (staleNavCounts.get(key) || 0) + 1);
             }
+          } else if (call.name === "browser_view") {
+            // Already-read native query lines are not new when a later
+            // navigation merely repeats them.
+            rememberNativeQuery(call,outcome);
           } else if (call.name === "chrome_navigate" && args.url) {
             const key = "url:" + normLoopUrl(args.url);
             staleNavCounts.set(key, (staleNavCounts.get(key) || 0) + 1);
@@ -1274,7 +1372,8 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
         return `连续 ${consecutiveBashPollOnly} 轮重复调用 bash_poll 轮询运行中的后台任务（非 detach 作业结束后会自动交付，请结束本拍等待或使用 kill=true 终止）`;
       }
 
-      const callSig = calls.map(callSignature).join("|");
+      const callSig = calls.map((call,i)=>callSignature(call)+
+        (novelNativeNav.has(i)?":"+shortHash(explicitNativeNavigationQuery(call.arguments||{})):"")).join("|");
       const outcomeSig = JSON.stringify(calls.map((c, i) => outcomeFingerprint(c, outcomes[i])));
       const errSig = errorOnlySignature(calls, outcomes);
       const hadError = calls.some((c, i) => isSubstantiveToolError(c, outcomes[i]));
@@ -1910,7 +2009,9 @@ export function createProgressWatchdog(opts: ProgressWatchdogOptions) {
     if (isBrowserToolName(call.name)) {
       let milestone = false;
       let weakProgress = false;
-      if (call.name === "browser_eval") {
+      const evalFailed = failedBrowserEval(call,outcome);
+      if (evalFailed && !hasBrowserEvalFeedback(call,v)) return { milestone:false, weakProgress:false, mutated:false };
+      if (call.name === "browser_eval" && !evalFailed) {
         const payload = v.value !== undefined ? v.value : v.result !== undefined ? v.result : v.text ?? null;
         const evalKey = `eval:${mutationEpoch}:${shortHash(
           stableLoopJson(
