@@ -2638,7 +2638,25 @@ export class Chrome {
           ![...this.observations.keys()].some(key => key.startsWith(owner + ":"));
         const action = initialNavigation ? "open" : args.action || "list";
         const withView = args.view !== false;
-        const viewOpts = { screenshot: withView && (!hooks?.inventory || args.view === true) };
+        // An explicit keyword on open/goto is a bounded native text search
+        // performed by the same post-navigation observer. Do not add a second
+        // view, change URL/focus, or reinterpret list's title/URL filter.
+        const navQuery = withView && (action === "goto" || (action === "open" && args.url)) &&
+          typeof args.query === "string" ? args.query.trim() : "";
+        const viewOpts = {
+          screenshot: withView && (!hooks?.inventory || args.view === true),
+          ...(navQuery ? { query: navQuery, scope: "all" } : {}),
+        };
+        const addNavigationView = async (out: Obj, tag: string, res: Obj) => {
+          if (res.view) {
+            Object.assign(out, await this.formatView(owner, tag, res.view, true, !navQuery));
+            if (navQuery && !out.queryText) {
+              // Legacy client: returned text is its ordinary unfiltered
+              // observation, not a successful keyword search.
+              out.queryText = { scope: "all", unsupported: true, scanLimited: true };
+            }
+          } else if (res.viewError) out.viewError = String(res.viewError);
+        };
         if (action === "list") {
           const pausedTag = this.humanControlledTabFor(owner);
           let waitedForHuman = false;
@@ -2733,8 +2751,7 @@ export class Chrome {
               : res.tabs;
             const tabs = await this.visibleTabs(owner, finalRawTabs, hooks) || [];
             const out: Obj = { tab: openedTag, tabs: compactBrowserTabs(tabs) };
-            if (res.view) Object.assign(out, await this.formatView(owner, openedTag, res.view, true));
-            else if (res.viewError) out.viewError = String(res.viewError);
+            await addNavigationView(out, openedTag, res);
             if (waitedForHuman) {
               out.pausedByHuman = true;
               out.humanOperatedNotice = "用户刚刚手动操作了浏览器并已退出操作，现已继续打开新标签页。";
@@ -2771,8 +2788,7 @@ export class Chrome {
           }
           this.activeTabs.set(owner, tag);
           const out: Obj = { tab: tag, tabs: compactBrowserTabs(tabs) };
-          if (res.view) Object.assign(out, await this.formatView(owner, tag, res.view, true));
-          else if (res.viewError) out.viewError = String(res.viewError);
+          await addNavigationView(out, tag, res);
           return out;
         });
       }

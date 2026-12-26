@@ -111,7 +111,18 @@ test("browser handoff marks native candidates and actual tool output, and never 
   const fakeQuery=page(15,"browser_eval",{text:exact,queryText:{scope:"all",scanLimited:false,outputLimited:false}});
   const oldQuery:Message={role:"assistant",seq:16,calls:[{id:"old-query",name:"browser_view",arguments:{tab:"T1",query:"价目页"}}]};
   const oldQueryView=page(17,"browser_view",{text:exact,hiddenText:"fixture not returned"},{callId:"old-query"});
+  const navCall:Message={role:"assistant",seq:18,calls:[
+    {id:"nav-query",name:"browser_tabs",arguments:{action:"goto",tab:"T1",url,query:"价目页"}},
+    {id:"nav-missing",name:"browser_tabs",arguments:{action:"open",url,query:"未匹配"}},
+    {id:"list-filter",name:"browser_tabs",arguments:{action:"list",query:"example.test"}},
+  ]};
+  const navQuery=page(19,"browser_tabs",{text:exact,queryText:{scope:"all",outputLimited:true,scanLimited:false,hiddenText:"fixture not returned"}},{callId:"nav-query"});
+  const navNoMatch=page(20,"browser_tabs",{text:"",queryText:{scope:"all",outputLimited:false,scanLimited:false,matchedBlocks:0},hiddenText:"fixture not returned"},{callId:"nav-missing"});
+  const navUnsupported=page(21,"browser_tabs",{text:"",queryText:{scope:"all",unsupported:true,scanLimited:true}});
+  const listFilter=page(22,"browser_tabs",{text:exact},{callId:"list-filter"});
   const checks=[
+    {id:"nav",status:"verified" as const,seq:19,evidence:exact},
+    {id:"nav-meta",status:"verified" as const,seq:19,evidence:"fixture not returned"},
     {id:"price",status:"verified" as const,seq:1,evidence:exact},
     {id:"long",status:"verified" as const,seq:1,evidence:long},
     {id:"unavailable",status:"verified" as const,seq:1,evidence:"not in the returned receipt"},
@@ -119,7 +130,7 @@ test("browser handoff marks native candidates and actual tool output, and never 
     {id:"bounded",status:"verified" as const,seq:11,evidence:exact},
     {id:"metadata",status:"verified" as const,seq:11,evidence:"fixture not returned"},
   ];
-  const rows=[native,output,missingIdentity,partial,sandbox,retired,replay,failed,secret,oldTruncated,boundedQuery,noMatch,disabled,unsupported,fakeQuery,oldQuery,oldQueryView];
+  const rows=[native,output,missingIdentity,partial,sandbox,retired,replay,failed,secret,oldTruncated,boundedQuery,noMatch,disabled,unsupported,fakeQuery,oldQuery,oldQueryView,navCall,navQuery,navNoMatch,navUnsupported,listFilter];
   const handoff=browserObservations(rows,stage,"套餐价格","基础档月付8元",checks);
   const bySeq=new Map(handoff.map(o=>[Number(o.ref.split("#")[1]),o]));
   const observed=bySeq.get(1)!;
@@ -154,6 +165,13 @@ test("browser handoff marks native candidates and actual tool output, and never 
   assert.equal(bySeq.get(14)?.sourceKind,"unclassified");
   assert.equal(bySeq.get(15)?.queryLimits,undefined);assert.equal(bySeq.get(15)?.sourceKind,"tool_output");
   assert.equal(bySeq.get(17)?.queryLimits,undefined);assert.equal(bySeq.get(17)?.excerpt,exact);
+  assert.equal(bySeq.get(19)?.sourceKind,"native_page_candidate");assert.equal(bySeq.get(19)?.excerpt,exact);
+  assert.deepEqual(bySeq.get(19)?.queryLimits,{scope:"all",scanLimited:false,outputLimited:true});
+  assert.deepEqual(bySeq.get(19)?.checks,[{id:"nav",quote:exact},{id:"nav-meta",quoteUnavailable:true}]);
+  assert.equal(bySeq.get(20)?.sourceKind,"unclassified");assert.equal(bySeq.get(20)?.excerpt,"");
+  assert.deepEqual(bySeq.get(20)?.queryLimits,{scope:"all",scanLimited:false,outputLimited:false});
+  assert.deepEqual(bySeq.get(21)?.queryLimits,{scope:"all",scanLimited:true,unsupported:true});
+  assert.equal(bySeq.get(22)?.queryLimits,undefined,"list retains title/URL filtering");
   for(const n of [6,7,8,9])assert(!bySeq.has(n),"retired/replayed/failed/private reference must not be exposed");
 });
 
