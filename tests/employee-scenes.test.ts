@@ -1177,6 +1177,79 @@ test("browser_agent loop guard trips after repeated stale navigation without sho
   } finally { await engine.close(); await store.close(); }
 });
 
+test("actual Engine browser stage limits structured eval failures but completes distinct native query receipts", async () => {
+  for (const mode of ["failed-eval","native-query","invalid-query-cycle"] as const) {
+    const {store,engine,manual}=await fixture();
+    let main=0,expert=0,browserCalls=0,stageId="";
+    const url="https://example.test/pricing";
+    const queries=["plans","billing","limits","renewal","discount","quota"];
+    (engine as any).chromeFor=async()=>({execute:async(_owner:string,_cwd:string,args:any)=>{
+      browserCalls++;
+      if(mode==="failed-eval"){
+        assert.equal(args.operation,"browser_eval");
+        return {tab:"T1",ok:false,error:"ReferenceError: missing is not defined"};
+      }
+      if(mode==="invalid-query-cycle"){
+        if(args.operation==="browser_act")return {tab:"T1",url,ok:true,text:"unchanged"};
+        assert.equal(args.operation,"browser_tabs");
+        return {tab:"T1",url,snapshotId:"missing-"+browserCalls,text:"",
+          queryText:{scope:"all",matchedBlocks:0,returnedBlocks:0,scanLimited:false,outputLimited:false}};
+      }
+      assert.equal(args.operation,"browser_tabs");
+      assert.equal(args.url,url);
+      return {tab:"T1",snapshotId:"native-"+browserCalls,url,text:args.query+" actual terms",
+        queryText:{scope:"all",matchedBlocks:1,returnedBlocks:1,scanLimited:false,outputLimited:false}};
+    }});
+    engine.providers.chat=async(model,_sys,messages,_defs,_sig,_emit,sessionId)=>{
+      if(model.selection==="p/light"){
+        main++;
+        if(main===1)return call("browser","browser_agent",{task:"检查目标网页词条"});
+        if(main===2){
+          const receipt=parseToolJson(messages.findLast(m=>m.role==="tool"&&m.callId==="browser")!.text!);
+          assert.equal(receipt.status,mode==="native-query"?"completed":"blocked");
+          assert.equal(!!receipt.circuitBroken,mode!=="native-query");
+          return budget();
+        }
+        return finish();
+      }
+      expert++;stageId=sessionId!;
+      if(mode==="failed-eval"){
+        if(expert<=4)return call("ev"+expert,"browser_eval",{tab:"T1",code:"badScript"+expert});
+        assert.equal(expert,5);
+        assert.match(JSON.stringify(messages),/连续 4 轮触发相同工具错误/);
+        return {role:"assistant",text:"[BLOCKED] 脚本失败，无法确认原文。"};
+      }
+      if(mode==="invalid-query-cycle"){
+        if(expert<=6)return expert%2===1
+          ?call("nav"+expert,"browser_tabs",{action:"goto",tab:"T1",url,query:"missing"+expert})
+          :call("click"+expert,"browser_act",{tab:"T1",steps:[{op:"click",id:1}]});
+        assert.equal(expert,7);
+        assert.match(JSON.stringify(messages),/陷入 2 步循环重复操作/);
+        return {role:"assistant",text:"[BLOCKED] 重复无匹配查询与点击没有新进展。"};
+      }
+      if(expert<=queries.length)return call("nav"+expert,"browser_tabs",{action:expert===1?"open":"goto",url,
+        ...(expert>1?{tab:"T1"}:{}),query:queries[expert-1]});
+      assert.equal(expert,queries.length+1);
+      assert(!JSON.stringify(messages).includes("[宿主熔断]"));
+      return {role:"assistant",text:"已核实六项原文。"};
+    };
+    try{
+      await manual("仅核实词条");
+      assert.equal(browserCalls,mode==="failed-eval"?4:6);
+      assert.equal(expert,browserCalls+1);
+      const receipts=(await store.messages(stageId)).filter(m=>m.role==="tool"&&
+        (mode==="failed-eval"?m.name==="browser_eval":
+          mode==="native-query"?m.name==="browser_tabs":["browser_tabs","browser_act"].includes(m.name||"")));
+      assert.equal(receipts.length,browserCalls);
+      if(mode==="failed-eval")for(const row of receipts){
+        // Guard changes must not mutate the original stored tool outcome.
+        assert.equal(parseToolJson(row.text!).ok,false);
+        assert(!row.error);
+      }
+    }finally{await engine.close();await store.close();}
+  }
+});
+
 test("code_agent loop guard trips on repeated identical failing tool calls and forces [BLOCKED] wrap-up", async () => {
   const { store, engine, manual } = await fixture(true, ["p/code"]);
   let coordTurn = 0, codeTurn = 0;

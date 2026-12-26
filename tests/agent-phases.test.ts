@@ -282,6 +282,165 @@ test('createBrowserLoopGuard trips on stale navigation cycles, reloads, and wait
   assert.match(String(frozenViewGuard.observe([{ name: 'browser_view', arguments: { tab: 'C1', screenshot: false } }], [{ value: { url: 'https://example.test/app', text: 'same' } }])), /结果无变化/);
 });
 
+test('outer browser_eval failure is not a milestone; existing error limit allows correction, and real feedback stays usable', () => {
+  const guard=createBrowserLoopGuard(4),dog=createProgressWatchdog({role:'browser_agent',nudgeAfter:3,breakAfterNudge:2,maxDurationMs:0,maxTokens:0});
+  for(let i=0;i<4;i++){
+    const calls=[{name:'browser_eval',arguments:{code:'badScript'+i}}];
+    const output=[{value:{tab:'T1',ok:false,error:'ReferenceError: missing is not defined'}}];
+    const reason=guard.observe(calls,output);
+    if(i<3)assert.equal(reason,null);
+    else assert.match(String(reason),/连续 4 轮触发相同工具错误/);
+    const verdict=dog.observe(calls,output);
+    assert.equal(dog.snapshot().turnWindow.at(-1)?.milestone,false);
+    assert.equal(dog.snapshot().noProgressTurns,i+1);
+    if(i===2)assert.equal(verdict.action,'nudge');
+  }
+  const recover=createBrowserLoopGuard(4),healthy=createProgressWatchdog({role:'browser_agent',nudgeAfter:3,breakAfterNudge:2,maxDurationMs:0,maxTokens:0});
+  const failed={value:{tab:'T1',ok:false,error:'ReferenceError: missing is not defined'}};
+  const broken={name:'browser_eval',arguments:{code:'bad'}},good={name:'browser_eval',arguments:{code:'({ok:false,meaningful:"a legitimate result"})'}};
+  for(let i=0;i<3;i++){assert.equal(recover.observe([broken],[failed]),null);healthy.observe([broken],[failed]);}
+  // User-script nested false is data, not the worker's failure envelope.
+  const nested={value:{tab:'T1',ok:true,value:{ok:false,meaningful:'a legitimate result'}}};
+  assert.equal(recover.observe([good],[nested]),null);healthy.observe([good],[nested]);
+  assert.equal(healthy.snapshot().noProgressTurns,0);
+  assert.equal(healthy.snapshot().turnWindow.at(-1)?.milestone,true);
+  assert.equal(recover.observe([broken],[failed]),null);
+  for(let i=0;i<6;i++){
+    const next={name:'browser_eval',arguments:{code:'readSuccessful'+i}};
+    const result={value:{tab:'T1',ok:true,value:'fresh result '+i}};
+    assert.equal(recover.observe([next],[result]),null);
+    assert.equal(healthy.observe([next],[result]).action,'ok');
+    assert.equal(healthy.snapshot().turnWindow.at(-1)?.milestone,true);
+  }
+  // A failed script is not interaction progress that resets stale navigations.
+  const stale=createBrowserLoopGuard(4);
+  const nav={name:'browser_tabs',arguments:{action:'goto',url:'https://example.test/a'}};
+  for(let i=0;i<3;i++)assert.equal(stale.observe([nav],[{value:{url:nav.arguments.url}}]),null);
+  assert.equal(stale.observe([broken],[failed]),null);
+  assert.match(String(stale.observe([nav],[{value:{url:nav.arguments.url}}])),/重复导航/);
+  // A separately requested, genuinely successful native feedback can still
+  // produce new browser state. Script failure itself gets no eval milestone.
+  const feedback=createProgressWatchdog({role:'browser_agent',nudgeAfter:3,breakAfterNudge:2,maxDurationMs:0,maxTokens:0});
+  const view=(code:string)=>({name:'browser_eval',arguments:{code,view:true}});
+  const state={value:{tab:'T1',ok:false,error:'ReferenceError',snapshotId:'new',url:'https://example.test/a',text:'Actual returned page content'}};
+  feedback.observe([view('bad1')],[state]);
+  assert.equal(feedback.snapshot().turnWindow.at(-1)?.milestone,true);
+  assert(!feedback.snapshot().seenTargets.some(key=>key.startsWith('eval:')));
+  feedback.observe([view('bad2')],[{value:{...state.value,snapshotId:'new2'}}]);
+  assert.equal(feedback.snapshot().turnWindow.at(-1)?.progressed,false);
+  const notRequested=createProgressWatchdog({role:'browser_agent',maxDurationMs:0,maxTokens:0});
+  notRequested.observe([broken],[state]);
+  assert.equal(notRequested.snapshot().turnWindow.at(-1)?.progressed,false);
+  const partialAct=createProgressWatchdog({role:'browser_agent',maxDurationMs:0,maxTokens:0});
+  partialAct.observe([{name:'browser_act',arguments:{steps:[{op:'click',id:1},{op:'click',id:2}]}}],
+    [{value:{tab:'T1',url:'https://example.test/a',snapshotId:'act-snap',ok:false,completed:1,text:'Actually changed first input state'}}]);
+  assert.equal(partialAct.snapshot().turnWindow.at(-1)?.progressed,true,'separately defined action partial progress remains unchanged');
+});
+
+test('same-URL native navigation only exempts distinct queries with genuinely new returned lines', () => {
+  const url='https://example.test/pricing',query=(q:string)=>({name:'browser_tabs',arguments:{action:'goto',url,tab:'T1',query:q}});
+  const reply=(text:string,extra:Record<string,any>={}):{value:Record<string,any>}=>({value:{tab:'T1',snapshotId:'snap',url,text,
+    queryText:{scope:'all',matchedBlocks:1,returnedBlocks:1,scanLimited:false,outputLimited:false},...extra}});
+  const valid=createBrowserLoopGuard(4);
+  for(const q of ['plans','billing','limits','renewal','discount','quota']){
+    assert.equal(valid.observe([query(q)],[reply(q+' actual terms')]),null);
+  }
+  // Persist only hashes and preserve novelty across resume/checkpoints.
+  const persisted=valid.snapshot();assert.equal(persisted.nativeQueryKeys?.length,6);
+  assert.equal(persisted.nativeQueryLineKeys?.length,6);
+  assert(persisted.nativeQueryKeys?.every(k=>/^[a-f0-9]{16}$/.test(k)));
+  const resumed=createBrowserLoopGuard(4,persisted);
+  for(let i=0;i<3;i++)assert.equal(resumed.observe([query('plans')],[reply('plans actual terms')]),null);
+  assert.match(String(resumed.observe([query('plans')],[reply('plans actual terms')])),/重复导航/);
+
+  // Varying a keyword while returning the very same line is not progress.
+  const repeated=createBrowserLoopGuard(4),same='a b c d e are all on the same line';
+  assert.equal(repeated.observe([query('a')],[reply(same)]),null);
+  for(const q of ['b','c','d'])assert.equal(repeated.observe([query(q)],[reply(same)]),null);
+  assert.match(String(repeated.observe([query('e')],[reply(same)])),/重复导航/);
+  // Earlier browser_view observations also prevent rebranding old text.
+  const oldView=createBrowserLoopGuard(4);
+  assert.equal(oldView.observe([{name:'browser_view',arguments:{query:'a',scope:'all'}}],[reply(same)]),null);
+  for(const q of ['b','c','d'])assert.equal(oldView.observe([query(q)],[reply(same)]),null);
+  assert.match(String(oldView.observe([query('e')],[reply(same)])),/重复导航/);
+  // No match, unsupported or unbound results, view-disabled and redirects
+  // must preserve the old protection even when query arguments differ.
+  for(const mode of ['unsupported','no-match','bad-url','no-view','metadata-only','missing-snapshot','loading','failure','not-native-scope','aborted','wrong-tab']){
+    const g=createBrowserLoopGuard(4);
+    for(let i=0;i<4;i++){
+      const q='term'+i,c=query(q);
+      let r=reply(q+' actual terms');
+      if(mode==='unsupported')r.value.queryText={...r.value.queryText,unsupported:true};
+      if(mode==='no-match')r.value.queryText={...r.value.queryText,matchedBlocks:0,returnedBlocks:0};
+      if(mode==='bad-url')r.value.url='https://example.test/login';
+      if(mode==='no-view')(c.arguments as any).view=false;
+      if(mode==='metadata-only')r.value.text='unrelated';
+      if(mode==='missing-snapshot')r.value.snapshotId='';
+      if(mode==='loading')r.value.loadingHint='loading';
+      if(mode==='failure')r.value.ok=false;
+      if(mode==='not-native-scope')r.value.queryText={...r.value.queryText,scope:'viewport'};
+      if(mode==='aborted')r.value.executed=false;
+      if(mode==='wrong-tab')r.value.tab='T2';
+      const reason=g.observe([c],[r]);
+      if(i<3)assert.equal(reason,null,mode);else assert.match(String(reason),/重复导航/,mode);
+    }
+  }
+  // Repeated same query is not a loophole even if the page changes.
+  const sameQuery=createBrowserLoopGuard(4);
+  for(let i=0;i<4;i++)assert.equal(sameQuery.observe([query('plans')],[reply('plans actual terms '+i)]),null);
+  assert.match(String(sameQuery.observe([query('plans')],[reply('plans actual terms 4')])),/重复导航/);
+  // Native passive observation of evolving same-query page state remains
+  // allowed by the existing passive-view progress rules; repeated reloads
+  // are not the same as passive reads and deliberately stay guarded.
+  const passive=createBrowserLoopGuard(4);
+  for(let i=0;i<30;i++)assert.equal(passive.observe([{name:'browser_view',arguments:{query:'plans',scope:'all',screenshot:false}}],
+    [reply('plans changing state '+i)]),null);
+});
+
+test('invalid or repeated native query churn cannot evade existing alternating browser cycles', () => {
+  const url='https://example.test/pricing';
+  const same='a b c d e f g h i j k l m n o p';
+  for(const other of ['click','eval'])for(const mode of ['no-match','legacy','same-text','failed']){
+    const guard=createBrowserLoopGuard(4);
+    let reason:string|null=null,turns=0;
+    for(let i=0;i<12&&!reason;i++){
+      const q=mode==='same-text'?String.fromCharCode(97+i):'missing'+i;
+      const result={tab:'T1',url,snapshotId:'s'+i,text:mode==='same-text'?same:'',
+        queryText:{scope:'all',matchedBlocks:mode==='same-text'?1:0,returnedBlocks:mode==='same-text'?1:0,scanLimited:false,outputLimited:false,...(mode==='legacy'?{unsupported:true}:{}),}};
+      turns++;reason=guard.observe([{name:'browser_tabs',arguments:{action:'goto',url,tab:'T1',query:q}}],
+        [mode==='failed'?{value:{...result,ok:false},error:true}:{value:result}]);
+      if(reason)break;
+      const action=other==='click'?{name:'browser_act',arguments:{tab:'T1',steps:[{op:'click',id:1}]}}:
+        {name:'browser_eval',arguments:{tab:'T1',code:'document.title'}};
+      const feedback=other==='click'?{value:{tab:'T1',url,ok:true,text:'unchanged'}}:{value:{tab:'T1',ok:true,value:'unchanged'}};
+      turns++;reason=guard.observe([action],[feedback]);
+    }
+    assert.match(String(reason),/陷入 2 步循环重复操作/,mode+' '+other);
+    assert(turns<=(mode==='same-text'?8:6),mode+' '+other+' turns='+turns);
+  }
+  // Do not grant an unrelated query the novelty of a sibling in the same
+  // tool batch. The history's exact signature must identify only its index.
+  const guard=createBrowserLoopGuard(4);
+  const call=(q:string)=>({name:'browser_tabs',arguments:{action:'goto',url,tab:'T1',query:q}});
+  const meta={scope:'all',matchedBlocks:1,returnedBlocks:1};
+  guard.observe([call('new'),call('missing')],[
+    {value:{tab:'T1',url,snapshotId:'first',text:'new distinct actual line',queryText:meta}},
+    {value:{tab:'T1',url,snapshotId:'second',text:'',queryText:{...meta,matchedBlocks:0,returnedBlocks:0}}},
+  ]);
+  const signatures=guard.snapshot().history.at(-1)!.callSig.split('|');
+  assert.match(signatures[0],/:([a-f0-9]{16})$/);
+  assert.equal(signatures[1],'browser_tabs:goto:'+url);
+  const wrongView=createBrowserLoopGuard(4);
+  wrongView.observe([{name:'browser_view',arguments:{tab:'T1',scope:'all',query:'new'}}],
+    [{value:{tab:'T2',url,snapshotId:'wrong',text:'new distinct actual line',queryText:meta}}]);
+  assert.equal(wrongView.snapshot().nativeQueryKeys,undefined);
+  // open's returned tab is assigned by the host and need not match a stale
+  // optional tab argument; its actual query result is still useful.
+  wrongView.observe([{name:'browser_tabs',arguments:{action:'open',url,tab:'T1',query:'new'}}],
+    [{value:{tab:'T2',url,snapshotId:'opened',text:'new distinct actual line',queryText:meta}}]);
+  assert.equal(wrongView.snapshot().nativeQueryKeys?.length,1);
+});
+
 test('createToolLoopGuard catches goto+click cycles, non-nav periodic loops, repeated errors, and supports reset', () => {
   // 1. Period-2 goto -> click -> goto -> click bypasses staleNavCounts.clear() but is caught by periodic cycle detector.
   const gotoClick = createBrowserLoopGuard(4);
