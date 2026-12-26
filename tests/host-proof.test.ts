@@ -420,3 +420,34 @@ test("coverage metrics and provenance freeze with the selected version, never in
     assert.ok(!JSON.stringify(view2.hostAcceptance).includes("synthetic result"));
   }finally{await store.close();}
 });
+
+test("typed process result is a human-readable frozen fact, never inferred from command output",async()=>{
+  const store=await Store.open(":memory:");
+  try{
+    const {root,task}=await fixture(store),scope={workspace:"fixture-scope",cwd:"fixture-scope",assigned:true,windows:false};
+    async function add(name:string,id:string,args:Record<string,unknown>,text:string,commandReceipt?:Message["commandReceipt"],error=false){
+      await store.append(root.id,{role:"assistant",calls:[{name,id,arguments:args}]});
+      const row=await store.append(root.id,{role:"tool",name,callId:id,text,...(commandReceipt&&{commandReceipt}),...(error&&{error:true})});
+      return {ref:"main#"+row.seq,tool:name,ok:!error,result:text} satisfies Proof;
+    }
+    const launch=await add("bash","launch",{command:"node synthetic-check",background:true},"started",{scope,identity:"fixture-job",job:7,running:true});
+    const result=await add("bash_poll","poll",{job_id:7},"done",{scope,identity:"fixture-job",job:7,exit:0});
+    const failure=await add("bash","fail",{command:"node synthetic-failure"},"failed",{scope,exit:3},true);
+    const fake=await add("bash","fake",{command:"echo exit=0"},"exit=0");
+    const proof=await build(store,root,task,[launch,result,failure,fake]);assert.ok(proof);
+    const current=projectHostCausalIndex(proof)!;
+    const running=current.events.find(e=>e.processResult?.kind==="running");
+    const completed=current.events.find(e=>e.relation==="job_completed");
+    assert.ok(running&&completed);assert.deepEqual(completed.after,{id:running.id});assert.deepEqual(completed.processResult,{kind:"exit",code:0});
+    assert.ok(current.events.some(e=>e.state==="failure"&&e.processResult?.kind==="exit"&&e.processResult.code===3));
+    assert.equal(current.events.at(-1)!.processResult,undefined);
+    const old=structuredClone(proof);for(const b of old.sources)if(b.causal)delete b.causal.processResult;
+    const {digest:_,...acceptance}=old.acceptance;old.acceptance.digest=partialDigest({...old,acceptance});
+    const v1=await publish(store,task,old),v2=await publish(store,task,proof);
+    const selected1=await readDeliveryVersion(store,"e",task,v1.id),selected2=await readDeliveryVersion(store,"e",task,v2.id);
+    assert.ok(selected1&&"hostCausalIndex" in selected1&&selected1.hostCausalIndex?.events.every(e=>e.processResult===undefined));
+    assert.ok(selected2&&"hostCausalIndex" in selected2);assert.deepEqual(selected2.hostCausalIndex,current);
+    assert.deepEqual((await readDeliveryVersion(store,"e",task,v1.id) as any).hostCausalIndex,selected1.hostCausalIndex);
+    assert.ok(!JSON.stringify(current).includes("fixture-job")&&!JSON.stringify(current).includes("fixture-scope"));
+  }finally{await store.close();}
+});

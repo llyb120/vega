@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import { createServer } from "vite";
 import vue from "@vitejs/plugin-vue";
 import { causalDisplay } from "../web/src/host-causal-display.js";
+import { hostProofDisplay } from "../web/src/host-proof-display.js";
 import { hostCoverageDisplay, hostDeliveryIssues } from "../web/src/host-coverage-display.js";
 import { browserFixtureResult } from "./browser-fixture-result";
 
@@ -108,6 +109,53 @@ test("concrete unresolved issues are exact frozen named requirements, not tools 
   assert.equal(hostDeliveryIssues({...acceptance,coverage:{issues:{total:0,items:[],omitted:0}},facts:acceptance.facts})!.items.length,0);
 });
 
+test("readable proof keeps exact named evidence and explicit relations together without deducing results from labels or order",()=>{
+  const acceptance={factsVersion:1,semantic:"not_performed",scope:"registered",requiredCount:4,
+    facts:[
+      {id:"price",requirementId:"r-price",label:"月付价格",state:"observed",evidenceState:"linked",proofRef:"same"},
+      {id:"promo",requirementId:"r-promo",label:"促销价格",state:"observed",evidenceState:"linked",proofRef:"same"},
+      {id:"unknown",requirementId:"r-unknown",label:"实际限额",state:"unknown",evidenceState:"unconfirmed",proofRef:"unknown-ref"},
+      {id:"closed",requirementId:"r-closed",label:"未公布窗口",state:"not_disclosed",evidenceState:"linked"},
+      {id:"tool",label:"not a business requirement",state:"failed",proofRef:"other"},
+    ]};
+  const display=hostCoverageDisplay(acceptance)!;
+  const sources=[
+    {factId:"price",source:"main",label:"公开资料",evidenceText:"基础款月付8元",hasExcerpt:true},
+    {factId:"promo",source:"main",label:"公开资料",evidenceText:"基础款月付8元",hasExcerpt:true},
+    {factId:"r-unknown",source:"main",evidenceText:"伪装匹配的需求 ID"},
+    {factId:"unknown",source:"expert",evidenceText:"未确认值不能成为证明"},
+    {factId:"closed",source:"expert",evidenceText:"来源明确未公开窗口"},
+    {factId:"missing",source:"main",evidenceText:"没有相应冻结事实"},
+  ];
+  const idx={version:1,completeness:"bounded",total:5,omitted:0,events:[
+    {id:"edit",label:"修改文件",source:"main",sourceGroup:"main",order:1,kind:"action",state:"observed_at"},
+    {id:"run",label:"发起检查",source:"main",sourceGroup:"main",order:2,kind:"process",state:"observed_at",relation:"check_launched_after_edit",after:{id:"edit"},proofRef:"same",processResult:{kind:"exit",code:0}},
+    {id:"read",label:"观察",source:"expert",sourceGroup:"other",order:2,kind:"observation",state:"observed_at",relation:"read_after_write",after:{id:"edit"},proofRef:"unknown-ref"},
+    {id:"lost",label:"检查",source:"main",sourceGroup:"main",order:3,kind:"process",state:"unknown",relation:"job_completed",after:{unavailable:true}},
+    {id:"plain",label:"仅是后续操作",source:"main",sourceGroup:"main",order:4,kind:"action",state:"observed_at"},
+  ]};
+  const v=hostProofDisplay(display,null,idx,sources);
+  assert.equal(v.cards.length,4);
+  assert.equal(v.cards[0].evidence,"基础款月付8元");
+  assert.equal(v.cards[0].evidenceQuote,true);
+  assert.equal(v.cards[1].evidenceQuote,false);
+  assert.match(v.cards[1].evidence,/同一条已列依据/);
+  assert.equal(v.cards[0].related.length,1);
+  assert.match(v.cards[0].related[0].limit,/不等于验证通过/);
+  assert.equal(v.cards[1].related.length,0);
+  assert.equal(v.cards[1].otherRelated,1);
+  assert(!v.cards[2].evidence.includes("未确认值")&&!v.cards[2].evidence.includes("伪装"));
+  assert.match(v.cards[2].finding,/不足以证明/);
+  assert.match(v.cards[3].limit,/不能推断实际数值/);
+  assert.equal(v.relationships.length,0);
+  assert.equal(v.relationCount,1);assert.equal(v.missingRelations,2);
+  assert(!JSON.stringify(v).includes("not a business requirement")&&!JSON.stringify(v).includes("没有相应冻结事实"));
+  const duplicate=hostProofDisplay(display,null,undefined,[sources[0],{...sources[0],evidenceText:"不同原文"}]);
+  assert.equal(duplicate.cards[0].evidenceQuote,false);
+  assert.match(duplicate.cards[0].evidence,/没有可直接展示的具体值/);
+  assert.equal(duplicate.relationCount,0);
+});
+
 test("real Chromium causal chain uses the selected frozen version, explicit relationships, and exact authorized evidence",{
   skip: process.env.VEGA_TEST_CHROME !== "1", timeout:90000,
 },async()=>{
@@ -115,11 +163,12 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
   const dir=await mkdtemp(join(temp,"host-causal-browser-"));
   const server=await createServer({configFile:false,root,plugins:[vue()],server:{host:"127.0.0.1",port:0,watch:null},logLevel:"error"});
   try {
-    await writeFile(join(dir,"index.html"),'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><div id="app"></div><div id="summary"></div><pre id="result">pending</pre><script type="module" src="./fixture.js"></script>');
+    await writeFile(join(dir,"index.html"),'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><div id="app"></div><div id="summary"></div><div id="task-report"></div><pre id="result">pending</pre><script type="module" src="./fixture.js"></script>');
     await writeFile(join(dir,"fixture.js"),String.raw`
       import {createApp,h,nextTick,ref,vaporInteropPlugin} from "vue";
       import DeliveryVersions from "/web/src/DeliveryVersions.vue";
       import HostAcceptancePanel from "/web/src/HostAcceptancePanel.vue";
+      import TaskDetail from "/web/src/TaskDetail.vue";
       import "/web/src/style.css";
       const result=document.querySelector("#result"), errors=[];
       const check=(ok,msg)=>{if(!ok)throw Error(msg)};
@@ -134,8 +183,8 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         counts:{pending:1,observed:6,condition_met:4,failed:4,unknown:3,waived:0,not_disclosed:2},
         coverage:{version:1,denominator:20,evidenceCount:12,programVerifiedCount:4,investigatedCount:16,notDisclosedCount:2,issues:{total:12,items:allIssues.slice(0,8),omitted:4,unnamedCount:0}},
         facts:[
-          {id:"req",requirementId:"r1",label:"已有确定性检查",state:"condition_met",proofRef:proofOne,availability:"captured",requirementSource:"user_explicit",evidenceState:"linked",investigated:true},
-          {id:"negative",requirementId:"r2",label:"有明确来源的未公开材料",state:"not_disclosed",availability:"sensitive_omitted",requirementSource:"model_registered",evidenceState:"linked",investigated:true},
+          {id:"req",requirementId:"r1",label:"核查基础款月付价格",state:"condition_met",proofRef:proofOne,availability:"captured",requirementSource:"user_explicit",evidenceState:"linked",investigated:true},
+          {id:"negative",requirementId:"r2",label:"有明确来源的未公开材料",state:"not_disclosed",availability:"captured",requirementSource:"model_registered",evidenceState:"linked",investigated:true},
           {id:"unknown-req",requirementId:"r3",label:"另一个待确认需求",state:"unknown",evidenceState:"unconfirmed",investigated:true},
           {id:"fact",label:"真实操作回执",state:"observed",proofRef:proofOne,availability:"captured"},
           {id:"failed-execution",label:"无关工具失败",state:"failed",availability:"inline"},
@@ -148,18 +197,20 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
       const v2={id:"two",number:2,at:2,status:"host_checked",revisionFamily:"same-family",hostAcceptance:unknown};
       const legacy={id:"legacy",number:1,at:0,status:"final"};
       const node=(id,label,source,sourceGroup,order,kind,state,extra={})=>({id,label,source,sourceGroup,order,kind,state,...extra});
-      const first={version:1,completeness:"bounded",total:9,omitted:3,events:[
+      const first={version:1,completeness:"bounded",total:11,omitted:3,events:[
         node("read","V1 文件读取", "main","opaque-main",2,"observation","observed_at",{relation:"read_after_write",after:{id:"write"},proofRef:proofOne}),
         node("write","V1 写入", "main","opaque-main",1,"action","invalidated",{invalidatedBy:{id:"change"}}),
         node("change","V1 后续修改", "main","opaque-main",3,"action","observed_at"),
         node("failed","V1 作业未完成", "expert","opaque-e1",1,"process","failure",{relation:"job_completed",after:{unavailable:true},proofRef:outsider}),
         node("unknown","V1 待确认材料 "+"longname".repeat(40), "expert","opaque-e1",2,"observation","unknown",{relation:"same_tab_observed_later",after:{id:"write"}}),
         node("invalid","V1 失效原因不明", "expert","opaque-e2",1,"observation","invalidated"),
+        node("edit-test","修改实现","main","opaque-test",1,"action","observed_at"),
+        node("run-test","测试进程","main","opaque-test",2,"process","observed_at",{relation:"check_launched_after_edit",after:{id:"edit-test"},processResult:{kind:"exit",code:0}}),
       ]};
       const second={version:1,completeness:"recorded_subset",total:null,omitted:null,events:[
         node("read","V2 独立观察", "main","opaque-v2",1,"observation","unknown",{proofRef:proofTwo,relation:"check_launched_after_edit",after:{id:"CAP_NOT_RETAINED"}})
       ]};
-      let holdProof,holdVersion,releaseProof,releaseVersion;
+      let holdProof,holdVersion,releaseProof,releaseVersion,wrongDigest,noIndex;
       const requests=[],group=ref(undefined);
       const api=async(path,method="GET",_args,opts)=>{
         requests.push(path);check(method==="GET","causal viewer mutated task");
@@ -168,7 +219,7 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         if(path.includes("/proof?")){
           if(group.value)throw Error("readonly shared viewer");
           if(path.includes("/one/proof?ref="+proofOne)){
-            return path.endsWith("offset=0")?{result:"V1_ORIGINAL",next:11}: {result:"_PAGE2"};
+            return path.endsWith("offset=0")?{result:"V1_ORIGINAL",next:11,requirementExcerpts:[{factId:"req",text:"基础款月付8元"}]}: {result:"_PAGE2"};
           }
           if(path.includes("/two/proof?ref="+proofTwo)){
             if(holdProof)await new Promise(r=>releaseProof=r);
@@ -176,7 +227,10 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
           }
           throw Error("ungranted proof requested");
         }
-        if(path===prefix+"one")return {id:"one",text:"V1 精确正文",hostAcceptance:v1.hostAcceptance,hostCausalIndex:first,hostCoverageIssues:{total:12,items:allIssues,omitted:0,unnamedCount:0}};
+        if(path===prefix+"one")return {id:"one",text:"V1 精确正文\n基础款月付8元\n官方明确未公开额度窗口",hostAcceptance:wrongDigest?v2.hostAcceptance:v1.hostAcceptance,hostCausalIndex:noIndex?undefined:wrongDigest?second:first,hostRequirementSources:[
+          {factId:"req",source:"main",label:"读取公开资料",hasExcerpt:true,evidenceText:"基础款月付8元"},
+          {factId:"negative",source:"expert",label:"公开来源",evidenceText:"官方明确未公开额度窗口"}
+        ],hostCoverageIssues:{total:12,items:allIssues,omitted:0,unnamedCount:0}};
         if(path===prefix+"two"){
           if(holdVersion)await new Promise(r=>releaseVersion=r);
           return {id:"two",text:"V2 精确正文",hostAcceptance:v2.hostAcceptance,hostCausalIndex:second};
@@ -193,9 +247,10 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
       const rowByIndex=index=>document.querySelectorAll("#app .version-entry")[index];
       // Version list is newest first, with the independent legacy row last.
       const versionRow=id=>rowByIndex(id==="two"?0:id==="one"?1:2);
-      function button(root,label){return [...root.querySelectorAll("button")].find(b=>b.textContent.trim()===label)}
+      function button(root,label){return [...root.querySelectorAll("button")].find(b=>b.textContent.trim()===label||b.getAttribute("aria-label")===label)}
       async function openVersion(id){const r=versionRow(id),b=button(r,"查看正文");check(b,"version row not available "+id);b.click();await settle();return r}
-      async function graphOf(r){const graph=r.querySelector(".host-causal-index");check(graph,"exact selected graph absent");if(!graph.open){graph.querySelector("summary").click();await settle();}return graph}
+      async function openTechnical(r){const technical=r.querySelector(".proof-technical");check(technical,"technical detail absent");if(!technical.open){technical.querySelector("summary").click();await settle();}return technical}
+      async function graphOf(r){const technical=await openTechnical(r);const graph=technical.querySelector(".host-causal-index");check(graph,"exact selected graph absent");if(!graph.open){graph.querySelector("summary").click();await settle();}return graph}
       async function factsOf(r){const panel=r.querySelector(".host-facts");check(panel,"selected version facts absent");if(!panel.open){panel.querySelector("summary").click();await settle();}return panel}
       function metric(panel,key){return panel.querySelector('[data-rate="'+key+'"]')}
       function checkCoverageWidths(panel){for(const el of [panel,...panel.querySelectorAll(".host-fact-section,.coverage-rates,.coverage-rate,.fact-list,.fact-row")])check(el.scrollWidth<=el.clientWidth+2,"coverage overflow "+el.className+" "+innerWidth)}
@@ -209,28 +264,37 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         check(metric(panel,"verified").textContent.includes("20%")&&metric(panel,"verified").textContent.includes("4 / 20"),"program verification conflated with evidence");
         check(panel.textContent.includes("不是全部潜在要求")&&panel.textContent.includes("已调查 16 / 20 项")&&panel.textContent.includes("遗漏数量不等于未覆盖需求数"),"misleading scope or omission");
         const requirement=panel.querySelector(".host-requirements"),execution=panel.querySelector(".host-execution");
-        check(requirement.textContent.includes("明确未公开")&&requirement.textContent.includes("用户明确要求")&&requirement.textContent.includes("执行方登记")&&requirement.textContent.includes("结果证据待确认"),"missing requirement provenance/negative/unknown");
+        const provenance=panel.querySelector(".proof-provenance");
+        check(requirement.textContent.includes("明确未公开")&&requirement.textContent.includes("尚未证明"),"missing negative or unknown requirement state");
+        check(provenance && !provenance.open && provenance.textContent.includes("用户明确要求")&&provenance.textContent.includes("执行方登记")&&provenance.textContent.includes("结果证据待确认"),"missing requirement provenance in secondary disclosure");
+        check(!requirement.textContent.includes("执行方登记")&&!requirement.textContent.includes("能确认什么"),"repeated metadata or section prompts crowded the main explanation");
         check(!requirement.textContent.includes("无关工具失败")&&execution.textContent.includes("无关工具失败")&&execution.textContent.includes("操作失败 / 未完成"),"tool failure counted as requirement failure");
         check(!execution.textContent.includes("确定性条件满足")&&!execution.querySelector(".coverage-rate"),"execution shows a coverage metric");
-        const issueList=requirement.querySelector(".requirement-issues");check(issueList,"version detail issues missing");
+        check(!panel.querySelector(".proof-technical").open&&!panel.querySelector(".coverage-stats").open,"technical logs or statistics crowded the default explanation");
+        const primary=requirement.querySelector(".proof-conclusion-list");
+        check(primary.textContent.includes("基础款月付8元")&&primary.textContent.includes("官方明确未公开额度窗口")&&primary.textContent.includes("不能推断实际数值")&&primary.querySelector(".proof-relation"),"readable requirement fact and meaning/limit not combined");
+        check(panel.querySelector(".proof-related").textContent.includes("修改后发起了检查")&&panel.querySelector(".proof-related").textContent.includes("进程退出码 0")&&panel.querySelector(".proof-related").textContent.includes("不等于验证通过"),"typed actual process relation not human-readable");
+        panel.querySelector(".coverage-stats summary").click();await settle();
+        const issueList=panel.querySelector(".requirement-issues");check(issueList,"version detail issues missing");
         issueList.querySelector("summary").click();await settle();
         check(issueList.querySelectorAll("li").length===8&&!issueList.textContent.includes("完整冻结缺口 9"),"initial exact list not bounded");
         check(issueList.querySelector("button"),"omitted actual issues cannot be expanded");
         issueList.querySelector("button").click();await settle();
         check(issueList.querySelectorAll("li").length===12&&issueList.textContent.includes("完整冻结缺口 9")&&!issueList.textContent.includes("无关工具失败"),"full exact issue list not exposed or tool noise included");
         button(requirement,"查看原始回执").click();await settle();
-        check(requirement.textContent.includes("V1_ORIGINAL")&&!execution.textContent.includes("V1_ORIGINAL"),"duplicate proof fragment crossed grouped facts");
+        check(requirement.textContent.includes("V1_ORIGINAL")&&!execution.textContent.includes("V1_ORIGINAL")&&requirement.querySelector(".proof-original-excerpt")?.textContent.includes("基础款月付8元")&&!requirement.querySelector(".raw-source").open,"exact short basis missing or raw receipt automatically expanded");
+        await openTechnical(panel);
         button(execution,"查看原始回执").click();await settle();
         check(!requirement.textContent.includes("V1_ORIGINAL")&&execution.textContent.includes("V1_ORIGINAL"),"source disclosure not scoped to its opened row");
         checkWidths(panel);checkCoverageWidths(panel);
         let graph=await graphOf(r);
         check(r.querySelector(".draft-preview")?.textContent.includes("V1 精确正文"),"wrong selected report");
-        check(graph.textContent.includes("本版留存 6 条")&&graph.textContent.includes("3 条未纳入本版"),"capped counts missing");
+        check(graph.textContent.includes("本版留存 8 条")&&graph.textContent.includes("3 条未纳入本版"),"capped counts missing");
         check(graph.textContent.includes("来源内先后不等于因果证明")&&graph.textContent.includes("不同来源不推断全局先后"),"sequence presented as causal proof");
         check(graph.textContent.includes("失败 / 未完成")&&graph.textContent.includes("已失效")&&graph.textContent.includes("待确认"),"missing event states");
         check(graph.textContent.includes("影响来源未确定")&&graph.textContent.includes("关联端点未留存或本版不可见"),"missing unknown/endpoints");
         check(!graph.textContent.includes("opaque-main")&&!graph.textContent.includes("CAP_NOT_RETAINED"),"raw hidden endpoint/scope shown");
-        check(graph.querySelectorAll(".causal-endpoint").length===2,"missing or cross-source target became a link");
+        check(graph.querySelectorAll(".causal-endpoint").length===3,"missing or cross-source target became a link");
         const main=graph.querySelector(".causal-source");
         check([...main.querySelectorAll(".causal-order")].map(x=>x.textContent.trim()).join(",")==="源内顺序 1,源内顺序 2,源内顺序 3","not explicit local order");
         const readRow=[...graph.querySelectorAll(".causal-event")].find(el=>el.textContent.includes("V1 文件读取"));
@@ -267,6 +331,62 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         check(graph.querySelector("[role=alert]")?.textContent.includes("当前无权查看")&&!graph.textContent.includes("V1_ORIGINAL"),"revoked/shared raw proof leaked");
         check(requests.at(-1).startsWith("/groups/g1/tasks/e1/t1/delivery-versions/one/proof?ref="+proofOne),"wrong shared proof route");
         checkWidths(graph);
+        // The user naturally opens TaskDetail's final report, not the
+        // artifacts tab. The entry must open the matching frozen graph
+        // inline, with one exact GET and no extra controls or task writes.
+        app.unmount();summaryApp.unmount();group.value=undefined;holdProof=false;holdVersion=false;
+        const report=version=>({id:"t1",title:"当前交付报告",text:"任务报告",createdAt:1,status:"done",deliveryQuality:"full",
+          deliveryReviewStatus:version?.hostAcceptance?"host_checked":undefined,
+          hostAcceptance:version?.hostAcceptance,deliveryVersions:[legacy,v1,v2],
+          result:version===v2?"V2 当前报告":"V1 当前报告",summary:version===v2?"V2 当前结论":"V1 当前结论",deliverable:"报告正文"});
+        const task=ref(report(v1));
+        const reportApp=createApp({render:()=>h(TaskDetail,{task:task.value,employeeId:"e1",groupId:group.value,api,readonly:!!group.value})});
+        reportApp.use(vaporInteropPlugin);reportApp.config.errorHandler=e=>errors.push(String(e));reportApp.mount("#task-report");
+        const taskRoot=document.querySelector("#task-report");
+        const entry=()=>taskRoot.querySelector(".result-head .report-causal-link");
+        const direct=()=>taskRoot.querySelector(".report-causal-panel");
+        const directGraph=()=>direct()?.querySelector(".host-causal-index");
+        async function openDirect(){check(entry()?.textContent.includes("查看本版因果链"),"missing direct entry next to final report");entry().click();await settle();}
+        const initialReads=requests.length;
+        await settle();check(entry()&&!directGraph()&&requests.length===initialReads,"graph fetched or mounted without explicit user click");
+        check(taskRoot.querySelector(".result-box").innerText.trim().startsWith("V1 当前结论"),"conclusion must remain first on final report");
+        await openDirect();graph=directGraph();
+        check(graph&&direct().querySelector(".host-facts")?.open&&!direct().querySelector(".proof-technical").open&&direct().querySelector(".proof-relation")?.getBoundingClientRect().width>0&&direct().textContent.includes("基础款月付8元"),"direct entry did not reveal the unified readable proof with the actual frozen value");
+        check(graph.textContent.includes("V1 文件读取")&&!graph.textContent.includes("V2 独立观察"),"direct entry used most recent version rather than visible report's frozen digest");
+        check(requests.length===initialReads+1&&requests.at(-1).endsWith("/t1/delivery-versions/one"),"not one exact-version GET");
+        check(taskRoot.querySelector("[role=tab][aria-selected=true]")?.textContent.trim()==="详情"&&!taskRoot.querySelector(".task-artifacts-pane"),"direct entry sent user to artifacts instead of the current report");
+        check(direct().querySelectorAll(".host-facts").length===1&&taskRoot.querySelectorAll(".host-facts").length===1,"duplicate acceptance panels in direct view");
+        check(entry().getAttribute("aria-expanded")==="true"&&document.getElementById(entry().getAttribute("aria-controls"))===direct(),"direct entry accessibility not bound");
+        await openTechnical(direct());graph.querySelector(".causal-proof").click();await settle();
+        check(graph.textContent.includes("V1_ORIGINAL")&&requests.at(-1).includes("/one/proof?ref="+proofOne),"direct graph raw read wrong owner/version");
+        checkWidths(graph);check(direct().scrollWidth<=direct().clientWidth+2,"direct report graph width overflow");
+        task.value=report(v2);await settle();
+        check(!directGraph()&&!taskRoot.textContent.includes("V1_ORIGINAL"),"version switch retained old graph or raw proof");
+        holdVersion=true;releaseVersion=undefined;await openDirect();
+        check(typeof releaseVersion==="function"&&requests.at(-1).endsWith("/two"),"direct V2 exact request not issued");
+        task.value=report(v1);await settle();await openDirect();graph=directGraph();
+        releaseVersion();await settle();holdVersion=false;
+        check(graph&&graph.textContent.includes("V1 文件读取")&&!direct().textContent.includes("V2 独立观察"),"late V2 version leaked into direct V1 view");
+        task.value=report(v2);await settle();await openDirect();graph=directGraph();
+        check(graph&&graph.textContent.includes("V2 独立观察")&&!graph.textContent.includes("V1 文件读取")&&direct().querySelector(".proof-related").textContent.includes("尚无可验证推导"),"V2 direct graph wrong or unrecorded proof fabricated");
+        await openTechnical(direct());checkWidths(graph);
+        task.value={...report(undefined),deliveryVersions:[legacy],result:"旧报告",summary:"旧版结论"};await settle();
+        let before=requests.length;await openDirect();
+        check(direct().textContent.includes("本版未留存可定位")&&!directGraph()&&requests.length===before,"legacy report inferred or requested a wrong version");
+        task.value={...report(v1),deliveryVersions:[v1,{...v1,id:"ambiguous",number:3}]};await settle();
+        before=requests.length;await openDirect();
+        check(direct().textContent.includes("无法确认当前报告对应的冻结版本")&&!directGraph()&&requests.length===before,"ambiguous duplicate digest guessed a version");
+        task.value=report(v1);await settle();wrongDigest=true;await openDirect();
+        check(!directGraph()&&direct().textContent.includes("与当前报告不符"),"mismatched response accepted as direct graph");
+        entry().click();await settle();wrongDigest=false;noIndex=true;await openDirect();
+        check(directGraph()&&direct().querySelector(".proof-related").textContent.includes("本版未留存")&&!directGraph().querySelector(".causal-event"),"exact version without index not honestly shown");
+        entry().click();await settle();noIndex=false;group.value="g1";await settle();await openDirect();graph=directGraph();
+        check(graph&&requests.at(-1)==="/groups/g1/tasks/e1/t1/delivery-versions/one","shared readonly direct view wrong route/blocked unnecessarily");
+        await openTechnical(direct());graph.querySelector(".causal-proof").click();await settle();
+        check(graph.querySelector("[role=alert]")?.textContent.includes("当前无权查看")&&!graph.textContent.includes("V1_ORIGINAL"),"shared direct raw proof leaked");
+        check(requests.at(-1).startsWith("/groups/g1/tasks/e1/t1/delivery-versions/one/proof?ref="+proofOne),"wrong shared direct proof route");
+        checkWidths(graph);check(taskRoot.scrollWidth<=taskRoot.clientWidth+2,"direct report layout overflow");
+        reportApp.unmount();
         check(innerWidth===Number(new URLSearchParams(location.search).get("width")),"wrong real viewport");
         result.textContent="PASS";
       }catch(error){result.textContent=error.stack||String(error)}

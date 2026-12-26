@@ -2,9 +2,10 @@
 import { computed, useId } from "vue";
 import Icon from "./Icon.vue";
 import { causalDisplay, causalKindLabels, causalStateLabels } from "./host-causal-display.js";
+import { hostProcessText } from "./host-proof-display.js";
 
 const props = defineProps({
-  index: Object, facts: Array, canRead: Boolean, selectedEvent: Number, busy: Boolean,
+  index: Object, facts: Array, canRead: Boolean, selectedEvent: Number, busy: Boolean, initiallyOpen: Boolean,
 });
 const emit = defineEmits(["read-proof"]);
 const display = computed(() => causalDisplay(props.index));
@@ -25,10 +26,10 @@ function readProof(event) {
 </script>
 
 <template>
-  <details class="host-causal-index" aria-label="本版因果链">
+  <details class="host-causal-index" aria-label="本版因果链" :open="initiallyOpen">
     <summary class="causal-heading">
       <Icon name="layers" :size="15" />
-      <strong>因果链</strong>
+      <strong>因果图明细</strong>
       <span v-if="display" class="causal-count">本版留存 {{ display.retained }} 条</span>
       <span v-else class="causal-count">本版未留存</span>
     </summary>
@@ -54,6 +55,7 @@ function readProof(event) {
               <strong class="causal-state">{{ causalStateLabels[event.state] }}</strong>
             </div>
             <p class="causal-label">{{ event.label }}</p>
+            <p v-if="hostProcessText(event.processResult)" class="causal-label">{{ hostProcessText(event.processResult) }}</p>
             <ul v-if="event.edges.length" class="causal-relations">
               <li v-for="edge in event.edges" :key="edge.kind" class="causal-relation">
                 <span class="relation-type">{{ edge.label }}：</span>

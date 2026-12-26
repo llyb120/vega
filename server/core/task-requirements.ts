@@ -515,7 +515,35 @@ function sourceMatches(item:RequirementItemV1,row:Readonly<Message>,rows:readonl
 /** This is an exact observation/field check, not independent semantic
  * verification of the returned data's external truth. */
 type PreparedReceipt=ReturnType<typeof sourceJSON>;
-function observationFromParsed(item:RequirementItemV1,row:Readonly<Message>,rows:readonly Readonly<Message>[],json:PreparedReceipt,origin?:ReturnType<typeof callOrigin>):HostRequirementState|undefined{
+// Presentation-only range of an already evaluated source. No raw text is
+// added to the manifest; the exact version/row and existing proof ACL govern
+// any later reading. Never cut a substantive statement to fit the budget.
+export type RequirementExcerptPointer={ref:string;format:"read"|"page"|"raw";start:number;chars:number;digest:string};
+const EXCERPT_MAX=320;
+function excerptPointer(ref:string,format:RequirementExcerptPointer["format"],text:string,start:number,chars:number):RequirementExcerptPointer|undefined{
+  if(!Number.isSafeInteger(start)||start<0||!Number.isSafeInteger(chars)||chars<1||chars>EXCERPT_MAX||start+chars>text.length)return;
+  const excerpt=text.slice(start,start+chars);
+  if(containsSensitiveEnvelope(excerpt)||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(excerpt))return;
+  return {ref,format,start,chars,digest:sha(excerpt)};
+}
+function statementPointer(receipt:ActualReceipt,statement:string){
+  const original=receipt.text;
+  if(!original||statement.length>EXCERPT_MAX)return;
+  const start=original.indexOf(statement);
+  if(start<0||original.indexOf(statement,start+1)>=0)return;
+  const format=receipt.row.name==="read"?"read":receipt.row.name==="browser_view"||receipt.row.name==="browser_act"?"page":"raw";
+  return excerptPointer(receipt.ref,format,original,start,statement.length);
+}
+export function requirementExcerptSource(row:Readonly<Message>,format:RequirementExcerptPointer["format"]){
+  if(format==="read"&&row.name==="read"||format==="page"&&(row.name==="browser_view"||row.name==="browser_act"))return observationText(row);
+  if(format==="raw"&&row.name!=="read"&&row.text&&row.text.length<=MAX_RECEIPT&&completeReceipt(row,row.text))return row.text;
+}
+export function exactRequirementExcerpt(text:string|undefined,pointer:Pick<RequirementExcerptPointer,"start"|"chars"|"digest">){
+  if(!text||!Number.isSafeInteger(pointer.start)||pointer.start<0||!Number.isSafeInteger(pointer.chars)||pointer.chars<1||pointer.chars>EXCERPT_MAX||pointer.start+pointer.chars>text.length)return;
+  const excerpt=text.slice(pointer.start,pointer.start+pointer.chars);
+  return sha(excerpt)===pointer.digest&&!containsSensitiveEnvelope(excerpt)&&!/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(excerpt)?excerpt:undefined;
+}
+function observationFromParsed(item:RequirementItemV1,row:Readonly<Message>,rows:readonly Readonly<Message>[],json:PreparedReceipt,origin?:ReturnType<typeof callOrigin>,observe?:(node:Node)=>void):HostRequirementState|undefined{
   if(item.kind==="clause"||!json||!sourceMatches(item,row,rows,json,origin))return;
   const matches=json.records.filter(n=>{
     const direct=scalar(prop(n,item.object.key),json.raw);
@@ -539,13 +567,24 @@ function observationFromParsed(item:RequirementItemV1,row:Readonly<Message>,rows
   // an arbitrary field in an opaque/snapshot-shaped payload was extracted.
   if(row.name==="browser_view"&&(!["url","title"].includes(item.object.key)||
     item.field&&!["url","title"].includes(item.field)||item.unit))return "unknown";
-  if(!item.field||!item.expected)return "observed";
+  const recordExcerpt=()=>{
+    const record=matches[0],relevant=new Set([item.object.key,item.field,item.unit?.key].filter(Boolean));
+    // Show only the chosen record's actual relevant fields. If additional
+    // fields make the whole record inappropriate, use the one exact field
+    // when it alone is sufficient; never display a misleading partial unit.
+    const node=record&&keys(record).every(k=>relevant.has(k))&&record.length<=EXCERPT_MAX?record:
+      !item.unit?record?.children?.find(c=>c.children?.[0]?.value===(item.field||item.object.key)):undefined;
+    if(node&&node.length<=EXCERPT_MAX)observe?.(node);
+  };
+  if(!item.field||!item.expected){recordExcerpt();return "observed";}
   const states=matches.map(n=>{
     const value=scalar(prop(n,item.field!),json.raw),unit=item.unit&&scalar(prop(n,item.unit.key),json.raw);
     if(!value||item.unit&&!unit)return "unknown";
     return scalarEqual(value,item.expected)&&(!item.unit||scalarEqual(unit,item.unit.value))?"condition_met":"failed";
   });
-  return new Set(states).size===1?states[0] as HostRequirementState:"unknown";
+  const state=new Set(states).size===1?states[0] as HostRequirementState:"unknown";
+  if(state==="condition_met"||state==="failed")recordExcerpt();
+  return state;
 }
 export function requirementObservation(item:RequirementItemV1,row:Readonly<Message>,rows:readonly Readonly<Message>[]):HostRequirementState|undefined{
   if(!["browser_view","browser_eval","read","mcp"].includes(row.name||"")||!coverageObservation(row,0,true))return;
@@ -774,6 +813,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   const set=await ensureTaskRequirementSet(store,root,task);
   const context=await frameIdentity(store,root,task),gaps:string[]=[];
   const requirementEvidence:Record<string,readonly string[]>={},reportEvidence:Record<string,readonly string[]>={};
+  const reportExcerpts:Record<string,readonly RequirementExcerptPointer[]>={};
   const outcomes=new Map<string,Outcome>();
   const snapshots:{session:Session;cut?:string;last:number;rows:Readonly<Message>[];phaseEntry?:unknown}[]=[];
   const boundary=Math.max(task.cycleBoundarySeq||0,root.checkpointSeq||0),cycle=JSON.stringify([task.id,task.runSeq,task.cycleBoundarySeq??0]);
@@ -847,6 +887,8 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     addAnchor(id,link.ref,{ref:link.ref,seq,evidence:link.evidence},link.outcome);
   }
   const typedItems=items.filter(i=>i.kind!=="clause"),clauses=items.filter(i=>i.kind==="clause");
+  // Presentation locators are bounded to exactly the displayed requirement facts.
+  const excerptIds=new Set(items.slice(0,48).map(i=>i.id));
   const anchorRefs=new Set([...anchors.values()].flatMap(a=>a.map(x=>x.ref))),actualByRef=new Map<string,ActualReceipt>();
   const eligible:{source:RequirementEvidenceSource;rows:{row:Readonly<Message>;parsed:PreparedReceipt;origin:NonNullable<ReturnType<typeof callOrigin>>;replacementRead:boolean}[]}[]=[];
   for(const selection of selected){
@@ -887,13 +929,16 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   }
   const used=new Set<string>();
   for(const item of typedItems){
-    const results:{state:HostRequirementState;ref:string;authorRef:string;valid:boolean}[]=[];
+    const results:{state:HostRequirementState;ref:string;authorRef:string;valid:boolean;excerpt?:RequirementExcerptPointer}[]=[];
     for(const {source,rows} of eligible){
       for(const {row,parsed,origin,replacementRead} of rows.slice().reverse()){
-        const state=observationFromParsed(item,row,source.rows,parsed,origin);
-        if(!state)continue;
         const ref=canonicalRef(root,source.session,row.seq!),invalid=source.invalidatedRefs?.has(ref)===true;
-        results.push({ref,authorRef:canonicalRef(root,source.session,origin.row.seq!),state:(item.field||replacementRead)&&invalid?"unknown":state,valid:!invalid});break;
+        let excerpt:RequirementExcerptPointer|undefined;
+        const state=observationFromParsed(item,row,source.rows,parsed,origin,node=>{
+          if(parsed&&!invalid&&excerptIds.has(item.id))excerpt=excerptPointer(ref,row.name==="read"?"read":"raw",parsed.raw,node.offset,node.length);
+        });
+        if(!state)continue;
+        results.push({ref,authorRef:canonicalRef(root,source.session,origin.row.seq!),state:(item.field||replacementRead)&&invalid?"unknown":state,valid:!invalid,excerpt});break;
       }
     }
     const state=!results.length?"pending":new Set(results.map(x=>x.state)).size!==1?"unknown":results[0].state;
@@ -902,6 +947,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     if(results.length){
       if(state==="observed"||state==="condition_met")requirementEvidence[item.id]=refs;
       if(state!=="pending")reportEvidence[item.id]=refs;
+      if(linked)reportExcerpts[item.id]=results.flatMap(r=>r.valid&&r.state===state&&r.excerpt?[r.excerpt]:[]).slice(0,16);
       for(const r of results){used.add(r.ref);used.add(r.authorRef);}
     }
     if(isAuthoritativeRequirement(item)&&state!==(item.field?"condition_met":"observed"))
@@ -920,7 +966,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     automatic.push(value);characters+=value.text.length;
   }
   for(const item of clauses){
-    const words=distinctive.get(item.id)||[],results:{receipt:ActualReceipt;state:HostRequirementState}[]=[];
+    const words=distinctive.get(item.id)||[],results:{receipt:ActualReceipt;state:HostRequirementState;excerpt?:RequirementExcerptPointer}[]=[];
     // Exact existing root or accepted expert coverage and optional same-call
     // links all resolve to original, current-frame authored receipt identities.
     for(const a of anchors.get(item.id)||[]){
@@ -934,7 +980,8 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
         continue;
       }
       const state=topicState(quote,words,vocabulary.get(item.id));
-      results.push({receipt,state:state&&a.outcome!=="unconfirmed"&&!receipt.source.invalidatedRefs?.has(receipt.ref)&&!receipt.source.selfProducedRefs?.has(receipt.ref)?state:"unknown"});
+      const actual=state&&a.outcome!=="unconfirmed"&&!receipt.source.invalidatedRefs?.has(receipt.ref)&&!receipt.source.selfProducedRefs?.has(receipt.ref)?state:"unknown";
+      results.push({receipt,state:actual,excerpt:excerptIds.has(item.id)&&(actual==="observed"||actual==="not_disclosed")?statementPointer(receipt,quote):undefined});
     }
     if(words.length&&clauses.length<=64){
       // A specific topic and a substantive verb/value/explicit-negative
@@ -942,14 +989,17 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
       // coincidence elsewhere on a page, or synthetic browser_eval value.
       for(const receipt of automatic){
         if(!receipt.text)continue;
-        let best:HostRequirementState|undefined;
+        let best:HostRequirementState|undefined,excerpt:RequirementExcerptPointer|undefined;
         for(const line of receipt.text.split(/\r?\n/)){
           if(line.length>4000)continue;
           const candidate=topicState(line,words,vocabulary.get(item.id));
-          if(candidate==="not_disclosed"||candidate==="observed"){best=candidate;break;}
+          if(candidate==="not_disclosed"||candidate==="observed"){best=candidate;if(excerptIds.has(item.id))excerpt=statementPointer(receipt,line);break;}
           // A heading can be a retrieval clue, but alone is not an actual investigation result.
         }
-        if(best)results.push({receipt,state:receipt.source.invalidatedRefs?.has(receipt.ref)||receipt.source.selfProducedRefs?.has(receipt.ref)?"unknown":best});
+        if(best){
+          const invalid=receipt.source.invalidatedRefs?.has(receipt.ref)||receipt.source.selfProducedRefs?.has(receipt.ref);
+          results.push({receipt,state:invalid?"unknown":best,excerpt:invalid?undefined:excerpt});
+        }
       }
     }
     // Do not erase contrary observed sources or collapse two independent
@@ -961,6 +1011,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     outcomes.set(item.id,{state,investigated:results.length>0,linked,refs});
     if(refs.length){
       reportEvidence[item.id]=refs;
+      if(linked)reportExcerpts[item.id]=effective.flatMap(r=>r.excerpt?[r.excerpt]:[]).slice(0,16);
     }
     // Natural-language scope is an honest diagnosis, not an additional
     // independent audit gate. Do not force another LLM/tool round for it.
@@ -971,7 +1022,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   const scope=set?.scope==="closed"?"closed":items.length||set?.expectedCount?"registered":"unknown";
   const summary=summarize(scope,revisionOf(task),set,task,items,outcomes),expectedSet=sha(set),
     registeredDigest=mainCoverage?.items.length&&!typedItems.some(isAuthoritativeRequirement)?sha(mainCoverage):undefined;
-  return {requirements:set,summary,gaps,requirementEvidence,reportEvidence,current:async()=>{
+  return {requirements:set,summary,gaps,requirementEvidence,reportEvidence,reportExcerpts,current:async()=>{
     const freshContext=await frameIdentity(store,root,task);
     if(!context||!freshContext||freshContext.evidenceFrame!==context.evidenceFrame||sha(await ensureTaskRequirementSet(store,root,task))!==expectedSet){
       const liveTask=(await store.employeeTask(task.id))?.task;

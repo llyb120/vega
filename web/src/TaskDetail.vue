@@ -1,11 +1,12 @@
 <script setup vapor>
-import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from "vue";
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
 import { fileVerificationAssets, verificationAnchored } from "./verification-media.js";
 import StepOutputTimeline from "./StepOutputTimeline.vue";
 import DeliveryVersions from "./DeliveryVersions.vue";
 import HostAcceptancePanel from "./HostAcceptancePanel.vue";
+import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 import { displayDeliveryReviewLabel, displayDeliveryReviewReason } from "../../shared/delivery-review-mode";
 import DraftReportActions from "./DraftReportActions.vue";
 import ConversationArtifacts from "./ConversationArtifacts.vue";
@@ -42,7 +43,7 @@ import {
   taskLabel,
   taskTone,
 } from "./task-status";
-import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
+import { canPreviewHtml, deliveryVersionPath, exportTitleOf } from "./export-meta.js";
 import { previewHtml } from "./html-preview.js";
 import { exportResult } from "./export-result.js";
 import { formatChunkLoadError } from "./chunk-recovery.js";
@@ -481,6 +482,65 @@ function annotated(result) {
   if (result.id) emit("select-task", result.id);
   else if (result.quoteTask) emit("quote-task", { task: props.task, intent: props.task.status === "done" ? "follow_up" : "retry", annotated: true });
 }
+// The report on this page is the accepted task result, not the newest
+// draft in the artifacts tab. Its frozen host digest identifies the exact
+// published version. Never fall back to an arbitrary version/last index.
+const currentReportVersion = computed(() => {
+  const a=props.task?.hostAcceptance;
+  if(props.task?.status!=="done" || a?.factsVersion!==1 || a.semantic!=="not_performed" ||
+    typeof a.digest!=="string" || !a.digest)return null;
+  const matches=(props.task.deliveryVersions||[]).filter(v=>typeof v.id==="string" && v.id &&
+    isFinalDeliveryVersionStatus(v.status) && v.hostAcceptance?.digest===a.digest);
+  return matches.length===1?matches[0]:null;
+});
+const reportCausalPanelId=useId(), reportCausalEl=ref(null), reportCausalOpen=ref(false);
+const reportCausalLoading=ref(false), reportCausalUnavailable=ref(""), reportCausal=shallowRef(null);
+let reportCausalRequest;
+function closeReportCausal() {
+  reportCausalRequest?.abort();reportCausalRequest=undefined;
+  reportCausalOpen.value=false;reportCausalLoading.value=false;
+  reportCausalUnavailable.value="";reportCausal.value=null;
+}
+watch([()=>props.employeeId,()=>props.groupId,()=>props.api,()=>props.task?.id,()=>props.task?.status,
+  ()=>props.task?.hostAcceptance?.digest,()=>props.task?.summary,()=>props.task?.deliverable,()=>props.task?.result,
+  ()=>currentReportVersion.value?.id,activeView],closeReportCausal,{flush:"sync"});
+onBeforeUnmount(closeReportCausal);
+async function toggleReportCausal() {
+  if(reportCausalOpen.value){closeReportCausal();return;}
+  reportCausalOpen.value=true;
+  const version=currentReportVersion.value, digest=props.task?.hostAcceptance?.digest;
+  if(!version){
+    reportCausalUnavailable.value=digest
+      ? "无法确认当前报告对应的冻结版本，未读取其他版本的因果链。"
+      : "本版未留存可定位的因果链记录，不会从其他版本或执行记录重建。";
+  } else if(!props.employeeId||!props.task?.id||!props.api){
+    reportCausalUnavailable.value="当前无法读取本版冻结的因果链。";
+  } else {
+    const controller=new AbortController(),signal=controller.signal;
+    reportCausalRequest=controller;reportCausalLoading.value=true;
+    try {
+      const detail=await props.api(deliveryVersionPath({employeeId:props.employeeId,taskId:props.task.id,groupId:props.groupId},version.id),"GET",undefined,{signal});
+      if(signal.aborted||reportCausalRequest!==controller)return;
+      if(detail?.id!==version.id || typeof detail.text!=="string" ||
+        detail.hostAcceptance?.digest!==digest || currentReportVersion.value?.id!==version.id){
+        reportCausalUnavailable.value="本版冻结证据不可读取或与当前报告不符，未显示其他版本的记录。";
+      } else {
+        // Keep only the exact authorized presentation fields. The original
+        // per-proof ACL is still enforced by HostAcceptancePanel's GET.
+        reportCausal.value={versionId:version.id,acceptance:detail.hostAcceptance,index:detail.hostCausalIndex,issues:detail.hostCoverageIssues,requirementSources:detail.hostRequirementSources};
+      }
+    } catch {
+      if(!signal.aborted&&reportCausalRequest===controller)reportCausalUnavailable.value="未能读取本版因果链。记录可能已不可用，或当前无权查看。";
+    } finally {
+      if(reportCausalRequest===controller)reportCausalLoading.value=false;
+    }
+  }
+  if(reportCausalOpen.value){
+    await nextTick();
+    reportCausalEl.value?.scrollIntoView?.({block:"nearest"});
+  }
+}
+
 const stepOutputEntries = computed(() => stepOutputTimeline(props.task.stepOutputs, props.task.id, props.task));
 const stepIcon = { completed: "check", in_progress: "play", blocked: "alert" };
 const delivery = computed(() => deliveryView(props.task, parseTaskResultSections(props.task)));
@@ -1029,6 +1089,7 @@ async function runScheduleAction(action) {
       <div class="result-head">
         <h3 class="delivery-title"><Icon :name="task.status === 'failed' || delivery.partial ? 'alert' : 'file'" :size="16" />{{ task.status === 'failed' ? '失败原因' : task.status === 'done' ? '交付结果' : '任务结果' }}</h3>
         <div ref="exportWrap" class="result-export">
+          <button v-if="task.status === 'done'" type="button" class="ghost sm report-causal-link" :aria-expanded="reportCausalOpen" :aria-controls="reportCausalOpen ? reportCausalPanelId : undefined" @click="toggleReportCausal"><Icon name="layers" :size="14" />{{ reportCausalOpen ? '收起因果链' : '查看本版因果链' }}</button>
           <button v-if="(task.status === 'done' && canAnnotate) || deliveryNotes" type="button" class="ghost sm annotate" :disabled="busy" @click="openAnnotations([DELIVERY])"><Icon name="edit" :size="14" />批注{{ deliveryNotes ? ' · ' + deliveryNotes : '' }}</button>
           <template v-if="canExport">
           <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出</button>
@@ -1076,9 +1137,15 @@ async function runScheduleAction(action) {
             <MessageText :text="parsedResult.evidenceContent" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
           </div>
         </details>
-        <HostAcceptancePanel v-if="task.hostAcceptance && task.status === 'done'" :acceptance="task.hostAcceptance"
-          :version-id="task.deliveryVersions?.at(-1)?.hostAcceptance?.digest === task.hostAcceptance.digest ? task.deliveryVersions.at(-1).id : undefined"
-          :employee-id="employeeId" :task-id="task.id" :group-id="groupId" :api="api" />
+        <div v-if="task.status === 'done' && (task.hostAcceptance || reportCausalOpen)" ref="reportCausalEl" :id="reportCausalPanelId" class="report-causal-panel">
+          <p v-if="reportCausalLoading" class="detail-note" role="status">正在读取本版因果关系…</p>
+          <p v-else-if="reportCausalUnavailable" class="detail-note" role="status">{{ reportCausalUnavailable }}</p>
+          <HostAcceptancePanel v-if="task.hostAcceptance" :acceptance="reportCausal?.acceptance || task.hostAcceptance"
+            :causal-index="reportCausal?.index" :coverage-issues="reportCausal?.issues" :requirement-sources="reportCausal?.requirementSources"
+            :version-detail="!!reportCausal" :open-causal="!!reportCausal"
+            :version-id="reportCausal?.versionId || currentReportVersion?.id"
+            :employee-id="employeeId" :task-id="task.id" :group-id="groupId" :api="api" />
+        </div>
       </div>
     </section>
 
@@ -1249,7 +1316,9 @@ async function runScheduleAction(action) {
 .plan li.in_progress .step-mark { border-color: var(--accent); background: var(--accent); }
 .plan li.blocked .step-mark { border-color: var(--warn); background: var(--warn); }
 .result-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.result-export { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.result-export { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.report-causal-link { max-width: 100%; white-space: normal; }
+.report-causal-panel { min-width: 0; overflow-wrap: anywhere; }
 .result-export-menu { display: flex; flex-wrap: wrap; gap: 4px; }
 .result-export-menu button { min-height: 28px; padding: 0 10px; border-color: var(--border); background: var(--surface); font-size: 12px; }
 .export-error { margin: 0; color: var(--danger); font-size: 12px; }

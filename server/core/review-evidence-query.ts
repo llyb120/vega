@@ -6,7 +6,7 @@ import { containsSensitiveEnvelope, openReviewEvidence, type OpenReviewEvidence 
 import type { ReviewFile } from "./delivery-evidence";
 
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
-export type EvidencePage={start:number;result:string;next?:number;rangeHash:string;sourceHash:string;sourceChars:number;sourceCoverage?:"host_received_partial"|"host_received_complete"};
+export type EvidencePage={start:number;result:string;next?:number;rangeHash:string;sourceHash:string;sourceChars:number;sourceCoverage?:"host_received_partial"|"host_received_complete";/** Existing host-proof ACL only, exact frozen locators. */ requirementExcerpts?:{factId:string;text:string}[]};
 export type EvidenceUnavailable={unavailable:"not_captured"|"sensitive_omitted"|"archive_unavailable"|"out_of_scope";sourceChars?:number};
 export type QueryPage=EvidencePage|EvidenceUnavailable;
 export function isLegacyEvidencePreview(text:string){
