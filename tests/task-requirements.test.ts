@@ -324,7 +324,7 @@ test("initial co-upload of two same-name files is not inferred to be a replaceme
   assert.equal(result.summary.counts.observed,2);assert.deepEqual(result.gaps,[]);
 });
 
-test("five assigned prose topics reuse real receipts without registration or an extra gate",async t=>{
+test("five assigned prose topics reuse explicit exact receipt associations without inferring result coverage from generic words or requiring new rounds",async t=>{
   const assignment="原始任务（不是新授权）：用户说『重做查询』\n\n要查清：\n1. 套餐与价格（月付/年付、促销、高级档）\n2. 模型目录与倍率，重点示例模型\n3. 节能模式是什么\n4. 额度窗口（月/7天/5小时）与计费\n5. 官网关于限流与排队\n\n每项出处，短表和报告。";
   const f=await fixture(t,assignment);
   const set=await ensureTaskRequirementSet(f.store,f.root,f.task);
@@ -335,23 +335,45 @@ test("five assigned prose topics reuse real receipts without registration or an 
   assert.equal(result.summary.coverage?.evidenceCount,0);
   assert.deepEqual(result.gaps,[]);
   const price=await f.append(f.root,"套餐价格：月付￥29，年付￥290");
-  await f.append(f.root,"节能模式是指降低能耗的运行方式");
+  const eco=await f.append(f.root,"节能模式是指降低能耗的运行方式");
   await f.append(f.root,{tab:"T1",snapshotId:"real-snapshot",url:"https://example.test",title:"模型目录 2099",text:"欢迎"},"browser_view");
   await f.append(f.root,"额度窗口 2026年");
   await f.append(f.root,{value:"模型目录支持999个模型"},"browser_eval");
   result=await f.check();
-  assert.equal(result.summary.coverage?.evidenceCount,2);
+  assert.equal(result.summary.coverage?.evidenceCount,0,"topic co-occurrence is only a candidate");
+  assert.equal(result.summary.coverage?.sourceAssociationCount,0);
+  assert(result.summary.coverage!.investigatedCount>=2);
+  assert.deepEqual(result.reportEvidence,{});assert.deepEqual(result.reportExcerpts,{});
+  const priceId=set!.items[0]!.id,ecoId=set!.items[2]!.id;
+  const links=[{id:priceId,ref:"main#"+price.seq,evidence:"套餐价格：月付￥29，年付￥290",claim:"套餐月付29元"},
+    {id:ecoId,ref:"main#"+eco.seq,evidence:"节能模式是指降低能耗的运行方式",claim:"节能模式降低能耗"}];
+  result=await checkTaskRequirements(f.store,f.root,f.task,[await f.source()],links);
+  assert.equal(result.summary.coverage?.sourceAssociationCount,2);
+  assert.equal(result.summary.coverage?.evidenceCount,0);
   assert.equal(result.summary.coverage?.programVerifiedCount,0);
   assert.equal(result.summary.counts.observed,2);
+  assert.deepEqual(result.reportClaims,{[priceId]:"套餐月付29元",[ecoId]:"节能模式降低能耗"});
+  assert.deepEqual(result.reportClaimRefs,{[priceId]:["main#"+price.seq],[ecoId]:["main#"+eco.seq]});
+  assert.equal(result.reportEvidenceKinds[priceId]["main#"+price.seq],"native_observation");
   assert.deepEqual(result.gaps,[]);
-  // Optional diagnostics cannot force a fresh model round at delivery.
+  // A later action may defeat current-state freshness but cannot erase an
+  // exact point-in-time observation. It still cannot satisfy a typed gate.
   assert.equal(await result.current(),true);
-  const source=await f.source(),stale=await checkTaskRequirements(f.store,f.root,f.task,[{...source,invalidatedRefs:new Set(["main#"+price.seq])}]);
-  assert.equal(stale.summary.coverage?.evidenceCount,1);
-  assert.equal(stale.summary.counts.unknown,1);
+  const source=await f.source(),stale=await checkTaskRequirements(f.store,f.root,f.task,[{...source,invalidatedRefs:new Set(["main#"+price.seq])}],links);
+  assert.equal(stale.summary.coverage?.sourceAssociationCount,2);
+  assert.equal(stale.summary.coverage?.evidenceCount,0);
+  assert.equal(stale.reportEvidenceKinds[priceId]["main#"+price.seq],"native_observation");
   assert.deepEqual(stale.gaps,[]);
-  const selfWritten=await checkTaskRequirements(f.store,f.root,f.task,[{...source,selfProducedRefs:new Set(["main#"+price.seq])}]);
-  assert.equal(selfWritten.summary.coverage?.evidenceCount,1);
+  const selfWritten=await checkTaskRequirements(f.store,f.root,f.task,[{...source,selfProducedRefs:new Set(["main#"+price.seq])}],links);
+  assert.equal(selfWritten.summary.coverage?.sourceAssociationCount,1);
+  assert.equal(selfWritten.summary.coverage?.toolOutputAssociationCount,1);
+  assert.equal(selfWritten.summary.coverage?.evidenceCount,0);
+  assert.equal(selfWritten.reportEvidenceKinds[priceId]["main#"+price.seq],"tool_output");
+  assert.equal(selfWritten.reportIssueReasons[priceId],"self_produced");
+  const deniedSelf=await checkTaskRequirements(f.store,f.root,f.task,[{...source,allowedRefs:new Set(["main#"+eco.seq]),selfProducedRefs:new Set(["main#"+price.seq])}],links);
+  assert.equal(deniedSelf.reportIssueReasons[priceId],"self_produced");
+  assert.equal(deniedSelf.reportEvidence[priceId],undefined,"diagnostic never grants source bytes");
+  assert.equal(deniedSelf.reportClaimRefs[priceId],undefined);
   assert.deepEqual(selfWritten.gaps,[]);
   // Exact optional diagnostic evidence is frozen; an absent source does not
   // impose a new hard gate. The historical raw proof route reauthorizes.
@@ -371,15 +393,20 @@ test("topic-shaped page controls, unrelated quantities and generic predicates ar
   }
   let result=await f.check();
   assert.equal(result.summary.coverage?.evidenceCount,0,"nearby generic words do not establish a result");
-  result=await checkTaskRequirements(f.store,f.root,f.task,[await f.source()],links);
-  assert.equal(result.summary.coverage?.evidenceCount,0,"an exact quote does not give a generic control semantic authority");
+  assert.deepEqual(result.reportEvidence,{});
   assert.equal(result.summary.counts.unknown,2);
-  assert.equal(result.summary.coverage?.programVerifiedCount,0);
+  result=await checkTaskRequirements(f.store,f.root,f.task,[await f.source()],links);
+  assert.equal(result.summary.coverage?.sourceAssociationCount,2,"explicit native associations record the existence of the selected original quotes only");
+  assert.equal(result.summary.coverage?.evidenceCount,0);
+  assert.equal(result.summary.coverage?.programVerifiedCount,0,"a generic control ref never becomes semantic or typed proof");
+  assert(Object.values(result.reportEvidenceKinds).every(k=>Object.values(k).every(kind=>kind==="native_observation")));
+  assert.deepEqual(result.requirementEvidence,{});
   assert.deepEqual(result.gaps,[]);
   await f.append(f.root,"套餐价格：月付￥29");
   await f.append(f.root,"产品目录包括型号「甲」「乙」");
   result=await f.check();
-  assert.equal(result.summary.coverage?.evidenceCount,2,"direct concrete topical results remain linked");
+  assert.equal(result.summary.coverage?.evidenceCount,0,"even direct-looking facts must not automatically be assigned to a requirement");
+  assert.deepEqual(result.reportEvidence,{});
   assert.equal(result.summary.coverage?.programVerifiedCount,0);
   assert.deepEqual(result.gaps,[]);
 });
@@ -390,10 +417,11 @@ test("authenticated explicit prose can define an advisory denominator, without l
   const set=await ensureTaskRequirementSet(f.store,f.root,f.task);
   assert.equal(set?.scope,"closed");assert.equal(set?.items.length,3);
   assert(set?.items.every(i=>i.requirementSource==="user_explicit"&&i.kind==="clause"));
-  await f.append(f.root,"公园费用：10元");
-  const result=await f.check();
+  const row=await f.append(f.root,"公园费用：10元");
+  const result=await checkTaskRequirements(f.store,f.root,f.task,[await f.source()],[{id:set!.items[1].id,ref:"main#"+row.seq,evidence:"公园费用：10元"}]);
   assert.equal(result.summary.coverage?.denominator,3);
-  assert.equal(result.summary.coverage?.evidenceCount,1);
+  assert.equal(result.summary.coverage?.sourceAssociationCount,1);
+  assert.equal(result.summary.coverage?.evidenceCount,0);
   assert.equal(result.summary.coverage?.programVerifiedCount,0);
   assert(result.summary.facts.every(x=>x.requirementSource==="user_explicit"&&/^用户明确事项 [123]$/.test(x.label)));
   assert.deepEqual(result.gaps,[]);
@@ -418,7 +446,9 @@ test("optional final links require exact original current evidence; explicit unp
     {id:term.id,ref:"main#"+conditional.seq,evidence:"服务期限为30天",outcome:"observed"},
     {id:term.id,ref:"main#"+wrong.seq,evidence:"服务期限支持30天",outcome:"not_disclosed"}
   ]);
-  assert.equal(result.summary.coverage?.evidenceCount,1);
+  assert.equal(result.summary.coverage?.sourceAssociationCount,2,"actual cited question/conditional is still a linked source, not a result");
+  assert.equal(result.summary.coverage?.evidenceCount,0);
+  assert.equal(result.summary.coverage?.toolOutputAssociationCount,1);
   assert.equal(result.summary.coverage?.notDisclosedCount,1);
   assert.equal(result.summary.coverage?.programVerifiedCount,0);
   assert.equal(result.summary.facts.find(x=>x.id===term.id)?.state,"unknown");
@@ -429,6 +459,112 @@ test("optional final links require exact original current evidence; explicit unp
   result=await checkTaskRequirements(f.store,f.root,f.task,[source],[{id:limit.id,ref:"main#"+negative.seq,evidence:"限流策略尚未披露"}]);
   assert.equal(result.summary.coverage?.evidenceCount,0);
   assert.equal(result.summary.coverage?.notDisclosedCount,0);
+});
+
+test("an explicitly cited verb-first nondisclosure refers only to its exact whole topic",async t=>{
+  const f=await fixture(t,"要查清：\n1. 额度窗口\n2. 排队机制");
+  const set=(await ensureTaskRequirementSet(f.store,f.root,f.task))!;
+  const row=await f.append(f.root,"官方未公开额度窗口。");
+  const ref="main#"+row.seq,source=await f.source();
+  const result=await checkTaskRequirements(f.store,f.root,f.task,[source],[{id:set.items[0].id,ref,evidence:"官方未公开额度窗口。",outcome:"not_disclosed"},
+    {id:set.items[1].id,ref,evidence:"官方未公开额度窗口。",outcome:"not_disclosed"}]);
+  assert.equal(result.summary.coverage?.notDisclosedCount,1);
+  assert.equal(result.summary.coverage?.sourceAssociationCount,2);
+  assert.equal(result.summary.coverage?.evidenceCount,0);
+  assert.equal(result.summary.facts.find(x=>x.id===set.items[1].id)?.state,"unknown");
+});
+
+test("point-in-time browser navigation view and chosen exact claim/ref stay distinct from tool output and an unlinked FAQ",async t=>{
+  const f=await fixture(t,"要查清：\n1. 套餐价格\n2. 模型目录与倍率");
+  const set=(await ensureTaskRequirementSet(f.store,f.root,f.task))!,price=set.items[0],models=set.items[1];
+  const page=await f.append(f.root,{tab:"T1",snapshotId:"nav-snapshot",url:"https://example.test/plans",text:"套餐价格：月付￥29"},"browser_tabs",{action:"open",url:"https://example.test/plans"});
+  await f.append(f.root,{tab:"T2",snapshotId:"faq",url:"https://example.test/faq",text:"示例模型额度：3000 credits"},"browser_view",{tab:"T2"});
+  const output=await f.append(f.root,{value:"模型倍率为3倍"},"browser_eval",{tab:"T2",code:"return '模型倍率为3倍'"});
+  const denied=await f.append(f.root,"模型目录为三项","read");
+  const ref="main#"+page.seq,outputRef="main#"+output.seq;
+  const source=await f.source(f.root,[ref,...(await f.store.messages(f.root.id)).filter(r=>r.name==="browser_view").map(r=>"main#"+r.seq)]);
+  const scoped={...source,toolOutputRefs:new Set([outputRef]),invalidatedRefs:new Set([ref])};
+  const candidate=await checkTaskRequirements(f.store,f.root,f.task,[scoped]);
+  assert.equal(candidate.summary.coverage?.evidenceCount,0);
+  assert.equal(candidate.summary.coverage?.sourceAssociationCount,0);
+  assert.equal(candidate.summary.facts.find(x=>x.id===models.id)?.state,"unknown");
+  assert.deepEqual(candidate.reportEvidence,{});
+  const claimOnly=await checkTaskRequirements(f.store,f.root,f.task,[scoped],[{id:price.id,claim:"月付29元"},{id:models.id,claim:"倍率待确认"}]);
+  assert.deepEqual(claimOnly.reportClaims,{[price.id]:"月付29元",[models.id]:"倍率待确认"});
+  assert.deepEqual(claimOnly.reportClaimRefs,{});
+  const linked=await checkTaskRequirements(f.store,f.root,f.task,[scoped],[
+    {id:price.id,claim:"月付29元",ref,evidence:"套餐价格：月付￥29"},
+    {id:models.id,claim:"倍率待确认",ref:outputRef,evidence:"模型倍率为3倍"},
+    {id:models.id,claim:"倍率待确认",ref:"main#"+denied.seq,evidence:"模型目录为三项"}
+  ]);
+  assert.equal(linked.summary.coverage?.sourceAssociationCount,1);
+  assert.equal(linked.summary.coverage?.toolOutputAssociationCount,1);
+  assert.equal(linked.summary.coverage?.evidenceCount,0);
+  assert.equal(linked.summary.coverage?.programVerifiedCount,0);
+  assert.equal(linked.reportEvidenceKinds[price.id][ref],"native_observation");
+  assert.equal(linked.reportEvidenceKinds[models.id][outputRef],"tool_output");
+  assert.deepEqual(linked.reportClaimRefs,{[price.id]:[ref],[models.id]:[outputRef]});
+  assert.deepEqual(linked.reportEvidence[models.id],[outputRef]);
+  const ptr=linked.reportExcerpts[price.id][0];
+  assert.equal(exactRequirementExcerpt(requirementExcerptSource(page,ptr.format),ptr),"套餐价格：月付￥29");
+  const conflicting=await checkTaskRequirements(f.store,f.root,f.task,[scoped],[
+    {id:price.id,claim:"月付29元",ref,evidence:"套餐价格：月付￥29"},
+    {id:price.id,claim:"另一不一致结论"},
+    {id:models.id,claim:"不应保留缺失配对",ref:outputRef}
+  ]);
+  assert.deepEqual(conflicting.reportClaims,{});
+  assert.deepEqual(conflicting.reportClaimRefs,{});
+  const bad=await checkTaskRequirements(f.store,f.root,f.task,[scoped],[
+    {id:price.id,claim:"伪造价格",ref,evidence:"套餐价格：月付￥999"},
+    {id:models.id,claim:"倍率待确认",ref:outputRef,evidence:"伪造倍率"}
+  ]);
+  assert.equal(bad.summary.coverage?.evidenceCount,0);assert.equal(bad.summary.coverage?.sourceAssociationCount,0);assert.deepEqual(bad.reportClaimRefs,{});
+  assert.deepEqual(bad.reportEvidence,{});
+});
+
+test("same receipt does not confuse a raw title or earlier statement with an exact selected claim",async t=>{
+  const f=await fixture(t,"要查清：\n1. 套餐价格\n2. 模型倍率");
+  const set=(await ensureTaskRequirementSet(f.store,f.root,f.task))!,id=set.items[0].id;
+  const row=await f.append(f.root,{tab:"T1",snapshotId:"real",url:"https://example.test",title:"metadata title text",text:"套餐价格：月付￥29。年付套餐价格：￥290。"},"browser_view",{tab:"T1"});
+  const ref="main#"+row.seq;
+  const source=await f.source();
+  const metadata=await checkTaskRequirements(f.store,f.root,f.task,[source],[{id,ref,evidence:"套餐价格：月付￥29"},{id,claim:"标题不是结果",ref,evidence:"metadata title text"}]);
+  assert.equal(metadata.reportEvidenceKinds[id][ref],"native_observation");
+  assert.equal(metadata.summary.coverage?.sourceAssociationCount,1);
+  assert.equal(metadata.summary.coverage?.toolOutputAssociationCount,0);
+  assert.deepEqual(metadata.reportClaimRefs,{});
+  const selected=await checkTaskRequirements(f.store,f.root,f.task,[source],[{id,ref,evidence:"套餐价格：月付￥29"},{id,claim:"年付290元",ref,evidence:"年付套餐价格：￥290"}]);
+  assert.deepEqual(selected.reportClaimRefs,{[id]:[ref]});
+  const ptr=selected.reportExcerpts[id][0];
+  assert.equal(exactRequirementExcerpt(requirementExcerptSource(row,ptr.format),ptr),"年付套餐价格：￥290。");
+  assert.equal(selected.summary.coverage?.evidenceCount,0);
+});
+
+test("a typed result does not grant a claim citation to an unrelated record in the same batch",async t=>{
+  const f=await fixture(t);
+  await f.capture("VEGA_REQUIREMENTS_V1 "+JSON.stringify({items:[{object:{key:"id",value:"target"},field:"amount",expected:"10",source:{tool:"read",target:"/synthetic/records.json"}}]}));
+  const item=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items[0];
+  const row=await f.append(f.root,[{id:"target",amount:"10"},{id:"other",amount:"99"}]);
+  const ref="main#"+row.seq,source=await f.source();
+  const wrong=await checkTaskRequirements(f.store,f.root,f.task,[source],[{id:item.id,claim:"无关记录",ref,evidence:'"id":"other"'}]);
+  assert.equal(wrong.summary.coverage?.programVerifiedCount,1);
+  assert.deepEqual(wrong.reportClaimRefs,{});
+  const right=await checkTaskRequirements(f.store,f.root,f.task,[source],[{id:item.id,claim:"目标10",ref,evidence:'"id":"target","amount":"10"'}]);
+  assert.equal(right.summary.coverage?.programVerifiedCount,1);
+  assert.deepEqual(right.reportClaimRefs,{[item.id]:[ref]});
+});
+
+test("a complete English statement's exact citation excludes only layout whitespace before a source newline",async t=>{
+  const f=await fixture(t,"要查清：\n1. Pricing\n2. Renewal");
+  const item=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items[0];
+  const quote="Pricing: Basic $8/month; $80/year.";
+  const row=await f.append(f.root,quote+"\nAdditional information.");
+  const ref="main#"+row.seq,source=await f.source();
+  const checked=await checkTaskRequirements(f.store,f.root,f.task,[source],[{id:item.id,claim:"Basic plan listed",ref,evidence:quote}]);
+  const ptr=checked.reportExcerpts[item.id][0];
+  assert.equal(ptr.chars,quote.length);
+  assert.equal(exactRequirementExcerpt(requirementExcerptSource(row,ptr.format),ptr),quote);
+  assert.deepEqual(checked.reportClaimRefs,{[item.id]:[ref]});
 });
 
 test("unknown task scope has no ratio or mandatory registration",async t=>{

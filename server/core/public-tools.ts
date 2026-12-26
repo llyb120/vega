@@ -1,5 +1,5 @@
 import { QUERY_REASONS } from "./progressive-query";
-import { normalizeCompletionCoverage, FINAL_COVERAGE_LIMIT, FINAL_COVERAGE_EXCERPT_LIMIT } from "./coverage-submission";
+import { normalizeCompletionCoverage, FINAL_COVERAGE_LIMIT, FINAL_COVERAGE_EXCERPT_LIMIT, FINAL_COVERAGE_CLAIM_LIMIT } from "./coverage-submission";
 import browserTools from "../../shared/browser-tools.json";
 import {
   ASSIST_KINDS,
@@ -418,11 +418,11 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           outlineReviewRetry: str("仅补交缺项时复制最近一次 outline_review_incomplete 的同名字段；只传此字段及缺项 outlineReview，不传 evidence、summary 或 deliverableRefs", { minLength: 1, maxLength: 100 }),
           summary: str("聊天答案和详情开头。用通俗的话先说结果或决定性阻碍，再交代影响判断的关键依据和限制，通常 80–160 字即可；简单问题一句话。400 字只是简洁参考；不为字数调用工具或反复改稿。必要的完整答案直接提交。与正文一致，不用状态、表格或详情指引开场。有交付的代码分支须写明分支名。" + (ctx.novaVerification ? "" : "实际下一步单列 nextAction，不重复过程和正文。"), { minLength: 1, maxLength: DELIVERY_SUMMARY_MAX }),
           ...(ctx.asyncCoordinator && !ctx.novaVerification && {coverage:{type:"array",maxItems:FINAL_COVERAGE_LIMIT,
-            description:"可选：同本次交付一起关联已经取得的核查项回执，不需另开调用、不重复取证；用已知稳定 id、当前 main#seq 或专家原始 ref 和连续真实原文。未确认如实说明，宿主不把关联当语义通过。未知或无适用项可省略。",
-            items:obj({id:str("核查项稳定 ID",{minLength:1,maxLength:120}),ref:str("当前原始回执编号",{minLength:1,maxLength:96}),
-              evidence:str("该回执的连续原文（短引）",{minLength:1,maxLength:FINAL_COVERAGE_EXCERPT_LIMIT}),
+            description:"可选：随本次交付关联已登记事项的实际报告结论和本帧已有原始回执；claim 从本次 summary 或正文逐字复制可读结论，ref/evidence 只填实际取得的成对原始编号和原文。尚无可核对来源可只填 claim。无需另开调用、不重复取证、不强制登记；宿主仅核对引用是否真实存在，不判定语义通过。",
+            items:obj({id:str("核查项稳定 ID",{minLength:1,maxLength:120}),claim:str("可选：本次 summary 或正文中实际交付的完整短结论，逐字引用；未验证也可记录，不添写内容",{minLength:1,maxLength:FINAL_COVERAGE_CLAIM_LIMIT}),ref:str("可选：同本项证据原文配对的当前原始回执编号",{minLength:1,maxLength:96}),
+              evidence:str("可选：该回执的连续真实原文；与 ref 配对（短引）",{minLength:1,maxLength:FINAL_COVERAGE_EXCERPT_LIMIT}),
               requirementQuote:str("可选：新登记项对应实际派单/用户任务的原文短引；只登记已知范围，不是用户原话证明",{minLength:1,maxLength:1000}),
-              outcome:str("可选：如已查仍不能确认或来源明确未披露，给出对应原文；不是判定",{enum:["observed","unconfirmed","not_disclosed"]})},["id","ref","evidence"])}}),
+              outcome:str("可选：如已查仍不能确认或来源明确未披露，给出对应原文；不是判定",{enum:["observed","unconfirmed","not_disclosed"]})},["id"])}}),
           ...(!ctx.novaVerification && { nextAction: str("可选：最值得让用户立即看到的下一步，通常不超过120字、单段（无需核算字数）。正文已有实际行动建议时须填入：谁做什么、推荐哪种做法及关键前提；无需后续则省略，不填“无”或泛泛的继续关注。除非用户明确要求查看内部过程，否则程序检查、覆盖率和证据过程不是用户的下一步；没有真实业务行动就省略。与本轮结论和正文一致，不虚构已安排执行的动作、承诺、选择、授权或凭据。需决定才能继续当前工作时先 task_ask_user，需授权时先 task_request_approval。不含固定标题；宿主会单列加粗下一步，不因普通篇幅截断或拒绝。", { minLength: 1, maxLength: DELIVERY_NEXT_ACTION_MAX }) }),
           chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），交付时可整体设定或微调并同步到该链全部节点", { minLength: 1, maxLength: 80 }),
           revision: revisionSpec(),

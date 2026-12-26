@@ -7,9 +7,9 @@ const remaining=computed(()=>props.issues?.total===null
   : Math.max(0,(props.issues?.total||0)-items.value.length));
 </script>
 <template>
-  <div v-if="items.length" class="chat-delivery-gaps" aria-label="仍未确认的需求">
-    <strong>尚未确认或完成</strong>
-    <ul><li v-for="issue in items" :key="issue.id"><span>{{ issue.label }}</span><small>{{ issue.stateLabel }}<template v-if="issue.state === 'unknown' && ['此前结果已失效','缺少独立结果来源'].includes(issue.reasonLabel)"> · {{ issue.reasonLabel }}</template></small></li></ul>
+  <div v-if="items.length" class="chat-delivery-gaps" aria-label="依据待核对或有限制">
+    <strong>依据待核对或有限制</strong>
+    <ul><li v-for="issue in items" :key="issue.id"><span>{{ issue.label }}</span><small>{{ issue.stateLabel }}<template v-if="issue.state === 'unknown' && ['invalidated','self_produced'].includes(issue.reason)"> · {{ issue.reasonLabel }}</template></small></li></ul>
     <small v-if="remaining>0">另{{ issues.total === null ? '至少 ' : ' ' }}{{ remaining }} 项{{ canSeeVersion ? '，见本版详情' : '未在此摘要展开' }}</small>
   </div>
 </template>

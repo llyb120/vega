@@ -176,7 +176,12 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
           <p v-if="error" class="notice error" role="alert">{{ error }} <button class="link" type="button" @click="load(row, selection.mode)">重试</button></p>
           <p v-else-if="!result" class="notice" role="status">正在读取版本…</p>
           <template v-else-if="selection.mode === 'body'">
-            <HostAcceptancePanel :acceptance="result.hostAcceptance" :causal-index="result.hostCausalIndex" :coverage-issues="result.hostCoverageIssues" :requirement-sources="result.hostRequirementSources" version-detail :version-id="row.version.id" :employee-id="employeeId" :task-id="taskId" :group-id="groupId" :api="api" />
+            <div v-if="result.text && bodyMode(row.version.id) === 'preview'" class="draft-body draft-preview">
+              <MessageText :text="result.text" report :archive-base="filesArchiveBase(employeeId, taskId)" :verification-media="versionVerificationAssets(row.version,{employeeId,taskId,groupId},result.files)" />
+            </div>
+            <pre v-else-if="result.text" class="draft-body draft-raw">{{ result.text }}</pre>
+            <p v-else class="notice">本版正文为空。</p>
+            <HostAcceptancePanel :acceptance="result.hostAcceptance" :causal-index="result.hostCausalIndex" :coverage-issues="result.hostCoverageIssues" :requirement-sources="result.hostRequirementSources" :requirement-claims="result.hostRequirementClaims" version-detail :version-id="row.version.id" :employee-id="employeeId" :task-id="taskId" :group-id="groupId" :api="api" />
             <details v-if="result.missing?.length" class="review-gaps" open>
               <summary>待核查 {{ result.missing.length }} 项</summary>
               <ol><li v-for="(gap, i) in result.missing" :key="i">{{ gap }}</li></ol>
@@ -186,11 +191,6 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
               <p class="file-caution">保留本版原文；以下为宿主校验的对应关系，不代表该条结论已经复核通过。</p>
               <ul><li v-for="a in result.phaseReceiptAliases" :key="a.projection"><code>{{ a.projection }}</code> → <code class="break-ref">{{ a.ref }}</code></li></ul>
             </details>
-            <div v-if="result.text && bodyMode(row.version.id) === 'preview'" class="draft-body draft-preview">
-              <MessageText :text="result.text" report :archive-base="filesArchiveBase(employeeId, taskId)" :verification-media="versionVerificationAssets(row.version,{employeeId,taskId,groupId},result.files)" />
-            </div>
-            <pre v-else-if="result.text" class="draft-body draft-raw">{{ result.text }}</pre>
-            <p v-else class="notice">本版正文为空。</p>
             <div v-if="result.files?.length" class="draft-files">
               <h4>版本附件</h4>
               <p v-if="['reviewing', 'gaps', 'unavailable', 'unverified', 'program_validated', 'skipped_low_risk', 'skipped_by_setting', 'host_checked', 'host_partial'].includes(row.version.status) || row.version.hostAcceptance?.semantic === 'not_performed'" class="file-caution">本版未完成独立语义复核，使用附件前请核对内容。</p>

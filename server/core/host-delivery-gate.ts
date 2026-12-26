@@ -354,9 +354,13 @@ export class HostDeliveryGate {
     // A read of an explicitly linked self-written file is an actual local
     // observation, not an independent source for a research-topic result.
     // Use the already computed exact relation; never infer from a path name.
-    const selfProducedRefs=new Set(causal.events.filter(event=>event.relation==="read_after_write").map(event=>event.ref));
+    const selfProducedRefs=new Set(causal.events.filter(event=>event.relation==="read_after_write"||event.selfProduced===true).map(event=>event.ref));
+    // Successful model-authored JS/shell/tool outputs are real execution
+    // records, but cannot be promoted into native source truth or typed proof.
+    const outputRefs=new Set(allowedProofs.filter(p=>eligibleRefs.has(p.ref)&&["browser_eval","bash","bash_poll","mcp"].includes(p.tool)).map(p=>p.ref));
     const requirement = await checkTaskRequirements(this.store,this.session,task,sources.map(source=>({...source,
-      invalidatedRefs,selfProducedRefs,allowedRefs:new Set([...eligibleRefs].filter(ref=>ref.startsWith((source.session.id===this.session.id?"main":source.session.id)+"#")))})),
+      invalidatedRefs,selfProducedRefs,toolOutputRefs:new Set([...outputRefs].filter(ref=>ref.startsWith((source.session.id===this.session.id?"main":source.session.id)+"#"))),
+      allowedRefs:new Set([...eligibleRefs].filter(ref=>ref.startsWith((source.session.id===this.session.id?"main":source.session.id)+"#")))})),
       normalizeCompletionCoverage(delivery.coverage)?.filter(link=>this.redact.text(JSON.stringify(link))===JSON.stringify(link)));
     let hostProof:HostProofSummaryV1|undefined;
     const currentSources = async () => {
@@ -411,7 +415,7 @@ export class HostDeliveryGate {
     const noSnapshot=task.novaVerify||task.silent||task.schedule?.repeat;
     if(!noSnapshot){
       hostProof=await buildHostProofSummary(this.store,this.session,task,{disposition,bodyDigest:partialDigest(delivery.body),
-        requirements:requirement.summary,requirementEvidence:requirement.requirementEvidence,reportEvidence:requirement.reportEvidence,reportExcerpts:requirement.reportExcerpts,reportBody:delivery.body,sources,proofs:allowedProofs,checks:checkResults},this.redact,this.signal);
+        requirements:requirement.summary,requirementEvidence:requirement.requirementEvidence,reportEvidence:requirement.reportEvidence,reportExcerpts:requirement.reportExcerpts,reportClaims:requirement.reportClaims,reportClaimRefs:requirement.reportClaimRefs,reportEvidenceKinds:requirement.reportEvidenceKinds,reportIssueReasons:requirement.reportIssueReasons,reportBody:delivery.body,reportSummary:delivery.summary,sources,proofs:allowedProofs,checks:checkResults},this.redact,this.signal);
       if(!hostProof)return changedContext();
     }
     if(!await currentSources()) return changedContext();

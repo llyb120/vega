@@ -491,6 +491,13 @@ test("optional final coverage reuses precise links; malformed or long diagnostic
   assert.deepEqual(normalizeCompletionCoverage([valid,{...valid,evidence:"A".repeat(5000)},{...valid,ref:"../other"},{...valid,outcome:"condition_met"}]),[valid]);
   assert.equal(normalizeCompletionCoverage([{...valid,evidence:"api_key: protected-fixture-value"}]),undefined);
   assert.equal(normalizeCompletionCoverage({claim:"verified"}),undefined);
+  const claim={id:"R-fixture",claim:"本版报告称基础档每月8元。"};
+  assert.deepEqual(normalizeCompletionCoverage([claim]),[claim]);
+  assert.deepEqual(normalizeCompletionCoverage([{...claim,ref:"../foreign",evidence:"伪引用"}]),[claim]);
+  assert.deepEqual(normalizeCompletionCoverage([{...valid,...claim}]),[{...valid,...claim}]);
+  assert.equal(normalizeCompletionCoverage([{id:"R-fixture",claim:"X".repeat(321)}]),undefined);
+  assert.deepEqual(map("task_complete",{...args,coverage:[claim]},ctx).args.coverage,[claim]);
+
   const nova:ToolContext={...ctx,novaVerification:true};
   assert.equal((schemaOf("task_complete",nova) as any).properties.coverage,undefined);
   assert.throws(()=>map("task_complete",args,nova),ArgumentError);

@@ -287,10 +287,13 @@ test("real ordinary five-topic dispatch, read and complete: dual coverage withou
     const acceptance=done.hostAcceptance;assert.ok(acceptance);
     assert.equal(acceptance.scope,"registered");assert.equal(acceptance.requiredCount,5);
     assert.ok(acceptance.coverage);assert.equal(acceptance.coverage.denominator,5);
-    assert.equal(acceptance.coverage.programVerifiedCount,0);assert.equal(acceptance.coverage.evidenceCount,4,JSON.stringify(acceptance));
+    assert.equal(acceptance.coverage.programVerifiedCount,0);
+    assert.equal(acceptance.coverage.evidenceCount,0,"open-topic quotations are not mechanically verified results");
+    assert.equal(acceptance.coverage.sourceAssociationCount,5,"all five genuine explicit native references, including a page-control candidate, are only source associations");
+    assert.equal(acceptance.coverage.toolOutputAssociationCount,0);
     assert.equal(acceptance.coverage.notDisclosedCount,1);assert.equal(acceptance.counts.not_disclosed,1);
-    assert.equal(acceptance.coverage.issues?.total,2);
-    assert.deepEqual(acceptance.coverage.issues?.items.map(x=>x.reason).sort(),["ambiguous_result","source_not_disclosed"]);
+    assert.ok(acceptance.coverage.issues?.items.some(x=>x.reason==="source_not_disclosed"));
+    assert.equal(acceptance.counts.condition_met,0);
     assert.ok(acceptance.facts.filter(f=>f.requirementId).every(f=>f.requirementSource==="model_registered"));
     assert.equal(acceptance.counts.condition_met,0);assert.equal(acceptance.semantic,"not_performed");
     const saved=done.deliveryVersions!.at(-1)!;
@@ -304,12 +307,14 @@ test("real ordinary five-topic dispatch, read and complete: dual coverage withou
     assert.equal(catalog?.hasExcerpt,true);assert.equal(catalog?.evidenceText,undefined,"private source text must not be projected to report viewers");
     assert.ok(!JSON.stringify(sources).includes(excerpts[1]));
     const unresolved=sources.find(x=>x.factId===itemFacts[4]!.id);
-    assert.ok(!unresolved?.hasExcerpt&&!unresolved?.evidenceText,"generic controls and forged quotes do not become proof excerpts");
+    assert.equal(unresolved?.citationState,"native_observation","an exact page-control quotation is an actual associated source, not proof of the queue's substantive result");
+    assert.equal(acceptance.coverage.evidenceCount,0,"even an explicitly associated control does not count as effective mechanical coverage");
+    assert.ok(!unresolved?.evidenceText,"unpublished raw text is not projected automatically");
     const ref=itemFacts[1]!.proofRef!;
     const privatePage=await deliveryProofSlice(f.store,f.employee.employeeId,done,saved.id,ref,0,"owner",async()=>true);
     assert.ok(privatePage&&"result" in privatePage);
     assert.equal(privatePage.requirementExcerpts?.find(x=>x.factId===itemFacts[1]!.id)?.text,excerpts[1]);
-    assert.equal(privatePage.requirementExcerpts?.find(x=>x.factId===itemFacts[4]!.id),undefined);
+    assert.notEqual(privatePage.requirementExcerpts?.find(x=>x.factId===itemFacts[4]!.id)?.text,"伪造不存在的排队结果","never preserve a fabricated quote as actual source data");
     assert.equal(await deliveryProofSlice(f.store,f.employee.employeeId,done,saved.id,ref,0,"other",async()=>true),undefined);
     const {Redactor}=await import("../server/core/util");
     const lateSecret=new Redactor();lateSecret.add(excerpts[1]!);
@@ -317,7 +322,7 @@ test("real ordinary five-topic dispatch, read and complete: dual coverage withou
     assert.ok(!redacted||!("result" in redacted),"a newly recognized private value must not be disclosed via a saved locator");
 
     const frozen=await readHostProofSummary(f.store,f.employee.employeeId,done,saved.id,"owner");
-    assert.ok(frozen?.requirementExcerpts?.length===4);
+    assert.ok(frozen?.requirementExcerpts?.length===5);
     assert.ok(!JSON.stringify(frozen.requirementExcerpts).includes(excerpts[1]),"saved locators never duplicate source text");
     const rows=await f.store.messages(done.workSession!);
     assert.equal(rows.filter(r=>r.role==="tool"&&r.name==="task_brief").length,0);
@@ -352,5 +357,44 @@ test("actual causal self-written then read content cannot become independent top
     assert.ok(done.hostAcceptance?.coverage?.issues?.items.some(i=>i.reason==="self_produced"));
     const detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,done.deliveryVersions!.at(-1)!.id);
     assert.ok(detail&&"hostCausalIndex" in detail&&detail.hostCausalIndex?.events.some(e=>e.relation==="read_after_write"));
+  }finally{await f.close();}
+});
+
+test("real summary-only report records authored statements and exact citations without another model turn", {timeout:30000}, async()=>{
+  const f=await fixture();let calls=0;
+  try{
+    const path=join(f.cwd,"public-page-fixture.txt");
+    const price="Pricing: Basic $8/month; $80/year.",models="Model | Multiplier: Example Flash 0.6×";
+    await writeFile(path,price+"\n"+models+"\nNavigation: adjust zoom and open help.");
+    const job=await f.add("请调查以下3项：\n1. 套餐价格及月付年付\n2. 模型目录与倍率\n3. 排队说明和等待时长");
+    const {ensureTaskRequirementSet}=await import("../server/core/task-requirements");
+    const claims=["基础档月付8美元、年付80美元","示例Flash倍率0.6×","等待时长暂未确认"];
+    const summary="| 项目 | 报告结论 | 原文 |\n|---|---|---|\n| 套餐 | "+claims[0]+" | "+price+" |\n| 模型 | "+claims[1]+" | 见原始目录 |\n| 排队 | "+claims[2]+" | 未确认 |";
+    f.engine.providers.chat=async(model,_system,_rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert.notEqual(model.selection,"p/forbidden");assert(!/delivery-(?:review|preview)|^audit:/.test(scene||""));
+      if(++calls===1)return call("read-source","read",{path});
+      assert.equal(calls,2);
+      const live=(await f.employee.findTask(job.id))!,root=await f.store.session(live.workSession!);
+      const set=await ensureTaskRequirementSet(f.store,root,live);assert.equal(set?.items.length,3);
+      const read=(await f.store.messages(root.id)).find(r=>r.role==="tool"&&r.name==="read")!;
+      const ref="main#"+read.seq;
+      return {...call("done","task_complete",{summary,evidence:"实际读取页面资料，排队尚未确认。",deliverableRefs:[],
+        coverage:[{id:set!.items[0].id,claim:claims[0],ref,evidence:price},{id:set!.items[1].id,claim:claims[1],ref,evidence:models},
+          {id:set!.items[2].id,claim:claims[2]}]}),model:model.selection};
+    };
+    const t=await f.run(job.id);assert.equal(t.status,"done",t.waiting||t.result);assert.equal(calls,2);
+    const saved=t.deliveryVersions!.at(-1)!,detail=await readDeliveryVersion(f.store,f.employee.employeeId,t,saved.id);
+    assert.ok(detail&&"text" in detail&&detail.hostAcceptance);assert.equal(detail.body,"");
+    assert.equal(detail.hostAcceptance.coverage?.evidenceCount,0);
+    assert.equal(detail.hostAcceptance.coverage?.programVerifiedCount,0);
+    assert.equal(detail.hostAcceptance.coverage?.sourceAssociationCount,2);
+    const facts=detail.hostAcceptance.facts.filter(f=>f.requirementId),map=new Map((detail.hostRequirementClaims||[]).map(c=>[c.factId,c]));
+    assert.deepEqual(facts.map(f=>map.get(f.id)?.text),claims);
+    assert.deepEqual(facts.map(f=>map.get(f.id)?.citationState),["native_observation","native_observation","unlinked"]);
+    assert.equal(detail.hostRequirementSources?.find(s=>s.factId===facts[0].id)?.evidenceText,price,"the full exact public source sentence in the summary-only report");
+    assert.equal(detail.hostRequirementSources?.find(s=>s.factId===facts[1].id)?.evidenceText,undefined);
+    assert.equal(detail.hostRequirementSources?.find(s=>s.factId===facts[2].id),undefined);
+    assert.equal((await f.store.messages(t.workSession!)).filter(m=>m.role==="tool"&&m.name==="read").length,1);
+    assert.equal((await f.store.messages(t.workSession!)).filter(m=>m.role==="tool"&&m.name==="task_brief").length,0);
   }finally{await f.close();}
 });

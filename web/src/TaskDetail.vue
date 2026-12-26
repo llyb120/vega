@@ -527,7 +527,7 @@ async function toggleReportCausal() {
       } else {
         // Keep only the exact authorized presentation fields. The original
         // per-proof ACL is still enforced by HostAcceptancePanel's GET.
-        reportCausal.value={versionId:version.id,acceptance:detail.hostAcceptance,index:detail.hostCausalIndex,issues:detail.hostCoverageIssues,requirementSources:detail.hostRequirementSources};
+        reportCausal.value={versionId:version.id,acceptance:detail.hostAcceptance,index:detail.hostCausalIndex,issues:detail.hostCoverageIssues,requirementSources:detail.hostRequirementSources,requirementClaims:detail.hostRequirementClaims};
       }
     } catch {
       if(!signal.aborted&&reportCausalRequest===controller)reportCausalUnavailable.value="未能读取本版因果链。记录可能已不可用，或当前无权查看。";
@@ -1120,7 +1120,7 @@ async function runScheduleAction(action) {
             <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" :download-only="verificationAnchored(file, [delivery?.lead,parsedResult?.mainContent,draft?.text].filter(Boolean).join('\n'))" :annotate-image="annotateDeliveryImage" />
           </div>
         </div>
-        <details v-if="parsedResult.mainContent" class="result-evidence result-body">
+        <details v-if="parsedResult.mainContent" class="result-evidence result-body" :open="!delivery.lead">
           <summary class="result-evidence-summary">
             <span class="result-evidence-label">交付正文</span>
           </summary>
@@ -1141,7 +1141,7 @@ async function runScheduleAction(action) {
           <p v-if="reportCausalLoading" class="detail-note" role="status">正在读取本版因果关系…</p>
           <p v-else-if="reportCausalUnavailable" class="detail-note" role="status">{{ reportCausalUnavailable }}</p>
           <HostAcceptancePanel v-if="task.hostAcceptance" :acceptance="reportCausal?.acceptance || task.hostAcceptance"
-            :causal-index="reportCausal?.index" :coverage-issues="reportCausal?.issues" :requirement-sources="reportCausal?.requirementSources"
+            :causal-index="reportCausal?.index" :coverage-issues="reportCausal?.issues" :requirement-sources="reportCausal?.requirementSources" :requirement-claims="reportCausal?.requirementClaims"
             :version-detail="!!reportCausal" :open-causal="!!reportCausal"
             :version-id="reportCausal?.versionId || currentReportVersion?.id"
             :employee-id="employeeId" :task-id="task.id" :group-id="groupId" :api="api" />
