@@ -1431,7 +1431,8 @@ export default defineEventHandler(async (event) => {
       if (path[2] === "tasks" && path[4] === "performance" && path.length === 5 && method === "GET") {
         setHeader(event,"Cache-Control","no-store");
         const associationDiagnostics=query.size===1&&query.get("associationDiagnostics")==="1";
-        check(query.size===0||associationDiagnostics,400,"任务统计只支持当前执行帧");
+        const toolDiagnostics=query.size===1&&query.get("toolDiagnostics")==="1";
+        check(query.size===0||associationDiagnostics||toolDiagnostics,400,"任务统计只支持当前执行帧");
         const taskId=decodeURIComponent(path[3]||"");
         const authorizedTask=async()=>{
           const currentUser=await auth.user(user.id);
@@ -1451,11 +1452,13 @@ export default defineEventHandler(async (event) => {
         const initial=await authorizedTask();
         check(initial?.ownerId,404,"任务统计不存在");
         const fence=performanceTaskFence(initial.task,initial.ownerId);
-        const authorizeAssociationDiagnostics=associationDiagnostics?async()=>{
+        const authorizeDiagnostic=async()=>{
           const live=await authorizedTask();
           return !!live&&live.diagnosticAccess&&live.ownerId===initial.ownerId&&live.ownerId===user.id&&live.chatSession===initial.chatSession&&
             performanceTaskFence(live.task,live.ownerId)===fence;
-        }:undefined;
+        };
+        const authorizeAssociationDiagnostics=associationDiagnostics?authorizeDiagnostic:undefined;
+        const authorizeToolDiagnostics=toolDiagnostics?authorizeDiagnostic:undefined;
         // Only the exact source sessions actually inspected by the owner
         // contribute to this ephemeral redaction epoch, never unrelated Bots.
         const diagnosticRedactors=new Map<string,string>();
@@ -1464,7 +1467,7 @@ export default defineEventHandler(async (event) => {
           if(!diagnosticRedactors.has(sid))diagnosticRedactors.set(sid,redactionDigest(sid));
           return engine.redactors.get(sid);
         }:undefined;
-        const result=await readTaskPerformance(store,employee.employeeId,initial.ownerId,initial.task,{id:user.id,chatSession:initial.chatSession,authorizeAssociationDiagnostics,sourceRedactor});
+        const result=await readTaskPerformance(store,employee.employeeId,initial.ownerId,initial.task,{id:user.id,chatSession:initial.chatSession,authorizeAssociationDiagnostics,authorizeToolDiagnostics,sourceRedactor});
         const live=await authorizedTask();
         check(live?.ownerId&&live.chatSession===initial.chatSession&&performanceTaskFence(live.task,live.ownerId)===fence,404,"任务统计已变化");
         if(associationDiagnostics&&result.completionAssociations){
@@ -1473,6 +1476,7 @@ export default defineEventHandler(async (event) => {
               [...diagnosticRedactors].some(([sid,digest])=>redactionDigest(sid)!==digest))
             result.completionAssociations.citationDiagnostics=null;
         }
+        if(toolDiagnostics&&result.toolDiagnostics&&!await authorizeDiagnostic().catch(()=>false))result.toolDiagnostics=null;
         return result;
       }
       // 单条任务详情：O(1) 按 ID 读取完整任务（支持周期定时子任务，含 templateTitle），避免深链/导出退化为全量拉取。

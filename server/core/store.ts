@@ -1809,7 +1809,7 @@ export class Store {
   /** Task-performance diagnostics: bounded host metadata only. The caller
    * validates task/account/frame first. IDs below are internal join keys, not
    * part of the public response. Never select transcript/payload/model names. */
-  async performanceRows(session: string, after: number, through: number, limit: number) {
+  async performanceRows(session: string, after: number, through: number, limit: number, toolDiagnostics=false) {
     const fields = ["role","at","runtime","error","codingGate","historicalRead","retiredContextReceipt",
       "name","callId","diagnostics.modelElapsedMs","diagnostics.attempts","diagnostics.emptyRetries","diagnostics.retryLatencyMs",
       "phaseWork.id","phaseWork.phase.seq","phaseWork.phase.callId","phaseWork.stage","phaseWork.queueMs","phaseWork.runMs"];
@@ -1828,6 +1828,50 @@ export class Store {
       const expr=this.db.dialect==="sqlite"?`json_extract(data,'${path}')`:`JSON_UNQUOTE(JSON_EXTRACT(data,'${path}'))`;
       return `CASE WHEN LENGTH(${expr})<=512 THEN ${expr} END AS call${i}${field}`;
     })).flat();
+    if(toolDiagnostics){
+      // SQL returns only a fixed action enum; never an argument, URL,
+      // selector, evaluation expression, query text, or tool result.
+      // A private/replayed record invalidates the optional diagnostic.
+      for(const field of ["privateResultRef","skillReplayHash"]){
+        projections.push(`CASE WHEN ${this.json("$."+field)} IS NOT NULL THEN 1 ELSE 0 END AS ${field==="privateResultRef"?"privateReceipt":"replayedReceipt"}`);
+      }
+      for(let i=0;i<8;i++){
+        // Array indices are host-generated constants. Match case exactly on
+        // both dialects; never permit a DB collation to broaden the enum.
+        const extract=(path:string)=>this.db.dialect==="sqlite"?`json_extract(data,'${path}')`:`JSON_UNQUOTE(JSON_EXTRACT(data,'${path}'))`;
+        const literal=(path:string)=>this.db.dialect==="sqlite"?extract(path):`CAST(${extract(path)} AS BINARY)`;
+        const name=literal(`$.calls[${i}].name`);
+        const action=literal(`$.calls[${i}].arguments.action`);
+        const op=literal(`$.calls[${i}].arguments.op`);
+        const queryPath=`$.calls[${i}].arguments.query`;
+        const query=extract(queryPath);
+        const queryType=this.db.dialect==="sqlite"?`json_type(data,'${queryPath}')`:
+          `LOWER(JSON_TYPE(JSON_EXTRACT(data,'${queryPath}')))`;
+        // ECMAScript whitespace from the actual query trim rule, plus
+        // conservative U+0085. Compare only existence of a bounded nonblank
+        // request field, never the keyword, length or success of the read.
+        const blanks=" \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+        const nonblank=this.db.dialect==="sqlite"?`(${query} GLOB '*[^${blanks}]*' AND INSTR(${query},CHAR(0))=0 AND LENGTH(${query})<=4096)`:
+          `(REGEXP_LIKE(${query},'[^${blanks}]','c') AND LOCATE(CHAR(0),${query})=0 AND CHAR_LENGTH(${query})<=4096)`;
+        const queryPresent=`(${queryType} IN ('text','string') AND ${nonblank})`;
+        callFields.push(`CASE
+          WHEN ${name}='browser_tabs' THEN CASE
+            WHEN ${action}='open' THEN CASE WHEN ${queryPresent} THEN 'tabs_open_query_supplied' ELSE 'tabs_open' END
+            WHEN ${action}='goto' THEN CASE WHEN ${queryPresent} THEN 'tabs_goto_query_supplied' ELSE 'tabs_goto' END
+            WHEN ${action}='reload' THEN 'tabs_reload'
+            WHEN ${action}='close' THEN 'tabs_close'
+            WHEN ${action}='list' OR ${action} IS NULL THEN 'tabs_list'
+            ELSE 'tabs_other' END
+          WHEN ${name}='browser_view' THEN CASE WHEN ${queryPresent} THEN 'view_query_supplied' ELSE 'view_other' END
+          WHEN ${name}='task_brief' THEN CASE
+            WHEN ${op}='coverage' THEN 'brief_coverage'
+            WHEN ${op}='evidence' THEN 'brief_evidence'
+            WHEN ${op}='set' THEN 'brief_set'
+            WHEN ${op}='read' OR ${op} IS NULL THEN 'brief_read'
+            ELSE 'brief_other' END
+          ELSE NULL END AS call${i}category`);
+      }
+    }
     return this.all(`SELECT seq,${projections.join(",")},${callFields.join(",")},
       ${this.jsonLength("$.calls")} AS callCount,CASE WHEN ${this.json("$.model")} IS NOT NULL THEN 1 ELSE 0 END AS hasModel
       FROM messages WHERE session=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?`,session,after,through,limit);
@@ -1909,6 +1953,12 @@ export class Store {
   async performanceStageSessions(root: string, limit: number): Promise<Session[]> {
     const rows = await this.all("SELECT data FROM sessions WHERE source=? ORDER BY id LIMIT ?",root,limit);
     return rows.map(row=>JSON.parse(row.data) as Session);
+  }
+  /** Optional terminal diagnostic membership fence: internal IDs only,
+   * not a second read of session data or prompts. */
+  async performanceStageIds(root:string,limit:number):Promise<string[]>{
+    const rows=await this.all("SELECT id FROM sessions WHERE source=? ORDER BY id LIMIT ?",root,limit);
+    return rows.map(row=>row.id);
   }
   async performanceAdvisorLinks(root: string, limit: number) {
     return this.all(`SELECT ${this.json("$.sessionId")} AS sessionId,${this.json("$.startMsgSeq")} AS startMsgSeq,

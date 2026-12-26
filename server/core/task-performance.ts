@@ -120,6 +120,92 @@ function taskBatches(rows:Row[],from:number,to:number):BatchResult {
   finish();return result;
 }
 
+/** Optional, closed numeric breakdown computed from the same bounded
+ * current-frame assistant/tool joins. No transcript, identifiers, arbitrary
+ * names, or argument values leave this function. */
+const toolKinds=["tabs_open","tabs_open_query_supplied","tabs_goto","tabs_goto_query_supplied","tabs_reload","tabs_list","tabs_close","tabs_other",
+  "view_query_supplied","view_other","browser_eval","browser_act","browser_debug","browser_download","browser_experience",
+  "brief_coverage","brief_evidence","brief_set","brief_read","brief_other","phase_context","delegate","send_message","task_complete","read","other"] as const;
+type ToolKind=typeof toolKinds[number];
+const toolKindSet=new Set<string>(toolKinds);
+function toolKind(name:string,row:Row,index:number):ToolKind{
+  const category=row["call"+index+"category"];
+  if(typeof category==="string"&&toolKindSet.has(category)&&
+    (name==="browser_tabs"&&category.startsWith("tabs_")||name==="browser_view"&&category.startsWith("view_")||
+      name==="task_brief"&&category.startsWith("brief_")))return category as ToolKind;
+  if(name==="browser_tabs")return "tabs_other";
+  if(name==="browser_view")return "view_other";
+  if(name==="task_brief")return "brief_other";
+  return ["browser_eval","browser_act","browser_debug","browser_download","browser_experience","phase_context","delegate","send_message","task_complete","read"].includes(name)
+    ?name as ToolKind:"other";
+}
+type ToolCounter={proposed:number;matchedReceipts:number;errorReceipts:number;hostRejectedReceipts:number};
+const newCounter=():ToolCounter=>({proposed:0,matchedReceipts:0,errorReceipts:0,hostRejectedReceipts:0});
+type ToolBreakdown={counter:ToolCounter;singleCallBatches:number;multiCallBatches:number;matchedBatches:number;unpairedBatches:number;
+  spans:Span[];families:Map<ToolKind,ToolCounter>;limited:boolean};
+const makeBreakdown=():ToolBreakdown=>({counter:newCounter(),singleCallBatches:0,multiCallBatches:0,matchedBatches:0,
+  unpairedBatches:0,spans:[],families:new Map(),limited:false});
+function accumulateBreakdown(rows:Row[],from:number,to:number,out:ToolBreakdown):boolean{
+  const restricted=(r:Row)=>bool(r.privateReceipt)||bool(r.replayedReceipt);
+  // Withhold the entire optional detail rather than disclose protected
+  // record presence or counts by omitting individual private receipts.
+  if(rows.some(r=>restricted(r)||bool(r.retired)||bool(r.historicalRead)||number(r.privateReceipt)===undefined||
+    number(r.replayedReceipt)===undefined||r.role==="assistant"&&(number(r.callCount)??0)>8))return false;
+  // A recycled/ambiguous call identifier must not attribute a later
+  // receipt to a different action. Only exact one-to-one row metadata.
+  const authors=new Map<string,number>(),returns=new Map<string,number>();
+  for(const row of rows)if(usable(row)){
+    if(row.role==="assistant")for(const key of callKeys(row).calls)authors.set(key.id,(authors.get(key.id)||0)+1);
+    if(row.role==="tool"){const id=str(row.callId);if(id)returns.set(id,(returns.get(id)||0)+1);}
+  }
+  let batch:{row:Row;keys:ReturnType<typeof callKeys>;found:Map<string,Row>;ambiguous:boolean}|undefined;
+  const finish=()=>{
+    if(!batch)return;
+    const {row,keys,found,ambiguous}=batch;
+    batch=undefined;
+    if(!keys.count)return;
+    if(!keys.complete){out.unpairedBatches++;out.limited=true;return;}
+    if(keys.count===1)out.singleCallBatches++;else out.multiCallBatches++;
+    for(const key of keys.calls){
+      const kind=toolKind(key.name,row,key.index),counts=out.families.get(kind)||newCounter();
+      counts.proposed++;out.counter.proposed++;
+      out.families.set(kind,counts);
+    }
+    const start=positive(row.at),ends=[...found.values()].map(r=>positive(r.at));
+    if(ambiguous||found.size!==keys.count||!keys.calls.every(key=>authors.get(key.id)===1&&returns.get(key.id)===1)||start===undefined||start<from||
+      ends.some(v=>v===undefined||v<start||v>to)){
+      out.unpairedBatches++;out.limited=true;return;
+    }
+    out.matchedBatches++;out.spans.push({start,end:Math.max(start,...ends as number[])});
+    for(const key of keys.calls){
+      const returned=found.get(key.id)!,counts=out.families.get(toolKind(key.name,row,key.index))!;
+      counts.matchedReceipts++;out.counter.matchedReceipts++;
+      if(bool(returned.error)){counts.errorReceipts++;out.counter.errorReceipts++;}
+      if(bool(returned.codingGate)){counts.hostRejectedReceipts++;out.counter.hostRejectedReceipts++;}
+    }
+  };
+  for(const row of rows){
+    if(!usable(row))continue;
+    if(row.role==="assistant"){
+      finish();
+      const keys=callKeys(row);
+      if(keys.count)batch={row,keys,found:new Map(),ambiguous:false};
+    }else if(row.role==="tool"){
+      const id=str(row.callId);
+      if(batch&&id&&batch.keys.calls.some(k=>k.id===id&&k.name===row.name)){
+        if(batch.found.has(id))batch.ambiguous=true;
+        batch.found.set(id,row);
+      }else out.limited=true;
+    }
+  }
+  finish();return true;
+}
+function summarizeBreakdown(b:ToolBreakdown){
+  return {...b.counter,singleCallBatches:b.singleCallBatches,multiCallBatches:b.multiCallBatches,matchedBatches:b.matchedBatches,
+    unpairedBatches:b.unpairedBatches,matchedBatchWallUpperBoundMs:b.spans.length?union(b.spans):null,
+    families:Object.fromEntries(toolKinds.flatMap(kind=>b.families.has(kind)?[[kind,b.families.get(kind)!]]:[]))};
+}
+
 type CompletionClaimFields={coverageItems:number;claimFields:number;nonemptyStringClaimFields:number};
 /** Inspect only owner-created final matched submissions when explicitly
  * requested. Every status describes an observed field/literal, not a guessed
@@ -236,7 +322,7 @@ async function completionAssociations(store:Store,employeeId:string,ownerId:stri
 }
 
 export async function readTaskPerformance(store:Store,employeeId:string,ownerId:string,task:Task,
-  viewer:{id:string;chatSession?:string;authorizeAssociationDiagnostics?:()=>Promise<boolean>;sourceRedactor?:(sessionId:string)=>Redactor|undefined},observedAt=Date.now()){
+  viewer:{id:string;chatSession?:string;authorizeAssociationDiagnostics?:()=>Promise<boolean>;authorizeToolDiagnostics?:()=>Promise<boolean>;sourceRedactor?:(sessionId:string)=>Redactor|undefined},observedAt=Date.now()){
   const created=positive(task.createdAt),finished=terminal(task.status)?positive(task.finishedAt):undefined;
   const until=finished!==undefined&&finished<=observedAt?finished:observedAt;
   const reasons=new Set<string>();
@@ -245,7 +331,7 @@ export async function readTaskPerformance(store:Store,employeeId:string,ownerId:
     taskWallMs,taskWallFinal:finished!==undefined&&finished<=observedAt};
   // No fabricated 0 measurements for an unbound, retired or legacy frame.
   const unavailable=(reason:string)=>({...base,state:"unavailable" as const,limitations:[reason],model:null,experts:null,tools:null,
-    usage:null,run:null,notice:null,completionAssociations:null});
+    usage:null,run:null,notice:null,completionAssociations:null,...(viewer.authorizeToolDiagnostics&&{toolDiagnostics:null})});
   if(!task.workSession||task.group||task.novaVerify||await store.object(RETIRED_TASK_HISTORY,task.id))return unavailable("no_authorized_current_frame");
   const root=await store.session(task.workSession).catch(()=>undefined);
   if(!root||root.employeeId!==employeeId||root.ownerId!==ownerId||root.taskId!==task.id||root.phaseParent||root.stageSource||
@@ -263,8 +349,24 @@ export async function readTaskPerformance(store:Store,employeeId:string,ownerId:
   if(children.length!==Math.min(candidates.length,MAX_STAGES))reasons.add("unbound_stage");
   const cuts=await store.lastSeqs([root.id,...children.map(c=>c.id)]);
   const rootThrough=cuts.get(root.id)??0;
+  const diagnosticRequested=!!viewer.authorizeToolDiagnostics;
+  const toolAuthorized=async()=>{try{return !!await viewer.authorizeToolDiagnostics?.();}catch{return false;}};
+  const diagnosticVersion=task.deliveryVersions?.at(-1);
+  const detail=diagnosticRequested&&base.taskWallFinal&&task.status==="done"&&viewer.id===ownerId&&
+    !!diagnosticVersion&&isFinalDeliveryVersionStatus(diagnosticVersion.status)&&
+    diagnosticVersion.revisionFamily===reportFrame(employeeId,task)&&!!diagnosticVersion.hostAcceptance?.digest&&
+    (!diagnosticVersion.ownerOnly||diagnosticVersion.ownerOnly===viewer.id)&&await toolAuthorized();
+  let optionalProjection=detail;
+  const readRows=async(id:string,after:number,through:number,limit:number)=>{
+    if(optionalProjection){
+      try{return await store.performanceRows(id,after,through,limit,true);}
+      catch{optionalProjection=false;} // unsupported/failed opt-in SQL never breaks ordinary statistics
+    }
+    return store.performanceRows(id,after,through,limit);
+  };
   const ranges:Range[]=[{session:root,after:floor,through:rootThrough,from:frameStart,to:until,role:"main"}];
-  const rawRoot=await store.performanceRows(root.id,floor,rootThrough,MAX_ROWS+1) as Row[];
+  const rawRoot=await readRows(root.id,floor,rootThrough,MAX_ROWS+1) as Row[];
+  const diagnosticFences=optionalProjection?[{id:root.id,after:floor,through:rootThrough,limit:MAX_ROWS+1,digest:partialDigest(rawRoot)}]:undefined;
   if(rawRoot.length>MAX_ROWS)reasons.add("row_limit");
   const rootRows=rawRoot.slice(0,MAX_ROWS).filter(r=>(positive(r.at)??0)>=frameStart&&(positive(r.at)??Infinity)<=until);
   const issued=new Map<number,ReturnType<typeof callKeys>>(),issuedAt=new Map<number,number>();
@@ -326,16 +428,28 @@ export async function readTaskPerformance(store:Store,employeeId:string,ownerId:
   const models=performanceModels(),byRole={main:performanceModels(),browser:performanceModels(),ui:performanceModels(),coding:performanceModels(),advisor:performanceModels()};
   const tool={proposed:0,receipts:0,errorReceipts:0,hostRejectedReceipts:0,incompleteBatches:0,completionProposed:0,completionMatched:0};
   const spans:Span[]=[],completionSpans:Span[]=[];
+  const toolDetails=optionalProjection?new Map<Range["role"],ToolBreakdown>():undefined;
+  let detailAllowed=optionalProjection&&rawRoot.every(r=>(positive(r.at)??0)>=frameStart&&(positive(r.at)??Infinity)<=until&&positive(r.seq)!==undefined);
   let left=MAX_ROWS;
   for(const range of ranges){
     if(left<=0){reasons.add("row_limit");break;}
-    const raw=range.session.id===root.id?rootRows:await store.performanceRows(range.session.id,range.after,range.through,left+1) as Row[];
+    const limit=left+1;
+    const raw=range.session.id===root.id?rootRows:await readRows(range.session.id,range.after,range.through,limit) as Row[];
+    if(diagnosticFences&&range.session.id!==root.id)diagnosticFences.push({id:range.session.id,after:range.after,through:range.through,limit,digest:partialDigest(raw)});
+    if(!optionalProjection)detailAllowed=false;
+    if(detailAllowed&&raw.some(r=>(positive(r.at)??0)<range.from||(positive(r.at)??Infinity)>range.to||
+      (positive(r.seq)??0)<=range.after||(positive(r.seq)??Infinity)>range.through))detailAllowed=false;
     if(raw.length>left)reasons.add("row_limit");
     const rows=raw.slice(0,left).filter(r=>(positive(r.at)??0)>=range.from&&(positive(r.at)??Infinity)<=range.to);
     left-=Math.min(left,raw.length);
     for(const row of rows)if(row.role==="assistant"&&usable(row)&&
       (bool(row.hasModel)||number(row.modelElapsedMs)!==undefined||positive(row.attempts)!==undefined)){
       addModel(models,row,range.from);addModel(byRole[range.role],row,range.from);
+    }
+    if(toolDetails&&detailAllowed){
+      const b=toolDetails.get(range.role)||makeBreakdown();
+      if(!accumulateBreakdown(rows,range.from,range.to,b))detailAllowed=false;
+      else toolDetails.set(range.role,b);
     }
     const batches=taskBatches(rows,range.from,range.to);
     for(const k of Object.keys(tool) as (keyof typeof tool)[]){
@@ -432,6 +546,50 @@ export async function readTaskPerformance(store:Store,employeeId:string,ownerId:
         await store.lastSeq(root.id)!==rootThrough||!await viewer.authorizeAssociationDiagnostics?.())
       associations.citationDiagnostics=null;
   }
+  let diagnostic:null|{complete:boolean;receiptOutcome:"recorded_flags_only";queryClassification:"bounded_nonblank_request_field_only";byRole:Record<string,ReturnType<typeof summarizeBreakdown>>}=null;
+  const unsafeScope=[...reasons].some(reason=>reason.endsWith("_limit")||
+    ["other_execution_sessions_not_included","unbound_stage","unbound_stage_run","retired_stage","missing_stage_boundaries"].includes(reason));
+  try{
+    if(toolDetails&&diagnosticFences&&detailAllowed&&optionalProjection&&!unsafeScope&&associations.matchStatus==="matched"&&version&&await toolAuthorized()){
+      const ids=[...new Set(ranges.map(range=>range.session.id))];
+      const liveCuts=await store.lastSeqs(ids);
+      const stable=ids.every(id=>liveCuts.get(id)===cuts.get(id));
+      const finalProof=stable&&await readHostProofSummary(store,employeeId,task,version.id,viewer.id).catch(()=>undefined);
+      if(finalProof&&finalProof.acceptance.digest===version.hostAcceptance?.digest&&await toolAuthorized()&&
+        !await retiredContext(store,root.id)&&sessionFence(await store.session(root.id))===fence){
+        let stableChildren=true;
+        for(const [id,old] of childFences){
+          const live=await store.session(id).catch(()=>undefined);
+          if(!live||await retiredContext(store,id)||sessionFence(live)!==old){stableChildren=false;break;}
+        }
+        // Existing row watermarks alone cannot detect an in-place mutation
+        // of protected flags or action metadata. Re-check only the exact
+        // same bounded, closed SQL projections, never underlying payload.
+        // This work exists only in the affirmative opt-in terminal request.
+        if(stableChildren){
+          for(const f of diagnosticFences){
+            if(!await toolAuthorized()){stableChildren=false;break;}
+            const current=await store.performanceRows(f.id,f.after,f.through,f.limit,true);
+            if(partialDigest(current)!==f.digest){stableChildren=false;break;}
+          }
+        }
+        const finalCuts=stableChildren?await store.lastSeqs(ids):undefined;
+        if(finalCuts&&ids.every(id=>finalCuts.get(id)===cuts.get(id))&&await toolAuthorized()&&
+          !await retiredContext(store,root.id)&&sessionFence(await store.session(root.id))===fence){
+          for(const [id,old] of childFences){
+            const live=await store.session(id).catch(()=>undefined);
+            if(!live||await retiredContext(store,id)||sessionFence(live)!==old){stableChildren=false;break;}
+          }
+          const finalStageIds=stableChildren?await store.performanceStageIds(root.id,MAX_STAGES+1):undefined;
+          const finalAdvisorLinks=stableChildren?(children.some(s=>s.phaseRole==="planner"||s.phaseRole==="verifier")?await store.performanceAdvisorLinks(root.id,MAX_RUNS+1):[]):undefined;
+          if(stableChildren&&finalStageIds&&partialDigest(finalStageIds)===partialDigest(candidates.map(s=>s.id))&&
+            finalAdvisorLinks&&partialDigest(finalAdvisorLinks)===partialDigest(advisor)&&await toolAuthorized())
+            diagnostic={complete:[...toolDetails.values()].every(b=>!b.limited),receiptOutcome:"recorded_flags_only",
+              queryClassification:"bounded_nonblank_request_field_only",byRole:Object.fromEntries([...toolDetails].map(([role,b])=>[role,summarizeBreakdown(b)]))};
+        }
+      }
+    }
+  }catch{diagnostic=null;} // only optional diagnostics fail closed
   return {...base,state:reasons.size?"partial" as const:"recorded" as const,limitations:[...reasons],
     model:{...models,modelWindowCumulativeMs:models.timedRounds?models.modelWindowCumulativeMs:null,
       modelWindowUnionMs:null,byRole:Object.fromEntries(Object.entries(byRole).map(([k,v])=>[k,{...v,modelWindowCumulativeMs:v.timedRounds?v.modelWindowCumulativeMs:null}]))},
@@ -439,5 +597,5 @@ export async function readTaskPerformance(store:Store,employeeId:string,ownerId:
       matchedCompletionBatches:completionSpans.length,matchedCompletionWallUpperBoundMs:completionSpans.length?union(completionSpans):null,
       completionWallUpperBoundMs:completionSpans.length&&tool.completionMatched===tool.completionProposed&&!reasons.has("row_limit")?union(completionSpans):null,
       lastMatchedCompletionUpperBoundMs:completionSpans.length?completionSpans.at(-1)!.end-completionSpans.at(-1)!.start:null},
-    usage,run,notice,completionAssociations:associations};
+    usage,run,notice,completionAssociations:associations,...(diagnosticRequested&&{toolDiagnostics:diagnostic})};
 }
