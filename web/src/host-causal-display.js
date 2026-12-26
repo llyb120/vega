@@ -34,6 +34,8 @@ export function causalDisplay(index) {
       state: own(causalStateLabels, raw.state) ? raw.state : "unknown",
       proofRef: nonempty(raw.proofRef) ? raw.proofRef : undefined,
       after: raw.after, relation: raw.relation, invalidatedBy: raw.invalidatedBy,
+      processResult: raw.processResult?.kind === "exit" && Number.isSafeInteger(raw.processResult.code) ? {kind:"exit",code:raw.processResult.code} :
+        raw.processResult?.kind === "running" ? {kind:"running"} : undefined,
     };
     let group = groups.get(groupKey);
     if (!group) {

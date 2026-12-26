@@ -9,7 +9,7 @@ import {Catalog} from "../server/core/catalog";
 import {Subscriptions} from "../server/core/subscriptions";
 import {Chrome} from "../server/core/chrome";
 import {ChromeBridge} from "../server/core/chrome-bridge";
-import {readHostProofSummary,readDeliveryVersion} from "../server/core/delivery-versions";
+import {readHostProofSummary,readDeliveryVersion,deliveryProofSlice} from "../server/core/delivery-versions";
 import {workerOwner} from "./worker-fixture";
 
 async function fixture(){
@@ -277,9 +277,10 @@ test("real ordinary five-topic dispatch, read and complete: dual coverage withou
       assert.equal(set?.scope,"registered");assert.equal(set?.items.length,5);
       const row=(await f.store.messages(root.id)).find(m=>m.name==="read"&&m.role==="tool")!;
       assert.ok(row.text?.includes(excerpts[0]!));const ref="main#"+row.seq;
-      return call("done","task_complete",{summary:"查得前三项，额度窗口未公布，排队说明仍未确认。",evidence:"实际读取服务资料。",deliverableRefs:[],
+      const report="# 服务资料调查\n\n"+excerpts[0]+"\n\n目录与节能档实际读取了各自对应的说明，报告只说明本次所读来源的范围，不推断其他网站或后续变化。\n\n"+excerpts[3]+"\n\n关于排队，仅取得普通页面控件说明，并不能证明等待时间或限流规则，因此明确保留未确认项。\n\n所列已调查内容来自本次实际原始记录。不能把任何未公开信息推为不存在，不能把界面操作结果当成服务业务结果，也不能将所读资料的历史状态解释为未来承诺。\n\n本次报告没有通过页面控制功能获得排队业务数据。后续若需要判断服务选择，可结合正式说明与适用条件，区分价格变化和未披露额度给决策带来的限制。当前记录只覆盖已登记事项的所读结果，不宣称已查遍所有页面，也不暗示所有服务性能已经通过测试。";
+      return {...call("done","task_complete",{summary:"查得前三项，额度窗口未公布，排队说明仍未确认。",evidence:"实际读取服务资料。",
         coverage:[...set!.items.map((item,i)=>({id:item.id,ref,evidence:excerpts[i],outcome:i===3?"not_disclosed":"observed"})),
-          {id:set!.items[4].id,ref,evidence:"伪造不存在的排队结果",outcome:"observed"}]});
+          {id:set!.items[4].id,ref,evidence:"伪造不存在的排队结果",outcome:"observed"}]}),model:model.selection,text:report};
     };
     const done=await f.run(job.id);
     assert.equal(done.status,"done",done.waiting||done.result);assert.equal(calls,2);
@@ -295,6 +296,29 @@ test("real ordinary five-topic dispatch, read and complete: dual coverage withou
     const saved=done.deliveryVersions!.at(-1)!;
     const detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,saved.id);
     assert.ok(detail&&"hostAcceptance" in detail);assert.deepEqual(detail.hostAcceptance?.coverage,acceptance.coverage);
+    const itemFacts=acceptance.facts.filter(f=>f.requirementId);
+    const sources=detail.hostRequirementSources;assert.ok(sources);
+    const price=sources.find(x=>x.factId===itemFacts[0]!.id),catalog=sources.find(x=>x.factId===itemFacts[1]!.id);
+    assert.equal(price?.evidenceText,excerpts[0],"public proof shows the exact already-published source statement");
+    assert.equal(price?.label,"读取文件");
+    assert.equal(catalog?.hasExcerpt,true);assert.equal(catalog?.evidenceText,undefined,"private source text must not be projected to report viewers");
+    assert.ok(!JSON.stringify(sources).includes(excerpts[1]));
+    const unresolved=sources.find(x=>x.factId===itemFacts[4]!.id);
+    assert.ok(!unresolved?.hasExcerpt&&!unresolved?.evidenceText,"generic controls and forged quotes do not become proof excerpts");
+    const ref=itemFacts[1]!.proofRef!;
+    const privatePage=await deliveryProofSlice(f.store,f.employee.employeeId,done,saved.id,ref,0,"owner",async()=>true);
+    assert.ok(privatePage&&"result" in privatePage);
+    assert.equal(privatePage.requirementExcerpts?.find(x=>x.factId===itemFacts[1]!.id)?.text,excerpts[1]);
+    assert.equal(privatePage.requirementExcerpts?.find(x=>x.factId===itemFacts[4]!.id),undefined);
+    assert.equal(await deliveryProofSlice(f.store,f.employee.employeeId,done,saved.id,ref,0,"other",async()=>true),undefined);
+    const {Redactor}=await import("../server/core/util");
+    const lateSecret=new Redactor();lateSecret.add(excerpts[1]!);
+    const redacted=await deliveryProofSlice(f.store,f.employee.employeeId,done,saved.id,ref,0,"owner",async()=>true,lateSecret);
+    assert.ok(!redacted||!("result" in redacted),"a newly recognized private value must not be disclosed via a saved locator");
+
+    const frozen=await readHostProofSummary(f.store,f.employee.employeeId,done,saved.id,"owner");
+    assert.ok(frozen?.requirementExcerpts?.length===4);
+    assert.ok(!JSON.stringify(frozen.requirementExcerpts).includes(excerpts[1]),"saved locators never duplicate source text");
     const rows=await f.store.messages(done.workSession!);
     assert.equal(rows.filter(r=>r.role==="tool"&&r.name==="task_brief").length,0);
     assert.equal(rows.filter(r=>r.role==="tool"&&r.name==="read").length,1);

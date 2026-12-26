@@ -1,5 +1,5 @@
 import type { HostAcceptance } from "../../shared/host-delivery-proof";
-import { validHostProofSummary, readHostProofSlice, projectHostCausalIndex, projectHostCoverageIssues, type HostProofSummaryV1 } from "./host-proof";
+import { validHostProofSummary, readHostProofSlice, projectHostCausalIndex, projectHostCoverageIssues, projectHostRequirementSources, type HostProofSummaryV1 } from "./host-proof";
 import type { Redactor } from "./util";
 import type { QueryPage } from "./review-evidence-query";
 import { revisionKey } from "./artifact-revision";
@@ -325,8 +325,8 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
   const ownerId = await store.archiveOwnerId(["employees", employee]);
   const text = await store.files.resolveTaskScreenshots({ employeeId: employee, taskId: task.id, ownerId }, row.text);
   const proof=version.hostAcceptance?await readHostProofSummary(store,employee,task,versionId,version.ownerOnly):undefined;
-  const hostAcceptance=proof?.acceptance,hostCausalIndex=proof&&projectHostCausalIndex(proof),hostCoverageIssues=proof&&projectHostCoverageIssues(proof);
-  return { id: versionId, text, ...(hostAcceptance&&{hostAcceptance}), ...(hostCausalIndex&&{hostCausalIndex}), ...(hostCoverageIssues&&{hostCoverageIssues}), ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size, verificationMedia }) => ({ name, size, ...(verificationMedia&&{verificationMedia}) })) }) };
+  const hostAcceptance=proof?.acceptance,hostCausalIndex=proof&&projectHostCausalIndex(proof),hostCoverageIssues=proof&&projectHostCoverageIssues(proof),hostRequirementSources=proof&&projectHostRequirementSources(proof,row.body);
+  return { id: versionId, text, ...(hostAcceptance&&{hostAcceptance}), ...(hostCausalIndex&&{hostCausalIndex}), ...(hostCoverageIssues&&{hostCoverageIssues}), ...(hostRequirementSources&&{hostRequirementSources}), ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size, verificationMedia }) => ({ name, size, ...(verificationMedia&&{verificationMedia}) })) }) };
 }
 
 /** Server-only frozen facts; callers control the existing task/version ACL.

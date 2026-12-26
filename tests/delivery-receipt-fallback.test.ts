@@ -146,6 +146,9 @@ const wait=async (fn,label,ms=9000)=>{const until=Date.now()+ms;while(Date.now()
  const facts=versionRow.querySelector('.version-panel .host-facts');
  check(facts.textContent.includes('未进行语义复核'),'true historical semantic status not available in version detail');
  if(!facts.open){facts.querySelector('summary').click();await nextTick();}
+ const stats=facts.querySelector('.coverage-stats');
+ check(stats&&!stats.open,'coverage statistics crowd the primary evidence explanation');
+ stats.querySelector('summary').click();await nextTick();
  check(facts.querySelector('.coverage-rates')?.getBoundingClientRect().width>0 &&
    versionRow.querySelector('.version-panel .host-causal-index'),'requirement metrics or causal record not accessible in version detail');
  check(versionRow.querySelector('.version-panel .draft-preview').textContent.includes('详细核查输出') &&

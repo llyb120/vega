@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { emptyHostRequirementCounts, type HostAcceptance, type HostCoverageIssue, type HostCoverageIssues, type HostCausalEvent, type HostCausalIndex, type HostCausalEndpoint, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
+import { emptyHostRequirementCounts, type HostAcceptance, type HostCoverageIssue, type HostCoverageIssues, type HostCausalEvent, type HostCausalIndex, type HostCausalEndpoint, type HostCausalProcessResult, type HostRequirementSource, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
 import type { Task } from "./employee";
 import type { Proof } from "./delivery-review";
 import type { Message, Session, Store } from "./store";
@@ -13,6 +13,7 @@ import { getShare, taskCreator } from "./bot-sharing";
 import { Vault } from "./vault";
 import { credentialValues } from "./credentials";
 import { Redactor } from "./util";
+import { exactRequirementExcerpt, requirementExcerptSource, type RequirementExcerptPointer } from "./task-requirements";
 
 const hash = (text:string) => createHash("sha256").update(text).digest("hex");
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -27,7 +28,7 @@ type SourceBinding = {
   canonical:string; proofRef:string; scope:string; currentScope:string; generation?:string;
   rowDigest:string; runDigest:string; sourceHash:string; archiveManifestHash?:string;
   availability:HostProofAvailability; negative:boolean; required:boolean; rawReadable:boolean;
-  causal?:{state:string;kind:string;rowHash:string;relation?:string;after?:string;invalidatedBy?:string;tool?:string};
+  causal?:{state:string;kind:string;rowHash:string;relation?:string;after?:string;invalidatedBy?:string;tool?:string;processResult?:HostCausalProcessResult};
   /** A bounded diagnostic-only binding, never an additional acceptance or raw capability. */
   causalOnly?:true;
   /** New report-only link outside original observation/required scope. The
@@ -37,6 +38,10 @@ type SourceBinding = {
 type FrameBinding = {
   session:string; scope:string; currentScope:string; generation?:string;
 };
+// The excerpt locator contains no raw statement. Only an existing granted
+// receipt can be opened, and the optional report range discloses no text
+// beyond the same already-authorized delivery body.
+type FrozenRequirementExcerpt=Omit<RequirementExcerptPointer,"ref">&{factId:string;proofRef:string;bodyStart?:number};
 export type HostProofSummaryV1 = {
   version:1; acceptance:HostAcceptance; taskId:string; employeeId:string; sessionId:string; ownerId:string;
   creatorId:string; scopeDigest:string; frame:FrameBinding; generation?:string; revision:number;
@@ -45,6 +50,7 @@ export type HostProofSummaryV1 = {
   causalTotal?:number;
   /** Safe exact version-only issue index, never copied wholesale to chat. */
   coverageIssues?:HostCoverageIssues;
+  requirementExcerpts?:FrozenRequirementExcerpt[];
 };
 
 const stableScope = (s:Session) => partialDigest([s.id,s.ownerId,s.taskId,s.employeeId,s.groupId,s.taskGroupId,s.botUserId,s.phaseParent,s.stageSource,s.phaseRole]);
@@ -80,6 +86,17 @@ const causalLabels:Record<HostCausalEvent["kind"],string>={action:"操作回执"
 const causalStates=new Set<HostCausalEvent["state"]>(["observed_at","invalidated","failure","unknown"]);
 const causalRelations=new Set<NonNullable<HostCausalEvent["relation"]>>(["read_after_write","same_tab_observed_later","job_completed","check_launched_after_edit"]);
 function causalTool(name:string){return Object.hasOwn(causalTools,name)?name:undefined;}
+function processResult(event:{kind:string;result?:string}):HostCausalProcessResult|undefined{
+  if(event.kind!=="process")return;
+  if(event.result==="job_running")return {kind:"running"};
+  const m=/^(?:current_workspace_process_)?exit=(-?\d+)$/.exec(event.result||"");
+  const code=m&&Number(m[1]);
+  return typeof code==="number"&&Number.isSafeInteger(code)?{kind:"exit",code}:undefined;
+}
+function validProcessResult(value:HostCausalProcessResult|undefined):HostCausalProcessResult|undefined{
+  return value?.kind==="running"?{kind:"running"}:value?.kind==="exit"&&Number.isSafeInteger(value.code)?{kind:"exit",code:value.code}:undefined;
+}
+
 /** Pick only saved bindings; no current session/record reads or reconstructed
  * historical edges. A missing predecessor/invalidator stays explicitly absent. */
 function selectCausalBindings(bindings:readonly SourceBinding[]) {
@@ -115,12 +132,39 @@ export function projectHostCausalIndex(proof:HostProofSummaryV1):HostCausalIndex
     const relation=causalRelations.has(c.relation as NonNullable<HostCausalEvent["relation"]>)?c.relation as NonNullable<HostCausalEvent["relation"]>:undefined;
     return {id:ids.get(b.canonical)!,label:c.tool&&Object.hasOwn(causalTools,c.tool)?causalTools[c.tool]!:causalLabels[kind],
       source:b.session===proof.sessionId?"main":"expert",sourceGroup,order,kind,state,
+      ...(kind==="process"&&validProcessResult(c.processResult)&&{processResult:validProcessResult(c.processResult)}),
       ...(relation&&{relation,after:c.after?endpoint(c.after,false):{unavailable:true as const}}),
       ...(state==="invalidated"&&c.invalidatedBy&&{invalidatedBy:endpoint(c.invalidatedBy,true)}),
       ...(b.rawReadable&&!b.causalOnly&&grants.has(b.proofRef)&&{proofRef:b.proofRef})};
   });
   const total=Number.isSafeInteger(proof.causalTotal)&&proof.causalTotal!>=events.length?proof.causalTotal!:null;
   return {version:1,completeness:total===null?"recorded_subset":"bounded",total,omitted:total===null?null:total-events.length,events};
+}
+/** Safe selected-version source attribution, including when the bounded
+ * causal index omitted its event. Never recover a missing historical link.
+ * Only already-published report text may appear without a raw-source grant. */
+export function projectHostRequirementSources(proof:HostProofSummaryV1,body?:string):HostRequirementSource[]|undefined{
+  if(!validHostProofSummary(proof))return;
+  const bindings=new Map<string,SourceBinding>(),ambiguous=new Set<string>();
+  for(const b of proof.sources){
+    if(!b.rawReadable||b.causalOnly||!validProofRef(b.proofRef))continue;
+    if(bindings.has(b.proofRef)||ambiguous.has(b.proofRef)){bindings.delete(b.proofRef);ambiguous.add(b.proofRef);continue;}
+    bindings.set(b.proofRef,b);
+  }
+  const bodyValid=body!==undefined&&partialDigest(body)===proof.bodyDigest;
+  const sources=proof.acceptance.facts.slice(0,FACT_LIMIT).flatMap(f=>{
+    if(!f.requirementId||!f.proofRef)return [];
+    const b=bindings.get(f.proofRef);
+    if(!b)return [];
+    const observations=proof.acceptance.facts.filter(o=>!o.requirementId&&o.proofRef===f.proofRef);
+    const kind=b.causal?.tool&&Object.hasOwn(causalTools,b.causal.tool)?causalTools[b.causal.tool]:undefined;
+    const label=kind|| (observations.length===1?observations[0]!.label:"已留存原始回执");
+    const excerpts=(proof.requirementExcerpts||[]).filter(e=>e.factId===f.id&&e.proofRef===f.proofRef);
+    const excerpt=excerpts.length===1?excerpts[0]:undefined;
+    const evidenceText=bodyValid&&excerpt?.bodyStart!==undefined?exactRequirementExcerpt(body,{...excerpt,start:excerpt.bodyStart}):undefined;
+    return [{factId:f.id,source:b.session===proof.sessionId?"main":"expert",label,...(excerpt&&{hasExcerpt:true as const}),...(evidenceText&&{evidenceText})} satisfies HostRequirementSource];
+  });
+  return sources.length?sources:undefined;
 }
 /** Exact selected-version safe issue detail; no later rows, labels or
  * coverage are recovered, and no model or raw session identifier is exposed. */
@@ -181,7 +225,8 @@ async function archiveIdentity(store:Store,source:Session,row:Readonly<Message>,
  * This is a frozen observation manifest, not a second decision engine. */
 export async function buildHostProofSummary(store:Store,root:Session,task:Task,input:{
   disposition:HostAcceptance["kind"];bodyDigest:string;requirements?:HostRequirementSummary;
-  requirementEvidence?:Readonly<Record<string,readonly string[]>>;reportEvidence?:Readonly<Record<string,readonly string[]>>;sources:readonly HostProofSource[];
+  requirementEvidence?:Readonly<Record<string,readonly string[]>>;reportEvidence?:Readonly<Record<string,readonly string[]>>;
+  reportExcerpts?:Readonly<Record<string,readonly RequirementExcerptPointer[]>>;reportBody?:string;sources:readonly HostProofSource[];
   proofs:readonly Proof[];checks?:readonly {ref:string;subject:string;detail:string}[];
 },redact:Redactor,signal:AbortSignal):Promise<HostProofSummaryV1|undefined> {
   signal.throwIfAborted();
@@ -260,7 +305,7 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     const binding:SourceBinding={session:source.id,seq,canonical:p.ref,proofRef,scope:stableScope(source),currentScope:currentScope(source),
       generation:sourceCut?.generation,rowDigest:rowDigest(row),runDigest:runDigest(source,seq),...identity,negative,required:required.has(p.ref),rawReadable,...author,
       ...(!required.has(p.ref)&&reported.has(p.ref)&&!originalWindow.has(p.ref)&&{reportOnly:true as const}),
-      ...(causal&&{causal:{state:causal.state,kind:causal.kind,rowHash:causal.rowHash,relation:causal.relation,after:causal.after,invalidatedBy:causal.invalidatedBy,tool:causalTool(causal.tool)}})};
+      ...(causal&&{causal:{state:causal.state,kind:causal.kind,rowHash:causal.rowHash,relation:causal.relation,after:causal.after,invalidatedBy:causal.invalidatedBy,tool:causalTool(causal.tool),...(processResult(causal)&&{processResult:processResult(causal)})}})};
     bindings.set(p.ref,binding);
     let detail=state==="failed"?"失败或未完成":state==="pending"?"仍在运行":state==="observed"?"已记录实际回执":"结果尚未确定";
     if(Number.isInteger(row.commandReceipt?.exit))detail="进程退出码 "+row.commandReceipt!.exit+(state==="failed"?"（失败）":"（仅证明退出状态）");
@@ -311,9 +356,30 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   // The extra rows have already passed the same exact host row/source checks
   // above. No extra evidence acquisition; they cannot introduce a raw grant.
   const frozenSources=[...bindings.values()].flatMap(b=>b.required||exposed.has(b.proofRef)?[b]:savedCausal.has(b.canonical)?[{...b,causalOnly:true as const,rawReadable:false}]:[]);
+  // Retain small locators for visible, genuinely linked requirements only.
+  // Check against the same exact source row already bound above; at most
+  // one normalized source read in memory per reference/format, no I/O or model.
+  const requirementExcerpts:FrozenRequirementExcerpt[]=[],normalized=new Map<string,string|undefined>();
+  const reportBody=input.reportBody!==undefined&&input.reportBody.length<=512*1024&&partialDigest(input.reportBody)===input.bodyDigest?input.reportBody:undefined;
+  for(const f of facts){
+    if(!f.requirementId||f.evidenceState!=="linked"||!f.proofRef)continue;
+    const b=frozenSources.find(x=>x.proofRef===f.proofRef&&x.rawReadable&&!x.causalOnly);
+    const candidate=b&&input.reportExcerpts?.[f.requirementId]?.find(e=>e.ref===b.canonical);
+    if(!b||!candidate)continue;
+    const m=/^(.+)#([1-9]\d*)$/.exec(b.canonical),row=m&&sourceMap.get(m[1]!)?.rows.find(r=>r.seq===Number(m[2]));
+    if(!row||rowDigest(row)!==b.rowDigest)continue;
+    const key=b.proofRef+":"+candidate.format;
+    if(!normalized.has(key))normalized.set(key,requirementExcerptSource(row,candidate.format));
+    const text=exactRequirementExcerpt(normalized.get(key),candidate);
+    if(!text||redact.text(text)!==text)continue;
+    // A public excerpt is only a verbatim part of the same published body.
+    // No raw text is copied into acceptance/task/chat or the snapshot.
+    const at=reportBody?.indexOf(text)??-1;
+    requirementExcerpts.push({factId:f.id,proofRef:f.proofRef,format:candidate.format,start:candidate.start,chars:candidate.chars,digest:candidate.digest,...(at>=0&&{bodyStart:at})});
+  }
   const result:HostProofSummaryV1={version:1,taskId:task.id,employeeId:root.employeeId,sessionId:root.id,ownerId:root.ownerId,
     creatorId:taskCreator(task,root.ownerId),scopeDigest,frame,generation:cut?.generation,revision:task.revision||0,bodyDigest:input.bodyDigest,
-    requirementDigest:requirements?.digest,taskFence:taskFence(task),sources:frozenSources,causalTotal:ledger.events.length,...(coverageIssues&&{coverageIssues}),
+    requirementDigest:requirements?.digest,taskFence:taskFence(task),sources:frozenSources,causalTotal:ledger.events.length,...(coverageIssues&&{coverageIssues}),...(requirementExcerpts.length&&{requirementExcerpts}),
     acceptance:{kind:input.disposition,semantic:"not_performed",factsVersion:1,scope:requirements?.scope||"unknown",
       requiredCount:requirements?.requiredCount||0,counts:requirements?.counts||emptyHostRequirementCounts(),...(coverage&&{coverage}),facts,
       omittedCount:allFacts.length-facts.length+omittedObservations,digest:""}};
@@ -446,6 +512,18 @@ export async function readHostProofSlice(store:Store,p:HostProofSummaryV1,task:T
       const result=raw.slice(start,end);page={start,result,...(end<raw.length&&{next:end}),rangeHash:hash(result),sourceHash:b.sourceHash,sourceChars:raw.length};
     }
     if(!page||!("result" in page)||containsSensitiveEnvelope(page.result)||guard.text(page.result)!==page.result)return {unavailable:"sensitive_omitted"};
+    if(offset===0&&p.requirementExcerpts?.length){
+      const visible=new Set(p.acceptance.facts.filter(f=>f.requirementId&&f.proofRef===proofRef).map(f=>f.id));
+      const seen=new Set<string>(),normalized=new Map<string,string|undefined>(),requirementExcerpts:{factId:string;text:string}[]=[];
+      for(const e of p.requirementExcerpts.slice(0,FACT_LIMIT)){
+        if(e.proofRef!==proofRef||!visible.has(e.factId)||seen.has(e.factId))continue;
+        seen.add(e.factId);
+        if(!normalized.has(e.format))normalized.set(e.format,requirementExcerptSource(row,e.format));
+        const text=exactRequirementExcerpt(normalized.get(e.format),e);
+        if(text&&guard.text(text)===text)requirementExcerpts.push({factId:e.factId,text});
+      }
+      if(requirementExcerpts.length)page={...page,requirementExcerpts};
+    }
   }catch{signal.throwIfAborted();return {unavailable:"archive_unavailable"};}
   if(!await authorize()||!await access()||await store.object(RETIRED_TASK_HISTORY,p.taskId)||
      !await sourceRow(store,p,b,root,false))return;

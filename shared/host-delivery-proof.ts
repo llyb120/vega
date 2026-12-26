@@ -80,6 +80,13 @@ export function emptyHostRequirementCounts(): Record<HostRequirementState, numbe
 
 /** Read-only, selected delivery-version detail. Never attach to task/chat list
  * projections: this is an index of saved observations, not semantic proof. */
+/** Exact-version-only safe source description. Evidence text here is
+ * already present verbatim in that version's frozen report body, never
+ * privately retrieved raw receipt text. */
+export type HostRequirementSource = {
+  factId:string;source:"main"|"expert";label:string;hasExcerpt?:true;evidenceText?:string;
+};
+export type HostCausalProcessResult = {kind:"running"}|{kind:"exit";code:number};
 export type HostCausalEndpoint = {id:string} | {unavailable:true};
 export type HostCausalEvent = {
   id:string;
@@ -90,6 +97,8 @@ export type HostCausalEvent = {
   order:number;
   kind:"action"|"observation"|"process"|"action_observation"|"unknown";
   state:"observed_at"|"invalidated"|"failure"|"unknown";
+  /** Actual typed process state, not a test/functional correctness verdict. */
+  processResult?:HostCausalProcessResult;
   relation?:"read_after_write"|"same_tab_observed_later"|"job_completed"|"check_launched_after_edit";
   after?:HostCausalEndpoint;
   invalidatedBy?:HostCausalEndpoint;

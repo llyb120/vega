@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Store, type Session, type Message } from "../server/core/store";
 import type { Task } from "../server/core/employee";
-import { parseAuthenticatedRequirements, captureTaskRequirementInput, ensureTaskRequirementSet, checkTaskRequirements, requirementView, bindRequirementAttachmentInput, recordRequirementAttachmentChange } from "../server/core/task-requirements";
+import { parseAuthenticatedRequirements, captureTaskRequirementInput, ensureTaskRequirementSet, checkTaskRequirements, requirementView, bindRequirementAttachmentInput, recordRequirementAttachmentChange, requirementExcerptSource, exactRequirementExcerpt } from "../server/core/task-requirements";
 import { mainCoverage, loadTaskBrief, recordPhaseInBrief, openPhaseCoverage, buildPhaseContextBrief } from "../server/core/phase-context";
 
 function list(n:number,declared=n,prefix="item"){return "请逐项核查以下"+declared+"个对象：\n"+Array.from({length:n},(_,i)=>(i+1)+". "+prefix+(i+1)).join("\n");}
@@ -92,6 +92,9 @@ test("typed authenticated contract checks exact object field unit, actual source
   let result=await f.check();assert.equal(result.summary.counts.failed,1);assert.equal(result.gaps.length,1);
   const r=await f.append(f.root,[{id:"metric-1",amount:"18",unit:"ms"}]);
   result=await f.check();assert.equal(result.summary.counts.condition_met,1);assert.deepEqual(result.gaps,[]);
+  const excerpt=result.reportExcerpts[item.id]?.[0];assert.ok(excerpt);
+  assert.equal(exactRequirementExcerpt(requirementExcerptSource(r,excerpt.format),excerpt),'{"id":"metric-1","amount":"18","unit":"ms"}');
+
   const auth=(await f.store.messages(f.root.id)).find(m=>m.role==="assistant"&&m.calls?.[0]?.id===r.callId)!;
   await f.store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...auth,runtime:"dynamic"}),f.root.id,auth.seq);
   assert.equal(await result.current(),false);
