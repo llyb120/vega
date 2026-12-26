@@ -1,7 +1,6 @@
 import type { HostAcceptance } from "../../shared/host-delivery-proof";
-import { validHostProofSummary, readHostProofSlice, projectHostCausalIndex, projectHostCoverageIssues, projectHostRequirementSources, projectHostRequirementClaims, projectHostRequirementAssertions, type HostProofSummaryV1 } from "./host-proof";
+import { validHostProofSummary, readHostProofSlice, projectHostCausalIndex, projectHostCoverageIssues, projectHostRequirementSources, projectHostReportStatements, type HostProofSummaryV1 } from "./host-proof";
 import type { Redactor } from "./util";
-import type { QueryPage } from "./review-evidence-query";
 import { revisionKey } from "./artifact-revision";
 import { EMPTY_DELIVERY_RECEIPT, reportReceiptExcerpt } from "../../shared/task-delivery.js";
 import { verifiedVideoBuffer, type PublicationFile } from "./verification-media";
@@ -325,7 +324,8 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
   const ownerId = await store.archiveOwnerId(["employees", employee]);
   const text = await store.files.resolveTaskScreenshots({ employeeId: employee, taskId: task.id, ownerId }, row.text);
   const proof=version.hostAcceptance?await readHostProofSummary(store,employee,task,versionId,version.ownerOnly):undefined;
-  const hostAcceptance=proof?.acceptance,hostCausalIndex=proof&&projectHostCausalIndex(proof),hostCoverageIssues=proof&&projectHostCoverageIssues(proof),hostRequirementSources=proof&&projectHostRequirementSources(proof,row.body,row.text),hostRequirementClaims=proof&&projectHostRequirementClaims(proof,row.body,row.text),hostRequirementAssertions=proof&&projectHostRequirementAssertions(proof,row.body,row.text);
+  const hostAcceptance=proof?.acceptance,hostCausalIndex=proof&&projectHostCausalIndex(proof),hostCoverageIssues=proof&&projectHostCoverageIssues(proof),hostRequirementSources=proof&&projectHostRequirementSources(proof,row.body,row.text);
+  const {claims:hostRequirementClaims,assertions:hostRequirementAssertions}=proof?projectHostReportStatements(proof,row.body,row.text):{};
   return { id: versionId, text, ...(hostAcceptance&&{hostAcceptance}), ...(hostCausalIndex&&{hostCausalIndex}), ...(hostCoverageIssues&&{hostCoverageIssues}), ...(hostRequirementSources&&{hostRequirementSources}), ...(hostRequirementClaims&&{hostRequirementClaims}), ...(hostRequirementAssertions&&{hostRequirementAssertions}), ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size, verificationMedia }) => ({ name, size, ...(verificationMedia&&{verificationMedia}) })) }) };
 }
 
@@ -347,7 +347,7 @@ export async function readHostProofSummary(store:Store,employee:string,task:Task
 }
 
 export async function deliveryProofSlice(store:Store,employee:string,task:Task,versionId:string,proofRef:string,offset:number,
-  viewerId:string,authorize:()=>Promise<boolean>,redact?:Redactor,signal?:AbortSignal,sourceRedactor?:(sessionId:string)=>Redactor|undefined):Promise<QueryPage|undefined> {
+  viewerId:string,authorize:()=>Promise<boolean>,redact?:Redactor,signal?:AbortSignal,sourceRedactor?:(sessionId:string)=>Redactor|undefined) {
   if(!await authorize())return;
   const proof=await readHostProofSummary(store,employee,task,versionId,viewerId);
   if(!proof)return;

@@ -264,6 +264,27 @@ test("exact already-published quote explains report association without inventin
   assert.equal(explicit.quoteIsClaim,false);
 });
 
+test("a cited statement cannot inherit the verdict of a narrower field check",()=>{
+  const facts=[{id:"price",requirementId:"r",label:"核对月费是否为8元",state:"condition_met",proofRef:"p",evidenceState:"linked"},
+    {id:"old",requirementId:"r-old",label:"旧版有效期",state:"observed",proofRef:"old-ref",evidenceState:"linked"}];
+  const display=hostCoverageDisplay({factsVersion:1,semantic:"not_performed",scope:"registered",requiredCount:2,facts})!;
+  const sources=[{factId:"price",source:"main",citationState:"typed_condition",evidenceText:"月付8元"},
+    {factId:"old",source:"expert",citationState:"native_observation",hasExcerpt:true}];
+  const claims=[{factId:"price",citationState:"typed_condition",text:"月付8元且永久保价"}];
+  const {results}=hostProofDisplay(display,null,undefined,sources,claims);
+  assert.equal(results.paths.length,1);
+  const [row]=results.paths;
+  assert.equal(row.edge,"报告引用");
+  assert.equal(row.checkOnly,false);
+  assert.equal(row.finding,"满足指定条件");
+  assert.equal(row.label,facts[0].label);
+  assert.equal(row.tone,"normal");
+  assert.match(row.limit,/尚未核实/);
+  assert.equal(results.groups[1].items[0].ref.proofRef,"old-ref");
+  assert.equal(results.groups[1].items[0].claim,undefined);
+  assert.equal(results.groups[1].items[0].path,false);
+});
+
 test("real Chromium causal chain uses the selected frozen version, explicit relationships, and exact authorized evidence",{
   skip: process.env.VEGA_TEST_CHROME !== "1", timeout:90000,
 },async()=>{
@@ -363,10 +384,9 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
       async function openVersion(id){const r=versionRow(id),b=button(r,"查看正文");check(b,"version row not available "+id);b.click();await settle();return r}
       async function openTechnical(r){const technical=r.querySelector(".proof-technical");check(technical,"technical detail absent");if(!technical.open){technical.querySelector("summary").click();await settle();}return technical}
       async function graphOf(r){
-        const tab=r.querySelector(".proof-tabs [role=tab]:last-child");
-        tab.click();await settle();
-        const graph=r.querySelector(".host-causal-index");
-        check(graph && !graph.closest("[role=tabpanel]").hidden && tab.getAttribute("aria-selected")==="true","exact selected graph absent");
+        const tech=await openTechnical(r);
+        const graph=tech.querySelector(".host-causal-index");
+        check(graph && !graph.closest("[role=tabpanel]"),"diagnostic graph mixed with report reasoning");
         const records=graph.querySelector(".causal-records");
         if(records&&!records.open){records.querySelector("summary").click();await settle();}
         return graph;
@@ -380,26 +400,31 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         const legacyPanel=await factsOf(document.querySelector("#summary"));
         check(legacyPanel.querySelector(".coverage-unavailable").textContent.includes("本版未独立记录")&&!metric(legacyPanel,"coverage"),"historical coverage inferred");
         let r=await openVersion("one"), panel=await factsOf(r);
+        const stats=panel.querySelector(".coverage-stats");
+        check(!stats.open && stats.querySelector("summary").innerText.includes("12 / 20"),"report statements must precede detailed statistics");
+        stats.querySelector("summary").click();await settle();
         check(panel.querySelector(".coverage-overview").innerText.includes("仅统计已登记的 20 项要求")&&metric(panel,"coverage").getBoundingClientRect().width>0&&metric(panel,"coverage").textContent.includes("60%")&&metric(panel,"coverage").textContent.includes("12 / 20"),"wrong bounded requirement coverage");
         check(metric(panel,"verified").textContent.includes("20%")&&metric(panel,"verified").textContent.includes("4 / 20"),"program verification conflated with evidence");
         check(panel.textContent.includes("可能还有未登记项")&&panel.textContent.includes("已调查 16 / 20 项")&&panel.textContent.includes("另有 8 条记录未列出，其中可能包含工具操作"),"misleading scope or omission");
         const requirement=panel.querySelector(".host-requirements"),execution=panel.querySelector(".host-execution");
         const provenance=panel.querySelector(".proof-provenance");
         check(requirement.textContent.includes("明确未公开")&&requirement.textContent.includes("依据待核对"),"missing negative or unknown requirement evidence state");
-        check(!requirement.querySelector(".proof-conclusion-list").textContent.includes("另一个待确认需求")&&!requirement.querySelector(".proof-unresolved").open,"unknown requirement repeated as a main failure card");
+        check(!requirement.querySelector(".proof-conclusion-list [data-tone=failed]")&&!requirement.querySelector(".proof-unresolved").open,"unknown requirement repeated as a main failure card");
         check(r.querySelector(".draft-preview").compareDocumentPosition(panel)&Node.DOCUMENT_POSITION_FOLLOWING,"selected report must be first, before proof panel");
         check(provenance && !provenance.open && provenance.textContent.includes("用户明确要求")&&provenance.textContent.includes("执行方登记")&&provenance.textContent.includes("结果证据待确认"),"missing requirement provenance in secondary disclosure");
         check(!requirement.textContent.includes("执行方登记")&&!requirement.textContent.includes("能确认什么"),"repeated metadata or section prompts crowded the main explanation");
         check(!requirement.textContent.includes("无关工具失败")&&execution.textContent.includes("无关工具失败")&&execution.textContent.includes("操作失败 / 未完成"),"tool failure counted as requirement failure");
         check(!execution.textContent.includes("确定性条件满足")&&!execution.querySelector(".coverage-rate"),"execution shows a coverage metric");
+        stats.querySelector("summary").click();await settle();
         check(!panel.querySelector(".proof-technical").open&&!panel.querySelector(".coverage-stats").open,"technical logs or statistics crowded the default explanation");
         const pairing=panel.querySelectorAll(".proof-pairing p");
-        check(pairing.length===2&&pairing[0].textContent.includes("已检查交付条件")&&pairing[1].textContent.includes("2 项中，1 项已配对引文"),"acceptance and frozen claim pairing should be shown independently");
+        check(pairing.length===2&&pairing[0].textContent.includes("已检查交付条件")&&pairing[1].textContent.includes("2 项要求中，1 项已配对引文"),"acceptance and frozen claim pairing should be shown independently");
         const primary=requirement.querySelector(".proof-conclusion-list");
-        check(primary.textContent.includes("基础款月付8元")&&primary.textContent.includes("官方明确未公开额度窗口")&&primary.textContent.includes("不能推断实际数值")&&primary.querySelector(".proof-graph-link"),"readable requirement fact and meaning/limit not combined");
-        check(primary.querySelector(".proof-report-claim")?.textContent.includes("报告原句（亦见原始记录）")&&primary.textContent.split("基础款月付8元").length===2,"exact report claim/source duplicated or not distinguished");
+        check(primary.textContent.includes("基础款月付8元")&&primary.textContent.includes("官方明确未公开额度窗口")&&primary.textContent.includes("推断实际数值")&&primary.querySelector(".proof-graph-link"),"readable requirement fact and meaning/limit not combined");
+        check(primary.querySelector(".proof-report-claim")?.textContent==="基础款月付8元"&&primary.textContent.split("基础款月付8元").length===2,"exact report claim/source duplicated or not result-first");
+        check(primary.textContent.includes("本报告另给出估算值")&&primary.textContent.includes("缺少依据"),"claim without proof hidden or promoted");
         const exactSource=[...primary.querySelectorAll(".proof-conclusion")].find(el=>el.textContent.includes("官方明确未公开额度窗口"));
-        check(exactSource?.querySelector("blockquote small")?.textContent==="本版报告引用原文（与原始记录逐字一致）"&&!exactSource.querySelector(".proof-report-claim")&&exactSource.textContent.split("官方明确未公开额度窗口").length===2,"the exact published source quote is not clearly labeled or was duplicated as a fabricated claim");
+        check(exactSource?.querySelector(".proof-evidence")&&!exactSource.querySelector(".proof-report-claim")&&exactSource.textContent.split("官方明确未公开额度窗口").length===2,"published source was duplicated as a fabricated claim");
         const [evidenceTab,graphTab]=panel.querySelectorAll(".proof-tabs [role=tab]");
         const tabBody=tab=>document.getElementById(tab.getAttribute("aria-controls"));
         check(evidenceTab.getAttribute("aria-selected")==="true"&&!tabBody(evidenceTab).hidden&&tabBody(graphTab).hidden,"history must open on evidence");
@@ -407,27 +432,30 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         primary.querySelector(".proof-graph-link").click();await settle();
         const chart=tabBody(graphTab);
         check(!chart.hidden&&tabBody(evidenceTab).hidden&&document.activeElement===graphTab,"filtered graph did not receive focus");
-        check(chart.querySelectorAll(".proof-relation").length===1&&chart.innerText.includes("核查基础款月付价格")&&!chart.innerText.includes("测试进程"),"unrelated graph paths in requirement filter");
-        chart.querySelectorAll(".path-node")[1].click();await settle();
-        document.activeElement.querySelector(".causal-proof").click();await settle();
+        check(chart.querySelectorAll(".result-path").length===1&&chart.innerText.includes("核查基础款月付价格")&&chart.innerText.includes("基础款月付8元")&&!chart.textContent.includes("V1 文件读取"),"unrelated operations or paths in requirement filter");
+        chart.querySelector(".proof-source").click();await settle();
         check(chart.querySelector(".proof-original-excerpt")?.innerText.includes("基础款月付8元")&&!chart.innerText.includes("另一要求的摘录"),"shared receipt highlighted a different requirement");
-        button(chart,"显示全部关联").click();await settle();
+        button(chart,"显示全部").click();await settle();
         check(!chart.querySelector(".proof-slice"),"raw receipt persisted after clearing filter");
-        check(chart.querySelectorAll(".proof-relation").length===3&&chart.querySelectorAll(".path-node").length===6&&!chart.querySelector(".causal-records").open,"missing or spurious visible arrows");
-        check(chart.innerText.includes("修改后发起了检查")&&chart.innerText.includes("进程退出码 0")&&chart.innerText.includes("不等于验证通过"),"typed actual process relation not human-readable");
-        const paths=[...chart.querySelectorAll(".proof-relation")].map(el=>[...el.querySelectorAll(".node-label")].map(n=>n.textContent).join("/"));
+        check(chart.querySelectorAll(".result-path").length===2&&chart.textContent.includes("本报告另给出估算值")&&chart.querySelector(".unpaired").textContent.includes("另一个待确认需求")&&!chart.querySelector(".host-causal-index"),"unlinked estimate acquired an arrow or technical index became the graph");
+        const flow=chart.querySelector(".result-path"), origin=flow.querySelector(".basis-node").getBoundingClientRect(),target=flow.querySelector(".result-node").getBoundingClientRect();
+        check(innerWidth<500 ? target.top>=origin.bottom : target.left>=origin.right,"result nodes overlap or wrong direction");
+        const diagnostics=await openTechnical(panel);
+        check(diagnostics.querySelectorAll(".proof-relation").length===3&&diagnostics.querySelectorAll(".path-node").length===6&&!diagnostics.querySelector(".causal-records").open,"missing or spurious visible arrows");
+        check(diagnostics.innerText.includes("修改后发起了检查")&&diagnostics.innerText.includes("进程退出码 0")&&diagnostics.innerText.includes("不等于验证通过"),"typed actual process relation not human-readable");
+        const paths=[...diagnostics.querySelectorAll(".proof-relation")].map(el=>[...el.querySelectorAll(".node-label")].map(n=>n.textContent).join("/"));
         check(paths.includes("V1 写入/V1 后续修改")&&paths.includes("V1 写入/V1 文件读取"),"wrong direction for invalidation or read-after-write");
-        const pair=chart.querySelector(".proof-path"), boxes=[...pair.querySelectorAll(".path-node")].map(el=>el.getBoundingClientRect());
+        const pair=diagnostics.querySelector(".proof-path"), boxes=[...pair.querySelectorAll(".path-node")].map(el=>el.getBoundingClientRect());
         check(innerWidth<500 ? boxes[1].top>=boxes[0].bottom : boxes[1].left>=boxes[0].right,"graph nodes overlap or follow wrong layout");
         pair.querySelector(".path-node").click();await settle();
-        check(chart.querySelector(".causal-records").open&&document.activeElement.classList.contains("causal-event")&&document.activeElement.textContent.includes("V1 写入"),"graph node did not reveal matching event");
+        check(diagnostics.querySelector(".causal-records").open&&document.activeElement.classList.contains("causal-event")&&document.activeElement.textContent.includes("V1 写入"),"graph node did not reveal matching event");
         graphTab.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowLeft",bubbles:true}));await settle();
         check(document.activeElement===evidenceTab&&!tabBody(evidenceTab).hidden&&requests.length===readsBeforeTab+1,"keyboard navigation fetched evidence or did not change tabs");
         panel.querySelector(".coverage-stats summary").click();await settle();
         const issueList=panel.querySelector(".requirement-issues");check(issueList,"version detail issues missing");
-        panel.querySelector(".issue-jump").click();await settle();
+        issueList.querySelector("summary").focus();issueList.querySelector("summary").click();await settle();
         check(issueList.open&&document.activeElement===issueList.querySelector("summary"),"jump did not reveal pending requirements");
-        check(issueList.querySelectorAll("li").length===8&&!issueList.textContent.includes("完整冻结缺口 9")&&issueList.textContent.includes("报告称：本报告另给出估算值"),"initial exact list not bounded or unlinked report claim lost");
+        check(issueList.querySelectorAll("li").length===8&&!issueList.textContent.includes("完整冻结缺口 9")&&primary.textContent.includes("本报告另给出估算值"),"initial exact list not bounded or unlinked report claim lost");
         const expandIssues=[...issueList.querySelectorAll("button")].find(b=>b.textContent.includes("继续显示"));
         check(expandIssues,"omitted actual issues cannot be expanded");
         expandIssues.click();await settle();
@@ -497,8 +525,8 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         const taskRoot=document.querySelector("#task-report");
         const entry=()=>taskRoot.querySelector(".result-head .report-causal-link");
         const direct=()=>taskRoot.querySelector(".report-causal-panel");
-        const directGraph=()=>direct()?.querySelector(".host-causal-index");
-        async function openDirect(){check(entry()?.textContent.includes("查看本版因果链"),"missing direct entry next to final report");entry().click();await settle();}
+        const directGraph=()=>direct()?.querySelector(".result-graph");
+        async function openDirect(){check(entry()?.textContent.includes("查看证据推导图"),"missing direct entry next to final report");entry().click();await settle();}
         const initialReads=requests.length;
         await settle();check(entry()&&!directGraph()&&requests.length===initialReads,"graph fetched or mounted without explicit user click");
         check(taskRoot.querySelector(".result-box").innerText.trim().startsWith("V1 当前结论"),"conclusion must remain first on final report");
@@ -509,13 +537,13 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         entry().click();await settle();
         check(!directGraph(),"did not clear current version details");
         await openDirect();graph=directGraph();
-        check(graph&&direct().querySelector(".host-facts")?.open&&!direct().querySelector(".proof-technical").open&&direct().querySelector(".proof-relation")?.getBoundingClientRect().width>0&&direct().textContent.includes("基础款月付8元"),"direct entry did not reveal the unified readable proof with the actual frozen value");
-        check(graph.textContent.includes("V1 文件读取")&&!graph.textContent.includes("V2 独立观察"),"direct entry used most recent version rather than visible report's frozen digest");
+        check(graph&&direct().querySelector(".host-facts")?.open&&!direct().querySelector(".proof-technical").open&&direct().querySelector(".result-path")?.getBoundingClientRect().width>0&&direct().textContent.includes("基础款月付8元"),"direct entry did not reveal the unified readable proof with the actual frozen value");
+        check(graph.textContent.includes("基础款月付8元")&&!graph.textContent.includes("V1 文件读取"),"direct entry used most recent version rather than visible report's frozen digest");
         check(requests.length===initialReads+2&&requests.at(-1).endsWith("/t1/delivery-versions/one"),"not one exact-version GET");
         check(taskRoot.querySelector("[role=tab][aria-selected=true]")?.textContent.trim()==="详情"&&!taskRoot.querySelector(".task-artifacts-pane"),"direct entry sent user to artifacts instead of the current report");
         check(direct().querySelectorAll(".host-facts").length===1&&taskRoot.querySelectorAll(".host-facts").length===1,"duplicate acceptance panels in direct view");
         check(entry().getAttribute("aria-expanded")==="true"&&document.getElementById(entry().getAttribute("aria-controls"))===direct(),"direct entry accessibility not bound");
-        await graphOf(direct());graph.querySelector(".causal-proof").click();await settle();
+        graph.querySelector(".proof-source").click();await settle();
         check(graph.textContent.includes("V1_ORIGINAL")&&requests.at(-1).includes("/one/proof?ref="+proofOne),"direct graph raw read wrong owner/version");
         checkWidths(graph);check(direct().scrollWidth<=direct().clientWidth+2,"direct report graph width overflow");
         task.value=report(v2);await settle();
@@ -524,9 +552,9 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         check(typeof releaseVersion==="function"&&requests.at(-1).endsWith("/two"),"direct V2 exact request not issued");
         task.value=report(v1);await settle();await openDirect();graph=directGraph();
         releaseVersion();await settle();holdVersion=false;
-        check(graph&&graph.textContent.includes("V1 文件读取")&&!direct().textContent.includes("V2 独立观察"),"late V2 version leaked into direct V1 view");
+        check(graph&&graph.textContent.includes("基础款月付8元")&&!direct().textContent.includes("V2 独立观察"),"late V2 version leaked into direct V1 view");
         task.value=report(v2);await settle();await openDirect();graph=directGraph();
-        check(graph&&graph.textContent.includes("V2 独立观察")&&!graph.textContent.includes("V1 文件读取")&&graph.innerText.includes("没有可画出的完整关联")&&!graph.querySelector(".proof-path"),"V2 direct graph wrong or unrecorded proof fabricated");
+        check(graph&&!graph.textContent.includes("V2 独立观察")&&!graph.textContent.includes("基础款月付8元")&&graph.innerText.includes("无法还原推导过程")&&!graph.querySelector(".result-path"),"V2 direct graph wrong or unrecorded proof fabricated");
         await graphOf(direct());checkWidths(graph);
         task.value={...report(undefined),deliveryVersions:[legacy],result:"旧报告",summary:"旧版结论"};await settle();
         let before=requests.length;await openDirect();
@@ -537,10 +565,10 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         task.value=report(v1);await settle();wrongDigest=true;await openDirect();
         check(!directGraph()&&direct().textContent.includes("与当前报告不符"),"mismatched response accepted as direct graph");
         wrongDigest=false;noIndex=true;button(direct(),"重试").click();await settle();
-        check(directGraph()&&directGraph().innerText.includes("本版未留存")&&!directGraph().querySelector(".causal-event"),"exact version without index not honestly shown");
+        check(directGraph()&&directGraph().innerText.includes("基础款月付8元")&&!directGraph().querySelector(".causal-event"),"actual conclusion lost when technical index absent");
         entry().click();await settle();noIndex=false;group.value="g1";await settle();await openDirect();graph=directGraph();
         check(graph&&requests.at(-1)==="/groups/g1/tasks/e1/t1/delivery-versions/one","shared readonly direct view wrong route/blocked unnecessarily");
-        await graphOf(direct());graph.querySelector(".causal-proof").click();await settle();
+        graph.querySelector(".proof-source").click();await settle();
         check(graph.querySelector("[role=alert]")?.textContent.includes("当前无权查看")&&!graph.textContent.includes("V1_ORIGINAL"),"shared direct raw proof leaked");
         check(requests.at(-1).startsWith("/groups/g1/tasks/e1/t1/delivery-versions/one/proof?ref="+proofOne),"wrong shared direct proof route");
         checkWidths(graph);check(taskRoot.scrollWidth<=taskRoot.clientWidth+2,"direct report layout overflow");
@@ -584,7 +612,7 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         check(oldBox.scrollWidth<=oldBox.clientWidth+2&&openedOld.scrollWidth<=openedOld.clientWidth+2,"old real-case layout overflow");
         oldApp.unmount();
         // Multiple literal report fragments share one requirement, while each
-        // keeps its independently granted source and its original graph edge.
+        // keeps its independently granted source and its own result path.
         const multiBox=document.createElement("div");document.body.append(multiBox);
         const multiGraph={...first,total:first.total+4,events:[...first.events,
           node("multi-write","第二来源写入","expert","opaque-multi",1,"action","observed_at"),
@@ -596,7 +624,11 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         const multiApi=async path=>{
           readCalls.push(path);const ref=new URL(path,location.origin).searchParams.get("ref");
           if(denyFragment)throw Error("revoked");
-          if(ref===proofOne)return {result:"RAW_FIRST",requirementExcerpts:[{factId:"req",text:"WRONG_PARENT_QUOTE"}]};
+          if(ref===proofOne)return {result:"RAW_FIRST",assertionExcerpts:[
+            {factId:"req",claimId:"a-"+"2".repeat(64),text:"WRONG_CLAIM"},
+            {factId:"other",claimId:"a-"+"1".repeat(64),text:"WRONG_FACT"},
+            {factId:"req",claimId:"a-"+"1".repeat(64),text:"EXACT_FIRST"}
+          ],requirementExcerpts:[{factId:"req",text:"WRONG_PARENT_QUOTE"}]};
           if(ref===proofNegative)return {result:"RAW_SECOND",requirementExcerpts:[{factId:"negative",text:"WRONG_SECOND_PARENT"}]};
           throw Error("invalid source");
         };
@@ -611,40 +643,41 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         multiApp.use(vaporInteropPlugin);multiApp.config.errorHandler=e=>errors.push(String(e));multiApp.mount(multiBox);await settle();
         const rows=[...multiBox.querySelectorAll(".assertion")],multiCard=rows[0].closest(".proof-conclusion");
         check(rows.length===4&&multiCard===rows[1].closest(".proof-conclusion"),"assertions split the denominator into extra requirement cards");
-        check(multiCard.querySelector(".fact-state").textContent.includes("指定条件已满足"),"multiple fragments displaced #200 original requirement badge");
-        check(rows[0].querySelector(".proof-comparison.paired")&&rows[1].querySelector(".proof-comparison.paired"),"the #200 comparison layout was replaced");
-        check(rows[0].textContent.includes("Default: 20.")&&rows[1].textContent.includes("对应工具返回")&&
-          !rows[2].querySelector("button")&&rows[2].textContent.includes("未关联")&&
-          !rows[3].querySelector("button")&&!rows[3].textContent.includes("FOREIGN_QUOTE")&&rows[3].textContent.includes("未关联"),"source grades or authorization widened");
+        check(!multiCard.textContent.includes("满足指定条件"),"requirement-level check presented as proof of fragments");
+        check(rows[0].querySelector(".proof-evidence")&&rows[1].querySelector(".proof-evidence"),"literal source comparison lost");
+        check(rows[1].textContent.includes("需结合表格行列理解")&&rows[0].textContent.includes("Default: 20.")&&rows[1].textContent.includes("缺少独立验证")&&
+          !rows[2].querySelector("button")&&rows[2].textContent.includes("缺少依据")&&
+          !rows[3].querySelector("button")&&!rows[3].textContent.includes("FOREIGN_QUOTE")&&rows[3].textContent.includes("缺少依据"),"source grades or authorization widened");
         rows[0].querySelector("button").click();await settle();
-        check(rows[0].textContent.includes("RAW_FIRST")&&!rows[1].textContent.includes("RAW_FIRST")&&!multiBox.textContent.includes("WRONG_PARENT_QUOTE"),"wrong requirement excerpt leaked into assertion");
+        check(rows[0].textContent.includes("EXACT_FIRST")&&!multiBox.textContent.includes("WRONG_")&&rows[0].textContent.includes("RAW_FIRST")&&!rows[1].textContent.includes("RAW_FIRST")&&!multiBox.textContent.includes("WRONG_PARENT_QUOTE"),"wrong requirement excerpt leaked into assertion");
         rows[1].querySelector("button").click();await settle();
         check(rows[1].textContent.includes("RAW_SECOND")&&!rows[0].textContent.includes("RAW_FIRST")&&readCalls.at(-1).includes("ref="+proofNegative),"assertion selection reused first source");
         check(multiBox.textContent.includes("展示上限")&&multiBox.textContent.includes("12 / 20"),"display omissions changed coverage");
         const groupedPairing=multiBox.querySelector(".proof-pairing").textContent;
-        check(groupedPairing.includes("本面板列出 1 项报告陈述；0 项的已列原文片段均有对应引文"),"pairing must count one requirement, not each fragment or a partial group");
+        check(groupedPairing.includes("1 项要求列有报告原句，其中 0 项的每句都有引文"),"pairing must count one requirement, not each fragment or a partial group");
         multiCard.querySelector(".proof-graph-link").click();await settle();
-        const multiChart=multiBox.querySelector(".host-causal-index");
-        const relations=[...multiChart.querySelectorAll(".proof-relation")];
-        check(multiChart.querySelector(".causal-filter")&&relations.length===2&&relations.some(r=>r.textContent.includes("V1 文件读取"))&&
-          relations.some(r=>r.textContent.includes("第二来源读取"))&&!relations.some(r=>r.textContent.includes("未授权后续记录")),"graph filter lost a valid ref or invented/duplicated an unrelated edge");
-        check(!multiBox.textContent.includes("RAW_SECOND")&&!multiCard.querySelector(".proof-relation"),"old inline graph restored or source leaked on graph switch");
+        const multiChart=multiBox.querySelector(".result-graph");
+        check(multiChart.querySelector(".result-filter")&&multiChart.querySelectorAll(".result-path").length===1&&multiChart.textContent.includes("The base limit is 20.")&&
+          !multiChart.textContent.includes("Returned: 100.")&&!multiChart.textContent.includes("未授权后续记录"),"selected sentence borrowed evidence from a sibling");
+        check(!multiBox.textContent.includes("RAW_SECOND")&&!multiCard.querySelector(".proof-relation"),"source leaked on graph switch");
+        button(multiChart,"显示全部").click();await settle();
+        check(!multiChart.querySelector(".result-filter")&&!multiChart.querySelector(".proof-slice")&&multiChart.querySelectorAll(".result-path").length===2,"clear filter failed");
+        const fullGraph=await graphOf(multiBox);
+        const unauthorized=[...fullGraph.querySelectorAll(".causal-event")].find(e=>e.textContent.includes("未授权后续记录"));
+        check(unauthorized&&!unauthorized.querySelector(".causal-proof"),"unlinked fragment granted graph raw access");
         async function openMultiNode(label,ref,raw){
-          const link=[...multiChart.querySelectorAll(".path-node")].find(e=>e.textContent.includes(label));
+          const link=[...fullGraph.querySelectorAll(".path-node")].find(e=>e.textContent.includes(label));
           check(link,"missing graph node "+label);link.click();await settle();
           const record=document.activeElement;check(record.classList.contains("causal-event")&&record.textContent.includes(label),"graph focused wrong event");
           record.querySelector(".causal-proof").click();await settle();
-          check(record.textContent.includes(raw)&&readCalls.at(-1).includes("ref="+ref)&&!multiChart.textContent.includes("WRONG_PARENT_QUOTE")&&!multiChart.textContent.includes("WRONG_SECOND_PARENT"),"graph raw read borrowed requirement's quotation");
+          check(record.textContent.includes(raw)&&readCalls.at(-1).includes("ref="+ref)&&!fullGraph.textContent.includes("WRONG_PARENT_QUOTE")&&!fullGraph.textContent.includes("WRONG_SECOND_PARENT"),"graph raw read borrowed requirement's quotation");
         }
         await openMultiNode("V1 文件读取",proofOne,"RAW_FIRST");
         await openMultiNode("第二来源读取",proofNegative,"RAW_SECOND");
-        check(!multiChart.textContent.includes("RAW_FIRST"),"previous node raw receipt survived source switch");
-        button(multiChart,"显示全部关联").click();await settle();
-        check(!multiChart.querySelector(".causal-filter")&&!multiChart.querySelector(".proof-slice")&&multiChart.querySelectorAll(".proof-relation").length>2,"clear filter failed");
-        const unauthorized=[...multiChart.querySelectorAll(".causal-event")].find(e=>e.textContent.includes("未授权后续记录"));
-        check(unauthorized&&!unauthorized.querySelector(".causal-proof"),"unlinked fragment granted graph raw access");
-        await openMultiNode("V1 文件读取",proofOne,"RAW_FIRST");
-        const multiGraphTab=[...multiBox.querySelectorAll('[role="tab"]')].find(e=>e.textContent.includes("关联图"));
+        check(!fullGraph.textContent.includes("RAW_FIRST"),"previous node raw receipt survived source switch");
+        multiChart.querySelector(".proof-source").click();await settle();
+        check(multiChart.querySelector(".proof-original-excerpt")?.innerText==="EXACT_FIRST"&&!multiBox.textContent.includes("WRONG_"),"graph did not select the precise statement quote");
+        const multiGraphTab=multiBox.querySelector('[role=tab][aria-selected=true]');
         multiGraphTab.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowLeft",bubbles:true}));await settle();
         check(!multiBox.textContent.includes("RAW_FIRST")&&!multiBox.querySelector(".proof-slice"),"keyboard tab switch retained raw source");
         denyFragment=true;rows[0].querySelector("button").click();await settle();
@@ -654,6 +687,41 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         multiView.value={acceptance:unknown,versionId:"two",model:undefined,index:second};await settle();
         check(!multiBox.textContent.includes("The max limit is 100.")&&!multiBox.querySelector(".assertion")&&!multiBox.querySelector(".proof-slice"),"fragment was inherited by another version");
         multiApp.unmount();
+
+        // The report explicitly combines two otherwise separate findings.
+        // Neither order, a shared receipt, nor the presence of a tool graph
+        // is needed to show this reasoning, and the inference is not a verdict.
+        group.value=undefined;
+        const calcBox=document.createElement("div");document.body.append(calcBox);
+        const monthId="a-"+"b".repeat(64);
+        const month="月付价格为 8 元。",year="年付价格为 80 元。",saving="按月付 12 个月计算，年付可省 16 元。";
+        const inputs=[{factId:"req",claimId:monthId},{factId:"req-shared"}];
+        const calculation=ref(inputs);
+        const calcModel={items:[{factId:"req",claimId:monthId,text:month,surface:"line",citationState:"native_observation",proofRef:proofOne,evidenceText:"月费 8 元。"}]};
+        const calcApp=createApp({render:()=>h(HostAcceptancePanel,{acceptance:registered,versionDetail:true,versionId:"one",taskId:"t1",employeeId:"e1",api,
+          requirementAssertions:calcModel,
+          requirementSources:[{factId:"req-shared",source:"main",label:"操作不属于结论",evidenceText:year,citationState:"native_observation"}],
+          requirementClaims:[{factId:"req-shared",text:year,citationState:"native_observation"},
+            {factId:"unknown-req",text:saving,citationState:"unlinked",basedOn:calculation.value}]
+        })});
+        calcApp.use(vaporInteropPlugin);calcApp.config.errorHandler=e=>errors.push(String(e));calcApp.mount(calcBox);await settle();
+        const answer=calcBox.querySelector(".proof-conclusion");
+        check(answer.querySelector("strong").innerText===saving&&answer.innerText.includes(month)&&answer.innerText.includes(year)&&!answer.querySelector(".proof-source"),"derived answer hidden or granted a synthetic source");
+        answer.querySelector(".proof-graph-link").click();await settle();
+        const diagram=calcBox.querySelector(".result-graph"),formula=diagram.querySelector(".result-path");
+        check(diagram.querySelectorAll(".result-path").length===1&&formula.querySelectorAll(".basis-node").length===2&&
+          formula.querySelector(".result-node").innerText.includes(saving)&&formula.innerText.includes("未经独立验证")&&
+          formula.innerText.includes(month)&&formula.innerText.includes(year)&&formula.innerText.includes("共用原记录的另一项")&&!formula.innerText.includes("操作不属于结论"),"missing premises or result treated as program proof");
+        const sources=[...formula.querySelectorAll(".basis-node")].map(el=>el.getBoundingClientRect()),out=formula.querySelector(".result-node").getBoundingClientRect();
+        check(sources[1].top>=sources[0].bottom&&(innerWidth<500?out.top>=sources[1].bottom:out.left>=sources[1].right),"multi-premise graph overlaps");
+        check(diagram.scrollWidth<=diagram.clientWidth+2,"multi-premise graph overflow");
+        formula.querySelectorAll(".proof-source")[1].click();await settle();
+        check(formula.querySelector(".proof-original-excerpt")?.innerText==="另一要求的摘录","shared receipt opened another statement");
+        for(const invalid of [[inputs[0],{factId:"missing"}],[inputs[0],inputs[0]],[{factId:"another",claimId:monthId}],[{factId:"unknown-req"}]]){
+          calculation.value=invalid;await settle();
+          check(!diagram.querySelector(".result-path")&&!diagram.innerText.includes("报告推断"),"lost or ambiguous premise created a partial derivation");
+        }
+        calcApp.unmount();
 
         // The compact task report must remain lazy; one exact detail GET
         // retrieves these same fragments without rewriting the report body.

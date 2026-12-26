@@ -507,7 +507,58 @@ test("summary-only exact published statements are independent of source truth, c
     const ref=proof.acceptance.facts.find(f=>f.requirementId==="model")?.proofRef;assert.ok(ref);
     const page=await deliveryProofSlice(store,"e",task,version,ref,0,"alice",async()=>true);
     assert.ok(page&&"result" in page);assert.equal(page.requirementExcerpts?.[0]?.text,raw);
+    assert.equal(page.assertionExcerpts,undefined);
     assert.equal(await deliveryProofSlice(store,"e",task,version,ref,0,"other",async()=>true),undefined);
+  }finally{await store.close();}
+});
+
+test("private assertion excerpts use the selected receipt, signed pointer and per-version claim ID",async()=>{
+  const store=await Store.open(":memory:");
+  try{
+    const {root,task}=await fixture(store);
+    const quotes=["Default: 20 entries.","Maximum: 100 entries.","Trial: 14 days."];
+    const first=await record(store,root,"1|"+quotes[0]+"\n2|"+quotes[1],"limits");
+    const second=await record(store,root,"1|"+quotes[2],"trial");
+    const archived=await record(store,root,"Full original without the preview label.","archive",false,true);
+    const claims=["默认额度20项。","最大额度100项。","试用期14天。","暂未确认例外情况。","报告描述了归档材料。"];
+    const text=claims.join("\n"),refs=[first.proof.ref,second.proof.ref,archived.proof.ref];
+    const counts=emptyHostRequirementCounts();counts.observed=1;
+    const pointer=(ref:string,quote:string,start=0)=>({ref,format:"read" as const,start,chars:quote.length,digest:partialDigest(quote)});
+    const pointers=[pointer(refs[0],quotes[0]),pointer(refs[0],quotes[1],quotes[0].length+1),
+      pointer(refs[1],quotes[2]),undefined,pointer(refs[2],archived.row.text!)];
+    const proof=await buildHostProofSummary(store,root,task,{disposition:"host_checked",bodyDigest:partialDigest(text),reportBody:text,
+      requirements:{scope:"registered",requiredCount:1,counts,revision:0,digest:partialDigest("limits"),
+        facts:[{id:"plan",requirementId:"plan",state:"observed",label:"套餐",evidenceState:"linked"}]},
+      reportEvidence:{plan:refs},reportEvidenceKinds:{plan:Object.fromEntries(refs.map(ref=>[ref,"native_observation" as const]))},
+      reportAssertions:claims.map((claim,i)=>({id:"plan",claim,kind:"native_observation",pointer:pointers[i]})),
+      sources:[{session:root,rows:await store.messages(root.id),after:0}],proofs:[first.proof,second.proof,archived.proof]},new Redactor(),signal);
+    assert.ok(proof);
+    async function save(snapshot:HostProofSummaryV1){
+      const v=await saveDeliveryVersion(store,"e",task,text,"host_checked",undefined,text,undefined,false,undefined,undefined,undefined,snapshot);
+      assert.ok(v);await persist(store,task);return v.version.id;
+    }
+    const version=await save(proof),detail=await readDeliveryVersion(store,"e",task,version);
+    assert.ok(detail&&"text" in detail&&detail.hostRequirementAssertions);
+    const [a,b,c,unlinked,preview]=detail.hostRequirementAssertions.items;
+    assert.equal(a.proofRef,b.proofRef);assert.notEqual(a.claimId,b.claimId);assert.notEqual(a.proofRef,c.proofRef);
+    assert.equal(unlinked.proofRef,undefined);assert.ok(preview.proofRef);
+    assert(!JSON.stringify(detail).includes(quotes[0]));
+    const page=(id:string,ref:string,offset=0,user="alice",redact?:Redactor)=>deliveryProofSlice(store,"e",task,id,ref,offset,user,async()=>true,redact);
+    const one=await page(version,a.proofRef!),two=await page(version,c.proofRef!),later=await page(version,a.proofRef!,1);
+    assert.ok(one&&"result" in one&&two&&"result" in two&&later&&"result" in later);
+    assert.deepEqual(one.assertionExcerpts,[a,b].map(({factId,claimId},i)=>({factId,claimId,text:quotes[i]})));
+    assert.deepEqual(two.assertionExcerpts,[{factId:c.factId,claimId:c.claimId,text:quotes[2]}]);
+    assert.equal(later.assertionExcerpts,undefined);assert.equal(await page(version,a.proofRef!,0,"other"),undefined);
+    const original=await page(version,preview.proofRef!);
+    assert.ok(original&&"result" in original);assert.equal(original.assertionExcerpts,undefined);
+    const guard=new Redactor();guard.add(quotes[1]);
+    assert.deepEqual(await page(version,a.proofRef!,0,"alice",guard),{unavailable:"sensitive_omitted"});
+    const changed=structuredClone(proof);
+    changed.requirementAssertions!.items[1].binding!.excerpt.start=0;
+    const {digest:_,...acceptance}=changed.acceptance;changed.acceptance.digest=partialDigest({...changed,acceptance});
+    const changedId=await save(changed),changedPage=await page(changedId,a.proofRef!);
+    assert.ok(changedPage&&"result" in changedPage);assert.deepEqual(changedPage.assertionExcerpts?.map(e=>e.text),[quotes[0]]);
+    assert.notEqual(changedPage.assertionExcerpts![0].claimId,a.claimId);
   }finally{await store.close();}
 });
 

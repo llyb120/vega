@@ -2153,7 +2153,7 @@ export class Tools {
       // retains the exact isolated schema and cannot submit the field.
       if(call.name==="task_complete"&&(definition.parameters as Obj)?.properties?.coverage){
         const guard=this.engine.redactors.get(this.session.id);
-        const links=normalizeCompletionCoverage(rest.coverage)?.filter(link=>!guard||guard.text(JSON.stringify(link))===JSON.stringify(link));
+        const links=normalizeCompletionCoverage(rest.coverage,guard&&((value)=>guard.text(value)));
         if(links?.length)rest.coverage=links;else delete rest.coverage;
       }
       if (call.name === "task_progress" && rest.stepOutput && typeof rest.stepOutput === "object" && !Array.isArray(rest.stepOutput)) {

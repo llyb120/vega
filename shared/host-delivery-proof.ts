@@ -24,6 +24,8 @@ export type HostCoverageLink = {
   evidence?: string;
   /** Verbatim statement from this completion's published summary or body. */
   claim?: string;
+  /** Other verbatim submitted claims explicitly used as premises. Display only. */
+  basedOn?: string[];
   requirementQuote?: string;
   outcome?: "observed" | "unconfirmed" | "not_disclosed";
 };
@@ -105,9 +107,10 @@ export type HostRequirementSource = {
 };
 /** The author's exact already-published claim, not a program verdict.
  * A citation is shown only if explicitly paired with this same statement. */
-export type HostRequirementClaim = {factId:string;text:string;citationState:"unlinked"|HostCitationState};
+export type HostReportPremise = {factId:string;claimId?:string};
+export type HostRequirementClaim = {factId:string;text:string;basedOn?:HostReportPremise[];citationState:"unlinked"|HostCitationState};
 export type HostRequirementAssertion={factId:string;claimId:string;text:string;surface:"line"|"table_cell";citationState:"unlinked"|"native_observation"|"tool_output";
-  proofRef?:string;evidenceText?:string;freshness?:"at_observation"|"current_state_unconfirmed"};
+  basedOn?:HostReportPremise[];proofRef?:string;evidenceText?:string;freshness?:"at_observation"|"current_state_unconfirmed"};
 export type HostRequirementAssertions={items:HostRequirementAssertion[];omitted:number};
 export type HostCausalProcessResult = {kind:"running"}|{kind:"exit";code:number};
 export type HostCausalEndpoint = {id:string} | {unavailable:true};

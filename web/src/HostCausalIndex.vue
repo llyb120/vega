@@ -6,16 +6,12 @@ import { causalKindLabels, causalStateLabels } from "./host-causal-display.js";
 import { hostProcessText } from "./host-proof-display.js";
 
 const props = defineProps({
-  display: Object, relations: Array, missing: Number, filterFact: Object, fragmentRefs: Array,
+  display: Object, relations: Array, missing: Number, fragmentRefs: Array,
   facts: Array, canRead: Boolean, selectedEvent: Number, busy: Boolean,
 });
-const emit = defineEmits(["read-proof", "clear-filter"]);
+const emit = defineEmits(["read-proof"]);
 const records = ref(null), limit = ref(5);
-const visible = computed(() => props.filterFact
-  ? props.relations.filter(row => Array.isArray(props.filterFact.relationProofRefs)
-    ? props.filterFact.relationProofRefs.includes(row.proofRef) : row.proofRef === props.filterFact.proofRef)
-  : props.relations);
-watch(() => [props.display, props.filterFact], () => {
+watch(() => props.display, () => {
   limit.value = 5;
   if (records.value) records.value.open = !props.relations.length;
 });
@@ -42,28 +38,23 @@ function focusEndpoint(target) {
 function readProof(event) {
   if (!props.canRead || !eligible.value.has(event.proofRef)) return;
   // A node can serve several different fragment quotations. For these
-  // refs (also after clearing a group filter), open its own raw record only.
-  const fragment = Array.isArray(props.filterFact?.relationProofRefs) || props.fragmentRefs?.includes(event.proofRef);
-  const fact = fragment ? {proofRef:event.proofRef} : props.filterFact?.proofRef === event.proofRef
-    ? props.filterFact : eligible.value.get(event.proofRef);
+  // refs, open the raw record without attributing it to any one statement.
+  const fact = props.fragmentRefs?.includes(event.proofRef)
+    ? {proofRef:event.proofRef} : eligible.value.get(event.proofRef);
   emit("read-proof", {key:event.key, fact});
 }
 </script>
 
 <template>
-  <section class="host-causal-index" aria-label="本版因果链">
+  <section class="host-causal-index" aria-label="本版操作记录">
     <div v-if="display" class="causal-body">
-      <div v-if="filterFact" class="causal-filter">
-        <strong>{{ filterFact.label }}</strong>
-        <button type="button" class="sm ghost" @click="emit('clear-filter')">显示全部关联</button>
-      </div>
-      <template v-if="visible.length">
+      <template v-if="relations.length">
         <p class="causal-intro">箭头表示已记录的先后关联，不能单凭它判断原因。点选节点可查看记录。</p>
-        <ProofRelation v-for="relation in visible.slice(0, limit)" :key="relation.key" :relation="relation" @locate="focusEndpoint" />
-        <button v-if="visible.length > limit" type="button" class="sm ghost" @click="limit += 12">查看更多关联（还有 {{ visible.length - limit }} 条）</button>
+        <ProofRelation v-for="relation in relations.slice(0, limit)" :key="relation.key" :relation="relation" @locate="focusEndpoint" />
+        <button v-if="relations.length > limit" type="button" class="sm ghost" @click="limit += 12">查看更多关联（还有 {{ relations.length - limit }} 条）</button>
       </template>
       <p v-else class="causal-empty">{{ display.retained ? "本版记录之间没有可画出的完整关联。可在下方逐条查看。" : "本版没有可展示的操作记录。" }}</p>
-      <p v-if="missing && !filterFact" class="causal-missing">{{ missing }} 条关联缺少可确认的记录，未画出连线。</p>
+      <p v-if="missing" class="causal-missing">{{ missing }} 条关联缺少可确认的记录，未画出连线。</p>
       <details ref="records" class="causal-records" :open="!relations.length">
         <summary>查看全部记录 · 本版留存 {{ display.retained }} 条</summary>
         <p class="causal-intro">编号只表示同一来源内的顺序，不同来源之间无法比较先后。</p>
@@ -105,14 +96,12 @@ function readProof(event) {
         </section>
       </details>
     </div>
-    <p v-else class="causal-empty">本版未留存关联记录，无法绘制关联图。</p>
+    <p v-else class="causal-empty">本版未留存操作关联记录。</p>
   </section>
 </template>
 
 <style scoped>
 .host-causal-index{min-width:0;overflow-wrap:anywhere}
-.causal-filter{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;background:var(--accent-soft);padding:8px 10px;border-radius:8px;color:var(--accent-text)}
-.causal-filter button{color:inherit}
 .causal-records{min-width:0;margin-top:8px}
 .causal-records summary{color:var(--text);font-size:13px;font-weight:500;padding:9px 0}
 .causal-missing{color:var(--warn);margin:7px 0}
