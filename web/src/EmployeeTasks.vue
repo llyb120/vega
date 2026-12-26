@@ -1,6 +1,6 @@
 <script setup vapor>
 import TaskTagEditor from "./TaskTagEditor.vue";
-import { tagGroups } from "./task-tags.js";
+import { tagGroups, sortedTaskTags } from "./task-tags.js";
 import { conversationGroups } from "./conversation.js";
 import { computed, onBeforeUnmount, onMounted, ref, watch, nextTick } from "vue";
 import Icon from "./Icon.vue";
@@ -100,7 +100,7 @@ const inStatus = computed(() =>
 );
 const all = computed(() => [...runningList.value, ...attentionList.value, ...waitingList.value, ...historyList.value]);
 const tagFilter = ref(null), creatorFilter = ref("");
-const tags = computed(() => [...new Set(all.value.map(t => t.tag || ""))]);
+const tags = computed(() => sortedTaskTags(all.value));
 const creators = computed(() => [...new Map(all.value.filter(t => t.creatorId).map(t => [t.creatorId, t.creatorName || t.creatorId])).entries()]);
 const visible = computed(() => inStatus.value.filter(t => (tagFilter.value === null || (t.tag || "") === tagFilter.value) &&
   (!creatorFilter.value || t.creatorId === creatorFilter.value)));

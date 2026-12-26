@@ -1426,6 +1426,15 @@ export class Store {
   async employeeTasks(employee: string) {
     return (await this.all("SELECT id,data FROM employee_tasks WHERE employee=? ORDER BY created,seq", employee)) as { id: string; data: string }[];
   }
+  /** Historical tag identities for one BOT, in earliest surviving task
+   * order. This is a migration ordering hint, NOT a tag creation timestamp.
+   * Fetch only tag fields; do not deserialize task bodies or runs. */
+  async employeeTaskTagSeeds(employee: string) {
+    return await this.all(
+      `SELECT ${this.json("$.tag")} AS tag,${this.json("$.group.groupId")} AS groupId,${this.json("$.group.name")} AS groupName FROM employee_tasks WHERE employee=? ORDER BY created,seq`,
+      employee,
+    ) as { tag: string | null; groupId: string | null; groupName: string | null }[];
+  }
   /** All active tasks plus the most recent `finishedLimit` ended tasks (ordered by created,seq). By default excludes ended recurring child runs from the ended list. */
   async employeeTasksPage(
     employee: string,
