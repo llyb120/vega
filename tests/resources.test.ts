@@ -62,6 +62,37 @@ test("the update manifest binds the native version to all five exact release fil
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")), manifest);
 });
 
+test("rolling CI manifest requires exactly Win/Linux and never advertises stale macOS assets", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "vega-client-ci-manifest-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const workflow = readFileSync(".github/workflows/build-local-agent.yml", "utf8");
+  const platforms = ["windows-amd64", "linux-amd64", "linux-arm64"];
+  const filenames = platforms.map(platform => `vega-local-${platform}${platform.startsWith("windows-") ? ".exe" : ""}`);
+  assert.deepEqual([...workflow.matchAll(/- \{ name: ([a-z0-9-]+), os:/g)].map(m => m[1]), platforms);
+  assert.doesNotMatch(workflow, /os: macos|goos: darwin/);
+  assert.match(workflow, /node scripts\/client-manifest\.mjs dist --ci/);
+  const releaseFiles = workflow.match(/files: \|\r?\n((?:[ \t]+dist\/[^\r\n]+\r?\n)+)/)![1].trim().split(/\r?\n/).map(f => f.trim());
+  assert.deepEqual(releaseFiles, [...filenames.map(f => "dist/" + f), "dist/manifest.json"]);
+  await assert.rejects(writeClientManifest(dir, {ci:true}), /ENOENT/);
+  for (const [index, file] of filenames.entries()) writeFileSync(join(dir, file), platforms[index]);
+  // A CI run must succeed with only the three real artifacts.
+  const manifest = await writeClientManifest(dir, {ci:true});
+  assert.deepEqual(Object.keys(manifest.assets), platforms);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")), manifest);
+  // Even if historical packages happen to exist locally, their hashes are
+  // never advertised under a newly built version and their bytes are untouched.
+  for (const arch of ["amd64", "arm64"]) writeFileSync(join(dir, "vega-local-darwin-" + arch), "old Mac artifact");
+  assert.deepEqual(await writeClientManifest(dir, {ci:true}), manifest);
+  assert.equal(readFileSync(join(dir, "vega-local-darwin-amd64"), "utf8"), "old Mac artifact");
+  assert.equal(readFileSync(join(dir, "vega-local-darwin-arm64"), "utf8"), "old Mac artifact");
+  for (const [platform, asset] of Object.entries(manifest.assets) as [string, { file: string; size: number; sha256: string }][]) {
+    assert.equal(asset.size, Buffer.byteLength(platform));
+    assert.equal(asset.sha256, createHash("sha256").update(platform).digest("hex"));
+  }
+  // The unchanged default is still the five-platform local/Docker contract.
+  assert.equal(Object.keys((await writeClientManifest(dir)).assets).length, 5);
+});
+
 test("Resources offers a Chrome extension ZIP containing only the current runtime files", async (t) => {
   const publicDir = mkdtempSync(join(tmpdir(), "vega-resources-"));
   const server = await createServer({

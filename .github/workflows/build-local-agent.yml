@@ -18,12 +18,11 @@ jobs:
         include:
           # Windows: real tray icon (getlantern/systray).
           - { name: windows-amd64, os: windows-latest, goos: windows, goarch: amd64, out: vega-local-windows-amd64.exe, cgo: "1" }
-          # Linux / macOS: tray_other.go runs headless; tray deps are excluded by
+          # Linux: tray_other.go runs headless; tray deps are excluded by
           # build tags, so plain CGO-disabled builds work cross-platform.
           - { name: linux-amd64, os: ubuntu-latest, goos: linux, goarch: amd64, out: vega-local-linux-amd64, cgo: "0" }
           - { name: linux-arm64, os: ubuntu-latest, goos: linux, goarch: arm64, out: vega-local-linux-arm64, cgo: "0" }
-          - { name: darwin-amd64, os: macos-latest, goos: darwin, goarch: amd64, out: vega-local-darwin-amd64, cgo: "0" }
-          - { name: darwin-arm64, os: macos-latest, goos: darwin, goarch: arm64, out: vega-local-darwin-arm64, cgo: "0" }
+          # macOS CI is paused; its source and manual/container builds remain available.
     steps:
       - uses: actions/checkout@v4
 
@@ -73,7 +72,7 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Generate update manifest
-        run: node scripts/client-manifest.mjs dist
+        run: node scripts/client-manifest.mjs dist --ci
 
       # Rolling latest: assets are replaced on every push to master. The tag itself
       # stays on the first commit of the release (shortcut: fixed tag, switch to
@@ -82,5 +81,13 @@ jobs:
         with:
           tag_name: local-latest
           name: vega-local latest
-          body: Rolling build of vega-local from ${{ github.sha }}
-          files: dist/*
+          body: |
+            Rolling Windows and Linux build of vega-local from ${{ github.sha }}.
+            macOS CI is paused. Any retained macOS assets are from earlier builds,
+            not included in this build or its manifest.
+          files: |
+            dist/vega-local-windows-amd64.exe
+            dist/vega-local-linux-amd64
+            dist/vega-local-linux-arm64
+            dist/manifest.json
+          fail_on_unmatched_files: true
