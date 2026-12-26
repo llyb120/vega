@@ -11,6 +11,8 @@ import {Chrome} from "../server/core/chrome";
 import {ChromeBridge} from "../server/core/chrome-bridge";
 import {readHostProofSummary,readDeliveryVersion,deliveryProofSlice} from "../server/core/delivery-versions";
 import {workerOwner} from "./worker-fixture";
+import {SOURCE_QUESTIONS_PROMPT,SOURCE_QUESTIONS_URLS} from "./source-question-fixture";
+import {ensureTaskRequirementSet} from "../server/core/task-requirements";
 
 async function fixture(){
   const store=await Store.open(":memory:");
@@ -396,5 +398,48 @@ test("real summary-only report records authored statements and exact citations w
     assert.equal(detail.hostRequirementSources?.find(s=>s.factId===facts[2].id),undefined);
     assert.equal((await f.store.messages(t.workSession!)).filter(m=>m.role==="tool"&&m.name==="read").length,1);
     assert.equal((await f.store.messages(t.workSession!)).filter(m=>m.role==="tool"&&m.name==="task_brief").length,0);
+  }finally{await f.close();}
+});
+
+test("real direct UI add of identical benchmark questions registers scope without any additional model round or mandatory final coverage submission", {timeout:30000},async()=>{
+  const f=await fixture();
+  const systems=new Set<string>(),schemas=new Set<string>();
+  try{
+    for(const submit of [false,true]){
+      const job=await f.add(SOURCE_QUESTIONS_PROMPT);let rounds=0;
+      const claims=["连接关闭行为尚未确认。","缓存失效范围尚未确认。","环异常与剩余节点尚未确认。"];
+      const summary=claims.join("\n");
+      f.engine.providers.chat=async(model,system,rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+        assert.notEqual(model.selection,"p/forbidden");assert(!/delivery-(?:review|preview)|^audit:/.test(scene||""));
+        assert.equal(++rounds,1,"no classification, formal registration, review or retry round");
+        systems.add(system);schemas.add(JSON.stringify(defs));
+        const prompt=rows.map(r=>r.text||"").join("\n");
+        assert.match(prompt,/宿主固定验收范围/);
+        assert.match(prompt,/同一回执可供多个结论/);
+        const live=(await f.employee.findTask(job.id))!,root=await f.store.session(live.workSession!);
+        const set=(await ensureTaskRequirementSet(f.store,root,live))!;
+        assert.equal(set.scope,"registered");assert.equal(set.items.length,3);
+        assert.deepEqual(set.items.map(i=>i.topicSourceUrl),SOURCE_QUESTIONS_URLS);
+        assert(set.items.every(i=>i.requirementSource==="user_explicit"));
+        assert(set.items.every(i=>prompt.includes(i.id)));
+        // Scripted model deliberately does not claim to have visited the external
+        // sources; this regression measures closure, not answer truth.
+        return call("done","task_complete",{summary,evidence:"外部页面未实测，本次三项均未确认。",caveats:["未获得原始外部网页证据。"],deliverableRefs:[],
+          ...(submit&&{coverage:set.items.map((i,n)=>({id:i.id,claim:claims[n]}))})});
+      };
+      const done=await f.run(job.id);
+      assert.equal(rounds,1);assert.equal(done.status,"done",done.waiting||done.result);
+      const acceptance=done.hostAcceptance!;
+      assert.equal(acceptance.scope,"registered");assert.equal(acceptance.requiredCount,3);
+      assert.equal(acceptance.coverage?.denominator,3);
+      assert.equal(acceptance.coverage?.sourceAssociationCount,0);assert.equal(acceptance.coverage?.programVerifiedCount,0);
+      assert.equal(acceptance.semantic,"not_performed");
+      const detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,done.deliveryVersions!.at(-1)!.id);
+      assert.ok(detail&&"text" in detail);
+      assert.equal(detail.hostRequirementClaims?.length||0,submit?3:0);
+      assert.equal(detail.hostRequirementSources?.length||0,0);
+      assert.equal((await f.store.messages(done.workSession!)).filter(r=>r.role==="tool"&&r.name==="task_brief").length,0);
+    }
+    assert.equal(systems.size,1);assert.equal(schemas.size,1);
   }finally{await f.close();}
 });
