@@ -550,6 +550,15 @@ test("freeze and project only complete report statements, including previous sig
     const seatProof=await freeze(seatBody,seatClaim,seatQuote);
     assert.equal(projectHostRequirementClaims(seatProof,seatBody)?.[0]?.text,seatClaim);
     assert.equal(projectHostRequirementSources(seatProof,seatBody)?.[0]?.evidenceText,seatQuote);
+    const noStop=seatClaim.slice(0,-1);
+    for(const separator of ["；","，","; ",", "]){
+      const text="1. "+noStop+separator+"逐字原文：`"+seatQuote+"`";
+      const paired=await freeze(text,noStop,seatQuote);
+      assert.equal(projectHostRequirementClaims(paired,text)?.[0]?.text,noStop);
+      assert.equal(projectHostRequirementSources(paired,text)?.[0]?.evidenceText,seatQuote);
+      for(const qualifier of ["仅限首日","原文尚待确认","逐字原文： "])
+        assert.equal((await freeze("1. "+noStop+separator+qualifier,noStop)).requirementClaims,undefined);
+    }
     const price="Basic 当前每月价格：每月 37 credits（勘误把 29 改为 37）";
     for(const suffix of ['｜原文："'+quote+'"',' | 原文："'+quote+'"','（原文：'+quote+'）']){
       const text="1. "+price+suffix;

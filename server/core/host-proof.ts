@@ -186,10 +186,12 @@ function inMarkdownTable(text:string,lineStart:number,lineEnd:number) {
 // A source label identifies the quoted text as a separate part of the
 // same report item. A bare pipe or parenthesis in prose has no such meaning.
 const sourceLabel=/(?:(?:逐字)?(?:英文|中文)?原文|(?:source[ \t]+)?quote)[ \t]*[:：][ \t]*/iu;
-const sourceLabelBefore=new RegExp("(?:^|[。！？!?｜|（(]|\\.\\s+)\\s*"+sourceLabel.source+"$","iu");
+const sourceLabelBefore=new RegExp("(?:^\\s*|[。！？!?｜|（(，,；;]\\s*|\\.\\s+)"+sourceLabel.source+"$","iu");
 const labeledSource=new RegExp("^"+sourceLabel.source+"\\S","iu");
 function sourceSuffix(right:string){
-  if(right.startsWith("|")||right.startsWith("｜"))return labeledSource.test(right.slice(1).trimStart());
+  // A comma or semicolon on its own can introduce a condition. Only
+  // accept it when it introduces a separate, explicitly labelled quote.
+  if(/^[|｜，,；;]/.test(right))return labeledSource.test(right.slice(1).trimStart());
   const close=right.startsWith("（")?"）":right.startsWith("(")?")":undefined;
   return !!close&&right.endsWith(close)&&labeledSource.test(right.slice(1,-1).trim());
 }
