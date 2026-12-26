@@ -1,3 +1,5 @@
+import { HostDeliveryGate } from "../server/core/host-delivery-gate";
+import { Redactor } from "../server/core/util";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -27,6 +29,18 @@ async function fixture() {
   const b = (await engine.employee.create({ name: "核桃" }, owner.id)).id;
   const employee = await engine.employee.for(a), chat = await employee.chat(owner.id);
   const group = await engine.groups.create(owner, { name: "样例", employees: [a, b] });
+  // Simulated runtime bypasses Engine's tool dispatcher, but never its host gate.
+  const execute=employee.execute.bind(employee);
+  employee.execute=async (...args:Parameters<typeof execute>)=>{
+    if(args[0] && args[1].action==="complete" && !args[6]?.hostDeliveryGate){
+      const task=await employee.findTask(args[0]);
+      if(task?.workSession){
+        const session=await store.session(task.workSession);
+        if(session.asyncCoordinator) args[6]={...args[6],hostDeliveryGate:new HostDeliveryGate(store,session,new AbortController().signal,new Redactor())};
+      }
+    }
+    return execute(...args);
+  };
   async function settle(ready: () => boolean) {
     for (let i = 0; i < 500 && (!ready() || engine.active.size); i++) await sleep(10);
     await sleep(40);
@@ -75,7 +89,7 @@ for (const grouped of [false, true]) test((grouped ? "group" : "DM") + " publish
     if (!grouped) assert.equal(delivery.quote?.seq, 1);
     await Promise.all(["换一种措辞", answer].map(text => employee.toChat(chat.id, task.group, { ...delivery, text }, true)));
     await settle(() => true);
-    assert.deepEqual(await visible(), ["我会把公告和日历对一下。", answer + "\n\n**已交付**"]);
+    assert.deepEqual(await visible(), ["我会把公告和日历对一下。", answer + "\n\n**已交付 · 未进行语义复核**"]);
     assert.deepEqual((await chatHistory(store, session, new URLSearchParams("after=" + delivery.seq))).messages, []);
     assert.equal(calls, 2);
     assert.equal(echoes, 0);
@@ -159,7 +173,7 @@ test("a legacy repeat retains the accepted limits and sends identical findings o
       employee.busy.set(id, { computer: false, session: "" });
       await employee.run(employee.task(await employee.state(), id));
       const delivery = (await store.messages(chat.id)).at(-1)!;
-      assert.equal(delivery.text, "南门开放。\n\n北门未确认。\n\n**部分交付**");
+      assert.equal(delivery.text, "南门开放。\n\n北门未确认。\n\n**部分交付 · 未进行语义复核**");
       assert.equal(delivery.deliveryQuality, "partial");
       assert.equal(delivery.tasks?.[0].status, "deferred");
       await employee.toChat(chat.id, undefined, delivery, true);

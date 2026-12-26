@@ -325,7 +325,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
         if (prose) return {role:"assistant",text:wrong?"结论：未通过\n新增平行实现，未复用现有 API。":"结论：通过\n实际实现复用既有 API。"};
         return {role:"assistant",text:finding(wrong?"deviation":"aligned",proof.ref,wrong?"新增平行实现，未复用现有 API。":"实际实现复用既有 API。")};
       }
-      if(scene === "delivery-review"){ steps.push("audit"); const info=fixturePacket(rows.at(-1)!.text!); return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, { passed:true,basis:"receipts",refs:info.receipts.map((r:any)=>r.ref),missing:[]})}; }
+      if(scene === "delivery-review"){ throw Error("retired independent model audit invoked"); }
       assert(++n<18,JSON.stringify(rows.slice(-3)));
       const writes=rows.filter(r=>r.role==="tool" && r.name==="write" && !r.error);
       const checked=rows.filter(r=>r.role==="tool" && r.name==="bash" && !r.error);
@@ -381,7 +381,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
     }
     const v=graph.calls.filter(c=>c.role==="verifier"); if(scenario==="invalid" || scenario==="correct") assert.deepEqual(v.map(c=>!!c.retry),[false,true]);
     if(scenario!=="normal"){
-      assert.deepEqual(steps,scenario==="decision"?["plan"]:["plan","verify",...(["correct","invalid"].includes(scenario)?["verify"]:[]),...(scenario==="correct"?["audit"]:[])]);
+      assert.deepEqual(steps,scenario==="decision"?["plan"]:["plan","verify",...(["correct","invalid"].includes(scenario)?["verify"]:[]),]);
       if(scenario==="invalid") {
         manuallyResumed=true;
         await emp.control({action:"settings",useNewScheduler:false},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
@@ -391,11 +391,11 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
         await emp.run(emp.task(await emp.state(),id));
         const done=await emp.findTask(id);assert.equal(done?.status,"done");assert.equal(done.workSession,t.workSession);
         assert.equal((await store.messages(t.workSession)).filter(m=>m.name==="write" && !m.error).length,1);
-        assert.deepEqual(steps,["plan","verify","verify","verify","audit"]);
+        assert.deepEqual(steps,["plan","verify","verify","verify"]);
       }
       return;
     }
-    assert.deepEqual(steps,[...(kind === "coding"?["plan","verify",...(deviation?["verify"]:[])]:[]),"audit"]);
+    assert.deepEqual(steps,[...(kind === "coding"?["plan","verify",...(deviation?["verify"]:[])]:[])]);
   } finally { await engine.close();await store.close();await rm(dir,{recursive:true,force:true}); }
 }
 test("worker entry: coding before write and before audit; general no advisers", async()=>{ await run("coding");await run("general"); });
@@ -552,10 +552,7 @@ test("ui_polish decouples from planner/verifier, preserves coding main proofs, i
       scenesCalled.push(String(scene || "main"));
       assert.notEqual(scene, "planner", "pure ui_polish task must never invoke planner");
       assert.notEqual(scene, "verifier", "pure ui_polish task must never invoke verifier");
-      if (scene === "delivery-review") {
-        const info = fixturePacket(rows.at(-1)!.text!);
-        return { role: "assistant", text: fixtureReview(rows.at(-1)!.text!, { passed: true, basis: "receipts", refs: info.receipts.map((r: any) => r.ref), missing: [] }) };
-      }
+      if (scene === "delivery-review") { throw Error("retired independent model audit invoked"); }
       const names = (defs || []).map((d: any) => d.name);
       if (names.includes("ui_inspect_styles")) {
         // Specialist session finishes without running a live recheck -> internal verificationStatus will be "unverified",
@@ -597,7 +594,7 @@ test("ui_polish decouples from planner/verifier, preserves coding main proofs, i
     assert.equal(finished?.status, "done", JSON.stringify(finishedLog.slice(-6)));
     assert.notEqual(finished?.workKind, "coding", "delegate(scene='ui_polish') must not promote task workKind to coding");
     assert.ok(!scenesCalled.includes("planner") && !scenesCalled.includes("verifier"));
-    assert.ok(scenesCalled.includes("delivery-review"));
+    assert.ok(!scenesCalled.includes("delivery-review"));
 
     // Verify Employee.collectTaskPhaseAudit explicitly skips even an error/unverified/checkpointed ui_polish_agent entry
     await recordPhaseInBrief(store, finished!.workSession!, {

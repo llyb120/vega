@@ -11,8 +11,8 @@ export const evidenceSourceKind = (session: string) => "review-evidence-source:"
 export const evidenceChunkKind = (session: string) => "review-evidence-chunk:" + session;
 const scope = (s: Session) => sha(JSON.stringify([s.id,s.ownerId,s.employeeId,s.taskId,s.groupId,s.taskGroupId,s.botUserId,s.phaseParent,s.stageSource]));
 type Chunk = { key: string; start: number; chars: number };
-type Manifest = { id:string; scope:string; call:string; tool:string; preview:string; digest:string; chars:number; partial?:true; chunks:Chunk[] };
-export type ReviewEvidencePointer = { id:string; digest:string; chars:number; partial?:true; state:"captured"|"unavailable"|"sensitive_omitted" };
+type Manifest = { evidenceClass?:"counterevidence"; id:string; scope:string; call:string; tool:string; preview:string; digest:string; chars:number; partial?:true; chunks:Chunk[] };
+export type ReviewEvidencePointer = { evidenceClass?:"counterevidence"; id:string; digest:string; chars:number; partial?:true; state:"captured"|"unavailable"|"sensitive_omitted" };
 
 export function containsSensitiveEnvelope(text: string) {
   // Registered credentials have already been redacted by the execution host.
@@ -31,11 +31,11 @@ function endAt(text:string,start:number) {
   if(end<text.length&&/[\uD800-\uDBFF]/.test(text[end-1]!))end--;
   return end;
 }
-export async function saveReviewEvidence(store:Store,source:Session,call:{id:string;name:string},raw:string,preview:string,upstreamPartial=false):Promise<ReviewEvidencePointer> {
+export async function saveReviewEvidence(store:Store,source:Session,call:{id:string;name:string},raw:string,preview:string,upstreamPartial=false,evidenceClass?:"counterevidence"):Promise<ReviewEvidencePointer> {
   const id=sha(call.id), digest=sha(raw), chars=raw.length;
   // Exact received bytes can still describe a bounded upstream tool result.
   const partial=upstreamPartial||/\[truncated \d+ bytes\]|\[Showing lines \d+-\d+ of \d+[^\]]*limit\)|\[Output truncated at|\[Line \d+ exceeds \d+KiB/i.test(raw)?true as const:undefined;
-  const failed={id,digest,chars,...(partial&&{partial}),state:"unavailable" as const};
+  const failed={id,digest,chars,...(evidenceClass&&{evidenceClass}),...(partial&&{partial}),state:"unavailable" as const};
   if(!source.taskId||!source.employeeId||!source.ownerId)return failed;
   if(containsSensitiveEnvelope(raw))return {...failed,state:"sensitive_omitted"};
   const binding=scope(source), chunks:Chunk[]=[], values=new Map<string,string>();
@@ -43,7 +43,7 @@ export async function saveReviewEvidence(store:Store,source:Session,call:{id:str
     const end=endAt(raw,start), text=raw.slice(start,end), key=binding+":"+sha(text);
     chunks.push({key,start,chars:text.length});values.set(key,text);start=end;
   }
-  const manifest:Manifest={id,scope:binding,call:call.id,tool:call.name,preview:sha(preview),digest,chars,...(partial&&{partial}),chunks};
+  const manifest:Manifest={...(evidenceClass&&{evidenceClass}),id,scope:binding,call:call.id,tool:call.name,preview:sha(preview),digest,chars,...(partial&&{partial}),chunks};
   try{
     await store.transaction(async()=>{
       const live=await store.session(source.id).catch(()=>undefined);
@@ -58,7 +58,7 @@ export async function saveReviewEvidence(store:Store,source:Session,call:{id:str
       }
       await store.save(evidenceSourceKind(source.id),id,manifest);
     });
-    return {id,digest,chars,...(partial&&{partial}),state:"captured"};
+    return {id,digest,chars,...(evidenceClass&&{evidenceClass}),...(partial&&{partial}),state:"captured"};
   }catch{return failed;} // Never replay a completed operation for an archive failure.
 }
 export async function dropReviewEvidence(store:Store,session:string) {
@@ -67,24 +67,37 @@ export async function dropReviewEvidence(store:Store,session:string) {
 
 /** The pointer itself is not authority. Verify exact persisted tool row,
  * source/session/task owner scope, call and immutable manifest. */
-export async function openReviewEvidence(store:Store,source:Session,row:Readonly<Message>,signal:AbortSignal) {
+/** Definite host-recorded failure, not a model's assertion. */
+export function isCounterEvidenceReceipt(row:Readonly<Message>) {
+  return row.error===true||((row.name==="bash"||row.name==="bash_poll")&&
+    !row.commandReceipt?.running&&Number.isInteger(row.commandReceipt?.exit)&&row.commandReceipt!.exit!==0);
+}
+export function openReviewEvidence(store:Store,source:Session,row:Readonly<Message>,signal:AbortSignal) {
+  return openEvidence(store,source,row,signal,false);
+}
+/** Negative evidence can be read by the exact authorized host proof consumer,
+ * never by the positive review/coverage catalogue. */
+export function openCounterEvidence(store:Store,source:Session,row:Readonly<Message>,signal:AbortSignal) {
+  return openEvidence(store,source,row,signal,true);
+}
+async function openEvidence(store:Store,source:Session,row:Readonly<Message>,signal:AbortSignal,negative:boolean) {
   signal.throwIfAborted();
   const pointer=row.reviewEvidence;
-  if(!pointer||pointer.state!=="captured"||!row.seq||!row.callId||row.role!=="tool"||row.error||row.privateResultRef||
+  if(!pointer||pointer.state!=="captured"||(pointer.evidenceClass==="counterevidence")!==negative||!row.seq||!row.callId||row.role!=="tool"||isCounterEvidenceReceipt(row)!==negative||row.privateResultRef||
     row.historicalRead||row.retiredContextReceipt||row.skillReplayHash||sha(row.callId)!==pointer.id)return;
   const verifyRow=async()=>{
     signal.throwIfAborted();
     const live=await store.session(source.id).catch(()=>undefined);
     if(!live||scope(live)!==scope(source)||await store.object("retired-task-history",source.taskId!))return false;
     const persisted=await store.message(source.id,row.seq!);
-    return !!persisted&&persisted.role==="tool"&&!persisted.error&&!persisted.privateResultRef&&!persisted.historicalRead&&
+    return !!persisted&&persisted.role==="tool"&&isCounterEvidenceReceipt(persisted)===negative&&!persisted.privateResultRef&&!persisted.historicalRead&&
       !persisted.retiredContextReceipt&&!persisted.skillReplayHash&&persisted.name===row.name&&persisted.callId===row.callId&&
       persisted.text===row.text&&JSON.stringify(persisted.reviewEvidence)===JSON.stringify(pointer);
   };
   if(!await verifyRow())return;
   const manifest=await store.object<Manifest>(evidenceSourceKind(source.id),pointer.id);
   if(!manifest||manifest.id!==pointer.id||manifest.scope!==scope(source)||manifest.call!==row.callId||manifest.tool!==row.name||
-    manifest.preview!==sha(row.text||"")||manifest.digest!==pointer.digest||manifest.chars!==pointer.chars||manifest.partial!==pointer.partial)return;
+    manifest.evidenceClass!==pointer.evidenceClass||manifest.preview!==sha(row.text||"")||manifest.digest!==pointer.digest||manifest.chars!==pointer.chars||manifest.partial!==pointer.partial)return;
   let offset=0;
   for(const c of manifest.chunks||[]){
     if(c.start!==offset||!Number.isSafeInteger(c.chars)||c.chars<=0||c.chars>CHUNK||

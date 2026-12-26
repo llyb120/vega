@@ -1301,14 +1301,16 @@ export class Groups {
   } {
     const shared = [
       "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "attentionSeq",
-      "partialDelivery", "partialOfferVersion", "unverifiedDraftVersion", "deliveryQuality", "caveats", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles",
+      "partialDelivery", "partialOfferVersion", "unverifiedDraftVersion", "deliveryQuality", "deliveryReviewStatus", "deliveryReviewReason", "hostAcceptance", "caveats", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles",
       "preview", "artifactReviews", "chainId", "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle",
       "scheduleTemplateId", "runSeq", "silent", "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats",
     ];
     // Shared task lists never carry the history. Only hydrate a selected task below.
-    const displayTask = sanitizeTaskForDisplay(requirementView(task, false));
+    const displayTask = {...sanitizeTaskForDisplay(requirementView(task, false))};
+    const privateVersion = task.deliveryVersions?.at(-1)?.ownerOnly;
+    if (privateVersion && privateVersion !== viewer.id) delete displayTask.hostAcceptance;
     return {
-      ...(mine ? displayTask : Object.fromEntries(shared.filter((key) => key in displayTask).map((key) => [key, displayTask[key]]))),
+      ...(mine ? displayTask : Object.fromEntries(shared.filter((key) => key in displayTask && !(task.deliveryVersions?.at(-1)?.ownerOnly && ["hostAcceptance","deliveryReviewStatus","deliveryReviewReason"].includes(key))).map((key) => [key, displayTask[key]]))),
       ...(task.status === "waiting" && { waitingNoticeId: taskNoticeId(employeeId, task, "waiting") }),
       ...(!mine && canApprove && task.deliveryVersions?.length && { deliveryVersions: task.deliveryVersions.filter(v=>!v.ownerOnly) }),
       ...(!mine && canApprove && task.status === "stopped" && task.reviewHold?.refs.length &&

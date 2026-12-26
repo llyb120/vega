@@ -1,4 +1,5 @@
-import { fixturePacket, fixtureReview } from "./model-text-fixture";
+import { designEvidence } from "../server/core/coding-design";
+import { Redactor } from "../server/core/util";
 import { readAdvisorPacket, readVerifierPacket } from "./advisor-packet-fixture";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -13,7 +14,7 @@ import { Engine } from "../server/core/engine";
 import { Store } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 
-test("Employee: real background check reaches audit separately from the verifier; green test cannot hide design deviation or skip audit", {timeout:30000},async()=>{
+test("Employee: real background check is host evidence separate from verifier; green test cannot hide design deviation or invoke retired model review", {timeout:30000},async()=>{
   const dir=await mkdtemp(join(tmpdir(),"vega-proof-")), store=await Store.open(":memory:");
   const engine=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
   engine.employee.closed=true;
@@ -34,7 +35,7 @@ test("Employee: real background check reaches audit separately from the verifier
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
     await emp.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
     const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"Check route against design",workKind:"coding"});
-    let n=0,verified=0,audited=0,bgRef="";
+    let n=0,verified=0,audited=0;
     const note="Observed parallelApi instead of existingApi.";
     engine.providers.chat=async(model,_sys,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
       if(scene==="planner")return {role:"assistant",text:JSON.stringify({approach:"Reuse existingApi",criteria:[
@@ -49,14 +50,9 @@ test("Employee: real background check reaches audit separately from the verifier
         assert.doesNotMatch(JSON.stringify(packet),/untrusted-counts|\/tmp\/|900 passed|exit=0|Run node tests/);
         return {role:"assistant",text:JSON.stringify({findings:[{id:"D1",status:"deviation",note}]})};
       }
-      if(scene==="delivery-review"){
+      if(scene==="delivery-review"||scene==="delivery-preview"){
         audited++;
-        const p=fixturePacket(rows.at(-1)!.text!);
-        assert.deepEqual(p.plannedChecks.map((c:any)=>c.id),["D2"]);
-        const check=p.checkResults.find((r:any)=>r.subject.includes("node --test") && /job \d+ exit=0/.test(r.detail));
-        assert.ok(check);
-        bgRef=check.ref;
-        return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, { passed:true,basis:"receipts",refs:p.receipts.filter((r:any)=>r.ok).map((r:any)=>r.ref),missing:[]})};
+        throw Error("retired delivery review must not call a model");
       }
       assert.ok(++n<18,"worker stuck");
       const c=(name:string,args:Record<string,unknown>)=>({role:"assistant" as const,model:model.selection,calls:[{id:name+n,name,arguments:args}]});
@@ -72,7 +68,16 @@ test("Employee: real background check reaches audit separately from the verifier
     await emp.run(emp.task(await emp.state(),id));
     const task=(await emp.findTask(id))!, log=await store.messages(task.workSession);
     assert.equal(task.status,"done",JSON.stringify(log.map(r=>[r.role,r.name,r.commandReceipt,r.backgroundJobs,r.text?.slice(0,200)])));
-    assert.equal(await readFile(join(dir,"ran"),"utf8"),"yes");assert.equal(verified,1);assert.equal(audited,1);assert.match(bgRef,/^main#\d+\/job\d+$/);
+    assert.equal(await readFile(join(dir,"ran"),"utf8"),"yes");assert.equal(verified,1);assert.equal(audited,0);
+    const root=await store.session(task.workSession);
+    const checks=(await designEvidence(store,root,log,new Redactor(),undefined,{includeUiMutations:true})).proofs.filter(p=>p.kind==="verification");
+    const check=checks.find(p=>p.subject.includes("node --test")&&/job \d+ exit=0/.test(p.detail));
+    assert.ok(check,"typed current-workspace background check must remain available to the host");
+    assert.match(check.ref,/^main#\d+\/job\d+$/);
+    const bound=/^main#(\d+)\/job(\d+)$/.exec(check.ref)!;
+    assert.ok(log.some(r=>r.seq===Number(bound[1])&&r.backgroundJobs?.some(j=>j.id===Number(bound[2])&&j.exit===0)));
+    assert.equal(task.hostAcceptance?.kind,"host_partial");
+    assert.equal(task.hostAcceptance?.semantic,"not_performed");
     assert.ok(log.some(r=>r.commandReceipt?.git?.tree===tree && r.commandReceipt.git.commit===head));
     assert.ok(log.some(r=>r.codingAdvice?.findings?.some(f=>f.status==="deviation")));
   }finally{if(testContext!==undefined)process.env.NODE_TEST_CONTEXT=testContext;await engine.close();await store.close();await rm(dir,{recursive:true,force:true});}

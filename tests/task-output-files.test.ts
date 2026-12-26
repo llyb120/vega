@@ -14,7 +14,7 @@ import { Tools, markdownHasInternalImages } from "../server/core/tools";
 import { Auth } from "../server/core/auth";
 import { ATTACHMENT_BYTES } from "../server/core/attachments";
 import { Redactor } from "../server/core/util";
-import { DeliveryReview } from "../server/core/delivery-review";
+import { HostDeliveryGate } from "../server/core/host-delivery-gate";
 
 const owner = { id: "u1", role: "operator" } as any;
 const guest = { id: "u2", role: "operator" } as any;
@@ -287,7 +287,7 @@ test("含站内截图或任务截图文件名的 Markdown 报告禁止作为 fil
   assert.equal((await f.employee.findTask(f.job))!.stepOutputs[0].files[0].name, "plain.md");
 });
 
-test("new scheduler audits the collected attachment and retries only the judge within one task_complete", async t => {
+test("new scheduler reads collected attachments once in parallel and preserves their exact archive bytes", async t => {
   const f = await fixture(t);
   await f.employee.update(state => { f.employee.task(state, f.job).plan[1].status = "completed"; });
   const path = join(f.cwd, "report.md");
@@ -317,23 +317,13 @@ test("new scheduler audits the collected attachment and retries only the judge w
   f.tools.resolveEndpoint = async () => ({ ...endpoint, cloud: {
     fs: { realpath: fs.realpath, stat: fs.stat, readFile: read },
   } as any });
-  const sent: string[] = [];
-  f.tools.deliveryReview = new DeliveryReview(f.store, f.session, new AbortController().signal, async input => {
-    sent.push(input);
-    if (sent.length === 1) throw new DOMException("timeout", "TimeoutError");
-    return JSON.stringify({ passed: true, basis: "receipts", refs: [JSON.parse(input).receipts[0].ref], missing: [] });
-  }, new Redactor());
+  f.tools.hostDeliveryGate = new HostDeliveryGate(f.store, f.session, new AbortController().signal, new Redactor());
   const result = await f.tools.execute({ name: "task_complete", id: "submit", arguments: {
     evidence: "报告已生成", summary: "交付报告", deliverableRefs: [], files: paths,
   } }, {} as any);
   assert.equal(result.value.ok, true, JSON.stringify(result.value));
   assert.equal(peak, 3);
   assert.equal(reads, paths.length);
-  assert.equal(sent.length, 2);
-  assert.equal(sent[0], sent[1]);
-  const file = JSON.parse(sent[0]).proposal.files[0];
-  assert.equal(file.text, content);
-  assert.equal(file.reviewPath, undefined);
   const task = (await f.employee.findTask(f.job))!;
   assert.deepEqual(task.deliverableFiles.map((item: any) => item.name), ["report.md", "a.txt", "b.txt", "c.txt"]);
   assert.equal((await f.store.readArchiveFile(task.deliverableFiles[0]))!.data.toString(), content);

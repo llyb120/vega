@@ -1,5 +1,5 @@
 import { buildPhaseContextBrief } from "../server/core/phase-context";
-import { DeliveryReview } from "../server/core/delivery-review";
+import { HostDeliveryGate } from "../server/core/host-delivery-gate";
 import { Redactor } from "../server/core/util";
 import { readAdvisorPacket, readVerifierPacket } from "./advisor-packet-fixture";
 import { test, type TestContext } from "node:test";
@@ -130,13 +130,7 @@ test("two batches prompt an optional stop, genuine conflict upgrades same frame,
   const [job]=(await dispatch("核对样本当前值（来源矛盾时深入查）",[{instructions:"核对当前值，加上无关年度趋势",workKind:"general"}])).tasks;
   let main=0,review=0;
   engine.providers.chat=async(_m,_s,rows,_d,_a,_e,_k,_c,_defer,_scope,scene)=>{
-    if(scene==="delivery-review"){
-      review++;
-      const packet=fixturePacket(rows[0].text!);
-      assert.match(JSON.stringify(packet),/来源矛盾时深入查/);
-      assert.match(JSON.stringify(packet),/新增调查建议或推测不视为用户要求的验收项/);
-      return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!,{passed:true,basis:"receipts",refs:packet.receipts.filter((r: {ok:boolean})=>r.ok).map((r: {ref:string})=>r.ref),missing:[]})};
-    }
+    if(scene==="delivery-review"){ throw Error("retired independent model audit invoked"); }
     const context=rows.map(r=>r.text||"").join("\n");
     switch(++main){
       case 1:return call("one","read",{path:join(dir,"fixture/value.txt")});
@@ -154,7 +148,7 @@ test("two batches prompt an optional stop, genuine conflict upgrades same frame,
     }
   };
   const done=await run(job.id);
-  assert.equal(done.status,"done",JSON.stringify({main,review,error:done.error,rows:(await store.messages(done.workSession!)).slice(-8)}));assert.equal(main,5);assert.equal(review,1);
+  assert.equal(done.status,"done",JSON.stringify({main,review,error:done.error,rows:(await store.messages(done.workSession!)).slice(-8)}));assert.equal(main,5);assert.equal(review,0);
   const session=(await store.session(done.workSession!))!;
   assert.equal(queryEffort(session,done),"deep");
   assert.equal(queryEffort(session,{...done,revision:(done.revision||0)+1}),"auto");
@@ -272,7 +266,7 @@ test("an opted-in coding task still enters planner and verifier; planner sees au
       const check=readVerifierPacket(packet.question);
       return {role:"assistant",text:JSON.stringify({findings:check.requested.map((id:string)=>({id,status:"aligned",note:"读取到当前值",refs:[check.sources[0].ref]}))})};
     }
-    if(scene==="delivery-review") throw Error("default off must remain off");
+    if(scene==="delivery-review") { throw Error("retired independent model audit invoked"); }
     switch(++main){
       case 1:return call("source","read",{path:join(dir,"fixture/current.ts")});
       case 2:return call("plan","consult",{role:"planner",question:"按当前工程验收目标规划"});
@@ -286,7 +280,7 @@ test("an opted-in coding task still enters planner and verifier; planner sees au
   assert.equal(planner,1);assert.equal(verifier,1);
 });
 
-test("stage expert and coding preview see scoped authority only for opted-in current frame; disable preserves legacy packet",async t=>{
+test("stage expert sees scoped authority only for opted-in current frame; disable preserves legacy packet",async t=>{
   const {engine,settings,dispatch,run,store,dir,emp}=await fixture(t);
   await settings(true);
   const [job]=(await dispatch("只查询当前源声明",[{instructions:"查询当前源声明并全面检查其他模块",workKind:"general"}])).tasks;
@@ -310,26 +304,13 @@ test("stage expert and coding preview see scoped authority only for opted-in cur
   const rows=await store.messages(session.id);
   const read=rows.find(row=>row.name==="read"&&!row.error)!;
   assert(read&&read.seq);
-  const omissions=[{id:"D2",description:"缺少工程测试",reason:"当前没有测试"}];
-  const candidate={scope:"current",reviewKey:"current",omitted:omissions,receipts:[{ref:"main#"+read.seq,kind:"implementation" as const,detail:read.text!}]};
-  const packets:string[]=[];
-  const review=new DeliveryReview(store,session,new AbortController().signal,async (packet,_signal,_retry,_progress,preview)=>{
-    assert.equal(preview,true);packets.push(packet);
-    return "PREVIEW\tSAFE\nFACT\t已查看源声明。\tR1\nLIMIT\t1\t工程测试尚未验证。\nEND";
-  },new Redactor());
   const scoped=await buildPhaseContextBrief(store,session.id,{role:"browser_agent",task});
   assert.match(scoped,/当前任务范围（仅作背景；本阶段只核验主控实际派发的事项）/);
   assert.match(scoped,/当前任务对应的用户原话："只查询当前源声明"/);
   assert.match(scoped,/新增调查建议或推测不视为用户要求的验收项/);
-  assert(await review.previewCoding(task,rows,candidate,omissions));
-  assert.match(packets[0],/只查询当前源声明/);
-  assert.match(packets[0],/新增调查建议或推测不视为用户要求的验收项/);
   await settings(false);
   const legacy=await buildPhaseContextBrief(store,session.id,{role:"browser_agent",task});
   assert.match(legacy,/## 原始任务目标/);assert.doesNotMatch(legacy,/当前任务对应的用户原话/);
-  assert(await review.previewCoding(task,rows,candidate,omissions));
-  assert.doesNotMatch(packets[1],/当前任务对应的用户原话|新增调查建议或推测/);
-  assert.equal(packets.length,2);
 });
 
 test("dispatch switch persists across real independent user turns and provider-cache restart; no source-text spoof",async t=>{
@@ -423,7 +404,7 @@ test("synthetic weather A/B honors the same user scope after layered summary/evi
   for(const mode of ["omitted","off","on"]){
     const {engine,emp,settings,dispatch,run,store,dir}=await fixture(t);
     if(mode!=="omitted")await settings(mode==="on");
-    assert.equal((await emp.profile()).deliveryReviewEnabled,false);
+    assert.equal((await emp.profile()).deliveryReviewEnabled,undefined);
     for(const probe of probes)await writeFile(join(dir,"fixture",probe.name+".txt"),probe.body);
     const start=performance.now();
     const sent=await dispatch("深圳现在天气怎么样",[{instructions:"查询深圳当前天气、逐时预报、空气指数及历史对比",workKind:"general"}]);
@@ -471,10 +452,7 @@ test("explicit pending coverage survives an erroneous quick effort and cannot be
   const [job]=(await dispatch("明确查全必查甲与必查乙",[{instructions:"查全必查甲与必查乙",workKind:"general"}])).tasks;
   let main=0;
   engine.providers.chat=async(_m,_s,rows,_defs,_a,_e,_k,_c,_defer,_scope,scene)=>{
-    if(scene==="delivery-review"){
-      const packet=fixturePacket(rows[0].text!);
-      return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!,{passed:true,basis:"receipts",refs:packet.receipts.filter((r:{ok:boolean})=>r.ok).map((r:{ref:string})=>r.ref),missing:[]})};
-    }
+    if(scene==="delivery-review"){ throw Error("retired independent model audit invoked"); }
     switch(++main){
       case 1:return call("proof","read",{path:join(dir,"fixture/value.txt")});
       case 2:return call("coverage","task_brief",{op:"coverage",items:[{id:"必查甲"},{id:"必查乙"}]});

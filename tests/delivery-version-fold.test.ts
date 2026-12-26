@@ -18,7 +18,7 @@ import { Catalog } from "../server/core/catalog";
 import { chatHistory } from "../server/core/chat-page";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
-import { DeliveryReview } from "../server/core/delivery-review";
+import { HostDeliveryGate } from "../server/core/host-delivery-gate";
 import { Engine } from "../server/core/engine";
 import { Store, type Message } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
@@ -187,19 +187,7 @@ test("server upserts 5 historical drafts in place, tracks updatedAfter sync acro
   const t1 = await mkTask("舆情数据源页面更新");
   const t2 = await mkTask("另一独立任务");
   const makeReviewer = (session: any, pass: boolean) =>
-    new DeliveryReview(
-      store,
-      session,
-      new AbortController().signal,
-      async (raw) => {
-        const input = JSON.parse(raw);
-        const okRef = input.receipts.find((r: any) => r.ok)?.ref;
-        return JSON.stringify(pass
-          ? { passed: true, basis: "receipts", refs: okRef ? [okRef] : [], missing: [] }
-          : { passed: false, basis: "receipts", refs: okRef ? [okRef] : [], missing: ["继续补证"] });
-      },
-      new Redactor(),
-    );
+    new HostDeliveryGate(store, session, new AbortController().signal, new Redactor());
 
   // Produce 5 distinct gap drafts for t1 (with new tool receipt each time so reviewFailures resets and never holds).
   for (let i = 1; i <= 5; i++) {
@@ -207,24 +195,24 @@ test("server upserts 5 historical drafts in place, tracks updatedAfter sync acro
     const bodyRef = (await store.append(t1.session.id, { role: "assistant", model: "p/t", text: `草稿第 ${i} 版内容` })).seq!;
     await emp.execute(
       t1.taskId,
-      { action: "complete", text: `原始回执 main#${toolRow.seq}`, summary: `第 ${i} 版摘要`, deliverableRef: [bodyRef] },
+      { action: "complete", text: `原始回执 main#${toolRow.seq}；缺失回执 main#${9000+i}`, summary: `第 ${i} 版摘要`, deliverableRef: [bodyRef] },
       undefined,
       undefined,
       [{ name: "report.md", data: Buffer.from(`v${i}-body`) }],
       undefined,
-      { deliveryReview: makeReviewer(t1.session, false) },
+      { hostDeliveryGate: makeReviewer(t1.session, false) },
     );
     if (i === 2) {
       // User sends an unrelated chat message and t2 posts its own V1 draft in between!
       await store.append(chat.id, { role: "user", text: "中间插入的用户消息" });
       await emp.execute(
         t2.taskId,
-        { action: "complete", text: `原始回执 main#${t2.row.seq}`, summary: "t2 摘要", deliverableRef: [t2.ref] },
+        { action: "complete", text: `原始回执 main#${t2.row.seq}；缺失回执 main#9999`, summary: "t2 摘要", deliverableRef: [t2.ref] },
         undefined,
         undefined,
         [{ name: "other.md", data: Buffer.from("t2-v1") }],
         undefined,
-        { deliveryReview: makeReviewer(t2.session, false) },
+        { hostDeliveryGate: makeReviewer(t2.session, false) },
       );
     }
   }
@@ -264,7 +252,7 @@ test("server upserts 5 historical drafts in place, tracks updatedAfter sync acro
     undefined,
     [{ name: "report.md", data: Buffer.from("v6-final") }],
     undefined,
-    { deliveryReview: makeReviewer(t1.session, true) },
+    { hostDeliveryGate: makeReviewer(t1.session, true) },
   );
   assert.equal(res.value.ok, true);
   // Finalize version status + publish standalone final delivery (mirrors scheduler end-of-turn settlement).
@@ -369,29 +357,19 @@ test("group chat upserts delivery version history in place with messageUpdated=t
   });
   emp.busy.set(taskId, { session: workSession.id, computer: false });
 
-  const reject = () => new DeliveryReview(
-    store,
-    workSession,
-    new AbortController().signal,
-    async (raw) => {
-      const input = JSON.parse(raw);
-      const okRef = input.receipts.find((r: any) => r.ok)?.ref;
-      return JSON.stringify({ passed: false, basis: "receipts", refs: okRef ? [okRef] : [], missing: ["补证"] });
-    },
-    new Redactor(),
-  );
+  const reject = () => new HostDeliveryGate(store, workSession, new AbortController().signal, new Redactor());
 
   for (let i = 1; i <= 3; i++) {
     const toolRow = await store.append(workSession.id, { role: "tool", name: "read", text: `群观测 ${i}` });
     const bodyRef = (await store.append(workSession.id, { role: "assistant", model: "p/t", text: `群草稿 ${i}` })).seq!;
     await emp.execute(
       taskId,
-      { action: "complete", text: `回执 main#${toolRow.seq}`, summary: `摘要 ${i}`, deliverableRef: [bodyRef] },
+      { action: "complete", text: `回执 main#${toolRow.seq}；缺失回执 main#${9900+i}`, summary: `摘要 ${i}`, deliverableRef: [bodyRef] },
       undefined,
       undefined,
       [{ name: "g.md", data: Buffer.from(`gv-${i}`) }],
       undefined,
-      { deliveryReview: reject() },
+      { hostDeliveryGate: reject() },
     );
     if (i === 1) {
       await store.append(group.session, { role: "user", text: "群里穿插的讨论消息", author: { kind: "user", id: "member", name: "member" }, hop: 0 });

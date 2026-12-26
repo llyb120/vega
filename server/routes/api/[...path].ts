@@ -1,5 +1,5 @@
+import { deliveryProofSlice } from "../../core/delivery-versions";
 import { chatVersionIndex } from "../../core/chat-version-index";
-import { effectiveDeliveryReviewMode, isDeliveryReviewMode } from "../../../shared/delivery-review-mode";
 import { committedArchiveMedia, verifiedVideoBuffer } from "../../core/verification-media";
 import { botMigration } from "../../core/bot-group-migration";
 import {
@@ -550,6 +550,56 @@ function sendDeliveryVersion(event: H3Event, version: Awaited<ReturnType<typeof 
   setHeader(event, "Content-Type", "application/octet-stream");
   setHeader(event, "Content-Disposition", `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(version.download.name)}`);
   return sendStreamSource(event, version.download.source);
+}
+
+/** Exact version-bound evidence, never a general session/raw-path reader. */
+async function sendDeliveryProof(event: H3Event, engine: ReturnType<typeof app>["engine"], auth: ReturnType<typeof app>["auth"], user: User, employee: Employee, taskId: string, versionId: string, groupId?: string) {
+  setHeader(event, "Cache-Control", "no-store");
+  const query = getRequestURL(event).searchParams;
+  const proofRef = query.get("ref") || "";
+  const rawOffset = query.get("offset") || "0";
+  check(/^pr-[a-f0-9]{64}$/.test(proofRef) && /^(0|[1-9]\d{0,8})$/.test(rawOffset), 400, "无效证据定位");
+  const store = engine.store;
+  const task = await employee.findTask(taskId);
+  check(task, 404, "交付证据不存在");
+  const version = task.deliveryVersions?.find(v => v.id === versionId);
+  check(version && version.hostAcceptance && version.hostAcceptance.facts.some(f => f.proofRef === proofRef), 404, "交付证据不存在");
+  const digest = version.hostAcceptance.digest;
+  // Recheck exact ownership, audience, membership and version every time the
+  // immutable proof reader checks authorization (both sides of async reads).
+  const authorize = async () => {
+    try {
+      const currentUser = await auth.user(user.id);
+      if (!currentUser || currentUser.disabled || currentUser.role === "viewer" || employee.deleting) return false;
+      const [profile, currentTask] = await Promise.all([employee.profile(), employee.findTask(taskId)]);
+      if (!currentTask || taskCreator(currentTask, profile.ownerId) !== currentUser.id) return false;
+      const currentVersion = currentTask.deliveryVersions?.find(v => v.id === versionId);
+      if (!currentVersion || currentVersion.ownerOnly && currentVersion.ownerOnly !== currentUser.id ||
+          currentVersion.hostAcceptance?.digest !== digest ||
+          !currentVersion.hostAcceptance.facts.some(f => f.proofRef === proofRef)) return false;
+      if (groupId) {
+        const group = await engine.groups.mine(currentUser, groupId);
+        if (currentTask.group?.groupId !== groupId || !group.employees.some(person => person.id === employee.employeeId)) return false;
+      } else {
+        if (currentTask.group) return false; // Group audiences use the group authority.
+        const access = botAccess(profile, await getShare(store, profile), currentUser);
+        if (!access.visible || !access.writable) return false;
+      }
+      return true;
+    } catch { return false; }
+  };
+  check(await authorize(), 404, "交付证据不存在或已失效");
+  const controller = new AbortController();
+  const disconnect = () => controller.abort();
+  event.node.res.once("close", disconnect);
+  try {
+    const page = await deliveryProofSlice(store, employee.employeeId, task, versionId, proofRef, Number(rawOffset), user.id, authorize,
+      task.workSession ? engine.redactors.get(task.workSession) : undefined, controller.signal, sid => engine.redactors.get(sid));
+    check(page && !controller.signal.aborted && await authorize(), 404, "交付证据不存在或已失效");
+    return page;
+  } finally {
+    event.node.res.removeListener("close", disconnect);
+  }
 }
 
 async function sendArchiveFile(event: H3Event, store: Store, file: string, parts: string[], cacheControl: string) {
@@ -1355,6 +1405,9 @@ export default defineEventHandler(async (event) => {
           hits: hits.map(({ task: _task, ...hit }) => hit),
         };
       }
+      if (path[2] === "tasks" && path[4] === "delivery-versions" && method === "GET" && path.length === 7 && path[6] === "proof") {
+        return sendDeliveryProof(event, engine, auth, user, employee, path[3], path[5]);
+      }
       if (path[2] === "tasks" && path[4] === "delivery-versions" && method === "GET" &&
           (path.length === 6 || (path.length === 8 && path[6] === "files"))) {
         return sendDeliveryVersion(event, await employee.deliveryVersion(path[3], path[5], path[7], user.id));
@@ -1621,14 +1674,10 @@ export default defineEventHandler(async (event) => {
       if (path[2] === "control" && method === "POST") {
         if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment") || Object.hasOwn(a, "experimentalProgressiveQuery") || Object.hasOwn(a, "experimentalCausalChain") || Object.hasOwn(a, "deliveryReviewEnabled") || Object.hasOwn(a, "deliveryReviewMode"))
           check(a.action === "settings", 403, "仅保存 BOT 设置时允许提交这些字段");
-        if (Object.hasOwn(a, "experimentalCausalChain")) {
-          check(access.mine && user.role !== "viewer", 403, "只有具备管理权限的 BOT 归属者可以修改因果链报告设置");
-          check(typeof a.experimentalCausalChain === "boolean", 400, "因果链报告设置须为布尔值");
+        if (["experimentalCausalChain", "deliveryReviewEnabled", "deliveryReviewMode"].some(key => Object.hasOwn(a, key))) {
+          check(access.mine && user.role !== "viewer", 403, "只有 BOT 归属者可以修改设置");
+          check(false, 410, "独立交付复核设置已退役，请刷新页面");
         }
-        if (Object.hasOwn(a, "deliveryReviewEnabled") || Object.hasOwn(a, "deliveryReviewMode"))
-          check(access.mine && user.role !== "viewer", 403, "只有具备管理权限的 BOT 归属者可以修改交付复核设置");
-        if (Object.hasOwn(a, "deliveryReviewMode"))
-          check(isDeliveryReviewMode(a.deliveryReviewMode), 400, "交付复核模式须为 strict、auto 或 off");
         if (a.action === "settings") check(access.settings || access.principles, 403, "只有热心市民的管理者可以修改设置");
         if (a.action === "fire") check(false, 400, "职责配置已移除");
         if (["resume", "redispatch", "annotate"].includes(String(a.action || "")) && !isReportSave(a)) {
@@ -1691,7 +1740,7 @@ export default defineEventHandler(async (event) => {
           ...(access.readOnly && { alerts: await botAlerts(store, base.id, user.id) }),
           // Read-only capability for older clients that still gate continuous chat on this field.
           ...(access.writable && { useNewScheduler: true }),
-          ...(canManage && { experimentalAlignment: experimentalAlignment === true, experimentalProgressiveQuery: experimentalProgressiveQuery === true, experimentalCausalChain: experimentalCausalChain === true, deliveryReviewEnabled: effectiveDeliveryReviewMode({ deliveryReviewMode, deliveryReviewEnabled }) !== "off", deliveryReviewMode: effectiveDeliveryReviewMode({ deliveryReviewMode, deliveryReviewEnabled }) }),
+          ...(canManage && { experimentalAlignment: experimentalAlignment === true, experimentalProgressiveQuery: experimentalProgressiveQuery === true }),
           sleeping: Boolean(state.sleeping),
           ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
           ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),
@@ -1940,6 +1989,15 @@ export default defineEventHandler(async (event) => {
     if (path[0] === "groups") {
       if (path[2] === "tasks" && path[5] === "credential") setHeader(event, "Cache-Control", "no-store");
       if (path[2] === "employees" && ["capabilities", "skills", "mcp", "principles"].includes(path[4])) setHeader(event, "Cache-Control", "no-store");
+      if (path[2] === "tasks" && path[5] === "delivery-versions" && method === "GET" && path.length === 8 && path[7] === "proof") {
+        // Group membership is checked before touching the task, then again in
+        // sendDeliveryProof together with the original creator/version ACL.
+        const group = await engine.groups.mine(user, path[1]).catch(()=>undefined);
+        check(group?.employees.some(person => person.id === path[3]), 404, "交付证据不存在");
+        const employee = (await engine.employee.all()).find(person => person.employeeId === path[3]);
+        check(employee, 404, "交付证据不存在");
+        return sendDeliveryProof(event, engine, auth, user, employee, path[4], path[6], path[1]);
+      }
       if (path[2] === "tasks" && path[5] === "delivery-versions" && method === "GET" &&
           (path.length === 7 || (path.length === 9 && path[7] === "files"))) {
         return sendDeliveryVersion(event, await engine.groups.deliveryVersion(user, path[1], path[3], path[4], path[6], path[8]));

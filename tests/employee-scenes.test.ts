@@ -1,4 +1,3 @@
-import { fixturePacket, fixtureReview } from "./model-text-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -6,6 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Store, TASK_BRIEF_KIND } from "../server/core/store";
 import { Engine } from "../server/core/engine";
+import { loadTaskBrief } from "../server/core/phase-context";
 import { AbortableSlotQueue } from "../server/core/slot-queue";
 import { AsyncCoordinator } from "../server/core/async-coordinator";
 import { isSuccessfulObservation } from "../server/core/agent-phase";
@@ -15,7 +15,6 @@ import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
 import { resolveModel, requireSceneModel } from "../server/core/config";
-import { redactMessageForViewer } from "../server/core/user-config";
 import { ProviderError } from "../server/core/provider";
 import type { Task } from "../server/core/employee";
 import { EMPLOYEE_DECISION_RULES } from "../server/core/prompt";
@@ -44,7 +43,6 @@ async function fixture(activeOwner = true, mainPool: string[] = []) {
   if (activeOwner) await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
   await store.put("config", { model: "p/code", scenes: { lightweight: ["p/light"], coding: ["p/archived"], ...(mainPool.length && {scheduler_main: mainPool}), planner: ["p/light"], verifier: ["p/light"], computer: ["p/vision"] }, provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: Object.fromEntries(["light", "code", "vision", "failed"].map(id => [id, { modalities: { input: id === "vision" ? ["text", "image"] : ["text"] }, limit: { context: 128000, output: 8192 } }])) } } });
   const employee = await engine.employee.for((await engine.employee.create({ name: "Scene employee" }, "owner")).id);
-  await employee.updateProfile(p => { p.deliveryReviewEnabled = true; });
   const add = async (text: string, profile = "lightweight", workKind: "general" | "coding" = profile === "coding" ? "coding" : "general") => {
     const created = await employee.execute("", { action: "add", kind: "todo", text, profile, workKind });
     return employee.task(await employee.state(), created.value.id);
@@ -58,13 +56,19 @@ async function fixture(activeOwner = true, mainPool: string[] = []) {
     // adviser protocol. Native V2 source conformance is covered in coding-adviser-gate.
     const newSession = store.newSession;
     if (!realAdvisorFixture) store.newSession = (input = {}) => newSession.call(store, { ...input, codingDesignV2: undefined });
-    if (!realAdvisorFixture) engine.providers.chat = (...args) => {
+    let obsoleteAuditCalls = 0;
+    engine.providers.chat = (...args) => {
       const role = args[10];
-      if (role === "planner") return Promise.resolve({role:"assistant", text:"Plan the requested implementation and check its result."});
-      if (role === "verifier") return Promise.resolve({role:"assistant", text:'{"ready":true,"note":"Compared the fixture work and evidence."}'});
+      if (role === "delivery-review" || role === "delivery-precheck") {
+        obsoleteAuditCalls++;
+        throw Error("independent delivery model is retired");
+      }
+      if (!realAdvisorFixture && role === "planner") return Promise.resolve({role:"assistant", text:"Plan the requested implementation and check its result."});
+      if (!realAdvisorFixture && role === "verifier") return Promise.resolve({role:"assistant", text:'{"ready":true,"note":"Compared the fixture work and evidence."}'});
       return provider.apply(engine.providers, args);
     };
     try { await employee.run(current); } finally { engine.providers.chat = provider; store.newSession = newSession; }
+    assert.equal(obsoleteAuditCalls,0,"host delivery must never invoke an independent reviewer");
     return employee.task(await employee.state(), job.id);
   };
   // Synchronous phase tools are still supported by standalone lightweight sessions.
@@ -140,7 +144,7 @@ test("CLI coding handoff needs no coding model and returns to the coordinator", 
     };
     let phase = 0;
     engine.providers.chat = async (model, _sys, rows, defs, _signal, _emit, _id, _key, _defer, _scope, role) => {
-      if (role === "delivery-review") return approveTestReceipts(rows);
+      if (isAuditScene(role)) throw Error("independent delivery model is retired");
       assert.equal(model.selection, "p/light");
       if (!phase++) {
         assert(defs.some(d => d.name === "code_agent"));
@@ -366,7 +370,7 @@ test("legacy caller frames stay inert and undeclared switches cannot change mode
   const { store, engine, employee, add, segment } = await fixture();
   let requests = 0;
   engine.providers.chat = async (model, _system, messages, definitions, _signal, _emit, _id, _key, _defer, _scope, role) => {
-    if (role === "delivery-review") return { role:"assistant", text:fixtureReview(messages.at(-1)!.text!, {passed:true,basis:"answer",refs:[],missing:[]}) };
+    if(isAuditScene(role))throw Error("independent delivery model is retired");
     if (requests++ === 0) {
       assert.equal(model.selection, "p/light");
       assert(!definitions.some(tool => tool.name === "switch_scene"));
@@ -514,7 +518,7 @@ test("lightweight candidate failures stay within the lightweight list instead of
   const config = await engine.config(); config.scenes!.lightweight = ["p/failed", "p/light"]; await store.put("config", config);
   const selected: string[] = []; let requests = 0;
   engine.providers.chat = async (model, _s, _rows, _d, _sig, _emit, _sid, _cache, _defer, _scope, scene) => {
-    if (scene === "delivery-review") return { role:"assistant", text:fixtureReview(_rows.at(-1)!.text!, {passed:true,basis:"answer",refs:[],missing:[]}) };
+    if(isAuditScene(scene))throw Error("independent delivery model is retired");
     selected.push(model.selection);
     if (model.selection === "p/failed") throw new ProviderError("invalid lightweight candidate", 400);
     assert.equal(model.selection, "p/light");
@@ -1619,10 +1623,12 @@ async function restoredAdvisorSession(ready: Awaited<ReturnType<typeof fixture>>
   return ready.segment(job, true);
 }
 
-function approveTestReceipts(rows: readonly any[]) {
-  const input = fixturePacket(rows[0].text!);
-  return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts",
-    refs: input.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }) };
+const isAuditScene = (scene?: string) => scene === "delivery-review" || scene === "delivery-precheck";
+function hostAcceptance(task: Task) {
+  const version = task.deliveryVersions?.at(-1);
+  assert(version?.hostAcceptance, "accepted publication binds a host proof");
+  assert.equal(version.hostAcceptance.semantic,"not_performed");
+  return version.hostAcceptance;
 }
 
 test("new scheduler performs source review in its main session, never as a coding child", async () => {
@@ -1632,7 +1638,7 @@ test("new scheduler performs source review in its main session, never as a codin
   let turns = 0;
   try {
     engine.providers.chat = async (model, system, rows, defs, _signal, _emit, key, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-review") return approveTestReceipts(rows);
+      if (isAuditScene(scene)) throw Error("independent delivery model is retired");
       assert.equal(model.selection, "p/light");
       const schema = defs.find(d => d.name === "delegate")!.parameters.properties;
       assert.deepEqual(schema.scene.enum, ["computer", "ui_polish"]);
@@ -1659,8 +1665,9 @@ test("new scheduler performs source review in its main session, never as a codin
     const { flowCallStages, layoutStageFlow } = await import("../web/src/stage-flow.js");
     const nodes = layoutStageFlow([{id:job.workSession,kind:"main"},...flowCallStages(await readFlowCalls(store,job.workSession))],
       {width:390,height:844}).nodes.map((n:any)=>n.kind);
-    for (const role of ["main","planner","verifier","audit"]) assert(nodes.includes(role), JSON.stringify(nodes));
-    assert(!nodes.includes("code_agent"));
+    for (const role of ["main","planner","verifier"]) assert(nodes.includes(role), JSON.stringify(nodes));
+    assert(!nodes.includes("code_agent") && !nodes.includes("audit"));
+    assert.equal(hostAcceptance(job).kind,"host_checked");
   } finally { await engine.close(); await store.close(); }
 });
 
@@ -1690,7 +1697,7 @@ test("async coordinator handles a question and resumes that UI scope before its 
   let turns = 0, frontId = "", questionId = "", workId = "";
   try {
     engine.providers.chat = async (model, _system, messages, defs, signal, _emit, key, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-review") return approveTestReceipts(messages);
+      if (isAuditScene(scene)) throw Error("independent delivery model is retired");
       const names = defs.map(d => d.name);
       if (model.selection === "p/vision") {
         assert(names.includes("ask_parent") && !names.includes("delegate") && !names.includes("task_complete"));
@@ -1790,7 +1797,7 @@ test("async specialists reuse only compatible scopes and keep the browser transc
   });
   try {
     engine.providers.chat = async (model, system, rows, defs, _signal, _emit, id, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-review") return approveTestReceipts(rows);
+      if (isAuditScene(scene)) throw Error("independent delivery model is retired");
       if (model.selection === "p/vision" && !defs.some(d => d.name === "ui_spec_check")) {
         if (!vision++) return call("nav", "browser_tabs", { action: "open", url: "https://example.test/item" });
         assert(rows.some(m => m.name === "browser_tabs" && m.text?.includes("shop.webp")));
@@ -1826,73 +1833,48 @@ test("async specialists reuse only compatible scopes and keep the browser transc
   }
 });
 
-test("only delivery calls the lightweight reviewer, rejected work needs evidence, retry gets the delta", { timeout: 20000 }, async () => {
-  const ready = await fixture();
-  const { store, engine, add, segment } = ready;
-
-  let main = 0, reviews = 0;
-  const seen: any[] = [];
+test("host rejects invalid current-frame references and accepts repaired genuine evidence without provider audit or replay", { timeout: 20000 }, async () => {
+  const { store, engine, employee, add, segment } = await fixture();
+  let main=0, jobId="";
   try {
-    engine.providers.chat = async (model, _system, rows, defs, _signal, _emit, key, _cache, _defer, scope, scene) => {
-      if (scene === "delivery-review") {
-        assert.equal(model.selection, "p/light");
-        assert.equal(key, "");
-        assert.equal(defs.length, 0);
-        assert.equal(rows.length, 1);
-        assert(scope?.task);
-        const input = fixturePacket(rows[0].text!);
-        seen.push(input);
-        assert(input.receipts.every((p: any) => p.tool === "read"));
-        assert.equal(input.receipts.length, 1);
-        const refs = [input.receipts[0].ref];
-        reviews++;
-        if (reviews === 1) {
-          assert(!input.phases.some((p: any) => p.role === "code_agent"));
-          assert.match(refs[0], /#\d+$/);
-          assert(refs[0].startsWith("main#"));
-          return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: false, basis: "receipts", refs, missing: ["还未核实 tsconfig"] }) };
+    engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, key, _cache, _defer, _scope, scene) => {
+      assert(!isAuditScene(scene)); assert.equal(model.selection,"p/light");
+      switch(++main) {
+        case 1:return call("pkg","read",{path:process.cwd()+"/package.json"});
+        case 2:return call("invalid","task_complete",{summary:"配置核查结果",evidence:"main#999999",deliverableRefs:[]});
+        case 3:{
+          const rejected=rows.findLast(m=>m.name==="task_complete")!;
+          assert.match(rejected.text!,/delivery_evidence_missing|host_gaps/);
+          const raw=(await store.messages(key!)).find(m=>m.callId==="invalid"&&m.role==="tool");
+          assert(raw?.error && raw.text?.startsWith("{"),"persisted host rejection remains structured");
+          assert.match(raw.text!,/999999/);
+          assert.equal((await employee.findTask(jobId))?.reviewFailures?.count,1);
+          return call("invalid-again","task_complete",{summary:"配置核查结果",evidence:"main#999999",deliverableRefs:[]});
         }
-        assert.deepEqual(input.recheck, ["还未核实 tsconfig"]);
-        assert(refs[0].startsWith("main#"));
-        return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts", refs, missing: [] }) };
-      }
-      assert.equal(model.selection, "p/light");
-      switch (++main) {
-        case 1: return call("inspect", "read", { path: process.cwd() + "/package.json" });
-        case 2:
-          assert.equal(reviews, 0);
-          return completed(rows);
-        case 3:
-          assert.equal(reviews, 1);
-          const refusal = rows.findLast(m => m.name === "task_complete")!;
-          const projected = refusal.text!.replace(/^\[m\d+\]\s*/, "");
-          assert.match(projected, /code: delivery_evidence_missing/);
-          assert(!projected.startsWith("{"));
-          const raw = (await store.messages(key!)).find(m => m.callId === refusal.callId && m.role === "tool");
-          assert(raw?.text?.startsWith("{"), "archive retains structured audit rejection");
-          const persisted = JSON.parse(raw!.text!);
-          assert.equal(fixturePacket(projected).code, persisted.code);
-          assert.deepEqual(fixturePacket(projected).missing, persisted.missing);
-          return completed(rows); // identical failed proposal must not be billed twice
-        case 4:
-          assert.equal(reviews, 1);
-          return call("config", "read", { path: process.cwd() + "/tsconfig.json" });
-        case 5: return completed(rows);
-        default: throw Error("unexpected main turn " + main);
+        case 4:{
+          assert.equal((await employee.findTask(jobId))?.reviewFailures?.count,2);
+          return call("ts","read",{path:process.cwd()+"/tsconfig.json"});
+        }
+        case 5:return call("invalid-new-proof","task_complete",{summary:"配置核查结果",evidence:"main#999999",deliverableRefs:[]});
+        case 6:{
+          assert.equal((await employee.findTask(jobId))?.reviewFailures?.count,1,"new genuine source changes the host gap streak");
+          const refs=(await store.messages(key!)).filter(r=>r.name==="read"&&r.role==="tool"&&!r.error).map(r=>"main#"+r.seq);
+          assert.equal(refs.length,2);
+          return call("final","task_complete",{summary:"已核对两份配置",evidence:refs.join(" "),deliverableRefs:[]});
+        }
+        default:throw Error("unexpected main turn "+main);
       }
     };
-    const job = await segment(await add("核对 package.json 和 tsconfig 两份配置"));
-    const log = await store.messages(job.workSession);
-    assert.equal(job.status, "done", JSON.stringify(log.slice(-5).map(m => m.text?.slice(-220))));
-    assert.equal(reviews, 2);
-    assert.equal(log.filter(row => row.name === "task_complete" && row.error).length, 2);
-    assert.equal(seen.length, 2);
-    assert(!log.some(row => row.phaseWork));
-    const final = log.findLast(row => row.name === "task_complete");
-    assert.deepEqual(JSON.parse(final!.text!).review.refs, [seen[1].receipts[0].ref, seen[0].receipts[0].ref]);
-  } finally {
-    await engine.close(); await store.close();
-  }
+    const pending=await add("核对 package.json 和 tsconfig 两份配置");jobId=pending.id;
+    const job=await segment(pending);
+    const log=await store.messages(job.workSession!);
+    assert.equal(job.status,"done",JSON.stringify(log.slice(-4)));
+    assert.equal(main,6);
+    assert.equal(log.filter(r=>r.name==="read"&&r.role==="tool").length,2);
+    assert.equal(log.filter(r=>r.name==="task_complete"&&r.error).length,3);
+    assert(!log.some(r=>r.diagnostics?.deliveryReview));
+    assert.equal(hostAcceptance(job).kind,"host_checked");
+  }finally{await engine.close();await store.close();}
 });
 
 test("stale settings cannot switch schedulers or invalidate prefixes, and unauthorized starts stop", async () => {
@@ -1918,10 +1900,7 @@ test("stale settings cannot switch schedulers or invalidate prefixes, and unauth
     const seenBySession = new Map<string, { prefix: string; cacheKey?: string; asyncMode: boolean }[]>();
     let audit = 0;
     engine.providers.chat = async (_model, system, _messages, defs, _signal, _emit, sessionId, cacheKey, _defer, _scope, scene) => {
-      if (scene === "delivery-review") {
-        audit++;
-        return { role: "assistant", text: fixtureReview(_messages[0].text!, { passed: true, basis: "answer", refs: [], missing: [] }) };
-      }
+      if (isAuditScene(scene)) { audit++; throw Error("independent delivery model is retired"); }
       const asyncMode = defs.some(d => d.name === "delegate");
       const prefix = JSON.stringify([system, defs]);
       routes.push(asyncMode);
@@ -1988,17 +1967,17 @@ test("stale settings cannot switch schedulers or invalidate prefixes, and unauth
     const trialCalls = seenBySession.get(trial.workSession)!;
     assert.equal(trialCalls.length, 3);
     assert.ok(trialCalls.every(c => c.prefix === trialCalls[0].prefix && c.cacheKey === trialCalls[0].cacheKey));
-    assert.equal(audit, routes.length);
+    assert.equal(audit, 0);
   } finally { await engine.close(); await store.close(); }
 });
 
-test("restored pre-upgrade session: main works directly, two advisors share one thread and a different audit model checks actual coverage", { timeout: 20000 }, async () => {
+test("restored pre-upgrade session: main works directly, two advisors share one thread and the host checks actual coverage", { timeout: 20000 }, async () => {
   const ready = await fixture();
   const { engine, store, add, segment } = ready;
   try {
 
     const cfg = await engine.systemConfig();
-    Object.assign(cfg.scenes!, { scheduler_main: ["p/code"], planner: ["p/light"], verifier: ["p/light"], audit: ["p/failed"] });
+    Object.assign(cfg.scenes!, { scheduler_main: ["p/code"], planner: ["p/light"], verifier: ["p/light"] });
     await engine.saveConfig(cfg);
     const persisted = await engine.systemConfig();
     assert.deepEqual(persisted.scenes, cfg.scenes);
@@ -2018,16 +1997,7 @@ test("restored pre-upgrade session: main works directly, two advisors share one 
           roles.push(scene);
           return { role: "assistant", text: scene === "planner" ? "plan-result" : "review-result" };
         }
-        if (scene === "delivery-review") {
-          audits++;
-          const input = fixturePacket(rows[0].text!);
-          assert.equal(model.selection, "p/failed");
-          assert.equal(model.maxOutputTokens, 8192);
-          assert.equal(input.mainCoverage.verified, 2);
-          assert.deepEqual(input.receipts.map((r: any) => r.tool), ["read"]);
-          assert.equal(input.receipts[0].covers.length, 2);
-          return approveTestReceipts(rows);
-        }
+        if (isAuditScene(scene)) { audits++; throw Error("independent delivery model is retired"); }
         assert.equal(model.selection, "p/code");
         assert(defs.some(d => d.name === "write") && defs.some(d => d.name === "consult"));
         prefixes.add(JSON.stringify([system, defs, id, cache]));
@@ -2061,7 +2031,9 @@ test("restored pre-upgrade session: main works directly, two advisors share one 
     assert.equal(prefixes.size, 1);
     assert.equal(advisorKeys.size, 1);
     assert.deepEqual(roles, ["planner", "verifier"]);
-    assert.equal(audits, 1);
+    assert.equal(audits, 0);
+    assert.equal(hostAcceptance(task).kind,"host_checked");
+    assert.equal((await loadTaskBrief(store,task.workSession!)).coverage?.items.filter(i=>i.status==="verified").length,2);
     assert.equal((await store.sessionsByStageSource(task.workSession)).length, 0);
   } finally { await engine.close(); await store.close(); }
 });
@@ -2079,7 +2051,7 @@ test("restored pre-upgrade session: independent planner, verifier and direct mai
     const actors = new Set<string>(), advisors = new Set<string>();
     let turns = 0;
     engine.providers.chat = async (_model, _system, rows, _defs, _signal, _emit, key, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-review") return approveTestReceipts(rows);
+      if (isAuditScene(scene)) throw Error("independent delivery model is retired");
       if (scene === "planner" || scene === "verifier") {
         actors.add(scene);
         advisors.add(key!);
@@ -2111,7 +2083,7 @@ test("old admin config clients preserve scheduler roles and explicit empty lists
   try {
     const cfg = await engine.systemConfig();
     const legacy = structuredClone(cfg);
-    const extra = { scheduler_main: ["p/code"], planner: ["p/light", "p/code"], verifier: ["p/code"], audit: ["p/light"], audit_backup: ["p/code"] };
+    const extra = { scheduler_main: ["p/code"], planner: ["p/light", "p/code"], verifier: ["p/code"] };
     Object.assign(cfg.scenes!, extra);
     await engine.saveConfig(cfg);
     await engine.saveConfig(legacy);
@@ -2125,164 +2097,110 @@ test("old admin config clients preserve scheduler roles and explicit empty lists
   } finally { await engine.close(); await store.close(); }
 });
 
-test("audit outages pause once, preserve the exact draft and release only approved memory on manual retry", { timeout: 15000 }, async () => {
-  const ready = await fixture();
-  const { store, engine, employee, add, segment } = ready;
-
-  const body = "项目配置核对结果\n" + "测试脚本使用 tsx，入口为 package.json。".repeat(20);
-  const claim = "当前项目的测试入口使用 tsx 执行 TypeScript 测试。";
-  const wrong = "库存页只有四个筛选器。";
-  const requests: any[] = [];
-  const judges: string[] = [];
-  const config = await store.get<any>("config", {});
-  await store.put("config", { ...config, scenes: { ...config.scenes, audit: ["p/light", "p/code"] } });
-  let main = 0, available = false;
-  try {
-    engine.providers.chat = async (_model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-review") {
-        const input = fixturePacket(rows[0].text!);
-        requests.push(input);
-        judges.push(_model.selection);
-        if (!available) throw new DOMException("deadline", "TimeoutError");
-        return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts",
-          refs: [input.receipts[0].ref], missing: [], approvedMemories: [input.memoryCandidates[0].id, "invented"] }) };
-      }
-      switch (++main) {
-        case 1: return call("read", "read", { path: process.cwd() + "/package.json" });
-        case 2: return call("memory", "memory_propose", { claim, memoryKind: "environment", evidence: "package.json scripts.test" });
-        case 3: return call("wrong", "memory_propose", { claim: wrong });
-        case 4: return { ...call("submit", "task_complete", { evidence: "已读取 package.json", summary: "已核对" }), model: "p/light", text: body };
-        case 5: return call("retry", "task_complete", { evidence: "已读取 package.json", summary: "已核对" });
-        default: throw Error("unbounded retry");
+test("legacy reviewer outage cannot prevent a host delivery or approve unrelated memory", { timeout: 15000 }, async () => {
+  const { store,engine,employee,add,segment }=await fixture();
+  const config=await store.get<any>("config",{});
+  await store.put("config",{...config,scenes:{...config.scenes,audit:["p/failed"],audit_backup:["p/code"]}});
+  const claim="当前项目的测试入口使用 tsx 执行 TypeScript 测试。", wrong="库存页只有四个筛选器。";
+  const body="项目配置核对结果\n"+"测试脚本使用 tsx，入口为 package.json。".repeat(20);
+  let main=0;
+  try{
+    engine.providers.chat=async(_model,_system,_rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert(!isAuditScene(scene));
+      switch(++main){
+        case 1:return call("read","read",{path:process.cwd()+"/package.json"});
+        case 2:return call("memory","memory_propose",{claim,memoryKind:"environment",evidence:"package.json scripts.test"});
+        case 3:return call("wrong","memory_propose",{claim:wrong});
+        case 4:return {...call("submit","task_complete",{evidence:"已读取 package.json",summary:"已核对配置"}),model:"p/light",text:body};
+        default:throw Error("unnecessary retry");
       }
     };
-    const chat = await employee.chat("owner");
-    const task = await segment(await add("核对项目测试命令，给出说明"));
-    const rows = await store.messages(task.workSession);
-    assert.equal(task.status, "waiting", JSON.stringify(rows.slice(-3).map(r => r.text?.slice(0, 240))));
-    assert.equal(main, 4);
-    assert.equal(requests.length, 2);
-    assert.deepEqual(judges, ["p/light", "p/light"]);
-    const auditRow = rows.find(r => r.name === "task_complete")!;
-    assert.deepEqual(auditRow.diagnostics?.deliveryReview?.map(a => [a.model, a.retry, a.outcome]), [
-      ["p/light", false, "upstream_timeout"], ["p/light", true, "upstream_timeout"],
-    ]);
-    assert(!auditRow.text?.includes("p/light"));
-    assert.equal(redactMessageForViewer(auditRow, false).diagnostics, undefined);
-    assert.equal(redactMessageForViewer(auditRow, true).diagnostics?.deliveryReview?.length, 2);
-    assert(!JSON.stringify(auditRow.diagnostics).includes(claim));
-    assert.equal(requests[0].memoryCandidates.length, 2);
-    assert.equal(requests[0].proposal.body, body);
-    assert(!rows.some(r => r.name === "task_wait"));
-    assert.equal(rows.filter(r => r.name === "task_complete" && r.error).length, 1);
-    assert.equal((await employee.taskDetail(task.id))?.partialReport?.text, body);
-    assert.equal(task.waitingAssist?.reviewDraft, true);
-    const [draft] = (await store.messages(chat.id)).filter(m => m.deliveryVersion);
-    assert.equal(draft?.deliveryVersion?.status, "unavailable");
-    assert.equal(draft?.deliveryVersion?.id, task.deliveryVersions?.[0].id);
-    assert(!draft.text?.includes(body));
-    assert.equal(task.waitingAssist?.quickActions?.[0].reply, "重试复核");
-    assert.equal(task.nextCheckAt, 0);
-    assert(!task.deliverable);
-    assert(!(await employee.state()).memories.some(m => [claim, wrong].includes(m.claim)));
-    available = true;
-    await employee.control({ action: "answer", id: task.id, text: "重试复核" });
-    const state = await employee.state();
-    assert.equal(state.tasks.length, 1);
-    assert.equal(state.tasks[0].id, task.id);
-    assert.equal(state.tasks[0].status, "queued");
-    assert.equal(state.tasks[0].workSession, task.workSession);
-    const echo = (await store.messages(chat.id)).findLast(m => m.role === "user")!;
-    assert.equal(echo.text, "重试复核");
-    assert.equal(echo.taskControlEcho, true);
-    assert.equal(echo.topicTaskId, task.id);
-    assert.equal(echo.quote?.seq, draft.seq);
-    const worker = engine.providers.chat;
-    const inputs: string[] = [];
-    engine.providers.chat = async (_model, _system, messages) => {
-      inputs.push(...messages.filter(m => m.role === "user").map(m => m.text || ""));
-      return { role: "assistant", text: "我在。" };
-    };
-    await engine.run(chat.id, { role: "user", actorId: "owner", text: "在吗？" });
-    assert(inputs.some(text => text.includes("在吗？")));
-    assert(!inputs.some(text => text.includes("重试复核")));
-    engine.providers.chat = worker;
-    const done = await segment(task);
-    assert.equal(done.status, "done");
-    assert.equal(done.revision, task.revision);
-    assert.equal(done.deliverable, body);
-    assert.equal(done.reviewHold, undefined);
-    assert.equal(done.deliveryVersions?.length, 1);
-    assert.equal(done.deliveryVersions?.[0].status, "final");
-    assert.deepEqual((await store.messages(chat.id)).filter(m => m.deliveryVersion).map(m => m.deliveryVersion?.id),
-      [draft.deliveryVersion?.id, draft.deliveryVersion?.id]);
-    assert.equal(requests.length, 3);
-    assert.equal(main, 5);
-    const stored = (await employee.state()).memories;
-    assert(stored.some(m => m.claim === claim && m.status === "active" && m.provenance?.validatedAt));
-    assert(!stored.some(m => m.claim === wrong));
-  } finally { await engine.close(); await store.close(); }
+    const done=await segment(await add("核对项目测试命令，给出说明"));
+    assert.equal(done.status,"done");
+    assert.equal(done.deliverable,body);
+    assert.equal(main,4);
+    assert.equal(hostAcceptance(done).kind,"host_checked");
+    const memories=(await employee.state()).memories;
+    assert(!memories.some(m=>[claim,wrong].includes(m.claim)&&m.status==="active"),"retired audit is not authority for durable memories");
+    assert.equal((await store.messages(done.workSession!)).filter(r=>r.name==="read").length,1);
+  }finally{await engine.close();await store.close();}
 });
 
-test("repeated evidence refusals pause with a draft, new work resets the streak and manual repair stays unapproved", { timeout: 15000 }, async () => {
-  const ready = await fixture();
-  const { store, engine, employee, add, segment } = ready;
-
-  const body = "项目核查结果。".repeat(70);
-  let main = 0, approved = false, reviews = 0;
-  const gaps = ["缺少测试结果", "补充原文", "核对表头", "核对来源", "缺少抓取时间"];
+test("repeated host gaps retain a draft and stop only with an exact authorized human command", { timeout: 30000 }, async () => {
+  const {store,engine,employee,add,segment}=await fixture();
+  const body="## 核对报告\n\n"+ "测试入口包含 tsx，仍需核对指定证据。".repeat(40);
+  let turns=0, main=0, repair=false;
   try {
-    engine.providers.chat = async (_model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-review") {
-        reviews++;
-        const input = fixturePacket(rows[0].text!);
-        return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: approved, basis: "receipts",
-          refs: [input.receipts[0].ref], missing: approved ? [] : gaps }) };
+    // The same deliberately invalid citation must never turn into accepted
+    // evidence, even though a genuine source and a usable report already exist.
+    engine.providers.chat=async(_model,_system,_rows,_defs,_signal,_emit,key,_cache,_defer,_scope,scene)=>{
+      assert(!isAuditScene(scene));++turns;
+      if (++main===1)return call("read","read",{path:process.cwd()+"/package.json"});
+      const history=await store.messages(key!);
+      const report=history.find(r=>r.role==="assistant"&&r.text===body);
+      if(repair){
+        assert(report,"manual repair retains the exact original report");
+        const source=history.find(r=>r.role==="tool"&&r.name==="read"&&!r.error)!;
+        return call("repaired","task_complete",{summary:"已核对配置",evidence:"main#"+source.seq,deliverableRefs:[report.seq]});
       }
-      main++;
-      if (main === 1 || main === 4) return call("read" + main, "read", { path: process.cwd() + (main === 1 ? "/package.json" : "/tsconfig.json") });
-      if (main === 7) return { role: "assistant", text: "待补证" }; // automatic recovery starts a new run
-      if (main > 11) throw Error("unbounded repair");
-      return { ...call("complete" + main, "task_complete", { evidence: "配置已读取", summary: "已核对" }),
-        model: "p/light", text: main === 2 ? body : "" };
+      if(main>6)throw Error("unbounded repair");
+      return {...call("complete"+main,"task_complete",{
+        summary:"已核对部分配置",evidence:"main#999999",
+        ...(report&&{deliverableRefs:[report.seq]}),
+      }),model:"p/light",text:report?"":body};
     };
-    const chat = await employee.chat("owner");
-    const recovered = await segment(await add("核查项目配置并给出报告"));
-    assert.equal(recovered.reviewFailures?.count, 1);
-    assert.equal(recovered.reviewFailures?.repeats, 1);
-    assert.equal(reviews, 2);
-    const task = await segment(recovered);
-    assert.equal(task.status, "review_paused");
-    assert.equal(main, 10);
-    assert.equal(reviews, 3);
-    assert.equal(task.reviewFailures?.count, 2);
-    assert.equal(task.reviewFailures?.repeats, 2);
-    assert.match(task.waiting!, /重复提交/);
-    assert(!task.waitingAssist?.quickActions);
-    const notices = (await store.messages(chat.id)).filter(m => m.tasks?.some(t => t.id === task.id) && m.taskNoticeId);
-    assert.equal(notices.length, 1, JSON.stringify(notices));
-    assert(notices[0].progress && !notices[0].delivery);
-    assert.match(notices[0].text!, /核查已暂停.*无需回复/);
-    assert.doesNotMatch(notices[0].text!, /需要你处理|继续补证/);
-    assert(!task.attentionSeq && !task.nextCheckAt);
-    assert.match(task.waiting!, /\*\*待核查项\*\*\n\n1\. 缺少测试结果/);
-    assert.match(task.waiting!, /\n5\. 缺少抓取时间/);
-    const old = await employee.partialReport({ ...task, waiting: "连续三次复核未通过，未收到新的有效回执。待核查项包括缺少测试结果" });
-    assert.match(old?.reviewMessage || "", /\n5\. 缺少抓取时间/);
-    assert.equal(old?.text, body);
-    assert.equal((await employee.taskDetail(task.id))?.partialReport?.text, body);
-    assert(!task.deliverable);
-    await employee.control({ action: "answer", id: task.id, text: "继续补证" });
-    const resumed = employee.task(await employee.state(), task.id);
-    assert(!resumed.approvedPartial);
-    assert(!resumed.reviewFailures);
-    assert.equal(resumed.revision, task.revision);
-    approved = true;
-    const done = await segment(task);
-    assert.equal(done.status, "done");
-    assert.equal(done.deliverable, body);
-    assert.equal(reviews, 4);
-  } finally { await engine.close(); await store.close(); }
+    for(const action of ["answer","resume","not-close","repair"]){
+      main=0;
+      const task=await segment(await add("核对配置并出报告 "+action));
+      assert.equal(task.status,"review_paused",JSON.stringify((await store.messages(task.workSession!)).slice(-3)));
+      assert.equal(main,4,"three equal host rejections pause rather than spin or replay");
+      assert.equal(task.reviewFailures?.count,3);
+      assert.equal(task.reviewFailures?.repeats,2);
+      assert.equal(task.nextCheckAt,0);
+      assert(!task.approvedPartial&&!task.deliverable&&!task.summary);
+      assert.equal(task.deliveryReviewStatus,"host_gaps");
+      assert.equal(hostAcceptance(task).kind,"host_gaps");
+      assert.match(task.waiting!,/999999/);
+      assert.equal((await employee.taskDetail(task.id))?.partialReport?.text,body);
+      const messages=await store.messages(task.workSession!);
+      assert.equal(messages.filter(r=>r.role==="tool"&&r.name==="read").length,1);
+      assert.equal(messages.filter(r=>r.role==="tool"&&r.name==="task_complete"&&r.text?.includes("delivery_evidence_missing")).length,3);
+      assert(!messages.some(r=>r.diagnostics?.deliveryReview));
+      if(action==="repair"){
+        await employee.control({action:"answer",id:task.id,text:"继续补证"});
+        const resumed=(await employee.findTask(task.id))!;
+        assert.equal(resumed.status,"queued");
+        assert.equal(resumed.revision,task.revision);
+        assert(!resumed.approvedPartial&&!resumed.reviewFailures);
+        repair=true;
+        const completed=await segment(resumed);
+        assert.equal(completed.status,"done",JSON.stringify((await store.messages(task.workSession!)).slice(-3)));
+        assert.equal(completed.deliverable,body);
+        assert.equal(hostAcceptance(completed).kind,"host_checked");
+        assert.equal((await store.messages(task.workSession!)).filter(r=>r.role==="tool"&&r.name==="read").length,1);
+        continue;
+      }
+      if(action==="not-close"){
+        await employee.control({action:"answer",id:task.id,text:"不要关闭任务，继续检查"});
+        const resumed=(await employee.findTask(task.id))!;
+        assert.equal(resumed.status,"queued");
+        assert(!resumed.approvedPartial,"repair is not approval");
+        continue;
+      }
+      const stop={action,id:task.id,text:"关闭任务吧"};
+      await assert.rejects(employee.control(stop,undefined,false,undefined,{source:"model_chat"}),/控制权限/);
+      await assert.rejects(employee.control(stop,undefined,false,undefined,{source:"ui_control",canStopReview:false}),/控制权限/);
+      assert.equal((await employee.findTask(task.id))?.status,"review_paused");
+      assert.equal((await employee.control(stop)).status,"stopped");
+      const stopped=(await employee.taskDetail(task.id))!;
+      assert.equal(stopped.status,"stopped");
+      assert.equal(stopped.partialReport?.text,body);
+      assert(!stopped.deliverable);
+      assert.equal(stopped.revision,task.revision);
+      assert.equal(stopped.nextCheckAt,0);
+    }
+    assert.equal(turns,17);
+  }finally{await engine.close();await store.close();}
 });
 
 // Two independent originals, six verified fields and six awaiting inspection.
@@ -2298,57 +2216,48 @@ function inventoryTurn(turn: number) {
   });
 }
 
-test("a half-finished broad inventory triggers no audit, final sees both original receipts", { timeout: 15000 }, async () => {
+test("a half-finished broad inventory cannot deliver and final host proof retains both original receipts", { timeout: 15000 }, async () => {
   const ready = await fixture();
   const { store, engine, add, segment } = ready;
 
   const routes: string[] = [];
-  const limits: number[] = [];
   const config = await store.get<any>("config", {});
   config.provider.p.models.light.limit.output = 32000;
   await store.put("config", config);
-  let main = 0, scanned = false;
+  let main = 0;
   const prefixes = new Set<string>();
   try {
     engine.providers.chat = async (_model, system, rows, defs, _signal, _emit, _id, key, _defer, _scope, scene) => {
-      if (scene === "delivery-precheck" || scene === "delivery-review") {
-        const input = fixturePacket(rows[0].text!);
-        limits.push(_model.maxOutputTokens);
-        routes.push(String(scene) + "/" + String(key).split(":")[0]);
-        assert.equal(defs.length, 0);
-        scanned = main === 6 && !system.includes("verifiedRefs") && !("prechecked" in input) && !("finalCheck" in input) &&
-          input.mainCoverage?.verified === 12 && ["vega", "strict"].every(id => input.receipts.some((r: any) => r.covers?.some((c: any) => c.id === id)));
-        return approveTestReceipts(rows);
-      }
+      if (isAuditScene(scene)) { routes.push(scene!); throw Error("independent delivery model is retired"); }
       prefixes.add(JSON.stringify([system, key, defs]));
       const progress = inventoryTurn(++main);
       if (progress) return progress;
       if (main === 4) {
-        await new Promise(resolve => setTimeout(resolve, 3300));
         assert.deepEqual(routes, []);
-        return call("notes", "task_brief", { op: "read" });
+        return call("early-inventory","task_complete",{summary:"核对配置",evidence:"逐项读取配置"});
       }
-      if (main === 6) return completed(rows);
+      if (main === 6) {
+        assert(rows.some(r=>r.name==="task_complete"&&r.error&&r.text?.includes("覆盖检查未闭合")));
+        return completed(rows);
+      }
       throw Error("unexpected extra turn");
     };
     const task = await segment(await add("盘点两份配置文件中的十二项设置"));
     const messages = await store.messages(task.workSession);
     assert.equal(task.status, "done");
-    assert(scanned);
-    assert.deepEqual(routes, ["delivery-review/audit"]);
-    assert.deepEqual(limits, [32000]);
+    assert.deepEqual(routes, []);
+    const proof=hostAcceptance(task);
+    assert.equal(proof.kind,"host_checked");
+    assert.equal((await loadTaskBrief(store,task.workSession!)).coverage?.items.filter(i=>i.status==="verified").length,12);
+    assert.equal(messages.filter(m=>m.role==="tool"&&m.name==="read").length,2);
+    assert(proof.facts.filter(f=>f.proofRef).length>=2);
     assert.equal(prefixes.size, 1);
     assert.equal(messages.filter(r => r.role === "user").length, 1);
-    const diagnostics = messages.find(r => r.name === "task_complete")?.diagnostics;
-    assert(diagnostics && !("asyncPrecheck" in diagnostics));
-    const notes = messages.find(r => r.name === "task_brief" && r.callId === "notes");
-    assert(notes && !notes.text?.includes("异步预审进度"));
-    assert.equal(diagnostics.deliveryReview?.length, 1);
-    assert.equal(diagnostics.deliveryReview[0].outcome, "received");
+    assert(!messages.some(r=>r.diagnostics?.deliveryReview || (r.diagnostics && "asyncPrecheck" in r.diagnostics)));
   } finally { await engine.close(); await store.close(); }
 });
 
-test("a long step report stays available without a model review until submission", {timeout: 15000}, async () => {
+test("a long step report stays available and final host delivery calls no review model", {timeout: 15000}, async () => {
   const ready = await fixture();
   const { store, engine, add, segment } = ready;
   const calls: string[] = [];
@@ -2357,7 +2266,7 @@ test("a long step report stays available without a model review until submission
     engine.providers.chat = async (_model, _system, rows, _defs, _signal, _emit, _id, _key, _defer, _scope, scene) => {
       if (scene === "delivery-precheck" || scene === "delivery-review") {
         calls.push(scene);
-        return approveTestReceipts(rows);
+        throw Error("independent delivery model is retired");
       }
       turn++;
       if (turn <= 2) return inventoryTurn(turn)!;
@@ -2378,16 +2287,17 @@ test("a long step report stays available without a model review until submission
     const task = await segment(await add("核对两份配置并给出独立的步骤报告"));
     assert.equal(task.status, "done");
     assert(task.stepOutputs?.[0]?.text?.length > 6000);
-    assert.deepEqual(calls, ["delivery-review"]);
+    assert.deepEqual(calls, []);
+    assert.equal(hostAcceptance(task).kind,"host_checked");
   } finally { await engine.close(); await store.close(); }
 });
 
-test("a long browser phase report goes directly to the final audit with its coverage intact", { timeout: 20000 }, async () => {
+test("a long browser phase report goes directly to host delivery with its coverage intact", { timeout: 20000 }, async () => {
   const ready = await fixture();
   const { store, engine, add, segment } = ready;
 
   const urls = ["https://example.test/a", "https://example.test/b"];
-  const inputs: any[] = [], finals: any[] = [];
+  const obsoleteAuditCalls: string[] = [];
   let main = 0, turn = 0, delivered = false;
   (engine as any).chromeFor = async () => ({
     execute: async (_session: string, _cwd: string, a: any) => {
@@ -2397,18 +2307,11 @@ test("a long browser phase report goes directly to the final audit with its cove
   });
   try {
     engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _id, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-precheck") {
-        inputs.push(fixturePacket(rows[0].text!));
-        return approveTestReceipts(rows);
-      }
-      if (scene === "delivery-review") {
-        finals.push(fixturePacket(rows[0].text!));
-        return approveTestReceipts(rows);
-      }
+      if(isAuditScene(scene)){obsoleteAuditCalls.push(scene!);throw Error("independent delivery model is retired");}
       if (model.selection === "p/vision") {
         if (++turn === 1) return call("openA", "browser_tabs", { action:"open", url:urls[0] });
         if (turn === 2) {
-          assert.equal(inputs.length, 0);
+          assert.equal(obsoleteAuditCalls.length, 0);
           return call("coverA", "task_brief", { op:"coverage", items:[{ id:"A", status:"verified", evidence:"A active 1214" }] });
         }
         if (turn === 3) {
@@ -2422,7 +2325,7 @@ test("a long browser phase report goes directly to the final audit with its cove
       delivered ||= rows.some(m => m.text?.includes("| A and B | 1214 |"));
       if (main === 2) {
         await new Promise(resolve => setTimeout(resolve, 3300));
-        assert.equal(inputs.length + finals.length, 0);
+        assert.equal(obsoleteAuditCalls.length, 0);
         return verified();
       }
       if (main < 6) return completed(rows);
@@ -2430,13 +2333,13 @@ test("a long browser phase report goes directly to the final audit with its cove
     };
     const task = await segment(await add("核对两个页面的版本"));
     assert.equal(task.status, "done");
-    assert.equal(inputs.length, 0);
+    assert.equal(obsoleteAuditCalls.length, 0);
     assert(delivered);
-    assert.equal(finals.length, 1);
-    assert.equal(finals[0].phases[0].coverage.verified, 2);
-    assert.equal(finals[0].prechecked, undefined);
-    for (const id of ["A", "B"])
-      assert(finals[0].receipts.some((p: any) => p.covers?.some((c: any) => c.id === id)));
+    const child=(await store.sessionsByStageSource(task.workSession!)).find(s=>s.phaseRole==="browser_agent")!;
+    assert(child);
+    assert.equal((await loadTaskBrief(store,child.id)).coverage?.items.filter(i=>i.status==="verified").length,2);
+    assert.equal(hostAcceptance(task).kind,"host_checked");
+    assert(hostAcceptance(task).facts.filter(f=>f.proofRef).length>=2);
   } finally { await engine.close(); await store.close(); }
 });
 
@@ -2444,15 +2347,11 @@ test("the worker can shorten a reply repeatedly without publishing interim versi
   const { store, engine, employee, add, segment } = await fixture();
   const evidence = "模拟核查记录，配置中测试使用 tsx。".repeat(12);
   const replies = [165, 146, 126, 108].map(n => "测试命令使用 tsx。".padEnd(n, "详"));
-  const packets: any[] = [];
   const feedback: string[] = [];
   let turn = 0;
   try {
     engine.providers.chat = async (_model, _sys, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-review") {
-        packets.push(fixturePacket(rows[0].text!));
-        return approveTestReceipts(rows);
-      }
+      assert(!isAuditScene(scene));
       if (++turn === 1) return call("read", "read", { path: process.cwd() + "/package.json" });
       if (turn > replies.length + 1) throw Error("unexpected extra submission");
       if (turn > 2) feedback.push(rows.findLast(r => r.name === "task_complete")?.text || "");
@@ -2462,9 +2361,7 @@ test("the worker can shorten a reply repeatedly without publishing interim versi
     assert.equal(done.status, "done");
     assert.equal(feedback.length, 3);
     for (const text of feedback) assert.match(text, /delivery_reply_too_long.*目标 108 字/s);
-    assert.equal(packets.length, 1);
-    assert.equal(packets[0].proposal.evidence, evidence);
-    assert.match(packets[0].replyGuide, /120 字/);
+    assert.equal(hostAcceptance(done).kind,"host_checked");
     assert.equal(done.completion, evidence);
     assert.equal(done.replyRepair, undefined);
     assert.equal(done.reviewFailures, undefined);
@@ -2476,167 +2373,31 @@ test("the worker can shorten a reply repeatedly without publishing interim versi
   } finally { await engine.close(); await store.close(); }
 });
 
-test("an empty thinking-only response gets one recovery with no change to the primary audit scene", { timeout: 15000 }, async () => {
-  const ready = await fixture();
-  const { store, engine, employee, add, segment } = ready;
-
-  const config = await store.get<any>("config", {});
-  config.provider.p.models.code.reasoning = true;
-  config.provider.p.models.code.options = { reasoningEffort: "high" };
-  config.scenes.audit = ["p/code"];
-  await store.put("config", config);
-  let main = 0;
-  const efforts: string[] = [];
-  const body = "复核测试命令\n" + "配置文件中测试使用 tsx。".repeat(30);
-  try {
-    engine.providers.chat = async (model, _sys, rows, _defs, _signal, emit, _key, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-review") {
-        assert.equal(model.selection, "p/code");
-        efforts.push(model.options.reasoningEffort);
-        if (efforts.length === 2) assert.match(rows[1].text!, /直接按规定格式输出结论/);
-        if (efforts.length === 1) {
-          emit?.("thinking_delta", "internal");
-          throw new ProviderError("empty", 0, "empty", { emptyKind: "silent_thinking", outputTokens: 30000 });
-        }
-        return approveTestReceipts(rows);
-      }
-      if (++main === 1) return call("read", "read", { path: process.cwd() + "/package.json" });
-      if (main === 2) return { ...call("submit", "task_complete", { evidence: "已读取配置", summary: "已核对" }), model: "p/light", text: body };
+test("retired primary and backup reviewers are unreachable for new long reports", {timeout:15000}, async()=>{
+  const {store,engine,add,segment}=await fixture();
+  const config=await store.get<any>("config",{});
+  Object.assign(config.scenes,{audit:["p/failed"],audit_backup:["p/code"]});
+  Object.assign(config.provider.p.models.code,{reasoning:true,options:{reasoningEffort:"high"}});
+  await store.put("config",config);
+  const body="配置核对报告\n"+"该项目的测试入口使用 tsx。".repeat(30);
+  try{
+    let main=0;
+    engine.providers.chat=async(model,_sys,_rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert(!isAuditScene(scene));
+      assert.equal(model.selection,"p/light");
+      assert(!defs.some(d=>["READ","FIND"].includes(d.name)));
+      if(++main===1)return call("read","read",{path:process.cwd()+"/package.json"});
+      if(main===2)return {...call("submit","task_complete",{evidence:"已读取配置",summary:"已核对配置"}),model:"p/light",text:body};
       throw Error("unexpected model retry");
     };
-    const done = await segment(await add("读取配置并解释测试命令"));
-    assert.equal(done.status, "done");
-    assert.deepEqual(efforts, ["high", "high"]);
-    const attempts = (await store.messages(done.workSession!)).find(r => r.name === "task_complete")?.diagnostics?.deliveryReview;
-    assert.equal(attempts?.[0].failure, "silent_thinking");
-    assert.equal(attempts?.[1].emptyRecovery, true);
-    assert.equal(attempts?.[1].verdict, "passed");
-    assert.equal((await store.get<any>("config", {})).provider.p.models.code.options.reasoningEffort, "high");
-    assert.equal(main, 2);
-  } finally { await engine.close(); await store.close(); }
-});
-
-test("a reasoning-only audit switches once, retains the packet and saves both outcomes on an outage", { timeout: 15000 }, async () => {
-  const { store, engine, employee, add, segment } = await fixture();
-  const config = await store.get<any>("config", {});
-  Object.assign(config.scenes, { audit: ["p/failed"], audit_backup: ["p/code"] });
-  Object.assign(config.provider.p.models.code, { reasoning: true, options: { reasoningEffort: "high" } });
-  await store.put("config", config);
-  const body = "配置核对报告\n" + "该项目的测试入口使用 tsx。".repeat(30);
-  try {
-    for (const available of [true, false]) {
-      let main = 0, packet = "";
-      const judges: string[] = [];
-      engine.providers.chat = async (model, _sys, rows, _defs, _signal, emit, _key, _cache, _defer, _scope, scene) => {
-        if (scene === "delivery-review") {
-          judges.push(model.selection);
-          if (model.selection === "p/failed") {
-            assert.equal(rows.length, 1);
-            packet = rows[0].text!;
-            emit?.("thinking_delta", "private thought");
-            emit?.("review_finish", "stop");
-            throw new ProviderError("private message", 0, "empty", { emptyKind: "silent_thinking", outputTokens: 30000 });
-          }
-          assert.equal(rows[0].text, packet);
-          assert.match(rows[1].text!, /直接按规定格式输出结论/);
-          assert.equal(model.options.reasoningEffort, "high");
-          if (available) return approveTestReceipts(rows);
-          emit?.("review_usage", 0);
-          return { role: "assistant", text: "" };
-        }
-        if (++main === 1) return call("read", "read", { path: process.cwd() + "/package.json" });
-        if (main === 2) return { ...call("submit", "task_complete", { evidence: "已读取配置", summary: "已核对" }), model: "p/light", text: body };
-        throw Error("unexpected model retry");
-      };
-      const task = await segment(await add("读取配置并解释测试命令 " + available));
-      assert.deepEqual(judges, ["p/failed", "p/code"]);
-      assert.equal(task.status, available ? "done" : "waiting");
-      const attempt = (await store.messages(task.workSession!)).find(r => r.name === "task_complete")!.diagnostics!.deliveryReview!;
-      assert.equal(attempt[0].outputTokens, 30000);
-      assert.equal(attempt[0].finishReason, "stop");
-      assert.equal(attempt[1].backup, true);
-      assert.equal(attempt[1].emptyRecovery, true);
-      if (available) assert.equal(attempt[1].verdict, "passed");
-      else {
-        assert.equal(attempt[1].outputTokens, 0);
-        assert.match(task.waiting!, /主模型.*仅返回推理.*备用模型.*未返回正文/);
-        assert.doesNotMatch(JSON.stringify([task.waiting, attempt]), /private/);
-        assert.doesNotMatch(task.waiting!, /p\/failed|p\/code/);
-        assert.equal((await employee.taskDetail(task.id))?.partialReport?.text, body);
-      }
-    }
-  } finally { await engine.close(); await store.close(); }
-});
-
-test("only an explicit authorized close of a review hold stops it and keeps its draft undelivered", async () => {
-  const ready = await fixture();
-  const { store, engine, employee, add, segment } = ready;
-
-  const body = "核对报告\n" + "测试入口包含 tsx。".repeat(40);
-  try {
-    let main = 0;
-    engine.providers.chat = async (_model, _system, _rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-review") throw new ProviderError("empty", 0, "empty", { emptyKind: "silent_thinking" });
-      if (++main % 2 === 1) return call("read", "read", { path: process.cwd() + "/package.json" });
-      return { ...call("submit", "task_complete", { evidence: "已读取配置", summary: "已核对" }), model: "p/light", text: body };
-    };
-    for (const action of ["answer", "resume"]) {
-      const held = await segment(await add("核对配置 " + action));
-      assert.equal(held.status, "waiting");
-      assert.equal((await employee.taskDetail(held.id))?.partialReport?.text, body, JSON.stringify(held.reviewHold));
-      const stop = { action, id: held.id, text: "关闭任务吧" };
-      await assert.rejects(employee.control(stop, undefined, false, undefined, { source: "model_chat" }), /控制权限/);
-      await assert.rejects(employee.control(stop, undefined, false, undefined, { source: "ui_control", canStopReview: false }), /控制权限/);
-      assert.equal((await employee.findTask(held.id))?.status, "waiting");
-      const result = await employee.control(stop);
-      assert.equal(result.status, "stopped");
-      const stopped = (await employee.taskDetail(held.id))!;
-      assert.equal(stopped.status, "stopped");
-      assert.equal(stopped.partialReport?.text, body);
-      assert(!stopped.deliverable);
-      assert.equal(stopped.revision, held.revision);
-      assert.equal(stopped.nextCheckAt, 0);
-    }
-    const other = await segment(await add("核对配置，保持任务"));
-    await employee.control({ action: "answer", id: other.id, text: "不要关闭任务，继续检查" });
-    assert.equal((await employee.findTask(other.id))?.status, "queued");
-    assert.equal(main, 6);
-  } finally { await engine.close(); await store.close(); }
-});
-
-test("the final audit keeps configured effort and never rotates to another judge", { timeout: 15000 }, async () => {
-  const ready = await fixture();
-  const { store, engine, add, segment } = ready;
-
-  const config = await store.get<any>("config", {});
-  config.provider.p.models.code.reasoning = true;
-  config.provider.p.models.code.options = { reasoningEffort:"high" };
-  config.scenes.audit = ["p/code", "p/failed"];
-  await store.put("config", config);
-  const attempts: unknown[] = [];
-  let main = 0;
-  try {
-    engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-precheck" || scene === "delivery-review") {
-        attempts.push([scene, model.selection, model.options.reasoningEffort, model.maxOutputTokens]);
-        if (model.selection === "p/code") throw Error("unavailable");
-        return approveTestReceipts(rows);
-      }
-      const progress = inventoryTurn(++main);
-      if (progress) return progress;
-      if (main === 4) {
-        return call("notes", "task_brief", { op:"read" });
-      }
-      if (main === 6) return completed(rows);
-      throw Error("unexpected extra turn");
-    };
-    const task = await segment(await add("盘点两份配置文件中的十二项设置"));
-    assert.equal(task.status, "waiting");
-    assert.deepEqual(attempts, [
-      ["delivery-review", "p/code", "high", 8192],
-    ]);
-    assert.equal((await store.get<any>("config", {})).provider.p.models.code.options.reasoningEffort, "high");
-  } finally { await engine.close(); await store.close(); }
+    const done=await segment(await add("读取配置并解释测试命令"));
+    assert.equal(done.status,"done");assert.equal(main,2);
+    assert.equal(done.deliverable,body);
+    assert.equal(hostAcceptance(done).kind,"host_checked");
+    const log=await store.messages(done.workSession!);
+    assert(!log.some(r=>r.diagnostics?.deliveryReview));
+    assert.equal((await store.get<any>("config",{})).provider.p.models.code.options.reasoningEffort,"high");
+  }finally{await engine.close();await store.close();}
 });
 
 test("busy specialist followup acknowledgement is text only in provider view", { timeout: 60000 }, async t => {
@@ -2651,7 +2412,7 @@ test("busy specialist followup acknowledgement is text only in provider view", {
   let captured = false;
   try {
     engine.providers.chat = async (model, _system, prompt, defs, signal, _emit, id, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-review") return approveTestReceipts(prompt);
+      if (isAuditScene(scene)) throw Error("independent delivery model is retired");
       if (model.selection === "p/vision") {
         started();
         await waitForFixtureSignal(barrier, t.signal, signal);
@@ -2691,40 +2452,29 @@ test("busy specialist followup acknowledgement is text only in provider view", {
   }
 });
 
-test("long delivery uses a read-only multi-turn audit without exposing review commands to the coordinator", { timeout:15000 }, async () => {
-  const { engine, store, add, segment } = await fixture();
-  let main = 0;
-  const packets: { system:string; roles:string[]; messages:string[]; cache?:string; tools:number }[] = [];
-  const body = "配置文件使用 tsx。".repeat(1700) + "报告结尾";
-  try {
-    engine.providers.chat = async (_model, system, rows, defs, _signal, _emit, _key, cache, _defer, _scope, scene) => {
-      if (scene === "delivery-review") {
-        packets.push({system, roles:rows.map(m=>m.role), messages:rows.map(m=>m.text!), cache, tools:defs.length});
-        const packet = fixturePacket(rows[0].text!);
-        if (packet.section.index === 1 && rows.length === 1)
-          return { role:"assistant", text:"READ P2 0" };
-        return approveTestReceipts(rows);
-      }
-      if (++main === 1) return call("read", "read", { path:process.cwd()+"/package.json" });
-      if (main === 2) return { ...call("submit", "task_complete", {evidence:"已读取配置", summary:"已核对"}), model:"p/light", text:body };
+test("long delivery retains all text and uses only one worker submission without leaking retired review protocol", {timeout:15000}, async()=>{
+  const {engine,store,employee,add,segment}=await fixture();
+  let main=0;
+  const body="配置文件使用 tsx。".repeat(1700)+"报告结尾";
+  try{
+    engine.providers.chat=async(_model,system,_rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert(!isAuditScene(scene));
+      assert(!system.includes("只读复核会话")&&!defs.some(d=>["READ","FIND"].includes(d.name)));
+      if(++main===1)return call("read","read",{path:process.cwd()+"/package.json"});
+      if(main===2)return {...call("submit","task_complete",{evidence:"已读取配置",summary:"已核对"}),model:"p/light",text:body};
       throw Error("unexpected retry");
     };
-    const task = await segment(await add("读取配置并解释测试命令"));
-    assert.equal(task.status,"done");
-    assert.equal(packets.length,3);
-    const follow = packets.find(p => p.roles.length === 3)!;
-    assert.deepEqual(follow.roles,["user","assistant","user"]);
-    assert.equal(follow.messages[1],"READ P2 0");
-    assert.match(follow.messages[2],/报告结尾/);
-    assert(packets.every(p => p.system.includes("只读复核会话") && !p.tools && p.cache === follow.cache));
-    assert(packets.some(p => p.roles.length === 1 && p.messages[0] === follow.messages[0]));
-    assert(!(await store.messages(task.workSession!)).some(m => m.text?.includes("READ P2 0")));
-  } finally { await engine.close(); await store.close(); }
+    const task=await segment(await add("读取配置并解释测试命令"));
+    assert.equal(task.status,"done");assert.equal(main,2);
+    assert.equal(task.deliverable,body);assert.equal(hostAcceptance(task).kind,"host_checked");
+    const version=await employee.deliveryVersion(task.id,task.deliveryVersions!.at(-1)!.id);
+    assert(version&&"body" in version&&version.body===body);
+    assert(!(await store.messages(task.workSession!)).some(m=>m.diagnostics?.deliveryReview||m.text?.includes("READ P2 0")));
+  }finally{await engine.close();await store.close();}
 });
 
 test("real worker receives a ready expert result after a nonexecuted late message, without replay", {timeout:30000}, async t=>{
   const {engine,store,employee,add,segment}=await fixture();
-  await employee.updateProfile(p=>{p.deliveryReviewEnabled=false;});
   let firstReady!:()=>void,start!:()=>void,release!:()=>void;
   const returned=new Promise<void>(r=>firstReady=r), started=new Promise<void>(r=>start=r), held=new Promise<void>(r=>release=r);
   // Observe the real queue append, not a delay or simulated tool result.
@@ -2774,7 +2524,6 @@ test("real worker receives a ready expert result after a nonexecuted late messag
 
 for(const mode of ["result","steer","cancel","coding"] as const) test("task completion waits on a real expert event and never replays: "+mode,{timeout:30000},async t=>{
   const {engine,store,employee,add,segment}=await fixture();
-  await employee.updateProfile(p=>{p.deliveryReviewEnabled=false;});
   let start!:()=>void,release!:()=>void,waiting!:()=>void;
   const started=new Promise<void>(r=>start=r),held=new Promise<void>(r=>release=r),entered=new Promise<void>(r=>waiting=r);
   const originalWait=AsyncCoordinator.prototype.wait;

@@ -6,6 +6,7 @@ import { normalizeModelCost, validateModelCost } from "../../shared/model-cost";
 import { resolveEffectiveModelVariants, validateReasoningEfforts } from "../../shared/reasoning-efforts";
 import {
   SCHEDULER_SCENE_KEYS,
+  isRetiredDeliveryReviewScene,
   isPersonalAllowedProtocol,
   isUserScopedSelection,
   resolveEffectiveProtocol,
@@ -360,6 +361,7 @@ export function sceneModelSelection(row: SceneModelRow | null | undefined, _scen
   return { model };
 }
 export function sceneModelRows(config: Config | { scenes?: Record<string, SceneModelRow[]> } | null | undefined, scene: string): SceneModelSelection[] {
+  if (isRetiredDeliveryReviewScene(scene)) return [];
   const ids = config?.scenes?.[scene];
   return Array.isArray(ids) ? ids.map((row) => sceneModelSelection(row, scene)).filter((row): row is SceneModelSelection => !!row) : [];
 }
@@ -601,6 +603,12 @@ export function validateProviderReasoningEfforts(provider: Obj, providerId = "pr
   }
 }
 export function normalizeLegacyConfig(config: Config): Config {
+  // Remove only the retired independent delivery-audit roles, before the
+  // legacy-provider early return. Old full-config payloads must not revive them.
+  if (config.scenes && ("audit" in config.scenes || "audit_backup" in config.scenes)) {
+    const { audit: _retired, audit_backup: _retiredBackup, ...scenes } = config.scenes;
+    config.scenes = scenes;
+  }
   if (config.contextMode === "auto") config.contextMode = "acp";
   const removed = new Set(Object.entries(config.provider || {}).filter(([, p]) => p?.api === "devin" || p?.preset === "devin" || p?.localAuth === "devin").map(([id]) => id));
   if (!removed.size) return config;

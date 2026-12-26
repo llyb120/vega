@@ -1,3 +1,5 @@
+import { HostDeliveryGate } from "../server/core/host-delivery-gate";
+import { Redactor } from "../server/core/util";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "../server/core/store";
@@ -7,11 +9,27 @@ import { Tools } from "../server/core/tools";
 import type { MemoryRecord } from "../server/core/memory";
 import type { MemoryAuditor } from "../server/core/memory-audit";
 
-async function fixture() {
+async function fixture(owned = false) {
   const store = await Store.open(":memory:");
   const runtime: EmployeeRuntime = { run: async () => {}, cancel() {}, isRunning: () => false, emit() {}, config: () => ({ scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] } }), isolated: true };
   const employee = new Employee(store, new Vault(store), runtime);
   employee.closed = true;
+  // Simulated runtime bypasses Engine's tool dispatcher, but never its host gate.
+  const execute=employee.execute.bind(employee);
+  employee.execute=async (...args:Parameters<typeof execute>)=>{
+    if(args[0] && args[1].action==="complete" && !args[6]?.hostDeliveryGate){
+      const task=await employee.findTask(args[0]);
+      if(task?.workSession){
+        const session=await store.session(task.workSession);
+        if(session.asyncCoordinator) args[6]={...args[6],hostDeliveryGate:new HostDeliveryGate(store,session,new AbortController().signal,new Redactor())};
+      }
+    }
+    return execute(...args);
+  };
+  if(owned){
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","synthetic-owner","unused","operator",0,Date.now(),0);
+    await employee.update(s=>{s.ownerId="owner";});
+  }
   const created = await employee.execute("", { action: "add", kind: "todo", text: "有疑问先在需求单联系创建人，确认后开发并验证" });
   return { store, runtime, employee, id: created.value.id };
 }
@@ -328,7 +346,7 @@ test("普通操作审批被拒绝时仍按原有规则取消", async () => {
 });
 
 test("部分交付走待批准通知，不能作为已完成发送", async () => {
-  const { store, employee, runtime, id } = await fixture();
+  const { store, employee, runtime, id } = await fixture(true);
   try {
     const chat = await employee.chat("owner");
     runtime.run = async () => {
@@ -348,7 +366,7 @@ test("部分交付走待批准通知，不能作为已完成发送", async () =>
 });
 
 test("澄清等待多次续做保留原任务、工作原则和外部回执，不重新提交", async () => {
-  const { store, employee, runtime, id } = await fixture();
+  const { store, employee, runtime, id } = await fixture(true);
   let phase = 0;
   try {
     await employee.control({ action: "settings", instruction: "需求有疑问时在原单联系创建人，多轮澄清后开发" });
@@ -1326,7 +1344,7 @@ test("群聊非归属用户任务保留记忆工具定义、拒绝记忆调用�
     });
     assert.equal(completed.value.status, undefined);
     const st = await employee.state();
-    assert.deepEqual(employee.task(st, id).memorySuggestions, []);
+    assert.deepEqual(employee.task(st, id).memorySuggestions ?? [], []);
     assert.equal(st.memories.length, 0);
   } finally { employee.close(); await store.close(); }
 });
@@ -1391,8 +1409,8 @@ test("记忆写入强制可信 origin/byUser、原则变更与手动审计触发
   } finally { employee.close(); await store.close(); }
 });
 
-test("run() 终态生命周期：完整任务只佐证明确反馈的记忆，异常恢复和无关失败不影响旁观记忆", async () => {
-  const { store, employee, runtime, id: seedId } = await fixture();
+test("run() 终态生命周期：宿主交付不自动语义佐证记忆，异常恢复和无关失败不影响旁观记忆", async () => {
+  const { store, employee, runtime, id: seedId } = await fixture(true);
   const scheduled: string[] = [];
   employee.setMemoryAuditor({
     scheduleEmployeeAudit: (employeeId: string) => { scheduled.push(employeeId); },
@@ -1453,19 +1471,24 @@ test("run() 终态生命周期：完整任务只佐证明确反馈的记忆，�
       await employee.execute(passive.value.id, { action: "complete", text: "核验通过", summary: "配置正常", deliverableRef: [] });
     });
     const afterPassive = await employee.state();
+    assert.equal(employee.task(afterPassive, passive.value.id).status,"done");
+    assert.equal(employee.task(afterPassive, passive.value.id).deliveryReviewStatus,"host_checked");
     assert(employee.task(afterPassive, passive.value.id).recalledMemoryIds.includes("mem-recalled-1"));
     assert.equal(afterPassive.memories.find(m => m.id === "mem-recalled-1")!.stats, undefined);
 
-    // Only explicit per-record feedback may earn corroboration on clean delivery.
+    // Explicit helpful feedback is not an independent semantic confirmation.
     const clean = await employee.execute("", { action: "add", kind: "todo", text: "核验测试环境网关地址 gw.internal.test 配置" });
     const cleanId = clean.value.id as string;
     await runTask(cleanId, async () => {
       await employee.execute(cleanId, { action: "memory_resolve", resolveAction: "feedback", signal: "helpful", id: "mem-recalled-1" });
       await employee.execute(cleanId, { action: "complete", text: "核验通过", summary: "配置正常", deliverableRef: [] });
     });
-    let mem = (await employee.state()).memories.find((m: any) => m.id === "mem-recalled-1") as unknown as MemoryRecord;
-    assert(mem.stats?.corroboratedTaskIds?.includes(cleanId), JSON.stringify(mem.stats));
-    assert.equal(mem.stats?.recalledCount, 1);
+    const afterClean=await employee.state();
+    assert.equal(employee.task(afterClean,cleanId).status,"done");
+    assert.equal(employee.task(afterClean,cleanId).deliveryReviewStatus,"host_checked");
+    let mem = afterClean.memories.find((m: any) => m.id === "mem-recalled-1") as unknown as MemoryRecord;
+    assert(!mem.stats?.corroboratedTaskIds?.includes(cleanId), JSON.stringify(mem.stats));
+    assert.equal(mem.stats?.recalledCount ?? 0, 0);
 
     // 2. Recovery task done -> MUST NOT corroborate recalled memory.
     const rec = await employee.execute("", { action: "add", kind: "todo", text: "再次核验测试环境网关地址 gw.internal.test" });
@@ -1518,7 +1541,7 @@ test("run() 终态生命周期：完整任务只佐证明确反馈的记忆，�
     const finalState = await employee.state();
     assert.equal(employee.task(finalState, failId).status, "waiting");
     const penalized = (finalState.memories as unknown as MemoryRecord[]).find((m) => m.id === "mem-recalled-1")!;
-    assert.equal(penalized.stats?.failureCount, 0);
+    assert.equal(penalized.stats?.failureCount ?? 0, 0);
     const tainted = (finalState.memories as unknown as MemoryRecord[]).find((m) => m.id === "mem-from-fail")!;
     assert(tainted.provenance?.tainted?.includes("task_failed"));
     assert(scheduled.includes(employee.employeeId));

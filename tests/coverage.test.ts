@@ -320,13 +320,7 @@ for (const interrupted of [false, true]) {
     const snapshots: any[] = [];
     if (interrupted) engine.employee.hasSlotContentionFor = () => true;
     engine.providers.chat = async (model, system, rows, defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-review") {
-        reviews++;
-        const input = fixturePacket(rows[0].text!);
-        snapshots.push(input);
-        return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts",
-          refs: [input.receipts[0].ref], missing: [] }) };
-      }
+      if (scene === "delivery-review") { throw Error("retired independent model audit invoked"); }
       if (model.selection === "p/light") {
         if (++main === 1) {
           assert.match(system, /同一范围只派一个/);
@@ -371,7 +365,7 @@ for (const interrupted of [false, true]) {
     assert.equal(views(), 10);
     assert.equal(main, interrupted ? 3 : 2);
     assert.equal(specialist, interrupted ? 14 : 12);
-    assert.equal(reviews, 1);
+    assert.equal(reviews, 0);
     const final = events.at(-1);
     if (interrupted) {
       assert.equal(events[0].verificationStatus, "unverified");
@@ -383,8 +377,9 @@ for (const interrupted of [false, true]) {
     assert.equal(final.evidence.coverage.verified, 10);
     assert.equal(final.evidence.coverage.reviewed, true);
     assert.equal(final.evidence.coverage.items, undefined);
-    assert.equal(snapshots[0].phases[0].coverage.review, reverse);
-    assert.equal(snapshots[0].receipts.flatMap((p: any) => p.covers).length, 10);
+    const brief=await loadTaskBrief(store,final.phaseSession);
+    assert.equal(brief.coverage?.review,reverse);
+    assert.equal(brief.coverage?.items.filter(item=>item.status==="verified").length,10);
     const read = (section: string) => executePhaseContextTool(store, root, { op: "read_phase", phaseSession: final.phaseSession, section });
     assert.equal((await read("result")).value.result, result);
     assert.equal((await read("evidence")).value.evidence.coverage.verified, 10);
@@ -641,12 +636,7 @@ test("one shared browser phase drains two lookups, publishes both original recei
   const result = "已实查两个模块的筛选项";
   const snapshots: any[] = [];
   engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
-    if (scene === "delivery-review") {
-      const input = fixturePacket(rows[0].text!);
-      snapshots.push(input);
-      return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: true, basis: "receipts",
-        refs: input.receipts.map((p: any) => p.ref), missing: [] }) };
-    }
+    if (scene === "delivery-review") { throw Error("retired independent model audit invoked"); }
     if (model.selection === "p/light") {
       switch (++main) {
         case 1: return record("plan", [1, 2].map(i => ({ id: "模块" + i, lookup: "检查模块" + i })));
@@ -696,16 +686,18 @@ test("one shared browser phase drains two lookups, publishes both original recei
   assert.equal(views(), 2);
   const inventory = (await loadTaskBrief(store, task.workSession!)).coverage!;
   assert.equal(inventory.items.length, 2);
-  assert.equal(snapshots[0].mainCoverage.verified, 2);
-  for (const { ref } of inventory.items) assert(ref && snapshots[0].receipts.some((r: any) => r.ref === ref));
+  assert.equal(inventory.items.filter(item=>item.status==="verified").length,2);
+  for (const { ref } of inventory.items) assert(ref);
 });
 
 test("one same-frame expert batch reuses current browser/UI/main originals and survives restart without redispatch", async t=>{
   const {engine,store}=await fixture(t);
   const {AsyncCoordinator}=await import("../server/core/async-coordinator");
-  const {DeliveryReview,receipts}=await import("../server/core/delivery-review");
+  const {receipts}=await import("../server/core/delivery-review");
+  const {HostDeliveryGate}=await import("../server/core/host-delivery-gate");
   const {recordPhaseInBrief}=await import("../server/core/phase-context");
   const {locateGaps}=await import("../server/core/review-gaps");
+  await store.save("employee","bot",{ownerId:"alice"});
   const root=await store.newSession({taskId:"evidence-v2",employeeId:"bot",ownerId:"alice",asyncCoordinator:true,
     phaseToolsFrozen:["browser_agent","ui_polish_agent"],scene:"lightweight",model:"p/light"});
   const task:Task={id:root.taskId!,workSession:root.id,status:"running",revision:1,text:"核实结算单位和布局条件",
@@ -750,15 +742,9 @@ test("one same-frame expert batch reuses current browser/UI/main originals and s
     {id:"footer",status:"verified",evidence:"original ledger footer",ref:mainRef}
   ],review:"核对当前要求"});
   assert(coverage.items.every(item=>item.ref&&item.receiptDigest));
-  let audits=0;
-  const review=new DeliveryReview(store,root,signal,async input=>{
-    audits++;const packet=fixturePacket(input);
-    assert.equal(packet.mainCoverage.verified,3);
-    for(const ref of [browserRef,uiRef,mainRef]) assert(packet.receipts.some((r:any)=>r.ref===ref));
-    return fixtureReview(input,{passed:true,basis:"receipts",refs:[browserRef,uiRef,mainRef],missing:[]});
-  },new Redactor(),"audit");
+  const review=new HostDeliveryGate(store, root, signal, new Redactor());
   const outcome=await review.check(task,await store.messages(root.id),{body:"核实原表、布局和页脚",summary:"已查原表",evidence:[browserRef,uiRef,mainRef].join(" "),files:[],waived:[]});
-  assert(outcome.passed,JSON.stringify(outcome));assert.equal(audits,1);
+  assert("hostChecked" in outcome,JSON.stringify(outcome));
   const raw=new Map(),proof=receipts(await store.messages(browser.id),browser.id,0,raw,[]).filter(p=>p.ref===browserRef);
   const gaps=["核实「settlement currency label」的单位","核实「settlement effective date」的日期"];
   const list=locateGaps(root.id,gaps,gaps.join("\n"),proof,raw,new Redactor(),[],new Map([[browser.id,w.id]]));
@@ -804,7 +790,8 @@ test("one same-frame expert batch reuses current browser/UI/main originals and s
 test("frame evidence rejects same-owner same-task experts from another viewer, group or source, before model review",async t=>{
   const {engine,store}=await fixture(t);
   const {frameEvidenceSources,recordPhaseInBrief}=await import("../server/core/phase-context");
-  const {DeliveryReview}=await import("../server/core/delivery-review");
+  const {HostDeliveryGate}=await import("../server/core/host-delivery-gate");
+  await store.save("employee","shared-bot",{ownerId:"alice"});
   const root=await store.newSession({ownerId:"alice",employeeId:"shared-bot",taskId:"shared-task",
     groupId:"room",taskGroupId:"room-thread",botUserId:"viewer-a",asyncCoordinator:true});
   const task:Task={id:root.taskId!,workSession:root.id,status:"running",createdAt:1,cwd:root.cwd,
@@ -831,10 +818,9 @@ test("frame evidence rejects same-owner same-task experts from another viewer, g
   for(const ref of sources.slice(1).map(id=>id+"#1"))
     await assert.rejects(mainCoverage(store,root,task,{items:[{id:"blocked",status:"verified",ref,evidence:"private synthetic observation"}]}));
   await mainCoverage(store,root,task,{items:[{id:"allowed",status:"verified",ref:sources[0]+"#1",evidence:"private synthetic observation 0"}],review:"检查"});
-  let calls=0;
-  const review=new DeliveryReview(store,root,new AbortController().signal,async()=>{calls++;throw Error("foreign receipt reached auditor");},new Redactor(),"audit");
+  const review=new HostDeliveryGate(store, root, new AbortController().signal, new Redactor());
   const result=await review.check(task,await store.messages(root.id),{summary:"已查",body:"已查",evidence:sources[1]+"#1",files:[],waived:[]});
-  assert(!result.passed);assert.equal(calls,0);assert.match(result.missing.join(" "),/缺少可核实的本轮专家会话/);
+  assert("missing" in result);assert.match(result.missing.join(" "),/缺少可核实的本轮专家会话/);
   // Genuine old unshared records with phaseParent and legacy brief metadata remain usable.
   const legacy=await store.newSession({ownerId:"alice",employeeId:"private-bot",taskId:"legacy-task",asyncCoordinator:true});
   const child=await store.newSession({ownerId:legacy.ownerId,employeeId:legacy.employeeId,taskId:legacy.taskId,

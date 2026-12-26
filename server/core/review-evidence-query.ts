@@ -9,7 +9,7 @@ const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
 export type EvidencePage={start:number;result:string;next?:number;rangeHash:string;sourceHash:string;sourceChars:number;sourceCoverage?:"host_received_partial"|"host_received_complete"};
 export type EvidenceUnavailable={unavailable:"not_captured"|"sensitive_omitted"|"archive_unavailable"|"out_of_scope";sourceChars?:number};
 export type QueryPage=EvidencePage|EvidenceUnavailable;
-function oldPreview(text:string){
+export function isLegacyEvidencePreview(text:string){
   // Legacy host-governed results lack immutable full-result identity.
   // Recognize the exact host notices/fields, never infer a path grant or
   // accidentally classify ordinary prose mentioning an archive as compacted.
@@ -96,7 +96,7 @@ export class ReviewEvidenceCatalog {
     let v=this.texts.get(p.ref);
     if(!v){
       const text=this.redact.text(this.raw.get(p)??p.result);
-      v={text,digest:hash(text),preview:oldPreview(text)};
+      v={text,digest:hash(text),preview:isLegacyEvidencePreview(text)};
       this.texts.set(p.ref,v);
     }
     return v;

@@ -1,6 +1,6 @@
 import { conversationArtifacts } from "../server/core/conversation-artifacts";
 import { checkpointFor, conversationHint, conversationIndex, conversationTip } from "../server/core/delivery-checkpoint";
-import { DeliveryReview } from "../server/core/delivery-review";
+import { HostDeliveryGate } from "../server/core/host-delivery-gate";
 import { Redactor } from "../server/core/util";
 import { groupTasksByChain } from "../shared/task-chain";
 import { conversationGroups } from "../web/src/conversation.js";
@@ -56,11 +56,8 @@ async function fixture(t: TestContext) {
   let turn = 0;
   engine.providers.chat = async (model, system, rows, defs, _signal, _emit, id, key) => {
     if (model.selection === "p/review") {
-      const raw = rows[0].text!;
-      const payload = fixturePacket(raw);
-      audits.push(payload);
-      const refs = payload.receipts.filter((r: any) => r.ok).map((r: any) => r.ref);
-      return { role: "assistant", text: fixtureReview(raw, { passed: true, basis: refs.length ? "receipts" : "answer", refs, missing: [] }) };
+      audits.push(model.selection);
+      throw Error("retired independent audit invoked");
     }
     calls.push({ id: id!, system, defs: JSON.stringify(defs), rows, key });
     if (++turn > 18) throw Error("unexpected loop");
@@ -89,10 +86,10 @@ test("linear deliveries keep the model prefix, isolated receipts and an immutabl
   assert.deepEqual(c.rows.slice(0, b.rows.length), b.rows);
   assert.match(b.rows.at(-1)!.text!, /继续对话/);
   assert.doesNotMatch(b.rows.at(-1)!.text!, /直接前置交付任务/);
-  assert.equal(audits.length, 3);
-  assert.ok(audits[0].receipts.length);
-  assert.equal(audits[1].receipts.length, 0);
-  assert.equal(audits[2].receipts.length, 0);
+  assert.equal(audits.length, 0);
+  assert(first.hostAcceptance?.facts.some(f=>f.proofRef));
+  assert(!second.hostAcceptance?.facts.some(f=>f.proofRef));
+  assert(!third.hostAcceptance?.facts.some(f=>f.proofRef));
   assert.deepEqual(await store.messages(first.workSession!), before);
   assert.doesNotMatch((await inspectTaskContext(store, first, { section: "transcript" })).text, /迁移建议/);
   const own = await store.messages(second.workSession!);
@@ -167,7 +164,7 @@ test("late host messages cannot move the checkpoint; only working notes carry ov
   const id = first.workSession!;
   const snapshot = (await store.messages(id)).at(-1)!;
   assert.equal(first.deliveredThroughSeq, snapshot.seq);
-  assert.equal(snapshot.text, first.summary);
+  assert(snapshot.text?.startsWith(first.summary));
   const late = await store.append(id, { role: "user", backgroundReceipt: true, text: "late-receipt" });
   await store.save(TASK_BRIEF_KIND, id, {
     parentSession: id, taskId: first.id, updatedAt: first.finishedAt,
@@ -203,17 +200,11 @@ test("a positive audit naming the previous delivery's real receipt cannot pass a
   const child = await run("整理已有说明", root.id);
   const read = (await store.messages(root.workSession!)).find(m => m.name === "read")!;
   const session = await store.session(child.workSession!);
-  let inspected = false;
-  const review = new DeliveryReview(store, session, new AbortController().signal, async input => {
-    inspected = true;
-    assert.ok(!input.trimStart().startsWith("{"), "new child uses the compact audit packet");
-    assert.deepEqual(fixturePacket(input).receipts, []);
-    return fixtureReview(input, { passed: true, basis: "receipts", refs: ["main#" + read.seq], missing: [] });
-  }, new Redactor());
-  const result = await review.check({ ...child, text: "重新读取并验证", status: "running" },
-    await (await Context.open(store, session.id)).messages(), { evidence: "已经重新读取", summary: "成功", body: "", files: [], waived: [] });
-  assert.ok(inspected);
-  assert.ok(!result.passed);
+  const gate = new HostDeliveryGate(store, session, new AbortController().signal, new Redactor());
+  const result = await gate.check({ ...child, text: "重新读取并验证", status: "running" },
+    await (await Context.open(store, session.id)).messages(), { evidence: "main#" + read.seq, summary: "成功", body: "", files: [], waived: [] });
+  assert("missing" in result);
+  assert(result.missing.some(s=>s.includes("回执")));
 });
 
 test("DM follows a unique conversation, respects explicit references and preserves branches", async t => {
@@ -283,7 +274,7 @@ test("follow-ups leave old deliveries immutable and keep mixed task chains acces
   const session = await store.session(next.workSession!);
   assert.ok(next.continuousDelivery && session.asyncCoordinator && session.checkpointSeq);
   assert.equal(conversationTip(second, [...tasks, next]).id, next.id);
-  assert.equal(audits.length, 3);
+  assert.equal(audits.length, 0);
   const request = (id: string) => calls.find(c => c.id === id)!;
   assert.equal(request(next.workSession!).defs, request(first.workSession!).defs);
   assert.equal(request(next.workSession!).system, request(first.workSession!).system);

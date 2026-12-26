@@ -6,7 +6,6 @@ import { receiptDigest } from "./coverage";
 import type { Message, Session } from "./store";
 import type { Task } from "./employee";
 import type { Proof } from "./delivery-review";
-import type { ReviewEvidenceCatalog } from "./review-evidence-query";
 
 export const CAUSAL_CHAIN_VERSION = "causal-index-v1";
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -21,8 +20,9 @@ type Event = {
   invalidatedBy?: string; coverage?: string[];
 };
 type Candidate = { node: Event; seq: number; workspace?: string };
+type CausalCatalogue = {canQuery(p:Proof):boolean;describe(p:Proof):{completeness:string}};
 type Ledger = { frame: { revision: number; boundary: number; planRevision: number; checkpoint: number; scope: string; proposal: string };
-  events: Event[]; byRef: Map<string, Proof>; catalog: ReviewEvidenceCatalog };
+  events: Event[]; byRef: Map<string, Proof>; catalog: CausalCatalogue };
 const passive = new Set(["read", "glob", "grep", "ls", "list_files", "polaris", "workspace_probe", "browser_view"]);
 const bookkeeping = new Set(["task_progress", "task_brief", "task_complete", "task_ask_user", "task_wait", "context_budget", "acp_status", "memory_search", "coverage"]);
 const excluded = (r: Readonly<Message>) => !!(r.retiredContextReceipt || r.historicalRead || r.privateResultRef || r.skillReplayHash || r.codingGate);
@@ -64,7 +64,7 @@ function browserTarget(s: Session, row: Readonly<Message>, issue: Issued) {
 /** Pure read-only reconstruction from already durable, frame-filtered host rows.
  * It performs no tool invocation, file read, evidence capture, or acceptance. */
 export function buildCausalLedger(root: Session, task: Task, boundary: number, proposal: string, retirement: string | undefined,
-    sources: readonly Source[], proofs: readonly Proof[], catalog: ReviewEvidenceCatalog, checks: readonly Check[]): Ledger {
+    sources: readonly Source[], proofs: readonly Proof[], catalog: CausalCatalogue, checks: readonly Check[]): Ledger {
   const byRef = new Map(proofs.map(p => [p.ref, p]));
   const frame = { revision: task.revision || 0, boundary, planRevision: task.planRevision || 0, checkpoint: root.checkpointSeq || 0,
     scope: hash([CAUSAL_CHAIN_VERSION, root.id, root.taskId, root.employeeId, root.ownerId, root.groupId, root.taskGroupId,

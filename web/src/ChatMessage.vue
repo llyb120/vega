@@ -1,5 +1,8 @@
 <script setup vapor>
-import { ordinaryDeliveryBody } from "../../shared/delivery-receipt-marker";
+import { displayDeliveryReviewLabel, displayDeliveryReviewReason } from "../../shared/delivery-review-mode";
+import { displayDeliveryVersionStatusLabel } from "../../shared/delivery-version-history";
+import HostAcceptancePanel from "./HostAcceptancePanel.vue";
+import { ordinaryDeliveryBody, deliveryMarkerHeading } from "../../shared/delivery-receipt-marker";
 import { finalChatNoticeBody } from "../../shared/chat-version-cards";
 import { availableChatStickerImage } from "../../shared/employee-stickers";
 import { stepOutputTitle } from "../../shared/step-output.js";
@@ -139,6 +142,7 @@ const deliveryLabel = (id, status) => {
   const partial = props.message.deliveryQuality === "partial" || receipt.value?.partial;
   const review = props.message.deliveryReviewStatus || props.message.deliveryVersion?.status;
   if (["skipped_by_setting", "skipped_low_risk"].includes(review)) return (partial ? "部分交付" : "已交付") + "·未复核";
+  if (["host_checked", "host_partial"].includes(review)) return (partial ? "部分交付" : "已交付") + (props.message.deliveryVersion?.hostAcceptance ? "" : " · 未进行语义复核");
   if (review === "program_validated") return (partial ? "部分交付" : "已交付") + "·程序校验";
   return partial ? "部分交付" : taskLabel(status);
 };
@@ -157,7 +161,9 @@ const bodyText = computed(() => {
   // for exports, other clients and bubbles shown without their task card.
   if (m.taskNoticeId && m.deliveryQuality && !m.displayText && footerTasks.value.length === 1 &&
       statusOf(footerTasks.value[0]) === "done") {
-    const heading = (m.deliveryQuality === "partial" ? "部分交付" : "已交付") + (m.deliveryReviewStatus === "skipped_by_setting" ? "·未复核" : "");
+    const heading = ["host_checked","host_partial"].includes(m.deliveryReviewStatus)
+      ? deliveryMarkerHeading(m.deliveryQuality, m.deliveryReviewStatus)
+      : (m.deliveryQuality === "partial" ? "部分交付" : "已交付") + (m.deliveryReviewStatus === "skipped_by_setting" ? "·未复核" : "");
     const marker = "\n\n**" + heading + "**";
     if (text === marker.trim()) text = "";
     else if (text?.endsWith(marker)) text = text.slice(0, -marker.length);
@@ -215,17 +221,17 @@ const activeVersionStatusText = computed(() => {
   const version = activeVersion.value;
   if (!version) return "";
   if(requirementCard.value) return currentVersionVisible.value ? "最新版" : "历史版本";
-  if (pendingReviewCard.value) return deliveryReviewLabel("pending_review");
+  if (pendingReviewCard.value) return displayDeliveryReviewLabel("pending_review");
   if (!activeReviewSettled.value && deliveryReviewReasonText(version.deliveryReviewReason)) {
     if (version.status === "gaps") return deliveryReviewLabel("review_gaps");
     if (version.status === "unavailable") return deliveryReviewLabel("review_unavailable");
   }
-  return deliveryVersionStatusLabel(version.status, activeReviewSettled.value);
+  return displayDeliveryVersionStatusLabel(version, activeReviewSettled.value);
 });
 const reviewState = computed(() => requirementCard.value ? undefined : isHistoryVersionCard.value
   ? pendingReviewCard.value ? "pending_review" : activeVersion.value?.status === "gaps" ? "review_gaps" : activeVersion.value?.status === "unavailable" ? "review_unavailable" : activeVersion.value?.status
   : props.message.deliveryReviewStatus || props.message.deliveryVersion?.status);
-const reviewReason = computed(() => requirementCard.value ? "" : deliveryReviewReasonText(isHistoryVersionCard.value
+const reviewReason = computed(() => requirementCard.value ? "" : displayDeliveryReviewReason(isHistoryVersionCard.value
   ? activeVersion.value?.deliveryReviewReason || (pendingReviewCard.value && currentVersionVisible.value ? props.message.deliveryReviewReason : undefined)
   : props.message.deliveryVersion?.deliveryReviewReason || props.message.deliveryReviewReason));
 const activeVersionStatusTone = computed(() => requirementCard.value ? "info" : (activeVersion.value ? deliveryVersionStatusTone(activeVersion.value.status, activeReviewSettled.value) : "neutral"));
@@ -582,7 +588,7 @@ const canReviewDraft = computed(() => {
 const draftVersion = computed(() => {
   if (!versionLink.value) return;
   const version = isHistoryVersionCard.value ? activeVersion.value : props.message.deliveryVersion;
-  if (version && (!currentVersionVisible.value || !["final","accepted","unverified","skipped_by_setting"].includes(version.status))) return version;
+  if (version && (!currentVersionVisible.value || !isFinalDeliveryVersionStatus(version.status))) return version;
 });
 const offered = computed(() => {
   const t = linkedTask.value, v = activeInterimVersion.value;
@@ -875,9 +881,10 @@ onBeforeUnmount(() => {
             </button>
             <MessageText v-if="versionReceiptParts.tail" :text="versionReceiptParts.tail" :verification-media="historyVideoAssets" :archive-base="archiveBase" :report="true" :annotate-image="canReviewReport ? openReport : undefined" />
           </div>
+          <HostAcceptancePanel v-if="activeVersion?.hostAcceptance && !requirementCard" :acceptance="activeVersion.hostAcceptance" :hide-semantic="activeVersion.hostAcceptance.kind !== 'host_gaps'" compact />
         </div>
         <template v-else-if="bodyText">
-          <p v-if="deliveryReviewLabel(reviewState) && reviewState !== 'skipped_by_setting'" class="chat-review-state" role="note">{{ deliveryReviewLabel(reviewState) }}<small v-if="reviewReason">{{ reviewReason }}</small></p>
+          <p v-if="displayDeliveryReviewLabel(reviewState) && !['skipped_by_setting','host_checked','host_partial','host_gaps'].includes(reviewState)" class="chat-review-state" role="note">{{ displayDeliveryReviewLabel(reviewState) }}<small v-if="reviewReason">{{ reviewReason }}</small></p>
           <div :class="['chat-reply-fold', { collapsed: longReply && !replyExpanded }]">
             <MessageText :annotate-image="canReviewReport ? openReport : undefined" :text="receiptParts.lead" :verification-media="bodyVideoAssets" :report="!!(message.delivery || archiveRow?.delivery)" :streaming="message.streaming" :archive-base="archiveBase" />
           </div>
@@ -885,6 +892,8 @@ onBeforeUnmount(() => {
             {{ replyExpanded ? "收起正文" : `展开正文 · ${receiptParts.lead.length} 字符` }}
           </button>
           <MessageText v-if="receiptParts.tail" :text="receiptParts.tail" :verification-media="bodyVideoAssets" :report="true" :archive-base="archiveBase" />
+          <HostAcceptancePanel v-if="message.deliveryVersion?.hostAcceptance" :acceptance="message.deliveryVersion.hostAcceptance" compact />
+          <p v-else-if="['host_checked','host_partial','host_gaps'].includes(reviewState) && !footerTasks.length" class="chat-review-state" role="note">{{ displayDeliveryReviewLabel(reviewState) }}</p>
         </template>
         <div v-if="archiveRow?.tasks?.length" class="chat-bubble-links">
           <span v-for="task in archiveRow.tasks" :key="task.id" class="archived-task">
@@ -907,7 +916,7 @@ onBeforeUnmount(() => {
         <TaskAssistCard v-if="choiceTask" :key="message.taskNoticeId" :task="choiceTask" compact question-shown bind-question :archive-base="archiveBase"
           :busy="answering" @submit="answerChoice" @open-settings="emit('task', choiceTask.id)" />
         <p v-if="choiceTask && choiceError" class="chat-export-error" role="alert">{{ choiceError }}</p>
-        <button v-if="canReviewDraft" type="button" class="chat-bubble-link" @click="emit('task', linkedTaskId)">人工审核并完成</button>
+        <button v-if="canReviewDraft" type="button" class="chat-bubble-link" @click="emit('task', linkedTaskId)">查看原稿并重新校验</button>
         <button v-if="offered" type="button" class="chat-bubble-link" :disabled="acceptingInterim" @click="acceptInterim">接受这版并停止补证</button>
         <p v-if="interimError" class="chat-export-error" role="alert">{{ interimError }}</p>
         <div v-if="hasBubbleLinks" class="chat-bubble-links">

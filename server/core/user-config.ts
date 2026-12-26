@@ -14,6 +14,7 @@ import {
   isPersonalAllowedProtocol,
   isPersonalBlockedPreset,
   isSchedulerSceneKey,
+  isRetiredDeliveryReviewScene,
   isUserScopedSelection,
   stripUserPrefix,
   type AdminSceneReady,
@@ -382,8 +383,6 @@ export function computeAdminSceneReady(systemConfig: Config): AdminSceneReady {
     scheduler_main: sceneAvailable(systemConfig, "scheduler_main"),
     planner: sceneAvailable(systemConfig, "planner"),
     verifier: sceneAvailable(systemConfig, "verifier"),
-    audit: sceneAvailable(systemConfig, "audit"),
-    audit_backup: sceneAvailable(systemConfig, "audit_backup"),
   };
 }
 
@@ -646,14 +645,12 @@ export async function resolveEffectiveConfig(
     scheduler_main: "inherit",
     planner: "inherit",
     verifier: "inherit",
-    audit: "inherit",
-    audit_backup: "inherit",
   };
   if (!userId || !userConfig || userConfig.reuseAdmin) {
     return {
       ...systemConfig,
       provider: sysProviders,
-      scenes: clone(systemConfig.scenes || {}),
+      scenes: clone(Object.fromEntries(Object.entries(systemConfig.scenes || {}).filter(([key]) => !isRetiredDeliveryReviewScene(key)))),
       _userId: userId,
       _systemProviders: sysProviders,
       _userProviders: {},

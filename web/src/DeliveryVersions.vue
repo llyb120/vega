@@ -10,6 +10,9 @@ import DraftReportActions from "./DraftReportActions.vue";
 import { deliveryVersionPath } from "./export-meta.js";
 import { filesArchiveBase } from "./markdown.js";
 import MessageText from "./MessageText.vue";
+import HostAcceptancePanel from "./HostAcceptancePanel.vue";
+import { displayDeliveryReviewReason, displayDeliveryReviewLabel } from "../../shared/delivery-review-mode";
+import { displayDeliveryVersionStatusLabel } from "../../shared/delivery-version-history";
 import { versionVerificationAssets } from "./verification-media.js";
 
 const VIEW_PREF_KEY = "vega:delivery-version-view";
@@ -44,17 +47,18 @@ const props = defineProps({
   taskId: String, title: String, csrf: String, employeeId: String, groupId: String, api: Function, versions: Array, targetVersion: String, targetTick: Number, inline: Boolean,
 });
 const statusLabels = {
-  reviewing: "复核中", draft: "待交付", preview: "已核实的编码阶段摘录", gaps: "复核未通过 · 待补证", unavailable: "复核未完成", partial: "阶段稿待确认",
+  reviewing: "历史复核已停用 · 原稿未验收", draft: "待交付", preview: "已核实的编码阶段摘录", gaps: "复核未通过 · 待补证", unavailable: "复核未完成", partial: "阶段稿待确认",
   program_validated: "程序校验 · 未调用 AI 复核", skipped_low_risk: "低风险 · 未进行 AI 复核",
   skipped_by_setting: "已交付·未复核", accepted: "已部分交付", unverified: "已部分交付 · 未复核",
 };
 const versionStatusLabel = version => {
+  if (version.hostAcceptance || ["host_checked","host_partial","reviewing"].includes(version.status)) return displayDeliveryVersionStatusLabel(version);
   if (deliveryReviewReasonText(version.deliveryReviewReason)) {
     if (version.status === "unavailable") return deliveryReviewLabel("review_unavailable");
     if (version.status === "gaps") return deliveryReviewLabel("review_gaps");
-    if (version.status === "reviewing" && version.deliveryReviewReason.includes("private_provisional")) return deliveryReviewLabel("pending_review");
+    if (version.status === "reviewing" && version.deliveryReviewReason.includes("private_provisional")) return displayDeliveryReviewLabel("pending_review");
   }
-  return statusLabels[version.status] || "复核状态未知";
+  return statusLabels[version.status] || "历史状态未知";
 };
 const rows = computed(() => deliveryRevisionRows(props.versions || []));
 const panelId = useId(), section = ref(null);
@@ -152,7 +156,7 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
           </div>
           <div class="version-meta"><time v-if="row.version.at">{{ shortTime(row.version.at) }}</time><span v-if="deliveryRevisionSize(row.version)">{{ deliveryRevisionSize(row.version) }}</span></div>
         </div>
-        <p v-if="deliveryReviewReasonText(row.version.deliveryReviewReason)" class="version-review-reason">{{ deliveryReviewReasonText(row.version.deliveryReviewReason) }}</p>
+        <p v-if="displayDeliveryReviewReason(row.version.deliveryReviewReason)" class="version-review-reason">{{ displayDeliveryReviewReason(row.version.deliveryReviewReason) }}</p>
         <div class="version-actions">
           <button type="button" class="sm" :aria-expanded="expanded(row.version.id, 'body')" :aria-controls="expanded(row.version.id, 'body') ? panelId : undefined" @click="toggle(row, 'body')">
             {{ expanded(row.version.id, 'body') ? '收起正文' : '查看正文' }}
@@ -172,6 +176,7 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
           <p v-if="error" class="notice error" role="alert">{{ error }} <button class="link" type="button" @click="load(row, selection.mode)">重试</button></p>
           <p v-else-if="!result" class="notice" role="status">正在读取版本…</p>
           <template v-else-if="selection.mode === 'body'">
+            <HostAcceptancePanel v-if="result.hostAcceptance" :acceptance="result.hostAcceptance" :version-id="row.version.id" :employee-id="employeeId" :task-id="taskId" :group-id="groupId" :api="api" />
             <details v-if="result.missing?.length" class="review-gaps" open>
               <summary>待核查 {{ result.missing.length }} 项</summary>
               <ol><li v-for="(gap, i) in result.missing" :key="i">{{ gap }}</li></ol>
@@ -188,7 +193,7 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
             <p v-else class="notice">本版正文为空。</p>
             <div v-if="result.files?.length" class="draft-files">
               <h4>版本附件</h4>
-              <p v-if="['reviewing', 'gaps', 'unavailable', 'unverified', 'program_validated', 'skipped_low_risk', 'skipped_by_setting'].includes(row.version.status)" class="file-caution">本版尚未通过完整复核，使用附件前请核对内容。</p>
+              <p v-if="['reviewing', 'gaps', 'unavailable', 'unverified', 'program_validated', 'skipped_low_risk', 'skipped_by_setting', 'host_checked', 'host_partial'].includes(row.version.status) || row.version.hostAcceptance?.semantic === 'not_performed'" class="file-caution">本版未完成独立语义复核，使用附件前请核对内容。</p>
               <a v-for="(file, index) in result.files" :key="index" :href="'/api' + versionPath(row.version.id) + '/files/' + index" :download="file.name">
                 <Icon name="download" :size="14" /><span>{{ file.name }}</span><small>{{ formatBytes(file.size) }}</small>
               </a>

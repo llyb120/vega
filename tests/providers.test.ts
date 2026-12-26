@@ -1356,7 +1356,7 @@ test("OpenDesign catalog revision preserves other identities and user cache isol
   assert.notEqual(newAlice, newBob);
 });
 
-test("review telemetry reports the actual model and context allowance even on a length stop", async () => {
+test("length errors remain classified across model context windows without retired review telemetry", async () => {
   const response = JSON.stringify({ choices: [{ finish_reason: "length", message: { role: "assistant", content: "" } }],
     usage: { completion_tokens: 32000 } });
   const base = model("openai-completions", await http(response, "application/json"));
@@ -1364,40 +1364,33 @@ test("review telemetry reports the actual model and context allowance even on a 
     const m = { ...base, maxOutputTokens: 32000, contextWindow };
     const events = new Map<string, unknown>();
     await assert.rejects(new Providers().chat(m, "sys", [{ role: "user", text: "check" }], [], AbortSignal.timeout(5000),
-      (k, v) => { events.set(k, v); }, "", "audit:k", false, undefined, "delivery-review"),
-      (e: any) => e.kind === "length");
-    const limit = Number(events.get("review_budget"));
-    if (contextWindow === 128000) assert.equal(limit, 32000);
-    else assert(limit > 0 && limit < contextWindow - 256);
-    assert.equal(events.get("review_usage"), 32000);
-    assert.equal(events.get("review_finish"), "length");
+      (k,v)=>{events.set(k,v);}, "", "ordinary:k", false, undefined, "lightweight"),
+      (e:any)=>e.kind==="length");
+    assert(![...events.keys()].some(key=>key.startsWith("review_")));
   }
 });
-
-test("audit metadata survives rejected streams without turning missing usage into zero", async () => {
-  const cases: [string, any[], string, number | undefined, string][] = [
+test("ordinary empty and length errors remain classified across three streaming protocols", async () => {
+  const cases: [string, any[], string][] = [
     ["openai-completions", [
       { choices: [{ delta: { reasoning_content: "private" }, finish_reason: "stop" }] },
       { choices: [], usage: { completion_tokens: 1024 } },
-    ], "stop", 1024, "empty"],
+    ], "empty"],
     ["anthropic-messages", [
       { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 0 } },
       { type: "message_stop" },
-    ], "end_turn", 0, "empty"],
+    ], "empty"],
     ["openai-responses", [
       { type: "response.incomplete", response: { incomplete_details: { reason: "max_output_tokens" }, usage: { output_tokens: 256 } } },
-    ], "max_output_tokens", 256, "length"],
+    ], "length"],
     ["openai-completions", [
       { choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 100 } },
-    ], "stop", undefined, "empty"],
+    ], "empty"],
   ];
-  for (const [api, frames, reason, output, kind] of cases) {
-    const stream = frames.map(frame => "data: " + JSON.stringify(frame) + "\n\n").join("") + "data: [DONE]\n\n";
-    const m = model(api, await http(stream));
-    const events = new Map<string, unknown>();
-    await assert.rejects(new Providers().chat(m, "sys", [{ role: "user", text: "audit" }], [], AbortSignal.timeout(5000),
-      (k, v) => { events.set(k, v); }, "", "audit:k", false, undefined, "delivery-review"), (e: any) => e.kind === kind);
-    assert.equal(events.get("review_finish"), reason);
-    assert.equal(events.get("review_usage"), output);
+  for (const [api,frames,kind] of cases) {
+    const stream=frames.map(frame=>"data: "+JSON.stringify(frame)+"\n\n").join("")+"data: [DONE]\n\n";
+    const m=model(api,await http(stream)),events=new Map<string,unknown>();
+    await assert.rejects(new Providers().chat(m,"sys",[{role:"user",text:"check"}],[],AbortSignal.timeout(5000),
+      (k,v)=>{events.set(k,v);},"","ordinary:k",false,undefined,"lightweight"),(e:any)=>e.kind===kind);
+    assert(![...events.keys()].some(key=>key.startsWith("review_")));
   }
 });

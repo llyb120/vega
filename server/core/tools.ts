@@ -155,6 +155,7 @@ import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, che
 import type { Session, Call, Message } from "./store";
 import { resolveAnnotationRegion } from "./artifact-annotations";
 import { activeBlockingGate, ended, type Task, type TaskGroup } from "./employee";
+import { ensureTaskRequirementSet, recordRequirementAttachmentChange, requirementView } from "./task-requirements";
 import type { Engine, BatchYieldCoordinator } from "./engine";
 import { APPUSE_RULES, CHROME_GATE_RULE, chromeRules, NORMAL_SESSION_EMPLOYEE_RULES, GUEST_RULES, OWNER_RULES } from "./prompt";
 import { appuseTools, appuseArguments, appuseResult, APPUSE_TOOLS, normalizeDesktopAction } from "./appuse-tools";
@@ -412,7 +413,7 @@ export function markdownHasInternalImages(name: string, data: Buffer): boolean {
 }
 import type { Config, Model } from "./config";
 import type { Tool } from "./provider";
-import { type DeliveryReview } from "./delivery-review";
+import type { HostDeliveryGate } from "./host-delivery-gate";
 import { REVIEW_RETRY_KIND, type ReviewRetryPointer } from "./delivery-versions";
 import { ROLES } from "./task-advisors";
 import { MAIN_OWNS_CODING, SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
@@ -586,12 +587,9 @@ export class Tools {
   coordinator?: AsyncCoordinator;
   gapReviewOnly=false;
   codingGate?: CodingAdviserGate;
-  deliveryReview?: DeliveryReview;
+  hostDeliveryGate?: HostDeliveryGate;
   /** Frozen at the start of the current completion batch, before the coding gate. */
-  deliveryReviewEnabled?: boolean;
-  deliveryReviewMode?: import("../../shared/delivery-review-mode").DeliveryReviewMode;
-  experimentalCausalChain?: true;
-  deliveryReviewAttemptId?: string;
+  deliveryAttemptId?: string;
   alignmentRevision?: number;
   queryFrameKey?: string;
   batchYield?: BatchYieldCoordinator;
@@ -1883,6 +1881,24 @@ export class Tools {
         : "凭据原文不提供，已写成本轮专用 0600 临时文件（本轮结束自动删除）。请在命令/脚本中直接读取或解析该文件（不要用 source / `.` 执行），不要打印其内容到输出，也不要写入记忆或压缩摘要。",
     };
   }
+  /** Read the user's exact current fixed scope only for the authorized main task.
+   * This data is guidance, not a new claim or tool permission. Historical credentials
+   * are guarded before any projection enters persisted model context. */
+  async fixedRequirementView(task?: Task, offset = 0, limit = 16) {
+    if (!this.session.asyncCoordinator || this.session.phaseRole || !this.session.taskId ||
+        !this.session.employeeId || typeof this.engine.employeeFor !== "function") return undefined;
+    try {
+      const current = task ?? await (await this.engine.employeeFor(this.session)).findTask(this.session.taskId);
+      if (!current || current.id !== this.session.taskId || current.workSession !== this.session.id) return;
+      const set = await ensureTaskRequirementSet(this.engine.store, this.session, current);
+      if (!set?.items.length) return;
+      let view = requirementView(set, offset, limit);
+      for (const guard of [await this.sessionVaultRedactor(true), this.engine.redactors.get(this.session.id)])
+        if (guard && view) view = guard.value(view);
+      return view;
+    } catch { return undefined; } // The mandatory gate still validates or refuses stale/unavailable scope.
+  }
+
   /** Build an in-memory Redactor from any vault entries previously fetched via vault_get in this session (catches cross-turn/cross-cycle leaks in compress). */
   private async sessionVaultRedactor(strict = false, sourceIds?: readonly string[]): Promise<Redactor | undefined> {
     if (!this.session.employeeId) return undefined;
@@ -2131,7 +2147,7 @@ export class Tools {
       } else result = await this.employee(internal, call.name, rest,call.id);
       // A structured refusal is still an unsuccessful tool call. Keep its recovery
       // instructions in the transcript and let the loop guard see the failure.
-      if (this.deliveryReview && result.value?.ok === false &&
+      if (this.hostDeliveryGate && result.value?.ok === false &&
           ((call.name === "task_complete" && ["delivery_evidence_missing", "delivery_reply_too_long", "delivery_review_unavailable"].includes(result.value.code)) ||
             (call.name === "task_ask_user" && result.value.code === "partial_scope_missing")))
         return { ...result, error: true };
@@ -2677,7 +2693,8 @@ export class Tools {
         // only quote the authorized input but a credential can be registered meanwhile.
         for(const guard of [this.engine.redactors.get(rootId),this.engine.redactors.get(this.session.id)])
           if(guard)issueNotes=guard.value(issueNotes);
-        const recorded = matchedSources.length ? {matchedSources} : {};
+        const fixedRequirements = main && reading ? await this.fixedRequirementView(undefined, offset, 16) : undefined;
+        const recorded = { ...(matchedSources.length ? {matchedSources} : {}), ...(fixedRequirements ? {fixedRequirements} : {}) };
         // A partial or blocked inventory stays open. Only a complete, cited inventory can end this phase.
         if (finish && !checkCoverage(summary).length)
           return { stop: true, value: { ...summary, revision: state.revision, ...recorded, coverageFinished: true } };
@@ -3033,7 +3050,7 @@ export class Tools {
         assert(info.size <= ATTACHMENT_BYTES, "单个交付产物文件不能超过 25MiB");
         data = await fs.readFile(path);
       }
-      return { name: safeFileName(path), data, ...(this.deliveryReview && channel === "complete" && !agent && { reviewPath: path }) };
+      return { name: safeFileName(path), data, ...(this.hostDeliveryGate && channel === "complete" && !agent && { reviewPath: path }) };
     };
     const collect = async (input: string) => {
       assert(typeof input === "string" && input.trim() && input.length <= 4096 && !forbidden.test(input), "产物路径无效或指向凭据文件");
@@ -3060,7 +3077,7 @@ export class Tools {
     };
     // Bound in-flight buffers and preserve the declared file order. Keep client
     // requests, step outputs and the legacy scheduler on their original path.
-    const width = this.deliveryReview && channel === "complete" && !this.session.localAgent ? 3 : 1;
+    const width = this.hostDeliveryGate && channel === "complete" && !this.session.localAgent ? 3 : 1;
     for (let i = 0; i < paths.length; i += width) {
       files.push(...await Promise.all(paths.slice(i, i + width).map(collect)));
     }
@@ -3198,6 +3215,7 @@ export class Tools {
             ],
             files: [...known.files, ...files.filter((x) => !seen.has(fileRefKey(x)))],
           };
+          await recordRequirementAttachmentChange(this.engine.store,task,known.files);
         }
       }, { schedule: false, notify: false });
       const task = await employee.findTask(id);
@@ -3389,6 +3407,7 @@ export class Tools {
         actorId: auditActorId,
         ...(auditActorName ? { actorName: auditActorName } : {}),
         sessionId: this.session.id,
+        ...(source?.seq&&{requirementSource:{session:this.session.id,seq:source.seq}}),
       });
       return { value, task: await taskLink(a.id, a.action !== "stop" && !value.duplicate && !value.executionStopped) };
     }
@@ -3396,7 +3415,7 @@ export class Tools {
     const scope = a.action === "vault_get" ? await this.credentialScope(a) : "";
     let stepFiles: PublicationFile[] | undefined;
     let preview: CollectedPreview | undefined;
-    const reviewRetry = a.action === "complete" && this.deliveryReviewEnabled === false && this.session.taskId
+    const reviewRetry = a.action === "complete" && this.hostDeliveryGate && this.session.taskId
       ? await this.engine.store.object<ReviewRetryPointer>(REVIEW_RETRY_KIND, this.session.taskId) : undefined;
     // A host-bound retry restores the archived bytes inside employee.execute;
     // even stale or deliberately fabricated tool paths must not be opened.
@@ -3469,7 +3488,6 @@ export class Tools {
       !a.parentTaskId && !source?.quote && !source?.taskRefs?.length && !source?.topicTaskId &&
       (!split || item && (original || source)?.text?.includes(item))
       ? { session: this.session.id, seq: (original || source)!.seq!, ...(split && { split: true as const, item }) } : undefined;
-    const attempts: import("./review-requests").ReviewAttempt[] = [];
     const result = await employee.execute(
       this.session.taskId || "",
       { ...addArgs, ...(a.action === "add" && (!this.session.employeeId || this.session.taskId) ? { cwd: this.session.cwd } : {}) },
@@ -3486,8 +3504,8 @@ export class Tools {
         }}),
         ...(artifactSourceIds.length ? { artifactSourceIds } : {}),
         auditSource: execOrigin,
-        ...(this.deliveryReview ? { deliveryReview: this.deliveryReview, reviewAttempts: attempts } : {}),
-        ...(a.action === "complete" && this.deliveryReviewEnabled !== undefined && { deliveryReviewEnabled: this.deliveryReviewEnabled, deliveryReviewMode: this.deliveryReviewMode, ...(this.experimentalCausalChain && { experimentalCausalChain: true as const }), deliveryReviewAttemptId: this.deliveryReviewAttemptId, deliveryReviewCallId:hostCallId }),
+        ...(this.hostDeliveryGate ? { hostDeliveryGate: this.hostDeliveryGate } : {}),
+        ...(a.action === "complete" && this.deliveryAttemptId !== undefined && { deliveryAttemptId:this.deliveryAttemptId }),
         ...(a.alignment && { alignmentRevision: this.alignmentRevision }),
         ...(querySource && { querySource }),
         ...(a.queryEffort && { queryFrameKey: this.queryFrameKey }),
@@ -3527,7 +3545,6 @@ export class Tools {
     }
     return { value: result.value, stop: result.stop, secret: result.secret,
       ...((a.readReport!==undefined||a.readStepOutput!==undefined)&&{historicalRead:true as const}),
-      ...(attempts.length ? { diagnostics: { attempts: attempts.length, deliveryReview: attempts } } : {}),
       task: source && a.action === "add" && a.kind === "todo" ? await taskLink(result.value.id, false, result.value.exists === true) : undefined };
   }
   /** Guard the driver as well as the tool list; never connect on behalf of another scene. */

@@ -1,6 +1,11 @@
 export type ProviderScope = "system" | "user";
 
-export const SCHEDULER_SCENE_KEYS = ["scheduler_main", "planner", "verifier", "audit", "audit_backup"] as const;
+export const SCHEDULER_SCENE_KEYS = ["scheduler_main", "planner", "verifier"] as const;
+
+// Retired delivery-audit scenes can occur in older saved settings; never make them active.
+export function isRetiredDeliveryReviewScene(key: string) {
+  return key === "audit" || key === "audit_backup";
+}
 
 export type SchedulerSceneKey = (typeof SCHEDULER_SCENE_KEYS)[number];
 

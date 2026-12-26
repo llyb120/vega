@@ -16,7 +16,7 @@ export type Attachments = { images: NonNullable<Message["images"]>; files: FileR
 export function fileRefKey(ref: { url?: string; path?: string; blobId?: string } | undefined): string {
   return ref?.url || ref?.path || ref?.blobId || "";
 }
-function fileRefBucket(file: FileRef): string {
+export function fileRefBucket(file: FileRef): string {
   if (file.blobId) return file.blobId.replace(/^blob-/, "").slice(0, 12);
   return createHash("sha256").update(file.url || file.path || file.name).digest("hex").slice(0, 12);
 }

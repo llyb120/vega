@@ -26,7 +26,7 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
       const input = (el, value) => { el.value = value; el.dispatchEvent(new Event('input', { bubbles: true })); };
       const change = (el, value) => { el.value = value; el.dispatchEvent(new Event('change', { bubbles: true })); };
       try {
-        const config = { scenes: { lightweight: ['a/text'], coding: ['a/text'], computer: ['b/vision'] } };
+        const config = { scenes: { lightweight: ['a/text'], coding: ['a/text'], computer: ['b/vision'], audit: ['a/text'], audit_backup: ['b/vision/variant/high'] } };
         const models = [
           { id: 'a/text', name: 'Alpha Text', supportsImages: false },
           { id: 'b/vision', name: 'Beta Vision', supportsImages: true, variants: ['high'] }
@@ -62,28 +62,22 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         const firstRow = rows()[0].querySelectorAll('.scene-row')[0];
         firstRow.querySelector('button[aria-label^=下移]').click(); await nextTick();
         check(rows()[0].querySelectorAll('.scene-row')[1].querySelector('input[type=search]').value === 'no matches', 'search stays with its row when reordered');
-        const roles = ['scheduler_main', 'planner', 'verifier', 'audit'];
-        check(rows().length === 7 && !document.querySelector('#scenes').textContent.includes('交付审计备用模型'), 'audit backup unified into inline audit row');
-        for (const row of [...rows()].slice(3, 7)) {
+        const roles = ['scheduler_main', 'planner', 'verifier'];
+        check(rows().length === 6 && !document.querySelector('#scenes').textContent.includes('交付审计'), 'retired audit and backup cards absent even with legacy configured values');
+        for (const row of [...rows()].slice(3, 6)) {
           row.querySelector('.add-model').click(); await nextTick();
           change(row.querySelector('select'), 'a/text'); await nextTick();
         }
-        check(rows()[6].querySelector('.add-model')?.textContent.includes('备用模型') && rows()[6].querySelectorAll('.scene-row').length === 1, 'audit offers inline + backup model after primary');
+        rows()[4].querySelector('.add-model').click(); await nextTick();
+        change(rows()[4].querySelectorAll('select')[1], 'b/vision/variant/high'); await nextTick();
         document.querySelector('.card-head button').click(); await nextTick();
-        check(!saved.scenes.audit_backup.length, 'no implicit backup');
-        rows()[6].querySelector('.add-model').click(); await nextTick();
-        check(!rows()[6].querySelector('.add-model') && rows()[6].querySelectorAll('.scene-row').length === 2, 'audit capped at one backup model');
-        change(rows()[6].querySelectorAll('select')[1], 'a/text'); await nextTick();
-        document.querySelector('.card-head button').click(); await nextTick();
-        check(!saved.scenes.audit_backup.length, 'duplicate selection does not save');
-        change(rows()[6].querySelectorAll('select')[1], 'b/vision/variant/high'); await nextTick();
-        document.querySelector('.card-head button').click(); await nextTick();
-        check(saved.scenes.audit[0] === 'a/text' && saved.scenes.audit_backup[0] === 'b/vision/variant/high', 'backup keeps its variant');
+        check(!('audit' in saved.scenes) && !('audit_backup' in saved.scenes), 'retired model roles are never written back');
+        check(saved.scenes.planner[1] === 'b/vision/variant/high', 'ordinary planner backup keeps its variant');
         check(saved.scenes.lightweight[0] === 'b/vision/variant/high', 'saving keeps the selected model after filtering');
         check(!JSON.stringify(saved).includes('no matches'), 'search text is not saved in configuration');
         check(saved.codingExecutor === 'antigravity' && !('coding' in saved.scenes),'saving CLI does not write a legacy model list');
         check(roles.every(role => saved.scenes[role][0] === 'a/text'), 'scheduler roles persist independently');
-        const legacyPersonalConfig = { reuseAdmin: false, adminSceneReady: { scheduler_main: true, planner: false, verifier: false, audit: true }, scenes: { lightweight: { mode: 'inherit', models: [] }, coding: { mode: 'override', models: ['user:old/code'] }, computer: { mode: 'inherit', models: [] }, ui_polish: { mode: 'inherit', models: [] } } };
+        const legacyPersonalConfig = { reuseAdmin: false, adminSceneReady: { scheduler_main: true, planner: false, verifier: false, audit: true }, scenes: { lightweight: { mode: 'inherit', models: [] }, coding: { mode: 'override', models: ['user:old/code'] }, audit: {mode:'override',models:['user:retired/first']}, audit_backup:{mode:'override',models:['user:retired/second']}, computer: { mode: 'inherit', models: [] }, ui_polish: { mode: 'inherit', models: [] } } };
         const personalModels = [
           { id: 'user:my/sched', name: 'My Sched', supportsImages: false },
           { id: 'user:my/plan', name: 'My Plan', supportsImages: false },
@@ -99,40 +93,36 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         const cliPolicy = document.querySelector('#personal .cli-option input[type=checkbox]');
         check(cliPolicy && !cliPolicy.checked, 'old personal override opts out of external CLI');
         const personalText = document.querySelector('#personal').textContent;
-        check(personalItems().length === 7 && personalText.includes('主执行模型') && personalText.includes('规划器') && personalText.includes('验证器') && personalText.includes('交付审计'), 'personal model settings expose scheduler roles with inline audit backup');
+        check(personalItems().length === 6 && personalText.includes('主执行模型') && personalText.includes('规划器') && personalText.includes('验证器') && !personalText.includes('交付审计'), 'personal model settings omit retired roles');
         check(personalText.includes('自动回退') && !personalText.includes('未启用') && !personalText.includes('a/text') && !personalText.includes('b/vision'), 'personal scheduler roles show fallback hints without leaking system models');
         // Legacy 4-scene payload defaults missing scheduler roles to override (never implicit inherit) on save
         document.querySelector('#personal .card-head button').click(); await nextTick();
-        check(personalSaved && personalSaved.inheritCodingExecutor === false && !('coding' in personalSaved.scenes) && ['scheduler_main', 'planner', 'verifier', 'audit', 'audit_backup'].every(r => personalSaved.scenes[r].mode === 'override' && personalSaved.scenes[r].models.length === 0), 'missing scheduler roles stay override+empty on save');
+        check(personalSaved && personalSaved.inheritCodingExecutor === false && !('coding' in personalSaved.scenes) && ['scheduler_main', 'planner', 'verifier'].every(r => personalSaved.scenes[r].mode === 'override' && personalSaved.scenes[r].models.length === 0), 'missing scheduler roles stay override+empty on save');
         // Configure scheduler_main, planner, and audit primary + inline backup in personal override mode, then reload, remove backup, and inherit audit
-        const mainItem = personalItems()[3], planItem = personalItems()[4], auditItem = personalItems()[6];
+        const mainItem = personalItems()[3], planItem = personalItems()[4], verifierItem = personalItems()[5];
         mainItem.querySelector('.add-model').click(); await nextTick();
         check([...mainItem.querySelector('select').options].every(o => !o.value.startsWith('a/') && !o.value.startsWith('b/')), 'personal dropdown excludes system models');
         change(mainItem.querySelector('select'), 'user:my/sched'); await nextTick();
         planItem.querySelector('.add-model').click(); await nextTick();
         change(planItem.querySelector('select'), 'user:my/plan'); await nextTick();
-        auditItem.querySelector('.add-model').click(); await nextTick();
-        change(auditItem.querySelector('select'), 'user:my/sched'); await nextTick();
-        auditItem.querySelector('.add-model').click(); await nextTick();
-        change(auditItem.querySelectorAll('select')[1], 'user:my/plan'); await nextTick();
+        planItem.querySelector('.add-model').click(); await nextTick();
+        change(planItem.querySelectorAll('select')[1], 'user:my/sched'); await nextTick();
         document.querySelector('#personal .card-head button').click(); await nextTick();
         check(personalSaved.scenes.scheduler_main.mode === 'override' && personalSaved.scenes.scheduler_main.models[0] === 'user:my/sched', 'personal scheduler_main saves selected model');
         check(personalSaved.scenes.planner.mode === 'override' && personalSaved.scenes.planner.models[0] === 'user:my/plan', 'personal planner saves selected model');
         check(personalSaved.scenes.verifier.mode === 'override' && personalSaved.scenes.verifier.models.length === 0, 'personal verifier remains empty override');
-        check(personalSaved.scenes.audit.mode === 'override' && personalSaved.scenes.audit.models[0] === 'user:my/sched', 'personal audit primary saves selected model');
-        check(personalSaved.scenes.audit_backup.mode === 'override' && personalSaved.scenes.audit_backup.models[0] === 'user:my/plan', 'personal audit inline backup saves to audit_backup');
+        check(!('audit' in personalSaved.scenes) && !('audit_backup' in personalSaved.scenes), 'old personal audit selections not sent');
+        check(personalSaved.scenes.planner.models[1] === 'user:my/sched', 'planner backup independently saved');
         personalState.config = { ...personalSaved, adminSceneReady: legacyPersonalConfig.adminSceneReady }; await nextTick();
         check(personalItems()[3].querySelector('select').value === 'user:my/sched' && personalItems()[4].querySelector('select').value === 'user:my/plan', 'reloaded personal scheduler selections persist');
-        check(personalItems()[6].querySelectorAll('select')[1].value === 'user:my/plan', 'personal backup persists independently');
-        personalItems()[6].querySelectorAll('button[aria-label^=移除]')[1].click(); await nextTick();
+        check(personalItems()[4].querySelectorAll('select')[1].value === 'user:my/sched', 'ordinary backup persists');
+        personalItems()[4].querySelectorAll('button[aria-label^=移除]')[1].click(); await nextTick();
         document.querySelector('#personal .card-head button').click(); await nextTick(); await nextTick();
-        check(personalSaved.scenes.audit_backup.mode === 'override' && !personalSaved.scenes.audit_backup.models.length, 'backup can be removed');
-        personalItems()[6].querySelector('.mode-switch button').click(); await nextTick();
-        check(personalItems()[6].textContent.includes('已复用管理员配置') && !personalItems()[6].textContent.includes('a/text'), 'inheriting audit stays opaque');
+        check(personalSaved.scenes.planner.models.length === 1, 'ordinary backup can be removed');
+        personalItems()[5].querySelector('.mode-switch button').click(); await nextTick();
+        check(personalItems()[5].textContent.includes('复用管理员') && !personalItems()[5].textContent.includes('a/text'), 'inheriting verifier stays opaque');
         document.querySelector('#personal .card-head button').click(); await nextTick(); await nextTick();
-        check(personalSaved.scenes.audit.mode === 'inherit' && personalSaved.scenes.audit_backup.mode === 'inherit', 'personal audit inherit syncs primary and backup');
-        personalState.config = { ...personalSaved, adminSceneReady: legacyPersonalConfig.adminSceneReady }; await nextTick();
-        check(personalItems()[5].textContent.includes('自动回退') && personalItems()[6].textContent.includes('已复用管理员配置'), 'reloaded personal verifier and audit modes persist');
+        check(personalSaved.scenes.verifier.mode === 'inherit' && !('audit' in personalSaved.scenes), 'only active scene modes saved');
         const saveButton = document.querySelector('.profile button.primary');
         const experiment = () => document.querySelector('.alignment-choice input');
         check(!document.querySelector('.scheduler-choice') && !document.querySelector('#profile').textContent.includes('使用新版调度器'), 'no scheduler switch');
@@ -162,38 +152,19 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         check(draft.experimentalProgressiveQuery === false && !('experimentalAlignment' in draft) && !('deliveryReviewMode' in draft), 'gradual query can independently disable');
         bot.experimentalProgressiveQuery = false; await nextTick();
         check(!progressive().checked && saveButton.disabled, 'gradual query stays off on refresh');
-        const causal = () => document.querySelector('.causal-chain-choice input');
-        check(causal() && !causal().checked && saveButton.disabled, 'causal index defaults off');
-        causal().click(); await nextTick();saveButton.click();await nextTick();
-        check(draft.experimentalCausalChain === true && !('deliveryReviewMode' in draft) && !('experimentalProgressiveQuery' in draft), 'causal index saves independently');
-        bot.experimentalCausalChain = true;await nextTick();
-        check(causal().checked && saveButton.disabled, 'causal index survives passive profile refresh');
-        const review = mode => document.querySelector('.delivery-review-choice input[value="'+mode+'"]');
-        check(review('off')?.checked && saveButton.disabled, 'unset Bot defaults delivery review to off');
-        review('auto').click(); await nextTick();
-        check(review('auto').checked && !saveButton.disabled, 'intelligent review is explicitly opt-in');
-        saveButton.click(); await nextTick();
-        check(draft.deliveryReviewMode === 'auto' && !('experimentalAlignment' in draft) && !('experimentalProgressiveQuery' in draft) && bot.deliveryReviewMode === undefined, 'auto saved without mutating other settings');
-        bot.deliveryReviewMode = 'auto'; bot.deliveryReviewEnabled = true; await nextTick();
-        check(review('auto').checked && causal().checked && saveButton.disabled, 'auto persists on reload without changing causal index');
+        // Old settings may be returned by a stale client cache but must not be rendered or re-saved.
+        bot.experimentalCausalChain = true; bot.deliveryReviewMode = 'strict'; bot.deliveryReviewEnabled = true; await nextTick();
+        check(!document.querySelector('.causal-chain-choice') && !document.querySelector('.delivery-review-choice') && saveButton.disabled, 'retired settings never shown or dirty');
         progressive().click(); await nextTick(); saveButton.click(); await nextTick();
-        check(draft.experimentalProgressiveQuery === true && !('deliveryReviewMode' in draft) && review('auto').checked, 'enabling gradual query preserves auto review');
+        check(draft.experimentalProgressiveQuery === true && !('experimentalCausalChain' in draft) && !('deliveryReviewMode' in draft) && !('deliveryReviewEnabled' in draft), 'remaining experiment saves without reviving retired settings');
         bot.experimentalProgressiveQuery = true; await nextTick();
-        review('off').click(); await nextTick(); saveButton.click(); await nextTick();
-        check(draft.deliveryReviewMode === 'off' && !('experimentalProgressiveQuery' in draft) && progressive().checked, 'off is independently configurable');
-        delete bot.deliveryReviewMode; bot.deliveryReviewEnabled = false; await nextTick();
-        check(review('off').checked && saveButton.disabled, 'legacy off persists on reload');
-        bot.deliveryReviewEnabled = true; await nextTick();
-        check(review('strict').checked && saveButton.disabled, 'legacy on refresh is clean');
-        review('auto').click(); await nextTick();
-        bot.name = 'Bot renamed'; await nextTick();
-        check(review('auto').checked && !saveButton.disabled, 'unrelated refresh preserves unsaved review mode');
+        bot.deliveryReviewMode = 'auto'; await nextTick();
+        check(progressive().checked && saveButton.disabled, 'stale retired setting cannot modify active settings');
         const profile = document.querySelector('#profile');
         for (const width of [320,390,1280]) { profile.style.width=width+'px'; await nextTick();
-          check([...profile.querySelectorAll('.review-mode-option')].every(row=>row.scrollWidth <= row.clientWidth+1),'review modes fit '+width); }
+          check([...profile.querySelectorAll('.alignment-choice')].every(row=>row.scrollWidth <= row.clientWidth+1),'remaining settings fit '+width); }
         bot.canManage = false; await nextTick();
-        check(!document.querySelector('.delivery-review-choice'), 'shared non-manager cannot configure review mode');
-        check(!document.querySelector('.causal-chain-choice'), 'shared non-manager cannot configure causal index');
+        check(!document.querySelector('.delivery-review-choice') && !document.querySelector('.causal-chain-choice'), 'retired controls absent for shared readers too');
         const panel = document.body.appendChild(document.createElement('div'));
         const updates = [], job = reactive({ id:'job', revision:2, status:'running', requirementHistory:[
           {version:1,revision:1,at:100,goal:'只统计已知页面'},

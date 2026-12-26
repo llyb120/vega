@@ -1,4 +1,3 @@
-import { fixturePacket, fixtureReview } from "./model-text-fixture";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,7 +10,7 @@ import { Engine } from "../server/core/engine";
 import { Store } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 
-// Synthetic source documents. The worker and reviewer are scripted. File reads,
+// Synthetic source documents. Only the worker is scripted. File reads,
 // task_complete, acceptance, persistence and both read paths are real.
 export const sources = ["https://a.example.test/report?year=1&unit=pct#returns", "https://b.example.test/report?year=1&unit=pct#returns"];
 export const lead = "看现金分红和经营效率，A 领先。把股息和回购合起来看，B 领先。";
@@ -20,7 +19,7 @@ export const gap = "缺少 B 的实际回购金额，无法判断谁的股息加
 const cash = "现金股息率 A 为 5%，B 为 3%。营业利润率 A 为 18%，B 为 12%。";
 const total = "计入回购后，A 为 6%，B 为 8%。";
 
-type Mode = "full" | "partial" | "legacy" | "refused" | "failure" | "timeout" | "skipped";
+type Mode = "full" | "partial" | "legacy" | "refused";
 
 export interface DeliveryFixture {
   text: string;
@@ -30,7 +29,8 @@ export interface DeliveryFixture {
   evidence: string;
   body?: string;
   caveats?: string[];
-  reviewMissing?:string[];
+  // Explicit invalid reference exercises a real host rejection; no fake model verdict.
+  invalidRef?:string;
 }
 
 export async function runComparison(mode: Mode) {
@@ -68,7 +68,8 @@ export async function runComparison(mode: Mode) {
 }
 
 export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full") {
-  const { text, documents, summary: rawSummary, nextAction, evidence, body = "", caveats } = fixture;
+  const { text, documents, summary: rawSummary, nextAction, body = "", caveats } = fixture;
+  const evidence = fixture.evidence + (mode === "refused" ? " " + (fixture.invalidRef || "main#999999") : "");
   const summary = rawSummary + (nextAction ? "\n\n**下一步**：" + nextAction : "");
   const store = await Store.open(":memory:");
   const dir = await mkdtemp(join(tmpdir(), "vega-delivery-case-"));
@@ -78,37 +79,29 @@ export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full")
     const path = join(dir, "observations.txt");
     await writeFile(path, documents);
     await store.put("config", {
-      model: "p/test", scenes: { lightweight: ["p/test"], coding: ["p/test"], computer: ["p/test"], audit_backup: ["p/backup"] },
+      model: "p/test", scenes: { lightweight: ["p/test"], coding: ["p/test"], computer: ["p/test"], audit: ["p/backup"], audit_backup: ["p/backup"] },
       provider: { p: { api: "openai-completions", baseURL: "https://unused.test",
         models: { test: { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } }, backup: {} } } },
     });
     const employee = await engine.employee.for((await engine.employee.create({ name: "样例" }, "owner")).id);
-    // Legacy describes the report format. Every submission now requires an active owner and a review.
+    // Legacy describes the report format, not an old independent reviewer.
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
-    assert.equal((await employee.profile()).deliveryReviewEnabled, false);
-    if (mode !== "skipped") await employee.control({ action: "settings", deliveryReviewEnabled: true }, undefined, true, undefined, { source: "ui_control", actorId: "owner" });
     const chat = await employee.chat("owner");
     const id: string = (await employee.execute("", { action: "add", kind: "todo", text })).value.id;
     const old = "**部分交付**\n\n旧答复，仍缺凭证。[原文](" + sources[0] + ")";
     await store.append(chat.id, { role: "assistant", text: old, delivery: true });
     await store.append(chat.id, { role: "assistant", text: old });
     let turns = 0, workerRules = "", summaryRule = "";
-    const reviews: any[] = [];
-    const judges: string[] = [];
+    const obsoleteAuditCalls: string[] = [];
     engine.providers.chat = async (model, system, rows, defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
-      if (scene === "delivery-review") {
-        judges.push(model.selection);
-        const input = fixturePacket(rows[0].text!);
-        reviews.push(input);
-        if (mode === "timeout") throw new DOMException("deadline", "TimeoutError");
-        if (mode === "failure") return { role: "assistant", text: "{}" };
-        return { role: "assistant", text: fixtureReview(rows[0].text!, { passed: mode !== "refused", basis: "receipts",
-          refs: input.receipts.map((r: any) => r.ref), missing: mode === "refused" ? fixture.reviewMissing || ["原始依据不足"] : [] }) };
+      if (scene === "delivery-review" || scene === "delivery-precheck") {
+        obsoleteAuditCalls.push(scene);
+        throw Error("retired independent delivery reviewer invoked");
       }
       workerRules = system;
       summaryRule = defs.find(d => d.name === "task_complete")?.parameters.properties.summary.description || "";
       if (++turns === 1) return { role: "assistant", model: model.selection, calls: [{ id: "read", name: "read", arguments: { path } }] };
-      if (turns > 4) throw Error("unexpected extra worker turn");
+      if (turns > (mode==="refused"?5:2)) throw Error("unexpected extra worker turn");
       return { role: "assistant", model: model.selection, text: turns === 2 ? body : "",
         calls: [{ id: "submit" + turns, name: "task_complete", arguments: { summary: rawSummary, ...(nextAction && { nextAction }), evidence, ...(caveats && { caveats }) } }] };
     };
@@ -126,20 +119,17 @@ export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full")
     assert.match(workerRules, /简单查询一句话/);
     assert.match(summaryRule, /直接回答|先说结果/);
     assert.doesNotMatch(workerRules + summaryRule, /两三个关键事实|分别说清谁占优/);
-    assert.deepEqual(judges, mode === "skipped" ? [] : mode === "timeout" ? ["p/test", "p/backup"] : ["p/test"]);
-    assert.equal(reviews.length, judges.length);
-    for (const review of reviews) {
-      assert.equal(review.proposal.summary, summary);
-      if (nextAction) assert.match(review.summaryGuide, /下一步是建议或待办而非已执行或获授权/);
-      assert.equal(review.proposal.body, body);
-      assert.equal(review.proposal.evidence, evidence);
-      assert.deepEqual(review.proposal.caveats, caveats);
-      assert.equal(review.receipts.length, 1);
-      assert.equal(review.receipts[0].tool, "read");
-      for (const line of documents.split("\n")) assert.ok(review.receipts[0].result.includes(line), review.receipts[0].result);
+    assert.deepEqual(obsoleteAuditCalls, [], "new delivery may not call any independent audit model");
+    assert(!log.some(row=>row.diagnostics?.deliveryReview));
+    const latest=detail.deliveryVersions?.at(-1);
+    if(mode!=="refused"){
+      assert.equal(latest?.hostAcceptance?.kind,caveats?.length?"host_partial":"host_checked");
+      assert.equal(latest?.hostAcceptance?.semantic,"not_performed");
+      assert(latest?.hostAcceptance?.facts.some(f=>f.proofRef), "host must retain the original source for inspection");
     }
     const submissions = log.filter(row=>row.role==="tool" && row.name==="task_complete" && row.text?.includes("delivery_evidence_missing")).map(row=>JSON.parse(row.text!));
-    return { submissions, readCount:log.filter(row=>row.role==="tool" && row.name==="read").length, detail, message, old: messages[0], ordinary: messages[1], conclusion: log.at(-1)?.text, summary, evidence, body, turns };
+    const readRows=log.filter(row=>row.role==="tool" && row.name==="read");
+    return { submissions, readCount:readRows.length, readRefs:readRows.map(row=>"main#"+row.seq), detail, message, old: messages[0], ordinary: messages[1], conclusion: log.at(-1)?.text, summary, evidence, body, turns };
   } finally {
     await engine.close();
     await store.close();

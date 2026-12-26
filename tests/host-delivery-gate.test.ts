@@ -1,0 +1,220 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {mkdtemp,writeFile,rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {Store} from "../server/core/store";
+import {Engine} from "../server/core/engine";
+import {Catalog} from "../server/core/catalog";
+import {Subscriptions} from "../server/core/subscriptions";
+import {Chrome} from "../server/core/chrome";
+import {ChromeBridge} from "../server/core/chrome-bridge";
+import {readHostProofSummary} from "../server/core/delivery-versions";
+import {workerOwner} from "./worker-fixture";
+
+async function fixture(){
+  const store=await Store.open(":memory:");
+  const engine=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
+  engine.employee.closed=true;
+  await workerOwner(store,"owner");
+  await store.put("config",{model:"p/main",scenes:{lightweight:["p/main"],planner:["p/main"],verifier:["p/main"],computer:["p/main"],audit:["p/forbidden"],audit_backup:["p/forbidden"]},
+    provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{main:{modalities:{input:["text","image"]},limit:{context:128000,output:8192}},forbidden:{modalities:{input:["text"]},limit:{context:128000,output:8192}}}}}});
+  const employee=await engine.employee.for((await engine.employee.create({name:"Host fixture"},"owner")).id);
+  await employee.chat("owner");
+  const cwd=await mkdtemp(join(tmpdir(),"vega-host-fixture-"));
+  const add=async(text:string)=>{
+    const out=await employee.execute("",{action:"add",kind:"todo",text,cwd,workKind:"general"},undefined,undefined,[],undefined,{origin:"ui",actorId:"owner",auditSource:"ui_control"});
+    return employee.task(await employee.state(),out.value.id);
+  };
+  const run=async(taskId:string)=>{
+    await employee.update(s=>{employee.task(s,taskId).status="running";});
+    const t=employee.task(await employee.state(),taskId);
+    employee.busy.set(t.id,{computer:false,session:""});
+    await employee.run(t);
+    return employee.task(await employee.state(),taskId);
+  };
+  const close=async()=>{await engine.close();await store.close();await rm(cwd,{recursive:true,force:true});};
+  return {store,engine,employee,cwd,add,run,close};
+}
+const call=(id:string,name:string,args:Record<string,unknown>)=>({role:"assistant" as const,text:"",calls:[{id,name,arguments:args}]});
+
+for(const mode of ["off","strict","auto"] as const)test("real worker completes without an independent audit under legacy "+mode,{timeout:30000},async()=>{
+  const f=await fixture();let calls=0;
+  try{
+    await f.employee.updateProfile(p=>{p.deliveryReviewMode=mode;p.deliveryReviewEnabled=mode!=="off";p.experimentalCausalChain=true;});
+    f.engine.providers.chat=async(model,_system,_rows,_defs,_signal,_emit,_key,cache,_defer,_scope,scene)=>{
+      assert.notEqual(model.selection,"p/forbidden");assert(!/delivery-(?:review|preview)|^audit:/.test(scene||""));
+      assert(!String(cache).startsWith("audit"));
+      calls++;
+      return call("done","task_complete",{summary:"普通问题已说明",evidence:"依据已有明确知识解释",deliverableRefs:[]});
+    };
+    const task=await f.add("说明为什么天空看起来是蓝色");
+    const done=await f.run(task.id);
+    assert.equal(done.status,"done",done.waiting||done.result);
+    assert.equal(calls,1);
+    assert.equal(done.deliveryReviewStatus,"host_checked");
+    assert.equal(done.hostAcceptance?.semantic,"not_performed");
+    assert.equal(done.hostAcceptance?.scope,"unknown");
+    const v=done.deliveryVersions!.at(-1)!;
+    assert.equal(v.status,"host_checked");
+    assert.equal((await readHostProofSummary(f.store,f.employee.employeeId,done,v.id,"owner"))?.acceptance.digest,done.hostAcceptance?.digest);
+  }finally{await f.close();}
+});
+
+for(const count of [10,15])test("authenticated fixed fifteen-object requirement uses a real read and never silently completes "+count,{timeout:30000},async()=>{
+  const f=await fixture();let calls=0;
+  try{
+    const path=join(f.cwd,"records.json");
+    await writeFile(path,JSON.stringify({rows:Array.from({length:count},(_,i)=>({id:"item"+(i+1)}))}));
+    const text="请逐项核查以下15个对象：\n"+Array.from({length:15},(_,i)=>(i+1)+". item"+(i+1)).join("\n");
+    const job=await f.add(text);
+    f.engine.providers.chat=async(model,_system,_rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert.notEqual(model.selection,"p/forbidden");assert(!/delivery-(?:review|preview)/.test(scene||""));
+      if(++calls===1){
+        const visible = _system + "\n" + JSON.stringify(_rows);
+        assert.match(visible,/宿主固定验收范围/);
+        assert.match(visible,/item15/, "the fixed denominator reaches the main model before its first source read");
+        return call("one-real-read","read",{path});
+      }
+      assert.equal(calls,2);
+      return call("done","task_complete",{summary:"记录已读取",evidence:"实际读取当前数据文件，按记录核查",deliverableRefs:[]});
+    };
+    const task=await f.run(job.id);
+    assert.equal(calls,2,task.waiting||task.result);
+    assert.equal(task.hostAcceptance?.requiredCount,15,task.waiting||task.result);
+    assert.equal(task.hostAcceptance?.counts.observed,count);
+    assert.equal(task.hostAcceptance?.semantic,"not_performed");
+    if(count===15){assert.equal(task.status,"done");assert.equal(task.deliveryReviewStatus,"host_checked");}
+    else{
+      assert.equal(task.status,"waiting",task.waiting);assert(task.unverifiedDraftVersion);
+      assert.equal(task.hostAcceptance?.counts.pending,5);
+      assert.equal(task.hostAcceptance?.kind,"host_partial");
+      const version=task.deliveryVersions!.at(-1)!;
+      assert.equal(version.status,"partial");
+      await assert.rejects(f.employee.control({action:"accept_unverified_draft",id:task.id,text:task.unverifiedDraftVersion},undefined,false,undefined,{source:"ui_control",actorId:"not-owner"}));
+      const accepted=await f.employee.control({action:"accept_unverified_draft",id:task.id,text:task.unverifiedDraftVersion},undefined,false,undefined,{source:"ui_control",actorId:"owner"});
+      assert.equal(accepted.status,"done");
+      const done=await f.employee.findTask(task.id);
+      assert.equal(done?.deliveryReviewStatus,"host_partial");
+      assert.equal(done?.deliveryVersions?.at(-1)?.status,"host_partial");
+      assert.equal(done?.hostAcceptance?.counts.pending,5);assert.equal(calls,2);
+    }
+  }finally{await f.close();}
+});
+
+test("boot retires an actual pending legacy author receipt without a hidden reviewer, success or replay",{timeout:30000},async()=>{
+  const f=await fixture();
+  try{
+    const job=await f.add("旧任务草稿");
+    const s=await f.store.newSession({employeeId:f.employee.employeeId,taskId:job.id,ownerId:"owner",scene:"lightweight",asyncCoordinator:true,model:"p/main"});
+    const author=await f.store.append(s.id,{role:"assistant",text:"已经保存原稿",deliveryReviewEnabled:true,deliveryReviewMode:"auto",
+      calls:[{id:"old-complete",name:"task_complete",arguments:{summary:"原稿",evidence:"旧证据",deliverableRefs:[]}}]});
+    const binding=await f.store.captureAdaptiveReviewCall(s.id,author.seq!,"old-complete");
+    assert(binding);
+    const {saveDeliveryVersion,readDeliveryVersion}=await import("../server/core/delivery-versions");
+    const {ADAPTIVE_REVIEW_KIND,frozenProposalHash}=await import("../server/core/adaptive-delivery-review");
+    const {UNVERIFIED_DRAFT_KIND}=await import("../server/core/partial-delivery");
+    let versionId="";
+    // Bypass the new writer's migration only to simulate data committed by
+    // an old server before reboot. No mock migration/receipt path.
+    await f.store.transaction(async()=>{
+      const t=structuredClone(job);t.workSession=s.id;t.status="review_paused";t.deliveryReviewStatus="pending_review";
+      const saved=await saveDeliveryVersion(f.store,f.employee.employeeId,t,"原稿不应丢失","reviewing",undefined,"原稿不应丢失",undefined,false,undefined,undefined,"owner");
+      assert(saved);versionId=saved.version.id;
+      const pending={id:"legacy-job",ownerId:"owner",employeeId:f.employee.employeeId,taskId:t.id,sessionId:s.id,revision:0,cycle:0,
+        versionId,fence:"old-fence",authorCall:binding,proposal:{summary:"原稿",body:"原稿不应丢失",evidence:"旧证据",files:[],waived:[]},
+        rendered:"原稿",summary:"原稿",completion:"旧证据",deliverable:"原稿不应丢失",refs:[],proposalHash:""};
+      pending.proposalHash=frozenProposalHash(pending);
+      t.pendingDeliveryReview={id:pending.id,ownerId:"owner",versionId,sessionId:s.id,revision:0,cycle:0,lease:{token:"legacy-lease",until:Date.now()+50000}};
+      t.unverifiedDraftVersion="old-unverified";
+      t.reviewHold={session:s.id,revision:0,refs:[],versionId};
+      await f.store.save(ADAPTIVE_REVIEW_KIND,t.id,pending);
+      await f.store.save(UNVERIFIED_DRAFT_KIND,t.id,{version:"old-unverified",fence:"old-fence",taskId:t.id,employeeId:f.employee.employeeId,
+        ownerId:"owner",reason:"待复核",summary:"原稿",completion:"旧证据",deliverable:"原稿不应丢失",refs:[],caveats:[],files:[],fileDigests:[],cleanupDirs:[]});
+      assert(await f.store.ensureAdaptiveReviewReceipt(s.id,pending.id,binding));
+      await f.store.putEmployeeTask(f.employee.employeeId,t.id,true,t.createdAt,JSON.stringify(t));
+    });
+    assert((await f.employee.findTask(job.id))?.pendingDeliveryReview);
+    let calls=0;f.engine.providers.chat=async()=>{calls++;throw Error("must never run an old audit or replay the author");};
+    await f.employee.start();
+    const t=await f.employee.findTask(job.id);
+    assert(t);
+    assert.equal(t.status,"waiting");assert.equal(t.deliveryReviewStatus,"review_unavailable");assert(t.deliveryReviewReason?.includes("retired_independent_review"));
+    assert(!t.pendingDeliveryReview&&!t.unverifiedDraftVersion&&!t.completion);assert.equal(calls,0);
+    const old=await readDeliveryVersion(f.store,f.employee.employeeId,t,versionId);
+    assert(old&&"text" in old&&old.text.includes("原稿不应丢失"));
+    const rows=await f.store.messages(s.id);
+    assert.equal(rows.filter(r=>r.name==="task_complete").length,1);
+    assert.equal(JSON.parse(rows.find(r=>r.name==="task_complete")!.text!).code,"delivery_review_retired");
+    assert.equal(await f.store.object(ADAPTIVE_REVIEW_KIND,t.id),undefined);
+    await assert.rejects(f.employee.control({action:"accept_unverified_draft",id:t.id,text:"old-unverified"},undefined,false,undefined,{source:"ui_control",actorId:"owner"}));
+    const chat=await f.employee.chat("owner");assert(!(await f.store.messages(chat.id)).some(row=>row.delivery&&row.conclusion==="success"));
+  }finally{await f.close();}
+});
+
+
+test("real worker and chat taskLink: a newer same-name upload cannot inherit old complete file observations", {timeout:30000},async()=>{
+  const f=await fixture();
+  try{
+    const {storeAttachments}=await import("../server/core/attachments");
+    const {Tools}=await import("../server/core/tools");
+    const chat=await f.employee.chat("owner");
+    const rows=(n:number)=>Array.from({length:n},(_,i)=>({id:"item"+(i+1)}));
+    const upload=async(name:string,value:unknown)=>(await storeAttachments(f.store,chat.id,{files:[{
+      name,mime:"application/json",data:Buffer.from(JSON.stringify(value)).toString("base64")
+    }]},"owner")).files[0];
+    const old=await upload("records.json",rows(15)),other=await upload("unchanged.json",[{id:"item16"}]),next=await upload("records.json",rows(10));
+    const enumeration=Array.from({length:16},(_,i)=>(i+1)+". item"+(i+1)).join("\n");
+    const goal="请逐项核查以下16个对象：\n"+enumeration;
+    const task=await f.add(goal);
+    const initial=await f.store.append(chat.id,{role:"user",actorId:"owner",text:goal,files:[old,other]});
+    await f.employee.updateTask(task.id,t=>{t.attachments={images:[],files:[old,other]};t.chatSource={session:chat.id,seq:initial.seq!};});
+    let calls=0;
+    f.engine.providers.chat=async(model,_system,_rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert.notEqual(model.selection,"p/forbidden");
+      assert(!/delivery-(?:review|preview)/.test(scene||""));
+      switch(++calls){
+        case 1:return call("old-read","read",{path:old.url});
+        case 2:return call("unchanged-read","read",{path:other.url});
+        case 3:return call("hold","task_ask_user",{question:"请确认是否需要更换数据文件。"});
+        default:throw Error("unexpected initial worker call");
+      }
+    };
+    const waiting=await f.run(task.id);
+    assert.equal(waiting.status,"waiting",waiting.waiting||waiting.result);
+    const root=waiting.workSession!;
+    const supplement="本次改为核查以下16个对象：\n"+enumeration;
+    const input=await f.store.append(chat.id,{role:"user",actorId:"owner",text:supplement,files:[next],topicTaskId:task.id});
+    const config=await f.engine.config(),tools=await Tools.create(f.engine,chat,config,new AbortController().signal,()=>{});
+    try{
+      const model=await f.engine.catalog.resolve(config,"p/main");
+      const out=await tools.execute({id:"actual-resume",name:"employee_task_manage",arguments:{taskId:task.id,request:{command:"resume",supplement}}},model);
+      assert.equal(out.value.ok,true);
+    }finally{await tools.close();}
+    const revised=(await f.employee.findTask(task.id))!;
+    assert.equal(revised.chatSource?.seq,input.seq);
+    assert.equal(revised.attachments?.files.length,3);
+    assert.equal(revised.revision,(waiting.revision||0)+1);
+    calls=0;
+    f.engine.providers.chat=async(model,_system,_rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert.notEqual(model.selection,"p/forbidden");
+      assert(!/delivery-(?:review|preview)/.test(scene||""));
+      switch(++calls){
+        case 1:return call("late-old-read","read",{path:old.path});
+        case 2:return call("new-read","read",{path:next.url});
+        case 3:return call("done","task_complete",{summary:"新文件中实际找到十项，需说明遗漏",evidence:"核对新文件及保留的独立来源",deliverableRefs:[]});
+        default:throw Error("unexpected resumed worker call");
+      }
+    };
+    const partial=await f.run(task.id);
+    assert.equal(partial.workSession,root,"prove in-place revision, not a new execution frame");
+    assert.equal(partial.status,"waiting",partial.waiting||partial.result);
+    assert.equal(calls,3);
+    assert.equal(partial.hostAcceptance?.requiredCount,16);
+    assert.equal(partial.hostAcceptance?.counts.observed,11,JSON.stringify(partial.hostAcceptance));
+    assert.equal(partial.hostAcceptance?.counts.pending,5);
+    assert.equal(partial.hostAcceptance?.semantic,"not_performed");
+    assert.equal(partial.hostAcceptance?.kind,"host_partial");
+    assert(partial.unverifiedDraftVersion);
+  }finally{await f.close();}
+});

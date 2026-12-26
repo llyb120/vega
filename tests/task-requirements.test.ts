@@ -1,0 +1,322 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Store, type Session, type Message } from "../server/core/store";
+import type { Task } from "../server/core/employee";
+import { parseAuthenticatedRequirements, captureTaskRequirementInput, ensureTaskRequirementSet, checkTaskRequirements, requirementView, bindRequirementAttachmentInput, recordRequirementAttachmentChange } from "../server/core/task-requirements";
+import { mainCoverage, loadTaskBrief, recordPhaseInBrief, openPhaseCoverage, buildPhaseContextBrief } from "../server/core/phase-context";
+
+function list(n:number,declared=n,prefix="item"){return "请逐项核查以下"+declared+"个对象：\n"+Array.from({length:n},(_,i)=>(i+1)+". "+prefix+(i+1)).join("\n");}
+async function fixture(t:any, taskText="普通任务"){
+  const store=await Store.open(":memory:");
+  t.after(async()=>store.close());
+  const chat=await store.newSession({ownerId:"alice",employeeId:"default",scene:"lightweight",model:"p/m"});
+  await store.put("employee",{id:"default",ownerId:"alice",chatSession:chat.id,name:"Synthetic Bot"});
+  const root=await store.newSession({ownerId:"alice",employeeId:"default",taskId:"synthetic-task",asyncCoordinator:true,scene:"lightweight",model:"p/m"});
+  const task:Task={id:root.taskId!,employeeId:"default",workSession:root.id,status:"running",revision:0,text:taskText,profile:"lightweight",createdAt:1,cwd:root.cwd,owner:{name:"Alice",token:""},creatorId:"alice"};
+  const save=()=>store.putEmployeeTask("default",task.id,true,1,JSON.stringify(task));
+  await save();
+  const capture=async(text:string,kind:"direct"|"supplement"="direct",actorId="alice")=>captureTaskRequirementInput(store,task,{employeeId:"default",ownerId:"alice",actorId,text,kind});
+  const append=async(session:Session,payload:unknown,tool="read",args:Record<string,any>={path:"/synthetic/records.json"},id?:string)=>{
+    id=id||"call-"+(await store.lastSeq(session.id));
+    await store.append(session.id,{role:"assistant",calls:[{id,name:tool,arguments:args}]});
+    const raw=typeof payload==="string"?payload:JSON.stringify(payload);
+    const text=tool==="read"?raw.split("\n").map((line,index)=>(index+1)+"|"+line).join("\n"):raw;
+    return store.append(session.id,{role:"tool",name:tool,callId:id,text});
+  };
+  const source=async(session:Session= root,allowed?:string[])=>{
+    const rows=await store.messages(session.id),prefix=session.id===root.id?"main":session.id;
+    return {session,rows,allowedRefs:new Set(allowed??rows.filter(r=>r.role==="tool").map(r=>prefix+"#"+r.seq))};
+  };
+  const check=async(sources?:Awaited<ReturnType<typeof source>>[])=>checkTaskRequirements(store,root,task,sources??[await source()]);
+  return {store,chat,root,task,save,capture,append,source,check};
+}
+
+test("explicit source parser does not pretend general prose, plans, or malformed lists define the universe",()=>{
+  assert.equal(parseAuthenticatedRequirements("请核对项目状态，研究一下15个模块").scope,"unknown");
+  assert.equal(parseAuthenticatedRequirements("示例：\n1. item1\n2. item2").scope,"unknown");
+  assert.equal(parseAuthenticatedRequirements(list(15)).items.length,15);
+  assert.equal(parseAuthenticatedRequirements(list(10,15)).expectedCount,15);
+  assert.equal(parseAuthenticatedRequirements(list(10,15)).scope,"registered");
+  assert.equal(parseAuthenticatedRequirements("请核查以下2个对象：\n1. abc\n2. abc").scope,"unknown");
+  assert.equal(parseAuthenticatedRequirements("VEGA_REQUIREMENTS_V1 {\"items\":[],\"items\":[{}]}").scope,"unknown");
+});
+
+test("actual authenticated SQLite 15/10 gate: wrong title cannot fill any ID; one real 15-row batch suffices",async t=>{
+  const f=await fixture(t);
+  await f.capture(list(15));
+  const set=await ensureTaskRequirementSet(f.store,f.root,f.task);
+  assert.equal(set?.scope,"closed");assert.equal(set?.items.length,15);
+  const view=requirementView(set)!;
+  assert.equal(view.items.length,15);assert.equal(view.more,false);
+  const page=requirementView(set,10,4)!;
+  assert.equal(page.items.length,4);assert.equal(page.next,14);assert.equal(page.total,15);
+  const phaseBrief=await buildPhaseContextBrief(f.store,f.root.id,{role:"browser_agent",task:f.task});
+  assert.match(phaseBrief,/宿主固定核查范围/);assert(phaseBrief.includes(set!.items[0].id));
+  assert(phaseBrief.includes("只负责已派发子集"));
+  // Even if model tries to fill arbitrary IDs using one real but unrelated title,
+  // the frozen denominator is independent of its registered (10/10) inventory.
+  const wrong=await f.append(f.root,{ok:true,value:{title:"home page title confirmed."}});
+  const first=set!.items[0];
+  const attempted=await mainCoverage(f.store,f.root,f.task,{items:[{id:first.id,status:"verified",evidence:"home page title confirmed."}]});
+  assert.equal(attempted.items.find(i=>i.id===first.id)?.status,"pending");
+  await assert.rejects(mainCoverage(f.store,f.root,f.task,{items:[{id:first.id,optional:true}]}),/固定的必查项/);
+  let check=await f.check();
+  assert.equal(check.summary.requiredCount,15);assert.equal(check.summary.counts.observed,0);assert.equal(check.gaps.length,15);
+  await f.append(f.root,{ok:true,value:{rows:Array.from({length:10},(_,i)=>({id:"item"+(i+1)}))}});
+  check=await f.check();
+  assert.equal(check.summary.counts.observed,10);assert.equal(check.summary.counts.pending,5);assert.equal(check.gaps.length,5);
+  const all=await f.append(f.root,{ok:true,value:{rows:Array.from({length:15},(_,i)=>({id:"item"+(i+1)}))}});
+  check=await f.check();
+  assert.equal(check.summary.requiredCount,15);assert.equal(check.summary.counts.observed,15);assert.equal(check.summary.counts.condition_met,0);
+  assert.deepEqual(check.gaps,[]);
+  assert(Object.values(check.requirementEvidence).every(refs=>refs.length===1&&refs[0]==="main#"+all.seq));
+  assert.equal(await check.current(),true);
+  // Later in-place revocation with identical bytes may not become a commit.
+  await f.store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...all,privateResultRef:"revoked-fixture"}),f.root.id,all.seq);
+  assert.equal(await check.current(),false);
+  const stale=await f.check();assert.equal(stale.summary.counts.observed,10);assert.equal(stale.gaps.length,5);
+  assert.equal((await f.store.messages(f.root.id)).filter(r=>r.role==="tool").length,3);
+  assert(wrong.seq);
+});
+
+test("typed authenticated contract checks exact object field unit, actual source target, numeric lexemes and late author change",async t=>{
+  const f=await fixture(t);
+  await f.capture("VEGA_REQUIREMENTS_V1 "+JSON.stringify({items:[{
+    object:{key:"id",value:"metric-1"},field:"amount",expected:"18",unit:{key:"unit",value:"ms"},
+    source:{tool:"read",target:"/synthetic/records.json"}
+  }]}));
+  const set=await ensureTaskRequirementSet(f.store,f.root,f.task),item=set!.items[0];
+  await f.append(f.root,[{id:"metric-1",amount:"18",unit:"ms"}],"read",{path:"/synthetic/other.json"});
+  assert.equal((await f.check()).summary.counts.pending,1);
+  await f.append(f.root,[{id:"other",amount:"18",unit:"ms"},{id:"metric-1",amount:"18",unit:"s"}]);
+  let result=await f.check();assert.equal(result.summary.counts.failed,1);assert.equal(result.gaps.length,1);
+  const r=await f.append(f.root,[{id:"metric-1",amount:"18",unit:"ms"}]);
+  result=await f.check();assert.equal(result.summary.counts.condition_met,1);assert.deepEqual(result.gaps,[]);
+  const auth=(await f.store.messages(f.root.id)).find(m=>m.role==="assistant"&&m.calls?.[0]?.id===r.callId)!;
+  await f.store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...auth,runtime:"dynamic"}),f.root.id,auth.seq);
+  assert.equal(await result.current(),false);
+  result=await f.check();assert.equal(result.summary.counts.condition_met,0);
+  // Explicit numeric tokens are compared as original tokens, not rounded JS numbers.
+  f.task.revision=1;await f.save();
+  await f.capture('VEGA_REQUIREMENTS_V1 {"mode":"replace","items":[{"object":{"key":"id","value":"large"},"field":"amount","expected":9007199254740993,"source":{"tool":"read","target":"/synthetic/records.json"}}]}',"supplement");
+  await f.append(f.root,'[{"id":"large","amount":9007199254740992}]');
+  assert.equal((await f.check()).summary.counts.failed,1);
+  await f.append(f.root,'[{"id":"large","amount":9007199254740993}]');
+  assert.equal((await f.check()).summary.counts.condition_met,1);
+  assert(item.expected);
+});
+
+test("arbitrary browser_eval literals only create unresolved fixed observations, including explicit correct URL and fabricated snapshot metadata",async t=>{
+  const f=await fixture(t);
+  const url="https://example.test/data";
+  await f.capture("VEGA_REQUIREMENTS_V1 "+JSON.stringify({items:[
+    {object:{key:"id",value:"metric-1"},field:"amount",expected:"18",unit:{key:"unit",value:"ms"},source:{tool:"browser_eval",target:url}},
+    {object:{key:"id",value:"metric-1"}},
+    {object:{key:"url",value:url},field:"title",expected:"Data",source:{tool:"browser_view",target:url}},
+  ]}));
+  const set=(await ensureTaskRequirementSet(f.store,f.root,f.task))!;
+  const row=await f.append(f.root,{tab:"T1",url,snapshotId:"real-snapshot",title:"Data",ok:true,value:[{id:"metric-1",amount:"18",unit:"ms"}]},"browser_eval",{
+    tab:"T1",code:'return [{id:"metric-1",amount:"18",unit:"ms"}]',view:true,
+  });
+  let checked=await f.check();
+  assert.equal(checked.summary.counts.condition_met,0);
+  assert.equal(checked.summary.counts.observed,0);
+  assert.equal(checked.summary.counts.unknown,2);
+  assert.equal(checked.gaps.length,3);
+  assert.deepEqual(checked.requirementEvidence,{});
+  const entered=await mainCoverage(f.store,f.root,f.task,{items:[{id:set.items[0].id,status:"verified",evidence:'"amount":"18"',ref:"main#"+row.seq}]});
+  assert.equal(entered.items[0].status,"pending");
+  // The same candidate is not trusted merely because the JS resembles a
+  // selector-based browser extraction: arbitrary JS has no source binding.
+  await f.append(f.root,{tab:"T1",url,ok:true,value:[{id:"metric-1",amount:"18",unit:"ms"}]},"browser_eval",{
+    tab:"T1",code:'return Array.from(document.querySelectorAll("tr")).map(()=>({id:"metric-1",amount:"18",unit:"ms"}))',
+  });
+  checked=await f.check();assert.equal(checked.summary.counts.unknown,2);
+  // Only native browser_view metadata (not its page text or nested data)
+  // can satisfy this expressly scoped URL/title condition.
+  await f.append(f.root,{tab:"T1",snapshotId:"view-1",url,title:"Data",elements:"[1] heading \"Data\"",text:'{"id":"metric-1","amount":"18","unit":"ms"}',value:[{id:"metric-1",amount:"18",unit:"ms"}]},"browser_view",{tab:"T1"});
+  checked=await f.check();
+  assert.equal(checked.summary.counts.condition_met,1);
+  assert.equal(checked.summary.counts.observed,0);
+  assert.equal(checked.gaps.length,2);
+  assert(checked.requirementEvidence[set.items[2].id]);
+  // Host reads from the actual named data source can prove the bare ID;
+  // the explicitly constrained browser_eval field still remains unknown.
+  await f.append(f.root,[{id:"metric-1",amount:"18",unit:"ms"}]);
+  checked=await f.check();
+  assert.equal(checked.summary.counts.observed,1);
+  assert.equal(checked.summary.counts.condition_met,1);
+  assert.equal(checked.summary.counts.unknown,1);
+  assert.equal(checked.gaps.length,1);
+});
+
+test("fixed requirement revision, unauthorized replacement, checkpoint, split provenance and ordinary tasks",async t=>{
+  const f=await fixture(t,list(15)); // model text alone is not authority
+  const unknown=await ensureTaskRequirementSet(f.store,f.root,f.task);assert.equal(unknown?.scope,"unknown");assert.equal(unknown?.items.length,0);
+  assert.deepEqual((await f.check()).gaps,[]);
+  // A new real authenticated supplement defines exactly three objects.
+  f.task.revision=1;await f.save();await f.capture(list(3),"supplement");
+  const a=await ensureTaskRequirementSet(f.store,f.root,f.task);
+  assert.equal(a?.items.length,3);
+  // An untrusted actor's replacement cannot shrink the fixed set.
+  f.task.revision=2;await f.save();
+  await f.capture("本次改为核查以下1个对象：\n1. item1","supplement","stranger");
+  const b=await ensureTaskRequirementSet(f.store,f.root,f.task);
+  assert.equal(b?.items.length,3);
+  assert.equal(b?.scope,"registered");
+  // The actual authenticated owner explicitly replaces the set in a new rev.
+  f.task.revision=3;await f.save();
+  await f.capture("本次改为核查以下1个对象：\n1. item1","supplement");
+  const c=await ensureTaskRequirementSet(f.store,f.root,f.task);assert.equal(c?.items.length,1);
+  assert.equal(c?.items[0].id,a?.items[0].id);
+  // Compaction does not delete acknowledged requirements.
+  f.root.checkpointSeq=1;await f.store.saveSession(f.root);
+  const checkpoint=await ensureTaskRequirementSet(f.store,f.root,f.task);assert.equal(checkpoint?.items.length,1);
+  f.task.revision=4;await f.save();await f.capture("仅补充说明","supplement");
+  assert.equal((await ensureTaskRequirementSet(f.store,f.root,f.task))?.items.length,1);
+});
+
+test("direct user DM binding, split dispatch isolation and revoked source",async t=>{
+  const f=await fixture(t);
+  const user=await f.store.append(f.chat.id,{role:"user",actorId:"alice",text:list(15)});
+  f.task.chatSource={session:f.chat.id,seq:user.seq!};f.task.chatSourceSeqs=[user.seq!];
+  f.task.dmDispatch={body:f.task.text,split:true};await f.save();
+  const split=await ensureTaskRequirementSet(f.store,f.root,f.task);
+  assert.equal(split?.scope,"unknown");assert.equal(split?.items.length,0);
+  const newRoot=await f.store.newSession({ownerId:"alice",employeeId:"default",taskId:"new-task",asyncCoordinator:true,scene:"lightweight",model:"p/m"});
+  const task={...f.task,id:"new-task",workSession:newRoot.id,dmDispatch:undefined};
+  await f.store.putEmployeeTask("default",task.id,true,1,JSON.stringify(task));
+  const full=await ensureTaskRequirementSet(f.store,newRoot,task);assert.equal(full?.items.length,15);
+  await f.store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...user,actorId:"another"}),f.chat.id,user.seq);
+  const revoked=await ensureTaskRequirementSet(f.store,newRoot,task);
+  assert.equal(revoked?.items.length,0);assert.equal(revoked?.unavailable,true);
+});
+
+test("accepted expert original rows can fulfill fixed IDs; blocked candidates and foreign scopes never do",async t=>{
+  const f=await fixture(t);
+  await f.capture(list(2));
+  const set=await ensureTaskRequirementSet(f.store,f.root,f.task);
+  const a=await f.store.phaseStage(f.root,"browser_agent","computer","p/m",2,"accepted-phase");
+  const b=await f.store.phaseStage(f.root,"browser_agent","computer","p/m",3,"blocked-phase");
+  const make=async(stage:Session,status:string,verificationStatus:"verified"|"unverified",item:string)=>{
+    const row=await f.append(stage,{ok:true,value:{id:item}});
+    await recordPhaseInBrief(f.store,f.root.id,{phaseSession:stage.id,role:"browser_agent",seq:stage.phaseSeq!,callId:stage.phaseCallId!,status,verificationStatus,task:"synthetic",result:"synthetic fixture"});
+    return row;
+  };
+  const rowA=await make(a,"completed","verified","item1");
+  await make(b,"blocked","unverified","item2");
+  const phaseCoverage=await openPhaseCoverage(f.store,a,f.task,true,0);
+  await phaseCoverage!.update({items:[{id:set!.items[0].id,status:"verified",evidence:"item1"}]});
+  assert.equal(phaseCoverage!.state.items[0].status,"verified");
+  let result=await f.check([await f.source(a),await f.source(b)]);
+  assert.equal(result.summary.counts.observed,1);assert.equal(result.summary.counts.pending,1);assert.equal(result.gaps.length,1);
+  assert.deepEqual(result.requirementEvidence[set!.items[0].id],[a.id+"#"+rowA.seq]);
+  await recordPhaseInBrief(f.store,f.root.id,{phaseSession:a.id,role:"browser_agent",seq:a.phaseSeq!,callId:a.phaseCallId!,status:"blocked",verificationStatus:"unverified",task:"synthetic",result:"synthetic fixture"});
+  assert.equal(await result.current(),false,"phase authority changes without changing raw row bytes");
+  assert.equal((await f.check([await f.source(a)])).summary.counts.observed,0);
+  const foreign={...a,botUserId:"foreign"};
+  result=await f.check([await f.source(foreign)]);
+  assert.equal(result.summary.counts.observed,0);
+});
+
+
+test("shared Bot creator must have current write authorization; read-only / revoked member source never grants a denominator",async t=>{
+  const f=await fixture(t);
+  const member=await f.store.newSession({ownerId:"alice",employeeId:"default",botUserId:"bob",scene:"lightweight",model:"p/m"});
+  const user=await f.store.append(member.id,{role:"user",actorId:"bob",text:list(2)});
+  f.task.creatorId="bob";f.task.chatSource={session:member.id,seq:user.seq!};f.task.chatSourceSeqs=[user.seq!];await f.save();
+  const share={ownerId:"alice",employeeId:"default",sources:[],members:[{userId:"bob",access:"use",session:member.id},{userId:"viewer",access:"read"}]};
+  await f.store.save("bot-share","default",share);
+  const set=await ensureTaskRequirementSet(f.store,f.root,f.task);
+  assert.equal(set?.items.length,2);assert.equal(set?.scope,"closed");
+  // Another member can't replace the creator's contract by sending a new
+  // string, and an unauthorized old source cannot underpin a new delivery.
+  f.task.revision=1;await f.save();
+  await f.capture("本次改为核查以下1个对象：\n1. item1","supplement","viewer");
+  assert.equal((await ensureTaskRequirementSet(f.store,f.root,f.task))?.items.length,2);
+  share.members[0].access="revoked";await f.store.save("bot-share","default",share);
+  const stale=await ensureTaskRequirementSet(f.store,f.root,f.task);
+  assert.equal(stale?.items.length,0);assert.equal(stale?.unavailable,true);
+  const result=await f.check();assert(result.gaps.length>0);
+});
+
+
+test("same-name replacement binds trusted attachment aliases and command watermark without invalidating another source",async t=>{
+  const f=await fixture(t);
+  const {storeAttachments,fileRefBucket}=await import("../server/core/attachments");
+  const {join}=await import("node:path");
+  const rows=(n:number)=>Array.from({length:n},(_,i)=>({id:"item"+(i+1)}));
+  const upload=async(name:string,value:unknown)=>(await storeAttachments(f.store,f.chat.id,{files:[{
+    name,mime:"application/json",data:Buffer.from(JSON.stringify(value)).toString("base64")
+  }]},"alice")).files[0];
+  const old=await upload("records.json",rows(15)),other=await upload("unchanged.json",[{id:"item16"}]),next=await upload("records.json",rows(10));
+  f.task.attachments={images:[],files:[old,other]};await f.save();
+  const goal=list(16);
+  await f.capture(goal);
+  const first=await f.append(f.root,rows(15),"read",{path:old.path});
+  const unchanged=await f.append(f.root,[{id:"item16"}],"read",{path:other.path});
+  let result=await f.check();assert.equal(result.summary.counts.observed,16);
+  // A new attachment alias read *before* the user's actual replacement
+  // command is not sufficient even if its bytes happen to match.
+  await f.append(f.root,rows(10),"read",{path:next.path});
+  const supplement="本次改为核查以下16个对象：\n"+Array.from({length:16},(_,i)=>(i+1)+". item"+(i+1)).join("\n");
+  const input=await f.store.append(f.chat.id,{role:"user",actorId:"alice",text:supplement,files:[next]});
+  // Control binds actual source before the task is made schedulable/steered.
+  await f.store.transaction(async()=>{
+    f.task.revision=1;
+    await bindRequirementAttachmentInput(f.store,f.task,"default","alice","alice",{session:f.chat.id,seq:input.seq!});
+    await f.capture(supplement,"supplement");
+    await f.save();
+  });
+  assert.equal(f.task.attachments!.files.length,3);
+  assert.equal(await result.current(),false);
+  let set=(await ensureTaskRequirementSet(f.store,f.root,f.task))!;
+  assert.equal(set.attachmentFences?.length,1);
+  assert.equal(set.scope,"closed");
+  assert.equal((await f.check()).summary.counts.observed,1);
+  const late=await f.append(f.root,rows(15),"read",{path:old.url});
+  // All old aliases (including bucket copy) remain obsolete even after
+  // a fresh command; a mere matching filename never grants source identity.
+  await f.append(f.root,rows(15),"read",{path:join(f.store.files.dir(f.root),"attachments",fileRefBucket(old),old.name)});
+  await f.append(f.root,rows(15),"read",{path:".vega-attachments/"+fileRefBucket(old)+"/"+old.name});
+  await f.append(f.root,rows(15),"read",{path:"/synthetic/records.json"});
+  result=await f.check();assert.equal(result.summary.counts.observed,1);
+  const item=set.items[0];
+  const covered=await mainCoverage(f.store,f.root,f.task,{items:[{id:item.id,status:"verified",ref:"main#"+late.seq,evidence:"item1"}]});
+  assert.equal(covered.items[0].status,"pending");
+  const newer=await f.append(f.root,rows(10),"read",{path:next.url});
+  result=await f.check();assert.equal(result.summary.requiredCount,16);assert.equal(result.summary.counts.observed,11);
+  assert.equal(result.summary.counts.pending,5);assert.equal(result.gaps.length,5);
+  assert.deepEqual(result.requirementEvidence[set.items[0].id],["main#"+newer.seq]);
+  assert.deepEqual(result.requirementEvidence[set.items[15].id],["main#"+unchanged.seq]);
+  // A late taskLink for yet another attachment of the same file name
+  // changes the durable set even when the requirement revision is unchanged.
+  const newest=await upload("records.json",rows(15));
+  const before=f.task.attachments!.files;
+  await f.store.transaction(async()=>{
+    f.task.attachments={images:[],files:[...before,newest]};
+    await recordRequirementAttachmentChange(f.store,f.task,before);
+    await f.save();
+  });
+  assert.equal(await result.current(),false);
+  const updated=await ensureTaskRequirementSet(f.store,f.root,f.task);
+  assert.notEqual(updated?.attachmentDigest,set.attachmentDigest);
+  assert.equal((await f.check()).summary.counts.observed,1);
+  await f.append(f.root,rows(15),"read",{path:newest.path});
+  result=await f.check();assert.equal(result.summary.counts.observed,16);
+  assert.deepEqual(result.gaps,[]);
+  assert(first.seq);
+});
+
+test("initial co-upload of two same-name files is not inferred to be a replacement",async t=>{
+  const f=await fixture(t);
+  const {storeAttachments}=await import("../server/core/attachments");
+  const {files}=await storeAttachments(f.store,f.chat.id,{files:["item1","item2"].map(id=>({
+    name:"same.json",mime:"application/json",data:Buffer.from(JSON.stringify([{id}])).toString("base64")
+  }))},"alice");
+  f.task.attachments={images:[],files};await f.save();await f.capture(list(2));
+  await f.append(f.root,[{id:"item1"}],"read",{path:files[0].path});
+  await f.append(f.root,[{id:"item2"}],"read",{path:files[1].path});
+  const result=await f.check();assert.equal(result.requirements?.attachmentFences,undefined);
+  assert.equal(result.summary.counts.observed,2);assert.deepEqual(result.gaps,[]);
+});

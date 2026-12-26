@@ -59,6 +59,7 @@ export async function chatVersionIndex(store:Store, session:string, selected:rea
     if(v&&exact){
       v=row.deliveryVersion={...v,...(!v.revisionFamily&&exact.revisionFamily&&{revisionFamily:exact.revisionFamily}),
         ...(exact.status===v.status&&exact.deliveryReviewReason?.length&&{deliveryReviewReason:exact.deliveryReviewReason}),
+        ...(exact.status===v.status&&exact.hostAcceptance&&{hostAcceptance:exact.hostAcceptance}),
         ...(exact.verificationVideos?.length&&{verificationVideos:exact.verificationVideos})};
     }
     if(row.deliveryVersionHistory){
@@ -69,6 +70,7 @@ export async function chatVersionIndex(store:Store, session:string, selected:rea
         const own=attached?.number===entry.number?attached:undefined;
         return [{...entry,...(!entry.revisionFamily&&own?.revisionFamily&&{revisionFamily:own.revisionFamily}),
           ...(own?.status===entry.status&&own.deliveryReviewReason?.length&&{deliveryReviewReason:own.deliveryReviewReason}),
+          ...(own?.status===entry.status&&own.hostAcceptance&&{hostAcceptance:own.hostAcceptance}),
           ...(own?.verificationVideos?.length&&{verificationVideos:own.verificationVideos})}];
       });
       if(!v&&hadHistory&&!row.deliveryVersionHistory.length)return;
@@ -78,8 +80,8 @@ export async function chatVersionIndex(store:Store, session:string, selected:rea
       // viewer. Old finalized manifests only improve immutable version links.
       row.chatVersionManifest=task.deliveryVersions?.filter(m=>!m.ownerOnly&&m.number<=v.number&&m.revisionFamily===v.revisionFamily&&
         (m.deliverableId||"default")===(v.deliverableId||"default")&&isFinalDeliveryVersionStatus(m.status))
-        .map(({id,number,status,deliverableId,revisionFamily,deliveryReviewReason,verificationVideos})=>({id,number,status,deliverableId,revisionFamily,
-          ...(deliveryReviewReason?.length&&{deliveryReviewReason}),...(verificationVideos?.length&&{verificationVideos})}));
+        .map(({id,number,status,deliverableId,revisionFamily,deliveryReviewReason,verificationVideos,hostAcceptance})=>({id,number,status,deliverableId,revisionFamily,
+          ...(deliveryReviewReason?.length&&{deliveryReviewReason}),...(verificationVideos?.length&&{verificationVideos}),...(hostAcceptance&&{hostAcceptance})}));
     }
     return row;
   }

@@ -8,7 +8,7 @@ export const TASK_LABELS = {
   deferred: "等待外部结果",
   waiting: "待补充信息",
   review_paused: "核查暂停",
-  review_pending: "后台复核中",
+  review_pending: "历史稿未验收",
   approval: "待你确认",
   done: "已完成",
   failed: "失败",
@@ -22,7 +22,7 @@ export const TASK_LABELS = {
   blocked: "受阻",
 };
 const TONES = {
-  running: "info", recovering: "info", in_progress: "info", review_pending: "info",
+  running: "info", recovering: "info", in_progress: "info", review_pending: "warn",
   waiting: "warn", approval: "warn", blocked: "warn",
   done: "ok", completed: "ok",
   failed: "danger",
@@ -35,7 +35,7 @@ export const taskLabel = (task) => TASK_LABELS[taskDisplayStatus(task)] || taskD
 export const isInProgress = (status) => taskTone(status) === "info";
 export const isEnded = (status) => ["done", "failed", "cancelled", "stopped", "sealed"].includes(taskDisplayStatus(status));
 export const needsAttention = (status) => ["waiting", "approval"].includes(taskDisplayStatus(status));
-export const isRunningTask = (status) => ["running", "recovering", "review_pending"].includes(taskDisplayStatus(status));
+export const isRunningTask = (status) => ["running", "recovering"].includes(taskDisplayStatus(status));
 export const isWaitingTask = (status) => !isEnded(status) && !needsAttention(status) && !isRunningTask(status);
 export function taskFilterOf(status) {
   if (isEnded(status)) return "history";

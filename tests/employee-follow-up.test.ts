@@ -269,9 +269,9 @@ test("a supplement that lands after task_complete was accepted makes that comple
     const job = await f.add("搜索你好");
     const execute = f.employee.execute.bind(f.employee);
     let injected = false;
-    (f.employee as any).execute = async (taskId: string, a: any) => {
-      const result = await execute(taskId, a);
-      if (a.action === "complete" && result.value?.ok && !injected) {
+    (f.employee as any).execute = async (...args: Parameters<typeof execute>) => {
+      const result = await execute(...args);
+      if (args[1].action === "complete" && result.value?.ok && !injected) {
         injected = true;
         const reply = await f.employee.control({ action: "resume", id: job.id, text: "顺便点开第一条结果" });
         assert.match(String(reply.next), /Supplement saved/);

@@ -1450,14 +1450,6 @@ export class Providers {
       useToolAnchors ? this.getToolCacheAnchors(anchorScope) || new Set<string>() : undefined,
     );
     if (continuation) body.previous_response_id = previous!.response;
-    const reviewing = scene === "delivery-review" || scene === "delivery-preview";
-    if (reviewing) emit("review_budget", body.max_output_tokens ?? body.max_completion_tokens ?? body.max_tokens);
-    // Capture upstream metadata before validation can reject a length stop, empty reply or broken stream.
-    // normalizeUsage fills missing counts with zero, which would hide a missing usage frame.
-    const reviewUsage = (raw: Obj) => {
-      const output = usageCounts(model.api, raw).output;
-      if (output !== undefined) emit("review_usage", output);
-    };
     const send = async (path: string, body: Obj, redirect: RequestRedirect = model.localAuth || model.api === "codebuddy" ? "manual" : "follow") => {
       const traceCache = this.onRequestUsage && model.api === "openai-completions" && /claude/i.test(model.id) && model.options.cacheRetention !== "none";
       const post = () => meter.send(model.baseURL + path, { method: "POST", redirect, headers, body: JSON.stringify(body), signal },
@@ -1659,12 +1651,6 @@ export class Providers {
         );
       }
       meter.observe(data.usage ?? data.error?.usage, data.model, true);
-      if (reviewing) {
-        const usage = data.usage ?? data.error?.usage;
-        if (usage) reviewUsage(usage);
-        const reason = data.incomplete_details?.reason || data.stop_reason || data.choices?.[0]?.finish_reason || data.status;
-        if (reason) emit("review_finish", reason);
-      }
       result = this.jsonResult(model, data, deferToolErrors);
       complete = true;
     } else {
@@ -1672,7 +1658,6 @@ export class Providers {
       const observe = (raw: unknown, modelId?: string, final = false) => {
         meter.observe(raw, modelId, final);
         if (raw) mergeUsageRaw(result.usage!, raw);
-        if (reviewing && raw) reviewUsage(result.usage!);
       };
       for await (const frame of classified.stream) {
         emit("activity");
@@ -1693,7 +1678,6 @@ export class Providers {
           if (type === "message_delta") observe(data.usage, undefined, !!data.delta?.stop_reason);
         } else if (model.api === "openai-responses") {
           const final = ["response.completed", "response.failed", "response.incomplete"].includes(type);
-          if (reviewing && final) emit("review_finish", data.response?.incomplete_details?.reason || data.response?.status || type.slice(9));
           if (data.usage) observe(data.usage, data.response?.model, final);
           observe(data.response?.usage, data.response?.model, final);
         } else {
@@ -1746,7 +1730,6 @@ export class Providers {
           }
           if (type === "message_delta") {
             finish = data.delta?.stop_reason;
-            if (reviewing && finish) emit("review_finish", finish);
           }
           if (type === "message_stop") complete = true;
         } else if (model.api === "openai-responses") {
@@ -1835,7 +1818,6 @@ export class Providers {
             delta("thinking_delta", d.reasoning_content || d.reasoning || "");
             if (choice.finish_reason) {
               finish = choice.finish_reason;
-              if (reviewing) emit("review_finish", finish);
             }
             if (model.api !== "codebuddy") {
               const ids = new Set<string>();

@@ -130,7 +130,9 @@ const verdictMeta = computed(() => {
   const d = props.detail;
   const status = d?.call?.status || rawStage.value?.callStatus;
   if (status === "running" || d?.verdict === "running") {
-    return { label: "审计执行中", tone: "info", live: true };
+    const role = d?.call?.role || rawStage.value?.kind;
+    if (role === "audit" || role === "precheck") return { label: "历史复核已停止 · 无结束记录", tone: "muted", live: false };
+    return { label: "调用进行中", tone: "info", live: true };
   }
   const v = d?.verdict || rawStage.value?.callVerdict;
   if (v === "passed") return { label: "宿主接受审计通过判定", tone: "ok", live: false };
@@ -447,7 +449,7 @@ function formatAttemptRow(attempt) {
         <p
           v-else-if="detail.call?.status === 'running'"
           class="audit-empty-note"
-        >正在独立核对当前任务需求、送审正文与原始执行回执，完成后将自动更新结论…</p>
+        >{{ ["audit","precheck"].includes(detail.call?.role) ? "历史独立复核已停用，保留已记录的调用；尚无结束记录。" : "调用进行中，尚无结束记录。" }}</p>
         <p
           v-else-if="!parsedReply && !detail.transcript?.error"
           class="audit-empty-note"
@@ -457,7 +459,7 @@ function formatAttemptRow(attempt) {
           <p class="hint">
             <strong>本轮提交整体结果：</strong>{{ detail.submission.finalOutcome.verdict === 'passed'
               ? (detail.submission.finalOutcome.deliveryQuality === 'partial' ? '部分交付' : '已交付')
-              : detail.submission.finalOutcome.verdict === 'pending' ? '正在后台复核，尚未验收'
+              : detail.submission.finalOutcome.verdict === 'pending' ? '历史复核已停用，原稿尚未验收'
               : detail.submission.finalOutcome.verdict === 'not_reviewed' ? (detail.submission.finalOutcome.pendingAcceptance ? '仍待用户确认，未通过独立复核' : '已记录提交，未记录独立复核通过')
               : detail.submission.finalOutcome.verdict === 'unavailable' ? '复核未完成' : detail.submission.finalOutcome.verdict === 'gaps' ? '尚有缺口' : '编码阶段摘录' }}。此结果不代表每次模型调用都已通过。
           </p>

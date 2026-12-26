@@ -51,7 +51,8 @@ export function flowCallStages(flow) {
   const calls = (flow?.calls || []).flatMap(c => {
     if (!["planner","verifier","precheck","audit"].includes(c?.role) || !Object.hasOwn(CALL_STATE,c.status)) return [];
     const summary = summaries?.[c.id] || null;
-    const label = ROLE_SEARCH_LABELS[c.role], state = CALL_STATE[c.status], started = formatStageTime(c.at);
+    const displayStatus = ["audit","precheck"].includes(c.role) && c.status === "running" ? "no_result" : c.status;
+    const label = ROLE_SEARCH_LABELS[c.role], state = CALL_STATE[displayStatus], started = formatStageTime(c.at);
     const ms = c.endedAt - c.at;
     const elapsed = ms >= 0 ? (ms < 1000 ? ms + " 毫秒" : (ms / 1000).toFixed(1) + " 秒") : "";
     const secNum = summary?.section || c.section;
@@ -68,7 +69,7 @@ export function flowCallStages(flow) {
         ...(!c.reviewGroupId && summary?.reviewGroupVerdict && { legacyGroupVerdict: summary.reviewGroupVerdict }) }),
       startedAt: Number.isFinite(c.at) ? c.at : undefined, endedAt: Number.isFinite(c.endedAt) ? c.endedAt : undefined,
       receipt: !!c.receipt, retry: !!c.retry, backup: !!summary?.backup, reviewMode: summary?.mode,
-      section: secNum, readStep: summary?.readStep, title: label, fullTitle: label, flowCall: true, callStatus: c.status,
+      section: secNum, readStep: summary?.readStep, title: label, fullTitle: label, flowCall: true, callStatus: displayStatus,
       anchor: Number.isFinite(c.anchor) ? c.anchor : null,
       ...(Number.isFinite(summary?.jumpSeq) ? { jumpSeq: summary.jumpSeq } : {}),
       ...(preview ? { preview } : {}),
@@ -79,7 +80,7 @@ export function flowCallStages(flow) {
       taskSummary: preview
         ? [c.retry && !preview.includes("重试") && "重试", preview, elapsed].filter(Boolean).join(" · ")
         : [c.retry && "重试", state, elapsed].filter(Boolean).join(" · "),
-      resultSummary: details, updated: c.at, status: c.status === "running" ? "running" : "idle",
+      resultSummary: details, updated: c.at, status: displayStatus === "running" ? "running" : "idle",
       // Cursor position only; do not fabricate a parallel dispatch wave or a child session.
       flowOrder: c.anchor + (c.receipt ? 0 : 0.5), phaseSeq: null }];
   });
@@ -106,12 +107,13 @@ export function flowCallStages(flow) {
     const representative = members.findLast(m => m.callStatus === "running") || last;
     const saved = flow?.reviewGroups?.[item.reviewGroupId];
     const meta = saved?.id === item.reviewGroupId && saved.kind === item.reviewGroupKind ? saved : null;
-    const live = members.some(m => m.callStatus === "running") || meta?.status === "running";
+    // These are historical independent review groups; no model review can remain live.
+    const live = false;
     const incomplete = members.some(m => m.callStatus === "no_result");
-    const status = live ? "running" : meta?.status || (incomplete ? "no_result" : "returned");
+    const status = meta?.status === "running" ? "no_result" : meta?.status || (incomplete ? "no_result" : "returned");
     const legacyOutcome = item.reviewGroupId.startsWith("legacy-review-") && members.every(m =>
       m.legacyGroupVerdict === first.legacyGroupVerdict) ? first.legacyGroupVerdict : undefined;
-    const explicit = meta?.verdict || legacyOutcome;
+    const explicit = meta?.status === "running" ? undefined : (meta?.verdict || legacyOutcome);
     const note = live ? "复核进行中"
       : status === "no_result" ? "无结束记录"
       : status === "stopped" ? "已中断"

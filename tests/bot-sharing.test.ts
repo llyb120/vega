@@ -13,8 +13,11 @@ import { Catalog } from "../server/core/catalog";
 import { initialize, createShutdownLifecycle } from "../server/core/application";
 import authMiddleware from "../server/middleware/auth";
 import apiHandler from "../server/routes/api/[...path]";
+import { buildHostProofSummary } from "../server/core/host-proof";
+import { saveDeliveryVersion } from "../server/core/delivery-versions";
+import { partialDigest } from "../server/core/partial-delivery";
 import { Redactor, sleep } from "../server/core/util";
-import { DeliveryReview } from "../server/core/delivery-review";
+import { HostDeliveryGate } from "../server/core/host-delivery-gate";
 import { ensureBond } from "../server/core/soul";
 import { BOT_ARCHIVE, migrateBotGroups, getShare, changeShare, dialogRow, sharedTask } from "../server/core/bot-sharing";
 import { BOT_RESTORED, botMigration, rollbackBotGroups } from "../server/core/bot-group-migration";
@@ -321,30 +324,25 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   assert.equal((await employee.profile()).instruction, "授权设置");
   await post(base + "/control", { action: "settings", useNewScheduler: true }, 403);
   assert.equal((await get(base)).canEditSettings, true);
-  assert.equal("deliveryReviewEnabled" in (await get(base)), false);
-  await post(base + "/control", { action: "settings", deliveryReviewEnabled: true }, 403);
-  await post(base + "/control", { action: "settings", name: "越权修改复核", deliveryReviewEnabled: true }, 403);
-  assert.equal((await employee.profile()).deliveryReviewEnabled, false);
-  // Even a shared settings manager cannot read/change the owner-only
-  // experimental audit mode, including mixed settings updates.
-  assert.equal("experimentalCausalChain" in (await get(base)),false);
-  await post(base + "/control", { action:"settings", experimentalCausalChain:true },403);
-  await post(base + "/control", { action:"settings", name:"forbidden", experimentalCausalChain:true },403);
+  // Neither shared settings managers nor the owner can revive retired review
+  // settings. Mixed saves reject atomically while ordinary profile editing remains.
+  const retiredFields = ["deliveryReviewEnabled","deliveryReviewMode","experimentalCausalChain"];
+  const noRetiredSettings = async () => {const view=await get(base);assert.ok(retiredFields.every(key=>!(key in view)));};
+  await noRetiredSettings();
+  const beforeRetiredSave = await employee.profile();
+  for (const payload of [{deliveryReviewEnabled:true},{deliveryReviewMode:"auto"},{experimentalCausalChain:true}]) {
+    await post(base+"/control",{action:"settings",...payload},403);
+    await post(base+"/control",{action:"settings",name:"越权修改",...payload},403);
+  }
   headers=owner;
-  assert.equal((await get(base)).experimentalCausalChain,false);
-  await post(base + "/control", { action:"settings", experimentalCausalChain:"true" },400);
-  await post(base + "/control", { action:"settings", experimentalCausalChain:true });
-  const enabledCausal=await get(base);
-  assert.equal(enabledCausal.experimentalCausalChain,true);
-  assert.equal(enabledCausal.deliveryReviewEnabled,false);
-  assert.equal(enabledCausal.experimentalProgressiveQuery,false);
-  headers=bobHeaders;
-  assert.equal("experimentalCausalChain" in (await get(base)),false);
-  await post(base + "/control", { action:"settings", experimentalCausalChain:false },403);
-  headers=owner;
-  assert.equal((await get(base)).experimentalCausalChain,true);
-  await post(base + "/control", { action:"settings", experimentalCausalChain:false });
-  assert.equal((await get(base)).experimentalCausalChain,false);
+  await noRetiredSettings();
+  for (const payload of [{deliveryReviewEnabled:true},{deliveryReviewMode:"strict"},{deliveryReviewMode:"off"},{experimentalCausalChain:true}]) {
+    await post(base+"/control",{action:"settings",name:"禁止恢复旧设置",...payload},410);
+  }
+  const cleanView=await get(base);
+  assert.ok(retiredFields.every(key=>!(key in cleanView)));
+  assert.equal(cleanView.experimentalProgressiveQuery,false);
+  assert.equal((await employee.profile()).name,beforeRetiredSave.name);
   headers=bobHeaders;
   await grant(alice.id, "revoked", false, 403);
   await post(base + "/messages", { text: "/tag 越权" }, 403);
@@ -401,7 +399,7 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   await get(base + "/chat?tail=1", 404);
   assert.ok(!(await get("/employees")).some((e: any) => e.id === bot.id));
   headers = aliceHeaders;
-  employee.runtime.run = async () => {
+  employee.runtime.run = async sessionId => {
     headers = owner;
     await grant(alice.id, "read");
     await employee.execute(task.id, { action: "progress", text: "仅只读创建人" });
@@ -415,7 +413,7 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     await employee.execute(task.id, { action: "progress", text: "开始处理" });
     assert.equal(await count(al.session.id, "开始处理"), 1);
     for (let i = 0; i < 2; i++) await employee.execute(task.id, { action: "progress", tellUser: true, text: "进度只给创建人" });
-    await employee.execute(task.id, { action: "complete", summary: "最终答复", text: "已核对日历。" });
+    await employee.execute(task.id, { action: "complete", summary: "最终答复", text: "已核对日历。" },undefined,undefined,[],undefined,{hostDeliveryGate:new HostDeliveryGate(store,await store.session(sessionId),new AbortController().signal,new Redactor())});
   };
   await employee.update(s => { employee.task(s, task.id).status = "running"; });
   employee.busy.set(task.id, { computer: false, session: "" });
@@ -440,7 +438,7 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   assert.deepEqual(await store.employeeTask(oldId), oldRow);
   assert.equal(await store.clientMessage(myChat, alice.id, command.clientMessageId), undefined);
 
-  await t.test("shared reviewers can open and accept the current draft, including a scheduled run", async () => {
+  await t.test("shared reviewers can open and accept a current host-only draft, including a scheduled run", async () => {
     await employee.updateProfile(p => { p.deliveryReviewEnabled = true; });
     const viewerHeaders = headers;
     for (const scheduled of [false, true]) {
@@ -458,14 +456,15 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
       const body = "已核对第一项，第二项待确认。";
       await store.append(session.id, { role:"tool", name:"read", text:"模拟记录" });
       const ref = (await store.append(session.id, { role:"assistant", model:"fixture/model", text:body })).seq!;
-      const review = new DeliveryReview(store, session, new AbortController().signal,
-        async () => { throw Error("simulated outage"); }, new Redactor());
+      const review = new HostDeliveryGate(store, session, new AbortController().signal, new Redactor());
+      await employee.updateTask(id,row=>{row.deliveryObjection={session:session.id,revision:row.revision||0,cycle:row.cycleBoundarySeq||0,missing:["第二项待确认"]};});
       employee.busy.set(id, { session:session.id, computer:false });
       try {
         const held = await employee.execute(id, { action:"complete", summary:"核对结果",
           text:"见本轮记录", deliverableRef:[ref] }, undefined, undefined,
-          [{ name:"check.txt", data:Buffer.from(body) }], undefined, { deliveryReview:review });
-        assert.equal(held.value.code, "delivery_review_unavailable");
+          [{ name:"check.txt", data:Buffer.from(body) }], undefined, { hostDeliveryGate:review });
+        assert.equal(held.value.status,"waiting");
+        assert.equal(held.value.hostAcceptance?.semantic,"not_performed");
       } finally { employee.busy.delete(id); }
 
       const path = base + "/tasks/" + id + "?stepSummaries=1";
@@ -1294,6 +1293,62 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
       assistChoice: assistChoicePayload(replaced, { fieldValues: { branch: "new 自定义" } }, true) });
     assert.match((await worker.findTask(id))!.answer!, /分支：new 自定义/);
     assert.doesNotMatch((await worker.findTask(id))!.answer!, /伪造/);
+  });
+
+  await t.test("published original evidence API is exact-version and current-creator scoped; retired settings cannot revive",async()=>{
+    headers=owner;
+    const config=(await get("/bootstrap")).config;
+    const saved=await post("/config",{...config,scenes:{...config.scenes,audit:["retired/missing"],audit_backup:["retired/old"]}});
+    assert.ok(!("audit" in (saved.scenes||{})) && !("audit_backup" in (await get("/bootstrap")).config.scenes));
+    const created=await post("/employees",{name:"宿主证据权限合成测试",cwd:dir,deliveryReviewMode:"strict",deliveryReviewEnabled:true,experimentalCausalChain:true});
+    const url="/employees/"+created.id;
+    assert.ok(!("deliveryReviewMode" in await get(url)));
+    await post(url+"/sharing",{userId:alice.id,access:"use",settings:false});
+    await post(url+"/sharing",{userId:bob.id,access:"use",settings:true});
+    await post(url+"/sharing",{userId:observer.id,access:"read",settings:false});
+    const worker=await engine.employee.for(created.id);
+    const id=(await worker.execute("",{action:"add",kind:"todo",text:"合成原始回执权限"})).value.id;
+    const rootSession=await store.newSession({employeeId:created.id,taskId:id,ownerId:user.id,botUserId:alice.id,cwd:dir,asyncCoordinator:true,scene:"lightweight"});
+    await worker.updateTask(id,task=>{task.creatorId=alice.id;task.workSession=rootSession.id;task.status="running";});
+    const body="Synthetic report. No semantic review.";
+    async function publishObservation(callId:string,raw:string) {
+      await store.append(rootSession.id,{role:"assistant",calls:[{id:callId,name:"read",arguments:{path:"/fixture/synthetic.txt"}}]});
+      const row=await store.append(rootSession.id,{role:"tool",callId,name:"read",text:raw});
+      const task=(await worker.findTask(id))!;
+      const proof=await buildHostProofSummary(store,rootSession,task,{disposition:"host_checked",bodyDigest:partialDigest(body),
+        sources:[{session:rootSession,rows:await store.messages(rootSession.id),after:0}],proofs:[{ref:"main#"+row.seq,tool:"read",ok:true,result:raw}]},new Redactor(),new AbortController().signal);
+      assert.ok(proof);
+      const result=await saveDeliveryVersion(store,created.id,task,body,"host_checked",undefined,body,undefined,false,undefined,undefined,undefined,proof);
+      assert.ok(result);
+      await worker.updateTask(id,t=>{t.deliveryVersions=task.deliveryVersions;t.hostAcceptance=proof.acceptance;});
+      const ref=proof.acceptance.facts[0]!.proofRef; assert.ok(ref);
+      return {id:result.version.id, ref};
+    }
+    const first=await publishObservation("proof-first","ORIGINAL_FIXTURE_ONE");
+    const second=await publishObservation("proof-second","ORIGINAL_FIXTURE_TWO");
+    assert.notEqual(first.id,second.id);
+    const versionPath=(v:string)=>url+"/tasks/"+id+"/delivery-versions/"+v;
+    const page=(v:string,ref:string,offset=0)=>versionPath(v)+"/proof?ref="+encodeURIComponent(ref)+"&offset="+offset;
+    headers=aliceHeaders;
+    const old=await get(page(first.id,first.ref));
+    assert.equal(old.result,"ORIGINAL_FIXTURE_ONE");
+    assert.equal((await get(page(second.id,second.ref))).result,"ORIGINAL_FIXTURE_TWO");
+    await get(page(second.id,first.ref),404);
+    await get(page(first.id,"pr-"+"0".repeat(64)),404);
+    await get(page(first.id,"../outside"),400);
+    await get(page(first.id,first.ref,-1),400);
+    const response=await fetch(origin+"/api"+page(first.id,first.ref),{headers});
+    assert.equal(response.headers.get("cache-control"),"no-store");
+    headers=bobHeaders;await get(page(first.id,first.ref),404);
+    headers=owner;
+    // Owner of a shared Bot is still not the creator of this private task source.
+    await get(page(first.id,first.ref),404);
+    const publicDetail=await get(versionPath(first.id));
+    assert.ok(publicDetail.hostAcceptance);
+    assert.ok(!JSON.stringify(publicDetail.hostAcceptance).includes("ORIGINAL_FIXTURE_ONE"));
+    await post(url+"/sharing",{userId:alice.id,access:"revoked"});
+    headers=aliceHeaders;await get(page(first.id,first.ref),404);
+    headers=owner;
   });
 
 });

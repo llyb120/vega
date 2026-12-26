@@ -1,6 +1,6 @@
 /** User preference and public, host-generated delivery-review receipts. */
 export type DeliveryReviewMode = "strict" | "auto" | "off";
-export type DeliveryReviewStatus = "skipped_by_setting" | "program_validated" | "skipped_low_risk" | "pending_review" | "review_unavailable" | "review_gaps";
+export type DeliveryReviewStatus = "skipped_by_setting" | "program_validated" | "skipped_low_risk" | "pending_review" | "review_unavailable" | "review_gaps" | "host_checked" | "host_partial" | "host_gaps";
 export const isDeliveryReviewMode = (value: unknown): value is DeliveryReviewMode => value === "strict" || value === "auto" || value === "off";
 export function effectiveDeliveryReviewMode(source?: { deliveryReviewMode?: unknown; deliveryReviewEnabled?: unknown } | null): DeliveryReviewMode {
   if (isDeliveryReviewMode(source?.deliveryReviewMode)) return source.deliveryReviewMode;
@@ -13,6 +13,9 @@ const LABELS: Record<DeliveryReviewStatus, string> = {
   pending_review: "后台复核中 · 草稿未验收",
   review_unavailable: "复核异常 · 原稿保留",
   review_gaps: "待补证 · 原稿保留",
+  host_checked: "未进行语义复核",
+  host_partial: "未进行语义复核",
+  host_gaps: "宿主核验有缺口 · 原稿保留",
 };
 const REASONS: Record<string, string> = {
   program_proof: "程序已核验本次结果的确定性证据",
@@ -22,6 +25,7 @@ const REASONS: Record<string, string> = {
   unknown_evidence: "证据尚需核实",
   prior_objection: "已有复核异议，需要继续核实",
   manual_off: "按本次提交时的 Bot 设置跳过独立复核",
+  retired_independent_review: "历史独立复核已停用，保留原稿与原有缺口",
 };
 export function deliveryReviewLabel(status?: unknown): string {
   return typeof status === "string" && Object.hasOwn(LABELS, status) ? LABELS[status as DeliveryReviewStatus] : "";
@@ -35,4 +39,16 @@ export function isPendingDeliveryReview(task?: { status?: string; deliveryReview
   return !!task && task.deliveryReviewStatus === "pending_review" && !task.supplementPending &&
     (task.status === "running" || task.status === "review_paused") &&
     (!task.deliveryVersions || task.deliveryVersions.at(-1)?.status === "reviewing");
+}
+
+/** Presentation only: a retired model review cannot still be running. */
+export function displayDeliveryReviewLabel(status?: unknown): string {
+  if (status === "pending_review" || status === "reviewing") return "历史复核已停用 · 原稿未验收";
+  return deliveryReviewLabel(status);
+}
+export function displayDeliveryReviewReason(codes?: unknown): string {
+  if (!Array.isArray(codes)) return "";
+  const historic = codes.some(code => code === "private_provisional" || code === "required_review");
+  const rest = deliveryReviewReasonText(codes.filter(code => code !== "private_provisional" && code !== "required_review"));
+  return [historic ? "历史独立复核已停用" : "", rest].filter(Boolean).join("；");
 }

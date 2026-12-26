@@ -1,10 +1,14 @@
+import type { HostAcceptance } from "../../shared/host-delivery-proof";
+import { validHostProofSummary, readHostProofSlice, type HostProofSummaryV1 } from "./host-proof";
+import type { Redactor } from "./util";
+import type { QueryPage } from "./review-evidence-query";
 import { revisionKey } from "./artifact-revision";
 import { reportReceiptExcerpt } from "../../shared/task-delivery.js";
 import { verifiedVideoBuffer, type PublicationFile } from "./verification-media";
 import { verificationVideoAnchors, type VerificationMedia, type VersionVerificationMedia } from "../../shared/verification-media";
 import { unzipSync } from "fflate";
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
-import { getShare } from "./bot-sharing";
+import { getShare, taskCreator } from "./bot-sharing";
 import type { Task } from "./employee";
 import type { Message, Store } from "./store";
 import type { CollectedPreview } from "./previews";
@@ -44,6 +48,7 @@ export type DeliveryVersion = {
   status: DeliveryVersionStatus;
   deliverableId?: string;
   phaseReceiptAliases?: PhaseReceiptAlias[];
+  hostAcceptance?: HostAcceptance;
 };
 type VersionFile = { name: string; size: number; digest: string; blob: string; bytesDigest?:string; verificationMedia?:VerificationMedia };
 type Snapshot = {
@@ -63,6 +68,7 @@ type Snapshot = {
   draftKey?: string;
   missing?: string[];
   retryProposal?: ReviewRetryProposal;
+  hostProof?: HostProofSummaryV1;
   phaseReceiptAliases?: PhaseReceiptAlias[];
   text: string;
 };
@@ -237,7 +243,7 @@ function matches(row: Snapshot, employee: string, task: Task) {
 
 // Called under the task writer lock, after validation against the current scope.
 // Only the immediately preceding version is eligible for reuse (A → B → A).
-export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles, draftBody?: string, missing?: string[], skippedBySetting = false, retryProposal?: ReviewRetryProposal, phaseReceiptAliases?: PhaseReceiptAlias[], ownerOnly?:string) {
+export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles, draftBody?: string, missing?: string[], skippedBySetting = false, retryProposal?: ReviewRetryProposal, phaseReceiptAliases?: PhaseReceiptAlias[], ownerOnly?:string, hostProof?:HostProofSummaryV1) {
   const session = task.workSession;
   // Owner-only deferred snapshots are deliberately plain text. Attachments and
   // explicit video references must pass normal synchronous publication instead.
@@ -248,6 +254,13 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
   const last = task.deliveryVersions?.at(-1);
   const frame=reportFrame(employee,task,cut?.generation);
   const body=attachments?.reportBody ?? draftBody;
+  // Facts are bound to the actual submitted report, not a chat summary or the
+  // current live task body.  A new observation digest creates a new version.
+  if((String(status)==="host_checked"||String(status)==="host_partial")&&!hostProof)throw Error("宿主校验版本缺少真实事实快照");
+  if(hostProof&&(!validHostProofSummary(hostProof)||hostProof.taskId!==task.id||hostProof.employeeId!==employee||
+      hostProof.sessionId!==session||hostProof.generation!==cut?.generation||
+      hostProof.revision!==(task.revision||0)||hostProof.creatorId!==taskCreator(task,hostProof.ownerId)||hostProof.bodyDigest!==partialDigest(body??"")||
+      hostProof.ownerId!==await store.archiveOwnerId(["employees",employee])))throw Error("宿主证据快照已变化，不能发布");
   const draftKey = (status === "gaps" || status === "reviewing" || status === "unavailable") && draftBody?.trim()
     ? partialDigest([task.revision || 0, task.cycleBoundarySeq || 0, draftBody.trim().replace(/\r\n/g, "\n")]) : undefined;
   const sameReport = draftKey && (last?.status === "gaps" || last?.status === "reviewing" || last?.status === "unavailable");
@@ -255,7 +268,9 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
   if (samePolicy && last && (status !== "reviewing" || !isFinalDeliveryVersionStatus(last.status)) &&
       (last.chars === text.length || sameReport)) {
     const prior = await store.object<Snapshot>(KIND, last.id);
-    if (prior && matches(prior, employee, task) && prior.session === session && prior.generation === cut?.generation && prior.frame===frame && prior.body===body &&
+    if (prior && (prior.hostProof?.acceptance.digest??null)===(hostProof?.acceptance.digest??null) &&
+        (!hostProof || validHostProofSummary(prior.hostProof) && last.hostAcceptance?.digest===hostProof.acceptance.digest) &&
+        matches(prior, employee, task) && prior.session === session && prior.generation === cut?.generation && prior.frame===frame && prior.body===body &&
         (prior.text === text || (!retryProposal && sameReport && draftKey === prior.draftKey)) &&
         (!retryProposal || !prior.retryProposal || partialDigest(retryProposal) === partialDigest(prior.retryProposal)) &&
         (phaseReceiptAliases === undefined || partialDigest(prior.phaseReceiptAliases || []) === partialDigest(phaseReceiptAliases) ||
@@ -279,10 +294,10 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
   }
   if (last?.status === "reviewing") last.status = "unavailable";
   const verificationVideos=attachments?.files.flatMap((f,index)=>f.verificationMedia?[{index,sourceUrl:f.verificationMedia.sourceUrl,digest:f.verificationMedia.digest,size:f.verificationMedia.size}]:[]);
-  const version: DeliveryVersion = { ...(verificationVideos?.length&&{verificationVideos}), id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status, ...(body!==undefined&&{bodyChars:Array.from(body).length,revisionFamily:frame}), ...(skippedBySetting && { reviewSkipped: true }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), ...(ownerOnly&&{ownerOnly}) };
+  const version: DeliveryVersion = { ...(verificationVideos?.length&&{verificationVideos}), id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status, ...(body!==undefined&&{bodyChars:Array.from(body).length,revisionFamily:frame}), ...(skippedBySetting && { reviewSkipped: true }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), ...(ownerOnly&&{ownerOnly}), ...(hostProof&&{hostAcceptance:hostProof.acceptance}) };
   await store.save(KIND, version.id, {
     employee, task: task.id, owner: deliveryOwnerBinding(task.owner?.token), group: task.group?.groupId,
-    session, generation: cut?.generation, frame, ...(body!==undefined&&{body}), ...(attachments?.requestKey&&{requestKey:attachments.requestKey}), ...(attachments?.previewManifest&&{preview:attachments.previewManifest}), ...(draftKey && { draftKey }), ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), text, ...(attachments?.files.length && { files: attachments.files }),
+    session, generation: cut?.generation, frame, ...(body!==undefined&&{body}), ...(attachments?.requestKey&&{requestKey:attachments.requestKey}), ...(attachments?.previewManifest&&{preview:attachments.previewManifest}), ...(draftKey && { draftKey }), ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }), ...(hostProof&&{hostProof}), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), text, ...(attachments?.files.length && { files: attachments.files }),
   } satisfies Snapshot);
   if (attachments?.files.length) store.afterCommit(() => attachments.committed());
   (task.deliveryVersions ??= []).push(version);
@@ -309,7 +324,40 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
   }
   const ownerId = await store.archiveOwnerId(["employees", employee]);
   const text = await store.files.resolveTaskScreenshots({ employeeId: employee, taskId: task.id, ownerId }, row.text);
-  return { id: versionId, text, ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size, verificationMedia }) => ({ name, size, ...(verificationMedia&&{verificationMedia}) })) }) };
+  const hostAcceptance=version.hostAcceptance?(await readHostProofSummary(store,employee,task,versionId,version.ownerOnly))?.acceptance:undefined;
+  return { id: versionId, text, ...(hostAcceptance&&{hostAcceptance}), ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size, verificationMedia }) => ({ name, size, ...(verificationMedia&&{verificationMedia}) })) }) };
+}
+
+/** Server-only frozen facts; callers control the existing task/version ACL.
+ * A historical version never acquires current facts from a later task run. */
+export async function readHostProofSummary(store:Store,employee:string,task:Task,versionId:string,viewerId?:string) {
+  const version=task.deliveryVersions?.find(v=>v.id===versionId);
+  if(!version||task.novaVerify||version.ownerOnly&&version.ownerOnly!==viewerId||
+     await store.object(RETIRED_TASK_HISTORY,task.id))return;
+  const row=await store.object<Snapshot>(KIND,versionId);
+  const proof=row?.hostProof;
+  if(!row||!matches(row,employee,task)||!validHostProofSummary(proof)||
+     version.hostAcceptance?.digest!==proof.acceptance.digest||proof.bodyDigest!==partialDigest(row.body??"")||
+     row.session!==proof.sessionId||row.generation!==proof.generation||proof.taskId!==task.id||proof.employeeId!==employee||proof.creatorId!==taskCreator(task,proof.ownerId)||
+     row.frame!==version.revisionFamily&&row.body!==undefined)return;
+  const cut=await retiredContext(store,row.session);
+  if(cut?.whole||cut?.generation!==row.generation||await store.archiveOwnerId(["employees",employee])!==proof.ownerId)return;
+  return proof;
+}
+
+export async function deliveryProofSlice(store:Store,employee:string,task:Task,versionId:string,proofRef:string,offset:number,
+  viewerId:string,authorize:()=>Promise<boolean>,redact?:Redactor,signal?:AbortSignal,sourceRedactor?:(sessionId:string)=>Redactor|undefined):Promise<QueryPage|undefined> {
+  if(!await authorize())return;
+  const proof=await readHostProofSummary(store,employee,task,versionId,viewerId);
+  if(!proof)return;
+  const current=async()=>{
+    if(!await authorize())return false;
+    const actual=await store.employeeTask(task.id);
+    if(actual?.employee!==employee)return false;
+    const stored=await readHostProofSummary(store,employee,actual.task,versionId,viewerId);
+    return stored?.acceptance.digest===proof.acceptance.digest;
+  };
+  return readHostProofSlice(store,proof,task,proofRef,offset,viewerId,current,redact,signal,sourceRedactor);
 }
 
 /** Display-only recovery of an already-published, exact immutable report.
@@ -374,10 +422,10 @@ export function deliveryFinalNoticeId(employeeId: string, task: Partial<Task>, d
 
 export function versionNotice(text: string, version?: DeliveryVersionRef | DeliveryVersion, opts?: { settled?: boolean }) {
   if (!version) return { text };
-  const { id, number, status, deliverableId, revisionFamily, verificationVideos, deliveryReviewReason } = version;
-  const ref: DeliveryVersionRef = { id, number, status, ...(deliverableId ? { deliverableId } : {}), ...(revisionFamily && { revisionFamily }), ...(verificationVideos?.length&&{verificationVideos}), ...(deliveryReviewReason?.length&&{deliveryReviewReason}) };
+  const { id, number, status, deliverableId, revisionFamily, verificationVideos, deliveryReviewReason, hostAcceptance } = version as DeliveryVersion;
+  const ref: DeliveryVersionRef = { id, number, status, ...(deliverableId ? { deliverableId } : {}), ...(revisionFamily && { revisionFamily }), ...(verificationVideos?.length&&{verificationVideos}), ...(deliveryReviewReason?.length&&{deliveryReviewReason}), ...(hostAcceptance&&{hostAcceptance}) };
   // Keep an ordinary, first-pass delivery answer-first. Its version button still links to V1.
-  if ((status === "final" || status === "skipped_by_setting") && number === 1) return { text, deliveryVersion: ref };
+  if ((status === "final" || status === "skipped_by_setting" || String(status)==="host_checked" || String(status)==="host_partial") && number === 1) return { text, deliveryVersion: ref };
   const heading = formatDeliveryVersionHeading(number, status, opts?.settled);
   return { text: "**" + heading + "**\n\n" + text, deliveryVersion: ref };
 }
@@ -395,6 +443,7 @@ export function buildHistoryVersionMessage(
     ...entry,
     ...(revisionFamily && { revisionFamily }),
     ...(exact?.verificationVideos?.length&&{verificationVideos:exact.verificationVideos}),
+    ...(exact?.hostAcceptance&&{hostAcceptance:exact.hostAcceptance}),
     text: stripVersionNoticeHeading(entry.text),
     ...(opts?.interimVersion ? { interimVersion: opts.interimVersion } : {}),
   };
@@ -409,6 +458,7 @@ export function buildHistoryVersionMessage(
     ...(latest.revisionFamily && { revisionFamily:latest.revisionFamily }),
     ...(latest.deliveryReviewReason?.length && {deliveryReviewReason:latest.deliveryReviewReason}),
     ...(latest.verificationVideos?.length&&{verificationVideos:latest.verificationVideos}),
+    ...((latest as DeliveryVersionEntry & {hostAcceptance?:HostAcceptance}).hostAcceptance&&{hostAcceptance:(latest as DeliveryVersionEntry & {hostAcceptance?:HostAcceptance}).hostAcceptance}),
   };
   const notice = versionNotice(latest.text, latestRef);
   const next: Message = {
@@ -445,6 +495,7 @@ export function buildSettledHistoryMessage(
     ...(latest.revisionFamily && { revisionFamily:latest.revisionFamily }),
     ...(latest.deliveryReviewReason?.length && {deliveryReviewReason:latest.deliveryReviewReason}),
     ...(latest.verificationVideos?.length&&{verificationVideos:latest.verificationVideos}),
+    ...((latest as DeliveryVersionEntry & {hostAcceptance?:HostAcceptance}).hostAcceptance&&{hostAcceptance:(latest as DeliveryVersionEntry & {hostAcceptance?:HostAcceptance}).hostAcceptance}),
   };
   const changed =
     !existing.deliveryVersionSettled ||

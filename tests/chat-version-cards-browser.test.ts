@@ -124,13 +124,13 @@ const open=(el,label)=>{const b=[...el.querySelectorAll("button")].find(b=>b.get
     check(v.dataset.versionId==="adaptive-v"+n&&v.textContent.includes(label)&&v.textContent.includes(reason),"wrong adaptive version state or reason "+v.textContent.slice(0,250));
     const lead=v.querySelector(".chat-reply-fold");
     check(lead.classList.contains("collapsed")&&!lead.textContent.includes("下一步")&&v.textContent.includes("真实后续 "+n),"terminal adaptive nextAction lost or hidden");
-    check(!v.textContent.includes("后台复核中 · 草稿未验收")&&!el.textContent.includes("PRIVATE_STALE_PROGRAM")&&!el.textContent.includes("stale-private.txt"),"terminal adaptive result relabeled pending or replaced by stale body/file");
+    check(!v.textContent.includes("后台复核中 · 草稿未验收")&&!v.textContent.includes("历史复核已停用")&&!el.textContent.includes("PRIVATE_STALE_PROGRAM")&&!el.textContent.includes("stale-private.txt"),"terminal adaptive result relabeled pending or replaced by stale body/file");
   }
   checkAdaptiveTerminal(3,"低风险 · 未进行 AI 复核","低风险任务，无需独立模型复核");
   open(card(16),"上一版");await turn();
   checkAdaptiveTerminal(2,"程序校验 · 未调用 AI 复核","程序已核验本次结果的确定性证据");
   open(card(16),"上一版");await turn();
-  check(card(16).querySelector(".chat-version-card").dataset.versionId==="adaptive-v1"&&card(16).textContent.includes("后台复核中 · 草稿未验收"),"pending draft mislabeled terminal");
+  check(card(16).querySelector(".chat-version-card").dataset.versionId==="adaptive-v1"&&card(16).textContent.includes("历史复核已停用 · 原稿未验收"),"historic unfinished draft mislabeled terminal/live");
   check(!card(16).querySelector(".chat-vh-body .chat-reply-fold.collapsed")&&!card(16).textContent.includes("程序校验 · 未调用 AI 复核"),"pending draft falsely settled or folded");
   open(card(16),"下一版");await turn();checkAdaptiveTerminal(2,"程序校验 · 未调用 AI 复核","程序已核验本次结果的确定性证据");
 
@@ -160,7 +160,7 @@ const open=(el,label)=>{const b=[...el.querySelectorAll("button")].find(b=>b.get
   function checkMovie(n){
     const el=mediaCard(),active=el.querySelector(".chat-version-card");
     check(active.dataset.versionId==="media-v"+n,"wrong exact media version");
-    check(active.textContent.includes(n===1?"程序校验 · 未调用 AI 复核":"低风险 · 未进行 AI 复核")&&!active.textContent.includes("后台复核中 · 草稿未验收"),"adaptive media version mislabeled");
+    check(active.textContent.includes(n===1?"程序校验 · 未调用 AI 复核":"低风险 · 未进行 AI 复核")&&!active.textContent.includes("后台复核中 · 草稿未验收")&&!active.textContent.includes("历史复核已停用"),"adaptive media version mislabeled");
     const fold=active.querySelector(".chat-reply-fold");
     check(fold.classList.contains("collapsed")&&!fold.querySelector("video"),"movie hidden inside the collapsed summary");
     const players=el.querySelectorAll("video");

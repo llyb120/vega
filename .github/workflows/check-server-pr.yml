@@ -67,19 +67,19 @@ jobs:
           tests/task-causal-chain.test.ts
           tests/coverage.test.ts
           tests/delivery-quality.test.ts
-          tests/review-requests.test.ts
           tests/model-name-sync.test.ts
           tests/provider-name-refresh.test.ts
           tests/model-protocol.test.ts
           tests/model-receipt.test.ts
           tests/ordinary-delivery-marker.test.ts
-          tests/audit-text-protocol.test.ts
           tests/delivery-review.test.ts
-          tests/delivery-review-attempt-policy.test.ts
-          tests/adaptive-delivery-review.test.ts
+          tests/host-delivery-gate.test.ts
+          tests/host-proof.test.ts
+          tests/audit-text-protocol.test.ts
+          tests/receipt-first-audit.test.ts
+          tests/task-requirements.test.ts
           tests/adaptive-review-ui-projection.test.ts
           tests/adaptive-review-browser.test.ts
-          tests/delivery-review-default.test.ts
           tests/v1-features-integration.test.ts
           tests/delivery-diff.test.ts
           tests/artifact-revision.test.ts

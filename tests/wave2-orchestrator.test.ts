@@ -17,7 +17,7 @@ import { EMPLOYEE_DECISION_RULES, EMPLOYEE_SCENE_RULES, EMPLOYEE_TASK_RULES } fr
 import { employeeTools, toInternal } from "../server/core/public-tools";
 import { loadTaskBrief, recordPhaseInBrief } from "../server/core/phase-context";
 import { Redactor, sleep } from "../server/core/util";
-import { DeliveryReview } from "../server/core/delivery-review";
+import { HostDeliveryGate } from "../server/core/host-delivery-gate";
 import {
   formatUserFacingPhaseAuditStep,
   sanitizeTaskForDisplay,
@@ -268,7 +268,7 @@ test("activeBlockingGate & external_wait / user_confirm gate settling (fast-repl
       /external_wait 门禁.*禁止直接自证/,
     );
 
-    const strict = new DeliveryReview(store, session, new AbortController().signal, async () => assert.fail("no review"), new Redactor());
+    const strict = new HostDeliveryGate(store, session, new AbortController().signal, new Redactor());
     // An accepted handoff, a status lookup and an unsuccessful check are not an external response.
     for (const name of ["delegate", "send_message", "task_brief", "bash"]) {
       await store.append(session.id, { role: "tool", callId: "meta-" + name, name,
@@ -276,7 +276,7 @@ test("activeBlockingGate & external_wait / user_confirm gate settling (fast-repl
     }
     await assert.rejects(employee.execute(id, { action: "progress", text: "unverified", plan: [
       pendingGatePlan[0], { ...pendingGatePlan[1], status: "completed" }, pendingGatePlan[2],
-    ] }, undefined, undefined, [], undefined, { deliveryReview: strict }), /external_wait 门禁/);
+    ] }, undefined, undefined, [], undefined, { hostDeliveryGate: strict }), /external_wait 门禁/);
 
     // Fast-reply path: a subsequent substantive external-check tool call settles external_wait without dummy sleep
     await store.append(session.id, {
@@ -569,22 +569,25 @@ test("lock release wakes the coordinator with no stale phase and one idle remind
   assert.equal(after2ndIdle.recovery?.attempts, 1);
 });
 
-test("a supplement arriving during an independent review prevents stale delivery", async () => {
+test("a supplement arriving during host acceptance prevents stale delivery", async () => {
   const { store, employee, id, session } = await employeeFixture();
   try {
     await employee.execute(id, { action: "progress", text: "已整理", plan: [{ content: "整理", status: "completed" }] });
-    const deliveryReview = new DeliveryReview(store, session, new AbortController().signal, async () => {
+    const deliveryReview = new HostDeliveryGate(store, session, new AbortController().signal, new Redactor());
+    const validate=deliveryReview.check.bind(deliveryReview);
+    deliveryReview.check=async (...args)=>{
+      const checked=await validate(...args);
       await employee.update(s => {
-        const task = employee.task(s, id);
-        task.revision = (task.revision || 0) + 1;
-        task.answer = "还需覆盖历史订单";
-        task.supplementPending = true;
+        const task=employee.task(s,id);
+        task.revision=(task.revision||0)+1;
+        task.answer="还需覆盖历史订单";
+        task.supplementPending=true;
       });
-      return JSON.stringify({ passed: true, basis: "answer", refs: [], missing: [] });
-    }, new Redactor());
+      return checked;
+    };
     const res = await employee.execute(id, {
       action: "complete", text: "已整理", summary: "已整理", deliverableRef: [],
-    }, undefined, undefined, [], undefined, { deliveryReview });
+    }, undefined, undefined, [], undefined, { hostDeliveryGate: deliveryReview });
     assert.equal(res.value.ok, false);
     assert.equal(res.value.supplement, "还需覆盖历史订单");
     assert.equal(employee.task(await employee.state(), id).status, "running");
@@ -641,10 +644,9 @@ test("collectTaskPhaseAudit, phase_audit_contradiction, caveats, and deliveryQua
       stage: "stage-paused-1", phase: { name: "code_agent", seq: phaseCallMsg.seq! },
       id: "w1", readOnly: false, coverage: false,
     } });
-    const noCharge = new DeliveryReview(store, session, new AbortController().signal,
-      async () => assert.fail("unresolved phase must block before review"), new Redactor());
+    const noCharge = new HostDeliveryGate(store, session, new AbortController().signal, new Redactor());
     const gap = await employee.execute(id, { action: "complete", text: "done", summary: "完成", deliverableRef: [] },
-      undefined, undefined, [], undefined, { deliveryReview: noCharge });
+      undefined, undefined, [], undefined, { hostDeliveryGate: noCharge });
     assert.equal(gap.value.code, "delivery_evidence_missing");
     assert.equal(gap.value.missing[0].workId, "w1");
     assert.equal(gap.value.changedSteps[gap.value.missing[0].changedStep - 1], descriptor);
@@ -659,7 +661,7 @@ test("collectTaskPhaseAudit, phase_audit_contradiction, caveats, and deliveryQua
       summary: "完成",
       deliverableRef: [],
       outlineReview: [{ requirement: descriptor, status: "met", evidence: "already finished" }],
-    }, undefined, undefined, [], undefined, { deliveryReview: noCharge });
+    }, undefined, undefined, [], undefined, { hostDeliveryGate: noCharge });
     assert.equal(contradiction.value.ok, false);
     assert.equal(contradiction.value.code, "phase_audit_contradiction");
 
@@ -684,11 +686,7 @@ test("collectTaskPhaseAudit, phase_audit_contradiction, caveats, and deliveryQua
     await employee.control({ action: "approve", id, approved: true });
     await employee.update((s) => { employee.task(s, id).status = "running"; });
     employee.busy.set(id, { computer: false, session: session.id });
-    const deliveryReview = new DeliveryReview(store, session, new AbortController().signal, async input => {
-      assert.deepEqual(JSON.parse(input).waived, [descriptor]);
-      assert.deepEqual(JSON.parse(input).proposal.waivedStages, ["stage-paused-1"]);
-      return JSON.stringify({ passed: true, basis: "answer", refs: [], missing: [] });
-    }, new Redactor());
+    const deliveryReview = new HostDeliveryGate(store, session, new AbortController().signal, new Redactor());
     const partialComplete = await employee.execute(id, {
       action: "complete",
       text: "partial done",
@@ -696,7 +694,7 @@ test("collectTaskPhaseAudit, phase_audit_contradiction, caveats, and deliveryQua
       deliverableRef: [],
       caveats: ["编码阶段未在本地运行完整构建"],
       outlineReview: [{ requirement: descriptor, status: "unmet", evidence: "用户已确认接受部分交付" }],
-    }, undefined, undefined, [], undefined, { deliveryReview });
+    }, undefined, undefined, [], undefined, { hostDeliveryGate: deliveryReview });
     assert.equal(partialComplete.value.ok, true);
     assert.equal(partialComplete.value.review.basis, "answer");
     assert.equal(partialComplete.value.deliveryQuality, "partial");
@@ -1310,14 +1308,10 @@ test("resumePhase after circuitBroken resets per-run break latches and survives 
 test("reviewed work without a plan accepts supplements, a pending gate still blocks delivery before any charge", async () => {
   const { store, employee, id, session } = await employeeFixture();
   let calls = 0;
-  const deliveryReview = new DeliveryReview(store, session, new AbortController().signal, async input => {
-    calls++;
-    assert.match(JSON.parse(input).supplement, /历史订单/);
-    return JSON.stringify({ passed: true, basis: "receipts", refs: ["main#1"], missing: [] });
-  }, new Redactor());
+  const deliveryReview = new HostDeliveryGate(store, session, new AbortController().signal, new Redactor());
   const complete = () => employee.execute(id,
     { action: "complete", text: "查阅结果", summary: "已核实历史订单", deliverableRef: [] },
-    undefined, undefined, [], undefined, { deliveryReview });
+    undefined, undefined, [], undefined, { hostDeliveryGate: deliveryReview });
   try {
     await employee.update(s => {
       const task = employee.task(s, id);
@@ -1337,14 +1331,14 @@ test("reviewed work without a plan accepts supplements, a pending gate still blo
     await store.append(session.id, { role: "tool", name: "read", text: "历史订单" });
     const res = await complete();
     assert.equal(res.value.ok, true);
-    assert.equal(calls, 1);
+    assert.equal(calls, 0);
     assert.equal(res.stop, true);
-    assert.deepEqual(res.value.review.refs, ["main#1"]);
+    assert.equal(res.value.hostAcceptance?.semantic,"not_performed");
     assert.equal(employee.task(await employee.state(), id).completion, "查阅结果");
   } finally { await store.close(); }
 });
 
-test("reviewed delivery uses the authenticated scope change even after a nudge and a late interrupted result", async () => {
+test("an unresolved expert cannot be silently waived by a supplement plus interrupted result", async () => {
   const { store, employee, id, session } = await employeeFixture();
   try {
     const stage = await store.phaseStage(session, "browser_agent", "computer", "p/vision", 1);
@@ -1364,18 +1358,10 @@ test("reviewed delivery uses the authenticated scope change even after a nudge a
     await employee.update(s => Object.assign(employee.task(s, id), {
       revision: 1, lastSupplement: quote, answer: answer + "\n请提交已保存的正文",
     }));
-    const deliveryReview = new DeliveryReview(store, session, new AbortController().signal, async input => {
-      const request = JSON.parse(input);
-      assert.equal(request.latestInstruction, quote);
-      assert.deepEqual(request.scopeReview.map((g: any) => g.id), ["w1"]);
-      return JSON.stringify({ passed: true, basis: "receipts", refs: ["main#" + proof.seq],
-        excluded: [{ id: "w1", quote }], missing: [] });
-    }, new Redactor());
+    const deliveryReview = new HostDeliveryGate(store, session, new AbortController().signal, new Redactor());
     const result = await employee.execute(id, { action: "complete", text: "订单已核查", summary: "订单已核查", deliverableRef: [] },
-      undefined, undefined, [], undefined, { deliveryReview });
-    assert.equal(result.value.ok, true, JSON.stringify(result.value));
-    assert.equal(result.value.deliveryQuality, "full");
-    assert.deepEqual(result.value.review.excluded, [{ id: "w1", quote }]);
+      undefined, undefined, [], undefined, { hostDeliveryGate: deliveryReview });
+    assert.notEqual(result.value.deliveryQuality,"full",JSON.stringify(result.value));
     assert.equal((await loadTaskBrief(store, session.id)).phases[0].status, "blocked");
   } finally { await store.close(); }
 });
@@ -1384,12 +1370,10 @@ test("a coordinated task cannot turn a delivery error into an empty partial appr
   const { store, employee, id, session } = await employeeFixture();
   try {
     session.asyncCoordinator = true;
-    const deliveryReview = new DeliveryReview(store, session, new AbortController().signal, async () => {
-      assert.fail("asking does not run a delivery review");
-    }, new Redactor());
+    const deliveryReview = new HostDeliveryGate(store, session, new AbortController().signal, new Redactor());
     await employee.execute(id, { action: "progress", text: "核查完成", plan: [{ content: "核查", status: "completed" }] });
     const help = (options: object[]) => employee.execute(id, { action: "help", text: "按当前成果收尾？",
-      assist: { kind: "choice", options } }, undefined, undefined, [], undefined, { deliveryReview });
+      assist: { kind: "choice", options } }, undefined, undefined, [], undefined, { hostDeliveryGate: deliveryReview });
     const settle = { label: "按当前成果收尾交付", partialDelivery: true };
     const result = await help([settle, { label: "先挂起" }]);
     assert.equal(result.value.code, "partial_scope_missing");
@@ -1475,12 +1459,9 @@ test("accepted partial choice binds the exact displayed phase and still requires
     await employee.control({ action: "answer", id, text: "partial_delivery" });
     await employee.update(s => { employee.task(s, id).status = "running"; });
     employee.busy.set(id, { computer: false, session: session.id });
-    const deliveryReview = new DeliveryReview(store, session, new AbortController().signal, async input => {
-      assert.deepEqual(JSON.parse(input).proposal.waivedStages, [stage.id]);
-      return JSON.stringify({ passed: true, basis: "receipts", refs: ["main#" + proof.seq], missing: [] });
-    }, new Redactor());
+    const deliveryReview = new HostDeliveryGate(store, session, new AbortController().signal, new Redactor());
     const result = await employee.execute(id, { action: "complete", text: "已核对订单，海外未覆盖",
-      summary: "已核对订单", deliverableRef: [body.seq] }, undefined, undefined, [], undefined, { deliveryReview });
+      summary: "已核对订单", deliverableRef: [body.seq] }, undefined, undefined, [], undefined, { hostDeliveryGate: deliveryReview });
     assert.equal(result.value.deliveryQuality, "partial", JSON.stringify(result.value));
   } finally { await store.close(); }
 });

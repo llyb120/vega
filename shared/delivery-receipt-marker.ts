@@ -6,7 +6,7 @@ export function deliveryMarkerHeading(quality: "full" | "partial", review?: Deli
   return (quality === "partial" ? "部分交付" : "已交付") +
     (label ? (review === "skipped_by_setting" ? "·" : " · ") + label : "");
 }
-const terminalReview = [undefined,"skipped_by_setting","program_validated","skipped_low_risk"] as const;
+const terminalReview = [undefined,"skipped_by_setting","program_validated","skipped_low_risk","host_checked","host_partial"] as const;
 const terminalMarkers = new Set(["full","partial"].flatMap(q=>terminalReview.map(s=>deliveryMarkerHeading(q as "full"|"partial",s))));
 // Some older chat clients used these compact adaptive labels.
 for(const q of ["已交付","部分交付"]) terminalMarkers.add(q+"·程序校验");
