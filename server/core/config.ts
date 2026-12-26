@@ -1,4 +1,5 @@
 import type { Obj } from "./util";
+import { modelOutput } from "../../shared/output-limit";
 import { assert, expand, httpURL, object, clone } from "./util";
 import { validateMcpServer } from "../../shared/mcp-config";
 import { modelContext, validateChatContextBudget, validateContextRules } from "../../shared/context-rules";
@@ -315,6 +316,8 @@ export function modelEntries(models: Obj, prefix = ""): Record<string, Obj> {
         "reasoningEffortOverride",
         "contextWindow",
         "contextSource",
+        "maxOutputTokens",
+        "outputSource",
         "nameSource",
         "catalogName",
         "supportsImages",
@@ -503,7 +506,7 @@ export function resolveModel(
   if (allowLocalAuth && p.localAuth === "claude-code") baseURL = "https://api.anthropic.com";
   httpURL(baseURL);
   const contextWindow = modelContext(p, key, m).context,
-    maxOutputTokens = m.limit?.output || m.maxOutputTokens || 32000;
+    maxOutputTokens = modelOutput(m);
   assert(
     Number.isSafeInteger(contextWindow) &&
       Number.isSafeInteger(maxOutputTokens) &&

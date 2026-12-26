@@ -1,3 +1,4 @@
+import { outputTokens } from "../../shared/output-limit";
 import { keepOwnNameSource } from "../../shared/model-names";
 import builtinModelCapabilities from "../../shared/builtin-model-capabilities.json";
 import { stripDateSnapshotSuffix } from "../../shared/reasoning-efforts";
@@ -415,6 +416,43 @@ export function configureReasoning(
     });
   if (Object.keys(o).length) model.options = o;
 }
+// Only explicit maxima from this endpoint constrain requests. A gateway's suggested
+// budget may be much smaller than the model's output capacity.
+function liveOutputLimit(entry: Obj) {
+  const caps = [entry.top_provider?.max_completion_tokens, entry.max_output_tokens,
+    entry.max_completion_tokens, entry.maxOutputTokens, entry.limit?.output]
+    .map(outputTokens).filter((value): value is number => value !== undefined);
+  return caps.length ? Math.min(...caps) : undefined;
+}
+
+function outputBase(id: string, preset: string) {
+  if (preset === "opendesign" &&
+      (stripDateSnapshotSuffix(id) || id).toLowerCase() === "deepseek-v4.1-flash-eco")
+    return "deepseek-v4.1-flash";
+  return stripCatalogVariantSuffix(id);
+}
+
+// Output, reasoning and variant lookups share identical full-catalog scans, including misses.
+// Keep the cache scoped to one discovery so a refresh always observes new metadata.
+function catalogLookup(catalog: Obj | undefined) {
+  const cache = new Map<string, Obj | undefined>();
+  return (id: string) => {
+    if (!cache.has(id)) cache.set(id, catalogModel(catalog, id));
+    return cache.get(id);
+  };
+}
+
+function catalogOutput(known: Obj, lookup: ReturnType<typeof catalogLookup>, id: string) {
+  let own = known[id];
+  if (!own) {
+    const lower = id.toLowerCase();
+    const matches = Object.keys(known).filter(key => key.toLowerCase() === lower);
+    if (matches.length === 1) own = known[matches[0]];
+  }
+  const canonical = typeof own?.canonical_model_id === "string" && own.canonical_model_id.trim();
+  return outputTokens(own?.limit?.output) ?? outputTokens(lookup(canonical || id)?.limit?.output);
+}
+
 export function convertCatalog(
   list: Obj | null,
   meta?: Obj,
@@ -431,12 +469,13 @@ export function convertCatalog(
           .filter(([, v]: [string, any]) => v.status !== "deprecated")
           .map(([id]) => ({ id }));
   const out: Obj = {};
+  const lookup = catalogLookup(catalog);
   const skipReasoningIds = new Set<string>();
   for (const entry of entries) {
     const id = entry.id;
     if (!id || id.startsWith("jev-")) continue;
     const providerInfo = known[id],
-      info = providerInfo || catalogModel(catalog, id),
+      info = providerInfo || lookup(id),
       hasTools = entry.supported_parameters?.includes("tools"),
       // OpenDesign may declare only reasoning parameters; missing tools is not an explicit denial.
       toolCall =
@@ -470,11 +509,11 @@ export function convertCatalog(
         entry.context_window ||
         metadata.context_limit ||
         info?.limit?.context,
-      output =
-        entry.top_provider?.max_completion_tokens ||
-        entry.max_output_tokens ||
-        metadata.output_budget ||
-        info?.limit?.output;
+      cap = liveOutputLimit(entry),
+      budget = outputTokens(metadata.output_budget),
+      output = cap ?? catalogOutput(known, lookup, id);
+    if (cap) model.providerOutputCap = cap;
+    if (budget) model.outputBudget = budget;
     if (context || output)
       model.limit = {
         ...(context ? { context } : {}),
@@ -546,7 +585,7 @@ export function convertCatalog(
   for (const [id, m] of Object.entries(out)) {
     if (/\[1m\]$|-1m$/.test(id) && !m.limit?.context)
       m.limit = { ...m.limit, context: 1000000 };
-    const base = out[id.replace(/\[1m\]$|-1m$|-fast$|-paid$|:free$/, "")];
+    const base = out[stripCatalogVariantSuffix(id)];
     if (!base || base === m) continue;
     for (const key of ["modalities", "reasoning", "options", "variants"])
       if (!(key in m) && key in base) m[key] = structuredClone(base[key]);
@@ -554,9 +593,14 @@ export function convertCatalog(
       if (!m.limit?.[key] && base.limit?.[key])
         m.limit = { ...m.limit, [key]: base.limit[key] };
   }
-  const enriched = enrichBuiltinModelCapabilities(out, { skipReasoningIds });
-  if (preset === "opendesign") alignOpendesignEco(enriched);
-  return enriched;
+  if (preset === "opendesign") alignOpendesignEco(out);
+  for (const [id, model] of Object.entries(out)) {
+    if (model.limit?.output) continue;
+    const base = outputBase(id, preset);
+    const output = (base !== id ? catalogOutput(known, lookup, base) : undefined) ?? model.outputBudget;
+    if (output) model.limit = { ...model.limit, output };
+  }
+  return enrichBuiltinModelCapabilities(out, { skipReasoningIds });
 }
 
 /**
@@ -599,6 +643,8 @@ export function alignOpendesignEco(models: Obj): Obj {
       options: { ...(base.options ? structuredClone(base.options) : {}), ...(current.options || {}) },
       limit: { ...(base.limit ? structuredClone(base.limit) : {}), ...(current.limit || {}) },
     }, current);
+    for (const field of ["providerOutputCap", "outputBudget", "catalogOutput", "outputSource"])
+      if (!Object.hasOwn(current, field)) delete models[key][field];
   }
   return models;
 }
@@ -616,20 +662,33 @@ export function enrichSavedModelsCapabilities(
 ): Obj {
   if (!models || typeof models !== "object" || providerApi === "codebuddy") return models;
   const known = catalog?.[preset]?.models || {};
+  const lookup = catalogLookup(catalog);
   for (const [key, model] of Object.entries(models) as [string, Obj][]) {
     if (!model || typeof model !== "object" || Array.isArray(model)) continue;
+    const lookupId = String(model.localModel || key);
+    const baseId = stripCatalogVariantSuffix(lookupId);
+    // Handwritten models can already have variants (or explicitly disable reasoning).
+    // They still need a missing output limit, without borrowing protocol or private options.
+    if (!outputTokens(model.limit?.output) && !outputTokens(model.maxOutputTokens)) {
+      const base = outputBase(lookupId, preset);
+      const output = catalogOutput(known, lookup, lookupId) ??
+        (base !== lookupId ? catalogOutput(known, lookup, base) : undefined) ??
+        BUILTIN_BY_ID.get(base.split("/").at(-1)!.toLowerCase())?.limit?.output;
+      if (output) {
+        model.limit = { ...model.limit, output };
+        model.outputSource = "catalog";
+      }
+    }
     const hasVariants =
       model.variants && typeof model.variants === "object" && Object.keys(model.variants).length > 0;
     if (hasVariants || model.reasoning === false || model.options?.supportsReasoningEffort === false) {
       continue;
     }
-    const lookupId = String(model.localModel || key);
-    const baseId = stripCatalogVariantSuffix(lookupId);
     const reasoningInfo =
       known[lookupId] ||
       known[baseId] ||
-      catalogModel(catalog, lookupId) ||
-      (baseId !== lookupId ? catalogModel(catalog, baseId) : undefined);
+      lookup(lookupId) ||
+      (baseId !== lookupId ? lookup(baseId) : undefined);
     if (reasoningInfo) {
       const caps = reasoningInfo.reasoning_options;
       const efforts: string[] = (caps?.find((c: Obj) => c.type === "effort")?.values || []).filter(Boolean);

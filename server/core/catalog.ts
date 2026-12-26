@@ -1,3 +1,4 @@
+import { modelOutput, outputTokens } from "../../shared/output-limit";
 import { catalogLabels, observedName } from "../../shared/model-names";
 import { convertCatalog, enrichSavedModelsCapabilities, alignOpendesignEco } from "./model-capabilities";
 import { estimateCost, modelPriceIndex } from "./model-prices";
@@ -194,7 +195,7 @@ export class Catalog {
           headers,
           options: p.options,
           catalogRevision:
-            p.preset === "opendesign" ? "opendesign-tools-v3" : undefined,
+            p.preset === "opendesign" ? "opendesign-output-v4" : undefined,
         }),
       )
       .digest("hex");
@@ -315,7 +316,9 @@ export class Catalog {
               ...(m.reasoning?.canDisableThinking ? ["none"] : []),
             ].map((e) => [e, { reasoningEffort: e }]),
           );
+          const cap = outputTokens(m.maxOutputTokens);
           models[m.id] = {
+            ...(cap ? { providerOutputCap: cap } : {}),
             ...(m.name ? { name: m.name } : {}),
             limit: {
               context:
@@ -323,7 +326,7 @@ export class Catalog {
                 m.maxAllowedSize ||
                 m.maxInputTokens ||
                 128000,
-              output: m.maxOutputTokens || 32000,
+              output: cap ?? 32000,
             },
             modalities: {
               input: m.supportsImages ? ["text", "image"] : ["text"],
@@ -654,7 +657,7 @@ export class Catalog {
           );
         model.maxOutputTokens = Math.min(
           model.maxOutputTokens,
-          info.maxOutputTokens || Infinity,
+          outputTokens(info.maxOutputTokens) ?? Infinity,
         );
         model.headers = { ...model.headers, "X-Request-ID": randomUUID() };
         if (
@@ -713,7 +716,7 @@ export class Catalog {
                 m.modalities?.input?.includes("image") ??
                 false,
               context: modelContext(p, key, m).context,
-              output: m.limit?.output,
+              output: modelOutput(m),
               provider: id,
               providerScope: "user" as const,
               available: true,
@@ -762,7 +765,7 @@ export class Catalog {
                 m.modalities?.input?.includes("image") ??
                 false,
               context: modelContext(p, key, m).context,
-              output: m.limit?.output,
+              output: modelOutput(m),
               provider: id,
               available: true,
             });

@@ -156,6 +156,8 @@ docker run -d --name vega --shm-size=1g \
 
 场景数组按顺序降级；电脑场景须支持图片。变体 ID 为 `provider/model/variant/high`。厂商目录支持预设服务商，账号目录优先于 models.dev 能力补全；Coding Plan 等没有 `/models` 的端点可回退 models.dev，但不能用目录补回账号无权限模型。
 
+输出上限先看当前接口明确返回的最大值，再查 models.dev 的同服务商条目和原厂或匹配模型。OpenDesign 的 `metadata.output_budget` 仅作后备。自动上限跟随模型目录刷新，手动设置保留，实际请求仍受接口硬上限和剩余上下文约束。旧配置中与 OpenDesign 返回预算一致的目录值会恢复自动更新，其余来源不明的已保存值可点「恢复自动上限」。
+
 ### 专有订阅
 
 设置 →「服务商」选择 **CodeBuddy / WorkBuddy**（统一入口）或 Devin。CodeBuddy / WorkBuddy 登录时选择 CodeBuddy 中国站、国际站或 WorkBuddy，点击登录会立即打开窗口、绑定本次来源/站点并自动检查结果，成功后直接导入账号模型。两者通过 Vega 服务端原生直连上游，不启动本地代理、CLI 或桌面程序；「使用 Vega 已有登录」只复用 Vega 保存的网页登录（或显式环境变量凭据），不读取部署端 CLI 登录。远程 Devin 默认回调网站的`/api/providers/callback/devin`；公网部署需设置正确的`VEGA_PUBLIC_URL`并使用 HTTPS。回调独立校验一次性 state/PKCE，轮询绑定发起管理员；若官方限制回调地址，可改用手动回调并粘贴完整跳转地址。真实账号及第三方回调白名单仍需在目标部署验收。
