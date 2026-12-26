@@ -7,7 +7,7 @@ import { deliveryFinalNoticeId, readHostProofSummary, reportFrame } from "./deli
 import { partialDigest } from "./partial-delivery";
 import { containsSensitiveEnvelope } from "./review-evidence-store";
 import { normalizeCompletionCoverage } from "./coverage-submission";
-import { diagnoseFrozenCitation, type HostProofSummaryV1 } from "./host-proof";
+import { diagnoseFrozenCitation, frozenHostAssertionIndex, type HostProofSummaryV1 } from "./host-proof";
 import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 
 /**
@@ -207,15 +207,33 @@ function summarizeBreakdown(b:ToolBreakdown){
 }
 
 type CompletionClaimFields={coverageItems:number;claimFields:number;nonemptyStringClaimFields:number};
+type FrozenCompletionClaim={digest:string;chars:number;paired:boolean};
+type FrozenCompletionCounts={claimCount:number;pairedClaimCount:number;fragmentCount?:number;pairedFragmentCount?:number;unpairedFragmentCount?:number;omittedFragmentCount?:number};
+/** One index for both metrics and diagnostics, ordered as existing frozen
+ * single statements followed by frozen report fragments. These are
+ * statement counts, not requirement counts or semantic acceptance. */
+function frozenCompletionClaimIndex(proof:HostProofSummaryV1){
+  const single=(proof.requirementClaims||[]).map(c=>({digest:c.digest,chars:c.chars,paired:c.citationState!=="unlinked"}));
+  const fragments=frozenHostAssertionIndex(proof);
+  if(proof.requirementAssertions&&!fragments)return;
+  const claims=[...single,...(fragments?.items||[])];
+  const version:FrozenCompletionCounts={claimCount:claims.length,pairedClaimCount:claims.filter(c=>c.paired).length};
+  if(fragments){
+    const paired=fragments.items.filter(c=>c.paired).length;
+    Object.assign(version,{fragmentCount:fragments.items.length,pairedFragmentCount:paired,
+      unpairedFragmentCount:fragments.items.length-paired,omittedFragmentCount:fragments.omitted});
+  }
+  return {claims,version};
+}
+
 /** Inspect only owner-created final matched submissions when explicitly
  * requested. Every status describes an observed field/literal, not a guessed
  * rejection reason. Indices are frozen claim ordinals, never internal IDs. */
 async function completionCitationDiagnostics(store:Store,task:Task,root:Session,proof:HostProofSummaryV1,
-  viewerId:string,call:{seq:number;id:string;index:number;receiptSeq:number},authorize:()=>Promise<boolean>,sourceRedactor?:(sessionId:string)=>Redactor|undefined){
+  viewerId:string,call:{seq:number;id:string;index:number;receiptSeq:number},claims:readonly FrozenCompletionClaim[],authorize:()=>Promise<boolean>,sourceRedactor?:(sessionId:string)=>Redactor|undefined){
   if(viewerId!==proof.ownerId||viewerId!==proof.creatorId||!await authorize())return null;
-  const claims=proof.requirementClaims||[];
-  if(claims.length>48)return null;
-  if(!claims.some(c=>c.citationState==="unlinked"))return [];
+  if(claims.length>(proof.requirementAssertions?64:48))return null;
+  if(claims.every(c=>c.paired))return [];
   const raw=await store.performanceCompletionCoverage(root.id,call.seq,call.index,call.id);
   if(!raw||containsSensitiveEnvelope(JSON.stringify(raw)))return null;
   const normalized=normalizeCompletionCoverage(raw)||[];
@@ -224,7 +242,7 @@ async function completionCitationDiagnostics(store:Store,task:Task,root:Session,
     ((value as Row).claim as string).length===chars&&partialDigest((value as Row).claim)===digest;
   const diagnostics=[];
   for(const [index,c] of claims.entries()){
-    if(c.citationState!=="unlinked")continue;
+    if(c.paired)continue;
     const base={claimOrdinal:index+1};
     const matches=raw.filter(v=>claimMatches(v,c.digest,c.chars));
     if(claims.filter(v=>v.digest===c.digest&&v.chars===c.chars).length!==1||matches.length>1){
@@ -278,7 +296,7 @@ async function completionAssociations(store:Store,employeeId:string,ownerId:stri
   }
   const currentFrame={savedCompletionCalls:calls.length,countedCalls:counted.size,
     fieldCounts:counted.size||(!calls.length&&complete)?totals:null,complete};
-  let frozenVersion:{claimCount:number;pairedClaimCount:number}|null=null,matchedSubmission:CompletionClaimFields|null=null;
+  let frozenVersion:FrozenCompletionCounts|null=null,matchedSubmission:CompletionClaimFields|null=null;
   let citationDiagnostics:Awaited<ReturnType<typeof completionCitationDiagnostics>>|null=null;
   let matchStatus:"no_current_frozen_version"|"unavailable"|"ambiguous"|"matched"="no_current_frozen_version";
   const version=task.deliveryVersions?.at(-1);
@@ -286,8 +304,8 @@ async function completionAssociations(store:Store,employeeId:string,ownerId:stri
       (!version.ownerOnly||version.ownerOnly===viewerId)){
     const proof=await readHostProofSummary(store,employeeId,task,version.id,viewerId).catch(()=>undefined);
     if(proof&&proof.sessionId===root.id&&proof.ownerId===ownerId&&proof.revision===(task.revision||0)&&proof.generation===undefined){
-      const claims=proof.requirementClaims||[];
-      frozenVersion={claimCount:claims.length,pairedClaimCount:claims.filter(c=>c.citationState!=="unlinked").length};
+      const claimIndex=frozenCompletionClaimIndex(proof);
+      frozenVersion=claimIndex?.version??null;
       matchStatus="unavailable";
       if(completeRows&&calls.length<=MAX_COMPLETIONS&&rows.filter(r=>r.role==="assistant"&&usable(r)).every(r=>callKeys(r).complete)){
         const receipts=rows.filter(r=>r.role==="tool"&&usable(r)&&r.name==="task_complete"&&!bool(r.error)&&
@@ -311,7 +329,7 @@ async function completionAssociations(store:Store,employeeId:string,ownerId:stri
             matchedSubmission=counted.get(JSON.stringify([c.seq,c.index]))||null;
             if(matchedSubmission){
               matchStatus="matched";
-              if(authorizeDiagnostics)citationDiagnostics=await completionCitationDiagnostics(store,task,root,proof,viewerId,{...c,receiptSeq:seq},authorizeDiagnostics,sourceRedactor).catch(()=>null);
+              if(authorizeDiagnostics&&claimIndex)citationDiagnostics=await completionCitationDiagnostics(store,task,root,proof,viewerId,{...c,receiptSeq:seq},claimIndex.claims,authorizeDiagnostics,sourceRedactor).catch(()=>null);
             }
           }
         }

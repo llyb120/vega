@@ -6,13 +6,14 @@ import { causalKindLabels, causalStateLabels } from "./host-causal-display.js";
 import { hostProcessText } from "./host-proof-display.js";
 
 const props = defineProps({
-  display: Object, relations: Array, missing: Number, filterFact: Object,
+  display: Object, relations: Array, missing: Number, filterFact: Object, fragmentRefs: Array,
   facts: Array, canRead: Boolean, selectedEvent: Number, busy: Boolean,
 });
 const emit = defineEmits(["read-proof", "clear-filter"]);
 const records = ref(null), limit = ref(5);
 const visible = computed(() => props.filterFact
-  ? props.relations.filter(row => row.proofRef === props.filterFact.proofRef)
+  ? props.relations.filter(row => Array.isArray(props.filterFact.relationProofRefs)
+    ? props.filterFact.relationProofRefs.includes(row.proofRef) : row.proofRef === props.filterFact.proofRef)
   : props.relations);
 watch(() => [props.display, props.filterFact], () => {
   limit.value = 5;
@@ -40,7 +41,10 @@ function focusEndpoint(target) {
 }
 function readProof(event) {
   if (!props.canRead || !eligible.value.has(event.proofRef)) return;
-  const fact = props.filterFact?.proofRef === event.proofRef
+  // A node can serve several different fragment quotations. For these
+  // refs (also after clearing a group filter), open its own raw record only.
+  const fragment = Array.isArray(props.filterFact?.relationProofRefs) || props.fragmentRefs?.includes(event.proofRef);
+  const fact = fragment ? {proofRef:event.proofRef} : props.filterFact?.proofRef === event.proofRef
     ? props.filterFact : eligible.value.get(event.proofRef);
   emit("read-proof", {key:event.key, fact});
 }

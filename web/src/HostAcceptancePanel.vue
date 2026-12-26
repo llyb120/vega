@@ -7,21 +7,25 @@ import ProofCoverage from "./ProofCoverage.vue";
 import { hostProofDisplay } from "./host-proof-display.js";
 import { hostCoverageDisplay, hostDeliveryIssues } from "./host-coverage-display.js";
 
-const props = defineProps({ acceptance: Object, versionId: String, employeeId: String, taskId: String, groupId: String, api: Function, compact: Boolean, hideSemantic: Boolean, versionDetail: Boolean, causalIndex: Object, coverageIssues: Object, requirementSources: Array, requirementClaims: Array, openCausal: Boolean, loadDetail: Function });
+const props = defineProps({ acceptance: Object, versionId: String, employeeId: String, taskId: String, groupId: String, api: Function, compact: Boolean, hideSemantic: Boolean, versionDetail: Boolean, causalIndex: Object, coverageIssues: Object, requirementSources: Array, requirementClaims: Array, requirementAssertions:Object, openCausal: Boolean, loadDetail: Function });
 const status = computed(() => props.acceptance?.semantic === "not_performed" && props.acceptance?.factsVersion === 1 ? props.acceptance : null);
 const display = computed(() => hostCoverageDisplay(status.value));
 const issues = computed(() => hostDeliveryIssues(status.value, props.versionDetail ? props.coverageIssues : undefined));
 const issueLimit = ref(8), cardLimit=ref(3), overviewEl=ref(null);
 const proofView=computed(()=>hostProofDisplay(display.value,issues.value,props.versionDetail?props.causalIndex:undefined,
-  props.versionDetail?props.requirementSources:undefined,props.versionDetail?props.requirementClaims:undefined));
+  props.versionDetail?props.requirementSources:undefined,props.versionDetail?props.requirementClaims:undefined,props.versionDetail?props.requirementAssertions:undefined));
 const kind = computed(() => status.value?.kind === "host_gaps" ? "交付条件有缺口" : status.value?.kind === "host_partial" ? "部分成果" : "已检查交付条件");
 const claimPairing = computed(() => {
   const paired = proofView.value.cards.filter(fact => fact.claimLinked).length;
   const unpaired = proofView.value.unresolved.filter(issue => issue.claimText && !issue.fact?.claimLinked);
-  if (!paired && !unpaired.length) return;
+  const grouped = proofView.value.cards.filter(fact => fact.assertions.length);
+  if (!paired && !unpaired.length && !grouped.length) return;
   const unlinked = new Set((props.requirementClaims || []).filter(claim => claim?.citationState === "unlinked").map(claim => claim.factId));
   if (unpaired.some(issue => !unlinked.has(issue.fact?.id))) return;
-  return { total: paired + unpaired.length, paired };
+  const groupedPaired=grouped.filter(fact=>fact.assertions.every(a=>a.proofRef&&a.citationState!=="unlinked")).length;
+  return {total:paired+unpaired.length+grouped.length,paired:paired+groupedPaired,
+    multi:!!grouped.length||!!(props.versionDetail&&props.requirementAssertions?.omitted)};
+
 });
 const issuesEl = ref(null);
 const pendingPreview=computed(()=>proofView.value.pending.slice(0,2).map(x=>x.label).join("、"));
@@ -97,7 +101,7 @@ async function readSource(fact, more = false, origin = "facts", eventKey = null)
       return;
     }
     if(!more){
-      const excerpt=fact.id && (Array.isArray(page.requirementExcerpts)?page.requirementExcerpts:[]).find(x=>x?.factId===fact.id);
+      const excerpt=origin!=="assertion" && fact.id && (Array.isArray(page.requirementExcerpts)?page.requirementExcerpts:[]).find(x=>x?.factId===fact.id);
       sourceExcerpt.value=typeof excerpt?.text==="string"&&Array.from(excerpt.text).length<=320?excerpt.text:"";
     }
     sourceText.value = more ? sourceText.value + page.result : page.result;
@@ -113,6 +117,7 @@ async function readSource(fact, more = false, origin = "facts", eventKey = null)
     if (sourceRequest === controller) sourceBusy.value = false;
   }
 }
+const assertionSelected = a => sourceOrigin.value === "assertion" && causalEvent.value === a.claimId && sourceRef.value === a.proofRef;
 const factKey = (section, fact) => section.key + ":" + fact.id;
 const factSourceSelected = (section, fact) => sourceOrigin.value === "facts" && sourceRef.value === fact.proofRef && causalEvent.value === factKey(section,fact);
 const availabilityLabel = value => ({ captured: "已留存原始回执", captured_partial: "仅部分留存", inline: "有限内联片段", preview_only: "仅留存预览", sensitive_omitted: "敏感内容已省略", archive_unavailable: "原回执不可用" }[value] || "");
@@ -127,7 +132,8 @@ const availabilityLabel = value => ({ captured: "已留存原始回执", capture
       <ProofCoverage v-if="display" :display="display" :hide-semantic="hideSemantic" />
       <div v-if="claimPairing" class="proof-pairing">
         <p>{{ kind }}</p>
-        <p>有报告陈述的 {{ claimPairing.total }} 项中，{{ claimPairing.paired }} 项已配对引文。</p>
+        <p v-if="claimPairing.multi">本面板列出 {{ claimPairing.total }} 项报告陈述；{{ claimPairing.paired }} 项的已列原文片段均有对应引文。</p>
+        <p v-else>有报告陈述的 {{ claimPairing.total }} 项中，{{ claimPairing.paired }} 项已配对引文。</p>
       </div>
       <div v-if="versionDetail" class="proof-tabs" role="tablist" aria-label="核对依据与关联" @keydown="navigateTabs">
         <button v-for="tab in tabs" :key="tab.key" type="button" role="tab"
@@ -154,19 +160,37 @@ const availabilityLabel = value => ({ captured: "已留存原始回执", capture
           <li v-for="fact in proofView.cards.slice(0,cardLimit)" :key="fact.id" class="proof-conclusion">
             <div class="proof-card-heading">
               <strong class="fact-label">{{ fact.label }}</strong>
-              <span class="fact-state" :data-state="fact.tone">{{ fact.badge }}</span>
+              <span class="fact-state" :data-state="fact.tone">{{ fact.assertions.length ? fact.meaningful ? "所选记录："+fact.badge : "依据待核对" : fact.badge }}</span>
             </div>
+            <ul v-if="fact.assertions.length" class="assertion-list" aria-label="本项报告原文及依据">
+              <li v-for="a in fact.assertions" :key="a.claimId" class="assertion">
+                <div class="proof-comparison" :class="{paired: !!a.evidenceText && a.evidenceText!==a.text}">
+                  <p class="proof-report-claim"><small>{{ a.surface==='table_cell' ? '报告表格原文片段（须结合原行列阅读）' : '报告原文片段（须结合上下文阅读）' }}{{ a.evidenceText===a.text ? ' · 亦见原始记录' : '' }}</small>{{ a.text }}</p>
+                  <blockquote v-if="a.evidenceText && a.evidenceText!==a.text" class="proof-evidence"><small>{{ a.citationState==='tool_output' ? '报告引用工具返回（待核实）' : '原始依据' }}</small>{{ a.evidenceText }}</blockquote>
+                </div>
+                <p class="proof-source-caption">{{ a.citationState==='unlinked' ? '此句未关联可核对来源' : a.citationState==='tool_output' ? '对应工具返回，未判断陈述真伪' : a.freshness==='current_state_unconfirmed' ? '对应当时的原始观察，当前状态未确认' : '对应当时的原始观察，未判断陈述真伪' }}</p>
+                <button v-if="a.proofRef && api && versionId" type="button" class="sm ghost proof-source" :aria-expanded="assertionSelected(a)" :disabled="assertionSelected(a)&&sourceBusy" @click="readSource(a,false,'assertion',a.claimId)">{{ assertionSelected(a)?'收起':'查看这句话的依据' }}</button>
+                <div v-if="assertionSelected(a)" class="proof-slice">
+                  <p v-if="sourceError" role="alert">{{ sourceError }}</p><p v-else-if="sourceBusy&&!sourceText" role="status">正在读取原始记录…</p>
+                  <p v-if="sourceText && sourceCoverage==='host_received_partial'">仅收到部分原始内容，无法确认完整结果。</p>
+                  <pre v-if="sourceText">{{ sourceText }}</pre>
+                  <button v-if="nextOffset!==null" type="button" class="sm" :disabled="sourceBusy" @click="readSource(a,true,'assertion',a.claimId)">读取下一段</button>
+                </div>
+              </li>
+            </ul>
+            <template v-else>
             <div class="proof-comparison" :class="{ paired: fact.claimLinked && !fact.quoteIsClaim && fact.evidenceQuote }">
               <p v-if="fact.claimLinked" class="proof-report-claim"><small>{{ fact.quoteIsClaim ? '报告原句（亦见原始记录）' : '报告原句' }}</small>{{ fact.claimText }}</p>
               <blockquote v-if="fact.evidenceQuote && !fact.quoteIsClaim" class="proof-evidence"><small>{{ fact.evidenceQuoteLabel }}</small>{{ fact.evidence }}</blockquote>
             </div>
             <p v-if="fact.sourceText && fact.evidenceQuote" class="proof-source-caption">来源：{{ fact.sourceText }}</p>
             <p v-else-if="!fact.evidenceQuote && (fact.sourceText || versionDetail)" class="proof-source-caption">{{ fact.evidence === fact.sourceText ? "来源：" : "" }}{{ fact.evidence }}</p>
+            </template>
             <div class="proof-card-bottom">
-              <p v-if="fact.summary" class="proof-summary">{{ fact.summary }}</p>
+              <p v-if="fact.summary && (!fact.assertions.length || fact.meaningful)" class="proof-summary">{{ fact.assertions.length ? '本项所选记录：' : '' }}{{ fact.summary }}</p>
               <div class="proof-tools">
                 <button v-if="fact.relationCount" class="sm ghost proof-graph-link" type="button" @click="selectTab('graph', fact)"><Icon name="graph" :size="14" />查看关联</button>
-                <button v-if="fact.proofRef && api && versionId" type="button" class="sm ghost proof-source" :disabled="factSourceSelected(requirementSection,fact) && sourceBusy" :aria-expanded="factSourceSelected(requirementSection,fact)" :aria-label="factSourceSelected(requirementSection,fact) ? '收起原始回执' : '查看原始回执'" @click="readSource(fact,false,'facts',factKey(requirementSection,fact))">{{ factSourceSelected(requirementSection,fact) ? "收起原始记录" : "查看原始记录" }}</button>
+                <button v-if="fact.proofRef && api && versionId && !fact.assertions.some(a=>a.proofRef===fact.proofRef)" type="button" class="sm ghost proof-source" :disabled="factSourceSelected(requirementSection,fact) && sourceBusy" :aria-expanded="factSourceSelected(requirementSection,fact)" :aria-label="factSourceSelected(requirementSection,fact) ? '收起原始回执' : '查看原始回执'" @click="readSource(fact,false,'facts',factKey(requirementSection,fact))">{{ factSourceSelected(requirementSection,fact) ? "收起原始记录" : fact.assertions.length ? "查看本项其他原始记录" : "查看原始记录" }}</button>
               </div>
             </div>
 <div v-if="factSourceSelected(requirementSection,fact)" class="proof-slice">
@@ -184,6 +208,7 @@ const availabilityLabel = value => ({ captured: "已留存原始回执", capture
 </div>
           </li>
         </ul>
+        <p v-if="versionDetail && requirementAssertions?.omitted>0" class="proof-limit">另有 {{ requirementAssertions.omitted }} 条报告原文片段因展示上限未列出，不影响需求项计数。</p>
         <button v-if="proofView.cards.length > cardLimit" type="button" class="sm ghost proof-more" @click="cardLimit += 12">继续查看（其余 {{ proofView.cards.length - cardLimit }} 项）</button>
         <details v-if="proofView.unresolved.length || issues?.unnamedCount > 0 || issues?.omitted > 0" ref="issuesEl" class="requirement-issues proof-unresolved">
           <summary>
@@ -265,7 +290,7 @@ const availabilityLabel = value => ({ captured: "已留存原始回执", capture
       </div>
       <div v-if="versionDetail" :id="prefix + '-graph'" :hidden="activeTab !== 'graph'" role="tabpanel" :aria-labelledby="prefix + '-tab-graph'">
         <HostCausalIndex :display="proofView.graph" :relations="proofView.relations" :missing="proofView.missingRelations"
-          :filter-fact="filterFact" @clear-filter="selectTab('graph')" :facts="status?.facts"
+          :filter-fact="filterFact" :fragment-refs="proofView.fragmentRefs" @clear-filter="selectTab('graph')" :facts="status?.facts"
           :can-read="!!api && !!versionId && !!employeeId && !!taskId"
           :selected-event="sourceOrigin === 'causal' ? causalEvent : null" :busy="sourceBusy"
           @read-proof="({key,fact}) => readSource(fact,false,'causal',key)">
@@ -290,6 +315,10 @@ const availabilityLabel = value => ({ captured: "已留存原始回执", capture
   </details>
 </template>
 <style scoped>
+.assertion-list{list-style:none;margin:0;padding:0;min-width:0}
+.proof-conclusion-list .assertion-list>.assertion{padding:5px 0;min-width:0}
+.assertion+.assertion{border-top:1px solid var(--border)}
+
 .host-facts{min-width:0;border:1px solid var(--border);border-radius:9px;padding:10px 12px;margin:10px 0;color:var(--text);background:var(--surface)}
 .host-facts>summary{display:flex;align-items:center;gap:7px;flex-wrap:wrap;cursor:pointer;font-size:13px;list-style:none;min-width:0}
 .host-facts>summary:before{content:"›";color:var(--muted);font-size:16px}.host-facts[open]>summary:before{transform:rotate(90deg)}

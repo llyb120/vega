@@ -603,6 +603,9 @@ type PreparedReceipt=ReturnType<typeof sourceJSON>;
 // added to the manifest; the exact version/row and existing proof ACL govern
 // any later reading. Never cut a substantive statement to fit the budget.
 export type RequirementExcerptPointer={ref:string;format:"read"|"page"|"raw";start:number;chars:number;digest:string};
+/** Presentation-only association for multi-statement open clauses. A pointer
+ * belongs to this exact submission, never a raw-source grant. */
+export type RequirementAssertionInput={id:string;claim:string;pointer?:RequirementExcerptPointer;kind?:"native_observation"|"tool_output"};
 const EXCERPT_MAX=320;
 const REPORT_SOURCE_LIMIT=16;
 function excerptPointer(ref:string,format:RequirementExcerptPointer["format"],text:string,start:number,chars:number):RequirementExcerptPointer|undefined{
@@ -1011,6 +1014,9 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   const reportIssueReasons:Record<string,"self_produced">={};
   const reportNotDisclosedRefs:Record<string,readonly string[]>={};
   const claims=new Map<string,Set<string>>();
+  const reportAssertions:RequirementAssertionInput[]=[];
+  const submittedPairs=new Map<string,{ref:string;evidence:string;ambiguous:boolean}>();
+  const pairKey=(id:string,claim:string)=>JSON.stringify([id,claim]);
   const outcomes=new Map<string,Outcome>();
   const snapshots:{session:Session;cut?:string;last:number;rows:Readonly<Message>[];phaseEntry?:unknown}[]=[];
   const boundary=Math.max(task.cycleBoundarySeq||0,root.checkpointSeq||0),cycle=JSON.stringify([task.id,task.runSeq,task.cycleBoundarySeq??0]);
@@ -1092,6 +1098,11 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
       continue;
     }
     if(claim){const group=claims.get(id)||new Set<string>();group.add(claim);claims.set(id,group);}
+    if(claim&&paired){
+      const key=pairKey(id,claim),prior=submittedPairs.get(key);
+      if(!prior)submittedPairs.set(key,{ref:link.ref!,evidence:link.evidence!,ambiguous:false});
+      else if(prior.ref!==link.ref||prior.evidence!==link.evidence)prior.ambiguous=true;
+    }
     if(paired){
       const ref=link.ref!,seq=Number(ref.slice(ref.lastIndexOf("#")+1));
       addAnchor(id,ref,{ref,seq,evidence:link.evidence!},link.outcome,claim,true);
@@ -1234,6 +1245,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   for(const item of clauses){
     const words=vocabulary.get(item.id)||[];
     const results:{receipt:ActualReceipt;state:HostRequirementState;kind:RequirementEvidenceKind;excerpt?:RequirementExcerptPointer}[]=[];
+    const assertionPointers=new Map<string,{pointer:RequirementExcerptPointer;kind:"native_observation"|"tool_output"}>();
     let selfProduced=false;
     for(const a of anchors.get(item.id)||[]){
       const receipt=actualByRef.get(a.ref);
@@ -1249,8 +1261,10 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
       // invalidated in the causal ledger and in the typed checks above.
       const state:HostRequirementState=linked.kind==="tool_output"||a.outcome==="unconfirmed"||unresolvedStatement(linked.quote)?"unknown":
         a.outcome==="not_disclosed"?(explicitUndisclosed(item,linked.quote)?"not_disclosed":"unknown"):"observed";
-      results.push({receipt,state,kind:linked.kind,
-        excerpt:excerptIds.has(item.id)?statementPointer(receipt,linked.quote,linked.raw,linked.valueRawStart):undefined});
+      const excerpt=excerptIds.has(item.id)?statementPointer(receipt,linked.quote,linked.raw,linked.valueRawStart):undefined;
+      results.push({receipt,state,kind:linked.kind,excerpt});
+      if(a.claim&&excerpt&&(linked.kind==="native_observation"||linked.kind==="tool_output"))
+        assertionPointers.set(a.claim,{pointer:excerpt,kind:linked.kind});
     }
     // A generic keyword on another page is not even an investigation
     // of this explicitly source-bound question. Arbitrary tool output keeps
@@ -1286,6 +1300,12 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
         for(const r of results)if(r.state!=="not_disclosed")negatives.delete(r.receipt.ref);
         if(negatives.size)reportNotDisclosedRefs[item.id]=[...negatives];
       }
+    }
+    const group=claims.get(item.id);
+    if(group&&group.size>1)for(const claim of group){
+      const binding=assertionPointers.get(claim),pairs=submittedPairs.get(pairKey(item.id,claim));
+      reportAssertions.push({id:item.id,claim,...(binding&&pairs&&!pairs.ambiguous&&
+        reportEvidenceKinds[item.id]?.[binding.pointer.ref]===binding.kind&&binding)});
     }
   }
   // Same exact claim and valid paired source only. A conflicting second
@@ -1341,7 +1361,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   const scope=set?.scope==="closed"?"closed":items.length||set?.expectedCount?"registered":"unknown";
   const summary=summarize(scope,revisionOf(task),set,task,items,outcomes,reportEvidenceKinds),expectedSet=sha(set),
     registeredDigest=mainCoverage?.items.length&&!typedItems.some(isAuthoritativeRequirement)?sha(mainCoverage):undefined;
-  return {requirements:set,summary,gaps,requirementEvidence,reportEvidence,reportExcerpts,reportEvidenceKinds,reportClaims,reportClaimRefs,reportIssueReasons,reportNotDisclosedRefs,current:async()=>{
+  return {requirements:set,summary,gaps,requirementEvidence,reportEvidence,reportExcerpts,reportEvidenceKinds,reportClaims,reportClaimRefs,reportAssertions,reportIssueReasons,reportNotDisclosedRefs,current:async()=>{
     const freshContext=await frameIdentity(store,root,task);
     if(!context||!freshContext||freshContext.evidenceFrame!==context.evidenceFrame||sha(await ensureTaskRequirementSet(store,root,task))!==expectedSet){
       const liveTask=(await store.employeeTask(task.id))?.task;

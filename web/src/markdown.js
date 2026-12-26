@@ -607,6 +607,74 @@ function reportSeries(cells) {
   return lists.length >= 2 && lists.every(list => list.length === lists[0].length) ? series : null;
 }
 
+/**
+ * Deliberately narrow publication surface. Uses the renderer's table parser
+ * and report-series decision, never guesses inner Markdown spans.
+ * Only complete plain lines or actually displayed plain data cells qualify.
+ * These are literal excerpts, not independently adjudicated statements.
+ * Offsets retain original CRLF UTF-16 units.
+ */
+export function plainReportStatementUnits(text) {
+  const units=new Map();
+  if(typeof text!=="string"||!text||text.length>512*1024)return units;
+  const segments=text.split(/(\r\n|\r|\n)/),lines=[],offsets=[];
+  let at=0;
+  for(let i=0;i<segments.length;i+=2){
+    lines.push(segments[i]);offsets.push(at);at+=segments[i].length+(segments[i+1]?.length||0);
+  }
+  const archivePattern=new RegExp(ARCHIVE_URL_WITH_BASE_RE.source,"i");
+  const plain=value=>value.length>0&&value.length<=320&&
+    !/[\x00-\x1f\x7f\p{Cf}\x60\\*~_\[\]<>|]/u.test(value)&&!/https?:\/\//i.test(value)&&!archivePattern.test(value);
+  const put=(value,start,surface)=>{
+    const excerpt=value.trim();
+    if(plain(excerpt))units.set(start+value.indexOf(excerpt),{chars:excerpt.length,surface});
+  };
+  const special=/^\s*(?:#{1,6}\s|>|[-*+]\s|\d+[.)]\s|[-*_](?:\s*[-*_]){2,}\s*$)/;
+  const tableEnd=/^\s{0,3}(?:\x60\x60\x60|#{1,6}\s|>|[-*+]\s|\d+[.)]\s)/;
+  let fence="",comment=false,htmlTag="";
+  const unsafe=new Set();
+  for(let i=0;i<lines.length;i++){
+    const line=lines[i];
+    if(fence){if(line.trimStart().startsWith(fence))fence="";unsafe.add(i);continue;}
+    const opening=/^\s*(\x60\x60\x60|~~~)/.exec(line);
+    if(opening){fence=opening[1];unsafe.add(i);continue;}
+    if(comment){if(line.includes("-->"))comment=false;unsafe.add(i);continue;}
+    if(line.includes("<!--")){comment=line.lastIndexOf("<!--")>line.lastIndexOf("-->");unsafe.add(i);continue;}
+    if(htmlTag){if(line.toLowerCase().includes("</"+htmlTag+">"))htmlTag="";unsafe.add(i);continue;}
+    const tag=/(?:^|\s)<([a-z][a-z0-9-]*)(?:\s|>|$)/i.exec(line);
+    if(tag&&!line.toLowerCase().includes("</"+tag[1].toLowerCase()+">")&&
+      !/\/\s*>$/.test(line)&&!/^(?:br|hr|img|input|meta|link|wbr)$/i.test(tag[1])){
+      htmlTag=tag[1].toLowerCase();unsafe.add(i);
+    }
+  }
+  for(let i=0;i<lines.length;i++){
+    const line=lines[i];
+    if(unsafe.has(i)||!line.trim()||special.test(line))continue;
+    const head=tableRow(line),divider=head&&tableRow(lines[i+1]||"");
+    if(head&&divider?.length===head.length&&divider.every(cell=>/^:?-+:?$/.test(cell))){
+      ++i;
+      while(i+1<lines.length&&!tableEnd.test(lines[i+1])){
+        const cells=tableRow(lines[i+1]);
+        if(!cells)break;
+        ++i;
+        if(unsafe.has(i)||head.length>64||cells.length>64)continue;
+        const row=lines[i];
+        if(/[\\\x60*~_\[\]<>]/.test(row)||reportSeries(head.map((_,column)=>cells[column]||"")))continue;
+        let pos=offsets[i];
+        const entries=row.split("|").map(value=>{const result={value,pos};pos+=value.length+1;return result;});
+        if(!entries[0]?.value.trim())entries.shift();
+        if(entries.length&&!entries.at(-1)?.value.trim())entries.pop();
+        if(entries.length!==cells.length)continue;
+        // Renderer drops columns beyond the declared header.
+        entries.slice(0,head.length).forEach(({value,pos})=>put(value,pos,"table_cell"));
+      }
+      continue;
+    }
+    if(!/^\s/.test(line))put(line,offsets[i],"line");
+  }
+  return units;
+}
+
 function renderTableRow(cells, attributes, report) {
   const values = attributes.map((_, column) => cells[column] || "");
   const series = report ? reportSeries(values) : null;

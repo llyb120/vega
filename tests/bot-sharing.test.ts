@@ -1373,7 +1373,7 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     const id=(await worker.execute("",{action:"add",kind:"todo",text:"合成原始回执权限"})).value.id;
     const rootSession=await store.newSession({employeeId:created.id,taskId:id,ownerId:user.id,botUserId:alice.id,cwd:dir,asyncCoordinator:true,scene:"lightweight"});
     await worker.updateTask(id,task=>{task.creatorId=alice.id;task.workSession=rootSession.id;task.status="running";});
-    const body="Synthetic report. No semantic review.";
+    const body="Synthetic report.\nNo semantic review."
     async function publishObservation(callId:string,raw:string) {
       await store.append(rootSession.id,{role:"assistant",calls:[{id:callId,name:"read",arguments:{path:"/fixture/synthetic.txt"}}]});
       const row=await store.append(rootSession.id,{role:"tool",callId,name:"read",text:raw});
@@ -1387,7 +1387,8 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
             {id:"unknown-item",label:"Synthetic missing result",state:"unknown",requirementId:"unknown-item",requirementSource:"model_registered",evidenceState:"unconfirmed",investigated:true}],
           coverage:{version:1,denominator:2,evidenceCount:0,programVerifiedCount:0,sourceAssociationCount:1,toolOutputAssociationCount:0,investigatedCount:2,notDisclosedCount:0}},
         reportEvidence:{"registered-item":[refKey]},reportEvidenceKinds:{"registered-item":{[refKey]:"native_observation"}},
-        reportClaims:{"registered-item":"Synthetic report.","unknown-item":"No semantic review."},reportClaimRefs:{"registered-item":[refKey]},reportBody:body,reportExcerpts:{"registered-item":[{ref:refKey,format:"read",start:0,chars:raw.length,digest:partialDigest(raw)}]},sources:[{session:rootSession,rows:await store.messages(rootSession.id),after:0}],proofs:[{ref:refKey,tool:"read",ok:true,result:raw}]},new Redactor(),new AbortController().signal);
+        ...(callId==="proof-second"?{reportAssertions:["Synthetic report.","No semantic review."].map(claim=>({id:"registered-item",claim,kind:"native_observation" as const,pointer:{ref:refKey,format:"read" as const,start:0,chars:raw.length,digest:partialDigest(raw)}}))}:
+          {reportClaims:{"registered-item":"Synthetic report.","unknown-item":"No semantic review."},reportClaimRefs:{"registered-item":[refKey]}}),reportBody:body,reportExcerpts:{"registered-item":[{ref:refKey,format:"read",start:0,chars:raw.length,digest:partialDigest(raw)}]},sources:[{session:rootSession,rows:await store.messages(rootSession.id),after:0}],proofs:[{ref:refKey,tool:"read",ok:true,result:raw}]},new Redactor(),new AbortController().signal);
       assert.ok(proof);
       const result=await saveDeliveryVersion(store,created.id,task,body,"host_checked",undefined,body,undefined,false,undefined,undefined,undefined,proof);
       assert.ok(result);
@@ -1433,11 +1434,15 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     assert.equal(graph?.events.length,1);assert.equal(graph.events[0].proofRef,first.ref);
     assert.ok(!JSON.stringify(graph).includes("ORIGINAL_FIXTURE_ONE")&&!JSON.stringify(graph).includes(rootSession.id));
     const newer=await get(versionPath(second.id));assert.notEqual(newer.hostCausalIndex.events[0].id,graph.events[0].id);
+    assert.deepEqual(newer.hostRequirementAssertions?.items.map((x:any)=>[x.text,x.proofRef]),[["Synthetic report.",second.ref],["No semantic review.",second.ref]]);
+    assert(!JSON.stringify(newer.hostRequirementAssertions).includes("ORIGINAL_FIXTURE_TWO"));assert.equal(publicDetail.hostRequirementAssertions,undefined);
     assert.deepEqual((await get(versionPath(first.id))).hostCausalIndex,graph);
     headers=aliceHeaders;assert.deepEqual((await get(versionPath(first.id))).hostCausalIndex,graph);
     headers=bobHeaders;assert.deepEqual((await get(versionPath(first.id))).hostCausalIndex,graph);
     await get(page(first.id,first.ref),404);
     headers=await login("observer");const readOnlyDetail=await get(versionPath(first.id));assert.deepEqual(readOnlyDetail.hostCausalIndex,graph);assert.deepEqual(readOnlyDetail.hostCoverageIssues,issues);assert.deepEqual(readOnlyDetail.hostRequirementSources,publicDetail.hostRequirementSources);assert.deepEqual(readOnlyDetail.hostRequirementClaims,publicDetail.hostRequirementClaims);
+    assert.deepEqual((await get(versionPath(second.id))).hostRequirementAssertions,newer.hostRequirementAssertions);
+    await get(page(second.id,second.ref),404);
     await get(page(first.id,first.ref),404);
     headers=owner;await post(url+"/sharing",{userId:alice.id,access:"revoked"});
     headers=aliceHeaders;await get(page(first.id,first.ref),404);
