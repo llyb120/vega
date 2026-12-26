@@ -176,7 +176,7 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
           <p v-if="error" class="notice error" role="alert">{{ error }} <button class="link" type="button" @click="load(row, selection.mode)">重试</button></p>
           <p v-else-if="!result" class="notice" role="status">正在读取版本…</p>
           <template v-else-if="selection.mode === 'body'">
-            <HostAcceptancePanel v-if="result.hostAcceptance" :acceptance="result.hostAcceptance" :version-id="row.version.id" :employee-id="employeeId" :task-id="taskId" :group-id="groupId" :api="api" />
+            <HostAcceptancePanel :acceptance="result.hostAcceptance" :causal-index="result.hostCausalIndex" version-detail :version-id="row.version.id" :employee-id="employeeId" :task-id="taskId" :group-id="groupId" :api="api" />
             <details v-if="result.missing?.length" class="review-gaps" open>
               <summary>待核查 {{ result.missing.length }} 项</summary>
               <ol><li v-for="(gap, i) in result.missing" :key="i">{{ gap }}</li></ol>

@@ -1346,8 +1346,19 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     const publicDetail=await get(versionPath(first.id));
     assert.ok(publicDetail.hostAcceptance);
     assert.ok(!JSON.stringify(publicDetail.hostAcceptance).includes("ORIGINAL_FIXTURE_ONE"));
-    await post(url+"/sharing",{userId:alice.id,access:"revoked"});
+    const graph=publicDetail.hostCausalIndex;
+    assert.equal(graph?.events.length,1);assert.equal(graph.events[0].proofRef,first.ref);
+    assert.ok(!JSON.stringify(graph).includes("ORIGINAL_FIXTURE_ONE")&&!JSON.stringify(graph).includes(rootSession.id));
+    const newer=await get(versionPath(second.id));assert.notEqual(newer.hostCausalIndex.events[0].id,graph.events[0].id);
+    assert.deepEqual((await get(versionPath(first.id))).hostCausalIndex,graph);
+    headers=aliceHeaders;assert.deepEqual((await get(versionPath(first.id))).hostCausalIndex,graph);
+    headers=bobHeaders;assert.deepEqual((await get(versionPath(first.id))).hostCausalIndex,graph);
+    await get(page(first.id,first.ref),404);
+    headers=await login("observer");assert.deepEqual((await get(versionPath(first.id))).hostCausalIndex,graph);
+    await get(page(first.id,first.ref),404);
+    headers=owner;await post(url+"/sharing",{userId:alice.id,access:"revoked"});
     headers=aliceHeaders;await get(page(first.id,first.ref),404);
+    const revoked=await fetch(origin+"/api"+versionPath(first.id),{headers});assert.notEqual(revoked.status,200);
     headers=owner;
   });
 

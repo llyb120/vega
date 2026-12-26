@@ -7,7 +7,7 @@ import {Store,type Session,type Message,adaptiveReviewPendingValue} from "../ser
 import type {Task} from "../server/core/employee";
 import type {Proof} from "../server/core/delivery-review";
 import {Redactor} from "../server/core/util";
-import {buildHostProofSummary,hostProofCurrent,validHostProofSummary} from "../server/core/host-proof";
+import {buildHostProofSummary,hostProofCurrent,validHostProofSummary,projectHostCausalIndex,type HostProofSummaryV1} from "../server/core/host-proof";
 import {saveDeliveryVersion,readDeliveryVersion,readHostProofSummary,deliveryProofSlice,versionNotice} from "../server/core/delivery-versions";
 import {saveReviewEvidence,openReviewEvidence,openCounterEvidence,evidenceChunkKind,evidenceSourceKind} from "../server/core/review-evidence-store";
 import {partialDigest} from "../server/core/partial-delivery";
@@ -196,6 +196,7 @@ test("legacy report history does not acquire current host facts or get falsely l
     assert.notEqual(next.id,old.version.id);
     const original=await readDeliveryVersion(store,"e",task,old.version.id);
     assert.equal((original as any).hostAcceptance,undefined);
+    assert.equal((original as any).hostCausalIndex,undefined);
     assert.equal(old.version.status,"final");
     assert.equal((original as any).body,body);
     assert.equal(await readHostProofSummary(store,"e",task,old.version.id,"alice"),undefined);
@@ -280,5 +281,104 @@ test("requirement capture fences late/retired writes but preserves actual pre-cr
     await store.save(RETIRED_TASK_HISTORY,task.id,{id:task.id});
     await store.transaction(async()=>captureTaskRequirementInput(store,{...task,workSession:undefined,status:"queued",revision:0},input));
     assert.equal((await store.objects(taskRequirementKind(task.id))).length,0);
+  }finally{await store.close();}
+});
+
+// Simulate the exact pre-restoration #174 schema, without inventing current
+// evidence for sources that the old writer omitted. Digest order follows the
+// actual frozen proof signature as in the persisted historical object.
+function legacyCausalSnapshot(proof:HostProofSummaryV1){
+  const old=structuredClone(proof);
+  delete old.causalTotal;
+  old.sources=old.sources.filter(b=>!b.causalOnly).map(b=>{
+    if(b.causal)delete b.causal.tool;
+    return b;
+  });
+  const {digest:_digest,...acceptance}=old.acceptance;
+  old.acceptance.digest=partialDigest({...old,acceptance});
+  assert.ok(validHostProofSummary(old));
+  return old;
+}
+
+test("causal index stays with selected frozen version; legacy omitted edges stay absent and new negative-only rows survive",async()=>{
+  const dir=await mkdtemp(join(tmpdir(),"vega-causal-version-"));let store=await Store.open(join(dir,"state.sqlite"));
+  try{
+    const {root,task}=await fixture(store),path=join(dir,"private-path-synthetic.txt"),secret="PRIVATE_RESULT_CANNOT_APPEAR";
+    const add=async(name:string,id:string,args:Record<string,unknown>,text:string,error=false)=>{
+      await store.append(root.id,{role:"assistant",calls:[{name,id,arguments:args}]});
+      const pointer=error?await saveReviewEvidence(store,root,{name,id},text,text,false,"counterevidence"):undefined;
+      const row=await store.append(root.id,{role:"tool",name,callId:id,text,...(error&&{error:true}),...(pointer&&{reviewEvidence:pointer})});
+      return {ref:"main#"+row.seq,tool:name,ok:!error,result:text} satisfies Proof;
+    };
+    const write=await add("write","w",{path,content:secret},"已写入");
+    const read=await add("read","r",{path},"1|"+secret);
+    const failed=await add("mcp_private_fixture","failure",{private:secret},"failed "+secret,true);
+    const original=await build(store,root,task,[write,read,failed]);assert.ok(original);
+    const legacy=legacyCausalSnapshot(original),v1=await publish(store,task,legacy);
+    const get=async(task:Task,id:string)=>{
+      const response=await readDeliveryVersion(store,"e",task,id);
+      assert.ok(response&&"text" in response&&response.hostCausalIndex);
+      return response.hostCausalIndex;
+    };
+    const old=await get(task,v1.id);
+    assert.equal(old.completeness,"recorded_subset");assert.equal(old.total,null);assert.equal(old.omitted,null);
+    assert.equal(old.events.length,2);
+    const priorRead=old.events.find(e=>e.kind==="observation")!;
+    assert.equal(priorRead.state,"invalidated");assert.equal(priorRead.relation,"read_after_write");
+    assert.deepEqual(priorRead.after,{id:old.events.find(e=>e.kind==="action")!.id});
+    assert.deepEqual(priorRead.invalidatedBy,{unavailable:true});
+    const retry=await add("mcp_private_fixture","retry",{private:secret},"success "+secret);
+    const later=await add("read","later",{path},"1|new "+secret);
+    const current=await build(store,root,task,[write,read,failed,retry,later]);assert.ok(current);
+    const negativeBinding=current.sources.find(b=>b.canonical===failed.ref)!;
+    assert.ok(negativeBinding.causalOnly&&!negativeBinding.rawReadable&&negativeBinding.archiveManifestHash);
+    // Losing raw diagnostic archive availability is not an acceptance gate.
+    // Its exact host-observed row remains and no raw grant was issued.
+    const failureRow=(await store.message(root.id,negativeBinding.seq))!;
+    await store.remove(evidenceSourceKind(root.id),failureRow.reviewEvidence!.id);
+    assert.ok(await hostProofCurrent(store,current,task,new Redactor(),signal));
+    // A diagnostic row captured exactly earlier may later disappear. Unlike
+    // original raw/required proof, it must not prevent the accepted delivery.
+    await store.run("DELETE FROM messages WHERE session=? AND seq=?",root.id,negativeBinding.seq);
+    assert.equal(await store.message(root.id,negativeBinding.seq),undefined);
+    assert.ok(await hostProofCurrent(store,current,task,new Redactor(),signal));
+    const v2=await publish(store,task,current),graph=await get(task,v2.id);
+    assert.equal(graph.total,5);assert.equal(graph.omitted,0);assert.equal(graph.completeness,"bounded");
+    const eventWrite=graph.events.find(e=>e.label==="写入文件")!,eventRead=graph.events.find(e=>e.relation==="read_after_write")!,negative=graph.events.find(e=>e.state==="failure")!;
+    assert.deepEqual(eventRead.after,{id:eventWrite.id});assert.deepEqual(eventRead.invalidatedBy,{id:negative.id});
+    assert.equal(eventRead.state,"invalidated");assert.equal(negative.proofRef,undefined);
+    assert.ok(!graph.events.at(-1)!.after,"a later successful observation is not contiguous through arbitrary tools");
+    assert.equal(graph.events.filter(e=>e.state==="failure").length,1,"retry cannot erase the earlier failure");
+    assert.equal(graph.events.filter(e=>e.state==="unknown").length,1);
+    assert.ok(graph.events.every((e,i)=>e.source==="main"&&e.order===i+1&&e.sourceGroup===eventRead.sourceGroup));
+    assert.ok(!JSON.stringify(graph).includes(secret)&&!JSON.stringify(graph).includes(path)&&!JSON.stringify(graph).includes(root.id)&&!JSON.stringify(graph).includes("mcp_private_fixture")&&!JSON.stringify(graph).includes("main#"));
+    assert.equal(await deliveryProofSlice(store,"e",task,v2.id,negativeBinding.proofRef,0,"alice",async()=>true),undefined);
+    assert.deepEqual(await get(task,v1.id),old,"V1 / V2 / V1 must not join later observations to an old endpoint");
+    assert.notEqual(eventRead.id,priorRead.id);
+    await store.close();store=await Store.open(join(dir,"state.sqlite"));
+    const live=(await store.employeeTask(task.id))!.task;
+    assert.deepEqual(await get(live,v1.id),old);assert.deepEqual(await get(live,v2.id),graph);
+    assert.equal((await readHostProofSummary(store,"e",live,v1.id,"alice"))?.acceptance.digest,legacy.acceptance.digest);
+    await store.save("employee","e",{id:"e",ownerId:"different"});
+    assert.equal(await readHostProofSummary(store,"e",live,v2.id,"alice"),undefined);
+    const unauthorized=await readDeliveryVersion(store,"e",live,v2.id);
+    assert.ok(!unauthorized||!("hostCausalIndex" in unauthorized)||unauthorized.hostCausalIndex===undefined);
+  }finally{await store.close();await rm(dir,{recursive:true,force:true});}
+});
+
+test("causal graph reports its true bounded denominator and cannot fabricate omitted endpoints",async()=>{
+  const store=await Store.open(":memory:");
+  try{
+    const {root,task}=await fixture(store),proofs:Proof[]=[];
+    for(let i=0;i<55;i++)proofs.push((await record(store,root,"1|sample "+i,"r"+i)).proof);
+    const snapshot=await build(store,root,task,proofs);assert.ok(snapshot);
+    const bounded=projectHostCausalIndex(snapshot);assert.ok(bounded);
+    assert.equal(bounded.total,55);assert.equal(bounded.events.length,48);assert.equal(bounded.omitted,7);
+    assert.equal(bounded.events.filter(e=>e.after||e.invalidatedBy).length,0);
+    assert.equal(bounded.events.length,new Set(bounded.events.map(e=>e.id)).size);
+    // A graph is derived only after checking the signed snapshot. No fallback
+    // to a current task row if a persisted version/graph is tampered with.
+    const tampered=structuredClone(snapshot);tampered.causalTotal=0;
+    assert.equal(projectHostCausalIndex(tampered),undefined);
   }finally{await store.close();}
 });

@@ -75,6 +75,7 @@ jobs:
           tests/delivery-review.test.ts
           tests/host-delivery-gate.test.ts
           tests/host-proof.test.ts
+          tests/host-causal-panel.test.ts
           tests/audit-text-protocol.test.ts
           tests/receipt-first-audit.test.ts
           tests/task-requirements.test.ts
@@ -163,6 +164,7 @@ jobs:
             tests/interim-delivery-browser.test.ts \
             tests/delivery-version-fold.test.ts \
             tests/delivery-versions-browser.test.ts \
+            tests/host-causal-panel.test.ts \
             tests/delivery-summary-browser.test.ts \
             tests/delivery-receipt-fallback.test.ts \
             tests/onboarding-browser.test.ts \

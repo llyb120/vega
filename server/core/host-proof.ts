@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { emptyHostRequirementCounts, type HostAcceptance, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
+import { emptyHostRequirementCounts, type HostAcceptance, type HostCausalEvent, type HostCausalIndex, type HostCausalEndpoint, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
 import type { Task } from "./employee";
 import type { Proof } from "./delivery-review";
 import type { Message, Session, Store } from "./store";
@@ -18,13 +18,16 @@ const hash = (text:string) => createHash("sha256").update(text).digest("hex");
 const DIGEST = /^[a-f0-9]{64}$/;
 const FACT_LIMIT = 48;
 const PAGE_SIZE = 4096;
+const CAUSAL_LIMIT = 48;
 export type HostProofSource = {session:Session;rows:readonly Readonly<Message>[];after:number;retirement?:string};
 type SourceBinding = {
   session:string; seq:number; authorSeq?:number; authorDigest?:string;
   canonical:string; proofRef:string; scope:string; currentScope:string; generation?:string;
   rowDigest:string; runDigest:string; sourceHash:string; archiveManifestHash?:string;
   availability:HostProofAvailability; negative:boolean; required:boolean; rawReadable:boolean;
-  causal?:{state:string;kind:string;rowHash:string;relation?:string;after?:string;invalidatedBy?:string};
+  causal?:{state:string;kind:string;rowHash:string;relation?:string;after?:string;invalidatedBy?:string;tool?:string};
+  /** A bounded diagnostic-only binding, never an additional acceptance or raw capability. */
+  causalOnly?:true;
 };
 type FrameBinding = {
   session:string; scope:string; currentScope:string; generation?:string;
@@ -33,6 +36,8 @@ export type HostProofSummaryV1 = {
   version:1; acceptance:HostAcceptance; taskId:string; employeeId:string; sessionId:string; ownerId:string;
   creatorId:string; scopeDigest:string; frame:FrameBinding; generation?:string; revision:number;
   bodyDigest:string; requirementDigest?:string; taskFence:string; sources:SourceBinding[];
+  /** Only new snapshots know the actual eligible ledger denominator. */
+  causalTotal?:number;
 };
 
 const stableScope = (s:Session) => partialDigest([s.id,s.ownerId,s.taskId,s.employeeId,s.groupId,s.taskGroupId,s.botUserId,s.phaseParent,s.stageSource,s.phaseRole]);
@@ -57,6 +62,59 @@ function safeLabel(v:string,redact:Redactor) {
   return containsSensitiveEnvelope(clean) ? "验收项（原文已隐藏）" : clean.slice(0,180);
 }
 function safeId(v:string) {return "f-"+hash(v);}
+// Labels and relations are host enums, never model-authored text, paths, tabs,
+// arguments, result bodies, or private expert/session identifiers.
+const causalTools:Readonly<Record<string,string>>=Object.freeze({
+  read:"读取文件",write:"写入文件",edit:"编辑文件",glob:"查找文件",grep:"检索内容",ls:"目录观察",list_files:"文件列表",
+  browser_act:"浏览器操作",browser_view:"页面观察",browser_eval:"页面执行回执",browser_open:"打开页面",browser_navigate:"页面导航",
+  bash:"命令进程",bash_poll:"进程观察",background_result:"后台进程结果",ui_inspect:"界面观察",ui_patch:"界面操作",ui_screenshot:"界面截图",
+});
+const causalLabels:Record<HostCausalEvent["kind"],string>={action:"操作回执",observation:"观察回执",process:"进程回执",action_observation:"操作与后续画面",unknown:"工具回执"};
+const causalStates=new Set<HostCausalEvent["state"]>(["observed_at","invalidated","failure","unknown"]);
+const causalRelations=new Set<NonNullable<HostCausalEvent["relation"]>>(["read_after_write","same_tab_observed_later","job_completed","check_launched_after_edit"]);
+function causalTool(name:string){return Object.hasOwn(causalTools,name)?name:undefined;}
+/** Pick only saved bindings; no current session/record reads or reconstructed
+ * historical edges. A missing predecessor/invalidator stays explicitly absent. */
+function selectCausalBindings(bindings:readonly SourceBinding[]) {
+  return bindings.filter(b=>!!b.causal).slice().sort((a,b)=>
+    Number(b.causal?.state==="failure")-Number(a.causal?.state==="failure")||
+    Number(!!b.causal?.relation)-Number(!!a.causal?.relation)||Number(!!b.causal?.invalidatedBy)-Number(!!a.causal?.invalidatedBy)||
+    Number(b.required)-Number(a.required)).slice(0,CAUSAL_LIMIT);
+}
+export function projectHostCausalIndex(proof:HostProofSummaryV1):HostCausalIndex|undefined {
+  if(!validHostProofSummary(proof))return;
+  const selected=selectCausalBindings(proof.sources);
+  // All accepted source bindings are signed by the frozen version. Do not
+  // trust a raw/canonical endpoint printed in a report, or mint a new grant.
+  const canonical=new Map<string,SourceBinding>(), ambiguous=new Set<string>();
+  for(const b of selected){
+    if(!Number.isSafeInteger(b.seq)||b.seq<=0||b.canonical!==(b.session===proof.sessionId?"main":b.session)+"#"+b.seq||!b.causal)continue;
+    if(canonical.has(b.canonical)||ambiguous.has(b.canonical)){canonical.delete(b.canonical);ambiguous.add(b.canonical);continue;}
+    canonical.set(b.canonical,b);
+  }
+  const ordered=[...canonical.values()].sort((a,b)=>Number(b.session===proof.sessionId)-Number(a.session===proof.sessionId)||a.session.localeCompare(b.session)||a.seq-b.seq);
+  const ids=new Map(ordered.map(b=>[b.canonical,"c-"+partialDigest([proof.acceptance.digest,b.canonical,b.rowDigest])]));
+  const grants=new Set(proof.acceptance.facts.flatMap(f=>validProofRef(f.proofRef)?[f.proofRef]:[]));
+  const positions=new Map<string,number>();
+  const events:HostCausalEvent[]=ordered.map(b=>{
+    const c=b.causal!,kind=Object.hasOwn(causalLabels,c.kind)?c.kind as HostCausalEvent["kind"]:"unknown";
+    const state=causalStates.has(c.state as HostCausalEvent["state"])?c.state as HostCausalEvent["state"]:"unknown";
+    const sourceGroup="s-"+partialDigest([proof.acceptance.digest,b.session]),order=(positions.get(sourceGroup)||0)+1;
+    positions.set(sourceGroup,order);
+    const endpoint=(ref:string,later:boolean):HostCausalEndpoint=>{
+      const other=canonical.get(ref),id=ids.get(ref);
+      return other&&id&&other.session===b.session&&(later?other.seq>b.seq:other.seq<b.seq)?{id}:{unavailable:true};
+    };
+    const relation=causalRelations.has(c.relation as NonNullable<HostCausalEvent["relation"]>)?c.relation as NonNullable<HostCausalEvent["relation"]>:undefined;
+    return {id:ids.get(b.canonical)!,label:c.tool&&Object.hasOwn(causalTools,c.tool)?causalTools[c.tool]!:causalLabels[kind],
+      source:b.session===proof.sessionId?"main":"expert",sourceGroup,order,kind,state,
+      ...(relation&&{relation,after:c.after?endpoint(c.after,false):{unavailable:true as const}}),
+      ...(state==="invalidated"&&c.invalidatedBy&&{invalidatedBy:endpoint(c.invalidatedBy,true)}),
+      ...(b.rawReadable&&!b.causalOnly&&grants.has(b.proofRef)&&{proofRef:b.proofRef})};
+  });
+  const total=Number.isSafeInteger(proof.causalTotal)&&proof.causalTotal!>=events.length?proof.causalTotal!:null;
+  return {version:1,completeness:total===null?"recorded_subset":"bounded",total,omitted:total===null?null:total-events.length,events};
+}
 function eligibleRawTool(name:string) {
   // Actual bounded data/operation results, never credentials, provider or
   // scheduler internals.  Generic MCP outputs/private advisor streams are not
@@ -166,7 +224,7 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
       !containsSensitiveEnvelope(row.text)&&redact.text(row.text)===row.text);
     const binding:SourceBinding={session:source.id,seq,canonical:p.ref,proofRef,scope:stableScope(source),currentScope:currentScope(source),
       generation:sourceCut?.generation,rowDigest:rowDigest(row),runDigest:runDigest(source,seq),...identity,negative,required:required.has(p.ref),rawReadable,...author,
-      ...(causal&&{causal:{state:causal.state,kind:causal.kind,rowHash:causal.rowHash,relation:causal.relation,after:causal.after,invalidatedBy:causal.invalidatedBy}})};
+      ...(causal&&{causal:{state:causal.state,kind:causal.kind,rowHash:causal.rowHash,relation:causal.relation,after:causal.after,invalidatedBy:causal.invalidatedBy,tool:causalTool(causal.tool)}})};
     bindings.set(p.ref,binding);
     let detail=state==="failed"?"失败或未完成":state==="pending"?"仍在运行":state==="observed"?"已记录实际回执":"结果尚未确定";
     if(Number.isInteger(row.commandReceipt?.exit))detail="进程退出码 "+row.commandReceipt!.exit+(state==="failed"?"（失败）":"（仅证明退出状态）");
@@ -191,10 +249,14 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   // Retain all required and all published source identities; omitted diagnostic
   // observations can be inspected in the ordinary historical record.
   const exposed=new Set(facts.flatMap(f=>f.proofRef?[f.proofRef]:[]));
-  const frozenSources=[...bindings.values()].filter(b=>b.required||exposed.has(b.proofRef));
+  const savedCausal=new Set(selectCausalBindings([...bindings.values()]).map(b=>b.canonical));
+  // Retain existing acceptance capabilities plus a bounded diagnostic index.
+  // The extra rows have already passed the same exact host row/source checks
+  // above. No extra evidence acquisition; they cannot introduce a raw grant.
+  const frozenSources=[...bindings.values()].flatMap(b=>b.required||exposed.has(b.proofRef)?[b]:savedCausal.has(b.canonical)?[{...b,causalOnly:true as const,rawReadable:false}]:[]);
   const result:HostProofSummaryV1={version:1,taskId:task.id,employeeId:root.employeeId,sessionId:root.id,ownerId:root.ownerId,
     creatorId:taskCreator(task,root.ownerId),scopeDigest,frame,generation:cut?.generation,revision:task.revision||0,bodyDigest:input.bodyDigest,
-    requirementDigest:requirements?.digest,taskFence:taskFence(task),sources:frozenSources,
+    requirementDigest:requirements?.digest,taskFence:taskFence(task),sources:frozenSources,causalTotal:ledger.events.length,
     acceptance:{kind:input.disposition,semantic:"not_performed",factsVersion:1,scope:requirements?.scope||"unknown",
       requiredCount:requirements?.requiredCount||0,counts:requirements?.counts||emptyHostRequirementCounts(),facts,
       omittedCount:allFacts.length-facts.length+omittedObservations,digest:""}};
@@ -226,6 +288,15 @@ export async function hostProofCurrent(store:Store,p:HostProofSummaryV1,task:Tas
       authorizationScope(root,task)!==p.scopeDigest||await store.archiveOwnerId(["employees",p.employeeId])!==p.ownerId)return false;
   for(const b of p.sources){
     signal.throwIfAborted();
+    // Diagnostic-only observations were exact-checked when captured and are
+    // immutable point-in-time records, not delivery acceptance capabilities.
+    // Losing an optional later row/archive must not introduce a new gate.
+    // The global task/frame/owner cut above and every original requirement
+    // and published raw-source fence remain unchanged.
+    if(b.causalOnly){
+      if(b.required||b.rawReadable||p.acceptance.facts.some(f=>f.proofRef===b.proofRef))return false;
+      continue;
+    }
     const actual=await sourceRow(store,p,b,root,true);if(!actual)return false;
     const {source,row}=actual;
     if(b.required&&b.negative)return false;
@@ -272,7 +343,7 @@ export async function readHostProofSlice(store:Store,p:HostProofSummaryV1,task:T
   signal.throwIfAborted();
   if(!validHostProofSummary(p)||!validProofRef(proofRef)||!Number.isSafeInteger(offset)||offset<0||!viewerId||
       task.novaVerify||task.id!==p.taskId||!await authorize()||await store.object(RETIRED_TASK_HISTORY,p.taskId))return;
-  const b=p.sources.find(s=>s.proofRef===proofRef&&s.rawReadable);
+  const b=p.sources.find(s=>s.proofRef===proofRef&&s.rawReadable&&!s.causalOnly);
   if(!b||!p.acceptance.facts.some(f=>f.proofRef===proofRef))return;
   const root=await store.session(p.sessionId).catch(()=>undefined),cut=await retiredContext(store,p.sessionId);
   if(!root||stableScope(root)!==p.frame.scope||cut?.whole||cut?.generation!==p.generation||
