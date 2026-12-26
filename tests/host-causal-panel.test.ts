@@ -225,6 +225,39 @@ test("readable proof keeps exact named evidence and explicit relations together 
   assert.match(hostProofDisplay(null,null,samePath,undefined).relationships[0].limit,/不证明文件身份/);
 });
 
+test("exact already-published quote explains report association without inventing an author claim",()=>{
+  const rows=[
+    {id:"native",kind:"native_observation",quote:"首年 12 元，续费 24 元/年",state:"observed",evidence:"unconfirmed",freshness:"current_state_unconfirmed"},
+    {id:"typed",kind:"typed_condition",quote:"匹配元素：3",state:"condition_met",evidence:"linked"},
+    {id:"tool",kind:"tool_output",quote:"工具返回倍率 0.6×",state:"unknown",evidence:"unconfirmed"},
+    {id:"legacy",quote:"旧版来源片段",state:"observed",evidence:"linked"},
+    {id:"excerpt",kind:"native_observation",state:"observed",evidence:"unconfirmed"},
+  ];
+  const display=hostCoverageDisplay({factsVersion:1,semantic:"not_performed",scope:"registered",requiredCount:rows.length,
+    facts:rows.map(x=>({id:x.id,requirementId:"req-"+x.id,label:x.id,state:x.state,evidenceState:x.evidence,proofRef:"ref-"+x.id}))})!;
+  const sources=rows.map(x=>({factId:x.id,source:"expert",label:"原始记录",citationState:x.kind,
+    evidenceText:x.quote,hasExcerpt:true,freshness:x.freshness}));
+  const cards=hostProofDisplay(display,null,undefined,sources,undefined).cards;
+  const byId=new Map(cards.map(x=>[x.id,x]));
+  for(const id of ["native","typed"]){
+    assert.equal(byId.get(id)?.evidenceQuoteLabel,"本版报告引用原文（与原始记录逐字一致）");
+    assert.equal(byId.get(id)?.claimText,undefined);
+    assert.equal(byId.get(id)?.claimLinked,false);
+  }
+  assert.equal(byId.get("native")?.evidence,rows[0].quote);
+  assert.match(byId.get("native")!.summary,/不能确认当前状态/);
+  assert.equal(byId.get("tool")?.evidenceQuoteLabel,"报告引用工具返回（待核实）");
+  assert.match(byId.get("tool")!.summary,/报告结论仍待核实/);
+  assert.equal(byId.get("legacy")?.evidenceQuoteLabel,"原始依据");
+  assert.equal(byId.get("excerpt")?.evidenceQuote,false);
+  assert.equal(byId.get("excerpt")?.claimText,undefined);
+  const explicit=hostProofDisplay(display,null,undefined,sources,[{factId:"native",text:"报告称首年价格较低",citationState:"native_observation"}]).cards[0];
+  assert.equal(explicit.claimLinked,true);
+  assert.equal(explicit.claimText,"报告称首年价格较低");
+  assert.equal(explicit.evidenceQuoteLabel,"原始依据");
+  assert.equal(explicit.quoteIsClaim,false);
+});
+
 test("real Chromium causal chain uses the selected frozen version, explicit relationships, and exact authorized evidence",{
   skip: process.env.VEGA_TEST_CHROME !== "1", timeout:90000,
 },async()=>{
@@ -348,6 +381,8 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         const primary=requirement.querySelector(".proof-conclusion-list");
         check(primary.textContent.includes("基础款月付8元")&&primary.textContent.includes("官方明确未公开额度窗口")&&primary.textContent.includes("不能推断实际数值")&&primary.querySelector(".proof-relation"),"readable requirement fact and meaning/limit not combined");
         check(primary.querySelector(".proof-report-claim")?.textContent.includes("报告原句（亦见原始记录）")&&primary.textContent.split("基础款月付8元").length===2,"exact report claim/source duplicated or not distinguished");
+        const exactSource=[...primary.querySelectorAll(".proof-conclusion")].find(el=>el.textContent.includes("官方明确未公开额度窗口"));
+        check(exactSource?.querySelector("blockquote small")?.textContent==="本版报告引用原文（与原始记录逐字一致）"&&!exactSource.querySelector(".proof-report-claim")&&exactSource.textContent.split("官方明确未公开额度窗口").length===2,"the exact published source quote is not clearly labeled or was duplicated as a fabricated claim");
         check(panel.querySelector(".proof-related").textContent.includes("修改后发起了检查")&&panel.querySelector(".proof-related").textContent.includes("进程退出码 0")&&panel.querySelector(".proof-related").textContent.includes("不等于验证通过"),"typed actual process relation not human-readable");
         panel.querySelector(".coverage-stats summary").click();await settle();
         const issueList=panel.querySelector(".requirement-issues");check(issueList,"version detail issues missing");

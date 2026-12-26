@@ -4,6 +4,9 @@ import { Store, type Session, type Message } from "../server/core/store";
 import type { Task } from "../server/core/employee";
 import { parseAuthenticatedRequirements, captureTaskRequirementInput, ensureTaskRequirementSet, checkTaskRequirements, requirementView, bindRequirementAttachmentInput, recordRequirementAttachmentChange, requirementExcerptSource, exactRequirementExcerpt } from "../server/core/task-requirements";
 import { mainCoverage, loadTaskBrief, recordPhaseInBrief, openPhaseCoverage, buildPhaseContextBrief } from "../server/core/phase-context";
+import { buildHostProofSummary, projectHostRequirementClaims, projectHostRequirementSources } from "../server/core/host-proof";
+import { partialDigest } from "../server/core/partial-delivery";
+import { Redactor } from "../server/core/util";
 
 function list(n:number,declared=n,prefix="item"){return "请逐项核查以下"+declared+"个对象：\n"+Array.from({length:n},(_,i)=>(i+1)+". "+prefix+(i+1)).join("\n");}
 async function fixture(t:any, taskText="普通任务"){
@@ -538,6 +541,40 @@ test("same receipt does not confuse a raw title or earlier statement with an exa
   const ptr=selected.reportExcerpts[id][0];
   assert.equal(exactRequirementExcerpt(requirementExcerptSource(row,ptr.format),ptr),"年付套餐价格：￥290。");
   assert.equal(selected.summary.coverage?.evidenceCount,0);
+});
+
+test("saved coverage A cannot displace the exact final published statement's validated source B",async t=>{
+  const f=await fixture(t,"要查清：\n1. 套餐价格\n2. 模型倍率");
+  const id=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items[0].id;
+  const oldQuote="套餐价格：月付￥29。",newQuote="年付套餐价格：￥290。",claim="年付290元。";
+  const add=(text:string)=>f.append(f.root,{tab:"T1",snapshotId:"fixture",url:"https://example.test/prices",text},"browser_view",{tab:"T1"});
+  const a=await add(oldQuote),refA="main#"+a.seq;
+  await mainCoverage(f.store,f.root,f.task,{items:[{id,status:"verified",ref:refA,evidence:oldQuote}]});
+  const b=await add(newQuote),refB="main#"+b.seq;
+  const source=await f.source(),report=claim+"\n\n"+newQuote;
+  const proofs=[a,b].map(row=>({ref:"main#"+row.seq,tool:"browser_view",ok:true,result:row.text!}));
+  async function project(submission:Parameters<typeof checkTaskRequirements>[4]){
+    const checked=await checkTaskRequirements(f.store,f.root,f.task,[source],submission);
+    const snapshot=await buildHostProofSummary(f.store,f.root,f.task,{disposition:"host_checked",bodyDigest:partialDigest(report),reportBody:report,
+      requirements:checked.summary,requirementEvidence:checked.requirementEvidence,reportEvidence:checked.reportEvidence,reportExcerpts:checked.reportExcerpts,
+      reportClaims:checked.reportClaims,reportClaimRefs:checked.reportClaimRefs,reportEvidenceKinds:checked.reportEvidenceKinds,
+      sources:[{...source,after:0}],proofs},new Redactor(),new AbortController().signal);
+    assert.ok(snapshot);assert.equal(snapshot.acceptance.semantic,"not_performed");assert.deepEqual(checked.gaps,[]);
+    const fact=snapshot.acceptance.facts.find(x=>x.requirementId===id)!;
+    return {checked,snapshot,fact,claim:projectHostRequirementClaims(snapshot,report)?.find(x=>x.factId===fact.id),
+      citation:projectHostRequirementSources(snapshot,report)?.find(x=>x.factId===fact.id)};
+  }
+  const good=await project([{id,claim,ref:refB,evidence:newQuote}]);
+  assert.deepEqual(good.checked.reportEvidence[id],[refA,refB],"earlier saved coverage remains first in the actual requirement evaluator");
+  assert.deepEqual(good.checked.reportClaimRefs[id],[refB]);
+  assert.equal(good.claim?.citationState,"native_observation");assert.equal(good.citation?.evidenceText,newQuote);
+  assert.equal(good.snapshot.sources.find(x=>x.proofRef===good.fact.proofRef)?.canonical,refB);
+  assert(good.snapshot.sources.some(x=>x.canonical===refA),"prior observation remains independent");
+  assert.equal(good.snapshot.acceptance.coverage?.programVerifiedCount,0);
+  const bad=await project([{id,claim,ref:refB,evidence:"伪造年付价格"}]);
+  assert.deepEqual(bad.checked.reportClaimRefs,{});assert.equal(bad.claim?.citationState,"unlinked");
+  const ambiguous=await project([{id,claim,ref:refA,evidence:oldQuote},{id,claim,ref:refB,evidence:newQuote}]);
+  assert.deepEqual(ambiguous.checked.reportClaimRefs[id],[refA,refB]);assert.equal(ambiguous.claim?.citationState,"unlinked");
 });
 
 test("a typed result does not grant a claim citation to an unrelated record in the same batch",async t=>{
