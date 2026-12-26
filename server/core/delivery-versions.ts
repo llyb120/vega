@@ -3,7 +3,7 @@ import { validHostProofSummary, readHostProofSlice, projectHostCausalIndex, type
 import type { Redactor } from "./util";
 import type { QueryPage } from "./review-evidence-query";
 import { revisionKey } from "./artifact-revision";
-import { reportReceiptExcerpt } from "../../shared/task-delivery.js";
+import { EMPTY_DELIVERY_RECEIPT, reportReceiptExcerpt } from "../../shared/task-delivery.js";
 import { verifiedVideoBuffer, type PublicationFile } from "./verification-media";
 import { verificationVideoAnchors, type VerificationMedia, type VersionVerificationMedia } from "../../shared/verification-media";
 import { unzipSync } from "fflate";
@@ -361,11 +361,38 @@ export async function deliveryProofSlice(store:Store,employee:string,task:Task,v
   return readHostProofSlice(store,proof,task,proofRef,offset,viewerId,current,redact,signal,sourceRedactor);
 }
 
+// Historical partial notices stored limits after the old opening excerpt.
+// The new projection may already display one of those limits verbatim.
+// Only remove the duplicated single-line caveat in the first host limit
+// block, never a distinct limit, question/next-action block or marker.
+function dedupeHistoricalCaveats(noticeBody:string, old:string, projected:string, row:Snapshot) {
+  const suffix=noticeBody.slice(old.length);
+  if(!/\n\n\*\*部分交付(?:[ \t]*·[ \t]*[^*\r\n]+)?\*\*$/.test(noticeBody))return suffix;
+  const end=suffix.indexOf("\n\n",2);
+  if(end<0)return suffix; // only terminal marker remains
+  const block=suffix.slice(2,end),lines=block.split("\n");
+  const list=lines.length>1&&lines.every(line=>line.startsWith("- ")&&line.length>2);
+  if(lines.length>1&&!list||/^[*>#`~]|^下一步[：:]|^后续[：:]/.test(block))return suffix;
+  const boundary=(ch:string|undefined)=>!ch||/[\s：:；;，,。！？!?、（）()]/.test(ch);
+  const duplicate=(text:string)=>{
+    if(!text||text!==text.trim()||[...text].length>240||/[\r\n<>`*]/.test(text)||old.includes(text)||
+       !row.body?.includes(text)||!row.text.includes(text))return false;
+    // Literal, complete clause only; a fragment inside another sentence
+    // does not establish that the caveat is displayed independently.
+    for(let at=projected.indexOf(text);at>=0;at=projected.indexOf(text,at+1))
+      if(boundary(projected[at-1])&&(boundary(projected[at+text.length])||boundary(text.at(-1))))return true;
+    return false;
+  };
+  const retained=lines.filter(line=>!duplicate(list?line.slice(2):line));
+  if(retained.length===lines.length)return suffix;
+  return (retained.length?"\n\n"+retained.join("\n"):"")+suffix.slice(end);
+}
+
 /** Display-only recovery of an already-published, exact immutable report.
  * Caller must have an authorized live conversation row for this same version.
  * Do not use the live task's (possibly newer) report or old draft materials.
  * Only the words present in both the body and published snapshot are quoted. */
-export async function readPublishedReportReceipt(store: Store, employee: string, task: Task, versionId: string, viewerId?: string) {
+export async function readPublishedReportReceipt(store: Store, employee: string, task: Task, versionId: string, viewerId?: string, noticeBody?: string) {
   const version=task.deliveryVersions?.find(v=>v.id===versionId);
   if(!version || !version.revisionFamily || !isFinalDeliveryVersionStatus(version.status) ||
      version.ownerOnly && version.ownerOnly!==viewerId || task.novaVerify) return "";
@@ -374,7 +401,16 @@ export async function readPublishedReportReceipt(store: Store, employee: string,
      await store.object(RETIRED_TASK_HISTORY,task.id)) return "";
   const cut=await retiredContext(store,row.session);
   if(cut?.whole || cut?.generation!==row.generation) return "";
-  return reportReceiptExcerpt(row.body,row.text);
+  const projected=reportReceiptExcerpt(row.body,row.text);
+  if(noticeBody===undefined)return projected;
+  if(!projected)return "";
+  // Only upgrade the exact prior host excerpt. A snapshot which retained
+  // evidence but not the authored summary cannot authorize this replacement.
+  const old=noticeBody.startsWith(EMPTY_DELIVERY_RECEIPT+"\n\n")?EMPTY_DELIVERY_RECEIPT:
+    reportReceiptExcerpt(row.body,row.text,true);
+  if(!old || !noticeBody.startsWith(old+"\n\n") || old===projected ||
+     old!==EMPTY_DELIVERY_RECEIPT && (!old.startsWith("**正文开头（原文节选）**\n\n") || projected.startsWith("**正文开头（原文节选）**\n\n")))return "";
+  return projected+dedupeHistoricalCaveats(noticeBody,old,projected,row);
 }
 
 export async function removeDeliveryVersions(store: Store, task: Task, preserve: DeliveryVersion[] = []) {
