@@ -577,6 +577,71 @@ test("saved coverage A cannot displace the exact final published statement's val
   assert.deepEqual(ambiguous.checked.reportClaimRefs[id],[refA,refB]);assert.equal(ambiguous.claim?.citationState,"unlinked");
 });
 
+test("two exact English claims link the same real structured browser execution value without proving source truth",async t=>{
+  const f=await fixture(t,"要查清：\n1. Safe methods\n2. Idempotent methods");
+  const [safe,idem]=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items;
+  const q1='A synthetic method is called "safe" when it is read-only.',q2="A synthetic method has the same intended effect.\nIts responses may differ.";
+  const c1="本例 safe 指只读语义。",c2="本例 idempotent 指相同预期效果。";
+  const row=await f.append(f.root,{ok:true,tab:"T1",value:{url:"https://example.test/spec",padding:"A".repeat(1350),
+    sections:[{text:q1},{text:q2}],tail:"B".repeat(1300)}},"browser_eval",{tab:"T1",code:"fixture-only"});
+  const ref="main#"+row.seq;
+  const source={...await f.source(),toolOutputRefs:new Set([ref])};
+  assert(row.text!.length>2048);assert(row.text!.includes(JSON.stringify(q1).slice(1,-1)));assert(row.text!.includes(JSON.stringify(q2).slice(1,-1)));
+  // Neither JSON escaping nor unrelated fields should hide an exact short
+  // string in a genuinely returned value. No semantic proof is granted.
+  const checked=await checkTaskRequirements(f.store,f.root,f.task,[source],[{id:safe.id,claim:c1,ref,evidence:q1},{id:idem.id,claim:c2,ref,evidence:q2}]);
+  assert.equal(checked.summary.coverage?.toolOutputAssociationCount,2);
+  assert.equal(checked.summary.coverage?.sourceAssociationCount,0);assert.equal(checked.summary.coverage?.evidenceCount,0);
+  assert.equal(checked.summary.coverage?.programVerifiedCount,0);assert.deepEqual(checked.gaps,[]);assert.deepEqual(checked.requirementEvidence,{});
+  assert.equal(checked.summary.facts.find(x=>x.id===safe.id)?.state,"unknown");
+  assert.equal(checked.summary.facts.find(x=>x.id===idem.id)?.state,"unknown");
+  assert.deepEqual(checked.reportClaimRefs,{[safe.id]:[ref],[idem.id]:[ref]});
+  // Both original quotes repeat in the published report. This must not erase
+  // the author's distinct exact statements and their validated tool linkage.
+  const report=[c1,c2,q1,q2,q1,q2].join("\n\n");
+  const proof=await buildHostProofSummary(f.store,f.root,f.task,{disposition:"host_checked",bodyDigest:partialDigest(report),reportBody:report,
+    requirements:checked.summary,requirementEvidence:checked.requirementEvidence,reportEvidence:checked.reportEvidence,reportExcerpts:checked.reportExcerpts,
+    reportClaims:checked.reportClaims,reportClaimRefs:checked.reportClaimRefs,reportEvidenceKinds:checked.reportEvidenceKinds,
+    sources:[{...source,after:0}],proofs:[{ref,tool:"browser_eval",ok:true,result:row.text!}]},new Redactor(),new AbortController().signal);
+  assert.ok(proof);assert.equal(proof.acceptance.semantic,"not_performed");
+  assert.deepEqual(projectHostRequirementClaims(proof,report)?.map(x=>[x.text,x.citationState]),[[c1,"tool_output"],[c2,"tool_output"]]);
+  assert.equal(proof.requirementExcerpts?.length??0,0,"escaped decoded text must not be assigned fabricated raw offsets");
+});
+
+test("structured browser execution quotes reject metadata, keys, ambiguity, malformed results and invalid scope",async t=>{
+  const f=await fixture(t,"要查清：\n1. First result\n2. Second result");
+  const item=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items[0],quote="An exact tool statement.",claim="报告中的独立陈述。";
+  const add=(payload:unknown)=>f.append(f.root,payload,"browser_eval",{tab:"T1",code:"fixture-only"});
+  const base={ok:true,tab:"T1"};
+  async function check(row:Message,opts:{unscoped?:boolean;selfProduced?:boolean;wrongRef?:boolean}={}){
+    const ref="main#"+row.seq,refs=opts.unscoped?[]:[ref],source={...await f.source(f.root,refs),toolOutputRefs:new Set(refs),
+      ...(opts.selfProduced&&{selfProducedRefs:new Set([ref])})};
+    return checkTaskRequirements(f.store,f.root,f.task,[source],[{id:item.id,ref:opts.wrongRef?"main#999999":ref,evidence:quote,claim}]);
+  }
+  const cases=[
+    {...base,url:quote,value:{data:"unrelated"}},
+    {...base,value:{[quote]:"unrelated"}},
+    {...base,value:{a:quote,b:quote}},
+    {...base,value:{a:quote+" "+quote}},
+    {...base,value:{a:quote},truncated:true},
+    {...base,value:{a:quote},ok:false},
+    {...base,value:{a:quote},archivePath:"archive"},
+    {...base,value:{a:quote,b:"x".repeat(64*1024+1)}},
+    {...base,value:{a:quote,b:{password:"[redacted]"}}},
+    '{"ok":true,"value":{"a":'+JSON.stringify(quote)+',"a":'+JSON.stringify(quote)+'}}',
+    '{"ok":true,"value":'+JSON.stringify(quote),
+  ];
+  for(const value of cases){const result=await check(await add(value));assert.equal(result.summary.coverage?.toolOutputAssociationCount,0);assert.deepEqual(result.reportClaimRefs,{});}
+  const row=await add({...base,value:{first:"a".repeat(1400),quote,second:"b".repeat(1300)}}),ref="main#"+row.seq;
+  const valid=await check(row);assert.equal(valid.summary.coverage?.toolOutputAssociationCount,1);assert.equal(valid.summary.coverage?.sourceAssociationCount,0);
+  assert.equal(valid.summary.coverage?.evidenceCount,0);assert.equal(valid.summary.coverage?.programVerifiedCount,0);
+  const ptr=valid.reportExcerpts[item.id][0];assert.equal(ptr.format,"raw");assert.equal(exactRequirementExcerpt(requirementExcerptSource(row,ptr.format),ptr),quote);
+  assert.deepEqual(valid.reportClaimRefs,{[item.id]:[ref]});
+  for(const opts of [{unscoped:true},{selfProduced:true},{wrongRef:true}]){const result=await check(row,opts);assert.equal(result.summary.coverage?.toolOutputAssociationCount,0);assert.deepEqual(result.reportClaimRefs,{});}
+  await f.store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...row,retiredContextReceipt:true}),f.root.id,row.seq);
+  const stale=await check(row);assert.equal(stale.summary.coverage?.toolOutputAssociationCount,0);assert.deepEqual(stale.reportClaimRefs,{});
+});
+
 test("a typed result does not grant a claim citation to an unrelated record in the same batch",async t=>{
   const f=await fixture(t);
   await f.capture("VEGA_REQUIREMENTS_V1 "+JSON.stringify({items:[{object:{key:"id",value:"target"},field:"amount",expected:"10",source:{tool:"read",target:"/synthetic/records.json"}}]}));
