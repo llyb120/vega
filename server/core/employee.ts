@@ -5627,7 +5627,11 @@ export class Employee {
                       next:"仅重新提交 task_complete，含限制合计至少删减 "+(lengthIssue.count-target)+" 字，目标 "+target+" 字；保留事实、数字、限制与原始回执，不重做。"}};
                   }
                   return {stop:paused,value:{ok:false,code:"delivery_evidence_missing",missing:verdict.missing,
-                    next:paused?"宿主核查已暂停，原稿未交付。不要重放已完成的工具。":"先依据原始回执修正缺口；确实缺失时只补授权范围内的最小核查，不重复写入或派单。"}};
+                    ...(!paused&&verdict.citationRepair&&{citationRepair:verdict.citationRepair}),
+                    ...(!paused&&verdict.citationCandidates?.length&&{citationCandidates:verdict.citationCandidates}),
+                    next:paused?"宿主核查已暂停，原稿未交付。不要重放已完成的工具。":verdict.citationRepair
+                      ?"本轮宿主发现的硬缺口仅为引用编号错误。citationRepair.invalid 标明具体编号（report 指正文、附件或限制）；existingPairs 仅展示本次已有严格原文配对的部分核查项编号、回执及类型；不自动推断其与错误编号的对应关系，不是其他结论的替代证据，也不判断当前状态或语义真值。先按原文纠正错误引用，保留已有事实、正文及真实 claim/ref/evidence；若已有回执足以完成，仅重新提交 task_complete，不重派专家、不重复浏览。确有未证明事项须如实说明，不能凭候选造证。"
+                      :"先依据原始回执修正缺口；确实缺失时只补授权范围内的最小核查，不重复写入或派单。"+(verdict.citationCandidates?.length?" 可查核原始回执候选见 citationCandidates；先核对内容，不能当作替代证据。":"")}};
                 }
               }
               const [resolvedSummary, resolvedCompletion, resolvedDeliverable] = [preResolvedSummary, preResolvedCompletion, preResolvedDeliverable];

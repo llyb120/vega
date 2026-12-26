@@ -89,8 +89,9 @@ export function receiptNamespaces(selected: readonly { ref: string }[]) {
 
 // Only resolve against the host's current-cycle observations. A bare #n in
 // evidence needs an unambiguous namespace. Markdown headings are not citations.
+export type CitationField = "evidence" | "summary" | "report";
 export function citedSources<T extends Observation>(selected: T[], evidence: string, body: string,
-  validate?: { summary: string; invalid: Set<string> }, phaseAliases?: ReadonlyMap<string,string>) {
+  validate?: { summary: string; invalid: Set<string>; invalidFields?: Map<string,Set<CitationField>>; invalidOverflow?: boolean }, phaseAliases?: ReadonlyMap<string,string>) {
   const index = new Map<string, T>();
   for (const p of selected) if (isSource(p)) {
     index.set(p.ref, p);
@@ -101,14 +102,23 @@ export function citedSources<T extends Observation>(selected: T[], evidence: str
   const named = experts.filter(id => evidence.includes(id));
   const implicit = named.length === 1 ? named[0] : stages.size === 1 ? [...stages][0] : undefined;
   const cites = new Set<T>();
-  const fields: [string, string | undefined, boolean][] = [[evidence, implicit, true], [body, undefined, false]];
-  if (validate) fields.push([validate.summary, undefined, false]);
-  for (const [text, fallback, allowBare] of fields) {
+  const fields: [string, string | undefined, boolean, CitationField][] = [[evidence, implicit, true,"evidence"], [body, undefined, false,"report"]];
+  if (validate) fields.push([validate.summary, undefined, false,"summary"]);
+  const invalidAt=(ref:string,field:CitationField)=>{
+    if(!validate)return;
+    if(validate.invalid.size>=12&&!validate.invalid.has(ref)){validate.invalidOverflow=true;return;}
+    validate.invalid.add(ref);
+    if(validate.invalidFields){
+      const known=validate.invalidFields.get(ref)||new Set<CitationField>();
+      known.add(field);validate.invalidFields.set(ref,known);
+    }
+  };
+  for (const [text, fallback, allowBare,field] of fields) {
     let priorEnd = -1, priorSource: string | undefined, priorCitation = false;
     for (const hit of text.matchAll(/(?<![\w#.-])(?:([\w-]+)(?:…|\.{3})?(?=#)|([a-fA-F0-9]{4,}|main)[ \t]+(?=m\d))?([#m])(\d{1,10})(?!\w)/g)) {
       const [, prefix, label, marker, digits] = hit;
       if (marker === "#" && digits.startsWith("0")) {
-        if (validate && (prefix === "main" || (prefix && resolve(prefix))) && validate.invalid.size < 12) validate.invalid.add(hit[0]);
+        if (validate && (prefix === "main" || (prefix && resolve(prefix)))) invalidAt(hit[0],field);
         continue;
       }
       const n = String(Number(digits)), start = hit.index!;
@@ -143,7 +153,7 @@ export function citedSources<T extends Observation>(selected: T[], evidence: str
         // the writer names it as one or groups it after an explicit receipt.
         const explicit: boolean = !external && !!(prefix || label || (marker === "m" && digits.length >= 5) ||
           (grouped && priorCitation) || namedReceipt);
-        if (explicit && !proof && validate.invalid.size < 12) validate.invalid.add(hit[0]);
+        if (explicit && !proof) invalidAt(hit[0],field);
         priorCitation = explicit;
       }
       priorEnd = start + hit[0].length;
