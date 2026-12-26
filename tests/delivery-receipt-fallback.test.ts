@@ -20,7 +20,7 @@ import eventsSubscribe from "../server/routes/api/events/subscribe.post";
 import { browserFixtureResult } from "./browser-fixture-result";
 import { deliveryNotice } from "../server/core/employee";
 import { chatVersionIndex } from "../server/core/chat-version-index";
-import { readDeliveryVersion } from "../server/core/delivery-versions";
+import { readDeliveryVersion, readPublishedReportReceipt, saveDeliveryVersion, versionText } from "../server/core/delivery-versions";
 import { EMPTY_DELIVERY_RECEIPT, reportReceiptExcerpt, deliveryChatAnswer } from "../shared/task-delivery.js";
 import { foldChatVersionCards } from "../shared/chat-version-cards";
 import type { Message } from "../server/core/store";
@@ -237,6 +237,38 @@ test("actual SQLite Engine redo, authenticated HTTP projection and App show miss
   const forgedTable=await store.messages(chat.id);
   assert((await chatVersionIndex(store,chat.id,forgedTable)).find(row=>row.seq===tabular.row.seq)!.text!.includes("不同原文"));
   await store.upsertTaskNotice(chat.id,tabular.row.taskNoticeId!,existing=>({...existing!,text:tablePrior}));
+  // Two genuine immutable, published legacy snapshots on the same task.
+  // The old excerpt retains explicit caveats that are now already in the
+  // new conclusion projection. Only exact duplicate caveats may disappear.
+  const legacyTask=structuredClone((await emp.findTask(tabular.id))!);
+  legacyTask.deliveryVersions=[];
+  const duplicate="其他窗口未披露。", distinct="还需确认某项测试。";
+  const nextReport=tableReport.replace(duplicate,"第二版窗口仍待核查。").replace("下单前确认结算页。","第二版下单前另查结算页。");
+  const nextDuplicate="第二版窗口仍待核查。", nextDistinct="第二版需复查另一项。";
+  const v1=(await saveDeliveryVersion(store,bot.id,legacyTask,versionText("已完成。",tableReport,[duplicate,distinct]),"accepted",undefined,tableReport))!.version;
+  const v2=(await saveDeliveryVersion(store,bot.id,legacyTask,versionText("已完成。",nextReport,[nextDuplicate,nextDistinct]),"accepted",undefined,nextReport))!.version;
+  const oldPartial=(body:string,redundant:string,remaining:string)=>reportReceiptExcerpt(body,body,true)+"\n\n- "+redundant+"\n- "+remaining+"\n\n**部分交付**";
+  const oldV1=oldPartial(tableReport,duplicate,distinct), oldV2=oldPartial(nextReport,nextDuplicate,nextDistinct);
+  const snapshotsBefore=JSON.stringify([await store.object("delivery-version",v1.id),await store.object("delivery-version",v2.id)]);
+  const projectedV1=await readPublishedReportReceipt(store,bot.id,legacyTask,v1.id,profile.ownerId,oldV1);
+  assert.equal(projectedV1.split(duplicate).length-1,1,"historical duplicate caveat should appear exactly once");
+  assert(projectedV1.includes(distinct)&&projectedV1.includes("下单前确认结算页。")&&!projectedV1.includes(nextDistinct));
+  const singleCaveatNotice=reportReceiptExcerpt(tableReport,tableReport,true)+"\n\n"+duplicate+"\n\n**部分交付**";
+  assert.equal((await readPublishedReportReceipt(store,bot.id,legacyTask,v1.id,profile.ownerId,singleCaveatNotice)).split(duplicate).length-1,1);
+  const fragment="窗口未披露。", fragmentNotice=oldV1.replace("- "+duplicate,"- "+fragment);
+  assert((await readPublishedReportReceipt(store,bot.id,legacyTask,v1.id,profile.ownerId,fragmentNotice)).includes("\n- "+fragment+"\n"),"a distinct fragment must not be deleted");
+  const question="**有 1 项待你确认**\n\n- A · 仍需要哪项检查？\n\n可以直接按编号回复，选项和依据见报告。";
+  const askNotice=oldV1.replace("\n\n**部分交付**","\n\n"+question+"\n\n**部分交付**");
+  assert((await readPublishedReportReceipt(store,bot.id,legacyTask,v1.id,profile.ownerId,askNotice)).includes(question));
+  const projectedV2=await readPublishedReportReceipt(store,bot.id,legacyTask,v2.id,profile.ownerId,oldV2);
+  assert.equal(projectedV2.split(nextDuplicate).length-1,1);
+  assert(projectedV2.includes(nextDistinct)&&projectedV2.includes("第二版下单前另查结算页。")&&!projectedV2.includes(distinct));
+  assert.equal(await readPublishedReportReceipt(store,bot.id,legacyTask,v1.id,profile.ownerId,oldV1),projectedV1);
+  assert.equal(await readPublishedReportReceipt(store,bot.id,legacyTask,v2.id,profile.ownerId,oldV1),"");
+  v1.ownerOnly=profile.ownerId;
+  assert.equal(await readPublishedReportReceipt(store,bot.id,legacyTask,v1.id,"member-fixture",oldV1),"");
+  assert.equal(await readPublishedReportReceipt(store,bot.id,legacyTask,v1.id,profile.ownerId,oldV1),projectedV1);
+  assert.equal(JSON.stringify([await store.object("delivery-version",v1.id),await store.object("delivery-version",v2.id)]),snapshotsBefore);
   // Emulate a status-only host publication, keeping its real exact
   // immutable delivery snapshot, notice, frame, and review status.
   const placeholder=EMPTY_DELIVERY_RECEIPT+"\n\n**已交付 · 未进行语义复核**";
