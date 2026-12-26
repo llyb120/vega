@@ -386,92 +386,10 @@ for (const interrupted of [false, true]) {
   });
 }
 
-test("actual async specialist handoff carries explicit claim and original source into one main completion without extra rounds", {timeout:30000}, async t=>{
+test("actual async specialist handoff links an exact long browser value in one main completion without extra rounds", {timeout:30000}, async t=>{
   const {engine,store}=await fixture(t);
   await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
   const employee=await engine.employee.for((await engine.employee.create({name:"Claim handoff"},"owner")).id);
-  await employee.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
-  const url="https://example.invalid/prices",nativeQuote="价目页：基础档月付8元、年付80元。",toolQuote="示例模型倍率0.6×";
-  const claim1="基础档月付8元、年付80元。",claim2="示例模型倍率0.6×（仅工具输出，未独立核对）。";
-  let views=0,main=0,specialist=0,projection="",nativeRef="",toolRef="";
-  // A real Engine/Store/task/coordinator fixture; only browser/provider
-  // inputs are synthetic, no remote access and no actual model request.
-  (engine as any).chromeFor=async()=>({execute:async(_session:string,_cwd:string,a:any)=>{
-    views++;
-    if(a.operation==="browser_view")return {tab:"T1",snapshotId:"native-s1",url,text:nativeQuote,
-      queryText:{scope:"all",scannedNodes:8000,matchedBlocks:2,returnedBlocks:1,scanLimited:true,outputLimited:true,framesQueried:1,framesOmitted:1}};
-    assert.equal(a.operation,"browser_eval");
-    return {tab:"T1",pageUrl:url,value:toolQuote};
-  }});
-  engine.providers.chat=async(model,system,rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
-    assert(!/delivery-(?:review|preview)|^audit:/.test(scene||""));
-    if(model.selection==="p/light"){
-      if(++main===1){
-        const completion=defs.find(d=>d.name==="task_complete")?.parameters.properties?.coverage as any;
-        assert.ok(completion?.items?.properties?.claim);
-        assert.match(system+" "+JSON.stringify(rows),/<本版 summary 或正文逐字完整短句>/,"claim example must reach the actual main task before dispatch");
-        return call("delegate","delegate",{scene:"computer",scope:"prices",task:"查两个已知主题：套餐价格、模型倍率",coverage:true});
-      }
-      assert.equal(main,2);
-      const host=rows.findLast(m=>m.role==="user"&&m.text?.includes("专家回执，仅供核验"))!;
-      projection=host.text!;
-      // The model sees the actual exact references and the concrete same-call
-      // format. Read the raw synthetic row only to extract references robustly;
-      // assert they are both present in the real model-facing projection.
-      const actual=await store.session(host.phaseWork!.stage!);
-      const stage=actual.id;
-      const stageRows=await store.messages(stage);
-      nativeRef=stage+"#"+stageRows.find(r=>r.name==="browser_view"&&r.role==="tool")!.seq;
-      toolRef=stage+"#"+stageRows.find(r=>r.name==="browser_eval"&&r.role==="tool")!.seq;
-      for(const marker of [nativeRef,toolRef,"native_page_candidate","tool_output","queryLimits","scope: all","scanLimited: true","outputLimited: true","实际返回的完整短句仍可引用",nativeQuote,"task_complete.coverage","<本版 summary 或正文逐字完整短句>","不为此新增调用"])assert(projection.includes(marker),marker+" absent from actual main context");
-      return call("done","task_complete",{summary:claim1+claim2,deliverableRefs:[],
-        evidence:"套餐："+nativeRef+"；倍率（仅工具输出）："+toolRef,
-        coverage:[{id:"套餐价格",claim:claim1,ref:nativeRef,evidence:nativeQuote},
-          {id:"模型倍率",claim:claim2,ref:toolRef,evidence:toolQuote}]});
-    }
-    specialist++;
-    if(specialist===1){
-      assert.match(JSON.stringify(rows),/browser_view\(query=实际关键词,scope=all,screenshot=false\)/);
-      assert.match(JSON.stringify(rows),/未命中或扫描\/输出受限不代表不存在/);
-      assert(!system.includes("scope=all,screenshot=false"),"native research preference must remain in dynamic model input");
-      return record("scope",[{id:"套餐价格"},{id:"模型倍率"}]);
-    }
-    if(specialist===2)return call("native","browser_view",{tab:"T1",query:"价目页",screenshot:false});
-    if(specialist===3)return call("tool","browser_eval",{tab:"T1",code:"String('示例模型倍率0.6×')"});
-    assert.equal(specialist,4);
-    return call("finish","task_brief",{op:"coverage",items:[
-      {id:"套餐价格",status:"verified",evidence:nativeQuote},
-      {id:"模型倍率",status:"verified",evidence:toolQuote}
-    ],review:"按指定两项范围与实际工具回执反向核对",result:claim1+claim2});
-  };
-  const {value}=await employee.execute("",{action:"add",kind:"todo",text:"调查套餐价格与模型倍率"});
-  await employee.update(s=>{employee.task(s,value.id).status="running";});
-  employee.busy.set(value.id,{computer:false,session:""});
-  await employee.run(employee.task(await employee.state(),value.id));
-  const task=employee.task(await employee.state(),value.id),root=await store.session(task.workSession!);
-  assert.equal(task.status,"done",JSON.stringify(task.waiting||task.result));assert.equal(main,2);assert.equal(specialist,4);assert.equal(views,2);
-  assert(!root.frozenSystem?.includes("本版 summary 或正文逐字完整短句"),"dynamic guidance unexpectedly changed permanent system prefix");
-  const {readDeliveryVersion}=await import("../server/core/delivery-versions");
-  const selected=await readDeliveryVersion(store,employee.employeeId,task,task.deliveryVersions!.at(-1)!.id);
-  assert.ok(selected&&"text" in selected&&selected.hostAcceptance);
-  const {readTaskPerformance}=await import("../server/core/task-performance");
-  const perf=await readTaskPerformance(store,employee.employeeId,"owner",task,{id:"owner"});
-  assert.equal(perf.completionAssociations?.matchStatus,"matched");
-  assert.deepEqual(perf.completionAssociations?.matchedSubmission,{coverageItems:2,claimFields:2,nonemptyStringClaimFields:2});
-  assert.deepEqual(perf.completionAssociations?.frozenVersion,{claimCount:2,pairedClaimCount:2});
-
-  assert.equal(selected.hostAcceptance.coverage?.sourceAssociationCount,1);
-  assert.equal(selected.hostAcceptance.coverage?.toolOutputAssociationCount,1);
-  assert.equal(selected.hostAcceptance.coverage?.programVerifiedCount,0);
-  assert.equal(selected.hostAcceptance.coverage?.evidenceCount,0,"open-topic citation is not mechanical result proof");
-  const claims=selected.hostRequirementClaims||[];
-  assert.deepEqual(claims.map(c=>[c.text,c.citationState]).sort(),[[claim1,"native_observation"],[claim2,"tool_output"]].sort());
-});
-
-test("frozen matched delivery diagnostics recognize overlong literal context without upgrading proof", {timeout:30000}, async t=>{
-  const {engine,store}=await fixture(t);
-  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
-  const employee=await engine.employee.for((await engine.employee.create({name:"Claim diagnostics"},"owner")).id);
   await employee.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
   const url="https://example.invalid/prices",nativeQuote="价目页：基础档月付8元、年付80元。",toolQuote="示例模型倍率0.6×";
   const claim1="基础档月付8元、年付80元。",claim2="示例模型倍率0.6×（仅工具输出，未独立核对）。";
@@ -540,12 +458,94 @@ test("frozen matched delivery diagnostics recognize overlong literal context wit
   const perf=await readTaskPerformance(store,employee.employeeId,"owner",task,{id:"owner"});
   assert.equal(perf.completionAssociations?.matchStatus,"matched");
   assert.deepEqual(perf.completionAssociations?.matchedSubmission,{coverageItems:2,claimFields:2,nonemptyStringClaimFields:2});
+  assert.deepEqual(perf.completionAssociations?.frozenVersion,{claimCount:2,pairedClaimCount:2});
+
+  assert.equal(selected.hostAcceptance.coverage?.sourceAssociationCount,1);
+  assert.equal(selected.hostAcceptance.coverage?.toolOutputAssociationCount,1);
+  assert.equal(selected.hostAcceptance.coverage?.programVerifiedCount,0);
+  assert.equal(selected.hostAcceptance.coverage?.evidenceCount,0,"open-topic citation is not mechanical result proof");
+  const claims=selected.hostRequirementClaims||[];
+  assert.deepEqual(claims.map(c=>[c.text,c.citationState]).sort(),[[claim1,"native_observation"],[claim2,"tool_output"]].sort());
+});
+
+test("frozen matched delivery diagnostics recognize repeated literals without upgrading proof", {timeout:30000}, async t=>{
+  const {engine,store}=await fixture(t);
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
+  const employee=await engine.employee.for((await engine.employee.create({name:"Claim diagnostics"},"owner")).id);
+  await employee.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+  const url="https://example.invalid/prices",nativeQuote="价目页：基础档月付8元、年付80元。",toolQuote="示例模型倍率0.6×";
+  const claim1="基础档月付8元、年付80元。",claim2="示例模型倍率0.6×（仅工具输出，未独立核对）。";
+  let views=0,main=0,specialist=0,projection="",nativeRef="",toolRef="";
+  // A real Engine/Store/task/coordinator fixture; only browser/provider
+  // inputs are synthetic, no remote access and no actual model request.
+  (engine as any).chromeFor=async()=>({execute:async(_session:string,_cwd:string,a:any)=>{
+    views++;
+    if(a.operation==="browser_view")return {tab:"T1",snapshotId:"native-s1",url,text:nativeQuote,
+      queryText:{scope:"all",scannedNodes:8000,matchedBlocks:2,returnedBlocks:1,scanLimited:true,outputLimited:true,framesQueried:1,framesOmitted:1}};
+    assert.equal(a.operation,"browser_eval");
+    return {tab:"T1",pageUrl:url,value:["a".repeat(2055)+toolQuote,toolQuote]};
+  }});
+  engine.providers.chat=async(model,system,rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+    assert(!/delivery-(?:review|preview)|^audit:/.test(scene||""));
+    if(model.selection==="p/light"){
+      if(++main===1){
+        const completion=defs.find(d=>d.name==="task_complete")?.parameters.properties?.coverage as any;
+        assert.ok(completion?.items?.properties?.claim);
+        assert.match(system+" "+JSON.stringify(rows),/<本版 summary 或正文逐字完整短句>/,"claim example must reach the actual main task before dispatch");
+        return call("delegate","delegate",{scene:"computer",scope:"prices",task:"查两个已知主题：套餐价格、模型倍率",coverage:true});
+      }
+      assert.equal(main,2);
+      const host=rows.findLast(m=>m.role==="user"&&m.text?.includes("专家回执，仅供核验"))!;
+      projection=host.text!;
+      // The model sees the actual exact references and the concrete same-call
+      // format. Read the raw synthetic row only to extract references robustly;
+      // assert they are both present in the real model-facing projection.
+      const actual=await store.session(host.phaseWork!.stage!);
+      const stage=actual.id;
+      const stageRows=await store.messages(stage);
+      nativeRef=stage+"#"+stageRows.find(r=>r.name==="browser_view"&&r.role==="tool")!.seq;
+      toolRef=stage+"#"+stageRows.find(r=>r.name==="browser_eval"&&r.role==="tool")!.seq;
+      for(const marker of [nativeRef,toolRef,"native_page_candidate","tool_output","queryLimits","scope: all","scanLimited: true","outputLimited: true","实际返回的完整短句仍可引用",nativeQuote,"task_complete.coverage","<本版 summary 或正文逐字完整短句>","不为此新增调用"])assert(projection.includes(marker),marker+" absent from actual main context");
+      return call("done","task_complete",{summary:claim1+claim2,deliverableRefs:[],
+        evidence:"套餐："+nativeRef+"；倍率（仅工具输出）："+toolRef,
+        coverage:[{id:"套餐价格",claim:claim1,ref:nativeRef,evidence:nativeQuote},
+          {id:"模型倍率",claim:claim2,ref:toolRef,evidence:toolQuote}]});
+    }
+    specialist++;
+    if(specialist===1){
+      assert.match(JSON.stringify(rows),/browser_view\(query=实际关键词,scope=all,screenshot=false\)/);
+      assert.match(JSON.stringify(rows),/未命中或扫描\/输出受限不代表不存在/);
+      assert(!system.includes("scope=all,screenshot=false"),"native research preference must remain in dynamic model input");
+      return record("scope",[{id:"套餐价格"},{id:"模型倍率"}]);
+    }
+    if(specialist===2)return call("native","browser_view",{tab:"T1",query:"价目页",screenshot:false});
+    if(specialist===3)return call("tool","browser_eval",{tab:"T1",code:"String('示例模型倍率0.6×')"});
+    assert.equal(specialist,4);
+    return call("finish","task_brief",{op:"coverage",items:[
+      {id:"套餐价格",status:"verified",evidence:nativeQuote},
+      {id:"模型倍率",status:"verified",evidence:toolQuote}
+    ],review:"按指定两项范围与实际工具回执反向核对",result:claim1+claim2});
+  };
+  const {value}=await employee.execute("",{action:"add",kind:"todo",text:"调查套餐价格与模型倍率"});
+  await employee.update(s=>{employee.task(s,value.id).status="running";});
+  employee.busy.set(value.id,{computer:false,session:""});
+  await employee.run(employee.task(await employee.state(),value.id));
+  const task=employee.task(await employee.state(),value.id),root=await store.session(task.workSession!);
+  assert.equal(task.status,"done",JSON.stringify(task.waiting||task.result));assert.equal(main,2);assert.equal(specialist,4);assert.equal(views,2);
+  assert(!root.frozenSystem?.includes("本版 summary 或正文逐字完整短句"),"dynamic guidance unexpectedly changed permanent system prefix");
+  const {readDeliveryVersion}=await import("../server/core/delivery-versions");
+  const selected=await readDeliveryVersion(store,employee.employeeId,task,task.deliveryVersions!.at(-1)!.id);
+  assert.ok(selected&&"text" in selected&&selected.hostAcceptance);
+  const {readTaskPerformance}=await import("../server/core/task-performance");
+  const perf=await readTaskPerformance(store,employee.employeeId,"owner",task,{id:"owner"});
+  assert.equal(perf.completionAssociations?.matchStatus,"matched");
+  assert.deepEqual(perf.completionAssociations?.matchedSubmission,{coverageItems:2,claimFields:2,nonemptyStringClaimFields:2});
   assert.deepEqual(perf.completionAssociations?.frozenVersion,{claimCount:2,pairedClaimCount:1});
   let authorizations=0;
   const diagnostic=await readTaskPerformance(store,employee.employeeId,"owner",task,{id:"owner",
     authorizeAssociationDiagnostics:async()=>{authorizations++;return true;}});
   assert.ok(authorizations>0);
-  assert.deepEqual(diagnostic.completionAssociations?.citationDiagnostics,[{claimOrdinal:2,sourceStatus:"context_exceeds_limit"}]);
+  assert.deepEqual(diagnostic.completionAssociations?.citationDiagnostics,[{claimOrdinal:2,sourceStatus:"quote_repeated"}]);
   assert.doesNotMatch(JSON.stringify(diagnostic),/示例模型倍率0.6|aaaaaaaaaa|native-s1/);
   const denied=await readTaskPerformance(store,employee.employeeId,"owner",task,{id:"owner",authorizeAssociationDiagnostics:async()=>false});
   assert.equal(denied.completionAssociations?.citationDiagnostics,null);

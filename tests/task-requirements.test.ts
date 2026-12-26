@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Store, type Session, type Message } from "../server/core/store";
 import type { Task } from "../server/core/employee";
-import { parseAuthenticatedRequirements, captureTaskRequirementInput, ensureTaskRequirementSet, checkTaskRequirements, requirementView, bindRequirementAttachmentInput, recordRequirementAttachmentChange, requirementExcerptSource, exactRequirementExcerpt, browserEvalQuoteStatus } from "../server/core/task-requirements";
+import { parseAuthenticatedRequirements, captureTaskRequirementInput, ensureTaskRequirementSet, checkTaskRequirements, requirementView, bindRequirementAttachmentInput, recordRequirementAttachmentChange, requirementExcerptSource, exactRequirementExcerpt, browserEvalQuoteStatus, BROWSER_EVAL_CONTEXT_POLICY, type BrowserEvalContextPolicy } from "../server/core/task-requirements";
 import { mainCoverage, loadTaskBrief, recordPhaseInBrief, openPhaseCoverage, buildPhaseContextBrief } from "../server/core/phase-context";
-import { buildHostProofSummary, projectHostRequirementClaims, projectHostRequirementSources } from "../server/core/host-proof";
+import { buildHostProofSummary, projectHostRequirementClaims, projectHostRequirementSources, validHostProofSummary, diagnoseFrozenBrowserEvalQuote } from "../server/core/host-proof";
 import { partialDigest } from "../server/core/partial-delivery";
 import { Redactor } from "../server/core/util";
 
@@ -680,11 +680,73 @@ test("unknown task scope has no ratio or mandatory registration",async t=>{
 
 test("browser-eval citation diagnostics distinguish absence, duplicate, long context and incomplete source without changing provenance",()=>{
   const quote="exact source quote";
-  const check=(value:unknown)=>browserEvalQuoteStatus({role:"tool",name:"browser_eval",text:JSON.stringify({ok:true,value})},quote);
+  const check=(value:unknown,policy?:BrowserEvalContextPolicy)=>browserEvalQuoteStatus({role:"tool",name:"browser_eval",text:JSON.stringify({ok:true,value})},quote,policy);
+  const leaf=(length:number)=>"x".repeat(length-quote.length)+quote;
   assert.equal(check(["another value"]),"quote_absent");
   assert.equal(check([quote,quote]),"quote_repeated");
-  assert.equal(check(["x".repeat(2055)+quote]),"context_exceeds_limit");
-  assert.equal(check(["x".repeat(2055)+"\n"+quote]),"literal_with_context");
+  assert.equal(check([leaf(2048)],"complete_value_2k"),"literal_with_context");
+  assert.equal(check([leaf(2049)],"complete_value_2k"),"context_exceeds_limit");
+  assert.equal(check([leaf(2049)]),"literal_with_context");
+  assert.equal(check([leaf(4096)]),"literal_with_context");
+  assert.equal(check([leaf(4097)]),"context_exceeds_limit");
+  assert.equal(check(["x".repeat(4097)+"\n"+quote]),"literal_with_context","explicit statement boundary within a larger leaf remains valid");
+  assert.equal(check([leaf(4096),quote]),"quote_repeated","whole decoded value is still scanned for duplicates");
   assert.equal(check([quote]),"literal_with_context");
+  const tooLong="z".repeat(2049);
+  assert.equal(browserEvalQuoteStatus({role:"tool",name:"browser_eval",text:JSON.stringify({ok:true,value:tooLong})},tooLong),"quote_outside_limits");
   assert.equal(browserEvalQuoteStatus({role:"tool",name:"browser_eval",text:JSON.stringify({ok:true,truncated:true,value:quote})},quote),"value_unavailable");
+});
+
+test("4KiB context applies only to full unique browser_eval value; native and other tools retain their original guards",async t=>{
+  const f=await fixture(t,"要查清：\n1. Native result\n2. Tool result\n3. Long tool result");
+  const [native,tool,long]=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items;
+  const q1="Native evidence.",q2="Independent tool statement.",q3="Too long tool statement.";
+  const nativeLeaf="x".repeat(2055)+q1;
+  const n=await f.append(f.root,{tab:"T1",snapshotId:"fixture",url:"https://example.test",text:nativeLeaf},"browser_view",{tab:"T1"});
+  const b=await f.append(f.root,"x".repeat(2055)+q2,"bash",{command:"synthetic"});
+  const evalRow=await f.append(f.root,{ok:true,tab:"T1",value:[ "x".repeat(2055)+q2 ]},"browser_eval",{tab:"T1",code:"synthetic"});
+  const longEval=await f.append(f.root,{ok:true,tab:"T1",value:["x".repeat(4097)+q3]},"browser_eval",{tab:"T1",code:"synthetic"});
+  const r=(row:Message)=>"main#"+row.seq;
+  const source={...await f.source(),toolOutputRefs:new Set([r(b),r(evalRow),r(longEval)])};
+  const input=[{id:native.id,claim:"本例原生页。",ref:r(n),evidence:q1},
+    {id:tool.id,claim:"本例工具。",ref:r(b),evidence:q2},
+    {id:long.id,claim:"本例超长。",ref:r(longEval),evidence:q3}];
+  let checked=await checkTaskRequirements(f.store,f.root,f.task,[source],input);
+  assert.deepEqual(checked.reportClaimRefs,{});assert.deepEqual(checked.reportEvidence,{});
+  checked=await checkTaskRequirements(f.store,f.root,f.task,[source],[input[0],{...input[1],ref:r(evalRow)},input[2]]);
+  assert.deepEqual(checked.reportClaimRefs,{[tool.id]:[r(evalRow)]});
+  assert.equal(checked.summary.coverage?.toolOutputAssociationCount,1);
+  assert.equal(checked.summary.coverage?.sourceAssociationCount,0);
+  assert.equal(checked.summary.coverage?.evidenceCount,0);
+  assert.equal(checked.summary.coverage?.programVerifiedCount,0);
+  assert(checked.summary.facts.every(fact=>fact.state==="unknown"||fact.state==="pending"));
+  assert.equal(checked.reportExcerpts[tool.id]?.length??0,0,"never display a cropped long complete context");
+  assert.deepEqual(checked.gaps,[]);
+});
+
+test("old signed frozen browser policy stays at 2KiB without modifying or upgrading historical evidence",async t=>{
+  const f=await fixture(t,"要查清：\n1. Browser result\n2. Other result");
+  const item=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items[0];
+  const quote="An exact independently returned statement.",claim="本项结论。";
+  const row=await f.append(f.root,{ok:true,tab:"T1",value:["x".repeat(2055)+quote]},"browser_eval",{tab:"T1",code:"synthetic"});
+  const ref="main#"+row.seq,source={...await f.source(),toolOutputRefs:new Set([ref])};
+  const check=await checkTaskRequirements(f.store,f.root,f.task,[source],[{id:item.id,claim}]);
+  const proof=await buildHostProofSummary(f.store,f.root,f.task,{disposition:"host_checked",bodyDigest:partialDigest(claim),reportBody:claim,
+    requirements:check.summary,requirementEvidence:check.requirementEvidence,reportEvidence:check.reportEvidence,reportExcerpts:check.reportExcerpts,
+    reportClaims:check.reportClaims,reportClaimRefs:check.reportClaimRefs,reportEvidenceKinds:check.reportEvidenceKinds,
+    sources:[{...source,after:0}],proofs:[{ref,tool:"browser_eval",ok:true,result:row.text!}]},new Redactor(),new AbortController().signal);
+  assert.ok(proof);assert.equal(proof.browserEvalContextPolicy,BROWSER_EVAL_CONTEXT_POLICY);
+  assert.equal(projectHostRequirementClaims(proof,claim)?.[0]?.citationState,"unlinked","literal presence cannot supply an omitted citation");
+  const {browserEvalContextPolicy:_,...legacy}=structuredClone(proof);
+  const {digest:discardedDigest,...legacyAcceptance}=legacy.acceptance;
+  legacy.acceptance.digest=partialDigest({...legacy,acceptance:legacyAcceptance});
+  assert(validHostProofSummary(legacy),"old v1 manifest without policy keeps its original digest algorithm");
+  const oldDigest=legacy.acceptance.digest,authorize=async()=>true;
+  assert.equal(await diagnoseFrozenBrowserEvalQuote(f.store,legacy,f.task,f.root,"alice",ref,quote,authorize),"context_exceeds_limit");
+  assert.equal(await diagnoseFrozenBrowserEvalQuote(f.store,proof,f.task,f.root,"alice",ref,quote,authorize),"literal_with_context");
+  assert.equal(await diagnoseFrozenBrowserEvalQuote(f.store,legacy,f.task,f.root,"mallory",ref,quote,authorize),"source_unavailable");
+  assert.equal(legacy.acceptance.digest,oldDigest);
+  assert.equal(projectHostRequirementClaims(legacy,claim)?.[0]?.citationState,"unlinked");
+  await f.store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...row,text:JSON.stringify({ok:true,value:quote})}),f.root.id,row.seq);
+  assert.equal(await diagnoseFrozenBrowserEvalQuote(f.store,legacy,f.task,f.root,"alice",ref,quote,authorize),"source_unavailable");
 });
