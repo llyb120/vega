@@ -1,0 +1,9 @@
+// Synthetic publication, not market data. Uses the same version payload as DeliveryVersions.
+export const lines=['基础版月付 8 元。','年付一次支付 80 元。','连续使用一年，年付比月付省 16 元。','额度能否结转，当前无法确认。','测得响应为 620 ms，未达 500 ms 目标。'];
+const verdict=['native_observation','native_observation','unlinked','unlinked','typed_mismatch'];
+const refs=['1','2',null,null,'5'].map(c=>c?'pr-'+c.repeat(64):undefined);
+const facts=lines.map((l,i)=>({id:'fact'+i,requirementId:'req'+i,label:['月付价格','年付价格','一年成本比较','额度结转','响应时间门槛'][i],state:i===4?'failed':refs[i]?'observed':'unknown',proofRef:refs[i],evidenceState:refs[i]?'linked':'unconfirmed',availability:refs[i]?'captured':'inline',investigated:true}));
+export const body=['## 应该月付还是年付？','',lines[2],'','| 计费方式 | 已公开价格 |','| --- | --- |','| 月付 | '+lines[0]+' |','| 年付 | '+lines[1]+' |','','### 还有哪些限制？','',lines[3],'',lines[4]].join('\n');
+export const version={id:'published-one',number:1,status:'host_checked',at:1798329600000,hostAcceptance:{kind:'host_checked',factsVersion:1,semantic:'not_performed',scope:'registered',requiredCount:5,counts:{pending:0,condition_met:0,observed:2,failed:1,unknown:2,waived:0},facts,coverage:{version:1,denominator:5,evidenceCount:3,programVerifiedCount:0,investigatedCount:5,notDisclosedCount:0},omittedCount:0,digest:'pr-'+'7'.repeat(64)}};
+export const detail={...version,text:body,hostRequirementSources:facts.flatMap((f,i)=>f.proofRef?[{factId:f.id,citationState:verdict[i],source:'main',hasExcerpt:true,evidenceText:lines[i]}]:[]),hostRequirementClaims:facts.map((f,i)=>({factId:f.id,text:lines[i],citationState:verdict[i],...(i===2&&{basedOn:[{factId:'fact0'},{factId:'fact1'}]})}))};
+export const sampleProof={result:'RAW_TRANSPORT_MESSAGE_NOT_FOR_READERS',requirementExcerpts:[{factId:'fact0',text:'基础版月付 8 元。'},{factId:'fact1',text:'年付一次支付 80 元。'},{factId:'fact4',text:'测得响应为 620 ms，未达 500 ms 目标。'}]};

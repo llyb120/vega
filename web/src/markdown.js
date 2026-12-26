@@ -547,7 +547,7 @@ export function renderMarkdown(text, options = {}) {
   const debug = Boolean(options.debug);
   const report = Boolean(options.report);
   const sig = typeof options.mentionSig === "string" ? options.mentionSig : mentionSignature(options.mentions);
-  const useCache = !options.streaming && str.length <= MAX_MARKDOWN_CACHE_CHARS;
+  const useCache = !options.readingMarks && !options.streaming && str.length <= MAX_MARKDOWN_CACHE_CHARS;
   const media=safeVerificationAssets(options.verificationMedia);
   const mediaSig=verificationAssetSignature(media);
   const cacheKey = useCache ? `${report ? "1" : "0"}|${debug ? "1" : "0"}|${sig.length}:${sig}|${base.length}:${base}|${mediaSig.length}:${mediaSig}|${str}` : "";
@@ -567,7 +567,7 @@ export function renderMarkdown(text, options = {}) {
   verificationAssets=new Map(media.map(a=>[a.sourceUrl,a]));
   let result;
   try {
-    result = renderBlocks(str, report);
+    result = renderBlocks(str, report, report ? options.readingMarks : undefined, options.staticReferences === true);
   } finally {
     mentionPattern = undefined;
     mentionIds = undefined;
@@ -675,7 +675,7 @@ export function plainReportStatementUnits(text) {
   return units;
 }
 
-function renderTableRow(cells, attributes, report) {
+function renderTableRow(cells, attributes, report, notes) {
   const values = attributes.map((_, column) => cells[column] || "");
   const series = report ? reportSeries(values) : null;
   const count = series?.find(Boolean)?.length || 1;
@@ -686,24 +686,40 @@ function renderTableRow(cells, attributes, report) {
       if (i && !items) return "";
       const span = series && !items ? ` rowspan="${count}"` : "";
       const body = renderInline(items ? items[i] : value, { report, cell: true });
-      return `<td${attributes[column]}${span}>${body}</td>`;
+      return `<td${attributes[column]}${span}>${body}${!series && notes ? notes(column) : ""}</td>`;
     });
     rows.push(`<tr${i ? ' class="series-continuation"' : ""}>${columns.join("")}</tr>`);
   }
   return rows.join("");
 }
 
-function renderBlocks(text, report) {
+// Marker content is generated exclusively from bounded integer IDs and fixed labels.
+function marker(item,staticRefs) {
+  if(!item||!Number.isSafeInteger(item.idx)||item.idx<0||!Array.isArray(item.numbers))return "";
+  const nums=item.numbers.filter(n=>Number.isSafeInteger(n)&&n>0&&n<=200);
+  const flag=item.kind==="inference"?"据此推断":item.kind==="gap"?"待核对":"";
+  const indices=nums.map(n=>"["+n+"]").join("");
+  const visible=item.kind==="inference"?flag+" "+indices:flag||indices;
+  if(!visible)return "";
+  if(staticRefs)return nums.length?'<sup>'+(flag||"")+nums.map(n=>'<a href="#vega-ref-'+n+'">['+n+']</a>').join("")+'</sup>':'<small>（待核对）</small>';
+  return '<button type="button" class="report-note '+(flag?"report-note-label":"")+'" data-report-note="'+item.idx+'" aria-haspopup="dialog" aria-label="'+(flag||"查看依据 "+nums.join("、"))+'">'+visible+'</button>';
+}
+function renderBlocks(text, report, marks, staticRefs=false) {
   const inline = value => renderInline(value, { report });
   const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n"),
     html = [],
     codes = [];
+  const offsets=[];
+  if(marks?.size){
+    let pos=0; for(const line of text.match(/[^\r\n]*(?:\r\n|\r|\n|$)/g)||[]){offsets.push(pos);pos+=line.length;}
+  }
+  const noteAt=at=>marker(marks?.get(at),staticRefs);
   let paragraph = [],
     listStack = [],
     quote = [];
   const flushParagraphAndQuote = () => {
     if (paragraph.length) {
-      html.push(`<p>${paragraph.map(inline).join("<br>")}</p>`);
+      html.push(`<p>${paragraph.join("<br>")}</p>`);
       paragraph = [];
     }
     if (quote.length) {
@@ -795,7 +811,7 @@ function renderBlocks(text, report) {
     if (quoted) {
       if (paragraph.length || listStack.length) {
         if (paragraph.length) {
-          html.push(`<p>${paragraph.map(inline).join("<br>")}</p>`);
+          html.push(`<p>${paragraph.join("<br>")}</p>`);
           paragraph = [];
         }
         closeListTo(0);
@@ -828,7 +844,15 @@ function renderBlocks(text, report) {
         if (/^\s{0,3}(?:```|#{1,6}\s|>|[-*+]\s|\d+[.)]\s)/.test(lines[i + 1])) break;
         const cells = tableRow(lines[i + 1]);
         if (!cells) break;
-        body.push(renderTableRow(cells, attributes, report));
+        let cellNote;
+        if(marks?.size && !/[\\`*~_\[\]<>]/.test(lines[i+1])){
+          let pos=offsets[i+1];
+          const pieces=lines[i+1].split("|").map(value=>{const at=pos+value.indexOf(value.trim());pos+=value.length+1;return {at,value};});
+          if(!pieces[0]?.value.trim())pieces.shift();
+          if(pieces.length&&!pieces.at(-1)?.value.trim())pieces.pop();
+          if(pieces.length===cells.length)cellNote=col=>pieces[col]?noteAt(pieces[col].at):"";
+        }
+        body.push(renderTableRow(cells, attributes, report,cellNote));
         i++;
       }
       const classes = "markdown-table" + (report ? " report-table" : "") + (stack ? " can-stack" : "");
@@ -845,7 +869,7 @@ function renderBlocks(text, report) {
       closeListTo(0);
     }
     if (quote.length) flushParagraphAndQuote();
-    paragraph.push(line);
+    paragraph.push(inline(line)+(marks?.size?noteAt(offsets[i]+line.indexOf(line.trim())):""));
   }
   flush();
   return { html: html.join(""), codes };

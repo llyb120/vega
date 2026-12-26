@@ -5,7 +5,8 @@ import { useStreamingText } from "./streaming-text.js";
 import { openImageFromEvent } from "./image-lightbox.js";
 import { verificationAssetSignature } from "./verification-media.js";
 
-const props = defineProps({ text: String, streaming: Boolean, report: Boolean, archiveBase: String, debug: Boolean, annotateImage: Function, verificationMedia:Array });
+const props = defineProps({ text: String, streaming: Boolean, report: Boolean, archiveBase: String, debug: Boolean, annotateImage: Function, verificationMedia:Array, readingMarks:Map });
+const emit=defineEmits(["reading-note"]);
 const text = useStreamingText(() => props.text || "", () => props.streaming, 120, onBeforeUnmount);
 // @名称 of people the reader knows are highlighted; employees the reader can open become links.
 const mentions = inject("mentions", null);
@@ -27,7 +28,7 @@ watch(() => props.streaming, (live) => {
 const rendered = computed(() => {
   if (blockMode.value) return { html: "", codes: [] };
   const { sig, list } = stableMentions.value;
-  return renderMarkdown(text.value, { mentions: list, mentionSig: sig, archiveBase: props.archiveBase, debug: props.debug, report: props.report, verificationMedia:props.verificationMedia });
+  return renderMarkdown(text.value, { mentions: list, mentionSig: sig, archiveBase: props.archiveBase, debug: props.debug, report: props.report, verificationMedia:props.verificationMedia, readingMarks:props.readingMarks });
 });
 
 let cachedContextKey = "";
@@ -68,6 +69,8 @@ const streamBlocks = computed(() => {
 });
 
 async function copy(event) {
+  const note = event.target.closest?.("button[data-report-note]");
+  if(note && props.readingMarks?.size){emit("reading-note",Number(note.dataset.reportNote),note);return;}
   const mention = event.target.closest?.("a.mention[data-employee]");
   if (mention && mentions && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.button === 0) {
     event.preventDefault();

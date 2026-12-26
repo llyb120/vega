@@ -1,0 +1,103 @@
+// Read-only publication projection. Only an exact version response may supply citations.
+// No tool ordering, fuzzy matching, source discovery or semantic adjudication here.
+import {plainReportStatementUnits} from "./markdown.js";
+import {hostCoverageDisplay,hostDeliveryIssues} from "./host-coverage-display.js";
+import {hostProofDisplay} from "./host-proof-display.js";
+
+const proofRef=r=>typeof r==="string"&&/^pr-[a-f0-9]{64}$/.test(r);
+const bounded=q=>typeof q==="string"&&q.trim()&&Array.from(q).length<=320;
+const unique=(whole,text)=>{let at=whole.indexOf(text);return at<0||whole.indexOf(text,at+1)!==-1?-1:at;};
+const grades={native_observation:"原始记录",tool_output:"采集返回",typed_condition:"条件核对",typed_mismatch:"条件不符"};
+export function reportReadingModel(version,id) {
+  const body=version?.text,s=version?.hostAcceptance;
+  if(!id||version?.id!==id||typeof body!=="string"||body.length>524288||!s?.digest||s.semantic!=="not_performed"||s.factsVersion!==1)return;
+  const display=hostCoverageDisplay(s), issues=hostDeliveryIssues(s,version.hostCoverageIssues);
+  // No operation graph supplied: this model only uses actual published result relations.
+  const results=hostProofDisplay(display,issues,undefined,version.hostRequirementSources,version.hostRequirementClaims,version.hostRequirementAssertions).results;
+  const rows=results.groups.flatMap(g=>g.items).filter(r=>r.claim);
+  if(s.scope==="unknown"&&s.requiredCount===0&&s.coverage?.denominator===null){
+    const known=new Set((s.facts||[]).filter(f=>!f.requirementId&&f.state!=="failed").map(f=>f.proofRef));
+    for(const c of (Array.isArray(version.hostReportCitations)?version.hostReportCitations:[]).slice(0,48)){
+      if(!c||!/^r-[a-f0-9]{64}$/.test(c.claimId)||!proofRef(c.proofRef)||!known.has(c.proofRef)||!["line","table_cell"].includes(c.surface)||!["native_observation","tool_output"].includes(c.citationState))continue;
+      rows.push({key:c.claimId,claim:c.text,surface:c.surface,linked:true,ref:{...c,reportCitation:true},quote:c.evidenceText,premises:[]});
+    }
+  }
+  if(!rows.length)return;
+  const units=plainReportStatementUnits(body), entries=[],keys=new Map(),places=new Map();
+  for(const row of rows){
+    if(!bounded(row.claim))continue;
+    const at=unique(body,row.claim),u=units.get(at);
+    if(!u||u.chars!==row.claim.length||row.surface&&u.surface!==row.surface)continue;
+    const e={row,start:at,surface:u.surface,text:row.claim};
+    entries.push(e);keys.set(row.key,keys.has(row.key)?null:e);places.set(at,places.has(at)?null:e);
+  }
+  const clean=entries.filter(e=>keys.get(e.row.key)===e&&places.get(e.start)===e).sort((a,b)=>a.start-b.start);
+  const refs=new Map(), items=[];
+  for(const e of clean){
+    const r=e.row, ref=r.ref;
+    if(ref?.issue?.reason==="invalidated"){e.invalid=true;continue;}
+    if(!r.linked||!proofRef(ref?.proofRef)||!Object.hasOwn(grades,ref.citationState)||r.basedOn?.length)continue;
+    // A receipt can contain multiple excerpts and even different evidence grades.
+    // Number the exact published binding, not the underlying transport record.
+    const identity=JSON.stringify([ref.proofRef,ref.reportCitation?"report":ref.claimId?"assertion":"requirement",
+      ref.factId||ref.id||null,ref.claimId||null,ref.citationState]);
+    const n=refs.get(identity)||refs.size+1;refs.set(identity,n);
+    e.note={n,kind:grades[ref.citationState],ref:ref.proofRef,claimId:ref.claimId,factId:ref.factId||ref.id,
+      reportCitation:ref.reportCitation===true,quote:bounded(r.quote)&&body.includes(r.quote)?r.quote:undefined,
+      limit:r.stale?"仅反映记录当时，当前状态未确认。":ref.citationState==="tool_output"?"这是采集时返回的内容，未经独立核实。":
+        ref.citationState==="typed_mismatch"?"指定条件不符，不代表整份报告被否定。":
+        ref.citationState==="typed_condition"?"只核对了指定条件，不代表整句判断已获验证。":
+        "可核对引文出处，不代表整句判断已获独立验证。"};
+  }
+  for(const e of clean){
+    const row=e.row,prem=row.premises||[];
+    const bases=prem.map(r=>keys.get(r.key));
+    const derived=!e.note&&bases.length>0&&bases.every(p=>p?.note&&!p.row.stale&&!p.invalid)&&new Set(bases).size===bases.length;
+    const gap=!e.note&&!derived&&(!row.linked||row.basedOn?.length||e.invalid);
+    if(!e.note&&!derived&&!gap)continue;
+    items.push({start:e.start,text:e.text,surface:e.surface,note:e.note,
+      bases:derived?bases.map(p=>({text:p.text,note:p.note})):[],gap:gap?(e.invalid?"先前依据已失效，不能证明当前结果。":row.basedOn?.length?"推断所需的前提未全部对应到本版原文。":"本版没有这句话可核对的直接依据。"):undefined});
+  }
+  return items.length?{body,items}:undefined;
+}
+
+// The visible text must be the whole canonical publication or a unique contiguous
+// excerpt at a line boundary. Re-index its own Markdown context (not just offsets).
+export function readingView(model,text) {
+  if(!model||typeof text!=="string"||!text)return;
+  const body=model.body,base=body===text?0:unique(body,text);
+  if(base<0||base&& !/[\r\n]/.test(body[base-1])||base+text.length<body.length&&!/[\r\n]/.test(body[base+text.length]))return;
+  const units=plainReportStatementUnits(text),items=[],marks=new Map(),sources=new Map();
+  for(const i of model.items){
+    const at=i.start-base,u=units.get(at);
+    if(!u||u.surface!==i.surface||u.chars!==i.text.length||text.slice(at,at+u.chars)!==i.text)continue;
+    // Include a derivation only if all premises are verifiable in this same frozen version;
+    // they need not all be in this particular excerpt.
+    const idx=items.length;items.push(i);
+    const numbers=i.note?[i.note.n]:i.bases.map(p=>p.note.n);
+    marks.set(at,{idx,numbers:[...new Set(numbers)],kind:i.note?"source":i.bases.length?"inference":"gap"});
+    if(i.note&&!sources.has(i.note.n))sources.set(i.note.n,{n:i.note.n,kind:i.note.kind,limit:i.note.limit,idx,text:i.text});
+    for(const b of i.bases)if(!sources.has(b.note.n))sources.set(b.note.n,{n:b.note.n,kind:b.note.kind,limit:b.note.limit,idx,text:b.text});
+  }
+  return items.length?{items,marks,sources:[...sources.values()].sort((a,b)=>a.n-b.n)}:undefined;
+}
+
+export function exactSourceExcerpt(page,note){
+  if(typeof page?.result!=="string")return "";
+  const list=note.reportCitation?page.reportCitationExcerpts:note.claimId?page.assertionExcerpts:page.requirementExcerpts;
+  const matches=Array.isArray(list)?list.filter(x=>x&&(note.reportCitation?x.claimId===note.claimId:
+    note.claimId?x.factId===note.factId&&x.claimId===note.claimId:!!note.factId&&x.factId===note.factId)):[];
+  return matches.length===1&&bounded(matches[0].text)?matches[0].text:"";
+}
+
+// Keep authenticated routes, raw responses, and grant IDs out of exported HTML.
+export function staticReading(model,text){
+  if(!model||typeof text!=="string"||!text||text.length>524288)return;
+  let v=readingView(model,text);
+  if(!v&&model.body!==text){
+    const offset=unique(text,model.body);
+    if(offset<0||offset&&!/[\r\n]/.test(text[offset-1])||offset+model.body.length<text.length&&!/[\r\n]/.test(text[offset+model.body.length]))return;
+    v=readingView({body:text,items:model.items.filter(i=>unique(text,i.text)===i.start+offset).map(i=>({...i,start:i.start+offset}))},text);
+  }
+  if(v)return {marks:v.marks,sources:v.sources.map(({n,kind,limit,text:claim})=>({n,kind,limit,text:text.includes(claim)?claim:""}))};
+}
