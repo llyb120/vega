@@ -4,6 +4,11 @@ import { containsSensitiveEnvelope } from "./review-evidence-store";
 export const FINAL_COVERAGE_LIMIT=64;
 export const FINAL_COVERAGE_EXCERPT_LIMIT=4000;
 export const FINAL_COVERAGE_CLAIM_LIMIT=320;
+/** Dynamic delivery guidance only: never add to the frozen system prefix or
+ * make optional associations a reason to acquire more observations. */
+export const COMPLETION_ASSOCIATION_GUIDE=
+  '已有登记项可随本次 task_complete.coverage 提交：[{id:"<实际登记ID>",claim:"<本版 summary 或正文逐字完整短句>",ref:"<已有原始ref>",evidence:"<同回执连续原文>"}]（仅格式示例，不是实际数据）。claim 不超过320字，必须原样出现在本版报告；只有已有真实来源才配 ref 和原文，无来源可只填 claim。没有登记项或确切句子直接省略，不为此新增调用、登记、取证或重试。';
+
 const REF=/^(?:main|[a-f0-9]{32})#[1-9]\d*$/;
 const keys=new Set(["id","ref","evidence","claim","requirementQuote","outcome"]);
 const outcomes=new Set(["observed","unconfirmed","not_disclosed"]);

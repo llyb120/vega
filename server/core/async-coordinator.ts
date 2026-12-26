@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { posix, win32 } from "node:path";
 import { phaseResult } from "./delivery-evidence";
 import { buildCoverageSummary } from "./coverage";
+import { COMPLETION_ASSOCIATION_GUIDE } from "./coverage-submission";
 import { loadTaskBrief } from "./phase-context";
 import { AbortableSlotQueue } from "./slot-queue";
 import type { AgentPhase, Call, Message, Session, Store } from "./store";
@@ -417,7 +418,7 @@ export class AsyncCoordinator {
         ...(work.stage && outcome.observationSeq && { originalObservation: work.stage + "#" + outcome.observationSeq,
           observationGuide: "本条主会话消息是专家投影，不是独立回执。核对真实工具结果后引用 originalObservation 或 observations.ref；不要使用这条主会话 m 编号作证。"}),
         ...(v.observations?.length && { observations: v.observations,
-          next: "交付引用 observations 的 ref。主清单可传 {id,status:'verified',ref,evidence:对应原文}，优先复用 checks 中的 quote。片段不全不能断言不存在，按需用 task_brief(op=evidence) 或 phase_context 核对原文。" }),
+          next: "交付引用 observations.ref；native_page_candidate 只是原生页面观察候选，不是独立真值，tool_output 仅为工具输出。原主清单仍可传 {id,status:'verified',ref,evidence:对应原文}；优先复用 checks.quote 中完整真实短句；excerptTruncated 只说明预览有限，receiptPartial、quoteTruncated 或 quoteUnavailable 不当完整引文。queryLimits 仅为可见文本检索范围，未匹配、scanLimited、outputLimited、unsupported 或 textDisabled 不证明不存在；实际返回的完整短句仍可引用。必要缺口按需用 task_brief(op=evidence) 或 phase_context 核对，不为可选关联重查。 " + (this.session.novaChecks ? "" : COMPLETION_ASSOCIATION_GUIDE) }),
         verificationStatus: v.verificationStatus, unmetChecks: v.unmetChecks,
         evidence: evidence && {
           coverage: evidence.coverage,

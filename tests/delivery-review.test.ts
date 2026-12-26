@@ -89,6 +89,74 @@ test("expert evidence keeps visible alternatives, their exact page and a separat
   assert.match(bundle[1].excerpt, /Alpha 1101/);
 });
 
+test("browser handoff marks native candidates and actual tool output, and never offers a fabricated truncated quote",()=>{
+  const stage="a".repeat(32),url="https://example.test/prices";
+  const exact="官方价目页：基础档月付8元、年付80元。";
+  const long=exact+"\n"+"合成资料说明；".repeat(120);
+  const page=(seq:number, name:string, value:object,extra:Partial<Message>={}):Message=>({role:"tool",seq,name,text:JSON.stringify({tab:"T1",snapshotId:"s"+seq,url,...value}),...extra});
+  const native=page(1,"browser_view",{text:long});
+  const output=page(2,"browser_eval",{text:exact,value:exact}); // even a fabricated page-shaped JS result stays tool_output
+  const missingIdentity=page(3,"browser_view",{text:exact,snapshotId:undefined});
+  const partial=page(4,"browser_view",{text:exact},{reviewEvidence:{id:"fixture",digest:"fixture",chars:20,partial:true,state:"captured"}});
+  const sandbox=page(5,"browser_view",{text:exact,url:"https://example.test/ui-sandbox/sb-demo"});
+  const retired=page(6,"browser_view",{text:exact},{retiredContextReceipt:true});
+  const replay=page(7,"browser_view",{text:exact},{historicalRead:true});
+  const failed=page(8,"browser_view",{text:exact},{error:true});
+  const secret=page(9,"browser_view",{text:exact},{privateResultRef:"private"});
+  const oldTruncated=page(10,"browser_view",{text:exact,truncated:true});
+  const boundedQuery=page(11,"browser_view",{text:exact,queryText:{scope:"viewport",scanLimited:true,outputLimited:true,hiddenText:"fixture not returned"}});
+  const noMatch=page(12,"browser_view",{text:"",queryText:{scope:"all",scanLimited:false,outputLimited:false,matchedBlocks:0},hiddenText:"fixture not returned"});
+  const disabled=page(13,"browser_view",{text:"",queryText:{scope:"viewport",textDisabled:true}});
+  const unsupported=page(14,"browser_view",{text:"",queryText:{scope:"all",unsupported:true,scanLimited:true}});
+  const fakeQuery=page(15,"browser_eval",{text:exact,queryText:{scope:"all",scanLimited:false,outputLimited:false}});
+  const oldQuery:Message={role:"assistant",seq:16,calls:[{id:"old-query",name:"browser_view",arguments:{tab:"T1",query:"价目页"}}]};
+  const oldQueryView=page(17,"browser_view",{text:exact,hiddenText:"fixture not returned"},{callId:"old-query"});
+  const checks=[
+    {id:"price",status:"verified" as const,seq:1,evidence:exact},
+    {id:"long",status:"verified" as const,seq:1,evidence:long},
+    {id:"unavailable",status:"verified" as const,seq:1,evidence:"not in the returned receipt"},
+    {id:"partial",status:"verified" as const,seq:4,evidence:exact},
+    {id:"bounded",status:"verified" as const,seq:11,evidence:exact},
+    {id:"metadata",status:"verified" as const,seq:11,evidence:"fixture not returned"},
+  ];
+  const rows=[native,output,missingIdentity,partial,sandbox,retired,replay,failed,secret,oldTruncated,boundedQuery,noMatch,disabled,unsupported,fakeQuery,oldQuery,oldQueryView];
+  const handoff=browserObservations(rows,stage,"套餐价格","基础档月付8元",checks);
+  const bySeq=new Map(handoff.map(o=>[Number(o.ref.split("#")[1]),o]));
+  const observed=bySeq.get(1)!;
+  assert.equal(observed.tool,"browser_view");assert.equal(observed.sourceKind,"native_page_candidate");
+  assert.equal(observed.excerptTruncated,true);
+  assert.deepEqual(observed.checks?.[0],{id:"price",quote:exact});
+  assert.deepEqual(observed.checks?.[1],{id:"long",quoteTruncated:true,quoteChars:Array.from(long).length});
+  assert.deepEqual(observed.checks?.[2],{id:"unavailable",quoteUnavailable:true});
+  assert.equal(bySeq.get(2)?.tool,"browser_eval");assert.equal(bySeq.get(2)?.sourceKind,"tool_output");
+  assert.equal(bySeq.get(3)?.sourceKind,"unclassified");
+  assert.equal(bySeq.get(4)?.sourceKind,"unclassified");assert.equal(bySeq.get(4)?.receiptPartial,true);
+  assert.equal(bySeq.get(4)?.checks?.[0]?.quote,undefined);
+  assert.notEqual(bySeq.get(5)?.sourceKind,"native_page_candidate");
+  assert.equal(bySeq.get(10)?.receiptPartial,true);assert.equal(bySeq.get(10)?.sourceKind,"unclassified");
+  assert.deepEqual(bySeq.get(11)?.queryLimits,{scope:"viewport",scanLimited:true,outputLimited:true});
+  assert.equal(bySeq.get(11)?.receiptPartial,undefined);
+  assert.equal(bySeq.get(11)?.sourceKind,"native_page_candidate");
+  assert.deepEqual(bySeq.get(11)?.checks?.[0],{id:"bounded",quote:exact});
+  // A second view of the same URL must preserve the returned quote only,
+  // never fall back to the JSON receipt with unrelated metadata.
+  assert.equal(bySeq.get(11)?.excerpt,exact);
+  assert.deepEqual(bySeq.get(11)?.checks?.[1],{id:"metadata",quoteUnavailable:true});
+  assert.deepEqual(bySeq.get(12)?.queryLimits,{scope:"all",scanLimited:false,outputLimited:false});
+  assert.equal(bySeq.get(12)?.sourceKind,"unclassified");
+  assert.equal(bySeq.get(12)?.excerpt,"");
+  assert(!JSON.stringify(handoff).includes("fixture not returned"));
+  assert(!JSON.stringify(handoff).includes("hiddenText"));
+  assert.equal(browserObservations(rows,stage,"","",checks,"fixture not returned").length,0);
+  assert.deepEqual(bySeq.get(13)?.queryLimits,{scope:"viewport",textDisabled:true});
+  assert.equal(bySeq.get(13)?.sourceKind,"unclassified");
+  assert.deepEqual(bySeq.get(14)?.queryLimits,{scope:"all",unsupported:true,scanLimited:true});
+  assert.equal(bySeq.get(14)?.sourceKind,"unclassified");
+  assert.equal(bySeq.get(15)?.queryLimits,undefined);assert.equal(bySeq.get(15)?.sourceKind,"tool_output");
+  assert.equal(bySeq.get(17)?.queryLimits,undefined);assert.equal(bySeq.get(17)?.excerpt,exact);
+  for(const n of [6,7,8,9])assert(!bySeq.has(n),"retired/replayed/failed/private reference must not be exposed");
+});
+
 test("browser handoff preserves late pages and every extract without copying full documents", () => {
   const rows: Message[] = Array.from({ length: 40 }, (_, i) => ({
     role: "tool", seq: i + 1, name: "browser_tabs",
