@@ -1031,7 +1031,7 @@ export class Tools {
       "用户询问 Vega 设置、工作原则时用 vega_control，不派单、不写记忆。仅根据本轮明确请求提议可逆设置，原则范围不明先问公共还是私有。",
       "危险操作不能代办、转派、用浏览器操作或变通。要求新建、复制、重置、删除 BOT 时只说明需手动操作，新建在侧栏的加号，删除和重置在该 BOT 设置的危险操作区域。不要开卡。",
       "要求删除、清空工作原则时仅说明需用户在对应设置页手动完成，绝不能替换为停用、覆盖或拆分提议。全站设置、费用、接管、睡眠、凭据、授权及外发仅允许查询或提供手动入口。",
-      "只查询时不生成改动。提议后简短请用户核对卡片，确认前不能声称生效。撤回请点原卡片的「撤回变动」，不能反向改写。旧回执 pending 仅表示当时状态，核实是否生效或撤回必须重新 read。",
+      "只查询时不生成改动。提议时不附重复文字，确认卡直接作为回复。还有其他要求待处理须传 more=true 继续。确认前不能声称生效。撤回请点原卡片的「撤回变动」，不能反向改写。旧回执 pending 仅表示当时状态，核实是否生效或撤回必须重新 read。",
     ].join("\n"));
     if (ctx.kind === "chat" && !ctx.group) parts.push("用户明确要求多项独立任务时，可同批逐项调用 employee_task_create。每项写自己的目标、链接或单号和共同约束。分别填 requestItem，原文没有对应短语时省略并使用各自稳定的 dedupeKey。按不同任务 ID 确认建单。");
     if (ctx.kind === "chat" || (ctx.kind === "task" && ctx.member)) parts.push(ctx.member ? GUEST_RULES : OWNER_RULES);
@@ -2033,6 +2033,10 @@ export class Tools {
       assert(safe(args), "请在设置页面处理敏感信息");
       const result = await runVegaControl(this.engine, this.session, request);
       assert(safe(result.vegaControl), "设置包含敏感信息，请在设置页面处理");
+      // The live card is the answer. A follow-up paragraph about a pending change would
+      // immediately become stale on approval. Keep mixed batches and follow-ups running.
+      if (result.vegaControl?.status === "pending" && !request.more && (this.batchCalls?.length ?? 1) === 1)
+        return { ...result, stop: true };
       return result;
     }
     if (call.name === "ask_parent") {

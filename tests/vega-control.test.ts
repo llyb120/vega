@@ -87,6 +87,7 @@ test("a real conversation only proposes, approval binds to a single persisted di
   const rows = await store.messages(chat.id);
   const row = rows.find(r => r.vegaControl);
   assert.equal(row?.vegaControl?.status, "pending", JSON.stringify(rows.map(m => m.text)));
+  assert.equal(requests, 1, "the live confirmation card does not need another provider call");
   assert.equal(await getWorkPrinciples(store, "alice"), "");
   const input = { session: chat.id, seq: row!.seq, receipt: row!.vegaControl!.receipt, decision: "apply", changes: [{ key: "add", content: "不能用客户端替换" }] };
   await assert.rejects(decideVegaControl(engine, emp.employeeId, "bob", input));
@@ -107,6 +108,23 @@ test("a real conversation only proposes, approval binds to a single persisted di
   assert.equal((await store.message(chat.id, row!.seq!))?.vegaControl?.status, "undone");
   assert.equal(await store.object("vega-control-undo:" + chat.id, String(row!.seq)), undefined);
   await assert.rejects(decideVegaControl(engine, emp.employeeId, "alice", input));
+});
+
+test("a card does not end a turn with other outstanding requests", async t => {
+  const { engine, chat, store, close } = await fixture();
+  t.after(close);
+  let requests = 0;
+  engine.providers.chat = async () => {
+    if (++requests === 1) return { role: "assistant", text: "", calls: [{ id: "config", name: "vega_control", arguments: {
+      action: "propose", area: "bot", changes: [{ key: "name", value: "小林" }], more: true,
+    } }] };
+    return { role: "assistant", text: "私有工作原则只对当前热心市民生效。" };
+  };
+  await engine.run(chat.id, { role: "user", actorId: "alice", webControl: true, text: "改名小林，再说一下私有原则的作用范围" });
+  const rows = await store.messages(chat.id);
+  assert.equal(requests, 2);
+  assert(rows.some(r => r.vegaControl?.status === "pending"));
+  assert.match(rows.at(-1)!.text, /只对当前/);
 });
 
 test("configuration is restricted to web DMs and granted sections, including a fresh check after revocation", async t => {

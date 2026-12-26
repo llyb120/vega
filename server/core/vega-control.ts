@@ -35,7 +35,7 @@ const areas = {
   tutorial: "新手教学",
 } as const;
 export type Area = keyof typeof areas;
-export type Request = { action: "list" | "read" | "propose" | "open"; area: Area; changes?: Change[] };
+export type Request = { action: "list" | "read" | "propose" | "open"; area: Area; changes?: Change[]; more?: boolean };
 export type ControlCard = {
   actor: string; session: string; area: Area; label: string; scope: string;
   status: "open" | "pending" | "applied" | "cancelled" | "undone";
@@ -51,6 +51,7 @@ export function controlTool(): Tool {
     parameters: { type: "object", additionalProperties: false, required: ["action"], properties: {
       action: { type: "string", enum: ["list", "read", "propose", "open"] },
       area: { type: "string", enum: Object.keys(areas), description: "除 list 外必填。principles 为本人公共原则，privatePrinciples 只影响当前热心市民。" },
+      more: { type: "boolean", description: "仅 propose。同一消息还有其他要求没处理完时传 true，继续处理。否则确认卡直接作为回复，不需要再解释。" },
       changes: { type: "array", minItems: 1, maxItems: 20, description: "仅 propose。只可改 read 中 writable=true 的 key/value。原则用 key=add/update/move，新增传 title 和 content，编辑传 id 和改变的字段，明确要暂停单条且还有其他启用条目才用 enabled=false，移动传 id 和 position（从 1 起）。不能删除或清空。", items: {
         type: "object", additionalProperties: false, required: ["key"], properties: {
           key: { type: "string", minLength: 1, maxLength: 120 },
@@ -108,6 +109,7 @@ export async function runVegaControl(engine: Engine, session: Session, request: 
   const ctx = await caller(engine, session, source.actorId);
   const { action, area, changes } = request;
   check(action === "propose" ? changes?.length : !changes, 400, "仅 propose 需要 changes");
+  check(action === "propose" || request.more === undefined, 400, "more 只用于 propose");
   if (action === "list") {
     return { value: { areas: Object.fromEntries(Object.entries(areas).filter(([key]) => ctx.allowed[key as Area])),
       editable: Object.keys(areas).filter(key => ctx.allowed[key as Area] && canPropose(key as Area, ctx.admin)),
