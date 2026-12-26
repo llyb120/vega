@@ -1658,3 +1658,105 @@ test("controlled actual Engine A/B: explicit original quotes in ordinary expert 
   assert.deepEqual(before,{rounds:5,reads:3,associated:3});
   assert.deepEqual(after,{rounds:4,reads:3,associated:3});
 });
+
+test("controlled Engine source-only citation refusal preserves exact prior evidence and can close by repairing only the citation",{timeout:30000},async t=>{
+  const {engine,store}=await fixture(t);
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
+  const employee=await engine.employee.for((await engine.employee.create({name:"Citation repair fixture"},"owner")).id);
+  await employee.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+  const urls=["https://example.test/docs/alpha","https://example.test/docs/beta","https://example.test/docs/gamma"];
+  const prompt="仅查以下三个官方文档网页，给出三个独立结论：\n1. "+urls[0]+" ：Alpha 功能的默认状态是什么？\n2. "+urls[1]+" ：Beta 功能的默认状态是什么？\n3. "+urls[2]+" ：Gamma 功能的默认状态是什么？\n每项一条中文结论和对应原文短引。只限这三个问题，依据实际打开的网页可见正文，不运行代码、不登录、不查询其他网站。";
+  const added=await employee.execute("",{action:"add",kind:"todo",text:prompt,workKind:"general"},undefined,undefined,[],undefined,{origin:"ui",actorId:"owner",auditSource:"ui_control"});
+  const job=added.value.id;
+  const quotes=["Alpha is enabled by default.","Beta is disabled by default.","Gamma is enabled by default."];
+  const claims=["Alpha 默认启用。","Beta 默认关闭。","Gamma 默认启用。"];
+  let main=0,expert=0,reads=0,ids:string[]=[],refs:string[]=[];
+  let diagnostic:any;
+  (engine as any).chromeFor=async()=>({execute:async(_s:string,_c:string,a:any)=>{
+    assert.equal(a.operation,"browser_tabs");assert.equal(a.action,"open");
+    const i=urls.indexOf(a.url);assert(i>=0);reads++;
+    return {tab:"T"+i,snapshotId:"snapshot-"+i,url:a.url,text:quotes[i]};
+  }});
+  engine.providers.chat=async(model,_system,rows)=>{
+    if(model.selection==="p/light"){
+      if(++main===1){
+        const task=(await employee.findTask(job))!,root=await store.session(task.workSession!);
+        const set=(await ensureTaskRequirementSet(store,root,task))!;
+        assert.equal(set.items.length,3);ids=set.items.map(i=>i.id);
+        return call("delegate","delegate",{scene:"computer",scope:"docs",coverage:false,task:prompt});
+      }
+      const host=rows.findLast(r=>r.role==="user"&&r.phaseWork?.stage&&r.text?.includes("专家回执，仅供核验"));
+      assert(host?.phaseWork?.stage);
+      const stage=host.phaseWork.stage, originals=await store.messages(stage);
+      refs=urls.map(url=>stage+"#"+originals.find(r=>r.role==="tool"&&r.name==="browser_tabs"&&r.text?.includes(url))!.seq);
+      if(main===2){
+        const task=(await employee.findTask(job))!,root=await store.session(task.workSession!);
+        const rootRows=await store.messages(root.id);
+        const {HostDeliveryGate}=await import("../server/core/host-delivery-gate");
+        const {TASK_BRIEF_KIND}=await import("../server/core/store");
+        const {coverageCycle}=await import("../server/core/phase-context");
+        const gate=new HostDeliveryGate(store,root,new AbortController().signal,new Redactor());
+        const coverage=ids.map((id,i)=>({id,claim:claims[i],ref:refs[i],evidence:quotes[i]}));
+        const proposal={summary:claims.join("\n"),evidence:"m99999",body:"",files:[],waived:[],coverage};
+        const wrong=await gate.check(task,rootRows,{...proposal,coverage:coverage.map(x=>({...x,ref:"f".repeat(32)+"#999"}))});
+        assert("missing" in wrong&&!wrong.citationRepair,"fabricated foreign refs cannot qualify for citation-only guidance");
+        assert(wrong.citationCandidates?.every(ref=>!ref.startsWith("f".repeat(32))));
+        const badQuote=await gate.check(task,rootRows,{...proposal,coverage:coverage.map(x=>({...x,evidence:"Not in any original page."}))});
+        assert("missing" in badQuote&&!badQuote.citationRepair,"incorrect original quote does not produce verified pairs");
+        const untrustedToken=await gate.check(task,rootRows,{...proposal,evidence:"untrusted-prefix-"+"z".repeat(100)+"#99999"});
+        assert("missing" in untrustedToken&&!untrustedToken.citationRepair,"arbitrary long prefix cannot be copied into specialized error fields");
+        const manyInvalid=await gate.check(task,rootRows,{...proposal,evidence:Array.from({length:12},(_,i)=>"a".repeat(32)+"#"+(i+1)).join(" ")+" untrusted-prefix-"+"z".repeat(100)+"#987"});
+        assert("missing" in manyInvalid&&!manyInvalid.citationRepair,"truncated invalid references disable specialized repair");
+        assert(manyInvalid.missing.some(m=>m.includes("未逐一显示")));
+        const brief=await loadTaskBrief(store,root.id);
+        try{
+          await store.save(TASK_BRIEF_KIND,root.id,{...brief,coverage:{cycle:coverageCycle(root.taskId,task),since:0,revision:1,items:[{id:"unsettled",status:"pending",optional:false}]}});
+          const mixed=await gate.check(task,rootRows,proposal);
+          assert("missing" in mixed&&!mixed.citationRepair,"a genuine inventory gap must retain ordinary repair flow");
+          assert(mixed.missing.length>1);
+        }finally{await store.save(TASK_BRIEF_KIND,root.id,brief);}
+      }
+      if(main===3){
+        const task=(await employee.findTask(job))!;
+        const rejection=(await store.messages(task.workSession!)).findLast(r=>r.role==="tool"&&r.name==="task_complete")!;
+        diagnostic=JSON.parse(rejection.text!);
+        assert.equal(diagnostic.code,"delivery_evidence_missing");
+        assert(diagnostic.missing.some((x:string)=>x.includes("99999")));
+        assert.equal(diagnostic.missing.length,1,"one wrong reference is one error, not its candidate hint and repeated description");
+        assert.deepEqual(diagnostic.citationRepair.invalid,[{ref:"m99999",fields:["evidence","summary"]},{ref:"main#99999",fields:["evidence"]}]);
+        assert.deepEqual(diagnostic.citationRepair.existingPairs.map((p:any)=>p.refs[0]).sort(),[...refs].sort());
+        assert.match(diagnostic.next,/仅重新提交 task_complete/);
+        const visible=rows.findLast(r=>r.role==="tool"&&r.name==="task_complete")?.text||"";
+        assert(visible.includes("citationRepair")&&visible.includes("existingPairs")&&refs.every(ref=>visible.includes(ref)));
+        assert(!diagnostic.citationCandidates,"do not bury exact valid pairs among broad fallback candidates");
+      }
+      assert(main<=3,"must not obtain new observations");
+      return call("complete-"+main,"task_complete",{summary:claims.join("\n")+(main===2?"\n回执 m99999":""),evidence:main===2?"m99999 / main#99999":refs.join("；"),deliverableRefs:[],
+        coverage:ids.map((id,i)=>({id,claim:claims[i],ref:refs[i],evidence:quotes[i]}))});
+    }
+    if(++expert===1)return {role:"assistant",calls:urls.map((url,i)=>({id:"open-"+i,name:"browser_tabs",arguments:{action:"open",url}}))};
+    assert.equal(expert,2);
+    return {role:"assistant",text:urls.map((url,i)=>{
+      const observed=rows.find(r=>r.role==="tool"&&r.name==="browser_tabs"&&r.text?.includes(url))!;
+      return "m"+String(observed.seq).padStart(5,"0")+" 原文：“"+quotes[i]+"”";
+    }).join("\n")};
+  };
+  await employee.update(s=>{employee.task(s,job).status="running";});
+  employee.busy.set(job,{computer:false,session:""});
+  await employee.run(employee.task(await employee.state(),job));
+  const done=employee.task(await employee.state(),job);
+  assert.equal(done.status,"done",JSON.stringify(done.waiting||done.result));
+  assert.equal(main,3);assert.equal(expert,2);assert.equal(reads,3);
+  assert(diagnostic);
+  assert.equal(diagnostic.missing.length,1);
+  const rootRows=await store.messages(done.workSession!);
+  assert.equal(rootRows.filter(r=>r.role==="tool"&&r.name==="delegate").length,1);
+  assert.equal(rootRows.filter(r=>r.role==="tool"&&r.name==="send_message").length,0);
+  console.log("SYNTHETIC_CITATION_REFUSAL missingCount="+diagnostic.missing.length+" exactPairs="+diagnostic.citationRepair.existingPairs.length);
+  const {readDeliveryVersion}=await import("../server/core/delivery-versions");
+  const selected=await readDeliveryVersion(store,employee.employeeId,done,done.deliveryVersions!.at(-1)!.id);
+  assert.ok(selected&&"text" in selected&&selected.hostAcceptance);
+  assert.equal(selected.hostAcceptance.coverage?.sourceAssociationCount,3);
+  assert.equal(selected.hostAcceptance.semantic,"not_performed");
+  assert(selected.hostRequirementClaims?.every(c=>c.citationState==="native_observation"));
+});

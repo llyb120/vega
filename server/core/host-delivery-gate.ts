@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { buildCodeCheckpointLedger, findDirtyUiObservationSeqs } from "./agent-phase";
 import { coverageAnchors, type Coverage } from "./coverage";
 import { indexedReceipt } from "./frame-receipt-index";
-import { citedSources, isSource, reviewFiles } from "./delivery-evidence";
+import { citedSources, isSource, reviewFiles, type CitationField } from "./delivery-evidence";
 import { auditCriterion, isSandboxObservation, pageObservation, fileReview, missingFileNote, checkInventory,
   receipts, priorCoverage, type Proof, type HostDeliveryProposal, type ScopeGap } from "./delivery-review";
 import { phaseReceiptAliases, requestedMainRefs, type PhaseReceiptAlias } from "./phase-receipt-aliases";
@@ -23,9 +23,11 @@ import type { Message, Session, Store } from "./store";
 import { clip, type Redactor } from "./util";
 
 const digest=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
+/** Repair suggestions are rejection diagnostics, not aliases or proof. */
+type CitationRepair={invalid:{ref:string;fields:CitationField[]}[];existingPairs:{id:string;refs:string[];kinds:Record<string,string>}[]};
 type ScopeFields={phaseReceiptAliases?:PhaseReceiptAlias[];receiptScopeCurrent?:()=>Promise<boolean>;hostProof?:HostProofSummaryV1};
 export type HostGateResult=({hostChecked:true;receiptScopeCurrent:()=>Promise<boolean>;hostProof?:HostProofSummaryV1}&ScopeFields)|
-  ({passed:false;basis:"receipts"|"answer";refs:string[];missing:string[];replyLength?:{count:number;limit:number};repeatScope?:string;partialAllowed?:true}&ScopeFields);
+  ({passed:false;basis:"receipts"|"answer";refs:string[];missing:string[];replyLength?:{count:number;limit:number};repeatScope?:string|readonly string[];partialAllowed?:true;citationCandidates?:string[];citationRepair?:CitationRepair}&ScopeFields);
 
 /** Deterministic host validation. It has no model/provider/request interface. */
 export class HostDeliveryGate {
@@ -398,22 +400,64 @@ export class HostDeliveryGate {
     const changedContext = () => ({ passed: false as const, basis: "receipts" as const, refs: [], receiptScopeCurrent: currentSources,
       missing: ["当前任务上下文已变化，请从本帧重新验收。"] });
     if (!(await currentSources())) return changedContext();
-    if (invalidMain.length) {
-      const candidates=allowedProofs.filter(p=>isSource(p)&&!p.navigationError).slice(-8).map(p=>p.ref);
-      gaps.push(...invalidMain.slice(0,12).map(n=>"无效或不属于本帧原始证据的回执：main#"+n+"（m"+String(n).padStart(5,"0")+"）"));
-      if(invalidMain.length>12)gaps.push("另有 "+(invalidMain.length-12)+" 个无效主会话引用。");
-      if(candidates.length)gaps.push("可查核原始回执候选："+candidates.join("、")+"。先核对内容，不能直接当作替代证据；勿重跑已有操作。");
-    }
+    // A candidate is not itself a failed requirement, and must not be
+    // counted as a second gap. The broad fallback remains a read-only hint.
+    const citationCandidates=invalidMain.length?allowedProofs.filter(p=>isSource(p)&&!p.navigationError).slice(-8).map(p=>p.ref):[];
+    const preCitationGaps=gaps.length;
+    const legacyMainGaps=invalidMain.slice(0,12).map(n=>"无效或不属于本帧原始证据的回执：main#"+n+"（m"+String(n).padStart(5,"0")+"）");
+    if(invalidMain.length>12)legacyMainGaps.push("另有 "+(invalidMain.length-12)+" 个无效主会话引用。");
+    if(citationCandidates.length)legacyMainGaps.push("可查核原始回执候选："+citationCandidates.join("、")+"。先核对内容，不能直接当作替代证据；勿重跑已有操作。");
     // Incomplete scope, unresolved observations and bad citations cannot be
     // converted to acceptance by report prose or a disabled legacy setting.
     gaps.push(...scope.map(g=>g.reason),...unresolved.map(u=>u.id+"："+u.reason));
     if(needsProof&&!allowedProofs.some(p=>p.ok)&&!delivery.prospectivePartial&&!delivery.waived.length)
       gaps.push("当前任务帧没有成功执行的回执。");
-    const invalid=new Set<string>();
+    const nonCitationGaps=gaps.length;
+    const invalid=new Set<string>(),invalidFields=new Map<string,Set<CitationField>>();
+    const citationValidation={summary:delivery.summary,invalid,invalidFields,invalidOverflow:false};
     citedSources(allowedProofs,delivery.evidence,
       [delivery.body,...delivery.files.flatMap(f=>f.report||f.text?[f.report||f.text!]:[]),...(delivery.caveats||[])].join("\n"),
-      {summary:delivery.summary,invalid},phaseRefs.aliases);
-    for(const ref of invalid)gaps.push("无效或不属于本帧的回执："+ref);
+      citationValidation,phaseRefs.aliases);
+    // Preserve the previous failure-scope identity exactly, independent of
+    // displayed deduplication and moved candidate hints: a new genuine
+    // source resets the existing repeat streak, just as before. Merely
+    // changing wording/formatting here does not reset it.
+    const repeatScope=invalid.size||invalidMain.length?[...new Set([
+      ...gaps.slice(0,preCitationGaps),...legacyMainGaps,...gaps.slice(preCitationGaps),
+      ...[...invalid].map(ref=>"无效或不属于本帧的回执："+ref),...requirement.gaps])]:undefined;
+    // The two existing validators may describe the exact same explicit main
+    // citation. Preserve their union, coalescing only that known identity;
+    // grouped/ambiguous references still receive their own rejection.
+    const diagnosedMain=new Set<number>();
+    for(const ref of invalid){
+      const n=[...requestedMainRefs([ref])];
+      if(n.length===1&&invalidMain.includes(n[0])){
+        if(!diagnosedMain.has(n[0]))gaps.push("无效或不属于本帧原始证据的回执：main#"+n[0]+"（m"+String(n[0]).padStart(5,"0")+"）");
+        diagnosedMain.add(n[0]);
+      }else gaps.push("无效或不属于本帧的回执："+ref);
+    }
+    for(const n of invalidMain.slice(0,12))if(!diagnosedMain.has(n))
+      gaps.push("无效或不属于本帧原始证据的回执：main#"+n+"（m"+String(n).padStart(5,"0")+"）");
+    if(invalidMain.length>12)gaps.push("另有 "+(invalidMain.length-12)+" 个无效主会话引用。");
+    if(citationValidation.invalidOverflow)gaps.push("还有未逐一显示的无效引用（最多显示12条），请核对全部引用。");
+    // These are *already validated* same-claim original associations from
+    // this very proposal, not guesses from a neighbouring tool receipt.
+    // Keep actual non-citation gaps on the ordinary retry path.
+    const pureCitation=!nonCitationGaps&&!requirement.gaps.length&&invalid.size>0&&!citationValidation.invalidOverflow;
+    const existingPairs=pureCitation?Object.entries(requirement.reportClaimRefs).slice(0,16).flatMap(([id,refs])=>{
+      const kinds=requirement.reportEvidenceKinds[id]||{};
+      // A genuine native point-in-time observation remains an observed
+      // original even after navigation (the evaluator already distinguishes
+      // fresh typed checks). Do not imply present state or semantic truth.
+      const safe=refs.filter(ref=>eligibleRefs.has(ref)&&!selfProducedRefs.has(ref)&&!!kinds[ref]&&kinds[ref]!=="typed_mismatch"&&
+        (!invalidatedRefs.has(ref)||kinds[ref]==="native_observation")).slice(0,4);
+      return safe.length&&id.length<=120&&this.redact.text(id)===id?[{id,refs:safe,kinds:Object.fromEntries(safe.map(ref=>[ref,kinds[ref]]))}]:[];
+    }):[];
+    const citationRepair:CitationRepair|undefined=pureCitation&&
+      invalidMain.length<=12&&invalidMain.every(n=>diagnosedMain.has(n))&&existingPairs.length&&
+      [...invalid].every(ref=>invalidFields.get(ref)?.size&&this.redact.text(ref)===ref&&
+        /^(?:m[0-9]{5,10}|main#[0-9]{1,10}|main[ \t]+m[0-9]{1,10}|[a-fA-F0-9]{32}(?:#[0-9]{1,10}|[ \t]+m[0-9]{1,10}))$/.test(ref))
+      ? {invalid:[...invalidFields].map(([ref,fields])=>({ref,fields:[...fields]})),existingPairs}:undefined;
     const oldObjection=task.deliveryObjection;
     const requiresAcceptance=!!(oldObjection&&oldObjection.session===task.workSession&&oldObjection.revision===(task.revision||0)&&oldObjection.cycle===(task.cycleBoundarySeq||0));
     // Fixed user-authored missing requirements may be *offered* as an exact
@@ -434,7 +478,7 @@ export class HostDeliveryGate {
       if(!hostProof)return changedContext();
     }
     if(!await currentSources()) return changedContext();
-    if(gaps.length)return {passed:false,basis:"receipts",refs:[],missing:[...new Set(gaps)],receiptScopeCurrent:currentSources,hostProof,...(partialAllowed&&{partialAllowed:true as const}),...aliasMetadata};
+    if(gaps.length)return {passed:false,basis:"receipts",refs:[],missing:[...new Set(gaps)],receiptScopeCurrent:currentSources,hostProof,...(repeatScope&&{repeatScope}),...(partialAllowed&&{partialAllowed:true as const}),...(citationRepair?{citationRepair}:citationCandidates.length?{citationCandidates}:{}),...aliasMetadata};
     return {hostChecked:true,receiptScopeCurrent:currentSources,hostProof,...aliasMetadata};
   }
 }
