@@ -1,8 +1,13 @@
 import type { Task } from "./employee";
+import type { Redactor } from "./util";
 import type { Session, Store } from "./store";
 import { scopedFramePhase } from "./frame-evidence";
 import { deliveryOwnerBinding, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
 import { deliveryFinalNoticeId, readHostProofSummary, reportFrame } from "./delivery-versions";
+import { partialDigest } from "./partial-delivery";
+import { containsSensitiveEnvelope } from "./review-evidence-store";
+import { normalizeCompletionCoverage } from "./coverage-submission";
+import { diagnoseFrozenBrowserEvalQuote, type HostProofSummaryV1 } from "./host-proof";
 import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 
 /**
@@ -116,11 +121,55 @@ function taskBatches(rows:Row[],from:number,to:number):BatchResult {
 }
 
 type CompletionClaimFields={coverageItems:number;claimFields:number;nonemptyStringClaimFields:number};
+/** Inspect only owner-created final matched submissions when explicitly
+ * requested. Every status describes an observed field/literal, not a guessed
+ * rejection reason. Indices are frozen claim ordinals, never internal IDs. */
+async function completionCitationDiagnostics(store:Store,task:Task,root:Session,proof:HostProofSummaryV1,
+  viewerId:string,call:{seq:number;id:string;index:number;receiptSeq:number},authorize:()=>Promise<boolean>,sourceRedactor?:(sessionId:string)=>Redactor|undefined){
+  if(viewerId!==proof.ownerId||viewerId!==proof.creatorId||!await authorize())return null;
+  const claims=proof.requirementClaims||[];
+  if(claims.length>48)return null;
+  if(!claims.some(c=>c.citationState==="unlinked"))return [];
+  const raw=await store.performanceCompletionCoverage(root.id,call.seq,call.index,call.id);
+  if(!raw||containsSensitiveEnvelope(JSON.stringify(raw)))return null;
+  const normalized=normalizeCompletionCoverage(raw)||[];
+  const claimMatches=(value:unknown,digest:string,chars:number):value is Record<string,unknown>=>
+    !!value&&typeof value==="object"&&!Array.isArray(value)&&typeof (value as Row).claim==="string"&&
+    ((value as Row).claim as string).length===chars&&partialDigest((value as Row).claim)===digest;
+  const diagnostics=[];
+  for(const [index,c] of claims.entries()){
+    if(c.citationState!=="unlinked")continue;
+    const base={claimOrdinal:index+1};
+    const matches=raw.filter(v=>claimMatches(v,c.digest,c.chars));
+    if(claims.filter(v=>v.digest===c.digest&&v.chars===c.chars).length!==1||matches.length>1){
+      diagnostics.push({...base,sourceStatus:"unknown_submission" as const});continue;
+    }
+    if(matches.length!==1){diagnostics.push({...base,sourceStatus:"unknown_submission" as const});continue;}
+    const m=matches[0] as Row;
+    if(m.ref===undefined&&m.evidence===undefined){
+      diagnostics.push({...base,sourceStatus:"not_submitted" as const});continue;
+    }
+    const links=normalized.filter(v=>claimMatches(v,c.digest,c.chars));
+    if(links.length!==1||!links[0]?.ref||!links[0]?.evidence){
+      diagnostics.push({...base,sourceStatus:"not_normalized" as const});continue;
+    }
+    const link=links[0];
+    const sourceStatus=await diagnoseFrozenBrowserEvalQuote(store,proof,task,root,viewerId,link.ref!,link.evidence!,authorize,sourceRedactor);
+    diagnostics.push({...base,sourceStatus});
+  }
+  // Do not return classifications computed across a changing saved
+  // submission or receipt. The original args digest was not frozen in
+  // older versions; this is a consistent read of saved fields only.
+  const current=await store.performanceCompletionCoverage(root.id,call.seq,call.index,call.id);
+  if(!current||partialDigest(current)!==partialDigest(raw)||
+    await store.performanceCompletionDigestMatch(root.id,call.receiptSeq,call.id,proof.acceptance.digest)!=="matched")return null;
+  return await authorize()?diagnostics:null;
+}
 /** Missing frozen claims do not prove what the upstream model omitted or
  * why a presentation link was rejected. Match the exact saved completion
  * only through its unique host receipt and signed selected-version digest. */
 async function completionAssociations(store:Store,employeeId:string,ownerId:string,task:Task,root:Session,rows:Row[],
-  completeRows:boolean,viewerId:string){
+  completeRows:boolean,viewerId:string,authorizeDiagnostics?:()=>Promise<boolean>,sourceRedactor?:(sessionId:string)=>Redactor|undefined){
   const calls:{seq:number;id:string;index:number}[]=[],allIds=new Map<string,number>();
   let complete=completeRows;
   for(const row of rows){
@@ -144,6 +193,7 @@ async function completionAssociations(store:Store,employeeId:string,ownerId:stri
   const currentFrame={savedCompletionCalls:calls.length,countedCalls:counted.size,
     fieldCounts:counted.size||(!calls.length&&complete)?totals:null,complete};
   let frozenVersion:{claimCount:number;pairedClaimCount:number}|null=null,matchedSubmission:CompletionClaimFields|null=null;
+  let citationDiagnostics:Awaited<ReturnType<typeof completionCitationDiagnostics>>|null=null;
   let matchStatus:"no_current_frozen_version"|"unavailable"|"ambiguous"|"matched"="no_current_frozen_version";
   const version=task.deliveryVersions?.at(-1);
   if(version&&isFinalDeliveryVersionStatus(version.status)&&version.revisionFamily===reportFrame(employeeId,task)&&
@@ -173,17 +223,20 @@ async function completionAssociations(store:Store,employeeId:string,ownerId:stri
           else{
             const c=authors[0]!;
             matchedSubmission=counted.get(JSON.stringify([c.seq,c.index]))||null;
-            if(matchedSubmission)matchStatus="matched";
+            if(matchedSubmission){
+              matchStatus="matched";
+              if(authorizeDiagnostics)citationDiagnostics=await completionCitationDiagnostics(store,task,root,proof,viewerId,{...c,receiptSeq:seq},authorizeDiagnostics,sourceRedactor).catch(()=>null);
+            }
           }
         }
       }
     }
   }
-  return {currentFrame,frozenVersion,matchedSubmission,matchStatus};
+  return {currentFrame,frozenVersion,matchedSubmission,matchStatus,...(authorizeDiagnostics&&{citationDiagnostics})};
 }
 
 export async function readTaskPerformance(store:Store,employeeId:string,ownerId:string,task:Task,
-  viewer:{id:string;chatSession?:string},observedAt=Date.now()){
+  viewer:{id:string;chatSession?:string;authorizeAssociationDiagnostics?:()=>Promise<boolean>;sourceRedactor?:(sessionId:string)=>Redactor|undefined},observedAt=Date.now()){
   const created=positive(task.createdAt),finished=terminal(task.status)?positive(task.finishedAt):undefined;
   const until=finished!==undefined&&finished<=observedAt?finished:observedAt;
   const reasons=new Set<string>();
@@ -344,7 +397,7 @@ export async function readTaskPerformance(store:Store,employeeId:string,ownerId:
       if(unique.length>models.recordedAttempts)reasons.add("transport_requests_outside_recorded_turn_attempts");
     }else reasons.add("no_request_usage");
   }catch{reasons.add("request_usage_unavailable");}
-  const associations=await completionAssociations(store,employeeId,ownerId,task,root,rootRows,rawRoot.length<=MAX_ROWS&&rawRoot.every(r=>positive(r.at)!==undefined),viewer.id);
+  const associations=await completionAssociations(store,employeeId,ownerId,task,root,rootRows,rawRoot.length<=MAX_ROWS&&rawRoot.every(r=>positive(r.at)!==undefined),viewer.id,base.taskWallFinal?viewer.authorizeAssociationDiagnostics:undefined,viewer.sourceRedactor);
   // Only the viewer's own previously authorized dialog. Upserts preserve
   // the first row's at, so updatedAt is a current persisted version update,
   // never evidence of first notification, client arrival or reading.
@@ -372,6 +425,12 @@ export async function readTaskPerformance(store:Store,employeeId:string,ownerId:
   if(notice&&viewer.chatSession){
     const live=await store.session(viewer.chatSession).catch(()=>undefined);
     if(!live||await retiredContext(store,live.id)||sessionFence(live)!==noticeFence)notice=null;
+  }
+  if(associations.citationDiagnostics){
+    const finalProof=version&&await readHostProofSummary(store,employeeId,task,version.id,viewer.id).catch(()=>undefined);
+    if(!finalProof||finalProof.acceptance.digest!==version?.hostAcceptance?.digest||
+        await store.lastSeq(root.id)!==rootThrough||!await viewer.authorizeAssociationDiagnostics?.())
+      associations.citationDiagnostics=null;
   }
   return {...base,state:reasons.size?"partial" as const:"recorded" as const,limitations:[...reasons],
     model:{...models,modelWindowCumulativeMs:models.timedRounds?models.modelWindowCumulativeMs:null,

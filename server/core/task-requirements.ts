@@ -734,7 +734,7 @@ function actualPassage(text:string,quote:string){
  * unexamined leaf cannot silently make a repeated quote appear unique.
  * The raw leaf range is retained in memory only to reject fabricated offsets
  * when JSON escaping means the decoded statement is not a raw substring. */
-function browserEvalValueLeaves(receipt:ActualReceipt,raw:string):readonly BrowserEvalLeaf[]|undefined{
+function browserEvalValueLeaves(receipt:Pick<ActualReceipt,"row"|"browserEvalLeaves">,raw:string):readonly BrowserEvalLeaf[]|undefined{
   if(receipt.browserEvalLeaves!==undefined)return receipt.browserEvalLeaves||undefined;
   // Per-evaluation memo only: a batch of claims can cite the same receipt
   // without parsing its complete JSON again. A failed traversal stays failed.
@@ -766,17 +766,32 @@ function browserEvalValueLeaves(receipt:ActualReceipt,raw:string):readonly Brows
   if(!visit(value,0))return;
   receipt.browserEvalLeaves=leaves;return leaves;
 }
-function browserEvalValuePassage(receipt:ActualReceipt,raw:string,evidence:string):{quote:string;valueRawStart:number|null}|undefined{
-  if(evidence.length<3||evidence.length>2048||containsSensitiveEnvelope(evidence))return;
-  const leaves=browserEvalValueLeaves(receipt,raw);if(!leaves)return;
+type BrowserEvalQuoteCheck={status:"quote_outside_limits"|"value_unavailable"|"quote_absent"|"quote_repeated"|"context_exceeds_limit"}|
+  {status:"literal_with_context";matched:BrowserEvalLeaf;quote:string};
+function checkBrowserEvalQuote(receipt:Pick<ActualReceipt,"row"|"browserEvalLeaves">,raw:string,evidence:string):BrowserEvalQuoteCheck {
+  if(evidence.length<3||evidence.length>2048||containsSensitiveEnvelope(evidence))return {status:"quote_outside_limits"};
+  const leaves=browserEvalValueLeaves(receipt,raw);if(!leaves)return {status:"value_unavailable"};
   let matched:BrowserEvalLeaf|undefined;
   for(const leaf of leaves){
     const at=leaf.text.indexOf(evidence);if(at<0)continue;
-    if(matched||leaf.text.indexOf(evidence,at+1)>=0)return;
+    if(matched||leaf.text.indexOf(evidence,at+1)>=0)return {status:"quote_repeated"};
     matched=leaf;
   }
-  if(!matched)return;
-  const {text,offset,length}=matched,quote=actualPassage(text,evidence);if(!quote)return;
+  if(!matched)return {status:"quote_absent"};
+  const quote=actualPassage(matched.text,evidence);if(!quote)return {status:"context_exceeds_limit"};
+  return {status:"literal_with_context",matched,quote};
+}
+/** Diagnostic only: caller must authenticate the exact frozen receipt first.
+ * This describes the stored literal and context, not why delivery rejected a
+ * citation or whether the source supports any semantic claim. */
+export function browserEvalQuoteStatus(row:Readonly<Message>,evidence:string){
+  const raw=actualToolOutput(row);
+  return row.role==="tool"&&row.name==="browser_eval"&&!row.error&&raw
+    ?checkBrowserEvalQuote({row},raw,evidence).status:"value_unavailable" as const;
+}
+function browserEvalValuePassage(receipt:ActualReceipt,raw:string,evidence:string):{quote:string;valueRawStart:number|null}|undefined{
+  const result=checkBrowserEvalQuote(receipt,raw,evidence);if(result.status!=="literal_with_context")return;
+  const {matched:{text,offset,length},quote}=result;
   const statement=quote.trim(),position=text.indexOf(statement);
   // Raw locator is optional. Only a canonical serialized leaf can be mapped
   // by an exact encoded-prefix length, and the selected statement itself

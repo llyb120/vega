@@ -14,7 +14,7 @@ import { Vault } from "./vault";
 import { credentialValues } from "./credentials";
 import { Redactor } from "./util";
 import { sanitizeUserFacingPhaseAuditText } from "../../shared/phase-audit-display";
-import { exactRequirementExcerpt, requirementExcerptSource, type RequirementExcerptPointer } from "./task-requirements";
+import { browserEvalQuoteStatus, exactRequirementExcerpt, requirementExcerptSource, type RequirementExcerptPointer } from "./task-requirements";
 
 const hash = (text:string) => createHash("sha256").update(text).digest("hex");
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -638,4 +638,31 @@ export async function readHostProofSlice(store:Store,p:HostProofSummaryV1,task:T
       await store.archiveOwnerId(["employees",p.employeeId])!==p.ownerId)return;
   if(redactionEpoch!==partialDigest([...liveRedact().values].sort()))return {unavailable:"sensitive_omitted"};
   return page;
+}
+
+
+/** Inspect a submitted literal only in an independently granted, immutable
+ * receipt from this exact version. The ordinary raw-access and redaction
+ * route is reused in memory; never return the raw page, refs, or quote. A
+ * missing/changed/archived source stays unavailable, not a historical cause. */
+export async function diagnoseFrozenBrowserEvalQuote(store:Store,p:HostProofSummaryV1,task:Task,
+  root:Session,viewerId:string,ref:string,evidence:string,authorize:()=>Promise<boolean>,sourceRedactor?:(sessionId:string)=>Redactor|undefined){
+  if(viewerId!==p.creatorId||viewerId!==p.ownerId||p.sessionId!==root.id||
+    currentScope(root)!==p.frame.currentScope||!validHostProofSummary(p))return "source_unavailable" as const;
+  const b=p.sources.find(s=>s.canonical===ref&&s.rawReadable&&!s.causalOnly&&!s.negative);
+  if(!b)return "source_not_bound" as const;
+  const actual=await sourceRow(store,p,b,root,true);
+  if(!actual)return "source_unavailable" as const;
+  // Deliberately support only exact complete inline bodies; an archive may
+  // differ from the originally passed receipt.text used by citation matching.
+  if(!actual.row.text||actual.row.text.length>PAGE_SIZE||b.archiveManifestHash)return "source_unavailable" as const;
+  const redactionFence=()=>partialDigest([p.sessionId,actual.source.id].map(id=>[...sourceRedactor?.(id)?.values||[]].sort()));
+  const before=redactionFence();
+  const page=await readHostProofSlice(store,p,task,b.proofRef,0,viewerId,authorize,
+    sourceRedactor?.(p.sessionId),undefined,sourceRedactor);
+  if(!page||!("result" in page)||page.next!==undefined||page.sourceCoverage==="host_received_partial"||
+    page.sourceChars!==actual.row.text.length||page.result!==actual.row.text||
+    !await sourceRow(store,p,b,root,true)||!await authorize()||redactionFence()!==before)return "source_unavailable" as const;
+  if(actual.row.name!=="browser_eval")return "source_not_supported" as const;
+  return browserEvalQuoteStatus(actual.row,evidence);
 }

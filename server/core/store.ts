@@ -1867,6 +1867,22 @@ export class Store {
     if(items!==n||!Number.isSafeInteger(fields)||!Number.isSafeInteger(nonempty)||nonempty<0||nonempty>fields||fields>n)return;
     return {coverageItems:items,claimFields:fields,nonemptyStringClaimFields:nonempty};
   }
+  /** Only after the caller uniquely matches the frozen delivery digest.
+   * Retrieve bounded coverage arguments, never the transcript, model or
+   * unrelated completion parameters. These bytes are internal, not API data. */
+  async performanceCompletionCoverage(session:string,seq:number,index:number,callId:string):Promise<unknown[]|undefined>{
+    assert(Number.isSafeInteger(index)&&index>=0&&index<8,"Invalid completion call index");
+    const sqlite=this.db.dialect==="sqlite",prefix=`$.calls[${index}]`,path=prefix+".arguments.coverage";
+    const extract=(field:string)=>sqlite?`json_extract(data,'${field}')`:`JSON_UNQUOTE(JSON_EXTRACT(data,'${field}'))`;
+    const type=(field:string)=>sqlite?`json_type(data,'${field}')`:`JSON_TYPE(JSON_EXTRACT(data,'${field}'))`;
+    const key=extract(prefix+".id"),value=extract(path);
+    const row=await this.one(`SELECT CASE WHEN ${type(prefix+".arguments.outlineReviewRetry")} IS NULL AND
+      ${type(path)}='${sqlite?"array":"ARRAY"}' AND LENGTH(${value})<=262144 THEN ${value} END AS coverage
+      FROM messages WHERE session=? AND seq=? AND ${extract("$.role")}='assistant' AND
+      ${extract(prefix+".name")}='task_complete' AND ${sqlite?key:`CAST(${key} AS BINARY)`}=?`,session,seq,callId);
+    if(typeof row?.coverage!=="string")return;
+    try{const values=JSON.parse(row.coverage);if(Array.isArray(values)&&values.length<=256)return values;}catch{}
+  }
   /** Classify only an intact saved delivery receipt against an authorized
    * frozen digest. An unreadable compacted receipt is NOT proof of a
    * different submission. No archived content is opened or selected. */

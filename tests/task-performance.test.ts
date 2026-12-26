@@ -132,7 +132,7 @@ test("real Engine task aggregate is authorized for its non-admin operator and sh
     auth.add({username:"perfreader",role:"viewer",password}),
     auth.add({username:"perfoutsider",role:"operator",password})]);
   const login=async(username:string)=>{headers={Origin:origin,"Content-Type":"application/json"};await post("/auth/login",{username,password});return headers;};
-  const ownerHeaders=await login("perfoperator");
+  let ownerHeaders=await login("perfoperator");
   const bot=await engine.employee.create({name:"Aggregate fixture",cwd:dir},operator.id,{actor:operator,mode:"create"});
   const employee=await engine.employee.for(bot.id),base="/employees/"+bot.id;
   const job=await post(base,{action:"add",kind:"todo",text:"Explain a simple fixture without external access",cwd:dir,workKind:"general"});
@@ -155,6 +155,42 @@ test("real Engine task aggregate is authorized for its non-admin operator and sh
     fieldCounts:{coverageItems:3,claimFields:2,nonemptyStringClaimFields:1},complete:true});
   assert.deepEqual(own.completionAssociations.matchedSubmission,{coverageItems:3,claimFields:2,nonemptyStringClaimFields:1});
   assert.deepEqual(own.completionAssociations.frozenVersion,{claimCount:0,pairedClaimCount:0});
+  assert.equal(own.completionAssociations.citationDiagnostics,undefined);
+  const optIn=await get(path+"?associationDiagnostics=1");
+  assert.deepEqual(optIn.completionAssociations.citationDiagnostics,[]);
+  await get(path+"?associationDiagnostics=0",400);
+  await get(path+"?associationDiagnostics=1&session=forged",400);
+  await auth.update(operator.id,{role:"viewer"});
+  await login("perfoperator");
+  const demoted=await get(path+"?associationDiagnostics=1");
+  assert.equal(demoted.completionAssociations.citationDiagnostics,null,"owner viewer downgrade must remove raw-derived diagnostic authority");
+  await auth.update(operator.id,{role:"operator"});
+  ownerHeaders=await login("perfoperator");
+  // The final diagnostics root watermark read occurs after the saved
+  // association was computed. Permit its own final authorization, then
+  // downgrade before the route's subsequent authorization for response.
+  const rootId=(await employee.findTask(taskId))!.workSession;
+  const savedLast=store.lastSeq.bind(store),savedUser=auth.user.bind(auth);
+  let afterDiagnostic=false,checks=0,downgraded=false;
+  store.lastSeq=async(...args:Parameters<typeof savedLast>)=>{
+    const result=await savedLast(...args);
+    if(args[0]===rootId)afterDiagnostic=true;
+    return result;
+  };
+  auth.user=async(...args:Parameters<typeof savedUser>)=>{
+    if(afterDiagnostic&&args[0]===operator.id&&++checks===2){
+      await store.run("UPDATE web_users SET role='viewer' WHERE id=?",operator.id);downgraded=true;
+    }
+    return savedUser(...args);
+  };
+  try{
+    const late=await get(path+"?associationDiagnostics=1");
+    assert.equal(downgraded,true);
+    assert.equal(late.completionAssociations.citationDiagnostics,null);
+  }finally{
+    store.lastSeq=savedLast;auth.user=savedUser;
+    await store.run("UPDATE web_users SET role='operator' WHERE id=?",operator.id);
+  }
 
   assert.equal(own.usage,null,"mock provider has no transport receipt");
   assert.doesNotMatch(JSON.stringify(own),/fixture\/model|Synthetic result|No external action/);
@@ -162,6 +198,8 @@ test("real Engine task aggregate is authorized for its non-admin operator and sh
   await post(base+"/sharing",{userId:reader.id,access:"read"});
   const readerHeaders=await login("perfreader");
   const shared=await get(path);assert.deepEqual(shared.model,own.model);assert.equal(shared.notice,null);
+  const sharedDiagnostics=await get(path+"?associationDiagnostics=1");
+  assert.equal(sharedDiagnostics.completionAssociations.citationDiagnostics,null,"ordinary share must not access submission diagnostics");
   await get(path+"?session=forged",400);
   assert.equal(calls,1,"read-only aggregate never executes a model");
   await get(path+"/raw",403);
@@ -171,7 +209,7 @@ test("real Engine task aggregate is authorized for its non-admin operator and sh
   const waiting=new Promise<void>(resolve=>{entered=resolve;}),blocked=new Promise<void>(resolve=>{release=resolve;});
   const performanceRows=store.performanceRows.bind(store);
   store.performanceRows=async(...args:Parameters<Store["performanceRows"]>)=>{entered();await blocked;return performanceRows(...args);};
-  const inFlight=fetch(origin+"/api"+path,{headers:readerHeaders});
+  const inFlight=fetch(origin+"/api"+path+"?associationDiagnostics=1",{headers:readerHeaders});
   await waiting;
   headers=ownerHeaders;
   try{await post(base+"/sharing",{userId:reader.id,access:"revoked"});}finally{release();store.performanceRows=performanceRows;}
@@ -198,17 +236,22 @@ test("real Engine task aggregate is authorized for its non-admin operator and sh
   const archive=await store.append(done.workSession!,{role:"tool",name:"task_complete",callId:"compacted-receipt",
     text:JSON.stringify({...JSON.parse(receipt.text),archivePath:"private/archive.json",truncated:true}),at:done.finishedAt-1});
   assert.equal(await store.performanceCompletionDigestMatch(done.workSession!,archive.seq!,"compacted-receipt",JSON.parse(receipt.text).hostAcceptance.digest),"unavailable");
-  const uncertain=await get(path);
+  const uncertain=await get(path+"?associationDiagnostics=1");
   assert.equal(uncertain.completionAssociations.matchStatus,"unavailable");
   assert.equal(uncertain.completionAssociations.matchedSubmission,null);
+  assert.equal(uncertain.completionAssociations.citationDiagnostics,null);
   assert.deepEqual(uncertain.completionAssociations.frozenVersion,{claimCount:0,pairedClaimCount:0});
   await store.append(done.workSession!,{role:"tool",name:"task_complete",callId:receipt.callId,text:receipt.text,at:done.finishedAt-1});
-  const duplicate=await get(path);
+  const duplicate=await get(path+"?associationDiagnostics=1");
   assert.equal(duplicate.completionAssociations.matchStatus,"ambiguous");
   assert.equal(duplicate.completionAssociations.matchedSubmission,null);
+  assert.equal(duplicate.completionAssociations.citationDiagnostics,null);
   assert.deepEqual(duplicate.completionAssociations.frozenVersion,{claimCount:0,pairedClaimCount:0});
 
   await employee.updateTask(taskId,t=>{t.revision=(t.revision||0)+1;});
   assert.notEqual(performanceTaskFence((await employee.findTask(taskId))!,operator.id),fence);
+  const stale=await get(path+"?associationDiagnostics=1");
+  assert.equal(stale.completionAssociations.matchStatus,"no_current_frozen_version");
+  assert.equal(stale.completionAssociations.citationDiagnostics,null);
   assert.equal(calls,1);
 });
