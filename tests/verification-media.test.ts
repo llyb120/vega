@@ -15,6 +15,9 @@ import { initialize, createShutdownLifecycle } from "../server/core/application"
 import authMiddleware from "../server/middleware/auth";
 import apiHandler from "../server/routes/api/[...path]";
 import { BrowserClips } from "../server/core/browser-video";
+import { HostDeliveryGate } from "../server/core/host-delivery-gate";
+import { Tools } from "../server/core/tools";
+import { Redactor } from "../server/core/util";
 import { findFfmpegBinaries, probeVideo } from "../server/core/media";
 import { captureVerificationSource, registerVerificationVideo, registeredVerificationAttachment, bindPublicationMedia } from "../server/core/verification-media";
 import { VersionFiles, saveDeliveryVersion, readDeliveryVersion, removeDeliveryVersions, loadRevisionBase, restoreRevisionMaterial } from "../server/core/delivery-versions";
@@ -185,11 +188,32 @@ test("verification media requires a current exact receipt, is bound only by publ
   assert.equal(reused.status,206);assert.deepEqual(Buffer.from(await reused.arrayBuffer()),bytes.subarray(0,16));
   // The ordinary task_complete path automatically materializes the exact
   // anchored video with no files argument and after raw capture cleanup.
-  const toolRow=await store.append(master.id,{role:"tool",name:"read",text:"网页筛选和结果已核对"});
+  const receiptPath=join(dir,"media-observation.txt");
+  await writeFile(receiptPath,"网页筛选和结果已核对");
+  const signal=new AbortController().signal;
+  const tools=await Tools.create(engine,master,await engine.systemConfig(),signal,()=>{});
+  let toolRow;
+  try {
+    await store.append(master.id,{role:"assistant",model:"fixture/model",calls:[{id:"media-source-read",name:"read",arguments:{path:receiptPath}}]});
+    const read=await tools.read({path:receiptPath});
+    assert.ok(!read.error);
+    assert.match(read.text||read.value?.text||"",/网页筛选和结果已核对/);
+    toolRow=await store.append(master.id,{role:"tool",name:"read",callId:"media-source-read",text:read.text||read.value.text});
+  } finally {await tools.close();}
   const reportRow=await store.append(master.id,{role:"assistant",model:"fixture/model",text:revised.text});
-  const done=await emp.execute(taskId,{action:"complete",text:"核验回执 main#"+toolRow.seq,summary:"核对完成。",deliverableRef:[reportRow.seq]},undefined,undefined,[],undefined,{sessionId:master.id});
+  let providerCalls=0;
+  t.mock.method(engine.providers,"chat",async()=>{providerCalls++;throw Error("independent review must never run");});
+  const hostDeliveryGate=new HostDeliveryGate(store,master,signal,new Redactor());
+  const done=await emp.execute(taskId,{action:"complete",text:"核验回执 main#"+toolRow.seq,summary:"核对完成。",deliverableRef:[reportRow.seq]},undefined,undefined,[],undefined,{sessionId:master.id,hostDeliveryGate});
   assert.equal(done.value.ok,true,JSON.stringify(done.value));
   const completed=(await emp.findTask(taskId))!;
+  // Direct execute saves the validated draft and tells the worker to stop;
+  // the scheduler performs its terminal status transition after the turn.
+  assert.equal(done.stop,true);
+  assert.equal(done.value.hostAcceptance?.kind,"host_checked");
+  assert.equal(completed.hostAcceptance?.kind,"host_checked");
+  assert.equal(completed.hostAcceptance?.semantic,"not_performed");
+  assert.equal(providerCalls,0);
   assert.equal(completed.deliverableFiles.length,1);
   assert.equal(completed.deliverableFiles[0].verificationMedia.digest,sha);
   const completedRange=await request(completed.deliverableFiles[0].url+"?inline=1",owner,"bytes=0-15");

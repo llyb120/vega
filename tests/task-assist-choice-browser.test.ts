@@ -151,10 +151,16 @@ test("task details and work panel post readable choices with stable keys on narr
           check(document.querySelector(".draft-report")?.textContent.includes("已保存的报告正文"),"paused draft missing");
           check(document.querySelector("#app").textContent.includes("缺少实时数据") && !document.querySelector(".assist-card") &&
             !getButton("继续补证") && !getButton("继续任务") && !getButton("接受这版部分交付"),"internal gap became a user decision");
+          await tap("重新校验原稿");
+          check(rechecks.length===1 && rechecks[0][0]==="answer" && rechecks[0][1]==="重新校验原稿","wrong host-only retry");
+          const verifierHeld={...paused,reviewHold:{session:"s",revision:0,refs:[23],verifier:true}};
+          await mount(TaskDetail,{task:verifierHeld,act:(a,value)=>rechecks.push([a,value])});
           await tap("重新核查");
-          check(rechecks.length===1 && rechecks[0][0]==="answer" && rechecks[0][1]==="重新核查","wrong review retry");
-          await mount(TaskDetail,{task:paused,readonly:true,act:()=>{throw Error("read-only");}});
-          check(!getButton("重新核查"),"read-only retry");
+          check(rechecks.length===2 && rechecks[1][0]==="answer" && rechecks[1][1]==="重新核查","coding verifier retry must remain distinct");
+          for(const readonlyTask of [paused,verifierHeld]){
+            await mount(TaskDetail,{task:readonlyTask,readonly:true,act:()=>{throw Error("read-only");}});
+            check(!getButton("重新校验原稿") && !getButton("重新核查"),"read-only retry");
+          }
           const answers=[];
           await mount(TaskAssistCard,{task:{...task,waiting:"有 2 项待你确认。报告仍需核查。",waitingAssist:{
             kind:"form",title:"有 2 项待你确认",reviewDraft:true,
@@ -172,7 +178,7 @@ test("task details and work panel post readable choices with stable keys on narr
             partialReport:{version:"partial-reviewed-1",refs:[124],text:"只核实第一份样本。",caveats:["只有离线样本，未对比线上"],files:[{name:"retained.txt",url:"/fixture"}]}};
           const controls=[];
           await mount(TaskDetail,{task:preview,act:(action,text)=>{controls.push([action,text]);return true;}});
-          check(document.querySelector("#app").textContent.includes("已复核的部分交付版本"),"missing reviewed status");
+          check(document.querySelector("#app").textContent.includes("部分交付版本"),"missing exact partial-offer status");
           check(document.querySelector("#app").textContent.includes("retained.txt"),"missing frozen attachment");
           check(document.querySelector("#app").textContent.includes("只有离线样本，未对比线上"),"missing frozen caveat");
           await tap("接受这版部分交付");
@@ -190,15 +196,18 @@ test("task details and work panel post readable choices with stable keys on narr
           for(const text of ["未验收草稿","原本的报告正文仍可读","上一次已复核的阶段结论","第一份已复核","未返回可读取的 JSON 判定"])
             check(visible.includes(text),"missing failure context "+text);
           check(!getButton("接受这版并停止补证"),"informational excerpt allows completion");
-          check(!getButton("人工审核并完成"),"direct draft button visible without offer version");
+          check(!getButton("接受本版为部分交付"),"direct draft button visible without offer version");
           const unverifiedCalls=[];
           const unverifiedTask={id:"unavailable-draft",text:"核实两个样本",status:"waiting",createdAt:100,
             unverifiedDraftVersion:"draft-unverified-1",
-            waiting:"复核模型未提供可核对的范围变更原文或补查回执，尚未交付。",
+            deliveryReviewStatus:"host_partial",
+            hostAcceptance:{kind:"host_partial",semantic:"not_performed",factsVersion:1,scope:"closed",requiredCount:2,
+              counts:{pending:1,observed:1,condition_met:0,failed:0,unknown:0,waived:0},facts:[],omittedCount:0,digest:"host-facts-1"},
+            waiting:"宿主核验尚有缺口，尚未交付。",
             waitingAssist:{title:"交付复核已暂停",reviewDraft:true,quickActions:[{label:"重试复核",reply:"重试复核",tone:"primary"}]},
             partialReport:{kind:"draft",unverifiedVersion:"draft-unverified-1",refs:[124],text:"原本的报告正文仍可读",caveats:["本版本未经独立复核，由用户确认按草稿直接交付。"]}};
           await mount(TaskDetail,{task:unverifiedTask,act:(action,text)=>{unverifiedCalls.push([action,text]);return true;}});
-          check(!!getButton("人工审核并完成"),"missing direct draft button");
+          check(!!getButton("接受本版为部分交付"),"missing direct draft button");
           let form;
           const submit=HTMLFormElement.prototype.submit;
           HTMLFormElement.prototype.submit=function(){form=new FormData(this);};
@@ -210,26 +219,31 @@ test("task details and work panel post readable choices with stable keys on narr
           check(["HTML","PDF","DOCX","XLSX"].every(name=>getButton(name)),"draft formats missing");
           await tap("导出");
           check(unverifiedCalls.length===0,"viewing draft must not accept it");
-          await tap("人工审核并完成");
+          await tap("接受本版为部分交付");
           check(unverifiedCalls.length===0,"direct draft delivered without confirmation");
-          check(document.querySelector("#app").textContent.includes("不会写入长期记忆"),"missing confirmation warning");
-          await tap("确认完成任务");
+          check(document.querySelector("#app").textContent.includes("不是语义复核通过"),"missing confirmation warning");
+          await tap("确认接受部分交付");
           check(JSON.stringify(unverifiedCalls)===JSON.stringify([["accept_unverified_draft","draft-unverified-1"]]),"wrong direct draft payload");
           await mount(TaskDetail,{task:{...unverifiedTask,status:"review_paused"},act:()=>true});
-          check(!!getButton("人工审核并完成") && document.querySelector(".draft-report details")?.open,"paused draft cannot be reviewed");
-          await tap("人工审核并完成");await tap("取消");
-          check(!getButton("确认完成任务"),"cancel left confirmation active");
+          const pausedReport=document.querySelector(".draft-report details");
+          check(!!getButton("接受本版为部分交付") && pausedReport?.open &&
+            pausedReport.textContent.includes("原本的报告正文仍可读"),"paused exact partial offer must open its original report");
+          await tap("接受本版为部分交付");await tap("取消");
+          check(!getButton("确认接受部分交付"),"cancel left confirmation active");
           await mount(TaskDetail,{task:{...unverifiedTask,canControl:false},act:()=>{throw Error("unauthorized direct draft");}});
-          check(!getButton("人工审核并完成"),"direct draft visible to unauthorized observer");
+          check(!getButton("接受本版为部分交付"),"direct draft visible to unauthorized observer");
           await mount(TaskDetail,{task:{...unverifiedTask,partialReport:{kind:"draft",refs:[124],text:"草稿已过期"}},act:()=>true});
-          check(getButton("人工审核并完成")?.disabled===true,"stale draft button not disabled");
+          check(getButton("接受本版为部分交付")?.disabled===true,"stale draft button not disabled");
+          await mount(TaskDetail,{task:{...unverifiedTask,hostAcceptance:undefined,deliveryReviewStatus:"review_unavailable",
+            deliveryReviewReason:["retired_independent_review"],waitingAssist:{title:"历史独立复核已退役",reviewDraft:true}},act:()=>{throw Error("retired draft acceptance");}});
+          check(!getButton("接受本版为部分交付") && !!getButton("重新校验原稿"),"retired provisional draft must not be accepted");
           const wpCalls=[];
           let resolveWpAct;
           await mount(WorkPanel,{attention:[unverifiedTask],act:(target,action,payload)=>{
             wpCalls.push([target.id,action,payload]);
             return new Promise(r=>{resolveWpAct=r;});
           }});
-          const retryBtn=getButton("重试复核"), reviewBtn=getButton("人工审核并完成");
+          const retryBtn=getButton("重新校验原稿"), reviewBtn=getButton("查看原稿并重新校验");
           check(retryBtn && reviewBtn,"missing work panel review buttons");
           check(!reviewBtn.classList.contains("link") && reviewBtn.classList.contains("sm") && retryBtn.classList.contains("sm") && retryBtn.classList.contains("primary"),"manual review must be a secondary sm button matching retry");
           check(retryBtn.parentElement===reviewBtn.parentElement && retryBtn.parentElement.classList.contains("assist-panel-choices"),"manual review and retry must share .assist-panel-choices");
@@ -245,7 +259,7 @@ test("task details and work panel post readable choices with stable keys on narr
           check(narrowReview.top>=narrowRetry.bottom+3 && narrowReview.right<=narrowCard.right+1,"buttons must wrap cleanly without overlap on ultra-narrow widths");
           panelRoot.style.width="";
           retryBtn.click();await nextTick();
-          check(wpCalls.length===1 && wpCalls[0][1]==="answer" && wpCalls[0][2]==="重试复核","retry button must trigger answer control");
+          check(wpCalls.length===1 && wpCalls[0][1]==="answer" && wpCalls[0][2]==="重新校验原稿","retry button must trigger answer control");
           check(retryBtn.disabled && reviewBtn.disabled,"both buttons must disable while busy");
           resolveWpAct(true);await new Promise(r=>setTimeout(r,0));await nextTick();
           check(!retryBtn.disabled && !reviewBtn.disabled,"buttons must re-enable after busy");
@@ -253,7 +267,7 @@ test("task details and work panel post readable choices with stable keys on narr
           check(!!document.querySelector(".task-detail") && document.querySelector("#app").textContent.includes("未验收草稿"),"clicking manual review in work panel must open task detail draft");
           for(const blocked of [{readonly:true,attention:[unverifiedTask]},{attention:[{...unverifiedTask,canControl:false}]},{attention:[{...unverifiedTask,canDecideFinalOffer:false}]}]){
             await mount(WorkPanel,{act:()=>true,...blocked});
-            check(!getButton("人工审核并完成") && !!getButton("查看详情"),"unauthorized or readonly panel must hide manual review and show 查看详情");
+            check(!getButton("查看原稿并重新校验") && !getButton("接受本版为部分交付") && !!getButton("查看详情"),"unauthorized or readonly panel must hide actionable draft review and show 查看详情");
           }
           check(!errors.length,"vue errors");out.textContent="PASS";
         })().catch(e=>out.textContent="FAIL: "+e);
