@@ -1398,7 +1398,7 @@ async function runScheduleAction(action) {
 .detail-foot .hint { min-width: 0; overflow-wrap: anywhere; }
 .detail-foot .spacer { flex: 1; }
 @media (max-width: 767px), (max-width: 1023px) and (max-height: 500px) {
-  .task-detail { padding: 14px 14px 0; gap: 14px; }
+  .task-detail { padding: var(--mobile-gutter) var(--mobile-gutter) 0; gap: var(--mobile-gutter); }
   .task-detail.browser-mode { min-height: 0; }
   .task-view-bar, .task-detail.browser-mode .task-view-bar {
     position: sticky;
@@ -1406,24 +1406,81 @@ async function runScheduleAction(action) {
     z-index: 2;
     flex-wrap: nowrap;
     gap: 4px;
-    margin: -14px -14px 0;
-    padding: 4px 10px;
+    margin: calc(-1 * var(--mobile-gutter)) calc(-1 * var(--mobile-gutter)) 0;
+    min-height: 45px;
+    padding: 2px var(--mobile-gutter);
     border-bottom: 1px solid var(--border);
     background: var(--surface);
   }
   .task-detail.browser-mode .task-view-bar { margin: 0; }
-  .detail-back, .task-detail.browser-mode .detail-back { align-self: center; min-width: 44px; min-height: 44px; margin: 0; }
+  .detail-back, .task-detail.browser-mode .detail-back {
+    align-self: center;
+    flex: none;
+    min-width: var(--mobile-control);
+    min-height: var(--mobile-control);
+    margin: 0;
+  }
   .task-view-bar:has(.task-view-tabs) .detail-back > span { display: none; }
-  .task-view-tabs { flex: 1; min-width: 0; }
-  .task-view-tabs > button { flex: 1 0 auto; min-height: 44px; padding: 0 5px; gap: 3px; font-size: 13px; }
-  .task-view-tabs > button .icon-svg { display: none; }
-  .task-detail:not(:has(> .detail-foot button, > .detail-foot .hint)) { padding-bottom: max(16px, env(safe-area-inset-bottom, 0px)); }
-  .detail-foot { margin-inline: -14px; padding: 10px 14px max(12px, env(safe-area-inset-bottom, 0px)); }
-  /* Let multi-row actions and response forms use the full scrollable area. */
+  .task-view-tabs { container: task-tabs / inline-size; flex: 1; min-width: 0; border-radius: var(--mobile-radius); }
+  .task-view-tabs > button { flex: 1 0 auto; min-height: var(--mobile-segment); padding: 0 4px; gap: 3px; font-size: 13px; }
+  .tab-count { flex: none; padding-inline: 4px; }
+  @container task-tabs (max-width: 325px) {
+    .task-view-tabs:has(> :nth-child(4)) > button .icon-svg { display: none; }
+  }
+  @container task-tabs (max-width: 240px) {
+    .task-view-tabs > button { padding-inline: 2px; }
+    .task-view-tabs > button .icon-svg { display: none; }
+  }
+  .detail-head { gap: 6px; }
+  .detail-title { grid-row: 1; }
+  .detail-badges { gap: 4px 8px; }
+  .detail-badges > .detail-note { display: block; max-width: 100%; }
+  .detail-badges > .badge { height: auto; min-height: 20px; padding-block: 2px; line-height: 1.35; }
+  .detail-time { margin: 0; white-space: nowrap; }
+
+  .result-head { container: delivery-heading / inline-size; gap: 4px 8px; }
+  .result-export { max-width: 100%; gap: 2px; }
+  .result-export > button { min-height: var(--mobile-control); padding-inline: 4px; gap: 3px; font-size: 12px; }
+  .result-export-menu { grid-column: 1 / -1; flex-basis: 100%; }
+  @container delivery-heading (max-width: 310px) {
+    .result-export > button { padding-inline: 2px; }
+  }
+  @container delivery-heading (max-width: 280px) {
+    .result-export:has(> button:nth-of-type(4)) { display: grid; flex-basis: 100%; grid-template-columns: auto auto; column-gap: 8px; }
+    .result-export > button { justify-content: flex-start; }
+  }
+
+  .task-detail:not(:has(> .detail-foot button, > .detail-foot .hint)) { padding-bottom: max(12px, env(safe-area-inset-bottom, 0px)); }
+  .detail-foot {
+    gap: 6px;
+    margin-inline: calc(-1 * var(--mobile-gutter));
+    padding: 8px var(--mobile-gutter) max(8px, env(safe-area-inset-bottom, 0px));
+  }
+  .detail-foot > button { min-height: var(--mobile-control); padding: 2px 5px; gap: 4px; font-size: 13px; }
+  /* More actions share column edges and scroll with the task. */
+  .detail-foot:has(> button:nth-of-type(4)) {
+    container: footer-actions / inline-size;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 86px), 1fr));
+    align-items: stretch;
+  }
+  /* A completed task usually has five actions, or six with the execution log.
+     Keep both rows balanced when the phone has room for three columns. */
+  .detail-foot:has(> button:nth-of-type(5):last-of-type):has(> .primary),
+  .detail-foot:has(> button:nth-of-type(6):last-of-type) {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, clamp(86px, 30%, 130px)), 1fr));
+  }
+  @container footer-actions (min-width: 180px) {
+    .detail-foot:has(> button:nth-of-type(5):last-of-type) > .primary { grid-column: span 2; }
+  }
+  @container footer-actions (max-width: 390px) {
+    .detail-foot:has(> button:nth-of-type(6):last-of-type) > .primary { padding-inline: 2px; font-size: 12px; }
+    .detail-foot:has(> button:nth-of-type(6):last-of-type) > .primary .icon-svg { display: none; }
+  }
   .detail-foot:has(> button:nth-of-type(4), .hint), .task-detail:has(.assist-card) > .detail-foot { position: static; }
-  .detail-foot button, .attention-block button, .handoff button, .schedule-controls button { min-height: 44px; }
+  .attention-block button, .handoff button, .schedule-controls button { min-height: var(--mobile-control); }
   .detail-foot .spacer { display: none; }
-  .detail-foot .hint { flex-basis: 100%; }
+  .detail-foot .hint { grid-column: 1 / -1; flex-basis: 100%; }
 }
 .settle-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
 .settle-list label { display: flex; gap: 8px; align-items: flex-start; line-height: 1.5; }

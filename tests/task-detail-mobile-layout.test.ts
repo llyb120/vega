@@ -34,7 +34,7 @@ const make = (id, status, chainId, chainSeq, title, more={}) => ({
   createdAt: now + chainSeq*10000, workSession: "work-"+id, ...more,
 });
 const root = make("root", "stopped", "branch", 1, "首次调查官网套餐/模型/Kimi Eco/额度");
-const second = make("second", "done", "branch", 2, "补充核验原始材料 " + unbroken, {parentId:"root",edgeKind:"follow_up",branchLabel:"长分支标签 " + unbroken});
+const second = make("second", "done", "branch", 2, "补充核验原始材料 " + unbroken, {parentId:"root",edgeKind:"follow_up",branchLabel:"长分支标签 " + unbroken,result:"已完成补充核验。"});
 const active = make("active", "running", "branch", 3, mixed, {parentId:"root",edgeKind:"retry",retryOf:"root"});
 const deep = [make("deep-0", "done", "deep", 1, "深层任务根")];
 deep.push(make("other-branch", "done", "deep", 2, "独立支线", {parentId:"deep-0",edgeKind:"fork"}));
@@ -60,6 +60,35 @@ const article=()=>pane()?.querySelector(".task-detail");
 const bounds=e=>{const r=e.getBoundingClientRect();return {left:r.left,right:r.right,width:r.width,top:r.top,bottom:r.bottom,height:r.height}};
 const within=(el,parent)=>{const a=bounds(el), b=bounds(parent);return a.left>=b.left-1&&a.right<=b.right+1};
 const button=(scope,label)=>[...scope.querySelectorAll("button")].find(b=>b.textContent.trim()===label);
+const compactHeight=(el, min=32, max=40)=>bounds(el).height>=min&&bounds(el).height<=max;
+const centerTarget=el=>{
+  const r=bounds(el);
+  return document.elementFromPoint(r.left+r.width/2, r.top+r.height/2);
+};
+function clickAtCenter(el){
+  const target=centerTarget(el);
+  check(el.contains(target),"control covered: "+el.textContent);
+  target.dispatchEvent(new MouseEvent("click",{bubbles:true,cancelable:true}));
+}
+// A flex button can fit its border box while its label wraps or a badge clips the digits.
+function oneLine(el){
+  const walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT), rects=[];
+  while(walker.nextNode()){
+    const node=walker.currentNode;
+    if(!node.textContent.trim())continue;
+    // Screen-reader-only counts still have text ranges, but are fully clipped.
+    if(getComputedStyle(node.parentElement).clipPath==="inset(50%)")continue;
+    const range=document.createRange();range.selectNodeContents(node);
+    for(const r of range.getClientRects()){
+      if(!r.width||!r.height)continue;
+      const owner=bounds(node.parentElement);
+      if(r.left<owner.left-1||r.right>owner.right+1)return false;
+      rects.push(r);
+    }
+  }
+  const mid=r=>r.top+r.height/2;
+  return rects.length>0&&rects.every(r=>Math.abs(mid(r)-mid(rects[0]))<5);
+}
 const observations=[], listRows=[];
 function observe(label){
   const p=pane(), a=article(), card=a.querySelector(".chain-panel");
@@ -106,12 +135,18 @@ async function openFromList(id){
 }
 async function checkFiltersAndNavigation() {
   const selected = ref(""), status = ref("active");
+  const longTag="核对 "+unbroken;
   const sample = Array.from({length:24}, (_,i) => ({
     id:"sample-"+i, title:"任务 "+i, text:wide.repeat(3), status:"running", createdAt:now,
-    tag:i%2 ? "整理" : "核对", creatorId:i%2 ? "a" : "b",
+    tag:i%2 ? "整理" : longTag, creatorId:i%2 ? "a" : "b",
     requirementHistory:[{version:3,text:"核对样本"}], workSession:"mock-session",
     computerSession:"mock-browser",
   }));
+  Object.assign(sample[18], {
+    title:mixed+" "+unbroken, creatorName:unbroken,
+    requirementHistory:[{version:12345,text:"核对样本"}],
+    deliveryVersions:Array.from({length:1024}, (_,i)=>({id:"version-"+i,status:"draft"})),
+  });
   const app = createApp({ render:()=>h(EmployeeTasks, {
     running:sample, attention:[], waiting:[], history:[], totalHistory:11234,
     filter:status.value, focus:selected.value, employeeId:"sample-bot", api:async()=>({}),
@@ -121,28 +156,33 @@ async function checkFiltersAndNavigation() {
   const host=document.querySelector(".tasks-layout");
   const panel=host.querySelector(".task-filter-panel"), toggle=host.querySelector(".task-filter-toggle");
   const displayed=el=>el.getClientRects().length>0;
+  const historyCount=host.querySelector('[aria-label="筛选任务"] button:last-child .count');
+  check(historyCount.title==="11234"&&(innerWidth>=1024 ? historyCount.innerText==="11234" :
+    historyCount.querySelector('[aria-hidden="true"]')?.getBoundingClientRect().width>0 && historyCount.textContent.includes("99+")),"history count lost");
   if(innerWidth>=1024) {
     check(!displayed(toggle)&&displayed(panel)&&displayed(article()),"desktop task filter or detail pane lost");
     app.unmount();return;
   }
   const statusButtons=[...host.querySelectorAll('[aria-label="筛选任务"] button')];
-  check(statusButtons.length===4&&statusButtons.every(el=>bounds(el).height>=44&&el.scrollWidth<=el.clientWidth+1),"mobile status hit areas or counts clipped");
+  check(statusButtons.length===4&&statusButtons.every(el=>compactHeight(el)&&oneLine(el)&&within(el,el.parentElement)),
+    "status labels and counts must fit together on one compact row");
+  check(compactHeight(toggle,34),"task filter disclosure height");
   check(!displayed(panel)&&toggle.getAttribute("aria-expanded")==="false","secondary filters occupy the initial phone view");
-  toggle.click();await turn();
+  clickAtCenter(toggle);await turn();
   check(displayed(panel)&&document.getElementById(toggle.getAttribute("aria-controls"))===panel,"filter disclosure target");
   const choose=async(label,value)=>{
     const select=panel.querySelector('select[aria-label="'+label+'"]');
-    check(bounds(select).height>=44&&parseFloat(getComputedStyle(select).fontSize)>=16,"filter too small "+label);
+    check(compactHeight(select,34)&&parseFloat(getComputedStyle(select).fontSize)>=16,"filter too small "+label);
     select.value=value;select.dispatchEvent(new Event("change",{bubbles:true}));await turn();
   };
-  await choose("按标签筛选","核对");await choose("按创建人筛选","a");
-  toggle.click();await turn();
+  await choose("按标签筛选",longTag);await choose("按创建人筛选","a");
+  clickAtCenter(toggle);await turn();
   check(!displayed(panel)&&toggle.querySelector(".count")?.textContent==="2","collapsed filters lost applied count");
   const empty=host.querySelector(".task-list .empty-state");
   check(empty?.textContent.includes("当前筛选下没有任务"),"filtered empty state");
   button(empty,"清除筛选").click();await turn();
   check(host.querySelectorAll(".task-list [data-row]").length===sample.length&&!toggle.querySelector(".count"),"clear filters did not restore rows");
-  statusButtons.at(-1).click();await turn();
+  clickAtCenter(statusButtons.at(-1));await turn();
   check(status.value==="history"&&statusButtons.at(-1).getAttribute("aria-pressed")==="true","status switch");
   statusButtons[0].click();await turn();
   const list=host.querySelector(".task-list"), row=host.querySelector('[data-row="sample-18"]');
@@ -153,15 +193,22 @@ async function checkFiltersAndNavigation() {
   row.click();await turn();
   const nav=article().querySelector(".task-view-bar"), back=nav.querySelector(".detail-back");
   const tabs=[...nav.querySelectorAll('[role="tab"]')];
-  check(tabs.length===4&&tabs.every(el=>within(el,nav)&&bounds(el).height>=44&&Math.abs(bounds(el).top-bounds(back).top)<5),"detail tabs wrap or clip");
+  const tabList=nav.querySelector('[role="tablist"]');
+  check(tabs.length===4&&tabs[1].textContent.includes("V12345")&&tabs[2].textContent.includes("1024"),"missing large tab badges");
+  check(compactHeight(nav,42,46)&&compactHeight(tabList,36,40)&&compactHeight(back,34)&&
+    tabList.scrollWidth<=tabList.clientWidth+1&&tabs.every(el=>within(el,tabList)&&
+      compactHeight(el)&&oneLine(el)&&Math.abs(bounds(el).top-bounds(back).top)<5),"detail tabs wrap or clip");
+  const heading=article().querySelector(".detail-head"), title=heading.querySelector(".detail-title");
+  check(within(title,heading)&&title.scrollWidth<=title.clientWidth+1&&
+    [...heading.querySelector(".detail-badges").children].every(el=>within(el,heading)&&el.scrollHeight<=el.clientHeight+1),
+    "long task title or metadata overflow");
   const p=pane();p.scrollTop=p.scrollHeight/2;
   check(p.scrollTop>0,"fixture needs a long detail page");
-  const hitAtCenter=el=>{const r=bounds(el);return el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))};
-  check(hitAtCenter(back)&&tabs.every(hitAtCenter),"task navigation not reachable after scroll");
+  check([back,...tabs].every(el=>el.contains(centerTarget(el))),"task navigation not reachable after scroll");
   check(getComputedStyle(article().querySelector(".detail-foot")).position==="static","many footer actions cover task text");
-  tabs[1].click();await turn();
+  clickAtCenter(tabs[1]);await turn();
   check(tabs[1].getAttribute("aria-selected")==="true"&&p.scrollTop===0,"switching tabs opened below the start of the intent");
-  back.click();await turn();
+  clickAtCenter(back);await turn();
   // Offscreen rows use estimated heights, so scrollTop can change as they render.
   check(!article()&&list.scrollTop>0&&bounds(row).top>=bounds(list).top-1&&
     bounds(row).bottom<=bounds(list).bottom+1&&document.activeElement===row,
@@ -191,10 +238,15 @@ async function checkFiltersAndNavigation() {
   // At desktop viewport width the separate work-panel may still be a narrow
   // card. Exercise its actual detail route to test a container-sized layout.
   app.unmount();
-  document.querySelector("#app").style.width="min(100%, 720px)";
-  const workFocus=ref("deep-18");
+  const mount=document.querySelector("#app");
+  mount.style.width="min(100%, 720px)";
+  // The live panel stretches to the height of its horizontal workspace.
+  mount.style.flexDirection="row";
+  const workFocus=ref("deep-18"), crowded=ref(false);
+  const many=status=>Array.from({length:101},(_,i)=>({id:status+"-"+i,title:status+i,status,createdAt:now-i}));
   const workApp=createApp({render:()=>h(WorkPanel,{
     running:all.filter(t=>t.status==="running"),history:all.filter(t=>t.status!=="running"),
+    ...(crowded.value ? {running:many("running"),attention:many("approval"),waiting:many("waiting"),history:many("done")} : {}),
     focus:workFocus.value,onSelect:id=>{workFocus.value=id},onInspect:id=>inspected.push(id),
     act:(...args)=>{controls.push(args);return true},
   })});
@@ -202,10 +254,21 @@ async function checkFiltersAndNavigation() {
   check(article()?.dataset.taskId==="deep-18","work panel did not open exact task");
   observe("narrow work panel");
   const close=document.querySelector('.work-panel button[aria-label="关闭任务详情"]');check(close,"work panel close missing");close.click();await turn();
-  if (innerWidth < 768) {
+  if (innerWidth < 768 || innerWidth < 1024 && innerHeight <= 500) {
     const filters=document.querySelector(".work-filters");
-    check(filters.scrollWidth<=filters.clientWidth+1 && [...filters.children].every(el=>within(el,filters)&&bounds(el).height>=44),
-      "work panel filters require horizontal scrolling");
+    check(filters.scrollWidth<=filters.clientWidth+1&&[...filters.children].every(el=>within(el,filters)&&compactHeight(el)&&oneLine(el)),
+      "work panel status labels and counts must fit on one compact row");
+    const search=document.querySelector(".panel-search-btn");
+    check(compactHeight(search,34)&&oneLine(search),"work panel search button clipped");
+    clickAtCenter(filters.children[1]);await turn();
+    check(filters.children[1].getAttribute("aria-selected")==="true","work panel filter not selectable");
+    if(innerWidth===320) {
+      crowded.value=true;await turn();
+      check(filters.scrollWidth<=filters.clientWidth+1&&[...filters.children].every(el=>within(el,filters)&&oneLine(el)
+        && el.textContent.includes("99+")),"three-digit task counts push the last filter out of view");
+      crowded.value=false;await turn();
+    }
+    clickAtCenter(filters.children[0]);await turn();
   }
   function checkListDeep(selector,label){
     const row=document.querySelector(selector);check(row,label+" missing deep node");
@@ -216,16 +279,24 @@ async function checkFiltersAndNavigation() {
   }
   checkListDeep('.work-panel [data-task-id="deep-18"]',"work panel deep").click();await turn();
   check(article()?.dataset.taskId==="deep-18","work panel deep click opened wrong task");
-  if (innerWidth < 768) {
+  if (innerWidth < 768 || innerWidth < 1024 && innerHeight <= 500) {
     workFocus.value="second";await turn();
     check(article()?.dataset.taskId==="second","work panel did not switch to completed task");
     const footer=article().querySelector(".detail-foot");
     check(footer.querySelectorAll("button").length>=4&&getComputedStyle(footer).position==="static",
       "work panel pinned multiple rows of actions over delivery content");
     pane().scrollTop=pane().scrollHeight;
-    check(bounds(footer).bottom<=bounds(pane()).bottom+1,"work panel actions not reachable");
+    const actions=[...footer.querySelectorAll("button")];
+    check(bounds(footer).bottom<=bounds(pane()).bottom+1&&actions.every(el=>compactHeight(el,34)&&
+      within(el,footer)&&oneLine(el)&&el.contains(centerTarget(el))),"completed task action wraps or is unreachable: "+
+      actions.filter(el=>!oneLine(el)||!el.contains(centerTarget(el))).map(el=>el.textContent));
+    const tools=article().querySelector(".result-export"), toolButtons=[...tools.querySelectorAll("button")];
+    check(toolButtons.length===4&&toolButtons.every(el=>within(el,tools)&&oneLine(el)&&
+      toolButtons.some(other=>other!==el&&Math.abs(bounds(other).top-bounds(el).top)<1)),
+      "delivery actions overflow or leave one action stranded on its own row");
   }
   workApp.unmount();
+  mount.style.flexDirection="column";
   const selectedGroup=ref(null);
   const groupApp=createApp({render:()=>h(GroupTaskListPanel,{
     members:[{id:"fixture-owner",name:"合成测试 Bot",mine:true,tasks:all}],
@@ -261,7 +332,7 @@ test("real Tasks tab keeps long branched/linear task detail and actions inside m
     await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));
     const addr=server.address();assert(addr&&typeof addr!=="string");
     const results=[];
-    for(const [width,height] of [[320,568],[360,800],[390,844],[844,390],[1280,844]]){
+    for(const [width,height] of [[320,568],[360,800],[390,844],[568,320],[844,390],[1280,844]]){
       const report=await browserFixtureResult(process.env.VEGA_CHROME_PATH||"chromium","http://127.0.0.1:"+addr.port+"/",join(dir,"profile-"+width),{width,height,timeoutMs:35_000});
       results.push({width,...JSON.parse(report)});
     }

@@ -544,6 +544,14 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 ::-webkit-scrollbar-track { background: transparent; }
 
 /* ---------- Responsive ---------- */
+@media (max-width: 767px), (max-width: 1023px) and (max-height: 500px) {
+  :root {
+    --mobile-control: 36px;
+    --mobile-segment: 34px;
+    --mobile-gutter: 12px;
+    --mobile-radius: 10px;
+  }
+}
 @media (max-width: 960px) {
   .login { grid-template-columns: 1fr; }
   .login-aside { display: none; }
@@ -592,7 +600,7 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 
 /* One avatar size for chat replies and the typing row, so the typing row turns into the reply without moving. */
 .chat-message { --chat-avatar: 44px; --chat-gap: 10px; }
-@media (max-width: 767px) { .chat-message { --chat-avatar: 40px; --chat-gap: 8px; } }
+@media (max-width: 767px) { .chat-message { --chat-avatar: 34px; --chat-gap: 8px; } }
 
 /* Pixel citizen avatars draw their own rounded pastel card: drop the extra tinted square behind them. */
 :is(.nav-avatar, .chat-avatar, .avatar-current, .identity-avatar, .member-avatar):has(> .employee-picture.is-pixel) { background: transparent; }

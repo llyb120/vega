@@ -1231,14 +1231,19 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 767px) {
   .chat-message { margin-bottom: 12px; }
-  .chat-heading { gap: 4px; }
+  .chat-heading { gap: 4px; min-width: 0; }
+  .chat-heading time { font-variant-numeric: tabular-nums; }
+  .chat-avatar { border-radius: var(--mobile-radius); }
+  .chat-avatar.author-link { min-height: var(--chat-avatar); }
+  .chat-heading .reply-label { display: none; }
   .chat-heading strong, .chat-heading .author-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .chat-heading .chat-reply { flex: none; min-width: 38px; min-height: 38px; }
-  .chat-reply :deep(.icon-svg) { width: 16px; height: 16px; }
+  /* Use the gaps on either side of the heading as part of the tap target. */
+  .chat-message .chat-heading .chat-reply { flex: none; width: 34px; min-width: 34px; min-height: 34px; padding: 0; margin-block: -4px; }
+  .chat-reply :deep(.icon-svg) { width: 15px; height: 15px; }
   .chat-bubble { padding: 9px 12px; }
   .chat-bubble :deep(.message-text) { font-size: 15px; }
-  .chat-quick-action, .chat-decision, .chat-export-menu button, .chat-export-toggle, .chat-vh-btn { min-height: 40px; }
-  .chat-vh-btn { min-width: 40px; }
+  .chat-quick-action, .chat-decision, .chat-export-menu button, .chat-export-toggle, .chat-vh-btn { min-height: var(--mobile-control); }
+  .chat-vh-btn { min-width: var(--mobile-control); }
   .chat-message.continued { margin-top: -12px; }
   .chat-message.continued .chat-heading { top: -16px; }
   .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 580px); }

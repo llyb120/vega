@@ -4,6 +4,7 @@ import { tagGroups, sortedTaskTags } from "./task-tags.js";
 import { conversationGroups } from "./conversation.js";
 import { computed, onBeforeUnmount, onMounted, ref, watch, nextTick, useId } from "vue";
 import Icon from "./Icon.vue";
+import TabCount from "./TabCount.vue";
 import TaskDetail from "./TaskDetail.vue";
 import TaskSearchModal from "./TaskSearchModal.vue";
 import { formatRepeatLabel } from "../../shared/schedule-calendar";
@@ -456,7 +457,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <div class="segmented" role="group" aria-label="筛选任务">
-          <button v-for="[id, label, count] in filters" :key="id" type="button" :class="{ selected: filter === id }" :aria-pressed="filter === id" @click="emit('filter', id)">{{ label }}<span :class="['count', id === 'attention' && count ? 'warn' : '']">{{ count }}</span></button>
+          <button v-for="[id, label, count] in filters" :key="id" type="button" :class="{ selected: filter === id }" :aria-pressed="filter === id" @click="emit('filter', id)">{{ label }}<TabCount :value="count" :class="['count', id === 'attention' && count ? 'warn' : '']" /></button>
         </div>
         <div v-if="hasFilterPanel" :id="filterPanelId" class="task-filter-panel" :class="{ open: filtersOpen }">
           <p v-if="activeTag" class="active-task-tag">新任务共享标签 <strong># {{ activeTag }}</strong></p>
@@ -734,14 +735,19 @@ onBeforeUnmount(() => {
   .tasks-layout.show-detail .task-detail-pane:has(.task-detail.browser-mode) { display: flex; }
 }
 @media (max-width: 767px), (max-width: 1023px) and (max-height: 500px) {
-  .task-toolbar { padding: 8px 10px; gap: 6px; max-height: 60%; min-height: 0; overflow-y: auto; }
+  .task-toolbar { padding: 8px var(--mobile-gutter); gap: 6px; max-height: 60%; min-height: 0; overflow-y: auto; grid-template-columns: minmax(0, 1fr); }
   .shortcut-kbd { display: none; }
-  .task-toolbar-top > button, .segmented > button, .batch-bar button,
-  .batch-check-all, .task-batch-check, .chain-group-head, .schedule-active-child,
+  .task-toolbar-top > button, .batch-bar button, .batch-check-all { min-height: var(--mobile-control); border-radius: var(--mobile-radius); font-size: 13px; }
+  .task-batch-check, .chain-group-head, .schedule-active-child,
   .task-item, .history-load-more button, .empty-state button { min-height: 44px; }
-  .segmented > button { flex-direction: column; gap: 1px; font-size: 13px; }
+  .segmented { gap: 2px; padding: 2px; border-radius: var(--mobile-radius); }
+  .segmented > button { flex: 1 0 auto; min-height: var(--mobile-segment); gap: 4px; padding: 0; font-size: 13px; border-radius: 8px; }
+  .segmented .count { min-width: 0; padding: 0; font-size: 11px; font-variant-numeric: tabular-nums; }
+  .segmented .count.warn { color: var(--warn); }
+  .task-list { padding: 4px var(--mobile-gutter); }
+  .task-item > .dot { width: 6px; height: 6px; margin-top: 7px; }
   .task-batch-check, .task-batch-check.chain-check { min-width: 44px; padding: 0; }
-  .task-item { padding: 11px 10px; }
+  .task-item { gap: 8px; padding: 8px 4px; }
   .task-main strong, .chain-group-main strong { font-size: 14px; }
   .task-ask .clamp, .task-note { font-size: 13px; }
   .task-tip { display: none; }
@@ -759,12 +765,16 @@ onBeforeUnmount(() => {
 .tag-filter { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .tag-filter select { flex: 1; min-width: 88px; width: 0; font-size: 12px; }
 @media (max-width: 767px), (max-width: 1023px) and (max-height: 500px) {
+  .tag-heading { margin: 4px 0 0; padding: 4px; align-items: center; }
+  .tag-heading strong { min-width: 0; }
+  .tag-heading span { flex: none; }
   .task-filter-toggle, .clear-filters { display: inline-flex; }
   .task-filter-toggle { gap: 4px; padding: 0 8px; }
   .task-filter-toggle[aria-expanded="true"] .icon-svg { transform: rotate(180deg); }
   .task-filter-toggle.applied { color: var(--accent-text); background: var(--accent-soft); }
   .task-filter-panel:not(.open) { display: none; }
-  .tag-filter :deep(button), .tag-filter :deep(input), .tag-filter :deep(select) { min-height: 44px; }
+  .tag-filter :deep(button), .tag-filter :deep(input), .tag-filter :deep(select) { min-height: var(--mobile-control); border-radius: var(--mobile-radius); }
+  .tag-filter :deep(form) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
   .tag-filter :deep(input), .tag-filter :deep(select) { font-size: 16px; }
 }
 </style>
