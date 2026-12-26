@@ -132,6 +132,48 @@ test("causal typed browser and process observations never infer initial state, e
     call(5,"r2","read",{path}),result(6,"r2","read",text("x"))]);
   assert.equal(running.ledger.events.find(e=>e.ref==="main#6")?.after,undefined,"running process may mutate the workspace");
 });
+test("pure tab inventory does not invalidate observations; actual navigation, unknown state and human mutation still do",async t=>{
+  const store=await Store.open(":memory:");t.after(()=>store.close());
+  const root=await store.newSession({taskId:"task",ownerId:"alice",employeeId:"agent",cwd,asyncCoordinator:true});
+  const task:Task={id:"task",owner:{token:"alice",name:"Alice"},workSession:root.id,text:"page inspection",status:"running",profile:"lightweight",createdAt:100,cwd};
+  const view={tab:"tab1",snapshotId:"s1",url:"https://example.test",text:"actual receipt"};
+  const act=[call(1,"act","browser_act",{tab:"tab1",steps:[{op:"click",id:1}]}),
+    result(2,"act","browser_act",JSON.stringify({...view,ok:true,completed:1,actions:[{}]}))];
+  const list=call(3,"list","browser_tabs",{action:"list"});
+  const listResult=result(4,"list","browser_tabs",JSON.stringify({tabs:[{tag:"tab1",title:"actual list"}]}));
+  const later=[call(5,"view","browser_view",{tab:"tab1"}),result(6,"view","browser_view",JSON.stringify(view))];
+  const observed=await builder(store,root,task,[...act,list,listResult,...later]);
+  const events=new Map(observed.ledger.events.map(e=>[e.ref,e]));
+  assert.equal(events.get("main#2")?.state,"observed_at");
+  assert.equal(events.get("main#6")?.relation,"same_tab_observed_later");
+  assert.equal(events.get("main#6")?.after,"main#2");
+  const changed=await builder(store,root,task,[...act,list,{...listResult,text:JSON.stringify({tabs:[],pausedByHuman:true})},...later]);
+  assert.equal(changed.ledger.events.find(e=>e.ref==="main#2")?.state,"invalidated");
+  assert.equal(changed.ledger.events.find(e=>e.ref==="main#6")?.after,undefined);
+  const invalid=await builder(store,root,task,[...act,list,{...listResult,text:'{"unknown":true}'},...later]);
+  assert.equal(invalid.ledger.events.find(e=>e.ref==="main#2")?.state,"invalidated");
+  const navigation=await builder(store,root,task,[...act,list,listResult,...later,
+    call(7,"go","browser_tabs",{action:"goto",tab:"tab1",url:"https://example.test/next"}),
+    result(8,"go","browser_tabs",JSON.stringify({...view,snapshotId:"s2",url:"https://example.test/next"}))]);
+  assert.equal(navigation.ledger.events.find(e=>e.ref==="main#6")?.state,"invalidated");
+  assert.equal(navigation.ledger.events.find(e=>e.ref==="main#8")?.kind,"action_observation");
+  assert.equal(navigation.ledger.events.find(e=>e.ref==="main#8")?.state,"observed_at");
+});
+
+test("same-path self-written readback remains a local possibility after continuity was broken",async t=>{
+  const store=await Store.open(":memory:");t.after(()=>store.close());
+  const root=await store.newSession({taskId:"task",ownerId:"alice",employeeId:"agent",cwd,asyncCoordinator:true});
+  const task:Task={id:"task",owner:{token:"alice",name:"Alice"},workSession:root.id,text:"local fixture",status:"running",profile:"lightweight",createdAt:100,cwd};
+  const rows=[call(1,"w","write",{path,content:"self written"}),result(2,"w","write","written"),
+    call(3,"unknown","mcp",{tool:"uncertain"}),result(4,"unknown","mcp","unknown effect"),
+    call(5,"r","read",{path}),result(6,"r","read",text("self written")),
+    call(7,"other","read",{path:path+".different"}),result(8,"other","read",text("different source"))];
+  const {ledger}=await builder(store,root,task,rows);
+  assert.equal(ledger.events.find(e=>e.ref==="main#6")?.selfProduced,true);
+  assert.equal(ledger.events.find(e=>e.ref==="main#6")?.relation,undefined,"no invented continuous causal relation across unknown mutation");
+  assert.equal(ledger.events.find(e=>e.ref==="main#8")?.selfProduced,undefined);
+});
+
 async function fixture(t:TestContext) {
   const dir=await mkdtemp(join(tmpdir(),"vega-causal-")),db=join(dir,"state.sqlite");
   const store=await Store.open(db);

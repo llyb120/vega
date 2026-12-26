@@ -82,6 +82,29 @@ test("requirement metrics use only the independently frozen numerator and known 
   const malformed=hostCoverageDisplay({...snapshot,coverage:{...snapshot.coverage,programVerifiedCount:5,evidenceCount:4}})!;
   assert.equal(malformed.metricsInvalid,true);
   assert.equal(malformed.investigationCount,null);assert.equal(malformed.notDisclosedCount,null);
+  const citations={...snapshot,coverage:{...snapshot.coverage,evidenceCount:1,programVerifiedCount:1,
+    investigatedCount:4,notDisclosedCount:2,sourceAssociationCount:4,toolOutputAssociationCount:3}};
+  const newDisplay=hostCoverageDisplay(citations)!;
+  assert.equal(newDisplay.associationMetrics,true);
+  assert.equal(newDisplay.coverage.percent,20);assert.equal(newDisplay.verified.percent,20);
+  assert.equal(newDisplay.sourceAssociationCount,4);assert.equal(newDisplay.toolOutputAssociationCount,3);
+  assert.equal(newDisplay.notDisclosedCount,2); // a native negative is not a mechanical condition check
+  assert.equal(newDisplay.coverage.suffix,"程序可对应结果");
+  for(const coverage of [
+    {...citations.coverage,sourceAssociationCount:0},
+    {...citations.coverage,sourceAssociationCount:5},
+    {...citations.coverage,toolOutputAssociationCount:5},
+    {...citations.coverage,sourceAssociationCount:undefined},
+    {...citations.coverage,toolOutputAssociationCount:undefined},
+    {...citations.coverage,notDisclosedCount:5},
+  ]){
+    const d=hostCoverageDisplay({...citations,coverage})!;
+    assert.equal(d.metricsInvalid,true);
+    assert.equal(d.sourceAssociationCount,null);assert.equal(d.toolOutputAssociationCount,null);
+    assert.equal(d.coverage.percent,null);
+  }
+  assert.equal(display.associationMetrics,false);
+  assert.equal(display.sourceAssociationCount,null);
   assert.equal(hostCoverageDisplay(undefined),null);
 });
 
@@ -96,7 +119,7 @@ test("concrete unresolved issues are exact frozen named requirements, not tools 
   assert.equal(hostDeliveryIssues(acceptance)!.items.length,8);
   assert.equal(hostDeliveryIssues(acceptance)!.omitted,32);
   const exact=hostDeliveryIssues(acceptance,{...compact,items:all,omitted:0})!;
-  assert.equal(exact.items.length,40);assert.equal(exact.exact,true);assert.equal(exact.items[39].reasonLabel,"此前结果已失效");
+  assert.equal(exact.items.length,40);assert.equal(exact.exact,true);assert.equal(exact.items[39].reasonLabel,"此前记录不能确认最新状态");
   assert.equal(exact.unnamedCount,2);
   const explicitlyOmitted=hostDeliveryIssues(acceptance,{...compact,items:all.slice(0,31),omitted:9})!;
   assert.equal(explicitlyOmitted.exact,true);assert.equal(explicitlyOmitted.omitted,9);
@@ -115,12 +138,12 @@ test("readable proof keeps exact named evidence and explicit relations together 
       {id:"price",requirementId:"r-price",label:"月付价格",state:"observed",evidenceState:"linked",proofRef:"same"},
       {id:"promo",requirementId:"r-promo",label:"促销价格",state:"observed",evidenceState:"linked",proofRef:"same"},
       {id:"unknown",requirementId:"r-unknown",label:"实际限额",state:"unknown",evidenceState:"unconfirmed",proofRef:"unknown-ref"},
-      {id:"closed",requirementId:"r-closed",label:"未公布窗口",state:"not_disclosed",evidenceState:"linked"},
+      {id:"closed",requirementId:"r-closed",label:"未公布窗口",state:"not_disclosed",evidenceState:"linked",proofRef:"closed-ref"},
       {id:"tool",label:"not a business requirement",state:"failed",proofRef:"other"},
     ]};
   const display=hostCoverageDisplay(acceptance)!;
   const sources=[
-    {factId:"price",source:"main",label:"公开资料",evidenceText:"基础款月付8元",hasExcerpt:true},
+    {factId:"price",source:"main",label:"公开资料",evidenceText:"基础款月付8元",hasExcerpt:true,citationState:"native_observation"},
     {factId:"promo",source:"main",label:"公开资料",evidenceText:"基础款月付8元",hasExcerpt:true},
     {factId:"r-unknown",source:"main",evidenceText:"伪装匹配的需求 ID"},
     {factId:"unknown",source:"expert",evidenceText:"未确认值不能成为证明"},
@@ -134,8 +157,19 @@ test("readable proof keeps exact named evidence and explicit relations together 
     {id:"lost",label:"检查",source:"main",sourceGroup:"main",order:3,kind:"process",state:"unknown",relation:"job_completed",after:{unavailable:true}},
     {id:"plain",label:"仅是后续操作",source:"main",sourceGroup:"main",order:4,kind:"action",state:"observed_at"},
   ]};
-  const v=hostProofDisplay(display,null,idx,sources);
-  assert.equal(v.cards.length,4);
+  const claims=[
+    {factId:"price",text:"基础款月付8元",citationState:"native_observation"},
+    {factId:"unknown",text:"报告估算限额为100",citationState:"unlinked"},
+    {factId:"r-promo",text:"不能用需求ID冒充事实ID",citationState:"native_observation"},
+    {factId:"missing",text:"不能展示不存在的陈述",citationState:"unlinked"},
+  ];
+  const v=hostProofDisplay(display,null,idx,sources,claims);
+  assert.equal(v.cards.length,3);
+  assert.equal(v.cards[0].claimLinked,true);
+  assert.equal(v.cards[0].quoteIsClaim,true);
+  assert.equal(v.cards[0].claimText,"基础款月付8元");
+  assert.equal(v.cards[1].claimText,undefined);
+  assert.equal(v.cards[2].id,"closed");
   assert.equal(v.cards[0].evidence,"基础款月付8元");
   assert.equal(v.cards[0].evidenceQuote,true);
   assert.equal(v.cards[1].evidenceQuote,false);
@@ -144,16 +178,51 @@ test("readable proof keeps exact named evidence and explicit relations together 
   assert.match(v.cards[0].related[0].limit,/不等于验证通过/);
   assert.equal(v.cards[1].related.length,0);
   assert.equal(v.cards[1].otherRelated,1);
-  assert(!v.cards[2].evidence.includes("未确认值")&&!v.cards[2].evidence.includes("伪装"));
-  assert.match(v.cards[2].finding,/不足以证明/);
-  assert.match(v.cards[3].limit,/不能推断实际数值/);
+  const unlinked=v.unresolved.find(x=>x.id==="unknown")!;
+  assert.equal(unlinked.claimText,"报告估算限额为100");
+  assert.equal(unlinked.fact!.claimLinked,false);
+  assert(!v.cards.some(x=>x.id==="unknown"));
+  assert(!JSON.stringify(v.cards).includes("未确认值")&&!JSON.stringify(v.cards).includes("伪装"));
+  assert.match(v.cards[2].summary,/不能推断实际数值/);
   assert.equal(v.relationships.length,0);
   assert.equal(v.relationCount,1);assert.equal(v.missingRelations,2);
-  assert(!JSON.stringify(v).includes("not a business requirement")&&!JSON.stringify(v).includes("没有相应冻结事实"));
+  assert(!JSON.stringify(v).includes("not a business requirement")&&!JSON.stringify(v).includes("没有相应冻结事实")&&!JSON.stringify(v).includes("不能用需求ID冒充事实ID")&&!JSON.stringify(v).includes("不能展示不存在的陈述"));
   const duplicate=hostProofDisplay(display,null,undefined,[sources[0],{...sources[0],evidenceText:"不同原文"}]);
   assert.equal(duplicate.cards[0].evidenceQuote,false);
-  assert.match(duplicate.cards[0].evidence,/没有可直接展示的具体值/);
+  assert.match(duplicate.cards[0].evidence,/留存的对应记录/);
   assert.equal(duplicate.relationCount,0);
+  const missingSource=hostProofDisplay(display,null,undefined,[],[{factId:"unknown",text:"报告有实际回答",citationState:"typed_condition"}]);
+  assert(!missingSource.cards.some(x=>x.id==="unknown"));
+  assert.equal(missingSource.unresolved.find(x=>x.id==="unknown")?.fact?.claimLinked,false);
+  const duplicateClaim=hostProofDisplay(display,null,undefined,sources,[claims[0],{...claims[0],text:"冲突报告句"}]);
+  assert.equal(duplicateClaim.cards[0].claimText,undefined);
+  const wrongCitation=hostProofDisplay(display,null,undefined,[{...sources[0],citationState:"tool_output"}],claims);
+  assert.equal(wrongCitation.cards[0].claimLinked,false);
+  assert.equal(wrongCitation.unresolved.find(x=>x.id==="price")?.claimText,"基础款月付8元");
+  const kinds=hostCoverageDisplay({...acceptance,facts:[
+    {id:"tool-claim",requirementId:"r-tool",label:"倍率",state:"unknown",evidenceState:"unconfirmed",proofRef:"t"},
+    {id:"mismatch",requirementId:"r-mismatch",label:"精确项数",state:"failed",evidenceState:"linked",proofRef:"m"},
+    {id:"at-time",requirementId:"r-time",label:"原始观察",state:"observed",evidenceState:"linked",proofRef:"a"},
+  ]})!;
+  const kindsDisplay=hostProofDisplay(kinds,null,undefined,[
+    {factId:"tool-claim",source:"main",label:"实际工具输出",citationState:"tool_output",evidenceText:"实际输出倍率=0.6×"},
+    {factId:"mismatch",source:"main",label:"准确计数结果",citationState:"typed_mismatch"},
+    {factId:"at-time",source:"expert",label:"原始页面",citationState:"native_observation",freshness:"current_state_unconfirmed"},
+  ],[
+    {factId:"tool-claim",text:"报告列出倍率0.6×",citationState:"tool_output"},
+    {factId:"mismatch",text:"报告声称15项",citationState:"typed_mismatch"},
+    {factId:"at-time",text:"页面当时显示8元",citationState:"native_observation"},
+  ]);
+  assert.match(kindsDisplay.cards[0].summary,/仅核对到工具返回内容/);
+  assert.equal(kindsDisplay.cards[0].claimText,"报告列出倍率0.6×");
+  assert.equal(kindsDisplay.cards[0].evidence,"实际输出倍率=0.6×");
+  assert.equal(kindsDisplay.cards[1].badge,"程序条件不满足");
+  assert.match(kindsDisplay.cards[2].summary,/不能确认当前状态/);
+  const samePath={version:1,completeness:"bounded",total:2,omitted:0,events:[
+    {id:"w",label:"写路径",source:"main",sourceGroup:"a",order:1,kind:"action",state:"observed_at"},
+    {id:"r",label:"读路径",source:"main",sourceGroup:"a",order:2,kind:"observation",state:"observed_at",relation:"read_after_write",after:{id:"w"}}]};
+  assert.match(hostProofDisplay(null,null,samePath,undefined).relationships[0].title,/同一路径/);
+  assert.match(hostProofDisplay(null,null,samePath,undefined).relationships[0].limit,/不证明文件身份/);
 });
 
 test("real Chromium causal chain uses the selected frozen version, explicit relationships, and exact authorized evidence",{
@@ -173,7 +242,7 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
       const result=document.querySelector("#result"), errors=[];
       const check=(ok,msg)=>{if(!ok)throw Error(msg)};
       const settle=async()=>{await new Promise(r=>setTimeout(r,15));await nextTick();await nextTick();check(!errors.length,errors.join("\n"))};
-      const proofOne="pr-"+"1".repeat(64), proofTwo="pr-"+"2".repeat(64), outsider="pr-"+"f".repeat(64);
+      const proofOne="pr-"+"1".repeat(64), proofTwo="pr-"+"2".repeat(64), proofNegative="pr-"+"3".repeat(64), outsider="pr-"+"f".repeat(64);
       const allIssues=[
         {id:"r2",label:"有明确来源的未公开材料",state:"not_disclosed",reason:"source_not_disclosed"},
         {id:"r3",label:"另一个待确认需求",state:"unknown",reason:"ambiguous_result"},
@@ -184,7 +253,7 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         coverage:{version:1,denominator:20,evidenceCount:12,programVerifiedCount:4,investigatedCount:16,notDisclosedCount:2,issues:{total:12,items:allIssues.slice(0,8),omitted:4,unnamedCount:0}},
         facts:[
           {id:"req",requirementId:"r1",label:"核查基础款月付价格",state:"condition_met",proofRef:proofOne,availability:"captured",requirementSource:"user_explicit",evidenceState:"linked",investigated:true},
-          {id:"negative",requirementId:"r2",label:"有明确来源的未公开材料",state:"not_disclosed",availability:"captured",requirementSource:"model_registered",evidenceState:"linked",investigated:true},
+          {id:"negative",requirementId:"r2",label:"有明确来源的未公开材料",state:"not_disclosed",proofRef:proofNegative,availability:"captured",requirementSource:"model_registered",evidenceState:"linked",investigated:true},
           {id:"unknown-req",requirementId:"r3",label:"另一个待确认需求",state:"unknown",evidenceState:"unconfirmed",investigated:true},
           {id:"fact",label:"真实操作回执",state:"observed",proofRef:proofOne,availability:"captured"},
           {id:"failed-execution",label:"无关工具失败",state:"failed",availability:"inline"},
@@ -227,9 +296,12 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
           }
           throw Error("ungranted proof requested");
         }
-        if(path===prefix+"one")return {id:"one",text:"V1 精确正文\n基础款月付8元\n官方明确未公开额度窗口",hostAcceptance:wrongDigest?v2.hostAcceptance:v1.hostAcceptance,hostCausalIndex:noIndex?undefined:wrongDigest?second:first,hostRequirementSources:[
-          {factId:"req",source:"main",label:"读取公开资料",hasExcerpt:true,evidenceText:"基础款月付8元"},
-          {factId:"negative",source:"expert",label:"公开来源",evidenceText:"官方明确未公开额度窗口"}
+        if(path===prefix+"one")return {id:"one",text:"V1 精确正文\n基础款月付8元\n官方明确未公开额度窗口\n本报告另给出估算值",hostAcceptance:wrongDigest?v2.hostAcceptance:v1.hostAcceptance,hostCausalIndex:noIndex?undefined:wrongDigest?second:first,hostRequirementSources:[
+          {factId:"req",source:"main",label:"读取公开资料",hasExcerpt:true,evidenceText:"基础款月付8元",citationState:"typed_condition"},
+          {factId:"negative",source:"expert",label:"公开来源",evidenceText:"官方明确未公开额度窗口",citationState:"native_observation",freshness:"at_observation"}
+        ],hostRequirementClaims:[
+          {factId:"req",text:"基础款月付8元",citationState:"typed_condition"},
+          {factId:"unknown-req",text:"本报告另给出估算值",citationState:"unlinked"}
         ],hostCoverageIssues:{total:12,items:allIssues,omitted:0,unnamedCount:0}};
         if(path===prefix+"two"){
           if(holdVersion)await new Promise(r=>releaseVersion=r);
@@ -265,7 +337,9 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         check(panel.textContent.includes("不是全部潜在要求")&&panel.textContent.includes("已调查 16 / 20 项")&&panel.textContent.includes("遗漏数量不等于未覆盖需求数"),"misleading scope or omission");
         const requirement=panel.querySelector(".host-requirements"),execution=panel.querySelector(".host-execution");
         const provenance=panel.querySelector(".proof-provenance");
-        check(requirement.textContent.includes("明确未公开")&&requirement.textContent.includes("尚未证明"),"missing negative or unknown requirement state");
+        check(requirement.textContent.includes("明确未公开")&&requirement.textContent.includes("依据待核对"),"missing negative or unknown requirement evidence state");
+        check(!requirement.querySelector(".proof-conclusion-list").textContent.includes("另一个待确认需求")&&!requirement.querySelector(".proof-unresolved").open,"unknown requirement repeated as a main failure card");
+        check(r.querySelector(".draft-preview").compareDocumentPosition(panel)&Node.DOCUMENT_POSITION_FOLLOWING,"selected report must be first, before proof panel");
         check(provenance && !provenance.open && provenance.textContent.includes("用户明确要求")&&provenance.textContent.includes("执行方登记")&&provenance.textContent.includes("结果证据待确认"),"missing requirement provenance in secondary disclosure");
         check(!requirement.textContent.includes("执行方登记")&&!requirement.textContent.includes("能确认什么"),"repeated metadata or section prompts crowded the main explanation");
         check(!requirement.textContent.includes("无关工具失败")&&execution.textContent.includes("无关工具失败")&&execution.textContent.includes("操作失败 / 未完成"),"tool failure counted as requirement failure");
@@ -273,13 +347,15 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         check(!panel.querySelector(".proof-technical").open&&!panel.querySelector(".coverage-stats").open,"technical logs or statistics crowded the default explanation");
         const primary=requirement.querySelector(".proof-conclusion-list");
         check(primary.textContent.includes("基础款月付8元")&&primary.textContent.includes("官方明确未公开额度窗口")&&primary.textContent.includes("不能推断实际数值")&&primary.querySelector(".proof-relation"),"readable requirement fact and meaning/limit not combined");
+        check(primary.querySelector(".proof-report-claim")?.textContent.includes("报告原句（亦见原始记录）")&&primary.textContent.split("基础款月付8元").length===2,"exact report claim/source duplicated or not distinguished");
         check(panel.querySelector(".proof-related").textContent.includes("修改后发起了检查")&&panel.querySelector(".proof-related").textContent.includes("进程退出码 0")&&panel.querySelector(".proof-related").textContent.includes("不等于验证通过"),"typed actual process relation not human-readable");
         panel.querySelector(".coverage-stats summary").click();await settle();
         const issueList=panel.querySelector(".requirement-issues");check(issueList,"version detail issues missing");
         issueList.querySelector("summary").click();await settle();
-        check(issueList.querySelectorAll("li").length===8&&!issueList.textContent.includes("完整冻结缺口 9"),"initial exact list not bounded");
-        check(issueList.querySelector("button"),"omitted actual issues cannot be expanded");
-        issueList.querySelector("button").click();await settle();
+        check(issueList.querySelectorAll("li").length===8&&!issueList.textContent.includes("完整冻结缺口 9")&&issueList.textContent.includes("报告称：本报告另给出估算值"),"initial exact list not bounded or unlinked report claim lost");
+        const expandIssues=[...issueList.querySelectorAll("button")].find(b=>b.textContent.includes("继续显示"));
+        check(expandIssues,"omitted actual issues cannot be expanded");
+        expandIssues.click();await settle();
         check(issueList.querySelectorAll("li").length===12&&issueList.textContent.includes("完整冻结缺口 9")&&!issueList.textContent.includes("无关工具失败"),"full exact issue list not exposed or tool noise included");
         button(requirement,"查看原始回执").click();await settle();
         check(requirement.textContent.includes("V1_ORIGINAL")&&!execution.textContent.includes("V1_ORIGINAL")&&requirement.querySelector(".proof-original-excerpt")?.textContent.includes("基础款月付8元")&&!requirement.querySelector(".raw-source").open,"exact short basis missing or raw receipt automatically expanded");
@@ -387,6 +463,43 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         check(requests.at(-1).startsWith("/groups/g1/tasks/e1/t1/delivery-versions/one/proof?ref="+proofOne),"wrong shared direct proof route");
         checkWidths(graph);check(taskRoot.scrollWidth<=taskRoot.clientWidth+2,"direct report layout overflow");
         reportApp.unmount();
+        // Representative older research report: real topic structure, synthetic
+        // values. No exact source-to-claim map was ever persisted. The report
+        // answers every topic; pending/invalidated host entries must not imply
+        // that the model returned no results.
+        const labels=["套餐与价格","模型目录与倍率","节能档定义","额度窗口","排队"];
+        const oldFacts=labels.map((label,i)=>({id:"old-f"+i,requirementId:"old-r"+i,label,
+          state:i===1?"unknown":"pending",evidenceState:i===1?"unconfirmed":"none",requirementSource:"model_registered"}));
+        const oldIssues=oldFacts.map((f,i)=>({id:f.id,label:f.label,state:f.state,reason:i===1?"invalidated":"missing_result"}));
+        const oldHost={kind:"host_checked",semantic:"not_performed",factsVersion:1,scope:"registered",requiredCount:5,
+          counts:{pending:4,unknown:1,observed:0,condition_met:0,failed:0,waived:0,not_disclosed:0},
+          coverage:{version:1,denominator:5,evidenceCount:0,programVerifiedCount:0,investigatedCount:1,notDisclosedCount:0,issues:{total:5,items:oldIssues,omitted:0}},
+          facts:oldFacts,omittedCount:0,digest:"old-full-report"};
+        const oldVersion={id:"old-full",number:1,at:1,status:"host_checked",hostAcceptance:oldHost};
+        const fullReport=["| 主题 | 报告结论 |","|---|---|","| 套餐与价格 | 基础档月付8元、年付80元 |","| 模型目录与倍率 | 示例Flash 0.6× |","| 节能档定义 | 节能档使用较低预算 |","| 额度窗口 | 按页面展示的说明整理 |","| 排队 | 官方未公布详细等待时长 |"].join("\n");
+        let oldReads=0;
+        const oldTask={id:"old-task",title:"综合资料核查（匿名结构，合成值）",text:"核查五项资料",status:"done",createdAt:1,
+          summary:fullReport,result:fullReport,deliverable:fullReport,deliveryQuality:"full",deliveryReviewStatus:"host_checked",hostAcceptance:oldHost,deliveryVersions:[oldVersion]};
+        const oldApp=createApp({render:()=>h(TaskDetail,{task:oldTask,employeeId:"e1",readonly:true,api:async(path,method)=>{
+          check(method==="GET"&&path.endsWith("/old-task/delivery-versions/old-full"),"historical repair made an unexpected request "+path);
+          oldReads++;return {id:oldVersion.id,text:fullReport,hostAcceptance:oldHost,hostCoverageIssues:oldHost.coverage.issues};
+        }})});
+        oldApp.use(vaporInteropPlugin);oldApp.config.errorHandler=e=>errors.push(String(e));oldApp.mount("#task-report");await settle();
+        const oldBox=taskRoot.querySelector(".result-box"), oldPanel=oldBox.querySelector(".host-facts");
+        // If the same summary is the whole report, deliveryView deliberately
+        // avoids duplicating it in a lead. The body itself must then be open.
+        const visibleReport=oldBox.querySelector(".delivery-lead,.result-body[open] .delivery-body");
+        check(visibleReport?.textContent.includes("基础档月付8元、年付80元")&&visibleReport.textContent.includes("示例Flash 0.6×")&&oldReads===0,"complete historical report replaced, folded as sole answer, or eagerly requested evidence");
+        check(visibleReport.compareDocumentPosition(oldPanel)&Node.DOCUMENT_POSITION_FOLLOWING,"historical report must precede proof information");
+        check(!oldPanel.querySelector(".proof-conclusion")&&!oldPanel.querySelector(".proof-unresolved").open&&oldPanel.querySelector(".proof-pending-preview").textContent.includes("套餐与价格、模型目录与倍率"),"old pending/invalidated host state became a failure card rather than one compact list");
+        check(!oldPanel.textContent.includes("本项尚无明确结果")&&!oldPanel.textContent.includes("尚未检查")&&!oldPanel.textContent.includes("此前结果已失效")&&!oldPanel.textContent.includes("示例Flash 0.6×"),"fabricated mapping or falsely declared no report result");
+        taskRoot.querySelector(".report-causal-link").click();await settle();
+        const openedOld=oldBox.querySelector(".host-facts");
+        check(oldReads===1&&!openedOld.querySelector(".proof-conclusion"),"history rebuilt a claim or requested extra evidence");
+        openedOld.querySelector(".proof-unresolved summary").click();await settle();
+        check(openedOld.querySelectorAll(".proof-unresolved li").length===5&&openedOld.querySelector(".proof-unresolved").textContent.includes("此前记录不能确认最新状态"),"actual missing scope not fully accessible");
+        check(oldBox.scrollWidth<=oldBox.clientWidth+2&&openedOld.scrollWidth<=openedOld.clientWidth+2,"old real-case layout overflow");
+        oldApp.unmount();
         check(innerWidth===Number(new URLSearchParams(location.search).get("width")),"wrong real viewport");
         result.textContent="PASS";
       }catch(error){result.textContent=error.stack||String(error)}

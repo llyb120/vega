@@ -3,14 +3,14 @@
 // reliable numerator for a requirement's evidence or program verification rate.
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const requirementStates = {
-  condition_met: "确定性条件满足", observed: "已有观察", pending: "待检查",
-  failed: "未满足 / 检查失败", unknown: "无法确定", not_disclosed: "明确未公开", waived: "明确免除",
+  condition_met: "确定性条件满足", observed: "已有观察", pending: "依据未关联",
+  failed: "未满足 / 检查失败", unknown: "依据无法确定", not_disclosed: "明确未公开", waived: "明确免除",
 };
 const executionStates = {
   observed: "已记录回执", condition_met: "执行条件满足", pending: "仍在运行",
   failed: "操作失败 / 未完成", unknown: "结果待确认", waived: "已免除", not_disclosed: "回执未公开",
 };
-const evidenceStates = {linked:"已关联有效结果证据", unconfirmed:"结果证据待确认", none:"无结果证据"};
+const evidenceStates = {linked:"已关联有效结果证据", unconfirmed:"结果证据待确认", none:"尚未关联结果证据"};
 const requirementSources = {user_explicit:"用户明确要求", model_registered:"执行方登记"};
 
 export function hostCoverageDisplay(acceptance) {
@@ -21,6 +21,8 @@ export function hostCoverageDisplay(acceptance) {
   const candidate = count(metrics?.denominator);
   const evidence = count(metrics?.evidenceCount), verified = count(metrics?.programVerifiedCount);
   const investigated = count(metrics?.investigatedCount), notDisclosed = count(metrics?.notDisclosedCount);
+  const associationMetrics = !!metrics && (Object.hasOwn(metrics,"sourceAssociationCount") || Object.hasOwn(metrics,"toolOutputAssociationCount"));
+  const sourceAssociations = count(metrics?.sourceAssociationCount), toolAssociations = count(metrics?.toolOutputAssociationCount);
   // A program-verified condition necessarily has eligible result evidence,
   // and evidence necessarily belongs to an investigated requirement.
   // Inconsistent frozen metrics must not produce a reassuring percentage.
@@ -29,7 +31,11 @@ export function hostCoverageDisplay(acceptance) {
     metrics.denominator === expectedDenominator &&
     verified !== null && evidence !== null && investigated !== null && notDisclosed !== null &&
     verified <= evidence && evidence <= investigated && investigated <= required &&
-    notDisclosed <= evidence && notDisclosed <= evidence - verified;
+    (associationMetrics
+      ? sourceAssociations !== null && toolAssociations !== null &&
+        evidence <= sourceAssociations && sourceAssociations <= investigated && toolAssociations <= investigated &&
+        notDisclosed <= sourceAssociations
+      : notDisclosed <= evidence && notDisclosed <= evidence - verified);
   const denominator = metricsValid && candidate !== null && candidate > 0 ? candidate : null;
   // Floor to tenths to avoid displaying 100% for an incomplete large set, or
   // claiming tiny missing fractions don't exist (exact n/d is always shown).
@@ -60,10 +66,13 @@ export function hostCoverageDisplay(acceptance) {
   }
   return {
     scope, required, denominator, newMetrics:!!metrics, metricsInvalid:!!metrics && !metricsValid,
-    coverage:ratio(metrics?.evidenceCount,"有有效结果证据"),
+    coverage:ratio(metrics?.evidenceCount,associationMetrics?"程序可对应结果":"有有效结果证据"),
     verified:ratio(metrics?.programVerifiedCount,"确定性条件满足"),
     investigationCount:metricsValid?investigated:null,
     notDisclosedCount:metricsValid?notDisclosed:null,
+    associationMetrics,
+    sourceAssociationCount:metricsValid&&associationMetrics?sourceAssociations:null,
+    toolOutputAssociationCount:metricsValid&&associationMetrics?toolAssociations:null,
     stateCounts, requirements, execution,
     omitted:count(acceptance.omittedCount),
   };
@@ -71,11 +80,11 @@ export function hostCoverageDisplay(acceptance) {
 
 // These explanations are host enums, never a model-supplied free-form reason.
 // They describe limits of evidence, not an inferred verdict on the report.
-const issueStates = {failed:"条件未满足",not_disclosed:"来源明确未公开",unknown:"尚未证明",pending:"尚未检查"};
+const issueStates = {failed:"条件未满足",not_disclosed:"来源明确未公开",unknown:"依据待核对",pending:"依据未关联"};
 const issueReasons = {
-  missing_result:"未取得对应结果",
-  ambiguous_result:"现有材料无法确定结论",
-  invalidated:"此前结果已失效",
+  missing_result:"未关联可核对的原始依据",
+  ambiguous_result:"现有依据不足以核对结论",
+  invalidated:"此前记录不能确认最新状态",
   self_produced:"缺少独立结果来源",
   condition_mismatch:"确定性条件不匹配",
   source_not_disclosed:"来源明确未公开",
@@ -88,7 +97,7 @@ function checkedIssueList(value) {
     if(!f || typeof f.id!=="string" || !f.id || ids.has(f.id) ||
       typeof f.label!=="string" || !f.label.trim() || !Object.hasOwn(issueStates,f.state))return null;
     ids.add(f.id);
-    items.push({id:f.id,label:f.label,state:f.state,stateLabel:issueStates[f.state],
+    items.push({id:f.id,label:f.label,state:f.state,reason:f.reason,stateLabel:issueStates[f.state],
       reasonLabel:Object.hasOwn(issueReasons,f.reason)?issueReasons[f.reason]:""});
   }
   return {total,omitted,items,unnamedCount:count(value.unnamedCount)};

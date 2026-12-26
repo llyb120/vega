@@ -19,8 +19,11 @@ export type HostProofFact = {
  * exact returned excerpt; the model's interpretation is never a verdict. */
 export type HostCoverageLink = {
   id: string;
-  ref: string;
-  evidence: string;
+  /** Exact paired receipt reference and excerpt; optional for claim-only. */
+  ref?: string;
+  evidence?: string;
+  /** Verbatim statement from this completion's published summary or body. */
+  claim?: string;
   requirementQuote?: string;
   outcome?: "observed" | "unconfirmed" | "not_disclosed";
 };
@@ -43,8 +46,15 @@ export type HostCoverageIssues = {
 export type HostCoverageMetrics = {
   version: 1;
   denominator: number | null;
-  /** Actual, associated and eligible result evidence (not semantic PASS). */
+  /** Mechanical, eligible result evidence for new metrics; older snapshots
+   * without sourceAssociationCount retain their historical meaning. Never
+   * infer open-topic semantic coverage from this number. */
   evidenceCount: number;
+  /** Actual original/native source associations, not semantic coverage. */
+  sourceAssociationCount?:number;
+  /** Exact linked tool execution output (e.g. JS), not source truth. May
+   * overlap a native association on the same requirement; never sum them. */
+  toolOutputAssociationCount?:number;
   /** Deterministically satisfied explicit conditions only. */
   programVerifiedCount: number;
   investigatedCount: number;
@@ -83,9 +93,17 @@ export function emptyHostRequirementCounts(): Record<HostRequirementState, numbe
 /** Exact-version-only safe source description. Evidence text here is
  * already present verbatim in that version's frozen report body, never
  * privately retrieved raw receipt text. */
+export type HostCitationState = "tool_output"|"native_observation"|"typed_condition"|"typed_mismatch";
 export type HostRequirementSource = {
   factId:string;source:"main"|"expert";label:string;hasExcerpt?:true;evidenceText?:string;
+  /** An actual tool output is not necessarily independent source truth. */
+  citationState?:HostCitationState;
+  /** A point-in-time record survives; its current state may not be established. */
+  freshness?:"at_observation"|"current_state_unconfirmed";
 };
+/** The author's exact already-published claim, not a program verdict.
+ * A citation is shown only if explicitly paired with this same statement. */
+export type HostRequirementClaim = {factId:string;text:string;citationState:"unlinked"|HostCitationState};
 export type HostCausalProcessResult = {kind:"running"}|{kind:"exit";code:number};
 export type HostCausalEndpoint = {id:string} | {unavailable:true};
 export type HostCausalEvent = {

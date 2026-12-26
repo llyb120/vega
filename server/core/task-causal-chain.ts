@@ -17,7 +17,7 @@ type Event = {
   ref: string; tool: string; kind: "action" | "observation" | "process" | "action_observation" | "unknown";
   state: State; rowHash: string; run: number; issued?: number; target?: string;
   result?: string; initial?: "unknown" | "local_edit_diff"; after?: string; relation?: "read_after_write" | "same_tab_observed_later" | "job_completed" | "check_launched_after_edit";
-  invalidatedBy?: string; coverage?: string[];
+  invalidatedBy?: string; coverage?: string[]; selfProduced?: true;
 };
 type Candidate = { node: Event; seq: number; workspace?: string };
 type CausalCatalogue = {canQuery(p:Proof):boolean;describe(p:Proof):{completeness:string}};
@@ -45,6 +45,20 @@ function fileTarget(s: Session, a: Record<string, any>) {
       api.normalize(a.path) !== a.path) return;
   return hash([s.id, side, s.clientId, s.cwd, a.path]);
 }
+const tabsList = (name:string,args?:Record<string,any>) => name==="browser_tabs"&&!!args&&(args.action===undefined||args.action==="list");
+function browserReceipt(row:Readonly<Message>){
+  if(!row.text||row.text.length>128*1024)return;
+  try{return JSON.parse(row.text);}catch{return;}
+}
+function humanChanged(row:Readonly<Message>) {
+  const receipt=browserReceipt(row);
+  return receipt?.pausedByHuman===true||typeof receipt?.humanOperatedNotice==="string";
+}
+function actualTabsList(row:Readonly<Message>,issue?:Issued) {
+  const receipt=issue&&tabsList(issue.name,issue.arguments)&&browserReceipt(row);
+  return !!receipt&&Array.isArray(receipt.tabs)&&!row.error&&!receipt.error&&!receipt.viewError&&
+    receipt.ok!==false&&!humanChanged(row);
+}
 function browserTarget(s: Session, row: Readonly<Message>, issue: Issued) {
   if (!row.text || row.text.length > 128 * 1024) return;
   try {
@@ -57,7 +71,7 @@ function browserTarget(s: Session, row: Readonly<Message>, issue: Issued) {
           !Array.isArray(p.actions)) return;
       return { key: hash([s.id, p.tab]), sameReceipt: true, exactTab: issue.arguments.tab === p.tab };
     }
-    return { key: hash([s.id, p.tab]), sameReceipt: false, exactTab: issue.arguments.tab === p.tab };
+    return { key: hash([s.id, p.tab]), sameReceipt: issue.name==="browser_tabs"&&!tabsList(issue.name,issue.arguments), exactTab: issue.arguments.tab === p.tab };
   } catch { return; }
 }
 
@@ -93,8 +107,12 @@ export function buildCausalLedger(root: Session, task: Task, boundary: number, p
     // Source-local outstanding tool executions, tracked at their issue and
     // actual terminal row (not by looking ahead at eventual return counts).
     const pending = new Set<string>(), overlapped = new Set<string>(), runningJobs = new Set<string>();
+    // Known self-written request paths survive unrelated state barriers. A
+    // later readback is still not an independent source even when exact
+    // continuous causality cannot be established.
+    const writtenTargets=new Set<string>();
     let unboundRunning = false;
-    const potentialMutation=(name:string)=>!passive.has(name)&&!bookkeeping.has(name);
+    const potentialMutation=(name:string,args?:Record<string,any>)=>!passive.has(name)&&!bookkeeping.has(name)&&!tabsList(name,args);
     const jobs = new Map<string, { ref:string; job:number; scope:string; seq:number; run:number }>();
     const side=session.localAgent?"client":"cloud";
     const workspace=scopeKey({side,clientId:session.clientId,cwd:session.cwd||"",windows:session.localPlatform==="windows"||session.localPlatform==="win32"||/^[A-Za-z]:[\\/]/.test(session.cwd||"")},session.cwd||"");
@@ -110,7 +128,7 @@ export function buildCausalLedger(root: Session, task: Task, boundary: number, p
       if (excluded(r)) {
         // No private/retired payload becomes evidence. An uninspectable current
         // effect can still invalidate a state relation; never bridge across it.
-        if(r.role==="assistant")for(const c of r.calls||[])if(potentialMutation(c.name))pending.add(c.id);
+        if(r.role==="assistant")for(const c of r.calls||[])if(potentialMutation(c.name,c.arguments))pending.add(c.id);
         if(r.role==="tool" && !bookkeeping.has(r.name||"") ||
             r.role==="assistant" && r.calls?.some(c=>!bookkeeping.has(c.name)))invalidate();
         if(r.commandReceipt?.running)unboundRunning=true;
@@ -119,7 +137,7 @@ export function buildCausalLedger(root: Session, task: Task, boundary: number, p
       const seq = r.seq!, ref = prefix + "#" + seq, actualRun = frameRun(session, seq);
       if (actualRun !== run) { invalidate(); jobs.clear(); pending.clear(); overlapped.clear(); runningJobs.clear();unboundRunning=false;run = actualRun; }
       if (r.role === "assistant") {
-        const batch=r.calls||[],mutators=batch.filter(c=>potentialMutation(c.name));
+        const batch=r.calls||[],mutators=batch.filter(c=>potentialMutation(c.name,c.arguments));
         for(const c of batch) {
           const ownJob=c.name==="bash_poll" ? [...jobs].filter(([identity,j])=>runningJobs.has(identity)&&
             j.job===(c.arguments.job_id??c.arguments.jobId)) : [];
@@ -155,11 +173,13 @@ export function buildCausalLedger(root: Session, task: Task, boundary: number, p
       const good = proofAllowed && p!.ok && !r.error && !p!.navigationError;
       const tool = r.name || (r.backgroundJobs?.length ? "background_result" : "unknown");
       const wasFile = file, wasTab = tab;
+      const changedByHuman=tool.startsWith("browser_")&&humanChanged(r),readonlyList=tool==="browser_tabs"&&actualTabsList(r,exact);
+
       const fileWasObserved = wasFile?.node.state==="observed_at";
       const tabWasObserved = wasTab?.node.state==="observed_at";
       // A later action, even with a failed receipt, may have partially changed
       // state. Unknown tools and concurrent stages cannot establish continuity.
-      if ((!passive.has(tool) && !bookkeeping.has(tool)) || !exact && r.role === "tool" && !bookkeeping.has(tool))
+      if (changedByHuman||(!passive.has(tool) && !bookkeeping.has(tool)&&!readonlyList) || !exact && r.role === "tool" && !bookkeeping.has(tool))
         invalidate(proofAllowed ? ref : undefined);
       if (!proofAllowed) {if(meta?.running)unboundRunning=true;continue;}
       const event: Event = { ref, tool: p!.tool, kind: "unknown", state: good ? "unknown" : "failure",
@@ -183,36 +203,38 @@ export function buildCausalLedger(root: Session, task: Task, boundary: number, p
             r.reviewEvidence?.state==="captured" && !r.reviewEvidence.partial &&
             createHash("sha256").update(r.text).digest("hex")===r.reviewEvidence.digest)event.initial="local_edit_diff";
         const key = fileTarget(session, a);
-        if (key) { event.target = key; event.state = "observed_at"; if(!overlaps)file={node:event,seq,workspace}; activeState.push(event); }
+        if (key) { writtenTargets.add(key);event.target = key; event.state = "observed_at"; if(!overlaps)file={node:event,seq,workspace}; activeState.push(event); }
         continue;
       }
       if (a && tool === "read") {
         event.kind = "observation"; event.state = "observed_at"; event.result = "point_in_time";
         const key = fileTarget(session,a);
-        if (key) event.target=key;
+        if (key) {event.target=key;if(writtenTargets.has(key))event.selfProduced=true;}
         if (!overlaps && key && wasFile && wasFile.node.target===key && fileWasObserved &&
             exact!.seq > wasFile.seq && /^\d+\|/.test(r.text || "")) {
           event.after=wasFile.node.ref; event.relation="read_after_write";
         }
         activeState.push(event); continue;
       }
-      if (exact && (tool === "browser_act" || tool === "browser_view")) {
+      if (exact && (tool === "browser_act" || tool === "browser_view" || tool==="browser_tabs")) {
         const observed = browserTarget(session,r,exact);
-        event.kind = tool === "browser_act" ? "action" : "observation";
+        event.kind = tool === "browser_act" || tool==="browser_tabs"&&!readonlyList ? "action" : "observation";
         if (observed) {
           event.target=observed.key; event.state="observed_at";
           if(observed.sameReceipt) {
             event.kind="action_observation";event.initial="unknown";event.result="post_action_view_initial_and_effect_unknown";
-            if(observed.exactTab&&!overlaps) tab={node:event,seq};
+            if(observed.exactTab&&!overlaps&&!changedByHuman) tab={node:event,seq};
           } else {
             event.result="point_in_time";
-            if(!overlaps && observed.exactTab && wasTab && wasTab.node.target===observed.key &&
+            if(!overlaps && !changedByHuman && observed.exactTab && wasTab && wasTab.node.target===observed.key &&
                 tabWasObserved && exact.seq>wasTab.seq) {
               event.after=wasTab.node.ref;event.relation="same_tab_observed_later";
             }
           }
           activeState.push(event);
-        } else event.result="no_confirmed_observation";
+        } else if(readonlyList){
+          event.state="observed_at";event.result="point_in_time_tab_list";activeState.push(event);
+        }else event.result="no_confirmed_observation";
         continue;
       }
       if (exact && (tool==="bash"||tool==="bash_poll") && meta && !meta.running && Number.isInteger(meta.exit)) {

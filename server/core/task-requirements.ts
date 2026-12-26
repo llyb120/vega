@@ -27,7 +27,7 @@ type SourceFrame={session:string;seq:number};
 type AttachmentFence={name:string;current:FileRef;previous:FileRef[];after:SourceFrame};
 type Captured={identity:string;actor:string;sourceDigest:string;source?:{session:string;seq:number};sourceFrame?:SourceFrame;parsed:Parsed;kind:AuthenticatedRequirementInput["kind"]};
 type Head={revision:number;frame:string;key:string};
-type RequirementEvidenceSource={session:Session;rows:readonly Readonly<Message>[];allowedRefs:ReadonlySet<string>;invalidatedRefs?:ReadonlySet<string>;selfProducedRefs?:ReadonlySet<string>;coverage?:Coverage};
+type RequirementEvidenceSource={session:Session;rows:readonly Readonly<Message>[];allowedRefs:ReadonlySet<string>;toolOutputRefs?:ReadonlySet<string>;invalidatedRefs?:ReadonlySet<string>;selfProducedRefs?:ReadonlySet<string>;coverage?:Coverage};
 const identity=(task:Task,employee:string,owner:string)=>sha([task.id,employee,owner,task.owner,task.group?.groupId,task.creatorId]);
 const revisionOf=(task:Task)=>task.revision||0;
 const sourceDigest=(text:string)=>sha(text.replace(/\r\n?/g,"\n").trim());
@@ -526,16 +526,20 @@ function excerptPointer(ref:string,format:RequirementExcerptPointer["format"],te
   if(containsSensitiveEnvelope(excerpt)||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(excerpt))return;
   return {ref,format,start,chars,digest:sha(excerpt)};
 }
-function statementPointer(receipt:ActualReceipt,statement:string){
-  const original=receipt.text;
-  if(!original||statement.length>EXCERPT_MAX)return;
+function statementPointer(receipt:ActualReceipt,statement:string,raw=false){
+  const original=raw?receipt.row.text:receipt.text;
+  // The complete enclosing statement was already validated. A trailing
+  // source newline/leading layout space is not part of its reported quote.
+  // Strip only surrounding whitespace, never words or punctuation.
+  statement=statement.trim();
+  if(!original||!statement||statement.length>EXCERPT_MAX)return;
   const start=original.indexOf(statement);
   if(start<0||original.indexOf(statement,start+1)>=0)return;
-  const format=receipt.row.name==="read"?"read":receipt.row.name==="browser_view"||receipt.row.name==="browser_act"?"page":"raw";
+  const format=raw?"raw":receipt.row.name==="read"?"read":isNativeBrowser(receipt.row.name)?"page":"raw";
   return excerptPointer(receipt.ref,format,original,start,statement.length);
 }
 export function requirementExcerptSource(row:Readonly<Message>,format:RequirementExcerptPointer["format"]){
-  if(format==="read"&&row.name==="read"||format==="page"&&(row.name==="browser_view"||row.name==="browser_act"))return observationText(row);
+  if(format==="read"&&row.name==="read"||format==="page"&&isNativeBrowser(row.name))return observationText(row);
   if(format==="raw"&&row.name!=="read"&&row.text&&row.text.length<=MAX_RECEIPT&&completeReceipt(row,row.text))return row.text;
 }
 export function exactRequirementExcerpt(text:string|undefined,pointer:Pick<RequirementExcerptPointer,"start"|"chars"|"digest">){
@@ -639,22 +643,25 @@ export function requirementAnchorValid(set:RequirementSetV1|undefined,id:string,
   return anchors.some(a=>{const candidate=source(a);if(!candidate||!attachmentReadAllowed(set,store,candidate.session,candidate.row,callOrigin(candidate.row,candidate.rows)))return false;
     if(item.kind==="clause"){
       if(!coverageObservation(candidate.row,0,true)||!callOrigin(candidate.row,candidate.rows))return false;
-      const state=validTopicAnchor(candidate.row,a,terms(item.object.value.value));
-      return state==="observed"||state==="not_disclosed";
+      // Natural-language anchors prove that a real source quotation exists,
+      // never that a generic term or source statement satisfies the topic.
+      return !!nativeAnchor(candidate.row,a);
     }
     const state=requirementObservation(item,candidate.row,candidate.rows);
     return state===(item.field?"condition_met":"observed");});
 }
-type CoverageLink={id:string;ref:string;evidence:string;requirementQuote?:string;outcome?:"observed"|"unconfirmed"|"not_disclosed"};
+type CoverageLink={id:string;ref?:string;evidence?:string;claim?:string;requirementQuote?:string;outcome?:"observed"|"unconfirmed"|"not_disclosed"};
+export type RequirementEvidenceKind="tool_output"|"native_observation"|"typed_condition"|"typed_mismatch";
 type Outcome={state:HostRequirementState;investigated:boolean;linked:boolean;refs:string[]};
 type ActualReceipt={row:Readonly<Message>;origin:NonNullable<ReturnType<typeof callOrigin>>;source:RequirementEvidenceSource;ref:string;text?:string;replacementRead:boolean};
 
 /** Observable source text only. No model-authored browser_eval/shell payload,
  * arbitrary returned "value" from JS, or a mere title grants topic coverage. */
+const isNativeBrowser=(tool:unknown)=>tool==="browser_view"||tool==="browser_act"||tool==="browser_tabs";
 function observationText(row:Readonly<Message>){
   const raw=row.text||"";
-  if(!raw||raw.length>MAX_RECEIPT||!completeReceipt(row,raw))return;
-  if(row.name==="browser_view"||row.name==="browser_act"){
+  if(!raw||raw.length>MAX_RECEIPT||!completeReceipt(row,raw)||row.reviewEvidence&&row.reviewEvidence.state!=="captured")return;
+  if(isNativeBrowser(row.name)){
     try{
       const value=JSON.parse(raw);
       if(!value||typeof value.tab!=="string"||!value.tab||typeof value.snapshotId!=="string"||!value.snapshotId||
@@ -667,7 +674,9 @@ function observationText(row:Readonly<Message>){
     const lines=raw.split("\n");
     return lines.every((line,i)=>line.startsWith((i+1)+"|"))?lines.map((line,i)=>line.slice(String(i+1).length+1)).join("\n"):raw;
   }
-  if(row.name==="mcp")return raw;
+}
+function actualToolOutput(row:Readonly<Message>){
+  return row.text&&row.text.length<=MAX_RECEIPT&&completeReceipt(row,row.text)&&(!row.reviewEvidence||row.reviewEvidence.state==="captured")?row.text:undefined;
 }
 /** Literal, language-aware topic anchors. Do not infer a translation or
  * tailor a dictionary to a particular business domain. */
@@ -716,79 +725,64 @@ function actualPassage(text:string,quote:string){
   const lines=quote.split("\n");
   if(lines.every(l=>/^\d+\|/.test(l)))return context(lines.map(l=>l.replace(/^\d+\|/,"")).join("\n"));
 }
-function topicState(text:string,keywords:readonly string[],allKeywords:readonly string[]=keywords):HostRequirementState|undefined {
-  // Match direct statements, not word co-occurrence. Keep question and
-  // clause boundaries intact; generic navigation/control text is at most
-  // a candidate source, even if the model specifically cites that quote.
-  if(/[。！？!?；;\r\n]/.test(text)){
-    const parts=text.split(/(?<=[。！？!?；;])|\r?\n/).map(part=>part.trim()).filter(Boolean);
-    const states=parts.map(part=>/[?？]$/.test(part)?
-      keywords.some(word=>hasTerm(part,word))?"unknown":undefined:
-      topicState(part.replace(/[。！？!?；;，,]+$/,""),keywords,allKeywords)).filter(Boolean);
-    const linked=[...new Set(states.filter(state=>state==="observed"||state==="not_disclosed"))];
-    return linked.length===1?linked[0]:states.length?"unknown":undefined;
-  }
-  const matched=keywords.filter(word=>hasTerm(text,word));
-  if(!matched.length)return;
-  if(text.length>360||/(?:是否|哪些|什么|如何|多少|为什么|\b(?:what|which|whether|how)\b)/i.test(text)||
-    /^(?:请|需要|拟|待|是否|如何|为什么|查清|确认|如果|若|假设|假如|例如|示例|可能|预计|并非|不是|不代表|what\b|which\b|whether\b|please\b|check\b|if\b|example\b|maybe\b)/i.test(text.trim()))return "unknown";
-  // Only split commas after checking the entire source sentence for
-  // questions or conditional/hypothetical language.
-  if(/[，,]/.test(text)){
-    const states=text.split(/[，,]/).map(part=>topicState(part.trim(),keywords,allKeywords)).filter(Boolean);
-    const linked=[...new Set(states.filter(state=>state==="observed"||state==="not_disclosed"))];
-    return linked.length===1?linked[0]:states.length?"unknown":undefined;
-  }
-  // A subject must end immediately before a predicate/value marker, not
-  // merely appear elsewhere in the sentence (价格页面 supports zoom != 价格).
-  const endsTopic=(prefix:string)=>{
-    const subject=prefix.trimEnd().toLowerCase();
-    return matched.some(word=>subject.endsWith(word)&&
-      (!/^[a-z][a-z0-9 -]*$/i.test(word)||!/\p{L}|\p{N}/u.test(subject.slice(-word.length-1,-word.length))));
-  };
-  const exactTopic=(suffix:string)=>matched.some(word=>suffix.trim().toLowerCase()===word);
-  for(const negative of text.matchAll(/(?:尚未公开|尚未披露|尚未公布|仍未公开|仍未披露|未公开|未披露|未公布|没有披露|不予披露|not (?:publicly )?(?:disclosed|published|specified)|undisclosed)/ig)){
-    const before=text.slice(0,negative.index),after=text.slice(negative.index+negative[0].length);
-    if(endsTopic(before)&&!after.trim()||exactTopic(after))return "not_disclosed";
-    return "unknown";
-  }
-  // Direct field/attribute + a concrete scalar. A number/unit somewhere
-  // near a topic (e.g. page interactions) is not a topical result.
-  for(const value of text.matchAll(/(?:[\x24￥¥€£]\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:元|美元|%|倍|小时|天|次|tokens?\b|credits?\b|requests?\b|ms\b|sec\b|usd\b|gb\b|mb\b|kg\b))/ig)){
-    const before=text.slice(0,value.index).trimEnd().replace(/(?:[：:=]|为|是|\bis|\bequals)\s*$/i,"").trimEnd();
-    if(endsTopic(before))return "observed";
-  }
-  // An explicit definition may link an exact topic to the source's stated
-  // meaning. It remains observation only, never semantic verification.
-  for(const definition of text.matchAll(/(?:是指|定义为|指的是|\bmeans\b|\brefers to\b|\bdefined as\b)/ig)){
-    if(endsTopic(text.slice(0,definition.index))&&
-      text.slice(definition.index+definition[0].length).replace(/[\s\p{P}]/gu,"").length>=3)return "observed";
-  }
-  // General predicates alone do not establish a result. Require a direct
-  // topical subject AND a distinct requested object/type, with a concrete
-  // named/list value stated in the source (quotes or an explicit list).
-  // Do not use a business-domain dictionary or infer arbitrary meanings.
-  const namedValue=(suffix:string)=>/[「『“"][^」』”"\r\n]{1,80}[」』”"]/.test(suffix)||
-    /[^\s\p{P}]{1,80}、[^\s\p{P}]{1,80}/u.test(suffix);
-  for(const relation of text.matchAll(/(?:支持|包含|提供|包括|\b(?:includes?|supports?|provides?)\b)/ig)){
-    const before=text.slice(0,relation.index),after=text.slice(relation.index+relation[0].length);
-    if(endsTopic(before)&&namedValue(after)&&allKeywords.some(word=>!hasTerm(before,word)&&hasTerm(after,word)))return "observed";
-  }
-  // A source may express the same direct typed/list result as label: value,
-  // without any relationship verb. Avoid accepting arbitrary free prose.
-  const field=text.match(/^(.{1,160}?)[：:]\s*(.{1,180})$/);
-  if(field&&endsTopic(field[1])&&/^(?:[「『“"]|[^\s\p{P}]{1,80}、)/u.test(field[2])&&namedValue(field[2]))return "observed";
-  return "unknown";
+/** Explicit source links are literal provenance, not host semantic review.
+ * A source question/conditional can be cited, but is not a result.
+ * Negative disclosure is recognized only from an exact full-topic declaration
+ * in that selected original statement, never word proximity or absence. */
+function unresolvedStatement(text:string){
+  return /[?？]/.test(text)||
+    /^(?:请|需要|拟|待|是否|如何|为什么|查清|确认|如果|若|假设|假如|例如|示例|可能|预计|并非|不是|不代表|what\b|which\b|whether\b|please\b|check\b|if\b|example\b|maybe\b)/i.test(text.trim());
 }
-function validTopicAnchor(row:Readonly<Message>,anchor:CoverageAnchor,keyword:readonly string[]){
+function explicitUndisclosed(topic:string,statement:string){
+  const normalized=statement.trim().replace(/[。！.!；;]+$/,"");
+  if(unresolvedStatement(normalized))return false;
+  // Only the complete registered subject + an actual explicit source
+  // nondisclosure statement. No conclusion about all other sources.
+  const subjects=[topic.trim(),topic.trim().replace(/^(?:关于|核查|调查|确认|了解)\s*/u,"")];
+  const negative=/(?:尚未公开|尚未披露|尚未公布|仍未公开|仍未披露|未公开|未披露|未公布|没有披露|不予披露|(?:is\s+)?not (?:publicly )?(?:disclosed|published|specified)|undisclosed)$/i;
+  const sameSubject=(value:string)=>subjects.some(subject=>subject&&value.trim().toLowerCase()===subject.toLowerCase());
+  const match=normalized.match(negative);
+  if(match&&sameSubject(normalized.slice(0,match.index).trim().replace(/[：:]$/,"")))return true;
+  // Some sources declare the exact undisclosed field after the verb:
+  // e.g. "官方未公开额度窗口". A generic nearby word or another subject
+  // still cannot mark this requirement undisclosed.
+  const prefix=normalized.match(/^(?:(?:官方|来源|该来源|本来源|该页面|本页面|文档|the source|source)\s*)?(?:尚未公开|尚未披露|尚未公布|仍未公开|仍未披露|未公开|未披露|未公布|没有披露|不予披露|(?:has\s+)?not (?:publicly )?(?:disclosed|published|specified))\s*[：:]?\s*/i);
+  return !!prefix&&sameSubject(normalized.slice(prefix[0].length));
+}
+function nativeAnchor(row:Readonly<Message>,anchor:CoverageAnchor){
   if(anchor.receiptDigest&&anchor.receiptDigest!==receiptDigest(row)||!anchor.evidence)return;
   const t=observationText(row),quote=t&&actualPassage(t,anchor.evidence);
-  return quote?topicState(quote,keyword):undefined;
+  return quote&&!unresolvedStatement(quote)?quote:undefined;
+}
+function explicitSource(receipt:ActualReceipt,anchor:CoverageAnchor){
+  if(anchor.receiptDigest&&anchor.receiptDigest!==receiptDigest(receipt.row)||!anchor.evidence)return;
+  const native=receipt.source.allowedRefs.has(receipt.ref)&&!receipt.source.selfProducedRefs?.has(receipt.ref)&&receipt.text;
+  const quote=native&&actualPassage(native,anchor.evidence);
+  if(quote)return {kind:"native_observation" as const,quote,raw:false};
+  // A real arbitrary-tool return can be linked as a tool output. A
+  // self-written-file readback never becomes independent native evidence.
+  if(!receipt.source.allowedRefs.has(receipt.ref)&&!receipt.source.toolOutputRefs?.has(receipt.ref))return;
+  // A provenance-confirmed local readback may be cited as the local output
+  // only when independently granted by the current source/output scope.
+  if(receipt.text&&receipt.source.selfProducedRefs?.has(receipt.ref)){
+    const literal=actualPassage(receipt.text,anchor.evidence);
+    return literal?{kind:"tool_output" as const,quote:literal,raw:false}:undefined;
+  }
+  // Source-view metadata (title, URL, navigation controls) is not an
+  // alternate tool-output grant when the cited text is absent from its
+  // actual observed content. Only separately authorized tool output may
+  // be linked with that weaker kind, never upgraded to native.
+  if(!receipt.source.toolOutputRefs?.has(receipt.ref)&&
+      !["browser_eval","bash","bash_poll","mcp"].includes(receipt.row.name||""))return;
+  const raw=actualToolOutput(receipt.row),literal=raw&&actualPassage(raw,anchor.evidence);
+  return literal?{kind:"tool_output" as const,quote:literal,raw:true}:undefined;
 }
 function summarize(scope:HostRequirementSummary["scope"],revision:number,set:RequirementSetV1|undefined,task:Task,
-  items:readonly RequirementItemV1[],outcomes:ReadonlyMap<string,Outcome>):HostRequirementSummary{
+  items:readonly RequirementItemV1[],outcomes:ReadonlyMap<string,Outcome>,kinds:Readonly<Record<string,Record<string,RequirementEvidenceKind>>>):HostRequirementSummary{
+  const nativeLinked=(id:string)=>Object.values(kinds[id]||{}).some(k=>k!=="tool_output");
+  const outputLinked=(id:string)=>Object.values(kinds[id]||{}).some(k=>k==="tool_output");
   const facts:HostProofFact[]=items.map((i,index)=>{
-    const o=outcomes.get(i.id);
+    const o=outcomes.get(i.id),native=nativeLinked(i.id),output=outputLinked(i.id),investigated=!!o?.investigated||native||output;
     // Raw authenticated DM/supplement text may not be visible to shared
     // viewers. Only a clause already present in the published task body gets
     // its phrase label; otherwise use the safe ordinal, never leak source text.
@@ -796,14 +790,19 @@ function summarize(scope:HostRequirementSummary["scope"],revision:number,set:Req
       (isAuthoritativeRequirement(i)?"用户明确事项 ":"已登记核查项 ")+(index+1):i.label;
     return {id:i.id,label,state:o?.state||"pending",requirementId:i.id,
       requirementSource:isAuthoritativeRequirement(i)?"user_explicit":"model_registered",
-      evidenceState:o?.linked?"linked":o?.investigated?"unconfirmed":"none",investigated:!!o?.investigated};
+      evidenceState:native?"linked":investigated?"unconfirmed":"none",investigated};
   });
   const counts=emptyHostRequirementCounts();
   for(const f of facts)counts[f.state]++;
   const requiredCount=Math.max(facts.length,set?.expectedCount||0);
   counts.unknown+=requiredCount-facts.length;
   const coverage={version:1 as const,denominator:scope==="unknown"||!requiredCount?null:requiredCount,
-    evidenceCount:facts.filter(f=>f.evidenceState==="linked").length,
+    // Source association is not semantic coverage. Only mechanically
+    // matched typed object/field results count as result evidence; original
+    // native quotations and arbitrary-tool outputs have separate counts.
+    evidenceCount:items.filter(i=>i.kind!=="clause"&&outcomes.get(i.id)?.linked&&nativeLinked(i.id)).length,
+    sourceAssociationCount:items.filter(i=>nativeLinked(i.id)).length,
+    toolOutputAssociationCount:items.filter(i=>outputLinked(i.id)).length,
     programVerifiedCount:facts.filter(f=>f.state==="condition_met"&&f.evidenceState==="linked").length,
     investigatedCount:facts.filter(f=>f.investigated).length,notDisclosedCount:facts.filter(f=>f.state==="not_disclosed").length};
   const result={scope,requiredCount,counts,facts,revision,coverage};
@@ -814,13 +813,17 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   const context=await frameIdentity(store,root,task),gaps:string[]=[];
   const requirementEvidence:Record<string,readonly string[]>={},reportEvidence:Record<string,readonly string[]>={};
   const reportExcerpts:Record<string,readonly RequirementExcerptPointer[]>={};
+  const reportEvidenceKinds:Record<string,Record<string,RequirementEvidenceKind>>={};
+  const reportClaims:Record<string,string>={},reportClaimRefs:Record<string,readonly string[]>={};
+  const reportIssueReasons:Record<string,"self_produced">={};
+  const claims=new Map<string,Set<string>>();
   const outcomes=new Map<string,Outcome>();
   const snapshots:{session:Session;cut?:string;last:number;rows:Readonly<Message>[];phaseEntry?:unknown}[]=[];
   const boundary=Math.max(task.cycleBoundarySeq||0,root.checkpointSeq||0),cycle=JSON.stringify([task.id,task.runSeq,task.cycleBoundarySeq??0]);
   const brief=context?await store.object<{coverage?:Coverage;phases?:{phaseSession:string;seq:number;callId?:string;status:string;checkpointed?:boolean;verificationStatus?:string}[]}>(TASK_BRIEF_KIND,root.id):undefined;
   const selected:{source:RequirementEvidenceSource;floor:number;cut?:string;entry?:unknown;last:number;coverage?:Coverage}[]=[];
   const items=[...(set?.items||[])],ids=new Map(items.map(i=>[i.id,i]));
-  const aliases=new Map<string,string>(),anchors=new Map<string,{ref:string;anchor:CoverageAnchor;outcome?:CoverageLink["outcome"]}[]>();
+  const aliases=new Map<string,string>(),anchors=new Map<string,{ref:string;anchor:CoverageAnchor;outcome?:CoverageLink["outcome"];claim?:string}[]>();
   const mainCoverage=brief?.coverage?.cycle===cycle?brief.coverage:undefined;
   const explicitScope=items.length>0||!!set?.expectedCount;
   function registration(id:string,value:string,namespace:string,span?:RequirementItemV1["span"]){
@@ -846,11 +849,11 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     }
     return;
   }
-  function addAnchor(id:string,ref:string,anchor:CoverageAnchor,outcome?:CoverageLink["outcome"]){
+  function addAnchor(id:string,ref:string,anchor:CoverageAnchor,outcome?:CoverageLink["outcome"],claim?:string){
     if(!/^.+#[1-9]\d*$/.test(ref)||!Number.isSafeInteger(Number(ref.slice(ref.lastIndexOf("#")+1))))return;
     const group=anchors.get(id)||[];
     if(group.length>=64)return;
-    group.push({ref,anchor,outcome});anchors.set(id,group);
+    group.push({ref,anchor,outcome,claim});anchors.set(id,group);
   }
   function registerCoverage(c:Coverage,prefix:string){
     for(const i of c.items){
@@ -880,11 +883,18 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     selected.push({source,floor,cut:cut?.generation,entry,last:await store.lastSeq(s.id),coverage});
   }
   for(const link of submission.slice(0,64)){
-    if(!link||typeof link.id!=="string"||typeof link.ref!=="string"||typeof link.evidence!=="string")continue;
+    if(!link||typeof link.id!=="string")continue;
+    const paired=typeof link.ref==="string"&&typeof link.evidence==="string";
+    if(!paired&&(link.ref!==undefined||link.evidence!==undefined))continue;
+    const claim=typeof link.claim==="string"&&link.claim.trim()&&link.claim.length<=2048&&!containsSensitiveEnvelope(link.claim)?link.claim:undefined;
+    if(!paired&&!claim)continue;
     const id=ids.has(link.id)?link.id:aliases.get(link.id)||associate(link.id,undefined,"assignment",link.requirementQuote);
     if(!id)continue;
-    const seq=Number(link.ref.slice(link.ref.lastIndexOf("#")+1));
-    addAnchor(id,link.ref,{ref:link.ref,seq,evidence:link.evidence},link.outcome);
+    if(claim){const group=claims.get(id)||new Set<string>();group.add(claim);claims.set(id,group);}
+    if(paired){
+      const ref=link.ref!,seq=Number(ref.slice(ref.lastIndexOf("#")+1));
+      addAnchor(id,ref,{ref,seq,evidence:link.evidence!},link.outcome,claim);
+    }
   }
   const typedItems=items.filter(i=>i.kind!=="clause"),clauses=items.filter(i=>i.kind==="clause");
   // Presentation locators are bounded to exactly the displayed requirement facts.
@@ -898,9 +908,10 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
       const ref=canonicalRef(root,s,r.seq);
       // A self-produced read is excluded by the existing isSource gate.
       // Retain it solely as a clause diagnosis/attempt (never typed proof).
-      if(!snapshotSource.allowedRefs.has(ref))return !!clauses.length&&snapshotSource.selfProducedRefs?.has(ref)===true;
+      if(!snapshotSource.allowedRefs.has(ref))return !!clauses.length&&snapshotSource.selfProducedRefs?.has(ref)===true||
+        anchorRefs.has(ref)&&snapshotSource.toolOutputRefs?.has(ref)===true;
       return typedItems.length&&["browser_view","browser_eval","read","mcp"].includes(r.name||"")||
-        clauses.length&&["browser_view","browser_act","read","mcp"].includes(r.name||"")||anchorRefs.has(ref);
+        clauses.length&&(isNativeBrowser(r.name)||r.name==="read")||anchorRefs.has(ref);
     });
     const rows:Readonly<Message>[]=[];
     for(let i=0;i<candidates.length;i+=256){const group=candidates.slice(i,i+256),actual=new Map((await store.messagesBySeqs(s.id,group.map(r=>r.seq!))).map(r=>[r.seq,r]));
@@ -910,7 +921,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
       if(!origin||origin.row.seq!<=floor||!attachment)return [];
       const ref=canonicalRef(root,s,row.seq!);
       return [{row,origin,source:snapshotSource,ref,replacementRead:attachment==="current",
-        parsed:typedItems.length?sourceJSON(row):undefined,text:clauses.length?observationText(row):undefined}];
+        parsed:typedItems.length?sourceJSON(row):undefined,text:clauses.length||anchorRefs.has(ref)?observationText(row):undefined}];
     });
     const authors=new Map(prepared.map(r=>[r.origin.row.seq!,r.origin.row])),valid=new Set<number>();
     const authorSeqs=[...authors.keys()];
@@ -948,81 +959,111 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
       if(state==="observed"||state==="condition_met")requirementEvidence[item.id]=refs;
       if(state!=="pending")reportEvidence[item.id]=refs;
       if(linked)reportExcerpts[item.id]=results.flatMap(r=>r.valid&&r.state===state&&r.excerpt?[r.excerpt]:[]).slice(0,16);
-      for(const r of results){used.add(r.ref);used.add(r.authorRef);}
+      for(const r of results){
+        if(r.valid&&r.state===state&&["condition_met","failed","observed"].includes(state)){
+          (reportEvidenceKinds[item.id]??={})[r.ref]=state==="condition_met"?"typed_condition":state==="failed"?"typed_mismatch":"native_observation";
+        }
+        used.add(r.ref);used.add(r.authorRef);
+      }
+    }
+    // A real explicit command/JS return may explain an unresolved typed
+    // item, but cannot discharge it or widen the mechanical source gate.
+    for(const a of anchors.get(item.id)||[]){
+      const receipt=actualByRef.get(a.ref),source=receipt&&explicitSource(receipt,a.anchor);
+      if(!receipt||source?.kind!=="tool_output"||reportEvidenceKinds[item.id]?.[a.ref])continue;
+      const refs=reportEvidence[item.id]||[];
+      if(!refs.includes(a.ref)&&refs.length>=16)continue;
+      reportEvidence[item.id]=[...new Set([...refs,a.ref])];
+      (reportEvidenceKinds[item.id]??={})[a.ref]="tool_output";
+      const excerpt=excerptIds.has(item.id)&&statementPointer(receipt,source.quote,source.raw);
+      if(excerpt)reportExcerpts[item.id]=[...(reportExcerpts[item.id]||[]),excerpt].slice(0,16);
     }
     if(isAuthoritativeRequirement(item)&&state!==(item.field?"condition_met":"observed"))
       gaps.push(item.id+" "+item.label+"："+(state==="pending"?"缺少同一对象的原始观察":state==="failed"?"原始字段与明确条件不一致":"证据不能确定该项或状态已变化"));
   }
-  // Reuse original observations before looking for any model-linked hints.
-  // Literal source matching is bounded and advisory, never a new mandatory
-  // lookup or semantic model request. Exact typed checks above are unchanged.
+  // Literal topic matching is ONLY a retrieval/diagnosis hint. Neither a
+  // generic word, number, topical-looking heading nor an apparent predicate
+  // can manufacture a requirement's source association or increase coverage.
   const vocabulary=new Map(clauses.map(i=>[i.id,terms(i.object.value.value)]));
-  const common=new Map<string,number>();
-  for(const words of vocabulary.values())for(const w of words)common.set(w,(common.get(w)||0)+1);
-  const distinctive=new Map([...vocabulary].map(([id,words])=>[id,words.filter(w=>common.get(w)===1)]));
   const automatic:ActualReceipt[]=[];
   let characters=0;
   for(const value of [...actualByRef.values()].reverse())if(value.text&&characters+value.text.length<=512*1024){
     automatic.push(value);characters+=value.text.length;
   }
   for(const item of clauses){
-    const words=distinctive.get(item.id)||[],results:{receipt:ActualReceipt;state:HostRequirementState;excerpt?:RequirementExcerptPointer}[]=[];
-    // Exact existing root or accepted expert coverage and optional same-call
-    // links all resolve to original, current-frame authored receipt identities.
+    const words=vocabulary.get(item.id)||[];
+    const results:{receipt:ActualReceipt;state:HostRequirementState;kind:RequirementEvidenceKind;excerpt?:RequirementExcerptPointer}[]=[];
+    let selfProduced=false;
     for(const a of anchors.get(item.id)||[]){
       const receipt=actualByRef.get(a.ref);
-      if(!receipt||a.anchor.receiptDigest&&a.anchor.receiptDigest!==receiptDigest(receipt.row)||!a.anchor.evidence)continue;
-      const text=receipt.text,quote=text&&actualPassage(text,a.anchor.evidence);
-      if(!quote){
-        // Actual browser_eval or other non-source output may be an attempted
-        // observation, but not a proven corresponding source result.
-        if(receipt.row.text?.includes(a.anchor.evidence))results.push({receipt,state:"unknown"});
-        continue;
-      }
-      const state=topicState(quote,words,vocabulary.get(item.id));
-      const actual=state&&a.outcome!=="unconfirmed"&&!receipt.source.invalidatedRefs?.has(receipt.ref)&&!receipt.source.selfProducedRefs?.has(receipt.ref)?state:"unknown";
-      results.push({receipt,state:actual,excerpt:excerptIds.has(item.id)&&(actual==="observed"||actual==="not_disclosed")?statementPointer(receipt,quote):undefined});
+      // An exact, genuinely seen local readback may diagnose why an
+      // external topic is unresolved without granting access to its bytes.
+      if(receipt?.source.selfProducedRefs?.has(receipt.ref)&&receipt.text&&a.anchor.evidence&&
+          (!a.anchor.receiptDigest||a.anchor.receiptDigest===receiptDigest(receipt.row))&&
+          actualPassage(receipt.text,a.anchor.evidence))selfProduced=true;
+      const linked=receipt&&explicitSource(receipt,a.anchor);
+      if(!receipt||!linked)continue;
+      // A native receipt is a real point-in-time observation even after a
+      // subsequent navigation/state mutation. Its current freshness remains
+      // invalidated in the causal ledger and in the typed checks above.
+      const state:HostRequirementState=linked.kind==="tool_output"||a.outcome==="unconfirmed"||unresolvedStatement(linked.quote)?"unknown":
+        a.outcome==="not_disclosed"?(explicitUndisclosed(item.object.value.value,linked.quote)?"not_disclosed":"unknown"):"observed";
+      results.push({receipt,state,kind:linked.kind,
+        excerpt:excerptIds.has(item.id)?statementPointer(receipt,linked.quote,linked.raw):undefined});
     }
-    if(words.length&&clauses.length<=64){
-      // A specific topic and a substantive verb/value/explicit-negative
-      // statement must be in the SAME actual source passage; never a heading,
-      // coincidence elsewhere on a page, or synthetic browser_eval value.
-      for(const receipt of automatic){
-        if(!receipt.text)continue;
-        let best:HostRequirementState|undefined,excerpt:RequirementExcerptPointer|undefined;
-        for(const line of receipt.text.split(/\r?\n/)){
-          if(line.length>4000)continue;
-          const candidate=topicState(line,words,vocabulary.get(item.id));
-          if(candidate==="not_disclosed"||candidate==="observed"){best=candidate;if(excerptIds.has(item.id))excerpt=statementPointer(receipt,line);break;}
-          // A heading can be a retrieval clue, but alone is not an actual investigation result.
-        }
-        if(best){
-          const invalid=receipt.source.invalidatedRefs?.has(receipt.ref)||receipt.source.selfProducedRefs?.has(receipt.ref);
-          results.push({receipt,state:invalid?"unknown":best,excerpt:invalid?undefined:excerpt});
-        }
-      }
-    }
-    // Do not erase contrary observed sources or collapse two independent
-    // stages by timestamp. A valid negative and positive conflict is unknown.
+    const candidate=words.length>0&&clauses.length<=64&&automatic.some(receipt=>words.some(word=>hasTerm(receipt.text!,word)));
+    // Do not discard contrary sources or suggest a claim was checked simply
+    // because a model produced one. Candidate sources have no proof grant.
     const effective=results.filter(r=>r.state==="observed"||r.state==="not_disclosed"),states=new Set(effective.map(r=>r.state));
-    const state:HostRequirementState=states.size===1?effective[0]!.state:results.length?"unknown":"pending";
+    const state:HostRequirementState=states.size===1?effective[0]!.state:
+      results.length||candidate||selfProduced||claims.has(item.id)||automatic.length?"unknown":"pending";
     const linked=state==="observed"||state==="not_disclosed";
-    const refs=[...new Set((linked?effective:results).map(r=>r.receipt.ref))].slice(0,16);
-    outcomes.set(item.id,{state,investigated:results.length>0,linked,refs});
+    const refs=[...new Set(results.map(r=>r.receipt.ref))].slice(0,16);
+    outcomes.set(item.id,{state,investigated:results.length>0||candidate||selfProduced,linked,refs});
+    if(selfProduced&&!results.some(r=>r.kind==="native_observation"))reportIssueReasons[item.id]="self_produced";
     if(refs.length){
       reportEvidence[item.id]=refs;
-      if(linked)reportExcerpts[item.id]=effective.flatMap(r=>r.excerpt?[r.excerpt]:[]).slice(0,16);
+      const kinds=reportEvidenceKinds[item.id]??={};
+      for(const result of results)if(refs.includes(result.receipt.ref)&&kinds[result.receipt.ref]!=="native_observation")kinds[result.receipt.ref]=result.kind;
+      reportExcerpts[item.id]=results.flatMap(r=>kinds[r.receipt.ref]===r.kind&&r.excerpt?[r.excerpt]:[]).slice(0,16);
     }
-    // Natural-language scope is an honest diagnosis, not an additional
-    // independent audit gate. Do not force another LLM/tool round for it.
+  }
+  // Same exact claim and valid paired source only. A conflicting second
+  // authored claim is not arbitrarily selected; a claim without a validated
+  // paired ref is preserved as the author's claim, not cited evidence.
+  for(const [id,group] of claims)if(group.size===1){
+    const claim=[...group][0];reportClaims[id]=claim;
+    const item=ids.get(id),preferred=new Map<string,RequirementExcerptPointer|undefined>();
+    for(const a of anchors.get(id)||[]){
+      const kind=reportEvidenceKinds[id]?.[a.ref],receipt=actualByRef.get(a.ref);
+      if(a.claim!==claim||!kind||!receipt||!a.anchor.evidence||preferred.has(a.ref))continue;
+      if(item?.kind!=="clause"&&kind!=="tool_output"){
+        // A mechanical condition can be associated with the same exact
+        // selected result record, not an unrelated field from the row.
+        const ptr=reportExcerpts[id]?.find(p=>p.ref===a.ref&&
+          !!actualPassage(exactRequirementExcerpt(requirementExcerptSource(receipt.row,p.format),p)||"",a.anchor.evidence!));
+        if(ptr)preferred.set(a.ref,ptr);
+        continue;
+      }
+      const linked=explicitSource(receipt,a.anchor);
+      if(!linked||linked.kind!==kind)continue;
+      preferred.set(a.ref,excerptIds.has(id)?statementPointer(receipt,linked.quote,linked.raw):undefined);
+    }
+    if(preferred.size){
+      reportClaimRefs[id]=[...preferred.keys()].slice(0,16);
+      // When several real statements share a receipt, show the exact
+      // paired claim's statement, never an unrelated earlier quotation.
+      reportExcerpts[id]=[...[...preferred.values()].filter((p):p is RequirementExcerptPointer=>!!p),
+        ...(reportExcerpts[id]||[]).filter(p=>!preferred.has(p.ref))].slice(0,16);
+    }
   }
   if(set?.unavailable)gaps.push("本轮已固定需求来源已不可核实，不能宣称完整交付。");
   if(set&&typedItems.some(isAuthoritativeRequirement)&&(set.expectedCount||0)>set.items.length)
     gaps.push("用户明确要求 "+set.expectedCount+" 项，但目前只确定 "+set.items.length+" 个对象，需补齐实际范围。");
   const scope=set?.scope==="closed"?"closed":items.length||set?.expectedCount?"registered":"unknown";
-  const summary=summarize(scope,revisionOf(task),set,task,items,outcomes),expectedSet=sha(set),
+  const summary=summarize(scope,revisionOf(task),set,task,items,outcomes,reportEvidenceKinds),expectedSet=sha(set),
     registeredDigest=mainCoverage?.items.length&&!typedItems.some(isAuthoritativeRequirement)?sha(mainCoverage):undefined;
-  return {requirements:set,summary,gaps,requirementEvidence,reportEvidence,reportExcerpts,current:async()=>{
+  return {requirements:set,summary,gaps,requirementEvidence,reportEvidence,reportExcerpts,reportEvidenceKinds,reportClaims,reportClaimRefs,reportIssueReasons,current:async()=>{
     const freshContext=await frameIdentity(store,root,task);
     if(!context||!freshContext||freshContext.evidenceFrame!==context.evidenceFrame||sha(await ensureTaskRequirementSet(store,root,task))!==expectedSet){
       const liveTask=(await store.employeeTask(task.id))?.task;

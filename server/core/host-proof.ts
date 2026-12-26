@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { emptyHostRequirementCounts, type HostAcceptance, type HostCoverageIssue, type HostCoverageIssues, type HostCausalEvent, type HostCausalIndex, type HostCausalEndpoint, type HostCausalProcessResult, type HostRequirementSource, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
+import { emptyHostRequirementCounts, type HostAcceptance, type HostCoverageIssue, type HostCoverageIssues, type HostCausalEvent, type HostCausalIndex, type HostCausalEndpoint, type HostCausalProcessResult, type HostRequirementSource, type HostRequirementClaim, type HostCitationState, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
 import type { Task } from "./employee";
 import type { Proof } from "./delivery-review";
 import type { Message, Session, Store } from "./store";
@@ -13,6 +13,7 @@ import { getShare, taskCreator } from "./bot-sharing";
 import { Vault } from "./vault";
 import { credentialValues } from "./credentials";
 import { Redactor } from "./util";
+import { sanitizeUserFacingPhaseAuditText } from "../../shared/phase-audit-display";
 import { exactRequirementExcerpt, requirementExcerptSource, type RequirementExcerptPointer } from "./task-requirements";
 
 const hash = (text:string) => createHash("sha256").update(text).digest("hex");
@@ -41,7 +42,10 @@ type FrameBinding = {
 // The excerpt locator contains no raw statement. Only an existing granted
 // receipt can be opened, and the optional report range discloses no text
 // beyond the same already-authorized delivery body.
-type FrozenRequirementExcerpt=Omit<RequirementExcerptPointer,"ref">&{factId:string;proofRef:string;bodyStart?:number};
+type FrozenRequirementExcerpt=Omit<RequirementExcerptPointer,"ref">&{factId:string;proofRef:string;bodyStart?:number;summaryStart?:number};
+type FrozenRequirementCitation={factId:string;proofRef:string;kind:HostCitationState;freshness?:"at_observation"|"current_state_unconfirmed"};
+type FrozenRequirementClaim={factId:string;part:"body"|"summary";start:number;chars:number;digest:string;citationState:"unlinked"|HostCitationState};
+type FrozenSummaryPrefix={chars:number;digest:string};
 export type HostProofSummaryV1 = {
   version:1; acceptance:HostAcceptance; taskId:string; employeeId:string; sessionId:string; ownerId:string;
   creatorId:string; scopeDigest:string; frame:FrameBinding; generation?:string; revision:number;
@@ -51,6 +55,11 @@ export type HostProofSummaryV1 = {
   /** Safe exact version-only issue index, never copied wholesale to chat. */
   coverageIssues?:HostCoverageIssues;
   requirementExcerpts?:FrozenRequirementExcerpt[];
+  requirementCitations?:FrozenRequirementCitation[];
+  requirementClaims?:FrozenRequirementClaim[];
+  /** Exact already-published leading summary within version.text, not
+   * duplicated text; historical snapshots without it stay unmapped. */
+  reportSummary?:FrozenSummaryPrefix;
 };
 
 const stableScope = (s:Session) => partialDigest([s.id,s.ownerId,s.taskId,s.employeeId,s.groupId,s.taskGroupId,s.botUserId,s.phaseParent,s.stageSource,s.phaseRole]);
@@ -143,7 +152,21 @@ export function projectHostCausalIndex(proof:HostProofSummaryV1):HostCausalIndex
 /** Safe selected-version source attribution, including when the bounded
  * causal index omitted its event. Never recover a missing historical link.
  * Only already-published report text may appear without a raw-source grant. */
-export function projectHostRequirementSources(proof:HostProofSummaryV1,body?:string):HostRequirementSource[]|undefined{
+function exactPublishedSummary(proof:HostProofSummaryV1,versionText?:string){
+  const s=proof.reportSummary;
+  if(!s||typeof versionText!=="string"||!Number.isSafeInteger(s.chars)||s.chars<=0||s.chars>512*1024||s.chars>versionText.length)return;
+  const text=versionText.slice(0,s.chars);
+  return partialDigest(text)===s.digest&&(versionText.length===s.chars||versionText[s.chars]==="\n")?text:undefined;
+}
+const citationKinds=new Set<HostCitationState>(["tool_output","native_observation","typed_condition","typed_mismatch"]);
+function exactCitation(proof:HostProofSummaryV1,f:HostProofFact){
+  if(!f.proofRef||proof.sources.filter(s=>s.proofRef===f.proofRef&&s.rawReadable&&!s.causalOnly).length!==1)return;
+  const matches=(proof.requirementCitations||[]).filter(c=>c.factId===f.id&&c.proofRef===f.proofRef&&citationKinds.has(c.kind));
+  if(matches.length!==1)return;
+  const c=matches[0]!;
+  return {citationState:c.kind,...((c.freshness==="at_observation"||c.freshness==="current_state_unconfirmed")&&{freshness:c.freshness})};
+}
+export function projectHostRequirementSources(proof:HostProofSummaryV1,body?:string,versionText?:string):HostRequirementSource[]|undefined{
   if(!validHostProofSummary(proof))return;
   const bindings=new Map<string,SourceBinding>(),ambiguous=new Set<string>();
   for(const b of proof.sources){
@@ -151,7 +174,7 @@ export function projectHostRequirementSources(proof:HostProofSummaryV1,body?:str
     if(bindings.has(b.proofRef)||ambiguous.has(b.proofRef)){bindings.delete(b.proofRef);ambiguous.add(b.proofRef);continue;}
     bindings.set(b.proofRef,b);
   }
-  const bodyValid=body!==undefined&&partialDigest(body)===proof.bodyDigest;
+  const bodyValid=body!==undefined&&partialDigest(body)===proof.bodyDigest,summary=exactPublishedSummary(proof,versionText);
   const sources=proof.acceptance.facts.slice(0,FACT_LIMIT).flatMap(f=>{
     if(!f.requirementId||!f.proofRef)return [];
     const b=bindings.get(f.proofRef);
@@ -161,10 +184,33 @@ export function projectHostRequirementSources(proof:HostProofSummaryV1,body?:str
     const label=kind|| (observations.length===1?observations[0]!.label:"已留存原始回执");
     const excerpts=(proof.requirementExcerpts||[]).filter(e=>e.factId===f.id&&e.proofRef===f.proofRef);
     const excerpt=excerpts.length===1?excerpts[0]:undefined;
-    const evidenceText=bodyValid&&excerpt?.bodyStart!==undefined?exactRequirementExcerpt(body,{...excerpt,start:excerpt.bodyStart}):undefined;
-    return [{factId:f.id,source:b.session===proof.sessionId?"main":"expert",label,...(excerpt&&{hasExcerpt:true as const}),...(evidenceText&&{evidenceText})} satisfies HostRequirementSource];
+    const evidenceText=bodyValid&&excerpt?.bodyStart!==undefined?exactRequirementExcerpt(body,{...excerpt,start:excerpt.bodyStart}):
+      summary!==undefined&&excerpt?.summaryStart!==undefined?exactRequirementExcerpt(summary,{...excerpt,start:excerpt.summaryStart}):undefined;
+    return [{factId:f.id,source:b.session===proof.sessionId?"main":"expert",label,...exactCitation(proof,f),...(excerpt&&{hasExcerpt:true as const}),...(evidenceText&&{evidenceText})} satisfies HostRequirementSource];
   });
   return sources.length?sources:undefined;
+}
+/** A reported claim is the author's exact published statement. It is
+ * independent of evidence/coverage and can exist without any citation. */
+export function projectHostRequirementClaims(proof:HostProofSummaryV1,body?:string,versionText?:string):HostRequirementClaim[]|undefined{
+  if(!validHostProofSummary(proof)||!proof.requirementClaims?.length)return;
+  const summary=exactPublishedSummary(proof,versionText),bodyValid=body!==undefined&&partialDigest(body)===proof.bodyDigest;
+  const facts=new Map(proof.acceptance.facts.filter(f=>f.requirementId).map(f=>[f.id,f]));
+  const result:HostRequirementClaim[]=[];
+  const seen=new Set<string>(),ambiguous=new Set<string>();
+  for(const c of proof.requirementClaims.slice(0,FACT_LIMIT)) {
+    if(seen.has(c.factId))ambiguous.add(c.factId);
+    seen.add(c.factId);
+  }
+  for(const c of proof.requirementClaims.slice(0,FACT_LIMIT)){
+    const f=facts.get(c.factId);
+    if(!f||ambiguous.has(c.factId))continue;
+    const text=exactRequirementExcerpt(c.part==="body"&&bodyValid?body:c.part==="summary"?summary:undefined,c);
+    if(!text)continue;
+    const citation=exactCitation(proof,f),citationState=citation?.citationState===c.citationState?c.citationState:"unlinked";
+    result.push({factId:c.factId,text,citationState});
+  }
+  return result.length?result:undefined;
 }
 /** Exact selected-version safe issue detail; no later rows, labels or
  * coverage are recovered, and no model or raw session identifier is exposed. */
@@ -226,7 +272,11 @@ async function archiveIdentity(store:Store,source:Session,row:Readonly<Message>,
 export async function buildHostProofSummary(store:Store,root:Session,task:Task,input:{
   disposition:HostAcceptance["kind"];bodyDigest:string;requirements?:HostRequirementSummary;
   requirementEvidence?:Readonly<Record<string,readonly string[]>>;reportEvidence?:Readonly<Record<string,readonly string[]>>;
-  reportExcerpts?:Readonly<Record<string,readonly RequirementExcerptPointer[]>>;reportBody?:string;sources:readonly HostProofSource[];
+  reportExcerpts?:Readonly<Record<string,readonly RequirementExcerptPointer[]>>;reportBody?:string;reportSummary?:string;
+  reportClaims?:Readonly<Record<string,string>>;
+  reportClaimRefs?:Readonly<Record<string,readonly string[]>>;
+  reportEvidenceKinds?:Readonly<Record<string,Readonly<Record<string,HostCitationState>>>>;
+  reportIssueReasons?:Readonly<Record<string,"self_produced">>;sources:readonly HostProofSource[];
   proofs:readonly Proof[];checks?:readonly {ref:string;subject:string;detail:string}[];
 },redact:Redactor,signal:AbortSignal):Promise<HostProofSummaryV1|undefined> {
   signal.throwIfAborted();
@@ -245,6 +295,11 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
       if(c.version!==1||c.denominator!==(r.scope==="unknown"||!r.requiredCount?null:r.requiredCount)||
           numbers.some(n=>!Number.isSafeInteger(n)||n<0||n>r.requiredCount)||c.programVerifiedCount!==r.counts.condition_met||
           c.notDisclosedCount!==r.counts.not_disclosed||c.programVerifiedCount>c.evidenceCount||c.evidenceCount>c.investigatedCount)return;
+      if(c.sourceAssociationCount!==undefined||c.toolOutputAssociationCount!==undefined){
+        const source=c.sourceAssociationCount,output=c.toolOutputAssociationCount;
+        if(source===undefined||output===undefined||!Number.isSafeInteger(source)||!Number.isSafeInteger(output)||
+          source<0||output<0||c.evidenceCount>source||source>c.investigatedCount||output>c.investigatedCount||c.notDisclosedCount>source)return;
+      }
     }
   }
   const sources=input.sources.filter(s=>frameLinked(root,s.session,task.id)&&s.session.phaseRole!=="planner"&&s.session.phaseRole!=="verifier");
@@ -310,7 +365,7 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     let detail=state==="failed"?"失败或未完成":state==="pending"?"仍在运行":state==="observed"?"已记录实际回执":"结果尚未确定";
     if(Number.isInteger(row.commandReceipt?.exit))detail="进程退出码 "+row.commandReceipt!.exit+(state==="failed"?"（失败）":"（仅证明退出状态）");
     else if(causal?.state==="invalidated")detail="曾观测到；后续状态可能变化，不能证明最终状态";
-    else if(state==="observed"&&causal?.relation==="read_after_write")detail="局部写入后的同目标读取（不证明最终内容）";
+    else if(state==="observed"&&causal?.relation==="read_after_write")detail="局部写入后的同路径读取（不证明最终内容）";
     else if(state==="observed"&&causal?.relation==="same_tab_observed_later")detail="同一已绑定标签页的后续观察（不证明原因）";
     else if(state==="observed"&&causal?.relation==="job_completed")detail="对应后台进程实际结束";
     else if(p.pinnedGit&&p.ok&&row.commandReceipt?.git?.commit===p.pinnedGit.commit&&row.commandReceipt.git.tree===p.pinnedGit.tree)
@@ -337,8 +392,13 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
       // The exact original causal relation is a reason, not a claim of
       // semantic satisfaction. Do not include raw quotes or tool errors.
       const links=(input.reportEvidence?.[f.requirementId]||[]).map(ref=>causalByRef.get(ref));
+      const kinds=Object.values(input.reportEvidenceKinds?.[f.requirementId]||{});
+      // A historical native observation or actual tool return does not
+      // disappear when a tab/file's current state becomes uncertain.
+      const historical=kinds.includes("native_observation")||kinds.includes("tool_output");
       const reason:HostCoverageIssue["reason"]=state==="failed"?"condition_mismatch":state==="not_disclosed"?"source_not_disclosed":
-        links.some(c=>c?.state==="invalidated")?"invalidated":links.some(c=>c?.relation==="read_after_write")?"self_produced":
+        input.reportIssueReasons?.[f.requirementId]==="self_produced"||links.some(c=>c?.selfProduced||c?.relation==="read_after_write")?"self_produced":
+        !historical&&links.some(c=>c?.state==="invalidated")?"invalidated":
         f.investigated?"ambiguous_result":"missing_result";
       return [{id:f.id,label:f.label,state,reason}];
     }):[];
@@ -359,11 +419,35 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   // Retain small locators for visible, genuinely linked requirements only.
   // Check against the same exact source row already bound above; at most
   // one normalized source read in memory per reference/format, no I/O or model.
-  const requirementExcerpts:FrozenRequirementExcerpt[]=[],normalized=new Map<string,string|undefined>();
+  const requirementExcerpts:FrozenRequirementExcerpt[]=[],requirementCitations:FrozenRequirementCitation[]=[],requirementClaims:FrozenRequirementClaim[]=[],normalized=new Map<string,string|undefined>();
   const reportBody=input.reportBody!==undefined&&input.reportBody.length<=512*1024&&partialDigest(input.reportBody)===input.bodyDigest?input.reportBody:undefined;
+  // versionText starts with the final authored summary when it is not
+  // already at the head of the report. Check that exact prefix on read.
+  // The summary-only case is therefore independently addressable.
+  const summary=input.reportSummary!==undefined&&input.reportSummary.length<=512*1024?sanitizeUserFacingPhaseAuditText(input.reportSummary.trim()):undefined;
+  const uniqueRange=(text:string|undefined,quote:string)=>{
+    if(!text)return;
+    const at=text.indexOf(quote);
+    return at>=0&&text.indexOf(quote,at+1)<0?at:undefined;
+  };
   for(const f of facts){
-    if(!f.requirementId||f.evidenceState!=="linked"||!f.proofRef)continue;
-    const b=frozenSources.find(x=>x.proofRef===f.proofRef&&x.rawReadable&&!x.causalOnly);
+    if(!f.requirementId)continue;
+    const b=f.proofRef?frozenSources.find(x=>x.proofRef===f.proofRef&&x.rawReadable&&!x.causalOnly):undefined;
+    const kind=b?input.reportEvidenceKinds?.[f.requirementId]?.[b.canonical]:undefined;
+    const citation=b&&kind&&citationKinds.has(kind)?{factId:f.id,proofRef:b.proofRef,kind,
+      ...(kind==="native_observation"&&{freshness:b.causal?.state==="invalidated"||b.causal?.state==="unknown"?"current_state_unconfirmed" as const:"at_observation" as const})} satisfies FrozenRequirementCitation:undefined;
+    if(citation)requirementCitations.push(citation);
+    const claim=input.reportClaims?.[f.requirementId];
+    if(typeof claim==="string"&&claim.trim()&&claim.length<=320&&!containsSensitiveEnvelope(claim)&&redact.text(claim)===claim){
+      const digest=partialDigest(claim),bodyStart=uniqueRange(reportBody,claim),summaryStart=uniqueRange(summary,claim);
+      const part=bodyStart!==undefined?"body":summaryStart!==undefined?"summary":undefined;
+      const start=bodyStart??summaryStart;
+      // A requirement may have a real source independently; do not attribute
+      // it to this exact statement unless the same submission paired them.
+      const citationState=citation&&b&&input.reportClaimRefs?.[f.requirementId]?.includes(b.canonical)?citation.kind:"unlinked";
+      if(part&&start!==undefined)requirementClaims.push({factId:f.id,part,start,chars:claim.length,digest,citationState});
+    }
+    if(!f.proofRef||f.evidenceState!=="linked"&&citation?.kind!=="tool_output")continue;
     const candidate=b&&input.reportExcerpts?.[f.requirementId]?.find(e=>e.ref===b.canonical);
     if(!b||!candidate)continue;
     const m=/^(.+)#([1-9]\d*)$/.exec(b.canonical),row=m&&sourceMap.get(m[1]!)?.rows.find(r=>r.seq===Number(m[2]));
@@ -374,12 +458,16 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     if(!text||redact.text(text)!==text)continue;
     // A public excerpt is only a verbatim part of the same published body.
     // No raw text is copied into acceptance/task/chat or the snapshot.
-    const at=reportBody?.indexOf(text)??-1;
-    requirementExcerpts.push({factId:f.id,proofRef:f.proofRef,format:candidate.format,start:candidate.start,chars:candidate.chars,digest:candidate.digest,...(at>=0&&{bodyStart:at})});
+    const at=uniqueRange(reportBody,text),summaryStart=uniqueRange(summary,text);
+    requirementExcerpts.push({factId:f.id,proofRef:f.proofRef,format:candidate.format,start:candidate.start,chars:candidate.chars,digest:candidate.digest,
+      ...(at!==undefined&&{bodyStart:at}),...(summaryStart!==undefined&&{summaryStart})});
   }
   const result:HostProofSummaryV1={version:1,taskId:task.id,employeeId:root.employeeId,sessionId:root.id,ownerId:root.ownerId,
     creatorId:taskCreator(task,root.ownerId),scopeDigest,frame,generation:cut?.generation,revision:task.revision||0,bodyDigest:input.bodyDigest,
     requirementDigest:requirements?.digest,taskFence:taskFence(task),sources:frozenSources,causalTotal:ledger.events.length,...(coverageIssues&&{coverageIssues}),...(requirementExcerpts.length&&{requirementExcerpts}),
+    ...(requirementCitations.length&&{requirementCitations}),...(requirementClaims.length&&{requirementClaims}),
+    ...(summary&& (requirementClaims.some(c=>c.part==="summary")||requirementExcerpts.some(e=>e.summaryStart!==undefined))&&
+      {reportSummary:{chars:summary.length,digest:partialDigest(summary)}}),
     acceptance:{kind:input.disposition,semantic:"not_performed",factsVersion:1,scope:requirements?.scope||"unknown",
       requiredCount:requirements?.requiredCount||0,counts:requirements?.counts||emptyHostRequirementCounts(),...(coverage&&{coverage}),facts,
       omittedCount:allFacts.length-facts.length+omittedObservations,digest:""}};

@@ -7,7 +7,7 @@ import {Store,type Session,type Message,adaptiveReviewPendingValue} from "../ser
 import type {Task} from "../server/core/employee";
 import type {Proof} from "../server/core/delivery-review";
 import {Redactor} from "../server/core/util";
-import {buildHostProofSummary,hostProofCurrent,validHostProofSummary,projectHostCausalIndex,type HostProofSummaryV1} from "../server/core/host-proof";
+import {buildHostProofSummary,hostProofCurrent,validHostProofSummary,projectHostCausalIndex,projectHostRequirementClaims,type HostProofSummaryV1} from "../server/core/host-proof";
 import {saveDeliveryVersion,readDeliveryVersion,readHostProofSummary,deliveryProofSlice,versionNotice} from "../server/core/delivery-versions";
 import {saveReviewEvidence,openReviewEvidence,openCounterEvidence,evidenceChunkKind,evidenceSourceKind} from "../server/core/review-evidence-store";
 import {partialDigest} from "../server/core/partial-delivery";
@@ -449,5 +449,64 @@ test("typed process result is a human-readable frozen fact, never inferred from 
     assert.ok(selected2&&"hostCausalIndex" in selected2);assert.deepEqual(selected2.hostCausalIndex,current);
     assert.deepEqual((await readDeliveryVersion(store,"e",task,v1.id) as any).hostCausalIndex,selected1.hostCausalIndex);
     assert.ok(!JSON.stringify(current).includes("fixture-job")&&!JSON.stringify(current).includes("fixture-scope"));
+  }finally{await store.close();}
+});
+
+test("summary-only exact published statements are independent of source truth, claims without links and old versions",async()=>{
+  const store=await Store.open(":memory:");
+  try{
+    const {root,task}=await fixture(store);
+    const price="基础档月付8元",native=await record(store,root,price,"native");
+    const call={id:"actual-js",name:"browser_eval",arguments:{tab:"fixture",code:"return {name:'Example Flash',rate: '0.6x'}"}};
+    await store.append(root.id,{role:"assistant",calls:[call]});
+    const raw='{"value":{"name":"Example Flash","rate":"0.6x"}}';
+    const evaluated=await store.append(root.id,{role:"tool",name:"browser_eval",callId:call.id,text:raw});
+    const evalRef="main#"+evaluated.seq;
+    const summary="| 套餐与价格 | 基础档月付8元 |\n| 模型与倍率 | 示例Flash为0.6倍 |\n| 排队 | 报告称未确认等待时长 |\n| 条款 | 尚未核对续费规则 |";
+    const claims={price,model:"示例Flash为0.6倍",queue:"报告称未确认等待时长",separate:"尚未核对续费规则",forged:"没有写进报告的价格"};
+    const counts=emptyHostRequirementCounts();counts.observed=2;counts.unknown=1;counts.pending=2;
+    const requirements:HostRequirementSummary={scope:"registered",requiredCount:5,revision:0,digest:partialDigest(["synthetic-claims"]),counts,
+      facts:Object.entries(claims).map(([id])=>({id,label:id,requirementId:id,requirementSource:"model_registered" as const,
+        state:id==="price"||id==="separate"?"observed" as const:id==="model"?"unknown" as const:"pending" as const,
+        evidenceState:id==="price"||id==="separate"?"linked" as const:id==="model"?"unconfirmed" as const:"none" as const,
+        investigated:["price","separate","model"].includes(id)})),coverage:{version:1,denominator:5,evidenceCount:0,programVerifiedCount:0,sourceAssociationCount:2,toolOutputAssociationCount:1,investigatedCount:3,notDisclosedCount:0}};
+    const proof=await buildHostProofSummary(store,root,task,{disposition:"host_checked",bodyDigest:partialDigest(""),reportBody:"",reportSummary:summary,
+      requirements,reportClaims:claims,reportClaimRefs:{price:[native.proof.ref],model:[evalRef]},
+      reportEvidence:{price:[native.proof.ref],model:[evalRef],separate:[native.proof.ref]},
+      reportEvidenceKinds:{price:{[native.proof.ref]:"native_observation"},model:{[evalRef]:"tool_output"},separate:{[native.proof.ref]:"native_observation"}},
+      reportExcerpts:{price:[{ref:native.proof.ref,format:"read",start:0,chars:price.length,digest:partialDigest(price)}],
+       model:[{ref:evalRef,format:"raw",start:0,chars:raw.length,digest:partialDigest(raw)}]},
+      sources:[{session:root,rows:await store.messages(root.id),after:0}],proofs:[native.proof,{ref:evalRef,tool:"browser_eval",result:raw,ok:true}]},new Redactor(),signal);
+    assert.ok(proof);
+    const old=structuredClone(proof);delete old.requirementClaims;delete old.requirementCitations;delete old.reportSummary;
+    if(old.acceptance.coverage){delete old.acceptance.coverage.sourceAssociationCount;delete old.acceptance.coverage.toolOutputAssociationCount;}
+    for(const e of old.requirementExcerpts||[])delete e.summaryStart;
+    const {digest:_,...acceptance}=old.acceptance;old.acceptance.digest=partialDigest({...old,acceptance});
+    async function save(p:HostProofSummaryV1){
+      const r=await saveDeliveryVersion(store,"e",task,summary+"\n\n引用原始回执。","host_checked",undefined,"",undefined,false,undefined,undefined,undefined,p);
+      assert.ok(r);await persist(store,task);return r.version.id;
+    }
+    const oldId=await save(old),version=await save(proof);
+    const detail=await readDeliveryVersion(store,"e",task,version);
+    assert.ok(detail&&"text" in detail);
+    const ids=new Map(proof.acceptance.facts.filter(f=>f.requirementId).map(f=>[f.requirementId!,f.id]));
+    const map=new Map((detail.hostRequirementClaims||[]).map(c=>[c.factId,c]));
+    assert.equal(map.size,4);assert.equal(map.get(ids.get("forged")!),undefined);
+    assert.deepEqual(map.get(ids.get("price")!),{factId:ids.get("price"),text:price,citationState:"native_observation"});
+    assert.equal(map.get(ids.get("model")!)?.citationState,"tool_output");
+    assert.equal(map.get(ids.get("queue")!)?.citationState,"unlinked");
+    assert.equal(map.get(ids.get("separate")!)?.citationState,"unlinked","independent requirement receipt must not silently support a distinct claim-only statement");
+    const sources=new Map((detail.hostRequirementSources||[]).map(s=>[s.factId,s]));
+    assert.equal(sources.get(ids.get("price")!)?.evidenceText,price,"summary-only exact quote is already published, not newly exposed raw");
+    assert.equal(sources.get(ids.get("model")!)?.citationState,"tool_output");
+    assert.equal(sources.get(ids.get("model")!)?.evidenceText,undefined);
+    assert.equal(sources.get(ids.get("queue")!),undefined);
+    assert.ok(!JSON.stringify(detail.hostRequirementClaims).includes("Example Flash"),"unpublished raw tool data remains private");
+    assert.equal(projectHostRequirementClaims(proof,"","Different summary"),undefined,"same-version summary digest fence");
+    assert.equal((await readDeliveryVersion(store,"e",task,oldId) as any).hostRequirementClaims,undefined);
+    const ref=proof.acceptance.facts.find(f=>f.requirementId==="model")?.proofRef;assert.ok(ref);
+    const page=await deliveryProofSlice(store,"e",task,version,ref,0,"alice",async()=>true);
+    assert.ok(page&&"result" in page);assert.equal(page.requirementExcerpts?.[0]?.text,raw);
+    assert.equal(await deliveryProofSlice(store,"e",task,version,ref,0,"other",async()=>true),undefined);
   }finally{await store.close();}
 });
