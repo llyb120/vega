@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Store, type Session, type Message } from "../server/core/store";
 import type { Task } from "../server/core/employee";
-import { parseAuthenticatedRequirements, captureTaskRequirementInput, ensureTaskRequirementSet, checkTaskRequirements, requirementView, bindRequirementAttachmentInput, recordRequirementAttachmentChange, requirementExcerptSource, exactRequirementExcerpt } from "../server/core/task-requirements";
+import { parseAuthenticatedRequirements, captureTaskRequirementInput, ensureTaskRequirementSet, checkTaskRequirements, requirementView, bindRequirementAttachmentInput, recordRequirementAttachmentChange, requirementExcerptSource, exactRequirementExcerpt, browserEvalQuoteStatus } from "../server/core/task-requirements";
 import { mainCoverage, loadTaskBrief, recordPhaseInBrief, openPhaseCoverage, buildPhaseContextBrief } from "../server/core/phase-context";
 import { buildHostProofSummary, projectHostRequirementClaims, projectHostRequirementSources } from "../server/core/host-proof";
 import { partialDigest } from "../server/core/partial-delivery";
@@ -676,4 +676,15 @@ test("unknown task scope has no ratio or mandatory registration",async t=>{
   assert.equal(result.summary.requiredCount,0);
   assert.equal(result.summary.coverage?.denominator,null);
   assert.deepEqual(result.gaps,[]);
+});
+
+test("browser-eval citation diagnostics distinguish absence, duplicate, long context and incomplete source without changing provenance",()=>{
+  const quote="exact source quote";
+  const check=(value:unknown)=>browserEvalQuoteStatus({role:"tool",name:"browser_eval",text:JSON.stringify({ok:true,value})},quote);
+  assert.equal(check(["another value"]),"quote_absent");
+  assert.equal(check([quote,quote]),"quote_repeated");
+  assert.equal(check(["x".repeat(2055)+quote]),"context_exceeds_limit");
+  assert.equal(check(["x".repeat(2055)+"\n"+quote]),"literal_with_context");
+  assert.equal(check([quote]),"literal_with_context");
+  assert.equal(browserEvalQuoteStatus({role:"tool",name:"browser_eval",text:JSON.stringify({ok:true,truncated:true,value:quote})},quote),"value_unavailable");
 });
