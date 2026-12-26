@@ -111,10 +111,24 @@ function interpretation(fact,citation,source){
  * NOT a statement that the delivered report did not answer the requirement.
  * Report claims, source quotes and deterministic receipts are different fields.
  * An unlinked author claim remains readable in the compact unresolved detail. */
-export function hostProofDisplay(display,issues,causalIndex,requirementSources,requirementClaims) {
+export function hostProofDisplay(display,issues,causalIndex,requirementSources,requirementClaims,assertions) {
   const causal=relationSummary(causalIndex), cards=[], facts=[], shownEvidence=new Map();
   const sources=uniqueByFact(requirementSources,source=>["main","expert"].includes(source.source));
   const claims=uniqueByFact(requirementClaims,claim=>!!shortText(claim.text)&&citationStates.has(claim.citationState));
+  const grouped=new Map(),seenAssertions=new Set(),validRows=Array.isArray(assertions?.items)?assertions.items.slice(0,48):[];
+  const grants=new Set([...(display?.requirements||[]),...(display?.execution||[])].map(f=>f.proofRef).filter(Boolean));
+  const fragmentRefs=new Set();
+  for(const a of validRows){
+    if(!a?.factId||!/^a-[a-f0-9]{64}$/.test(a.claimId)||seenAssertions.has(a.claimId)||!shortText(a.text)||
+      !["unlinked","tool_output","native_observation"].includes(a.citationState)||!["line","table_cell"].includes(a.surface))continue;
+    seenAssertions.add(a.claimId);
+    const group=grouped.get(a.factId)||[];if(group.length>=8)continue;
+    const proofRef=a.citationState!=="unlinked"&&/^pr-[a-f0-9]{64}$/.test(a.proofRef)&&grants.has(a.proofRef)?a.proofRef:undefined;
+    // Malformed/missing grants cannot turn a raw quote into a displayed link.
+    group.push({factId:a.factId,claimId:a.claimId,text:a.text,surface:a.surface,citationState:proofRef?a.citationState:"unlinked",
+      ...(proofRef&&{proofRef,evidenceText:shortText(a.evidenceText),freshness:a.freshness})});
+    grouped.set(a.factId,group);
+  }
   const knownIssues=new Map((issues?.items||[]).map(issue=>[issue.id,issue]));
   const factsById=new Map();
   for(const fact of display?.requirements||[]){
@@ -136,7 +150,14 @@ export function hostProofDisplay(display,issues,causalIndex,requirementSources,r
     const meaningful=!!fact.proofRef && (!!quote || !unavailable(fact.availability)) &&
       (linked && sourceCitation!=="unlinked" ||
         certifiedSource && (sourceCitation!=="tool_output" || !!quote || !!compatibleClaim));
-    const related=meaningful&&fact.proofRef?causal.relations.filter(r=>r.proofRef===fact.proofRef):[];
+    const fragments=grouped.get(fact.id)||[];
+    // #200 graph filters by the requirement, not by a claim's alleged
+    // causal meaning. Keep the previous selected record's exact links and
+    // add only the independently granted refs of these visible fragments.
+    const relationRefs=new Set(meaningful&&fact.proofRef?[fact.proofRef]:[]);
+    for(const a of fragments)if(a.proofRef)relationRefs.add(a.proofRef);
+    if(fragments.length)for(const ref of relationRefs)fragmentRefs.add(ref);
+    const related=causal.relations.filter(r=>relationRefs.has(r.proofRef));
     for (const relation of related) relation.requirements.push(fact.label);
     const evidenceKey=meaningful && fact.proofRef && JSON.stringify([fact.proofRef,quote||""]);
     let existing;
@@ -154,7 +175,7 @@ export function hostProofDisplay(display,issues,causalIndex,requirementSources,r
     const evidenceQuoteLabel=evidenceQuote&&!claim&&certifiedSource
       ?sourceCitation==="tool_output"?"报告引用工具返回（待核实）":"本版报告引用原文（与原始记录逐字一致）"
       :"原始依据";
-    const row={...fact,...interpretation(fact,citation,source),claimText:claim?.text,
+    const row={...fact,assertions:fragments,...(fragments.length&&{relationProofRefs:[...relationRefs]}),...interpretation(fact,citation,source),claimText:claim?.text,
       claimLinked:!!compatibleClaim,evidence,evidenceQuote,evidenceQuoteLabel,
       // Avoid repeating an exact sentence that is already both report and source.
       quoteIsClaim:!!quote&&!existing&&!!compatibleClaim&&claim.text===quote,
@@ -163,7 +184,7 @@ export function hostProofDisplay(display,issues,causalIndex,requirementSources,r
     facts.push(row);
     factsById.set(fact.id,row);
     if(!factsById.has(fact.requirementId))factsById.set(fact.requirementId,row);
-    if(meaningful)cards.push(row);
+    if(meaningful||fragments.length)cards.push(row);
   }
 
   // Preserve the complete saved issue inventory, including items beyond the
@@ -182,6 +203,6 @@ export function hostProofDisplay(display,issues,causalIndex,requirementSources,r
       reasonLabel:fact.claimText&&!fact.claimLinked?"这句话还没有对应的原始依据":"缺少可核对的原始依据",fact,claimText:fact.claimText});
   }
   const pending=unresolved.filter(x=>!x.fact?.meaningful || x.claimText&&!x.fact?.claimLinked || !["not_disclosed","failed"].includes(x.state));
-  return {cards,facts,unresolved,pending,
+  return {cards,facts,unresolved,pending,fragmentRefs:[...fragmentRefs],
     graph:causal.display,relations:causal.relations,relationCount:causal.relations.length,missingRelations:causal.missing};
 }

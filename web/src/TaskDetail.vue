@@ -529,7 +529,7 @@ async function openReportCausal(view = "graph") {
       } else {
         // Keep only the exact authorized presentation fields. The original
         // per-proof ACL is still enforced by HostAcceptancePanel's GET.
-        reportCausal.value={versionId:version.id,acceptance:detail.hostAcceptance,index:detail.hostCausalIndex,issues:detail.hostCoverageIssues,requirementSources:detail.hostRequirementSources,requirementClaims:detail.hostRequirementClaims};
+        reportCausal.value={versionId:version.id,acceptance:detail.hostAcceptance,index:detail.hostCausalIndex,issues:detail.hostCoverageIssues,requirementSources:detail.hostRequirementSources,requirementClaims:detail.hostRequirementClaims,requirementAssertions:detail.hostRequirementAssertions};
       }
     } catch {
       if(!signal.aborted&&reportCausalRequest===controller)reportCausalUnavailable.value="未能读取本版核对详情。记录可能已不可用，或当前无权查看。";
@@ -1146,7 +1146,7 @@ async function runScheduleAction(action) {
             <button v-if="currentReportVersion && api" type="button" class="sm ghost" @click="openReportCausal(reportCausalView)">重试</button>
           </p>
           <HostAcceptancePanel v-if="task.hostAcceptance" :acceptance="reportCausal?.acceptance || task.hostAcceptance"
-            :causal-index="reportCausal?.index" :coverage-issues="reportCausal?.issues" :requirement-sources="reportCausal?.requirementSources" :requirement-claims="reportCausal?.requirementClaims"
+            :causal-index="reportCausal?.index" :coverage-issues="reportCausal?.issues" :requirement-sources="reportCausal?.requirementSources" :requirement-claims="reportCausal?.requirementClaims" :requirement-assertions="reportCausal?.requirementAssertions"
             :version-detail="!!reportCausal" :open-causal="!!reportCausal && reportCausalView === 'graph'"
             :load-detail="currentReportVersion && !reportCausalOpen ? openReportCausal : undefined"
             :version-id="reportCausal?.versionId || currentReportVersion?.id"

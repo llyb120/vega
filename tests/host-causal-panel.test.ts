@@ -583,6 +583,94 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         check(openedOld.querySelectorAll(".proof-unresolved li").length===5&&openedOld.querySelector(".proof-unresolved").textContent.includes("此前记录不能确认最新状态"),"actual missing scope not fully accessible");
         check(oldBox.scrollWidth<=oldBox.clientWidth+2&&openedOld.scrollWidth<=openedOld.clientWidth+2,"old real-case layout overflow");
         oldApp.unmount();
+        // Multiple literal report fragments share one requirement, while each
+        // keeps its independently granted source and its original graph edge.
+        const multiBox=document.createElement("div");document.body.append(multiBox);
+        const multiGraph={...first,total:first.total+4,events:[...first.events,
+          node("multi-write","第二来源写入","expert","opaque-multi",1,"action","observed_at"),
+          node("multi-read","第二来源读取","expert","opaque-multi",2,"observation","observed_at",{relation:"read_after_write",after:{id:"multi-write"},proofRef:proofNegative}),
+          node("foreign-before","未授权旧记录","expert","foreign",1,"action","observed_at"),
+          node("foreign-after","未授权后续记录","expert","foreign",2,"observation","observed_at",{relation:"same_tab_observed_later",after:{id:"foreign-before"},proofRef:outsider})
+        ]};
+        const readCalls=[];let denyFragment=false;
+        const multiApi=async path=>{
+          readCalls.push(path);const ref=new URL(path,location.origin).searchParams.get("ref");
+          if(denyFragment)throw Error("revoked");
+          if(ref===proofOne)return {result:"RAW_FIRST",requirementExcerpts:[{factId:"req",text:"WRONG_PARENT_QUOTE"}]};
+          if(ref===proofNegative)return {result:"RAW_SECOND",requirementExcerpts:[{factId:"negative",text:"WRONG_SECOND_PARENT"}]};
+          throw Error("invalid source");
+        };
+        const multiModel={items:[
+          {factId:"req",claimId:"a-"+"1".repeat(64),text:"The base limit is 20.",surface:"line",citationState:"native_observation",proofRef:proofOne,evidenceText:"Default: 20."},
+          {factId:"req",claimId:"a-"+"2".repeat(64),text:"The max limit is 100.",surface:"table_cell",citationState:"tool_output",proofRef:proofNegative,evidenceText:"Returned: 100."},
+          {factId:"req",claimId:"a-"+"3".repeat(64),text:"Additional detail unknown.",surface:"line",citationState:"unlinked"},
+          {factId:"req",claimId:"a-"+"4".repeat(64),text:"No authorized source.",surface:"line",citationState:"native_observation",proofRef:outsider,evidenceText:"FOREIGN_QUOTE"}
+        ],omitted:1};
+        const multiView=ref({acceptance:registered,versionId:"one",model:multiModel,index:multiGraph});
+        const multiApp=createApp({render:()=>h(HostAcceptancePanel,{acceptance:multiView.value.acceptance,versionDetail:true,versionId:multiView.value.versionId,taskId:"t1",employeeId:"e1",api:multiApi,requirementAssertions:multiView.value.model,causalIndex:multiView.value.index})});
+        multiApp.use(vaporInteropPlugin);multiApp.config.errorHandler=e=>errors.push(String(e));multiApp.mount(multiBox);await settle();
+        const rows=[...multiBox.querySelectorAll(".assertion")],multiCard=rows[0].closest(".proof-conclusion");
+        check(rows.length===4&&multiCard===rows[1].closest(".proof-conclusion"),"assertions split the denominator into extra requirement cards");
+        check(multiCard.querySelector(".fact-state").textContent.includes("指定条件已满足"),"multiple fragments displaced #200 original requirement badge");
+        check(rows[0].querySelector(".proof-comparison.paired")&&rows[1].querySelector(".proof-comparison.paired"),"the #200 comparison layout was replaced");
+        check(rows[0].textContent.includes("Default: 20.")&&rows[1].textContent.includes("对应工具返回")&&
+          !rows[2].querySelector("button")&&rows[2].textContent.includes("未关联")&&
+          !rows[3].querySelector("button")&&!rows[3].textContent.includes("FOREIGN_QUOTE")&&rows[3].textContent.includes("未关联"),"source grades or authorization widened");
+        rows[0].querySelector("button").click();await settle();
+        check(rows[0].textContent.includes("RAW_FIRST")&&!rows[1].textContent.includes("RAW_FIRST")&&!multiBox.textContent.includes("WRONG_PARENT_QUOTE"),"wrong requirement excerpt leaked into assertion");
+        rows[1].querySelector("button").click();await settle();
+        check(rows[1].textContent.includes("RAW_SECOND")&&!rows[0].textContent.includes("RAW_FIRST")&&readCalls.at(-1).includes("ref="+proofNegative),"assertion selection reused first source");
+        check(multiBox.textContent.includes("展示上限")&&multiBox.textContent.includes("12 / 20"),"display omissions changed coverage");
+        const groupedPairing=multiBox.querySelector(".proof-pairing").textContent;
+        check(groupedPairing.includes("本面板列出 1 项报告陈述；0 项的已列原文片段均有对应引文"),"pairing must count one requirement, not each fragment or a partial group");
+        multiCard.querySelector(".proof-graph-link").click();await settle();
+        const multiChart=multiBox.querySelector(".host-causal-index");
+        const relations=[...multiChart.querySelectorAll(".proof-relation")];
+        check(multiChart.querySelector(".causal-filter")&&relations.length===2&&relations.some(r=>r.textContent.includes("V1 文件读取"))&&
+          relations.some(r=>r.textContent.includes("第二来源读取"))&&!relations.some(r=>r.textContent.includes("未授权后续记录")),"graph filter lost a valid ref or invented/duplicated an unrelated edge");
+        check(!multiBox.textContent.includes("RAW_SECOND")&&!multiCard.querySelector(".proof-relation"),"old inline graph restored or source leaked on graph switch");
+        async function openMultiNode(label,ref,raw){
+          const link=[...multiChart.querySelectorAll(".path-node")].find(e=>e.textContent.includes(label));
+          check(link,"missing graph node "+label);link.click();await settle();
+          const record=document.activeElement;check(record.classList.contains("causal-event")&&record.textContent.includes(label),"graph focused wrong event");
+          record.querySelector(".causal-proof").click();await settle();
+          check(record.textContent.includes(raw)&&readCalls.at(-1).includes("ref="+ref)&&!multiChart.textContent.includes("WRONG_PARENT_QUOTE")&&!multiChart.textContent.includes("WRONG_SECOND_PARENT"),"graph raw read borrowed requirement's quotation");
+        }
+        await openMultiNode("V1 文件读取",proofOne,"RAW_FIRST");
+        await openMultiNode("第二来源读取",proofNegative,"RAW_SECOND");
+        check(!multiChart.textContent.includes("RAW_FIRST"),"previous node raw receipt survived source switch");
+        button(multiChart,"显示全部关联").click();await settle();
+        check(!multiChart.querySelector(".causal-filter")&&!multiChart.querySelector(".proof-slice")&&multiChart.querySelectorAll(".proof-relation").length>2,"clear filter failed");
+        const unauthorized=[...multiChart.querySelectorAll(".causal-event")].find(e=>e.textContent.includes("未授权后续记录"));
+        check(unauthorized&&!unauthorized.querySelector(".causal-proof"),"unlinked fragment granted graph raw access");
+        await openMultiNode("V1 文件读取",proofOne,"RAW_FIRST");
+        const multiGraphTab=[...multiBox.querySelectorAll('[role="tab"]')].find(e=>e.textContent.includes("关联图"));
+        multiGraphTab.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowLeft",bubbles:true}));await settle();
+        check(!multiBox.textContent.includes("RAW_FIRST")&&!multiBox.querySelector(".proof-slice"),"keyboard tab switch retained raw source");
+        denyFragment=true;rows[0].querySelector("button").click();await settle();
+        check(rows[0].querySelector("[role=alert]")?.textContent.includes("当前无权查看")&&!rows[0].textContent.includes("RAW_FIRST"),"source revocation retained fragment raw bytes");
+        denyFragment=false;
+        checkCoverageWidths(multiBox.querySelector(".host-facts"));
+        multiView.value={acceptance:unknown,versionId:"two",model:undefined,index:second};await settle();
+        check(!multiBox.textContent.includes("The max limit is 100.")&&!multiBox.querySelector(".assertion")&&!multiBox.querySelector(".proof-slice"),"fragment was inherited by another version");
+        multiApp.unmount();
+
+        // The compact task report must remain lazy; one exact detail GET
+        // retrieves these same fragments without rewriting the report body.
+        const compactBox=document.createElement("div");document.body.append(compactBox);
+        const compactReads=[];
+        const compactApi=async(path,method)=>{
+          compactReads.push(path);check(method==="GET"&&path.endsWith("/t1/delivery-versions/one"),"compact fragment display fetched unrelated data");
+          return {id:"one",text:"V1 精确正文",hostAcceptance:registered,hostCausalIndex:multiGraph,hostRequirementAssertions:multiModel};
+        };
+        const compactApp=createApp({render:()=>h(TaskDetail,{task:report(v1),employeeId:"e1",api:compactApi})});
+        compactApp.use(vaporInteropPlugin);compactApp.config.errorHandler=e=>errors.push(String(e));compactApp.mount(compactBox);await settle();
+        check(!compactBox.querySelector(".assertion")&&compactReads.length===0,"compact current report fetched/exposed fragments before selection");
+        const bodyBefore=compactBox.querySelector(".result-body").textContent;
+        button(compactBox,"查看结论依据").click();await settle();
+        check(compactReads.length===1&&compactBox.querySelectorAll(".assertion").length===4&&compactBox.querySelector(".result-body").textContent===bodyBefore,"version data lost fragments or modified the report body");
+        compactApp.unmount();
+
         check(innerWidth===Number(new URLSearchParams(location.search).get("width")),"wrong real viewport");
         result.textContent="PASS";
       }catch(error){result.textContent=error.stack||String(error)}

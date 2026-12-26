@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { emptyHostRequirementCounts, type HostAcceptance, type HostCoverageIssue, type HostCoverageIssues, type HostCausalEvent, type HostCausalIndex, type HostCausalEndpoint, type HostCausalProcessResult, type HostRequirementSource, type HostRequirementClaim, type HostCitationState, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
+import { emptyHostRequirementCounts, type HostAcceptance, type HostCoverageIssue, type HostCoverageIssues, type HostCausalEvent, type HostCausalIndex, type HostCausalEndpoint, type HostCausalProcessResult, type HostRequirementSource, type HostRequirementClaim, type HostRequirementAssertions, type HostCitationState, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
 import type { Task } from "./employee";
 import type { Proof } from "./delivery-review";
 import type { Message, Session, Store } from "./store";
@@ -14,7 +14,8 @@ import { Vault } from "./vault";
 import { credentialValues } from "./credentials";
 import { Redactor } from "./util";
 import { sanitizeUserFacingPhaseAuditText } from "../../shared/phase-audit-display";
-import { BROWSER_EVAL_CONTEXT_POLICY, browserEvalQuoteStatus, exactRequirementExcerpt, requirementExcerptSource, type RequirementExcerptPointer } from "./task-requirements";
+import { plainReportStatementUnits } from "../../web/src/markdown.js";
+import { BROWSER_EVAL_CONTEXT_POLICY, browserEvalQuoteStatus, exactRequirementExcerpt, requirementExcerptSource, type RequirementExcerptPointer, type RequirementAssertionInput } from "./task-requirements";
 
 const hash = (text:string) => createHash("sha256").update(text).digest("hex");
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -45,6 +46,9 @@ type FrameBinding = {
 type FrozenRequirementExcerpt=Omit<RequirementExcerptPointer,"ref">&{factId:string;proofRef:string;bodyStart?:number;summaryStart?:number};
 type FrozenRequirementCitation={factId:string;proofRef:string;kind:HostCitationState;notDisclosed?:true;freshness?:"at_observation"|"current_state_unconfirmed"};
 type FrozenRequirementClaim={factId:string;part:"body"|"summary";start:number;chars:number;digest:string;citationState:"unlinked"|HostCitationState};
+type ReportLocation=Pick<FrozenRequirementClaim,"part"|"start"|"chars"|"digest">&{surface:"line"|"table_cell"};
+type FrozenAssertion=ReportLocation&{factId:string;binding?:{proofRef:string;kind:"native_observation"|"tool_output";excerpt:Omit<RequirementExcerptPointer,"ref">;published?:ReportLocation}};
+type FrozenAssertions={items:FrozenAssertion[];omitted:number};
 type FrozenSummaryPrefix={chars:number;digest:string};
 export type HostProofSummaryV1 = {
   version:1; acceptance:HostAcceptance; taskId:string; employeeId:string; sessionId:string; ownerId:string;
@@ -61,6 +65,7 @@ export type HostProofSummaryV1 = {
   requirementExcerpts?:FrozenRequirementExcerpt[];
   requirementCitations?:FrozenRequirementCitation[];
   requirementClaims?:FrozenRequirementClaim[];
+  requirementAssertions?:FrozenAssertions;
   /** Exact already-published leading summary within version.text, not
    * duplicated text; historical snapshots without it stay unmapped. */
   reportSummary?:FrozenSummaryPrefix;
@@ -302,6 +307,66 @@ export function projectHostRequirementClaims(proof:HostProofSummaryV1,body?:stri
   }
   return result.length?result:undefined;
 }
+function reportUnitAt(text:string|undefined,excerpt:string,units:ReturnType<typeof plainReportStatementUnits>){
+  if(!text)return;
+  const at=publishedRange(text,excerpt);
+  if(at===undefined)return;
+  const unit=units.get(at);
+  return unit?.chars===excerpt.length?unit.surface:undefined;
+}
+// Shared by the selected-version display and owner-only completion
+// diagnostics. A fragment may use only a unique, already exposed source.
+function exactAssertionBinding(proof:HostProofSummaryV1,c:FrozenAssertion,grants:ReadonlySet<string>){
+  const link=c.binding,bindings=link&&grants.has(link.proofRef)&&validProofRef(link.proofRef)
+    ?proof.sources.filter(s=>s.proofRef===link.proofRef):[];
+  const source=bindings.length===1?bindings[0]:undefined;
+  return link&&source&&!source.negative&&!source.causalOnly&&source.rawReadable&&
+    (link.kind==="native_observation"||link.kind==="tool_output")?{link,source}:undefined;
+}
+/** Frozen statement ordinals for diagnostics: no report or receipt bytes,
+ * proof refs, or guesses about omitted entries leave this helper. */
+export function frozenHostAssertionIndex(proof:HostProofSummaryV1){
+  const a=proof.requirementAssertions;
+  if(!a||!validHostProofSummary(proof)||!Array.isArray(a.items)||a.items.length>FACT_LIMIT||
+    !Number.isSafeInteger(a.omitted)||a.omitted<0||a.omitted>64)return;
+  const facts=proof.acceptance.facts,grants=new Set(facts.flatMap(f=>f.proofRef?[f.proofRef]:[]));
+  if(a.items.some(c=>!facts.some(f=>f.id===c.factId&&f.requirementId)||
+    !(c.surface==="line"||c.surface==="table_cell")||!DIGEST.test(c.digest)||
+    !Number.isSafeInteger(c.chars)||c.chars<1||c.chars>320))return;
+  return {items:a.items.map(c=>({digest:c.digest,chars:c.chars,paired:!!exactAssertionBinding(proof,c,grants)})),omitted:a.omitted};
+}
+/** Exact signed report fragments: never borrow the parent's source or
+ * reconstruct multi-fragment bindings for historical versions. */
+export function projectHostRequirementAssertions(proof:HostProofSummaryV1,body?:string,versionText?:string):HostRequirementAssertions|undefined{
+  if(!proof.requirementAssertions||!validHostProofSummary(proof))return;
+  const {items,omitted}=proof.requirementAssertions;
+  if(!Array.isArray(items)||items.length>FACT_LIMIT||!Number.isSafeInteger(omitted)||omitted<0||omitted>64)return;
+  if(body!==undefined&&partialDigest(body)!==proof.bodyDigest)return;
+  const summary=exactPublishedSummary(proof,versionText);
+  // Revalidate signed locators against exact actual display. Combined
+  // body/summary, a fence or duplicate literal may alter publication.
+  const published=versionText??body,units=plainReportStatementUnits(published);
+  const textAt=(p:ReportLocation)=>{
+    const text=exactRequirementExcerpt(p.part==="body"?body:p.part==="summary"?summary:undefined,p);
+    return text&&reportUnitAt(published,text,units)===p.surface?text:undefined;
+  };
+  const facts=proof.acceptance.facts,grants=new Set(facts.flatMap(f=>f.proofRef?[f.proofRef]:[]));
+  const result:HostRequirementAssertions["items"]=[];
+  for(const c of items){
+    const text=textAt(c);if(!text||!(c.surface==="line"||c.surface==="table_cell")||!facts.some(f=>f.id===c.factId&&f.requirementId))continue;
+    const claimId="a-"+partialDigest([proof.acceptance.digest,c.factId,c.part,c.start,c.chars,c.digest]);
+    const binding=exactAssertionBinding(proof,c,grants);
+    if(!binding){
+      result.push({factId:c.factId,claimId,text,surface:c.surface,citationState:"unlinked"});continue;
+    }
+    const {link,source:b}=binding;
+    const evidenceText=link.published&&(link.published.surface==="line"||link.published.surface==="table_cell")?textAt(link.published):undefined;
+    result.push({factId:c.factId,claimId,text,surface:c.surface,citationState:link.kind,proofRef:b.proofRef,
+      ...(evidenceText&&{evidenceText}),...(link.kind==="native_observation"&&
+        {freshness:b.causal?.state==="invalidated"||b.causal?.state==="unknown"?"current_state_unconfirmed":"at_observation"})});
+  }
+  return result.length||omitted?{items:result,omitted}:undefined;
+}
 /** Exact selected-version safe issue detail; no later rows, labels or
  * coverage are recovered, and no model or raw session identifier is exposed. */
 export function projectHostCoverageIssues(proof:HostProofSummaryV1):HostCoverageIssues|undefined {
@@ -364,6 +429,7 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   requirementEvidence?:Readonly<Record<string,readonly string[]>>;reportEvidence?:Readonly<Record<string,readonly string[]>>;
   reportExcerpts?:Readonly<Record<string,readonly RequirementExcerptPointer[]>>;reportBody?:string;reportSummary?:string;
   reportClaims?:Readonly<Record<string,string>>;
+  reportAssertions?:readonly RequirementAssertionInput[];
   reportClaimRefs?:Readonly<Record<string,readonly string[]>>;
   reportEvidenceKinds?:Readonly<Record<string,Readonly<Record<string,HostCitationState>>>>;
   reportNotDisclosedRefs?:Readonly<Record<string,readonly string[]>>;
@@ -567,11 +633,64 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     requirementExcerpts.push({factId:f.id,proofRef:f.proofRef,format:candidate.format,start:candidate.start,chars:candidate.chars,digest:candidate.digest,
       ...(at!==undefined&&{bodyStart:at}),...(summaryStart!==undefined&&{summaryStart})});
   }
+  // New sidecar only: never add a binding, change its role, or choose which
+  // facts survive the original window. Only bounded actual report units.
+  const indexed=new Map<"body"|"summary",ReturnType<typeof plainReportStatementUnits>>();
+  const displayBody=reportBody?.trim()||"",lead=summary||"";
+  const projectedText=input.reportAssertions?.length?sanitizeUserFacingPhaseAuditText([
+    lead&&displayBody!==lead&&!displayBody.startsWith(lead+"\n")?lead:"",displayBody].filter(Boolean).join("\n\n")):undefined;
+  const projectedUnits=projectedText?plainReportStatementUnits(projectedText):new Map();
+  function location(text:string):ReportLocation|undefined {
+    if(!text.trim()||text.length>320||containsSensitiveEnvelope(text)||redact.text(text)!==text)return;
+    const inBody=reportBody?.includes(text),inSummary=summary?.includes(text),part=inBody?"body":"summary";
+    if(inBody&&inSummary&&!reportBody?.startsWith(summary!))return;
+    const full=part==="body"?reportBody:summary,start=publishedRange(full,text);
+    if(start===undefined)return;
+    if(!indexed.has(part))indexed.set(part,full===projectedText?projectedUnits:plainReportStatementUnits(full));
+    const unit=indexed.get(part)?.get(start);
+    if(!unit||unit.chars!==text.length||(unit.surface!=="line"&&unit.surface!=="table_cell")||
+      reportUnitAt(projectedText,text,projectedUnits)!==unit.surface)return;
+    return {part,start,chars:text.length,digest:partialDigest(text),surface:unit.surface};
+  }
+  const candidates:{fact:HostProofFact;entry:RequirementAssertionInput;loc:ReportLocation}[]=[];
+  const displayedFacts=new Set(facts.map(f=>f.id));
+  for(const entry of (input.reportAssertions||[]).slice(0,64)){
+    const fact=requirementFacts.find(f=>f.requirementId===entry.id),loc=typeof entry.claim==="string"&&location(entry.claim);
+    if(!fact||!loc||input.reportClaims?.[entry.id])continue;
+    candidates.push({fact,loc,entry});
+  }
+  const requirementAssertions:FrozenAssertions={items:[],omitted:0},perFact=new Map<string,number>();
+  const overlaps=(a:Pick<FrozenRequirementClaim,"part"|"start"|"chars">,b:Pick<FrozenRequirementClaim,"part"|"start"|"chars">)=>
+    (a.part===b.part||!!summary&&reportBody?.startsWith(summary))&&a.start<b.start+b.chars&&b.start<a.start+a.chars;
+  for(const {fact,loc,entry} of candidates){
+    if(candidates.some(c=>c.entry!==entry&&overlaps(c.loc,loc))||requirementClaims.some(c=>overlaps(c,loc)))continue;
+    const count=perFact.get(fact.id)||0;
+    if(!displayedFacts.has(fact.id)||count>=8||requirementAssertions.items.length>=FACT_LIMIT){requirementAssertions.omitted++;continue;}
+    perFact.set(fact.id,count+1);
+    const a:FrozenAssertion={factId:fact.id,...loc},ptr=entry.pointer,kind=entry.kind;
+    requirementAssertions.items.push(a);
+    if(!ptr||(kind!=="native_observation"&&kind!=="tool_output")||input.reportEvidenceKinds?.[entry.id]?.[ptr.ref]!==kind||
+      !input.reportEvidence?.[entry.id]?.includes(ptr.ref)||!proofMap.get(ptr.ref)?.ok)continue;
+    const eligible=frozenSources.filter(s=>s.canonical===ptr.ref);
+    const b=eligible.length===1?eligible[0]:undefined;
+    if(!b||b.negative||b.causalOnly||!b.rawReadable||!exposed.has(b.proofRef))continue;
+    const source=sourceMap.get(b.session===root.id?"main":b.session),row=source?.rows.find(r=>r.seq===b.seq);
+    if(!row||rowDigest(row)!==b.rowDigest)continue;
+    const key=b.proofRef+":"+ptr.format;
+    if(!normalized.has(key))normalized.set(key,requirementExcerptSource(row,ptr.format));
+    const quote=exactRequirementExcerpt(normalized.get(key),ptr);
+    if(!quote||redact.text(quote)!==quote||containsSensitiveEnvelope(quote))continue;
+    const visibleQuote=location(quote);
+    const published=visibleQuote&&!candidates.some(c=>c.entry!==entry&&overlaps(c.loc,visibleQuote))&&
+      !requirementClaims.some(c=>overlaps(c,visibleQuote))?visibleQuote:undefined;
+    a.binding={proofRef:b.proofRef,kind,excerpt:{format:ptr.format,start:ptr.start,chars:ptr.chars,digest:ptr.digest},...(published&&{published})};
+  }
   const result:HostProofSummaryV1={version:1,taskId:task.id,employeeId:root.employeeId,sessionId:root.id,ownerId:root.ownerId,
     creatorId:taskCreator(task,root.ownerId),scopeDigest,frame,generation:cut?.generation,revision:task.revision||0,bodyDigest:input.bodyDigest,
     requirementDigest:requirements?.digest,taskFence:taskFence(task),sources:frozenSources,browserEvalContextPolicy:BROWSER_EVAL_CONTEXT_POLICY,causalTotal:ledger.events.length,...(coverageIssues&&{coverageIssues}),...(requirementExcerpts.length&&{requirementExcerpts}),
     ...(requirementCitations.length&&{requirementCitations}),...(requirementClaims.length&&{requirementClaims}),
-    ...(summary&& (requirementClaims.some(c=>c.part==="summary")||requirementExcerpts.some(e=>e.summaryStart!==undefined))&&
+    ...((requirementAssertions.items.length||requirementAssertions.omitted)&&{requirementAssertions}),
+    ...(summary&& (requirementClaims.some(c=>c.part==="summary")||requirementExcerpts.some(e=>e.summaryStart!==undefined)||requirementAssertions.items.some(a=>a.part==="summary"||a.binding?.published?.part==="summary"))&&
       {reportSummary:{chars:summary.length,digest:partialDigest(summary)}}),
     acceptance:{kind:input.disposition,semantic:"not_performed",factsVersion:1,scope:requirements?.scope||"unknown",
       requiredCount:requirements?.requiredCount||0,counts:requirements?.counts||emptyHostRequirementCounts(),...(coverage&&{coverage}),facts,

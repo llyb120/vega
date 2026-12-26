@@ -516,3 +516,51 @@ test("owner diagnostics suggest only a unique same-batch original, never relink 
     assert.equal(JSON.stringify(hidden.completionAssociations?.citationDiagnostics).includes("suggestedRef"),false);
   }finally{await f.close();}
 });
+
+test("real task_complete publishes two independently cited statements and owner-only fragment diagnostics without an extra turn", {timeout:30000},async()=>{
+  const f=await fixture();
+  try{
+    const {readTaskPerformance}=await import("../server/core/task-performance");
+    for(const withUnpaired of [false,true]){
+      let rounds=0;
+      const quotes=["Default limit: 20 entries.","Maximum limit: 100 entries."],claims=["默认上限为20项。","可调整的最大上限为100项。"];
+      const paths=[join(f.cwd,"published-default.txt"),join(f.cwd,"published-limit.txt")],extra="本项第三个参数未核实。";
+      await Promise.all(paths.map((p,i)=>writeFile(p,quotes[i])));
+      const job=await f.add("请调查以下2项：\n1. 默认与最大额度\n2. 特殊情况说明");
+      f.engine.providers.chat=async(model,_system,_rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+        assert(!/delivery-(?:review|preview)|^audit:/.test(scene||""));assert.notEqual(model.selection,"p/forbidden");
+        if(++rounds<=2)return call("read-"+rounds,"read",{path:paths[rounds-1]});
+        assert.equal(rounds,3,"no repair, review or extra data acquisition");
+        const live=(await f.employee.findTask(job.id))!,root=await f.store.session(live.workSession!);
+        const {ensureTaskRequirementSet}=await import("../server/core/task-requirements");
+        const set=(await ensureTaskRequirementSet(f.store,root,live))!,rows=(await f.store.messages(root.id)).filter(r=>r.role==="tool"&&r.name==="read");
+        assert.equal(rows.length,2);const summary=[...claims,...(withUnpaired?[extra]:[]),...quotes,"特殊情况未确认。"].join("\n");
+        return call("done","task_complete",{summary,deliverableRefs:[],evidence:"已读取两份对应资料，特殊情形未确认。",
+          coverage:[...claims.map((claim,i)=>({id:set.items[0].id,claim,ref:"main#"+rows[i].seq,evidence:quotes[i]})),
+            ...(withUnpaired?[{id:set.items[0].id,claim:extra}]:[]),{id:set.items[1].id,claim:"特殊情况未确认。"}]});
+      };
+      const done=await f.run(job.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(rounds,3);
+      const detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,done.deliveryVersions!.at(-1)!.id);
+      assert.ok(detail&&"text" in detail&&detail.hostAcceptance);assert.equal(detail.hostAcceptance.semantic,"not_performed");
+      assert.equal(detail.hostAcceptance.coverage?.denominator,2);assert.equal(detail.hostAcceptance.coverage?.sourceAssociationCount,1);
+      assert.equal(detail.hostAcceptance.coverage?.programVerifiedCount,0);assert.equal(detail.hostRequirementClaims?.length,1);
+      const entries=detail.hostRequirementAssertions?.items,fragmentCount=withUnpaired?3:2;
+      assert.equal(entries?.length,fragmentCount);
+      assert.deepEqual(entries?.slice(0,2).map(a=>[a.text,a.evidenceText,a.citationState]),claims.map((c,i)=>[c,quotes[i],"native_observation"]));
+      assert.equal(new Set(entries!.map(a=>a.factId)).size,1);assert.equal(new Set(entries!.slice(0,2).map(a=>a.proofRef)).size,2);
+      assert(entries!.slice(0,2).every(a=>detail.hostAcceptance!.facts.some(f=>f.proofRef===a.proofRef)));
+      if(withUnpaired){assert.equal(entries![2].citationState,"unlinked");assert.equal(entries![2].proofRef,undefined);}
+      const diagnose=(allowed:boolean)=>readTaskPerformance(f.store,f.employee.employeeId,"owner",done,
+        {id:"owner",authorizeAssociationDiagnostics:async()=>allowed});
+      const perf=await diagnose(true);
+      assert.equal(perf.completionAssociations?.matchStatus,"matched");
+      assert.deepEqual(perf.completionAssociations?.frozenVersion,{claimCount:fragmentCount+1,pairedClaimCount:2,
+        fragmentCount,pairedFragmentCount:2,unpairedFragmentCount:withUnpaired?1:0,omittedFragmentCount:0});
+      assert.deepEqual(perf.completionAssociations?.citationDiagnostics,[{claimOrdinal:1,sourceStatus:"not_submitted"},
+        ...(withUnpaired?[{claimOrdinal:4,sourceStatus:"not_submitted"}]:[])]);
+      assert.equal((await diagnose(false)).completionAssociations?.citationDiagnostics,null);
+      const normal=await readTaskPerformance(f.store,f.employee.employeeId,"owner",done,{id:"owner"});
+      assert.equal(normal.completionAssociations?.citationDiagnostics,undefined);
+    }
+  }finally{await f.close();}
+});

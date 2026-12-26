@@ -1056,3 +1056,154 @@ test("a main checklist short ID can pair a completed browser expert receipt but 
   await recordPhaseInBrief(f.store,f.root.id,{...phase,status:"blocked",verificationStatus:"unverified"});
   assert.deepEqual((await check()).reportClaimRefs,{});
 });
+
+test("independent published assertions share one clause but never each other's source or coverage",async t=>{
+  const f=await fixture(t,"要查清：\n1. 套餐价格与上限\n2. 另外的 FAQ");
+  const item=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items[0];
+  const quotes=["The regular limit is 20.","The maximum limit is 100."],claims=["默认上限是 20。","最大上限是 100。"];
+  const rows:Message[]=[];
+  for(const q of quotes)rows.push(await f.append(f.root,q));
+  const refs=rows.map(r=>"main#"+r.seq),source=await f.source();
+  const links=claims.map((claim,i)=>({id:item.id,claim,ref:refs[i],evidence:quotes[i]}));
+  const checked=await checkTaskRequirements(f.store,f.root,f.task,[source],links);
+  assert.deepEqual(checked.reportClaims,{});
+  assert.equal(checked.reportAssertions?.length,2);
+  const body=[...claims,...quotes].join("\n"),base={disposition:"host_checked" as const,bodyDigest:partialDigest(body),requirements:checked.summary,
+    reportEvidence:checked.reportEvidence,reportEvidenceKinds:checked.reportEvidenceKinds,reportExcerpts:checked.reportExcerpts,
+    reportBody:body,sources:[{session:f.root,rows:source.rows,after:0}],proofs:rows.map((r,i)=>({ref:refs[i],tool:"read",ok:true,result:r.text!}))};
+  const build=(extras:any)=>buildHostProofSummary(f.store,f.root,f.task,{...base,...extras},new Redactor(),new AbortController().signal);
+  const old=(await build({}))!,fresh=(await build({reportAssertions:checked.reportAssertions}))!;
+  assert(validHostProofSummary(old)&&validHostProofSummary(fresh));
+  assert.deepEqual(old.acceptance.facts,fresh.acceptance.facts);assert.deepEqual(old.sources,fresh.sources);
+  assert.deepEqual(old.acceptance.coverage,fresh.acceptance.coverage);
+  const {projectHostRequirementAssertions:project}=await import("../server/core/host-proof");
+  assert.equal(project(old,body),undefined);
+  const projections=project(fresh,body)!;
+  assert.deepEqual(projections.items.map(c=>[c.text,c.citationState,c.evidenceText]),claims.map((c,i)=>[c,"native_observation",quotes[i]]));
+  assert.equal(new Set(projections.items.map(c=>c.claimId)).size,2);
+  assert.deepEqual(projections.items.map(c=>c.proofRef),refs.map(ref=>old.sources.find(s=>s.canonical===ref)!.proofRef));
+  assert.equal(project(fresh,body+" changed"),undefined);
+});
+
+test("multi-assertion ambiguity, private evidence, duplicates, overlap and display budgets fail closed",async t=>{
+  const {projectHostRequirementAssertions:project}=await import("../server/core/host-proof");
+  const f=await fixture(t,"要查清：\n"+Array.from({length:8},(_,i)=>(i+1)+". 套餐范围"+i).join("\n"));
+  const set=(await ensureTaskRequirementSet(f.store,f.root,f.task))!,id=set.items[0].id;
+  const a=await f.append(f.root,"Public sample A."),b=await f.append(f.root,"Public sample B.");
+  const ref="main#"+a.seq,refB="main#"+b.seq,source=await f.source();
+  const run=async(links:NonNullable<Parameters<typeof checkTaskRequirements>[4]>,body:string,opts:{denyB?:boolean;summary?:string}={})=>{
+    const scoped={...source,...(opts.denyB&&{allowedRefs:new Set([ref])})};
+    const checked=await checkTaskRequirements(f.store,f.root,f.task,[scoped],links);
+    const frozen=await buildHostProofSummary(f.store,f.root,f.task,{disposition:"host_checked",bodyDigest:partialDigest(body),reportBody:body,reportSummary:opts.summary,
+      requirements:checked.summary,reportClaims:checked.reportClaims,reportAssertions:checked.reportAssertions,reportEvidence:checked.reportEvidence,reportEvidenceKinds:checked.reportEvidenceKinds,
+      sources:[{...scoped,after:0}],proofs:[a,b].filter(r=>!opts.denyB||r===a).map(r=>({ref:"main#"+r.seq,tool:"read",ok:true,result:r.text!}))},new Redactor(),new AbortController().signal);
+    assert(frozen);return {checked,frozen,shown:project(frozen,body,opts.summary?opts.summary+"\n\n"+body:undefined)};
+  };
+  const first={id,claim:"A statement.",ref,evidence:"Public sample A."},second={id,claim:"B statement.",ref:refB,evidence:"Public sample B."};
+  const body=first.claim+"\n"+second.claim;
+  const identical=await run([first,first],body);assert.equal(identical.shown,undefined);assert.equal(identical.checked.reportClaims[id],first.claim);
+  const dedupe=await run([first,first,second],body);assert.deepEqual(dedupe.shown?.items.map(x=>[x.text,x.citationState]),[[first.claim,"native_observation"],[second.claim,"native_observation"]]);
+  for(const bad of [{...first,ref:refB,evidence:second.evidence},{...first,ref:"main#999",evidence:"absent"}]){
+    const {shown}=await run([first,bad,second],body);
+    assert.equal(shown?.items[0].citationState,"unlinked");assert.equal(shown?.items[0].proofRef,undefined);
+    assert.equal(shown?.items[1].citationState,"native_observation");
+  }
+  const denied=await run([first,second],body,{denyB:true});
+  assert.equal(denied.shown?.items[1].citationState,"unlinked");assert.equal(denied.shown?.items[1].proofRef,undefined);
+  assert(!JSON.stringify(denied.shown).includes(second.evidence));
+  const repeated=await run([first,second],body+"\n"+second.claim);
+  assert.deepEqual(repeated.shown?.items.map(c=>c.text),[first.claim]);
+  const overlap=await run([first,{...second,claim:"statement."}],first.claim);assert.deepEqual(overlap.shown?.items.map(x=>x.text),[first.claim]);
+  const hidden=await run([first,second],first.claim,{summary:second.claim});
+  assert.equal(hidden.shown?.items[1].text,second.claim);assert.deepEqual(project(hidden.frozen,first.claim,"different\n\n"+first.claim)?.items.map(c=>c.text),[first.claim]);
+  const unprinted=await run([first,second],"neither");assert.equal(unprinted.shown,undefined);
+  const many=set.items.flatMap((i,n)=>Array.from({length:n===0?10:9},(_,j)=>({id:i.id,claim:'Independent statement '+n+':'+j+'.'})));
+  const bounded=await run(many,many.map(c=>c.claim).join("\n"));
+  assert.equal(bounded.checked.reportAssertions.length,64);assert.equal(bounded.shown?.items.length,48);assert.equal(bounded.shown?.omitted,16);
+  assert.equal(Math.max(...bounded.shown!.items.map(a=>bounded.shown!.items.filter(b=>b.factId===a.factId).length)),8);
+  assert.equal(bounded.frozen.acceptance.coverage?.denominator,set.items.length);assert.equal(bounded.frozen.acceptance.coverage?.evidenceCount,0);
+  const typed=await fixture(t);await typed.capture(list(2));
+  const typedItem=(await ensureTaskRequirementSet(typed.store,typed.root,typed.task))!.items[0];
+  assert.notEqual(typedItem.kind,"clause");
+  const typedCheck=await checkTaskRequirements(typed.store,typed.root,typed.task,[await typed.source()],[{id:typedItem.id,claim:"first"},{id:typedItem.id,claim:"second"}]);
+  assert.deepEqual(typedCheck.reportAssertions,[]);assert(typedCheck.gaps.length>0);
+});
+
+test("multi-assertion publication requires complete visible report units rather than hidden Markdown or qualified subranges",async t=>{
+  const {projectHostRequirementAssertions:project}=await import("../server/core/host-proof");
+  const {renderMarkdown}=await import("../web/src/markdown.js");
+  const f=await fixture(t,"要查清：\n1. 默认及最大限额\n2. 是否独立核实");
+  const items=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items,id=items[0].id;
+  const quotes=["A synthetic note.","archived-status-marker","Code-only material."],rows:Message[]=[];
+  for(const q of quotes)rows.push(await f.append(f.root,q));
+  const source=await f.source(),refs=rows.map(r=>"main#"+r.seq);
+  const oldClaim="We did not verify that the limit was raised.";
+  const body=[oldClaim,"The default limit is 10.","上限仍待核实。",
+    "[source](https://example.test/archived-status-marker)","\x60Code-only material.\x60",
+    "\x60\x60\x60txt","Inside a code fence.","\x60\x60\x60","> Quoted but not asserted.",
+    "<!--","Inside an HTML comment.","-->","<div>","Inside an HTML element.","</div>",
+    "/api/blobs/blob-0123456789abcdef0123456789abcdef",
+    "| Item | Reported result |","|---|---|","| Limit | Tabular result. | Unrendered extra cell. |",
+    "The source denies this: Partial claim.","We did not verify that","The limit is 400.","Another genuine statement."
+  ].join("\n");
+  const hidden=["the limit was raised.","archived-status-marker","Code-only material.","Inside a code fence.","Quoted but not asserted.",
+    "Inside an HTML comment.","Inside an HTML element.","/api/blobs/blob-0123456789abcdef0123456789abcdef",
+    "Unrendered extra cell.","Partial claim.","The limit is 400."];
+  const safe=["The default limit is 10.","上限仍待核实。","Another genuine statement."];
+  const all=[...hidden,...safe,"Tabular result."];
+  const submission=all.map((claim,i)=>({id,claim,ref:refs[i===hidden.length?1:0],evidence:quotes[i===hidden.length?1:0]}));
+  const c=await checkTaskRequirements(f.store,f.root,f.task,[source],[...submission,{id:items[1].id,claim:oldClaim}]);
+  const freeze=async(c:Awaited<ReturnType<typeof checkTaskRequirements>>,body:string,summary?:string)=>(await buildHostProofSummary(f.store,f.root,f.task,{disposition:"host_checked",bodyDigest:partialDigest(body),reportBody:body,reportSummary:summary,
+    requirements:c.summary,reportClaims:c.reportClaims,reportAssertions:c.reportAssertions,reportEvidence:c.reportEvidence,reportEvidenceKinds:c.reportEvidenceKinds,
+    sources:[{...source,after:0}],proofs:rows.map((r,i)=>({ref:refs[i],tool:"read",ok:true,result:r.text!}))},new Redactor(),new AbortController().signal))!;
+  const proof=await freeze(c,body);
+  assert(proof);assert.equal(projectHostRequirementClaims(proof,body)?.[0].text,oldClaim);
+  const rendered=renderMarkdown(body,{report:true}).html.replace(/<[^>]+>/g," ");
+  assert(!rendered.includes("archived-status-marker")&&!rendered.includes("Unrendered extra cell."));
+  assert.deepEqual(project(proof,body)?.items.map(x=>x.text),[...safe,"Tabular result."]);
+  assert.equal(project(proof,body)?.items.find(a=>a.text==="Tabular result.")?.surface,"table_cell");
+  assert.equal(project(proof,body)?.items[0].evidenceText,undefined);
+  assert.equal(project(proof,body)?.items[0].citationState,"native_observation");
+  assert.equal(project(proof,body,"\x60\x60\x60txt\n"+body),undefined,"unterminated display fence hides the body");
+  assert.equal((await freeze(c,body,"\x60\x60\x60txt")).requirementAssertions,undefined,"freeze against combined display context");
+  const multiline="First complete line.\nSecond complete line.",candidateBody=multiline+"\nThird complete line.";
+  const older=await checkTaskRequirements(f.store,f.root,f.task,[source],[
+    {id,claim:"Second complete line.",ref:refs[0],evidence:quotes[0]},
+    {id,claim:"Third complete line.",ref:refs[0],evidence:quotes[0]},
+    {id:items[1].id,claim:multiline}
+  ]);
+  const frozen=await freeze(older,candidateBody);
+  assert.equal(projectHostRequirementClaims(frozen,candidateBody)?.[0].text,multiline);
+  assert.deepEqual(project(frozen,candidateBody)?.items.map(x=>x.text),["Third complete line."]);
+});
+
+test("multi-fragment publication keeps #202 late-native ordering, per-source nondisclosure and the original retained-source budget",async t=>{
+  const f=await fixture(t,"要查清：\n1. 额度窗口\n2. 排队机制");
+  const id=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items[0].id;
+  const links:Array<NonNullable<Parameters<typeof checkTaskRequirements>[4]>[number]>=[];
+  for(let n=0;n<16;n++){
+    const evidence="脚本返回记录"+n+"。";
+    const row=await f.append(f.root,{value:evidence},"browser_eval",{tab:"T1",code:"fixture"});
+    links.push({id,ref:"main#"+row.seq,evidence});
+  }
+  const nativeQuote="官方未公开额度窗口。",page=await f.append(f.root,
+    {url:"https://example.test",tab:"T1",snapshotId:"s1",text:nativeQuote},"browser_view",{tab:"T1"});
+  const ref="main#"+page.seq;links.push({id,ref,evidence:nativeQuote,outcome:"not_disclosed"});
+  const unlinkedClaim="脚本记录尚未核实。",nativeClaim="官网额度窗口尚未披露。",body=[unlinkedClaim,nativeClaim,nativeQuote].join("\n");
+  const {rows}=await f.source(),gate=new HostDeliveryGate(f.store,f.root,new AbortController().signal,new Redactor());
+  const check=(coverage:typeof links)=>gate.check(f.task,rows,{body,summary:body,evidence:"对应原始记录。",waived:[],files:[],coverage});
+  const old=await check(links),combined=await check(links.map((l,i)=>i===15?{...l,claim:unlinkedClaim}:i===16?{...l,claim:nativeClaim}:l));
+  assert("hostChecked" in old&&"hostChecked" in combined);
+  const prior=old.hostProof!,p=combined.hostProof!;
+  assert.deepEqual(p.acceptance.coverage,prior.acceptance.coverage);
+  assert.deepEqual(p.acceptance.facts,prior.acceptance.facts);assert.deepEqual(p.sources,prior.sources);
+  assert.equal(p.acceptance.coverage?.notDisclosedCount,1);
+  const fact=p.acceptance.facts.find(x=>x.requirementId===id)!;
+  assert.equal(p.sources.find(s=>s.proofRef===fact.proofRef)?.canonical,ref);
+  assert.equal(projectHostRequirementSources(p,body)?.find(s=>s.factId===fact.id)?.notDisclosed,true);
+  const {projectHostRequirementAssertions:project}=await import("../server/core/host-proof");
+  const fragments=project(p,body,body)?.items;
+  assert.deepEqual(fragments?.map(c=>[c.text,c.citationState]),[[unlinkedClaim,"unlinked"],[nativeClaim,"native_observation"]]);
+  assert.equal(fragments?.[0].proofRef,undefined);assert.equal(fragments?.[1].proofRef,fact.proofRef);
+  assert.equal(fragments?.[1].evidenceText,nativeQuote);
+});
