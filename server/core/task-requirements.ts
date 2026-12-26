@@ -10,7 +10,7 @@ import { containsSensitiveEnvelope } from "./review-evidence-store";
 import { coverageObservation, coverageAnchors, receiptDigest, type Coverage, type CoverageItem, type CoverageAnchor } from "./coverage";
 import { TASK_BRIEF_KIND, taskRequirementKind as kind, type Message, type Session, type Store } from "./store";
 import type { Task, EmployeeProfile } from "./employee";
-import { emptyHostRequirementCounts, type HostRequirementState, type HostRequirementSummary, type HostProofFact } from "../../shared/host-delivery-proof";
+import { emptyHostRequirementCounts, type HostCoverageLink as CoverageLink, type HostRequirementState, type HostRequirementSummary, type HostProofFact } from "../../shared/host-delivery-proof";
 
 /** Fixed, host-owned acceptance denominator. A model's requirementHistory,
  * plan, task.text or self-described coverage is never proof of the universe. */
@@ -606,6 +606,7 @@ export type RequirementExcerptPointer={ref:string;format:"read"|"page"|"raw";sta
 /** Presentation-only association for multi-statement open clauses. A pointer
  * belongs to this exact submission, never a raw-source grant. */
 export type RequirementAssertionInput={id:string;claim:string;pointer?:RequirementExcerptPointer;kind?:"native_observation"|"tool_output"};
+export type ReportCitationInput={claim:string;pointer:RequirementExcerptPointer;kind:"native_observation"|"tool_output"};
 const EXCERPT_MAX=320;
 const REPORT_SOURCE_LIMIT=16;
 function excerptPointer(ref:string,format:RequirementExcerptPointer["format"],text:string,start:number,chars:number):RequirementExcerptPointer|undefined{
@@ -739,7 +740,6 @@ export function requirementAnchorValid(set:RequirementSetV1|undefined,id:string,
     const state=requirementObservation(item,candidate.row,candidate.rows);
     return state===(item.field?"condition_met":"observed");});
 }
-type CoverageLink={id:string;ref?:string;evidence?:string;claim?:string;requirementQuote?:string;outcome?:"observed"|"unconfirmed"|"not_disclosed"};
 export type RequirementEvidenceKind="tool_output"|"native_observation"|"typed_condition"|"typed_mismatch";
 type Outcome={state:HostRequirementState;investigated:boolean;linked:boolean;refs:string[]};
 type BrowserEvalLeaf={text:string;offset:number;length:number};
@@ -1085,7 +1085,11 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     selected.push({source,floor,cut:cut?.generation,entry,last:await store.lastSeq(s.id),coverage});
   }
   const pendingTopics:{id:string;ref:string;evidence:string;claim:string;outcome?:CoverageLink["outcome"]}[]=[];
-  for(const link of submission.slice(0,64)){
+  // Optional presentation only. A named requirement, including an obsolete
+  // explicit ID or failed quote, never falls back to a report-only link.
+  const finalRows=submission.slice(0,64),freeLinks:CoverageLink[]=[];
+  const reserved=new Set([mainCoverage,...selected.map(s=>s.coverage)].flatMap(c=>(c?.items||[]).flatMap(i=>[i.id,i.lookup])));
+  for(const link of finalRows){
     if(!link||typeof link.id!=="string")continue;
     const paired=typeof link.ref==="string"&&typeof link.evidence==="string";
     if(!paired&&(link.ref!==undefined||link.evidence!==undefined))continue;
@@ -1093,6 +1097,9 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     if(!paired&&!claim)continue;
     const id=ids.has(link.id)?link.id:aliases.get(link.id)||associate(link.id,undefined,"assignment",link.requirementQuote);
     if(!id){
+      if(set?.scope==="unknown"&&!set.unavailable&&!explicitScope&&paired&&claim&&link.id.trim()&&
+        link.requirementQuote===undefined&&!/^(?:R-|registered-)/i.test(link.id)&&!reserved.has(link.id)&&
+        (!link.outcome||link.outcome==="observed"))freeLinks.push(link);
       if(mainCoverage&&paired&&claim&&!link.requirementQuote&&!link.id.startsWith("R-")&&items.some(i=>i.topicSourceUrl))
         pendingTopics.push({id:link.id,ref:link.ref!,evidence:link.evidence!,claim,outcome:link.outcome});
       continue;
@@ -1112,6 +1119,8 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   // Presentation locators are bounded to exactly the displayed requirement facts.
   const excerptIds=new Set(items.slice(0,48).map(i=>i.id));
   const anchorRefs=new Set([...anchors.values()].flatMap(a=>a.map(x=>x.ref))),actualByRef=new Map<string,ActualReceipt>();
+  const freePairs=items.length?[]:freeLinks.filter(link=>!link.basedOn?.length&&finalRows.filter(other=>other?.claim===link.claim).length===1);
+  for(const link of freePairs)anchorRefs.add(link.ref!); // source lookup, never a coverage anchor
   const eligible:{source:RequirementEvidenceSource;rows:{row:Readonly<Message>;parsed:PreparedReceipt;origin:NonNullable<ReturnType<typeof callOrigin>>;replacementRead:boolean}[]}[]=[];
   for(const selection of selected){
     const {source:snapshotSource,floor,cut,entry,last,coverage}=selection,s=snapshotSource.session;
@@ -1174,6 +1183,14 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     const {link,saved}=match;
     claims.set(id,new Set([link.claim]));
     addAnchor(id,link.ref,{...saved,evidence:link.evidence},link.outcome,link.claim,true);
+  }
+  const reportCitations:ReportCitationInput[]=[];
+  for(const link of freePairs){
+    const receipt=actualByRef.get(link.ref!);
+    if(!receipt||receipt.source.invalidatedRefs?.has(receipt.ref)||receipt.source.selfProducedRefs?.has(receipt.ref))continue;
+    const linked=explicitSource(receipt,{seq:receipt.row.seq!,ref:receipt.ref,evidence:link.evidence!});
+    const pointer=linked&&statementPointer(receipt,linked.quote,linked.raw,linked.valueRawStart);
+    if(linked&&pointer)reportCitations.push({claim:link.claim!,kind:linked.kind,pointer});
   }
   const used=new Set<string>();
   for(const item of typedItems){
@@ -1361,7 +1378,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   const scope=set?.scope==="closed"?"closed":items.length||set?.expectedCount?"registered":"unknown";
   const summary=summarize(scope,revisionOf(task),set,task,items,outcomes,reportEvidenceKinds),expectedSet=sha(set),
     registeredDigest=mainCoverage?.items.length&&!typedItems.some(isAuthoritativeRequirement)?sha(mainCoverage):undefined;
-  return {requirements:set,summary,gaps,requirementEvidence,reportEvidence,reportExcerpts,reportEvidenceKinds,reportClaims,reportClaimRefs,reportAssertions,reportIssueReasons,reportNotDisclosedRefs,current:async()=>{
+  return {requirements:set,summary,gaps,requirementEvidence,reportEvidence,reportExcerpts,reportEvidenceKinds,reportClaims,reportClaimRefs,reportAssertions,...(reportCitations.length&&{reportCitations}),reportIssueReasons,reportNotDisclosedRefs,current:async()=>{
     const freshContext=await frameIdentity(store,root,task);
     if(!context||!freshContext||freshContext.evidenceFrame!==context.evidenceFrame||sha(await ensureTaskRequirementSet(store,root,task))!==expectedSet){
       const liveTask=(await store.employeeTask(task.id))?.task;

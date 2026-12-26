@@ -564,3 +564,39 @@ test("real task_complete publishes two independently cited statements and owner-
     }
   }finally{await f.close();}
 });
+
+
+test("ordinary natural-language execution publishes current report citations without manufacturing requirement coverage", {timeout:30000},async()=>{
+  const f=await fixture(),quotes=["Source note: stable release.","Local return: beta build."],claims=["本次读取记录为稳定版。","本次命令回显为测试版。"];
+  try{
+    const task=await f.add("帮我对比一下两种发布状态"),path=join(f.cwd,"release-note.txt");await writeFile(path,quotes[0]);
+    let turns=0;
+    f.engine.providers.chat=async(_model,_sys,_rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert(!/audit:|delivery-(?:review|preview)/.test(scene||""));
+      if(++turns===1)return call("local-stdout","bash",{command:"printf 'Local return: beta build.\\n'"});
+      if(turns===2)return call("read-note","read",{path});
+      assert.equal(turns,3);
+      const t=(await f.employee.findTask(task.id))!,rows=await f.store.messages(t.workSession!);
+      const refs=["read","bash"].map(tool=>"main#"+rows.find(r=>r.role==="tool"&&r.name===tool)?.seq);
+      return call("done","task_complete",{summary:claims.join("\n"),deliverableRefs:[],evidence:"使用当前读取与命令两项记录。",
+        coverage:claims.map((claim,i)=>({id:"发布记录"+i,claim,ref:refs[i],evidence:quotes[i]}))});
+    };
+    const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(turns,3);
+    const v=done.deliveryVersions!.at(-1)!,detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);
+    assert.ok(detail&&"text" in detail&&detail.hostAcceptance);
+    const a=detail.hostAcceptance;assert.equal(a.scope,"unknown");assert.equal(a.requiredCount,0);assert.equal(a.coverage?.denominator,null);
+    assert.equal(a.coverage?.evidenceCount,0);assert.equal(a.coverage?.sourceAssociationCount,0);assert.equal(a.coverage?.toolOutputAssociationCount,0);
+    assert.equal(a.semantic,"not_performed");assert.equal(detail.hostRequirementClaims,undefined);assert.equal(detail.hostRequirementAssertions,undefined);
+    const citations=detail.hostReportCitations;assert.deepEqual(citations?.map(c=>[c.text,c.citationState]),[[claims[0],"native_observation"],[claims[1],"tool_output"]]);
+    assert(citations!.every(c=>!c.evidenceText&&a.facts.some(f=>f.proofRef===c.proofRef)));
+    for(const [i,c] of citations!.entries()){
+      const get=(user:string)=>deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,user,async()=>true);
+      assert.equal(await get("not-creator"),undefined);
+      const page=await get("owner");assert(page&&"result" in page);
+      assert.deepEqual(page.reportCitationExcerpts,[{claimId:c.claimId,text:quotes[i]}]);
+    }
+    const {readTaskPerformance}=await import("../server/core/task-performance");
+    const perf=await readTaskPerformance(f.store,f.employee.employeeId,"owner",done,{id:"owner",authorizeAssociationDiagnostics:async()=>true});
+    assert.deepEqual(perf.completionAssociations?.frozenVersion,{claimCount:2,pairedClaimCount:2,reportCitationCount:2});
+  }finally{await f.close();}
+});

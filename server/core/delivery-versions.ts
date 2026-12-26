@@ -1,5 +1,5 @@
 import type { HostAcceptance } from "../../shared/host-delivery-proof";
-import { validHostProofSummary, readHostProofSlice, projectHostCausalIndex, projectHostCoverageIssues, projectHostRequirementSources, projectHostReportStatements, type HostProofSummaryV1 } from "./host-proof";
+import { validHostProofSummary, readHostProofSlice, projectHostCausalIndex, projectHostCoverageIssues, projectHostRequirementSources, projectHostReportStatements, projectHostReportCitations, type HostProofSummaryV1 } from "./host-proof";
 import type { Redactor } from "./util";
 import { revisionKey } from "./artifact-revision";
 import { EMPTY_DELIVERY_RECEIPT, reportReceiptExcerpt } from "../../shared/task-delivery.js";
@@ -326,7 +326,8 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
   const proof=version.hostAcceptance?await readHostProofSummary(store,employee,task,versionId,version.ownerOnly):undefined;
   const hostAcceptance=proof?.acceptance,hostCausalIndex=proof&&projectHostCausalIndex(proof),hostCoverageIssues=proof&&projectHostCoverageIssues(proof),hostRequirementSources=proof&&projectHostRequirementSources(proof,row.body,row.text);
   const {claims:hostRequirementClaims,assertions:hostRequirementAssertions}=proof?projectHostReportStatements(proof,row.body,row.text):{};
-  return { id: versionId, text, ...(hostAcceptance&&{hostAcceptance}), ...(hostCausalIndex&&{hostCausalIndex}), ...(hostCoverageIssues&&{hostCoverageIssues}), ...(hostRequirementSources&&{hostRequirementSources}), ...(hostRequirementClaims&&{hostRequirementClaims}), ...(hostRequirementAssertions&&{hostRequirementAssertions}), ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size, verificationMedia }) => ({ name, size, ...(verificationMedia&&{verificationMedia}) })) }) };
+  const hostReportCitations=proof&&projectHostReportCitations(proof,row.body,row.text);
+  return { id: versionId, text, ...(hostAcceptance&&{hostAcceptance}), ...(hostCausalIndex&&{hostCausalIndex}), ...(hostCoverageIssues&&{hostCoverageIssues}), ...(hostRequirementSources&&{hostRequirementSources}), ...(hostRequirementClaims&&{hostRequirementClaims}), ...(hostRequirementAssertions&&{hostRequirementAssertions}), ...(hostReportCitations&&{hostReportCitations}), ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size, verificationMedia }) => ({ name, size, ...(verificationMedia&&{verificationMedia}) })) }) };
 }
 
 /** Server-only frozen facts; callers control the existing task/version ACL.

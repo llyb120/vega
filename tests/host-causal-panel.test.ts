@@ -739,6 +739,29 @@ test("real Chromium causal chain uses the selected frozen version, explicit rela
         check(compactReads.length===1&&compactBox.querySelectorAll(".assertion").length===4&&compactBox.querySelector(".result-body").textContent===bodyBefore,"version data lost fragments or modified the report body");
         compactApp.unmount();
 
+        const rc=document.createElement("div");document.body.append(rc);
+        const reportClaims=[{claimId:"r-"+"1".repeat(64),text:"报告台账为稳定版。",surface:"line",citationState:"native_observation",proofRef:proofOne},
+          {claimId:"r-"+"2".repeat(64),text:"命令返回测试版。",surface:"table_cell",citationState:"tool_output",proofRef:proofTwo},
+          {claimId:"r-"+"3".repeat(64),text:"WRONG_GRANT",surface:"line",citationState:"native_observation",proofRef:outsider}];
+        const unknownWithGrants={...unknown,facts:[...unknown.facts,{id:"another",label:"记录",state:"observed",proofRef:proofOne}]};
+        const reportCalls=[];const reportApi=async(path,method)=>{
+          reportCalls.push(path);check(method==="GET","new report-only route wrote data");
+          if(path.endsWith("/delivery-versions/two"))return {id:"two",text:"V2 正文",hostAcceptance:unknownWithGrants,hostReportCitations:reportClaims,hostCausalIndex:second};
+          const ref=new URL(path,location.origin).searchParams.get("ref"),i=ref===proofOne?0:1;
+          check(ref===proofOne||ref===proofTwo,"report-only raw source not granted");
+          return {result:"RAW_"+i,reportCitationExcerpts:[{claimId:reportClaims[i].claimId,text:"EXACT_"+i}]};
+        };
+        const citationApp=createApp({render:()=>h(TaskDetail,{task:report({...v2,hostAcceptance:unknownWithGrants}),employeeId:"e1",api:reportApi})});
+        citationApp.use(vaporInteropPlugin);citationApp.config.errorHandler=e=>errors.push(String(e));citationApp.mount(rc);await settle();
+        check(reportCalls.length===0&&!rc.textContent.includes(reportClaims[0].text),"compact report-only evidence loaded eagerly");
+        button(rc,"查看结论依据").click();await settle();
+        const rs=rc.querySelector(".host-requirements"),rr=[...rs.querySelectorAll(".proof-conclusion")];
+        check(rr.length===2&&reportCalls.length===1&&rc.textContent.includes("覆盖率未知")&&!rs.textContent.includes("WRONG_GRANT")&&
+          rr[1].textContent.includes("工具返回")&&!rc.querySelector(".proof-pairing"),"scope/grades/grants changed");
+        rr[0].querySelector("button").click();await settle();check(rr[0].textContent.includes("EXACT_0"),"first exact source missing");
+        rr[1].querySelector("button").click();await settle();check(rr[1].textContent.includes("EXACT_1")&&!rc.textContent.includes("EXACT_0"),"source switched incorrectly");
+        rc.querySelectorAll(".proof-tabs button")[1].click();await settle();check(!rc.querySelector(".proof-slice")&&!rc.querySelector(".result-path")&&!rc.querySelector(".result-filter"),"new report graph association invented");
+        checkCoverageWidths(rc.querySelector(".host-facts"));citationApp.unmount();
         check(innerWidth===Number(new URLSearchParams(location.search).get("width")),"wrong real viewport");
         result.textContent="PASS";
       }catch(error){result.textContent=error.stack||String(error)}

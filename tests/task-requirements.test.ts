@@ -1286,3 +1286,63 @@ test("real delivery gate freezes explicit premises for single claims and asserti
     await check([monthly,annual,{...saving,basedOn},delta],body,hiddenSource),
   ])assert.equal(p.requirementPremises,undefined);
 });
+
+test("unknown-scope report-only citations are version-bound and cannot create facts, grants or fallback from invalid IDs",async t=>{
+  const f=await fixture(t,"请对比两个项目的数据"),quote="release metadata: stable",claim="项目的发布记录标为 stable。";
+  const row=await f.append(f.root,quote),ref="main#"+row.seq,src=await f.source();
+  const good={id:"项目来源",claim,ref,evidence:quote},body=claim+"\n"+quote,redact=new Redactor();
+  const {projectHostReportCitations:project,hostProofCurrent,readHostProofSlice}=await import("../server/core/host-proof");
+  async function build(links:any[],full=body,source:any=src,guard=redact,extra={},proofs=[{ref,tool:"read",ok:true,result:row.text!}]){
+    const checked=await checkTaskRequirements(f.store,f.root,f.task,[source],links);
+    const p=await buildHostProofSummary(f.store,f.root,f.task,{disposition:"host_checked",bodyDigest:partialDigest(full),requirements:checked.summary,
+      reportBody:full,sources:[{session:f.root,rows:source.rows,after:0}],proofs,reportCitations:checked.reportCitations,...extra},guard,new AbortController().signal);
+    assert.ok(p);return {p,shown:project(p,full,full)};
+  }
+  const old=await build([]),current=await build([good]);assert.equal(old.shown,undefined);
+  assert.deepEqual(current.p.sources,old.p.sources);assert.deepEqual(current.p.acceptance.facts,old.p.acceptance.facts);
+  assert.deepEqual(current.p.acceptance.coverage,old.p.acceptance.coverage);assert.equal(current.p.acceptance.scope,"unknown");
+  assert.equal(current.shown?.length,1);assert.equal(current.shown?.[0].evidenceText,quote);
+  assert.equal(project(current.p,body+" revised",body),undefined);
+  assert.equal(project({...current.p,reportCitations:[]},body),undefined);
+  for(const links of [[{...good,id:"R-old"}],[{...good,id:"registered-obsolete"}],[{...good,requirementQuote:"未出现在派单里的句子"}],
+    [{...good,claim:undefined}],[{...good,evidence:"not recorded"}],[{...good,ref:"main#99999"}],[{...good,ref:"other#"+row.seq}],
+    [{...good,basedOn:["未登记的前提"]}],[good,{...good,evidence:"conflicting pair"}],[{...good,outcome:"unconfirmed"}]]){
+    assert.equal((await build(links)).shown,undefined,JSON.stringify(links));
+  }
+  for(const full of [claim+"\n"+claim,"不是："+claim,"<!-- "+claim+" -->","正文开头 "+claim+" 结尾","| ["+claim+"](https://example.test) |"]){
+    assert.equal((await build([good],full)).shown,undefined);
+  }
+  for(const source of [{...src,allowedRefs:new Set()},{...src,invalidatedRefs:new Set([ref])},{...src,selfProducedRefs:new Set([ref])},
+      {...src,rows:src.rows.map(r=>r.seq===row.seq?{...r,historicalRead:true}:r)},
+      {...src,rows:src.rows.map(r=>r.seq===row.seq?{...r,privateResultRef:"hidden"}:r)},
+      {...src,rows:src.rows.map(r=>r.seq===row.seq?{...r,error:true}:r)}]){
+    assert.equal((await build([good],body,source)).shown,undefined);
+  }
+  const secretGuard=new Redactor();secretGuard.add(quote);
+  assert.equal((await build([good],body,src,secretGuard)).shown,undefined);
+  const notGranted=await build([good],body,src,redact,{},[]);assert.equal(notGranted.shown,undefined);
+  const proofRef=current.shown![0].proofRef;assert(old.p.sources.some(s=>s.rawReadable&&s.proofRef===proofRef));
+  const read=(task:Task,ref:string,user:string)=>readHostProofSlice(f.store,current.p,task,ref,0,user,async()=>true);
+  assert.equal(await read({...f.task,id:"foreign-task"},proofRef,"alice"),undefined);
+  assert.equal(await read(f.task,proofRef,"bob"),undefined);
+  assert.equal(await read(f.task,"pr-"+"0".repeat(64),"alice"),undefined);
+  assert.equal(await hostProofCurrent(f.store,current.p,{...f.task,revision:1},redact,new AbortController().signal),false);
+  assert.equal((await build([{...good,requirementQuote:"两个项目的数据"}])).p.reportCitations,undefined);
+  // Stored rows (not just manipulated caller inputs) must remain ineligible.
+  for(const [k,properties] of [{historicalRead:true},{privateResultRef:"fixture"},{skillReplayHash:"fixture"},{error:true},
+      {text:"1|"+quote+" [truncated 4 bytes]"},{text:"1|"+quote+"\n2|"+quote}].entries()){
+    const name="ineligible-"+k;
+    await f.store.append(f.root.id,{role:"assistant",calls:[{id:name,name:"read",arguments:{path:"/fixture/a"}}]});
+    const bad=await f.store.append(f.root.id,{role:"tool",name:"read",callId:name,text:"1|"+quote,...properties} as Message),badRef="main#"+bad.seq;
+    const c=await checkTaskRequirements(f.store,f.root,f.task,[await f.source()],[{...good,ref:badRef}]);
+    assert.equal(c.reportCitations,undefined,"persisted row "+k);
+  }
+  // Exact source digest, not a different record reusing the same ref.
+  const tampered=await build([good],body,{...src,rows:src.rows.map(r=>r.seq===row.seq?{...r,text:"1|wrong"}:r)});
+  assert.equal(tampered.shown,undefined);
+  await mainCoverage(f.store,f.root,f.task,{items:[{id:"existing-alias",lookup:"optional field",optional:true}]});
+  for(const id of ["existing-alias","optional field"]){
+    const c=await checkTaskRequirements(f.store,f.root,f.task,[await f.source()],[{...good,id}]);
+    assert.equal(c.reportCitations,undefined,"saved optional alias is not a free ID");
+  }
+});

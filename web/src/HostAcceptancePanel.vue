@@ -9,13 +9,32 @@ import ProofCoverage from "./ProofCoverage.vue";
 import { hostProofDisplay } from "./host-proof-display.js";
 import { hostCoverageDisplay, hostDeliveryIssues } from "./host-coverage-display.js";
 
-const props = defineProps({ acceptance: Object, versionId: String, employeeId: String, taskId: String, groupId: String, api: Function, compact: Boolean, hideSemantic: Boolean, versionDetail: Boolean, causalIndex: Object, coverageIssues: Object, requirementSources: Array, requirementClaims: Array, requirementAssertions:Object, openCausal: Boolean, loadDetail: Function });
+const props = defineProps({ acceptance: Object, versionId: String, employeeId: String, taskId: String, groupId: String, api: Function, compact: Boolean, hideSemantic: Boolean, versionDetail: Boolean, causalIndex: Object, coverageIssues: Object, requirementSources: Array, requirementClaims: Array, requirementAssertions:Object, reportCitations:Array, openCausal: Boolean, loadDetail: Function });
 const status = computed(() => props.acceptance?.semantic === "not_performed" && props.acceptance?.factsVersion === 1 ? props.acceptance : null);
 const display = computed(() => hostCoverageDisplay(status.value));
 const issues = computed(() => hostDeliveryIssues(status.value, props.versionDetail ? props.coverageIssues : undefined));
 const issueLimit = ref(8), overviewEl=ref(null), technical=ref(null);
 const proofView=computed(()=>hostProofDisplay(display.value,issues.value,props.versionDetail?props.causalIndex:undefined,
   props.versionDetail?props.requirementSources:undefined,props.versionDetail?props.requirementClaims:undefined,props.versionDetail?props.requirementAssertions:undefined));
+const citations=computed(()=>{
+  const s=status.value;
+  if(!props.versionDetail||s?.scope!=="unknown"||s.requiredCount!==0||s.coverage?.denominator!==null||!Array.isArray(props.reportCitations))return [];
+  const refs=new Set((s.facts||[]).filter(f=>!f.requirementId&&f.state!=="failed").map(f=>f.proofRef));
+  return props.reportCitations.slice(0,48).filter(c=>c&&typeof c.text==="string"&&c.text.trim()&&c.text.length<=320&&
+    /^r-[a-f0-9]{64}$/.test(c.claimId)&&/^pr-[a-f0-9]{64}$/.test(c.proofRef)&&refs.has(c.proofRef)&&
+    ["line","table_cell"].includes(c.surface)&&["native_observation","tool_output"].includes(c.citationState));
+});
+// These are publication links, not requirement facts, verified conclusions or causal premises.
+const publishedResults=computed(()=>{
+  const groups=citations.value.map(c=>{
+    const output=c.citationState==="tool_output", label=c.surface==="table_cell"?"报告表格":"报告原句";
+    return {id:c.claimId,label,items:[{key:c.claimId,label,claim:c.text,title:c.text,quote:c.evidenceText,
+      same:c.text===c.evidenceText,surface:c.surface,ref:{...c,reportCitation:true},path:false,premises:[],
+      badge:output?"工具返回":"来源记录",tone:output?"warn":"normal",basis:output?"工具返回原文":"引用原文",
+      limit:output?"只确认工具返回过这段内容，不代表结论已获独立验证。":"已定位引用出处，未判断其能否支持整句结论。"}]};
+  });
+  return groups.length?{...proofView.value.results,groups:[...groups,...proofView.value.results.groups]}:proofView.value.results;
+});
 const kind = computed(() => status.value?.kind === "host_gaps" ? "交付条件有缺口" : status.value?.kind === "host_partial" ? "部分成果" : "已检查交付条件");
 const claimPairing = computed(() => {
   const paired = proofView.value.cards.filter(fact => fact.claimLinked).length;
@@ -96,8 +115,8 @@ async function readSource(fact, more = false, origin = "facts", eventKey = null)
       return;
     }
     if(!more){
-      const excerpts = fact.claimId ? page.assertionExcerpts : page.requirementExcerpts;
-      const matches = Array.isArray(excerpts) ? excerpts.filter(x => fact.claimId
+      const excerpts = fact.reportCitation ? page.reportCitationExcerpts : fact.claimId ? page.assertionExcerpts : page.requirementExcerpts;
+      const matches = Array.isArray(excerpts) ? excerpts.filter(x => fact.reportCitation ? x?.claimId === fact.claimId : fact.claimId
         ? x?.factId === fact.factId && x.claimId === fact.claimId
         : fact.id && x?.factId === fact.id) : [];
       const excerpt = matches.length === 1 ? matches[0] : undefined;
@@ -150,8 +169,9 @@ const provenance = computed(() => proofView.value.facts.filter(f => f.proofRef |
       <div :id="prefix + '-evidence'" :hidden="activeTab !== 'evidence'"
         :role="versionDetail ? 'tabpanel' : undefined" :aria-labelledby="versionDetail ? prefix + '-tab-evidence' : undefined">
       <section class="host-fact-section host-requirements" aria-label="需求与结论依据">
-        <p v-if="!proofView.results.groups.length && !loadDetail" class="facts-empty">本版没有可逐项对照的结论与引文。报告中仍可能有相关回答。</p>
-        <ProofResults :results="proofView.results" :reader="reader" :version-detail="versionDetail" @trace="selectTab('graph',$event)" />
+        <p v-if="!publishedResults.groups.length && !loadDetail" class="facts-empty">本版没有可逐项对照的结论与引文。报告中仍可能有相关回答。</p>
+        <p v-if="citations.length" class="facts-empty">以下是报告原句及其出处；需求覆盖范围未知，未进行语义复核。</p>
+        <ProofResults :results="publishedResults" :reader="reader" :version-detail="versionDetail" @trace="selectTab('graph',$event)" />
         <details v-if="proofView.unresolved.length || issues?.unnamedCount > 0 || issues?.omitted > 0" class="requirement-issues proof-unresolved">
           <summary>
             <span>依据待核对或有限制<span v-if="proofView.unresolved.length && !issues?.omitted"> · {{ proofView.unresolved.length }} 项</span></span>

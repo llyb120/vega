@@ -111,6 +111,9 @@ export type HostReportPremise = {factId:string;claimId?:string};
 export type HostRequirementClaim = {factId:string;text:string;basedOn?:HostReportPremise[];citationState:"unlinked"|HostCitationState};
 export type HostRequirementAssertion={factId:string;claimId:string;text:string;surface:"line"|"table_cell";citationState:"unlinked"|"native_observation"|"tool_output";
   basedOn?:HostReportPremise[];proofRef?:string;evidenceText?:string;freshness?:"at_observation"|"current_state_unconfirmed"};
+/** Report-only provenance for an unchanged unknown requirement scope. */
+export type HostReportCitation=Omit<HostRequirementAssertion,"factId"|"citationState"|"proofRef"|"basedOn">&{
+  citationState:"native_observation"|"tool_output";proofRef:string};
 export type HostRequirementAssertions={items:HostRequirementAssertion[];omitted:number};
 export type HostCausalProcessResult = {kind:"running"}|{kind:"exit";code:number};
 export type HostCausalEndpoint = {id:string} | {unavailable:true};
