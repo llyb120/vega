@@ -3,8 +3,8 @@ import { computed, nextTick, ref, watch } from "vue";
 import { MAX_PRINCIPLE_ITEMS, mergePrinciples, principleIssue, principleLength } from "../../shared/work-principles";
 import Icon from "./Icon.vue";
 
-const props = defineProps({ modelValue: { type: Array, required: true }, disabled: Boolean });
-const emit = defineEmits(["update:modelValue"]);
+const props = defineProps({ modelValue: { type: Array, required: true }, disabled: Boolean, versions: Array, historyDisabled: Boolean });
+const emit = defineEmits(["update:modelValue", "history"]);
 const root = ref(null), preview = ref(false);
 const expanded = ref(props.modelValue.length === 1 ? props.modelValue[0].id : "");
 const removed = ref(null);
@@ -109,6 +109,7 @@ function undo() {
           <label>标题<input v-model="title" class="principle-title" @keydown.enter.prevent="!$event.isComposing && root?.querySelector('.rule-fields textarea')?.focus()" maxlength="80" :disabled="disabled" placeholder="例如，交付要求" /></label>
           <label>内容<textarea v-model="content" maxlength="8000" rows="4" :disabled="disabled" placeholder="例如，完成后说明改动范围、验证结果和仍需确认的事项。"></textarea></label>
           <div class="row-actions">
+            <button v-if="versions?.some(v => v.id === item.id)" type="button" class="ghost sm" :disabled="disabled || historyDisabled" @click="emit('history', item.id)">版本历史 · v{{ versions.find(v => v.id === item.id)?.active }}</button>
             <button type="button" class="ghost sm" :disabled="disabled || !i" @click="move(i, -1)"><Icon name="arrow-up" :size="14" />上移</button>
             <button type="button" class="ghost sm" :disabled="disabled || i === modelValue.length - 1" @click="move(i, 1)"><Icon name="arrow-up" class="down-arrow" :size="14" />下移</button>
             <button type="button" class="ghost sm remove" :disabled="disabled" @click="remove(i)"><Icon name="trash" :size="14" />删除</button>
@@ -143,6 +144,7 @@ function undo() {
 .rule-fields label { font-size: 12px; display: grid; gap: 5px; color: var(--text-2); }
 .rule-fields input, .rule-fields textarea { width: 100%; min-width: 0; font: inherit; font-size: 14px; font-weight: 400; background: var(--input-bg, var(--surface)); border: 1px solid var(--input-border, var(--border)); border-radius: 7px; padding: 8px 10px; color: var(--text); }
 .rule-fields textarea { min-height: 104px; resize: vertical; line-height: 1.65; }
+.row-actions { flex-wrap: wrap; }
 .row-actions button { min-height: 34px; padding-inline: 6px; }
 .down-arrow { transform: rotate(180deg); }
 .row-actions .remove, .issue { color: var(--danger); }

@@ -194,6 +194,9 @@ export async function gate(event: H3Event, path: string) {
   // 本人的密码本及个人工作原则：属于账号，不要求管理员权限。
   if (/^\/api\/me\/vault(?:\/|$)/.test(path)) return;
   if (path === "/api/me/work-principles" && ["GET", "POST"].includes(event.method)) return;
+  if (event.method === "GET" && (path === "/api/me/work-principles/team" || /^\/api\/me\/work-principles\/(history\/[A-Za-z0-9_-]{1,64}|team\/[a-f0-9-]{36})$/.test(path))) return;
+  if (event.method === "POST" && (["/api/me/work-principles/select","/api/me/work-principles/import","/api/me/work-principles/withdraw"].includes(path)
+    || (role === "operator" && path === "/api/me/work-principles/publish"))) return;
   // 每人自己的对外 MCP：任何已登录账号都能管理自己的配置，管不了别人的，也不因此获得管理权限。
   if (/^\/api\/me\/external-mcp(?:\/|$)/.test(path)) return;
   // 每人自己的工作区文件：非只读账号可读写，只读账号仅允许浏览、预览、下载与打包导出。
