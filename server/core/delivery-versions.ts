@@ -449,6 +449,7 @@ export async function removeDeliveryVersions(store: Store, task: Task, preserve:
     if (!row || row.task !== task.id) continue;
     for (const file of row.files || []) keys.add(file.blob);
     await store.remove(KIND, item.id);
+    await store.remove("matter-report-release",item.id);
   }
   // A newer snapshot may reuse the exact attachment blob of an older version.
   // A partial discard must not invalidate historical playback/download.

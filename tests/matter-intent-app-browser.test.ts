@@ -17,7 +17,7 @@ import eventsSubscribe from "../server/routes/api/events/subscribe.post";
 import apiHandler from "../server/routes/api/[...path]";
 import {browserFixtureResult} from "./browser-fixture-result";
 
-test("real App intent tab reads scoped P1 matter pages through H3, supports legacy, read-only and revocation",{
+test("real App matter workspace shows published revisions and active intentions across executions; H3 read-only, revocation and rework",{
  skip:process.env.VEGA_TEST_CHROME!=="1",timeout:240000,
 },async t=>{
  const root=process.cwd(),tmp=join(root,".tmp");await mkdir(tmp,{recursive:true});
@@ -129,10 +129,44 @@ test("real App intent tab reads scoped P1 matter pages through H3, supports lega
   const tail=await response.json() as any;assert.equal(response.status,200);all=all.concat(tail.tasks);cursor=tail.nextBefore;
  }
  assert.equal(all.at(-1).id,a);assert.equal(all.find((r:any)=>r.id===a).requirementHistory.at(-1).goal,rootGoal);
+ // Go through the real publication handler for each independent result and
+ // its same-family revision. The oldest member is not in /matter's first page.
+ const publish=async(taskId:string,articles:[string,string][])=>{
+   const session=await store.newSession({employeeId:bot.id,taskId,ownerId:owner.id,cwd:dir});
+   await employee.updateTask(taskId,t=>{t.status="running";t.workSession=session.id;t.plan=[{content:"发布调研产物",status:"in_progress"}];});
+   employee.busy.set(taskId,{session:session.id,computer:false});
+   try{for(const [label,text] of articles){const m=await store.append(session.id,{role:"assistant",model:"fixture/model",text});
+    const result=await employee.execute(taskId,{action:"progress",text:"已提交一份调查材料",stepOutput:{step:1,label,ref:m.seq}});
+    assert.ok(result.value?.stepOutput,JSON.stringify(result.value));}}
+   finally{employee.busy.delete(taskId);}
+ };
+ await publish(a,[["官网套餐清单","初版：套餐年付四十八元。"],["官网套餐清单","修订版：套餐年付四十二元。"]]);
+ await employee.updateTask(a,async t=>{
+   t.status="done";t.summary="结论：官网年付为四十二元。";t.deliverable="交付正文：年付四十二元，月付五元。";
+   const {saveDeliveryVersion}=await import("../server/core/delivery-versions");
+   const saved=await saveDeliveryVersion(store,bot.id,t,t.deliverable,"final",undefined,t.deliverable);assert(saved);
+   const profile=await employee.profile();await (employee as any).publishFinalDeliveryToChat(profile.chatSession||(await employee.chat(owner.id)).id,t,
+     {role:"assistant",delivery:true,conclusion:"success",text:t.summary,deliveryVersion:saved.version,tasks:[{id:a,title:"调研结论",status:"done"}]},false);
+ });
+ await publish(currentTask,[["模型使用指南","实际支持的模型列表及调用条件。"]]);
+ await employee.updateTask(waiting,t=>{t.waiting=pendingQuestion;});
  const before=(await store.all("SELECT id,data FROM objects WHERE kind=? ORDER BY id","matter:"+bot.id));
- const fixture={botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
- let reopened="";
+ const emptyBot=await post("/employees",{name:"首次事项 Bot",cwd:dir}),empty=await engine.employee.for(emptyBot.id);
+ const pagedBot=await post("/employees",{name:"分页事项 Bot",cwd:dir}),paged=await engine.employee.for(pagedBot.id);
+ for(let i=0;i<31;i++)await paged.execute("",{action:"add",kind:"todo",title:"目录事项-"+String(i).padStart(2,"0"),text:"独立事项"});
+ const fixture={emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
+ let reopened="",firstTask="";
  transition=async step=>{
+  if(step==="first"){
+    firstTask=(await empty.execute("",{action:"add",kind:"todo",title:"首个新事项",text:"第一次异步创建"})).value.id;
+    await empty.updateTask(firstTask,t=>{t.status="running";t.revision=0;t.requirementHistory=[version("最初生效目标",0,1)];});
+    await empty.emitChanged();return;
+  }
+  if(step==="intent-revised"){
+    await empty.updateTask(firstTask,t=>{t.revision=1;t.requirementHistory!.push(version("调整后的生效目标",1,2));});
+    await empty.emitChanged();return;
+  }
+  if(step==="intent-ended"){await empty.updateTask(firstTask,t=>{t.status="done";});await empty.emitChanged();return;}
   const close=async(id:string)=>employee.updateTask(id,t=>{t.status="done";t.finishedAt=t.createdAt+100;},{notify:false,schedule:false});
   if(step==="anchor"){
    await close(waiting);
@@ -150,7 +184,7 @@ test("real App intent tab reads scoped P1 matter pages through H3, supports lega
  const browser=process.env.VEGA_CHROME_PATH||"chromium",url=origin+"/.tmp/"+basename(dir)+"/index.html";
  const shotDir=process.env.VEGA_MATTER_SCREENSHOTS;
  if(shotDir)await mkdir(shotDir,{recursive:true});
- for(const [width,scenario] of [[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"]] as const){
+ for(const [width,scenario] of [[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const){
   const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
   assert.equal(output,"PASS",width+" "+scenario+": "+output);
  }

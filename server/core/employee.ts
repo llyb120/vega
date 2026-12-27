@@ -1,3 +1,4 @@
+import { indexMatterStep, indexMatterIntent, indexMatterReport } from "./matter-outcomes";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
 import { markHostDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { progressiveQueryEnabled, progressiveQueryProfile, activeQueryAssignment, type AdaptiveObservation, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
@@ -2681,7 +2682,7 @@ export class Employee {
     noticeId: string,
     build: (existing?: Message) => Message | null | undefined,
     wake: boolean,
-    notice?: { message: Message; broadcast: boolean },
+    notice?: { message: Message; broadcast: boolean; onSaved?:(message:Message)=>Promise<void> },
   ): Promise<boolean> {
     if (task.novaVerify?.groupId) return true;
     if (await routeSharedNotice(this, task, { role: "assistant", ...notice?.message, taskNoticeId: noticeId }, !!notice?.broadcast, async (session, ownQuote) => {
@@ -2690,6 +2691,7 @@ export class Employee {
         return next && { ...next, topicTaskId: task.id, ...(!ownQuote && { quote: undefined, replyToSeq: undefined }) };
       });
       if (!result) return;
+      await notice?.onSaved?.(result.row);
       if (!result.updated) this.store.afterCommit(() => this.runtime.message?.(this.employeeId, session, result.row));
       this.store.afterCommit(() => this.runtime.emit("message_end", result.row, session));
     })) {
@@ -2710,6 +2712,7 @@ export class Employee {
       });
       if (!result) return true;
       const { row: saved, updated } = result;
+      await notice?.onSaved?.(saved);
       if (!updated) this.store.afterCommit(() => this.runtime.message?.(this.employeeId, chatSession, saved));
       this.store.afterCommit(() => this.runtime.emit(saved.role === "user" ? "user" : "message_end", saved, chatSession));
     }
@@ -2756,6 +2759,8 @@ export class Employee {
     message: Message,
     wake: boolean,
   ): Promise<boolean> {
+    const eligible=!!task.matterId&&!task.group&&!task.rsi&&!task.silent&&!task.schedule&&!task.scheduleTemplateId&&!task.spawnedFromScheduleTemplateId&&!task.novaVerify;
+    const publish=async()=>{
     let posted: boolean;
     // Mark only genuine final host publications; never rewrite old stored receipts.
     if (task.status === "done" || isFinalDeliveryVersionStatus(message.deliveryVersion?.status)) message = markHostDeliveryTail(message);
@@ -2780,7 +2785,7 @@ export class Employee {
       }
     }
     if (useFamilyFinal) {
-      let settlingAdaptiveCard=false;
+      let settlingAdaptiveCard=false,indexed=false;
       const noticeId = deliveryFinalNoticeId(this.employeeId, task, message.deliveryVersion?.deliverableId,family);
       posted = await this.upsertNoticeToChat(
         chatSession,
@@ -2807,7 +2812,13 @@ export class Employee {
             taskNoticeId: noticeId,
           };
         },
-        wake, { message, broadcast: true },
+        wake, { message, broadcast: true, ...(eligible&&manifest&&!manifest.ownerOnly&&{onSaved:async(row:Message)=>{
+          // Neither a broadcast handled without recipients nor a no-op replay is
+          // a new publication. Bind the actual committed host row and its time.
+          const at=row.updatedAt??row.at;if(indexed||!at||!row.delivery||row.topicTaskId!==task.id||row.deliveryVersion?.id!==manifest.id)return;
+          await indexMatterReport(this.store,this.employeeId,(await this.profile()).ownerId,task,manifest.id,at,row.text||"");
+          indexed=true;
+        }}) },
       );
       // The in-place final update is a new conclusion, not a second message or a replay of work.
       // The provisional row was deliberately excluded from employee triggers.
@@ -2821,6 +2832,8 @@ export class Employee {
     await this.syncDeliveryHistoryOnSettle(chatSession, task, message.deliveryVersion?.deliverableId,family);
     if(family)await this.syncDeliveryHistoryOnSettle(chatSession,task,message.deliveryVersion?.deliverableId);
     return posted;
+    };
+    return eligible?this.store.transaction(publish):publish();
   }
   /** The employee owning a task, if any. */
   async forTask(id: string): Promise<Employee | undefined> {
@@ -4482,6 +4495,8 @@ export class Employee {
         if(!task.matterId){await ensureTaskMatter(this.store,this.employeeId,(await this.profile()).ownerId,task);after=JSON.stringify(task);}
         changed = true;
         await this.store.putEmployeeTask(this.employeeId, task.id, !ended(task.status), task.createdAt || Date.now(), after, taskMetaOf(task));
+        if(task.matterId&&(task.requirementHistory?.length||task.status==="waiting"||task.status==="approval"))
+          await indexMatterIntent(this.store,this.employeeId,undefined,task,JSON.parse(before));
         const statusChanged = task.status !== prevStatus;
         if (statusChanged && ["done", "failed", "waiting", "approval"].includes(task.status)) {
           noticeTransition = { task: { ...task }, prevStatus };
@@ -6296,6 +6311,7 @@ export class Employee {
                 at: outputAt,
               }));
             }
+            await indexMatterStep(this.store,this.employeeId,ownerId,t,outputs.at(-1)!);
             stagedCommitted = true;
           }
           const previewHint = previewRef

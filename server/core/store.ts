@@ -998,6 +998,33 @@ export class Store {
     const r = await this.one("SELECT data FROM objects WHERE kind=? AND id=?", kind, key);
     return r ? JSON.parse(r.data) : undefined;
   }
+  /** Only the fields used for a matter projection. Never return large report
+   * drafts, transcripts, plans or receipts when a short feed page was requested. */
+  async matterTasksByIds(ids:string[],kinds:readonly string[]=[]){
+    const keys=[...new Set(ids)],out=new Map<string,{employee:string;task:any}>();if(!keys.length)return out;
+    const fields=["id","matterId","creatorId","createdAt","status","group","schedule","silent","scheduleTemplateId","spawnedFromScheduleTemplateId","rsi","novaVerify"];
+    if(kinds.includes("step"))fields.push("stepOutputs");
+    if(kinds.includes("report"))fields.push("owner");
+    if(kinds.some(k=>k!=="step"))fields.push("deliveryVersions","revision");
+    if(kinds.includes("intent"))fields.push("requirementHistory","supplementPending");
+    if(kinds.includes("decision"))fields.push("waiting","approval","attentionSeq");
+    const shape="JSON_OBJECT("+fields.map(f=>"'"+f+"',JSON_EXTRACT(data,'$."+f+"')").join(",")+")";
+    const rows=await this.all("SELECT id,employee,"+shape+" AS doc FROM employee_tasks WHERE id IN ("+keys.map(()=>"?").join(",")+")",...keys);
+    for(const r of rows)out.set(r.id,{employee:r.employee,task:typeof r.doc==="string"?JSON.parse(r.doc):r.doc});
+    return out;
+  }
+  /** Tiny authenticated delivery bindings; never load long report bodies when
+   * listing a page of publication pointers. */
+  async matterReportRefs(ids:string[]){
+    const found=new Map<string,{employee:string;task:string;owner:string;session:string;groupId?:string;frame?:string;generation?:string}>();
+    const unique=[...new Set(ids)];if(!unique.length)return found;
+    const fields=["employee","task","owner","session","frame","generation","group"];
+    const rows=await this.all("SELECT id,"+fields.map(f=>this.json("$."+f)+" AS "+(f==="group"?"groupId":f)).join(",")+
+      " FROM objects WHERE kind=? AND id IN ("+unique.map(()=>"?").join(",")+")","delivery-version",...unique);
+    for(const r of rows)found.set(r.id,{employee:r.employee,task:r.task,owner:r.owner,session:r.session,
+      groupId:r.groupId??undefined,frame:r.frame??undefined,generation:r.generation??undefined});
+    return found;
+  }
   async objectsByIds<T = any>(kind: string, ids: readonly string[]): Promise<Map<string, T>> {
     const unique = [...new Set(ids.filter(Boolean))];
     const out = new Map<string, T>();
