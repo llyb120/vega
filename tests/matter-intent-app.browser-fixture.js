@@ -76,8 +76,21 @@ async function choose(id){if(selector().value!==id){selector().value=id;selector
   button(li,"查看原文").click();await wait(()=>contents().includes("修订版：套餐年付四十二元。"),"exact current source");
   button(panel(),"上一版").click();await wait(()=>contents().includes("初版：套餐年付四十八元。")&&!contents().includes("修订版：套餐年付四十二元。"),"exact previous revision");
   button(panel(),"返回时间线").click();await nextTick();
-  const report=[...panel().querySelectorAll("li")].find(i=>i.textContent.includes("结论：官网年付为四十二元。"));check(report,"frozen conclusion missing");
-  button(report,"查看原文").click();await wait(()=>contents().includes("交付正文：年付四十二元，月付五元。"),"exact frozen report body");button(panel(),"返回时间线").click();await nextTick();
+  const twins=()=>[...panel().querySelectorAll("li")].filter(i=>i.textContent.includes("结论：官网年付为四十二元。"));
+  check(twins().length===2,"two separately published same-matter conclusions required");
+  const proofCalls=()=>requests.filter(r=>r.path.endsWith("/proof")).length;
+  const start=proofCalls();
+  check(!button(twins()[0],"结论依据")&&twins()[0].textContent.includes("本版没有可直接对应这句话的依据。"),"unsupported sibling borrowed older evidence or requires an empty click");
+  check(proofCalls()===start,"missing source searched other reports");
+  button(twins()[1],"结论依据").click();await wait(()=>panel().querySelector("dialog[open]"),"original version did not open exact original note");
+  if(scenario==="readonly"||scenario==="revoke"){
+   await wait(()=>contents().includes("当前无权查看")||contents().includes("没有可显示"),"shared excerpt requires existing underlying ACL");
+   check(!contents().includes("Current annual price: 42 CNY."),"creator-only excerpt leaked");
+  }else await wait(()=>contents().includes("Current annual price: 42 CNY."),"exact original excerpt not delivered");
+  check(proofCalls()===start+1,"expected only one source read for one clicked bound conclusion");
+  if(scenario==="source"){geometry();result.textContent="PASS";return;}
+  button(panel(),"关闭").click();await nextTick();
+  button(twins()[1],"查看原文").click();await wait(()=>contents().includes("交付正文：年付四十二元，月付五元。"),"exact frozen report body");button(panel(),"返回时间线").click();await nextTick();
   if(scenario==="readonly"||scenario==="revoke"){check(!contents().includes(fixture.privateMarker)&&!contents().includes(fixture.pendingQuestion),"private outcome leaked");}
   else check(contents().includes(fixture.pendingQuestion),"actual pending decision missing");
   button(panel(),"意图").click();await wait(()=>contents().includes(fixture.currentGoal),"current intent");

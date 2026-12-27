@@ -141,13 +141,35 @@ test("real App matter workspace shows published revisions and active intentions 
    finally{employee.busy.delete(taskId);}
  };
  await publish(a,[["官网套餐清单","初版：套餐年付四十八元。"],["官网套餐清单","修订版：套餐年付四十二元。"]]);
- await employee.updateTask(a,async t=>{
-   t.status="done";t.summary="结论：官网年付为四十二元。";t.deliverable="交付正文：年付四十二元，月付五元。";
-   const {saveDeliveryVersion}=await import("../server/core/delivery-versions");
-   const saved=await saveDeliveryVersion(store,bot.id,t,t.deliverable,"final",undefined,t.deliverable);assert(saved);
-   const profile=await employee.profile();await (employee as any).publishFinalDeliveryToChat(profile.chatSession||(await employee.chat(owner.id)).id,t,
-     {role:"assistant",delivery:true,conclusion:"success",text:t.summary,deliveryVersion:saved.version,tasks:[{id:a,title:"调研结论",status:"done"}]},false);
- });
+ // Same matter and wording; A has an actual source, B merely repeats the
+ // conclusion. Never treat B's missing receipt as support from A.
+ const sameSummary="结论：官网年付为四十二元。",rawQuote="Current annual price: 42 CNY.";
+ const unproven=await retry();
+ const {buildHostProofSummary}=await import("../server/core/host-proof"),{partialDigest}=await import("../server/core/partial-delivery");
+ const {emptyHostRequirementCounts}=await import("../shared/host-delivery-proof"),{Redactor}=await import("../server/core/util");
+ const {saveDeliveryVersion}=await import("../server/core/delivery-versions");
+ for(const [taskId,has] of [[a,true],[unproven,false]] as const){
+   const root=await store.newSession({employeeId:bot.id,taskId,ownerId:owner.id,cwd:dir});
+   await employee.updateTask(taskId,async t=>{
+     t.status="done";t.summary=sameSummary;t.workSession=root.id;t.supplementPending=undefined;
+     const text=sameSummary+"\n\n"+(has?"交付正文：年付四十二元，月付五元。":"未收集到本次查询的出处。");t.deliverable=text;
+     let proof;
+     if(has){
+       const call={id:"budget-source",name:"read",arguments:{path:"/fixture/price.txt"}};
+       await store.append(root.id,{role:"assistant",calls:[call]});
+       const row=await store.append(root.id,{role:"tool",callId:call.id,name:call.name,text:"1|"+rawQuote});
+       const ref="main#"+row.seq,counts=emptyHostRequirementCounts();counts.observed=1;
+       proof=await buildHostProofSummary(store,root,t,{disposition:"host_checked",bodyDigest:partialDigest(text),reportBody:text,
+        requirements:{scope:"registered",requiredCount:1,counts,revision:t.revision||0,digest:partialDigest("annual"),facts:[{id:"price",requirementId:"price",state:"observed",label:"年付",evidenceState:"linked"}]},
+        reportEvidence:{price:[ref]},reportEvidenceKinds:{price:{[ref]:"native_observation"}},
+        reportAssertions:[{id:"price",claim:sameSummary,kind:"native_observation",pointer:{ref,format:"read",start:0,chars:rawQuote.length,digest:partialDigest(rawQuote)}}],
+        sources:[{session:root,rows:await store.messages(root.id),after:0}],proofs:[{ref,tool:"read",ok:true,result:row.text!}]},new Redactor(),new AbortController().signal);assert(proof);
+     }
+     const saved=await saveDeliveryVersion(store,bot.id,t,text,proof?"host_checked":"final",undefined,text,undefined,false,undefined,undefined,undefined,proof);assert(saved);
+     const profile=await employee.profile();await (employee as any).publishFinalDeliveryToChat(profile.chatSession||(await employee.chat(owner.id)).id,t,
+       {role:"assistant",delivery:true,conclusion:"success",text:sameSummary,deliveryVersion:saved.version,tasks:[{id:taskId,title:"调研结论",status:"done"}]},false);
+   });
+ }
  await publish(currentTask,[["模型使用指南","实际支持的模型列表及调用条件。"]]);
  await employee.updateTask(waiting,t=>{t.waiting=pendingQuestion;});
  const before=(await store.all("SELECT id,data FROM objects WHERE kind=? ORDER BY id","matter:"+bot.id));
@@ -181,13 +203,17 @@ test("real App matter workspace shows published revisions and active intentions 
  };
  revoke=async()=>{headers=ownerHeaders;await post(botPath+"/sharing",{userId:member.id,access:"revoked"});};
  await writeFile(join(dir,"index.html"),'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><div id="app"></div><output id="result" style="position:fixed;left:-9999px">pending</output><script>window.__matterFixture='+JSON.stringify(fixture).replace(/</g,"\\u003c")+'</script><script type="module" src="/tests/matter-intent-app.browser-fixture.js"></script>');
+ // Reading a conclusion may use the selected version and one scoped
+ // evidence slice; never pay for an LLM to reinterpret a timeline.
+ const provider=t.mock.method(engine.providers,"chat",async()=>{throw Error("read-only matter view invoked an LLM");});
  const browser=process.env.VEGA_CHROME_PATH||"chromium",url=origin+"/.tmp/"+basename(dir)+"/index.html";
  const shotDir=process.env.VEGA_MATTER_SCREENSHOTS;
  if(shotDir)await mkdir(shotDir,{recursive:true});
- for(const [width,scenario] of [[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const){
+ for(const [width,scenario] of [[390,"source"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const){
   const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
   assert.equal(output,"PASS",width+" "+scenario+": "+output);
  }
+ assert.equal(provider.mock.callCount(),0);
  assert.deepEqual(await store.all("SELECT id,data FROM objects WHERE kind=? ORDER BY id","matter:"+bot.id),before,"Intent viewing must not mutate matter registry");
  assert.equal((await employee.findTask(legacyId))!.matterId,undefined,"old singleton must remain unregistered");
 });

@@ -1,18 +1,21 @@
 <script setup vapor>
-import {computed,nextTick,onBeforeUnmount,ref,shallowRef,useId,watch} from "vue";
+import {computed,nextTick,onBeforeUnmount,onMounted,ref,shallowRef,useId,watch} from "vue";
 import MessageText from "./MessageText.vue";
-import {reportReadingModel,readingView,exactSourceExcerpt} from "./report-reading.js";
+import {reportReadingModel,readingView,publishedSummaryItem,exactSourceExcerpt} from "./report-reading.js";
 import {deliveryVersionPath} from "./export-meta.js";
 
-const props=defineProps({text:String,detail:Object,versionId:String,employeeId:String,taskId:String,groupId:String,api:Function,archiveBase:String,verificationMedia:Array,annotateImage:Function});
+const props=defineProps({text:String,summary:String,detail:Object,versionId:String,employeeId:String,taskId:String,groupId:String,api:Function,archiveBase:String,verificationMedia:Array,annotateImage:Function});
 const projection=computed(()=>reportReadingModel(props.detail,props.versionId));
 const view=computed(()=>readingView(projection.value,props.text));
+const summaryItem=computed(()=>publishedSummaryItem(projection.value,props.summary));
+const summaryButton=ref(null);
+onMounted(()=>{if(props.summary&&(summaryItem.value?.note||summaryItem.value?.bases.length))void openItem(summaryItem.value,summaryButton.value);});
 const dialog=ref(null),selected=shallowRef(null),analysisNote=shallowRef(null),quote=ref(""),busy=ref(false),error=ref(""),preface=useId();
 const identicalPremise=computed(()=>!!quote.value&&selected.value?.bases.find(b=>b.note===analysisNote.value&&b.text===quote.value));
 let abort,focusBack;
 function resetSource(){abort?.abort();abort=undefined;analysisNote.value=null;quote.value="";busy.value=false;error.value="";}
 function clear(){resetSource();selected.value=null;if(dialog.value?.open)dialog.value.close();focusBack?.isConnected&&focusBack.focus?.({preventScroll:true});focusBack=undefined;}
-watch([view,()=>props.versionId,()=>props.taskId,()=>props.employeeId,()=>props.groupId,()=>props.api],clear,{flush:"sync"});
+watch([view,summaryItem,()=>props.versionId,()=>props.taskId,()=>props.employeeId,()=>props.groupId,()=>props.api],clear,{flush:"sync"});
 onBeforeUnmount(clear);
 async function inspect(note){
   resetSource();analysisNote.value=note;
@@ -28,7 +31,10 @@ async function inspect(note){
   finally{if(c===abort)busy.value=false;}
 }
 async function open(index,button,initialNumber){
-  const item=view.value?.items[index];if(!item)return;
+  return openItem(view.value?.items[index],button,initialNumber);
+}
+async function openItem(item,button,initialNumber){
+  if(!item)return;
   resetSource();selected.value=item;focusBack=button;
   await nextTick();if(selected.value!==item)return;
   if(!dialog.value?.open)dialog.value?.showModal?.();
@@ -38,8 +44,12 @@ async function open(index,button,initialNumber){
 </script>
 <template>
   <div class="report-reading">
-    <MessageText :text="text" report :reading-marks="view?.marks" :archive-base="archiveBase" :verification-media="verificationMedia" :annotate-image="annotateImage" @reading-note="open" />
-    <details v-if="view?.sources.length" class="reading-bibliography">
+    <template v-if="summary">
+      <button v-if="summaryItem?.note||summaryItem?.bases.length" ref="summaryButton" type="button" class="matter-citation" @click="openItem(summaryItem,$event.currentTarget)">{{summaryItem.note ? ('['+summaryItem.note.n+'] '+summaryItem.note.kind) : '查看推断依据'}}</button>
+      <small v-else class="summary-gap">{{summaryItem?.gap || '本版没有可直接对应这句话的依据。'}}</small>
+    </template>
+    <MessageText v-else :text="text" report :reading-marks="view?.marks" :archive-base="archiveBase" :verification-media="verificationMedia" :annotate-image="annotateImage" @reading-note="open" />
+    <details v-if="!summary && view?.sources.length" class="reading-bibliography">
       <summary><span>参考依据</span><span class="bib-count">{{view.sources.length}} 条依据</span></summary>
       <ol><li v-for="s in view.sources" :key="s.n"><button type="button" @click="open(s.idx,$event.currentTarget,s.n)"><span class="bib-number">[{{s.n}}]</span><span><small>报告原句 · 出处类型：{{s.kind}}</small>{{s.text}}</span></button></li></ol>
     </details>
@@ -72,6 +82,7 @@ async function open(index,button,initialNumber){
   </div>
 </template>
 <style scoped>
+.matter-citation{border:0;background:transparent;color:var(--accent-text);padding:3px 0}.summary-gap{color:var(--muted)}
 .report-reading{min-width:0;max-width:100%;overflow-wrap:anywhere}
 .report-reading :deep(.report-note){display:inline-flex;vertical-align:super;align-items:center;justify-content:center;min-height:20px;min-width:20px;padding:0 .18em;margin-inline:.15em;border:none;border-radius:.3em;color:var(--accent,#345bc4);background:var(--accent-softer,#edf2ff);font:600 max(.78em,11px)/1.15 system-ui;cursor:pointer}
 .report-reading :deep(.report-note-label){padding:0 .45em;font-size:max(.78em,11px)}
