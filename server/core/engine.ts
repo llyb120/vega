@@ -17,6 +17,7 @@ import { renderModelText, usesModelText as sessionUsesModelText } from "./model-
 import { TaskAdvisors, MissingAdviserConfiguration, adviserModels, type AdvisorRole } from "./task-advisors";
 import { CodingAdviserGate, codingAdviserScope, hasCodingDesign, savedCodingDesign } from "./coding-adviser-gate";
 import { MAIN_OWNS_CODING, AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES } from "./async-coordinator";
+import { completionAssociationFrame, completionCitationCandidate, COMPLETION_SOURCE_HINT } from "./completion-association-hint";
 import { COMPLETION_ASSOCIATION_GUIDE } from "./coverage-submission";
 import { AbortableSlotQueue } from "./slot-queue";
 import { cloudFor, cloudEnabled } from "./cloud";
@@ -3250,6 +3251,7 @@ export class Engine {
         }
       };
       let cachedAssigned: Task | undefined;
+      let pendingCitationBoundary: {frame:string;receiptSeq:number}|undefined, lastCitationFrame: string|undefined;
       let alignmentState: number | "off" | undefined;
       let queryState = "", queryBatches = 0, queryNudged = false;
       let queryEnabledLast = false;
@@ -3827,6 +3829,12 @@ export class Engine {
             else adaptiveOpening=[adaptiveOpening,hint].filter(Boolean).join("\n");
           }
         }
+        const citationFrame = completionAssociationFrame(session,assigned,employeeProfile,historyGeneration,codingGate?.isCurrentCodingTask(assigned));
+        const tail = canonicalView.at(-1);
+        const citationHint = pendingCitationBoundary && pendingCitationBoundary.frame===citationFrame &&
+          tail?.role==="tool" && tail.seq===pendingCitationBoundary.receiptSeq
+          ? {...pendingCitationBoundary,text:COMPLETION_SOURCE_HINT} : undefined;
+        pendingCitationBoundary=undefined;
         const combinedPhaseNotice = [phaseNotice, alignmentHint, activeBgNotice, queryHint].filter(Boolean).join("\n");
         let initialCanonicalView: Message[] | undefined = canonicalView;
         let nativeFallback = false;
@@ -3894,7 +3902,8 @@ export class Engine {
           const extraAdaptive = !phaseNoticeSent ? adaptiveHint : "";
           const combinedNotice = [extraNotice, notice].filter(Boolean).join("\n");
           const prepared = await prepareView();
-          const rows = await this.providers.dynamicPromptPersisted(this.store, dynamicKey, prepared, dynamic, combinedNotice, tools!.catalogForView(prepared), sections, employeeProfile ? { frozen: session!.frozenPrinciples!, current: effectivePrinciples } : undefined, dispatchPolicy, adaptiveOpening, extraAdaptive);
+          const rows = await this.providers.dynamicPromptPersisted(this.store, dynamicKey, prepared, dynamic, combinedNotice, tools!.catalogForView(prepared), sections, employeeProfile ? { frozen: session!.frozenPrinciples!, current: effectivePrinciples } : undefined, dispatchPolicy, adaptiveOpening, extraAdaptive, citationHint);
+          if (citationHint) lastCitationFrame=citationHint.frame;
           if (extraNotice || extraAdaptive) phaseNoticeSent = true;
           if (session!.employeeId) for (const row of rows) {
             if (row.runtime !== "dynamic") continue;
@@ -4695,12 +4704,15 @@ export class Engine {
         if (codingReview && calls.at(-1)?.name === "task_complete") {
           outcomes[outcomes.length - 1].codingAdvice = codingReview.codingAdvice; // the real task_complete remains subject to the normal audit
         }
-        const stop = await this.appendOutcomes(key, calls, outcomes, emit, redact, settled, phaseMeta, session,
-          { generation: historyGeneration });
+        const {stop, citationBoundarySeq} = await this.appendOutcomes(key, calls, outcomes, emit, redact, settled, phaseMeta, session,
+          { generation: historyGeneration }, !!citationFrame && lastCitationFrame!==citationFrame &&
+            !codingGate?.isCurrentCodingTask(assigned));
         if (!await tools.context.retirementUnchanged(historyGeneration)) {
           if (await refreshDm()) continue;
           throw Error("任务上下文已清理，保留已发生操作的原始回执；不会重放");
         }
+        if (!stop && citationBoundarySeq && citationFrame)
+          pendingCitationBoundary={frame:citationFrame,receiptSeq:citationBoundarySeq};
         if (!stop && adaptiveFrame) adaptive?.record(adaptiveFrame,outcomes);
         const awaitExpertEvent = !stop && !!coordinator && !outcomes.some(o=>o.error) && outcomes.some(o=>o.awaitCoordinator);
         const waitForPhase = !stop && coordinator?.launch(
@@ -6260,8 +6272,9 @@ export class Engine {
     phaseMeta: Map<number, NonNullable<Message["agentPhase"]>>,
     session: Session,
     historyFence?: { generation?: string },
+    inspectCitation = false,
   ) {
-    if (!outcomes.length) return false;
+    if (!outcomes.length) return {stop:false,citationBoundarySeq:undefined};
     const defaultPhase = this.active.get(key)?.phase;
     // Archive any oversized outputs outside the DB transaction so file I/O never holds the write lock.
     const rows = await Promise.all(
@@ -6272,11 +6285,10 @@ export class Engine {
     if (rows.length > 1 && session.taskId && session.asyncCoordinator) {
       for (const row of rows) if (isWorkReceipt(row)) row.batchReceiptV1 = session.phaseRole ? "phase" : "main";
     }
-    await this.store.transaction(async () => {
+    const committed = await this.store.transaction(async () => {
       const stale = historyFence && (await retiredContext(this.store, key))?.generation !== historyFence.generation;
       if (stale) for (const row of rows) row.retiredContextReceipt = true;
-      if (rows.length === 1) await this.store.append(key, rows[0]);
-      else await this.store.appendMany(key, rows);
+      return rows.length === 1 ? [await this.store.append(key, rows[0])] : await this.store.appendMany(key, rows);
     });
     const context = this.active.get(key)?.context;
     if (context) this.budget(key, context, emit);
@@ -6288,7 +6300,8 @@ export class Engine {
         emit("tool_end", { call: calls[i], outcome: publicResult });
       }
     }
-    return stop;
+    const candidate = inspectCitation && !stop && committed.some((row,i)=>completionCitationCandidate(row,calls[i],outcomes[i]));
+    return {stop,citationBoundarySeq:candidate ? committed.at(-1)?.seq : undefined};
   }
   async launch(key: string, input: Message) {
     return await new Promise<void>((yes, no) => {

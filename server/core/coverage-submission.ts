@@ -8,7 +8,7 @@ export const FINAL_PREMISE_LIMIT=4;
 /** Dynamic delivery guidance only: never add to the frozen system prefix or
  * make optional associations a reason to acquire more observations. */
 export const COMPLETION_ASSOCIATION_GUIDE=
-  '本次 task_complete.coverage 优先同时记录已登记各项的实际结论：[{id:"<实际登记ID>",claim:"<本版 summary 或正文逐字完整短句>",ref:"<已有原始ref>",evidence:"<同回执连续原文>"}]（仅格式示例）。同批回执各有编号，逐条使用原文所在回执的 main#序号 或专家 observations.ref，勿共用批首编号。同一回执可供多个结论，各填自己的真实原文。claim逐字保留完整结论（含否定、条件、单位），优先单独成行或完整表格单元，不超过320字。read 原文不含行号前缀。未确认也可填报告中的未确认句子，无确切来源不要填ref/evidence。没有登记项但有明确独立问题且当前派单有唯一安全原文短句时，可用requirementQuote随本次提交软登记；不是用户全集。若结论由本次其他已有直接来源的结论推得，可在该条 basedOn 逐字列出这些 claim（1–4 条）。无登记项且只标报告出处时，可用自定名称配对现有来源，不计入覆盖率；链接另列。没有适用项则省略，不为此新增调用、补证或重试。';
+  '已有实际出处时，在同一次 task_complete.coverage 配对本版关键结论与对应原文。已有登记项用原 id；未登记也可自定 id 仅标出处，不计入覆盖率：[{id:"<登记ID或自定ID>",claim:"<本版 summary 或正文逐字完整短句>",ref:"<已有原始ref>",evidence:"<同回执连续原文>"}]（仅格式示例）。同批回执各有编号，逐条使用原文所在回执的 main#序号 或专家 observations.ref，勿共用批首编号。同一回执可供多个结论，各填自己的真实原文。claim逐字保留完整结论（含否定、条件、单位），优先唯一可见的纯文本完整句或表格单元（无内联代码或链接），不超过320字。read 原文不含行号前缀。未确认也可填报告中的未确认句子，无确切来源不要填ref/evidence。没有登记项但有明确独立问题且当前派单有唯一安全原文短句时，可用requirementQuote随本次提交软登记；不是用户全集。若结论由本次其他已有直接来源的结论推得，可在该条 basedOn 逐字列出这些 claim（1–4 条）。保留用户指定的链接、代码和格式；没有适用原句则省略，不为此新增调用、补证或重试。';
 
 const REF=/^(?:main|[a-f0-9]{32})#[1-9]\d*$/;
 const keys=new Set(["id","ref","evidence","claim","requirementQuote","outcome","basedOn"]);

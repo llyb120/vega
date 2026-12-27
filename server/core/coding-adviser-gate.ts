@@ -688,6 +688,11 @@ export class CodingAdviserGate {
     private checkout?: (paths: string[]) => Promise<string | undefined>,
     private preflight?: (task: Task) => Promise<string | undefined>) {}
   private lastPreflight?: string;
+  /** The classification already used by this gate. Do not reload state, run
+   * an adviser or promote a task just to decide whether to offer an optional writing hint. */
+  isCurrentCodingTask(task?: Task) {
+    return !!task && isCodingTask(this.state, task);
+  }
   // Compaction/history limits must not turn a prior chat turn into the source of truth.
   missingWorkerDesign(view: readonly Message[]) {
     const s=this.state;
