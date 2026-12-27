@@ -1511,7 +1511,7 @@ export class Engine {
   async discoverProviderModels(id: string, provider: Obj, userId?: string): Promise<Obj> {
     const result = await discoverAndRefreshProviderNames(this.store, this.catalog, id, provider,
       userId ? { model: "", provider: {} } : await this.systemConfig(), userId);
-    if (!result.updatedNames) return result;
+    if (!result.updatedNames && !result.updatedLimits) return result;
     if (userId) {
       this.userConfigVersions.set(userId, (this.userConfigVersions.get(userId) || 0) + 1);
       this.effectiveConfigCache.delete(userId);

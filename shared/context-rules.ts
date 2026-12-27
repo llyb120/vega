@@ -1,3 +1,4 @@
+import { outputTokens } from "./output-limit";
 export type ContextRule = { keyword: string; context: number };
 export type ContextRuleDraft = { keyword: string; context: string };
 
@@ -54,7 +55,7 @@ export function serializeContextRules(rules: ContextRuleDraft[]): ContextRule[] 
 // 自动目录中的窗口不是手动覆盖；只标记来源，不改写原始窗口。
 export function catalogContextModels(models: Record<string, any> = {}): Record<string, any> {
   return Object.fromEntries(Object.entries(models).map(([id, model]) => [id, {
-    ...model, contextSource: "catalog",
+    ...model, contextSource: model.contextSource ?? "catalog",
     ...(model.limit?.output && !model.outputSource ? { outputSource: "catalog" } : {}),
   }]));
 }
@@ -63,14 +64,15 @@ export function modelContext(provider: { contextRules?: unknown }, id: string, m
   const rules = validateContextRules(provider.contextRules);
   // 旧配置未记录来源时按手填保留，避免覆盖已有显式窗口。
   const explicit = model.contextSource !== "catalog" && (model.limit?.context || model.contextWindow);
-  if (explicit) return { context: explicit as number, source: "manual", keyword: undefined };
+  const withinChannel = (n: number) => Math.min(n, outputTokens(model.providerContextCap) ?? Infinity);
+  if (explicit) return { context: withinChannel(explicit as number), source: "manual", keyword: undefined };
   const name = String(model.name || "").toLowerCase(), key = id.toLowerCase();
   const rule = rules.find(({ keyword }) => {
     const word = keyword.toLowerCase();
     return key.includes(word) || name.includes(word);
   });
   return {
-    context: (rule?.context || model.limit?.context || model.contextWindow || 200000) as number,
+    context: withinChannel(rule?.context || model.limit?.context || model.contextWindow || 200000),
     source: rule ? "rule" : "catalog",
     keyword: rule?.keyword,
   };

@@ -1,3 +1,4 @@
+import { applyObservedLimits, type LimitObservation } from "../../shared/directory-limits";
 import { isDeepStrictEqual } from "node:util";
 import { type Catalog, type ProviderCatalogScope } from "./catalog";
 import { type Config, mergeSecrets, modelEntries, resolveHeaders } from "./config";
@@ -24,8 +25,8 @@ function sameDirectory(catalog: Catalog, a: Obj, b: Obj, scope?: ProviderCatalog
     && catalog.identity(normalize(a), scope) === catalog.identity(normalize(b), scope);
 }
 
-/** Write only names on already configured, unambiguous model rows, preserving nested IDs and storage shape. */
-export function refreshStoredModelNames(provider: Obj, observed: Record<string, string>): number {
+/** Write only observed names and capacities on existing unambiguous rows, preserving storage shape. */
+function refreshStoredDirectory(provider: Obj, observed: Record<string, string>, limits: Record<string, LimitObservation>) {
   const targets = new Map<string, Obj[]>();
   const walk = (models: Obj, prefix = "") => {
     for (const [key, row] of Object.entries(models || {})) {
@@ -38,16 +39,26 @@ export function refreshStoredModelNames(provider: Obj, observed: Record<string, 
     }
   };
   walk(provider.models);
-  let changed = 0;
+  let updatedNames = 0, updatedLimits = 0;
   for (const [id, rows] of targets) {
     // An old config can contain the same path both nested and flat; don't rewrite ambiguous records.
     if (rows.length !== 1) continue;
     const row = rows[0], next = syncCatalogName(row, row, observedName(observed, id));
-    if (row === next || isDeepStrictEqual(row, next)) continue;
-    row.name = next.name; row.nameSource = next.nameSource; row.catalogName = next.catalogName;
-    changed++;
+    if (!isDeepStrictEqual(row, next)) {
+      row.name = next.name; row.nameSource = next.nameSource; row.catalogName = next.catalogName;
+      updatedNames++;
+    }
+    const observation = Object.hasOwn(limits, id) ? limits[id] : undefined;
+    if (!observation) continue;
+    const updated = { ...row };
+    applyObservedLimits(updated, row, observation);
+    if (!isDeepStrictEqual(row, updated)) {
+      for (const k of Object.keys(row)) if (!Object.hasOwn(updated, k)) delete row[k];
+      Object.assign(row, updated);
+      updatedLimits++;
+    }
   }
-  return changed;
+  return { updatedNames, updatedLimits };
 }
 
 export async function discoverAndRefreshProviderNames(
@@ -71,19 +82,32 @@ export async function discoverAndRefreshProviderNames(
   const same = reference && sameDirectory(catalog, submitted, reference, scope);
   // Use the stored connection's exact cache identity (legacy/default option shape can differ
   // from the editor) so the next scene-model read immediately sees the newly fetched names.
-  const result = await catalog.discoverModels(same ? { ...reference, models: submitted.models } : submitted, scope);
-  if (!same) return { ...result, nameRefresh: "draft", updatedNames: 0 };
+  // Only storage, never submitted editor rows, can supply retained ceiling or
+  // directory provenance. Unsaved manual preferences remain in the editor.
+  const discoveryProvider = same ? reference : { ...submitted, models: Object.fromEntries(
+    Object.entries(modelEntries(submitted.models)).map(([modelId, row]) => {
+      const clean = structuredClone(row);
+      for (const key of ["directoryLimits", "channelLimits", "providerOutputCap", "providerContextCap", "catalogOutput", "outputBudget"]) delete clean[key];
+      for (const field of ["context", "output"]) if (clean[field + "Source"] === "catalog") {
+        if (clean.limit) delete clean.limit[field];
+        delete clean[field === "context" ? "contextWindow" : "maxOutputTokens"];
+      }
+      return [modelId, clean];
+    }),
+  ) };
+  const result = await catalog.discoverModels(discoveryProvider, scope);
+  if (!same) return { ...result, nameRefresh: "draft", updatedNames: 0, updatedLimits: 0 };
   // The network request is outside the lock. Re-read inside the serialized transaction; do not
   // overwrite a provider changed or deleted on another tab while the directory was in flight.
   const committed = await store.transaction(async () => {
     const latest = await readStored();
-    if (!Object.hasOwn(latest.provider || {}, id) || !isDeepStrictEqual(latest.provider[id], saved)) return -1;
-    const count = refreshStoredModelNames(latest.provider[id], result.observedNames || {});
-    if (count) {
+    if (!Object.hasOwn(latest.provider || {}, id) || !isDeepStrictEqual(latest.provider[id], saved)) return undefined;
+    const count = refreshStoredDirectory(latest.provider[id], result.observedNames || {}, result.observedLimits || {});
+    if (count.updatedNames || count.updatedLimits) {
       if (userId) await store.setUserConfigRaw(userId, JSON.stringify({ ...latest, updatedAt: Date.now() }));
       else await store.put("config", latest);
     }
     return count;
   });
-  return { ...result, nameRefresh: committed < 0 ? "draft" : "saved", updatedNames: Math.max(0, committed) };
+  return { ...result, nameRefresh: committed ? "saved" : "draft", ...(committed || {updatedNames: 0, updatedLimits: 0}) };
 }

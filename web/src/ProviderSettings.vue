@@ -12,6 +12,7 @@ import {
   orderReasoningEfforts,
   resolveEffectiveModelVariants,
 } from "../../shared/reasoning-efforts";
+import { applyObservedLimits, directoryLimitSource } from "../../shared/directory-limits";
 import { modelOutput } from "../../shared/output-limit";
 import { editModelName, syncCatalogName, useCatalogName } from "../../shared/model-names";
 import { isPersonalBlockedPreset, resolveEffectiveProtocol } from "../../shared/user-config";
@@ -152,7 +153,15 @@ function resumeLogin() {
 function stopPolling() {
   clearTimeout(pollTimer);
 }
+// This signature stays in component memory. Never serialize or log connection credentials.
+let observedFormKey = "", savedFormKey = "", editEpoch = 0;
+function directoryFormKey() {
+  return JSON.stringify([props.personal, props.userId, selected.value, id.value, preset.value,site.value,apiType.value,baseURL.value,apiKey.value,autoRoute.value,headers.value,options.value]);
+}
+// A→B→A and an edited-then-restored endpoint are still distinct edit epochs.
+watch(directoryFormKey, () => { editEpoch++; }, { flush: "sync" });
 function edit(key, raw) {
+  editEpoch++;
   const rules = validateContextRules(raw?.contextRules);
   stopPolling();
   login.value = null;
@@ -191,6 +200,8 @@ function edit(key, raw) {
   query.value = "";
   editingModel.value = "";
   customEffortDraft.value = {};
+  observedFormKey = directoryFormKey();
+  savedFormKey = key ? observedFormKey : "";
 }
 function flatten(models, prefix = "") {
   const out = {};
@@ -221,6 +232,10 @@ function flatten(models, prefix = "") {
         "contextSource",
         "maxOutputTokens",
         "outputSource",
+        "directoryLimits",
+        "channelLimits",
+        "providerContextCap",
+        "providerOutputCap",
         "nameSource",
         "catalogName",
         "cost",
@@ -371,7 +386,15 @@ function provider() {
   for (const m of Object.values(row.models || {})) {
     if (!m || typeof m !== "object") continue;
     delete m.outputBudget;
-    delete m.providerOutputCap;
+    // Do not carry observations from one connection to another. A normal settings
+    // save on this connection keeps the last actual ceiling visible after reopening.
+    if (observedFormKey !== directoryFormKey()) {
+      delete m.providerOutputCap; delete m.providerContextCap; delete m.channelLimits;
+      if (m.directoryLimits) {
+        delete m.directoryLimits;
+        for (const field of ["context","output"]) if (m[field+"Source"] === "catalog" && m.limit) delete m.limit[field];
+      }
+    }
     if (!m.reasoningEffortOverride) delete m.reasoningEffortOverride;
     if (Array.isArray(m.reasoningEfforts)) {
       if (!m.reasoningEfforts.length && !m.reasoningEffortOverride) delete m.reasoningEfforts;
@@ -395,22 +418,51 @@ async function run(fn) {
 async function discover() {
   await run(async () => {
     if (!/^[a-zA-Z0-9_.-]{1,80}$/.test(id.value)) throw Error("请填写服务商ID");
+    const requestedConnection = directoryFormKey(), requestedEpoch = editEpoch;
+    const requestedId = id.value;
+    const submitted = provider();
     const result = await props.api(discoverEndpoint.value, "POST", {
-      id: id.value,
-      provider: provider(),
+      id: requestedId,
+      provider: submitted,
     });
+    if (disposed) return;
+    if (requestedEpoch !== editEpoch || requestedConnection !== directoryFormKey()) {
+      // The server has already committed any authenticated refresh. Its normal
+      // config-change notification will reload storage; do not publish this stale
+      // whole-config response into the newly selected account or provider.
+      emit("notice", "获取期间连接已更改，未将旧连接的结果填入编辑器");
+      return;
+    }
+    const connectionChanged = observedFormKey !== requestedConnection;
+    observedFormKey = requestedConnection;
     const incoming = catalogContextModels(result.models);
     const saved = modelMap.value || {};
+    if (connectionChanged) {
+      // Rows omitted by the new endpoint must not display observations from the previous one.
+      for (const row of Object.values(saved)) {
+        delete row.providerOutputCap; delete row.providerContextCap; delete row.channelLimits;
+        if (row.directoryLimits) {
+          delete row.directoryLimits;
+          for (const f of ["context","output"]) if (row[f+"Source"] === "catalog" && row.limit) delete row.limit[f];
+        }
+      }
+    }
     const next = mergeCatalogModels(incoming, saved, "discovery", result.observedNames);
     for (const [key, label] of Object.entries(result.hiddenCatalogNames || {})) {
       if (Object.hasOwn(saved, key) && !Object.hasOwn(incoming, key))
         next[key] = syncCatalogName(next[key], saved[key], label);
     }
+    for (const [key, observation] of Object.entries(result.observedLimits || {})) {
+      if (Object.hasOwn(saved, key) && !Object.hasOwn(incoming, key)) {
+        next[key] = { ...next[key] };
+        applyObservedLimits(next[key], saved[key], observation);
+      }
+    }
     modelMap.value = next;
     if (result.config) emit("saved", result.config);
     emit("notice", `已获取 ${Object.keys(result.models).length} 个模型` +
       (result.nameRefresh === "draft" ? " · 服务商连接未保存或已变化，请保存当前配置后生效" :
-        result.updatedNames ? ` · 已自动更新 ${result.updatedNames} 个模型名称` : ""));
+        result.updatedNames || result.updatedLimits ? " · 已自动更新已保存模型的目录信息" : ""));
   });
 }
 async function save() {
@@ -491,32 +543,28 @@ function addModel() {
 }
 function limitValue(key, field, value) {
   const m = modelMap.value[key];
-  if (field === "output") {
-    if (m.outputSource === "catalog" && m.limit?.output) m.catalogOutput = m.limit.output;
-    delete m.maxOutputTokens;
-    m.limit = { ...m.limit };
-    if (value === "") {
-      m.outputSource = "catalog";
-      if (m.catalogOutput) m.limit.output = m.catalogOutput;
-      else delete m.limit.output;
-    } else {
-      const tokens = Number(value);
-      if (!Number.isSafeInteger(tokens) || tokens <= 0) return;
-      m.limit.output = tokens;
-      m.outputSource = "manual";
-    }
-    return;
-  }
-  m.limit = { ...m.limit, [field]: Number(value) };
-  delete m.contextSource;
+  const keySource = field + "Source", legacy = field === "output" ? "maxOutputTokens" : "contextWindow";
+  const tokens = Number(value);
+  if (value !== "" && (!Number.isSafeInteger(tokens) || tokens < (field === "context" ? 1024 : 1))) return;
+  const directory = m.directoryLimits?.[field];
+  delete m[legacy];
+  m.limit = { ...m.limit };
+  m[keySource] = value === "" ? "catalog" : "manual";
+  if (value !== "") m.limit[field] = tokens;
+  else if (directory) m.limit[field] = directory;
+  else delete m.limit[field];
 }
-function outputHint(m) {
-  const raw = m.limit?.output || m.maxOutputTokens;
-  const effective = modelOutput(m);
-  if (effective < raw) return `服务商限制为 ${effective.toLocaleString()} tokens`;
-  if (!raw) return "未指定时跟随模型目录";
-  if (m.outputSource === "catalog") return "自动跟随模型目录";
-  return m.catalogOutput ? `手动设置 · 目录 ${m.catalogOutput.toLocaleString()} tokens` : "已保存的输出上限";
+function limitHint(m, field) {
+  const value = m.directoryLimits?.[field], cap = field === "output" ? m.providerOutputCap : m.providerContextCap;
+  const origin = directoryLimitSource(m.directoryLimits, field);
+  const retained = m.directoryLimits?.retained?.includes(field);
+  const parts = [value ? `models.dev ${retained ? "上次已知" : ""}${origin?.kind === "model" ? "模型规格" : "渠道目录"}：${value.toLocaleString()}` :
+    m.directoryLimits?.partial ? "models.dev 该项暂不可确认" : "无 models.dev 目录值"];
+  if (m[field + "Source"] === "manual") parts.push("手动设置");
+  else if (m[field + "Source"] !== "catalog" && (m.limit?.[field] || m[field === "output" ? "maxOutputTokens" : "contextWindow"])) parts.push("旧配置（来源未知）");
+  if (cap) parts.push(`${m.channelLimits?.retained?.includes(field) ? "上次已知接口上限" : "接口上限"}：${cap.toLocaleString()}`);
+  if (field === "output") parts.push(`生效：${modelOutput(m).toLocaleString()}`);
+  return parts.join(" · ");
 }
 function hasCustomCost(model) {
   const c = model?.cost;
@@ -636,7 +684,7 @@ function moveContextRule(index, delta) {
 function contextPreview(key, model) {
   try {
     const value = modelContext({ contextRules: serializeContextRules(contextRules.value) }, key, model);
-    const source = value.source === "manual" ? "手动设置" : value.source === "rule" ? `规则：${value.keyword}` : "模型目录／默认";
+    const source = value.source === "manual" ? (model.contextSource === "manual" ? "手动设置" : "旧配置") : value.source === "rule" ? `规则：${value.keyword}` : "模型目录／默认";
     return `${value.context.toLocaleString()} tokens（${source}）`;
   } catch { return "请先完成上下文规则"; }
 }
@@ -760,22 +808,44 @@ watch(
     const key = selected.value;
     if (creating.value || !key || !providers?.[key] || login.value) return;
     const old = previous?.[key], current = providers[key];
-    const fields = ["name", "nameSource", "catalogName"];
-    const withoutNames = p => {
+    const names = ["name", "nameSource", "catalogName"];
+    const observations = ["directoryLimits","channelLimits","providerContextCap","providerOutputCap","catalogOutput","outputBudget"];
+    const capacity = [["context","contextWindow","contextSource"],["output","maxOutputTokens","outputSource"]];
+    const withoutDirectory = p => {
       const out = copy(p);
       out.models = flatten(out.models || {});
-      for (const row of Object.values(out.models)) for (const field of fields) delete row[field];
+      for (const row of Object.values(out.models)) {
+        for (const field of [...names,...observations]) delete row[field];
+        for (const [field,legacy,source] of capacity) {
+          delete row[legacy]; delete row[source];
+          if (row.limit) delete row.limit[field];
+        }
+        if (row.limit && !Object.keys(row.limit).length) delete row.limit;
+      }
       return JSON.stringify(out);
     };
-    if (old && withoutNames(old) === withoutNames(current)) {
-      // A name-only update (including our own refresh's config event) must not reset other draft edits.
+    if (old && withoutDirectory(old) === withoutDirectory(current)) {
+      // Directory updates are for the saved connection only. Do not merge even
+      // if the draft endpoint has its own recent (but unsaved) observations.
+      if (savedFormKey !== directoryFormKey()) return;
+      // A directory-only push must not reset an unsaved connection edit or a single pinned field.
       const before = flatten(old.models || {}), after = flatten(current.models || {});
+      const transfer = (target, source, field) => {
+        if (Object.hasOwn(source,field)) target[field] = copy(source[field]);
+        else delete target[field];
+      };
       for (const [id, row] of Object.entries(modelMap.value)) {
-        if (!before[id] || !after[id]) continue;
-        if (!fields.every(field => row[field] === before[id][field])) continue;
-        for (const field of fields) {
-          if (Object.hasOwn(after[id], field)) row[field] = after[id][field];
-          else delete row[field];
+        const prev = before[id], next = after[id];
+        if (!prev || !next) continue;
+        const cleanName = names.every(k => row[k] === prev[k]);
+        if (cleanName) for (const field of names) transfer(row,next,field);
+        else if (Object.hasOwn(next,"catalogName")) row.catalogName = next.catalogName;
+        for (const field of observations) transfer(row,next,field);
+        for (const [field, legacy,source] of capacity) {
+          if (row[source] !== prev[source] || row[legacy] !== prev[legacy] || row.limit?.[field] !== prev.limit?.[field]) continue;
+          transfer(row,next,source); transfer(row,next,legacy);
+          row.limit = { ...row.limit };
+          transfer(row.limit,next.limit || {},field);
         }
       }
       return;
@@ -880,13 +950,13 @@ onBeforeUnmount(() => {
                   <button v-if="m.nameSource !== 'catalog'" type="button" class="sm" @click="useCatalogName(m)">使用目录名称</button>
                 </div>
                 <label v-if="!source">接口格式<select :key="apiType + ':' + key" :value="modelApiValue(key, m)" :aria-label="'接口格式 ' + key" @change="setModelApi(key, $event.target.value)"><option v-if="apiType !== 'manual'" value="">跟随服务商（{{ inheritedProtocolLabel(key, m) }}）</option><option v-for="[value, label] in modelProtocols" :key="value" :value="value">{{ label }}</option></select></label>
-                <label>上下文长度<input :value="m.limit?.context || m.contextWindow || 200000" type="number" min="1024" @change="limitValue(key, 'context', $event.target.value)" /></label>
+                <label>上下文长度<input :value="m.limit?.context || m.contextWindow || ''" placeholder="目录或默认" type="number" min="1024" @change="limitValue(key, 'context', $event.target.value)" /></label>
                 <label>输出上限<input :value="m.limit?.output || m.maxOutputTokens || ''" type="number" min="1" placeholder="自动" @change="limitValue(key, 'output', $event.target.value)" /></label>
                 <div class="context-preview">
-                  <span class="hint">{{ outputHint(m) }}</span>
+                  <span class="hint">{{ limitHint(m, 'output') }}</span>
                   <button v-if="m.outputSource !== 'catalog' && (m.limit?.output || m.maxOutputTokens)" type="button" class="sm ghost" @click="limitValue(key, 'output', '')">恢复自动上限</button>
                 </div>
-                <div class="context-preview"><span class="hint">生效：{{ contextPreview(key, m) }}</span><button v-if="m.contextSource !== 'catalog' && (m.limit?.context || m.contextWindow)" type="button" class="sm ghost" :aria-label="'允许规则覆盖 ' + key" title="保留当前窗口为回退值，允许服务商规则覆盖；再次编辑窗口即恢复手动优先。" @click="m.contextSource = 'catalog'">允许规则覆盖</button></div>
+                <div class="context-preview"><span class="hint">{{ limitHint(m, 'context') }} · 生效：{{ contextPreview(key, m) }}</span><button v-if="m.contextSource !== 'catalog' && (m.limit?.context || m.contextWindow)" type="button" class="sm ghost" :aria-label="'允许规则覆盖 ' + key" title="仅取消上下文长度的手动设置" @click="limitValue(key, 'context', '')">恢复自动窗口</button></div>
                 <div class="model-flags"><label class="check"><input :checked="m.supportsImages || m.modalities?.input?.includes('image')" type="checkbox" @change="imageValue(key, $event.target.checked)" />支持图片</label><label class="check"><input :checked="m.supportsVideo || m.modalities?.input?.includes('video')" type="checkbox" @change="videoValue(key, $event.target.checked)" />支持视频</label><label class="check"><input v-model="m.reasoning" type="checkbox" />支持思考</label></div>
                 <div class="model-efforts">
                   <div class="model-efforts-head">

@@ -1,3 +1,4 @@
+import { applyObservedLimits, type DirectoryLimits } from "../../shared/directory-limits";
 import { outputTokens } from "../../shared/output-limit";
 import { keepOwnNameSource } from "../../shared/model-names";
 import builtinModelCapabilities from "../../shared/builtin-model-capabilities.json";
@@ -135,8 +136,7 @@ function findOwnerCatalogModel(
 
 /**
  * Fill missing catalog fields from the built-in id table.
- * Priority (already applied before this runs): gateway /models fields > models.dev
- * (via convertCatalog's catalogModel lookup). This table is the last resort only.
+ * This table is for reasoning/modality only. Token limits have independent provenance.
  */
 export function enrichBuiltinModelCapabilities(
   models: Obj,
@@ -149,15 +149,6 @@ export function enrichBuiltinModelCapabilities(
     if (!builtin) continue;
 
     if (!opts?.reasoningOnly) {
-      if (builtin.limit) {
-        const limit = { ...(model.limit || {}) };
-        if (limit.context == null && builtin.limit.context != null)
-          limit.context = builtin.limit.context;
-        if (limit.output == null && builtin.limit.output != null)
-          limit.output = builtin.limit.output;
-        if (Object.keys(limit).length) model.limit = limit;
-      }
-
       if (!model.modalities && builtin.modalities)
         model.modalities = structuredClone(builtin.modalities);
     }
@@ -425,14 +416,7 @@ function liveOutputLimit(entry: Obj) {
   return caps.length ? Math.min(...caps) : undefined;
 }
 
-function outputBase(id: string, preset: string) {
-  if (preset === "opendesign" &&
-      (stripDateSnapshotSuffix(id) || id).toLowerCase() === "deepseek-v4.1-flash-eco")
-    return "deepseek-v4.1-flash";
-  return stripCatalogVariantSuffix(id);
-}
-
-// Output, reasoning and variant lookups share identical full-catalog scans, including misses.
+// Reasoning and variant lookups share identical full-catalog scans, including misses.
 // Keep the cache scoped to one discovery so a refresh always observes new metadata.
 function catalogLookup(catalog: Obj | undefined) {
   const cache = new Map<string, Obj | undefined>();
@@ -442,15 +426,67 @@ function catalogLookup(catalog: Obj | undefined) {
   };
 }
 
-function catalogOutput(known: Obj, lookup: ReturnType<typeof catalogLookup>, id: string) {
-  let own = known[id];
-  if (!own) {
-    const lower = id.toLowerCase();
-    const matches = Object.keys(known).filter(key => key.toLowerCase() === lower);
-    if (matches.length === 1) own = known[matches[0]];
+// models.json indexes lab specifications, independently from provider rows in api.json.
+// Bare slugs may name an original only when unique, with no stripping of dates, variants or routes.
+const labIndices = new WeakMap<Obj, Map<string, string | null>>();
+function labCapacity(labs: Obj | undefined, candidate: string): DirectoryLimits | undefined {
+  if (!labs || !candidate) return;
+  let index = labIndices.get(labs);
+  if (!index) {
+    index = new Map();
+    for (const [key, row] of Object.entries(labs)) {
+      if (row?.id !== key || !/^[^/]+\/[^/]+$/.test(key)) continue;
+      for (const identity of [key, key.slice(key.indexOf("/") + 1)]) {
+        const normalized = identity.toLowerCase();
+        index.set(normalized, index.has(normalized) ? null : key);
+      }
+    }
+    labIndices.set(labs,index);
   }
-  const canonical = typeof own?.canonical_model_id === "string" && own.canonical_model_id.trim();
-  return outputTokens(own?.limit?.output) ?? outputTokens(lookup(canonical || id)?.limit?.output);
+  const key = Object.hasOwn(labs,candidate) && labs[candidate]?.id === candidate ? candidate : index.get(candidate.toLowerCase());
+  if (!key) return;
+  const cap = labs[key].limit, context = outputTokens(cap?.context), output = outputTokens(cap?.output);
+  if (context || output) return { kind: "model", reference: key, ...(context ? {context}:{}), ...(output ? {output}:{}) };
+}
+
+// Quoted capacities belong to this provider's SKU. Only a qualified original model,
+// an exact owner declaration, or an explicit canonical mapping may cross providers.
+export function directoryCapacity(known: Obj, preset: string, id: string, entry: Obj = {}, labs?: Obj): DirectoryLimits | undefined {
+  let ownKey: string | undefined = Object.hasOwn(known,id) ? id : undefined;
+  if (!ownKey) {
+    const matches = Object.keys(known).filter(key => key.toLowerCase() === id.toLowerCase());
+    if (matches.length > 1) return {};
+    ownKey = matches[0];
+  }
+  const own = ownKey ? known[ownKey] : undefined;
+  const ownContext = outputTokens(own?.limit?.context);
+  const ownOutput = outputTokens(own?.limit?.output);
+  const providerLimits: DirectoryLimits = { kind: "provider", reference: [preset, ownKey].filter(Boolean).join("/"),
+    ...(ownContext ? { context: ownContext } : {}), ...(ownOutput ? { output: ownOutput } : {}) };
+  if (ownContext && ownOutput) return providerLimits;
+  const canonical = String(own?.canonical_model_id || entry.canonical_model_id || id);
+  const sep = canonical.indexOf("/");
+  const owner = sep > 0 ? canonical.slice(0, sep).toLowerCase() : String(entry.owned_by || "").toLowerCase();
+  const key = sep > 0 ? canonical.slice(sep+1) : canonical;
+  const lab = labCapacity(labs, sep < 0 && Object.hasOwn(AUTHOR_PROVIDER_ALIASES, owner) ? AUTHOR_PROVIDER_ALIASES[owner][0]+"/"+key : canonical);
+  if (ownContext || ownOutput) {
+    // A positive provider field takes precedence. If the independently identified
+    // canonical lab publishes the other field, show that value with its own origin;
+    // never pass the lab value off as a provider-specific maximum.
+    if (lab?.kind && lab.reference) {
+      const origin = { kind: lab.kind, reference: lab.reference };
+      for (const field of ["context", "output"] as const) if (!providerLimits[field] && lab[field]) {
+        providerLimits[field] = lab[field];
+        providerLimits.fieldSources = { ...providerLimits.fieldSources, [field]: origin };
+      }
+    }
+    if (labs === undefined && (!providerLimits.context || !providerLimits.output)) providerLimits.partial = true;
+    return providerLimits;
+  }
+  if (lab) return lab;
+  // A different provider's channel limits are never a substitute for the model's lab record.
+  // Without a readable lab directory, a miss is unknown, not a definitive deletion.
+  return labs !== undefined ? {} : undefined;
 }
 
 export function convertCatalog(
@@ -459,6 +495,9 @@ export function convertCatalog(
   catalog?: Obj,
   preset = "",
   providerApi?: string,
+  labs?: Obj,
+  limitsProvider = preset,
+  providerDirectoryComplete = true,
 ) {
   const source = meta || catalog?.[preset],
     known = source?.models || {},
@@ -503,22 +542,13 @@ export function convertCatalog(
     const model: Obj = {};
     if (providerApi === "manual" || (api !== "openai-completions" && (hasExplicitEndpoints || providerApi !== "auto"))) model.api = api;
     if (name) model.name = name;
-    const metadata = preset === "opendesign" ? entry.metadata || {} : {},
-      context =
-        entry.context_length ||
-        entry.context_window ||
-        metadata.context_limit ||
-        info?.limit?.context,
-      cap = liveOutputLimit(entry),
-      budget = outputTokens(metadata.output_budget),
-      output = cap ?? catalogOutput(known, lookup, id);
-    if (cap) model.providerOutputCap = cap;
-    if (budget) model.outputBudget = budget;
-    if (context || output)
-      model.limit = {
-        ...(context ? { context } : {}),
-        ...(output ? { output } : {}),
-      };
+    const context = [entry.context_length, entry.context_window, entry.metadata?.context_limit, entry.limit?.context]
+      .map(outputTokens).filter((n): n is number => n !== undefined);
+    const cap = liveOutputLimit(entry);
+    applyObservedLimits(model, {}, {
+      ...(providerDirectoryComplete && (meta || catalog) ? { directoryLimits: directoryCapacity(limitsProvider === preset ? known : catalog?.[limitsProvider]?.models || {}, limitsProvider, id, entry, labs) } : {}),
+      ...(list ? { channelLimits: { ...(context.length ? { context: Math.min(...context) } : {}), ...(cap ? { output: cap } : {}) } } : {}),
+    });
     const inputModalities =
       entry.architecture?.input_modalities ||
       entry.input_modalities ||
@@ -583,23 +613,12 @@ export function convertCatalog(
     out[id] = model;
   }
   for (const [id, m] of Object.entries(out)) {
-    if (/\[1m\]$|-1m$/.test(id) && !m.limit?.context)
-      m.limit = { ...m.limit, context: 1000000 };
     const base = out[stripCatalogVariantSuffix(id)];
     if (!base || base === m) continue;
     for (const key of ["modalities", "reasoning", "options", "variants"])
       if (!(key in m) && key in base) m[key] = structuredClone(base[key]);
-    for (const key of ["context", "output"])
-      if (!m.limit?.[key] && base.limit?.[key])
-        m.limit = { ...m.limit, [key]: base.limit[key] };
   }
   if (preset === "opendesign") alignOpendesignEco(out);
-  for (const [id, model] of Object.entries(out)) {
-    if (model.limit?.output) continue;
-    const base = outputBase(id, preset);
-    const output = (base !== id ? catalogOutput(known, lookup, base) : undefined) ?? model.outputBudget;
-    if (output) model.limit = { ...model.limit, output };
-  }
   return enrichBuiltinModelCapabilities(out, { skipReasoningIds });
 }
 
@@ -641,9 +660,9 @@ export function alignOpendesignEco(models: Obj): Obj {
             ? structuredClone(base.variants)
             : undefined,
       options: { ...(base.options ? structuredClone(base.options) : {}), ...(current.options || {}) },
-      limit: { ...(base.limit ? structuredClone(base.limit) : {}), ...(current.limit || {}) },
+      ...(current.limit ? { limit: { ...current.limit } } : {}),
     }, current);
-    for (const field of ["providerOutputCap", "outputBudget", "catalogOutput", "outputSource"])
+    for (const field of ["limit", "contextWindow", "maxOutputTokens", "contextSource", "providerContextCap", "providerOutputCap", "channelLimits", "directoryLimits", "outputBudget", "catalogOutput", "outputSource"])
       if (!Object.hasOwn(current, field)) delete models[key][field];
   }
   return models;
@@ -659,6 +678,9 @@ export function enrichSavedModelsCapabilities(
   catalog?: Obj,
   preset = "",
   providerApi?: string,
+  labs?: Obj,
+  limitsProvider = preset,
+  providerDirectoryComplete = true,
 ): Obj {
   if (!models || typeof models !== "object" || providerApi === "codebuddy") return models;
   const known = catalog?.[preset]?.models || {};
@@ -667,17 +689,8 @@ export function enrichSavedModelsCapabilities(
     if (!model || typeof model !== "object" || Array.isArray(model)) continue;
     const lookupId = String(model.localModel || key);
     const baseId = stripCatalogVariantSuffix(lookupId);
-    // Handwritten models can already have variants (or explicitly disable reasoning).
-    // They still need a missing output limit, without borrowing protocol or private options.
-    if (!outputTokens(model.limit?.output) && !outputTokens(model.maxOutputTokens)) {
-      const base = outputBase(lookupId, preset);
-      const output = catalogOutput(known, lookup, lookupId) ??
-        (base !== lookupId ? catalogOutput(known, lookup, base) : undefined) ??
-        BUILTIN_BY_ID.get(base.split("/").at(-1)!.toLowerCase())?.limit?.output;
-      if (output) {
-        model.limit = { ...model.limit, output };
-        model.outputSource = "catalog";
-      }
+    if (providerDirectoryComplete && catalog && !model.directoryLimits) {
+      applyObservedLimits(model, model, { directoryLimits: directoryCapacity(limitsProvider === preset ? known : catalog?.[limitsProvider]?.models || {}, limitsProvider, lookupId, {}, labs) });
     }
     const hasVariants =
       model.variants && typeof model.variants === "object" && Object.keys(model.variants).length > 0;

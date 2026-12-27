@@ -1304,7 +1304,7 @@ test("OpenDesign catalog revision bypasses stale system cache and reuses fresh r
   assert.ok(cached.models[id]);
 });
 
-test("OpenDesign catalog revision preserves other identities and user cache isolation", async () => {
+test("directory capacity revision invalidates old identities without breaking user cache isolation", async () => {
   const s = await Store.open(":memory:");
   cleanup.push(async () => await s.close());
   const previousKey = process.env.VEGA_CATALOG_TEST_KEY;
@@ -1332,11 +1332,11 @@ test("OpenDesign catalog revision preserves other identities and user cache isol
   };
   const pSystem = await catalog.provider(compatible, config, system);
   const pAlice = await catalog.provider(compatible, config, alice);
-  assert.equal(catalog.identity(pSystem, system), legacyCatalogIdentity(pSystem, system));
-  assert.equal(catalog.identity(pAlice, alice), legacyCatalogIdentity(pAlice, alice));
+  assert.notEqual(catalog.identity(pSystem, system), legacyCatalogIdentity(pSystem, system));
+  assert.notEqual(catalog.identity(pAlice, alice), legacyCatalogIdentity(pAlice, alice));
   const cached = { at: Date.now(), models: { cached: { name: "cached" } } };
-  await s.save("model-cache", legacyCatalogIdentity(pSystem, system), cached);
-  await s.save("model-cache", legacyCatalogIdentity(pAlice, alice), cached);
+  await s.save("model-cache", catalog.identity(pSystem, system), cached);
+  await s.save("model-cache", catalog.identity(pAlice, alice), cached);
   const reopened = new Catalog(s, new Subscriptions(s));
   assert.equal((await reopened.models(pSystem, false, system)).models.cached.name, "cached");
   assert.equal((await reopened.models(pAlice, false, alice)).models.cached.name, "cached");

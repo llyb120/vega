@@ -1,6 +1,7 @@
+import { observeLimits, applyObservedLimits, type LimitObservation } from "../../shared/directory-limits";
 import { modelOutput, outputTokens } from "../../shared/output-limit";
 import { catalogLabels, observedName } from "../../shared/model-names";
-import { convertCatalog, enrichSavedModelsCapabilities, alignOpendesignEco } from "./model-capabilities";
+import { convertCatalog, enrichSavedModelsCapabilities, alignOpendesignEco, directoryCapacity } from "./model-capabilities";
 import { estimateCost, modelPriceIndex } from "./model-prices";
 import type { RequestUsage } from "./request-usage";
 import { createHash, randomUUID } from "node:crypto";
@@ -37,9 +38,19 @@ import {
   request,
   type Obj,
 } from "./util";
-type ModelsDev = { at: number; data: Obj };
+type ModelsDev = { at: number; data: Obj; labs?: Obj; providerEtag?: string; labEtag?: string; providerComplete?: boolean; labComplete?: boolean };
 type CatalogEntry = { at: number; models: Obj; version?: string; raw?: Obj[]; observedNames?: Record<string, string> };
 export type ProviderCatalogScope = { scope: "system" } | { scope: "user"; userId: string };
+// A custom endpoint may use another provider's protocol/preset. Match its actual directory
+// identity by complete base URL (including path), never just the hostname or model family.
+function capacityProvider(p: Obj, data?: Obj): string {
+  const clean = (value: unknown) => typeof value === "string" ? value.trim().replace(/\/+$/, "") : "";
+  const base = clean(p.options?.baseURL || p.baseURL), preset = p.preset || "";
+  if (!base) return preset;
+  if (data?.[preset]?.models && (clean(data?.[preset]?.api) === base || clean(presets.find(row=>row.id===preset)?.baseURL) === base)) return preset;
+  const ids = Object.keys(data || {}).filter(id => clean(data![id]?.api) === base);
+  return ids.length === 1 ? ids[0] : "";
+}
 const METADATA_TTL_MS = 6 * 60 * 60 * 1000;
 const MODEL_MEM_TTL_MS = 60 * 1000;
 const MODEL_DISK_TTL_MS = 6 * 60 * 60 * 1000;
@@ -49,27 +60,45 @@ export class Catalog {
   private metadata?: Promise<ModelsDev | null>;
   private metadataRefresh?: Promise<ModelsDev | null>;
   private nextMetadataAttempt = 0;
+  private nextExplicitMetadataAttempt = 0;
   private priceIndex?: { data: Obj; lookup: ReturnType<typeof modelPriceIndex> };
   refreshPrices = false;
   onMetadataUpdated?: (metadata: ModelsDev) => void;
 
-  async modelMetadata(refresh = false) {
+  async modelMetadata(refresh = false, force = false) {
     const cached = await (this.metadata ??= this.store.get<ModelsDev | null>("models.dev", null).catch(() => null));
-    if (!refresh || (cached && Date.now() - cached.at < METADATA_TTL_MS)) return cached;
+    if (!refresh || (!force && cached && !this.isMetadataStale(cached) && cached.labComplete !== false)) return cached;
     if (this.metadataRefresh) return this.metadataRefresh;
-    if (Date.now() < this.nextMetadataAttempt) return cached;
+    if (Date.now() < (force ? this.nextExplicitMetadataAttempt : this.nextMetadataAttempt)) return cached;
+    this.nextExplicitMetadataAttempt = Date.now() + 15_000;
     this.nextMetadataAttempt = Date.now() + 5 * 60000;
     this.metadataRefresh = (async () => {
       try {
         // Public catalog only: no model request, credential or account is sent here.
-        const response = await request("https://models.dev/api.json", {}, 20000);
-        if (!response.ok) {
-          await response.body?.cancel().catch(() => {});
-          return cached;
-        }
-        const data = object(JSON.parse((await bounded(response, 16 << 20)).toString("utf8")));
-        if (!Object.values(data).some((provider) => Object.keys(object(provider?.models)).length)) return cached;
-        const fresh = { at: Date.now(), data };
+        const readPublic = async (url: string, max: number, old?: Obj, etag?: string) => {
+          const response = await request(url, etag && old ? {headers:{"If-None-Match":etag}} : {}, 20000);
+          if (response.status === 304 && old) return {json:old, etag};
+          if (!response.ok) { await response.body?.cancel().catch(() => {}); return undefined; }
+          return {json:object(JSON.parse((await bounded(response,max)).toString("utf8"))),etag:response.headers.get("etag") || undefined};
+        };
+        const [providers,originals] = await Promise.all([
+          readPublic("https://models.dev/api.json", 16 << 20, cached?.data, cached?.providerEtag).catch(() => undefined),
+          readPublic("https://models.dev/models.json", 8 << 20, cached?.labs, cached?.labEtag).catch(() => undefined),
+        ]);
+        const data=providers?.json, labs=originals?.json;
+        const validProviders = !!data && Object.values(data).some((provider) => Object.keys(object(provider?.models)).length);
+        const validLabs = !!labs && Object.entries(labs).some(([k,v]) => k === v?.id && !!v?.limit);
+        if (!validProviders && !validLabs && !cached) return null;
+        // Keep cached capability data for existing clients, but never report a stale
+        // directory's missing entries as an authoritative miss after a partial outage.
+        const fresh: ModelsDev = {
+          at: validProviders ? Date.now() : cached?.at ?? 0,
+          data: validProviders ? data! : cached?.data ?? {},
+          providerEtag: validProviders ? providers?.etag : cached?.providerEtag,
+          labs: validLabs ? labs : cached?.labs,
+          labEtag: validLabs ? originals?.etag : cached?.labEtag,
+          providerComplete: validProviders, labComplete: validLabs,
+        };
         await this.store.put("models.dev", fresh);
         this.metadata = Promise.resolve(fresh);
         try { this.onMetadataUpdated?.(fresh); } catch {}
@@ -80,7 +109,7 @@ export class Catalog {
   }
 
   isMetadataStale(metadata: ModelsDev | null) {
-    return !metadata || Date.now() - metadata.at >= METADATA_TTL_MS;
+    return !metadata || metadata.providerComplete === false || Date.now() - metadata.at >= METADATA_TTL_MS;
   }
 
   priceLookupFor(data: Obj) {
@@ -194,8 +223,8 @@ export class Catalog {
           key: allowEnvExpand ? expand(rawKey) : rawKey,
           headers,
           options: p.options,
-          catalogRevision:
-            p.preset === "opendesign" ? "opendesign-output-v4" : undefined,
+          preset: p.preset || "openai-compatible",
+          catalogRevision: "models-dev-capacity-v1",
         }),
       )
       .digest("hex");
@@ -274,10 +303,10 @@ export class Catalog {
     background: boolean,
     scope?: ProviderCatalogScope,
   ): Promise<CatalogEntry> {
-    if (!force) {
-      const existing = this.inflightModels.get(identity);
-      if (existing) return existing;
-    }
+    // Force means bypass the cached response, not race another in-flight discovery
+    // of the same connection and let its slower reply overwrite the cache.
+    const existing = this.inflightModels.get(identity);
+    if (existing) return existing;
     const isUser = scope?.scope === "user";
     if (isUser) {
       assert(
@@ -320,13 +349,10 @@ export class Catalog {
           models[m.id] = {
             ...(cap ? { providerOutputCap: cap } : {}),
             ...(m.name ? { name: m.name } : {}),
-            limit: {
-              context:
-                m.contextWindow?.defaultLength ||
-                m.maxAllowedSize ||
-                m.maxInputTokens ||
-                128000,
-              output: cap ?? 32000,
+            providerContextCap: outputTokens(m.maxAllowedSize || m.contextWindow?.maxLength),
+            channelLimits: {
+              ...(cap ? {output: cap} : {}),
+              ...(outputTokens(m.maxAllowedSize || m.contextWindow?.maxLength) ? {context: outputTokens(m.maxAllowedSize || m.contextWindow?.maxLength)} : {}),
             },
             modalities: {
               input: m.supportsImages ? ["text", "image"] : ["text"],
@@ -351,6 +377,11 @@ export class Catalog {
           ) {
             models[paidId].name = `${paidName} (Paid)`;
           }
+        }
+        const meta = await this.modelMetadata(true);
+        const capacityKey = capacityProvider(p, meta?.data);
+        if (meta?.data && meta.providerComplete !== false) for (const [id, model] of Object.entries(models)) {
+          applyObservedLimits(model, {}, { directoryLimits: directoryCapacity(meta.data[capacityKey]?.models || {}, capacityKey, id, {}, meta.labComplete === false ? undefined : meta.labs) });
         }
         observedNames = catalogLabels(models); // before synthesizing the default-model label
         const defaultID = raw!.find((m) => m.id === p.options.codebuddyModel)?.id || raw![0].id;
@@ -469,6 +500,9 @@ export class Catalog {
           metadata?.data,
           catalogID,
           p.api,
+          metadata?.labComplete === false ? undefined : metadata?.labs,
+          capacityProvider(p, metadata?.data),
+          metadata?.providerComplete !== false,
         );
         // models.dev fallback, missing names and synthesized CLI aliases are not upstream renames.
         if (availability) observedNames = Object.fromEntries(entriesAll.flatMap(entry => {
@@ -494,12 +528,27 @@ export class Catalog {
               models[alias] = {
                 ...models[candidates[0]],
                 localModel: candidates[0],
-                limit: {
-                  ...models[candidates[0]].limit,
-                  ...(alias.endsWith("[1m]") ? { context: 1000000 } : {}),
-                },
+
               };
           }
+        }
+      }
+      // Lack of a field (including a models.dev-only fallback during a gateway outage)
+      // is not permission to raise a known ceiling. Only the same scoped cache identity
+      // can lend its previous ceiling; an explicit new ceiling replaces it.
+      if (Object.values(models).some(row => !row.channelLimits?.context || !row.channelLimits?.output)) {
+        const previous = this.cache.get(identity) || await this.store.object<CatalogEntry>("model-cache", identity);
+        for (const [id,row] of Object.entries(models)) {
+          const prior = previous && Object.hasOwn(previous.models,id) && previous.models[id].channelLimits;
+          if (!prior) continue;
+          const channel = { ...row.channelLimits }, retained: ("context"|"output")[] = [];
+          for (const field of ["context","output"] as const) {
+            if (!channel[field] && outputTokens(prior[field])) {
+              channel[field] = prior[field];
+              retained.push(field);
+            }
+          }
+          if (retained.length) applyObservedLimits(row,row,{channelLimits:{...channel,retained}});
         }
       }
       const result: CatalogEntry = { at: Date.now(), models, version, raw, observedNames };
@@ -511,7 +560,7 @@ export class Catalog {
       }
       return result;
     })();
-    if (!force) this.inflightModels.set(identity, task);
+    this.inflightModels.set(identity, task);
     try {
       return await task;
     } finally {
@@ -521,7 +570,7 @@ export class Catalog {
   private async enrichProviderModels(p: Obj, models: Obj, refreshMetadata = false): Promise<Obj> {
     if (p.api === "codebuddy" || !Object.keys(models).length) return models;
     const metadata = await this.modelMetadata(refreshMetadata);
-    const enriched = enrichSavedModelsCapabilities(models, metadata?.data, p.preset || "", p.api);
+    const enriched = enrichSavedModelsCapabilities(models, metadata?.data, p.preset || "", p.api, metadata?.labComplete === false ? undefined : metadata?.labs, capacityProvider(p, metadata?.data), metadata?.providerComplete !== false);
     if (p.preset === "opendesign") alignOpendesignEco(enriched);
     return enriched;
   }
@@ -559,8 +608,13 @@ export class Catalog {
     }
     return selected;
   }
-  async discoverModels(p: Obj, scope?: ProviderCatalogScope): Promise<Obj> {
+  async discoverModels(p: Obj, scope?: ProviderCatalogScope) {
+    await this.modelMetadata(true, true);
     const fetched = await this.models(p, true, scope);
+    // Never persist a field from the submitted draft (including hidden/deduplicated IDs).
+    const observedLimits: Record<string, LimitObservation> = Object.fromEntries(Object.entries(fetched.models)
+      .map(([id, row]) => [id, observeLimits(row)] as const)
+      .filter(([, observed]) => Object.keys(observed).length));
     const saved = modelEntries(p.models);
     const observedNames = fetched.observedNames ?? catalogLabels(fetched.models);
     const merged = mergeCatalogModels(fetched.models, saved, "raw", observedNames);
@@ -570,7 +624,7 @@ export class Catalog {
     const hiddenCatalogNames = Object.fromEntries(Object.keys(saved)
       .filter(id => !Object.hasOwn(models, id) && typeof observedName(observedNames, id) === "string")
       .map(id => [id, observedName(observedNames, id)]));
-    return { models, hiddenCatalogNames, observedNames };
+    return { models, hiddenCatalogNames, observedNames, observedLimits };
   }
   async resolve(config: Config | EffectiveConfig, selection = config.model) {
     const effective = config as EffectiveConfig;

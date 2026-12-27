@@ -41,7 +41,7 @@ function vaultFunction(name: string, scope: any) {
 function settingsFunction(name: string, scope: any) {
   const source = (["provider", "edit", "choosePreset", "discover", "limitValue", "moveContextRule", "contextPreview"].includes(name) ? providers : ["saveMcp", "addMcp", "removeMcp", "loadMcp", "onMcpPaste", "applyExtractedEntries"].includes(name) ? capabilities : settings).match(new RegExp(`(?:async )?function ${name}\\([^]*?\\n}`))?.[0];
   assert(source, name);
-  return runInNewContext(`(${source})`, scope);
+  return runInNewContext(`(${source})`, {...scope,observedFormKey:"saved",savedFormKey:"saved",editEpoch:0,disposed:false,directoryFormKey:()=>"saved"});
 }
 
 test("model discovery uses the draft key or retains the unchanged saved key in either config format", async () => {
@@ -117,7 +117,7 @@ test("provider rules serialize, reorder and preserve manual overrides without re
   assert.match(preview("alias", row.models.alias), /200,000 tokens（规则：claude）/);
   settingsFunction("limitValue", scope)("alias", "context", "64000");
   row = provider();
-  assert.equal(row.models.alias.contextSource, undefined);
+  assert.equal(row.models.alias.contextSource, "manual");
   assert.equal(row.models.alias.limit.output, 32000);
   assert.match(preview("alias", row.models.alias), /64,000 tokens（手动设置）/);
   scope.modelMap.value.alias.contextSource = "catalog";
