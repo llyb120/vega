@@ -1434,7 +1434,9 @@ export default defineEventHandler(async (event) => {
       // chain/title guess. Read-only: old unregistered tasks stay independent.
       if (path[2] === "tasks" && path[4] === "matter" && path.length === 5 && method === "GET") {
         setHeader(event,"Cache-Control","no-store");
-        check(query.size===0||[...query.keys()].every(k=>k==="limit"||k==="before"),400,"Invalid matter query");
+        check([...query.keys()].every(k=>k==="limit"||k==="before"||k==="view")&&
+          (!query.has("view")||(query.getAll("view").length===1&&query.get("view")==="active")),400,"Invalid matter query");
+        const activeOnly=query.get("view")==="active";
         const before=query.get("before")||undefined;
         check(before===undefined||/^\d{16}:.{1,128}$/u.test(before),400,"Invalid matter cursor");
         const limit=query.has("limit")?Number(query.get("limit")):30;
@@ -1442,7 +1444,7 @@ export default defineEventHandler(async (event) => {
         const taskId=decodeURIComponent(path[3]||"");
         const anchor=await employee.findTask(taskId);
         check(anchor,404,"任务不存在");
-        const page=await matterPage(store,employee.employeeId,base.ownerId,anchor,{limit,before});
+        const page=await matterPage(store,employee.employeeId,base.ownerId,anchor,{limit,before,activeOnly});
         const alignment=alignmentEnabled(profile);
         const tasks=[];
         // At most 50 tasks, batched small concurrent immutable-publication
@@ -1466,7 +1468,7 @@ export default defineEventHandler(async (event) => {
             const currentIntentVersion=last&&validIntent(last)&&last.revision===(task.revision??0)&&visibleLast?.version===last.version&&
               visibleLast.revision===last.revision&&visibleLast.at===last.at?last.version:null;
             const progress=!privateDraft&&Array.isArray(view.progress)?view.progress.at(-1):undefined;
-            const published=privateDraft?undefined:await publishedHistory(store,employee.employeeId,task);
+            const published=activeOnly||privateDraft?undefined:await publishedHistory(store,employee.employeeId,task);
             const summary=published&&Array.from(published.text).slice(0,400).join("");
             return {id:task.id,employeeId:employee.employeeId,...(page.record&&{matterId:page.record.id}),
               title:Array.from(String(view.title||view.text||"").replace(/\s+/g," ").trim().slice(0,240)).slice(0,80).join(""),
@@ -1486,7 +1488,7 @@ export default defineEventHandler(async (event) => {
         const liveAnchor=await employee.findTask(taskId);
         check(liveUser&&!liveUser.disabled&&liveAccess?.visible&&liveAccess.mine===access.mine&&liveAccess.writable===access.writable&&
           liveProfile.ownerId===base.ownerId&&liveAnchor&&liveAnchor.matterId===anchor.matterId&&!employee.deleting,404,"事项不存在或已变化");
-        return {registered:!!page.record,matterId:page.record?.id||null,
+        return {...(activeOnly&&{view:"active"}),registered:!!page.record,matterId:page.record?.id||null,
           ...(page.record&&{title:page.record.title,createdAt:page.record.createdAt}),tasks,hasMore:page.hasMore,nextBefore:page.nextBefore};
       }
       // Aggregate-only observability; never grant access to a worker/raw chat,

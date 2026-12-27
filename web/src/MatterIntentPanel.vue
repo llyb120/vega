@@ -5,13 +5,12 @@ import { shortTime } from "./task-status.js";
 import { matterChoices, matterResponse, mergeMatterPages, matterIntentState } from "./matter-intent-view.js";
 
 const props=defineProps({
-  employeeId:String, api:Function, tasks:Array, focusedTask:Object, preferredTaskId:String,
-  hasMoreTasks:Boolean, loadingMoreTasks:Boolean,
+  employeeId:String, api:Function, tasks:Array, preferredTaskId:String,
 });
-const emit=defineEmits(["open-task","select-anchor","load-more-tasks","refresh-list"]);
-const choices=computed(()=>matterChoices(props.employeeId,props.tasks,props.focusedTask));
+const emit=defineEmits(["open-task","select-anchor","refresh-list"]);
+const choices=computed(()=>matterChoices(props.employeeId,props.tasks));
 const selectedKey=ref(""), anchor=ref(""), current=shallowRef(null);
-const loading=ref(false), loadingMore=ref(false), problem=ref(""), showAll=ref(false), showAllIntents=ref(false), showAllPending=ref(false), showHistoricalPending=ref(false);
+const loading=ref(false), loadingMore=ref(false), problem=ref(""), showAll=ref(false), showAllIntents=ref(false), showAllPending=ref(false), showInactiveAlignment=ref(false);
 const choice=computed(()=>choices.value.find(m=>m.key===selectedKey.value));
 const state=computed(()=>matterIntentState(current.value));
 let generation=0, controller=null, observedSignature="", disposed=false;
@@ -26,7 +25,7 @@ function select(key,preferred){
   const target=next.members.some(m=>m.id===preferred)?preferred:next.anchor;
   if(selectedKey.value===key&&anchor.value===target&&current.value)return;
   cancel();selectedKey.value=key;anchor.value=target;observedSignature=next.signature;
-  problem.value="";showAll.value=false;showAllIntents.value=false;showAllPending.value=false;showHistoricalPending.value=false;
+  problem.value="";showAll.value=false;showAllIntents.value=false;showAllPending.value=false;showInactiveAlignment.value=false;
   emit("select-anchor",target);
   void load(false);
 }
@@ -39,9 +38,9 @@ async function load(more=false){
   const token=generation, key=selected.key;
   const request=new AbortController();controller=request;
   if(more)loadingMore.value=true;else loading.value=true;
-  const valid=()=>!disposed&&token===generation&&props.employeeId===bot&&selectedKey.value===key&&anchor.value===task&&choice.value?.members.some(m=>m.id===task);
+  const valid=()=>!disposed&&token===generation&&props.employeeId===bot&&selectedKey.value===key&&anchor.value===task&&choice.value?.signature===selected.signature&&choice.value?.members.some(m=>m.id===task);
   try{
-    const query=new URLSearchParams({limit:"30"});if(before)query.set("before",before);
+    const query=new URLSearchParams({view:"active",limit:"30"});if(before)query.set("before",before);
     const value=await props.api("/employees/"+encodeURIComponent(bot)+"/tasks/"+encodeURIComponent(task)+"/matter?"+query.toString(),"GET",undefined,{signal:request.signal});
     if(!valid())return;
     const page=matterResponse(bot,selected,task,value,before);
@@ -65,6 +64,8 @@ function reconcile(){
     if(existing.signature!==observedSignature){cancel();observedSignature=existing.signature;void load(false);}
     return;
   }
+  // A completed anchor is not a reason to leave a still-active matter.
+  if(existing){select(existing.key,existing.anchor);return;}
   const preferred=props.preferredTaskId, next=all.find(m=>m.members.some(t=>t.id===preferred))||all[0];
   select(next.key, preferred);
 }
@@ -75,21 +76,20 @@ function openTask(id){if(current.value?.tasks.some(t=>t.id===id))emit("open-task
 const shownCards=computed(()=>showAllIntents.value?state.value.cards:state.value.cards.slice(0,2));
 const shownEvents=computed(()=>showAll.value?state.value.events:state.value.events.slice(0,7));
 const orderedPending=computed(()=>state.value.pending.filter(t=>t.actionable).sort((a,b)=>Number(!!b.question)-Number(!!a.question)));
-const historicalPending=computed(()=>state.value.pending.filter(t=>!t.actionable));
+const inactiveAlignment=computed(()=>state.value.pending.filter(t=>!t.actionable));
 const shownPending=computed(()=>showAllPending.value?orderedPending.value:orderedPending.value.slice(0,3));
 </script>
 
 <template>
   <section class="matter-intent-panel" aria-label="事项意图">
     <header class="matter-heading"><div><span class="matter-heading-icon"><Icon name="layers" :size="17" /></span><strong>事项意图</strong></div><span v-if="choices.length" class="matter-count">当前列表 {{ choices.length }} 项</span></header>
-    <div v-if="!choices.length" class="matter-empty"><Icon name="inbox" :size="24" /><strong>{{ Array.isArray(tasks) ? '还没有可查看的事项' : '正在读取任务' }}</strong><span>记录明确事项归属后，可在此查看其当前意图和进展。</span></div>
+    <div v-if="!choices.length" class="matter-empty"><Icon name="inbox" :size="24" /><strong>{{ Array.isArray(tasks) ? '当前没有进行中的任务' : '正在读取任务' }}</strong><span>未完结任务的意图会显示在这里；已完结任务仍可在「任务」中查看。</span></div>
     <template v-else>
       <label class="matter-selector"><span>当前事项</span><select :value="selectedKey" aria-label="切换事项" @change="select($event.target.value)"><option v-for="m in choices" :key="m.key" :value="m.key">{{ current?.key===m.key?current.title:m.title }}{{ m.legacy?'（未归属）':'' }}{{ m.members.length>1?' · '+m.members.length+' 项':'' }}</option></select><button type="button" class="matter-refresh" :disabled="loading||loadingMore" aria-label="刷新当前事项" @click="load(false)"><Icon name="refresh" :size="15" /></button></label>
-      <button v-if="hasMoreTasks" class="matter-older-selector" :disabled="loadingMoreTasks" type="button" @click="emit('load-more-tasks')">{{ loadingMoreTasks?'正在读取更早事项…':'查找更早事项（按需加载）' }}</button>
       <div v-if="loading" class="matter-empty" role="status">正在读取当前事项…</div>
       <div v-else-if="problem&&!current" class="matter-empty" role="alert">{{ problem }}<button type="button" class="ghost" @click="load(false)">重试</button><button type="button" class="ghost" @click="emit('refresh-list')">刷新任务列表</button></div>
       <template v-else-if="current">
-      <div class="matter-title-block"><h2>{{ current.title }}</h2><div class="matter-meta"><span>{{ state.total }} 项{{ current.hasMore?'已加载':'' }}执行</span><span v-if="state.running" class="matter-info">{{ state.running }} 进行中</span><span v-if="state.attention" class="matter-warn">{{ state.attention }} 待处理</span><span v-if="state.ended">{{ state.ended }} 已结束</span></div><p v-if="current.legacy" class="matter-caption">这条记录尚未登记事项，下方仅显示此任务，不推断其他记录的归属。</p><p v-else-if="current.hasMore" class="matter-caption">这里只展示已加载执行的最新意图；更早任务可在时间线继续加载。</p></div>
+      <div class="matter-title-block"><h2>{{ current.title }}</h2><div class="matter-meta"><span>{{ state.total }} 项未完结任务{{ current.hasMore?'（已加载）':'' }}</span><span v-if="state.running" class="matter-info">{{ state.running }} 进行中</span><span v-if="state.attention" class="matter-warn">{{ state.attention }} 待处理</span></div><p v-if="current.legacy" class="matter-caption">这条记录尚未登记事项，下方仅显示此任务，不推断其他记录的归属。</p><p v-else-if="current.hasMore" class="matter-caption">仅显示已加载的未完结任务，可在下方继续加载。</p></div>
       <div class="matter-section-heading"><h3>当前记录的意图</h3><span v-if="state.cards.length">{{ state.cards.length }} 份</span></div>
       <p v-if="state.cards.length>1" class="matter-caption">各项最新理解独立保留，没有明确修订关系时不自动覆盖。</p>
       <div v-if="!state.cards.length" class="matter-caption">目前尚无可确认的当前理解。</div>
@@ -102,17 +102,17 @@ const shownPending=computed(()=>showAllPending.value?orderedPending.value:ordere
       </div>
       <button v-if="state.cards.length>2" class="matter-more" type="button" :aria-expanded="showAllIntents" @click="showAllIntents=!showAllIntents">{{ showAllIntents?'收起其他意图':'查看其余意图' }}（{{ state.cards.length-2 }}）<Icon :name="showAllIntents?'down':'right'" :size="14" /></button>
       <section v-if="orderedPending.length" class="matter-pending" aria-label="未整理或待确认意图"><h3>待确认或待记录的意图</h3><button v-for="task in shownPending" :key="task.id" type="button" class="matter-pending-row" :data-task-id="task.id" @click="openTask(task.id)"><Icon name="alert" :size="14" /><span><strong>{{ task.reason }}</strong><span>{{ task.title }}<template v-if="task.question">：{{ task.question }}</template></span></span><Icon name="right" :size="13" /></button><button v-if="orderedPending.length>3" type="button" class="matter-more" :aria-expanded="showAllPending" @click="showAllPending=!showAllPending">{{ showAllPending?'收起':'查看其余记录' }}（{{ orderedPending.length-3 }}）<Icon :name="showAllPending?'down':'right'" :size="14" /></button></section>
-      <div v-if="historicalPending.length" class="matter-neutral-records">
-        <button type="button" class="matter-more" :aria-expanded="showHistoricalPending" @click="showHistoricalPending=!showHistoricalPending"><span>其他未展示意图的记录（{{ historicalPending.length }}）</span><Icon :name="showHistoricalPending?'down':'right'" :size="14" /></button>
-        <div v-if="showHistoricalPending" class="matter-neutral-list"><button v-for="task in historicalPending" :key="task.id" type="button" class="matter-pending-row matter-neutral-row" :data-task-id="task.id" @click="openTask(task.id)"><Icon name="clock" :size="14" /><span><strong>{{ task.reason }}</strong><span>{{ task.title }}</span></span><Icon name="right" :size="13" /></button></div>
+      <div v-if="inactiveAlignment.length" class="matter-neutral-records">
+        <button type="button" class="matter-more" :aria-expanded="showInactiveAlignment" @click="showInactiveAlignment=!showInactiveAlignment"><span>未开启需求对齐的任务（{{ inactiveAlignment.length }}）</span><Icon :name="showInactiveAlignment?'down':'right'" :size="14" /></button>
+        <div v-if="showInactiveAlignment" class="matter-neutral-list"><button v-for="task in inactiveAlignment" :key="task.id" type="button" class="matter-pending-row matter-neutral-row" :data-task-id="task.id" @click="openTask(task.id)"><Icon name="clock" :size="14" /><span><strong>{{ task.reason }}</strong><span>{{ task.title }}</span></span><Icon name="right" :size="13" /></button></div>
       </div>
       <div class="matter-section-heading timeline-heading"><h3>时间线</h3><span>最新在前</span></div>
       <ol class="matter-events" aria-label="事项时间线（最新在前）">
         <li v-for="event in shownEvents" :key="event.id"><button type="button" class="matter-event" :data-task-id="event.taskId" @click="openTask(event.taskId)"><span :class="['matter-event-mark',event.tone]"></span><span class="matter-event-main"><span class="matter-event-meta"><strong :class="event.tone">{{ event.kind }}</strong><time :datetime="new Date(event.at).toISOString()">{{ shortTime(event.at) }}</time></span><span class="matter-event-title">{{ event.title }}</span><span v-if="event.text" class="matter-event-text">{{ event.text }}</span></span><Icon name="right" :size="13" /></button></li>
       </ol>
-      <p v-if="!state.events.length" class="matter-caption">尚无带时间的历史记录。</p>
+      <p v-if="!state.events.length" class="matter-caption">暂无带时间的任务进展。</p>
       <button v-if="state.events.length>7" type="button" class="matter-more" :aria-expanded="showAll" @click="showAll=!showAll">{{ showAll?'收起早期记录':'查看更早记录' }}（{{ state.events.length-7 }}）<Icon :name="showAll?'down':'right'" :size="14" /></button>
-      <button v-if="current.hasMore" type="button" class="matter-more" :disabled="loadingMore" @click="load(true)">{{ loadingMore?'正在读取更早执行…':'加载事项更早执行' }}<Icon name="down" :size="14" /></button>
+      <button v-if="current.hasMore" type="button" class="matter-more" :disabled="loadingMore" @click="load(true)">{{ loadingMore?'正在读取更多任务…':'加载更多未完结任务' }}<Icon name="down" :size="14" /></button>
       </template>
     </template>
   </section>
@@ -127,7 +127,6 @@ const shownPending=computed(()=>showAllPending.value?orderedPending.value:ordere
 .matter-selector { display:flex;align-items:center;gap:10px; min-width:0; font-size:12px;color:var(--muted); }
 .matter-selector > span { flex:none; }
 .matter-refresh { flex:none;display:grid;place-items:center;width:34px;height:34px;padding:0; }
-.matter-older-selector { font-size:12px;min-height:28px;border:0;background:transparent;color:var(--accent-text);justify-self:end;white-space:normal;text-align:right;height:auto; }
 .matter-selector select { flex:1; min-width:0; width:100%; max-width:100%;font-size:13px; height:35px; }
 .matter-title-block { display:grid;gap:4px;min-width:0;padding:11px 0 8px;border-bottom:1px solid var(--border); }
 .matter-title-block h2 { margin:0;font-size:17px;line-height:1.45;overflow-wrap:anywhere; }

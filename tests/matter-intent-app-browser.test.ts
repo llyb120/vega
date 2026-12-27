@@ -2,7 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {mkdir,mkdtemp,writeFile,rm} from "node:fs/promises";
 import {join,basename} from "node:path";
-import {createApp,toNodeListener} from "h3";
+import {createApp,createRouter,toNodeListener} from "h3";
 import type {AddressInfo} from "node:net";
 import vue from "@vitejs/plugin-vue";
 import {createServer} from "vite";
@@ -11,6 +11,9 @@ import {ChromeBridge} from "../server/core/chrome-bridge";
 import {HeadlessBrowser} from "../server/core/headless";
 import {initialize,createShutdownLifecycle} from "../server/core/application";
 import authMiddleware from "../server/middleware/auth";
+import eventsGet from "../server/routes/api/events.get";
+import eventsPost from "../server/routes/api/events.post";
+import eventsSubscribe from "../server/routes/api/events/subscribe.post";
 import apiHandler from "../server/routes/api/[...path]";
 import {browserFixtureResult} from "./browser-fixture-result";
 
@@ -19,7 +22,9 @@ test("real App intent tab reads scoped P1 matter pages through H3, supports lega
 },async t=>{
  const root=process.cwd(),tmp=join(root,".tmp");await mkdir(tmp,{recursive:true});
  const dir=await mkdtemp(join(tmp,"matter-intent-app-"));
- const app=createApp().use(authMiddleware).use("/api",apiHandler),listener=toNodeListener(app);
+ const router=createRouter().get("/events",eventsGet).post("/events",eventsPost).post("/events/subscribe",eventsSubscribe);
+ const app=createApp().use(authMiddleware).use("/api",router.handler).use("/api",apiHandler),listener=toNodeListener(app);
+ let transition:((step:string)=>Promise<void>)|undefined;
  let revoke:(()=>Promise<void>)|undefined,shutdown:(()=>Promise<void>)|undefined;
  const server=await createServer({configFile:false,root,logLevel:"error",plugins:[vue(),{
   name:"real-matter-api",configureServer(vite){
@@ -27,6 +32,10 @@ test("real App intent tab reads scoped P1 matter pages through H3, supports lega
     if(req.url?.startsWith("/api/")){listener(req,res);return;}
     if(req.url==="/__matter_fixture_revoke"&&req.method==="POST"){
      void (async()=>{try{assert(revoke);await revoke();res.writeHead(204);res.end()}catch(e){res.writeHead(500);res.end(String(e))}})();return;
+    }
+    if(req.url?.startsWith("/__matter_transition/")&&req.method==="POST"){
+     const step=req.url.slice("/__matter_transition/".length);
+     void (async()=>{try{assert(transition);await transition(step);res.writeHead(204);res.end()}catch(e){res.writeHead(500);res.end(String(e))}})();return;
     }
     next();
    });
@@ -75,9 +84,16 @@ test("real App intent tab reads scoped P1 matter pages through H3, supports lega
  await employee.updateTask(a,task=>{task.status="done";task.finishedAt=task.createdAt+30;task.revision=1;task.requirementHistory=[version(oldGoal,0,1,{at:task.createdAt+10}),version(rootGoal,1,2,{at:task.createdAt+20,change:"以真实早期要求为准"})];});
  await new Promise(r=>setTimeout(r,3));
  const retry=async()=>(await employee.control({action:"redispatch",id:a,confirmed:true},undefined,true,undefined,{source:"ui_control",actorId:owner.id})).id as string;
- for(let i=0;i<28;i++){
+ const earlierIds:string[]=[];
+ const early=await retry();
+ await employee.updateTask(early,t=>{t.status="deferred";t.requirementHistory=[version("较早的活跃任务")];});
+ for(let i=0;i<31;i++){
+  const id=await retry();earlierIds.push(id);
+  await employee.updateTask(id,task=>{task.title="仍在排队 "+i;task.status="queued";});
+ }
+ for(let i=0;i<32;i++){
   const id=await retry();
-  await employee.updateTask(id,task=>{task.title="早期执行 "+(i+1);task.status="done";task.finishedAt=task.createdAt+1;});
+  await employee.updateTask(id,task=>{task.title="早期执行 "+(i+1);task.requirementHistory=[version(currentGoal)];task.status="done";task.finishedAt=task.createdAt+1;});
  }
  const currentTask=await retry();
  await employee.updateTask(currentTask,task=>{
@@ -94,9 +110,11 @@ test("real App intent tab reads scoped P1 matter pages through H3, supports lega
  });
  const other=await add(title,"完全独立的需求");
  await employee.updateTask(other,task=>{task.status="done";task.finishedAt=task.createdAt+20;task.hadApprovedPartial=true;task.requirementHistory=[version(otherGoal,0,1,{at:task.createdAt+10}),{goal:"SYNTHETIC_MALFORMED_LATEST"} as any];});
+ const activeOther=await add(title,"另外一个活跃事项");
+ await employee.updateTask(activeOther,t=>{t.status="queued";t.requirementHistory=[version(otherGoal),{goal:"SYNTHETIC_MALFORMED_LATEST"} as any];});
  const legacyId="fixture-legacy-matter-singleton";
- const legacy={id:legacyId,employeeId:bot.id,creatorId:owner.id,title:"历史独立记录",text:"旧要求",status:"done",profile:"lightweight",cwd:dir,owner:{token:"",name:""},createdAt:now-500,plan:[],progress:[]};
- await store.putEmployeeTask(bot.id,legacyId,false,legacy.createdAt,JSON.stringify(legacy));
+ const legacy={id:legacyId,employeeId:bot.id,creatorId:owner.id,title:"历史独立记录",text:"旧要求",status:"queued",profile:"lightweight",cwd:dir,owner:{token:"",name:""},createdAt:now-500,plan:[],progress:[]};
+ await store.putEmployeeTask(bot.id,legacyId,true,legacy.createdAt,JSON.stringify(legacy));
  const matterId=(await employee.findTask(a))!.matterId!,otherMatter=(await employee.findTask(other))!.matterId!;
  assert.equal((await employee.findTask(currentTask))!.matterId,matterId);
  assert.notEqual(otherMatter,matterId);
@@ -105,16 +123,34 @@ test("real App intent tab reads scoped P1 matter pages through H3, supports lega
  assert.equal(first.status,200);assert.equal(page.tasks.length,30);assert.equal(page.hasMore,true);
  // Registered root must be on the second true host page; all fixture executions
  // were created through the actual task lifecycle, not a fabricated UI projection.
- const second=await fetch(origin+"/api"+route+"?before="+encodeURIComponent(page.nextBefore),{headers:ownerHeaders});
- assert.equal(second.status,200);assert.equal((await second.json() as any).tasks[0].id,a);
+ let cursor=page.nextBefore,all=page.tasks;
+ while(cursor){
+  const response=await fetch(origin+"/api"+route+"?before="+encodeURIComponent(cursor),{headers:ownerHeaders});
+  const tail=await response.json() as any;assert.equal(response.status,200);all=all.concat(tail.tasks);cursor=tail.nextBefore;
+ }
+ assert.equal(all.at(-1).id,a);assert.equal(all.find((r:any)=>r.id===a).requirementHistory.at(-1).goal,rootGoal);
  const before=(await store.all("SELECT id,data FROM objects WHERE kind=? ORDER BY id","matter:"+bot.id));
- const fixture={botId:bot.id,currentTask,matterId,otherMatter,legacyId,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
+ const fixture={botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
+ let reopened="";
+ transition=async step=>{
+  const close=async(id:string)=>employee.updateTask(id,t=>{t.status="done";t.finishedAt=t.createdAt+100;},{notify:false,schedule:false});
+  if(step==="anchor"){
+   await close(waiting);
+   await employee.updateTask(activeOther,t=>{t.status="approval";},{notify:false,schedule:false});
+  }else if(step==="remaining"){
+   for(const id of [...earlierIds,currentTask,early,activeOther])await close(id);
+   await store.putEmployeeTask(bot.id,legacyId,false,legacy.createdAt,JSON.stringify({...legacy,status:"done"}));
+  }else if(step==="again"){
+   reopened=await retry();await employee.updateTask(reopened,t=>{t.status="waiting";t.title="新的活跃续作";t.requirementHistory=[version("新一轮当前要求")];});
+  }else throw Error("unknown fixture action");
+  await employee.emitChanged();
+ };
  revoke=async()=>{headers=ownerHeaders;await post(botPath+"/sharing",{userId:member.id,access:"revoked"});};
  await writeFile(join(dir,"index.html"),'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><div id="app"></div><output id="result" style="position:fixed;left:-9999px">pending</output><script>window.__matterFixture='+JSON.stringify(fixture).replace(/</g,"\\u003c")+'</script><script type="module" src="/tests/matter-intent-app.browser-fixture.js"></script>');
  const browser=process.env.VEGA_CHROME_PATH||"chromium",url=origin+"/.tmp/"+basename(dir)+"/index.html";
  const shotDir=process.env.VEGA_MATTER_SCREENSHOTS;
  if(shotDir)await mkdir(shotDir,{recursive:true});
- for(const [width,scenario] of [[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"]] as const){
+ for(const [width,scenario] of [[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"]] as const){
   const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
   assert.equal(output,"PASS",width+" "+scenario+": "+output);
  }

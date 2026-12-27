@@ -3775,12 +3775,8 @@ const unread = useUnread(
                 :key="user.id + ':' + selectedEmployee + ':' + Boolean(employee.mine) + ':' + Boolean(employee.readOnly) + ':' + user.role"
                 :employee-id="selectedEmployee" :api="api"
                 :tasks="employee.tasks"
-                :focused-task="employeeFocusedTask?.id === employeeTaskFocus ? employeeFocusedTask : null"
                 :preferred-task-id="employeeIntentAnchor"
-                :has-more-tasks="!!employee.hasMoreFinishedTasks"
-                :loading-more-tasks="loadingMoreHistory"
                 @select-anchor="employeeIntentAnchor = $event"
-                @load-more-tasks="loadMoreEmployeeHistory"
                 @refresh-list="refreshEmployee(false, { fresh: true })"
                 @open-task="openEmployeeTask"
               />

@@ -11,15 +11,18 @@ const short = (value, max=320) => {
 /** Use only current authorized task-list identities. A missing matterId is
  * always a singleton legacy task, even when a title or execution chain matches.
  * The server's matter title is fetched only for the chosen anchor. */
-export function matterChoices(employeeId, tasks, focusedTask) {
+export function matterChoices(employeeId, tasks) {
   if(!employeeId || !Array.isArray(tasks))return [];
   const rows=new Map();
-  for(const t of [...tasks, ...(focusedTask?.id?[focusedTask]:[])]){
-    if(!t||typeof t.id!=="string"||!t.id||t.employeeId&&t.employeeId!==employeeId||isScheduleTemplate(t))continue;
+  for(const t of tasks){
+    if(!t||typeof t.id!=="string"||!t.id||t.employeeId&&t.employeeId!==employeeId)continue;
     if(!rows.has(t.id))rows.set(t.id,t);
   }
   const groups=new Map();
   for(const task of rows.values()){
+    // employee.tasks contains ALL active tasks. Never revive an off-list focused
+    // detail (it may have been closed, deleted, or is no longer visible).
+    if(isEnded(task.status)||task.status==="deleted"||isScheduleTemplate(task))continue;
     const id=clean(task.matterId),key=id?"matter:"+id:"task:"+task.id;
     const order=at(task.createdAt),title=short(clean(task.title)||clean(task.text),80)||"未命名任务";
     const current=groups.get(key);
@@ -47,19 +50,19 @@ export function matterResponse(employeeId, choice, anchor, value, previousCursor
   if(!employeeId||!choice?.members.some(m=>m.id===anchor)||!value||typeof value.registered!=="boolean"||
     !Array.isArray(value.tasks)||value.tasks.length>50||typeof value.hasMore!=="boolean")throw Error("事项信息已变化，请刷新后查看。");
   const expected=choice.matterId||null;
-  if(value.registered!==!!expected||value.matterId!==expected||
+  if(value.view!=="active"||value.registered!==!!expected||value.matterId!==expected||
     value.hasMore&&(!clean(value.nextBefore)||value.nextBefore===previousCursor)||
     !value.hasMore&&!!value.nextBefore)throw Error("事项信息已变化，请刷新后查看。");
   const seen=new Set();
   for(const task of value.tasks){
     if(!task||typeof task.id!=="string"||!task.id||task.employeeId!==employeeId||
-      (task.matterId||null)!==expected||seen.has(task.id))throw Error("事项信息已变化，请刷新后查看。");
+      (task.matterId||null)!==expected||seen.has(task.id)||isEnded(task.status)||task.status==="deleted")throw Error("事项信息已变化，请刷新后查看。");
     seen.add(task.id);
   }
-  if(!expected&&(previousCursor||value.hasMore||value.tasks.length!==1||value.tasks[0].id!==anchor))
+  if(!expected&&(previousCursor||value.hasMore||value.tasks.length>1||(value.tasks.length===1&&value.tasks[0].id!==anchor)))
     throw Error("历史事项记录已变化，请刷新后查看。");
   return {key:choice.key,employeeId,matterId:expected,legacy:!expected,
-    title:expected?clean(value.title)||"未命名事项":short(value.tasks[0].title)||"历史任务",
+    title:expected?clean(value.title)||"未命名事项":short(value.tasks[0]?.title)||"未归属任务",
     createdAt:at(value.createdAt),tasks:value.tasks,hasMore:value.hasMore,nextBefore:value.nextBefore||null};
 }
 

@@ -5,7 +5,7 @@ import "/web/src/style.css";
 const fixture=window.__matterFixture,result=document.getElementById("result"),params=new URL(location.href).searchParams;
 const scenario=params.get("scenario")||"owner",nativeFetch=window.fetch.bind(window);
 const requests=[],errors=[];
-let app;
+let app, holdNext=false, held=false, release;
 function check(ok,label){if(!ok)throw Error(label+"; "+(document.body.innerText||"").slice(0,900)+"; "+errors.join(";"))}
 async function wait(fn,label,ms=12000){
  const end=Date.now()+ms;
@@ -18,7 +18,7 @@ const nav=()=>document.querySelector(".employee-tabs");
 const navTab=(text)=>[...(nav()?.querySelectorAll("button")||[])].find(el=>el.querySelector(".tab-name")?.textContent.trim()===text&&el.getClientRects().length);
 const selector=()=>panel()?.querySelector('select[aria-label="切换事项"]');
 const matterCalls=()=>requests.filter(r=>r.path.endsWith("/matter"));
-const rootKey="matter:"+fixture.matterId,oldKey="task:"+fixture.legacyId,otherKey="matter:"+fixture.otherMatter;
+const rootKey="matter:"+fixture.matterId,oldKey="task:"+fixture.legacyId,otherKey="matter:"+fixture.otherActiveMatter;
 function geometry(){
  const node=panel();check(node,"missing panel");
  const b=node.getBoundingClientRect();
@@ -51,6 +51,14 @@ async function choose(key,expect){
   window.fetch=async(url,init={})=>{
    const u=new URL(url,location.href), method=String(init.method||"GET").toUpperCase();
    if(u.pathname.startsWith("/api/"))requests.push({path:u.pathname,query:u.search,method});
+   if(holdNext&&u.pathname.endsWith("/matter")){
+    holdNext=false;
+    // Capture an authentic earlier response. Ignore client cancellation in this
+    // one transport operation to test the component generation guard as well.
+    const res=await nativeFetch(url,{...init,signal:undefined});const bytes=await res.arrayBuffer();
+    held=true;await new Promise(r=>release=r);
+    return new Response(bytes,{status:res.status,headers:res.headers});
+   }
    return nativeFetch(url,init);
   };
   app=createVaporApp(App);app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
@@ -63,7 +71,10 @@ async function choose(key,expect){
   check(matterCalls().length===1&&matterCalls()[0].method==="GET","initial view must use exactly one matter GET");
   check(![...panel().querySelectorAll(".intent-card")].some(x=>x.textContent.includes(fixture.oldGoal)),"obsolete understanding appeared as current");
   check(!panel().querySelector(".matter-pending").textContent.includes("早期执行"),"historical unknown was marked actionable");
-  check(panel().querySelector(".matter-neutral-records")?.textContent.includes("其他未展示意图"),"honest historical gaps not retained");
+  check(!contents().includes("早期执行")&&!contents().includes(fixture.rootGoal)&&!contents().includes("查找更早事项"),"closed execution leaked into active tab");
+  check(![...selector().options].some(o=>o.value==="matter:"+fixture.otherMatter),"closed-only matter was offered");
+  check(new URLSearchParams(matterCalls()[0].query).get("view")==="active","missing active server projection");
+  check([...panel().querySelectorAll(".intent-sources button")].length===1,"completed sources merged into current conclusion");
   check(panel().querySelector("ol.matter-events")?.textContent.includes("最新进展"),"actual current observation should be in chronology");
   check([...selector().options].length===3,"same-title matter and legacy should not merge");
   const checkOther=async()=>{
@@ -71,14 +82,26 @@ async function choose(key,expect){
    check(!panel().querySelector(".intent-card")&&contents().includes("目前尚无可确认的当前理解"),"invalid newest intent revived an older current card");
    check(!contents().includes("SYNTHETIC_MALFORMED_LATEST"),"incomplete intent body was disclosed");
    check([...panel().querySelectorAll(".matter-event")].some(e=>e.textContent.includes("历史意图")&&e.textContent.includes(fixture.otherGoal)),"valid earlier history was discarded");
-   check(panel().querySelector(".matter-event strong.warn")?.textContent==="部分交付"&&!panel().querySelector(".matter-event strong.ok"),"partial delivery presented as complete");
+   check(!contents().includes("部分交付"),"a completed execution appeared in active history");
   };
-  if(scenario==="owner"){
+  if(scenario==="lifecycle"){
+   const change=async step=>check((await nativeFetch("/__matter_transition/"+step,{method:"POST"})).ok,"fixture lifecycle failed");
+   // Start a stale request for the current (waiting) anchor; its response can arrive after rebinding.
+   check(matterCalls()[0].path.includes("/"+fixture.waiting+"/"),"expected selected waiting anchor");
+   holdNext=true;panel().querySelector(".matter-refresh").click();await wait(()=>held,"earlier response captured");
+   await change("anchor");
+   await wait(()=>selector()?.value===rootKey&&contents().includes(fixture.currentGoal)&&!contents().includes(fixture.pendingQuestion),"should retain active siblings without user refresh",15000);
+   release();await new Promise(r=>setTimeout(r,120));
+   check(!contents().includes(fixture.pendingQuestion),"late prior result revived a completed anchor");
+   await change("remaining");await wait(()=>contents().includes("当前没有进行中的任务")&&!selector()&&!panel().querySelector(".intent-card"),"last task did not clear the tab");
+   await change("again");await wait(()=>contents().includes("新一轮当前要求")&&selector()?.value===rootKey,"new redispatch not shown automatically");
+   check(!contents().includes(fixture.currentGoal)&&!contents().includes(fixture.pendingQuestion),"redispatch revived closed intent");
+  }else if(scenario==="owner"){
    check(contents().includes(fixture.pendingQuestion),"actual current pending question not visible");
-   const more=[...panel().querySelectorAll("button")].find(b=>b.textContent.includes("加载事项更早执行"));
+   const more=[...panel().querySelectorAll("button")].find(b=>b.textContent.includes("加载更多未完结任务"));
    check(more,"server paging unavailable");
    more.click();
-   await wait(()=>contents().includes(fixture.rootGoal),"older real execution not paged");
+   await wait(()=>contents().includes("较早的活跃任务"),"older live execution not paged");
    check(matterCalls().length===2&&new URLSearchParams(matterCalls()[1].query).has("before"),"paging didn't use actual opaque cursor");
    check(panel().querySelector("ol.matter-events"),"one chronology absent");
    check(document.querySelectorAll("ol.matter-events").length===1,"multiple visual histories");
@@ -104,7 +127,7 @@ async function choose(key,expect){
     const changed=await nativeFetch("/__matter_fixture_revoke",{method:"POST"});
     check(changed.ok,"fixture could not revoke the grant");
     const refresh=panel()?.querySelector('[aria-label="刷新当前事项"]');if(refresh&&refresh.getClientRects().length)refresh.click();
-    const denied=await nativeFetch("/api/employees/"+fixture.botId+"/tasks/"+fixture.currentTask+"/matter");
+    const denied=await nativeFetch("/api/employees/"+fixture.botId+"/tasks/"+fixture.currentTask+"/matter?view=active");
     check(denied.status===404||denied.status===403,"revoked grant still reads matter API");
     await wait(()=>!document.body.innerText.includes(fixture.currentGoal),"revoked UI retained private stale matter");
    }

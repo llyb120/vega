@@ -150,12 +150,38 @@ export async function detachTaskMatter(store:Store,employee:string,owner:string,
 
 /** Existing composite objects(kind,id) index is the keyset index. Read-only,
  * bounded even if stale rows are present, and no schema migration/JSON scan. */
-export async function matterPage(store:Store,employee:string,owner:string,anchor:Task,opts:{limit?:number;before?:string}={}) {
+export async function matterPage(store:Store,employee:string,owner:string,anchor:Task,opts:{limit?:number;before?:string;activeOnly?:boolean}={}) {
   const record=await registeredMatter(store,employee,owner,anchor);
-  if(!record)return {record:undefined,tasks:[anchor],hasMore:false,nextBefore:undefined};
+  if(!record){
+    // A read never registers an old singleton or repairs a dangling registration.
+    const visible=!opts.activeOnly||(!anchor.matterId&&!(anchor.schedule?.repeat&&!anchor.scheduleTemplateId)&&
+      !!await store.one("SELECT 1 AS ok FROM employee_tasks WHERE employee=? AND id=? AND active=1",employee,anchor.id));
+    return {record:undefined,tasks:visible?[anchor]:[],hasMore:false,nextBefore:undefined};
+  }
   const limit=Math.max(1,Math.min(50,Math.trunc(opts.limit||30)));
   if(opts.before!==undefined&&!validCursor(opts.before))throw Error("Invalid matter cursor");
   const kind=memberKind(employee,record.id);
+  if(opts.activeOnly){
+    // Qualify against active rows before LIMIT; continue past bad/stale
+    // membership records without treating them as results or page boundaries.
+    const found:{key:string;task:Task}[]=[],scope=scopeKey(record.scope);
+    let cursor=opts.before;
+    while(found.length<=limit){
+      const take=limit+1-found.length;
+      const rows=await store.activeMatterMembers(employee,kind,take,cursor);
+      for(const row of rows){
+        let m:Member,t:Task;
+        try{m=JSON.parse(row.member);t=JSON.parse(row.task);}catch{continue;}
+        if(m?.taskId!==row.taskId||m.scopeKey!==scope||t?.id!==row.taskId||t.matterId!==record.id||
+           !fitsTask(record,employee,owner,t)||memberKey(t)!==row.id||(t.schedule?.repeat&&!t.scheduleTemplateId))continue;
+        found.push({key:row.id,task:t});
+      }
+      if(rows.length<take)break;
+      cursor=rows.at(-1)!.id;
+    }
+    const hasMore=found.length>limit,page=found.slice(0,limit);
+    return {record,tasks:page.map(row=>row.task),hasMore,nextBefore:hasMore?page.at(-1)?.key:undefined};
+  }
   const raw=await store.all(`SELECT id,data FROM objects WHERE kind=?${opts.before?" AND id<?":""} ORDER BY id DESC LIMIT ?`,
     ...(opts.before?[kind,opts.before,limit+1]:[kind,limit+1])) as {id:string;data:string}[];
   const hasMore=raw.length>limit,slice=raw.slice(0,limit);

@@ -1455,6 +1455,24 @@ export class Store {
       employee,
     ) as { tag: string | null; groupId: string | null; groupName: string | null }[];
   }
+  /** The Intent tab looks up a bounded page of active members, not the last N
+   * historical entries. Drive the join from employee_tasks(employee,active)
+   * and seek exact objects(kind,id) keys even when there are years of history.
+   * The key is derived from the task's immutable recorded creation time, not
+   * the row's import time (old records can legitimately have no timestamp). */
+  async activeMatterMembers(employee:string,kind:string,limit:number,before?:string) {
+    const sqlite=this.db.dialect==="sqlite",path="$.createdAt",value=this.jsonOf("t.data",path);
+    const numericType=sqlite?"json_type(t.data,'$.createdAt')='integer'":"JSON_TYPE(JSON_EXTRACT(t.data,'$.createdAt'))='INTEGER'";
+    const at=`CASE WHEN ${numericType} AND ${value} BETWEEN 0 AND 9007199254740991 THEN ${value} ELSE 0 END`;
+    const key=sqlite?`printf('%016d:%s',${at},t.id)`:`CONCAT(LPAD(CAST(${at} AS CHAR),16,'0'),':',t.id)`;
+    // With a cursor SQLite may otherwise choose the historical member index
+    // as the outer loop, then rescan active tasks for every old member.
+    const join=sqlite?"CROSS JOIN":"STRAIGHT_JOIN";
+    return await this.all(`SELECT m.id,m.data AS member,t.id AS taskId,t.data AS task
+      FROM employee_tasks t ${join} objects m ON m.kind=? AND m.id=${key}
+      WHERE t.employee=? AND t.active=1${before?" AND m.id<?":""} ORDER BY m.id DESC LIMIT ?`,
+      kind,employee,...(before?[before]:[]),limit) as {id:string;member:string;taskId:string;task:string}[];
+  }
   /** All active tasks plus the most recent `finishedLimit` ended tasks (ordered by created,seq). By default excludes ended recurring child runs from the ended list. */
   async employeeTasksPage(
     employee: string,
