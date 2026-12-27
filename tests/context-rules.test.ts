@@ -31,6 +31,7 @@ test("context rules use first case-insensitive ID/name match without changing ma
   assert.equal(modelContext(provider, "alias", { ...original.alias, limit: { context: 64000 } }).context, 64000);
   assert.equal(modelContext(provider, "haiku", { contextWindow: 64000 }).context, 64000);
   assert.deepEqual(Object.keys(modelEntries(catalogContextModels({ empty: {} }))), ["empty"]);
+  assert.deepEqual(Object.keys(modelEntries({ empty: { channelLimits:{output:32000}, providerOutputCap:32000 } })), ["empty"], "a freshly observed ceiling alone still describes a model row");
   assert.deepEqual(original, before);
   assert.equal(models.alias.limit.context, 400000);
 });
@@ -98,39 +99,41 @@ test("output discovery respects the selected channel, explicit caps and standalo
       "deepseek-v4.1-flash": { limit: { output: 384000 } },
     } },
   };
+  const labs = { ["deepseek/"+id]: {id:"deepseek/"+id,limit:{context:1000000,output:384000}} };
   const rows = convertCatalog({ data: [
     { id }, { id: "mixed", top_provider: { max_completion_tokens: 0 }, max_output_tokens: -1 },
     { id: "foo", max_completion_tokens: "4096", max_output_tokens: 8192 },
     { id: "bad", maxOutputTokens: "NaN", max_output_tokens: 3.5, metadata: { output_budget: 123 } },
     { id: "other", limit: { output: 8192 } }, { id: "alias", maxOutputTokens: "8192" },
     { id: "deepseek-v4.1-flash-fast" },
-  ] }, undefined, catalog, "gateway");
-  assert.equal(rows[id].limit.output, 393216);
+  ] }, undefined, catalog, "gateway", undefined, labs);
+  assert.equal(rows[id].limit.output, 384000);
   assert.equal(rows.mixed.limit.output, 88000);
-  assert.equal(rows.foo.limit.output, 4096);
+  assert.equal(rows.foo.providerOutputCap, 4096);
+  assert.equal(rows.foo.limit, undefined);
   assert.equal(rows.bad.limit, undefined);
-  assert.equal(rows.other.limit.output, 8192);
-  assert.equal(rows.alias.limit.output, 8192);
-  assert.equal(rows["deepseek-v4.1-flash-fast"].limit.output, 384000);
+  assert.equal(rows.other.providerOutputCap, 8192);
+  assert.equal(rows.alias.providerOutputCap, 8192);
+  assert.equal(rows["deepseek-v4.1-flash-fast"].limit,undefined);
   assert.equal(rows["deepseek-v4.1-flash"], undefined);
   const eco = "deepseek-v4.1-flash-eco-1214";
   const onlyEco = { data: [{ id: eco, metadata: { output_budget: 32000 } }] };
-  assert.equal(convertCatalog(onlyEco, undefined, catalog, "opendesign")[eco].limit.output, 393216);
-  assert.equal(convertCatalog(onlyEco, undefined, undefined, "opendesign")[eco].limit.output, 32000);
-  const saved = enrichSavedModelsCapabilities({ [id]: { reasoning: false }, Mixed: { variants: { high: {} } } }, catalog, "gateway");
-  assert.equal(saved[id].limit.output, 393216);
+  assert.equal(convertCatalog(onlyEco, undefined, catalog, "opendesign")[eco].limit, undefined);
+  assert.equal(convertCatalog(onlyEco, undefined, undefined, "opendesign")[eco].limit, undefined);
+  const saved = enrichSavedModelsCapabilities({ [id]: { reasoning: false }, Mixed: { variants: { high: {} } } }, catalog, "gateway", undefined, labs);
+  assert.equal(saved[id].limit.output, 384000);
   assert.equal(saved.Mixed.limit.output, 88000);
 });
 
 test("output discovery, saved preferences, both scopes and the wire body agree", async () => {
   const id = "deepseek-v4.1-flash", preset = "opendesign";
   const catalog = new Catalog({} as any, {} as any);
-  const data = { deepseek: { models: { [id]: { limit: { output: 393216 } } } } };
+  const data = { opendesign: { models: { [id]: { limit: { context: 1048000, output: 393216 } } } } };
   catalog.modelMetadata = async () => ({ at: Date.now(), data });
   const entry: Record<string, any> = { id, metadata: { context_limit: 1048000, output_budget: 32000 } };
   catalog.models = async () => ({ models: convertCatalog({ data: [entry] }, undefined, data, preset) });
   const provider = { preset, options: { baseURL: "https://example.test/v1" }, models: {
-    [id]: { contextSource: "catalog", limit: { output: 32000 } },
+    [id]: { contextSource: "catalog", outputSource: "catalog", limit: { output: 32000 } },
   } };
   const verify = async (models: any, expected: number) => {
     const config = { model: "od/" + id, provider: { od: { ...provider, models } } };
@@ -154,7 +157,7 @@ test("output discovery, saved preferences, both scopes and the wire body agree",
   const draft = mergeCatalogModels(catalogContextModels(discovery.models), provider.models, "discovery");
   assert.equal(draft[id].outputSource, "catalog");
   assert.equal(draft[id].limit.output, 393216);
-  data.deepseek.models[id].limit.output = 128000;
+  data.opendesign.models[id].limit.output = 128000;
   await verify(draft, 128000);
   await verify({ [id]: { limit: { output: 32000 } } }, 32000);
   await verify({ [id]: { maxOutputTokens: 16384 } }, 16384);
@@ -164,7 +167,36 @@ test("output discovery, saved preferences, both scopes and the wire body agree",
   await verify(manual, 8192);
   const capped = await catalog.discoverModels({ ...provider, models: manual });
   assert.equal(capped.models[id].limit.output, 32000);
-  assert.equal(capped.models[id].catalogOutput, 8192);
+  assert.equal(capped.models[id].directoryLimits.output, 128000);
+  assert.equal(capped.models[id].providerOutputCap, 8192);
   delete entry.max_completion_tokens;
-  await verify(capped.models, 32000);
+  await verify(capped.models, 8192); // omitted maximum cannot erase the stored hard ceiling
+  entry.max_completion_tokens = 65536;
+  await verify(capped.models, 32000); // explicit new maximum supersedes the old one; manual stays 32k
+});
+
+test("exact lab vs channel vs unknown SKU; two relays, fixed date, partial metadata and false friends", () => {
+  const id = "deepseek-v4.1-flash-1214", key = "deepseek/"+id;
+  const labs = { [key]: {id:key,limit:{context:1000000,output:384000}},
+    "a/shared":{id:"a/shared",limit:{output:30000}}, "b/shared":{id:"b/shared",limit:{output:60000}} };
+  const data = { p: {models:{[id]:{limit:{output:180000,context:800000}}}},
+    q:{models:{[id]:{limit:{output:64000,context:200000}}}} };
+  const providerEntry = {id, context_length:1048000,max_completion_tokens:32000,metadata:{output_budget:120000}};
+  const external = {data:[providerEntry, {id:"deepseek-v4.1-flash-eco-1214"}, {id:"unrelated/route-"+id}, {id:"shared"}]};
+  for (const [channel,want] of [["p",180000],["q",64000],["missing",384000]] as const) {
+    const row = convertCatalog(external,undefined,data,channel,undefined,labs)[id];
+    assert.equal(row.limit.output,want);
+    assert.equal(row.directoryLimits.kind,channel==="missing"?"model":"provider");
+    assert.equal(row.providerOutputCap,32000);
+    assert.equal(row.providerContextCap,1048000);
+  }
+  const rows=convertCatalog(external,undefined,data,"missing",undefined,labs);
+  for (const other of ["deepseek-v4.1-flash-eco-1214","unrelated/route-"+id,"shared"]) {
+    assert.deepEqual(rows[other].directoryLimits,{});
+    assert.equal(rows[other].limit,undefined);
+  }
+  const noLab = convertCatalog({data:[providerEntry]},undefined,data,"missing")[id];
+  assert.equal(noLab.limit,undefined,"cannot borrow another channel's limit");
+  assert.equal(noLab.providerOutputCap,32000);
+  assert.equal(noLab.directoryLimits,undefined,"unavailable lab dataset is not an authoritative miss");
 });

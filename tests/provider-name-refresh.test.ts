@@ -78,3 +78,52 @@ test("actual directory parser excludes absent/fallback labels from the authorita
     assert.equal(hits,2);
   } finally {await store.close();await new Promise<void>(resolve=>server.close(()=>resolve()));}
 });
+
+test("only saved individual overrides survive atomic directory refresh; raw drafts and ambiguous paths stay private", async () => {
+  const store=await Store.open(":memory:");
+  try {
+    const catalog=new Catalog(store,{} as any);
+    catalog.modelMetadata=async()=>null;
+    const observation={directoryLimits:{kind:"model",reference:"vendor/pinned",context:1000000,output:384000},channelLimits:{context:1048000,output:32000}};
+    const raw:any={name:"X",preset:"openai-compatible",options:{baseURL:"https://fixture.invalid/v1",apiKey:"fixture-only"},models:{
+      output:{name:"Old",outputSource:"manual",limit:{output:65536},cost:{output:5}},ctx:{name:"Alias",nameSource:"manual",contextWindow:75000,contextSource:"manual"},
+      legacy:{limit:{output:120000},contextSource:"catalog"},auto:{name:"same",nameSource:"catalog",catalogName:"same",outputSource:"catalog",limit:{output:120000}},
+      vendor:{dup:{name:"first"}}, "vendor/dup":{name:"second"},
+    }};
+    const config:any={provider:{x:raw},keep:{a:1}};
+    await store.put("config",config);
+    const draft=structuredClone(raw);draft.models.output.limit.output=999;draft.models.auto.newlyTyped="draft";draft.models.ctx.name="unsaved";draft.name="draft";
+    catalog.models=async()=>({models:Object.fromEntries(["output","ctx","legacy","auto","vendor/dup","unconfigured"].map(id=>[id,{name:id==="auto"?"same":"new",...observation}]))});
+    const requireRefresh=()=>discoverAndRefreshProviderNames(store,catalog,"x",draft,config);
+    const result=await requireRefresh();
+    const out=(await store.get<any>("config",{})).provider.x;
+    assert.equal(result.updatedLimits,4);
+    assert.equal(out.models.output.limit.output,65536);assert.equal(out.models.output.limit.context,1000000);
+    assert.equal(out.models.ctx.name,"Alias");assert.equal(out.models.ctx.limit.output,384000);assert.equal(out.models.ctx.limit.context,75000);
+    assert.equal(out.models.legacy.outputSource,"legacy");assert.equal(out.models.legacy.limit.output,120000);
+    assert.equal(out.models.auto.limit.output,384000);assert.equal(out.models.auto.providerOutputCap,32000);
+    assert.equal(out.models.auto.newlyTyped,undefined);assert.equal(out.name,"X");assert.deepEqual(out.models.output.cost,{output:5});
+    assert.deepEqual(out.models.vendor,raw.models.vendor);assert.deepEqual(out.models["vendor/dup"],raw.models["vendor/dup"]);assert.equal(out.models.unconfigured,undefined);
+    assert.equal((await requireRefresh()).updatedLimits,0,"replaying same metadata is idempotent");
+  } finally {await store.close();}
+});
+
+test("same-connection cap survives a temporarily missing limit and reopens; other connection cannot borrow it", async () => {
+  const {createServer}=await import("node:http");
+  const store=await Store.open(":memory:");
+  let cap:number|undefined=32000;
+  const server=createServer((_req,res)=>{res.setHeader("content-type","application/json");res.end(JSON.stringify({data:[{id:"sku",max_completion_tokens:cap}]}));});
+  try {
+    await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));const addr=server.address();assert(addr&&typeof addr==="object");
+    const read=async(c:Catalog,key:string)=>{
+      c.modelMetadata=async()=>({at:Date.now(),data:{},labs:{"lab/sku":{id:"lab/sku",limit:{output:384000,context:1000000}}}});
+      return (await c.discoverModels({api:"openai-completions",preset:"openai-compatible",options:{baseURL:"http://127.0.0.1:"+addr.port+"/v1",apiKey:key}})).models.sku;
+    };
+    const first=await read(new Catalog(store,{} as any),"a");assert.equal(first.providerOutputCap,32000);assert.equal(first.limit.output,384000);
+    cap=undefined;
+    const prior=await read(new Catalog(store,{} as any),"a");assert.deepEqual(prior.channelLimits,{output:32000,retained:["output"]});
+    assert.equal((await read(new Catalog(store,{} as any),"b")).providerOutputCap,undefined);
+    cap=128000;
+    const fresh=await read(new Catalog(store,{} as any),"a");assert.deepEqual(fresh.channelLimits,{output:128000});assert.equal(fresh.limit.output,384000);
+  } finally {server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));await store.close();}
+});

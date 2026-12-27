@@ -1,4 +1,5 @@
-import { mergeOutputLimit } from "./output-limit";
+import { applyObservedLimits, observeLimits } from "./directory-limits";
+import { mergeOutputLimit, outputTokens } from "./output-limit";
 import { keepOwnNameSource, observedName, syncCatalogName } from "./model-names";
 
 export const REASONING_EFFORT_PRESETS = [
@@ -253,8 +254,21 @@ function mergeSingleCatalogAndSavedModel(
         }
       : {}),
   };
-  mergeOutputLimit(merged, dyn, saved, source === "discovery");
-  if (hasExplicitSavedContext && saved.contextSource === undefined) {
+  const historicalChannel = saved.channelLimits || outputTokens(saved.providerOutputCap) || outputTokens(saved.providerContextCap);
+  const legacyLiveChannel = {
+    context: outputTokens(dyn.providerContextCap),
+    output: outputTokens(dyn.providerOutputCap),
+  };
+  if (dyn.directoryLimits !== undefined || dyn.channelLimits !== undefined) {
+    applyObservedLimits(merged, saved, {
+      ...observeLimits(dyn),
+      ...(dyn.channelLimits === undefined && historicalChannel ? { channelLimits: legacyLiveChannel } : {}),
+    });
+  } else {
+    mergeOutputLimit(merged, dyn, saved, source === "discovery");
+    if (historicalChannel) applyObservedLimits(merged, saved, { channelLimits: legacyLiveChannel });
+  }
+  if (dyn.directoryLimits === undefined && hasExplicitSavedContext && saved.contextSource === undefined) {
     delete merged.contextSource;
   }
   if (dynHasVariants && (source === "discovery" || !savedHasVariants || saved.contextSource === "catalog")) {
@@ -290,7 +304,10 @@ export function mergeCatalogModels(
       continue;
     }
     const ciSavedKey = savedByLower.get(catKey.toLowerCase());
-    if (ciSavedKey && !Object.prototype.hasOwnProperty.call(catalogModels, ciSavedKey)) {
+    // Token limits and ceilings are bound to an exact routable ID. A case sibling
+    // can be a different SKU; do not transfer its observation to the stored ID.
+    if (ciSavedKey && dyn?.directoryLimits === undefined && dyn?.channelLimits === undefined &&
+        !Object.prototype.hasOwnProperty.call(catalogModels, ciSavedKey)) {
       if (isPlainRecord(dyn) && !matchedCatalogBySaved.has(ciSavedKey)) {
         matchedCatalogBySaved.set(ciSavedKey, dyn);
       }
@@ -387,8 +404,9 @@ function backfillDuplicateModelFields(
     delete next.contextSource;
   }
   // Snapshot-specific caps and manual settings belong only to their exact ID.
-  for (const key of ["providerOutputCap", "outputSource", "outputBudget", "catalogOutput"])
+  for (const key of ["limit", "maxOutputTokens", "contextWindow", "providerContextCap", "contextSource", "directoryLimits", "channelLimits", "providerOutputCap", "outputSource", "outputBudget", "catalogOutput"])
     if (!Object.hasOwn(winner, key)) delete next[key];
+  if (winner.limit) next.limit = { ...winner.limit };
   if (!Object.hasOwn(winner, "name") && loser.nameSource === "manual") delete next.name;
   return keepOwnNameSource(next, winner);
 }

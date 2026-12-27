@@ -19,15 +19,13 @@ export function mergeOutputLimit(merged: ModelRow, live: ModelRow, saved: ModelR
     ? outputTokens(live.catalogOutput)
     : outputTokens(live.limit?.output);
   const previous = outputTokens(saved.limit?.output ?? saved.maxOutputTokens);
-  // Older OpenDesign discoveries persisted the gateway budget without a source marker.
-  // Only migrate a matching budget on a catalog row. Unmarked handwritten limits stay pinned.
-  const copiedBudget = !saved.outputSource && saved.contextSource === "catalog" &&
-    previous && previous === live.outputBudget;
-  const manual = previous && saved.outputSource !== "catalog" && !copiedBudget;
+  // Old data with no per-field source may be handwritten. Context provenance must
+  // never determine ownership of the independent output field.
+  const manual = previous && saved.outputSource !== "catalog";
   const output = manual ? previous : incoming ?? previous;
   if (output) {
     merged.limit = { ...merged.limit, output };
-    merged.outputSource = manual ? "manual" : "catalog";
+    merged.outputSource = manual ? (saved.outputSource === "manual" ? "manual" : "legacy") : "catalog";
   }
   if (manual && incoming) merged.catalogOutput = incoming;
   else if (!manual) delete merged.catalogOutput;

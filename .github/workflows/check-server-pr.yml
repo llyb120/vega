@@ -69,6 +69,7 @@ jobs:
           tests/delivery-quality.test.ts
           tests/model-name-sync.test.ts
           tests/provider-name-refresh.test.ts
+          tests/model-cap-retention.test.ts
           tests/model-protocol.test.ts
           tests/model-receipt.test.ts
           tests/ordinary-delivery-marker.test.ts

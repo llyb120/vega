@@ -39,10 +39,10 @@ test("original CommandCode endpoint fixture: mixed protocols, agent-only filteri
   assert.deepEqual(models["claude-opus-5-5"], {
     api: "anthropic-messages",
     name: "Claude Opus 5.5",
-    limit: { context: 1000000 },
+    channelLimits: { context: 1000000 }, providerContextCap: 1000000,
   });
   assert.deepEqual(models["deepseek/deepseek-v4-pro"], {
-    limit: { context: 1000000 },
+    channelLimits: { context: 1000000 }, providerContextCap: 1000000,
   });
   assert(!models["jev-1"] && !models.odd);
 });
@@ -180,8 +180,7 @@ test("lean openai-compatible catalog: builtin table fills models.dev-aligned eff
     "grok-4.7": ["low", "medium", "high", "xhigh"],
   };
   for (const [id, efforts] of Object.entries(expectedEfforts)) {
-    assert.equal(models[id].limit.context, 200000, id + " context");
-    assert.equal(models[id].limit.output, 128000, id + " output");
+    assert.equal(models[id].limit, undefined, id + ": builtins are not a directory");
     assert.equal(models[id].reasoning, true, id + " reasoning");
     assert.equal(models[id].options.supportsReasoningEffort, true, id + " effort flag");
     assert.deepEqual(
@@ -195,7 +194,7 @@ test("lean openai-compatible catalog: builtin table fills models.dev-aligned eff
   assert.equal(models["gpt-image-2"].reasoning, false);
   assert.equal(models["gpt-image-2"].variants, undefined);
   assert.deepEqual(models["gpt-image-2"].modalities?.input, ["text", "image"]);
-  assert.equal(models["gpt-image-2"].limit.context, 32000);
+  assert.equal(models["gpt-image-2"].limit, undefined);
   // Case-insensitive exact id match still enriches.
   assert.equal(models["GPT-5.5"].reasoning, true);
   assert.ok(models["GPT-5.5"].variants.xhigh);
@@ -404,7 +403,7 @@ test("openai-compatible lean catalog: models.dev enriches before builtin table",
     },
     undefined,
     catalog,
-    "openai-compatible",
+    "openai-compatible", undefined, undefined, "openai",
   );
   assert.equal(models["gpt-5.5"].limit.context, 1050000);
   assert.equal(models["gpt-5.5"].limit.output, 128000);
@@ -414,12 +413,12 @@ test("openai-compatible lean catalog: models.dev enriches before builtin table",
     ["high", "low", "medium", "none", "xhigh"],
   );
   // Builtin only fills ids models.dev did not cover.
-  assert.equal(models["gpt-live-1-mini"].limit.context, 128000);
+  assert.equal(models["gpt-live-1-mini"].limit, undefined);
   assert.equal(models["gpt-live-1-mini"].options.reasoningEffort, "low");
   assert.ok(models["gpt-live-1-mini"].variants.medium);
 });
 
-test("priority: gateway fields > models.dev > builtin table", () => {
+test("directory and channel maxima are independent; transport capability flags still come from the gateway", () => {
   const catalog = {
     openai: {
       models: {
@@ -448,9 +447,10 @@ test("priority: gateway fields > models.dev > builtin table", () => {
     },
     undefined,
     catalog,
-    "openai-compatible",
+    "openai-compatible", undefined, undefined, "openai",
   );
-  assert.deepEqual(models["gpt-5.5"].limit, { context: 400000, output: 50000 });
+  assert.deepEqual(models["gpt-5.5"].channelLimits, { context: 400000, output: 50000 });
+  assert.deepEqual(models["gpt-5.5"].limit,{context:1050000,output:128000});
   assert.deepEqual(Object.keys(models["gpt-5.5"].variants).sort(), ["high", "low"]);
 });
 
@@ -467,7 +467,8 @@ test("gateway capability fields win over builtin table", () => {
       },
     ],
   });
-  assert.deepEqual(models["gpt-5.5"].limit, { context: 400000, output: 50000 });
+  assert.deepEqual(models["gpt-5.5"].channelLimits, { context: 400000, output: 50000 });
+  assert.equal(models["gpt-5.5"].limit,undefined);
   assert.deepEqual(Object.keys(models["gpt-5.5"].variants).sort(), ["high", "low"]);
 });
 
@@ -522,7 +523,8 @@ test("OpenDesign keeps models with partial supported_parameters; other providers
     assert.equal(!!models[id], c.want, c.name);
   }
   const model = convertCatalog({ data: [partial] }, undefined, undefined, "opendesign")[id];
-  assert.deepEqual(model.limit, { context: 1048000, output: 32000 });
+  assert.deepEqual(model.channelLimits,{context:1048000});
+  assert.equal(model.limit,undefined,"recommended budget is not a directory value or a hard cap");
   assert.deepEqual(model.modalities.input, ["text", "image"]);
 });
 
