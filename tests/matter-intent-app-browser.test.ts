@@ -253,7 +253,29 @@ test("real App matter workspace shows published revisions and active intentions 
    assert(await rsiDriver.waitIdle(0));assert.deepEqual(errors,[]);
  }
  await rsiDriver.control({action:"stop",id:rsiPlan.id},undefined,true,undefined,rsiActor);
- const fixture={dotMatter,dotRoot,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,rsiBot:rsiBot.id,rsiMatter:rsiPlan.matterId,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,legacyV1:oldV1.version.id,legacyV2:oldV2.version.id,legacyReport:legacyReport.id,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
+ // Separate private-dialog fixture exercises actual container resizing and
+ // independent draft/reply scopes without changing the original test BOT.
+ const responsiveBot=await post("/employees",{name:"事项布局测试",cwd:dir}),responsive=await engine.employee.for(responsiveBot.id),responsiveDialog=await responsive.chat(owner.id);
+ const makeResponsive=async(title:string)=>{
+   const request=await store.append(responsiveDialog.id,{role:"user",actorId:owner.id,text:title});
+   return (await responsive.execute("",{action:"add",kind:"todo",title,text:title},undefined,undefined,[],undefined,{origin:"model_chat",actorId:owner.id,sessionId:responsiveDialog.id,dmSource:{session:responsiveDialog.id,seq:request.seq!},matterContext:{session:responsiveDialog.id,seq:request.seq!}})).value.id as string;
+ };
+ const responsiveA=await makeResponsive("甲事项：跨平台调研与独立产物"),
+   responsiveB=await makeResponsive("乙事项：独立修订与检查");
+ const responsivePublish=async(taskId:string,count:number,name:string)=>{
+   const session=await store.newSession({employeeId:responsiveBot.id,taskId,ownerId:owner.id,cwd:dir});
+   await responsive.updateTask(taskId,t=>{t.status="running";t.workSession=session.id;t.plan=[{content:"提交实际产物",status:"in_progress"}];});
+   responsive.busy.set(taskId,{session:session.id,computer:false});
+   try{for(let i=0;i<count;i++){
+    const m=await store.append(session.id,{role:"assistant",model:"fixture/model",text:name+"的实际结果 "+(i+1)+"。"});
+    const result=await responsive.execute(taskId,{action:"progress",text:"已提交实际产物",stepOutput:{step:1,label:name+"产物 "+(i+1),ref:m.seq}});
+    assert.ok(result.value?.stepOutput,JSON.stringify(result.value));
+   }}finally{responsive.busy.delete(taskId);}
+ };
+ await responsivePublish(responsiveA,18,"甲");await responsivePublish(responsiveB,1,"乙");
+ for(let i=0;i<16;i++)await responsive.execute("",{action:"add",kind:"todo",title:i===15?"另一项超长中文EnglishWithoutBreaksABCDEFGHIJKLMNOPQRSTUVWXYZ12345678901234567890事项标题":"其他独立事项 "+(i+1),text:"独立目录记录"});
+ const responsiveMatterA=(await responsive.findTask(responsiveA))!.matterId!,responsiveMatterB=(await responsive.findTask(responsiveB))!.matterId!;
+ const fixture={responsiveBot:responsiveBot.id,responsiveMatterA,responsiveMatterB,responsiveA,responsiveB,responsiveNote:"谢谢，只讨论乙事项，不执行。",dotMatter,dotRoot,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,rsiBot:rsiBot.id,rsiMatter:rsiPlan.matterId,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,legacyV1:oldV1.version.id,legacyV2:oldV2.version.id,legacyReport:legacyReport.id,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
  let reopened="",firstTask="",afterLegacyMaterialization:typeof before|undefined;
  transition=async step=>{
   if(step==="first"){
@@ -293,7 +315,14 @@ test("real App matter workspace shows published revisions and active intentions 
   }else throw Error("unknown fixture action");
   await employee.emitChanged();
  };
- revoke=async()=>{headers=ownerHeaders;await post(botPath+"/sharing",{userId:member.id,access:"revoked"});};
+ revoke=async()=>{
+  // The complete real multi-viewport suite intentionally creates more
+  // than the account's 20 physical browser sessions. The original setup
+  // login is evicted by policy; obtain a fresh actual administrator grant.
+  headers={Origin:origin,"Content-Type":"application/json"};
+  await post("/auth/login",{username:owner.username,password});
+  await post(botPath+"/sharing",{userId:member.id,access:"revoked"});
+ };
  await writeFile(join(dir,"index.html"),'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><div id="app"></div><output id="result" style="position:fixed;left:-9999px">pending</output><script>window.__matterFixture='+JSON.stringify(fixture).replace(/</g,"\\u003c")+'</script><script type="module" src="/tests/matter-intent-app.browser-fixture.js"></script>');
  // Reading a conclusion may use the selected version and one scoped
  // evidence slice; never pay for an LLM to reinterpret a timeline.
@@ -302,9 +331,9 @@ test("real App matter workspace shows published revisions and active intentions 
  const shotDir=process.env.VEGA_MATTER_SCREENSHOTS;
  if(shotDir)await mkdir(shotDir,{recursive:true});
  const only=process.env.VEGA_MATTER_SCENARIOS?.split(",").filter(Boolean);
- const scenarios=[[320,"rsi"],[390,"rsi"],[1280,"rsi"],[390,"rsi-readonly"],[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"directory"],[320,"history"],[390,"history"],[1280,"history"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
+ const scenarios=[[320,"rsi"],[390,"rsi"],[1280,"rsi"],[390,"rsi-readonly"],[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"responsive"],[390,"responsive"],[1024,"responsive"],[1280,"responsive"],[1440,"responsive"],[320,"directory"],[320,"history"],[390,"history"],[1280,"history"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
  for(const [width,scenario] of scenarios){if(only&&!only.includes(scenario))continue;
-  const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
+  const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,allowFixtureTab:scenario==="responsive",...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
   assert.equal(output,"PASS",width+" "+scenario+": "+output);
  }
  assert.equal(provider.mock.callCount(),0);
@@ -316,6 +345,15 @@ test("real App matter workspace shows published revisions and active intentions 
   assert.equal(output,"PASS",output);const end=Date.now()+8000;while(engine.active.has(dotDialog.id)&&Date.now()<end)await new Promise(r=>setTimeout(r,20));
   assert.equal(replies,1,"lost acknowledgement retries one normal conversational reply only");assert.equal((await employee.state({runs:false})).tasks.length,count);
   const sent=(await store.sharedMessages(dotDialog.id)).rows.filter(x=>x.role==="user"&&x.text===fixture.dotNote);assert.equal(sent.length,1);assert.equal(sent[0].matterReply?.matterId,dotMatter);
+ }
+ if(!only||only.includes("responsive-reply")){
+  await store.put("config",{model:"p/m",scenes:{lightweight:["p/m"]},provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{m:{limit:{context:128000,output:8192}}}}}});
+  let replies=0;const count=(await responsive.state({runs:false})).tasks.length;
+  engine.providers.chat=async()=>{replies++;return {role:"assistant",text:"收到，仅讨论乙事项。"};};
+  const output=await browserFixtureResult(browser,url+"?scenario=responsive-reply",join(dir,"profile-responsive-reply"),{width:1280,height:900,timeoutMs:50000,...(shotDir&&{screenshot:join(shotDir,"1280-responsive-reply.png")})});
+  assert.equal(output,"PASS",output);const end=Date.now()+8000;while(engine.active.has(responsiveDialog.id)&&Date.now()<end)await new Promise(r=>setTimeout(r,20));
+  assert.equal(replies,1);assert.equal((await responsive.state({runs:false})).tasks.length,count);
+  const got=(await store.sharedMessages(responsiveDialog.id)).rows.filter(x=>x.role==="user"&&x.text===fixture.responsiveNote);assert.equal(got.length,1);assert.equal(got[0].matterReply?.matterId,responsiveMatterB);assert.equal(got[0].matterReply?.anchorTaskId,responsiveB);assert.match(got[0].matterReply?.proof||"",/^[a-f0-9]{64}$/);
  }
  if(only)return;
  assert(afterLegacyMaterialization);

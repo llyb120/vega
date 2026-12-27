@@ -12,7 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
  */
 export async function browserFixtureResult(
   browser: string, url: string, profile: string,
-  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string; touch?: boolean; screenshotPath?: string; allowPopups?: boolean; reducedMotion?: boolean; allowFixtureEscape?: boolean } = {},
+  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string; touch?: boolean; screenshotPath?: string; allowPopups?: boolean; reducedMotion?: boolean; allowFixtureEscape?: boolean; allowFixtureTab?: boolean } = {},
 ): Promise<string> {
   const address = new URL(url);
   if (address.protocol !== "http:" || address.hostname !== "127.0.0.1")
@@ -84,6 +84,7 @@ export async function browserFixtureResult(
     if (opts.touch) await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 }, sessionId);
     if (opts.reducedMotion) await call("Emulation.setEmulatedMedia", {features:[{name:"prefers-reduced-motion",value:"reduce"}]},sessionId);
     let pressedEscape = false;
+    const pressedTabs=new Set<string>();
     const navigation = await call("Page.navigate", { url }, sessionId);
     if (navigation.errorText) throw Error(navigation.errorText);
     while (Date.now() < deadline) {
@@ -96,6 +97,11 @@ export async function browserFixtureResult(
           if (!pressedEscape) {
             pressedEscape=true;
             for (const type of ["rawKeyDown","keyUp"]) await call("Input.dispatchKeyEvent",{type,key:"Escape",code:"Escape",windowsVirtualKeyCode:27},sessionId);
+          }
+        } else if(opts.allowFixtureTab&&typeof result==="string"&&/^press-tab:[a-z0-9-]+$/.test(result)){
+          if(!pressedTabs.has(result)){
+            pressedTabs.add(result);
+            for(const type of ["rawKeyDown","keyUp"])await call("Input.dispatchKeyEvent",{type,key:"Tab",code:"Tab",windowsVirtualKeyCode:9},sessionId);
           }
         } else if (typeof result === "string" && result.trim() && result !== "pending") {
           // The report fixture requests a passing screenshot; the toolbar also

@@ -1,13 +1,12 @@
 <script setup vapor>
-import {computed,nextTick,onBeforeUnmount,ref,shallowRef,watch} from "vue";
+import {computed,nextTick,onBeforeUnmount,onMounted,ref,shallowRef,watch} from "vue";
 import Icon from "./Icon.vue";
-import EmployeeAvatar from "./EmployeeAvatar.vue";
 import {useOutbox,sharedOutboxStore} from "./use-outbox.js";
 import MessageText from "./MessageText.vue";
 import ReportReading from "./ReportReading.vue";
 import {shortTime} from "./task-status.js";
 import {filesArchiveBase} from "./markdown.js";
-const props=defineProps({employeeId:String,name:String,avatar:String,api:Function,tasks:Array,preferredTaskId:String,readOnly:Boolean});
+const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,readOnly:Boolean,active:{type:Boolean,default:true}});
 const emit=defineEmits(["open-task","select-anchor","close","open-chat"]);
 const listing=ref(false),directory=shallowRef([]),directoryCursor=ref(""),selected=ref("");
 const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),inline=shallowRef(null),problem=ref(""),busy=ref(false),busyDetail=ref(false),loaded=ref(false);
@@ -15,8 +14,21 @@ const archive=shallowRef([]),archiveCursor=ref(""),archiveOpen=ref(false);
 const choice=computed(()=>directory.value.find(item=>item.id===selected.value));
 const directoryRows=computed(()=>[...directory.value].sort((a,b)=>(b.recent?.at||b.createdAt||0)-(a.recent?.at||a.createdAt||0)));
 const chronological=computed(()=>[...cards.value].reverse());
-const detailScroll=ref(null),directoryScroll=ref(null),menu=ref(false),drafts=ref({}),replyNotice=ref("");
-let directoryPosition=0,detailPosition=0;
+const workspaceRoot=ref(null),detailHeading=ref(null),detailScroll=ref(null),directoryScroll=ref(null),menu=ref(false),drafts=ref({}),replyNotice=ref("");
+let directoryPosition=0,detailPosition=0,resumeAnchor="",observer;
+const detailPositions=new Map();
+const selectedButton=()=>[...(directoryScroll.value?.querySelectorAll(".matter-directory-item")||[])].find(e=>e.dataset.matterId===selected.value);
+function rememberDirectoryScroll(){if(props.active&&!listing.value&&directoryScroll.value?.getClientRects().length)directoryPosition=directoryScroll.value.scrollTop;}
+function rememberDetailScroll(){if(props.active&&loaded.value&&!busy.value&&!detail.value&&!archiveOpen.value&&selected.value&&detailScroll.value?.getClientRects().length)detailPositions.set(selected.value,detailScroll.value.scrollTop);}
+function rememberPosition(){
+ if(directoryScroll.value?.getClientRects().length)directoryPosition=directoryScroll.value.scrollTop;
+ if(detailScroll.value?.getClientRects().length&&selected.value) detailPositions.set(selected.value,detail.value||archiveOpen.value?detailPosition:detailScroll.value.scrollTop);
+}
+function restorePosition(id,token){
+ if(dead||!props.active||token!==generation||selected.value!==id)return;
+ if(detailScroll.value)detailScroll.value.scrollTop=detailPositions.get(id)||0;
+ if(directoryScroll.value?.getClientRects().length)directoryScroll.value.scrollTop=directoryPosition;
+}
 const draft=computed({get:()=>drafts.value[selected.value]||"",set:value=>{drafts.value[selected.value]=value;}});
 const outbox=useOutbox({key:()=>props.employeeId?`emp:${props.employeeId}`:"",store:sharedOutboxStore,readonly:()=>props.readOnly,
  send:message=>props.api("/employees/"+E(message._employeeId)+"/messages","POST",{text:message.text,clientMessageId:message.clientMessageId,matterReply:message.matterReply}),
@@ -30,7 +42,7 @@ async function sendMatterReply(){const c=choice.value,content=draft.value.trim()
  try{const sent=outbox.enqueue({text:content,_employeeId:props.employeeId,matterReply:{matterId:c.id,anchorTaskId:c.anchor}});draft.value="";await sent;}catch(e){replyNotice.value=e?.message||"暂时无法发送。";}}
 const outcomeLabel=item=>({history_edge:item?.title||"历史续作",archive_report:"归档报告",report:item?.previous?"结论已更新":"结论报告已发布",step:item?.previous?"产物已更新":"产物已发布",intent:item?.current?"当前意图已确认":"意图有调整",clarification:"你补充了要求",decision:"等待你的决定"})[item?.kind]||"暂无已记录的进展";
 const oneLine=(v,limit=48)=>typeof v==="string"&&v.trim()&&!/[\r\n]/.test(v)&&Array.from(v.trim()).length<=limit?v.trim():"";
-function preview(item){if(!item)return "";return oneLine(item.text,compact.value?36:48)|| (item.kind==="step"?oneLine(item.title)||outcomeLabel(item):item.kind==="intent"?oneLine(item.title)||outcomeLabel(item):outcomeLabel(item));}
+function preview(item){if(!item)return "";if(item.kind==="archive_report"||item.kind==="history_edge")return oneLine(item.title,compact.value?36:48)||outcomeLabel(item);return oneLine(item.text,compact.value?36:48)|| (item.kind==="step"?oneLine(item.title)||outcomeLabel(item):item.kind==="intent"?oneLine(item.title)||outcomeLabel(item):outcomeLabel(item));}
 function latest(item){return cards.value.find(c=>c.kind!=="intent"||c.current)||item?.recent;}
 function summary(item){const entry=item?.recent;return entry?(shortTime(entry.at)?shortTime(entry.at)+"：":"")+preview(entry):item?.historical?"历史成果与原始记录可查看":statusLabel(item);}
 function relative(at){const diff=Math.max(0,Date.now()-Number(at));if(diff<60000)return "刚刚";if(diff<3600000)return Math.floor(diff/60000)+" 分钟前";if(diff<86400000)return Math.floor(diff/3600000)+" 小时前";if(diff<7*86400000)return Math.floor(diff/86400000)+" 天前";return shortTime(at);}
@@ -41,17 +53,37 @@ async function closeEntry(){detail.value=null;inline.value=null;await nextTick()
 
 const recentResult=computed(()=>cards.value.find(c=>c.kind==="report"||c.kind==="archive_report"||c.kind==="step")?.key);
 const hasCurrentIntent=computed(()=>cards.value.some(c=>c.kind==="intent"&&c.current));
-const media=typeof window!=="undefined"?window.matchMedia("(max-width: 760px)"):null;
-const compact=ref(!!media?.matches),mobileDetail=ref(!!props.preferredTaskId);
+// Actual pane width, not the browser/window width. A split screen or
+// side panel can make a desktop window genuinely compact.
+const compact=ref(true),mobileDetail=ref(!!props.preferredTaskId);
 const showingDetail=computed(()=>!compact.value||mobileDetail.value);
-const updateViewport=e=>{const was=showingDetail.value;compact.value=e.matches;if(!was&&showingDetail.value&&choice.value&&!loaded.value)void load();};
-media?.addEventListener("change",updateViewport);
+function measureWorkspace(){
+ if(dead||!props.active)return;
+ const width=workspaceRoot.value?.getBoundingClientRect().width||0;
+ if(width<=0)return; // v-show hidden tabs emit zero-width observations.
+ const next=width<760;if(next===compact.value)return;
+ const was=showingDetail.value,focus=document.activeElement;
+ const directoryFocused=directoryScroll.value?.contains(focus),detailFocused=detailScroll.value?.contains(focus);
+ rememberPosition();compact.value=next;
+ void nextTick().then(()=>{
+  if(dead||!props.active)return;
+  if(!was&&showingDetail.value&&choice.value){
+   if(!loaded.value&&!busy.value){const pending=load(),token=generation,id=selected.value;void pending.then(()=>restorePosition(id,token));}
+   else restorePosition(selected.value,generation);
+  }else if(!showingDetail.value){
+   if(directoryScroll.value)directoryScroll.value.scrollTop=directoryPosition;
+   if(detailFocused)selectedButton()?.focus({preventScroll:true});
+  }else if(next&&directoryFocused&&!directoryScroll.value?.getClientRects().length)detailHeading.value?.focus({preventScroll:true});
+ });
+}
+onMounted(()=>{measureWorkspace();if(typeof ResizeObserver!=="undefined"){observer=new ResizeObserver(measureWorkspace);if(workspaceRoot.value)observer.observe(workspaceRoot.value);}});
 const statusLabel=item=>({working:"正在推进",waiting:"等待处理",queued:"尚待开始",quiet:"暂无进行中工作",unknown:"状态待确定"})[item?.activity]||"状态待确定";
 let generation=0,directoryGeneration=0,directoryAbort=null,abort=null,detailAbort=null,dead=false;
 const E=encodeURIComponent;
 function invalidate(){confirmedReply.value=false;rsiHistory.value=false;++generation;abort?.abort();detailAbort?.abort();busyDetail.value=false;detail.value=null;inline.value=null;}
 function clear(){cards.value=[];cursor.value="";title.value="";loaded.value=false;problem.value="";archive.value=[];archiveCursor.value="";archiveOpen.value=false;}
 async function list(more=false,preferred=props.preferredTaskId,reload=true){
+ if(!props.active)return;
  const seq=++directoryGeneration,bot=props.employeeId;directoryAbort?.abort();if(!bot){listing.value=false;return;}
  const req=directoryAbort=new AbortController();listing.value=true;
  const pref=props.tasks?.find(t=>t.id===preferred)?.matterId,focus=selected.value||pref;
@@ -59,7 +91,7 @@ async function list(more=false,preferred=props.preferredTaskId,reload=true){
  // An authorized old canonical anchor can gain a genuine real matter on
  // its first host write. Preserve what the user selected, not its obsolete
  // display-only ID. The server resolves the actual row and scope again.
- const resolveOld=focus?.startsWith("old.")&&choice.value?.anchor;
+ const resolveOld=focus?.startsWith("old.")&&(choice.value?.anchor||resumeAnchor);
  if(resolveOld)query.set("from",resolveOld);else if(focus)query.set("focus",focus);else if(preferred)query.set("from",preferred);
  try{
  const val=await props.api("/employees/"+E(bot)+"/matters"+(query.size?"?"+query:""),"GET",undefined,{signal:req.signal,priority:"high"});
@@ -73,9 +105,15 @@ async function list(more=false,preferred=props.preferredTaskId,reload=true){
  directory.value=[...new Map(page.map(i=>[i.id,i])).values()];directoryCursor.value=val.before||"";
  const candidate=val.focused||directory.value.find(i=>i.id===pref)||directory.value[0];
  if(!candidate){invalidate();clear();busy.value=false;selected.value="";loaded.value=true;return;}
- const changed=selected.value!==candidate.id;selected.value=candidate.id;
- if(showingDetail.value&&(changed||!more&&reload)){emit("select-anchor",candidate.anchor);await load();}
+ const previous=selected.value,changed=previous!==candidate.id;
+ if(changed&&resolveOld&&val.focused?.id===candidate.id&&resolveOld===candidate.anchor){
+  if(drafts.value[previous]&&!drafts.value[candidate.id])drafts.value[candidate.id]=drafts.value[previous];
+  if(detailPositions.has(previous))detailPositions.set(candidate.id,detailPositions.get(previous));
+ }
+ selected.value=candidate.id;resumeAnchor=candidate.anchor;
+ if(showingDetail.value&&(changed||!more&&reload)){emit("select-anchor",candidate.anchor);const pending=load(),token=generation;await pending;restorePosition(candidate.id,token);}
  else if(changed){invalidate();clear();busy.value=false;}
+ if(directoryScroll.value?.getClientRects().length)directoryScroll.value.scrollTop=directoryPosition;
 
  }catch{if(seq===directoryGeneration&&!dead){invalidate();clear();directory.value=[];directoryCursor.value="";busy.value=false;problem.value="暂时无法打开事项。";}}
  finally{if(seq===directoryGeneration&&!dead)listing.value=false;}
@@ -94,7 +132,7 @@ async function showArchive(more=false){
  finally{if(token===generation)busyDetail.value=false;}
 }
 async function load(more=false){
- const c=choice.value;if(!c)return;
+ const c=choice.value;if(!props.active||!c)return;
  const oldCursor=more?cursor.value:null,oldHeight=more?detailScroll.value?.scrollHeight||0:0,oldTop=more?detailScroll.value?.scrollTop||0:0;invalidate();const token=generation,mode="timeline",bot=props.employeeId;
  const req=abort=new AbortController();busy.value=true;if(!more)clear();else problem.value="";
  try{
@@ -141,31 +179,46 @@ async function openArchivedReport(r){
  }catch{if(token===generation&&!req.signal.aborted)problem.value="该版本已不可查看。";}
  finally{if(token===generation&&!req.signal.aborted)busyDetail.value=false;}
 }
-function switchTo(id){directoryPosition=directoryScroll.value?.scrollTop||0;++directoryGeneration;directoryAbort?.abort();listing.value=false;selected.value=id;mobileDetail.value=true;menu.value=false;replyNotice.value="";emit("select-anchor",choice.value?.anchor);void load().then(()=>{if(detailScroll.value)detailScroll.value.scrollTop=0;});}
-async function backToDirectory(){mobileDetail.value=false;invalidate();clear();busy.value=false;menu.value=false;emit("select-anchor","");await nextTick();if(directoryScroll.value)directoryScroll.value.scrollTop=directoryPosition;}
+function switchTo(id){
+ rememberPosition();++directoryGeneration;directoryAbort?.abort();listing.value=false;
+ selected.value=id;mobileDetail.value=true;menu.value=false;replyNotice.value="";resumeAnchor=choice.value?.anchor||"";
+ emit("select-anchor",resumeAnchor);
+ const loading=load(),token=generation;void loading.then(()=>restorePosition(id,token));
+ if(compact.value)void nextTick().then(()=>{if(selected.value===id&&props.active)detailHeading.value?.focus({preventScroll:true});});
+}
+async function backToDirectory(){rememberPosition();mobileDetail.value=false;invalidate();clear();busy.value=false;menu.value=false;emit("select-anchor","");await nextTick();selectedButton()?.focus({preventScroll:true});if(directoryScroll.value)directoryScroll.value.scrollTop=directoryPosition;}
 const membership=computed(()=>JSON.stringify((props.tasks||[]).map(t=>[t.id,t.matterId,t.status,t.revision,t.requirementHistory?.at(-1)?.version,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.attentionSeq])));
 const signature=computed(()=>JSON.stringify((props.tasks||[]).filter(t=>t.matterId===selected.value||!t.matterId).map(t=>
  [t.id,t.status,t.revision,t.requirementHistory?.at(-1)?.at,t.requirementHistory?.at(-1)?.version,t.requirementAlignment,!!t.supplementPending,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.deliveryVersions?.at(-1)?.ownerOnly,t.attentionSeq])));
-watch(()=>props.employeeId,()=>{invalidate();clear();selected.value="";directory.value=[];directoryCursor.value="";mobileDetail.value=!!props.preferredTaskId;void list();},{immediate:true});
-watch(membership,(_,old)=>{if(old!==undefined)void list(false,props.preferredTaskId,false);});
-watch(signature,(n,p)=>{if(showingDetail.value&&choice.value&&n!==p&&p!=="[]"){
+watch(()=>props.employeeId,()=>{invalidate();clear();selected.value="";directory.value=[];directoryCursor.value="";resumeAnchor="";mobileDetail.value=!!props.preferredTaskId;drafts.value={};detailPositions.clear();directoryPosition=0;if(props.active)void list();},{immediate:true});
+watch(()=>props.active,async visible=>{
+ if(!visible){
+  // Preserve only local selection, scroll and authored draft. Invalidate
+  // in-flight reads and drop all fetched sensitive content while hidden.
+  rememberPosition();resumeAnchor=choice.value?.anchor||resumeAnchor;
+  ++directoryGeneration;directoryAbort?.abort();listing.value=false;invalidate();clear();directory.value=[];directoryCursor.value="";busy.value=false;menu.value=false;
+  return;
+ }
+ if(props.preferredTaskId&&resumeAnchor&&props.preferredTaskId!==resumeAnchor){selected.value="";mobileDetail.value=true;}
+ await nextTick();if(!props.active||dead)return;measureWorkspace();void list(false,props.preferredTaskId,true);
+});
+watch(membership,(_,old)=>{if(props.active&&old!==undefined)void list(false,props.preferredTaskId,false);});
+watch([selected,signature],([id,n],[previous,p])=>{if(id===previous&&props.active&&showingDetail.value&&choice.value&&n!==p&&p!=="[]"){
  // Membership update handles old→current canonical resolution. Avoid a
  // second stale archived read while that exact replacement is in flight.
  if(choice.value.historical&&props.tasks?.some(t=>t.id===choice.value.anchor&&t.matterId))return;
- const keep=detail.value?.card.key;
- void load().then(()=>{if(keep&&!problem.value)void open(keep);});}});
-onBeforeUnmount(()=>{media?.removeEventListener("change",updateViewport);dead=true;directoryGeneration++;directoryAbort?.abort();invalidate();});
+ const keep=detail.value?.card.key;rememberPosition();
+ const pending=load(),token=generation;void pending.then(()=>{if(token!==generation||id!==selected.value||!props.active)return;restorePosition(id,token);if(keep&&!problem.value)void open(keep);});}});
+onBeforeUnmount(()=>{observer?.disconnect();dead=true;directoryGeneration++;directoryAbort?.abort();invalidate();});
 const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变更"):({step:"产物",report:"结论",decision:"等你决定",clarification:"你补充了要求",history_edge:"历史关联",archive_report:"归档"}[card.kind]||"记录");
 </script>
 <template>
- <section class="matter-workspace" aria-label="事项">
+ <section ref="workspaceRoot" class="matter-workspace" :data-wide="!compact" aria-label="事项">
   <div class="matter-grid" :class="{'detail-visible':mobileDetail&&choice}">
-   <aside ref="directoryScroll" class="matter-directory" aria-label="事项列表">
+   <aside ref="directoryScroll" @scroll.passive="rememberDirectoryScroll" class="matter-directory" aria-label="事项列表">
     <header class="directory-heading">
-     <button class="circle-control directory-close" type="button" aria-label="返回对话" @click="emit('close')"><Icon name="close" :size="20"/></button>
-     <div class="directory-avatar"><EmployeeAvatar :employee-id="employeeId" :name="name" :avatar="avatar"/></div>
+     <h2>事项</h2>
      <button class="circle-control directory-refresh" type="button" aria-label="刷新事项" @click="list()"><Icon name="refresh" :size="18"/></button>
-     <h2>{{name||'事项'}}</h2>
     </header>
     <ol v-if="directoryRows.length" class="directory-list">
      <li v-for="m in directoryRows" :key="m.id"><button class="matter-directory-item" :data-matter-id="m.id" :aria-current="m.id===selected&&showingDetail?'true':undefined" @click="switchTo(m.id)">
@@ -179,16 +232,19 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
     <button v-if="directoryCursor" class="ghost more" @click="list(true)">更多事项</button>
    </aside>
    <div v-if="choice&&showingDetail" class="matter-detail" aria-label="事项详情">
-    <div ref="detailScroll" class="detail-scroll">
-     <div class="detail-column">
-      <div class="detail-nav">
-       <button v-if="compact" type="button" class="circle-control directory-back" aria-label="返回事项列表" @click="backToDirectory()"><Icon name="back" :size="22"/></button>
-       <span v-else></span><span class="matter-symbol" :data-state="choice.activity"><Icon :name="choice.activity==='waiting'?'clock':choice.historical?'archive':'tasks'" :size="28"/></span>
-       <div class="menu-position"><button type="button" class="circle-control" aria-label="事项菜单" :aria-expanded="menu" @click="menu=!menu"><Icon name="more" :size="22"/></button>
-        <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>相关原记录</button></div>
+    <div ref="detailScroll" @scroll.passive="rememberDetailScroll" class="detail-scroll">
+     <div class="detail-column" :class="{'secondary-reading':detail||archiveOpen}">
+      <div class="detail-header">
+       <div class="detail-nav">
+        <button v-if="compact" type="button" class="circle-control directory-back" aria-label="返回事项列表" @click="backToDirectory()"><Icon name="back" :size="20"/></button>
+        <span class="matter-symbol" :data-state="choice.activity"><Icon :name="choice.activity==='waiting'?'clock':choice.historical?'archive':'tasks'" :size="20"/></span>
+        <div class="matter-heading"><h2 ref="detailHeading" tabindex="-1">{{title||choice.title||'未命名事项'}}</h2><span class="matter-status" :data-state="choice.activity">{{statusLabel(choice)}}</span></div>
+        <div class="menu-position"><button type="button" class="circle-control" aria-label="事项菜单" :aria-expanded="menu" @click="menu=!menu"><Icon name="more" :size="20"/></button>
+         <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>相关原记录</button></div>
+        </div>
        </div>
+       <p v-if="!detail&&!archiveOpen" class="headline-summary">{{latest(choice)?shortTime(latest(choice).at)+'：'+preview(latest(choice)):summary(choice)}}</p>
       </div>
-      <div v-if="!detail&&!archiveOpen" class="matter-heading"><h2>{{title||choice.title||'未命名事项'}}</h2><p class="headline-summary">{{latest(choice)?shortTime(latest(choice).at)+'：'+preview(latest(choice)):summary(choice)}}</p><span class="matter-status" :data-state="choice.activity">{{statusLabel(choice)}}</span></div>
       <p v-if="problem" role="alert" class="empty">{{problem}}</p>
       <p v-else-if="busy&&!cards.length" role="status" class="empty">正在读取…</p>
       <article v-if="detail" class="opened">
@@ -250,46 +306,60 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
  </section>
 </template>
 <style scoped>
-.matter-workspace{height:100%;min-height:0;min-width:0;flex:1;overflow:hidden;background:var(--surface);color:var(--text);overflow-wrap:anywhere}
-.matter-grid{height:100%;min-height:0;display:grid;grid-template-columns:minmax(250px,330px) minmax(0,1fr);min-width:0}
-.matter-directory{min-width:0;min-height:0;overflow:auto;border-right:1px solid var(--border);scrollbar-width:thin}
-.directory-heading{position:relative;text-align:center;padding:24px 14px 18px;display:flex;flex-direction:column;align-items:center;gap:9px}
-.directory-avatar{width:62px;height:62px;border-radius:20px;overflow:hidden;display:grid;place-items:center}
-.directory-heading h2{font-size:22px;font-weight:650;line-height:1.35;margin:0;max-width:100%}
-.circle-control{width:38px;height:38px;border-radius:50%;border:1px solid var(--border);background:var(--surface);color:var(--text);display:grid;place-items:center;flex:none;padding:0;cursor:pointer}
-.directory-close,.directory-refresh{position:absolute;top:20px}.directory-close{left:16px}.directory-refresh{right:16px}
+.matter-workspace{--matter-content-width:760px;--matter-gutter:16px;height:100%;min-height:0;min-width:0;flex:1;overflow:hidden;background:var(--surface);color:var(--text);overflow-wrap:anywhere}
+.matter-grid{height:100%;min-height:0;display:block;min-width:0}
+.matter-directory,.matter-detail{min-width:0;min-height:0;height:100%}
+.matter-directory{overflow:auto;scrollbar-width:thin}
+.matter-grid.detail-visible .matter-directory{display:none}
+.directory-heading{position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px var(--matter-gutter);min-height:48px;background:var(--surface);border-bottom:1px solid var(--border)}
+.directory-heading h2{font-size:16px;font-weight:650;line-height:1.35;margin:0;max-width:100%}
+.circle-control{width:44px;height:44px;border:0;border-radius:50%;background:transparent;color:var(--text-2);display:grid;place-items:center;flex:none;padding:0;cursor:pointer}
+.circle-control:hover{background:var(--surface-2);color:var(--text)}
 .directory-list{list-style:none;padding:0;margin:0;min-width:0}
 .directory-list li{min-width:0;border-bottom:1px solid var(--border)}
-.matter-directory-item{display:grid;grid-template-columns:minmax(0,1fr) 44px;align-items:center;gap:14px;padding:20px 16px;width:100%;min-width:0;border:0;background:transparent;color:var(--text);text-align:start;white-space:normal;cursor:pointer;border-radius:0}
+.matter-directory-item{display:grid;grid-template-columns:minmax(0,1fr) 32px;align-items:center;gap:11px;padding:10px var(--matter-gutter);width:100%;min-width:0;min-height:62px;border:0;background:transparent;color:var(--text);text-align:start;white-space:normal;cursor:pointer;border-radius:0}
 .matter-directory-item:hover,.matter-directory-item[aria-current=true]{background:var(--surface-2)}
-.entry-copy{min-width:0;display:grid;gap:8px}.entry-title{font-size:17px;line-height:1.4;font-weight:620;min-width:0;white-space:normal;overflow-wrap:anywhere}
-.entry-preview{color:var(--muted);font-size:15px;line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
-.entry-icon,.matter-symbol{display:grid;place-items:center;border-radius:12px;background:var(--surface-2);color:var(--text-2);flex:none;position:relative;width:44px;height:44px}
-.entry-icon[data-state=working]:after,.matter-symbol[data-state=working]:after{content:"";position:absolute;right:5px;bottom:5px;width:7px;height:7px;background:var(--accent);border:2px solid var(--surface-2);border-radius:50%}
+.entry-copy{min-width:0;display:grid;gap:4px}.entry-title{font-size:15px;line-height:1.4;font-weight:620;min-width:0;white-space:normal;overflow-wrap:anywhere}
+.entry-preview{color:var(--muted);font-size:13px;line-height:1.45;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.entry-icon,.matter-symbol{display:grid;place-items:center;border-radius:9px;background:var(--surface-2);color:var(--text-2);flex:none;position:relative;width:32px;height:32px}
+.entry-icon[data-state=working]:after,.matter-symbol[data-state=working]:after{content:"";position:absolute;right:4px;bottom:4px;width:7px;height:7px;background:var(--accent);border:2px solid var(--surface-2);border-radius:50%}
 .entry-icon[data-state=waiting],.matter-symbol[data-state=waiting]{color:var(--warn,#a16d18)}
-.matter-detail{min-width:0;min-height:0;display:flex;flex-direction:column;background:var(--surface)}
-.detail-scroll{min-width:0;min-height:0;flex:1;overflow:auto;scrollbar-width:thin}
-.detail-column{max-width:700px;padding:22px clamp(16px,4vw,32px) 22px;margin:0 auto;min-width:0}
-.detail-nav{display:grid;grid-template-columns:40px minmax(0,1fr) 40px;align-items:start;gap:8px;margin-bottom:15px}
-.matter-symbol{justify-self:center;width:54px;height:54px;border-radius:15px}.menu-position{position:relative;justify-self:end}.detail-menu{position:absolute;z-index:5;right:0;top:44px;min-width:155px;border:1px solid var(--border);border-radius:12px;background:var(--surface);box-shadow:0 6px 20px #0001;padding:5px;display:grid}
-.detail-menu button{display:flex;gap:8px;align-items:center;white-space:nowrap;min-height:37px;text-align:left;border:0;background:transparent;color:var(--text);padding:8px}
-.matter-heading{text-align:center;border-bottom:1px solid var(--border);padding:0 0 19px;min-width:0}
-.matter-heading h2{font-size:clamp(23px,3vw,29px);line-height:1.35;font-weight:650;margin:0 0 18px;white-space:normal;overflow-wrap:anywhere}.headline-summary{font-size:16px;line-height:1.55;color:var(--muted);text-align:left;margin:0 0 9px}.matter-status{color:var(--muted);font-size:12px;display:inline-flex;align-items:center;gap:5px}.matter-status[data-state=working]{color:var(--accent-text)}.matter-status[data-state=waiting]{color:var(--warn,#a16d18)}
-.timeline-heading{font-size:18px;font-weight:650;line-height:1.4;margin:22px 0 18px}
+.matter-detail{display:flex;flex-direction:column;background:var(--surface)}
+.detail-scroll{min-width:0;min-height:0;flex:1;overflow:auto;scrollbar-width:thin;scrollbar-gutter:stable}
+.detail-column{width:100%;box-sizing:border-box;max-width:var(--matter-content-width);padding:10px var(--matter-gutter) 18px;margin:0 auto;min-width:0}
+.detail-header{border-bottom:1px solid var(--border);padding-bottom:8px}
+.detail-nav{display:grid;grid-template-columns:44px 34px minmax(0,1fr) 44px;align-items:center;gap:7px}
+.directory-back{width:44px;justify-self:center}
+.matter-symbol{width:34px;height:34px;border-radius:10px}
+.menu-position{position:relative;justify-self:end}.detail-menu{position:absolute;z-index:5;right:0;top:44px;min-width:155px;border:1px solid var(--border);border-radius:12px;background:var(--surface);box-shadow:0 6px 20px #0001;padding:5px;display:grid}
+.detail-menu button{display:flex;gap:8px;align-items:center;white-space:nowrap;min-height:44px;text-align:left;border:0;background:transparent;color:var(--text);padding:8px}
+.matter-heading{text-align:left;min-width:0;display:grid;gap:3px}
+.matter-heading h2{font-size:19px;line-height:1.3;font-weight:650;margin:0;white-space:normal;overflow-wrap:anywhere;min-width:0}
+.matter-heading h2:focus{outline:none}
+.headline-summary{font-size:13px;line-height:1.45;color:var(--muted);text-align:left;margin:6px 0 2px;overflow-wrap:anywhere}.matter-status{color:var(--muted);font-size:12px;display:inline-flex;align-items:center;gap:5px}.matter-status[data-state=working]{color:var(--accent-text)}.matter-status[data-state=waiting]{color:var(--warn,#a16d18)}
+.timeline-heading{font-size:16px;font-weight:650;line-height:1.4;margin:14px 0 10px}
 .feed{list-style:none;padding:0;margin:0;display:grid;gap:0;position:relative;min-width:0}
-.feed li{position:relative;display:grid;grid-template-columns:28px minmax(0,1fr);column-gap:13px;min-width:0;padding:0 0 24px;background:none;border:0;border-radius:0}
-.feed li:not(:last-child):before{content:"";position:absolute;left:12px;top:22px;bottom:-2px;width:1.5px;background:var(--border)}
-.milestone-dot{width:26px;height:26px;border-radius:50%;border:2px solid var(--text);background:var(--surface);color:var(--surface);display:grid;place-items:center;align-self:start;position:relative;z-index:1;box-sizing:border-box}.milestone-dot.done{background:var(--text);border-color:var(--text)}.milestone-dot.waiting{border-color:var(--warn,#a16d18)}
-.milestone-content{min-width:0;text-align:left;color:var(--text);display:grid;gap:6px;padding:0;background:transparent;border:0;border-radius:0;white-space:normal;line-height:1.5;justify-items:start;justify-content:start;overflow-wrap:anywhere}
-.milestone-link{cursor:pointer;width:100%;margin:0}.milestone-link:hover .milestone-title{text-decoration:underline;text-underline-offset:3px}.milestone-title{display:flex;align-items:center;gap:5px;min-width:0;max-width:100%;font-size:17px;font-weight:520;line-height:1.4;white-space:normal}.milestone-title>span{min-width:0;overflow-wrap:anywhere}.milestone-title svg{flex:none;color:var(--muted)}
-.milestone-content h3{font-size:17px;font-weight:520;line-height:1.4;margin:0}.milestone-preview{font-size:15px;line-height:1.55;color:var(--muted);white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;max-width:100%}.intent-context{font-size:12px;color:var(--muted)}.milestone-content time{font-size:13px;color:var(--muted)}.recent-result .milestone-title{font-weight:650}
-.empty{color:var(--muted);font-size:14px;margin:16px;line-height:1.5}.small-state{font-size:12px;margin:2px 0 14px}.original-link,.earlier,.more{margin:4px 0;color:var(--muted);font-size:13px;border:0;background:transparent;display:inline-flex;align-items:center;gap:4px}.more{margin:12px 16px}
-.opened,.archive{display:grid;gap:11px;min-width:0}.opened h3,.archive h3{font-size:20px;margin:0;line-height:1.45}.opened small,.archive small,.archive time{font-size:13px;color:var(--muted)}.opened>a,.opened>button,.archive>button{justify-self:start}.return-record{color:var(--text-2);display:inline-flex;align-items:center;gap:4px}.detail-summary{border-bottom:1px solid var(--border);padding:0 0 10px}.detail-summary p{white-space:pre-wrap;margin:4px 0}.matter-citation{color:var(--accent-text);border:0;background:transparent;font-size:13px;padding:4px 0}
+.feed li{position:relative;display:grid;grid-template-columns:20px minmax(0,1fr);column-gap:9px;min-width:0;padding:0 0 14px;background:none;border:0;border-radius:0}
+.feed li:not(:last-child):before{content:"";position:absolute;left:9px;top:17px;bottom:-2px;width:1.5px;background:var(--border)}
+.milestone-dot{width:20px;height:20px;border-radius:50%;border:1.5px solid var(--text);background:var(--surface);color:var(--surface);display:grid;place-items:center;align-self:start;position:relative;z-index:1;box-sizing:border-box}.milestone-dot.done{background:var(--text);border-color:var(--text)}.milestone-dot.waiting{border-color:var(--warn,#a16d18)}
+.milestone-content{min-width:0;text-align:left;color:var(--text);display:grid;gap:3px;padding:0;background:transparent;border:0;border-radius:0;white-space:normal;line-height:1.4;justify-items:start;justify-content:start;overflow-wrap:anywhere}
+.milestone-link{cursor:pointer;width:100%;margin:0;min-height:44px}.milestone-link:hover .milestone-title{text-decoration:underline;text-underline-offset:3px}.milestone-title{display:flex;align-items:center;gap:5px;min-width:0;max-width:100%;font-size:15px;font-weight:520;line-height:1.4;white-space:normal}.milestone-title>span{min-width:0;overflow-wrap:anywhere}.milestone-title svg{flex:none;color:var(--muted)}
+.milestone-content h3{font-size:15px;font-weight:520;line-height:1.4;margin:0}.milestone-preview{font-size:13px;line-height:1.45;color:var(--muted);white-space:normal;overflow-wrap:anywhere;display:block;max-width:100%}.intent-context{font-size:11px;color:var(--muted)}.milestone-content time{font-size:12px;color:var(--muted)}.recent-result .milestone-title{font-weight:650}
+.empty{color:var(--muted);font-size:14px;margin:16px;line-height:1.5}.small-state{font-size:12px;margin:2px 0 10px}.original-link,.earlier,.more{margin:2px 0;color:var(--muted);font-size:13px;border:0;background:transparent;display:inline-flex;align-items:center;gap:4px;min-height:44px}.more{margin:6px var(--matter-gutter)}
+.opened,.archive{display:grid;gap:10px;min-width:0;padding-top:12px}.opened h3,.archive h3{font-size:18px;margin:0;line-height:1.45}.opened small,.archive small,.archive time{font-size:13px;color:var(--muted)}.opened>a,.opened>button,.archive>button{justify-self:start}.return-record{color:var(--text-2);display:inline-flex;align-items:center;gap:4px;min-height:44px}.detail-summary{border-bottom:1px solid var(--border);padding:0 0 10px}.detail-summary p{white-space:pre-wrap;margin:4px 0}.matter-citation{color:var(--accent-text);border:0;background:transparent;font-size:13px;padding:4px 0}
 .archive ol{list-style:none;margin:.4rem 0;padding:0}.archive li{display:flex;align-items:start;gap:8px;min-width:0;flex-wrap:wrap;border-bottom:1px solid var(--border);padding:12px 0}.archive li>div{min-width:0;flex:1}.archive li strong{display:block;font-size:15px}.archive li button{white-space:normal;text-align:left;overflow-wrap:anywhere}
-.matter-reply-footer{flex:none;background:var(--surface);border-top:1px solid var(--border);padding:10px 18px max(10px,env(safe-area-inset-bottom));min-width:0}.reply-section,.reply-notice{max-width:700px;margin:0 auto}.matter-reply{display:flex;align-items:flex-end;gap:8px;border:1px solid var(--border);background:var(--bg);border-radius:24px;min-width:0;padding:5px 6px 5px 13px}.matter-reply textarea{border:0;border-radius:0;background:transparent;padding:8px 0;min-width:0;flex:1;resize:none;color:var(--text);min-height:34px;max-height:130px;font-size:15px;line-height:1.4}.matter-reply button{width:38px;height:38px;flex:none;border-radius:50%;display:grid;place-items:center;background:var(--text);color:var(--surface);border:0;padding:0}.matter-reply button:disabled{opacity:.35}.reply-status,.reply-notice{font-size:12px;color:var(--muted);padding:3px 0;line-height:1.5}.reply-status button,.reply-notice button{font-size:12px;color:var(--accent-text);border:0;background:none;min-height:25px;padding:2px 4px}
-@media(max-width:760px){
- .matter-grid{display:block}.matter-directory,.matter-detail{height:100%;min-height:0;border:0}.matter-grid.detail-visible .matter-directory{display:none}
- .directory-heading{padding:19px 18px 18px}.directory-avatar{width:72px;height:72px}.directory-heading h2{font-size:23px}.matter-directory-item{padding:20px 20px;grid-template-columns:minmax(0,1fr) 46px;gap:12px}.entry-title{font-size:17px}.entry-preview{font-size:15px}
- .detail-column{padding:14px 19px 20px}.matter-heading h2{font-size:24px}.detail-nav{margin-bottom:13px}.headline-summary{font-size:15px}.timeline-heading{margin:20px 0 18px}.feed li{column-gap:11px;padding-bottom:23px}.milestone-title,.milestone-content h3{font-size:16px}.milestone-preview{font-size:14px}.matter-reply-footer{padding:9px 14px max(10px,env(safe-area-inset-bottom))}
-}
+.matter-reply-footer{flex:none;overflow:auto;scrollbar-width:thin;scrollbar-gutter:stable;background:var(--surface);border-top:1px solid var(--border);padding:6px var(--matter-gutter) max(6px,env(safe-area-inset-bottom));min-width:0}.reply-section,.reply-notice{max-width:calc(var(--matter-content-width) - 2 * var(--matter-gutter));margin:0 auto}.matter-reply{display:flex;align-items:flex-end;gap:8px;border:1px solid var(--border);background:var(--bg);border-radius:24px;min-width:0;padding:0 2px 0 12px}.matter-reply textarea{border:0;border-radius:0;background:transparent;padding:11px 0;min-width:0;flex:1;resize:none;color:var(--text);min-height:44px;max-height:130px;font-size:15px;line-height:1.4}.matter-reply button{width:44px;height:44px;flex:none;border-radius:50%;display:grid;place-items:center;background:var(--text);color:var(--surface);border:0;padding:0}.matter-reply button:disabled{opacity:.35}.reply-status,.reply-notice{font-size:12px;color:var(--muted);padding:3px 0;line-height:1.5}.reply-status button,.reply-notice button{font-size:12px;color:var(--accent-text);border:0;background:none;min-height:44px;padding:2px 4px}
+.matter-workspace[data-wide="true"]{--matter-gutter:24px}
+.matter-workspace[data-wide="true"] .matter-grid{display:grid;grid-template-columns:clamp(260px,27%,300px) minmax(0,1fr)}
+.matter-workspace[data-wide="true"] .matter-directory{border-right:1px solid var(--border);display:block}
+.matter-workspace[data-wide="true"] .directory-heading{min-height:50px;padding-inline:14px}
+.matter-workspace[data-wide="true"] .matter-directory-item{padding:10px 14px}
+.matter-workspace[data-wide="true"] .detail-column{padding-top:14px}
+.matter-workspace[data-wide="true"] .detail-column.secondary-reading{max-width:920px}
+.matter-workspace[data-wide="true"] .detail-nav{grid-template-columns:34px minmax(0,1fr) 44px;gap:10px}
+.matter-workspace[data-wide="true"] .matter-heading h2{font-size:21px}
+.matter-workspace[data-wide="true"] .headline-summary{font-size:14px}
+.matter-workspace[data-wide="true"] .timeline-heading{margin:15px 0 12px}
+.matter-workspace[data-wide="true"] .feed li{column-gap:11px;padding-bottom:14px}
+.matter-workspace[data-wide="true"] .milestone-preview{font-size:13px}
 </style>
