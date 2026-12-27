@@ -1,3 +1,4 @@
+import {createHash} from "node:crypto";
 import type { HostCoverageIssue } from "../../shared/host-delivery-proof";
 import type { EmployeeProfile, Task } from "./employee";
 import type { Session, Store } from "./store";
@@ -7,7 +8,10 @@ import { assert, type Obj } from "./util";
 
 /** Host-owned provenance. Do not persist another copy of the original chat or
  * import unrelated task/history/credentials into the assignment. */
-export type QuerySource = { session: string; seq: number; item?: string; split?: true };
+export type QuerySource = { session: string; seq: number; item?: string; split?: true; itemSpan?:{start:number;end:number;digest:string} };
+export function queryItemSpan(text:string,start:number,end:number){
+  return {start,end,digest:createHash("sha256").update(text).digest("hex")};
+}
 export type QueryEffort = "auto" | "quick" | "deep";
 export type QueryExecution = {
   session: string; revision: number; cycle: number; run: number;
@@ -88,6 +92,15 @@ export async function queryAuthority(store: Store, task: Task, profile: Employee
   const msg = await modelHistoryMessage(store, dialog.session, ref.seq);
   if (msg?.role !== "user" || msg.actorId !== dialog.userId || !msg.text?.trim()) return;
   if (ref.split && (!ref.item || !msg.text.includes(ref.item) || !task.text.includes(ref.item))) return;
+  // A durable mixed route has a complete independent source clause, not
+  // just an object name amid common constraints. Do not inject its siblings.
+  // A stale or tampered span never falls through to unrestricted source text.
+  if(ref.itemSpan){
+    const {start,end,digest}=ref.itemSpan;
+    if(!ref.split||!ref.item||!Number.isInteger(start)||!Number.isInteger(end)||start<0||end<=start||end>msg.text.length||
+      msg.text.slice(start,end)!==ref.item||queryItemSpan(msg.text,start,end).digest!==digest)return;
+    return "当前任务仅对应已绑定的完整独立用户分句："+JSON.stringify(ref.item)+"；其他事项不在本项范围内。";
+  }
   return ref.split
     ? "当前任务仅对应用户原文中的独立项：" + JSON.stringify(ref.item) +
       "\n同一条原话仅用于理解该项与共同约束，其他独立项不计入本任务范围：" + JSON.stringify(msg.text)

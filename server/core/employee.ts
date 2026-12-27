@@ -1,5 +1,6 @@
 import {checkRoute,commitRoute,type RouteBinding} from "./dm-route-manifest";
 import {quoteTaskInstructions,type QuoteBinding} from "./dm-quote-route";
+import {mixedInstructions,type NamedBinding} from "./dm-mixed-route";
 import { indexMatterStep, indexMatterIntent, indexMatterReport } from "./matter-outcomes";
 import type {TabTaskSeat} from "./tab-stage-lease";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
@@ -359,6 +360,8 @@ export type Task = Obj & TaskChainFields & {
   dmDispatch?: { body: string; itemKey?: string; split?: boolean };
   /** Host-authorized ordinal continuation; the original receipt only locates the target. */
   dmQuotedTarget?: QuoteBinding;
+  /** Bound named human subrequest, never implied by a sibling or old matter. */
+  dmNamedTarget?: NamedBinding;
   /** Business grouping never grants a workspace or a checkpoint. */
   routing?: { locked?: boolean; candidates?: string[]; confirmedBy?: number; reason?: string };
   /** Images and files of the messages that started or supplemented the task; each run passes on the new ones. */
@@ -6582,13 +6585,14 @@ export class Employee {
                 assert(["follow_up", "retry", "fork", "subtask"].includes(relation!), "Invalid relation");
               }
               const dm = execOpts?.dmSource;
-              let boundQuote:QuoteBinding|undefined;
+              let boundQuote:QuoteBinding|undefined,boundNamed:NamedBinding|undefined;
               if(execOpts?.dmRoute){
                 const {m,i,src,call}=await checkRoute(this.store,execOpts.dmRoute);
-                boundQuote=i.quote;
-                const targetOk=boundQuote?source?.id===boundQuote.target&&a.parentTaskId===boundQuote.target&&relation==="follow_up"&&
-                  execOpts.matterContext?.attachTaskId===boundQuote.target&&source.matterId===boundQuote.matter&&content===quoteTaskInstructions(boundQuote,src.text):
-                  !a.parentTaskId&&content===call.arguments.instructions.trim();
+                boundQuote=i.quote;boundNamed=i.named;
+                const target=boundQuote||boundNamed;
+                const targetOk=target?source?.id===target.target&&a.parentTaskId===target.target&&relation==="follow_up"&&
+                  execOpts.matterContext?.attachTaskId===target.target&&source.matterId===target.matter&&content===(boundQuote?quoteTaskInstructions(boundQuote,src.text):mixedInstructions(i,src.text,boundNamed)):
+                  !a.parentTaskId&&content===(i.intent==="create-mixed-new"?mixedInstructions(i,src.text):call.arguments.instructions.trim());
                 assert(!t && !targetGroup && targetOk && !a.key && !execOpts.group && !a.nextAt && !a.nextCheckInMinutes && a.kind==="todo" &&
                   dm?.split && !dm.correction && dm.itemKey===src.text.slice(i.start,i.end) &&
                   m.sid===dm.session && m.source===dm.seq && m.actor===execOpts.actorId && m.owner===s.ownerId &&
@@ -6608,7 +6612,7 @@ export class Employee {
                   ?? (execOpts.routing && prior.find(item => item.routing && !item.dmDispatch?.split))));
                 if(existing && execOpts.dmRoute) {
                   assert(existing.dmDispatch?.body===dmDispatch.body && !existing.group && existing.matterId &&
-                    (boundQuote?existing.parentId===boundQuote.target&&existing.matterId===boundQuote.matter:!existing.parentId),
+                    ((boundQuote||boundNamed)?existing.parentId===(boundQuote||boundNamed)!.target&&existing.matterId===(boundQuote||boundNamed)!.matter:!existing.parentId),
                     "原消息中的这项已派出，但执行依据并不相同；未重复执行。");
                   await commitRoute(this.store,execOpts.dmRoute,existing.id,existing.matterId);
                 }
@@ -6727,6 +6731,7 @@ export class Employee {
                 ...(dm && {chatSourceSeqs:dm.correction ? [dm.seq, dm.correction] : [dm.seq]}),
                 ...(dmDispatch && {dmDispatch}),
                 ...(boundQuote && {dmQuotedTarget:boundQuote}),
+                ...(boundNamed && {dmNamedTarget:boundNamed}),
                 ...(routing && {routing}),
                 nextCheckAt: requestedNextAt,
                 ...(callerIsRecurring

@@ -1711,6 +1711,18 @@ export class Store {
     }
     return out;
   }
+  /** Only scoped title and matter identity, not full task/chain bodies.
+   * Include the matter's user-facing name and its execution names; the
+   * caller checks exact literal boundaries and refuses ambiguous candidates. */
+  async sameDialogMentionedMatterTitles(employee:string,dialog:string,actor:string,clause:string) {
+    const field=(name:string)=>this.jsonTextOf("data","$."+name);
+    const title=field("title");
+    return await this.all(`SELECT ${title} AS name,${field("matterId")} AS matter FROM employee_tasks
+      WHERE employee=? AND group_id IS NULL AND ${field("chatSource.session")}=? AND COALESCE(${field("creatorId")},?)=? AND ${title}<>'' AND INSTR(?,${title})>0
+      UNION
+      SELECT ${title} AS name,id AS matter FROM objects WHERE kind=? AND ${field("scope.kind")}='dm' AND ${field("scope.actorId")}=? AND ${field("scope.dialogId")}=? AND ${title}<>'' AND INSTR(?,${title})>0
+      LIMIT 33`,employee,dialog,actor,actor,clause,"matter:"+employee,actor,dialog,clause) as {name:string;matter:string|null}[];
+  }
   /** Conservative local guard for the compact launch. Inspect only indexed
    * chain metadata; don't materialize the old tasks/transcripts. Any prior
    * annotation or Git/coding context keeps the established full launch path. */

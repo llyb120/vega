@@ -2,7 +2,8 @@ import {enterRoute,checkRoute,type RouteBinding} from "./dm-route-manifest";
 import {tabScope,type RuntimeTabKey,type TabWaitLifecycle,type RuntimeTabAdmission} from "./server-tab-pool";
 import {getShare,taskConversationUser} from "./bot-sharing";
 import {resolveQuoteDecision,sameQuoteBinding,quoteTaskInstructions,type QuoteBinding} from "./dm-quote-route";
-import { supportsProgressiveQuery, type AdaptiveObservation } from "./progressive-query";
+import {mixedInstructions,type NamedBinding,type SourceSpan} from "./dm-mixed-route";
+import { supportsProgressiveQuery, queryItemSpan, type AdaptiveObservation } from "./progressive-query";
 import { scopedFramePhase } from "./frame-evidence";
 import { planGapContinuation, type GapList } from "./review-gaps";
 import { indexedReceipt, frameReceiptItems } from "./frame-receipt-index";
@@ -3295,8 +3296,20 @@ export class Tools {
       return { value };
     }
     const mutatesDestination=tool==="employee_task_manage" || tool==="employee_task_create";
-    let routeQuote:QuoteBinding|undefined;
+    let routeQuote:QuoteBinding|undefined,routeMixed:(SourceSpan&{named?:NamedBinding})|undefined;
     if(directRequest&&mutatesDestination&&source?.seq){
+      const bound=hostCallId&&this.dmRoutes?.get(hostCallId);
+      if(bound&&bound.mixed){
+        const checked=await checkRoute(this.engine.store,bound);
+        const i=checked.i;
+        if(i.intent==="create-named-follow-up"||i.intent==="create-mixed-new"){
+          assert(tool==="employee_task_create"&&a.action==="add"&&a.parentTaskId===i.named?.target,"本项已绑定独立的原文和续办目标。");
+          routeMixed={start:i.start,end:i.end,named:i.named};
+          const text=mixedInstructions(i,checked.src.text,i.named);
+          this.refuseSecrets(tool,{text},publicArgs);
+          a={...a,text,...(i.named&&{relation:"follow_up",title:[...i.named.title].slice(0,72).join("")+"·续办"})};
+        }
+      }
       const raw=source.quote?source:retiredDm?await this.engine.store.message(this.session.id,source.seq):undefined;
       const selection=raw?.quote?await resolveQuoteDecision(this.engine.store,this.session,raw):undefined;
       if(selection){
@@ -3317,7 +3330,8 @@ export class Tools {
       ? await modelHistoryMessage(this.engine.store,this.session.id,source.quote.seq) : undefined;
     const quoteTarget=source?.quote?.taskId && mutatesDestination
       ? (quoteRow?.tasks?.length===1 && quoteRow.tasks[0].id===source.quote.taskId ? quoteRow.tasks[0].id : "") : source?.quote?.taskId;
-    let destination:ReturnType<typeof dmDestination>|undefined=routeQuote?{id:routeQuote.target,explicit:true}:directRequest ? dmDestination(source,quoteTarget) : undefined;
+    let destination:ReturnType<typeof dmDestination>|undefined=routeQuote?{id:routeQuote.target,explicit:true}:routeMixed?
+      (routeMixed.named?{id:routeMixed.named.target,explicit:true}:{independent:true}):directRequest ? dmDestination(source,quoteTarget) : undefined;
     const requested=mutatesDestination ? (tool==="employee_task_create" ? a.parentTaskId : a.id) : undefined;
     const topicContinuation=directRequest && mutatesDestination && !destination?.explicit && !!destination?.id &&
       destination.id===source.topicTaskId && continuesSelectedTopic(this.session,source);
@@ -3346,8 +3360,8 @@ export class Tools {
     // whole BOT. Material-only citations still allow an independent creation.
     if(directRequest && mutatesDestination && destination?.multiple && requested)
       assert(source.taskRefs?.some(r=>r.id===requested),"本轮用户仅引用了指定的多项任务，不得操作或挂入未引用的其他旧任务。");
-    let provisional = directRequest && (ambiguousRequest(source) || !!destination?.conflict);
-    if(directRequest&&mutatesDestination&&!destination?.conflict&&!destination?.independent&&continuesPreviousConversation(this.session,source)) {
+    let provisional = !routeMixed&&directRequest && (ambiguousRequest(source) || !!destination?.conflict);
+    if(!routeMixed&&directRequest&&mutatesDestination&&!destination?.conflict&&!destination?.independent&&continuesPreviousConversation(this.session,source)) {
       const [{rows},state]=await Promise.all([modelHistoryRows(this.engine.store,this.session.id),employee.state({runs:false})]);
       const anchor=humanConversationAnchor(rows,state.tasks,source,this.session.id,state.ownerId,false);
       if(anchor&&(!provisional||resourceContinuation(source.text||"",anchor))&&source.actorId===(this.session.botUserId||state.ownerId)&&
@@ -3362,8 +3376,8 @@ export class Tools {
       destination?.independent && tool==="employee_task_manage"))
       assert(false,"本轮旧任务目标不存在、冲突或明确要求独立；不得操作或挂入旧任务，请按用户原意处理。");
     const immediate = a.action === "add" && a.kind === "todo" && !a.nextAt && !a.nextCheckInMinutes;
-    const item = routeQuote?source!.text!.slice(routeQuote.start,routeQuote.end):a.requestItem?.trim();
-    const split = !!routeQuote || directRequest && immediate && !source.independentRequestSeq &&
+    const item = routeMixed?source!.text!.slice(routeMixed.start,routeMixed.end):routeQuote?source!.text!.slice(routeQuote.start,routeQuote.end):a.requestItem?.trim();
+    const split = !!routeMixed || !!routeQuote || directRequest && immediate && !source.independentRequestSeq &&
       separateDmTasks(source.text || "", a.text, item);
     if (directRequest && (source.newTask || provisional)) {
       if (source.newTask && tool === "employee_task_manage" && a.action !== "resume")
@@ -3793,10 +3807,11 @@ export class Tools {
     const querySource = immediate && directRequest && (original || source)?.role === "user" &&
       !a.parentTaskId && !source?.quote && !source?.taskRefs?.length && !source?.topicTaskId &&
       (!split || item && (original || source)?.text?.includes(item))
-      ? { session: this.session.id, seq: (original || source)!.seq!, ...(split && { split: true as const, item }) } : undefined;
+      ? { session: this.session.id, seq: (original || source)!.seq!, ...(split && { split: true as const, item }),
+        ...(routeMixed&&{itemSpan:queryItemSpan(source.text!,routeMixed.start,routeMixed.end)}) } : undefined;
     // A reference as material is not automatically the same matter. Only an
     // actual current DM continuation (verified by the routing guard) may attach.
-    const explicitMatterTarget=routeQuote?.target||(directRequest&&a.action==="add"&&a.parentTaskId&&!source.newTask&&!provisional&&
+    const explicitMatterTarget=routeMixed?.named?.target||routeQuote?.target||(directRequest&&a.action==="add"&&a.parentTaskId&&!source.newTask&&!provisional&&
       !destination?.independent&&!destination?.conflict&&
       (topicContinuation||destination?.explicit&&destination.id===a.parentTaskId&&specificallyContinues(source.text||"")||
         source.taskRefs?.some(r=>r.id===a.parentTaskId&&r.intent))?String(a.parentTaskId):undefined);
@@ -3814,7 +3829,7 @@ export class Tools {
         ...(hostCallId && this.dmRoutes?.has(hostCallId) && {dmRoute:this.dmRoutes.get(hostCallId)!}),
         ...(matterContext&&{matterContext}),
         taskTag: original?.taskTag ?? source?.taskTag,
-        ...((routing || dmLaunch || routeQuote) && source?.seq && {routing, dmSource:{
+        ...((routing || dmLaunch || routeQuote || routeMixed) && source?.seq && {routing, dmSource:{
           session:this.session.id, seq:original?.seq || source.seq, ...(original && {correction:source.seq}),
           ...(split && {split:true, itemKey: item || internal.args.key}),
         }}),

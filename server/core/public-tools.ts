@@ -224,7 +224,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       type: "boolean", description: "仅当归属者明确委托持续找活、反复处理新事项时设为 true。以本条用户原文为范围，系统管理节奏。单次请求、讨论、指定时刻或周期的定时任务不传。",
     };
     if (ctx.kind === "chat" && !ctx.group) createProps.requestItem = str(
-      "仅在用户要求一条消息新建多项独立任务时，逐项调用，填本项在用户原文中的唯一短语或单号，原样保留在 instructions 中。重试沿用。同一需求的步骤、跨仓工作不拆单。",
+      "用户一条消息涉及多项时，逐项调用。只新建不同事项时填本项唯一原文短语或单号；既有事项续办与其他事项并行时，各项填用户原文中完整且唯一的独立分句，原样保留在 instructions 中，续办项传准确 parentTaskId 和 follow_up，其他新事项不传 parentTaskId；不能把同一需求的步骤或跨仓工作拆单。重试沿用。",
       { minLength: 1, maxLength: 200 },
     );
     out.push(tool("employee_task_create",
