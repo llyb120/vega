@@ -2,7 +2,7 @@ import {checkRoute,commitRoute,type RouteBinding} from "./dm-route-manifest";
 import {quoteTaskInstructions,type QuoteBinding} from "./dm-quote-route";
 import {mixedInstructions,type NamedBinding} from "./dm-mixed-route";
 import { indexMatterStep, indexMatterIntent, indexMatterReport,indexMatterClarification } from "./matter-outcomes";
-import type {TabTaskSeat} from "./tab-stage-lease";
+import {TabStageLease,type TabTaskSeat} from "./tab-stage-lease";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
 import { registerRsiMatterGrant, bindRsiMatterWork } from "./rsi-matter";
 import { markHostDeliveryTail, modelDeliveryTail } from "../../shared/delivery-receipt-marker";
@@ -2925,11 +2925,12 @@ export class Employee {
     if (root.closed || root.starting || root.deployDraining || at >= root.wakeAt) return;
     clearTimeout(root.timer);
     root.wakeAt = at;
-    // The scheduler never runs inside the transaction of whoever woke it.
-    root.timer = outsideTransaction(() => setTimeout(() => {
+    // Scheduling is process-wide: the timer must not inherit either
+    // the caller's DB transaction or its surrendered tab-stage permit.
+    root.timer = outsideTransaction(() => TabStageLease.outside(() => setTimeout(() => {
       root.wakeAt = Infinity;
       void root.drain().catch(error => root.retryScheduler(error));
-    }, Math.max(0, Math.min(at - Date.now(), 2147483647))));
+    }, Math.max(0, Math.min(at - Date.now(), 2147483647)))));
     root.timer.unref?.();
   }
   private retryScheduler(error: unknown) {

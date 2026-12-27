@@ -2,6 +2,7 @@
 // A permit can only be surrendered when no other tool from this phase is running.
 import {AsyncLocalStorage} from "node:async_hooks";
 import type {TabWaitLifecycle} from "./server-tab-pool";
+import type {Session} from "./store";
 
 export type TabTaskSeat = {park():boolean;resume(signal:AbortSignal):Promise<void>};
 const current=new AsyncLocalStorage<TabStageLease>();
@@ -9,6 +10,7 @@ type Pending="unscheduled"|"running"|"waiting"|"done";
 
 export class TabStageLease {
   private held=true;
+  private stage?:string;
   private acquiring?:Promise<void>;
   private clockEdges: ((held:boolean)=>void)[]=[];
   // Queue residence is not tool execution time. The phase watchdog still charges
@@ -23,7 +25,19 @@ export class TabStageLease {
   }
   constructor(private readonly reacquire: (signal:AbortSignal)=>Promise<void>,private readonly release:()=>void) {}
   static active(){return current.getStore();}
+  static outside<T>(fn:()=>T):T{return current.exit(fn);}
   run<T>(fn:()=>Promise<T>){return current.run(this,fn);}
+  // The coordinator's host-created permit belongs to exactly one actual
+  // browser phase. Neither a nested async context nor a root/other phase
+  // may claim it. A fresh coordinator job obtains a fresh lease.
+  bindStage(session:Pick<Session,"id"|"phaseRole"|"localBrowser">){
+    if(session.phaseRole!=="browser_agent" || session.localBrowser || !session.id ||
+       (this.stage!==undefined && this.stage!==session.id))throw Error("Invalid browser stage lease binding");
+    this.stage=session.id;return this;
+  }
+  forSession(session:Pick<Session,"id"|"phaseRole"|"localBrowser">|undefined){
+    return session && session.phaseRole==="browser_agent" && !session.localBrowser && session.id===this.stage ? this:undefined;
+  }
   private drop(){if(this.held){this.held=false;for(const notify of this.clockEdges)notify(false);this.release();}}
   private async take(signal:AbortSignal) {
     signal.throwIfAborted();

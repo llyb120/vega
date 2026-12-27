@@ -63,7 +63,7 @@ export type Work = {
 };
 type Job = { work: Work; call: Call; more: boolean; restoreTab?:QueuedOriginal };
 type Result = { work: Work; outcome: Outcome };
-type Run = (call: Call, phase: AgentPhase, control: AbortController, onStage: (id: string) => void, concurrentBrowser: boolean, restoreTab?:QueuedOriginal) =>
+type Run = (call: Call, phase: AgentPhase, control: AbortController, onStage: (id: string) => void, concurrentBrowser: boolean, restoreTab?:QueuedOriginal, tabStageLease?:TabStageLease) =>
   Promise<{ outcome: Outcome; stageId?: string; circuitBroken?: boolean; shareCircuitBreakAcrossBatch?: boolean }>;
 
 function checked(value: unknown, max: number) {
@@ -454,15 +454,16 @@ export class AsyncCoordinator {
         return;
       }
       const start = Date.now();
-      const run=()=>this.run(call, work.phase, this.control, id=>this.stages.set(work.id,id),batch.concurrentBrowser,restoreTab);
+      const run=(lease?:TabStageLease)=>this.run(call, work.phase, this.control, id=>this.stages.set(work.id,id),batch.concurrentBrowser,restoreTab,lease);
       // This opt-in slice only lends permits for browser-only work: no writable
       // checkout/checkpoint authority is transferred. Personal clients stay outside.
       const canLend=work.phase.name==="browser_agent" && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1" && !this.session.localBrowser;
-      const result=canLend ? await new TabStageLease(async signal=>{
+      const lease=canLend ? new TabStageLease(async signal=>{
         this.resourceParked.delete(work.id);await this.takeParent(signal);await enter(signal);
       },()=>{
         surrender();this.resourceParked.add(work.id);this.considerParentLoan();
-      }).run(run) : await run();
+      }) : undefined;
+      const result=lease ? await lease.run(()=>run(lease)) : await run();
       if (result.circuitBroken && result.shareCircuitBreakAcrossBatch !== false) batch.broken = true;
       if (!this.control.signal.aborted) this.finish({ ...work,
         queueMs: start - queued, runMs: Date.now() - start }, result.outcome, result.stageId);

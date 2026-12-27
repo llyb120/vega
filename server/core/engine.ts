@@ -456,6 +456,7 @@ type PersistedPhaseWatchdogState = {
 };
 type RunPhaseOptions = {
   restoreTab?:QueuedOriginal;
+  tabStageLease?:TabStageLease;
   gapReviewOnly?:boolean;
   coverage?: PhaseCoverage;
   parentRedact?: Redactor;
@@ -524,10 +525,10 @@ export class Engine {
     role: PhaseRole,
     readOnly: boolean,
     initialSnapshot?: WatchdogSnapshot,
+    stagePermit?:TabStageLease,
   ): ProgressWatchdogOptions {
     const override = {...this.phaseWatchdogOptions};
-    const stagePermit=TabStageLease.active();
-    if(stagePermit) override.now=stagePermit.executionClock(override.now);
+    if(role==="browser_agent" && stagePermit) override.now=stagePermit.executionClock(override.now);
     const hasExplicitLegacyOverride =
       (override.maxTokens !== undefined && override.checkpointEffectiveTokens === undefined) ||
       (override.maxDurationMs !== undefined && override.checkpointDurationMs === undefined);
@@ -2936,7 +2937,7 @@ export class Engine {
         const original=await this.queuedStageTab(session);
         assert(original && original.stage===key && original.seq===phaseOpts.restoreTab.seq &&
           original.identity.scope===phaseOpts.restoreTab.identity.scope && original.identity.signature===phaseOpts.restoreTab.identity.signature &&
-          !input && TabStageLease.active(),"原队列调用已变化，不能重放。");
+          !input && phaseOpts.tabStageLease?.forSession(session),"原队列调用已变化，不能重放。");
       }else await this.recoverPending(key, session.turnInProgress ? "restart" : undefined,undefined,true,false,
         scheduled && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1" && !!this.browsers?.tabPool);
       session.turnInProgress = true;
@@ -2982,6 +2983,8 @@ export class Engine {
         scheduleConflictNotice = formatScheduleConflictNotice(schedRes as any);
       }
       tools = await Tools.create(this, session, config, control.signal, emit,phaseOpts?.gapReviewOnly===true);
+      tools.tabStageLease=phaseOpts?.tabStageLease?.forSession(session);
+      assert(!phaseOpts?.tabStageLease || tools.tabStageLease,"浏览器阶段资源许可归属已变化");
       tools.coverage = phaseOpts?.coverage;
       let codingGate: CodingAdviserGate | undefined;
       let advisors: TaskAdvisors | undefined;
@@ -3147,11 +3150,11 @@ export class Engine {
         const slots = Math.max(2, Math.min(8, limits.global - Math.max(0, this.employee.occupiedTotal() - 1) + 1));
         const browserChecks = new BrowserCheckPool(this.store, session);
         coordinator = tools.coordinator = new AsyncCoordinator(session, slots,
-          async (call, phase, childControl, onStage, concurrentBrowser, restoreTab) => {
+          async (call, phase, childControl, onStage, concurrentBrowser, restoreTab, tabStageLease) => {
             const latest = await this.config(session!);
             childControl.signal.throwIfAborted();
             const result = await this.executeSinglePhase(session!, call, phase, latest, tools!, emit, redact, control,
-              childControl, () => false, concurrentBrowser, onStage, browserChecks,restoreTab);
+              childControl, () => false, concurrentBrowser, onStage, browserChecks,restoreTab,tabStageLease);
             if (result.cdpContention && this.recordBrowserCdpContention(this.browserConcurrencyScope(session!),
               concurrentBrowser, result.cdpContentionReason || "CDP 主线程超时")) coordinator?.throttleBrowser();
             return result;
@@ -3191,7 +3194,7 @@ export class Engine {
                 : createToolLoopGuard({ browserNav: false, threshold: 5, initialSnapshot: phaseOpts?.initialLoopGuardSnapshot }),
           progressWatchdog: session.phaseRole
             ? createProgressWatchdog(
-                this.buildPhaseWatchdogOptions(config, session.phaseRole, !!session.readOnly, phaseOpts?.initialWatchdogSnapshot),
+                this.buildPhaseWatchdogOptions(config, session.phaseRole, !!session.readOnly, phaseOpts?.initialWatchdogSnapshot, tools.tabStageLease?.forSession(session)),
               )
             : undefined,
           failedModels: new Set<string>(),
@@ -3291,7 +3294,7 @@ export class Engine {
       const initialDefinitions=await tools.definitions(initialModel);
       if(phaseOpts?.restoreTab) {
         const original=phaseOpts.restoreTab;
-        assert(worker && this.browsers.tabPool && session.phaseRole==="browser_agent" && TabStageLease.active(),"恢复调用缺少归属");
+        assert(worker && this.browsers.tabPool && session.phaseRole==="browser_agent" && tools.tabStageLease?.forSession(session),"恢复调用缺少归属");
         tools.runtimeCallSeq=original.seq;tools.runtimeReattach=original.identity;
         try{
           const [out]=await this.batch(tools,[original.call],initialModel,new Set(initialDefinitions.map(d=>d.name)),undefined,undefined,worker);
@@ -5511,6 +5514,7 @@ export class Engine {
     onStage?: (id: string) => void,
     pool?: BrowserCheckPool,
     restoreTab?:QueuedOriginal,
+    tabStageLease?:TabStageLease,
   ): Promise<{ outcome: Outcome; stop: boolean; pause?: string; checkReturnModel?: boolean; stageId?: string; isCode?: boolean; circuitBroken?: boolean; circuitBreakReason?: string; shareCircuitBreakAcrossBatch?: boolean; cdpContention?: boolean; cdpContentionReason?: string }> {
     const specialist = phase.name;
     const targetScene = specialist === "code_agent" ? "coding" : specialist === "ui_polish_agent" ? "ui_polish" : "computer";
@@ -5864,6 +5868,7 @@ export class Engine {
         emptyKinds: new Set<EmptyKind>(),
       };
 
+      const stagePermit=tabStageLease && specialist==="browser_agent" && !stage.localBrowser ? tabStageLease.bindStage(stage) : undefined;
       onStage?.(stage.id);
       emit("scene", { scene: targetScene, model: target.selection, phase: specialist, phaseSession: stage.id, callId: call.id, executionTarget: stage.localAgent ? "client" : "cloud", ...(stage.clientId ? { clientId: stage.clientId, clientName: stage.clientName } : {}), ...(resumed ? { resumed: true } : {}) });
       try {
@@ -5874,7 +5879,7 @@ export class Engine {
           groupControl.signal,
           false,
           {
-            parentRedact: redact,restoreTab,
+            parentRedact: redact,restoreTab,tabStageLease:stagePermit,
             coverage, gapReviewOnly,
             hasMountedRefs: Boolean(mountedRefs),
             startSeq,
@@ -6956,7 +6961,7 @@ export class Engine {
       mcp: typeof (tools as any).hasMcp === "function" ? ((tools as any).hasMcp() ? (tools as any).mcp : undefined) : (tools as any).mcp,
       fileKeyCache: new Map(),
     };
-    const runtimeBatch=TabStageLease.active()?.batch(calls.length);
+    const runtimeBatch=tools.tabStageLease?.forSession(tools.session)?.batch(calls.length);
     const done: Promise<void>[] = [];
     const activeIds = new Set<string>();
     let budgetTrippedError: unknown;

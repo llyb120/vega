@@ -1,6 +1,7 @@
 import {currentMatterReply} from "./matters";
 import {enterRoute,checkRoute,type RouteBinding} from "./dm-route-manifest";
 import {tabScope,type RuntimeTabKey,type TabWaitLifecycle,type RuntimeTabAdmission} from "./server-tab-pool";
+import type {TabStageLease} from "./tab-stage-lease";
 import {getShare,taskConversationUser} from "./bot-sharing";
 import {resolveQuoteDecision,sameQuoteBinding,quoteTaskInstructions,type QuoteBinding} from "./dm-quote-route";
 import {mixedInstructions,type NamedBinding,type SourceSpan} from "./dm-mixed-route";
@@ -609,6 +610,8 @@ export class Tools {
   private defsCache?: { key: string; defs: readonly Tool[] };
   private _mcp?: MCP;
   runtimeCallSeq?:number;
+  /** Host-only, explicitly bound to this actual managed browser phase. */
+  tabStageLease?:TabStageLease;
   /** Engine-only: never permit a recovered call to fall through to ordinary Create. */
   runtimeReattach?:RuntimeTabKey;
   yieldBackground = false;

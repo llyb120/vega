@@ -227,11 +227,12 @@ for (const scenario of ["available","busy","intent-updated","owner-revoked","reb
   };
   let stage="",worked=false;const errors:string[]=[];
   const done=latch();
-  const coord=new AsyncCoordinator(master,1,async(c,phase,sc,onStage)=>{
+  const coord=new AsyncCoordinator(master,1,async(c,phase,sc,onStage,_concurrent,_restore,lease)=>{
     if(c.id==="other"){worked=true;return{outcome:{value:{status:"completed"}}};}
     try{
       const s=await db.phaseStage(master,"browser_agent","computer","p/test",phase.seq,phase.callId,"native");stage=s.id;onStage(s.id);
-      await engine.run(s.id,{role:"user",text:"仅打开一个新测试页，然后结束。"},undefined,sc.signal,false);
+      await engine.run(s.id,{role:"user",text:"仅打开一个新测试页，然后结束。"},undefined,sc.signal,false,
+        {tabStageLease:lease?.bindStage(s)});
       return{outcome:{value:{status:"completed"}},stageId:s.id};
     }catch(e){errors.push(String(e));throw e;}finally{done.fire();}
   },()=>{},s=>s);
@@ -740,4 +741,91 @@ test("default-off Engine has no managed tab admission or native profile startup 
   }finally{
     try{await engine?.close();}finally{await store.close();for(const [k,v] of old)v===undefined?delete process.env[k]:process.env[k]=v;}
   }
+});
+
+test("scheduler wake created while A lends its tab stage cannot resume A from B's root batch", {timeout:10000}, async t=>{
+  const {Employee}=await import("../server/core/employee");
+  const release=latch(),done=latch();
+  let borrowed=0,entered=0,settled=false,inherited:TabStageLease|undefined,output:any;
+  const signal=new AbortController().signal;
+  const bTools:any={session:{id:"root-B",taskId:"task-B",employeeId:"owner-B",cwd:process.cwd(),asyncCoordinator:true},signal,
+    execute:async()=>{entered++;return{value:{accepted:true}};}};
+  const root:any={
+    employeeId:"owner-A",busy:new Map([["task-A",{session:"root-A",computer:false}]]),writers:new Map(),
+    closed:false,starting:false,deployDraining:false,wakeAt:Infinity,priority:new Set(),
+    allowsRuntimeBrowserWork:()=>true,isDraining:()=>false,
+    schedule:Employee.prototype.schedule,wake:Employee.prototype.wake,
+    retryScheduler:(error:unknown)=>{output=error;done.fire();},
+    drain:async()=>{
+      // Scheduler has given B the only runnable task seat. Its first
+      // delegated tool must not reacquire A's surrendered browser lease.
+      inherited=TabStageLease.active();
+      output=await Engine.prototype.batch.call({emit(){}},bTools,[{id:"b-first",name:"delegate",arguments:{scene:"computer",task:"fixture"}}] as any,
+        {} as any,new Set(["delegate"]));
+      settled=true;done.fire();
+    },
+  };
+  t.after(()=>{clearTimeout(root.timer);release.fire();});
+  const seat=Employee.prototype.tabTaskSeat.call(root,"task-A","root-A",()=>true)!;
+  const a=new TabStageLease(async()=>{borrowed++;await release.wait;},()=>{assert.equal(seat.park(),true);});
+  await a.run(async()=>{
+    const batch=a.batch(1);await batch.start(0,signal);
+    await batch.wait(0).park(); // production seat.park → schedule → wake → real Node timer
+  });
+  assert(root.busy.get("task-A").tabParked);
+  const earlierWake=root.timer;
+  // A real scheduler enqueue of independent B keeps the already earlier
+  // wake rather than creating another timer in B's clean context.
+  root.wake(root.wakeAt);assert.equal(root.timer,earlierWake);
+  await waitFor(()=>borrowed>0||entered>0);
+  const before={borrowed,entered,inherited:inherited===a};
+  // Only dissolve the synthetic seat latch after observing the actual
+  // blocked or runnable B batch, so the old red can terminate normally.
+  release.fire();await done.wait;
+  assert(settled,JSON.stringify(output));
+  assert.equal(output[0].error,undefined,JSON.stringify(output));
+  assert.deepEqual(before,{borrowed:0,entered:1,inherited:false},"B must never wait for A to get back a seat that B owns");
+  assert.equal(entered,1);
+});
+
+test("Engine batch consumes only an explicitly bound exact browser phase permit, not an inherited or mismatched lease",async()=>{
+  const signal=new AbortController().signal;
+  let parks=0,takes=0,clock=0;
+  const stage:any={id:"stage-A",taskId:"task-A",employeeId:"owner-A",cwd:process.cwd(),phaseRole:"browser_agent",asyncCoordinator:true};
+  const permit=new TabStageLease(async()=>{takes++;},()=>{parks++;}).bindStage(stage);
+  const stageClock=permit.executionClock(()=>clock);
+  assert.throws(()=>permit.bindStage({...stage,id:"stage-B"}),/binding/);
+  assert.throws(()=>permit.bindStage({...stage,phaseRole:undefined}),/binding/);
+  assert.equal(permit.forSession({...stage,localBrowser:true}),undefined);
+  const engine:any={emit(){}};
+  const call={id:"managed-probe",name:"browser_tabs",arguments:{action:"open"}};
+  const model:any={};
+  const invoke=async(session:any,expected:boolean,explicit?:TabStageLease)=>{
+    let entered=0;
+    const tools:any={session,signal,...(explicit&&{tabStageLease:explicit}),execute:async(_c:any,_m:any,lifecycle:any)=>{
+      entered++;assert.equal(!!lifecycle,expected);
+      if(lifecycle){
+        clock=10;await lifecycle.park();clock=5010;
+        assert.equal(stageClock(),10,"actual parked stage watchdog excludes waiting time");
+        await lifecycle.resume(signal);clock=5017;assert.equal(stageClock(),17);
+      }
+      return{value:{ok:true}};
+    }};
+    const out=await Engine.prototype.batch.call(engine,tools,[call],model,new Set([call.name]));
+    assert.equal(out[0].error,undefined,JSON.stringify(out));assert.equal(entered,1);
+  };
+  // Even browser B, or a root/tool using A's ID with a different phase,
+  // must not acquire A's old ambient or erroneously attached lease.
+  await permit.run(async()=>{
+    await invoke({...stage,id:"stage-B"},false,permit);
+    await invoke({...stage,id:"root-B",phaseRole:undefined},false);
+    await invoke({...stage,phaseRole:"ui_polish_agent"},false,permit);
+    await invoke({...stage,localBrowser:true},false,permit);
+    await invoke(stage,false); // ambient only is never sufficient, even same ID
+  });
+  assert.equal(parks,0);assert.equal(takes,0);
+  // The actual named stage keeps lending/resuming after ambient removal.
+  assert.equal(TabStageLease.active(),undefined);
+  await invoke(stage,true,permit);
+  assert.equal(parks,1);assert.equal(takes,1);
 });
