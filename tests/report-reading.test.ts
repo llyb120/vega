@@ -149,3 +149,58 @@ test('matter summary only resolves the whole exact statement from the selected i
  assert.equal(publishedSummaryItem(reportReadingModel(detail,'other-version'),lines[0]),undefined);
  assert.equal(publishedSummaryItem(reportReadingModel({...detail,hostAcceptance:undefined},detail.id),lines[0]),undefined);
 });
+
+import {richReportStatementUnits,findRichReportStatement} from '../web/src/markdown.js';
+test('V2 accepts only actual complete visible units and complete uniquely keyed table rows',()=>{
+ const raw='条件为 **已关闭**，`a[0]` 不适用；2026~2027 年价格不含税。';
+ const visible='条件为 已关闭，a[0] 不适用；2026~2027 年价格不含税。';
+ const good=(body:string,claim=visible)=>findRichReportStatement(richReportStatementUnits(body),claim);
+ assert.equal(good(raw)?.raw,raw);
+ assert.equal(good('1. '+raw)?.surface,'rich_list_item');
+ assert.equal(good('封面\r\n\r\n1. '+raw)?.start,'封面\r\n\r\n1. '.length);
+ for(const [label,body] of [
+  ['partial','**不适用** '+raw],
+  ['duplicate',raw+'\n\n'+visible],
+  ['wrapped',raw+'\n但以上不成立。'],
+  ['child','- '+raw+'\n  - 实际不成立。'],
+  ['fence','```md\n'+raw+'\n```'],
+  ['tilde','~~~\n'+raw+'\n~~~'],
+  ['comment','<!--\n'+raw+'\n-->'],
+  ['strikethrough','~~'+raw+'~~'],
+  ['link','[正文](https://example.test) '+raw],
+  ['extra modifier','**除此以外不适用：**'+raw],
+ ])assert.equal(good(body),undefined,label);
+ assert.equal(good('`'+visible+'`'),undefined,'standalone code is not a report assertion');
+ const header='| 方案 | 2026 金额（元） | 限制 |\n|---|---|---|',row='| A | **8** | 尚未确认、不含税 |';
+ const table=(rows:string,claim=row)=>good(header+'\n'+rows,claim);
+ assert.equal(table(row)?.text,'方案：A；2026 金额（元）：8；限制：尚未确认、不含税');
+ assert.equal(table(row,'8'),undefined);
+ assert.equal(table(row,'A | **8**'),undefined);
+ assert.equal(table(row+'\n| A | 9 | 套餐二 |'),undefined,'duplicate key');
+ assert.equal(table(row+'\n| [A](https://example.test) | 9 | 套餐二 |'),undefined,'visible link-label duplicate key');
+ assert.equal(table(row+'\n| `A` | 9 | 套餐二 |'),undefined,'visible code-only duplicate key');
+ assert.equal(table(row+'\n| [B](https://example.test) | 9 | 套餐二 |'),undefined,'unconfirmable key in sibling');
+ assert.ok(table(row+'\n| B | [9](https://example.test) | 套餐二 |'),'ineligible non-key cell cannot invalidate a distinct known row');
+
+ assert.equal(table(row+' | 隐藏字段 |'),undefined,'extra dropped column');
+ assert.equal(table('| A | **8** |'),undefined,'missing cell');
+ assert.equal(good('| 方案 | 金额 | 金额 |\n|---|---|---|\n'+row,row),undefined,'duplicate header');
+ assert.equal(good('| 方案 | 金额 | 序列 |\n|---|---|---|\n| A | 8;9 | 10;11 |','| A | 8;9 | 10;11 |'),undefined,'expanded series');
+ const r=table(row)!;
+ const after='![截图](</api/files/employees/demo/fixture/abc.webp>)\r\n\r\n'+header+'\n'+row;
+ const fixed=good(after,row)!;assert.equal(fixed.raw,r.raw);assert.equal(fixed.text,r.text);assert(fixed.start>r.start);
+});
+test('V2 frozen reader refuses changed whole-unit meaning, header, duplicate text, truncated excerpt and absent raw identity',()=>{
+ const proofRef='pr-'+'7'.repeat(64),claimId='r-'+'7'.repeat(64),raw='| A | **8** | 不含税，2026 年 |',claim='方案：A；金额（元）：8；限制：不含税，2026 年';
+ const original='| 方案 | 金额（元） | 限制 |\n|---|---|---|\n'+raw;
+ const d={...detail,id:'rich-id',text:original,hostAcceptance:{...detail.hostAcceptance,scope:'unknown',requiredCount:0,coverage:{denominator:null},facts:[{id:'r',label:'record',state:'observed',proofRef}]},hostReportCitations:[{claimId,text:claim,raw,surface:'table_row',proofRef,citationState:'tool_output'}],hostReportCitationLocationMisses:1};
+ const model=reportReadingModel(d,d.id);assert(model);assert.equal(readingView(model,original)?.items.length,1);
+ assert.equal(readingView(model,raw),undefined,'header context must remain part of selected text');
+ assert.equal(reportReadingModel({...d,text:original.replace('金额（元）','金额（美元）')},d.id),undefined);
+ assert.equal(reportReadingModel({...d,text:original+'\n'+raw},d.id),undefined);
+ assert.equal(reportReadingModel({...d,hostReportCitations:[{...d.hostReportCitations[0],raw:undefined}]},d.id),undefined);
+ assert.equal(reportReadingModel({...d,text:original.replace('不含税','含税')},d.id),undefined);
+ const stat=staticReading(model,original);assert.equal(stat?.sources[0].surface,'table_row');
+ const html=buildResultHtmlDocument(frozenVersionDocument(d,{...d,id:d.id}));assert.match(html,/表格整行（含表头）/);assert.match(html,/另有 1 条已提交引用/);
+ assert(!html.includes(proofRef));assert(!html.includes('/proof?'));
+});

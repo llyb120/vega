@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { emptyHostRequirementCounts, isReportStatementSurface, type ReportStatementSurface, type HostAcceptance, type HostCoverageIssue, type HostCoverageIssues, type HostCausalEvent, type HostCausalIndex, type HostCausalEndpoint, type HostCausalProcessResult, type HostCoverageLink, type HostReportCitation, type HostRequirementSource, type HostRequirementClaim, type HostRequirementAssertions, type HostCitationState, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
+import { emptyHostRequirementCounts, isReportStatementSurface, isRichReportStatementSurface, type ReportStatementSurface, type HostAcceptance, type HostCoverageIssue, type HostCoverageIssues, type HostCausalEvent, type HostCausalIndex, type HostCausalEndpoint, type HostCausalProcessResult, type HostCoverageLink, type HostReportCitation, type HostRequirementSource, type HostRequirementClaim, type HostRequirementAssertions, type HostCitationState, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
 import type { Task } from "./employee";
 import type { Proof } from "./delivery-review";
 import type { Message, Session, Store } from "./store";
@@ -14,7 +14,7 @@ import { Vault } from "./vault";
 import { credentialValues } from "./credentials";
 import { Redactor } from "./util";
 import { sanitizeUserFacingPhaseAuditText } from "../../shared/phase-audit-display";
-import { exactReportStatementUnit, plainReportStatementUnits } from "../../web/src/markdown.js";
+import { exactReportStatementUnit, plainReportStatementUnits, richReportStatementUnits, findRichReportStatement } from "../../web/src/markdown.js";
 import { FINAL_COVERAGE_LIMIT, FINAL_PREMISE_LIMIT, validReportPremises } from "./coverage-submission";
 import { BROWSER_EVAL_CONTEXT_POLICY, browserEvalQuoteStatus, exactRequirementExcerpt, requirementExcerptSource, type RequirementExcerptPointer, type RequirementAssertionInput, type ReportCitationInput } from "./task-requirements";
 
@@ -46,8 +46,8 @@ type FrameBinding = {
 // beyond the same already-authorized delivery body.
 type FrozenRequirementExcerpt=Omit<RequirementExcerptPointer,"ref">&{factId:string;proofRef:string;bodyStart?:number;summaryStart?:number};
 type FrozenRequirementCitation={factId:string;proofRef:string;kind:HostCitationState;notDisclosed?:true;freshness?:"at_observation"|"current_state_unconfirmed"};
-type FrozenRequirementClaim={factId:string;part:"body"|"summary";start:number;chars:number;digest:string;citationState:"unlinked"|HostCitationState};
-type ReportLocation=Pick<FrozenRequirementClaim,"part"|"start"|"chars"|"digest">&{surface:ReportStatementSurface};
+type FrozenRequirementClaim={factId:string;part:"body"|"summary";start:number;chars:number;digest:string;surface?:ReportStatementSurface;visibleDigest?:string;inlineOmitted?:true;citationState:"unlinked"|HostCitationState};
+type ReportLocation=Pick<FrozenRequirementClaim,"part"|"start"|"chars"|"digest">&{surface:ReportStatementSurface;visibleDigest?:string};
 type FrozenAssertion=ReportLocation&{factId:string;binding?:{proofRef:string;kind:"native_observation"|"tool_output";excerpt:Omit<RequirementExcerptPointer,"ref">;published?:ReportLocation}};
 type FrozenReportCitation=ReportLocation&{binding:NonNullable<FrozenAssertion["binding"]>};
 type FrozenAssertions={items:FrozenAssertion[];omitted:number};
@@ -77,6 +77,8 @@ export type HostProofSummaryV1 = {
   requirementPremises?:FrozenPremiseGroup[];
   /** No requirement ID; no raw grant and no acceptance/coverage semantics. */
   reportCitations?:FrozenReportCitation[];
+  /** Valid submitted pairs whose exact visible publication unit was ambiguous or absent. */
+  reportCitationLocationMisses?:number;
   /** Exact already-published leading summary within version.text, not
    * duplicated text; historical snapshots without it stay unmapped. */
   reportSummary?:FrozenSummaryPrefix;
@@ -302,6 +304,7 @@ function projectClaims(proof:HostProofSummaryV1,body?:string,versionText?:string
   const summary=exactPublishedSummary(proof,versionText),bodyValid=body!==undefined&&partialDigest(body)===proof.bodyDigest;
   const facts=new Map(proof.acceptance.facts.filter(f=>f.requirementId).map(f=>[f.id,f]));
   const result:HostRequirementClaim[]=[];
+  const richReader=proof.requirementClaims.some(c=>isRichReportStatementSurface(c.surface))?reportLocationReader(proof,body,versionText):undefined;
   const seen=new Set<string>(),ambiguous=new Set<string>();
   for(const c of proof.requirementClaims.slice(0,FACT_LIMIT)) {
     if(seen.has(c.factId))ambiguous.add(c.factId);
@@ -311,10 +314,11 @@ function projectClaims(proof:HostProofSummaryV1,body?:string,versionText?:string
     const f=facts.get(c.factId);
     if(!f||ambiguous.has(c.factId))continue;
     const part=c.part==="body"&&bodyValid?body:c.part==="summary"?summary:undefined;
-    const text=publishedExcerpt(part,c,c.start);
+    const rich=isRichReportStatementSurface(c.surface)?richReader?.({...c,surface:c.surface}):undefined;
+    const text=isRichReportStatementSurface(c.surface)?rich?.text:publishedExcerpt(part,c,c.start);
     if(!text)continue;
     const citation=exactCitation(proof,f),citationState=citation?.citationState===c.citationState?c.citationState:"unlinked";
-    result.push({factId:c.factId,text,citationState});
+    result.push({factId:c.factId,text,citationState,...(rich?.raw&&{raw:rich.raw,surface:c.surface}),...(c.inlineOmitted===true&&{inlineOmitted:true as const})});
   }
   return result.length?result:undefined;
 }
@@ -351,11 +355,30 @@ function frozenReportLinks(proof:HostProofSummaryV1){
 export function frozenReportCitationIndex(proof:HostProofSummaryV1){
   return frozenReportLinks(proof)?.map(({c})=>({digest:c.digest,chars:c.chars,paired:true}));
 }
+type ReportUnitProjection={text:string;raw?:string};
 function reportLocationReader(proof:HostProofSummaryV1,body?:string,versionText?:string){
   const summary=exactPublishedSummary(proof,versionText),published=versionText??body,units=plainReportStatementUnits(published);
-  return (p:ReportLocation)=>{
-    const text=exactRequirementExcerpt(p.part==="body"?body:p.part==="summary"?summary:undefined,p);
-    return text&&reportUnitAt(published,text,units)===p.surface?text:undefined;
+  const bodyValid=body!==undefined&&partialDigest(body)===proof.bodyDigest;
+  const cache=new Map<string,ReturnType<typeof richReportStatementUnits>>();
+  const rich=(value:string|undefined)=>{
+    if(!value)return;
+    if(!cache.has(value))cache.set(value,richReportStatementUnits(value));
+    return cache.get(value)!;
+  };
+  return (p:ReportLocation):ReportUnitProjection|undefined=>{
+    const full=p.part==="body"&&bodyValid?body:p.part==="summary"?summary:undefined;
+    const text=exactRequirementExcerpt(full,p);
+    if(!text)return;
+    if(isRichReportStatementSurface(p.surface)){
+      const original=rich(full)?.get(p.start);
+      if(!original||original.raw!==text||original.chars!==p.chars||original.surface!==p.surface||!original.check()||
+         !DIGEST.test(p.visibleDigest||"")||partialDigest(original.text)!==p.visibleDigest)return;
+      const projected=rich(published);
+      const unit=projected&&findRichReportStatement(projected,original.text,original.raw,p.surface);
+      if(!unit)return;
+      return {text:original.text,raw:text};
+    }
+    return reportUnitAt(published,text,units)===p.surface?{text}:undefined;
   };
 }
 export function projectHostReportCitations(proof:HostProofSummaryV1,body?:string,versionText?:string):HostReportCitation[]|undefined{
@@ -363,9 +386,9 @@ export function projectHostReportCitations(proof:HostProofSummaryV1,body?:string
   if(!links?.length||body!==undefined&&partialDigest(body)!==proof.bodyDigest)return;
   const textAt=reportLocationReader(proof,body,versionText),result:HostReportCitation[]=[];
   for(const {c,claimId,link} of links){
-    const text=textAt(c);if(!text)continue;
-    const evidenceText=link.published&&textAt(link.published);
-    result.push({claimId,text,surface:c.surface,citationState:link.kind,proofRef:link.proofRef,...(evidenceText&&{evidenceText})});
+    const unit=textAt(c);if(!unit)continue;
+    const evidenceText=link.published&&textAt(link.published)?.text;
+    result.push({claimId,...unit,surface:c.surface,citationState:link.kind,proofRef:link.proofRef,...(evidenceText&&{evidenceText})});
   }
   return result.length?result:undefined;
 }
@@ -391,15 +414,15 @@ function projectAssertions(proof:HostProofSummaryV1,body?:string,versionText?:st
   const facts=proof.acceptance.facts,grants=new Set(facts.flatMap(f=>f.proofRef?[f.proofRef]:[]));
   const result:HostRequirementAssertions["items"]=[];
   for(const c of items){
-    const text=textAt(c);if(!text||!isReportStatementSurface(c.surface)||!facts.some(f=>f.id===c.factId&&f.requirementId))continue;
+    const unit=textAt(c);if(!unit||!isReportStatementSurface(c.surface)||!facts.some(f=>f.id===c.factId&&f.requirementId))continue;
     const claimId=assertionClaimId(proof,c);
     const binding=exactAssertionBinding(proof,c,grants);
     if(!binding){
-      result.push({factId:c.factId,claimId,text,surface:c.surface,citationState:"unlinked"});continue;
+      result.push({factId:c.factId,claimId,...unit,surface:c.surface,citationState:"unlinked"});continue;
     }
     const {link,source:b}=binding;
-    const evidenceText=link.published&&isReportStatementSurface(link.published.surface)?textAt(link.published):undefined;
-    result.push({factId:c.factId,claimId,text,surface:c.surface,citationState:link.kind,proofRef:b.proofRef,
+    const evidenceText=link.published&&isReportStatementSurface(link.published.surface)?textAt(link.published)?.text:undefined;
+    result.push({factId:c.factId,claimId,...unit,surface:c.surface,citationState:link.kind,proofRef:b.proofRef,
       ...(evidenceText&&{evidenceText}),...(link.kind==="native_observation"&&
         {freshness:b.causal?.state==="invalidated"||b.causal?.state==="unknown"?"current_state_unconfirmed":"at_observation"})});
   }
@@ -553,15 +576,73 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   // versionText starts with the final authored summary when it is not
   // already at the head of the report. Check that exact prefix on read.
   const summary=input.reportSummary!==undefined&&input.reportSummary.length<=512*1024?sanitizeUserFacingPhaseAuditText(input.reportSummary.trim()):undefined;
+  let richComposition:string|undefined;
+  const projectedComposition=()=>richComposition??=sanitizeUserFacingPhaseAuditText([
+    summary&&reportBody?.trim()!==summary&&!reportBody?.trim().startsWith(summary+"\n")?summary:"",
+    reportBody?.trim()||""].filter(Boolean).join("\n\n"));
+  const richInputs=new Map<string,ReturnType<typeof richReportStatementUnits>>();
+  const plainInputs=new Map<string,ReturnType<typeof plainReportStatementUnits>>();
+  const cachedPlain=(full:string|undefined)=>{
+    if(!full)return new Map();
+    if(!plainInputs.has(full))plainInputs.set(full,plainReportStatementUnits(full));
+    return plainInputs.get(full)!;
+  };
+  const richIndex=(full:string|undefined)=>{
+    if(!full||!/(?:[|`]|\*\S[^\r\n]*\*)/.test(full))return;
+    if(!richInputs.has(full))richInputs.set(full,richReportStatementUnits(full));
+    return richInputs.get(full)!;
+  };
+  const richCandidate=(full:string|undefined,claim:string,raw?:string,surface?:ReportStatementSurface)=>{
+    const units=richIndex(full);return units&&findRichReportStatement(units,claim,raw,surface);
+  };
+  // If the same literal could also identify a formatted unit, an ambiguous
+  // failed V2 lookup must not silently downgrade to a V1 location.
+  const richPotential=(claim:string)=>[...richIndex(reportBody)?.values()||[],...richIndex(summary)?.values()||[]]
+    .some(u=>u.raw===claim||u.text===claim);
+  const richLocation=(claim:string):ReportLocation|undefined=>{
+    const b=richCandidate(reportBody,claim),s=richCandidate(summary,claim),unit=b||s;
+    if(!unit||b&&s&&!reportBody?.startsWith(summary!))return;
+    if(containsSensitiveEnvelope(unit.raw)||containsSensitiveEnvelope(unit.text)||
+       redact.text(unit.raw)!==unit.raw||redact.text(unit.text)!==unit.text||
+       !richCandidate(projectedComposition(),unit.text,unit.raw,unit.surface as ReportStatementSurface))return;
+    return {part:b?"body":"summary",start:unit.start,chars:unit.chars,digest:partialDigest(unit.raw),
+      surface:unit.surface as ReportStatementSurface,visibleDigest:partialDigest(unit.text)};
+  };
+  // Keep the existing genuinely self-contained plain prose cell surface.
+  // New associations to a lone number, unit or field value require the whole
+  // row instead; historical signed cell locators are read without rewriting.
+  const standaloneCell=(text:string)=>text.length>=8&&/[。！？.!?]$/.test(text)&&/\p{L}{2}/u.test(text);
   const visibleRequirements=(input.requirements?.facts||[]).slice(0,FACT_LIMIT);
   const publishedClaims=new Map<string,Omit<FrozenRequirementClaim,"factId"|"citationState">>(),preferredClaimRefs=new Map<string,string>();
   for(const f of visibleRequirements){
     const id=f.requirementId||f.id,claim=input.reportClaims?.[id];
     if(typeof claim!=="string"||!claim.trim()||claim.length>320||containsSensitiveEnvelope(claim)||redact.text(claim)!==claim)continue;
-    const bodyStart=publishedRange(reportBody,claim),summaryStart=publishedRange(summary,claim);
-    const part=bodyStart!==undefined?"body":summaryStart!==undefined?"summary":undefined,start=bodyStart??summaryStart;
-    if(!part||start===undefined)continue;
-    publishedClaims.set(id,{part,start,chars:claim.length,digest:partialDigest(claim)});
+    const rich=richLocation(claim);
+    if(rich)publishedClaims.set(id,rich);
+    else{
+      // A registered requirement's V1 statement and source have their own
+      // preexisting contract: a complete field value or a separately labelled
+      // statement need not be a whole report row or end in punctuation.
+      // Preserve the original locator/claim and preferred source selection.
+      const bodyStart=publishedRange(reportBody,claim),summaryStart=publishedRange(summary,claim);
+      const part=bodyStart!==undefined?"body":summaryStart!==undefined?"summary":undefined,start=bodyStart??summaryStart;
+      if(!part||start===undefined)continue;
+      const full=part==="body"?reportBody:summary;
+      let omitInline=richPotential(claim);
+      // A new registered V1 cell alone has no row/header context. Keep
+      // the signed original field and its source but do not imply a
+      // standalone inline conclusion (irrespective of units or language).
+      // A complete V2 row is already handled above. Historical signed V1
+      // locators without this flag retain their original reading behavior.
+      if(!omitInline){
+        const lineStart=start?full!.lastIndexOf("\n",start-1)+1:0,lineEnd=full!.indexOf("\n",start+claim.length);
+        const end=lineEnd<0?full!.length:lineEnd;
+        omitInline=full!.slice(lineStart,end).includes("|")&&(
+          exactReportStatementUnit(cachedPlain(full),start,claim)?.surface==="table_cell"||
+          inMarkdownTable(full!,lineStart,end));
+      }
+      publishedClaims.set(id,{part,start,chars:claim.length,digest:partialDigest(claim),...(omitInline&&{inlineOmitted:true as const})});
+    }
     const refs=input.reportClaimRefs?.[id],ref=refs?.length===1?refs[0]:undefined;
     // The exact final statement may explicitly cite a different source from
     // an earlier saved coverage link. Prefer only its unique validated source;
@@ -723,15 +804,16 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   const projectedText=input.reportAssertions?.length||hasPremises||reportOnlyInput.length?sanitizeUserFacingPhaseAuditText([
     lead&&displayBody!==lead&&!displayBody.startsWith(lead+"\n")?lead:"",displayBody].filter(Boolean).join("\n\n")):undefined;
   const projectedUnits=projectedText?plainReportStatementUnits(projectedText):new Map();
-  function location(text:string):ReportLocation|undefined {
+  function location(text:string,allowRich=true):ReportLocation|undefined {
     if(!text.trim()||text.length>320||containsSensitiveEnvelope(text)||redact.text(text)!==text)return;
+    if(allowRich){const rich=richLocation(text);if(rich)return rich;if(richPotential(text))return;}
     const inBody=reportBody?.includes(text),inSummary=summary?.includes(text),part=inBody?"body":"summary";
     if(inBody&&inSummary&&!reportBody?.startsWith(summary!))return;
     const full=part==="body"?reportBody:summary,start=publishedRange(full,text);
     if(start===undefined)return;
     if(!indexed.has(part))indexed.set(part,full===projectedText?projectedUnits:plainReportStatementUnits(full));
     const unit=exactReportStatementUnit(indexed.get(part)!,start,text);
-    if(!unit||!isReportStatementSurface(unit.surface)||
+    if(!unit||!isReportStatementSurface(unit.surface)||allowRich&&unit.surface==="table_cell"&&!standaloneCell(text)||
       reportUnitAt(projectedText,text,projectedUnits)!==unit.surface)return;
     return {part,start,chars:text.length,digest:partialDigest(text),surface:unit.surface};
   }
@@ -763,7 +845,7 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     if(!normalized.has(key))normalized.set(key,requirementExcerptSource(row,ptr.format));
     const quote=exactRequirementExcerpt(normalized.get(key),ptr);
     if(!quote||redact.text(quote)!==quote||containsSensitiveEnvelope(quote))continue;
-    const visibleQuote=location(quote);
+    const visibleQuote=location(quote,false);
     const published=visibleQuote&&!candidates.some(c=>c.entry!==entry&&overlaps(c.loc,visibleQuote))&&
       !requirementClaims.some(c=>overlaps(c,visibleQuote))?visibleQuote:undefined;
     a.binding={proofRef:b.proofRef,kind,excerpt:{format:ptr.format,start:ptr.start,chars:ptr.chars,digest:ptr.digest},...(published&&{published})};
@@ -779,7 +861,7 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     const statements=new Map<string,Statement|null>();
     const add=(c:FrozenStatementKey&Pick<ReportLocation,"part"|"start"|"chars">,proofRef?:string)=>{
       const text=(c.part==="body"?reportBody:summary)?.slice(c.start,c.start+c.chars);
-      if(!text||!authored.get(text)||!location(text))return;
+      if(!text||!authored.get(text)||!location(text,false))return;
       const bindings=proofRef?frozenSources.filter(b=>b.proofRef===proofRef):[],b=bindings.length===1?bindings[0]:undefined;
       const direct=!!b&&!b.negative&&!b.causalOnly&&b.rawReadable&&exposed.has(b.proofRef)&&b.canonical===authored.get(text)!.ref;
       statements.set(text,statements.has(text)?null:{key:{factId:c.factId,digest:c.digest},direct});
@@ -803,8 +885,10 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   // add a reported/required source, resolve aliases, or acquire more data.
   const reportCitations:FrozenReportCitation[]=[];
   const locations=reportOnlyInput.map(entry=>({entry,loc:location(entry.claim)}));
+  let reportCitationLocationMisses=0;
   for(const {entry,loc} of locations){
-    if(!loc||locations.some(x=>x.entry!==entry&&x.loc&&overlaps(x.loc,loc))||reportCitations.length>=FACT_LIMIT)continue;
+    if(!loc||locations.some(x=>x.entry!==entry&&x.loc&&overlaps(x.loc,loc))){reportCitationLocationMisses++;continue;}
+    if(reportCitations.length>=FACT_LIMIT)continue;
     const ptr=entry.pointer,receipt=proofMap.get(ptr.ref);
     if(!receipt?.ok||receipt.navigationError!==undefined)continue;
     const [b,duplicate]=frozenSources.filter(s=>s.canonical===ptr.ref);
@@ -818,7 +902,7 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     if(!normalized.has(key))normalized.set(key,requirementExcerptSource(row,ptr.format));
     const quote=exactRequirementExcerpt(normalized.get(key),ptr);
     if(!quote||redact.text(quote)!==quote||containsSensitiveEnvelope(quote))continue;
-    const published=location(quote);
+    const published=location(quote,false);
     reportCitations.push({...loc,binding:{proofRef:b.proofRef,kind:entry.kind,
       excerpt:{format:ptr.format,start:ptr.start,chars:ptr.chars,digest:ptr.digest},
       ...(published&&!locations.some(x=>x.entry!==entry&&x.loc&&overlaps(x.loc,published))&&{published})}});
@@ -827,7 +911,7 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     creatorId:taskCreator(task,root.ownerId),scopeDigest,frame,generation:cut?.generation,revision:task.revision||0,bodyDigest:input.bodyDigest,
     requirementDigest:requirements?.digest,taskFence:taskFence(task),sources:frozenSources,browserEvalContextPolicy:BROWSER_EVAL_CONTEXT_POLICY,causalTotal:ledger.events.length,...(coverageIssues&&{coverageIssues}),...(requirementExcerpts.length&&{requirementExcerpts}),
     ...(requirementCitations.length&&{requirementCitations}),...(requirementClaims.length&&{requirementClaims}),
-    ...(reportCitations.length&&{reportCitations}),
+    ...(reportCitations.length&&{reportCitations}),...(reportCitationLocationMisses&&{reportCitationLocationMisses}),
     ...((requirementAssertions.items.length||requirementAssertions.omitted)&&{requirementAssertions}),
     ...(requirementPremises.length&&{requirementPremises}),
     ...(summary&& (requirementClaims.some(c=>c.part==="summary")||requirementExcerpts.some(e=>e.summaryStart!==undefined)||reportCitations.some(a=>a.part==="summary"||a.binding.published?.part==="summary")||requirementAssertions.items.some(a=>a.part==="summary"||a.binding?.published?.part==="summary"))&&

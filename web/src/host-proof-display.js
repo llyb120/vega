@@ -127,7 +127,7 @@ export function hostProofDisplay(display,issues,causalIndex,requirementSources,r
     const group=grouped.get(a.factId)||[];if(group.length>=8)continue;
     const proofRef=a.citationState!=="unlinked"&&/^pr-[a-f0-9]{64}$/.test(a.proofRef)&&grants.has(a.proofRef)?a.proofRef:undefined;
     // Malformed/missing grants cannot turn a raw quote into a displayed link.
-    group.push({factId:a.factId,claimId:a.claimId,text:a.text,surface:a.surface,basedOn:a.basedOn,citationState:proofRef?a.citationState:"unlinked",
+    group.push({factId:a.factId,claimId:a.claimId,text:a.text,surface:a.surface,raw:a.raw,basedOn:a.basedOn,citationState:proofRef?a.citationState:"unlinked",
       ...(proofRef&&{proofRef,evidenceText:shortText(a.evidenceText),freshness:a.freshness})});
     grouped.set(a.factId,group);
   }
@@ -176,7 +176,7 @@ export function hostProofDisplay(display,issues,causalIndex,requirementSources,r
     const evidenceQuoteLabel=evidenceQuote&&!claim&&certifiedSource
       ?sourceCitation==="tool_output"?"报告引用工具返回（待核实）":"本版报告引用原文（与原始记录逐字一致）"
       :"原始依据";
-    const row={...fact,assertions:fragments,...interpretation(fact,citation,source),claimText:claim?.text,
+    const row={...fact,assertions:fragments,...interpretation(fact,citation,source),claimText:claim?.text,claimSurface:claim?.surface,claimRaw:claim?.raw,...(claim?.inlineOmitted===true&&{claimInlineOmitted:true}),
       citationState:citation, evidenceText:quote, freshness:source?.freshness, notDisclosed:source?.notDisclosed===true, basedOn:claim?.basedOn,
       claimLinked:!!compatibleClaim,evidence,evidenceQuote,evidenceQuoteLabel,
       // Avoid repeating an exact sentence that is already both report and source.

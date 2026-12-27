@@ -1,7 +1,7 @@
 // Read-only publication projection. Only an exact version response may supply citations.
 // No tool ordering, fuzzy matching, source discovery or semantic adjudication here.
-import {isReportStatementSurface} from "../../shared/host-delivery-proof";
-import {exactReportStatementUnit,plainReportStatementUnits,renderMarkdown} from "./markdown.js";
+import {isReportStatementSurface,isRichReportStatementSurface} from "../../shared/host-delivery-proof";
+import {exactReportStatementUnit,plainReportStatementUnits,richReportStatementUnits,findRichReportStatement,renderMarkdown} from "./markdown.js";
 import {looksLikePrivateOrCredential} from "./report-source-safety.js";
 import {hostCoverageDisplay,hostDeliveryIssues} from "./host-coverage-display.js";
 import {hostProofDisplay} from "./host-proof-display.js";
@@ -38,20 +38,25 @@ export function reportReadingModel(version,id) {
     const known=new Set((s.facts||[]).filter(f=>!f.requirementId&&f.state!=="failed").map(f=>f.proofRef));
     for(const c of (Array.isArray(version.hostReportCitations)?version.hostReportCitations:[]).slice(0,48)){
       if(!c||!/^r-[a-f0-9]{64}$/.test(c.claimId)||!proofRef(c.proofRef)||!known.has(c.proofRef)||!isReportStatementSurface(c.surface)||!["native_observation","tool_output"].includes(c.citationState))continue;
-      rows.push({key:c.claimId,claim:c.text,surface:c.surface,linked:true,ref:{...c,reportCitation:true},quote:c.evidenceText,premises:[]});
+      rows.push({key:c.claimId,claim:c.text,surface:c.surface,raw:c.raw,linked:true,ref:{...c,reportCitation:true},quote:c.evidenceText,premises:[]});
     }
   }
   if(!rows.length)return;
   const units=plainReportStatementUnits(body,{legacyListItems:true}), entries=[],keys=new Map(),places=new Map();
+  let rich;
   for(const row of rows){
-    if(!bounded(row.claim))continue;
-    const at=unique(body,row.claim),u=exactReportStatementUnit(units,at,row.claim);
+    if(row.inlineOmitted===true||!bounded(row.claim))continue;
+    const isRich=isRichReportStatementSurface(row.surface);
+    if(isRich&&!bounded(row.raw))continue;
+    const u=isRich?findRichReportStatement(rich??=richReportStatementUnits(body),row.claim,row.raw,row.surface):
+      exactReportStatementUnit(units,unique(body,row.claim),row.claim);
+    const at=isRich?u?.start:unique(body,row.claim);
     if(!u||row.surface&&u.surface!==row.surface)continue;
     // A legacy per-requirement claim was already frozen at a verified
     // statement boundary. A structured surface from the newer sidecar
     // must never be reinterpreted as something else.
     if(u.surface==="legacy_list_item"&&row.surface)continue;
-    const e={row,start:at,surface:u.surface,text:row.claim};
+    const e={row,start:at,surface:u.surface,text:row.claim,...(isRich&&{raw:row.raw})};
     entries.push(e);keys.set(row.key,keys.has(row.key)?null:e);places.set(at,places.has(at)?null:e);
   }
   const clean=entries.filter(e=>keys.get(e.row.key)===e&&places.get(e.start)===e).sort((a,b)=>a.start-b.start);
@@ -78,10 +83,10 @@ export function reportReadingModel(version,id) {
     const derived=!e.note&&bases.length>0&&bases.every(p=>p?.note&&!p.row.stale&&!p.invalid)&&new Set(bases).size===bases.length;
     const gap=!e.note&&!derived&&(!row.linked||row.basedOn?.length||e.invalid);
     if(!e.note&&!derived&&!gap)continue;
-    items.push({start:e.start,text:e.text,surface:e.surface,note:e.note,
+    items.push({start:e.start,text:e.text,surface:e.surface,...(e.raw&&{raw:e.raw}),note:e.note,
       bases:derived?bases.map(p=>({text:p.text,note:p.note})):[],gap:gap?(e.invalid?"先前依据已失效，不能证明当前结果。":row.basedOn?.length?"推断所需的前提未全部对应到本版原文。":"本版没有这句话可核对的直接依据。"):undefined});
   }
-  return items.length?{body,items}:undefined;
+  return items.length?{body,items,...(rich&&{richUnits:rich})}:undefined;
 }
 
 // The visible text must be the whole canonical publication or a unique contiguous
@@ -91,17 +96,19 @@ export function readingView(model,text) {
   const body=model.body,base=body===text?0:unique(body,text);
   if(base<0||base&& !/[\r\n]/.test(body[base-1])||base+text.length<body.length&&!/[\r\n]/.test(body[base+text.length]))return;
   const units=plainReportStatementUnits(text,{legacyListItems:true}),items=[],marks=new Map(),sources=new Map();
+  let rich=body===text?model.richUnits:undefined;
   const visibleShortQuote=visibleShortQuoteReader(text);
-  const source=(note,idx,claim)=>({n:note.n,kind:note.kind,limit:note.limit,idx,text:claim,quote:visibleShortQuote(note.quote)});
+  const source=(note,idx,claim,surface)=>({n:note.n,kind:note.kind,limit:note.limit,idx,text:claim,surface,quote:visibleShortQuote(note.quote)});
   for(const i of model.items){
-    const at=i.start-base,u=exactReportStatementUnit(units,at,i.text);
-    if(!u||u.surface!==i.surface||text.slice(at,at+u.chars)!==i.text)continue;
+    const isRich=isRichReportStatementSurface(i.surface),at=i.start-base;
+    const u=isRich?findRichReportStatement(rich??=richReportStatementUnits(text),i.text,i.raw,i.surface):exactReportStatementUnit(units,at,i.text);
+    if(!u||u.surface!==i.surface||isRich&&u.start!==at||text.slice(at,at+u.chars)!==(isRich?i.raw:i.text))continue;
     // Include a derivation only if all premises are verifiable in this same frozen version;
     // they need not all be in this particular excerpt.
     const idx=items.length;items.push(i);
     const numbers=i.note?[i.note.n]:i.bases.map(p=>p.note.n);
-    marks.set(at,{idx,numbers:[...new Set(numbers)],kind:i.note?"source":i.bases.length?"inference":"gap"});
-    if(i.note&&!sources.has(i.note.n))sources.set(i.note.n,source(i.note,idx,i.text));
+    marks.set(at,{idx,...(isRich&&{surface:i.surface}),numbers:[...new Set(numbers)],kind:i.note?"source":i.bases.length?"inference":"gap"});
+    if(i.note&&!sources.has(i.note.n))sources.set(i.note.n,source(i.note,idx,i.text,i.surface));
     for(const b of i.bases)if(!sources.has(b.note.n))sources.set(b.note.n,source(b.note,idx,b.text));
   }
   return items.length?{items,marks,sources:[...sources.values()].sort((a,b)=>a.n-b.n)}:undefined;
@@ -131,7 +138,15 @@ export function staticReading(model,text){
   if(!v&&model.body!==text){
     const offset=unique(text,model.body);
     if(offset<0||offset&&!/[\r\n]/.test(text[offset-1])||offset+model.body.length<text.length&&!/[\r\n]/.test(text[offset+model.body.length]))return;
-    v=readingView({body:text,items:model.items.filter(i=>unique(text,i.text)===i.start+offset).map(i=>({...i,start:i.start+offset}))},text);
+    v=readingView({body:text,items:model.items.filter(i=>unique(text,i.raw||i.text)===i.start+offset).map(i=>({...i,start:i.start+offset}))},text);
   }
-  if(v)return {marks:v.marks,sources:v.sources.map(({n,kind,limit,text:claim,quote})=>({n,kind,limit,text:text.includes(claim)?claim:"",...(quote?{quote}:{})}))};
+  if(v)return {marks:v.marks,sources:v.sources.map(({n,kind,limit,text:claim,quote,surface})=>({n,kind,limit,surface,text:text.includes(claim)||v.items.some(i=>i.raw&&i.text===claim)?claim:"",...(quote?{quote}:{})}))};
+}
+
+// Display only the saved bounded count; do not print unsupported input or
+// mistake a missing locator for a verdict or a coverage gap.
+export function reportLocationNotice(version,id){
+  const n=version?.hostReportCitationLocationMisses;
+  return version?.id===id&&version?.hostAcceptance?.digest&&Number.isSafeInteger(n)&&n>0&&n<=64?
+    `另有 ${n} 条已提交引用未能精确定位到本版完整结论，未显示依据编号。`:"";
 }

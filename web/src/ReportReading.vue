@@ -1,12 +1,13 @@
 <script setup vapor>
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,shallowRef,useId,watch} from "vue";
 import MessageText from "./MessageText.vue";
-import {reportReadingModel,readingView,publishedSummaryItem,exactSourceExcerpt} from "./report-reading.js";
+import {reportReadingModel,readingView,publishedSummaryItem,exactSourceExcerpt,reportLocationNotice} from "./report-reading.js";
 import {deliveryVersionPath} from "./export-meta.js";
 
 const props=defineProps({text:String,summary:String,detail:Object,versionId:String,employeeId:String,taskId:String,groupId:String,api:Function,archiveBase:String,verificationMedia:Array,annotateImage:Function});
 const projection=computed(()=>reportReadingModel(props.detail,props.versionId));
 const view=computed(()=>readingView(projection.value,props.text));
+const locationNotice=computed(()=>reportLocationNotice(props.detail,props.versionId));
 const summaryItem=computed(()=>publishedSummaryItem(projection.value,props.summary));
 const summaryButton=ref(null);
 onMounted(()=>{if(props.summary&&(summaryItem.value?.note||summaryItem.value?.bases.length))void openItem(summaryItem.value,summaryButton.value);});
@@ -49,13 +50,14 @@ async function openItem(item,button,initialNumber){
       <small v-else class="summary-gap">{{summaryItem?.gap || '本版没有可直接对应这句话的依据。'}}</small>
     </template>
     <MessageText v-else :text="text" report :reading-marks="view?.marks" :archive-base="archiveBase" :verification-media="verificationMedia" :annotate-image="annotateImage" @reading-note="open" />
+    <small v-if="!summary && locationNotice" class="summary-gap">{{locationNotice}}</small>
     <details v-if="!summary && view?.sources.length" class="reading-bibliography">
       <summary><span>参考依据</span><span class="bib-count">{{view.sources.length}} 条依据</span></summary>
-      <ol><li v-for="s in view.sources" :key="s.n"><button type="button" @click="open(s.idx,$event.currentTarget,s.n)"><span class="bib-number">[{{s.n}}]</span><span><small>报告原句 · 出处类型：{{s.kind}}</small>{{s.text}}<small v-if="s.quote">本版原文短引：{{s.quote}}</small><small v-else>本版未显示可核对的短引（未独立核实）。</small><small>{{s.limit}}</small></span></button></li></ol>
+      <ol><li v-for="s in view.sources" :key="s.n"><button type="button" @click="open(s.idx,$event.currentTarget,s.n)"><span class="bib-number">[{{s.n}}]</span><span><small>{{s.surface==="table_row"?"表格整行（含表头）":"报告原句"}} · 出处类型：{{s.kind}}</small>{{s.text}}<small v-if="s.quote">本版原文短引：{{s.quote}}</small><small v-else>本版未显示可核对的短引（未独立核实）。</small><small>{{s.limit}}</small></span></button></li></ol>
     </details>
     <dialog ref="dialog" class="reading-dialog" :aria-labelledby="preface" @close="!dialog?.open && clear()" @click="$event.target===dialog && clear()">
       <article v-if="selected" class="reading-note-card">
-        <header><span class="reading-kicker">{{ selected.bases.length?'推断依据':selected.note?'报告引用':'依据说明' }}</span><button autofocus type="button" class="reading-close" aria-label="关闭并返回报告" @click="clear">关闭</button></header>
+        <header><span class="reading-kicker">{{ selected.bases.length?'推断依据':selected.surface==='table_row'?'表格整行（含表头）':selected.note?'报告引用':'依据说明' }}</span><button autofocus type="button" class="reading-close" aria-label="关闭并返回报告" @click="clear">关闭</button></header>
         <h3 :id="preface">{{selected.bases.length?"这句判断从何而来？":quote && selected.text===quote?"这句话的出处":selected.text}}</h3>
         <template v-if="selected.note">
           <div class="reading-source-heading"><b>[{{selected.note.n}}]</b>{{selected.note.kind}}</div>

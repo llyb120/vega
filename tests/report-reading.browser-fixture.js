@@ -83,5 +83,37 @@ app.mount('#fixture');const timeout=Date.now()+12000;
  const html=buildResultHtmlDocument(frozenVersionDocument(dv,v3)),offline=new DOMParser().parseFromString(html,'text/html');
  check([...offline.querySelectorAll('li > sup > a')].map(a=>a.textContent+'='+a.hash).join(',')==='[1]=#vega-ref-1,[2]=#vega-ref-2'&&!!offline.querySelector('#vega-ref-2')&&!html.includes(refs[0])&&!html.includes('/proof?'),'incorrect static list anchors or leaked capabilities');
  listApp.unmount();
+ // New exact rich-version location uses the same real version reader,
+ // actual report renderer, and version-scoped proof request.
+ const rawRich=['本次 **不包含** 附加费。','可能返回 `SQLITE_BUSY`，并非成功。','| Alpha | **8** | 不含税 |'];
+ const richVisible=['本次 不包含 附加费。','可能返回 SQLITE_BUSY，并非成功。','方案：Alpha；金额（元）：8；限制：不含税'];
+ const richText=[rawRich[0],'','- '+rawRich[1],'','| 方案 | 金额（元） | 限制 |','|---|---|---|',rawRich[2]].join('\n');
+ const rrefs=['4','5','6'].map(n=>'pr-'+n.repeat(64));
+ const av={...unknown,facts:rrefs.map((proofRef,i)=>({id:'rich'+i,state:'observed',proofRef}))};
+ const vr={...v3,id:'rich-exact',hostAcceptance:av};
+ const rc=richVisible.map((text,i)=>({claimId:'r-'+String(i+4).repeat(64),text,raw:rawRich[i],surface:['rich_line','rich_list_item','table_row'][i],proofRef:rrefs[i],citationState:'tool_output'}));
+ const dr={...vr,text:richText,hostReportCitationLocationMisses:1,hostReportCitations:rc};
+ let denied=false;const rr=[];
+ const rapi=async(p,m)=>{check(m==='GET','unexpected mutation');rr.push(p);if(p.includes('/proof?')){if(denied)throw Error('revoked');return {result:'not displayed',reportCitationExcerpts:rc.map((c,i)=>({claimId:c.claimId,text:'对应原始来源 '+(i+1)}))};}check(p.endsWith('/'+vr.id),'wrong rich publication route');return dr;};
+ const rapp=createApp({render:()=>h(DeliveryVersions,{employeeId:'sample',taskId:'rich',versions:[vr],targetVersion:vr.id,api:rapi,title:'丰富结论'})});
+ rapp.use(vaporInteropPlugin);rapp.mount('#fixture');await settle();
+ const rms=()=>[...document.querySelectorAll('.report-reading .markdown-body [data-report-note]')];
+ for(let k=0;k<20&&rms().length<3;k++)await settle();
+ check(rms().length===3&&!rr.some(p=>p.includes('/proof?')),'rich refs absent or eagerly fetched');
+ check(rms()[0].parentElement.querySelector('strong')?.textContent==='不包含','bold marker wrong');
+ check(rms()[1].parentElement.querySelector('code')?.textContent==='SQLITE_BUSY','code marker wrong');
+ check(rms()[2].parentElement.cellIndex===2&&rms()[2].parentElement.textContent==='不含税[3]','table marker not on entire actual row');
+ check(document.querySelector('.report-reading .summary-gap')?.textContent.includes('另有 1 条'),'missing location notice');
+ if(mode==='rich-shot'){document.querySelector('#result').textContent='PASS';return;}
+
+ rms()[2].click();await settle();
+ check(document.querySelector('.report-reading dialog h3')?.textContent===richVisible[2],'table proof dialog lacks header context');
+ check(document.querySelector('.report-reading dialog blockquote')?.textContent==='对应原始来源 3','wrong rich exact source');
+ document.querySelector('.reading-dialog .reading-close').click();await settle();denied=true;
+ rms()[0].click();await settle();check(document.querySelector('.reading-dialog [role=status]')?.textContent.includes('无权'),'revoked rich evidence leaked');
+ document.querySelector('.reading-close').click();await settle();
+ const rh=buildResultHtmlDocument(frozenVersionDocument(dr,vr)),ro=new DOMParser().parseFromString(rh,'text/html');
+ check(ro.querySelector('td:last-child sup a')?.hash==='#vega-ref-3'&&ro.querySelector('#vega-ref-3')?.textContent.includes(richVisible[2])&&!rh.includes(rrefs[2]),'wrong rich offline location or leaked proof ref');
+ check(document.body.scrollWidth<=innerWidth+1,'rich mobile overflow');rapp.unmount();
  document.querySelector('#result').textContent='PASS';
 })().catch(e=>document.querySelector('#result').textContent=String(e.stack||e));

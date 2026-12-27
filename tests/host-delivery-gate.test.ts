@@ -1141,3 +1141,118 @@ test("frozen direct report material on host-gap repair: "+mode,{timeout:30000},a
     assert.equal(await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,"outsider",async()=>true),undefined);
   }finally{await f.close();}
 });
+
+test("rich report statements bind the visible complete units and actual row context without extra model turns", {timeout:30000},async()=>{
+  const f=await fixture();
+  try{
+    const task=await f.add("帮我整理这份样本记录"),path=join(f.cwd,"rich-record.txt");
+    const quotes=["record: stable, not live","code recorded: SQLITE_BUSY","Plan Alpha amount 8 CNY tax not included","Plan Beta amount 12 CNY expires 2026"];
+    await writeFile(path,quotes.join("\n"));
+    const raw=["目前仅记录 **stable**，不代表当前状态。","查询可能返回 `SQLITE_BUSY`，并非保证成功。","| Alpha | 8 | 不含税，2025 年价格 |","| Beta | 12 | 2026 年到期 |"];
+    const visible=["目前仅记录 stable，不代表当前状态。","查询可能返回 SQLITE_BUSY，并非保证成功。","方案：Alpha；金额（元）：8；限制：不含税，2025 年价格","方案：Beta；金额（元）：12；限制：2026 年到期"];
+    const imageName="a".repeat(32)+"-0.webp";
+    const body=["## 记录","","![样本图]("+imageName+")","",raw[0],"","- "+raw[1],"","| 方案 | 金额（元） | 限制 |","|---|---|---|",raw[2],raw[3]].join("\n");
+    let turns=0;
+    f.engine.providers.chat=async(_model,_sys,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert(!/audit:|delivery-(?:review|preview)/.test(scene||""));
+      if(++turns===1)return {...call("read-note","read",{path}),model:_model.selection};
+      assert.equal(turns,2,rows.find(r=>r.role==="tool"&&r.callId==="done")?.text);
+      const receipt=rows.find(r=>r.role==="tool"&&r.callId==="read-note")!;
+      const ref="main#"+receipt.seq;
+      const coverage=[...raw.map((claim,i)=>({id:"source-"+i,claim:i===0?visible[0]:claim,ref,evidence:quotes[i]})),
+        {id:"unsafe-scalar",claim:"8",ref,evidence:quotes[2]}];
+      return {...call("done","task_complete",{summary:"样本结论",reportBody:body,evidence:"依据 "+ref+" 本次记录。",coverage}),model:_model.selection};
+    };
+    const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(turns,2);
+    const v=done.deliveryVersions!.at(-1)!,detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);
+    assert(detail&&"text" in detail&&detail.hostAcceptance);
+    const a=detail.hostAcceptance;assert.equal(a.semantic,"not_performed");assert.equal(a.coverage?.denominator,null);assert.equal(a.requiredCount,0);
+    const citations=detail.hostReportCitations||[];
+    assert.deepEqual(citations.map(c=>c.text),visible);
+    assert.deepEqual(citations.map(c=>c.surface),["rich_line","rich_list_item","table_row","table_row"]);
+    const p=await readHostProofSummary(f.store,f.employee.employeeId,done,v.id,"owner");
+    assert(p);assert.equal(p.reportCitations?.length,4);assert.equal(p.reportCitationLocationMisses,1);
+    assert.equal(detail.hostReportCitationLocationMisses,1);
+    const {partialDigest}=await import("../server/core/partial-delivery");
+    const {projectHostReportCitations,validHostProofSummary}=await import("../server/core/host-proof");
+    for(const [i,loc] of p.reportCitations!.entries()){
+      assert.equal(loc.part,"body");assert.equal(loc.digest,partialDigest(raw[i]));assert.equal(loc.visibleDigest,partialDigest(visible[i]));
+      assert.equal(body.slice(loc.start,loc.start+loc.chars),raw[i]);
+    }
+    const edited=structuredClone(p);edited.reportCitations![0]!.visibleDigest="0".repeat(64);assert(!validHostProofSummary(edited));
+    assert(!projectHostReportCitations(p,body,body.replace("金额（元）","金额（美元）") )?.some(c=>c.surface==="table_row"));
+    const frozen=await f.store.object<any>("delivery-version",v.id);
+    assert(frozen?.body?.includes(raw[0]));
+    for(const [i,c] of citations.entries()){
+      const page=await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,"owner",async()=>true);
+      assert(page&&"result" in page);
+      assert.deepEqual(page.reportCitationExcerpts?.find(e=>e.claimId===c.claimId)?.text,quotes[i]);
+      assert.equal(await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,"other",async()=>true),undefined);
+    }
+    const {reportReadingModel,readingView,staticReading}=await import("../web/src/report-reading.js");
+    const {renderMarkdown}=await import("../web/src/markdown.js");
+    const {buildResultHtmlDocument}=await import("../web/src/html-preview.js");
+    // A real late archive record changes raw offsets before every citation.
+    // It does not modify the immutable publication or gain a new proof ref.
+    const work=await f.store.session(done.workSession!);
+    const sharp=(await import("sharp")).default;
+    const pixels=await sharp({create:{width:2,height:2,channels:3,background:"white"}}).webp().toBuffer();
+    const file=await f.store.files.write(work,imageName,pixels);
+    const d=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);
+    assert(d&&"text" in d);
+    const resolved=d.text;
+    assert.notEqual(resolved,detail.text);assert(resolved.includes(f.store.files.url(file)));
+    assert.equal(d.body,detail.body);
+    assert.deepEqual(d.hostReportCitations,citations);
+    assert.equal((await f.store.object<any>("delivery-version",v.id)).text,frozen.text);
+    const model=reportReadingModel(d,d.id),view=readingView(model,resolved);
+    assert.equal(view?.items.length,4);
+    const html=renderMarkdown(resolved,{report:true,readingMarks:view!.marks}).html;
+    assert.match(html,/<strong>stable<\/strong>，不代表当前状态。<button/);
+    assert.match(html,/<code>SQLITE_BUSY<\/code>，并非保证成功。<button/);
+    assert.match(html,/不含税，2025 年价格<button[^>]+data-report-note="2"/);
+    assert.match(html,/2026 年到期<button[^>]+data-report-note="3"/);
+    assert(!/8<button/.test(html));
+    const reading=staticReading(model,resolved),doc=buildResultHtmlDocument({markdown:resolved,reading});
+    assert.equal(reading?.sources.length,4);
+    assert(doc.includes(visible[2]));assert(doc.includes(visible[3]));assert(!doc.includes("/proof?"));
+  }finally{await f.close();}
+});
+
+// The row we decline for a nontransparent first cell still participates in
+// the visible-key uniqueness fence. Test the actual final worker publication,
+// not just a raw Markdown split or fabricated display model.
+for(const [label,other,expected] of [
+  ["explicit distinct key","B",true],
+  ["ordinary duplicate key","A",false],
+  ["link-label duplicate key","[A](https://example.test)",false],
+  ["code-only duplicate key","`A`",false],
+  ["unconfirmable distinct key","[B](https://example.test)",false],
+] as const)test("rich table shared visible identity: "+label,{timeout:30000},async()=>{
+ const f=await fixture();
+ try{
+   const task=await f.add("整理报价记录"),quote="Plan A 8 yuan excludes tax.",path=join(f.cwd,"quote.txt");
+   await writeFile(path,quote);
+   const row="| A | **8** | 不含税 |";
+   const body=["| 方案 | 金额（元） | 限制 |","|---|---|---|",row,"| "+other+" | 9 | 含税 |"].join("\n");
+   let turns=0;
+   f.engine.providers.chat=async(m,_s,rows)=>{
+     if(++turns===1)return {...call("read","read",{path}),model:m.selection};
+     assert.equal(turns,2);
+     const ref="main#"+rows.find(r=>r.role==="tool"&&r.callId==="read")!.seq;
+     return {...call("done","task_complete",{summary:"本次报价记录",reportBody:body,evidence:"读取 "+ref+" 的本次报价。",coverage:[{id:"price",claim:row,ref,evidence:quote}]}),model:m.selection};
+   };
+   const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(turns,2);
+   const v=done.deliveryVersions!.at(-1)!,d=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);
+   assert(d&&"text" in d&&d.hostAcceptance);
+   assert.equal(d.hostAcceptance.coverage?.denominator,null);assert.equal(d.hostAcceptance.semantic,"not_performed");
+   assert.equal(!!d.hostReportCitations?.length,expected,body);
+   if(expected){
+     const c=d.hostReportCitations![0]!;
+     assert.equal(c.text,"方案：A；金额（元）：8；限制：不含税");
+     const page=await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,"owner",async()=>true);
+     assert(page&&"result" in page);assert.equal(page.reportCitationExcerpts?.[0]?.text,quote);
+     assert.equal(await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,"other",async()=>true),undefined);
+   }else assert.equal(d.hostReportCitationLocationMisses,1);
+ }finally{await f.close();}
+});
