@@ -600,3 +600,48 @@ test("ordinary natural-language execution publishes current report citations wit
     assert.deepEqual(perf.completionAssociations?.frozenVersion,{claimCount:2,pairedClaimCount:2,reportCitationCount:2});
   }finally{await f.close();}
 });
+
+for(const exit of [0,1])test("real missing-scope terminal bash_poll does not prevent ordinary delivery: "+exit,{timeout:30000},async()=>{
+  const f=await fixture();let turns=0;
+  const {bashJob}=await import("../server/core/bash-jobs");
+  try{
+    const task=await f.add("确认本机版本记录");const marker=join(f.cwd,"finished-release");
+    const claim="已读取独立版本记录。",quote="release: stable";
+    f.engine.providers.chat=async(_m,_s,_rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert(!/audit:|delivery-(?:review|preview)/.test(scene||""));
+      if(++turns===1)return call("launch","bash",{command:`while [ ! -f '${marker}' ]; do sleep 0.05; done; printf 'background result\\n'; exit ${exit}`,background:true});
+      const active=(await f.employee.findTask(task.id))!,rows=await f.store.messages(active.workSession!);
+      const started=rows.find(r=>r.role==="tool"&&r.callId==="launch");
+      const job=started?.commandReceipt?.job;assert.ok(job&&started?.commandReceipt?.scope?.assigned);
+      if(turns===2){
+        assert.equal(started?.commandReceipt?.running,true);
+        await writeFile(marker,"release");
+        const deadline=Date.now()+4000;
+        while(!bashJob(job)?.done&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,20));
+        assert.equal(bashJob(job)?.done,true,"real background process needs a terminal poll");
+        return call("poll","bash_poll",{job_id:job,wait:0});
+      }
+      if(turns===3){
+        const polled=rows.find(r=>r.role==="tool"&&r.callId==="poll");
+        assert.equal(polled?.commandReceipt?.identity,started!.commandReceipt!.identity);
+        assert.equal(polled?.commandReceipt?.job,job);assert.equal(polled?.commandReceipt?.exit,exit);
+        assert.equal(polled?.commandReceipt?.scope,undefined,"production bash_poll shape genuinely lacks scope");
+        return call("valid","bash",{command:"printf '%s' '"+quote+"'"});
+      }
+      assert.equal(turns,4,"deterministic causal error must never create another completion retry: "+rows.find(r=>r.role==="tool"&&r.callId==="done")?.text);
+      const valid=rows.find(r=>r.role==="tool"&&r.callId==="valid");assert.ok(valid?.seq);
+      return call("done","task_complete",{summary:claim,deliverableRefs:[],evidence:"使用独立命令记录检查。",
+        ...(exit===0&&{coverage:[{id:"release",claim,ref:"main#"+valid.seq,evidence:quote}]})});
+    };
+    const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(turns,4);
+    assert.equal(done.deliveryVersions?.length,1);
+    const v=done.deliveryVersions!.at(-1)!,detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);
+    assert.ok(detail&&"text" in detail&&detail.hostAcceptance);
+    assert.equal(detail.hostAcceptance.scope,"unknown");assert.equal(detail.hostAcceptance.coverage?.denominator,null);
+    if(exit===0)assert.equal(detail.hostReportCitations?.[0]?.citationState,"tool_output");
+    else assert.ok(!detail.hostReportCitations?.length);
+    const finalRows=await f.store.messages(done.workSession!);
+    const commits=finalRows.filter(r=>r.role==="tool"&&r.name==="task_complete");
+    assert.equal(commits.length,1);assert.ok(!commits[0].error);
+  }finally{await f.close();}
+});

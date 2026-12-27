@@ -128,6 +128,29 @@ test("causal typed browser and process observations never infer initial state, e
   assert.equal(exact.ledger.events.find(e=>e.ref==="main#4")?.relation,"job_completed");
   const spoof=await builder(store,root,task,[...launch,finish,{...terminal,commandReceipt:{...terminal.commandReceipt,identity:"wrong"}}]);
   assert.equal(spoof.ledger.events.find(e=>e.ref==="main#4")?.relation,undefined);
+  const subsequent=[call(5,"w2","write",{path,content:"x"}),result(6,"w2","write","已写入"),
+    call(7,"r2","read",{path}),result(8,"r2","read",text("x"))];
+  // Missing host scope cannot be hashed or borrowed from the launch. The
+  // authentic terminal identity settles runtime overlap but not workspace proof.
+  for(const exit of [0,1]){
+    const unknown=await builder(store,root,task,[...launch,finish,{...terminal,error:exit!==0,
+      commandReceipt:{identity:"job-identity",job:7,exit}},...subsequent],[],[{ref:"main#4",subject:"npm test",detail:"exit=0"}]);
+    const e=unknown.ledger.events.find(e=>e.ref==="main#4");
+    assert(e);assert.equal(e.state,exit===0?"unknown":"failure");
+    assert.equal(e.result,"exit="+exit);assert.equal(e.relation,undefined);assert.equal(e.after,undefined);
+    assert.equal(unknown.ledger.events.find(e=>e.ref==="main#8")?.relation,"read_after_write","terminated job is not a ghost running barrier");
+  }
+  for(const changed of [{job:8},{identity:"other"},{scope:{...scope,assigned:false}},{scope:{...scope,cwd:"other-workspace"}}]){
+    const unknown=await builder(store,root,task,[...launch,finish,{...terminal,commandReceipt:{...terminal.commandReceipt,...changed}},...subsequent]);
+    assert.equal(unknown.ledger.events.find(e=>e.ref==="main#4")?.relation,undefined);
+    assert.equal(unknown.ledger.events.find(e=>e.ref==="main#8")?.relation,undefined,"unproved termination must not release running barrier");
+  }
+  const duplicated=await builder(store,root,task,[...launch,
+    call(3,"duplicate","bash",{command:"npm test",background:true}),{...launch[1],seq:4,callId:"duplicate"},
+    {...finish,seq:5},{...terminal,seq:6,commandReceipt:{identity:"job-identity",job:7,exit:0}},
+    ...subsequent.map(r=>({...r,seq:r.seq!+2}))]);
+  assert.equal(duplicated.ledger.events.find(e=>e.ref==="main#6")?.relation,undefined);
+  assert.equal(duplicated.ledger.events.find(e=>e.ref==="main#10")?.relation,undefined,"ambiguous job identities cannot settle either launch");
   const running=await builder(store,root,task,[...launch,call(3,"w2","write",{path,content:"x"}),result(4,"w2","write","已写入"),
     call(5,"r2","read",{path}),result(6,"r2","read",text("x"))]);
   assert.equal(running.ledger.events.find(e=>e.ref==="main#6")?.after,undefined,"running process may mutate the workspace");
