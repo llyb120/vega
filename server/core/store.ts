@@ -1011,13 +1011,20 @@ export class Store {
    * drafts, transcripts, plans or receipts when a short feed page was requested. */
   async matterTasksByIds(ids:string[],kinds:readonly string[]=[]){
     const keys=[...new Set(ids)],out=new Map<string,{employee:string;task:any}>();if(!keys.length)return out;
-    const fields=["id","matterId","creatorId","createdAt","status","group","schedule","silent","scheduleTemplateId","spawnedFromScheduleTemplateId","rsi","novaVerify"];
+    const fields=["id","employeeId","matterId","creatorId","createdAt","status","group","schedule","silent","scheduleTemplateId","spawnedFromScheduleTemplateId","rsi","novaVerify"];
     if(kinds.includes("step"))fields.push("stepOutputs");
-    if(kinds.includes("report"))fields.push("owner");
-    if(kinds.some(k=>k!=="step"))fields.push("deliveryVersions","revision");
+    if(kinds.includes("report")||kinds.includes("rsi")||kinds.includes("rsi-owner"))fields.push("owner");
+    if(kinds.includes("rsi"))fields.push("text","chatSource");
+    if(kinds.some(k=>k!=="step"&&k!=="rsi"&&k!=="rsi-owner"))fields.push("deliveryVersions","revision");
     if(kinds.includes("intent"))fields.push("requirementHistory","supplementPending");
     if(kinds.includes("decision"))fields.push("waiting","approval","attentionSeq");
-    const shape="JSON_OBJECT("+fields.map(f=>"'"+f+"',JSON_EXTRACT(data,'$."+f+"')").join(",")+")";
+    const projected=fields.map(f=>"'"+f+"',JSON_EXTRACT(data,'$."+f+"')");
+    // The dedicated RSI read path must recheck the persisted execution owner.
+    // Keep only this one identity in the internal projection; never fetch
+    // the rest of execution (clients, workspaces or connection metadata).
+    if(kinds.includes("rsi")||kinds.includes("rsi-owner"))
+      projected.push("'execution',JSON_OBJECT('ownerId',JSON_EXTRACT(data,'$.execution.ownerId'))");
+    const shape="JSON_OBJECT("+projected.join(",")+")";
     const rows=await this.all("SELECT id,employee,"+shape+" AS doc FROM employee_tasks WHERE id IN ("+keys.map(()=>"?").join(",")+")",...keys);
     for(const r of rows)out.set(r.id,{employee:r.employee,task:typeof r.doc==="string"?JSON.parse(r.doc):r.doc});
     return out;

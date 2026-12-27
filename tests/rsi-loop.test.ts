@@ -437,6 +437,12 @@ test("an in-flight worker retains its real receipt but cannot finish or issue an
     started.resolve(); await cancelled.promise;
     await assert.rejects(f.bot.assertRsiDispatch(task.id,sid,"owner"));
     await assert.rejects(f.complete(task));
+    const progress={action:"progress",text:"迟到工作结果",plan:[{content:"迟到步骤",status:"completed"}],
+      stepOutput:{step:1,text:"停止后不得发布的阶段资料"}};
+    await f.store.append(sid,{role:"assistant",model:"fixture/model",calls:[{id:"late-rsi-step",name:"task_progress",arguments:{
+      message:progress.text,plan:progress.plan,stepOutput:progress.stepOutput,
+    }}]});
+    await assert.rejects(f.bot.execute(task.id,progress));
     lateCall = true;
   });
   await f.bot.tick(Date.now(),{maxClaim:1}); await started.promise;
@@ -451,5 +457,10 @@ test("an in-flight worker retains its real receipt but cannot finish or issue an
   assert.equal((await f.store.message(work.workSession!,receipt))?.text,"receipt: job #9 already submitted");
   assert.equal((await f.bot.findTask(work.id))?.status,"stopped");
   assert.equal((await f.bot.findTask(work.id))?.deliveryVersions?.length || 0,0);
+  assert.equal((await f.bot.findTask(work.id))?.stepOutputs?.length || 0,0);
+  const {readMatterFeed}=await import("../server/core/matter-outcomes");
+  const ended=(await f.bot.findTask(plan.id))!;
+  const feed=await readMatterFeed(f.store,f.bot.employeeId,"owner",ended,{user:"owner",mine:true,writable:true,alignment:true},"timeline",20);
+  assert(feed&&"cards" in feed);assert.equal(feed.cards.length,0);
   f.restart(); await f.tick(Date.now()+86_400_000); assert.equal(f.runs.length,2);
 });

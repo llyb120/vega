@@ -7,6 +7,7 @@ import {canUseHistoryDialog, type BotShare} from "./bot-sharing";
 import {publishedHistory} from "./delivery-versions";
 import {effectiveIntent,intentId,intentDetail} from "./matter-intent-projection";
 import {RETIRED_TASK_HISTORY} from "./retired-task-history";
+import {RSI_MATTER_GRANT,RSI_MATTER_WORK,validRsiGrant,validRsiMatterWork,type RsiMatterGrant,type RsiMatterWork} from "./rsi-matter";
 export type ArchiveView={employee:string;owner:string;user:string;mine:boolean;alignment?:boolean;share?:BotShare};
 type Item={id:string;anchor:string;title:string;createdAt?:number;historical?:true};
 type Activity="working"|"waiting"|"queued"|"quiet"|"unknown";
@@ -19,7 +20,8 @@ function liveActivity(status:string):Activity{
 type Shape=Task;
 const integer=(v:unknown)=>Number.isSafeInteger(v)&&Number(v)>=0;
 export const activeHistory=(s:string)=>["queued","running","recovering","deferred","waiting","approval","review_paused","review_pending","pending","in_progress","blocked","paused"].includes(s);
-const ordinary=(t:Shape)=>!t.silent&&!t.rsi&&!t.group&&!t.schedule&&!t.scheduleTemplateId&&!t.spawnedFromScheduleTemplateId&&!t.novaVerify&&!t.dutyId&&!t.fromDuty;
+const dedicated=(t:Shape)=>!!(t.hasRsiGrant||t.hasRsiWork||t.hasRsiParentGrant);
+const ordinary=(t:Shape)=>!dedicated(t)&&!t.silent&&!t.rsi&&!t.group&&!t.schedule&&!t.scheduleTemplateId&&!t.spawnedFromScheduleTemplateId&&!t.novaVerify&&!t.dutyId&&!t.fromDuty;
 // Only fields that prove display lineage/identity (never progress or
 // freshly updated requirement content). Compare the prior persisted source
 // to the actual task being written, before inheriting a known matter.
@@ -43,6 +45,14 @@ function shape(store:Store,withIntent=false){
  // Booleans here are existence tests; large configs, request texts, outputs
  // and report bodies must not be selected for directory navigation.
  for(const k of ["rsi","schedule","novaVerify"])obj.push("'"+k+"',CASE WHEN JSON_EXTRACT(data,'$."+k+"') IS NULL THEN 0 ELSE 1 END");
+ // Two indexed existence gates identify dedicated RSI data even if its live
+ // task fields were corrupted. These are not grants or executable routes.
+ const plan=sqlite?"JSON_EXTRACT(employee_tasks.data,'$.rsi.planId')":"JSON_UNQUOTE(JSON_EXTRACT(employee_tasks.data,'$.rsi.planId'))";
+ obj.push("'rsiKind',JSON_EXTRACT(data,'$.rsi.kind')","'rsiPlan',JSON_EXTRACT(data,'$.rsi.planId')",
+  "'hasRsiGrant',EXISTS(SELECT 1 FROM objects edge WHERE edge.kind='"+RSI_MATTER_GRANT+"' AND edge.id=employee_tasks.id)",
+  "'hasRsiWork',EXISTS(SELECT 1 FROM objects edge WHERE edge.kind='"+RSI_MATTER_WORK+"' AND edge.id=employee_tasks.id)",
+  "'hasRsiParentGrant',EXISTS(SELECT 1 FROM objects edge WHERE edge.kind='"+RSI_MATTER_GRANT+"' AND edge.id="+plan+")");
+
  for(const [k,path] of [["actorSession","$.chatSource.session"],["confirmedBy","$.routing.confirmedBy"],["locked","$.routing.locked"],["ownerToken","$.owner.token"],["split","$.dmDispatch.split"],["chatSeq","$.chatSource.seq"]])obj.push("'"+k+"',JSON_EXTRACT(data,'"+path+"')");
  obj.push("'text',SUBSTR("+(sqlite?"JSON_EXTRACT(data,'$.text')":"JSON_UNQUOTE(JSON_EXTRACT(data,'$.text'))")+",1,160)");
  if(withIntent){
@@ -74,6 +84,8 @@ export class HistoryCatalog {
  private retired=new Map<string,boolean>();
  private scopes=new Map<string,string|undefined>();
  private entries=new Map<string,Item|undefined>();
+ private rsiItems=new Map<string,Item|undefined>();
+ private rsiGrants=new Map<string,{grant:RsiMatterGrant;item:Item}|undefined>();
  constructor(private store:Store,private v:ArchiveView){}
  private async task(id:string){
   if(!this.cache.has(id))this.cache.set(id,parse(await this.store.one("SELECT id,employee,"+shape(this.store)+" AS doc FROM employee_tasks WHERE employee=? AND id=?",this.v.employee,id)));
@@ -104,6 +116,52 @@ export class HistoryCatalog {
   }
   return this.scopes.get(t.id);
  }
+ /** A grant's native timeline is the only new RSI matter. Batch owner
+  * candidates by original plan id and recheck every live membership/owner
+  * edge. Legacy rows with no dedicated records retain their old historical
+  * display. Existing but mismatched records fail closed without fallback. */
+ private async primeRsi(input:Shape[]){
+  const tasks=input.filter(t=>dedicated(t)&&!this.rsiItems.has(t.id));
+  if(!tasks.length)return;
+  for(const t of tasks)this.rsiItems.set(t.id,undefined);
+  if(!this.v.mine||this.v.user!==this.v.owner)return;
+  const planRows=tasks.filter(t=>t.rsiKind==="plan"&&t.rsiPlan===t.id&&t.hasRsiGrant);
+  const workRows=tasks.filter(t=>t.rsiKind==="work"&&t.hasRsiWork&&typeof t.rsiPlan==="string"&&!!t.rsiPlan);
+  const plans=[...new Set([...planRows.map(t=>t.id),...workRows.map(t=>t.rsiPlan as string)])].filter(id=>!this.rsiGrants.has(id));
+  const works=workRows.map(t=>t.id);
+  const [planTasks,workTasks,grants,workEdges]=await Promise.all([
+   this.store.matterTasksByIds(plans,["rsi"]),this.store.matterTasksByIds(works,["rsi-owner"]),
+   this.store.objectsByIds<RsiMatterGrant>(RSI_MATTER_GRANT,plans),this.store.objectsByIds<RsiMatterWork>(RSI_MATTER_WORK,works),
+  ]);
+  const candidates=[...planTasks.values(),...workTasks.values()].filter(x=>x.employee===this.v.employee&&typeof x.task.matterId==="string"&&isNative(x.task.matterId));
+  const e=this.v.employee,owner=this.v.owner;
+  const [records,retired,members]=await Promise.all([
+   this.store.objectsByIds<MatterRecord>("matter:"+e,candidates.map(x=>x.task.matterId)),
+   this.store.objectsByIds(RETIRED_TASK_HISTORY,candidates.map(x=>x.task.id)),
+   candidates.length?this.store.all("SELECT kind,id,data FROM objects WHERE (kind,id) IN ("+candidates.map(()=>"(?,?)").join(",")+")",
+    ...candidates.flatMap(x=>["matter-members:"+e+":"+x.task.matterId,memberKey(x.task)])):Promise.resolve([]),
+  ]);
+  const byMember=new Map(members.map(x=>[JSON.stringify([x.kind,x.id]),JSON.parse(x.data) as MatterMember]));
+  function bound(t:Task|undefined){
+   if(!t?.matterId||retired.has(t.id))return;
+   const r=records.get(t.matterId),m=byMember.get(JSON.stringify(["matter-members:"+e+":"+t.matterId,memberKey(t)]));
+   return r&&m?{r,m}:undefined;
+  }
+  for(const id of plans){
+   const stored=planTasks.get(id),g=grants.get(id),t=stored?.task,b=bound(t);
+   this.rsiGrants.set(id,g&&stored?.employee===e&&b&&validRsiGrant(g,b.r,b.m,t,e,owner)?
+    {grant:g,item:{id:b.r.id,anchor:t.id,title:cut(b.r.title||title(t)),...(integer(b.r.createdAt)&&{createdAt:b.r.createdAt})}}:undefined);
+  }
+  for(const t of planRows){
+   const target=this.rsiGrants.get(t.id);
+   if(target)this.rsiItems.set(t.id,target.item);
+  }
+  for(const t of workRows){
+   const target=this.rsiGrants.get(t.rsiPlan),stored=workTasks.get(t.id),actual=stored?.task,w=workEdges.get(t.id),b=bound(actual);
+   if(target&&stored?.employee===e&&b&&validRsiMatterWork(w,b.r,b.m,actual,target.grant))
+    this.rsiItems.set(t.id,target.item);
+  }
+ }
  private async source(t:Shape){
   if(!ordinary(t)||t.matterId||!t.creatorId||!t.chainId||!Number.isSafeInteger(t.chainSeq)||Number(t.chainSeq)<=1||t.locked)return;
   const target=t.businessParentId&&Number.isSafeInteger(t.confirmedBy)&&t.confirmedBy>0?t.businessParentId:
@@ -119,6 +177,10 @@ export class HistoryCatalog {
  }
  async item(t:Shape):Promise<Item|undefined>{
   if(this.entries.has(t.id))return this.entries.get(t.id);
+  if(dedicated(t)){
+   await this.primeRsi([t]);const item=this.rsiItems.get(t.id);
+   this.entries.set(t.id,item);return item;
+  }
   if(!await this.visible(t))return;
   let p=t;const path:Shape[]=[t];
   // Only validated edges with strictly decreasing positive sequence can be
@@ -205,6 +267,7 @@ export class HistoryCatalog {
    const r=t.matterId&&records.get(t.matterId),m=memberMap.get("matter-members:"+this.v.employee+":"+t.matterId+":"+memberKey(t));
    this.registered.set(t.id,r&&r.id===t.matterId&&r.scope&&fitsTask(r,this.v.employee,this.v.owner,t)&&m?.taskId===t.id&&m.scopeKey===scopeKey(r.scope)?r:undefined);
   }
+  await this.primeRsi(tasks);
   return rows;
  }
  async list(before?:string,focus?:string,source?:string){
@@ -255,7 +318,7 @@ export class HistoryCatalog {
   const entry=await this.byTask(id);
   if(!entry||entry.anchor!==id)return [];
   const native=isNative(entry.id),anchor=await this.task(id);
-  if(!anchor)return [];
+  if(!anchor||dedicated(anchor))return [];
   let where="AND active=1",args:any[]=[];
   if(native){
    const p=this.store.db.dialect==="sqlite"?"JSON_EXTRACT(data,'$.matterId')":"JSON_UNQUOTE(JSON_EXTRACT(data,'$.matterId'))";
@@ -371,6 +434,7 @@ export class HistoryCatalog {
  async records(id:string,before?:string,intents=false){
   const anchor=await this.task(id),entry=anchor&&await this.item(anchor);
   if(!anchor||!entry||entry.anchor!==id)return;
+  if(dedicated(anchor))return {id:entry.id,records:[]};
   if(intents){
    const bounds=after(before);
    const eligible=(await this.projectedIntents(id)).filter(v=>!bounds.length||v.at<bounds[0]||v.at===bounds[0]&&Number(v.key.slice(17,33))<bounds[1]);

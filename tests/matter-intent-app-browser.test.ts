@@ -208,7 +208,42 @@ test("real App matter workspace shows published revisions and active intentions 
  const pagedBot=await post("/employees",{name:"分页事项 Bot",cwd:dir}),paged=await engine.employee.for(pagedBot.id);
  const longTitle="跨平台整合：OpenDesign/Kimi Flash Eco 与模型倍率、限额及费用的完整对照研究（移动端和桌面同步）";
  for(let i=0;i<31;i++)await paged.execute("",{action:"add",kind:"todo",title:i===30?longTitle:"目录事项-"+String(i).padStart(2,"0"),text:"独立事项"});
- const fixture={dotMatter,dotRoot,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
+ // Real grant lifecycle and publication, with synthetic model turns only.
+ const rsiBot=await post("/employees",{name:"持续事项 Bot",cwd:dir}),rsiPath="/employees/"+rsiBot.id;
+ await post(rsiPath+"/sharing",{userId:viewer.id,access:"read"});
+ const {Employee}=await import("../server/core/employee"),{Vault}=await import("../server/core/vault"),{HostDeliveryGate}=await import("../server/core/host-delivery-gate");
+ const errors:unknown[]=[];
+ const rsiDriver=new Employee(store,new Vault(store),{
+  run:async sid=>{
+   try{
+    const session=await store.session(sid),task=(await rsiDriver.findTask(session.taskId!))!;
+    if(task.rsi?.kind==="scan"){
+      for(const key of ["版本清单","验收说明"])await rsiDriver.execute(task.id,{action:"add",kind:"todo",text:"检查样例 "+key,key});
+    }else{
+      if(task.rsi?.item==="版本清单"){
+        const plan=[{content:"整理已核对版本",status:"completed"}],stepOutput={step:1,label:"已核对版本清单",text:"本阶段已经核对六个版本。"};
+        await store.append(sid,{role:"assistant",model:"fixture/model",calls:[{id:"rsi-browser-step",name:"task_progress",arguments:{message:"阶段资料可用",plan,stepOutput}}]});
+        assert.equal((await rsiDriver.execute(task.id,{action:"progress",text:"阶段资料可用",plan,stepOutput})).value.stepOutput.duplicate,false);
+      }
+      const gate=new HostDeliveryGate(store,session,new AbortController().signal,new Redactor());
+      const text="持续委托成果："+task.rsi?.item;
+      assert.equal((await rsiDriver.execute(task.id,{action:"complete",text,summary:text,deliverableRef:[]},undefined,undefined,[],undefined,{hostDeliveryGate:gate})).value.ok,true);
+    }
+   }catch(error){errors.push(error);throw error;}
+  },cancel:()=>{},isRunning:()=>false,emit:()=>{},
+  config:()=>({scenes:{lightweight:["fixture/model"],coding:["fixture/model"],computer:["fixture/model"]},model:"fixture/model",scheduler:{globalSlots:4,perEmployeeSlots:4}}),
+ },rsiBot.id);rsiDriver.wake=()=>{};t.after(()=>rsiDriver.close());
+ await rsiDriver.chat(owner.id);
+ const rsiActor={source:"ui_control" as const,actorId:owner.id};
+ await rsiDriver.control({action:"settings",rsiEnabled:true,instruction:"持续跟进样例项目的成果"},undefined,true,undefined,rsiActor);
+ const rsiPlan=(await rsiDriver.state()).tasks.find(x=>x.rsi?.kind==="plan")!;
+ for(let i=0;i<2;i++){
+   await rsiDriver.tick(Math.max(Date.now(),i===0?rsiPlan.schedule!.dueAt:0));
+   for(let j=0;j<500&&!(await rsiDriver.waitIdle(0));j++)await new Promise(r=>setTimeout(r,10));
+   assert(await rsiDriver.waitIdle(0));assert.deepEqual(errors,[]);
+ }
+ await rsiDriver.control({action:"stop",id:rsiPlan.id},undefined,true,undefined,rsiActor);
+ const fixture={dotMatter,dotRoot,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,rsiBot:rsiBot.id,rsiMatter:rsiPlan.matterId,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
  let reopened="",firstTask="",afterLegacyMaterialization:typeof before|undefined;
  transition=async step=>{
   if(step==="first"){
@@ -257,7 +292,7 @@ test("real App matter workspace shows published revisions and active intentions 
  const shotDir=process.env.VEGA_MATTER_SCREENSHOTS;
  if(shotDir)await mkdir(shotDir,{recursive:true});
  const only=process.env.VEGA_MATTER_SCENARIOS?.split(",").filter(Boolean);
- const scenarios=[[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"directory"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
+ const scenarios=[[320,"rsi"],[390,"rsi"],[1280,"rsi"],[390,"rsi-readonly"],[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"directory"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
  for(const [width,scenario] of scenarios){if(only&&!only.includes(scenario))continue;
   const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
   assert.equal(output,"PASS",width+" "+scenario+": "+output);
