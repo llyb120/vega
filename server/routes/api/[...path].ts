@@ -1,3 +1,4 @@
+import {readBotActiveIntents,ActiveIntentChanged,InvalidActiveIntentCursor} from "../../core/bot-active-intents";
 import { HistoryCatalog,validCatalogId,validHistoryCursor } from "../../core/historical-matters";
 import {readRsiMatterGrant,hasRsiMatterEdge} from "../../core/rsi-matter";
 import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,matterDirectoryProgress} from "../../core/matter-outcomes";
@@ -1244,7 +1245,7 @@ export default defineEventHandler(async (event) => {
         return { ok: true };
       }
       if (!access.mine) {
-        const taskRead = method === "GET" && (path.length === 2 || (path.length===3&&["matters","artifact-feed"].includes(path[2])) ||
+        const taskRead = method === "GET" && (path.length === 2 || (path.length===3&&["matters","artifact-feed","active-intents"].includes(path[2])) ||
           (path[2] === "tasks" && (path.length === 4 || ["delivery-versions", "artifacts"].includes(path[4]) || path.length === 5 && ["performance","matter","matter-feed"].includes(path[4]))));
         const chat = (method === "GET" && path[2] === "chat" && path.length === 3) ||
           (method === "POST" && ((path.length === 3 && ["messages", "cancel", "vega-control"].includes(path[2])) || (path[2] === "chat" && path[3] === "read")));
@@ -1476,6 +1477,23 @@ export default defineEventHandler(async (event) => {
       // A Bot-wide read-only artifact stream. The index supplies order;
       // actual registered membership, original publication and frozen
       // snapshot checks supply visibility. No task dispatch or model work.
+      if(path[2]==="active-intents"&&path.length===3&&method==="GET"){
+        setHeader(event,"Cache-Control","no-store");
+        const limit=query.has("limit")?Number(query.get("limit")):20;
+        check(Number.isSafeInteger(limit)&&limit>=1&&limit<=50&&
+          [...query.keys()].every(k=>["limit","before","exact"].includes(k)&&query.getAll(k).length===1)&&!(query.has("before")&&query.has("exact")),400,"Invalid active intent query");
+        const dialog=access.mine?profile.chatSession:share?.members.find(m=>m.userId===user.id)?.session;
+        const grant=await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,dialog);
+        let result;
+        try{result=await readBotActiveIntents(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant},limit,query.get("before")??undefined,query.get("exact")??undefined);}
+        catch(err){if(err instanceof InvalidActiveIntentCursor)check(false,400,"Invalid active intent cursor");if(err instanceof ActiveIntentChanged)check(false,409,"Active intent changed; refresh");throw err;}
+        const liveUser=await auth.user(user.id),liveProfile=await employee.profile(),liveShare=await getShare(store,liveProfile),live=liveUser&&botAccess(liveProfile,liveShare,liveUser);
+        const liveDialog=live?.mine?liveProfile.chatSession:liveShare?.members.find(m=>m.userId===user.id)?.session;
+        const liveGrant=await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,liveDialog);
+        check(result&&live?.visible&&!liveUser?.disabled&&live.mine===access.mine&&live.writable===access.writable&&
+          liveProfile.ownerId===base.ownerId&&alignmentEnabled(liveProfile)===alignmentEnabled(profile)&&grant===liveGrant&&JSON.stringify(liveShare)===JSON.stringify(share)&&!employee.deleting,404,"意图不可用");
+        return result;
+      }
       if(path[2]==="artifact-feed"&&path.length===3&&method==="GET"){
         setHeader(event,"Cache-Control","no-store");
         const limit=query.has("limit")?Number(query.get("limit")):20,matter=query.get("matter")??undefined;

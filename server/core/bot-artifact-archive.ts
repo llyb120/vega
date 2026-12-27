@@ -23,7 +23,7 @@ type Scope=NonNullable<Awaited<ReturnType<HistoryCatalog["archiveArtifactScope"]
 type Source={kind:"report"|"step";src:string;at:number;rank:number;family?:string;identity:string;sourceReleased:boolean};
 export type ArchivePointer=Omit<Source,"sourceReleased"> & {task:string;seq:number;anchor:string;scope:string;owner:string;binding?:string;ordinal:number;superseded?:number;frame?:string};
 export type ArchiveEntry={key:string;pointer:ArchivePointer};
-export type ArchiveArtifactCard={key:string;kind:"report"|"step";title:string;at:number;matter:{id:string;anchor:string;title:string};task:string;current:boolean;archived:true;version?:string;detail?:string;urls?:{name:string;url:string}[];previewUnavailable?:true;older?:string;newer?:string};
+export type ArchiveArtifactCard={key:string;kind:"report"|"step";title:string;at:number;matter:{id:string;anchor:string;title:string};task:string;taskTitle?:string;current:boolean;archived:true;version?:string;detail?:string;urls?:{name:string;url:string}[];previewUnavailable?:true;older?:string;newer?:string};
 type Projected={entry:ArchiveEntry;card:ArchiveArtifactCard;nativeFamily?:string;sourceReleased:boolean;nativeSource?:string};
 const scopeDigest=(s:Scope)=>digest(s.scope);
 const familyFor=(e:string,task:string,scope:Scope,kind:Source["kind"],frame?:string)=>frame?digest([e,task,scope.owner,scopeDigest(scope),kind,frame]):undefined;
@@ -158,7 +158,7 @@ export async function projectArchivePointers(store:Store,e:string,owner:string,e
   if(matching.length!==1)continue;
   const s=matching[0],nativeFamily=nativeFamilyFor(e,found.task,scope,p.kind,p.frame);
   const preview=full&&s.step?.preview?await exactTaskPreview(store,e,p.task,owner,s.step.preview):undefined;
-  const card:ArchiveArtifactCard={key:entry.key,kind:p.kind,archived:true,title:p.kind==="report"?"归档报告":stepOutputTitle(s.step,"归档产物"),at:p.at,task:p.task,current:!p.superseded,matter:{id:scope.entry.id,anchor:scope.entry.anchor,title:scope.entry.title},...(s.version&&{version:s.version}),...(full&&s.step&&{detail:simple(s.step.text),urls:[...safeURLs(store,e,p.task,s.step),...(preview?[preview]:[])],...(s.step.preview&&!preview&&{previewUnavailable:true as const})})};
+  const card:ArchiveArtifactCard={key:entry.key,kind:p.kind,archived:true,title:p.kind==="report"?"归档报告":stepOutputTitle(s.step,"归档产物"),at:p.at,task:p.task,taskTitle:scope.taskTitle,current:!p.superseded,matter:{id:scope.entry.id,anchor:scope.entry.anchor,title:scope.entry.title},...(s.version&&{version:s.version}),...(full&&s.step&&{detail:simple(s.step.text),urls:[...safeURLs(store,e,p.task,s.step),...(preview?[preview]:[])],...(s.step.preview&&!preview&&{previewUnavailable:true as const})})};
   out.push({entry,card,nativeFamily,sourceReleased:s.source.sourceReleased});
  }
  return out;

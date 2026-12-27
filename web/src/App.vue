@@ -402,6 +402,7 @@ const employee = ref({
   employeeChatVersion = ref(0),
   employeeChatEpoch = ref(0),
   employeeScheduleVersion = ref(0),
+  employeeIntentRevision = ref(0),
   employeeFinishedLimit = ref(50),
   employeeIncludeAllTasks = ref(false),
   loadingMoreHistory = ref(false),
@@ -723,11 +724,12 @@ const employeeStatus = computed(() =>
 );
 const employeeTabs = computed(() => {
   const bot = employee.value;
-  if (bot.readOnly) return [["intent", "事项"], ["artifacts","产物"], ...(bot.mine === false ? [["settings", "设置"]] : [])];
+  if (bot.readOnly) return [["intent", "事项"], ["artifacts","产物"], ["intentions","意图"], ...(bot.mine === false ? [["settings", "设置"]] : [])];
   return [
     ["chat", "对话"],
     ["intent", "事项"],
     ["artifacts","产物"],
+    ["intentions","意图"],
     ...(bot.mine ? [["schedule", "日程表"]] : []),
     ...(bot.canManage || bot.canAccessBrowser ? [["browser", "浏览器"]] : []),
     ...(bot.mine ? [["memories", "记忆"]] : []),
@@ -1518,7 +1520,7 @@ async function enter(result) {
       if (employee.value.readOnly) {
         employeeSession.value = "";
         employeeTaskFocus.value = route.task || "";
-        employeeTab.value = route.task ? "tasks" : route.tab === "settings" ? "settings" : route.tab === "artifacts" ? "artifacts" : "intent";
+        employeeTab.value = route.task ? "tasks" : route.tab === "settings" ? "settings" : ["artifacts","intentions"].includes(route.tab) ? route.tab : "intent";
       } else if (route.session) {
         employeeSession.value = route.session;
         employeeTab.value = "chat";
@@ -2244,6 +2246,7 @@ function handleEvent(event) {
     }
     const forCurrent = !event.data?.employeeId || event.data.employeeId === selectedEmployee.value;
     if (forCurrent) {
+      if(employeeTab.value==="intentions")employeeIntentRevision.value++;
       if (employeeSession.value) employeeSessionVersion.value++;
       if (typeof employeeScheduleVersion !== "undefined") employeeScheduleVersion.value++;
     }
@@ -2467,7 +2470,7 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       return;
     }
     prepareEmployee(id);
-    if (employee.value.readOnly && !["settings","intent","artifacts"].includes(employeeTab.value) && !includeOutputs) {
+    if (employee.value.readOnly && !["settings","intent","artifacts","intentions"].includes(employeeTab.value) && !includeOutputs) {
       employeeTab.value = "intent";
       return await loadEmployee(passive, forceReplace, { skipList: true, fresh: true });
     }
@@ -3881,9 +3884,10 @@ const unread = useUnread(
               />
             </div>
           </div>
-          <div v-if="employeeTab==='artifacts'&&employeeWorkspaceActive&&selectedEmployee&&employee.id===selectedEmployee&&user&&selectedEmployeeSummary&&employeeTabs.some(([id])=>id==='artifacts')" class="employee-tab-pane">
-            <BotArtifactWorkspace :key="user.id+':'+selectedEmployee+':'+Boolean(employee.mine)+':'+Boolean(employee.readOnly)+':'+user.role"
-              :employee-id="selectedEmployee" :api="api" :tasks="employee.tasks" :focus="employeeArtifactFocus"
+          <div v-if="['artifacts','intentions'].includes(employeeTab)&&employeeWorkspaceActive&&selectedEmployee&&employee.id===selectedEmployee&&user&&selectedEmployeeSummary&&employeeTabs.some(([id])=>id===employeeTab)" class="employee-tab-pane">
+            <BotArtifactWorkspace :key="employeeTab+':'+user.id+':'+selectedEmployee+':'+Boolean(employee.mine)+':'+Boolean(employee.readOnly)+':'+user.role"
+              :employee-id="selectedEmployee" :api="api" :tasks="employee.tasks" :focus="employeeTab==='artifacts'?employeeArtifactFocus:undefined"
+              :mode="employeeTab" :live-revision="employeeTab==='intentions'?employeeIntentRevision:0"
               @clear-focus="employeeArtifactFocus=null" @open-matter="openArtifactMatter" @open-task="openEmployeeTask"/>
           </div>
           <div v-if="visitedEmployeeTabs.has('tasks') && selectedEmployee" v-show="employeeTab === 'tasks'" class="employee-tab-pane">
