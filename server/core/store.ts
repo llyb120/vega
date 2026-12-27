@@ -1011,14 +1011,20 @@ export class Store {
    * drafts, transcripts, plans or receipts when a short feed page was requested. */
   async matterTasksByIds(ids:string[],kinds:readonly string[]=[]){
     const keys=[...new Set(ids)],out=new Map<string,{employee:string;task:any}>();if(!keys.length)return out;
-    const fields=["id","employeeId","matterId","creatorId","createdAt","status","group","schedule","silent","scheduleTemplateId","spawnedFromScheduleTemplateId","rsi","novaVerify"];
+    const fields=["id","title","employeeId","matterId","creatorId","createdAt","status","group","schedule","silent","scheduleTemplateId","spawnedFromScheduleTemplateId","rsi","novaVerify"];
     if(kinds.includes("step"))fields.push("stepOutputs");
     if(kinds.includes("report")||kinds.includes("rsi")||kinds.includes("rsi-owner"))fields.push("owner");
     if(kinds.includes("rsi"))fields.push("text","chatSource");
-    if(kinds.some(k=>k!=="step"&&k!=="rsi"&&k!=="rsi-owner"))fields.push("deliveryVersions","revision");
+    if(kinds.some(k=>k!=="step"&&k!=="rsi"&&k!=="rsi-owner"&&k!=="intent-current"))fields.push("deliveryVersions","revision");
     if(kinds.includes("intent"))fields.push("requirementHistory","supplementPending");
     if(kinds.includes("decision"))fields.push("waiting","approval","attentionSeq");
     const projected=fields.map(f=>"'"+f+"',JSON_EXTRACT(data,'$."+f+"')");
+    if(kinds.includes("intent-current")){
+      const last=this.db.dialect==="sqlite"?"[#-1]":"[last]";
+      projected.push("'requirementHistory',JSON_ARRAY(JSON_EXTRACT(data,'$.requirementHistory"+last+"'))",
+        "'deliveryVersions',JSON_ARRAY(JSON_OBJECT('ownerOnly',JSON_EXTRACT(data,'$.deliveryVersions"+last+".ownerOnly')))",
+        "'revision',JSON_EXTRACT(data,'$.revision')","'supplementPending',JSON_EXTRACT(data,'$.supplementPending')");
+    }
     // The dedicated RSI read path must recheck the persisted execution owner.
     // Keep only this one identity in the internal projection; never fetch
     // the rest of execution (clients, workspaces or connection metadata).

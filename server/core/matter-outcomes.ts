@@ -286,7 +286,7 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
  return out;
 }
 type BotArtifactCard=Omit<Card,"older"|"previous"|"key"> & {
- key:string;nativeKey:string;matter:{id:string;anchor:string;title:string};task:string;current:boolean;older?:string;newer?:string;
+ key:string;nativeKey:string;matter:{id:string;anchor:string;title:string};task:string;taskTitle?:string;current:boolean;older?:string;newer?:string;
 };
 /** Batch the actual event refs and their existing scoped owner/membership
  * projections. Do not fan out GETs to each matter; the Bot index is a
@@ -339,7 +339,7 @@ async function projectBotArtifactPointers(store:Store,employee:string,owner:stri
    const found=candidates.find(v=>v.record.id===group.record.id&&v.p.event===c.key);
    if(!found||(c.kind!=="step"&&c.kind!=="report"))continue;
    const {key,older:_,previous:__,...safe}=c;
-   out.push({...safe,key:found.entry.key,nativeKey:key,task:found.ref.task,current:!found.ref.replaced,
+   out.push({...safe,key:found.entry.key,nativeKey:key,task:found.ref.task,taskTitle:Array.from(text(prepared.tasks.get(found.ref.task)?.task.title)).slice(0,80).join(""),current:!found.ref.replaced,
     matter:{id:group.record.id,anchor:group.record.anchorTaskId||group.record.rootTaskId,title:group.record.title}});
   }
  }

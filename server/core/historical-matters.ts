@@ -269,7 +269,23 @@ export class HistoryCatalog {
    if(!record||record.id!==entry.id||scopeKey(record.scope)!==scope||!m?.binding)return;
    binding=m.binding;
   }
-  return {entry,scope,binding,owner:deliveryOwnerBinding(t.ownerToken),created:t.createdAt};
+  return {entry,scope,binding,owner:deliveryOwnerBinding(t.ownerToken),created:t.createdAt,taskTitle:cut(typeof t.title==="string"?t.title:"")};
+ }
+
+ /** Only a currently active, ordinary, actually scoped task can supply a
+  * Bot-wide intention. The catalogue proves identity/lineage; standing
+  * display relationships do not become new execution authority. */
+ async activeIntentScope(id:string){
+  const t=await this.task(id);if(!t||!ordinary(t)||!activeHistory(t.status)||!await this.visible(t))return;
+  const scope=await this.scoped(t),entry=scope&&await this.item(t);
+  if(!scope||!entry)return;
+  let binding:string|undefined;
+  if(t.matterId){
+   const record=await this.reg(t),m=record&&await this.store.object<MatterMember>("matter-members:"+this.v.employee+":"+record.id,memberKey(t));
+   if(!record||record.id!==entry.id||scopeKey(record.scope)!==scope||!m?.binding)return;
+   binding=m.binding;
+  }
+  return {entry,scope,binding,title:cut(typeof t.title==="string"?t.title:""),registered:!!t.matterId};
  }
 
  async exact(id:string){

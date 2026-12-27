@@ -28,19 +28,20 @@ async function choose(id){
 }
 (async()=>{
  try{
-  const username=["readonly","rsi-readonly","nav-cold-readonly","artifact-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke"].includes(scenario)?"matter-member":"matter-owner";
+  const username=["readonly","rsi-readonly","nav-cold-readonly","artifact-readonly","intention-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke"].includes(scenario)?"matter-member":"matter-owner";
   // Real local synthetic account: native browser cookie/CSRF login,
   // no mocked application API, no paid provider or actual user data.
   const login=await nativeFetch("/api/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({username,password:fixture.password})});
   check(login.ok,"synthetic login failed");
-  const selectedBot=(scenario.startsWith("responsive")||["navigation","nav-cold"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
+  const isIntent=scenario==="intentions"||scenario.startsWith("intention-");
+  const selectedBot=isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
   const coldAnchor=scenario==="nav-cold"?fixture.responsiveB:scenario==="nav-cold-readonly"?fixture.dotRoot:"";
   const directoryURL="/employees/"+encodeURIComponent(selectedBot)+"/intent";
-  history.replaceState(null,"",(scenario==="artifacts"||scenario.startsWith("artifact-")?"/employees/"+encodeURIComponent(selectedBot)+"/artifacts":directoryURL)+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
+  history.replaceState(null,"",(isIntent?"/employees/"+encodeURIComponent(selectedBot)+"/intentions":scenario==="artifacts"||scenario.startsWith("artifact-")?"/employees/"+encodeURIComponent(selectedBot)+"/artifacts":directoryURL)+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
   window.fetch=async(url,init={})=>{
    const u=new URL(url,location.href), method=String(init.method||"GET").toUpperCase();
    const receipt={path:u.pathname,query:u.search,method,status:"pending"};if(u.pathname.startsWith("/api/"))requests.push(receipt);
-   if(holdNext&&(u.pathname.endsWith("/matter-feed")||u.pathname.endsWith("/artifact-feed")&&u.searchParams.has("exact"))){
+   if(holdNext&&(u.pathname.endsWith("/matter-feed")||(u.pathname.endsWith("/artifact-feed")||u.pathname.endsWith("/active-intents"))&&u.searchParams.has("exact"))){
     holdNext=false;
     // Capture an authentic earlier response. Ignore client cancellation in this
     // one transport operation to test the component generation guard as well.
@@ -53,6 +54,55 @@ async function choose(id){
    return response;
   };
   app=createVaporApp(App);app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
+  if(isIntent){
+    const view=()=>document.querySelector(".bot-intentions"),items=()=>[...(view()?.querySelectorAll("li[data-intent-slot]")||[])],row=id=>items().find(x=>x.dataset.sourceTask===id);
+    const a=()=>row(fixture.intentA),b=()=>row(fixture.intentB);
+    await wait(()=>b()&&(scenario==="intention-revoke"||a()),"real live intentions in one matter");
+    check(navTab("意图")?.getAttribute("aria-current")==="page","intention is not a top-level tab");
+    check(items().length===2||scenario==="intention-revoke"&&items().length===1,"terminal or duplicated intention surfaced");
+    check(view().querySelectorAll(".intent-matter-heading").length===1,"same matter must have a single group heading");
+    if(scenario!=="intention-revoke"){
+      check(a().querySelector(".artifact-title").textContent.includes("核对官网当前价格")&&b().querySelector(".artifact-title").textContent.includes("核对官网当前价格"),"latest equal goals not both retained");
+      check(a().innerText.includes("甲执行来源")&&b().innerText.includes("乙执行来源"),"independent source titles missing");
+      check(!view().innerText.includes("终态不展示目标")&&!view().innerText.includes("甲历史意图"),"ended or old intent exposed on main axis");
+      const slots=items().map(x=>x.dataset.intentSlot);
+      a().querySelector(".artifact-opening").click();await wait(()=>a()?.querySelector('[aria-label="上一版"]:not(:disabled)'),"exact current intention");
+      a().querySelector('[aria-label="上一版"]').click();await wait(()=>a()?.querySelector(".intent-original")?.innerText.includes("甲历史意图"),"previous accepted intention in same slot");
+      check(JSON.stringify(slots)===JSON.stringify(items().map(x=>x.dataset.intentSlot))&&a().innerText.includes("甲原验收")&&b().innerText.includes("乙当前验收"),"version navigation altered sibling slot");
+      const oldDetail=a().querySelector(".intent-original");check(oldDetail.innerText.includes("验收标准")&&oldDetail.innerText.includes("反例（不应这样做）")&&oldDetail.innerText.includes("只看旧缓存"),"counterexample must not look like a desired instruction");
+      a().querySelector('[aria-label="下一版"]').click();await wait(()=>a()?.querySelector(".intent-original")?.innerText.includes("甲当前验收"),"return to real current intention");
+    }
+    if(scenario==="intention-cross-bot"){
+      holdNext=true;a().querySelector('[aria-label="上一版"]').click();await wait(()=>held,"capture actual old A intent while switching Bot");
+      const original="/employees/"+encodeURIComponent(fixture.intentBot)+"/intentions",other="/employees/"+encodeURIComponent(fixture.responsiveBot)+"/intentions";
+      history.pushState(null,"",other);history.back();await wait(()=>location.pathname===original,"actual previous Bot route");history.forward();
+      await wait(()=>location.pathname===other&&view()?.innerText.includes("暂无正在进行的有效意图"),"other Bot current intentions");
+      release();await nextTick();await new Promise(r=>setTimeout(r,80));
+      check(!view().innerText.includes("甲历史意图")&&!view().innerText.includes("甲当前验收")&&!view().querySelector(".intent-original"),"late old intent leaked to a different Bot");
+      history.back();await wait(()=>location.pathname===original&&a()&&b(),"return to original Bot live intentions");
+      check(!view().querySelector(".intent-original"),"obsolete detail reopened");
+      result.textContent="PASS";return;
+    }
+    if(scenario==="intention-live"){
+      holdNext=true;a().querySelector('[aria-label="上一版"]').click();await wait(()=>held,"authentic older A detail held before terminal update");
+      const ended=await nativeFetch("/__matter_transition/intent-finish-a",{method:"POST"});check(ended.ok,"finish A failed");
+      await wait(()=>!a()&&b()&&b().innerText.includes("乙当前验收"),"finished A must vanish while active sibling B remains");
+      release();await nextTick();await new Promise(r=>setTimeout(r,80));
+      check(!a()&&!view().innerText.includes("甲历史意图")&&!view().querySelector(".intent-original")&&b().innerText.includes("乙当前验收"),"late accepted old detail resurrected finished A");
+      const denied=requests.filter(r=>r.path.endsWith("/active-intents")&&r.query.includes("exact="));check(denied.length>0,"no real exact intention lookup");
+    }else if(scenario==="intention-revoke"){
+      b().querySelector(".artifact-opening").click();await wait(()=>b()?.querySelector('[aria-label="上一版"]:not(:disabled)'),"actual authorized shared B details");
+      holdNext=true;b().querySelector('[aria-label="上一版"]').click();await wait(()=>held,"authorized old B captured");
+      const revoked=await nativeFetch("/__matter_transition/intent-revoke",{method:"POST"});check(revoked.ok,"revoke failed");release();
+      await wait(()=>!view()||!view().innerText.includes("乙当前验收"),"revoked intention still visible");
+      check(!view()?.innerText.includes("乙历史意图"),"late private shared intent appeared after revoke");
+      result.textContent="PASS";return;
+    }else{
+      check(!requests.some(x=>x.path.endsWith("/matter-feed")),"intent list should not crawl individual matters");
+      const area=view().getBoundingClientRect();check(view().scrollWidth<=view().clientWidth+1&&area.right<=innerWidth+1&&area.left>=-1,"intent UI overflows");
+    }
+    result.textContent="PASS";return;
+  }
   if(coldAnchor){
     await wait(()=>detailVisible()&&location.pathname===directoryURL+"/"+encodeURIComponent(coldAnchor),"cold URL restores exact authorized matter");
     const expected=scenario==="nav-cold"?"乙产物 1":"事项";

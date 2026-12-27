@@ -50,7 +50,7 @@ watch([nav, () => props.tab, () => props.tabs?.length], () => {
   if (tab.left < frame.left || tab.right > frame.right)
     bar.scrollLeft += tab.left - frame.left - (frame.width - tab.width) / 2;
 }, { flush: "post" });
-const icons = { chat: "chat", tasks: "tasks", intent: "layers", artifacts:"archive", schedule: "calendar", browser: "globe", memories: "memory", capabilities: "zap", settings: "settings", experience: "clock", sharing: "users" };
+const icons = { chat: "chat", tasks: "tasks", intent: "layers", artifacts:"archive", intentions:"target", schedule: "calendar", browser: "globe", memories: "memory", capabilities: "zap", settings: "settings", experience: "clock", sharing: "users" };
 function close(target) { if (target?.value) target.value.open = false; }
 function onDocPointerDown(event) {
   if (menu.value?.open && !menu.value.contains(event.target)) {

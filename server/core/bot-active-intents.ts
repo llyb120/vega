@@ -1,0 +1,166 @@
+// Current intentions are a live, read-only projection, not an immutable
+// historical publication feed. Only the actual effective task version and
+// actually accepted native history in that same scope/membership may appear.
+import {createHash,createCipheriv,createDecipheriv,randomBytes} from "node:crypto";
+import type {Store} from "./store";
+import type {Task} from "./employee";
+import {HistoryCatalog,activeHistory} from "./historical-matters";
+import {effectiveIntent,validIntent,intentId,intentDetail,type RequirementVersion} from "./matter-intent-projection";
+import {memberKey} from "./matters";
+import {RETIRED_TASK_HISTORY} from "./retired-task-history";
+import type {ReadView} from "./matter-outcomes";
+const digest=(x:unknown)=>createHash("sha256").update(JSON.stringify(x)).digest("hex");
+const order=(n:number)=>String(n).padStart(16,"0");
+const legal=(n:unknown):n is number=>Number.isSafeInteger(n)&&Number(n)>0&&Number(n)<=8640000000000000;
+const statuses=["queued","running","recovering","deferred","waiting","approval","review_paused","review_pending","pending","in_progress","blocked","paused"];
+const exactPattern=/^[A-Za-z0-9_-]{1,684}\.[a-f0-9]{64}$/;
+type Position={at:number;seq:number};
+type CandidateRow={id:string;seq:number;intent_at?:number};
+type Ref={kind:string;task:string;src:string;member:string;binding?:string;at:number;seq:number;privateIntent?:boolean};
+type Card={key:string;slot:string;at:number;task:string;taskTitle:string;status:string;matter:{id:string;anchor:string;title:string};version:number;current:boolean;title:string;text:string;detail?:string;intentFields?:{label:string;value:string}[];older?:string;newer?:string;legacy?:true};
+type CatalogueScope=NonNullable<Awaited<ReturnType<HistoryCatalog["activeIntentScope"]>>>;
+type Projected={current:Card;versions:Card[];pos:Position};
+function keyFor(e:string,t:Task,s:CatalogueScope,v:RequirementVersion){
+ // Task id is already part of its authorized display locator, but no raw
+ // server-global row seq or neighboring private activity leaves this route.
+ return Buffer.from(t.id).toString("base64url")+"."+digest([e,t.id,s.scope,s.binding??null,intentId(v)]);
+}
+function taskFromKey(key:string){
+ if(!exactPattern.test(key))return;
+ const encoded=key.split(".")[0],task=Buffer.from(encoded,"base64url").toString("utf8");return task&&Buffer.from(task).toString("base64url")===encoded?task:undefined;
+}
+function privateAllowed(t:Task,view:ReadView){const p=t.deliveryVersions?.at(-1)?.ownerOnly;return !p||view.mine&&p===view.user;}
+function intentAt(store:Store){
+ const sqlite=store.db.dialect==="sqlite",raw="JSON_EXTRACT(data,'$.requirementHistory"+(sqlite?"[#-1]":"[last]")+".at')";
+ return "CAST("+(sqlite?raw:"JSON_UNQUOTE("+raw+")")+" AS "+(sqlite?"INTEGER":"SIGNED")+")";
+}
+async function candidateRows(store:Store,e:string,before:Position|undefined,size:number,view:ReadView):Promise<CandidateRow[]>{
+ const at=intentAt(store);
+ // Only indexed live rows; no historical task, report body or transcript
+ // scan. SQL sorts live candidate metadata; current authorization determines
+ // the actual emitted page and sealed cursor, not a raw candidate frontier.
+ const last=store.db.dialect==="sqlite"?"[#-1]":"[last]",privacy="JSON_EXTRACT(data,'$.deliveryVersions"+last+".ownerOnly')";
+ const privateFilter=view.mine?"":" AND ("+privacy+" IS NULL OR "+(store.db.dialect==="sqlite"?"JSON_TYPE(data,'$.deliveryVersions"+last+".ownerOnly')='null'":"JSON_TYPE("+privacy+")='NULL'")+")";
+ const where="employee=? AND active=1 AND status IN ("+statuses.map(()=>"?").join(",")+") AND is_silent=0 AND group_id IS NULL AND "+at+">0 AND "+at+"<=8640000000000000"+privateFilter;
+ return await store.all("SELECT id,seq,"+at+" AS intent_at FROM employee_tasks WHERE "+where+
+  (before?" AND ("+at+"<? OR ("+at+"=? AND seq<?))":"")+" ORDER BY intent_at DESC,seq DESC LIMIT ?",e,...statuses,...(before?[before.at,before.at,before.seq]:[]),size) as CandidateRow[];
+}
+function scope(store:Store,e:string,owner:string,view:ReadView){return new HistoryCatalog(store,{employee:e,owner,user:view.user,mine:view.mine,alignment:view.alignment,share:view.share});}
+async function acceptedVersions(store:Store,e:string,t:Task,s:CatalogueScope,view:ReadView,current:RequirementVersion,full:boolean){
+ if(!s.registered)return [current]; // a historical raw array does not prove accepted predecessors
+ const stream="matter-feed:"+s.entry.id+":intents";
+ const candidates=(full?t.requirementHistory||[]:[current]).filter(v=>validIntent(v)&&v.version<=current.version&&v.revision<=current.revision);
+ const sourceKeys=new Map<string,RequirementVersion>();const duplicate=new Set<string>();
+ for(const v of candidates){const src=intentId(v),k=digest([e,s.entry.id,t.id,s.binding??null,"intent",src]);if(sourceKeys.has(k))duplicate.add(k);else sourceKeys.set(k,v);}
+ const refs=await store.objectsByIds<string>(stream+":source",[...sourceKeys.keys()]),events=await store.objectsByIds<Ref>(stream,[...refs.values()]);
+ const out:RequirementVersion[]=[];
+ for(const [k,v] of sourceKeys){if(duplicate.has(k))continue;const event=refs.get(k),r=event&&events.get(event);
+  if(!r||r.kind!=="intent"||r.task!==t.id||r.member!==memberKey(t)||r.binding!==s.binding||r.src!==intentId(v)||
+    !legal(r.at)||!legal(r.seq)||event!==order(r.at)+":"+order(r.seq)||!view.mine&&r.privateIntent)continue;
+  out.push(v);
+ }
+ return out.sort((a,b)=>a.at-b.at||a.version-b.version||intentId(a).localeCompare(intentId(b)));
+}
+async function projectTask(store:Store,e:string,owner:string,view:ReadView,catalog:HistoryCatalog,row:{id:string;seq:number},t:Task,full:boolean):Promise<Projected|undefined>{
+ if(!activeHistory(t.status)||!privateAllowed(t,view)||!legal(Number(row.seq))||await store.object(RETIRED_TASK_HISTORY,t.id))return;
+ const current=effectiveIntent(t);if(!current)return;
+ const s=await catalog.activeIntentScope(t.id);if(!s)return;
+ const accepted=await acceptedVersions(store,e,t,s,view,current,full);
+ const vid=intentId(current);if(accepted.filter(v=>intentId(v)===vid).length!==1)return;
+ const slot=digest([e,owner,t.id,s.scope,s.binding??null]),make=(v:RequirementVersion):Card=>({
+  key:keyFor(e,t,s,v),slot,at:v.at,task:t.id,taskTitle:s.title,status:t.status,matter:{id:s.entry.id,anchor:s.entry.anchor,title:s.entry.title},
+  version:v.version,current:intentId(v)===vid,title:v.goal,text:v.acceptance,...(full&&{detail:intentDetail(v),intentFields:[
+   ["验收标准",v.acceptance],["限制条件",v.constraints],["前提假设",v.assumptions],["反例（不应这样做）",v.counterexample],["本次调整",v.change]
+  ].flatMap(([label,value])=>typeof value==="string"&&value.trim()?[{label:label as string,value}]:[])}),...(!s.registered&&{legacy:true as const})
+ });
+ const versions=full?accepted.map(make):[make(current)],head=versions.find(v=>v.current)!;
+ if(full)for(let i=0;i<versions.length;i++){const v=versions[i];if(i) v.older=versions[i-1].key;if(i+1<versions.length)v.newer=versions[i+1].key;}
+ return {current:head,versions,pos:{at:current.at,seq:Number(row.seq)}};
+}
+async function projections(store:Store,e:string,owner:string,view:ReadView,rows:CandidateRow[],full=false){
+ const found=await store.matterTasksByIds(rows.map(r=>r.id),[full?"intent":"intent-current"]),catalog=scope(store,e,owner,view),out:Projected[]=[];
+ for(const row of rows){
+  const got=found.get(row.id);if(!got||got.employee!==e||got.task.id!==row.id)continue;
+  const p=await projectTask(store,e,owner,view,catalog,row,got.task,full);
+  if(p&&row.intent_at!==undefined&&Number(row.intent_at)!==p.pos.at)throw new ActiveIntentChanged();
+  if(p)out.push(p);
+ }
+ return out;
+}
+async function freshRows(store:Store,e:string,ids:string[]):Promise<CandidateRow[]>{
+ if(!ids.length)return [];
+ return await store.all("SELECT id,seq FROM employee_tasks WHERE employee=? AND active=1 AND id IN ("+ids.map(()=>"?").join(",")+")",e,...ids) as CandidateRow[];
+}
+// Last check is intentionally lightweight: it happens after all accepted
+// source and event reads, with only current head and membership. The short
+// database transaction is the linearization point; no old history lookup,
+// unbounded scan, or model invocation happens while held.
+async function fence(store:Store,e:string,owner:string,view:ReadView,found:Projected[]){
+ const rows=await freshRows(store,e,found.map(p=>p.current.task));
+ return store.transaction(async()=>{
+  const tasks=await store.matterTasksByIds(rows.map(r=>r.id),["intent-current"]),catalog=scope(store,e,owner,view);
+  const seqs=new Map(rows.map(r=>[r.id,Number(r.seq)])),valid:Projected[]=[];
+  let changed=false;
+  for(const p of found){
+   const v=tasks.get(p.current.task),t=v?.task as Task|undefined;
+   if(!t||v?.employee!==e||!activeHistory(t.status)||!privateAllowed(t,view))continue;
+   const current=effectiveIntent(t);if(!current||await store.object(RETIRED_TASK_HISTORY,t.id))continue;
+   const s=await catalog.activeIntentScope(t.id);if(!s)continue;
+   if(keyFor(e,t,s,current)!==p.current.key||seqs.get(t.id)!==p.pos.seq){changed=true;continue;}
+   valid.push({...p,current:{...p.current,status:t.status}});
+  }
+  return {valid,changed};
+ });
+}
+export class ActiveIntentChanged extends Error{constructor(){super("Active intent changed; refresh");}}
+export class InvalidActiveIntentCursor extends Error{constructor(){super("Invalid active intent cursor");}}
+async function secret(store:Store){
+ const value=await store.object<string>("bot-artifact-maintenance","cursor-secret");
+ return typeof value==="string"&&/^[a-f0-9]{64}$/.test(value)?Buffer.from(value,"hex"):undefined;
+}
+async function unseal(store:Store,token:string|undefined,scope:string):Promise<Position|undefined>{
+ if(!token)return;
+ if(token.length>768||!(/^[A-Za-z0-9_-]+$/).test(token))throw new InvalidActiveIntentCursor();
+ try{const key=await secret(store);if(!key)throw Error();const bytes=Buffer.from(token,"base64url"),d=createDecipheriv("aes-256-gcm",key,bytes.subarray(0,12));d.setAuthTag(bytes.subarray(12,28));
+  const p=JSON.parse(Buffer.concat([d.update(bytes.subarray(28)),d.final()]).toString());if(p.scope!==scope||!legal(p.at)||!legal(p.seq))throw Error();
+  return {at:p.at,seq:p.seq};
+ }catch{throw new InvalidActiveIntentCursor();}
+}
+async function seal(store:Store,scope:string,p:Position){
+ const key=await secret(store);if(!key)throw new InvalidActiveIntentCursor();
+ const iv=randomBytes(12),c=createCipheriv("aes-256-gcm",key,iv),bytes=Buffer.concat([c.update(JSON.stringify({scope,...p}),"utf8"),c.final()]);
+ return Buffer.concat([iv,c.getAuthTag(),bytes]).toString("base64url");
+}
+export async function readBotActiveIntents(store:Store,e:string,owner:string,view:ReadView,limit:number,before?:string,exact?:string){
+ if(!view.alignment)return exact?undefined:{cards:[],hasMore:false};
+ const scopeKey=digest(["active-intent-v1",e,owner,view.user,view.mine,view.writable,view.grant??null,view.mine?null:view.share]);
+ if(exact){
+  const task=taskFromKey(exact);if(!task)throw new InvalidActiveIntentCursor();
+  const first=(await projections(store,e,owner,view,await freshRows(store,e,[task]),true))[0];
+  if(!first?.versions.some(v=>v.key===exact))return;
+  const final=await fence(store,e,owner,view,[first]);if(!final.valid.length)return;
+  const card=first.versions.find(v=>v.key===exact);return card?{card:{...card,status:final.valid[0].current.status}}:undefined;
+ }
+ const start=await unseal(store,before,scopeKey),size=Math.max(16,Math.min(64,limit+1));
+ let frontier=start,exhausted=false,found:Projected[]=[];
+ // A finite revalidation budget avoids an endless moving-page retry. A
+ // changed currently visible head can move across the sort frontier, so
+ // restart from the caller's cursor rather than silently omit it.
+ for(let attempt=0;attempt<5;attempt++){
+  try{while(found.length<=limit&&!exhausted){
+   const rows=await candidateRows(store,e,frontier,size,view);
+   const next=await projections(store,e,owner,view,rows);
+   found=[...new Map([...found,...next].map(p=>[p.current.slot,p])).values()];
+   const last=rows.at(-1);if(last)frontier={at:Number(last.intent_at),seq:Number(last.seq)};
+   exhausted=rows.length<size;
+  }}catch(err){if(!(err instanceof ActiveIntentChanged))throw err;frontier=start;found=[];exhausted=false;continue;}
+  const final=await fence(store,e,owner,view,found);
+  if(final.changed){frontier=start;found=[];exhausted=false;continue;}
+  found=final.valid;
+  if(found.length>limit||exhausted){
+   const page=found.slice(0,limit),hasMore=found.length>limit;
+   return {cards:page.map(p=>p.current),hasMore,...(hasMore&&{before:await seal(store,scopeKey,page.at(-1)!.pos)})};
+  }
+ }
+ throw new ActiveIntentChanged();
+}
