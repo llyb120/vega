@@ -1492,13 +1492,17 @@ export default defineEventHandler(async (event) => {
         const liveShare=await getShare(store,liveProfile),live=liveUser&&botAccess(liveProfile,liveShare,liveUser);
         const liveDialog=live?.mine?liveProfile.chatSession:liveShare?.members.find(m=>m.userId===user.id)?.session;
         const liveGrant=lane==="timeline"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,liveDialog):undefined;
+        const historical=!!result?.matterId.startsWith("old.");
+        const archiveItem=historical&&live?.visible&&liveAnchor?await new HistoryCatalog(store,{employee:employee.employeeId,
+          owner:liveProfile.ownerId,user:user.id,mine:live.mine,alignment:alignmentEnabled(liveProfile),share:liveShare}).byTask(id):undefined;
         check(result&&live?.visible&&grant===liveGrant&&(lane==="outcomes"||JSON.stringify(liveShare)===JSON.stringify(share))&&!liveUser?.disabled&&live.mine===access.mine&&live.writable===access.writable&&
-          liveProfile.ownerId===base.ownerId&&alignmentEnabled(liveProfile)===alignmentEnabled(profile)&&!employee.deleting&&liveAnchor&&liveAnchor.matterId===result.matterId&&
-          (await registeredMatter(store,employee.employeeId,base.ownerId,liveAnchor))?.id===result.matterId&&
-          (anchor.rsi?.kind==="plan"?live.mine&&user.id===base.ownerId&&(await readRsiMatterGrant(store,employee.employeeId,base.ownerId,liveAnchor))?.matter.id===result.matterId:
-            !liveAnchor.rsi&&!await hasRsiMatterEdge(store,id)),404,"事项不可用");
+          liveProfile.ownerId===base.ownerId&&alignmentEnabled(liveProfile)===alignmentEnabled(profile)&&!employee.deleting&&liveAnchor&&
+          (historical?archiveItem?.historical&&archiveItem.id===result.matterId&&archiveItem.anchor===id&&!await hasRsiMatterEdge(store,id):
+            liveAnchor.matterId===result.matterId&&(await registeredMatter(store,employee.employeeId,base.ownerId,liveAnchor))?.id===result.matterId&&
+            (anchor.rsi?.kind==="plan"?live.mine&&user.id===base.ownerId&&(await readRsiMatterGrant(store,employee.employeeId,base.ownerId,liveAnchor))?.matter.id===result.matterId:
+              !liveAnchor.rsi&&!await hasRsiMatterEdge(store,id))),404,"事项不可用");
         if(lane==="timeline"&&!query.has("exact")){
-          const canReply=!!(live.writable&&await bindMatterReply(store,employee.employeeId,base.ownerId,user.id,liveDialog||"",{matterId:result.matterId,anchorTaskId:id}));
+          const canReply=!!(!historical&&live.writable&&await bindMatterReply(store,employee.employeeId,base.ownerId,user.id,liveDialog||"",{matterId:result.matterId,anchorTaskId:id}));
           // This read has just revalidated the original owner grant. It is
           // history, not authorization to continue a stopped or independent
           // RSI execution through the ordinary DM matter composer.

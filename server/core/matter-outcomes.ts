@@ -5,7 +5,7 @@ import { RSI_MATTER_GRANT, RSI_MATTER_WORK, hasRsiMatterEdge, readRsiMatterGrant
 import type { Store } from "./store";
 import type { Task } from "./employee";
 import {effectiveIntent as intent,intentId,validIntent,intentDetail} from "./matter-intent-projection";
-import {HistoryCatalog, projectedIntentKeyPattern} from "./historical-matters";
+import {HistoryCatalog, projectedIntentKeyPattern,projectedArchiveKeyPattern} from "./historical-matters";
 import {historyPublicationGrant,type BotShare} from "./bot-sharing";
 import {containsSensitiveEnvelope} from "./review-evidence-store";
 import {modelHistoryMessage} from "./retired-task-history";
@@ -175,7 +175,7 @@ export async function indexMatterReport(store:Store,e:string,owner:string,t:Task
 }
 
 export type ReadView={user:string;mine:boolean;writable:boolean;alignment:boolean;share?:BotShare;grant?:string};
-type Card={key:string;at:number;kind:Kind;title:string;text?:string;detail?:string;older?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;urls?:{name:string;url:string}[]};
+type Card={key:string;at:number;kind:Kind|"history_edge"|"archive_report";title:string;text?:string;detail?:string;older?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;urls?:{name:string;url:string}[]};
 function publicCard(card:Card){
  if(card.kind!=="intent")return card;
  const {task:_,...safe}=card;return safe;
@@ -221,7 +221,7 @@ async function projectionInputs(store:Store,employee:string,groups:ProjectionGro
 }
 async function project(store:Store,employee:string,record:MatterRecord,view:ReadView,rows:ProjectionRows,full:boolean,timeline=false,grant?:RsiMatterGrant,prepared?:Awaited<ReturnType<typeof projectionInputs>>) {
  const {tasks,members,retired,releases,snaps,cuts,work,workRecords,workMembers,grants}=prepared||await projectionInputs(store,employee,[{record,rows,grant}]);
- const out:Card[]=[];
+ const out:(Card & {kind:Kind})[]=[];
  for(const {id,ref:r} of rows){
   const got=tasks.get(r.task),t=got?.task as Task|undefined,m=members.get(memberKind(employee,record.id)+"\0"+r.member);
   if(!t||got!.employee!==employee||t.id!==r.task||retired.has(t.id)||t.status==="deleted")continue;
@@ -322,54 +322,66 @@ export async function matterDirectoryProgress(store:Store,employee:string,owner:
  return result;
 }
 const newestFirst=(a:{key:string},b:{key:string})=>a.key===b.key?0:a.key>b.key?-1:1;
-const timelineKey=(v:string)=>validKey(v)||projectedIntentKeyPattern.test(v);
+const timelineKey=(v:string)=>validKey(v)||projectedIntentKeyPattern.test(v)||projectedArchiveKeyPattern.test(v);
 /** One exact source-ordered page. Both native streams use one writer water
  * sequence; a bounded current-only legacy projection participates at its real
  * order key. Do not independently paginate two displayed lists. */
-async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecord,view:ReadView,limit:number,before?:string,exact?:string,grant?:RsiMatterGrant){
- const outcomes=kindFor(matter,"outcomes"),intents=kindFor(matter,"intents");
- const scope=(water:number,legacyWater:number)=>digest([e,matter.id,scopeKey(matter.scope),view.user,view.mine,view.writable,view.alignment,view.mine?null:view.share,view.grant??null,"timeline",water,legacyWater,...(grant?["rsi",grant.binding,grant.authority]:[])]).slice(0,24);
- const legacy=!grant&&view.alignment?new HistoryCatalog(store,{employee:e,owner,user:view.user,mine:view.mine,alignment:view.alignment,share:view.share}):null;
- const anchor=matter.anchorTaskId||matter.rootTaskId;
+async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecord|undefined,view:ReadView,limit:number,before?:string,exact?:string,grant?:RsiMatterGrant,archived?:{id:string;anchor:string;title:string}){
+ const matterId=matter?.id||archived!.id,name=matter?.title||archived!.title,anchor=matter?.anchorTaskId||matter?.rootTaskId||archived!.anchor;
+ const outcomes=matter?kindFor(matter,"outcomes"):"",intents=matter?kindFor(matter,"intents"):"";
+ const scope=(water:number,legacyWater:number,archiveWater:number,cutoff:number)=>digest([e,matterId,matter?scopeKey(matter.scope):["archive",anchor,owner],view.user,view.mine,view.writable,view.alignment,view.mine?null:view.share,view.grant??null,"timeline",water,legacyWater,archiveWater,cutoff,...(grant?["rsi",grant.binding,grant.authority]:[])]).slice(0,24);
+ const historyView={employee:e,owner,user:view.user,mine:view.mine,alignment:view.alignment,share:view.share};
+ const legacy=!grant&&view.alignment?new HistoryCatalog(store,historyView):null;
+ // Independent caches prevent parallel archive and intent projections from
+ // replacing each other's bounded metadata.
+ const archives=!grant?new HistoryCatalog(store,historyView):null;
  if(exact){
   if(!timelineKey(exact))throw Error("Invalid event reference");
+  if(projectedArchiveKeyPattern.test(exact)){
+   const card=await archives?.projectedArchiveExact(anchor,exact);
+   return card&&{matterId,card};
+  }
   if(projectedIntentKeyPattern.test(exact)){
    const p=legacy&&(await legacy.projectedIntents(anchor,exact)).find(v=>v.key===exact);
-   return p&&{matterId:matter.id,card:{key:p.key,at:p.at,kind:"intent",title:p.goal,text:p.acceptance,detail:p.detail,current:true}};
+   return p&&{matterId,card:{key:p.key,at:p.at,kind:"intent",title:p.goal,text:p.acceptance,detail:p.detail,current:true}};
   }
+  if(!matter)return;
   const refs=(await Promise.all([store.object<EventRef>(outcomes,exact),store.object<EventRef>(intents,exact)])).filter((r):r is EventRef=>!!r);
   if(refs.length!==1)return;
   const card=(await project(store,e,matter,view,[{id:exact,ref:refs[0]}],true,true,grant))[0];
-  return card&&{matterId:matter.id,card:publicCard(card)};
+  return card&&{matterId,card:publicCard(card)};
  }
- const current=Number(await store.object("matter-feed-water",matter.id))||0;
- let ceiling=current,legacyCeiling=0,tail="";
+ const current=matter?Number(await store.object("matter-feed-water",matter.id))||0:0;
+ let ceiling=current,legacyCeiling=0,archiveCeiling=0,cutoff=Date.now(),tail="";
  if(before){
-  const m=/^([a-f0-9]{24})\.(\d{1,16})\.(\d{1,16})\.(.+)$/.exec(before);
-  if(!m||!Number.isSafeInteger(Number(m[2]))||!Number.isSafeInteger(Number(m[3]))||Number(m[2])>current||
-    m[1]!==scope(Number(m[2]),Number(m[3]))||!timelineKey(m[4]))throw Error("Invalid matter cursor");
-  // Current-only projected intents may finish or be deleted during paging.
-  // Preserve the original scope-bound ceiling instead of reading a fresh
-  // global sequence or allowing a later older-time insertion to reappear.
-  ceiling=Number(m[2]);legacyCeiling=Number(m[3]);tail=m[4];
- }else legacyCeiling=await legacy?.projectedIntentTimelineCeiling(anchor)||0;
+  const m=/^([a-f0-9]{24})\.(\d{1,16})\.(\d{1,16})\.(\d{1,16})\.(\d{1,16})\.(.+)$/.exec(before);
+  if(!m||![m[2],m[3],m[4],m[5]].every(n=>Number.isSafeInteger(Number(n)))||Number(m[2])>current||
+    m[1]!==scope(Number(m[2]),Number(m[3]),Number(m[4]),Number(m[5]))||!timelineKey(m[6]))throw Error("Invalid matter cursor");
+  // Keep new old-dated inserted records and newer archive save times out
+  // of the same source-ordered page.
+  ceiling=Number(m[2]);legacyCeiling=Number(m[3]);archiveCeiling=Number(m[4]);cutoff=Number(m[5]);tail=m[6];
+ }else{
+  const [l,a]=await Promise.all([legacy?.projectedIntentTimelineCeiling(anchor),archives?.projectedArchiveTimelineCeiling(anchor,cutoff)]);
+  legacyCeiling=l||0;archiveCeiling=a||0;
+ }
  const size=Math.max(16,Math.min(64,limit+1)),cards:Card[]=[],eventRefs=new Map<string,EventRef>();
  let more=false;
  for(let page=0;page<4;page++){
-  const seek=(stream:string)=>store.all("SELECT id,data FROM objects WHERE kind=?"+(tail?" AND id<?":"")+" ORDER BY id DESC LIMIT ?",stream,...(tail?[tail]:[]),size);
-  const [a,b,l]=await Promise.all([seek(outcomes),seek(intents),legacy?legacy.projectedIntentTimelinePage(anchor,legacyCeiling,tail,size):Promise.resolve({cards:[],frontier:"",more:false})]);
+  const seek=(stream:string)=>stream?store.all("SELECT id,data FROM objects WHERE kind=?"+(tail?" AND id<?":"")+" ORDER BY id DESC LIMIT ?",stream,...(tail?[tail]:[]),size):Promise.resolve([]);
+  const [a,b,l,h]=await Promise.all([seek(outcomes),seek(intents),legacy?legacy.projectedIntentTimelinePage(anchor,legacyCeiling,tail,size):Promise.resolve({cards:[],frontier:"",more:false}),
+   archives?archives.projectedArchiveTimelinePage(anchor,archiveCeiling,cutoff,tail,size):Promise.resolve({cards:[],frontier:"",more:false})]);
   const raw=[...a,...b].sort((x,y)=>x.id===y.id?0:x.id>y.id?-1:1),native=raw.slice(0,size);
   const nativeMore=raw.length>size||a.length===size||b.length===size;
   const refs=native.flatMap(row=>{const r=JSON.parse(row.data) as EventRef;return r.seq<=ceiling&&(r.kind==="intent"||!r.replaced||r.replaced>ceiling)?[{id:row.id,ref:r}]:[];});
   for(const x of refs)eventRefs.set(x.id,x.ref);
-  const nativeCards=await project(store,e,matter,view,refs,false,true,grant),nativeCurrent=new Set(nativeCards.filter(c=>c.kind==="intent"&&c.current).map(c=>c.task));
+  const nativeCards=matter?await project(store,e,matter,view,refs,false,true,grant):[],nativeCurrent=new Set(nativeCards.filter(c=>c.kind==="intent"&&c.current).map(c=>c.task));
   const projected=l.cards.filter(c=>!nativeCurrent.has(c.task)).map(c=>({key:c.key,at:c.at,kind:"intent" as const,title:c.goal,text:c.acceptance,current:true}));
   // A stream that still has candidates defines the lower safe boundary.
   // Do not emit a visible row past an unsearched range in another stream.
-  const frontiers=[...(nativeMore?[native.at(-1)!.id]:[]),...(l.more?[l.frontier]:[])].sort().reverse();
+  const frontiers=[...(nativeMore?[native.at(-1)!.id]:[]),...(l.more?[l.frontier]:[]),...(h.more?[h.frontier]:[])].sort().reverse();
   more=frontiers.length>0;
   const frontier=frontiers[0]||"";
-  const portion=[...nativeCards,...projected].filter(c=>!more||c.key>=frontier).sort(newestFirst);
+  const portion=[...nativeCards,...projected,...h.cards].filter(c=>!more||c.key>=frontier).sort(newestFirst);
   cards.push(...portion);
   if(cards.length>limit){cards.length=limit;tail=cards.at(-1)!.key;more=true;break;}
   if(!more)break;
@@ -391,19 +403,27 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
   c.older=priorAt.id;prior.set(priorAt.id,old);
  }
  const selectedPrior=new Set(revisionCards.map(c=>c.older).filter(Boolean));
- const priorCards=await project(store,e,matter,view,[...prior].filter(([id])=>selectedPrior.has(id)).map(([id,ref])=>({id,ref})),false,true,grant);
+ const priorCards=matter?await project(store,e,matter,view,[...prior].filter(([id])=>selectedPrior.has(id)).map(([id,ref])=>({id,ref})),false,true,grant):[];
  const byKey=new Map(priorCards.map(c=>[c.key,c]));
  for(const c of revisionCards){
   const p=c.older&&byKey.get(c.older);
   if(p&&p.kind===c.kind)c.previous={key:p.key,at:p.at,title:p.title,...(p.text&&{text:p.text})};
   else delete c.older;
  }
- return {matterId:matter.id,title:matter.title,lane:"timeline",cards:cards.map(publicCard),hasMore:more,...(more&&{before:scope(ceiling,legacyCeiling)+"."+ceiling+"."+legacyCeiling+"."+tail})};
+ return {matterId,title:name,lane:"timeline",cards:cards.map(publicCard),hasMore:more,...(more&&{before:scope(ceiling,legacyCeiling,archiveCeiling,cutoff)+"."+ceiling+"."+legacyCeiling+"."+archiveCeiling+"."+cutoff+"."+tail})};
 }
 export async function readMatterFeed(store:Store,e:string,owner:string,t:Task,view:ReadView,lane:Lane,limit:number,before?:string,exact?:string){
  const rsi=t.rsi?.kind==="plan"&&view.mine&&view.user===owner?await readRsiMatterGrant(store,e,owner,t):undefined;
- if(!rsi&&(!ordinary(t)||await hasRsiMatterEdge(store,t.id)))return;
- const matter=rsi?.matter||await registeredMatter(store,e,owner,t);if(!matter)return;
+ if(!rsi&&await hasRsiMatterEdge(store,t.id))return;
+ const matter=rsi?.matter||await registeredMatter(store,e,owner,t);
+ if(!matter){
+  if(lane!=="timeline")return;
+  const history=new HistoryCatalog(store,{employee:e,owner,user:view.user,mine:view.mine,alignment:view.alignment,share:view.share});
+  const entry=await history.byTask(t.id);
+  if(!entry||!entry.historical||!entry.id.startsWith("old.")||entry.anchor!==t.id)return;
+  return readTimeline(store,e,owner,undefined,view,limit,before,exact,undefined,entry);
+ }
+ if(!rsi&&!ordinary(t))return;
  if(lane==="timeline")return readTimeline(store,e,owner,matter,view,limit,before,exact,rsi?.grant);
  const stream=kindFor(matter,lane), scope=digest([e,matter.id,scopeKey(matter.scope),view.user,view.mine,view.writable,lane]).slice(0,24);
  const legacy=!rsi&&lane==="intents"&&view.alignment?new HistoryCatalog(store,{employee:e,owner,user:view.user,mine:view.mine,alignment:view.alignment,share:view.share}):null;

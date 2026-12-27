@@ -1,12 +1,14 @@
 // Read-only catalogue of original task records. Nothing in this module writes
 // membership or grants continuation, workspace, evidence, or RSI authority.
+import {createHash} from "node:crypto";
 import type {Store} from "./store";
 import type {Task} from "./employee";
-import {registeredMatter,scopeKey,taskMatterScope,fitsTask,memberKey,type MatterRecord,type MatterMember,type MatterScope} from "./matters";
+import {registeredMatter,scopeKey,taskMatterScope,fitsTask,memberKey,LEGACY_MATTER_EDGE,type LegacyMatterEdge,type MatterRecord,type MatterMember,type MatterScope} from "./matters";
 import {canUseHistoryDialog, type BotShare} from "./bot-sharing";
-import {publishedHistory} from "./delivery-versions";
+import {publishedHistory,type DeliveryVersion} from "./delivery-versions";
+import {isFinalDeliveryVersionStatus} from "../../shared/delivery-version-history";
 import {effectiveIntent,intentId,intentDetail} from "./matter-intent-projection";
-import {RETIRED_TASK_HISTORY} from "./retired-task-history";
+import {RETIRED_TASK_HISTORY,deliveryOwnerBinding,retiredContext} from "./retired-task-history";
 import {RSI_MATTER_GRANT,RSI_MATTER_WORK,validRsiGrant,validRsiMatterWork,type RsiMatterGrant,type RsiMatterWork} from "./rsi-matter";
 export type ArchiveView={employee:string;owner:string;user:string;mine:boolean;alignment?:boolean;share?:BotShare};
 type Item={id:string;anchor:string;title:string;createdAt?:number;historical?:true};
@@ -32,6 +34,7 @@ export function legacySourceStamp(t:Task,metadata=false){
   Boolean(metadata?t.locked:t.routing?.locked),Boolean(metadata?t.split:t.dmDispatch?.split)]);
 }
 export const legacyDisplayEligible=ordinary;
+export const legacySourceDigest=(t:Task,metadata=false)=>createHash("sha256").update(legacySourceStamp(t,metadata)).digest("hex");
 const archiveId=(id:string)=>"old."+Buffer.from(id).toString("base64url");
 const isNative=(v:string)=>/^mt[0-9a-f]{32}$/.test(v);
 function decodeId(v:string){if(!/^old\.[\w-]{1,684}$/.test(v))return;const id=Buffer.from(v.slice(4),"base64url").toString();return id&&archiveId(id)===v?id:undefined;}
@@ -76,6 +79,13 @@ function after(before?:string){if(before===undefined)return [];const m=/^(\d{1,1
  if(!m||!integer(+m[1])||!integer(+m[2]))throw Error("Invalid history cursor");return [+m[1],+m[2]];}
 export const validHistoryCursor=(v:string)=>{try{after(v);return true;}catch{return false;}};
 export const projectedIntentKeyPattern=/^\d{16}:\d{16}:h:[a-f0-9]{64}$/;
+export const projectedArchiveKeyPattern=/^\d{16}:\d{16}:[ar]:[a-f0-9]{64}$/;
+const eventDigest=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
+const validTime=(v:unknown):v is number=>Number.isSafeInteger(v)&&Number(v)>0&&Number(v)<=8640000000000000;
+const archiveKey=(at:number,seq:number,k:"a"|"r",identity:unknown)=>order(at)+":"+order(seq)+":"+k+":"+eventDigest(identity);
+export type ProjectedArchiveEvent={key:string;at:number;kind:"history_edge"|"archive_report";title:string;text?:string;detail?:string;task:string;sourceTask?:string;version?:string;older?:string};
+type ArchiveTimelineScope={entry:Item;at:string;edge:string;where:string;args:any[]};
+type ArchiveCandidate={id:string;seq:number;created:number;event_at:number;event_kind:"a"|"r"};
 const order=(n:number)=>String(n).padStart(16,"0");
 export type ProjectedIntent={task:string;at:number;title:string;goal:string;acceptance:string;detail:string;key:string};
 export class HistoryCatalog {
@@ -162,8 +172,8 @@ export class HistoryCatalog {
     this.rsiItems.set(t.id,target.item);
   }
  }
- private async source(t:Shape){
-  if(!ordinary(t)||t.matterId||!t.creatorId||!t.chainId||!Number.isSafeInteger(t.chainSeq)||Number(t.chainSeq)<=1||t.locked)return;
+ private async source(t:Shape,displayRegistered=false){
+  if(!ordinary(t)||t.matterId&&!displayRegistered||!t.creatorId||!t.chainId||!Number.isSafeInteger(t.chainSeq)||Number(t.chainSeq)<=1||t.locked)return;
   const target=t.businessParentId&&Number.isSafeInteger(t.confirmedBy)&&t.confirmedBy>0?t.businessParentId:
    t.edgeKind==="follow_up"||t.edgeKind==="subtask"?t.parentId:t.edgeKind==="retry"?t.retryOf:undefined;
   if(!target||target===t.id||(!t.businessParentId&&t.origin&&t.origin!==target))return;
@@ -173,6 +183,12 @@ export class HistoryCatalog {
    t.actorSession!==p.actorSession||t.split&&p.chatSeq===t.chatSeq||!await this.visible(p))return;
   const s=await this.scoped(t);if(!s||s!==await this.scoped(p))return;
   const r=await this.reg(p);if(r&&scopeKey(r.scope)!==s)return;
+  // A materialized historical row may keep its proven display lineage,
+  // but only if the actual parent still resolves to the same registered
+  // matter. This read never alters membership or execution authorization.
+  if(t.matterId&&displayRegistered){
+   const own=await this.reg(t);if(!own||scopeKey(own.scope)!==s||(await this.item(p))?.id!==own.id)return;
+  }
   return p;
  }
  async item(t:Shape):Promise<Item|undefined>{
@@ -419,7 +435,7 @@ export class HistoryCatalog {
   if(!ceiling)return empty;
   const scope=await this.legacyTimelineScope(id);if(!scope)return empty;
   const {at}=scope;let where=scope.where+" AND seq<=?",args=[...scope.args,ceiling];
-  if(before){const a=Number(before.slice(0,16)),seq=Number(before.slice(17,33));where+=" AND ("+at+"<? OR ("+at+"=? AND seq<?))";args.push(a,a,seq);}
+  if(before){const a=Number(before.slice(0,16)),seq=Number(before.slice(17,33));where+=" AND ("+at+"<? OR ("+at+"=? AND seq"+(before[34]==="r"?"<=":"<")+"?))";args.push(a,a,seq);}
   const rows=await this.hydrate(await this.store.all("SELECT id,employee,created,seq,"+at+" AS intent_at,"+shape(this.store,true)+" AS doc FROM employee_tasks WHERE employee=? "+where+" ORDER BY intent_at DESC,seq DESC LIMIT ?",this.v.employee,...args,size));
   const cards:ProjectedIntent[]=[];let frontier="";
   for(const row of rows){
@@ -430,6 +446,148 @@ export class HistoryCatalog {
    if(card)cards.push(card);
   }
   return {cards,frontier,more:rows.length===size};
+ }
+ // Archived milestones are a read-only projection of proved source
+ // records. Unlike the live intent lane, their existence is independent of
+ // alignment or task active status. No historical publication is fabricated.
+ private async archiveTimelineScope(id:string):Promise<ArchiveTimelineScope|undefined>{
+  const entry=await this.byTask(id),anchor=await this.task(id);
+  if(!entry||entry.anchor!==id||!anchor||!ordinary(anchor))return;
+  const sqlite=this.store.db.dialect==="sqlite",last=sqlite?"[#-1]":"[last]";
+  const expr=(path:string,column="data")=>{const raw="JSON_EXTRACT("+column+",'"+path+"')";return sqlite?raw:"JSON_UNQUOTE("+raw+")";};
+  const absent=(v:string)=>"("+v+" IS NULL OR "+v+"='' OR "+v+"='null')";
+  // Preserve genuinely falsy historical flags without allowing a string
+  // such as "false" to masquerade as an unprotected ownerOnly marker.
+  const falsy=(path:string)=>{
+   const v=expr(path),type=sqlite?"JSON_TYPE(data,'"+path+"')":"JSON_TYPE(JSON_EXTRACT(data,'"+path+"'))";
+   return "("+v+" IS NULL OR "+type+" IN ('null','NULL') OR ("+type+" IN ('text','STRING') AND "+v+"='') OR "+
+    (sqlite?type+"='false'":"("+type+"='BOOLEAN' AND "+v+"='false')")+" OR ("+type+" IN ('integer','real','INTEGER','DOUBLE','DECIMAL') AND "+v+"=0))";
+  };
+  const at="CAST("+expr("$.deliveryVersions"+last+".at")+" AS "+(sqlite?"INTEGER":"SIGNED")+")";
+  const native=isNative(entry.id),p=expr("$.matterId"),dialog=expr("$.chatSource.session");
+  let where="AND is_silent=0 AND "+["rsi","schedule","novaVerify"].map(k=>absent(expr("$."+k))).concat(["group","scheduleTemplateId","spawnedFromScheduleTemplateId","dutyId","fromDuty"].map(k=>falsy("$."+k))).join(" AND "),args:any[]=[];
+  where+=" AND NOT EXISTS (SELECT 1 FROM objects retired WHERE retired.kind=? AND retired.id=employee_tasks.id)";args.push(RETIRED_TASK_HISTORY);
+  const privatePath="$.deliveryVersions"+last+".ownerOnly",privateVersion=expr(privatePath);
+  where+=" AND ("+falsy(privatePath)+(this.v.mine?" OR "+privateVersion+"=?":"")+")";
+  if(this.v.mine)args.push(this.v.user);
+  if(native){
+   const r=await this.reg(anchor);if(!r||r.id!==entry.id)return;
+   where+=" AND ("+p+"=? OR ("+absent(p)+" AND chain_id IS NOT NULL AND EXISTS (SELECT 1 FROM employee_tasks linked WHERE linked.employee=? AND linked.chain_id=employee_tasks.chain_id AND "+expr("$.matterId","linked.data")+"=?)))";
+   args.push(entry.id,this.v.employee,entry.id);
+   where+=" AND (id=? OR "+expr("$.creatorId")+"=?)";args.push(id,r.scope.actorId);
+   if(r.scope.kind==="dm"){where+=" AND (id=? OR "+dialog+"=?)";args.push(id,r.scope.dialogId);}
+   else where+=" AND "+absent(dialog);
+  }else if(anchor.chainId&&anchor.creatorId){
+   where+=" AND chain_id=? AND "+expr("$.creatorId")+"=?";args.push(anchor.chainId,anchor.creatorId);
+   if(anchor.actorSession){where+=" AND "+dialog+"=?";args.push(anchor.actorSession);}
+   else where+=" AND "+absent(dialog);
+  }else{where+=" AND id=?";args.push(id);}
+  // Seek actual possible legacy-business edges, not every historical
+  // execution/done record on a long matter.
+  const edge="(chain_id IS NOT NULL AND ("+expr("$.edgeKind")+" IN ('follow_up','retry') OR (NOT "+absent(expr("$.businessParentId"))+" AND CAST("+expr("$.routing.confirmedBy")+" AS "+(sqlite?"INTEGER":"SIGNED")+")>0)) AND ("+absent(p)+" OR EXISTS (SELECT 1 FROM objects historical WHERE historical.kind='"+LEGACY_MATTER_EDGE+"' AND historical.id=employee_tasks.id)))";
+  return {entry,at,edge,where,args};
+ }
+ private async archivedVersion(task:Task,v:DeliveryVersion){
+  if(!validTime(v.at)||v.ownerOnly||!isFinalDeliveryVersionStatus(v.status)||!v.revisionFamily||
+     await this.store.object("matter-report-release",v.id))return false;
+  const bound=(await this.store.matterReportRefs([v.id])).get(v.id);
+  if(!bound||bound.employee!==this.v.employee||bound.task!==task.id||bound.owner!==deliveryOwnerBinding(task.owner?.token)||
+    bound.groupId||bound.frame!==v.revisionFamily||!bound.session)return false;
+  const c=await retiredContext(this.store,bound.session);
+  return !c?.whole&&c?.generation===bound.generation;
+ }
+ private async archiveTimelineCard(row:ArchiveCandidate,scope:ArchiveTimelineScope,exact?:string):Promise<ProjectedArchiveEvent|undefined>{
+  const t=this.cache.get(row.id),n=Number(row.seq),when=Number(row.event_at);
+  if(!t||!ordinary(t)||!validTime(n)||!validTime(when)||(await this.item(t))?.id!==scope.entry.id)return;
+  // All edges still use the same scope/creator/chain/time resolver that
+  // made the historic directory association valid in the first place.
+  const p=await this.source(t,true);
+  if(row.event_kind==="a"){
+   // Do not turn an ordinary registered execution into user-facing
+   // historical progress. The old first-write transaction alone may retain
+   // a source fingerprint; no creation-date/title guesses for other rows.
+   if(t.matterId){
+    const [marker,member]=await Promise.all([
+      this.store.object<LegacyMatterEdge>(LEGACY_MATTER_EDGE,t.id),
+      this.store.object<MatterMember>("matter-members:"+this.v.employee+":"+t.matterId,memberKey(t))
+    ]);
+    if(!marker||!member||marker.employee!==this.v.employee||marker.matter!==t.matterId||marker.member!==memberKey(t)||
+       !member.binding||marker.binding!==member.binding||marker.source!==legacySourceDigest(t,true))return;
+   }
+   if(!p||t.id===scope.entry.anchor||t.createdAt!==when||Number(row.created)!==when||
+      (t.edgeKind!=="follow_up"&&t.edgeKind!=="retry"&&!(t.businessParentId&&Number(t.confirmedBy)>0)))return;
+   const label=t.edgeKind==="retry"?"重新处理":"继续处理",key=archiveKey(when,n,"a",[t.id,p.id,legacySourceStamp(t,true)]);
+   if(exact&&exact!==key)return;
+   return {key,at:when,kind:"history_edge",title:label+"："+cut(title(t)),text:"基于："+cut(title(p)),detail:cut(title(t))+"；来源："+cut(title(p)),task:t.id,sourceTask:p.id};
+  }
+  // The bounded original metadata identifies a saved version, not a
+  // successful publication. Read only exact snapshot header and version
+  // references (never the body, proof or archived program output).
+  const stored=(await this.store.matterTasksByIds([t.id],["report"])).get(t.id),full=stored?.employee===this.v.employee?stored.task as Task:undefined;
+  if(!full||full.id!==t.id||!ordinary(full)||!["done","sealed","stopped","cancelled","failed"].includes(full.status)||
+     (full.matterId??null)!==(t.matterId??null)||full.creatorId!==t.creatorId||full.createdAt!==t.createdAt)return;
+  const vs=full.deliveryVersions||[],last=vs.at(-1);
+  if(!last||last.ownerOnly||!isFinalDeliveryVersionStatus(last.status))return;
+  const versionKey=(v:DeliveryVersion)=>archiveKey(v.at,n,"r",[full.id,v.id,v.revisionFamily]);
+  const v=exact?vs.find(v=>validTime(v.at)&&versionKey(v)===exact):last;
+  if(!v||v.at!==when||v.revisionFamily!==last.revisionFamily||!await this.archivedVersion(full,v))return;
+  const older=vs.slice(0,vs.indexOf(v)).reverse().find(x=>x.revisionFamily===v.revisionFamily&&!x.ownerOnly&&
+     isFinalDeliveryVersionStatus(x.status)&&validTime(x.at));
+  const previous=older&&await this.archivedVersion(full,older)?versionKey(older):undefined;
+  return {key:versionKey(v),at:v.at,kind:"archive_report",title:"归档报告："+cut(title(t)),text:p?"基于："+cut(title(p)):"原记录保存的报告",
+    detail:"这是当时保存的报告，未将归档时间视为另一次发布。",task:t.id,version:v.id,...(p&&{sourceTask:p.id}),...(previous&&{older:previous})};
+ }
+ /** Exact visible frontier from bounded candidates of THIS matter only, not
+  * a BOT-wide/global sequence that can disclose unrelated private activity. */
+ async projectedArchiveTimelineCeiling(id:string,cutoff:number){
+  const scope=await this.archiveTimelineScope(id);if(!scope)return 0;
+  let next:number|undefined;
+  for(;;){
+   const rows=await this.hydrate(await this.store.all("SELECT id,employee,created,seq,"+scope.at+" AS version_at,"+shape(this.store)+" AS doc FROM employee_tasks WHERE employee=? "+scope.where+
+     (next===undefined?"":" AND seq<?")+" AND (("+scope.edge+" AND id<>?) OR (status IN ('done','sealed','stopped','cancelled','failed') AND "+scope.at+">0 AND "+scope.at+"<=?)) ORDER BY seq DESC LIMIT ?",
+     this.v.employee,...scope.args,...(next===undefined?[]:[next]),id,cutoff,32));
+   for(const r of rows){
+    if(await this.archiveTimelineCard({...r,event_kind:"a",event_at:Number(r.created)},scope)||
+      Number(r.version_at)<=cutoff&&await this.archiveTimelineCard({...r,event_kind:"r",event_at:Number(r.version_at)},scope))
+      return Number(r.seq);
+   }
+   if(rows.length<32)return 0;
+   next=Number(rows.at(-1)!.seq);
+  }
+ }
+ /** Bounded SQL seeks in both archived milestone streams; their combined
+  * frontier is in the same stable at/seq/type order as the native feed. */
+ async projectedArchiveTimelinePage(id:string,ceiling:number,cutoff:number,before:string,size:number){
+  const empty={cards:[] as ProjectedArchiveEvent[],frontier:"",more:false};
+  if(!ceiling)return empty;
+  const scope=await this.archiveTimelineScope(id);if(!scope)return empty;
+  const seek=async(kind:"a"|"r")=>{
+   const at=kind==="a"?"created":scope.at;
+   let where=scope.where+" AND seq<=? AND "+at+">0 AND "+at+"<=8640000000000000",args:any[]=[...scope.args,ceiling];
+   if(kind==="a"){where+=" AND "+scope.edge+" AND id<>?";args.push(id);}
+   else{where+=" AND status IN ('done','sealed','stopped','cancelled','failed') AND "+at+"<=?";args.push(cutoff);}
+   if(before){
+    const a=Number(before.slice(0,16)),seq=Number(before.slice(17,33)),equal=before[34]&&kind<before[34];
+    where+=" AND ("+at+"<? OR ("+at+"=? AND seq"+(equal?"<=":"<")+"?))";args.push(a,a,seq);
+   }
+   return await this.store.all("SELECT id,employee,created,seq,"+at+" AS event_at,'"+kind+"' AS event_kind,"+shape(this.store)+" AS doc FROM employee_tasks WHERE employee=? "+where+" ORDER BY event_at DESC,seq DESC LIMIT ?",this.v.employee,...args,size);
+  };
+  const [edges,reports]=await Promise.all([seek("a"),seek("r")]);
+  const raw=[...edges,...reports].sort((a,b)=>Number(b.event_at)-Number(a.event_at)||Number(b.seq)-Number(a.seq)||b.event_kind.localeCompare(a.event_kind));
+  const rows=await this.hydrate(raw.slice(0,size)),cards:ProjectedArchiveEvent[]=[];let frontier="";
+  for(const row of rows){
+   const card=await this.archiveTimelineCard(row,scope);
+   frontier=card?.key??order(Number(row.event_at))+":"+order(Number(row.seq))+":"+row.event_kind+":"+"0".repeat(64);
+   if(card)cards.push(card);
+  }
+  return {cards,frontier,more:raw.length>size||edges.length===size||reports.length===size};
+ }
+ async projectedArchiveExact(id:string,k:string):Promise<ProjectedArchiveEvent|undefined>{
+  if(!projectedArchiveKeyPattern.test(k))return;
+  const scope=await this.archiveTimelineScope(id);if(!scope)return;
+  const seq=Number(k.slice(17,33)),when=Number(k.slice(0,16)),kind=k[34] as "a"|"r";
+  const rows=await this.hydrate(await this.store.all("SELECT id,employee,created,seq,"+shape(this.store)+" AS doc FROM employee_tasks WHERE employee=? "+scope.where+" AND seq=? LIMIT 1",this.v.employee,...scope.args,seq));
+  return rows[0]?await this.archiveTimelineCard({...rows[0],event_kind:kind,event_at:when},scope,k):undefined;
  }
  async records(id:string,before?:string,intents=false){
   const anchor=await this.task(id),entry=anchor&&await this.item(anchor);

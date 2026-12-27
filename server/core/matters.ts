@@ -16,6 +16,8 @@ export type MatterReplyRef={matterId:string;anchorTaskId:string};
 export type MatterReplyBinding=MatterReplyRef&{proof:string};
 export type MatterContext = {session:string;seq:number;attachTaskId?:string;reply?:MatterReplyBinding};
 export type MatterMember = {taskId:string;scopeKey:string;binding?:string};
+export const LEGACY_MATTER_EDGE="matter-legacy-source";
+export type LegacyMatterEdge={employee:string;matter:string;member:string;binding:string;source:string};
 type Member = MatterMember;
 const recordKind=(employee:string)=>"matter:"+employee;
 const memberKind=(employee:string,matter:string)=>"matter-members:"+employee+":"+matter;
@@ -96,6 +98,8 @@ export async function removeMatterMembership(store:Store,employee:string,task:Ta
   const member=await store.object<Member>(kind,key);
   if(member?.taskId!==task.id)return;
   await store.remove(kind,key);
+  const historical=await store.object<LegacyMatterEdge>(LEGACY_MATTER_EDGE,task.id);
+  if(historical?.employee===employee&&historical.matter===task.matterId&&historical.member===key&&historical.binding===member.binding)await store.remove(LEGACY_MATTER_EDGE,task.id);
   const remaining=await store.one("SELECT data FROM objects WHERE kind=? ORDER BY id LIMIT 1",kind);
   if(!remaining)await store.remove(recordKind(employee),task.matterId);
   else {
@@ -114,6 +118,17 @@ async function assign(store:Store,employee:string,task:Task,record:MatterRecord)
   task.matterId=record.id;
   await store.save(memberKind(employee,record.id),memberKey(task),{taskId:task.id,scopeKey:scopeKey(record.scope),binding:id("mb")});
   return record;
+}
+/** A host-authenticated old source existed before the real materialization.
+ * Preserve only its lineage fingerprint, never execution authority, report
+ * content, tool details or the source's owner token. */
+async function markLegacyEdge(store:Store,employee:string,task:Task,source:string){
+  if(!validId(task.matterId))return;
+  const record=await store.object<MatterRecord>(recordKind(employee),task.matterId);
+  const key=memberKey(task),member=await store.object<MatterMember>(memberKind(employee,task.matterId),key);
+  if(!record||!member||member.taskId!==task.id||!member.binding||member.scopeKey!==scopeKey(record.scope))throw Error("Historical membership changed during materialization");
+  const edge:LegacyMatterEdge={employee,matter:record.id,member:key,binding:member.binding,source};
+  await store.save(LEGACY_MATTER_EDGE,task.id,edge);
 }
 async function standalone(store:Store,employee:string,task:Task,scope:MatterScope) {
   const title=String(task.title||task.text||"").replace(/\s+/g," ").trim();
@@ -192,7 +207,7 @@ async function currentMaterializedRoot(store:Store,employee:string,owner:string,
 // in that same transaction; an old root's other fields and archived data
 // remain intact. No new-row path or already registered row is regrouped.
 async function materializeLegacyDisplayMatter(store:Store,employee:string,owner:string,task:Task,scope:MatterScope){
- const {HistoryCatalog,legacySourceStamp,legacyDisplayEligible,activeHistory}=await import("./historical-matters");
+ const {HistoryCatalog,legacySourceStamp,legacySourceDigest,legacyDisplayEligible,activeHistory}=await import("./historical-matters");
  const plan=await new HistoryCatalog(store,{employee,owner,user:owner,mine:true}).planLegacyWrite(task,scope);
  if(!plan)return false;
  // SQLite's existing task write transaction owns the writer. MySQL holds
@@ -210,7 +225,7 @@ async function materializeLegacyDisplayMatter(store:Store,employee:string,owner:
   if(plan.matterId||plan.self||!target.matterId)return false;
   const real=await currentMaterializedRoot(store,employee,owner,task,target,scope,plan.path,legacySourceStamp,legacyDisplayEligible);
   if(!real)return false;
-  if(real.existing)task.matterId=real.record.id;else await assign(store,employee,task,real.record);
+  if(real.existing)task.matterId=real.record.id;else {await assign(store,employee,task,real.record);await markLegacyEdge(store,employee,task,legacySourceDigest(task));}
   return true;
  }
  if(plan.matterId){
@@ -223,6 +238,7 @@ async function materializeLegacyDisplayMatter(store:Store,employee:string,owner:
  try{
   await store.transaction(async()=>{
    if(!await attachMatter(store,employee,owner,task,target,scope))throw conflict;
+   await markLegacyEdge(store,employee,task,legacySourceDigest(task));
    if(had)return;
    // Keep all other bytes of the old record's logical content, including
    // original task/source identity, status, versions and attachment refs.
