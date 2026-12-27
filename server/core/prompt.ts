@@ -371,6 +371,7 @@ export function attachDynamic(
   adaptiveOpening = "",
   adaptiveHint = "",
   completionHint?: CompletionAssociationHint,
+  alignmentGuidance?: { text: string; reusable: boolean },
 ): Message[] {
   const { anchors, boundary, anchor, isToolBoundary } = dynamicBoundaryAnchor(messages);
   const live = new Set(anchors.length ? anchors : ["empty"]);
@@ -466,6 +467,17 @@ export function attachDynamic(
   }
   const last = anchors.at(-1) ?? "empty";
   const append = (message: Message) => snapshots.set(last, [...(snapshots.get(last) || []), message]);
+  // A generic alignment rule already sent in the authenticated inherited
+  // prefix remains applicable. Do not tack the same instruction onto
+  // each fresh task input. Scoped intent/updates and an OFF transition are
+  // not reusable; a folded-away guide is sent again. Never read user text
+  // to infer either state.
+  if (alignmentGuidance?.text) {
+    const recent = anchors.flatMap(key => snapshots.get(key) || []).findLast(m => m.name === "requirement_alignment" && m.runtime === "dynamic");
+    const sameBoundary = (snapshots.get(last) || []).findLast(m => m.name === "requirement_alignment" && m.runtime === "dynamic")?.text === alignmentGuidance.text;
+    if (!sameBoundary && !(alignmentGuidance.reusable && recent?.text === alignmentGuidance.text))
+      append({role:"user",name:"requirement_alignment",text:alignmentGuidance.text,runtime:"dynamic"});
+  }
   if (notice) {
     const existing = snapshots.get(last) || [];
     if (!existing.some((m) => m.runtime === "dynamic" && !m.name && m.text === notice)) {

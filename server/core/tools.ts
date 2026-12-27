@@ -28,7 +28,7 @@ import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
-import { latestUserInput, ambiguousRequest, dmDestination, continuesSelectedTopic, continuesPreviousConversation, specificallyContinues, resourceContinuation, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
+import { latestUserInput, ambiguousRequest, dmDestination, continuesSelectedTopic, continuesPreviousConversation, specificallyContinues, resourceContinuation, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, detachLinkedMatter, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
 import { explicitRsiRequest, rsiDirection } from "./rsi";
 import { explicitScheduleEvent } from "./work-intake";
 import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
@@ -3341,7 +3341,11 @@ export class Tools {
           assert(existing.length <= 1, "原消息产生了多项任务，请先确认要独立处理哪一项。");
           const prior = existing[0];
           if (prior && prior.routing && !prior.parentId && !prior.retryOf) {
-            if (!prior.routing.locked) await employee.update(s => keepIndependent(s.tasks, employee.task(s, prior.id)));
+            if (!prior.routing.locked) await employee.update(async s => {
+              const current=employee.task(s,prior.id);
+              await detachLinkedMatter(this.engine.store,employee.employeeId,s.ownerId,s.tasks,current);
+              keepIndependent(s.tasks,current);
+            });
             return {value:{id:prior.id, exists:true, status:prior.status, independent:true, next:"已确认原请求独立处理，未重复执行。"}};
           }
           if (prior && !prior.parentId && !prior.retryOf && !prior.chainId) {
@@ -3715,6 +3719,14 @@ export class Tools {
       !a.parentTaskId && !source?.quote && !source?.taskRefs?.length && !source?.topicTaskId &&
       (!split || item && (original || source)?.text?.includes(item))
       ? { session: this.session.id, seq: (original || source)!.seq!, ...(split && { split: true as const, item }) } : undefined;
+    // A reference as material is not automatically the same matter. Only an
+    // actual current DM continuation (verified by the routing guard) may attach.
+    const explicitMatterTarget=directRequest&&a.action==="add"&&a.parentTaskId&&!source.newTask&&!provisional&&
+      !destination?.independent&&!destination?.conflict&&
+      (topicContinuation||destination?.explicit&&destination.id===a.parentTaskId&&specificallyContinues(source.text||"")||
+        source.taskRefs?.some(r=>r.id===a.parentTaskId&&r.intent))?String(a.parentTaskId):undefined;
+    const matterContext=directRequest&&a.action==="add"&&a.kind==="todo"?{session:this.session.id,seq:source.seq!,
+      ...(explicitMatterTarget&&{attachTaskId:explicitMatterTarget})}:undefined;
     const result = await employee.execute(
       this.session.taskId || "",
       { ...addArgs, ...(a.action === "add" && (!this.session.employeeId || this.session.taskId) ? { cwd: this.session.cwd } : {}) },
@@ -3724,6 +3736,7 @@ export class Tools {
       preview,
       {
         origin: execOrigin,
+        ...(matterContext&&{matterContext}),
         taskTag: original?.taskTag ?? source?.taskTag,
         ...((routing || dmLaunch) && source?.seq && {routing, dmSource:{
           session:this.session.id, seq:original?.seq || source.seq, ...(original && {correction:source.seq}),

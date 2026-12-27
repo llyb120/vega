@@ -4,7 +4,7 @@ import { taskTone } from "./task-status.js";
 import { taskDisplayTitle } from "./conversation.js";
 defineProps({ refs: { type: Array, default: () => [] } });
 const emit = defineEmits(["open", "remove"]);
-const INTENT_LABEL = { follow_up: "继续交付", retry: "分支重做", fork: "开新分支" };
+const INTENT_LABEL = { follow_up: "继续交付", retry: "重新执行", fork: "另开相关任务" };
 </script>
 <template>
   <div v-if="refs.length" class="composer-task-refs" aria-label="引用的任务">

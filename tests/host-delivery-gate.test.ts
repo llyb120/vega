@@ -811,3 +811,41 @@ for(const mode of ["legacy-profile","upgrade-at-read","general"] as const)test("
     assert.match(t.waiting||t.result||"",/执行轮已结束但未验证交付.*已读取版本记录/);
   }finally{await f.close();}
 });
+
+
+for(const mode of ["default","off"] as const)test("alignment and completion association guidance stay independent: "+mode,{timeout:30000},async()=>{
+  const f=await fixture();const quote="release: stable",claim="本地版本为 stable。";let turns=0;
+  try{
+    if(mode==="off")await f.employee.updateProfile(p=>{p.experimentalAlignment=false;});
+    const task=await f.add("读取本地版本记录");
+    f.engine.providers.chat=async(_m,_s,rows,_defs,_sig,_e,_key,_cache,_defer,_scope,scene)=>{
+      assert(!/audit:|delivery-(?:review|preview)/.test(scene||""));
+      const align=rows.filter(r=>r.runtime==="dynamic"&&r.name==="requirement_alignment");
+      const citations=rows.filter(r=>r.runtime==="dynamic"&&r.name==="completion_association_hint");
+      assert.equal(align.length,mode==="default"?1:0);
+      if(mode==="default")assert.match(align[0].text!,/渐进式需求对齐/);
+      if(++turns===1){
+        assert.equal(citations.length,0);
+        return call("lookup","bash",{command:"printf '%s' '"+quote+"'"});
+      }
+      assert.equal(turns,2);
+      assert.equal(citations.length,1);
+      assert.match(citations[0].text!,/同一次 task_complete.coverage/);
+      const source=rows.find(r=>r.role==="tool"&&r.callId==="lookup");
+      assert.ok(source?.seq);
+      assert.ok(rows.indexOf(source)<rows.indexOf(citations[0]));
+      if(mode==="default")assert.ok(rows.indexOf(align[0])<rows.indexOf(source));
+      return call("finish","task_complete",{summary:claim,evidence:"读取了当前记录。",deliverableRefs:[],coverage:[{id:"release",claim,ref:"main#"+source.seq,evidence:quote}]});
+    };
+    const done=await f.run(task.id);
+    assert.equal(done.status,"done",done.waiting||done.result);assert.equal(turns,2);
+    assert.equal(!!(await f.store.session(done.workSession!)).alignmentV1,mode==="default");
+    const v=done.deliveryVersions!.at(-1)!,detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);
+    assert.ok(detail&&"text" in detail&&detail.hostAcceptance);
+    assert.equal(detail.hostAcceptance.coverage?.denominator,null);
+    assert.deepEqual(detail.hostReportCitations?.map(c=>[c.text,c.citationState]),[[claim,"tool_output"]]);
+    const c=detail.hostReportCitations![0],page=await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,"owner",async()=>true);
+    assert.ok(page&&"result" in page);
+    assert.deepEqual(page.reportCitationExcerpts,[{claimId:c.claimId,text:quote}]);
+  }finally{await f.close();}
+});

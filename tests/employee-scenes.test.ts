@@ -43,6 +43,10 @@ async function fixture(activeOwner = true, mainPool: string[] = []) {
   if (activeOwner) await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
   await store.put("config", { model: "p/code", scenes: { lightweight: ["p/light"], coding: ["p/archived"], ...(mainPool.length && {scheduler_main: mainPool}), planner: ["p/light"], verifier: ["p/light"], computer: ["p/vision"] }, provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: Object.fromEntries(["light", "code", "vision", "failed"].map(id => [id, { modalities: { input: id === "vision" ? ["text", "image"] : ["text"] }, limit: { context: 128000, output: 8192 } }])) } } });
   const employee = await engine.employee.for((await engine.employee.create({ name: "Scene employee" }, "owner")).id);
+  // These legacy/new scheduler scene fixtures exercise adviser/tool routing
+  // with alignment explicitly off. Default-on coding and ordinary workers
+  // are independently tested in requirement-alignment.test.ts.
+  await employee.updateProfile(p => { p.experimentalAlignment = false; });
   const add = async (text: string, profile = "lightweight", workKind: "general" | "coding" = profile === "coding" ? "coding" : "general") => {
     const created = await employee.execute("", { action: "add", kind: "todo", text, profile, workKind });
     return employee.task(await employee.state(), created.value.id);

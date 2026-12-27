@@ -91,12 +91,15 @@ function oneLine(el){
   return rects.length>0&&rects.every(r=>Math.abs(mid(r)-mid(rects[0]))<5);
 }
 const observations=[], listRows=[];
-function observe(label){
+async function observe(label){
   const p=pane(), a=article(), card=a.querySelector(".chain-panel");
   check(card, label+": actual task chain missing");
   p.scrollLeft=0;
-  const tree=card.querySelector(".chain-tree,.chain-linear");
-  const nodes=[...card.querySelectorAll(".chain-node-btn,.chain-pill:not(.missing)")];
+  const disclosure=card.querySelector(".timeline-toggle");
+  if(disclosure){check(disclosure.getAttribute("aria-expanded")==="false",label+": additional records should be folded initially");disclosure.click();await turn();}
+  const tree=card.querySelector(".chain-activity-list");
+  const nodes=[...card.querySelectorAll(".chain-item")];
+  check(nodes.length===all.filter(t=>t.chainId===all.find(t=>t.id===a.dataset.taskId).chainId).length,label+": expanded list lost tasks");
   const titles=nodes.map(el=>el.querySelector(".title"));
   const metadata=nodes.flatMap(el=>[...el.querySelectorAll(".state,time,.seq,.edge-badge,.branch-label")].map(x=>({inside:within(x,el),width:bounds(x).width})));
   const header=card.querySelector(".chain-head");
@@ -107,10 +110,10 @@ function observe(label){
     cardRight:Math.round(bounds(card).right), nodeWidths:nodes.map(el=>Math.round(bounds(el).width)),
     nodesInside:nodes.every(n=>within(n,card)), metadataInside:metadata.every(m=>m.inside&&m.width>0),
     titleVisible:titles.every(t=>t&&bounds(t).width>0&&bounds(t).height>0),
-    titleWrap:titles.every(t=>t.scrollWidth<=t.clientWidth+1&&t.scrollHeight<=t.clientHeight+1),
-    headerWrap:[...header.querySelectorAll(".chain-unified-name")].every(t=>t.scrollWidth<=t.clientWidth+1),
+    titleWrap:titles.every(t=>t.scrollWidth<=t.clientWidth+1&&t.closest("button").title===t.textContent.trim()),
+    headerWrap:[...card.querySelectorAll(".chain-unified-name")].every(t=>t.scrollWidth<=t.clientWidth+1&&t.title===t.textContent.trim()),
     headerInside:[...header.querySelectorAll("strong,button,.chain-head > span")].every(el=>within(el,card)),
-    pageWidth:document.documentElement.scrollWidth, activeNode:card.querySelector(".chain-row.active .chain-node-btn,.chain-pill.active")?.textContent.trim(),
+    pageWidth:document.documentElement.scrollWidth, activeNode:card.querySelector(".chain-item[aria-current=true]")?.textContent.trim(),
     table:[...a.querySelectorAll(".markdown-table")].map(x=>({inside:within(x,a),scroll:x.scrollWidth>x.clientWidth})),
     code:[...a.querySelectorAll(".code-block pre")].map(x=>({inside:within(x,a),scroll:x.scrollWidth>x.clientWidth})),
   };
@@ -244,21 +247,21 @@ async function checkFiltersAndNavigation() {
 (async()=>{
   if (innerWidth === 390) document.documentElement.dataset.theme = "ink-dark";
   await turn();
-  await openFromList("active");observe("branched active");
+  await openFromList("active");await observe("branched active");
   const rename=button(article(),"改名");check(rename,"chain rename missing");rename.click();await turn();
   const renameForm=article().querySelector(".chain-rename-form");
   check(renameForm&&[...renameForm.querySelectorAll("input,button")].every(el=>within(el,article().querySelector(".chain-panel"))),"rename form overflows chain panel");
   button(renameForm,"取消").click();await turn();
-  const first=article().querySelector(".chain-node-btn[title]");
+  const first=article().querySelector('[data-chain-task-id="root"]');
   check(first?.textContent.includes("首次调查"),"root task absent from tree");
   first.click();await turn();check(article()?.dataset.taskId==="root","tree click did not select exact original task");
-  observe("branched original");
-  const retry=button(article(),"分支重做");check(retry,"stopped task retry removed");retry.click();await turn();
+  await observe("branched original");
+  const retry=button(article(),"重新执行");check(retry,"stopped task retry removed");retry.click();await turn();
   check(quotes.at(-1)?.task.id==="root"&&quotes.at(-1)?.intent==="retry","wrong retry task");
-  await openFromList("deep-18");observe("deep branch");
+  await openFromList("deep-18");await observe("deep branch");
   const record=button(article(),"执行记录");check(record,"execution record button unavailable");record.click();await turn();
   check(inspected.at(-1)==="work-deep-18","wrong exact execution record");
-  await openFromList("linear-2");observe("linear chain");
+  await openFromList("linear-2");await observe("linear chain");
   const quote=button(article(),"引用");check(quote,"quote button missing");quote.click();await turn();
   check(quotes.at(-1)?.task.id==="linear-2","wrong exact quote task");
   // At desktop viewport width the separate work-panel may still be a narrow
@@ -278,7 +281,7 @@ async function checkFiltersAndNavigation() {
   })});
   workApp.use(vaporInteropPlugin);workApp.mount("#app");await turn();
   check(article()?.dataset.taskId==="deep-18","work panel did not open exact task");
-  observe("narrow work panel");
+  await observe("narrow work panel");
   const close=document.querySelector('.work-panel button[aria-label="关闭任务详情"]');check(close,"work panel close missing");close.click();await turn();
   if (innerWidth < 768 || innerWidth < 1024 && innerHeight <= 500) {
     const filters=document.querySelector(".work-filters");

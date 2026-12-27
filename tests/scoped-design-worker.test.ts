@@ -57,9 +57,11 @@ test("Employee: real background check is host evidence separate from verifier; g
       assert.ok(++n<18,"worker stuck");
       const c=(name:string,args:Record<string,unknown>)=>({role:"assistant" as const,model:model.selection,calls:[{id:name+n,name,arguments:args}]});
       const launched=rows.some(r=>r.name==="bash" && !r.error);
+      if(!launched && !rows.some(r=>r.name==="read" && !r.error))return c("read",{path:join(dir,"route.js")});
+      if(!launched && !rows.some(r=>r.name==="task_progress" && !r.error))return c("task_progress",{message:"Initial implementation observed; now verify actual behavior.",alignment:{goal:"Check route against design",acceptance:"Verify current implementation design and real behavior",counterexample:"Passing tests conceal a parallel implementation"}});
       if(!launched)return c("bash",{command:'cd "'+dir+'/./" && node --test tiny.test.mjs',background:true});
       if(!rows.some(r=>r.backgroundJobs?.length || r.text?.includes("[后台命令交付]") || r.text?.includes("[后台结果]")))return {role:"assistant",text:"Waiting for the running check."};
-      if(!rows.some(r=>r.name==="read" && !r.error))return c("read",{path:join(dir,"route.js")});
+      if(rows.filter(r=>r.name==="read" && !r.error).length<2)return c("read",{path:join(dir,"route.js")});
       if(rows.filter(r=>r.name==="bash" && !r.error).length===1)return c("bash",{command:"git rev-parse HEAD^{tree}; echo 900 passed; cat route.js 2>/dev/null || true"});
       return c("task_complete",{summary:"Partial delivery: passing behavior but implementation differs.",evidence:"Actual source read and background test.",
         ...(verified && {caveats:[note]})});
@@ -70,6 +72,8 @@ test("Employee: real background check is host evidence separate from verifier; g
     assert.equal(task.status,"done",JSON.stringify(log.map(r=>[r.role,r.name,r.commandReceipt,r.backgroundJobs,r.text?.slice(0,200)])));
     assert.equal(await readFile(join(dir,"ran"),"utf8"),"yes");assert.equal(verified,1);assert.equal(audited,0);
     const root=await store.session(task.workSession);
+    assert.equal(root.alignmentV1,true);
+    assert.equal(task.requirementHistory?.at(-1)?.goal,"Check route against design");
     const checks=(await designEvidence(store,root,log,new Redactor(),undefined,{includeUiMutations:true})).proofs.filter(p=>p.kind==="verification");
     const check=checks.find(p=>p.subject.includes("node --test")&&/job \d+ exit=0/.test(p.detail));
     assert.ok(check,"typed current-workspace background check must remain available to the host");

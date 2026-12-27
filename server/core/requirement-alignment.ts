@@ -4,6 +4,8 @@ import type { EmployeeProfile, Task } from "./employee";
 import type { Message, Session, Store } from "./store";
 import { modelHistoryMessage, modelHistoryRows } from "./retired-task-history";
 import { assert, clip, type Obj } from "./util";
+import { alignmentEnabled } from "../../shared/requirement-alignment";
+export { alignmentEnabled };
 
 // A model interpretation is a versioned projection, never authority, evidence or a change
 // to Task.revision. Only real user input can supersede that revision.
@@ -24,9 +26,6 @@ export type RequirementVersion = Understanding & {
   question?: string;
 };
 
-export function alignmentEnabled(profile?: Pick<EmployeeProfile, "experimentalAlignment">) {
-  return profile?.experimentalAlignment === true;
-}
 export function requirementView<T extends Obj>(task: T, enabled: boolean, compact = false): T {
   if (!task.requirementHistory?.length) return task;
   if (enabled && !compact) return task;

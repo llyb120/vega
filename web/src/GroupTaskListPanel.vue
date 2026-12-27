@@ -13,9 +13,10 @@ import {
   isWaitingTask,
 } from "./task-status";
 import { taskDisplayTitle } from "./conversation.js";
-import { chainEdgeLabel, groupTasksByChain } from "../../shared/task-chain";
+import { activityNodes } from "./task-activity.js";
+import { groupTasksByChain } from "../../shared/task-chain";
 
-// Traditional group 工作面板 (pre-territory-map list & task-chain tree view).
+// Traditional group 工作面板 with flat related execution records.
 const props = defineProps({
   members: { type: Array, default: () => [] },
   loading: Boolean,
@@ -66,11 +67,6 @@ function toggleChain(chainId, current) {
   toggledChains.value = next;
 }
 
-const edgeText = (node) => {
-  const label = chainEdgeLabel(node.edgeKind);
-  if (!label) return "";
-  return node.retryOfSeq ? `${label} #${node.retryOfSeq}` : label;
-};
 
 function open(member, task) {
   emit("select-task", { employeeId: member.id, taskId: task.id, title: taskDisplayTitle(task) });
@@ -144,24 +140,17 @@ function open(member, task) {
                   <strong>{{ group.chainTitle || taskDisplayTitle(group.headTask) }}</strong>
                 </span>
                 <span class="chain-head-meta">
-                  <span class="chain-pill-tag">任务链 · {{ group.count }} 节点<template v-if="group.branched"> · {{ group.branchCount }} 分支</template></span>
+                  <span class="chain-pill-tag">相关执行 · {{ group.count }} 条</span>
                   <Icon :name="isExpanded(group) ? 'down' : 'right'" :size="13" />
                 </span>
               </button>
               <div v-if="isExpanded(group)" class="group-chain-nodes">
-                <div v-for="node in group.nodes" :key="node.id" class="chain-node-row" :class="{ cancelled: node.task?.status === 'cancelled', missing: node.missing }">
-                  <span v-if="node.depth > 0" class="chain-indent" aria-hidden="true">
-                    <span v-for="(openGuide, gi) in node.guides" :key="gi" class="guide" :class="{ open: openGuide }"></span>
-                    <span class="branch-join" :class="{ last: node.isLast }"></span>
-                  </span>
-                  <button v-if="!node.missing" type="button" class="chain-node-item" :data-task-id="node.id" :title="node.task.text" @click="open(member, node.task)">
+                <div v-for="node in activityNodes(group.nodes)" :key="node.id" class="chain-node-row" :class="{ cancelled: node.task?.status === 'cancelled' }">
+                  <button type="button" class="chain-node-item" :data-task-id="node.id" :title="node.task.text" @click="open(member, node.task)">
                     <span :class="['state-dot', taskTone(node.task.status)]" aria-hidden="true"></span>
-                    <span v-if="node.task.chainSeq" class="chain-seq">#{{ node.task.chainSeq }}</span>
-                    <span v-if="edgeText(node)" class="chain-edge" :class="node.edgeKind">{{ edgeText(node) }}</span>
                     <span class="chain-node-title">{{ taskDisplayTitle(node.task) }}</span>
                     <span class="chain-node-status">{{ taskLabel(node.task.status) }}</span>
                   </button>
-                  <span v-else class="chain-missing-node">已删除的前置任务</span>
                 </div>
               </div>
             </div>
@@ -527,51 +516,6 @@ function open(member, task) {
 .chain-node-row.cancelled .chain-node-item {
   opacity: 0.66;
 }
-/* Match the task tab and work panel: deep decorative guides can shrink. */
-.chain-indent {
-  display: flex;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: min(26%, 140px);
-}
-.guide {
-  position: relative;
-  flex: 0 1 14px;
-  width: 14px;
-  min-width: 0;
-}
-.guide.open::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 50%;
-  border-left: 1.5px solid var(--border-strong);
-}
-.branch-join {
-  position: relative;
-  flex: none;
-  width: 14px;
-}
-.branch-join::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 6px;
-  border-left: 1.5px solid var(--border-strong);
-}
-.branch-join.last::before {
-  bottom: 50%;
-}
-.branch-join::after {
-  content: "";
-  position: absolute;
-  top: 50%;
-  left: 6px;
-  right: 2px;
-  border-top: 1.5px solid var(--border-strong);
-}
 .chain-node-item {
   display: flex;
   align-items: center;
@@ -593,30 +537,6 @@ function open(member, task) {
   background: var(--surface-2);
   color: var(--text);
 }
-.chain-seq {
-  flex: none;
-  color: var(--muted);
-  font-size: 11px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-.chain-edge {
-  flex: none;
-  padding: 0 4px;
-  border-radius: 4px;
-  background: var(--surface-3);
-  color: var(--text-2);
-  font-size: 10px;
-  font-weight: 500;
-}
-.chain-edge.follow_up {
-  background: var(--accent-soft);
-  color: var(--accent-text);
-}
-.chain-edge.retry {
-  background: var(--warn-soft);
-  color: var(--warn);
-}
 .chain-node-title {
   flex: 1;
   min-width: 0;
@@ -628,12 +548,6 @@ function open(member, task) {
   flex: none;
   color: var(--muted);
   font-size: 11px;
-}
-.chain-missing-node {
-  padding: 4px 6px;
-  color: var(--muted);
-  font-size: 11px;
-  font-style: italic;
 }
 .state-dot.info { background: var(--accent); }
 .state-dot.warn { background: var(--warn); }

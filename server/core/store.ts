@@ -9,6 +9,7 @@ import { Files } from "./files";
 import type { FileRef } from "./attachments";
 import type { PreviewRef } from "./previews";
 import { promptRoute } from "./prompt-route";
+import { removeMatterMembership } from "./matters";
 import { assert, id, type Obj } from "./util";
 import { quoteOf, type ChatAuthor, type ChatQuote, type ChatTaskRef } from "../../shared/chat-quote";
 import type { RequestUsage, UsageCounts, UsageScope } from "./request-usage";
@@ -1683,6 +1684,8 @@ export class Store {
     // Delete it with the task row; historical published reports/diagnostics
     // have independent storage and must not be swept here.
     await this.transaction(async()=>{
+      const existing=await this.employeeTask(id);
+      if(existing)await removeMatterMembership(this,existing.employee,existing.task);
       await this.run("DELETE FROM objects WHERE kind=?",taskRequirementKind(id));
       await this.run("DELETE FROM employee_tasks WHERE id=?",id);
     });

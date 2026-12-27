@@ -672,7 +672,7 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
   const fields = [
     "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "attentionSeq", "waitingNoticeId", "partialReviewRequired",
     "partialDelivery", "partialOfferVersion", "unverifiedDraftVersion", "deliveryQuality", "deliveryReviewStatus", "deliveryReviewReason", "hostAcceptance", "caveats", "progress", "plan", "result",
-    "completion", "summary", "checkpoint", "error", "deliverableFiles", "deliverable", "preview", "artifactReviews", "chainId",
+    "completion", "summary", "checkpoint", "error", "deliverableFiles", "deliverable", "preview", "artifactReviews", "matterId", "chainId",
     "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle", "schedule", "scheduleTemplateId", "runSeq", "silent",
     "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats", "deliveryVersions", "interimDelivery", "stepOutputCount",
     "continuousDelivery", "hasReviewDraft", "reportOmitted", "artifactVersion", "requirement", "requirementAlignment", "creatorId", "creatorName", "tag", "tagCreatedAt", "tagOrder",
@@ -717,7 +717,7 @@ export function historyScheduleStats(stats:Record<string,any>|undefined) {
   return Object.fromEntries(keys.filter(k=>typeof stats[k]==="number"||typeof stats[k]==="string"||typeof stats[k]==="boolean").map(k=>[k,stats[k]]));
 }
 export function historyStatus(summary:Record<string,any>):Record<string,any> {
-  const keys=["id","title","status","sealedFrom","chainId","parentId","businessParentId","edgeKind","retryOf","chainSeq","branchLabel","chainTitle",
+  const keys=["id","title","status","sealedFrom","matterId","chainId","parentId","businessParentId","edgeKind","retryOf","chainSeq","branchLabel","chainTitle",
     "isScheduleTemplate","scheduleRepeat","scheduleTemplateId","runSeq","silent","delivered","deliveryQuality","templateTitle","createdAt","nextAt","finishedAt","nextScheduledFireAt"];
   return {...Object.fromEntries(keys.filter(k=>summary[k]!==undefined).map(k=>[k,summary[k]])),
     ...(summary.title===undefined&&summary.excerpt&&{title:summary.excerpt}),

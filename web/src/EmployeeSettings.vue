@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import PrincipleEditor from "./PrincipleEditor.vue";
 import { mergePrinciples, principleItems, principleIssue, samePrinciples } from "../../shared/work-principles";
 import Icon from "./Icon.vue";
+import { alignmentEnabled } from "../../shared/requirement-alignment";
 import EmployeeAvatarPicker from "./EmployeeAvatarPicker.vue";
 import {
   DEFAULT_SLEEP_SCHEDULE,
@@ -23,7 +24,6 @@ const props = defineProps({
 const emit = defineEmits(["save", "toggle-rsi", "toggle-sleep", "save-sleep-schedule", "copy", "delete", "reset", "avatar", "cancel", "dirty"]);
 
 const experimentalAlignment = ref(false);
-const alignmentEnabled = (emp) => emp?.experimentalAlignment === true;
 let lastSyncedAlignment = false;
 const draftName = ref("");
 let lastSyncedName = "";
@@ -297,7 +297,7 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
             </div>
           </div>
           <div class="alignment-choice">
-            <label><input type="checkbox" v-model="experimentalAlignment" :disabled="saving" /> 渐进式需求对齐 <span>实验功能</span></label>
+            <label><input type="checkbox" v-model="experimentalAlignment" :disabled="saving" /> 渐进式需求对齐 <span>默认开启</span></label>
             <p class="hint">复杂任务会先说明目标和验收方式，遇到关键分歧再提问。可在任务详情查看各版理解，随时纠正方向。</p>
             <p class="hint">开启后适用于新建的普通任务。关闭后，从下一轮起停用，已发送的消息会保留。</p>
           </div>
