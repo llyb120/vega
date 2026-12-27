@@ -33,6 +33,11 @@ const nativeFamilyFor=(e:string,task:Task,scope:Scope,kind:Source["kind"],frame?
 export const historicalStepId=(s:any)=>legal(s.at)&&typeof s.session==="string"&&!!s.session&&typeof s.fingerprint==="string"&&!!s.fingerprint?
  digest([s.session,s.generation??null,s.at,s.ref??null,s.fingerprint,s.revisionFamily??null]):undefined;
 function key(p:Pick<ArchivePointer,"at"|"seq"|"task"|"kind"|"src"|"rank">){return order(p.at)+":"+order(p.seq)+":archive:"+order(p.rank)+":"+digest([p.task,p.kind,p.src]);}
+// The existing read-only historical report locator can enter this exact
+// index; constructing a key does not create a pointer or grant access.
+export function archiveArtifactReportKey(task:string,seq:number,v:{at:number;number:number;id:string}){
+ return legal(seq)&&legal(v.at)&&legal(v.number)?key({task,seq,at:v.at,rank:v.number,src:v.id,kind:"report"}):undefined;
+}
 function validPointer(k:string,p:any):p is ArchivePointer{
  return keyPattern.test(k)&&p&&legal(p.at)&&legal(p.seq)&&legal(p.rank)&&legal(p.ordinal)&&typeof p.task==="string"&&typeof p.src==="string"&&
   typeof p.anchor==="string"&&typeof p.scope==="string"&&typeof p.owner==="string"&&typeof p.identity==="string"&&
@@ -53,6 +58,7 @@ async function sources(store:Store,e:string,owner:string,t:Task,scope:Scope,cuto
  const snaps=await store.matterReportRefs(vs.map(v=>v.id));
  for(const v of vs){
   const s=snaps.get(v.id);if(!s||s.employee!==e||s.task!==t.id||s.owner!==scope.owner||s.groupId||s.frame!==v.revisionFamily||!s.session)continue;
+  if((s.savedMatter!==undefined||s.savedMember!==undefined)&&(s.savedMatter!==scope.entry.id||s.savedMember!==scope.binding))continue;
   const original=await store.one("SELECT employee,task,owner FROM sessions WHERE id=?",s.session);
   if(original?.employee!==e||original.task!==t.id||original.owner!==owner)continue;
   const c=await retiredContext(store,s.session);if(c?.whole||c?.generation!==s.generation)continue;
@@ -75,6 +81,56 @@ async function sources(store:Store,e:string,owner:string,t:Task,scope:Scope,cuto
   out.push({source:{kind:"step",src,at:s.at,rank:s.ref,family:familyFor(e,t.id,scope,"step",frame),identity:digest([src,s.text,s.files??null,s.preview??null]),sourceReleased:!!release},frame,step:s});
  }
  return out;
+}
+/** The one-time archive index cannot cover saves made after its cutoff.
+ * Read only the original versions of the exact current registered task,
+ * and only when the original immutable save witnessed this member/frame.
+ * This is an owner-only locator, not an index writer or publication. */
+export async function savedMatterReportFamily(store:Store,e:string,owner:string,matter:string,taskId:string,options:{around:string;nativeFamily?:string;exact?:string;version?:string}){
+ const catalog=new HistoryCatalog(store,{employee:e,owner,user:owner,mine:true});
+ const [scope,got,row]=await Promise.all([catalog.archiveArtifactScope(taskId),store.matterTasksByIds([taskId],["report"]),store.one("SELECT seq FROM employee_tasks WHERE employee=? AND id=?",e,taskId)]);
+ const t=got.get(taskId)?.employee===e?got.get(taskId)!.task as Task:undefined,seq=Number(row?.seq);
+ if(!t||t.id!==taskId||t.matterId!==matter||scope?.entry.id!==matter||!scope.binding||!legal(seq)||deliveryOwnerBinding(t.owner?.token)!==scope.owner)return;
+ const sourceVersion=options.version?t.deliveryVersions?.find(v=>v.id===options.version):undefined;
+ if(options.version&&!sourceVersion||!options.nativeFamily&&!options.exact&&!options.version)return;
+ const eligible=(t.deliveryVersions||[]).flatMap(v=>{
+  const k=archiveArtifactReportKey(taskId,seq,v),frame=v.revisionFamily;
+  return k&&frame&&!v.ownerOnly&&isFinalDeliveryVersionStatus(v.status)&&(!options.nativeFamily||nativeFamilyFor(e,t,scope,"report",frame)===options.nativeFamily)&&
+    (!sourceVersion||sourceVersion.revisionFamily===frame)?[{v,k,frame}]:[];
+ });
+ const exactSource=options.exact?eligible.find(x=>x.k===options.exact):undefined;
+ if(options.exact&&!exactSource)return;
+ const frame=exactSource?.frame||sourceVersion?.revisionFamily||eligible[0]?.frame;
+ const nativeFamily=frame&&nativeFamilyFor(e,t,scope,"report",frame),archiveFamily=frame&&archiveFamilyFor(e,taskId,scope,"report",frame);
+ if(!nativeFamily||!archiveFamily||options.nativeFamily&&nativeFamily!==options.nativeFamily)return;
+ const candidates=eligible.filter(x=>x.frame===frame).sort((a,b)=>a.k<b.k?-1:a.k>b.k?1:0);
+ const sessions=new Map<string,Promise<boolean>>();
+ // Only bounded snapshot-header/release batches for nearest neighbors.
+ // The original task's metadata is enough to seek their ordering; do not
+ // read whole reports, transcripts, or all headers in a long family.
+ async function firstValid(rows:typeof candidates):Promise<ArchiveArtifactCard|undefined>{
+  for(let i=0;i<rows.length;i+=16){
+   const batch=rows.slice(i,i+16),ids=batch.map(x=>x.v.id);
+   const [snaps,releases]=await Promise.all([store.matterReportRefs(ids),store.objectsByIds("matter-report-release",ids)]);
+   for(const x of batch){
+    const {v,k,frame}=x,snap=snaps.get(v.id);
+    if(releases.has(v.id)||!snap?.session||snap.employee!==e||snap.task!==taskId||snap.owner!==scope!.owner||snap.groupId||snap.frame!==frame||
+      snap.savedMatter!==matter||snap.savedMember!==scope!.binding)continue;
+    const sessionKey=JSON.stringify([snap.session,snap.generation]);
+    if(!sessions.has(sessionKey))sessions.set(sessionKey,(async()=>{
+     const [original,cut]=await Promise.all([store.one("SELECT employee,task,owner FROM sessions WHERE id=?",snap.session),retiredContext(store,snap.session)]);
+     return original?.employee===e&&original.task===taskId&&original.owner===owner&&!cut?.whole&&cut?.generation===snap.generation;
+    })());
+    if(!await sessions.get(sessionKey))continue;
+    return {key:k,kind:"report",title:"归档报告",archived:true,current:false,at:v.at,task:taskId,version:v.id,matter:{id:matter,anchor:scope!.entry.anchor,title:scope!.entry.title},taskTitle:scope!.taskTitle};
+   }
+  }
+ }
+ const exact=exactSource?await firstValid([exactSource]):undefined;
+ if(options.exact&&!exact)return;
+ const [older,newer]=await Promise.all([firstValid(candidates.filter(x=>x.k<options.around).reverse()),firstValid(candidates.filter(x=>x.k>options.around))]);
+ const cards=[older,newer].filter((c):c is ArchiveArtifactCard=>!!c);
+ return {cards,exact,nativeFamily,archiveFamily};
 }
 export async function archiveWatermark(store:Store,e:string){return Number(await store.object("bot-archive-water",e))||0;}
 async function savePointer(store:Store,e:string,k:string,p:ArchivePointer){

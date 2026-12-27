@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import { safeFileName } from "./attachments";
 import { partialDigest, partialFileDigest } from "./partial-delivery";
 import { retiredContext, deliveryOwnerBinding, RETIRED_TASK_HISTORY } from "./retired-task-history";
+import { fitsTask, memberKey, scopeKey, type MatterRecord, type MatterMember } from "./matters";
 import { id, zipAsync } from "./util";
 import { isUtf8 } from "node:buffer";
 import { sanitizeUserFacingPhaseAuditText } from "../../shared/phase-audit-display";
@@ -64,6 +65,10 @@ type Snapshot = {
   session: string;
   generation?: string;
   frame?: string;
+  /** Read-only historical navigation witness; not a release or source proof.
+   * Captured once, under the actual writer lock, never reconstructed on GET. */
+  savedMatter?: string;
+  savedMember?: string;
   body?: string;
   requestKey?: string;
   preview?: { index:number; title:string;entry:string; members:{path:string;digest:string;size:number}[] };
@@ -316,8 +321,19 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
   if (last?.status === "reviewing") last.status = "unavailable";
   const verificationVideos=attachments?.files.flatMap((f,index)=>f.verificationMedia?[{index,sourceUrl:f.verificationMedia.sourceUrl,digest:f.verificationMedia.digest,size:f.verificationMedia.size}]:[]);
   const version: DeliveryVersion = { ...(verificationVideos?.length&&{verificationVideos}), id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status, ...(body!==undefined&&{bodyChars:Array.from(body).length,revisionFamily:frame}), ...(skippedBySetting && { reviewSkipped: true }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), ...(ownerOnly&&{ownerOnly}), ...(hostProof&&{hostAcceptance:hostProof.acceptance}) };
+  let savedScope:{savedMatter:string;savedMember:string}|undefined;
+  if(body!==undefined&&task.matterId&&!task.group&&!task.rsi&&!task.silent&&!task.schedule&&!task.scheduleTemplateId&&!task.spawnedFromScheduleTemplateId&&!task.dutyId&&!task.fromDuty){
+    const owner=await store.archiveOwnerId(["employees",employee]);
+    const [record,member]=await Promise.all([
+      store.object<MatterRecord>("matter:"+employee,task.matterId),
+      store.object<MatterMember>("matter-members:"+employee+":"+task.matterId,memberKey(task))
+    ]);
+    if(owner&&record?.id===task.matterId&&fitsTask(record,employee,owner,task)&&member?.taskId===task.id&&
+      member.scopeKey===scopeKey(record.scope)&&/^mb[0-9a-f]{32}$/.test(member.binding||""))
+      savedScope={savedMatter:record.id,savedMember:member.binding!};
+  }
   await store.save(KIND, version.id, {
-    launchPublication,employee, task: task.id, owner: deliveryOwnerBinding(task.owner?.token), group: task.group?.groupId,
+    launchPublication,...savedScope,employee, task: task.id, owner: deliveryOwnerBinding(task.owner?.token), group: task.group?.groupId,
     session, generation: cut?.generation, frame, ...(reportBodySource&&{reportBodySource}), ...(reportCaveats&&{reportCaveats}), ...(body!==undefined&&{body}), ...(attachments?.requestKey&&{requestKey:attachments.requestKey}), ...(attachments?.previewManifest&&{preview:attachments.previewManifest}), ...(draftKey && { draftKey }), ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }), ...(hostProof&&{hostProof}), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), text, ...(attachments?.files.length && { files: attachments.files }),
   } satisfies Snapshot);
   if (attachments?.files.length) store.afterCommit(() => attachments.committed());

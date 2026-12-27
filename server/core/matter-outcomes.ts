@@ -16,9 +16,9 @@ import {exactTaskPreview} from "./previews";
 import { stepOutputTitle } from "../../shared/step-output.js";
 import { plainReportStatementUnits, exactReportStatementUnit } from "../../web/src/markdown.js";
 import { isDeliveryStatusOnly } from "../../shared/task-delivery.js";
-import {indexBotArtifact,validNativeArtifact,nativeArtifactIdentity,readArtifactCeiling,artifactCursor,readArtifactPointers,artifactIndexing,exactArtifactPointer,artifactNeighborRange,validArtifactKey,nativeArtifactFamilyHead,InvalidArtifactCursor,type NativeArtifactRef,type IndexedArtifactPointer} from "./bot-artifact-index";
+import {artifactKey,indexBotArtifact,validNativeArtifact,nativeArtifactIdentity,readArtifactCeiling,artifactCursor,readArtifactPointers,artifactIndexing,exactArtifactPointer,artifactNeighborRange,validArtifactKey,nativeArtifactFamilyHead,InvalidArtifactCursor,type NativeArtifactRef,type IndexedArtifactPointer} from "./bot-artifact-index";
 
-import {archiveWatermark,archiveIndexing,readArchivePointers,exactArchivePointer,archiveNeighborRange,archiveFamilyFor,historicalStepId,projectArchivePointers,validArchiveArtifactKey,type ArchiveArtifactCard} from "./bot-artifact-archive";
+import {savedMatterReportFamily,archiveArtifactReportKey,archiveWatermark,archiveIndexing,readArchivePointers,exactArchivePointer,archiveNeighborRange,archiveFamilyFor,historicalStepId,projectArchivePointers,validArchiveArtifactKey,type ArchiveArtifactCard} from "./bot-artifact-archive";
 
 type Kind="step"|"report"|"intent"|"decision"|"clarification";
 export type Lane="outcomes"|"intents"|"timeline";
@@ -182,7 +182,7 @@ export async function indexMatterReport(store:Store,e:string,owner:string,t:Task
 }
 
 export type ReadView={user:string;mine:boolean;writable:boolean;alignment:boolean;share?:BotShare;grant?:string};
-type Card={key:string;at:number;kind:Kind|"history_edge"|"archive_report";title:string;text?:string;detail?:string;older?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;previewUnavailable?:true;urls?:{name:string;url:string}[]};
+type Card={key:string;at:number;kind:Kind|"history_edge"|"archive_report"|"archive_step";title:string;text?:string;detail?:string;older?:string;newer?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;previewUnavailable?:true;urls?:{name:string;url:string}[]};
 function publicCard(card:Card){
  if(card.kind!=="intent")return card;
  const {task:_,...safe}=card;return safe;
@@ -537,6 +537,89 @@ export async function matterDirectoryProgress(store:Store,employee:string,owner:
 }
 const newestFirst=(a:{key:string},b:{key:string})=>a.key===b.key?0:a.key>b.key?-1:1;
 const timelineKey=(v:string)=>validKey(v)||projectedIntentKeyPattern.test(v)||projectedArchiveKeyPattern.test(v);
+// A second exact locator is needed only for a saved original indexed by
+// the existing owner-only artifact archive. It is deliberately not a page
+// cursor, and its live matter/owner/member permission is rechecked by the
+// same artifact source projector before a card is returned.
+function matterRevisionKey(matterId:string,k?:string){
+ if(!k)return;
+ if(validArtifactKey(k)&&k.endsWith(":"+matterId))return k.slice(0,33);
+ if(validArchiveArtifactKey(k))return k;
+}
+function applyMatterNeighbors(card:Card,matterId:string,source:{older?:string;newer?:string}){
+ delete card.older;delete card.newer;
+ const older=matterRevisionKey(matterId,source.older),newer=matterRevisionKey(matterId,source.newer);
+ if(older)card.older=older;if(newer)card.newer=newer;
+}
+async function exactMatterArtifact(store:Store,e:string,owner:string,view:ReadView,matterId:string,k:string){
+ const result=await readBotArtifactFeed(store,e,owner,view,1,undefined,k,matterId);
+ return result&&"card" in result?result.card:undefined;
+}
+/** Merge genuine accessible neighbors using the SAME stable global key
+ * comparison as the artifact resolver, then emit exact per-matter keys. */
+function mergeMatterNeighbors(card:Card,matterId:string,origin:string,keys:(string|undefined)[]){
+ const global=(k?:string)=>!k?undefined:validArchiveArtifactKey(k)||validArtifactKey(k)?k:validKey(k)?artifactKey(matterId,k):undefined;
+ const center=global(origin);if(!center)return;
+ for(const k of keys){
+  const candidate=global(k),local=candidate&&matterRevisionKey(matterId,candidate);
+  if(!candidate||!local||candidate===center)continue;
+  const dir=candidate<center?"older":"newer",old=global(card[dir]);
+  if(!old||(dir==="older"?candidate>old:candidate<old))card[dir]=local;
+ }
+}
+async function currentNativeReportFamily(store:Store,e:string,matter:MatterRecord,view:ReadView,family:string){
+ const stream=kindFor(matter,"outcomes"),head=await store.object<string>(stream+":family",family);
+ const r=head&&await store.object<EventRef>(stream,head);
+ if(!head||!r||r.family!==family||r.kind!=="report")return;
+ if((await project(store,e,matter,view,[{id:head,ref:r}],false,true))[0])return r;
+ // A pruned head does not invalidate another still-authorized genuine
+ // release in the same incarnation (e.g. an old exact timeline cursor).
+ const older=await nativeMatterNeighbor(store,e,matter,view,r,head,"older");
+ return older?await store.object<EventRef>(stream,older.key):undefined;
+}
+async function indexedMatterArchiveNeighbor(store:Store,e:string,owner:string,family:string,nativeFamily:string,direction:"older"|"newer",origin:string){
+ let tail=origin;
+ for(;;){
+  const p=await archiveNeighborRange(store,e,family,direction,tail);
+  const visible=(await projectArchivePointers(store,e,owner,p.refs)).filter(x=>!x.sourceReleased&&x.nativeFamily===nativeFamily);
+  if(visible[0])return visible[0].card.key;
+  if(!p.more||p.frontier===tail)return;tail=p.frontier;
+ }
+}
+async function nativeMatterNeighbor(store:Store,e:string,matter:MatterRecord,view:ReadView,head:EventRef,k:string,direction:"older"|"newer",grant?:RsiMatterGrant,water=Infinity){
+ if(!head.family)return;
+ const stream=kindFor(matter,"outcomes"),chain="matter-family:"+head.family,older=direction==="older";
+ let first=true,tail=validArchiveArtifactKey(k)?k.slice(0,33):k;
+ for(;;){
+  // Full native and archive global locators share the same ordering.
+  // On an identical time/sequence prefix 'archive' sorts before 'mt'.
+  const inclusive=first&&!older&&validArchiveArtifactKey(k);first=false;
+  const rows=await store.all("SELECT id FROM objects WHERE kind=? AND id"+(older?"<? ORDER BY id DESC":inclusive?">=? ORDER BY id ASC":">? ORDER BY id ASC")+" LIMIT 16",chain,tail);
+  const refs=await store.objectsByIds<EventRef>(stream,rows.map(r=>r.id));
+  const eligible=rows.flatMap(row=>{const r=refs.get(row.id);return r&&r.family===head.family&&r.kind===head.kind&&r.task===head.task&&r.member===head.member&&r.binding===head.binding&&r.rsiGrant===head.rsiGrant&&r.seq<=water?[{id:row.id,ref:r}]:[];});
+  const cards=await project(store,e,matter,view,eligible,false,true,grant);
+  if(cards[0])return cards[0];
+  if(rows.length<16||rows.at(-1)?.id===tail)return;tail=rows.at(-1)!.id;
+ }
+}
+/** A saved archive head may follow the current genuine publication in
+ * clock order, but it must not occupy a second main slot. Only compare
+ * current bound native families, and only as of the rail's existing water. */
+async function hiddenArchiveFamilies(store:Store,e:string,matter:MatterRecord,view:ReadView,families:string[],ceiling:number,grant?:RsiMatterGrant){
+ const stream=kindFor(matter,"outcomes"),heads=await store.objectsByIds<string>(stream+":family",families);
+ const refs=await store.objectsByIds<EventRef>(stream,[...heads.values()]);
+ const candidates:ProjectionRows=[];
+ for(const [family,head] of heads){
+  let k=head,r=refs.get(k);if(!r||r.family!==family||r.kind!=="report")continue;
+  if(r.seq>ceiling){
+   const prior=await store.one("SELECT id FROM objects WHERE kind=? AND id<? AND SUBSTR(id,18,16)<=? ORDER BY id DESC LIMIT 1","matter-family:"+family,k,String(ceiling).padStart(16,"0"));
+   if(!prior)continue;k=prior.id;r=await store.object<EventRef>(stream,k);
+  }
+  if(r&&r.family===family&&r.kind==="report"&&r.seq<=ceiling)candidates.push({id:k,ref:r});
+ }
+ const visible=new Set((await project(store,e,matter,view,candidates,false,true,grant)).map(c=>c.key));
+ return new Set(candidates.filter(c=>visible.has(c.id)).map(c=>c.ref.family!));
+}
 /** One exact source-ordered page. Both native streams use one writer water
  * sequence; a bounded current-only legacy projection participates at its real
  * order key. Do not independently paginate two displayed lists. */
@@ -550,10 +633,48 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
  // replacing each other's bounded metadata.
  const archives=!grant?new HistoryCatalog(store,historyView):null;
  if(exact){
+  if(validArchiveArtifactKey(exact)){
+   // The original, owner-only archive authorization is not widened by
+   // exposing this additional exact navigation entry point.
+   if(!view.mine||view.user!==owner)return;
+   const indexed=await exactMatterArtifact(store,e,owner,view,matterId,exact);
+   let a=indexed&&"archived" in indexed&&indexed.archived&&indexed.matter.id===matterId?indexed:undefined;
+   // A new saved final may not have existed at the archive migration
+   // cutoff. Resolve its exact task sequence and immutable original save
+   // witness; this does not create a global pointer or publish anything.
+   const taskId=a?.task||(!a&&matter?(await store.one("SELECT id FROM employee_tasks WHERE employee=? AND seq=?",e,Number(exact.slice(17,33))))?.id:undefined);
+   const live=!grant&&matter&&taskId&&(!a||a.kind==="report")?await savedMatterReportFamily(store,e,owner,matterId,taskId,a?.version?{around:exact,version:a.version}:{around:exact,exact}):undefined;
+   const native=live&&matter&&await currentNativeReportFamily(store,e,matter,view,live.nativeFamily);
+   if(!a){if(!native||!live?.exact)return;a=live.exact;}
+   const card:Card={key:exact,at:a.at,kind:a.kind==="report"?"archive_report":"archive_step",title:a.title,task:a.task,
+     ...(a.version&&{version:a.version}),...(a.detail!==undefined&&{detail:a.detail}),...(a.urls&&{urls:a.urls}),...(a.previewUnavailable&&{previewUnavailable:true})};
+   applyMatterNeighbors(card,matterId,a);
+   if(live&&native&&matter){
+    const [older,newer,archiveOlder,archiveNewer]=await Promise.all([
+     nativeMatterNeighbor(store,e,matter,view,native,exact,"older"),nativeMatterNeighbor(store,e,matter,view,native,exact,"newer"),
+     indexedMatterArchiveNeighbor(store,e,owner,live.archiveFamily,live.nativeFamily,"older",exact),indexedMatterArchiveNeighbor(store,e,owner,live.archiveFamily,live.nativeFamily,"newer",exact)]);
+    mergeMatterNeighbors(card,matterId,exact,[older?.key,newer?.key,archiveOlder,archiveNewer,...live.cards.map(c=>c.key)]);
+   }
+   return {matterId,card};
+  }
   if(!timelineKey(exact))throw Error("Invalid event reference");
   if(projectedArchiveKeyPattern.test(exact)){
-   const card=await archives?.projectedArchiveExact(anchor,exact);
-   return card&&{matterId,card};
+   const projected=await archives?.projectedArchiveExact(anchor,exact);if(!projected)return;
+   const {nativeFamily:_,archiveRank:__,saveWitness:___,...card}=projected;
+   // Preserve the established historical exact URL. The owner can also
+   // navigate using the shared exact artifact-family resolver, when the
+   // original archive index really contains this immutable version.
+   if(card.kind==="archive_report"&&card.version&&view.mine&&view.user===owner){
+    const got=(await store.matterTasksByIds([card.task],["report"])).get(card.task);
+    const version=got?.employee===e&&(got.task as Task).deliveryVersions?.find(v=>v.id===card.version);
+    const k=version?archiveArtifactReportKey(card.task,Number(exact.slice(17,33)),version):undefined;
+    if(k){
+     const bridged=await readTimeline(store,e,owner,matter,view,limit,undefined,k,grant,archived);
+     const a=bridged&&"card" in bridged?bridged.card as Card|undefined:undefined;
+     if(a?.kind==="archive_report"&&a.task===card.task&&a.version===card.version){delete card.older;mergeMatterNeighbors(card,matterId,k,[a.older,a.newer]);}
+    }
+   }
+   return {matterId,card};
   }
   if(projectedIntentKeyPattern.test(exact)){
    const p=legacy&&(await legacy.projectedIntents(anchor,exact)).find(v=>v.key===exact);
@@ -562,7 +683,31 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
   if(!matter)return;
   const refs=(await Promise.all([store.object<EventRef>(outcomes,exact),store.object<EventRef>(intents,exact)])).filter((r):r is EventRef=>!!r);
   if(refs.length!==1)return;
-  const card=(await project(store,e,matter,view,[{id:exact,ref:refs[0]}],true,true,grant))[0];
+  const ref=refs[0],card=(await project(store,e,matter,view,[{id:exact,ref}],true,true,grant))[0];
+  if(card&&ref.family&&(ref.kind==="step"||ref.kind==="report")){
+   // Both user-facing surfaces share the established exact authorized
+   // family resolver, including old saved sources and sparse prior refs.
+   const a=await exactMatterArtifact(store,e,owner,view,matterId,artifactKey(matterId,exact));
+   const valid=a&&a.task===ref.task&&a.kind===ref.kind&&a.version===card.version&&a.matter.id===matterId;
+   if(valid)applyMatterNeighbors(card,matterId,a);
+   if(!valid){delete card.older;delete card.newer;}
+   if(!grant&&ref.kind==="report"&&view.mine&&view.user===owner){
+    const live=await savedMatterReportFamily(store,e,owner,matterId,ref.task,{nativeFamily:ref.family,around:artifactKey(matterId,exact)});
+    if(live)mergeMatterNeighbors(card,matterId,exact,live.cards.map(c=>c.key));
+   }
+   if(!valid||await artifactIndexing(store)){
+    // A migration can still be in progress, including a valid head whose
+    // older pointer is not indexed yet. Do not let the second index hide
+    // native history; merge only proved nearest original keys.
+    const [older,newer]=await Promise.all([nativeMatterNeighbor(store,e,matter,view,ref,exact,"older",grant),nativeMatterNeighbor(store,e,matter,view,ref,exact,"newer",grant)]);
+    const choose=(direction:"older"|"newer",native?:Card)=>{
+     if(!native)return;
+     const existing=card[direction],a=existing&&(validArchiveArtifactKey(existing)?existing:artifactKey(matterId,existing)),b=artifactKey(matterId,native.key);
+     if(!a||(direction==="older"?b>a:b<a))card[direction]=native.key;
+    };
+    choose("older",older);choose("newer",newer);
+   }
+  }
   return card&&{matterId,card:publicCard(card)};
  }
  const current=matter?Number(await store.object("matter-feed-water",matter.id))||0:0;
@@ -595,7 +740,26 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
   const frontiers=[...(nativeMore?[native.at(-1)!.id]:[]),...(l.more?[l.frontier]:[]),...(h.more?[h.frontier]:[])].sort().reverse();
   more=frontiers.length>0;
   const frontier=frontiers[0]||"";
-  const portion=[...nativeCards,...projected,...h.cards].filter(c=>!more||c.key>=frontier).sort(newestFirst);
+  const families=[...new Set(h.cards.flatMap(c=>c.nativeFamily?[c.nativeFamily]:[]))];
+  const covered=matter&&families.length?await hiddenArchiveFamilies(store,e,matter,view,families,ceiling,grant):new Set<string>();
+  const archivedCards:Card[]=[];
+  for(const source of h.cards){
+   const {nativeFamily,archiveRank,saveWitness,...c}=source;
+   if(nativeFamily&&covered.has(nativeFamily)){
+    // Only hide a saved original when its exact history is retrievable,
+    // either by its new immutable witness or the existing archive index.
+    // Unbound preexisting originals retain their clearly archived entry.
+    if(saveWitness)continue;
+    if(view.mine&&view.user===owner&&c.version&&archiveRank){
+     const locator=archiveArtifactReportKey(c.task,Number(c.key.slice(17,33)),{id:c.version,at:c.at,number:archiveRank});
+     const ptr=locator&&await exactArchivePointer(store,e,locator);
+     const entry=ptr&&(await projectArchivePointers(store,e,owner,[ptr]))[0];
+     if(entry&&entry.nativeFamily===nativeFamily&&entry.card.version===c.version)continue;
+    }
+   }
+   archivedCards.push(c);
+  }
+  const portion=[...nativeCards,...projected,...archivedCards].filter(c=>!more||c.key>=frontier).sort(newestFirst);
   cards.push(...portion);
   if(cards.length>limit){cards.length=limit;tail=cards.at(-1)!.key;more=true;break;}
   if(!more)break;

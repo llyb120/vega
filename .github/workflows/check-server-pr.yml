@@ -198,6 +198,7 @@ jobs:
             tests/adaptive-review-browser.test.ts \
             tests/flow-audit-detail.test.ts \
             tests/task-artifacts-tab.test.ts
+          VEGA_MATTER_SCENARIOS=matter-revisions,matter-revisions-readonly node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
 
 
   managed-browser-admission:

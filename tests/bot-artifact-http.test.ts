@@ -173,6 +173,18 @@ test("Bot-wide true publications have one stable source-ordered page, exact fami
   const longHead=(await get(feed+"?exact="+encodeURIComponent(longFeed.cards[0].key))).card;
   assert(longHead.older);const longOld=(await get(feed+"?exact="+encodeURIComponent(longHead.older))).card;
   assert.equal(longOld.detail,"同族版本 0。");assert.equal(longOld.newer,longHead.key);
+  const longRail=base+"/tasks/"+long+"/matter-feed?lane=timeline";
+  const rail=(await get(longRail)).cards;assert.equal(rail.length,1);
+  const exactRail=async(k:string)=>(await get(longRail+"&exact="+encodeURIComponent(k))).card;
+  const railHead=await exactRail(rail[0].key);assert(railHead.older);
+  const railOld=await exactRail(railHead.older);assert.equal(railOld.detail,"同族版本 0。");assert.equal(railOld.newer,railHead.key);
+  // While the secondary artifact index is partially rebuilding, the
+  // authoritative native matter family must still navigate correctly.
+  const maintenance=await store.object<any>("bot-artifact-maintenance","native-v2");
+  const oldIndex=await store.object<any>(indexKind,longOld.key);assert(oldIndex);
+  await store.remove(indexKind,longOld.key);await store.save("bot-artifact-maintenance","native-v2",{});
+  try{const rebuilding=await exactRail(railHead.key);assert.equal(rebuilding.older,railOld.key);}
+  finally{await store.save(indexKind,longOld.key,oldIndex);await store.save("bot-artifact-maintenance","native-v2",maintenance);}
   headers=ownerHeaders;await post(base+"/sharing",{userId:viewer.id,access:"revoked"});
   headers=viewerHeaders;await get(feed,404);headers=ownerHeaders;
 });

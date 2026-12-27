@@ -28,13 +28,13 @@ async function choose(id){
 }
 (async()=>{
  try{
-  const username=["readonly","rsi-readonly","nav-cold-readonly","artifact-readonly","intention-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke"].includes(scenario)?"matter-member":"matter-owner";
+  const username=["readonly","rsi-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke"].includes(scenario)?"matter-member":"matter-owner";
   // Real local synthetic account: native browser cookie/CSRF login,
   // no mocked application API, no paid provider or actual user data.
   const login=await nativeFetch("/api/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({username,password:fixture.password})});
   check(login.ok,"synthetic login failed");
   const isIntent=scenario==="intentions"||scenario.startsWith("intention-");
-  const selectedBot=isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
+  const selectedBot=scenario.startsWith("matter-revisions")?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
   const coldAnchor=scenario==="nav-cold"?fixture.responsiveB:scenario==="nav-cold-readonly"?fixture.dotRoot:"";
   const directoryURL="/employees/"+encodeURIComponent(selectedBot)+"/intent";
   history.replaceState(null,"",(isIntent?"/employees/"+encodeURIComponent(selectedBot)+"/intentions":scenario==="artifacts"||scenario.startsWith("artifact-")?"/employees/"+encodeURIComponent(selectedBot)+"/artifacts":directoryURL)+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
@@ -54,6 +54,37 @@ async function choose(id){
    return response;
   };
   app=createVaporApp(App);app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
+  if(scenario.startsWith("matter-revisions")){
+    await wait(()=>entries().some(e=>e.dataset.matterId===fixture.revisionMatter),"actual registered matter");
+    await choose(fixture.revisionMatter);
+    const reports=()=>[...(panel()?.querySelectorAll(".feed li[data-kind]")||[])].filter(e=>["report","archive_report"].includes(e.dataset.kind));
+    const [v1,v2,v3,v4]=fixture.revisionBodies,ids=fixture.revisionIds,readonly=scenario.endsWith("readonly");
+    await wait(()=>reports().length&&reports()[0].innerText.includes(v3),"published third revision must be the visible matter result");
+    check(reports().length===1&&!contents().includes(v1)&&!contents().includes(v2)&&!contents().includes(v4),"one publication-led slot per exact family");
+    const counts=()=>[requests.filter(r=>r.path.endsWith("/matter-feed")&&r.query.includes("exact=")).length,requests.filter(r=>r.path.includes("/delivery-versions/")&&!r.path.endsWith("/proof")).length];
+    const open=()=>panel().querySelector("article.opened"),prev=()=>button(open(),"上一版"),next=()=>button(open(),"下一版");
+    const shown=async(i,before)=>{await wait(()=>open()?.innerText.includes(fixture.revisionBodies[i]),"actual exact version "+(i+1));check(fixture.revisionBodies.every((text,j)=>i===j||!open().innerText.includes(text)),"versions mixed in report detail");
+      check(counts().every((c,k)=>c===before[k]+1),"each clicked revision reads just one exact event and one exact immutable version");
+      const last=requests.filter(r=>r.path.includes("/delivery-versions/")&&!r.path.endsWith("/proof")).at(-1);check(last.path.endsWith("/"+ids[i]),"wrong selected version route");geometry();};
+    let before=counts();reports()[0].querySelector(".milestone-link").click();await shown(2,before);
+    before=counts();prev().click();await shown(readonly?0:1,before);
+    if(!readonly){
+      const link=[...open().querySelectorAll("a")].find(a=>a.innerText==="第二版原始附件.txt");
+      check(link&&link.href.includes(ids[1])&&!link.href.includes(ids[2]),"archival attachment misattributed");
+      const r=await nativeFetch(link.href);check(r.ok&&(await r.text())==="第二版原始字节","original exact attachment bytes");
+      before=counts();prev().click();await shown(0,before);
+      before=counts();next().click();await shown(1,before);
+    }
+    before=counts();next().click();await shown(2,before);
+    if(!readonly){
+      before=counts();next().click();await shown(3,before);check(next().disabled,"no next beyond exact authorized family");
+      before=counts();prev().click();await shown(2,before);
+    }else check(next().disabled&&!open().innerText.includes(v4),"owner archive leaked through shared version controls");
+    check(!requests.some(r=>r.path.endsWith("/artifact-feed")),"matter should not ask user to switch or fetch separate artifact feed");
+    button(open(),"返回时间线").click();await wait(()=>reports().length===1,"single family remains folded after navigation");check(reports()[0].innerText.includes(v3),"saved draft-like version replaced latest publication");
+    if(!readonly){before=counts();reports()[0].querySelector(".milestone-link").click();await shown(2,before);before=counts();prev().click();await shown(1,before);}
+    result.textContent="PASS";return;
+  }
   if(isIntent){
     const view=()=>document.querySelector(".bot-intentions"),items=()=>[...(view()?.querySelectorAll("li[data-intent-slot]")||[])],row=id=>items().find(x=>x.dataset.sourceTask===id);
     const a=()=>row(fixture.intentA),b=()=>row(fixture.intentB);
