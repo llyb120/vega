@@ -28,7 +28,7 @@ async function choose(id){
 }
 (async()=>{
  try{
-  const username=["readonly","rsi-readonly","nav-cold-readonly"].includes(scenario)?"matter-viewer":scenario==="revoke"?"matter-member":"matter-owner";
+  const username=["readonly","rsi-readonly","nav-cold-readonly","artifact-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke"].includes(scenario)?"matter-member":"matter-owner";
   // Real local synthetic account: native browser cookie/CSRF login,
   // no mocked application API, no paid provider or actual user data.
   const login=await nativeFetch("/api/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({username,password:fixture.password})});
@@ -36,11 +36,11 @@ async function choose(id){
   const selectedBot=(scenario.startsWith("responsive")||["navigation","nav-cold"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
   const coldAnchor=scenario==="nav-cold"?fixture.responsiveB:scenario==="nav-cold-readonly"?fixture.dotRoot:"";
   const directoryURL="/employees/"+encodeURIComponent(selectedBot)+"/intent";
-  history.replaceState(null,"",directoryURL+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
+  history.replaceState(null,"",(scenario==="artifacts"||scenario.startsWith("artifact-")?"/employees/"+encodeURIComponent(selectedBot)+"/artifacts":directoryURL)+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
   window.fetch=async(url,init={})=>{
    const u=new URL(url,location.href), method=String(init.method||"GET").toUpperCase();
    const receipt={path:u.pathname,query:u.search,method,status:"pending"};if(u.pathname.startsWith("/api/"))requests.push(receipt);
-   if(holdNext&&u.pathname.endsWith("/matter-feed")){
+   if(holdNext&&(u.pathname.endsWith("/matter-feed")||u.pathname.endsWith("/artifact-feed")&&u.searchParams.has("exact"))){
     holdNext=false;
     // Capture an authentic earlier response. Ignore client cancellation in this
     // one transport operation to test the component generation guard as well.
@@ -111,6 +111,76 @@ async function choose(id){
     if(innerWidth<768)check(!detailVisible(),"browser back left stale mobile detail");
     history.forward();await wait(()=>detailVisible()&&contents().includes("乙产物 1")&&location.pathname.endsWith("/intent/"+encodeURIComponent(fixture.responsiveB)),"browser forward must restore exact matter");
     check(same(),"header geometry shifted after back/forward");geometry();result.textContent="PASS";return;
+  }
+  if(scenario==="artifacts"||scenario.startsWith("artifact-")){
+    const workspace=()=>document.querySelector(".bot-artifacts"),artRows=()=>[...(workspace()?.querySelectorAll("li[data-artifact-key]")||[])],find=name=>artRows().find(e=>e.querySelector(".artifact-title")?.textContent.includes(name)&&(name!=="官网套餐清单"||e.querySelector(".artifact-matter")?.textContent==="官网套餐与额度调查"));
+    await wait(()=>workspace()&&artRows().length,"real Bot artifact feed");
+    check(navTab("产物")?.getAttribute("aria-current")==="page","artifact is a top-level tab");
+    const findMore=async(name)=>{for(let i=0;i<8&&!find(name)&&workspace().querySelector(".artifact-more");i++){const n=artRows().length;workspace().querySelector(".artifact-more").click();await wait(()=>artRows().length>n||!workspace().querySelector(".artifact-more"),"actual next page");}return find(name);};
+    const newest=await findMore("官网套餐清单");check(newest,"same-family latest real artifact missing");
+    check(artRows().filter(e=>e.querySelector(".artifact-title")?.textContent.includes("官网套餐清单")&&e.querySelector(".artifact-matter")?.textContent==="官网套餐与额度调查").length===1,"same version family has duplicate main slot");
+    check(artRows().some(e=>e.querySelector(".artifact-title")?.textContent.includes("官网套餐清单")&&e.querySelector(".artifact-matter")?.textContent==="核对平台套餐与模型额度"),"independent same-name artifact was incorrectly collapsed");
+    check(newest.innerText.includes("四十二元")&&!newest.innerText.includes("四十八元"),"latest visible summary must be current only");
+    const originalSlots=artRows().map(e=>e.dataset.artifactKey);
+    newest.querySelector(".artifact-opening").click();await wait(()=>newest.querySelector('[aria-label="上一版"]:not(:disabled)'),"actual current artifact detail");
+    newest.querySelector('[aria-label="上一版"]').click();await wait(()=>newest.querySelector(".artifact-opened")?.innerText.includes("四十八元"),"old version in same display slot");
+    check(JSON.stringify(artRows().map(e=>e.dataset.artifactKey))===JSON.stringify(originalSlots),"version navigation created another slot");
+    newest.querySelector('[aria-label="下一版"]').click();await wait(()=>newest.querySelector(".artifact-opened")?.innerText.includes("四十二元"),"next returns current original");
+    if(scenario==="artifact-cross-bot"){
+      holdNext=true;newest.querySelector('[aria-label="上一版"]').click();await wait(()=>held,"capture actual older artifact while changing Bot");
+      const previousURL="/employees/"+encodeURIComponent(fixture.botId)+"/artifacts",otherURL="/employees/"+encodeURIComponent(fixture.responsiveBot)+"/artifacts";
+      history.pushState(null,"",otherURL);history.back();await wait(()=>location.pathname===previousURL,"actual browser return before cross-Bot");
+      history.forward();await wait(()=>location.pathname===otherURL&&workspace()&&find("甲产物 18"),"other Bot real artifact stream");
+      release();await nextTick();await new Promise(r=>setTimeout(r,50));
+      check(!workspace().innerText.includes("官网套餐清单")&&!workspace().innerText.includes("四十八元")&&!workspace().querySelector(".artifact-opened"),"late old Bot artifact leaked into new scope");
+      history.back();await wait(()=>location.pathname===previousURL&&workspace()&&find("官网套餐清单"),"return to original Bot actual artifact stream");
+      check(!workspace().querySelector(".artifact-opened"),"old exact detail reopened by late response");result.textContent="PASS";return;
+    }
+    if(scenario==="artifact-readonly"){
+      check(!artRows().some(e=>e.querySelector(".archived-label")),"owner-only old archive exposed to shared viewer");
+      check(!requests.some(r=>r.path.endsWith("/matter-feed")),"global artifact screen crawled individual matters");
+      result.textContent="PASS";return;
+    }
+    if(scenario==="artifact-revoke"){
+      holdNext=true;newest.querySelector('[aria-label="上一版"]').click();await wait(()=>held,"captured authenticated older artifact response");
+      const revoke=await nativeFetch("/__matter_fixture_revoke",{method:"POST"});check(revoke.ok,"revoke fixture failed");release();
+      await wait(()=>!workspace()||!workspace().innerText.includes("官网套餐清单"),"revoked artifact screen must clear");
+      check(!workspace()?.innerText.includes("四十八元"),"late previous-version response leaked after revocation");result.textContent="PASS";return;
+    }
+    const archive=await findMore("归档报告");check(archive,"real saved archive report missing");archive.querySelector(".artifact-opening").click();
+    await wait(()=>archive.querySelector(".artifact-opened")?.innerText.includes("归档新版：十一元"),"archived report actual latest snapshot");
+    archive.querySelector('[aria-label="上一版"]').click();await wait(()=>archive.querySelector(".artifact-opened")?.innerText.includes("归档初版：十二元"),"exact old archived body");
+    const file=[...archive.querySelectorAll(".artifact-files a")].find(e=>e.textContent.includes("历史来源.txt"));check(file,"old original attachment missing");
+    const bytes=await nativeFetch(file.getAttribute("href"));check(bytes.ok&&(await bytes.text())==="原始附件","old attachment changed to latest");
+    if(scenario==="artifact-preview"){
+      const zip=[...archive.querySelectorAll(".artifact-files a")].find(e=>e.textContent.includes("下载原版网页（ZIP）"));check(zip,"exact original report preview archive missing");
+      const zipRes=await nativeFetch(zip.getAttribute("href"));check(zipRes.ok&&(await zipRes.arrayBuffer()).byteLength>14,"cannot download original frozen preview archive");
+      archive.querySelector('[aria-label="下一版"]').click();await wait(()=>archive.querySelector(".artifact-opened")?.innerText.includes("归档新版：十一元"),"latest report loaded");
+      check(!archive.innerText.includes("下载原版网页（ZIP）"),"new report borrowed old preview");
+      for(const [title,expected] of [["历史纯网页","旧版纯网页内容"],["原生纯网页","当前真实纯网页内容"]]){
+        const row=await findMore(title);check(row,title+" missing from actual artifact timeline");
+        row.querySelector(".artifact-opening").click();const link=await wait(()=>[...row.querySelectorAll(".artifact-files a")].find(a=>a.textContent.includes("打开原网页预览")),title+" original preview link");
+        check(!row.innerText.includes("原文未留存"),"pure original HTML falsely shown as missing");
+        const html=await nativeFetch(link.getAttribute("href"));check(html.ok&&(await html.text()).includes(expected),title+" must read original authenticated preview bytes");
+        row.scrollIntoView({block:"center"});
+      }
+      result.textContent="PASS";return;
+    }
+    if(scenario==="artifact-versions"){archive.scrollIntoView({block:"start"});result.textContent="PASS";return;}
+    // Hold a genuine exact response across a tab switch. The stale request
+    // must never restore an obsolete card after its component is destroyed.
+    holdNext=true;newest.querySelector(".artifact-opening").click();await wait(()=>held,"hold old exact response");
+    navTab("对话").click();await wait(()=>!workspace(),"artifact workspace unmounted on tab switch");release();held=false;
+    navTab("产物").click();await wait(()=>workspace()&&find("官网套餐清单"),"fresh artifact list after tab switch");
+    check(!workspace().querySelector(".artifact-opened"),"late exact detail recreated obsolete card");
+    const latest=find("官网套餐清单");latest.querySelector(".artifact-matter").click();
+    await wait(()=>panel()&&detailVisible()&&contents().includes("官网套餐清单"),"artifact links back to exact matter");
+    panel().querySelector('[aria-label="事项菜单"]').click();await wait(()=>button(panel(),"查看此事项产物"),"actual matter artifact menu");button(panel(),"查看此事项产物").click();
+    await wait(()=>workspace()&&find("官网套餐清单")&&workspace().innerText.includes("全部产物"),"focus from same matter");
+    const focusReq=requests.filter(r=>r.path.endsWith("/artifact-feed")).at(-1);check(focusReq.query.includes("matter="+fixture.dotMatter),"wrong scoped matter artifact query");
+    check(artRows().every(e=>e.querySelector(".artifact-matter")?.innerText.includes("官网套餐与额度调查")),"another matter in focused artifacts");
+    const area=workspace().getBoundingClientRect();check(workspace().scrollWidth<=workspace().clientWidth+1&&area.left>=-1&&area.right<=innerWidth+1,"artifact layout overflow");
+    result.textContent="PASS";return;
   }
   if(scenario==="responsive-reply"){
     await wait(()=>entry(fixture.responsiveMatterA)&&entry(fixture.responsiveMatterB),"both real private matters");

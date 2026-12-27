@@ -7,7 +7,7 @@ import ReportReading from "./ReportReading.vue";
 import {shortTime} from "./task-status.js";
 import {filesArchiveBase} from "./markdown.js";
 const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,routeAnchor:String,readOnly:Boolean,active:{type:Boolean,default:true}});
-const emit=defineEmits(["open-task","select-anchor","navigate-anchor","invalid-anchor","close","open-chat"]);
+const emit=defineEmits(["open-task","select-anchor","navigate-anchor","open-artifacts","invalid-anchor","close","open-chat"]);
 const listing=ref(false),directory=shallowRef([]),directoryCursor=ref(""),selected=ref("");
 const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),inline=shallowRef(null),problem=ref(""),busy=ref(false),busyDetail=ref(false),loaded=ref(false);
 const archive=shallowRef([]),archiveCursor=ref(""),archiveOpen=ref(false);
@@ -255,7 +255,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
         <span class="matter-symbol" :data-state="choice.activity"><Icon :name="choice.activity==='waiting'?'clock':choice.historical?'archive':'tasks'" :size="20"/></span>
         <div class="matter-heading"><h2 ref="detailHeading" tabindex="-1">{{title||choice.title||'未命名事项'}}</h2><span class="matter-status" :data-state="choice.activity">{{statusLabel(choice)}}</span></div>
         <div class="menu-position"><button type="button" class="circle-control" aria-label="事项菜单" :aria-expanded="menu" @click="menu=!menu"><Icon name="more" :size="20"/></button>
-         <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>相关原记录</button></div>
+         <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>相关原记录</button><button type="button" @click="menu=false;emit('open-artifacts',choice)"><Icon name="archive" :size="16"/>查看此事项产物</button></div>
         </div>
        </div>
        <p v-if="!detail&&!archiveOpen" class="headline-summary">{{latest(choice)?shortTime(latest(choice).at)+'：'+preview(latest(choice)):summary(choice)}}</p>
