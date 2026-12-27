@@ -9,11 +9,12 @@ import { SPA_ROOTS, spaPage } from "../server/core/spa";
 test("router: paths round-trip through parse and format, tabs and selected items included", () => {
   const paths = [
     "/employees/e1", "/employees/e1/intent", "/employees/e1/tasks", "/employees/e1/tasks/t1", "/employees/e1/sessions/s1", "/employees/e1/settings",
-    "/employees/e1/memories", "/employees/new", "/groups/g1", "/groups/g1/tasks/e1/t1", "/groups/%E7%BE%A4/tasks/%E7%89%9B%2F1/t%201", "/groups/new",
+    "/employees/e1/intent/t1", "/employees/e1/memories", "/employees/new", "/groups/g1", "/groups/g1/tasks/e1/t1", "/groups/%E7%BE%A4/tasks/%E7%89%9B%2F1/t%201", "/groups/new",
     "/groups/new", "/chat", "/chat/s1", "/resources", "/settings", "/settings/scenes", "/settings/token-budget", "/settings/external-mcp", "/settings/principles", "/debug", "/debug/s9", "/experiences/r1", "/account",
     "/employees/%E7%89%9B%20%2F1",
   ];
   for (const path of paths) assert.equal(formatRoute(parseRoute(path)), path, path);
+  assert.deepEqual(parseRoute("/employees/e1/intent/t1"),{view:"employee",employee:"e1",tab:"intent",matter:"t1"});
   assert.deepEqual(parseRoute("/employees/e1/tasks/t1"), { view: "employee", employee: "e1", tab: "tasks", task: "t1" });
   assert.deepEqual(parseRoute("/groups/g1/tasks/e1/t1"), { view: "group", group: "g1", groupTask: { employeeId: "e1", taskId: "t1" } });
   assert.deepEqual(parseRoute("/groups/g1/work"), { view: "group", group: "g1" }, "old panel links open the group without a panel");
@@ -62,7 +63,7 @@ function app(href: string, { admin = false, employees = ["ea", "eb"], groups = [
     ref, computed, watch, nextTick, window, ADMIN_PAGES, parseRoute, formatRoute,
     user: ref({ id: "alice" }), authenticated: ref(true), error: ref(""), isAdmin: ref(admin), canExecute: ref(true), view: ref("employee"),
     clientAuthorization: ref(location.searchParams.get("client_authorization") || ""),
-    selectedEmployee: ref("ea"), creatingEmployee: ref(false), employeeTab: ref("chat"), employeeTaskFocus: ref(""), employeeSession: ref(""),
+    selectedEmployee: ref("ea"), creatingEmployee: ref(false), employeeTab: ref("chat"), employeeTaskFocus: ref(""), employeeSession: ref(""), employeeIntentAnchor:ref(""), employeeMatterLocation:ref(null),
     legacyGroups: ref(legacyGroups), selectedGroup: ref(""), selectedGroupTask: ref(null), current: ref(null), sessions: ref([{ id: "s1" }]), employee: ref({ id: "ea" }),
     employees: ref(employees.map((id) => ({ id }))), groups: ref(groups.map((id) => ({ id }))),
     employeeTabs: ref([["chat"], ["intent"], ["memories"], ["settings"]]),
@@ -72,6 +73,7 @@ function app(href: string, { admin = false, employees = ["ea", "eb"], groups = [
     openEmployee: (session = "") => { c.employeeSession.value = session; c.view.value = "employee"; },
     openEmployeeTask: async (id: string) => { if (id === "t1") { c.employeeTab.value = "tasks"; c.employeeTaskFocus.value = id; } },
   };
+  c.employeeMatterAnchor=computed(()=>c.employeeMatterLocation.value?.employee===c.selectedEmployee.value?c.employeeMatterLocation.value.anchor:"");
   Object.assign(c, vm.runInNewContext(block + "\n({ applyRoute, routeChanged, syncRoute, closeClientAuthorization, openGroup, setGroupTask, navigateRecord, setPageTab, pageSub, routePath, start() { routeReady = true; } })", c));
   return { c, history, location };
 }

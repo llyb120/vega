@@ -21,6 +21,7 @@ export function parseRoute(href = "/") {
   if (root === "employees") {
     if (!id || rest.length) return { view: "employee", ...(id ? { employee: id } : {}) };
     if (id === "new" && !sub) return { view: "employee", creating: true };
+    if (sub === "intent" && extra && extra.length<=128 && !/[\u0000-\u001f\/]/.test(extra)) return { view:"employee",employee:id,tab:"intent",matter:extra };
     if (sub === "tasks" && extra) return { view: "employee", employee: id, tab: "tasks", task: extra };
     if (sub === "sessions" && extra) return { view: "employee", employee: id, session: extra };
     if (EMPLOYEE_TABS.includes(sub) && !extra) return { view: "employee", employee: id, tab: sub };
@@ -37,11 +38,13 @@ export function parseRoute(href = "/") {
 
 /** The inverse of parseRoute for the page state App.vue holds. */
 export function formatRoute(route) {
-  const { view, employee, creating, tab, task, session, group, groupTask, sub } = route;
+  const { view, employee, creating, tab, task, session, group, groupTask, sub, matter } = route;
   if (view === "employee") {
     if (creating) return "/employees/new";
     if (!employee) return "/";
     const base = "/employees/" + encode(employee);
+    if (tab === "intent" && matter && matter.length<=128 && !/[\u0000-\u001f\/]/.test(matter)) return base + "/intent/" + encode(matter);
+    if (tab === "intent") return base + "/intent";
     if (session) return base + "/sessions/" + encode(session);
     if (tab === "tasks" && task) return base + "/tasks/" + encode(task);
     return EMPLOYEE_TABS.includes(tab) ? base + "/" + tab : base;

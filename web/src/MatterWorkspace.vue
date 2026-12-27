@@ -6,8 +6,8 @@ import MessageText from "./MessageText.vue";
 import ReportReading from "./ReportReading.vue";
 import {shortTime} from "./task-status.js";
 import {filesArchiveBase} from "./markdown.js";
-const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,readOnly:Boolean,active:{type:Boolean,default:true}});
-const emit=defineEmits(["open-task","select-anchor","close","open-chat"]);
+const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,routeAnchor:String,readOnly:Boolean,active:{type:Boolean,default:true}});
+const emit=defineEmits(["open-task","select-anchor","navigate-anchor","invalid-anchor","close","open-chat"]);
 const listing=ref(false),directory=shallowRef([]),directoryCursor=ref(""),selected=ref("");
 const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),inline=shallowRef(null),problem=ref(""),busy=ref(false),busyDetail=ref(false),loaded=ref(false);
 const archive=shallowRef([]),archiveCursor=ref(""),archiveOpen=ref(false);
@@ -103,6 +103,10 @@ async function list(more=false,preferred=props.preferredTaskId,reload=true){
  // Do not retain stale, unauthorized old selector entries on refresh.
  if(val.focused&&!page.some(i=>i.id===val.focused.id))page.push(val.focused);
  directory.value=[...new Map(page.map(i=>[i.id,i])).values()];directoryCursor.value=val.before||"";
+ if(props.routeAnchor&&preferred===props.routeAnchor&&!directory.value.some(i=>i.anchor===props.routeAnchor)){
+  invalidate();clear();selected.value="";resumeAnchor="";mobileDetail.value=false;busy.value=false;
+  emit("invalid-anchor");return;
+ }
  const candidate=val.focused||directory.value.find(i=>i.id===pref)||directory.value[0];
  if(!candidate){invalidate();clear();busy.value=false;selected.value="";loaded.value=true;return;}
  const previous=selected.value,changed=previous!==candidate.id;
@@ -182,11 +186,22 @@ async function openArchivedReport(r){
 function switchTo(id){
  rememberPosition();++directoryGeneration;directoryAbort?.abort();listing.value=false;
  selected.value=id;mobileDetail.value=true;menu.value=false;replyNotice.value="";resumeAnchor=choice.value?.anchor||"";
- emit("select-anchor",resumeAnchor);
+ emit("select-anchor",resumeAnchor);emit("navigate-anchor",resumeAnchor);
  const loading=load(),token=generation;void loading.then(()=>restorePosition(id,token));
  if(compact.value)void nextTick().then(()=>{if(selected.value===id&&props.active)detailHeading.value?.focus({preventScroll:true});});
 }
-async function backToDirectory(){rememberPosition();mobileDetail.value=false;invalidate();clear();busy.value=false;menu.value=false;emit("select-anchor","");await nextTick();selectedButton()?.focus({preventScroll:true});if(directoryScroll.value)directoryScroll.value.scrollTop=directoryPosition;}
+async function backToDirectory(notify=true){if(notify&&props.routeAnchor){emit("navigate-anchor","");return;}rememberPosition();mobileDetail.value=false;invalidate();clear();busy.value=false;menu.value=false;emit("select-anchor","");if(notify)emit("navigate-anchor","");await nextTick();selectedButton()?.focus({preventScroll:true});if(directoryScroll.value)directoryScroll.value.scrollTop=directoryPosition;}
+watch(()=>props.routeAnchor,(anchor,prior)=>{
+ if(!props.active||anchor===prior)return;
+ if(anchor){
+  if(choice.value?.anchor===anchor&&showingDetail.value)return;
+  rememberPosition();invalidate();clear();selected.value="";resumeAnchor=anchor;mobileDetail.value=true;
+  void list(false,anchor,true);
+ }else if(prior){
+  if(compact.value&&mobileDetail.value)void backToDirectory(false);
+  else if(!compact.value){rememberPosition();selected.value="";invalidate();clear();void list(false,"",true);}
+ }
+});
 const membership=computed(()=>JSON.stringify((props.tasks||[]).map(t=>[t.id,t.matterId,t.status,t.revision,t.requirementHistory?.at(-1)?.version,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.attentionSeq])));
 const signature=computed(()=>JSON.stringify((props.tasks||[]).filter(t=>t.matterId===selected.value||!t.matterId).map(t=>
  [t.id,t.status,t.revision,t.requirementHistory?.at(-1)?.at,t.requirementHistory?.at(-1)?.version,t.requirementAlignment,!!t.supplementPending,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.deliveryVersions?.at(-1)?.ownerOnly,t.attentionSeq])));

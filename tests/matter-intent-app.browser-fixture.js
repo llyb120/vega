@@ -28,13 +28,15 @@ async function choose(id){
 }
 (async()=>{
  try{
-  const username=["readonly","rsi-readonly"].includes(scenario)?"matter-viewer":scenario==="revoke"?"matter-member":"matter-owner";
+  const username=["readonly","rsi-readonly","nav-cold-readonly"].includes(scenario)?"matter-viewer":scenario==="revoke"?"matter-member":"matter-owner";
   // Real local synthetic account: native browser cookie/CSRF login,
   // no mocked application API, no paid provider or actual user data.
   const login=await nativeFetch("/api/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({username,password:fixture.password})});
   check(login.ok,"synthetic login failed");
-  const selectedBot=scenario.startsWith("responsive")?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
-  history.replaceState(null,"","/employees/"+encodeURIComponent(selectedBot)+"/intent");
+  const selectedBot=(scenario.startsWith("responsive")||["navigation","nav-cold"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
+  const coldAnchor=scenario==="nav-cold"?fixture.responsiveB:scenario==="nav-cold-readonly"?fixture.dotRoot:"";
+  const directoryURL="/employees/"+encodeURIComponent(selectedBot)+"/intent";
+  history.replaceState(null,"",directoryURL+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
   window.fetch=async(url,init={})=>{
    const u=new URL(url,location.href), method=String(init.method||"GET").toUpperCase();
    const receipt={path:u.pathname,query:u.search,method,status:"pending"};if(u.pathname.startsWith("/api/"))requests.push(receipt);
@@ -51,6 +53,65 @@ async function choose(id){
    return response;
   };
   app=createVaporApp(App);app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
+  if(coldAnchor){
+    await wait(()=>detailVisible()&&location.pathname===directoryURL+"/"+encodeURIComponent(coldAnchor),"cold URL restores exact authorized matter");
+    const expected=scenario==="nav-cold"?"乙产物 1":"事项";
+    await wait(()=>!panel().querySelector(".detail-scroll")?.innerText.includes("正在读取")&&contents().includes(expected),"cold matter loaded");
+    if(scenario==="nav-cold-readonly")check(!panel().querySelector('[aria-label="回复此事项"]'),"read-only cold route acquired reply authority");
+    // Recreate the actual application on the same address, rather than
+    // treating a synthetically injected selected task as a valid reload.
+    app.unmount();app=createVaporApp(App);app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
+    await wait(()=>detailVisible()&&location.pathname===directoryURL+"/"+encodeURIComponent(coldAnchor),"same-address App re-entry restores matter");
+    panel().querySelector('[aria-label="返回事项列表"]').click();await wait(()=>directoryVisible()&&!detailVisible()&&location.pathname===directoryURL,"cold detail Back safely replaces directory");
+    const other=scenario==="nav-cold-readonly"?fixture.responsiveB:"not-authorized-matter";
+    const sentBefore=requests.filter(r=>r.path.includes("/tasks/"+other+"/matter-feed")).length;
+    history.pushState(null,"",directoryURL+"/"+encodeURIComponent(other));history.back();
+    await wait(()=>location.pathname===directoryURL,"actual browser back to directory");history.forward();
+    await wait(()=>requests.some(r=>r.path.endsWith("/matters")&&r.query.includes(encodeURIComponent(other)))&&location.pathname===directoryURL&&directoryVisible()&&!detailVisible(),"invalid/cross-Bot route must clear to directory after server recheck");
+    check(requests.filter(r=>r.path.includes("/tasks/"+other+"/matter-feed")).length===sentBefore,"invalid route fetched another task's feed");
+    check(!contents().includes("乙产物 1")||scenario==="nav-cold","another Bot matter leaked");
+    geometry();result.textContent="PASS";return;
+  }
+  if(scenario==="navigation"){
+    await wait(()=>entry(fixture.responsiveMatterA)&&entry(fixture.responsiveMatterB),"real matter directory");
+    const nav=document.querySelector(".employee-tabs"),visible=()=>[...nav.querySelectorAll("button")].filter(b=>b.getClientRects().length);
+    const shape=()=>visible().map(b=>[b.querySelector(".tab-name")?.textContent||"more",Math.round(b.getBoundingClientRect().width)]);
+    const original=shape(),same=()=>JSON.stringify(shape())===JSON.stringify(original);
+    if(innerWidth<768){
+      check(nav.scrollWidth<=nav.clientWidth+1&&document.querySelector(".employee-header").getBoundingClientRect().height<=86,"compact common header must not clip");
+      check(visible().length>=6&&visible().every(b=>{const r=b.getBoundingClientRect();return r.width>=43&&r.height>=34&&r.height<=40&&b.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));}),"mobile should expose five stable, compact, genuinely tappable workspaces plus more");
+    }
+    const toSettings=async()=>{
+      const settings=navTab("设置");if(settings)settings.click();else{
+       nav.querySelector(".more-tabs").click();await wait(()=>document.querySelector(".workspace-sheet")?.open,"open other workspaces");
+       button(document.querySelector(".workspace-sheet"),"设置").click();
+      }
+      await wait(()=>location.pathname.endsWith("/settings"),"settings route");
+    };
+    await toSettings();
+    check(same(),"tab widths or membership changed on settings");
+    navTab("事项").click();await wait(()=>location.pathname.endsWith("/intent")&&entry(fixture.responsiveMatterB),"matter directory after settings");
+    check(same(),"matter tab widths changed");
+    await choose(fixture.responsiveMatterB);await wait(()=>contents().includes("乙产物 1"),"selected actual B");
+    check(location.pathname.endsWith("/intent/"+encodeURIComponent(fixture.responsiveB)),"selected detail must have a history entry");
+    // Independent red: restoring a remembered detail from settings had
+    // the same missing parent history layer as the original first opening.
+    await toSettings();navTab("事项").click();
+    await wait(()=>detailVisible()&&contents().includes("乙产物 1")&&location.pathname.endsWith("/intent/"+encodeURIComponent(fixture.responsiveB)),"restore B from settings");
+    history.back();await wait(()=>location.pathname.endsWith("/intent")&&directoryVisible(),"restored detail Back must still return directory");
+    if(innerWidth<768)check(!detailVisible(),"restored mobile detail remained after Back");
+    history.back();await wait(()=>location.pathname.endsWith("/settings"),"only second Back may go to settings");
+    history.forward();await wait(()=>location.pathname.endsWith("/intent")&&directoryVisible(),"forward to real directory");
+    history.forward();await wait(()=>detailVisible()&&contents().includes("乙产物 1"),"forward to restored B");
+    if(innerWidth<768){
+      const back=panel().querySelector('[aria-label="返回事项列表"]');back.click();back.click();await wait(()=>directoryVisible()&&!detailVisible()&&location.pathname.endsWith("/intent"),"internal back stays in matters");
+      await choose(fixture.responsiveMatterB);await wait(()=>location.pathname.endsWith("/intent/"+encodeURIComponent(fixture.responsiveB)),"second selection route");
+    }
+    history.back();await wait(()=>location.pathname.endsWith("/intent")&&directoryVisible(),"browser back must return to matter list rather than settings");
+    if(innerWidth<768)check(!detailVisible(),"browser back left stale mobile detail");
+    history.forward();await wait(()=>detailVisible()&&contents().includes("乙产物 1")&&location.pathname.endsWith("/intent/"+encodeURIComponent(fixture.responsiveB)),"browser forward must restore exact matter");
+    check(same(),"header geometry shifted after back/forward");geometry();result.textContent="PASS";return;
+  }
   if(scenario==="responsive-reply"){
     await wait(()=>entry(fixture.responsiveMatterA)&&entry(fixture.responsiveMatterB),"both real private matters");
     await choose(fixture.responsiveMatterA);await wait(()=>contents().includes("甲产物 18")&&panel().querySelector('[aria-label="回复此事项"]'),"A reply");
