@@ -256,6 +256,8 @@ export type Message = {
   taskInput?: { projections?: TaskInputProjection[]; frameReferenceV1?: true; artifactVersions?: Record<string, string>; answer?: string; handoff?: string; handoffRevision?: number; quoteSeq?: number };
   quote?: ChatQuote;
   taskRefs?: ChatTaskRef[];
+  /** Host-bound current matter selection for a normal BOT reply. Never raw client proof. */
+  matterReply?: import("./matters").MatterReplyBinding;
   /** A submitted reference could not be authenticated at send time; never fall back to an older topic. */
   taskRefUnavailable?: true;
   tasks?: { id: string; title: string; status: string }[];

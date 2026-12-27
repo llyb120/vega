@@ -8,7 +8,7 @@ import {publishedHistory} from "./delivery-versions";
 import {effectiveIntent,intentId,intentDetail} from "./matter-intent-projection";
 import {RETIRED_TASK_HISTORY} from "./retired-task-history";
 export type ArchiveView={employee:string;owner:string;user:string;mine:boolean;alignment?:boolean;share?:BotShare};
-type Item={id:string;anchor:string;title:string;historical?:true};
+type Item={id:string;anchor:string;title:string;createdAt?:number;historical?:true};
 type Activity="working"|"waiting"|"queued"|"quiet"|"unknown";
 const activityRank:Record<Activity,number>={unknown:0,quiet:1,queued:2,waiting:3,working:4};
 function liveActivity(status:string):Activity{
@@ -132,9 +132,9 @@ export class HistoryCatalog {
   let row:Item;
   if(r){
    const anchor=await this.task(r.anchorTaskId||r.rootTaskId);
-   if(anchor&&await this.visible(anchor)&&(await this.reg(anchor))?.id===r.id)row={id:r.id,anchor:anchor.id,title:cut(r.title||title(anchor)),...(!ordinary(anchor)&&{historical:true as const})};
-   else row={id:archiveId(p.id),anchor:p.id,title:cut(title(p)),historical:true};
-  }else row={id:archiveId(p.id),anchor:p.id,title:cut(title(p)),historical:true};
+   if(anchor&&await this.visible(anchor)&&(await this.reg(anchor))?.id===r.id)row={id:r.id,anchor:anchor.id,title:cut(r.title||title(anchor)),...(integer(r.createdAt)&&{createdAt:r.createdAt}),...(!ordinary(anchor)&&{historical:true as const})};
+   else row={id:archiveId(p.id),anchor:p.id,title:cut(title(p)),...(integer(p.createdAt)&&{createdAt:p.createdAt}),historical:true};
+  }else row={id:archiveId(p.id),anchor:p.id,title:cut(title(p)),...(integer(p.createdAt)&&{createdAt:p.createdAt}),historical:true};
   for(const x of path)this.entries.set(x.id,row);return row;
  }
  // Called only from a real host write to an existing unregistered row.

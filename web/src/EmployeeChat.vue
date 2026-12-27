@@ -273,6 +273,7 @@ const outboxCtrl = useOutbox({
       ...(message.quote ? { quoteSeq: message.quote.seq } : {}),
       ...(message.taskRefs?.length ? { taskRefs: message.taskRefs.map(({ id, intent }) => ({ id, ...(intent ? { intent } : {}) })) } : {}),
       ...(message.topicTaskId ? { topicTaskId: message.topicTaskId } : {}),
+      ...(message.matterReply ? { matterReply: message.matterReply } : {}),
     });
     if (result && typeof result.tag === "string") activeTag.value = result.tag;
     return result;

@@ -160,18 +160,31 @@ function publicCard(card:Card){
 // Do not expose filesystem paths, external URLs or other scopes as attachment links.
 const safeFile=(store:Store,url:unknown,e:string,t:string)=>{if(typeof url!=="string")return false;
  const parts=store.files.parseUrl(url)?.parts;return parts?.[0]==="employees"&&parts[1]===e&&parts[2]===t;};
-async function project(store:Store,employee:string,record:MatterRecord,view:ReadView,rows:{id:string;ref:EventRef}[],full:boolean,timeline=false) {
- const refs=rows.map(r=>r.ref), ids=refs.map(r=>r.task);
+type ProjectionRows={id:string;ref:EventRef}[];
+// All cards share the same authenticated projection. Directory reads batch
+// the small metadata of their visible page instead of starting a feed reader
+// (or fetching a report body) for every matter.
+async function projectionInputs(store:Store,employee:string,groups:{record:MatterRecord;rows:ProjectionRows}[]){
+ const refs=groups.flatMap(g=>g.rows.map(r=>r.ref)),ids=refs.map(r=>r.task);
+ const pairs=[...new Map(groups.flatMap(g=>g.rows.map(r=>[memberKind(employee,g.record.id)+"\0"+r.ref.member,[memberKind(employee,g.record.id),r.ref.member]] as const))).values()];
+ const memberRows=async()=>{const out=new Map<string,MatterMember>();for(let i=0;i<pairs.length;i+=150){
+  const part=pairs.slice(i,i+150),rows=await store.all("SELECT kind,id,data FROM objects WHERE (kind,id) IN ("+part.map(()=>"(?,?)").join(",")+")",...part.flat());
+  for(const row of rows)out.set(row.kind+"\0"+row.id,JSON.parse(row.data));
+ }return out;};
  const [tasks,members,retired,releases,snaps]=await Promise.all([
-  store.matterTasksByIds(ids,refs.map(r=>r.kind)),store.objectsByIds<MatterMember>(memberKind(employee,record.id),refs.map(r=>r.member)),
-  store.objectsByIds(RETIRED_TASK_HISTORY,ids),store.objectsByIds<Published>("matter-report-release",refs.filter(r=>r.kind==="report").map(r=>r.src)),
+  store.matterTasksByIds(ids,refs.map(r=>r.kind)),memberRows(),store.objectsByIds(RETIRED_TASK_HISTORY,ids),
+  store.objectsByIds<Published>("matter-report-release",refs.filter(r=>r.kind==="report").map(r=>r.src)),
   store.matterReportRefs(refs.filter(r=>r.kind==="report").map(r=>r.src))]);
  const sessions=new Set<string>();for(const {task:t} of tasks.values())for(const s of (t.stepOutputs||[]))if(s.session)sessions.add(s.session);
  for(const p of releases.values())sessions.add(p.session);
  const cuts=await store.objectsByIds<{generation?:string;whole?:boolean}>("retired-session-context",[...sessions]);
- const out:Card[]=[],grants=new Map<string,string|undefined>();
+ return {tasks,members,retired,releases,snaps,cuts,grants:new Map<string,string|undefined>()};
+}
+async function project(store:Store,employee:string,record:MatterRecord,view:ReadView,rows:ProjectionRows,full:boolean,timeline=false,prepared?:Awaited<ReturnType<typeof projectionInputs>>) {
+ const {tasks,members,retired,releases,snaps,cuts,grants}=prepared||await projectionInputs(store,employee,[{record,rows}]);
+ const out:Card[]=[];
  for(const {id,ref:r} of rows){
-  const got=tasks.get(r.task),t=got?.task as Task|undefined,m=members.get(r.member);
+  const got=tasks.get(r.task),t=got?.task as Task|undefined,m=members.get(memberKind(employee,record.id)+"\0"+r.member);
   if(!t||got!.employee!==employee||!ordinary(t)||t.id!==r.task||t.matterId!==record.id||
      !fitsTask(record,employee,record.scope.ownerId,t)||memberKey(t)!==r.member||!m||m.taskId!==t.id||m.binding!==r.binding||
      m.scopeKey!==scopeKey(record.scope)||retired.has(t.id)||t.status==="deleted")continue;
@@ -220,6 +233,31 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
   }
  }
  return out;
+}
+export async function matterDirectoryProgress(store:Store,employee:string,owner:string,view:ReadView,dialog:string|undefined,entries:{id:string;anchor:string;historical?:boolean}[]){
+ const allowed=[...new Map(entries.filter(e=>!e.historical&&/^mt[0-9a-f]{32}$/.test(e.id)).map(e=>[e.id,e])).values()].slice(0,31);
+ const records=await store.objectsByIds<MatterRecord>("matter:"+employee,allowed.map(e=>e.id));
+ const actual=allowed.flatMap(e=>{const record=records.get(e.id);return record?.id===e.id&&record.scope?.employeeId===employee&&record.scope.ownerId===owner&&(record.anchorTaskId||record.rootTaskId)===e.anchor?[record]:[];});
+ const streams=actual.flatMap(record=>[kindFor(record,"outcomes"),...(view.alignment?[kindFor(record,"intents")]:[])]);
+ const rows=streams.length?await store.all(streams.map((_,i)=>"SELECT * FROM (SELECT kind,id,data FROM objects WHERE kind=? ORDER BY id DESC LIMIT 8) AS r"+i).join(" UNION ALL "),...streams):[];
+ const byStream=new Map<string,ProjectionRows>();
+ for(const row of rows){const r=JSON.parse(row.data) as EventRef;if(r.kind!=="intent"&&r.replaced)continue;
+  const bucket=byStream.get(row.kind)||[];bucket.push({id:row.id,ref:r});byStream.set(row.kind,bucket);}
+ const groups=actual.map(record=>({record,rows:[...(byStream.get(kindFor(record,"outcomes"))||[]),...(byStream.get(kindFor(record,"intents"))||[]) ]}));
+ const prepared=await projectionInputs(store,employee,groups);
+ const result=new Map<string,{createdAt?:number;canReply:boolean;recent?:{key:string;at:number;kind:Kind;title:string;text?:string}}>();
+ for(const {record,rows} of groups){
+  const cards=(await project(store,employee,record,view,rows,false,true,prepared)).filter(c=>c.kind!=="intent"||c.current).sort(newestFirst);
+  const recent=cards[0];
+  // Whole already-authenticated short publication/clarification, never a
+  // partial claim or private task summary. Long/compound statements use a
+  // neutral meaningful event description in the UI; originals remain exact.
+  const short=recent?.text&&Array.from(recent.text).length<=70&&!/[\r\n]/.test(recent.text)?recent.text:undefined;
+  result.set(record.id,{...(legal(record.createdAt)&&{createdAt:record.createdAt}),
+   canReply:Boolean(view.writable&&view.grant&&dialog&&record.scope.kind==="dm"&&record.scope.dialogId===dialog&&record.scope.actorId===view.user),
+   ...(recent&&{recent:{key:recent.key,at:recent.at,kind:recent.kind,title:recent.title,...(short&&{text:short})}})});
+ }
+ return result;
 }
 const newestFirst=(a:{key:string},b:{key:string})=>a.key===b.key?0:a.key>b.key?-1:1;
 const timelineKey=(v:string)=>validKey(v)||projectedIntentKeyPattern.test(v);

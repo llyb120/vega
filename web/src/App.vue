@@ -3813,12 +3813,13 @@ const unread = useUnread(
             </button>
           </details>
           <div v-if="employeeTab === 'intent' && selectedEmployee && employee.id === selectedEmployee && user && selectedEmployeeSummary" class="employee-tab-pane">
-            <div class="page-scroll">
+            <div class="matter-page">
               <MatterWorkspace
                 :key="user.id + ':' + selectedEmployee + ':' + Boolean(employee.mine) + ':' + Boolean(employee.readOnly) + ':' + user.role"
-                :employee-id="selectedEmployee" :api="api"
+                :employee-id="selectedEmployee" :api="api" :name="employee.name" :avatar="employee.avatar"
                 :tasks="employee.tasks"
-                :preferred-task-id="employeeIntentAnchor" :read-only="employee.readOnly"
+                :preferred-task-id="employeeIntentAnchor" :read-only="!canExecute || !!employee.readOnly"
+                @close="employeeTab = 'chat'" @open-chat="employeeTab = 'chat'"
                 @select-anchor="employeeIntentAnchor = $event"
                 @refresh-list="refreshEmployee(false, { fresh: true })"
                 @open-task="openEmployeeTask"
@@ -3986,6 +3987,7 @@ const unread = useUnread(
 .employee-workspace > .banner { flex: none; }
 .employee-workspace > .page-scroll { padding: 20px 24px; }
 .employee-tab-pane { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.matter-page { display:flex; flex:1; min-width:0; min-height:0; overflow:hidden; }
 .employee-chat-layout { position: relative; display: flex; flex: 1; min-height: 0; min-width: 0; }
 .chat-main { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .chat-transcript-stage { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
