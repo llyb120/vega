@@ -6,7 +6,8 @@ import { id } from "./util";
 import { modelHistoryMessage, modelHistoryRows } from "./retired-task-history";
 import type { Employee, EmployeeState, Task } from "./employee";
 import { isTaskControlEcho, type Message, type Session, type Store } from "./store";
-import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
+import { declinesNewTask, discussionOnly, independentIntent, requestText } from "./dm-request-intent";
+export { dmDestination, independentIntent, separateDmTasks } from "./dm-request-intent";
 
 // The model and its tools must agree on the request even if a control echo
 // was appended while the provider was running. Keep the common indexed read.
@@ -51,28 +52,6 @@ export function relatedTasks(tasks: Task[], text: string, separateItems = false)
   });
 }
 
-// Only a statement from the human can override a previous assignment. Ignore
-// examples, questions, quoted text, other actors, scheduled jobs and approvals.
-const independent = /^(?:请|麻烦)?(?:这(?:次|个|条|项)?(?:是|算|作为|当作|属于|要|用)?|用|按|作为|当作|算|开|另开|新开|单独开|重新开)?(?:一?[个条项])?(?:独立的?|全新(?:的)?|新(?:的)?|独立新)任务(?:处理|执行|修改|改|做|来做|来改|重做|来处理|来执行|吧)?$/i;
-const standalone = /^(?:请|麻烦)?(?:另开|新开|单独开|开新|新建)(?:一?个)?(?:新)?任务[。！!]*$/;
-// Strict affirmative shorthand for opening fresh tasks. Do not treat a
-// quoted example, a discussion or a plural noun alone as a /new command.
-const pluralNew = /(?:^|[,。!;:\n])(?:请|麻烦|帮我|请帮我)?(?:同时|分别|并行)?(?:开|新开|另开|创建|新建)(?:[2-9]|[1-9]\d+|[两二三四五六七八九十多几]+)[个条项]?(?:全?新的?)?(?:独立的?)?新?任务(?=$|[,。!;:\n])/;
-
-// requestItem is a reference to the current request, not an authorization
-// or a new global business key. Older calls can still use explicit wording.
-export function separateDmTasks(text: string, instructions: string, item?: string) {
-  const raw = requestText(text, true);
-  if (!raw || discussionOnly(raw) || declinesNewTask(raw) || /(?:不要|不用|无需|别|禁止)(?:再)?(?:分开|分别|拆|分成)/.test(raw)) return false;
-  if (item) {
-    assert(raw.includes(item.normalize("NFKC")) && instructions.includes(item),
-      "requestItem 请引用本条用户原文和本项 instructions 都有的对象名或单号。单个任务请省略。");
-    return true;
-  }
-  const compact = requestText(text).replace(/[ \t]/g, "");
-  return pluralNew.test(compact) || /(?:分别|各自|分开|各)(?:独立)?(?:开单|建单|派单|交付|[开建](?:一?个)?新?任务)/.test(compact);
-}
-
 export function dmDispatchReceipt(text: string, split?: boolean, itemKey?: string): NonNullable<Task["dmDispatch"]> {
   const digest = (s: string) => createHash("sha256").update(s.trim().replace(/\s+/g, " ")).digest("hex");
   return { body: digest(text), ...(split && { split: true, itemKey: itemKey?.trim() ? digest(itemKey) : undefined }) };
@@ -80,28 +59,6 @@ export function dmDispatchReceipt(text: string, split?: boolean, itemKey?: strin
 
 export function dmSourceSeq(task: Task) {
   return task.chatSourceSeqs?.[0] ?? task.chatSource?.seq;
-}
-
-export function independentIntent(text: string) {
-  const raw = requestText(text);
-  if (!raw || /[?？]/.test(raw) || discussionOnly(raw) || declinesNewTask(raw)) return;
-  if (pluralNew.test(raw.replace(/[ \t]/g, ""))) return "new";
-  const parts = raw.split(/[\n，,。！!；;：:]+/).map(p=>p.replace(/\s+/g,"")).filter(Boolean);
-  if (parts.some(p=>standalone.test(p))) return "new";
-  if (!parts.some(p=>independent.test(p))) return;
-  if (/^(?:请)?新任务[。！!]*$/.test(raw)) return "new";
-  return !/https?:\/\//i.test(text) && parts.every(p=>independent.test(p) || /^(?:不要|别|不用)(?:再)?(?:挂|关联|接着|继续|续做)/.test(p)) ? "correction" : "new";
-}
-
-// Only structured, current-turn references can name a target. A URL is a
-// resource; a quote may instead be material for an explicitly separate job.
-export function dmDestination(m: Readonly<Message>, quoteTarget = m.quote?.taskId) {
-  if (m.newTask || independentIntent(m.text || "") || separateDmTasks(m.text || "", "")) return { independent:true } as const;
-  const refs = [...new Set(m.taskRefs?.map(r=>r.id).filter(Boolean))];
-  if (m.taskRefUnavailable || m.quote?.taskId && !quoteTarget || refs.length === 1 && quoteTarget && refs[0] !== quoteTarget) return { conflict:true } as const;
-  if (refs.length>1) return {multiple:true} as const;
-  const explicit = refs[0] || quoteTarget;
-  return { id: explicit || m.topicTaskId, explicit:!!explicit } as const;
 }
 
 // Natural continuation + an actual human-selected predecessor + the same

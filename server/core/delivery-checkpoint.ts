@@ -1,6 +1,6 @@
 import type { Task } from "./employee";
 import { isTaskControlEcho, type Message, type Session, type Store } from "./store";
-import { dmDestination } from "./task-routing";
+import { dmDestination } from "./dm-request-intent";
 import { deliveryOwnerBinding, modelHistoryRows, RETIRED_TASK_HISTORY, type RetiredTask } from "./retired-task-history";
 
 // The model has one timeline. Every delivery owns a separate append-only segment.
