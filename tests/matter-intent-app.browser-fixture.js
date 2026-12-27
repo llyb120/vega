@@ -20,6 +20,54 @@ const directoryVisible=()=>!!panel()?.querySelector(".matter-directory")?.getCli
 const detailVisible=()=>!!panel()?.querySelector(".matter-detail")?.getClientRects().length;
 function geometry(){const p=panel(),b=p.getBoundingClientRect();check(p.scrollWidth<=p.clientWidth+1&&b.left>=-1&&b.right<=innerWidth+1,"workspace overflows");
  for(const item of p.querySelectorAll("li,article,.matter-directory-item,.matter-detail"))if(item.getClientRects().length)check(item.scrollWidth<=item.clientWidth+1,"clipped content");}
+const notesModal=()=>document.querySelector('dialog[aria-label="产物批注"][open]');
+const closeNotes=async()=>{notesModal().querySelector('[aria-label="关闭批注"]').click();await wait(()=>!notesModal(),"annotation dialog closed")};
+async function saveSelectedNote(container,comment,asset){
+ button(container,"批注").click();const modal=await wait(notesModal,"actual original annotation opened");
+ if(asset){
+  const row=[...modal.querySelectorAll(".asset")].find(el=>el.innerText.includes(asset));
+  check(row&&button(row,"批注此项"),"exact attachment not annotatable");button(row,"批注此项").click();
+ }else{
+  const body=modal.querySelector(".review-body"),text=document.createTreeWalker(body,NodeFilter.SHOW_TEXT).nextNode();
+  check(text,"real text for annotation");const range=document.createRange();range.selectNodeContents(text);
+  const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);
+  document.dispatchEvent(new Event("selectionchange"));
+ }
+ const input=await wait(()=>modal.querySelector('textarea[aria-label="批注内容"]'),"actual annotation draft");
+ input.value=comment;input.dispatchEvent(new Event("input",{bubbles:true}));
+ await wait(()=>!button(modal,"添加批注")?.disabled,"annotation can add");button(modal,"添加批注").click();
+ await wait(()=>!button(modal,"仅保存批注")?.disabled,"annotation can save");button(modal,"仅保存批注").click();
+ await wait(()=>!notesModal(),"actual annotation saved");
+}
+async function verifyNotes(container,comment,readonly=false,forbidden=""){
+ button(container,readonly?"查看批注":"批注").click();const modal=await wait(notesModal,"actual saved-note dialog");
+ const values=[...modal.querySelectorAll(".note-list textarea,.note-list .note p")].map(el=>el.value||el.innerText);
+ if(comment)check(values.includes(comment),"expected exact-version annotation absent");
+ if(!comment)check(!values.some(x=>x.startsWith("原版批注")),"another original version borrowed annotations");
+ if(forbidden)check(!values.some(x=>x.includes(forbidden)),"annotation borrowed from another frozen version");
+ if(readonly)check(!button(modal,"仅保存批注")&&!modal.querySelector("textarea"),"readonly annotation editor writable");
+ await closeNotes();
+}
+async function verifyPreviewExport(container,expected,excluded){
+      const previewCount=(await (await nativeFetch("/__matter_preview_receipt")).json()).length;
+      const originalOpen=window.open;let tab;window.open=(...args)=>{tab=originalOpen.apply(window,args);return tab;};
+      try{
+       button(container,"HTML 预览").click();
+       let previewURL="";
+       const deadline=Date.now()+12000;
+       while(Date.now()<deadline){const urls=await (await nativeFetch("/__matter_preview_receipt")).json();if(urls.length>previewCount){previewURL=urls.at(-1);break;}await new Promise(r=>setTimeout(r,60));}
+       check(tab&&previewURL.startsWith("/preview/html/"),"actual browser form did not materialize selected version");
+       const html=await nativeFetch(previewURL);const text=await html.text();
+       check(html.ok&&text.includes(expected)&&excluded.every(x=>!text.includes(x)),"native HTML preview mixed frozen versions");
+      }finally{window.open=originalOpen;tab?.close();}
+      let downloaded,downloadName;const createBlob=URL.createObjectURL,clickLink=HTMLAnchorElement.prototype.click;
+      URL.createObjectURL=function(blob){if(blob.type.includes("text/html"))downloaded=blob;return createBlob.call(this,blob);};
+      HTMLAnchorElement.prototype.click=function(){if(this.download)downloadName=this.download;return clickLink.call(this);};
+      try{button(container,"导出").click();(await wait(()=>button(container,"HTML"),"export format menu")).click();
+       await wait(()=>downloadName&&downloaded,"actual HTML export and native download link");
+       const text=await downloaded.text();check(downloadName.endsWith(".html")&&text.includes(expected)&&excluded.every(x=>!text.includes(x)),"selected old-version exported bytes changed");
+      }finally{URL.createObjectURL=createBlob;HTMLAnchorElement.prototype.click=clickLink;}
+}
 async function choose(id){
  if(selectedEntry()?.dataset.matterId===id&&detailVisible())return;
  if(!directoryVisible()){panel().querySelector('[aria-label="返回事项列表"]').click();await wait(directoryVisible,"return to actual directory");}
@@ -67,22 +115,63 @@ async function choose(id){
       check(counts().every((c,k)=>c===before[k]+1),"each clicked revision reads just one exact event and one exact immutable version");
       const last=requests.filter(r=>r.path.includes("/delivery-versions/")&&!r.path.endsWith("/proof")).at(-1);check(last.path.endsWith("/"+ids[i]),"wrong selected version route");geometry();};
     let before=counts();reports()[0].querySelector(".milestone-link").click();await shown(2,before);
+    check(button(open(),"HTML 预览")&&button(open(),"导出")&&button(open(),readonly?"查看批注":"批注"),"direct exact publication preview, export and annotation actions are missing");
+    const currentNote="原版批注 第三版 "+innerWidth,oldNote="原版批注 第二版 "+innerWidth;
+    if(!readonly){
+      if(innerWidth===390)await verifyPreviewExport(open(),v3,[v1,v2,v4]);
+      await saveSelectedNote(open(),currentNote);await verifyNotes(open(),currentNote,false,"第二版");
+    }else await verifyNotes(open(),"原版批注 第三版 390",true,"第二版");
     before=counts();prev().click();await shown(readonly?0:1,before);
     if(!readonly){
       const link=[...open().querySelectorAll("a")].find(a=>a.innerText==="第二版原始附件.txt");
       check(link&&link.href.includes(ids[1])&&!link.href.includes(ids[2]),"archival attachment misattributed");
       const r=await nativeFetch(link.href);check(r.ok&&(await r.text())==="第二版原始字节","original exact attachment bytes");
+      const imageFile=[...open().querySelectorAll(".original-file")].find(el=>el.innerText.includes("第二版原图.png"));
+      check(imageFile&&button(imageFile,"预览图片"),"direct exact original image preview missing");button(imageFile,"预览图片").click();
+      const image=await wait(()=>imageFile.querySelector("dialog[open] img")?.naturalWidth===1&&imageFile.querySelector("dialog[open] img"),"real original archive raster decoded");
+      check(image.src.startsWith("blob:"),"original attachment must decode safely");button(imageFile.querySelector("dialog"),"关闭预览").click();
+      await verifyPreviewExport(open(),v2,[v1,v3,v4]);
+      // The original downloaded PNG is octet-stream; the annotation
+      // editor must still decode the same frozen pixels without changing its key.
+      button(open(),"批注").click();
+      const pictureModal=await wait(notesModal,"original image annotation dialog");
+      const pictureAsset=[...pictureModal.querySelectorAll(".asset")].find(e=>e.innerText.includes("第二版原图.png"));
+      check(pictureAsset&&button(pictureAsset,"框选批注"),"original raster annotation selector missing");
+      button(pictureAsset,"框选批注").click();
+      await wait(()=>pictureModal.querySelector(".image-editor img")?.naturalWidth===1,"exact frozen original raster loads for region annotation");
+      await closeNotes();
+      await saveSelectedNote(open(),oldNote,"第二版原始附件.txt");await verifyNotes(open(),oldNote,false,"第三版");
       before=counts();prev().click();await shown(0,before);
       before=counts();next().click();await shown(1,before);
     }
     before=counts();next().click();await shown(2,before);
+    if(!readonly)await verifyNotes(open(),currentNote,false,"第二版");
+    else await verifyNotes(open(),"原版批注 第三版 390",true,"第二版");
     if(!readonly){
-      before=counts();next().click();await shown(3,before);check(next().disabled,"no next beyond exact authorized family");
+      before=counts();next().click();await shown(3,before);check(next().disabled,"no next beyond exact authorized family");await verifyNotes(open(),null);
       before=counts();prev().click();await shown(2,before);
     }else check(next().disabled&&!open().innerText.includes(v4),"owner archive leaked through shared version controls");
     check(!requests.some(r=>r.path.endsWith("/artifact-feed")),"matter should not ask user to switch or fetch separate artifact feed");
     button(open(),"返回时间线").click();await wait(()=>reports().length===1,"single family remains folded after navigation");check(reports()[0].innerText.includes(v3),"saved draft-like version replaced latest publication");
-    if(!readonly){before=counts();reports()[0].querySelector(".milestone-link").click();await shown(2,before);before=counts();prev().click();await shown(1,before);}
+    if(!readonly){
+      before=counts();reports()[0].querySelector(".milestone-link").click();await shown(2,before);before=counts();prev().click();await shown(1,before);
+      navTab("产物").click();
+      const card=await wait(()=>[...document.querySelectorAll(".bot-artifacts li")].find(el=>el.querySelector(".artifact-opening")&&el.innerText.includes(v3)),"same publication-led Bot artifact");
+      check(!document.querySelector(".bot-artifacts").innerText.includes(v2)&&!document.querySelector(".bot-artifacts").innerText.includes(v4),"saved version became another published artifact");
+      card.querySelector(".artifact-opening").click();
+      const detail=()=>card.querySelector(".artifact-opened");
+      await wait(()=>detail()?.innerText.includes(v3),"same V3 current artifact");await verifyNotes(detail(),currentNote,false,"第二版");
+      card.querySelector('[aria-label="上一版"]').click();await wait(()=>detail()?.innerText.includes(v2),"same exact V2 historical artifact");
+      await verifyNotes(detail(),oldNote,false,"第三版");
+      if(innerWidth===390)await verifyPreviewExport(detail(),v2,[v1,v3,v4]);
+      card.querySelector('[aria-label="下一版"]').click();await wait(()=>detail()?.innerText.includes(v3),"same V3");
+      card.querySelector('[aria-label="下一版"]').click();await wait(()=>detail()?.innerText.includes(v4),"same V4 unpublished saved original");await verifyNotes(detail(),null);
+      card.querySelector('[aria-label="上一版"]').click();await wait(()=>detail()?.innerText.includes(v3),"same V3 after V4");
+      navTab("事项").click();await wait(()=>entries().length,"return same matter");
+      await choose(fixture.revisionMatter);await wait(()=>reports().length===1,"same main result after tab return");
+      reports()[0].querySelector(".milestone-link").click();await wait(()=>open()?.innerText.includes(v3),"reopen exact current report after artifact");
+      prev().click();await wait(()=>open()?.innerText.includes(v2),"actual previous report toolbar for final screenshot");
+    }
     result.textContent="PASS";return;
   }
   if(isIntent){
@@ -244,10 +333,26 @@ async function choose(id){
         check(!row.innerText.includes("原文未留存"),"pure original HTML falsely shown as missing");
         const html=await nativeFetch(link.getAttribute("href"));check(html.ok&&(await html.text()).includes(expected),title+" must read original authenticated preview bytes");
         row.scrollIntoView({block:"center"});
+        if(title==="原生纯网页"){
+          const section=row.querySelector(".artifact-opened");check(button(section,"批注"),"native step direct annotation missing");
+          const note="原版批注 原生网页";
+          await saveSelectedNote(section,note,title);
+          const latest=await findMore(title);
+          if(!latest.querySelector(".artifact-opened"))latest.querySelector(".artifact-opening").click();
+          const reopened=await wait(()=>latest.querySelector(".artifact-opened .publication-actions")&&latest.querySelector(".artifact-opened"),"native step original re-opened");
+          await verifyNotes(reopened,note);
+        }
       }
       result.textContent="PASS";return;
     }
-    if(scenario==="artifact-versions"){archive.scrollIntoView({block:"start"});result.textContent="PASS";return;}
+    if(scenario==="artifact-versions"){
+      const old=archive.querySelector(".artifact-opened");check(button(old,"HTML 预览")&&button(old,"导出")&&button(old,"批注"),"artifact direct exact toolbar absent");
+      const note="原版批注 归档 "+innerWidth;
+      await saveSelectedNote(old,note,"历史来源.txt");await verifyNotes(old,note);
+      archive.querySelector('[aria-label="下一版"]').click();await wait(()=>archive.querySelector(".artifact-opened")?.innerText.includes("归档新版：十一元"),"real current artifact");
+      await verifyNotes(archive.querySelector(".artifact-opened"),null);
+      archive.scrollIntoView({block:"start"});result.textContent="PASS";return;
+    }
     // Hold a genuine exact response across a tab switch. The stale request
     // must never restore an obsolete card after its component is destroyed.
     holdNext=true;newest.querySelector(".artifact-opening").click();await wait(()=>held,"hold old exact response");

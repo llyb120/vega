@@ -29,10 +29,15 @@ test("real App matter workspace shows published revisions and active intentions 
  const app=createApp().use(authMiddleware).use("/api",router.handler).use("/api",apiHandler).use("/preview",previewHandler),listener=toNodeListener(app);
  let transition:((step:string)=>Promise<void>)|undefined;
  let revoke:(()=>Promise<void>)|undefined,shutdown:(()=>Promise<void>)|undefined;
+ const previewReceipts:string[]=[];
  const server=await createServer({configFile:false,root,logLevel:"error",plugins:[vue(),{
   name:"real-matter-api",configureServer(vite){
    vite.middlewares.use((req,res,next)=>{
-    if(req.url?.startsWith("/api/")||req.url?.startsWith("/preview/")){listener(req,res);return;}
+    if(req.url==="/__matter_preview_receipt"){res.setHeader("Content-Type","application/json");res.end(JSON.stringify(previewReceipts));return;}
+    if(req.url?.startsWith("/api/")||req.url?.startsWith("/preview/")){
+     if(req.url==="/api/previews/html"&&req.method==="POST")res.once("finish",()=>{const location=res.getHeader("location");if(res.statusCode===303&&typeof location==="string")previewReceipts.push(location);});
+     listener(req,res);return;
+    }
     if(req.url==="/__matter_fixture_revoke"&&req.method==="POST"){
      void (async()=>{try{assert(revoke);await revoke();res.writeHead(204);res.end()}catch(e){res.writeHead(500);res.end(String(e))}})();return;
     }
@@ -311,7 +316,7 @@ test("real App matter workspace shows published revisions and active intentions 
   await revisionEmployee.updateTask(revisionTask,async task=>{
    task.status="done";task.workSession=revisionSession.id;task.summary=revisionBodies[i];
    let files:InstanceType<typeof VersionFiles>|undefined;
-   if(i===1){files=new VersionFiles();await files.stage(store,revisionBot.id,task,[{name:"第二版原始附件.txt",data:Buffer.from("第二版原始字节")}]);}
+   if(i===1){files=new VersionFiles();await files.stage(store,revisionBot.id,task,[{name:"第二版原始附件.txt",data:Buffer.from("第二版原始字节")},{name:"第二版原图.png",data:Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jSioAAAAASUVORK5CYII=","base64")}]);}
    const saved=await saveDeliveryVersion(store,revisionBot.id,task,revisionBodies[i],i===1||i===3?"reviewing":"final",files,revisionBodies[i]);assert(saved);revisionIds.push(saved.version.id);at=saved.version.at;
    if(i===1||i===3)saved.version.status="final"; // persist the actual pre-publication settlement
    if(i===0||i===2){const p=await revisionEmployee.profile();await (revisionEmployee as any).publishFinalDeliveryToChat(p.chatSession||(await revisionEmployee.chat(owner.id)).id,task,{role:"assistant",delivery:true,conclusion:"success",text:revisionBodies[i],deliveryVersion:saved.version,tasks:[{id:task.id,title:task.title,status:"done"}]},false);
@@ -402,7 +407,7 @@ test("real App matter workspace shows published revisions and active intentions 
  const only=process.env.VEGA_MATTER_SCENARIOS?.split(",").filter(Boolean);
  const scenarios=[[390,"matter-revisions"],[1280,"matter-revisions"],[390,"matter-revisions-readonly"],[320,"artifacts"],[390,"artifacts"],[1280,"artifacts"],[390,"artifact-readonly"],[390,"artifact-cross-bot"],[390,"artifact-versions"],[390,"artifact-preview"],[390,"artifact-revoke"],[320,"intentions"],[390,"intentions"],[420,"intentions"],[1280,"intentions"],[390,"intention-readonly"],[390,"intention-cross-bot"],[390,"intention-live"],[390,"intention-revoke"],[320,"navigation"],[390,"navigation"],[1280,"navigation"],[390,"nav-cold"],[390,"nav-cold-readonly"],[320,"rsi"],[390,"rsi"],[1280,"rsi"],[390,"rsi-readonly"],[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"responsive"],[390,"responsive"],[1024,"responsive"],[1280,"responsive"],[1440,"responsive"],[320,"directory"],[320,"history"],[390,"history"],[1280,"history"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
  for(const [width,scenario] of scenarios){if(only&&!only.includes(scenario))continue;
-  const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,allowFixtureTab:scenario==="responsive",...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
+  const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,allowFixtureTab:scenario==="responsive",allowPopups:scenario==="matter-revisions",...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
   assert.equal(output,"PASS",width+" "+scenario+": "+output);
  }
  assert.equal(provider.mock.callCount(),0);

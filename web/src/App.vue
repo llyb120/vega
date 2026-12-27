@@ -3886,7 +3886,7 @@ const unread = useUnread(
           </div>
           <div v-if="['artifacts','intentions'].includes(employeeTab)&&employeeWorkspaceActive&&selectedEmployee&&employee.id===selectedEmployee&&user&&selectedEmployeeSummary&&employeeTabs.some(([id])=>id===employeeTab)" class="employee-tab-pane">
             <BotArtifactWorkspace :key="employeeTab+':'+user.id+':'+selectedEmployee+':'+Boolean(employee.mine)+':'+Boolean(employee.readOnly)+':'+user.role"
-              :employee-id="selectedEmployee" :api="api" :tasks="employee.tasks" :focus="employeeTab==='artifacts'?employeeArtifactFocus:undefined"
+              :employee-id="selectedEmployee" :api="api" :tasks="employee.tasks" :focus="employeeTab==='artifacts'?employeeArtifactFocus:undefined" :read-only="!canExecute || !!employee.readOnly"
               :mode="employeeTab" :live-revision="employeeTab==='intentions'?employeeIntentRevision:0"
               @clear-focus="employeeArtifactFocus=null" @open-matter="openArtifactMatter" @open-task="openEmployeeTask"/>
           </div>

@@ -1,6 +1,7 @@
 <script setup vapor>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
+import {frozenImageUrl,readOriginalRaster} from "./original-raster.js";
 
 const props = defineProps({
   image: Object, index: Number, notes: Array, selected: Number, draft: Object,
@@ -38,6 +39,17 @@ onMounted(() => {
   observer = new ResizeObserver(([entry]) => { area.value = entry.contentRect; });
   observer.observe(viewport.value);
 });
+const originalSrc=ref("");
+watch(()=>props.image,(image,_,cleanup)=>{
+  failed.value=false;natural.value=null;originalSrc.value="";
+  if(!frozenImageUrl(image?.url)){originalSrc.value=image?.url||"";return;}
+  const controller=new AbortController();let objectURL;
+  cleanup(()=>{controller.abort();if(objectURL)URL.revokeObjectURL(objectURL);});
+  readOriginalRaster(image.label,image.url,controller.signal).then(url=>{
+   if(controller.signal.aborted){URL.revokeObjectURL(url);return;}
+   objectURL=url;originalSrc.value=url;
+  },()=>{if(!controller.signal.aborted)failed.value=true;});
+},{immediate:true});
 onBeforeUnmount(() => observer?.disconnect());
 
 function centerOn(region) {
@@ -102,7 +114,7 @@ function finish(e) {
       <div v-if="!failed" class="canvas">
         <div ref="frame" class="sheet" :class="{ pan: panning }" :style="size"
           @pointerdown.prevent="start" @pointermove="move" @pointerup="finish" @pointercancel="drag = null" @lostpointercapture="drag = null">
-          <img :src="image.url" :alt="image.label" draggable="false" referrerpolicy="no-referrer" @load="loaded" @error="failed = true">
+          <img v-if="originalSrc" :src="originalSrc" :alt="image.label" draggable="false" referrerpolicy="no-referrer" @load="loaded" @error="failed = true">
           <template v-if="natural && !mismatch">
             <div v-for="mark in marks" :key="mark.i" class="region" :class="{ active: !pending && mark.i === selected }" :style="position(mark.region)">
               <button class="pin" type="button" :aria-label="'定位批注 ' + (mark.i + 1)" :disabled="busy || locked"

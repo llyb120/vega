@@ -182,7 +182,7 @@ export async function indexMatterReport(store:Store,e:string,owner:string,t:Task
 }
 
 export type ReadView={user:string;mine:boolean;writable:boolean;alignment:boolean;share?:BotShare;grant?:string};
-type Card={key:string;at:number;kind:Kind|"history_edge"|"archive_report"|"archive_step";title:string;text?:string;detail?:string;older?:string;newer?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;previewUnavailable?:true;urls?:{name:string;url:string}[]};
+type Card={key:string;at:number;kind:Kind|"history_edge"|"archive_report"|"archive_step";title:string;text?:string;detail?:string;older?:string;newer?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;stepSource?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;previewUnavailable?:true;urls?:{name:string;url:string}[]};
 function publicCard(card:Card){
  if(card.kind!=="intent")return card;
  const {task:_,...safe}=card;return safe;
@@ -248,7 +248,7 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
    // Only the entire bounded original single statement, never a guessed
    // diff or truncated opening that may omit its qualification.
    const body=text(s.text),whole=timeline&&body.length<=800&&Array.from(body).length<=400&&!/[\r\n]/.test(body)&&!containsSensitiveEnvelope(body);
-   out.push({...base,title:stepOutputTitle(s,"已发布产物"),...(whole&&{text:body}),...(full&&{detail:body,urls,...(s.preview&&!preview&&{previewUnavailable:true as const})})});
+   out.push({...base,title:stepOutputTitle(s,"已发布产物"),...(whole&&{text:body}),...(full&&{task:t.id,stepSource:r.src,detail:body,urls,...(s.preview&&!preview&&{previewUnavailable:true as const})})});
   }else if(r.kind==="report"){
    const p=releases.get(r.src),s=snaps.get(r.src),v=t.deliveryVersions?.find(v=>v.id===r.src);
    if(!v||!s||!p||v.ownerOnly||!isFinalDeliveryVersionStatus(v.status)||p.task!==t.id||p.employee!==employee||
@@ -424,17 +424,47 @@ export async function readBotArtifactFeed(store:Store,employee:string,owner:stri
  }
  if(exact&&validArchiveArtifactKey(exact)){
   if(!canArchive)return;
-  const ptr=await exactArchivePointer(store,employee,exact);if(!ptr||matter&&ptr.pointer.anchor!==archiveAnchor)return;
+  const ptr=await exactArchivePointer(store,employee,exact);
+  if(!ptr){
+   // A final may be durably saved after the old archive migration and
+   // before (or without) publication. Resolve only its exact task sequence,
+   // frozen save witness and same currently accessible native family. No
+   // index mutation, no new list position, no guessed cross-task history.
+   if(matter?.startsWith("old."))return;
+   const taskId=(await store.one("SELECT id FROM employee_tasks WHERE employee=? AND seq=?",employee,Number(exact.slice(17,33))))?.id;
+   const got=taskId&&(await store.matterTasksByIds([taskId],["report"])).get(taskId);
+   const target=got&&got.employee===employee?got.task as Task:undefined;
+   if(!target?.matterId||matter&&target.matterId!==matter)return;
+   const live=await savedMatterReportFamily(store,employee,owner,target.matterId,taskId,{around:exact,exact});
+   if(!live?.exact)return;
+   const head=await nativeArtifactFamilyHead(store,employee,live.nativeFamily,false);
+   if(!head)return;
+   const [oldNative,newNative]=await Promise.all([nativeNeighbor(head,"older",exact),nativeNeighbor(head,"newer",exact)]);
+   if(!oldNative&&!newNative)return; // must be a real accessible publication family
+   const card=live.exact;
+   for(const direction of ["older","newer"] as const){
+    const archive=await archiveNeighbor(live.archiveFamily,direction,exact,live.nativeFamily);
+    const native=direction==="older"?oldNative:newNative;
+    const saved=live.cards.find(x=>direction==="older"?x.key<exact:x.key>exact)?.key;
+    const near=closest(closest(archive,native,direction),saved,direction);if(near)card[direction]=near;
+   }
+   return {card};
+  }
+  if(matter&&ptr.pointer.anchor!==archiveAnchor)return;
   const p=(await projectArchivePointers(store,employee,owner,[ptr],true))[0];
   if(!p||matter&&p.card.matter.id!==matter)return;
   const card=p.card,head=p.nativeFamily?await nativeArtifactFamilyHead(store,employee,p.nativeFamily,false):undefined;
-  card.current=!(await visibleNativeHead(p.nativeFamily))&&!ptr.pointer.superseded&&!p.sourceReleased;
+  const visibleHead=await visibleNativeHead(p.nativeFamily);
+  card.current=!visibleHead&&!ptr.pointer.superseded&&!p.sourceReleased;
+  const live=visibleHead&&p.nativeFamily&&card.kind==="report"&&card.version&&!card.matter.id.startsWith("old.")?
+    await savedMatterReportFamily(store,employee,owner,card.matter.id,card.task,{around:exact,version:card.version,nativeFamily:p.nativeFamily}):undefined;
   for(const direction of ["older","newer"] as const){
    const [archive,native]=await Promise.all([
     archiveNeighbor(ptr.pointer.family,direction,exact),
     nativeNeighbor(head,direction,exact,p.sourceReleased?{task:ptr.pointer.task,kind:ptr.pointer.kind,src:ptr.pointer.src}:undefined)
    ]);
-   const near=closest(archive,native,direction);if(near)card[direction]=near;
+   const saved=live?.cards.find(x=>direction==="older"?x.key<exact:x.key>exact)?.key;
+   const near=closest(closest(archive,native,direction),saved,direction);if(near)card[direction]=near;
   }
   return {card};
  }
@@ -443,15 +473,17 @@ export async function readBotArtifactFeed(store:Store,employee:string,owner:stri
   if(matter?.startsWith("old."))return;
   const ptr=await exactArtifactPointer(store,employee,exact,shared);if(!ptr||matter&&ptr.pointer.matter!==matter)return;
   const card=(await projectBotArtifactPointers(store,employee,owner,view,[ptr],true,true))[0];if(!card)return;
-  let family:string|undefined;
+  let family:string|undefined,live:Awaited<ReturnType<typeof savedMatterReportFamily>>;
   if(canArchive&&ptr.pointer.family&&archiveCatalog){
    const ref=await store.object<EventRef>("matter-feed:"+ptr.pointer.matter+":outcomes",ptr.pointer.event);
    if(ref){
     const got=(await store.matterTasksByIds([ref.task],[ref.kind])).get(ref.task),t=got?.employee===employee?got.task:undefined;
     const s=await archiveCatalog.archiveArtifactScope(ref.task);
     const source=ref.kind==="report"?t?.deliveryVersions?.find((v:any)=>v.id===ref.src):t?.stepOutputs?.find((v:any)=>stepId(v)===ref.src);
-    if(s&&source?.revisionFamily&&ref.family===digest([employee,ptr.pointer.matter,ref.task,s.binding??null,ref.kind,source.revisionFamily]))
+    if(s&&source?.revisionFamily&&ref.family===digest([employee,ptr.pointer.matter,ref.task,s.binding??null,ref.kind,source.revisionFamily])){
      family=archiveFamilyFor(employee,ref.task,s,ref.kind as "step"|"report",source.revisionFamily);
+     if(ref.kind==="report"&&ref.family)live=await savedMatterReportFamily(store,employee,owner,ptr.pointer.matter,ref.task,{around:exact,nativeFamily:ref.family});
+    }
    }
   }
   for(const direction of ["older","newer"] as const){
@@ -459,7 +491,8 @@ export async function readBotArtifactFeed(store:Store,employee:string,owner:stri
     archiveNeighbor(family,direction,exact,ptr.pointer.family),
     nativeNeighbor(ptr,direction,exact)
    ]);
-   const near=closest(archive,native,direction);if(near)card[direction]=near;
+   const saved=live?.cards.find(x=>direction==="older"?x.key<exact:x.key>exact)?.key;
+   const near=closest(closest(archive,native,direction),saved,direction);if(near)card[direction]=near;
   }
   return {card};
  }
@@ -647,7 +680,7 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
    const native=live&&matter&&await currentNativeReportFamily(store,e,matter,view,live.nativeFamily);
    if(!a){if(!native||!live?.exact)return;a=live.exact;}
    const card:Card={key:exact,at:a.at,kind:a.kind==="report"?"archive_report":"archive_step",title:a.title,task:a.task,
-     ...(a.version&&{version:a.version}),...(a.detail!==undefined&&{detail:a.detail}),...(a.urls&&{urls:a.urls}),...(a.previewUnavailable&&{previewUnavailable:true})};
+     ...(a.version&&{version:a.version}),...(a.stepSource&&{stepSource:a.stepSource}),...(a.detail!==undefined&&{detail:a.detail}),...(a.urls&&{urls:a.urls}),...(a.previewUnavailable&&{previewUnavailable:true})};
    applyMatterNeighbors(card,matterId,a);
    if(live&&native&&matter){
     const [older,newer,archiveOlder,archiveNewer]=await Promise.all([

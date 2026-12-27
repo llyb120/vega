@@ -226,11 +226,21 @@ test("Bot-wide owner archive readback, exact original versions, native promotion
   assert.equal(l2.version,liveIds[1],"postmigration original saved V2 must remain navigable");
   const l1=await liveExact(l2.older);assert.equal(l1.version,liveIds[0]);assert.equal(l1.newer,l2.key);assert.equal(l2.newer,l3.key);
   assert(l3.newer);const l4=await liveExact(l3.newer);assert.equal(l4.version,liveIds[3]);assert.equal(l4.older,l3.key);assert(!l4.newer);
+  const sameMatter=(await employee.findTask(lateTask))!.matterId!;
+  const globalRail=(await get(feed+"?matter="+sameMatter)).cards;
+  assert.deepEqual(globalRail.map((x:any)=>x.version),[liveIds[2]]);
+  const globalExact=async(key:string)=>(await get(feed+"?matter="+sameMatter+"&exact="+encodeURIComponent(key))).card;
+  const g3=await globalExact(globalRail[0].key);
+  const g2=await globalExact(g3.older);assert.equal(g2.version,liveIds[1],"Bot-wide artifact must open exactly the same saved V2 as the matter");
+  const g1=await globalExact(g2.older);assert.equal(g1.version,liveIds[0]);assert.equal(g1.newer,g2.key);assert.equal(g2.newer,g3.key);
+  assert(g3.newer);const g4=await globalExact(g3.newer);assert.equal(g4.version,liveIds[3]);assert.equal(g4.older,g3.key);assert(!g4.newer);
   const l2File=await fetch(origin+"/api"+base+"/tasks/"+lateTask+"/delivery-versions/"+l2.version+"/files/0",{headers});
   assert(l2File.ok);assert.equal(await l2File.text(),"后续第二版原始附件");
   assert.deepEqual(await store.all("SELECT kind,id,data FROM objects WHERE kind LIKE 'bot-archive%' ORDER BY kind,id"),storedArchiveBefore,"GET wrote historical index");
   headers=viewerHeaders;const sharedL3=await liveExact(l3.key),sharedL1=await liveExact(sharedL3.older);assert.equal(sharedL1.version,liveIds[0]);assert(!sharedL3.newer);
-  await get(lateRail+"&exact="+encodeURIComponent(l2.key),404);await get(lateRail+"&exact="+encodeURIComponent(l4.key),404);headers=ownerHeaders;
+  await get(lateRail+"&exact="+encodeURIComponent(l2.key),404);await get(lateRail+"&exact="+encodeURIComponent(l4.key),404);
+  const sg3=await globalExact(g3.key);assert.equal((await globalExact(sg3.older)).version,liveIds[0]);assert(!sg3.newer);
+  await get(feed+"?exact="+encodeURIComponent(g2.key),404);await get(feed+"?exact="+encodeURIComponent(g4.key),404);headers=ownerHeaders;
   await get(matterRail+"&exact="+encodeURIComponent(l2.key),404);
   // Previously stored, unindexed versions lacked the new capture witness.
   // Do not hide their preexisting archive card or reconstruct a binding.
@@ -241,6 +251,7 @@ test("Bot-wide owner archive readback, exact original versions, native promotion
    const fallback=(await get(lateRail)).cards.filter((x:any)=>x.kind==="archive_report");
    assert(fallback.some((x:any)=>x.version===liveIds[3]),"unknown historical scope must retain its original archive entry");
    await get(lateRail+"&exact="+encodeURIComponent(l4.key),404);
+   await get(feed+"?exact="+encodeURIComponent(g4.key),404);
    const oldKey=fallback.find((x:any)=>x.version===liveIds[3]).key;
    assert.equal((await liveExact(oldKey)).version,liveIds[3]);
    assert.equal((await get(base+"/tasks/"+lateTask+"/delivery-versions/"+liveIds[3])).body,"真实后续版本 4 正文");

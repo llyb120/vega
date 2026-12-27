@@ -3,10 +3,12 @@ import {computed,onBeforeUnmount,ref,shallowRef,watch} from "vue";
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
 import ReportReading from "./ReportReading.vue";
+import OriginalArtifactFile from "./OriginalArtifactFile.vue";
+import PublicationActions from "./PublicationActions.vue";
 import {shortTime,taskLabel} from "./task-status.js";
 import {filesArchiveBase} from "./markdown.js";
 
-const props=defineProps({employeeId:String,api:Function,tasks:Array,focus:Object,mode:{type:String,default:"artifacts"},liveRevision:Number});
+const props=defineProps({employeeId:String,api:Function,tasks:Array,focus:Object,readOnly:Boolean,mode:{type:String,default:"artifacts"},liveRevision:Number});
 const emit=defineEmits(["clear-focus","open-matter","open-task"]);
 const rows=shallowRef([]),cursor=ref(""),indexing=ref(false),loading=ref(false),loaded=ref(false),problem=ref(""),slot=ref(""),detail=shallowRef(null),reading=ref(false);
 const E=encodeURIComponent;
@@ -110,14 +112,16 @@ const fileURL=(card,i)=>"/api/employees/"+E(props.employeeId)+"/tasks/"+E(card.t
           <span aria-live="polite">{{detail.card.key===card.key?"当前显示":"历史版本"}} · {{shortTime(detail.card.at)}}</span>
           <button type="button" aria-label="下一版" :disabled="!detail.card.newer||reading" @click="open(card,detail.card.newer)">下一版<Icon name="right" :size="16"/></button>
          </div>
+         <PublicationActions v-if="!intent&&(detail.report||detail.card.stepSource)" :key="detail.card.key" :employee-id="employeeId" :api="api"
+          :card="detail.card" :report="detail.report" :read-only="readOnly" :exact-path="query(detail.card.key)"/>
          <div v-if="intent" class="intent-original"><h4>{{detail.card.title}}</h4><dl v-if="detail.card.intentFields?.length"><template v-for="field in detail.card.intentFields" :key="field.label"><dt>{{field.label}}</dt><dd>{{field.value}}</dd></template></dl><p v-else>{{detail.card.detail}}</p></div>
          <ReportReading v-else-if="detail.report" :key="detail.card.key" :text="detail.report.body||detail.report.text" :detail="detail.report" :version-id="detail.card.version" :employee-id="employeeId" :task-id="detail.card.task" :archive-base="filesArchiveBase(employeeId,detail.card.task)" :api="api"/>
          <MessageText v-else-if="detail.card.detail||detail.card.text" :text="detail.card.detail||detail.card.text" :archive-base="filesArchiveBase(employeeId,detail.card.task)" report/>
          <p v-if="detail.card.previewUnavailable" class="artifact-notice">此版原网页预览已无法读取。<button type="button" class="ghost" @click="emit('open-task',detail.card.task)">查看原记录</button></p>
          <p v-else-if="!detail.report&&!detail.card.detail&&!detail.card.text&&!detail.card.urls?.length" class="artifact-notice">原文未留存。</p>
          <div v-if="detail.card.urls?.length||detail.report?.files?.length" class="artifact-files">
-          <a v-for="file in detail.card.urls||[]" :key="file.url" :href="file.url" target="_blank" rel="noopener noreferrer"><Icon name="archive" :size="15"/>{{file.url.startsWith("/preview/")?"打开原网页预览 · "+file.name:file.name}}</a>
-          <a v-for="(file,i) in detail.report?.files||[]" :key="i" :href="fileURL(detail.card,i)" target="_blank" rel="noopener noreferrer"><Icon name="archive" :size="15"/>{{detail.report.previewArchive?.index===i?"下载原版网页（ZIP） · "+file.name:file.name}}</a>
+          <OriginalArtifactFile v-for="file in detail.card.urls||[]" :key="file.url" :url="file.url" :name="file.name"/>
+          <OriginalArtifactFile v-for="(file,i) in detail.report?.files||[]" :key="detail.card.version+':'+i" :url="fileURL(detail.card,i)" :name="file.name" :zip="detail.report.previewArchive?.index===i"/>
          </div>
         </template>
        </div>

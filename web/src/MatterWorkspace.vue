@@ -4,6 +4,8 @@ import Icon from "./Icon.vue";
 import {useOutbox,sharedOutboxStore} from "./use-outbox.js";
 import MessageText from "./MessageText.vue";
 import ReportReading from "./ReportReading.vue";
+import OriginalArtifactFile from "./OriginalArtifactFile.vue";
+import PublicationActions from "./PublicationActions.vue";
 import {shortTime} from "./task-status.js";
 import {filesArchiveBase} from "./markdown.js";
 const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,routeAnchor:String,readOnly:Boolean,active:{type:Boolean,default:true}});
@@ -264,6 +266,8 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
       <p v-else-if="busy&&!cards.length" role="status" class="empty">正在读取…</p>
       <article v-if="detail" class="opened">
        <button type="button" class="ghost return-record" @click="closeEntry()"><Icon name="back" :size="16"/>返回时间线</button><small>{{label(detail.card)}} · {{shortTime(detail.card.at)}}</small><h3>{{detail.card.title}}</h3>
+       <PublicationActions v-if="detail.report||detail.card.stepSource" :key="detail.card.key||detail.card.version" :employee-id="employeeId" :api="api"
+        :card="detail.card" :report="detail.report" :read-only="readOnly" :exact-path="'/employees/'+E(employeeId)+'/tasks/'+E(choice.anchor)+'/matter-feed?lane=timeline&exact='+E(detail.card.key)"/>
        <div v-if="detail.card.kind==='report'&&detail.card.text" class="detail-summary">
         <strong>结论概述</strong><p>{{detail.card.text}}</p>
         <ReportReading v-if="inline?.card.key===detail.card.key" :key="detail.card.key" :summary="detail.card.text" :detail="inline.report" :version-id="detail.card.version" :employee-id="employeeId" :task-id="detail.card.task" :api="api"/>
@@ -273,9 +277,9 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
        </div>
        <ReportReading v-if="detail.report" :text="detail.report.body||detail.report.text" :detail="detail.report" :version-id="detail.card.version" :employee-id="employeeId" :task-id="detail.card.task" :archive-base="filesArchiveBase(employeeId,detail.card.task)" :api="api"/>
        <MessageText v-else :text="detail.card.detail||detail.card.text||'本项原文未在事项中展开。'" report/>
-       <a v-for="link in detail.card.urls||[]" :key="link.url" :href="link.url" target="_blank" rel="noopener noreferrer">{{link.name}}</a>
+       <OriginalArtifactFile v-for="link in detail.card.urls||[]" :key="link.url" :url="link.url" :name="link.name"/>
        <small v-if="detail.card.previewUnavailable">本版的原始预览暂不可查看。</small>
-       <a v-for="(file,idx) in detail.report?.files||[]" :key="idx" target="_blank" rel="noopener noreferrer" :href="'/api/employees/'+encodeURIComponent(employeeId)+'/tasks/'+encodeURIComponent(detail.card.task)+'/delivery-versions/'+encodeURIComponent(detail.card.version)+'/files/'+idx">{{file.name}}</a>
+       <OriginalArtifactFile v-for="(file,idx) in detail.report?.files||[]" :key="detail.card.version+':'+idx" :url="'/api/employees/'+encodeURIComponent(employeeId)+'/tasks/'+encodeURIComponent(detail.card.task)+'/delivery-versions/'+encodeURIComponent(detail.card.version)+'/files/'+idx" :name="file.name" :zip="detail.report.previewArchive?.index===idx"/>
        <nav v-if="detail.card.older||detail.card.newer" class="matter-revision-nav" aria-label="切换产物版本">
         <button type="button" class="ghost" :disabled="busyDetail||!detail.card.older" @click="open(detail.card.older)">上一版</button>
         <button type="button" class="ghost" :disabled="busyDetail||!detail.card.newer" @click="open(detail.card.newer)">下一版</button>
