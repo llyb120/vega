@@ -122,7 +122,7 @@ import { createHttpRangeByteSource } from "./range-download";
 import { isDeepStrictEqual } from "node:util";
 import { codexActivity, codingCommand, codingResult, type CodingCLI } from "./coding-cli";
 import { topicConversationTip, humanConversationAnchor, samePrivateHistory } from "./delivery-checkpoint";
-import { canUseHistoryDialog, taskCreator, historyStatus, historyScheduleStats } from "./bot-sharing";
+import { canUseHistoryDialog, taskCreator, historyStatus, historyScheduleStats,historyPublicationGrant } from "./bot-sharing";
 import { archiveContent, archivePath, inArchiveScope, parseArchivePath } from "./message-archive";
 import { checkCoverage, cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS } from "./agent-phase";
 import {
@@ -423,7 +423,7 @@ export function markdownHasInternalImages(name: string, data: Buffer): boolean {
 import type { Config, Model } from "./config";
 import type { Tool } from "./provider";
 import type { HostDeliveryGate } from "./host-delivery-gate";
-import { publishedHistory, REVIEW_RETRY_KIND, type ReviewRetryPointer } from "./delivery-versions";
+import { publishedHistory,publishedHistoryPage,publishedHistoryVersionCurrent, REVIEW_RETRY_KIND, type ReviewRetryPointer } from "./delivery-versions";
 import { ROLES } from "./task-advisors";
 import { MAIN_OWNS_CODING, SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
 import {
@@ -3558,7 +3558,42 @@ export class Tools {
       }
       // A historical read from a shared DM or shared-created execution may
       // see a published version, never the owner-only execution transcript.
-      if (await restrictHistory(targetTask)) {
+      const restricted=await restrictHistory(targetTask);
+      const publicArgs=a.publicationVersion!==undefined||a.publicationCursor!==undefined||a.tail!==undefined;
+      if(publicArgs)assert(a.section==="deliverable"&&historyPrivate&&!targetTask.group,"精确公开版本分页仅用于有权私聊任务的交付正文");
+      if(a.section==="deliverable"&&(restricted||publicArgs)){
+        assert(historyPrivate&&!targetTask.group&&historyOwner&&historyActor,"无法确认公开历史正文的当前授权");
+        const readScope=async()=>{
+          const caller=this.session.taskId?await employee.findTask(this.session.taskId):undefined;
+          if(this.session.taskId&&(!caller||caller.group||taskCreator(caller,historyOwner)!==historyActor))return;
+          const dialog=this.session.botUserId?this.session.id:caller?.chatSource?.session;
+          const grant=await historyPublicationGrant(this.engine.store,employee.employeeId,historyOwner,historyActor,dialog);
+          return grant&&JSON.stringify([historyOwner,historyActor,this.session.id,caller?.id||null,dialog||null,grant]);
+        };
+        const scope=await readScope();assert(scope,"共享权限已变更");
+        const sourceRedactor=targetTask.workSession?this.engine.redactors.get(targetTask.workSession):undefined;
+        const guards=new Set([sourceRedactor,this.engine.redactors.get(this.session.id),this.engine.redactors.get(phaseRootId(this.session))]);
+        const page=await publishedHistoryPage(this.engine.store,employee.employeeId,targetTask,scope,a,text=>{
+          for(const guard of guards)if(guard)text=guard.text(text);
+          return text;
+        });
+        // Linearize scope and publication revalidation in one short local
+        // read transaction, after the potentially asynchronous projection.
+        const current=await this.engine.store.transaction(async()=>{
+          const live=await employee.findTask(targetTask.id);
+          assert(await readScope()===scope,"共享权限已变更");
+          if(page)assert(live&&!live.group&&await publishedHistoryVersionCurrent(this.engine.store,employee.employeeId,live,page.version),"已发布版本已变化，请重新读取当前版本");
+          return live;
+        });
+        if(!page){assert(!publicArgs,"已发布版本已变化，请重新读取当前版本");return {historicalRead:true,
+          value:{id:targetTask.id,status:current?.status||"unavailable"},text:"[共享历史，只读参考] 未找到当前可共享的已发布版本。"};}
+        return {historicalRead:true,value:{id:targetTask.id,status:current!.status,section:"deliverable",publicationVersion:page.version,
+          totalChars:page.totalChars,offset:page.offset,hasMore:page.hasMore,nextOffset:page.nextOffset,publicationCursor:page.publicationCursor,published:page},
+          text:"[公开冻结历史，只读参考，不构成本帧证据] "+JSON.stringify({version:page.version,offset:page.offset,totalChars:page.totalChars,hasMore:page.hasMore,
+            nextOffset:page.nextOffset,publicationCursor:page.publicationCursor})+"\n"+page.text+
+            (page.hasMore?"\n需要续读时使用 section=deliverable、publicationVersion="+page.version+" 和 publicationCursor（或按当前版本的 offset/limit 跳读）。":"")};
+      }
+      if (restricted) {
         const published=await publishedHistory(this.engine.store,employee.employeeId,targetTask);
         const summary=published?.text || "未找到当前可共享的已发布版本。";
         return {historicalRead:true,value:{id:targetTask.id,status:targetTask.status,...(published && {published})},

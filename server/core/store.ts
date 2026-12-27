@@ -1704,6 +1704,17 @@ export class Store {
     }
     return out;
   }
+  /** Conservative local guard for the compact launch. Inspect only indexed
+   * chain metadata; don't materialize the old tasks/transcripts. Any prior
+   * annotation or Git/coding context keeps the established full launch path. */
+  async chainNeedsRichLaunch(employee:string,chainId:string) {
+    const field=(name:string)=>this.jsonTextOf("data","$."+name);
+    return !!await this.one(`SELECT 1 AS ok FROM employee_tasks WHERE employee=? AND chain_id=? AND
+      (COALESCE(${this.jsonLength("$.artifactReviews")},0)>0 OR
+       COALESCE(${field("gitSnapshots")},'{}')<>'{}' OR
+       ${field("workKind")}='coding' OR COALESCE(${field("codingDesign")},'{}')<>'{}')
+      LIMIT 1`,employee,chainId);
+  }
   /** Tasks belonging to one task chain of an employee, via indexed chain_id (no LONGTEXT LIKE scan). */
   async employeeTasksByChain(employee: string, chainId: string): Promise<any[]> {
     const rows = (await this.all(

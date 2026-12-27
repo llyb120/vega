@@ -11,6 +11,13 @@ export function isDeliveryStatusOnly(text) {
   return /^(?:(?:任务|报告|方案|清单)?(?:已|已经)?(?:全部)?(?:完成|交付|处理完毕|搞定)|(?:已|已经)(?:核实|修正|验证|核对)|done|completed)(?:[，,。！!\s]+(?:详见|见|请查看)任务详情)?[。！!.]*$/i.test(value);
 }
 
+/** Author-provided complete overview at the actual publication boundary.
+ * A line in a paragraph, list or table cannot acquire overview authority. */
+export function wholePublicationOverview(publication, candidate) {
+  if(typeof publication!=="string"||typeof candidate!=="string"||!candidate.trim()||candidate!==candidate.trim())return false;
+  return publication.trim()===candidate||publication.startsWith(candidate+"\n\n");
+}
+
 const clean = value => typeof value === "string" ? value.replace(/\r\n?/g, "\n").trim() : "";
 
 /** Older accepted tasks may have caveats or a waiver but no quality field. */

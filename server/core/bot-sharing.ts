@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash,randomUUID } from "node:crypto";
 import { chatVersionIndex } from "./chat-version-index";
 import { chatVersionPeer, chatVersionKind } from "../../shared/chat-version-cards";
 import { stepRevisionDisplay } from "./step-revision-display";
@@ -107,6 +107,23 @@ export async function canUseHistoryDialog(store:Store,employee:string,actor:stri
   return !!(member && user && !user.disabled && user.role!=="viewer");
 }
 
+/** Current authenticated history-reader incarnation, not a bearer grant. It
+ * is checked again after retrieving a page; the token never leaves the host. */
+export async function historyPublicationGrant(store:Store,employee:string,owner:string,actor:string,dialog?:string) {
+  const profile=employee==="default"?await store.get<Profile|undefined>("employee",undefined):await store.object<Profile>("employee",employee);
+  if(!profile||profile.ownerId!==owner)return;
+  const user=await store.one("SELECT role,disabled FROM web_users WHERE id=?",actor);
+  if(!user||user.disabled||user.role==="viewer")return;
+  if(actor===owner)return "owner:"+owner+":"+user.role;
+  if(!dialog)return;
+  const share=await getShare(store,profile),member=share?.members.find(m=>m.userId===actor);
+  if(member?.access!=="use"||member.session!==dialog)return;
+  const session=await store.session(dialog).catch(()=>undefined);
+  if(!session||session.employeeId!==employee||session.ownerId!==owner||session.botUserId!==actor||session.taskId||session.groupId||session.phaseRole)return;
+  const epoch=await store.object<string>("bot-history-grant",employee+":"+actor);
+  return JSON.stringify([actor,dialog,user.role,epoch||"legacy",member.migration?.id||null]);
+}
+
 export async function changeShare(employee: Employee, viewer: Viewer, input: Record<string, unknown>) {
   const store = employee.store;
   return store.transaction(async () => {
@@ -151,6 +168,9 @@ export async function changeShare(employee: Employee, viewer: Viewer, input: Rec
       member.browser = false;
     }
     await store.save(BOT_SHARE, p.id, share);
+    // Continuations of a published-history read must never survive a
+    // revocation/regrant (even if the same DM session is reused).
+    await store.save("bot-history-grant",p.id+":"+userId,randomUUID());
     if (access === "revoked") await store.remove("bot-alerts", p.id + ":" + userId);
     return member;
   });
