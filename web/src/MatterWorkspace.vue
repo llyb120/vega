@@ -7,39 +7,65 @@ import {shortTime} from "./task-status.js";
 import {filesArchiveBase} from "./markdown.js";
 const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,readOnly:Boolean});
 const emit=defineEmits(["open-task","select-anchor"]);
-const directory=shallowRef([]),directoryCursor=ref(""),selected=ref(""),lane=ref("outcomes");
+const listing=ref(false),directory=shallowRef([]),directoryCursor=ref(""),selected=ref(""),lane=ref("outcomes");
 const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),inline=shallowRef(null),problem=ref(""),busy=ref(false),busyDetail=ref(false),loaded=ref(false);
+const archive=shallowRef([]),archiveCursor=ref(""),archiveOpen=ref(false);
 const choice=computed(()=>directory.value.find(item=>item.id===selected.value));
-let generation=0,directoryGeneration=0,abort=null,detailAbort=null,dead=false;
+let generation=0,directoryGeneration=0,directoryAbort=null,abort=null,detailAbort=null,dead=false;
 const E=encodeURIComponent;
 function invalidate(){++generation;abort?.abort();detailAbort?.abort();busyDetail.value=false;detail.value=null;inline.value=null;}
-function clear(){cards.value=[];cursor.value="";title.value="";loaded.value=false;problem.value="";}
+function clear(){cards.value=[];cursor.value="";title.value="";loaded.value=false;problem.value="";archive.value=[];archiveCursor.value="";archiveOpen.value=false;}
 async function list(more=false,preferred=props.preferredTaskId){
- const seq=++directoryGeneration,bot=props.employeeId; if(!bot)return;
+ const seq=++directoryGeneration,bot=props.employeeId;directoryAbort?.abort();if(!bot){listing.value=false;return;}
+ const req=directoryAbort=new AbortController();listing.value=true;
  const pref=props.tasks?.find(t=>t.id===preferred)?.matterId,focus=selected.value||pref;
- const query=new URLSearchParams();if(more&&directoryCursor.value)query.set("before",directoryCursor.value);
- if(focus)query.set("focus",focus);
+ const query=new URLSearchParams({view:"directory"});if(more&&directoryCursor.value)query.set("before",directoryCursor.value);
+ // An authorized old canonical anchor can gain a genuine real matter on
+ // its first host write. Preserve what the user selected, not its obsolete
+ // display-only ID. The server resolves the actual row and scope again.
+ const resolveOld=focus?.startsWith("old.")&&choice.value?.anchor;
+ if(resolveOld)query.set("from",resolveOld);else if(focus)query.set("focus",focus);else if(preferred)query.set("from",preferred);
  try{
- const val=await props.api("/employees/"+E(bot)+"/matters"+(query.size?"?"+query:""));
+ const val=await props.api("/employees/"+E(bot)+"/matters"+(query.size?"?"+query:""),"GET",undefined,{signal:req.signal,priority:"high"});
  if(dead||seq!==directoryGeneration||bot!==props.employeeId)return;
- if(focus&&val.focused!==null&&val.focused?.id!==focus)throw Error("stale matter focus");
+ if(focus&&!resolveOld&&val.focused!==null&&val.focused?.id!==focus)throw Error("stale matter focus");
  const page=[...(more?directory.value.map(i=>i.id===focus?val.focused:i).filter(Boolean):[]),...val.items];
  // When the chosen matter is on an older page, the backend returns its
  // exact, currently authorized entry (one extra PK lookup) alongside the page.
  // Do not retain stale, unauthorized old selector entries on refresh.
- if(val.focused&&!page.some(i=>i.id===focus))page.push(val.focused);
+ if(val.focused&&!page.some(i=>i.id===val.focused.id))page.push(val.focused);
  directory.value=[...new Map(page.map(i=>[i.id,i])).values()];directoryCursor.value=val.before||"";
  const candidate=val.focused||directory.value.find(i=>i.id===pref)||directory.value[0];
  if(!candidate){invalidate();clear();busy.value=false;selected.value="";loaded.value=true;return;}
  const changed=selected.value!==candidate.id;selected.value=candidate.id;
  if(changed||!more){emit("select-anchor",candidate.anchor);await load();}
  }catch{if(seq===directoryGeneration&&!dead){invalidate();clear();directory.value=[];directoryCursor.value="";busy.value=false;problem.value="暂时无法打开事项。";}}
+ finally{if(seq===directoryGeneration&&!dead)listing.value=false;}
+}
+async function readArchive(c,bot,token,append=false){
+ const q=new URLSearchParams({view:"records",anchor:c.anchor,lane:lane.value});if(append&&archiveCursor.value)q.set("before",archiveCursor.value);
+ const v=await props.api("/employees/"+E(bot)+"/matters?"+q,"GET",undefined,{signal:abort?.signal});
+ if(dead||token!==generation)return;
+ if(v.id!==c.id||!Array.isArray(v.records))throw Error("stale archive");
+ archive.value=[...new Map([...(append?archive.value:[]),...v.records].map(r=>[r.task,r])).values()];archiveCursor.value=v.before||"";archiveOpen.value=true;
+}
+async function showArchive(more=false){
+ const c=choice.value;if(!c)return;
+ const token=generation;busyDetail.value=true;
+ try{await readArchive(c,props.employeeId,token,more);}catch{if(token===generation)problem.value="暂时无法读取原记录。";}
+ finally{if(token===generation)busyDetail.value=false;}
 }
 async function load(more=false){
  const c=choice.value;if(!c)return;
  const oldCursor=more?cursor.value:null;invalidate();const token=generation,mode=lane.value,bot=props.employeeId;
  const req=abort=new AbortController();busy.value=true;if(!more)clear();else problem.value="";
  try{
+ if(c.historical){
+   // Old records have real original IDs but no proven publication-time matter
+   // binding. Never claim their drafts or machine progress were publications.
+   await readArchive(c,bot,token);
+   if(!dead&&token===generation){title.value=c.title;loaded.value=true;}return;
+ }
  const q=new URLSearchParams({lane:mode});if(oldCursor)q.set("before",oldCursor);
  const v=await props.api("/employees/"+E(bot)+"/tasks/"+E(c.anchor)+"/matter-feed?"+q,"GET",undefined,{signal:req.signal});
  if(dead||token!==generation)return;
@@ -73,16 +99,30 @@ async function open(key,summary=false){
  }catch{if(!dead&&token===generation&&!req.signal.aborted){detail.value=null;problem.value="该版本已不可查看，请刷新事项。";}}
  finally{if(token===generation&&!req.signal.aborted)busyDetail.value=false;}
 }
-function switchTo(id){++directoryGeneration;selected.value=id;emit("select-anchor",choice.value?.anchor);void load();}
+async function openArchivedReport(r){
+ inline.value=null;
+ const req=(detailAbort?.abort(),detailAbort=new AbortController()),token=generation;
+ busyDetail.value=true;
+ try{const report=await props.api("/employees/"+E(props.employeeId)+"/tasks/"+E(r.task)+"/delivery-versions/"+E(r.version),"GET",undefined,{signal:req.signal});
+ if(report?.id!==r.version)throw Error("stale report");
+ if(!dead&&token===generation&&!req.signal.aborted)detail.value={card:{kind:"report",title:r.title,at:r.at,task:r.task,version:r.version},report};
+ }catch{if(token===generation&&!req.signal.aborted)problem.value="该版本已不可查看。";}
+ finally{if(token===generation&&!req.signal.aborted)busyDetail.value=false;}
+}
+function switchTo(id){++directoryGeneration;directoryAbort?.abort();listing.value=false;selected.value=id;emit("select-anchor",choice.value?.anchor);void load();}
 function switchLane(value){if(value!==lane.value){lane.value=value;void load();}}
 const membership=computed(()=>JSON.stringify((props.tasks||[]).map(t=>[t.id,t.matterId])));
-const signature=computed(()=>JSON.stringify((props.tasks||[]).filter(t=>t.matterId===selected.value).map(t=>
+const signature=computed(()=>JSON.stringify((props.tasks||[]).filter(t=>t.matterId===selected.value||!t.matterId).map(t=>
  [t.id,t.status,t.revision,t.requirementHistory?.at(-1)?.at,t.requirementHistory?.at(-1)?.version,t.requirementAlignment,!!t.supplementPending,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.deliveryVersions?.at(-1)?.ownerOnly,t.attentionSeq])));
 watch(()=>props.employeeId,()=>{invalidate();clear();selected.value="";directory.value=[];directoryCursor.value="";void list();},{immediate:true});
 watch(membership,(_,old)=>{if(old!==undefined)void list();});
-watch(signature,(n,p)=>{if(choice.value&&n!==p&&p!=="[]"){const keep=detail.value?.card.key;
+watch(signature,(n,p)=>{if(choice.value&&n!==p&&p!=="[]"){
+ // Membership update handles old→current canonical resolution. Avoid a
+ // second stale archived read while that exact replacement is in flight.
+ if(choice.value.historical&&props.tasks?.some(t=>t.id===choice.value.anchor&&t.matterId))return;
+ const keep=detail.value?.card.key;
  void load().then(()=>{if(keep&&!problem.value)void open(keep);});}});
-onBeforeUnmount(()=>{dead=true;directoryGeneration++;invalidate();});
+onBeforeUnmount(()=>{dead=true;directoryGeneration++;directoryAbort?.abort();invalidate();});
 const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变更"):({step:"产物",report:"结论",decision:"等你决定"}[card.kind]||"记录");
 </script>
 <template>
@@ -94,9 +134,10 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
     <button type="button" :aria-pressed="lane==='outcomes'" @click="switchLane('outcomes')">产物与结论</button><button type="button" :aria-pressed="lane==='intents'" @click="switchLane('intents')">意图</button>
   </div>
   <p v-if="problem" role="alert">{{problem}}</p>
-  <p v-else-if="!directory.length&&loaded">暂无已登记事项。</p>
+  <p v-else-if="listing&&!directory.length" role="status">正在打开事项…</p>
+  <p v-else-if="!directory.length&&loaded">{{directoryCursor?'可继续查看更早的事项。':'暂无已登记事项。'}}</p>
   <p v-else-if="busy&&!cards.length" role="status">正在读取…</p>
-  <p v-else-if="loaded&&!cards.length" class="empty">{{lane==='intents'?'当前没有已记录的进行中意图。':'还没有已登记的产物。未留存当时事项归属的历史版本，仍可在原记录查看。'}}</p>
+  <p v-else-if="loaded&&!cards.length&&!(choice?.historical&&(lane==='outcomes'||archive.length))" class="empty">{{lane==='intents'?'当前没有已记录的进行中意图。':'还没有已登记的产物。未留存当时事项归属的历史版本，仍可在原记录查看。'}}</p>
   <article v-if="detail" class="opened">
    <button type="button" class="ghost" @click="detail=null">返回时间线</button><small>{{label(detail.card)}} · {{shortTime(detail.card.at)}}</small><h3>{{detail.card.title}}</h3>
    <ReportReading v-if="detail.report" :text="detail.report.body||detail.report.text" :detail="detail.report" :version-id="detail.card.version" :employee-id="employeeId" :task-id="detail.card.task" :archive-base="filesArchiveBase(employeeId,detail.card.task)" :api="api"/>
@@ -121,10 +162,21 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
     <button v-if="item.kind==='decision'&&item.task&&!readOnly" class="ghost" @click="emit('open-task',item.task)">回复</button></div>
    </li>
   </ol>
+  <div v-if="!detail&&choice&&lane==='outcomes'&&loaded" class="archive">
+   <button v-if="!archiveOpen&&!choice.historical" type="button" class="ghost" :disabled="busyDetail" @click="showArchive()">查看相关原记录</button>
+   <template v-if="archiveOpen"><small>原始记录 · 保留当时的交付与附件</small>
+    <ol><li v-for="r in archive" :key="r.task"><div><strong>{{r.title}}</strong><button v-if="r.version" type="button" class="ghost" @click="openArchivedReport(r)">查看当时的原报告</button><button type="button" class="ghost" @click="emit('open-task',r.task)">打开原记录</button></div><time v-if="r.at">{{shortTime(r.at)}}</time></li></ol>
+    <button v-if="archiveCursor" type="button" class="ghost" :disabled="busyDetail" @click="showArchive(true)">更早的原记录</button>
+   </template>
+  </div>
+  <ol v-if="!detail&&lane==='intents'&&choice?.historical&&archive.length" class="feed"><li v-for="r in archive" :key="r.task"><strong>当前意图</strong><h3>{{r.goal}}</h3><p>{{r.acceptance}}</p></li></ol>
+  <button v-if="!detail&&lane==='intents'&&choice?.historical&&archiveCursor" type="button" class="ghost" @click="showArchive(true)">更早的记录</button>
   <button v-if="!detail&&cursor" :disabled="busy" class="ghost" @click="load(true)">更早的记录</button>
  </section>
 </template>
 <style scoped>
+.archive ol{list-style:none;margin:.35rem 0;padding:0}.archive li{display:flex;align-items:center;gap:.5rem}.archive li button{text-align:start;white-space:normal;overflow-wrap:anywhere}.archive time,.archive small{color:var(--muted);font-size:.85em}
+
 .matter-workspace{max-width:760px;margin:0 auto;padding:16px;display:grid;gap:12px;grid-template-columns:minmax(0,1fr);overflow-wrap:anywhere}
 header,.choose,.lane,.meta,.actions{display:flex;align-items:center;gap:8px;min-width:0}
 header{font-size:18px;font-weight:650;justify-content:space-between}.choose>span,.meta,.empty,small{color:var(--muted);font-size:12px}

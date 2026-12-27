@@ -400,8 +400,8 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
         <span>搜索</span>
         <kbd class="shortcut-kbd">Ctrl K</kbd>
       </button>
-      <button v-if="selected" type="button" class="link" @click="emit('open', selected.id)">打开任务页</button>
-      <button v-else type="button" class="link" @click="showAllTasks">全部任务</button>
+      <button v-if="selected" type="button" class="link" @click="emit('open', selected.id)">打开原记录</button>
+      <button v-else type="button" class="link" @click="showAllTasks">全部事项</button>
       <button type="button" class="icon sm" :aria-label="selected ? '关闭任务详情' : '收起工作面板'" :title="selected ? '关闭任务详情，返回任务列表' : '收起工作面板'" @click="handleHeaderClose"><Icon name="close" :size="16" /></button>
     </header>
     <div v-if="selected" class="panel-scroll detail">

@@ -414,6 +414,10 @@ watch(selectedEmployee, () => {
 });
 watch(employeeTab, (tab, previous) => {
   if (tab === "intent" && previous !== "intent") {
+    // Original records request a heavy full task snapshot. On a quick return
+    // that response is discarded by the tab check below anyway; cancel it
+    // so a mobile connection is free for the selected matter's read.
+    if(previous==="tasks")employeeFetchController?.abort();
     const focus = previous === "tasks" ? employeeTaskFocus.value : previous === "chat" ? selectedChatTaskId.value : "";
     if (focus) employeeIntentAnchor.value = focus;
     // The tab normally consumes the already-authorized compact task list.
@@ -713,10 +717,9 @@ const employeeStatus = computed(() =>
 );
 const employeeTabs = computed(() => {
   const bot = employee.value;
-  if (bot.readOnly) return [["tasks", "任务"], ["intent", "事项"], ...(bot.mine === false ? [["settings", "设置"]] : [])];
+  if (bot.readOnly) return [["intent", "事项"], ...(bot.mine === false ? [["settings", "设置"]] : [])];
   return [
     ["chat", "对话"],
-    ["tasks", "任务"],
     ["intent", "事项"],
     ...(bot.mine ? [["schedule", "日程表"]] : []),
     ...(bot.canManage || bot.canAccessBrowser ? [["browser", "浏览器"]] : []),
@@ -738,8 +741,8 @@ watch([
   () => employee.value.canAccessBrowser,
 ], () => {
   if (employee.value.id !== selectedEmployee.value) return;
-  if (employee.value.mine === false && !employeeTabs.value.some(([tab]) => tab === employeeTab.value)) {
-    employeeTab.value = employee.value.readOnly ? "tasks" : "chat";
+  if (employee.value.mine === false && employeeTab.value !== "tasks" && !employeeTabs.value.some(([tab]) => tab === employeeTab.value)) {
+    employeeTab.value = employee.value.readOnly ? "intent" : "chat";
   }
 });
 async function openBotAlert(alert) {
@@ -778,9 +781,10 @@ function defaultTaskFilter() {
 }
 function showTasks(filter = "") {
   employeeTaskFilter.value = filter || defaultTaskFilter();
+  employeeIntentAnchor.value = filter === "attention" ? attentionTasks.value[0]?.id || "" : "";
   employeeTaskFocus.value = "";
   workRailOpen.value = false;
-  employeeTab.value = "tasks";
+  employeeTab.value = "intent";
 }
 const employeeGroups = computed(() => [
   { key: "mine", entries: employees.value.filter(e => e.mine) },
@@ -903,7 +907,7 @@ const tutorialDraft = computed(() => {
 });
 const safeAutoLesson = computed(() => authenticated.value && onboardingReady.value && tutorialSettled.value
   && !clientAuthorization.value && !paletteOpen.value && employeeWorkspaceActive.value && !creatingEmployee.value && !employeeSession.value && !employeeTaskFocus.value && !selectedChatTaskId.value
-  && (employeeTab.value === "chat" || employee.value.readOnly && employeeTab.value === "tasks")
+  && (employeeTab.value === "chat" || employee.value.readOnly && employeeTab.value === "intent")
   && !navigationOpen.value && !workRailOpen.value && !takeoverRequests.value.length && !attentionTasks.value.length && !tutorialDraft.value);
 const showOnboarding = computed(() => authenticated.value && onboardingReady.value && tutorialWindow.value
   && onboarding.value?.status === "active" && !takeoverRequests.value.length);
@@ -1476,7 +1480,7 @@ async function enter(result) {
       if (employee.value.readOnly) {
         employeeSession.value = "";
         employeeTaskFocus.value = route.task || "";
-        employeeTab.value = !route.task && ["settings","intent"].includes(route.tab) ? route.tab : "tasks";
+        employeeTab.value = route.task ? "tasks" : route.tab === "settings" ? "settings" : "intent";
       } else if (route.session) {
         employeeSession.value = route.session;
         employeeTab.value = "chat";
@@ -1487,7 +1491,7 @@ async function enter(result) {
       } else {
         employeeSession.value = "";
         employeeTaskFocus.value = "";
-        employeeTab.value = route.tab && EMPLOYEE_TABS.includes(route.tab) ? route.tab : "chat";
+        employeeTab.value = route.tab === "tasks" ? "intent" : route.tab && EMPLOYEE_TABS.includes(route.tab) ? route.tab : "chat";
       }
       resetEmployeeVisitedTabs(employeeTab.value);
     }
@@ -1523,8 +1527,8 @@ async function enter(result) {
       if (selectedEmployee.value !== landingId || view.value !== "employee") return;
       if (route.task) {
         await openEmployeeTask(route.task);
-      } else if (route.tab && !employeeTabs.value.some(([tab]) => tab === employeeTab.value)) {
-        employeeTab.value = employee.value.readOnly ? "tasks" : "chat";
+      } else if (route.tab && route.tab !== "tasks" && !employeeTabs.value.some(([tab]) => tab === employeeTab.value)) {
+        employeeTab.value = employee.value.readOnly ? "intent" : "chat";
         resetEmployeeVisitedTabs(employeeTab.value);
       }
     });
@@ -2419,7 +2423,7 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
     }
     prepareEmployee(id);
     if (employee.value.readOnly && !["settings","intent"].includes(employeeTab.value) && !includeOutputs) {
-      employeeTab.value = "tasks";
+      employeeTab.value = "intent";
       return await loadEmployee(passive, forceReplace, { skipList: true, fresh: true });
     }
     const params = [];
@@ -2528,7 +2532,7 @@ async function chooseEmployee(id, taskId = "") {
   }
   employeeSession.value = "";
   employeeEvent.value = null;
-  employeeTab.value = taskId || employee.value.readOnly ? "tasks" : "chat";
+  employeeTab.value = taskId ? "tasks" : employee.value.readOnly ? "intent" : "chat";
   if (changed && typeof resetEmployeeVisitedTabs === "function") resetEmployeeVisitedTabs(employeeTab.value);
   const task = taskId && employee.value.tasks?.find((entry) => entry.id === taskId);
   employeeTaskFilter.value = !task ? "active" : ended(task.status) ? "history" : ["waiting", "approval"].includes(task.status) ? "attention" : ["running", "recovering"].includes(task.status) ? "active" : "waiting";
@@ -2724,6 +2728,10 @@ async function openEmployeeTask(id) {
   employeeTab.value = "tasks";
 }
 function selectEmployeeTask(id) {
+  if (!id && employeeTab.value === "tasks") {
+    employeeIntentAnchor.value = employeeTaskFocus.value || employeeIntentAnchor.value;
+    employeeTab.value = "intent";
+  }
   employeeTaskFocus.value = id || "";
   if (!id) {
     if (typeof employeeFocusedTask !== "undefined") employeeFocusedTask.value = null;
@@ -2814,7 +2822,7 @@ async function chooseEmployeeTasks(id) {
   }
   employeeSession.value = "";
   employeeEvent.value = null;
-  employeeTab.value = "tasks";
+  employeeTab.value = "intent";
   employeeTaskFilter.value = "attention";
   employeeTaskFocus.value = "";
   memoryID.value = "";
@@ -2823,7 +2831,7 @@ async function chooseEmployeeTasks(id) {
   creatingEmployee.value = false;
   view.value = "employee";
   closeNavigation();
-  if (changed) resetEmployeeVisitedTabs("tasks");
+  if (changed) resetEmployeeVisitedTabs("intent");
   await refreshEmployee(false, { skipList: employees.value.some((entry) => entry.id === id) });
 }
 async function loadMoreEmployeeHistory() {
@@ -3408,10 +3416,11 @@ async function applyRoute(route) {
       const id = employees.value.some((e) => e.id === route.employee) ? route.employee : selectedEmployee.value;
       const taskId = route.session ? "" : route.task || "";
       if (id && (id !== selectedEmployee.value || creatingEmployee.value || employee.value.id !== id)) await chooseEmployee(id, taskId);
-      else if (!route.session || view.value !== "employee") { creatingEmployee.value = false; employeeSession.value = ""; employeeTaskFocus.value = taskId; employeeTab.value = taskId || employee.value.readOnly ? "tasks" : "chat"; view.value = "employee"; }
+      else if (!route.session || view.value !== "employee") { creatingEmployee.value = false; employeeSession.value = ""; employeeTaskFocus.value = taskId; employeeTab.value = taskId ? "tasks" : employee.value.readOnly ? "intent" : "chat"; view.value = "employee"; }
       if (id && selectedEmployee.value === id) {
         if (route.session && !employee.value.readOnly) openEmployee(route.session);
         else if (route.task) await openEmployeeTask(route.task);
+        else if (route.tab === "tasks") employeeTab.value = "intent";
         else if (employeeTabs.value.some(([tab]) => tab === route.tab)) employeeTab.value = route.tab;
       }
     }
@@ -3687,7 +3696,7 @@ const unread = useUnread(
             :tone="employeeTone"
             :working="employeeWorkspaceActive && !employee.sleeping && activeTasks.some((task) => task.status === 'running')"
             :tabs="employeeTabs"
-            :tab="employeeTab"
+            :tab="employeeTab === 'tasks' ? 'intent' : employeeTab"
             :counts="employeeCounts"
             :deleting="employeeDeleting"
             :show-work="employeeTab === 'chat'"
@@ -3762,7 +3771,7 @@ const unread = useUnread(
           <div v-if="employeeTab === 'settings' && employee.mine === false && selectedEmployee && employee.id === selectedEmployee" class="page-scroll">
             <BotSharedSettings :key="selectedEmployee" :api="api" :employee="employee" :leaving="employeeLeaving" @changed="applySharedSettings" @leave="leaveEmployeeShare" />
           </div>
-          <details v-if="employee.readOnly && employeeTab === 'tasks' && employee.alerts?.length" class="bot-alerts">
+          <details v-if="employee.readOnly && employeeTab === 'intent' && employee.alerts?.length" class="bot-alerts">
             <summary>任务通知 · {{ employee.alerts.filter(a => !a.read).length }} 条未读</summary>
             <button v-for="alert in employee.alerts" :key="alert.id" type="button" class="ghost" @click="openBotAlert(alert)">
               <strong>{{ alert.read ? '' : '● ' }}{{ alert.title }}</strong>

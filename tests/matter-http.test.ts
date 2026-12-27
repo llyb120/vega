@@ -71,6 +71,60 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
   await get(route(aId)+"?limit=51",400);await get(route(aId)+"?before=wrong",400);
   const login=async(username:string)=>{headers={Origin:origin,"Content-Type":"application/json"};await post("/auth/login",{username,password});return headers;};
   const readHeaders=await login("matter-viewer");headers=ownerHeaders;
+  await t.test("unified read-only history: originals, real parent/retry links, unrelated and exceptional records",async()=>{
+    const all="/matters?view=directory",records=(id:string,lane="outcomes")=>base+"/matters?view=records&anchor="+encodeURIComponent(id)+"&lane="+lane;
+    const rows:any[]=[];
+    const add=async(id:string,attrs:any={})=>{
+      const t={...legacy,id,createdAt:legacy.createdAt+1000+rows.length,...attrs};
+      rows.push(t);await store.putEmployeeTask(bot.id,t.id,["running","waiting"].includes(t.status),t.createdAt,JSON.stringify(t));return t;
+    };
+    const root=await add("hist-real-root",{chainId:"chain-synthetic",chainSeq:1,title:"同名",requirementHistory:[version]});
+    const follow=await add("hist-real-follow",{chainId:root.chainId,chainSeq:2,parentId:root.id,origin:root.id,edgeKind:"follow_up",status:"running",requirementHistory:[version]});
+    const retry=await add("hist-real-retry",{chainId:root.chainId,chainSeq:3,retryOf:follow.id,origin:follow.id,edgeKind:"retry",status:"sealed",requirementHistory:[version]});
+    const same=await add("hist-independent",{title:"同名"}),unknown=await add("hist-incomplete",{chainId:root.chainId,chainSeq:4,parentId:root.id,edgeKind:"fork"});
+    const cross=await add("hist-cross",{chainId:root.chainId,chainSeq:5,parentId:root.id,edgeKind:"follow_up",creatorId:alice.id});
+    const rsi=await add("hist-unproven-grant",{rsi:{kind:"work",planId:root.id},chainId:root.chainId,chainSeq:6,parentId:root.id,edgeKind:"follow_up"});
+    const privateVersion=await add("hist-private-intent",{status:"running",deliveryVersions:[{id:"private",status:"draft",ownerOnly:owner.id}],requirementHistory:[{...version,goal:"PRIVATE_ARCHIVE_MARKER"}]});
+    const existing=(await employee.findTask(aId))!;
+    const currentChild=await add("hist-current-child",{createdAt:existing.createdAt+5000,title:"旧续作仍可打开",chainId:existing.chainId,chainSeq:990,parentId:aId,origin:aId,edgeKind:"follow_up"});
+    const pub=await add("hist-real-report",{chainId:root.chainId,chainSeq:8,edgeKind:"subtask",parentId:follow.id,origin:follow.id});
+    pub.workSession=(await store.newSession({employeeId:bot.id,ownerId:owner.id,taskId:pub.id,cwd:dir})).id;
+    const {saveDeliveryVersion,VersionFiles}=await import("../server/core/delivery-versions");
+    const attachment=new VersionFiles(),bytes=Buffer.from("历史附件原始字节");
+    await attachment.stage(store,bot.id,pub,[{name:"归档.txt",data:bytes}]);
+    const first=await saveDeliveryVersion(store,bot.id,pub,"第一版真实结论","final",attachment,"第一版冻结正文");
+    const latest=await saveDeliveryVersion(store,bot.id,pub,"第二版真实结论","final",undefined,"第二版冻结正文");
+    await store.putEmployeeTask(bot.id,pub.id,false,pub.createdAt,JSON.stringify(pub));
+    const beforeRows=await store.employeeTasks(bot.id),beforeRegistry=await count();
+    try{
+      let leave!:()=>void,ready!:()=>void;const entered=new Promise<void>(r=>ready=r),hold=new Promise<void>(r=>leave=r);
+      const writer=store.transaction(async()=>{ready();await hold;});await entered;
+      let catalogue:any;
+      try{
+        catalogue=await Promise.race([get(base+all),new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error("matter navigation waited for unrelated writer")),3000);t.unref();})]);
+      }finally{leave();await writer;}
+      const anchors=catalogue.items.map((r:any)=>r.anchor);
+      for(const v of [root,same,unknown,cross,rsi,privateVersion])assert(anchors.includes(v.id),v.id);
+      for(const v of [follow,retry,pub,currentChild])assert(!anchors.includes(v.id),v.id);
+      const original=await get(records(root.id));
+      assert.deepEqual(original.records.map((r:any)=>r.task),[pub.id,retry.id,follow.id,root.id]);
+      assert.equal(original.records[0].version,latest!.version.id);
+      assert.equal(original.records[0].excerpt,undefined,"frozen body opening is not a published conclusion summary");
+      assert.equal((await get(base+"/tasks/"+pub.id+"/delivery-versions/"+original.records[0].version)).body,"第二版冻结正文");
+      const originalPath=base+"/tasks/"+pub.id+"/delivery-versions/"+first!.version.id;
+      assert.equal((await get(originalPath)).body,"第一版冻结正文");const file=await fetch(origin+"/api"+originalPath+"/files/0",{headers});
+      assert(file.ok);assert.equal(await file.text(),"历史附件原始字节");
+      assert.equal((await get(base+all+"&from="+pub.id)).focused.anchor,root.id);
+      assert.deepEqual((await get(records(root.id,"intents"))).records.map((r:any)=>r.task),[follow.id],"terminal intents remain hidden");
+      assert((await get(records(aId))).records.some((r:any)=>r.task===currentChild.id),"existing genuine registered member remains canonical");
+      assert.equal((await get(records(rsi.id))).records.length,1);
+      headers=readHeaders;assert(!(await get(base+all)).items.some((r:any)=>r.anchor===rsi.id));await get(records(rsi.id),404);
+      assert.equal((await get(records(privateVersion.id,"intents"))).records.length,0);
+      headers=ownerHeaders;
+      const twice=await get(base+all);assert.deepEqual(twice,catalogue);
+      assert.equal(await count(),beforeRegistry);assert.deepEqual(await store.employeeTasks(bot.id),beforeRows);
+    }finally{headers=ownerHeaders;for(const t of rows)await store.deleteEmployeeTask(t.id);}
+  });
   await t.test("active-only pages qualify exact active members before LIMIT, with stable ties, stale rows and terminal transitions",async()=>{
     const registered=(await employee.findTask(aId))!, rootKey=String(registered.createdAt).padStart(16,"0")+":"+aId;
     const kind="matter-members:"+bot.id+":"+whole.matterId;

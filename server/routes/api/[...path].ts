@@ -1,3 +1,4 @@
+import { HistoryCatalog,validCatalogId,validHistoryCursor } from "../../core/historical-matters";
 import {listRegisteredMatters,readMatterFeed} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
 import { deliveryProofSlice, publishedHistory } from "../../core/delivery-versions";
@@ -1431,6 +1432,28 @@ export default defineEventHandler(async (event) => {
         check(index, 404, "对话不存在");
         return index;
       }
+      // Unified directory is read-only; archive references are not executable matter IDs.
+      if(path[2]==="matters"&&path.length===3&&method==="GET"&&query.has("view")){
+        setHeader(event,"Cache-Control","no-store");
+        const mode=query.get("view"),before=query.get("before")??undefined,focus=query.get("focus")??undefined,anchor=query.get("anchor")??undefined,from=query.get("from")??undefined;
+        check((mode==="directory"||mode==="records")&&[...query.keys()].every(k=>["view","before",...(mode==="directory"?["focus","from"]:["anchor","lane"])].includes(k)&&query.getAll(k).length===1)&&
+          (before===undefined||validHistoryCursor(before))&&(focus===undefined||validCatalogId(focus))&&(from===undefined||!focus&&!!from&&from.length<=256)&&
+          (mode!=="records"||!!anchor&&anchor.length<=256&&(!query.has("lane")||["outcomes","intents"].includes(query.get("lane")!))),400,"Invalid matter history request");
+        const view={employee:employee.employeeId,owner:base.ownerId,user:user.id,mine:access.mine,share,alignment:alignmentEnabled(profile)};
+        const h=new HistoryCatalog(store,view);
+        // The main navigation is metadata only. Use the normal WAL reader, not
+        // SQLite's process-wide BEGIN IMMEDIATE just to list an employee's work.
+        // Expanded original reports/intents need a consistent source snapshot.
+        const result=mode==="directory"?await h.list(before,focus,from):
+          await store.transaction(()=>h.records(anchor!,before,query.get("lane")==="intents"));
+        const liveUser=await auth.user(user.id),p=await employee.profile(),liveShare=await getShare(store,p);
+        const live=liveUser&&botAccess(p,liveShare,liveUser);
+        // Recheck both the BOT and the source group grant before returning pointers.
+        const grant=(s:typeof share)=>JSON.stringify([s?.sources,s?.members.find(m=>m.userId===user.id)]);
+        check(result&&!employee.deleting&&!liveUser?.disabled&&p.ownerId===base.ownerId&&live?.visible&&live.mine===access.mine&&
+          live.writable===access.writable&&grant(liveShare)===grant(share)&&alignmentEnabled(p)===view.alignment,404,"事项不可用");
+        return result;
+      }
       if(path[2]==="matters"&&path.length===3&&method==="GET"){
         setHeader(event,"Cache-Control","no-store");
         const before=query.get("before")??undefined,focus=query.get("focus")??undefined;
@@ -1449,14 +1472,14 @@ export default defineEventHandler(async (event) => {
         const id=decodeURIComponent(path[3]),anchor=await employee.findTask(id);check(anchor,404,"事项不存在");
         let result;
         try{result=await readMatterFeed(store,employee.employeeId,base.ownerId,anchor,{
-          user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile)
+          user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share
         },lane as "outcomes"|"intents",limit,query.get("before")??undefined,query.get("exact")??undefined);}catch(err){
           if(err instanceof Error&&/^Invalid (event reference|matter cursor)$/.test(err.message))check(false,400,"Invalid matter cursor");
           throw err;
         }
         const liveUser=await auth.user(user.id),liveProfile=await employee.profile(),liveAnchor=await employee.findTask(id);
-        const live=liveUser&&botAccess(liveProfile,await getShare(store,liveProfile),liveUser);
-        check(result&&live?.visible&&!liveUser?.disabled&&live.mine===access.mine&&live.writable===access.writable&&
+        const liveShare=await getShare(store,liveProfile),live=liveUser&&botAccess(liveProfile,liveShare,liveUser);
+        check(result&&live?.visible&&(lane!=="intents"||JSON.stringify(liveShare)===JSON.stringify(share))&&!liveUser?.disabled&&live.mine===access.mine&&live.writable===access.writable&&
           liveProfile.ownerId===base.ownerId&&alignmentEnabled(liveProfile)===alignmentEnabled(profile)&&!employee.deleting&&liveAnchor&&liveAnchor.matterId===result.matterId&&
           (await registeredMatter(store,employee.employeeId,base.ownerId,liveAnchor))?.id===result.matterId,404,"事项不可用");
         return result;
