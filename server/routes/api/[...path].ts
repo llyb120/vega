@@ -1614,7 +1614,16 @@ export default defineEventHandler(async (event) => {
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以交接执行权");
         const taskId = String(path[3] || "");
         if (a.action === "status") return engine.handoffs.status(employee.employeeId, taskId);
-        if (a.action === "to-cloud") return engine.handoffs.toCloud(employee.employeeId, taskId, { source: "manual" });
+        if (a.action === "to-cloud") {
+          if(!engine.browsers.tabPool||process.env.VEGA_RUNTIME_TAB_ADMISSION!=="1")
+            return engine.handoffs.toCloud(employee.employeeId,taskId,{source:"manual"});
+          const life=tabRequestLifetime(event);
+          try {
+            return await engine.handoffs.toCloud(employee.employeeId,taskId,{source:"manual",browserRestore:{
+              signal:life.signal,authorize:privateHttpBrowserAuthority(who,life.signal,async p=>await employee.manageable(p.user),true),
+            }});
+          }finally{life.done();}
+        }
         if (a.action === "to-local") return engine.handoffs.toLocal(employee.employeeId, taskId, { clientId: a.clientId });
         check(false, 400, "action 是 to-cloud、to-local 或 status");
       }
