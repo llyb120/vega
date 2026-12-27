@@ -187,7 +187,10 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         phaseView: str("仅 section=phases 且传 phaseSession 时可选：result（默认，完整结论）或 evidence（改文件/校验/URL/截图证据）", { enum: ["result", "evidence"] }),
         query: str("仅 section=search 时必填：检索关键词（如文件名、接口名、报错词、字段名）", { minLength: 1, maxLength: 500 }),
         positions: { type: "array", minItems: 1, maxItems: 12, items: int("执行会话消息序号", { minimum: 1 }), description: "仅 section=transcript 时可选：读取指定消息序号原文（可从 search 或 overview 关键回执获取）" },
-        offset: int("可选：分页起始位置（annotations/deliverable/evidence/step_output/brief/phases 按字符从 0 起；transcript 按消息序号从 1 起）", { minimum: 0 }),
+        publicationVersion: str("仅 section=deliverable：读取当前精确公开交付版本，沿用上次返回的 version；发生更新需重新定位。", {minLength:1,maxLength:200}),
+        publicationCursor: str("仅 section=deliverable：沿用已发布正文分页返回的 publicationCursor；和公开版本、当前授权绑定。", {minLength:1,maxLength:320}),
+        tail: {type:"boolean",description:"仅 section=deliverable 的公开版本读取：直接取最后 limit 个字符；勿与 offset 或 publicationCursor 同用。"},
+        offset: int("可选：分页起始位置（annotations/deliverable/evidence/step_output/brief/phases 按字符从 0 起；transcript 按消息序号从 1 起）。公开正文以返回的 totalChars/nextOffset 为准。", { minimum: 0 }),
         limit: int("可选：分页大小（字符数上限 9500；transcript 消息条数上限 30）", { minimum: 1, maximum: 9500 }),
       },
       ["taskId"]));
@@ -601,7 +604,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
 
     case "employee_status": return employee(defined({ action: "list", id: a.taskId, templateId: a.templateId, includeSilent: a.includeSilent, key: a.dedupeKey, status: a.status === "all" ? undefined : a.status, query: a.memoryQuery }));
     case "employee_task_inspect":
-      return employee(defined({ action: "inspect", id: a.taskId, section: a.section, region: a.region, step: a.step, phaseSession: a.phaseSession, phaseView: a.phaseView, query: a.query, positions: a.positions, offset: a.offset, limit: a.limit }), "task");
+      return employee(defined({ action: "inspect", id: a.taskId, section: a.section, region: a.region, step: a.step, phaseSession: a.phaseSession, phaseView: a.phaseView, query: a.query, positions: a.positions, offset: a.offset, limit: a.limit,publicationVersion:a.publicationVersion,publicationCursor:a.publicationCursor,tail:a.tail }), "task");
     case "employee_task_delegate":
       if (!ctx.group || ctx.kind !== "chat") throw new ArgumentError("仅群聊中可委派");
       return employee(defined({ action: "delegate", targetId: a.targetEmployeeId, text: a.instructions, id: a.taskId }));

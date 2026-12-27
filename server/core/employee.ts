@@ -48,6 +48,7 @@ import { bindPublicationMedia, type PublicationFile } from "./verification-media
 import { verificationVideoAnchors } from "../../shared/verification-media";
 import { ATTACHMENT_BYTES, ATTACHMENTS_BYTES, ATTACHMENTS_MAX, fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { archiveTasks, deletedTasks, dmDispatchReceipt, dmSourceSeq, updateBusinessLink } from "./task-routing";
+import { compactMatterLaunch } from "./matter-launch-context";
 import { ensureTaskMatter, matterForNewTask, matterForRedispatch, type MatterContext } from "./matters";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory, deliveryOwnerBinding } from "./retired-task-history";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRecord, type PreviewRef } from "./previews";
@@ -67,7 +68,7 @@ import {
   versionText,
   VersionFiles,
   type DeliveryVersion,
-  publishedHistory,
+  publishedHistory, publishedLaunchHistory,
 } from "./delivery-versions";
 import { isFinalDeliveryVersionStatus, type DeliveryVersionEntry } from "../../shared/delivery-version-history";
 import { PARTIAL_OFFER_KIND, PARTIAL_OFFER_STALE, PARTIAL_REVIEW_REQUIRED, PARTIAL_REVIEW_INSTRUCTION, UNVERIFIED_DRAFT_KIND, UNVERIFIED_DRAFT_STALE, isRiskPartial, onlyPreventedActions, partialDigest, partialFence, partialFileDigest, type ReviewedPartial, type UnverifiedDraftOffer } from "./partial-delivery";
@@ -7371,7 +7372,8 @@ export class Employee {
               // The scheduler may still receive a supplement before committing the final result.
               const savedVersion=await saveDeliveryVersion(this.store, this.employeeId, t,
                 versionText(t.summary, replyBody(t, t.summary, t.deliverable, resolvedEvidenceForVersion), caveats, versionFiles), "draft", versionFiles, undefined, undefined, false,undefined,
-                hostDelivery?.phaseReceiptAliases,undefined,hostDelivery?.hostProof);
+                hostDelivery?.phaseReceiptAliases,undefined,hostDelivery?.hostProof,
+                {summary:t.summary,caveats:[...(t.caveats||[])]});
               if(hostDelivery?.hostProof)assert(savedVersion,"宿主证据快照未保存，未交付");
               stop = true;
               return {
@@ -11823,7 +11825,13 @@ export class Employee {
             + FRAME_REFERENCE_RULE + (index.length ? "\n可能相关的任务索引：" + JSON.stringify(index) : "");
         }
       }
-      if (!continuing && !computer && !task.businessParentId && (task.chainId || task.parentId || task.retryOf)) {
+      const compactMatter=!continuing&&!computer&&!checkpointSeq
+        ? await compactMatterLaunch(this.store,this.employeeId,initial.ownerId,task).catch(()=>undefined) : undefined;
+      if(compactMatter){
+        chainContext=compactMatter.text;
+        reviewSources.set(compactMatter.source.id,compactMatter.source);
+      }
+      if (!compactMatter && !continuing && !computer && !task.businessParentId && (task.chainId || task.parentId || task.retryOf)) {
         const actor=taskCreator(task,initial.ownerId);
         const privateSource=(n:Task)=>!!task.group || samePrivateHistory(task,n,initial.ownerId,initial.chatSession);
         const sameScope = (n: Task | undefined): n is Task => !!n &&
@@ -11838,7 +11846,9 @@ export class Employee {
         const base=parent && privateSource(parent) ? parent : undefined, abandoned=retry && privateSource(retry)?retry:undefined;
         // Shared ancestry can contribute only a current published snapshot,
         // never raw ACP, notes, attachments or an inherited workspace grant.
-        const publishedParent=parent && !base && (actor===initial.ownerId || await canUseHistoryDialog(this.store,this.employeeId,actor,task.chatSource?.session))
+        const frozenParent=parent&&(base||actor===initial.ownerId||await canUseHistoryDialog(this.store,this.employeeId,actor,task.chatSource?.session))
+          ? await publishedLaunchHistory(this.store,this.employeeId,parent) : undefined;
+        const publishedParent=parent&&!base&&!frozenParent&&(actor===initial.ownerId||await canUseHistoryDialog(this.store,this.employeeId,actor,task.chatSource?.session))
           ? await publishedHistory(this.store,this.employeeId,parent) : undefined;
         chainNodes=chainNodes.filter(n=>n.id===task.id || privateSource(n));
         for (const node of [base,abandoned,...chainAncestors(chainNodes,task.id).reverse()]) {
@@ -11851,6 +11861,16 @@ export class Employee {
         }
         const parts: string[] = [];
         if(publishedParent)parts.push("前序已发布结论（仅历史参考）："+publishedParent.text);
+        if(checkpointSeq&&frozenParent&&parent&&(frozenParent.limits.length||frozenParent.publicationNotes||frozenParent.unconfirmedLimits)){
+          parts.push("前序冻结限制（历史参考）："+JSON.stringify({taskId:parent.id,version:frozenParent.version,limits:frozenParent.limits,
+            publicationNotes:frozenParent.publicationNotes,...(frozenParent.unconfirmedLimits&&{unconfirmedLimits:"本版全部限制未能确认，请查原文。"})}));
+        }
+        if(frozenParent&&!base&&parent){
+          parts.push("前序已发布版本（仅历史参考）："+JSON.stringify({taskId:parent.id,version:frozenParent.version,status:frozenParent.status,
+            result:frozenParent.richText,limits:frozenParent.limits,publicationNotes:frozenParent.publicationNotes,
+            ...(frozenParent.unconfirmedLimits&&{unconfirmedLimits:"本版全部限制未能确认，请查原文。"}),
+            ...(frozenParent.richNeedsFullVersionRead&&{needsFullVersionRead:true,...(frozenParent.initialPublicationExcerpt&&{publicationOpeningExcerpt:frozenParent.initialPublicationExcerpt,publicationOpeningNote:"仅原文开头节选，并非结论",sourcePublicationChars:frozenParent.publicationChars})})}));reviewSources.set(parent.id,parent);
+        }
         const currentChainTitle = task.chainTitle?.trim() || [...chainNodes].reverse().find((n) => n.chainTitle?.trim())?.chainTitle?.trim();
         if (!checkpointSeq && currentChainTitle) {
           parts.push(`当前任务链统一需求名：${currentChainTitle}（若本轮查明更准确的需求名称或范围有整体调整，可通过 task_progress.chainTitle 或 task_complete.chainTitle 整体更新整条任务链名称）`);
@@ -11869,7 +11889,7 @@ export class Employee {
             edgeKind: n.edgeKind,
             retryOf: n.retryOf,
             text: excerpt(n.text, 80),
-            summary: excerpt(n.summary || n.result, 120) || undefined,
+            summary: n.id===parent?.id&&frozenParent ? frozenParent.lead : excerpt(n.summary || n.result, 120) || undefined,
           }))));
         }
         if (base && (!checkpointSeq || base.deliverableFiles?.length || base.preview)) {
@@ -11882,13 +11902,21 @@ export class Employee {
               seq: base.chainSeq,
               status: base.status,
               text: base.text,
-              summary: base.summary || undefined,
-              deliverable: clippedBody || undefined,
+              ...(frozenParent?{version:frozenParent.version,summary:frozenParent.lead,deliverable:frozenParent.richText,
+                previousLimits:frozenParent.limits,publicationNotes:frozenParent.publicationNotes,
+                ...(frozenParent.unconfirmedLimits&&{unconfirmedLimits:"本版全部限制未能确认，请按实际问题查阅原文。"}),
+                ...(frozenParent.richNeedsFullVersionRead&&{needsFullVersionRead:true,...(frozenParent.initialPublicationExcerpt&&{publicationOpeningExcerpt:frozenParent.initialPublicationExcerpt,publicationOpeningNote:"仅原文开头节选，并非结论",sourcePublicationChars:frozenParent.publicationChars})})}
+                :{summary:base.summary||undefined,deliverable:clippedBody||undefined,
+                  ...(base.caveats?.length&&{previousUnfrozenLimits:base.caveats,unconfirmedLimits:"旧任务未找到可确认的冻结版本；以上旧记录仅参考，不能保证完整。"})}),
             }),
             ...(bodyClipped ? { fullHint: `正文已截断，完整内容、步骤产物、共享账本与阶段结论可用 employee_task_inspect(taskId="${base.id}") 查看` } : {}),
             ...(base.deliverableFiles?.length ? { deliverableFiles: base.deliverableFiles.map((f: FileRef) => ({ name: f.name, url: f.url || (f.blobId ? `/api/blobs/${f.blobId}` : "") })) } : {}),
             ...(base.preview ? { preview: { title: base.preview.title, url: base.preview.url } } : {}),
           }));
+        }
+        if(frozenParent?.richNeedsFullVersionRead&&parent){
+          parts.push("按实际问题读取此完整公开版本：employee_task_inspect(taskId="+JSON.stringify(parent.id)+
+            ",section=deliverable,publicationVersion="+JSON.stringify(frozenParent.version)+")；offset/limit 分页，末尾可 tail=true，续读沿用 publicationCursor。");
         }
         if (abandoned) {
           parts.push("被替代的分支任务：" + JSON.stringify({

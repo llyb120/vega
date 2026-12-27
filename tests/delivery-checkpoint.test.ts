@@ -895,3 +895,94 @@ test("unregistered existing active task gets its own record only at a genuine li
   const after=(await employee.findTask(legacy.id))!;
   assert.equal(after.matterId,first);assert.equal((await matterPage(store,employee.employeeId,"owner",after)).tasks.length,1);
 });
+test("ordinary published completion then plain user correction must not project its old matter publication into a new one",async t=>{
+ const {store,engine,employee}=await fixture(t),dm=await employee.chat("owner");
+ const eid=employee.employeeId;
+ const {compactMatterLaunch}=await import("../server/core/matter-launch-context");
+ const {prepareDmInput}=await import("../server/core/task-routing");
+ const refs={workKind:"general",profile:"lightweight"};
+ const a=(await employee.findTask((await matterCreate(store,engine,dm,"owner","处理 https://site.test 工单 A",refs,{})).value.id))!;
+ const c=(await employee.findTask((await matterCreate(store,engine,dm,"owner","另核实 https://site.test 的工单",refs,{})).value.id))!;
+ assert(c.routing&&!c.routing.locked&&!c.parentId);assert(a.matterId!==c.matterId);
+ const session=await store.newSession({employeeId:eid,taskId:c.id,ownerId:"owner",asyncCoordinator:true,scene:"lightweight",model:"p/main"});
+ await employee.updateTask(c.id,task=>{task.workSession=session.id;task.status="running";});
+ const observation=await store.append(session.id,{role:"tool",name:"read",text:"当前核对工单 A"});
+ await employee.update(s=>updateBusinessLink(store,s.tasks,employee.task(s,c.id),{taskId:a.id,observation:observation.seq!,reason:"当前核对事项"},session.id));
+ assert.equal((await employee.findTask(c.id))!.matterId,a.matterId);
+ let v="";
+ await employee.updateTask(c.id,async task=>{
+ task.status="done";task.finishedAt=Date.now();task.deliverable=task.summary="A 独有的结论。";
+ const result=await saveDeliveryVersion(store,eid,task,task.summary,"final",undefined,task.deliverable);assert(result);v=result.version.id;
+ await (employee as any).publishFinalDeliveryToChat(dm.id,task,{role:"assistant",delivery:true,conclusion:"success",text:task.summary,deliveryVersion:result.version,tasks:[{id:c.id,title:task.title,status:"done"}]},false);});
+ assert.equal((await store.object<any>("matter-report-release",v)).matter,a.matterId);
+ const correction=await prepareDmInput(store,dm,{role:"user",actorId:"owner",text:"这是一个独立的任务"});assert.equal(correction.independentRequestSeq,c.chatSource!.seq);
+ const saved=await store.append(dm.id,correction);await correctAssignment(employee,dm,saved);
+ const moved=(await employee.findTask(c.id))!;assert(moved.matterId!==a.matterId&&moved.routing!.locked);
+ const originalMessage=(await store.messages(dm.id)).find(m=>m.tasks?.some(x=>x.id===c.id)&&m.delivery); assert(originalMessage&&originalMessage.seq&&typeof originalMessage.text==="string");
+ const next=(await employee.findTask((await matterCreate(store,engine,dm,"owner","请继续这个事项，再确认一项",{...refs,parentTaskId:moved.id,relation:"follow_up"},{quote:{seq:originalMessage.seq!,role:"assistant",text:originalMessage.text,taskId:moved.id}})).value.id))!;
+ assert.equal(next.matterId,moved.matterId);assert.equal(next.profile,"lightweight");assert.equal(next.workKind,"general");
+ const result=await compactMatterLaunch(store,eid,"owner",next);
+ console.log("NATURAL USER CORRECTION",JSON.stringify({oldMatter:a.matterId,newMatter:next.matterId,sourceVersion:v,projected:!!result,oldText:result?.text.includes("A 独有的结论"),sameMatterLabel:result?.text.includes("同一事项 · 前次正式交付")}));
+ assert(result);assert(result.text.includes("没有可确认的当前事项发表归属"));
+ assert(!result.text.includes("同一事项 · 前次正式交付")&&!result.text.includes("A 独有的结论"),"misattributes old frozen publication after ordinary user correction");
+ // The new matter's compact launch omits A's old answer, but the explicitly
+ // requested exact historical report is still readable with real authorization.
+ const cfg=await engine.config(dm),model=resolveModel(cfg,"p/main"),tools=await Tools.create(engine,dm,cfg,new AbortController().signal,()=>{});
+ try{
+   const old=await tools.execute({id:"old-origin",name:"employee_task_inspect",arguments:{taskId:moved.id,section:"deliverable",publicationVersion:v}},model);
+   assert(old.historicalRead&&old.text?.includes("A 独有的结论"));
+ }finally{await tools.close();}
+ const realRelease=await store.object<any>("matter-report-release",v);
+ assert.equal(realRelease.matter,a.matterId);
+ // A legacy record with no release cannot acquire a real publication identity
+ // just from current membership. It retains the established historical path.
+ await store.remove("matter-report-release",v);
+ assert.equal(await compactMatterLaunch(store,eid,"owner",next),undefined);
+ await store.save("matter-report-release",v,realRelease);
+ // Complete B's actual new work through its own execution and publication, so
+ // a subsequent quoted continuation can resume the verified B release.
+ let prompt="",turn=0;
+ engine.providers.chat=async(_model,_sys,rows)=>{
+   if(turn++===0)prompt=rows.filter(m=>m.role==="user"&&m.runtime!=="dynamic").at(-1)?.text||"";
+   return turn===1?{role:"assistant",calls:[{id:"prepare-b",...employeeCall({action:"progress",text:"确认 B",plan:[{content:"确认 B",status:"completed"}]})}]}:
+     {role:"assistant",calls:[{id:"complete-b",...employeeCall({action:"complete",summary:"B 独有的新结论。",text:"B 独有的新结论。",deliverableRef:[]})}]};
+ };
+ await employee.updateTask(next.id,task=>{task.status="running";});
+ employee.busy.set(next.id,{computer:false,session:""});
+ await employee.run((await employee.findTask(next.id))!);
+ const done=(await employee.findTask(next.id))!;
+ assert.equal(done.status,"done",done.result);
+ assert(prompt.includes("没有可确认的当前事项发表归属")&&!prompt.includes("同一事项 · 前次正式交付"));
+ const bv=done.deliveryVersions!.at(-1)!;
+ assert.notEqual(bv.id,v);
+ const br=await store.object<any>("matter-report-release",bv.id);
+ assert.equal(br.matter,next.matterId);
+ // Explicit validated follow-up to the now genuinely published B matter.
+ const request=await store.append(dm.id,{role:"user",actorId:"owner",text:"继续 B 的新结论"});
+ const created=await employee.execute("",{action:"add",kind:"todo",text:"继续 B 的新结论",...refs,parentTaskId:done.id,relation:"follow_up"},
+   undefined,undefined,[],undefined,{actorId:"owner",dmSource:{session:dm.id,seq:request.seq!},matterContext:{session:dm.id,seq:request.seq!,attachTaskId:done.id}});
+ const follow=(await employee.findTask(created.value.id))!;
+ assert.equal(follow.matterId,done.matterId);
+ const good=await compactMatterLaunch(store,eid,"owner",follow);
+ assert(good);assert(good.text.includes("同一事项 · 前次正式交付"));
+ assert(good.text.includes("B 独有的新结论")&&!good.text.includes("A 独有的结论"));
+ assert(good.text.includes(bv.id));
+ assert.equal((await store.object<any>("matter-report-release",v)).matter,a.matterId);
+ // Even when a task returns to the same matter ID, the membership incarnation
+ // is new. It must not silently revive a publication from an invalidated one.
+ const {attachMatter,taskMatterScope,memberKey}=await import("../server/core/matters");
+ for(const target of [a,follow]){
+   await employee.updateTask(done.id,async task=>{
+     const scope=await taskMatterScope(store,eid,"owner",task);assert(scope);
+     assert(await attachMatter(store,eid,"owner",task,target,scope));
+   });
+ }
+ const returned=(await employee.findTask(done.id))!;
+ assert.equal(returned.matterId,follow.matterId);
+ const latestMember=await store.object<any>("matter-members:"+eid+":"+returned.matterId,memberKey(returned));
+ assert.notEqual(latestMember.binding,br.binding);
+ const stale=await compactMatterLaunch(store,eid,"owner",follow);
+ assert(stale);assert(stale.text.includes("没有可确认的当前事项发表归属"));
+ assert(!stale.text.includes("B 独有的新结论")&&!stale.text.includes("同一事项 · 前次正式交付"));
+ console.log("ORIGIN VERIFIED NEW",JSON.stringify({oldRead:true,unknownNotSame:true,newRelease:br.matter,modelTurns:turn,newCompact:true,staleIncarnationRejected:true}));
+});

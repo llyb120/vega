@@ -1,3 +1,4 @@
+import { captureLaunchPublication,projectPublishedLaunch,publishedReadDocument,type FrozenLaunchPublication } from "./published-launch-projection";
 import type { HostAcceptance } from "../../shared/host-delivery-proof";
 import { validHostProofSummary, readHostProofSlice, projectHostCausalIndex, projectHostCoverageIssues, projectHostRequirementSources, projectHostReportStatements, projectHostReportCitations, type HostProofSummaryV1 } from "./host-proof";
 import type { Redactor } from "./util";
@@ -54,6 +55,7 @@ type Snapshot = {
   reportBodySource?: import("./completion-report-source").CompletionReportSource;
   /** Structured author-supplied limits for this exact same-call report. */
   reportCaveats?: string[];
+  launchPublication?: FrozenLaunchPublication;
   files?: VersionFile[];
   employee: string;
   task: string;
@@ -247,7 +249,7 @@ function matches(row: Snapshot, employee: string, task: Task) {
 
 // Called under the task writer lock, after validation against the current scope.
 // Only the immediately preceding version is eligible for reuse (A → B → A).
-export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles, draftBody?: string, missing?: string[], skippedBySetting = false, retryProposal?: ReviewRetryProposal, phaseReceiptAliases?: PhaseReceiptAlias[], ownerOnly?:string, hostProof?:HostProofSummaryV1) {
+export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles, draftBody?: string, missing?: string[], skippedBySetting = false, retryProposal?: ReviewRetryProposal, phaseReceiptAliases?: PhaseReceiptAlias[], ownerOnly?:string, hostProof?:HostProofSummaryV1, launchAuthor?:{summary:string;caveats:string[]}) {
   const session = task.workSession;
   // Owner-only deferred snapshots are deliberately plain text. Attachments and
   // explicit video references must pass normal synchronous publication instead.
@@ -268,6 +270,16 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
       hostProof.sessionId!==session||hostProof.generation!==cut?.generation||
       hostProof.revision!==(task.revision||0)||hostProof.creatorId!==taskCreator(task,hostProof.ownerId)||hostProof.bodyDigest!==partialDigest(body??"")||
       hostProof.ownerId!==await store.archiveOwnerId(["employees",employee])))throw Error("宿主证据快照已变化，不能发布");
+  // The normal task_complete host path passes its exact authored fields.
+  // Legacy direct-final callers can be bound only by an exact reconstruction
+  // of their entire canonical publication, never a matching line or cell.
+  const finalDirect=isFinalDeliveryVersionStatus(status)&&task.status==="done"&&body!==undefined;
+  const author=launchAuthor||{summary:task.summary,caveats:task.caveats};
+  const canonical=finalDirect&&versionText(typeof author.summary==="string"?author.summary:"",body!,
+    Array.isArray(author.caveats)?author.caveats:undefined,attachments)===text;
+  const summaryOnly=finalDirect&&(!Array.isArray(author.caveats)||!author.caveats.length)&&
+    typeof author.summary==="string"&&text.trim()===author.summary.trim();
+  const launchPublication=captureLaunchPublication({text,body,reportCaveats},author,!!launchAuthor||!!canonical||!!summaryOnly);
   const draftKey = (status === "gaps" || status === "reviewing" || status === "unavailable") && draftBody?.trim()
     ? partialDigest([task.revision || 0, task.cycleBoundarySeq || 0, draftBody.trim().replace(/\r\n/g, "\n")]) : undefined;
   const sameReport = draftKey && (last?.status === "gaps" || last?.status === "reviewing" || last?.status === "unavailable");
@@ -280,6 +292,7 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
         matches(prior, employee, task) && prior.session === session && prior.generation === cut?.generation && prior.frame===frame && prior.body===body && partialDigest(prior.reportBodySource??null)===partialDigest(reportBodySource??null) &&
         partialDigest(prior.reportCaveats??null)===partialDigest(reportCaveats??null) &&
         (prior.text === text || (!retryProposal && sameReport && draftKey === prior.draftKey)) &&
+        (!launchAuthor||partialDigest(prior.launchPublication??null)===partialDigest(launchPublication)) &&
         (!retryProposal || !prior.retryProposal || partialDigest(retryProposal) === partialDigest(prior.retryProposal)) &&
         (phaseReceiptAliases === undefined || partialDigest(prior.phaseReceiptAliases || []) === partialDigest(phaseReceiptAliases) ||
           (!prior.phaseReceiptAliases?.length && !isFinalDeliveryVersionStatus(last.status))) &&
@@ -304,7 +317,7 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
   const verificationVideos=attachments?.files.flatMap((f,index)=>f.verificationMedia?[{index,sourceUrl:f.verificationMedia.sourceUrl,digest:f.verificationMedia.digest,size:f.verificationMedia.size}]:[]);
   const version: DeliveryVersion = { ...(verificationVideos?.length&&{verificationVideos}), id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status, ...(body!==undefined&&{bodyChars:Array.from(body).length,revisionFamily:frame}), ...(skippedBySetting && { reviewSkipped: true }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), ...(ownerOnly&&{ownerOnly}), ...(hostProof&&{hostAcceptance:hostProof.acceptance}) };
   await store.save(KIND, version.id, {
-    employee, task: task.id, owner: deliveryOwnerBinding(task.owner?.token), group: task.group?.groupId,
+    launchPublication,employee, task: task.id, owner: deliveryOwnerBinding(task.owner?.token), group: task.group?.groupId,
     session, generation: cut?.generation, frame, ...(reportBodySource&&{reportBodySource}), ...(reportCaveats&&{reportCaveats}), ...(body!==undefined&&{body}), ...(attachments?.requestKey&&{requestKey:attachments.requestKey}), ...(attachments?.previewManifest&&{preview:attachments.previewManifest}), ...(draftKey && { draftKey }), ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }), ...(hostProof&&{hostProof}), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), text, ...(attachments?.files.length && { files: attachments.files }),
   } satisfies Snapshot);
   if (attachments?.files.length) store.afterCommit(() => attachments.committed());
@@ -425,15 +438,87 @@ export async function readPublishedReportReceipt(store: Store, employee: string,
 
 /** A small, published, version-bound read projection for an already authorized
  * participant. Never substitute live result/draft/notes or a previous version. */
-export async function publishedHistory(store:Store,employee:string,task:Task) {
+function currentPublishedVersion(task:Task) {
   const version=task.deliveryVersions?.at(-1);
-  if(!version || version.ownerOnly || task.status!=="done" || !version.revisionFamily ||
-    !isFinalDeliveryVersionStatus(version.status) || task.novaVerify) return;
-  const row=await store.object<Snapshot>(KIND,version.id);
-  if(!row || !matches(row,employee,task) || row.frame!==version.revisionFamily ||
-    await store.object(RETIRED_TASK_HISTORY,task.id))return;
+  return version&&!version.ownerOnly&&task.status==="done"&&version.revisionFamily&&
+    isFinalDeliveryVersionStatus(version.status)&&!task.novaVerify?version:undefined;
+}
+
+async function currentPublishedBinding(store:Store,employee:string,task:Task,version:DeliveryVersion,
+  row:Pick<Snapshot,"employee"|"task"|"owner"|"group"|"session"|"generation"|"frame">) {
+  if(row.employee!==employee||row.task!==task.id||row.group!==task.group?.groupId||row.owner!==deliveryOwnerBinding(task.owner?.token)||
+     row.frame!==version.revisionFamily||await store.object(RETIRED_TASK_HISTORY,task.id))return false;
   const cut=await retiredContext(store,row.session);
-  if(cut?.whole || cut?.generation!==row.generation || version.revisionFamily!==reportFrame(employee,task,cut?.generation))return;
+  return !cut?.whole&&cut?.generation===row.generation&&version.revisionFamily===reportFrame(employee,task,cut?.generation);
+}
+
+async function publishedSnapshot(store:Store,employee:string,task:Task) {
+  const version=currentPublishedVersion(task);if(!version)return;
+  const row=await store.object<Snapshot>(KIND,version.id);
+  if(!row||!await currentPublishedBinding(store,employee,task,version,row))return;
+  return {version,row};
+}
+
+/** Recheck without materializing the report a second time after an async
+ * projection/redaction. Only the live latest public version can be paged. */
+export async function publishedHistoryVersionCurrent(store:Store,employee:string,task:Task,versionId:string) {
+  const version=currentPublishedVersion(task);if(version?.id!==versionId)return false;
+  const meta=(await store.matterReportRefs([versionId])).get(versionId);
+  return !!meta&&await currentPublishedBinding(store,employee,task,version,{...meta,group:meta.groupId});
+}
+
+type PublishedPageArgs={publicationVersion?:unknown;publicationCursor?:unknown;offset?:unknown;limit?:unknown;tail?:unknown};
+export async function publishedHistoryPage(store:Store,employee:string,task:Task,scope:string,args:PublishedPageArgs,redact:(text:string)=>string) {
+  const frozen=await publishedSnapshot(store,employee,task);if(!frozen)return;
+  const {version,row}=frozen;
+  if(args.publicationVersion!==undefined&&args.publicationVersion!==version.id)throw Error("已发布版本已变化，请重新读取当前版本");
+  const ownerId=await store.archiveOwnerId(["employees",employee]),access={employeeId:employee,taskId:task.id,ownerId};
+  // Resolve only the already-published version; never query execution rows or
+  // owner transcript. Redact the entire document before slicing so a secret
+  // cannot escape by being split across two requested page boundaries.
+  const text=await store.files.resolveTaskScreenshots(access,row.text);
+  const body=row.body===undefined?undefined:await store.files.resolveTaskScreenshots(access,row.body);
+  const document=redact(publishedReadDocument({...row,text,body}));
+  const limit=args.limit===undefined?1600:Number(args.limit);
+  if(!Number.isSafeInteger(limit)||limit<1||limit>9500)throw Error("Invalid publication limit");
+  let offset=args.offset===undefined?0:Number(args.offset);
+  if(!Number.isSafeInteger(offset)||offset<0||offset>document.length)throw Error("Invalid publication offset; totalChars="+document.length);
+  const digest=partialDigest(document);
+  const seal=(at:number)=>partialDigest([scope,employee,task.id,version.id,digest,at]);
+  const cursor=args.publicationCursor;
+  if(cursor!==undefined){
+    const m=typeof cursor==="string"&&/^([A-Za-z0-9_-]{1,200})\.(\d{1,16})\.([a-f0-9]{64})$/.exec(cursor);
+    if(!m||m[1]!==version.id||!Number.isSafeInteger(Number(m[2]))||Number(m[2])>document.length||m[3]!==seal(Number(m[2]))||
+       args.offset!==undefined&&offset!==Number(m[2])||args.tail)throw Error("已发布版本或授权已变化，请重新读取当前版本");
+    offset=Number(m[2]);
+  }else if(args.tail===true){
+    if(args.offset!==undefined)throw Error("tail and offset are mutually exclusive");
+    offset=Math.max(0,document.length-limit);
+  }else if(args.tail!==undefined&&args.tail!==false)throw Error("Invalid tail");
+  // Keep UTF-16 offsets consistent with the existing deliverable tool while
+  // never returning half of a surrogate pair or skipping a character.
+  const low=(at:number)=>document.charCodeAt(at)>=0xDC00&&document.charCodeAt(at)<=0xDFFF;
+  if(offset>0&&low(offset))offset--;
+  let end=Math.min(document.length,offset+limit);
+  if(low(end))end++;
+  const hasMore=end<document.length;
+  return {version:version.id,text:document.slice(offset,end),offset,totalChars:document.length,hasMore,
+    ...(hasMore&&{nextOffset:end,publicationCursor:version.id+"."+end+"."+seal(end)})};
+}
+
+/** Bound all historical launch content to the exact selected current published
+ * snapshot. Shared and private-rich launches consume the same projection. */
+export async function publishedLaunchHistory(store:Store,employee:string,task:Task) {
+  const frozen=await publishedSnapshot(store,employee,task);if(!frozen)return;
+  const {version,row}=frozen;
+  if(!row.text&&!row.body)return;
+  return {version:version.id,status:version.status,hasAttachments:!!(row.files?.length||row.preview),
+    ...projectPublishedLaunch(row,task.caveats)};
+}
+
+export async function publishedHistory(store:Store,employee:string,task:Task) {
+  const frozen=await publishedSnapshot(store,employee,task);if(!frozen)return;
+  const {version,row}=frozen;
   const text=(row.body || row.text || "").trim();
   const excerpt=Array.from(text.slice(0,3202));
   const files=row.files?.map((file,index)=>({name:file.name,

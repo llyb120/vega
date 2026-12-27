@@ -805,3 +805,300 @@ test("DM chat: deleting an intervening task suppresses stale hot delivery contex
     } finally { await chatTools.close(); }
   } finally { await f.engine.close(); await f.store.close(); }
 });
+
+test("a confirmed general matter follows the exact frozen delivery without loading its whole execution chain", async t=>{
+  const f=await fixture();
+  try{
+    const {saveDeliveryVersion}=await import("../server/core/delivery-versions");
+    const {compactMatterLaunch}=await import("../server/core/matter-launch-context");
+    const {fenceTaskInput,RETIRED_TASK_HISTORY}=await import("../server/core/retired-task-history");
+    const request="基于前次正式调研，只补查本轮新增条件";
+    const addMatter=async(text:string,parent?:Task,kind="general")=>{
+      const user=await f.store.append(f.chat.id,{role:"user",actorId:"owner",text});
+      const args={action:"add",kind:"todo",text,profile:"lightweight",workKind:kind,...(parent&&{parentTaskId:parent.id,relation:"follow_up"})};
+      const result=await f.employee.execute("",args,undefined,undefined,[],undefined,{actorId:"owner",dmSource:{session:f.chat.id,seq:user.seq!},
+        matterContext:{session:f.chat.id,seq:user.seq!,...(parent&&{attachTaskId:parent.id})}});
+      return (await f.employee.findTask(result.value.id))!;
+    };
+    let parent=await addMatter("原始调研");
+    const first=parent;
+    // Each historical task was created through the actual task writer and its
+    // scoped matter membership. Large unrelated old reports stay on disk.
+    for(let i=0;i<18;i++){
+      await f.employee.updateTask(parent.id,task=>{task.status="done";task.summary="早期旧报告 "+i;
+        task.deliverable="OLD_UNRELATED_"+i+"历史输出".repeat(400);task.finishedAt=Date.now();});
+      parent=await addMatter("前序 "+i,(await f.employee.findTask(parent.id))!);
+    }
+    const frozenText="真实冻结交付："+ "本来的报告条件；".repeat(450);
+    const session=await f.store.newSession({employeeId:f.employee.employeeId,taskId:parent.id,ownerId:"owner"});
+    let versionId="";
+    await f.employee.updateTask(parent.id,async task=>{
+      task.status="done";task.workSession=session.id;delete task.continuousDelivery;task.finishedAt=Date.now();
+      task.deliverable=frozenText;task.summary="真实冻结交付摘要";
+      const result=await saveDeliveryVersion(f.store,f.employee.employeeId,task,"真实冻结交付摘要","final",undefined,frozenText);
+      assert(result);versionId=result.version.id;
+      // A frozen snapshot alone is not an actual publication into this
+      // matter. Use the real publication path, including the release index.
+      await (f.employee as any).publishFinalDeliveryToChat(f.chat.id,task,{role:"assistant",delivery:true,conclusion:"success",
+        text:"真实冻结交付摘要",deliveryVersion:result.version,tasks:[{id:task.id,title:task.title,status:"done"}]},false);
+    });
+    parent=(await f.employee.findTask(parent.id))!;
+    const a=await addMatter(request,parent),b=await addMatter(request,parent);
+    assert.equal(a.matterId,parent.matterId);assert.equal(b.matterId,parent.matterId);assert.equal(a.matterId,first.matterId);
+    assert.equal(a.profile,"lightweight");assert.equal(a.workKind,"general");
+    const prepared=await compactMatterLaunch(f.store,f.employee.employeeId,"owner",a);
+    assert(prepared);assert.equal(prepared.source.id,parent.id);assert(prepared.text.includes(versionId));
+    assert(!prepared.text.includes("OLD_UNRELATED"));
+    assert.match(prepared.text,/真实冻结交付摘要/);assert(!prepared.text.includes("本来的报告条件；"));
+    await f.employee.updateTask(parent.id,t=>{t.summary="仅后来改写、不可作为已冻结结论";});
+    const frozenAgain=await compactMatterLaunch(f.store,f.employee.employeeId,"owner",a);
+    assert(frozenAgain);assert.match(frozenAgain.text,/真实冻结交付摘要/);assert(!frozenAgain.text.includes("仅后来改写"),"the immutable author lead survives later rewriting");
+    await f.employee.updateTask(parent.id,t=>{t.summary="真实冻结交付摘要";});
+    assert.equal(await compactMatterLaunch(f.store,f.employee.employeeId,"owner",{...a,chatSource:{session:"fake-other-dialog",seq:1}}),undefined);
+    assert.equal(await compactMatterLaunch(f.store,f.employee.employeeId,"owner",{...a,attachments:{images:[{mime:"image/png",data:"fixture"}],files:[]}}),undefined);
+    await f.employee.updateTask(parent.id,t=>{t.deliveryVersions!.at(-1)!.ownerOnly="owner";});
+    assert.equal(await compactMatterLaunch(f.store,f.employee.employeeId,"owner",a),undefined,"private draft is not a published result");
+    await f.employee.updateTask(parent.id,t=>{delete t.deliveryVersions!.at(-1)!.ownerOnly;});
+    // Actual adapter launch A/B on matching task inputs (same parent, same
+    // profile, same model script). The guard forced true in A selects the
+    // established path without modifying its data, prompts or environment.
+    const measure=async(job:Task,legacy:boolean)=>{
+      let prompt="",turns=0,chainRows=0,chainBytes=0,chainReads=0,sqlReads=0;
+      const readAll=f.store.all.bind(f.store),readOne=f.store.one.bind(f.store);
+      const allSpy=t.mock.method(f.store,"all",(...args:Parameters<typeof readAll>)=>{sqlReads++;return readAll(...args);});
+      const oneSpy=t.mock.method(f.store,"one",(...args:Parameters<typeof readOne>)=>{sqlReads++;return readOne(...args);});
+      const fetchChain=f.store.employeeTasksByChain.bind(f.store),spy=t.mock.method(f.store,"employeeTasksByChain",async(...args:Parameters<typeof fetchChain>)=>{
+        const rows=await fetchChain(...args);chainReads++;chainRows+=rows.length;chainBytes+=Buffer.byteLength(JSON.stringify(rows));return rows;
+      });
+      const guard=legacy?t.mock.method(f.store,"chainNeedsRichLaunch",async()=>true):undefined;
+      f.engine.providers.chat=async(_model,_system,messages)=>{
+        if(turns++===0)prompt=messages.filter(m=>m.role==="user"&&m.runtime!=="dynamic").at(-1)?.text||"";
+        return turns===1?progress("plan",[{content:"核对本轮新增条件",status:"completed"}]):complete("deliver","本轮增量说明");
+      };
+      try{
+        const done=await f.segment(job);
+        assert(done.workSession);const input=(await f.store.messages(done.workSession)).find(m=>m.role==="user"&&m.taskInput)!;
+        assert(input);assert.equal(prompt.includes(request),true);
+        return {prompt,input,turns,chainReads,chainRows,chainBytes,sqlReads,task:done};
+      }finally{spy.mock.restore();guard?.mock.restore();allSpy.mock.restore();oneSpy.mock.restore();}
+    };
+    const normal=await measure(a,true),fast=await measure(b,false);
+    assert.match(normal.prompt,/前置任务链上下文/);assert.match(fast.prompt,/同一事项 · 前次正式交付/);
+    assert(normal.chainReads>fast.chainReads&&normal.chainRows>=18);
+    assert(normal.prompt.length>fast.prompt.length+1500);assert.equal(fast.turns,normal.turns);
+    assert(fast.input.taskInput!.projections!.some(p=>p.taskIds?.includes(parent.id)),"reference must remain fenced");
+    assert(!fast.prompt.includes("OLD_UNRELATED")&&!fast.prompt.includes(first.id));
+    assert.match(fast.prompt,/不是授权、验收条件或证据/);
+    // Retirement removes only the host-projected context, never the human's
+    // actual current request. It cannot be replayed as a proof or authority.
+    await f.store.save(RETIRED_TASK_HISTORY,parent.id,{task:parent.id});
+    const fenced=await fenceTaskInput(f.store,fast.input);assert(!fenced.text?.includes("真实冻结交付"));assert(fenced.text?.includes(request));
+    await f.store.remove(RETIRED_TASK_HISTORY,parent.id);
+    await f.employee.updateTask(first.id,task=>{task.artifactReviews=[{target:"delivery",version:1,notes:[{text:"祖先真实批注意见"}]} as any];});
+    assert.equal(await compactMatterLaunch(f.store,f.employee.employeeId,"owner",b),undefined,"rich ancestry must use the established path");
+    const unsafe={...b,workKind:"coding"} as Task;assert.equal(await compactMatterLaunch(f.store,f.employee.employeeId,"owner",unsafe),undefined);
+    const unrelated={...b,matterId:"mt"+"0".repeat(32)} as Task;assert.equal(await compactMatterLaunch(f.store,f.employee.employeeId,"owner",unrelated),undefined);
+    console.log("MATTER_LAUNCH_MATCHED_AB",JSON.stringify({legacy:{chars:normal.prompt.length,chainQueries:normal.chainReads,rows:normal.chainRows,bytes:normal.chainBytes,sqlReads:normal.sqlReads,modelCalls:normal.turns},
+      compact:{chars:fast.prompt.length,chainQueries:fast.chainReads,rows:fast.chainRows,bytes:fast.chainBytes,sqlReads:fast.sqlReads,modelCalls:fast.turns}}));
+  }finally{await f.engine.close();await f.store.close();}
+});
+
+test("compact matter context is limited to an actually authorized shared dialog and never a private draft",async()=>{
+  const f=await fixture();
+  try{
+    const {changeShare,botDialog}=await import("../server/core/bot-sharing");
+    const {compactMatterLaunch}=await import("../server/core/matter-launch-context");
+    const {saveDeliveryVersion}=await import("../server/core/delivery-versions");
+    await f.store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","member","member","unused","operator",0,Date.now(),0);
+    await changeShare(f.employee,{id:"owner",role:"operator"},{userId:"member",access:"use"});
+    const dialog=await botDialog(f.employee,{id:"member",role:"operator"});
+    const add=async(text:string,parentId?:string)=>{
+      const message=await f.store.append(dialog.id,{role:"user",actorId:"member",text});
+      const result=await f.employee.execute("",{action:"add",kind:"todo",text,workKind:"general",profile:"lightweight",...(parentId&&{parentTaskId:parentId,relation:"follow_up"})},
+        undefined,undefined,[],undefined,{actorId:"member",dmSource:{session:dialog.id,seq:message.seq!},matterContext:{session:dialog.id,seq:message.seq!,attachTaskId:parentId}});
+      return (await f.employee.findTask(result.value.id))!;
+    };
+    const parent=await add("成员此前自己交付的结果");
+    const session=await f.store.newSession({employeeId:f.employee.employeeId,taskId:parent.id,ownerId:"owner"});
+    await f.employee.updateTask(parent.id,async task=>{
+      task.status="done";task.workSession=session.id;task.finishedAt=Date.now();task.deliverable="实际公开给有权成员的已冻结结果";
+      const v=await saveDeliveryVersion(f.store,f.employee.employeeId,task,"正式摘要","final",undefined,task.deliverable);assert(v);
+      await (f.employee as any).publishFinalDeliveryToChat(dialog.id,task,{role:"assistant",delivery:true,conclusion:"success",
+        text:"正式摘要",deliveryVersion:v.version,tasks:[{id:task.id,title:task.title,status:"done"}]},false);
+    });
+    const child=await add("基于此继续确认一项",parent.id);assert.equal(child.matterId,parent.matterId);
+    assert.match((await compactMatterLaunch(f.store,f.employee.employeeId,"owner",child))!.text,/实际公开给有权成员/);
+    await f.employee.updateTask(parent.id,t=>{t.deliveryVersions!.at(-1)!.ownerOnly="owner";});
+    assert.equal(await compactMatterLaunch(f.store,f.employee.employeeId,"owner",child),undefined);
+    await f.employee.updateTask(parent.id,t=>{delete t.deliveryVersions!.at(-1)!.ownerOnly;});
+    await changeShare(f.employee,{id:"owner",role:"operator"},{userId:"member",access:"revoked"});
+    assert.equal(await compactMatterLaunch(f.store,f.employee.employeeId,"owner",child),undefined);
+  }finally{await f.engine.close();await f.store.close();}
+});
+
+test("real published prior versions preserve polarity, full limitations and legacy uncertainty on both launch paths",async t=>{
+  const f=await fixture();
+  try{
+    const {saveDeliveryVersion,versionText}=await import("../server/core/delivery-versions");
+    const {compactMatterLaunch}=await import("../server/core/matter-launch-context");
+    const add=async(text:string,parent?:Task)=>{
+      const m=await f.store.append(f.chat.id,{role:"user",actorId:"owner",text});
+      const created=await f.employee.execute("",{action:"add",kind:"todo",text,profile:"lightweight",workKind:"general",...(parent&&{parentTaskId:parent.id,relation:"follow_up"})},undefined,undefined,[],undefined,{actorId:"owner",dmSource:{session:f.chat.id,seq:m.seq!},matterContext:{session:f.chat.id,seq:m.seq!,...(parent&&{attachTaskId:parent.id})}});
+      return (await f.employee.findTask(created.value.id))!;
+    };
+    const caveat="该优惠仅限首月，续费为每月三十元。",another="退款须以合同为准。";
+    const cases=[
+      {name:"reversed substring",body:"官方说明：本套餐不支持退款。"+"详细说明。".repeat(260),lead:"不支持退款。",rewrite:"支持退款。",limits:[another]},
+      {name:"short caveat",body:"普通套餐目前每月十元。",lead:"套餐每月十元。",limits:[caveat,another]},
+      {name:"long caveat",body:"普通套餐目前每月十元。"+"详细说明。".repeat(260),lead:"套餐每月十元。",limits:[caveat,another]},
+      {name:"legacy embedded caveat",body:"普通套餐目前每月十元。\n\n"+caveat+"\n\n"+"详细说明。".repeat(260),lead:"套餐每月十元。",limits:[caveat,another],legacy:true},
+      {name:"large ambiguous legacy archive",body:"普通套餐目前每月十元。"+"详细说明。".repeat(4000),lead:"套餐每月十元。",limits:[caveat,another],legacy:true,huge:true},
+    ];
+    for(const c of cases){
+      const parent=await add("比较前次条件"),session=await f.store.newSession({employeeId:f.employee.employeeId,taskId:parent.id,ownerId:"owner"});
+      await f.employee.updateTask(parent.id,async task=>{
+        task.status="done";task.workSession=session.id;task.finishedAt=Date.now();task.deliverable=c.body;task.summary=c.lead;task.caveats=[...c.limits];delete task.continuousDelivery;
+        const v=await saveDeliveryVersion(f.store,f.employee.employeeId,task,versionText(c.lead,c.body,c.limits),"final",undefined,c.body);assert(v);
+        if(c.legacy){const row=await f.store.object<any>("delivery-version",v.version.id);delete row.launchPublication;await f.store.save("delivery-version",v.version.id,row);}
+        await (f.employee as any).publishFinalDeliveryToChat(f.chat.id,task,{role:"assistant",delivery:true,conclusion:"success",
+          text:versionText(c.lead,c.body,c.limits),deliveryVersion:v.version,tasks:[{id:task.id,title:task.title,status:"done"}]},false);
+      });
+      // Later database updates must not edit the historical author fields;
+      // legacy caveats embedded in the frozen version also survive removal.
+      await f.employee.updateTask(parent.id,task=>{if(c.rewrite)task.summary=c.rewrite;delete task.caveats;});
+      const source=(await f.employee.findTask(parent.id))!;
+      for(const rich of [false,true]){
+        const child=await add("基于刚才的结论，核对新增条件",source);
+        const compact=await compactMatterLaunch(f.store,f.employee.employeeId,"owner",child);
+        assert(compact,c.name+" compact projection missing");
+        if(c.rewrite){assert(compact.text.includes(c.lead));assert(!compact.text.includes('"previousResult":"'+c.rewrite+'"'));}
+        for(const limit of c.limits)assert(compact.text.includes(limit),c.name+" dropped "+limit);
+        if(c.huge){assert(compact.text.includes("needsFullVersionRead"));assert(compact.text.includes("尚不能安全提取"));const projected=JSON.parse(compact.text.split("\n").find(line=>line.startsWith("{"))!);
+          assert(!projected.previousResult.includes("详细说明。".repeat(20)));assert(projected.publicationOpeningExcerpt.includes("详细说明"));assert(projected.publicationOpeningNote.includes("并非结论"));}
+        const force=rich?t.mock.method(f.store,"chainNeedsRichLaunch",async()=>true):undefined;
+        let prompt="",calls=0;
+        f.engine.providers.chat=async(_model,_system,messages)=>{
+          if(calls++===0)prompt=messages.filter(m=>m.role==="user"&&m.runtime!=="dynamic").at(-1)?.text||"";
+          return calls===1?progress("p",[{content:"核对本轮新增条件",status:"completed"}]):complete("done","本轮增量说明");
+        };
+        try{await f.segment(child);}finally{force?.mock.restore();}
+        if(c.rewrite){assert(prompt.includes(c.lead));assert(!prompt.includes('"summary":"'+c.rewrite+'"'));assert(!prompt.includes('"previousResult":"'+c.rewrite+'"'));}
+        for(const limit of c.limits)assert(prompt.includes(limit),c.name+" actual "+(rich?"rich":"compact")+" launch lost "+limit);
+        assert(prompt.includes(rich?"前置任务链上下文":"同一事项 · 前次正式交付"));
+        assert.equal(calls,2,c.name+" added a model request");
+      }
+    }
+  }finally{await f.engine.close();await f.store.close();}
+});
+
+test("an arbitrary negated paragraph sub-line or excluded table cell cannot become a frozen publication author overview",async()=>{
+  const {captureLaunchPublication,projectPublishedLaunch}=await import("../server/core/published-launch-projection");
+  const rejected="本套餐支持退款。";
+  for(const report of ["以下说法是错误的：\n"+rejected+"\n\n实际不支持退款。","| 已排除的说法 |\n| --- |\n| "+rejected+" |\n\n实际不支持退款。"]){
+    const body=report+"其他原文。".repeat(300);
+    const row={text:body,body};
+    const captured=captureLaunchPublication(row,{summary:rejected,caveats:[rejected]},false);
+    assert.equal(captured.lead,undefined);
+    assert.deepEqual(captured.limits,[]);
+    const launch=projectPublishedLaunch({...row,launchPublication:captured},[rejected]);
+    assert.notEqual(launch.text,rejected);
+    assert(launch.text.includes("实际不支持退款"));
+    assert.equal(launch.unconfirmedLimits,true);
+  }
+});
+
+test("published history pages pin scope, exact version and the grant incarnation on real Tools calls",async()=>{
+  const f=await fixture();
+  try{
+    const {changeShare,botDialog}=await import("../server/core/bot-sharing");
+    const {saveDeliveryVersion}=await import("../server/core/delivery-versions");
+    const {Tools}=await import("../server/core/tools");
+    const {Redactor}=await import("../server/core/util");
+    const {RETIRED_TASK_HISTORY}=await import("../server/core/retired-task-history");
+    const addMember=async(id:string)=>{
+      await f.store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)",id,id,"unused","operator",0,Date.now(),0);
+      await changeShare(f.employee,{id:"owner",role:"operator"},{userId:id,access:"use"});
+      return botDialog(f.employee,{id,role:"operator"});
+    };
+    const alice=await addMember("page-reader"),bob=await addMember("page-other-reader");
+    await f.store.append(alice.id,{role:"user",actorId:"page-reader",text:"读取已发布交付"});
+    await f.store.append(bob.id,{role:"user",actorId:"page-other-reader",text:"读取已发布交付"});
+    await f.store.append(f.chat.id,{role:"user",actorId:"owner",text:"只查询公开交付版本"});
+    const secret="SYNTHETIC-PAGE-BOUNDARY-SECRET";
+    const initial="第一项首月十元。"+secret+"原始材料。".repeat(3500)+"最后一项续费三十元。";
+    const parent=await f.add("公开历史"),source=await f.store.newSession({employeeId:f.employee.employeeId,taskId:parent.id,ownerId:"owner"});
+    let version="";
+    await f.employee.updateTask(parent.id,async task=>{
+      task.status="done";task.workSession=source.id;task.finishedAt=Date.now();task.deliverable=initial;
+      const saved=await saveDeliveryVersion(f.store,f.employee.employeeId,task,initial,"final",undefined,initial);assert(saved);version=saved.version.id;
+    });
+    const redact=new Redactor();redact.add(secret);f.engine.redactors.set(source.id,redact);
+    const cfg=await f.engine.config(),model=await f.engine.catalog.resolve(cfg,"p/light");
+    const make=async(session:string)=>Tools.create(f.engine,await f.store.session(session),cfg,new AbortController().signal,()=>{});
+    const a=await make(alice.id),b=await make(bob.id),owner=await make(f.chat.id);
+    let sequence=0;
+    const inspect=(tool:Awaited<ReturnType<typeof make>>,args:Record<string,unknown>)=>tool.execute({id:"pg-"+(++sequence),name:"employee_task_inspect",arguments:{taskId:parent.id,section:"deliverable",...args}},model);
+    const page1=await inspect(a,{publicationVersion:version,offset:0,limit:18});
+    assert(page1.historicalRead);const p1=page1.value.published;
+    assert.equal(p1.version,version);assert(p1.hasMore);assert.equal(p1.offset,0);assert(p1.publicationCursor);assert(!page1.text!.includes(secret.slice(0,10)));
+    const page2=await inspect(a,{publicationVersion:version,publicationCursor:p1.publicationCursor,offset:p1.nextOffset,limit:60});
+    assert.equal(page2.value.published.offset,p1.nextOffset);
+    assert.equal(p1.text+page2.value.published.text,redact.text(initial).slice(0,page2.value.published.nextOffset));
+    assert.equal(page2.value.published.totalChars,redact.text(initial).length);
+    await assert.rejects(inspect(b,{publicationVersion:version,publicationCursor:p1.publicationCursor}),/版本或授权/);
+    await assert.rejects(inspect(a,{publicationVersion:version,publicationCursor:p1.publicationCursor,offset:p1.nextOffset+1}),/版本或授权/);
+    const tail=await inspect(a,{publicationVersion:version,tail:true,limit:300});
+    assert(tail.text!.includes("最后一项续费三十元。"));assert(!tail.text!.includes("第一项首月十元。"));assert.equal(tail.value.published.hasMore,false);
+    const ownerTail=await inspect(owner,{publicationVersion:version,offset:redact.text(initial).length-100,limit:200});
+    assert(ownerTail.text!.includes("最后一项续费三十元。"));
+    await changeShare(f.employee,{id:"owner",role:"operator"},{userId:"page-reader",access:"revoked"});
+    await assert.rejects(inspect(a,{publicationVersion:version,publicationCursor:p1.publicationCursor}),/权限已变更/);
+    await changeShare(f.employee,{id:"owner",role:"operator"},{userId:"page-reader",access:"use"});
+    assert.equal((await botDialog(f.employee,{id:"page-reader",role:"operator"})).id,alice.id,"fixture exercises same dialog regrant");
+    await assert.rejects(inspect(a,{publicationVersion:version,publicationCursor:p1.publicationCursor}),/版本或授权/);
+    const fresh=await inspect(a,{publicationVersion:version,limit:20});assert(fresh.value.published.publicationCursor);
+    // A real later frozen version invalidates the old cursor even if the
+    // account and its current permission remain exactly the same.
+    let version2="";
+    await f.employee.updateTask(parent.id,async task=>{
+      task.deliverable="新版公开结果，"+initial;const saved=await saveDeliveryVersion(f.store,f.employee.employeeId,task,task.deliverable,"final",undefined,task.deliverable);
+      assert(saved);version2=saved.version.id;assert.notEqual(version2,version);
+    });
+    await assert.rejects(inspect(a,{publicationVersion:version,offset:0,limit:100}),/版本已变化/);
+    await assert.rejects(inspect(a,{publicationCursor:fresh.value.published.publicationCursor}),/版本或授权|版本已变化/);
+    assert.equal((await inspect(a,{offset:0,limit:20})).value.published.version,version2);
+    await f.employee.updateTask(parent.id,task=>{task.deliveryVersions!.at(-1)!.ownerOnly="owner";});
+    await assert.rejects(inspect(a,{publicationVersion:version2,offset:0}),/版本已变化/);
+    const hidden=await inspect(a,{offset:0,limit:50});assert(!hidden.value.published);
+    await f.employee.updateTask(parent.id,task=>{delete task.deliveryVersions!.at(-1)!.ownerOnly;});
+    await f.store.save(RETIRED_TASK_HISTORY,parent.id,{task:parent.id});
+    await assert.rejects(inspect(a,{publicationVersion:version2,offset:0}),/版本已变化/);
+  }finally{await f.engine.close();await f.store.close();}
+});
+
+test("a bound model's real task_complete freezes its author overview and explicit limitations in its published version",async()=>{
+  const f=await fixture();
+  try{
+    const {publishedLaunchHistory}=await import("../server/core/delivery-versions");
+    const summary="当前条款下每月十元。",caveat="仅演示条件，续费真实价格尚未核实。";
+    const body="原始说明：此示例仅描述已给出的首月条款。"+"文本补充。".repeat(400);
+    const task=await f.add("整理提供的示例条款，说明已有信息和明确适用边界，不作外部查询。",{workKind:"general",profile:"lightweight"});
+    await f.employee.updateProfile(p=>{p.experimentalAlignment=false;});
+    let calls=0;
+    f.engine.providers.chat=async(model)=>{
+      calls++;
+      if(calls===1)return {...progress("p",[{content:"整理已有示例条款并说明边界",status:"completed"}]),model:model.selection};
+      assert(calls<=4,"unexpected repeated model requests");
+      return {role:"assistant",model:model.selection,calls:[{id:"done-"+calls,name:"task_complete",
+        arguments:{summary,reportBody:body,evidence:"仅整理用户所述书面示例，未进行外部变更或实测。",caveats:[caveat]}}]};
+    };
+    const done=await f.segment(task);assert.equal(done.status,"done",done.result||done.waiting);
+    const version=done.deliveryVersions?.at(-1);assert(version);
+    const row=await f.store.object<any>("delivery-version",version.id);
+    assert.equal(row.launchPublication?.lead,summary);assert.deepEqual(row.launchPublication?.limits,[caveat]);
+    assert.equal(row.launchPublication?.limitsComplete,true);
+    await f.employee.updateTask(done.id,t=>{t.summary="后续改写；未经发布";delete t.caveats;});
+    const published=await publishedLaunchHistory(f.store,f.employee.employeeId,(await f.employee.findTask(done.id))!);
+    assert(published);assert.equal(published.version,version.id);assert.equal(published.text,summary);assert.deepEqual(published.limits,[caveat]);
+  }finally{await f.engine.close();await f.store.close();}
+});

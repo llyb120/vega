@@ -83,6 +83,27 @@ export async function indexMatterIntent(store:Store,e:string,owner:string|undefi
    await record(store,e,owner??await store.archiveOwnerId(["employees",e])??"",t,"decision",q.src,Date.now(),"current");
 }
 type Published={matter:string;binding?:string;employee:string;task:string;owner:string;family?:string;at:number;summary?:string;summaryForm?:"exact_statement"|"exact_overview";session:string;generation?:string};
+/** Match the *published* membership incarnation, not just the task's current
+ * matter. A reassignment (even away and back) cannot reattribute an old report.
+ * A legacy snapshot without a release is historical only; this never backfills
+ * a release or grants authority to inspect a report. */
+export async function matterReportOrigin(store:Store,employee:string,matter:MatterRecord,t:Task,versionId:string) {
+ const v=t.deliveryVersions?.at(-1);
+ if(!ordinary(t)||t.status!=="done"||!v||v.id!==versionId||v.ownerOnly||!isFinalDeliveryVersionStatus(v.status))return "unbound" as const;
+ const release=await store.object<Published>("matter-report-release",versionId);
+ if(!release)return "unrecorded" as const;
+ const [member,snaps]=await Promise.all([
+   store.object<MatterMember>(memberKind(employee,matter.id),memberKey(t)),store.matterReportRefs([versionId])]);
+ const snap=snaps.get(versionId);
+ if(t.matterId!==matter.id||!fitsTask(matter,employee,matter.scope.ownerId,t)||
+    !member||member.taskId!==t.id||member.scopeKey!==scopeKey(matter.scope)||!/^mb[0-9a-f]{32}$/.test(member.binding||"")||
+    release.matter!==matter.id||release.binding!==member.binding||release.employee!==employee||release.task!==t.id||
+    release.owner!==deliveryOwnerBinding(t.owner?.token)||release.family!==v.revisionFamily||
+    !snap||snap.employee!==employee||snap.task!==t.id||snap.owner!==release.owner||snap.groupId||
+    snap.session!==release.session||snap.generation!==release.generation||snap.frame!==release.family)
+   return "unbound" as const;
+ return "same" as const;
+}
 export async function indexMatterReport(store:Store,e:string,owner:string,t:Task,id:string,publishedAt:number,noticeText:string){
  if(!ordinary(t)||t.status!=="done")return;
  const v=t.deliveryVersions?.find(v=>v.id===id);if(!v||v.ownerOnly||!isFinalDeliveryVersionStatus(v.status))return;
