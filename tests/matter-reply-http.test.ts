@@ -42,7 +42,7 @@ test("real H3 matter reply uses one scoped current DM, deduplicates, declines cr
  assert.notEqual(a.ref.matterId,b.ref.matterId);
  const dirPage=await get(base+"/matters?view=directory",ownerHeaders);assert.equal(dirPage.items.find((x:any)=>x.id===a.ref.matterId)?.canReply,true);
  const feed=(anchor:string,h=ownerHeaders)=>get(base+"/tasks/"+anchor+"/matter-feed?lane=timeline",h);
- assert.equal((await feed(a.task.id)).canReply,true);
+ const normalFeed=await feed(a.task.id);assert.equal(normalFeed.canReply,true);assert.equal(normalFeed.replyMode,undefined);
  let ordinary=0;engine.providers.chat=async(_m,_sys,rows)=>{ordinary++;assert(rows.some(r=>r.text?.includes("[当前事项回复]")));return {role:"assistant",text:"收到，先讨论不执行。"};};
  const plain={text:"谢谢，先讨论，不执行。",matterReply:a.ref,clientMessageId:"matter-reply-ordinary-0001"};
  await Promise.all([post(base+"/messages",plain),post(base+"/messages",plain)]);await idle(a.session);

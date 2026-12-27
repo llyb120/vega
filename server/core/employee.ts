@@ -4,6 +4,7 @@ import {mixedInstructions,type NamedBinding} from "./dm-mixed-route";
 import { indexMatterStep, indexMatterIntent, indexMatterReport,indexMatterClarification } from "./matter-outcomes";
 import type {TabTaskSeat} from "./tab-stage-lease";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
+import { registerRsiMatterGrant, bindRsiMatterWork } from "./rsi-matter";
 import { markHostDeliveryTail, modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { progressiveQueryEnabled, progressiveQueryProfile, activeQueryAssignment, type AdaptiveObservation, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
@@ -2684,7 +2685,7 @@ export class Employee {
    * Shared BOTs publish progress to the creator, and conclusions and questions to current members.
    * Unmigrated groups and personal BOTs retain their original delivery paths.
    */
-  async toChat(chatSession: string | undefined, group: Task["group"] | undefined, message: Message, wake: boolean): Promise<boolean> {
+  async toChat(chatSession: string | undefined, group: Task["group"] | undefined, message: Message, wake: boolean, onSaved?:(row:Message,recipient:string)=>Promise<void>): Promise<boolean> {
     const id = message.topicTaskId || (message.tasks?.length === 1 ? message.tasks[0].id : undefined);
     const row = id && await this.store.employeeTask(id);
     if (!group) {
@@ -2704,6 +2705,7 @@ export class Employee {
     if (task && await routeSharedNotice(this, task, message, broadcast, async (session, ownQuote) => {
       await this.store.publishTaskNotice(session, message, async () => {
         const saved = await this.store.append(session, { ...message, topicTaskId: task.id, ...(!ownQuote && { quote: undefined, replyToSeq: undefined }) });
+        if(onSaved)await onSaved(saved,session);
         this.store.afterCommit(() => this.runtime.message?.(this.employeeId, session, saved));
         this.store.afterCommit(() => this.runtime.emit(message.role === "user" ? "user" : "message_end", saved, session));
       });
@@ -2716,6 +2718,7 @@ export class Employee {
       const topicTaskId = message.topicTaskId ?? (message.tasks?.length === 1 ? message.tasks[0].id : undefined);
       const published = await this.store.publishTaskNotice(chatSession, message, async () => {
         const saved = await this.store.append(chatSession, { ...message, ...(topicTaskId ? { topicTaskId } : {}) });
+        if(onSaved)await onSaved(saved,chatSession);
         this.store.afterCommit(() => this.runtime.message?.(this.employeeId, chatSession, saved));
         this.store.afterCommit(() => this.runtime.emit(message.role === "user" ? "user" : "message_end", saved, chatSession));
         return true;
@@ -2732,7 +2735,7 @@ export class Employee {
     noticeId: string,
     build: (existing?: Message) => Message | null | undefined,
     wake: boolean,
-    notice?: { message: Message; broadcast: boolean; onSaved?:(message:Message)=>Promise<void> },
+    notice?: { message: Message; broadcast: boolean; onSaved?:(message:Message,session:string)=>Promise<void> },
   ): Promise<boolean> {
     if (task.novaVerify?.groupId) return true;
     if (await routeSharedNotice(this, task, { role: "assistant", ...notice?.message, taskNoticeId: noticeId }, !!notice?.broadcast, async (session, ownQuote) => {
@@ -2741,7 +2744,7 @@ export class Employee {
         return next && { ...next, topicTaskId: task.id, ...(!ownQuote && { quote: undefined, replyToSeq: undefined }) };
       });
       if (!result) return;
-      await notice?.onSaved?.(result.row);
+      await notice?.onSaved?.(result.row,session);
       if (!result.updated) this.store.afterCommit(() => this.runtime.message?.(this.employeeId, session, result.row));
       this.store.afterCommit(() => this.runtime.emit("message_end", result.row, session));
     })) {
@@ -2762,7 +2765,7 @@ export class Employee {
       });
       if (!result) return true;
       const { row: saved, updated } = result;
-      await notice?.onSaved?.(saved);
+      await notice?.onSaved?.(saved,chatSession);
       if (!updated) this.store.afterCommit(() => this.runtime.message?.(this.employeeId, chatSession, saved));
       this.store.afterCommit(() => this.runtime.emit(saved.role === "user" ? "user" : "message_end", saved, chatSession));
     }
@@ -2809,6 +2812,7 @@ export class Employee {
     message: Message,
     wake: boolean,
   ): Promise<boolean> {
+    const rsiPublication=task.rsi?.kind==="work"&&!task.group&&!task.silent&&!task.novaVerify;
     const eligible=!!task.matterId&&!task.group&&!task.rsi&&!task.silent&&!task.schedule&&!task.scheduleTemplateId&&!task.spawnedFromScheduleTemplateId&&!task.novaVerify;
     const publish=async()=>{
     let posted: boolean;
@@ -2862,15 +2866,22 @@ export class Employee {
             taskNoticeId: noticeId,
           };
         },
-        wake, { message, broadcast: true, ...(eligible&&manifest&&!manifest.ownerOnly&&{onSaved:async(row:Message)=>{
+        wake, { message, broadcast: true, ...((eligible||rsiPublication)&&manifest&&!manifest.ownerOnly&&{onSaved:async(row:Message,recipient:string)=>{
           // Neither a broadcast handled without recipients nor a no-op replay is
           // a new publication. Bind the actual committed host row and its time.
           const at=row.updatedAt??row.at;if(indexed||!at||!row.delivery||row.topicTaskId!==task.id||row.deliveryVersion?.id!==manifest.id)return;
           // The in-place notice upsert spreads an older row before the new
           // message. Only the current publication may authenticate its
           // own terminal marker; an old true flag must not strip new text.
-          await indexMatterReport(this.store,this.employeeId,(await this.profile()).ownerId,task,manifest.id,at,modelDeliveryTail({...row,hostDeliveryTailV1:message.hostDeliveryTailV1}).text||"");
-          indexed=true;
+          const profile=await this.profile(),noticeText=modelDeliveryTail({...row,hostDeliveryTailV1:message.hostDeliveryTailV1}).text||"";
+          if(rsiPublication){
+            if(recipient!==profile.chatSession||!profile.rsiEnabled||profile.sleeping||!task.rsi||this.isStoppingTask(task.id)||this.isStoppingTask(task.rsi.planId)||!await this.activeSchedulerOwner(profile.ownerId))return;
+            const plan=await this.findTask(task.rsi.planId);if(!plan)return;
+            indexed=await indexMatterReport(this.store,this.employeeId,profile.ownerId,task,manifest.id,at,noticeText,{plan,instruction:profile.instruction,recipient,ownerSession:profile.chatSession!,stillCurrent:()=>!this.isStoppingTask(task.id)&&!this.isStoppingTask(plan.id)})===true;
+          }else{
+            await indexMatterReport(this.store,this.employeeId,profile.ownerId,task,manifest.id,at,noticeText);
+            indexed=true;
+          }
         }}) },
       );
       // The in-place final update is a new conclusion, not a second message or a replay of work.
@@ -2886,7 +2897,7 @@ export class Employee {
     if(family)await this.syncDeliveryHistoryOnSettle(chatSession,task,message.deliveryVersion?.deliverableId);
     return posted;
     };
-    return eligible?this.store.transaction(publish):publish();
+    return eligible||rsiPublication?this.store.transaction(publish):publish();
   }
   /** The employee owning a task, if any. */
   async forTask(id: string): Promise<Employee | undefined> {
@@ -6350,7 +6361,29 @@ export class Employee {
             if (chatSession || t.group) {
               const quote = !t.group && t.chatSource?.session === chatSession && await this.store.message(chatSession!, t.chatSource.seq) ? await this.store.quote(chatSession!, t.chatSource.seq) : undefined;
               // The artifact and its source-chat card must commit together.
-              posted = await this.toChat(chatSession, t.group, { role: "assistant", text: message, quote, progress: true, stepOutput: chatArtifact, taskNoticeId: taskNoticeId(this.employeeId, t, "step", noticeStep), tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
+              const stepNoticeId=taskNoticeId(this.employeeId,t,"step",noticeStep);
+              const rsiStep=t.rsi?.kind==="work"&&!t.group&&!t.silent&&!t.novaVerify;
+              if(rsiStep)await this.assertRsiDispatch(t.id,staged.session,ownerId,t.rsi!.planId);
+              posted = await this.toChat(chatSession, t.group, { role: "assistant", text: message, quote, progress: true, stepOutput: chatArtifact, taskNoticeId: stepNoticeId, tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false,
+                rsiStep?async(row,recipient)=>{
+                  // toChat may have handled a shared notification without
+                  // appending an owner's message. Only this genuine append,
+                  // for the exact artifact and current grant, counts as a
+                  // publication. Never count a queued/dead-letter notification.
+                  const profile=await this.profile(),artifact=row.stepOutput&&typeof row.stepOutput==="object"?row.stepOutput:undefined;
+                  if(row.role!=="assistant"||row.topicTaskId!==t.id||row.taskNoticeId!==stepNoticeId||artifact?.index!==chatArtifact.index||
+                     artifact?.at!==outputAt||artifact?.text!==staged.text||recipient!==profile.chatSession||!t.rsi)return;
+                  // A stop synchronously fences in-flight work even while
+                  // its notice is inside the writer. Throwing here rolls that
+                  // uncommitted owner notice back, rather than exposing a
+                  // result from a revoked execution.
+                  await this.assertRsiDispatch(t.id,staged.session,ownerId,t.rsi.planId);
+                  const plan=await this.findTask(t.rsi.planId);if(!plan)return;
+                  await indexMatterStep(this.store,this.employeeId,ownerId,t,outputs.at(-1)!,{
+                    plan,instruction:profile.instruction,recipient,ownerSession:profile.chatSession!,
+                    stillCurrent:()=>!this.isStoppingTask(t.id)&&!this.isStoppingTask(plan.id),
+                  });
+                }:undefined);
             }
             if (!posted) {
               const taskId = t.id, taskTitle = t.title || t.text.slice(0, 80), taskStatus = t.status;
@@ -6365,7 +6398,7 @@ export class Employee {
                 at: outputAt,
               }));
             }
-            await indexMatterStep(this.store,this.employeeId,ownerId,t,outputs.at(-1)!);
+            if(!t.rsi)await indexMatterStep(this.store,this.employeeId,ownerId,t,outputs.at(-1)!);
             stagedCommitted = true;
           }
           const previewHint = previewRef
@@ -6755,6 +6788,7 @@ export class Employee {
                 ? s.tasks.find(item=>item.id===matterContext.attachTaskId):undefined;
               await matterForNewTask(this.store,this.employeeId,s.ownerId,task,matterContext,matterTarget);
               if(execOpts?.dmRoute)await commitRoute(this.store,execOpts.dmRoute,task.id,task.matterId);
+              if(rsi&&t){const plan=s.tasks.find(p=>p.id===rsi.planId);if(plan)await bindRsiMatterWork(this.store,this.employeeId,s.ownerId,task,plan,t,s.instruction);}
               s.tasks.push(task);
               return {
                 id: task.id,
@@ -9890,6 +9924,7 @@ export class Employee {
       nextCheckAt: now, plan: [], progress: [], proactive: true,
       schedule: { dueAt: now, repeat: { kind: "interval", everyMinutes: 15 }, request: text, byOwner: true },
     };
+    await registerRsiMatterGrant(this.store,this.employeeId,s.ownerId,task,s.instruction);
     s.tasks.push(task);
     return task;
   }

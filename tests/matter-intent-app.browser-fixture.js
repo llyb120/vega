@@ -28,12 +28,12 @@ async function choose(id){
 }
 (async()=>{
  try{
-  const username=scenario==="readonly"?"matter-viewer":scenario==="revoke"?"matter-member":"matter-owner";
+  const username=["readonly","rsi-readonly"].includes(scenario)?"matter-viewer":scenario==="revoke"?"matter-member":"matter-owner";
   // Real local synthetic account: native browser cookie/CSRF login,
   // no mocked application API, no paid provider or actual user data.
   const login=await nativeFetch("/api/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({username,password:fixture.password})});
   check(login.ok,"synthetic login failed");
-  const selectedBot=scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
+  const selectedBot=scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
   history.replaceState(null,"","/employees/"+encodeURIComponent(selectedBot)+"/intent");
   window.fetch=async(url,init={})=>{
    const u=new URL(url,location.href), method=String(init.method||"GET").toUpperCase();
@@ -65,7 +65,7 @@ async function choose(id){
     check(Math.max(...xs)-Math.min(...xs)<2,"progress text must align along a single rail");
     check(!document.querySelector(".employee-header.matter-mode .identity-avatar").getClientRects().length,"duplicate header identity");
     check(contents().includes("修订版：套餐年付四十二元。")&&!contents().includes("初版：套餐年付四十八元。"),"main timeline must not expand older body");
-    const input=panel().querySelector('[aria-label="回复此事项"]');check(input&&input.getBoundingClientRect().bottom<=innerHeight+1,"fixed scoped reply unavailable");geometry();
+    const input=panel().querySelector('[aria-label="回复此事项"]');check(input&&input.getBoundingClientRect().bottom<=innerHeight+1&&!contents().includes("调整委托请在对话中说明"),"fixed scoped reply unavailable");geometry();
     if(scenario==="dot-reply"){
       input.value=fixture.dotNote;input.dispatchEvent(new Event("input",{bubbles:true}));await nextTick();
       panel().querySelector('[aria-label="发送事项回复"]').click();await wait(()=>button(panel(),"重试"),"lost ack not surfaced");button(panel(),"重试").click();
@@ -73,6 +73,31 @@ async function choose(id){
       const posts=requests.filter(r=>r.body?.matterReply);check(posts.length===2&&posts[0].body.clientMessageId===posts[1].body.clientMessageId&&posts.every(r=>r.body.matterReply.matterId===fixture.dotMatter&&r.body.matterReply.anchorTaskId===fixture.dotRoot),"wrong scope or duplicate ID");
     }
     result.textContent="PASS";return;
+  }
+  if(scenario==="rsi-readonly"){
+   await wait(()=>contents().includes("暂无已登记事项"),"shared viewer must not get an RSI matter",25000);
+   check(!contents().includes("持续委托成果")&&!contents().includes("调整委托请在对话中说明"),"new owner-only history leaked");
+   result.textContent="PASS";return;
+  }
+  if(scenario==="rsi"){
+   await wait(()=>entries().length,"owner grant matter unavailable",25000);check(entries().length===1,"RSI work executions exposed as individual matters");
+   check(entries()[0].querySelector(".entry-preview").innerText.includes("持续委托成果")||entries()[0].querySelector(".entry-preview").innerText.includes("已发布"),"real RSI recent publication missing");
+   await choose(fixture.rsiMatter);await wait(()=>panel().querySelectorAll(".feed>li[data-kind]").length===3,"the real stage and both RSI originals did not load");
+   // Old grant is already stopped; its two reports remain read-only results.
+   const rows=[...panel().querySelectorAll(".feed>li[data-kind]")];
+   check(!contents().includes("检查样例"),"work titles/scan internals exposed");
+   const step=rows.find(r=>r.innerText.includes("已核对版本清单"));
+   check(step&&step.innerText.includes("本阶段已经核对六个版本。"),"actual stage artifact missing");
+   step.querySelector(".milestone-link").click();await wait(()=>button(panel(),"返回时间线")&&panel().querySelector(".opened")&&contents().includes("本阶段已经核对六个版本。"),"actual stage detail not accessible");
+   button(panel(),"返回时间线").click();await wait(()=>panel().querySelectorAll(".feed>li[data-kind]").length===3,"stage history lost");
+   const final=[...panel().querySelectorAll(".feed>li[data-kind]")].find(r=>r.innerText.includes("持续委托成果："));
+   check(final,"actual final report missing");
+   final.querySelector(".milestone-link").click();await wait(()=>button(panel(),"返回时间线")&&panel().querySelector(".opened")&&contents().includes("持续委托成果："),"actual original RSI publication not accessible");
+   button(panel(),"返回时间线").click();await wait(()=>panel().querySelectorAll(".feed>li[data-kind]").length===3,"two RSI publications disappeared after viewing");
+   check(!panel().querySelector('[aria-label="回复此事项"]'),"RSI grant is not an ordinary DM reply authority");
+   check(contents().includes("持续委托记录；调整委托请在对话中说明。")&&button(panel(),"返回对话"),"authorized RSI history lacks an accurate next-action explanation");
+   check(!requests.some(r=>r.method!=="GET"&&r.path.includes("/tasks")),"reading grant history tried to run a task");
+   geometry();result.textContent="PASS";return;
   }
   if(scenario==="first"){
     await wait(()=>contents().includes("暂无已登记事项"),"first empty directory",25000);

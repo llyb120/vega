@@ -1,4 +1,5 @@
 import { HistoryCatalog,validCatalogId,validHistoryCursor } from "../../core/historical-matters";
+import {readRsiMatterGrant,hasRsiMatterEdge} from "../../core/rsi-matter";
 import {listRegisteredMatters,readMatterFeed,matterDirectoryProgress} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
 import {tabScope} from "../../core/server-tab-pool";
@@ -1467,7 +1468,7 @@ export default defineEventHandler(async (event) => {
         const before=query.get("before")??undefined,focus=query.get("focus")??undefined;
         check([...query.keys()].every(k=>["before","focus"].includes(k)&&query.getAll(k).length===1)&&
           (before===undefined||/^mt[0-9a-f]{32}$/.test(before))&&(focus===undefined||/^mt[0-9a-f]{32}$/.test(focus)),400,"Invalid matter cursor");
-        const items=await listRegisteredMatters(store,employee.employeeId,base.ownerId,30,before,focus);
+        const items=await listRegisteredMatters(store,employee.employeeId,base.ownerId,30,before,focus,access.mine?user.id:undefined);
         const liveUser=await auth.user(user.id),p=await employee.profile(),live=liveUser&&botAccess(p,await getShare(store,p),liveUser);
         check(!employee.deleting&&live?.visible&&!liveUser?.disabled&&p.ownerId===base.ownerId&&live.mine===access.mine&&live.writable===access.writable,404,"事项不可用");
         return items;
@@ -1493,10 +1494,15 @@ export default defineEventHandler(async (event) => {
         const liveGrant=lane==="timeline"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,liveDialog):undefined;
         check(result&&live?.visible&&grant===liveGrant&&(lane==="outcomes"||JSON.stringify(liveShare)===JSON.stringify(share))&&!liveUser?.disabled&&live.mine===access.mine&&live.writable===access.writable&&
           liveProfile.ownerId===base.ownerId&&alignmentEnabled(liveProfile)===alignmentEnabled(profile)&&!employee.deleting&&liveAnchor&&liveAnchor.matterId===result.matterId&&
-          (await registeredMatter(store,employee.employeeId,base.ownerId,liveAnchor))?.id===result.matterId,404,"事项不可用");
+          (await registeredMatter(store,employee.employeeId,base.ownerId,liveAnchor))?.id===result.matterId&&
+          (anchor.rsi?.kind==="plan"?live.mine&&user.id===base.ownerId&&(await readRsiMatterGrant(store,employee.employeeId,base.ownerId,liveAnchor))?.matter.id===result.matterId:
+            !liveAnchor.rsi&&!await hasRsiMatterEdge(store,id)),404,"事项不可用");
         if(lane==="timeline"&&!query.has("exact")){
           const canReply=!!(live.writable&&await bindMatterReply(store,employee.employeeId,base.ownerId,user.id,liveDialog||"",{matterId:result.matterId,anchorTaskId:id}));
-          return {...result,canReply};
+          // This read has just revalidated the original owner grant. It is
+          // history, not authorization to continue a stopped or independent
+          // RSI execution through the ordinary DM matter composer.
+          return {...result,canReply,...(anchor.rsi?.kind==="plan"&&{replyMode:"rsi_history"})};
         }
         return result;
       }

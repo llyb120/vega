@@ -484,6 +484,215 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
   const privateRow=readable.tasks.find((x:any)=>x.id===bId);
   assert.equal(privateRow.currentIntentVersion,null);assert(!("partial" in privateRow));assert(!("requirementHistory" in privateRow));
   await login("matter-outsider");await get(route(aId),404);await get(route(aId)+"?view=active",404);
+  await t.test("real RSI owner grant timeline uses actual owner publication and refuses shared or old authority",async()=>{
+    headers=ownerHeaders;
+    const other=await post("/employees",{name:"专用持续委托测试",cwd:dir}),path="/employees/"+other.id;
+    await post(path+"/sharing",{userId:alice.id,access:"use"});await post(path+"/sharing",{userId:viewer.id,access:"read"});
+    const {Employee}=await import("../server/core/employee"),{Vault}=await import("../server/core/vault"),{Redactor}=await import("../server/core/util"),{HostDeliveryGate}=await import("../server/core/host-delivery-gate");
+    const errors:unknown[]=[];let turns=0;
+    const driver=new Employee(store,new Vault(store),{
+      run:async sid=>{
+        ++turns;try{
+          const session=await store.session(sid),task=(await driver.findTask(session.taskId!))!;
+          if(task.rsi?.kind==="scan"){
+            for(const key of ["first","second"])await driver.execute(task.id,{action:"add",kind:"todo",text:"检查样例资料 "+key,key});
+          }else{
+            if(task.rsi?.item==="first"){
+              const progress={action:"progress",text:"阶段资料已完成",plan:[{content:"整理阶段资料",status:"completed"}],
+                stepOutput:{step:1,label:"实际阶段资料",text:"样例 A 已完成核对。"}};
+              // Real model-shaped task_progress receipt before the host accepts
+              // the exact inline step body; never fabricate the indexed event.
+              const submit=async(callId:string,input=progress)=>{
+                await store.append(sid,{role:"assistant",model:"fixture/model",calls:[{id:callId,name:"task_progress",arguments:{
+                  message:input.text,plan:input.plan,stepOutput:input.stepOutput,
+                }}]});
+                return driver.execute(task.id,input);
+              };
+              const delivered=await submit("actual-rsi-stage");
+              assert.equal(delivered.value.stepOutput.duplicate,false);
+              const replay=await submit("actual-rsi-stage-replay");
+              assert.equal(replay.value.stepOutput.duplicate,true);
+              // An internal saved artifact without an actual owner append
+              // (the notice index reported it handled) is not a publication.
+              const realNotice=store.publishTaskNotice.bind(store);
+              const noAppend=t.mock.method(store,"publishTaskNotice",async(...args:Parameters<typeof realNotice>)=>
+                args[1].stepOutput&&typeof args[1].stepOutput==="object"&&args[1].stepOutput.label==="未送达阶段"?undefined:realNotice(...args));
+              try{
+                const invisible={...progress,stepOutput:{...progress.stepOutput,label:"未送达阶段",text:"未送达的内部阶段资料"}};
+                assert.equal((await submit("actual-rsi-stage-no-owner-append",invisible)).value.stepOutput.duplicate,false);
+              }finally{noAppend.mock.restore();}
+            }
+            const gate=new HostDeliveryGate(store,session,new AbortController().signal,new Redactor());
+            const text="已交付本次样例结果 "+task.rsi?.item;
+            assert.equal((await driver.execute(task.id,{action:"complete",text,summary:text,deliverableRef:[]},undefined,undefined,[],undefined,{hostDeliveryGate:gate})).value.ok,true);
+          }
+        }catch(error){errors.push(error);throw error;}
+      },cancel:()=>{},isRunning:()=>false,emit:()=>{},
+      config:()=>({scenes:{lightweight:["fixture/model"],coding:["fixture/model"],computer:["fixture/model"]},model:"fixture/model",scheduler:{globalSlots:4,perEmployeeSlots:4}}),
+    },other.id);driver.wake=()=>{};
+    const ownerActor={source:"ui_control" as const,actorId:owner.id};
+    async function tick(now=Date.now()){
+      await driver.tick(now);
+      for(let i=0;i<500&&!(await driver.waitIdle(0));i++)await new Promise(r=>setTimeout(r,10));
+      assert(await driver.waitIdle(0));assert.deepEqual(errors,[]);
+    }
+    try{
+      await driver.chat(owner.id);
+      await driver.control({action:"settings",rsiEnabled:true,instruction:"持续检查样例文件，处理新发现的事项"},undefined,true,undefined,ownerActor);
+      const plan=(await driver.state()).tasks.find(x=>x.rsi?.kind==="plan")!;
+      assert(plan);
+      await tick(Math.max(Date.now(),plan.schedule!.dueAt));await tick();
+      const address=path+"/tasks/"+plan.id+"/matter-feed",directory=path+"/matters?focus="+plan.matterId;
+      const initialTurns=turns,read=store.messages.bind(store);
+      const messageRead=t.mock.method(store,"messages",(...args:Parameters<typeof store.messages>)=>read(...args));
+      let feed;
+      try{feed=await get(address);assert.equal(feed.cards.length,3);assert.equal((await get(directory)).focused.id,plan.matterId);
+        assert.equal(messageRead.mock.callCount(),0,"matter viewing must not reload all session messages");
+        assert.equal(turns,initialTurns,"readonly timeline launched a model turn");
+      }finally{messageRead.mock.restore();}
+      const timelineAddress=address+"?lane=timeline";
+      const timeline=await get(timelineAddress);
+      const reportCards=feed.cards.filter((c:any)=>c.kind==="report");assert.equal(reportCards.length,2);
+      const stage=timeline.cards.find((c:any)=>c.kind==="step");assert(stage);assert.equal(stage.title,"实际阶段资料");assert.equal(stage.text,"样例 A 已完成核对。");
+      assert.deepEqual(timeline.cards.map((c:any)=>c.key),feed.cards.map((c:any)=>c.key));
+      const stageDetail=await get(timelineAddress+"&exact="+stage.key);assert.equal(stageDetail.card.detail,"样例 A 已完成核对。");
+      assert(!JSON.stringify(timeline).includes("未送达"));
+      assert((await driver.state()).tasks.some(t=>t.stepOutputs?.some((s:{text?:string})=>s.text==="未送达的内部阶段资料")));
+      const actualChat=await driver.chat(owner.id);
+      assert.equal((await store.messages(actualChat.id)).filter(row=>row.stepOutput&&typeof row.stepOutput==="object"&&row.stepOutput.text==="样例 A 已完成核对。").length,1);
+      // One actual unified cursor, not two separately paginated lists.
+      const pages=[];let page=await get(timelineAddress+"&limit=1");
+      for(let n=0;n<3;n++){pages.push(...page.cards);if(!page.before)break;page=await get(timelineAddress+"&limit=1&before="+encodeURIComponent(page.before));}
+      assert.deepEqual(pages.map((c:any)=>c.key),timeline.cards.map((c:any)=>c.key));
+      assert.equal(page.before,undefined);
+      const oldCursor=(await get(timelineAddress+"&limit=1")).before;assert(oldCursor);
+      // The actual #224 UI uses this newer history catalogue, not the
+      // previous registered-matter endpoint. The new grant needs exactly
+      // one native entry and its selected work resolves to that same entry.
+      const catalog=path+"/matters?view=directory",focus=catalog+"&focus="+plan.matterId;
+      const allMessages=store.messages.bind(store),allTasks=store.employeeTask.bind(store);
+      const reads=t.mock.method(store,"messages",(...args:Parameters<typeof store.messages>)=>allMessages(...args));
+      const rows=t.mock.method(store,"employeeTask",(...args:Parameters<typeof store.employeeTask>)=>allTasks(...args));
+      let directoryNow;
+      try{directoryNow=await get(focus);
+        assert.deepEqual((await get(path+"/matters?view=records&anchor="+plan.id)).records,[]);
+        assert.equal(reads.mock.callCount(),0,"new native RSI catalogue must not read complete session history");
+        assert.equal(rows.mock.callCount(),0,"directory and native empty archive must not load full task records");
+        assert.equal(turns,initialTurns);
+      }finally{reads.mock.restore();rows.mock.restore();}
+      assert.deepEqual(directoryNow.items.map((x:any)=>x.id),[plan.matterId],"new RSI execution records must not split the owner's unified matter catalogue");
+      assert.equal(directoryNow.focused?.id,plan.matterId);assert.equal(directoryNow.focused?.historical,undefined);
+      assert.equal(directoryNow.focused?.canReply,false);
+      assert(timeline.cards.some((c:any)=>c.key===directoryNow.focused?.recent?.key),"RSI recent must come from an actual owner publication");
+      const scopedRsi=await get(timelineAddress);assert.equal(scopedRsi.canReply,false);assert.equal(scopedRsi.replyMode,"rsi_history");
+      const fromWork=await get(catalog+"&from="+reportCards[0].task);
+      assert.equal(fromWork.focused?.id,plan.matterId);assert.equal(fromWork.focused?.anchor,plan.id);
+      assert.deepEqual((await get(path+"/matters?view=records&anchor="+plan.id)).records,[],"new RSI results must not be duplicated as old archival records");
+      const selected=reportCards[0],originalWork=(await driver.findTask(selected.task))!,originalPlan=(await driver.findTask(plan.id))!;
+      assert.equal(originalWork.execution?.ownerId,owner.id);assert.equal(originalPlan.execution?.ownerId,owner.id);
+      const mismatches:string[]=[];
+      for(const [label,badExecution] of [
+        ["other actor",{...originalWork.execution,ownerId:alice.id}],["missing execution",undefined],
+        ["missing owner",{...originalWork.execution,ownerId:undefined}],
+      ] as const){
+        try{
+          await driver.updateTask(originalWork.id,t=>{t.execution=badExecution;});
+          if((await get(address)).cards.some((c:any)=>c.key===selected.key))mismatches.push("work "+label);
+          if((await get(catalog+"&from="+selected.task)).focused!==null)mismatches.push("unified work "+label);
+          const exact=await fetch(origin+"/api"+address+"?exact="+selected.key,{headers});
+          if(exact.status!==404)mismatches.push("exact work "+label+":"+exact.status);
+        }finally{await driver.updateTask(originalWork.id,t=>{t.execution=originalWork.execution;});}
+        try{
+          await driver.updateTask(originalPlan.id,t=>{t.execution=badExecution;});
+          if((await get(directory)).focused!==null)mismatches.push("plan "+label);
+          if((await get(focus)).focused!==null)mismatches.push("unified plan "+label);
+          const old=await fetch(origin+"/api"+address,{headers});
+          if(old.status!==404)mismatches.push("feed plan "+label+":"+old.status);
+        }finally{await driver.updateTask(originalPlan.id,t=>{t.execution=originalPlan.execution;});}
+      }
+      assert.deepEqual(mismatches,[],"stored execution authority mismatch must close both exact and summarized projection");
+      assert.deepEqual((await get(address)).cards,feed.cards);
+      const rsiProjection=await store.matterTasksByIds([originalWork.id],["report","rsi-owner"]);
+      assert.deepEqual(rsiProjection.get(originalWork.id)!.task.execution,{ownerId:owner.id});
+      const planProjection=await store.matterTasksByIds([plan.id],["rsi"]);
+      assert.deepEqual(planProjection.get(plan.id)!.task.execution,{ownerId:owner.id});
+      assert.equal((await store.matterTasksByIds([originalWork.id],["report"])).get(originalWork.id)!.task.execution,undefined);
+      assert(!JSON.stringify(feed).includes('"execution"'),"internal owner projection must not leak");
+      // If a later narrow-read optimization accidentally drops the
+      // internal field, the grant path must fail closed, not infer owner.
+      const actualProjection=store.matterTasksByIds.bind(store);
+      const lost=t.mock.method(store,"matterTasksByIds",async(...args:Parameters<typeof store.matterTasksByIds>)=>{
+        const rows=await actualProjection(...args);
+        for(const value of rows.values())if(value.task.rsi)delete value.task.execution;
+        return rows;
+      });
+      try{
+        assert.equal((await get(address)).cards.length,0);
+        await get(address+"?exact="+selected.key,404);
+        assert.equal((await get(directory)).focused,null);
+        assert.equal((await get(focus)).focused,null);assert.equal((await get(catalog+"&from="+selected.task)).focused,null);
+      }finally{lost.mock.restore();}
+
+      // Missing RSI metadata cannot turn a genuinely registered grant
+      // or work into ordinary history, even though pre-feature rows with
+      // no dedicated edge remain readable under old archive rules.
+      for(const original of [originalPlan,originalWork]){
+        try{
+          await driver.updateTask(original.id,t=>{delete t.rsi;});
+          assert.equal((await get(catalog+"&from="+original.id)).focused,null);
+          assert.equal((await get(path+"/matters?focus="+original.matterId)).focused,null);
+          await get(path+"/tasks/"+original.id+"/matter-feed",404);
+        }finally{await driver.updateTask(original.id,t=>{t.rsi=original.rsi;});}
+      }
+      const workEdge=await store.object<any>("rsi-matter-work",originalWork.id);assert(workEdge);
+      try{
+        await store.save("rsi-matter-work",originalWork.id,{...workEdge,grantBinding:"forged-binding"});
+        assert.equal((await get(catalog+"&from="+selected.task)).focused,null);
+        assert.equal((await get(address)).cards.length,originalWork.rsi?.item==="first"?1:2);
+      }finally{await store.save("rsi-matter-work",originalWork.id,workEdge);}
+      assert.deepEqual((await get(address)).cards,feed.cards);
+      for(const card of reportCards){assert.equal(card.kind,"report");assert.equal((await get(path+"/tasks/"+card.task+"/delivery-versions/"+card.version)).id,card.version);}
+      headers=readHeaders;
+      await get(timelineAddress,404);await get(timelineAddress+"&exact="+stage.key,404);
+      await get(address,404);assert.equal((await get(directory)).focused,null);
+      assert.equal((await get(focus)).focused,null);assert.equal((await get(catalog+"&from="+selected.task)).focused,null);
+      const writer=await login("matter-member");headers=writer;
+      await get(address+"?exact="+selected.key,404);assert.equal((await get(directory)).focused,null);
+      assert.equal((await get(focus)).focused,null);assert.equal((await get(catalog+"&from="+selected.task)).focused,null);
+      headers=ownerHeaders;await driver.control({action:"stop",id:plan.id},undefined,true,undefined,ownerActor);
+      assert.deepEqual((await get(address)).cards,feed.cards);
+      assert.deepEqual((await get(timelineAddress)).cards,timeline.cards);
+      assert.equal((await get(timelineAddress+"&exact="+stage.key)).card.detail,"样例 A 已完成核对。");
+      await assert.rejects(driver.execute(originalWork.id,{action:"progress",text:"不应出现迟到产物",stepOutput:{step:1,label:"迟到产物",text:"停止后不得发布"}}));
+      assert.deepEqual((await get(timelineAddress)).cards,timeline.cards);
+      assert((await get(timelineAddress+"&limit=1&before="+encodeURIComponent(oldCursor))).cards.length);
+      assert.equal((await get(focus)).focused?.historical,undefined);
+      const chat=await driver.chat(owner.id);
+      const turn=await store.append(chat.id,{role:"user",actorId:owner.id,text:originalPlan.text});
+      const newGrant=await driver.startRsi(owner.id,originalPlan.text,chat.id,turn.seq!);
+      const fresh=(await driver.findTask(newGrant.id))!;
+      assert.notEqual(fresh.id,plan.id);assert.notEqual(fresh.matterId,plan.matterId);
+      const next=path+"/tasks/"+fresh.id+"/matter-feed";
+      assert.deepEqual((await get(next)).cards,[]);await get(next+"?exact="+selected.key,404);await get(next+"?lane=timeline&exact="+stage.key,404);await get(next+"?lane=timeline&before="+encodeURIComponent(oldCursor),400);
+      assert.equal((await get(catalog+"&focus="+fresh.matterId)).focused?.id,fresh.matterId);
+      assert.deepEqual((await get(address)).cards,feed.cards);
+      await driver.control({action:"stop",id:fresh.id},undefined,true,undefined,ownerActor);
+      // Synthetic old pre-feature row: only remove its never-published
+      // dedicated bridge. Show the original archive, never old evidence.
+      const legacyText="持续检查另一条样例旧委托";
+      const legacyTurn=await store.append(chat.id,{role:"user",actorId:owner.id,text:legacyText});
+      const legacyGrant=await driver.startRsi(owner.id,legacyText,chat.id,legacyTurn.seq!);
+      const legacyPlan=(await driver.findTask(legacyGrant.id))!;
+      await store.remove("rsi-matter-grant",legacyPlan.id);
+      const historical=(await get(catalog+"&focus="+legacyPlan.matterId)).focused;assert.equal(historical?.historical,true);
+      await get(path+"/tasks/"+legacyPlan.id+"/matter-feed",404);
+      const legacyRecords=await get(path+"/matters?view=records&anchor="+legacyPlan.id);
+      assert(legacyRecords.records.every((r:any)=>!r.version));
+      assert.equal(await store.object("rsi-matter-grant",legacyPlan.id),undefined);
+      await post(path+"/sharing",{userId:alice.id,access:"revoked"});headers=writer;
+      const revokedResponse=await fetch(origin+"/api"+address,{headers});assert([403,404].includes(revokedResponse.status));
+    }finally{headers=ownerHeaders;driver.close();}
+  });
   headers=ownerHeaders;await post(base+"/sharing",{userId:alice.id,access:"revoked"});
   await login("matter-member");await get(route(aId),404);await get(route(aId)+"?view=active",404);
   headers=ownerHeaders;await employee.updateProfile(p=>{p.experimentalAlignment=false;});

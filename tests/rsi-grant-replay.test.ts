@@ -222,3 +222,94 @@ test("stopping a queued integration plan leaves an independent evidence plan run
   assert.equal((await f.bot.findTask(stopped.id))?.deliveryVersions?.length || 0, 0);
   assert.ok((await f.bot.state()).rsiEnabled);
 });
+
+
+// The scheduler creates separate executions, but the original owner grant
+// needs one result history. Start with real work dispatch/completion, not a
+// manufactured event object, in a temporary persisted SQLite database.
+test("two actual RSI work results belong to the original owner grant's matter", async t=>{
+  const f=await fixture(t);
+  await f.toggle(true);const plan=await f.plan();
+  f.onTurn(async scan=>{
+    await f.bot.execute(scan.id,item("first-published"));
+    await f.bot.execute(scan.id,item("second-published"));
+  });
+  await f.tick(await f.due());
+  const children=(await f.bot.state()).tasks.filter(t=>t.rsi?.kind==="work");
+  assert.equal(children.length,2);
+  // Existing separate task/matter identity must not be rewritten.
+  assert.equal(new Set([plan.matterId,...children.map(c=>c.matterId)]).size,3);
+  f.onTurn(async task=>{
+    const session=await f.store.session(task.workSession!);
+    const gate=new HostDeliveryGate(f.store,session,new AbortController().signal,new Redactor());
+    const text="原始委托发布结果 "+task.rsi?.item;
+    const result=await f.bot.execute(task.id,{action:"complete",text,summary:text,deliverableRef:[]},undefined,undefined,[],undefined,{hostDeliveryGate:gate});
+    assert.equal(result.value.ok,true);
+  });
+  await f.tick();
+  const {readMatterFeed,listRegisteredMatters}=await import("../server/core/matter-outcomes");
+  const current=(await f.bot.findTask(plan.id))!;
+  const mine={user:"owner",mine:true,writable:true,alignment:true};
+  const release=await readMatterFeed(f.store,f.bot.employeeId,"owner",current,mine,"outcomes",20);
+  assert.ok(release && "cards" in release,"original authorized RSI matter must be readable");
+  // The unified history response also contains intent cards, where
+  // internal task identity is purposely omitted. Narrow to real reports.
+  const isReport=(value:unknown):value is {kind:"report";key:string;at:number;title:string;task:string;version:string}=>{
+    const c=value as Record<string,unknown>|undefined;
+    return !!c&&c.kind==="report"&&typeof c.key==="string"&&typeof c.at==="number"&&typeof c.title==="string"&&typeof c.task==="string"&&typeof c.version==="string";
+  };
+  const reportCards=release.cards.filter(isReport);
+  assert.equal(reportCards.length,2);
+  assert.ok(reportCards.every(c=>children.some(t=>t.id===c.task)));
+  assert.ok((await listRegisteredMatters(f.store,f.bot.employeeId,"owner",30,undefined,undefined,"owner")).items.some(x=>x.id===current.matterId));
+  const exact=reportCards[0];
+  const memberView={user:"other",mine:false,writable:true,alignment:true};
+  assert.equal(await readMatterFeed(f.store,f.bot.employeeId,"owner",current,memberView,"outcomes",20),undefined);
+  assert.equal(await readMatterFeed(f.store,f.bot.employeeId,"owner",current,{...memberView,mine:true},"outcomes",20,undefined,exact.key),undefined);
+  assert.ok(!(await listRegisteredMatters(f.store,f.bot.employeeId,"owner",30,undefined,current.matterId,"other")).focused);
+  const original=await f.store.object<any>("rsi-matter-work",exact.task!);
+  assert.ok(original);
+  await f.store.save("rsi-matter-work",exact.task!,{...original,grantBinding:"stale-binding"});
+  const bad=await readMatterFeed(f.store,f.bot.employeeId,"owner",current,mine,"outcomes",20);
+  assert.ok(bad&&"cards" in bad);assert.equal(bad.cards.length,1);
+  assert.ok(isReport(bad.cards[0]));assert.notEqual(bad.cards[0].task,exact.task);
+  await f.store.save("rsi-matter-work",exact.task!,original);
+
+  // Stop only future work. Preserve the originally published reports after
+  // disk restart; a late final publish cannot create another result.
+  await f.bot.control({action:"stop",id:plan.id},undefined,true,undefined,actor);
+  await f.restart();
+  const stopped=(await f.bot.findTask(plan.id))!;
+  const after=await readMatterFeed(f.store,f.bot.employeeId,"owner",stopped,mine,"outcomes",20);
+  assert.ok(after&&"cards" in after);assert.deepEqual(after.cards,release.cards);
+  const originalTask=(await f.bot.findTask(exact.task!))!;
+  const previousVersion=originalTask.deliveryVersions!.find(v=>v.id===exact.version)!;
+  const {saveDeliveryVersion}=await import("../server/core/delivery-versions");
+  let lateVersion="";
+  await f.bot.updateTask(originalTask.id,async task=>{
+    const text="停止后才尝试发布的新结果";
+    task.summary=text;const v=await saveDeliveryVersion(f.store,f.bot.employeeId,task,text,"final",undefined,text);assert.ok(v);lateVersion=v.version.id;
+    const chat=await f.bot.chat("owner");await (f.bot as any).publishFinalDeliveryToChat(chat.id,task,{role:"assistant",delivery:true,conclusion:"success",text,deliveryVersion:v.version,tasks:[{id:task.id,title:"late publication",status:"done"}]},false);
+  });
+  assert.notEqual(lateVersion,previousVersion.id);
+  const late=await readMatterFeed(f.store,f.bot.employeeId,"owner",stopped,mine,"outcomes",20);
+  assert.ok(late&&"cards" in late);assert.deepEqual(late.cards,release.cards);
+  const oldDetail=await readMatterFeed(f.store,f.bot.employeeId,"owner",stopped,mine,"outcomes",20,undefined,exact.key);
+  assert.ok(oldDetail&&"card" in oldDetail&&isReport(oldDetail.card));assert.equal(oldDetail.card.version,previousVersion.id);
+
+  const chat=await f.bot.chat("owner");
+  const newTurn=await f.store.append(chat.id,{role:"user",actorId:"owner",text:instruction});
+  const again=await f.bot.startRsi("owner",instruction,chat.id,newTurn.seq!);
+  assert.notEqual(again.id,plan.id);
+  const fresh=(await f.bot.findTask(again.id))!;
+  assert.notEqual(fresh.matterId,stopped.matterId);
+  const empty=await readMatterFeed(f.store,f.bot.employeeId,"owner",fresh,mine,"outcomes",20);
+  assert.ok(empty&&"cards" in empty);assert.equal(empty.cards.length,0);
+  assert.equal(await readMatterFeed(f.store,f.bot.employeeId,"owner",fresh,mine,"outcomes",20,undefined,exact.key),undefined);
+  // A missing legacy edge cannot be reconstructed by same text, replay or UI read.
+  await f.store.remove("rsi-matter-grant",fresh.id);
+  await f.bot.startRsi("owner",instruction,chat.id,newTurn.seq!);
+  assert.equal(await readMatterFeed(f.store,f.bot.employeeId,"owner",fresh,mine,"outcomes",20),undefined);
+  assert.equal(await f.store.object("rsi-matter-grant",fresh.id),undefined);
+
+});
