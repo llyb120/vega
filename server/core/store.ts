@@ -1448,6 +1448,7 @@ export class Store {
       await this.run("DELETE FROM objects WHERE kind IN (?,?,?)","review-evidence-source:"+s.id,"review-evidence-chunk:"+s.id,"review-evidence-checkpoint:"+s.id);
       await this.removeKind("dm-route-manifest-v1:"+s.id);
       await this.remove("dm-route-open-v1",s.id);
+      await this.remove("dm-route-intake-v1",s.id);
       await this.remove(MSG_UPDATES_KIND, s.id);
       await this.run("DELETE FROM objects WHERE kind=?", "vega-control-undo:" + s.id);
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
@@ -1476,6 +1477,7 @@ export class Store {
       await this.run("DELETE FROM objects WHERE kind IN (?,?,?)","review-evidence-source:"+key,"review-evidence-chunk:"+key,"review-evidence-checkpoint:"+key);
       await this.removeKind("dm-route-manifest-v1:"+key);
       await this.remove("dm-route-open-v1",key);
+      await this.remove("dm-route-intake-v1",key);
       await this.remove(MSG_UPDATES_KIND, key);
       if (existing.phaseRole) await this.remove(TASK_BRIEF_KIND, key);
       if ((existing.asyncCoordinator || existing.codingAdvisersV1) && !existing.phaseRole) await this.remove("task-advisors", key);

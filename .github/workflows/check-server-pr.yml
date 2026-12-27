@@ -122,6 +122,7 @@ jobs:
           node --import tsx --test --test-concurrency=1 --test-timeout=30000
           tests/events-socket.test.ts
           tests/weak-network.test.ts
+          tests/dm-route-intake.test.ts
           tests/chat-history-cache.test.ts
           tests/conversation-ui.test.ts
           tests/employee-chat-topic.test.ts
