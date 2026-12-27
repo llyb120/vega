@@ -1085,6 +1085,7 @@ test("plan-only research tasks (general or unclassified) require planner for cod
 
       // Unplanned code change plan delivery (including single-line colon plans in stepOutput.text / task_complete.summary, prose without filenames & explicit code plan filenames) is blocked even in general / unclassified tasks.
       const singleLineCodePlan = "代码改动方案：修改前端日期筛选组件，将日期下限调整为固定日期，并在导出函数中将单日日期转换为日期类型。";
+      assert.equal((await gate.before(task,[call("task_complete",{summary:"已整理结果。",evidence:"已读取前端记录。",reportBody:singleLineCodePlan})],signal))?.value.code,"coding_plan_needed");
       const mdSingleLineCodePlan = "## 代码改动方案：修改前端日期筛选组件，将日期下限调整为固定日期，并在导出函数中将单日日期转换为日期类型。";
       assert.equal((await gate.before(task, [call("task_progress", {
         message: "单行代码改动方案",

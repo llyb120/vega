@@ -1,6 +1,7 @@
 // Read-only publication projection. Only an exact version response may supply citations.
 // No tool ordering, fuzzy matching, source discovery or semantic adjudication here.
-import {plainReportStatementUnits} from "./markdown.js";
+import {isReportStatementSurface} from "../../shared/host-delivery-proof";
+import {exactReportStatementUnit,plainReportStatementUnits} from "./markdown.js";
 import {hostCoverageDisplay,hostDeliveryIssues} from "./host-coverage-display.js";
 import {hostProofDisplay} from "./host-proof-display.js";
 
@@ -18,7 +19,7 @@ export function reportReadingModel(version,id) {
   if(s.scope==="unknown"&&s.requiredCount===0&&s.coverage?.denominator===null){
     const known=new Set((s.facts||[]).filter(f=>!f.requirementId&&f.state!=="failed").map(f=>f.proofRef));
     for(const c of (Array.isArray(version.hostReportCitations)?version.hostReportCitations:[]).slice(0,48)){
-      if(!c||!/^r-[a-f0-9]{64}$/.test(c.claimId)||!proofRef(c.proofRef)||!known.has(c.proofRef)||!["line","table_cell"].includes(c.surface)||!["native_observation","tool_output"].includes(c.citationState))continue;
+      if(!c||!/^r-[a-f0-9]{64}$/.test(c.claimId)||!proofRef(c.proofRef)||!known.has(c.proofRef)||!isReportStatementSurface(c.surface)||!["native_observation","tool_output"].includes(c.citationState))continue;
       rows.push({key:c.claimId,claim:c.text,surface:c.surface,linked:true,ref:{...c,reportCitation:true},quote:c.evidenceText,premises:[]});
     }
   }
@@ -26,8 +27,8 @@ export function reportReadingModel(version,id) {
   const units=plainReportStatementUnits(body,{legacyListItems:true}), entries=[],keys=new Map(),places=new Map();
   for(const row of rows){
     if(!bounded(row.claim))continue;
-    const at=unique(body,row.claim),u=units.get(at);
-    if(!u||u.chars!==row.claim.length||row.surface&&u.surface!==row.surface)continue;
+    const at=unique(body,row.claim),u=exactReportStatementUnit(units,at,row.claim);
+    if(!u||row.surface&&u.surface!==row.surface)continue;
     // A legacy per-requirement claim was already frozen at a verified
     // statement boundary. A structured surface from the newer sidecar
     // must never be reinterpreted as something else.
@@ -73,8 +74,8 @@ export function readingView(model,text) {
   if(base<0||base&& !/[\r\n]/.test(body[base-1])||base+text.length<body.length&&!/[\r\n]/.test(body[base+text.length]))return;
   const units=plainReportStatementUnits(text,{legacyListItems:true}),items=[],marks=new Map(),sources=new Map();
   for(const i of model.items){
-    const at=i.start-base,u=units.get(at);
-    if(!u||u.surface!==i.surface||u.chars!==i.text.length||text.slice(at,at+u.chars)!==i.text)continue;
+    const at=i.start-base,u=exactReportStatementUnit(units,at,i.text);
+    if(!u||u.surface!==i.surface||text.slice(at,at+u.chars)!==i.text)continue;
     // Include a derivation only if all premises are verifiable in this same frozen version;
     // they need not all be in this particular excerpt.
     const idx=items.length;items.push(i);

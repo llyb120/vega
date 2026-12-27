@@ -1,3 +1,4 @@
+import { isReportStatementSurface } from "../../shared/host-delivery-proof";
 // Human-readable statements from one immutable authorized delivery version.
 // Every connection below is an exact saved factId/proofRef or validated causal
 // edge. No association is inferred from a matching label, text, or chronology.
@@ -121,7 +122,7 @@ export function hostProofDisplay(display,issues,causalIndex,requirementSources,r
   const fragmentRefs=new Set();
   for(const a of validRows){
     if(!a?.factId||!/^a-[a-f0-9]{64}$/.test(a.claimId)||seenAssertions.has(a.claimId)||!shortText(a.text)||
-      !["unlinked","tool_output","native_observation"].includes(a.citationState)||!["line","table_cell"].includes(a.surface))continue;
+      !["unlinked","tool_output","native_observation"].includes(a.citationState)||!isReportStatementSurface(a.surface))continue;
     seenAssertions.add(a.claimId);
     const group=grouped.get(a.factId)||[];if(group.length>=8)continue;
     const proofRef=a.citationState!=="unlinked"&&/^pr-[a-f0-9]{64}$/.test(a.proofRef)&&grants.has(a.proofRef)?a.proofRef:undefined;

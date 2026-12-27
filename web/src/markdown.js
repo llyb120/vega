@@ -610,7 +610,7 @@ function reportSeries(cells) {
 /**
  * Deliberately narrow publication surface. Uses the renderer's table parser
  * and report-series decision, never guesses inner Markdown spans.
- * Only complete plain lines or actually displayed plain data cells qualify.
+ * Only complete plain lines, rendered data cells, or standalone top-level list items qualify.
  * These are literal excerpts, not independently adjudicated statements.
  * Offsets retain original CRLF UTF-16 units.
  */
@@ -628,6 +628,31 @@ function sourceNoteChild(item) {
   return /^(?:原文短引|原文引文|原文摘录)\s*[:：]\s*(?:“[^”]+”|「[^」]+」|"[^"]+")\s*$/.test(item)||
     /^(?:来源|出处)\s*[:：]\s*(?:https?:\/\/[^\s]+|\[[^\]\r\n]+\]\(https?:\/\/[^\s)]+\))\s*$/i.test(item);
 }
+// Source ordinal and exact spelling must agree with the actual block renderer;
+// a styled copy elsewhere (e.g. "st**ab**le") also makes the claim ambiguous.
+// Build this projection lazily, once per indexed publication, not per item.
+function listPublicationCheck(text) {
+  let visible;const rows=new Set();
+  const comparable=s=>s.normalize("NFC").replace(/\p{Cf}/gu,"").replace(/[\p{Zs}\t\f]+/gu," ");
+  return (row,claim)=>{
+    if(visible===undefined){
+      try{
+        const {html}=renderBlocks(text,true,undefined,false,i=>rows.add(i));
+        // Only our renderer's escaped HTML is processed, never author HTML.
+        // Keep block boundaries; unwrap inline tags before decoding once.
+        const entities={"&amp;":"&","&lt;":"<","&gt;":">","&quot;":'"'};
+        visible=comparable(html.replace(/<[^>]+>/g,tag=>/^<\/?(?:p|li|ul|ol|h[1-6]|div|td|th|blockquote|br|pre|hr|img|video)(?:\s|\/?>)/i.test(tag)?"\n":"")
+          .replace(/&(?:amp|lt|gt|quot);/g,e=>entities[e]));
+      }catch{visible="";} // An unrecognizable publication can't gain a citation.
+    }
+    const name=comparable(claim),at=visible.indexOf(name);
+    return rows.has(row)&&at>=0&&visible.indexOf(name,at+1)<0;
+  };
+}
+export function exactReportStatementUnit(units,at,claim){
+  const unit=units.get(at);
+  return unit&&unit.chars===claim.length&&(!unit.check||unit.check(claim))?unit:undefined;
+}
 export function plainReportStatementUnits(text,{legacyListItems=false}={}) {
   const units=new Map();
   if(typeof text!=="string"||!text||text.length>512*1024)return units;
@@ -636,6 +661,10 @@ export function plainReportStatementUnits(text,{legacyListItems=false}={}) {
   for(let i=0;i<segments.length;i+=2){
     lines.push(segments[i]);offsets.push(at);at+=segments[i].length+(segments[i+1]?.length||0);
   }
+  const listCheck=listPublicationCheck(text);
+  // Don't interpret Markdown inside opaque HTML containers or comments.
+  // Conservative by design: decline this *new* surface if raw HTML is used.
+  const opaqueMarkup=/<!--|<\/?[a-z][a-z\d:-]*(?:[\s/>]|$)/im.test(text.replace(/<br\s*\/?>/gi,""));
   const archivePattern=new RegExp(ARCHIVE_URL_WITH_BASE_RE.source,"i");
   const plain=value=>value.length>0&&value.length<=320&&
     !/[\x00-\x1f\x7f\p{Cf}\x60\\*~_\[\]<>|]/u.test(value)&&!/https?:\/\//i.test(value)&&!archivePattern.test(value);
@@ -664,31 +693,33 @@ export function plainReportStatementUnits(text,{legacyListItems=false}={}) {
   for(let i=0;i<lines.length;i++){
     const line=lines[i];
     if(unsafe.has(i)||!line.trim())continue;
-    if(legacyListItems){
-      const row=markdownListItem(line);
-      if(row){
-        const excerpt=row.item.trim();
-        // Only an exact top-level displayed string, not an inline span, a
-        // nested item or a lazy/wrapped continuation. Internal identifier
-        // underscores are safe only if the renderer displays them literally.
-        if(row.indent===0&&excerpt.length<=320&&excerpt.length>0&&
-          !/[\x00-\x1f\x7f\p{Cf}\x60\\*~\[\]<>|]/u.test(excerpt)&&!/https?:\/\//i.test(excerpt)&&
-          !archivePattern.test(excerpt)&&renderInline(excerpt,{report:true})===escape(excerpt)){
-          let j=i+1,valid=true,childIndent=null;
-          for(;j<lines.length&&lines[j].trim();j++){
-            const child=markdownListItem(lines[j]);
-            if(child?.indent===0||/^\s{0,3}(?:#{1,6}\s|>|[-*_](?:\s*[-*_]){2,}\s*$|\x60\x60\x60|~~~)/.test(lines[j]))break;
-            if(unsafe.has(j)||!child||!child.indent||childIndent!==null&&child.indent!==childIndent||!sourceNoteChild(child.item.trim())){valid=false;break;}
-            childIndent=child.indent;
-          }
-          // A separated but indented block can still be a continuation in
-          // authored Markdown. Refuse that ambiguity instead of guessing.
-          while(valid&&j<lines.length&&!lines[j].trim())j++;
-          if(valid&&j<lines.length&&/^[ \t]/.test(lines[j]))valid=false;
-          if(valid)units.set(offsets[i]+row.offset+row.item.indexOf(excerpt),{chars:excerpt.length,surface:"legacy_list_item"});
+    const row=markdownListItem(line);
+    if(row){
+      const excerpt=row.item.trim();
+      if(row.indent===0&&excerpt.length>0&&excerpt.length<=320&&
+        !/[\x00-\x1f\x7f\p{Cf}\x60\\*~\[\]<>|]/u.test(excerpt)&&!/https?:\/\//i.test(excerpt)&&
+        !archivePattern.test(excerpt)&&(!legacyListItems||renderInline(excerpt,{report:true})===escape(excerpt))){
+        const start=offsets[i]+row.offset+row.item.indexOf(excerpt);
+        let j=i+1,valid=true,childIndent=null;
+        for(;j<lines.length&&lines[j].trim();j++){
+          const child=markdownListItem(lines[j]);
+          if(child?.indent===0||/^\s{0,3}(?:#{1,6}\s|>|[-*_](?:\s*[-*_]){2,}\s*$|\x60\x60\x60|~~~)/.test(lines[j]))break;
+          if(!legacyListItems||unsafe.has(j)||!child||!child.indent||childIndent!==null&&child.indent!==childIndent||!sourceNoteChild(child.item.trim())){valid=false;break;}
+          childIndent=child.indent;
         }
-        continue;
+        while(valid&&j<lines.length&&!lines[j].trim())j++;
+        if(valid&&j<lines.length&&/^[ \t]/.test(lines[j]))valid=false;
+        if(valid){
+          // A new locator excludes only a standard marker; it must not borrow
+          // a nested source note, absorb a continuation, or hide any syntax.
+          const strict=childIndent===null&&!opaqueMarkup&&/^(?:[-+*]|\d{1,9}[.)]) [^\s]/.test(line)&&
+            row.item===excerpt&&!/ {2}|[\p{Zl}\p{Zp}]/u.test(excerpt)&&!/^#{1,6}\s/.test(excerpt)&&!markdownListItem(excerpt)&&
+            !/(?:^|[^\p{L}\p{N}])_|_(?:[^\p{L}\p{N}]|$)/u.test(excerpt);
+          if(strict)units.set(start,{chars:excerpt.length,surface:"list_item",check:claim=>listCheck(i,claim)});
+          else if(legacyListItems)units.set(start,{chars:excerpt.length,surface:"legacy_list_item"});
+        }
       }
+      continue;
     }
     if(special.test(line))continue;
     const head=tableRow(line),divider=head&&tableRow(lines[i+1]||"");
@@ -745,7 +776,7 @@ function marker(item,staticRefs) {
   if(staticRefs)return nums.length?'<sup>'+(flag||"")+nums.map(n=>'<a href="#vega-ref-'+n+'">['+n+']</a>').join("")+'</sup>':'<small>（待核对）</small>';
   return '<button type="button" class="report-note '+(flag?"report-note-label":"")+'" data-report-note="'+item.idx+'" aria-haspopup="dialog" aria-label="'+(flag||"查看依据 "+nums.join("、"))+'">'+visible+'</button>';
 }
-function renderBlocks(text, report, marks, staticRefs=false) {
+function renderBlocks(text, report, marks, staticRefs=false, plainListRow) {
   const inline = value => renderInline(value, { report });
   const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n"),
     html = [],
@@ -839,8 +870,10 @@ function renderBlocks(text, report, marks, staticRefs=false) {
         const checked = taskMatch[1].toLowerCase() === "x";
         html.push(`<li class="task-list-item"><input type="checkbox" class="task-checkbox" disabled${checked ? " checked" : ""}>${inline(taskMatch[2] || "")}`);
       } else {
+        const body=inline(item);
+        if(plainListRow&&indent===0&&body===escape(item))plainListRow(i);
         const reading=marks?.size&&indent===0?noteAt(offsets[i]+listItem.offset+item.indexOf(item.trim())):"";
-        html.push(`<li>${inline(item)}${reading}`);
+        html.push(`<li>${body}${reading}`);
       }
       listStack[listStack.length - 1].liOpen = true;
       continue;

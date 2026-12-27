@@ -527,3 +527,16 @@ test("optional final coverage reuses precise links; malformed or long diagnostic
   assert.equal((schemaOf("task_complete",nova) as any).properties.coverage,undefined);
   assert.throws(()=>map("task_complete",args,nova),ArgumentError);
 });
+
+test("explicit report is opt-in, not enabled on isolated Nova, and never combines a body with another source",()=>{
+  const ctx={kind:"task",asyncCoordinator:true,explicitReportBodyV1:true} as const,body="  这是正文。\r\n\n";
+  const args={reportBody:body,evidence:"事实依据。",summary:"简要结论。"};
+  assert.equal(map("task_complete",args,ctx).args.reportBody,body);
+  assert.equal(completionInputError(args),undefined);
+  assert.throws(()=>map("task_complete",args,{...ctx,novaVerification:true}),/不接受字段/);
+  assert.throws(()=>map("task_complete",args,{kind:"task",asyncCoordinator:true}),/不接受字段/);
+  assert.throws(()=>map("task_complete",args,task),/不接受字段/);
+  for(const extra of [{deliverableRefs:[]},{deliverableRefs:[5]},{outlineReviewRetry:"r1"},{revision:{base:"v",edits:[{old:"a",new:"b"}]}}])
+    assert.throws(()=>map("task_complete",{...args,...extra},ctx),ArgumentError);
+  assert.throws(()=>map("task_complete",{...args,reportBodySeq:8},ctx),/不接受字段/);
+});

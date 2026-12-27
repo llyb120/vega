@@ -109,7 +109,12 @@ export type HostRequirementSource = {
  * A citation is shown only if explicitly paired with this same statement. */
 export type HostReportPremise = {factId:string;claimId?:string};
 export type HostRequirementClaim = {factId:string;text:string;basedOn?:HostReportPremise[];citationState:"unlinked"|HostCitationState};
-export type HostRequirementAssertion={factId:string;claimId:string;text:string;surface:"line"|"table_cell";citationState:"unlinked"|"native_observation"|"tool_output";
+/** Exact complete visible publication unit, never a coverage or evidence grade. */
+export type ReportStatementSurface="line"|"table_cell"|"list_item";
+export function isReportStatementSurface(s:unknown):s is ReportStatementSurface {
+  return s==="line"||s==="table_cell"||s==="list_item";
+}
+export type HostRequirementAssertion={factId:string;claimId:string;text:string;surface:ReportStatementSurface;citationState:"unlinked"|"native_observation"|"tool_output";
   basedOn?:HostReportPremise[];proofRef?:string;evidenceText?:string;freshness?:"at_observation"|"current_state_unconfirmed"};
 /** Report-only provenance for an unchanged unknown requirement scope. */
 export type HostReportCitation=Omit<HostRequirementAssertion,"factId"|"citationState"|"proofRef"|"basedOn">&{

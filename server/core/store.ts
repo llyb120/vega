@@ -421,6 +421,8 @@ export type Session = {
   progressiveQueryV1?: true;
   /** Frozen only at creation of a new ordinary root work session. */
   adaptiveQueryV2?: true;
+  /** Frozen public completion schema. Absence preserves a pre-upgrade coordinator’s tool prefix. */
+  explicitReportBodyV1?: true;
   /** Keep the advertised command window stable across restarts, including pre-upgrade sessions. */
   frozenBashYieldSecs?: number;
   advisorRolesFrozen?: import("./task-advisors").AdvisorRole[];
@@ -2338,7 +2340,7 @@ export class Store {
     assert(!source.taskId && !source.employeeId, "Employee history must continue through its workspace");
     const wsRoot = await this.files.workspaceArchiveRoot(source.ownerId);
     const copy = await this.transaction(async () => {
-      const copy = await this.newSession({ ...source, codingAdvisersV1: undefined, codingDesignV2: undefined, alignmentV1: undefined, progressiveQueryV1: undefined, adaptiveQueryV2: undefined, codingCli: undefined, modelTextV1: undefined, modelTextFromSeq: undefined, asyncCoordinator: undefined, advisorRolesFrozen: undefined, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, scheduleTemplateId: undefined });
+      const copy = await this.newSession({ ...source, codingAdvisersV1: undefined, codingDesignV2: undefined, alignmentV1: undefined, progressiveQueryV1: undefined, adaptiveQueryV2: undefined, explicitReportBodyV1: undefined, codingCli: undefined, modelTextV1: undefined, modelTextFromSeq: undefined, asyncCoordinator: undefined, advisorRolesFrozen: undefined, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, scheduleTemplateId: undefined });
       // The copy owns its files: the copied history points at its own directory (copied below).
       const from = this.files.dir(source), to = this.files.dir(copy);
       const pairs: Array<[string, string]> = [[from, to], [this.files.url(from), this.files.url(to)]];

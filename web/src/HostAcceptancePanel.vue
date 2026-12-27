@@ -1,4 +1,5 @@
 <script setup vapor>
+import { isReportStatementSurface } from "../../shared/host-delivery-proof";
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from "vue";
 import { deliveryVersionPath } from "./export-meta.js";
 import Icon from "./Icon.vue";
@@ -22,7 +23,7 @@ const citations=computed(()=>{
   const refs=new Set((s.facts||[]).filter(f=>!f.requirementId&&f.state!=="failed").map(f=>f.proofRef));
   return props.reportCitations.slice(0,48).filter(c=>c&&typeof c.text==="string"&&c.text.trim()&&c.text.length<=320&&
     /^r-[a-f0-9]{64}$/.test(c.claimId)&&/^pr-[a-f0-9]{64}$/.test(c.proofRef)&&refs.has(c.proofRef)&&
-    ["line","table_cell"].includes(c.surface)&&["native_observation","tool_output"].includes(c.citationState));
+    isReportStatementSurface(c.surface)&&["native_observation","tool_output"].includes(c.citationState));
 });
 // These are publication links, not requirement facts, verified conclusions or causal premises.
 const publishedResults=computed(()=>{

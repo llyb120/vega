@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { emptyHostRequirementCounts, type HostAcceptance, type HostCoverageIssue, type HostCoverageIssues, type HostCausalEvent, type HostCausalIndex, type HostCausalEndpoint, type HostCausalProcessResult, type HostCoverageLink, type HostReportCitation, type HostRequirementSource, type HostRequirementClaim, type HostRequirementAssertions, type HostCitationState, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
+import { emptyHostRequirementCounts, isReportStatementSurface, type ReportStatementSurface, type HostAcceptance, type HostCoverageIssue, type HostCoverageIssues, type HostCausalEvent, type HostCausalIndex, type HostCausalEndpoint, type HostCausalProcessResult, type HostCoverageLink, type HostReportCitation, type HostRequirementSource, type HostRequirementClaim, type HostRequirementAssertions, type HostCitationState, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
 import type { Task } from "./employee";
 import type { Proof } from "./delivery-review";
 import type { Message, Session, Store } from "./store";
@@ -14,7 +14,7 @@ import { Vault } from "./vault";
 import { credentialValues } from "./credentials";
 import { Redactor } from "./util";
 import { sanitizeUserFacingPhaseAuditText } from "../../shared/phase-audit-display";
-import { plainReportStatementUnits } from "../../web/src/markdown.js";
+import { exactReportStatementUnit, plainReportStatementUnits } from "../../web/src/markdown.js";
 import { FINAL_COVERAGE_LIMIT, FINAL_PREMISE_LIMIT, validReportPremises } from "./coverage-submission";
 import { BROWSER_EVAL_CONTEXT_POLICY, browserEvalQuoteStatus, exactRequirementExcerpt, requirementExcerptSource, type RequirementExcerptPointer, type RequirementAssertionInput, type ReportCitationInput } from "./task-requirements";
 
@@ -47,7 +47,7 @@ type FrameBinding = {
 type FrozenRequirementExcerpt=Omit<RequirementExcerptPointer,"ref">&{factId:string;proofRef:string;bodyStart?:number;summaryStart?:number};
 type FrozenRequirementCitation={factId:string;proofRef:string;kind:HostCitationState;notDisclosed?:true;freshness?:"at_observation"|"current_state_unconfirmed"};
 type FrozenRequirementClaim={factId:string;part:"body"|"summary";start:number;chars:number;digest:string;citationState:"unlinked"|HostCitationState};
-type ReportLocation=Pick<FrozenRequirementClaim,"part"|"start"|"chars"|"digest">&{surface:"line"|"table_cell"};
+type ReportLocation=Pick<FrozenRequirementClaim,"part"|"start"|"chars"|"digest">&{surface:ReportStatementSurface};
 type FrozenAssertion=ReportLocation&{factId:string;binding?:{proofRef:string;kind:"native_observation"|"tool_output";excerpt:Omit<RequirementExcerptPointer,"ref">;published?:ReportLocation}};
 type FrozenReportCitation=ReportLocation&{binding:NonNullable<FrozenAssertion["binding"]>};
 type FrozenAssertions={items:FrozenAssertion[];omitted:number};
@@ -322,8 +322,7 @@ function reportUnitAt(text:string|undefined,excerpt:string,units:ReturnType<type
   if(!text)return;
   const at=publishedRange(text,excerpt);
   if(at===undefined)return;
-  const unit=units.get(at);
-  return unit?.chars===excerpt.length?unit.surface:undefined;
+  return exactReportStatementUnit(units,at,excerpt)?.surface;
 }
 function assertionClaimId(proof:HostProofSummaryV1,c:FrozenAssertion){
   return "a-"+partialDigest([proof.acceptance.digest,c.factId,c.part,c.start,c.chars,c.digest]);
@@ -344,7 +343,7 @@ function frozenReportLinks(proof:HostProofSummaryV1){
     proof.acceptance.scope!=="unknown"||proof.acceptance.requiredCount!==0||proof.acceptance.coverage?.denominator!==null)return;
   const grants=new Set(proof.acceptance.facts.flatMap(f=>f.proofRef?[f.proofRef]:[]));
   return items.flatMap(c=>{
-    if(!c||!(c.surface==="line"||c.surface==="table_cell")||!DIGEST.test(c.digest)||!Number.isSafeInteger(c.chars)||c.chars<1||c.chars>320)return [];
+    if(!c||!isReportStatementSurface(c.surface)||!DIGEST.test(c.digest)||!Number.isSafeInteger(c.chars)||c.chars<1||c.chars>320)return [];
     const bound=exactAssertionBinding(proof,c,grants);
     return bound?[{c,...bound,claimId:"r-"+partialDigest([proof.acceptance.digest,c.part,c.start,c.chars,c.digest])}]:[];
   });
@@ -377,7 +376,7 @@ export function frozenHostAssertionIndex(proof:HostProofSummaryV1){
     !Number.isSafeInteger(a.omitted)||a.omitted<0||a.omitted>64)return;
   const facts=proof.acceptance.facts,grants=new Set(facts.flatMap(f=>f.proofRef?[f.proofRef]:[]));
   if(a.items.some(c=>!facts.some(f=>f.id===c.factId&&f.requirementId)||
-    !(c.surface==="line"||c.surface==="table_cell")||!DIGEST.test(c.digest)||
+    !isReportStatementSurface(c.surface)||!DIGEST.test(c.digest)||
     !Number.isSafeInteger(c.chars)||c.chars<1||c.chars>320))return;
   return {items:a.items.map(c=>({digest:c.digest,chars:c.chars,paired:!!exactAssertionBinding(proof,c,grants)})),omitted:a.omitted};
 }
@@ -392,14 +391,14 @@ function projectAssertions(proof:HostProofSummaryV1,body?:string,versionText?:st
   const facts=proof.acceptance.facts,grants=new Set(facts.flatMap(f=>f.proofRef?[f.proofRef]:[]));
   const result:HostRequirementAssertions["items"]=[];
   for(const c of items){
-    const text=textAt(c);if(!text||!(c.surface==="line"||c.surface==="table_cell")||!facts.some(f=>f.id===c.factId&&f.requirementId))continue;
+    const text=textAt(c);if(!text||!isReportStatementSurface(c.surface)||!facts.some(f=>f.id===c.factId&&f.requirementId))continue;
     const claimId=assertionClaimId(proof,c);
     const binding=exactAssertionBinding(proof,c,grants);
     if(!binding){
       result.push({factId:c.factId,claimId,text,surface:c.surface,citationState:"unlinked"});continue;
     }
     const {link,source:b}=binding;
-    const evidenceText=link.published&&(link.published.surface==="line"||link.published.surface==="table_cell")?textAt(link.published):undefined;
+    const evidenceText=link.published&&isReportStatementSurface(link.published.surface)?textAt(link.published):undefined;
     result.push({factId:c.factId,claimId,text,surface:c.surface,citationState:link.kind,proofRef:b.proofRef,
       ...(evidenceText&&{evidenceText}),...(link.kind==="native_observation"&&
         {freshness:b.causal?.state==="invalidated"||b.causal?.state==="unknown"?"current_state_unconfirmed":"at_observation"})});
@@ -731,8 +730,8 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     const full=part==="body"?reportBody:summary,start=publishedRange(full,text);
     if(start===undefined)return;
     if(!indexed.has(part))indexed.set(part,full===projectedText?projectedUnits:plainReportStatementUnits(full));
-    const unit=indexed.get(part)?.get(start);
-    if(!unit||unit.chars!==text.length||(unit.surface!=="line"&&unit.surface!=="table_cell")||
+    const unit=exactReportStatementUnit(indexed.get(part)!,start,text);
+    if(!unit||!isReportStatementSurface(unit.surface)||
       reportUnitAt(projectedText,text,projectedUnits)!==unit.surface)return;
     return {part,start,chars:text.length,digest:partialDigest(text),surface:unit.surface};
   }

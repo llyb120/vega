@@ -1328,6 +1328,40 @@ test("unknown-scope report-only citations are version-bound and cannot create fa
   assert.equal(await read(f.task,"pr-"+"0".repeat(64),"alice"),undefined);
   assert.equal(await hostProofCurrent(f.store,current.p,{...f.task,revision:1},redact,new AbortController().signal),false);
   assert.equal((await build([{...good,requirementQuote:"两个项目的数据"}])).p.reportCitations,undefined);
+  // The exact UTF-16 locator is on the published literal, not the marker.
+  const starClaim="🧪 "+claim,entry={...good,claim:starClaim},list="封面 📒\r\n\r\n4) "+starClaim;
+  const listed=await build([entry],list);
+  assert.equal(listed.shown?.[0].text,starClaim);assert.equal(listed.shown?.[0].surface,"list_item");
+  const pointer=listed.p.reportCitations?.[0];assert.ok(pointer);
+  assert.deepEqual([pointer.start,pointer.chars,pointer.digest],[list.indexOf(starClaim),starClaim.length,partialDigest(starClaim)]);
+  assert.deepEqual(listed.p.acceptance.facts,old.p.acceptance.facts);
+  assert.deepEqual(listed.p.acceptance.coverage,old.p.acceptance.coverage);
+  assert.deepEqual(listed.p.sources,old.p.sources);
+  assert.equal(project(listed.p,list,"## 大纲\n"+list+"\n"+starClaim),undefined);
+  assert.equal(project(listed.p,list,list.replace("4) ","4) 否定：")),undefined);
+  for(const raw of [
+    ["重复",starClaim,starClaim],["视觉上重复",starClaim,starClaim.replace("stable","sta**bl**e")],["不可见字符",starClaim,starClaim.replace("stable","sta\u00adble")],
+    ["同一项跨行",starClaim,"   不包括当前发布。"],["普通换行",starClaim,"但不代表当前版本。"],
+    ["嵌套附注",starClaim,"  - 来源：https://example.test/"],["间隔后续行",starClaim,"","  附加条件。"],
+    ["引用链接",starClaim+" [来源](https://example.test/)"],["行内码","\x60"+starClaim+"\x60"],
+    ["复合语句",starClaim+" 另一项也成立。"],["部分或否定","不支持："+starClaim],
+    ["复选框","[x] "+starClaim],["嵌套","上级","  - "+starClaim],
+    ["字段被隐藏",starClaim+"<!--a-->"],["额外子项","- "+starClaim]
+  ]){
+    const [label,first,...tail]=raw,full=["- "+first,...tail].join("\n");
+    assert.equal((await build([entry],full)).shown,undefined,label);
+  }
+  for(const full of ["> - "+starClaim,"  - "+starClaim,"\x60\x60\x60md\n- "+starClaim+"\n\x60\x60\x60",
+      "<details>\n<details>\n</details>\n- "+starClaim+"\n</details>","~~~\n\x60\x60\x60\n~~~\n- "+starClaim+"\n\x60\x60\x60"]){
+    assert.equal((await build([entry],full)).shown,undefined,full);
+  }
+  for(const bad of [{...entry,ref:"other#"+row.seq},{...entry,ref:"main#8888888"},{...entry,evidence:"自写假引文"}])
+    assert.equal((await build([bad],list)).shown,undefined);
+  assert.equal((await build([entry],list,{...src,allowedRefs:new Set()})).shown,undefined);
+  assert.equal((await build([entry],list,{...src,invalidatedRefs:new Set([ref])})).shown,undefined);
+  assert.equal((await build([entry],list,{...src,selfProducedRefs:new Set([ref])})).shown,undefined);
+  assert.equal((await build([],list)).shown,undefined,"never rebuild links from report syntax alone");
+  assert.equal(project(old.p,list,list),undefined);
   // Stored rows (not just manipulated caller inputs) must remain ineligible.
   for(const [k,properties] of [{historicalRead:true},{privateResultRef:"fixture"},{skillReplayHash:"fixture"},{error:true},
       {text:"1|"+quote+" [truncated 4 bytes]"},{text:"1|"+quote+"\n2|"+quote}].entries()){

@@ -128,6 +128,21 @@ test("linear deliveries keep the model prefix, isolated receipts and an immutabl
   assert.equal((await reopened.messages()).some(m => m.name === "read"), true);
 });
 
+test("inheriting an old coordinator checkpoint keeps its report-tool schema across restart", async t => {
+  const { store, run, calls } = await fixture(t);
+  const parent = await run("读取项目版本");
+  const old = await store.session(parent.workSession!);
+  assert.equal(old.explicitReportBodyV1, true, "new roots opt in");
+  delete old.explicitReportBodyV1; // exact persisted shape of a pre-upgrade session
+  await store.saveSession(old);
+  const child = await run("延续之前的说明", parent.id);
+  const follow = await store.session(child.workSession!);
+  assert.ok(follow.checkpointSeq);
+  assert.equal(follow.explicitReportBodyV1, undefined);
+  assert.ok(!JSON.parse(calls.find(c => c.id === follow.id)!.defs)
+    .some((d:any) => d.name === "task_complete" && d.parameters.properties.reportBody));
+});
+
 test("a continued task opens recalled historical content, never a raw parent record or fresh receipt", async t => {
   const { store, engine, run } = await fixture(t);
   const first = await run("检查项目版本"), next = await run("继续之前的说明", first.id);
