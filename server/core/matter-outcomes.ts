@@ -5,7 +5,9 @@ import type { Store } from "./store";
 import type { Task } from "./employee";
 import {effectiveIntent as intent,intentId,validIntent,intentDetail} from "./matter-intent-projection";
 import {HistoryCatalog, projectedIntentKeyPattern} from "./historical-matters";
-import type {BotShare} from "./bot-sharing";
+import {historyPublicationGrant,type BotShare} from "./bot-sharing";
+import {containsSensitiveEnvelope} from "./review-evidence-store";
+import {modelHistoryMessage} from "./retired-task-history";
 import { fitsTask, memberKey, scopeKey, registeredMatter, type MatterRecord, type MatterMember } from "./matters";
 import { deliveryOwnerBinding, RETIRED_TASK_HISTORY } from "./retired-task-history";
 import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
@@ -13,9 +15,11 @@ import { stepOutputTitle } from "../../shared/step-output.js";
 import { plainReportStatementUnits, exactReportStatementUnit } from "../../web/src/markdown.js";
 import { isDeliveryStatusOnly } from "../../shared/task-delivery.js";
 
-type Kind="step"|"report"|"intent"|"decision";
-export type Lane="outcomes"|"intents";
-type EventRef={ kind:Kind; task:string; src:string; at:number; seq:number; member:string; binding?:string; family?:string; older?:string; replaced?:number; privateIntent?:boolean };
+type Kind="step"|"report"|"intent"|"decision"|"clarification";
+export type Lane="outcomes"|"intents"|"timeline";
+export type AuthenticatedClarification={actor:string;revision:number;text:string;sourceDigest:string;source?:{session:string;seq:number}};
+type Clarification={actor:string;revision:number;grant:string;dialog?:string;sourceDigest:string;text?:string;source?:{session:string;seq:number}};
+type EventRef={ kind:Kind; task:string; src:string; at:number; seq:number; member:string; binding?:string; family?:string; older?:string; replaced?:number; privateIntent?:boolean;clarification?:Clarification };
 const digest=(parts:unknown)=>createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 const legal=(n:unknown):n is number=>Number.isSafeInteger(n)&&Number(n)>0;
 const key=(at:number,seq:number)=>[at,seq].map(n=>String(n).padStart(16,"0")).join(":");
@@ -33,7 +37,7 @@ function decision(t:Task) {
 type Step=Record<string,any>;
 const stepId=(s:Step)=>legal(s.at)&&s.session&&s.fingerprint?digest([s.session,s.generation??null,s.at,s.ref??null,s.fingerprint,s.revisionFamily??null]):undefined;
 
-async function record(store:Store,employee:string,owner:string,t:Task,kind:Kind,src:string,at:number,family?:string) {
+async function record(store:Store,employee:string,owner:string,t:Task,kind:Kind,src:string,at:number,family?:string,clarification?:Clarification) {
  if(!ordinary(t)||!legal(at)||!Number.isFinite(new Date(at).getTime()))return;
  const matter=await registeredMatter(store,employee,owner,t);if(!matter)return;
  const member=memberKey(t),m=await store.object<MatterMember>(memberKind(employee,matter.id),member);
@@ -59,7 +63,7 @@ async function record(store:Store,employee:string,owner:string,t:Task,kind:Kind,
  const chain=f?"matter-family:"+f:"";
  const next=head&&head>k?await store.one("SELECT id FROM objects WHERE kind=? AND id>? ORDER BY id LIMIT 1",chain,k):undefined;
  const older=next?(await store.one("SELECT id FROM objects WHERE kind=? AND id<? ORDER BY id DESC LIMIT 1",chain,k))?.id:head;
- const event:EventRef={kind,task:t.id,src,at,seq,member,binding:m.binding,...(f&&{family:f}),...(older&&{older}),...(next&&{replaced:seq}),...(kind==="intent"&&t.deliveryVersions?.at(-1)?.ownerOnly&&{privateIntent:true})};
+ const event:EventRef={kind,task:t.id,src,at,seq,member,binding:m.binding,...(f&&{family:f}),...(older&&{older}),...(next&&{replaced:seq}),...(kind==="intent"&&t.deliveryVersions?.at(-1)?.ownerOnly&&{privateIntent:true}),...(clarification&&{clarification})};
  if(older){const prev=await store.object<EventRef>(stream,older);if(prev)await store.save(stream,older,{...prev,replaced:Math.min(prev.replaced??seq,seq)});}
  if(next){const newer=await store.object<EventRef>(stream,next.id);if(newer)await store.save(stream,next.id,{...newer,older:k});}
  await store.save(stream,k,event);await store.save(stream+":source",edge,k);
@@ -70,6 +74,19 @@ async function record(store:Store,employee:string,owner:string,t:Task,kind:Kind,
 // At the successful, transactional step publication only, never task progress.
 export async function indexMatterStep(store:Store,e:string,owner:string,t:Task,s:Step){
  const src=stepId(s);if(src)await record(store,e,owner,t,"step",src,s.at,s.revisionFamily);
+}
+/** Only the authenticated input capture boundary may call this. A user
+ * clarification is historical, unlike a current model intent. The original
+ * reader's grant is required; visibility of a shared report does not disclose
+ * another actor's private instruction. */
+export async function indexMatterClarification(store:Store,e:string,owner:string,t:Task,c:AuthenticatedClarification){
+ if(!ordinary(t))return;
+ const matter=await registeredMatter(store,e,owner,t);if(!matter)return;
+ const dialog=c.source?.session||matter.scope.dialogId,grant=await historyPublicationGrant(store,e,owner,c.actor,dialog);
+ if(!grant)return;
+ const visible=c.text.trim(),safe=visible.length<=800&&Array.from(visible).length<=400&&!containsSensitiveEnvelope(visible);
+ const value:Clarification={actor:c.actor,revision:c.revision,grant:digest(grant),dialog,sourceDigest:c.sourceDigest,...(safe&&{text:visible}),...(c.source&&{source:c.source})};
+ await record(store,e,owner,t,"clarification",digest([c.actor,c.revision,c.sourceDigest,c.source]),Date.now(),undefined,value);
 }
 // Intent and live question transitions: no transcript scan, no extra LLM. Writes
 // that do not touch these small fields perform no index DB work.
@@ -134,8 +151,8 @@ export async function indexMatterReport(store:Store,e:string,owner:string,t:Task
  await record(store,e,owner,t,"report",id,publication.at,v.revisionFamily);
 }
 
-export type ReadView={user:string;mine:boolean;writable:boolean;alignment:boolean;share?:BotShare};
-type Card={key:string;at:number;kind:Kind;title:string;text?:string;detail?:string;older?:string;task?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;urls?:{name:string;url:string}[]};
+export type ReadView={user:string;mine:boolean;writable:boolean;alignment:boolean;share?:BotShare;grant?:string};
+type Card={key:string;at:number;kind:Kind;title:string;text?:string;detail?:string;older?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;urls?:{name:string;url:string}[]};
 function publicCard(card:Card){
  if(card.kind!=="intent")return card;
  const {task:_,...safe}=card;return safe;
@@ -143,7 +160,7 @@ function publicCard(card:Card){
 // Do not expose filesystem paths, external URLs or other scopes as attachment links.
 const safeFile=(store:Store,url:unknown,e:string,t:string)=>{if(typeof url!=="string")return false;
  const parts=store.files.parseUrl(url)?.parts;return parts?.[0]==="employees"&&parts[1]===e&&parts[2]===t;};
-async function project(store:Store,employee:string,record:MatterRecord,view:ReadView,rows:{id:string;ref:EventRef}[],full:boolean) {
+async function project(store:Store,employee:string,record:MatterRecord,view:ReadView,rows:{id:string;ref:EventRef}[],full:boolean,timeline=false) {
  const refs=rows.map(r=>r.ref), ids=refs.map(r=>r.task);
  const [tasks,members,retired,releases,snaps]=await Promise.all([
   store.matterTasksByIds(ids,refs.map(r=>r.kind)),store.objectsByIds<MatterMember>(memberKind(employee,record.id),refs.map(r=>r.member)),
@@ -152,7 +169,7 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
  const sessions=new Set<string>();for(const {task:t} of tasks.values())for(const s of (t.stepOutputs||[]))if(s.session)sessions.add(s.session);
  for(const p of releases.values())sessions.add(p.session);
  const cuts=await store.objectsByIds<{generation?:string;whole?:boolean}>("retired-session-context",[...sessions]);
- const out:Card[]=[];
+ const out:Card[]=[],grants=new Map<string,string|undefined>();
  for(const {id,ref:r} of rows){
   const got=tasks.get(r.task),t=got?.task as Task|undefined,m=members.get(r.member);
   if(!t||got!.employee!==employee||!ordinary(t)||t.id!==r.task||t.matterId!==record.id||
@@ -164,7 +181,10 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
    const s=found[0],c=cuts.get(s.session);if(c?.whole||c?.generation!==s.generation)continue;
    const urls=(s.files||[]).flatMap((f:any)=>safeFile(store,f.url,employee,t.id)?[{name:text(f.name),url:f.url}]:[]);
    if(s.preview&&typeof s.preview.id==="string"&&s.preview.url==="/preview/"+s.preview.id+"/")urls.push({name:text(s.preview.title)||"打开预览",url:s.preview.url});
-   out.push({...base,title:stepOutputTitle(s,"已发布产物"),...(full&&{detail:text(s.text),urls})});
+   // Only the entire bounded original single statement, never a guessed
+   // diff or truncated opening that may omit its qualification.
+   const body=text(s.text),whole=timeline&&body.length<=800&&Array.from(body).length<=400&&!/[\r\n]/.test(body)&&!containsSensitiveEnvelope(body);
+   out.push({...base,title:stepOutputTitle(s,"已发布产物"),...(whole&&{text:body}),...(full&&{detail:body,urls})});
   }else if(r.kind==="report"){
    const p=releases.get(r.src),s=snaps.get(r.src),v=t.deliveryVersions?.find(v=>v.id===r.src);
    if(!v||!s||!p||v.ownerOnly||!isFinalDeliveryVersionStatus(v.status)||p.task!==t.id||p.employee!==employee||
@@ -172,6 +192,16 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
      s.employee!==employee||s.task!==t.id||s.owner!==p.owner||s.groupId||s.session!==p.session||s.generation!==p.generation||
      (p.family&&p.family!==s.frame)||cuts.get(p.session)?.whole||cuts.get(p.session)?.generation!==p.generation)continue;
    out.push({...base,title:"结论报告",task:t.id,version:v.id,...((p.summaryForm==="exact_statement"||p.summaryForm==="exact_overview")&&{text:p.summary}),...(p.summaryForm==="exact_statement"&&{wholeSummary:true as const,...(v.hostAcceptance?.digest&&{inspectSummary:true as const})})});
+  }else if(r.kind==="clarification"){
+   const c=r.clarification;if(!timeline||!c||c.actor!==view.user||c.text&&digest(c.text.replace(/\r\n?/g,"\n").trim())!==c.sourceDigest)continue;
+   const gkey=digest([c.actor,c.dialog]);if(!grants.has(gkey))grants.set(gkey,await historyPublicationGrant(store,employee,record.scope.ownerId,c.actor,c.dialog));
+   const grant=grants.get(gkey);if(!grant||digest(grant)!==c.grant)continue;
+   if(c.source){
+    const row=await modelHistoryMessage(store,c.source.session,c.source.seq);
+    if(!row||row.role!=="user"||(row.actorId&&row.actorId!==c.actor)||(row.author&&(row.author.kind!=="user"||row.author.id!==c.actor))||row.actorId!==c.actor&&!(row.author?.kind==="user"&&row.author.id===c.actor)||
+       row.privateResultRef||row.retiredContextReceipt||digest(typeof row.text==="string"?row.text.replace(/\r\n?/g,"\n").trim():"")!==c.sourceDigest)continue;
+   }
+   out.push({...base,older:undefined,title:"用户补充",...(c.text&&{text:c.text}),...(full&&c.text&&{detail:c.text})});
   }else{
    if(!isActive(t)||(!view.mine&&t.deliveryVersions?.at(-1)?.ownerOnly))continue;
    if(r.kind==="intent"){
@@ -191,9 +221,89 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
  }
  return out;
 }
+const newestFirst=(a:{key:string},b:{key:string})=>a.key===b.key?0:a.key>b.key?-1:1;
+const timelineKey=(v:string)=>validKey(v)||projectedIntentKeyPattern.test(v);
+/** One exact source-ordered page. Both native streams use one writer water
+ * sequence; a bounded current-only legacy projection participates at its real
+ * order key. Do not independently paginate two displayed lists. */
+async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecord,view:ReadView,limit:number,before?:string,exact?:string){
+ const outcomes=kindFor(matter,"outcomes"),intents=kindFor(matter,"intents");
+ const scope=(water:number,legacyWater:number)=>digest([e,matter.id,scopeKey(matter.scope),view.user,view.mine,view.writable,view.alignment,view.mine?null:view.share,view.grant??null,"timeline",water,legacyWater]).slice(0,24);
+ const legacy=view.alignment?new HistoryCatalog(store,{employee:e,owner,user:view.user,mine:view.mine,alignment:view.alignment,share:view.share}):null;
+ const anchor=matter.anchorTaskId||matter.rootTaskId;
+ if(exact){
+  if(!timelineKey(exact))throw Error("Invalid event reference");
+  if(projectedIntentKeyPattern.test(exact)){
+   const p=legacy&&(await legacy.projectedIntents(anchor,exact)).find(v=>v.key===exact);
+   return p&&{matterId:matter.id,card:{key:p.key,at:p.at,kind:"intent",title:p.goal,text:p.acceptance,detail:p.detail,current:true}};
+  }
+  const refs=(await Promise.all([store.object<EventRef>(outcomes,exact),store.object<EventRef>(intents,exact)])).filter((r):r is EventRef=>!!r);
+  if(refs.length!==1)return;
+  const card=(await project(store,e,matter,view,[{id:exact,ref:refs[0]}],true,true))[0];
+  return card&&{matterId:matter.id,card:publicCard(card)};
+ }
+ const current=Number(await store.object("matter-feed-water",matter.id))||0;
+ let ceiling=current,legacyCeiling=0,tail="";
+ if(before){
+  const m=/^([a-f0-9]{24})\.(\d{1,16})\.(\d{1,16})\.(.+)$/.exec(before);
+  if(!m||!Number.isSafeInteger(Number(m[2]))||!Number.isSafeInteger(Number(m[3]))||Number(m[2])>current||
+    m[1]!==scope(Number(m[2]),Number(m[3]))||!timelineKey(m[4]))throw Error("Invalid matter cursor");
+  // Current-only projected intents may finish or be deleted during paging.
+  // Preserve the original scope-bound ceiling instead of reading a fresh
+  // global sequence or allowing a later older-time insertion to reappear.
+  ceiling=Number(m[2]);legacyCeiling=Number(m[3]);tail=m[4];
+ }else legacyCeiling=await legacy?.projectedIntentTimelineCeiling(anchor)||0;
+ const size=Math.max(16,Math.min(64,limit+1)),cards:Card[]=[],eventRefs=new Map<string,EventRef>();
+ let more=false;
+ for(let page=0;page<4;page++){
+  const seek=(stream:string)=>store.all("SELECT id,data FROM objects WHERE kind=?"+(tail?" AND id<?":"")+" ORDER BY id DESC LIMIT ?",stream,...(tail?[tail]:[]),size);
+  const [a,b,l]=await Promise.all([seek(outcomes),seek(intents),legacy?legacy.projectedIntentTimelinePage(anchor,legacyCeiling,tail,size):Promise.resolve({cards:[],frontier:"",more:false})]);
+  const raw=[...a,...b].sort((x,y)=>x.id===y.id?0:x.id>y.id?-1:1),native=raw.slice(0,size);
+  const nativeMore=raw.length>size||a.length===size||b.length===size;
+  const refs=native.flatMap(row=>{const r=JSON.parse(row.data) as EventRef;return r.seq<=ceiling&&(r.kind==="intent"||!r.replaced||r.replaced>ceiling)?[{id:row.id,ref:r}]:[];});
+  for(const x of refs)eventRefs.set(x.id,x.ref);
+  const nativeCards=await project(store,e,matter,view,refs,false,true),nativeCurrent=new Set(nativeCards.filter(c=>c.kind==="intent"&&c.current).map(c=>c.task));
+  const projected=l.cards.filter(c=>!nativeCurrent.has(c.task)).map(c=>({key:c.key,at:c.at,kind:"intent" as const,title:c.goal,text:c.acceptance,current:true}));
+  // A stream that still has candidates defines the lower safe boundary.
+  // Do not emit a visible row past an unsearched range in another stream.
+  const frontiers=[...(nativeMore?[native.at(-1)!.id]:[]),...(l.more?[l.frontier]:[])].sort().reverse();
+  more=frontiers.length>0;
+  const frontier=frontiers[0]||"";
+  const portion=[...nativeCards,...projected].filter(c=>!more||c.key>=frontier).sort(newestFirst);
+  cards.push(...portion);
+  if(cards.length>limit){cards.length=limit;tail=cards.at(-1)!.key;more=true;break;}
+  if(!more)break;
+  tail=frontier;
+  if(cards.length===limit)break;
+ }
+ // Resolve predecessors at this page's actual watermark. Late backdated
+ // insertions may update a surviving row's current older pointer, but cannot
+ // insert themselves into an earlier pagination snapshot.
+ const revisionCards=cards.filter(c=>c.older&&["step","report"].includes(c.kind));
+ const prior=await store.objectsByIds<EventRef>(outcomes,revisionCards.map(c=>c.older!));
+ for(const c of revisionCards){
+  const head=eventRefs.get(c.key),p=prior.get(c.older!);
+  if(!head?.family||!p||p.family!==head.family||p.kind!==c.kind){delete c.older;continue;}
+  if(p.seq<=ceiling)continue;
+  const priorAt=await store.one("SELECT id FROM objects WHERE kind=? AND id<? AND SUBSTR(id,18,16)<=? ORDER BY id DESC LIMIT 1","matter-family:"+head.family,c.key,String(ceiling).padStart(16,"0"));
+  const old=priorAt&&await store.object<EventRef>(outcomes,priorAt.id);
+  if(!old||old.family!==head.family||old.kind!==head.kind||old.seq>ceiling){delete c.older;continue;}
+  c.older=priorAt.id;prior.set(priorAt.id,old);
+ }
+ const selectedPrior=new Set(revisionCards.map(c=>c.older).filter(Boolean));
+ const priorCards=await project(store,e,matter,view,[...prior].filter(([id])=>selectedPrior.has(id)).map(([id,ref])=>({id,ref})),false,true);
+ const byKey=new Map(priorCards.map(c=>[c.key,c]));
+ for(const c of revisionCards){
+  const p=c.older&&byKey.get(c.older);
+  if(p&&p.kind===c.kind)c.previous={key:p.key,at:p.at,title:p.title,...(p.text&&{text:p.text})};
+  else delete c.older;
+ }
+ return {matterId:matter.id,title:matter.title,lane:"timeline",cards:cards.map(publicCard),hasMore:more,...(more&&{before:scope(ceiling,legacyCeiling)+"."+ceiling+"."+legacyCeiling+"."+tail})};
+}
 export async function readMatterFeed(store:Store,e:string,owner:string,t:Task,view:ReadView,lane:Lane,limit:number,before?:string,exact?:string){
  if(!ordinary(t))return;
  const matter=await registeredMatter(store,e,owner,t);if(!matter)return;
+ if(lane==="timeline")return readTimeline(store,e,owner,matter,view,limit,before,exact);
  const stream=kindFor(matter,lane), scope=digest([e,matter.id,scopeKey(matter.scope),view.user,view.mine,view.writable,lane]).slice(0,24);
  const legacy=lane==="intents"&&view.alignment?new HistoryCatalog(store,{employee:e,owner,user:view.user,mine:view.mine,alignment:view.alignment,share:view.share}):null;
  if(exact){

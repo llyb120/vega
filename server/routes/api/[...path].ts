@@ -10,7 +10,7 @@ import { committedArchiveMedia, verifiedVideoBuffer } from "../../core/verificat
 import { botMigration } from "../../core/bot-group-migration";
 import {
   botAccess, botAlerts, botDialog, BOT_ARCHIVE, BOT_SHARE, changeShare, cleanTag, currentTag, dialogHistory,
-  getShare, memberPermissions, sharedTask, tagCommand, taskCreator, taskTag, botTagCatalog, registerBotTag, type BotShare,
+  getShare, historyPublicationGrant, memberPermissions, sharedTask, tagCommand, taskCreator, taskTag, botTagCatalog, registerBotTag, type BotShare,
 } from "../../core/bot-sharing";
 import { readFlowCalls } from "../../core/flow-calls";
 import { buildFlowCallSummaries, readFlowCallDetail } from "../../core/flow-audit";
@@ -1468,19 +1468,23 @@ export default defineEventHandler(async (event) => {
       if(path[2]==="tasks"&&path[4]==="matter-feed"&&path.length===5&&method==="GET"){
         setHeader(event,"Cache-Control","no-store");
         const lane=query.get("lane")||"outcomes", limit=query.has("limit")?Number(query.get("limit")):20;
-        check((lane==="outcomes"||lane==="intents")&&Number.isSafeInteger(limit)&&limit>=1&&limit<=50&&
+        check((lane==="outcomes"||lane==="intents"||lane==="timeline")&&Number.isSafeInteger(limit)&&limit>=1&&limit<=50&&
           [...query.keys()].every(k=>["limit","lane","before","exact"].includes(k)&&query.getAll(k).length===1)&&!(query.has("exact")&&query.has("before")),400,"Invalid matter query");
         const id=decodeURIComponent(path[3]),anchor=await employee.findTask(id);check(anchor,404,"事项不存在");
+        const dialog=access.mine?profile.chatSession:share?.members.find(m=>m.userId===user.id)?.session;
+        const grant=lane==="timeline"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,dialog):undefined;
         let result;
         try{result=await readMatterFeed(store,employee.employeeId,base.ownerId,anchor,{
-          user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share
-        },lane as "outcomes"|"intents",limit,query.get("before")??undefined,query.get("exact")??undefined);}catch(err){
+          user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant
+        },lane as "outcomes"|"intents"|"timeline",limit,query.get("before")??undefined,query.get("exact")??undefined);}catch(err){
           if(err instanceof Error&&/^Invalid (event reference|matter cursor)$/.test(err.message))check(false,400,"Invalid matter cursor");
           throw err;
         }
         const liveUser=await auth.user(user.id),liveProfile=await employee.profile(),liveAnchor=await employee.findTask(id);
         const liveShare=await getShare(store,liveProfile),live=liveUser&&botAccess(liveProfile,liveShare,liveUser);
-        check(result&&live?.visible&&(lane!=="intents"||JSON.stringify(liveShare)===JSON.stringify(share))&&!liveUser?.disabled&&live.mine===access.mine&&live.writable===access.writable&&
+        const liveDialog=live?.mine?liveProfile.chatSession:liveShare?.members.find(m=>m.userId===user.id)?.session;
+        const liveGrant=lane==="timeline"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,liveDialog):undefined;
+        check(result&&live?.visible&&grant===liveGrant&&(lane==="outcomes"||JSON.stringify(liveShare)===JSON.stringify(share))&&!liveUser?.disabled&&live.mine===access.mine&&live.writable===access.writable&&
           liveProfile.ownerId===base.ownerId&&alignmentEnabled(liveProfile)===alignmentEnabled(profile)&&!employee.deleting&&liveAnchor&&liveAnchor.matterId===result.matterId&&
           (await registeredMatter(store,employee.employeeId,base.ownerId,liveAnchor))?.id===result.matterId,404,"事项不可用");
         return result;

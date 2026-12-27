@@ -138,16 +138,27 @@ test("real App matter workspace shows published revisions and active intentions 
  assert.equal(all.at(-1).id,a);assert.equal(all.find((r:any)=>r.id===a).requirementHistory.at(-1).goal,rootGoal);
  // Go through the real publication handler for each independent result and
  // its same-family revision. The oldest member is not in /matter's first page.
- const publish=async(taskId:string,articles:[string,string][])=>{
+ const publish=async(taskId:string,articles:[string,string][],between?:()=>Promise<void>)=>{
    const session=await store.newSession({employeeId:bot.id,taskId,ownerId:owner.id,cwd:dir});
    await employee.updateTask(taskId,t=>{t.status="running";t.workSession=session.id;t.plan=[{content:"发布调研产物",status:"in_progress"}];});
    employee.busy.set(taskId,{session:session.id,computer:false});
    try{for(const [label,text] of articles){const m=await store.append(session.id,{role:"assistant",model:"fixture/model",text});
     const result=await employee.execute(taskId,{action:"progress",text:"已提交一份调查材料",stepOutput:{step:1,label,ref:m.seq}});
-    assert.ok(result.value?.stepOutput,JSON.stringify(result.value));}}
+    assert.ok(result.value?.stepOutput,JSON.stringify(result.value));if(between){const next=between;between=undefined;await next();}}}
    finally{employee.busy.delete(taskId);}
  };
- await publish(a,[["官网套餐清单","初版：套餐年付四十八元。"],["官网套餐清单","修订版：套餐年付四十二元。"]]);
+ const clarified=await retry(),clarification="请核对最新官网年付价，不要使用旧缓存。";
+ await publish(a,[["官网套餐清单","初版：套餐年付四十八元。"],["官网套餐清单","修订版：套餐年付四十二元。"]],async()=>{
+   // Real authenticated user control between the two artifact publications.
+   // This is a genuine same-matter supplement on a separate member, not an
+   // inferred statement from the assistant's intent text.
+   await post(botPath+"/control",{id:clarified,action:"resume",text:clarification});
+   await employee.updateTask(clarified,t=>{t.status="done";t.finishedAt=Date.now();});
+ });
+ const feed=await (await fetch(origin+"/api"+botPath+"/tasks/"+a+"/matter-feed?lane=timeline&limit=50",{headers})).json() as any;
+ const revisionPair=feed.cards?.find((c:any)=>c.title==="官网套餐清单"),clarificationCard=feed.cards?.find((c:any)=>c.kind==="clarification"&&c.text===clarification);
+ assert(revisionPair?.previous?.text==="初版：套餐年付四十八元。"&&revisionPair.text==="修订版：套餐年付四十二元。");
+ assert(clarificationCard&&clarificationCard.at>=revisionPair.previous.at&&clarificationCard.at<=revisionPair.at,"actual clarification not between exact publications");
  // Same matter and wording; A has an actual source, B merely repeats the
  // conclusion. Never treat B's missing receipt as support from A.
  const sameSummary="结论：官网年付为四十二元。",rawQuote="Current annual price: 42 CNY.";
@@ -184,7 +195,7 @@ test("real App matter workspace shows published revisions and active intentions 
  const pagedBot=await post("/employees",{name:"分页事项 Bot",cwd:dir}),paged=await engine.employee.for(pagedBot.id);
  const longTitle="跨平台整合：OpenDesign/Kimi Flash Eco 与模型倍率、限额及费用的完整对照研究（移动端和桌面同步）";
  for(let i=0;i<31;i++)await paged.execute("",{action:"add",kind:"todo",title:i===30?longTitle:"目录事项-"+String(i).padStart(2,"0"),text:"独立事项"});
- const fixture={longTitle,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
+ const fixture={clarification,longTitle,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
  let reopened="",firstTask="",afterLegacyMaterialization:typeof before|undefined;
  transition=async step=>{
   if(step==="first"){
@@ -208,6 +219,10 @@ test("real App matter workspace shows published revisions and active intentions 
    await store.putEmployeeTask(bot.id,mixed.id,true,mixed.createdAt,JSON.stringify({...mixed,revision:1,requirementHistory:[version(mixedUpdated,1,2,{at:now+1002})]}));
   }else if(step==="mixed-original"){
    await store.putEmployeeTask(bot.id,mixed.id,true,mixed.createdAt,JSON.stringify(mixed));
+  }else if(step==="live-publication"){
+   // Another real publication while the selected matter is open. The user
+   // never creates a fresh matter just to see a new outcome.
+   const id=await retry();await publish(id,[["新到的补充资料","这份资料在用户打开事项后实际发布。"]]);await close(id);
   }else if(step==="anchor"){
    await close(waiting);
    await employee.updateTask(activeOther,t=>{t.status="approval";},{notify:false,schedule:false});

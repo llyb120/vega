@@ -184,13 +184,16 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
     const route=(id:string)=>base+"/tasks/"+id+"/matter-feed",feed=route(bId);
     const root=(await employee.findTask(aId))!,dirRows=await get(base+"/matters");assert(dirRows.items.some((r:any)=>r.id===whole.matterId&&r.anchor===aId));
     const members="matter-members:"+bot.id+":"+whole.matterId,member=await store.object<any>(members,String(root.createdAt).padStart(16,"0")+":"+aId);
-    const seeded:string[]=[];
+    const seeded:string[]=[],extraRows:string[]=[],staleIds:string[]=[],seededMembers:string[]=[];
+    let child="",separate="";
+    try{
     for(let i=0;i<100;i++){
       const id="unrelated-position-"+i,createdAt=root.createdAt+1000+i,t={...root,id,createdAt,status:"done",revision:0};
+      seeded.push(id);const memberId=String(createdAt).padStart(16,"0")+":"+id;seededMembers.push(memberId);
       await store.putEmployeeTask(bot.id,id,false,createdAt,JSON.stringify(t));
-      await store.save(members,String(createdAt).padStart(16,"0")+":"+id,{taskId:id,scopeKey:member.scopeKey});seeded.push(id);
+      await store.save(members,memberId,{taskId:id,scopeKey:member.scopeKey});
     }
-    const child=(await employee.control({action:"redispatch",id:aId,confirmed:true},undefined,true,undefined,{source:"ui_control",actorId:owner.id})).id;
+    child=(await employee.control({action:"redispatch",id:aId,confirmed:true},undefined,true,undefined,{source:"ui_control",actorId:owner.id})).id;
     const sessions=new Map<string,string>(),f=Date.now();
     const add=async(id:string,label:string,body:string,at:number,family?:string)=>{
       if(!sessions.has(id))sessions.set(id,(await store.newSession({employeeId:bot.id,taskId:id,ownerId:owner.id})).id);
@@ -211,13 +214,131 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
     assert(seek,"must range-seek the event index");assert((await all("EXPLAIN QUERY PLAN "+seek.sql,...seek.args)).some(r=>/SEARCH objects .*INDEX .*kind=/.test(r.detail)));
     assert(capture.length<25,"read calls scale with page, not 100 members: "+capture.length);
     assert.deepEqual(await count(),initial,"GET changed the index");
+    // A single server page is now the reader's unified chronology; the
+    // superseded artifact is not a duplicate card but its exact prior value
+    // remains visible on the one revision family.
+    const timeline=await get(feed+"?lane=timeline&limit=50");
+    assert.equal(timeline.lane,"timeline");
+    const family=timeline.cards.filter((c:any)=>c.title==="主清单");
+    assert.equal(family.length,1);assert.equal(family[0].text,"修订后的主清单");
+    assert.equal(family[0].previous?.text,"原始主清单");
+    assert.equal(family[0].previous?.key,family[0].older);
+    assert.equal((await get(feed+"?lane=timeline&exact="+family[0].previous.key)).card.detail,"原始主清单");
+    assert(timeline.cards.some((c:any)=>c.kind==="intent")&&timeline.cards.some((c:any)=>c.title==="同名但独立"));
+    assert.deepEqual(timeline.cards.map((c:any)=>c.key),timeline.cards.map((c:any)=>c.key).sort().reverse());
+    const firstPage=await get(feed+"?lane=timeline&limit=1"),expectedKeys=timeline.cards.map((c:any)=>c.key);
+    const seen=[...firstPage.cards.map((c:any)=>c.key)];let cursor=firstPage.before;
+    await add(bId,"统一时间轴分页期间的新发布","旧时间戳的新事件不可插入旧水位",f-1000);
+    for(let i=0;cursor&&i<50;i++){const p=await get(feed+"?lane=timeline&limit=1&before="+encodeURIComponent(cursor));seen.push(...p.cards.map((c:any)=>c.key));cursor=p.before;}
+    assert(!cursor);assert.deepEqual(seen,expectedKeys);
+    assert((await get(feed+"?lane=timeline&limit=50")).cards.some((c:any)=>c.title==="统一时间轴分页期间的新发布"));
+    await get(feed+"?lane=outcomes&before="+encodeURIComponent(firstPage.before),400);
+    headers=readHeaders;await get(feed+"?lane=timeline&before="+encodeURIComponent(firstPage.before),400);headers=ownerHeaders;
+    // Remove the deliberately delayed synthetic publication from the next
+    // old-lane fixture. Its authenticated event remains, but cannot project.
+    await employee.updateTask(bId,t=>{t.stepOutputs=t.stepOutputs!.filter((x:any)=>x.label!=="统一时间轴分页期间的新发布");});
     const newest=await get(feed+"?exact="+page.cards[1].key),prior=await get(feed+"?exact="+newest.card.older);
     assert.equal(newest.card.detail,"修订后的主清单");assert.equal(prior.card.detail,"原始主清单");
     await add(bId,"后续出版","这条不得混入旧第一页的分页快照",f-100);
     const next=await get(feed+"?limit=2&before="+encodeURIComponent(page.before));assert.deepEqual(next.cards.map((r:any)=>r.title),["附录"]);
     await get(feed+"?lane=intents&before="+encodeURIComponent(page.before),400);
+    // Backdated insertion can edit an existing event's predecessor pointer.
+    // Old paginated publications must still show the predecessor at the
+    // original watermark, not a new publication with an earlier timestamp.
+    const low=f-2000;
+    await add(bId,"历史修订快照","当时初版",low,"late-history-family");
+    await add(bId,"历史修订快照","当时最新版",low+20,"late-history-family");
+    const beforeLate=await get(feed+"?lane=timeline&limit=1");
+    await add(bId,"历史修订快照","本次后到的中间版本",low+10,"late-history-family");
+    const oldSnapshot=[...beforeLate.cards];let lateCursor=beforeLate.before;
+    for(let i=0;lateCursor&&i<80;i++){const p=await get(feed+"?lane=timeline&limit=1&before="+encodeURIComponent(lateCursor));oldSnapshot.push(...p.cards);lateCursor=p.before;}
+    assert(!lateCursor);
+    const preserved=oldSnapshot.find((c:any)=>c.title==="历史修订快照");
+    assert.equal(preserved?.previous?.text,"当时初版","later publication changed an old snapshot's exact predecessor");
+    assert.equal((await get(feed+"?lane=timeline&limit=50")).cards.find((c:any)=>c.title==="历史修订快照")?.previous?.text,"本次后到的中间版本");
+    await employee.updateTask(bId,t=>{t.stepOutputs=t.stepOutputs!.filter((x:any)=>x.label!=="历史修订快照");});
+    // A sparse indexed range plus many old, genuinely associated active
+    // intents must progress on one cursor, including an empty first page.
+    const legacyRows:string[]=[];
+    for(let i=0;i<29;i++){
+      const id="timeline-legacy-"+i,createdAt=root.createdAt+20000+i,linked=i<23;
+      const t={...legacy,id,createdAt,chainId:linked?root.chainId:"unrelated-"+i,chainSeq:999+i,parentId:aId,origin:aId,edgeKind:"follow_up",status:"running",requirementHistory:[{...version,at:f-500+i%4,goal:"历史有效意图"+i}],
+        ...(i===0&&{fromDuty:false,silent:false,group:null,deliveryVersions:[{ownerOnly:false}]})};
+      extraRows.push(id);await store.putEmployeeTask(bot.id,id,true,createdAt,JSON.stringify(t));legacyRows.push(id);
+    }
+    const expected=(await get(feed+"?lane=timeline&limit=50")).cards;
+    assert.equal(expected.filter((c:any)=>c.title.startsWith("历史有效意图")).length,23);
+    const visibleSeq=Number((await store.one("SELECT seq FROM employee_tasks WHERE id=?",legacyRows[22]))!.seq);
+    const ceilingReads:{sql:string;args:unknown[]}[]=[];
+    const ceilingSpy=t.mock.method(store,"all",(sql:string,...args:unknown[])=>{ceilingReads.push({sql,args});return all(sql,...args);});
+    let ownScoped;
+    try{ownScoped=await get(feed+"?lane=timeline&limit=1");}finally{ceilingSpy.mock.restore();}
+    assert.equal(Number(ownScoped.before.split(".")[2]),visibleSeq,"legacy ceiling exposed a row outside authorized matter visibility");
+    const scopedQuery=ceilingReads.find(q=>q.sql.includes("ORDER BY seq DESC LIMIT ?")&&q.sql.includes("intent_at"));
+    assert(scopedQuery&&scopedQuery.args[0]===bot.id&&scopedQuery.args.at(-1)===32);
+    const plan=await all("EXPLAIN QUERY PLAN "+scopedQuery.sql,...scopedQuery.args);
+    assert(plan.some(x=>/SEARCH employee_tasks USING (?:COVERING )?INDEX employee_tasks_employee\S* \(employee=\? AND active=\?\)/.test(x.detail)),JSON.stringify(plan));
+    assert(plan.some(x=>/SEARCH linked.*USING (?:COVERING )?INDEX employee_tasks_employee_chain/.test(x.detail)),JSON.stringify(plan));
+    const forged=ownScoped.before.split(".");forged[2]=String(visibleSeq+1);
+    await get(feed+"?lane=timeline&before="+encodeURIComponent(forged.join(".")),400);
+    headers=readHeaders;const readScoped=await get(feed+"?lane=timeline&limit=1");headers=ownerHeaders;
+    const copy=(await store.employeeTask(legacyRows[22]))!.task;
+    const hiddenId="timeline-private-same-matter",foreignActor="timeline-other-actor";extraRows.push(hiddenId,foreignActor);
+    const privateRow={...copy,id:hiddenId,createdAt:copy.createdAt+100,deliveryVersions:[{id:"synthetic-private",status:"draft",ownerOnly:owner.id}],requirementHistory:[{...version,at:f-500,goal:"OWNER_ONLY_TIMELINE"}]};
+    await store.putEmployeeTask(bot.id,hiddenId,true,privateRow.createdAt,JSON.stringify(privateRow));
+    const otherActor={...copy,id:foreignActor,creatorId:alice.id,createdAt:copy.createdAt+101,requirementHistory:[{...version,at:f-500,goal:"OTHER_ACTOR_TIMELINE"}]};
+    await store.putEmployeeTask(bot.id,foreignActor,true,otherActor.createdAt,JSON.stringify(otherActor));
+    const unrelatedBot=await engine.employee.create({name:"无关测试BOT",cwd:dir},owner.id),foreignId="timeline-other-bot";extraRows.push(foreignId);
+    const foreign={...copy,id:foreignId,employeeId:unrelatedBot.id,createdAt:copy.createdAt+102,requirementHistory:[{...version,at:f-500,goal:"OTHER_BOT_TIMELINE"}]};
+    await store.putEmployeeTask(unrelatedBot.id,foreignId,true,foreign.createdAt,JSON.stringify(foreign));
+    headers=readHeaders;const sharedAfter=await get(feed+"?lane=timeline&limit=1");
+    assert.equal(sharedAfter.before.split(".")[2],readScoped.before.split(".")[2],"hidden/private and foreign BOT rows changed a shared cursor ceiling");
+    assert(!(await get(feed+"?lane=timeline&limit=50")).cards.some((c:any)=>/OWNER_ONLY_TIMELINE|OTHER_ACTOR_TIMELINE|OTHER_BOT_TIMELINE/.test(c.title)));
+    headers=ownerHeaders;
+    assert((await get(feed+"?lane=timeline&limit=50")).cards.some((c:any)=>c.title==="OWNER_ONLY_TIMELINE"));
+    await store.deleteEmployeeTask(hiddenId);await store.deleteEmployeeTask(foreignActor);await store.deleteEmployeeTask(foreignId);
+
+    const stream="matter-feed:"+whole.matterId+":outcomes",waterKind="matter-feed-water";
+    await store.transaction(async()=>{
+      let seq=Number(await store.object(waterKind,whole.matterId));
+      for(let i=0;i<76;i++){
+        const at=f+5000+i,k=String(at).padStart(16,"0")+":"+String(++seq).padStart(16,"0");
+        // A dangling index ref models an already deleted original publication.
+        await store.save(stream,k,{kind:"step",task:"deleted-source",src:"not-visible",at,seq,member:"gone"});staleIds.push(k);
+      }
+      await store.save(waterKind,whole.matterId,seq);
+    });
+    const sparse=await get(feed+"?lane=timeline&limit=1");
+    assert.equal(sparse.cards.length,0);assert(sparse.before);
+    const traversed:any[]=[];let sparseCursor=sparse.before,lastCursor="";
+    const scans:{sql:string;args:unknown[]}[]=[];
+    const bounded=t.mock.method(store,"all",(sql:string,...args:unknown[])=>{scans.push({sql,args});return all(sql,...args);});
+    try{
+      for(let i=0;sparseCursor&&i<100;i++){assert.notEqual(sparseCursor,lastCursor);lastCursor=sparseCursor;const p=await get(feed+"?lane=timeline&limit=3&before="+encodeURIComponent(sparseCursor));traversed.push(...p.cards);sparseCursor=p.before;}
+    }finally{bounded.mock.restore();}
+    assert(!sparseCursor);assert.deepEqual(traversed.map(c=>c.key),expected.map((c:any)=>c.key));
+    assert(scans.some(x=>x.sql.includes("ORDER BY intent_at DESC,seq DESC LIMIT ?")));
+    assert(scans.filter(x=>x.sql.includes("ORDER BY intent_at DESC,seq DESC LIMIT ?")).every(x=>Number(x.args.at(-1))<=64));
+    for(const id of staleIds)await store.remove(stream,id);
+    // Current-only intents may end/delete between pages without changing
+    // the original ceiling or reviving late old-time candidates.
+    const oldLegacyPage=await get(feed+"?lane=timeline&limit=1");
+    await store.deleteEmployeeTask(legacyRows[22]);
+    const finished=(await store.employeeTask(legacyRows[21]))!.task;
+    await store.putEmployeeTask(bot.id,finished.id,false,finished.createdAt,JSON.stringify({...finished,status:"done"}));
+    const lateLegacy={...copy,id:"timeline-new-legacy",createdAt:copy.createdAt+200,requirementHistory:[{...version,at:f-501,goal:"LATE_LEGACY_NOT_IN_OLD_CURSOR"}]};
+    extraRows.push(lateLegacy.id);await store.putEmployeeTask(bot.id,lateLegacy.id,true,lateLegacy.createdAt,JSON.stringify(lateLegacy));
+    const endedWalk=[...oldLegacyPage.cards];let endedCursor=oldLegacyPage.before;
+    for(let i=0;endedCursor&&i<100;i++){const p=await get(feed+"?lane=timeline&limit=3&before="+encodeURIComponent(endedCursor));endedWalk.push(...p.cards);endedCursor=p.before;}
+    assert(!endedCursor);assert.deepEqual(endedWalk.map(c=>c.key),expected.filter((c:any)=>!["历史有效意图21","历史有效意图22"].includes(c.title)).map((c:any)=>c.key));
+    assert((await get(feed+"?lane=timeline&limit=50")).cards.some((c:any)=>c.title==="LATE_LEGACY_NOT_IN_OLD_CURSOR"));
+    await store.deleteEmployeeTask(lateLegacy.id);
+
+    for(const id of legacyRows)await store.deleteEmployeeTask(id);
+
+
     await get(route(legacyId),404);
-    const separate=(await employee.execute("",{action:"add",kind:"todo",text:"相似但独立事项"})).value.id;
+    separate=(await employee.execute("",{action:"add",kind:"todo",text:"相似但独立事项"})).value.id;
     await get(route(separate)+"?exact="+page.cards[1].key,404);await get(route(separate)+"?before="+encodeURIComponent(page.before),400);
     headers=readHeaders;await get(feed+"?before="+encodeURIComponent(page.before),400);assert((await get(feed)).cards.some((c:any)=>c.title==="附录"));headers=ownerHeaders;
     // Closed intents go away; registered publications remain readable after a
@@ -282,9 +403,16 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
     await store.remove("matter-maintenance","matter-active-intent-backfill-v1");await backfillMatterOutcomes(store,new AbortController().signal);
     assert(!(await get(feed)).cards.some((c:any)=>c.title==="主清单"));
 
-    // Restore original fixture state for the legacy-route checks below.
-    await employee.updateTask(aId,async t=>{const {attachMatter}=await import("../server/core/matters");await attachMatter(store,bot.id,owner.id,t,(await employee.findTask(bId))!, (await store.object<any>("matter:"+bot.id,whole.matterId)).scope);});
-    for(const id of [...seeded,child,separate])await store.deleteEmployeeTask(id);
+    }finally{
+      // A failed assertion must not contaminate the independent HTTP cases
+      // following this fixture with synthetic members or private candidates.
+      headers=ownerHeaders;
+      const actual=await employee.findTask(aId);
+      if(actual&&actual.matterId!==whole.matterId)await employee.updateTask(aId,async t=>{const {attachMatter}=await import("../server/core/matters");await attachMatter(store,bot.id,owner.id,t,(await employee.findTask(bId))!, (await store.object<any>("matter:"+bot.id,whole.matterId)).scope);});
+      for(const id of new Set([...seeded,...extraRows,child,separate].filter(Boolean)))await store.deleteEmployeeTask(id);
+      for(const key of seededMembers)await store.remove(members,key);
+      for(const key of staleIds)await store.remove("matter-feed:"+whole.matterId+":outcomes",key);
+    }
   });
   await t.test("effective intent history is exact, edge-scoped, private and active-only; focused directory entry is bounded",async()=>{
     const own=(await employee.execute("",{action:"add",kind:"todo",text:"用于意图变更查询"})).value.id;
