@@ -4,8 +4,9 @@ import { discoverAndRefreshProviderNames } from "./provider-name-refresh";
 import { scopedFramePhase } from "./frame-evidence";
 import { projectHostReceipt } from "./model-receipt";
 import { saveReviewEvidence, type ReviewEvidencePointer } from "./review-evidence-store";
-import { activeBotMember, taskConversationUser, currentTag } from "./bot-sharing";
-import { latestUserInput, correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, ambiguousRequest, originalDmRequest, independentIntent } from "./task-routing";
+import { activeBotMember, taskConversationUser, currentTag, historyStatus, historyScheduleStats } from "./bot-sharing";
+import { publishedHistory } from "./delivery-versions";
+import { latestUserInput, correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, dmDestination, ambiguousRequest, specificallyContinues, resourceContinuation, originalDmRequest, independentIntent } from "./task-routing";
 import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { tracedFlowCall } from "./flow-calls";
 import { availableParallelism } from "node:os";
@@ -109,7 +110,7 @@ import { mcpSessionKey, Tools, type Outcome } from "./tools";
 import { Context, estimate, ACP_GUIDE, sinceNewSession } from "./context";
 import { APPUSE_TOOLS } from "./appuse-tools";
 import { DesktopObservations } from "./desktop-observations";
-import { conversationHint, conversationIndex, conversationTip } from "./delivery-checkpoint";
+import { humanConversationAnchor, conversationHint, conversationIndex, inConversationDialog, sameDialogContinuation, topicConversationTip } from "./delivery-checkpoint";
 import { Employee, activeBlockingGate, formatMemoriesForPrompt, taskMemories, ended, isScheduleTemplate, taskSummary, canChainFrom, type EmployeeRuntime, type EmployeeTaskTriggerEvent, type Task } from "./employee";
 import { isAutoCleanableUnverified, searchMemories, recallMemories, type MemoryRecord } from "./memory";
 import { MEMORY_AUDIT_BATCH_SIZE, MemoryAuditor, type MemoryAuditEmployeeSnapshot } from "./memory-audit";
@@ -3488,17 +3489,25 @@ export class Engine {
             const topicAnchor = topicTaskId
               ? (matchScope?.find((task) => task.id === topicTaskId) ?? (!groupId && worker ? await worker.findTask(topicTaskId) : undefined))
               : undefined;
-            const topicTask = continuous && topicAnchor ? conversationTip(topicAnchor, matchScope || []) : topicAnchor;
             const explicitRefs = (latestChat?.taskRefs || []).filter((ref) => !!ref?.id);
-            const singleRef = !topicTask && explicitRefs.length === 1 ? explicitRefs[0] : undefined;
             const quoted = !groupId && latestChat?.quote ? await modelHistoryMessage(this.store, key, latestChat.quote.seq) : undefined;
             const quotedTaskId = quoted?.tasks?.length === 1 ? quoted.tasks[0].id : undefined;
-            const focusedTaskId = topicTask?.id ?? singleRef?.id ?? quotedTaskId;
+            const destination = !groupId && latestChat ? dmDestination(latestChat, quotedTaskId || "") : undefined;
+            const topicTask = (!destination || !destination.explicit && !destination.conflict && !destination.independent && !destination.multiple) && topicAnchor
+              ? continuous ? topicConversationTip(topicAnchor, matchScope || [], latestChat?.actorId, key, employeeProfile?.ownerId) : topicAnchor : undefined;
+            const singleRef = !topicTask && !destination?.conflict && !destination?.independent && explicitRefs.length === 1 ? explicitRefs[0] : undefined;
+            const focusedTaskId = destination?.conflict || destination?.independent || destination?.multiple ? undefined : topicTask?.id ?? singleRef?.id ?? quotedTaskId;
             const focusedTask = topicTask ?? (focusedTaskId ? (matchScope?.find((task) => task.id === focusedTaskId) ?? (!groupId ? await worker!.findTask(focusedTaskId) : undefined)) : undefined);
+            if (destination && latestChat?.seq===dmTurnUserSeq) dmTurnTopicTaskId=focusedTask?.id;
             const focusedChainable = !!focusedTask && canChainFrom(focusedTask);
             const matchText = groupId ? groupMessage?.text || "" : [latestChat?.text, latestChat?.quote?.text].filter(Boolean).join("\n");
             const visibleScope = matchScope?.filter((task) => !(task.scheduleTemplateId && task.silent && ended(task.status)));
-            const provisional = !groupId && latestChat && ambiguousRequest(latestChat);
+            const scopedTasks = visibleScope || [];
+            const humanAnchor=continuous && latestChat ? humanConversationAnchor(canonicalView,scopedTasks,latestChat,key,employeeProfile?.ownerId) : undefined;
+            const ambiguous = !groupId && latestChat && ambiguousRequest(latestChat);
+            const verifiedResourceAnchor=ambiguous&&continuous&&latestChat&&specificallyContinues(latestChat.text||"")
+              ? humanConversationAnchor(canonicalView,scopedTasks,latestChat,key,employeeProfile?.ownerId,false):undefined;
+            const provisional=ambiguous&&latestChat&&!resourceContinuation(latestChat.text||"",verifiedResourceAnchor);
             matched = visibleScope && latestChat && !latestChat.newTask && !focusedTaskId && !topicTaskId && !explicitRefs.length ? relatedTasks(visibleScope, matchText) : [];
             // Shared tasks remain accessible explicitly. An ambiguous link alone
             // must not auto-select a different participant's request.
@@ -3513,22 +3522,26 @@ export class Engine {
                 dmReactionTaskId = target.id;
               } else dmReactionKey = undefined;
             }
-            const scopedTasks = visibleScope || [];
-            const digestTasks = continuous ? conversationIndex(scopedTasks) : scopedTasks;
+            // A member's DM may see this BOT's tasks, but not private draft
+            // proof internals or raw execution history via automatic prompts.
+            const sharedDm=!!session.botUserId&&!groupId;
+            const modelTaskSummary=(t:Task)=>sharedDm?historyStatus(taskSummary(t)):taskSummary(t);
+            const scopePair=(a:Task,b:Task)=>sameDialogContinuation(a,b,latestChat?.actorId,key,employeeProfile?.ownerId);
+            const digestTasks = continuous ? conversationIndex(scopedTasks,scopePair) : scopedTasks;
             const activeTasks = !session.phaseRole && employee && !session.taskId
-              ? scopedTasks.filter((task) => !ended(task.status)).slice(-20).map(taskSummary)
+              ? scopedTasks.filter((task) => !ended(task.status)).slice(-20).map(modelTaskSummary)
               : [];
             const recentDone = !session.phaseRole && employee && !session.taskId
               ? [...digestTasks]
                   .filter((task) => task.status === "done" && !task.silent && canChainFrom(task))
                   .sort((a, b) => (a.finishedAt || a.createdAt || 0) - (b.finishedAt || b.createdAt || 0))
                   .slice(-5)
-                  .map(taskSummary)
+                  .map(modelTaskSummary)
               : [];
             const listed = new Set([...activeTasks, ...recentDone].map(t => t.id));
             const taskDigest = employeeState ? "\n[当前任务索引] " + JSON.stringify({
-              active: activeTasks, recentDone, other: digestTasks.slice(-30).filter(t => !listed.has(t.id)).map(taskSummary),
-            }) + "\n不要对 done 任务使用 resume；追问结果优先 employee_task_inspect，仅当确属同一任务的后续延伸时才用 parentTaskId 建链，独立新需求或原任务已删除后请省略 parentTaskId 直接新建独立任务。\n" + scheduleDigest(scopedTasks.filter(t => !t.rsi)) : "";
+              active: activeTasks, recentDone, other: digestTasks.slice(-30).filter(t => !listed.has(t.id)).map(modelTaskSummary),
+            }) + "\n不要对 done 任务使用 resume；追问结果优先 employee_task_inspect，仅当确属同一任务的后续延伸时才用 parentTaskId 建链，独立新需求或原任务已删除后请省略 parentTaskId 直接新建独立任务。\n" + scheduleDigest(scopedTasks.filter(t => !t.rsi).map(t=>sharedDm?{...t,scheduleStats:historyScheduleStats(t.scheduleStats)}:t)) : "";
             let recentDeliveredDone: Task | undefined;
             let recentDeliveryId: string | undefined;
             const degradedByDeleted = latestChat?.group?.dispatch?.degradedFrom === "deleted";
@@ -3577,9 +3590,13 @@ export class Engine {
                   recentDeliveryId = undefined;
                 }
               }
+              if (!groupId && latestChat?.actorId && recentDeliveryId && (!humanAnchor ||
+                topicConversationTip(humanAnchor,scopedTasks,latestChat.actorId,key,employeeProfile?.ownerId).id!==recentDeliveryId))recentDeliveryId=undefined;
               if (recentDeliveryId) {
                 const candidate = scopedTasks.find((t) => t.id === recentDeliveryId) ?? (!groupId ? await worker?.findTask(recentDeliveryId) : undefined);
-                if (candidate?.status === "done" && !candidate.silent) recentDeliveredDone = candidate;
+                const dialogActor=latestChat?.actorId||(!session.botUserId?employeeProfile?.ownerId:undefined);
+                if (candidate?.status === "done" && !candidate.silent && (groupId||inConversationDialog(candidate,dialogActor,key,employeeProfile?.ownerId)))recentDeliveredDone=candidate;
+                else recentDeliveryId=undefined;
               }
             }
             if (
@@ -3630,17 +3647,18 @@ export class Engine {
                 }
               }
             }
-            const hotDeliveryContext = latestChat?.newTask
-              ? ""
-              : focusedTask?.status === "done"
-                ? formatHotDeliveryContext(focusedTask, "focused", redact)
-                : recentDeliveredDone
-                  ? formatHotDeliveryContext(recentDeliveredDone, "recent_delivery", redact)
-                  : "";
+            const hotTask=!latestChat?.newTask&&(focusedTask?.status==="done"?focusedTask:recentDeliveredDone);
+            let hotDeliveryContext="";
+            if(hotTask){
+              if(sharedDm){
+                const published=worker&&await publishedHistory(this.store,worker.employeeId,hotTask);
+                if(published)hotDeliveryContext="\n[关联已发布任务 "+hotTask.id+" 的公开交付（只读）] "+JSON.stringify(redact.value(published))+"\n";
+              }else hotDeliveryContext=formatHotDeliveryContext(hotTask,focusedTask?.id===hotTask.id?"focused":"recent_delivery",redact);
+            }
             // shortcut: 最多注入20条匹配摘要；更多时按任务ID缩小范围，不按截断结果猜唯一任务。
-            const matchedTasks = matched.length ? `\n[按标识匹配的任务候选] ${JSON.stringify({ total: matched.length, truncated: matched.length > 20, tasks: matched.slice(-20).map((task) => ({ ...taskSummary(task), ...(task.status === "done" ? { chainable: canChainFrom(task) } : {}) })) })}\n匹配仅供定位，不代表授权或目标相同；比较原目标、用户最新意图与任务详情。已完成（done）任务已冻结禁止 resume；若用户是在追问该任务结果/细节或要求基于已有产物做解释/总结/改写，先调用 employee_task_inspect 只读查证后直接回答，不要新建任务；仅确需新修改、补充执行或新现场数据时才用 employee_task_create(parentTaskId=..., relation="follow_up")；已取消（cancelled）或取消/失败后封存（sealed）的任务不可原地 resume，若用户要求继续/重做，用 employee_task_create(parentTaskId=..., relation="retry") 在同一任务链下开分支重做（严禁脱离任务链另建孤立任务）；已停止的非定时任务不可 resume，同一需求重做用 retry 建链。失败/未完成（不含操作审批中的 approval）任务允许 resume 原地继续（除非用户明确指明新任务；仅部分交付确认中的 approval 可在用户补充条件要求继续原任务时用 resume 取消部分交付并原地继续）。多个候选仍不能区分或列表被截断时先问用户或按任务ID查询。纯粹询问状态或追问已有结果时不自动执行，不绕过审批或用户停止。\n` : "";
+            const matchedTasks = matched.length ? `\n[按标识匹配的任务候选] ${JSON.stringify({ total: matched.length, truncated: matched.length > 20, tasks: matched.slice(-20).map((task) => ({ ...modelTaskSummary(task), ...(task.status === "done" ? { chainable: canChainFrom(task) } : {}) })) })}\n匹配仅供定位，不代表授权或目标相同；比较原目标、用户最新意图与任务详情。已完成（done）任务已冻结禁止 resume；若用户是在追问该任务结果/细节或要求基于已有产物做解释/总结/改写，先调用 employee_task_inspect 只读查证后直接回答，不要新建任务；仅确需新修改、补充执行或新现场数据时才用 employee_task_create(parentTaskId=..., relation="follow_up")；已取消（cancelled）或取消/失败后封存（sealed）的任务不可原地 resume，若用户要求继续/重做，用 employee_task_create(parentTaskId=..., relation="retry") 在同一任务链下开分支重做（严禁脱离任务链另建孤立任务）；已停止的非定时任务不可 resume，同一需求重做用 retry 建链。失败/未完成（不含操作审批中的 approval）任务允许 resume 原地继续（除非用户明确指明新任务；仅部分交付确认中的 approval 可在用户补充条件要求继续原任务时用 resume 取消部分交付并原地继续）。多个候选仍不能区分或列表被截断时先问用户或按任务ID查询。纯粹询问状态或追问已有结果时不自动执行，不绕过审批或用户停止。\n` : "";
             const multiRefTasks = explicitRefs.length > 1
-              ? `\n[本次显式引用的多个任务] ${JSON.stringify(explicitRefs.map((ref) => { const found = matchScope?.find((t) => t.id === ref.id); return found ? { ...taskSummary(found), ...(ref.intent ? { intent: ref.intent } : {}) } : { id: ref.id, title: ref.title, status: ref.status || "unavailable", ...(ref.intent ? { intent: ref.intent } : {}) }; }))}\n用户显式引用了以上任务；先结合问题判断意图，禁止对 done/cancelled/sealed 任务调用 resume；若用户只是对比、汇总或追问这些任务的结果，先调用 employee_task_inspect 只读查阅后直接作答，不要新建任务；确需新修改或延伸执行时，接续已完成任务用 follow_up，重做已取消或取消后封存的任务用 relation="retry" 在原任务链内新建分支。\n`
+              ? `\n[本次显式引用的多个任务] ${JSON.stringify(explicitRefs.map((ref) => { const found = matchScope?.find((t) => t.id === ref.id); return found ? { ...modelTaskSummary(found), ...(ref.intent ? { intent: ref.intent } : {}) } : { id: ref.id, title: ref.title, status: ref.status || "unavailable", ...(ref.intent ? { intent: ref.intent } : {}) }; }))}\n用户显式引用了以上任务；先结合问题判断意图，禁止对 done/cancelled/sealed 任务调用 resume；若用户只是对比、汇总或追问这些任务的结果，先调用 employee_task_inspect 只读查阅后直接作答，不要新建任务；确需新修改或延伸执行时，接续已完成任务用 follow_up，重做已取消或取消后封存的任务用 relation="retry" 在原任务链内新建分支。\n`
               : "";
             const focusedChainList = focusedTask?.chainId && matchScope
               ? sortChainTasks(matchScope.filter((t) => t.chainId === focusedTask.chainId))
@@ -3701,7 +3719,7 @@ export class Engine {
                 focusedGuidance += `（注：该任务是周期定时模板 ${focusedTask.scheduleTemplateId} 的第 #${focusedTask.runSeq || 1} 次独立执行；针对它的 stop/resume 仅作用于本次执行，若用户要暂停或长期修改整个周期定时，请操作模板任务 ${focusedTask.scheduleTemplateId}。）`;
               }
             }
-            const focusedChainNodes = (continuous ? conversationIndex(focusedChainList) : focusedChainList).slice(-8).map((t) => ({
+            const focusedChainNodes = (continuous ? conversationIndex(focusedChainList,scopePair) : focusedChainList).slice(-8).map((t) => ({
               id: t.id,
               seq: t.chainSeq,
               status: t.status,
@@ -3721,20 +3739,20 @@ export class Engine {
               ? "原关联任务已删除，不再存在可续做的原任务；若本次消息包含明确的执行要求，请省略 parentTaskId 直接调用 employee_task_create 新建独立任务帧，不要强行挂入其他无关历史任务链。"
               : "关联任务不存在或不可访问时如实说明，不用相似任务替代；";
             const taskContext = focusedTaskId
-              ? `\n${focusLabel} ${JSON.stringify(focusedTask ? { ...taskSummary(focusedTask), ...(singleRef?.intent ? { intent: singleRef.intent } : {}), ...(focusedTask.status === "done" ? { chainable: focusedChainable } : {}) } : { id: focusedTaskId, status: "unavailable" })}\n${focusedChainNodes.length > 1 ? `[所在任务链节点] ${JSON.stringify(focusedChainNodes)}\n` : ""}${focusedTask?.status === "done" && focusedChainable ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify([taskSummary(focusedTask)])}\n` : ""}当前${focusKind}已唯一指明该任务：默认以它为本次回复和任务操作的对象，不要先根据上下文搜索或处理其他任务；仅当本次消息明确要求其他任务或多个任务时才处理这些任务。先判断用户是在询问/追问已有结果、补充、接续还是停止；纯粹询问状态或追问已有结果时直接作答（细节不足先用 employee_task_inspect 只读查证），不自动新建任务。${focusedGuidance} ${missingFocusedGuidance}需要详情优先用 employee_task_inspect，需要其他任务列表用 employee_status 查询。\n` + hotDeliveryContext
+              ? `\n${focusLabel} ${JSON.stringify(focusedTask ? { ...modelTaskSummary(focusedTask), ...(singleRef?.intent ? { intent: singleRef.intent } : {}), ...(focusedTask.status === "done" ? { chainable: focusedChainable } : {}) } : { id: focusedTaskId, status: "unavailable" })}\n${focusedChainNodes.length > 1 ? `[所在任务链节点] ${JSON.stringify(focusedChainNodes)}\n` : ""}${focusedTask?.status === "done" && focusedChainable ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify([modelTaskSummary(focusedTask)])}\n` : ""}当前${focusKind}已唯一指明该任务：默认以它为本次回复和任务操作的对象，不要先根据上下文搜索或处理其他任务；仅当本次消息明确要求其他任务或多个任务时才处理这些任务。先判断用户是在询问/追问已有结果、补充、接续还是停止；纯粹询问状态或追问已有结果时直接作答（细节不足先用 employee_task_inspect 只读查证），不自动新建任务。${focusedGuidance} ${missingFocusedGuidance}需要详情优先用 employee_task_inspect，需要其他任务列表用 employee_status 查询。\n` + hotDeliveryContext
               : multiRefTasks + matchedTasks + hotDeliveryContext + taskDigest + (!session.groupId && latestChat?.quote ? "\n[引用消息未唯一关联任务] 只能根据本次消息和上下文寻找；多个候选仍无法确定时先向用户澄清。\n" : "");
             const supplement = session.localAgent && session.clientId ? this.localAgents.active(session.ownerId, session.clientId)?.supplement : "";
             const executionNodes = formatExecutionNodesPrompt(session, this.localAgents, { guest: Boolean(await tools.guestRequest()) });
             const nativePlacement = latestChat?.chatClientId && !groupId
               ? "\n[本轮工作位置] 用户明确要求在已选定的客户端执行。沟通仍在服务端；新任务会自动绑定该电脑，不要因为沟通会话在服务端而说看不到本机。离线时如实报告，不改用其他位置；已有任务不自动迁移，位置不符时先说明，不在原位置继续。\n" : "";
             const continuation = continuous && latestChat && !matched.length
-              ? conversationHint(canonicalView, scopedTasks, latestChat) : "";
+              ? humanAnchor ? conversationHint(canonicalView, scopedTasks, latestChat,key,humanAnchor,employeeProfile?.ownerId) : "" : "";
             const corrected = latestChat?.independentRequestSeq && await originalDmRequest(this.store, session, latestChat);
             const newTaskDirective = latestChat?.newTask
               ? "\n[本轮指令：/new 新任务] 用户明确要求独立执行，禁止续做或挂链。派单仅按本次用户原文和明确约束，不带入旧任务的范围、单号、分支、验收条件和去重键。"
                 + (corrected ? "这是对刚刚请求的纠正。直接用 employee_task_create 承接下列原文，宿主会核对已有任务，禁止重复执行或要求重发。原文：" + JSON.stringify(redact.text(corrected.text || "")) : "") + "\n"
               : provisional ? "\n相同链接、附件或单号只用于定位。执行新请求时先独立建单，不带入过去的分支、单号和验收项。主控核实内容后再决定归属。\n" : "";
-            const routingContext = latestChat?.newTask && !groupId ? "" : !provisional ? taskContext + continuation :
+            const routingContext = destination?.conflict ? "\n[引用目标不唯一] 本轮引用仅作材料，不指定单一执行对象。可只读比较；需执行则独立建单，不改动或续挂任何一个候选。" : (latestChat?.newTask || destination?.independent) && !groupId ? "" : !provisional ? taskContext + continuation :
               matched.length ? "\n[可能相关，仅作历史索引] " + JSON.stringify(matched.slice(-8).map(t=>({id:t.id,title:t.title,status:t.status}))) : "";
             dynamic = routingContext + "\n" + (await sessionDynamicPrompt(session, config, this.store, supplement || "", skillIndex, sections)) + executionNodes + nativePlacement + newTaskDirective + scheduleConflictNotice;
             if (skillInstructions) dynamic += "\n" + skillInstructions;
@@ -4351,7 +4369,7 @@ export class Engine {
           deliveryReviewEnabled: _ignoredReviewPolicy, deliveryReviewMode: _ignoredReviewMode, experimentalCausalChain: _ignoredCausalChain, ...replyWithoutDiag } = reply;
         const dmReplyToSeq = isEmployeeDm && dmTurnUserSeq > 0 ? dmTurnUserSeq : undefined;
         const dmTopicTaskId = isEmployeeDm
-          ? (dmCreatedIds.size ? (dmCreatedIds.size === 1 ? [...dmCreatedIds][0] : undefined) : dmTurnTopicTaskId ?? (dmTurnTaskIds.size === 1 ? [...dmTurnTaskIds][0] : undefined) ?? (matched.length === 1 ? matched[0].id : undefined))
+          ? (dmCreatedIds.size ? (dmCreatedIds.size === 1 ? [...dmCreatedIds][0] : undefined) : dmTurnTopicTaskId ?? (dmTurnTaskIds.size === 1 ? [...dmTurnTaskIds][0] : undefined))
           : undefined;
         const dmCasualEligible = isEmployeeDm && (!dmTopicTaskId || dmTopicTaskId === dmReactionTaskId) && !dmTurnTaskIds.size && !dmCreatedIds.size &&
           !state.phase && !state.steer.length && !reply.calls?.length && !reply.error && !reply.images?.length &&

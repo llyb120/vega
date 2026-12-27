@@ -414,6 +414,25 @@ export async function readPublishedReportReceipt(store: Store, employee: string,
   return projected+dedupeHistoricalCaveats(noticeBody,old,projected,row);
 }
 
+/** A small, published, version-bound read projection for an already authorized
+ * participant. Never substitute live result/draft/notes or a previous version. */
+export async function publishedHistory(store:Store,employee:string,task:Task) {
+  const version=task.deliveryVersions?.at(-1);
+  if(!version || version.ownerOnly || task.status!=="done" || !version.revisionFamily ||
+    !isFinalDeliveryVersionStatus(version.status) || task.novaVerify) return;
+  const row=await store.object<Snapshot>(KIND,version.id);
+  if(!row || !matches(row,employee,task) || row.frame!==version.revisionFamily ||
+    await store.object(RETIRED_TASK_HISTORY,task.id))return;
+  const cut=await retiredContext(store,row.session);
+  if(cut?.whole || cut?.generation!==row.generation || version.revisionFamily!==reportFrame(employee,task,cut?.generation))return;
+  const text=(row.body || row.text || "").trim();
+  const excerpt=Array.from(text.slice(0,3202));
+  const files=row.files?.map((file,index)=>({name:file.name,
+    url:`/api/employees/${encodeURIComponent(employee)}/tasks/${encodeURIComponent(task.id)}/delivery-versions/${encodeURIComponent(version.id)}/files/${index}`}));
+  return text||files?.length ? {version:version.id,text:excerpt.slice(0,1600).join(""),truncated:excerpt.length>1600,
+    ...(files?.length&&{files})}:undefined;
+}
+
 export async function removeDeliveryVersions(store: Store, task: Task, preserve: DeliveryVersion[] = []) {
   const keys = new Set<string>();
   for (const item of task.deliveryVersions || []) {

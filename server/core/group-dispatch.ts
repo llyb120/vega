@@ -35,17 +35,7 @@ export type GroupIntentDecision = {
 
 export const GROUP_INTENT_TIMEOUT_MS = 20_000;
 
-/** RFC 3986 ASCII URL characters: stops before Chinese text or full-width punctuation glued after a URL. */
-const URL_RE = /https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+/g;
-
-/** Only the new unquoted text counts for mention extraction, schedules and DM refusal guards. */
-export function requestText(text: string, keepLinks = false) {
-  return (keepLinks ? text : text.replace(URL_RE, " "))
-    .normalize("NFKC")
-    .replace(/^\s*>.*$/gm, " ")
-    .replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`|「[^」]*」|“[^”]*”|"[^"\n]*"/g, " ")
-    .trim();
-}
+export { requestText, declinesNewTask, discussionOnly } from "./dm-request-intent";
 
 /** Preserve natural prose, UI quotes and links for the model classifier while neutralizing blockquotes and fenced code. */
 export function unquotedUserText(text: string) {
@@ -55,17 +45,6 @@ export function unquotedUserText(text: string) {
     .replace(/[ \t]{2,}/g, " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
-}
-
-/** Private DM refusal guards (only used in non-group DM turns). */
-export function declinesNewTask(request: string) {
-  return /(?:不要|不用|不必|无需|别|暂不)(?:再)?(?:派单|开任务|建任务|新建任务|创建任务)/.test(request);
-}
-
-export function discussionOnly(request: string) {
-  return /(?:^|[，,。!！?？、\s]|请|我)(?:只|仅)(?:想|是|要|需)?(?:讨论|聊聊|谈谈|听听建议|提建议|给建议)/.test(request) ||
-    /^(?:请|能否|能不能|可以)?(?:给我|给|提)(?:一)?(?:点|个|些)(?:意见|建议)(?:吗|吧|呢)?[。!?\s]*$/.test(request) ||
-    /(?:不要|不用|不必|无需|别|暂不)(?:再|实际|真的)?(?:执行|动手|开工)(?:了|任务)?(?:$|[，,。!！?？、\s])/.test(request);
 }
 
 /** Structural check: only verified human messages (never bot receipts, progress or notices) can carry execution intent. */

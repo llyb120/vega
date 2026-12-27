@@ -12,14 +12,14 @@ import {
   beijingTimestamp,
   beijingDateTime,
 } from "../../shared/time";
-import { routeSharedNotice, getShare, taskDialogSource, BOT_ARCHIVE, taskCreator, taskConversationUser, configuredBotTag, dropBotTag } from "./bot-sharing";
+import { canUseHistoryDialog, routeSharedNotice, getShare, taskDialogSource, BOT_ARCHIVE, taskCreator, taskConversationUser, configuredBotTag, dropBotTag } from "./bot-sharing";
 import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, isAvatarPreset, pixelAvatarPreset, resolvePixelAvatar } from "../../shared/employee-avatars";
 import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
 import { CODING_ADVISER_GATE_KIND, REVIEW_MEMORY_KIND } from "./store";
 import { Context } from "./context";
 import { beforeVerification } from "./nova-git";
-import { checkpointFor } from "./delivery-checkpoint";
+import { samePrivateHistory, checkpointFor } from "./delivery-checkpoint";
 import { withoutStepOutputs } from "./chat-page";
 import { addUnderstanding, alignmentMessage, alignmentProfile, validateDecision } from "./requirement-alignment";
 import { addReviewReminder, reviewAnswer, isNewWork, priorCoverage, type HostDeliveryProposal } from "./delivery-review";
@@ -62,6 +62,7 @@ import {
   versionText,
   VersionFiles,
   type DeliveryVersion,
+  publishedHistory,
 } from "./delivery-versions";
 import { isFinalDeliveryVersionStatus, type DeliveryVersionEntry } from "../../shared/delivery-version-history";
 import { PARTIAL_OFFER_KIND, PARTIAL_OFFER_STALE, PARTIAL_REVIEW_REQUIRED, PARTIAL_REVIEW_INSTRUCTION, UNVERIFIED_DRAFT_KIND, UNVERIFIED_DRAFT_STALE, isRiskPartial, onlyPreventedActions, partialDigest, partialFence, partialFileDigest, type ReviewedPartial, type UnverifiedDraftOffer } from "./partial-delivery";
@@ -11232,7 +11233,7 @@ export class Employee {
           if (!prior && !computer && !scheduled && !planned.group && planned.edgeKind === "follow_up" && planned.parentId) {
             const parent = await this.findTask(planned.parentId);
             if (parent?.workSession && !this.busy.has(parent.id) && !this.runtime.isRunning(parent.workSession)) {
-              const checkpoint = await checkpointFor(this.store, created, planned, parent);
+              const checkpoint = await checkpointFor(this.store, created, planned, parent,initial.chatSession);
               if (checkpoint && await Context.continueFrom(this.store, created, checkpoint.source, checkpoint.through)) {
                 checkpointSeq = checkpoint.through;
                 // Carry only the working notes. Coverage, phase status and proof belong to the new delivery.
@@ -11493,6 +11494,8 @@ export class Employee {
         }
       }
       if (!continuing && !computer && !task.businessParentId && (task.chainId || task.parentId || task.retryOf)) {
+        const actor=taskCreator(task,initial.ownerId);
+        const privateSource=(n:Task)=>!!task.group || samePrivateHistory(task,n,initial.ownerId,initial.chatSession);
         const sameScope = (n: Task | undefined): n is Task => !!n &&
           n.group?.groupId===task.group?.groupId &&
           (n.execution?.ownerId || initial.ownerId)===(task.execution?.ownerId || initial.ownerId);
@@ -11501,7 +11504,13 @@ export class Employee {
           const found = id ? chainNodes.find(n=>n.id===id) ?? await this.findTask(id) : undefined;
           return sameScope(found) ? found : undefined;
         };
-        const [base,abandoned] = await Promise.all([findRef(task.parentId),findRef(task.retryOf)]);
+        const [parent,retry] = await Promise.all([findRef(task.parentId),findRef(task.retryOf)]);
+        const base=parent && privateSource(parent) ? parent : undefined, abandoned=retry && privateSource(retry)?retry:undefined;
+        // Shared ancestry can contribute only a current published snapshot,
+        // never raw ACP, notes, attachments or an inherited workspace grant.
+        const publishedParent=parent && !base && (actor===initial.ownerId || await canUseHistoryDialog(this.store,this.employeeId,actor,task.chatSource?.session))
+          ? await publishedHistory(this.store,this.employeeId,parent) : undefined;
+        chainNodes=chainNodes.filter(n=>n.id===task.id || privateSource(n));
         for (const node of [base,abandoned,...chainAncestors(chainNodes,task.id).reverse()]) {
           if (node && node.id!==task.id) reviewSources.set(node.id,node);
         }
@@ -11511,6 +11520,7 @@ export class Employee {
           }
         }
         const parts: string[] = [];
+        if(publishedParent)parts.push("前序已发布结论（仅历史参考）："+publishedParent.text);
         const currentChainTitle = task.chainTitle?.trim() || [...chainNodes].reverse().find((n) => n.chainTitle?.trim())?.chainTitle?.trim();
         if (!checkpointSeq && currentChainTitle) {
           parts.push(`当前任务链统一需求名：${currentChainTitle}（若本轮查明更准确的需求名称或范围有整体调整，可通过 task_progress.chainTitle 或 task_complete.chainTitle 整体更新整条任务链名称）`);
@@ -11579,6 +11589,7 @@ export class Employee {
       // Reuse the chain query on launch. On resume inject only changed versions,
       // including citations outside the parent chain and former silent wakes.
       const related = await readRelatedReviews(this.store, this.employeeId, task, {
+        allow: n => !!task.group || samePrivateHistory(task,n,initial.ownerId,initial.chatSession),
         known: reviewSources, chain: chainNodes, quoted: cited?.tasks?.map(x => x.id), previous: previous.artifactVersions,
       });
       if (related.text) {

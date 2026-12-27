@@ -1,12 +1,13 @@
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
-import { activeBotMember } from "./bot-sharing";
+import { canUseHistoryDialog } from "./bot-sharing";
 import { isSuccessfulObservation } from "./agent-phase";
 import { id } from "./util";
 import { modelHistoryMessage, modelHistoryRows } from "./retired-task-history";
 import type { Employee, EmployeeState, Task } from "./employee";
 import { isTaskControlEcho, type Message, type Session, type Store } from "./store";
-import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
+import { declinesNewTask, discussionOnly, independentIntent, requestText } from "./dm-request-intent";
+export { dmDestination, independentIntent, separateDmTasks } from "./dm-request-intent";
 
 // The model and its tools must agree on the request even if a control echo
 // was appended while the provider was running. Keep the common indexed read.
@@ -51,28 +52,6 @@ export function relatedTasks(tasks: Task[], text: string, separateItems = false)
   });
 }
 
-// Only a statement from the human can override a previous assignment. Ignore
-// examples, questions, quoted text, other actors, scheduled jobs and approvals.
-const independent = /^(?:请|麻烦)?(?:这(?:次|个|条|项)?(?:是|算|作为|当作|属于|要|用)?|用|按|作为|当作|算|开|另开|新开|单独开|重新开)?(?:一?[个条项])?(?:独立的?|全新(?:的)?|新(?:的)?|独立新)任务(?:处理|执行|修改|改|做|来做|来改|重做|来处理|来执行|吧)?$/i;
-const standalone = /^(?:请|麻烦)?(?:另开|新开|单独开|开新|新建)(?:一?个)?(?:新)?任务[。！!]*$/;
-// Strict affirmative shorthand for opening fresh tasks. Do not treat a
-// quoted example, a discussion or a plural noun alone as a /new command.
-const pluralNew = /(?:^|[,。!;:\n])(?:请|麻烦|帮我|请帮我)?(?:同时|分别|并行)?(?:开|新开|另开|创建|新建)(?:[2-9]|[1-9]\d+|[两二三四五六七八九十多几]+)[个条项]?(?:全?新的?)?(?:独立的?)?新?任务(?=$|[,。!;:\n])/;
-
-// requestItem is a reference to the current request, not an authorization
-// or a new global business key. Older calls can still use explicit wording.
-export function separateDmTasks(text: string, instructions: string, item?: string) {
-  const raw = requestText(text, true);
-  if (!raw || discussionOnly(raw) || declinesNewTask(raw) || /(?:不要|不用|无需|别|禁止)(?:再)?(?:分开|分别|拆|分成)/.test(raw)) return false;
-  if (item) {
-    assert(raw.includes(item.normalize("NFKC")) && instructions.includes(item),
-      "requestItem 请引用本条用户原文和本项 instructions 都有的对象名或单号。单个任务请省略。");
-    return true;
-  }
-  const compact = requestText(text).replace(/[ \t]/g, "");
-  return pluralNew.test(compact) || /(?:分别|各自|分开|各)(?:独立)?(?:开单|建单|派单|交付|[开建](?:一?个)?新?任务)/.test(compact);
-}
-
 export function dmDispatchReceipt(text: string, split?: boolean, itemKey?: string): NonNullable<Task["dmDispatch"]> {
   const digest = (s: string) => createHash("sha256").update(s.trim().replace(/\s+/g, " ")).digest("hex");
   return { body: digest(text), ...(split && { split: true, itemKey: itemKey?.trim() ? digest(itemKey) : undefined }) };
@@ -82,21 +61,20 @@ export function dmSourceSeq(task: Task) {
   return task.chatSourceSeqs?.[0] ?? task.chatSource?.seq;
 }
 
-export function independentIntent(text: string) {
-  const raw = requestText(text);
-  if (!raw || /[?？]/.test(raw) || discussionOnly(raw) || declinesNewTask(raw)) return;
-  if (pluralNew.test(raw.replace(/[ \t]/g, ""))) return "new";
-  const parts = raw.split(/[\n，,。！!；;：:]+/).map(p=>p.replace(/\s+/g,"")).filter(Boolean);
-  if (parts.some(p=>standalone.test(p))) return "new";
-  if (!parts.some(p=>independent.test(p))) return;
-  if (/^(?:请)?新任务[。！!]*$/.test(raw)) return "new";
-  return !/https?:\/\//i.test(text) && parts.every(p=>independent.test(p) || /^(?:不要|别|不用)(?:再)?(?:挂|关联|接着|继续|续做)/.test(p)) ? "correction" : "new";
+// Natural continuation + an actual human-selected predecessor + the same
+// resource can resume. A bare "之前", a matching URL or a new objective can't.
+export function specificallyContinues(text:string) {
+  const intent=requestText(text);
+  return /^(?:请|麻烦)?(?:继续|接着|沿用)(?:刚才的?|上次的?|原来?的?|之前的?|这个|该)(?:任务|事项|工作|排查|调查|修改|实现|方案|报告)/.test(intent) &&
+    !/(?:另[一外开]|换[个项]|新(?:的)?(?:目标|任务|事项)|这次(?:改|换|只|要))/u.test(intent);
+}
+export function resourceContinuation(text:string, anchor:Task|undefined) {
+  return !!anchor?.continuousDelivery && specificallyContinues(text) && relatedTasks([anchor],text).length===1;
 }
 
 export function ambiguousRequest(m: Readonly<Message>) {
   if (m.newTask || m.quote || m.taskRefs?.length || m.topicTaskId || m.group) return false;
   const text = requestText(m.text || "");
-  if (/继续|接着|接上|接续|重试|重做|重新做|再(?:改|做|测|试|跑)|上[次一]|之前|原(?:来|任务|先)|沿用|后续|基于|续做|补充|刚才|刚刚|链接换|换成|换这个|看这个吧|改用|接下来|\b(?:continue|retry|resume|follow[- ]?up)\b/i.test(text)) return false;
   return !!(taskLinks(m.text || "").size || m.files?.length || m.images?.length || /\b\d{6,}\b/.test(text));
 }
 
@@ -111,6 +89,23 @@ function ownInput(row: Readonly<Message>, actor: string) {
   return row.role === "user" && row.actorId === actor && !row.group && !row.backgroundReceipt &&
     !row.notice && !row.taskInput && !row.phaseWork && !row.privateResultRef && !row.delivery && !row.tasks?.length &&
     (!row.runtime || row.runtime === "steer");
+}
+
+/** A current user-authored task-panel request is a binding only when the
+ * user explicitly continues that task; a sticky panel alone is not consent. */
+export function continuesSelectedTopic(session:Session,message:Readonly<Message>) {
+  const actor=dmActorId(session);
+  return !!actor&&ownInput(message,actor)&&!!message.topicTaskId&&!!message.seq&&
+    !message.progress&&!message.taskNoticeId&&specificallyContinues(message.text||"");
+}
+
+/** Only an authenticated human's affirmative continuation without a new
+ * explicit target may bind to their actual previous human-selected frame. */
+export function continuesPreviousConversation(session:Session,message:Readonly<Message>) {
+  const actor=dmActorId(session);
+  return !!actor&&ownInput(message,actor)&&!!message.seq&&!message.newTask&&!message.topicTaskId&&!message.quote&&
+    !message.taskRefs?.length&&!message.taskRefUnavailable&&!message.chatClientId&&!message.progress&&!message.taskNoticeId&&
+    specificallyContinues(message.text||"");
 }
 
 // A correction reuses only the user's own previous request. Never re-inject
@@ -194,7 +189,7 @@ export async function correctAssignment(employee: Employee, session: Session, me
   if (!message.newTask || !message.independentRequestSeq || !message.actorId || message.actorId !== dmActorId(session)) return;
   const running = await employee.update(async state => {
     // This path can modify a task without going through the model tool guard.
-    if (session.botUserId) assert(await activeBotMember(employee.store, employee.employeeId, session.botUserId, session.id), "共享权限已变更");
+    if (session.botUserId) assert(await canUseHistoryDialog(employee.store, employee.employeeId, session.botUserId, session.id), "共享权限已变更");
     const matches = state.tasks.filter(t => inPrivateDialog(t, session) &&
       dmSourceSeq(t) === message.independentRequestSeq);
     const task = matches.length === 1 ? matches[0] : undefined;

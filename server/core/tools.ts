@@ -28,7 +28,7 @@ import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
-import { latestUserInput, ambiguousRequest, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
+import { latestUserInput, ambiguousRequest, dmDestination, continuesSelectedTopic, continuesPreviousConversation, specificallyContinues, resourceContinuation, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
 import { explicitRsiRequest, rsiDirection } from "./rsi";
 import { explicitScheduleEvent } from "./work-intake";
 import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
@@ -117,7 +117,8 @@ import { extForMime } from "./files";
 import { createHttpRangeByteSource } from "./range-download";
 import { isDeepStrictEqual } from "node:util";
 import { codexActivity, codingCommand, codingResult, type CodingCLI } from "./coding-cli";
-import { activeBotMember } from "./bot-sharing";
+import { topicConversationTip, humanConversationAnchor, samePrivateHistory } from "./delivery-checkpoint";
+import { canUseHistoryDialog, taskCreator, historyStatus, historyScheduleStats } from "./bot-sharing";
 import { archiveContent, archivePath, inArchiveScope, parseArchivePath } from "./message-archive";
 import { checkCoverage, cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS } from "./agent-phase";
 import {
@@ -158,7 +159,7 @@ import { controlTool, runVegaControl } from "./vega-control";
 import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type Internal, type ToolContext } from "./public-tools";
 import type { Session, Call, Message } from "./store";
 import { resolveAnnotationRegion } from "./artifact-annotations";
-import { activeBlockingGate, ended, type Task, type TaskGroup } from "./employee";
+import { activeBlockingGate, ended, taskSummary, type Task, type TaskGroup } from "./employee";
 import { ensureTaskRequirementSet, recordRequirementAttachmentChange, requirementView } from "./task-requirements";
 import type { Engine, BatchYieldCoordinator } from "./engine";
 import { APPUSE_RULES, CHROME_GATE_RULE, chromeRules, NORMAL_SESSION_EMPLOYEE_RULES, GUEST_RULES, OWNER_RULES } from "./prompt";
@@ -418,7 +419,7 @@ export function markdownHasInternalImages(name: string, data: Buffer): boolean {
 import type { Config, Model } from "./config";
 import type { Tool } from "./provider";
 import type { HostDeliveryGate } from "./host-delivery-gate";
-import { REVIEW_RETRY_KIND, type ReviewRetryPointer } from "./delivery-versions";
+import { publishedHistory, REVIEW_RETRY_KIND, type ReviewRetryPointer } from "./delivery-versions";
 import { ROLES } from "./task-advisors";
 import { MAIN_OWNS_CODING, SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
 import {
@@ -3226,8 +3227,40 @@ export class Tools {
       assert(!discussionOnly(request) && !(a.action === "add" && declinesNewTask(request)), "用户限制了任务操作，请直接回答，遵守用户的执行范围。");
     }
     if (this.session.botUserId) {
-      assert(source?.actorId === this.session.botUserId && await activeBotMember(this.engine.store, employee.employeeId, this.session.botUserId, this.session.id), "共享权限已变更");
+      assert(source?.actorId === this.session.botUserId && await canUseHistoryDialog(this.engine.store, employee.employeeId, this.session.botUserId, this.session.id), "共享权限已变更");
     }
+    // Both inspection and status can expose old private task data. Read the
+    // caller's real frame once, and apply exactly the same audience boundary.
+    const historyRead = a.action === "inspect" || a.action === "list";
+    const ownHistoryTask = historyRead && this.session.taskId ? await employee.findTask(this.session.taskId) : undefined;
+    const historyPrivate = historyRead && !this.session.groupId && !ownHistoryTask?.group && !this.session.taskGroupId;
+    const historyOwner = this.session.ownerId;
+    const historyActor = this.session.botUserId || (ownHistoryTask && historyOwner && taskCreator(ownHistoryTask,historyOwner)) || historyOwner;
+    if (historyPrivate && !this.session.botUserId && historyActor!==historyOwner)
+      assert(await canUseHistoryDialog(this.engine.store,employee.employeeId,historyActor,ownHistoryTask?.chatSource?.session),"共享权限已变更");
+    if(historyPrivate&&this.session.taskId)assert(ownHistoryTask,"当前执行任务不存在，无法确认历史读取范围");
+    let verifiedOwnerDialog:Promise<{dialog?:string;canonical:boolean}>|undefined;
+    const ownerDialogScope=()=>verifiedOwnerDialog||=(async()=>{
+      const canonical=(await employee.profile()).chatSession;
+      const dialog=ownHistoryTask?.chatSource?.session||canonical;
+      const s=dialog?await this.engine.store.session(dialog).catch(()=>undefined):undefined;
+      // The owner can have a genuine second DM. Verify it rather than
+      // treating the canonical owner's chat ID as the only valid session.
+      return s&&s.employeeId===employee.employeeId&&s.ownerId===historyOwner&&!s.botUserId&&!s.taskId&&!s.groupId&&!s.phaseRole
+        ? {dialog,canonical:dialog===canonical}:{canonical:false};
+    })();
+    const restrictHistory = async (target?:Task) => {
+      if (!historyPrivate) return false;
+      if (this.session.botUserId) return true;
+      if (!ownHistoryTask || target?.id===ownHistoryTask.id) return false;
+      if (historyActor!==historyOwner||!target) return true;
+      if(samePrivateHistory(ownHistoryTask,target,historyOwner))return false;
+      const scope=await ownerDialogScope();
+      // The legacy owner fallback is limited to the canonical owner DM.
+      // A second real dialog must have positive matching target provenance.
+      return !scope.dialog||(!scope.canonical&&target.chatSource?.session!==scope.dialog)||
+        !samePrivateHistory(ownHistoryTask,target,historyOwner,scope.dialog);
+    };
     let routing: Task["routing"];
     let original: Message | undefined;
     const directRequest = !!source?.seq && !source.group && !!source.actorId && source.actorId === dmActorId(this.session);
@@ -3237,7 +3270,57 @@ export class Tools {
       assert(value, "未识别到明确持续委托，请按普通私聊处理，不得承诺自动续做");
       return { value };
     }
-    const provisional = directRequest && ambiguousRequest(source);
+    const mutatesDestination=tool==="employee_task_manage" || tool==="employee_task_create";
+    // A quote or reference may be retired after submission but before a
+    // dispatched tool runs. Never fall back to whatever task is open now.
+    const quoteRow=directRequest && mutatesDestination && !source.newTask && source.quote?.taskId
+      ? await modelHistoryMessage(this.engine.store,this.session.id,source.quote.seq) : undefined;
+    const quoteTarget=source?.quote?.taskId && mutatesDestination
+      ? (quoteRow?.tasks?.length===1 && quoteRow.tasks[0].id===source.quote.taskId ? quoteRow.tasks[0].id : "") : source?.quote?.taskId;
+    let destination=directRequest ? dmDestination(source,quoteTarget) : undefined;
+    const requested=mutatesDestination ? (tool==="employee_task_create" ? a.parentTaskId : a.id) : undefined;
+    const topicContinuation=directRequest && mutatesDestination && !destination?.explicit && !!destination?.id &&
+      destination.id===source.topicTaskId && continuesSelectedTopic(this.session,source);
+    if (directRequest && mutatesDestination && destination?.id && (destination.explicit || topicContinuation)) {
+      // Exact human references, or explicit continuation from the currently
+      // selected task panel, cannot be redirected by a model-written ID.
+      const target=await employee.findTask(destination.id);
+      if (!target) destination={conflict:true};
+      else {
+        const continuation=a.action === "add" && (source.taskRefs?.some(r=>r.id===target.id && r.intent) || specificallyContinues(source.text||""));
+        let matches=requested===target.id;
+        // The UI can stay pinned to the first delivery. Only a real, unique
+        // continuation in this participant's own dialog may advance the tip.
+        // No need to load the task list for the ordinary exact-ID write.
+        if (!matches && requested && topicContinuation && target.continuousDelivery && target.chainId &&
+          !source.quote && !source.taskRefs?.length && !source.chatClientId) {
+          const state=await employee.state({runs:false});
+          if(source.actorId===(this.session.botUserId||state.ownerId)&&await employee.activeSchedulerOwner(state.ownerId))
+            matches=topicConversationTip(target,state.tasks,source.actorId,this.session.id,state.ownerId).id===requested;
+        }
+        assert(!(requested || continuation) || matches,
+          "本轮用户已明确引用任务或续做任务 " + target.id + "，不得操作或挂入其他旧任务；续做仅限该任务或同一明确连续事项，独立新任务须由用户明确要求。");
+      }
+    }
+    // Multiple explicit references broaden the allowed target set, not the
+    // whole BOT. Material-only citations still allow an independent creation.
+    if(directRequest && mutatesDestination && destination?.multiple && requested)
+      assert(source.taskRefs?.some(r=>r.id===requested),"本轮用户仅引用了指定的多项任务，不得操作或挂入未引用的其他旧任务。");
+    let provisional = directRequest && (ambiguousRequest(source) || !!destination?.conflict);
+    if(directRequest&&mutatesDestination&&!destination?.conflict&&!destination?.independent&&continuesPreviousConversation(this.session,source)) {
+      const [{rows},state]=await Promise.all([modelHistoryRows(this.engine.store,this.session.id),employee.state({runs:false})]);
+      const anchor=humanConversationAnchor(rows,state.tasks,source,this.session.id,state.ownerId,false);
+      if(anchor&&(!provisional||resourceContinuation(source.text||"",anchor))&&source.actorId===(this.session.botUserId||state.ownerId)&&
+        await employee.activeSchedulerOwner(state.ownerId)) {
+        const tip=topicConversationTip(anchor,state.tasks,source.actorId,this.session.id,state.ownerId);
+        assert(requested&&(requested===anchor.id||requested===tip.id),
+          "本轮用户已明确续做本对话上次任务 "+anchor.id+"；仅允许该任务或同一会话的连续节点 "+tip.id+"，不得挂入其他会话或独立新建。");
+        provisional=false;
+      }
+    }
+    if (directRequest && (destination?.conflict && (tool==="employee_task_manage" || a.parentTaskId) ||
+      destination?.independent && tool==="employee_task_manage"))
+      assert(false,"本轮旧任务目标不存在、冲突或明确要求独立；不得操作或挂入旧任务，请按用户原意处理。");
     const immediate = a.action === "add" && a.kind === "todo" && !a.nextAt && !a.nextCheckInMinutes;
     const item = a.requestItem?.trim();
     const split = directRequest && immediate && !source.independentRequestSeq &&
@@ -3277,7 +3360,7 @@ export class Tools {
         const candidates = (split ? relatedTasks(history, a.text, true) : history).slice(-8).map(t=>t.id);
         if (!source.newTask && !split && a.parentTaskId && state.tasks.some(t => t.id === a.parentTaskId && sameChat(t)) &&
             !candidates.includes(a.parentTaskId)) candidates.push(a.parentTaskId);
-        if (source.newTask || history.length || a.parentTaskId && state.tasks.some(t => t.id === a.parentTaskId && privateFrame(t))) {
+        if (source.newTask || history.length || destination?.conflict || a.parentTaskId && state.tasks.some(t => t.id === a.parentTaskId && privateFrame(t))) {
           routing = source.newTask ? {locked:true} : {candidates};
           // Never promote model-written historical guesses into the goal read
           // by the worker, planner or auditor. Keep the user's attachments.
@@ -3294,7 +3377,7 @@ export class Tools {
     // An independent DM may discover its predecessor only after reading the
     // resource. Do not coalesce ordinary multi-task requests by message ID.
     const dmLaunch = directRequest && immediate && !a.parentTaskId &&
-      (split || (!source.taskRefs?.length && !source.quote && !source.topicTaskId));
+      (split || source.newTask || destination?.conflict || (!source.taskRefs?.length && !source.quote && !source.topicTaskId));
     const taskLink = async (id: string, replace = false, existing = false) => {
       if (existing && source?.group && !source.group.byOwner) {
         const task = await employee.findTask(id);
@@ -3367,6 +3450,15 @@ export class Tools {
     if (taskGuest && isMemoryAction) {
       assert(false, "该群任务由非归属用户发起，长期记忆仅归属用户可用");
     }
+    if (a.action === "list" && a.id && !a.templateId && historyPrivate && (this.session.botUserId || ownHistoryTask)) {
+      const target = await employee.findTask(a.id);
+      assert(target,"Task not found");
+      if (await restrictHistory(target)) {
+        const published=await publishedHistory(this.engine.store,employee.employeeId,target);
+        return {historicalRead:true,value:{employeeId:employee.employeeId,task:{...historyStatus(taskSummary(target)),...(published&&{published})},
+          tip:"共享历史仅显示任务状态和当前公开的交付；详细公开结果可用 employee_task_inspect，不构成本帧证据。"}};
+      }
+    }
     if (a.action === "list" && typeof a.templateId === "string" && a.templateId.trim()) {
       const tplId = a.templateId.trim();
       const targetTemplate = await employee.findTask(tplId);
@@ -3393,6 +3485,7 @@ export class Tools {
             })();
           })();
       const resolved = await page;
+      const restricted = await restrictHistory(targetTemplate);
       const summarizeRun = (r: Obj) => ({
         id: r.id,
         runSeq: r.runSeq,
@@ -3400,23 +3493,24 @@ export class Tools {
         ...(r.silent ? { silent: true } : {}),
         ...(r.delivered ? { delivered: true } : {}),
         ...(r.scheduleTrigger ? { trigger: r.scheduleTrigger } : {}),
-        ...(r.summary || r.result ? { result: String(r.summary || r.result).slice(0, 200) } : {}),
-        ...(r.error ? { error: String(r.error).slice(0, 200) } : {}),
+        ...(!restricted && (r.summary || r.result) ? { result: String(r.summary || r.result).slice(0, 200) } : {}),
+        ...(!restricted && r.error ? { error: String(r.error).slice(0, 200) } : {}),
         createdAt: r.createdAt,
         ...(r.finishedAt ? { finishedAt: r.finishedAt } : {}),
       });
       return {
+        ...(restricted&&{historicalRead:true as const}),
         value: {
           employeeId: employee.employeeId,
           templateId: tplId,
-          template: {
+          template: restricted ? historyStatus(taskSummary(targetTemplate)) : {
             id: targetTemplate.id,
             title: targetTemplate.title,
             status: targetTemplate.status,
             schedule: targetTemplate.schedule,
             scheduleStats: resolved.stats || (targetTemplate as any).scheduleStats,
           },
-          stats: resolved.stats || (targetTemplate as any).scheduleStats,
+          stats: restricted ? historyScheduleStats(resolved.stats || targetTemplate.scheduleStats) : resolved.stats || targetTemplate.scheduleStats,
           runs: (resolved.runs || []).map(summarizeRun),
           hasMore: Boolean(resolved.hasMore),
           ...(resolved.nextBeforeSeq !== undefined ? { nextBeforeSeq: resolved.nextBeforeSeq } : {}),
@@ -3427,13 +3521,22 @@ export class Tools {
     if (a.action === "inspect") {
       const targetTask = await employee.findTask(a.id);
       assert(targetTask, "Task not found");
+      const ownTask=ownHistoryTask;
       if (this.session.groupId) {
         assert(targetTask.group?.groupId === this.session.groupId, "该任务不属于当前群聊，不能在群聊中查看");
       } else if (this.session.taskId) {
-        const callerTask = await employee.findTask(this.session.taskId);
+        const callerTask = ownTask;
         if (callerTask?.group?.groupId) {
           assert(targetTask.group?.groupId === callerTask.group.groupId, "该任务不属于当前群聊，不能跨范围查看");
         }
+      }
+      // A historical read from a shared DM or shared-created execution may
+      // see a published version, never the owner-only execution transcript.
+      if (await restrictHistory(targetTask)) {
+        const published=await publishedHistory(this.engine.store,employee.employeeId,targetTask);
+        const summary=published?.text || "未找到当前可共享的已发布版本。";
+        return {historicalRead:true,value:{id:targetTask.id,status:targetTask.status,...(published && {published})},
+          text:"[共享历史，只读参考；仅已发布结果，不是当前任务证据] "+summary};
       }
       if (a.region !== undefined) {
         assert(a.section === "annotations", "请在 annotations 中读取图片选区");
@@ -3640,6 +3743,22 @@ export class Tools {
         ...(!this.session.taskId && this.session.groupId ? { groupId: this.session.groupId } : {}),
       },
     );
+    if (a.action === "list" && !a.id && historyPrivate && (this.session.botUserId||ownHistoryTask)) {
+      const value=result.value||{}, summaries:Obj[]=Array.isArray(value.tasks)?value.tasks:[];
+      // Only the offered bounded rows are loaded, via one ID-batched read;
+      // apply the same exact target authorization as a single-task status.
+      const actual=this.session.botUserId?undefined:await this.engine.store.employeeTasksByIds(summaries.map(x=>x.id));
+      const rows=await Promise.all(summaries.map(async summary=>{
+        const entry=actual?.get(summary.id);
+        const restricted=this.session.botUserId||!entry||entry.employee!==employee.employeeId||await restrictHistory(entry.task);
+        return {restricted:!!restricted,value:restricted?historyStatus(summary):summary};
+      }));
+      const tasks=rows.map(row=>row.value),tip="跨范围或共享历史只返回任务状态；查阅当前公开交付请按任务 ID 使用 employee_task_inspect。";
+      if(this.session.botUserId||historyActor!==historyOwner)
+        return {historicalRead:true,value:{employeeId:value.employeeId,name:value.name,now:value.now,timeZone:value.timeZone,
+          taskCount:value.taskCount,tasks,tip}};
+      if(rows.some(row=>row.restricted))return {historicalRead:true,value:{...value,tasks,tip}};
+    }
     if (a.action === "list" && a.id && result.value?.task?.schedule?.repeat && !result.value.task.scheduleTemplateId && !result.value.recentChildRuns) {
       try {
         const tplId = String(result.value.task.id);

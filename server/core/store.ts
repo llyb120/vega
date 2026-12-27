@@ -248,6 +248,8 @@ export type Message = {
   taskInput?: { projections?: TaskInputProjection[]; frameReferenceV1?: true; artifactVersions?: Record<string, string>; answer?: string; handoff?: string; handoffRevision?: number; quoteSeq?: number };
   quote?: ChatQuote;
   taskRefs?: ChatTaskRef[];
+  /** A submitted reference could not be authenticated at send time; never fall back to an older topic. */
+  taskRefUnavailable?: true;
   tasks?: { id: string; title: string; status: string }[];
   /** Host-offered one-click follow-up actions on chat replies (never trusted from model prose). */
   quickActions?: { label: string; command: string; tone?: "primary" | "default" }[];

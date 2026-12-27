@@ -1,3 +1,6 @@
+import { saveDeliveryVersion, VersionFiles } from "../server/core/delivery-versions";
+import { botDialog, changeShare, sharedTask } from "../server/core/bot-sharing";
+import { ambiguousRequest, correctAssignment, dmDestination, resourceContinuation } from "../server/core/task-routing";
 import { conversationArtifacts } from "../server/core/conversation-artifacts";
 import { checkpointFor, conversationHint, conversationIndex, conversationTip } from "../server/core/delivery-checkpoint";
 import { HostDeliveryGate } from "../server/core/host-delivery-gate";
@@ -291,4 +294,421 @@ test("operator owners can run continuous deliveries with checkpoints", async t =
   const request = (id: string) => calls.find(c => c.id === id)!;
   assert.equal(request(second.workSession!).key, request(first.workSession!).key);
   assert.match(request(second.workSession!).rows.at(-1)!.text!, /继续对话/);
+});
+
+test("DM focus follows the user's conversation, not an asynchronously arriving delivery", async t => {
+  const { engine, employee, store, run } = await fixture(t);
+  const a=await run("优化移动端UI"), b=await run("核实另一项费用"), dm=await employee.chat("owner");
+  const card=(task:typeof a)=>({id:task.id,title:task.text,status:task.status});
+  const ask=async (text:string, fields:Partial<Message>={})=>{
+    let prompt="";
+    engine.providers.chat=async(_m,_s,rows)=>{prompt=rows.filter(r=>r.runtime==="dynamic").at(-1)?.text || rows.at(-1)?.text || ""; if(!prompt.includes("[本"))prompt=rows.map(r=>r.text||"").join("\n"); return {role:"assistant",text:"收到。"};};
+    await engine.run(dm.id,{role:"user",actorId:"owner",text,...fields}); return prompt;
+  };
+  const selected=await store.append(dm.id,{role:"user",actorId:"owner",text:"接下来讨论这项UI",topicTaskId:a.id});
+  await store.append(dm.id,{role:"assistant",text:"可以",topicTaskId:a.id,replyToSeq:selected.seq});
+  const unsolicited=await store.append(dm.id,{role:"assistant",text:"费用报告完成",delivery:true,topicTaskId:b.id,tasks:[card(b)]});
+  let p=await ask("继续刚才的UI"); assert.match(p,new RegExp("连续对话\\] 上次工作 "+a.id)); assert(!p.includes("连续对话] 上次工作 "+b.id));
+  const q={seq:unsolicited.seq!,role:"assistant" as const,text:"费用报告完成",taskId:b.id};
+  p=await ask("解释引用的费用",{topicTaskId:a.id,quote:q}); assert.match(p,new RegExp("本次引用关联任务\\] [^\n]*"+b.id));
+  p=await ask("解释显式选择的费用",{topicTaskId:a.id,taskRefs:[{id:b.id,title:b.text}]}); assert.match(p,new RegExp("本次 # 显式引用任务\\] [^\n]*"+b.id));
+  p=await ask("继续执行",{topicTaskId:b.id,quote:q,taskRefs:[{id:a.id,title:a.text}]}); assert.match(p,/引用目标不唯一/);
+  p=await ask("独立比较价格",{newTask:true,quote:q}); assert.match(p,/本轮指令：\/new 新任务/);
+});
+
+test("private checkpoint boundaries use participant and dialog, not only BOT execution owner", async t=>{
+  const {run,store,employee}=await fixture(t), first=await run("整理说明"), child=await run("补充说明",first.id);
+  const parent=(await employee.findTask(first.id))!;
+  const target=await store.session(child.workSession!);
+  assert.ok(await checkpointFor(store,target,child,parent));
+  assert.equal(await checkpointFor(store,target,{...child,creatorId:"member"},parent),undefined);
+  assert.equal(await checkpointFor(store,target,{...child,chatSource:{session:"different-dm",seq:2}},{...parent,chatSource:{session:"owner-dm",seq:1}}),undefined);
+});
+
+test("resource reuse is a hint, even with a casual continuation word; explicit independent and stale reference win",()=>{
+  const prior={id:"A",text:"检查 https://site.test 的首页",continuousDelivery:true} as import("../server/core/employee").Task;
+  assert.equal(resourceContinuation("继续刚才的任务 https://site.test",prior),true);
+  assert.equal(resourceContinuation("继续刚才的任务 https://site.test，这次改查价格",prior),false);
+  assert.equal(ambiguousRequest({role:"user",text:"再看下之前的首页 https://site.test ，这次核实套餐价格"}),true);
+  assert.equal(dmDestination({role:"user",topicTaskId:"A",taskRefUnavailable:true}).conflict,true);
+  assert.equal(dmDestination({role:"user",newTask:true,quote:{seq:1,role:"assistant",text:"A",taskId:"A"}}).independent,true);
+});
+
+test("shared history inspection is current published text, without raw records, and rechecks access changes",async t=>{
+  const {store,engine,employee,run}=await fixture(t);
+  const first=await run("整理公开说明"),owner={id:"owner",role:"admin"},member={id:"member",role:"operator"};
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)",member.id,member.id,"unused",member.role,0,1,0);
+  await changeShare(employee,owner,{userId:member.id,access:"use"});
+  const session=await botDialog(employee,member);
+  await store.append(session.id,{role:"user",actorId:member.id,text:"解释该交付"});
+  const cfg=await engine.config(session), model=resolveModel(cfg,"p/main");
+  const tools=await Tools.create(engine,session,cfg,new AbortController().signal,()=>{});t.after(()=>tools.close());
+  const inspect=()=>tools.execute({id:"authorized-history",name:"employee_task_inspect",arguments:{taskId:first.id,section:"transcript"}},model);
+  const view=await inspect();
+  assert.equal(view.historicalRead,true);
+  assert.equal(view.value.published.version,first.deliveryVersions?.at(-1)?.id);
+  assert.match(view.value.published.text,/说明|结果/);
+  assert.deepEqual(Object.keys(view.value).sort(),["id","published","status"]);
+  await store.run("UPDATE web_users SET role='viewer' WHERE id=?",member.id);
+  await assert.rejects(inspect,/共享权限/);
+  await store.run("UPDATE web_users SET role='operator' WHERE id=?",member.id);
+  await changeShare(employee,owner,{userId:member.id,access:"revoked"});
+  await assert.rejects(inspect,/共享权限/);
+});
+
+
+test("explicit DM task selection constrains create and all management writes, not unrelated reads", async t=>{
+  const {store,engine,employee,queue}=await fixture(t);
+  const a=(await employee.findTask(await queue("目录刷新")))!, b=(await employee.findTask(await queue("其他界面事项")))!;
+  const dm=await employee.chat("owner");
+  const ref=(task:typeof a)=>({id:task.id,title:task.text});
+  const first={role:"user" as const,actorId:"owner",text:"继续这个任务，追加设置",taskRefs:[ref(a)]};
+  await store.append(dm.id,first);
+  const cfg=await engine.config(dm),model=resolveModel(cfg,"p/main");
+  const tools=await Tools.create(engine,dm,cfg,new AbortController().signal,()=>{}); t.after(()=>tools.close());
+  const create=(id:string,parentTaskId?:string)=>tools.execute({id,name:"employee_task_create",arguments:{instructions:"追加设置",...(parentTaskId&&{parentTaskId,relation:"follow_up"})}},model);
+  const before=await employee.state({runs:false});
+  await assert.rejects(create("wrong-existing",b.id),/已明确引用任务/);
+  await assert.rejects(create("lost-parent"),/已明确引用任务/);
+  for (const request of [{command:"update",title:"错改其他任务"},{command:"set_instructions",instructions:"错误新内容"},
+    {command:"set_profile",profile:"coding"},{command:"reschedule",delayMinutes:30},{command:"resume",supplement:"错误的补充"},
+    {command:"answer",answer:"错误回答"},{command:"stop"},{command:"cancel"}]) {
+    await assert.rejects(tools.execute({id:"wrong-"+request.command,name:"employee_task_manage",arguments:{taskId:b.id,request}},model),/已明确引用任务/);
+  }
+  assert.deepEqual((await employee.state({runs:false})).tasks,before.tasks,"wrong model targets neither create nor mutate either existing task");
+  const read=await tools.execute({id:"read-other",name:"employee_status",arguments:{taskId:b.id}},model);
+  assert.equal(read.value.task.id,b.id,"other authorized status reads remain available");
+  const added=await create("correct-parent",a.id);
+  assert.equal((await employee.findTask(added.value.id))?.parentId,a.id);
+  const rename=await tools.execute({id:"correct-write",name:"employee_task_manage",arguments:{taskId:a.id,request:{command:"update",title:"正确目标"}}},model);
+  assert.ok(!rename.error);
+  assert.equal((await employee.findTask(a.id))?.title,"正确目标");
+  assert.equal((await employee.findTask(b.id))?.text,b.text);
+});
+
+test("explicit quoted task writes reject mismatches; material references and explicit independent or multiple jobs retain their meaning",async t=>{
+  const {store,engine,employee,queue}=await fixture(t);
+  const a=(await employee.findTask(await queue("历史交付 A")))!,b=(await employee.findTask(await queue("事项 B")))!,dm=await employee.chat("owner");
+  const row=await store.append(dm.id,{role:"assistant",text:"A 的材料",delivery:true,tasks:[{id:a.id,title:a.text,status:a.status}]});
+  const quote=await store.quote(dm.id,row.seq!);
+  assert.equal(quote.taskId,a.id);
+  const cfg=await engine.config(dm),model=resolveModel(cfg,"p/main");
+  const tools=await Tools.create(engine,dm,cfg,new AbortController().signal,()=>{});t.after(()=>tools.close());
+  const input=(text:string,fields:Partial<Message>={})=>store.append(dm.id,{role:"user",actorId:"owner",text,...fields});
+  const create=(id:string,instructions:string,parentTaskId?:string)=>tools.execute({id,name:"employee_task_create",arguments:{instructions,...(parentTaskId&&{parentTaskId,relation:"follow_up"})}},model);
+  const ref=(task:typeof a)=>({id:task.id,title:task.text});
+  await input("继续这个任务",{quote,topicTaskId:b.id});
+  await assert.rejects(create("quote-wrong","续做",b.id),/已明确引用任务/);
+  await assert.rejects(create("quote-absent","续做"),/已明确引用任务/);
+  assert.equal((await employee.findTask((await create("quote-right","续做",a.id)).value.id))?.parentId,a.id);
+  await input("把这份材料用于编写一个邮件模板",{quote});
+  assert.equal((await employee.findTask((await create("material-only","邮件模板")).value.id))?.parentId,undefined);
+  await input("作为新任务，另外编写说明",{newTask:true,quote});
+  await assert.rejects(create("new-wrong","独立说明",a.id),/不要传 parentTaskId/);
+  const fresh=await create("fresh-first","独立说明"), replay=await create("fresh-retry","独立说明");
+  assert.equal(fresh.value.id,replay.value.id);
+  assert.equal((await employee.findTask(fresh.value.id))?.parentId,undefined);
+  await input("A 与 B 分别补充已有任务",{taskRefs:[ref(a),ref(b)]});
+  assert.equal((await employee.findTask((await create("multi-a","补充 A",a.id)).value.id))?.parentId,a.id);
+  assert.equal((await employee.findTask((await create("multi-b","补充 B",b.id)).value.id))?.parentId,b.id);
+  await input("继续任务",{quote,taskRefs:[ref(b)]});
+  const n=(await employee.state({runs:false})).tasks.length;
+  await assert.rejects(create("conflicting","继续任务",b.id),/旧任务目标不存在、冲突/);
+  assert.equal((await employee.state({runs:false})).tasks.length,n);
+  await input("继续之前已删除的任务",{taskRefs:[{id:"nonexistent",title:"已经删除"}],topicTaskId:b.id});
+  await assert.rejects(create("stale","继续任务",b.id),/旧任务目标不存在、冲突/);
+  assert.equal((await employee.state({runs:false})).tasks.length,n);
+});
+
+test("actual Engine receives no successful mutation for a model-proposed wrong existing target",async t=>{
+  const {store,engine,employee,queue}=await fixture(t);
+  const a=(await employee.findTask(await queue("目录刷新")))!,b=(await employee.findTask(await queue("其他界面事项")))!;
+  const dm=await employee.chat("owner");
+  let rounds=0;
+  engine.providers.chat=async()=>++rounds===1?{role:"assistant",calls:[{id:"wrong-target-engine",name:"employee_task_create",arguments:{instructions:"追加设置",parentTaskId:b.id,relation:"follow_up"}}]}:{role:"assistant",text:"未派错任务。"};
+  await engine.run(dm.id,{role:"user",actorId:"owner",text:"继续这个任务，追加设置",taskRefs:[{id:a.id,title:a.text}]});
+  const receipt=(await store.messages(dm.id)).find(m=>m.role==="tool"&&m.callId==="wrong-target-engine");
+  assert.ok(receipt?.error); assert.match(receipt.text||"",/已明确引用任务/);
+  assert.equal((await employee.state({runs:false})).tasks.length,2);
+  assert.equal(rounds,2,"existing model tool correction path; no extra classifier");
+});
+
+
+async function topicTurn(engine:Engine,store:Store,sessionId:string,text:string,fields:Partial<Message>,call:ReturnType<typeof employeeCall>) {
+  let rounds=0,seen="";
+  const callId="topic-write-"+Math.random().toString(36).slice(2);
+  engine.providers.chat=async(_m,_s,rows)=>{
+    if(++rounds===1){seen=rows.map(r=>r.text||"").join("\n");return {role:"assistant",calls:[{id:callId,...call}]};}
+    return {role:"assistant",text:"已按工具回执处理。"};
+  };
+  await engine.run(sessionId,{role:"user",actorId:"owner",text,...fields});
+  assert.equal(rounds,2,"use existing model and tool receipt path, no classifier or alternate model");
+  return {seen,receipt:(await store.messages(sessionId)).find(m=>m.role==="tool"&&m.callId===callId)};
+}
+
+test("current human task topic with explicit continuation rejects unrelated writes but allows the selected frame and its lawful unique tip",async t=>{
+  const {engine,store,employee,run,queue}=await fixture(t);
+  const a=await run("模型目录刷新"),tip=await run("已更新的目录",a.id),b=(await employee.findTask(await queue("另一项 UI 工作")))!,dm=await employee.chat("owner");
+  const fields={topicTaskId:a.id},text="继续这个任务，追加设置";
+  const add=(parentTaskId?:string)=>employeeCall({action:"add",kind:"todo",text:"追加设置",...(parentTaskId&&{parentTaskId,relation:"follow_up"})});
+  const wrong=await topicTurn(engine,store,dm.id,text,fields,add(b.id));
+  assert.match(wrong.seen,new RegExp("本次话题关联任务\\] [^\n]*"+tip.id));
+  assert.ok(wrong.receipt?.error,"wrong existing topic target must be rejected by the actual tool");
+  assert(!((await employee.state({runs:false})).tasks.some(x=>x.parentId===b.id)));
+  const noParent=await topicTurn(engine,store,dm.id,text,fields,add());
+  assert.ok(noParent.receipt?.error,"an explicit continuation must not become an unbound independent task");
+  const right=await topicTurn(engine,store,dm.id,text,fields,add(tip.id));
+  assert.ok(right.receipt&&!right.receipt.error,right.receipt?.text);
+  assert((await employee.state({runs:false})).tasks.some(x=>x.parentId===tip.id&&x.text==="追加设置"));
+  const selected=await topicTurn(engine,store,dm.id,text,fields,add(a.id));
+  assert.ok(selected.receipt&&!selected.receipt.error,selected.receipt?.text);
+  // A sticky panel alone is never a global lock for reading another status or starting unrelated work.
+  const other=await topicTurn(engine,store,dm.id,"查一下另一项的状态",fields,employeeCall({action:"list",id:b.id}));
+  assert.ok(other.receipt&&!other.receipt.error,other.receipt?.text);
+  const independent=await topicTurn(engine,store,dm.id,"调查全新的站点价格",fields,employeeCall({action:"add",kind:"todo",text:"调查全新的站点价格"}));
+  assert.ok(independent.receipt&&!independent.receipt.error,independent.receipt?.text);
+  const separate=(await employee.state({runs:false})).tasks.find(x=>x.text==="调查全新的站点价格");
+  assert.ok(separate);assert.equal(separate.parentId,undefined);
+  const newTask=await topicTurn(engine,store,dm.id,"用独立新任务检查套餐",{...fields,newTask:true},employeeCall({action:"add",kind:"todo",text:"用独立新任务检查套餐"}));
+  assert.ok(newTask.receipt&&!newTask.receipt.error,newTask.receipt?.text);
+});
+
+test("automatic topic tip never traverses another participant's dialog while an explicit higher-priority reference remains usable",async t=>{
+  const {engine,store,employee,run}=await fixture(t);
+  const a=await run("本人的工作"),foreign=await run("另一个参与者的后续工作",a.id),dm=await employee.chat("owner");
+  await employee.updateTask(foreign.id,task=>{task.creatorId="another-participant";task.chatSource={session:"another-dialog",seq:1};});
+  const create=employeeCall({action:"add",kind:"todo",text:"补充工作",parentTaskId:foreign.id,relation:"follow_up"});
+  const guessed=await topicTurn(engine,store,dm.id,"继续这个任务，补充工作",{topicTaskId:a.id},create);
+  assert.match(guessed.seen,new RegExp("本次话题关联任务\\] [^\n]*"+a.id));
+  assert.ok(guessed.receipt?.error);
+  assert(!(await employee.state({runs:false})).tasks.some(x=>x.parentId===foreign.id));
+  const explicit=await topicTurn(engine,store,dm.id,"按所引用的交付补充",{topicTaskId:a.id,taskRefs:[{id:foreign.id,title:foreign.text}]},create);
+  assert.ok(explicit.receipt&&!explicit.receipt.error,explicit.receipt?.text);
+  assert((await employee.state({runs:false})).tasks.some(x=>x.parentId===foreign.id));
+});
+
+test("multiple explicit references bound writes to the selected tasks, including when a third task is otherwise writable",async t=>{
+  const {engine,store,employee,queue}=await fixture(t);
+  const a=(await employee.findTask(await queue("任务 A")))!,b=(await employee.findTask(await queue("任务 B")))!,c=(await employee.findTask(await queue("未引用的可编辑任务 C")))!,dm=await employee.chat("owner");
+  const fields={taskRefs:[{id:a.id,title:a.text},{id:b.id,title:b.text}]};
+  const wrong=await topicTurn(engine,store,dm.id,"只给所引用的两项任务补充标题",fields,
+    {name:"employee_task_manage",arguments:{taskId:c.id,request:{command:"update",title:"错误跨出指定范围"}}});
+  assert.ok(wrong.receipt?.error);assert.notEqual((await employee.findTask(c.id))?.title,"错误跨出指定范围");
+  const cfg=await engine.config(dm),model=resolveModel(cfg,"p/main"),tools=await Tools.create(engine,dm,cfg,new AbortController().signal,()=>{});t.after(()=>tools.close());
+  await assert.rejects(tools.execute({id:"wrong-three",name:"employee_task_create",arguments:{instructions:"错误父任务",parentTaskId:c.id,relation:"follow_up"}},model),/仅引用了指定的多项任务/);
+  const correctA=await tools.execute({id:"correct-a",name:"employee_task_manage",arguments:{taskId:a.id,request:{command:"update",title:"已更新 A"}}},model);
+  assert.ok(!correctA.error);assert.equal((await employee.findTask(a.id))?.title,"已更新 A");
+  const correctB=await tools.execute({id:"correct-b",name:"employee_task_create",arguments:{instructions:"补充 B",parentTaskId:b.id,relation:"follow_up"}},model);
+  assert.equal((await employee.findTask(correctB.value.id))?.parentId,b.id);
+});
+
+
+for(const boundary of ["same-dialog","other-dialog","other-creator"] as const){
+  test("explicit natural continuation with same resource binds only actual human focus and lawful dialog tip: "+boundary,async t=>{
+    const {store,engine,employee,run}=await fixture(t),url="https://example.invalid/catalog";
+    const a=await run("核对本月目录 "+url),b=await run("核对同事项的目录补充",a.id),dm=await employee.chat("owner");
+    const prior=await store.append(dm.id,{role:"user",actorId:"owner",text:"核对目录",taskRefs:[{id:a.id,title:a.text}]});
+    await employee.updateTask(a.id,task=>{task.creatorId="owner";task.chatSource={session:dm.id,seq:prior.seq!};});
+    const chosen=boundary==="other-dialog"?await store.newSession({employeeId:employee.employeeId,ownerId:"owner",title:"同人的另一个真实会话"}):dm;
+    const receipt=await store.append(chosen.id,{role:"assistant",backgroundReceipt:true,text:"目录后续交付"});
+    await employee.updateTask(b.id,task=>{task.creatorId=boundary==="other-creator"?"another-participant":"owner";task.chatSource={session:chosen.id,seq:receipt.seq!};});
+    const action=employeeCall({action:"add",kind:"todo",text:"下一轮复查目录",parentTaskId:b.id,relation:"follow_up"});
+    const result=await topicTurn(engine,store,dm.id,"继续刚才的任务，核对同一目录 "+url,{},action);
+    assert.ok(result.receipt);
+    const children=(await employee.state({runs:false})).tasks.filter(x=>x.parentId===b.id);
+    if(boundary==="same-dialog"){
+      assert(!result.receipt.error,result.receipt.text);assert.equal(children.length,1);
+    }else{
+      assert.ok(result.receipt.error,"another dialog/creator cannot receive this actual current user task");assert.equal(children.length,0);
+      assert.equal((await employee.state({runs:false})).tasks.length,2,"rejected continuation must not silently dispatch independent work");
+      // Restore the actual human selection; a later no-resource affirmative
+      // continuation must be protected too, without creating extra classifiers.
+      await store.append(dm.id,{role:"user",actorId:"owner",text:"我们继续谈目录",taskRefs:[{id:a.id,title:a.text}]});
+      const unsolicited=await store.append(dm.id,{role:"assistant",delivery:true,text:"另一会话的交付",tasks:[{id:b.id,title:b.text,status:b.status}]});
+      const other=await topicTurn(engine,store,dm.id,"继续刚才的任务，添加设置",{},action);
+      assert.ok(other.receipt?.error);assert(!other.seen.includes("连续对话] 上次工作 "+b.id));
+      assert(!(await employee.state({runs:false})).tasks.some(x=>x.parentId===b.id));
+      assert(unsolicited.seq);
+    }
+  });
+}
+
+
+test("shared model status omits owner-only drafts, preserves exact published delivery and leaves owner's authorized raw status unchanged",async t=>{
+  const {store,engine,employee,run,queue}=await fixture(t);
+  const done=await run("整理可发布的说明"),draftId=await queue("待处理的说明");
+  const owner={id:"owner",role:"admin"},member={id:"status-member",role:"operator"};
+  const privateText="SYNTHETIC_OWNER_ONLY_DRAFT_TEXT",privateVersion="owner-only-status-fixture";
+  await employee.updateTask(draftId,task=>{
+    task.status="waiting";task.unverifiedDraftVersion=privateVersion;
+    task.deliveryVersions=[{id:privateVersion,number:1,at:1,chars:privateText.length,status:"draft",ownerOnly:owner.id} as any];
+    task.partialReport={kind:"draft",unverifiedVersion:privateVersion,text:privateText};
+    task.reviewHold={session:"private-fixture-session",revision:0,refs:[]};
+  });
+  const target=(await employee.findTask(draftId))!;
+  assert(!JSON.stringify(sharedTask(target,true)).includes(privateText));
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)",member.id,member.id,"unused",member.role,0,1,0);
+  await changeShare(employee,owner,{userId:member.id,access:"use"});
+  const ownerDm=await employee.chat(owner.id),memberDm=await botDialog(employee,member);
+  const make=async (dm:typeof ownerDm,actor:string)=>{
+    await store.append(dm.id,{role:"user",actorId:actor,text:"查看状态"});
+    const cfg=await engine.config(dm),model=resolveModel(cfg,"p/main"),tools=await Tools.create(engine,dm,cfg,new AbortController().signal,()=>{});t.after(()=>tools.close());
+    return (args:Record<string,unknown>)=>tools.execute({id:"status-"+actor,name:"employee_status",arguments:args},model);
+  };
+  const ownerStatus=await make(ownerDm,owner.id),memberStatus=await make(memberDm,member.id);
+  const original=await ownerStatus({taskId:draftId});
+  assert.equal(original.value.task.partialReport.text,privateText);
+  assert.equal(original.value.task.deliveryVersions.at(-1).ownerOnly,owner.id);
+  const safe=await memberStatus({taskId:draftId});
+  assert.equal(safe.value.task.id,draftId);assert.equal(safe.value.task.status,"waiting");
+  assert.equal(safe.value.task.published,undefined);
+  for(const key of [privateText,privateVersion,"private-fixture-session","partialReport","reviewHold","workSession","execution"])
+    assert(!JSON.stringify(safe.value).includes(key),`shared status must not contain ${key}`);
+  assert.equal(safe.historicalRead,true);
+  const published=await memberStatus({taskId:done.id});
+  assert.equal(published.value.task.published.version,done.deliveryVersions?.at(-1)?.id);
+  assert.match(published.value.task.published.text,/说明|结果/);
+  // General lists must not relay a private, live draft summary, raw run history or personal memories.
+  await employee.updateTask(draftId,task=>{task.summary=privateText;});
+  const overview=await memberStatus({});
+  assert(overview.value.tasks.some((x:any)=>x.id===draftId&&x.status==="waiting"));
+  assert(!JSON.stringify(overview.value).includes(privateText));
+  assert.equal(overview.value.recentRuns,undefined);assert.equal(overview.value.memories,undefined);
+  // A private shared-created execution can query permitted status, not another creator's raw draft.
+  const ownId=await queue("成员自己的执行"),request=await store.append(memberDm.id,{role:"user",actorId:member.id,text:"执行自己的工作"});
+  await employee.updateTask(ownId,task=>{task.creatorId=member.id;task.chatSource={session:memberDm.id,seq:request.seq!};});
+  const exec=await store.newSession({employeeId:employee.employeeId,taskId:ownId,ownerId:owner.id,scene:"lightweight",model:"p/main"});
+  const cfg=await engine.config(exec),model=resolveModel(cfg,"p/main"),tools=await Tools.create(engine,exec,cfg,new AbortController().signal,()=>{});t.after(()=>tools.close());
+  const cross=await tools.execute({id:"cross-status",name:"employee_status",arguments:{taskId:draftId}},model);
+  assert.equal(cross.value.task.id,draftId);assert(!JSON.stringify(cross.value).includes(privateText));
+});
+
+test("shared status and task writes recheck current role, disabled and revoked grant at invocation",async t=>{
+  const {store,engine,employee,queue}=await fixture(t),id=await queue("合法共享任务");
+  const owner={id:"owner",role:"admin"},member={id:"demotion-member",role:"operator"};
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)",member.id,member.id,"unused",member.role,0,1,0);
+  await changeShare(employee,owner,{userId:member.id,access:"use"});
+  const dm=await botDialog(employee,member);
+  const input=await store.append(dm.id,{role:"user",actorId:member.id,text:"继续这个任务",taskRefs:[{id,title:"合法共享任务"}]});
+  const cfg=await engine.config(dm),model=resolveModel(cfg,"p/main"),tools=await Tools.create(engine,dm,cfg,new AbortController().signal,()=>{});t.after(()=>tools.close());
+  const status=()=>tools.execute({id:"shared-status",name:"employee_status",arguments:{taskId:id}},model);
+  const write=()=>tools.execute({id:"shared-write",name:"employee_task_create",arguments:{instructions:"合法共享续做",parentTaskId:id,relation:"follow_up"}},model);
+  assert.equal((await status()).value.task.id,id);
+  const allowed=await write();assert.equal((await employee.findTask(allowed.value.id))?.parentId,id);
+  const n=(await employee.state({runs:false})).tasks.length;
+  await store.run("UPDATE web_users SET role='viewer' WHERE id=?",member.id);
+  await assert.rejects(write,/共享权限已变更/);await assert.rejects(status,/共享权限已变更/);
+  // The host correction path can write without a model tool call. It must also
+  // reject a participant whose permission changed before processing the correction.
+  await assert.rejects(correctAssignment(employee,dm,{role:"user",actorId:member.id,newTask:true,
+    independentRequestSeq:input.seq,seq:input.seq!+1,text:"新任务"}),/共享权限已变更/);
+  await store.run("UPDATE web_users SET role='operator',disabled=1 WHERE id=?",member.id);
+  await assert.rejects(status,/共享权限已变更/);await assert.rejects(write,/共享权限已变更/);
+  await store.run("UPDATE web_users SET disabled=0 WHERE id=?",member.id);
+  assert.equal((await status()).value.task.id,id);
+  await changeShare(employee,owner,{userId:member.id,access:"revoked"});
+  await assert.rejects(status,/共享权限已变更/);await assert.rejects(write,/共享权限已变更/);
+  assert.equal((await employee.state({runs:false})).tasks.length,n);
+});
+
+test("shared scheduled status keeps run counters and IDs without raw draft summaries or checkpoints",async t=>{
+  const {store,engine,employee,queue}=await fixture(t);
+  const owner={id:"owner",role:"admin"},member={id:"schedule-status-member",role:"operator"};
+  const templateId=await queue("每小时巡检"),runId=await queue("巡检的一次执行"),marker="SYNTHETIC_PRIVATE_RUN_SUMMARY";
+  await employee.updateTask(templateId,task=>{
+    task.schedule={dueAt:Date.now()+3600000,repeat:{kind:"interval",everyMinutes:60},request:"每小时巡检"};
+    task.scheduleStats={totalRuns:1,deliveredRuns:0,silentRuns:0,failedRuns:0,latestRunId:runId,latestRunSeq:1,latestRunStatus:"waiting",latestRunSummary:marker,latestRunPendingCheckpoint:marker};
+  });
+  await employee.updateTask(runId,task=>{task.scheduleTemplateId=templateId;task.runSeq=1;task.status="waiting";task.summary=marker;task.error=marker;});
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)",member.id,member.id,"unused",member.role,0,1,0);
+  await changeShare(employee,owner,{userId:member.id,access:"use"});
+  const dm=await botDialog(employee,member);
+  await store.append(dm.id,{role:"user",actorId:member.id,text:"查看巡检状态"});
+  const cfg=await engine.config(dm),model=resolveModel(cfg,"p/main"),tools=await Tools.create(engine,dm,cfg,new AbortController().signal,()=>{});t.after(()=>tools.close());
+  const out=await tools.execute({id:"shared-schedule-status",name:"employee_status",arguments:{templateId}},model);
+  assert.equal(out.value.template.id,templateId);assert.equal(out.value.stats.totalRuns,1);
+  assert(out.value.runs.some((r:any)=>r.id===runId));assert(!JSON.stringify(out.value).includes(marker));assert.equal(out.historicalRead,true);
+});
+
+test("owner execution status overview applies the exact same per-row dialog boundary as detail, while direct owner DM and same-dialog execution stay readable",async t=>{
+  const {store,engine,employee,run,queue,drain}=await fixture(t);
+  const a=await run("公开的另一对话交付"),c=await run("同一实际执行对话的公开交付"),dm=await employee.chat("owner");
+  const other=await store.newSession({employeeId:employee.employeeId,ownerId:"owner",title:"本人第二个真实DM"});
+  const aInput=await store.append(dm.id,{role:"user",actorId:"owner",text:a.text});
+  const cInput=await store.append(other.id,{role:"user",actorId:"owner",text:c.text});
+  await employee.updateTask(a.id,x=>{x.creatorId="owner";x.chatSource={session:dm.id,seq:aInput.seq!};});
+  await employee.updateTask(c.id,x=>{x.creatorId="owner";x.chatSource={session:other.id,seq:cInput.seq!};});
+  // The direct authorized owner DM must not lose normal task summaries.
+  const cfg=await engine.config(dm),model=resolveModel(cfg,"p/main"),chat=await Tools.create(engine,dm,cfg,new AbortController().signal,()=>{});t.after(()=>chat.close());
+  const ownList=await chat.execute({id:"owner-list-control",name:"employee_status",arguments:{}},model);
+  assert.ok(ownList.value.tasks.find((row:any)=>row.id===a.id)?.result);
+  const b=await queue("执行中的同范围任务 B"),bInput=await store.append(other.id,{role:"user",actorId:"owner",text:"开始 B"});
+  await employee.updateTask(b,x=>{x.creatorId="owner";x.chatSource={session:other.id,seq:bInput.seq!};});
+  let turn=0;
+  engine.providers.chat=async()=>{
+    if(++turn===1)return {role:"assistant",calls:[{id:"owner-cross-list",name:"employee_status",arguments:{}},
+      {id:"owner-cross-detail",name:"employee_status",arguments:{taskId:a.id}},
+      {id:"owner-same-detail",name:"employee_status",arguments:{taskId:c.id}}]};
+    if(turn>6)throw Error("unexpected loop");
+    return {role:"assistant",calls:[{id:"end-owner-scope",...employeeCall({action:"complete",text:"检查结束",summary:"检查结束",deliverableRef:[]})}]};
+  };
+  await drain();
+  const running=(await employee.findTask(b))!,rows=await store.messages(running.workSession!);
+  const list=rows.find(x=>x.role==="tool"&&x.callId==="owner-cross-list")!,detail=rows.find(x=>x.role==="tool"&&x.callId==="owner-cross-detail")!,same=rows.find(x=>x.role==="tool"&&x.callId==="owner-same-detail")!;
+  assert.ok(list&&!list.error);assert.ok(detail&&!detail.error);assert.ok(same&&!same.error);
+  const lr=JSON.parse(list.text!),dr=JSON.parse(detail.text!),sr=JSON.parse(same.text!);
+  const foreignRow=lr.tasks.find((x:any)=>x.id===a.id),sameRow=lr.tasks.find((x:any)=>x.id===c.id);
+  assert.equal(detail.historicalRead,true);assert.equal(dr.task.published.version,a.deliveryVersions?.at(-1)?.id);
+  assert.equal(foreignRow.result,undefined,"cross-dialog overview must not return its raw result");
+  assert.equal(foreignRow.hostAcceptance,undefined,"cross-dialog overview must not return raw proof internals");
+  assert.equal(list.historicalRead,true);
+  assert.ok(sameRow.result,"same actual owner dialog must retain allowed summary");
+  assert.ok(!same.historicalRead,"same confirmed dialog task detail should remain authorized");
+  assert.equal(sr.task.workSession,c.workSession);
+});
+
+test("shared model dynamic prompt must not expose an owner-only draft proof hidden by the shared task projection",async t=>{
+  const {store,engine,employee,queue}=await fixture(t),owner={id:"owner",role:"admin"},member={id:"dynamic-shared-member",role:"operator"};
+  const taskId=await queue("待公开的任务"),marker="SYNTHETIC_OWNER_ONLY_DYNAMIC_PROOF";
+  await employee.updateTask(taskId,task=>{task.status="waiting";task.deliveryVersions=[{id:"private-dynamic",number:1,status:"draft",at:1,chars:1,ownerOnly:owner.id} as any];task.hostAcceptance={kind:"host_checked",facts:[{text:marker}]} as any;});
+  const target=(await employee.findTask(taskId))!;
+  assert(!JSON.stringify(sharedTask(target,true)).includes(marker));
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)",member.id,member.id,"unused",member.role,0,1,0);
+  await changeShare(employee,owner,{userId:member.id,access:"use"});const dm=await botDialog(employee,member);
+  const seen:string[]=[];
+  engine.providers.chat=async(_m,_s,rows)=>{seen.push(rows.map(row=>row.text||"").join("\n"));return {role:"assistant",text:"已查看状态。"};};
+  await engine.run(dm.id,{role:"user",actorId:member.id,text:"查看所有任务的状态"});
+  await engine.run(dm.id,{role:"user",actorId:member.id,text:"查看这个任务的状态",taskRefs:[{id:taskId,title:target.text}]});
+  assert.equal(seen.length,2);
+  assert(!seen.some(text=>text.includes(marker)),"shared dynamic prompt must use the same safe history projection as the status tool");
+});
+
+
+test("shared authorized history retains exact immutable published text and version-scoped artifact links",async t=>{
+  const {store,engine,employee,run}=await fixture(t);
+  const done=await run("共享可见的公开交付"),owner={id:"owner",role:"admin"},member={id:"published-file-member",role:"operator"};
+  const publicText="SYNTHETIC_PUBLISHED_BODY",privateText="SYNTHETIC_UNPUBLISHED_LIVE_BODY",fileName="report.txt";
+  const staged=new VersionFiles();t.after(()=>staged.cleanup(store));
+  await staged.stage(store,employee.employeeId,done,[{name:fileName,data:Buffer.from("synthetic published artifact")}]);
+  let version="";
+  // A valid historical finalized unreviewed snapshot carries actual staged
+  // bytes. It is immutable and does not borrow today's live task report.
+  await employee.updateTask(done.id,async task=>{
+    const saved=await saveDeliveryVersion(store,employee.employeeId,task,publicText,"skipped_by_setting",staged,publicText);
+    assert.ok(saved?.created);version=saved.version.id;task.deliverable=privateText;
+  });
+  const blob=staged.files[0].blob,url="/api/employees/"+encodeURIComponent(employee.employeeId)+"/tasks/"+encodeURIComponent(done.id)+"/delivery-versions/"+encodeURIComponent(version)+"/files/0";
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)",member.id,member.id,"unused",member.role,0,1,0);
+  await changeShare(employee,owner,{userId:member.id,access:"use"});const dm=await botDialog(employee,member);
+  await store.append(dm.id,{role:"user",actorId:member.id,text:"查看公开报告"});
+  const cfg=await engine.config(dm),model=resolveModel(cfg,"p/main"),tools=await Tools.create(engine,dm,cfg,new AbortController().signal,()=>{});t.after(()=>tools.close());
+  const status=await tools.execute({id:"published-file-status",name:"employee_status",arguments:{taskId:done.id}},model);
+  assert.deepEqual(status.value.task.published,{version,text:publicText,truncated:false,files:[{name:fileName,url}]});
+  const raw=JSON.stringify(status.value);assert(!raw.includes(privateText));assert(!raw.includes(blob));
+  const seen:string[]=[];
+  engine.providers.chat=async(_m,_s,rows)=>{seen.push(rows.map(row=>row.text||"").join("\n"));return {role:"assistant",text:"已查看公开报告。"};};
+  await engine.run(dm.id,{role:"user",actorId:member.id,text:"查看这份公开报告结果",taskRefs:[{id:done.id,title:done.text}]});
+  assert.equal(seen.length,1);
+  assert(seen[0].includes(publicText));assert(seen[0].includes(fileName));assert(seen[0].includes(url));
+  assert(!seen[0].includes(privateText));assert(!seen[0].includes(blob));
 });

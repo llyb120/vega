@@ -1,7 +1,7 @@
 import { BOT_SHARE, type BotShare } from "./bot-sharing";
 import { createHash } from "node:crypto";
 import type { Task } from "./employee";
-import { authorizedCheckpointSources, type DeliveryCheckpoint } from "./delivery-checkpoint";
+import { ownerHistoryScope, authorizedCheckpointSources, type DeliveryCheckpoint } from "./delivery-checkpoint";
 import { TASK_BRIEF_KIND, type Message, type Store, type TaskInputProjection } from "./store";
 import { id } from "./util";
 
@@ -10,7 +10,7 @@ const RETIRED_SESSION_CONTEXT = "retired-session-context";
 const TASK_TOOLS = new Set(["employee_task_create", "employee_task_manage", "employee_task_inspect", "employee_task_delegate", "employee_status", "employee"]);
 export type RetiredTask = {
   id: string; employee: string; workSession?: string; deliveredThroughSeq?: number;
-  chainId?: string; parentId?: string; edgeKind?: string; delivered: boolean; ownerBinding: string;
+  chainId?: string; parentId?: string; edgeKind?: string; delivered: boolean; ownerBinding: string; historyScope?: string;
 };
 type SessionCut = { generation: string; whole?: boolean; sharedThrough?: number; ids: string[]; sources: number[]; retainedSources?: number[]; groupSources?: number[]; omitDerived?: number[]; launches?: Record<number, { remove?: number[]; legacyText?: string }> };
 export function retiredContext(store: Store, session: string) {
@@ -274,7 +274,7 @@ export async function retireTaskHistory(store: Store, employee: string, tasks: r
       chainId: t.chainId, parentId: t.parentId, edgeKind: t.edgeKind,
       delivered: !!t.continuousDelivery && t.status === "done" && !t.group && !t.schedule && !t.scheduleTemplateId &&
         !t.spawnedFromScheduleTemplateId && !t.computerSession && !t.backgroundWait,
-      ownerBinding: deliveryOwnerBinding(t.owner?.token),
+      ownerBinding: deliveryOwnerBinding(t.owner?.token), historyScope: work?.ownerId ? ownerHistoryScope(t,work.ownerId,chatSession) : undefined,
     } satisfies RetiredTask);
     const belongs = (s?: {taskId?: string; employeeId?: string}) => s?.taskId === t.id && s?.employeeId === employee;
     const retireExecution = async (sid: string) => {
