@@ -239,6 +239,8 @@ jobs:
           tests/server-tab-startup.test.ts
           tests/private-browser-cookies.test.ts
           tests/server-tab-handoff-cookie.test.ts
+          tests/server-tab-explicit-handoff.test.ts
+          tests/server-tab-handoff-scope.test.ts
           tests/browser-handoff.test.ts
           tests/handoff.test.ts
           tests/handoff-io-opt.test.ts

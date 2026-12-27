@@ -115,7 +115,7 @@ test("inject preserves valid target values and retries page storage after about:
     cdp: async (_tag: string, method: string, params: any) => {
       if (method === "Network.getAllCookies") return { cookies: [...cookies.values()] };
       if (method === "Network.setCookie") { cookies.set(params.name, params); return { success: true }; }
-      if (method === "Runtime.evaluate") return { result: { value: vm.runInNewContext(params.expression, { localStorage: storage(local), sessionStorage: storage(session) }) } };
+      if (method === "Runtime.evaluate") return { result: { value: vm.runInNewContext(params.expression, { location:{origin:new URL(tabs[0].url).origin}, localStorage: storage(local), sessionStorage: storage(session) }) } };
       throw Error("unexpected " + method);
     },
   };

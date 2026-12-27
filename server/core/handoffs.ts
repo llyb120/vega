@@ -13,13 +13,14 @@
 import * as filesystem from "node:fs/promises";
 import { relativePath, allowed, hash, manifest, merge, checkpointPlan, LIMITS } from "../../shared/workspace-sync.mjs";
 import { beijingDateTime } from "../../shared/time";
-import { browserOrigins, captureBrowser, injectBrowser, restoreBrowser } from "./browser-handoff";
+import { browserOrigins, captureBrowser, injectBrowser, restoreBrowser,type BrowserState } from "./browser-handoff";
 import type { Chrome } from "./chrome";
 import { shell } from "./tools";
 import type { CloudRuntime } from "./cloud";
 import type { Employee, Task } from "./employee";
 import type { LocalAgents, Agent } from "./local-agent";
 import type { Session, Store } from "./store";
+import {taskConversationUser} from "./bot-sharing";
 import { assert, type Obj } from "./util";
 
 /** Terminal task states (mirrors employee.ts; declared here so this module stays loadable on its own). */
@@ -90,10 +91,15 @@ export type HandoffRecord = {
   browser?: string;
   browserNote?: string;
   browserSites?: string[];
+  /** An already authorized managed transfer may be deferred by browser capacity
+   * or by the new task starting. Preserve encrypted material, not a login claim. */
+  browserRestorePending?:boolean;
+  browserRestorePolicy?:string[];
   note?: string;
   error?: string;
   conflicts?: string[];
 };
+export type HandoffBrowserAccess={signal:AbortSignal;authorize:()=>Promise<boolean>};
 export type HandoffDeps = {
   store: Store;
   employees: () => Promise<Employee[]>;
@@ -103,7 +109,12 @@ export type HandoffDeps = {
   /** Optional check for active background bash jobs on task sessions. */
   hasActiveBackground?: (sessions: string[]) => boolean;
   cloud: (ownerId: string) => CloudRuntime | undefined;
-  browsers: { local: (session: Session) => Promise<Chrome>; cloud: (session: Session,existingOnly?:boolean) => Promise<Chrome|undefined> };
+  browsers: {
+    local: (session: Session) => Promise<Chrome>;
+    cloud: (session: Session,existingOnly?:boolean,access?:HandoffBrowserAccess) => Promise<Chrome|undefined>;
+    managed?:()=>boolean;
+    restorePage?:(session:Session,epoch:number,access:HandoffBrowserAccess)=>Promise<string>;
+  };
   /** List online clientIds for this owner (same account only). */
   onlineClients?: (ownerId: string) => { id: string }[];
   /** Release a local browser lease taken for an on-demand login-state sync (keyed by session id). */
@@ -176,6 +187,21 @@ export class TaskHandoffs {
   private policyCache = new Map<string, HandoffPolicy>();
   /** Per-task completed browser sync cache, invalidated on configure(), switch(), and dropEmployee(). */
   private browserSynced = new Map<string, { employeeId: string; bindingKey: string }>();
+  // A bounded negative hint keeps ordinary no-policy browser tools on their
+  // original fast path. Record updates invalidate it only after commit.
+  private browserRestoreHints=new Map<string,boolean>();
+  private rememberBrowserRestore(taskId:string,record?:HandoffRecord){
+    this.browserRestoreHints.delete(taskId);
+    this.browserRestoreHints.set(taskId,!!record?.browserRestorePending);
+    if(this.browserRestoreHints.size>4096)this.browserRestoreHints.delete(this.browserRestoreHints.keys().next().value!);
+  }
+  private async pendingBrowserRestore(taskId:string){
+    if(this.browserRestoreHints.get(taskId)===false)return undefined;
+    const record=await this.record(taskId);
+    this.rememberBrowserRestore(taskId,record);
+    return record?.browserRestorePending?record:undefined;
+  }
+
   /** Short-lived throttle for incomplete browser syncs caused solely by unopened origins. */
   private incompleteBrowserSync = new Map<string, {
     employeeId: string;
@@ -200,11 +226,12 @@ export class TaskHandoffs {
   }
   private scheduleAutoCloudUpdate(taskId: string, record?: HandoffRecord) {
     const store: any = this.deps.store;
+    const apply=()=>{this.applyAutoCloudEntry(taskId,record);this.rememberBrowserRestore(taskId,record);};
     if (store?.db?.inTransaction && typeof store.afterCommit === "function") {
-      store.afterCommit(() => this.applyAutoCloudEntry(taskId, record));
+      store.afterCommit(apply);
       return;
     }
-    this.applyAutoCloudEntry(taskId, record);
+    apply();
   }
   private async saveRecord(taskId: string, record: HandoffRecord) {
     await this.deps.store.save(RECORD, taskId, record);
@@ -417,6 +444,7 @@ export class TaskHandoffs {
       // 登录态：执行权交到云端时，浏览器也回到云端——从刚离线/交接的本机浏览器采集授权站点。复制不等于登录成功，恢复后必须打开页面核对。
       const sites = policy.sites || [];
       const browserTarget = this.browserBinding(false);
+      const managedMode=!!this.deps.browsers.managed?.();
       let sealed = "";
       let browserNote = "";
       let browserSites: string[] = [];
@@ -433,7 +461,7 @@ export class TaskHandoffs {
             if (state.warnings.length) browserNote += "（" + state.warnings.slice(0, 2).join("；") + "）";
           }
         } catch (error: any) {
-          browserNote = "登录态未迁移：" + String(error?.message || error).slice(0, 200);
+          browserNote = "登录态未迁移：" + (managedMode?"源浏览器登录态读取未确认":String(error?.message || error).slice(0, 200));
         } finally {
           await this.deps.releaseLocal?.(probeKey).catch(() => {});
         }
@@ -460,22 +488,50 @@ export class TaskHandoffs {
         browserNote,
         browserSites: browserSites.length ? browserSites : record.browserSites,
       };
+      const sitesNow=policy.sites||[];
+      // Old sealed material without a recorded empty-policy authority is not
+      // enough to infer that a formerly configured site remains authorized.
+      const authorizedSaved=!!sealed||sitesNow.length>0||record.browserRestorePolicy?.length===0;
+      const managedRestore=managedMode && authorizedSaved && !!next.browser && !!next.browserSites?.length;
+      if(managedMode){
+        next.browserRestorePending=managedRestore;
+        next.browserRestorePolicy=[...sitesNow];
+        if(next.browser&&!authorizedSaved)next.browserNote=browserNote+"；原登录态站点授权无法确认，未自动恢复";
+      }
       await this.switch(employee, taskId, next, { localAgent: false, clientId: undefined, cwd: cloudCwd, expectedStatus: task.status, ...this.browserBinding(false) });
       // 恢复在交接之后：执行权已在云端，页面停在授权站点上，下一次观察直接看到真实结果。
-      if (next.browser && next.browserSites?.length) {
+      if (next.browser && next.browserSites?.length && (!managedMode||managedRestore)) {
         try {
           const fresh = (await this.loadTask(employee, taskId)).task;
-          const remote = await this.browserChrome(fresh, "cloud");
+          const access=managedRestore?this.managedRestoreAccess(employee,fresh,next,opts.browserRestore):undefined;
+          if(access)assert(await access.authorize(),"任务已开始或原交接授权已变化；保留已加密的登录态供后续授权任务补齐");
+          const remote = await this.browserChrome(fresh, "cloud",undefined,undefined,false,access);
           if (!remote) next.browserNote = browserNote + "；云端浏览器不可用，登录态未恢复";
           else {
-            const state = await this.deps.open(next.browser, "browser-handoff:" + taskId);
-            const restored = await restoreBrowser(remote, state, AbortSignal.timeout(150_000));
-            next.browserNote = browserNote + "；云端" + (restored.ok ? "已恢复并核对：" : "恢复失败：") +
+            let state = await this.deps.open(next.browser, "browser-handoff:" + taskId) as BrowserState;
+            if(access){
+              const origins=browserOrigins(state.origins).filter(origin=>next.browserSites!.includes(origin)&&(!sitesNow.length||sitesNow.includes(origin)));
+              assert(origins.length,"原登录态没有当前授权站点");
+              state={...state,origins,pages:state.pages.filter(page=>origins.includes(originOfUrl(page.url)))};
+            }
+            let restoreScope:import("./browser-handoff").ManagedBrowserRestore|undefined;
+            if(access){
+              const session=await this.deps.store.session(fresh.computerSession||fresh.workSession!);
+              assert(session.ownerId===next.ownerId && session.taskId===taskId && session.employeeId===employeeId,"原交接会话已变化");
+              restoreScope={authorize:access.authorize,acquirePage:()=>this.deps.browsers.restorePage!(session,next.epoch,access)};
+            }
+            const restored = await restoreBrowser(remote, state, access?.signal||AbortSignal.timeout(150_000),restoreScope);
+            if(access){
+              next.browserRestorePending=!(restored.ok && restored.inspected && !restored.pending && !state.incomplete && !restored.pages.some(page=>page.needLogin));
+              next.browserNote=browserNote+"；云端"+(restored.inspected?"已检查实际页面：":restored.ok?"已补齐部分登录态，未检查实际页面：":"登录态恢复未完成：")+
+                restored.pages.map(page=>`${page.needLogin?"看起来需重新登录":"未发现登录提示"} ${page.url}`).join("，")+
+                (restored.warnings.length?"（"+restored.warnings.slice(0,2).join("；")+"）":"");
+            }else next.browserNote = browserNote + "；云端" + (restored.ok ? "已恢复并核对：" : "恢复失败：") +
               restored.pages.map((page) => `${page.needLogin ? "需重新登录" : "已登录"} ${page.url}`).join("，") +
               (restored.warnings.length ? "（" + restored.warnings.slice(0, 2).join("；") + "）" : "");
           }
         } catch (error: any) {
-          next.browserNote = browserNote + "；云端恢复失败：" + String(error?.message || error).slice(0, 200);
+          next.browserNote = browserNote + "；云端恢复失败：" + (managedMode?"目标浏览器实际登录态恢复未确认":String(error?.message || error).slice(0, 200));
         }
       }
       next.note = [...notes, next.browserNote].filter(Boolean).join("；");
@@ -668,9 +724,14 @@ export class TaskHandoffs {
   async ensureBrowserState(session: Session) {
     const employeeId = session.employeeId, taskId = session.taskId;
     if (!employeeId || !taskId) return;
-    const sites = (await this.policy(employeeId)).sites || [];
-    if (!sites.length) return; // 没授权站点就不擅自搬登录态
-    const targetLocal = !!session.localBrowser;
+    const configuredSites=(await this.policy(employeeId)).sites||[];
+    const targetLocal=!!session.localBrowser;
+    const pendingHint=!targetLocal&&this.deps.browsers.managed?.()?await this.pendingBrowserRestore(taskId):undefined;
+    // An explicit transfer without configured sites may have captured just
+    // its authorized active site. Only that exact saved handoff can reuse
+    // this limited scope; do not broaden ordinary live-client synchronization.
+    const sites=configuredSites.length?configuredSites:pendingHint?.browserRestorePolicy?.length===0?(pendingHint.browserSites||[]):[];
+    if(!sites.length)return;
     const targetClient = session.browserClientId || session.clientId || "";
     const bindingKey = `${targetLocal ? "L" : "C"}:${targetClient}:${sites.join(",")}`;
     const synced = this.browserSynced.get(taskId);
@@ -679,18 +740,33 @@ export class TaskHandoffs {
     return this.exclusive("browser:" + taskId, async () => {
       const syncedInLock = this.browserSynced.get(taskId);
       if (syncedInLock && syncedInLock.employeeId === employeeId && syncedInLock.bindingKey === bindingKey) return;
-      const { task } = await this.loadTask(employee, taskId);
+      const loaded=await this.loadTask(employee,taskId),task=loaded.task;
+      const ownerId=task.execution?.ownerId||task.owner?.token||"";
+      const pending=pendingHint&&pendingHint.employeeId===employeeId&&pendingHint.taskId===taskId&&pendingHint.ownerId===ownerId&&
+        loaded.ownerId===ownerId&&session.ownerId===ownerId&&task.handoffState?.epoch===pendingHint.epoch&&pendingHint.where==="cloud"&&
+        !task.execution?.localAgent&&!task.execution?.localBrowser&&!ended(task.status)&&
+        loaded.handoffPolicy?.enabled!==false&&(pendingHint.source!=="auto"||loaded.handoffPolicy?.auto!==false)&&
+        JSON.stringify(loaded.handoffPolicy?.sites||[])===JSON.stringify(pendingHint.browserRestorePolicy||[])&&pendingHint.browser
+        ? pendingHint:undefined;
+      // Revoked transfers remain sealed and cannot cause a new browser
+      // acquisition or fallback to their previous authorized site list.
+      if(pendingHint&&(loaded.handoffPolicy?.enabled===false||
+        pendingHint.source==="auto"&&loaded.handoffPolicy?.auto===false||
+        JSON.stringify(loaded.handoffPolicy?.sites||[])!==JSON.stringify(pendingHint.browserRestorePolicy||[])))
+        return {ok:false,origins:[],warnings:["原交接登录态授权已变化，未同步"]};
+      if(!configuredSites.length&&!pending)return;
       if (task.browserSyncedAt && task.browserSyncVersion === 2) {
         this.browserSynced.set(taskId, { employeeId, bindingKey });
         return;
       }
-      const ownerId = task.execution?.ownerId || task.owner?.token || "";
       const target = await this.browserChrome(task, targetLocal ? "local" : "cloud", targetLocal ? targetClient || undefined : undefined, targetLocal ? session.id : undefined);
       assert(target, targetLocal ? "本机浏览器不可用，登录态未同步" : "云端浏览器不可用，登录态未同步");
       const sources: { side: "local" | "cloud"; clientId?: string }[] = [];
-      if (targetLocal) sources.push({ side: "cloud" });
-      for (const client of this.deps.onlineClients?.(ownerId) || [])
-        if (!targetLocal || client.id !== targetClient) sources.push({ side: "local", clientId: client.id });
+      if(configuredSites.length){
+        if (targetLocal) sources.push({ side: "cloud" });
+        for (const client of this.deps.onlineClients?.(ownerId) || [])
+          if (!targetLocal || client.id !== targetClient) sources.push({ side: "local", clientId: client.id });
+      }
       const allowed = new Set(sites.map((site) => originOfUrl(site) || site));
       const sourceKey = (source: { side: "local" | "cloud"; clientId?: string }) =>
         source.side === "cloud" ? "cloud" : "local:" + (source.clientId || "");
@@ -765,6 +841,47 @@ export class TaskHandoffs {
           warnings.push((source.clientId ? `客户端 ${source.clientId.slice(0, 8)}` : "云端") + "登录态未同步：" + String(error?.message || error).slice(0, 120));
         } finally {
           if (source.side === "local") await this.deps.releaseLocal?.(probeKey).catch(() => {});
+        }
+      }
+      // If the source is unavailable, the exact encrypted, already authorized
+      // handoff survives the pending resource wait and the original task's
+      // first legitimate browser usage. Never require another model decision.
+      if(pending&&!hasState){
+        try{
+          // A deferred sealed transfer authorizes only this owner's actual
+          // task turn. Use current grants before opening it and before writes.
+          const authorize=async()=>{
+            if(employee.deleting||employee.resetting||!this.deps.browsers.managed?.())return false;
+            const [saved,current,active]=await Promise.all([this.record(taskId),this.loadTask(employee,taskId),this.deps.store.session(session.id)]);
+            const t=current.task;
+            return !!saved?.browserRestorePending&&saved.employeeId===employeeId&&saved.taskId===taskId&&saved.ownerId===ownerId&&
+              saved.where==="cloud"&&saved.source===pending.source&&saved.epoch===pending.epoch&&saved.browser===pending.browser&&
+              JSON.stringify(saved.browserSites||[])===JSON.stringify(pending.browserSites||[])&&
+              JSON.stringify(saved.browserRestorePolicy||[])===JSON.stringify(pending.browserRestorePolicy||[])&&
+              current.ownerId===ownerId&&t.handoffState?.epoch===pending.epoch&&t.status==="running"&&
+              (t.execution?.ownerId||t.owner?.token||"")===ownerId&&taskConversationUser(t,ownerId)===ownerId&&
+              [t.workSession,t.computerSession].includes(session.id)&&!!active.turnInProgress&&active.ownerId===ownerId&&
+              active.taskId===taskId&&active.employeeId===employeeId&&!active.localBrowser&&
+              !t.execution?.localAgent&&!t.execution?.localBrowser&&current.handoffPolicy?.enabled!==false&&
+              (saved.source!=="auto"||current.handoffPolicy?.auto!==false)&&
+              JSON.stringify(current.handoffPolicy?.sites||[])===JSON.stringify(pending.browserRestorePolicy||[])&&
+              await employee.activeSchedulerOwner(ownerId);
+          };
+          assert(await authorize(),"原交接登录态授权已变化");
+          const value=await this.deps.open(pending.browser!,"browser-handoff:"+taskId) as BrowserState;
+          assert(await authorize(),"原交接登录态授权已变化");
+          const origins=browserOrigins(value.origins).filter(origin=>allowed.has(origin)&&pending.browserSites?.includes(origin));
+          if(origins.length){
+            const savedState={...value,origins,pages:value.pages.filter(page=>origins.includes(originOfUrl(page.url)))};
+            const applied=await injectBrowser(target,savedState,AbortSignal.timeout(90_000),authorize);
+            hasState=!!savedState.cookies.length||savedState.pages.some(page=>Object.keys(page.localStorage).length>0||Object.keys(page.sessionStorage).length>0);
+            if(applied.ok||applied.cookies||applied.storage)merged.push(...origins);
+            complete=sources.length===0&&!savedState.incomplete&&applied.ok;
+            warnings.push(...applied.warnings);
+            if(!complete)warnings.push("交接记录的页面存储仍需对应网页核对");
+          }
+        }catch{
+          complete=false;hadError=true;warnings.push("原交接登录态暂未补齐");
         }
       }
       await employee.update((state) => {
@@ -1016,8 +1133,28 @@ export class TaskHandoffs {
     this.incompleteBrowserSync.delete(taskId);
   }
 
+  private managedRestoreAccess(employee:Employee,frozen:Task,record:HandoffRecord,caller?:HandoffBrowserAccess):HandoffBrowserAccess{
+    const signal=AbortSignal.any([AbortSignal.timeout(150_000),...(caller?[caller.signal]:[])]);
+    const authorize=async()=>{
+      if(signal.aborted || employee.deleting || employee.resetting || this.running(frozen) ||
+        record.source==="manual"&&!caller)return false;
+      if(caller && !await caller.authorize())return false;
+      const [fresh,saved]=await Promise.all([this.loadTask(employee,frozen.id),this.record(frozen.id)]);
+      const t=fresh.task;
+      return !!saved && fresh.ownerId===record.ownerId && saved.epoch===record.epoch && saved.ownerId===record.ownerId &&
+        saved.where==="cloud" && saved.browser===record.browser && t.handoffState?.epoch===record.epoch &&
+        !ended(t.status)&&t.status===frozen.status&&t.revision===frozen.revision&&t.planRevision===frozen.planRevision&&
+        t.lastSupplement===frozen.lastSupplement&&t.workSession===frozen.workSession&&t.computerSession===frozen.computerSession&&
+        !t.execution?.localAgent&&!t.execution?.localBrowser&&!employee.busy?.has(t.id)&&!this.running(t)&&
+        fresh.handoffPolicy?.enabled!==false&&(record.source!=="auto"||fresh.handoffPolicy?.auto!==false)&&
+        JSON.stringify(fresh.handoffPolicy?.sites||[])===JSON.stringify(record.browserRestorePolicy||[])&&
+        await employee.activeSchedulerOwner(record.ownerId)&&!signal.aborted;
+    };
+    return {signal,authorize};
+  }
+
   /** The browser this task would use on one side, if it can be reached at all. `probeKey` gives the local lease a separate key so a sync doesn't take over the task's own lease. */
-  private async browserChrome(task: Task, side: "local" | "cloud", clientId?: string, probeKey?: string,existingOnly?:boolean) {
+  private async browserChrome(task: Task, side: "local" | "cloud", clientId?: string, probeKey?: string,existingOnly?:boolean,access?:HandoffBrowserAccess) {
     const sessionId = task.computerSession || task.workSession;
     if (!sessionId) return undefined;
     try {
@@ -1029,7 +1166,7 @@ export class TaskHandoffs {
         if (probeKey) probe.id = probeKey;
         return await this.deps.browsers.local(probe);
       }
-      return await this.deps.browsers.cloud(session,existingOnly);
+      return await this.deps.browsers.cloud(session,existingOnly,access);
     } catch {
       return undefined;
     }

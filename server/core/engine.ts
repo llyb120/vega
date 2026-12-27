@@ -1,6 +1,6 @@
 import {OPEN as OPEN_DM_ROUTE,InvalidDmRouteGroup,candidateBatch,captureRoute,checkRoute,closeRoute,routeForRecovery} from "./dm-route-manifest";
 import {queuedOriginalTab,recoveryDelegate,type QueuedOriginal} from "./tab-continuation";
-import type {TabWaitLifecycle} from "./server-tab-pool";
+import {tabScope,type TabWaitLifecycle} from "./server-tab-pool";
 import {TabStageLease} from "./tab-stage-lease";
 import {resolveQuoteDecision,quoteDecisionHint,quoteDecisionSource,type QuoteDecision} from "./dm-quote-route";
 import { captureCompletionReport } from "./completion-report-source";
@@ -1402,13 +1402,30 @@ export class Engine {
       cloud: (ownerId) => ownerId ? cloudFor({ ownerId }) : undefined,
       browsers: {
         local: (session) => this.localBrowsers.get(session),
-        cloud: async (session:Session,existingOnly?:boolean) => {
+        cloud: async (session:Session,existingOnly?:boolean,access?:import("./handoffs").HandoffBrowserAccess) => {
           const key=this.browserProfileKey(session.ownerId||"");
           if(existingOnly && this.browsers.tabPool && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1"){
             const browser=this.browsers.peek(key);
             return browser?.bridge.status().connected?browser:undefined;
           }
-          return this.browsers.get(key);
+          return this.browsers.get(key,access?.signal,undefined,access?.authorize);
+        },
+        managed:()=>!!this.browsers.tabPool&&process.env.VEGA_RUNTIME_TAB_ADMISSION==="1",
+        restorePage:async(session,epoch,access)=>{
+          const key=this.browserProfileKey(session.ownerId||"");
+          const pool=this.browsers.tabPool,browser=this.browsers.peek(key);
+          assert(pool&&process.env.VEGA_RUNTIME_TAB_ADMISSION==="1"&&browser?.bridge.status().connected&&session.taskId&&session.employeeId,
+            "原交接私有浏览器不可用");
+          const authorize=async()=>this.browsers.peek(key)===browser&&await access.authorize();
+          const tag=await pool.open({owner:key,profile:key,scope:tabScope("handoff-restore",session.employeeId,session.taskId,session.id),
+            request:"handoff-"+epoch,signature:tabScope("handoff-visible-restore-page"),signal:access.signal,authorize},async fence=>{
+              fence();
+              const r=await browser.bridge.request("open",{},access.signal,undefined,{managedTabAdmission:true});
+              return String(r?.tabTag||"");
+            });
+          assert(await authorize(),"任务已开始或原交接授权已变化，未继续恢复该页面");
+          await this.taskTabs.attachForTask(session,tag,true);
+          return tag;
         },
       },
       onlineClients: (ownerId) => this.localAgents.list(ownerId).map((item) => ({ id: item.id })),

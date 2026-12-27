@@ -14,8 +14,8 @@ export async function chromium(t:TestContext,dir:string,options?:{extraArgs?:str
     else if(msg.method)options?.event?.(msg);
   }});
   input.on("error",()=>{});output.on("error",()=>{});
-  const cdp=(method:string,params:Record<string,unknown>={})=>new Promise<any>((ok,no)=>{
-    const id=++seq;pending.set(id,{ok,no});input.write(JSON.stringify({id,method,params})+"\0");
+  const cdp=(method:string,params:Record<string,unknown>={},sessionId?:string)=>new Promise<any>((ok,no)=>{
+    const id=++seq;pending.set(id,{ok,no});input.write(JSON.stringify({id,method,params,...(sessionId&&{sessionId})})+"\0");
   });
   const exited=new Promise<void>(ok=>{child.once("exit",()=>ok());child.once("error",()=>ok())});
   t.after(async()=>{ if(child.exitCode===null&&child.signalCode===null)child.kill("SIGTERM");await exited; });
