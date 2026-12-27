@@ -1,6 +1,6 @@
 import { HistoryCatalog,validCatalogId,validHistoryCursor } from "../../core/historical-matters";
 import {readRsiMatterGrant,hasRsiMatterEdge} from "../../core/rsi-matter";
-import {listRegisteredMatters,readMatterFeed,matterDirectoryProgress} from "../../core/matter-outcomes";
+import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,matterDirectoryProgress} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
 import {tabScope} from "../../core/server-tab-pool";
 import { deliveryProofSlice, publishedHistory } from "../../core/delivery-versions";
@@ -1244,7 +1244,7 @@ export default defineEventHandler(async (event) => {
         return { ok: true };
       }
       if (!access.mine) {
-        const taskRead = method === "GET" && (path.length === 2 || (path.length===3&&path[2]==="matters") ||
+        const taskRead = method === "GET" && (path.length === 2 || (path.length===3&&["matters","artifact-feed"].includes(path[2])) ||
           (path[2] === "tasks" && (path.length === 4 || ["delivery-versions", "artifacts"].includes(path[4]) || path.length === 5 && ["performance","matter","matter-feed"].includes(path[4]))));
         const chat = (method === "GET" && path[2] === "chat" && path.length === 3) ||
           (method === "POST" && ((path.length === 3 && ["messages", "cancel", "vega-control"].includes(path[2])) || (path[2] === "chat" && path[3] === "read")));
@@ -1472,6 +1472,27 @@ export default defineEventHandler(async (event) => {
         const liveUser=await auth.user(user.id),p=await employee.profile(),live=liveUser&&botAccess(p,await getShare(store,p),liveUser);
         check(!employee.deleting&&live?.visible&&!liveUser?.disabled&&p.ownerId===base.ownerId&&live.mine===access.mine&&live.writable===access.writable,404,"事项不可用");
         return items;
+      }
+      // A Bot-wide read-only artifact stream. The index supplies order;
+      // actual registered membership, original publication and frozen
+      // snapshot checks supply visibility. No task dispatch or model work.
+      if(path[2]==="artifact-feed"&&path.length===3&&method==="GET"){
+        setHeader(event,"Cache-Control","no-store");
+        const limit=query.has("limit")?Number(query.get("limit")):20,matter=query.get("matter")??undefined;
+        check(Number.isSafeInteger(limit)&&limit>=1&&limit<=50&&
+          [...query.keys()].every(k=>["limit","before","exact","matter"].includes(k)&&query.getAll(k).length===1)&&
+          !(query.has("before")&&query.has("exact"))&&(!matter||/^mt[0-9a-f]{32}$/.test(matter)),400,"Invalid artifact query");
+        const dialog=access.mine?profile.chatSession:share?.members.find(m=>m.userId===user.id)?.session;
+        const grant=await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,dialog);
+        let result;
+        try{result=await readBotArtifactFeed(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant},limit,query.get("before")??undefined,query.get("exact")??undefined,matter);}
+        catch(err){if(err instanceof Error&&err.message==="Invalid artifact cursor")check(false,400,"Invalid artifact cursor");throw err;}
+        const liveUser=await auth.user(user.id),liveProfile=await employee.profile(),liveShare=await getShare(store,liveProfile),live=liveUser&&botAccess(liveProfile,liveShare,liveUser);
+        const liveDialog=live?.mine?liveProfile.chatSession:liveShare?.members.find(m=>m.userId===user.id)?.session;
+        const liveGrant=await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,liveDialog);
+        check(result&&live?.visible&&!liveUser?.disabled&&live.mine===access.mine&&live.writable===access.writable&&
+          liveProfile.ownerId===base.ownerId&&grant===liveGrant&&JSON.stringify(liveShare)===JSON.stringify(share)&&!employee.deleting,404,"产物不可用");
+        return result;
       }
       if(path[2]==="tasks"&&path[4]==="matter-feed"&&path.length===5&&method==="GET"){
         setHeader(event,"Cache-Control","no-store");

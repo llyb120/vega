@@ -549,7 +549,7 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
     const other=await post("/employees",{name:"专用持续委托测试",cwd:dir}),path="/employees/"+other.id;
     await post(path+"/sharing",{userId:alice.id,access:"use"});await post(path+"/sharing",{userId:viewer.id,access:"read"});
     const {Employee}=await import("../server/core/employee"),{Vault}=await import("../server/core/vault"),{Redactor}=await import("../server/core/util"),{HostDeliveryGate}=await import("../server/core/host-delivery-gate");
-    const errors:unknown[]=[];let turns=0;
+    const errors:unknown[]=[];let turns=0,densePrivate=false;
     const driver=new Employee(store,new Vault(store),{
       run:async sid=>{
         ++turns;try{
@@ -581,6 +581,17 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
                 const invisible={...progress,stepOutput:{...progress.stepOutput,label:"未送达阶段",text:"未送达的内部阶段资料"}};
                 assert.equal((await submit("actual-rsi-stage-no-owner-append",invisible)).value.stepOutput.duplicate,false);
               }finally{noAppend.mock.restore();}
+            }
+            if(densePrivate){
+              // Two genuine isolated work items respect the real 50-stage
+              // per-task ceiling while together exceeding the old raw scan.
+              const count=task.rsi?.item==="first"?33:32;
+              for(let i=0;i<count;i++){
+                const output={action:"progress",text:"阶段资料已完成",plan:[{content:"整理阶段资料",status:"completed"}],
+                  stepOutput:{step:1,label:"私有实际阶段 "+task.rsi?.item+" "+i,text:"只给委托所有者的真实阶段 "+i+"。"}};
+                await store.append(sid,{role:"assistant",model:"fixture/model",calls:[{id:"dense-private-"+i,name:"task_progress",arguments:{message:output.text,plan:output.plan,stepOutput:output.stepOutput}}]});
+                assert.equal((await driver.execute(task.id,output)).value.stepOutput.duplicate,false);
+              }
             }
             const gate=new HostDeliveryGate(store,session,new AbortController().signal,new Redactor());
             const text="已交付本次样例结果 "+task.rsi?.item;
@@ -615,6 +626,11 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
       const reportCards=feed.cards.filter((c:any)=>c.kind==="report");assert.equal(reportCards.length,2);
       const stage=timeline.cards.find((c:any)=>c.kind==="step");assert(stage);assert.equal(stage.title,"实际阶段资料");assert.equal(stage.text,"样例 A 已完成核对。");
       assert.deepEqual(timeline.cards.map((c:any)=>c.key),feed.cards.map((c:any)=>c.key));
+      const globalArtifacts=await get(path+"/artifact-feed");
+      assert.equal(globalArtifacts.cards.length,3);assert.deepEqual(globalArtifacts.cards.map((c:any)=>c.nativeKey),feed.cards.map((c:any)=>c.key));
+      assert(globalArtifacts.cards.every((c:any)=>c.matter.id===plan.matterId));
+      const globalStage=globalArtifacts.cards.find((c:any)=>c.kind==="step");
+      assert.equal((await get(path+"/artifact-feed?exact="+encodeURIComponent(globalStage.key))).card.detail,"样例 A 已完成核对。");
       const stageDetail=await get(timelineAddress+"&exact="+stage.key);assert.equal(stageDetail.card.detail,"样例 A 已完成核对。");
       assert(!JSON.stringify(timeline).includes("未送达"));
       assert((await driver.state()).tasks.some(t=>t.stepOutputs?.some((s:{text?:string})=>s.text==="未送达的内部阶段资料")));
@@ -713,6 +729,8 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
       assert.deepEqual((await get(address)).cards,feed.cards);
       for(const card of reportCards){assert.equal(card.kind,"report");assert.equal((await get(path+"/tasks/"+card.task+"/delivery-versions/"+card.version)).id,card.version);}
       headers=readHeaders;
+      assert.equal((await get(path+"/artifact-feed")).cards.length,0);
+      await get(path+"/artifact-feed?exact="+encodeURIComponent(globalStage.key),404);
       await get(timelineAddress,404);await get(timelineAddress+"&exact="+stage.key,404);
       await get(address,404);assert.equal((await get(directory)).focused,null);
       assert.equal((await get(focus)).focused,null);assert.equal((await get(catalog+"&from="+selected.task)).focused,null);
@@ -720,6 +738,7 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
       await get(address+"?exact="+selected.key,404);assert.equal((await get(directory)).focused,null);
       assert.equal((await get(focus)).focused,null);assert.equal((await get(catalog+"&from="+selected.task)).focused,null);
       headers=ownerHeaders;await driver.control({action:"stop",id:plan.id},undefined,true,undefined,ownerActor);
+      assert.deepEqual((await get(path+"/artifact-feed")).cards.map((c:any)=>c.key),globalArtifacts.cards.map((c:any)=>c.key));
       assert.deepEqual((await get(address)).cards,feed.cards);
       assert.deepEqual((await get(timelineAddress)).cards,timeline.cards);
       assert.equal((await get(timelineAddress+"&exact="+stage.key)).card.detail,"样例 A 已完成核对。");
@@ -736,7 +755,39 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
       assert.deepEqual((await get(next)).cards,[]);await get(next+"?exact="+selected.key,404);await get(next+"?lane=timeline&exact="+stage.key,404);await get(next+"?lane=timeline&before="+encodeURIComponent(oldCursor),400);
       assert.equal((await get(catalog+"&focus="+fresh.matterId)).focused?.id,fresh.matterId);
       assert.deepEqual((await get(address)).cards,feed.cards);
-      await driver.control({action:"stop",id:fresh.id},undefined,true,undefined,ownerActor);
+      // Drive a genuine second owner-only work grant with 65 actual stage
+      // receipts. A shared caller must not infer its existence or count.
+      densePrivate=true;await tick(Math.max(Date.now(),fresh.schedule!.dueAt));await tick();densePrivate=false;
+      const allPrivate=await get(path+"/artifact-feed?limit=50");
+      assert(allPrivate.cards.length>=50&&allPrivate.hasMore&&allPrivate.before);
+      const privateCount=Number((await store.one("SELECT count(*) n FROM objects WHERE kind=?","bot-artifact:"+other.id))!.n);
+      assert(privateCount>=65,"dense private native publication fixture missing");
+      headers=readHeaders;
+      const sharedEmpty=await get(path+"/artifact-feed?limit=1");
+      const knownPrivate=await fetch(origin+"/api"+path+"/artifact-feed?matter="+fresh.matterId,{headers}),
+        unknownPrivate=await fetch(origin+"/api"+path+"/artifact-feed?matter=mt"+"0".repeat(32),{headers});
+      assert.deepEqual({visible:sharedEmpty.cards.length,more:sharedEmpty.hasMore,cursor:!!sharedEmpty.before,known:knownPrivate.status,unknown:unknownPrivate.status},
+        {visible:0,more:false,cursor:false,known:404,unknown:404},"private publication count or focused existence leaked");
+      headers=ownerHeaders;await driver.control({action:"stop",id:fresh.id},undefined,true,undefined,ownerActor);
+      // Same BOT, genuine ordinary/public publication; the shared page has
+      // just this one card, independently of the private owner history.
+      const publicTask=String((await driver.execute("",{action:"add",kind:"todo",title:"真实普通共享产物",text:"普通对照"})).value.id);
+      const publicSession=(await store.newSession({employeeId:other.id,ownerId:owner.id,taskId:publicTask,cwd:dir})).id;
+      const {indexMatterStep}=await import("../server/core/matter-outcomes");
+      await driver.updateTask(publicTask,async t=>{
+        t.status="done";const step={at:Date.now(),session:publicSession,ref:1,fingerprint:"fixture-public-step",step:1,explicitLabel:true,label:"普通共享产物",text:"普通共享结果。"};
+        (t.stepOutputs||=[]).push(step as any);await indexMatterStep(store,other.id,owner.id,t,step);
+      });
+      const publicMatter=(await driver.findTask(publicTask))!.matterId!;
+      headers=readHeaders;
+      const publicOnly=await get(path+"/artifact-feed?limit=1");assert.equal(publicOnly.cards.length,1);
+      assert.equal(publicOnly.cards[0].title,"普通共享产物");assert.equal(publicOnly.cards[0].matter.id,publicMatter);
+      assert.equal(publicOnly.hasMore,false);assert.equal(publicOnly.before,undefined);
+      assert.equal((await get(path+"/artifact-feed?matter="+publicMatter)).cards.length,1);
+      assert.equal(Number((await store.one("SELECT count(*) n FROM objects WHERE kind=?","bot-artifact-public:"+other.id))!.n),1);
+      headers=ownerHeaders;await post(path+"/sharing",{userId:viewer.id,access:"revoked"});
+      headers=readHeaders;await get(path+"/artifact-feed",404);
+      headers=ownerHeaders;
       // Synthetic old pre-feature row: only remove its never-published
       // dedicated bridge. Show the original archive, never old evidence.
       const legacyText="持续检查另一条样例旧委托";

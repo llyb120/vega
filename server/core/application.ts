@@ -254,6 +254,9 @@ export async function initialize(pageScript: string, livePageScript: string) {
   void import("./matter-outcomes").then(({backfillMatterOutcomes})=>backfillMatterOutcomes(store,backgroundAbort.signal)).catch(err=>{
     if(!backgroundAbort.signal.aborted)console.warn("事项历史引用索引暂未完成；下次启动将继续",err instanceof Error?err.name:"error");
   });
+  void import("./bot-artifact-index").then(({backfillBotArtifacts})=>backfillBotArtifacts(store,backgroundAbort.signal)).catch(err=>{
+    if(!backgroundAbort.signal.aborted)console.warn("产物历史索引暂未完成；下次启动将继续",err instanceof Error?err.name:"error");
+  });
   const backfill = startBackgroundTokenUsageCostBackfill(store, catalog, {
     signal: backgroundAbort.signal,
     shouldStop: () => lockState.lockLost,
