@@ -3812,12 +3812,12 @@ const unread = useUnread(
               <span>{{ alert.text }}</span>
             </button>
           </details>
-          <div v-if="employeeTab === 'intent' && selectedEmployee && employee.id === selectedEmployee && user && selectedEmployeeSummary" class="employee-tab-pane">
+          <div v-if="visitedEmployeeTabs.has('intent') && selectedEmployee && employee.id === selectedEmployee && user && selectedEmployeeSummary&&employeeTabs.some(([id])=>id==='intent')" v-show="employeeTab === 'intent'" class="employee-tab-pane">
             <div class="matter-page">
               <MatterWorkspace
                 :key="user.id + ':' + selectedEmployee + ':' + Boolean(employee.mine) + ':' + Boolean(employee.readOnly) + ':' + user.role"
-                :employee-id="selectedEmployee" :api="api" :name="employee.name" :avatar="employee.avatar"
-                :tasks="employee.tasks"
+                :employee-id="selectedEmployee" :api="api"
+                :tasks="employee.tasks" :active="employeeWorkspaceActive && employeeTab === 'intent'"
                 :preferred-task-id="employeeIntentAnchor" :read-only="!canExecute || !!employee.readOnly"
                 @close="employeeTab = 'chat'" @open-chat="employeeTab = 'chat'"
                 @select-anchor="employeeIntentAnchor = $event"

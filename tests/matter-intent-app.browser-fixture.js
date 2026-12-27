@@ -33,7 +33,7 @@ async function choose(id){
   // no mocked application API, no paid provider or actual user data.
   const login=await nativeFetch("/api/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({username,password:fixture.password})});
   check(login.ok,"synthetic login failed");
-  const selectedBot=scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
+  const selectedBot=scenario.startsWith("responsive")?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
   history.replaceState(null,"","/employees/"+encodeURIComponent(selectedBot)+"/intent");
   window.fetch=async(url,init={})=>{
    const u=new URL(url,location.href), method=String(init.method||"GET").toUpperCase();
@@ -47,14 +47,86 @@ async function choose(id){
     return new Response(bytes,{status:res.status,headers:res.headers});
    }
    const response=await nativeFetch(url,init);receipt.status=response.status;
-   if(scenario==="dot-reply"&&method==="POST"&&u.pathname.endsWith("/messages")){receipt.body=JSON.parse(init.body);if(requests.filter(r=>r.body?.matterReply).length===1)throw Error("synthetic lost acknowledgement");}
+   if(["dot-reply","responsive-reply"].includes(scenario)&&method==="POST"&&u.pathname.endsWith("/messages")){receipt.body=JSON.parse(init.body);if(scenario==="dot-reply"&&requests.filter(r=>r.body?.matterReply).length===1)throw Error("synthetic lost acknowledgement");}
    return response;
   };
   app=createVaporApp(App);app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
+  if(scenario==="responsive-reply"){
+    await wait(()=>entry(fixture.responsiveMatterA)&&entry(fixture.responsiveMatterB),"both real private matters");
+    await choose(fixture.responsiveMatterA);await wait(()=>contents().includes("甲产物 18")&&panel().querySelector('[aria-label="回复此事项"]'),"A reply");
+    const a=panel().querySelector('[aria-label="回复此事项"]');a.value="仅保留甲草稿";a.dispatchEvent(new Event("input",{bubbles:true}));await nextTick();
+    await choose(fixture.responsiveMatterB);await wait(()=>contents().includes("乙产物 1")&&panel().querySelector('[aria-label="回复此事项"]'),"B reply");
+    const b=panel().querySelector('[aria-label="回复此事项"]');check(b.value==="","A draft leaked into B");
+    b.value=fixture.responsiveNote;b.dispatchEvent(new Event("input",{bubbles:true}));await nextTick();
+    panel().querySelector('[aria-label="发送事项回复"]').click();await wait(()=>contents().includes("已发送"),"B real send acknowledgment");
+    const posts=requests.filter(r=>r.body?.matterReply);
+    check(posts.length===1&&posts[0].body.matterReply.matterId===fixture.responsiveMatterB&&posts[0].body.matterReply.anchorTaskId===fixture.responsiveB,"B reply sent to wrong matter identity");
+    await choose(fixture.responsiveMatterA);await wait(()=>panel().querySelector('[aria-label="回复此事项"]')?.value==="仅保留甲草稿"&&contents().includes("甲产物 18"),"A draft lost after B send");
+    geometry();result.textContent="PASS";return;
+  }
+  if(scenario==="responsive"){
+    await wait(()=>entries().length>=18&&entry(fixture.responsiveMatterA)&&entry(fixture.responsiveMatterB),"real multi-matter responsive list",25000);
+    const head=document.querySelector(".employee-header"),headerBox=()=>[head,head.querySelector(".identity-avatar"),head.querySelector(".identity-text"),head.querySelector(".employee-tabs"),navTab("事项")].map(e=>{const r=e.getBoundingClientRect();return [r.x,r.y,r.width,r.height];});
+    const initial=headerBox();
+    check(initial.every(r=>r[2]>0&&r[3]>0),"common header identity/tab missing");
+    const size=()=>Math.round(panel().getBoundingClientRect().width),wide=()=>panel().dataset.wide==="true";
+    check(wide()===(size()>=760),"wrong container mode "+size());
+    const initialWide=wide();
+    const countReads=()=>requests.filter(r=>r.path.endsWith("/matter-feed")||r.path.endsWith("/matters")).length;
+    const pick=async id=>{if(directoryVisible())entry(id)?.scrollIntoView({block:"nearest"});await choose(id);};
+    const edit=(input,value)=>{input.value=value;input.dispatchEvent(new Event("input",{bubbles:true}));};
+    const input=()=>panel().querySelector('[aria-label="回复此事项"]'),scroll=()=>panel().querySelector(".detail-scroll");
+    await pick(fixture.responsiveMatterA);await wait(()=>contents().includes("甲产物 18")&&input(),"A actual timeline & reply");
+    check(panel().querySelector(".timeline-heading").getBoundingClientRect().top<=(initialWide?220:245),"matter header takes too much vertical space");
+    check([...panel().querySelectorAll(".feed li[data-kind]")].length>=15,"real A long feed did not load");
+    edit(input(),"甲事项本地未发草稿");await nextTick();
+    scroll().scrollTop=scroll().scrollHeight;await new Promise(r=>setTimeout(r,80));const aTop=scroll().scrollTop;
+    check(aTop>100,"A did not actually scroll");
+    const aInput=input();aInput.focus();const aBox=()=>input()?.getBoundingClientRect();
+    check(aBox().height>=44&&aBox().bottom<=innerHeight+1,"touchable same matter footer");
+    if(innerWidth>=1280){
+      const page=panel().closest(".matter-page"),old=page.getAttribute("style");const calls=countReads();
+      page.style.flex="0 0 auto";
+      for(const width of [650,740,760,820]){
+        page.style.width=width+"px";page.style.maxWidth="100%";
+        await wait(()=>size()===width&&wide()===(width>=760),"actual container threshold "+width);
+        await new Promise(r=>setTimeout(r,70));
+        check(detailVisible()&&directoryVisible()===(width>=760),"pane arrangement disagrees with actual width");
+        check(input()===aInput&&document.activeElement===aInput&&aInput.value==="甲事项本地未发草稿","resize stole focus or draft");
+        check(countReads()===calls,"resize created extra network read");geometry();
+      }
+      if(old===null)page.removeAttribute("style");else page.setAttribute("style",old);
+      await wait(()=>wide()===initialWide,"restore actual container");
+    }
+    // Native Tab, not a synthetic KeyboardEvent. No disabled header placeholder or
+    // hidden directory item may steal focus.
+    const menu=panel().querySelector('[aria-label="事项菜单"]');menu.focus({preventScroll:true});
+    result.textContent="press-tab:responsive";await wait(()=>document.activeElement!==menu,"real keyboard Tab failed");
+    result.textContent="pending";check(document.activeElement?.getClientRects().length,"Tab moved into hidden controls");
+    scroll().scrollTop=scroll().scrollHeight;await new Promise(r=>setTimeout(r,80));const beforeB=scroll().scrollTop;check(beforeB>100,"A actual scroll before B selection");
+    const feedReads=()=>requests.filter(r=>r.path.endsWith("/matter-feed")&&!r.query.includes("exact=")).length;
+    const bReads=feedReads();await pick(fixture.responsiveMatterB);await wait(()=>contents().includes("乙产物 1")&&input(),"B actual timeline");
+    check(feedReads()===bReads+1,"B selection issued duplicate feed reads");
+    check(!contents().includes("甲产物 18")&&input().value==="","B inherited A results or draft");
+    edit(input(),"乙事项本地草稿");await nextTick();
+    await pick(fixture.responsiveMatterA);await wait(()=>contents().includes("甲产物 18")&&input()?.value==="甲事项本地未发草稿","A draft lost across matter selection");
+    await wait(()=>Math.abs(scroll().scrollTop-beforeB)<8,"A scroll not restored, expected "+beforeB+", got "+scroll().scrollTop);geometry();
+    const keep=headerBox();navTab("对话").click();await wait(()=>document.querySelector(".chat-composer")?.getClientRects().length,"chat tab not available");
+    check(head===document.querySelector(".employee-header"),"chat replaced common header");
+    const chat=headerBox();check(keep.every((r,i)=>r.every((v,j)=>Math.abs(v-chat[i][j])<2)),"common header geometry changed on chat tab");
+    check(!panel()?.getClientRects().length&&!panel().querySelector(".feed li[data-kind]"),"hidden tab retained rendered report content");
+    navTab("事项").click();await wait(()=>detailVisible()&&contents().includes("甲产物 18")&&input()?.value==="甲事项本地未发草稿","matter reactivation failed");
+    check(head===document.querySelector(".employee-header")&&keep.every((r,i)=>r.every((v,j)=>Math.abs(v-headerBox()[i][j])<2)),"matter header shifted on return");
+    await wait(()=>Math.abs(scroll().scrollTop-beforeB)<8,"A scroll lost after header tab switch");
+    check([...panel().querySelectorAll(".directory-avatar")].length===0,"duplicate BOT heading");
+    const reply=panel().querySelector(".matter-reply"),column=panel().querySelector(".detail-column");
+    check(reply&&Math.abs(reply.getBoundingClientRect().left-(column.getBoundingClientRect().left+parseFloat(getComputedStyle(column).paddingLeft)))<3,"reply not aligned with matter content: "+reply?.getBoundingClientRect().left+" vs "+(column.getBoundingClientRect().left+parseFloat(getComputedStyle(column).paddingLeft)));geometry();
+    result.textContent="PASS";return;
+  }
   if(scenario==="dot-directory"||scenario==="dot"||scenario==="dot-reply"){
     await wait(()=>entries().some(e=>e.dataset.matterId===fixture.dotMatter),"genuine Dot-style directory");
     const row=entry(fixture.dotMatter);check(row.querySelector(".entry-preview").innerText.includes("六种模型")||row.querySelector(".entry-preview").innerText.includes("模型"),"real recent summary not shown");
-    check(panel().querySelector(".directory-avatar img,.directory-avatar .employee-picture"),"Bot identity absent");
+    check(document.querySelector(".employee-header .identity-avatar")?.getClientRects().length&&!panel().querySelector(".directory-avatar"),"shared BOT identity missing or duplicated");
     const style=getComputedStyle(row);check(style.borderTopWidth==="0px"&&style.borderRadius==="0px","directory is still a card stack");
     if(scenario==="dot-directory"){check(directoryVisible()&&!detailVisible(),"mobile directory needs independent screen");geometry();result.textContent="PASS";return;}
     await choose(fixture.dotMatter);await wait(()=>contents().includes("官网套餐清单")&&contents().includes("模型目录")&&contents().includes("核实模型最新倍率"),"genuine latest milestones");
@@ -63,7 +135,7 @@ async function choose(id){
     check(rows.every(e=>getComputedStyle(e).borderTopWidth==="0px"),"progress still has large cards");
     const xs=rows.map(e=>e.querySelector("h3,.milestone-title").getBoundingClientRect().left);
     check(Math.max(...xs)-Math.min(...xs)<2,"progress text must align along a single rail");
-    check(!document.querySelector(".employee-header.matter-mode .identity-avatar").getClientRects().length,"duplicate header identity");
+    check(document.querySelector(".employee-header .identity-avatar")?.getClientRects().length&&!panel().querySelector(".directory-avatar"),"shared header identity missing or duplicated");
     check(contents().includes("修订版：套餐年付四十二元。")&&!contents().includes("初版：套餐年付四十八元。"),"main timeline must not expand older body");
     const input=panel().querySelector('[aria-label="回复此事项"]');check(input&&input.getBoundingClientRect().bottom<=innerHeight+1&&!contents().includes("调整委托请在对话中说明"),"fixed scoped reply unavailable");geometry();
     if(scenario==="dot-reply"){
@@ -256,7 +328,7 @@ async function choose(id){
     await wait(()=>contents().includes("官网套餐清单")&&contents().includes("模型使用指南"),"archived results vanished");
     await change("again");await wait(()=>contents().includes("新一轮当前要求"),"new intent not restored");
   }else if(scenario==="revoke"){
-    check((await nativeFetch("/__matter_fixture_revoke",{method:"POST"})).ok,"fixture revoke failed");
+    const revoked=await nativeFetch("/__matter_fixture_revoke",{method:"POST"});check(revoked.ok,"fixture revoke failed "+revoked.status+" "+(revoked.ok?"":await revoked.text()));
     const denied=await nativeFetch("/api/employees/"+fixture.botId+"/tasks/"+fixture.currentTask+"/matter-feed");check(denied.status===404||denied.status===403,"revoked holder can read");
     await wait(()=>!document.body.innerText.includes(fixture.currentGoal),"stale revoked UI");
   }else{
