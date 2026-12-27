@@ -57,5 +57,5 @@ export function frozenVersionDocument(detail,version,appendix,notice) {
   // The original Markdown, including its snapshot attachment manifest, remains
   // untouched. References are indexed against it, never against the appendix.
   return {markdown,reading,appendix:extra.join("\n\n"),
-    referenceNotice:expected&&!reading?.sources?.length?"本版未留存可显示的结论级依据编号；正文原有的来源链接仍按原样保留。":undefined};
+    referenceNotice:!reading?.sources?.length?"本版未留存可显示的结论级依据编号；报告所列来源仍按正文显示（未核实）。":undefined};
 }

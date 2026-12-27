@@ -1,3 +1,4 @@
+import { publicInlineReportSource } from "./report-source-safety.js";
 import { verificationVideoLabel } from "../../shared/verification-media";
 import { safeVerificationAssets, verificationAssetSignature } from "./verification-media.js";
 import { ARCHIVE_URL_RE, ARCHIVE_URL_WITH_BASE_RE, archivePathURL, taskScreenshotURL, normalizeLocalArchiveURL, inlineArchiveImage } from "../../shared/markdown-archive-image.js";
@@ -251,7 +252,7 @@ function isPrecededByOddBackslashes(str, index) {
   return count % 2 === 1;
 }
 
-function extractInlineCode(text, protect) {
+function extractInlineCode(text, protect, report = false) {
   if (!text.includes("`")) return text;
   let out = "";
   let i = 0;
@@ -291,7 +292,9 @@ function extractInlineCode(text, protect) {
       code = code.slice(1, -1);
     }
     const src = inlineCodeImageURL(code);
-    out += src ? protect(imgTag(src), code) : protect(`<code>${escape(code)}</code>`, code);
+    const authored = report && !src && publicInlineReportSource(code);
+    if(authored)out+=protect(`<a href="${escape(authored.href)}" target="_blank" rel="noopener noreferrer" class="report-source report-inline-source" title="报告所列来源（未核实）：${escape(authored.href)}">报告所列来源（未核实） · ${escape(authored.host)}</a>`,code,true,true);
+    else out += src ? protect(imgTag(src), code) : protect(`<code>${escape(code)}</code>`, code);
     i = closeStart + tickLen;
   }
   return out;
@@ -362,7 +365,7 @@ function replaceMarkdownLinks(escaped, fragments, protect, report) {
       out += escaped[i++];
       continue;
     }
-    const renderedLabel = formatEmphasis(label).replace(TOKEN, (_, idx) => fragments[idx].html);
+    const renderedLabel = formatEmphasis(label).replace(TOKEN, (_, idx) => fragments[idx].reportCodeSource ? `<code>${escape(fragments[idx].plain)}</code>` : fragments[idx].html);
     out += protect(linkHtml(url, renderedLabel, report), label, true);
     i = closeParen + 1;
   }
@@ -401,11 +404,11 @@ function parseBareUrl(escapedCandidate) {
 
 export function renderInline(text, { report = false, cell = false } = {}) {
   const fragments = [];
-  const protect = (html, plain, link = false) => {
-    fragments.push({ html, plain, link });
+  const protect = (html, plain, link = false, reportCodeSource = false) => {
+    fragments.push({ html, plain, link, reportCodeSource });
     return MARK + (fragments.length - 1) + MARK;
   };
-  let source = extractInlineCode(String(text).replace(/\u0000/g, ""), protect)
+  let source = extractInlineCode(String(text).replace(/\u0000/g, ""), protect, report)
     .replace(
       /!\[([^\]\n]*)\]\([ \t]*(?:<([^<>\n]+)>|((?:\\[()\\]|[^()\s\\]|\([^()\s]*\))+))(?:[ \t]+(?:"([^"\n]*)"|'([^'\n]*)'))?[ \t]*\)/g,
       (match, alt, bracketed, bare, doubleTitle, singleTitle, offset, str) => {
