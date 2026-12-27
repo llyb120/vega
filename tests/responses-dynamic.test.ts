@@ -27,7 +27,7 @@ async function fixture(t: TestContext) {
   return { store, engine, session };
 }
 
-test("stateful employee DM keeps the Responses checkpoint across host replyToSeq and topicTaskId annotations", async t => {
+async function responsesDmFixture(t: TestContext) {
   const { store, engine } = await fixture(t), requests: any[] = [];
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -47,11 +47,42 @@ test("stateful employee DM keeps the Responses checkpoint across host replyToSeq
   await store.put("config", cfg);
   const emp = await engine.employee.for((await engine.employee.create({name:"DM"}, "owner")).id);
   const session = await emp.chat("owner");
-  for (let i = 0; i < 3; ++i) await engine.run(session.id, {role:"user", text:`hello ${i}`, topicTaskId:"topic"});
-  const replies = (await store.messages(session.id)).filter(r => r.role === "assistant");
-  assert(replies.some(r => r.replyToSeq && r.topicTaskId));
+  return { store, engine, requests, emp, session };
+}
+
+test("stateful employee DM keeps the Responses checkpoint across host replyToSeq and topicTaskId annotations", async t => {
+  const { store, engine, requests, emp, session } = await responsesDmFixture(t);
+  // Select a real authorized task, as the UI does, rather than fabricating a
+  // topic ID that no current BOT task owns.
+  const topic = (await emp.execute("", {action:"add", kind:"todo", text:"Current BOT task"})).value.id;
+  assert.equal((await emp.findTask(topic))?.creatorId, "owner");
+  for (let i = 0; i < 3; ++i) await engine.run(session.id, {role:"user", actorId:"owner", text:`hello ${i}`, topicTaskId:topic});
+  const rows = await store.messages(session.id);
+  const users = rows.filter(r => r.role === "user" && /^hello [0-2]$/.test(r.text || ""));
+  const replies = rows.filter(r => r.role === "assistant" && r.text === "done" && !r.error);
+  assert.equal(users.length, 3);
+  assert.deepEqual(replies.map(r => [r.replyToSeq, r.topicTaskId]), users.map(r => [r.seq, topic]));
   assert.deepEqual(requests.map(r => r.previous_response_id), [undefined, "r1", "r2"]);
   assert(!requests.slice(1).some(r => JSON.stringify(r.input).includes("hello 0")));
+});
+
+test("stateful employee DM strips missing and other-BOT topic annotations without losing its Responses checkpoint", async t => {
+  const { store, engine, requests, emp, session } = await responsesDmFixture(t);
+  const other = await engine.employee.for((await engine.employee.create({name:"Other DM"}, "owner")).id);
+  const foreign = (await other.execute("", {action:"add", kind:"todo", text:"Other BOT's private task"})).value.id;
+  assert.ok(await other.findTask(foreign));
+  const invalid = ["missing-topic", foreign];
+  for (const [i, topicTaskId] of invalid.entries()) {
+    assert.equal(await emp.findTask(topicTaskId), undefined);
+    await engine.run(session.id, {role:"user", actorId:"owner", text:`invalid topic ${i}`, topicTaskId});
+  }
+  const rows = await store.messages(session.id);
+  const users = rows.filter(r => r.role === "user" && /^invalid topic [01]$/.test(r.text || ""));
+  const replies = rows.filter(r => r.role === "assistant" && r.text === "done" && !r.error);
+  assert.equal(users.length, 2);
+  assert.deepEqual(replies.map(r => [r.replyToSeq, r.topicTaskId]), users.map(r => [r.seq, undefined]));
+  assert.deepEqual(requests.map(r => r.previous_response_id), [undefined, "r1"]);
+  assert(!JSON.stringify(requests[1].input).includes("invalid topic 0"));
 });
 
 test("retained runtime snapshots and notices enter token accounting exactly once", async (t) => {
