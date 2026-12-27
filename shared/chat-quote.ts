@@ -1,5 +1,5 @@
 export type ChatAuthor = { kind: "user" | "employee"; id: string; name: string };
-export type ChatQuote = { seq: number; role: string; text: string; author?: ChatAuthor; taskId?: string };
+export type ChatQuote = { seq: number; role: string; text: string; author?: ChatAuthor; taskId?: string; routeDigest?: string };
 export type ChatTaskRef = {
   id: string;
   title: string;
