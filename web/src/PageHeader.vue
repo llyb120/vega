@@ -8,9 +8,9 @@ const openNavigation = inject("openNavigation", null);
 <template>
   <header class="topbar page-header">
     <button v-if="openNavigation" type="button" class="icon page-menu" data-nav-trigger aria-label="打开导航" @click="openNavigation()"><Icon name="menu" /></button>
-    <button v-if="back" type="button" class="ghost sm page-back" @click="emit('back')"><Icon name="back" :size="16" />{{ back }}</button>
+    <button v-if="back" type="button" class="ghost sm page-back" :aria-label="back" @click="emit('back')"><Icon name="back" :size="16" /><slot name="back-label">{{ back }}</slot></button>
     <div class="page-title">
-      <h2 class="truncate">{{ title }}<slot name="title-extra"></slot></h2>
+      <h2 class="truncate"><slot name="title">{{ title }}</slot><slot name="title-extra"></slot></h2>
       <p v-if="subtitle" class="truncate">{{ subtitle }}</p>
     </div>
     <div class="actions"><slot></slot></div>

@@ -12,7 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
  */
 export async function browserFixtureResult(
   browser: string, url: string, profile: string,
-  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string } = {},
+  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string; touch?: boolean; screenshotPath?: string } = {},
 ): Promise<string> {
   const address = new URL(url);
   if (address.protocol !== "http:" || address.hostname !== "127.0.0.1")
@@ -78,6 +78,7 @@ export async function browserFixtureResult(
     const { targetId } = await call("Target.createTarget", { url: "about:blank" });
     const { sessionId } = await call("Target.attachToTarget", { targetId, flatten: true });
     await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }, sessionId);
+    if (opts.touch) await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 }, sessionId);
     const navigation = await call("Page.navigate", { url }, sessionId);
     if (navigation.errorText) throw Error(navigation.errorText);
     while (Date.now() < deadline) {
@@ -87,9 +88,13 @@ export async function browserFixtureResult(
         }, sessionId);
         const result = evaluation.result?.value;
         if (typeof result === "string" && result.trim() && result !== "pending") {
-          if (opts.screenshot && result === "PASS") {
-            const shot = await call("Page.captureScreenshot", { format:"png", captureBeyondViewport:false }, sessionId);
-            await writeFile(opts.screenshot, Buffer.from(shot.data, "base64"));
+          // The report fixture requests a passing screenshot; the toolbar also
+          // records the failing baseline for visual comparison. Keep both.
+          const paths = [opts.screenshotPath, result === "PASS" ? opts.screenshot : undefined].filter((path): path is string => Boolean(path));
+          if (paths.length) {
+            const shot = await call("Page.captureScreenshot", { format: "png", captureBeyondViewport: false }, sessionId);
+            const image = Buffer.from(shot.data, "base64");
+            for (const path of new Set(paths)) await writeFile(path, image);
           }
           return result;
         }
