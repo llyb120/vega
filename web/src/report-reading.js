@@ -1,6 +1,6 @@
 // Read-only publication projection. Only an exact version response may supply citations.
 // No tool ordering, fuzzy matching, source discovery or semantic adjudication here.
-import {isReportStatementSurface,isRichReportStatementSurface} from "../../shared/host-delivery-proof";
+import {isReportStatementSurface,isRichReportStatementSurface,reportCitationSourceAllowed} from "../../shared/host-delivery-proof";
 import {exactReportStatementUnit,plainReportStatementUnits,richReportStatementUnits,findRichReportStatement,renderMarkdown} from "./markdown.js";
 import {looksLikePrivateOrCredential} from "./report-source-safety.js";
 import {hostCoverageDisplay,hostDeliveryIssues} from "./host-coverage-display.js";
@@ -34,10 +34,9 @@ export function reportReadingModel(version,id) {
   // No operation graph supplied: this model only uses actual published result relations.
   const results=hostProofDisplay(display,issues,undefined,version.hostRequirementSources,version.hostRequirementClaims,version.hostRequirementAssertions).results;
   const rows=results.groups.flatMap(g=>g.items).filter(r=>r.claim);
-  if(s.scope==="unknown"&&s.requiredCount===0&&s.coverage?.denominator===null){
-    const known=new Set((s.facts||[]).filter(f=>!f.requirementId&&f.state!=="failed").map(f=>f.proofRef));
+  {
     for(const c of (Array.isArray(version.hostReportCitations)?version.hostReportCitations:[]).slice(0,48)){
-      if(!c||!/^r-[a-f0-9]{64}$/.test(c.claimId)||!proofRef(c.proofRef)||!known.has(c.proofRef)||!isReportStatementSurface(c.surface)||!["native_observation","tool_output"].includes(c.citationState))continue;
+      if(!c||!/^r-[a-f0-9]{64}$/.test(c.claimId)||!proofRef(c.proofRef)||!reportCitationSourceAllowed(s,c.proofRef,c.supplementary===true)||!isReportStatementSurface(c.surface)||!["native_observation","tool_output"].includes(c.citationState))continue;
       rows.push({key:c.claimId,claim:c.text,surface:c.surface,raw:c.raw,linked:true,ref:{...c,reportCitation:true},quote:c.evidenceText,premises:[]});
     }
   }

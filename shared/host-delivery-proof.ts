@@ -119,9 +119,20 @@ export function isReportStatementSurface(s:unknown):s is ReportStatementSurface 
 }
 export type HostRequirementAssertion={factId:string;claimId:string;text:string;surface:ReportStatementSurface;raw?:string;citationState:"unlinked"|"native_observation"|"tool_output";
   basedOn?:HostReportPremise[];proofRef?:string;evidenceText?:string;freshness?:"at_observation"|"current_state_unconfirmed"};
-/** Report-only provenance for an unchanged unknown requirement scope. */
+/** Report-only provenance; the signed supplementary marker permits an extra
+ * publication citation independently of fixed requirement coverage. */
 export type HostReportCitation=Omit<HostRequirementAssertion,"factId"|"citationState"|"proofRef"|"basedOn">&{
-  citationState:"native_observation"|"tool_output";proofRef:string};
+  citationState:"native_observation"|"tool_output";proofRef:string;supplementary?:true};
+/** Legacy unknown-scope snapshots remain unchanged. Extra registered-report
+ * citations must bear the new signed marker and still have a real grant. */
+export function reportCitationScopeAllowed(a:Pick<HostAcceptance,"scope"|"requiredCount"|"coverage">,supplementary=false){
+  return a.scope==="unknown"&&a.requiredCount===0&&a.coverage?.denominator===null||
+    supplementary&&(a.scope==="closed"||a.scope==="registered")&&a.requiredCount>0;
+}
+export function reportCitationSourceAllowed(a:HostAcceptance,proofRef:string,supplementary=false){
+  return reportCitationScopeAllowed(a,supplementary)&&a.facts.some(f=>f.proofRef===proofRef&&f.state!=="failed"&&
+    (!f.requirementId||supplementary&&(a.scope==="closed"||a.scope==="registered")));
+}
 export type HostRequirementAssertions={items:HostRequirementAssertion[];omitted:number};
 export type HostCausalProcessResult = {kind:"running"}|{kind:"exit";code:number};
 export type HostCausalEndpoint = {id:string} | {unavailable:true};

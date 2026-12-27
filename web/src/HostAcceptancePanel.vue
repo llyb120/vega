@@ -1,5 +1,5 @@
 <script setup vapor>
-import { isReportStatementSurface } from "../../shared/host-delivery-proof";
+import { isReportStatementSurface, reportCitationSourceAllowed } from "../../shared/host-delivery-proof";
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from "vue";
 import { deliveryVersionPath } from "./export-meta.js";
 import Icon from "./Icon.vue";
@@ -19,10 +19,9 @@ const proofView=computed(()=>hostProofDisplay(display.value,issues.value,props.v
   props.versionDetail?props.requirementSources:undefined,props.versionDetail?props.requirementClaims:undefined,props.versionDetail?props.requirementAssertions:undefined));
 const citations=computed(()=>{
   const s=status.value;
-  if(!props.versionDetail||s?.scope!=="unknown"||s.requiredCount!==0||s.coverage?.denominator!==null||!Array.isArray(props.reportCitations))return [];
-  const refs=new Set((s.facts||[]).filter(f=>!f.requirementId&&f.state!=="failed").map(f=>f.proofRef));
+  if(!props.versionDetail||!s||!Array.isArray(props.reportCitations))return [];
   return props.reportCitations.slice(0,48).filter(c=>c&&typeof c.text==="string"&&c.text.trim()&&c.text.length<=320&&
-    /^r-[a-f0-9]{64}$/.test(c.claimId)&&/^pr-[a-f0-9]{64}$/.test(c.proofRef)&&refs.has(c.proofRef)&&
+    /^r-[a-f0-9]{64}$/.test(c.claimId)&&/^pr-[a-f0-9]{64}$/.test(c.proofRef)&&reportCitationSourceAllowed(s,c.proofRef,c.supplementary===true)&&
     isReportStatementSurface(c.surface)&&["native_observation","tool_output"].includes(c.citationState));
 });
 // These are publication links, not requirement facts, verified conclusions or causal premises.
@@ -34,7 +33,7 @@ const publishedResults=computed(()=>{
       badge:output?"工具返回":"来源记录",tone:output?"warn":"normal",basis:output?"工具返回原文":"引用原文",
       limit:output?"只确认工具返回过这段内容，不代表结论已获独立验证。":"已定位引用出处，未判断其能否支持整句结论。"}]};
   });
-  return groups.length?{...proofView.value.results,groups:[...groups,...proofView.value.results.groups]}:proofView.value.results;
+  return groups.length?{...proofView.value.results,groups:status.value?.scope==="unknown"?[...groups,...proofView.value.results.groups]:[...proofView.value.results.groups,...groups]}:proofView.value.results;
 });
 const kind = computed(() => status.value?.kind === "host_gaps" ? "交付条件有缺口" : status.value?.kind === "host_partial" ? "部分成果" : "已检查交付条件");
 const claimPairing = computed(() => {
@@ -171,7 +170,7 @@ const provenance = computed(() => proofView.value.facts.filter(f => f.proofRef |
         :role="versionDetail ? 'tabpanel' : undefined" :aria-labelledby="versionDetail ? prefix + '-tab-evidence' : undefined">
       <section class="host-fact-section host-requirements" aria-label="需求与结论依据">
         <p v-if="!publishedResults.groups.length && !loadDetail" class="facts-empty">本版没有可逐项对照的结论与引文。报告中仍可能有相关回答。</p>
-        <p v-if="citations.length" class="facts-empty">以下是报告结论及其出处；需求覆盖范围未知，未进行语义复核。</p>
+        <p v-if="citations.length" class="facts-empty">{{ status?.scope==="unknown"?"以下是报告结论及其出处；需求覆盖范围未知，未进行语义复核。":"补充报告结论的出处不计入已登记的需求覆盖率；未进行语义复核。" }}</p>
         <ProofResults :results="publishedResults" :reader="reader" :version-detail="versionDetail" @trace="selectTab('graph',$event)" />
         <details v-if="proofView.unresolved.length || issues?.unnamedCount > 0 || issues?.omitted > 0" class="requirement-issues proof-unresolved">
           <summary>
