@@ -415,3 +415,329 @@ test("once managed bridge enforcement is enabled no direct open may bypass host 
   await assert.rejects(bridge.request("open",{},abort.signal,"fixture",{managedTabAdmission:true}),/fixture cancelled/);
   assert.equal(bridge.pending.size,0);
 });
+
+// Compose the two previously separate native-stage and scheduler-seat tests:
+// the genuine Employee scheduler claims two independent owners' tasks, with
+// one actual runnable seat and two actual native browser profile slots.
+// The provider and extension transport in this fixture are scripted, but
+// task dispatch, persisted call/receipt, native target opens/closes, page
+// bytes, pool, authorization, host evidence and task cleanup are the real paths.
+import {createServer} from "node:http";
+import {mkdir,writeFile} from "node:fs/promises";
+import {workerOwner} from "./worker-fixture";
+import {readDeliveryVersion,readHostProofSummary,deliveryProofSlice} from "../server/core/delivery-versions";
+
+for(const scenario of ["release","stop","both"] as const)test("actual Employee/Engine across isolated owners with one runnable task seat and full native tab pool: "+scenario,{
+  skip:!process.env.VEGA_POOL_TEST_CHROME,timeout:60000,
+},async t=>{
+  const envKeys=["VEGA_RUNTIME_TAB_ADMISSION","VEGA_SERVER_PREVIEW_TAB_LIMIT","VEGA_CLOUD_ISOLATION"] as const;
+  const prior=envKeys.map(k=>[k,process.env[k]] as const);
+  process.env.VEGA_RUNTIME_TAB_ADMISSION="1";process.env.VEGA_SERVER_PREVIEW_TAB_LIMIT="2";process.env.VEGA_CLOUD_ISOLATION="0";
+  t.after(()=>{for(const [k,v] of prior)v===undefined?delete process.env[k]:process.env[k]=v});
+  const dir=await mkdtemp(join(tmpdir(),"vega-real-scheduler-tabs-")),db=await Store.open(join(dir,"db"));
+  const ownerA="owner-a",ownerB="owner-b",markerA="A visible fixture text",markerB="B file fixture text",browserMarkerB="B browser fixture text";
+  const server=createServer((req,res)=>{res.setHeader("content-type","text/html; charset=utf-8");res.end(
+    req.url==="/a"?"<!doctype html><title>A fixture</title><main>"+markerA+"</main>":"<!doctype html><title>B fixture</title><main>"+browserMarkerB+"</main>");});
+  let cleaned=false,cleanupEngine:Engine|undefined,unblock=()=>{},sessionIds=()=>[] as string[];
+  const cleanup=async()=>{
+    if(cleaned)return;
+    cleaned=true;unblock();
+    try{
+      if(cleanupEngine){
+        cleanupEngine.employee.beginDrain();
+        for(const id of sessionIds())if(id)cleanupEngine.cancel(id);
+        await cleanupEngine.employee.waitIdle(3000);
+        await cleanupEngine.close();
+      }
+    }finally{
+      try{await db.close();}finally{
+        if(server.listening)await new Promise<void>(ok=>server.close(()=>ok()));
+        await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:50});
+      }
+    }
+  };
+  t.after(cleanup);
+  await new Promise<void>(ok=>server.listen(0,"127.0.0.1",ok));
+  const origin="http://127.0.0.1:"+(server.address() as {port:number}).port;
+  const urlA=origin+"/a",urlB=origin+"/b";
+  // Two separate actual native processes, not a fabricated page count.
+  const aCdp=await chromium(t,join(dir,"native-a"),{withoutWindow:true}),bCdp=await chromium(t,join(dir,"native-b"));
+  const pages=async(cdp:typeof aCdp)=>(await cdp("Target.getTargets")).targetInfos.filter((r:any)=>r.type==="page");
+  assert.equal((await pages(aCdp)).length,0);
+  const firstB=(await pages(bCdp))[0]?.targetId;
+  assert(firstB);
+  const secondB=(await bCdp("Target.createTarget",{url:urlB})).targetId;
+  assert.equal((await pages(bCdp)).length,2);
+  const rootBridge=new ChromeBridge(true),rootChrome=new Chrome(db,rootBridge,"");
+  t.mock.method(Catalog.prototype,"modelMetadata",async()=>({data:{},at:Date.now()}));
+  await db.put("config",{model:"p/test",scheduler:{globalSlots:1,perEmployeeSlots:1},scenes:{lightweight:["p/test"],computer:["p/test"]},
+    provider:{p:{api:"openai-completions",baseURL:"https://unused.invalid",models:{test:{modalities:{input:["text","image"]},limit:{context:128000,output:8192}}}}}});
+  const engine=cleanupEngine=await Engine.create(db,new Catalog(db,new Subscriptions(db,"")),rootChrome);
+  engine.employee.closed=true;
+  // No real provider, and no live account or external URL is consulted.
+  await workerOwner(db,ownerA);await workerOwner(db,ownerB);
+  const cwdA=join(dir,"work-a"),cwdB=join(dir,"work-b");
+  await mkdir(cwdA);await mkdir(cwdB);const localFile=join(cwdB,"record.txt");await writeFile(localFile,markerB);
+  const empA=await engine.employee.for((await engine.employee.create({name:"A fixture",cwd:cwdA},ownerA)).id);
+  const empB=await engine.employee.for((await engine.employee.create({name:"B fixture",cwd:cwdB},ownerB)).id);
+  await empA.chat(ownerA);await empB.chat(ownerB);
+  const pool=engine.browsers.tabPool!;assert(pool);
+  const profileA=engine.browserProfileKey(ownerA),profileB=engine.browserProfileKey(ownerB);
+  let aOpens=0,aCloses=0,bOpens=0,bCloses=0;
+  const physical=new Map<string,string>();
+  const makeBrowser=(name:string,profile:string,cdp:typeof aCdp)=>{
+    const bridge=new ChromeBridge(true),browser=new Chrome(db,bridge,"");
+    const tags=new Map<string,string>();
+    const tabs=async():Promise<{tag:string;active:boolean;controllable:boolean;url:string;title:string}[]> =>(await pages(cdp)).map((r:any)=>{
+      if(!tags.has(r.targetId))tags.set(r.targetId,name+"-"+(tags.size+1));
+      const tag=tags.get(r.targetId)!;physical.set(tag,r.targetId);
+      return {tag,active:true,controllable:true,url:r.url,title:r.title};
+    });
+    pool.attach(profile,{active:()=>true,inventory:async()=>(await tabs()).map(r=>r.tag)});
+    const status=bridge.status.bind(bridge);t.mock.method(bridge,"status",()=>({...status(),connected:true}));
+    const observed=async(targetId:string)=>{
+      const {sessionId}=await cdp("Target.attachToTarget",{targetId,flatten:true});
+      try{
+        for(let n=0;n<150;n++){
+          const r=await cdp("Runtime.evaluate",{expression:"({url:location.href,title:document.title,text:document.body?.innerText||'',ready:document.readyState})",returnByValue:true},sessionId);
+          const result=r.result?.value;
+          if(result?.ready==="complete"&&result.url===(name==="A"?urlA:urlB)&&result.text===(name==="A"?markerA:browserMarkerB))return {...result,viewport:[800,600],items:[]};
+          await next();
+        }
+        assert.fail("native fixture page was not observed");
+      }finally{await cdp("Target.detachFromTarget",{sessionId}).catch(()=>{});}
+    };
+    bridge.request=async(op,args:any,_sig,_client,opts)=>{
+      if(op==="status")return {connected:true};
+      if(op==="tabs")return {tabs:await tabs()};
+      if(op==="host_capacity_inventory")return {tags:(await tabs()).map(r=>r.tag)};
+      if(op==="open"){
+        assert.equal(opts?.managedTabAdmission,true,"physical send must carry host admission");
+        assert(profile===profileA||scenario==="both"&&profile===profileB,"non-browser task must never send a physical create");
+        if(name==="A")aOpens++;else bOpens++;
+        const {targetId}=await cdp("Target.createTarget",{url:args.url});
+        const view=args.viewOpts?await observed(targetId):undefined;
+        const list=await tabs();
+        assert((await pages(aCdp)).length+(await pages(bCdp)).length<=2,"cannot exceed real pool capacity");
+        return {tabTag:tags.get(targetId),tabs:list,...(view&&{view})};
+      }
+      if(op==="close_tab"){
+        const target=physical.get(String(args?.tabTag));
+        assert(target&&tags.get(target)===args.tabTag,"cross-profile close refused by fixture transport");
+        if(name==="A")aCloses++;else bCloses++;
+        await cdp("Target.closeTarget",{targetId:target});pool.changed(profile);return {tabs:await tabs()};
+      }
+      throw Error("unexpected browser operation "+op);
+    };
+    return {browser,tabs};
+  };
+  const aBrowser=makeBrowser("A",profileA,aCdp),bBrowser=makeBrowser("B",profileB,bCdp);
+  const browsers=new Map([[profileA,aBrowser.browser],[profileB,bBrowser.browser]]);
+  t.mock.method(engine.browsers,"peek",(key:string)=>browsers.get(key));
+  t.mock.method(engine.browsers,"get",async (key:string)=>{const found=browsers.get(key);assert(found,"unknown private profile");return found;});
+  // Both test profiles are already physically started and have no handoff to restore.
+  const add=async(emp:typeof empA,owner:string,text:string,cwd:string)=>
+    (await emp.execute("",{action:"add",kind:"todo",text,cwd,workKind:"general"},undefined,undefined,[],undefined,{origin:"ui",actorId:owner,auditSource:"ui_control"})).value.id as string;
+  const taskA=await add(empA,ownerA,"请使用云端浏览器读取这个本地测试页的当前可见文字："+urlA,cwdA);
+  let taskB="",aRoot="",aStage="",bRoot="",bStage="";
+  const counts={aMain:0,aExpert:0,bMain:0,bExpert:0};
+  const bInFinal=latch(),finishB=latch();
+  unblock=()=>finishB.fire();sessionIds=()=>[aStage,aRoot,bStage,bRoot];
+  const original="original-native-open";
+  const call=(id:string,name:string,args:Record<string,unknown>)=>({id,name,arguments:args});
+  const providerFailures:string[]=[];
+  engine.providers.chat=async(model,_sys,rows,_defs,_signal,_emit,thread,_key,_defer,_scope,scene)=>{
+    try{
+      const s=await db.session(thread!);
+      assert(!/audit:|delivery-(?:review|preview)/.test(scene||""));
+      if(s.taskId===taskA&&s.phaseRole==="browser_agent"){
+        aStage=s.id;
+        assert.equal(s.ownerId,ownerA);assert.equal(s.stageSource,aRoot);
+        const n=++counts.aExpert;
+        if(n===1)return {role:"assistant",model:model.selection,calls:[call(original,"browser_tabs",{action:"open",url:urlA,view:true})]};
+        assert.equal(n,2,"original browser call never generates a retry-round");
+        const result=rows.find(r=>r.role==="tool"&&r.callId===original);
+        assert(result&&!result.error&&result.text?.includes(markerA),result?.text);
+        assert(!rows.some(r=>r.text?.includes(markerB)||r.text?.includes(browserMarkerB)));
+        return {role:"assistant",model:model.selection,text:"已读取本次页面的实际可见文字："+markerA+"。"};
+      }
+      if(s.taskId===taskA&&!s.phaseRole){
+        aRoot=s.id;assert.equal(s.ownerId,ownerA);
+        const n=++counts.aMain;
+        if(n===1)return {role:"assistant",model:model.selection,calls:[call("delegate-original","delegate",{scene:"computer",task:"用云端浏览器读取指定测试页的可见文字："+urlA,scope:"a-page",target:"cloud"})]};
+        assert.equal(n,2,"parking must not make a parent poll the model");
+        const result=(await db.messages(aStage)).find(r=>r.role==="tool"&&r.callId===original);
+        assert(result&&!result.error&&result.text?.includes(markerA));
+        const ref=aStage+"#"+result.seq;
+        assert(rows.some(r=>r.phaseWork?.stage===aStage&&r.text?.includes(markerA)),"parent receives the actual stage result");
+        return {role:"assistant",model:model.selection,calls:[call("done-A","task_complete",{summary:"本次页面显示 "+markerA+"。",evidence:"读取本次浏览器原始记录。",deliverableRefs:[],coverage:[{id:"page-visible",claim:"本次页面显示 "+markerA+"。",ref,evidence:markerA}]})]};
+      }
+      if(scenario==="both"&&s.taskId===taskB&&s.phaseRole==="browser_agent"){
+        bStage=s.id;
+        assert.equal(s.ownerId,ownerB);assert.equal(s.stageSource,bRoot);
+        const n=++counts.bExpert;
+        // Deliberately reuse the same provider call ID in both owners' independent sessions.
+        if(n===1)return {role:"assistant",model:model.selection,calls:[call(original,"browser_tabs",{action:"open",url:urlB,view:true})]};
+        assert.equal(n,2);
+        const result=rows.find(r=>r.role==="tool"&&r.callId===original);
+        assert(result&&!result.error&&result.text?.includes(browserMarkerB),result?.text);
+        assert(!rows.some(r=>r.text?.includes(markerA)||r.text?.includes(urlA)));
+        return {role:"assistant",model:model.selection,text:"已读取独立浏览器页面的文字："+browserMarkerB+"。"};
+      }
+      if(s.taskId===taskB&&!s.phaseRole){
+        bRoot=s.id;assert.equal(s.ownerId,ownerB);
+        const n=++counts.bMain;
+        assert(!rows.some(r=>r.text?.includes(markerA)||r.text?.includes(urlA)),"independent owner must not inherit A's context");
+        if(scenario==="both"){
+          if(n===1)return {role:"assistant",model:model.selection,calls:[call("delegate-original","delegate",{scene:"computer",task:"打开指定测试页面并读取文字："+urlB,scope:"b-page",target:"cloud"})]};
+          assert.equal(n,2);
+          const r=(await db.messages(bStage)).find(row=>row.role==="tool"&&row.callId===original);
+          assert(r&&!r.error&&r.text?.includes(browserMarkerB));
+          assert(rows.some(row=>row.phaseWork?.stage===bStage&&row.text?.includes(browserMarkerB)));
+          return {role:"assistant",model:model.selection,calls:[call("done-B","task_complete",{summary:"独立页面显示 "+browserMarkerB+"。",evidence:"依据本次浏览器原始记录。",deliverableRefs:[],coverage:[{id:"page-visible",claim:"独立页面显示 "+browserMarkerB+"。",ref:bStage+"#"+r.seq,evidence:browserMarkerB}]})]};
+        }
+        if(n===1)return {role:"assistant",model:model.selection,calls:[call("read-B","read",{path:localFile})]};
+        assert.equal(n,2);
+        const r=rows.find(r=>r.role==="tool"&&r.callId==="read-B");
+        assert(r&&!r.error&&r.text?.includes(markerB));
+        bInFinal.fire();await finishB.wait;
+        return {role:"assistant",model:model.selection,calls:[call("done-B","task_complete",{summary:"独立文件记录 "+markerB+"。",evidence:"依据 main#"+r.seq+" 当前文件回执。",deliverableRefs:[]})]};
+      }
+      throw Error("unexpected provider context "+JSON.stringify([s.taskId,s.phaseRole,scene]));
+    }catch(e){providerFailures.push(String(e));throw e;}
+  };
+  const until=async(p:()=>Promise<boolean>,description:string)=>{
+    const limit=Date.now()+10000;
+    while(Date.now()<limit){if(await p())return;await next();}
+    const a=await empA.findTask(taskA),b=taskB&&await empB.findTask(taskB);
+    assert.fail(description+"; "+JSON.stringify({counts,providerFailures,a:[a?.status,a?.result,a?.waiting],b:b&&[b.status,b.result,b.waiting],
+      busyA:empA.busy.get(taskA)?.session,tabParked:!!empA.busy.get(taskA)?.tabParked,occupied:engine.employee.occupiedTotal()}));
+  };
+  try{
+    await engine.employee.start();
+    await until(async()=>!!aStage&&(await db.get<any>(pool.storageKey,{requests:[]})).requests.some((r:any)=>r.state==="queued")&&!!empA.busy.get(taskA)?.tabParked,
+      "actual task and stage must lend their runnable seat while the physical create is still unsent");
+    assert.equal(engine.employee.occupiedTotal(),0);assert.equal(engine.employee.busyTotal(),1);
+    assert.deepEqual(counts,{aMain:1,aExpert:1,bMain:0,bExpert:0});assert.equal(aOpens,0);assert.equal((await pages(aCdp)).length,0);assert.equal((await pages(bCdp)).length,2);
+    assert.equal((await db.messages(aStage)).filter(r=>r.role==="tool"&&r.callId===original).length,0,"waiting is not a tool or evidence receipt");
+    assert.equal((await empA.findTask(taskA))?.hostAcceptance,undefined);
+    const originalRoot=aRoot,originalStage=aStage,originalEntry=empA.busy.get(taskA);
+    taskB=await add(empB,ownerB,scenario==="both"?"请使用云端浏览器读取本地测试页的当前可见文字："+urlB:"读取这份本地记录并说明内容："+localFile,cwdB);
+    if(scenario==="both"){
+      await until(async()=>!!bStage&&!!empB.busy.get(taskB)?.tabParked&&
+        (await db.get<any>(pool.storageKey,{requests:[]})).requests.filter((r:any)=>r.state==="queued").length===2,
+        "both isolated owners must keep their own unsent original call and both lend their browser-blocked task seats");
+      assert.equal(engine.employee.occupiedTotal(),0);assert.equal(engine.employee.busyTotal(),2);
+      assert.deepEqual(counts,{aMain:1,aExpert:1,bMain:1,bExpert:1});
+      assert.equal(aOpens+bOpens,0);
+      for(const stage of [originalStage,bStage])assert(!(await db.messages(stage)).some(r=>r.role==="tool"&&r.callId===original));
+      assert.equal((await empB.findTask(taskB))?.hostAcceptance,undefined);
+      await bCdp("Target.closeTarget",{targetId:secondB});pool.changed(profileB);
+      await until(async()=>(await empA.findTask(taskA))?.status==="done"&&(await empB.findTask(taskB))?.status==="done",
+        "both original owners' browser work must resume and finish without re-dispatch");
+      assert.deepEqual(counts,{aMain:2,aExpert:2,bMain:2,bExpert:2});
+      assert.equal(aOpens,1);assert.equal(bOpens,1);
+      for(const [emp,id,root,stage,marker,owner,outsider] of [
+        [empA,taskA,originalRoot,originalStage,markerA,ownerA,ownerB],
+        [empB,taskB,bRoot,bStage,browserMarkerB,ownerB,ownerA],
+      ] as const){
+        const rows=await db.messages(stage),receipt=rows.filter(r=>r.role==="tool"&&r.callId===original);
+        assert.equal(receipt.length,1);assert(!receipt[0]!.error&&receipt[0]!.text?.includes(marker));
+        assert.equal(rows.filter(r=>r.role==="assistant"&&r.calls?.some(c=>c.id===original)).length,1);
+        assert.equal((await db.sessionsByStageSource(root)).length,1);
+        assert.equal((await db.messages(root)).filter(r=>r.role==="user"&&r.phaseWork?.stage===stage).length,1);
+        const task=(await emp.findTask(id))!,v=task.deliveryVersions!.at(-1)!;
+        const proof=await readHostProofSummary(db,emp.employeeId,task,v.id,owner);
+        assert(proof);const sources=proof.sources.filter(s=>s.session===stage&&s.seq===receipt[0]!.seq);
+        assert.equal(sources.length,1);
+        const detail=await readDeliveryVersion(db,emp.employeeId,task,v.id);
+        assert(detail&&"text" in detail);
+        const c=detail.hostReportCitations?.find(x=>x.proofRef===sources[0]!.proofRef);assert(c);
+        const page=await deliveryProofSlice(db,emp.employeeId,task,v.id,c.proofRef,0,owner,async()=>true);
+        assert(page&&"result" in page&&page.reportCitationExcerpts?.some(x=>x.claimId===c.claimId&&x.text===marker));
+        assert.equal(await deliveryProofSlice(db,emp.employeeId,task,v.id,sources[0]!.proofRef,0,outsider,async()=>true),undefined);
+      }
+      await until(async()=>(await pages(aCdp)).length===0&&(await pages(bCdp)).length===1,"physical per-task tabs must be cleaned up");
+      assert.equal(aCloses,1);assert.equal(bCloses,1);
+      assert.equal((await pages(bCdp))[0]?.targetId,firstB);
+      assert(await engine.employee.waitIdle(5000));assert.equal(engine.employee.occupiedTotal(),0);
+      assert.deepEqual(providerFailures,[]);
+      return;
+    }
+    await until(async()=>counts.bMain===2&&!!bRoot,"independent owner must be scheduled while A is parked");
+    await bInFinal.wait;
+    assert.equal(engine.employee.occupiedTotal(),1);assert.equal(engine.employee.busyTotal(),2);
+    assert.equal(empA.busy.get(taskA),originalEntry);
+    if(scenario==="stop"){
+      await empA.control({action:"stop",id:taskA},undefined,true,undefined,{source:"ui_control",actorId:ownerA,actorName:"A fixture"});
+      await until(async()=>!empA.busy.has(taskA)&&(await empA.findTask(taskA))?.status==="stopped","stop must revoke the parked task");
+    }
+    await bCdp("Target.closeTarget",{targetId:secondB});pool.changed(profileB);
+    await until(async()=>(await pages(bCdp)).length===1,"a real physical close must be confirmed");
+    // Wait for the actual reacquisition request, not a lucky fixed delay:
+    // physical space exists now, but B still owns the sole runnable seat.
+    if(scenario==="release")
+      await until(async()=>((empA as any).tabResumeQueue as Map<symbol,unknown>).size===1,
+        "A must have actually requested its original runnable seat again");
+    else
+      await until(async()=>!(await db.get<any>(pool.storageKey,{requests:[]})).requests.some((r:any)=>r.state==="queued"||r.state==="sending"),
+        "cancelled unsent call must not remain runnable after physical release");
+    assert.equal(engine.employee.occupiedTotal(),1);
+    assert.equal(aOpens,0);assert.deepEqual(counts,{aMain:1,aExpert:1,bMain:2,bExpert:0});
+    finishB.fire();
+    await until(async()=>(await empB.findTask(taskB))?.status==="done","B's actual file result must be delivered");
+    if(scenario==="release"){
+      await until(async()=>(await empA.findTask(taskA))?.status==="done","the same original A task must reacquire and finish");
+      assert.equal(aOpens,1);assert.deepEqual(counts,{aMain:2,aExpert:2,bMain:2,bExpert:0});
+      const stageRows=await db.messages(originalStage);
+      const receipts=stageRows.filter(r=>r.role==="tool"&&r.callId===original);
+      assert.equal(receipts.length,1);assert(!receipts[0]!.error);assert(receipts[0]!.text?.includes(markerA));
+      assert.equal(stageRows.filter(r=>r.role==="assistant"&&r.calls?.some(c=>c.id===original)).length,1);
+      assert.equal((await db.sessionsByStageSource(originalRoot)).length,1);
+      assert.equal((await db.messages(originalRoot)).filter(r=>r.role==="user"&&r.phaseWork?.stage===originalStage).length,1);
+      const task=(await empA.findTask(taskA))!,v=task.deliveryVersions!.at(-1)!;
+      const p=await readHostProofSummary(db,empA.employeeId,task,v.id,ownerA);
+      assert(p);assert.equal(p.sources.filter(s=>s.session===originalStage&&s.seq===receipts[0]!.seq).length,1,"only actual original evidence may enter publication");
+      const d=await readDeliveryVersion(db,empA.employeeId,task,v.id);
+      assert(d&&"text" in d&&d.text.includes(markerA)&&!d.text.includes(markerB));
+      const source=p.sources.find(s=>s.session===originalStage&&s.seq===receipts[0]!.seq);
+      assert(source);
+      const c=d.hostReportCitations?.find(c=>c.proofRef===source.proofRef);
+      assert(c,"the final report has the actual native source citation");
+      const page=await deliveryProofSlice(db,empA.employeeId,task,v.id,source.proofRef,0,ownerA,async()=>true);
+      assert(page&&"result" in page&&page.reportCitationExcerpts?.some(x=>x.claimId===c.claimId&&x.text===markerA));
+      assert.equal(await deliveryProofSlice(db,empA.employeeId,task,v.id,source.proofRef,0,ownerB,async()=>true),undefined);
+      await until(async()=>(await pages(aCdp)).length===0,"normal task/phase cleanup must physically release owned A tab");
+      assert.equal(aCloses,1);
+    }else{
+      assert.equal(aOpens,0,"cancelled original never creates after release");
+      const stageRows=await db.messages(originalStage);
+      assert(!stageRows.some(r=>r.role==="tool"&&r.callId===original&&!r.error),"cancelled/unsent is not evidence");
+      const stopped=await empA.findTask(taskA);
+      assert.equal(stopped?.status,"stopped");assert.equal(stopped?.hostAcceptance,undefined);
+      assert.equal(stopped?.deliveryVersions?.length||0,0);
+    }
+    assert(await engine.employee.waitIdle(5000));
+    assert.equal(engine.employee.occupiedTotal(),0);assert.equal(engine.employee.busyTotal(),0);
+    assert.equal(bOpens,0);assert.equal(bCloses,0);assert.equal((await pages(bCdp)).length,1);
+    assert.equal((await pages(bCdp))[0]?.targetId,firstB,"other owner's existing page must not be closed or replaced");
+    assert.deepEqual(providerFailures,[]);
+  }finally{await cleanup();}
+});
+
+test("default-off Engine has no managed tab admission or native profile startup reservation",async()=>{
+  const keys=["VEGA_SERVER_PREVIEW_TAB_LIMIT","VEGA_RUNTIME_TAB_ADMISSION"] as const,old=keys.map(k=>[k,process.env[k]] as const);
+  for(const k of keys)delete process.env[k];
+  const store=await Store.open(":memory:");
+  let engine:Engine|undefined;
+  try{
+    engine=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(true),""));
+    engine.employee.closed=true;
+    assert.equal(engine.browsers.tabPool,undefined);
+    const s=await store.newSession({ownerId:"default-off-fixture",taskId:"unstarted",employeeId:"default",cwd:process.cwd()});
+    assert.equal(engine.managedOwnerBrowser(s),false);
+    assert.equal(engine.browsers.entries.size,0);
+  }finally{
+    try{await engine?.close();}finally{await store.close();for(const [k,v] of old)v===undefined?delete process.env[k]:process.env[k]=v;}
+  }
+});
