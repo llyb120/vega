@@ -134,7 +134,7 @@ test("real HTTP cookie/CSRF and instance team user scope for preview, publish, i
         const w=await app.auth.add({username:"writer-"+width,role:"operator",password});await app.auth.add({username:"reader-"+width,role:"viewer",password});
         const r={id:"work",title:"报告规范",enabled:true,content:"approved-active-"+width};
         await savePrincipleItems(app.store,w.id,[r]);await savePrincipleItems(app.store,w.id,[{...r,content:"old-private-"+width}]);
-        assert.equal(await browserFixtureResult(process.env.VEGA_CHROME_PATH||"google-chrome",url+"/fixture",join(dir,"chrome-"+width),{width,height:900,touch:width===320,timeoutMs:45000}),"PASS",width+"px");
+        assert.equal(await browserFixtureResult(process.env.VEGA_CHROME_PATH||"google-chrome",url+"/fixture",join(dir,"chrome-"+width),{width,height:900,touch:width===320,timeoutMs:45000,allowPopups:true}),"PASS",width+"px");
       }
     }finally{await vite.close();process.env.VEGA_PUBLIC_URL=origin;}
   }

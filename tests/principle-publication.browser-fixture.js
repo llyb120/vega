@@ -50,6 +50,8 @@ try{
   removeEventListener("message",onReady);
   tab.postMessage({kind:"fixture-start",csrf},location.origin);
   await wait(()=>tab.document.querySelector("#result")?.textContent==="READY","second tab independently loaded settings");
+  check(tab!==window && tab.top===tab && tab.opener===window && tab.document!==document,
+    "B must be a genuine distinct top-level tab sharing A's login session");
   const secondRoot=tab.document.querySelector("#app");
   await click("预览并发布");check(root.textContent.includes("本 Vega 实例所有已登录成员"),"audience");
   check(root.querySelector(".wp-confirm").textContent.includes("approved-active-"+width),"active revision preview");
