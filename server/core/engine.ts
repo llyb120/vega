@@ -1,3 +1,4 @@
+import {OPEN as OPEN_DM_ROUTE,InvalidDmRouteGroup,candidateBatch,captureRoute,checkRoute,closeRoute,routeForRecovery} from "./dm-route-manifest";
 import { captureCompletionReport } from "./completion-report-source";
 import { modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { activeAdaptiveQuery, AdaptiveQueryHints, ADAPTIVE_START, type AdaptiveScope, queryGoal, activeProgressiveQuery, supportsProgressiveQuery, queryAuthority, queryNotice, queryEffort, queryFrame, QUERY_SOFT_CHECK } from "./progressive-query";
@@ -42,7 +43,7 @@ import { MCP } from "./mcp";
 import { createMcpOAuthRuntime, McpOAuthManager } from "./mcp-oauth";
 import { archivedResult, compactPhaseResult, governToolText, refName, TOOL_OUTPUT_CONTEXT_MAX_BYTES, POLARIS_OUTPUT_MAX_BYTES } from "./history";
 import { polarisThinkingOffModel } from "./polaris";
-import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
+import { CHROME_TOOLS, STANDALONE_TOOLS, checkArgs, toInternal } from "./public-tools";
 import { ALIGNMENT_GUIDE, alignmentEnabled, alignmentNotice, originalRequest, supportsAlignment } from "./requirement-alignment";
 import { removeEmployeePreviews, type PreviewRef } from "./previews";
 import type { FileRef } from "./attachments";
@@ -83,7 +84,7 @@ import {
 } from "./employee-copy";
 import { Chrome } from "./chrome";
 import { Catalog } from "./catalog";
-import { Providers, ProviderError, type Emit } from "./provider";
+import { Providers, ProviderError, type Emit, type Tool } from "./provider";
 import { TokenBudgetGuard, isTokenBudgetTrippedError } from "./token-budget";
 import {
   isInvalidImageError,
@@ -2451,7 +2452,21 @@ export class Engine {
       }
       return lastReceipt;
   }
-  async recoverPending(session: string, reason?: "stopped" | "error" | "restart", detail?: string, settleChildren = true) {
+  // Only an already-committed owner grant for exact local task enqueue can
+  // resume. Normal GETs, explicit stop, new input and external tools never do.
+  private dmRouteRestore?:Promise<void>;
+  restoreDmRoutes() {
+    return this.dmRouteRestore??=this.restoreOpenDmRoutes().finally(()=>{this.dmRouteRestore=undefined;});
+  }
+  private async restoreOpenDmRoutes() {
+    for(const open of await this.store.objects<{sid:string;batch:number}>(OPEN_DM_ROUTE)) {
+      if(this.active.has(open.sid))continue;
+      const session=await this.store.session(open.sid).catch(()=>undefined);
+      if(session?.turnInProgress)await this.settleInterruptedSession(open.sid,"restart");
+      else await this.store.transaction(()=>closeRoute(this.store,open.sid,open.batch));
+    }
+  }
+  async recoverPending(session: string, reason?: "stopped" | "error" | "restart", detail?: string, settleChildren = true, restoreLocalRoutes=false) {
     const rows = sinceNewSession((await this.store.sharedMessages(session)).rows as Message[]),
       pending = new Map<string, { call: Call; seq: number; multiPhase: boolean }>();
     for (const m of rows) {
@@ -2465,6 +2480,29 @@ export class Engine {
     const claimedStages = new Set<string>();
     const redact = this.redactors.get(session) || new Redactor();
     for (const { call: c, seq, multiPhase } of pending.values()) {
+      if(restoreLocalRoutes && reason==="restart" && c.name==="employee_task_create") {
+        const binding=await routeForRecovery(this.store,session,seq,c);
+        if(binding){
+          try {
+            const checked=await checkRoute(this.store,binding,c);
+            let id=checked.i.result?.task;
+            if(!id){
+              assert(!checked.i.entered && !checked.i.disposition,"Already entered with unknown result: do not replay");
+              const config=await this.config(checked.s), model=await this.catalog.resolve(config,checked.s.model);
+              const tools=await Tools.create(this,checked.s,config,new AbortController().signal,()=>{});
+              try {
+                tools.dmRoutes=new Map([[c.id,binding]]);
+                const out=await tools.execute(c,model);
+                assert(!out.error && out.value?.id,"local enqueue did not commit");
+              } finally { await tools.close(); }
+              id=(await checkRoute(this.store,binding,c)).i.result?.task;
+            }
+            assert(id,"missing local dispatch receipt");
+            await this.store.append(session,{role:"tool",name:c.name,callId:c.id,text:JSON.stringify({id,recovered:true})});
+            continue;
+          }catch{ /* never replay an unknown effect or expired authorization */ }
+        }
+      }
       if (isPhaseName(c.name)) {
         const specialist = c.name as PhaseRole;
         const resumeId = typeof c.arguments?.resumePhase === "string" ? c.arguments.resumePhase.trim() : "";
@@ -2545,6 +2583,10 @@ export class Engine {
         text: "Interrupted before result was saved. It may have executed. Inspect actual state; do NOT replay automatically.",
       });
     }
+    if(pending.size || reason){
+      const open=await this.store.object<{batch:number}>(OPEN_DM_ROUTE,session);
+      if(open)await this.store.transaction(()=>closeRoute(this.store,session,open.batch));
+    }
     if (settleChildren) {
       const parentSession = await this.store.session(session).catch(() => undefined);
       if (parentSession && !parentSession.phaseRole) {
@@ -2569,7 +2611,7 @@ export class Engine {
     if (!key || this.active.has(key)) return;
     const session = await this.store.session(key).catch(() => undefined);
     if (!session) return;
-    await this.recoverPending(key, session.turnInProgress ? reason : undefined, detail, !session.phaseRole);
+    await this.recoverPending(key, session.turnInProgress ? reason : undefined, detail, !session.phaseRole, reason==="restart");
     if (session.turnInProgress) {
       session.turnInProgress = false;
       await this.store.saveSession(session);
@@ -3980,7 +4022,7 @@ export class Engine {
 
         // Steer that arrived during compact/prep: inject before the next model request.
         if (state.steer.length) continue;
-        let reply: Message | undefined, offered = new Set<string>();
+        let reply: Message | undefined, offered = new Set<string>(), offeredCreate:Tool|undefined;
         const modelStarted = session.asyncCoordinator ? Date.now() : 0;
         const MAX_EMPTY_RETRIES = 2;
         let modelEmptyRetries = 0,
@@ -4092,6 +4134,7 @@ export class Engine {
             if (session.employeeId && primary && failed.has(primary) && model.selection !== primary)
               session.hotFallback = { scene: session.scene!, primary, model: model.selection, until: Date.now() + 15 * 60_000 };
             offered = names;
+            offeredCreate=definitions.find(d=>d.name==="employee_task_create");
             break;
           } catch (e: any) {
             control.signal.throwIfAborted();
@@ -4403,7 +4446,7 @@ export class Engine {
           const sticker = reaction && topicStillDone && dmActor && employeeProfile && !state.steer.length
             ? await reserveChatSticker(this.store, employeeProfile.id, dmActor, employeeProfile.avatar, reaction, Date.now(), { session: key, seq: dmTurnUserSeq })
             : undefined;
-          return this.store.append(key, {
+          const saved=await this.store.append(key, {
             ...redactMessage(replyWithoutDiag, redact),
             ...(sticker ? { sticker } : {}),
             ...(bubbleParts ? { bubbleParts } : {}),
@@ -4414,6 +4457,19 @@ export class Engine {
             ...(dmReplyToSeq ? { replyToSeq: dmReplyToSeq } : {}),
             ...(dmTopicTaskId ? { topicTaskId: dmTopicTaskId } : {}),
           });
+          tools!.dmRoutes=undefined;
+          tools!.dmRouteBatchError=undefined;
+          if(isEmployeeDm && dmHumanSeq===dmTurnUserSeq && dmHumanSeq && !state.steer.length &&
+            !tools!.rsiMode && offeredCreate && candidateBatch(reply.calls))try{
+              const context=await tools!.toolContext(true);
+              tools!.dmRoutes=await captureRoute(this.store,session!,dmHumanSeq,saved,reply.calls!, (call,index)=>{
+                const args=checkArgs(offeredCreate!.parameters,call.arguments);
+                dependencies(call.arguments._after,index);
+                toInternal(call.name,args,context);
+                return args;
+              },historyGeneration);
+            }catch(err){if(err instanceof InvalidDmRouteGroup)tools!.dmRouteBatchError=err.message;else throw err;}
+          return saved;
         });
         if (!savedReply) {
           if (await refreshDm()) continue;
@@ -4739,6 +4795,7 @@ export class Engine {
         const {stop, citationBoundarySeq} = await this.appendOutcomes(key, calls, outcomes, emit, redact, settled, phaseMeta, session,
           { generation: historyGeneration }, !!citationFrame && lastCitationFrame!==citationFrame &&
             !codingGate?.isCurrentCodingTask(assigned));
+        if(tools.dmRoutes)await this.store.transaction(()=>closeRoute(this.store,key,savedReply.seq!));
         if (!await tools.context.retirementUnchanged(historyGeneration)) {
           if (await refreshDm()) continue;
           throw Error("任务上下文已清理，保留已发生操作的原始回执；不会重放");
@@ -6632,6 +6689,10 @@ export class Engine {
     abortPhases?: (error: unknown) => void,
     guardTaskHistory?: () => Promise<void>,
   ): Promise<Outcome[]> {
+    if(tools.dmRouteBatchError){
+      const error=tools.dmRouteBatchError;
+      return calls.map(()=>({value:{error},text:error,error:true}));
+    }
     const output: Outcome[] = new Array(calls.length);
     const denied = (name: string): Outcome => {
       if (name === "browser_agent" && !sceneModels(tools.config, "computer").length) {

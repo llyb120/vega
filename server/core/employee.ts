@@ -1,3 +1,4 @@
+import {checkRoute,commitRoute,type RouteBinding} from "./dm-route-manifest";
 import { indexMatterStep, indexMatterIntent, indexMatterReport } from "./matter-outcomes";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
 import { markHostDeliveryTail } from "../../shared/delivery-receipt-marker";
@@ -5291,6 +5292,7 @@ export class Employee {
       routing?: Task["routing"];
       /** Host-validated current user turn; never accepted from model arguments. */
       matterContext?: MatterContext;
+      dmRoute?:RouteBinding;
       dmSource?: { session: string; seq: number; correction?: number; split?: boolean; itemKey?: string };
       artifactSourceIds?: string[];
       hostDeliveryGate?: HostDeliveryGate;
@@ -6532,6 +6534,15 @@ export class Employee {
                 assert(["follow_up", "retry", "fork", "subtask"].includes(relation!), "Invalid relation");
               }
               const dm = execOpts?.dmSource;
+              if(execOpts?.dmRoute){
+                const {m,i,src,call}=await checkRoute(this.store,execOpts.dmRoute);
+                assert(!t && !targetGroup && !a.parentTaskId && !a.key && !execOpts.group && !a.nextAt && a.kind==="todo" &&
+                  dm?.split && !dm.correction && dm.itemKey===src.text.slice(i.start,i.end) && content===call.arguments.instructions.trim() &&
+                  m.sid===dm.session && m.source===dm.seq && m.actor===execOpts.actorId && m.owner===s.ownerId &&
+                  m.employee===this.employeeId && !s.sleeping && !s.rsiEnabled && s.chatSession===dm.session,
+                  "本项仅能按原私聊请求派给当前事项。");
+                if(i.result)return {id:i.result.task,exists:true,matterId:i.result.matter};
+              }
               // Check and insert under the same employee update. A routed single
               // request (including corrections) still has exactly one receipt.
               // Split keys never become business keys shared with earlier turns.
@@ -6539,9 +6550,14 @@ export class Employee {
               if (dm && dmDispatch) {
                 const prior = s.tasks.filter(item => !item.group && taskCreator(item, s.ownerId) === execOpts.actorId &&
                   item.chatSource?.session === dm.session && dmSourceSeq(item) === dm.seq);
-                const existing = prior.find(item => dmDispatch.itemKey && item.dmDispatch?.itemKey === dmDispatch.itemKey)
-                  ?? prior.find(item => item.dmDispatch?.body === dmDispatch.body)
-                  ?? (execOpts.routing && prior.find(item => item.routing && !item.dmDispatch?.split));
+                const itemMatch=prior.find(item => dmDispatch.itemKey && item.dmDispatch?.itemKey === dmDispatch.itemKey);
+                const existing = itemMatch ?? (!execOpts.dmRoute && (prior.find(item => item.dmDispatch?.body === dmDispatch.body)
+                  ?? (execOpts.routing && prior.find(item => item.routing && !item.dmDispatch?.split))));
+                if(existing && execOpts.dmRoute) {
+                  assert(existing.dmDispatch?.body===dmDispatch.body && !existing.parentId && !existing.group && existing.matterId,
+                    "原消息中的这项已派出，但执行依据并不相同；未重复执行。");
+                  await commitRoute(this.store,execOpts.dmRoute,existing.id,existing.matterId);
+                }
                 if (existing) return {id:existing.id, exists:true, status:existing.status, next:"本项已创建任务，未重复执行。"};
                 assert(!(execOpts.routing && !dm.split && prior.some(item => item.dmDispatch?.split)),
                   "这条消息已有独立任务。请按原 requestItem 核对本项，不要重复派单。");
@@ -6677,6 +6693,7 @@ export class Employee {
               const matterTarget=matterContext?.attachTaskId&&matterContext.attachTaskId===a.parentTaskId
                 ? s.tasks.find(item=>item.id===matterContext.attachTaskId):undefined;
               await matterForNewTask(this.store,this.employeeId,s.ownerId,task,matterContext,matterTarget);
+              if(execOpts?.dmRoute)await commitRoute(this.store,execOpts.dmRoute,task.id,task.matterId);
               s.tasks.push(task);
               return {
                 id: task.id,

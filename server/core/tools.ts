@@ -1,3 +1,4 @@
+import {enterRoute,type RouteBinding} from "./dm-route-manifest";
 import { supportsProgressiveQuery, type AdaptiveObservation } from "./progressive-query";
 import { scopedFramePhase } from "./frame-evidence";
 import { planGapContinuation, type GapList } from "./review-gaps";
@@ -572,6 +573,8 @@ const RSI_SCAN_TOOLS = new Set([
 ]);
 
 export class Tools {
+  dmRoutes?:Map<string,RouteBinding>;
+  dmRouteBatchError?:string;
   rsiMode?: "chat" | "scan" | "work";
   /** Host check, also inherited by phases without exposing new tools. */
   rsiGuard?: () => Promise<void>;
@@ -2011,6 +2014,9 @@ export class Tools {
     }
   }
   private async executeInner(call: Call, model: Model): Promise<Outcome> {
+    if(this.dmRouteBatchError)throw Error(this.dmRouteBatchError);
+    const route=this.dmRoutes?.get(call.id);
+    if(route)await enterRoute(this.engine.store,route,call);
     if (this.rsiGuard) await this.rsiGuard();
     if (this.rsiMode === "scan") assert(RSI_SCAN_TOOLS.has(call.name), "RSI 巡查只核对来源和派单");
     if(this.gapReviewOnly) assert(GAP_REVIEW_TOOLS.has(call.name) &&
@@ -3744,6 +3750,7 @@ export class Tools {
       preview,
       {
         origin: execOrigin,
+        ...(hostCallId && this.dmRoutes?.has(hostCallId) && {dmRoute:this.dmRoutes.get(hostCallId)!}),
         ...(matterContext&&{matterContext}),
         taskTag: original?.taskTag ?? source?.taskTag,
         ...((routing || dmLaunch) && source?.seq && {routing, dmSource:{

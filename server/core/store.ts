@@ -1430,6 +1430,8 @@ export class Store {
       await this.deleteDynamicPrompts(s.id);
       await this.run("DELETE FROM objects WHERE kind IN (?,?,?,?,?) OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + s.id, "flow-review:" + s.id, "flow-audit:" + s.id, "flow-audit-input:" + s.id, "flow-audit-input-chunk:" + s.id, s.id);
       await this.run("DELETE FROM objects WHERE kind IN (?,?,?)","review-evidence-source:"+s.id,"review-evidence-chunk:"+s.id,"review-evidence-checkpoint:"+s.id);
+      await this.removeKind("dm-route-manifest-v1:"+s.id);
+      await this.remove("dm-route-open-v1",s.id);
       await this.remove(MSG_UPDATES_KIND, s.id);
       await this.run("DELETE FROM objects WHERE kind=?", "vega-control-undo:" + s.id);
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
@@ -1456,6 +1458,8 @@ export class Store {
       await this.remove("context-state", key);
       await this.run("DELETE FROM objects WHERE kind IN (?,?,?,?,?) OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + key, "flow-review:" + key, "flow-audit:" + key, "flow-audit-input:" + key, "flow-audit-input-chunk:" + key, key);
       await this.run("DELETE FROM objects WHERE kind IN (?,?,?)","review-evidence-source:"+key,"review-evidence-chunk:"+key,"review-evidence-checkpoint:"+key);
+      await this.removeKind("dm-route-manifest-v1:"+key);
+      await this.remove("dm-route-open-v1",key);
       await this.remove(MSG_UPDATES_KIND, key);
       if (existing.phaseRole) await this.remove(TASK_BRIEF_KIND, key);
       if ((existing.asyncCoordinator || existing.codingAdvisersV1) && !existing.phaseRole) await this.remove("task-advisors", key);
@@ -2056,6 +2060,14 @@ export class Store {
     return this.all(`SELECT seq,${role} AS role,SUBSTR(${this.json("$.model")},1,129) AS model,SUBSTR(${text},1,?) AS text
       FROM messages WHERE session=? AND seq>=? AND seq<? AND ${role} IN ('user','assistant')
       AND ${this.json("$.runtime")} IS NULL ORDER BY seq LIMIT ?`, chars + 1, session, start, end, limit + 1);
+  }
+  // Restrict to the tiny source suffix using the session+seq index. A fresh
+  // context, abort or replacement proposal invalidates a pending DM route.
+  async invalidDmRouteSuffix(sid:string,source:number,batch:number){
+    return !!await this.one(`SELECT 1 AS ok FROM messages WHERE session=? AND seq>? AND
+      (${this.json("$.newSession") }=? OR ${this.json("$.runtime")}='turn_aborted' OR
+       (seq>? AND ${this.json("$.role")}='assistant' AND ${this.jsonLength("$.calls")}>0)) LIMIT 1`,
+      sid,source,this.db.dialect==="sqlite"?1:"true",batch);
   }
   /** Newest message of a session, optionally only an assistant message or one with images. */
   async lastMessage(key: string, only?: "assistant" | "user" | "images"): Promise<Message | undefined> {
