@@ -55,7 +55,7 @@ async function choose(id){
     await change("first");await wait(()=>entries().find(e=>e.textContent.includes("首个新事项")),"first matter not automatically listed after SSE");
     check(directoryVisible()&&!detailVisible(),"mobile first page must remain a directory");
     await choose(entries().find(e=>e.textContent.includes("首个新事项")).dataset.matterId);
-    button(panel(),"意图").click();await wait(()=>contents().includes("最初生效目标"),"first real intent");
+    await wait(()=>contents().includes("最初生效目标"),"first real intent");
     await change("intent-revised");await wait(()=>contents().includes("调整后的生效目标")&&contents().includes("最初生效目标"),"effective intent history");
     const items=[...panel().querySelectorAll(".feed li")];check(items.find(i=>i.innerText.includes("当前意图")&&i.innerText.includes("调整后的生效目标")),"new intent label");
     const old=items.find(i=>i.innerText.includes("意图变更")&&i.innerText.includes("最初生效目标"));check(old,"old intent label");
@@ -100,7 +100,9 @@ async function choose(id){
   await choose(fixture.matterId);await wait(()=>contents().includes("模型使用指南")&&contents().includes("官网套餐清单"),"cross-execution publications");
   check(panel().querySelector(".matter-heading h2").textContent.includes("核对平台套餐与模型额度"),"matter title missing");
   check(panel().querySelector(".matter-heading .matter-status").textContent==="正在推进","active child must determine matter status even when original is terminal");
-  check(panel().querySelector(".feed .recent-result")&&contents().includes("成果时间线"),"meaningful publication is not prominent");
+  check(panel().querySelector(".feed .recent-result")&&contents().includes("事项时间线"),"meaningful publication is not prominent");
+  check(!button(panel(),"意图")&&!button(panel(),"产物与结论"),"separate lanes still require user to switch");
+  check(requests.some(r=>r.path.endsWith("/matter-feed")&&r.query.includes("lane=timeline")),"no single server chronology");
   if(innerWidth<=760)check(!directoryVisible(),"mobile detail must not be squeezed by directory");
   check(navTab("事项")?.getAttribute("aria-current")==="page","matter tab not selected");
   check(!/对应执行|阶段记录|任务创建|未完结任务/.test(contents()),"execution-management noise");
@@ -121,21 +123,29 @@ async function choose(id){
       button(row,"打开原记录").click();await wait(()=>location.pathname.endsWith("/tasks/"+fixture.legacyId),"old link must open the exact original");
       navTab("事项").click();await wait(()=>selectedEntry()?.dataset.matterId===id,"return from historical original keeps the same matter "+repeat);
     }
-    await wait(()=>button(panel(),"意图"),"legacy tab after exact navigation");
-    button(panel(),"意图").click();await wait(()=>contents().includes(fixture.legacyGoal),"historical current intent disappeared");
+    await wait(()=>contents().includes(fixture.legacyGoal),"historical current intent disappeared");
     if(innerWidth===320){
       check(id.startsWith("old."),"fixture must begin as an old display identity");
       check((await nativeFetch("/__matter_transition/legacy-materialized",{method:"POST"})).ok,"real legacy first write failed");
       await wait(()=>selectedEntry()?.dataset.matterId.startsWith("mt")&&selectedEntry()?.querySelector(".entry-title").textContent==="历史独立记录"&&contents().includes(fixture.legacyGoal),"selected old matter did not follow real canonical ID through SSE");
       check([...panel().querySelectorAll(".feed li")].filter(e=>e.textContent.includes(fixture.legacyGoal)).length===1,"materialization duplicated current intent");
     }
-    button(panel(),"产物与结论").click();await choose(fixture.matterId);await wait(()=>contents().includes("官网套餐清单"),"modern timeline did not recover");
+    await choose(fixture.matterId);await wait(()=>contents().includes("官网套餐清单"),"modern timeline did not recover");
   }
   const li=[...panel().querySelectorAll(".feed li")].find(i=>i.textContent.includes("官网套餐清单"));
   check([...panel().querySelectorAll(".feed li")].filter(i=>i.textContent.includes("官网套餐清单")).length===1,"family not folded");
-  button(li,"查看原文").click();await wait(()=>contents().includes("修订版：套餐年付四十二元。"),"exact current source");
+  check(li.textContent.includes("初版：套餐年付四十八元。")&&li.textContent.includes("修订版：套餐年付四十二元。")&&li.querySelector(".revision-change"),"same matter does not show exact before and after together");
+  const clarification="请核对最新官网年付价，不要使用旧缓存。";
+  if(scenario==="owner"){
+   const row=[...panel().querySelectorAll(".feed li")].find(i=>i.textContent.includes(clarification));
+   check(row&&row.textContent.includes("你补充了要求"),"genuine intervening user clarification lost at completion");
+   check([...panel().querySelectorAll(".feed li")].indexOf(li)<[...panel().querySelectorAll(".feed li")].indexOf(row),"real chronology reversed");
+  }else if(scenario==="readonly"||scenario==="revoke")check(!contents().includes(clarification),"another actor's private input leaked");
+  button(li,"查看原文").click();await wait(()=>contents().includes("修订版：套餐年付四十二元。")&&contents().includes("返回时间线"),"exact current source");
   button(panel(),"上一版").click();await wait(()=>contents().includes("初版：套餐年付四十八元。")&&!contents().includes("修订版：套餐年付四十二元。"),"exact previous revision");
   button(panel(),"返回时间线").click();await nextTick();
+  const folded=[...panel().querySelectorAll(".feed li")].find(i=>i.textContent.includes("官网套餐清单"));
+  button(folded,"查看上一版原文").click();await wait(()=>contents().includes("初版：套餐年付四十八元。")&&contents().includes("返回时间线"),"exact previous link from same timeline");button(panel(),"返回时间线").click();await nextTick();
   const twins=()=>[...panel().querySelectorAll(".feed li")].filter(i=>i.textContent.includes("结论：官网年付为四十二元。"));
   check(twins().length===2,"two separately published same-matter conclusions required");
   const proofCalls=()=>requests.filter(r=>r.path.endsWith("/proof")).length;
@@ -153,7 +163,7 @@ async function choose(id){
   button(twins()[1],"查看原文").click();await wait(()=>contents().includes("交付正文：年付四十二元，月付五元。"),"exact frozen report body");button(panel(),"返回时间线").click();await nextTick();
   if(scenario==="readonly"||scenario==="revoke"){check(!contents().includes(fixture.privateMarker)&&!contents().includes(fixture.pendingQuestion),"private outcome leaked");}
   else check(contents().includes(fixture.pendingQuestion),"actual pending decision missing");
-  button(panel(),"意图").click();await wait(()=>contents().includes(fixture.currentGoal),"current intent");
+  await wait(()=>contents().includes(fixture.currentGoal),"current intent");
   check(!contents().includes(fixture.rootGoal)&&!contents().includes(fixture.oldGoal),"terminal or superseded intent was exposed");geometry();
   check(contents().includes(fixture.mixedGoal),"active historical continuation missing from the same matter");
   const mixedCards=[...panel().querySelectorAll(".feed li")].filter(e=>e.textContent.includes(fixture.mixedGoal));check(mixedCards.length===1,"duplicated projected current intent");
@@ -165,6 +175,9 @@ async function choose(id){
     await wait(()=>contents().includes(fixture.mixedUpdated)&&!contents().includes(fixture.mixedGoal),"updated projected intent did not follow real SSE");
     await revise("mixed-original");
     await wait(()=>contents().includes(fixture.mixedGoal)&&!contents().includes(fixture.mixedUpdated),"prior synthetic case did not reset");
+    await revise("live-publication");
+    await wait(()=>selectedEntry()?.dataset.matterId===fixture.matterId&&contents().includes("新到的补充资料")&&contents().includes("官网套餐清单"),"live sibling publication missing from selected timeline");
+    check([...panel().querySelectorAll(".feed li")].filter(c=>c.textContent.includes("新到的补充资料")).length===1,"live publication duplicated");
   }
   if(scenario==="readonly"||scenario==="revoke")check(!contents().includes(fixture.privateMarker),"private intent leaked");
   if(scenario==="lifecycle"){
@@ -173,8 +186,8 @@ async function choose(id){
     await change("anchor");await change("remaining");await wait(()=>contents().includes("当前没有已记录的进行中意图"),"terminal intent not cleared");
     await wait(()=>panel().querySelector(".matter-heading .matter-status")?.textContent==="暂无进行中工作","matter state didn't settle with actual terminal transitions");
     release();await new Promise(r=>setTimeout(r,100));check(!contents().includes(fixture.currentGoal),"stale response revived old intent");
-    button(panel(),"产物与结论").click();await wait(()=>contents().includes("官网套餐清单")&&contents().includes("模型使用指南"),"archived results vanished");
-    await change("again");button(panel(),"意图").click();await wait(()=>contents().includes("新一轮当前要求"),"new intent not restored");
+    await wait(()=>contents().includes("官网套餐清单")&&contents().includes("模型使用指南"),"archived results vanished");
+    await change("again");await wait(()=>contents().includes("新一轮当前要求"),"new intent not restored");
   }else if(scenario==="revoke"){
     check((await nativeFetch("/__matter_fixture_revoke",{method:"POST"})).ok,"fixture revoke failed");
     const denied=await nativeFetch("/api/employees/"+fixture.botId+"/tasks/"+fixture.currentTask+"/matter-feed");check(denied.status===404||denied.status===403,"revoked holder can read");
@@ -182,10 +195,14 @@ async function choose(id){
   }else{
     await choose(fixture.otherActiveMatter);await wait(()=>contents().includes("当前没有已记录的进行中意图"),"invalid last intent revived");
     await choose(fixture.matterId);await wait(()=>contents().includes(fixture.currentGoal),"same-title matters crossed");
-    button(panel(),"产物与结论").click();await wait(()=>contents().includes("官网套餐清单"),"missing publications");geometry();
+    await wait(()=>contents().includes("官网套餐清单"),"missing publications");geometry();
   }
   check(!requests.some(r=>r.method!=="GET"&&(/\/tasks(?:\/|$)/.test(r.path)||r.path.endsWith("/control"))),"timeline mutated a task");
   check(!errors.length,"uncaught application errors");
+  if(scenario==="owner"){
+   const revisions=[...panel().querySelectorAll(".feed li")].find(i=>i.textContent.includes("官网套餐清单"));
+   revisions?.scrollIntoView({block:"center"});await nextTick();await new Promise(r=>requestAnimationFrame(()=>r()));
+  }
   result.textContent="PASS";
  }catch(e){result.textContent=e.stack||String(e);}
  finally{

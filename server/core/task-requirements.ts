@@ -22,7 +22,7 @@ type Binding={key:string;value:Scalar};
 export type RequirementItemV1={id:string;label:string;object:Binding;kind?:"clause";requirementSource?:"user_explicit"|"model_registered";topicSourceUrl?:string;field?:string;expected?:Scalar;unit?:Binding;source?:SourceConstraint;span:{start:number;end:number;digest:string}};
 export type RequirementSetV1={version:1;taskId:string;revision:number;sourceScopeDigest:string;scope:"closed"|"registered"|"unknown";items:RequirementItemV1[];expectedCount?:number;frame:string;sourceDigest?:string;attachmentDigest?:string;attachmentFences?:AttachmentFence[];assignmentDigest?:string;unavailable?:true};
 type Parsed={scope:"closed"|"registered"|"unknown";items:RequirementItemV1[];expectedCount?:number;mode:"replace"|"add"};
-export type AuthenticatedRequirementInput={employeeId:string;ownerId:string;actorId:string;text:string;kind:"direct"|"supplement";source?:{session:string;seq:number}};
+export type AuthenticatedRequirementInput={employeeId:string;ownerId:string;actorId:string;text:string;kind:"direct"|"supplement";source?:{session:string;seq:number};timeline?:{control:true}|{source:{session:string;seq:number}}};
 type SourceFrame={session:string;seq:number};
 type AttachmentFence={name:string;current:FileRef;previous:FileRef[];after:SourceFrame};
 type Captured={identity:string;actor:string;sourceDigest:string;source?:{session:string;seq:number};sourceFrame?:SourceFrame;parsed:Parsed;kind:AuthenticatedRequirementInput["kind"]};
@@ -378,7 +378,7 @@ export async function captureTaskRequirementInput(store:Store,task:Task,input:Au
   const digest=sourceDigest(input.text);
   const value:Captured={identity:expectedIdentity,actor:actorId,sourceDigest:digest,
     ...(input.source&&{source:input.source}),parsed:scopedAuthenticatedRequirements(input.text,task,input.kind,input.source),kind:input.kind};
-  await store.transaction(async()=>{
+  return await store.transaction(async()=>{
     if(revisionOf(task)!==revision||identity(task,employeeId,ownerId)!==expectedIdentity||
        task.workSession!==session||task.owner.token||await store.object(RETIRED_TASK_HISTORY,task.id))return;
     const p=await profile(store,employeeId);
@@ -395,7 +395,13 @@ export async function captureTaskRequirementInput(store:Store,task:Task,input:Au
     const old=await store.object<Captured>(kind(task.id),id);
     if(!old){
       value.sourceFrame=await requirementSourceFrame(store,task,employeeId,ownerId);
-      await store.run("INSERT OR IGNORE INTO objects(kind,id,data) VALUES(?,?,?)",kind(task.id),id,JSON.stringify(value));
+      const inserted=await store.run("INSERT OR IGNORE INTO objects(kind,id,data) VALUES(?,?,?)",kind(task.id),id,JSON.stringify(value));
+      // Only real authenticated user input enters a visible clarification
+      // timeline. Never duplicate a model's paraphrase as the user's words.
+      const source=input.timeline&&"source" in input.timeline?input.timeline.source:undefined;
+      if(inserted.changes&&input.kind==="supplement"&&input.timeline&&
+         ("control" in input.timeline||source&&await sourceBound(store,task,p!,source)&&await sourceCurrent(store,source,actorId,digest,true)))
+        return {actor:actorId,revision,text:input.text,sourceDigest:digest,...(source&&{source})};
     }
   });
 }

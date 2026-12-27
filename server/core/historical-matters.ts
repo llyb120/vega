@@ -187,6 +187,9 @@ export class HistoryCatalog {
   const bounds=after(before),sql="SELECT id,employee,created,seq,"+shape(this.store,withIntent)+" AS doc FROM employee_tasks WHERE employee=? "+where+
    (bounds.length?" AND (created<? OR (created=? AND seq<?))":"")+" ORDER BY created DESC,seq DESC LIMIT ?";
   const rows=await this.store.all(sql,this.v.employee,...args,...(bounds.length?[bounds[0],...bounds]:[]),n);
+  return this.hydrate(rows);
+ }
+ private async hydrate(rows:any[]){
   const tasks:Shape[]=[];
   for(const r of rows){const t=parse(r);this.cache.set(r.id,t);if(t)tasks.push(t);}
   const registered=tasks.filter(t=>typeof t.matterId==="string"&&isNative(t.matterId));
@@ -280,6 +283,90 @@ export class HistoryCatalog {
    const last=rows.at(-1)!;cursor=last.created+":"+last.seq;
   }
   return result.sort((a,b)=>a.key===b.key?0:a.key>b.key?-1:1);
+ }
+ // The timeline's additional live projection is a current matter read,
+ // not the global task sequence. Narrow SQL candidates by the actual
+ // registered scope and viewer, then require the existing exact edge
+ // resolver before selecting a ceiling or a visible card.
+ private async legacyTimelineScope(id:string){
+  if(!this.v.alignment)return;
+  const entry=await this.byTask(id),anchor=await this.task(id);
+  if(!entry||entry.anchor!==id||!anchor)return;
+  const native=isNative(entry.id),sqlite=this.store.db.dialect==="sqlite",last=sqlite?"[#-1]":"[last]";
+  const expr=(path:string,column="data")=>{const raw="JSON_EXTRACT("+column+",'"+path+"')";return sqlite?raw:"JSON_UNQUOTE("+raw+")";};
+  const absent=(p:string)=>"("+p+" IS NULL OR "+p+"='' OR "+p+"='null')";
+  // Preserve genuinely falsy historical flags without allowing a string
+  // such as "false" to masquerade as an unprotected ownerOnly marker.
+  const falsy=(path:string)=>{
+   const v=expr(path),type=sqlite?"JSON_TYPE(data,'"+path+"')":"JSON_TYPE(JSON_EXTRACT(data,'"+path+"'))";
+   return "("+v+" IS NULL OR "+type+" IN ('null','NULL') OR ("+type+" IN ('text','STRING') AND "+v+"='') OR "+
+    (sqlite?type+"='false'":"("+type+"='BOOLEAN' AND "+v+"='false')")+" OR ("+type+" IN ('integer','real','INTEGER','DOUBLE','DECIMAL') AND "+v+"=0))";
+  };
+  const at="CAST("+expr("$.requirementHistory"+last+".at")+" AS "+(sqlite?"INTEGER":"SIGNED")+")";
+  const p=expr("$.matterId"),privatePath="$.deliveryVersions"+last+".ownerOnly",priv=expr(privatePath);
+  let where="AND active=1 AND "+at+">0 AND "+at+"<=8640000000000000",args:any[]=[];
+  // A private current intent must not even determine a shared reader's
+  // raw projection frontier or ceiling. This mirrors the JS ACL check.
+  where+=" AND ("+falsy(privatePath)+(this.v.mine?" OR "+priv+"=?":"")+")";
+  if(this.v.mine)args.push(this.v.user);
+  where+=" AND is_silent=0 AND "+["rsi","schedule","novaVerify"].map(k=>absent(expr("$."+k))).concat(["group","scheduleTemplateId","spawnedFromScheduleTemplateId","dutyId","fromDuty"].map(k=>falsy("$."+k))).join(" AND ");
+  where+=" AND NOT EXISTS (SELECT 1 FROM objects retired WHERE retired.kind=? AND retired.id=employee_tasks.id)";args.push(RETIRED_TASK_HISTORY);
+  if(native){
+   const real=await this.reg(anchor);if(!real||real.id!==entry.id)return;
+   where+=" AND "+absent(p)+" AND "+expr("$.creatorId")+"=?";args.push(real.scope.actorId);
+   const dialog=expr("$.chatSource.session");
+   if(real.scope.kind==="dm"){where+=" AND "+dialog+"=?";args.push(real.scope.dialogId);}
+   else where+=" AND "+falsy("$.chatSource.session");
+   // A proved old edge always follows the same underlying chain as its
+   // registered ancestor. Exclude unrelated chains before reading any
+   // payload; the actual historical edge resolver still checks every row.
+   where+=" AND chain_id IS NOT NULL AND EXISTS (SELECT 1 FROM employee_tasks linked WHERE linked.employee=? AND linked.chain_id=employee_tasks.chain_id AND "+expr("$.matterId","linked.data")+"=?)";
+   args.push(this.v.employee,entry.id);
+  }else if(anchor.chainId){where+=" AND chain_id=?";args.push(anchor.chainId);}
+  else{where+=" AND id=?";args.push(id);}
+  return {entry,native,at,where,args};
+ }
+ private async legacyTimelineCard(row:any,source:{entry:Item;native:boolean}):Promise<ProjectedIntent|undefined>{
+  const a=Number(row.intent_at),seq=Number(row.seq),t=this.cache.get(row.id),v=t&&effectiveIntent(t);
+  if(!Number.isSafeInteger(a)||!Number.isSafeInteger(seq))throw Error("Invalid projected intent position");
+  if(!t||!v||!ordinary(t)||source.native&&t.matterId||!activeHistory(t.status)||v.at!==a||
+     t.intentOwnerOnly&&(!this.v.mine||t.intentOwnerOnly!==this.v.user)||(await this.item(t))?.id!==source.entry.id)return;
+  const key=order(a)+":"+order(seq)+":h:"+intentId(v);
+  return {task:t.id,at:v.at,title:cut(title(t)),goal:v.goal,acceptance:v.acceptance,detail:intentDetail(v),key};
+ }
+ /** Highest *actually visible* current legacy source for this exact matter.
+  * Candidates are scoped/indexed active rows only, in small descending
+  * sequence pages; stop on the first authorized effective record. A hidden
+  * row in this BOT or another BOT cannot change the reader's ceiling. */
+ async projectedIntentTimelineCeiling(id:string){
+  const scope=await this.legacyTimelineScope(id);if(!scope)return 0;
+  let before:number|undefined;
+  for(;;){
+   const rows=await this.hydrate(await this.store.all("SELECT id,employee,created,seq,"+scope.at+" AS intent_at,"+shape(this.store,true)+" AS doc FROM employee_tasks WHERE employee=? "+scope.where+(before===undefined?"":" AND seq<?")+" ORDER BY seq DESC LIMIT ?",this.v.employee,...scope.args,...(before===undefined?[]:[before]),32));
+   for(const row of rows)if(await this.legacyTimelineCard(row,scope))return Number(row.seq);
+   if(rows.length<32)return 0;
+   before=Number(rows.at(-1)!.seq);
+  }
+ }
+ /** Current-only legacy intent projection in the same key order as the
+  * native feed. Consume at most one bounded candidate range at a time;
+  * rejected scope/status rows nevertheless advance a non-content frontier. */
+ async projectedIntentTimelinePage(id:string,ceiling:number,before:string,size:number){
+  const empty={cards:[] as ProjectedIntent[],frontier:"",more:false};
+  if(!ceiling)return empty;
+  const scope=await this.legacyTimelineScope(id);if(!scope)return empty;
+  const {at}=scope;let where=scope.where+" AND seq<=?",args=[...scope.args,ceiling];
+  if(before){const a=Number(before.slice(0,16)),seq=Number(before.slice(17,33));where+=" AND ("+at+"<? OR ("+at+"=? AND seq<?))";args.push(a,a,seq);}
+  const rows=await this.hydrate(await this.store.all("SELECT id,employee,created,seq,"+at+" AS intent_at,"+shape(this.store,true)+" AS doc FROM employee_tasks WHERE employee=? "+where+" ORDER BY intent_at DESC,seq DESC LIMIT ?",this.v.employee,...args,size));
+  const cards:ProjectedIntent[]=[];let frontier="";
+  for(const row of rows){
+   const card=await this.legacyTimelineCard(row,scope);
+   // Rejected candidate ranges need a monotonic boundary, not an identifier
+   // or fingerprint derived from that candidate's private text.
+   frontier=card?.key??order(Number(row.intent_at))+":"+order(Number(row.seq))+":h:"+"0".repeat(64);
+   if(card)cards.push(card);
+  }
+  return {cards,frontier,more:rows.length===size};
  }
  async records(id:string,before?:string,intents=false){
   const anchor=await this.task(id),entry=anchor&&await this.item(anchor);

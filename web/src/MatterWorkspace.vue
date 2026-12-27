@@ -7,10 +7,12 @@ import {shortTime} from "./task-status.js";
 import {filesArchiveBase} from "./markdown.js";
 const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,readOnly:Boolean});
 const emit=defineEmits(["open-task","select-anchor"]);
-const listing=ref(false),directory=shallowRef([]),directoryCursor=ref(""),selected=ref(""),lane=ref("outcomes");
+const listing=ref(false),directory=shallowRef([]),directoryCursor=ref(""),selected=ref("");
 const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),inline=shallowRef(null),problem=ref(""),busy=ref(false),busyDetail=ref(false),loaded=ref(false);
 const archive=shallowRef([]),archiveCursor=ref(""),archiveOpen=ref(false);
 const choice=computed(()=>directory.value.find(item=>item.id===selected.value));
+const recentResult=computed(()=>cards.value.find(c=>c.kind==="report"||c.kind==="step")?.key);
+const hasCurrentIntent=computed(()=>cards.value.some(c=>c.kind==="intent"&&c.current));
 const media=typeof window!=="undefined"?window.matchMedia("(max-width: 760px)"):null;
 const compact=ref(!!media?.matches),mobileDetail=ref(!!props.preferredTaskId);
 const showingDetail=computed(()=>!compact.value||mobileDetail.value);
@@ -51,7 +53,7 @@ async function list(more=false,preferred=props.preferredTaskId,reload=true){
  finally{if(seq===directoryGeneration&&!dead)listing.value=false;}
 }
 async function readArchive(c,bot,token,append=false){
- const q=new URLSearchParams({view:"records",anchor:c.anchor,lane:lane.value});if(append&&archiveCursor.value)q.set("before",archiveCursor.value);
+ const q=new URLSearchParams({view:"records",anchor:c.anchor,lane:"outcomes"});if(append&&archiveCursor.value)q.set("before",archiveCursor.value);
  const v=await props.api("/employees/"+E(bot)+"/matters?"+q,"GET",undefined,{signal:abort?.signal});
  if(dead||token!==generation)return;
  if(v.id!==c.id||!Array.isArray(v.records))throw Error("stale archive");
@@ -65,14 +67,19 @@ async function showArchive(more=false){
 }
 async function load(more=false){
  const c=choice.value;if(!c)return;
- const oldCursor=more?cursor.value:null;invalidate();const token=generation,mode=lane.value,bot=props.employeeId;
+ const oldCursor=more?cursor.value:null;invalidate();const token=generation,mode="timeline",bot=props.employeeId;
  const req=abort=new AbortController();busy.value=true;if(!more)clear();else problem.value="";
  try{
  if(c.historical){
    // Old records have real original IDs but no proven publication-time matter
    // binding. Never claim their drafts or machine progress were publications.
-   if(mode==="intents")await readArchive(c,bot,token);
-   if(!dead&&token===generation){title.value=c.title;loaded.value=true;}return;
+   const q=new URLSearchParams({view:"records",anchor:c.anchor,lane:"intents"});if(oldCursor)q.set("before",oldCursor);
+   const v=await props.api("/employees/"+E(bot)+"/matters?"+q,"GET",undefined,{signal:req.signal});
+   if(dead||token!==generation)return;
+   if(v.id!==c.id||!Array.isArray(v.records))throw Error("stale historical intent");
+   const next=v.records.map(r=>({key:r.key,at:r.at,kind:"intent",title:r.goal,text:r.acceptance,current:true,historical:true}));
+   cards.value=[...new Map([...(more?cards.value:[]),...next].map(r=>[r.key,r])).values()];cursor.value=v.before||"";
+   title.value=c.title;loaded.value=true;return;
  }
  const q=new URLSearchParams({lane:mode});if(oldCursor)q.set("before",oldCursor);
  const v=await props.api("/employees/"+E(bot)+"/tasks/"+E(c.anchor)+"/matter-feed?"+q,"GET",undefined,{signal:req.signal});
@@ -84,7 +91,7 @@ async function load(more=false){
 }
 async function open(key,summary=false){
  inline.value=null;
- const req=(detailAbort?.abort(),detailAbort=new AbortController()),c=choice.value,bot=props.employeeId,mode=lane.value,token=generation;
+ const req=(detailAbort?.abort(),detailAbort=new AbortController()),c=choice.value,bot=props.employeeId,mode="timeline",token=generation;
  if(!c)return;busyDetail.value=true;problem.value="";
  try{
  const q=new URLSearchParams({lane:mode,exact:key}),base="/employees/"+E(bot)+"/tasks/";
@@ -119,7 +126,6 @@ async function openArchivedReport(r){
 }
 function switchTo(id){++directoryGeneration;directoryAbort?.abort();listing.value=false;selected.value=id;mobileDetail.value=true;emit("select-anchor",choice.value?.anchor);void load();}
 function backToDirectory(){mobileDetail.value=false;invalidate();clear();busy.value=false;emit("select-anchor","");}
-function switchLane(value){if(value!==lane.value){lane.value=value;void load();}}
 const membership=computed(()=>JSON.stringify((props.tasks||[]).map(t=>[t.id,t.matterId,t.status])));
 const signature=computed(()=>JSON.stringify((props.tasks||[]).filter(t=>t.matterId===selected.value||!t.matterId).map(t=>
  [t.id,t.status,t.revision,t.requirementHistory?.at(-1)?.at,t.requirementHistory?.at(-1)?.version,t.requirementAlignment,!!t.supplementPending,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.deliveryVersions?.at(-1)?.ownerOnly,t.attentionSeq])));
@@ -132,7 +138,7 @@ watch(signature,(n,p)=>{if(showingDetail.value&&choice.value&&n!==p&&p!=="[]"){
  const keep=detail.value?.card.key;
  void load().then(()=>{if(keep&&!problem.value)void open(keep);});}});
 onBeforeUnmount(()=>{media?.removeEventListener("change",updateViewport);dead=true;directoryGeneration++;directoryAbort?.abort();invalidate();});
-const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变更"):({step:"产物",report:"结论",decision:"等你决定"}[card.kind]||"记录");
+const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变更"):({step:"产物",report:"结论",decision:"等你决定",clarification:"你补充了要求"}[card.kind]||"记录");
 </script>
 <template>
  <section class="matter-workspace" aria-label="事项">
@@ -152,12 +158,10 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
    </aside>
    <div v-if="choice&&showingDetail" class="matter-detail" aria-label="事项详情">
     <div class="matter-heading"><h2>{{title||choice.title||'未命名事项'}}</h2><span class="matter-status" :data-state="choice.activity">{{statusLabel(choice)}}</span></div>
-  <div class="lane" aria-label="事项视图">
-    <button type="button" :aria-pressed="lane==='outcomes'" @click="switchLane('outcomes')">产物与结论</button><button type="button" :aria-pressed="lane==='intents'" @click="switchLane('intents')">意图</button>
-  </div>
+
   <p v-if="problem" role="alert">{{problem}}</p>
   <p v-else-if="busy&&!cards.length" role="status">正在读取…</p>
-  <p v-else-if="loaded&&!cards.length&&!(choice?.historical&&(lane==='outcomes'||archive.length))" class="empty">{{lane==='intents'?'当前没有已记录的进行中意图。':'还没有已登记的产物。未留存当时事项归属的历史版本，仍可在原记录查看。'}}</p>
+  <p v-else-if="loaded&&!cards.length&&!cursor" class="empty">还没有已登记的产物。当前没有已记录的进行中意图。</p>
   <article v-if="detail" class="opened">
    <button type="button" class="ghost" @click="detail=null">返回时间线</button><small>{{label(detail.card)}} · {{shortTime(detail.card.at)}}</small><h3>{{detail.card.title}}</h3>
    <ReportReading v-if="detail.report" :text="detail.report.body||detail.report.text" :detail="detail.report" :version-id="detail.card.version" :employee-id="employeeId" :task-id="detail.card.task" :archive-base="filesArchiveBase(employeeId,detail.card.task)" :api="api"/>
@@ -167,11 +171,11 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
    <button v-if="detail.card.older" class="ghost" :disabled="busyDetail" @click="open(detail.card.older)">上一版</button>
   </article>
   <template v-else-if="cards.length">
-   <h3 class="timeline-heading">{{lane==='outcomes'?'成果时间线':'进行中的意图'}}</h3>
+   <h3 class="timeline-heading">事项时间线</h3>
    <ol aria-label="事项时间线" class="feed">
-   <li v-for="(item,index) in cards" :key="item.key" :class="{'recent-result':lane==='outcomes'&&index===0}">
-    <div class="meta"><strong>{{lane==='outcomes'&&index===0?'最近记录 · ':''}}{{label(item)}}</strong><time :datetime="new Date(item.at).toISOString()">{{shortTime(item.at)}}</time></div>
-    <h3 v-if="item.title!==item.text&&!(item.kind==='report'&&item.text)&&item.kind!=='decision'">{{item.title}}</h3><p v-if="item.text">{{item.text}}</p>
+   <li v-for="item in cards" :key="item.key" :class="{'recent-result':item.key===recentResult}">
+    <div class="meta"><strong>{{item.key===recentResult?'最新成果 · ':''}}{{label(item)}}</strong><time :datetime="new Date(item.at).toISOString()">{{shortTime(item.at)}}</time></div>
+    <h3 v-if="item.title!==item.text&&!(item.kind==='report'&&item.text)&&item.kind!=='decision'&&item.kind!=='clarification'">{{item.title}}</h3><p v-if="item.text">{{item.text}}</p>
     <small v-if="item.kind==='report'&&!item.text">无可独立展示的结论概述，完整内容请查看原报告。</small>
     <template v-if="item.kind==='report'&&item.text">
      <ReportReading v-if="inline?.card.key===item.key" :key="item.key" :summary="item.text" :detail="inline.report" :version-id="item.version" :employee-id="employeeId" :task-id="item.task" :api="api"/>
@@ -179,13 +183,19 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
      <small v-else-if="item.wholeSummary">本版没有可直接对应这句话的依据。</small>
      <small v-else>未留存这段概述与出处的逐句对应。</small>
     </template>
-    <div class="actions"><button v-if="item.kind!=='decision'" class="ghost" :disabled="busyDetail" @click="open(item.key)">{{item.kind==='intent'?'查看意图':'查看原文'}}</button>
-    <button v-if="item.older&&item.kind!=='intent'&&item.kind!=='decision'" class="ghost" :disabled="busyDetail" @click="open(item.older)">上一版</button>
+    <div v-if="item.previous" class="revision-change" aria-label="同一成果的前后版本">
+     <div class="revision-meta"><strong>上一版</strong><time>{{shortTime(item.previous.at)}}</time></div>
+     <p v-if="item.previous.text">{{item.previous.text}}</p><p v-else class="muted">未留存可直接比较的短文，仍可查看原版。</p>
+     <button type="button" class="ghost" :disabled="busyDetail" @click="open(item.previous.key)">查看上一版原文</button>
+    </div>
+    <small v-if="item.kind==='clarification'&&!item.text">已收到用户补充，原文未在时间线展开。</small>
+    <div class="actions"><button v-if="item.kind!=='decision'&&item.kind!=='clarification'&&!item.historical" class="ghost" :disabled="busyDetail" @click="open(item.key)">{{item.kind==='intent'?'查看意图':'查看原文'}}</button>
+    <button v-if="item.older&&!item.previous&&item.kind!=='intent'&&item.kind!=='decision'" class="ghost" :disabled="busyDetail" @click="open(item.older)">上一版</button>
     <button v-if="item.kind==='decision'&&item.task&&!readOnly" class="ghost" @click="emit('open-task',item.task)">回复</button></div>
    </li>
   </ol>
   </template>
-  <div v-if="!detail&&lane==='outcomes'&&loaded" class="archive">
+  <div v-if="!detail&&loaded" class="archive">
    <div class="archive-heading"><strong>相关原始资料与执行记录</strong><small>可查看内部执行、历史版本、附件及其依据。</small></div>
    <p v-if="choice.historical&& !archiveOpen" class="empty">历史成果仍保留在原始资料中，可按实际版本查看。</p>
    <button v-if="!archiveOpen" type="button" class="ghost" :disabled="busyDetail" @click="showArchive()">查看相关原记录</button>
@@ -194,8 +204,8 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
     <button v-if="archiveCursor" type="button" class="ghost" :disabled="busyDetail" @click="showArchive(true)">更早的原记录</button>
    </template>
   </div>
-  <ol v-if="!detail&&lane==='intents'&&choice?.historical&&archive.length" class="feed"><li v-for="r in archive" :key="r.task"><strong>当前意图</strong><h3>{{r.goal}}</h3><p>{{r.acceptance}}</p></li></ol>
-  <button v-if="!detail&&lane==='intents'&&choice?.historical&&archiveCursor" type="button" class="ghost" @click="showArchive(true)">更早的记录</button>
+
+  <p v-if="!detail&&loaded&&cards.length&&!cursor&&!hasCurrentIntent" class="empty">当前没有已记录的进行中意图。</p>
   <button v-if="!detail&&cursor" :disabled="busy" class="ghost" @click="load(true)">更早的记录</button>
    </div>
   </div>
@@ -225,11 +235,9 @@ header .refresh{flex-shrink:0;min-width:40px;min-height:40px}
 .directory-back{display:none}
 .matter-heading{display:grid;gap:6px;min-width:0}
 .matter-heading h2{font-size:22px;overflow-wrap:anywhere}
-.lane,.meta,.actions{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+.meta,.actions{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
 .meta,.empty,small{color:var(--muted);font-size:12px}
-.lane{border-bottom:1px solid var(--border);gap:20px}
-.lane button,.actions button{border:0;background:transparent;color:var(--text-2);padding:9px 0;border-radius:0}
-.lane button[aria-pressed=true]{color:var(--accent-text);box-shadow:inset 0 -2px var(--accent);font-weight:600}
+.actions button{border:0;background:transparent;color:var(--text-2);padding:9px 0;border-radius:0}
 .timeline-heading{font-size:13px;color:var(--muted);font-weight:600;margin:4px 0 0}
 .feed{display:grid;gap:8px;list-style:none;min-width:0;padding:0 0 0 14px;margin:0 0 0 4px;border-left:1px solid var(--border)}
 .feed li{position:relative;min-width:0;padding:10px 12px 8px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}
@@ -262,7 +270,11 @@ h3{font-size:15px}li p{white-space:pre-line;font-size:14px;color:var(--text-2)}
  .matter-detail{padding:0;gap:11px}
  .directory-back{display:flex;align-items:center;gap:4px;min-height:36px;padding-left:0}
  .matter-heading h2{font-size:20px}
- .lane button,.actions button,.matter-citation{min-height:36px}
+ .actions button,.matter-citation{min-height:36px}
  .feed li{padding:10px 9px 6px}
 }
+ .revision-change{padding:9px 12px;margin-top:8px;border-left:2px solid var(--border);background:var(--surface-2);border-radius:5px;min-width:0}
+ .revision-change p{margin:6px 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+ .revision-meta{display:flex;align-items:center;justify-content:space-between;gap:10px;color:var(--muted);font-size:12px;flex-wrap:wrap}
+ .revision-change button{padding:3px 0;min-height:30px;color:var(--accent-text)}
 </style>

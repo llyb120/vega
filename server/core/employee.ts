@@ -1,7 +1,7 @@
 import {checkRoute,commitRoute,type RouteBinding} from "./dm-route-manifest";
 import {quoteTaskInstructions,type QuoteBinding} from "./dm-quote-route";
 import {mixedInstructions,type NamedBinding} from "./dm-mixed-route";
-import { indexMatterStep, indexMatterIntent, indexMatterReport } from "./matter-outcomes";
+import { indexMatterStep, indexMatterIntent, indexMatterReport,indexMatterClarification } from "./matter-outcomes";
 import type {TabTaskSeat} from "./tab-stage-lease";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
 import { markHostDeliveryTail, modelDeliveryTail } from "../../shared/delivery-receipt-marker";
@@ -8790,8 +8790,10 @@ export class Employee {
               delete target.hostAcceptance;
               if(audit?.source==="model_chat"&&audit.requirementSource&&audit.actorId&&s.ownerId&&!owner.token&&a.action!=="annotate")
                 await bindRequirementAttachmentInput(this.store,target,this.employeeId,s.ownerId,audit.actorId,audit.requirementSource);
-              if((audit?.source==="ui_control"||audit?.source==="model_chat"&&audit.canStopReview&&a.text===rawText)&&audit.actorId&&s.ownerId&&!owner.token&&a.action!=="annotate")
-                await captureTaskRequirementInput(this.store,target,{employeeId:this.employeeId,ownerId:s.ownerId,actorId:audit.actorId,text,kind:"supplement"});
+              if((audit?.source==="ui_control"||audit?.source==="model_chat"&&audit.canStopReview&&a.text===rawText)&&audit.actorId&&s.ownerId&&!owner.token&&a.action!=="annotate"){
+                const captured=await captureTaskRequirementInput(this.store,target,{employeeId:this.employeeId,ownerId:s.ownerId,actorId:audit.actorId,text,kind:"supplement",timeline:audit.source==="ui_control"?{control:true}:audit.requirementSource?{source:audit.requirementSource}:undefined});
+                if(captured)await indexMatterClarification(this.store,this.employeeId,s.ownerId,target,captured);
+              }
               if (!cancelledPartialApproval && wantsSettle(target)) target.settlePreferred = true;
               target.lastSupplementSource = supplementSource;
               delete target.waitStreak;
@@ -9206,8 +9208,10 @@ export class Employee {
               if(audit?.source==="model_chat"&&audit.requirementSource&&audit.actorId&&s.ownerId&&!owner.token&&!chosePartial)
                 await bindRequirementAttachmentInput(this.store,t,this.employeeId,s.ownerId,audit.actorId,audit.requirementSource);
               if((audit?.source==="ui_control"||audit?.source==="model_chat"&&audit.canStopReview&&a.text===answerText)&&
-                audit.actorId&&s.ownerId&&!owner.token&&!chosePartial)
-                await captureTaskRequirementInput(this.store,t,{employeeId:this.employeeId,ownerId:s.ownerId,actorId:audit.actorId,text:answerText,kind:"supplement"});
+                audit.actorId&&s.ownerId&&!owner.token&&!chosePartial){
+                const captured=await captureTaskRequirementInput(this.store,t,{employeeId:this.employeeId,ownerId:s.ownerId,actorId:audit.actorId,text:answerText,kind:"supplement",timeline:audit.source==="ui_control"?{control:true}:audit.requirementSource?{source:audit.requirementSource}:undefined});
+                if(captured)await indexMatterClarification(this.store,this.employeeId,s.ownerId,t,captured);
+              }
               if (!decisionPrompt && t.gateProgress) {
                 const answeredAt = Date.now();
                 const planRows = Array.isArray(t.plan) ? (t.plan as Obj[]) : [];
