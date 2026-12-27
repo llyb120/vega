@@ -149,14 +149,18 @@ function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export async function downloadHtml({ title, request, markdown, filename, archiveBase, reading } = {}) {
-  const doc = buildResultHtmlDocument({ title, request, markdown, archiveBase, reading, images: await fetchArchivedImages(`${request || ""}\n\n${markdown || ""}`, fetch, archiveBase) });
+export async function downloadHtml({ title, request, markdown, filename, archiveBase, reading, appendix, referenceNotice, shouldPublish } = {}) {
+  const images=await fetchArchivedImages(`${request || ""}\n\n${markdown || ""}\n\n${appendix || ""}`, fetch, archiveBase);
+  if(shouldPublish&&!shouldPublish())return;
+  const doc = buildResultHtmlDocument({ title, request, markdown, archiveBase, reading, appendix, referenceNotice, images });
   downloadBlob(new Blob([doc], { type: "text/html;charset=utf-8" }), (filename || exportBasename(title)) + ".html");
 }
 
-export async function printPdf({ title, request, markdown, archiveBase, reading } = {}) {
+export async function printPdf({ title, request, markdown, archiveBase, reading, appendix, referenceNotice, shouldPublish } = {}) {
   // Embedded images are already decoded when print runs; lazy archive links in a hidden frame may never load.
-  const doc = buildResultHtmlDocument({ title, request, markdown, archiveBase, reading, images: await fetchArchivedImages(`${request || ""}\n\n${markdown || ""}`, fetch, archiveBase) });
+  const images=await fetchArchivedImages(`${request || ""}\n\n${markdown || ""}\n\n${appendix || ""}`, fetch, archiveBase);
+  if(shouldPublish&&!shouldPublish())return;
+  const doc = buildResultHtmlDocument({ title, request, markdown, archiveBase, reading, appendix, referenceNotice, images });
   const frame = document.createElement("iframe");
   frame.setAttribute("aria-hidden", "true");
   Object.assign(frame.style, { position: "fixed", right: "0", bottom: "0", width: "0", height: "0", border: "0" });
@@ -169,6 +173,7 @@ export async function printPdf({ title, request, markdown, archiveBase, reading 
   win.document.close();
   const run = () => {
     try {
+      if(shouldPublish&&!shouldPublish())return;
       win.focus();
       win.print();
     } finally {
@@ -280,8 +285,9 @@ export function buildXlsxBytes(markdown, fflateMod = cachedFflate, notice) {
   return packZip(files, fflateMod);
 }
 
-export async function downloadXlsx({ title, markdown, filename, notice } = {}) {
+export async function downloadXlsx({ title, markdown, filename, notice, shouldPublish } = {}) {
   const fflateMod = await loadFflate();
+  if(shouldPublish&&!shouldPublish())return;
   const bytes = buildXlsxBytes(markdown, fflateMod, notice);
   downloadBlob(new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), (filename || exportBasename(title)) + ".xlsx");
 }
@@ -339,19 +345,21 @@ export function buildDocxBytes({ title, request, markdown } = {}, fflateMod = ca
   return packZip(files, fflateMod);
 }
 
-export async function downloadDocx({ title, request, markdown, filename } = {}) {
+export async function downloadDocx({ title, request, markdown, filename, shouldPublish } = {}) {
   const fflateMod = await loadFflate();
+  if(shouldPublish&&!shouldPublish())return;
   const bytes = buildDocxBytes({ title, request, markdown }, fflateMod);
   downloadBlob(new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }), (filename || exportBasename(title)) + ".docx");
 }
 
 /** HTML and PDF fetch archived images first, so this returns a promise for every format. */
-export async function exportResult(format, { title, request, markdown, archiveBase, notice, reading } = {}) {
+export async function exportResult(format, { title, request, markdown, archiveBase, notice, reading, appendix, referenceNotice, shouldPublish } = {}) {
   const filename = exportBasename(title);
+  if(shouldPublish&&!shouldPublish())return;
   if (format === "md") return downloadBlob(new Blob([String(markdown || "")], { type: "text/markdown;charset=utf-8" }), filename + ".md");
-  if (format === "html") return downloadHtml({ title, request, markdown, filename, archiveBase, reading });
-  if (format === "pdf") return printPdf({ title, request, markdown, archiveBase, reading });
-  if (format === "docx") return downloadDocx({ title, request, markdown, filename });
-  if (format === "xlsx") return downloadXlsx({ title, markdown, filename, notice });
+  if (format === "html") return downloadHtml({ title, request, markdown, filename, archiveBase, reading, appendix, referenceNotice, shouldPublish });
+  if (format === "pdf") return printPdf({ title, request, markdown, archiveBase, reading, appendix, referenceNotice, shouldPublish });
+  if (format === "docx") return downloadDocx({ title, request, markdown, filename, shouldPublish });
+  if (format === "xlsx") return downloadXlsx({ title, markdown, filename, notice, shouldPublish });
   throw Error("不支持的导出格式");
 }

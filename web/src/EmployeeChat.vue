@@ -1109,9 +1109,9 @@ onBeforeUnmount(() => {
   window.removeEventListener("offline", onChatVisible);
 });
 
-function onLoadTask(taskId) {
+function onLoadTask(taskId, {signal}={}) {
   if (!props.api || !props.employeeId || !taskId) return Promise.resolve(null);
-  return props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/${encodeURIComponent(taskId)}`);
+  return props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/${encodeURIComponent(taskId)}`,"GET",undefined,{signal});
 }
 
 // 天气小图标固定在热心市民最后一次发言所在气泡组的头像旁。
@@ -1901,7 +1901,9 @@ function getEmployeeScroll(key) {
                 :avatar="avatar"
                 :self-tint="selfTint"
                 :employee-id="employeeId"
+                :viewer-id="userId"
                 :report-api="readonly ? undefined : api"
+                :publication-api="readonly ? api : undefined"
                 :can-accept-interim="(canManage || shared) && !readonly"
                 :can-answer="(canManage || shared) && !readonly"
                 :task-status="taskStatus"

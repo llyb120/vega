@@ -14,10 +14,13 @@ export function canPreviewHtml(markdown) {
   return Boolean(String(markdown || "").trim());
 }
 
-export function deliveryVersionPath({ employeeId, taskId, groupId }, id) {
+export function publicationTaskPath({ employeeId, taskId, groupId }) {
   const employee = encodeURIComponent(employeeId);
   const scope = groupId ? "/groups/" + encodeURIComponent(groupId) + "/tasks/" + employee : "/employees/" + employee + "/tasks";
-  return scope + "/" + encodeURIComponent(taskId) + "/delivery-versions/" + encodeURIComponent(id);
+  return scope + "/" + encodeURIComponent(taskId);
+}
+export function deliveryVersionPath(scope,id) {
+  return publicationTaskPath(scope) + "/delivery-versions/" + encodeURIComponent(id);
 }
 
 /** A short document title from a task's request: its first line without Markdown markers, at most 60 chars. */

@@ -614,7 +614,21 @@ function reportSeries(cells) {
  * These are literal excerpts, not independently adjudicated statements.
  * Offsets retain original CRLF UTF-16 units.
  */
-export function plainReportStatementUnits(text) {
+function markdownListItem(line) {
+  const unordered=line.match(/^([ \t]*)[-*+]\s+(.+)$/),ordered=line.match(/^([ \t]*)(\d+)[.)]\s+(.+)$/);
+  if(!unordered&&!ordered)return;
+  const item=unordered?unordered[2]:ordered[3];
+  return {tag:unordered?"ul":"ol",indent:indentWidth(unordered?unordered[1]:ordered[1]),item,
+    start:ordered?Number(ordered[2]):1,offset:line.length-item.length};
+}
+// A readable legacy single-line claim may be the parent of explicit source
+// notes, but not a continuation or a different nested proposition. These
+// child labels are presentation boundaries only, never sources or grants.
+function sourceNoteChild(item) {
+  return /^(?:原文短引|原文引文|原文摘录)\s*[:：]\s*(?:“[^”]+”|「[^」]+」|"[^"]+")\s*$/.test(item)||
+    /^(?:来源|出处)\s*[:：]\s*(?:https?:\/\/[^\s]+|\[[^\]\r\n]+\]\(https?:\/\/[^\s)]+\))\s*$/i.test(item);
+}
+export function plainReportStatementUnits(text,{legacyListItems=false}={}) {
   const units=new Map();
   if(typeof text!=="string"||!text||text.length>512*1024)return units;
   const segments=text.split(/(\r\n|\r|\n)/),lines=[],offsets=[];
@@ -649,7 +663,34 @@ export function plainReportStatementUnits(text) {
   }
   for(let i=0;i<lines.length;i++){
     const line=lines[i];
-    if(unsafe.has(i)||!line.trim()||special.test(line))continue;
+    if(unsafe.has(i)||!line.trim())continue;
+    if(legacyListItems){
+      const row=markdownListItem(line);
+      if(row){
+        const excerpt=row.item.trim();
+        // Only an exact top-level displayed string, not an inline span, a
+        // nested item or a lazy/wrapped continuation. Internal identifier
+        // underscores are safe only if the renderer displays them literally.
+        if(row.indent===0&&excerpt.length<=320&&excerpt.length>0&&
+          !/[\x00-\x1f\x7f\p{Cf}\x60\\*~\[\]<>|]/u.test(excerpt)&&!/https?:\/\//i.test(excerpt)&&
+          !archivePattern.test(excerpt)&&renderInline(excerpt,{report:true})===escape(excerpt)){
+          let j=i+1,valid=true,childIndent=null;
+          for(;j<lines.length&&lines[j].trim();j++){
+            const child=markdownListItem(lines[j]);
+            if(child?.indent===0||/^\s{0,3}(?:#{1,6}\s|>|[-*_](?:\s*[-*_]){2,}\s*$|\x60\x60\x60|~~~)/.test(lines[j]))break;
+            if(unsafe.has(j)||!child||!child.indent||childIndent!==null&&child.indent!==childIndent||!sourceNoteChild(child.item.trim())){valid=false;break;}
+            childIndent=child.indent;
+          }
+          // A separated but indented block can still be a continuation in
+          // authored Markdown. Refuse that ambiguity instead of guessing.
+          while(valid&&j<lines.length&&!lines[j].trim())j++;
+          if(valid&&j<lines.length&&/^[ \t]/.test(lines[j]))valid=false;
+          if(valid)units.set(offsets[i]+row.offset+row.item.indexOf(excerpt),{chars:excerpt.length,surface:"legacy_list_item"});
+        }
+        continue;
+      }
+    }
+    if(special.test(line))continue;
     const head=tableRow(line),divider=head&&tableRow(lines[i+1]||"");
     if(head&&divider?.length===head.length&&divider.every(cell=>/^:?-+:?$/.test(cell))){
       ++i;
@@ -773,13 +814,9 @@ function renderBlocks(text, report, marks, staticRefs=false) {
       html.push("<hr>");
       continue;
     }
-    const unordered = line.match(/^([ \t]*)[-*+]\s+(.+)$/),
-      ordered = line.match(/^([ \t]*)(\d+)[.)]\s+(.+)$/);
-    if (unordered || ordered) {
-      const tag = unordered ? "ul" : "ol",
-        indent = indentWidth(unordered ? unordered[1] : ordered[1]),
-        item = unordered ? unordered[2] : ordered[3],
-        start = ordered ? Number(ordered[2]) : 1;
+    const listItem=markdownListItem(line);
+    if(listItem) {
+      const {tag,indent,item,start}=listItem;
       if (paragraph.length || quote.length) flushParagraphAndQuote();
       while (listStack.length && listStack[listStack.length - 1].indent > indent) {
         closeListTo(listStack.length - 1);
@@ -802,7 +839,8 @@ function renderBlocks(text, report, marks, staticRefs=false) {
         const checked = taskMatch[1].toLowerCase() === "x";
         html.push(`<li class="task-list-item"><input type="checkbox" class="task-checkbox" disabled${checked ? " checked" : ""}>${inline(taskMatch[2] || "")}`);
       } else {
-        html.push(`<li>${inline(item)}`);
+        const reading=marks?.size&&indent===0?noteAt(offsets[i]+listItem.offset+item.indexOf(item.trim())):"";
+        html.push(`<li>${inline(item)}${reading}`);
       }
       listStack[listStack.length - 1].liOpen = true;
       continue;

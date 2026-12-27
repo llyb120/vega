@@ -156,9 +156,10 @@ const fixture = String.raw`
       selected[0].querySelector(".draft-body").textContent.includes("核验结果：共两项通过。"), "Target did not locate the specified revision");
     requested(["second"]);
     let preview, exported, filename;
-    const submit = HTMLFormElement.prototype.submit;
+    const submit = HTMLFormElement.prototype.submit, open=window.open;
     const create = URL.createObjectURL, click = HTMLAnchorElement.prototype.click;
     try {
+      window.open=()=>({document:document.implementation.createHTMLDocument("preview"),close(){},closed:false});
       HTMLFormElement.prototype.submit = function() { preview = new FormData(this); };
       URL.createObjectURL = blob => { exported = blob; return "blob:fixture"; };
       HTMLAnchorElement.prototype.click = function() { filename = this.download; };
@@ -172,9 +173,9 @@ const fixture = String.raw`
       const html = await exported.text();
       check(filename.endsWith(".html") && filename.includes("V2") && html.includes("未验收") && html.includes("共两项通过") &&
         !html.includes("改动汇总"), "Draft HTML did not preserve version and body");
-      requested(["second"]);
+      requested(["second","second","second"]);
     } finally {
-      HTMLFormElement.prototype.submit=submit; URL.createObjectURL=create; HTMLAnchorElement.prototype.click=click;
+      window.open=open;HTMLFormElement.prototype.submit=submit; URL.createObjectURL=create; HTMLAnchorElement.prototype.click=click;
     }
     app.unmount();
 
@@ -200,8 +201,9 @@ const fixture = String.raw`
     const held=host.querySelector(".delivery-versions");
     check(held.querySelector(".draft-actions").getAttribute("aria-label").includes("宿主核验有缺口") && held.querySelector(".draft-actions").getAttribute("aria-label").includes("未进行语义复核"),"Host gap action missing honest status");
     let heldPreview,heldExport,heldFilename;
-    const submitHeld=HTMLFormElement.prototype.submit,createHeld=URL.createObjectURL,clickHeld=HTMLAnchorElement.prototype.click;
+    const submitHeld=HTMLFormElement.prototype.submit,createHeld=URL.createObjectURL,clickHeld=HTMLAnchorElement.prototype.click,openHeld=window.open;
     try {
+      window.open=()=>({document:document.implementation.createHTMLDocument("preview"),close(){},closed:false});
       HTMLFormElement.prototype.submit=function(){heldPreview=new FormData(this)};
       URL.createObjectURL=blob=>{heldExport=blob;return "blob:held"};
       HTMLAnchorElement.prototype.click=function(){heldFilename=this.download};
@@ -210,7 +212,7 @@ const fixture = String.raw`
       check(label.includes("宿主核验有缺口") && label.includes("未进行语义复核") && !label.includes("复核中") && !label.includes("待补证") && heldPreview.get("html").includes("共一项通过") && !heldPreview.get("html").includes("共两项通过"),"Held exact host preview mislabeled or wrong version");
       button(held,"导出").click();await settle();button(held,"HTML").click();await settle();
       check(heldFilename.includes("宿主核验有缺口") && (await heldExport.text()).includes("共一项通过"),"Held same-version HTML export lost host status or original report");
-    } finally {HTMLFormElement.prototype.submit=submitHeld;URL.createObjectURL=createHeld;HTMLAnchorElement.prototype.click=clickHeld;}
+    } finally {window.open=openHeld;HTMLFormElement.prototype.submit=submitHeld;URL.createObjectURL=createHeld;HTMLAnchorElement.prototype.click=clickHeld;}
     live.unmount();
   }
   async function checkAttachments() {
@@ -301,7 +303,7 @@ const fixture = String.raw`
     check(!unknown.classList.contains("revision-history")&&button(unknown,"上一版不可用").disabled,"Guessed unknown legacy");
     check(!other.classList.contains("revision-history")&&button(other,"上一版不可用").disabled,"Crossed task frame");
     check(!published.classList.contains("revision-history")&&published.textContent.includes("最近已交付")&&published.textContent.includes("正文 21 字符"),"Lost last published");
-    check(!diagram.classList.contains("revision-history")&&diagram.textContent.includes("正文 0 字符")&&button(diagram,"上一版不可用").disabled,"Linked unrelated diagram");
+    check(!diagram.classList.contains("revision-history")&&diagram.textContent.includes("无独立正文 · 快照 100 字符")&&button(diagram,"上一版不可用").disabled,"Linked unrelated diagram");
     check(old.classList.contains("revision-history")&&old.textContent.includes("已被 V4 替代")&&old.textContent.includes("快照 "),"Unclear revision state");
     button(pending,"与上一版对比").click();await settle();check(calls.join(",")==="v2,v4","Wrong predecessor");
     target.value="v1";await settle();check(old.querySelector(".draft-body")?.textContent.includes("正文：v1")&&!pending.querySelector(".version-panel"),"Wrong historical link");

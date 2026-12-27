@@ -233,15 +233,16 @@ function exportBody(markdown, images, base, archiveBase, relativeArchives = fals
  * images: from fetchArchivedImages, to embed archived images; without it they stay absolute links to this server
  * (or relative /api/... paths when relativeArchives is true for server-hosted HTML previews).
  */
-export function buildResultHtmlDocument({ title, request, markdown, origin, images, archiveBase, relativeArchives, reading } = {}) {
+export function buildResultHtmlDocument({ title, request, markdown, origin, images, archiveBase, relativeArchives, reading, appendix, referenceNotice } = {}) {
   const base = origin || (typeof location !== "undefined" ? location.origin : "");
   const heading = escapeXml(title || "任务结果");
   const asked = String(request || "").trim()
     ? `<section class="request markdown-body"><div class="request-label">原始要求</div>${exportBody(request, images, base, archiveBase, Boolean(relativeArchives))}</section>`
     : "";
-  const refs = reading?.sources?.length ? '<section aria-label="参考依据"><h2>参考依据</h2><p>以下是报告中的原句，不是来源引文。编号标明对应记录；据此作出的推断未经独立验证。导出文件不含受限原始记录。</p><ol>'+reading.sources.map(s=>'<li id="vega-ref-'+Number(s.n)+'" value="'+Number(s.n)+'">'+(s.text?'<b>报告原句：</b>'+escapeXml(s.text)+'<br>':'')+'出处类型：'+escapeXml(s.kind)+'。'+escapeXml(s.limit)+'</li>').join("")+'</ol></section>' : '';
+  const refs = reading?.sources?.length ? '<section aria-label="参考依据"><h2>参考依据</h2><p>以下是报告中的原句，不是来源引文。编号标明对应记录；据此作出的推断未经独立验证。导出文件不含受限原始记录。</p><ol>'+reading.sources.map(s=>'<li id="vega-ref-'+Number(s.n)+'" value="'+Number(s.n)+'">'+(s.text?'<b>报告原句：</b>'+escapeXml(s.text)+'<br>':'')+'出处类型：'+escapeXml(s.kind)+'。'+escapeXml(s.limit)+'</li>').join("")+'</ol></section>' : referenceNotice?'<section aria-label="参考依据"><p>'+escapeXml(referenceNotice)+'</p></section>':'';
+  const supplement=appendix?'<section class="delivery-appendix" aria-label="交付补充说明">'+exportBody(appendix,images,base,archiveBase,Boolean(relativeArchives),true)+'</section>':"";
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${heading}</title><style>${PRINT_CSS}</style></head>` +
-    `<body><h1 class="doc-title">${heading}</h1>${asked}<main class="markdown-body">${exportBody(markdown, images, base, archiveBase, Boolean(relativeArchives), true, reading)}${refs}</main><script>${LIGHTBOX_SCRIPT}</script></body></html>`;
+    `<body><h1 class="doc-title">${heading}</h1>${asked}<main class="markdown-body">${exportBody(markdown, images, base, archiveBase, Boolean(relativeArchives), true, reading)}${supplement}${refs}</main><script>${LIGHTBOX_SCRIPT}</script></body></html>`;
 }
 
 export function submitHtmlPreviewForm(fields, { action = "/api/previews/html", target = "_blank", ownerDocument = document } = {}) {
@@ -312,11 +313,11 @@ function resolvePreviewUrl(url) {
  * @param {number} [hooks.timeoutMs]
  */
 export async function previewHtml(
-  { title, request, markdown, archiveBase, origin, employeeId, taskId, groupId, csrf, reading } = {},
+  { title, request, markdown, archiveBase, origin, employeeId, taskId, groupId, csrf, reading, appendix, referenceNotice } = {},
   { open, fetcher, submitForm, timeoutMs = PREVIEW_FETCH_TIMEOUT_MS } = {},
 ) {
   if (!canPreviewHtml(markdown)) throw Error("当前产物不支持 HTML 预览");
-  const doc = buildResultHtmlDocument({ title, request, markdown, origin, archiveBase, reading, relativeArchives: true });
+  const doc = buildResultHtmlDocument({ title, request, markdown, origin, archiveBase, reading, appendix, referenceNotice, relativeArchives: true });
   const token = csrf ?? getPreviewCsrf();
   const fields = {
     title: title || "任务结果",

@@ -2,7 +2,6 @@
 import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from "vue";
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
-import {reportReadingModel,staticReading} from "./report-reading.js";
 import ReportReading from "./ReportReading.vue";
 import { fileVerificationAssets, verificationAnchored } from "./verification-media.js";
 import StepOutputTimeline from "./StepOutputTimeline.vue";
@@ -48,6 +47,7 @@ import {
 import { canPreviewHtml, deliveryVersionPath, exportTitleOf } from "./export-meta.js";
 import { previewHtml, submitHtmlPreviewForm } from "./html-preview.js";
 import { exportResult } from "./export-result.js";
+import { readFrozenVersion,captureFrozenAppendix,frozenVersionDocument } from "./version-export.js";
 import { formatChunkLoadError } from "./chunk-recovery.js";
 import { filesArchiveBase } from "./markdown.js";
 import { deliveryView, parseTaskResultSections, taskExportMarkdown } from "./task-result-format.js";
@@ -504,10 +504,10 @@ const currentReportVersion = computed(() => {
   return matches.length===1?matches[0]:null;
 });
 // A frozen publication is loaded only when its report is actually read.
-const readingDetail=shallowRef(null),readingBody=ref(null);let readingRequest,readingEpoch=0;
-function resetReading(){readingEpoch++;readingRequest?.controller.abort();readingRequest=undefined;readingDetail.value=null;}
+const readingDetail=shallowRef(null),readingBody=ref(null);let readingRequest,readingEpoch=0,pendingReportPreview;
+function resetReading(){readingEpoch++;pendingReportPreview?.close();pendingReportPreview=undefined;readingRequest?.controller.abort();readingRequest=undefined;readingDetail.value=null;}
 watch([()=>props.employeeId,()=>props.groupId,()=>props.task?.id,()=>props.api,()=>currentReportVersion.value?.id,
-  ()=>props.task?.hostAcceptance?.digest,()=>props.task?.summary,()=>props.task?.status,()=>props.task?.deliverable,()=>props.task?.result,activeView],resetReading,{flush:"sync"});
+  ()=>props.task?.hostAcceptance?.digest,()=>props.task?.summary,()=>props.task?.status,()=>props.task?.deliverable,()=>props.task?.result,()=>props.task?.completion,()=>props.task?.caveats,activeView],resetReading,{flush:"sync"});
 onBeforeUnmount(resetReading);
 function loadReading(recheck=false,includeEmpty=false){
   const v=currentReportVersion.value,a=props.task?.hostAcceptance,digest=a?.digest;
@@ -520,7 +520,7 @@ function loadReading(recheck=false,includeEmpty=false){
   const req={controller,promise:null};readingRequest=req;
   req.promise=(async()=>{
     try{
-      const d=await props.api(path,"GET",undefined,{signal:controller.signal});
+      const d=await readFrozenVersion(props.api,path,v,controller.signal);
       if(epoch===readingEpoch&&!controller.signal.aborted&&d?.id===v.id&&typeof d.text==="string"&&d.hostAcceptance?.digest===digest){
         readingDetail.value=d;return d;
       }
@@ -635,12 +635,12 @@ const canPreview = computed(() => canPreviewHtml(exportMarkdown.value));
 // Capture the clicked publication before any permission read: selection A can
 // change while its version request is in flight. Never resume by reading live B.
 function exportSnapshot(){
-  const epoch=readingEpoch,id=currentReportVersion.value?.id;
+  const epoch=readingEpoch,version=currentReportVersion.value,appendix=captureFrozenAppendix(props.task,version);
   const params={title:exportTitleOf(props.task.title||props.task.text),request:props.task.text,markdown:exportMarkdown.value,
     archiveBase:archiveBase.value,employeeId:props.employeeId,taskId:props.task.id,
     groupId:props.groupId||props.task.group?.groupId,csrf:props.csrf||undefined};
-  return {params,scope:()=>epoch===readingEpoch&&params.markdown===exportMarkdown.value,
-    addReading(d){return {...params,reading:staticReading(reportReadingModel(d,id),params.markdown)};}};
+  const scope=()=>epoch===readingEpoch&&params.markdown===exportMarkdown.value;
+  return {params,scope,addReading(d){return {...params,shouldPublish:scope,...(d&&frozenVersionDocument(d,version,appendix))};}};
 }
 async function runExport(format) {
   if(exporting.value)return;
@@ -664,7 +664,7 @@ async function runPreview(){
     if(read?.then){
       // Reserve a real target on the tap; publish via a native form within
       // that window, not another window.open after the authorization request.
-      tab=window.open("","_blank");
+      tab=window.open("","_blank");pendingReportPreview=tab;
       if(!tab)throw Error("浏览器拦截了预览窗口，请允许弹出窗口后重试。");
       tab.opener=null;tab.document.title="正在打开报告";tab.document.body.textContent="正在读取所选版本…";
     }
@@ -674,8 +674,9 @@ async function runPreview(){
     if(tab?.closed)return;
     const hooks=tab?{submitForm:(fields,options)=>submitHtmlPreviewForm(fields,{...options,target:"_self",ownerDocument:tab.document})}:undefined;
     await previewHtml(snap.addReading(d),hooks);
+    if(pendingReportPreview===tab)pendingReportPreview=undefined;
     if(snap.scope())exportOpen.value=false;
-  }catch(e){tab?.close();if(snap.scope())exportError.value=e?.message||String(e);}
+  }catch(e){tab?.close();if(pendingReportPreview===tab)pendingReportPreview=undefined;if(snap.scope())exportError.value=e?.message||String(e);}
   finally{exporting.value=false;}
 }
 async function moveToClient() {

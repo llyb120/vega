@@ -23,11 +23,15 @@ export function reportReadingModel(version,id) {
     }
   }
   if(!rows.length)return;
-  const units=plainReportStatementUnits(body), entries=[],keys=new Map(),places=new Map();
+  const units=plainReportStatementUnits(body,{legacyListItems:true}), entries=[],keys=new Map(),places=new Map();
   for(const row of rows){
     if(!bounded(row.claim))continue;
     const at=unique(body,row.claim),u=units.get(at);
     if(!u||u.chars!==row.claim.length||row.surface&&u.surface!==row.surface)continue;
+    // A legacy per-requirement claim was already frozen at a verified
+    // statement boundary. A structured surface from the newer sidecar
+    // must never be reinterpreted as something else.
+    if(u.surface==="legacy_list_item"&&row.surface)continue;
     const e={row,start:at,surface:u.surface,text:row.claim};
     entries.push(e);keys.set(row.key,keys.has(row.key)?null:e);places.set(at,places.has(at)?null:e);
   }
@@ -67,7 +71,7 @@ export function readingView(model,text) {
   if(!model||typeof text!=="string"||!text)return;
   const body=model.body,base=body===text?0:unique(body,text);
   if(base<0||base&& !/[\r\n]/.test(body[base-1])||base+text.length<body.length&&!/[\r\n]/.test(body[base+text.length]))return;
-  const units=plainReportStatementUnits(text),items=[],marks=new Map(),sources=new Map();
+  const units=plainReportStatementUnits(text,{legacyListItems:true}),items=[],marks=new Map(),sources=new Map();
   for(const i of model.items){
     const at=i.start-base,u=units.get(at);
     if(!u||u.surface!==i.surface||u.chars!==i.text.length||text.slice(at,at+u.chars)!==i.text)continue;

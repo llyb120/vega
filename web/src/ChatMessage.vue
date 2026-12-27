@@ -29,8 +29,9 @@ import { taskDisplayStatus, taskLabel, taskTone, shortTime } from "./task-status
 import { cleanTaskTitle, taskDisplayTitle } from "./conversation";
 import { chainEdgeLabel } from "../../shared/task-chain";
 import PressMention from "./PressMention.vue";
-import { canPreviewHtml, deliveryVersionPath, exportTitleOf } from "./export-meta.js";
-import { previewHtml } from "./html-preview.js";
+import { canPreviewHtml, deliveryVersionPath, publicationTaskPath, exportTitleOf } from "./export-meta.js";
+import { previewHtml,submitHtmlPreviewForm } from "./html-preview.js";
+import { readFrozenVersion,captureFrozenAppendix,captureFreshFrozenAppendix,frozenVersionDocument,matchesAcceptedPublication } from "./version-export.js";
 import { taskExportMarkdown } from "./task-result-format.js";
 import { exportResult } from "./export-result.js";
 import { formatChunkLoadError } from "./chunk-recovery.js";
@@ -65,6 +66,7 @@ const props = defineProps({
   loadStepOutput: Function,
   loadTask: Function,
   reportApi: Function,
+  publicationApi: Function, // Read-only exact publication GET; never used by mutation actions.
   canAcceptInterim: Boolean,
   canAnswer: Boolean,
   quotable: Boolean,
@@ -493,38 +495,79 @@ const archiveEmployeeId = computed(() => {
   return (!props.message.author || props.message.author.kind === "employee") ? props.employeeId : "";
 });
 const archiveBase = computed(() => filesArchiveBase(archiveEmployeeId.value, archiveTaskId.value));
+// Both the full-version reader and the quick HTML/PDF actions use one
+// exact scoped GET. Cached display content is not an export authorization.
+const selectedReportVersion=computed(()=>requirementCard.value?null:
+  isHistoryVersionCard.value?activeVersion.value:props.message.deliveryVersion);
 const versionDetail = ref(null), versionReadError = ref(""), versionReadBusy = ref(false);
-let versionReadRequest;
+let versionReadRequest,versionEpoch=0,pendingPreviewTab,appendixRequest;
 function resetVersionRead() {
-  versionReadRequest?.abort();
+  versionEpoch++;
+  pendingPreviewTab?.close();pendingPreviewTab=undefined;
+  versionReadRequest?.controller.abort();
   versionReadRequest=undefined;
+  appendixRequest?.abort();appendixRequest=undefined;
   versionDetail.value=null;
   versionReadError.value="";
   versionReadBusy.value=false;
+  exportOpen.value=false;
+  exportError.value="";
 }
-watch([()=>activeVersion.value?.id,()=>activeVersion.value?.hostAcceptance?.digest,linkedTaskId,archiveEmployeeId,()=>props.groupId,()=>props.reportApi],resetVersionRead,{flush:"sync"});
-onBeforeUnmount(resetVersionRead);
-const exactVersionPath=computed(()=>versionLink.value && archiveEmployeeId.value ?
+const exactVersionPath=computed(()=>versionLink.value && archiveEmployeeId.value && archiveTaskId.value===versionLink.value.taskId ?
   deliveryVersionPath({employeeId:archiveEmployeeId.value,taskId:versionLink.value.taskId,groupId:props.groupId},versionLink.value.versionId):"");
 const canReadExactVersion=computed(()=>Boolean(props.reportApi && exactVersionPath.value && (!currentVersionVisible.value||archiveRow.value)));
+const exactExportVersion=computed(()=>{
+  const v=selectedReportVersion.value;
+  if(!v?.id||!isFinalDeliveryVersionStatus(v.status)||versionLink.value?.versionId!==v.id||!exactVersionPath.value)return;
+  const task=linkedTask.value;
+  const records=(task?.deliveryVersions||[]).filter(r=>r.id===v.id);
+  if(records.length>1)return;
+  const live=records[0]?.hostAcceptance?.digest,recorded=v.hostAcceptance?.digest;
+  if(live&&recorded&&live!==recorded)return;
+  const digest=recorded||live;
+  return {id:v.id,hostAcceptance:digest?{digest}:undefined};
+});
+watch([()=>selectedReportVersion.value?.id,()=>selectedReportVersion.value?.hostAcceptance?.digest,
+  ()=>selectedReportVersion.value?.status,()=>exactExportVersion.value?.hostAcceptance?.digest,exactVersionPath,
+  linkedTaskId,archiveEmployeeId,()=>props.groupId,()=>props.reportApi,()=>props.publicationApi,()=>props.loadTask,()=>props.employeeId,()=>props.viewerId,
+  ()=>props.message.seq,currentVersionVisible,canReadExactVersion,()=>statusOf({id:archiveTaskId.value})],resetVersionRead,{flush:"sync"});
+onBeforeUnmount(resetVersionRead);
 // Missing IDs must not compare equal: ordinary task/step notices have no
 // selected version or detail. Keep the exact-version body gated by its read path.
 const showExactVersionDetail = computed(() => Boolean(canReadExactVersion.value && versionDetail.value &&
-  activeVersion.value && versionDetail.value.id === activeVersion.value.id));
-watch(canReadExactVersion, allowed => { if (!allowed) resetVersionRead(); }, { flush: "sync" });
+  selectedReportVersion.value && versionDetail.value.id === selectedReportVersion.value.id));
+function readVersion(version,path=exactVersionPath.value,api=props.reportApi){
+  if(versionReadRequest){
+    if(versionReadRequest.api===api&&versionReadRequest.path===path&&versionReadRequest.id===version.id&&
+      versionReadRequest.digest===version.hostAcceptance?.digest)return versionReadRequest.promise;
+    throw Error("版本读取范围已变化，请重新打开报告。");
+  }
+  const controller=new AbortController(),epoch=versionEpoch;
+  const request={controller,promise:null,api,path,id:version.id,digest:version.hostAcceptance?.digest};versionReadRequest=request;
+  versionReadBusy.value=true;versionReadError.value="";
+  request.promise=(async()=>{
+    try{
+      const d=await readFrozenVersion(api,path,version,controller.signal);
+      if(epoch!==versionEpoch||path!==exactVersionPath.value||controller.signal.aborted)return;
+      return d;
+    }catch(error){
+      if(epoch===versionEpoch&&!controller.signal.aborted){
+        versionDetail.value=null;versionReadError.value=error?.message||"读取版本失败";throw error;
+      }
+    }finally{
+      if(versionReadRequest===request){versionReadBusy.value=false;versionReadRequest=undefined;}
+    }
+  })();
+  return request.promise;
+}
 async function readExactVersion(){
   if(!canReadExactVersion.value||versionReadBusy.value)return;
-  const path=exactVersionPath.value, wanted=activeVersion.value?.id;
   if(versionDetail.value){versionDetail.value=null;return;}
-  const request=versionReadRequest=new AbortController();
-  versionReadBusy.value=true;versionReadError.value="";
+  const epoch=versionEpoch;
   try{
-    const detail=await props.reportApi(path,"GET",undefined,{signal:request.signal});
-    if(request.signal.aborted||!canReadExactVersion.value)return;
-    if(detail?.id!==wanted||path!==exactVersionPath.value||activeVersion.value?.hostAcceptance?.digest&&detail?.hostAcceptance?.digest!==activeVersion.value.hostAcceptance.digest)throw Error("原版本已不可见");
-    versionDetail.value=detail;
-  }catch(error){if(!request.signal.aborted)versionReadError.value=error?.message||"读取版本失败";}
-  finally{if(versionReadRequest===request){versionReadBusy.value=false;versionReadRequest=undefined;}}
+    const d=await readVersion(exactExportVersion.value||selectedReportVersion.value);
+    if(d&&epoch===versionEpoch&&canReadExactVersion.value)versionDetail.value=d;
+  }catch{/* reader's scoped error is already displayed */}
 }
 
 // Verification movies follow the immutable selected version, never its neighboring
@@ -556,8 +599,8 @@ const displayedFiles=computed(()=>{
   });
 });
 
-const canExport = computed(() => currentVersionVisible.value && reportReceipt.value && (!!exportMarkdown.value || canLazyLoadExport.value));
-const canPreview = computed(() => currentVersionVisible.value && reportReceipt.value && (canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
+const canExport = computed(() => currentVersionVisible.value && reportReceipt.value && (!!exactExportVersion.value || !!exportMarkdown.value || canLazyLoadExport.value));
+const canPreview = computed(() => currentVersionVisible.value && reportReceipt.value && (!!exactExportVersion.value || canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
 const exportTitle = computed(() => exportTitleOf(linkedTask.value?.text || props.message.tasks?.[0]?.title));
 // Delivery bubbles contain a short receipt. Fetch the full report and its current
 // annotation version only when requested, including for historical messages.
@@ -659,48 +702,152 @@ function reportSubmitted(result) {
   reportTask.value = null;
   if (result.id) emit("task", result.id);
 }
-async function resolveExportTask() {
-  if (exportMarkdown.value) return { task: linkedTask.value, markdown: exportMarkdown.value };
-  if (!props.loadTask || !linkedTaskId.value) return { task: linkedTask.value, markdown: "" };
-  const fresh = await props.loadTask(linkedTaskId.value);
-  if (fresh?.id) loadedLinkedTask.value = fresh;
-  const md = taskExportMarkdown(fresh);
-  return { task: fresh || linkedTask.value, markdown: md };
+function exportSnapshot(){
+  const epoch=versionEpoch,id=versionLink.value?.taskId||linkedTaskId.value,version=exactExportVersion.value,task=linkedTask.value;
+  // The chat list deliberately strips completion/result/deliverable. A cached
+  // detail from some earlier click is not a fresh authorization to append it.
+  const listed=taskInfoOf(id),compact=!listed||listed.reportOmitted===true||task?.reportOmitted===true;
+  const routeGroup=props.groupId,readerEmployee=props.employeeId;
+  const appendixTask=compact&&listed?{...listed,result:undefined,completion:undefined,deliverable:undefined}:compact?undefined:task;
+  const titleTask=compact?listed:task,knownGroup=routeGroup||listed?.group?.groupId||(!compact?task?.group?.groupId:undefined);
+  const scope=()=>epoch===versionEpoch&&currentVersionVisible.value&&reportReceipt.value&&id===(versionLink.value?.taskId||linkedTaskId.value);
+  const params={title:exportTitleOf(titleTask?.text||props.message.tasks?.[0]?.title),request:titleTask?.text,
+    markdown:exportMarkdown.value,archiveBase:archiveBase.value,employeeId:archiveEmployeeId.value||props.employeeId,
+    taskId:id,groupId:knownGroup,shouldPublish:scope};
+  return {scope,params,version,task,versioned:!!selectedReportVersion.value?.id,
+    path:exactVersionPath.value,api:props.publicationApi||props.reportApi,loadTask:props.loadTask,
+    compact,routeGroup,readerEmployee,listedStatus:listed?.status,listedDigest:listed?.hostAcceptance?.digest,
+    detailScope:{employeeId:params.employeeId,taskId:id,groupId:knownGroup},
+    appendix:captureFrozenAppendix(appendixTask,version)};
+}
+async function resolveExportTask(snap){
+  const digest=snap.version?.hostAcceptance?.digest;
+  if(snap.versioned&&!snap.version)throw Error("无法确认本版报告，未读取其他版本。");
+  if(snap.params.markdown&&(!digest||matchesAcceptedPublication(snap.task,snap.version)))return snap.params;
+  if(!snap.loadTask||!snap.params.taskId){
+    if(digest)throw Error("无法确认本版报告，未读取其他版本。");
+    return snap.params;
+  }
+  const fresh=await snap.loadTask(snap.params.taskId);
+  if(!snap.scope()||fresh?.id!==snap.params.taskId)return;
+  if(digest&&!matchesAcceptedPublication(fresh,snap.version))throw Error("所选交付版本已变化，请重新打开报告。");
+  loadedLinkedTask.value=fresh;
+  return {...snap.params,title:exportTitleOf(fresh.text||snap.params.title),request:fresh.text,
+    markdown:taskExportMarkdown(fresh),groupId:snap.params.groupId||fresh.group?.groupId};
+}
+const appendixUnavailable="> 本次保留所选冻结报告；未能核对同一版本另存的验证记录。";
+async function readCompactAppendix(snap,d){
+  if(!snap.compact)return {appendix:snap.appendix};
+  const limited={appendix:snap.appendix,notice:appendixUnavailable};
+  const digest=snap.version?.hostAcceptance?.digest;
+  // Do not query the live task if the list already identifies a newer run,
+  // or if this older publication has no immutable accepted digest at all.
+  if(!digest||snap.listedStatus&&snap.listedStatus!=="done"||
+    snap.listedDigest&&snap.listedDigest!==digest)return limited;
+  const scope=snap.detailScope;
+  if(!scope.employeeId||!scope.taskId||!snap.scope())return limited;
+  // Existing private task loader is bound to its employee. A group must use
+  // its original group/member/task detail route, never the private loader.
+  const read=snap.routeGroup
+    ? (snap.api&&(signal=>snap.api(publicationTaskPath({employeeId:scope.employeeId,taskId:scope.taskId,groupId:snap.routeGroup}),"GET",undefined,{signal})))
+    : (snap.loadTask&&snap.readerEmployee===scope.employeeId&&(signal=>snap.loadTask(scope.taskId,{signal})));
+  if(!read)return limited;
+  const controller=appendixRequest=new AbortController();
+  try {
+    const full=await read(controller.signal);
+    if(controller.signal.aborted||!snap.scope())return;
+    const listed=taskInfoOf(scope.taskId);
+    if(listed?.status&&listed.status!=="done"||listed?.hostAcceptance?.digest&&listed.hostAcceptance.digest!==digest)return limited;
+    const appendix=captureFreshFrozenAppendix(full,snap.version,scope);
+    return appendix?{appendix}:limited;
+  }catch(error){
+    if(controller.signal.aborted||!snap.scope())return;
+    // A late access denial is stronger than our previous successful GET.
+    // Fail closed instead of publishing a potentially revoked snapshot.
+    const status=error?.status??error?.statusCode;
+    if(status===401||status===403)throw Error("当前访问权限已变化，无法导出本版报告。");
+    if(status===404){
+      // Some membership/record revocations deliberately look like not-found.
+      // Reauthorize this same immutable version on this exceptional path;
+      // no fallback to a different task or version.
+      const current=await readVersion(snap.version,snap.path,snap.api);
+      if(!snap.scope()||!current)return;
+      if(current.text!==d.text)throw Error("本版报告已变化，请重新打开。");
+      return {...limited,reauthorized:current};
+    }else if(!(error?.network||error?.timeout||status>=500)){
+      // An adapter without trustworthy error classification might have
+      // rejected access. Do not treat that uncertainty as permission.
+      throw Error("未能确认本版补充记录的访问权限，请重新打开报告。");
+    }
+    return limited;
+  }finally{if(appendixRequest===controller)appendixRequest=undefined;}
+}
+async function staticExport(snap){
+  if(!snap.versioned)return resolveExportTask(snap);
+  if(!snap.version)throw Error("无法确认本版报告，未读取其他版本。");
+  if(!snap.api){
+    // Some already-authorized read-only integrations only provide a full
+    // task reader. Retain that export, but only from the identical accepted
+    // publication digest and version. No fallback after a denied version GET.
+    if(!snap.loadTask||!snap.params.taskId||snap.routeGroup||snap.readerEmployee!==snap.detailScope.employeeId)throw Error("当前无法读取所选版本。");
+    const fresh=await snap.loadTask(snap.params.taskId);
+    if(!snap.scope())return;
+    if(!captureFreshFrozenAppendix(fresh,snap.version,snap.detailScope))throw Error("所选交付版本已变化，请重新打开报告。");
+    return {...snap.params,title:exportTitleOf(fresh.text||snap.params.title),request:fresh.text,
+      markdown:taskExportMarkdown(fresh),referenceNotice:"本次未读取冻结的来源关联，未附结论级依据编号。"};
+  }
+  const d=await readVersion(snap.version,snap.path,snap.api);
+  if(!snap.scope()||!d)return;
+  if(!canPreviewHtml(d.text))throw Error("该版本暂无可导出的完整结果");
+  const supplement=await readCompactAppendix(snap,d);
+  if(!snap.scope()||!supplement)return;
+  return {...snap.params,...frozenVersionDocument(supplement.reauthorized||d,snap.version,supplement.appendix,supplement.notice)};
 }
 async function runExport(format) {
   if (exporting.value) return;
+  const snap=exportSnapshot();
   exporting.value = true;
   exportError.value = "";
   try {
-    const resolved = await resolveExportTask();
-    if (!resolved.markdown) throw Error("该任务暂无可导出的完整结果");
-    await exportResult(format, { title: exportTitleOf(resolved.task?.text || props.message.tasks?.[0]?.title), request: resolved.task?.text, markdown: resolved.markdown, archiveBase: archiveBase.value });
-    exportOpen.value = false;
+    // Document/spreadsheet export retains its existing data and layout path.
+    const params=await (["html","pdf"].includes(format)?staticExport(snap):resolveExportTask(snap));
+    if(!snap.scope()||!params)return;
+    if (!params.markdown) throw Error("该任务暂无可导出的完整结果");
+    await exportResult(format,params);
+    if(snap.scope())exportOpen.value = false;
   } catch (error) {
-    exportError.value = formatChunkLoadError(error);
+    if(snap.scope())exportError.value = formatChunkLoadError(error);
   } finally {
     exporting.value = false;
   }
 }
 async function runPreview() {
   if (exporting.value || !canPreview.value) return;
+  const snap=exportSnapshot();
   exporting.value = true;
   exportError.value = "";
+  let tab;
   try {
-    const resolved = await resolveExportTask();
-    if (!canPreviewHtml(resolved.markdown)) throw Error("该交付内容暂不支持 HTML 预览");
-    await previewHtml({
-      title: exportTitleOf(resolved.task?.text || props.message.tasks?.[0]?.title),
-      request: resolved.task?.text,
-      markdown: resolved.markdown,
-      archiveBase: archiveBase.value,
-      employeeId: props.employeeId,
-      taskId: linkedTaskId.value,
-      groupId: props.groupId || resolved.task?.group?.groupId,
-    });
-    exportOpen.value = false;
+    // Reserve the popup while the tap still grants activation. Native form
+    // submission in that tab also works when mobile freezes its opener.
+    if(snap.versioned||!snap.params.markdown){
+      tab=window.open("","_blank");
+      pendingPreviewTab=tab;
+      if(!tab)throw Error("浏览器拦截了预览窗口，请允许弹出窗口后重试。");
+      tab.opener=null;tab.document.title="正在打开报告";tab.document.body.textContent="正在读取所选版本…";
+    }
+    const params=await staticExport(snap);
+    if(!snap.scope()||!params){tab?.close();return;}
+    if (!canPreviewHtml(params.markdown)) throw Error("该交付内容暂不支持 HTML 预览");
+    if(tab?.closed)return;
+    const hooks=tab?{submitForm:(fields,options)=>submitHtmlPreviewForm(fields,{...options,target:"_self",ownerDocument:tab.document})}:undefined;
+    await previewHtml(params,hooks);
+    if(pendingPreviewTab===tab)pendingPreviewTab=undefined;
+    if(snap.scope())exportOpen.value = false;
   } catch (error) {
-    exportError.value = error?.message || String(error);
+    tab?.close();
+    if(pendingPreviewTab===tab)pendingPreviewTab=undefined;
+    if(snap.scope())exportError.value = error?.message || String(error);
   } finally {
     exporting.value = false;
   }

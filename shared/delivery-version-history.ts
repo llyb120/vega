@@ -162,7 +162,9 @@ export function deliveryRevisionRows<T extends DeliveryVersionRef>(versions: rea
   });
 }
 export function deliveryRevisionSize(version:{bodyChars?:number;chars?:number}) {
-  if(typeof version.bodyChars==="number"&&Number.isSafeInteger(version.bodyChars)&&version.bodyChars>=0)return `正文 ${version.bodyChars.toLocaleString()} 字符`;
+  if(version.bodyChars===0)return typeof version.chars==="number"&&Number.isSafeInteger(version.chars)&&version.chars>=0
+    ? `无独立正文 · 快照 ${version.chars.toLocaleString()} 字符` : "无独立正文";
+  if(typeof version.bodyChars==="number"&&Number.isSafeInteger(version.bodyChars)&&version.bodyChars>0)return `正文 ${version.bodyChars.toLocaleString()} 字符`;
   return typeof version.chars==="number"&&Number.isSafeInteger(version.chars)&&version.chars>=0?`快照 ${version.chars.toLocaleString()} 字符`:"";
 }
 
