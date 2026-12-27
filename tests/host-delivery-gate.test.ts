@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {mkdtemp,writeFile,rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {Store} from "../server/core/store";
+import {Store,type Message} from "../server/core/store";
 import {Engine} from "../server/core/engine";
 import {Catalog} from "../server/core/catalog";
 import {Subscriptions} from "../server/core/subscriptions";
@@ -643,5 +643,171 @@ for(const exit of [0,1])test("real missing-scope terminal bash_poll does not pre
     const finalRows=await f.store.messages(done.workSession!);
     const commits=finalRows.filter(r=>r.role==="tool"&&r.name==="task_complete");
     assert.equal(commits.length,1);assert.ok(!commits[0].error);
+  }finally{await f.close();}
+});
+
+test("same final turn can cite two independent bash results on the first eligible receipt boundary", {timeout:30000}, async()=>{
+  const f=await fixture(),quotes=["release: alpha","release: beta"],claims=["甲版本为 alpha。","乙版本为 beta。"];
+  try{
+    const task=await f.add("比较甲乙两个版本记录");let turns=0;
+    f.engine.providers.chat=async(_model,_system,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      assert(!/audit:|delivery-(?:review|preview)/.test(scene||""));
+      const notices=rows.filter(r=>r.runtime==="dynamic"&&r.name==="completion_association_hint");
+      if(++turns===1){
+        assert.equal(notices.length,0);
+        return {role:"assistant",calls:quotes.map((q,i)=>({id:"lookup"+i,name:"bash",arguments:{command:"printf '%s\\n' '"+q+"'"}}))};
+      }
+      assert.equal(turns,2);
+      assert.equal(notices.length,1,"a named, once-only hint is visible before the ordinary final call");
+      assert.match(notices[0].text!,/同一次 task_complete.coverage/);
+      const coverage=quotes.map((evidence,i)=>{
+        const row=rows.find(r=>r.role==="tool"&&r.callId==="lookup"+i);
+        assert.ok(row?.seq);assert.ok(rows.indexOf(row)<rows.indexOf(notices[0]));
+        return {id:"本次出处"+i,claim:claims[i],ref:"main#"+row.seq,evidence};
+      });
+      return call("finish","task_complete",{summary:claims.join("\n"),evidence:"两次独立本机读取。",deliverableRefs:[],coverage});
+    };
+    const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(turns,2);
+    const v=done.deliveryVersions!.at(-1)!,detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);
+    assert.ok(detail&&"text" in detail&&detail.hostAcceptance);
+    assert.equal(detail.hostAcceptance.scope,"unknown");assert.equal(detail.hostAcceptance.coverage?.denominator,null);
+    assert.deepEqual(detail.hostReportCitations?.map(c=>[c.text,c.citationState]),claims.map(c=>[c,"tool_output"]));
+    for(const [i,c] of detail.hostReportCitations!.entries()){
+      assert.equal(await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,"not-creator",async()=>true),undefined);
+      const page=await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,"owner",async()=>true);
+      assert.ok(page&&"result" in page);assert.deepEqual(page.reportCitationExcerpts,[{claimId:c.claimId,text:quotes[i]}]);
+    }
+  }finally{await f.close();}
+});
+
+test("the receipt hint keeps a requested report in the same final turn, not in the evidence field",{timeout:30000},async()=>{
+  const f=await fixture(),quote="catalog channel: stable",claim="当前目录记录的渠道为稳定版。";
+  const body=["# 发布渠道核对报告",claim,"## 阅读范围",...Array.from({length:12},(_,i)=>`${i+1}. 本次样本仅限演示目录中的这一条渠道记录，不代表生产环境部署或运行状态。`)].join("\n\n");
+  let turns=0,sawHint=false;
+  try{
+    const task=await f.add("查一下目录发布渠道，给我完整报告");
+    f.engine.providers.chat=async(_m,_sys,rows)=>{
+      if(++turns===1)return call("catalog","bash",{command:`printf '%s' '${quote}'`});
+      assert.equal(turns,2,"same final call, no separate step or repair request");
+      const receipt=rows.find(r=>r.role==="tool"&&r.callId==="catalog");assert.ok(receipt?.seq);
+      sawHint=rows.some(r=>r.name==="completion_association_hint"&&r.text?.includes("同轮回复并省略 deliverableRefs"));
+      return {...call("close","task_complete",{summary:"已核对发布渠道；部署状态不在本次核查范围。",evidence:"读取了当前目录渠道记录。",coverage:[{id:"catalog",claim,ref:"main#"+receipt.seq,evidence:quote}]}),model:_m.selection,text:body};
+    };
+    const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(turns,2);assert.ok(sawHint,"report-body guidance is only shown after a real source result");
+    const v=done.deliveryVersions!.at(-1)!,detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);
+    assert.ok(detail&&"text" in detail);assert.equal(detail.body,body);assert.equal(v.bodyChars,Array.from(body).length);
+    assert.deepEqual(detail.hostReportCitations?.map(c=>[c.text,c.citationState]),[[claim,"tool_output"]]);
+    assert.equal(detail.hostAcceptance?.coverage?.denominator,null);
+  }finally{await f.close();}
+});
+
+test("only completed, non-private current receipts can trigger optional citation guidance",async()=>{
+  const {completionCitationCandidate:eligible,completionAssociationFrame:frame}=await import("../server/core/completion-association-hint");
+  const o={value:{output:"actual output",exitCode:0}},c={id:"x",name:"bash",arguments:{}};
+  const row={role:"tool" as const,name:c.name,callId:c.id,text:o.value.output};
+  assert.equal(eligible(row,c,o),true);
+  for(const bad of [{role:"user" as const},{error:true},{historicalRead:true},{retiredContextReceipt:true},{codingGate:true},
+    {privateResultRef:"private"},{skillReplayHash:"private"},{name:"recall"},{callId:"other"}, {text:"[output truncated]"}] satisfies Partial<Message>[])
+    assert.equal(eligible({...row,...bad},c,o),false);
+  for(const bad of [{secret:"protected"},{error:true},{adaptiveObservation:{kind:"empty" as const}},
+    {adaptiveObservation:{kind:"partial" as const}},{value:{...o.value,partial:true}},{value:{...o.value,truncated:true}},
+    {value:{...o.value,exitCode:1}},{value:{...o.value,running:true}},{value:{...o.value,killed:true}},
+    {value:{...o.value,output:""}},{value:{...o.value,ok:false}},{value:{...o.value,error:"access denied"}}])
+    assert.equal(eligible(row,c,{...o,...bad}),false);
+  assert.equal(eligible({...row,name:"bash_poll"},{...c,name:"bash_poll"},o),false);
+  const browser={...c,name:"browser_view"},snap={tab:"tab",snapshotId:"snap",url:"https://official.test",text:"visible fact"};
+  assert.equal(eligible({...row,name:"browser_view",text:JSON.stringify(snap)},browser,{value:snap}),true);
+  for(const q of [{scanLimited:true},{outputLimited:true},{unsupported:true},{framesOmitted:1}]){
+    const limited={...snap,queryText:q};
+    assert.equal(eligible({...row,name:"browser_view",text:JSON.stringify(limited)},browser,{value:limited}),false);
+  }
+  const read={...c,name:"read"};
+  assert.equal(eligible({...row,name:"read",text:"1|literal"},read,{value:{text:"1|literal",totalLines:1}}),true);
+  for(const args of [{offset:2},{ranges:[{offset:1,limit:1}]}])
+    assert.equal(eligible({...row,name:"read",text:"1|literal"},{...read,arguments:args},{value:{text:"1|literal",totalLines:1}}),false);
+  const s:any={id:"s",ownerId:"o",employeeId:"e",taskId:"t",asyncCoordinator:true};
+  const t:any={id:"t",employeeId:"e",workSession:"s",status:"running"},p:any={id:"e",ownerId:"o"};
+  const f=frame(s,t,p);assert.ok(f);
+  for(const flag of ["phaseRole","readOnly","novaChecks","rsiWork","relayComputer","codingCli"])
+    assert.equal(frame({...s,[flag]:true},t,p),undefined);
+  for(const patch of [{status:"done"},{id:"old"},{workSession:"old"},{workKind:"coding"},{profile:"coding"},{rsi:true},{novaVerify:true}])
+    assert.equal(frame(s,{...t,...patch},p),undefined);
+  assert.equal(frame(s,t,{...p,ownerId:"not-owner"}),undefined);assert.equal(frame({...s,taskId:undefined},t,p),undefined);
+  for(const patch of [{revision:2},{cycleBoundarySeq:3},{runSeq:4},{planRevision:2}])assert.notEqual(frame(s,{...t,...patch},p),f);
+  assert.notEqual(frame(s,t,p,"retired-generation"),f);assert.equal(frame(s,t,p,undefined,true),undefined);
+});
+
+test("a persisted, frame-scoped citation hint never repins a folded ACP block or overwrites old primary context",async()=>{
+  const {Providers}=await import("../server/core/provider");
+  const store=await Store.open(":memory:");
+  try{
+    let provider=new Providers();
+    const user={role:"user" as const,text:"新任务",seq:1},a={role:"assistant" as const,seq:2,calls:[{id:"cmd",name:"bash",arguments:{}}]},
+      receipt={role:"tool" as const,seq:3,callId:"cmd",name:"bash",text:"result"};
+    const h={frame:"current",receiptSeq:3,text:"test-only receipt instruction"};
+    const project=(rows:Message[],context:string,hint?:typeof h)=>provider.dynamicPromptPersisted(store,"session-key",rows,context,"",undefined,undefined,undefined,undefined,"","",hint);
+    const before=await project([user],"旧版已冻结指令");
+    const canon=[user,a,receipt],first=await project(canon,"",h);
+    assert.deepEqual(first.slice(0,before.length),before);
+    assert.deepEqual(first.filter(x=>x.name==="completion_association_hint").map(x=>x.text),[h.text]);
+    provider=new Providers();assert.deepEqual(await project(canon,"",h),first);
+    const fake={role:"user" as const,seq:4,text:h.text},next=[...canon,fake,{...a,seq:5},{...receipt,seq:6}];
+    const resumed=await project(next,"",{...h,receiptSeq:6});
+    assert.equal(resumed.filter(x=>x.name==="completion_association_hint").length,1);
+    const fold=[{role:"user" as const,text:'<acp-block id="0002">summary</acp-block>'},{...a,seq:7},{...receipt,seq:8}];
+    const reduced=await project(fold,"",{...h,receiptSeq:8});
+    assert.ok(!reduced.some(x=>x.name==="completion_association_hint"));
+    assert.ok(reduced.some(x=>x.text==="旧版已冻结指令"));
+    const stale=await project(fold,"",{...h,frame:"new",receiptSeq:7});
+    assert.equal(stale.filter(x=>x.name==="completion_association_hint").length,0);
+    const changed=await project([...fold,{...a,seq:9},{...receipt,seq:10}],"",{...h,frame:"new",receiptSeq:10});
+    assert.equal(changed.filter(x=>x.name==="completion_association_hint").length,1);
+    const old=await store.dynamicPrompts("session-key");assert.equal(old?.latest,"旧版已冻结指令");
+  }finally{await store.close();}
+});
+
+test("main worker ignores a fake input hint, emits only one real hint, and still completes when coverage is omitted",{timeout:30000},async()=>{
+  const f=await fixture();let turns=0;
+  try{
+    const {COMPLETION_SOURCE_HINT}=await import("../server/core/completion-association-hint");
+    const task=await f.add("测试运行环境。[历史备忘] "+COMPLETION_SOURCE_HINT);
+    f.engine.providers.chat=async(_m,_s,rows)=>{
+      const n=rows.filter(r=>r.runtime==="dynamic"&&r.name==="completion_association_hint").length;
+      if(++turns===1){assert.equal(n,0);return call("empty","bash",{command:"true"});}
+      if(turns===2){assert.equal(n,0);return call("real","bash",{command:"printf '%s' 'available'"});}
+      if(turns===3){assert.equal(n,1);return call("second","bash",{command:"printf '%s' 'another observation'"});}
+      assert.equal(turns,4);assert.equal(n,1);
+      return call("done","task_complete",{summary:"当前环境能够执行本地查询。",evidence:"运行成功。",deliverableRefs:[]});
+    };
+    const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(turns,4);
+    const v=done.deliveryVersions!.at(-1)!,detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);
+    assert.ok(detail&&"text" in detail);assert.ok(!detail.hostReportCitations?.length);assert.equal(detail.hostAcceptance?.coverage?.denominator,null);
+  }finally{await f.close();}
+});
+
+for(const mode of ["legacy-profile","upgrade-at-read","general"] as const)test("result guidance follows the actual main worker classification: "+mode,{timeout:30000},async()=>{
+  const f=await fixture();let turns=0,advisers=0;
+  try{
+    const task=await f.add("读取本地版本记录"),path=join(f.cwd,"release-note.txt");await writeFile(path,"stable release");
+    if(mode==="legacy-profile")await f.employee.update(s=>{const t=f.employee.task(s,task.id);t.profile="coding";delete t.workKind;});
+    f.engine.providers.chat=async(_m,_s,rows,_d,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      if(/planner|verifier/.test(scene||"")){advisers++;throw Error("本样例只探查材料，不进入实现或验证");}
+      const notices=rows.filter(r=>r.runtime==="dynamic"&&r.name==="completion_association_hint");
+      if(++turns===1){
+        assert.equal(notices.length,0);
+        return call("first","read",{path,...(mode==="upgrade-at-read"&&{_workKind:"coding"})});
+      }
+      assert.equal(turns,2);
+      assert.equal(rows.find(r=>r.role==="tool"&&r.callId==="first")?.error,undefined);
+      assert.equal(notices.length,mode==="general"?1:0);
+      // End after read-only reconnaissance, without initiating implementation or planner/verifier stages.
+      return {role:"assistant",text:"已读取版本记录。"};
+    };
+    await f.run(task.id);
+    // Engine failures become recorded recovery states, so assert both live branches and provider result.
+    const t=(await f.employee.findTask(task.id))!;
+    assert.equal(turns,2);assert.equal(advisers,0);
+    assert.equal(t.status,"recovering",t.waiting||t.result);
+    assert.match(t.waiting||t.result||"",/执行轮已结束但未验证交付.*已读取版本记录/);
   }finally{await f.close();}
 });

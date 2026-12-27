@@ -254,7 +254,10 @@ export type DynamicSections = Partial<Record<"agentsHash" | "skillsHash" | "phas
 const QUERY_DISPATCH_GUIDE = "[渐进式查询执行 · 派单] 保留用户真实对象、范围、时效、交付形式和明确的深度要求。instructions 只写本项分工、必要限制和合理定位；调查方法、推测、额外维度不是新增验收项。用户只问一个事实，不要替他扩成全面调研。独立多项沿用 requestItem 精确原文和共同约束，不把其他项派给本项。真实深查、多依赖或风险可以在原任务中渐进升级，不另派任务。";
 const QUERY_BUILTIN_DISPATCH = "[查询范围 v2] 取代旧实验开关提示。不改变当前回复焦点、任务引用或审批限制。普通对话仍直接回复；仅当本来就需要派单时，按用户原本的问题、约束和明确深度分工，不把建议、推测或其他独立项追加为必达。";
 const QUERY_DISPATCH_OFF = "[渐进式查询执行已关闭] 忽略此前实验派单提示，按原有派单方式工作。";
+export type CompletionAssociationHint = {frame:string;receiptSeq:number;text:string};
 export type DynamicPromptMeta = {
+  /** Once per current task frame, including after fold/reload. Not model-controlled. */
+  completionHintFrame?: string;
   sections?: DynamicSections;
   /** Host-only experiment epoch; never inferred from arbitrary chat text. */
   progressiveQueryDispatch?: boolean | 2;
@@ -367,6 +370,7 @@ export function attachDynamic(
   progressiveQueryDispatch?: boolean | 2,
   adaptiveOpening = "",
   adaptiveHint = "",
+  completionHint?: CompletionAssociationHint,
 ): Message[] {
   const { anchors, boundary, anchor, isToolBoundary } = dynamicBoundaryAnchor(messages);
   const live = new Set(anchors.length ? anchors : ["empty"]);
@@ -473,6 +477,12 @@ export function attachDynamic(
   // identity must not become the previous task's last transient hint.
   if (adaptiveHint && !(snapshots.get(last) || []).some(m => m.name === "adaptive_query_hint" && m.text === adaptiveHint))
     append({ role:"user", name:"adaptive_query_hint", text:adaptiveHint, runtime:"dynamic" });
+  // A source hint is neither the primary prompt nor an ACP carry-forward section.
+  // Only a newly committed tool boundary may receive it; retries and reopens reuse the snapshot.
+  if (meta && completionHint && messages.at(-1)?.role==="tool" && messages.at(-1)?.seq===completionHint.receiptSeq && meta.completionHintFrame!==completionHint.frame) {
+    append({role:"user",name:"completion_association_hint",runtime:"dynamic",text:completionHint.text});
+    meta.completionHintFrame=completionHint.frame;
+  }
   // Existing snapshots must not be rewritten. If an ACP tool round loses
   // the directive or a historical experiment is resumed, append only on the
   // still-existing tail rather than changing its previously sent prefix.
