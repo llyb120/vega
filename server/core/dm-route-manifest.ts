@@ -6,14 +6,15 @@ import {retiredContext} from "./retired-task-history";
 import {dmActorId,dmDispatchReceipt} from "./task-routing";
 import type {Call,Message,Session,Store} from "./store";
 import {quoteSource,resolveQuoteDecision,sameQuoteBinding,type QuoteBinding,type QuoteDecision} from "./dm-quote-route";
+import {mixedClauses,mixedInstructions,mixedNewClause,mixedNewScopeAllowed,resolveNamedBinding,sameNamedBinding,type NamedBinding} from "./dm-mixed-route";
 
 const kind=(sid:string)=>"dm-route-manifest-v1:"+sid;
 export const OPEN="dm-route-open-v1";
 export class InvalidDmRouteGroup extends Error { constructor(message="未派出本组任务：每项需要在同一条消息中唯一、不重叠的原文和有效的独立派工参数。"){super(message);} }
 const hash=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
 
-export type RouteBinding={sid:string; batch:number; call:string; item:string};
-type Item={intent:"create-new-matter"|"create-quoted-follow-up";quote?:QuoteBinding;id:string;call:string;args:string;start:number;end:number;entered?:true;disposition?:"unverified"|"not-run";result?:{task:string;matter?:string}};
+export type RouteBinding={sid:string; batch:number; call:string; item:string;mixed?:true};
+type Item={intent:"create-new-matter"|"create-quoted-follow-up"|"create-named-follow-up"|"create-mixed-new";quote?:QuoteBinding;named?:NamedBinding;id:string;call:string;args:string;start:number;end:number;entered?:true;disposition?:"unverified"|"not-run";result?:{task:string;matter?:string}};
 type Manifest={scope:"owner-dm/local-create";sid:string;batch:number;employee:string;owner:string;actor:string;source:number;digest:string;generation:string;items:Item[]};
 type Profile={id:string;ownerId:string;chatSession?:string;rsiEnabled?:boolean;sleeping?:boolean};
 const sourceFields=new Set(["role","text","seq","at","actorId","clientMessageId","clientMessageHash","newTask","webControl","taskTag","images","files"]);
@@ -66,6 +67,31 @@ export async function captureRoute(store:Store,s:Session,userSeq:number,author:M
       Object.keys(a).some(k=>!["instructions","parentTaskId","relation","requestItem","title","profile","workKind"].includes(k)))
       throw new InvalidDmRouteGroup("本轮仅能按原引用的唯一指定项目发起一次续办；依据已变化或派工目标/参数不符，未派出任务。");
     items.push({intent:"create-quoted-follow-up",quote:b,id:hash([s.id,userSeq,digest(s,src),b.start,b.end,b.target,b.matter,"create-quoted-follow-up"]),call:c.id,args:argsHash(c),start:b.start,end:b.end});
+  }else if(validated.some(a=>a.parentTaskId)&&validated.every(a=>(!a.relation||a.relation==="follow_up")&&
+    Object.keys(a).every(k=>["instructions","requestItem","parentTaskId","relation","title","profile","workKind"].includes(k)))){
+    // Pure immediate, referenced create ensemble. Legal schedule/fork/retry,
+    // mixed management calls and unreferenced legacy calls keep their paths.
+    const spans=mixedClauses(src.text),used=new Set<number>();
+    if(src.newTask||spans.length!==live.length)throw new InvalidDmRouteGroup("本轮多个事项尚无法唯一对应到各项独立原文，未派出任务。");
+    for(const [index,c] of author.calls.entries()){
+      const a=validated[index],item=a.requestItem;
+      const span=typeof item==="string"?spans.find(p=>src.text!.slice(p.start,p.end)===item):undefined;
+      if(!span||used.has(span.start)||src.text.indexOf(String(item))!==span.start||src.text.indexOf(String(item),span.start+1)>=0||
+        typeof a.instructions!=="string"||!a.instructions.includes(String(item)))throw new InvalidDmRouteGroup("本轮每项都须对应当前完整、唯一的原文分句，未派出任务。");
+      const named=a.parentTaskId?await resolveNamedBinding(store,s,src as Message&{seq:number;text:string;actorId:string},span,String(a.parentTaskId)):undefined;
+      if(a.parentTaskId&&!named||named&&items.some(i=>i.named?.matter===named.matter)||
+        !a.parentTaskId&&a.relation)throw new InvalidDmRouteGroup("本轮续办对象、事项范围或当前交付版本未能唯一确认，未派出任务。");
+      used.add(span.start);
+      items.push({intent:named?"create-named-follow-up":"create-mixed-new",...(named&&{named}),id:hash([s.id,userSeq,digest(s,src),span.start,span.end,named?.target,named?.matter,named?"named-follow-up":"mixed-new"]),
+        call:c.id,args:argsHash(c),...span});
+    }
+    const titles=items.flatMap(i=>i.named?[i.named.title]:[]),keys=new Set<string>(),bodies=new Set<string>();
+    for(const i of items){
+      if(i.intent==="create-mixed-new"&&!await mixedNewScopeAllowed(store,s,src as Message&{seq:number;text:string;actorId:string},i,titles))throw new InvalidDmRouteGroup("本轮新事项与旧事项的界限尚不能确认，未派出任务。");
+      const receipt=dmDispatchReceipt(mixedInstructions(i,src.text,i.named),true,src.text.slice(i.start,i.end));
+      if(!receipt.itemKey||keys.has(receipt.itemKey)||bodies.has(receipt.body))throw new InvalidDmRouteGroup();
+      keys.add(receipt.itemKey);bodies.add(receipt.body);
+    }
   }else{
     if(validated.some(a=>Object.keys(a).some(k=>k!=="instructions"&&k!=="requestItem")) ||
       !validated.some(a=>a.requestItem!==undefined))return;
@@ -89,12 +115,12 @@ export async function captureRoute(store:Store,s:Session,userSeq:number,author:M
     digest:digest(s,src),generation:generation||"",items};
   await store.save(kind(s.id),String(m.batch),m);
   await store.save(OPEN,s.id,{sid:s.id,batch:m.batch});
-  return new Map(m.items.map(i=>[i.call,{sid:s.id,batch:m.batch,call:i.call,item:i.id}]));
+  return new Map(m.items.map(i=>[i.call,{sid:s.id,batch:m.batch,call:i.call,item:i.id,...(i.intent==="create-named-follow-up"||i.intent==="create-mixed-new"?{mixed:true as const}:{})}]));
 }
 export async function checkRoute(store:Store,b:RouteBinding,c?:Call) {
   const m=await store.object<Manifest>(kind(b.sid),String(b.batch)), open=await store.object<{sid:string;batch:number}>(OPEN,b.sid);
   const i=m?.items.find(i=>i.id===b.item&&i.call===b.call);
-  if(!m||!i||m.scope!=="owner-dm/local-create"||!(["create-new-matter","create-quoted-follow-up"].includes(i.intent))||m.sid!==b.sid||open?.sid!==b.sid||open.batch!==b.batch||c&&argsHash(c)!==i.args)throw Error("原消息派工依据已变化，未重派。");
+  if(!m||!i||m.scope!=="owner-dm/local-create"||!(["create-new-matter","create-quoted-follow-up","create-named-follow-up","create-mixed-new"].includes(i.intent))||m.sid!==b.sid||open?.sid!==b.sid||open.batch!==b.batch||c&&argsHash(c)!==i.args)throw Error("原消息派工依据已变化，未重派。");
   const s=await store.session(b.sid), src=await store.lastMessage(b.sid,"user");
   const author=await store.message(b.sid,b.batch);
   if(author?.role!=="assistant"||author.replyToSeq!==m.source||author.calls?.length!==m.items.length||
@@ -106,7 +132,12 @@ export async function checkRoute(store:Store,b:RouteBinding,c?:Call) {
   if(i.intent==="create-quoted-follow-up"){
     const selected=await resolveQuoteDecision(store,s,src);
     if(!i.quote||selected?.kind!=="selected"||!sameQuoteBinding(i.quote,selected.binding))throw Error("原引用选中事项或当前版本已变化，未重派。");
-  }else if(i.quote)throw Error("原派工类型已经变化，未重派。");
+  }else if(i.intent==="create-named-follow-up"){
+    const selected=i.named&&await resolveNamedBinding(store,s,src as Message&{seq:number;text:string;actorId:string},i,i.named.target);
+    if(i.quote||!i.named||!selected||!sameNamedBinding(i.named,selected))throw Error("原名称续办事项或当前版本已变化，未重派。");
+  }else if(i.quote||i.named)throw Error("原派工类型已经变化，未重派。");
+  if(i.intent==="create-mixed-new"&&!mixedNewClause(src.text.slice(i.start,i.end),m.items.flatMap(item=>item.named?[item.named.title]:[])))
+    throw Error("原独立事项范围已变化，未重派。");
   return {m,i,s,src:src as Message&{seq:number;text:string;actorId:string},call:author.calls.find(c=>c.id===i.call)!};
 }
 // Called inside the authoritative employee/task DB transaction, never by an API.
@@ -121,12 +152,13 @@ export async function enterRoute(store:Store,b:RouteBinding,c:Call) {
 export async function commitRoute(store:Store,b:RouteBinding,task:string,matter?:string) {
   const {m,i}=await checkRoute(store,b);
   if(!i.entered||i.result||i.disposition)throw Error("本项已有派工结果。");
-  if(i.quote&&matter!==i.quote.matter)throw Error("续办结果未归入原授权事项。");
+  const target=i.quote||i.named;
+  if(target&&matter!==target.matter)throw Error("续办结果未归入原授权事项。");
   i.result={task,...(matter&&{matter})};await store.save(kind(b.sid),String(b.batch),m);
 }
 export async function routeForRecovery(store:Store,sid:string,seq:number,c:Call){
   const m=await store.object<Manifest>(kind(sid),String(seq)),i=m?.items.find(i=>i.call===c.id&&i.args===argsHash(c));
-  return i?{sid,batch:seq,call:c.id,item:i.id}:undefined;
+  return i?{sid,batch:seq,call:c.id,item:i.id,...(i.intent==="create-named-follow-up"||i.intent==="create-mixed-new"?{mixed:true as const}:{})}:undefined;
 }
 export async function closeRoute(store:Store,sid:string,batch:number){
   const open=await store.object<{batch:number}>(OPEN,sid);

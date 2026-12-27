@@ -113,6 +113,29 @@ test("one synthetic owner message dispatches two independent local jobs and rend
  await writeFile(join(dir,"quote.html"),'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><div id="app"></div><output id="result" style="position:fixed;left:-9999px">pending</output><script>window.__route='+JSON.stringify({id:bot.id,password,request:quoteRequest,expected:2,quoteTargets:[oldA.seq,oldB.seq]}).replace(/</g,"\\u003c")+'</script><script type="module" src="/tests/fixtures/dm-route-app.js"></script>');
  const quoteOutput=await browserFixtureResult(browser,origin+"/.tmp/"+basename(dir)+"/quote.html",join(dir,"quote-profile"),{width:390,height:844,timeoutMs:65000,...(process.env.VEGA_QUOTE_SHOT&&{screenshot:process.env.VEGA_QUOTE_SHOT})});
  assert.equal(quoteOutput,"PASS");
+ // One ordinary natural message, no task picker or explicit reference:
+ // renew the current Alpha matter and independently start Delta.
+ const beforeMixed=(await employee.state({runs:false})).tasks;
+ const prior=beforeMixed.find(t=>t.parentId===alpha.id)!;
+ await employee.updateTask(prior.id,t=>{t.title="Alpha latest";t.status="done";t.finishedAt=Date.now();t.summary=t.result="Alpha latest 旧报价";});
+ const mixedRequest="继续 Alpha latest 的现价调查；另外调查 Delta 的现价。";
+ let mixedRounds=0;
+ engine.providers.chat=async()=>mixedRounds++?{role:"assistant",text:"已开始处理两件事。"}:{role:"assistant",calls:[
+   {id:"mixed-A",name:"employee_task_create",arguments:{instructions:"继续 Alpha latest 的现价调查",requestItem:"继续 Alpha latest 的现价调查",parentTaskId:prior.id,relation:"follow_up"}},
+   {id:"mixed-B",name:"employee_task_create",arguments:{instructions:"另外调查 Delta 的现价",requestItem:"另外调查 Delta 的现价"}}
+ ]};
+ const mixedPayload={text:mixedRequest,clientMessageId:"mixed-route-local-one-bubble"};
+ await post(botPath+"/messages",mixedPayload);await post(botPath+"/messages",mixedPayload);
+ const mixedUntil=Date.now()+10000;
+ while(Date.now()<mixedUntil&&(engine.active.has(sent.id)||(await employee.state({runs:false})).tasks.length!==6))await new Promise(r=>setTimeout(r,20));
+ const afterMixed=(await employee.state({runs:false})).tasks;
+ assert.equal(afterMixed.length,6);
+ const continued=afterMixed.filter(t=>t.parentId===prior.id),fresh=afterMixed.filter(t=>t.text==="另外调查 Delta 的现价");
+ assert.equal(continued.length,1);assert.equal(continued[0].matterId,alpha.matterId);assert.equal(fresh.length,1);assert.notEqual(fresh[0].matterId,alpha.matterId);assert.equal(mixedRounds,2);
+ assert.equal((await store.sharedMessages(sent.id)).rows.filter(r=>r.role==="user"&&r.text===mixedRequest).length,1);
+ await writeFile(join(dir,"mixed.html"),'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><div id="app"></div><output id="result" style="position:fixed;left:-9999px">pending</output><script>window.__route='+JSON.stringify({id:bot.id,password,request:mixedRequest}).replace(/</g,"\\u003c")+'</script><script type="module" src="/tests/fixtures/dm-route-app.js"></script>');
+ const mixedOutput=await browserFixtureResult(browser,origin+"/.tmp/"+basename(dir)+"/mixed.html",join(dir,"mixed-profile"),{width:390,height:844,timeoutMs:65000,...(process.env.VEGA_MIXED_SHOT&&{screenshot:process.env.VEGA_MIXED_SHOT})});
+ assert.equal(mixedOutput,"PASS");
  await store.clearSessionHistory(sent.id);
  assert.deepEqual(await store.objects("dm-route-manifest-v1:"+sent.id),[]);
 
