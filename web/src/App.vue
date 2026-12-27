@@ -55,7 +55,7 @@ const ConversationTimeline = defineVaporAsyncComponent(() => import("./Conversat
 const ExperiencesView = defineVaporAsyncComponent(() => import("./ExperiencesView.vue"));
 const EmployeeSessionView = defineVaporAsyncComponent(() => import("./EmployeeSessionView.vue"));
 const EmployeeTasks = defineVaporAsyncComponent(() => import("./EmployeeTasks.vue"));
-const MatterIntentPanel = defineVaporAsyncComponent(() => import("./MatterIntentPanel.vue"));
+const MatterWorkspace = defineVaporAsyncComponent(() => import("./MatterWorkspace.vue"));
 const EmployeeSchedule = defineVaporAsyncComponent(() => import("./EmployeeSchedule.vue"));
 const EmployeeMemories = defineVaporAsyncComponent(() => import("./EmployeeMemories.vue"));
 const EmployeeCapabilities = defineVaporAsyncComponent(() => import("./EmployeeCapabilities.vue"));
@@ -713,11 +713,11 @@ const employeeStatus = computed(() =>
 );
 const employeeTabs = computed(() => {
   const bot = employee.value;
-  if (bot.readOnly) return [["tasks", "任务"], ["intent", "意图"], ...(bot.mine === false ? [["settings", "设置"]] : [])];
+  if (bot.readOnly) return [["tasks", "任务"], ["intent", "事项"], ...(bot.mine === false ? [["settings", "设置"]] : [])];
   return [
     ["chat", "对话"],
     ["tasks", "任务"],
-    ["intent", "意图"],
+    ["intent", "事项"],
     ...(bot.mine ? [["schedule", "日程表"]] : []),
     ...(bot.canManage || bot.canAccessBrowser ? [["browser", "浏览器"]] : []),
     ...(bot.mine ? [["memories", "记忆"]] : []),
@@ -3771,11 +3771,11 @@ const unread = useUnread(
           </details>
           <div v-if="employeeTab === 'intent' && selectedEmployee && employee.id === selectedEmployee && user && selectedEmployeeSummary" class="employee-tab-pane">
             <div class="page-scroll">
-              <MatterIntentPanel
+              <MatterWorkspace
                 :key="user.id + ':' + selectedEmployee + ':' + Boolean(employee.mine) + ':' + Boolean(employee.readOnly) + ':' + user.role"
                 :employee-id="selectedEmployee" :api="api"
                 :tasks="employee.tasks"
-                :preferred-task-id="employeeIntentAnchor"
+                :preferred-task-id="employeeIntentAnchor" :read-only="employee.readOnly"
                 @select-anchor="employeeIntentAnchor = $event"
                 @refresh-list="refreshEmployee(false, { fresh: true })"
                 @open-task="openEmployeeTask"

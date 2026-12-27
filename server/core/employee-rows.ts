@@ -1,6 +1,7 @@
 import type { Store } from "./store";
 import type { Obj } from "./util";
 import type { Task } from "./employee";
+import { indexMatterIntent } from "./matter-outcomes";
 import { ensureTaskMatter } from "./matters";
 
 /**
@@ -108,6 +109,8 @@ export async function saveRows(store: Store, employee: string, state: Obj, activ
         isSilent: Boolean(task.silent),
         hasActiveChild: Boolean(task.schedule?.repeat && !task.scheduleTemplateId && task.scheduleStats?.activeRunId),
       });
+      if(task.matterId&&(task.requirementHistory?.length||task.status==="waiting"||task.status==="approval"))
+        await indexMatterIntent(store,employee,state.ownerId,task as Task,before&&JSON.parse(before));
       if (before === undefined || JSON.parse(before).status !== task.status) moved.push(task);
     }
     rows.tasks.set(task.id, data);

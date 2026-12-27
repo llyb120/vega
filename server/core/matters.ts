@@ -9,21 +9,22 @@ export type MatterScope = {
   employeeId:string; ownerId:string; actorId:string;
   kind:"dm"|"direct"|"group"; dialogId?:string; groupId?:string;
 };
-export type MatterRecord = {id:string;scope:MatterScope;rootTaskId:string;createdAt?:number;title:string};
+export type MatterRecord = {id:string;scope:MatterScope;rootTaskId:string;anchorTaskId?:string;createdAt?:number;title:string};
 export type MatterContext = {session:string;seq:number;attachTaskId?:string};
-type Member = {taskId:string;scopeKey:string};
+export type MatterMember = {taskId:string;scopeKey:string;binding?:string};
+type Member = MatterMember;
 const recordKind=(employee:string)=>"matter:"+employee;
 const memberKind=(employee:string,matter:string)=>"matter-members:"+employee+":"+matter;
 const validId=(value:unknown):value is string=>typeof value==="string"&&/^mt[0-9a-f]{32}$/.test(value);
 const actorOf=(task:Task,owner:string)=>task.creatorId||(task.group?.requester.kind==="user"?task.group.requester.id:owner);
-function scopeKey(scope:MatterScope) {
+export function scopeKey(scope:MatterScope) {
   return JSON.stringify([scope.employeeId,scope.ownerId,scope.actorId,scope.kind,scope.dialogId||null,scope.groupId||null]);
 }
 const sameScope=(a:MatterScope,b:MatterScope)=>scopeKey(a)===scopeKey(b);
 function taskAt(task:Task) {
   return Number.isSafeInteger(task.createdAt)&&task.createdAt>=0?task.createdAt:0;
 }
-function memberKey(task:Task) {
+export function memberKey(task:Task) {
   return String(taskAt(task)).padStart(16,"0")+":"+task.id;
 }
 function validCursor(cursor:unknown):cursor is string {
@@ -45,12 +46,12 @@ export async function taskMatterScope(store:Store,employee:string,owner:string,t
   return {...base,kind:"direct"};
 }
 
-function fitsTask(record:MatterRecord,employee:string,owner:string,task:Task) {
+export function fitsTask(record:MatterRecord,employee:string,owner:string,task:Task) {
   return record.scope.employeeId===employee&&record.scope.ownerId===owner&&record.scope.actorId===actorOf(task,owner)&&
     (task.group ? record.scope.kind==="group"&&record.scope.groupId===task.group.groupId : record.scope.kind!=="group");
 }
 /** Both the live task and its membership index must agree with the scoped record. */
-async function registeredMatter(store:Store,employee:string,owner:string,task:Task) {
+export async function registeredMatter(store:Store,employee:string,owner:string,task:Task) {
   if(!validId(task.matterId))return;
   const [record,member]=await Promise.all([
     store.object<MatterRecord>(recordKind(employee),task.matterId),
@@ -68,13 +69,23 @@ export async function removeMatterMembership(store:Store,employee:string,task:Ta
   const member=await store.object<Member>(kind,key);
   if(member?.taskId!==task.id)return;
   await store.remove(kind,key);
-  if(!await store.one("SELECT 1 AS ok FROM objects WHERE kind=? LIMIT 1",kind))await store.remove(recordKind(employee),task.matterId);
+  const remaining=await store.one("SELECT data FROM objects WHERE kind=? ORDER BY id LIMIT 1",kind);
+  if(!remaining)await store.remove(recordKind(employee),task.matterId);
+  else {
+    const r=await store.object<MatterRecord>(recordKind(employee),task.matterId);
+    const next=JSON.parse(remaining.data) as Member;
+    if(r&&(r.anchorTaskId||r.rootTaskId)===task.id&&next?.scopeKey===scopeKey(r.scope))
+      await store.save(recordKind(employee),r.id,{...r,anchorTaskId:next.taskId});
+  }
 }
 
 async function assign(store:Store,employee:string,task:Task,record:MatterRecord) {
-  if(task.matterId!==record.id)await removeMatterMembership(store,employee,task);
+  if(task.matterId===record.id){
+    const m=await store.object<Member>(memberKind(employee,record.id),memberKey(task));
+    if(m?.taskId===task.id&&m.scopeKey===scopeKey(record.scope))return record;
+  }else await removeMatterMembership(store,employee,task);
   task.matterId=record.id;
-  await store.save(memberKind(employee,record.id),memberKey(task),{taskId:task.id,scopeKey:scopeKey(record.scope)});
+  await store.save(memberKind(employee,record.id),memberKey(task),{taskId:task.id,scopeKey:scopeKey(record.scope),binding:id("mb")});
   return record;
 }
 async function standalone(store:Store,employee:string,task:Task,scope:MatterScope) {

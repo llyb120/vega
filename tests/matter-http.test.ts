@@ -124,6 +124,112 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
       }
     }
   });
+  await t.test("published matter feed is event-ordered, version-bound and independent of 100 task positions",async()=>{
+    const {indexMatterStep,indexMatterReport}=await import("../server/core/matter-outcomes");
+    const {saveDeliveryVersion}=await import("../server/core/delivery-versions");
+    const route=(id:string)=>base+"/tasks/"+id+"/matter-feed",feed=route(bId);
+    const root=(await employee.findTask(aId))!,dirRows=await get(base+"/matters");assert(dirRows.items.some((r:any)=>r.id===whole.matterId&&r.anchor===aId));
+    const members="matter-members:"+bot.id+":"+whole.matterId,member=await store.object<any>(members,String(root.createdAt).padStart(16,"0")+":"+aId);
+    const seeded:string[]=[];
+    for(let i=0;i<100;i++){
+      const id="unrelated-position-"+i,createdAt=root.createdAt+1000+i,t={...root,id,createdAt,status:"done",revision:0};
+      await store.putEmployeeTask(bot.id,id,false,createdAt,JSON.stringify(t));
+      await store.save(members,String(createdAt).padStart(16,"0")+":"+id,{taskId:id,scopeKey:member.scopeKey});seeded.push(id);
+    }
+    const child=(await employee.control({action:"redispatch",id:aId,confirmed:true},undefined,true,undefined,{source:"ui_control",actorId:owner.id})).id;
+    const sessions=new Map<string,string>(),f=Date.now();
+    const add=async(id:string,label:string,body:string,at:number,family?:string)=>{
+      if(!sessions.has(id))sessions.set(id,(await store.newSession({employeeId:bot.id,taskId:id,ownerId:owner.id})).id);
+      const step={session:sessions.get(id)!,ref:1,fingerprint:"fixture/"+body,at,step:1,explicitLabel:true,label,text:body,revisionFamily:family};
+      await employee.updateTask(id,async t=>{(t.stepOutputs||=[]).push(step);await indexMatterStep(store,bot.id,owner.id,t,step);await indexMatterStep(store,bot.id,owner.id,t,step);});return step;
+    };
+    const oldPublished=await add(aId,"主清单","原始主清单",f,"frozen-family");
+    await add(bId,"附录","独立产物，不属于主清单",f);
+    await add(aId,"主清单","修订后的主清单",f,"frozen-family");
+    await add(child,"同名但独立","另一个执行，不合并",f,"frozen-family");
+    const count=()=>store.all("SELECT kind,id,data FROM objects WHERE kind LIKE 'matter-feed%' ORDER BY kind,id"),initial=await count();
+    const capture:{sql:string;args:unknown[]}[]=[],all=store.all.bind(store);
+    const spy=t.mock.method(store,"all",(sql:string,...args:unknown[])=>{capture.push({sql,args});return all(sql,...args);});
+    let page;
+    try{page=await get(feed+"?limit=2");}finally{spy.mock.restore();}
+    assert.equal(page.cards.length,2);assert.equal(page.cards[0].title,"同名但独立");assert.equal(page.cards[1].title,"主清单");
+    const seek=capture.find(r=>r.sql.includes("ORDER BY id DESC LIMIT")&&String(r.args[0]).startsWith("matter-feed:"));
+    assert(seek,"must range-seek the event index");assert((await all("EXPLAIN QUERY PLAN "+seek.sql,...seek.args)).some(r=>/SEARCH objects .*INDEX .*kind=/.test(r.detail)));
+    assert(capture.length<25,"read calls scale with page, not 100 members: "+capture.length);
+    assert.deepEqual(await count(),initial,"GET changed the index");
+    const newest=await get(feed+"?exact="+page.cards[1].key),prior=await get(feed+"?exact="+newest.card.older);
+    assert.equal(newest.card.detail,"修订后的主清单");assert.equal(prior.card.detail,"原始主清单");
+    await add(bId,"后续出版","这条不得混入旧第一页的分页快照",f-100);
+    const next=await get(feed+"?limit=2&before="+encodeURIComponent(page.before));assert.deepEqual(next.cards.map((r:any)=>r.title),["附录"]);
+    await get(feed+"?lane=intents&before="+encodeURIComponent(page.before),400);
+    await get(route(legacyId),404);
+    const separate=(await employee.execute("",{action:"add",kind:"todo",text:"相似但独立事项"})).value.id;
+    await get(route(separate)+"?exact="+page.cards[1].key,404);await get(route(separate)+"?before="+encodeURIComponent(page.before),400);
+    headers=readHeaders;await get(feed+"?before="+encodeURIComponent(page.before),400);assert((await get(feed)).cards.some((c:any)=>c.title==="附录"));headers=ownerHeaders;
+    // Closed intents go away; registered publications remain readable after a
+    // task is closed. This real final notice must freeze the authored summary.
+    await employee.updateTask(child,x=>{x.status="running";x.requirementHistory=[{...version,at:f,revision:x.revision||0,goal:"不应永久保留的意图"}];});
+    assert((await get(feed+"?lane=intents")).cards.some((c:any)=>c.title==="不应永久保留的意图"));
+    const reportSession=await store.newSession({employeeId:bot.id,taskId:child,ownerId:owner.id});
+    let reportId="";
+    await employee.updateTask(child,async t=>{
+      t.status="done";t.workSession=reportSession.id;t.summary="明确结论：配置已生效。";t.deliverable="第一段只是研究背景，不是结论。";
+      const saved=await saveDeliveryVersion(store,bot.id,t,t.deliverable,"final",undefined,t.deliverable);assert(saved);reportId=saved.version.id;
+      // Invoke production final publication, not a mock sink or synthetic HTTP response.
+      const profile=await employee.profile();await (employee as any).publishFinalDeliveryToChat(profile.chatSession|| (await employee.chat(owner.id)).id,t,{role:"assistant",delivery:true,conclusion:"success",text:t.summary,deliveryVersion:saved.version,tasks:[{id:child,title:"定稿",status:"done"}]},false);
+    });
+    assert(!(await get(feed+"?lane=intents")).cards.some((c:any)=>c.title==="不应永久保留的意图"));
+    const last=(await get(feed)).cards.find((c:any)=>c.kind==="report");assert(last);assert.equal(last.version,reportId);assert.equal(last.text,"明确结论：配置已生效。");assert(!JSON.stringify(last).includes("第一段"));
+    const detail=await get(base+"/tasks/"+child+"/delivery-versions/"+last.version);assert.equal(detail.body,"第一段只是研究背景，不是结论。");
+    await employee.updateTask(child,t=>{t.deliveryVersions!.at(-1)!.ownerOnly=owner.id;});
+    headers=readHeaders;assert(!(await get(feed)).cards.some((c:any)=>c.version===reportId));headers=ownerHeaders;
+    await employee.updateTask(aId,t=>{t.stepOutputs=t.stepOutputs.filter((x:any)=>x.text!=="修订后的主清单");});
+    await get(feed+"?exact="+page.cards[1].key,404);
+    await store.transaction(async()=>{const {detachTaskMatter}=await import("../server/core/matters");await employee.updateTask(aId,t=>detachTaskMatter(store,bot.id,owner.id,t));});
+    await get(feed+"?exact="+prior.card.key,404);
+    // Current membership and an old publication time do not establish prior
+    // scope. A genuine replay and a startup migrate cannot re-parent history.
+    await employee.updateTask(aId,t=>indexMatterStep(store,bot.id,owner.id,t,oldPublished));
+    const {backfillMatterOutcomes}=await import("../server/core/matter-outcomes");
+    await store.remove("matter-maintenance","matter-active-intent-backfill-v1");await backfillMatterOutcomes(store,new AbortController().signal);
+    assert(!(await get(feed)).cards.some((c:any)=>c.title==="主清单"));
+
+    // Restore original fixture state for the legacy-route checks below.
+    await employee.updateTask(aId,async t=>{const {attachMatter}=await import("../server/core/matters");await attachMatter(store,bot.id,owner.id,t,(await employee.findTask(bId))!, (await store.object<any>("matter:"+bot.id,whole.matterId)).scope);});
+    for(const id of [...seeded,child,separate])await store.deleteEmployeeTask(id);
+  });
+  await t.test("effective intent history is exact, edge-scoped, private and active-only; focused directory entry is bounded",async()=>{
+    const own=(await employee.execute("",{action:"add",kind:"todo",text:"用于意图变更查询"})).value.id;
+    const anchor=(await employee.findTask(own))!,matter=anchor.matterId!,feed=base+"/tasks/"+own+"/matter-feed?lane=intents";
+    try{
+      const v=(n:number,revision=n-1)=>({...version,goal:"变更_"+n,version:n,revision,at:1000+n});
+      // A legacy/pre-superseded entry that was never saved as current must not
+      // become an event simply because it is in the version array.
+      await employee.updateTask(own,t=>{t.status="running";t.revision=1;t.requirementHistory=[v(1),v(2)];});
+      let page=await get(feed);assert.deepEqual(page.cards.map((c:any)=>[c.title,c.current]),[["变更_2",true]]);
+      const old=page.cards[0].key;
+      await employee.updateTask(own,t=>{t.revision=2;t.requirementHistory!.push(v(3));});
+      page=await get(feed);assert.deepEqual(page.cards.map((c:any)=>[c.title,c.current]),[["变更_3",true],["变更_2",false]]);
+      assert.equal((await get(feed+"&exact="+old)).card.title,"变更_2");
+      // The real requirement-alignment helper can advance a revision fence in
+      // place without changing the intent. That is not a new timeline entry.
+      await employee.updateTask(own,t=>{t.revision=3;t.requirementHistory!.at(-1)!.revision=3;});
+      assert.deepEqual((await get(feed)).cards.map((c:any)=>c.title),["变更_3","变更_2"]);
+      await employee.updateTask(own,t=>{t.revision=4;t.deliveryVersions=[{id:"private-test",ownerOnly:owner.id,status:"draft"} as any];t.requirementHistory!.push(v(4,4));});
+      await employee.updateTask(own,t=>{t.revision=5;t.deliveryVersions=[];t.requirementHistory!.push(v(5,5));});
+      headers=readHeaders;assert.deepEqual((await get(feed)).cards.map((c:any)=>c.title),["变更_5","变更_3","变更_2"]);
+      headers=ownerHeaders;assert.deepEqual((await get(feed)).cards.map((c:any)=>c.title),["变更_5","变更_4","变更_3","变更_2"]);
+      await employee.updateTask(own,t=>{t.supplementPending=true;});assert.deepEqual((await get(feed)).cards,[]);
+      await employee.updateTask(own,t=>{t.supplementPending=false;t.status="done";});assert.deepEqual((await get(feed)).cards,[]);await get(feed+"&exact="+old,404);
+      const path=base+"/matters?focus="+matter,focus=(await get(path)).focused;assert.equal(focus.id,matter);assert.equal(focus.anchor,own);
+      const missing="mt"+"0".repeat(32);assert.equal((await get(base+"/matters?focus="+missing)).focused,null);
+      await get(base+"/matters?focus=invalid",400);await get(path+"&focus="+matter,400);
+      const other=(await post("/employees",{name:"独立 Bot",cwd:dir})).id;
+      assert.equal((await get("/employees/"+other+"/matters?focus="+matter)).focused,null);
+      // Actual membership removal invalidates the old focus immediately.
+      await employee.update(s=>{s.tasks=s.tasks.filter(task=>task.id!==own);});assert.equal((await get(path)).focused,null);
+    }finally{headers=ownerHeaders;if(await employee.findTask(own))await employee.update(s=>{s.tasks=s.tasks.filter(task=>task.id!==own);});}
+  });
   await t.test("terminal quality is normalized for owner and read-only; approval/caveat details stay private",async()=>{
     for(const quality of [{deliveryQuality:"partial"},{hadApprovedPartial:true},{caveats:["FIXTURE_PRIVATE_CAVEAT"]},{}]){
       await employee.updateTask(aId,task=>{delete task.deliveryQuality;delete task.hadApprovedPartial;delete task.caveats;

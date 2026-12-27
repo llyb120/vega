@@ -1,6 +1,7 @@
+import {listRegisteredMatters,readMatterFeed} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
 import { deliveryProofSlice, publishedHistory } from "../../core/delivery-versions";
-import { matterPage } from "../../core/matters";
+import { matterPage, registeredMatter } from "../../core/matters";
 import { isPartialDelivery } from "../../../shared/task-delivery.js";
 import { chatVersionIndex } from "../../core/chat-version-index";
 import { committedArchiveMedia, verifiedVideoBuffer } from "../../core/verification-media";
@@ -1240,8 +1241,8 @@ export default defineEventHandler(async (event) => {
         return { ok: true };
       }
       if (!access.mine) {
-        const taskRead = method === "GET" && (path.length === 2 ||
-          (path[2] === "tasks" && (path.length === 4 || ["delivery-versions", "artifacts"].includes(path[4]) || path.length === 5 && ["performance","matter"].includes(path[4]))));
+        const taskRead = method === "GET" && (path.length === 2 || (path.length===3&&path[2]==="matters") ||
+          (path[2] === "tasks" && (path.length === 4 || ["delivery-versions", "artifacts"].includes(path[4]) || path.length === 5 && ["performance","matter","matter-feed"].includes(path[4]))));
         const chat = (method === "GET" && path[2] === "chat" && path.length === 3) ||
           (method === "POST" && ((path.length === 3 && ["messages", "cancel", "vega-control"].includes(path[2])) || (path[2] === "chat" && path[3] === "read")));
         const operations = ["answer", "approve", "stop", "resume", "annotate", "redispatch", "rename_chain", "seal", "remove",
@@ -1429,6 +1430,36 @@ export default defineEventHandler(async (event) => {
         const index = await conversationArtifacts(store, employee.employeeId, decodeURIComponent(path[3]), user.id);
         check(index, 404, "对话不存在");
         return index;
+      }
+      if(path[2]==="matters"&&path.length===3&&method==="GET"){
+        setHeader(event,"Cache-Control","no-store");
+        const before=query.get("before")??undefined,focus=query.get("focus")??undefined;
+        check([...query.keys()].every(k=>["before","focus"].includes(k)&&query.getAll(k).length===1)&&
+          (before===undefined||/^mt[0-9a-f]{32}$/.test(before))&&(focus===undefined||/^mt[0-9a-f]{32}$/.test(focus)),400,"Invalid matter cursor");
+        const items=await listRegisteredMatters(store,employee.employeeId,base.ownerId,30,before,focus);
+        const liveUser=await auth.user(user.id),p=await employee.profile(),live=liveUser&&botAccess(p,await getShare(store,p),liveUser);
+        check(!employee.deleting&&live?.visible&&!liveUser?.disabled&&p.ownerId===base.ownerId&&live.mine===access.mine&&live.writable===access.writable,404,"事项不可用");
+        return items;
+      }
+      if(path[2]==="tasks"&&path[4]==="matter-feed"&&path.length===5&&method==="GET"){
+        setHeader(event,"Cache-Control","no-store");
+        const lane=query.get("lane")||"outcomes", limit=query.has("limit")?Number(query.get("limit")):20;
+        check((lane==="outcomes"||lane==="intents")&&Number.isSafeInteger(limit)&&limit>=1&&limit<=50&&
+          [...query.keys()].every(k=>["limit","lane","before","exact"].includes(k)&&query.getAll(k).length===1)&&!(query.has("exact")&&query.has("before")),400,"Invalid matter query");
+        const id=decodeURIComponent(path[3]),anchor=await employee.findTask(id);check(anchor,404,"事项不存在");
+        let result;
+        try{result=await readMatterFeed(store,employee.employeeId,base.ownerId,anchor,{
+          user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile)
+        },lane as "outcomes"|"intents",limit,query.get("before")??undefined,query.get("exact")??undefined);}catch(err){
+          if(err instanceof Error&&/^Invalid (event reference|matter cursor)$/.test(err.message))check(false,400,"Invalid matter cursor");
+          throw err;
+        }
+        const liveUser=await auth.user(user.id),liveProfile=await employee.profile(),liveAnchor=await employee.findTask(id);
+        const live=liveUser&&botAccess(liveProfile,await getShare(store,liveProfile),liveUser);
+        check(result&&live?.visible&&!liveUser?.disabled&&live.mine===access.mine&&live.writable===access.writable&&
+          liveProfile.ownerId===base.ownerId&&alignmentEnabled(liveProfile)===alignmentEnabled(profile)&&!employee.deleting&&liveAnchor&&liveAnchor.matterId===result.matterId&&
+          (await registeredMatter(store,employee.employeeId,base.ownerId,liveAnchor))?.id===result.matterId,404,"事项不可用");
+        return result;
       }
       // The task anchors a real, scoped matter rather than a user-supplied
       // chain/title guess. Read-only: old unregistered tasks stay independent.
