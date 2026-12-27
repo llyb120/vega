@@ -8,7 +8,7 @@ import type { Task } from "./employee";
 import type { Proof } from "./delivery-review";
 
 export const CAUSAL_CHAIN_VERSION = "causal-index-v1";
-const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const hash = (value: object) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 type Source = { session: Session; rows: readonly Readonly<Message>[]; after: number; retirement?: string };
 type Check = { ref: string; subject: string; detail: string };
 type Issued = { seq: number; name: string; arguments: Record<string, any>; run: number };
@@ -93,6 +93,7 @@ export function buildCausalLedger(root: Session, task: Task, boundary: number, p
     const floor = Math.max(after, session.checkpointSeq || 0, prefix === "main" ? boundary : 0);
     const ordered = rows.filter(r => Number.isSafeInteger(r.seq) && r.seq! > floor).slice().sort((a,b) => a.seq! - b.seq!);
     const calls = new Map<string, Issued | undefined>(), returns = new Map<string, number>();
+    const launchIdentities = new Map<string, number>();
     // A repeated ID is ambiguous, not evidence of a second exact call.
     for (const r of ordered) {
       if (excluded(r)) continue;
@@ -100,7 +101,12 @@ export function buildCausalLedger(root: Session, task: Task, boundary: number, p
         if (!c.id) continue;
         calls.set(c.id, calls.has(c.id) ? undefined : {seq:r.seq!,name:c.name,arguments:c.arguments,run:frameRun(session,r.seq!)});
       }
-      if (r.role === "tool" && r.callId) returns.set(r.callId, (returns.get(r.callId)||0)+1);
+      if (r.role === "tool" && r.callId) {
+        returns.set(r.callId, (returns.get(r.callId)||0)+1);
+        const m=r.commandReceipt;
+        if(r.name==="bash"&&m?.running&&typeof m.identity==="string"&&m.identity)
+          launchIdentities.set(m.identity,(launchIdentities.get(m.identity)||0)+1);
+      }
     }
     let file: Candidate | undefined, tab: Candidate | undefined;
     let activeState: Event[] = [];
@@ -159,9 +165,20 @@ export function buildCausalLedger(root: Session, task: Task, boundary: number, p
       // Exact typed completion may end its own background process, but never
       // another process merely sharing a job number.
       const meta=r.commandReceipt;
+      let settledPoll: {job: NonNullable<ReturnType<typeof jobs.get>>; matchedScope:boolean}|undefined;
       if(exact&&r.name==="bash_poll"&&meta?.identity&&!meta.running&&Number.isInteger(meta.exit)) {
         const known=jobs.get(meta.identity);
-        if(known&&known.job===meta.job&&known.scope===hash(meta.scope)&&(a?.job_id??a?.jobId)===known.job)runningJobs.delete(meta.identity);
+        // pollBash authenticates job.session at execution; its terminal receipt
+        // has the host boot/job identity and exit, but may omit shell scope.
+        // Settlement is not proof of the workspace, check, or causal relation.
+        if(known&&known.job===meta.job&&exact.seq>known.seq&&(a?.job_id??a?.jobId)===known.job) {
+          const matchedScope=!!meta.scope?.assigned&&known.scope===hash(meta.scope);
+          if(meta.scope===undefined||matchedScope) {
+            settledPoll={job:known,matchedScope};
+            runningJobs.delete(meta.identity);
+            jobs.delete(meta.identity);
+          }
+        }
       }
       if(r.role==="user")for(const outcome of r.backgroundJobs||[]) {
         const known=jobs.get(outcome.identity);
@@ -191,8 +208,11 @@ export function buildCausalLedger(root: Session, task: Task, boundary: number, p
       // typed terminal receipt only by its host job identity.
       if (exact && tool==="bash" && !r.error && meta?.running && typeof meta.identity==="string" && Number.isSafeInteger(meta.job) && meta.scope?.assigned) {
         event.kind="process"; event.state="unknown";event.result="job_running";
-        jobs.set(meta.identity,{ref,job:meta.job!,scope:hash(meta.scope),seq,run:barrier});
-        runningJobs.add(meta.identity);continue;
+        if(meta.identity&&launchIdentities.get(meta.identity)===1) {
+          jobs.set(meta.identity,{ref,job:meta.job!,scope:hash(meta.scope),seq,run:barrier});
+          runningJobs.add(meta.identity);
+        } else unboundRunning=true;
+        continue;
       }
       // Negative receipts are never discarded by a successful retry.
       if (!good && !(exact && meta && !meta.running && Number.isInteger(meta.exit)) &&
@@ -250,13 +270,8 @@ export function buildCausalLedger(root: Session, task: Task, boundary: number, p
           }
           activeState.push(event);
         }
-        if(tool==="bash_poll"&&meta.identity) {
-          const job=jobs.get(meta.identity);
-          if(job&&meta.job===job.job&&hash(meta.scope)===job.scope&&exact.seq>job.seq&&
-              (a!.job_id??a!.jobId)===job.job&&job.run===barrier-1) {
-            event.after=job.ref;event.relation="job_completed";
-          }
-          jobs.delete(meta.identity);
+        if(tool==="bash_poll"&&settledPoll?.matchedScope&&settledPoll.job.run===barrier-1) {
+          event.after=settledPoll.job.ref;event.relation="job_completed";
         }
         continue;
       }
