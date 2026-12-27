@@ -65,7 +65,7 @@ function app(href: string, { admin = false, employees = ["ea", "eb"], groups = [
     selectedEmployee: ref("ea"), creatingEmployee: ref(false), employeeTab: ref("chat"), employeeTaskFocus: ref(""), employeeSession: ref(""),
     legacyGroups: ref(legacyGroups), selectedGroup: ref(""), selectedGroupTask: ref(null), current: ref(null), sessions: ref([{ id: "s1" }]), employee: ref({ id: "ea" }),
     employees: ref(employees.map((id) => ({ id }))), groups: ref(groups.map((id) => ({ id }))),
-    employeeTabs: ref([["chat"], ["tasks"], ["memories"], ["settings"]]),
+    employeeTabs: ref([["chat"], ["intent"], ["memories"], ["settings"]]),
     attempt: (fn: any) => fn(), selectSession: async (s: any) => { c.current.value = s; c.view.value = "chat"; },
     closeNavigation() {},
     chooseEmployee: async (id: string, taskId = "") => { c.selectedEmployee.value = id; c.employee.value = { id }; c.employeeTab.value = taskId ? "tasks" : "chat"; c.employeeSession.value = ""; c.employeeTaskFocus.value = taskId; c.creatingEmployee.value = false; c.view.value = "employee"; },
@@ -199,7 +199,8 @@ test("App routing: unknown or forbidden ids and pages fall back to the default v
   for (const [href, path] of [
     ["https://vega.test/groups/gone", "/employees/ea"], ["https://vega.test/settings/scheduler", "/settings"],
     ["https://vega.test/settings/token-budget", "/settings"],
-    ["https://vega.test/employees/hidden/tasks", "/employees/ea/tasks"], ["https://vega.test/employees/ea/vault", "/employees/ea"],
+    ["https://vega.test/employees/hidden/tasks", "/employees/ea/intent"], ["https://vega.test/employees/ea/tasks", "/employees/ea/intent"],
+    ["https://vega.test/employees/ea/vault", "/employees/ea"],
     ["https://vega.test/?employee=eb", "/employees/eb"], ["https://vega.test/nope", "/employees/ea"], ["https://vega.test/", "/employees/ea"],
   ]) {
     const s = await boot(href);
@@ -267,7 +268,7 @@ test("workspace file manager is accessible to every role outside the admin navig
 test("readOnly shared bot routes preserve /settings while blocking session or disallowed tab URLs", async () => {
   const s = app("https://vega.test/employees/ea/settings");
   s.c.employee.value = { id: "ea", mine: false, readOnly: true };
-  s.c.employeeTabs.value = [["tasks"], ["intent"], ["settings"]];
+  s.c.employeeTabs.value = [["intent"], ["settings"]];
   await s.c.applyRoute(parseRoute("https://vega.test/employees/ea/settings"));
   s.c.start();
   s.c.syncRoute(true);
@@ -277,10 +278,30 @@ test("readOnly shared bot routes preserve /settings while blocking session or di
   assert.equal(s.c.employeeTab.value, "intent");
   assert.equal(s.location.pathname, "/employees/ea/intent");
 
-  // Navigating to root or disallowed tab or session falls back to tasks (never opens private session or chat).
-  await s.c.applyRoute(parseRoute("https://vega.test/employees/ea/memories"));
-  assert.equal(s.c.employeeTab.value, "tasks");
+  // Old bare task-list links now open the unified matter entry, not a
+  // second public tab. Other forbidden tabs can only fall back there.
+  for (const path of ["/employees/ea", "/employees/ea/tasks", "/employees/ea/memories"]) {
+    await s.c.applyRoute(parseRoute("https://vega.test" + path));
+    assert.equal(s.c.employeeTab.value, "intent", path);
+    assert.equal(s.c.employeeTaskFocus.value, "");
+    assert.equal(s.location.pathname, "/employees/ea/intent");
+  }
+  // Test directly from settings, too: an inaccessible session does not
+  // keep the old tab or open a private session. The default is matters.
+  await s.c.applyRoute(parseRoute("https://vega.test/employees/ea/settings"));
+  assert.equal(s.c.employeeTab.value, "settings");
   await s.c.applyRoute(parseRoute("https://vega.test/employees/ea/sessions/s1"));
   assert.equal(s.c.employeeSession.value, "");
+  assert.equal(s.c.employeeTab.value, "intent");
+  assert.equal(s.location.pathname, "/employees/ea/intent");
+  // A genuine authorised old original-record link still selects its exact
+  // task for read-only inspection; it is not a public Task-list tab.
+  await s.c.applyRoute(parseRoute("https://vega.test/employees/ea/tasks/t1"));
+  assert.equal(s.c.employeeTaskFocus.value, "t1");
   assert.equal(s.c.employeeTab.value, "tasks");
+  assert.equal(s.location.pathname, "/employees/ea/tasks/t1");
+  await s.c.applyRoute(parseRoute("https://vega.test/employees/ea/tasks"));
+  assert.equal(s.c.employeeTaskFocus.value, "");
+  assert.equal(s.c.employeeTab.value, "intent");
+  assert.equal(s.location.pathname, "/employees/ea/intent");
 });

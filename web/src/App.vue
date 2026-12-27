@@ -3416,7 +3416,7 @@ async function applyRoute(route) {
       const id = employees.value.some((e) => e.id === route.employee) ? route.employee : selectedEmployee.value;
       const taskId = route.session ? "" : route.task || "";
       if (id && (id !== selectedEmployee.value || creatingEmployee.value || employee.value.id !== id)) await chooseEmployee(id, taskId);
-      else if (!route.session || view.value !== "employee") { creatingEmployee.value = false; employeeSession.value = ""; employeeTaskFocus.value = taskId; employeeTab.value = taskId ? "tasks" : employee.value.readOnly ? "intent" : "chat"; view.value = "employee"; }
+      else if (!route.session || view.value !== "employee" || employee.value.readOnly) { creatingEmployee.value = false; employeeSession.value = ""; employeeTaskFocus.value = taskId; employeeTab.value = taskId ? "tasks" : employee.value.readOnly ? "intent" : "chat"; view.value = "employee"; }
       if (id && selectedEmployee.value === id) {
         if (route.session && !employee.value.readOnly) openEmployee(route.session);
         else if (route.task) await openEmployeeTask(route.task);
