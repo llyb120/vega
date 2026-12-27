@@ -297,6 +297,31 @@ test("real App matter workspace shows published revisions and active intentions 
  for(let i=0;i<100&&await archiveIndexing(store);i++)await new Promise(r=>setTimeout(r,5));
  assert(!await archiveIndexing(store));await store.remove("bot-artifact-archive-maintenance","old-v1");
  await backfillArchivedBotArtifacts(store,new AbortController().signal);
+ // The preceding one-time migration is truly complete. Do NOT re-run it
+ // for these later, real saved finals; production can save before publication.
+ // One genuinely bound matter report frame, across real published and
+ // saved-only versions. The user's default rail must remain publication-led.
+ const revisionBot=await post("/employees",{name:"交付版本测试",cwd:dir}),revisionEmployee=await engine.employee.for(revisionBot.id),revisionPath="/employees/"+revisionBot.id;
+ await post(revisionPath+"/sharing",{userId:viewer.id,access:"read"});
+ const revisionTask=String((await revisionEmployee.execute("",{action:"add",kind:"todo",title:"统一版本报告",text:"核对原始与修订价格"})).value.id);
+ const revisionSession=await store.newSession({employeeId:revisionBot.id,taskId:revisionTask,ownerId:owner.id,cwd:dir});
+ const revisionBodies=["第一版：原始年付十二元。","第二版：原档年付十一元。","第三版：已发布年付十元。","第四版：保存但未发布的备选九元。"],revisionIds:string[]=[];
+ for(const i of [0,1,2,3]){
+  let at=0;
+  await revisionEmployee.updateTask(revisionTask,async task=>{
+   task.status="done";task.workSession=revisionSession.id;task.summary=revisionBodies[i];
+   let files:InstanceType<typeof VersionFiles>|undefined;
+   if(i===1){files=new VersionFiles();await files.stage(store,revisionBot.id,task,[{name:"第二版原始附件.txt",data:Buffer.from("第二版原始字节")}]);}
+   const saved=await saveDeliveryVersion(store,revisionBot.id,task,revisionBodies[i],i===1||i===3?"reviewing":"final",files,revisionBodies[i]);assert(saved);revisionIds.push(saved.version.id);at=saved.version.at;
+   if(i===1||i===3)saved.version.status="final"; // persist the actual pre-publication settlement
+   if(i===0||i===2){const p=await revisionEmployee.profile();await (revisionEmployee as any).publishFinalDeliveryToChat(p.chatSession||(await revisionEmployee.chat(owner.id)).id,task,{role:"assistant",delivery:true,conclusion:"success",text:revisionBodies[i],deliveryVersion:saved.version,tasks:[{id:task.id,title:task.title,status:"done"}]},false);
+    const release=await store.object<any>("matter-report-release",saved.version.id);assert(release);at=release.at;}
+  });
+  while(Date.now()<=at)await new Promise(r=>setTimeout(r,1));
+ }
+ const revisionMatter=(await revisionEmployee.findTask(revisionTask))!.matterId!;
+ assert(!await archiveIndexing(store),"real migration must remain completed");
+ assert.equal((await store.all("SELECT id FROM objects WHERE kind=?","bot-archive:"+revisionBot.id)).length,0,"later saved finals must not be indexed by a rerun");
  // Independent Bot for the real live-intent UI. Two independent active
  // intentions share one genuine matter, with equal latest goal text but
  // distinct stored source titles and exact previously accepted versions.
@@ -317,7 +342,7 @@ test("real App matter workspace shows published revisions and active intentions 
  const endedIntent=String((await intentEmployee.execute("",{action:"add",kind:"todo",title:"已完结意图",text:"已完结意图"})).value.id);
  await intentEmployee.updateTask(endedIntent,t=>{t.status="running";t.revision=0;t.requirementHistory=[version("终态不展示目标")];});
  await intentEmployee.updateTask(endedIntent,t=>{t.status="done";});
- const fixture={intentBot:intentBot.id,intentA,intentB,intentMatter,responsiveBot:responsiveBot.id,responsiveMatterA,responsiveMatterB,responsiveA,responsiveB,responsiveNote:"谢谢，只讨论乙事项，不执行。",dotMatter,dotRoot,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,rsiBot:rsiBot.id,rsiMatter:rsiPlan.matterId,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,legacyV1:oldV1.version.id,legacyV2:oldV2.version.id,legacyReport:legacyReport.id,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
+ const fixture={revisionBot:revisionBot.id,revisionTask,revisionMatter,revisionBodies,revisionIds,intentBot:intentBot.id,intentA,intentB,intentMatter,responsiveBot:responsiveBot.id,responsiveMatterA,responsiveMatterB,responsiveA,responsiveB,responsiveNote:"谢谢，只讨论乙事项，不执行。",dotMatter,dotRoot,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,rsiBot:rsiBot.id,rsiMatter:rsiPlan.matterId,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,legacyV1:oldV1.version.id,legacyV2:oldV2.version.id,legacyReport:legacyReport.id,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
  let reopened="",firstTask="",afterLegacyMaterialization:typeof before|undefined;
  transition=async step=>{
   if(step==="intent-finish-a"){await intentEmployee.updateTask(intentA,t=>{t.status="done";});await intentEmployee.emitChanged();return;}
@@ -375,7 +400,7 @@ test("real App matter workspace shows published revisions and active intentions 
  const shotDir=process.env.VEGA_MATTER_SCREENSHOTS;
  if(shotDir)await mkdir(shotDir,{recursive:true});
  const only=process.env.VEGA_MATTER_SCENARIOS?.split(",").filter(Boolean);
- const scenarios=[[320,"artifacts"],[390,"artifacts"],[1280,"artifacts"],[390,"artifact-readonly"],[390,"artifact-cross-bot"],[390,"artifact-versions"],[390,"artifact-preview"],[390,"artifact-revoke"],[320,"intentions"],[390,"intentions"],[420,"intentions"],[1280,"intentions"],[390,"intention-readonly"],[390,"intention-cross-bot"],[390,"intention-live"],[390,"intention-revoke"],[320,"navigation"],[390,"navigation"],[1280,"navigation"],[390,"nav-cold"],[390,"nav-cold-readonly"],[320,"rsi"],[390,"rsi"],[1280,"rsi"],[390,"rsi-readonly"],[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"responsive"],[390,"responsive"],[1024,"responsive"],[1280,"responsive"],[1440,"responsive"],[320,"directory"],[320,"history"],[390,"history"],[1280,"history"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
+ const scenarios=[[390,"matter-revisions"],[1280,"matter-revisions"],[390,"matter-revisions-readonly"],[320,"artifacts"],[390,"artifacts"],[1280,"artifacts"],[390,"artifact-readonly"],[390,"artifact-cross-bot"],[390,"artifact-versions"],[390,"artifact-preview"],[390,"artifact-revoke"],[320,"intentions"],[390,"intentions"],[420,"intentions"],[1280,"intentions"],[390,"intention-readonly"],[390,"intention-cross-bot"],[390,"intention-live"],[390,"intention-revoke"],[320,"navigation"],[390,"navigation"],[1280,"navigation"],[390,"nav-cold"],[390,"nav-cold-readonly"],[320,"rsi"],[390,"rsi"],[1280,"rsi"],[390,"rsi-readonly"],[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"responsive"],[390,"responsive"],[1024,"responsive"],[1280,"responsive"],[1440,"responsive"],[320,"directory"],[320,"history"],[390,"history"],[1280,"history"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
  for(const [width,scenario] of scenarios){if(only&&!only.includes(scenario))continue;
   const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,allowFixtureTab:scenario==="responsive",...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
   assert.equal(output,"PASS",width+" "+scenario+": "+output);

@@ -1038,13 +1038,13 @@ export class Store {
   /** Tiny authenticated delivery bindings; never load long report bodies when
    * listing a page of publication pointers. */
   async matterReportRefs(ids:string[]){
-    const found=new Map<string,{employee:string;task:string;owner:string;session:string;groupId?:string;frame?:string;generation?:string}>();
+    const found=new Map<string,{employee:string;task:string;owner:string;session:string;groupId?:string;frame?:string;generation?:string;savedMatter?:string;savedMember?:string}>();
     const unique=[...new Set(ids)];if(!unique.length)return found;
-    const fields=["employee","task","owner","session","frame","generation","group"];
+    const fields=["employee","task","owner","session","frame","generation","group","savedMatter","savedMember"];
     const rows=await this.all("SELECT id,"+fields.map(f=>this.json("$."+f)+" AS "+(f==="group"?"groupId":f)).join(",")+
       " FROM objects WHERE kind=? AND id IN ("+unique.map(()=>"?").join(",")+")","delivery-version",...unique);
     for(const r of rows)found.set(r.id,{employee:r.employee,task:r.task,owner:r.owner,session:r.session,
-      groupId:r.groupId??undefined,frame:r.frame??undefined,generation:r.generation??undefined});
+      groupId:r.groupId??undefined,frame:r.frame??undefined,generation:r.generation??undefined,savedMatter:r.savedMatter??undefined,savedMember:r.savedMember??undefined});
     return found;
   }
   async objectsByIds<T = any>(kind: string, ids: readonly string[]): Promise<Map<string, T>> {

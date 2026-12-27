@@ -83,7 +83,7 @@ export const projectedArchiveKeyPattern=/^\d{16}:\d{16}:[ar]:[a-f0-9]{64}$/;
 const eventDigest=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const validTime=(v:unknown):v is number=>Number.isSafeInteger(v)&&Number(v)>0&&Number(v)<=8640000000000000;
 const archiveKey=(at:number,seq:number,k:"a"|"r",identity:unknown)=>order(at)+":"+order(seq)+":"+k+":"+eventDigest(identity);
-export type ProjectedArchiveEvent={key:string;at:number;kind:"history_edge"|"archive_report";title:string;text?:string;detail?:string;task:string;sourceTask?:string;version?:string;older?:string};
+export type ProjectedArchiveEvent={key:string;at:number;kind:"history_edge"|"archive_report";title:string;text?:string;detail?:string;task:string;sourceTask?:string;version?:string;older?:string;nativeFamily?:string;saveWitness?:true;archiveRank?:number};
 type ArchiveTimelineScope={entry:Item;at:string;edge:string;where:string;args:any[]};
 type ArchiveCandidate={id:string;seq:number;created:number;event_at:number;event_kind:"a"|"r"};
 const order=(n:number)=>String(n).padStart(16,"0");
@@ -528,7 +528,7 @@ export class HistoryCatalog {
   if(!bound||bound.employee!==this.v.employee||bound.task!==task.id||bound.owner!==deliveryOwnerBinding(task.owner?.token)||
     bound.groupId||bound.frame!==v.revisionFamily||!bound.session)return false;
   const c=await retiredContext(this.store,bound.session);
-  return !c?.whole&&c?.generation===bound.generation;
+  return !c?.whole&&c?.generation===bound.generation?bound:undefined;
  }
  private async archiveTimelineCard(row:ArchiveCandidate,scope:ArchiveTimelineScope,exact?:string):Promise<ProjectedArchiveEvent|undefined>{
   const t=this.cache.get(row.id),n=Number(row.seq),when=Number(row.event_at);
@@ -564,12 +564,35 @@ export class HistoryCatalog {
   if(!last||last.ownerOnly||!isFinalDeliveryVersionStatus(last.status))return;
   const versionKey=(v:DeliveryVersion)=>archiveKey(v.at,n,"r",[full.id,v.id,v.revisionFamily]);
   const v=exact?vs.find(v=>validTime(v.at)&&versionKey(v)===exact):last;
-  if(!v||v.at!==when||v.revisionFamily!==last.revisionFamily||!await this.archivedVersion(full,v))return;
+  if(!v||v.at!==when||v.revisionFamily!==last.revisionFamily)return;
+  const snapshot=await this.archivedVersion(full,v);if(!snapshot)return;
   const older=vs.slice(0,vs.indexOf(v)).reverse().find(x=>x.revisionFamily===v.revisionFamily&&!x.ownerOnly&&
      isFinalDeliveryVersionStatus(x.status)&&validTime(x.at));
   const previous=older&&await this.archivedVersion(full,older)?versionKey(older):undefined;
+  // A saved report and a genuine release may occupy the SAME registered
+  // frame only when the current member binding agrees. This internal
+  // identity is for the unified rail's dedupe, not an archive grant.
+  let nativeFamily:string|undefined,saveWitness=false;
+  if((snapshot.savedMatter!==undefined||snapshot.savedMember!==undefined)&&t.matterId!==scope.entry.id)return;
+  if(t.matterId===scope.entry.id&&isNative(scope.entry.id)){
+   const r=await this.reg(t),m=r&&await this.store.object<MatterMember>("matter-members:"+this.v.employee+":"+r.id,memberKey(t));
+   if(r?.id===scope.entry.id&&m?.binding&&m.taskId===t.id&&m.scopeKey===scopeKey(r.scope)){
+    // An explicitly witnessed original save cannot be relabeled after an
+    // unrelated matter assignment or a remove-and-attach incarnation.
+    if(snapshot.savedMatter!==undefined||snapshot.savedMember!==undefined){
+     if(snapshot.savedMatter!==r.id||snapshot.savedMember!==m.binding)return;
+     const original=await this.store.one("SELECT employee,task,owner FROM sessions WHERE id=?",snapshot.session);
+     if(original?.employee!==this.v.employee||original.task!==t.id||original.owner!==this.v.owner)return;
+     // The owner archive projector also verifies the original actor's
+     // current dialog scope. If that cannot be proved, preserve the old
+     // archive entry instead of hiding a version behind a dead locator.
+     saveWitness=await this.scoped(t)===scopeKey(r.scope);
+    }
+    nativeFamily=eventDigest([this.v.employee,r.id,t.id,m.binding,"report",v.revisionFamily]);
+   }
+  }
   return {key:versionKey(v),at:v.at,kind:"archive_report",title:"归档报告："+cut(title(t)),text:p?"基于："+cut(title(p)):"原记录保存的报告",
-    detail:"这是当时保存的报告，未将归档时间视为另一次发布。",task:t.id,version:v.id,...(p&&{sourceTask:p.id}),...(previous&&{older:previous})};
+    detail:"这是当时保存的报告，未将归档时间视为另一次发布。",task:t.id,version:v.id,...(p&&{sourceTask:p.id}),...(previous&&{older:previous}),...(nativeFamily&&{nativeFamily,archiveRank:v.number}),...(saveWitness&&{saveWitness:true})};
  }
  /** Exact visible frontier from bounded candidates of THIS matter only, not
   * a BOT-wide/global sequence that can disclose unrelated private activity. */
