@@ -188,6 +188,7 @@ jobs:
             tests/delivery-version-fold.test.ts \
             tests/delivery-versions-browser.test.ts \
             tests/host-causal-panel.test.ts \
+            tests/report-only-registered-http.test.ts \
             tests/delivery-summary-browser.test.ts \
             tests/delivery-receipt-fallback.test.ts \
             tests/onboarding-browser.test.ts \

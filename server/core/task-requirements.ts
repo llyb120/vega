@@ -612,7 +612,7 @@ export type RequirementExcerptPointer={ref:string;format:"read"|"page"|"raw";sta
 /** Presentation-only association for multi-statement open clauses. A pointer
  * belongs to this exact submission, never a raw-source grant. */
 export type RequirementAssertionInput={id:string;claim:string;pointer?:RequirementExcerptPointer;kind?:"native_observation"|"tool_output"};
-export type ReportCitationInput={claim:string;pointer:RequirementExcerptPointer;kind:"native_observation"|"tool_output"};
+export type ReportCitationInput={claim:string;pointer:RequirementExcerptPointer;kind:"native_observation"|"tool_output";supplementary?:true};
 const EXCERPT_MAX=320;
 const REPORT_SOURCE_LIMIT=16;
 function excerptPointer(ref:string,format:RequirementExcerptPointer["format"],text:string,start:number,chars:number):RequirementExcerptPointer|undefined{
@@ -1093,7 +1093,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   const pendingTopics:{id:string;ref:string;evidence:string;claim:string;outcome?:CoverageLink["outcome"]}[]=[];
   // Optional presentation only. A named requirement, including an obsolete
   // explicit ID or failed quote, never falls back to a report-only link.
-  const finalRows=submission.slice(0,64),freeLinks:CoverageLink[]=[];
+  const finalRows=submission.slice(0,64),freeLinks:CoverageLink[]=[],supplementaryIds=new Set<string>();
   const reserved=new Set([mainCoverage,...selected.map(s=>s.coverage)].flatMap(c=>(c?.items||[]).flatMap(i=>[i.id,i.lookup])));
   for(const link of finalRows){
     if(!link||typeof link.id!=="string")continue;
@@ -1101,6 +1101,18 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     if(!paired&&(link.ref!==undefined||link.evidence!==undefined))continue;
     const claim=typeof link.claim==="string"&&link.claim.trim()&&link.claim.length<=2048&&!containsSensitiveEnvelope(link.claim)?link.claim:undefined;
     if(!paired&&!claim)continue;
+    // An explicit report-only namespace is never a registration, alias,
+    // requirement quote, or coverage anchor. Reject conflicting declarations.
+    if(/^report:/i.test(link.id)){
+      if(/^report:[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(link.id)&&set&&!set.unavailable&&paired&&claim&&
+        link.requirementQuote===undefined&&!link.basedOn?.length&&(!link.outcome||link.outcome==="observed")&&
+        !ids.has(link.id)&&!aliases.has(link.id)&&!reserved.has(link.id)&&
+        !items.some(i=>i.kind==="clause"&&i.object.value.value===link.id)&&
+        finalRows.filter(other=>other?.id===link.id).length===1){
+        supplementaryIds.add(link.id);freeLinks.push(link);
+      }
+      continue;
+    }
     const id=ids.has(link.id)?link.id:aliases.get(link.id)||associate(link.id,undefined,"assignment",link.requirementQuote);
     if(!id){
       if(set?.scope==="unknown"&&!set.unavailable&&!explicitScope&&paired&&claim&&link.id.trim()&&
@@ -1125,7 +1137,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   // Presentation locators are bounded to exactly the displayed requirement facts.
   const excerptIds=new Set(items.slice(0,48).map(i=>i.id));
   const anchorRefs=new Set([...anchors.values()].flatMap(a=>a.map(x=>x.ref))),actualByRef=new Map<string,ActualReceipt>();
-  const freePairs=items.length?[]:freeLinks.filter(link=>!link.basedOn?.length&&finalRows.filter(other=>other?.claim===link.claim).length===1);
+  const freePairs=freeLinks.filter(link=>(supplementaryIds.has(link.id)||!items.length)&&!link.basedOn?.length&&finalRows.filter(other=>other?.claim===link.claim).length===1);
   for(const link of freePairs)anchorRefs.add(link.ref!); // source lookup, never a coverage anchor
   const eligible:{source:RequirementEvidenceSource;rows:{row:Readonly<Message>;parsed:PreparedReceipt;origin:NonNullable<ReturnType<typeof callOrigin>>;replacementRead:boolean}[]}[]=[];
   for(const selection of selected){
@@ -1196,7 +1208,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     if(!receipt||receipt.source.invalidatedRefs?.has(receipt.ref)||receipt.source.selfProducedRefs?.has(receipt.ref))continue;
     const linked=explicitSource(receipt,{seq:receipt.row.seq!,ref:receipt.ref,evidence:link.evidence!});
     const pointer=linked&&statementPointer(receipt,linked.quote,linked.raw,linked.valueRawStart);
-    if(linked&&pointer)reportCitations.push({claim:link.claim!,kind:linked.kind,pointer});
+    if(linked&&pointer)reportCitations.push({claim:link.claim!,kind:linked.kind,pointer,...(supplementaryIds.has(link.id)&&{supplementary:true as const})});
   }
   const used=new Set<string>();
   for(const item of typedItems){
