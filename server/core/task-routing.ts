@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
-import { activeBotMember } from "./bot-sharing";
+import { canUseHistoryDialog } from "./bot-sharing";
 import { isSuccessfulObservation } from "./agent-phase";
 import { id } from "./util";
 import { modelHistoryMessage, modelHistoryRows } from "./retired-task-history";
@@ -93,10 +93,31 @@ export function independentIntent(text: string) {
   return !/https?:\/\//i.test(text) && parts.every(p=>independent.test(p) || /^(?:不要|别|不用)(?:再)?(?:挂|关联|接着|继续|续做)/.test(p)) ? "correction" : "new";
 }
 
+// Only structured, current-turn references can name a target. A URL is a
+// resource; a quote may instead be material for an explicitly separate job.
+export function dmDestination(m: Readonly<Message>, quoteTarget = m.quote?.taskId) {
+  if (m.newTask || independentIntent(m.text || "") || separateDmTasks(m.text || "", "")) return { independent:true } as const;
+  const refs = [...new Set(m.taskRefs?.map(r=>r.id).filter(Boolean))];
+  if (m.taskRefUnavailable || m.quote?.taskId && !quoteTarget || refs.length === 1 && quoteTarget && refs[0] !== quoteTarget) return { conflict:true } as const;
+  if (refs.length>1) return {multiple:true} as const;
+  const explicit = refs[0] || quoteTarget;
+  return { id: explicit || m.topicTaskId, explicit:!!explicit } as const;
+}
+
+// Natural continuation + an actual human-selected predecessor + the same
+// resource can resume. A bare "之前", a matching URL or a new objective can't.
+export function specificallyContinues(text:string) {
+  const intent=requestText(text);
+  return /^(?:请|麻烦)?(?:继续|接着|沿用)(?:刚才的?|上次的?|原来?的?|之前的?|这个|该)(?:任务|事项|工作|排查|调查|修改|实现|方案|报告)/.test(intent) &&
+    !/(?:另[一外开]|换[个项]|新(?:的)?(?:目标|任务|事项)|这次(?:改|换|只|要))/u.test(intent);
+}
+export function resourceContinuation(text:string, anchor:Task|undefined) {
+  return !!anchor?.continuousDelivery && specificallyContinues(text) && relatedTasks([anchor],text).length===1;
+}
+
 export function ambiguousRequest(m: Readonly<Message>) {
   if (m.newTask || m.quote || m.taskRefs?.length || m.topicTaskId || m.group) return false;
   const text = requestText(m.text || "");
-  if (/继续|接着|接上|接续|重试|重做|重新做|再(?:改|做|测|试|跑)|上[次一]|之前|原(?:来|任务|先)|沿用|后续|基于|续做|补充|刚才|刚刚|链接换|换成|换这个|看这个吧|改用|接下来|\b(?:continue|retry|resume|follow[- ]?up)\b/i.test(text)) return false;
   return !!(taskLinks(m.text || "").size || m.files?.length || m.images?.length || /\b\d{6,}\b/.test(text));
 }
 
@@ -111,6 +132,23 @@ function ownInput(row: Readonly<Message>, actor: string) {
   return row.role === "user" && row.actorId === actor && !row.group && !row.backgroundReceipt &&
     !row.notice && !row.taskInput && !row.phaseWork && !row.privateResultRef && !row.delivery && !row.tasks?.length &&
     (!row.runtime || row.runtime === "steer");
+}
+
+/** A current user-authored task-panel request is a binding only when the
+ * user explicitly continues that task; a sticky panel alone is not consent. */
+export function continuesSelectedTopic(session:Session,message:Readonly<Message>) {
+  const actor=dmActorId(session);
+  return !!actor&&ownInput(message,actor)&&!!message.topicTaskId&&!!message.seq&&
+    !message.progress&&!message.taskNoticeId&&specificallyContinues(message.text||"");
+}
+
+/** Only an authenticated human's affirmative continuation without a new
+ * explicit target may bind to their actual previous human-selected frame. */
+export function continuesPreviousConversation(session:Session,message:Readonly<Message>) {
+  const actor=dmActorId(session);
+  return !!actor&&ownInput(message,actor)&&!!message.seq&&!message.newTask&&!message.topicTaskId&&!message.quote&&
+    !message.taskRefs?.length&&!message.taskRefUnavailable&&!message.chatClientId&&!message.progress&&!message.taskNoticeId&&
+    specificallyContinues(message.text||"");
 }
 
 // A correction reuses only the user's own previous request. Never re-inject
@@ -194,7 +232,7 @@ export async function correctAssignment(employee: Employee, session: Session, me
   if (!message.newTask || !message.independentRequestSeq || !message.actorId || message.actorId !== dmActorId(session)) return;
   const running = await employee.update(async state => {
     // This path can modify a task without going through the model tool guard.
-    if (session.botUserId) assert(await activeBotMember(employee.store, employee.employeeId, session.botUserId, session.id), "共享权限已变更");
+    if (session.botUserId) assert(await canUseHistoryDialog(employee.store, employee.employeeId, session.botUserId, session.id), "共享权限已变更");
     const matches = state.tasks.filter(t => inPrivateDialog(t, session) &&
       dmSourceSeq(t) === message.independentRequestSeq);
     const task = matches.length === 1 ? matches[0] : undefined;

@@ -1,5 +1,6 @@
 import type { Task } from "./employee";
-import type { Message, Session, Store } from "./store";
+import { isTaskControlEcho, type Message, type Session, type Store } from "./store";
+import { dmDestination } from "./task-routing";
 import { deliveryOwnerBinding, modelHistoryRows, RETIRED_TASK_HISTORY, type RetiredTask } from "./retired-task-history";
 
 // The model has one timeline. Every delivery owns a separate append-only segment.
@@ -21,6 +22,24 @@ function sameScope(a: Session, b: Session) {
     a.preferredClientId === b.preferredClientId && a.scene === b.scene;
 }
 
+// A private execution transcript belongs to the BOT owner, not everyone
+// sharing the same execution account. Legacy owner jobs have no DM binding.
+export function ownerHistoryScope(task: Task, owner: string|undefined, ownerDialog?:string) {
+  const dialog=task.chatSource?.session;
+  if(!owner || task.group || task.creatorId && task.creatorId!==owner || dialog && dialog!==ownerDialog) return;
+  return JSON.stringify([owner, dialog===ownerDialog ? null : dialog || null]);
+}
+async function canonicalOwnerDialog(store:Store, target:Session) {
+  const key=target.employeeId!, owner=target.ownerId;
+  const profile=key==="default" ? await store.get<{ownerId?:string;chatSession?:string}>("employee",{}) :
+    await store.object<{ownerId?:string;chatSession?:string}>("employee",key);
+  return profile && profile.ownerId===owner ? profile.chatSession : undefined;
+}
+export function samePrivateHistory(task: Task, source: Task, owner: string|undefined, ownerDialog?:string) {
+  const scope=ownerHistoryScope(task,owner,ownerDialog);
+  return !!scope && ownerHistoryScope(source,owner,ownerDialog)===scope;
+}
+
 function delivered(parent: Task, child: Task) {
   return child.edgeKind === "follow_up" && child.parentId === parent.id &&
     !!child.chainId && parent.chainId === child.chainId && parent.status === "done" &&
@@ -36,10 +55,12 @@ function replayable(m: Readonly<Message>) {
   return !m.privateResultRef && !m.files?.length && !m.quote && !m.newSession;
 }
 
-export async function checkpointFor(store: Store, target: Session, task: Task, parent: Task) {
+export async function checkpointFor(store: Store, target: Session, task: Task, parent: Task, ownerDialog?:string) {
   const through = parent.deliveredThroughSeq;
   if (!parent.continuousDelivery || !through || !privateExecution(target) || target.taskId !== task.id ||
       !parent.workSession || !delivered(parent, task)) return;
+  if(!samePrivateHistory(task,parent,target.ownerId,ownerDialog) &&
+    (ownerDialog!==undefined || !samePrivateHistory(task,parent,target.ownerId,await canonicalOwnerDialog(store,target))))return;
   const source = await store.session(parent.workSession).catch(() => undefined);
   if (!source || source.turnInProgress || source.taskId !== parent.id || source.id === target.id ||
       source.model !== target.model || !sameScope(source, target)) return;
@@ -59,6 +80,9 @@ export async function authorizedCheckpointSources(store: Store, target: Session,
   ]);
   const targetTask = tasks.get(target.taskId);
   if (!targetTask?.task.continuousDelivery || targetTask.employee !== target.employeeId || targetTask.task.workSession !== target.id) return;
+  const ownerDialog=[...tasks.values()].some(entry=>entry.task.chatSource) || retired.size ? await canonicalOwnerDialog(store,target) : undefined;
+  const scope=ownerHistoryScope(targetTask.task,target.ownerId,ownerDialog);
+  if(!scope)return;
   const live = new Map<string, Task>();
   let child: Task | RetiredTask = targetTask.task;
   let childRetired = false, upper = Infinity;
@@ -78,6 +102,7 @@ export async function authorizedCheckpointSources(store: Store, target: Session,
     const childOwner = childRetired ? (child as RetiredTask).ownerBinding : deliveryOwnerBinding((child as Task).owner?.token);
     if (parentOwner !== childOwner || (!childRetired && ((child as Task).group || (child as Task).schedule ||
       (child as Task).scheduleTemplateId || (child as Task).spawnedFromScheduleTemplateId))) return;
+    if ((removed ? removed.historyScope : entry && ownerHistoryScope(entry.task,target.ownerId,ownerDialog))!==scope) return;
     if (!removed && !childRetired && !delivered(parent as Task, child as Task)) return;
     if (!removed && entry) live.set(h.task, entry.task);
     child = parent; childRetired = !!removed; upper = h.through;
@@ -118,11 +143,11 @@ function uniqueChildren(tasks: Task[]) {
 
 // Compact only the automatic DM digest. Matching, user references, triage,
 // artifact annotations and inspection continue to use the full task set.
-export function conversationIndex(tasks: Task[]) {
+export function conversationIndex(tasks: Task[], sameAudience:(parent:Task,child:Task)=>boolean=()=>true) {
   const next = uniqueChildren(tasks);
   return tasks.filter(task => {
     const child = next.get(task.id);
-    return !task.continuousDelivery || !child?.continuousDelivery || !task.deliveredThroughSeq || !child.deliveredThroughSeq ||
+    return !task.continuousDelivery || !child?.continuousDelivery || !sameAudience(task,child) || !task.deliveredThroughSeq || !child.deliveredThroughSeq ||
       child.status !== "done" || !delivered(task, child) || task.deliveryQuality === "partial" ||
       task.artifactReviews?.some(r => r.notes.length);
   });
@@ -130,8 +155,8 @@ export function conversationIndex(tasks: Task[]) {
 
 // The conversation UI can stay open on the first delivery. Follow only an
 // unambiguous line; an explicit reference, retry or fork always wins.
-export function conversationTip(anchor: Task, tasks: Task[]) {
-  if (!anchor.continuousDelivery || !anchor.chainId || anchor.group || anchor.schedule || anchor.scheduleTemplateId) return anchor;
+export function conversationTip(anchor: Task, tasks: Task[], mayContinue: (task:Task,parent?:Task)=>boolean=()=>true) {
+  if (!mayContinue(anchor) || !anchor.continuousDelivery || !anchor.chainId || anchor.group || anchor.schedule || anchor.scheduleTemplateId) return anchor;
   const next = uniqueChildren(tasks);
   let tip = anchor;
   const visited = new Set<string>();
@@ -139,34 +164,88 @@ export function conversationTip(anchor: Task, tasks: Task[]) {
     if (visited.has(tip.id)) return anchor;
     visited.add(tip.id);
     const child = next.get(tip.id);
-    if (!child?.continuousDelivery || !delivered(tip, child) || child.schedule || child.scheduleTemplateId || child.status === "sealed") break;
+    if (!child?.continuousDelivery || !mayContinue(child,tip) || !delivered(tip, child) || child.schedule || child.scheduleTemplateId || child.status === "sealed") break;
     tip = child;
   }
   return tip;
 }
 
+// Scope the automatic conversation, not the BOT's execution account. Old
+// owner-only jobs with no DM provenance can retain their legacy soft hint;
+// a known-dialog frame cannot advance to a successor with missing provenance.
+export function inConversationDialog(t:Task,actor:string|undefined,dialog:string|undefined,owner:string|undefined) {
+  if(!actor||!dialog||!owner||t.group)return false;
+  return actor===owner
+    ? (!t.creatorId||t.creatorId===actor)&&(!t.chatSource||t.chatSource.session===dialog)
+    : t.creatorId===actor&&t.chatSource?.session===dialog;
+}
+export function sameDialogContinuation(parent:Task,child:Task,actor:string|undefined,dialog:string|undefined,owner:string|undefined) {
+  return inConversationDialog(parent,actor,dialog,owner)&&inConversationDialog(child,actor,dialog,owner)&&
+    !(parent.chatSource&&!child.chatSource);
+}
+// A topic may explicitly select any authorized task, but walking from that
+// selection or a remembered human focus never crosses actor/dialog boundaries.
+export function topicConversationTip(anchor:Task,tasks:Task[],actor:string|undefined,dialog:string,owner:string|undefined) {
+  return conversationTip(anchor,tasks,(t,parent)=>parent
+    ?sameDialogContinuation(parent,t,actor,dialog,owner):inConversationDialog(t,actor,dialog,owner));
+}
+
 // Hints are attached to the new DM turn, never to the cached system or tool
 // prefix. Matching an old turn does not grant permission to execute anything.
-export function conversationHint(rows: readonly Message[], tasks: Task[], latest: Message) {
-  if (latest.newSession || latest.newTask || latest.quote || latest.taskRefs?.length || latest.topicTaskId) return "";
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const row = rows[i];
-    if (!row.seq || row.seq >= latest.seq! || row.runtime) continue;
-    if (row.newTask || row.newSession || row.group || (row.tasks?.length || 0) > 1) break;
-    const id = row.tasks?.[0]?.id || row.topicTaskId;
-    if (!id) continue;
-    const task = tasks.find(t => t.id === id);
-    if (!task?.continuousDelivery || task.group || task.schedule || task.scheduleTemplateId || task.silent) break;
-    const tip = conversationTip(task, tasks);
-    if (tip.status === "done" && tasks.some(t => t.parentId === tip.id)) break;
+export function humanConversationAnchor(rows: readonly Message[], tasks: Task[], latest: Message, sessionId?: string,ownerId?:string,allowLegacy=true) {
+  if (!latest.actorId || !latest.seq || latest.newSession || latest.newTask || latest.quote || latest.taskRefs?.length || latest.topicTaskId) return;
+  // Only an answer to this participant's own last message can establish
+  // focus; unsolicited delivery/progress isn't a reply even if it has cards.
+  const replies = new Map<number,Set<string>>();
+  const inScope=(t:Task)=>!t.group&&!t.schedule&&!t.scheduleTemplateId&&!t.silent&&
+    (ownerId&&sessionId?inConversationDialog(t,latest.actorId,sessionId,ownerId):
+      (!t.creatorId||t.creatorId===latest.actorId)&&(!sessionId||!t.chatSource||t.chatSource.session===sessionId));
+  for(let i=rows.length-1;i>=0;i--){
+    const r=rows[i];
+    if(!r.seq || r.seq>=latest.seq || r.runtime==="dynamic") continue;
+    if(r.newSession || r.notice && r.newTask) return;
+    if(r.backgroundReceipt || r.progress || r.delivery || r.stepOutput || r.notice || r.taskNoticeId || r.tagCommand ||
+       r.phaseWork || r.privateResultRef || r.retiredContextReceipt || isTaskControlEcho(r)) continue;
+    if(r.role==="assistant" && r.replyToSeq && !r.error){
+      const ids=replies.get(r.replyToSeq) || new Set<string>();
+      for(const id of [r.topicTaskId,...(r.tasks||[]).map(t=>t.id)]) if(id) ids.add(id);
+      replies.set(r.replyToSeq,ids); continue;
+    }
+    if(r.role!=="user" || r.runtime && r.runtime!=="steer" || r.taskInput) continue;
+    if(r.actorId!==latest.actorId || r.group) return;
+    const scope=tasks.filter(inScope);
+    const selection=dmDestination(r);
+    if(selection.conflict || selection.multiple) return;
+    if(selection.id) return scope.find(t=>t.id===selection.id);
+    // A hard write binding needs a real human selection or the host's task
+    // source record. An assistant-only topic hint remains a soft suggestion.
+    const ids=new Set<string>(allowLegacy?replies.get(r.seq):undefined);
+    for(const t of scope) if(sessionId && t.chatSource?.session===sessionId &&
+      (t.chatSource?.seq===r.seq || t.chatSourceSeqs?.includes(r.seq))) ids.add(t.id);
+    return ids.size===1 ? scope.find(t=>ids.has(t.id)) : undefined;
+  }
+  // Legacy/non-chat-created work: with exactly ONE linear conversation there
+  // is no competing item. Don't infer a focus from chronological delivery.
+  if(!allowLegacy)return;
+  const visible=tasks.filter(inScope);
+  if(visible.length && new Set(visible.map(t=>t.chainId||t.id)).size===1){
+    const roots=visible.filter(t=>!t.parentId);
+    if(roots.length===1 && (!visible.some(t=>t.parentId===roots[0].id) || (ownerId&&sessionId
+      ?topicConversationTip(roots[0],tasks,latest.actorId,sessionId,ownerId):conversationTip(roots[0],visible))!==roots[0]))return roots[0];
+  }
+}
+export function conversationHint(rows: readonly Message[], tasks: Task[], latest: Message, sessionId?:string, anchor?:Task,ownerId?:string) {
+    const task=anchor||humanConversationAnchor(rows,tasks,latest,sessionId,ownerId);
+    if(!task?.continuousDelivery) return "";
+    const scoped=!!(sessionId&&ownerId);
+    const tip=scoped?topicConversationTip(task,tasks,latest.actorId,sessionId!,ownerId):conversationTip(task,tasks);
+    if (tip.status === "done" && tasks.some(t => t.parentId===tip.id&&(!scoped||sameDialogContinuation(tip,t,latest.actorId,sessionId,ownerId)))) return "";
     const action = tip.status === "done"
       ? '仅在需要继续执行时用 employee_task_create(parentTaskId="' + tip.id + '", relation="follow_up")'
       : ["running", "queued", "recovering"].includes(tip.status)
         ? '补充正在做的要求用 employee_task_manage(action="resume", id="' + tip.id + '")'
         : "";
-    if (!action) break;
+    if (!action) return "";
     return "\n[连续对话] 上次工作 " + tip.id + "。仅当用户接着此事说时，" + action +
       "。追问已有结论可直接解释。新的独立目标另开，歧义时先澄清，不要求用户选择任务链或节点。";
-  }
-  return "";
 }

@@ -1651,12 +1651,13 @@ export default defineEventHandler(async (event) => {
             .at(-1);
           if (last?.notice && last?.newTask && (!last.actorId || last.actorId === user.id)) newTask = true;
         }
-        let taskRefs: ChatTaskRef[] | undefined;
+        let taskRefs: ChatTaskRef[] | undefined, taskRefUnavailable=false;
         if (Array.isArray(a.taskRefs) && a.taskRefs.length) {
           const refIds = a.taskRefs
             .map((item) => (typeof item === "string" ? item : typeof item?.id === "string" ? item.id : ""))
             .filter(Boolean);
           const foundTasks = await store.employeeTasksByIds(refIds);
+          taskRefUnavailable=refIds.some((id:string)=>foundTasks.get(id)?.employee!==employee.employeeId);
           const seen = new Set<string>();
           const hydrated: ChatTaskRef[] = [];
           for (const item of a.taskRefs) {
@@ -1691,7 +1692,7 @@ export default defineEventHandler(async (event) => {
           ...await inputMessage(a, store, session.id, user.id), actorId: user.id, webControl: true, taskTag: await currentTag(store, base),
           ...(newTask ? { newTask: true } : {}),
           ...(topicTaskId ? { topicTaskId } : {}),
-          ...(taskRefs ? { taskRefs } : {}),
+          ...(taskRefs ? { taskRefs } : {}), ...(taskRefUnavailable && {taskRefUnavailable:true as const}),
           clientMessageId: a.clientMessageId,
           clientMessageHash: a.clientMessageId ? createHash("sha256").update(JSON.stringify([a.text || "", a.images || [], a.files || [], a.quoteSeq ?? null, taskRefs?.map((r) => [r.id, r.intent || ""]) || [], topicTaskId ?? null])).digest("hex") : undefined,
         };

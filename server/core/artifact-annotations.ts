@@ -2,6 +2,7 @@ import {
   annotationDocument, artifactLabel, DELIVERY, MAX_COMMENT, MAX_COMMENTS, MAX_QUOTE,
   type ArtifactNote, type ArtifactReview, type ImageRegion,
 } from "../../shared/artifact-annotations";
+import { samePrivateHistory } from "./delivery-checkpoint";
 import type { Store } from "./store";
 import type { Task } from "./employee";
 import { assert, clip, type Obj } from "./util";
@@ -124,7 +125,7 @@ export function stepReviews(task: Task | undefined, step?: number) {
 /** Final reports are visible across the same chain. Step notes stay scoped to
  * ancestors, the spawning task and explicit references, even on a later phase. */
 export async function readRelatedReviews(store: Store, employeeId: string, task: Task, opts: {
-  known?: Map<string, Task>; chain?: Task[]; quoted?: string[];
+  allow?:(source:Task)=>boolean; known?: Map<string, Task>; chain?: Task[]; quoted?: string[];
   previous?: Record<string, string>; replay?: boolean; budget?: number;
 } = {}) {
   const ids = new Set([
@@ -142,6 +143,15 @@ export async function readRelatedReviews(store: Store, employeeId: string, task:
   }
   const sources = new Set([...ids, ...Object.keys(opts.previous || {}), ...reports.keys()]);
   sources.delete(task.id);
+  if(!sources.size)return {text:"",versions:{} as Record<string,string>};
+  // Phase briefs may re-open this context later; use the same projection
+  // boundary even when the original launch map is no longer in memory.
+  let allow=opts.allow;
+  if(!allow && !task.group){
+    const p=employeeId==="default"?await store.get<{ownerId?:string;chatSession?:string}>("employee",{}):
+      await store.object<{ownerId?:string;chatSession?:string}>("employee",employeeId);
+    allow=n=>!!p && samePrivateHistory(task,n,p.ownerId,p.chatSession);
+  }
   const missing = [...sources].filter(id => !opts.known?.has(id) && !reports.has(id));
   const loaded = missing.length ? await store.employeeTasksByIds(missing) : undefined;
   const versions: Record<string, string> = {};
@@ -150,7 +160,7 @@ export async function readRelatedReviews(store: Store, employeeId: string, task:
   for (const id of sources) {
     const row = loaded?.get(id);
     const source: Task | undefined = opts.known?.get(id) || reports.get(id) || (row?.employee === employeeId ? row.task : undefined);
-    if (!source?.artifactReviews?.length || (source.employeeId && source.employeeId !== employeeId) ||
+    if (!source?.artifactReviews?.length || allow && !allow(source) || (source.employeeId && source.employeeId !== employeeId) ||
       (task.group && task.group.groupId !== source.group?.groupId)) continue;
     const previous = opts.previous?.[id];
     const reportOnly = !ids.has(id) && (previous ? previous.startsWith("report:") : reports.has(id));

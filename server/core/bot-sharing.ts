@@ -98,6 +98,15 @@ export async function activeBotMember(store: Store, employeeId: string, userId: 
     (!sessionId || (member.access === "use" && member.session === sessionId));
 }
 
+/** Execution runs as the BOT owner. Resolve the participant's current human
+ * grant and exact private conversation before sharing historical results. */
+export async function canUseHistoryDialog(store:Store,employee:string,actor:string|undefined,dialog:string|undefined) {
+  if(!actor || !dialog) return false;
+  const [member,user]=await Promise.all([activeBotMember(store,employee,actor,dialog),
+    store.one("SELECT role,disabled FROM web_users WHERE id=?",actor)]);
+  return !!(member && user && !user.disabled && user.role!=="viewer");
+}
+
 export async function changeShare(employee: Employee, viewer: Viewer, input: Record<string, unknown>) {
   const store = employee.store;
   return store.transaction(async () => {
@@ -697,4 +706,20 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
     canControl: writable, canApprove: writable, canDecideFinalOffer: writable&&!privateDraft, isOwner: false,
     canViewBrowser: browser, canOperateBrowser: writable && browser, canSubmitCredential: false,
   };
+}
+
+// A shared status overview must not become a second raw inspect endpoint.
+// Omit drafts, results, proof internals, raw runs, notes and personal memories.
+export function historyScheduleStats(stats:Record<string,any>|undefined) {
+  if(!stats)return;
+  const keys=["totalRuns","deliveredRuns","silentRuns","failedRuns","activeRunId","activeRunStatus","activeRunNextCheckAt","activeRunWaitCount",
+    "latestRunId","latestRunSeq","latestRunAt","latestRunEndedAt","latestRunStatus","latestRunSilent","latestDeliveredRunId","latestDeliveredAt"];
+  return Object.fromEntries(keys.filter(k=>typeof stats[k]==="number"||typeof stats[k]==="string"||typeof stats[k]==="boolean").map(k=>[k,stats[k]]));
+}
+export function historyStatus(summary:Record<string,any>):Record<string,any> {
+  const keys=["id","title","status","sealedFrom","chainId","parentId","businessParentId","edgeKind","retryOf","chainSeq","branchLabel","chainTitle",
+    "isScheduleTemplate","scheduleRepeat","scheduleTemplateId","runSeq","silent","delivered","deliveryQuality","templateTitle","createdAt","nextAt","finishedAt","nextScheduledFireAt"];
+  return {...Object.fromEntries(keys.filter(k=>summary[k]!==undefined).map(k=>[k,summary[k]])),
+    ...(summary.title===undefined&&summary.excerpt&&{title:summary.excerpt}),
+    ...(summary.scheduleStats&&{scheduleStats:historyScheduleStats(summary.scheduleStats)})};
 }
