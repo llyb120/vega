@@ -27,7 +27,8 @@ import {
 } from "./task-status";
 import { buildScheduleAwareGroups } from "./schedule-runs";
 import { taskDisplayTitle } from "./conversation.js";
-import { chainEdgeLabel, chainTasks, groupTasksByChain } from "../../shared/task-chain";
+import { activityNodes } from "./task-activity.js";
+import { chainTasks, groupTasksByChain } from "../../shared/task-chain";
 import { assistPromptKey, inlineTaskAssist, partialTaskAssist, defaultQuickActions, defaultSettingsLabel } from "../../shared/task-assist";
 const PANEL_ENDED_LIMIT = 20;
 const props = defineProps({ continuous: Boolean,
@@ -155,11 +156,6 @@ const conversations = computed(() => props.continuous ? conversationGroups(group
 const asConversation = group => conversations.value.has(group.chainId);
 const selectedContinuous = computed(() => props.continuous && selected.value?.continuousDelivery === true &&
   !selected.value.group && !selected.value.schedule && !selected.value.scheduleTemplateId);
-const edgeText = (node) => {
-  const label = chainEdgeLabel(node.edgeKind);
-  if (!label) return "";
-  return node.retryOfSeq ? `${label} #${node.retryOfSeq}` : label;
-};
 const note = (task) => isPendingDeliveryReview(task) ? "历史复核已停用，原稿保留；可查看详情。" : task.status === "waiting" || task.status === "review_paused" ? task.waiting : task.status === "approval" ? task.approval : task.summary || task.progress?.at(-1)?.text || task.queueReason || task.checkpoint || "";
 function taskMeta(task) {
   const local = task?.execution?.localAgent ? (task.execution.clientName || "本机") : "";
@@ -448,7 +444,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
           <button type="button" role="tab" :class="{ 'is-zero': !history.length }" :aria-selected="filter === 'ended'" @click="filter = 'ended'">已结束<TabCount :value="history.length" /></button>
         </div>
         <div v-if="hasChainGroups || hasGroupTasks" class="work-scope-chips" aria-label="类型筛选">
-          <button v-if="hasChainGroups" type="button" class="scope-chip" :class="{ active: scopeFilter === 'chain' }" @click="scopeFilter = scopeFilter === 'chain' ? 'all' : 'chain'">仅任务链</button>
+          <button v-if="hasChainGroups" type="button" class="scope-chip" :class="{ active: scopeFilter === 'chain' }" @click="scopeFilter = scopeFilter === 'chain' ? 'all' : 'chain'">仅相关执行</button>
           <button v-if="hasGroupTasks" type="button" class="scope-chip" :class="{ active: scopeFilter === 'group' }" @click="scopeFilter = scopeFilter === 'group' ? 'all' : 'group'">仅群聊</button>
         </div>
       </div>
@@ -542,25 +538,18 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
               <span class="task-row-foot">
                 <span v-if="taskMeta(group.headTask)" class="task-row-meta">{{ taskMeta(group.headTask) }}</span>
                 <span class="chain-head-meta">
-                  <span class="chain-pill-tag"><template v-if="asConversation(group)">对话 · {{ group.count }} 条</template><template v-else>任务链 · {{ group.count }} 节点<template v-if="group.branched"> · {{ group.branchCount }} 分支</template></template></span>
+                  <span class="chain-pill-tag"><template v-if="asConversation(group)">对话 · {{ group.count }} 条</template><template v-else>相关执行 · {{ group.count }} 条</template></span>
                   <Icon :name="isExpanded(group) ? 'down' : 'right'" :size="13" />
                 </span>
               </span>
             </button>
             <div v-if="isExpanded(group)" class="group-chain-nodes">
-              <div v-for="node in group.nodes" :key="node.id" class="chain-node-row" :class="{ cancelled: node.task?.status === 'cancelled', missing: node.missing }">
-                <span v-if="!asConversation(group) && node.depth > 0" class="chain-indent" aria-hidden="true">
-                  <span v-for="(open, gi) in node.guides" :key="gi" class="guide" :class="{ open }"></span>
-                  <span class="branch-join" :class="{ last: node.isLast }"></span>
-                </span>
-                <button v-if="!node.missing" type="button" class="chain-node-item" :data-task-id="node.id" :title="node.task.text" @click="selectTask(node.id)">
+              <div v-for="node in activityNodes(group.nodes)" :key="node.id" class="chain-node-row" :class="{ cancelled: node.task?.status === 'cancelled' }">
+                <button type="button" class="chain-node-item" :data-task-id="node.id" :title="node.task.text" @click="selectTask(node.id)">
                   <span :class="['state-dot', taskTone(node.task)]" aria-hidden="true"></span>
-                  <span v-if="!asConversation(group) && node.task.chainSeq" class="chain-seq">#{{ node.task.chainSeq }}</span>
-                  <span v-if="!asConversation(group) && edgeText(node)" class="chain-edge" :class="node.edgeKind">{{ edgeText(node) }}</span>
                   <span class="chain-node-title">{{ taskDisplayTitle(node.task) }}</span>
                   <span class="chain-node-status">{{ taskLabel(node.task) }}</span>
                 </button>
-                <span v-else class="chain-missing-node">已删除的前置任务</span>
               </div>
             </div>
           </div>
@@ -689,23 +678,10 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .group-chain-nodes { padding: 4px 6px 6px; border-top: 1px solid var(--border); }
 .chain-node-row { display: flex; align-items: stretch; min-width: 0; }
 .chain-node-row.cancelled .chain-node-item { opacity: .66; }
-/* Deep branch guides are decorative; reserve room for the actual task. */
-.chain-indent { display: flex; flex: 0 1 auto; min-width: 0; max-width: min(26%, 140px); }
-.guide { position: relative; flex: 0 1 14px; width: 14px; min-width: 0; }
-.guide.open::before { content: ""; position: absolute; top: 0; bottom: 0; left: 50%; border-left: 1.5px solid var(--border-strong); }
-.branch-join { position: relative; flex: none; width: 14px; }
-.branch-join::before { content: ""; position: absolute; top: 0; bottom: 0; left: 6px; border-left: 1.5px solid var(--border-strong); }
-.branch-join.last::before { bottom: 50%; }
-.branch-join::after { content: ""; position: absolute; top: 50%; left: 6px; right: 2px; border-top: 1.5px solid var(--border-strong); }
 .chain-node-item { display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; height: auto; min-height: 26px; padding: 4px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--text-2); font-size: 12px; font-weight: 400; text-align: left; }
 .chain-node-item:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
-.chain-seq { flex: none; color: var(--muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.chain-edge { flex: none; padding: 0 4px; border-radius: 4px; background: var(--surface-3); color: var(--text-2); font-size: 10px; font-weight: 500; }
-.chain-edge.follow_up { background: var(--accent-soft); color: var(--accent-text); }
-.chain-edge.retry { background: var(--warn-soft); color: var(--warn); }
 .chain-node-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chain-node-status { flex: none; color: var(--muted); font-size: 11px; }
-.chain-missing-node { padding: 4px 6px; color: var(--muted); font-size: 11px; font-style: italic; }
 .panel-scroll.detail :deep(.task-detail) { flex: 1 0 auto; padding: 12px 16px 0; min-height: 0; }
 .panel-scroll.detail:has(.task-detail.browser-mode) { overflow: hidden; }
 .panel-scroll.detail :deep(.task-detail.browser-mode) { flex: 1 1 0; padding: 0; overflow: hidden; }

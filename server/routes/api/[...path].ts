@@ -1,5 +1,7 @@
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
-import { deliveryProofSlice } from "../../core/delivery-versions";
+import { deliveryProofSlice, publishedHistory } from "../../core/delivery-versions";
+import { matterPage } from "../../core/matters";
+import { isPartialDelivery } from "../../../shared/task-delivery.js";
 import { chatVersionIndex } from "../../core/chat-version-index";
 import { committedArchiveMedia, verifiedVideoBuffer } from "../../core/verification-media";
 import { botMigration } from "../../core/bot-group-migration";
@@ -1239,7 +1241,7 @@ export default defineEventHandler(async (event) => {
       }
       if (!access.mine) {
         const taskRead = method === "GET" && (path.length === 2 ||
-          (path[2] === "tasks" && (path.length === 4 || ["delivery-versions", "artifacts"].includes(path[4]) || path.length === 5 && path[4] === "performance")));
+          (path[2] === "tasks" && (path.length === 4 || ["delivery-versions", "artifacts"].includes(path[4]) || path.length === 5 && ["performance","matter"].includes(path[4]))));
         const chat = (method === "GET" && path[2] === "chat" && path.length === 3) ||
           (method === "POST" && ((path.length === 3 && ["messages", "cancel", "vega-control"].includes(path[2])) || (path[2] === "chat" && path[3] === "read")));
         const operations = ["answer", "approve", "stop", "resume", "annotate", "redispatch", "rename_chain", "seal", "remove",
@@ -1427,6 +1429,65 @@ export default defineEventHandler(async (event) => {
         const index = await conversationArtifacts(store, employee.employeeId, decodeURIComponent(path[3]), user.id);
         check(index, 404, "对话不存在");
         return index;
+      }
+      // The task anchors a real, scoped matter rather than a user-supplied
+      // chain/title guess. Read-only: old unregistered tasks stay independent.
+      if (path[2] === "tasks" && path[4] === "matter" && path.length === 5 && method === "GET") {
+        setHeader(event,"Cache-Control","no-store");
+        check(query.size===0||[...query.keys()].every(k=>k==="limit"||k==="before"),400,"Invalid matter query");
+        const before=query.get("before")||undefined;
+        check(before===undefined||/^\d{16}:.{1,128}$/u.test(before),400,"Invalid matter cursor");
+        const limit=query.has("limit")?Number(query.get("limit")):30;
+        check(Number.isSafeInteger(limit)&&limit>0&&limit<=50,400,"Invalid matter limit");
+        const taskId=decodeURIComponent(path[3]||"");
+        const anchor=await employee.findTask(taskId);
+        check(anchor,404,"任务不存在");
+        const page=await matterPage(store,employee.employeeId,base.ownerId,anchor,{limit,before});
+        const alignment=alignmentEnabled(profile);
+        const tasks=[];
+        // At most 50 tasks, batched small concurrent immutable-publication
+        // lookups. Never fetch raw execution sessions or inject old evidence.
+        const versionFields=["goal","finding","constraints","assumptions","acceptance","counterexample","preview","change","question"];
+        const validIntent=(v:any)=>!!v&&Number.isSafeInteger(v.version)&&v.version>0&&Number.isSafeInteger(v.revision)&&v.revision>=0&&
+          Number.isFinite(v.at)&&v.at>0&&Number.isFinite(new Date(v.at).getTime())&&
+          ["goal","acceptance","counterexample"].every(k=>typeof v[k]==="string"&&v[k].trim());
+        for(let i=0;i<page.tasks.length;i+=6){
+          const batch=await Promise.all(page.tasks.slice(i,i+6).map(async task=>{
+            const view=displayTask(requirementView(task,alignment));
+            const privateDraft=!access.mine&&task.deliveryVersions?.at(-1)?.ownerOnly;
+            // Inspect the actual last slot before sharedTask omits invalid records.
+            // Only its identity may be matched against the authorized projection.
+            const last=alignment&&!privateDraft&&Array.isArray(task.requirementHistory)?task.requirementHistory.at(-1):undefined;
+            const versions=Array.isArray(view.requirementHistory)?view.requirementHistory.flatMap((v:any)=>
+              validIntent(v)?[{
+                version:v.version,revision:v.revision,at:v.at,...Object.fromEntries(versionFields.filter(k=>typeof v[k]==="string").map(k=>[k,v[k]])),
+              }]:[]):[];
+            const visibleLast=versions.at(-1);
+            const currentIntentVersion=last&&validIntent(last)&&last.revision===(task.revision??0)&&visibleLast?.version===last.version&&
+              visibleLast.revision===last.revision&&visibleLast.at===last.at?last.version:null;
+            const progress=!privateDraft&&Array.isArray(view.progress)?view.progress.at(-1):undefined;
+            const published=privateDraft?undefined:await publishedHistory(store,employee.employeeId,task);
+            const summary=published&&Array.from(published.text).slice(0,400).join("");
+            return {id:task.id,employeeId:employee.employeeId,...(page.record&&{matterId:page.record.id}),
+              title:Array.from(String(view.title||view.text||"").replace(/\s+/g," ").trim().slice(0,240)).slice(0,80).join(""),
+              status:task.status,createdAt:task.createdAt,finishedAt:task.finishedAt,
+              revision:Number.isSafeInteger(view.revision)?Number(view.revision):0,requirementAlignment:alignment,currentIntentVersion,
+              // Expose the same quality as the task detail, not raw caveats/approval metadata.
+              ...(!privateDraft&&{partial:isPartialDelivery(task)}),
+              ...(versions.length&&{requirementHistory:versions}),
+              ...(summary&&{summary,summaryVersion:published!.version,summaryTruncated:published!.truncated||Array.from(published!.text).length>400}),
+              ...(progress&&typeof progress.text==="string"&&Number.isFinite(progress.at)&&{progress:{text:Array.from(progress.text.slice(0,800)).slice(0,240).join(""),at:progress.at}})};
+          }));tasks.push(...batch);
+        }
+        // A revoked member or rebound/deleted anchor must not receive a stale
+        // result. Ordinary permitted viewers can still read their shared view.
+        const liveUser=await auth.user(user.id), liveProfile=await employee.profile();
+        const liveAccess=liveUser&&botAccess(liveProfile,await getShare(store,liveProfile),liveUser);
+        const liveAnchor=await employee.findTask(taskId);
+        check(liveUser&&!liveUser.disabled&&liveAccess?.visible&&liveAccess.mine===access.mine&&liveAccess.writable===access.writable&&
+          liveProfile.ownerId===base.ownerId&&liveAnchor&&liveAnchor.matterId===anchor.matterId&&!employee.deleting,404,"事项不存在或已变化");
+        return {registered:!!page.record,matterId:page.record?.id||null,
+          ...(page.record&&{title:page.record.title,createdAt:page.record.createdAt}),tasks,hasMore:page.hasMore,nextBefore:page.nextBefore};
       }
       // Aggregate-only observability; never grant access to a worker/raw chat,
       // models, provider credentials, or a different delivery version.
@@ -1810,7 +1871,7 @@ export default defineEventHandler(async (event) => {
           ...(access.readOnly && { alerts: await botAlerts(store, base.id, user.id) }),
           // Read-only capability for older clients that still gate continuous chat on this field.
           ...(access.writable && { useNewScheduler: true }),
-          ...(canManage && { rsiEnabled: rsiEnabled === true, experimentalAlignment: experimentalAlignment === true }),
+          ...(canManage && { rsiEnabled: rsiEnabled === true, experimentalAlignment: alignmentEnabled(state) }),
           sleeping: Boolean(state.sleeping),
           ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
           ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),

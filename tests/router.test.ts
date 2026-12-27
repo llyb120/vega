@@ -8,7 +8,7 @@ import { SPA_ROOTS, spaPage } from "../server/core/spa";
 
 test("router: paths round-trip through parse and format, tabs and selected items included", () => {
   const paths = [
-    "/employees/e1", "/employees/e1/tasks", "/employees/e1/tasks/t1", "/employees/e1/sessions/s1", "/employees/e1/settings",
+    "/employees/e1", "/employees/e1/intent", "/employees/e1/tasks", "/employees/e1/tasks/t1", "/employees/e1/sessions/s1", "/employees/e1/settings",
     "/employees/e1/memories", "/employees/new", "/groups/g1", "/groups/g1/tasks/e1/t1", "/groups/%E7%BE%A4/tasks/%E7%89%9B%2F1/t%201", "/groups/new",
     "/groups/new", "/chat", "/chat/s1", "/resources", "/settings", "/settings/scenes", "/settings/token-budget", "/settings/external-mcp", "/settings/principles", "/debug", "/debug/s9", "/experiences/r1", "/account",
     "/employees/%E7%89%9B%20%2F1",
@@ -39,7 +39,7 @@ test("router: unknown paths and tabs fall back to the page or the default view; 
 
 test("server SPA fallback: app pages get index.html; API, assets, files and other paths keep their 404s", () => {
   assert.deepEqual([...SPA_ROOTS].sort(), [...ROUTE_ROOTS].sort(), "server and router agree on the page roots");
-  for (const path of ["/employees/e1", "/employees/e1/tasks/t1", "/groups/g1/work", "/groups/g1/tasks/e1/t1", "/settings/scenes", "/debug/s1", "/account", "/chat"]) assert(spaPage("GET", path), path);
+  for (const path of ["/employees/e1", "/employees/e1/intent", "/employees/e1/tasks/t1", "/groups/g1/work", "/groups/g1/tasks/e1/t1", "/settings/scenes", "/debug/s1", "/account", "/chat"]) assert(spaPage("GET", path), path);
   assert(spaPage("HEAD", "/resources"));
   for (const path of ["/", "/api/x", "/api/events", "/assets/a.js", "/extension/x", "/clients/x.zip", "/employees/x.js", "/foo"]) assert(!spaPage("GET", path), path);
   assert(!spaPage("POST", "/employees/e1"));
@@ -267,12 +267,15 @@ test("workspace file manager is accessible to every role outside the admin navig
 test("readOnly shared bot routes preserve /settings while blocking session or disallowed tab URLs", async () => {
   const s = app("https://vega.test/employees/ea/settings");
   s.c.employee.value = { id: "ea", mine: false, readOnly: true };
-  s.c.employeeTabs.value = [["tasks"], ["settings"]];
+  s.c.employeeTabs.value = [["tasks"], ["intent"], ["settings"]];
   await s.c.applyRoute(parseRoute("https://vega.test/employees/ea/settings"));
   s.c.start();
   s.c.syncRoute(true);
   assert.equal(s.c.employeeTab.value, "settings");
   assert.equal(s.location.pathname, "/employees/ea/settings");
+  await s.c.applyRoute(parseRoute("https://vega.test/employees/ea/intent"));
+  assert.equal(s.c.employeeTab.value, "intent");
+  assert.equal(s.location.pathname, "/employees/ea/intent");
 
   // Navigating to root or disallowed tab or session falls back to tasks (never opens private session or chat).
   await s.c.applyRoute(parseRoute("https://vega.test/employees/ea/memories"));

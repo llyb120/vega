@@ -257,6 +257,7 @@ test("reorder, pause and edit together, then restore the original order, titles 
 test("undo is scoped to the changed settings and refuses to overwrite subsequent edits", async t => {
   const { sender, chat, emp, store, close } = await fixture();
   t.after(close);
+  await emp.updateProfile(p => { p.experimentalAlignment = false; }); // exercise undo of an explicit opt-out
   const send = await sender(chat);
   const info=(await send({action:"read",area:"bot"})).result.value;
   assert(!JSON.stringify(info).includes("experimentalProgressiveQuery"));
@@ -329,6 +330,7 @@ test("personal models and fallback order stay separate from site settings", asyn
 test("a changed role and expired receipt block all fields in a batch", async t => {
   const { store, chat, sender, emp, close } = await fixture();
   t.after(close);
+  await emp.updateProfile(p => { p.experimentalAlignment = false; });
   const send = await sender(chat);
   const request = { action: "propose", area: "bot", changes: [
     { key: "name", value: "小姚" }, { key: "experimentalAlignment", value: true },

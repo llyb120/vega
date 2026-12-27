@@ -658,7 +658,7 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     const aliceProfile0 = await alice.get(`/employees/${botId}`);
     assert.equal(aliceProfile0.status, 200);
     assert.equal(aliceProfile0.body.useNewScheduler, true);
-    assert.equal(aliceProfile0.body.experimentalAlignment, false);
+    assert.equal(aliceProfile0.body.experimentalAlignment, true);
     assert(!Object.hasOwn(aliceProfile0.body, "experimentalProgressiveQuery"));
     const retiredSettings = ["deliveryReviewEnabled", "deliveryReviewMode", "experimentalCausalChain"];
     const assertRetiredSettingsAbsent = (profile: any) => {
@@ -695,7 +695,7 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     const aliceProfileOn = await alice.get(`/employees/${botId}`);
     assert.equal(aliceProfileOn.status, 200);
     assert.equal(aliceProfileOn.body.useNewScheduler, true);
-    assert.equal(aliceProfileOn.body.experimentalAlignment, false);
+    assert.equal(aliceProfileOn.body.experimentalAlignment, true);
     assertRetiredSettingsAbsent(aliceProfileOn.body);
     // Stale settings may not revive a separate reviewer or partly persist other edits.
     for (const payload of [{ deliveryReviewEnabled: true }, { deliveryReviewMode: "strict" }, { deliveryReviewMode: "off" }, { experimentalCausalChain: true }]) {
@@ -706,6 +706,11 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     assert.equal(afterRejectedSettings.name, aliceProfileOn.body.name);
     const storedProfile = await instance.store.object<Record<string, unknown>>("employee",botId);
     assertRetiredSettingsAbsent(storedProfile);
+    assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", experimentalAlignment: false })).status, 200);
+    assert.equal((await alice.get(`/employees/${botId}`)).body.experimentalAlignment, false);
+    assert.equal((await instance.store.object<Record<string, unknown>>("employee",botId))!.experimentalAlignment, false);
+    assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: false })).status, 200);
+    assert.equal((await alice.get(`/employees/${botId}`)).body.experimentalAlignment, false);
     assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", experimentalAlignment: true })).status, 200);
     assert.equal((await alice.get(`/employees/${botId}`)).body.experimentalAlignment, true);
     assert.equal((await reader.post(`/employees/${botId}/control`, { action: "settings", experimentalAlignment: true })).status, 403);

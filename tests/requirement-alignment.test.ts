@@ -10,9 +10,10 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
-import { addUnderstanding, alignmentContext, alignmentMessage, currentUnderstanding, requirementView, supportsAlignment } from "../server/core/requirement-alignment";
+import { ALIGNMENT_GUIDE, addUnderstanding, alignmentEnabled, alignmentContext, alignmentMessage, currentUnderstanding, requirementView, supportsAlignment } from "../server/core/requirement-alignment";
 import { codingAdviserScope } from "../server/core/coding-adviser-gate";
 import { buildPhaseContextBrief } from "../server/core/phase-context";
+import { attachDynamic, type DynamicPromptMeta } from "../server/core/prompt";
 
 const actor = { source: "ui_control" as const, actorId: "owner" };
 const interpretation = { goal: "按需求聚合任务", finding: "报告散落在不同阶段，用户需要一个入口查看全部报告。", assumptions: "暂按同一群处理", constraints: "保留执行记录",
@@ -34,7 +35,7 @@ async function fixture(t: TestContext, workKind = "general", text = "请写一�
   await store.put("config", { model:"p/m", scenes:{lightweight:["p/m"],coding:["p/m"],planner:["p/m"],verifier:["p/m"],audit:["p/m"]},
     provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{m:{modalities:{input:["text"]},limit:{context:128000,output:8192}}}}} });
   await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","operator",0,Date.now(),0);
-  const emp = await engine.employee.for((await engine.employee.create({name:"示例",experimentalAlignment:true},"owner")).id);
+  const emp = await engine.employee.for((await engine.employee.create({name:"示例",experimentalAlignment:false},"owner")).id);
   // Deliberately seed an obsolete preference: it must not restore an
   // independent reviewer in this release, even for old persisted clients.
   if (review) await emp.updateProfile(p => { (p as any).deliveryReviewEnabled = true; (p as any).deliveryReviewMode = "strict"; });
@@ -54,9 +55,13 @@ async function fixture(t: TestContext, workKind = "general", text = "请写一�
   return {store, engine, emp, chat, id, settings, enable, run, log, notices};
 }
 
-test("per-BOT experiment requires an active manager, normalizes off and cannot be smuggled into creation", async t => {
+test("per-BOT alignment defaults on, persists an explicit off and requires an active manager", async t => {
   const {settings,emp,enable,store} = await fixture(t);
-  assert(!((await emp.profile()).experimentalAlignment));
+  assert.equal((await emp.profile()).experimentalAlignment, undefined, "creation cannot smuggle a settings change");
+  assert(alignmentEnabled(await emp.profile()));
+  assert(!alignmentEnabled(undefined));
+  assert(!alignmentEnabled({experimentalAlignment:false}));
+  assert(!alignmentEnabled({experimentalAlignment:"false" as any}));
   await emp.updateProfile(profile => { profile.useNewScheduler = false; });
   await assert.rejects(settings({useNewScheduler:true,experimentalAlignment:"yes"}), /布尔值/);
   assert(!(await emp.profile()).useNewScheduler);
@@ -67,7 +72,11 @@ test("per-BOT experiment requires an active manager, normalizes off and cannot b
   await settings({useNewScheduler:false});
   assert((await emp.profile()).experimentalAlignment);
   await settings({experimentalAlignment:false});
-  assert(!(await emp.profile()).experimentalAlignment);
+  assert.equal((await emp.profile()).experimentalAlignment, false);
+  assert(!alignmentEnabled(await emp.profile()));
+  await settings({useNewScheduler:false});
+  assert.equal((await emp.profile()).experimentalAlignment, false, "unrelated setting must preserve explicit off");
+  assert.equal((await store.object<any>("employee",emp.employeeId)).experimentalAlignment, false);
   await store.run("UPDATE web_users SET role='viewer' WHERE id='owner'");
   await assert.rejects(settings({experimentalAlignment:true}), /管理权限/);
 });
@@ -84,9 +93,10 @@ test("obsolete persisted review settings cannot start a delivery reviewer",async
   assert.equal(turns,1);
 });
 
-for (const mode of ["default","old-client","trial"]) test("simple work stays single-turn and gated: " + mode,async t => {
+for (const mode of ["default","old-client","trial","off"]) test("simple work stays single-turn and gated: " + mode,async t => {
   const {engine,enable,settings,run,store,notices} = await fixture(t);
   if (mode === "trial") await enable();
+  if (mode === "off") await settings({experimentalAlignment:false});
   if (mode === "old-client") await settings({useNewScheduler:false});
   let turns = 0, offered = false, guided = false;
   engine.providers.chat = async (_model,_system,rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene) => {
@@ -99,7 +109,7 @@ for (const mode of ["default","old-client","trial"]) test("simple work stays sin
   const task = await run();
   assert.equal(task.status,"done");
   assert.equal(turns,1);
-  assert.equal(offered,mode==="trial");
+  assert.equal(offered,mode!=="off");
   assert.equal(guided,offered);
   assert.equal(supportsAlignment(await store.session(task.workSession!)),offered);
   assert(!task.requirementHistory);
@@ -325,9 +335,10 @@ test("turning off experimentalAlignment disables an opted-in worker without chan
   assert.doesNotMatch(await buildPhaseContextBrief(store,job.workSession,{role:"browser_agent",task:job}),/## 当前需求理解/);
 });
 
-test("coding consult checks goal and counterexample first; planner sees requirements and verifier only current design",async t=>{
-  const {run,enable,engine,log}=await fixture(t,"coding","检查任务调度代码");
-  await enable();
+test("default-on coding consult checks goal and counterexample first; planner sees requirements and verifier only current design",async t=>{
+  const {run,emp,engine,log}=await fixture(t,"coding","检查任务调度代码");
+  assert.equal((await emp.profile()).experimentalAlignment, undefined);
+  assert(alignmentEnabled(await emp.profile()));
   let n=0;
   const seen:string[]=[];
   engine.providers.chat=async (_m,_s,rows,_d,_a,_e,_k,_c,_defer,_scope,scene)=>{
@@ -359,4 +370,30 @@ test("coding consult checks goal and counterexample first; planner sees requirem
   const oldKey=codingAdviserScope(task);
   addUnderstanding(task,update);
   assert.notEqual(oldKey,codingAdviserScope(task));
+});
+
+test("alignment opening reuses only authenticated surviving generic guidance, never stale scopes or user text",()=>{
+  const snapshots=new Map<string,Message[]>(),meta:DynamicPromptMeta={};
+  const guide={text:ALIGNMENT_GUIDE,reusable:true}, off={text:"需求对齐实验已停用",reusable:false};
+  const rows:Message[]=[{role:"user",seq:1,text:ALIGNMENT_GUIDE}];
+  const attach=(input:Message[],guidance:typeof guide)=>attachDynamic(input,"same task context",snapshots,"",undefined,meta,undefined,undefined,undefined,"","",undefined,guidance);
+  const alignmentRows=(input:Message[])=>input.filter(r=>r.runtime==="dynamic"&&r.name==="requirement_alignment");
+  const first=attach(rows,guide);
+  assert.equal(alignmentRows(first).length,1,"user text did not substitute for host guide");
+  assert.deepEqual(attach(rows,guide),first);
+  const fresh:Message[]=[...rows,{role:"assistant",seq:2,text:"old result"},{role:"user",seq:3,text:"current authoritative continuation"}];
+  const continued=attach(fresh,guide);
+  assert.deepEqual(continued.slice(0,first.length),first);
+  assert.equal(continued.at(-1)?.text,"current authoritative continuation");
+  assert.equal(alignmentRows(continued).length,1);
+  const disabled=attach(fresh,off);assert.equal(alignmentRows(disabled).at(-1)?.text,off.text);
+  assert.equal(alignmentRows(attach(fresh,guide)).at(-1)?.text,guide.text,"same boundary re-enable supersedes OFF");
+  const scoped={text:ALIGNMENT_GUIDE+"\n当前任务的独立理解和范围",reusable:false};
+  const scopedRow:Message[]=[...fresh,{role:"assistant",seq:4,text:"done"},{role:"user",seq:5,text:"new goal"}];
+  const withScope=attach(scopedRow,scoped);
+  assert.equal(alignmentRows(withScope).at(-1)?.text,scoped.text);
+  const newRoot:Message[]=[...scopedRow,{role:"assistant",seq:6,text:"done"},{role:"user",seq:7,text:"another goal"}];
+  assert.equal(alignmentRows(attach(newRoot,guide)).at(-1)?.text,guide.text);
+  const folded:Message[]=[{role:"user",text:'<acp-block id="folded">older history</acp-block>'},{role:"assistant",seq:8,text:"last"},{role:"user",seq:9,text:"latest input"}];
+  assert.equal(alignmentRows(attach(folded,guide)).length,1,"folded-away authenticated rule is repinned");
 });

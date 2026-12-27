@@ -42,7 +42,7 @@ import { createMcpOAuthRuntime, McpOAuthManager } from "./mcp-oauth";
 import { archivedResult, compactPhaseResult, governToolText, refName, TOOL_OUTPUT_CONTEXT_MAX_BYTES, POLARIS_OUTPUT_MAX_BYTES } from "./history";
 import { polarisThinkingOffModel } from "./polaris";
 import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
-import { alignmentEnabled, alignmentNotice, originalRequest, supportsAlignment } from "./requirement-alignment";
+import { ALIGNMENT_GUIDE, alignmentEnabled, alignmentNotice, originalRequest, supportsAlignment } from "./requirement-alignment";
 import { removeEmployeePreviews, type PreviewRef } from "./previews";
 import type { FileRef } from "./attachments";
 import { COVERAGE_GUIDE, EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, SYSTEM_TAIL, FROZEN_SYSTEM_VERSION, type DynamicSections, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
@@ -2344,7 +2344,7 @@ export class Engine {
     system: string,
     force = false,
     dynamic = "",
-    precomputed?: { runtime?: Message[]; promptView?: Message[]; baseTokens?: number; modelKey?: string; sections?: DynamicSections },
+    precomputed?: { runtime?: Message[]; promptView?: Message[]; baseTokens?: number; modelKey?: string; sections?: DynamicSections; adaptiveOpening?: string },
   ) {
     const ctx = tools.context,
       isChat = isEmployeeChatSession(tools.session),
@@ -2352,7 +2352,7 @@ export class Engine {
         ? Math.min(model.contextWindow, resolveChatContextBudget(tools.config))
         : model.contextWindow,
       promptView = precomputed?.promptView ?? (await ctx.promptView()),
-      runtime = precomputed?.runtime ?? (await this.providers.dynamicPromptPersisted(this.store, ctx.dynamicKey, promptView, dynamic, "", tools.catalogForView(promptView), precomputed?.sections)),
+      runtime = precomputed?.runtime ?? (await this.providers.dynamicPromptPersisted(this.store, ctx.dynamicKey, promptView, dynamic, "", tools.catalogForView(promptView), precomputed?.sections, undefined, undefined, precomputed?.adaptiveOpening)),
       baseTokens = precomputed?.baseTokens ?? (estimate(system) + this.estimateDefs(await tools.definitions(model))),
       modelKey = precomputed?.modelKey ?? this.modelAccountingKey(model);
     await ctx.configure(
@@ -3916,13 +3916,14 @@ export class Engine {
         };
         let phaseNoticeSent = false;
         const projectView = async (notice = "") => {
-          const extraNotice = !phaseNoticeSent ? combinedPhaseNotice : "";
+          const extraNotice = !phaseNoticeSent ? [phaseNotice, activeBgNotice, queryHint].filter(Boolean).join("\n") : "";
+          const extraAlignment = !phaseNoticeSent && alignmentHint ? {text:alignmentHint, reusable:alignmentHint === ALIGNMENT_GUIDE} : undefined;
           const extraAdaptive = !phaseNoticeSent ? adaptiveHint : "";
           const combinedNotice = [extraNotice, notice].filter(Boolean).join("\n");
           const prepared = await prepareView();
-          const rows = await this.providers.dynamicPromptPersisted(this.store, dynamicKey, prepared, dynamic, combinedNotice, tools!.catalogForView(prepared), sections, employeeProfile ? { frozen: session!.frozenPrinciples!, current: effectivePrinciples } : undefined, dispatchPolicy, adaptiveOpening, extraAdaptive, citationHint);
+          const rows = await this.providers.dynamicPromptPersisted(this.store, dynamicKey, prepared, dynamic, combinedNotice, tools!.catalogForView(prepared), sections, employeeProfile ? { frozen: session!.frozenPrinciples!, current: effectivePrinciples } : undefined, dispatchPolicy, adaptiveOpening, extraAdaptive, citationHint, extraAlignment);
           if (citationHint) lastCitationFrame=citationHint.frame;
-          if (extraNotice || extraAdaptive) phaseNoticeSent = true;
+          if (extraNotice || extraAdaptive || extraAlignment) phaseNoticeSent = true;
           if (session!.employeeId) for (const row of rows) {
             if (row.runtime !== "dynamic") continue;
             for (const match of (row.text || "").matchAll(/已载入正文，不要再读取同一 SKILL\.md：\n<skill>\n([\s\S]*?)\n<\/skill>/g)) redact.add(match[1]);
@@ -3952,7 +3953,11 @@ export class Engine {
           if (compacted?.status === "applied") view = await projectView();
         } else {
           const compacted = await this.compact(tools, model, system, false, dynamic, {
-            sections, baseTokens,
+            // The preflight pins the initial dynamic snapshot even when later notices
+            // are still pending. Keep the scoped adaptive opening in that same
+            // snapshot; otherwise alignment/phase notices consume its only
+            // unsent boundary before projectView and lose the real user scope.
+            sections, baseTokens, adaptiveOpening,
             modelKey: lastModelKey,
           });
           if (compacted?.status === "applied") initialCanonicalView = undefined;

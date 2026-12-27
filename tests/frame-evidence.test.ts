@@ -88,8 +88,9 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
       if(frame==="C"){
         if(turns===1)return c("bash",{command:"git rev-parse --verify "+aHead+"^{commit}"});
         if(turns===2)return c("bash",{command:"git rev-parse --verify "+absent+"^{commit}"});
-        if(turns===3)return c("task_complete",{summary:"Pinned objects checked.",evidence:"Check locally only."});
+        if(turns===3)return c("task_progress",{message:"Checked both exact object references.",alignment:{goal:"Verify only these explicit local commit objects.",acceptance:"Check existence of the two exact specified commit IDs",counterexample:"Substitute current HEAD for a missing commit"}});
         if(turns===4)return c("task_complete",{summary:"Pinned objects checked.",evidence:"Check locally only."});
+        if(turns===5)return c("task_complete",{summary:"Pinned objects checked.",evidence:"Check locally only."});
         const refusal=rows.findLast(r=>r.name==="task_complete");
         assert.match(refusal?.text||"",/delivery_evidence_missing/);
         assert.match(refusal?.text||"",new RegExp("D2 缺少本轮指定提交 "+absent));
@@ -99,6 +100,7 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
       }
       if(frame==="A"){
         if(turns===1)return c("read",{path:file});
+        if(turns===2)return c("task_progress",{message:"Inspected the current source.",alignment:{goal:"Inspect the initial branch implementation",acceptance:"Read the route in the current branch",counterexample:"Use an implementation from a different branch"}});
         return c("task_complete",{summary:"First frame inspected.",evidence:"Verified the current route source."});
       }
       if(turns===1){
@@ -117,9 +119,10 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
         assert.match(baseline?.text||"",new RegExp(aHead));
         return c("read",{path:file});
       }
-      if(turns===4)return c("task_complete",{summary:"Current main-based route inspected.",evidence:"Verified the current implementation against the requested design."});
+      if(turns===4)return c("task_progress",{message:"Read the current main branch and its route.",alignment:{goal:"Check current main baseline and verify currentBChoice",acceptance:"Verify current branch and route choice against current source",counterexample:"Mistake retired A branch proof for current B implementation"}});
       if(turns===5)return c("task_complete",{summary:"Current main-based route inspected.",evidence:"Verified the current implementation against the requested design."});
-      if(turns===6){
+      if(turns===6)return c("task_complete",{summary:"Current main-based route inspected.",evidence:"Verified the current implementation against the requested design."});
+      if(turns===7){
         const red=rows.findLast(r=>r.name==="task_complete");
         assert.ok(red?.codingGate);
         assert.match(red?.text||"",/coding_verifier_gaps/);
@@ -140,6 +143,8 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
       return task;
     };
     const a=await run("Inspect A's initial branch implementation.");
+    assert.equal((await db.session(a.workSession!)).alignmentV1,true);
+    assert.equal(a.requirementHistory?.at(-1)?.goal,"Inspect the initial branch implementation");
     const aRows=await db.messages(a.workSession!);
     inheritedSeq=aRows.find(r=>r.name==="read")!.seq!;
     const brief=await loadTaskBrief(db,a.workSession!);
@@ -153,6 +158,7 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
     assert.equal(g("branch","--list",oldBranch),"");
     assert.notEqual(a.workSession,b.workSession);
     assert.ok((await db.session(b.workSession!)).checkpointSeq!>=inheritedSeq);
+    assert.equal(b.requirementHistory?.at(-1)?.goal,"Check current main baseline and verify currentBChoice");
     assert.equal(verifiedB,2);
     assert.equal(auditsB,0);
     assert.deepEqual(await db.messages(a.workSession!),aRows);

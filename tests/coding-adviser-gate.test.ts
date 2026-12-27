@@ -273,7 +273,8 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
     await store.put("config",{model:"p/test",scenes:{lightweight:["p/test"],coding:["p/test"],...roles},
       provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:Object.fromEntries(["test","review"].map(k=>[k,{modalities:{input:["text"]},limit:{context:128000,output:8192}}]))}}});
     const emp=await engine.employee.for((await engine.employee.create({name:"例",cwd:dir}, "owner")).id);
-    await emp.updateProfile(p => { p.deliveryReviewEnabled = true; });
+    // The historical scripted verifier scenarios deliberately isolate the independent alignment policy.
+    await emp.updateProfile(p => { p.deliveryReviewEnabled = true; p.experimentalAlignment = false; });
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
     const chat=await emp.chat("owner");
     let firstPacket="", manuallyResumed=false;

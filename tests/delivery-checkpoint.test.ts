@@ -1,6 +1,7 @@
 import { saveDeliveryVersion, VersionFiles } from "../server/core/delivery-versions";
 import { botDialog, changeShare, sharedTask } from "../server/core/bot-sharing";
-import { ambiguousRequest, correctAssignment, dmDestination, resourceContinuation } from "../server/core/task-routing";
+import { ambiguousRequest, correctAssignment, dmDestination, resourceContinuation, updateBusinessLink } from "../server/core/task-routing";
+import { matterPage } from "../server/core/matters";
 import { conversationArtifacts } from "../server/core/conversation-artifacts";
 import { checkpointFor, conversationHint, conversationIndex, conversationTip } from "../server/core/delivery-checkpoint";
 import { HostDeliveryGate } from "../server/core/host-delivery-gate";
@@ -21,8 +22,9 @@ import { Context } from "../server/core/context";
 import { inspectTaskContext, loadTaskBrief, mainCoverage, TASK_BRIEF_KIND } from "../server/core/phase-context";
 import { employeeCall } from "./public-call";
 import { fixturePacket, fixtureReview } from "./model-text-fixture";
+import { BOND_KIND, SOUL_KIND, bondStorageId, ensureBond, ensureSoul, flushSoulUpdates } from "../server/core/soul";
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, stableTone = false) {
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
@@ -35,6 +37,11 @@ async function fixture(t: TestContext) {
   });
   const employee = await engine.employee.for((await engine.employee.create({ name: "Checkpoint", cwd: process.cwd() }, "owner")).id);
   await employee.updateProfile(p => { p.deliveryReviewEnabled = true; });
+  // Cache-boundary assertions isolate genuine task context from independent
+  // randomized Bot mood changes. Keep the test Bot’s real initial tone and
+  // owner bond stable between synthetic deliveries; do not disable alignment.
+  const initialSoul = stableTone ? await ensureSoul(store, employee.employeeId) : undefined;
+  const initialBond = stableTone ? await ensureBond(store, employee.employeeId, "owner", true) : undefined;
   const toggle = (useNewScheduler: boolean) => employee.control({ action: "settings", useNewScheduler },
     undefined, true, undefined, { source: "ui_control", actorId: "owner" });
   const queue = async (text: string, parentTaskId?: string, relation = "follow_up") => {
@@ -43,6 +50,11 @@ async function fixture(t: TestContext) {
     return job.value.id as string;
   };
   const drain = async () => {
+    if (initialSoul && initialBond) {
+      await flushSoulUpdates(store);
+      await store.save(SOUL_KIND, employee.employeeId, initialSoul);
+      await store.save(BOND_KIND, bondStorageId(employee.employeeId,initialBond.peerKey), initialBond);
+    }
     engine.employee.closed = false;
     try { await engine.employee.drain(); } finally { engine.employee.closed = true; }
     assert.ok(await engine.employee.waitIdle());
@@ -73,7 +85,7 @@ async function fixture(t: TestContext) {
 }
 
 test("linear deliveries keep the model prefix, isolated receipts and an immutable history", async t => {
-  const { store, run, calls, audits } = await fixture(t);
+  const { store, run, calls, audits } = await fixture(t, true);
   const first = await run("检查项目版本");
   const before = await store.messages(first.workSession!);
   const second = await run("再写一段迁移建议", first.id);
@@ -87,6 +99,18 @@ test("linear deliveries keep the model prefix, isolated receipts and an immutabl
   assert.equal(b.defs, a.defs);
   assert.deepEqual(b.rows.slice(0, a.rows.length), a.rows);
   assert.deepEqual(c.rows.slice(0, b.rows.length), b.rows);
+  assert.equal((await store.session(first.workSession!)).alignmentV1,true);
+  assert.equal((await store.session(second.workSession!)).alignmentV1,true);
+  assert.equal(c.rows.filter(m=>m.runtime==="dynamic" && m.name==="requirement_alignment").length,1);
+  assert(c.rows.findLast(m=>m.runtime==="dynamic"&&m.name==="requirement_alignment")?.text?.includes("渐进式需求对齐"));
+  // The third legitimate turn may append a changed dynamic tone/availability
+  // prompt. Its newest actual user task must still be the English continuation,
+  // and an already-applied generic alignment rule must not appear after it.
+  const thirdInput = c.rows.findLast(m=>m.role==="user"&&!m.runtime)!;
+  assert.match(thirdInput.text!,/换成英文/);
+  assert.match(thirdInput.text!,/继续对话/);
+  assert(!c.rows.slice(c.rows.indexOf(thirdInput)+1).some(m=>m.runtime==="dynamic"&&m.name==="requirement_alignment"));
+  assert.match(c.rows.at(-1)!.text!,/继续对话/);
   assert.match(b.rows.at(-1)!.text!, /继续对话/);
   assert.doesNotMatch(b.rows.at(-1)!.text!, /直接前置交付任务/);
   assert.equal(audits.length, 0);
@@ -284,7 +308,7 @@ test("follow-ups leave old deliveries immutable and keep mixed task chains acces
 });
 
 test("operator owners can run continuous deliveries with checkpoints", async t => {
-  const { store, run, calls } = await fixture(t);
+  const { store, run, calls } = await fixture(t, true);
   await store.run("UPDATE web_users SET role='operator' WHERE id=?", "owner");
   const first = await run("检查项目版本");
   const second = await run("继续补充说明", first.id);
@@ -711,4 +735,148 @@ test("shared authorized history retains exact immutable published text and versi
   assert.equal(seen.length,1);
   assert(seen[0].includes(publicText));assert(seen[0].includes(fileName));assert(seen[0].includes(url));
   assert(!seen[0].includes(privateText));assert(!seen[0].includes(blob));
+});
+
+async function matterCreate(store:Store,engine:Engine,session:Awaited<ReturnType<Store["session"]>>,actorId:string,text:string,args:Record<string,unknown>,fields:Partial<Message>={}) {
+  await store.append(session.id,{role:"user",actorId,text,...fields});
+  const cfg=await engine.config(session),model=resolveModel(cfg,"p/main"),tools=await Tools.create(engine,session,cfg,new AbortController().signal,()=>{});
+  try{return await tools.execute({id:"matter-create-"+Math.random().toString(36).slice(2),name:"employee_task_create",arguments:{instructions:text,...args}},model);}
+  finally{await tools.close();}
+}
+
+test("real task matter identity: same URL remains independent, explicit valid continuation shares scope, /new and replay do not merge",async t=>{
+  const {store,engine,employee}=await fixture(t),dm=await employee.chat("owner");
+  const create=(text:string,args:Record<string,unknown>={},fields:Partial<Message>={})=>matterCreate(store,engine,dm,"owner",text,args,fields);
+  const first=await create("检查 https://example.test 首页布局"),second=await create("检查 https://example.test 的套餐价格");
+  const a=(await employee.findTask(first.value.id))!,b=(await employee.findTask(second.value.id))!;
+  assert.match(a.matterId||"",/^mt[0-9a-f]{32}$/);assert.match(b.matterId||"",/^mt[0-9a-f]{32}$/);
+  assert.notEqual(a.matterId,b.matterId,"same URL is never a matter identity");
+  const pa=await matterPage(store,employee.employeeId,"owner",a),pb=await matterPage(store,employee.employeeId,"owner",b);
+  assert.equal(pa.record?.scope.dialogId,dm.id);assert.equal(pa.record?.scope.actorId,"owner");
+  assert.deepEqual(pa.tasks.map(x=>x.id),[a.id]);assert.deepEqual(pb.tasks.map(x=>x.id),[b.id]);
+  const follow=await create("继续这个任务，修正布局",{parentTaskId:a.id,relation:"follow_up"},{taskRefs:[{id:a.id,title:a.text,intent:"follow_up"}]});
+  const child=(await employee.findTask(follow.value.id))!;
+  assert.equal(child.parentId,a.id);assert.equal(child.matterId,a.matterId);
+  assert.equal((await matterPage(store,employee.employeeId,"owner",child)).record?.rootTaskId,a.id);
+  const material=await create("根据这个材料编写独立模板",{}, {taskRefs:[{id:a.id,title:a.text}]});
+  assert.notEqual((await employee.findTask(material.value.id))?.matterId,a.matterId);
+  await store.append(dm.id,{role:"user",actorId:"owner",text:"独立新任务：第三种布局",newTask:true,quote:{seq:1,role:"assistant",text:"旧报告"}});
+  const cfg=await engine.config(dm),model=resolveModel(cfg,"p/main"),tools=await Tools.create(engine,dm,cfg,new AbortController().signal,()=>{});t.after(()=>tools.close());
+  const kick=(callId:string)=>tools.execute({id:callId,name:"employee_task_create",arguments:{instructions:"第三种布局"}},model);
+  const once=await kick("new-first"),replay=await kick("new-repeat");assert.equal(once.value.id,replay.value.id);
+  const fresh=(await employee.findTask(once.value.id))!;assert.notEqual(fresh.matterId,a.matterId);assert.notEqual(fresh.matterId,b.matterId);
+  const page=await matterPage(store,employee.employeeId,"owner",a);assert.deepEqual(new Set(page.tasks.map(x=>x.id)),new Set([a.id,child.id]));
+  assert.equal((await matterPage(store,employee.employeeId,"owner",fresh)).tasks.length,1);
+});
+
+test("matter registration does not follow an authorized cross-participant task reference or an arbitrary execution chain",async t=>{
+  const {store,engine,employee,queue}=await fixture(t),owner={id:"owner",role:"admin"},member={id:"matter-member",role:"operator"};
+  const dm=await employee.chat(owner.id);
+  const first=await matterCreate(store,engine,dm,owner.id,"本人的项目",{},{}),a=(await employee.findTask(first.value.id))!;
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)",member.id,member.id,"unused",member.role,0,1,0);
+  await changeShare(employee,owner,{userId:member.id,access:"use"});
+  const memberDm=await botDialog(employee,member);
+  const result=await matterCreate(store,engine,memberDm,member.id,"继续这个任务，补充其他人的需求",{parentTaskId:a.id,relation:"follow_up"},
+    {taskRefs:[{id:a.id,title:a.text,intent:"follow_up"}]});
+  const child=(await employee.findTask(result.value.id))!;
+  assert.equal(child.parentId,a.id,"existing authorized execution relation remains intact");
+  assert.notEqual(child.matterId,a.matterId,"different actor/dialog must not share matter identity");
+  const own=await matterPage(store,employee.employeeId,owner.id,child);
+  assert.equal(own.record?.scope.actorId,member.id);assert.equal(own.record?.scope.dialogId,memberDm.id);
+  assert.deepEqual((await matterPage(store,employee.employeeId,owner.id,a)).tasks.map(x=>x.id),[a.id]);
+  const direct=(await employee.findTask(await queue("直接建单，同链接",a.id)))!;
+  assert.equal(direct.parentId,a.id);assert.notEqual(direct.matterId,a.matterId,"execution parent alone is not explicit matter attachment");
+});
+
+test("legacy matter view is read-only; a genuine same-dialog user continuation materializes only the selected legacy identity",async t=>{
+  const {store,engine,employee}=await fixture(t),dm=await employee.chat("owner");
+  const row=await store.append(dm.id,{role:"user",actorId:"owner",text:"旧任务"});
+  const legacy={id:"t-legacy-matter",employeeId:employee.employeeId,creatorId:"owner",chatSource:{session:dm.id,seq:row.seq},
+    title:"旧任务",text:"旧任务同链接",status:"done",createdAt:1,profile:"lightweight",cwd:process.cwd(),owner:{token:"",name:""},execution:{ownerId:"owner"},plan:[],progress:[]};
+  const separate={...legacy,id:"t-legacy-similar",createdAt:2,chainId:"same-old-chain",businessParentId:legacy.id};
+  await store.putEmployeeTask(employee.employeeId,legacy.id,false,legacy.createdAt,JSON.stringify(legacy));
+  await store.putEmployeeTask(employee.employeeId,separate.id,false,separate.createdAt,JSON.stringify(separate));
+  const count=async()=>Number((await store.one("SELECT COUNT(*) n FROM objects WHERE kind=?","matter:"+employee.employeeId))?.n||0);
+  const before=await count(),view=await matterPage(store,employee.employeeId,"owner",(await employee.findTask(legacy.id))!);
+  assert.equal(view.record,undefined);assert.deepEqual(view.tasks.map(x=>x.id),[legacy.id]);assert.equal(await count(),before);
+  assert.equal((await employee.findTask(legacy.id))?.matterId,undefined);
+  const result=await matterCreate(store,engine,dm,"owner","继续这个任务，改历史说明",{parentTaskId:legacy.id,relation:"follow_up"},
+    {taskRefs:[{id:legacy.id,title:legacy.title,intent:"follow_up"}]});
+  const old=(await employee.findTask(legacy.id))!,child=(await employee.findTask(result.value.id))!;
+  assert.ok(old.matterId);assert.equal(child.matterId,old.matterId);
+  assert.notEqual((await employee.findTask(separate.id))?.matterId,old.matterId);
+  assert.deepEqual(new Set((await matterPage(store,employee.employeeId,"owner",old)).tasks.map(x=>x.id)),new Set([legacy.id,child.id]));
+});
+
+test("matter membership uses bounded keyset pagination, skips stale index entries, and deletes membership atomically",async t=>{
+  const {store,engine,employee}=await fixture(t),dm=await employee.chat("owner");
+  const initial=await matterCreate(store,engine,dm,"owner","任务甲",{},{}),a=(await employee.findTask(initial.value.id))!;
+  const childIds:string[]=[];
+  for(let i=0;i<4;i++){
+    const child=await matterCreate(store,engine,dm,"owner","继续这个任务，补充 "+i,{parentTaskId:a.id,relation:"follow_up"},{taskRefs:[{id:a.id,title:a.text,intent:"follow_up"}]});
+    childIds.push(child.value.id);
+  }
+  const other=(await employee.findTask((await matterCreate(store,engine,dm,"owner","独立任务乙",{},{})).value.id))!;
+  const record=(await matterPage(store,employee.employeeId,"owner",a)).record!;
+  const kind="matter-members:"+employee.employeeId+":"+record.id;
+  const actualIndex=await store.all("SELECT id,data FROM objects WHERE kind=? ORDER BY id DESC",kind);
+  assert.equal(actualIndex.length,5);
+  const seen:string[]=[];let before:string|undefined;
+  do{const page=await matterPage(store,employee.employeeId,"owner",a,{limit:2,before});assert(page.tasks.length<=2);seen.push(...page.tasks.map(x=>x.id));before=page.nextBefore;}while(before);
+  assert.deepEqual(new Set(seen),new Set([a.id,...childIds]));assert.equal(seen.length,5);
+  const plan=await store.all("EXPLAIN QUERY PLAN SELECT id,data FROM objects WHERE kind=? AND id<? ORDER BY id DESC LIMIT ?",kind,"9999999999999999:z",3);
+  assert.match(JSON.stringify(plan),/INDEX|PRIMARY KEY/i);assert(!/SCAN objects/i.test(JSON.stringify(plan)));
+  // A stale row pointing to a live task belonging to another matter must never be returned.
+  const staleMember=JSON.parse(actualIndex[0].data);await store.save(kind,"9999999999999999:"+other.id,{...staleMember,taskId:other.id});
+  const stale=await matterPage(store,employee.employeeId,"owner",a,{limit:1});assert.equal(stale.tasks.length,0);assert.equal(stale.hasMore,true);assert.ok(stale.nextBefore);
+  const next=await matterPage(store,employee.employeeId,"owner",a,{limit:1,before:stale.nextBefore});assert.equal(next.tasks.length,1);assert.notEqual(next.tasks[0].id,other.id);
+  await employee.update(s=>{s.tasks=s.tasks.filter(x=>x.id!==childIds[0]);});
+  const after=await matterPage(store,employee.employeeId,"owner",a);assert(!after.tasks.some(x=>x.id===childIds[0]||x.id===other.id));
+  assert(!((await store.all("SELECT id,data FROM objects WHERE kind=?",kind)).some(x=>JSON.parse(x.data).taskId===childIds[0])));
+});
+
+
+test("confirmed current-frame business association and genuine user correction move only matter membership, not execution or proof state",async t=>{
+  const {store,engine,employee}=await fixture(t),dm=await employee.chat("owner");
+  const a=(await employee.findTask((await matterCreate(store,engine,dm,"owner","处理 https://site.test 工单 A",{},{})).value.id))!;
+  const c=(await employee.findTask((await matterCreate(store,engine,dm,"owner","另核实 https://site.test 的工单",{},{})).value.id))!;
+  assert.notEqual(a.matterId,c.matterId);assert.ok(c.routing&&!c.routing.locked);assert(!c.parentId);
+  const work=await store.newSession({employeeId:employee.employeeId,taskId:c.id,ownerId:"owner",asyncCoordinator:true,scene:"lightweight",model:"p/main"});
+  const boundary=await store.append(work.id,{role:"tool",name:"read",text:"边界旧材料"});
+  const old=await store.append(work.id,{role:"tool",name:"read",text:"历史回执",historicalRead:true});
+  const observed=await store.append(work.id,{role:"tool",name:"read",text:"当前帧实际核对工单 A"});
+  await employee.updateTask(c.id,task=>{task.workSession=work.id;task.status="running";task.cycleBoundarySeq=boundary.seq;});
+  const link=(seq:number,detach=false)=>employee.update(s=>updateBusinessLink(store,s.tasks,employee.task(s,c.id),
+    { ...(detach?{detach:true}:{taskId:a.id}),observation:seq,reason:"当前真实回执核实同事项"},work.id));
+  await assert.rejects(link(old.seq!),/历史/);
+  assert.equal((await employee.findTask(c.id))?.matterId,c.matterId);
+  await link(observed.seq!);
+  const joined=(await employee.findTask(c.id))!;
+  assert.equal(joined.matterId,a.matterId);assert.equal(joined.businessParentId,a.id);assert.equal(joined.parentId,undefined);
+  assert.equal(joined.workSession,work.id);assert.equal(joined.cwd,c.cwd);assert.equal(joined.cycleBoundarySeq,boundary.seq);
+  assert.equal((await matterPage(store,employee.employeeId,"owner",a)).tasks.length,2);
+  await link(observed.seq!,true);
+  const detached=(await employee.findTask(c.id))!;assert.notEqual(detached.matterId,a.matterId);assert.equal(detached.businessParentId,undefined);
+  assert.equal(detached.workSession,work.id);assert.equal(detached.cwd,c.cwd);assert.equal(detached.cycleBoundarySeq,boundary.seq);
+  assert.equal((await matterPage(store,employee.employeeId,"owner",a)).tasks.length,1);
+  await link(observed.seq!);
+  const sourceSeq=(await employee.findTask(c.id))!.chatSource.seq;
+  await employee.updateTask(c.id,task=>{task.status="queued";});
+  const correction=await store.append(dm.id,{role:"user",actorId:"owner",text:"这是一个独立的任务",newTask:true,independentRequestSeq:sourceSeq});
+  await correctAssignment(employee,dm,correction);
+  const independent=(await employee.findTask(c.id))!;assert.notEqual(independent.matterId,a.matterId);assert.equal(independent.routing?.locked,true);
+  assert.equal(independent.workSession,work.id);assert.equal(independent.cwd,c.cwd);assert.equal(independent.cycleBoundarySeq,boundary.seq);
+  assert.equal((await store.messages(work.id)).length,3,"matter grouping cannot append/import evidence history");
+});
+
+test("unregistered existing active task gets its own record only at a genuine lifecycle mutation",async t=>{
+  const {store,employee}=await fixture(t),legacy={id:"active-legacy-matter",employeeId:employee.employeeId,creatorId:"owner",title:"旧进行中任务",text:"旧目标",status:"queued",createdAt:1,profile:"lightweight",cwd:process.cwd(),owner:{token:"",name:""},plan:[],progress:[]};
+  await store.putEmployeeTask(employee.employeeId,legacy.id,true,legacy.createdAt,JSON.stringify(legacy));
+  assert.equal((await matterPage(store,employee.employeeId,"owner",(await employee.findTask(legacy.id))!)).record,undefined);
+  await employee.updateTask(legacy.id,t=>{t.title="真实生命周期修改";});
+  const current=(await employee.findTask(legacy.id))!,first=current.matterId;
+  assert.match(first||"",/^mt[0-9a-f]{32}$/);
+  await employee.updateTask(legacy.id,t=>{t.title="第二次修改";});
+  const after=(await employee.findTask(legacy.id))!;
+  assert.equal(after.matterId,first);assert.equal((await matterPage(store,employee.employeeId,"owner",after)).tasks.length,1);
 });

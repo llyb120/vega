@@ -128,6 +128,7 @@ test("simple private query uses actual source, real observation and immediate fi
     assert.match(context,/当前任务对应的用户原话："查询样本当前值"/);
     assert.match(context,/新增调查建议或推测不视为用户要求的验收项/);
     assert.match(context,/按需查询/);
+    assert.match(context,/渐进式需求对齐/);
     if(++main===1) return call("read","read",{path:join(dir,"fixture/value.txt")});
     assert.equal(main,2);
     assert.match(context,/当前值：25/);
@@ -136,8 +137,9 @@ test("simple private query uses actual source, real observation and immediate fi
     return complete();
   };
   const done=await run(job.id);
-  assert.equal(done.status,"done");
+  assert.equal(done.status,"done",JSON.stringify((await store.messages(done.workSession!)).slice(-5)));
   assert.equal(main,2);assert.equal(done.queryExecution,undefined);assert(!done.plan.length);
+  assert.equal((await store.session(done.workSession!)).alignmentV1,true);
   assert.equal((await store.messages(done.workSession!)).filter(m=>m.role==="tool"&&m.name==="read"&&!m.error).length,1);
 });
 test("two batches prompt an optional stop, genuine conflict upgrades same frame, explicit review sees original scope",async t=>{
@@ -250,7 +252,7 @@ test("query effort does not remove an existing required plan or confirmation gat
   let main=0;
   engine.providers.chat=async(_m,_s,rows)=>{
     switch(++main){
-      case 1:return call("plan","task_progress",{message:"核查两项",plan,queryEffort:{effort:"quick",reason:"sufficient",detail:"可直接检查两个对象。"}});
+      case 1:return call("plan","task_progress",{message:"核查两项",plan,alignment:{goal:"完成甲乙两项核查",acceptance:"甲与乙均按实际结果核实",counterexample:"只核对甲即宣称两项均完成"},queryEffort:{effort:"quick",reason:"sufficient",detail:"可直接检查两个对象。"}});
       case 2:return complete();
       case 3:
         assert.match(rows.findLast(m=>m.name==="task_complete")?.text||"",/settled plan|未验证步骤/);
@@ -286,9 +288,10 @@ test("a built-in adaptive coding task still enters planner and verifier; planner
     if(scene==="delivery-review") { throw Error("retired independent model audit invoked"); }
     switch(++main){
       case 1:return call("source","read",{path:join(dir,"fixture/current.ts")});
-      case 2:return call("plan","consult",{role:"planner",question:"按当前工程验收目标规划"});
-      case 3:return call("current","read",{path:join(dir,"fixture/current.ts")});
-      case 4:return complete();
+      case 2:return call("align","task_progress",{message:"已查现有入口，登记工程验收范围",alignment:{goal:"检查当前样本文件读取逻辑",acceptance:"当前样本入口实际读取到当前值",counterexample:"仅检查无关模块而遗漏当前入口"}});
+      case 3:return call("plan","consult",{role:"planner",question:"按当前工程验收目标规划"});
+      case 4:return call("current","read",{path:join(dir,"fixture/current.ts")});
+      case 5:return complete();
       default:throw Error("unexpected coding turn");
     }
   };

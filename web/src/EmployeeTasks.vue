@@ -27,8 +27,9 @@ import {
 } from "./task-status";
 import { buildScheduleAwareGroups } from "./schedule-runs";
 import { reconcileOptimisticStatus } from "./stop-task-state.js";
-import { chainEdgeLabel, chainTasks } from "../../shared/task-chain";
+import { chainTasks } from "../../shared/task-chain";
 import { taskDisplayTitle } from "./conversation.js";
+import { activityNodes, activityTimeText } from "./task-activity.js";
 const props = defineProps({ continuous: Boolean, running: Array, attention: Array, waiting: Array, history: Array, focusedTask: Object, hasMoreHistory: Boolean, totalHistory: Number, loadingMoreHistory: Boolean, filter: String, focus: String, readonly: Boolean, canEditTags: Boolean, activeTag: String, canManageSchedule: Boolean, act: Function, saveMemory: Function, employeeId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean });
 const emit = defineEmits(["filter", "select", "inspect", "chat", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "changed", "credential-submitted", "load-more-history"]);
 const list = ref(null);
@@ -175,11 +176,6 @@ const conversations = computed(() => props.continuous ? conversationGroups(group
 const asConversation = group => conversations.value.has(group.chainId);
 const selectedContinuous = computed(() => props.continuous && selected.value?.continuousDelivery === true &&
   !selected.value.group && !selected.value.schedule && !selected.value.scheduleTemplateId);
-const edgeText = (node) => {
-  const label = chainEdgeLabel(node.edgeKind);
-  if (!label) return "";
-  return node.retryOfSeq ? `${label} #${node.retryOfSeq}` : label;
-};
 
 function exitBatchMode() {
   batchMode.value = false;
@@ -563,33 +559,26 @@ onBeforeUnmount(() => {
               <span class="chain-group-main">
                 <strong>{{ group.chainTitle || taskDisplayTitle(group.headTask) || group.headTask.text }}</strong>
                 <span class="chain-group-meta">
-                  <span class="chain-badge"><template v-if="asConversation(group)">对话 · {{ group.count }} 条记录</template><template v-else>任务链 · {{ group.count }} 节点<template v-if="group.branched"> · {{ group.branchCount }} 分支</template></template></span>
+                  <span class="chain-badge"><template v-if="asConversation(group)">对话 · {{ group.count }} 条记录</template><template v-else>相关执行 · {{ group.count }} 条</template></span>
                   <span :class="['status-text', taskTone(group.headTask)]">{{ taskLabel(group.headTask) }}</span>
                 </span>
               </span>
               <Icon :name="isExpanded(group) ? 'down' : 'right'" :size="14" />
             </button>
             <div v-if="isExpanded(group)" class="chain-group-nodes">
-              <div v-for="node in group.nodes" :key="node.id" class="chain-node-row" :class="{ cancelled: node.task?.status === 'cancelled', missing: node.missing }">
-                <span v-if="!asConversation(group) && node.depth > 0" class="chain-indent" aria-hidden="true">
-                  <span v-for="(open, gi) in node.guides" :key="gi" class="guide" :class="{ open }"></span>
-                  <span class="branch-join" :class="{ last: node.isLast }"></span>
-                </span>
-                <label v-if="!node.missing && batchMode && canBatchHistory && isEnded(node.task.status)" class="task-batch-check chain-check" @click.stop>
+              <div v-for="node in activityNodes(group.nodes)" :key="node.id" class="chain-node-row" :class="{ cancelled: node.task?.status === 'cancelled' }">
+                <label v-if="batchMode && canBatchHistory && isEnded(node.task.status)" class="task-batch-check chain-check" @click.stop>
                   <input type="checkbox" :checked="selectedSet.has(node.id)" :disabled="bulkBusy" :aria-label="'选择任务 ' + (taskDisplayTitle(node.task) || node.task.text)" @change="toggleSelectTask(node.id)" />
                 </label>
-                <button v-if="!node.missing" type="button" class="task-item chain-node" :data-row="node.id" :class="{ selected: selected?.id === node.id, attention: needsAttention(node.task), checked: batchMode && selectedSet.has(node.id) }" :aria-current="selected?.id === node.id ? 'true' : undefined" @click="batchMode && canBatchHistory && isEnded(node.task.status) ? toggleSelectTask(node.id) : emit('select', node.id)">
+                <button type="button" class="task-item chain-node" :data-row="node.id" :class="{ selected: selected?.id === node.id, attention: needsAttention(node.task), checked: batchMode && selectedSet.has(node.id) }" :aria-current="selected?.id === node.id ? 'true' : undefined" @click="batchMode && canBatchHistory && isEnded(node.task.status) ? toggleSelectTask(node.id) : emit('select', node.id)">
                   <span :class="['dot', taskTone(node.task), { pulse: isRunningTask(node.task) }]" aria-hidden="true"></span>
                   <span class="task-main">
                     <span class="chain-node-line">
-                      <span v-if="!asConversation(group) && node.task.chainSeq" class="chain-seq">#{{ node.task.chainSeq }}</span>
-                      <span v-if="!asConversation(group) && edgeText(node)" class="chain-edge" :class="node.edgeKind">{{ edgeText(node) }}</span>
                       <strong>{{ taskDisplayTitle(node.task) || node.task.text }}</strong>
                     </span>
-                    <span class="task-meta"><span :class="['status-text', taskTone(node.task)]">{{ taskLabel(node.task) }}</span><span v-if="isPartialDelivery(node.task)" class="partial-delivery-pill">部分交付</span><span>{{ location(node.task) }}</span><time>{{ shortTime(node.task.createdAt) }}</time></span>
+                    <span class="task-meta"><span :class="['status-text', taskTone(node.task)]">{{ taskLabel(node.task) }}</span><span v-if="isPartialDelivery(node.task)" class="partial-delivery-pill">部分交付</span><span>{{ location(node.task) }}</span><time>{{ activityTimeText(node.task) }}</time></span>
                   </span>
                 </button>
-                <span v-else class="chain-missing-node">已删除的前置任务</span>
               </div>
             </div>
           </div>
@@ -687,22 +676,9 @@ onBeforeUnmount(() => {
 .chain-group-nodes { padding: 4px 6px 6px; border-top: 1px solid var(--border); background: var(--surface); }
 .chain-node-row { display: flex; align-items: stretch; min-width: 0; }
 .chain-node-row.cancelled .chain-node { opacity: .66; }
-/* Deep branch guides are decorative; reserve room for the actual task. */
-.chain-indent { display: flex; flex: 0 1 auto; min-width: 0; max-width: min(26%, 140px); }
-.guide { position: relative; flex: 0 1 14px; width: 14px; min-width: 0; }
-.guide.open::before { content: ""; position: absolute; top: 0; bottom: 0; left: 50%; border-left: 1.5px solid var(--border-strong); }
-.branch-join { position: relative; flex: none; width: 14px; }
-.branch-join::before { content: ""; position: absolute; top: 0; bottom: 0; left: 6px; border-left: 1.5px solid var(--border-strong); }
-.branch-join.last::before { bottom: 50%; }
-.branch-join::after { content: ""; position: absolute; top: 50%; left: 6px; right: 2px; border-top: 1.5px solid var(--border-strong); }
 .task-item.chain-node { flex: 1; min-width: 0; padding: 7px 8px; }
 .chain-node-line { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .chain-node-line strong { flex: 1; min-width: 0; -webkit-line-clamp: 1; }
-.chain-seq { flex: none; color: var(--muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.chain-edge { flex: none; padding: 0 4px; border-radius: 4px; background: var(--surface-3); color: var(--text-2); font-size: 10px; font-weight: 500; }
-.chain-edge.follow_up { background: var(--accent-soft); color: var(--accent-text); }
-.chain-edge.retry { background: var(--warn-soft); color: var(--warn); }
-.chain-missing-node { padding: 6px 8px; color: var(--muted); font-size: 11.5px; font-style: italic; }
 .schedule-group-card { margin: 4px 0; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); overflow: hidden; }
 .schedule-group-card.selected { border-color: color-mix(in srgb, var(--accent) 36%, var(--border)); }
 .schedule-group-card.attention { border-color: var(--warn-border); }

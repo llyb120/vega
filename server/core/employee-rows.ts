@@ -1,5 +1,7 @@
 import type { Store } from "./store";
 import type { Obj } from "./util";
+import type { Task } from "./employee";
+import { ensureTaskMatter } from "./matters";
 
 /**
  * An employee's tasks and runs live in their own tables (employee_tasks, employee_runs), not in the employee record.
@@ -90,9 +92,12 @@ export async function saveRows(store: Store, employee: string, state: Obj, activ
   if (!rows) return { moved, removed };
   const kept = new Set<string>();
   for (const task of state.tasks as Obj[]) {
-    const data = JSON.stringify(task), before = rows.tasks.get(task.id);
+    let data = JSON.stringify(task); const before = rows.tasks.get(task.id);
     kept.add(task.id);
     if (before !== data) {
+      // Every new row, including runtime/schedule/RSI-created tasks, owns a
+      // record. A copied matterId is not permission to inherit a matter.
+      if(before===undefined||!task.matterId){await ensureTaskMatter(store,employee,state.ownerId,task as Task,before===undefined);data=JSON.stringify(task);}
       await store.putEmployeeTask(employee, task.id, active(task), task.createdAt || Date.now(), data, {
         status: typeof task.status === "string" ? task.status : "",
         groupId: typeof task.group?.groupId === "string" ? task.group.groupId : null,

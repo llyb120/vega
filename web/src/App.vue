@@ -54,6 +54,7 @@ const ConversationTimeline = defineVaporAsyncComponent(() => import("./Conversat
 const ExperiencesView = defineVaporAsyncComponent(() => import("./ExperiencesView.vue"));
 const EmployeeSessionView = defineVaporAsyncComponent(() => import("./EmployeeSessionView.vue"));
 const EmployeeTasks = defineVaporAsyncComponent(() => import("./EmployeeTasks.vue"));
+const MatterIntentPanel = defineVaporAsyncComponent(() => import("./MatterIntentPanel.vue"));
 const EmployeeSchedule = defineVaporAsyncComponent(() => import("./EmployeeSchedule.vue"));
 const EmployeeMemories = defineVaporAsyncComponent(() => import("./EmployeeMemories.vue"));
 const EmployeeCapabilities = defineVaporAsyncComponent(() => import("./EmployeeCapabilities.vue"));
@@ -354,6 +355,7 @@ const employee = ref({
   employeeTab = ref("chat"),
   employeeTaskFilter = ref("active"),
   employeeTaskFocus = ref(""),
+  employeeIntentAnchor = ref(""),
   employeeFocusedTask = ref(null),
   employeeScheduleEditTaskId = ref(""),
   employeeSaving = ref(false),
@@ -407,8 +409,17 @@ const employee = ref({
 watch(selectedEmployee, () => {
   workRailOpen.value = false;
   copyModalOpen.value = false;
+  employeeIntentAnchor.value = "";
 });
 watch(employeeTab, (tab, previous) => {
+  if (tab === "intent" && previous !== "intent") {
+    const focus = previous === "tasks" ? employeeTaskFocus.value : previous === "chat" ? selectedChatTaskId.value : "";
+    if (focus) employeeIntentAnchor.value = focus;
+    // The tab normally consumes the already-authorized compact task list.
+    // Only a still-pending initial list needs to be refreshed.
+    if (user.value && selectedEmployee.value && !Array.isArray(employee.value.tasks) &&
+        (typeof routeReady === "undefined" || routeReady)) void refreshEmployee(false, { skipList: true });
+  }
   if (user.value && selectedEmployee.value && (typeof routeReady === "undefined" || routeReady) && tab === "tasks" && previous !== "tasks") void refreshEmployee(false, { skipList: true });
 });
 watch(employeeError, (text) => {
@@ -701,10 +712,11 @@ const employeeStatus = computed(() =>
 );
 const employeeTabs = computed(() => {
   const bot = employee.value;
-  if (bot.readOnly) return [["tasks", "任务"], ...(bot.mine === false ? [["settings", "设置"]] : [])];
+  if (bot.readOnly) return [["tasks", "任务"], ["intent", "意图"], ...(bot.mine === false ? [["settings", "设置"]] : [])];
   return [
     ["chat", "对话"],
     ["tasks", "任务"],
+    ["intent", "意图"],
     ...(bot.mine ? [["schedule", "日程表"]] : []),
     ...(bot.canManage || bot.canAccessBrowser ? [["browser", "浏览器"]] : []),
     ...(bot.mine ? [["memories", "记忆"]] : []),
@@ -1378,7 +1390,7 @@ async function enter(result) {
       if (employee.value.readOnly) {
         employeeSession.value = "";
         employeeTaskFocus.value = route.task || "";
-        employeeTab.value = !route.task && route.tab === "settings" ? "settings" : "tasks";
+        employeeTab.value = !route.task && ["settings","intent"].includes(route.tab) ? route.tab : "tasks";
       } else if (route.session) {
         employeeSession.value = route.session;
         employeeTab.value = "chat";
@@ -2316,7 +2328,7 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       return;
     }
     prepareEmployee(id);
-    if (employee.value.readOnly && employeeTab.value !== "settings" && !includeOutputs) {
+    if (employee.value.readOnly && !["settings","intent"].includes(employeeTab.value) && !includeOutputs) {
       employeeTab.value = "tasks";
       return await loadEmployee(passive, forceReplace, { skipList: true, fresh: true });
     }
@@ -2561,7 +2573,7 @@ async function handoffTask(task, clientId) {
   const owner = selectedEmployee.value;
   return attempt(async () => {
     await api(`/employees/${encodeURIComponent(owner)}/tasks/${encodeURIComponent(task.id)}/handoff`, "POST", { action: "to-local", clientId });
-    if (selectedEmployee.value === owner) { await loadEmployee(); toast("任务已交到所选客户端；已停止的任务可点开分支重做"); }
+    if (selectedEmployee.value === owner) { await loadEmployee(); toast("任务已交到所选客户端；已停止的任务可点击重新执行"); }
     return true;
   });
 }
@@ -3671,6 +3683,23 @@ const unread = useUnread(
               <span>{{ alert.text }}</span>
             </button>
           </details>
+          <div v-if="employeeTab === 'intent' && selectedEmployee && employee.id === selectedEmployee && user && selectedEmployeeSummary" class="employee-tab-pane">
+            <div class="page-scroll">
+              <MatterIntentPanel
+                :key="user.id + ':' + selectedEmployee + ':' + Boolean(employee.mine) + ':' + Boolean(employee.readOnly) + ':' + user.role"
+                :employee-id="selectedEmployee" :api="api"
+                :tasks="employee.tasks"
+                :focused-task="employeeFocusedTask?.id === employeeTaskFocus ? employeeFocusedTask : null"
+                :preferred-task-id="employeeIntentAnchor"
+                :has-more-tasks="!!employee.hasMoreFinishedTasks"
+                :loading-more-tasks="loadingMoreHistory"
+                @select-anchor="employeeIntentAnchor = $event"
+                @load-more-tasks="loadMoreEmployeeHistory"
+                @refresh-list="refreshEmployee(false, { fresh: true })"
+                @open-task="openEmployeeTask"
+              />
+            </div>
+          </div>
           <div v-if="visitedEmployeeTabs.has('tasks') && selectedEmployee" v-show="employeeTab === 'tasks'" class="employee-tab-pane">
             <EmployeeTasks
               :continuous="continuousChat"

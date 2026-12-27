@@ -297,10 +297,13 @@ test("a supplement that lands after task_complete was accepted makes that comple
 
     phase = 0;
     f.engine.providers.chat = async () => phase++ === 0
-      ? progress("p2", [SEARCH, { content: "点开第一条结果", status: "completed" }])
+      ? call("p2", "task_progress", { message: "登记补充后的验收", plan: [SEARCH, { content: "点开第一条结果", status: "completed" }],
+          alignment: { goal: "搜索你好并打开第一条结果", acceptance: "搜索结果页与第一条链接页面实际打开", counterexample: "只有搜索结果页，没有打开第一条链接", change: "保留搜索结果，补做打开第一条" } })
       : complete("c2", "已搜索并点开第一条结果");
     current = await f.segment(current);
     assert.equal(current.status, "done");
+    assert.equal(phase, 2, "default alignment should fit the existing progress call");
+    assert.equal(current.requirementHistory?.at(-1)?.revision, current.revision);
     const sent = await f.deliveries();
     assert.equal(sent.length, 1);
     assert.match(sent[0].text!, /点开第一条结果/);

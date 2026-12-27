@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import { canUseHistoryDialog } from "./bot-sharing";
+import { attachMatter, detachTaskMatter, taskMatterScope } from "./matters";
 import { isSuccessfulObservation } from "./agent-phase";
 import { id } from "./util";
 import { modelHistoryMessage, modelHistoryRows } from "./retired-task-history";
@@ -196,6 +197,7 @@ export async function correctAssignment(employee: Employee, session: Session, me
     if (!task?.routing || task.routing.locked || task.parentId || task.retryOf ||
         state.tasks.some(t => [t.parentId, t.retryOf, t.businessParentId].includes(task.id))) return;
     const linked = task.businessParentId;
+    await detachLinkedMatter(employee.store,employee.employeeId,state.ownerId,state.tasks,task);
     keepIndependent(state.tasks,task);
     if (linked && task.status === "running") return task.id;
   });
@@ -206,6 +208,14 @@ export async function correctAssignment(employee: Employee, session: Session, me
       text:"用户已明确这是独立任务。仅按本帧原始请求处理，重新核对目标和已有变更，不带入前序假设或重复外部操作。"},
       undefined, false, session.id + ":" + message.seq, {source:"model_chat", actorId:message.actorId});
   }
+}
+
+/** A display-only business link is not itself a shared matter; only detach
+ * the real common registration, not an already independent task. */
+export async function detachLinkedMatter(store:Store,employee:string,owner:string,tasks:Task[],task:Task) {
+  const parent=task.businessParentId&&tasks.find(t=>t.id===task.businessParentId);
+  if(task.matterId&&task.businessParentId&&(!parent||parent.matterId===task.matterId))
+    await detachTaskMatter(store,employee,owner,task);
 }
 
 // A projection in the task list only. No execution parent, cwd, cache key,
@@ -234,6 +244,7 @@ export async function updateBusinessLink(store: Store, tasks: Task[], task: Task
      completed), "不能依据历史记录或无效回执确认归属");
   if (link.detach) {
     assert(!link.taskId && task.businessParentId, "解除关联时应省略 taskId，且本帧应已关联");
+    await detachLinkedMatter(store,session.employeeId!,session.ownerId!,tasks,task);
     unlink(tasks,task);
     task.routing = {...task.routing, confirmedBy:row.seq, reason:link.reason};
     return;
@@ -242,8 +253,15 @@ export async function updateBusinessLink(store: Store, tasks: Task[], task: Task
     base.employeeId === task.employeeId && base.execution?.ownerId === session.ownerId &&
     base.chatSource?.session && base.chatSource.session === task.chatSource?.session, "只能关联本对话可访问的前序任务");
   assert(!task.dmDispatch?.split || dmSourceSeq(base) !== dmSourceSeq(task), "同一消息中分别派发的独立任务不能互挂为前序");
-  if (task.businessParentId === base.id) return;
+  const bindConfirmedMatter=async()=>{
+    const scope=await taskMatterScope(store,session.employeeId!,session.ownerId!,task);
+    if(scope?.kind!=="dm"||!scope.dialogId)return;
+    if(scope.actorId!==scope.ownerId&&!await canUseHistoryDialog(store,scope.employeeId,scope.actorId,scope.dialogId))return;
+    await attachMatter(store,scope.employeeId,scope.ownerId,task,base,scope);
+  };
+  if (task.businessParentId === base.id) {await bindConfirmedMatter();return;}
   assert(!task.chainId || task.businessParentId, "已有执行链的任务不能迁移");
+  if(!task.matterId||task.matterId!==base.matterId)await detachLinkedMatter(store,session.employeeId!,session.ownerId!,tasks,task);
   unlink(tasks, task);
   base.chainId ||= id("ch");
   base.chainSeq ||= 1;
@@ -252,4 +270,5 @@ export async function updateBusinessLink(store: Store, tasks: Task[], task: Task
   task.businessParentId = base.id;
   task.chainTitle = base.chainTitle || base.title;
   task.routing = {...task.routing, confirmedBy:row.seq, reason:link.reason};
+  await bindConfirmedMatter();
 }

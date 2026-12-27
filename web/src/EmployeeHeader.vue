@@ -21,14 +21,19 @@ const props = defineProps({
 const emit = defineEmits(["tab", "copy", "delete", "toggle-work", "menu"]);
 const menu = ref(null);
 const sheet = ref(null);
-// Keep chat and tasks within reach. The third slot follows the current workspace.
+// Keep chat, tasks and matter intent within reach on mobile. A fourth
+// slot follows another active workspace; legacy callers without intent keep the old layout.
 const shortcuts = computed(() => {
   const ids = props.tabs.map(([id]) => id);
   if (ids.length <= 3) return ids;
+  if (ids.includes("intent")) {
+    const pinned = ids.filter(id => ["chat", "tasks", "intent"].includes(id));
+    return ids.includes(props.tab) && !pinned.includes(props.tab) ? [...pinned, props.tab] : pinned;
+  }
   const pinned = ids.slice(0, 2);
   return [...pinned, ids.includes(props.tab) && !pinned.includes(props.tab) ? props.tab : ids[2]];
 });
-const extraTabs = computed(() => props.tabs.filter(([id]) => id !== "chat" && id !== "tasks"));
+const extraTabs = computed(() => props.tabs.filter(([id]) => !["chat","tasks","intent"].includes(id)));
 function openSheet() {
   if (sheet.value?.open) return;
   sheet.value?.showModal();
@@ -48,7 +53,7 @@ watch([nav, () => props.tab, () => props.tabs?.length], () => {
   if (tab.left < frame.left || tab.right > frame.right)
     bar.scrollLeft += tab.left - frame.left - (frame.width - tab.width) / 2;
 }, { flush: "post" });
-const icons = { chat: "chat", tasks: "tasks", schedule: "calendar", browser: "globe", memories: "memory", capabilities: "zap", settings: "settings", experience: "clock", sharing: "users" };
+const icons = { chat: "chat", tasks: "tasks", intent: "layers", schedule: "calendar", browser: "globe", memories: "memory", capabilities: "zap", settings: "settings", experience: "clock", sharing: "users" };
 function close(target) { if (target?.value) target.value.open = false; }
 function onDocPointerDown(event) {
   if (menu.value?.open && !menu.value.contains(event.target)) {

@@ -21,7 +21,7 @@ import { Context } from "./context";
 import { beforeVerification } from "./nova-git";
 import { samePrivateHistory, checkpointFor } from "./delivery-checkpoint";
 import { withoutStepOutputs } from "./chat-page";
-import { addUnderstanding, alignmentMessage, alignmentProfile, validateDecision } from "./requirement-alignment";
+import { addUnderstanding, alignmentEnabled, alignmentMessage, alignmentProfile, validateDecision } from "./requirement-alignment";
 import { addReviewReminder, reviewAnswer, isNewWork, priorCoverage, type HostDeliveryProposal } from "./delivery-review";
 import type { HostDeliveryGate } from "./host-delivery-gate";
 import type { HostProofSummaryV1 } from "./host-proof";
@@ -44,6 +44,7 @@ import { bindPublicationMedia, type PublicationFile } from "./verification-media
 import { verificationVideoAnchors } from "../../shared/verification-media";
 import { fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { archiveTasks, deletedTasks, dmDispatchReceipt, dmSourceSeq, updateBusinessLink } from "./task-routing";
+import { ensureTaskMatter, matterForNewTask, matterForRedispatch, type MatterContext } from "./matters";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory, deliveryOwnerBinding } from "./retired-task-history";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRecord, type PreviewRef } from "./previews";
 import { createPreviewManifest, verifyArchivedPreviewManifest, type PreviewManifest } from "./stage-preview-manifest";
@@ -318,6 +319,8 @@ export const RECURRING_MAX_CONSECUTIVE_HANDOFFS = 2;
 export type Task = Obj & TaskChainFields & {
   rsi?: Rsi;
   id: string;
+  /** Host-owned, scoped business grouping. Never an execution-chain key. */
+  matterId?: string;
   title?: string;
   text: string;
   status: string;
@@ -909,6 +912,7 @@ export const taskSummary = (t: Task) =>
     status: t.status,
     sealedFrom: t.status === "sealed" && t.sealedFrom ? t.sealedFrom : undefined,
     dedupeKey: t.rsi?.item || t.key || undefined,
+    matterId: t.matterId || undefined,
     chainId: t.chainId || undefined,
     parentId: t.parentId || undefined,
     businessParentId: t.businessParentId || undefined,
@@ -4403,8 +4407,9 @@ export class Employee {
       if ((task.status !== prevStatus && (task.status === "waiting" || task.status === "approval")) ||
           (task.status === "waiting" && prevStatus === "waiting" && prevQuestion !== JSON.stringify([task.waiting, task.waitingAssist])))
         task.attentionSeq = (task.attentionSeq || 0) + 1;
-      const after = JSON.stringify(task);
+      let after = JSON.stringify(task);
       if (after !== before) {
+        if(!task.matterId){await ensureTaskMatter(this.store,this.employeeId,(await this.profile()).ownerId,task);after=JSON.stringify(task);}
         changed = true;
         await this.store.putEmployeeTask(this.employeeId, task.id, !ended(task.status), task.createdAt || Date.now(), after, taskMetaOf(task));
         const statusChanged = task.status !== prevStatus;
@@ -5193,6 +5198,8 @@ export class Employee {
     execOpts?: {
       taskTag?: string;
       routing?: Task["routing"];
+      /** Host-validated current user turn; never accepted from model arguments. */
+      matterContext?: MatterContext;
       dmSource?: { session: string; seq: number; correction?: number; split?: boolean; itemKey?: string };
       artifactSourceIds?: string[];
       hostDeliveryGate?: HostDeliveryGate;
@@ -6476,9 +6483,14 @@ export class Employee {
               if (note) task.checkpoint = note;
               if(byUser&&!caller&&execOpts?.actorId&&s.ownerId&&!owner.token)
                 await captureTaskRequirementInput(this.store,task,{employeeId:this.employeeId,ownerId:s.ownerId,actorId:execOpts.actorId,text:content,kind:"direct"});
+              const matterContext=execOpts?.matterContext;
+              const matterTarget=matterContext?.attachTaskId&&matterContext.attachTaskId===a.parentTaskId
+                ? s.tasks.find(item=>item.id===matterContext.attachTaskId):undefined;
+              await matterForNewTask(this.store,this.employeeId,s.ownerId,task,matterContext,matterTarget);
               s.tasks.push(task);
               return {
                 id: task.id,
+                ...(task.matterId&&{matterId:task.matterId}),
                 ...(chainMeta ? Object.fromEntries(Object.entries({
                   chainId: chainMeta.chainId,
                   chainSeq: chainMeta.chainSeq,
@@ -8074,8 +8086,7 @@ export class Employee {
               }
               if (Object.hasOwn(a, "experimentalAlignment")) {
                 assert(typeof a.experimentalAlignment === "boolean", "需求对齐设置须为布尔值");
-                if (a.experimentalAlignment) s.experimentalAlignment = true;
-                else delete s.experimentalAlignment;
+                s.experimentalAlignment = a.experimentalAlignment;
               }
               if (Object.hasOwn(a, "experimentalProgressiveQuery")) {
                 assert(typeof a.experimentalProgressiveQuery === "boolean", "渐进式查询执行设置须为布尔值");
@@ -9217,6 +9228,7 @@ export class Employee {
                 origin: t.id,
                 ...chainMeta,
               };
+              if(audit?.source==="ui_control")await matterForRedispatch(this.store,this.employeeId,s.ownerId,copy,t,audit.actorId);
               s.tasks.push(copy);
               return {
                 id: copy.id,
@@ -11215,7 +11227,7 @@ export class Employee {
           ...(computer ? { relayComputer: true } : {
             asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true, modelTextV1: true,
             ...(cli && { codingCli: cli }),
-            ...(!scheduled && !planned.novaVerify && !cli && !prior && initial.experimentalAlignment && { alignmentV1: true }),
+            ...(!scheduled && !planned.novaVerify && !cli && !prior && alignmentEnabled(initial) && { alignmentV1: true }),
             ...(!scheduled && !planned.novaVerify && !planned.rsi && !planned.group && !cli && !prior && planned.adaptiveQueryV2 && { adaptiveQueryV2: true }),
             ...(!scheduled && !planned.novaVerify && !cli && !prior && planned.progressiveQueryV1 && progressiveQueryEnabled(initial) && { progressiveQueryV1: true }),
           }),
@@ -11386,6 +11398,7 @@ export class Employee {
           await this.save(prof);
         }
         current.recalledMemoryIds = recalledMemories.map((m) => m.id);
+        if(!current.matterId)await ensureTaskMatter(this.store,this.employeeId,prof.ownerId,current);
         await this.store.putEmployeeTask(this.employeeId, current.id, !ended(current.status), current.createdAt || now, JSON.stringify(current), taskMetaOf(current));
         await this.store.insertEmployeeRun(
           this.employeeId,
