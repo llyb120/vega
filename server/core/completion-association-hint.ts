@@ -5,7 +5,7 @@ import type { EmployeeProfile, Task } from "./employee";
 import type { Call, Message, Session } from "./store";
 import type { Outcome } from "./tools";
 
-export const COMPLETION_SOURCE_HINT = "已有可用取证结果。收尾时在同一次 task_complete.coverage 配对关键结论、真实 ref 和该回执的连续原文。claim 复制本版唯一、完整且可见的纯文本句子或表格单元（含条件、单位）；已有登记项用原 id；额外报告结论用 report:<自定ID>（不带 requirementQuote），仅标出处，不计入覆盖率。需独立报告时，已存正文用其消息号；新增长正文可写在同轮回复并省略 deliverableRefs。简答放 summary，evidence 只写核查依据。保留用户要求的链接、代码和格式；没有可安全配对的原句就省略，不为此补查或重试。";
+export const COMPLETION_SOURCE_HINT = "已有可用取证结果。收尾时在同一次 task_complete.coverage 配对关键结论、真实 ref 和该回执的连续原文。claim 复制本版唯一、完整且可见的纯文本句子或表格单元（含条件、单位）；已有登记项用原 id；额外关键结论用 report:<自定ID>（不带 requirementQuote），有出处填配对，无出处仅填本版确切 claim，不计入覆盖率。需独立报告时，已存正文用其消息号；新增长正文可写在同轮回复并省略 deliverableRefs。简答放 summary，evidence 只写核查依据。保留用户要求的链接、代码和格式；没有可安全配对的原句就省略，不为此补查或重试。";
 
 export const EXPLICIT_REPORT_SOURCE_HINT = COMPLETION_SOURCE_HINT.replace("新增长正文可写在同轮回复", "新增正文可直接填 reportBody；较长正文仍可写在同轮回复");
 

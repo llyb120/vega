@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { emptyHostRequirementCounts, isReportStatementSurface, isRichReportStatementSurface, type ReportStatementSurface, type HostAcceptance, type HostCoverageIssue, type HostCoverageIssues, type HostCausalEvent, type HostCausalIndex, type HostCausalEndpoint, type HostCausalProcessResult, type HostCoverageLink, type HostReportCitation, type HostRequirementSource, type HostRequirementClaim, type HostRequirementAssertions, type HostCitationState, type HostProofAvailability, type HostProofFact, type HostRequirementSummary } from "../../shared/host-delivery-proof";
-import { reportCitationScopeAllowed, reportCitationSourceAllowed } from "../../shared/host-delivery-proof";
+import { reportCitationScopeAllowed, reportCitationSourceAllowed, isReportCitationGapReason, type HostReportCitationGap, type HostReportCitationGapReason } from "../../shared/host-delivery-proof";
 import type { Task } from "./employee";
 import type { Proof } from "./delivery-review";
 import type { Message, Session, Store } from "./store";
@@ -17,7 +17,7 @@ import { Redactor } from "./util";
 import { sanitizeUserFacingPhaseAuditText } from "../../shared/phase-audit-display";
 import { exactReportStatementUnit, plainReportStatementUnits, richReportStatementUnits, findRichReportStatement } from "../../web/src/markdown.js";
 import { FINAL_COVERAGE_LIMIT, FINAL_PREMISE_LIMIT, validReportPremises } from "./coverage-submission";
-import { BROWSER_EVAL_CONTEXT_POLICY, browserEvalQuoteStatus, exactRequirementExcerpt, requirementExcerptSource, type RequirementExcerptPointer, type RequirementAssertionInput, type ReportCitationInput } from "./task-requirements";
+import { BROWSER_EVAL_CONTEXT_POLICY, browserEvalQuoteStatus, exactRequirementExcerpt, requirementExcerptSource, type RequirementExcerptPointer, type RequirementAssertionInput, type ReportCitationInput, type ReportCitationGapInput } from "./task-requirements";
 
 const hash = (text:string) => createHash("sha256").update(text).digest("hex");
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -51,6 +51,7 @@ type FrozenRequirementClaim={factId:string;part:"body"|"summary";start:number;ch
 type ReportLocation=Pick<FrozenRequirementClaim,"part"|"start"|"chars"|"digest">&{surface:ReportStatementSurface;visibleDigest?:string};
 type FrozenAssertion=ReportLocation&{factId:string;binding?:{proofRef:string;kind:"native_observation"|"tool_output";excerpt:Omit<RequirementExcerptPointer,"ref">;published?:ReportLocation}};
 type FrozenReportCitation=ReportLocation&{binding:NonNullable<FrozenAssertion["binding"]>;supplementary?:true};
+type FrozenReportCitationGap=ReportLocation&{reason:HostReportCitationGapReason};
 type FrozenAssertions={items:FrozenAssertion[];omitted:number};
 type AssertionExcerpt={factId:string;claimId:string;text:string};
 type HostProofPage=(EvidencePage&{assertionExcerpts?:AssertionExcerpt[]})|EvidenceUnavailable;
@@ -78,6 +79,8 @@ export type HostProofSummaryV1 = {
   requirementPremises?:FrozenPremiseGroup[];
   /** No requirement ID; no raw grant and no acceptance/coverage semantics. */
   reportCitations?:FrozenReportCitation[];
+  /** Exact authored, supplementary report statements with no frozen source. */
+  reportCitationGaps?:FrozenReportCitationGap[];
   /** Valid submitted pairs whose exact visible publication unit was ambiguous or absent. */
   reportCitationLocationMisses?:number;
   /** Exact already-published leading summary within version.text, not
@@ -394,6 +397,21 @@ export function projectHostReportCitations(proof:HostProofSummaryV1,body?:string
   }
   return result.length?result:undefined;
 }
+/** Selected version only. No new source access, no facts, no raw reference.
+ * Older snapshots never gain a gap list by rereading the current task. */
+export function projectHostReportCitationGaps(proof:HostProofSummaryV1,body?:string,versionText?:string):HostReportCitationGap[]|undefined{
+  const gaps=proof.reportCitationGaps;
+  if(!validHostProofSummary(proof)||!reportCitationScopeAllowed(proof.acceptance,true)||!Array.isArray(gaps)||!gaps.length||gaps.length>FINAL_COVERAGE_LIMIT||
+     body!==undefined&&partialDigest(body)!==proof.bodyDigest)return;
+  const textAt=reportLocationReader(proof,body,versionText),result:HostReportCitationGap[]=[];
+  for(const g of gaps){
+    if(!g||!isReportCitationGapReason(g.reason)||!isReportStatementSurface(g.surface)||g.surface==="table_cell"||
+       !DIGEST.test(g.digest)||!Number.isSafeInteger(g.chars)||g.chars<1||g.chars>320)continue;
+    const unit=textAt(g);if(!unit)continue;
+    result.push({claimId:"g-"+partialDigest([proof.acceptance.digest,g.part,g.start,g.chars,g.digest]),...unit,surface:g.surface,reason:g.reason});
+  }
+  return result.length?result:undefined;
+}
 /** Frozen statement ordinals only: no report/receipt bytes, refs, or guessed omissions. */
 export function frozenHostAssertionIndex(proof:HostProofSummaryV1){
   const a=proof.requirementAssertions;
@@ -535,6 +553,7 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   reportAssertions?:readonly RequirementAssertionInput[];
   reportSubmission?:readonly HostCoverageLink[];
   reportCitations?:readonly ReportCitationInput[];
+  reportCitationGaps?:readonly ReportCitationGapInput[];
   reportClaimRefs?:Readonly<Record<string,readonly string[]>>;
   reportEvidenceKinds?:Readonly<Record<string,Readonly<Record<string,HostCitationState>>>>;
   reportNotDisclosedRefs?:Readonly<Record<string,readonly string[]>>;
@@ -802,7 +821,8 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   const displayBody=reportBody?.trim()||"",lead=summary||"";
   const submission=input.reportSubmission||[],hasPremises=submission.length<=FINAL_COVERAGE_LIMIT&&submission.some(link=>link.basedOn?.length);
   const reportOnlyInput=requirements?(input.reportCitations||[]).slice(0,64).filter(c=>reportCitationScopeAllowed(requirements,c.supplementary===true)):[];
-  const projectedText=input.reportAssertions?.length||hasPremises||reportOnlyInput.length?sanitizeUserFacingPhaseAuditText([
+  const reportGapInput=requirements&&reportCitationScopeAllowed(requirements,true)?(input.reportCitationGaps||[]).slice(0,FINAL_COVERAGE_LIMIT):[];
+  const projectedText=input.reportAssertions?.length||hasPremises||reportOnlyInput.length||reportGapInput.length?sanitizeUserFacingPhaseAuditText([
     lead&&displayBody!==lead&&!displayBody.startsWith(lead+"\n")?lead:"",displayBody].filter(Boolean).join("\n\n")):undefined;
   const projectedUnits=projectedText?plainReportStatementUnits(projectedText):new Map();
   function location(text:string,allowRich=true):ReportLocation|undefined {
@@ -910,14 +930,27 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
       excerpt:{format:ptr.format,start:ptr.start,chars:ptr.chars,digest:ptr.digest},
       ...(published&&!locations.some(x=>x.entry!==entry&&x.loc&&overlaps(x.loc,published))&&{published})}});
   }
+  // A gap may only describe an explicit, unique complete publication unit.
+  // A positive source or a registered statement already owns that location;
+  // never reclassify it, guess a partial table cell, or disclose a raw ref.
+  const reportCitationGaps:FrozenReportCitationGap[]=[];
+  const gapLocations=reportGapInput.map(entry=>({entry,loc:location(entry.claim)}));
+  for(const {entry,loc} of gapLocations){
+    if(!loc||loc.surface==="table_cell"||!isReportCitationGapReason(entry.reason)||
+      gapLocations.some(x=>x.entry!==entry&&x.loc&&overlaps(x.loc,loc))||
+      requirementClaims.some(x=>overlaps(x,loc))||requirementAssertions.items.some(x=>overlaps(x,loc))||
+      reportCitations.some(x=>overlaps(x,loc)))continue;
+    reportCitationGaps.push({...loc,reason:entry.reason});
+  }
   const result:HostProofSummaryV1={version:1,taskId:task.id,employeeId:root.employeeId,sessionId:root.id,ownerId:root.ownerId,
     creatorId:taskCreator(task,root.ownerId),scopeDigest,frame,generation:cut?.generation,revision:task.revision||0,bodyDigest:input.bodyDigest,
     requirementDigest:requirements?.digest,taskFence:taskFence(task),sources:frozenSources,browserEvalContextPolicy:BROWSER_EVAL_CONTEXT_POLICY,causalTotal:ledger.events.length,...(coverageIssues&&{coverageIssues}),...(requirementExcerpts.length&&{requirementExcerpts}),
     ...(requirementCitations.length&&{requirementCitations}),...(requirementClaims.length&&{requirementClaims}),
     ...(reportCitations.length&&{reportCitations}),...(reportCitationLocationMisses&&{reportCitationLocationMisses}),
+    ...(reportCitationGaps.length&&{reportCitationGaps}),
     ...((requirementAssertions.items.length||requirementAssertions.omitted)&&{requirementAssertions}),
     ...(requirementPremises.length&&{requirementPremises}),
-    ...(summary&& (requirementClaims.some(c=>c.part==="summary")||requirementExcerpts.some(e=>e.summaryStart!==undefined)||reportCitations.some(a=>a.part==="summary"||a.binding.published?.part==="summary")||requirementAssertions.items.some(a=>a.part==="summary"||a.binding?.published?.part==="summary"))&&
+    ...(summary&& (requirementClaims.some(c=>c.part==="summary")||requirementExcerpts.some(e=>e.summaryStart!==undefined)||reportCitations.some(a=>a.part==="summary"||a.binding.published?.part==="summary")||requirementAssertions.items.some(a=>a.part==="summary"||a.binding?.published?.part==="summary")||reportCitationGaps.some(g=>g.part==="summary"))&&
       {reportSummary:{chars:summary.length,digest:partialDigest(summary)}}),
     acceptance:{kind:input.disposition,semantic:"not_performed",factsVersion:1,scope:requirements?.scope||"unknown",
       requiredCount:requirements?.requiredCount||0,counts:requirements?.counts||emptyHostRequirementCounts(),...(coverage&&{coverage}),facts,

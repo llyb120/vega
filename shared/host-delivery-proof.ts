@@ -123,6 +123,27 @@ export type HostRequirementAssertion={factId:string;claimId:string;text:string;s
  * publication citation independently of fixed requirement coverage. */
 export type HostReportCitation=Omit<HostRequirementAssertion,"factId"|"citationState"|"proofRef"|"basedOn">&{
   citationState:"native_observation"|"tool_output";proofRef:string;supplementary?:true};
+/** Optional, exact publication statements without a frozen source. No raw
+ * reference, coverage fact, semantic verdict, or evidence capability. */
+export const reportCitationGapLabels={
+  no_source:"本版没有提供可核对的直接出处。",
+  unmatched:"未能在本版关联到可追溯的原始依据。",
+  ambiguous:"提交的引用对应关系不唯一，未显示出处。",
+  not_confirmed:"报告本身标为未确认或未披露，尚无可靠依据。",
+} as const;
+export type HostReportCitationGapReason=keyof typeof reportCitationGapLabels;
+export type HostReportCitationGap={claimId:string;text:string;surface:ReportStatementSurface;raw?:string;reason:HostReportCitationGapReason};
+export function isReportCitationGapReason(value:unknown):value is HostReportCitationGapReason {
+  return typeof value==="string"&&Object.hasOwn(reportCitationGapLabels,value);
+}
+export function validReportCitationGap(gap:unknown):gap is HostReportCitationGap {
+  if(!gap||typeof gap!=="object")return false;
+  const g=gap as HostReportCitationGap;
+  return typeof g.claimId==="string"&&/^g-[a-f0-9]{64}$/.test(g.claimId)&&typeof g.text==="string"&&!!g.text.trim()&&g.text.length<=320&&
+    isReportStatementSurface(g.surface)&&g.surface!=="table_cell"&&isReportCitationGapReason(g.reason)&&
+    (!isRichReportStatementSurface(g.surface)||typeof g.raw==="string"&&g.raw.length<=320)&&
+    !("proofRef" in g)&&!("ref" in g)&&!("evidenceText" in g);
+}
 /** Legacy unknown-scope snapshots remain unchanged. Extra registered-report
  * citations must bear the new signed marker and still have a real grant. */
 export function reportCitationScopeAllowed(a:Pick<HostAcceptance,"scope"|"requiredCount"|"coverage">,supplementary=false){

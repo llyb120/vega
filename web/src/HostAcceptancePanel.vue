@@ -1,5 +1,5 @@
 <script setup vapor>
-import { isReportStatementSurface, reportCitationSourceAllowed } from "../../shared/host-delivery-proof";
+import { isReportStatementSurface, reportCitationSourceAllowed, reportCitationScopeAllowed } from "../../shared/host-delivery-proof";
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from "vue";
 import { deliveryVersionPath } from "./export-meta.js";
 import Icon from "./Icon.vue";
@@ -7,10 +7,11 @@ import HostCausalIndex from "./HostCausalIndex.vue";
 import ProofExcerpt from "./ProofExcerpt.vue";
 import ProofResults from "./ProofResults.vue";
 import ProofCoverage from "./ProofCoverage.vue";
+import ReportSourceGaps from "./ReportSourceGaps.vue";
 import { hostProofDisplay } from "./host-proof-display.js";
 import { hostCoverageDisplay, hostDeliveryIssues } from "./host-coverage-display.js";
 
-const props = defineProps({ acceptance: Object, versionId: String, employeeId: String, taskId: String, groupId: String, api: Function, compact: Boolean, hideSemantic: Boolean, versionDetail: Boolean, causalIndex: Object, coverageIssues: Object, requirementSources: Array, requirementClaims: Array, requirementAssertions:Object, reportCitations:Array, openCausal: Boolean, loadDetail: Function });
+const props = defineProps({ acceptance: Object, versionId: String, employeeId: String, taskId: String, groupId: String, api: Function, compact: Boolean, hideSemantic: Boolean, versionDetail: Boolean, causalIndex: Object, coverageIssues: Object, requirementSources: Array, requirementClaims: Array, requirementAssertions:Object, reportCitations:Array, reportCitationGaps:Array, openCausal: Boolean, loadDetail: Function });
 const status = computed(() => props.acceptance?.semantic === "not_performed" && props.acceptance?.factsVersion === 1 ? props.acceptance : null);
 const display = computed(() => hostCoverageDisplay(status.value));
 const issues = computed(() => hostDeliveryIssues(status.value, props.versionDetail ? props.coverageIssues : undefined));
@@ -172,6 +173,7 @@ const provenance = computed(() => proofView.value.facts.filter(f => f.proofRef |
         <p v-if="!publishedResults.groups.length && !loadDetail" class="facts-empty">本版没有可逐项对照的结论与引文。报告中仍可能有相关回答。</p>
         <p v-if="citations.length" class="facts-empty">{{ status?.scope==="unknown"?"以下是报告结论及其出处；需求覆盖范围未知，未进行语义复核。":"补充报告结论的出处不计入已登记的需求覆盖率；未进行语义复核。" }}</p>
         <ProofResults :results="publishedResults" :reader="reader" :version-detail="versionDetail" @trace="selectTab('graph',$event)" />
+        <ReportSourceGaps v-if="versionDetail && status && reportCitationScopeAllowed(status,true)" :gaps="reportCitationGaps" />
         <details v-if="proofView.unresolved.length || issues?.unnamedCount > 0 || issues?.omitted > 0" class="requirement-issues proof-unresolved">
           <summary>
             <span>依据待核对或有限制<span v-if="proofView.unresolved.length && !issues?.omitted"> · {{ proofView.unresolved.length }} 项</span></span>

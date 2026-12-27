@@ -1,6 +1,6 @@
 import { captureLaunchPublication,projectPublishedLaunch,publishedReadDocument,type FrozenLaunchPublication } from "./published-launch-projection";
 import type { HostAcceptance } from "../../shared/host-delivery-proof";
-import { validHostProofSummary, readHostProofSlice, projectHostCausalIndex, projectHostCoverageIssues, projectHostRequirementSources, projectHostReportStatements, projectHostReportCitations, type HostProofSummaryV1 } from "./host-proof";
+import { validHostProofSummary, readHostProofSlice, projectHostCausalIndex, projectHostCoverageIssues, projectHostRequirementSources, projectHostReportStatements, projectHostReportCitations, projectHostReportCitationGaps, type HostProofSummaryV1 } from "./host-proof";
 import type { Redactor } from "./util";
 import { revisionKey } from "./artifact-revision";
 import { EMPTY_DELIVERY_RECEIPT, reportReceiptExcerpt } from "../../shared/task-delivery.js";
@@ -349,6 +349,7 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
   const hostAcceptance=proof?.acceptance,hostCausalIndex=proof&&projectHostCausalIndex(proof),hostCoverageIssues=proof&&projectHostCoverageIssues(proof),hostRequirementSources=proof&&projectHostRequirementSources(proof,row.body,row.text);
   const {claims:hostRequirementClaims,assertions:hostRequirementAssertions}=proof?projectHostReportStatements(proof,row.body,row.text):{};
   const hostReportCitations=proof&&projectHostReportCitations(proof,row.body,row.text);
+  const hostReportCitationGaps=proof&&projectHostReportCitationGaps(proof,row.body,text);
   const hostReportCitationLocationMisses=proof?.reportCitationLocationMisses;
   const hasLocationMisses=Number.isSafeInteger(hostReportCitationLocationMisses)&&hostReportCitationLocationMisses!>0&&hostReportCitationLocationMisses!<=64;
   // The saved preview is a frozen ZIP, not an online preview id. Label
@@ -356,7 +357,7 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
   // or borrowing the current task's preview.
   const p=row.preview,zip=p&&Number.isSafeInteger(p.index)&&p.index>=0&&row.files?.[p.index];
   const previewArchive=zip&&p&&Array.isArray(p.members)&&p.members.some(m=>m.path===p.entry)&&zip.digest===partialDigest([p.entry,p.members.map(m=>[m.path,m.digest])])?{index:p.index,title:p.title}:undefined;
-  return { id: versionId, text, ...(previewArchive&&{previewArchive}), ...(hostAcceptance&&{hostAcceptance}), ...(hostCausalIndex&&{hostCausalIndex}), ...(hostCoverageIssues&&{hostCoverageIssues}), ...(hostRequirementSources&&{hostRequirementSources}), ...(hostRequirementClaims&&{hostRequirementClaims}), ...(hostRequirementAssertions&&{hostRequirementAssertions}), ...(hostReportCitations&&{hostReportCitations}), ...(hasLocationMisses&&{hostReportCitationLocationMisses}), ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size, verificationMedia }) => ({ name, size, ...(verificationMedia&&{verificationMedia}) })) }) };
+  return { id: versionId, text, ...(previewArchive&&{previewArchive}), ...(hostAcceptance&&{hostAcceptance}), ...(hostCausalIndex&&{hostCausalIndex}), ...(hostCoverageIssues&&{hostCoverageIssues}), ...(hostRequirementSources&&{hostRequirementSources}), ...(hostRequirementClaims&&{hostRequirementClaims}), ...(hostRequirementAssertions&&{hostRequirementAssertions}), ...(hostReportCitations&&{hostReportCitations}), ...(hostReportCitationGaps&&{hostReportCitationGaps}), ...(hasLocationMisses&&{hostReportCitationLocationMisses}), ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size, verificationMedia }) => ({ name, size, ...(verificationMedia&&{verificationMedia}) })) }) };
 }
 
 /** Server-only frozen facts; callers control the existing task/version ACL.
