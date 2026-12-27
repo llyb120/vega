@@ -32,3 +32,24 @@ test("historical matter projection survives DB restart; long explicit lineage an
  };
  const first=await reads();await s.close();s=await Store.open(path);assert.deepEqual(await reads(),first);
 });
+
+test("directory state follows proven active descendants, never guesses completion or a partial active scan",async t=>{
+ const dir=await mkdtemp(join(tmpdir(),"matter-activity-")),s=await Store.open(join(dir,"state.db"));
+ t.after(async()=>{await s.close();await rm(dir,{recursive:true,force:true});});
+ const scope={employee:"activity-bot",owner:"owner",user:"owner",mine:true};
+ const row=(id:string,createdAt:number,status:string,extra={})=>({id,employeeId:scope.employee,creatorId:"owner",createdAt,status,title:"一个事项",owner:{token:""},...extra});
+ const save=(r:ReturnType<typeof row>,active:boolean)=>s.putEmployeeTask(scope.employee,r.id,active,r.createdAt,JSON.stringify(r));
+ const root=row("base",1,"done",{chainId:"actual",chainSeq:1}),other=row("other",2,"done");
+ const child=row("child",3,"running",{chainId:"actual",chainSeq:2,parentId:"base",origin:"base",edgeKind:"follow_up"});
+ await save(root,false);await save(other,false);await save(child,true);
+ const read=()=>new HistoryCatalog(s,scope);
+ const result=await read().list(undefined,undefined,root.id);
+ assert.equal(result.focused?.activity,"working");
+ assert.equal(result.items.find(x=>x.anchor===other.id)?.activity,"quiet");
+ await save({...child,status:"queued"},true);
+ assert.equal((await read().list(undefined,undefined,root.id)).focused?.activity,"queued");
+ // 128 newer active rows exceed the bound before the child is seen. The
+ // exact older focused root remains accessible, but its state is unknown.
+ await s.transaction(async()=>{for(let n=0;n<128;n++)await save(row("new-"+n,10+n,"queued"),true);});
+ assert.equal((await read().list(undefined,undefined,root.id)).focused?.activity,"unknown");
+});
