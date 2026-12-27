@@ -77,7 +77,10 @@ async function choose(id){
     const nav=document.querySelector(".employee-tabs"),visible=()=>[...nav.querySelectorAll("button")].filter(b=>b.getClientRects().length);
     const shape=()=>visible().map(b=>[b.querySelector(".tab-name")?.textContent||"more",Math.round(b.getBoundingClientRect().width)]);
     const original=shape(),same=()=>JSON.stringify(shape())===JSON.stringify(original);
-    if(innerWidth<768)check(visible().length>=6&&visible().every(b=>b.getBoundingClientRect().width>=43&&b.getBoundingClientRect().height>=43),"mobile should expose five stable workspaces plus more");
+    if(innerWidth<768){
+      check(nav.scrollWidth<=nav.clientWidth+1&&document.querySelector(".employee-header").getBoundingClientRect().height<=86,"compact common header must not clip");
+      check(visible().length>=6&&visible().every(b=>{const r=b.getBoundingClientRect();return r.width>=43&&r.height>=34&&r.height<=40&&b.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));}),"mobile should expose five stable, compact, genuinely tappable workspaces plus more");
+    }
     const toSettings=async()=>{
       const settings=navTab("设置");if(settings)settings.click();else{
        nav.querySelector(".more-tabs").click();await wait(()=>document.querySelector(".workspace-sheet")?.open,"open other workspaces");

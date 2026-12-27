@@ -26,6 +26,10 @@ const sheet = ref(null);
 // More entry for every other authorized workspace.
 const shortcuts = computed(() => props.tabs.slice(0,5).map(([id])=>id));
 const extraTabs = computed(() => props.tabs.filter(([id]) => !shortcuts.value.includes(id)));
+// More remains a complete secondary-workspace menu, including schedule
+// and other visible shortcuts. Do not remove an established entry merely
+// because it is now easier to reach directly from the compact row.
+const sheetTabs = computed(() => props.tabs.filter(([id]) => !["chat","tasks","intent"].includes(id)));
 const extraActive = computed(() => extraTabs.value.some(([id])=>id===props.tab));
 function openSheet() {
   if (sheet.value?.open) return;
@@ -122,7 +126,7 @@ onBeforeUnmount(() => {
           <button type="button" class="icon" aria-label="关闭更多工作区" @click="closeSheet"><Icon name="close" /></button>
         </div>
         <div class="sheet-grid">
-          <button v-for="[id, label] in extraTabs" :key="id" type="button" :aria-current="tab === id ? 'page' : undefined" @click="closeSheet(); emit('tab', id)">
+          <button v-for="[id, label] in sheetTabs" :key="id" type="button" :aria-current="tab === id ? 'page' : undefined" @click="closeSheet(); emit('tab', id)">
             <Icon :name="icons[id]" :size="18" />
             <span>{{ label }}</span>
             <TabCount v-if="counts?.[id]" :value="counts[id]" class="count" />
@@ -208,7 +212,7 @@ onBeforeUnmount(() => {
   .header-actions .popover, .work-toggle .count, .employee-tabs .secondary { display: none; }
   .work-toggle { min-height: 44px; gap: 4px; padding: 0 8px; border-block: 6px solid transparent; border-inline: 0; border-radius: 10px / 14px; background-clip: padding-box; font-size: 12px; }
   .work-toggle:hover:not(:disabled), .work-toggle[aria-pressed="true"] { background-clip: padding-box; }
-  .employee-tabs { height: 44px; margin: 0 -6px; padding: 0; gap: 0; }
+  .employee-tabs { height: var(--mobile-control); margin: 0 -6px; padding: 0; gap: 0; }
   .employee-tabs button { min-width: 44px; flex: 1 0 44px; gap: 0; padding: 0 2px; font-size: 12px; font-weight: 500; }
   .employee-tabs .count, .sheet-grid .count { height: 16px; min-width: 16px; padding-inline: 4px; font-size: 10px; font-variant-numeric: tabular-nums; }
   .employee-tabs .count { position:absolute; top:2px; right:2px; height:13px; min-width:13px; font-size:9px; padding-inline:2px; }
