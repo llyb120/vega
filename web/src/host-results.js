@@ -22,7 +22,7 @@ function statement(fact, fragment) {
     : undisclosed ? "来源明确未公开" : "";
   const result = {
     key: fragment?.claimId || fact.id, factId: fact.id, label: fact.label,
-    claim, quote, same, linked, stale, output, finding, surface: fragment?.surface,
+    claim, quote, same, linked, stale, output, finding, surface: fragment?.surface??fact.claimSurface, raw:fragment?.raw??fact.claimRaw,
     ref: cited ? source : undefined, basedOn: source.basedOn, premises: [],
     title: claim || quote || fact.label,
     checkOnly: !!finding && (!claim || same),

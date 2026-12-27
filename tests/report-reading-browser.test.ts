@@ -15,7 +15,7 @@ test('real report history: accessible claim footnotes, two premises, denied evid
  await writeFile(join(dir,'report-reading-fixture.js'),await readFile(join(root,'tests/report-reading-fixture.js')));
  await server.listen(); const a=server.httpServer!.address() as {port:number};const base='http://127.0.0.1:'+a.port+'/'+dir.slice(root.length+1)+'/index.html';const bin=process.env.VEGA_CHROME_PATH||'chromium';
  const shotDir=process.env.VEGA_READING_SCREENSHOTS; if(shotDir)await mkdir(shotDir,{recursive:true});
- for(const w of [390,1280])for(const mode of shotDir?['test','report','source','path']:['test']){
+ for(const w of [390,1280])for(const mode of process.env.VEGA_READING_RICH_SHOT==='1'?['rich-shot']:shotDir?['test','report','source','path']:['test']){
  const r=await browserFixtureResult(bin,base+'?mode='+mode,join(dir,w+'-'+mode),{width:w,height:w===390?844:770,timeoutMs:25000,...(shotDir&&mode!=='test'&&{screenshot:resolve(shotDir,`vega-reading-${w}-${mode}.png`)})});
  assert.equal(r,'PASS',w+'px '+mode);
  }

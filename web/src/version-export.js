@@ -1,6 +1,6 @@
 // Immutable publication export for the normal chat and task report shortcuts.
 import { deliveryView } from "./task-result-format.js";
-import { reportReadingModel, staticReading } from "./report-reading.js";
+import { reportReadingModel, staticReading, reportLocationNotice } from "./report-reading.js";
 import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 import { deliveryAnswer,withoutCaveats } from "../../shared/task-delivery.js";
 export async function readFrozenVersion(api,path,version,signal) {
@@ -57,5 +57,5 @@ export function frozenVersionDocument(detail,version,appendix,notice) {
   // The original Markdown, including its snapshot attachment manifest, remains
   // untouched. References are indexed against it, never against the appendix.
   return {markdown,reading,appendix:extra.join("\n\n"),
-    referenceNotice:!reading?.sources?.length?"本版未留存可显示的结论级依据编号；报告所列来源仍按正文显示（未核实）。":undefined};
+    referenceNotice:expected&&expected===detail.hostAcceptance?.digest&&reportLocationNotice(detail,version.id)||(!reading?.sources?.length?"本版未留存可显示的结论级依据编号；报告所列来源仍按正文显示（未核实）。":undefined)};
 }

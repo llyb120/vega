@@ -108,13 +108,16 @@ export type HostRequirementSource = {
 /** The author's exact already-published claim, not a program verdict.
  * A citation is shown only if explicitly paired with this same statement. */
 export type HostReportPremise = {factId:string;claimId?:string};
-export type HostRequirementClaim = {factId:string;text:string;basedOn?:HostReportPremise[];citationState:"unlinked"|HostCitationState};
+export type HostRequirementClaim = {factId:string;text:string;surface?:ReportStatementSurface;raw?:string;basedOn?:HostReportPremise[];citationState:"unlinked"|HostCitationState};
 /** Exact complete visible publication unit, never a coverage or evidence grade. */
-export type ReportStatementSurface="line"|"table_cell"|"list_item";
-export function isReportStatementSurface(s:unknown):s is ReportStatementSurface {
-  return s==="line"||s==="table_cell"||s==="list_item";
+export type ReportStatementSurface="line"|"table_cell"|"list_item"|"rich_line"|"rich_list_item"|"table_row";
+export function isRichReportStatementSurface(s:unknown):s is "rich_line"|"rich_list_item"|"table_row" {
+  return s==="rich_line"||s==="rich_list_item"||s==="table_row";
 }
-export type HostRequirementAssertion={factId:string;claimId:string;text:string;surface:ReportStatementSurface;citationState:"unlinked"|"native_observation"|"tool_output";
+export function isReportStatementSurface(s:unknown):s is ReportStatementSurface {
+  return s==="line"||s==="table_cell"||s==="list_item"||isRichReportStatementSurface(s);
+}
+export type HostRequirementAssertion={factId:string;claimId:string;text:string;surface:ReportStatementSurface;raw?:string;citationState:"unlinked"|"native_observation"|"tool_output";
   basedOn?:HostReportPremise[];proofRef?:string;evidenceText?:string;freshness?:"at_observation"|"current_state_unconfirmed"};
 /** Report-only provenance for an unchanged unknown requirement scope. */
 export type HostReportCitation=Omit<HostRequirementAssertion,"factId"|"citationState"|"proofRef"|"basedOn">&{

@@ -28,7 +28,7 @@ const citations=computed(()=>{
 // These are publication links, not requirement facts, verified conclusions or causal premises.
 const publishedResults=computed(()=>{
   const groups=citations.value.map(c=>{
-    const output=c.citationState==="tool_output", label=c.surface==="table_cell"?"报告表格":"报告原句";
+    const output=c.citationState==="tool_output", label=c.surface==="table_row"?"表格整行（含表头）":c.surface==="table_cell"?"报告表格":"报告原句";
     return {id:c.claimId,label,items:[{key:c.claimId,label,claim:c.text,title:c.text,quote:c.evidenceText,
       same:c.text===c.evidenceText,surface:c.surface,ref:{...c,reportCitation:true},path:false,premises:[],
       badge:output?"工具返回":"来源记录",tone:output?"warn":"normal",basis:output?"工具返回原文":"引用原文",
@@ -171,7 +171,7 @@ const provenance = computed(() => proofView.value.facts.filter(f => f.proofRef |
         :role="versionDetail ? 'tabpanel' : undefined" :aria-labelledby="versionDetail ? prefix + '-tab-evidence' : undefined">
       <section class="host-fact-section host-requirements" aria-label="需求与结论依据">
         <p v-if="!publishedResults.groups.length && !loadDetail" class="facts-empty">本版没有可逐项对照的结论与引文。报告中仍可能有相关回答。</p>
-        <p v-if="citations.length" class="facts-empty">以下是报告原句及其出处；需求覆盖范围未知，未进行语义复核。</p>
+        <p v-if="citations.length" class="facts-empty">以下是报告结论及其出处；需求覆盖范围未知，未进行语义复核。</p>
         <ProofResults :results="publishedResults" :reader="reader" :version-detail="versionDetail" @trace="selectTab('graph',$event)" />
         <details v-if="proofView.unresolved.length || issues?.unnamedCount > 0 || issues?.omitted > 0" class="requirement-issues proof-unresolved">
           <summary>

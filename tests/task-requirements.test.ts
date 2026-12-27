@@ -1309,7 +1309,7 @@ test("unknown-scope report-only citations are version-bound and cannot create fa
     [{...good,basedOn:["未登记的前提"]}],[good,{...good,evidence:"conflicting pair"}],[{...good,outcome:"unconfirmed"}]]){
     assert.equal((await build(links)).shown,undefined,JSON.stringify(links));
   }
-  for(const full of [claim+"\n"+claim,"不是："+claim,"<!-- "+claim+" -->","正文开头 "+claim+" 结尾","| ["+claim+"](https://example.test) |"]){
+  for(const full of [claim+"\n"+claim,claim+"\n\n"+claim.replace("stable","st**ab**le"),"不是："+claim,"<!-- "+claim+" -->","正文开头 "+claim+" 结尾","| ["+claim+"](https://example.test) |"]){
     assert.equal((await build([good],full)).shown,undefined);
   }
   for(const source of [{...src,allowedRefs:new Set()},{...src,invalidatedRefs:new Set([ref])},{...src,selfProducedRefs:new Set([ref])},
@@ -1379,4 +1379,57 @@ test("unknown-scope report-only citations are version-bound and cannot create fa
     const c=await checkTaskRequirements(f.store,f.root,f.task,[await f.source()],[{...good,id}]);
     assert.equal(c.reportCitations,undefined,"saved optional alias is not a free ID");
   }
+});
+
+test("new rich registered claims and independent assertions preserve the existing requirement denominator and exact source bindings",async t=>{
+  const f=await fixture(t,"要查清：\n1. SQL 运行限制\n2. 套餐价格");
+  const [sql,plans]=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items;
+  const quotes=["SQLITE_BUSY can occur.","Plan Alpha costs 8 yuan, tax excluded.","Plan Beta cost not disclosed."];
+  const receipts=await Promise.all(quotes.map((q,i)=>f.append(f.root,q,"read",{path:"/synthetic/file-"+i},"rich-read-"+i)));
+  const raw=["使用 `SQLITE_BUSY` 表示忙，并非执行成功。","| Alpha | **8 元** | 不含税 |","方案 Beta **尚未披露**，无法确认价格。"];
+  const visible=["使用 SQLITE_BUSY 表示忙，并非执行成功。","方案：Alpha；金额：8 元；限制：不含税","方案 Beta 尚未披露，无法确认价格。"];
+  const body=[raw[0],"","| 方案 | 金额 | 限制 |","|---|---|---|",raw[1],"","- "+raw[2]].join("\n");
+  const coverage=raw.map((claim,i)=>({id:i?plans.id:sql.id,claim,ref:"main#"+receipts[i]!.seq,evidence:quotes[i]}));
+  const {rows}=await f.source();
+  const check=async(links:any[])=>{
+    const gate=new HostDeliveryGate(f.store,f.root,new AbortController().signal,new Redactor());
+    const checked=await gate.check(f.task,rows,{body,summary:body,evidence:"已整理三条读取记录。",waived:[],files:[],coverage:links});
+    assert("hostChecked" in checked&&checked.hostProof);return checked.hostProof;
+  };
+  const old=await check(coverage.map(({claim,...pair})=>pair)),proof=await check(coverage);
+  assert.deepEqual(proof.acceptance.coverage,old.acceptance.coverage);
+  assert.deepEqual(proof.acceptance.facts,old.acceptance.facts);
+  assert.deepEqual(proof.sources,old.sources);
+  const {projectHostReportStatements}=await import("../server/core/host-proof");
+  const {saveDeliveryVersion,readDeliveryVersion,deliveryProofSlice}=await import("../server/core/delivery-versions");
+  const oldVersion=(await saveDeliveryVersion(f.store,"default",f.task,body,"host_checked",undefined,body,undefined,false,undefined,undefined,undefined,old))!.version;
+  await f.save();
+  const next=(await saveDeliveryVersion(f.store,"default",f.task,body,"host_checked",undefined,body,undefined,false,undefined,undefined,undefined,proof))!.version;
+  await f.save();
+  assert.notEqual(oldVersion.id,next.id);
+  const d=await readDeliveryVersion(f.store,"default",f.task,next.id);
+  assert(d&&"text" in d);
+  assert.equal(d.hostRequirementClaims?.[0].text,visible[0]);
+  assert.equal(d.hostRequirementClaims?.[0].surface,"rich_line");
+  assert.deepEqual(d.hostRequirementAssertions?.items.map(c=>[c.text,c.surface]),[[visible[1],"table_row"],[visible[2],"rich_list_item"]]);
+  const historical=await readDeliveryVersion(f.store,"default",f.task,oldVersion.id);
+  assert(historical&&"text" in historical);
+  assert.equal(historical.hostRequirementClaims,undefined);assert.equal(historical.hostRequirementAssertions,undefined);
+  const statements=projectHostReportStatements(proof,body,body.replace("金额","美元"));
+  assert(!statements.assertions?.items.some(c=>c.surface==="table_row"));
+  for(const c of d.hostRequirementAssertions!.items){
+    assert(c.proofRef);
+    const page=await deliveryProofSlice(f.store,"default",f.task,next.id,c.proofRef,0,"alice",async()=>true);
+    assert(page&&"result" in page);
+    assert(page.assertionExcerpts?.some(x=>x.factId===c.factId&&x.claimId===c.claimId&&x.text===quotes[c.surface==="table_row"?1:2]));
+    assert.equal(await deliveryProofSlice(f.store,"default",f.task,next.id,c.proofRef,0,"bob",async()=>false),undefined);
+  }
+  const {reportReadingModel,readingView}=await import("../web/src/report-reading.js");
+  const reading=readingView(reportReadingModel(d,d.id),d.text);
+  assert.deepEqual(reading?.items.map(x=>x.text),visible);
+  // A formatted numeric cell is still not a complete statement on its own.
+  const scalar=await check([{...coverage[1],claim:"8 元"}]);
+  assert(!projectHostReportStatements(scalar,body,body).claims?.some(c=>c.text==="8 元"));
+  assert.deepEqual(scalar.acceptance.coverage,(await check([{...coverage[1],claim:undefined}])).acceptance.coverage);
+
 });
