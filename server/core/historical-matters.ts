@@ -9,6 +9,13 @@ import {effectiveIntent,intentId,intentDetail} from "./matter-intent-projection"
 import {RETIRED_TASK_HISTORY} from "./retired-task-history";
 export type ArchiveView={employee:string;owner:string;user:string;mine:boolean;alignment?:boolean;share?:BotShare};
 type Item={id:string;anchor:string;title:string;historical?:true};
+type Activity="working"|"waiting"|"queued"|"quiet"|"unknown";
+const activityRank:Record<Activity,number>={unknown:0,quiet:1,queued:2,waiting:3,working:4};
+function liveActivity(status:string):Activity{
+ if(["running","recovering","in_progress"].includes(status))return "working";
+ if(["queued","pending"].includes(status))return "queued";
+ return activeHistory(status)?"waiting":"unknown";
+}
 type Shape=Task;
 const integer=(v:unknown)=>Number.isSafeInteger(v)&&Number(v)>=0;
 export const activeHistory=(s:string)=>["queued","running","recovering","deferred","waiting","approval","review_paused","review_pending","pending","in_progress","blocked","paused"].includes(s);
@@ -214,7 +221,27 @@ export class HistoryCatalog {
   // A first page full of children of one very old root still has a real
   // matter. Re-use its canonical ID; the selector de-duplicates across pages.
   if(!items.length&&firstVisible&&more)items.push(firstVisible);
-  return {items,...(more&&{before:cursor}),...(focus?{focused:await this.exact(focus)??null}:source?{focused:await this.byTask(source)??null}:{})};
+  const focused=focus?await this.exact(focus):source?await this.byTask(source):undefined;
+  // Read only bounded active-row metadata. A terminal anchor is not a
+  // finished matter: a validated historical or registered descendant may
+  // still be running. Never label unexamined membership "completed".
+  const wanted=new Set([...items,...(focused?[focused]:[])].map(x=>x.id));
+  const states=new Map<string,Activity>();
+  let activeCursor:string|undefined,complete=wanted.size===0;
+  for(let p=0;wanted.size&&p<4;p++){
+   const rows=await this.scan(activeCursor,"AND active=1",[],32);
+   for(const row of rows){
+    const t=this.cache.get(row.id);if(!t||!activeHistory(t.status))continue;
+    const item=await this.item(t);if(!item||!wanted.has(item.id))continue;
+    const state=liveActivity(t.status),prior=states.get(item.id)||"unknown";
+    if(activityRank[state]>activityRank[prior])states.set(item.id,state);
+   }
+   if(rows.length<32){complete=true;break;}
+   if([...wanted].every(id=>states.get(id)==="working"))break;
+   const tail=rows.at(-1)!;activeCursor=tail.created+":"+tail.seq;
+  }
+  const withActivity=(item:Item)=>({...item,activity:complete?states.get(item.id)||"quiet":states.get(item.id)==="working"?"working":"unknown"});
+  return {items:items.map(withActivity),...(more&&{before:cursor}),...(focus||source?{focused:focused?withActivity(focused):null}:{})};
  }
  // Ordinary registered versions keep the existing recorded timeline. These
  // are exclusively present-tense projections of original unregistered tasks

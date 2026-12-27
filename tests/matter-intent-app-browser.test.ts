@@ -182,8 +182,9 @@ test("real App matter workspace shows published revisions and active intentions 
  const before=(await store.all("SELECT id,data FROM objects WHERE kind=? ORDER BY id","matter:"+bot.id));
  const emptyBot=await post("/employees",{name:"首次事项 Bot",cwd:dir}),empty=await engine.employee.for(emptyBot.id);
  const pagedBot=await post("/employees",{name:"分页事项 Bot",cwd:dir}),paged=await engine.employee.for(pagedBot.id);
- for(let i=0;i<31;i++)await paged.execute("",{action:"add",kind:"todo",title:"目录事项-"+String(i).padStart(2,"0"),text:"独立事项"});
- const fixture={emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
+ const longTitle="跨平台整合：OpenDesign/Kimi Flash Eco 与模型倍率、限额及费用的完整对照研究（移动端和桌面同步）";
+ for(let i=0;i<31;i++)await paged.execute("",{action:"add",kind:"todo",title:i===30?longTitle:"目录事项-"+String(i).padStart(2,"0"),text:"独立事项"});
+ const fixture={longTitle,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
  let reopened="",firstTask="",afterLegacyMaterialization:typeof before|undefined;
  transition=async step=>{
   if(step==="first"){
@@ -227,7 +228,7 @@ test("real App matter workspace shows published revisions and active intentions 
  const browser=process.env.VEGA_CHROME_PATH||"chromium",url=origin+"/.tmp/"+basename(dir)+"/index.html";
  const shotDir=process.env.VEGA_MATTER_SCREENSHOTS;
  if(shotDir)await mkdir(shotDir,{recursive:true});
- for(const [width,scenario] of [[390,"source"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const){
+ for(const [width,scenario] of [[390,"source"],[320,"directory"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const){
   const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
   assert.equal(output,"PASS",width+" "+scenario+": "+output);
  }

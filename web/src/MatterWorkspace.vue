@@ -11,11 +11,17 @@ const listing=ref(false),directory=shallowRef([]),directoryCursor=ref(""),select
 const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),inline=shallowRef(null),problem=ref(""),busy=ref(false),busyDetail=ref(false),loaded=ref(false);
 const archive=shallowRef([]),archiveCursor=ref(""),archiveOpen=ref(false);
 const choice=computed(()=>directory.value.find(item=>item.id===selected.value));
+const media=typeof window!=="undefined"?window.matchMedia("(max-width: 760px)"):null;
+const compact=ref(!!media?.matches),mobileDetail=ref(!!props.preferredTaskId);
+const showingDetail=computed(()=>!compact.value||mobileDetail.value);
+const updateViewport=e=>{const was=showingDetail.value;compact.value=e.matches;if(!was&&showingDetail.value&&choice.value&&!loaded.value)void load();};
+media?.addEventListener("change",updateViewport);
+const statusLabel=item=>({working:"正在推进",waiting:"等待处理",queued:"尚待开始",quiet:"暂无进行中工作",unknown:"状态待确定"})[item?.activity]||"状态待确定";
 let generation=0,directoryGeneration=0,directoryAbort=null,abort=null,detailAbort=null,dead=false;
 const E=encodeURIComponent;
 function invalidate(){++generation;abort?.abort();detailAbort?.abort();busyDetail.value=false;detail.value=null;inline.value=null;}
 function clear(){cards.value=[];cursor.value="";title.value="";loaded.value=false;problem.value="";archive.value=[];archiveCursor.value="";archiveOpen.value=false;}
-async function list(more=false,preferred=props.preferredTaskId){
+async function list(more=false,preferred=props.preferredTaskId,reload=true){
  const seq=++directoryGeneration,bot=props.employeeId;directoryAbort?.abort();if(!bot){listing.value=false;return;}
  const req=directoryAbort=new AbortController();listing.value=true;
  const pref=props.tasks?.find(t=>t.id===preferred)?.matterId,focus=selected.value||pref;
@@ -38,7 +44,9 @@ async function list(more=false,preferred=props.preferredTaskId){
  const candidate=val.focused||directory.value.find(i=>i.id===pref)||directory.value[0];
  if(!candidate){invalidate();clear();busy.value=false;selected.value="";loaded.value=true;return;}
  const changed=selected.value!==candidate.id;selected.value=candidate.id;
- if(changed||!more){emit("select-anchor",candidate.anchor);await load();}
+ if(showingDetail.value&&(changed||!more&&reload)){emit("select-anchor",candidate.anchor);await load();}
+ else if(changed){invalidate();clear();busy.value=false;}
+
  }catch{if(seq===directoryGeneration&&!dead){invalidate();clear();directory.value=[];directoryCursor.value="";busy.value=false;problem.value="暂时无法打开事项。";}}
  finally{if(seq===directoryGeneration&&!dead)listing.value=false;}
 }
@@ -63,7 +71,7 @@ async function load(more=false){
  if(c.historical){
    // Old records have real original IDs but no proven publication-time matter
    // binding. Never claim their drafts or machine progress were publications.
-   await readArchive(c,bot,token);
+   if(mode==="intents")await readArchive(c,bot,token);
    if(!dead&&token===generation){title.value=c.title;loaded.value=true;}return;
  }
  const q=new URLSearchParams({lane:mode});if(oldCursor)q.set("before",oldCursor);
@@ -109,33 +117,45 @@ async function openArchivedReport(r){
  }catch{if(token===generation&&!req.signal.aborted)problem.value="该版本已不可查看。";}
  finally{if(token===generation&&!req.signal.aborted)busyDetail.value=false;}
 }
-function switchTo(id){++directoryGeneration;directoryAbort?.abort();listing.value=false;selected.value=id;emit("select-anchor",choice.value?.anchor);void load();}
+function switchTo(id){++directoryGeneration;directoryAbort?.abort();listing.value=false;selected.value=id;mobileDetail.value=true;emit("select-anchor",choice.value?.anchor);void load();}
+function backToDirectory(){mobileDetail.value=false;invalidate();clear();busy.value=false;emit("select-anchor","");}
 function switchLane(value){if(value!==lane.value){lane.value=value;void load();}}
-const membership=computed(()=>JSON.stringify((props.tasks||[]).map(t=>[t.id,t.matterId])));
+const membership=computed(()=>JSON.stringify((props.tasks||[]).map(t=>[t.id,t.matterId,t.status])));
 const signature=computed(()=>JSON.stringify((props.tasks||[]).filter(t=>t.matterId===selected.value||!t.matterId).map(t=>
  [t.id,t.status,t.revision,t.requirementHistory?.at(-1)?.at,t.requirementHistory?.at(-1)?.version,t.requirementAlignment,!!t.supplementPending,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.deliveryVersions?.at(-1)?.ownerOnly,t.attentionSeq])));
-watch(()=>props.employeeId,()=>{invalidate();clear();selected.value="";directory.value=[];directoryCursor.value="";void list();},{immediate:true});
-watch(membership,(_,old)=>{if(old!==undefined)void list();});
-watch(signature,(n,p)=>{if(choice.value&&n!==p&&p!=="[]"){
+watch(()=>props.employeeId,()=>{invalidate();clear();selected.value="";directory.value=[];directoryCursor.value="";mobileDetail.value=!!props.preferredTaskId;void list();},{immediate:true});
+watch(membership,(_,old)=>{if(old!==undefined)void list(false,props.preferredTaskId,false);});
+watch(signature,(n,p)=>{if(showingDetail.value&&choice.value&&n!==p&&p!=="[]"){
  // Membership update handles old→current canonical resolution. Avoid a
  // second stale archived read while that exact replacement is in flight.
  if(choice.value.historical&&props.tasks?.some(t=>t.id===choice.value.anchor&&t.matterId))return;
  const keep=detail.value?.card.key;
  void load().then(()=>{if(keep&&!problem.value)void open(keep);});}});
-onBeforeUnmount(()=>{dead=true;directoryGeneration++;directoryAbort?.abort();invalidate();});
+onBeforeUnmount(()=>{media?.removeEventListener("change",updateViewport);dead=true;directoryGeneration++;directoryAbort?.abort();invalidate();});
 const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变更"):({step:"产物",report:"结论",decision:"等你决定"}[card.kind]||"记录");
 </script>
 <template>
  <section class="matter-workspace" aria-label="事项">
-  <header><span>事项</span><button type="button" class="ghost" aria-label="刷新事项" @click="list()"><Icon name="refresh" :size="16"/></button></header>
-  <label v-if="directory.length" class="choose"><span>当前事项</span><select aria-label="切换事项" :value="selected" @change="switchTo($event.target.value)"><option v-for="m in directory" :key="m.id" :value="m.id">{{m.title||'未命名事项'}}</option></select></label>
-  <button v-if="directoryCursor" class="ghost" @click="list(true)">更多事项</button>
-  <div v-if="choice" class="lane" aria-label="事项视图">
+  <header><button v-if="compact&&mobileDetail&&choice" type="button" class="ghost directory-back" @click="backToDirectory()"><Icon name="back" :size="16"/>返回事项列表</button><div v-else><h2>事项</h2><span>持续推进的事情与已经取得的成果</span></div><button type="button" class="ghost refresh" aria-label="刷新事项" @click="list()"><Icon name="refresh" :size="18"/></button></header>
+  <div class="matter-grid" :class="{'detail-visible':mobileDetail&&choice}">
+   <aside class="matter-directory" aria-label="事项列表">
+    <ol v-if="directory.length" class="directory-list">
+     <li v-for="m in directory" :key="m.id"><button class="matter-directory-item" :data-matter-id="m.id" :aria-current="m.id===selected&&showingDetail?'true':undefined" @click="switchTo(m.id)">
+      <span class="entry-title">{{m.title||'未命名事项'}}</span>
+      <span class="matter-status" :data-state="m.activity">{{statusLabel(m)}}</span>
+     </button></li>
+    </ol>
+    <p v-else-if="listing" role="status">正在打开事项…</p>
+    <p v-else-if="problem" role="alert">{{problem}}</p>
+    <p v-else class="empty">{{directoryCursor?'可继续查看更早的事项。':'暂无已登记事项。'}}</p>
+    <button v-if="directoryCursor" class="ghost more" @click="list(true)">更多事项</button>
+   </aside>
+   <div v-if="choice&&showingDetail" class="matter-detail" aria-label="事项详情">
+    <div class="matter-heading"><h2>{{title||choice.title||'未命名事项'}}</h2><span class="matter-status" :data-state="choice.activity">{{statusLabel(choice)}}</span></div>
+  <div class="lane" aria-label="事项视图">
     <button type="button" :aria-pressed="lane==='outcomes'" @click="switchLane('outcomes')">产物与结论</button><button type="button" :aria-pressed="lane==='intents'" @click="switchLane('intents')">意图</button>
   </div>
   <p v-if="problem" role="alert">{{problem}}</p>
-  <p v-else-if="listing&&!directory.length" role="status">正在打开事项…</p>
-  <p v-else-if="!directory.length&&loaded">{{directoryCursor?'可继续查看更早的事项。':'暂无已登记事项。'}}</p>
   <p v-else-if="busy&&!cards.length" role="status">正在读取…</p>
   <p v-else-if="loaded&&!cards.length&&!(choice?.historical&&(lane==='outcomes'||archive.length))" class="empty">{{lane==='intents'?'当前没有已记录的进行中意图。':'还没有已登记的产物。未留存当时事项归属的历史版本，仍可在原记录查看。'}}</p>
   <article v-if="detail" class="opened">
@@ -146,10 +166,12 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
    <a v-for="(file,idx) in detail.report?.files||[]" :key="idx" target="_blank" rel="noopener noreferrer" :href="'/api/employees/'+encodeURIComponent(employeeId)+'/tasks/'+encodeURIComponent(detail.card.task)+'/delivery-versions/'+encodeURIComponent(detail.card.version)+'/files/'+idx">{{file.name}}</a>
    <button v-if="detail.card.older" class="ghost" :disabled="busyDetail" @click="open(detail.card.older)">上一版</button>
   </article>
-  <ol v-else-if="cards.length" aria-label="事项时间线" class="feed">
-   <li v-for="item in cards" :key="item.key">
-    <div class="meta"><strong>{{label(item)}}</strong><time :datetime="new Date(item.at).toISOString()">{{shortTime(item.at)}}</time></div>
-    <h3>{{item.title}}</h3><p v-if="item.text">{{item.text}}</p>
+  <template v-else-if="cards.length">
+   <h3 class="timeline-heading">{{lane==='outcomes'?'成果时间线':'进行中的意图'}}</h3>
+   <ol aria-label="事项时间线" class="feed">
+   <li v-for="(item,index) in cards" :key="item.key" :class="{'recent-result':lane==='outcomes'&&index===0}">
+    <div class="meta"><strong>{{lane==='outcomes'&&index===0?'最近记录 · ':''}}{{label(item)}}</strong><time :datetime="new Date(item.at).toISOString()">{{shortTime(item.at)}}</time></div>
+    <h3 v-if="item.title!==item.text&&!(item.kind==='report'&&item.text)&&item.kind!=='decision'">{{item.title}}</h3><p v-if="item.text">{{item.text}}</p>
     <small v-if="item.kind==='report'&&!item.text">无可独立展示的结论概述，完整内容请查看原报告。</small>
     <template v-if="item.kind==='report'&&item.text">
      <ReportReading v-if="inline?.card.key===item.key" :key="item.key" :summary="item.text" :detail="inline.report" :version-id="item.version" :employee-id="employeeId" :task-id="item.task" :api="api"/>
@@ -162,9 +184,12 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
     <button v-if="item.kind==='decision'&&item.task&&!readOnly" class="ghost" @click="emit('open-task',item.task)">回复</button></div>
    </li>
   </ol>
-  <div v-if="!detail&&choice&&lane==='outcomes'&&loaded" class="archive">
-   <button v-if="!archiveOpen&&!choice.historical" type="button" class="ghost" :disabled="busyDetail" @click="showArchive()">查看相关原记录</button>
-   <template v-if="archiveOpen"><small>原始记录 · 保留当时的交付与附件</small>
+  </template>
+  <div v-if="!detail&&lane==='outcomes'&&loaded" class="archive">
+   <div class="archive-heading"><strong>相关原始资料与执行记录</strong><small>可查看内部执行、历史版本、附件及其依据。</small></div>
+   <p v-if="choice.historical&& !archiveOpen" class="empty">历史成果仍保留在原始资料中，可按实际版本查看。</p>
+   <button v-if="!archiveOpen" type="button" class="ghost" :disabled="busyDetail" @click="showArchive()">查看相关原记录</button>
+   <template v-if="archiveOpen">
     <ol><li v-for="r in archive" :key="r.task"><div><strong>{{r.title}}</strong><button v-if="r.version" type="button" class="ghost" @click="openArchivedReport(r)">查看当时的原报告</button><button type="button" class="ghost" @click="emit('open-task',r.task)">打开原记录</button></div><time v-if="r.at">{{shortTime(r.at)}}</time></li></ol>
     <button v-if="archiveCursor" type="button" class="ghost" :disabled="busyDetail" @click="showArchive(true)">更早的原记录</button>
    </template>
@@ -172,19 +197,72 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
   <ol v-if="!detail&&lane==='intents'&&choice?.historical&&archive.length" class="feed"><li v-for="r in archive" :key="r.task"><strong>当前意图</strong><h3>{{r.goal}}</h3><p>{{r.acceptance}}</p></li></ol>
   <button v-if="!detail&&lane==='intents'&&choice?.historical&&archiveCursor" type="button" class="ghost" @click="showArchive(true)">更早的记录</button>
   <button v-if="!detail&&cursor" :disabled="busy" class="ghost" @click="load(true)">更早的记录</button>
+   </div>
+  </div>
  </section>
 </template>
 <style scoped>
-.archive ol{list-style:none;margin:.35rem 0;padding:0}.archive li{display:flex;align-items:center;gap:.5rem}.archive li button{text-align:start;white-space:normal;overflow-wrap:anywhere}.archive time,.archive small{color:var(--muted);font-size:.85em}
-
-.matter-workspace{max-width:760px;margin:0 auto;padding:16px;display:grid;gap:12px;grid-template-columns:minmax(0,1fr);overflow-wrap:anywhere}
-header,.choose,.lane,.meta,.actions{display:flex;align-items:center;gap:8px;min-width:0}
-header{font-size:18px;font-weight:650;justify-content:space-between}.choose>span,.meta,.empty,small{color:var(--muted);font-size:12px}
-.choose select{min-width:0;flex:1}.lane{border-bottom:1px solid var(--border);gap:16px}.lane button,.actions button{border:0;background:transparent;color:var(--text-2);padding:6px 0;border-radius:0}
-.lane button[aria-pressed=true]{color:var(--accent-text);box-shadow:inset 0 -2px var(--accent)}
-.feed{display:grid;list-style:none;min-width:0;padding:0 0 0 13px;margin:0 0 0 4px;border-left:1px solid var(--border)}
-.feed li{position:relative;min-width:0;padding:4px 0 12px}.feed li:before{content:"";position:absolute;top:8px;left:-17px;width:7px;height:7px;background:var(--accent);border-radius:50%}
-h3,p{margin:4px 0;line-height:1.55}h3{font-size:15px}li p{white-space:pre-line;font-size:14px;color:var(--text-2)}.meta{justify-content:space-between}.meta strong{color:var(--accent-text);font-weight:550}
-.matter-citation{border:0;background:transparent;color:var(--accent-text);padding:4px 0;font-size:12px}.actions{gap:14px}.actions button{color:var(--accent-text);font-size:12px}.opened{display:grid;gap:9px;min-width:0}.opened>a,.opened>button{justify-self:start}
-@media(max-width:480px){.matter-workspace{padding:12px}.lane button,.actions button{min-height:36px}}
+.matter-workspace{width:100%;max-width:1220px;margin:0 auto;padding:8px 4px 16px;min-width:0;overflow-wrap:anywhere;color:var(--text)}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:0 0 18px;padding:0 4px}
+header h2,.matter-heading h2{margin:0;font-size:21px;font-weight:650;line-height:1.4}
+header span{font-size:12px;color:var(--muted);display:block;margin-top:4px}
+header .refresh{flex-shrink:0;min-width:40px;min-height:40px}
+.matter-grid{display:grid;grid-template-columns:minmax(190px,260px) minmax(0,1fr);gap:20px;align-items:start;min-width:0}
+.matter-directory,.matter-detail{min-width:0}
+.matter-directory{padding:0 12px 5px 0;border-right:1px solid var(--border)}
+.directory-list{display:grid;gap:5px;padding:0;margin:0;list-style:none;min-width:0}
+.directory-list li{min-width:0}
+.matter-directory-item{display:flex;align-items:flex-start;flex-direction:column;gap:6px;width:100%;min-width:0;text-align:left;white-space:normal;overflow-wrap:anywhere;padding:12px;border:1px solid transparent;border-radius:10px;color:var(--text);background:transparent;line-height:1.4}
+.matter-directory-item[aria-current=true]{background:var(--surface);border-color:var(--border);box-shadow:inset 3px 0 var(--accent)}
+.matter-directory-item:hover{background:var(--surface)}
+.entry-title{font-size:14px;font-weight:600;min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.matter-status{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);line-height:1.4;font-weight:500}
+.matter-status:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;flex-shrink:0}
+.matter-status[data-state=working]{color:var(--accent-text)}
+.matter-status[data-state=waiting]{color:var(--warn,#a16d18)}
+.more{margin-top:8px}
+.matter-detail{padding:2px 2px 10px;display:flex;flex-direction:column;gap:12px}
+.directory-back{display:none}
+.matter-heading{display:grid;gap:6px;min-width:0}
+.matter-heading h2{font-size:22px;overflow-wrap:anywhere}
+.lane,.meta,.actions{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+.meta,.empty,small{color:var(--muted);font-size:12px}
+.lane{border-bottom:1px solid var(--border);gap:20px}
+.lane button,.actions button{border:0;background:transparent;color:var(--text-2);padding:9px 0;border-radius:0}
+.lane button[aria-pressed=true]{color:var(--accent-text);box-shadow:inset 0 -2px var(--accent);font-weight:600}
+.timeline-heading{font-size:13px;color:var(--muted);font-weight:600;margin:4px 0 0}
+.feed{display:grid;gap:8px;list-style:none;min-width:0;padding:0 0 0 14px;margin:0 0 0 4px;border-left:1px solid var(--border)}
+.feed li{position:relative;min-width:0;padding:10px 12px 8px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}
+.feed li:before{content:"";position:absolute;top:19px;left:-19px;width:7px;height:7px;background:var(--muted);border-radius:50%}
+.feed li.recent-result:before{background:var(--accent)}
+.feed li.recent-result{border-left-color:var(--accent)}
+h3,p{margin:4px 0;line-height:1.55}
+h3{font-size:15px}li p{white-space:pre-line;font-size:14px;color:var(--text-2)}
+.meta{justify-content:space-between;row-gap:3px}.meta strong{color:var(--accent-text);font-weight:550}.meta time{font-size:11px}
+.matter-citation{border:0;background:transparent;color:var(--accent-text);padding:4px 0;font-size:12px}.actions{gap:14px}.actions button{color:var(--accent-text);font-size:12px}
+.opened{display:grid;gap:9px;min-width:0}.opened>a,.opened>button{justify-self:start}
+.archive{border-top:1px solid var(--border);padding-top:12px;display:grid;gap:6px;min-width:0}
+.archive-heading{display:grid;gap:3px;font-size:13px;color:var(--text-2)}
+.archive > button{justify-self:start}
+.archive ol{list-style:none;margin:.35rem 0;padding:0}
+.archive li{display:flex;align-items:center;gap:.5rem;min-width:0;flex-wrap:wrap}
+.archive li>div{min-width:0;flex:1}
+.archive li strong{display:block;font-size:14px}
+.archive li button{text-align:start;white-space:normal;overflow-wrap:anywhere}
+.archive time,.archive small{color:var(--muted);font-size:.85em}
+@media(max-width:760px){
+ .matter-workspace{padding:4px 0 12px}
+ header{margin-bottom:12px;padding:0}
+ header h2{font-size:19px}
+ .matter-grid{display:block}
+ .matter-grid.detail-visible .matter-directory{display:none}
+ .matter-directory{padding:0;border:0}
+ .matter-directory-item{border-color:var(--border);background:var(--surface);padding:13px 12px}
+ .directory-list{gap:8px}
+ .matter-detail{padding:0;gap:11px}
+ .directory-back{display:flex;align-items:center;gap:4px;min-height:36px;padding-left:0}
+ .matter-heading h2{font-size:20px}
+ .lane button,.actions button,.matter-citation{min-height:36px}
+ .feed li{padding:10px 9px 6px}
+}
 </style>
