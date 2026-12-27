@@ -1391,9 +1391,9 @@ test("new rich registered claims and independent assertions preserve the existin
   const body=[raw[0],"","| 方案 | 金额 | 限制 |","|---|---|---|",raw[1],"","- "+raw[2]].join("\n");
   const coverage=raw.map((claim,i)=>({id:i?plans.id:sql.id,claim,ref:"main#"+receipts[i]!.seq,evidence:quotes[i]}));
   const {rows}=await f.source();
-  const check=async(links:any[])=>{
+  const check=async(links:any[],text=body)=>{
     const gate=new HostDeliveryGate(f.store,f.root,new AbortController().signal,new Redactor());
-    const checked=await gate.check(f.task,rows,{body,summary:body,evidence:"已整理三条读取记录。",waived:[],files:[],coverage:links});
+    const checked=await gate.check(f.task,rows,{body:text,summary:text,evidence:"已整理三条读取记录。",waived:[],files:[],coverage:links});
     assert("hostChecked" in checked&&checked.hostProof);return checked.hostProof;
   };
   const old=await check(coverage.map(({claim,...pair})=>pair)),proof=await check(coverage);
@@ -1427,9 +1427,72 @@ test("new rich registered claims and independent assertions preserve the existin
   const {reportReadingModel,readingView}=await import("../web/src/report-reading.js");
   const reading=readingView(reportReadingModel(d,d.id),d.text);
   assert.deepEqual(reading?.items.map(x=>x.text),visible);
-  // A formatted numeric cell is still not a complete statement on its own.
-  const scalar=await check([{...coverage[1],claim:"8 元"}]);
-  assert(!projectHostReportStatements(scalar,body,body).claims?.some(c=>c.text==="8 元"));
-  assert.deepEqual(scalar.acceptance.coverage,(await check([{...coverage[1],claim:undefined}])).acceptance.coverage);
+  // Preserve the V1 registered field and source, but do not present a new
+  // isolated scalar as a complete inline report citation. Old signed V1
+  // evidence remains readable without gaining this new freeze flag.
+  const plainBody=body.replace("**8 元**","8 元");
+  const scalar=await check([{...coverage[1],claim:"8 元"}],plainBody);
+  const scalarClaims=projectHostReportStatements(scalar,plainBody,plainBody).claims;
+  assert.equal(scalarClaims?.[0]?.text,"8 元");
+  assert.equal(scalarClaims?.[0]?.inlineOmitted,true);
+  assert.equal(scalarClaims?.[0]?.citationState,"native_observation");
+  const scalarDetail={id:"scalar-version",text:plainBody,hostAcceptance:scalar.acceptance,hostRequirementClaims:scalarClaims,
+    hostRequirementSources:projectHostRequirementSources(scalar,plainBody,plainBody)};
+  assert(!readingView(reportReadingModel(scalarDetail,scalarDetail.id),plainBody)?.items.some(i=>i.text==="8 元"));
+  const historicalScalar=structuredClone(scalar);
+  delete historicalScalar.requirementClaims![0]!.inlineOmitted;
+  const {digest:_,...acceptance}=historicalScalar.acceptance;historicalScalar.acceptance.digest=partialDigest({...historicalScalar,acceptance});
+  assert(validHostProofSummary(historicalScalar));
+  const oldClaims=projectHostRequirementClaims(historicalScalar,plainBody,plainBody);
+  assert.equal(oldClaims?.[0]?.text,"8 元");assert.equal(oldClaims?.[0]?.inlineOmitted,undefined);
+  const oldDetail={...scalarDetail,hostAcceptance:historicalScalar.acceptance,hostRequirementClaims:oldClaims,
+    hostRequirementSources:projectHostRequirementSources(historicalScalar,plainBody,plainBody)};
+  assert(readingView(reportReadingModel(oldDetail,oldDetail.id),plainBody)?.items.some(i=>i.text==="8 元"&&i.note),
+    "previous signed V1 inline citation remains readable");
+  // A new cell-only registered claim does not carry the table's header,
+  // row identity or neighboring limitations. Arbitrary units and languages
+  // must not gain an inline citation just because a unit dictionary missed
+  // them. Existing registered claims and actual native source bindings stay.
+  const cellValues=["8 GB","8 万","8.0 MiB","8 月","8.0 MiB.","¥8","8 EUR","8 КБ"];
+  const cellResults=[];
+  const scalarRef=scalar.acceptance.facts.find(f=>f.requirementId===plans.id)?.proofRef;
+  assert(scalarRef);
+  assert(scalarDetail.hostRequirementSources?.length);
+  for(const value of cellValues){
+    const table=plainBody.replace("8 元",value);
+    const p=await check([{...coverage[1],claim:value}],table);
+    const claims=projectHostRequirementClaims(p,table,table);
+    assert.equal(claims?.[0]?.text,value);
+    assert.equal(claims?.[0]?.citationState,"native_observation");
+    const detail={id:"cell-"+value,text:table,hostAcceptance:p.acceptance,hostRequirementClaims:claims,
+      hostRequirementSources:projectHostRequirementSources(p,table,table)};
+    assert.deepEqual(p.acceptance.coverage,scalar.acceptance.coverage);
+    assert.equal(p.acceptance.facts.find(f=>f.requirementId===plans.id)?.proofRef,scalarRef);
+    assert.deepEqual(detail.hostRequirementSources,scalarDetail.hostRequirementSources);
+    cellResults.push([value,claims?.[0]?.inlineOmitted===true,
+      !!readingView(reportReadingModel(detail,detail.id),table)?.items.some(i=>i.text===value&&i.note)]);
+  }
+  assert.deepEqual(cellResults,cellValues.map(value=>[value,true,false]));
+  // Complete prose outside the table and an exact V2 whole row (including
+  // labels and limitations) still receive their own true source reference.
+  const independent="Plan Alpha costs 8 yuan, tax excluded.";
+  for(const [claim,report,expected] of [[independent,independent,independent],[raw[1],body,visible[1]]] as const){
+    const p=await check([{...coverage[1],claim}],report);
+    const claims=projectHostRequirementClaims(p,report,report);
+    assert.equal(claims?.[0]?.text,expected);
+    assert.equal(claims?.[0]?.inlineOmitted,undefined);
+    const detail={id:"complete-"+expected,text:report,hostAcceptance:p.acceptance,hostRequirementClaims:claims,
+      hostRequirementSources:projectHostRequirementSources(p,report,report)};
+    assert(readingView(reportReadingModel(detail,detail.id),report)?.items.some(i=>i.text===expected&&i.note));
+  }
+  // A newly ambiguous rich alias must not remove the original registered
+  // statement, but must not place an unreliable inline mark either.
+  const duplicated=visible[0]+"\n\n"+raw[0],ambiguous=await check([{...coverage[0],claim:visible[0]}],duplicated);
+  const ambiguousClaims=projectHostRequirementClaims(ambiguous,duplicated,duplicated);
+  assert.equal(ambiguousClaims?.[0]?.text,visible[0]);assert.equal(ambiguousClaims?.[0]?.inlineOmitted,true);
+  const ambiguousDetail={id:"ambiguous-version",text:duplicated,hostAcceptance:ambiguous.acceptance,hostRequirementClaims:ambiguousClaims,
+    hostRequirementSources:projectHostRequirementSources(ambiguous,duplicated,duplicated)};
+  assert(!readingView(reportReadingModel(ambiguousDetail,ambiguousDetail.id),duplicated)?.items.length);
+  assert.deepEqual(scalar.acceptance.coverage,(await check([{...coverage[1],claim:undefined}],plainBody)).acceptance.coverage);
 
 });

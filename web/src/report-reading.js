@@ -45,7 +45,7 @@ export function reportReadingModel(version,id) {
   const units=plainReportStatementUnits(body,{legacyListItems:true}), entries=[],keys=new Map(),places=new Map();
   let rich;
   for(const row of rows){
-    if(!bounded(row.claim))continue;
+    if(row.inlineOmitted===true||!bounded(row.claim))continue;
     const isRich=isRichReportStatementSurface(row.surface);
     if(isRich&&!bounded(row.raw))continue;
     const u=isRich?findRichReportStatement(rich??=richReportStatementUnits(body),row.claim,row.raw,row.surface):

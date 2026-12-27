@@ -176,7 +176,7 @@ export function hostProofDisplay(display,issues,causalIndex,requirementSources,r
     const evidenceQuoteLabel=evidenceQuote&&!claim&&certifiedSource
       ?sourceCitation==="tool_output"?"报告引用工具返回（待核实）":"本版报告引用原文（与原始记录逐字一致）"
       :"原始依据";
-    const row={...fact,assertions:fragments,...interpretation(fact,citation,source),claimText:claim?.text,claimSurface:claim?.surface,claimRaw:claim?.raw,
+    const row={...fact,assertions:fragments,...interpretation(fact,citation,source),claimText:claim?.text,claimSurface:claim?.surface,claimRaw:claim?.raw,...(claim?.inlineOmitted===true&&{claimInlineOmitted:true}),
       citationState:citation, evidenceText:quote, freshness:source?.freshness, notDisclosed:source?.notDisclosed===true, basedOn:claim?.basedOn,
       claimLinked:!!compatibleClaim,evidence,evidenceQuote,evidenceQuoteLabel,
       // Avoid repeating an exact sentence that is already both report and source.

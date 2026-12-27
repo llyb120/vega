@@ -108,7 +108,7 @@ export type HostRequirementSource = {
 /** The author's exact already-published claim, not a program verdict.
  * A citation is shown only if explicitly paired with this same statement. */
 export type HostReportPremise = {factId:string;claimId?:string};
-export type HostRequirementClaim = {factId:string;text:string;surface?:ReportStatementSurface;raw?:string;basedOn?:HostReportPremise[];citationState:"unlinked"|HostCitationState};
+export type HostRequirementClaim = {factId:string;text:string;surface?:ReportStatementSurface;raw?:string;inlineOmitted?:true;basedOn?:HostReportPremise[];citationState:"unlinked"|HostCitationState};
 /** Exact complete visible publication unit, never a coverage or evidence grade. */
 export type ReportStatementSurface="line"|"table_cell"|"list_item"|"rich_line"|"rich_list_item"|"table_row";
 export function isRichReportStatementSurface(s:unknown):s is "rich_line"|"rich_list_item"|"table_row" {

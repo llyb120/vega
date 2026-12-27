@@ -46,7 +46,7 @@ type FrameBinding = {
 // beyond the same already-authorized delivery body.
 type FrozenRequirementExcerpt=Omit<RequirementExcerptPointer,"ref">&{factId:string;proofRef:string;bodyStart?:number;summaryStart?:number};
 type FrozenRequirementCitation={factId:string;proofRef:string;kind:HostCitationState;notDisclosed?:true;freshness?:"at_observation"|"current_state_unconfirmed"};
-type FrozenRequirementClaim={factId:string;part:"body"|"summary";start:number;chars:number;digest:string;surface?:ReportStatementSurface;visibleDigest?:string;citationState:"unlinked"|HostCitationState};
+type FrozenRequirementClaim={factId:string;part:"body"|"summary";start:number;chars:number;digest:string;surface?:ReportStatementSurface;visibleDigest?:string;inlineOmitted?:true;citationState:"unlinked"|HostCitationState};
 type ReportLocation=Pick<FrozenRequirementClaim,"part"|"start"|"chars"|"digest">&{surface:ReportStatementSurface;visibleDigest?:string};
 type FrozenAssertion=ReportLocation&{factId:string;binding?:{proofRef:string;kind:"native_observation"|"tool_output";excerpt:Omit<RequirementExcerptPointer,"ref">;published?:ReportLocation}};
 type FrozenReportCitation=ReportLocation&{binding:NonNullable<FrozenAssertion["binding"]>};
@@ -318,7 +318,7 @@ function projectClaims(proof:HostProofSummaryV1,body?:string,versionText?:string
     const text=isRichReportStatementSurface(c.surface)?rich?.text:publishedExcerpt(part,c,c.start);
     if(!text)continue;
     const citation=exactCitation(proof,f),citationState=citation?.citationState===c.citationState?c.citationState:"unlinked";
-    result.push({factId:c.factId,text,citationState,...(rich?.raw&&{raw:rich.raw,surface:c.surface})});
+    result.push({factId:c.factId,text,citationState,...(rich?.raw&&{raw:rich.raw,surface:c.surface}),...(c.inlineOmitted===true&&{inlineOmitted:true as const})});
   }
   return result.length?result:undefined;
 }
@@ -620,17 +620,28 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     const rich=richLocation(claim);
     if(rich)publishedClaims.set(id,rich);
     else{
-      if(richPotential(claim))continue;
+      // A registered requirement's V1 statement and source have their own
+      // preexisting contract: a complete field value or a separately labelled
+      // statement need not be a whole report row or end in punctuation.
+      // Preserve the original locator/claim and preferred source selection.
       const bodyStart=publishedRange(reportBody,claim),summaryStart=publishedRange(summary,claim);
       const part=bodyStart!==undefined?"body":summaryStart!==undefined?"summary":undefined,start=bodyStart??summaryStart;
       if(!part||start===undefined)continue;
       const full=part==="body"?reportBody:summary;
-      const lineStart=start?full!.lastIndexOf("\n",start-1)+1:0,lineEnd=full!.indexOf("\n",start+claim.length);
-      const table=reportUnitAt(full,claim,cachedPlain(full))==="table_cell"||
-        full!.slice(lineStart,lineEnd<0?full!.length:lineEnd).includes("|")&&inMarkdownTable(full!,lineStart,lineEnd<0?full!.length:lineEnd);
-      // Preserve the existing preferred-source selection below; it is not
-      // itself a claim locator or a semantic judgement.
-      if(!table||standaloneCell(claim))publishedClaims.set(id,{part,start,chars:claim.length,digest:partialDigest(claim)});
+      let omitInline=richPotential(claim);
+      // A new registered V1 cell alone has no row/header context. Keep
+      // the signed original field and its source but do not imply a
+      // standalone inline conclusion (irrespective of units or language).
+      // A complete V2 row is already handled above. Historical signed V1
+      // locators without this flag retain their original reading behavior.
+      if(!omitInline){
+        const lineStart=start?full!.lastIndexOf("\n",start-1)+1:0,lineEnd=full!.indexOf("\n",start+claim.length);
+        const end=lineEnd<0?full!.length:lineEnd;
+        omitInline=full!.slice(lineStart,end).includes("|")&&(
+          exactReportStatementUnit(cachedPlain(full),start,claim)?.surface==="table_cell"||
+          inMarkdownTable(full!,lineStart,end));
+      }
+      publishedClaims.set(id,{part,start,chars:claim.length,digest:partialDigest(claim),...(omitInline&&{inlineOmitted:true as const})});
     }
     const refs=input.reportClaimRefs?.[id],ref=refs?.length===1?refs[0]:undefined;
     // The exact final statement may explicitly cite a different source from
