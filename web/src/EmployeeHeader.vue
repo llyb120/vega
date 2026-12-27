@@ -21,19 +21,12 @@ const props = defineProps({
 const emit = defineEmits(["tab", "copy", "delete", "toggle-work", "menu"]);
 const menu = ref(null);
 const sheet = ref(null);
-// Keep chat, tasks and matter intent within reach on mobile. A fourth
-// slot follows another active workspace; legacy callers without intent keep the old layout.
-const shortcuts = computed(() => {
-  const ids = props.tabs.map(([id]) => id);
-  if (ids.length <= 3) return ids;
-  if (ids.includes("intent")) {
-    const pinned = ids.filter(id => ["chat", "tasks", "intent"].includes(id));
-    return ids.includes(props.tab) && !pinned.includes(props.tab) ? [...pinned, props.tab] : pinned;
-  }
-  const pinned = ids.slice(0, 2);
-  return [...pinned, ids.includes(props.tab) && !pinned.includes(props.tab) ? props.tab : ids[2]];
-});
-const extraTabs = computed(() => props.tabs.filter(([id]) => !["chat","tasks","intent"].includes(id)));
+// Fixed, authorized visible shortcuts. The selected tab never adds or
+// removes a button, or changes the width of its neighbors. Keep a stable
+// More entry for every other authorized workspace.
+const shortcuts = computed(() => props.tabs.slice(0,5).map(([id])=>id));
+const extraTabs = computed(() => props.tabs.filter(([id]) => !shortcuts.value.includes(id)));
+const extraActive = computed(() => extraTabs.value.some(([id])=>id===props.tab));
 function openSheet() {
   if (sheet.value?.open) return;
   sheet.value?.showModal();
@@ -104,7 +97,7 @@ onBeforeUnmount(() => {
       <button v-for="[id, label] in tabs" :key="id" type="button" :class="{ selected: tab === id, secondary: !shortcuts.includes(id) }" :aria-current="tab === id ? 'page' : undefined" @click="emit('tab', id)">
         <Icon :name="icons[id]" :size="16" /><span class="tab-name">{{ label }}</span><TabCount v-if="counts?.[id]" :value="counts[id]" :class="['count', id === 'tasks' && counts.attention ? 'warn' : '']" />
       </button>
-      <button v-if="tabs.length > 3 || employee.canManage" type="button" class="more-tabs" aria-haspopup="dialog" aria-label="更多工作区和操作" @click="openSheet">
+      <button v-if="extraTabs.length || employee.canManage" type="button" class="more-tabs" :class="{selected:extraActive}" :aria-current="extraActive?'page':undefined" aria-haspopup="dialog" aria-label="更多工作区和操作" @click="openSheet">
         <span>更多</span><Icon name="down" :size="14" />
       </button>
     </nav>
@@ -215,15 +208,15 @@ onBeforeUnmount(() => {
   .header-actions .popover, .work-toggle .count, .employee-tabs .secondary { display: none; }
   .work-toggle { min-height: 44px; gap: 4px; padding: 0 8px; border-block: 6px solid transparent; border-inline: 0; border-radius: 10px / 14px; background-clip: padding-box; font-size: 12px; }
   .work-toggle:hover:not(:disabled), .work-toggle[aria-pressed="true"] { background-clip: padding-box; }
-  .employee-tabs { height: var(--mobile-control); margin: 0 -6px; padding: 0; gap: 0; }
-  .employee-tabs button { min-width: 0; flex: 1 1 0; gap: 3px; padding: 0 2px; font-size: 13px; }
+  .employee-tabs { height: 44px; margin: 0 -6px; padding: 0; gap: 0; }
+  .employee-tabs button { min-width: 44px; flex: 1 0 44px; gap: 0; padding: 0 2px; font-size: 12px; font-weight: 500; }
   .employee-tabs .count, .sheet-grid .count { height: 16px; min-width: 16px; padding-inline: 4px; font-size: 10px; font-variant-numeric: tabular-nums; }
-  .employee-tabs button:has(.tab-name):nth-child(n+3) { flex-grow: 1.25; }
+  .employee-tabs .count { position:absolute; top:2px; right:2px; height:13px; min-width:13px; font-size:9px; padding-inline:2px; }
   .employee-tabs button .icon-svg { display: none; }
   .employee-tabs button .tab-name { overflow: hidden; text-overflow: ellipsis; }
-  .employee-tabs button.selected { font-weight: 650; color: var(--accent-text); }
+  .employee-tabs button.selected { color: var(--accent-text); }
   .employee-tabs button.selected::after { bottom: 0; left: 50%; transform: translateX(-50%); width: 32px; height: 2px; border-radius: 2px; }
-  .employee-tabs .more-tabs { display: inline-flex; flex-grow: .8; }
-  .employee-tabs .more-tabs .icon-svg { display: block; color: currentColor; }
+  .employee-tabs .more-tabs { display: inline-flex; flex: 1 0 44px; }
+  .employee-tabs .more-tabs .icon-svg { display: none; }
 }
 </style>

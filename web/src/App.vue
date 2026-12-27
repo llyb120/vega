@@ -358,6 +358,7 @@ const employee = ref({
   employeeTaskFilter = ref("active"),
   employeeTaskFocus = ref(""),
   employeeIntentAnchor = ref(""),
+  employeeMatterLocation = ref(null),
   employeeFocusedTask = ref(null),
   employeeScheduleEditTaskId = ref(""),
   employeeSaving = ref(false),
@@ -408,6 +409,7 @@ const employee = ref({
   memoryID = ref(""),
   importance = ref(1),
   activeTaskCount = ref(null);
+const employeeMatterAnchor=computed(()=>employeeMatterLocation.value?.employee===selectedEmployee.value?employeeMatterLocation.value.anchor:"");
 watch(selectedEmployee, () => {
   workRailOpen.value = false;
   copyModalOpen.value = false;
@@ -1525,6 +1527,10 @@ async function enter(result) {
         employeeTaskFocus.value = "";
         employeeTab.value = route.tab === "tasks" ? "intent" : route.tab && EMPLOYEE_TABS.includes(route.tab) ? route.tab : "chat";
       }
+      if (route.tab==="intent" && route.employee===id) {
+        employeeMatterLocation.value={employee:id,anchor:route.matter||""};
+        if(route.matter)employeeIntentAnchor.value=route.matter;
+      }
       resetEmployeeVisitedTabs(employeeTab.value);
     }
   } else {
@@ -1657,6 +1663,7 @@ function resetLogin() {
   if (typeof modelsLoaded !== "undefined") modelsLoaded = false;
   if (typeof modelsInFlight !== "undefined") modelsInFlight = null;
   activeTaskCount.value = null;
+  employeeMatterLocation.value=null;
   employeeTab.value = "chat";
   if (typeof employeeFocusedTask !== "undefined") employeeFocusedTask.value = null;
   if (typeof employeeScheduleEditTaskId !== "undefined") employeeScheduleEditTaskId.value = "";
@@ -3406,18 +3413,43 @@ const pageSub = computed(() => pageTabs.value[pageKey.value] || "");
 function setPageTab(tab) { pageTabs.value = { ...pageTabs.value, [pageKey.value]: tab || "" }; }
 const routePath = computed(() => user.value ? formatRoute({
   view: view.value, employee: selectedEmployee.value, creating: creatingEmployee.value, tab: employeeTab.value, task: employeeTaskFocus.value,
-  session: view.value === "employee" ? employeeSession.value : current.value?.id, group: selectedGroup.value, groupTask: selectedGroupTask.value, sub: pageSub.value,
+  matter: employeeMatterAnchor.value, session: view.value === "employee" ? employeeSession.value : current.value?.id, group: selectedGroup.value, groupTask: selectedGroupTask.value, sub: pageSub.value,
 }) : "");
-let routeReady = false, routing = 0;
+let routeReady = false, routing = 0, matterBackPending=false;
 watch([view, pageSub, employeeTab, selectedEmployee], () => {
   if (authenticated.value && routeReady) error.value = "";
 });
 function syncRoute(replace) {
   if (clientAuthorization.value) return;
   const path = routePath.value;
-  if (routeReady && path && path !== window.location.pathname + window.location.search) window.history[replace ? "replaceState" : "pushState"](null, "", path);
+  if (routeReady && path && path !== window.location.pathname + window.location.search) {
+    const previous=parseRoute(window.location.href),next=parseRoute(path);
+    const currentMatter=previous.view==="employee"&&previous.employee===next.employee&&previous.tab==="intent";
+    const openingMatter=!replace&&next.view==="employee"&&next.tab==="intent"&&next.matter;
+    // Returning from another tab restores the remembered matter, but it
+    // must still have a real directory entry behind it. Do not jump from a
+    // restored detail straight to Settings on device/browser Back.
+    if(openingMatter&&!currentMatter)window.history.pushState(null,"",formatRoute({...next,matter:undefined}));
+    const fromDirectory=openingMatter&&(!currentMatter||!previous.matter);
+    window.history[replace ? "replaceState" : "pushState"](fromDirectory?{matterFromDirectory:next.employee}:null, "", path);
+  }
 }
 watch(routePath, () => syncRoute(routing > 0));
+function clearInvalidMatterAnchor(){
+  if(employeeTab.value!=="intent")return;
+  employeeMatterLocation.value={employee:selectedEmployee.value,anchor:""};
+  employeeIntentAnchor.value="";
+  syncRoute(true);
+}
+function navigateMatterAnchor(anchor) {
+  if(!selectedEmployee.value||employeeTab.value!=="intent")return;
+  // A page-local Back button never navigates to Settings. When the
+  // preceding list entry was created by this exact UI, wait for popstate.
+  if(!anchor&&window.history.state?.matterFromDirectory===selectedEmployee.value){if(!matterBackPending){matterBackPending=true;window.history.back();}return;}
+  employeeMatterLocation.value={employee:selectedEmployee.value,anchor:anchor||""};
+  if(!anchor)syncRoute(true);
+}
+
 function setGroupTask(task, replace = false) {
   selectedGroupTask.value = task;
   if (replace) syncRoute(true);
@@ -3455,6 +3487,11 @@ async function applyRoute(route) {
         else if (route.task) await openEmployeeTask(route.task);
         else if (route.tab === "tasks") employeeTab.value = "intent";
         else if (employeeTabs.value.some(([tab]) => tab === route.tab)) employeeTab.value = route.tab;
+        if(route.tab==="intent" && route.employee===id){
+          employeeMatterLocation.value={employee:id,anchor:route.matter||""};
+          employeeIntentAnchor.value=route.matter||"";
+        }
+
       }
     }
     setPageTab(route.sub);
@@ -3464,6 +3501,7 @@ async function applyRoute(route) {
   }
 }
 function routeChanged() {
+  matterBackPending=false;
   closeNavigation();
   if (user.value && routeReady) void applyRoute(parseRoute(window.location.href));
 }
@@ -3818,9 +3856,9 @@ const unread = useUnread(
                 :key="user.id + ':' + selectedEmployee + ':' + Boolean(employee.mine) + ':' + Boolean(employee.readOnly) + ':' + user.role"
                 :employee-id="selectedEmployee" :api="api"
                 :tasks="employee.tasks" :active="employeeWorkspaceActive && employeeTab === 'intent'"
-                :preferred-task-id="employeeIntentAnchor" :read-only="!canExecute || !!employee.readOnly"
+                :preferred-task-id="employeeMatterAnchor || employeeIntentAnchor" :route-anchor="employeeMatterAnchor" :read-only="!canExecute || !!employee.readOnly"
                 @close="employeeTab = 'chat'" @open-chat="employeeTab = 'chat'"
-                @select-anchor="employeeIntentAnchor = $event"
+                @select-anchor="employeeIntentAnchor = $event" @navigate-anchor="navigateMatterAnchor" @invalid-anchor="clearInvalidMatterAnchor"
                 @refresh-list="refreshEmployee(false, { fresh: true })"
                 @open-task="openEmployeeTask"
               />
