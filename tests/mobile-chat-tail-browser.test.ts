@@ -31,7 +31,7 @@ const check=(cond,label)=>{if(!cond)throw Error(label);};
 let posts=0, tailReads=0, firstBeforeReply=false, session='', focusBound=false, lost=0, drop=true, rotating=false;
 const acks=[];
 let holdHead=false, delayedHeadRelease, fullGets=0;
-let detailReady=false;
+let detailReady=false, tutorialSkipped=false;
 window.fetch=async(url,init={})=>{
  const u=new URL(url,location.href), method=init.method||'GET';
  // The summary/detail of a newly created Bot really contains no chatSession.
@@ -40,6 +40,10 @@ window.fetch=async(url,init={})=>{
     await wait(()=>detailReady,'detail snapshot missing');
  let response=await native(url,init);
  if(method==='GET'&&u.pathname==='/api/employees/'+bot){detailReady=true;}
+ if(u.pathname==='/api/auth/onboarding'&&method==='POST'&&response.ok&&JSON.parse(init.body).action==='skip'){
+    const body=await response.clone().json();
+    tutorialSkipped=body.onboarding?.status==='skipped'&&body.onboarding.autoPresented===true;
+ }
  if(u.pathname===sendPath&&method==='POST') posts++;
  if(u.pathname===chatPath+'/read'&&method==='POST')acks.push(JSON.parse(init.body));
  if(method==='GET'&&u.pathname===chatPath&&response.ok){
@@ -143,10 +147,27 @@ async function release(n){const r=await native('/fixture/release?bot='+encodeURI
 (async()=>{try{
  const login=await native('/api/auth/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'owner-mobile',password:'fixture-mobile-password'})});
  check(login.ok,'real local login failed');
+ const onboarding=(await login.json()).onboarding;
  history.replaceState(null,'','/employees/'+bot);
  const app=createVaporApp(App);app.mount('#app');
  await wait(()=>session&&document.querySelector('textarea[aria-label="发给热心市民的消息"]'),'initial authorized chat not hydrated');
  await wait(()=>focusBound,'empty DM was not bound to the focused SSE subscription');
+ // The first authenticated workspace now deliberately presents a modal tutorial.
+ // Exercise the actual skip action before testing controls behind it; neither
+ // bypass onboarding nor weaken the existing geometry/hit-target assertions.
+ if(innerWidth===360){
+   check(onboarding?.status==='active'&&onboarding.autoPresented===false,'fixture did not start with a new learner');
+   const guide=await wait(()=>document.querySelector('dialog.onboarding-guide:modal'),'new learner did not see tutorial');
+   const skip=[...guide.querySelectorAll('button')].find(b=>b.textContent.trim()==='跳过教学');
+   check(skip&&!skip.disabled,'tutorial cannot be skipped');
+   const box=skip.getBoundingClientRect();
+   check(box.height>=34&&skip.contains(document.elementFromPoint(box.left+box.width/2,box.top+box.height/2)),'tutorial skip is not tappable');
+   skip.click();
+   await wait(()=>tutorialSkipped&&!document.querySelector('dialog.onboarding-guide[open]'),'tutorial skip not persisted or dialog still open');
+ }else{
+   check(onboarding?.status==='skipped'&&onboarding.autoPresented===true,'new browser profile lost the saved tutorial dismissal');
+   check(!document.querySelector('dialog.onboarding-guide[open]'),'skipped tutorial reopened in another profile');
+ }
  await checkMobileWorkspace();
  await send('手机第一条');
  await wait(()=>posts===1&&firstBeforeReply,'first acknowledged GET did not precede reply commit');
@@ -191,6 +212,7 @@ async function release(n){const r=await native('/fixture/release?bot='+encodeURI
  check(!shown('第一条已经持久化')&&!shown('第二条只回复一次'),'old private rows reappeared in a replacement session');
  await wait(()=>acks.some(a=>a.session===replaced.id&&a.through===replaced.lastSeq),'new scope read ACK missing');
  check(session!==prior&&posts===2,'rotation cannot resubmit messages');
+ check(!document.querySelector('dialog.onboarding-guide[open]'),'tutorial unexpectedly reopened during ordinary chat');
  app.unmount();
  result.textContent='PASS';
 }catch(e){result.textContent='FAIL '+(e.stack||e.message);}})();

@@ -43,6 +43,7 @@ jobs:
           tests/mcp-status-and-oauth.test.ts
           tests/auth-cookies.test.ts
           tests/onboarding.test.ts
+          tests/onboarding-http.test.ts
           tests/external-mcp.test.ts
           tests/nova-schedulers.test.ts
           tests/nova-handoff-catalog.test.ts
@@ -181,6 +182,7 @@ jobs:
             tests/delivery-summary-browser.test.ts \
             tests/delivery-receipt-fallback.test.ts \
             tests/onboarding-browser.test.ts \
+            tests/onboarding-session-browser.test.ts \
             tests/chat-version-cards-browser.test.ts \
             tests/mobile-chat-tail-browser.test.ts \
             tests/adaptive-review-browser.test.ts \

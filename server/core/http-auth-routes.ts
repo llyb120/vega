@@ -40,7 +40,7 @@ const publicSession = async (p: Principal) => ({
   csrfToken: p.csrf,
   expiresAt: p.expiresAt,
   setupRequired: false,
-  onboarding: await app().auth.onboarding(p.user.id),
+  onboarding: await app().auth.ensureOnboarding(p.user.id).catch(() => null),
 });
 export async function authRoute(event: H3Event, path: string[]) {
   const { auth } = app();
@@ -67,8 +67,8 @@ export async function authRoute(event: H3Event, path: string[]) {
       if (action === "onboarding" && method === "POST" && path.length === 2) {
         const body = await bodyJSON(event, 1024);
         // The authenticated principal is the only account this route can change.
-        check(Object.keys(body).every(key => key === "action" || key === "revision"), 400, "Unexpected onboarding parameter");
-        return { onboarding: await auth.updateOnboarding(p.user.id, body.action, body.revision) };
+        check(Object.keys(body).every(key => key === "action" || key === "revision" || key === "lessonId"), 400, "Unexpected onboarding parameter");
+        return auth.applyOnboarding(p.user.id, body.action, body.revision, body.lessonId);
       }
       if (action === "logout" && method === "POST") {
         await auth.logout(p.hash);

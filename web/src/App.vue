@@ -11,6 +11,8 @@ import {
   shallowRef,
   watch,
 } from "vue";
+import { ONBOARDING_OFFER_MS } from "../../shared/onboarding";
+import { shownLocally, rememberShownLocally } from "./tutorial-presentation";
 import PrincipleEditor from "./PrincipleEditor.vue";
 import { principleIssue } from "../../shared/work-principles";
 import BotSharing from "./BotSharing.vue";
@@ -28,8 +30,7 @@ import { markSeen, seenSeq } from "./seen.js";
 import EmployeeHeader from "./EmployeeHeader.vue";
 import WorkPanel from "./WorkPanel.vue";
 import AppSidebar from "./AppSidebar.vue";
-import OnboardingGuide from "./OnboardingGuide.vue";
-import { ONBOARDING_EXAMPLE } from "../../shared/onboarding";
+const OnboardingGuide = defineVaporAsyncComponent(() => import("./OnboardingGuide.vue"));
 import PageHeader from "./PageHeader.vue";
 import ThemeSwitch from "./ThemeSwitch.vue";
 import Icon from "./Icon.vue";
@@ -893,108 +894,192 @@ async function httpApi(path, method = "GET", data, options) {
 const inspectedSession = computed(() => view.value === "debug" ? pageSub.value : view.value === "group" ? selectedGroupTask.value?.session : employeeSession.value);
 const groupWorkspaceActive = computed(() => view.value === "group" && !selectedGroupTask.value?.session);
 const employeeWorkspaceActive = computed(() => view.value === "employee" && !inspectedSession.value);
-const tutorialBot = computed(() => selectedEmployeeSummary.value && employee.value.id === selectedEmployee.value
-  ? { ...selectedEmployeeSummary.value, ...employee.value }
-  : selectedEmployeeSummary.value);
-const tutorialCanChat = computed(() => !!tutorialBot.value && canExecute.value && !tutorialBot.value.readOnly);
-const tutorialHasDraft = computed(() => {
+// This flag belongs to this window only. Seeing another device's active
+// progress is not permission to open a dialog here.
+const tutorialWindow = ref(false), tutorialSettled = ref(false);
+const tutorialDraft = computed(() => {
   const c = employeeComposers.value[selectedEmployee.value];
-  return !!(c?.text?.trim() || c?.attachments?.length || c?.taskRefs?.length || c?.quote);
+  return !!(c?.text?.length || c?.attachments?.length || c?.taskRefs?.length || c?.quote || newEmployeeName.value.length || newEmployeeInstruction.value.length);
 });
-const tutorialCanTools = computed(() => tutorialCanChat.value && !!(tutorialBot.value.mine || tutorialBot.value.canEditSkills || tutorialBot.value.canEditMcp));
-const tutorialCanBrowser = computed(() => tutorialCanChat.value && !!(tutorialBot.value.canManage || tutorialBot.value.canAccessBrowser));
-const showOnboarding = computed(() => authenticated.value && onboardingReady.value && onboarding.value?.status === "active"
-  && (employeeWorkspaceActive.value && !employeeSession.value || view.value === "settings"));
-async function onboardingAction(action) {
-  if (!authenticated.value || onboardingBusy.value) return;
-  const scope = onboardingScope.value, owner = user.value?.id;
-  onboardingBusy.value = true;
+const safeAutoLesson = computed(() => authenticated.value && onboardingReady.value && tutorialSettled.value
+  && !clientAuthorization.value && !paletteOpen.value && employeeWorkspaceActive.value && !creatingEmployee.value && !employeeSession.value && !employeeTaskFocus.value && !selectedChatTaskId.value
+  && (employeeTab.value === "chat" || employee.value.readOnly && employeeTab.value === "tasks")
+  && !navigationOpen.value && !workRailOpen.value && !takeoverRequests.value.length && !attentionTasks.value.length && !tutorialDraft.value);
+const showOnboarding = computed(() => authenticated.value && onboardingReady.value && tutorialWindow.value
+  && onboarding.value?.status === "active" && !takeoverRequests.value.length);
+let localDismissed=false, pendingDismiss="", pendingReplay=false;
+let autoTimer=0, autoNotBefore=0, autoErrors=0, autoOpening=null;
+function activeEditor(allowGuide=false) {
+  const el=document.activeElement;
+  // Detect focused controls, never inspect their values (especially a password).
+  // The empty welcome form itself autofocuses its name; an actual draft is guarded above.
+  const editing=el?.matches('input:not([type=button]),textarea,select,[contenteditable=true]') && !el.matches('.create-card input[autofocus]');
+  const blocking=[...document.querySelectorAll('[aria-modal="true"]:not([inert]),dialog[open],.chat-cred-dock')]
+    .some(node=>!allowGuide || !node.classList.contains("onboarding-guide"));
+  return !!(editing || blocking);
+}
+function safeForOffer(allowGuide=false) {
+  return safeAutoLesson.value && document.visibilityState==="visible" && !activeEditor(allowGuide) && !localDismissed;
+}
+function clearAutoOpening() {
+  if (!autoOpening) return;
+  clearTimeout(autoOpening.timer);
+  autoOpening.resolve(false);
+  autoOpening=null;
+}
+function clearAutoOfferState() {
+  clearTimeout(autoTimer); autoTimer=0; autoNotBefore=0; autoErrors=0; pendingReplay=false;
+  clearAutoOpening();
+}
+function offerSeenHere() {return shownLocally(user.value?.id,onboarding.value?.curriculumVersion);}
+function queueAutoOffer() {
+  clearTimeout(autoTimer); autoTimer=0;
+  // Normal landing/focus changes are safe opportunities, not a polling loop.
+  if(!safeForOffer() || onboardingBusy.value || tutorialWindow.value || onboarding.value?.autoPresented!==false || onboarding.value.status!=="active" || offerSeenHere() || autoErrors>1) return;
+  autoTimer=window.setTimeout(()=>{autoTimer=0;void claimAutoOffer();},Math.max(0,autoNotBefore-performance.now()));
+}
+function onOfferEnvironmentChange() {
+  if(autoOpening && !safeForOffer(true)) { tutorialWindow.value=false; autoOpening.resolve(false); }
+  queueAutoOffer();
+}
+function canOpenTutorial() {return !autoOpening || (safeForOffer() && performance.now()<autoOpening.deadline);}
+function tutorialPresentation(shown) {
+  if(autoOpening) autoOpening.resolve(!!shown && safeForOffer(true) && performance.now()<autoOpening.deadline);
+}
+async function claimAutoOffer() {
+  if(onboardingBusy.value || !safeForOffer() || tutorialWindow.value || onboarding.value?.autoPresented!==false || onboarding.value.status!=="active" || offerSeenHere()) return;
+  const scope=onboardingScope.value, owner=user.value?.id, deadline=performance.now()+ONBOARDING_OFFER_MS;
+  const same=()=>scope===onboardingScope.value && owner===user.value?.id;
+  const change=(action,revision,timeout=10000)=>api("/auth/onboarding","POST",{action,revision},{timeout});
+  onboardingBusy.value=true;
+  let leaseRevision=0, shown=false;
   try {
-    const change = revision => api("/auth/onboarding", "POST", { action, revision }, { timeout: 10000 });
-    let result = await change(onboarding.value?.revision ?? 0);
-    if (scope !== onboardingScope.value || owner !== user.value?.id) return;
-    // Two devices can advance simultaneously. Never replay stale "next" clicks;
-    // an explicit restart must really return to the first step.
-    if (action === "restart" && result.onboarding && (result.onboarding.step !== 1 || result.onboarding.status !== "active")) {
-      result = await change(result.onboarding.revision);
-      if (scope !== onboardingScope.value || owner !== user.value?.id) return;
-    }
-    onboarding.value = result.onboarding || null;
-    if (action === "restart" && (onboarding.value?.step !== 1 || onboarding.value?.status !== "active")) {
-      toast("教学进度刚刚在另一端发生变化，请再次点击重新观看教学。");
+    const r=await change("claim",onboarding.value.revision);
+    if(!same()) return;
+    onboarding.value=r.onboarding || null;
+    if(!r.applied || !r.onboarding?.offerUntil) {
+      // Another device may own an unshown offer. Revisit once its lease could
+      // have expired, without comparing clocks across client and server.
+      autoNotBefore=performance.now()+(r.onboarding?.offerUntil?ONBOARDING_OFFER_MS:0);
       return;
     }
-    if (["restart", "resume"].includes(action) && onboarding.value?.status === "active") {
-      // Rewatching is not navigation. Keep the live settings form mounted,
-      // including unsaved values; only an explicit guide navigation may leave it.
-      if (view.value !== "settings") {
-        employeeSession.value = "";
-        view.value = "employee";
-      }
-      closeNavigation();
+    leaseRevision=r.onboarding.revision;
+    if(safeForOffer() && performance.now()<deadline && !pendingReplay) {
+      const receipt=new Promise(resolve=>{
+        autoOpening={deadline,resolve,timer:window.setTimeout(()=>{tutorialWindow.value=false;resolve(false);},Math.max(0,deadline-performance.now()))};
+      });
+      tutorialWindow.value=true;
+      shown=await receipt;
+      if(!same()) return;
+      // OnboardingGuide acknowledges only a successfully opened, visible
+      // modal after a paint. Do not consume a user's offer for loading a chunk.
+      shown=shown && safeForOffer(true) && performance.now()<deadline;
     }
-  } catch (err) {
-    if (scope === onboardingScope.value && owner === user.value?.id) toast("教学进度暂未保存，可稍后再试。不影响其他操作。");
+    if(!shown) {tutorialWindow.value=false;await nextTick();if(!same()) return;}
+    else {
+      // The real dialog was visible across a paint. A lost request/response
+      // cannot turn that observation into "not shown". Preserve the current
+      // modal, and suppress only automatic re-opening on this account/device.
+      rememberShownLocally(owner,onboarding.value?.curriculumVersion);
+      clearTimeout(autoOpening?.timer);
+    }
+    let settled;
+    try {settled=await change(shown?"present":"release",leaseRevision);}
+    catch(error) {
+      if(!same()) return;
+      const left=deadline-performance.now();
+      // Repeat the same CAS once, never claim a new revision to repair an ACK.
+      // If the first write actually happened, its current presented state is
+      // the successful idempotent observation, not a second presentation.
+      if(!shown || left<100 || !(error?.network || error?.status>=500 || error?.status===408 || error?.status===429)) throw error;
+      settled=await change("present",leaseRevision,Math.min(4000,left));
+    }
+    if(!same()) return;
+    onboarding.value=settled.onboarding || null;
+    leaseRevision=0;
+    if(shown && onboarding.value?.autoPresented) autoErrors=0;
+    if(!shown || onboarding.value?.status!=="active") tutorialWindow.value=false;
+    autoNotBefore=onboarding.value?.offerUntil?performance.now()+ONBOARDING_OFFER_MS:0;
+    if(!shown && safeForOffer()) {autoNotBefore=performance.now()+ONBOARDING_OFFER_MS;autoErrors++;}
+  } catch {
+    if(!same()) return;
+    // Do not interrupt a real lesson merely because its progress ACK is
+    // uncertain. The next explicit progress/dismissal action can settle the
+    // account state; this browser's visible-receipt suppresses another prompt.
+    if(!shown) tutorialWindow.value=false;
+    autoErrors++; autoNotBefore=performance.now()+ONBOARDING_OFFER_MS;
+    if(!shown && leaseRevision && !pendingDismiss) {
+      try {
+        const r=await change("release",leaseRevision);
+        if(same()) onboarding.value=r.onboarding || null;
+      } catch {}
+    }
   } finally {
-    if (scope === onboardingScope.value) onboardingBusy.value = false;
+    if(same()) {
+      clearAutoOpening(); onboardingBusy.value=false;
+      if(pendingDismiss) {const action=pendingDismiss;pendingDismiss="";pendingReplay=false;void onboardingAction(action);}
+      else if(pendingReplay) {pendingReplay=false;void onboardingAction("restart");}
+      else queueAutoOffer();
+    }
   }
 }
-function reopenOnboarding() {
-  if (onboarding.value?.status === "paused") return onboardingAction("resume");
-  if (onboarding.value?.status === "active") {
-    if (view.value !== "settings") {
-      employeeSession.value = "";
-      view.value = "employee";
-    }
-    closeNavigation();
+async function onboardingAction(action,lessonId) {
+  // Close immediately even if saving is slow; never trap someone in a tutorial.
+  const dismissal=action==="pause" || action==="skip";
+  if (dismissal) {
+    // A user deliberately dismissed an actually open window, even if its
+    // first presentation ACK has not completed yet.
+    if(tutorialWindow.value && document.querySelector(".onboarding-guide[open]")) rememberShownLocally(user.value?.id,onboarding.value?.curriculumVersion);
+    tutorialWindow.value=false; localDismissed=true; autoOpening?.resolve(false);
+  }
+  if (!authenticated.value) return;
+  if (onboardingBusy.value) {
+    if(dismissal) pendingDismiss=action;
+    else if(action==="restart") {pendingReplay=true;tutorialWindow.value=false;autoOpening?.resolve(false);}
     return;
+  }
+  const scope=onboardingScope.value, owner=user.value?.id;
+  onboardingBusy.value=true;
+  try {
+    const change=revision => api("/auth/onboarding","POST",{action,revision,...(action==="go"?{lessonId}:{})},{timeout:10000});
+    const originalLesson=onboarding.value?.lessonId;
+    const recoveringShownReceipt=onboarding.value?.autoPresented===false && offerSeenHere();
+    let r=await change(onboarding.value?.revision ?? 0);
+    if(scope!==onboardingScope.value || owner!==user.value?.id) return;
+    const sameLessonProgress=recoveringShownReceipt && ["next","back","go"].includes(action) && r.onboarding?.status==="active" && r.onboarding.lessonId===originalLesson;
+    if(!r.applied && r.onboarding && (action==="restart" || dismissal && r.onboarding.status==="active" || sameLessonProgress)) {
+      r=await change(r.onboarding.revision);
+      if(scope!==onboardingScope.value || owner!==user.value?.id) return;
+    }
+    onboarding.value=r.onboarding || null;
+    if((action==="restart" || action==="resume") && r.applied) {localDismissed=false;tutorialWindow.value=true;closeNavigation();}
+    if(onboarding.value?.status!=="active") tutorialWindow.value=false;
+  } catch {
+    if(scope===onboardingScope.value && owner===user.value?.id) toast("教学进度暂未保存，可在设置重试。不影响工作。");
+  } finally {
+    if(scope===onboardingScope.value) {
+      onboardingBusy.value=false;
+      if(pendingDismiss) {const next=pendingDismiss;pendingDismiss="";if(onboarding.value?.status==="active") void onboardingAction(next);}
+      else if(pendingReplay) {pendingReplay=false;void onboardingAction("restart");}
+    }
+  }
+}
+watch([safeAutoLesson,()=>onboarding.value?.autoPresented], onOfferEnvironmentChange,{flush:"post"});
+onMounted(()=>{
+  document.addEventListener("visibilitychange",onOfferEnvironmentChange);
+  document.addEventListener("focusout",queueAutoOffer);
+});
+onBeforeUnmount(()=>{
+  document.removeEventListener("visibilitychange",onOfferEnvironmentChange);
+  document.removeEventListener("focusout",queueAutoOffer);
+  onboardingScope.value++;clearAutoOfferState();
+});
+function reopenOnboarding() {
+  if(onboarding.value?.status==="paused") return onboardingAction("resume");
+  if(onboarding.value?.status==="active" && onboarding.value.autoPresented) {
+    localDismissed=false;tutorialWindow.value=true;closeNavigation();return;
   }
   return onboardingAction("restart");
-}
-async function tutorialCreate() {
-  if (!canCreateBot.value || employees.value.length) return;
-  creatingEmployee.value = true;
-  openEmployee();
-  await nextTick();
-  document.querySelector(".create-page input")?.focus();
-}
-function tutorialChoose() {
-  if (!tutorialBot.value) return;
-  if (narrow.value) void openNavigation();
-  else void chooseEmployee(tutorialBot.value.id);
-}
-async function tutorialExample() {
-  const id = tutorialBot.value?.id;
-  const owner = user.value?.id;
-  if (!id || !tutorialCanChat.value || tutorialHasDraft.value) return;
-  await chooseEmployee(id);
-  if (owner !== user.value?.id || id !== selectedEmployee.value || !tutorialCanChat.value || employeeTab.value !== "chat") return;
-  // Return to the ordinary composer, never submit a message or change an existing draft.
-  onWorkPanelSelectTask("");
-  const c = employeeComposers.value[id];
-  if (!c || tutorialHasDraft.value) return;
-  c.text = ONBOARDING_EXAMPLE;
-  c.focusTick = (c.focusTick || 0) + 1;
-}
-function tutorialTasks() {
-  const id = tutorialBot.value?.id;
-  if (id) void chooseEmployeeTasks(id).then(() => {
-    // Teach the real existing tabs. Prefer a task with results if there is no work in progress.
-    if (selectedEmployee.value === id && employeeTab.value === "tasks")
-      showTasks(activeTasks.value.length ? defaultTaskFilter() : historyTasks.value.length ? "history" : "active");
-  });
-}
-async function tutorialSettings(sub) {
-  if (sub === "vault" || sub === "scenes" && canExecute.value) {
-    openAssistSettings(sub);
-    return;
-  }
-  const id = tutorialBot.value?.id;
-  const owner = user.value?.id;
-  if (!id || !(sub === "capabilities" && tutorialCanTools.value || sub === "browser" && tutorialCanBrowser.value)) return;
-  await chooseEmployee(id);
-  if (owner !== user.value?.id || selectedEmployee.value !== id) return;
-  if (employeeTabs.value.some(([tab]) => tab === sub)) await employeeTabChanged(sub);
 }
 
 const groupWorkspaceMounted = ref(false);
@@ -1340,7 +1425,8 @@ async function groupClosed() {
   view.value = "employee";
 }
 async function enter(result) {
-  onboardingScope.value++;
+  const tutorialEntryScope=++onboardingScope.value;
+  clearAutoOfferState(); tutorialWindow.value=false; tutorialSettled.value=false; localDismissed=false; pendingDismiss="";
   onboardingReady.value = false;
   onboardingBusy.value = false;
   onboarding.value = result.onboarding || null;
@@ -1448,6 +1534,7 @@ async function enter(result) {
   void connectEvents();
 
   await detailPromise;
+  if(tutorialEntryScope===onboardingScope.value) tutorialSettled.value=true;
   routeReady = true;
   syncRoute(true);
   closed = false;
@@ -1473,6 +1560,7 @@ async function login() {
 }
 function resetLogin() {
   onboardingScope.value++;
+  clearAutoOfferState(); tutorialWindow.value=false; tutorialSettled.value=false; localDismissed=false; pendingDismiss="";
   onboarding.value = null;
   onboardingReady.value = false;
   onboardingBusy.value = false;
@@ -1569,6 +1657,8 @@ function resetLogin() {
   view.value = "chat";
 }
 async function logout() {
+  // Signing out is not a safe opportunity for an automatic lesson.
+  tutorialSettled.value=false; tutorialWindow.value=false; autoOpening?.resolve(false);
   try {
     await api("/auth/logout", "POST", {});
   } finally {
@@ -3193,7 +3283,7 @@ function navigateFromPalette(pageId) {
   view.value = pageId;
 }
 function onGlobalShortcut(event) {
-  if (!authenticated.value || clientAuthorization.value) return;
+  if (!authenticated.value || clientAuthorization.value || showOnboarding.value) return;
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && String(event.key).toLowerCase() === "k") {
     event.preventDefault();
     event.stopPropagation();
@@ -3433,11 +3523,7 @@ const unread = useUnread(
         <span>{{ circuitBreakerBannerText }}</span>
         <button v-if="isAdmin && !(view === 'settings' && pageSub === 'token-budget')" type="button" class="sm primary" @click="openAssistSettings('token-budget')">前往设置 · 手动启动</button>
       </div>
-      <OnboardingGuide v-if="showOnboarding" :state="onboarding" :busy="onboardingBusy"
-        :bot="tutorialBot" :can-create="canCreateBot" :can-chat="tutorialCanChat" :has-draft="tutorialHasDraft" :in-settings="view === 'settings'"
-        :can-models="canExecute" :can-tools="tutorialCanTools" :can-browser="tutorialCanBrowser"
-        @action="onboardingAction" @open-create="tutorialCreate" @choose-bot="tutorialChoose"
-        @example="tutorialExample" @tasks="tutorialTasks" @settings="tutorialSettings" />
+      <OnboardingGuide v-if="showOnboarding" :state="onboarding" :busy="onboardingBusy" :can-open="canOpenTutorial" @presentation="tutorialPresentation" @action="onboardingAction" />
       <template v-if="view === 'chat'">
         <PageHeader :title="conversationTitle" :subtitle="current ? (current.cwd || project) : '随时开始一个新对话'">
           <template #title-extra><span v-if="current?.phaseRole" class="pill">阶段记录</span><span v-if="isRunning" class="pill green"><span class="dot ok pulse"></span>执行中</span></template>
