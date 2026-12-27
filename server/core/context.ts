@@ -239,6 +239,8 @@ export class Context {
       const old = await store.object<State>("context-state", source.id);
       const history = [...(old?.history || []), { task: source.taskId!, session: source.id, through }];
       session.checkpointSeq = through;
+      // Reusing a checkpoint also reuses its published tool schema, including old sessions without this field.
+      if (!source.explicitReportBodyV1) delete session.explicitReportBodyV1;
       // Replay the inherited prefix exactly as that task saw it. New local rows
       // may use compact text; never rewrite the provider cache of an old chain.
       if (session.modelTextV1) session.modelTextFromSeq = source.modelTextV1

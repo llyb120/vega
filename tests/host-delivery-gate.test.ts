@@ -566,7 +566,10 @@ test("real task_complete publishes two independently cited statements and owner-
 });
 
 
-test("ordinary natural-language execution publishes current report citations without manufacturing requirement coverage", {timeout:30000},async()=>{
+for(const [format,surfaces] of [
+  ["plain",["line","line"]], ["bullets",["list_item","list_item"]], ["numbered",["list_item","list_item"]],
+  ["mixed",["line","list_item"]], ["table",["table_cell","table_cell"]]
+] as const)test("ordinary natural-language execution publishes current report citations without manufacturing requirement coverage: "+format, {timeout:30000},async()=>{
   const f=await fixture(),quotes=["Source note: stable release.","Local return: beta build."],claims=["本次读取记录为稳定版。","本次命令回显为测试版。"];
   try{
     const task=await f.add("帮我对比一下两种发布状态"),path=join(f.cwd,"release-note.txt");await writeFile(path,quotes[0]);
@@ -578,7 +581,9 @@ test("ordinary natural-language execution publishes current report citations wit
       assert.equal(turns,3);
       const t=(await f.employee.findTask(task.id))!,rows=await f.store.messages(t.workSession!);
       const refs=["read","bash"].map(tool=>"main#"+rows.find(r=>r.role==="tool"&&r.name===tool)?.seq);
-      return call("done","task_complete",{summary:claims.join("\n"),deliverableRefs:[],evidence:"使用当前读取与命令两项记录。",
+      return call("done","task_complete",{summary:format==="bullets"?"- "+claims[0]+"\n* "+claims[1]:
+        format==="numbered"?"1. "+claims[0]+"\n2) "+claims[1]:format==="mixed"?claims[0]+"\n- "+claims[1]:
+        format==="table"?"| 甲 | 乙 |\n|---|---|\n| "+claims.join(" | ")+" |":claims.join("\n"),deliverableRefs:[],evidence:"使用当前读取与命令两项记录。",
         coverage:claims.map((claim,i)=>({id:"发布记录"+i,claim,ref:refs[i],evidence:quotes[i]}))});
     };
     const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(turns,3);
@@ -588,6 +593,9 @@ test("ordinary natural-language execution publishes current report citations wit
     assert.equal(a.coverage?.evidenceCount,0);assert.equal(a.coverage?.sourceAssociationCount,0);assert.equal(a.coverage?.toolOutputAssociationCount,0);
     assert.equal(a.semantic,"not_performed");assert.equal(detail.hostRequirementClaims,undefined);assert.equal(detail.hostRequirementAssertions,undefined);
     const citations=detail.hostReportCitations;assert.deepEqual(citations?.map(c=>[c.text,c.citationState]),[[claims[0],"native_observation"],[claims[1],"tool_output"]]);
+    assert.equal(v.bodyChars,0,"summary-only delivery cannot promote evidence into the report body");
+    assert.equal(detail.body,"");
+    assert.deepEqual(citations!.map(c=>c.surface),surfaces);
     assert(citations!.every(c=>!c.evidenceText&&a.facts.some(f=>f.proofRef===c.proofRef)));
     for(const [i,c] of citations!.entries()){
       const get=(user:string)=>deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,user,async()=>true);
@@ -847,5 +855,289 @@ for(const mode of ["default","off"] as const)test("alignment and completion asso
     const c=detail.hostReportCitations![0],page=await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,"owner",async()=>true);
     assert.ok(page&&"result" in page);
     assert.deepEqual(page.reportCitationExcerpts,[{claimId:c.claimId,text:quote}]);
+  }finally{await f.close();}
+});
+
+test("same-call explicit reportBody preserves exact short and long authored reports without promoting old prose or evidence",{timeout:45000},async()=>{
+  for(const size of [56,445,1100]){
+    const f=await fixture(),claim="实际记录标为稳定版。",quote="channel: stable",evidence="已读取本次发布渠道的记录；这行是核查说明，不是报告正文。",intro="## 核查\r\n\r\n😀\r\n\r\n- "+claim+"\r\n\r\n";
+    const body=intro+"字".repeat(size-Array.from(intro).length-2)+"  ";let turns=0;
+    try{
+      const task=await f.add("读取当前渠道，交付独立报告");
+      f.engine.providers.chat=async(_m,_sys,rows)=>{
+        if(++turns===1){
+          const live=await f.employee.findTask(task.id);
+          await f.store.append(live!.workSession!,{role:"assistant",model:_m.selection,text:"旧版已撰写，但不是本次最终报告。".repeat(45)});
+          return {...call("catalog","bash",{command:"printf 'channel: stable'"}),model:_m.selection,text:"正在读取渠道记录。"};
+        }
+        assert.equal(turns,2,"must not ask the model to resend or split the answer");
+        const receipt=rows.find(r=>r.role==="tool"&&r.callId==="catalog");assert.ok(receipt?.seq);
+        return {...call("close","task_complete",{summary:"已核对当前发布渠道。",reportBody:body,evidence,coverage:[{id:"catalog",claim,ref:"main#"+receipt.seq,evidence:quote}]}),model:_m.selection,text:"这只是沟通，不是报告正文。"};
+      };
+      const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(turns,2);
+      const v=done.deliveryVersions!.at(-1)!,detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);assert.ok(detail&&"text" in detail);
+      assert.equal(detail.body,body);assert.equal(v.bodyChars,size);
+      const citation=detail.hostReportCitations?.find(c=>c.text===claim);
+      assert.ok(citation);assert.equal(citation.surface,"list_item");assert.equal(citation.citationState,"tool_output");
+      assert.equal(await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,citation.proofRef,0,"other",async()=>true),undefined);
+      const page=await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,citation.proofRef,0,"owner",async()=>true);
+      assert.ok(page&&"result" in page);assert.deepEqual(page.reportCitationExcerpts,[{claimId:citation.claimId,text:quote}]);
+      const messages=(await f.store.sharedMessages(done.workSession!)).rows,closing=messages.filter(m=>m.role==="assistant"&&m.calls?.some(c=>c.id==="close"));
+      assert.equal(closing.length,1);assert.deepEqual(done.deliverableRefs,[closing[0].seq]);
+      assert.equal(messages.filter(m=>m.text===body).length,0,"no fabricated assistant narration");
+      const snap=await f.store.object<any>("delivery-version",v.id);
+      const loc=snap.hostProof.reportCitations[0];
+      assert.equal(loc.part,"body");assert.equal(loc.start,body.indexOf(claim));assert.equal(body.slice(loc.start,loc.start+loc.chars),claim);
+      assert.equal(snap.reportBodySource?.seq,closing[0].seq);assert.equal(snap.reportBodySource?.callId,"close");
+    }finally{await f.close();}
+  }
+});
+
+test("explicit report with incomplete fixed coverage remains the same partial version before and after authorized acceptance",{timeout:30000},async()=>{
+  const f=await fixture(),body="当前样本仅出现前十项，不能确认其余五项。",path=join(f.cwd,"records.json");let n=0;
+  try{
+    await writeFile(path,JSON.stringify({rows:Array.from({length:10},(_,i)=>({id:"item"+(i+1)}))}));
+    const task=await f.add("请逐项核查以下15个对象：\n"+Array.from({length:15},(_,i)=>(i+1)+". item"+(i+1)).join("\n"));
+    f.engine.providers.chat=async(m)=>++n===1?call("read","read",{path}):{...call("partial","task_complete",{summary:"记录含十项。",reportBody:body,evidence:"实际只读取现有本地文件。"}),model:m.selection};
+    const partial=await f.run(task.id);assert.equal(n,2);assert.equal(partial.status,"waiting");assert.equal(partial.hostAcceptance?.counts.pending,5);
+    const ver=partial.deliveryVersions!.at(-1)!.id,read=async(t:typeof partial)=>{const d=await readDeliveryVersion(f.store,f.employee.employeeId,t,ver);assert.ok(d&&"body" in d);assert.equal(d.body,body);};
+    await read(partial);await assert.rejects(f.employee.control({action:"accept_unverified_draft",id:task.id,text:partial.unverifiedDraftVersion},undefined,false,undefined,{source:"ui_control",actorId:"other"}));
+    await f.employee.control({action:"accept_unverified_draft",id:task.id,text:partial.unverifiedDraftVersion},undefined,false,undefined,{source:"ui_control",actorId:"owner"});
+    const done=(await f.employee.findTask(task.id))!;assert.equal(done.status,"done");assert.equal(done.deliveryVersions!.at(-1)!.id,ver);assert.equal(n,2);await read(done);
+  }finally{await f.close();}
+});
+
+test("a vault value cannot become a published report body; a corrected short answer stays summary-only",{timeout:30000},async()=>{
+  const f=await fixture(),secret="private-fixture-token-4567";let n=0;
+  try{
+    const task=await f.add("给一句简短解释");
+    f.engine.providers.chat=async(m,_system,rows)=>{
+      if(++n===1){
+        const live=(await f.employee.findTask(task.id))!;
+        f.engine.redactors.get(live.workSession!)!.add(secret);
+        return {...call("bad","task_complete",{summary:"结果。",evidence:"示例。",reportBody:secret}),model:m.selection};
+      }
+      assert.equal(n,2);
+      assert.ok(rows.some(r=>r.role==="tool"&&r.callId==="bad"&&r.text?.includes("reportBody")&&!r.text.includes(secret)));
+      return {...call("ok","task_complete",{summary:"这是公开答复。",evidence:"只依据常识作答。",deliverableRefs:[]}),model:m.selection};
+    };
+    const done=await f.run(task.id);assert.equal(done.status,"done",done.result);assert.equal(n,2);
+    const v=done.deliveryVersions!.at(-1)!,d=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);assert.ok(d&&"body" in d);
+    assert.equal(d.body,"");assert.equal(v.bodyChars,0);assert(!JSON.stringify(d).includes(secret));
+  }finally{await f.close();}
+});
+
+for(const alignmentMode of ["default","off"] as const)
+test("an outline-only repair reuses the exact previous explicit report plus its original attachment: "+alignmentMode,{timeout:30000},async()=>{
+  const f=await fixture(),body="一、规则已梳理。\n二、本报告只涵盖演示场景。",caveat="仅适用于演示场景；正式环境未核对。",names=["梳理规则","说明边界"],path=join(f.cwd,"notes.txt");let n=0;
+  const defaultOn=alignmentMode==="default",first=defaultOn?2:1;
+  const understanding={goal:"解释这两个概念并说明边界",finding:"书面说明需要区分规则与适用范围。",acceptance:"分别说明规则与演示场景的边界",counterexample:"不能把演示说明作为正式环境的验证"};
+  try{
+    if(!defaultOn)await f.employee.updateProfile(p=>{p.experimentalAlignment=false;});
+    await writeFile(path,"attachment content");
+    const task=await f.add("解释这两个概念");
+    await f.employee.update(s=>{const t=f.employee.task(s,task.id);t.plan=names.map(content=>({content,status:"completed"}));t.outlineReviewRequired=true;t.outlineReferences=names;});
+    f.engine.providers.chat=async(m,_system,rows,defs)=>{
+      ++n;
+      assert.equal(!!defs.find(d=>d.name==="task_progress")?.parameters.properties.alignment,defaultOn);
+      if(defaultOn&&n===1)return {...call("understand","task_progress",{message:"确认意图。",alignment:understanding}),model:m.selection};
+      if(n===first){
+        if(defaultOn){const live=(await f.employee.findTask(task.id))!;assert.equal(live.requirementHistory?.at(-1)?.goal,understanding.goal);}
+        return {...call("initial","task_complete",{summary:"已整理说明。",reportBody:body,evidence:"依据给出的两项概念整理。",files:[path],caveats:[caveat],
+          outlineReview:[{requirement:names[0],status:"met",evidence:"已梳理。"}]}),model:m.selection};
+      }
+      assert.equal(n,first+1);const r=rows.find(x=>x.role==="tool"&&x.callId==="initial");assert.ok(r?.text);
+      const result=JSON.parse(r.text.slice(r.text.indexOf("{")));assert.equal(result.code,"outline_review_incomplete",r.text);
+      return {...call("repair","task_complete",{outlineReviewRetry:result.outlineReviewRetry,outlineReview:[{changedStep:1,status:"met",evidence:"已说明。"}]}),model:m.selection};
+    };
+    const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(n,first+1);
+    assert.equal(!!(await f.store.session(done.workSession!)).alignmentV1,defaultOn);
+    assert.equal(done.deliveryQuality,"partial");assert.deepEqual(done.caveats,[caveat]);
+    const v=done.deliveryVersions!.at(-1)!,snap=await f.store.object<any>("delivery-version",v.id);
+    assert.equal(snap.reportBodySource.callId,"initial");assert.equal(snap.body,body);assert.deepEqual(snap.files.map((x:any)=>x.name),["notes.txt"]);
+    assert.deepEqual(snap.reportCaveats,[caveat]);
+    assert.equal(Buffer.from((await f.store.blobData(snap.files[0].blob))!.data).toString(),"attachment content");
+  }finally{await f.close();}
+});
+
+test("an explicit replacement cannot discard existing report sections or attachments silently",{timeout:30000},async()=>{
+  const f=await fixture(),body="本版仅列最终结论。";let n=0,base="";
+  try{
+    const task=await f.add("整理书面结论");const old="# 背景\n\n"+"旧的长篇材料。".repeat(90)+"\n\n## 更多说明\n\n附有说明。";
+    f.engine.providers.chat=async(m,_sys,rows)=>{
+      if(++n===1){
+        const {VersionFiles,saveDeliveryVersion,versionText}=await import("../server/core/delivery-versions");
+        await f.employee.update(async s=>{
+          const t=f.employee.task(s,task.id),v=new VersionFiles();v.reportBody=old;
+          await v.stage(f.store,f.employee.employeeId,t,[{name:"guide.txt",data:Buffer.from("original attachment")}]);
+          base=(await saveDeliveryVersion(f.store,f.employee.employeeId,t,versionText("",old),"draft",v))!.version.id;
+        });
+      }else{assert.equal(n,2);const bad=rows.find(r=>r.role==="tool"&&r.callId==="first");assert.ok(bad?.text?.includes("revision"),bad?.text);}
+      return {...call(n===1?"first":"authorized","task_complete",{summary:"这里是精简结论。",evidence:"根据当前任务说明整理。",reportBody:body,...(n===2&&{revision:{base,reason:"经请求整体精简说明，保留原附件。"}})}),model:m.selection};
+    };
+    const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(n,2);
+    const versions=done.deliveryVersions!;assert.equal(versions.length,2);assert.equal(versions[0].id,base);assert.equal((await f.store.object<any>("delivery-version",base)).body,old);
+    const snap=await f.store.object<any>("delivery-version",versions[1].id);assert.equal(snap.body,body);assert.equal(snap.reportBodySource.callId,"authorized");assert.equal(snap.files[0].name,"guide.txt");
+  }finally{await f.close();}
+});
+
+test("explicit report accepts the canonical optional placeholder spellings in its actual saved call",{timeout:30000},async()=>{
+  const f=await fixture(),body="当前记录表明正式版本可用。\r\n\r\n😀",claim="当前记录表明正式版本可用。",quote="release: stable";let n=0;
+  try{
+    const task=await f.add("读取版本并报告结果");
+    f.engine.providers.chat=async(m,_s,rows)=>{
+      if(++n===1)return {...call("r","bash",{command:"printf 'release: stable'"}),model:m.selection};
+      assert.equal(n,2,rows.find(r=>r.callId==="complete")?.text);
+      const receipt=rows.find(r=>r.role==="tool"&&r.callId==="r")!;
+      return {...call("complete","task_complete",{summary:"核查已结束。",evidence:"读取发布记录。",reportBody:body,deliverableRefs:null,outlineReviewRetry:"",revision:{base:"",edits:null},
+        coverage:[{id:"release",claim,ref:"main#"+receipt.seq,evidence:quote}]}),model:m.selection};
+    };
+    const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(n,2);
+    const v=done.deliveryVersions!.at(-1)!,d=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);assert.ok(d&&"body" in d);
+    assert.equal(d.body,body);assert.equal(d.hostReportCitations?.length,1);
+  }finally{await f.close();}
+});
+
+for(const explicit of [false,true])test("same-frame direct report survives evidence-only repair"+(explicit?" with exact original seq":" without repasting"),{timeout:30000},async()=>{
+  const f=await fixture(),claim="当前记录标为稳定版。",quote="release: stable",body="## 发布情况\n\n"+claim+"\n\n本次仅依据当前发布记录。";let n=0,original=0;
+  try{
+    const task=await f.add("读取发布情况并作独立报告");
+    f.engine.providers.chat=async(m,_s,rows)=>{
+      if(++n===1)return {...call("read","bash",{command:"printf 'release: stable'"}),model:m.selection};
+      const receipt=rows.find(r=>r.role==="tool"&&r.callId==="read")!;
+      const coverage=[{id:"release",claim,ref:"main#"+receipt.seq,evidence:quote}];
+      if(n===2)return {...call("bad","task_complete",{summary:"已取得发布记录。",evidence:"来自 main#999999。",reportBody:body,coverage}),model:m.selection};
+      assert.equal(n,3,rows.find(r=>r.callId==="repair")?.text);
+      const prior=rows.find(r=>r.role==="assistant"&&r.calls?.some(c=>c.id==="bad"))!;original=prior.seq!;
+      const live=(await f.employee.findTask(task.id))!;
+      const v=live.deliveryVersions!.at(-1)!,snapshot=await f.store.object<any>("delivery-version",v.id);
+      assert.equal(v.status,"gaps");assert.equal(snapshot.body,body);
+      assert.equal(live.unverifiedReport.reportSource.seq,original);
+      return {...call("repair","task_complete",{summary:"已取得发布记录。",evidence:"来自 main#"+receipt.seq+"。",coverage,...(explicit&&{deliverableRefs:[original]})}),model:m.selection};
+    };
+    const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(n,3);
+    const v=done.deliveryVersions!.at(-1)!,d=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);assert.ok(d&&"body" in d);
+    assert.equal(d.body,body);assert.equal(d.hostReportCitations?.length,1);assert.deepEqual(done.deliverableRefs,[original]);
+    const c=d.hostReportCitations![0];assert.equal(c.text,claim);
+    assert.equal(await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,"other",async()=>true),undefined);
+    const proof=await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,"owner",async()=>true);assert.ok(proof&&"result" in proof);
+    assert.deepEqual(proof.reportCitationExcerpts,[{claimId:c.claimId,text:quote}]);
+    const snapshot=await f.store.object<any>("delivery-version",v.id);assert.equal(snapshot.reportBodySource.seq,original);
+  }finally{await f.close();}
+});
+
+for(const mode of ["discard","newBody","alternateRefs","newProse","scopeChanged","staleExplicit","newSecret"] as const)
+test("a gap does not resurrect the direct body after "+mode,{timeout:30000},async()=>{
+  const f=await fixture(),first="旧版正文只适用旧口径。",alternative="这是另写的一份报告。",long=alternative.repeat(44);
+  let n=0,oldId="";
+  try{
+    const task=await f.add("读取版本号并整理一份说明");
+    f.engine.providers.chat=async(m,_sys,rows)=>{
+      if(++n===1)return {...call("source","bash",{command:"printf stable"}),model:m.selection};
+      const receipt=rows.find(r=>r.role==="tool"&&r.callId==="source")!;
+      const args={summary:"已核对。",evidence:"版本来自 main#"+receipt.seq+"。"};
+      if(n===2)return {...call("bad","task_complete",{...args,evidence:"来自 main#999999。",reportBody:first}),model:m.selection,text:"这是过程说明，不是独立报告。"};
+      const t=(await f.employee.findTask(task.id))!;
+      if(n===3){
+        oldId=t.deliveryVersions!.at(-1)!.id;
+        if(mode==="newSecret") f.engine.redactors.get(t.workSession!)!.add(first);
+        if(mode==="scopeChanged"||mode==="staleExplicit")await f.employee.update(s=>{f.employee.task(s,task.id).text+=" 新要求：仅总结。";});
+        const alt=mode==="alternateRefs"?await f.store.append(t.workSession!,{role:"assistant",model:m.selection,text:alternative}):undefined;
+        return {...call("repair","task_complete",{...args,...(mode==="discard"&&{deliverableRefs:[]}),
+          ...(mode==="newBody"&&{reportBody:alternative}),...(mode==="staleExplicit"&&{deliverableRefs:t.unverifiedReport.refs}),...(alt&&{deliverableRefs:[alt.seq]})}),model:m.selection,...(mode==="newProse"&&{text:long})};
+      }
+      assert.equal(n,4);assert.ok(mode==="newSecret"||mode==="staleExplicit",JSON.stringify(rows.find(r=>r.callId==="repair")?.text));
+      const result=rows.find(r=>r.role==="tool"&&r.callId==="repair");assert.match(result!.text!,mode==="newSecret"?/凭据/:/当前要求/);assert.ok(!result!.text!.includes(first));
+      return {...call("safe","task_complete",{...args,deliverableRefs:[]}),model:m.selection};
+    };
+    const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);
+    assert.equal(n,mode==="newSecret"||mode==="staleExplicit"?4:3);
+    const end=done.deliveryVersions!.at(-1)!,snapshot=await f.store.object<any>("delivery-version",end.id);
+    assert.equal(snapshot.body,mode==="newBody"||mode==="alternateRefs"?alternative:mode==="newProse"?long:"");
+    assert.notEqual(snapshot.reportBodySource?.callId,"bad");
+    const old=await f.store.object<any>("delivery-version",oldId);assert.equal(old.body,first);assert.equal(old.reportBodySource.callId,"bad");
+  }finally{await f.close();}
+});
+
+// Source and attachment deliberately differ. A repair can reuse frozen output
+// bytes, but never treat an old attachment, same-name workspace file or old
+// verdict as fresh evidence.
+for(const mode of ["direct","omit","exact","explicitFiles","double","doubleCaveat","replaceFiles","emptyFiles","badArchive","badBytes","secretFile","staleFiles","newBodyFiles","caveatOnly","explicitCaveat","emptyCaveat","replaceCaveat","newEvidence","secretCaveat"] as const)
+test("frozen direct report material on host-gap repair: "+mode,{timeout:30000},async()=>{
+  const f=await fixture(),body="## 结论\r\n\r\n- 样本标为蓝色。\r\n",claim="样本标为蓝色。",quote="actual=blue",
+    originalFile="独立制作的附表。",replacement="新制作的附表。",limit="只核对蓝色样本；灰色样本未测。",replacementLimit="仅核对蓝色样本。";
+  let n=0,from=0,oldVersion="",oldBlob="",oldSample:any,oldBlobRow:any;
+  const hasFile=!["caveatOnly","explicitCaveat","emptyCaveat","replaceCaveat","newEvidence","secretCaveat"].includes(mode);
+  const gap=mode!=="direct", extra=["emptyFiles","badArchive","badBytes","secretFile","staleFiles","newBodyFiles","emptyCaveat","secretCaveat","double","doubleCaveat","newEvidence"].includes(mode);
+  const path=join(f.cwd,"measured.txt"),source=join(f.cwd,"reading.txt");
+  try{
+    const task=await f.add("读取本次量测结果并给出简短的独立说明"+(hasFile?"以及附表":""));
+    await writeFile(source,quote+"\n");await writeFile(path,originalFile);
+    f.engine.providers.chat=async(m,_s,rows)=>{
+      if(++n===1)return {...call("read","read",{path:source}),model:m.selection};
+      const obs=rows.find(r=>r.role==="tool"&&r.callId==="read")!;
+      const valid={summary:"已取得本次量测结果。",evidence:"依据 main#"+obs.seq+" 的本次记录。",coverage:[{id:"color",claim,ref:"main#"+obs.seq,evidence:quote}]};
+      if(n===2)return {...call("finish","task_complete",{...valid,...(gap&&{evidence:"依据不存在的 main#999999。"}),reportBody:body,
+        ...(hasFile&&{files:[path]}),caveats:[limit]}),model:m.selection,text:"这只是进度消息。"};
+      const t=(await f.employee.findTask(task.id))!;
+      const prior=rows.find(r=>r.role==="assistant"&&r.calls?.some(c=>c.id==="finish"))!;
+      assert.ok(prior.seq);from=prior.seq!;
+      if(n===3){
+        oldVersion=t.deliveryVersions!.at(-1)!.id;
+        oldSample=await f.store.object<any>("delivery-version",oldVersion);
+        assert.equal(oldSample.body,body);assert.match(oldSample.text,/灰色样本未测/);
+        if(hasFile){assert.equal(oldSample.files[0].name,"measured.txt");oldBlob=oldSample.files[0].blob;assert.equal(Buffer.from((await f.store.blobData(oldBlob))!.data).toString(),originalFile);}
+        if(["omit","exact","double","replaceFiles"].includes(mode))await writeFile(path,replacement);
+        if(mode==="badArchive")await f.store.save("delivery-version",oldVersion,{...oldSample,files:[{...oldSample.files[0],digest:"invalid"}]});
+        if(mode==="badBytes"){oldBlobRow=await f.store.one("SELECT data FROM blobs WHERE id=?",oldBlob);await f.store.run("UPDATE blobs SET data=? WHERE id=?",Buffer.alloc(Buffer.byteLength(originalFile),0x62),oldBlob);}
+        if(mode==="secretFile")f.engine.redactors.get(t.workSession!)!.add(originalFile);
+        if(mode==="secretCaveat")f.engine.redactors.get(t.workSession!)!.add(limit);
+        if(mode==="staleFiles")await f.employee.update(s=>{f.employee.task(s,task.id).text+="；要求使用最新口径。";});
+        if(mode==="newEvidence"){await writeFile(join(f.cwd,"additional.txt"),quote+"\nadditional=gray\n");return {...call("read-more","read",{path:join(f.cwd,"additional.txt")}),model:m.selection};}
+        return {...call("repair","task_complete",{...valid,
+          ...(mode==="exact"&&{deliverableRefs:[from]}),
+          ...((mode==="double"||mode==="doubleCaveat")&&{evidence:"依据不存在的 main#999998。"}),
+          ...(mode==="doubleCaveat"&&{caveats:[replacementLimit]}),
+          ...(["explicitFiles","replaceFiles"].includes(mode)&&{files:[path]}),
+          ...(mode==="emptyFiles"&&{files:[]}),
+          ...(mode==="newBodyFiles"&&{reportBody:"新的正文。"}),
+          ...(mode==="explicitCaveat"&&{caveats:[limit]}),
+          ...(mode==="emptyCaveat"&&{caveats:[]}),
+          ...(mode==="replaceCaveat"&&{caveats:[replacementLimit]})}),model:m.selection};
+      }
+      assert.equal(n,4,"不应继续重复调用:"+rows.find(r=>r.callId==="repair")?.text);
+      assert.ok(extra,"意外的第四轮："+rows.find(r=>r.callId==="repair")?.text);
+      if(mode==="double"||mode==="doubleCaveat"||mode==="newEvidence"){
+        if(mode==="doubleCaveat"){const latest=t.deliveryVersions!.at(-1)!;assert.notEqual(latest.id,oldVersion);assert.deepEqual((await f.store.object<any>("delivery-version",latest.id)).reportCaveats,[replacementLimit]);}
+        if(mode==="double"||mode==="doubleCaveat")assert.match(rows.find(r=>r.callId==="repair")!.text!,/999998/);
+        const fresh=mode==="newEvidence"?rows.find(r=>r.role==="tool"&&r.callId==="read-more")!:undefined;
+        return {...call("repair-final","task_complete",fresh?{...valid,evidence:"依据 main#"+fresh.seq+" 的本次记录。",coverage:[{id:"color",claim,ref:"main#"+fresh.seq,evidence:quote}]}:valid),model:m.selection};
+      }
+      const rejected=rows.find(r=>r.callId==="repair")!;
+      assert.ok(rejected);
+      assert.match(rejected.text!,mode==="secretFile"||mode==="secretCaveat"?/凭据/:mode==="badArchive"||mode==="badBytes"?/归档|附件/:mode==="emptyCaveat"?/限制|caveats|局限/:/附件|当前要求/);
+      if(mode==="badArchive")await f.store.save("delivery-version",oldVersion,oldSample);
+      if(mode==="badBytes")await f.store.run("UPDATE blobs SET data=? WHERE id=?",oldBlobRow.data,oldBlob);
+      if(mode==="secretFile")await writeFile(path,replacement);
+      return {...call("repair-final","task_complete",{...valid,reportBody:body,
+        ...(hasFile&&{files:[path]}),...(mode==="secretCaveat"?{caveats:[replacementLimit]}:{caveats:[limit]})}),model:m.selection};
+    };
+    const done=await f.run(task.id);
+    assert.equal(done.status,"done",done.waiting||done.result);assert.equal(n,gap?(extra?4:3):2);
+    const v=done.deliveryVersions!.at(-1)!,d=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);
+    assert.ok(d&&"body" in d);const snap=await f.store.object<any>("delivery-version",v.id);
+    assert.equal(d.body,body);assert.equal(d.hostReportCitations?.length,1);
+    assert.equal(done.deliveryQuality,"partial");assert.equal(done.deliveryReviewStatus,"host_partial");
+    assert.deepEqual(done.caveats,[["replaceCaveat","secretCaveat","doubleCaveat"].includes(mode)?replacementLimit:limit]);assert.deepEqual(snap.reportCaveats,done.caveats);
+    if(hasFile){
+      assert.equal(snap.files.length,1);assert.equal(snap.files[0].name,"measured.txt");
+      assert.equal(Buffer.from((await f.store.blobData(snap.files[0].blob))!.data).toString(),["replaceFiles","secretFile"].includes(mode)?replacement:originalFile);
+      if(["omit","exact","double"].includes(mode))assert.equal(snap.files[0].blob,oldBlob);
+    }
+    if(gap){const old=await f.store.object<any>("delivery-version",oldVersion);assert.equal(old.body,body);assert.match(old.text,/灰色样本未测/);}
+    const c=d.hostReportCitations![0];assert.equal(c.text,claim);
+    const proof=await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,"owner",async()=>true);
+    assert.ok(proof&&"result" in proof);assert.deepEqual(proof.reportCitationExcerpts,[{claimId:c.claimId,text:quote}]);
+    assert.equal(await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,"outsider",async()=>true),undefined);
   }finally{await f.close();}
 });

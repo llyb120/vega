@@ -138,6 +138,7 @@ export type ToolContext = {
   /** normal: user session; chat: employee chat; task: employee task (main or computer side). */
   kind: "normal" | "chat" | "task";
   asyncCoordinator?: boolean;
+  explicitReportBodyV1?: boolean;
   alignmentV1?: boolean;
   progressiveQueryV1?: boolean;
   /** Nova handoff checks are an isolated verification, not a user-facing task continuation. */
@@ -441,6 +442,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           ...(!ctx.novaVerification && { nextAction: str("可选：最值得让用户立即看到的下一步，通常不超过120字、单段（无需核算字数）。正文已有实际行动建议时须填入：谁做什么、推荐哪种做法及关键前提；无需后续则省略，不填“无”或泛泛的继续关注。除非用户明确要求查看内部过程，否则程序检查、覆盖率和证据过程不是用户的下一步；没有真实业务行动就省略。与本轮结论和正文一致，不虚构已安排执行的动作、承诺、选择、授权或凭据。需决定才能继续当前工作时先 task_ask_user，需授权时先 task_request_approval。不含固定标题；宿主会单列加粗下一步，不因普通篇幅截断或拒绝。", { minLength: 1, maxLength: DELIVERY_NEXT_ACTION_MAX }) }),
           chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），交付时可整体设定或微调并同步到该链全部节点", { minLength: 1, maxLength: 80 }),
           revision: revisionSpec(),
+          ...(ctx.explicitReportBodyV1 && ctx.asyncCoordinator && !ctx.novaVerification && {reportBody:str("可选：需要独立报告时直接在本次提交完整的 Markdown 正文，无需另发消息或凑长度。与 deliverableRefs、revision.edits、outlineReviewRetry 互斥；不将核查说明当正文。",{minLength:1})}),
           deliverableRefs: { type: "array", maxItems: 20, items: { type: "integer", minimum: 1 }, description: "可选；正文 assistant 消息编号（用回执 textRef 的值）；省略则选用尚未作为步骤产物交出的最新较长正文；仅无单独最终正文时传 []" },
           files: { type: "array", minItems: 1, maxItems: 16, items: str("交付文件绝对路径或当前任务 browser_video 返回的 video.url", { minLength: 1, maxLength: 4096 }), description: "可选：最终交付给用户下载的文件列表（如压缩包、表格、PDF/DOCX、构建包等二进制/非 Markdown 报告文件），系统保存快照并在聊天和任务详情提供下载；含站内截图的 Markdown 报告应直接写进最终回复正文或阶段 stepOutput.text，勿写成 .md 附件导致下载后裂图；接受工作区或云端个人目录/临时目录内普通文件，单个 ≤25MiB、合计 ≤64MiB，勿含凭据" },
           caveats: { type: "array", minItems: 1, maxItems: 12, items: str("未验证、受限或延后项说明，1–240 字", { minLength: 1, maxLength: 240 }), description: "可选：精简列出本次交付中未验证、受环境限制或延后处理的注意事项（非空时系统将标注本次交付为部分交付）" },
@@ -515,7 +517,7 @@ export function completionSummary(args: Obj): string | undefined {
 // Validate the public payload before asking a planner or a verifier. The actual
 // execution still checks the live tool definition and task permissions.
 export function completionInputError(args: Obj): string | undefined {
-  const ctx: ToolContext = { kind: "task", asyncCoordinator: true };
+  const ctx: ToolContext = { kind: "task", asyncCoordinator: true, explicitReportBodyV1: true };
   const { _after, _workKind, ...input } = args;
   const coverage=normalizeCompletionCoverage(input.coverage);
   if(coverage)input.coverage=coverage;else delete input.coverage;
@@ -663,7 +665,9 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
     case "task_relay_computer": return employee({ action: "relay", scene: "computer", text: a.handoff });
     case "task_complete": {
       if (a.evidence === undefined && a.outlineReviewRetry === undefined) throw new ArgumentError("参数 缺少必填字段 evidence（仅补交复核缺项时可省略）");
-      return employee(defined({ action: "complete", text: a.evidence, summary: completionSummary(a), chainTitle: a.chainTitle, deliverableRef: a.deliverableRefs, outlineReview: a.outlineReview, outlineReviewRetry: a.outlineReviewRetry, revision: a.revision, files: a.files, caveats: a.caveats, preview: a.preview,
+      if (a.reportBody !== undefined && (typeof a.reportBody !== "string" || !a.reportBody.trim() || a.deliverableRefs !== undefined || a.revision?.edits !== undefined || a.outlineReviewRetry !== undefined))
+        throw new ArgumentError("完整 reportBody 不能与 deliverableRefs、revision.edits 或 outlineReviewRetry 同时提交，且不能为空。");
+      return employee(defined({ action: "complete", ...(a.reportBody !== undefined && {reportBody:a.reportBody}), text: a.evidence, summary: completionSummary(a), chainTitle: a.chainTitle, deliverableRef: a.deliverableRefs, outlineReview: a.outlineReview, outlineReviewRetry: a.outlineReviewRetry, revision: a.revision, files: a.files, caveats: a.caveats, preview: a.preview,
         ...(ctx.asyncCoordinator&&!ctx.novaVerification&&!a.outlineReviewRetry&&{coverage:normalizeCompletionCoverage(a.coverage)}) }));
     }
     case "memory_search": return employee(defined({ action: "memory_search", query: a.query, status: a.status, memoryScene: a.memoryScene }));

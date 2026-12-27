@@ -1,6 +1,8 @@
 import {createApp,h,nextTick,vaporInteropPlugin,ref} from 'vue';
 import DeliveryVersions from '/web/src/DeliveryVersions.vue';
 import TaskDetail from '/web/src/TaskDetail.vue';
+import {frozenVersionDocument} from '/web/src/version-export.js';
+import {buildResultHtmlDocument} from '/web/src/html-preview.js';
 import '/web/src/style.css';
 import {version,detail,lines,sampleProof} from './report-reading-fixture.js';
 const qs=new URLSearchParams(location.search), mode=qs.get('mode'),requests=[];
@@ -61,5 +63,25 @@ app.mount('#fixture');const timeout=Date.now()+12000;
    container.querySelector('.result-preview').click();await settle();check(queue.length===1,'duplicated in-flight grant read');queue.shift().reject(Error('revoked'));await settle();
    check(resolved.length===1&&tabs.at(-1).closed,'denied body still published or popup not closed');
  }finally{HTMLAnchorElement.prototype.click=originalAnchor;window.open=originalOpen;HTMLFormElement.prototype.submit=originalSubmit;a2.unmount();}
+ // The same frozen sidecar goes through the real version reader and offline exporter.
+ const sent=['甲版记录：🟢 stable。','乙版记录：beta。'],refs=['1','2'].map(n=>'pr-'+n.repeat(64));
+ const unknown={...version.hostAcceptance,scope:'unknown',requiredCount:0,coverage:{...version.hostAcceptance.coverage,denominator:null},facts:refs.map((proofRef,i)=>({id:'obs'+i,state:'observed',proofRef}))};
+ const v3={...version,id:'ordered-mixed',hostAcceptance:unknown},listText='- '+sent[0]+'\r\n7) '+sent[1];
+ const cites=sent.map((text,i)=>({claimId:'r-'+String(i+1).repeat(64),text,surface:'list_item',proofRef:refs[i],citationState:i?'tool_output':'native_observation'}));
+ const dv={...v3,text:listText,body:'',hostReportCitations:cites},reads=[];
+ const listApi=async(p,m)=>{check(m==='GET','unexpected write');reads.push(p);
+   if(p.includes('/proof?'))return {result:'do not print',reportCitationExcerpts:cites.map((c,i)=>({claimId:c.claimId,text:'原始来源 '+(i+1)}))};
+   check(p.endsWith('/'+v3.id),'wrong exact version');return dv;};
+ const listApp=createApp({render:()=>h(DeliveryVersions,{employeeId:'sample',taskId:'list',versions:[v3],targetVersion:v3.id,api:listApi,title:'版本对比'})});
+ listApp.use(vaporInteropPlugin);listApp.mount('#fixture');await settle();
+ const listMarks=()=>[...document.querySelectorAll('.report-reading li > button[data-report-note]')];
+ for(let k=0;k<20&&listMarks().length<2;k++)await settle();
+ check(listMarks().length===2&&!reads.some(p=>p.includes('/proof?')),'expected two inline report-only refs without eager reads');
+ for(const [i,b] of listMarks().entries())check(b.textContent==='['+(i+1)+']'&&b.parentNode.textContent===sent[i]+b.textContent,'marker on wrong list item');
+ listMarks()[1].click();await settle();check(document.querySelector('.report-reading dialog blockquote')?.textContent==='原始来源 2','wrong exact report quote');
+ check(document.body.scrollWidth<=innerWidth+1,'list overflow');
+ const html=buildResultHtmlDocument(frozenVersionDocument(dv,v3)),offline=new DOMParser().parseFromString(html,'text/html');
+ check([...offline.querySelectorAll('li > sup > a')].map(a=>a.textContent+'='+a.hash).join(',')==='[1]=#vega-ref-1,[2]=#vega-ref-2'&&!!offline.querySelector('#vega-ref-2')&&!html.includes(refs[0])&&!html.includes('/proof?'),'incorrect static list anchors or leaked capabilities');
+ listApp.unmount();
  document.querySelector('#result').textContent='PASS';
 })().catch(e=>document.querySelector('#result').textContent=String(e.stack||e));

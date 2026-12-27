@@ -34,6 +34,22 @@ export class HostDeliveryGate {
   constructor(private store:Store, private session:Session, private signal:AbortSignal, private redact:Redactor) {}
   files(files:Parameters<typeof reviewFiles>[0]) { return reviewFiles(files,this.redact); }
   assertActive(){this.signal.throwIfAborted();}
+  /** A failed proposal is not authority to republish private or retired bytes. */
+  assertRepairBody(task:Task, seq:number, body:string) {
+    const s=this.session;
+    if(!s.explicitReportBodyV1 || !s.asyncCoordinator || s.phaseRole || s.phaseParent || s.relayComputer || s.novaChecks ||
+        s.id!==task.workSession || s.taskId!==task.id || s.employeeId!==task.employeeId ||
+        seq<=Math.max(s.checkpointSeq||0,task.cycleBoundarySeq||0) || this.redact.text(body)!==body)
+      throw Error("保存的正文已不适用于当前任务或含受保护内容，请另交不含凭据的当前正文。");
+  }
+  // Archived bytes and structured limits are not exempt from the live
+  // credential fence merely because the previous proposal stored them.
+  assertRepairMaterial(files:readonly {name:string;data:Buffer}[],caveats?:readonly string[]) {
+    this.assertActive();
+    if(caveats?.some(s=>this.redact.text(s)!==s)||files.some(f=>this.redact.text(f.name)!==f.name||
+        [...this.redact.values].some(secret=>secret&&f.data.includes(Buffer.from(secret)))))
+      throw Error("原稿归档附件或限制含有本轮凭据，请明确提交不含凭据的当前材料。");
+  }
   preflight(task:Task,rows:readonly Readonly<Message>[],delivery:HostDeliveryProposal,renderedReply?:string){
     return this.check(task,rows,delivery,renderedReply);
   }

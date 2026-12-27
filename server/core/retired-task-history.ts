@@ -237,7 +237,7 @@ export function filterRetiredRows(rows: readonly Readonly<Message>[], cut?: Sess
 export async function modelHistoryRows(store: Store, session: string) {
   const cut = await retiredContext(store, session);
   const raw = await store.sharedMessages(session);
-  return { rows: filterRetiredRows(raw.rows, cut), revision: raw.revision + ":" + (cut?.generation || "") };
+  return { rows: filterRetiredRows(raw.rows, cut), generation: cut?.generation, revision: raw.revision + ":" + (cut?.generation || "") };
 }
 
 export async function modelHistoryMessage(store: Store, session: string, seq: number) {

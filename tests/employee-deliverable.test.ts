@@ -316,3 +316,21 @@ test("coordinator keeps explicit and remapped bodies over later status notes, in
   assert.deepEqual(resolveDeliverable(rows, [7], step).texts, ["步骤报告"]);
   assert(resolveDeliverable(rows, [7], { ...step, sinceSeq: 7 }).error);
 });
+
+test("a report argument resolves only through the host's current turn identity and exact content",async()=>{
+  const {captureCompletionReport,resolveCompletionReport}=await import("../server/core/completion-report-source");
+  const s={id:"s",taskId:"t",employeeId:"e",asyncCoordinator:true,explicitReportBodyV1:true,ownerId:"o"} as any;
+  const t={id:"t",workSession:"s",employeeId:"e",status:"running",revision:3,runSeq:2,owner:{token:"a"}} as any;
+  const a={role:"assistant",model:"model",seq:8,at:88,text:"communication",calls:[{id:"x",name:"task_complete",arguments:{reportBody:"  新稿\r\n"}}]};
+  const src=captureCompletionReport(s,t,a,"g");assert.ok(src);assert.equal(resolveCompletionReport([a],t,src,"g"),"  新稿\r\n");
+  for(const mut of [{workSession:"alien"},{runSeq:3},{revision:4},{id:"other"},{owner:{token:"other"}},{cycleBoundarySeq:8}])
+    assert.equal(resolveCompletionReport([a],{...t,...mut},src,"g"),undefined);
+  for(const row of [{...a,calls:[{...a.calls[0],id:"y"}]},{...a,seq:7},{...a,calls:[{...a.calls[0],arguments:{reportBody:"另稿"}}]},{...a,role:"tool"},{...a,runtime:"dynamic" as const},{...a,privateResultRef:"id"}])
+    assert.equal(resolveCompletionReport([row],t,src,"g"),undefined);
+  assert.equal(resolveCompletionReport([a],t,src,"new-gen"),undefined);
+  for(const b of [{...a,calls:[...a.calls,...a.calls]},{...a,model:""},{...a,calls:[{...a.calls[0],arguments:{reportBody:" "}}]}])
+    assert.equal(captureCompletionReport(s,t,b,"g"),undefined);
+  assert.equal(captureCompletionReport({...s,novaChecks:["x"]},t,a,"g"),undefined);
+  for(const conflicting of [{deliverableRefs:[]},{deliverableRefs:[8]},{revision:{edits:[]}},{revision:{edits:[{old:"a",new:"b"}]}},{outlineReviewRetry:"actual-token"}])
+    assert.equal(captureCompletionReport(s,t,{...a,calls:[{...a.calls[0],arguments:{reportBody:"正文",...conflicting}}]},"g"),undefined);
+});

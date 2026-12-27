@@ -658,7 +658,9 @@ async function batchPublishesCodePlan(
       const summary = typeof c.arguments?.summary === "string" ? c.arguments.summary.trim() : "";
       const evidence = typeof c.arguments?.evidence === "string" ? c.arguments.evidence.trim() : "";
       if (summary && isCodeChangePlanText(summary)) return true;
-      const bodies = resolveCompletionBodies(await rows(), task, c.arguments?.deliverableRefs ?? c.arguments?.deliverableRef);
+      const bodies = typeof c.arguments?.reportBody === "string"
+        ? [c.arguments.reportBody]
+        : resolveCompletionBodies(await rows(), task, c.arguments?.deliverableRefs ?? c.arguments?.deliverableRef);
       if (bodies.some((b) => isCodeChangePlanText(b))) return true;
       const codeSignal = isCoding || hasCodeContext([summary, evidence, ...bodies].join("\n"));
       if (Array.isArray(c.arguments?.files) && c.arguments.files.some((p: unknown) => typeof p === "string" && isCodeChangePlanPath(p, codeSignal))) {

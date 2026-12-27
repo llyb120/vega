@@ -51,6 +51,9 @@ export type DeliveryVersion = {
 };
 type VersionFile = { name: string; size: number; digest: string; blob: string; bytesDigest?:string; verificationMedia?:VerificationMedia };
 type Snapshot = {
+  reportBodySource?: import("./completion-report-source").CompletionReportSource;
+  /** Structured author-supplied limits for this exact same-call report. */
+  reportCaveats?: string[];
   files?: VersionFile[];
   employee: string;
   task: string;
@@ -178,6 +181,8 @@ export async function restoreReviewRetry(store: Store, employee: string, task: T
 // Stage bytes outside the task transaction. Reuse only the preceding snapshot's
 // own blobs, and release new ones if validation fails or the write rolls back.
 export class VersionFiles {
+  reportBodySource?: Snapshot["reportBodySource"];
+  reportCaveats?: Snapshot["reportCaveats"];
   reportBody?: string;
   requestKey?: string;
   previewManifest?: Snapshot["preview"];
@@ -253,6 +258,9 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
   const last = task.deliveryVersions?.at(-1);
   const frame=reportFrame(employee,task,cut?.generation);
   const body=attachments?.reportBody ?? draftBody;
+  const reportBodySource=attachments?.reportBodySource;
+  const reportCaveats=reportBodySource?attachments?.reportCaveats:undefined;
+  if(reportBodySource && (typeof body!=="string" || reportBodySource.digest!==partialDigest(body)))throw Error("本次完整正文已变化，不能保存为该版本");
   // Facts are bound to the actual submitted report, not a chat summary or the
   // current live task body.  A new observation digest creates a new version.
   if((String(status)==="host_checked"||String(status)==="host_partial")&&!hostProof)throw Error("宿主校验版本缺少真实事实快照");
@@ -269,7 +277,8 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
     const prior = await store.object<Snapshot>(KIND, last.id);
     if (prior && (prior.hostProof?.acceptance.digest??null)===(hostProof?.acceptance.digest??null) &&
         (!hostProof || validHostProofSummary(prior.hostProof) && last.hostAcceptance?.digest===hostProof.acceptance.digest) &&
-        matches(prior, employee, task) && prior.session === session && prior.generation === cut?.generation && prior.frame===frame && prior.body===body &&
+        matches(prior, employee, task) && prior.session === session && prior.generation === cut?.generation && prior.frame===frame && prior.body===body && partialDigest(prior.reportBodySource??null)===partialDigest(reportBodySource??null) &&
+        partialDigest(prior.reportCaveats??null)===partialDigest(reportCaveats??null) &&
         (prior.text === text || (!retryProposal && sameReport && draftKey === prior.draftKey)) &&
         (!retryProposal || !prior.retryProposal || partialDigest(retryProposal) === partialDigest(prior.retryProposal)) &&
         (phaseReceiptAliases === undefined || partialDigest(prior.phaseReceiptAliases || []) === partialDigest(phaseReceiptAliases) ||
@@ -296,7 +305,7 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
   const version: DeliveryVersion = { ...(verificationVideos?.length&&{verificationVideos}), id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status, ...(body!==undefined&&{bodyChars:Array.from(body).length,revisionFamily:frame}), ...(skippedBySetting && { reviewSkipped: true }), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), ...(ownerOnly&&{ownerOnly}), ...(hostProof&&{hostAcceptance:hostProof.acceptance}) };
   await store.save(KIND, version.id, {
     employee, task: task.id, owner: deliveryOwnerBinding(task.owner?.token), group: task.group?.groupId,
-    session, generation: cut?.generation, frame, ...(body!==undefined&&{body}), ...(attachments?.requestKey&&{requestKey:attachments.requestKey}), ...(attachments?.previewManifest&&{preview:attachments.previewManifest}), ...(draftKey && { draftKey }), ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }), ...(hostProof&&{hostProof}), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), text, ...(attachments?.files.length && { files: attachments.files }),
+    session, generation: cut?.generation, frame, ...(reportBodySource&&{reportBodySource}), ...(reportCaveats&&{reportCaveats}), ...(body!==undefined&&{body}), ...(attachments?.requestKey&&{requestKey:attachments.requestKey}), ...(attachments?.previewManifest&&{preview:attachments.previewManifest}), ...(draftKey && { draftKey }), ...(missing?.length && { missing }), ...(retryProposal && { retryProposal }), ...(hostProof&&{hostProof}), ...(phaseReceiptAliases?.length&&{phaseReceiptAliases}), text, ...(attachments?.files.length && { files: attachments.files }),
   } satisfies Snapshot);
   if (attachments?.files.length) store.afterCommit(() => attachments.committed());
   (task.deliveryVersions ??= []).push(version);

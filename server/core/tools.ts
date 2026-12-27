@@ -606,6 +606,7 @@ export class Tools {
   hostDeliveryGate?: HostDeliveryGate;
   /** Frozen at the start of the current completion batch, before the coding gate. */
   deliveryAttemptId?: string;
+  completionReportSource?: import("./completion-report-source").CompletionReportSource;
   alignmentRevision?: number;
   queryFrameKey?: string;
   batchYield?: BatchYieldCoordinator;
@@ -939,6 +940,7 @@ export class Tools {
     return {
       kind: "task",
       ...(this.session.asyncCoordinator && { asyncCoordinator: true }),
+      ...(this.session.explicitReportBodyV1 && { explicitReportBodyV1: true }),
       ...(supportsProgressiveQuery(this.session) && { progressiveQueryV1: true }),
       ...(this.session.novaChecks && { novaVerification: true }),
       taskId: this.session.taskId,
@@ -1094,6 +1096,7 @@ export class Tools {
       ...(this.rsiMode === "scan" && {rsiScan:true}),
       kind: (this.session.taskId ? "task" : this.session.employeeId ? "chat" : "normal") as ToolContext["kind"], computer: isolatedComputer,
       ...(this.session.asyncCoordinator && { asyncCoordinator: true }),
+      ...(this.session.explicitReportBodyV1 && { explicitReportBodyV1: true }),
       ...(supportsAlignment(this.session) && { alignmentV1: true }),
       ...(supportsProgressiveQuery(this.session) && { progressiveQueryV1: true }),
       ...(this.session.novaChecks && { novaVerification: true }),
@@ -3215,7 +3218,9 @@ export class Tools {
       for (const guard of [this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()])
         assert(!guard || guard.text(raw) === raw, "禁止将凭据或私密信息写入需求理解");
     }
-    this.refuseSecrets(tool, { text: a.text, sharedStep: a.sharedStep, association:a.association, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, revision:a.revision, assist: a.assist }, publicArgs);
+    this.refuseSecrets(tool, { text: a.text, reportBody:a.reportBody, sharedStep: a.sharedStep, association:a.association, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, revision:a.revision, assist: a.assist }, publicArgs);
+    if(a.reportBody!==undefined)assert(tool==="task_complete" && this.session.explicitReportBodyV1 && this.session.asyncCoordinator && !this.session.novaChecks && !!hostCallId &&
+      this.completionReportSource?.callId===hostCallId && this.completionReportSource.seq===Number(this.deliveryAttemptId),"本次完整正文未绑定到当前任务的收尾调用，未交付。");
     const employee = await this.engine.employeeFor(this.session);
     const source = this.session.employeeId && !this.session.taskId
       ? await latestUserInput(this.engine.store, this.session.id, !!await retiredContext(this.engine.store, this.session.id))
@@ -3745,6 +3750,7 @@ export class Tools {
         ...(artifactSourceIds.length ? { artifactSourceIds } : {}),
         auditSource: execOrigin,
         ...(this.hostDeliveryGate ? { hostDeliveryGate: this.hostDeliveryGate } : {}),
+        ...(a.reportBody!==undefined && {completionReportSource:this.completionReportSource}),
         ...(a.action === "complete" && this.deliveryAttemptId !== undefined && { deliveryAttemptId:this.deliveryAttemptId }),
         ...(a.alignment && { alignmentRevision: this.alignmentRevision }),
         ...(querySource && { querySource }),

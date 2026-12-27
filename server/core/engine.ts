@@ -1,3 +1,4 @@
+import { captureCompletionReport } from "./completion-report-source";
 import { modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { activeAdaptiveQuery, AdaptiveQueryHints, ADAPTIVE_START, type AdaptiveScope, queryGoal, activeProgressiveQuery, supportsProgressiveQuery, queryAuthority, queryNotice, queryEffort, queryFrame, QUERY_SOFT_CHECK } from "./progressive-query";
 import { discoverAndRefreshProviderNames } from "./provider-name-refresh";
@@ -18,7 +19,7 @@ import { renderModelText, usesModelText as sessionUsesModelText } from "./model-
 import { TaskAdvisors, MissingAdviserConfiguration, adviserModels, type AdvisorRole } from "./task-advisors";
 import { CodingAdviserGate, codingAdviserScope, hasCodingDesign, savedCodingDesign } from "./coding-adviser-gate";
 import { MAIN_OWNS_CODING, AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES } from "./async-coordinator";
-import { completionAssociationFrame, completionCitationCandidate, COMPLETION_SOURCE_HINT } from "./completion-association-hint";
+import { completionAssociationFrame, completionCitationCandidate, COMPLETION_SOURCE_HINT, EXPLICIT_REPORT_SOURCE_HINT } from "./completion-association-hint";
 import { COMPLETION_ASSOCIATION_GUIDE } from "./coverage-submission";
 import { AbortableSlotQueue } from "./slot-queue";
 import { cloudFor, cloudEnabled } from "./cloud";
@@ -3851,7 +3852,7 @@ export class Engine {
         const tail = canonicalView.at(-1);
         const citationHint = pendingCitationBoundary && pendingCitationBoundary.frame===citationFrame &&
           tail?.role==="tool" && tail.seq===pendingCitationBoundary.receiptSeq
-          ? {...pendingCitationBoundary,text:COMPLETION_SOURCE_HINT} : undefined;
+          ? {...pendingCitationBoundary,text:session.explicitReportBodyV1 ? EXPLICIT_REPORT_SOURCE_HINT : COMPLETION_SOURCE_HINT} : undefined;
         pendingCitationBoundary=undefined;
         const combinedPhaseNotice = [phaseNotice, alignmentHint, activeBgNotice, queryHint].filter(Boolean).join("\n");
         let initialCanonicalView: Message[] | undefined = canonicalView;
@@ -4494,6 +4495,7 @@ export class Engine {
         }
         const settled = new Set<number>(), calls = reply.calls;
         // Retry identity is host-owned; no frozen review mode can reactivate an auditor.
+        tools.completionReportSource=captureCompletionReport(session,assigned,savedReply,historyGeneration);
         tools.deliveryAttemptId = calls.some(c=>c.name==="task_complete") ? String(savedReply.seq) : undefined;
         // Refresh the plan/understanding on the next turn without loading the task for unrelated tool calls.
         if (session.alignmentV1 && calls.some(c => c.name === "task_progress" || c.name === "task_ask_user") ||
@@ -4509,8 +4511,9 @@ export class Engine {
           try {
             if (eligible.length) gate = await codingGate.before(assigned, eligible, control.signal,
               !!(coordinator?.busy || coordinator?.unanswered.length || hasPendingBash(key)), async (task, call) => {
-                if (worker && tools?.hostDeliveryGate && calls.length === 1 && call.name === "task_complete")
-                  finishReport = await worker.beginCodingReport(task, call.arguments, tools.hostDeliveryGate);
+                if (worker && tools?.hostDeliveryGate && calls.length === 1 && call.name === "task_complete" &&
+                    (call.arguments.reportBody===undefined || JSON.stringify(redact.value(call.arguments))===JSON.stringify(call.arguments)))
+                  finishReport = await worker.beginCodingReport(task,call.arguments,tools.hostDeliveryGate,tools.completionReportSource);
               });
           } finally {
             await finishReport?.(gate);
