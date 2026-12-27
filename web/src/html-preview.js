@@ -1,4 +1,5 @@
-import { renderMarkdown } from "./markdown.js";
+import { renderMarkdown,plainReportStatementUnits,exactReportStatementUnit,richReportStatementUnits,findRichReportStatement } from "./markdown.js";
+import { validReportCitationGap,isRichReportStatementSurface,reportCitationGapLabels } from "../../shared/host-delivery-proof";
 import { visibleShortQuoteReader } from "./report-reading.js";
 import { canPreviewHtml, getPreviewCsrf } from "./export-meta.js";
 
@@ -245,9 +246,19 @@ export function buildResultHtmlDocument({ title, request, markdown, origin, imag
   // uploaded HTML. A legacy/non-versioned result has no implied evidence.
   const notice=referenceNotice||(String(markdown||"").trim()?"本预览未留存可显示的结论级依据，报告所列来源未核实。":"");
   const refs = reading?.sources?.length ? '<section aria-label="参考依据"><h2>参考依据</h2>'+(referenceNotice?'<p>'+escapeXml(referenceNotice)+'</p>':'')+'<p>“报告原句”是报告中的原句，不是来源引文。“本版原文短引”仅节录本版正文已显示的对应内容，不新增原始记录。编号标明对应记录；据此作出的推断未经独立验证。导出文件不含受限原始记录。</p><ol>'+reading.sources.map(s=>{const quote=quoteFromReport(s.quote);return '<li id="vega-ref-'+Number(s.n)+'" value="'+Number(s.n)+'">'+(s.text?'<b>'+(s.surface==='table_row'?'表格整行（含表头）：':'报告原句：')+'</b>'+escapeXml(s.text)+'<br>':'')+'出处类型：'+escapeXml(s.kind)+'。<br>'+(quote?'<b>本版原文短引：</b><blockquote>'+escapeXml(quote)+'</blockquote>':'本版未显示可核对的短引（未独立核实）。<br>')+'<b>核验限制：</b>'+escapeXml(s.limit)+'</li>'}).join("")+'</ol></section>' : notice?'<section aria-label="参考依据"><p>'+escapeXml(notice)+'</p></section>':'';
+  const gapList=[];
+  let gapUnits,richGapUnits;
+  for(const g of (Array.isArray(reading?.unverified)?reading.unverified:[]).slice(0,64)){
+    if(!validReportCitationGap(g))continue;
+    const text=String(markdown||""),at=text.indexOf(g.text);
+    const visible=isRichReportStatementSurface(g.surface)?findRichReportStatement(richGapUnits??=richReportStatementUnits(text),g.text,g.raw,g.surface):
+      at>=0&&text.indexOf(g.text,at+1)<0&&exactReportStatementUnit(gapUnits??=plainReportStatementUnits(text),at,g.text)?.surface===g.surface;
+    if(visible)gapList.push(g);
+  }
+  const unresolved=gapList.length?'<details class="report-source-gaps" aria-label="未找到可追溯依据"><summary>未找到可追溯依据 · '+gapList.length+' 条</summary><p>仅列报告已明确提交但本版未找到依据的结论，不代表结论错误，也不计入需求覆盖率。</p><ol>'+gapList.map(g=>'<li>'+escapeXml(g.text)+'<br><small>'+escapeXml(reportCitationGapLabels[g.reason])+'</small></li>').join("")+'</ol></details>':"";
   const supplement=appendix?'<section class="delivery-appendix" aria-label="交付补充说明">'+exportBody(appendix,images,base,archiveBase,Boolean(relativeArchives),true)+'</section>':"";
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${heading}</title><style>${PRINT_CSS}</style></head>` +
-    `<body><h1 class="doc-title">${heading}</h1>${asked}<main class="markdown-body">${exportBody(markdown, images, base, archiveBase, Boolean(relativeArchives), true, reading)}${supplement}${refs}</main><script>${LIGHTBOX_SCRIPT}</script></body></html>`;
+    `<body><h1 class="doc-title">${heading}</h1>${asked}<main class="markdown-body">${exportBody(markdown, images, base, archiveBase, Boolean(relativeArchives), true, reading)}${supplement}${refs}${unresolved}</main><script>${LIGHTBOX_SCRIPT}</script></body></html>`;
 }
 
 export function submitHtmlPreviewForm(fields, { action = "/api/previews/html", target = "_blank", ownerDocument = document } = {}) {

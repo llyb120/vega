@@ -183,7 +183,7 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
             </div>
             <pre v-else-if="result.text" class="draft-body draft-raw">{{ result.text }}</pre>
             <p v-else class="notice">本版正文为空。</p>
-            <HostAcceptancePanel compact :acceptance="result.hostAcceptance" :causal-index="result.hostCausalIndex" :coverage-issues="result.hostCoverageIssues" :requirement-sources="result.hostRequirementSources" :requirement-claims="result.hostRequirementClaims" :requirement-assertions="result.hostRequirementAssertions" :report-citations="result.hostReportCitations" version-detail :version-id="row.version.id" :employee-id="employeeId" :task-id="taskId" :group-id="groupId" :api="api" />
+            <HostAcceptancePanel compact :acceptance="result.hostAcceptance" :causal-index="result.hostCausalIndex" :coverage-issues="result.hostCoverageIssues" :requirement-sources="result.hostRequirementSources" :requirement-claims="result.hostRequirementClaims" :requirement-assertions="result.hostRequirementAssertions" :report-citations="result.hostReportCitations" :report-citation-gaps="result.hostReportCitationGaps" version-detail :version-id="row.version.id" :employee-id="employeeId" :task-id="taskId" :group-id="groupId" :api="api" />
             <details v-if="result.missing?.length" class="review-gaps" open>
               <summary>待核查 {{ result.missing.length }} 项</summary>
               <ol><li v-for="(gap, i) in result.missing" :key="i">{{ gap }}</li></ol>

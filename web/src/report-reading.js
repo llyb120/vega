@@ -1,6 +1,6 @@
 // Read-only publication projection. Only an exact version response may supply citations.
 // No tool ordering, fuzzy matching, source discovery or semantic adjudication here.
-import {isReportStatementSurface,isRichReportStatementSurface,reportCitationSourceAllowed} from "../../shared/host-delivery-proof";
+import {isReportStatementSurface,isRichReportStatementSurface,reportCitationSourceAllowed,reportCitationScopeAllowed,validReportCitationGap,reportCitationGapLabels} from "../../shared/host-delivery-proof";
 import {exactReportStatementUnit,plainReportStatementUnits,richReportStatementUnits,findRichReportStatement,renderMarkdown} from "./markdown.js";
 import {looksLikePrivateOrCredential} from "./report-source-safety.js";
 import {hostCoverageDisplay,hostDeliveryIssues} from "./host-coverage-display.js";
@@ -40,6 +40,10 @@ export function reportReadingModel(version,id) {
       rows.push({key:c.claimId,claim:c.text,surface:c.surface,raw:c.raw,linked:true,ref:{...c,reportCitation:true},quote:c.evidenceText,premises:[]});
     }
   }
+  if(reportCitationScopeAllowed(s,true))for(const g of (Array.isArray(version.hostReportCitationGaps)?version.hostReportCitationGaps:[]).slice(0,64)){
+    if(!validReportCitationGap(g))continue;
+    rows.push({key:g.claimId,claim:g.text,surface:g.surface,raw:g.raw,linked:false,premises:[],unverified:g.reason});
+  }
   if(!rows.length)return;
   const units=plainReportStatementUnits(body,{legacyListItems:true}), entries=[],keys=new Map(),places=new Map();
   let rich;
@@ -78,6 +82,9 @@ export function reportReadingModel(version,id) {
   }
   for(const e of clean){
     const row=e.row,prem=row.premises||[];
+    if(row.unverified){
+      items.push({start:e.start,text:e.text,surface:e.surface,...(e.raw&&{raw:e.raw}),bases:[],unverified:row.unverified,claimId:row.key,gap:reportCitationGapLabels[row.unverified]});continue;
+    }
     const bases=prem.map(r=>keys.get(r.key));
     const derived=!e.note&&bases.length>0&&bases.every(p=>p?.note&&!p.row.stale&&!p.invalid)&&new Set(bases).size===bases.length;
     const gap=!e.note&&!derived&&(!row.linked||row.basedOn?.length||e.invalid);
@@ -94,7 +101,7 @@ export function readingView(model,text) {
   if(!model||typeof text!=="string"||!text)return;
   const body=model.body,base=body===text?0:unique(body,text);
   if(base<0||base&& !/[\r\n]/.test(body[base-1])||base+text.length<body.length&&!/[\r\n]/.test(body[base+text.length]))return;
-  const units=plainReportStatementUnits(text,{legacyListItems:true}),items=[],marks=new Map(),sources=new Map();
+  const units=plainReportStatementUnits(text,{legacyListItems:true}),items=[],unverified=[],marks=new Map(),sources=new Map();
   let rich=body===text?model.richUnits:undefined;
   const visibleShortQuote=visibleShortQuoteReader(text);
   const source=(note,idx,claim,surface)=>({n:note.n,kind:note.kind,limit:note.limit,idx,text:claim,surface,quote:visibleShortQuote(note.quote)});
@@ -102,6 +109,9 @@ export function readingView(model,text) {
     const isRich=isRichReportStatementSurface(i.surface),at=i.start-base;
     const u=isRich?findRichReportStatement(rich??=richReportStatementUnits(text),i.text,i.raw,i.surface):exactReportStatementUnit(units,at,i.text);
     if(!u||u.surface!==i.surface||isRich&&u.start!==at||text.slice(at,at+u.chars)!==(isRich?i.raw:i.text))continue;
+    if(i.unverified){
+      unverified.push({claimId:i.claimId,text:i.text,surface:i.surface,...(i.raw&&{raw:i.raw}),reason:i.unverified});continue;
+    }
     // Include a derivation only if all premises are verifiable in this same frozen version;
     // they need not all be in this particular excerpt.
     const idx=items.length;items.push(i);
@@ -110,7 +120,7 @@ export function readingView(model,text) {
     if(i.note&&!sources.has(i.note.n))sources.set(i.note.n,source(i.note,idx,i.text,i.surface));
     for(const b of i.bases)if(!sources.has(b.note.n))sources.set(b.note.n,source(b.note,idx,b.text));
   }
-  return items.length?{items,marks,sources:[...sources.values()].sort((a,b)=>a.n-b.n)}:undefined;
+  return items.length||unverified.length?{items,marks,sources:[...sources.values()].sort((a,b)=>a.n-b.n),...(unverified.length&&{unverified})}:undefined;
 }
 
 // A matter can contain several executions publishing the very same words.
@@ -139,7 +149,8 @@ export function staticReading(model,text){
     if(offset<0||offset&&!/[\r\n]/.test(text[offset-1])||offset+model.body.length<text.length&&!/[\r\n]/.test(text[offset+model.body.length]))return;
     v=readingView({body:text,items:model.items.filter(i=>unique(text,i.raw||i.text)===i.start+offset).map(i=>({...i,start:i.start+offset}))},text);
   }
-  if(v)return {marks:v.marks,sources:v.sources.map(({n,kind,limit,text:claim,quote,surface})=>({n,kind,limit,surface,text:text.includes(claim)||v.items.some(i=>i.raw&&i.text===claim)?claim:"",...(quote?{quote}:{})}))};
+  if(v)return {marks:v.marks,sources:v.sources.map(({n,kind,limit,text:claim,quote,surface})=>({n,kind,limit,surface,text:text.includes(claim)||v.items.some(i=>i.raw&&i.text===claim)?claim:"",...(quote?{quote}:{})})),
+    ...(v.unverified?.length&&{unverified:v.unverified})};
 }
 
 // Display only the saved bounded count; do not print unsupported input or

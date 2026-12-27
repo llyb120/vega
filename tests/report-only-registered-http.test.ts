@@ -58,6 +58,12 @@ test("registered report extra citations keep fixed coverage, exact raw access an
  const quotes=["基础套餐价格为 8 元/月。","日配额为 4 次。","邮件通知：支持。","发票：结算完成后生成。","坏引用：原文不存在。","重复一：额外条件。","重复二：额外条件。","重复结论：原文有记录。","命名错误：原文有记录。"];
  const claims=[...quotes];claims[3]="发票在结算完成后生成。";
  const foreignQuote="外部事项独立确认。";
+ const noSource="高峰每次等待时间为十分钟。",notConfirmed="移动端同样支持离线开票。";
+ const expectedGaps=[
+  [claims[4],"unmatched"],[foreignQuote,"unmatched"],["不存在的回执。","unmatched"],
+  [claims[5],"ambiguous"],[claims[6],"ambiguous"],[claims[7],"ambiguous"],
+  [noSource,"no_source"],[notConfirmed,"not_confirmed"]
+ ];
  await writeFile(path,quotes.join("\n"));await writeFile(foreignPath,foreignQuote);
  const foreignId=await add(other,"读取外部事项记录");let foreignTurns=0;
  engine.providers.chat=async()=>++foreignTurns===1?call("other-read","read",{path:foreignPath}):call("other-done","task_complete",{summary:foreignQuote,evidence:"读取独立原文",deliverableRefs:[]});
@@ -86,8 +92,12 @@ test("registered report extra citations keep fixed coverage, exact raw access an
     {id:"report:duplicate-a",claim:claims[7],ref,evidence:quotes[7]},
     {id:"report:duplicate-b",claim:claims[7],ref,evidence:quotes[7]},
     {id:"report:bad/id",claim:claims[8],ref,evidence:quotes[8]},
+    {id:"report:no-source",claim:noSource},
+    {id:"report:unconfirmed",claim:notConfirmed,ref,evidence:quotes[2],outcome:"unconfirmed"},
+    {id:"report:not-published",claim:"PRIVATE_UNPUBLISHED_ASSERTION_MARKER"}
+
   ];
-  const body=[...new Set(entries.map(x=>x.claim))].join("\n\n");
+  const body=[...new Set(entries.filter(x=>x.id!=="report:not-published").map(x=>x.claim))].join("\n\n");
   return {...call("done","task_complete",{summary:"套餐核对报告",reportBody:body,evidence:"读取原始方案说明",coverage:entries}),model:model.selection};
  };
  const done=await run(employee,id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(turns,2);
@@ -145,26 +155,68 @@ test("registered report extra citations keep fixed coverage, exact raw access an
   (async()=>{const r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:'report-owner',password:${JSON.stringify(password)}})});check(r.ok,'login');
    const d=await api(path,'GET'), reader=createApp({render:()=>h(ReportReading,{text:d.text,detail:d,api,...props})});
    reader.use(vaporInteropPlugin);reader.mount('#fixture');
-   const panel=createApp({render:()=>h(HostAcceptancePanel,{acceptance:d.hostAcceptance,versionDetail:true,requirementSources:d.hostRequirementSources,requirementClaims:d.hostRequirementClaims,requirementAssertions:d.hostRequirementAssertions,reportCitations:d.hostReportCitations,api,...props})});
+   const panel=createApp({render:()=>h(HostAcceptancePanel,{acceptance:d.hostAcceptance,versionDetail:true,requirementSources:d.hostRequirementSources,requirementClaims:d.hostRequirementClaims,requirementAssertions:d.hostRequirementAssertions,reportCitations:d.hostReportCitations,reportCitationGaps:d.hostReportCitationGaps,api,...props})});
    panel.use(vaporInteropPlugin);panel.mount('#acceptance');
    const marks=()=>[...document.querySelectorAll('.report-reading button[data-report-note]')];
    await wait(()=>marks().length>=4);
    check(marks().length===4,'extra or missing references');check(gets.length===1,'unasked raw evidence');
    const expected=${JSON.stringify(claims.slice(0,4))};for(const[i,b]of marks().entries())check(b.parentElement.textContent.includes(expected[i])&&b.textContent==='['+(i+1)+']','wrong statement association');
    check(document.querySelector('#acceptance').innerText.includes('不计入已登记'),'supplementary scope not clear');
+   const gaps=document.querySelector('#fixture .report-source-gaps'),panelGaps=document.querySelector('#acceptance .report-source-gaps');
+   check(gaps&&panelGaps,'missing explicit unresolved report statements');
+   check(!gaps.open&&!panelGaps.open,'auxiliary details should be collapsed by default');
+   check(gaps.querySelector('summary').textContent.includes('8')&&gaps.querySelector('summary').textContent.includes('未找到可追溯依据'),'unresolved count not visible');
+   gaps.querySelector('summary').click();await nextTick();check(gaps.open,'unresolved list does not open');
+   const gapExpected=${JSON.stringify(expectedGaps.map(([text])=>text))};
+   const gapRows=[...gaps.querySelectorAll('li')];
+   check(gapRows.length===gapExpected.length&&gapExpected.every((text,i)=>gapRows[i].innerText.includes(text)),'unresolved exact report statements omitted or misbound');
+   check(!gaps.innerText.includes('PRIVATE_UNPUBLISHED_ASSERTION_MARKER')&&!gaps.innerText.includes('错误需求关联')&&!gaps.innerText.includes('命名错误'),'unpublished or invalid namespace shown');
+   check(gets.length===1,'unrequested evidence read for unresolved statement');
+
    marks()[3].click();await wait(()=>document.querySelector('.report-reading dialog blockquote'));
    check(document.querySelector('.report-reading dialog blockquote').textContent===${JSON.stringify(quotes[3])},'wrong original quote');
    check(document.body.scrollWidth<=innerWidth+1,'horizontal overflow');
    check(gets.length===2&&gets[1].startsWith(path+'/proof?'),'wrong version read');
    document.querySelector('.reading-close').click();await nextTick();
+   if(location.search.includes('gaps=1'))gaps.scrollIntoView({block:'start'});
    document.querySelector('#result').textContent='PASS';
   })().catch(e=>document.querySelector('#result').textContent=String(e.stack||e));`);
   const base=origin+"/"+dir.slice(root.length+1)+"/index.html";
   const shots=process.env.VEGA_REPORT_EXTRA_SHOTS;
   if(shots)await mkdir(shots,{recursive:true});
   for(const w of [390,1280]){
-   const result=await browserFixtureResult(process.env.VEGA_CHROME_PATH||"chromium",base,join(dir,"chrome-"+w),{width:w,height:844,timeoutMs:25000,...(shots&&{screenshot:resolve(shots,w+"-report.png")})});
+   const result=await browserFixtureResult(process.env.VEGA_CHROME_PATH||"chromium",base+(shots?"?gaps=1":""),join(dir,"chrome-"+w),{width:w,height:844,timeoutMs:25000,...(shots&&{screenshot:resolve(shots,w+"-report.png")})});
    assert.equal(result,"PASS",w+"px");
   }
  }
+ // Only explicitly submitted namespaced declarations located in the exact
+ // immutable report can appear; missing/foreign/raw metadata never grants proof.
+ const reportGaps=detail.hostReportCitationGaps||[];
+ assert.deepEqual(reportGaps.map((c:any)=>[c.text,c.reason]),expectedGaps);
+ assert(reportGaps.every((c:any)=>!c.proofRef&&!c.evidenceText&&!c.ref));
+ assert.deepEqual(view?.unverified?.map((c:any)=>[c.text,c.reason]),expectedGaps);
+ const unresolvedSection=html.match(/<details[^>]*aria-label="未找到可追溯依据"[^>]*>[\s\S]*?<\/details>/)?.[0];
+ assert(unresolvedSection,"static export missing preserved unresolved conclusions");
+ for(const [text] of expectedGaps)assert(unresolvedSection.includes(text));
+ assert(!unresolvedSection.includes("PRIVATE_UNPUBLISHED_ASSERTION_MARKER")&&!unresolvedSection.includes("main#")&&!unresolvedSection.includes(unrelated.workSession!));
+ assert.equal(newer.hostReportCitationGaps,undefined);
+ assert.deepEqual((await get(versionPath)).hostReportCitationGaps,reportGaps);
+ const {projectHostReportCitationGaps}=await import("../server/core/host-proof");
+ assert.equal(projectHostReportCitationGaps(proof,detail.body+"不同正文",detail.text),undefined);
+ const bad=structuredClone(proof);bad.reportCitationGaps![0].reason="no_source";
+ assert(!validHostProofSummary(bad),"unresolved scope/reason must be frozen in the same exact version signature");
+ // Independent ordinary report, no registered denominator and no raw
+ // evidence. Only explicit namespaced complete authored statements appear.
+ const ordinaryId=await add(employee,"帮我整理一些一般说明");
+ const ordinaryClaim="备用线路可在十分钟内恢复。",ordinaryLegacy="旧自由编号没有出处。",ordinaryText=[ordinaryClaim,"普通说明仅供参考。",ordinaryLegacy].join("\n\n");
+ let ordinaryTurns=0;
+ engine.providers.chat=async()=>{ordinaryTurns++;return call("ordinary-done","task_complete",{summary:ordinaryText,evidence:"尚无可确认的实际记录。",deliverableRefs:[],
+  coverage:[{id:"report:recovery",claim:ordinaryClaim},{id:"legacy-free",claim:ordinaryLegacy}]})};
+ const ordinary=await run(employee,ordinaryId);assert.equal(ordinary.status,"done");assert.equal(ordinaryTurns,1);
+ const ordinaryVersion=ordinary.deliveryVersions!.at(-1)!;
+ const ordinaryDetail=await get("/employees/"+a.id+"/tasks/"+ordinaryId+"/delivery-versions/"+ordinaryVersion.id);
+ assert.equal(ordinaryDetail.hostAcceptance.scope,"unknown");assert.equal(ordinaryDetail.hostAcceptance.coverage.denominator,null);assert.equal(ordinaryDetail.hostReportCitations,undefined);
+ assert.deepEqual(ordinaryDetail.hostReportCitationGaps?.map((g:any)=>[g.text,g.reason]),[[ordinaryClaim,"no_source"]]);
+ const ordinaryHtml=buildResultHtmlDocument(frozenVersionDocument(ordinaryDetail,ordinaryVersion));
+ assert(ordinaryHtml.includes('aria-label="未找到可追溯依据"')&&!ordinaryHtml.includes('id="vega-ref-'));
 });
