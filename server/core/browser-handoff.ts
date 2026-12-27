@@ -49,6 +49,19 @@ export function browserOrigins(value: unknown): string[] {
 
 const unwrap = (value: any) => value?.result ?? value ?? {};const originOf = (url: unknown) => { try { return new URL(String(url)).origin; } catch { return ""; } };
 const httpTab = (tabs: Obj[]) => (tabs || []).filter((tab) => /^https?:/i.test(String(tab?.url || "")));
+// Only the admitted private default store may operate without a usable tab.
+// With an existing tab retain its exact negotiated context, including private
+// browsing, rather than silently substituting the browser-level default store.
+function tablessCookieStore(chrome: Chrome) {
+  const bridge=chrome.bridge;
+  return bridge.privateInstance && bridge.requireTabAdmission ? bridge.privateBrowserCookies : undefined;
+}
+const authorizedHosts=(origins:string[])=>browserOrigins(origins).map(origin=>new URL(origin).hostname);
+function authorizedCookie(cookie:Obj,hosts:string[]){
+  const domain=String(cookie.domain||"").replace(/^\./,"");
+  return !!domain&&hosts.some(host=>host===domain||host.endsWith("."+domain));
+}
+
 
 /** Cookies and storages of the authorised origins currently open in this browser. */
 export async function captureBrowser(chrome: Chrome, origins: string[], signal: AbortSignal): Promise<BrowserState> {
@@ -65,7 +78,8 @@ export async function captureBrowser(chrome: Chrome, origins: string[], signal: 
   }
   const open = httpTab(tabs || []).filter((tab) => allowed.has(originOf(tab.url))).slice(0, MAX_PAGES);
   const control = open[0] || httpTab(tabs || [])[0] || (tabs || []).find((tab: Obj) => tab.url === "about:blank");
-  if (!control) throw Error("浏览器没有可读取 Cookie 的页签");
+  const rootStore=control?undefined:tablessCookieStore(chrome);
+  if (!control&&!rootStore) throw Error("浏览器没有可读取 Cookie 的页签");
   const openOrigins = [...new Set(open.map((tab) => originOf(tab.url)))].sort();
   const missingOrigins = [...allowed].filter((site) => !openOrigins.includes(site)).sort();
   let incomplete = missingOrigins.length > 0;
@@ -91,8 +105,8 @@ export async function captureBrowser(chrome: Chrome, origins: string[], signal: 
   // Network.getAllCookies returns the browser profile's cookie jar once; no need to repeat per tab.
   const cookies: Obj[] = [];
   const seen = new Set<string>();
-  const allowedHosts = [...allowed].map((origin) => new URL(origin).hostname);
-  const raw = unwrap(await chrome.cdp(control.tag, "Network.getAllCookies", {}, undefined, signal));
+  const allowedHosts = authorizedHosts([...allowed]);
+  const raw = control?unwrap(await chrome.cdp(control.tag, "Network.getAllCookies", {}, undefined, signal)):await rootStore!.execute("cookies_export",{},signal);
   assert(Array.isArray(raw.cookies), "源浏览器 Cookie 无法读取");
   for (const cookie of raw.cookies) {
     // Partitioned cookies cannot be copied without changing their isolation boundary.
@@ -100,8 +114,7 @@ export async function captureBrowser(chrome: Chrome, origins: string[], signal: 
       if (!warnings.includes("分区 Cookie 未同步")) warnings.push("分区 Cookie 未同步");
       continue;
     }
-    const domain = String(cookie.domain || "").replace(/^\./, "");
-    if (!domain || !allowedHosts.some((host) => host === domain || host.endsWith("." + domain))) continue;
+    if (!authorizedCookie(cookie,allowedHosts)) continue;
     const key = [cookie.name, cookie.domain, cookie.path].join("\u0000");
     if (seen.has(key)) continue;
     seen.add(key);
@@ -124,14 +137,25 @@ export async function captureBrowser(chrome: Chrome, origins: string[], signal: 
 }
 
 // shortcut: Chrome has no conditional Cookie write, so concurrent changes can race this snapshot; serialize access for hostile shared browsers.
-async function mergeCookies(chrome: Chrome, tag: string, input: Obj[], warnings: string[], signal: AbortSignal) {
+async function mergeCookies(chrome: Chrome, tag: string|undefined, input: Obj[], warnings: string[], signal: AbortSignal) {
   if (!input.length) return { count: 0, available: 0, pending: false };
-  const existing = unwrap(await chrome.cdp(tag, "Network.getAllCookies", {}, undefined, signal));
-  assert(Array.isArray(existing.cookies), "目标浏览器 Cookie 无法读取，未写入登录态");
+  if(tag) return mergeMissingCookies(
+    async()=>unwrap(await chrome.cdp(tag,"Network.getAllCookies",{},undefined,signal)).cookies,
+    async params=>{const r=unwrap(await chrome.cdp(tag,"Network.setCookie",params,undefined,signal));assert(r.success!==false,"浏览器未接受 Cookie");},
+    input,warnings,signal
+  );
+  const rootStore=tablessCookieStore(chrome);
+  assert(rootStore,"目标浏览器没有可读取 Cookie 的页签");
+  return rootStore.withStore(signal,store=>mergeMissingCookies(store.read,async params=>{await store.write([params]);},input,warnings,signal));
+}
+
+async function mergeMissingCookies(read:()=>Promise<Obj[]>,write:(params:Obj)=>Promise<void>,input:Obj[],warnings:string[],signal:AbortSignal){
+  const existing=await read();
+  assert(Array.isArray(existing), "目标浏览器 Cookie 无法读取，未写入登录态");
   const now = Date.now() / 1000;
   const live = (cookie: Obj) => typeof cookie.expires !== "number" || cookie.expires <= 0 || cookie.expires > now;
   const key = (cookie: Obj) => [cookie.name, cookie.domain, cookie.path || "/"].join("\0");
-  const known = new Set(existing.cookies.filter((cookie: Obj) => cookie.partitionKey === undefined && live(cookie)).map(key));
+  const known = new Set(existing.filter((cookie: Obj) => cookie.partitionKey === undefined && live(cookie)).map(key));
   let count = 0, available = 0, pending = false;
   const queued = new Set<string>();
   const toWrite: { name: string; params: Obj }[] = [];
@@ -153,8 +177,7 @@ async function mergeCookies(chrome: Chrome, tag: string, input: Obj[], warnings:
         if (signal.aborted) { pending = true; return; }
         const item = toWrite[cursor++];
         try {
-          const result = unwrap(await chrome.cdp(tag, "Network.setCookie", item.params, undefined, signal));
-          assert(result.success !== false, "浏览器未接受 Cookie");
+          await write(item.params);
           count++;
           available++;
         } catch (error: any) {
@@ -229,9 +252,10 @@ export async function injectBrowser(chrome: Chrome, state: BrowserState, signal:
   const open = httpTab(tabs || []).filter((tab) => allowed.has(originOf(tab.url)));
   const openTargetOrigins = [...new Set(open.map((tab) => originOf(tab.url)))].sort();
   const control = open[0] || httpTab(tabs || [])[0] || (tabs || []).find((tab: Obj) => tab.url === "about:blank");
-  if (!control) { warnings.push("目标浏览器没有可用页签"); return { ok: false, cookies: 0, storage: 0, openTargetOrigins: [], writeError: true, warnings }; }
+  if (!control&&!tablessCookieStore(chrome)) { warnings.push("目标浏览器没有可用页签"); return { ok: false, cookies: 0, storage: 0, openTargetOrigins: [], writeError: true, warnings }; }
 
-  const merged = await mergeCookies(chrome, control.tag, state.cookies, warnings, signal);
+  const hosts=authorizedHosts(state.origins);
+  const merged = await mergeCookies(chrome, control?.tag, state.cookies.filter(cookie=>authorizedCookie(cookie,hosts)), warnings, signal);
   const cookies = merged.count;
   let pending = merged.pending;
   let writeError = merged.pending;

@@ -1,5 +1,6 @@
 <script setup vapor>
 import Icon from "./Icon.vue";
+import { generateClientMessageId } from "./use-outbox.js";
 import { SseSocket } from "./sse-socket.js";
 import { computed, ref, watch, onMounted, onActivated, onDeactivated, onBeforeUnmount, onUnmounted } from "vue";
 const props = defineProps({ api: Function, employeeId: String, taskId: String, csrf: String, targetTab: Object, compact: Boolean, defaultOpenUrl: String, active: { type: Boolean, default: true }, canOperate: { type: Boolean, default: true }, onReturnTask: Function, onCompleteAssist: Function, onDismissTarget: Function, onOpenAllTabs: Function }); defineExpose({ disconnect });
@@ -518,7 +519,7 @@ async function openNewTab(url = "") {
   info.value = "";
   let createdTag = "";
   try {
-    const payload = url ? { url } : {};
+    const payload = { requestId: generateClientMessageId(), ...(url ? { url } : {}) };
     const opened = await props.api("/chrome/open", "POST", payload);
     if (disposed || request !== version) return;
     createdTag = opened?.tabTag || "";

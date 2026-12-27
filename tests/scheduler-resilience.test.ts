@@ -283,3 +283,34 @@ test("failed sleep roster or profile scans retain a bounded retry and cannot del
   assert.equal((await employee.reconcileSleepSchedules(now + 1500)).nextTransitionAt, null);
   assert.equal((employee as any).sleepTimer, undefined);
 });
+
+test("tab-pressure parent remains owned and cancellable but lends its sole global and employee runnable seat; resume goes through scheduler without a second task run",async t=>{
+  const {store,employee,add,started}=await fixture(t,1);
+  const a=await add("blocked browser phase"),b=await add("nonbrowser independent query");
+  await employee.drain();assert.deepEqual(started,[a]);const entry=employee.busy.get(a)!;entry.session="same-active-root";
+  const seat=employee.tabTaskSeat(a,entry.session,()=>true)!;
+  employee.writers.set("test-writable",{taskId:a,hold:true});
+  assert.equal(seat.park(),false,"surrendering a seat cannot silently unlock an uncheckpointed writer");
+  employee.writers.delete("test-writable");
+  assert(seat.park());assert(employee.busy.has(a));assert.equal(employee.busyTotal(),1);assert.equal(employee.occupiedTotal(),0);
+  await employee.drain();assert.deepEqual(started,[a,b]);assert.equal(employee.occupiedTotal(),1);
+  const ctrl=new AbortController();let granted=false;
+  const awaiting=seat.resume(ctrl.signal).then(()=>{granted=true});
+  await employee.drain();assert.equal(granted,false);assert.equal(employee.busyTotal(),2);assert.equal(employee.occupiedTotal(),1);
+  await employee.updateTask(b,t=>{t.status="done"});employee.busy.delete(b);
+  const oldAfterCommit=store.afterCommit.bind(store);let injected=false;
+  const fault=t.mock.method(store,"afterCommit",(fn:()=>void)=>{
+    if(!injected && !entry.tabParked){injected=true;throw Error("synthetic transaction rollback")}
+    oldAfterCommit(fn);
+  });
+  await assert.rejects(employee.tick(Date.now(),{mode:"phase1",maxClaim:1}),/synthetic transaction rollback/);
+  fault.mock.restore();
+  assert(injected);assert(entry.tabParked);assert.equal(employee.occupiedTotal(),0);
+  assert.equal(granted,false,"an aborted DB transaction must neither leak capacity nor resume the owner");
+  await employee.drain();await awaiting;
+  assert.equal(employee.occupiedTotal(),1);assert.equal(employee.busy.get(a),entry);assert.equal(entry.tabParked,undefined);
+  assert.deepEqual(started,[a,b],"did not schedule a replacement root or ask a model to retry");
+  assert(seat.park());const cancelled=new AbortController(),ending=assert.rejects(seat.resume(cancelled.signal),/cancelled/);
+  cancelled.abort(Error("cancelled"));await ending;await employee.drain();assert.equal(employee.occupiedTotal(),0);
+  await employee.updateTask(a,t=>{t.status="stopped"});employee.busy.delete(a);assert(!employee.busyTotal());
+});

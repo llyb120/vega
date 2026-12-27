@@ -1,5 +1,6 @@
 import {checkRoute,commitRoute,type RouteBinding} from "./dm-route-manifest";
 import { indexMatterStep, indexMatterIntent, indexMatterReport } from "./matter-outcomes";
+import type {TabTaskSeat} from "./tab-stage-lease";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
 import { markHostDeliveryTail, modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { progressiveQueryEnabled, progressiveQueryProfile, activeQueryAssignment, type AdaptiveObservation, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
@@ -2016,7 +2017,47 @@ const SLEEP_TIMER_MAX_MS = 30 * 60_000;
 const SLEEP_TIMER_MIN_MS = 250;
 
 export class Employee {
-  busy = new Map<string, { computer: boolean; session: string; rsi?: true; outlineDraft?: OutlineDraft }>();
+  busy = new Map<string, { computer: boolean; session: string; rsi?: true; outlineDraft?: OutlineDraft; tabParked?:symbol }>();
+  // A parked task is still owned and cancellable; exclude only its runnable seat,
+  // never its ownership, from scheduler counts. A queued callback lives only in
+  // this process and cannot replay a Chrome command.
+  private tabResumeQueue=new Map<symbol,{current:()=>boolean;reserve:()=>void;rollback:()=>void;restore:()=>void;reject:()=>void}>();
+  private hasLentTaskSeat=false;
+  private occupied(){let n=this.busy.size;if(!this.hasLentTaskSeat)return n;for(const entry of this.busy.values())if(entry.tabParked)n--;return n;}
+  occupiedTotal(){
+    const root=this.root||this;let n=root.occupied();
+    for(const child of root.members.values())n+=child.occupied();
+    return n;
+  }
+  allowsRuntimeBrowserWork(id:string){
+    return !this.closed && !(this.root||this).stopping && !this.deleting && !this.deleted && !this.resetting &&
+      !this.isDraining() && !this.isStoppingTask(id) && !this.sleepCancelledTasks.has(id);
+  }
+  tabTaskSeat(id:string,session:string,canPark:()=>boolean):TabTaskSeat|undefined{
+    const entry=this.busy.get(id),root=this.root||this;
+    if(!entry||entry.session!==session||entry.computer)return;
+    const token=Symbol("tab wait");
+    const current=()=>this.busy.get(id)===entry && entry.session===session && this.allowsRuntimeBrowserWork(id);
+    return {
+      park:()=>{
+        if(!current()||entry.tabParked||!canPark()||[...root.writers.values()].some(w=>w.taskId===id))return false;
+        this.hasLentTaskSeat=true;entry.tabParked=token;this.schedule();return true;
+      },
+      resume: async signal=>{
+        signal.throwIfAborted();
+        if(entry.tabParked!==token||!current())throw Error("等待期间任务已停止或换版");
+        const valid=()=>current()&&entry.tabParked===token&&!signal.aborted;
+        await new Promise<void>((resolve,reject)=>{
+          const cleanup=()=>{this.tabResumeQueue.delete(token);signal.removeEventListener("abort",aborted)};
+          const aborted=()=>{cleanup();reject(signal.reason||Error("等待期间任务已停止或换版"))};
+          this.tabResumeQueue.set(token,{current:valid,reserve:()=>{delete entry.tabParked},
+            rollback:()=>{if(this.busy.get(id)===entry && !entry.tabParked)entry.tabParked=token},
+            restore:()=>{if(!current()||signal.aborted)return aborted();cleanup();resolve()},reject:aborted});
+          signal.addEventListener("abort",aborted,{once:true});if(signal.aborted)aborted();else this.schedule();
+        });
+      }
+    };
+  }
   private activeReviewRetryClaims = new Set<string>();
   private stoppingTasks = new Map<string, number>();
   private sleepCancelledTasks = new Set<string>();
@@ -2895,7 +2936,7 @@ export class Employee {
     const validRsi = (t: Task) => !t.rsi || currentRsiPlan(rsiPlans.get(t.rsi.planId), t, profile.ownerId, profile.instruction);
     let hasMaintenance = !!profile.rsiEnabled && (probeTasks.some(t => t.rsi && !ended(t.status) && !validRsi(t)) ||
       syncRsiGroups(probeTasks.filter(validRsi), now));
-    let hasPhase1 = false;
+    let hasPhase1 = this.tabResumeQueue.size>0;
     let hasPhase2 = false;
     let hasDeferredQuantum = false;
     let nextWakeAt = Infinity;
@@ -3084,7 +3125,7 @@ export class Employee {
       }
       const tenantBusy = (ownerId: string) => {
         let count = 0;
-        for (const entry of allByOwner.get(ownerId) || []) count += entry.employee.busy.size;
+        for (const entry of allByOwner.get(ownerId) || []) count += entry.employee.occupied();
         return count;
       };
 
@@ -3102,10 +3143,10 @@ export class Employee {
         if (!allByOwner.has(owner)) this.lastEmployee.delete(owner);
       }
       const dispatch = async (mode: "phase1" | "phase2" | "quantum_fallback", capped = false) => {
-        const ready = (e: Entry) => !failed.has(e.employee) && e.employee.busy.size < limits.perEmployee &&
+        const ready = (e: Entry) => !failed.has(e.employee) && e.employee.occupied() < limits.perEmployee &&
           (mode === "phase1" ? e.hasPhase1 : mode === "phase2" ? e.hasPhase2 : e.hasDeferredQuantum);
         let dispatched = false;
-        while (this.busyTotal() < limits.global && !this.closed && !this.isDraining() && !this.isBudgetPaused()) {
+        while (this.occupiedTotal() < limits.global && !this.closed && !this.isDraining() && !this.isBudgetPaused()) {
           const eligible = new Set(activeEntries.filter(ready).map(e => e.ownerId));
           if (!eligible.size) break;
           const cap = capped && eligible.size > 1 ? Math.max(1, Math.floor(limits.global * 0.6)) : limits.global;
@@ -3114,7 +3155,7 @@ export class Employee {
           for (let i = 0; i < owners.length; i++) {
             const owner = owners[(start + i) % owners.length];
             if (!eligible.has(owner) || tenantBusy(owner) >= cap) continue;
-            if (this.busyTotal() >= limits.global || this.closed || this.isDraining() || this.isBudgetPaused()) break;
+            if (this.occupiedTotal() >= limits.global || this.closed || this.isDraining() || this.isBudgetPaused()) break;
             const group = allByOwner.get(owner)!;
             const last = this.lastEmployee.get(owner);
             const first = group.findIndex(e => e.employee.employeeId === last) + 1;
@@ -3157,13 +3198,13 @@ export class Employee {
       }
 
       // Final scoped contention aggregation across all active employees.
-      const globalAvail = limits.global - this.busyTotal();
+      const globalAvail = limits.global - this.occupiedTotal();
       for (const employee of employees) if (!failed.has(employee)) employee.schedulerFailures = 0;
       let earliestNext = Infinity;
       for (const entry of activeEntries) {
         if (Number.isFinite(entry.nextWakeAt)) earliestNext = Math.min(earliestNext, entry.nextWakeAt);
         const hasRunnable = entry.hasPhase1 || entry.hasPhase2 || entry.hasDeferredQuantum;
-        const localAvail = limits.perEmployee - entry.employee.busy.size;
+        const localAvail = limits.perEmployee - entry.employee.occupied();
         // Releasing another employee's slot cannot help a locally capped queue.
         const gContended = hasRunnable && localAvail > 0 && globalAvail <= 0;
         const lContended = hasRunnable && localAvail <= 0;
@@ -10915,8 +10956,8 @@ export class Employee {
     const maxClaim = opts.maxClaim ?? (mode === "maintenance" ? 0 : Infinity);
     const { desk, hasPhase1, hasPhase2, hasDeferredQuantum, nextWakeAt } = probe;
     const hasMoreRunnable = hasPhase1 || hasPhase2 || hasDeferredQuantum;
-    const localFull = this.busy.size >= limits.perEmployee;
-    const globalFull = root.busyTotal() >= limits.global;
+    const localFull = this.occupied() >= limits.perEmployee;
+    const globalFull = root.occupiedTotal() >= limits.global;
     const canClaim = maxClaim > 0 && !localFull && !globalFull && (
       mode === "all" ? hasMoreRunnable : mode === "phase1" ? hasPhase1 :
       mode === "phase2" ? hasPhase2 : mode === "quantum_fallback" && hasDeferredQuantum
@@ -10931,6 +10972,20 @@ export class Employee {
     const matchesMode = (t: Task) => mode === "all" || mode === (
       t.backgroundWait?.ready ? "phase1" : t.quantumYield?.deferOnce ? "quantum_fallback" : "phase2"
     );
+    // Use the normal tenant round-robin phase-1 lane, including atomic writer
+    // serialization with fresh task claims. No separate timer races a new claim.
+    if(maxClaim>0 && (mode==="all"||mode==="phase1") && this.tabResumeQueue.size){
+      let rollback:(()=>void)|undefined,took=false;
+      try{took=await this.store.transaction(async()=>{
+        if(this.occupied()>=limits.perEmployee||root.occupiedTotal()>=limits.global)return false;
+        for(const req of this.tabResumeQueue.values()){
+          if(!req.current()){req.reject();continue;}
+          rollback=req.rollback;req.reserve();this.store.afterCommit(()=>req.restore());return true;
+        }
+        return false;
+      })}catch(error){rollback?.();throw error;}
+      if(took)return {...EMPTY_TICK,claimed:1,hasPhase1:true,hasPhase2,hasDeferredQuantum,nextWakeAt,hasMoreRunnable:true};
+    }
     const jobs: Task[] = [];
     const cappedWaiting: string[] = [];
     let next = Infinity,
@@ -11109,8 +11164,8 @@ export class Employee {
             }
           }
         }
-        let globalSlots = limits.global - root.busyTotal();
-        let localSlots = limits.perEmployee - this.busy.size;
+        let globalSlots = limits.global - root.occupiedTotal();
+        let localSlots = limits.perEmployee - this.occupied();
         const writers = root.writers;
         // First let another task take the slot. Then count waiting time from the
         // yield or due time, so continuous foreground arrivals cannot starve older work.

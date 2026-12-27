@@ -1095,7 +1095,16 @@ export async function runSnapshotSandbox(
   const openSnapshotTab = async (rec: SnapshotRecord, matchViewport = true) => {
     signal.throwIfAborted();
     const targetUrl = session.localBrowser && rec.publicUrl ? rec.publicUrl : rec.localUrl;
-    const opened = await chrome.bridge.request("open", { url: targetUrl, active: true }, signal);
+    // Only the native new page is a resource acquisition; capture, patch and
+    // viewport work remain outside the global quota and existing page locks.
+    const opened=hooks?.runtimeAdmission
+      ? await hooks.runtimeAdmission(signal,async fence=>{
+          assert(manager.get(rec.id,scopeKey)===rec,"快照已删除或不再属于当前任务");
+          const r=await fence(()=>chrome.bridge.request("open",{url:targetUrl,active:true},signal,undefined,{managedTabAdmission:true}),
+            ()=>assert(manager.get(rec.id,scopeKey)===rec,"快照已删除或不再属于当前任务"));
+          return {...r,tabTag:String(r?.tabTag||r?.tab?.tag||"")};
+        })
+      : await chrome.bridge.request("open",{url:targetUrl,active:true},signal);
     const sandboxTabTag = String(opened?.tabTag || opened?.tab?.tag || "");
     assert(sandboxTabTag, "打开沙箱标签页失败");
     signal.throwIfAborted();

@@ -28,7 +28,10 @@ import {
   Mutex,
   type Obj,
 } from "./util";
+import type { RuntimeTabAdmission, PhysicalTabFence } from "./server-tab-pool";
 export type TabHooks = {
+  /** Only managed profiles, with authorized host call identity; never attach to personal Chrome. */
+  runtimeAdmission?:RuntimeTabAdmission;
   used: (tag: string) => Promise<void>;
   opened: (tag: string) => Promise<void>;
   blockedBy?: (tag: string) => Promise<string | undefined>;
@@ -2705,7 +2708,7 @@ export class Chrome {
           }
           const url = args.url ? httpURL(args.url).href : undefined;
           const headless = Boolean((this.bridge as any)?.privateInstance) || process.env.VEGA_BROWSER_MODE === "isolated";
-          const runOpen = async () => {
+          const runOpen = async (fence?:PhysicalTabFence) => {
             // Same-owner tabs are deliberately ineligible for idle eviction. Bound opens instead
             // of closing a live form, pinned page or human-controlled tab behind the user's back.
             if ((hooks?.browserExpert || (headless && hooks?.inventory)) && hooks.exclusive) {
@@ -2732,12 +2735,13 @@ export class Chrome {
             if (headless && this.maxHeadlessTabs > 0 && this.lastKnownTabs.length >= this.maxHeadlessTabs) {
               await this.evictIdleHeadlessTabs(this.lastKnownTabs, Math.max(1, this.maxHeadlessTabs - 1), "", hooks, signal);
             }
-            const res = await this.bridge.request("open", {
+            const send = () => this.bridge.request("open", {
               url,
               incognito: args.incognito,
               ...(newWindow ? { newWindow: true } : {}),
               ...(withView && url ? { viewOpts } : {}),
-            }, signal);
+            }, signal,undefined,fence?{managedTabAdmission:true}:undefined);
+            const res = fence ? await fence(send) : await send();
             const openedTag = String(res.tabTag || res.tab || "");
             if (openedTag) {
               await this.claimTab(owner, openedTag, !!hooks?.exclusive, hooks);
@@ -2758,7 +2762,9 @@ export class Chrome {
             }
             return out;
           };
-          return headless || hooks?.browserExpert ? await this.headlessOpenGate.run(runOpen) : await runOpen();
+          const guarded = (fence?:PhysicalTabFence) => headless || hooks?.browserExpert
+            ? this.headlessOpenGate.run(()=>runOpen(fence)) : runOpen(fence);
+          return hooks?.runtimeAdmission ? await hooks.runtimeAdmission(signal,guarded) : await guarded();
         }
         const tag = this.resolveBoundTab(owner, args.tab);
         await this.claimTab(owner, tag, !!hooks?.exclusive, hooks);
@@ -3125,9 +3131,10 @@ export class Chrome {
         let tag = "";
         // Hold global/visual locks only for the fast tab creation + atomic ownership claim,
         // then settle and observe on this tab's own mutex so concurrent tabs load in parallel.
-        const result = await this.gate.run(() =>
+        const guarded = (fence?:PhysicalTabFence) => this.gate.run(() =>
           this.visualGate.run(async () => {
-            const opened = await this.bridge.request(args.operation, { ...input, tabTag: target }, signal);
+            const send=()=>this.bridge.request(args.operation, { ...input, tabTag: target }, signal,undefined,fence?{managedTabAdmission:true}:undefined);
+            const opened=fence ? await fence(send) : await send();
             tag = opened.tabTag || target || "";
             if (tag) {
               await this.claimTab(owner, tag, !!hooks?.exclusive, hooks);
@@ -3137,6 +3144,8 @@ export class Chrome {
             return opened;
           }),
         );
+        const result=hooks?.runtimeAdmission ? await hooks.runtimeAdmission(signal,guarded) : await guarded();
+        tag ||= String(result.tabTag || result.tab || "");
         if (input.observe === "none" || !tag) return notes === undefined ? result : { ...result, notes };
         return await this.tabGate(tag).run(async () => {
           const tabs = await this.settleNavigation(tag, input.settleMs, signal);

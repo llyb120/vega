@@ -1,3 +1,5 @@
+import { ServerTabPool, serverTabLimit,TabAdmissionCancelled,type TabWaitLifecycle,type NativeStartupFence } from "./server-tab-pool";
+import type {ChildProcess} from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { rm } from "node:fs/promises";
 import { defaultDbPath, type Store } from "./store";
@@ -28,6 +30,9 @@ type BrowserEntry = {
   proxySynced?: boolean;
   proxyGen?: number;
   proxySync?: Promise<void>;
+  capacityRelease?: Promise<void>;
+  startupControl?:AbortController;
+  startupUsers?:Map<symbol,()=>Promise<boolean>>;
 };
 
 function parseSocksProxy(proxy?: string) {
@@ -55,6 +60,7 @@ export class EmployeeBrowsers {
   idleReclaimMs = defaultIdleReclaimMs();
   inUse?: (id: string, ctx: BrowserInUseContext) => boolean | Promise<boolean>;
   private sweepTimer?: ReturnType<typeof setInterval>;
+  readonly tabPool?: ServerTabPool;
   closed = false;
   removed = new Set<string>();
   constructor(
@@ -65,7 +71,10 @@ export class EmployeeBrowsers {
     private onPoll?: () => void,
     private dynamicProxy?: (id: string) => Promise<string | undefined>,
     private livePageScript?: string,
-  ) {}
+  ) {
+    const limit = serverTabLimit();
+    if (limit) this.tabPool = new ServerTabPool(store, limit);
+  }
   profile(id: string) {
     assert(/^(default|e[a-zA-Z0-9_-]+|user_[a-zA-Z0-9_-]+)$/.test(id), "Invalid browser profile ID");
     return join(dirname(resolve(defaultDbPath())), "employee-browsers", id);
@@ -149,12 +158,36 @@ export class EmployeeBrowsers {
     entry.proxySync = next.catch(() => {});
     return next;
   }
-  async get(id: string): Promise<Chrome> {
+  private async joinStartup(entry:BrowserEntry,signal?:AbortSignal,wait?:TabWaitLifecycle,authorize?:()=>Promise<boolean>):Promise<Chrome>{
+    const promise=entry.starting!,control=entry.startupControl;
+    if(!control)return promise; // ordinary (opt-out) path unchanged
+    const users=entry.startupUsers!,token=Symbol();
+    users.set(token,authorize||(()=>Promise.resolve(true)));let parked=false;
+    const abandon=()=>{users.delete(token);if(!users.size && entry.startupControl===control)control.abort(Error("没有仍在等待的浏览器请求"));};
+    let abort:()=>void=()=>{};
+    const actual=signal?Promise.race([promise,new Promise<never>((_,reject)=>{
+      abort=()=>{abandon();reject(signal.reason);};
+      signal.addEventListener("abort",abort,{once:true});if(signal.aborted)abort();
+    })]):promise;
+    actual.catch(()=>{}); // cancellation may arrive during the coroutine park
+    try{
+      if(wait && !entry.browser.child){await wait.park();parked=true;}
+      const browser=await actual;
+      if(authorize)assert(await authorize(),"原浏览器请求的权限或任务已变化");
+      return browser;
+    }finally{
+      signal?.removeEventListener("abort",abort);abandon();
+      if(parked && !signal?.aborted)await wait!.resume(signal||new AbortController().signal);
+    }
+  }
+  async get(id: string,signal?:AbortSignal,wait?:TabWaitLifecycle,authorize?:()=>Promise<boolean>): Promise<Chrome> {
+    signal?.throwIfAborted();
     assert(!this.closed && !this.removed.has(id), "Browser manager stopped or employee deleted");
     let entry = this.entries.get(id);
     if (!entry) {
       this.profile(id);
       const bridge = new ChromeBridge(true, this.pageScript);
+      bridge.requireTabAdmission=!!this.tabPool && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1";
       bridge.onPoll = this.onPoll;
       bridge.onActivity = () => this.touch(id);
       entry = { chrome: new Chrome(this.store, bridge, this.pageScript, "experience:" + id, this.livePageScript), browser: new HeadlessBrowser() };
@@ -175,8 +208,11 @@ export class EmployeeBrowsers {
     ) {
       return entry.chrome;
     }
-    if (entry.starting) return entry.starting;
+    if (entry.starting) return this.joinStartup(entry,signal,wait,authorize);
     const current = entry;
+    if(current.chrome.bridge.requireTabAdmission && !current.browser.child){
+      current.startupControl=new AbortController();current.startupUsers=new Map();
+    }
     current.starting = (async () => {
       if (!current.browser.child) {
         const failure = current.failure;
@@ -189,15 +225,90 @@ export class EmployeeBrowsers {
         current.proxySynced = false;
         current.proxyTarget = undefined;
         assert(!this.closed && !current.stopping, "Browser manager stopped");
+        let nativeAttempted=false;
         try {
+          // In particular, don't launch a replacement and then discover its predecessor
+          // is still unaccounted for. A disconnected cloud proxy isn't a death witness.
+          await current.capacityRelease;
+          assert(!this.tabPool?.hasProfile(id), "上一浏览器进程的退出尚未确认；未重复启动");
           current.cloud = await this.isolation?.(id);
           const ident = current.cloud ? await current.cloud.identity() : undefined;
           current.profile = ident ? join(ident.home, "browsers", id) : this.profile(id);
           if (current.cloud) current.chrome.workspaceFile = (cwd, file) => workspaceFile(cwd, file, current.cloud!.fs, [ident!.cwd, ident!.home, ident!.tmp]);
           await current.chrome.bridge.start();
-          await current.browser.start(defaultDbPath(), {
-            profile: current.profile, port: current.chrome.bridge.port, token: current.chrome.bridge.token, proxy: await this.networkProxy?.(id),
-          }, current.cloud);
+          const pool=this.tabPool,bridge=current.chrome.bridge;
+          const launchOpts={profile:current.profile,port:bridge.port,token:bridge.token,proxy:await this.networkProxy?.(id),
+            ...(pool && {confirmExit:true}),managedTabs:bridge.requireTabAdmission};
+          let native:ChildProcess|undefined;
+          let preparing=bridge.requireTabAdmission && !!pool;
+          const source={
+            preparing:()=>preparing,
+            active:()=>!!native && current.browser.child===native && bridge.status().connected,
+            inventory:async()=>(await bridge.request("host_capacity_inventory",{},undefined,undefined,{touchActivity:false})).tags,
+          };
+          const monitor=(child:ChildProcess)=>{
+            native=child;
+            if(!pool)return;
+            if(!preparing)pool.attach(id,source);
+            bridge.onCapacityChanged=()=>pool.changed(id);
+            // The local ChildProcess exit or tenant's attested browser death,
+            // not a transport wrapper's disappearance, releases this profile.
+            const exited=()=>{current.capacityRelease=pool.confirmedExit(id,source);void current.capacityRelease.catch(()=>{});};
+            if(current.cloud){
+              child.on("message",(msg:any)=>{if(msg?.type==="managed-browser-gone")exited()});
+              child.once("error",()=>{if(!child.pid)exited()});
+            }else{
+              child.once("exit",exited);
+              child.once("error",()=>{if(!child.pid)exited()});
+              if(child.exitCode!==null||child.signalCode!==null)exited();
+            }
+          };
+          const launch=async(spawnFence?:NativeStartupFence)=>{
+            const actualFence:NativeStartupFence|undefined=spawnFence&&(<T>(spawn:()=>T)=>spawnFence(()=>{
+              nativeAttempted=true;return spawn();
+            }));
+            if(!actualFence)nativeAttempted=true;
+            await current.browser.start(defaultDbPath(),{...launchOpts,...(actualFence&&{spawnFence:actualFence,spawned:monitor})},current.cloud);
+            bridge.privateBrowserCookies=current.browser.privateCookies;
+            if(!spawnFence && current.browser.child)monitor(current.browser.child);
+          };
+          if(preparing && pool){
+            const control=current.startupControl!;
+            const authorize=async()=>{
+              if(this.closed || current.stopping || this.entries.get(id)!==current || !current.startupUsers?.size ||
+                !id.startsWith("user_"))return false;
+              if(!await this.store.one("SELECT 1 AS ok FROM web_users WHERE id=? AND role IN ('admin','operator') AND disabled=0",id.slice(5)))return false;
+              for(const [token,check] of current.startupUsers || []) {
+                if(await check().catch(()=>false) && current.startupUsers?.has(token))return true;
+              }
+              return false;
+            };
+            let pages:number|undefined;
+            try{
+              await pool.startProfile(id,source,control.signal,authorize,async spawnFence=>{
+                await launch(spawnFence);
+                // The native process may exist before the extension pairs.
+                // Keep its reserved sending slot until genuine complete census.
+                const limit=Date.now()+30000;
+                while(Date.now()<limit){
+                  assert(current.browser.child && current.browser.child===native,"启动中的浏览器已退出");
+                  if(bridge.status().connected){
+                    try{
+                      const tags=await source.inventory();
+                      if(Array.isArray(tags)&&tags.every(t=>typeof t==="string"&&t.length>0&&t.length<=256)&&new Set(tags).size===tags.length){
+                        pages=tags.length;return tags;
+                      }
+                    }catch{/* read-only census may still become ready; no startup replay */}
+                  }
+                  await sleep(100);
+                }
+                throw Error("新浏览器尚未完成标签普查，保留启动占额");
+              });
+            }finally{preparing=false;pool.changed(id);}
+            // Do not claim a hard physical cap on a binary/profile that can
+            // restore multiple windows despite the no-startup-window option.
+            assert(pages!==undefined && pages<=1,"浏览器实际启动了多个标签，未支持此启动模式");
+          }else await launch();
           const directory = current.browser.downloadDirectory;
           if (directory) {
             current.chrome.downloadReceipt = (result, id) => privateDownloadReceipt(result, id, directory, current.cloud?.fs);
@@ -208,7 +319,8 @@ export class EmployeeBrowsers {
             };
           }
         } catch (error) {
-          if (this.closed || current.stopping) throw error;
+          if (this.closed || current.stopping || current.startupControl?.signal.aborted ||
+            (!nativeAttempted && error instanceof TabAdmissionCancelled)) throw error;
           const message = error instanceof Error ? error.message : String(error);
           const count = (failure?.count || 0) + 1, delays = EmployeeBrowsers.BACKOFF_MS;
           const wait = count < 2 ? 0 : delays[Math.min(count - 2, delays.length - 1)];
@@ -242,16 +354,18 @@ export class EmployeeBrowsers {
         await sleep(100);
       }
       throw Error(`热心市民的浏览器暂时无法连接：${failure}；已保留浏览器和页面，下次使用会继续恢复，不会重放页面操作`);
-    })().finally(() => { current.starting = undefined; });
-    return current.starting;
+    })().finally(() => { current.starting = undefined;current.startupControl=undefined;current.startupUsers=undefined; });
+    return this.joinStartup(current,signal,wait,authorize);
   }
   async stop(id: string) {
     const entry = this.entries.get(id);
     if (!entry) return;
     entry.stopping = true;
+    entry.startupControl?.abort(Error("Browser manager stopped"));
     await entry.starting?.catch(() => {});
     await entry.proxySync?.catch(() => {});
     await entry.browser.close();
+    await entry.capacityRelease;
     entry.chrome.bridge.close();
     entry.chrome.observations.clear();
     entry.chrome.snapshots.clear();
@@ -275,6 +389,7 @@ export class EmployeeBrowsers {
   }
   async close() {
     this.closed = true;
+    this.tabPool?.close();
     if (this.sweepTimer) {
       clearInterval(this.sweepTimer);
       this.sweepTimer = undefined;

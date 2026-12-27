@@ -1,0 +1,417 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {Store} from "../server/core/store";
+import {ServerTabPool} from "../server/core/server-tab-pool";
+
+const next = () => Promise.resolve().then(()=>new Promise<void>(r=>setTimeout(r,5)));
+async function waitFor(p:()=>boolean){for(let i=0;i<500;i++){if(p())return;await next();}assert.fail("wait condition missed");}
+function latch(){let fire!:()=>void;const wait=new Promise<void>(ok=>{fire=ok});return {wait,fire};}
+const op=(id:string,signal:AbortSignal)=>({owner:id,request:id,scope:"frame-1",profile:"shared-test-source",authorize:async()=>true,signal});
+
+test("resource_wait resume does not hold a SQLite writer, private profile mutex, physical permit, or block another owner",async t=>{
+  const db=await Store.open(":memory:");t.after(()=>db.close());
+  const p=new ServerTabPool(db,1,"host",10);t.after(()=>p.close());const pages=["old"];
+  p.attach("shared-test-source",{active:()=>true,inventory:async()=>[...pages]});
+  const signal=new AbortController().signal;
+  const ready=latch(),slowResume=latch();
+  let parks=0,resumes=0,creates=0;
+  const a=p.open({...op("A",signal),lifecycle:{
+    park(){parks++},async resume(){++resumes;ready.fire();await slowResume.wait}
+  }},async()=>{++creates;pages.push("a");return "a"});
+  await waitFor(()=>parks===1);
+  pages.length=0;p.changed();await ready.wait;
+  const b=await p.open(op("B",signal),async()=>{pages.push("b");return "b"});
+  assert.equal(b,"b");assert.equal(creates,0);
+  await db.put("unrelated-write",true);assert.equal(await db.get("unrelated-write",false),true);
+  slowResume.fire();await waitFor(()=>parks===2);assert.equal(creates,0);
+  pages.length=0;p.changed();
+  assert.equal(await a,"a");assert.equal(creates,1);assert.equal(resumes,2);
+});
+
+test("cancel while reacquiring actor permits does not send or replay original create",async t=>{
+  const db=await Store.open(":memory:");t.after(()=>db.close());
+  const p=new ServerTabPool(db,1,"host",10);t.after(()=>p.close());const pages=["old"];
+  p.attach("shared-test-source",{active:()=>true,inventory:async()=>[...pages]});
+  const ctrl=new AbortController(),started=latch();let parked=false,created=0;
+  const a=assert.rejects(p.open({...op("A",ctrl.signal),lifecycle:{
+    park(){parked=true},resume(signal){started.fire();return new Promise<void>((_,reject)=>signal.addEventListener("abort",()=>reject(signal.reason),{once:true}));}
+  }},async()=>{++created;return "wrong"}),/cancel/);
+  await waitFor(()=>parked);pages.length=0;p.changed();await started.wait;ctrl.abort(Error("cancel"));await a;
+  await assert.rejects(p.open(op("A",new AbortController().signal),async()=>{++created;return "wrong"}),/取消/);
+  assert.equal(created,0);
+});
+
+import {Chrome} from "../server/core/chrome";
+import {ChromeBridge} from "../server/core/chrome-bridge";
+
+test("canonical Chrome boundary admits an isolated expert's implicit first open and explicit legacy opens, but never charges goto/list; never holds Chrome gate while full",async t=>{
+  const db=await Store.open(":memory:");t.after(()=>db.close());
+  const pool=new ServerTabPool(db,1,"physical-fixture",15);t.after(()=>pool.close());
+  const bridge=new ChromeBridge(true),chrome=new Chrome(db,bridge,"");
+  const tabs:{tag:string,url:string}[]=[{tag:"T0",url:"https://example.test/pre"}], wire:string[]=[];let seq=0;
+  bridge.request=async(op,args:any)=>{
+    wire.push(op);if(op==="open"||op==="new_tab")tabs.push({tag:"T"+(++seq),url:args.url});
+    return {tabTag:args.tabTag??tabs.at(-1)?.tag,tabs:[...tabs]};
+  };
+  pool.attach("private",{active:()=>true,inventory:async()=>tabs.map(t=>t.tag)});
+  const ctrl=new AbortController();let parks=0,resumes=0;
+  const run=(request:string,args:Record<string,unknown>)=>chrome.execute("expert-A",process.cwd(),args,ctrl.signal,[],{
+    inventory:true,exclusive:true,browserExpert:true,used:async()=>{},opened:async()=>{},
+    runtimeAdmission:pool.runtime({profile:"private",owner:"account-A",request,scope:"bound-session/frame",
+      authorize:async()=>true,lifecycle:{park(){parks++},resume(){resumes++}}})
+  });
+  const first=run("open-1",{operation:"browser_tabs",action:"goto",url:"https://example.test/new",view:false});
+  await waitFor(()=>parks===1);assert(!wire.includes("open"));
+  await chrome.gate.run(async()=>{}); // would deadlock if a waiting legacy actor retained Chrome's mutex
+  await run("probe",{operation:"browser_tabs",action:"list",view:false});
+  assert.equal(parks,1);tabs.length=0;pool.changed();const opened=await first;assert.equal(opened.tab,"T1");
+  assert.equal(wire.filter(op=>op==="open").length,1);
+  const replay=await run("open-1",{operation:"browser_tabs",action:"open",url:"https://example.test/new",view:false});
+  assert.equal(replay.alreadyOpened,true);assert.equal(replay.tab,"T1");
+  await run("goto",{operation:"browser_tabs",action:"goto",tab:"T1",url:"https://example.test/current",view:false});
+  assert.equal(parks,1);assert.equal(wire.filter(op=>op==="open").length,1);
+  const legacy=run("legacy",{operation:"new_tab",url:"https://example.test/legacy",observe:"none"});
+  await waitFor(()=>parks===2);await chrome.gate.run(async()=>{});assert(!wire.includes("new_tab"));
+  tabs.length=0;pool.changed();assert.equal((await legacy).tabTag,"T2");assert.equal(resumes,2);
+  // Pre-bridge local policy result must not poison the host forever with an unknown physical slot.
+  tabs.length=0;pool.changed();
+  const local=pool.runtime({owner:"account-A",profile:"private",scope:"f",request:"local-budget",authorize:async()=>true});
+  assert.equal((await local(ctrl.signal,async()=>({status:"not_executed",reason:"tab_budget"}))).reason,"tab_budget");
+  assert.equal((await db.get<any>(pool.storageKey,{})).requests.filter((r:any)=>r.state==="sending").length,0);
+});
+
+import {AsyncCoordinator} from "../server/core/async-coordinator";
+import {TabStageLease} from "../server/core/tab-stage-lease";
+import {Engine} from "../server/core/engine";
+import {Catalog} from "../server/core/catalog";
+import {Subscriptions} from "../server/core/subscriptions";
+import {Auth} from "../server/core/auth";
+import {mkdtemp,rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {chromium} from "./fixtures/tab-cdp";
+import {AbortableSlotQueue} from "../server/core/slot-queue";
+
+test("only a fully suspended browser phase lends its execution permit; each sibling still reacquires it before running",async()=>{
+  const queue=new AbortableSlotQueue(1),signal=new AbortController().signal;await queue.acquire(signal);
+  let surrendered=0,reacquired=0;
+  const permit=new TabStageLease(async s=>{await queue.acquire(s);reacquired++},()=>{queue.release();surrendered++});
+  let now=0;const executionTime=permit.executionClock(()=>now);
+  const batch=permit.batch(3);
+  await Promise.all([batch.start(0,signal),batch.start(1,signal)]);
+  await batch.wait(0).park();assert.equal(surrendered,0);
+  now=10;batch.finish(1);assert.equal(surrendered,1);now=10010;assert.equal(executionTime(),10);
+  await queue.acquire(signal); // Another legitimate running phase has the only slot.
+  const join=batch.start(2,signal);
+  const resume=batch.wait(0).resume(signal);
+  assert.equal(reacquired,0);
+  queue.release();await Promise.all([join,resume]);assert.equal(reacquired,1);now+=11;assert.equal(executionTime(),21);
+  batch.finish(2);batch.finish(0);await batch.finishBatch(signal);assert.equal(surrendered,1);queue.release();
+});
+
+for (const scenario of ["available","busy","intent-updated","owner-revoked","reboot","reboot-steered","reboot-cold","reboot-cold-steered","ui-sandbox","ui-deleted","direct-owner","direct-revoked"] as const) test("actual expert/engine/Chromium: original provider/tool invocation: "+scenario,{
+  skip:!process.env.VEGA_POOL_TEST_CHROME,timeout:45000,
+},async t=>{
+  const blocked=scenario!=="available", invalid=scenario==="intent-updated"||scenario==="owner-revoked";
+  const prev=process.env.VEGA_RUNTIME_TAB_ADMISSION,prevLimit=process.env.VEGA_SERVER_PREVIEW_TAB_LIMIT,prevMode=process.env.VEGA_CLOUD_ISOLATION;
+  process.env.VEGA_RUNTIME_TAB_ADMISSION="1";process.env.VEGA_SERVER_PREVIEW_TAB_LIMIT="2";process.env.VEGA_CLOUD_ISOLATION="0";
+  t.after(()=>{for(const[k,v] of [["VEGA_RUNTIME_TAB_ADMISSION",prev],["VEGA_SERVER_PREVIEW_TAB_LIMIT",prevLimit],["VEGA_CLOUD_ISOLATION",prevMode]] as const)v===undefined?delete process.env[k]:process.env[k]=v;});
+  const dir=await mkdtemp(join(tmpdir(),"vega-expert-native-")),db=await Store.open(join(dir,"db"));
+  t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:50}));
+  const cdp=await chromium(t,join(dir,"cdp")),ctx=(await cdp("Target.createBrowserContext")).browserContextId;
+  const coldMode=scenario.startsWith("reboot-cold");
+  let bootCdp:Awaited<ReturnType<typeof chromium>>|undefined,bootWaits=0,bootLaunches=0;
+  const rootPages=async()=>(await cdp("Target.getTargets")).targetInfos.filter((p:any)=>p.type==="page");
+  const all=async()=>[...await rootPages(),...(bootCdp?(await bootCdp("Target.getTargets")).targetInfos.filter((p:any)=>p.type==="page"):[])];
+  const other=blocked?(await cdp("Target.createTarget",{url:"about:blank"})).targetId:undefined;
+  const privateTabs=async()=>coldMode?(bootCdp?(await bootCdp("Target.getTargets")).targetInfos.filter((p:any)=>p.type==="page"):[]):(await rootPages()).filter((p:any)=>p.browserContextId===ctx);
+  const bridge=new ChromeBridge(true),chrome=new Chrome(db,bridge,"");let creates=0;
+  const tags=new Map<string,string>();
+  const tabList=async()=>(await privateTabs()).map((p:any)=>{
+    if(!tags.has(p.targetId))tags.set(p.targetId,"C1-"+(tags.size+1));
+    return {tag:tags.get(p.targetId)!,active:true,controllable:true,url:p.url};
+  });
+  bridge.request=async(op)=>{
+    if(op==="open"){++creates;const made=(await (coldMode?bootCdp!:cdp)("Target.createTarget",{url:"about:blank",...(!coldMode&&{browserContextId:ctx})})).targetId;
+      const tabs=await tabList();return {tabTag:tags.get(made),tabs};}
+    if(op==="tabs")return {tabs:await tabList()};
+    if(op==="host_capacity_inventory")return {tags:(await tabList()).map((r:any)=>r.tag)};
+    if(op==="status")return {connected:true};
+    throw Error("unexpected browser operation "+op);
+  };
+  t.mock.method(Catalog.prototype,"modelMetadata",async()=>({data:{},at:Date.now()}));
+  const engine=await Engine.create(db,new Catalog(db,new Subscriptions(db,"")),chrome);
+  engine.employee.closed=true;
+  t.after(async()=>{await engine.close();await db.close()});
+  await db.put("config",{model:"p/test",scenes:{lightweight:["p/test"],computer:["p/test"]},provider:{p:{api:"openai-completions",baseURL:"https://unused.invalid",models:{test:{modalities:{input:["text","image"]},limit:{context:128000,output:8192}}}}}});
+  const auth=new Auth(db,"setup"),acct=await auth.setup({setupToken:"setup",username:"browser-owner",password:"test-only-123456"});
+  const emp=await engine.employee.for((await engine.employee.create({name:"native test",cwd:dir},acct.principal.user.id)).id);
+  const id=(await emp.execute("",{action:"add",kind:"todo",title:"open page",text:"native fixture"})).value.id;
+  const master=await db.newSession({employeeId:emp.employeeId,taskId:id,ownerId:acct.principal.user.id,cwd:dir,asyncCoordinator:true,scene:"lightweight",phaseToolsFrozen:["browser_agent"]});
+  await emp.updateTask(id,task=>{task.workSession=master.id;task.status="running"});
+  const profile=engine.browserProfileKey(acct.principal.user.id),pool=engine.browsers.tabPool!;
+  const configure=(eng:Engine,p:ServerTabPool,browser:Chrome)=>{
+    p.attach("externally-registered-test-owner",{active:()=>true,inventory:async()=>(await rootPages()).filter((row:any)=>row.browserContextId!==ctx).map((row:any)=>row.targetId)});
+    if(!coldMode){
+      p.attach(profile,{active:()=>true,inventory:async()=>(await tabList()).map((row:any)=>row.tag)});
+      t.mock.method(eng,"chromeFor",async()=>browser);t.mock.method(eng.browsers,"peek",()=>browser);return;
+    }
+    let ready=false;
+    t.mock.method(eng.browsers,"peek",()=>ready?browser:undefined);
+    t.mock.method(eng,"chromeFor",async(_session:Parameters<Engine["chromeFor"]>[0],signal?:AbortSignal,wait?:import("../server/core/server-tab-pool").TabWaitLifecycle,authorize?:()=>Promise<boolean>)=>{
+      if(ready)return browser;
+      ++bootWaits;let preparing=true;
+      if(wait)await wait.park();
+      try{
+        // Use the same durable startup broker as the actual EmployeeBrowsers
+        // cold path. Native independent headless-shell process, not fake pages.
+        await p.startProfile(profile,{preparing:()=>preparing,active:()=>!!bootCdp,inventory:async()=>(await tabList()).map((r:any)=>r.tag)},
+          signal!,authorize!,async fence=>{bootCdp=await fence(()=>{++bootLaunches;return chromium(t,join(dir,"worker-native"),{withoutWindow:true});});
+            return (await tabList()).map((r:any)=>r.tag);});
+        ready=true;return browser;
+      }finally{preparing=false;p.changed(profile);if(wait&&!signal?.aborted)await wait.resume(signal!);}
+    });
+  };
+  configure(engine,pool,chrome);
+  t.mock.method(engine.handoffs,"ensureBrowserState",async()=>{});
+  const original="only-one-browser-tool",call={id:original,name:"browser_tabs",arguments:{action:"open",url:"https://example.test/observed",view:false}};
+  if(scenario==="ui-sandbox"||scenario==="ui-deleted"||scenario==="direct-owner"||scenario==="direct-revoked"){
+    const {Tools}=await import("../server/core/tools");
+    const standalone=scenario.startsWith("direct-");
+    const stage=standalone?await db.newSession({ownerId:acct.principal.user.id,scene:"computer",cwd:dir})
+      :await db.phaseStage(master,"ui_polish_agent","computer","p/test",7,"visual","visual");
+    stage.turnInProgress=true;await db.saveSession(stage);
+    const snapshot="sb-0123456789abcdef",scopeKey="task:"+emp.employeeId+":"+id;
+    if(!standalone)engine.uiSnapshots.register({
+      id:snapshot,token:"fixture",sessionId:stage.id,scopeKey,name:"local fixture",sourceUrl:"about:blank",sourceTitle:"source",
+      viewport:{width:1,height:1,dpr:1},dir:join(dir,"fixture-snapshot"),localUrl:"http://example.test/preview",serverPath:dir,
+      stats:{stylesheets:0,crossOriginStylesheets:0,assetsInlined:0,assetsFailed:0,canvasesFrozen:0,scriptsStripped:0,totalBytes:0},
+      warnings:[],createdAt:Date.now(),expiresAt:Date.now()+30000});
+    const control=new AbortController();
+    const command=standalone?call:{id:original,name:"ui_snapshot_sandbox",arguments:{op:"open",snapshotId:snapshot,matchViewport:false}};
+    const m=await db.append(stage.id,{role:"assistant",calls:[command],toolScene:"computer"});
+    const tools=await Tools.create(engine,stage,await engine.config(stage),control.signal,()=>{});
+    tools.runtimeCallSeq=m.seq;
+    let requests=0;
+    const raw=bridge.request;
+    bridge.request=async(op,args,signal,client,opts)=>{
+      if(op==="open"){assert(opts?.managedTabAdmission===true,"all managed tool paths transmit a fenced physical request");++requests;}
+      return raw(op,args,signal,client,opts);
+    };
+    const execution=(standalone
+      ? (tools as any).chrome({operation:"browser_tabs",...command.arguments},command)
+      : (tools as any).executeUiPolishTool(command.name,command.arguments,command));
+    const rejected=scenario==="ui-deleted"||scenario==="direct-revoked"?assert.rejects(execution,/快照已删除|权限已变化/):undefined;
+    try{
+      const end=Date.now()+5000;for(;;){
+        if((await db.get<any>(pool.storageKey,{requests:[]})).requests.some((r:any)=>r.state==="queued"))break;
+        assert(Date.now()<end,"original non-browser-specialist tool did not queue");await new Promise(r=>setTimeout(r,10));
+      }
+      assert.equal(requests,0);assert.equal(creates,0);assert.equal((await all()).length,2);
+      await db.put("independent-write",true);assert.equal(await db.get("independent-write",false),true);
+      if(scenario==="ui-deleted")await engine.uiSnapshots.delete(snapshot,scopeKey);
+      if(scenario==="direct-revoked"){await auth.add({username:"other-admin",password:"test-example-123456",role:"admin"});await auth.update(acct.principal.user.id,{disabled:true});}
+      await cdp("Target.closeTarget",{targetId:other});pool.changed();
+      if(rejected){await rejected;assert.equal(creates,0);assert.equal((await privateTabs()).length,0);}
+      else {const result=await execution;assert.equal(requests,1);assert.equal(creates,1);assert.equal((await all()).length,2);
+        assert.match(String(result.value.tabTag||result.value.sandboxTabTag||result.value.tab),/^C1-/);}
+    }finally{control.abort();await execution.catch(()=>{});}
+    return;
+  }
+  let turns=0;
+  engine.providers.chat=async(_m,_s,rs)=>{++turns;
+    if(turns===1)return{role:"assistant",calls:[call]};
+    if(turns===2)return{role:"assistant",text:invalid?"[BLOCKED] 当前授权或用户要求已变化，未创建本次测试页。":"已创建本次测试页。"};
+    if(turns===3){assert.match(String(rs.at(-1)?.text),/no_browser_evidence/);return{role:"assistant",text:"[BLOCKED] 仅确认已新建标签，未核验网页内容。"};}
+    throw Error("unplanned extra model turn: "+JSON.stringify(rs.slice(-3)).slice(-2200));
+  };
+  let stage="",worked=false;const errors:string[]=[];
+  const done=latch();
+  const coord=new AsyncCoordinator(master,1,async(c,phase,sc,onStage)=>{
+    if(c.id==="other"){worked=true;return{outcome:{value:{status:"completed"}}};}
+    try{
+      const s=await db.phaseStage(master,"browser_agent","computer","p/test",phase.seq,phase.callId,"native");stage=s.id;onStage(s.id);
+      await engine.run(s.id,{role:"user",text:"仅打开一个新测试页，然后结束。"},undefined,sc.signal,false);
+      return{outcome:{value:{status:"completed"}},stageId:s.id};
+    }catch(e){errors.push(String(e));throw e;}finally{done.fire();}
+  },()=>{},s=>s);
+  t.after(()=>coord.close());
+  coord.seq=7;
+  const delegate=(key:string)=>({id:key,name:"delegate",arguments:{task:"inspect "+key,scene:"computer",scope:key}});
+  if(scenario.startsWith("reboot")){
+    master.turnInProgress=true;await db.saveSession(master);
+    await db.append(master.id,{role:"user",text:"只打开本次独立测试页。"});
+    const first=delegate("first");
+    coord.seq=(await db.append(master.id,{role:"assistant",calls:[first],toolScene:"lightweight"})).seq!;
+    const dispatch=coord.accept(first);
+    await db.append(master.id,{role:"tool",name:first.name,callId:first.id,phaseWork:dispatch.phaseWork,text:JSON.stringify(dispatch.value)});
+  }else coord.accept(delegate("first"));
+  coord.launch();
+  const until=async(fn:()=>Promise<boolean>,note:string)=>{for(let i=0;i<240;i++){if(await fn())return;await new Promise(r=>setTimeout(r,10));}
+    assert.fail(note+"; errors="+errors+" turns="+turns+" stage="+stage+" last="+JSON.stringify(stage&&await db.lastMessage(stage)));};
+  if(blocked){
+  await until(async()=>(await db.get<any>(pool.storageKey,{requests:[]})).requests.filter((r:any)=>r.state==="queued").length>=(coldMode?2:1),"the exact original tool should be waiting");
+  if(coldMode){assert.equal(bootWaits,1);assert.equal(bootLaunches,0);assert(!bootCdp);}
+  assert.equal(turns,1);assert.equal(creates,0);assert.equal((await all()).length,2);
+  assert.equal((await db.messages(stage)).filter(m=>m.role==="tool"&&m.callId===original).length,0);
+  if(scenario.startsWith("reboot")){
+    const {queuedOriginalTab}=await import("../server/core/tab-continuation");
+    // Atomic disk image of an actual suspended engine, keeping the OS browser
+    // and both physical targets alive. Neither an in-memory waiter nor an
+    // ambiguous sent request is transferred to the fresh Store/Engine.
+    const snapshot=join(dir,"restart.db");
+    await db.db.exec("VACUUM INTO '"+snapshot.replaceAll("'","''")+"'");
+    coord.close();await done.wait;
+    const cold=await Store.open(snapshot),newChrome=new Chrome(cold,bridge,"");
+    const nextEngine=await Engine.create(cold,new Catalog(cold,new Subscriptions(cold,"")),newChrome);
+    nextEngine.employee.closed=true;t.after(async()=>{await nextEngine.close();await cold.close()});
+    const cp=nextEngine.browsers.tabPool!;
+    configure(nextEngine,cp,newChrome);
+    t.mock.method(nextEngine.handoffs,"ensureBrowserState",async()=>{});
+    const originalWorker=await cold.session(stage),originalTab=await queuedOriginalTab(cold,cp,originalWorker,profile);
+    assert(originalTab,"an exact persisted approved browser call must be discoverable after the server disappears");
+    const wrong={...originalTab.identity,scope:originalTab.identity.scope+"other"};
+    assert(!await cp.knownUnsent(wrong));
+    const none={...originalTab.identity,signature:"different"};
+    await assert.rejects(cp.open({...none,signal:new AbortController().signal,authorize:async()=>true,resumeOnly:true},async()=>assert.fail("wrong request was sent")));
+    assert(await cp.knownUnsent(originalTab.identity),"a signature mismatch may not cancel the rightful waiter");
+    // Counterfactual snapshots: these states are NOT a pending unsent grant.
+    // Neither discovery nor resume-only may turn any of them into a physical send.
+    const originalLedger=await cold.get<any>(cp.storageKey,{requests:[]});
+    for(const state of ["sending","live","closed","cancelled","expired","missing"]){
+      const changed=structuredClone(originalLedger),r=changed.requests.find((v:any)=>v.state==="queued"&&v.signature===originalTab.identity.signature);assert(r);
+      if(state==="missing")changed.requests=changed.requests.filter((v:any)=>v!==r);
+      else if(state==="expired")r.at=Date.now()-2*86400000;
+      else r.state=state;
+      await cold.put(cp.storageKey,changed);assert(!await cp.knownUnsent(originalTab.identity),state);
+      await assert.rejects(cp.open({...originalTab.identity,signal:new AbortController().signal,authorize:async()=>true,resumeOnly:true},
+        async()=>assert.fail("unexpected recovery of "+state)));
+    }
+    await cold.put(cp.storageKey,originalLedger);
+    const worker=await nextEngine.employee.for(emp.employeeId);
+    await worker.updateTask(id,t=>{t.supplementPending=true;},{schedule:false});
+    assert(!await queuedOriginalTab(cold,cp,originalWorker,profile));
+    await worker.updateTask(id,t=>{t.supplementPending=false;},{schedule:false});
+    assert(await queuedOriginalTab(cold,cp,originalWorker,profile));
+    let main=0,expert=0;
+    nextEngine.providers.chat=async(_m,_s,rs,_t,_sig,_cb,thread)=>{
+      if(thread===stage){
+        ++expert;
+        const op=rs.find(r=>r.role==="tool"&&r.callId===original);
+        assert(op&&!op.error,"first resumed provider call must already see the real original receipt");
+        return {role:"assistant",text:"[BLOCKED] 已打开测试页；没有核对站点内容。"};
+      }
+      assert.equal(thread,master.id);++main;
+      nextEngine.employee.beginDrain();nextEngine.cancel(master.id,"fixture reached parent after original phase");
+      throw Error("fixture stopped after original work receipt");
+    };
+    // Start the actual service scheduler: it has to rediscover the orphan,
+    // move it back to running, and feed its ordinary recovery prompt to Engine.
+    await nextEngine.employee.start();
+    try{
+      const limit=Date.now()+12000;
+      while(!(nextEngine.active.has(stage)&&(coldMode?bootWaits===2:!await cp.knownUnsent(originalTab.identity)))){
+        if(main+expert || Date.now()>limit){
+          const latest=await worker.findTask(id);
+          assert.fail("fresh Employee scheduler did not recover original child: "+JSON.stringify([main,expert,latest?.status,latest?.result,
+            latest?.recovery?.reason,Array.from(nextEngine.active.keys()),(await cold.messages(master.id)).slice(-3).map(m=>[m.role,m.error,m.text?.slice(0,300)])]));
+        }
+        await new Promise(r=>setTimeout(r,12));
+      }
+      assert.equal(main+expert,0,"no model is needed to rediscover or poll the original operation");
+      assert.equal(creates,0);assert.equal((await all()).length,2);
+      if(coldMode){assert.equal(bootLaunches,0);assert(await cp.knownUnsent(originalTab.identity));}
+      if(scenario.endsWith("-steered"))nextEngine.steer(stage,{role:"user",text:"不要打开刚才那一页"});
+      await cdp("Target.closeTarget",{targetId:other});cp.changed();
+      assert(await nextEngine.employee.waitIdle(15000));
+      if(scenario.endsWith("-steered")){
+        assert.equal(creates,0,"do not send the restored operation under a superseded instruction");
+        if(coldMode)assert.equal(bootLaunches,0,"do not start browser for stale original");
+        assert.equal(expert,0,"a rejected original must not spawn an unowned worker turn");
+        assert((await cold.messages(stage)).some(r=>r.runtime==="steer"&&r.text?.includes("不要打开刚才那一页")));
+        const outcomes=(await cold.messages(stage)).filter(r=>r.role==="tool"&&r.callId===original);
+        assert.equal(outcomes.length,1);assert(outcomes[0].error);assert.equal((await privateTabs()).length,0);
+        return;
+      }
+      assert.equal(main,1);assert.equal(expert,1);assert.equal(creates,1);
+      if(coldMode)assert.equal(bootLaunches,1);
+      const rows=await cold.messages(stage),real=rows.filter(r=>r.role==="tool"&&r.callId===original);
+      assert.equal(real.length,1);assert(!real[0].error,real[0].text);assert.match(real[0].text||"",/C1-/);
+      assert.equal(rows.filter(r=>r.role==="assistant"&&r.calls?.some(c=>c.id===original)).length,1);
+      assert.equal((await cold.session(stage)).phaseRuns?.length,originalWorker.phaseRuns?.length);
+      assert.equal((await cold.sessionsByStageSource(master.id)).length,1);
+      assert.equal((await privateTabs()).length,1);
+      const returns=(await cold.messages(master.id)).filter(r=>r.role==="user"&&r.phaseWork?.stage===stage);
+      assert.equal(returns.length,1);
+    }finally{nextEngine.employee.beginDrain();nextEngine.cancel(master.id);await nextEngine.employee.waitIdle(3000);}
+    return;
+  }
+  coord.seq=8;coord.accept(delegate("other"));coord.launch();await until(async()=>worked,"unrelated work could not acquire the yielded stage");
+  if(scenario==="owner-revoked"){await auth.add({username:"recovery-admin",password:"example-only-123456",role:"admin"});await auth.update(acct.principal.user.id,{disabled:true});}
+  if(scenario==="intent-updated")await emp.updateTask(id,t=>{t.supplementPending=true;t.lastSupplement="不要再打开新标签"});
+  await cdp("Target.closeTarget",{targetId:other});pool.changed();
+  }
+  await done.wait;
+  const rows=await db.messages(stage);assert.deepEqual(errors,[]);assert.equal(turns,invalid?2:3);
+  assert.equal(rows.filter(m=>m.role==="assistant"&&m.calls?.some(c=>c.id===original)).length,1);
+  const out=rows.filter(m=>m.role==="tool"&&m.callId===original);assert.equal(out.length,1);
+  if(invalid){
+    assert(out[0].error,String(out[0].text));assert.equal(creates,0);assert.equal((await privateTabs()).length,0);
+    assert.equal((await db.get<any>(pool.storageKey,{requests:[]})).requests.filter((r:any)=>r.state==="cancelled").length,1);
+    return;
+  }
+  assert(!out[0].error,String(out[0].text));
+  assert.equal(creates,1);assert.equal((await privateTabs()).length,1);assert.equal((await all()).length,2);
+});
+
+test("the parent can surrender only if it is waiting AND every live child is parked, then reclaims before a child runs or a steered parent returns",async t=>{
+  const old=process.env.VEGA_RUNTIME_TAB_ADMISSION;process.env.VEGA_RUNTIME_TAB_ADMISSION="1";
+  t.after(()=>{if(old===undefined)delete process.env.VEGA_RUNTIME_TAB_ADMISSION;else process.env.VEGA_RUNTIME_TAB_ADMISSION=old});
+  const db=await Store.open(":memory:");t.after(()=>db.close());
+  const s=await db.newSession({title:"parent",cwd:process.cwd(),taskId:"only",phaseToolsFrozen:["browser_agent"],asyncCoordinator:true});
+  const begun=latch(),ended=latch(),raw=latch(),started=latch(),resume=latch(),ctrl=new AbortController();let lends=0,takes=0,pass=false;
+  const coord=new AsyncCoordinator(s,2,async(call,_p,control)=>{
+    const batch=TabStageLease.active()!.batch(1);await batch.start(0,control.signal);
+    if(call.id==="a"){
+      await batch.wait(0).park();begun.fire();await raw.wait;
+      await batch.wait(0).resume(control.signal);pass=true;
+    }else{started.fire();await ended.wait;}
+    batch.finish(0);await batch.finishBatch(control.signal);
+    return{outcome:{value:{status:"completed"}}};
+  },()=>{},x=>x,undefined,()=>2,undefined,undefined,{park:()=>{lends++;return true},resume:async()=>{takes++;await resume.wait}});
+  t.after(()=>coord.close());
+  const call=(id:string)=>({name:"delegate",id,arguments:{scene:"computer",task:"original "+id,scope:id}});
+  coord.accept(call("a"));coord.accept(call("b"));coord.launch();await Promise.all([begun.wait,started.wait]);
+  const st={steer:[] as any[]};const wait=coord.wait(st,ctrl.signal);assert.equal(lends,0);
+  ended.fire();await wait;assert.equal(lends,0,"a completed sibling wakes the parent rather than lending it away");
+  await coord.flush(db,()=>{});
+  const nextWait=coord.wait(st,ctrl.signal);assert.equal(lends,1);raw.fire();
+  await waitFor(()=>takes===1);assert.equal(pass,false);resume.fire();await nextWait;
+  assert.equal(pass,true);assert.equal(lends,1);assert.equal(takes,1);
+});
+
+test("restart recovery binds the exact original parent delegation and preserves its continue-working flag",async()=>{
+  const {recoveryDelegate}=await import("../server/core/tab-continuation");
+  const w={id:"w1",scope:"read",phase:{name:"browser_agent",seq:2,callId:"orig"},readOnly:true,coverage:false} as const;
+  const c={id:"orig",name:"delegate",arguments:{scene:"computer",scope:"read",task:"Inspect the page",continueWork:true}};
+  const row={role:"assistant",seq:2,calls:[c]};
+  assert.equal(recoveryDelegate(w,row)?.more,true);
+  assert.equal(recoveryDelegate(w,{...row,calls:[{...c,arguments:{...c.arguments,continueWork:false}}]})?.more,false);
+  for(const changed of [{coverage:true},{sharedChecks:true as const},{questionId:"answer"},{stage:"superseded"},{target:"client"},{scope:"unrelated"}])
+    assert.equal(recoveryDelegate({...w,...changed},row),undefined);
+  for(const changed of [{role:"user"},{seq:3},{calls:[c,c]},{calls:[{...c,id:"other"}]},
+    {calls:[{...c,arguments:{...c.arguments,contextRefs:["recheck private refs"]}}]},
+    {calls:[{...c,arguments:{...c.arguments,_after:["an earlier tool"]}}]}])
+    assert.equal(recoveryDelegate(w,{...row,...changed}),undefined);
+});
+
+test("once managed bridge enforcement is enabled no direct open may bypass host admission",async()=>{
+  const bridge=new ChromeBridge(true);bridge.requireTabAdmission=true;
+  for(const op of ["open","new_tab"]){
+    await assert.rejects(bridge.request(op,{},undefined,"fixture"),/容量调度/);
+    assert.equal(bridge.pending.size,0);
+  }
+  const abort=new AbortController();abort.abort(Error("fixture cancelled"));
+  await assert.rejects(bridge.request("open",{},abort.signal,"fixture",{managedTabAdmission:true}),/fixture cancelled/);
+  assert.equal(bridge.pending.size,0);
+});

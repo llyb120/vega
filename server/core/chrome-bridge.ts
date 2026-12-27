@@ -67,6 +67,10 @@ export class ChromeBridge {
   queued = new EventEmitter();
   onPoll?: () => void;
   onActivity?: () => void;
+  onCapacityChanged?: () => void;
+  /** Private server only. A new page must be sent inside its host admission fence. */
+  requireTabAdmission=false;
+  privateBrowserCookies?:import("./private-browser-cookies").PrivateBrowserCookies;
   version = "0.2.11";
 
   constructor(public privateInstance = false, public runtime = "") {}
@@ -183,6 +187,10 @@ export class ChromeBridge {
         try { msg = JSON.parse(raw.toString()); } catch { return; }
         const cur = this.clients.get(clientId);
         if (cur) cur.at = Date.now();
+        if (msg.type === "capacity_changed") {
+          if (this.privateInstance && cur?.ws === ws && this.primaryID === clientId) this.onCapacityChanged?.();
+          return;
+        }
         if (msg.type === "ping") {
           try { ws.send('{"type":"pong"}'); } catch {}
           return;
@@ -283,18 +291,31 @@ export class ChromeBridge {
     }
   }
 
-  async request(
+  request(operation:string,args:Obj,signal?:AbortSignal,client=this.primary()?.[0],
+    opts?:{timeoutMs?:number;touchActivity?:boolean;managedTabAdmission?:true}):Promise<any>{
+    const response=this.dispatchRequest(operation,args,signal,client,opts);
+    if(operation!=="cookies_export" && operation!=="cookies_import")return response;
+    return response.then(r=>{
+      if(r?.needsRootCookieStore!==true)return r;
+      // Existing tabs use the old tab-negotiated cookie context (including
+      // incognito). Only a tabless private profile uses its own default store.
+      assert(this.privateInstance && this.requireTabAdmission && this.privateBrowserCookies,"无标签 Cookie 存储不可用");
+      return this.privateBrowserCookies.execute(operation,args,signal);
+    });
+  }
+  private async dispatchRequest(
     operation: string,
     args: Obj,
     signal?: AbortSignal,
     client = this.primary()?.[0],
-    opts?: { timeoutMs?: number; touchActivity?: boolean },
+    opts?: { timeoutMs?: number; touchActivity?: boolean; managedTabAdmission?:true },
   ): Promise<any> {
     assert(
       client,
       "Chrome extension is not connected; load local/extension/vega-chrome in Chrome",
     );
     signal?.throwIfAborted();
+    assert(!this.requireTabAdmission || (operation!=="open" && operation!=="new_tab") || opts?.managedTabAdmission===true,"服务器新建标签必须经容量调度");
     if (opts?.touchActivity !== false && operation !== "status" && operation !== "set_proxy") this.onActivity?.();
     const key = id();
     const requestedTimeout =
