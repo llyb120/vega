@@ -7,7 +7,7 @@ import {
 import { activeBotMember, canReadArchiveMedia, BOT_ARCHIVE, BOT_SHARE } from "./bot-sharing";
 import { EventEmitter } from "node:events";
 import type { Store, Session } from "./store";
-import { newOnboarding, transitionOnboarding, type OnboardingAction, type OnboardingState } from "../../shared/onboarding";
+import { ACTIONS, LESSON_IDS, normalizeOnboarding, newOnboarding, transitionOnboarding, type OnboardingAction, type OnboardingState } from "../../shared/onboarding";
 export type Role = "admin" | "operator" | "viewer";
 export type User = {
   id: string;
@@ -236,24 +236,34 @@ export class Auth {
     });
   }
   async onboarding(userId: string): Promise<OnboardingState | null> {
-    return await this.store.object<OnboardingState>("user-onboarding", userId) ?? null;
+    const raw = await this.store.object<Partial<OnboardingState>>("user-onboarding", userId);
+    return raw ? normalizeOnboarding(raw) : null;
+  }
+  /** Idempotent on all sign-ins and on restoration of pre-feature sessions. */
+  async ensureOnboarding(userId: string) {
+    const existing = await this.onboarding(userId);
+    if (existing) return existing;
+    await this.store.run("INSERT OR IGNORE INTO objects(kind,id,data) VALUES(?,?,?)", "user-onboarding", userId, JSON.stringify(newOnboarding()));
+    return this.onboarding(userId);
+  }
+  async applyOnboarding(userId: string, action: unknown, revision: unknown, lessonId?: unknown) {
+    check(ACTIONS.includes(action as OnboardingAction), 400, "Invalid onboarding action");
+    check(typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0, 400, "Invalid onboarding revision");
+    check(action === "go" ? typeof lessonId === "string" && LESSON_IDS.includes(lessonId) : lessonId === undefined, 400, "Invalid tutorial destination");
+    const raw = await this.store.one("SELECT data FROM objects WHERE kind=? AND id=?", "user-onboarding", userId);
+    const current = raw ? normalizeOnboarding(JSON.parse(raw.data)) : null;
+    const next = transitionOnboarding(current, action as OnboardingAction, revision, lessonId as string | undefined);
+    if (!next || next === current) return { onboarding:current, applied:false };
+    // Both dialects compare and update in a single statement; a competing tab
+    // can observe our winning revision but cannot mistake it for its own claim.
+    const write = raw ? await this.store.run("UPDATE objects SET data=? WHERE kind=? AND id=? AND data=?", JSON.stringify(next), "user-onboarding", userId, raw.data)
+      : await this.store.run("INSERT OR IGNORE INTO objects(kind,id,data) VALUES(?,?,?)", "user-onboarding", userId, JSON.stringify(next));
+    return write.changes ? { onboarding:next, applied:true } : { onboarding:await this.onboarding(userId), applied:false };
   }
   async updateOnboarding(userId: string, action: unknown, revision: unknown) {
-    check(typeof action === "string" && ["next", "back", "pause", "resume", "skip", "restart"].includes(action), 400, "Invalid onboarding action");
-    check(typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0, 400, "Invalid onboarding revision");
-    return await this.store.transaction(async () => {
-      const current = await this.onboarding(userId);
-      const next = transitionOnboarding(current, action as OnboardingAction, revision);
-      if (next && next !== current) await this.store.save("user-onboarding", userId, next);
-      return next;
-    });
+    return (await this.applyOnboarding(userId,action,revision)).onboarding;
   }
   async issue(user: User) {
-    // Existing accounts never acquire a tutorial simply by updating Vega.
-    // First successful sign-in is the sole automatic enrollment; persist before lastLogin.
-    if (user.lastLogin === 0) await this.store.transaction(async () => {
-      if (!await this.onboarding(user.id)) await this.store.save("user-onboarding", user.id, newOnboarding());
-    });
     const token = randomBytes(32).toString("base64url"),
       hash = digest(token),
       csrf = randomBytes(32).toString("base64url"),

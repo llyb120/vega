@@ -1,96 +1,109 @@
 <script setup vapor>
-import { computed } from "vue";
-import Icon from "./Icon.vue";
-import { ONBOARDING_STEPS } from "../../shared/onboarding";
-const props = defineProps({
-  state: Object, busy: Boolean, bot: Object, canCreate: Boolean, canChat: Boolean,
-  canModels: Boolean, canTools: Boolean, canBrowser: Boolean, hasDraft: Boolean, inSettings: Boolean,
+import { computed, onMounted, onBeforeUnmount, ref, watch, nextTick } from "vue";
+import { LESSONS } from "../../shared/onboarding";
+import TutorialMatter from "./TutorialMatter.vue";
+import TutorialPrinciples from "./TutorialPrinciples.vue";
+import { CHAPTERS, LABS, demoOutcome } from "./tutorial-demo";
+const props = defineProps({state:{type:Object,required:true},busy:Boolean,canOpen:{type:Function,default:()=>true}});
+const emit = defineEmits(["action","presentation"]);
+const coreRoute = ["hello","intent","citation","browser","sharing","vault","stop"];
+const quick = ref(false);
+const dialog = ref(null), heading = ref(null), map = ref(false), selection = ref(-1);
+const zone = computed(() => Math.max(0,LESSONS.findIndex(row => row.includes(props.state.lessonId))));
+const local = computed(() => LESSONS[zone.value].indexOf(props.state.lessonId));
+const scene = computed(() => LABS[props.state.lessonId] || LABS.hello);
+const outcome = computed(() => demoOutcome(props.state.lessonId,selection.value));
+const lastLesson = computed(() => zone.value === LESSONS.length-1 && local.value === LESSONS[zone.value].length-1);
+watch(() => props.state.lessonId, async () => {
+  selection.value=-1; map.value=false; await nextTick();
+  heading.value?.focus({preventScroll:true}); if (dialog.value) dialog.value.scrollTop=0;
 });
-const emit = defineEmits(["action", "open-create", "choose-bot", "example", "tasks", "settings"]);
-const title = computed(() => ["认识你的热心市民", "交代一个小目标", "跟进任务和成果", "按需设置能力"][props.state.step - 1]);
+const trigger = typeof document !== "undefined" ? document.activeElement : null;
+let paintFrame=0;
+onMounted(() => {
+  if(!props.canOpen() || !dialog.value) {emit("presentation",false);return;}
+  try {dialog.value.showModal();heading.value?.focus({preventScroll:true});}
+  catch {emit("presentation",false);return;}
+  // First paint opportunity, then confirm the modal is still visible. Hidden
+  // tabs, removed dialogs and failed showModal calls never consume the offer.
+  paintFrame=requestAnimationFrame(()=>{paintFrame=requestAnimationFrame(()=>{
+    emit("presentation",!!dialog.value?.open && document.visibilityState==="visible");
+  });});
+});
+onBeforeUnmount(() => { cancelAnimationFrame(paintFrame);dialog.value?.close(); if(trigger?.isConnected) trigger.focus?.({preventScroll:true}); });
+function move(direction) {
+  const next=zone.value+(direction==="next"?1:-1);
+  if(quick.value && coreRoute[next]) emit("action","go",coreRoute[next]); else emit("action", direction);
+}
+function toggleRoute() {
+  quick.value=!quick.value;
+  if(quick.value) destination(coreRoute[zone.value]);
+}
+function destination(id) {
+  map.value=false;
+  if (props.state.lessonId!==id) emit("action","go",id);
+}
 </script>
 <template>
-  <section class="onboarding-guide" aria-label="新手教学">
-    <div class="guide-heading">
-      <div class="guide-progress" aria-label="教学进度">
-        <Icon name="sparkles" :size="17" />
-        <strong>新手教学</strong>
-        <span class="guide-pips" aria-hidden="true">
-          <span v-for="n in ONBOARDING_STEPS" :key="n" :class="{ reached: n <= state.step }"></span>
-        </span>
-        <span class="guide-count" role="status">{{ state.step }} / {{ ONBOARDING_STEPS }}</span>
-      </div>
+  <dialog ref="dialog" class="onboarding-guide" aria-labelledby="lab-head" @cancel.prevent="emit('action','pause')" @keydown.stop>
+    <header class="lab-top">
+      <span class="lab-brand">✦ 星舟练习室</span>
       <div class="guide-dismiss">
-        <button type="button" class="ghost" :disabled="busy" @click="emit('action', 'pause')">稍后</button>
-        <button type="button" class="ghost" :disabled="busy" @click="emit('action', 'skip')">跳过</button>
+        <button type="button" class="ghost" @click="emit('action','pause')">稍后继续</button>
+        <button type="button" class="ghost" @click="emit('action','skip')">跳过教学</button>
       </div>
+    </header>
+    <div class="lab-body">
+      <div class="lab-eyebrow"><span>演练模式</span> 不调用模型 · 不改真实数据</div>
+      <div class="lab-heading"><span class="lab-chapter">第 {{ zone+1 }} / {{ LESSONS.length }} 章 · {{ CHAPTERS[zone][0] }}</span>
+        <button type="button" class="ghost sm" :aria-expanded="map" @click="map=!map">课程目录</button></div>
+      <nav v-if="map" class="lab-map" aria-label="选择示例">
+        <button class="route-mode" type="button" :aria-pressed="quick" :disabled="busy" @click="toggleRoute">{{ quick?'切换完整练习（26 个示例）':'快速上手（每章 1 个示例）' }}</button>
+        <details v-for="(row,c) in LESSONS" :key="row[0]" :open="zone===c">
+          <summary>{{ c+1 }}. {{ CHAPTERS[c][0] }} <small>{{ row.length }} 个示例</small></summary>
+          <button v-for="id in row" :key="id" type="button" :disabled="busy" :aria-current="id===state.lessonId?'step':undefined" @click="quick=false;destination(id)">{{ LABS[id].title }}</button>
+        </details>
+      </nav>
+      <h2 id="lab-head" ref="heading" tabindex="-1">{{ scene.title }}</h2>
+      <p class="lab-story">{{ scene.scene }}</p>
+      <section class="lab-world" aria-label="练习场景">
+        <div class="lab-scene-head"><span>◈ 场景卡</span><small>读书会 · 虚构示例</small></div>
+        <p>{{ scene.before }}</p>
+        <TutorialMatter v-if="state.lessonId==='intent'" @solved="selection=0" />
+        <TutorialPrinciples v-else-if="state.lessonId==='principles'" @solved="selection=0" />
+        <div v-else class="lab-choices"><button v-for="(option,i) in scene.choices" :key="state.lessonId+':'+i" :aria-pressed="selection===i" type="button" @click="selection=i">{{ option[0] }}</button></div>
+        <div class="lab-response" aria-live="polite"><template v-if="outcome"><strong>示例结果</strong><p>{{ outcome }}</p></template><span v-else>{{ state.lessonId==='intent' || state.lessonId==='principles' ? '完成上面的练习即可继续。' : '点一个操作，看结果怎么变。' }}</span></div>
+      </section>
+      <p v-if="state.step===1" class="lab-tip">可按顺序练习，或从课程目录选「快速上手」。设置里随时可以重看。</p>
     </div>
-    <div class="guide-main">
-      <div class="guide-copy" aria-live="polite">
-        <h2>{{ title }}</h2>
-        <p v-if="state.step === 1">{{ bot ? '从侧栏选择热心市民，它可以替你处理工作。也能使用朋友共享给你的热心市民。' : canCreate ? '先召唤一位热心市民，给它起个名字；也可以等别人共享给你。' : '你暂时没有热心市民。请管理员开放创建权限或请朋友共享，也可以先了解其他功能。' }}</p>
-        <p v-else-if="state.step === 2">{{ canChat ? (hasDraft ? '你已经有输入内容了，教学不会替换它。直接说出目标，需要时再自己发送。' : '告诉它目标即可，不需要先设置复杂流程。试填一个简单例子，发送由你决定。') : '有可对话的热心市民后，直接告诉它目标即可。当前没有可发送消息的权限，先了解下一步。' }}</p>
-        <p v-else-if="state.step === 3">任务执行时可以随时查看进度。需要决定的事会提示你；完成后从任务详情查看报告和产物。</p>
-        <p v-else>不需要全部配置就能开始。密码只在正式密码本安全输入，不发到聊天中。没有权限的功能不会在这里开放。</p>
-      </div>
-      <div class="guide-actions">
-        <button v-if="state.step === 1 && bot" class="sm" type="button" @click="emit('choose-bot')">选择热心市民</button>
-        <button v-else-if="state.step === 1 && canCreate" class="sm" type="button" @click="emit('open-create')">前往召唤</button>
-        <button v-if="state.step === 2 && canChat && !hasDraft" class="sm" type="button" @click="emit('example')"><Icon name="chat" :size="14" />填入示例</button>
-        <button v-if="state.step === 3 && bot" class="sm" type="button" @click="emit('tasks')"><Icon name="tasks" :size="14" />查看任务</button>
-      </div>
-    </div>
-    <div v-if="state.step === 4" class="guide-settings">
-      <button type="button" class="guide-link" @click="emit('settings', 'vault')"><Icon name="key" :size="16" /><span><strong>密码本</strong><small>加密保存账号、密钥，按需授权</small></span><Icon name="right" :size="14" /></button>
-      <button v-if="canModels" type="button" class="guide-link" @click="emit('settings', 'scenes')"><Icon name="layers" :size="16" /><span><strong>模型</strong><small>有默认配置时不必更改</small></span><Icon name="right" :size="14" /></button>
-      <button v-if="canTools" type="button" class="guide-link" @click="emit('settings', 'capabilities')"><Icon name="plug" :size="16" /><span><strong>技能 / MCP</strong><small>按需连接工具</small></span><Icon name="right" :size="14" /></button>
-      <button v-if="canBrowser" type="button" class="guide-link" @click="emit('settings', 'browser')"><Icon name="globe" :size="16" /><span><strong>浏览器</strong><small>查看工作或按需登录服务</small></span><Icon name="right" :size="14" /></button>
-    </div>
-    <p v-if="inSettings" class="guide-settings-note">教学不会自动离开设置；前往其他页面前，请先保存编辑中的配置。</p>
-    <div class="guide-footer">
-      <button v-if="state.step > 1" type="button" class="ghost sm" :disabled="busy" @click="emit('action', 'back')"><Icon name="back" :size="14" />上一步</button>
-      <button type="button" class="primary sm" :disabled="busy" @click="emit('action', 'next')">{{ state.step === ONBOARDING_STEPS ? '完成教学' : '下一步' }}<Icon :name="state.step === ONBOARDING_STEPS ? 'check' : 'right'" :size="14" /></button>
-    </div>
-  </section>
+    <footer class="lab-foot">
+      <span class="lab-counter">{{ quick ? "快速 " + (zone+1) + " / 7" : "本章 " + (local+1) + " / " + LESSONS[zone].length }}</span>
+      <button v-if="state.step>1" type="button" class="ghost sm" :disabled="busy" @click="move('back')">上一步</button>
+      <button type="button" class="primary sm" :disabled="busy || !outcome" @click="move('next')">{{ lastLesson?'完成教学':quick || local===LESSONS[zone].length-1?'进入下一章':'下一步' }}</button>
+    </footer>
+  </dialog>
 </template>
 <style scoped>
-.onboarding-guide { flex: none; align-self: center; width: min(100% - 24px, 840px); margin: 8px 12px 4px; padding: 12px 16px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 12px; background: var(--surface); box-shadow: var(--sh-sm); color: var(--text); }
-.guide-heading,.guide-progress,.guide-dismiss,.guide-main,.guide-actions,.guide-footer { display:flex; align-items:center; gap:8px; }
-.guide-heading,.guide-main { justify-content:space-between; }
-.guide-progress { min-width:0; font-size:12px; color:var(--accent-text, var(--accent)); }
-.guide-progress > strong { white-space:nowrap; }
-.guide-pips { display:flex; gap:3px; }
-.guide-pips > span { width:12px; height:4px; border-radius:4px; background:var(--border); }
-.guide-pips > .reached { background:var(--accent); }
-.guide-count { color: var(--text-2); white-space:nowrap; font-variant-numeric:tabular-nums; }
-.guide-dismiss { flex:none; gap:2px; }
-.guide-dismiss button { min-height:32px; font-size:12px; padding:0 7px; }
-.guide-copy { min-width:0; }
-.guide-copy h2 { font-size:16px; margin:5px 0 3px; }
-.guide-copy p { margin:0; font-size:13px; line-height:1.45; color:var(--text-2); }
-.guide-actions { flex:none; }
-.guide-settings-note { color:var(--text-2); font-size:11px; margin:6px 0 0; }
-.guide-footer { justify-content:flex-end; padding-top:8px; }
-.guide-footer button { min-height:34px; }
-.guide-settings { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; margin-top:8px; }
-.guide-link { display:flex; align-items:center; justify-content:flex-start; text-align:left; gap:6px; min-width:0; min-height:44px; padding:7px; }
-.guide-link > .icon-svg:first-child { color:var(--accent); flex:none; }
-.guide-link > span { min-width:0; display:grid; gap:2px; }
-.guide-link strong { font-size:12px; }
-.guide-link small { white-space:normal; font-size:11px; line-height:1.35; color:var(--text-2); }
-@media(max-width:650px) {
-  .onboarding-guide { width:calc(100% - 16px); margin:5px 8px 2px; padding:8px 10px; }
-  .guide-main { align-items:flex-start; flex-wrap:wrap; }
-  .guide-copy h2 { font-size:15px; }
-  .guide-copy p { font-size:12px; }
-  .guide-settings { grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .guide-footer { padding-top:4px; }
-  .guide-footer button,.guide-dismiss button,.guide-actions button { min-height:36px; }
-}
-@media(max-width:340px) { .guide-pips { display:none; } }
-@media(max-height:500px) { .onboarding-guide { max-height:45vh; overflow:auto; } }
-@media(max-width:767px) {
-  /* A software keyboard can shrink the visual viewport without resizing the layout viewport. */
-  .onboarding-guide { max-height:clamp(56px, calc(var(--app-height, 100dvh) - 340px), 45%); overflow-y:auto; overscroll-behavior:contain; }
-}
+.onboarding-guide{color:var(--text);background:var(--surface);padding:0;box-sizing:border-box;width:min(36rem,calc(100vw - 24px));max-width:100%;max-height:calc(100dvh - 24px);border:1px solid var(--border);border-radius:18px;margin:auto;overflow:auto;overscroll-behavior:contain;box-shadow:0 12px 56px #12203b35}
+.onboarding-guide::backdrop{background:#121c2e66}
+.lab-top,.lab-heading,.lab-scene-head,.lab-foot,.guide-dismiss{display:flex;align-items:center;gap:8px;justify-content:space-between}
+.lab-top,.lab-foot{padding:9px 18px;border-bottom:1px solid var(--border)}.lab-brand{font-weight:700;white-space:nowrap}.guide-dismiss{gap:0}.guide-dismiss button{padding:4px 8px;min-height:40px;font-size:12px}
+.lab-body{padding:17px 20px 12px}.lab-eyebrow,.lab-tip,.lab-counter,.lab-scene-head small,.lab-map small{font-size:12px;color:var(--text-2)}.lab-eyebrow span,.lab-chapter{color:var(--accent-text,var(--accent));font-weight:650}.lab-eyebrow span{padding:3px 6px;background:var(--accent-soft,var(--hover));border-radius:5px}.lab-heading{margin-top:14px}.lab-chapter{font-size:13px}.lab-body h2{font-size:22px;line-height:1.3;margin:12px 0 4px;overflow-wrap:anywhere}.lab-story,.lab-world p{line-height:1.55;font-size:14px;margin:4px 0 12px}
+.lab-world{border:1px solid var(--border);border-radius:12px;padding:14px;background:var(--bg);margin-top:14px}.lab-scene-head{font-size:12px;color:var(--text-2);margin-bottom:10px}.lab-choices{display:flex;flex-wrap:wrap;gap:6px}.lab-choices button,.lab-map button{min-height:40px;height:auto;text-align:left;white-space:normal;line-height:1.4;overflow-wrap:anywhere}.lab-choices button[aria-pressed=true]{border-color:var(--accent);color:var(--accent-text,var(--accent))}.lab-response{border-top:1px solid var(--border);margin-top:14px;padding-top:12px;color:var(--text-2);font-size:13px}.lab-response strong{color:var(--text)}.lab-response p{margin:4px 0 0}.lab-map{max-height:32dvh;overflow:auto;padding:9px;border:1px solid var(--border);border-radius:8px}.lab-map summary{cursor:pointer;padding:8px 3px}.lab-map button{display:block;width:100%;margin:2px 0}.lab-foot{border-top:1px solid var(--border);border-bottom:0;justify-content:flex-end;position:sticky;bottom:0;background:var(--surface)}.lab-counter{margin-right:auto}.lab-foot button{min-height:40px}
+@media(max-width:400px){.lab-body{padding:12px}.lab-top,.lab-foot{padding:7px 10px}.lab-brand{font-size:14px}.lab-body h2{font-size:19px}.lab-world{padding:10px}.lab-choices button{width:100%}}
+
+/* The two multi-step labs share the original dialog and navigation. */
+.lab-world :deep(.lab-flow){display:grid;gap:8px}
+.lab-world :deep(.lab-flow button){min-height:40px;white-space:normal;overflow-wrap:anywhere}
+.lab-world :deep(.lab-switches){display:flex;gap:6px;flex-wrap:wrap}
+.lab-world :deep(.lab-switches button[aria-pressed=true]){color:var(--accent-text,var(--accent));border-color:var(--accent);background:var(--accent-soft,var(--hover))}
+.lab-world :deep(.lab-inset),.lab-world :deep(.lab-rule){background:var(--surface);padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:14px}
+.lab-world :deep(.lab-flow p),.lab-world :deep(.lab-flow ul){margin:4px 0;line-height:1.5;font-size:14px}
+.lab-world :deep(.lab-flow ul){padding-inline-start:1.25em}
+.lab-world :deep(.lab-rule){display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center}
+.lab-world :deep(.lab-rule p){grid-column:1/-1}
+.lab-world :deep(.lab-timeline){border-left:2px solid var(--border);list-style:none;padding:0 0 0 12px;margin:8px 0 2px 5px}
+.lab-world :deep(.lab-timeline li){position:relative;margin:8px 0;line-height:1.45}
+.lab-world :deep(.lab-timeline li::before){content:"";position:absolute;left:-17px;top:.48em;border-radius:50%;width:8px;height:8px;background:var(--accent);box-shadow:0 0 0 2px var(--surface)}
+.lab-world :deep(.lab-timeline time),.lab-world :deep(.lab-example small){color:var(--text-2)}
 </style>

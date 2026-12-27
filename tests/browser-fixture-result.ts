@@ -12,7 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
  */
 export async function browserFixtureResult(
   browser: string, url: string, profile: string,
-  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string; touch?: boolean; screenshotPath?: string; allowPopups?: boolean } = {},
+  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string; touch?: boolean; screenshotPath?: string; allowPopups?: boolean; reducedMotion?: boolean; allowFixtureEscape?: boolean } = {},
 ): Promise<string> {
   const address = new URL(url);
   if (address.protocol !== "http:" || address.hostname !== "127.0.0.1")
@@ -82,6 +82,8 @@ export async function browserFixtureResult(
     const { sessionId } = await call("Target.attachToTarget", { targetId, flatten: true });
     await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }, sessionId);
     if (opts.touch) await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 }, sessionId);
+    if (opts.reducedMotion) await call("Emulation.setEmulatedMedia", {features:[{name:"prefers-reduced-motion",value:"reduce"}]},sessionId);
+    let pressedEscape = false;
     const navigation = await call("Page.navigate", { url }, sessionId);
     if (navigation.errorText) throw Error(navigation.errorText);
     while (Date.now() < deadline) {
@@ -90,7 +92,12 @@ export async function browserFixtureResult(
           expression: "document.getElementById('result')?.textContent", returnByValue: true,
         }, sessionId);
         const result = evaluation.result?.value;
-        if (typeof result === "string" && result.trim() && result !== "pending") {
+        if (opts.allowFixtureEscape && result === "press-escape") {
+          if (!pressedEscape) {
+            pressedEscape=true;
+            for (const type of ["rawKeyDown","keyUp"]) await call("Input.dispatchKeyEvent",{type,key:"Escape",code:"Escape",windowsVirtualKeyCode:27},sessionId);
+          }
+        } else if (typeof result === "string" && result.trim() && result !== "pending") {
           // The report fixture requests a passing screenshot; the toolbar also
           // records the failing baseline for visual comparison. Keep both.
           const paths = [opts.screenshotPath, result === "PASS" ? opts.screenshot : undefined].filter((path): path is string => Boolean(path));

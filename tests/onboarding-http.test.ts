@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createServer } from "node:http";
+import { mkdtemp,rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { createApp,toNodeListener } from "h3";
+import { initialize,createShutdownLifecycle } from "../server/core/application";
+import { Catalog } from "../server/core/catalog";
+import { HeadlessBrowser } from "../server/core/headless";
+import { ChromeBridge } from "../server/core/chrome-bridge";
+import gate from "../server/middleware/auth";
+import router from "../server/routes/api/[...path]";
+
+test("real login, session restore, CSRF, account-only tutorial claims, revocation and fail-open authentication",async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"vega-teaching-auth-"));
+  const server=createServer(toNodeListener(createApp().use(gate).use("/api",router)));
+  await new Promise<void>((ok,reject)=>{server.once("error",reject);server.listen(0,"127.0.0.1",ok);});
+  const address=server.address();assert(address && typeof address!=="string");
+  const origin="http://127.0.0.1:"+address.port;
+  const env={DB_TYPE:"sqlite",VEGA_DB:join(dir,"local.db"),VEGA_WORKSPACE_ROOT:dir,VEGA_TOKEN:"synthetic-tutorial-setup-fixture",VEGA_PUBLIC_URL:origin,VEGA_CLOUD_ISOLATION:"0"};
+  const before=Object.fromEntries(Object.keys(env).map(k=>[k,process.env[k]]));Object.assign(process.env,env);
+  t.mock.method(Catalog.prototype,"modelMetadata",async()=>({data:{},at:Date.now()}));
+  t.mock.method(HeadlessBrowser.prototype,"start",async()=>{});
+  t.mock.method(ChromeBridge.prototype,"start",async()=>{});
+  let close:(()=>Promise<void>)|undefined;
+  t.after(async()=>{await close?.();await new Promise<void>(r=>server.close(()=>r()));for(const [k,v] of Object.entries(before)) if(v===undefined) delete process.env[k];else process.env[k]=v;await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100});});
+  const app=await initialize("","");app.engine.employee.closed=true;close=createShutdownLifecycle(app,{disabled:true}).closeAll;
+  const password="synthetic-only-password";
+  const post=async(path:string,data:unknown,cookie="",csrf="")=>{
+    const res=await fetch(origin+"/api/"+path,{method:"POST",headers:{Origin:origin,"Content-Type":"application/json",Cookie:cookie,"X-CSRF-Token":csrf},body:JSON.stringify(data),signal:AbortSignal.timeout(8000)});
+    return {code:res.status,cookie:res.headers.get("set-cookie")?.split(";")[0]||"",data:await res.json() as any};
+  };
+  const owner=await post("auth/setup",{username:"owner",password,setupToken:env.VEGA_TOKEN});assert.equal(owner.code,200);assert.equal(owner.data.onboarding.autoPresented,false);
+  const v=await app.auth.add({username:"viewer",role:"viewer",password});
+  const login=await post("auth/login",{username:"viewer",password});assert.equal(login.code,200);assert.equal(login.data.onboarding.autoPresented,false);
+  // An authenticated account from before this feature has no marker at all.
+  await app.store.remove("user-onboarding",v.id);
+  const me=async()=>await (await fetch(origin+"/api/auth/me?bootstrap=1",{headers:{Cookie:login.cookie}})).json() as any;
+  assert.equal((await me()).onboarding.revision,1);
+  const authPost=(data:unknown)=>post("auth/onboarding",data,login.cookie,login.data.csrfToken);
+  const both=await Promise.all([authPost({action:"claim",revision:1}),authPost({action:"claim",revision:1})]);
+  assert.deepEqual(both.map(r=>r.code),[200,200]);assert.equal(both.filter(r=>r.data.applied).length,1);
+  assert(both.every(r=>r.data.onboarding.autoPresented===false && r.data.onboarding.offerUntil>0));
+  const second=await post("auth/login",{username:"viewer",password});assert.equal(second.code,200);
+  const authPost2=(data:unknown)=>post("auth/onboarding",data,second.cookie,second.data.csrfToken);
+  assert.equal((await authPost2({action:"claim",revision:2})).data.applied,false);
+  assert.equal((await post("auth/onboarding",{action:"skip",revision:2},login.cookie)).code,403);
+  assert.equal((await authPost({action:"release",revision:2})).data.onboarding.autoPresented,false);
+  assert.equal((await authPost2({action:"claim",revision:3})).data.applied,true);
+  assert.equal((await authPost({action:"present",revision:2})).data.applied,false);
+  assert.equal((await authPost2({action:"present",revision:4})).data.onboarding.autoPresented,true);
+  assert.equal((await authPost2({action:"present",revision:4})).data.applied,false);
+  assert.equal((await authPost2({action:"present",revision:4})).data.onboarding.autoPresented,true);
+  assert.equal((await authPost2({action:"go",revision:5,lessonId:"vault"})).data.onboarding.lessonId,"vault");
+  assert.equal((await app.auth.onboarding(owner.data.user.id))?.autoPresented,false);
+  await post("auth/logout",{},login.cookie,login.data.csrfToken);
+  assert.equal((await authPost({action:"skip",revision:6})).code,401);
+  // A broken optional progress read must not turn an otherwise valid login into 500.
+  t.mock.method(app.auth,"ensureOnboarding",async()=>{throw Error("synthetic unavailable progress");});
+  const degraded=await post("auth/login",{username:"viewer",password});assert.equal(degraded.code,200);
+  assert.equal(degraded.data.user.id,v.id);assert.equal(degraded.data.onboarding,null);
+});
