@@ -1,7 +1,8 @@
 import type { Task } from "./employee";
 import type { Message, Store } from "./store";
 import { assert, id } from "./util";
-import { canUseHistoryDialog } from "./bot-sharing";
+import { BOT_SHARE,canUseHistoryDialog,type BotShare } from "./bot-sharing";
+import { RETIRED_TASK_HISTORY } from "./retired-task-history";
 
 /** Matter identity is display/business scope only: never execution, authorization,
  * evidence, planning, workspace or a continuation checkpoint. */
@@ -99,11 +100,130 @@ async function standalone(store:Store,employee:string,task:Task,scope:MatterScop
  * instruction: a new task must have its own membership or gets a new matter.
  * Existing normal writes need no additional SQL. All callers hold the task
  * writer transaction. */
+// The read plan can precede a concurrent first real write of the exact old
+// root. A MySQL snapshot may not see its new registry rows even when the
+// anchor locking read already sees the new ID. Re-read the real membership
+// and authority with the same current-read lock, never invent an alias or
+// change an already assigned root. Only a same-root materialization may be
+// adopted in this exceptional decision-to-lock window.
+async function currentMaterializedRoot(store:Store,employee:string,owner:string,task:Task,target:Task,scope:MatterScope,path:{id:string;stamp:string}[],sourceStamp:(t:Task)=>string,eligible:(t:Task)=>boolean){
+ if(!validId(target.matterId)||target.status==="deleted")return;
+ const lock=store.db.dialect==="mysql"?" FOR UPDATE":"";
+ const raw=async(kind:string,key:string)=>store.one("SELECT data FROM objects WHERE kind=? AND id=?"+lock,kind,key);
+ const read=async<T>(kind:string,key:string):Promise<T|undefined>=>{
+  const row=await raw(kind,key);if(!row)return;
+  try{return JSON.parse(row.data) as T;}catch{return;}
+ };
+ const record=await read<MatterRecord>(recordKind(employee),target.matterId);
+ if(!record||record.id!==target.matterId||record.rootTaskId!==target.id||(record.anchorTaskId||record.rootTaskId)!==target.id||
+    !record.scope||!sameScope(record.scope,scope)||!fitsTask(record,employee,owner,target)||!fitsTask(record,employee,owner,task))return;
+ const currentBinding=async(t:Task)=>{
+  const member=await read<MatterMember>(memberKind(employee,record.id),memberKey(t));
+  return member?.taskId===t.id&&member.scopeKey===scopeKey(record.scope)&&/^mb[0-9a-f]{32}$/.test(member.binding||"");
+ };
+ if(!await currentBinding(target))return;
+ if(await raw(RETIRED_TASK_HISTORY,target.id)||await raw(RETIRED_TASK_HISTORY,task.id))return;
+ const profile=employee==="default"?
+  await store.one("SELECT value AS data FROM settings WHERE name=?"+lock,"employee"):
+  await raw("employee",employee);
+ if(!profile)return;
+ try{if(JSON.parse(profile.data).ownerId!==owner)return;}catch{return;}
+ if(scope.actorId!==owner){
+  if(scope.kind!=="dm"||!scope.dialogId)return;
+  const share=await read<BotShare>(BOT_SHARE,employee),user=await store.one("SELECT role,disabled FROM web_users WHERE id=?"+lock,scope.actorId);
+  const grant=share?.ownerId===owner&&share.employeeId===employee&&Array.isArray(share.members)&&share.members.find(m=>m.userId===scope.actorId);
+  if(!grant||grant.access!=="use"||grant.session!==scope.dialogId||!user||user.disabled||user.role==="viewer")return;
+ }
+ const readTask=async(id:string)=>{
+  const row=await store.one("SELECT data,active FROM employee_tasks WHERE employee=? AND id=?"+lock,employee,id);
+  if(!row)return;
+  try{return JSON.parse(row.data) as Task;}catch{return;}
+ };
+ // The actual root is already locked. Follow the previously proved path
+ // rootward→leafward, rejecting a changed edge, retired intermediate, or
+ // explicit assignment outside this same real scope. No fresh title/chain
+ // guessing from a newly visible unrelated row.
+ for(const source of [...path].reverse()){
+  const middle=await readTask(source.id);
+  if(!middle||middle.status==="deleted"||!eligible(middle)||sourceStamp(middle)!==source.stamp||await raw(RETIRED_TASK_HISTORY,middle.id))return;
+  if(middle.matterId&&(middle.matterId!==record.id||!fitsTask(record,employee,owner,middle)||!await currentBinding(middle)))return;
+ }
+ // Do not overwrite a genuine same-row assignment made by a concurrent
+ // write. The old work object's missing matterId is not proof of absence.
+ const now=await readTask(task.id);
+ if(!now||now.status==="deleted"||!eligible(now)||sourceStamp(now)!==sourceStamp(task))
+  throw Error("Historical task changed during current binding check");
+ if(now.matterId){
+  if(now.matterId!==record.id||!await currentBinding(now))throw Error("Historical task has a different current binding");
+  return {record,existing:true};
+ }
+ return {record,existing:false};
+}
+
+// A current, genuine historical edge may become a display membership on the
+// real first host mutation, *not* via a GET or an invented execution grant.
+// If a child is the first row touched, make its known historical root real
+// in that same transaction; an old root's other fields and archived data
+// remain intact. No new-row path or already registered row is regrouped.
+async function materializeLegacyDisplayMatter(store:Store,employee:string,owner:string,task:Task,scope:MatterScope){
+ const {HistoryCatalog,legacySourceStamp,legacyDisplayEligible,activeHistory}=await import("./historical-matters");
+ const plan=await new HistoryCatalog(store,{employee,owner,user:owner,mine:true}).planLegacyWrite(task,scope);
+ if(!plan)return false;
+ // SQLite's existing task write transaction owns the writer. MySQL holds
+ // the actual anchor row lock while touching its display membership. A
+ // concurrent explicit change cannot be overwritten by a stale projection.
+ const row=await store.one("SELECT data,active FROM employee_tasks WHERE employee=? AND id=?"+(store.db.dialect==="mysql"?" FOR UPDATE":""),employee,plan.id);
+ if(!row)return false;
+ const target=JSON.parse(row.data) as Task;
+ if(!legacyDisplayEligible(target)||target.status==="deleted"||legacySourceStamp(target)!==plan.stamp)return false;
+ const targetScope=await taskMatterScope(store,employee,owner,target);
+ if(!targetScope||!sameScope(targetScope,scope)||scope.kind==="dm"&&scope.actorId!==scope.ownerId&&!await canUseHistoryDialog(store,employee,scope.actorId,scope.dialogId))return false;
+ if((target.matterId||undefined)!==plan.matterId){
+  // A previous genuinely assigned identity or an explicitly different
+  // root is not this race. A new same-root, same-scope membership is.
+  if(plan.matterId||plan.self||!target.matterId)return false;
+  const real=await currentMaterializedRoot(store,employee,owner,task,target,scope,plan.path,legacySourceStamp,legacyDisplayEligible);
+  if(!real)return false;
+  if(real.existing)task.matterId=real.record.id;else await assign(store,employee,task,real.record);
+  return true;
+ }
+ if(plan.matterId){
+  const existing=await registeredMatter(store,employee,owner,target);
+  if(!existing||existing.id!==plan.matterId||!sameScope(existing.scope,scope))return false;
+ }
+ if(plan.self){task.matterId=plan.matterId;return true;}
+ const had=target.matterId;
+ const conflict=Error("Legacy display anchor changed during materialization");
+ try{
+  await store.transaction(async()=>{
+   if(!await attachMatter(store,employee,owner,task,target,scope))throw conflict;
+   if(had)return;
+   // Keep all other bytes of the old record's logical content, including
+   // original task/source identity, status, versions and attachment refs.
+   // Do not rederive active/chain/status columns or expose a new execution.
+   const save=await store.run("UPDATE employee_tasks SET data=? WHERE employee=? AND id=? AND data=?",JSON.stringify(target),employee,target.id,row.data);
+   if(save.changes!==1)throw conflict;
+   // Only a genuinely effective present-tense intent on the newly bound
+   // active root may get an event. No past publication/decision is replayed.
+   if(Number(row.active)===1&&activeHistory(target.status)){
+    const {indexMatterIntent}=await import("./matter-outcomes");
+    await indexMatterIntent(store,employee,owner,target,JSON.parse(row.data),{intentOnly:true});
+   }
+  });
+  return true;
+ }catch(e){
+  delete task.matterId;
+  if(e!==conflict)throw e;
+  return false;
+ }
+}
+
 export async function ensureTaskMatter(store:Store,employee:string,owner:string,task:Task,newRow=false,scope?:MatterScope) {
   if(task.matterId&&!newRow)return;
   if(task.matterId&&await registeredMatter(store,employee,owner,task))return;
   const bound=scope||await taskMatterScope(store,employee,owner,task);
-  if(bound)await standalone(store,employee,task,bound);
+  if(bound&&(!newRow&&!task.matterId&&await materializeLegacyDisplayMatter(store,employee,owner,task,bound)))return;
+ if(bound)await standalone(store,employee,task,bound);
 }
 
 /** Explicit attachment by a validated current user selection or a confirmed

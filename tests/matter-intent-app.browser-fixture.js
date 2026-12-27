@@ -10,7 +10,7 @@ function check(ok,label){if(!ok)throw Error(label+"; "+(document.body.innerText|
 async function wait(fn,label,ms=12000){
  const end=Date.now()+ms;
  do{await nextTick();const value=fn();if(value)return value;await new Promise(r=>setTimeout(r,30))}while(Date.now()<end);
- throw Error(label+"; "+(document.body.innerText||"").slice(0,1000)+"; requests="+JSON.stringify(requests.slice(-8)));
+ throw Error(label+"; "+(document.body.innerText||"").slice(0,1000)+"; errors="+errors.join(";")+"; requests="+JSON.stringify(requests.slice(-8)));
 }
 const panel=()=>document.querySelector(".matter-workspace"),contents=()=>panel()?.innerText||"";
 const navTab=text=>[...document.querySelectorAll(".employee-tabs button")].find(e=>e.querySelector(".tab-name")?.textContent.trim()===text&&e.getClientRects().length);
@@ -29,7 +29,7 @@ async function choose(id){if(selector().value!==id){selector().value=id;selector
   history.replaceState(null,"","/employees/"+encodeURIComponent(selectedBot)+"/intent");
   window.fetch=async(url,init={})=>{
    const u=new URL(url,location.href), method=String(init.method||"GET").toUpperCase();
-   if(u.pathname.startsWith("/api/"))requests.push({path:u.pathname,query:u.search,method});
+   const receipt={path:u.pathname,query:u.search,method,status:"pending"};if(u.pathname.startsWith("/api/"))requests.push(receipt);
    if(holdNext&&u.pathname.endsWith("/matter-feed")){
     holdNext=false;
     // Capture an authentic earlier response. Ignore client cancellation in this
@@ -38,7 +38,7 @@ async function choose(id){if(selector().value!==id){selector().value=id;selector
     held=true;await new Promise(r=>release=r);
     return new Response(bytes,{status:res.status,headers:res.headers});
    }
-   return nativeFetch(url,init);
+   const response=await nativeFetch(url,init);receipt.status=response.status;return response;
   };
   app=createVaporApp(App);app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
   if(scenario==="first"){
@@ -70,7 +70,33 @@ async function choose(id){if(selector().value!==id){selector().value=id;selector
   await choose(fixture.matterId);await wait(()=>contents().includes("模型使用指南")&&contents().includes("官网套餐清单"),"cross-execution publications");
   check(navTab("事项")?.getAttribute("aria-current")==="page","matter tab not selected");
   check(!/对应执行|阶段记录|任务创建|未完结任务|最新进展/.test(contents()),"execution-management noise");
-  check(![...selector().options].some(x=>x.value===fixture.legacyId),"legacy record was guessed");
+  check(!navTab("任务"),"duplicate public Tasks entry");
+  const legacy=[...selector().options].find(x=>x.textContent==="历史独立记录");
+  check(legacy&&legacy.value!==fixture.legacyId,"genuine old source missing from single directory");
+  if(scenario==="owner"){
+    await choose(legacy.value);
+    async function originals(){
+      await wait(()=>contents().includes("打开原记录")||button(panel(),"查看相关原记录"),"original entry missing");
+      const show=button(panel(),"查看相关原记录");if(show)show.click();
+      await wait(()=>contents().includes("打开原记录"),"historical original missing");
+      return [...panel().querySelectorAll(".archive li")].find(e=>e.textContent.includes("历史独立记录"));
+    }
+    const id=legacy.value;
+    for(let repeat=0;repeat<(innerWidth===320?3:1);repeat++){
+      const row=await originals();check(row,"exact old root missing from original records");
+      button(row,"打开原记录").click();await wait(()=>location.pathname.endsWith("/tasks/"+fixture.legacyId),"old link must open the exact original");
+      navTab("事项").click();await wait(()=>selector()?.value===id,"return from historical original keeps the same matter "+repeat);
+    }
+    await wait(()=>button(panel(),"意图"),"legacy tab after exact navigation");
+    button(panel(),"意图").click();await wait(()=>contents().includes(fixture.legacyGoal),"historical current intent disappeared");
+    if(innerWidth===320){
+      check(id.startsWith("old."),"fixture must begin as an old display identity");
+      check((await nativeFetch("/__matter_transition/legacy-materialized",{method:"POST"})).ok,"real legacy first write failed");
+      await wait(()=>selector()?.value.startsWith("mt")&&selector()?.selectedOptions[0]?.textContent==="历史独立记录"&&contents().includes(fixture.legacyGoal),"selected old matter did not follow real canonical ID through SSE");
+      check([...panel().querySelectorAll("li")].filter(e=>e.textContent.includes(fixture.legacyGoal)).length===1,"materialization duplicated current intent");
+    }
+    button(panel(),"产物与结论").click();await choose(fixture.matterId);await wait(()=>contents().includes("官网套餐清单"),"modern timeline did not recover");
+  }
   const li=[...panel().querySelectorAll("li")].find(i=>i.textContent.includes("官网套餐清单"));
   check([...panel().querySelectorAll("li")].filter(i=>i.textContent.includes("官网套餐清单")).length===1,"family not folded");
   button(li,"查看原文").click();await wait(()=>contents().includes("修订版：套餐年付四十二元。"),"exact current source");
@@ -95,6 +121,17 @@ async function choose(id){if(selector().value!==id){selector().value=id;selector
   else check(contents().includes(fixture.pendingQuestion),"actual pending decision missing");
   button(panel(),"意图").click();await wait(()=>contents().includes(fixture.currentGoal),"current intent");
   check(!contents().includes(fixture.rootGoal)&&!contents().includes(fixture.oldGoal),"terminal or superseded intent was exposed");geometry();
+  check(contents().includes(fixture.mixedGoal),"active historical continuation missing from the same matter");
+  const mixedCards=[...panel().querySelectorAll("li")].filter(e=>e.textContent.includes(fixture.mixedGoal));check(mixedCards.length===1,"duplicated projected current intent");
+  button(mixedCards[0],"查看意图").click();await wait(()=>contents().includes(fixture.mixedGoal)&&contents().includes("返回时间线"),"exact original intent");
+  button(panel(),"返回时间线").click();await nextTick();
+  if(scenario==="owner"&&innerWidth===320){
+    const revise=async step=>check((await nativeFetch("/__matter_transition/"+step,{method:"POST"})).ok,"fixture projected intent transition failed");
+    await revise("mixed-revised");
+    await wait(()=>contents().includes(fixture.mixedUpdated)&&!contents().includes(fixture.mixedGoal),"updated projected intent did not follow real SSE");
+    await revise("mixed-original");
+    await wait(()=>contents().includes(fixture.mixedGoal)&&!contents().includes(fixture.mixedUpdated),"prior synthetic case did not reset");
+  }
   if(scenario==="readonly"||scenario==="revoke")check(!contents().includes(fixture.privateMarker),"private intent leaked");
   if(scenario==="lifecycle"){
     const change=async step=>check((await nativeFetch("/__matter_transition/"+step,{method:"POST"})).ok,"fixture lifecycle failed");

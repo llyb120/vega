@@ -113,9 +113,16 @@ test("real App matter workspace shows published revisions and active intentions 
  const activeOther=await add(title,"另外一个活跃事项");
  await employee.updateTask(activeOther,t=>{t.status="queued";t.requirementHistory=[version(otherGoal),{goal:"SYNTHETIC_MALFORMED_LATEST"} as any];});
  const legacyId="fixture-legacy-matter-singleton";
- const legacy={id:legacyId,employeeId:bot.id,creatorId:owner.id,title:"历史独立记录",text:"旧要求",status:"queued",profile:"lightweight",cwd:dir,owner:{token:"",name:""},createdAt:now-500,plan:[],progress:[]};
+ const legacy={id:legacyId,employeeId:bot.id,creatorId:owner.id,title:"历史独立记录",text:"旧要求",status:"queued",profile:"lightweight",cwd:dir,owner:{token:"",name:""},createdAt:now-500,plan:[],progress:[],chainId:"fixture-ui-old-lineage",chainSeq:1};
  await store.putEmployeeTask(bot.id,legacyId,true,legacy.createdAt,JSON.stringify(legacy));
- const matterId=(await employee.findTask(a))!.matterId!,otherMatter=(await employee.findTask(other))!.matterId!;
+ const legacyGoal="旧事项待办仍有效";
+ const legacyChild={...legacy,id:"fixture-legacy-ui-child",title:"关联旧记录",status:"running",createdAt:legacy.createdAt+1,chainSeq:2,parentId:legacyId,origin:legacyId,edgeKind:"follow_up",requirementHistory:[version(legacyGoal)]};
+ await store.putEmployeeTask(bot.id,legacyChild.id,true,legacyChild.createdAt,JSON.stringify(legacyChild));
+ const anchor=(await employee.findTask(a))!;
+ const mixedGoal="同一事项的真实历史续作还在确认",mixedUpdated="历史续作现在改查最新官网";
+ const mixed={...legacy,id:"fixture-mixed-history-live",title:"运行中的旧续作",createdAt:now+1000,chainId:anchor.chainId,chainSeq:999,parentId:a,origin:a,edgeKind:"follow_up",status:"running",requirementHistory:[version(mixedGoal,0,1,{at:now+1001})]};
+ await store.putEmployeeTask(bot.id,mixed.id,true,mixed.createdAt,JSON.stringify(mixed));
+ const matterId=anchor.matterId!,otherMatter=(await employee.findTask(other))!.matterId!;
  assert.equal((await employee.findTask(currentTask))!.matterId,matterId);
  assert.notEqual(otherMatter,matterId);
  const route=botPath+"/tasks/"+encodeURIComponent(currentTask)+"/matter";
@@ -176,8 +183,8 @@ test("real App matter workspace shows published revisions and active intentions 
  const emptyBot=await post("/employees",{name:"首次事项 Bot",cwd:dir}),empty=await engine.employee.for(emptyBot.id);
  const pagedBot=await post("/employees",{name:"分页事项 Bot",cwd:dir}),paged=await engine.employee.for(pagedBot.id);
  for(let i=0;i<31;i++)await paged.execute("",{action:"add",kind:"todo",title:"目录事项-"+String(i).padStart(2,"0"),text:"独立事项"});
- const fixture={emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
- let reopened="",firstTask="";
+ const fixture={emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
+ let reopened="",firstTask="",afterLegacyMaterialization:typeof before|undefined;
  transition=async step=>{
   if(step==="first"){
     firstTask=(await empty.execute("",{action:"add",kind:"todo",title:"首个新事项",text:"第一次异步创建"})).value.id;
@@ -190,12 +197,23 @@ test("real App matter workspace shows published revisions and active intentions 
   }
   if(step==="intent-ended"){await empty.updateTask(firstTask,t=>{t.status="done";});await empty.emitChanged();return;}
   const close=async(id:string)=>employee.updateTask(id,t=>{t.status="done";t.finishedAt=t.createdAt+100;},{notify:false,schedule:false});
-  if(step==="anchor"){
+  if(step==="legacy-materialized"){
+   await employee.updateTask(legacyChild.id,t=>{t.progress=[{at:Date.now(),text:"正常刷新旧续作进度"}];});
+   const actual=await employee.findTask(legacyId);assert(actual?.matterId);assert.equal((await employee.findTask(legacyChild.id))?.matterId,actual?.matterId);
+   afterLegacyMaterialization=await store.all("SELECT id,data FROM objects WHERE kind=? ORDER BY id","matter:"+bot.id);
+   assert.equal(afterLegacyMaterialization.length,before.length+1);
+   assert.deepEqual(afterLegacyMaterialization.filter(r=>r.id!==actual!.matterId),before);
+  }else if(step==="mixed-revised"){
+   await store.putEmployeeTask(bot.id,mixed.id,true,mixed.createdAt,JSON.stringify({...mixed,revision:1,requirementHistory:[version(mixedUpdated,1,2,{at:now+1002})]}));
+  }else if(step==="mixed-original"){
+   await store.putEmployeeTask(bot.id,mixed.id,true,mixed.createdAt,JSON.stringify(mixed));
+  }else if(step==="anchor"){
    await close(waiting);
    await employee.updateTask(activeOther,t=>{t.status="approval";},{notify:false,schedule:false});
   }else if(step==="remaining"){
    for(const id of [...earlierIds,currentTask,early,activeOther])await close(id);
-   await store.putEmployeeTask(bot.id,legacyId,false,legacy.createdAt,JSON.stringify({...legacy,status:"done"}));
+   await close(legacyId);await close(legacyChild.id);
+   await store.putEmployeeTask(bot.id,mixed.id,false,mixed.createdAt,JSON.stringify({...mixed,status:"done"}));
   }else if(step==="again"){
    reopened=await retry();await employee.updateTask(reopened,t=>{t.status="waiting";t.title="新的活跃续作";t.requirementHistory=[version("新一轮当前要求")];});
   }else throw Error("unknown fixture action");
@@ -214,6 +232,7 @@ test("real App matter workspace shows published revisions and active intentions 
   assert.equal(output,"PASS",width+" "+scenario+": "+output);
  }
  assert.equal(provider.mock.callCount(),0);
- assert.deepEqual(await store.all("SELECT id,data FROM objects WHERE kind=? ORDER BY id","matter:"+bot.id),before,"Intent viewing must not mutate matter registry");
- assert.equal((await employee.findTask(legacyId))!.matterId,undefined,"old singleton must remain unregistered");
+ assert(afterLegacyMaterialization);
+ assert.deepEqual(await store.all("SELECT id,data FROM objects WHERE kind=? ORDER BY id","matter:"+bot.id),afterLegacyMaterialization,"GET/viewing must not create another matter");
+ assert.equal((await employee.findTask(legacyId))!.matterId,(await employee.findTask(legacyChild.id))!.matterId,"old root and child are now one real matter");
 });

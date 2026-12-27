@@ -3,6 +3,9 @@
 import { createHash } from "node:crypto";
 import type { Store } from "./store";
 import type { Task } from "./employee";
+import {effectiveIntent as intent,intentId,validIntent,intentDetail} from "./matter-intent-projection";
+import {HistoryCatalog, projectedIntentKeyPattern} from "./historical-matters";
+import type {BotShare} from "./bot-sharing";
 import { fitsTask, memberKey, scopeKey, registeredMatter, type MatterRecord, type MatterMember } from "./matters";
 import { deliveryOwnerBinding, RETIRED_TASK_HISTORY } from "./retired-task-history";
 import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
@@ -23,19 +26,6 @@ const isActive=(t:Task)=>!["done","failed","cancelled","stopped","sealed","delet
 const text=(v:unknown)=>typeof v==="string"?v.trim():"";
 const kindFor=(record:MatterRecord,lane:Lane)=>"matter-feed:"+record.id+":"+lane;
 const memberKind=(employee:string,id:string)=>"matter-members:"+employee+":"+id;
-type RequirementVersion=NonNullable<Task["requirementHistory"]>[number];
-function validIntent(v:RequirementVersion|undefined):v is RequirementVersion {
- return !!v&&!text(v.question)&&legal(v.at)&&Number.isFinite(new Date(v.at).getTime())&&legal(v.version)&&
- Number.isSafeInteger(v.revision)&&v.revision>=0&&["goal","acceptance","counterexample"].every(k=>text((v as any)[k]));
-}
-function intent(t:Task) {
- const v=t.requirementHistory?.at(-1);
- return validIntent(v)&&v.revision===(t.revision??0)&&!t.supplementPending?v:undefined;
-}
-// Host can advance the revision of an unchanged understanding in place. The
-// real stored version/time and content, not that moving fence, identify its
-// one effective intent event.
-function intentId(v:RequirementVersion) {return digest([v.version,v.at,v.goal,v.acceptance,v.constraints,v.counterexample,v.question,v.change,v.finding,v.assumptions,v.preview]);}
 function decision(t:Task) {
  const question=text(t.status==="waiting"?t.waiting:t.status==="approval"?t.approval:"");
  return question&&legal(t.attentionSeq)?{question,src:digest([t.status,t.attentionSeq,t.revision??0,question])}:undefined;
@@ -83,13 +73,13 @@ export async function indexMatterStep(store:Store,e:string,owner:string,t:Task,s
 }
 // Intent and live question transitions: no transcript scan, no extra LLM. Writes
 // that do not touch these small fields perform no index DB work.
-export async function indexMatterIntent(store:Store,e:string,owner:string|undefined,t:Task,previous?:Task){
+export async function indexMatterIntent(store:Store,e:string,owner:string|undefined,t:Task,previous?:Task,options?:{intentOnly?:boolean}){
  if(!ordinary(t)||!isActive(t))return;
  const v=intent(t),q=decision(t),pv=previous&&intent(previous),pq=previous&&decision(previous);
  if(v&&(!pv||intentId(v)!==intentId(pv)||previous?.matterId!==t.matterId))
    await record(store,e,owner??await store.archiveOwnerId(["employees",e])??"",t,"intent",intentId(v),
      previous&&previous.matterId!==t.matterId?Date.now():v.at);
- if(q&&(q.src!==pq?.src||previous?.matterId!==t.matterId))
+ if(!options?.intentOnly&&q&&(q.src!==pq?.src||previous?.matterId!==t.matterId))
    await record(store,e,owner??await store.archiveOwnerId(["employees",e])??"",t,"decision",q.src,Date.now(),"current");
 }
 type Published={matter:string;binding?:string;employee:string;task:string;owner:string;family?:string;at:number;summary?:string;summaryForm?:"exact_statement"|"exact_overview";session:string;generation?:string};
@@ -123,8 +113,12 @@ export async function indexMatterReport(store:Store,e:string,owner:string,t:Task
  await record(store,e,owner,t,"report",id,publication.at,v.revisionFamily);
 }
 
-export type ReadView={user:string;mine:boolean;writable:boolean;alignment:boolean};
+export type ReadView={user:string;mine:boolean;writable:boolean;alignment:boolean;share?:BotShare};
 type Card={key:string;at:number;kind:Kind;title:string;text?:string;detail?:string;older?:string;task?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;urls?:{name:string;url:string}[]};
+function publicCard(card:Card){
+ if(card.kind!=="intent")return card;
+ const {task:_,...safe}=card;return safe;
+}
 // Do not expose filesystem paths, external URLs or other scopes as attachment links.
 const safeFile=(store:Store,url:unknown,e:string,t:string)=>{if(typeof url!=="string")return false;
  const parts=store.files.parseUrl(url)?.parts;return parts?.[0]==="employees"&&parts[1]===e&&parts[2]===t;};
@@ -167,7 +161,7 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
     const matching=(t.requirementHistory||[]).filter(v=>validIntent(v)&&intentId(v)===r.src&&v.version<=active.version&&v.revision<=active.revision);
     if(matching.length!==1)continue;const v=matching[0];
     const current=intentId(active)===r.src;
-    out.push({...base,older:undefined,current,title:v.goal,text:v.acceptance,...(full&&{detail:[v.acceptance,v.constraints,v.assumptions,v.counterexample,v.change].map(text).filter(Boolean).join("\n\n")})});
+    out.push({...base,older:undefined,current,task:t.id,title:v.goal,text:v.acceptance,...(full&&{detail:intentDetail(v)})});
    }else{
     const q=decision(t);if(!q||q.src!==r.src)continue;
     out.push({...base,older:undefined,title:"需要你决定",text:q.question,...(view.writable&&{task:t.id})});
@@ -180,33 +174,51 @@ export async function readMatterFeed(store:Store,e:string,owner:string,t:Task,vi
  if(!ordinary(t))return;
  const matter=await registeredMatter(store,e,owner,t);if(!matter)return;
  const stream=kindFor(matter,lane), scope=digest([e,matter.id,scopeKey(matter.scope),view.user,view.mine,view.writable,lane]).slice(0,24);
+ const legacy=lane==="intents"&&view.alignment?new HistoryCatalog(store,{employee:e,owner,user:view.user,mine:view.mine,alignment:view.alignment,share:view.share}):null;
  if(exact){
+  if(projectedIntentKeyPattern.test(exact)){
+   if(lane!=="intents")throw Error("Invalid event reference");
+   const card=legacy&&(await legacy.projectedIntents(matter.anchorTaskId||matter.rootTaskId,exact))
+     .find(v=>v.key===exact);
+   return card&&{matterId:matter.id,card:{key:card.key,at:card.at,kind:"intent",title:card.goal,text:card.acceptance,detail:card.detail,current:true}};
+  }
   if(!validKey(exact))throw Error("Invalid event reference");
   const r=await store.object<EventRef>(stream,exact);
   const card=r&&(await project(store,e,matter,view,[{id:exact,ref:r}],true))[0];
-  return card&&{matterId:matter.id,card};
+  return card&&{matterId:matter.id,card:publicCard(card)};
  }
  const watermark=Number(await store.object("matter-feed-water",matter.id))||0;
  let ceiling=watermark,tail="";
  if(before){
-  const m=/^([a-f0-9]{24})\.(\d{1,16})\.(\d{16}:\d{16})$/.exec(before);
-  if(!m||m[1]!==scope||!Number.isSafeInteger(Number(m[2]))||Number(m[2])>watermark)throw Error("Invalid matter cursor");
+  const m=/^([a-f0-9]{24})\.(\d{1,16})\.(.+)$/.exec(before);
+  if(!m||m[1]!==scope||!Number.isSafeInteger(Number(m[2]))||Number(m[2])>watermark||
+     !(validKey(m[3])||lane==="intents"&&projectedIntentKeyPattern.test(m[3])))throw Error("Invalid matter cursor");
   ceiling=Number(m[2]);tail=m[3];
  }
- const size=Math.max(16,Math.min(64,limit+1)),cards:Card[]=[];
- let more=false;
- // At most four batched PK pages per HTTP call, even with corrupted/revoked
- // sources or a heavily edited family. Empty pages may carry a continuation.
+ const after=tail,size=Math.max(16,Math.min(64,limit+1)),cards:Card[]=[];
+ const projected=(await legacy?.projectedIntents(matter.anchorTaskId||matter.rootTaskId)||[])
+    .filter(v=>!after||v.key<after);
+ let more=false,frontier=tail;
+ // Only consume projected events in the actually searched official range.
+ // This preserves ordering when a large sparse native stream requires another
+ // cursor and avoids falling past an unseen, more recent registered intent.
  for(let page=0;page<4;page++){
   const raw=await store.all("SELECT id,data FROM objects WHERE kind=?"+(tail?" AND id<?":"")+" ORDER BY id DESC LIMIT ?",stream,...(tail?[tail]:[]),size);
   const rows=raw.flatMap(row=>{const r=JSON.parse(row.data) as EventRef;return r.seq<=ceiling&&(lane==="intents"||!r.replaced||r.replaced>ceiling)?[{id:row.id,ref:r}]:[];});
-  const eligible=await project(store,e,matter,view,rows,false);
-  cards.push(...eligible);more=raw.length===size;
-  if(cards.length>limit){tail=cards[limit-1].key;cards.length=limit;more=true;break;}
-  if(!more)break;
-  tail=raw.at(-1)!.id;if(cards.length===limit)break;
+  cards.push(...await project(store,e,matter,view,rows,false));more=raw.length===size;
+  frontier=raw.at(-1)?.id||frontier;
+  if(!more||cards.length>=limit)break;
+  tail=frontier;
  }
- return {matterId:matter.id,title:matter.title,lane,cards,hasMore:more,...(more&&{before:scope+"."+ceiling+"."+tail})};
+ const nativeCurrent=new Set(cards.filter(c=>c.kind==="intent"&&c.current).map(c=>c.task));
+ cards.push(...projected.filter(v=>!nativeCurrent.has(v.task)&&(!more||v.key>frontier)).map(v=>({
+  key:v.key,at:v.at,kind:"intent" as const,title:v.goal,text:v.acceptance,current:true
+ })));
+ cards.sort((a,b)=>a.key===b.key?0:a.key>b.key?-1:1);
+ if(cards.length>limit){cards.length=limit;more=true;tail=cards.at(-1)!.key;}
+ else if(more)tail=frontier;
+
+ return {matterId:matter.id,title:matter.title,lane,cards:cards.map(publicCard),hasMore:more,...(more&&{before:scope+"."+ceiling+"."+tail})};
 }
 
 /** A genuine registered-matter directory. Choosing an archived matter does not

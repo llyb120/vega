@@ -1,0 +1,299 @@
+// Read-only catalogue of original task records. Nothing in this module writes
+// membership or grants continuation, workspace, evidence, or RSI authority.
+import type {Store} from "./store";
+import type {Task} from "./employee";
+import {registeredMatter,scopeKey,taskMatterScope,fitsTask,memberKey,type MatterRecord,type MatterMember,type MatterScope} from "./matters";
+import {canUseHistoryDialog, type BotShare} from "./bot-sharing";
+import {publishedHistory} from "./delivery-versions";
+import {effectiveIntent,intentId,intentDetail} from "./matter-intent-projection";
+import {RETIRED_TASK_HISTORY} from "./retired-task-history";
+export type ArchiveView={employee:string;owner:string;user:string;mine:boolean;alignment?:boolean;share?:BotShare};
+type Item={id:string;anchor:string;title:string;historical?:true};
+type Shape=Task;
+const integer=(v:unknown)=>Number.isSafeInteger(v)&&Number(v)>=0;
+export const activeHistory=(s:string)=>["queued","running","recovering","deferred","waiting","approval","review_paused","review_pending","pending","in_progress","blocked","paused"].includes(s);
+const ordinary=(t:Shape)=>!t.silent&&!t.rsi&&!t.group&&!t.schedule&&!t.scheduleTemplateId&&!t.spawnedFromScheduleTemplateId&&!t.novaVerify&&!t.dutyId&&!t.fromDuty;
+// Only fields that prove display lineage/identity (never progress or
+// freshly updated requirement content). Compare the prior persisted source
+// to the actual task being written, before inheriting a known matter.
+export function legacySourceStamp(t:Task,metadata=false){
+ return JSON.stringify([t.id,t.employeeId,t.creatorId,t.createdAt,t.chainId,t.chainSeq,t.parentId,t.origin,t.retryOf,t.edgeKind,t.businessParentId,
+  metadata?t.actorSession:t.chatSource?.session,metadata?t.chatSeq:t.chatSource?.seq,
+  metadata?t.ownerToken:t.owner?.token,metadata?t.confirmedBy:t.routing?.confirmedBy,
+  Boolean(metadata?t.locked:t.routing?.locked),Boolean(metadata?t.split:t.dmDispatch?.split)]);
+}
+export const legacyDisplayEligible=ordinary;
+const archiveId=(id:string)=>"old."+Buffer.from(id).toString("base64url");
+const isNative=(v:string)=>/^mt[0-9a-f]{32}$/.test(v);
+function decodeId(v:string){if(!/^old\.[\w-]{1,684}$/.test(v))return;const id=Buffer.from(v.slice(4),"base64url").toString();return id&&archiveId(id)===v?id:undefined;}
+export function validCatalogId(v:string){return isNative(v)||!!decodeId(v);}
+function title(t:Shape){return (typeof t.title==="string"&&t.title.trim())||(typeof t.text==="string"&&t.text.trim())||"未命名事项";}
+const cut=(s:string)=>Array.from(s.replace(/\s+/g," ").slice(0,320)).slice(0,80).join("");
+const fields=["id","employeeId","creatorId","title","status","createdAt","finishedAt","matterId","chainId","chainSeq","businessParentId","parentId","retryOf","edgeKind","origin","group","creatorId","scheduleTemplateId","spawnedFromScheduleTemplateId","silent","dutyId","fromDuty"];
+function shape(store:Store,withIntent=false){
+ const sqlite=store.db.dialect==="sqlite";
+ const obj=[...new Set(fields)].map(k=>"'"+k+"',JSON_EXTRACT(data,'$."+k+"')");
+ // Booleans here are existence tests; large configs, request texts, outputs
+ // and report bodies must not be selected for directory navigation.
+ for(const k of ["rsi","schedule","novaVerify"])obj.push("'"+k+"',CASE WHEN JSON_EXTRACT(data,'$."+k+"') IS NULL THEN 0 ELSE 1 END");
+ for(const [k,path] of [["actorSession","$.chatSource.session"],["confirmedBy","$.routing.confirmedBy"],["locked","$.routing.locked"],["ownerToken","$.owner.token"],["split","$.dmDispatch.split"],["chatSeq","$.chatSource.seq"]])obj.push("'"+k+"',JSON_EXTRACT(data,'"+path+"')");
+ obj.push("'text',SUBSTR("+(sqlite?"JSON_EXTRACT(data,'$.text')":"JSON_UNQUOTE(JSON_EXTRACT(data,'$.text'))")+",1,160)");
+ if(withIntent){
+  // Select only the latest effective-version candidate from each active
+  // source. Do not load old history arrays, full drafts or tool transcripts.
+  const last=sqlite?"[#-1]":"[last]";
+  obj.push("'requirementHistory',JSON_ARRAY(JSON_EXTRACT(data,'$.requirementHistory"+last+"'))",
+    "'intentOwnerOnly',JSON_EXTRACT(data,'$.deliveryVersions"+last+".ownerOnly')",
+    "'revision',JSON_EXTRACT(data,'$.revision')","'supplementPending',JSON_EXTRACT(data,'$.supplementPending')");
+ }
+ return "JSON_OBJECT("+obj.join(",")+")";
+}
+function parse(row:any):Shape|undefined{
+ if(!row)return;const t=typeof row.doc==="string"?JSON.parse(row.doc):row.doc;
+ if(!t||t.id!==row.id||t.employeeId&&t.employeeId!==row.employee||t.status==="deleted")return;
+ if(t.group&&(!t.group.groupId||!t.group.requester))return;
+ if(t.actorSession)t.chatSource={session:t.actorSession,seq:t.chatSeq};
+ return t;
+}
+function after(before?:string){if(before===undefined)return [];const m=/^(\d{1,16}):(\d{1,16})$/.exec(before);
+ if(!m||!integer(+m[1])||!integer(+m[2]))throw Error("Invalid history cursor");return [+m[1],+m[2]];}
+export const validHistoryCursor=(v:string)=>{try{after(v);return true;}catch{return false;}};
+export const projectedIntentKeyPattern=/^\d{16}:\d{16}:h:[a-f0-9]{64}$/;
+const order=(n:number)=>String(n).padStart(16,"0");
+export type ProjectedIntent={task:string;at:number;title:string;goal:string;acceptance:string;detail:string;key:string};
+export class HistoryCatalog {
+ private cache=new Map<string,Shape|undefined>();
+ private registered=new Map<string,Awaited<ReturnType<typeof registeredMatter>>>();
+ private retired=new Map<string,boolean>();
+ private scopes=new Map<string,string|undefined>();
+ private entries=new Map<string,Item|undefined>();
+ constructor(private store:Store,private v:ArchiveView){}
+ private async task(id:string){
+  if(!this.cache.has(id))this.cache.set(id,parse(await this.store.one("SELECT id,employee,"+shape(this.store)+" AS doc FROM employee_tasks WHERE employee=? AND id=?",this.v.employee,id)));
+  return this.cache.get(id);
+ }
+ private async visible(t:Shape){
+  if(!this.retired.has(t.id))this.retired.set(t.id,!!await this.store.object(RETIRED_TASK_HISTORY,t.id));
+  if(this.retired.get(t.id))return false;
+  if(this.v.mine)return true;
+  // Historical group and autonomous records must not establish new rights:
+  // match the surviving grant to that group's original migration/actor.
+  const group=t.group;if(group)return this.v.share?.sources.includes(group.groupId)&&
+   (group.requester?.kind==="user"&&group.requester.id===this.v.user||
+    this.v.share.members.some(m=>m.userId===this.v.user&&m.access!=="revoked"&&m.migration?.groups.includes(group.groupId)));
+  if(!ordinary(t))return t.creatorId===this.v.user;
+  return true; // ordinary shared task titles already visible via the BOT's task list
+ }
+ private async reg(t:Shape){
+  if(!this.registered.has(t.id))this.registered.set(t.id,t.matterId?await registeredMatter(this.store,this.v.employee,this.v.owner,t):undefined);
+  return this.registered.get(t.id);
+ }
+ private async scoped(t:Shape){
+  if(!this.scopes.has(t.id)){
+   const s=await taskMatterScope(this.store,this.v.employee,this.v.owner,t);
+   const ok=s&&(!t.actorSession||s.kind==="dm"&&s.dialogId===t.actorSession)&&
+     (s.actorId===s.ownerId||s.kind==="dm"&&await canUseHistoryDialog(this.store,s.employeeId,s.actorId,s.dialogId));
+   this.scopes.set(t.id,ok?scopeKey(s):undefined);
+  }
+  return this.scopes.get(t.id);
+ }
+ private async source(t:Shape){
+  if(!ordinary(t)||t.matterId||!t.creatorId||!t.chainId||!Number.isSafeInteger(t.chainSeq)||Number(t.chainSeq)<=1||t.locked)return;
+  const target=t.businessParentId&&Number.isSafeInteger(t.confirmedBy)&&t.confirmedBy>0?t.businessParentId:
+   t.edgeKind==="follow_up"||t.edgeKind==="subtask"?t.parentId:t.edgeKind==="retry"?t.retryOf:undefined;
+  if(!target||target===t.id||(!t.businessParentId&&t.origin&&t.origin!==target))return;
+  const p=await this.task(target);
+  if(!p||!ordinary(p)||p.creatorId!==t.creatorId||p.chainId!==t.chainId||!Number.isSafeInteger(p.chainSeq)||Number(p.chainSeq)<1||Number(p.chainSeq)>=Number(t.chainSeq)||
+   !integer(t.createdAt)||!integer(p.createdAt)||p.createdAt>t.createdAt||p.ownerToken!==t.ownerToken||
+   t.actorSession!==p.actorSession||t.split&&p.chatSeq===t.chatSeq||!await this.visible(p))return;
+  const s=await this.scoped(t);if(!s||s!==await this.scoped(p))return;
+  const r=await this.reg(p);if(r&&scopeKey(r.scope)!==s)return;
+  return p;
+ }
+ async item(t:Shape):Promise<Item|undefined>{
+  if(this.entries.has(t.id))return this.entries.get(t.id);
+  if(!await this.visible(t))return;
+  let p=t;const path:Shape[]=[t];
+  // Only validated edges with strictly decreasing positive sequence can be
+  // followed. Memoize paths within this read: no artificial depth splits.
+  for(;;){
+   const prev=await this.source(p);if(!prev)break;
+   const known=this.entries.get(prev.id);if(known){for(const x of path)this.entries.set(x.id,known);return known;}
+   path.push(prev);p=prev;
+  }
+  const r=await this.reg(p);
+  let row:Item;
+  if(r){
+   const anchor=await this.task(r.anchorTaskId||r.rootTaskId);
+   if(anchor&&await this.visible(anchor)&&(await this.reg(anchor))?.id===r.id)row={id:r.id,anchor:anchor.id,title:cut(r.title||title(anchor)),...(!ordinary(anchor)&&{historical:true as const})};
+   else row={id:archiveId(p.id),anchor:p.id,title:cut(title(p)),historical:true};
+  }else row={id:archiveId(p.id),anchor:p.id,title:cut(title(p)),historical:true};
+  for(const x of path)this.entries.set(x.id,row);return row;
+ }
+ // Called only from a real host write to an existing unregistered row.
+ // Its *prior* genuine source must still match the task being changed.
+ // New tasks, explicit different scope/routes and dangling IDs are not
+ // candidates. Existing actual registrations always win over projection.
+ async planLegacyWrite(current:Task,scope:MatterScope){
+  if(current.matterId||!ordinary(current))return;
+  const prior=await this.task(current.id);
+  if(!prior||!ordinary(prior)||legacySourceStamp(prior,true)!==legacySourceStamp(current)||!await this.visible(prior))return;
+  const expected=scopeKey(scope),old=await this.scoped(prior);
+  if(!old||old!==expected)return;
+  if(prior.matterId){
+   // A sibling's materialization may have made this same root real during
+   // the current bulk write. Do not create a second copy from a stale row.
+   const r=await this.reg(prior);
+   if(r&&scopeKey(r.scope)===expected)return {id:prior.id,stamp:legacySourceStamp(prior,true),matterId:r.id,self:true as const};
+   return;
+  }
+  const parent=await this.source(prior);if(!parent)return;
+  const item=await this.item(prior);
+  if(!item||item.anchor===prior.id)return;
+  const target=await this.task(item.anchor);
+  if(!target||!ordinary(target)||await this.scoped(target)!==expected)return;
+  const r=await this.reg(target);
+  if(target.matterId&&(!r||r.id!==item.id||scopeKey(r.scope)!==expected))return;
+  if(!target.matterId&&!item.historical)return;
+  // Retain the already proved intermediate old path only for first
+  // materialization. If the anchor becomes real before the lock read,
+  // this lets the writer verify each actual intervening edge again.
+  const path:{id:string;stamp:string}[]=[];
+  if(!r){
+   let next=parent;
+   while(next.id!==target.id){
+    path.push({id:next.id,stamp:legacySourceStamp(next,true)});
+    const previous=await this.source(next);if(!previous)return;next=previous;
+   }
+  }
+  return {id:target.id,stamp:legacySourceStamp(target,true),matterId:r?.id,self:false as const,path};
+ }
+ async byTask(id:string){const t=await this.task(id);return t&&this.item(t);}
+ async exact(id:string){
+  const old=decodeId(id),r=!old&&isNative(id)?await this.store.object<any>("matter:"+this.v.employee,id):undefined;
+  const anchor=old||r?.anchorTaskId||r?.rootTaskId;if(!anchor)return;
+  const item=await this.byTask(anchor);return item?.id===id?item:undefined;
+ }
+ // Only SQL metadata for one keyset page at a time, never employee.state() or
+ // full transcripts. Old/unknown IDs are anchored to the actual authorized row.
+ private async scan(before:string|undefined,where:string,args:any[],n:number,withIntent=false){
+  const bounds=after(before),sql="SELECT id,employee,created,seq,"+shape(this.store,withIntent)+" AS doc FROM employee_tasks WHERE employee=? "+where+
+   (bounds.length?" AND (created<? OR (created=? AND seq<?))":"")+" ORDER BY created DESC,seq DESC LIMIT ?";
+  const rows=await this.store.all(sql,this.v.employee,...args,...(bounds.length?[bounds[0],...bounds]:[]),n);
+  const tasks:Shape[]=[];
+  for(const r of rows){const t=parse(r);this.cache.set(r.id,t);if(t)tasks.push(t);}
+  const registered=tasks.filter(t=>typeof t.matterId==="string"&&isNative(t.matterId));
+  const [retired,records,members]=await Promise.all([
+   this.store.objectsByIds(RETIRED_TASK_HISTORY,tasks.map(t=>t.id)),
+   this.store.objectsByIds<MatterRecord>("matter:"+this.v.employee,registered.map(t=>t.matterId!)),
+   registered.length?this.store.all("SELECT kind,id,data FROM objects WHERE (kind,id) IN ("+registered.map(()=>"(?,?)").join(",")+")",
+    ...registered.flatMap(t=>["matter-members:"+this.v.employee+":"+t.matterId,memberKey(t)])):Promise.resolve([]),
+  ]);
+  const memberMap=new Map(members.map(m=>[m.kind+":"+m.id,JSON.parse(m.data) as MatterMember]));
+  for(const t of tasks){
+   this.retired.set(t.id,retired.has(t.id));
+   const r=t.matterId&&records.get(t.matterId),m=memberMap.get("matter-members:"+this.v.employee+":"+t.matterId+":"+memberKey(t));
+   this.registered.set(t.id,r&&r.id===t.matterId&&r.scope&&fitsTask(r,this.v.employee,this.v.owner,t)&&m?.taskId===t.id&&m.scopeKey===scopeKey(r.scope)?r:undefined);
+  }
+  return rows;
+ }
+ async list(before?:string,focus?:string,source?:string){
+  const items:Item[]=[];let cursor=before,more=false,firstVisible:Item|undefined;
+  for(let i=0;i<4;i++){
+   const rows=await this.scan(cursor,"",[],32);
+   for(let k=0;k<rows.length;k++){
+    const r=rows[k],item=await this.byTask(r.id);
+    firstVisible??=item;
+    if(item&&item.anchor===r.id)items.push(item);
+    cursor=r.created+":"+r.seq;more=k+1<rows.length||rows.length===32;
+    if(items.length===30)break;
+   }
+   if(rows.length<32&&items.length!==30)more=false;
+   if(!more||items.length===30)break;
+  }
+  // A first page full of children of one very old root still has a real
+  // matter. Re-use its canonical ID; the selector de-duplicates across pages.
+  if(!items.length&&firstVisible&&more)items.push(firstVisible);
+  return {items,...(more&&{before:cursor}),...(focus?{focused:await this.exact(focus)??null}:source?{focused:await this.byTask(source)??null}:{})};
+ }
+ // Ordinary registered versions keep the existing recorded timeline. These
+ // are exclusively present-tense projections of original unregistered tasks
+ // with a proved current display association; they never write an event or
+ // promote a historic edge into an execution permission.
+ async projectedIntents(id:string,exact?:string):Promise<ProjectedIntent[]>{
+  if(!this.v.alignment)return [];
+  const entry=await this.byTask(id);
+  if(!entry||entry.anchor!==id)return [];
+  const native=isNative(entry.id),anchor=await this.task(id);
+  if(!anchor)return [];
+  let where="AND active=1",args:any[]=[];
+  if(native){
+   const p=this.store.db.dialect==="sqlite"?"JSON_EXTRACT(data,'$.matterId')":"JSON_UNQUOTE(JSON_EXTRACT(data,'$.matterId'))";
+   // Use the active-row index, and only inspect genuinely unbound candidates.
+   // Do not scan the registered matter's old terminal execution history.
+   where+=" AND ("+p+" IS NULL OR "+p+"='' OR "+p+"='null')";
+  }else if(anchor.chainId){where+=" AND chain_id=?";args.push(anchor.chainId);}
+  else{where+=" AND id=?";args.push(id);}
+  if(exact){if(!projectedIntentKeyPattern.test(exact))return [];where+=" AND seq=?";args.push(Number(exact.slice(17,33)));}
+  const result:ProjectedIntent[]=[];let cursor:string|undefined;
+  for(;;){
+   const rows=await this.scan(cursor,where,args,32,true);
+   for(const r of rows){
+    const t=this.cache.get(r.id);
+    if(!t||!ordinary(t)||native&&t.matterId||!activeHistory(t.status)||
+       t.intentOwnerOnly&&(!this.v.mine||t.intentOwnerOnly!==this.v.user)||!integer(Number(r.seq))||Number(r.seq)<=0)continue;
+    const v=effectiveIntent(t);if(!v||(await this.item(t))?.id!==entry.id)continue;
+    // Both the original-row sequence and effective-version digest are
+    // stable. Revalidate every exact lookup; stale versions do not revive.
+    const key=order(v.at)+":"+order(Number(r.seq))+":h:"+intentId(v);
+    if(exact&&key!==exact)continue;
+    result.push({task:t.id,at:v.at,title:cut(title(t)),goal:v.goal,acceptance:v.acceptance,detail:intentDetail(v),key});
+   }
+   if(rows.length<32||exact)break;
+   const last=rows.at(-1)!;cursor=last.created+":"+last.seq;
+  }
+  return result.sort((a,b)=>a.key===b.key?0:a.key>b.key?-1:1);
+ }
+ async records(id:string,before?:string,intents=false){
+  const anchor=await this.task(id),entry=anchor&&await this.item(anchor);
+  if(!anchor||!entry||entry.anchor!==id)return;
+  if(intents){
+   const bounds=after(before);
+   const eligible=(await this.projectedIntents(id)).filter(v=>!bounds.length||v.at<bounds[0]||v.at===bounds[0]&&Number(v.key.slice(17,33))<bounds[1]);
+   const records=eligible.slice(0,15),tail=records.at(-1);
+   return {id:entry.id,records:records.map(({detail:_,...r})=>r),...(eligible.length>15&&tail&&{before:tail.at+":"+Number(tail.key.slice(17,33))})};
+  }
+  let where="",args:any[]=[];
+  if(!isNative(entry.id)){
+   if(anchor.chainId){where="AND chain_id=?";args=[anchor.chainId];}
+   else{where="AND id=?";args=[id];}
+  }else{
+   // All registered members (even when they span execution chains), plus
+   // unbound rows on those chains. Resolver still validates every edge.
+   const p=this.store.db.dialect==="sqlite"?"JSON_EXTRACT(data,'$.matterId')":"JSON_UNQUOTE(JSON_EXTRACT(data,'$.matterId'))";
+   where="AND ("+p+"=? OR chain_id IN (SELECT DISTINCT chain_id FROM employee_tasks WHERE employee=? AND chain_id IS NOT NULL AND "+p+"=?))";args=[entry.id,this.v.employee,entry.id];
+  }
+  const records:{task:string;at?:number;title:string;version?:string;goal?:string;acceptance?:string}[]=[];let cursor=before,more=false;
+  for(let i=0;i<3;i++){
+   const rows=await this.scan(cursor,where,args,20);
+   for(let k=0;k<rows.length;k++){
+    const r=rows[k],t=this.cache.get(r.id),m=t&&await this.item(t);
+    if(t&&m?.id===entry.id){
+     const base={task:t.id,...(integer(t.createdAt)&&{at:t.createdAt}),title:cut(title(t))};
+     if(ordinary(t)&&t.status==="done"){
+      const full=(await this.store.employeeTask(t.id))?.task as Task|undefined;
+      const saved=full&&await publishedHistory(this.store,this.v.employee,full);
+      // An immutable archive establishes that this report can be read. It
+      // does not establish a complete public conclusion summary. Keep an
+      // exact original pointer, never present a truncated opening as proof.
+      records.push({...base,...(saved&&{version:saved.version})});
+     }else records.push(base);
+    }
+    cursor=r.created+":"+r.seq;more=k+1<rows.length||rows.length===20;if(records.length===15)break;
+   }
+   if(rows.length<20&&records.length!==15)more=false;
+   if(!more||records.length===15)break;
+  }
+  return {id:entry.id,records,...(more&&{before:cursor})};
+ }
+}
