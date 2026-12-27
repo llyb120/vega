@@ -110,6 +110,42 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
       assert.deepEqual(original.records.map((r:any)=>r.task),[pub.id,retry.id,follow.id,root.id]);
       assert.equal(original.records[0].version,latest!.version.id);
       assert.equal(original.records[0].excerpt,undefined,"frozen body opening is not a published conclusion summary");
+      // Directly visible historical milestones must come from proved task
+      // relationships and the actual saved version, not the separate list
+      // of original execution records or guessed "published" timestamps.
+      const rail=(anchor:string,params="")=>base+"/tasks/"+anchor+"/matter-feed?lane=timeline"+params;
+      const page=await get(rail(root.id));
+      assert.equal(page.matterId,original.id);assert.equal(page.lane,"timeline");assert.equal(page.canReply,false);
+      const archival=page.cards.find((c:any)=>c.kind==="archive_report");
+      assert(archival);assert.equal(archival.task,pub.id);assert.equal(archival.version,latest!.version.id);assert.equal(archival.at,latest!.version.at);
+      assert.equal(archival.older?true:false,true,"previous frozen version separately addressable from latest");
+      assert(!archival.text?.includes("第二版冻结正文"),"no report-body excerpt as a conclusion");
+      const milestones=page.cards.filter((c:any)=>c.kind==="history_edge");
+      assert.deepEqual(milestones.map((c:any)=>c.task),[retry.id,follow.id]);
+      assert.equal(milestones.find((c:any)=>c.task===follow.id)?.sourceTask,root.id);
+      assert.equal(milestones.find((c:any)=>c.task===retry.id)?.sourceTask,follow.id);
+      assert.equal(archival.sourceTask,follow.id,"a later archived report is a sibling, not caused by redo merely by order");
+      assert.equal((await get(rail(root.id,"&exact="+encodeURIComponent(archival.older)))).card.version,first!.version.id);
+      const firstPage=await get(rail(root.id,"&limit=1")),keys=page.cards.map((c:any)=>c.key),walk=firstPage.cards.map((c:any)=>c.key);
+      const late=await add("hist-late-backdated",{createdAt:1004,chainId:root.chainId,chainSeq:9,parentId:follow.id,origin:follow.id,edgeKind:"follow_up"});
+      try{
+        let cursor=firstPage.before;
+        for(let i=0;cursor&&i<30;i++){const q=await get(rail(root.id,"&limit=1&before="+encodeURIComponent(cursor)));walk.push(...q.cards.map((c:any)=>c.key));cursor=q.before;}
+        assert(!cursor);assert.deepEqual(walk,keys,"new backdated archive must not enter old page");
+        assert((await get(rail(root.id))).cards.some((c:any)=>c.task===late.id&&c.sourceTask===follow.id));
+        assert(!page.cards.some((c:any)=>[same.id,unknown.id,cross.id,rsi.id].includes(c.task)),"unproved edges must not join the matter rail");
+        await get(rail(same.id,"&exact="+encodeURIComponent(archival.key)),404);
+        await get(rail(same.id,"&before="+encodeURIComponent(firstPage.before)),400);
+        headers=readHeaders;
+        await get(rail(root.id,"&before="+encodeURIComponent(firstPage.before)),400);
+        assert((await get(rail(root.id))).cards.some((c:any)=>c.kind==="archive_report"&&c.version===latest!.version.id));
+        assert(!(await get(rail(privateVersion.id))).cards.some((c:any)=>c.kind==="archive_report"||c.title.includes("PRIVATE_ARCHIVE_MARKER")));
+        headers=ownerHeaders;
+      }finally{headers=ownerHeaders;await store.deleteEmployeeTask(late.id);}
+      const nativeRail=await get(rail(aId));
+      assert(nativeRail.cards.some((c:any)=>c.kind==="history_edge"&&c.task===currentChild.id&&c.sourceTask===aId),
+        "unregistered genuine historical continuation of a native matter remains on the same main rail");
+
       assert.equal((await get(base+"/tasks/"+pub.id+"/delivery-versions/"+original.records[0].version)).body,"第二版冻结正文");
       const originalPath=base+"/tasks/"+pub.id+"/delivery-versions/"+first!.version.id;
       assert.equal((await get(originalPath)).body,"第一版冻结正文");const file=await fetch(origin+"/api"+originalPath+"/files/0",{headers});
@@ -123,6 +159,26 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
       headers=ownerHeaders;
       const twice=await get(base+all);assert.deepEqual(twice,catalogue);
       assert.equal(await count(),beforeRegistry);assert.deepEqual(await store.employeeTasks(bot.id),beforeRows);
+      // A genuine first write retains exactly the same old-source milestone.
+      // A forged/stale membership binding cannot turn a native execution
+      // into a prior historical event or carry it into another matter.
+      const {LEGACY_MATTER_EDGE,removeMatterMembership}=await import("../server/core/matters");
+      const previousEdge=nativeRail.cards.find((c:any)=>c.kind==="history_edge"&&c.task===currentChild.id);
+      await employee.updateTask(currentChild.id,t=>{t.progress=[{at:Date.now(),text:"真实旧记录第一写入"}];});
+      const actual=(await employee.findTask(currentChild.id))!;
+      assert.equal(actual.matterId,whole.matterId);
+      try{
+        const bound=await store.object<any>(LEGACY_MATTER_EDGE,currentChild.id);
+        assert(bound&&bound.matter===whole.matterId&&bound.binding);
+        const now=(await get(rail(aId))).cards.filter((c:any)=>c.kind==="history_edge"&&c.task===currentChild.id);
+        assert.equal(now.length,1);assert.equal(now[0].key,previousEdge.key);
+        assert.equal((await get(rail(aId,"&exact="+encodeURIComponent(previousEdge.key)))).card.sourceTask,aId);
+        await store.save(LEGACY_MATTER_EDGE,currentChild.id,{...bound,binding:"mb"+"0".repeat(32)});
+        assert(!(await get(rail(aId))).cards.some((c:any)=>c.kind==="history_edge"&&c.task===currentChild.id));
+        await get(rail(aId,"&exact="+encodeURIComponent(previousEdge.key)),404);
+        await store.save(LEGACY_MATTER_EDGE,currentChild.id,bound);
+      }finally{await removeMatterMembership(store,bot.id,actual);}
+      assert.equal(await store.object(LEGACY_MATTER_EDGE,currentChild.id),undefined);
     }finally{headers=ownerHeaders;for(const t of rows)await store.deleteEmployeeTask(t.id);}
   });
   await t.test("active-only pages qualify exact active members before LIMIT, with stable ties, stale rows and terminal transitions",async()=>{
@@ -225,6 +281,7 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
     assert.equal(family[0].previous?.key,family[0].older);
     assert.equal((await get(feed+"?lane=timeline&exact="+family[0].previous.key)).card.detail,"原始主清单");
     assert(timeline.cards.some((c:any)=>c.kind==="intent")&&timeline.cards.some((c:any)=>c.title==="同名但独立"));
+    assert(!timeline.cards.some((c:any)=>c.kind==="history_edge"&&[bId,child].includes(c.task)),"native ordinary executions must not become historical milestones");
     assert.deepEqual(timeline.cards.map((c:any)=>c.key),timeline.cards.map((c:any)=>c.key).sort().reverse());
     const firstPage=await get(feed+"?lane=timeline&limit=1"),expectedKeys=timeline.cards.map((c:any)=>c.key);
     const seen=[...firstPage.cards.map((c:any)=>c.key)];let cursor=firstPage.before;
@@ -266,7 +323,8 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
         ...(i===0&&{fromDuty:false,silent:false,group:null,deliveryVersions:[{ownerOnly:false}]})};
       extraRows.push(id);await store.putEmployeeTask(bot.id,id,true,createdAt,JSON.stringify(t));legacyRows.push(id);
     }
-    const expected=(await get(feed+"?lane=timeline&limit=50")).cards;
+    const expected:any[]=[];let expectedCursor="";
+    do{const p=await get(feed+"?lane=timeline&limit=50"+(expectedCursor?"&before="+encodeURIComponent(expectedCursor):""));expected.push(...p.cards);expectedCursor=p.before||"";}while(expectedCursor);
     assert.equal(expected.filter((c:any)=>c.title.startsWith("历史有效意图")).length,23);
     const visibleSeq=Number((await store.one("SELECT seq FROM employee_tasks WHERE id=?",legacyRows[22]))!.seq);
     const ceilingReads:{sql:string;args:unknown[]}[]=[];
@@ -302,7 +360,7 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
     await store.transaction(async()=>{
       let seq=Number(await store.object(waterKind,whole.matterId));
       for(let i=0;i<76;i++){
-        const at=f+5000+i,k=String(at).padStart(16,"0")+":"+String(++seq).padStart(16,"0");
+        const at=Math.max(f,...expected.map(c=>c.at))+5000+i,k=String(at).padStart(16,"0")+":"+String(++seq).padStart(16,"0");
         // A dangling index ref models an already deleted original publication.
         await store.save(stream,k,{kind:"step",task:"deleted-source",src:"not-visible",at,seq,member:"gone"});staleIds.push(k);
       }
@@ -330,7 +388,7 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
     extraRows.push(lateLegacy.id);await store.putEmployeeTask(bot.id,lateLegacy.id,true,lateLegacy.createdAt,JSON.stringify(lateLegacy));
     const endedWalk=[...oldLegacyPage.cards];let endedCursor=oldLegacyPage.before;
     for(let i=0;endedCursor&&i<100;i++){const p=await get(feed+"?lane=timeline&limit=3&before="+encodeURIComponent(endedCursor));endedWalk.push(...p.cards);endedCursor=p.before;}
-    assert(!endedCursor);assert.deepEqual(endedWalk.map(c=>c.key),expected.filter((c:any)=>!["历史有效意图21","历史有效意图22"].includes(c.title)).map((c:any)=>c.key));
+    assert(!endedCursor);assert.deepEqual(endedWalk.map(c=>c.key),expected.filter((c:any)=>oldLegacyPage.cards.some((x:any)=>x.key===c.key)||!["历史有效意图21","历史有效意图22"].includes(c.title)&&!(c.kind==="history_edge"&&c.task===legacyRows[22])).map((c:any)=>c.key));
     assert((await get(feed+"?lane=timeline&limit=50")).cards.some((c:any)=>c.title==="LATE_LEGACY_NOT_IN_OLD_CURSOR"));
     await store.deleteEmployeeTask(lateLegacy.id);
 
@@ -354,7 +412,9 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
       const profile=await employee.profile();await (employee as any).publishFinalDeliveryToChat(profile.chatSession|| (await employee.chat(owner.id)).id,t,{role:"assistant",delivery:true,conclusion:"success",text:t.summary,deliveryVersion:saved.version,tasks:[{id:child,title:"定稿",status:"done"}]},false);
     });
     assert(!(await get(feed+"?lane=intents")).cards.some((c:any)=>c.title==="不应永久保留的意图"));
-    const last=(await get(feed)).cards.find((c:any)=>c.kind==="report");assert(last);assert.equal(last.version,reportId);assert.equal(last.text,"明确结论：配置已生效。");assert(!JSON.stringify(last).includes("第一段"));
+    const last=(await get(feed)).cards.find((c:any)=>c.kind==="report");assert(last);assert.equal(last.version,reportId);
+    const exactly=(await get(feed+"?lane=timeline&limit=50")).cards.filter((c:any)=>c.version===reportId);
+    assert.equal(exactly.length,1);assert.equal(exactly[0].kind,"report");assert.equal(last.text,"明确结论：配置已生效。");assert(!JSON.stringify(last).includes("第一段"));
     assert.equal(last.wholeSummary,true);
     // Old release indexes only checked substring membership. Do not repair or
     // project their unauthenticated summary as a conclusion of this version.

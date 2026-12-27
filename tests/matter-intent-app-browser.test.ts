@@ -118,6 +118,16 @@ test("real App matter workspace shows published revisions and active intentions 
  const legacyGoal="旧事项待办仍有效";
  const legacyChild={...legacy,id:"fixture-legacy-ui-child",title:"关联旧记录",status:"running",createdAt:legacy.createdAt+1,chainSeq:2,parentId:legacyId,origin:legacyId,edgeKind:"follow_up",requirementHistory:[version(legacyGoal)]};
  await store.putEmployeeTask(bot.id,legacyChild.id,true,legacyChild.createdAt,JSON.stringify(legacyChild));
+ const legacyRetry={...legacy,id:"fixture-legacy-ui-retry",title:"历史重新核对",status:"sealed",createdAt:legacy.createdAt+2,chainSeq:3,retryOf:legacyChild.id,origin:legacyChild.id,edgeKind:"retry"};
+ await store.putEmployeeTask(bot.id,legacyRetry.id,false,legacyRetry.createdAt,JSON.stringify(legacyRetry));
+ const legacyReport:any={...legacy,id:"fixture-legacy-ui-report",title:"原始价格报告",status:"done",createdAt:legacy.createdAt+3,chainSeq:4,parentId:legacyChild.id,origin:legacyChild.id,edgeKind:"subtask"};
+ const legacySession=await store.newSession({employeeId:bot.id,ownerId:owner.id,taskId:legacyReport.id,cwd:dir});
+ legacyReport.workSession=legacySession.id;
+ const {saveDeliveryVersion:saveOld,VersionFiles}=await import("../server/core/delivery-versions");
+ const legacyFiles=new VersionFiles();await legacyFiles.stage(store,bot.id,legacyReport,[{name:"历史来源.txt",data:Buffer.from("原始附件")}]);
+ const oldV1=await saveOld(store,bot.id,legacyReport,"归档初版：十二元。","final",legacyFiles,"归档初版：十二元。");assert(oldV1);
+ const oldV2=await saveOld(store,bot.id,legacyReport,"归档新版：十一元。","final",undefined,"归档新版：十一元。");assert(oldV2);
+ await store.putEmployeeTask(bot.id,legacyReport.id,false,legacyReport.createdAt,JSON.stringify(legacyReport));
  const anchor=(await employee.findTask(a))!;
  const mixedGoal="同一事项的真实历史续作还在确认",mixedUpdated="历史续作现在改查最新官网";
  const mixed={...legacy,id:"fixture-mixed-history-live",title:"运行中的旧续作",createdAt:now+1000,chainId:anchor.chainId,chainSeq:999,parentId:a,origin:a,edgeKind:"follow_up",status:"running",requirementHistory:[version(mixedGoal,0,1,{at:now+1001})]};
@@ -243,7 +253,7 @@ test("real App matter workspace shows published revisions and active intentions 
    assert(await rsiDriver.waitIdle(0));assert.deepEqual(errors,[]);
  }
  await rsiDriver.control({action:"stop",id:rsiPlan.id},undefined,true,undefined,rsiActor);
- const fixture={dotMatter,dotRoot,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,rsiBot:rsiBot.id,rsiMatter:rsiPlan.matterId,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
+ const fixture={dotMatter,dotRoot,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,rsiBot:rsiBot.id,rsiMatter:rsiPlan.matterId,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,legacyV1:oldV1.version.id,legacyV2:oldV2.version.id,legacyReport:legacyReport.id,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
  let reopened="",firstTask="",afterLegacyMaterialization:typeof before|undefined;
  transition=async step=>{
   if(step==="first"){
@@ -292,7 +302,7 @@ test("real App matter workspace shows published revisions and active intentions 
  const shotDir=process.env.VEGA_MATTER_SCREENSHOTS;
  if(shotDir)await mkdir(shotDir,{recursive:true});
  const only=process.env.VEGA_MATTER_SCENARIOS?.split(",").filter(Boolean);
- const scenarios=[[320,"rsi"],[390,"rsi"],[1280,"rsi"],[390,"rsi-readonly"],[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"directory"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
+ const scenarios=[[320,"rsi"],[390,"rsi"],[1280,"rsi"],[390,"rsi-readonly"],[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"directory"],[320,"history"],[390,"history"],[1280,"history"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
  for(const [width,scenario] of scenarios){if(only&&!only.includes(scenario))continue;
   const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
   assert.equal(output,"PASS",width+" "+scenario+": "+output);

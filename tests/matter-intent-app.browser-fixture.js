@@ -155,11 +155,11 @@ async function choose(id){
   check(requests.some(r=>r.path.endsWith("/matter-feed")&&r.query.includes("lane=timeline")),"no single server chronology");
   if(innerWidth<=760)check(!directoryVisible(),"mobile detail must not be squeezed by directory");
   check(navTab("事项")?.getAttribute("aria-current")==="page","matter tab not selected");
-  check(!/对应执行|阶段记录|任务创建|未完结任务/.test(contents()),"execution-management noise");
+  check(!/对应执行|阶段记录|任务创建|未完结任务|早期执行 [0-9]/.test(contents()),"execution-management noise");
   check(!navTab("任务"),"duplicate public Tasks entry");
   const legacy=entries().find(x=>x.querySelector(".entry-title").textContent==="历史独立记录");
   check(legacy&&legacy.dataset.matterId!==fixture.legacyId,"genuine old source missing from single directory");
-  if(scenario==="owner"){
+  if(scenario==="owner"||scenario==="history"){
     await choose(legacy.dataset.matterId);
     async function originals(){
       await wait(()=>contents().includes("打开原记录")||button(panel(),"查看相关原记录"),"original entry missing");
@@ -168,17 +168,30 @@ async function choose(id){
       return [...panel().querySelectorAll(".archive li")].find(e=>e.textContent.includes("历史独立记录"));
     }
     const id=legacy.dataset.matterId;
-    for(let repeat=0;repeat<(innerWidth===320?3:1);repeat++){
+    for(let repeat=0;repeat<(innerWidth===320&&scenario==="owner"?3:1);repeat++){
       const row=await originals();check(row,"exact old root missing from original records");
       button(row,"打开原记录").click();await wait(()=>location.pathname.endsWith("/tasks/"+fixture.legacyId),"old link must open the exact original");
       navTab("事项").click();await wait(()=>selectedEntry()?.dataset.matterId===id,"return from historical original keeps the same matter "+repeat);
     }
     await wait(()=>contents().includes(fixture.legacyGoal),"historical current intent disappeared");
+    await wait(()=>panel().querySelector('[data-kind="archive_report"]')&&panel().querySelectorAll('[data-kind="history_edge"]').length===2,"original continuations and archived report missing from main rail");
+    const historicalRows=()=>[...panel().querySelectorAll(".feed li[data-kind]")];
+    const steps=historicalRows().filter(e=>e.dataset.kind==="history_edge");
+    check(steps[0].innerText.includes("继续处理：关联旧记录")&&steps[0].innerText.includes("基于：历史独立记录"),"first historical edge lost its actual source");
+    check(steps[1].innerText.includes("重新处理：历史重新核对")&&steps[1].innerText.includes("基于：关联旧记录"),"retry lost its actual parent");
+    const originalReport=historicalRows().find(e=>e.dataset.kind==="archive_report");check(originalReport.innerText.includes("原始价格报告")&&originalReport.innerText.includes("基于：关联旧记录")&&!originalReport.innerText.includes("已发布"),"archive was not clearly distinguished from new publication");
+    originalReport.querySelector(".milestone-link").click();await wait(()=>panel().querySelector(".opened")&&contents().includes("归档新版：十一元。"),"exact archived V2 body lost");
+    button(panel(),"上一版").click();await wait(()=>contents().includes("归档初版：十二元。")&&!contents().includes("归档新版：十一元。"),"exact archived V1 body lost");
+    const attachment=[...panel().querySelectorAll(".opened a")].find(e=>e.textContent.includes("历史来源.txt"));
+    check(attachment&&attachment.href.includes(fixture.legacyV1)&&attachment.href.includes(fixture.legacyReport),"archived V1 attachment does not bind the original");
+    button(panel(),"返回时间线").click();await wait(()=>historicalRows().some(e=>e.dataset.kind==="archive_report"),"return from historical report lost rail");
+    if(scenario==="history"){geometry();result.textContent="PASS";return;}
     if(innerWidth===320){
       check(id.startsWith("old."),"fixture must begin as an old display identity");
       check((await nativeFetch("/__matter_transition/legacy-materialized",{method:"POST"})).ok,"real legacy first write failed");
       await wait(()=>selectedEntry()?.dataset.matterId.startsWith("mt")&&selectedEntry()?.querySelector(".entry-title").textContent==="历史独立记录"&&contents().includes(fixture.legacyGoal),"selected old matter did not follow real canonical ID through SSE");
       check([...panel().querySelectorAll(".feed li")].filter(e=>e.textContent.includes(fixture.legacyGoal)).length===1,"materialization duplicated current intent");
+      await wait(()=>panel().querySelectorAll('[data-kind="history_edge"]').length===2&&panel().querySelectorAll('[data-kind="archive_report"]').length===1,"old-to-native materialization lost or duplicated original milestone");
     }
     await choose(fixture.matterId);await wait(()=>contents().includes("官网套餐清单"),"modern timeline did not recover");
   }

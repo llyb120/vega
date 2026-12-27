@@ -28,18 +28,18 @@ const confirmedReply=ref(false),rsiHistory=ref(false);
 const replyAvailable=computed(()=>!props.readOnly&&choice.value?.canReply===true&&confirmedReply.value);
 async function sendMatterReply(){const c=choice.value,content=draft.value.trim();if(!c||!replyAvailable.value||!content)return;replyNotice.value="";
  try{const sent=outbox.enqueue({text:content,_employeeId:props.employeeId,matterReply:{matterId:c.id,anchorTaskId:c.anchor}});draft.value="";await sent;}catch(e){replyNotice.value=e?.message||"暂时无法发送。";}}
-const outcomeLabel=item=>({report:item?.previous?"结论已更新":"结论报告已发布",step:item?.previous?"产物已更新":"产物已发布",intent:item?.current?"当前意图已确认":"意图有调整",clarification:"你补充了要求",decision:"等待你的决定"})[item?.kind]||"暂无已记录的进展";
+const outcomeLabel=item=>({history_edge:item?.title||"历史续作",archive_report:"归档报告",report:item?.previous?"结论已更新":"结论报告已发布",step:item?.previous?"产物已更新":"产物已发布",intent:item?.current?"当前意图已确认":"意图有调整",clarification:"你补充了要求",decision:"等待你的决定"})[item?.kind]||"暂无已记录的进展";
 const oneLine=(v,limit=48)=>typeof v==="string"&&v.trim()&&!/[\r\n]/.test(v)&&Array.from(v.trim()).length<=limit?v.trim():"";
 function preview(item){if(!item)return "";return oneLine(item.text,compact.value?36:48)|| (item.kind==="step"?oneLine(item.title)||outcomeLabel(item):item.kind==="intent"?oneLine(item.title)||outcomeLabel(item):outcomeLabel(item));}
 function latest(item){return cards.value.find(c=>c.kind!=="intent"||c.current)||item?.recent;}
 function summary(item){const entry=item?.recent;return entry?(shortTime(entry.at)?shortTime(entry.at)+"：":"")+preview(entry):item?.historical?"历史成果与原始记录可查看":statusLabel(item);}
 function relative(at){const diff=Math.max(0,Date.now()-Number(at));if(diff<60000)return "刚刚";if(diff<3600000)return Math.floor(diff/60000)+" 分钟前";if(diff<86400000)return Math.floor(diff/3600000)+" 小时前";if(diff<7*86400000)return Math.floor(diff/86400000)+" 天前";return shortTime(at);}
-function entryTitle(item){if(item.kind==="step")return item.title||outcomeLabel(item);if(item.kind==="intent")return item.title||outcomeLabel(item);return outcomeLabel(item);}
-function nodeDone(item){return ["report","step","clarification"].includes(item.kind)||item.kind==="intent"&&!item.current;}
+function entryTitle(item){if(item.kind==="history_edge"||item.kind==="archive_report")return item.title||outcomeLabel(item);if(item.kind==="step")return item.title||outcomeLabel(item);if(item.kind==="intent")return item.title||outcomeLabel(item);return outcomeLabel(item);}
+function nodeDone(item){return ["report","step","clarification","history_edge","archive_report"].includes(item.kind)||item.kind==="intent"&&!item.current;}
 function openEntry(item){if(item.historical){void showArchive();return;}detailPosition=detailScroll.value?.scrollTop||0;void open(item.key);}
 async function closeEntry(){detail.value=null;inline.value=null;await nextTick();if(detailScroll.value)detailScroll.value.scrollTop=detailPosition;}
 
-const recentResult=computed(()=>cards.value.find(c=>c.kind==="report"||c.kind==="step")?.key);
+const recentResult=computed(()=>cards.value.find(c=>c.kind==="report"||c.kind==="archive_report"||c.kind==="step")?.key);
 const hasCurrentIntent=computed(()=>cards.value.some(c=>c.kind==="intent"&&c.current));
 const media=typeof window!=="undefined"?window.matchMedia("(max-width: 760px)"):null;
 const compact=ref(!!media?.matches),mobileDetail=ref(!!props.preferredTaskId);
@@ -98,17 +98,6 @@ async function load(more=false){
  const oldCursor=more?cursor.value:null,oldHeight=more?detailScroll.value?.scrollHeight||0:0,oldTop=more?detailScroll.value?.scrollTop||0:0;invalidate();const token=generation,mode="timeline",bot=props.employeeId;
  const req=abort=new AbortController();busy.value=true;if(!more)clear();else problem.value="";
  try{
- if(c.historical){
-   // Old records have real original IDs but no proven publication-time matter
-   // binding. Never claim their drafts or machine progress were publications.
-   const q=new URLSearchParams({view:"records",anchor:c.anchor,lane:"intents"});if(oldCursor)q.set("before",oldCursor);
-   const v=await props.api("/employees/"+E(bot)+"/matters?"+q,"GET",undefined,{signal:req.signal});
-   if(dead||token!==generation)return;
-   if(v.id!==c.id||!Array.isArray(v.records))throw Error("stale historical intent");
-   const next=v.records.map(r=>({key:r.key,at:r.at,kind:"intent",title:r.goal,text:r.acceptance,current:true,historical:true}));
-   cards.value=[...new Map([...(more?cards.value:[]),...next].map(r=>[r.key,r])).values()];cursor.value=v.before||"";
-   title.value=c.title;loaded.value=true;await nextTick();if(more&&detailScroll.value)detailScroll.value.scrollTop=oldTop+Math.max(0,detailScroll.value.scrollHeight-oldHeight);return;
- }
  const q=new URLSearchParams({lane:mode});if(oldCursor)q.set("before",oldCursor);
  const v=await props.api("/employees/"+E(bot)+"/tasks/"+E(c.anchor)+"/matter-feed?"+q,"GET",undefined,{signal:req.signal});
  if(dead||token!==generation)return;
@@ -128,7 +117,7 @@ async function open(key,summary=false){
  if(v.matterId!==c.id||v.card?.key!==key)throw Error("stale");
  const card=v.card;
  let report;
- if(card.kind==="report"){
+ if(card.kind==="report"||card.kind==="archive_report"){
   report=await props.api(base+E(card.task)+"/delivery-versions/"+E(card.version),"GET",undefined,{signal:req.signal});
   if(report?.id!==card.version)throw Error("stale report");
  }
@@ -166,7 +155,7 @@ watch(signature,(n,p)=>{if(showingDetail.value&&choice.value&&n!==p&&p!=="[]"){
  const keep=detail.value?.card.key;
  void load().then(()=>{if(keep&&!problem.value)void open(keep);});}});
 onBeforeUnmount(()=>{media?.removeEventListener("change",updateViewport);dead=true;directoryGeneration++;directoryAbort?.abort();invalidate();});
-const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变更"):({step:"产物",report:"结论",decision:"等你决定",clarification:"你补充了要求"}[card.kind]||"记录");
+const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变更"):({step:"产物",report:"结论",decision:"等你决定",clarification:"你补充了要求",history_edge:"历史关联",archive_report:"归档"}[card.kind]||"记录");
 </script>
 <template>
  <section class="matter-workspace" aria-label="事项">
@@ -217,6 +206,8 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
        <a v-for="(file,idx) in detail.report?.files||[]" :key="idx" target="_blank" rel="noopener noreferrer" :href="'/api/employees/'+encodeURIComponent(employeeId)+'/tasks/'+encodeURIComponent(detail.card.task)+'/delivery-versions/'+encodeURIComponent(detail.card.version)+'/files/'+idx">{{file.name}}</a>
        <button v-if="detail.card.older" class="ghost" :disabled="busyDetail" @click="open(detail.card.older)">上一版</button>
        <button v-if="detail.card.kind==='decision'&&detail.card.task&&!readOnly" class="ghost" @click="emit('open-task',detail.card.task)">查看并回复决定</button>
+       <button v-if="detail.card.kind==='history_edge'&&detail.card.task" class="ghost" @click="emit('open-task',detail.card.task)">打开原记录</button>
+       <button v-if="detail.card.kind==='archive_report'&&detail.card.task" class="ghost" @click="emit('open-task',detail.card.task)">查看该报告的原记录</button>
       </article>
       <section v-else-if="archiveOpen" class="archive">
        <button type="button" class="ghost return-record" @click="archiveOpen=false"><Icon name="back" :size="16"/>返回时间线</button>
