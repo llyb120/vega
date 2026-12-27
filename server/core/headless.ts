@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import type { Duplex } from "node:stream";
 import { assert, sleep } from "./util";
 import * as filesystem from "node:fs/promises";
+import {PrivateBrowserCookies} from "./private-browser-cookies";
+import type {NativeStartupFence} from "./server-tab-pool";
 import type { CloudRuntime } from "./cloud";
 import { prepareHeadlessDownloads } from "../../shared/headless-downloads.mjs";
 
@@ -22,14 +24,16 @@ export function extensionDirectory(moduleUrl = import.meta.url, entry = process.
   return directory;
 }
 
-type PrivateBrowser = { profile: string; port: number; token: string; proxy?: string };
-export function privateWorker(source: string, instance: Pick<PrivateBrowser, "port" | "token">) {
+type PrivateBrowser = { profile: string; port: number; token: string; proxy?: string; confirmExit?: boolean; managedTabs?:boolean; spawnFence?:NativeStartupFence; spawned?:(child:ChildProcess)=>void };
+export function privateWorker(source: string, instance: Pick<PrivateBrowser, "port" | "token" | "managedTabs">) {
   const loop = 'for (let port=47753; port<=47762; port++) void connect(`http://127.0.0.1:${port}`);';
   const pair = "{method:'POST',signal:AbortSignal.timeout(3000)}";
   assert(source.includes(loop) && source.includes(pair) && source.includes("probeHealth(origin, healthMethod)"), "Bundled browser bridge protocol changed：服务端与内置扩展版本不匹配，请从同一构建完整部署 .output 或镜像");
   // Keep vendored extension intact; only this employee's generated copy can pair with its private bridge.
   // Chrome can omit Origin on extension GETs. POST the private probe rather than weakening the origin check.
-  return source.replace(loop, `void connect(${JSON.stringify(`http://127.0.0.1:${instance.port}`)}, 0, 'POST');`)
+  if(instance.managedTabs)assert(source.includes("VEGA_MANAGED_TAB_POOL"),"私有浏览器扩展缺少无标签 Cookie 协议");
+  const prefix=instance.managedTabs?"const VEGA_MANAGED_TAB_POOL=true;\n":"";
+  return prefix+source.replace(loop, `void connect(${JSON.stringify(`http://127.0.0.1:${instance.port}`)}, 0, 'POST');`)
     .replace(pair, `{method:'POST',headers:{Authorization:${JSON.stringify("Bearer " + instance.token)}},signal:AbortSignal.timeout(3000)}`);
 }
 
@@ -64,7 +68,7 @@ function parseOptionalBoundedInt(
 export function headlessArguments(
   profile: string,
   extension: string,
-  network?: Pick<PrivateBrowser, "port" | "proxy">,
+  network?: Pick<PrivateBrowser, "port" | "proxy" | "managedTabs">,
   env: NodeJS.ProcessEnv = process.env,
 ) {
   const maxOldSpaceMb = parseOptionalBoundedInt(
@@ -112,7 +116,7 @@ export function headlessArguments(
     `--user-data-dir=${profile}`,
     `--disable-extensions-except=${extension}`,
     `--load-extension=${extension}`,
-    "about:blank",
+    ...(network?.managedTabs?["--no-startup-window"]:["about:blank"]),
   ];
   if (network?.proxy) args.unshift(
     `--proxy-server=${network.proxy}`,
@@ -284,6 +288,7 @@ function chromeBinary(): string | undefined {
 // independent tabs, no user desktop, no visible window. Profile persists next
 // to the database so cookies/logins survive restarts.
 export class HeadlessBrowser {
+  privateCookies?:PrivateBrowserCookies;
   child?: ChildProcess;
   dir?: string;
   downloadDirectory?: string;
@@ -338,24 +343,31 @@ export class HeadlessBrowser {
     await prepareHeadlessDownloads(this.dir, this.downloadDirectory, cloud?.fs);
     // Detached = own process group, so close/exit can kill the whole Chromium tree at once.
     const launch = cloud?.launch(binary, args, identity!.cwd, {}, !!instance);
-    this.child = spawn(launch?.command || binary, launch?.args || args, {
-      ...(launch ? { cwd: launch.cwd, env: launch.env } : {}),
-      stdio: instance ? ["ignore", "ignore", "pipe", "pipe", "pipe"] : "ignore",
-      windowsHide: true,
-      detached: platform() !== "win32",
-    });
-    const child = this.child;
-    child.unref();
-    running.add(child);
-    if (!exitHook) { exitHook = true; process.once("exit", killBrowsersSync); }
-    // A pipe reset when Chromium dies must never surface as an uncaught stream error.
-    for (const stream of child.stdio) stream?.on("error", () => {});
-    let stderr = "";
-    // Always drain stderr (keep the last 4KB) so a chatty Chromium never blocks on a full pipe.
-    child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-4096); });
-    child.once("error", () => { running.delete(child); if (this.child === child) this.child = undefined; });
-    child.once("exit", () => { running.delete(child); if (this.child === child) this.child = undefined; });
-    await new Promise<void>((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
+    let stderr="",spawnReady:Promise<void>|undefined;
+    const performSpawn=()=>{
+      this.child = spawn(launch?.command || binary, launch?.args || args, {
+        ...(launch ? { cwd: launch.cwd, env: launch.env } : {}),
+        stdio: instance ? (launch && instance.confirmExit ? ["ignore","ignore","pipe","pipe","pipe","ipc"] : ["ignore", "ignore", "pipe", "pipe", "pipe"]) : "ignore",
+        windowsHide: true,
+        detached: platform() !== "win32",
+      });
+      const child = this.child;
+      child.unref();
+      running.add(child);
+      if (!exitHook) { exitHook = true; process.once("exit", killBrowsersSync); }
+      // A pipe reset when Chromium dies must never surface as an uncaught stream error.
+      for (const stream of child.stdio) stream?.on("error", () => {});
+      // Always drain stderr (keep the last 4KB) so a chatty Chromium never blocks on a full pipe.
+      child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-4096); });
+      child.once("error", () => { running.delete(child); if (this.child === child) this.child = undefined; });
+      child.once("exit", () => { running.delete(child); if (this.child === child) this.child = undefined; });
+      spawnReady=new Promise<void>((resolve,reject)=>{child.once("spawn",resolve);child.once("error",reject);});
+      void spawnReady.catch(()=>{});
+      instance?.spawned?.(child);
+      return child;
+    };
+    const child=instance?.spawnFence?await instance.spawnFence(performSpawn):performSpawn();
+    await spawnReady;
     if (instance) {
       try { await loadExtension(child, extension); }
       catch (error) {
@@ -370,9 +382,11 @@ export class HeadlessBrowser {
           : Error(`热心市民使用的 Chromium 浏览器在 ${EXTENSION_STARTUP_MS / 1000} 秒内没有响应扩展加载命令（进程仍在运行）` + (tail ? "；stderr：" + tail : "；无错误输出"));
       }
       if (this.downloadDirectory) configureHeadlessDownloadBehavior(child, this.downloadDirectory);
+      if(instance.managedTabs)this.privateCookies=new PrivateBrowserCookies(child);
     }
   }
   async close() {
+    this.privateCookies?.close();this.privateCookies=undefined;
     const child = this.child;
     this.child = undefined;
     if (!child) return;

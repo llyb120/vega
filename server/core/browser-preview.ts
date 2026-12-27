@@ -1,3 +1,5 @@
+import type { ServerTabPool } from "./server-tab-pool";
+import { tabScope } from "./server-tab-pool";
 import type { Chrome } from "./chrome";
 import type { Session } from "./store";
 import type { TaskBrowserTabs } from "./task-browser-tabs";
@@ -188,21 +190,35 @@ export async function openTaskBrowserTab(
   session: Session,
   taskTabs: TaskBrowserTabs,
   rawUrl?: unknown,
+  admission?: {pool:ServerTabPool; profile:string; actor:string; request:string; signal:AbortSignal; authorize:()=>Promise<boolean>},
 ) {
   let url = "about:blank";
   if (rawUrl !== undefined && rawUrl !== null && String(rawUrl).trim() !== "") {
     assert(typeof rawUrl === "string" && rawUrl.length <= 8192, "请输入有效的 HTTP(S) 网址");
     url = httpURL(rawUrl.trim()).href;
   }
-  const opened = await chrome.gate.run(async () => {
-    await chrome.bridge.start();
+  let opened: Obj | undefined;
+  const physicalOpen = async (assertCurrent?:()=>void) => {
     assert(chrome.bridge.status().connected, "浏览器扩展未连接，请稍后重试");
-    return await chrome.bridge.request("open", { url });
-  });
+    assertCurrent?.();
+    opened = await chrome.bridge.request("open", url === "about:blank" ? {} : { url }, admission?.signal,undefined,assertCurrent?{managedTabAdmission:true}:undefined);
+    return String(opened?.tabTag || "");
+  };
+  if (admission) {
+    // Never park a queued call inside chrome.gate, the bridge command queue, or a Store transaction.
+    // The extension itself serializes physical creates on its global:open lane.
+    const tag=await admission.pool.open({
+      ...admission, owner:admission.profile,
+      scope:tabScope(admission.actor,session.employeeId || "",session.taskId || "",session.id),signature:tabScope(url),
+    }, physicalOpen);
+    opened ??= {tabTag:tag};
+  } else {
+    await chrome.gate.run(async()=>{await chrome.bridge.start();await physicalOpen();});
+  }
   const tabTag = String(opened?.tabTag || "");
   assert(tabTag, "新建标签页失败，未获得标签标识");
   await taskTabs.attachForTask(session, tabTag, true);
-  const tabs: Obj[] = Array.isArray(opened?.tabs) ? opened.tabs : [];
+  const tabs: Obj[] = Array.isArray(opened?.tabs) ? opened!.tabs : [];
   const created = tabs.find((t) => t.tag === tabTag) || {
     tag: tabTag,
     title: url === "about:blank" ? "新标签页" : url,

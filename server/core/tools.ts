@@ -1,4 +1,6 @@
 import {enterRoute,type RouteBinding} from "./dm-route-manifest";
+import {tabScope,type RuntimeTabKey,type TabWaitLifecycle,type RuntimeTabAdmission} from "./server-tab-pool";
+import {getShare,taskConversationUser} from "./bot-sharing";
 import { supportsProgressiveQuery, type AdaptiveObservation } from "./progressive-query";
 import { scopedFramePhase } from "./frame-evidence";
 import { planGapContinuation, type GapList } from "./review-gaps";
@@ -85,6 +87,7 @@ import {
   withTempVideoFile,
 } from "./media";
 import { BrowserClips } from "./browser-video";
+import {runtimeTabKey,originalTabCandidate} from "./tab-continuation";
 import { captureVerificationSource, registerVerificationVideo, registeredVerificationAttachment, type PublicationFile } from "./verification-media";
 import { guardedCaptionRedactor } from "./browser-video-caption";
 import { archiveSlice, formatMultiReadText, formatReadText, readPath, textMultiSlice, textSlice } from "./file-read";
@@ -602,6 +605,9 @@ export class Tools {
   private offeredMcpRefs = new Map<string, string>();
   private defsCache?: { key: string; defs: readonly Tool[] };
   private _mcp?: MCP;
+  runtimeCallSeq?:number;
+  /** Engine-only: never permit a recovered call to fall through to ordinary Create. */
+  runtimeReattach?:RuntimeTabKey;
   yieldBackground = false;
   actorId?: string;
   batchCalls?: Call[];
@@ -1855,7 +1861,9 @@ export class Tools {
     } else {
       task = ((await this.engine.store.lastMessage(this.session.id, "user"))?.text || "").slice(0, 4000);
     }
-    const browser = this.session.localBrowser ? this.engine.localBrowsers.peek(this.session.id) : this.session.ownerId && (this.session.employeeId || this.session.taskId || this.cloud) ? this.engine.browsers.peek(this.engine.browserProfileKey(this.session.ownerId)) : this.engine.chrome;
+    if(this.engine.browsers?.tabPool && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1" &&
+      this.session.localAgent && this.session.localBrowser===undefined)this.engine.resolveManagedChromeBrowserBinding(this.session);
+    const browser = this.session.localBrowser ? this.engine.localBrowsers.peek(this.session.id) : this.session.ownerId && (this.session.employeeId || this.session.taskId || this.cloud || this.managedCloudBrowser()) ? this.engine.browsers.peek(this.engine.browserProfileKey(this.session.ownerId)) : this.engine.chrome;
     const observations = [...(browser?.observations.values() || [])].filter((observation) => browser!.observations.get(this.session.id + ":" + observation.tabTag) === observation);
     const observation = this.browserTab ? observations.find((item) => item.tabTag === this.browserTab) : observations.length === 1 ? observations[0] : undefined;
     const snapshots = [...(browser?.snapshots?.values() || [])].filter((snap) => browser!.snapshots.get(this.session.id + ":" + snap.tabTag) === snap);
@@ -1994,9 +2002,9 @@ export class Tools {
     this.vaultUsedInRun = true;
     this.credentials.push({ site: credential.scopeSite || "", values: credentialValues(credential.content) });
   }
-  async execute(call: Call, model: Model): Promise<Outcome> {
+  async execute(call: Call, model: Model, runtimeWait?:TabWaitLifecycle): Promise<Outcome> {
     try {
-      return await this.executeInner(call, model);
+      return await this.executeInner(call, model,runtimeWait);
     } catch (error) {
       if (error instanceof MCPFailure)
         return { value: { error: error.message, diagnostic: error.diagnostic }, error: true };
@@ -2013,7 +2021,7 @@ export class Tools {
       throw error;
     }
   }
-  private async executeInner(call: Call, model: Model): Promise<Outcome> {
+  private async executeInner(call: Call, model: Model,runtimeWait?:TabWaitLifecycle): Promise<Outcome> {
     if(this.dmRouteBatchError)throw Error(this.dmRouteBatchError);
     const route=this.dmRoutes?.get(call.id);
     if(route)await enterRoute(this.engine.store,route,call);
@@ -2236,7 +2244,7 @@ export class Tools {
     }
     if (internal) {
       let result: Outcome;
-      if (internal.tool === "chrome") result = await this.chrome(a);
+      if (internal.tool === "chrome") result = await this.chrome(a,call,runtimeWait);
       else if (this.session.groupId && !this.session.taskId && (a.action === "add" || a.action === "delegate")) {
         assert(!this.batchCalls?.some(c => c.name === "employee_task_manage"), "群任务管理与新派单不能同批执行");
         const source = await this.engine.store.lastMessage(this.session.id, "user");
@@ -2266,7 +2274,7 @@ export class Tools {
     if (isUiPolishToolName(call.name) || UI_POLISH_READONLY_TOOLS.has(call.name)) {
       const { _after, ...publicArgs } = call.arguments || {};
       const validated = checkArgs(definition.parameters, publicArgs);
-      return await this.executeUiPolishTool(call.name, validated);
+      return await this.executeUiPolishTool(call.name, validated,call,runtimeWait);
     }
     if (call.name === "appuse" || appuseArgs) {
       assert(this.session.localAgent && this.session.localPlatform === "windows", "桌面工具只能在 Windows 客户端执行，本步未执行。");
@@ -3923,15 +3931,59 @@ export class Tools {
       },
     };
   }
-  private async uiChromeContext(toolName: string) {
+  private managedCloudBrowser(){
+    return !!this.engine.browsers?.tabPool && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1" &&
+      this.engine.managedOwnerBrowser(this.session);
+  }
+  private async freezeColdBrowserAuthority():Promise<(()=>Promise<boolean>)|undefined>{
+    if(this.engine.browsers?.tabPool && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1" &&
+      this.session.localAgent && this.session.localBrowser===undefined)this.engine.resolveManagedChromeBrowserBinding(this.session);
+    if(!this.managedCloudBrowser())return;
+    const session=this.session,owner=session.ownerId!;
+    if(this.engine.browsers.peek(this.engine.browserProfileKey(owner))?.bridge.status().connected)return;
+    // Freeze the original task intent *before* a cold-start capacity wait.
+    // Otherwise re-reading the task only after the wait could give its old
+    // assistant call the authority of a newer requirement.
+    if(session.taskId && session.employeeId){
+      const [emp,source]=await Promise.all([this.engine.employeeFor(session),captureVerificationSource(this.engine.store,session)]);
+      const task=await emp.findTask(session.taskId!),actor=task&&taskConversationUser(task,owner);
+      return async()=>{
+        if(!task||!source||!actor||!emp.allowsRuntimeBrowserWork(task.id))return false;
+        const [live,frame,profile]=await Promise.all([emp.findTask(task.id),captureVerificationSource(this.engine.store,session),emp.profile()]);
+        if(!live || !frame || JSON.stringify(frame)!==JSON.stringify(source)||live.status!=="running"||live.supplementPending||
+          live.revision!==task.revision||live.planRevision!==task.planRevision||live.lastSupplement!==task.lastSupplement||
+          taskConversationUser(live,owner)!==actor||profile.ownerId!==owner||profile.sleeping||live.execution?.localBrowser||
+          this.engine.active.get(source.root)?.steer.length||this.engine.active.get(session.id)?.steer.length||
+          !await emp.activeSchedulerOwner(owner)||!await emp.activeSchedulerOwner(actor))return false;
+        if(live.group){
+          const g=await this.engine.groups.get(live.group.groupId);
+          if(!g?.users.includes(actor)||!g.employees.some(e=>e.id===emp.employeeId&&e.ownerId===owner))return false;
+        }else if(actor!==owner&&!(await getShare(this.engine.store,profile))?.members.some(m=>m.userId===actor&&m.access==="use"))return false;
+        if(this.rsiGuard)await this.rsiGuard();
+        return true;
+      };
+    }
+    const actor=this.actorId||owner,initial=await retiredContext(this.engine.store,session.id);
+    return async()=>{
+      const [live,cut]=await Promise.all([this.engine.store.session(session.id),retiredContext(this.engine.store,session.id)]);
+      return actor===owner && !!live && live.ownerId===owner && !live.groupId&&!live.taskGroupId&&!live.botUserId&&!live.readOnly&&!live.localBrowser &&
+        !cut?.whole && (initial?.generation||"")===(cut?.generation||"") &&
+        !this.engine.active.get(session.id)?.steer.length&&await this.engine.employee.activeSchedulerOwner(owner);
+    };
+  }
+  private async uiChromeContext(toolName: string,call?:Call,wait?:TabWaitLifecycle) {
     this.assertBrowserScene(toolName);
+    const original=await this.freezeColdBrowserAuthority();
+    // Do not sit in the task's login-sync mutex waiting for native capacity.
+    const warmed=this.managedCloudBrowser()?await this.engine.chromeFor(this.session,this.signal,wait,original):undefined;
     if (this.session.taskId) {
       try { await this.engine.handoffs.ensureBrowserState(this.session); }
       catch (error: any) { console.warn("[Vega] browser login state sync skipped", { session: this.session.id, reason: String(error?.message || error).slice(0, 200) }); }
     }
-    const browser = await this.engine.chromeFor(this.session, this.signal);
+    const browser = warmed||await this.engine.chromeFor(this.session, this.signal,wait,original);
     this.usedBrowsers.add(browser);
     const hooks = {
+      runtimeAdmission:this.runtimeBrowserAdmission(browser,call,wait,original),
       used: (tag: string) => this.engine.taskTabs.used(this.session, tag),
       opened: (tag: string) => this.engine.taskTabs.opened(this.session, tag),
       blockedBy: (tag: string) => this.engine.taskTabs.ownerOf?.(tag, this.session.taskId),
@@ -3942,7 +3994,7 @@ export class Tools {
     };
     return { browser, hooks };
   }
-  private async executeUiPolishTool(name: string, a: Obj): Promise<Outcome> {
+  private async executeUiPolishTool(name: string, a: Obj,call?:Call,wait?:TabWaitLifecycle): Promise<Outcome> {
     if (UI_POLISH_READONLY_TOOLS.has(name)) {
       assert(
         this.activePhaseRole === "ui_polish_agent" || this.activePhaseRole === "browser_agent",
@@ -3970,7 +4022,7 @@ export class Tools {
         });
         return { value: { image: String(a.image).trim(), ...sampled } };
       }
-      const { browser, hooks } = await this.uiChromeContext(name);
+      const { browser, hooks } = await this.uiChromeContext(name,call,wait);
       const res = await sampleElementPixels(browser, this.session, a, this.signal, hooks);
       return { value: res.value, ...(res.images ? { images: res.images } : {}) };
     }
@@ -4024,7 +4076,7 @@ export class Tools {
       return { value, images };
     }
 
-    const { browser, hooks } = await this.uiChromeContext(name);
+    const { browser, hooks } = await this.uiChromeContext(name,call,wait);
     const hasActiveCdpPatch = (tabTag: string) => this.engine.uiPatches.hasCdpPatch(this.session.id, tabTag);
 
     if (name === "ui_capture_element") {
@@ -4061,7 +4113,79 @@ export class Tools {
     }
     throw Error("Unknown UI polish tool: " + name);
   }
-  private async chrome(a: Obj): Promise<Outcome> {
+  private runtimeBrowserAdmission(browser:Awaited<ReturnType<Engine["chromeFor"]>>,runtimeCall?:Call,runtimeWait?:TabWaitLifecycle,original?:()=>Promise<boolean>):RuntimeTabAdmission|undefined {
+    // All private-server new-page paths share the broker. A browser-only
+    // phase may lend execution permits. UI writers and ordinary direct turns
+    // still wait on the host, without falsely surrendering write ownership.
+    const pool=this.engine.browsers?.tabPool,session=this.session;
+    if(!pool || !runtimeCall || session.localBrowser || !session.ownerId ||
+       process.env.VEGA_RUNTIME_TAB_ADMISSION!=="1" ||
+       this.engine.browsers.peek(this.engine.browserProfileKey(session.ownerId))!==browser)return;
+    const seq=this.runtimeCallSeq,call=runtimeCall;
+    return async(signal,run)=>{
+      if(original)assert(await original(),"原冷启动调用的授权或任务已变化");
+      if(!session.taskId){
+        // An ordinary owner-only cloud conversation has no task frame; bind
+        // the dispatch to its exact current assistant message and user instead.
+        const owner=session.ownerId!,actor=this.actorId||owner,key=this.engine.browserProfileKey(owner);
+        const cut=await retiredContext(this.engine.store,session.id);
+        assert(seq && actor===owner && !session.groupId && !session.taskGroupId && !session.botUserId &&
+          !cut?.whole && !session.readOnly && !this.runtimeReattach,"原会话的浏览器授权不可用");
+        const signature=tabScope(call.name,JSON.stringify(call.arguments));
+        const authorize=async()=>{
+          signal.throwIfAborted();
+          const [current,row,latestCut]=await Promise.all([this.engine.store.session(session.id),this.engine.store.message(session.id,seq),
+            retiredContext(this.engine.store,session.id)]);
+          const seen=row?.calls?.filter(c=>c.id===call.id && tabScope(c.name,JSON.stringify(c.arguments))===signature);
+          if(!current || current.ownerId!==owner || current.localBrowser || current.taskId || current.groupId || current.taskGroupId ||
+            current.botUserId || current.readOnly || !current.turnInProgress || latestCut?.whole || (latestCut?.generation||"")!==(cut?.generation||"") ||
+            row?.role!=="assistant" || seen?.length!==1 || this.engine.active.get(session.id)?.steer.length ||
+            !await this.engine.employee.activeSchedulerOwner(owner))return false;
+          if(current.employeeId){
+            const profile=await (await this.engine.employeeFor(current)).profile();
+            if(profile.sleeping || profile.ownerId!==owner)return false;
+          }
+          return !original||await original();
+        };
+        return pool.runtime({owner:key,profile:key,scope:tabScope("standalone-runtime",owner,session.id,cut?.generation||"",String(seq)),
+          request:call.id,signature,authorize,lifecycle:runtimeWait})(signal,run);
+      }
+      assert(session.employeeId,"无法确认任务的原工作归属");
+      assert(seq && Number.isSafeInteger(seq),"缺少原始浏览器调用，未创建标签。");
+      const [emp,frame,row]=await Promise.all([this.engine.employeeFor(session),
+        captureVerificationSource(this.engine.store,session),this.engine.store.message(session.id,seq)]);
+      assert(frame && row?.role==="assistant" && row.calls?.filter(c=>c.id===call.id && c.name===call.name && JSON.stringify(c.arguments)===JSON.stringify(call.arguments)).length===1,
+        "当前任务或原始浏览器调用已变化，未创建标签。");
+      const task=await emp.findTask(session.taskId!);
+      assert(task,"当前任务不存在，未创建标签。");
+      const owner=session.ownerId!, actor=taskConversationUser(task,owner);
+      assert(actor,"无法确认本次调用的原始授权用户，未创建标签。");
+      const authorize=async()=>{
+        signal.throwIfAborted();if(!emp.allowsRuntimeBrowserWork(task.id))return false;
+        const [now,profile,live]=await Promise.all([emp.findTask(task.id),emp.profile(),captureVerificationSource(this.engine.store,session)]);
+        if(!now||now.status!=="running"||now.revision!==task.revision||now.planRevision!==task.planRevision||
+            now.supplementPending||now.lastSupplement!==task.lastSupplement||now.createdAt!==task.createdAt||
+            profile.ownerId!==owner||profile.sleeping||now.execution?.localBrowser||!live||
+            JSON.stringify(live)!==JSON.stringify(frame)||taskConversationUser(now,owner)!==actor||
+            !await emp.activeSchedulerOwner(owner))return false;
+        if(actor!==owner && !await emp.activeSchedulerOwner(actor))return false;
+        if(now.group){
+            const group=await this.engine.groups.get(now.group.groupId);
+            if(!group?.users.includes(actor)||!group.employees.some(e=>e.id===emp.employeeId&&e.ownerId===owner))return false;
+          }else if(actor!==owner && !(await getShare(this.engine.store,profile))?.members.some(m=>m.userId===actor&&m.access==="use"))return false;
+        if(this.rsiGuard)await this.rsiGuard();
+        // A persisted original may not consume a later instruction that is
+        // still waiting in either in-process steer queue.
+        return (!original||await original()) && !(this.runtimeReattach && (this.engine.active.get(session.id)?.steer.length ||
+          this.engine.active.get(frame.root)?.steer.length));
+      };
+      const profileKey=this.engine.browserProfileKey(owner);
+      const identity=runtimeTabKey(profileKey,frame,task,actor,seq,call);
+      if(this.runtimeReattach)assert(JSON.stringify(identity)===JSON.stringify(this.runtimeReattach),"原队列调用或权限已变化，未创建标签。");
+      return pool.runtime({...identity,...(this.runtimeReattach&&{resumeOnly:true as const}),authorize,lifecycle:runtimeWait})(signal,run);
+    };
+  }
+  private async chrome(a: Obj,runtimeCall?:Call,runtimeWait?:TabWaitLifecycle): Promise<Outcome> {
     this.assertBrowserScene();
     if (a.operation === "browser_video") {
       const before = await captureVerificationSource(this.engine.store, this.session);
@@ -4074,92 +4198,118 @@ export class Tools {
         error: true,
       };
     }
-    // Task sessions first inherit the same account's login state on authorized sites from other online devices
-    // (add-only, never blocking on failure).
-    if (this.session.taskId) {
-      try { await this.engine.handoffs.ensureBrowserState(this.session); }
-      catch (error: any) { console.warn("[Vega] browser login state sync skipped", { session: this.session.id, reason: String(error?.message || error).slice(0, 200) }); }
-    }
     const profileKey = !this.session.localAgent && this.session.ownerId && (this.session.employeeId || this.session.taskId || this.cloud)
       ? this.engine.browserProfileKey(this.session.ownerId) : "";
     let browser: Awaited<ReturnType<Engine["chromeFor"]>>;
-    try { browser = await this.engine.chromeFor(this.session, this.signal); }
-    catch (error) {
-      // browser_debug / initial browser probes surface why the private browser cannot start instead of failing opaquely.
-      const failure = profileKey && (a.operation === "status" || a.operation === "browser_debug" || a.operation === "browser_tabs")
-        ? this.engine.browsers.failure(profileKey)
-        : undefined;
-      if (!failure) throw error;
-      return { value: { connected: false, privateBrowser: "start_failed", ...failure } };
+    const original=await this.freezeColdBrowserAuthority();
+    const originalPool=this.engine.browsers?.tabPool;
+    let cold:RuntimeTabKey|undefined;
+    if(original && originalPool && runtimeCall?.name==="browser_tabs" && a.action==="open" && this.session.ownerId){
+      const pre=await originalTabCandidate(this.engine.store,this.session,this.engine.browserProfileKey(this.session.ownerId));
+      if(pre && pre.seq===this.runtimeCallSeq && pre.call.id===runtimeCall.id &&
+        JSON.stringify(pre.call.arguments)===JSON.stringify(runtimeCall.arguments)){
+        await originalPool.registerOriginal(pre.identity,this.signal,original,!!this.runtimeReattach);
+        cold=pre.identity;
+      }
     }
-    this.usedBrowsers.add(browser);
-    // An .xlsx target is answered straight from HTTP Range reads: no whole-file download before the first row.
-    if (a.operation === "browser_download" && typeof a.sheet === "string" && a.sheet.trim()) {
-      return await this.remoteRangeXlsx(browser, a);
-    }
-    const inventory = !!(this.session.asyncCoordinator && this.coverage && this.activePhaseRole === "browser_agent" &&
-      !this.session.localBrowser && this.session.ownerId);
-    const result = await browser.execute(
-      this.session.id,
-      this.session.cwd,
-      a,
-      this.signal,
-      this.credentials,
-      {
-        used: (tag) => this.engine.taskTabs.used(this.session, tag),
-        opened: (tag) => this.engine.taskTabs.opened(this.session, tag),
-        blockedBy: (tag) => this.engine.taskTabs.ownerOf?.(tag, this.session.taskId),
-        blockedTags: (tags) => this.engine.taskTabs.blockedTags?.(tags, this.session.taskId) ?? Promise.resolve(new Set()),
-        closed: (tag) => this.engine.taskTabs.closed?.(this.session.taskId, tag),
-        exclusive: !!this.engine.active?.has(this.session.id),
-        ...(inventory ? { inventory: true } : {}),
-        ...(this.session.taskId && this.activePhaseRole === "browser_agent" ? { browserExpert: true } : {}),
-        ...(a.record === true && !this.engine.uiPatches?.activeCount(this.session.id) && await findFfmpegBinaries() ? { clips: this.clips } : {}),
-        prepareCaptionRedact:async()=>{
-          // Same scope as other durable model artifacts: current worker, root
-          // and credentials fetched in earlier turns. Never burn a redacted
-          // version of suspicious text: the caption helper drops it entirely.
-          const vault=await this.sessionVaultRedactor(true);
-          return guardedCaptionRedactor(()=>[this.engine.redactors.get(this.session.id),
-            this.engine.redactors.get(phaseRootId(this.session)),vault]);
+    try{
+      try {
+        const warmed=this.managedCloudBrowser()?await this.engine.chromeFor(this.session,this.signal,runtimeWait,original):undefined;
+        // Login inheritance must run after a managed cold-start wait; do not
+        // block another same-task actor on its sync mutex while yielding.
+        if (this.session.taskId) {
+          try { await this.engine.handoffs.ensureBrowserState(this.session); }
+          catch (error: any) { console.warn("[Vega] browser login state sync skipped", { session: this.session.id, reason: String(error?.message || error).slice(0, 200) }); }
+        }
+        browser=warmed||await this.engine.chromeFor(this.session,this.signal,runtimeWait,original);
+      }
+      catch (error) {
+        // browser_debug / initial browser probes surface why the private browser cannot start instead of failing opaquely.
+        const failure = profileKey && (a.operation === "status" || a.operation === "browser_debug" || a.operation === "browser_tabs")
+          ? this.engine.browsers.failure(profileKey)
+          : undefined;
+        if (!failure || this.runtimeReattach) throw error;
+        return { value: { connected: false, privateBrowser: "start_failed", ...failure } };
+      }
+      this.usedBrowsers.add(browser);
+      // An .xlsx target is answered straight from HTTP Range reads: no whole-file download before the first row.
+      if (a.operation === "browser_download" && typeof a.sheet === "string" && a.sheet.trim()) {
+        return await this.remoteRangeXlsx(browser, a);
+      }
+      const inventory = !!(this.session.asyncCoordinator && this.coverage && this.activePhaseRole === "browser_agent" &&
+        !this.session.localBrowser && this.session.ownerId);
+      // Deliberately lazy: normal list, existing-page goto/view or screenshots never
+      // acquire capacity, run authority lookups or create receipt markers.
+      const runtimeAdmission=this.runtimeBrowserAdmission(browser,runtimeCall,runtimeWait,original);
+      if(this.runtimeReattach)assert(runtimeAdmission && a.operation==="browser_tabs" && a.action==="open","已挂起的操作不能转移到其他目标。");
+      const result = await browser.execute(
+        this.session.id,
+        this.session.cwd,
+        a,
+        this.signal,
+        this.credentials,
+        {
+          runtimeAdmission,
+          used: (tag) => this.engine.taskTabs.used(this.session, tag),
+          opened: (tag) => this.engine.taskTabs.opened(this.session, tag),
+          blockedBy: (tag) => this.engine.taskTabs.ownerOf?.(tag, this.session.taskId),
+          blockedTags: (tags) => this.engine.taskTabs.blockedTags?.(tags, this.session.taskId) ?? Promise.resolve(new Set()),
+          closed: (tag) => this.engine.taskTabs.closed?.(this.session.taskId, tag),
+          exclusive: !!this.engine.active?.has(this.session.id),
+          ...(inventory ? { inventory: true } : {}),
+          ...(this.session.taskId && this.activePhaseRole === "browser_agent" ? { browserExpert: true } : {}),
+          ...(a.record === true && !this.engine.uiPatches?.activeCount(this.session.id) && await findFfmpegBinaries() ? { clips: this.clips } : {}),
+          prepareCaptionRedact:async()=>{
+            // Same scope as other durable model artifacts: current worker, root
+            // and credentials fetched in earlier turns. Never burn a redacted
+            // version of suspicious text: the caption helper drops it entirely.
+            const vault=await this.sessionVaultRedactor(true);
+            return guardedCaptionRedactor(()=>[this.engine.redactors.get(this.session.id),
+              this.engine.redactors.get(phaseRootId(this.session)),vault]);
+          },
         },
-      },
-    ).catch((error: unknown) => {
-      if (inventory && /timeout|超时/i.test(String(error))) this.engine.browserPressure(this.session);
-      throw error;
-    });
-    if (inventory && (result.screenshotError || result.viewError)) this.engine.browserPressure(this.session);
-    this.browserTab = result.tab || result.tabTag || a.tabTag || a.tab || this.browserTab;
-    const images: Outcome["images"] = [];
-    for (const im of result.images || []) {
-      const vision = im._vision || im;
-      const mime = vision.mime || (/\.jpe?g$/i.test(String(vision.path || "")) ? "image/jpeg" : "image/webp");
-      images.push({ mime, path: vision.path, url: vision.url });
+      ).catch((error: unknown) => {
+        if (inventory && /timeout|超时/i.test(String(error))) this.engine.browserPressure(this.session);
+        throw error;
+      });
+      if (inventory && (result.screenshotError || result.viewError)) this.engine.browserPressure(this.session);
+      this.browserTab = result.tab || result.tabTag || a.tabTag || a.tab || this.browserTab;
+      const images: Outcome["images"] = [];
+      for (const im of result.images || []) {
+        const vision = im._vision || im;
+        const mime = vision.mime || (/\.jpe?g$/i.test(String(vision.path || "")) ? "image/jpeg" : "image/webp");
+        images.push({ mime, path: vision.path, url: vision.url });
+      }
+      // not_executed/needs_review is a structured resumable state, not a tool
+      // failure: the model must read status/reason/next and re-observe, not stop.
+      // errors_first: on any non-executed act/evaluate, lift decision fields to
+      // the front so context trimming never drops them. Same order as Lyra.
+      const isActResult =
+        result.status !== undefined && result.status !== "executed";
+      if (isActResult) {
+        const head: Obj = {};
+        for (const key of [
+          "status",
+          "reason",
+          "completedActions",
+          "inputAttempted",
+          "snapshotId",
+          "tabTag",
+          "observationError",
+          "next",
+        ])
+          if (result[key] !== undefined) head[key] = result[key];
+        for (const key of Object.keys(result))
+          if (!(key in head)) head[key] = result[key];
+        return { value: head, images };
+      }
+      return { value: result, images };
+    }finally{
+      // Do not turn a cancelled or failed cold operation into a later action.
+      // Preserve on real service shutdown (crash recovery also preserves the
+      // row naturally). A sending/live physical lease is never cancelled here.
+      if(cold && !this.engine.closing)await originalPool!.cancelOriginal(cold);
     }
-    // not_executed/needs_review is a structured resumable state, not a tool
-    // failure: the model must read status/reason/next and re-observe, not stop.
-    // errors_first: on any non-executed act/evaluate, lift decision fields to
-    // the front so context trimming never drops them. Same order as Lyra.
-    const isActResult =
-      result.status !== undefined && result.status !== "executed";
-    if (isActResult) {
-      const head: Obj = {};
-      for (const key of [
-        "status",
-        "reason",
-        "completedActions",
-        "inputAttempted",
-        "snapshotId",
-        "tabTag",
-        "observationError",
-        "next",
-      ])
-        if (result[key] !== undefined) head[key] = result[key];
-      for (const key of Object.keys(result))
-        if (!(key in head)) head[key] = result[key];
-      return { value: head, images };
-    }
-    return { value: result, images };
   }
   /**
    * Remote single-sheet `.xlsx` read: resolve the download's local file (when already finalized) or its full URL plus

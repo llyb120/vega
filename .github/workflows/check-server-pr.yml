@@ -7,6 +7,8 @@ on:
       - 'tests/**'
       - 'shared/**'
       - 'web/**'
+      - 'local/extension/vega-chrome/**'
+      - 'docker/cloud-exec.mjs'
       - 'package.json'
       - 'package-lock.json'
       - 'tsconfig.json'
@@ -188,3 +190,69 @@ jobs:
             tests/adaptive-review-browser.test.ts \
             tests/flow-audit-detail.test.ts \
             tests/task-artifacts-tab.test.ts
+
+
+  managed-browser-admission:
+    name: Managed browser admission (native CDP and MV3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --no-fund --no-audit
+      - name: Install the matched Chrome for Testing binaries
+        env:
+          # Shell tests exercise the proven native CDP paths. The matching full
+          # build must separately exercise the production Manifest V3 bridge.
+          VEGA_POOL_CHROME_VERSION: '159.0.8154.112'
+        run: |
+          set -euo pipefail
+          product_dir="$RUNNER_TEMP/vega-pool-chrome"
+          mkdir -p "$product_dir"
+          for product in chrome chrome-headless-shell; do
+            archive="$product_dir/$product-linux64.zip"
+            curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
+              "https://storage.googleapis.com/chrome-for-testing-public/$VEGA_POOL_CHROME_VERSION/linux64/$product-linux64.zip" \
+              --output "$archive"
+            unzip -q "$archive" -d "$product_dir"
+            rm "$archive"
+          done
+          "$product_dir/chrome-headless-shell-linux64/chrome-headless-shell" --version
+          "$product_dir/chrome-linux64/chrome" --version
+          echo "VEGA_POOL_TEST_CHROME=$product_dir/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
+          echo "VEGA_POOL_FULL_CHROME_PATH=$product_dir/chrome-linux64/chrome" >> "$GITHUB_ENV"
+      - name: Native resource waits, HTTP authorization, restart and 20+1 profiles
+        env:
+          VEGA_POOL_TEST_TWENTY: '1'
+        run: >-
+          node --import tsx --test --test-concurrency=1 --test-timeout=90000
+          tests/server-tab-pool.test.ts
+          tests/server-tab-pool-http.test.ts
+          tests/server-tab-pool-cold-http.test.ts
+          tests/server-tab-runtime.test.ts
+          tests/server-tab-startup.test.ts
+          tests/private-browser-cookies.test.ts
+          tests/server-tab-handoff-cookie.test.ts
+          tests/browser-handoff.test.ts
+          tests/handoff.test.ts
+          tests/handoff-io-opt.test.ts
+          tests/task-browser-page.test.ts
+          tests/scheduler-resilience.test.ts
+          tests/local-browser.test.ts
+          tests/owner-browser-share.test.ts
+      - name: Full Chrome MV3 custody and tabless private startup
+        run: |
+          set -euo pipefail
+          export VEGA_POOL_TEST_FULL_CHROME="$VEGA_POOL_FULL_CHROME_PATH"
+          # Application initialization is intentionally a process singleton;
+          # the native HTTP extension case must not share the fixture process.
+          node --import tsx --test --test-concurrency=1 --test-timeout=90000 \
+            --test-name-pattern='native MV3 profiles' tests/server-tab-pool-http.test.ts
+          node --import tsx --test --test-concurrency=1 --test-timeout=90000 \
+            --test-name-pattern='actual private full Chrome' tests/server-tab-startup.test.ts

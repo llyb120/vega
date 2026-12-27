@@ -1,3 +1,5 @@
+import {recoveryDelegate,type QueuedOriginal} from "./tab-continuation";
+import {TabStageLease,type TabTaskSeat} from "./tab-stage-lease";
 import { scopedFramePhase } from "./frame-evidence";
 import type { GapContinuation } from "./review-gaps";
 import type { Consultation, TaskAdvisors } from "./task-advisors";
@@ -59,9 +61,9 @@ export type Work = {
   queueMs?: number;
   runMs?: number;
 };
-type Job = { work: Work; call: Call; more: boolean };
+type Job = { work: Work; call: Call; more: boolean; restoreTab?:QueuedOriginal };
 type Result = { work: Work; outcome: Outcome };
-type Run = (call: Call, phase: AgentPhase, control: AbortController, onStage: (id: string) => void, concurrentBrowser: boolean) =>
+type Run = (call: Call, phase: AgentPhase, control: AbortController, onStage: (id: string) => void, concurrentBrowser: boolean, restoreTab?:QueuedOriginal) =>
   Promise<{ outcome: Outcome; stageId?: string; circuitBroken?: boolean; shareCircuitBreakAcrossBatch?: boolean }>;
 
 function checked(value: unknown, max: number) {
@@ -94,6 +96,20 @@ export class AsyncCoordinator {
   private readonly writers = new Map<string, AbortableSlotQueue>();
   private readonly control = new AbortController();
   private wake?: () => void;
+  private readonly resourceParked = new Set<string>();
+  private parentPassive=false;
+  private lent=false;
+  private reacquiring?:Promise<void>;
+  private considerParentLoan(){
+    if(this.taskSeat && !this.lent && this.parentPassive && this.running.size && !this.ready.length && !this.staged.size &&
+       !this.requests.length && !this.advice.length && !this.fatal &&
+       [...this.running.keys()].every(id=>this.resourceParked.has(id))) this.lent=this.taskSeat.park();
+  }
+  private async takeParent(signal:AbortSignal){
+    if(!this.lent)return;
+    this.reacquiring??=this.taskSeat!.resume(signal).then(()=>{this.lent=false}).finally(()=>{this.reacquiring=undefined});
+    await this.reacquiring;signal.throwIfAborted();
+  }
   private fatal?: unknown;
   private serial = 0;
   private waitForSteer = false;
@@ -107,6 +123,7 @@ export class AsyncCoordinator {
     private browserLimit: (calls: Call[]) => number = () => 1,
     private browserAdmission?: (call: Call, signal: AbortSignal) => Promise<(() => void) | undefined>,
     private browserCooldown?: () => number,
+    private taskSeat?:TabTaskSeat,
   ) {
     this.pool = new AbortableSlotQueue(concurrency);
   }
@@ -123,7 +140,7 @@ export class AsyncCoordinator {
       [...this.staged.values()].some(j => j.work.id === id);
   }
 
-  async restore(store: Store) {
+  async restore(store: Store,recoverTab?:(stage:Session)=>Promise<QueuedOriginal|undefined>) {
     const pending = new Map<string, Work>();
     const unanswered = new Map<string, Consultation>();
     for (const row of (await store.sharedMessages(this.session.id)).rows) {
@@ -158,6 +175,11 @@ export class AsyncCoordinator {
       const question = last?.role === "tool" && last.name === "ask_parent" && !last.error;
       const saved = stage && brief.phases.find(p => p.phaseSession === stage.id && p.role === w.phase.name &&
         p.seq === w.phase.seq && p.callId === w.phase.callId);
+      if(!saved && !question && stage && recoverTab && w.phase.name==="browser_agent"){
+        const prior=recoveryDelegate(w,await store.message(this.session.id,w.phase.seq));
+        const original=prior && await recoverTab(stage);
+        if(original && prior)return {w,stageId:stage.id,restore:{work:w,...prior,restoreTab:original}};
+      }
       const evidence = inventory ? { ...saved, coverage: buildCoverageSummary(inventory) } : saved;
       const value = question
         ? w.phase.name === "code_agent"
@@ -170,7 +192,11 @@ export class AsyncCoordinator {
       return { w, value, stageId: stage?.id };
     }));
     // Emit in acceptance order, without replaying a possibly side-effecting tool.
-    for (const { w, value, stageId } of recovered) this.finish(w, { value }, stageId);
+    for (const r of recovered){
+      if(r.restore)this.staged.set(r.restore.call,r.restore);
+      else this.finish(r.w,{value:r.value!},r.stageId);
+    }
+    return this.staged.size>0;
   }
 
   accept(call: Call, gap?:GapContinuation, trustedTask?:Task): Outcome {
@@ -332,13 +358,13 @@ export class AsyncCoordinator {
       this.resizeBrowser();
     }
     const batch = { broken: false, concurrentBrowser: limit > 1 };
-    for (const { work, call, more } of this.staged.values()) {
+    for (const { work, call, more,restoreTab } of this.staged.values()) {
       if (planFailed) {
         this.finish(work, { error: true, value: { status: "blocked", reason: "同批计划未成功登记，专家未启动。请核对计划。" } });
         continue;
       }
       if (more) sleep = false;
-      const job = this.execute(work, call, batch).catch(e => {
+      const job = this.execute(work, call, batch,restoreTab).catch(e => {
         if (!this.control.signal.aborted) { this.fatal = e; this.control.abort(e); }
       }).finally(() => {
         this.running.delete(work.id);
@@ -398,7 +424,7 @@ export class AsyncCoordinator {
     else { this.isolated = false; this.browser.setLimit(1); }
   }
 
-  private async execute(work: Work, call: Call, batch: { broken: boolean; concurrentBrowser: boolean }) {
+  private async execute(work: Work, call: Call, batch: { broken: boolean; concurrentBrowser: boolean },restoreTab?:QueuedOriginal) {
     const queued = Date.now();
     const slots = [this.browser];
     if (work.phase.name !== "browser_agent" && !work.readOnly) {
@@ -409,25 +435,38 @@ export class AsyncCoordinator {
     }
     const held: AbortableSlotQueue[] = [];
     let release: (() => void) | undefined;
+    const surrender=()=>{
+      release?.();release=undefined;
+      for (const slot of held.splice(0).reverse()) slot.release();
+    };
+    const enter=async(signal:AbortSignal)=>{
+      try {
+        for(const slot of slots){await slot.acquire(signal);held.push(slot);}
+        release=await this.browserAdmission?.(call,signal);
+        await this.pool.acquire(signal);held.push(this.pool);
+      } catch(error){surrender();throw error;}
+    };
     try {
-      for (const slot of slots) { await slot.acquire(this.control.signal); held.push(slot); }
-      release = await this.browserAdmission?.(call, this.control.signal);
-      await this.pool.acquire(this.control.signal);
-      held.push(this.pool);
+      await enter(this.control.signal);
       this.control.signal.throwIfAborted();
       if (batch.broken) {
         this.finish(work, { value: { status: "blocked", result: "同批浏览器连续网络失败，已停止后续探测" } });
         return;
       }
       const start = Date.now();
-      const result = await this.run(call, work.phase, this.control, id => this.stages.set(work.id, id), batch.concurrentBrowser);
+      const run=()=>this.run(call, work.phase, this.control, id=>this.stages.set(work.id,id),batch.concurrentBrowser,restoreTab);
+      // This opt-in slice only lends permits for browser-only work: no writable
+      // checkout/checkpoint authority is transferred. Personal clients stay outside.
+      const canLend=work.phase.name==="browser_agent" && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1" && !this.session.localBrowser;
+      const result=canLend ? await new TabStageLease(async signal=>{
+        this.resourceParked.delete(work.id);await this.takeParent(signal);await enter(signal);
+      },()=>{
+        surrender();this.resourceParked.add(work.id);this.considerParentLoan();
+      }).run(run) : await run();
       if (result.circuitBroken && result.shareCircuitBreakAcrossBatch !== false) batch.broken = true;
       if (!this.control.signal.aborted) this.finish({ ...work,
         queueMs: start - queued, runMs: Date.now() - start }, result.outcome, result.stageId);
-    } finally {
-      release?.();
-      for (const slot of held.reverse()) slot.release();
-    }
+    } finally {this.resourceParked.delete(work.id);surrender();}
   }
 
   private finish(work: Work, outcome: Outcome, stage?: string) {
@@ -443,12 +482,14 @@ export class AsyncCoordinator {
     try {
       await new Promise<void>(resolve => {
         this.wake = state.wakeBackground = resolve;
+        this.parentPassive=true;this.considerParentLoan();
         signal.addEventListener("abort", this.wake, { once: true });
       });
     } finally {
       if (this.wake) signal.removeEventListener("abort", this.wake);
       state.wakeBackground = previous;
-      this.wake = undefined;
+      this.wake = undefined;this.parentPassive=false;
+      if(!signal.aborted)await this.takeParent(signal);
     }
   }
 

@@ -1,6 +1,7 @@
 import { HistoryCatalog,validCatalogId,validHistoryCursor } from "../../core/historical-matters";
 import {listRegisteredMatters,readMatterFeed} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
+import {tabScope} from "../../core/server-tab-pool";
 import { deliveryProofSlice, publishedHistory } from "../../core/delivery-versions";
 import { matterPage, registeredMatter } from "../../core/matters";
 import { isPartialDelivery } from "../../../shared/task-delivery.js";
@@ -1630,6 +1631,7 @@ export default defineEventHandler(async (event) => {
         };
         return await taskChromeRoute(who, employee, task!, path[5], method, a, {
           canOperate: true,
+          lifetime:()=>tabRequestLifetime(event),
           canViewLive: browserCheck,
           canControlLive: browserCheck,
         });
@@ -1832,7 +1834,17 @@ export default defineEventHandler(async (event) => {
           await engine.browsers.stop(profileKey);
           return { ok: true };
         }
-        const browser = await engine.browsers.get(profileKey);
+        const browserAllowed=async(principal:Principal)=>{
+          if(employee.deleting||employee.resetting)return false;
+          const live=await employee.profile();
+          return live.ownerId===profile.ownerId && ((await employee.manageable(principal.user)) ||
+            botAccess(live,await getShare(store,live),principal.user).browser);
+        };
+        if(path[3]==="tool" && method==="POST" && isManagedHumanCreate(a) && engine.browsers.tabPool && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1"){
+          return await managedHumanOpen(event,who,profileKey,"employee:"+employee.employeeId,"employee-view:"+user.id,
+            ()=>profile.cwd,a,browserAllowed);
+        }
+        const browser = await privateBrowserHttpGet(event,who,profileKey,browserAllowed,method==="POST");
         check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
         if (path[3] === "tabs" && method === "GET") return await browserTabs(browser);
         if (path[3] === "live" && method === "POST") {
@@ -2207,7 +2219,7 @@ export default defineEventHandler(async (event) => {
           (path.length === 7 || (path.length === 9 && path[7] === "files"))) {
         return sendDeliveryVersion(event, await engine.groups.deliveryVersion(user, path[1], path[3], path[4], path[6], path[8]));
       }
-      return await groupRoute(path, method, a, who, getRequestURL(event).searchParams, publicSiteURL(event));
+      return await groupRoute(path, method, a, who, getRequestURL(event).searchParams, publicSiteURL(event), ()=>tabRequestLifetime(event));
     }
     if (path[0] === "runtime") {
       check(method === "GET" && path.length === 1, 405, "GET required");
@@ -2756,7 +2768,19 @@ export default defineEventHandler(async (event) => {
     }
     if (path[0] === "chrome") {
       const cloud = cloudFor({ ownerId: user.id });
-      const browser = cloud ? await engine.browsers.get(engine.browserProfileKey(user.id)) : engine.chrome;
+      const ownCloudAllowed=async(principal:Principal)=>!!cloudFor({ownerId:principal.user.id});
+      if(cloud && engine.browsers.tabPool && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1"){
+        // Closing an absent profile must never acquire a native startup permit.
+        if(path.length===1 && method==="POST" && a.operation==="close"){
+          await engine.browsers.stop(engine.browserProfileKey(user.id));
+          return {ok:true};
+        }
+        if(path[1]==="tool" && method==="POST" && isManagedHumanCreate(a)){
+          return await managedHumanOpen(event,who,engine.browserProfileKey(user.id),"own-browser","browser-view:"+user.id,
+            ()=>cloud.cwd(a.cwd),a,ownCloudAllowed);
+        }
+      }
+      const browser = cloud ? await privateBrowserHttpGet(event,who,engine.browserProfileKey(user.id),ownCloudAllowed,method==="POST") : engine.chrome;
       if (path.length === 2 && path[1] === "tabs" && method === "GET")
         return await browserTabs(browser);
       if (path.length === 2 && path[1] === "screenshot" && method === "POST") {
@@ -2998,7 +3022,65 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
   throw createError({ statusCode: 404, statusMessage: "Chat route not found" });
 }
 
+// A disconnected HTTP caller relinquishes only its unsent intention, never a live tab.
+function tabRequestLifetime(event: {node:{res: import("node:http").ServerResponse}}) {
+  const ctrl=new AbortController(), res=event.node.res;
+  const stop=()=>ctrl.abort(Error("新建标签请求已断开"));
+  if(res.destroyed) stop(); else res.once("close",stop);
+  return {signal:ctrl.signal, done:()=>res.off("close",stop)};
+}
+function privateHttpBrowserAuthority(who:Principal,signal:AbortSignal,allowed:(principal:Principal)=>Promise<boolean>,write:boolean){
+  return async()=>{
+    if(signal.aborted)return false;
+    const principal=await app().auth.resolveHash(who.hash);
+    return !!principal&&principal.user.id===who.user.id&&!principal.user.disabled&&(!write||principal.user.role!=="viewer")&&
+      await allowed(principal)&&!signal.aborted;
+  };
+}
+async function privateBrowserHttpGet(event:Parameters<typeof tabRequestLifetime>[0],who:Principal,profileKey:string,
+  allowed:(principal:Principal)=>Promise<boolean>,write:boolean){
+  const manager=app().engine.browsers;
+  if(!manager.tabPool||process.env.VEGA_RUNTIME_TAB_ADMISSION!=="1")return manager.get(profileKey);
+  // The caller is already authenticated and route-authorized. Warm access
+  // stays on the fast path: manager checks the current authority if it joins
+  // a cold startup, and removes precisely this caller on HTTP disconnect.
+  const life=tabRequestLifetime(event);
+  try{
+    const browser=await manager.get(profileKey,life.signal,undefined,privateHttpBrowserAuthority(who,life.signal,allowed,write));
+    life.signal.throwIfAborted();
+    return browser;
+  }finally{life.done();}
+}
+
+// Human browser work is task-independent, but still has an authenticated
+// caller, original route/owner and idempotent HTTP request. The same broker
+// handles its exact physical create instead of rejecting at the bridge.
+function isManagedHumanCreate(a:Obj){
+  return a.operation==="open" || a.operation==="new_tab" || (a.operation==="browser_tabs" && a.action==="open");
+}
+async function managedHumanOpen(event:Parameters<typeof tabRequestLifetime>[0],who:Principal,profileKey:string,
+  scope:string,viewOwner:string,cwd:()=>string|Promise<string>,a:Obj,allowed:(principal:Principal)=>Promise<boolean>){
+  const {engine}=app(),pool=engine.browsers.tabPool!;
+  const {requestId,...args}=a;
+  check(requestId===undefined||typeof requestId==="string"&&/^[a-zA-Z0-9_-]{16,80}$/.test(requestId),400,"无效的标签请求标识");
+  const life=tabRequestLifetime(event);
+  const authorize=privateHttpBrowserAuthority(who,life.signal,allowed,true);
+  try{
+    check(await authorize(),403,"原浏览器请求的权限已变化");
+    const workdir=await cwd();
+    life.signal.throwIfAborted();
+    const browser=await engine.browsers.get(profileKey,life.signal,undefined,authorize);
+    life.signal.throwIfAborted();
+    const runtimeAdmission=pool.runtime({owner:profileKey,profile:profileKey,scope:tabScope("human-browser",who.user.id,scope),
+      request:requestId||id(),signature:tabScope(JSON.stringify(args)),authorize});
+    return await browser.execute(viewOwner,workdir,args,life.signal,[],{
+      runtimeAdmission,used:async()=>{},opened:async()=>{},
+    });
+  }finally{life.done();}
+}
+
 type TaskBrowserPolicy = {
+  lifetime?:()=>ReturnType<typeof tabRequestLifetime>;
   canOperate: boolean;
   canViewLive: (principal: Principal) => boolean | Promise<boolean>;
   canControlLive: (principal: Principal) => boolean | Promise<boolean>;
@@ -3039,10 +3121,7 @@ async function taskChromeRoute(
   }
   if (sub === "open" && method === "POST") {
     check(policy.canOperate, 403, "仅任务发起人、热心市民归属用户、群主或管理员可操作此任务浏览器");
-    const browser = await engine.browsers.get(profileKey);
-    check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
-    browser.protectTab ||= (tag) => engine.taskTabs.protect(tag);
-    const taskSession: Session = {
+    const taskSession=():Session=>({
       id: task.computerSession || task.workSession || `task-view:${task.id}`,
       title: task.title || task.text || "任务浏览器",
       cwd: task.cwd || profile.cwd,
@@ -3050,8 +3129,39 @@ async function taskChromeRoute(
       employeeId: employee.employeeId,
       ownerId: profile.ownerId,
       createdAt: task.createdAt || Date.now(),
+    });
+    const pool=engine.browsers.tabPool;
+    if(!pool){
+      const browser=await engine.browsers.get(profileKey);
+      check(!employee.deleting,409,"正在删除这位热心市民，请稍候");
+      browser.protectTab ||= (tag)=>engine.taskTabs.protect(tag);
+      return await openTaskBrowserTab(browser,taskSession(),engine.taskTabs,a.url);
+    }
+    check(typeof a.requestId==="undefined" || typeof a.requestId==="string" && /^[a-zA-Z0-9_-]{16,80}$/.test(a.requestId),400,"无效的标签请求标识");
+    // Cold private-browser startup is itself a resource wait. Install this
+    // HTTP caller's lifetime and the original scope guard before joining it.
+    // A disconnected or revoked caller must not cause a later native spawn.
+    const lifetime=policy.lifetime!();
+    const authorize=async()=>{
+      if(lifetime.signal.aborted)return false;
+      const principal=await app().auth.resolveHash(who.hash);
+      if (!principal || principal.user.id!==user.id || principal.user.disabled || employee.deleting || employee.resetting) return false;
+      const [now,bot]=await Promise.all([employee.findTask(task.id),employee.profile()]);
+      return !!now && now.createdAt===task.createdAt && now.status===task.status && now.revision===task.revision && !now.execution?.localBrowser &&
+        (now.computerSession||now.workSession)===(task.computerSession||task.workSession) &&
+        bot.ownerId===profile.ownerId && (await policy.canControlLive(principal)) && !lifetime.signal.aborted;
     };
-    return await openTaskBrowserTab(browser, taskSession, engine.taskTabs, a.url);
+    try {
+      check(await authorize(),403,"原浏览器请求的权限或任务已变化");
+      lifetime.signal.throwIfAborted();
+      const browser=await engine.browsers.get(profileKey,lifetime.signal,undefined,authorize);
+      lifetime.signal.throwIfAborted();
+      check(!employee.deleting,409,"正在删除这位热心市民，请稍候");
+      browser.protectTab ||= (tag)=>engine.taskTabs.protect(tag);
+      return await openTaskBrowserTab(browser,taskSession(),engine.taskTabs,a.url,{
+        pool,profile:profileKey,actor:user.id,request:a.requestId || id(),signal:lifetime.signal,authorize,
+      });
+    } finally { lifetime.done(); }
   }
   if ((sub === "live" || sub === "screenshot" || sub === "control") && method === "POST") {
     if (sub === "control") {
@@ -3076,7 +3186,7 @@ async function taskChromeRoute(
 }
 
 /** 群聊 (groups.ts). Reading is open to every user in the group; changing anything needs a non-viewer account. */
-async function groupRoute(path: string[], method: string, a: Obj, who: Principal, query: URLSearchParams, origin?: string) {
+async function groupRoute(path: string[], method: string, a: Obj, who: Principal, query: URLSearchParams, origin?: string, lifetime?: TaskBrowserPolicy["lifetime"]) {
   const { engine, store } = app(), groups = engine.groups, user = who.user;
   if (path[1]) check(!await store.object(BOT_ARCHIVE, path[1]), 404, "该群聊已归档");
   if (path.length === 1 && method === "GET") return await groups.list(user);
@@ -3222,6 +3332,7 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
     const tid = access.task.id;
     return await taskChromeRoute(who, access.employee, access.task, path[6], method, a, {
       canOperate: access.canOperate,
+      lifetime,
       canViewLive: async (p) => {
         try {
           await groups.taskBrowserAccess(p.user, id, empId, tid);

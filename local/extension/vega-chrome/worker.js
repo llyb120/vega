@@ -8,6 +8,14 @@ const commandQueues = new Map(); // laneKey -> Promise (serializes per-tab or sc
 const activeTabSignals = new Map(); // tabTag -> Set<AbortController> for in-flight AI ops cancellable on human takeover
 let pageRuntime = '';
 let headlessMode = false;
+// Enabled only after a private host requests its first capacity census. A notification
+// is only a wakeup: the host never treats it as proof that a page has closed.
+let watchCapacity = false;
+function capacityChanged() {
+  if (watchCapacity) for (const conn of sockets.values()) {
+    try { if (conn.ws?.readyState === 1) conn.ws.send('{"type":"capacity_changed"}'); } catch {}
+  }
+}
 
 function isHeadlessRuntime() {
   return headlessMode || /HeadlessChrome/i.test(globalThis.navigator?.userAgent || '');
@@ -1958,6 +1966,10 @@ async function executeCommand(op, args = {}, meta = {}) {
     }));
     return { supported: true, mode: value.mode, ...(args.proxy ? { host: args.proxy.host, port: args.proxy.port } : {}) };
   }
+  if (op === 'host_capacity_inventory') {
+    watchCapacity = true;
+    return { tags: (await inventory()).map(tab => tab.tag) };
+  }
   if (op === 'tabs') {
     const tabs = await inventory();
     const filtered = args.incognito == null ? tabs : tabs.filter(t => t.incognito === args.incognito);
@@ -2153,6 +2165,7 @@ async function executeCommand(op, args = {}, meta = {}) {
   if (op === 'cookies_export') {
     const tabs = await chrome.tabs.query({});
     let tab = tabs.find(t => permittedUrl(t.url) && t.active) || tabs.find(t => permittedUrl(t.url));
+    if (!tab && typeof VEGA_MANAGED_TAB_POOL !== 'undefined' && VEGA_MANAGED_TAB_POOL) return { needsRootCookieStore: true };
     if (!tab) tab = await chrome.tabs.create({ url: 'about:blank', active: false });
     await attach(tab, budget, false);
     await cdp(tab.id, 'Network.enable', {}).catch(() => {});
@@ -2162,6 +2175,7 @@ async function executeCommand(op, args = {}, meta = {}) {
   if (op === 'cookies_import') {
     const tabs = await chrome.tabs.query({});
     let tab = tabs.find(t => permittedUrl(t.url) && t.active) || tabs.find(t => permittedUrl(t.url));
+    if (!tab && typeof VEGA_MANAGED_TAB_POOL !== 'undefined' && VEGA_MANAGED_TAB_POOL) return { needsRootCookieStore: true };
     if (!tab) tab = await chrome.tabs.create({ url: 'about:blank', active: false });
     await attach(tab, budget, false);
     await cdp(tab.id, 'Network.enable', {}).catch(() => {});
@@ -2642,8 +2656,9 @@ chrome.webNavigation?.onCreatedNavigationTarget.addListener(({ tabId, sourceTabI
   navigationOpeners.set(tabId, sourceTabId);
   tabMutationSeq++;
 });
-chrome.tabs.onCreated?.addListener(() => { tabMutationSeq++; });
+chrome.tabs.onCreated?.addListener(() => { tabMutationSeq++; capacityChanged(); });
 chrome.tabs.onRemoved.addListener(id => {
+  capacityChanged();
   tabMutationSeq++;
   navigationOpeners.delete(id);
   forget(id);

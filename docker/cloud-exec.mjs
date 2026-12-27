@@ -46,6 +46,12 @@ frames(socket, (message) => {
     finished = true; clearTimeout(timer); socket.destroy();
     for (const input of inputs) input.destroy();
     const code = message.exit === 0 ? 0 : message.exit || 1;
-    Promise.all([...streams.values()].map((stream) => new Promise((yes) => stream.write("", yes)))).then(() => process.exit(code));
+    const drain = [...streams.values()].map((stream) => new Promise((yes) => stream.write("", yes)));
+    // Optional private IPC only for host-managed Chromium. This branch is reached after
+    // the trusted supervisor observed successful tenant-command exit and finished cleanup.
+    // A lost socket, local signal or failed command never sends process-death evidence.
+    if (code === 0 && process.connected && process.send)
+      drain.push(new Promise((yes) => process.send({ type: "managed-browser-gone" }, () => yes())));
+    Promise.all(drain).then(() => process.exit(code));
   }
 });

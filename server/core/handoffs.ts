@@ -103,7 +103,7 @@ export type HandoffDeps = {
   /** Optional check for active background bash jobs on task sessions. */
   hasActiveBackground?: (sessions: string[]) => boolean;
   cloud: (ownerId: string) => CloudRuntime | undefined;
-  browsers: { local: (session: Session) => Promise<Chrome>; cloud: (session: Session) => Promise<Chrome> };
+  browsers: { local: (session: Session) => Promise<Chrome>; cloud: (session: Session,existingOnly?:boolean) => Promise<Chrome|undefined> };
   /** List online clientIds for this owner (same account only). */
   onlineClients?: (ownerId: string) => { id: string }[];
   /** Release a local browser lease taken for an on-demand login-state sync (keyed by session id). */
@@ -710,7 +710,7 @@ export class TaskHandoffs {
             for (const source of sources) {
               const probeKey = session.id + ":sync";
               try {
-                const origin = await this.browserChrome(task, source.side, source.clientId, probeKey);
+                const origin = await this.browserChrome(task, source.side, source.clientId, probeKey,source.side==="cloud");
                 if (!origin) { probeOk = false; break; }
                 const sig = await this.probeOpenOrigins(origin, allowed, AbortSignal.timeout(10_000));
                 parts.push(`${sourceKey(source)}=${sig}`);
@@ -739,7 +739,7 @@ export class TaskHandoffs {
       for (const source of sources) {
         const probeKey = session.id + ":sync";
         try {
-          const origin = await this.browserChrome(task, source.side, source.clientId, probeKey);
+          const origin = await this.browserChrome(task, source.side, source.clientId, probeKey,source.side==="cloud");
           if (!origin) { complete = false; hadError = true; warnings.push(source.clientId ? `客户端 ${source.clientId.slice(0, 8)} 浏览器不可达` : "云端浏览器不可达"); continue; }
           const captured = await captureBrowser(origin, sites, AbortSignal.timeout(60_000));
           sourceParts.push(`${sourceKey(source)}=${(captured.openOrigins || []).join(",")}`);
@@ -1017,7 +1017,7 @@ export class TaskHandoffs {
   }
 
   /** The browser this task would use on one side, if it can be reached at all. `probeKey` gives the local lease a separate key so a sync doesn't take over the task's own lease. */
-  private async browserChrome(task: Task, side: "local" | "cloud", clientId?: string, probeKey?: string) {
+  private async browserChrome(task: Task, side: "local" | "cloud", clientId?: string, probeKey?: string,existingOnly?:boolean) {
     const sessionId = task.computerSession || task.workSession;
     if (!sessionId) return undefined;
     try {
@@ -1029,7 +1029,7 @@ export class TaskHandoffs {
         if (probeKey) probe.id = probeKey;
         return await this.deps.browsers.local(probe);
       }
-      return await this.deps.browsers.cloud(session);
+      return await this.deps.browsers.cloud(session,existingOnly);
     } catch {
       return undefined;
     }

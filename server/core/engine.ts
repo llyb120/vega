@@ -1,4 +1,7 @@
 import {OPEN as OPEN_DM_ROUTE,InvalidDmRouteGroup,candidateBatch,captureRoute,checkRoute,closeRoute,routeForRecovery} from "./dm-route-manifest";
+import {queuedOriginalTab,recoveryDelegate,type QueuedOriginal} from "./tab-continuation";
+import type {TabWaitLifecycle} from "./server-tab-pool";
+import {TabStageLease} from "./tab-stage-lease";
 import { captureCompletionReport } from "./completion-report-source";
 import { modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { activeAdaptiveQuery, AdaptiveQueryHints, ADAPTIVE_START, type AdaptiveScope, queryGoal, activeProgressiveQuery, supportsProgressiveQuery, queryAuthority, queryNotice, queryEffort, queryFrame, QUERY_SOFT_CHECK } from "./progressive-query";
@@ -449,6 +452,7 @@ type PersistedPhaseWatchdogState = {
   updatedAt: number;
 };
 type RunPhaseOptions = {
+  restoreTab?:QueuedOriginal;
   gapReviewOnly?:boolean;
   coverage?: PhaseCoverage;
   parentRedact?: Redactor;
@@ -518,7 +522,9 @@ export class Engine {
     readOnly: boolean,
     initialSnapshot?: WatchdogSnapshot,
   ): ProgressWatchdogOptions {
-    const override = this.phaseWatchdogOptions || {};
+    const override = {...this.phaseWatchdogOptions};
+    const stagePermit=TabStageLease.active();
+    if(stagePermit) override.now=stagePermit.executionClock(override.now);
     const hasExplicitLegacyOverride =
       (override.maxTokens !== undefined && override.checkpointEffectiveTokens === undefined) ||
       (override.maxDurationMs !== undefined && override.checkpointDurationMs === undefined);
@@ -1395,7 +1401,14 @@ export class Engine {
       cloud: (ownerId) => ownerId ? cloudFor({ ownerId }) : undefined,
       browsers: {
         local: (session) => this.localBrowsers.get(session),
-        cloud: (session: Session) => this.browsers.get(this.browserProfileKey(session.ownerId || "")),
+        cloud: async (session:Session,existingOnly?:boolean) => {
+          const key=this.browserProfileKey(session.ownerId||"");
+          if(existingOnly && this.browsers.tabPool && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1"){
+            const browser=this.browsers.peek(key);
+            return browser?.bridge.status().connected?browser:undefined;
+          }
+          return this.browsers.get(key);
+        },
       },
       onlineClients: (ownerId) => this.localAgents.list(ownerId).map((item) => ({ id: item.id })),
       releaseLocal: (key) => this.localBrowsers.release(key, true),
@@ -2293,7 +2306,25 @@ export class Engine {
     if (session.employeeId || session.taskId) return (await (await this.employeeFor(session)).profile()).ownerId;
     return "";
   }
-  async chromeFor(session: Session, signal?: AbortSignal) {
+  managedOwnerBrowser(session:Session) {
+    return !session.localBrowser && !!session.ownerId && !!this.browsers?.tabPool &&
+      process.env.VEGA_RUNTIME_TAB_ADMISSION==="1" && !!(session.employeeId||session.taskId||cloudEnabled());
+  }
+  resolveManagedChromeBrowserBinding(session:Session){
+    if(!this.managedOwnerBrowser(session) || session.localBrowser!==undefined || !session.localAgent)return;
+    const bound=session.browserClientId||session.clientId;
+    const agent=bound?this.localAgents.active(session.ownerId!,bound):undefined;
+    if(!agent||(agent.browser||"local")!=="cloud"){
+      session.localBrowser=true;
+      if(agent)session.browserClientId=agent.clientId;
+    }else{
+      // The client requested a server browser, not server filesystem
+      // execution. Preserve this resolved location through the original wait.
+      session.localBrowser=false;
+    }
+  }
+  async chromeFor(session: Session, signal?: AbortSignal,wait?:TabWaitLifecycle,authorize?:()=>Promise<boolean>) {
+    this.resolveManagedChromeBrowserBinding(session);
     // 旧会话只记了执行位置：浏览器按同一设备补齐一次。只改传入的对象（可能是副本），不写库。
     if (session.localBrowser === undefined && session.localAgent) {
       const bound = session.browserClientId || session.clientId;
@@ -2313,7 +2344,8 @@ export class Engine {
     }
     const ownerId = await this.browserOwnerId(session);
     // Employee/task work and cloud sessions use the owner's shared private profile.
-    const browser = session.employeeId || session.taskId || cloudFor(session) ? await this.browsers.get(this.browserProfileKey(ownerId)) : this.chrome;
+    const browser = session.employeeId || session.taskId || this.managedOwnerBrowser(session) || cloudFor(session)
+      ? await this.browsers.get(this.browserProfileKey(ownerId),signal,wait,authorize) : this.chrome;
     browser.protectTab = (tag) => this.taskTabs.protect(tag);
     return browser;
   }
@@ -2466,7 +2498,12 @@ export class Engine {
       else await this.store.transaction(()=>closeRoute(this.store,open.sid,open.batch));
     }
   }
-  async recoverPending(session: string, reason?: "stopped" | "error" | "restart", detail?: string, settleChildren = true, restoreLocalRoutes=false) {
+  private queuedStageTab(stage:Session) {
+    const pool=this.browsers?.tabPool;
+    return process.env.VEGA_RUNTIME_TAB_ADMISSION==="1"&&pool&&stage.ownerId
+      ? queuedOriginalTab(this.store,pool,stage,this.browserProfileKey(stage.ownerId)):Promise.resolve(undefined);
+  }
+  async recoverPending(session: string, reason?: "stopped" | "error" | "restart", detail?: string, settleChildren = true, restoreLocalRoutes=false, preserveUnsent=false) {
     const rows = sinceNewSession((await this.store.sharedMessages(session)).rows as Message[]),
       pending = new Map<string, { call: Call; seq: number; multiPhase: boolean }>();
     for (const m of rows) {
@@ -2593,6 +2630,13 @@ export class Engine {
         childStages ??= await this.store.sessionsByStageSource(session).catch(() => [] as Session[]);
         for (const child of childStages) {
           if (child.phaseParent === session && child.turnInProgress && !claimedStages.has(child.id) && !this.active.has(child.id)) {
+            if(preserveUnsent && reason==="restart" && parentSession.asyncCoordinator && child.phaseRole==="browser_agent"){
+              // Defer only an exact, host-accepted, still-unresolved non-coverage work item.
+              const item=rows.filter(r=>r.phaseWork?.phase.seq===child.phaseSeq&&r.phaseWork?.phase.callId===child.phaseCallId).at(-1);
+              const w=item?.phaseWork;
+              if(item?.role==="tool" && scopedFramePhase(parentSession,child) &&
+                recoveryDelegate(w,rows.find(r=>r.seq===child.phaseSeq)) && await this.queuedStageTab(child))continue;
+            }
             await this.settleInterruptedSession(child.id, reason || "restart", detail).catch(() => {});
           }
         }
@@ -2806,7 +2850,13 @@ export class Engine {
       const initialModel = phaseOpts?.advisorModel || await this.catalog.resolve(config, session.model);
       if (!input?.clientMessageId) onStart?.();
       emit("started");
-      await this.recoverPending(key, session.turnInProgress ? "restart" : undefined);
+      if(phaseOpts?.restoreTab){
+        const original=await this.queuedStageTab(session);
+        assert(original && original.stage===key && original.seq===phaseOpts.restoreTab.seq &&
+          original.identity.scope===phaseOpts.restoreTab.identity.scope && original.identity.signature===phaseOpts.restoreTab.identity.signature &&
+          !input && TabStageLease.active(),"原队列调用已变化，不能重放。");
+      }else await this.recoverPending(key, session.turnInProgress ? "restart" : undefined,undefined,true,false,
+        scheduled && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1" && !!this.browsers?.tabPool);
       session.turnInProgress = true;
       turnStarted = true;
       if (input?.text || input?.images?.length) {
@@ -3011,14 +3061,14 @@ export class Engine {
       }
       if (session.asyncCoordinator && tools.offersPhaseTools && session.taskId) {
         const limits = schedulerLimits(await this.systemConfig());
-        const slots = Math.max(2, Math.min(8, limits.global - Math.max(0, this.employee.busyTotal() - 1) + 1));
+        const slots = Math.max(2, Math.min(8, limits.global - Math.max(0, this.employee.occupiedTotal() - 1) + 1));
         const browserChecks = new BrowserCheckPool(this.store, session);
         coordinator = tools.coordinator = new AsyncCoordinator(session, slots,
-          async (call, phase, childControl, onStage, concurrentBrowser) => {
+          async (call, phase, childControl, onStage, concurrentBrowser, restoreTab) => {
             const latest = await this.config(session!);
             childControl.signal.throwIfAborted();
             const result = await this.executeSinglePhase(session!, call, phase, latest, tools!, emit, redact, control,
-              childControl, () => false, concurrentBrowser, onStage, browserChecks);
+              childControl, () => false, concurrentBrowser, onStage, browserChecks,restoreTab);
             if (result.cdpContention && this.recordBrowserCdpContention(this.browserConcurrencyScope(session!),
               concurrentBrowser, result.cdpContentionReason || "CDP 主线程超时")) coordinator?.throttleBrowser();
             return result;
@@ -3026,9 +3076,14 @@ export class Engine {
           (id, text) => this.steer(id, { role: "user", text }), text => redact.text(text), advisors,
           calls => this.resolveMaxBrowserConcurrent(session!, slots, calls, false),
           (call, signal) => this.admitBrowser(session!, slots, call, signal),
-          () => this.browserCooldownMs(session!));
+          () => this.browserCooldownMs(session!),
+          scheduled && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1" && !session.localBrowser && session.employeeId && this.browsers.tabPool
+            ? (await this.employeeFor(session)).tabTaskSeat(session.taskId,session.id,()=>!bashRunning(key)&&!hasPendingBash(key)) : undefined);
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
-        await coordinator.restore(this.store);
+        const recovery=scheduled && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1" && this.browsers?.tabPool && !session.localBrowser;
+        if(await coordinator.restore(this.store,recovery?s=>this.queuedStageTab(s):undefined)){
+          if(coordinator.launch())await coordinator.wait(state,control.signal);
+        }
       }
       if(session.asyncCoordinator && session.taskId && !session.phaseRole && !session.relayComputer)
         tools.hostDeliveryGate = new HostDeliveryGate(this.store,session,control.signal,redact);
@@ -3150,7 +3205,17 @@ export class Engine {
       }
       if (employee && !session.phaseRole && session.frozenPrinciples === undefined)
         session.frozenPrinciples = effectiveWorkPrinciples(await getWorkPrinciples(this.store, employee.ownerId), employee.instruction);
-      await tools.definitions(initialModel);
+      const initialDefinitions=await tools.definitions(initialModel);
+      if(phaseOpts?.restoreTab) {
+        const original=phaseOpts.restoreTab;
+        assert(worker && this.browsers.tabPool && session.phaseRole==="browser_agent" && TabStageLease.active(),"恢复调用缺少归属");
+        tools.runtimeCallSeq=original.seq;tools.runtimeReattach=original.identity;
+        try{
+          const [out]=await this.batch(tools,[original.call],initialModel,new Set(initialDefinitions.map(d=>d.name)),undefined,undefined,worker);
+          await this.outcome(key,original.call,out,emit,redact,true,undefined,session);
+          if(out.error||out.stop)throw Error("原队列操作未成功，停止本阶段；详情及新补充见原阶段记录，勿重放。");
+        }finally{tools.runtimeReattach=undefined;}
+      }
       tools.coalesceSessionSave = false;
       // Coalesced startup persistence: guarantees turnInProgress=true and frozenSystem are committed synchronously before providers.chat.
       await this.store.saveSession(session);
@@ -4475,6 +4540,7 @@ export class Engine {
           if (await refreshDm()) continue;
           throw Error("任务上下文已清理，本轮回复未提交，请重新发送");
         }
+        tools.runtimeCallSeq=savedReply.seq;
         if (isEmployeeDm) this.employeeMessage(session.employeeId!, key, savedReply);
         emit(
           "message_end",
@@ -4627,7 +4693,7 @@ export class Engine {
             .filter((c) => c.name === "browser_agent" || c.name === "ui_polish_agent");
           const browserPhaseCount = browserPhaseCalls.length;
           const limits = schedulerLimits(await this.systemConfig());
-          const otherBusy = Math.max(0, this.employee.busyTotal() - (session.taskId ? 1 : 0));
+          const otherBusy = Math.max(0, this.employee.occupiedTotal() - (session.taskId ? 1 : 0));
           const maxPhaseConcurrent = Math.max(2, Math.min(8, limits.global - otherBusy + 1));
           const maxCodeConcurrent = this.resolveMaxCodeConcurrent(maxPhaseConcurrent);
           const browserScope = this.browserConcurrencyScope(session);
@@ -5301,7 +5367,18 @@ export class Engine {
         if (session?.employeeId && session.taskId && !session.phaseRole && !session.localAgent && !this.closing) void this.handoffs.backHome(session.ownerId).catch(() => {});
         // 掉线的那一轮刚结束：确认接到云端（clients_changed 可能早于本轮收尾，那次会因仍在执行而放弃）。
         if (!session?.phaseRole && clientAway && cloudFor({ ownerId: clientAway.ownerId }) && !this.closing) void this.handoffs.clientsGone(clientAway.clientId, clientAway.ownerId).catch(() => {});
-        if (continued.length && !this.closing && !this.isDraining() && !control.signal.aborted) {
+        // A recovered worker belongs to its persisted delegation. Never start
+        // an unowned worker turn outside its parent scheduler/phase permits.
+        // Steers themselves are already saved in the original stage above.
+        if(continued.length && phaseOpts?.restoreTab && session?.phaseParent && !this.closing && !control.signal.aborted &&
+           this.active.has(session.phaseParent)){
+          const activeParent=this.active.get(session.phaseParent)!;
+          // A full existing steer queue already wakes the parent; the worker
+          // outcome and saved in-stage steer remain authoritative in that case.
+          if(activeParent.steer.length<16)this.steer(session.phaseParent,{role:"user",runtime:"dynamic",text:
+            "[宿主事件] 原浏览器阶段 "+key+" 收到新的补充，已存入同一阶段。请按最新要求处理，不要重放旧操作；查看该阶段可读补充。"});
+        }
+        if (continued.length && !phaseOpts?.restoreTab && !this.closing && !this.isDraining() && !control.signal.aborted) {
           let employeeSleeping = false;
           if (session?.employeeId) {
             const emp = await this.employee.for(session.employeeId).catch(() => undefined);
@@ -5336,6 +5413,7 @@ export class Engine {
     concurrentBrowser = false,
     onStage?: (id: string) => void,
     pool?: BrowserCheckPool,
+    restoreTab?:QueuedOriginal,
   ): Promise<{ outcome: Outcome; stop: boolean; pause?: string; checkReturnModel?: boolean; stageId?: string; isCode?: boolean; circuitBroken?: boolean; circuitBreakReason?: string; shareCircuitBreakAcrossBatch?: boolean; cdpContention?: boolean; cdpContentionReason?: string }> {
     const specialist = phase.name;
     const targetScene = specialist === "code_agent" ? "coding" : specialist === "ui_polish_agent" ? "ui_polish" : "computer";
@@ -5549,7 +5627,17 @@ export class Engine {
         if (!checks) return { outcome: { value: { status: "idle", result: "没有可领取的待查项，未启动额外专家。" } }, stop: false };
       }
       const phaseTaskSummary = clip(redact.text(task).replace(/\s+/g, " ").trim(), 160);
-      if (resumePhaseId) {
+      if(restoreTab){
+        const existing=await this.store.session(restoreTab.stage);
+        assert(specialist==="browser_agent" && !resumePhaseId && !requestedCoverage && !gapReviewOnly && existing &&
+          !existing.localBrowser && !existing.localAgent && scopedFramePhase(session,existing) &&
+          existing.phaseRole===specialist && existing.phaseSeq===phase.seq && existing.phaseCallId===call.id &&
+          !!existing.readOnly===phaseReadOnly && !this.active.has(existing.id),"原浏览器阶段或归属已变化");
+        const original=await this.queuedStageTab(existing);
+        assert(original && original.identity.scope===restoreTab.identity.scope && original.identity.signature===restoreTab.identity.signature &&
+          original.call.id===restoreTab.call.id && original.seq===restoreTab.seq,"仅可恢复原先未发出的浏览器请求");
+        stage=existing;startSeq=Math.max(0,(existing.phaseRuns?.at(-1)?.startMsgSeq||1)-1);
+      }else if (resumePhaseId) {
         const existing = await this.store.session(resumePhaseId).catch(() => undefined);
         assert(
           existing && scopedFramePhase(session,existing,true) && existing.phaseRole === specialist,
@@ -5684,12 +5772,12 @@ export class Engine {
       try {
         await this.run(
           stage.id,
-          { role: "user", text: phaseInputText },
+          restoreTab?undefined:{ role: "user", text: phaseInputText },
           undefined,
           groupControl.signal,
           false,
           {
-            parentRedact: redact,
+            parentRedact: redact,restoreTab,
             coverage, gapReviewOnly,
             hasMountedRefs: Boolean(mountedRefs),
             startSeq,
@@ -6771,6 +6859,7 @@ export class Engine {
       mcp: typeof (tools as any).hasMcp === "function" ? ((tools as any).hasMcp() ? (tools as any).mcp : undefined) : (tools as any).mcp,
       fileKeyCache: new Map(),
     };
+    const runtimeBatch=TabStageLease.active()?.batch(calls.length);
     const done: Promise<void>[] = [];
     const activeIds = new Set<string>();
     let budgetTrippedError: unknown;
@@ -6833,7 +6922,17 @@ export class Engine {
             // 确知的共享资源按出现顺序执行；其余并行，上限 8；业务依赖由模型用 _after 声明。
             // bash_poll 立即返回，不占用并发槽；阶段工具使用自身调度容量池。
             tools.signal.throwIfAborted();
-            if (needsSlot(c.name)) await acquire();
+            if(runtimeBatch) await runtimeBatch.start(i,tools.signal);
+            let hasSlot=false;
+            if(needsSlot(c.name)){await acquire();hasSlot=true;}
+            const phaseWait=runtimeBatch?.wait(i);
+            const runtimeWait=phaseWait && {
+              park:async()=>{if(hasSlot){release();hasSlot=false;}await phaseWait.park();},
+              resume:async(signal:AbortSignal)=>{
+                await phaseWait.resume(signal);
+                if(needsSlot(c.name)){await slotPool.acquire(signal);hasSlot=true;}
+              },
+            };
             try {
               tools.signal.throwIfAborted();
               if (budgetTrippedError) throw budgetTrippedError;
@@ -6853,14 +6952,14 @@ export class Engine {
               try {
                 if (guardTaskHistory) await guardTaskHistory();
                 tools.signal.throwIfAborted();
-                output[i] = isPhaseCall ? await runPhase!(c, i) : offered.has(c.name) ? await tools.execute(c, model) : denied(c.name);
+                output[i] = isPhaseCall ? await runPhase!(c, i) : offered.has(c.name) ? await tools.execute(c, model,runtimeWait) : denied(c.name);
               } finally {
                 activeIds.delete(c.id);
               }
               if (!output[i]?.value?.running) batchYield?.notifyFastSiblingSettled();
               onSettled?.(i, output[i]);
             } finally {
-              if (needsSlot(c.name)) release();
+              if(hasSlot)release();
             }
           } catch (e: any) {
             if (!budgetTrippedError && isTokenBudgetTrippedError(e)) {
@@ -6871,6 +6970,7 @@ export class Engine {
             output[i] = { value: { error: msg }, text: msg, error: true };
             batchYield?.notifyFastSiblingSettled();
           } finally {
+            runtimeBatch?.finish(i);
             if (isWorkspaceCall) {
               remainingWorkspaceCalls--;
               if (remainingWorkspaceCalls === 0) {
@@ -6885,6 +6985,7 @@ export class Engine {
       await Promise.all(done);
     } finally {
       delete tools.batchYield;
+      await runtimeBatch?.finishBatch(tools.signal);
     }
     if (budgetTrippedError) throw budgetTrippedError;
     return output;
