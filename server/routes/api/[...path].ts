@@ -6,7 +6,7 @@ import { performanceTaskFence, readTaskPerformance } from "../../core/task-perfo
 import {tabScope} from "../../core/server-tab-pool";
 import {saveServerTabCapacity,serverTabCapacityStatus} from "../../core/server-tab-capacity-config";
 import { deliveryProofSlice, publishedHistory } from "../../core/delivery-versions";
-import { matterPage, registeredMatter, bindMatterReply,type MatterReplyBinding } from "../../core/matters";
+import { matterPage, registeredMatter, bindMatterReply,memberKey,type MatterMember,type MatterReplyBinding } from "../../core/matters";
 import { isPartialDelivery } from "../../../shared/task-delivery.js";
 import { chatVersionIndex } from "../../core/chat-version-index";
 import { committedArchiveMedia, verifiedVideoBuffer } from "../../core/verification-media";
@@ -22,7 +22,11 @@ import { conversationArtifacts } from "../../core/conversation-artifacts";
 import { updateEmployeeAvatar, updateUserAvatar } from "../../core/employee-avatar";
 import { employeeMoodWeather } from "../../core/soul";
 import { userExperienceGraph } from "../../core/experience-access";
-import { isReportSave } from "../../core/artifact-annotations";
+import { isReportSave,saveArtifactReview } from "../../core/artifact-annotations";
+import { DELIVERY,type ArtifactReview } from "../../../shared/artifact-annotations";
+import { historicalStepId } from "../../core/bot-artifact-archive";
+import { retiredContext,RETIRED_TASK_HISTORY } from "../../core/retired-task-history";
+import { isFinalDeliveryVersionStatus } from "../../../shared/delivery-version-history";
 import { interimDisplay } from "../../core/interim-delivery";
 import { alignmentEnabled, requirementView } from "../../core/requirement-alignment";
 import { chatHistory, chatTaskSummary, withoutStepOutputs } from "../../core/chat-page";
@@ -89,7 +93,7 @@ import {
   type H3Event,
 } from "h3";
 import { app, employeeLive, type Application } from "../../core/application";
-import { ended, taskNoticeId, type Employee, type Task } from "../../core/employee";
+import { ended, taskNoticeId, canChainFrom, isScheduleTemplate, type Employee, type Task } from "../../core/employee";
 import { ATTACHMENT_BYTES, safeFileName, storeAttachments, VIDEO_UPLOAD_MAX_BYTES } from "../../core/attachments";
 import { VIDEO_PREFIX_BYTES } from "../../../shared/transport-stream.js";
 import { attachmentMime, isVideoExtension, isVideoMime, sniffVideoBytes, videoMimeForPath } from "../../core/media";
@@ -1264,11 +1268,12 @@ export default defineEventHandler(async (event) => {
           : ["name", "sleeping", "sleepSchedule", "idleMinutes", "takeoverSeconds", "avatar"].includes(k) ? access.settings
           : false);
         const control = method === "POST" && path[2] === "control" && (operations.includes(a.action) || settings);
+        const versionAnnotationWrite=method==="POST"&&path[2]==="tasks"&&path[4]==="delivery-versions"&&path[6]==="annotations"&&path.length===7;
         const addTodo = method === "POST" && path.length === 2 && a.action === "add" && a.kind === "todo";
         const capabilities = (access.skills || access.mcp) && ["capabilities", "skills", "mcp"].includes(path[2]);
         const browser = access.browser && (path[2] === "chrome" || (path[2] === "tasks" && path[4] === "chrome"));
         check(avatarOnly || (method === "GET" && path[2] === "avatar") || taskRead ||
-          (access.writable && (chat || control || addTodo || capabilities || browser)), 403, "没有此共享权限");
+          (access.writable && (chat || control || versionAnnotationWrite || addTodo || capabilities || browser)), 403, "没有此共享权限");
       }
       if (path[2] === "tags" && path.length === 3 && method === "POST") {
         check(access.mine && access.writable, 403, "只有 Bot 原主人可以修改任务标签");
@@ -1427,6 +1432,93 @@ export default defineEventHandler(async (event) => {
           total: includeSilent ? tasks.length : tasks.filter((task) => !(task.scheduleTemplateId && task.silent === true)).length,
           hits: hits.map(({ task: _task, ...hit }) => hit),
         };
+      }
+      // Direct publication actions do not expand a shared viewer's existing
+      // timeline permissions. Owner-only saved/archived originals are not
+      // promoted by knowing an identifier or by the presence of saved notes.
+      const sharedPublication=async(task:Task,kind:"report"|"step",source:string)=>{
+        if(task.group||task.rsi||task.silent||task.schedule||task.scheduleTemplateId||task.spawnedFromScheduleTemplateId||task.novaVerify)return false;
+        const matter=await registeredMatter(store,employee.employeeId,base.ownerId,task);if(!matter)return false;
+        const member=await store.object<MatterMember>("matter-members:"+employee.employeeId+":"+matter.id,memberKey(task));
+        if(!member)return false;
+        if(kind==="report"){
+          const release=await store.object<any>("matter-report-release",source);
+          return !!release&&!release.rsiGrant&&release.employee===employee.employeeId&&release.task===task.id&&release.matter===matter.id&&release.binding===member.binding;
+        }
+        const origin=await store.object<any>("matter-step-publication",createHash("sha256").update(JSON.stringify([employee.employeeId,task.id,source])).digest("hex"));
+        return !!origin&&origin.matter===matter.id&&origin.binding===member.binding;
+      };
+      // One exact-step read/write authorization. The writer runs this on
+      // the actual locked task immediately before note mutation, never trusts
+      // a prior GET or widens the old ordinary annotation controls.
+      const authorizeStepAnnotation=async(task:Task,source:string,writing:boolean,expectedIndex?:number)=>{
+        check(task&&typeof source==="string"&&/^[a-f0-9]{64}$/.test(source)&&!task.group&&!task.novaVerify,404,"原产物不可读取");
+        const indices=(task.stepOutputs||[]).flatMap((step:NonNullable<Task["stepOutputs"]>[number],i:number)=>historicalStepId(step)===source?[i]:[]);
+        check(indices.length===1,404,"原产物不可读取");
+        const index=indices[0],output=task.stepOutputs![index];
+        if(writing)check(Number.isInteger(expectedIndex)&&expectedIndex===index,400,"所选产物原件已变化，请重新打开");
+        const cut=await retiredContext(store,output.session);
+        check(!cut?.whole&&cut?.generation===output.generation&&!await store.object(RETIRED_TASK_HISTORY,task.id),404,"原产物不可读取");
+        const liveUser=await auth.user(user.id),now=await employee.profile(),liveAccess=liveUser&&botAccess(now,await getShare(store,now),liveUser);
+        check(liveAccess?.visible&&!liveUser?.disabled&&now.ownerId===base.ownerId&&!employee.deleting&&(!task.rsi||liveAccess.mine)&&
+          (liveAccess.mine||await sharedPublication(task,"step",source)),404,"原产物不可读取");
+        const writable=liveAccess.writable&&canChainFrom(task)&&!isScheduleTemplate(task)&&!["cancelled","sealed","deleted"].includes(task.status)&&(task.status!=="approval"||!!task.partialDelivery);
+        if(writing)check(writable,403,"当前原产物仅可读取批注");
+        return {index,output,writable};
+      };
+      // Annotation notes on immutable report versions are separate from
+      // current task annotations. Saving them never acquires execution
+      // resources or starts a follow-up; authorization is checked afresh.
+      if(path[2]==="tasks"&&path[4]==="delivery-versions"&&path[6]==="annotations"&&path.length===7&&(method==="GET"||method==="POST")){
+        setHeader(event,"Cache-Control","no-store");
+        const taskId=path[3],versionId=path[5],writing=method==="POST";
+        const read=async()=>{
+          const liveUser=await auth.user(user.id),p=await employee.profile(),live=liveUser&&botAccess(p,await getShare(store,p),liveUser);
+          check(live?.visible&&!liveUser?.disabled&&p.ownerId===base.ownerId&&!employee.deleting&&(!writing||live.writable),writing?403:404,"当前没有本版批注权限");
+          const task=await employee.findTask(taskId),version=task?.deliveryVersions?.find(v=>v.id===versionId);
+          check(task&&version&&isFinalDeliveryVersionStatus(version.status)&&!task.group&&(!task.rsi||live.mine),404,"本版报告不可读取");
+          const detail=await employee.deliveryVersion(taskId,versionId,undefined,user.id);
+          check(detail&&"text" in detail,404,"本版报告不可读取");
+          const key=createHash("sha256").update(JSON.stringify([employee.employeeId,base.ownerId,taskId,versionId])).digest("hex");
+          const old=await store.object<ArtifactReview>("delivery-version-annotations",key);
+          // AnnotationDocument runs with the very same original Markdown
+          // and attachment manifest on both sides, never live task.result.
+          const result={id:taskId,employeeId:employee.employeeId,status:"done",title:task.title,
+           result:detail.body||detail.text,deliverableFiles:(detail.files||[]).map((f,i)=>({...f,url:"/api/employees/"+encodeURIComponent(employee.employeeId)+"/tasks/"+encodeURIComponent(taskId)+"/delivery-versions/"+encodeURIComponent(versionId)+"/files/"+i})),
+           artifactReviews:old?[old]:[]};
+          // The original read and annotations load can outlive a member
+          // grant. Recheck the live recipient before returning or writing.
+          const finalUser=await auth.user(user.id),now=await employee.profile(),finalAccess=finalUser&&botAccess(now,await getShare(store,now),finalUser);
+          const actual=await employee.findTask(taskId),current=actual?.deliveryVersions?.find(v=>v.id===versionId);
+          const snapshot=(await store.matterReportRefs([versionId])).get(versionId),cut=snapshot&&await retiredContext(store,snapshot.session);
+          check(finalAccess?.visible&&!finalUser?.disabled&&now.ownerId===base.ownerId&&!employee.deleting&&actual&&!actual.group&&(!actual.rsi||finalAccess.mine)&&current&&isFinalDeliveryVersionStatus(current.status)&&
+            (finalAccess.mine||await sharedPublication(actual,"report",versionId))&&
+            snapshot&&snapshot.employee===employee.employeeId&&snapshot.task===taskId&&!cut?.whole&&cut?.generation===snapshot.generation&&
+            (!current.ownerOnly||current.ownerOnly===user.id)&&!await store.object(RETIRED_TASK_HISTORY,taskId)&&(!writing||finalAccess.writable),
+            writing?403:404,"当前没有本版批注权限");
+          if(!writing)return {task:result,writable:finalAccess.writable,version:versionId};
+          check(a?.target===DELIVERY&&a.mode==="save"&&!a.next,400,"本版仅允许保存批注");
+          const review=saveArtifactReview(result,a,employee.employeeId);
+          await store.save("delivery-version-annotations",key,review);return {ok:true,review,version:versionId};
+        };
+        return writing?await store.transaction(read):await read();
+      }
+      // A direct step editor resolves a concrete source, not the current
+      // numeric array position. The existing control action rechecks that
+      // source under its task writer lock before validating/saving notes.
+      if(path[2]==="tasks"&&path[4]==="artifacts"&&path[5]==="annotations"&&path.length===7&&method==="GET"){
+        setHeader(event,"Cache-Control","no-store");
+        const task=await employee.findTask(path[3]),source=path[6];
+        check(task,404,"原产物不可读取");
+        await authorizeStepAnnotation(task,source,false);
+        // Re-read once after the original source/audience lookup; the same
+        // guard also supplies the capability advertised by the editor.
+        const actual=await employee.findTask(task.id);
+        check(actual,404,"原产物不可读取");
+        const {index,output,writable}=await authorizeStepAnnotation(actual,source,false);
+        const saved=actual.artifactReviews?.find(r=>r.target===index);
+        const {step,label,text,files,preview}=output;
+        return {task:{id:task.id,status:actual.status,stepOutputs:[{step,label,text,files,preview}],artifactReviews:saved?[{...saved,target:0}]:[]},target:index,source,writable};
       }
       if (path[2] === "tasks" && path[4] === "delivery-versions" && method === "GET" && path.length === 7 && path[6] === "proof") {
         return sendDeliveryProof(event, engine, auth, user, employee, path[3], path[5]);
@@ -1971,7 +2063,12 @@ export default defineEventHandler(async (event) => {
         if (["resume", "redispatch", "annotate"].includes(String(a.action || "")) && !isReportSave(a)) {
           await engine.tokenBudget.assertCanInvoke();
         }
-        return await employee.control(a, undefined, true, undefined, { source: "ui_control", actorId: user.id, actorName: user.username });
+        return await employee.control(a, undefined, true, undefined, {
+          source: "ui_control", actorId: user.id, actorName: user.username,
+          ...(a.action==="annotate"&&a.review?.expectedStepSource!==undefined&&{
+            authorizeArtifactStep:async(task,index,source)=>{await authorizeStepAnnotation(task,source,true,index);},
+          }),
+        });
       }
       if (path[2] === "transcript" && method === "POST") return await employee.transcript(a.threadId);
       if (path.length === 2 && method === "GET") {

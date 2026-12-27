@@ -6,9 +6,11 @@ import { samePrivateHistory } from "./delivery-checkpoint";
 import type { Store } from "./store";
 import type { Task } from "./employee";
 import { assert, clip, type Obj } from "./util";
+import { historicalStepId } from "./bot-artifact-archive";
 
 export function isReportSave(input: Obj) {
-  return input.action === "annotate" && input.review?.target === DELIVERY && input.review.mode === "save";
+  return input.action === "annotate" && input.review?.mode === "save" && (input.review.target === DELIVERY||
+    Number.isInteger(input.review.target)&&input.review.target>=0&&/^[a-f0-9]{64}$/.test(input.review.expectedStepSource||""));
 }
 
 function validateRegion(region: ImageRegion, images: ReturnType<typeof annotationDocument>["images"]) {
@@ -22,11 +24,15 @@ function validateRegion(region: ImageRegion, images: ReturnType<typeof annotatio
 }
 
 /** Called in the same transaction as the supplement / follow-up. Never trust client-supplied prose as an original quote. */
-export function saveArtifactReview(task: Task, input: Obj, employeeId: string) {
-  const modes = input?.target === DELIVERY ? ["save", "follow_up"] : ["regenerate", "continue"];
+type ReviewDocument=Pick<Task,"id"|"status">&Partial<Pick<Task,"artifactReviews"|"deliveryVersions"|"stepOutputs"|"summary"|"result"|"deliverable"|"completion"|"deliverableFiles"|"preview">>;
+export function saveArtifactReview(task: ReviewDocument, input: Obj, employeeId: string) {
+  const modes = input?.target === DELIVERY ? ["save", "follow_up"] : ["regenerate", "continue", ...(input?.expectedStepSource?["save"]:[])];
   assert(input && modes.includes(input.mode), "请选择批注处理方式");
   if (input.mode === "save") assert(!input.next, "仅保存批注时不能附带新任务要求");
   const { target, version, notes } = input;
+  if(input.expectedVersion!==undefined)assert(target===DELIVERY&&task.deliveryVersions?.at(-1)?.id===input.expectedVersion,"所选报告版本已变化，请重新打开");
+  if(input.expectedStepSource!==undefined)assert(target!==DELIVERY&&task.stepOutputs?.[target]&&historicalStepId(task.stepOutputs[target])===input.expectedStepSource,"所选产物原件已变化，请重新打开");
+
   assert(Number.isInteger(target) && target >= DELIVERY && (target === DELIVERY
     ? task.status === "done" : !!task.stepOutputs?.[target]), "产物已变化，请刷新后重新查看");
   const reviews = task.artifactReviews || [];

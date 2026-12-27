@@ -44,7 +44,7 @@ export function artifactLabel(task: Artifact, target: number) {
 
 export function imageFileURL(file: ArtifactFile) {
   const url = file.url || (file.blobId ? "/api/blobs/" + file.blobId : "");
-  if (!/^(?:\/api\/(?:files|blobs)\/|https?:\/\/|data:image\/)/i.test(url)) return "";
+  if (!/^(?:\/api\/(?:files|blobs)\/|\/api\/employees\/[^/]+\/tasks\/[^/]+\/delivery-versions\/[^/]+\/files\/\d+$|https?:\/\/|data:image\/)/i.test(url)) return "";
   return /^image\/(?:png|jpe?g|gif|webp|bmp|avif)$/i.test(file.mime || "") ||
     /\.(?:png|jpe?g|gif|webp|bmp|avif)$/i.test(file.name) ? url : "";
 }

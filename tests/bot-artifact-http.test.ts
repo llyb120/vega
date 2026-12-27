@@ -131,6 +131,63 @@ test("Bot-wide true publications have one stable source-ordered page, exact fami
   assert.equal(old.version,reportV1);assert.equal(old.newer,rp[0].key);
   const snapshot=await get(base+"/tasks/"+reportTask+"/delivery-versions/"+reportV1);assert.equal(snapshot.body,"原始报告全文");
   const attachment=await fetch(origin+"/api"+base+"/tasks/"+reportTask+"/delivery-versions/"+reportV1+"/files/0",{headers});assert(attachment.ok);assert.equal(await attachment.text(),"V1 原始字节");
+  // Exact original-version notes must not mutate the live task or another
+  // delivery. The actual browser editor uses these same authenticated routes.
+  const notePath=(v:string)=>base+"/tasks/"+reportTask+"/delivery-versions/"+v+"/annotations";
+  const note={target:-1,version:0,mode:"save",notes:[{start:0,quote:"原始报告全文",comment:"仅第一版批注"}]};
+  const originalTaskReviews=(await employee.findTask(reportTask))!.artifactReviews;
+  assert.equal((await get(notePath(reportV1))).task.result,"原始报告全文");
+  assert.equal((await post(notePath(reportV1),note)).review.version,1);
+  assert.equal((await get(notePath(reportV1))).task.artifactReviews[0].notes[0].comment,"仅第一版批注");
+  assert.deepEqual((await get(notePath(reportV2))).task.artifactReviews,[]);
+  assert.deepEqual((await employee.findTask(reportTask))!.artifactReviews,originalTaskReviews);
+  await post(notePath(reportV1),note,400);
+  await post(notePath(reportV2),note,400);
+  await post(notePath(reportV1),{...note,mode:"follow_up"},400);
+  assert.equal((await get(base+"/tasks/"+reportTask+"/delivery-versions/"+reportV1)).body,"原始报告全文");
+  const stepNotePath=base+"/tasks/"+a+"/artifacts/annotations/"+current.stepSource;
+  const stepDoc=await get(stepNotePath);assert.equal(stepDoc.writable,true);
+  assert.equal(stepDoc.task.stepOutputs[0].text,"甲最新版：十一元。");
+  const stepNote={target:stepDoc.target,version:0,mode:"save",expectedStepSource:stepDoc.source,notes:[{start:0,quote:"甲最新版：十一元。",comment:"保留此原件"}]};
+  await post(base+"/control",{id:a,action:"annotate",review:stepNote});
+  assert.equal((await get(stepNotePath)).task.artifactReviews[0].notes[0].comment,"保留此原件");
+  await post(base+"/control",{id:a,action:"annotate",review:{...stepNote,target:stepDoc.target-1}},400);
+  // A formerly eligible exact editor cannot save after its source becomes
+  // read-only or is retired. This is a local synthetic task, never a real user.
+  const nextStepNote={...stepNote,version:1,notes:[{...stepNote.notes[0],comment:"过期编辑器"}]};
+  await employee.updateTask(a,t=>{t.status="cancelled";},{schedule:false,notify:false});
+  assert.equal((await get(stepNotePath)).writable,false);
+  await post(base+"/control",{id:a,action:"annotate",review:nextStepNote},403);
+  await employee.updateTask(a,t=>{t.status="running";},{schedule:false,notify:false});
+  const oldStepSession=(await employee.findTask(a))!.stepOutputs![stepDoc.target].session;
+  await store.save("retired-session-context",oldStepSession,{generation:"synthetic-new-history-incarnation",ids:[],sources:[]});
+  try{
+    await get(stepNotePath,404);
+    await post(base+"/control",{id:a,action:"annotate",review:nextStepNote},404);
+  }finally{await store.remove("retired-session-context",oldStepSession);}
+  assert.equal((await get(stepNotePath)).task.artifactReviews[0].version,1);
+
+  let savedOnly="";
+  await employee.updateTask(reportTask,async t=>{const v=await saveDeliveryVersion(store,bot.id,t,"未发布的保存版","final",undefined,"原版保存未发布");assert(v);savedOnly=v.version.id;});
+  assert.equal((await get(notePath(savedOnly))).task.result,"原版保存未发布");
+  headers=viewerHeaders;
+  await get(notePath(savedOnly),404);
+  assert.equal((await get(notePath(reportV1))).writable,false);
+  await post(notePath(reportV2),note,403);
+  assert.equal((await get(stepNotePath)).writable,false);
+  await post(base+"/control",{id:a,action:"annotate",review:stepNote},403);
+  headers=outsiderHeaders;await get(notePath(reportV1),404);await get(stepNotePath,404);headers=ownerHeaders;
+  // A legitimately granted synthetic member may save the exact published
+  // original. The same editor becomes non-writable immediately on revoke.
+  await post(base+"/sharing",{userId:outsider.id,access:"use"});
+  headers=outsiderHeaders;const memberStep=await get(stepNotePath);assert.equal(memberStep.writable,true);
+  await post(base+"/control",{id:a,action:"annotate",review:{...nextStepNote,notes:[{...stepNote.notes[0],comment:"共享成员批注"}]}});
+  const memberSaved=await get(stepNotePath);assert.equal(memberSaved.task.artifactReviews[0].version,2);
+  headers=ownerHeaders;await post(base+"/sharing",{userId:outsider.id,access:"revoked"});
+  headers=outsiderHeaders;await get(stepNotePath,404);
+  await post(base+"/control",{id:a,action:"annotate",review:{...nextStepNote,version:2}},404);
+  headers=ownerHeaders;assert.equal((await get(stepNotePath)).task.artifactReviews[0].notes[0].comment,"共享成员批注");
+
   const before=await get(feed+"?limit=1"),expected=await get(feed+"?limit=50"),prior=expected.cards.map((x:any)=>x.key);
   // Actual host records may arrive with an old observed timestamp. The
   // global insertion watermark must exclude that later event on old pages.
@@ -186,5 +243,5 @@ test("Bot-wide true publications have one stable source-ordered page, exact fami
   try{const rebuilding=await exactRail(railHead.key);assert.equal(rebuilding.older,railOld.key);}
   finally{await store.save(indexKind,longOld.key,oldIndex);await store.save("bot-artifact-maintenance","native-v2",maintenance);}
   headers=ownerHeaders;await post(base+"/sharing",{userId:viewer.id,access:"revoked"});
-  headers=viewerHeaders;await get(feed,404);headers=ownerHeaders;
+  headers=viewerHeaders;await get(feed,404);await get(notePath(reportV1),404);await get(stepNotePath,404);headers=ownerHeaders;
 });

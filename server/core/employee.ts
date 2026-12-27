@@ -283,6 +283,8 @@ export type ScheduleAuditActor = {
   /** Server-owned current human message reference, never a model argument. */
   requirementSource?: { session:string; seq:number };
   matterReply?: MatterReplyBinding;
+  /** Internal exact-step authorization, provided only by the authenticated HTTP route. */
+  authorizeArtifactStep?: (task:Task,index:number,source:string)=>Promise<void>;
 };
 export type ScheduleStats = {
   totalRuns: number;
@@ -8291,10 +8293,12 @@ export class Employee {
     const pendingSteer: { current?: { session: string; text: string; answer: string } } = {};
     if (a.action === "annotate") {
       assert(audit?.source === "ui_control" && !owner.token, "仅允许通过用户界面提交批注");
+      if (a.review?.expectedStepSource!==undefined) assert(audit.authorizeArtifactStep,"请选择当前可读取的原产物");
       if (isReportSave(a)) {
         // Saving notes alone must not schedule work, acquire a workspace or post to chat.
-        return this.updateTask(a.id, task => {
+        return this.updateTask(a.id, async task => {
           assert(!isScheduleTemplate(task) && canChainFrom(task), "请在可继续的具体任务上批注");
+          if(a.review.expectedStepSource!==undefined) await audit.authorizeArtifactStep!(task,a.review.target,a.review.expectedStepSource);
           return { ok: true, review: saveArtifactReview(task, a.review, this.employeeId) };
         }, { schedule: false, notify: true });
       }
@@ -8931,6 +8935,7 @@ export class Employee {
           if (a.action === "annotate") {
             assert(!isScheduleTemplate(t) && canChainFrom(t) && t.status !== "cancelled", "请在可继续的具体任务上批注");
             assert(t.status !== "approval" || t.partialDelivery, "请先处理待审批操作");
+            if(a.review?.expectedStepSource!==undefined) await audit!.authorizeArtifactStep!(t,a.review.target,a.review.expectedStepSource);
             const review = saveArtifactReview(t, a.review, this.employeeId);
             const regenerate = a.review.mode === "regenerate";
             const instruction = annotationInstruction(t, review, regenerate);
