@@ -493,3 +493,47 @@ test("产物 HTML 预览支持免 blob 可分享链接：外部/非群成员非 
   const afterDelete = await handlePreviewRequest(deps, { method: "GET", pathname: record.url, sessionCookie: ownerReissued.token, now: within30m });
   assert.equal(afterDelete.status, 404);
 });
+
+import {buildResultHtmlDocument} from "../web/src/html-preview.js";
+import {frozenVersionDocument} from "../web/src/version-export.js";
+import {detail as frozenFixture,lines as frozenLines} from "./report-reading-fixture.js";
+test("anonymous report HTML is immutable published bytes: no later-version or private proof backfill, even after grant revocation",async t=>{
+ const f=await fixture(t),deps={store:f.store,auth:f.auth,previewTokens:f.previewTokens};
+ const t0=1_800_000_000_000;
+ const v1={id:"old-version-no-proof",number:1,text:"V1旧报告：没有留存依据。"};
+ const v2source="Synthetic public source: eight units.",privateQuote="PRIVATE_FIXTURE_EXCERPT_NOT_IN_PUBLISHED_BODY";
+ const publicUrl="https://www.sqlite.org/wal.html";
+ const v2={...frozenFixture,id:"newer-version-with-proof",number:2,
+   text:[frozenLines[0],"","来源：`"+publicUrl+"`","原文短引："+v2source,"",frozenLines[1]].join("\n"),
+   hostRequirementSources:frozenFixture.hostRequirementSources.map(r=>({...r,evidenceText:r.factId==="fact0"?v2source:privateQuote}))};
+ const preview=(d:any)=>buildResultHtmlDocument(frozenVersionDocument(d,d));
+ const originalV1=preview(v1),originalV2=preview(v2);
+ assert.match(originalV1,/未核实/);assert(!originalV1.includes(v2source));
+ assert.match(originalV2,/报告所列来源/);assert.match(originalV2,/本版原文短引/);assert(!originalV2.includes(privateQuote));
+ const first=await materializeHtmlPreview(deps,owner,{html:originalV1,employeeId:f.employee.employeeId,taskId:f.job,now:t0});
+ const read=(record:{url:string},cookie?:string,now=t0+1000)=>handlePreviewRequest(deps,{method:"GET",pathname:record.url,sessionCookie:cookie,now});
+ assert.equal((await read(first)).body?.toString(),originalV1);
+ // Current task subsequently gets a different publication and private source.
+ // The earlier HTML record has no deliveryVersion pointer and must not read it.
+ await f.employee.updateTask(f.job,t=>{t.summary="V2新结论";t.result=v2.text;});
+ await f.store.save("delivery-version",v2.id,{...v2,employee:f.employee.employeeId,task:f.job,privateQuote});
+ const second=await materializeHtmlPreview(deps,owner,{html:originalV2,employeeId:f.employee.employeeId,taskId:f.job,now:t0+2000});
+ const issued=await f.auth.issue(owner);
+ let proofReads=0;const original=f.store.object;
+ t.mock.method(f.store,"object",async function(this:Store,kind:string,...args:any[]){
+   if(kind==="delivery-version"||kind.includes("proof"))proofReads++;
+   return await (original as any).call(this,kind,...args);
+ });
+ const anon1=await read(first,undefined,t0+3000),anon2=await read(second,undefined,t0+3000);
+ assert.equal(anon1.body?.toString(),originalV1);assert.equal(anon2.body?.toString(),originalV2);
+ assert(!anon1.body?.includes(Buffer.from(v2source)));assert(!anon2.body?.includes(Buffer.from(privateQuote)));
+ await f.auth.logout(issued.principal.hash);
+ const revoked1=await read(first,issued.token,t0+3000),revoked2=await read(second,issued.token,t0+3000);
+ assert.equal(revoked1.body?.toString(),originalV1);assert.equal(revoked2.body?.toString(),originalV2);
+ assert.equal((await read(second,issued.token,t0+HTML_PREVIEW_SHARE_TTL_MS+3000)).status,410);
+ assert.equal(proofReads,0,"anonymous or revoked viewing must not re-read current publication or original proof");
+ // Arbitrary user-created HTML is not a Markdown report and is not rewritten.
+ const plain="<h1>Independent HTML tool</h1>";
+ const other=await materializeHtmlPreview(deps,owner,{html:plain,now:t0});
+ assert.equal((await read(other)).body?.toString(),plain);
+});

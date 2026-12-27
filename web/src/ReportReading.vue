@@ -51,7 +51,7 @@ async function openItem(item,button,initialNumber){
     <MessageText v-else :text="text" report :reading-marks="view?.marks" :archive-base="archiveBase" :verification-media="verificationMedia" :annotate-image="annotateImage" @reading-note="open" />
     <details v-if="!summary && view?.sources.length" class="reading-bibliography">
       <summary><span>参考依据</span><span class="bib-count">{{view.sources.length}} 条依据</span></summary>
-      <ol><li v-for="s in view.sources" :key="s.n"><button type="button" @click="open(s.idx,$event.currentTarget,s.n)"><span class="bib-number">[{{s.n}}]</span><span><small>报告原句 · 出处类型：{{s.kind}}</small>{{s.text}}</span></button></li></ol>
+      <ol><li v-for="s in view.sources" :key="s.n"><button type="button" @click="open(s.idx,$event.currentTarget,s.n)"><span class="bib-number">[{{s.n}}]</span><span><small>报告原句 · 出处类型：{{s.kind}}</small>{{s.text}}<small v-if="s.quote">本版原文短引：{{s.quote}}</small><small v-else>本版未显示可核对的短引（未独立核实）。</small><small>{{s.limit}}</small></span></button></li></ol>
     </details>
     <dialog ref="dialog" class="reading-dialog" :aria-labelledby="preface" @close="!dialog?.open && clear()" @click="$event.target===dialog && clear()">
       <article v-if="selected" class="reading-note-card">

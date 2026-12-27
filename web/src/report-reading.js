@@ -1,13 +1,31 @@
 // Read-only publication projection. Only an exact version response may supply citations.
 // No tool ordering, fuzzy matching, source discovery or semantic adjudication here.
 import {isReportStatementSurface} from "../../shared/host-delivery-proof";
-import {exactReportStatementUnit,plainReportStatementUnits} from "./markdown.js";
+import {exactReportStatementUnit,plainReportStatementUnits,renderMarkdown} from "./markdown.js";
+import {looksLikePrivateOrCredential} from "./report-source-safety.js";
 import {hostCoverageDisplay,hostDeliveryIssues} from "./host-coverage-display.js";
 import {hostProofDisplay} from "./host-proof-display.js";
 
 const proofRef=r=>typeof r==="string"&&/^pr-[a-f0-9]{64}$/.test(r);
 const bounded=q=>typeof q==="string"&&q.trim()&&Array.from(q).length<=320;
 const unique=(whole,text)=>{let at=whole.indexOf(text);return at<0||whole.indexOf(text,at+1)!==-1?-1:at;};
+// Report Markdown text in a link destination or raw comment is not a visible
+// short quote. Project only rendered text, never attributes or hidden proof.
+function renderedReportText(text){
+  const unhidden=text.replace(/<!--[^]*?(?:-->|$)/g,"");
+  return renderMarkdown(unhidden,{report:true}).html
+    .replace(/<(?:br\b|\/(?:p|li|td|tr|blockquote|pre|h[1-6]|div|section)\b)[^>]*>/gi,"\n")
+    .replace(/<[^>]*>/g,"")
+    .replace(/&(lt|gt|quot|amp|#39|#x27);/g,(_,n)=>({lt:"<",gt:">",quot:'"',amp:"&","#39":"'","#x27":"'"}[n]));
+}
+function visibleQuote(q,text,visible){
+  return bounded(q)&&!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(q)&&
+    !looksLikePrivateOrCredential(q)&&text.includes(q)&&visible().includes(q)?q:undefined;
+}
+export function visibleShortQuoteReader(text){
+  let rendered;const body=String(text||"");
+  return q=>visibleQuote(q,body,()=>rendered??=renderedReportText(body));
+}
 const grades={native_observation:"原始记录",tool_output:"采集返回",typed_condition:"条件核对",typed_mismatch:"条件不符"};
 export function reportReadingModel(version,id) {
   const body=version?.text,s=version?.hostAcceptance;
@@ -37,7 +55,7 @@ export function reportReadingModel(version,id) {
     entries.push(e);keys.set(row.key,keys.has(row.key)?null:e);places.set(at,places.has(at)?null:e);
   }
   const clean=entries.filter(e=>keys.get(e.row.key)===e&&places.get(e.start)===e).sort((a,b)=>a.start-b.start);
-  const refs=new Map(), items=[];
+  const refs=new Map(), items=[];const visibleShortQuote=visibleShortQuoteReader(body);
   for(const e of clean){
     const r=e.row, ref=r.ref;
     if(ref?.issue?.reason==="invalidated"){e.invalid=true;continue;}
@@ -48,7 +66,7 @@ export function reportReadingModel(version,id) {
       ref.factId||ref.id||null,ref.claimId||null,ref.citationState]);
     const n=refs.get(identity)||refs.size+1;refs.set(identity,n);
     e.note={n,kind:grades[ref.citationState],ref:ref.proofRef,claimId:ref.claimId,factId:ref.factId||ref.id,
-      reportCitation:ref.reportCitation===true,quote:bounded(r.quote)&&body.includes(r.quote)?r.quote:undefined,
+      reportCitation:ref.reportCitation===true,quote:visibleShortQuote(r.quote),
       limit:r.stale?"仅反映记录当时，当前状态未确认。":ref.citationState==="tool_output"?"这是采集时返回的内容，未经独立核实。":
         ref.citationState==="typed_mismatch"?"指定条件不符，不代表整份报告被否定。":
         ref.citationState==="typed_condition"?"只核对了指定条件，不代表整句判断已获验证。":
@@ -73,6 +91,8 @@ export function readingView(model,text) {
   const body=model.body,base=body===text?0:unique(body,text);
   if(base<0||base&& !/[\r\n]/.test(body[base-1])||base+text.length<body.length&&!/[\r\n]/.test(body[base+text.length]))return;
   const units=plainReportStatementUnits(text,{legacyListItems:true}),items=[],marks=new Map(),sources=new Map();
+  const visibleShortQuote=visibleShortQuoteReader(text);
+  const source=(note,idx,claim)=>({n:note.n,kind:note.kind,limit:note.limit,idx,text:claim,quote:visibleShortQuote(note.quote)});
   for(const i of model.items){
     const at=i.start-base,u=exactReportStatementUnit(units,at,i.text);
     if(!u||u.surface!==i.surface||text.slice(at,at+u.chars)!==i.text)continue;
@@ -81,8 +101,8 @@ export function readingView(model,text) {
     const idx=items.length;items.push(i);
     const numbers=i.note?[i.note.n]:i.bases.map(p=>p.note.n);
     marks.set(at,{idx,numbers:[...new Set(numbers)],kind:i.note?"source":i.bases.length?"inference":"gap"});
-    if(i.note&&!sources.has(i.note.n))sources.set(i.note.n,{n:i.note.n,kind:i.note.kind,limit:i.note.limit,idx,text:i.text});
-    for(const b of i.bases)if(!sources.has(b.note.n))sources.set(b.note.n,{n:b.note.n,kind:b.note.kind,limit:b.note.limit,idx,text:b.text});
+    if(i.note&&!sources.has(i.note.n))sources.set(i.note.n,source(i.note,idx,i.text));
+    for(const b of i.bases)if(!sources.has(b.note.n))sources.set(b.note.n,source(b.note,idx,b.text));
   }
   return items.length?{items,marks,sources:[...sources.values()].sort((a,b)=>a.n-b.n)}:undefined;
 }
@@ -113,5 +133,5 @@ export function staticReading(model,text){
     if(offset<0||offset&&!/[\r\n]/.test(text[offset-1])||offset+model.body.length<text.length&&!/[\r\n]/.test(text[offset+model.body.length]))return;
     v=readingView({body:text,items:model.items.filter(i=>unique(text,i.text)===i.start+offset).map(i=>({...i,start:i.start+offset}))},text);
   }
-  if(v)return {marks:v.marks,sources:v.sources.map(({n,kind,limit,text:claim})=>({n,kind,limit,text:text.includes(claim)?claim:""}))};
+  if(v)return {marks:v.marks,sources:v.sources.map(({n,kind,limit,text:claim,quote})=>({n,kind,limit,text:text.includes(claim)?claim:"",...(quote?{quote}:{})}))};
 }

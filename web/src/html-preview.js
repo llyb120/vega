@@ -1,4 +1,5 @@
 import { renderMarkdown } from "./markdown.js";
+import { visibleShortQuoteReader } from "./report-reading.js";
 import { canPreviewHtml, getPreviewCsrf } from "./export-meta.js";
 
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
@@ -72,7 +73,7 @@ blockquote{margin:0 0 8px;padding-left:12px;border-left:3px solid #c5cad8;color:
   .can-stack tr td[data-label]::before{display:inline;margin-right:8px}
 }
 /* Keep the inline-block box so Chromium preserves the clickable link in PDFs. */
-@media print{.report-source{padding:0;background:none;font-size:0}.report-source::after{content:attr(href);font-size:11px}}
+@media print{.report-source{padding:0;background:none;font-size:0}.report-source::after{content:attr(href);font-size:11px}.report-inline-source::after{content:"报告所列来源（未核实）： " attr(href)}}
 .request{margin:0 0 20px;padding:10px 14px;border-left:3px solid #c5cad8;background:#f6f7fb;border-radius:0 8px 8px 0;color:#3b4354}
 .request-label{font-size:12px;font-weight:600;color:#6b7385;margin-bottom:4px}
 .missing-image{display:block;margin:8px 0;padding:8px 10px;border:1px dashed #c5cad8;color:#8a4b00;background:#fff8ec}
@@ -239,7 +240,11 @@ export function buildResultHtmlDocument({ title, request, markdown, origin, imag
   const asked = String(request || "").trim()
     ? `<section class="request markdown-body"><div class="request-label">原始要求</div>${exportBody(request, images, base, archiveBase, Boolean(relativeArchives))}</section>`
     : "";
-  const refs = reading?.sources?.length ? '<section aria-label="参考依据"><h2>参考依据</h2><p>以下是报告中的原句，不是来源引文。编号标明对应记录；据此作出的推断未经独立验证。导出文件不含受限原始记录。</p><ol>'+reading.sources.map(s=>'<li id="vega-ref-'+Number(s.n)+'" value="'+Number(s.n)+'">'+(s.text?'<b>报告原句：</b>'+escapeXml(s.text)+'<br>':'')+'出处类型：'+escapeXml(s.kind)+'。'+escapeXml(s.limit)+'</li>').join("")+'</ol></section>' : referenceNotice?'<section aria-label="参考依据"><p>'+escapeXml(referenceNotice)+'</p></section>':'';
+  const quoteFromReport=visibleShortQuoteReader(markdown);
+  // This is the Markdown result/report document builder, not arbitrary
+  // uploaded HTML. A legacy/non-versioned result has no implied evidence.
+  const notice=referenceNotice||(String(markdown||"").trim()?"本预览未留存可显示的结论级依据，报告所列来源未核实。":"");
+  const refs = reading?.sources?.length ? '<section aria-label="参考依据"><h2>参考依据</h2><p>“报告原句”是报告中的原句，不是来源引文。“本版原文短引”仅节录本版正文已显示的对应内容，不新增原始记录。编号标明对应记录；据此作出的推断未经独立验证。导出文件不含受限原始记录。</p><ol>'+reading.sources.map(s=>{const quote=quoteFromReport(s.quote);return '<li id="vega-ref-'+Number(s.n)+'" value="'+Number(s.n)+'">'+(s.text?'<b>报告原句：</b>'+escapeXml(s.text)+'<br>':'')+'出处类型：'+escapeXml(s.kind)+'。<br>'+(quote?'<b>本版原文短引：</b><blockquote>'+escapeXml(quote)+'</blockquote>':'本版未显示可核对的短引（未独立核实）。<br>')+'<b>核验限制：</b>'+escapeXml(s.limit)+'</li>'}).join("")+'</ol></section>' : notice?'<section aria-label="参考依据"><p>'+escapeXml(notice)+'</p></section>':'';
   const supplement=appendix?'<section class="delivery-appendix" aria-label="交付补充说明">'+exportBody(appendix,images,base,archiveBase,Boolean(relativeArchives),true)+'</section>':"";
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${heading}</title><style>${PRINT_CSS}</style></head>` +
     `<body><h1 class="doc-title">${heading}</h1>${asked}<main class="markdown-body">${exportBody(markdown, images, base, archiveBase, Boolean(relativeArchives), true, reading)}${supplement}${refs}</main><script>${LIGHTBOX_SCRIPT}</script></body></html>`;
