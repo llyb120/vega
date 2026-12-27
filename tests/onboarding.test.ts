@@ -18,6 +18,14 @@ test("every stable lesson is an isolated interactive exercise; learning/replayin
   assert.equal(s.autoPresented,false);
   s=transitionOnboarding(s,"present",2)!;
   assert.equal(s.autoPresented,true);
+  assert.equal(s.presentedOfferRevision,2);
+  assert.equal(normalizeOnboarding(s).presentedOfferRevision,2);
+  const restarted=transitionOnboarding(transitionOnboarding(newOnboarding(),"claim",1),"restart",2)!;
+  assert.equal(restarted.revision,s.revision);
+  assert.equal(restarted.presentedOfferRevision,undefined);
+  assert.equal(transitionOnboarding(s,"restart",3)!.presentedOfferRevision,undefined);
+  assert.equal(transitionOnboarding(s,"finish-intro",3)!.presentedOfferRevision,undefined);
+  assert.equal(normalizeOnboarding({...s,presentedOfferRevision:1}).presentedOfferRevision,undefined);
   for (const id of LESSON_IDS) {
     assert.equal(s.lessonId,id);
     assert.equal(typeof demoOutcome(id,0),"string");
@@ -63,8 +71,10 @@ test("real SQLite one-time per-person enrollment and competing device claims; sk
     assert.equal((await auth.applyOnboarding(a.user.id,"present",2)).applied,false);
     const acknowledged=await auth.applyOnboarding(a.user.id,"present",3);
     assert.equal(acknowledged.applied,true);assert.equal(acknowledged.onboarding?.offerUntil,undefined);
+    assert.equal(acknowledged.onboarding?.presentedOfferRevision,3);
+    assert.equal((await auth.applyOnboarding(a.user.id,"present",3)).onboarding?.presentedOfferRevision,3);
     const paused=await auth.applyOnboarding(a.user.id,"pause",4);
-    assert.equal(paused.onboarding?.status,"paused");
+    assert.equal(paused.onboarding?.status,"paused");assert.equal(paused.onboarding?.presentedOfferRevision,undefined);
     assert.equal((await auth.applyOnboarding(a.user.id,"next",4)).applied,false);
     await auth.applyOnboarding(a.user.id,"resume",5);
     await auth.applyOnboarding(a.user.id,"skip",6);
@@ -149,4 +159,18 @@ test("matter timeline and published work principles are scoped, local fixtures o
   assert.deepEqual(importDemoRules([],publication).map(({text,localVersion})=>({text,localVersion})),
     [{text:DEMO_RULES.report.versions.V1,localVersion:"V1"},{text:DEMO_RULES.price.versions.V1,localVersion:"V1"}]);
   assert.deepEqual(initialDemoPicks(),{report:"V2",price:"V1"});
+});
+
+test("short introduction may finish at the first lesson without claiming all exercises; old accounts remain seen",()=>{
+  const s=newOnboarding();
+  const finished=transitionOnboarding(s,"finish-intro",s.revision)!;
+  assert.equal(finished.status,"completed");assert.equal(finished.introCompleted,true);
+  assert.equal(finished.step,1);assert.equal(finished.lessonId,"hello");
+  assert.equal(normalizeOnboarding(finished).introCompleted,true);
+  assert.equal(transitionOnboarding(finished,"claim",finished.revision),finished);
+  assert.equal(transitionOnboarding(finished,"finish-intro",s.revision),finished);
+  const old=normalizeOnboarding({...s,autoPresented:true,status:"completed",step:26,lessonId:"stop"});
+  assert.equal(old.autoPresented,true);assert.equal(old.introCompleted,undefined);assert.equal(old.step,26);
+  const replay=transitionOnboarding(finished,"restart",finished.revision)!;
+  assert.equal(replay.autoPresented,true);assert.equal(replay.introCompleted,undefined);
 });

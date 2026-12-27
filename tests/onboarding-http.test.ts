@@ -49,11 +49,15 @@ test("real login, session restore, CSRF, account-only tutorial claims, revocatio
   assert.equal((await authPost({action:"release",revision:2})).data.onboarding.autoPresented,false);
   assert.equal((await authPost2({action:"claim",revision:3})).data.applied,true);
   assert.equal((await authPost({action:"present",revision:2})).data.applied,false);
+  const presentation=await authPost2({action:"present",revision:4});assert.equal(presentation.data.onboarding.autoPresented,true);assert.equal(presentation.data.onboarding.presentedOfferRevision,4);
+  const duplicate=await authPost2({action:"present",revision:4});assert.equal(duplicate.data.applied,false);assert.equal(duplicate.data.onboarding.presentedOfferRevision,4);
   assert.equal((await authPost2({action:"present",revision:4})).data.onboarding.autoPresented,true);
-  assert.equal((await authPost2({action:"present",revision:4})).data.applied,false);
-  assert.equal((await authPost2({action:"present",revision:4})).data.onboarding.autoPresented,true);
-  assert.equal((await authPost2({action:"go",revision:5,lessonId:"vault"})).data.onboarding.lessonId,"vault");
+  const moved=await authPost2({action:"go",revision:5,lessonId:"vault"});assert.equal(moved.data.onboarding.lessonId,"vault");assert.equal(moved.data.onboarding.presentedOfferRevision,undefined);
   assert.equal((await app.auth.onboarding(owner.data.user.id))?.autoPresented,false);
+  const done=await authPost2({action:"finish-intro",revision:6});
+  assert.equal(done.code,200);assert.equal(done.data.onboarding.status,"completed");assert.equal(done.data.onboarding.introCompleted,true);
+  assert.equal(done.data.onboarding.lessonId,"vault","short introduction must not fabricate progress through all exercises");
+  assert.equal((await authPost({action:"finish-intro",revision:6})).data.applied,false);
   await post("auth/logout",{},login.cookie,login.data.csrfToken);
   assert.equal((await authPost({action:"skip",revision:6})).code,401);
   // A broken optional progress read must not turn an otherwise valid login into 500.

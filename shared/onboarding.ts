@@ -17,8 +17,12 @@ export type OnboardingState = {
   revision: number; curriculumVersion: number; autoPresented: boolean;
   /** Only a reservation. The revision is its CAS identity, not proof of display. */
   offerUntil?: number;
+  /** Proof of the exact claim revision consumed by a successful present CAS. */
+  presentedOfferRevision?: number;
+  /** The short introduction was finished, not the optional 26 exercises. */
+  introCompleted?: true;
 };
-export const ACTIONS = ["claim", "present", "release", "next", "back", "go", "pause", "resume", "skip", "restart"] as const;
+export const ACTIONS = ["claim", "present", "release", "next", "back", "go", "pause", "resume", "skip", "restart", "finish-intro"] as const;
 export type OnboardingAction = typeof ACTIONS[number];
 export function newOnboarding(): OnboardingState {
   return { step: 1, lessonId: LESSON_IDS[0], status: "active", revision: 1, curriculumVersion: CURRICULUM_VERSION, autoPresented: false };
@@ -34,6 +38,8 @@ export function normalizeOnboarding(raw: Partial<OnboardingState>): OnboardingSt
   const autoPresented = old ? !(status==="active" && raw.step===1 && revision===1) : raw.autoPresented !== false;
   return { step: index < 0 ? 1 : index+1, lessonId: LESSON_IDS[Math.max(0,index)], status, revision: revision!,
     curriculumVersion: CURRICULUM_VERSION, autoPresented,
+    ...(status==="completed" && raw.introCompleted===true ? {introCompleted:true as const}:{}),
+    ...(status==="active" && autoPresented && Number.isSafeInteger(raw.presentedOfferRevision) && raw.presentedOfferRevision!>0 && raw.presentedOfferRevision===revision!-1 ? {presentedOfferRevision:raw.presentedOfferRevision}:{}),
     ...(status==="active" && !autoPresented && Number.isSafeInteger(raw.offerUntil) && raw.offerUntil!>0 ? {offerUntil:raw.offerUntil} : {}) };
 }
 export function transitionOnboarding(current: OnboardingState | null, action: OnboardingAction, revision: number, lessonId?: string, now = Date.now()): OnboardingState | null {
@@ -51,7 +57,8 @@ export function transitionOnboarding(current: OnboardingState | null, action: On
   if (action === "present" || action === "release") {
     if (state.status!=="active" || state.autoPresented || !state.offerUntil || (action==="present" && state.offerUntil<=now)) return current;
     delete state.offerUntil;
-    return {...state,autoPresented:action==="present",revision:revision+1};
+    delete state.presentedOfferRevision;
+    return {...state,autoPresented:action==="present",revision:revision+1,...(action==="present"?{presentedOfferRevision:revision}:{})};
   }
   if (action === "resume" && state.status === "paused") state.status = "active";
   else if (state.status === "active") {
@@ -60,13 +67,14 @@ export function transitionOnboarding(current: OnboardingState | null, action: On
     // progress under the exact revision instead of trapping them on lesson 1.
     if (action === "pause") state.status = "paused";
     else if (action === "skip") state.status = "skipped";
+    else if (action === "finish-intro") {state.status="completed";state.introCompleted=true;}
     else if (action === "next" && state.step < ONBOARDING_STEPS) state.step++;
     else if (action === "next") state.status = "completed";
     else if (action === "back" && state.step > 1) state.step--;
     else if (action === "go" && LESSON_IDS.includes(lessonId || "") && lessonId !== current.lessonId) state.step = LESSON_IDS.indexOf(lessonId!)+1;
     else return current;
   } else return current;
-  delete state.offerUntil;
+  delete state.offerUntil; delete state.presentedOfferRevision;
   state.autoPresented = true; state.lessonId = LESSON_IDS[state.step-1]; state.revision++;
   return state;
 }
