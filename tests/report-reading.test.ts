@@ -1,7 +1,7 @@
 import test from 'node:test';
 import {buildResultHtmlDocument} from '../web/src/html-preview.js';
 import assert from 'node:assert/strict';
-import {reportReadingModel,readingView,exactSourceExcerpt,staticReading} from '../web/src/report-reading.js';
+import {reportReadingModel,publishedSummaryItem,readingView,exactSourceExcerpt,staticReading} from '../web/src/report-reading.js';
 import {renderMarkdown} from '../web/src/markdown.js';
 import {body,detail,version,lines,sampleProof} from './report-reading-fixture.js';
 const view=(v:any)=>readingView(reportReadingModel(v,v.id),v.text);
@@ -138,4 +138,14 @@ test('fresh compact-task appendix is exact current accepted scope and explicit c
  assert.equal(captureFreshFrozenAppendix({...t,reportOmitted:true},sqliteVersion,scope),undefined);
  assert.equal(captureFreshFrozenAppendix({...t,deliveryVersions:[sqliteVersion,{...sqliteVersion,id:'second'}]},sqliteVersion,scope),undefined);
  assert.deepEqual(captureFreshFrozenAppendix({...t,employeeId:undefined,group:undefined},sqliteVersion,scope),appendix); // valid authorized shared projection
+});
+
+test('matter summary only resolves the whole exact statement from the selected immutable publication',()=>{
+ const frozen=reportReadingModel(detail,detail.id);
+ assert.equal(publishedSummaryItem(frozen,lines[0])?.note.kind,'原始记录');
+ assert.deepEqual(publishedSummaryItem(frozen,lines[2])?.bases.map((b:any)=>b.text),lines.slice(0,2));
+ assert.ok(publishedSummaryItem(frozen,lines[3])?.gap);
+ for(const t of [lines[0].slice(1),lines[0]+' '+lines[1],lines[0]+'…',''])assert.equal(publishedSummaryItem(frozen,t),undefined);
+ assert.equal(publishedSummaryItem(reportReadingModel(detail,'other-version'),lines[0]),undefined);
+ assert.equal(publishedSummaryItem(reportReadingModel({...detail,hostAcceptance:undefined},detail.id),lines[0]),undefined);
 });

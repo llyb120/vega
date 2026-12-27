@@ -180,9 +180,43 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
     });
     assert(!(await get(feed+"?lane=intents")).cards.some((c:any)=>c.title==="不应永久保留的意图"));
     const last=(await get(feed)).cards.find((c:any)=>c.kind==="report");assert(last);assert.equal(last.version,reportId);assert.equal(last.text,"明确结论：配置已生效。");assert(!JSON.stringify(last).includes("第一段"));
+    assert.equal(last.wholeSummary,true);
+    // Old release indexes only checked substring membership. Do not repair or
+    // project their unauthenticated summary as a conclusion of this version.
+    const originalRelease=await store.object<any>("matter-report-release",reportId);
+    const {summaryForm,...legacyRelease}=originalRelease;await store.save("matter-report-release",reportId,legacyRelease);
+    const historical=(await get(feed+"?exact="+last.key)).card;assert.equal(historical.version,reportId);assert.equal(historical.text,undefined);
+    assert.equal((await store.object<any>("matter-report-release",reportId)).summary,legacyRelease.summary);
+    await store.save("matter-report-release",reportId,originalRelease);
     const detail=await get(base+"/tasks/"+child+"/delivery-versions/"+last.version);assert.equal(detail.body,"第一段只是研究背景，不是结论。");
     await employee.updateTask(child,t=>{t.deliveryVersions!.at(-1)!.ownerOnly=owner.id;});
     headers=readHeaders;assert(!(await get(feed)).cards.some((c:any)=>c.version===reportId));headers=ownerHeaders;
+    // A draft assertion can be a literal substring of its own correction.
+    // A negative published notice is not a publication of the positive claim.
+    const cases=[
+      {summary:"支持退款。",notice:"本套餐不支持退款。"},
+      {summary:"本套餐支持退款。",notice:"以下说法是错误的：\n本套餐支持退款。"},
+      {summary:"本套餐支持退款。",notice:"| 已排除的说法 | 原因 |\n| --- | --- |\n| 本套餐支持退款。 | 条款不允许 |"},
+      {summary:"本套餐支持退款。",notice:"本套餐支持退款。\n仅限付款后24小时且尚未使用。"},
+      {summary:"本套餐支持退款。",notice:"本套餐支持退款。\n\n仅限付款后24小时且尚未使用。"},
+      {summary:"本套餐支持退款。",notice:"- 已否定：\n  - 本套餐支持退款。"},
+      {summary:"本套餐不支持退款。",notice:"本套餐不支持退款。",display:true,statement:true},
+      {summary:"仅限付款后24小时且尚未使用。\n\n本套餐可退款。",notice:"仅限付款后24小时且尚未使用。\n\n本套餐可退款。",display:true,statement:false},
+      {summary:"完整的原始结论。",notice:"完整的原始结论。\n\n**已交付**",display:true,statement:true,hostTail:true},
+      {summary:"本套餐支持退款。",notice:"本套餐支持退款。\n\n**已交付**"}, // a literal marker without authenticated host metadata
+      {summary:"一定程度支持退款。"+"甲".repeat(392)+"但不退已使用部分。",notice:"一定程度支持退款。"+"甲".repeat(392)+"但不退已使用部分。"},
+    ];
+    for(let i=0;i<cases.length;i++){
+      const c=cases[i];let report="";
+      await employee.updateTask(child,async t=>{
+        t.summary=c.summary;
+        const saved=await saveDeliveryVersion(store,bot.id,t,c.notice,"final",undefined,c.notice);assert(saved);report=saved.version.id;
+        const profile=await employee.profile();await (employee as any).publishFinalDeliveryToChat(profile.chatSession||(await employee.chat(owner.id)).id,t,{role:"assistant",delivery:true,conclusion:"success",text:c.notice,deliveryVersion:saved.version,tasks:[{id:child,title:"退款政策",status:"done"}],...(c.hostTail&&{deliveryQuality:"full"})},false);
+      });
+      const card=(await get(feed)).cards.find((c:any)=>c.version===report);assert(card,"version publication missing: "+i);
+      assert.equal(card.text,c.display?c.summary:undefined,"contextual summary mismatch "+i+":"+c.notice);
+      assert.equal(!!card.wholeSummary,!!c.statement,"standalone statement mismatch "+i);
+    }
     await employee.updateTask(aId,t=>{t.stepOutputs=t.stepOutputs.filter((x:any)=>x.text!=="修订后的主清单");});
     await get(feed+"?exact="+page.cards[1].key,404);
     await store.transaction(async()=>{const {detachTaskMatter}=await import("../server/core/matters");await employee.updateTask(aId,t=>detachTaskMatter(store,bot.id,owner.id,t));});

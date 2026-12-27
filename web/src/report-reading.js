@@ -87,6 +87,15 @@ export function readingView(model,text) {
   return items.length?{items,marks,sources:[...sources.values()].sort((a,b)=>a.n-b.n)}:undefined;
 }
 
+// A matter can contain several executions publishing the very same words.
+// The caller supplies only the selected publication's model; never search
+// sibling versions, match a substring, or turn another sentence's note into proof.
+export function publishedSummaryItem(model,text){
+  if(!bounded(text)||!model||!Array.isArray(model.items))return;
+  const matches=model.items.filter(item=>item.text===text);
+  return matches.length===1?matches[0]:undefined;
+}
+
 export function exactSourceExcerpt(page,note){
   if(typeof page?.result!=="string")return "";
   const list=note.reportCitation?page.reportCitationExcerpts:note.claimId?page.assertionExcerpts:page.requirementExcerpts;

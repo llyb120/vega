@@ -1,7 +1,7 @@
 import {checkRoute,commitRoute,type RouteBinding} from "./dm-route-manifest";
 import { indexMatterStep, indexMatterIntent, indexMatterReport } from "./matter-outcomes";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
-import { markHostDeliveryTail } from "../../shared/delivery-receipt-marker";
+import { markHostDeliveryTail, modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { progressiveQueryEnabled, progressiveQueryProfile, activeQueryAssignment, type AdaptiveObservation, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
 import { DELIVERY_SUMMARY_MAX, validDeliverySummary, deliveryChatAnswer, EMPTY_DELIVERY_RECEIPT } from "../../shared/task-delivery.js";
@@ -2817,7 +2817,10 @@ export class Employee {
           // Neither a broadcast handled without recipients nor a no-op replay is
           // a new publication. Bind the actual committed host row and its time.
           const at=row.updatedAt??row.at;if(indexed||!at||!row.delivery||row.topicTaskId!==task.id||row.deliveryVersion?.id!==manifest.id)return;
-          await indexMatterReport(this.store,this.employeeId,(await this.profile()).ownerId,task,manifest.id,at,row.text||"");
+          // The in-place notice upsert spreads an older row before the new
+          // message. Only the current publication may authenticate its
+          // own terminal marker; an old true flag must not strip new text.
+          await indexMatterReport(this.store,this.employeeId,(await this.profile()).ownerId,task,manifest.id,at,modelDeliveryTail({...row,hostDeliveryTailV1:message.hostDeliveryTailV1}).text||"");
           indexed=true;
         }}) },
       );

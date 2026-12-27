@@ -8,11 +8,11 @@ import {filesArchiveBase} from "./markdown.js";
 const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,readOnly:Boolean});
 const emit=defineEmits(["open-task","select-anchor"]);
 const directory=shallowRef([]),directoryCursor=ref(""),selected=ref(""),lane=ref("outcomes");
-const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),problem=ref(""),busy=ref(false),busyDetail=ref(false),loaded=ref(false);
+const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),inline=shallowRef(null),problem=ref(""),busy=ref(false),busyDetail=ref(false),loaded=ref(false);
 const choice=computed(()=>directory.value.find(item=>item.id===selected.value));
 let generation=0,directoryGeneration=0,abort=null,detailAbort=null,dead=false;
 const E=encodeURIComponent;
-function invalidate(){++generation;abort?.abort();detailAbort?.abort();busyDetail.value=false;detail.value=null;}
+function invalidate(){++generation;abort?.abort();detailAbort?.abort();busyDetail.value=false;detail.value=null;inline.value=null;}
 function clear(){cards.value=[];cursor.value="";title.value="";loaded.value=false;problem.value="";}
 async function list(more=false,preferred=props.preferredTaskId){
  const seq=++directoryGeneration,bot=props.employeeId; if(!bot)return;
@@ -48,7 +48,8 @@ async function load(more=false){
  }catch{if(!dead&&token===generation){clear();problem.value="这份事项记录暂时不可查看。";}}
  finally{if(!dead&&token===generation)busy.value=false;}
 }
-async function open(key){
+async function open(key,summary=false){
+ inline.value=null;
  const req=(detailAbort?.abort(),detailAbort=new AbortController()),c=choice.value,bot=props.employeeId,mode=lane.value,token=generation;
  if(!c)return;busyDetail.value=true;problem.value="";
  try{
@@ -62,7 +63,13 @@ async function open(key){
   report=await props.api(base+E(card.task)+"/delivery-versions/"+E(card.version),"GET",undefined,{signal:req.signal});
   if(report?.id!==card.version)throw Error("stale report");
  }
- if(!dead&&token===generation&&!req.signal.aborted)detail.value={card,report};
+ if(!dead&&token===generation&&!req.signal.aborted){
+  if(summary){
+   const shown=cards.value.find(x=>x.key===key);
+   if(!card.inspectSummary||!shown||card.text!==shown.text||card.version!==shown.version||card.task!==shown.task)throw Error("changed summary");
+   inline.value={card,report};
+  }else detail.value={card,report};
+ }
  }catch{if(!dead&&token===generation&&!req.signal.aborted){detail.value=null;problem.value="该版本已不可查看，请刷新事项。";}}
  finally{if(token===generation&&!req.signal.aborted)busyDetail.value=false;}
 }
@@ -102,6 +109,13 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
    <li v-for="item in cards" :key="item.key">
     <div class="meta"><strong>{{label(item)}}</strong><time :datetime="new Date(item.at).toISOString()">{{shortTime(item.at)}}</time></div>
     <h3>{{item.title}}</h3><p v-if="item.text">{{item.text}}</p>
+    <small v-if="item.kind==='report'&&!item.text">无可独立展示的结论概述，完整内容请查看原报告。</small>
+    <template v-if="item.kind==='report'&&item.text">
+     <ReportReading v-if="inline?.card.key===item.key" :key="item.key" :summary="item.text" :detail="inline.report" :version-id="item.version" :employee-id="employeeId" :task-id="item.task" :api="api"/>
+     <button v-else-if="item.inspectSummary" type="button" class="matter-citation" :disabled="busyDetail" @click="open(item.key,true)">结论依据</button>
+     <small v-else-if="item.wholeSummary">本版没有可直接对应这句话的依据。</small>
+     <small v-else>未留存这段概述与出处的逐句对应。</small>
+    </template>
     <div class="actions"><button v-if="item.kind!=='decision'" class="ghost" :disabled="busyDetail" @click="open(item.key)">{{item.kind==='intent'?'查看意图':'查看原文'}}</button>
     <button v-if="item.older&&item.kind!=='intent'&&item.kind!=='decision'" class="ghost" :disabled="busyDetail" @click="open(item.older)">上一版</button>
     <button v-if="item.kind==='decision'&&item.task&&!readOnly" class="ghost" @click="emit('open-task',item.task)">回复</button></div>
@@ -119,6 +133,6 @@ header{font-size:18px;font-weight:650;justify-content:space-between}.choose>span
 .feed{display:grid;list-style:none;min-width:0;padding:0 0 0 13px;margin:0 0 0 4px;border-left:1px solid var(--border)}
 .feed li{position:relative;min-width:0;padding:4px 0 12px}.feed li:before{content:"";position:absolute;top:8px;left:-17px;width:7px;height:7px;background:var(--accent);border-radius:50%}
 h3,p{margin:4px 0;line-height:1.55}h3{font-size:15px}li p{white-space:pre-line;font-size:14px;color:var(--text-2)}.meta{justify-content:space-between}.meta strong{color:var(--accent-text);font-weight:550}
-.actions{gap:14px}.actions button{color:var(--accent-text);font-size:12px}.opened{display:grid;gap:9px;min-width:0}.opened>a,.opened>button{justify-self:start}
+.matter-citation{border:0;background:transparent;color:var(--accent-text);padding:4px 0;font-size:12px}.actions{gap:14px}.actions button{color:var(--accent-text);font-size:12px}.opened{display:grid;gap:9px;min-width:0}.opened>a,.opened>button{justify-self:start}
 @media(max-width:480px){.matter-workspace{padding:12px}.lane button,.actions button{min-height:36px}}
 </style>

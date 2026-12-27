@@ -7,6 +7,7 @@ import { fitsTask, memberKey, scopeKey, registeredMatter, type MatterRecord, typ
 import { deliveryOwnerBinding, RETIRED_TASK_HISTORY } from "./retired-task-history";
 import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 import { stepOutputTitle } from "../../shared/step-output.js";
+import { plainReportStatementUnits, exactReportStatementUnit } from "../../web/src/markdown.js";
 import { isDeliveryStatusOnly } from "../../shared/task-delivery.js";
 
 type Kind="step"|"report"|"intent"|"decision";
@@ -20,7 +21,6 @@ const views=(k:Kind):Lane=>k==="intent"?"intents":"outcomes";
 const ordinary=(t:Task)=>!!t.matterId&&!t.group&&!t.silent&&!t.schedule&&!t.scheduleTemplateId&&!t.spawnedFromScheduleTemplateId&&!t.rsi&&!t.novaVerify;
 const isActive=(t:Task)=>!["done","failed","cancelled","stopped","sealed","deleted"].includes(t.status);
 const text=(v:unknown)=>typeof v==="string"?v.trim():"";
-const cut=(v:string,cap:number)=>v.length>cap?Array.from(v.slice(0,cap*2)).slice(0,cap).join("")+"…":v;
 const kindFor=(record:MatterRecord,lane:Lane)=>"matter-feed:"+record.id+":"+lane;
 const memberKind=(employee:string,id:string)=>"matter-members:"+employee+":"+id;
 type RequirementVersion=NonNullable<Task["requirementHistory"]>[number];
@@ -92,7 +92,7 @@ export async function indexMatterIntent(store:Store,e:string,owner:string|undefi
  if(q&&(q.src!==pq?.src||previous?.matterId!==t.matterId))
    await record(store,e,owner??await store.archiveOwnerId(["employees",e])??"",t,"decision",q.src,Date.now(),"current");
 }
-type Published={matter:string;binding?:string;employee:string;task:string;owner:string;family?:string;at:number;summary?:string;session:string;generation?:string};
+type Published={matter:string;binding?:string;employee:string;task:string;owner:string;family?:string;at:number;summary?:string;summaryForm?:"exact_statement"|"exact_overview";session:string;generation?:string};
 export async function indexMatterReport(store:Store,e:string,owner:string,t:Task,id:string,publishedAt:number,noticeText:string){
  if(!ordinary(t)||t.status!=="done")return;
  const v=t.deliveryVersions?.find(v=>v.id===id);if(!v||v.ownerOnly||!isFinalDeliveryVersionStatus(v.status))return;
@@ -104,14 +104,27 @@ export async function indexMatterReport(store:Store,e:string,owner:string,t:Task
  const old=await store.object<Published>("matter-report-release",id);
  if(old&&(old.employee!==e||old.task!==t.id||old.owner!==snap.owner||old.matter!==matter.id||old.binding!==m.binding))return;
  const summary=text(t.summary);
+ // The caller has removed ONLY an authenticated deterministic terminal
+ // status marker. Require the entire remaining really published answer to
+ // match the author's bounded summary. Neither a line/table cell within a
+ // paragraph nor a first paragraph with an unknown trailing restriction
+ // qualifies. Do not truncate a long claim before a qualification.
+ const entire=!old&&!!summary&&noticeText===summary&&summary.length<=800&&
+   Array.from(summary).length<=400&&!isDeliveryStatusOnly(summary);
+ // A report's complete Markdown statement locator proves only a reading
+ // surface, NOT that the surface is a standalone public conclusion.
+ // Reuse it only AFTER the stronger whole-publication guard, solely to
+ // choose whether the one-line overview can offer an exact citation.
+ const whole=entire&&!/[\r\n]/.test(summary)&&
+   !!exactReportStatementUnit(plainReportStatementUnits(summary),0,summary);
  const publication=old||{matter:matter.id,binding:m.binding,employee:e,task:t.id,owner:snap.owner,session:snap.session,generation:snap.generation,
-   family:v.revisionFamily,at:publishedAt,...((summary&&noticeText.includes(summary)&&!isDeliveryStatusOnly(summary))&&{summary:cut(summary,400)})};
+   family:v.revisionFamily,at:publishedAt,...(entire&&{summary,summaryForm:whole?"exact_statement" as const:"exact_overview" as const})};
  if(!old)await store.save("matter-report-release",id,publication);
  await record(store,e,owner,t,"report",id,publication.at,v.revisionFamily);
 }
 
 export type ReadView={user:string;mine:boolean;writable:boolean;alignment:boolean};
-type Card={key:string;at:number;kind:Kind;title:string;text?:string;detail?:string;older?:string;task?:string;version?:string;current?:boolean;urls?:{name:string;url:string}[]};
+type Card={key:string;at:number;kind:Kind;title:string;text?:string;detail?:string;older?:string;task?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;urls?:{name:string;url:string}[]};
 // Do not expose filesystem paths, external URLs or other scopes as attachment links.
 const safeFile=(store:Store,url:unknown,e:string,t:string)=>{if(typeof url!=="string")return false;
  const parts=store.files.parseUrl(url)?.parts;return parts?.[0]==="employees"&&parts[1]===e&&parts[2]===t;};
@@ -143,7 +156,7 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
      p.matter!==record.id||p.binding!==r.binding||p.owner!==deliveryOwnerBinding(t.owner?.token)||p.at!==r.at||p.family!==v.revisionFamily||
      s.employee!==employee||s.task!==t.id||s.owner!==p.owner||s.groupId||s.session!==p.session||s.generation!==p.generation||
      (p.family&&p.family!==s.frame)||cuts.get(p.session)?.whole||cuts.get(p.session)?.generation!==p.generation)continue;
-   out.push({...base,title:"结论报告",text:p.summary,task:t.id,version:v.id});
+   out.push({...base,title:"结论报告",task:t.id,version:v.id,...((p.summaryForm==="exact_statement"||p.summaryForm==="exact_overview")&&{text:p.summary}),...(p.summaryForm==="exact_statement"&&{wholeSummary:true as const,...(v.hostAcceptance?.digest&&{inspectSummary:true as const})})});
   }else{
    if(!isActive(t)||(!view.mine&&t.deliveryVersions?.at(-1)?.ownerOnly))continue;
    if(r.kind==="intent"){
