@@ -103,6 +103,12 @@ function fingerprint(value: unknown) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+// Approval cards issued before per-rule versions existed fingerprinted only the list. Honor those
+// exact cards while an account has never advanced its revision; never accept the old shape after ABA.
+function snapshotMatches(snapshot: Snapshot, expected: string | undefined, digest: (value: Snapshot) => string) {
+  return digest(snapshot)===expected || ("items" in snapshot && snapshot.revision===0 && digest({items:snapshot.items})===expected);
+}
+
 export async function runVegaControl(engine: Engine, session: Session, request: Request) {
   const source = await engine.store.lastMessage(session.id, "user");
   check(source?.webControl && source.actorId && !source.group && !source.taskInput, 403, "请在 Vega 私聊中发起设置请求");
@@ -161,7 +167,7 @@ export async function decideVegaControl(engine: Engine, employeeId: string, acto
       check(undo && undo.actor === actor && undo.area === card.area && undo.employee === employeeId &&
         undo.receipt === receipt, 409, "撤回记录不可用");
       const { plan } = await controlSettings(ctx, card.area, undefined, undo.before);
-      check(plan && fingerprint(plan.before) === undo.expected, 409, "这项设置后来又被修改过，未覆盖新内容。请前往设置查看。");
+      check(plan && snapshotMatches(plan.before,undo.expected,fingerprint), 409, "这项设置后来又被修改过，未覆盖新内容。请前往设置查看。");
       await plan.apply();
       await store.remove(kind, String(seq));
     } else {
@@ -170,7 +176,7 @@ export async function decideVegaControl(engine: Engine, employeeId: string, acto
         check(card.expires && card.expires > Date.now(), 409, "请求已过期，请重新发起");
         const { plan } = await controlSettings(ctx, card.area, card.changes);
         const common = cardInfo(ctx, card.area);
-        check(plan && fingerprint([common, plan.before, plan.diff]) === card.base, 409, "设置已变化，请重新发起");
+        check(plan && snapshotMatches(plan.before,card.base,s=>fingerprint([common,s,plan.diff])), 409, "设置已变化，请重新发起");
         await plan.apply();
         const undo: UndoRecord = { actor, employee: employeeId, area: card.area, receipt,
           before: plan.before, expected: fingerprint(plan.after) };

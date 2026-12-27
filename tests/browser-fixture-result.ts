@@ -12,7 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
  */
 export async function browserFixtureResult(
   browser: string, url: string, profile: string,
-  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string; touch?: boolean; screenshotPath?: string } = {},
+  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string; touch?: boolean; screenshotPath?: string; allowPopups?: boolean } = {},
 ): Promise<string> {
   const address = new URL(url);
   if (address.protocol !== "http:" || address.hostname !== "127.0.0.1")
@@ -21,6 +21,9 @@ export async function browserFixtureResult(
   const deadline = Date.now() + (opts.timeoutMs ?? 45_000);
   const child = spawn(browser, [
     "--headless", "--no-sandbox", "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-dev-shm-usage",
+    // Only explicit multi-window fixtures may allow popups. Full Chrome blocks script-created
+    // tabs without a user gesture; Chromium Headless Shell need not, so set the test contract.
+    ...(opts.allowPopups ? ["--disable-popup-blocking"] : []),
     "--disable-background-networking", "--remote-debugging-pipe", "--user-data-dir=" + profile,
     "--window-size=" + width + "," + height, "about:blank",
   ], { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"], windowsHide: true });

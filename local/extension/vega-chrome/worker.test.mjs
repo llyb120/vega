@@ -2192,17 +2192,48 @@ test('doAct aborts an active wait step immediately when cancelled for human take
   assert.ok(elapsed < 1500, `wait step should abort promptly instead of sleeping 5s (elapsed=${elapsed}ms)`);
 });
 
+test('Chrome fixture startup waits for a page after endpoint discovery', async t => {
+  const { startWorkerFixturePage } = await import('../../../tests/worker-browser-startup.mjs');
+  // Fake only the startup handshake; the adjacent real-browser regression uses
+  // the actual Chrome executable and still exercises every worker/host check.
+  for (const source of ['file', 'stderr']) await t.test(source, async t => {
+    const program = `
+      const http = require('node:http'), fs = require('node:fs');
+      let requests = 0;
+      const server = http.createServer((req, res) => {
+        const address = '127.0.0.1:' + server.address().port;
+        if (++requests === 1) { res.writeHead(503); return res.end(); }
+        res.end(JSON.stringify(requests === 2 ? [] : [{ type: 'page', url: 'about:blank',
+          webSocketDebuggerUrl: 'ws://' + address + '/devtools/page/fixture' }]));
+      }).listen(0, '127.0.0.1', () => {
+        const port = server.address().port;
+        if (process.argv[1] === 'file') {
+          const dir = process.argv.find(x => x.startsWith('--user-data-dir=')).split('=')[1];
+          fs.writeFileSync(dir + '/DevToolsActivePort', port + '\\n/devtools/browser/fixture');
+        } else process.stderr.write('DevTools listening on ws://127.0.0.1:' + port + '/devtools/browser/fixture');
+      });
+    `;
+    assert.match(await startWorkerFixturePage(t, process.execPath, ['-e', program, '--', source]),
+      /^ws:\/\/127\.0\.0\.1:\d+\/devtools\/page\/fixture$/);
+  });
+});
+
+test('Chrome fixture startup fails on process exit and on a missing endpoint', async t => {
+  const { startWorkerFixturePage } = await import('../../../tests/worker-browser-startup.mjs');
+  await assert.rejects(startWorkerFixturePage(t, process.execPath,
+    ['-e', 'console.error("fixture boot failed"); process.exitCode = 23', '--']), /exit 23[\s\S]*fixture boot failed/);
+  await assert.rejects(startWorkerFixturePage(t, process.execPath,
+    ['-e', 'setInterval(() => {}, 10000)', '--'], 300), /timed out after 300ms.*no DevTools endpoint/);
+});
+
 // The browser is real Chromium (CDP); only the extension service-worker host
 // APIs are supplied by the existing harness.  The production worker and the
 // server browser_view entry point both execute unchanged.
 test('real browser_view keyword query searches rendered sources through native worker and host', {
   timeout: 90000, skip: process.env.VEGA_TEST_CHROME !== '1',
 }, async t => {
-  const { spawn } = await import('node:child_process');
-  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { startWorkerFixturePage } = await import('../../../tests/worker-browser-startup.mjs');
   const { existsSync } = await import('node:fs');
-  const { tmpdir } = await import('node:os');
-  const { join } = await import('node:path');
   const { createServer } = await import('node:http');
   const { createHash } = await import('node:crypto');
   const { default: WS } = await import('ws');
@@ -2215,14 +2246,6 @@ test('real browser_view keyword query searches rendered sources through native w
   const worker = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
   const binary = process.env.VEGA_CHROME_PATH || ['/usr/bin/google-chrome','/usr/bin/chromium'].find(existsSync);
   assert(binary, 'Set VEGA_CHROME_PATH');
-  const profile = await mkdtemp(join(tmpdir(),'vega-query-chromium-'));
-  const chromeProc = spawn(binary, ['--headless=new','--no-first-run','--no-default-browser-check','--remote-debugging-port=0',
-    '--no-sandbox','--disable-dev-shm-usage','--window-size=1000,700','--user-data-dir='+profile,'about:blank'], { stdio:'ignore' });
-  t.after(async () => {
-    chromeProc.kill('SIGTERM');
-    await new Promise(resolve => { if(chromeProc.exitCode!==null)resolve();else{chromeProc.once('exit',resolve);setTimeout(resolve,2000);} });
-    await rm(profile,{recursive:true,force:true}).catch(()=>{});
-  });
   const server = createServer((req,res) => {
     res.setHeader('Content-Type','text/html;charset=utf-8');
     if(req.url==='/frame'){res.end('<p>Frame keyword [Δ价格] annual plan.</p>');return;}
@@ -2259,14 +2282,9 @@ test('real browser_view keyword query searches rendered sources through native w
   t.after(()=>server.close());
   const url='http://127.0.0.1:'+server.address().port+'/';
   const pause=ms=>new Promise(resolve=>globalThis.setTimeout(resolve,ms));
-  let port;
-  for(let i=0;i<100;i++) {
-    try {port=Number((await readFile(join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0]); if(port)break;}catch{}
-    await pause(50);
-  }
-  assert(port,'Chromium remote debugging launched');
-  const targets=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
-  const ws=new WS(targets.find(x=>x.type==='page').webSocketDebuggerUrl);
+  const pageWs = await startWorkerFixturePage(t, binary, ['--headless=new','--no-first-run','--no-default-browser-check',
+    '--no-sandbox','--disable-dev-shm-usage','--window-size=1000,700']);
+  const ws=new WS(pageWs, { handshakeTimeout: 5000 });
   await new Promise((resolve,reject)=>{ws.once('open',resolve);ws.once('error',reject);});
   t.after(()=>ws.close());
   let seq=0, harness;

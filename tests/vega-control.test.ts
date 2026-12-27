@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { externalMcpApi } from "../server/core/external-mcp";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -11,7 +12,7 @@ import { Tools } from "../server/core/tools";
 import { Redactor, type Obj } from "../server/core/util";
 import { botDialog, changeShare } from "../server/core/bot-sharing";
 import { decideVegaControl } from "../server/core/vega-control";
-import { effectiveWorkPrinciples, getWorkPrinciples, savePrincipleItems, setWorkPrinciples, workPrincipleDocument } from "../server/core/work-principles";
+import { effectiveWorkPrinciples, getWorkPrinciples, savePrincipleItems, setWorkPrinciples, workPrincipleDocument, ruleHistory, selectRuleVersion } from "../server/core/work-principles";
 
 async function fixture() {
   const store = await Store.open(":memory:");
@@ -373,4 +374,36 @@ test("RSI keeps its own tools and chat edits cannot start, replace or cancel una
   await toggle(false);
   await assert.rejects(applied.decide("undo"), /RSI/);
   assert.equal((await emp.profile()).instruction, update.changes[0].content);
+});
+
+test("account rule approval/undo retains exact version pointers and rejects same-text ABA",async t=>{
+  const {store,chat,sender,close}=await fixture();t.after(close);
+  await savePrincipleItems(store,"alice",[one,two]);
+  const send=await sender(chat), edit={action:"propose",area:"principles",changes:[{key:"update",id:one.id,content:"具体结论"}]};
+  const first=await send(edit);await first.decide();await first.decide("undo");
+  const history=await ruleHistory(store,"alice",one.id);assert.equal(history.active,1);assert.equal(history.versions.length,2);
+  const second=await send(edit);await second.decide();
+  const after=await workPrincipleDocument(store,"alice");
+  await selectRuleVersion(store,"alice",one.id,1,after.revision);
+  await selectRuleVersion(store,"alice",one.id,3,after.revision!+1);
+  await assert.rejects(second.decide("undo"),/未覆盖/);
+  assert.equal((await ruleHistory(store,"alice",one.id)).active,3);
+});
+
+test("pre-upgrade account approval is honored only before any versioned change",async t=>{
+  const {store,chat,sender,close}=await fixture();t.after(close);
+  await store.save("user-work-principles","alice",{items:[one,two],workPrinciples:one.content+"\n\n"+two.content});
+  const send=await sender(chat);
+  async function oldCard() {
+    const ask=await send({action:"propose",area:"principles",changes:[{key:"update",id:one.id,content:"具体结论"}]});
+    const m=(await store.message(chat.id,ask.seq))!,c=m.vegaControl!;
+    const common={area:c.area,label:c.label,scope:c.scope};
+    const base=createHash("sha256").update(JSON.stringify([common,{items:[one,two]},c.diff])).digest("hex");
+    await store.transaction(()=>store.updateControlReceipt(chat.id,{...m,vegaControl:{...c,base}}));
+    return ask;
+  }
+  const first=await oldCard(), second=await oldCard();
+  await first.decide();await first.decide("undo");
+  assert.equal((await ruleHistory(store,"alice",one.id)).active,1);
+  await assert.rejects(second.decide(),/设置已变化/);
 });

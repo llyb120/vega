@@ -25,7 +25,8 @@ import type { UsageDimension, UsageQueryFilter, UsageSortKey } from "../../core/
 import { canConfigureEmployee, employeeCapabilities } from "../../core/employee-capabilities";
 import { submitTaskCredential } from "../../core/task-credential";
 import { decideVegaControl } from "../../core/vega-control";
-import { savePrincipleItems, setWorkPrinciples, workPrincipleDocument } from "../../core/work-principles";
+import { publishedStatus, publishPrinciples, listPublishedPrinciples, readPublishedPrinciples, importPublishedPrinciples } from "../../core/principle-publications";
+import { savePrincipleItems, setWorkPrinciples, workPrincipleDocument, ruleHistory, selectRuleVersion, revisionOf, versionHeads } from "../../core/work-principles";
 import {
   browserTabs,
   browserScreenshot,
@@ -835,7 +836,7 @@ export default defineEventHandler(async (event) => {
       throw createError({ statusCode: e.statusCode || 400, statusMessage: String(e.message || e).slice(0, 500) });
     }
   }
-  const principlesRoute = path[0] === "me" && path[1] === "work-principles" && path.length === 2;
+  const principlesRoute = path[0] === "me" && path[1] === "work-principles";
   const htmlPreviewForm =
     path[0] === "previews" &&
     path[1] === "html" &&
@@ -1835,13 +1836,29 @@ export default defineEventHandler(async (event) => {
     }
     if (principlesRoute) {
       setHeader(event, "Cache-Control", "no-store");
-      if (method === "GET") return await workPrincipleDocument(store, user.id);
-      check(method === "POST", 405, "GET or POST required");
-      const result = "items" in a
-        ? await savePrincipleItems(store, user.id, a.items, a.expectedItems)
-        : { workPrinciples: await setWorkPrinciples(store, user.id, a.workPrinciples) };
-      engine.memoryAuditor.scheduleOwnerAudit(user.id, { principlesChanged: true });
-      return result;
+      const owner=user.id, sub=path[2], query=getRequestURL(event).searchParams;
+      if (method==="GET" && sub==="team" && path.length===3) return await listPublishedPrinciples(store,owner,Number(query.get("offset")||"0"));
+      if (method==="GET" && sub==="team" && path.length===4) return await readPublishedPrinciples(store,owner,path[3]!);
+      if (method==="GET" && sub==="history" && path.length===4) return await ruleHistory(store,owner,path[3]!,Number(query.get("before")||Number.MAX_SAFE_INTEGER));
+      if (method==="POST" && path.length===3 && (sub==="publish" || sub==="withdraw"))
+        return await publishPrinciples(store,owner,a.expectedRevision,a.expectedRelease,a.expectedPublicationGeneration,sub==="withdraw");
+      const metadata=async(doc:Awaited<ReturnType<typeof workPrincipleDocument>>)=>({
+        items:doc.items,workPrinciples:doc.workPrinciples,revision:revisionOf(doc),versions:versionHeads(doc),
+        publication:await publishedStatus(store,owner)
+      });
+      if (method==="GET" && path.length===2) return await metadata(await workPrincipleDocument(store,owner));
+      check(method==="POST" && (path.length===2 || (path.length===3 && (sub==="select" || sub==="import"))),404,"工作原则操作不存在");
+      return await store.transaction(async()=>{
+        const previous=await workPrincipleDocument(store,owner);
+        let doc:typeof previous, imported:number|undefined;
+        if (sub==="select") doc=await selectRuleVersion(store,owner,a.id,a.number,a.expectedRevision);
+        else if (sub==="import") {
+          const r=await importPublishedPrinciples(store,owner,a.releaseId,a.expectedRevision); doc=r.doc; imported=r.added;
+        } else if ("items" in a) doc=await savePrincipleItems(store,owner,a.items,a.expectedItems,a.expectedRevision);
+        else { await setWorkPrinciples(store,owner,a.workPrinciples); doc=await workPrincipleDocument(store,owner); }
+        if (previous.workPrinciples!==doc.workPrinciples) store.afterCommit(()=>engine.memoryAuditor.scheduleOwnerAudit(owner,{principlesChanged:true}));
+        return {...await metadata(doc),...(imported!==undefined && {imported})};
+      });
     }
     if (path[0] === "me" && path[1] === "workspace") {
       setHeader(event, "Cache-Control", "no-store");

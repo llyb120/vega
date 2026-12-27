@@ -5,8 +5,8 @@ import { schedulerLimits } from "./config";
 import { externalMcpControls } from "./external-mcp";
 import { skillKind } from "./skills";
 import { listUserCatalogModels } from "./user-config";
-import { parsePrinciples, savePrincipleItems, workPrincipleDocument } from "./work-principles";
-import { mergePrinciples, principleItems, type PrincipleItem } from "../../shared/work-principles";
+import { parsePrinciples, revisionOf, versionHeads, savePrincipleItems, workPrincipleDocument } from "./work-principles";
+import { mergePrinciples, principleItems, samePrinciples, type PrincipleItem } from "../../shared/work-principles";
 import { DEFAULT_SLEEP_SCHEDULE } from "../../shared/sleep-schedule";
 import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, parsePixelAvatar } from "../../shared/employee-avatars";
 import { normalizeTokenBudgetState, TOKEN_BUDGET_SETTING_KEY } from "../../shared/token-budget";
@@ -18,7 +18,7 @@ type Value = string | number | boolean | string[];
 export type Change = { key: string; value?: Value; id?: string; title?: string; content?: string; enabled?: boolean; position?: number };
 type Diff = { label: string; before: string; after: string };
 // Server-only restore data. Never put snapshots of unrelated settings in a chat message.
-export type Snapshot = { items: PrincipleItem[] } | { values: Change[] };
+export type Snapshot = { items: PrincipleItem[]; revision?: number; activeVersions?: [string,number][] } | { values: Change[] };
 type Settings = {
   view: Obj;
   plan?: { before: Snapshot; after: Snapshot; diff: Diff[]; apply: () => Promise<unknown> };
@@ -176,7 +176,8 @@ export async function controlSettings(ctx: ControlContext, area: Area, changes?:
     case "principles":
     case "privatePrinciples": {
       const account = area === "principles";
-      const current = account ? (await workPrincipleDocument(store, user.id)).items : principleItems(profile.instruction, profile.instructionItems);
+      const doc = account ? await workPrincipleDocument(store, user.id) : undefined;
+      const current = doc ? doc.items : principleItems(profile.instruction, profile.instructionItems);
       const view = { items: current, ...(!account && profile.rsiEnabled && { notice: "私有正文驱动持续任务，只能手动改动。标题可编辑。" }), hint: "标题仅用于管理，按顺序合并已启用的正文，先公共后私有。编辑使用 id，移动使用 position。禁止代删、清空或将其替换成停用。不能停用最后一条、批量停用或拆分操作。" };
       if (!changes && !restore) return { view };
       const { items, diff } = restore && "items" in restore
@@ -187,10 +188,19 @@ export async function controlSettings(ctx: ControlContext, area: Area, changes?:
         check(!profile.rsiEnabled && !(await ctx.employee.state({ runs: false })).tasks.some(task => task.rsi && !ended(task.status)),
           403, "私有工作原则关联了 RSI 持续工作，变更可能启动或停止任务，请在设置页手动调整");
       }
-      return { view, plan: { before: { items: current }, after: { items }, diff, apply: async () => {
+      if (account && changes && samePrinciples(current,items)) diff.length=0;
+      const heads=new Map(doc?versionHeads(doc).map(v=>[v.id,v]):[]);
+      const beforeVersions=current.map(r=>[r.id,heads.get(r.id)?.active??1] as [string,number]);
+      const restoreVersions=restore && "items" in restore && restore.activeVersions ? new Map(restore.activeVersions) : undefined;
+      const afterVersions=items.map(r=>{
+        const head=heads.get(r.id), prev=current.find(v=>v.id===r.id);
+        return [r.id,restoreVersions?.get(r.id) ?? (head && prev ? (prev.title===r.title && prev.content===r.content ? head.active : head.latest+1) : 1)] as [string,number];
+      });
+      return { view, plan: { before: { items: current, ...(doc && {revision:revisionOf(doc),activeVersions:beforeVersions}) },
+        after: { items, ...(doc && {revision:revisionOf(doc)+1,activeVersions:afterVersions}) }, diff, apply: async () => {
         if (!account) return saveBot(ctx, { instructionItems: items, expectedInstructionItems: current });
-        await savePrincipleItems(store, user.id, items, current);
-        store.afterCommit(() => engine.memoryAuditor.scheduleOwnerAudit(user.id, { principlesChanged: true }));
+        await savePrincipleItems(store, user.id, items, current, doc && revisionOf(doc), restoreVersions);
+        if (mergePrinciples(items)!==mergePrinciples(current)) store.afterCommit(() => engine.memoryAuditor.scheduleOwnerAudit(user.id, { principlesChanged: true }));
       } } };
     }
     case "scenes": return sceneSettings(ctx, changes);
