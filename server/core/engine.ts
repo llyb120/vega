@@ -1,5 +1,5 @@
 import {currentMatterReply} from "./matters";
-import {OPEN as OPEN_DM_ROUTE,InvalidDmRouteGroup,candidateBatch,captureRoute,checkRoute,closeRoute,routeForRecovery} from "./dm-route-manifest";
+import {OPEN as OPEN_DM_ROUTE,INTAKE as DM_ROUTE_INTAKE,InvalidDmRouteGroup,candidateBatch,captureRoute,checkRoute,closeRoute,routeForRecovery,acceptRouteIntake,pendingRouteClientInput,consumeRouteIntake,canResumeRouteIntake,type RouteIntake,type RouteIntakeQueue} from "./dm-route-manifest";
 import {queuedOriginalTab,recoveryDelegate,type QueuedOriginal} from "./tab-continuation";
 import {tabScope,type TabWaitLifecycle} from "./server-tab-pool";
 import {TabStageLease} from "./tab-stage-lease";
@@ -1976,11 +1976,21 @@ export class Engine {
     if (active) active.control.abort(Error(reason));
     else this.clearRunState(session);
   }
-  steer(session: string, m: Message) {
+  // The receipt is host-owned and is never serialized into chat/model rows.
+  private routeIntakeRefs = new WeakMap<Message,{entry:RouteIntake;historyOnly?:true}>();
+  private appendRouteInput(sid:string,input:Message,append:()=>Promise<Message>){
+    const intake=this.routeIntakeRefs.get(input);
+    return intake?consumeRouteIntake(this.store,sid,intake.entry,append,intake.historyOnly):append();
+  }
+  steer(session: string, m: Message,intake?:RouteIntake,historyOnly=false) {
     const run = this.active.get(session);
     assert(run, "Session not running");
-    assert(run.steer.length < 16, "Steer queue full");
-    run.steer.push({ ...m, role: "user" });
+    // Durable intake separately caps its accepted queue at 16. Allow those
+    // already accepted entries to remain queued during the closing handoff.
+    assert(intake || run.steer.length < 16, "Steer queue full");
+    const queued={...m,role:"user"};
+    if(intake)this.routeIntakeRefs.set(queued,{entry:intake,...(historyOnly&&{historyOnly:true as const})});
+    run.steer.push(queued);
     run.wakeBackground?.();
   }
   /** A work supplement already present in a persisted taskInput must not be steered again. */
@@ -2103,12 +2113,26 @@ export class Engine {
         try { await next; } finally { if (this.groupTurns.get(session) === tail) this.groupTurns.delete(session); }
         return;
       }
+      if (this.active.has(session) && target.employeeId && !target.botUserId && !target.groupId && !target.taskId && !target.phaseRole && target.ownerId===input.actorId) {
+        // A request acknowledged while an exact local dispatch is already
+        // committed must survive a process death before its normal echo.
+        const safe=redactMessage({...input,role:"user"},this.redactors.get(session)||new Redactor());
+        const accepted=await acceptRouteIntake(this.store,session,safe);
+        if(accepted?.duplicate)return;
+        if(accepted?.item){
+          const item=accepted.item;
+          if(this.active.has(session))this.steer(session,item.message,item);
+          else {this.routeIntakeRefs.set(item.message,{entry:item});await this.launch(session,item.message);}
+          return;
+        }
+      }
       if (this.active.has(session)) this.steer(session, input);
       else await this.launch(session, input);
     };
     if (!message.clientMessageId) return send();
     const key = JSON.stringify([session, message.actorId, message.clientMessageId]);
-    const stored = await this.store.clientMessage(session, message.actorId!, message.clientMessageId);
+    const stored = await this.store.clientMessage(session, message.actorId!, message.clientMessageId)||
+      await pendingRouteClientInput(this.store,session,message.actorId!,message.clientMessageId);
     // Read the in-flight entry after the await: a concurrent retry may have reserved it meanwhile.
     const pending = this.chatSubmissions.get(key);
     const queued = this.active.get(session)?.steer.find((entry) => entry.actorId === message.actorId && entry.clientMessageId === message.clientMessageId);
@@ -2516,6 +2540,40 @@ export class Engine {
       if(session?.turnInProgress)await this.settleInterruptedSession(open.sid,"restart");
       else await this.store.transaction(()=>closeRoute(this.store,open.sid,open.batch));
     }
+    // The acknowledged inputs are separate human events. A later
+    // history-only event must not enter an earlier valid reply's steer queue
+    // and make that reply vanish. Process in original acceptance order in a
+    // bounded, per-dialog background drain; startup only waits for the old
+    // local enqueue to settle, not for any normal new model reply.
+    for(const q of await this.store.objects<RouteIntakeQueue>(DM_ROUTE_INTAKE))
+      if(!this.active.has(q.sid))this.startRouteIntakeRecovery(q.sid);
+  }
+  private intakeRecovery = new Map<string,Promise<void>>();
+  private startRouteIntakeRecovery(sid:string){
+    if(this.intakeRecovery.has(sid))return;
+    const work=(async()=>{
+      while(!this.closing&&!this.isDraining()){
+        if(this.active.has(sid)){await sleep(25);continue;}
+        const q=await this.store.object<RouteIntakeQueue>(DM_ROUTE_INTAKE,sid),entry=q?.items[0];
+        if(!q||!entry)return;
+        const ready=await canResumeRouteIntake(this.store,q,entry);
+        if(this.closing||this.isDraining())return;
+        if(this.active.has(sid))continue;
+        this.routeIntakeRefs.set(entry.message,{entry,...(!ready&&{historyOnly:true as const})});
+        try{await this.run(sid,entry.message);}
+        catch{
+          if(this.closing||this.isDraining())return;
+          if(this.active.has(sid))continue;
+          // Even if normal admission fails, retain this accepted human
+          // message without authorizing a speculative or repeated effect.
+          await consumeRouteIntake(this.store,sid,entry,async()=>{throw Error("history only");},true);
+        }
+        // A corrupt or stale receipt that could not be consumed is not an
+        // endlessly retriable action. Do not spin or replay its model.
+        if((await this.store.object<RouteIntakeQueue>(DM_ROUTE_INTAKE,sid))?.items.some(i=>i.id===entry.id))return;
+      }
+    })().catch(()=>{}).finally(()=>this.intakeRecovery.delete(sid));
+    this.intakeRecovery.set(sid,work);
   }
   private queuedStageTab(stage:Session) {
     const pool=this.browsers?.tabPool;
@@ -2641,7 +2699,7 @@ export class Engine {
     }
     if(pending.size || reason){
       const open=await this.store.object<{batch:number}>(OPEN_DM_ROUTE,session);
-      if(open)await this.store.transaction(()=>closeRoute(this.store,session,open.batch));
+      if(open)await this.store.transaction(()=>closeRoute(this.store,session,open.batch,reason==="stopped"));
     }
     if (settleChildren) {
       const parentSession = await this.store.session(session).catch(() => undefined);
@@ -2880,7 +2938,7 @@ export class Engine {
       session.turnInProgress = true;
       turnStarted = true;
       if (input?.text || input?.images?.length) {
-        const saved = await this.store.transaction(async () => {
+        const saved = await this.appendRouteInput(key,input,()=>this.store.transaction(async () => {
           if (input.group?.sourceGeneration !== undefined) {
             const group = await this.store.object<{ session: string }>("group", input.group.groupId);
             assert(group && ((await retiredContext(this.store, group.session))?.generation || "") === input.group.sourceGeneration,
@@ -2888,7 +2946,8 @@ export class Engine {
           }
           const prepared = await prepareDmInput(this.store, session!, input);
           return this.store.append(key, { ...await fenceTaskInput(this.store, prepared), role: "user" }, session!.checkpointSeq);
-        });
+        }));
+        if(!saved){if(input.clientMessageId)onStart?.();return;}
         if (dmActor && saved.actorId === dmActor) dmHumanSeq = saved.seq;
         if (saved.independentRequestSeq) await correctAssignment(await this.employeeFor(session), session, saved);
         emit("user", saved);
@@ -3422,6 +3481,7 @@ export class Engine {
         control.signal.throwIfAborted();
         let wrapUpTurn = !!forceWrapUpReason;
         if (!session.phaseRole) await this.queuePendingSupplement(session, state.steer);
+        let blockedIntake=false;
         for (const m of state.steer.splice(0)) {
           if (!(await this.admitWorkSteer(session, m))) continue;
           hop = Math.max(hop, m.hop || 0);
@@ -3429,13 +3489,15 @@ export class Engine {
           inspectedHistory = otherTool = false;
           tools.actorId = m.actorId;
           const prepared = await prepareDmInput(this.store, session, m);
-          const steered = await this.store.append(key, redactMessage({ ...prepared, runtime: "steer" }, redact));
+          const steered = await this.appendRouteInput(key,m,()=>this.store.append(key,redactMessage({...prepared,runtime:"steer"},redact)));
+          if(!steered){blockedIntake=true;continue;}
           if (dmActor && steered.actorId === dmActor) dmHumanSeq = steered.seq;
           if (worker && steered.independentRequestSeq) await correctAssignment(worker, session, steered);
           await this.consumeWorkSteer(session, m);
           if (session.alignmentV1 || supportsProgressiveQuery(session) || adaptive) cachedAssigned = undefined;
           emit("steer", m);
         }
+        if(blockedIntake)return;
         if (coordinator) {
           const localChanges: Outcome[] = [];
           const halted = await coordinator.flush(this.store, (m, outcome) => {
@@ -5357,7 +5419,8 @@ export class Engine {
             try {
               // Work supplements stay on the task. Relaunching here would race employee.run, which still owns this turn.
               if (session?.taskId && m.taskInput?.answer !== undefined) continue;
-              await this.store.append(key, redactMessage({ ...m, runtime: "steer" }, redact));
+              const saved=await this.appendRouteInput(key,m,()=>this.store.append(key,redactMessage({...m,runtime:"steer"},redact)));
+              if(!saved)continue;
               emit("steer", m);
               continued.push(m);
             } catch { /* best effort — still try remaining steers */ }
