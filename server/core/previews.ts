@@ -272,6 +272,20 @@ export async function materializePreview(
   return ref;
 }
 
+/** A versioned artifact may link only its own original task preview.
+ * The existing authenticated preview route remains the only delivery path. */
+export async function exactTaskPreview(store:Store,employeeId:string,taskId:string,ownerId:string,ref:PreviewRef|undefined){
+  if(!ref||typeof ref.id!=="string"||!PREVIEW_ID_RE.test(ref.id)||ref.url!==`/preview/${ref.id}/`)return;
+  const record=await store.object<PreviewRecord>("preview",ref.id);
+  if(!record||record.id!==ref.id||record.employeeId!==employeeId||record.taskId!==taskId||
+     record.ownerId!==ownerId||record.groupId||record.url!==ref.url||
+     typeof record.entry!=="string"||!record.entry||record.entry!==ref.entry||
+     record.title!==ref.title||record.fileCount!==ref.fileCount||
+     record.totalBytes!==ref.totalBytes||record.createdAt!==ref.createdAt)return;
+  if(!await resolvePreviewAsset(store.files.preview(employeeId,taskId,record.id),[],record.entry))return;
+  return {name:record.title||"打开原网页预览",url:record.url};
+}
+
 export async function isPrivilegedHtmlViewer(
   deps: { store: Store; auth: Auth },
   user: User,

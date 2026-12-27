@@ -254,6 +254,24 @@ export class HistoryCatalog {
   return {id:target.id,stamp:legacySourceStamp(target,true),matterId:r?.id,self:false as const,path};
  }
  async byTask(id:string){const t=await this.task(id);return t&&this.item(t);}
+ /** Owner-only historic source identity for the Bot artifact index. The
+  * existing catalogue proves the original task/actor/dialog and its anchor;
+  * a catalogue projection never creates a publication or execution grant. */
+ async archiveArtifactScope(id:string){
+  if(!this.v.mine||this.v.user!==this.v.owner)return;
+  const t=await this.task(id);if(!t||!ordinary(t)||!await this.visible(t))return;
+  const scope=await this.scoped(t),entry=scope&&await this.item(t);
+  if(!scope||!entry)return;
+  let binding:string|undefined;
+  if(t.matterId){
+   const record=await this.reg(t);
+   const m=record&&await this.store.object<MatterMember>("matter-members:"+this.v.employee+":"+record.id,memberKey(t));
+   if(!record||record.id!==entry.id||scopeKey(record.scope)!==scope||!m?.binding)return;
+   binding=m.binding;
+  }
+  return {entry,scope,binding,owner:deliveryOwnerBinding(t.ownerToken),created:t.createdAt};
+ }
+
  async exact(id:string){
   const old=decodeId(id),r=!old&&isNative(id)?await this.store.object<any>("matter:"+this.v.employee,id):undefined;
   const anchor=old||r?.anchorTaskId||r?.rootTaskId;if(!anchor)return;

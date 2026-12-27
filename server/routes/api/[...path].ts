@@ -1481,7 +1481,7 @@ export default defineEventHandler(async (event) => {
         const limit=query.has("limit")?Number(query.get("limit")):20,matter=query.get("matter")??undefined;
         check(Number.isSafeInteger(limit)&&limit>=1&&limit<=50&&
           [...query.keys()].every(k=>["limit","before","exact","matter"].includes(k)&&query.getAll(k).length===1)&&
-          !(query.has("before")&&query.has("exact"))&&(!matter||/^mt[0-9a-f]{32}$/.test(matter)),400,"Invalid artifact query");
+          !(query.has("before")&&query.has("exact"))&&(!matter||validCatalogId(matter)),400,"Invalid artifact query");
         const dialog=access.mine?profile.chatSession:share?.members.find(m=>m.userId===user.id)?.session;
         const grant=await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,dialog);
         let result;

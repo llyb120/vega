@@ -57,6 +57,7 @@ const ExperiencesView = defineVaporAsyncComponent(() => import("./ExperiencesVie
 const EmployeeSessionView = defineVaporAsyncComponent(() => import("./EmployeeSessionView.vue"));
 const EmployeeTasks = defineVaporAsyncComponent(() => import("./EmployeeTasks.vue"));
 const MatterWorkspace = defineVaporAsyncComponent(() => import("./MatterWorkspace.vue"));
+const BotArtifactWorkspace = defineVaporAsyncComponent(() => import("./BotArtifactWorkspace.vue"));
 const EmployeeSchedule = defineVaporAsyncComponent(() => import("./EmployeeSchedule.vue"));
 const EmployeeMemories = defineVaporAsyncComponent(() => import("./EmployeeMemories.vue"));
 const EmployeeCapabilities = defineVaporAsyncComponent(() => import("./EmployeeCapabilities.vue"));
@@ -359,6 +360,7 @@ const employee = ref({
   employeeTaskFocus = ref(""),
   employeeIntentAnchor = ref(""),
   employeeMatterLocation = ref(null),
+  employeeArtifactFocus = ref(null),
   employeeFocusedTask = ref(null),
   employeeScheduleEditTaskId = ref(""),
   employeeSaving = ref(false),
@@ -414,6 +416,7 @@ watch(selectedEmployee, () => {
   workRailOpen.value = false;
   copyModalOpen.value = false;
   employeeIntentAnchor.value = "";
+  employeeArtifactFocus.value=null;
 });
 watch(employeeTab, (tab, previous) => {
   if (tab === "intent" && previous !== "intent") {
@@ -720,10 +723,11 @@ const employeeStatus = computed(() =>
 );
 const employeeTabs = computed(() => {
   const bot = employee.value;
-  if (bot.readOnly) return [["intent", "事项"], ...(bot.mine === false ? [["settings", "设置"]] : [])];
+  if (bot.readOnly) return [["intent", "事项"], ["artifacts","产物"], ...(bot.mine === false ? [["settings", "设置"]] : [])];
   return [
     ["chat", "对话"],
     ["intent", "事项"],
+    ["artifacts","产物"],
     ...(bot.mine ? [["schedule", "日程表"]] : []),
     ...(bot.canManage || bot.canAccessBrowser ? [["browser", "浏览器"]] : []),
     ...(bot.mine ? [["memories", "记忆"]] : []),
@@ -1514,7 +1518,7 @@ async function enter(result) {
       if (employee.value.readOnly) {
         employeeSession.value = "";
         employeeTaskFocus.value = route.task || "";
-        employeeTab.value = route.task ? "tasks" : route.tab === "settings" ? "settings" : "intent";
+        employeeTab.value = route.task ? "tasks" : route.tab === "settings" ? "settings" : route.tab === "artifacts" ? "artifacts" : "intent";
       } else if (route.session) {
         employeeSession.value = route.session;
         employeeTab.value = "chat";
@@ -1664,6 +1668,7 @@ function resetLogin() {
   if (typeof modelsInFlight !== "undefined") modelsInFlight = null;
   activeTaskCount.value = null;
   employeeMatterLocation.value=null;
+  employeeArtifactFocus.value=null;
   employeeTab.value = "chat";
   if (typeof employeeFocusedTask !== "undefined") employeeFocusedTask.value = null;
   if (typeof employeeScheduleEditTaskId !== "undefined") employeeScheduleEditTaskId.value = "";
@@ -2462,7 +2467,7 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       return;
     }
     prepareEmployee(id);
-    if (employee.value.readOnly && !["settings","intent"].includes(employeeTab.value) && !includeOutputs) {
+    if (employee.value.readOnly && !["settings","intent","artifacts"].includes(employeeTab.value) && !includeOutputs) {
       employeeTab.value = "intent";
       return await loadEmployee(passive, forceReplace, { skipList: true, fresh: true });
     }
@@ -2767,6 +2772,17 @@ async function openEmployeeTask(id) {
   employeeTaskFocus.value = id;
   employeeTab.value = "tasks";
 }
+function openMatterArtifacts(matter){
+  if(!selectedEmployee.value||!matter?.id||!matter?.anchor)return;
+  employeeArtifactFocus.value={id:matter.id,anchor:matter.anchor,title:matter.title};
+  employeeTab.value="artifacts";
+}
+function openArtifactMatter(matter){
+  if(!selectedEmployee.value||!matter?.anchor)return;
+  employeeIntentAnchor.value=matter.anchor;
+  employeeMatterLocation.value={employee:selectedEmployee.value,anchor:matter.anchor};
+  employeeTab.value="intent";
+}
 function selectEmployeeTask(id) {
   if (!id && employeeTab.value === "tasks") {
     employeeIntentAnchor.value = employeeTaskFocus.value || employeeIntentAnchor.value;
@@ -2837,6 +2853,7 @@ function openGroupEmployee(id) {
   if (employees.value.some((entry) => entry.id === id)) void chooseEmployee(id);
 }
 async function employeeTabChanged(id) {
+  if(id==="artifacts")employeeArtifactFocus.value=null;
   if (narrow.value && workRailOpen.value) {
     workRailOpen.value = false;
     selectedChatArtifactFocus.value = null;
@@ -3858,11 +3875,16 @@ const unread = useUnread(
                 :tasks="employee.tasks" :active="employeeWorkspaceActive && employeeTab === 'intent'"
                 :preferred-task-id="employeeMatterAnchor || employeeIntentAnchor" :route-anchor="employeeMatterAnchor" :read-only="!canExecute || !!employee.readOnly"
                 @close="employeeTab = 'chat'" @open-chat="employeeTab = 'chat'"
-                @select-anchor="employeeIntentAnchor = $event" @navigate-anchor="navigateMatterAnchor" @invalid-anchor="clearInvalidMatterAnchor"
+                @select-anchor="employeeIntentAnchor = $event" @navigate-anchor="navigateMatterAnchor" @invalid-anchor="clearInvalidMatterAnchor" @open-artifacts="openMatterArtifacts"
                 @refresh-list="refreshEmployee(false, { fresh: true })"
                 @open-task="openEmployeeTask"
               />
             </div>
+          </div>
+          <div v-if="employeeTab==='artifacts'&&employeeWorkspaceActive&&selectedEmployee&&employee.id===selectedEmployee&&user&&selectedEmployeeSummary&&employeeTabs.some(([id])=>id==='artifacts')" class="employee-tab-pane">
+            <BotArtifactWorkspace :key="user.id+':'+selectedEmployee+':'+Boolean(employee.mine)+':'+Boolean(employee.readOnly)+':'+user.role"
+              :employee-id="selectedEmployee" :api="api" :tasks="employee.tasks" :focus="employeeArtifactFocus"
+              @clear-focus="employeeArtifactFocus=null" @open-matter="openArtifactMatter" @open-task="openEmployeeTask"/>
           </div>
           <div v-if="visitedEmployeeTabs.has('tasks') && selectedEmployee" v-show="employeeTab === 'tasks'" class="employee-tab-pane">
             <EmployeeTasks

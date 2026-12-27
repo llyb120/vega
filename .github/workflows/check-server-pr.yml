@@ -93,6 +93,7 @@ jobs:
           tests/delivery-diff.test.ts
           tests/artifact-revision.test.ts
           tests/bot-artifact-http.test.ts
+          tests/bot-archive-http.test.ts
           tests/matter-http.test.ts
           tests/matter-timeline-restart.test.ts
           tests/interim-delivery.test.ts

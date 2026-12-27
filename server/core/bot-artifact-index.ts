@@ -14,6 +14,8 @@ const legal=(n:unknown):n is number=>Number.isSafeInteger(n)&&Number(n)>0&&Numbe
 const matterPattern=/^mt[0-9a-f]{32}$/;
 const eventPattern=/^\d{16}:\d{16}$/;
 const globalPattern=/^\d{16}:\d{16}:mt[0-9a-f]{32}$/;
+const archivePattern=/^\d{16}:\d{16}:archive:\d{16}:[a-f0-9]{64}$/;
+const cursorPattern=(v:string)=>globalPattern.test(v)||archivePattern.test(v);
 const hex=/^[a-f0-9]{64}$/;
 const digest=(x:unknown)=>createHash("sha256").update(JSON.stringify(x)).digest("hex");
 export const validArtifactKey=(s:string)=>globalPattern.test(s);
@@ -115,27 +117,27 @@ export async function backfillBotArtifacts(store:Store,signal:AbortSignal){
  }
 }
 
-type CursorState={scope:string;water:number;tail:string;v:1};
+type CursorState={scope:string;water:number;tail:string;archiveWater?:number;v:1};
 export class InvalidArtifactCursor extends Error {constructor(){super("Invalid artifact cursor");}}
 async function cursorSecret(store:Store){
  const k=await store.object<string>(maintenance,"cursor-secret");return typeof k==="string"&&hex.test(k)?Buffer.from(k,"hex"):undefined;
 }
-export async function readArtifactCeiling(store:Store,employee:string,scope:string,before?:string,shared=false){
+export async function readArtifactCeiling(store:Store,employee:string,scope:string,before?:string,shared=false,archiveWater=0){
  const current=Number(await store.object(waterKind(shared),employee))||0;
- if(!before)return {water:current,tail:""};
+ if(!before)return {water:current,tail:"",archiveWater};
  if(before.length>768||!(/^[A-Za-z0-9_-]+$/).test(before))throw new InvalidArtifactCursor();
  try{
   const key=await cursorSecret(store);if(!key)throw Error();
   const packed=Buffer.from(before,"base64url"),iv=packed.subarray(0,12),tag=packed.subarray(12,28);
   const d=createDecipheriv("aes-256-gcm",key,iv);d.setAuthTag(tag);
   const state=JSON.parse(Buffer.concat([d.update(packed.subarray(28)),d.final()]).toString("utf8")) as CursorState;
-  if(state.v!==1||state.scope!==scope||!Number.isSafeInteger(state.water)||state.water<0||state.water>current||!globalPattern.test(state.tail))throw Error();
-  return {water:state.water,tail:state.tail};
+  if(state.v!==1||state.scope!==scope||!Number.isSafeInteger(state.water)||state.water<0||state.water>current||!cursorPattern(state.tail)||state.archiveWater!==undefined&&(!Number.isSafeInteger(state.archiveWater)||state.archiveWater<0||state.archiveWater>archiveWater))throw Error();
+  return {water:state.water,tail:state.tail,archiveWater:state.archiveWater??0};
  }catch{throw new InvalidArtifactCursor();}
 }
-export async function artifactCursor(store:Store,state:{scope:string;water:number;tail:string}){
+export async function artifactCursor(store:Store,state:{scope:string;water:number;tail:string;archiveWater?:number}){
  const key=await cursorSecret(store);
- if(!key||!globalPattern.test(state.tail))throw new InvalidArtifactCursor();
+ if(!key||!cursorPattern(state.tail))throw new InvalidArtifactCursor();
  const iv=randomBytes(12),c=createCipheriv("aes-256-gcm",key,iv),enc=Buffer.concat([c.update(JSON.stringify({...state,v:1}),"utf8"),c.final()]);
  // Opaque/authenticated; no global ordinal or rejected private frontier is
  // exposed to a shared reader via an ordinary base64-encoded number.
@@ -162,4 +164,8 @@ export async function artifactNeighborRange(store:Store,employee:string,entry:In
  const all=await store.objectsByIds<BotArtifactPointer>(artifactIndexKind(employee,undefined,shared),rows.map(r=>r.id));
  const refs=rows.flatMap(r=>{const p=all.get(r.id);return p&&pointerValid(r.id,p)&&p.family===entry.pointer.family?[{key:r.id,pointer:p}]:[];});
  return {refs,frontier:rows.at(-1)?.id||tail,more:rows.length===16};
+}
+
+export async function nativeArtifactFamilyHead(store:Store,employee:string,family:string,shared=false){
+ const k=await store.object<string>(familyHead(employee,shared),family);return k?exactArtifactPointer(store,employee,k,shared):undefined;
 }

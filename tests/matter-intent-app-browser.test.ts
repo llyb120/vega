@@ -15,6 +15,9 @@ import eventsGet from "../server/routes/api/events.get";
 import eventsPost from "../server/routes/api/events.post";
 import eventsSubscribe from "../server/routes/api/events/subscribe.post";
 import apiHandler from "../server/routes/api/[...path]";
+import previewHandler from "../server/routes/preview/[...path]";
+import {materializePreview} from "../server/core/previews";
+import {createHash} from "node:crypto";
 import {browserFixtureResult} from "./browser-fixture-result";
 
 test("real App matter workspace shows published revisions and active intentions across executions; H3 read-only, revocation and rework",{
@@ -23,13 +26,13 @@ test("real App matter workspace shows published revisions and active intentions 
  const root=process.cwd(),tmp=join(root,".tmp");await mkdir(tmp,{recursive:true});
  const dir=await mkdtemp(join(tmp,"matter-intent-app-"));
  const router=createRouter().get("/events",eventsGet).post("/events",eventsPost).post("/events/subscribe",eventsSubscribe);
- const app=createApp().use(authMiddleware).use("/api",router.handler).use("/api",apiHandler),listener=toNodeListener(app);
+ const app=createApp().use(authMiddleware).use("/api",router.handler).use("/api",apiHandler).use("/preview",previewHandler),listener=toNodeListener(app);
  let transition:((step:string)=>Promise<void>)|undefined;
  let revoke:(()=>Promise<void>)|undefined,shutdown:(()=>Promise<void>)|undefined;
  const server=await createServer({configFile:false,root,logLevel:"error",plugins:[vue(),{
   name:"real-matter-api",configureServer(vite){
    vite.middlewares.use((req,res,next)=>{
-    if(req.url?.startsWith("/api/")){listener(req,res);return;}
+    if(req.url?.startsWith("/api/")||req.url?.startsWith("/preview/")){listener(req,res);return;}
     if(req.url==="/__matter_fixture_revoke"&&req.method==="POST"){
      void (async()=>{try{assert(revoke);await revoke();res.writeHead(204);res.end()}catch(e){res.writeHead(500);res.end(String(e))}})();return;
     }
@@ -124,7 +127,11 @@ test("real App matter workspace shows published revisions and active intentions 
  const legacySession=await store.newSession({employeeId:bot.id,ownerId:owner.id,taskId:legacyReport.id,cwd:dir});
  legacyReport.workSession=legacySession.id;
  const {saveDeliveryVersion:saveOld,VersionFiles}=await import("../server/core/delivery-versions");
- const legacyFiles=new VersionFiles();await legacyFiles.stage(store,bot.id,legacyReport,[{name:"历史来源.txt",data:Buffer.from("原始附件")}]);
+ const oldHtml=Buffer.from("<!doctype html><html><body>旧版纯网页内容</body></html>"),oldCollection={title:"历史纯网页",entry:"index.html",files:[{relPath:"index.html",data:oldHtml}],totalBytes:oldHtml.length};
+ const oldPreview=await materializePreview(store,{employeeId:bot.id,taskId:legacyReport.id,ownerId:owner.id,collected:oldCollection});
+ const originStep=await store.append(legacySession.id,{role:"assistant",text:"原始网页产物已保存"});
+ legacyReport.stepOutputs=[{step:1,label:"历史纯网页",session:legacySession.id,ref:originStep.seq,at:now-100,fingerprint:createHash("sha256").update("fixture old HTML source").digest("hex"),text:"",preview:oldPreview}];
+ const legacyFiles=new VersionFiles();await legacyFiles.stage(store,bot.id,legacyReport,[{name:"历史来源.txt",data:Buffer.from("原始附件")}],oldCollection);
  const oldV1=await saveOld(store,bot.id,legacyReport,"归档初版：十二元。","final",legacyFiles,"归档初版：十二元。");assert(oldV1);
  const oldV2=await saveOld(store,bot.id,legacyReport,"归档新版：十一元。","final",undefined,"归档新版：十一元。");assert(oldV2);
  await store.putEmployeeTask(bot.id,legacyReport.id,false,legacyReport.createdAt,JSON.stringify(legacyReport));
@@ -199,6 +206,15 @@ test("real App matter workspace shows published revisions and active intentions 
    });
  }
  await publish(currentTask,[["模型使用指南","实际支持的模型列表及调用条件。"]]);
+ // Current published HTML-only step is independent of the archived report.
+ const previewTask=await add("原生网页事项","展示原生纯网页内容"),previewSession=await store.newSession({employeeId:bot.id,taskId:previewTask,ownerId:owner.id,cwd:dir});
+ await employee.updateTask(previewTask,t=>{t.status="running";t.workSession=previewSession.id;t.plan=[{content:"提交网页",status:"in_progress"}];});
+ const previewArgs={step:1,label:"原生纯网页",preview:{dir:"fixture",title:"原生纯网页"}};
+ await store.append(previewSession.id,{role:"assistant",calls:[{id:"new-html-publication",name:"task_progress",arguments:{stepOutput:previewArgs}}]});
+ employee.busy.set(previewTask,{session:previewSession.id,computer:false});
+ const nativeHtml=Buffer.from("<!doctype html><html><body>当前真实纯网页内容</body></html>");
+ const nativePreview=await employee.execute(previewTask,{action:"progress",text:"提交原生网页",stepOutput:previewArgs},undefined,undefined,[],{title:"原生纯网页",entry:"index.html",files:[{relPath:"index.html",data:nativeHtml}],totalBytes:nativeHtml.length});
+ employee.busy.delete(previewTask);assert(nativePreview.value?.stepOutput,JSON.stringify(nativePreview.value));
  await employee.updateTask(waiting,t=>{t.waiting=pendingQuestion;});
  // A genuine owner private-dialog matter for the new Dot presentation. Its
  // original registered actor/dialog is established by the actual host task
@@ -275,6 +291,12 @@ test("real App matter workspace shows published revisions and active intentions 
  await responsivePublish(responsiveA,18,"甲");await responsivePublish(responsiveB,1,"乙");
  for(let i=0;i<16;i++)await responsive.execute("",{action:"add",kind:"todo",title:i===15?"另一项超长中文EnglishWithoutBreaksABCDEFGHIJKLMNOPQRSTUVWXYZ12345678901234567890事项标题":"其他独立事项 "+(i+1),text:"独立目录记录"});
  const responsiveMatterA=(await responsive.findTask(responsiveA))!.matterId!,responsiveMatterB=(await responsive.findTask(responsiveB))!.matterId!;
+ // Synthetic pre-upgrade archive rows were added after initialize; run
+ // the actual bounded background migration once with the real existing rows.
+ const {archiveIndexing,backfillArchivedBotArtifacts}=await import("../server/core/bot-artifact-archive");
+ for(let i=0;i<100&&await archiveIndexing(store);i++)await new Promise(r=>setTimeout(r,5));
+ assert(!await archiveIndexing(store));await store.remove("bot-artifact-archive-maintenance","old-v1");
+ await backfillArchivedBotArtifacts(store,new AbortController().signal);
  const fixture={responsiveBot:responsiveBot.id,responsiveMatterA,responsiveMatterB,responsiveA,responsiveB,responsiveNote:"谢谢，只讨论乙事项，不执行。",dotMatter,dotRoot,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,rsiBot:rsiBot.id,rsiMatter:rsiPlan.matterId,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,legacyV1:oldV1.version.id,legacyV2:oldV2.version.id,legacyReport:legacyReport.id,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
  let reopened="",firstTask="",afterLegacyMaterialization:typeof before|undefined;
  transition=async step=>{
@@ -331,7 +353,7 @@ test("real App matter workspace shows published revisions and active intentions 
  const shotDir=process.env.VEGA_MATTER_SCREENSHOTS;
  if(shotDir)await mkdir(shotDir,{recursive:true});
  const only=process.env.VEGA_MATTER_SCENARIOS?.split(",").filter(Boolean);
- const scenarios=[[320,"navigation"],[390,"navigation"],[1280,"navigation"],[390,"nav-cold"],[390,"nav-cold-readonly"],[320,"rsi"],[390,"rsi"],[1280,"rsi"],[390,"rsi-readonly"],[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"responsive"],[390,"responsive"],[1024,"responsive"],[1280,"responsive"],[1440,"responsive"],[320,"directory"],[320,"history"],[390,"history"],[1280,"history"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
+ const scenarios=[[320,"artifacts"],[390,"artifacts"],[1280,"artifacts"],[390,"artifact-readonly"],[390,"artifact-cross-bot"],[390,"artifact-versions"],[390,"artifact-preview"],[390,"artifact-revoke"],[320,"navigation"],[390,"navigation"],[1280,"navigation"],[390,"nav-cold"],[390,"nav-cold-readonly"],[320,"rsi"],[390,"rsi"],[1280,"rsi"],[390,"rsi-readonly"],[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"responsive"],[390,"responsive"],[1024,"responsive"],[1280,"responsive"],[1440,"responsive"],[320,"directory"],[320,"history"],[390,"history"],[1280,"history"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
  for(const [width,scenario] of scenarios){if(only&&!only.includes(scenario))continue;
   const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,allowFixtureTab:scenario==="responsive",...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
   assert.equal(output,"PASS",width+" "+scenario+": "+output);
