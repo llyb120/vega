@@ -4,7 +4,7 @@ import {mkdtemp,rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {start} from "./fixtures/dm-route-crash";
-import {readMatterFeed,indexMatterStep} from "../server/core/matter-outcomes";
+import {readMatterFeed,indexMatterStep,readBotArtifactFeed} from "../server/core/matter-outcomes";
 import {historyPublicationGrant} from "../server/core/bot-sharing";
 
 test("a real reopened engine and SQLite database preserve the unified cursor, revision family and authenticated clarification",async t=>{
@@ -34,11 +34,22 @@ test("a real reopened engine and SQLite database preserve the unified cursor, re
  assert.equal(expected.cards.find((c:any)=>c.title==="价目表")?.previous?.text,"四十八元。");
  assert(expected.cards.some((c:any)=>c.kind==="clarification"&&c.text==="只核对官网新价格。"));
  const head=await read(bot) as any;assert(head.before);assert.equal(fake.mock.callCount(),0);
+ const fullArtifact=await readBotArtifactFeed(f.store,bot.employeeId,"owner",view,50) as any;
+ const artifactHead=await readBotArtifactFeed(f.store,bot.employeeId,"owner",view,1) as any;
+ assert(artifactHead.before);assert.equal(fullArtifact.cards.length,2);
+
  await f.stop();stopped=true;
  f=await start(db);stopped=false;
  const restored=await f.engine.employee.for(bot.employeeId),again=t.mock.method(f.engine.providers,"chat",async()=>{throw Error("restored timeline called a model")});
  const found=[...head.cards];let cursor=head.before;
  for(let i=0;cursor&&i<20;i++){const p=await read(restored,f.store,cursor) as any;found.push(...p.cards);cursor=p.before;}
  assert(!cursor);assert.deepEqual(found,expected.cards);
+ const artifactWalk=[...artifactHead.cards];let artifactCursor=artifactHead.before;
+ for(let i=0;artifactCursor&&i<20;i++){const p=await readBotArtifactFeed(f.store,bot.employeeId,"owner",view,1,artifactCursor) as any;artifactWalk.push(...p.cards);artifactCursor=p.before;}
+ assert(!artifactCursor);assert.deepEqual(artifactWalk,fullArtifact.cards,"persisted opaque Bot cursor lost its original ordered snapshot after restart");
+ const revision=fullArtifact.cards.find((c:any)=>c.title==="价目表");
+ const version=(await readBotArtifactFeed(f.store,bot.employeeId,"owner",view,20,undefined,revision.key) as any).card;
+ assert.equal(version.detail,"四十二元。");assert(version.older);
+ assert.equal((await readBotArtifactFeed(f.store,bot.employeeId,"owner",view,20,undefined,version.older) as any).card.detail,"四十八元。");
  assert.equal(again.mock.callCount(),0);
 });

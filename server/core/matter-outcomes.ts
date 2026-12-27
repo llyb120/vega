@@ -15,6 +15,7 @@ import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-hist
 import { stepOutputTitle } from "../../shared/step-output.js";
 import { plainReportStatementUnits, exactReportStatementUnit } from "../../web/src/markdown.js";
 import { isDeliveryStatusOnly } from "../../shared/task-delivery.js";
+import {indexBotArtifact,validNativeArtifact,nativeArtifactIdentity,readArtifactCeiling,artifactCursor,readArtifactPointers,artifactIndexing,exactArtifactPointer,artifactNeighborRange,validArtifactKey,InvalidArtifactCursor,type NativeArtifactRef,type IndexedArtifactPointer} from "./bot-artifact-index";
 
 type Kind="step"|"report"|"intent"|"decision"|"clarification";
 export type Lane="outcomes"|"intents"|"timeline";
@@ -76,6 +77,9 @@ async function recordMember(store:Store,employee:string,t:Task,matter:MatterReco
  if(next){const newer=await store.object<EventRef>(stream,next.id);if(newer)await store.save(stream,next.id,{...newer,older:k});}
  await store.save(stream,k,event);await store.save(stream+":source",edge,k);
  if(f){await store.save(chain,k,1);if(!next)await store.save(stream+":family",f,k);}
+ // Only actual successful step/report publications enter the Bot-wide
+ // ordered index; intent, planning, tool calls and ordinary progress do not.
+ if(event.kind==="step"||event.kind==="report")await indexBotArtifact(store,employee,matter,k,event as NativeArtifactRef);
 
 }
 
@@ -276,6 +280,121 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
   }
  }
  return out;
+}
+type BotArtifactCard=Omit<Card,"older"|"previous"|"key"> & {
+ key:string;nativeKey:string;matter:{id:string;anchor:string;title:string};task:string;current:boolean;older?:string;newer?:string;
+};
+/** Batch the actual event refs and their existing scoped owner/membership
+ * projections. Do not fan out GETs to each matter; the Bot index is a
+ * pointer, and never confers authority or supplies report content itself. */
+async function projectBotArtifactPointers(store:Store,employee:string,owner:string,view:ReadView,rows:IndexedArtifactPointer[],full=false,exact=false){
+ const pairs=rows.map(x=>["matter-feed:"+x.pointer.matter+":outcomes",x.pointer.event] as const);
+ const [records,events]=await Promise.all([
+  store.objectsByIds<MatterRecord>("matter:"+employee,rows.map(x=>x.pointer.matter)),
+  pairs.length?store.all("SELECT kind,id,data FROM objects WHERE (kind,id) IN ("+pairs.map(()=>"(?,?)").join(",")+")",...pairs.flat()):Promise.resolve([])
+ ]);
+ const byEvent=new Map(events.map(x=>[x.kind+"\0"+x.id,JSON.parse(x.data) as EventRef]));
+ const candidates=rows.flatMap(entry=>{
+  const p=entry.pointer,record=records.get(p.matter),ref=byEvent.get("matter-feed:"+p.matter+":outcomes\0"+p.event);
+  if(!record||record.id!==p.matter||record.scope?.employeeId!==employee||record.scope.ownerId!==owner||record.scope.kind==="group"||
+    !ref||!validNativeArtifact(record,p.event,ref)||nativeArtifactIdentity(ref)!==p.identity||ref.kind!==p.kind||ref.family!==p.family)return [];
+  // During initial historical backfill the native successor can exist
+  // before its global pointer. Never present that known obsolete artifact.
+  if(!exact&&ref.replaced&&p.superseded===undefined)return [];
+  return [{entry,p,record,ref}];
+ });
+ const unique=[...new Map(candidates.map(v=>[v.record.id,v.record])).values()];
+ const roots=unique.map(r=>r.anchorTaskId||r.rootTaskId);
+ const [rootTasks,grantRows,workRows]=await Promise.all([
+  store.matterTasksByIds(roots),store.objectsByIds<RsiMatterGrant>(RSI_MATTER_GRANT,roots),store.objectsByIds(RSI_MATTER_WORK,roots)
+ ]);
+ const [rootMembers,retiredPlans,plans]=await Promise.all([
+  projectionMembers(store,unique.flatMap(record=>{
+   const anchor=record.anchorTaskId||record.rootTaskId,t=rootTasks.get(anchor);
+   return t?.employee===employee?[[memberKind(employee,record.id),memberKey(t.task)] as const]:[];
+  })),
+  store.objectsByIds(RETIRED_TASK_HISTORY,roots),
+  store.matterTasksByIds(view.mine&&view.user===owner?[...grantRows.keys()]:[],["rsi"])
+ ]);
+ const allowed=new Map<string,{record:MatterRecord;grant?:RsiMatterGrant}>();
+ for(const record of unique){
+  const anchor=record.anchorTaskId||record.rootTaskId,t=rootTasks.get(anchor),m=t&&rootMembers.get(memberKind(employee,record.id)+"\0"+memberKey(t.task));
+  if(!t||t.employee!==employee||t.task.id!==anchor||retiredPlans.has(anchor)||t.task.status==="deleted"||t.task.matterId!==record.id||
+     !fitsTask(record,employee,owner,t.task)||!m||m.taskId!==anchor||m.scopeKey!==scopeKey(record.scope))continue;
+  const grant=grantRows.get(anchor);
+  if(grant||workRows.has(anchor)||t.task.rsi){
+   const plan=plans.get(anchor);
+   if(view.mine&&view.user===owner&&grant&&plan?.employee===employee&&validRsiGrant(grant,record,m,plan.task,employee,owner))allowed.set(record.id,{record,grant});
+  }else if(ordinary(t.task))allowed.set(record.id,{record});
+ }
+ const groups:ProjectionGroup[]=[...allowed.values()].map(x=>({...x,rows:candidates.filter(v=>v.record.id===x.record.id).map(v=>({id:v.p.event,ref:v.ref}))}));
+ const prepared=await projectionInputs(store,employee,groups),out:BotArtifactCard[]=[];
+ for(const group of groups){
+  const projected=await project(store,employee,group.record,view,group.rows,full,true,group.grant,prepared);
+  for(const c of projected){
+   const found=candidates.find(v=>v.record.id===group.record.id&&v.p.event===c.key);
+   if(!found||(c.kind!=="step"&&c.kind!=="report"))continue;
+   const {key,older:_,previous:__,...safe}=c;
+   out.push({...safe,key:found.entry.key,nativeKey:key,task:found.ref.task,current:!found.ref.replaced,
+    matter:{id:group.record.id,anchor:group.record.anchorTaskId||group.record.rootTaskId,title:group.record.title}});
+  }
+ }
+ return out.sort((a,b)=>a.key===b.key?0:a.key>b.key?-1:1);
+}
+export async function readBotArtifactFeed(store:Store,employee:string,owner:string,view:ReadView,limit:number,before?:string,exact?:string,matter?:string){
+ const shared=!view.mine;
+ if(matter){
+  const record=await store.object<MatterRecord>("matter:"+employee,matter);
+  if(!record||record.id!==matter||record.scope.employeeId!==employee||record.scope.ownerId!==owner||record.scope.kind==="group")return;
+  const root=record.anchorTaskId||record.rootTaskId,stored=(await store.matterTasksByIds([root])).get(root),t=stored?.employee===employee?stored.task as Task:undefined;
+  // Focused lookup must not become an existence oracle for an inaccessible
+  // owner grant, even when the authorized artifact set is empty. Inspect
+  // minimal root metadata before any dedicated owner-grant content.
+  if(!t||t.id!==root||t.status==="deleted"||await store.object(RETIRED_TASK_HISTORY,root)||
+    (await registeredMatter(store,employee,owner,t))?.id!==matter)return;
+  if(t.rsi||await hasRsiMatterEdge(store,root)){
+   if(shared||view.user!==owner)return;
+   const full=await store.employeeTask(root);
+   if(full?.employee!==employee||(await readRsiMatterGrant(store,employee,owner,full.task))?.matter.id!==matter)return;
+  }else if(!ordinary(t))return;
+ }
+ const scope=digest([employee,owner,view.user,view.mine,view.writable,view.mine?null:view.share,view.grant??null,matter??null,"bot-artifact-feed-v2"]);
+ if(exact){
+  if(!validArtifactKey(exact))throw new InvalidArtifactCursor();
+  const ptr=await exactArtifactPointer(store,employee,exact,shared);if(!ptr||matter&&ptr.pointer.matter!==matter)return;
+  const card=(await projectBotArtifactPointers(store,employee,owner,view,[ptr],true,true))[0];if(!card)return;
+  // Seek in bounded pages until the nearest *actually readable* exact
+  // version. Dangling old refs and private/retired snapshots do not end
+  // navigation prematurely or expose inaccessible version keys/counts.
+  async function nearest(direction:"older"|"newer"){
+   let tail=ptr!.key;
+   for(;;){
+    const p=await artifactNeighborRange(store,employee,ptr!,direction,tail,shared),visible=await projectBotArtifactPointers(store,employee,owner,view,p.refs,false,true);
+    const first=direction==="older"?visible[0]:visible.at(-1);
+    if(first)return first.key;
+    if(!p.more||p.frontier===tail)return;
+    tail=p.frontier;
+   }
+  }
+  const [older,newer]=await Promise.all([nearest("older"),nearest("newer")]);
+  if(older)card.older=older;
+  if(newer)card.newer=newer;
+  return {card};
+ }
+ const page=await readArtifactCeiling(store,employee,scope,before,shared),size=Math.max(16,Math.min(64,limit+1));
+ let tail=page.tail,more=false;const cards:BotArtifactCard[]=[];
+ // Only an actually currently authorized next card proves hasMore. Seek
+ // in bounded batches through dangling/deleted source refs, never return
+ // an empty cursor because a private/raw range happened to exist.
+ for(;;){
+  const p=await readArtifactPointers(store,employee,matter,tail,size,page.water,shared);
+  const shown=await projectBotArtifactPointers(store,employee,owner,view,p.valid);
+  cards.push(...shown);
+  if(cards.length>limit){cards.length=limit;tail=cards.at(-1)!.key;more=true;break;}
+  if(!p.more||p.frontier===tail)break;
+  tail=p.frontier;
+ }
+ return {cards,hasMore:more,indexing:await artifactIndexing(store),...(more&&{before:await artifactCursor(store,{scope,water:page.water,tail})})};
 }
 export async function matterDirectoryProgress(store:Store,employee:string,owner:string,view:ReadView,dialog:string|undefined,entries:{id:string;anchor:string;historical?:boolean}[]){
  const allowed=[...new Map(entries.filter(e=>!e.historical&&/^mt[0-9a-f]{32}$/.test(e.id)).map(e=>[e.id,e])).values()].slice(0,31);
