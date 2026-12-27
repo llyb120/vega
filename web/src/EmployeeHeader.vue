@@ -91,7 +91,7 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <header class="employee-header">
+  <header class="employee-header" :class="{'matter-mode':tab==='intent'}">
     <div class="identity">
       <button type="button" class="icon header-menu" data-nav-trigger aria-label="打开导航" @click="emit('menu')"><Icon name="menu" /></button>
       <span class="identity-avatar" aria-hidden="true"><EmployeeAvatar :employee-id="employee.id" :name="employee.name" :avatar="employee.avatar" :animate="working" /></span>
@@ -181,6 +181,8 @@ onBeforeUnmount(() => {
 .work-toggle { gap: 6px; padding: 0 8px; color: var(--text-2); }
 .work-toggle[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
 .employee-tabs .more-tabs { display: none; }
+/* Matter owns a centered identity. Keep the navigation, not a second profile. */
+.matter-mode .identity-avatar,.matter-mode .identity-text{display:none}
 .workspace-sheet { position: fixed; inset: auto 0 0; width: min(100%, 540px); max-width: 100%; max-height: min(90dvh, calc(var(--app-height, 100dvh) - 16px)); margin: 0 auto; padding: 0; border: 0; border-radius: 20px 20px 0 0; background: var(--bg-float, var(--surface)); color: var(--text); box-shadow: var(--sh-lg); overscroll-behavior: contain; }
 .workspace-sheet::backdrop { background: rgb(12 20 38 / 38%); }
 .sheet-inner { padding: 4px 16px max(12px, env(safe-area-inset-bottom, 0px)); }
@@ -200,6 +202,10 @@ onBeforeUnmount(() => {
   .employee-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 8px 12px 0; }
   .identity { max-width: none; }
   .employee-tabs { grid-column: 1 / -1; grid-row: 2; height: 40px; margin: 0 -4px; }
+  .employee-header.matter-mode{grid-template-columns:minmax(0,1fr) auto;padding-top:0}
+  .matter-mode .identity{display:none}
+  .matter-mode .employee-tabs{grid-column:1;grid-row:1}
+  .matter-mode .header-actions{grid-column:2;grid-row:1}
 }
 @media (max-width: 767px) {
   .employee-header { min-height: 0; gap: 0 6px; padding: 2px var(--mobile-gutter) 0; }
@@ -222,5 +228,9 @@ onBeforeUnmount(() => {
   .employee-tabs button.selected::after { bottom: 0; left: 50%; transform: translateX(-50%); width: 32px; height: 2px; border-radius: 2px; }
   .employee-tabs .more-tabs { display: inline-flex; flex-grow: .8; }
   .employee-tabs .more-tabs .icon-svg { display: block; color: currentColor; }
+  .employee-header.matter-mode{grid-template-columns:34px minmax(0,1fr);gap:0;padding:0 var(--mobile-gutter)}
+  .matter-mode .identity{display:flex}
+  .matter-mode .employee-tabs{grid-column:2;grid-row:1;margin:0;min-width:0}
+  .matter-mode .header-actions{display:none}
 }
 </style>

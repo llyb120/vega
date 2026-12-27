@@ -51,7 +51,7 @@ import { verificationVideoAnchors } from "../../shared/verification-media";
 import { ATTACHMENT_BYTES, ATTACHMENTS_BYTES, ATTACHMENTS_MAX, fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { archiveTasks, deletedTasks, dmDispatchReceipt, dmSourceSeq, updateBusinessLink } from "./task-routing";
 import { compactMatterLaunch } from "./matter-launch-context";
-import { ensureTaskMatter, matterForNewTask, matterForRedispatch, type MatterContext } from "./matters";
+import { ensureTaskMatter, matterForNewTask, matterForRedispatch,currentMatterReply,type MatterReplyBinding, type MatterContext } from "./matters";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory, deliveryOwnerBinding } from "./retired-task-history";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRecord, type PreviewRef } from "./previews";
 import { createPreviewManifest, verifyArchivedPreviewManifest, type PreviewManifest } from "./stage-preview-manifest";
@@ -281,6 +281,7 @@ export type ScheduleAuditActor = {
   sessionId?: string;
   /** Server-owned current human message reference, never a model argument. */
   requirementSource?: { session:string; seq:number };
+  matterReply?: MatterReplyBinding;
 };
 export type ScheduleStats = {
   totalRuns: number;
@@ -8270,7 +8271,7 @@ export class Employee {
     let preWasActive = false;
     let useTargetedStop = false;
     try {
-      if (a.action === "stop") {
+      if (a.action === "stop"&&!audit?.matterReply) {
         assert(!this.deleting, "Employee is being deleted");
         // Synchronous 0ms pre-abort for active in-memory busy session BEFORE any DB read/writer lock.
         if (typeof a.id === "string" && a.id && !owner.token) {
@@ -8492,6 +8493,8 @@ export class Employee {
           }
           if (a.action === "fire") assert(false, "职责配置已移除");
           let t = this.task(s, a.id);
+          if(audit?.matterReply)assert(t.id===audit.matterReply.anchorTaskId&&audit.actorId&&audit.sessionId&&
+            await currentMatterReply(this.store,this.employeeId,s.ownerId,audit.actorId,audit.sessionId,audit.matterReply),"事项已变化或当前无权操作，未执行。");
           if (t.rsi?.kind === "plan") {
             await this.assertRsiPlanOwner(s, audit);
             if (a.action === "resume" || a.action === "answer") assert(!ended(t.status), "持续委托已停止；需要新的明确委托");

@@ -1,7 +1,8 @@
 import type { Task } from "./employee";
+import {createHash} from "node:crypto";
 import type { Message, Store } from "./store";
 import { assert, id } from "./util";
-import { BOT_SHARE,canUseHistoryDialog,type BotShare } from "./bot-sharing";
+import { BOT_SHARE,canUseHistoryDialog,historyPublicationGrant,type BotShare } from "./bot-sharing";
 import { RETIRED_TASK_HISTORY } from "./retired-task-history";
 
 /** Matter identity is display/business scope only: never execution, authorization,
@@ -11,7 +12,9 @@ export type MatterScope = {
   kind:"dm"|"direct"|"group"; dialogId?:string; groupId?:string;
 };
 export type MatterRecord = {id:string;scope:MatterScope;rootTaskId:string;anchorTaskId?:string;createdAt?:number;title:string};
-export type MatterContext = {session:string;seq:number;attachTaskId?:string};
+export type MatterReplyRef={matterId:string;anchorTaskId:string};
+export type MatterReplyBinding=MatterReplyRef&{proof:string};
+export type MatterContext = {session:string;seq:number;attachTaskId?:string;reply?:MatterReplyBinding};
 export type MatterMember = {taskId:string;scopeKey:string;binding?:string};
 type Member = MatterMember;
 const recordKind=(employee:string)=>"matter:"+employee;
@@ -61,6 +64,29 @@ export async function registeredMatter(store:Store,employee:string,owner:string,
   if(!record||record.id!==task.matterId||!record.scope||!fitsTask(record,employee,owner,task)||
       member?.taskId!==task.id||member.scopeKey!==scopeKey(record.scope))return;
   return record;
+}
+
+/** A selected matter is a routing preference, not a new authority. Resolve
+ * the actual current anchor, membership incarnation, private dialog and
+ * grant. The digest is not a bearer token; every mutation rechecks it. */
+export async function bindMatterReply(store:Store,employee:string,owner:string,actor:string,dialog:string,ref:MatterReplyRef):Promise<MatterReplyBinding|undefined>{
+ if(!validId(ref?.matterId)||typeof ref.anchorTaskId!=="string"||!ref.anchorTaskId||ref.anchorTaskId.length>128||!dialog)return;
+ const {anchorTaskId,matterId}=ref;
+ const [found,session,grant]=await Promise.all([store.employeeTask(anchorTaskId),store.session(dialog).catch(()=>undefined),historyPublicationGrant(store,employee,owner,actor,dialog)]);
+ const task=found?.task as Task|undefined;
+ if(!task||found?.employee!==employee||task.id!==anchorTaskId||task.matterId!==matterId||task.status==="deleted"||task.group||task.rsi||task.silent||task.schedule||task.scheduleTemplateId||task.spawnedFromScheduleTemplateId||task.novaTaken||task.novaVerify||task.owner?.token||task.dutyId||task.fromDuty||
+  !session||session.employeeId!==employee||session.ownerId!==owner||(session.botUserId||session.ownerId)!==actor||session.taskId||session.groupId||session.phaseRole||!grant||await store.object(RETIRED_TASK_HISTORY,anchorTaskId))return;
+ const record=await registeredMatter(store,employee,owner,task);
+ if(!record||record.id!==matterId||(record.anchorTaskId||record.rootTaskId)!==anchorTaskId||record.scope.kind!=="dm"||record.scope.dialogId!==dialog||record.scope.actorId!==actor||task.chatSource?.session&&task.chatSource.session!==dialog)return;
+ const member=await store.object<MatterMember>(memberKind(employee,matterId),memberKey(task));
+ if(!member?.binding||!/^mb[0-9a-f]{32}$/.test(member.binding))return;
+ const proof=createHash("sha256").update(JSON.stringify([employee,owner,actor,dialog,matterId,anchorTaskId,member.binding,scopeKey(record.scope),grant])).digest("hex");
+ return {matterId,anchorTaskId,proof};
+}
+export async function currentMatterReply(store:Store,employee:string,owner:string|undefined,actor:string,dialog:string,binding:MatterReplyBinding){
+ if(!owner)return false;
+ const actual=await bindMatterReply(store,employee,owner,actor,dialog,binding);
+ return !!actual&&actual.proof===binding.proof;
 }
 
 /** Remove only this task's real membership. Do not erase another task's record. */
@@ -256,6 +282,14 @@ async function currentDmScope(store:Store,employee:string,owner:string,task:Task
  * context from the actual user turn can specify a matter attachment. */
 export async function matterForNewTask(store:Store,employee:string,owner:string,task:Task,context?:MatterContext,target?:Task) {
   const scope=context?await currentDmScope(store,employee,owner,task,context):await taskMatterScope(store,employee,owner,task);
+  if(context?.reply){
+    const reply=context.reply,row=await store.message(context.session,context.seq);
+    assert(scope&&scope.kind==="dm"&&row?.matterReply?.proof===reply.proof&&row.matterReply.matterId===reply.matterId&&
+      row.matterReply.anchorTaskId===reply.anchorTaskId&&context.attachTaskId===reply.anchorTaskId&&target?.id===reply.anchorTaskId&&
+      await currentMatterReply(store,employee,owner,scope.actorId,context.session,reply)&&await attachMatter(store,employee,owner,task,target,scope)&&task.matterId===reply.matterId,
+      "事项已变化或当前无权继续，未派出任务。请刷新事项。");
+    return;
+  }
   if(!scope){await ensureTaskMatter(store,employee,owner,task,true);return;}
   if(context&&scope.kind==="dm"&&scope.actorId!==scope.ownerId)
     assert(await canUseHistoryDialog(store,employee,scope.actorId,scope.dialogId),"共享权限已变更");

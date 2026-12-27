@@ -1,9 +1,9 @@
 import { HistoryCatalog,validCatalogId,validHistoryCursor } from "../../core/historical-matters";
-import {listRegisteredMatters,readMatterFeed} from "../../core/matter-outcomes";
+import {listRegisteredMatters,readMatterFeed,matterDirectoryProgress} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
 import {tabScope} from "../../core/server-tab-pool";
 import { deliveryProofSlice, publishedHistory } from "../../core/delivery-versions";
-import { matterPage, registeredMatter } from "../../core/matters";
+import { matterPage, registeredMatter, bindMatterReply,type MatterReplyBinding } from "../../core/matters";
 import { isPartialDelivery } from "../../../shared/task-delivery.js";
 import { chatVersionIndex } from "../../core/chat-version-index";
 import { committedArchiveMedia, verifiedVideoBuffer } from "../../core/verification-media";
@@ -1445,14 +1445,21 @@ export default defineEventHandler(async (event) => {
         // The main navigation is metadata only. Use the normal WAL reader, not
         // SQLite's process-wide BEGIN IMMEDIATE just to list an employee's work.
         // Expanded original reports/intents need a consistent source snapshot.
-        const result=mode==="directory"?await h.list(before,focus,from):
-          await store.transaction(()=>h.records(anchor!,before,query.get("lane")==="intents"));
+        const initialDialog=access.mine?profile.chatSession:share?.members.find(m=>m.userId===user.id)?.session;
+        const directoryGrant=mode==="directory"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,initialDialog):undefined;
+        const result=mode==="directory"?await (async()=>{const page=await h.list(before,focus,from);
+          const progress=await matterDirectoryProgress(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:view.alignment,share,grant:directoryGrant},initialDialog,[...page.items,...(page.focused?[page.focused]:[])]);
+          const decorate=(item:typeof page.items[number])=>({...item,...progress.get(item.id)});
+          return {...page,items:page.items.map(decorate),...(page.focused&&{focused:decorate(page.focused)})};
+        })():await store.transaction(()=>h.records(anchor!,before,query.get("lane")==="intents"));
         const liveUser=await auth.user(user.id),p=await employee.profile(),liveShare=await getShare(store,p);
         const live=liveUser&&botAccess(p,liveShare,liveUser);
         // Recheck both the BOT and the source group grant before returning pointers.
         const grant=(s:typeof share)=>JSON.stringify([s?.sources,s?.members.find(m=>m.userId===user.id)]);
+        const liveDialog=live?.mine?p.chatSession:liveShare?.members.find(m=>m.userId===user.id)?.session;
+        const liveDirectoryGrant=mode==="directory"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,liveDialog):undefined;
         check(result&&!employee.deleting&&!liveUser?.disabled&&p.ownerId===base.ownerId&&live?.visible&&live.mine===access.mine&&
-          live.writable===access.writable&&grant(liveShare)===grant(share)&&alignmentEnabled(p)===view.alignment,404,"事项不可用");
+          live.writable===access.writable&&grant(liveShare)===grant(share)&&alignmentEnabled(p)===view.alignment&&directoryGrant===liveDirectoryGrant&&initialDialog===liveDialog,404,"事项不可用");
         return result;
       }
       if(path[2]==="matters"&&path.length===3&&method==="GET"){
@@ -1487,6 +1494,10 @@ export default defineEventHandler(async (event) => {
         check(result&&live?.visible&&grant===liveGrant&&(lane==="outcomes"||JSON.stringify(liveShare)===JSON.stringify(share))&&!liveUser?.disabled&&live.mine===access.mine&&live.writable===access.writable&&
           liveProfile.ownerId===base.ownerId&&alignmentEnabled(liveProfile)===alignmentEnabled(profile)&&!employee.deleting&&liveAnchor&&liveAnchor.matterId===result.matterId&&
           (await registeredMatter(store,employee.employeeId,base.ownerId,liveAnchor))?.id===result.matterId,404,"事项不可用");
+        if(lane==="timeline"&&!query.has("exact")){
+          const canReply=!!(live.writable&&await bindMatterReply(store,employee.employeeId,base.ownerId,user.id,liveDialog||"",{matterId:result.matterId,anchorTaskId:id}));
+          return {...result,canReply};
+        }
         return result;
       }
       // The task anchors a real, scoped matter rather than a user-supplied
@@ -1752,7 +1763,17 @@ export default defineEventHandler(async (event) => {
           topicTaskId = topicTask?.id;
         }
         const session = await botDialog(employee, user);
-        const tag = await tagCommand(employee, session, user, { ...a, topicTaskId });
+        let matterReply:MatterReplyBinding|undefined;
+        if(a.matterReply!==undefined){
+          const ref=a.matterReply;
+          check(access.writable&&ref&&typeof ref==="object"&&!Array.isArray(ref)&&Object.keys(ref).length===2&&Object.hasOwn(ref,"matterId")&&Object.hasOwn(ref,"anchorTaskId")&&
+            typeof a.text==="string"&&!!a.text.trim()&&!newCommand(a.text)&&!independentIntent(a.text)&&a.quoteSeq===undefined&&!a.topicTaskId&&!a.taskRefs?.length,
+            400,"事项回复必须唯一指向当前事项；不能混合其他引用或独立事项。");
+          matterReply=await bindMatterReply(store,employee.employeeId,base.ownerId,user.id,session.id,ref);
+          check(matterReply,409,"事项已变化或当前无权回复，请刷新事项。");
+          a={...a,taskRefs:[{id:matterReply.anchorTaskId}]};
+        }
+        const tag = matterReply?undefined:await tagCommand(employee, session, user, { ...a, topicTaskId });
         if (tag) {
           engine.emit({ type: "message_end", session: session.id, data: await store.message(session.id, tag.seq!) });
           // Invalidate current BOT viewers without exposing the owner DM.
@@ -1781,7 +1802,7 @@ export default defineEventHandler(async (event) => {
           const last = (await store.messagePage(session.id, { limit: 10 })).messages
             .filter((m) => m.tagCommand === undefined && !m.delivery && !m.progress && !m.stepOutput && (topicTaskId ? m.topicTaskId === topicTaskId : !m.topicTaskId))
             .at(-1);
-          if (last?.notice && last?.newTask && (!last.actorId || last.actorId === user.id)) newTask = true;
+          if (!matterReply&&last?.notice && last?.newTask && (!last.actorId || last.actorId === user.id)) newTask = true;
         }
         let taskRefs: ChatTaskRef[] | undefined, taskRefUnavailable=false;
         if (Array.isArray(a.taskRefs) && a.taskRefs.length) {
@@ -1825,8 +1846,9 @@ export default defineEventHandler(async (event) => {
           ...(newTask ? { newTask: true } : {}),
           ...(topicTaskId ? { topicTaskId } : {}),
           ...(taskRefs ? { taskRefs } : {}), ...(taskRefUnavailable && {taskRefUnavailable:true as const}),
+          ...(matterReply&&{matterReply}),
           clientMessageId: a.clientMessageId,
-          clientMessageHash: a.clientMessageId ? createHash("sha256").update(JSON.stringify([a.text || "", a.images || [], a.files || [], a.quoteSeq ?? null, taskRefs?.map((r) => [r.id, r.intent || ""]) || [], topicTaskId ?? null])).digest("hex") : undefined,
+          clientMessageHash: a.clientMessageId ? createHash("sha256").update(JSON.stringify([a.text || "", a.images || [], a.files || [], a.quoteSeq ?? null, taskRefs?.map((r) => [r.id, r.intent || ""]) || [], topicTaskId ?? null,...(matterReply?[matterReply]:[])])).digest("hex") : undefined,
         };
         await store.markRead(user.id, session.id);
         await engine.submitChat(session.id, message);

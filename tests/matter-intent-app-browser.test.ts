@@ -190,12 +190,25 @@ test("real App matter workspace shows published revisions and active intentions 
  }
  await publish(currentTask,[["模型使用指南","实际支持的模型列表及调用条件。"]]);
  await employee.updateTask(waiting,t=>{t.waiting=pendingQuestion;});
+ // A genuine owner private-dialog matter for the new Dot presentation. Its
+ // original registered actor/dialog is established by the actual host task
+ // write; no client-only fixture is allowed to fake an executable reply.
+ const dotDialog=await employee.chat(owner.id),dotRequest=await store.append(dotDialog.id,{role:"user",actorId:owner.id,text:"核对官网套餐与模型额度"});
+ const dotRoot=(await employee.execute("",{action:"add",kind:"todo",title:"官网套餐与额度调查",text:"核对官网套餐与模型额度"},undefined,undefined,[],undefined,{origin:"model_chat",actorId:owner.id,sessionId:dotDialog.id,dmSource:{session:dotDialog.id,seq:dotRequest.seq!},matterContext:{session:dotDialog.id,seq:dotRequest.seq!}})).value.id as string;
+ await publish(dotRoot,[["官网套餐清单","初版：套餐年付四十八元。"],["官网套餐清单","修订版：套餐年付四十二元。"]]);
+ await employee.updateTask(dotRoot,t=>{t.status="done";t.finishedAt=Date.now();});
+ const dotChild=(await employee.control({action:"redispatch",id:dotRoot,confirmed:true},undefined,true,undefined,{source:"ui_control",actorId:owner.id})).id as string;
+ const dotMatter=(await employee.findTask(dotRoot))!.matterId!;assert.equal((await employee.findTask(dotChild))!.matterId,dotMatter);
+ await employee.updateTask(dotChild,t=>{t.title="继续核对模型目录";t.status="running";t.requirementHistory=[version("核实模型最新倍率")];});
+ await publish(dotChild,[["模型目录","六种模型已核对，正在验证额度。"]]);
+ const dotDirectory=await (await fetch(origin+"/api"+botPath+"/matters?view=directory",{headers:ownerHeaders})).json() as any;
+ const dotEntry=dotDirectory.items.find((x:any)=>x.id===dotMatter);assert(dotEntry?.canReply&&dotEntry.recent,"actual DM matter must have a real recent event and reply eligibility");
  const before=(await store.all("SELECT id,data FROM objects WHERE kind=? ORDER BY id","matter:"+bot.id));
  const emptyBot=await post("/employees",{name:"首次事项 Bot",cwd:dir}),empty=await engine.employee.for(emptyBot.id);
  const pagedBot=await post("/employees",{name:"分页事项 Bot",cwd:dir}),paged=await engine.employee.for(pagedBot.id);
  const longTitle="跨平台整合：OpenDesign/Kimi Flash Eco 与模型倍率、限额及费用的完整对照研究（移动端和桌面同步）";
  for(let i=0;i<31;i++)await paged.execute("",{action:"add",kind:"todo",title:i===30?longTitle:"目录事项-"+String(i).padStart(2,"0"),text:"独立事项"});
- const fixture={clarification,longTitle,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
+ const fixture={dotMatter,dotRoot,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
  let reopened="",firstTask="",afterLegacyMaterialization:typeof before|undefined;
  transition=async step=>{
   if(step==="first"){
@@ -243,11 +256,23 @@ test("real App matter workspace shows published revisions and active intentions 
  const browser=process.env.VEGA_CHROME_PATH||"chromium",url=origin+"/.tmp/"+basename(dir)+"/index.html";
  const shotDir=process.env.VEGA_MATTER_SCREENSHOTS;
  if(shotDir)await mkdir(shotDir,{recursive:true});
- for(const [width,scenario] of [[390,"source"],[320,"directory"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const){
+ const only=process.env.VEGA_MATTER_SCENARIOS?.split(",").filter(Boolean);
+ const scenarios=[[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"directory"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
+ for(const [width,scenario] of scenarios){if(only&&!only.includes(scenario))continue;
   const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
   assert.equal(output,"PASS",width+" "+scenario+": "+output);
  }
  assert.equal(provider.mock.callCount(),0);
+ if(!only||only.includes("dot-reply")){
+  await store.put("config",{model:"p/m",scenes:{lightweight:["p/m"]},provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{m:{limit:{context:128000,output:8192}}}}}});
+  let replies=0;const count=(await employee.state({runs:false})).tasks.length;
+  engine.providers.chat=async()=>{replies++;return {role:"assistant",text:"收到，先讨论，不执行。"};};
+  const output=await browserFixtureResult(browser,url+"?scenario=dot-reply",join(dir,"profile-dot-reply"),{width:390,height:900,timeoutMs:50000,...(shotDir&&{screenshot:join(shotDir,"390-dot-reply.png")})});
+  assert.equal(output,"PASS",output);const end=Date.now()+8000;while(engine.active.has(dotDialog.id)&&Date.now()<end)await new Promise(r=>setTimeout(r,20));
+  assert.equal(replies,1,"lost acknowledgement retries one normal conversational reply only");assert.equal((await employee.state({runs:false})).tasks.length,count);
+  const sent=(await store.sharedMessages(dotDialog.id)).rows.filter(x=>x.role==="user"&&x.text===fixture.dotNote);assert.equal(sent.length,1);assert.equal(sent[0].matterReply?.matterId,dotMatter);
+ }
+ if(only)return;
  assert(afterLegacyMaterialization);
  assert.deepEqual(await store.all("SELECT id,data FROM objects WHERE kind=? ORDER BY id","matter:"+bot.id),afterLegacyMaterialization,"GET/viewing must not create another matter");
  assert.equal((await employee.findTask(legacyId))!.matterId,(await employee.findTask(legacyChild.id))!.matterId,"old root and child are now one real matter");

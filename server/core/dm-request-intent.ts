@@ -62,6 +62,10 @@ export function independentIntent(text: string) {
 // Only structured, current-turn references can name a target. A URL is a
 // resource; a quote may instead be material for an explicitly separate job.
 export function dmDestination(m: Readonly<Message>, quoteTarget = m.quote?.taskId) {
+  if(m.matterReply){const refs=[...new Set(m.taskRefs?.map(r=>r.id).filter(Boolean))];
+    if(m.newTask||m.taskRefUnavailable||m.quote||m.topicTaskId||refs.length!==1||refs[0]!==m.matterReply.anchorTaskId||independentIntent(m.text||"")||separateDmTasks(m.text||"",""))return {conflict:true} as const;
+    return {id:m.matterReply.anchorTaskId,explicit:true} as const;
+  }
   if (m.newTask || independentIntent(m.text || "") || separateDmTasks(m.text || "", "")) return { independent:true } as const;
   const refs = [...new Set(m.taskRefs?.map(r=>r.id).filter(Boolean))];
   if (m.taskRefUnavailable || m.quote?.taskId && !quoteTarget || refs.length === 1 && quoteTarget && refs[0] !== quoteTarget) return { conflict:true } as const;

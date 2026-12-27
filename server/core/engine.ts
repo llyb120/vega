@@ -1,3 +1,4 @@
+import {currentMatterReply} from "./matters";
 import {OPEN as OPEN_DM_ROUTE,InvalidDmRouteGroup,candidateBatch,captureRoute,checkRoute,closeRoute,routeForRecovery} from "./dm-route-manifest";
 import {queuedOriginalTab,recoveryDelegate,type QueuedOriginal} from "./tab-continuation";
 import {tabScope,type TabWaitLifecycle} from "./server-tab-pool";
@@ -3627,8 +3628,9 @@ export class Engine {
             const explicitRefs = (latestChat?.taskRefs || []).filter((ref) => !!ref?.id);
             const quoted = !groupId && latestChat?.quote ? await modelHistoryMessage(this.store, key, latestChat.quote.seq) : undefined;
             const quotedTaskId = dmQuoteDecision?.kind==="selected"?dmQuoteDecision.binding.target:quoted?.tasks?.length === 1 ? quoted.tasks[0].id : undefined;
-            const destination:ReturnType<typeof dmDestination>|undefined = dmQuoteDecision?.kind==="selected"?{id:dmQuoteDecision.binding.target,explicit:true}:
+            let destination:ReturnType<typeof dmDestination>|undefined = dmQuoteDecision?.kind==="selected"?{id:dmQuoteDecision.binding.target,explicit:true}:
               dmQuoteDecision?.kind==="unresolved"?{conflict:true}:!groupId && latestChat ? dmDestination(latestChat, quotedTaskId || "") : undefined;
+            if(latestChat?.matterReply&&(!worker||!latestChat.actorId||!await currentMatterReply(this.store,worker.employeeId,employeeProfile?.ownerId||session.ownerId,latestChat.actorId,key,latestChat.matterReply)))destination={conflict:true};
             const topicTask = (!destination || !destination.explicit && !destination.conflict && !destination.independent && !destination.multiple) && topicAnchor
               ? continuous ? topicConversationTip(topicAnchor, matchScope || [], latestChat?.actorId, key, employeeProfile?.ownerId) : topicAnchor : undefined;
             const singleRef = !topicTask && !destination?.conflict && !destination?.independent && explicitRefs.length === 1 ? explicitRefs[0] : undefined;
@@ -3874,6 +3876,7 @@ export class Engine {
             const missingFocusedGuidance = missingFocusedDeleted
               ? "原关联任务已删除，不再存在可续做的原任务；若本次消息包含明确的执行要求，请省略 parentTaskId 直接调用 employee_task_create 新建独立任务帧，不要强行挂入其他无关历史任务链。"
               : "关联任务不存在或不可访问时如实说明，不用相似任务替代；";
+            const matterReplyHint=latestChat?.matterReply?destination?.conflict?"\n[当前事项回复] 原事项或当前授权已经变化。只做说明，不得继续、另开任务或猜测其他事项。\n":`\n[当前事项回复] 用户选中事项 ${latestChat.matterReply.matterId}（已确认的原记录 ${latestChat.matterReply.anchorTaskId}）。普通沟通、追问、讨论直接回复；仅确需实际新工作时，employee_task_create 的 parentTaskId 必须为该确认记录，续办仍属此事项；不得省略前置记录或添加其他事项。\n`:"";
             const taskContext = focusedTaskId
               ? `\n${focusLabel} ${JSON.stringify(focusedTask ? { ...modelTaskSummary(focusedTask), ...(singleRef?.intent ? { intent: singleRef.intent } : {}), ...(focusedTask.status === "done" ? { chainable: focusedChainable } : {}) } : { id: focusedTaskId, status: "unavailable" })}\n${focusedChainNodes.length > 1 ? `[所在任务链节点] ${JSON.stringify(focusedChainNodes)}\n` : ""}${focusedTask?.status === "done" && focusedChainable ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify([modelTaskSummary(focusedTask)])}\n` : ""}当前${focusKind}已唯一指明该任务：默认以它为本次回复和任务操作的对象，不要先根据上下文搜索或处理其他任务；仅当本次消息明确要求其他任务或多个任务时才处理这些任务。先判断用户是在询问/追问已有结果、补充、接续还是停止；纯粹询问状态或追问已有结果时直接作答（细节不足先用 employee_task_inspect 只读查证），不自动新建任务。${focusedGuidance} ${missingFocusedGuidance}需要详情优先用 employee_task_inspect，需要其他任务列表用 employee_status 查询。\n` + hotDeliveryContext
               : multiRefTasks + matchedTasks + hotDeliveryContext + taskDigest + (!session.groupId && latestChat?.quote ? "\n[引用消息未唯一关联任务] 只能根据本次消息和上下文寻找；多个候选仍无法确定时先向用户澄清。\n" : "");
@@ -3884,11 +3887,11 @@ export class Engine {
             const continuation = continuous && latestChat && !matched.length
               ? humanAnchor ? conversationHint(canonicalView, scopedTasks, latestChat,key,humanAnchor,employeeProfile?.ownerId) : "" : "";
             const corrected = latestChat?.independentRequestSeq && await originalDmRequest(this.store, session, latestChat);
-            const newTaskDirective = latestChat?.newTask
+            const newTaskDirective = latestChat?.matterReply ? "" : latestChat?.newTask
               ? "\n[本轮指令：/new 新任务] 用户明确要求独立执行，禁止续做或挂链。派单仅按本次用户原文和明确约束，不带入旧任务的范围、单号、分支、验收条件和去重键。"
                 + (corrected ? "这是对刚刚请求的纠正。直接用 employee_task_create 承接下列原文，宿主会核对已有任务，禁止重复执行或要求重发。原文：" + JSON.stringify(redact.text(corrected.text || "")) : "") + "\n"
               : provisional ? "\n相同链接、附件或单号只用于定位。执行新请求时先独立建单，不带入过去的分支、单号和验收项。主控核实内容后再决定归属。\n" : "";
-            const routingContext = destination?.conflict ? "\n[引用目标不唯一] 本轮引用仅作材料，不指定单一执行对象。可只读比较；需执行则独立建单，不改动或续挂任何一个候选。" : (latestChat?.newTask || destination?.independent) && !groupId ? "" : !provisional ? taskContext + continuation :
+            const routingContext = latestChat?.matterReply ? (destination?.conflict?matterReplyHint:taskContext+matterReplyHint) : destination?.conflict ? "\n[引用目标不唯一] 本轮引用仅作材料，不指定单一执行对象。可只读比较；需执行则独立建单，不改动或续挂任何一个候选。" : (latestChat?.newTask || destination?.independent) && !groupId ? "" : !provisional ? taskContext + continuation :
               matched.length ? "\n[可能相关，仅作历史索引] " + JSON.stringify(matched.slice(-8).map(t=>({id:t.id,title:t.title,status:t.status}))) : "";
             dynamic = routingContext + "\n" + (await sessionDynamicPrompt(session, config, this.store, supplement || "", skillIndex, sections)) + executionNodes + nativePlacement + newTaskDirective + scheduleConflictNotice;
             if (skillInstructions) dynamic += "\n" + skillInstructions;
