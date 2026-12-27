@@ -573,6 +573,8 @@ const RSI_SCAN_TOOLS = new Set([
 
 export class Tools {
   rsiMode?: "chat" | "scan" | "work";
+  /** Host check, also inherited by phases without exposing new tools. */
+  rsiGuard?: () => Promise<void>;
   coverage?: PhaseCoverage;
 
   mcpPrompt = "";
@@ -2009,6 +2011,7 @@ export class Tools {
     }
   }
   private async executeInner(call: Call, model: Model): Promise<Outcome> {
+    if (this.rsiGuard) await this.rsiGuard();
     if (this.rsiMode === "scan") assert(RSI_SCAN_TOOLS.has(call.name), "RSI 巡查只核对来源和派单");
     if(this.gapReviewOnly) assert(GAP_REVIEW_TOOLS.has(call.name) &&
       (call.name!=="task_brief" || call.arguments.op==="evidence") &&

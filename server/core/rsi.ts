@@ -9,6 +9,17 @@ export type Rsi = {
   item?: string;
 };
 
+/** The immutable plan id is the grant generation: a stopped plan never resumes.
+ * No fallback to another plan with the same text, source, or owner. */
+export function currentRsiPlan(plan: Task | undefined, task: Task, ownerId: string | undefined, instruction?: string) {
+  const binding = task.rsi;
+  return !!ownerId && !!binding && !!plan && plan.rsi?.kind === "plan" && plan.rsi.planId === plan.id &&
+    plan.id === binding.planId && plan.rsi.source === binding.source && active(plan) && !!plan.schedule &&
+    plan.creatorId === ownerId && plan.owner?.token === ownerId && task.creatorId === ownerId &&
+    task.owner?.token === ownerId && (!task.execution?.ownerId || task.execution.ownerId === ownerId) &&
+    !plan.group && !task.group && (binding.source !== "principles" || plan.text === instruction?.trim());
+}
+
 const minute = 60_000;
 const active = (t: Task) => !["done", "stopped", "sealed", "failed", "cancelled"].includes(t.status);
 

@@ -49,7 +49,7 @@ test("RSI owner DM stores original scope, cannot invent or duplicate a loop, and
   assert.equal((await request(goal, true, false)).length, 0);
   await set(true);
   assert.equal((await employee.state()).tasks.length, 0);
-  for (const text of ["介绍一下 RSI 指标", "给文档项目添加持续集成", "停止从待办清单找活", "一直在报错，请帮我诊断一下", "如何持续从项目找活？", "解释“持续从文档中找活”"])
+  for (const text of ["介绍一下 RSI 指标", "给文档项目添加持续集成", "停止从待办清单找活", "一直在报错，请帮我诊断一下", "如何持续从项目找活？", "解释“持续从文档中找活”", "这个我们只是讨论，你先不要真的合入", "刚刚的专项进度如何？"])
     assert.equal((await request(text, true)).length, 0);
   const [plan] = await request(goal, false, true, true);
   assert.equal(plan?.rsi?.kind, "plan");
@@ -90,4 +90,37 @@ test("a live scan can dispatch via the engine, without shell, mutations or direc
   assert.equal(preview?.phase, "prepare");
   assert.equal(preview?.key, "docs/review");
   assert.equal(tasks.find(t => t.rsi?.kind === "scan")?.silent, true);
+});
+
+test("a grant withdrawn during a real Engine turn prevents its next tool and cannot produce a delivery", async t => {
+  const {engine,employee} = await fixture(t);
+  await employee.chat("owner");
+  const actor = {source:"ui_control" as const, actorId:"owner"};
+  await employee.control({action:"settings",rsiEnabled:true,instruction:"持续检查测试文档"},undefined,true,undefined,actor);
+  let offered = false;
+  engine.providers.chat = async () => {
+    if (offered) return {role:"assistant", text:"已派发。"} as any;
+    offered = true;
+    return {role:"assistant",text:"",calls:[{id:"create",name:"employee_task_create",arguments:{instructions:"整理记录 A",dedupeKey:"A"}}]} as any;
+  };
+  await employee.tick(); assert.ok(await employee.waitIdle());
+  const work = (await employee.state()).tasks.find(task => task.rsi?.kind==="work")!;
+  assert.ok(work);
+  let withdrew = false;
+  engine.providers.chat = async () => {
+    if (withdrew) return {role:"assistant",text:"本轮不再操作。"} as any;
+    withdrew = true;
+    // Authority changes while the model is in flight; do not rely on cancel()
+    // to stop the buffered response before its real host-side tool dispatch.
+    await engine.store.run("UPDATE web_users SET disabled=1 WHERE id=?","owner");
+    return {role:"assistant",text:"",calls:[{id:"late",name:"task_progress",arguments:{message:"不应写入的进度"}}]} as any;
+  };
+  await employee.tick(); assert.ok(await employee.waitIdle());
+  const stored = await employee.findTask(work.id);
+  assert.equal(withdrew,true);
+  assert.equal(stored?.status,"stopped");
+  assert.equal(stored.deliveryVersions?.length || 0,0);
+  assert.ok(!stored.progress.some((v: unknown) => JSON.stringify(v).includes("不应写入")));
+  const rows = await engine.store.messages(stored.workSession!);
+  assert.ok(rows.some(m => m.role==="tool" && m.callId==="late" && JSON.stringify(m).includes("执行授权已失效")));
 });
