@@ -12,23 +12,27 @@ test("selector groups exact authorized matter IDs only, keeps same-title same-ch
  assert.deepEqual(choices.filter(m=>m.legacy).map(m=>m.anchor).sort(),["d","old2"]);
  assert(!JSON.stringify(choices).includes("foreign"));assert.deepEqual(matterChoices("",tasks),[]);
  assert.deepEqual(matterChoices("other-bot",tasks),[]);
- // A single direct detail can supplement the compact list, never its peer's Bot.
- assert.equal(matterChoices("bot-a",[],task("focus",undefined)).length,1);
- assert.deepEqual(matterChoices("bot-a",[],task("foreign",undefined,{employeeId:"bot-b"})),[]);
+ // employee.tasks is authoritative for ALL active rows: no focused-task fallback.
+ assert.deepEqual(matterChoices("bot-a",[]),[]);
+ const states=["queued","running","recovering","deferred","waiting","approval","review_paused","done","failed","stopped","cancelled","sealed","deleted"];
+ const live=matterChoices("bot-a",states.map(status=>task(status,"m",{status})));
+ assert.deepEqual(new Set(live.flatMap(c=>c.members.map((m:{id:string})=>m.id))),new Set(states.slice(0,7)));
 });
 test("actual matter response requires every row's authorized identity, paging cursor and legacy anchor",()=>{
  const choices=matterChoices("bot-a",[task("a","m"),task("b","m"),task("old",undefined)]);
  const group=choices.find(m=>m.key==="matter:m")!, legacy=choices.find(m=>m.key==="task:old")!;
- const page={registered:true,matterId:"m",title:"真实事项",createdAt:1000,tasks:[task("b","m")],hasMore:true,nextBefore:"0000000000002000:b"};
+ const page={view:"active",registered:true,matterId:"m",title:"真实事项",createdAt:1000,tasks:[task("b","m")],hasMore:true,nextBefore:"0000000000002000:b"};
  const one=matterResponse("bot-a",group,"a",page);
  const two=matterResponse("bot-a",group,"a",{...page,tasks:[task("a","m"),task("b","m")],hasMore:false,nextBefore:null},one.nextBefore);
+ assert.throws(()=>matterResponse("bot-a",group,"a",{...page,view:undefined}));
+ assert.throws(()=>matterResponse("bot-a",group,"a",{...page,tasks:[task("b","m",{status:"done"})]}));
  assert.equal(one.title,"真实事项");assert.equal(mergeMatterPages(one,two).tasks.length,2);
  assert.throws(()=>matterResponse("bot-a",group,"a",{...page,matterId:"m2"}));
  assert.throws(()=>matterResponse("bot-a",group,"a",{...page,tasks:[task("foreign","m",{employeeId:"bot-b"})]}));
  assert.throws(()=>matterResponse("bot-a",group,"a",{...page,tasks:[task("b","m2")]}));
  assert.throws(()=>matterResponse("bot-a",group,"foreign",page));
  assert.throws(()=>matterResponse("bot-a",group,"a",page,page.nextBefore));
- const old={registered:false,matterId:null,tasks:[task("old",undefined)],hasMore:false};
+ const old={view:"active",registered:false,matterId:null,tasks:[task("old",undefined)],hasMore:false};
  assert.equal(matterResponse("bot-a",legacy,"old",old).legacy,true);
  assert.throws(()=>matterResponse("bot-a",legacy,"old",{...old,tasks:[task("a",undefined)]}));
  assert.throws(()=>matterResponse("bot-a",legacy,"old",{...old,tasks:[task("old",undefined),task("old2",undefined)]}));

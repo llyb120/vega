@@ -65,9 +65,65 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
   const count=async()=>Number((await store.one("SELECT count(*) n FROM objects WHERE kind=?","matter:"+bot.id))?.n||0),before=await count();
   const old=await get(route(legacyId));assert.equal(old.registered,false);assert.equal(old.matterId,null);assert.deepEqual(old.tasks.map((x:any)=>x.id),[legacyId]);
   assert.equal(await count(),before);assert.equal((await employee.findTask(legacyId))?.matterId,undefined,"GET must never materialize a legacy identity");
+  assert.deepEqual((await get(route(legacyId)+"?view=active")).tasks,[]);
+  await get(route(aId)+"?view=all",400);
+  await get(route(aId)+"?view=active&view=all",400);
   await get(route(aId)+"?limit=51",400);await get(route(aId)+"?before=wrong",400);
   const login=async(username:string)=>{headers={Origin:origin,"Content-Type":"application/json"};await post("/auth/login",{username,password});return headers;};
   const readHeaders=await login("matter-viewer");headers=ownerHeaders;
+  await t.test("active-only pages qualify exact active members before LIMIT, with stable ties, stale rows and terminal transitions",async()=>{
+    const registered=(await employee.findTask(aId))!, rootKey=String(registered.createdAt).padStart(16,"0")+":"+aId;
+    const kind="matter-members:"+bot.id+":"+whole.matterId;
+    const {scopeKey}=await store.object<{scopeKey:string}>(kind,rootKey) as {scopeKey:string};
+    // Verify BOTH first and subsequent pages use active-task + exact member
+    // index seeks. Run EXPLAIN on the actual SQL (not an approximating query).
+    const actualSql:{sql:string;args:unknown[]}[]=[],all=store.all.bind(store);
+    const capture=t.mock.method(store,"all",(sql:string,...args:unknown[])=>{actualSql.push({sql,args});return all(sql,...args);});
+    try{
+      await store.activeMatterMembers(bot.id,kind,2);
+      await store.activeMatterMembers(bot.id,kind,2,rootKey);
+    }finally{capture.mock.restore();}
+    assert.equal(actualSql.length,2);
+    for(const {sql,args} of actualSql){
+      const plan=(await all("EXPLAIN QUERY PLAN "+sql,...args)).map(r=>r.detail).join(" | ");
+      assert.match(plan,/SEARCH t .*INDEX .*\(employee=\? AND active=\?\)/);
+      assert.match(plan,/SEARCH m .*\(kind=\? AND id=\?\)/);assert(!plan.includes("SCAN "));
+    }
+    const newestAt=Math.max(registered.createdAt,(await employee.findTask(bId))!.createdAt);
+    const seeded:string[]=[],active:string[]=[];
+    // Rows and membership keys have the same shape as the writer. Intentionally
+    // place 40 terminal + forged/stale entries BEFORE all 35 old active entries.
+    for(let i=0;i<80;i++){
+      const id="fixture-active-view-"+String(i).padStart(3,"0"),live=i<35||i>=75;
+      const status=i%7,createdAt=newestAt+500+i-(i%2);
+      const task={...registered,id,createdAt,status:live?["waiting","approval","deferred","recovering","review_paused","queued","running"][status]:"done"};
+      const key=String(createdAt).padStart(16,"0")+":"+id;
+      await store.putEmployeeTask(bot.id,id,live,createdAt,JSON.stringify(task));
+      await store.save(kind,key,{taskId:id,scopeKey:i>=75?"foreign scope":scopeKey});
+      seeded.push(id);if(i<35)active.push(id);
+    }
+    try{
+      for(const actor of [ownerHeaders,readHeaders]){
+        headers=actor;
+        const first=await get(route(aId)+"?view=active"),second=await get(route(aId)+"?view=active&before="+encodeURIComponent(first.nextBefore));
+        assert.equal(first.view,"active");assert.equal(first.tasks.length,30);assert(first.hasMore);assert(!second.hasMore);
+        const ids=[...first.tasks,...second.tasks].map(t=>t.id);
+        assert.deepEqual(ids,[...active].reverse().concat(bId));assert(!ids.includes(aId));
+        const historical=await get(route(aId));assert(!("view" in historical));assert(historical.tasks.some((t:any)=>t.status==="done"));
+      }
+      await employee.updateTask(bId,t=>{t.status="done";});
+      assert(!(await get(route(aId)+"?view=active&limit=1&before="+String(newestAt+100).padStart(16,"0")+":z")).tasks.some((t:any)=>t.id===bId));
+      await employee.updateTask(bId,t=>{t.status="waiting";});
+      assert.deepEqual((await get(route(aId)+"?view=active&limit=1&before="+String(newestAt+500).padStart(16,"0")+":0")).tasks.map((t:any)=>t.id),[bId]);
+    }finally{
+      headers=ownerHeaders;
+      for(const id of seeded){
+        const row=await store.employeeTask(id);
+        await store.remove(kind,String(row!.task.createdAt).padStart(16,"0")+":"+id);
+        await store.run("DELETE FROM employee_tasks WHERE employee=? AND id=?",bot.id,id);
+      }
+    }
+  });
   await t.test("terminal quality is normalized for owner and read-only; approval/caveat details stay private",async()=>{
     for(const quality of [{deliveryQuality:"partial"},{hadApprovedPartial:true},{caveats:["FIXTURE_PRIVATE_CAVEAT"]},{}]){
       await employee.updateTask(aId,task=>{delete task.deliveryQuality;delete task.hadApprovedPartial;delete task.caveats;
@@ -105,9 +161,9 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
   await login("matter-viewer");const readable=await get(route(aId));assert.equal(readable.matterId,whole.matterId);assert(!JSON.stringify(readable).includes(marker));
   const privateRow=readable.tasks.find((x:any)=>x.id===bId);
   assert.equal(privateRow.currentIntentVersion,null);assert(!("partial" in privateRow));assert(!("requirementHistory" in privateRow));
-  await login("matter-outsider");await get(route(aId),404);
+  await login("matter-outsider");await get(route(aId),404);await get(route(aId)+"?view=active",404);
   headers=ownerHeaders;await post(base+"/sharing",{userId:alice.id,access:"revoked"});
-  await login("matter-member");await get(route(aId),404);
+  await login("matter-member");await get(route(aId),404);await get(route(aId)+"?view=active",404);
   headers=ownerHeaders;await employee.updateProfile(p=>{p.experimentalAlignment=false;});
   const off=await get(route(aId));assert(off.tasks.every((x:any)=>x.requirementAlignment===false&&!x.requirementHistory));
   await employee.update(s=>{s.tasks=s.tasks.filter(task=>task.id!==bId);});
