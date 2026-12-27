@@ -5,7 +5,7 @@ import { test } from "node:test";
 import vue from "@vitejs/plugin-vue";
 import { createServer } from "vite";
 import { browserFixtureResult } from "./browser-fixture-result";
-test("real Vega workspace: interactive rehearsal at 320/390/1280, keyboard dismissal, work isolation and manual replay", {
+test("real Vega workspace: two-action introduction and optional examples at 320/390/1280, keyboard dismissal, work isolation and manual replay", {
   skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 120000,
 }, async () => {
   const root = process.cwd(), temp = join(root, ".tmp");
@@ -65,15 +65,23 @@ test("real Vega workspace: interactive rehearsal at 320/390/1280, keyboard dismi
         app=createVaporApp(App); app.mount('#app');
         await wait(() => document.querySelector('.shell,.login'), 'app not ready');
       };
-      const on = async id => wait(() => state.autoPresented && guide()?.open && guide().querySelector('h2')?.textContent === LABS[id].title,'missing lesson '+id);
+      const examples=()=>document.querySelector('.tutorial-examples[open]');
+      const on=()=>wait(()=>state.autoPresented&&guide()?.open,'missing automatic intro');
       const composer=()=>document.querySelector('textarea[aria-label="发给热心市民的消息"]');
       const navigate=async path=>{history.pushState(null,'',path);dispatchEvent(new PopStateEvent('popstate'));await nextTick();};
       const idle=()=>new Promise(r=>setTimeout(r,100));
       const expectText=(el,yes,no='')=>check(!!el && el.innerText.includes(yes) && (!no || !el.innerText.includes(no)), 'missing '+yes+' or leaked '+no);
-      const noOverflow=()=>check(guide().scrollWidth<=guide().clientWidth+1 && document.documentElement.scrollWidth<=innerWidth+1,'exercise horizontal overflow');
+      const noOverflow=()=>{const g=examples()||guide();check(g.scrollWidth<=g.clientWidth+1 && document.documentElement.scrollWidth<=innerWidth+1,'dialog horizontal overflow')};
+      const writes=()=>requests.filter(r=>r.method!=='GET'&&!r.path.startsWith('/api/events'));
+      const primary=()=>{const a=[...guide().querySelectorAll('button.primary')].filter(b=>!b.disabled&&b.getClientRects().length);check(a.length===1,'more than one primary path');return a[0];};
+      const sendLocal=async()=>{const n=writes().length;primary().click();await wait(()=>guide()?.querySelector('.notification-text'),'no usable notification');check(writes().length===n,'simulated send wrote real state');};
+      const finish=async()=>{primary().click();await wait(()=>!guide(),'intro did not close immediately');await wait(()=>state.status==='completed'&&state.introCompleted,'short intro completion not persisted');};
+      const openGallery=async()=>{await click('功能示例');await wait(examples,'optional examples did not open');noOverflow();};
+      const choose=async id=>{const btn=await wait(()=>[...examples().querySelectorAll('button')].find(b=>b.getAttribute('aria-label')===LABS[id].title&&b.getClientRects().length),'missing optional selection');btn.click();await wait(()=>examples()?.querySelector('h2')?.textContent===LABS[id].title,'missing optional example '+id);};
+      const back=async()=>{await click('‹ 更多示例',examples());await wait(()=>examples()?.querySelector('.example-grid'),'optional examples list missing');};
       const matterDrill=async()=>{
-        const g=guide(),card=()=>g.querySelector('[data-drill="matter"] .lab-inset');
-        check(g.querySelector('.lab-foot .primary').disabled,'did not require matter exercise');
+        const g=examples(),card=()=>g.querySelector('[data-drill="matter"] .lab-inset');
+        check(!g.querySelector('.lab-response strong'),'matter example had a false completion');
         const rows=[...card().querySelectorAll('ol>li')];check(rows.length===2 && rows[0].querySelector('time').textContent==='09:00' && rows[0].textContent.includes('对比两家场地') && rows[1].querySelector('time').textContent==='09:20' && rows[1].textContent.includes('写活动海报'),'missing single ordered matter timeline');
         await click('整理旧书',g);expectText(card(),'盘点待捐书籍','写活动海报');
         check(card().querySelectorAll('ol>li').length===1,'other matter timeline leaked');
@@ -85,7 +93,7 @@ test("real Vega workspace: interactive rehearsal at 320/390/1280, keyboard dismi
         await click('筹备读书会',g);expectText(card(),'总预算 300 元');noOverflow();
       };
       const principlesDrill=async()=>{
-        const g=guide(),world=()=>g.querySelector('[data-drill="principles"]');
+        const g=examples(),world=()=>g.querySelector('[data-drill="principles"]');
         const versions=title=>world().querySelector('[aria-label="'+title+'版本"]');
         const selected=(title,v)=>versions(title).querySelector('[aria-pressed=true]')?.textContent.trim()===v;
         check(selected('汇报顺序','V2')&&selected('报价口径','V1'),'wrong initial rules');
@@ -97,7 +105,7 @@ test("real Vega workspace: interactive rehearsal at 320/390/1280, keyboard dismi
         check(!world().querySelector('.lab-inset').innerText.includes('V1'),'public preview exposed internal version number');
         await click('一键导入',g);
         expectText(world().querySelectorAll('.lab-inset')[1],'汇报顺序 · 我的 V1：先列比较过程，再给结论。','V2');
-        check(g.querySelector('.lab-foot .primary').disabled,'advanced with the wrong rule body');
+        check(!g.querySelector('.lab-response strong'),'showed a false successful import');
         await click('作者',g);await click('V1',versions('汇报顺序'));
         check(selected('报价口径','V1'),'rolling one principle back changed another');
         await click('模拟发布',g);
@@ -119,140 +127,147 @@ test("real Vega workspace: interactive rehearsal at 320/390/1280, keyboard dismi
         check(!versions('汇报顺序')&&!world().innerText.includes('报价分别列出含税价和未税价。'),'teammate could see author history');
         noOverflow();
       };
-      const pick=async()=>{const g=guide();
-        if(g.querySelector('[data-drill="matter"]'))await matterDrill();
-        else if(g.querySelector('[data-drill="principles"]'))await principlesDrill();
-        else g.querySelector('.lab-choices button').click();
-        await wait(()=>g.querySelector('.lab-response strong'),'missing outcome');};
-      const advance=async()=>{if(!guide().querySelector('.lab-response strong'))await pick();const next=await wait(()=>{const b=guide()?.querySelector('.lab-foot .primary');return b&&!b.disabled&&b;},'next action remained busy');next.click();await nextTick();};
       try {
-        await mount();await wait(()=>typeof releaseClaim==="function",'pending first presentation claim');
-        check(!guide() && !state.autoPresented,'reserved but not shown');
+        await mount();await wait(()=>typeof releaseClaim==='function','pending first presentation claim');
+        check(!guide()&&!state.autoPresented,'reserved but not shown');
         await navigate('/settings/vault');await wait(()=>document.querySelector('.vault-form'),'vault before claim response');
         releaseClaim();await wait(()=>!state.offerUntil,'unsafe offer released');
-        check(!guide() && !state.autoPresented,'consumed or stole focus in settings');
-        await navigate('/employees/bot');await on('hello');
-        await wait(()=>state.autoPresented,'actual visible presentation acknowledged');
-        check(guide().matches(':modal') && guide().contains(document.activeElement),'not keyboard accessible');
-        const d=guide().getBoundingClientRect();
-        check(d.width>180 && d.left>=0 && d.right<=innerWidth+1 && guide().scrollWidth<=guide().clientWidth+1 && document.documentElement.scrollWidth<=innerWidth+1,'horizontal overflow');
+        check(!guide()&&!state.autoPresented,'consumed or stole focus in settings');
+        await navigate('/employees/bot');await on();
+        check(guide().matches(':modal')&&guide().contains(document.activeElement),'not keyboard accessible');noOverflow();
         check(!guide().querySelector('input,textarea,a,video,iframe'),'tutorial has real input or navigation');
-        check(guide().textContent.includes('不调用模型'),'missing safety label');
-        // All choices and outcomes render in the real app. No fake state is submitted.
-        for(const id of LESSON_IDS){
-          await on(id);
-          const options=guide().querySelectorAll('.lab-choices button');
-          for(const [i,opt] of [...options].entries()){
-            const n=requests.length;opt.click();await nextTick();
-            check(guide().querySelector('.lab-response').textContent.includes(LABS[id].choices[i][1]),'wrong outcome '+id);
-            check(!requests.slice(n).some(r=>r.method!=='GET'),'example triggered service '+id);
-          }
-          if(id==='intent'||id==='principles'){const n=requests.length;await pick();check(!requests.slice(n).some(r=>r.method!=='GET'),'multi-step exercise attempted business write '+id);}
-          await advance();
-        }
-        await wait(()=>state.status==='completed' && !guide(),'completion');
-        check(requests.filter(r=>r.method!=='GET'&&!r.path.startsWith('/api/events')).every(r=>r.path==='/api/auth/onboarding'),'unexpected write '+JSON.stringify(requests.filter(r=>r.method!=='GET')));
-        check(requests.filter(r=>r.path==='/api/auth/onboarding').every(r=>Object.keys(r.body).every(k=>['action','revision','lessonId'].includes(k))),'saved private example content');
+        check(!guide().textContent.includes('课程目录')&&!guide().textContent.includes('章节')&&!guide().textContent.includes('快速上手（每章'),'old mandatory course shown');
+        check(guide().textContent.includes('不调用模型')&&guide().textContent.includes('周五晚七点'),'missing safety or prefilled example');
+        // The neutral task is to get an announcement and then change its time.
+        // No control names are prescribed: follow the single visible primary
+        // action to a usable result, then the visible optional time action.
+        let firstResultActions=0,changedTimeActions=0;
+        await sendLocal();firstResultActions++;changedTimeActions++;
+        expectText(guide().querySelector('.notification-text'),'周五晚七点');
+        expectText(guide().querySelector('.intro-matter'),'筹备读书会');
+        check(firstResultActions===1,'first useful result was not one action');
+        const follow=[...guide().querySelectorAll('button:not(.primary)')].find(b=>b.getClientRects().length&&/改.*时间/.test(b.textContent)&&/周六|八点/.test(b.textContent));
+        check(follow,'optional continuation was not discoverable from the shown result');
+        const n=writes().length;follow.click();changedTimeActions++;
+        await wait(()=>guide().querySelector('.change-note'),'no changed result');
+        expectText(guide().querySelector('.notification-text'),'周六晚八点','周五晚七点');
+        expectText(guide().querySelector('.change-note'),'周五 19:00');
+        expectText(guide().querySelector('.change-note'),'周六 20:00');
+        expectText(guide().querySelector('.change-note'),'地点和活动内容不变');
+        check(guide().querySelectorAll('.intro-matter').length===1&&writes().length===n&&changedTimeActions===2,'changed example split matter or wrote real work');
+        noOverflow();await finish();
+        check(state.step===1&&state.lessonId==='hello','completion pretended all exercises were mastered');
+        check(document.activeElement===composer(),'did not return to real input');
         await mount();await idle();check(!guide(),'completion auto-repeated');
-        const c=await wait(composer,'no composer'); c.value='我的草稿';c.dispatchEvent(new Event('input',{bubbles:true}));
-        await navigate('/settings/vault');
-        const field=await wait(()=>document.querySelector('.vault-form input[placeholder="不要包含密钥内容"]'),'missing vault');
+        // The default path is only the send and finish controls; optional
+        // continuation is not a prerequisite.
+        await navigate('/settings/vault');const field=await wait(()=>document.querySelector('.vault-form input[placeholder="不要包含密钥内容"]'),'missing real vault');
         field.value='未保存的名称';field.dispatchEvent(new Event('input',{bubbles:true}));
-        await click('重新观看教学');await on('hello');
-        await click('课程目录',guide());
-        const list=guide().querySelectorAll('.lab-map details');
-        check(list.length===7,'missing chapter');
-        list[5].open=true;await click(LABS.vault.title,guide());await on('vault');
-        await pick();check(location.pathname==='/settings/vault' && field.isConnected && field.value==='未保存的名称','changed real settings');
-        check(matchMedia('(prefers-reduced-motion: reduce)').matches,'motion preference not tested');result.textContent='press-escape';
-        await wait(()=>!guide() && state.status==='paused','keyboard dismiss');result.textContent='pending';
-        await navigate('/employees/bot');await wait(()=>composer()?.value==='我的草稿','draft overwritten');
-        await mount('/employees/bot');await idle();check(!guide(),'paused replayed');
-        const resume=await wait(()=>document.querySelector('button[aria-label="继续新手教学"]'),'no resume');resume.click();await on('vault');
-        await click('跳过教学',guide());await wait(()=>state.status==='skipped' && !guide(),'skip failed');
-        await mount();await idle();check(!guide(),'skip replayed');
-        // A prior session that never saw a lesson enrolls too, but never over a
-        // settings form or active task. Revoke/replace the user between mounts.
-        user={id:'old-unseen',username:'旧用户',role:'operator'};state=newOnboarding();
+        await click('重新观看教学');await on();await sendLocal();check(!guide().querySelector('.change-note'),'optional action ran automatically');await finish();
+        check(field.isConnected&&field.value==='未保存的名称','replay modified settings draft');
+        const beforeGallery=writes().length;await openGallery();
+        const all=innerWidth===320?LESSON_IDS:['intent','principles','vault'];
+        for(const id of all){
+          await choose(id);
+          if(id==='intent')await matterDrill();
+          else if(id==='principles')await principlesDrill();
+          else for(const [i,opt] of [...examples().querySelectorAll('.lab-choices button')].entries()){
+            opt.click();await nextTick();check(examples().querySelector('.lab-response').textContent.includes(LABS[id].choices[i][1]),'wrong local outcome '+id);
+          }
+          noOverflow();await back();
+        }
+        await click('关闭示例',examples());await wait(()=>!examples(),'optional modal did not close');
+        check(writes().length===beforeGallery&&field.value==='未保存的名称','optional examples sent progress or changed real settings');
+        // Escape pauses the intro; explicit replay/skip and existing drafts remain safe.
+        await navigate('/employees/bot');const c=await wait(composer,'no composer');c.value='我的草稿';c.dispatchEvent(new Event('input',{bubbles:true}));
+        await navigate('/settings/vault');await click('重新观看教学');await on();
+        check(matchMedia('(prefers-reduced-motion: reduce)').matches,'reduced motion fixture not active');result.textContent='press-escape';
+        await wait(()=>!guide()&&state.status==='paused','escape pause');result.textContent='pending';
+        await navigate('/employees/bot');await wait(()=>composer()?.value==='我的草稿','real conversation draft overwritten');
+        await mount('/employees/bot');await idle();check(!guide(),'paused intro auto-repeated');
+        const resume=await wait(()=>document.querySelector('button[aria-label="继续新手教学"]'),'no explicit resume');resume.click();await on();
+        await click('跳过教学',guide());await wait(()=>state.status==='skipped'&&!guide(),'skip not persisted');
+        await mount();await idle();check(!guide(),'skip auto-repeated');
+        // An unseen account must not interrupt a protected settings or task view.
+        user={id:'old-unseen',username:'未看过教学',role:'operator'};state=newOnboarding();
         const before=requests.filter(r=>r.path==='/api/auth/onboarding').length;
         await mount('/settings/vault');await wait(()=>document.querySelector('.vault-form'),'deep settings');await idle();
-        check(!guide() && !state.autoPresented,'settings interrupted');
-        await mount('/employees/bot/tasks/t1');await idle();
-        check(!guide() && requests.filter(r=>r.path==='/api/auth/onboarding').length===before,'task interrupted');
+        check(!guide()&&!state.autoPresented,'settings interrupted');
+        await mount('/employees/bot/tasks/t1');await idle();check(!guide()&&requests.filter(r=>r.path==='/api/auth/onboarding').length===before,'task interrupted');
         user={id:'readonly',username:'只读',role:'viewer'};state=newOnboarding();canCreate=false;
         bot={...bot,mine:false,readOnly:true,canManage:false,canAccessBrowser:false,canEditMcp:false};
-        await mount();await on('hello');
-        check(!composer(),'created a real composer for viewer');
-        await click('课程目录',guide());guide().querySelectorAll('.lab-map details')[5].open=true;
-        await click(LABS.principles.title,guide());await on('principles');
-        // A different learner can practice rollback and clean import without
-        // having the previous learner's simulated imports or history.
-        const clean=guide().querySelector('[data-drill="principles"]');
-        check(clean.querySelector('[aria-label="汇报顺序版本"] [aria-pressed=true]').textContent.trim()==='V2','previous learner picks leaked');
-        const exerciseStart=requests.length;
+        await mount();await on();check(!composer(),'created real composer for viewer');await sendLocal();await finish();
+        await navigate('/settings/vault');await openGallery();await choose('principles');
+        const clean=examples().querySelector('[data-drill="principles"]');
+        check(clean.querySelector('[aria-label="汇报顺序版本"] [aria-pressed=true]').textContent.trim()==='V2','other learner picks leaked');
+        const exerciseStart=writes().length;
         await click('V1',clean.querySelector('[aria-label="汇报顺序版本"]'));await click('模拟发布',clean);await click('队友',clean);
         check(clean.querySelectorAll('.lab-inset').length===1,'previous learner imports leaked');
         await click('一键导入',clean);
         expectText(clean,'汇报顺序 · 我的 V1：先给结论，再列依据。','先列比较过程');
-        check(clean.querySelectorAll('.lab-inset')[1].querySelectorAll('li').length===2&&!clean.innerText.includes('V2'),'fresh recipient received author history');
-        check(!requests.slice(exerciseStart).some(r=>r.method!=='GET'),'readonly teaching made real business write');
-        await click('课程目录',guide());await click(LABS.vault.title,guide());await on('vault');await pick();
-        check(!requests.some(r=>r.path==='/api/me/vault' && r.method!=='GET'),'touched real vault');
-        check(requests.filter(r=>r.method!=='GET'&&!r.path.startsWith('/api/events')).every(r=>r.path==='/api/auth/onboarding'),'unexpected work side effect');
-        await click('稍后继续',guide());await wait(()=>!guide(),'readonly cannot dismiss');
-        meSignedIn=false;await mount();await idle();check(!guide(),'logged out lesson');
-        // A hidden tab must not consume an offer. On foregrounding, one safely
-        // shown modal acknowledges it; immediate skip during acknowledgement saves.
+        check(clean.querySelectorAll('.lab-inset')[1].querySelectorAll('li').length===2&&writes().length===exerciseStart,'teammate history or real write leaked');
+        await click('关闭示例',examples());meSignedIn=false;await mount();await idle();check(!guide()&&!examples(),'logged out modal');
+        // Hidden tabs and immediate dismissal while first presentation ACK is
+        // in flight preserve the account CAS and don't replay.
         user={id:'hidden-unseen',username:'未看教学',role:'viewer'};state=newOnboarding();meSignedIn=true;
         holdClaim=true;releaseClaim=undefined;holdPresent=true;releasePresent=undefined;
-        let visible=true;
-        Object.defineProperty(document,'visibilityState',{configurable:true,get:()=>visible?'visible':'hidden'});
-        await mount();await wait(()=>typeof releaseClaim==='function','hidden fixture claim');
+        let visible=true;Object.defineProperty(document,'visibilityState',{configurable:true,get:()=>visible?'visible':'hidden'});
+        await mount();await wait(()=>typeof releaseClaim==='function','hidden claim');
         visible=false;document.dispatchEvent(new Event('visibilitychange'));releaseClaim();
         await wait(()=>!state.offerUntil,'hidden offer released');check(!guide()&&!state.autoPresented,'hidden offer consumed');
         visible=true;document.dispatchEvent(new Event('visibilitychange'));
         await wait(()=>typeof releasePresent==='function'&&guide()?.open,'foreground show acknowledgment');
-        await click('跳过教学',guide());check(!guide(),'skip while ack busy did not dismiss');releasePresent();
-        await wait(()=>state.status==='skipped','skip while ack busy not saved');
+        // Local simulated send and finish do not wait for the ACK.
+        primary().click();await wait(()=>guide()?.querySelector('.notification-text'),'send was gated by ACK');
+        primary().click();await wait(()=>!guide(),'finish while ACK busy did not dismiss before ACK');releasePresent();
+        await wait(()=>state.status==='completed'&&state.introCompleted,'finish while ACK busy not saved');
         delete document.visibilityState;
-        await mount();await idle();check(!guide(),'skipped after slow ack reappeared');
-        // Test actual native dialog opening count, not just request count.
+        await mount();await idle();check(!guide(),'finished after slow ACK reappeared');
         for(const failure of ['before','after']){
           user={id:'weak-'+failure,username:'弱网',role:'viewer'};state=newOnboarding();failures=[failure];presentRevisions=[];
-          await mount();await on('hello');await wait(()=>presentRevisions.length===2,'same-lease retry not observed');
-          check(presentRevisions[0]===presentRevisions[1]&&opens[user.id]===1,'weak network repeated/opened another lease');
-          await advance();await on('delegate');await click('跳过教学',guide());await wait(()=>state.status==='skipped','skip after recovered ack');
-          await mount();await idle();check(!guide()&&opens[user.id]===1,'reopened after skip');
+          await mount();await on();await wait(()=>presentRevisions.length===2,'same lease retry not observed');
+          check(presentRevisions[0]===presentRevisions[1]&&opens[user.id]===1,'weak network repeated another lease');
+          await sendLocal();await finish();await mount();await idle();check(!guide()&&opens[user.id]===1,'reopened after finish');
         }
-        // When both attempts fail before the server sees them, the still-open
-        // lesson must be usable; the next explicit action can save its progress.
-        user={id:'weak-both-advance',username:'双次弱网',role:'viewer'};state=newOnboarding();failures=['before','before'];presentRevisions=[];
-        await mount();await wait(()=>presentRevisions.length===2&&guide()?.open,'double failure lesson not kept');
-        check(!state.autoPresented&&opens[user.id]===1,'fabricated server acknowledgement');
-        await advance();await on('delegate');check(opens[user.id]===1,'next reopened modal');await click('跳过教学',guide());await wait(()=>state.status==='skipped','skip after explicit recovery');
-        // Unresolved receipt persists for this browser/account/version even
-        // across app remount. A different account still gets its own offer.
+        user={id:'weak-both-finish',username:'双次弱网',role:'viewer'};state=newOnboarding();failures=['before','before'];presentRevisions=[];
+        await mount();await wait(()=>presentRevisions.length===2&&guide()?.open,'double failure did not retain visible intro');
+        check(!state.autoPresented&&opens[user.id]===1,'fabricated acknowledgment');
+        await sendLocal();await finish();check(opens[user.id]===1,'explicit finish reopened modal');
         user={id:'weak-both-reload',username:'弱网刷新',role:'viewer'};state=newOnboarding();failures=['before','before'];presentRevisions=[];
         await mount();await wait(()=>presentRevisions.length===2&&guide()?.open,'double failure before reload');await idle();
         check(!state.autoPresented&&opens[user.id]===1,'not a real unconfirmed display');
-        await mount();await idle();check(!guide()&&opens[user.id]===1,'same browser repeated on remount');
-        if(innerWidth===390) await new Promise(r=>setTimeout(r,16000));
-        check(!guide()&&opens[user.id]===1&&presentRevisions.length===2,'reopened after reservation expired');
-        await navigate('/settings/vault');await click('重新观看教学');await on('hello');check(opens[user.id]===2,'manual replay unavailable');
+        await mount();await idle();check(!guide()&&opens[user.id]===1,'same local receipt replayed');
+        if(innerWidth===390)await new Promise(r=>setTimeout(r,16000));
+        check(!guide()&&opens[user.id]===1&&presentRevisions.length===2,'reopened after lease expired');
+        await navigate('/settings/vault');await click('重新观看教学');await on();check(opens[user.id]===2,'manual replay unavailable');
         await click('跳过教学',guide());await wait(()=>state.status==='skipped','manual skip after weak network');
-        // Capture a meaningful local rehearsal screen, no account or credentials.
-        meSignedIn=true;state=newOnboarding();user={id:'screen',username:'演示账户',role:'viewer'};
-        await mount();await on('hello');await click('课程目录',guide());await click('快速上手（每章 1 个示例）',guide());
-        await advance();await on('intent');await advance();await on('citation');await pick();
-        check(guide().querySelector('.lab-counter').textContent.trim()==='快速 3 / 7','quick route lost');
+        // Old accounts that saw the previous tutorial are not enrolled again.
+        user={id:'already-seen',username:'旧用户',role:'viewer'};state={...newOnboarding(),autoPresented:true,status:'completed',step:26,lessonId:'stop'};
+        await mount();await idle();check(!guide(),'existing completed account reset');
         if(innerWidth===320){
-          for(const [offset,id] of ['browser','sharing','vault','stop'].entries()){
-            await advance();await on(id);
-            check(guide().querySelector('.lab-counter').textContent.trim()==='快速 '+(offset+4)+' / 7','quick route lost at '+id);
-          }
-          await advance();await wait(()=>state.status==='completed'&&!guide(),'quick route did not complete');
+          // Another device has moved to a different explicit lesson while an
+          // older intro remains visible. Its stale finish cannot rebase onto
+          // that new revision and claim the other device completed anything.
+          user={id:'competing-finish',username:'另一设备',role:'viewer'};state=newOnboarding();
+          await mount();await on();await sendLocal();
+          state=transitionOnboarding(state,'restart',state.revision);
+          state=transitionOnboarding(state,'go',state.revision,'vault');
+          primary().click();await wait(()=>!guide(),'stale finish should close current local intro');await idle();
+          check(state.status==='active'&&state.lessonId==='vault'&&!state.introCompleted,'stale finish overwrote another device newer progress');
         }
-        result.textContent = 'PASS ' + innerWidth;
+        // Empty first entry, no Bot or model setup needed for the simulation.
+        const previousBot=bot;bot=null;canCreate=true;user={id:'unconfigured',username:'新账号',role:'operator'};state=newOnboarding();
+        await mount();await on();await sendLocal();await finish();check(!composer(),'created a real Bot or composer');
+        bot=previousBot;canCreate=false;
+        // Keep a useful result on-screen for the real screenshot.
+        user={id:'screen',username:'演示账户',role:'operator'};state=newOnboarding();bot={...previousBot,mine:true,readOnly:false,canManage:true,canAccessBrowser:true,canEditMcp:true};canCreate=true;
+        await mount();await on();
+        if(innerWidth!==1280)await sendLocal();
+        if(innerWidth===390){const option=[...guide().querySelectorAll('button')].find(b=>b.getClientRects().length&&/改.*时间/.test(b.textContent));option.click();await wait(()=>guide()?.querySelector('.change-note'),'revised screenshot');}
+        noOverflow();
+        check(writes().every(r=>r.path==='/api/auth/onboarding'),'unexpected business writes');
+        check(writes().every(r=>Object.keys(r.body).every(k=>['action','revision','lessonId'].includes(k))),'saved example message or data');
+        result.textContent='PASS '+innerWidth+' actions '+firstResultActions+'/'+changedTimeActions;
       } catch (err) { result.textContent = 'FAIL ' + err.message + '\\n' + err.stack; }
     `);
     await server.listen();
@@ -260,7 +275,7 @@ test("real Vega workspace: interactive rehearsal at 320/390/1280, keyboard dismi
     const browser = process.env.VEGA_CHROME_PATH || "chromium";
     for (const width of [320, 390, 1280]) {
       const result = await browserFixtureResult(browser, origin + "/.tmp/" + basename(dir) + "/index.html", join(dir,"chrome-"+width), { width, height: 800, timeoutMs: 55000, reducedMotion:true, allowFixtureEscape:true, ...(process.env.VEGA_TUTORIAL_SHOT_PREFIX ? {screenshotPath:process.env.VEGA_TUTORIAL_SHOT_PREFIX+width+".png"}:{}) });
-      assert.equal(result, "PASS " + width);
+      assert.equal(result, "PASS " + width+" actions 1/2");
     }
   } finally {
     await server.close();

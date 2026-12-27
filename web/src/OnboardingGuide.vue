@@ -1,91 +1,51 @@
 <script setup vapor>
-import { computed, onMounted, onBeforeUnmount, ref, watch, nextTick } from "vue";
-import { LESSONS } from "../../shared/onboarding";
+import {computed,onMounted,onBeforeUnmount,ref,nextTick} from "vue";
+import {LESSONS} from "../../shared/onboarding";
 import TutorialMatter from "./TutorialMatter.vue";
 import TutorialPrinciples from "./TutorialPrinciples.vue";
-import { CHAPTERS, LABS, demoOutcome } from "./tutorial-demo";
-const props = defineProps({state:{type:Object,required:true},busy:Boolean,canOpen:{type:Function,default:()=>true}});
-const emit = defineEmits(["action","presentation"]);
-const coreRoute = ["hello","intent","citation","browser","sharing","vault","stop"];
-const quick = ref(false);
-const dialog = ref(null), heading = ref(null), map = ref(false), selection = ref(-1);
-const zone = computed(() => Math.max(0,LESSONS.findIndex(row => row.includes(props.state.lessonId))));
-const local = computed(() => LESSONS[zone.value].indexOf(props.state.lessonId));
-const scene = computed(() => LABS[props.state.lessonId] || LABS.hello);
-const outcome = computed(() => demoOutcome(props.state.lessonId,selection.value));
-const lastLesson = computed(() => zone.value === LESSONS.length-1 && local.value === LESSONS[zone.value].length-1);
-watch(() => props.state.lessonId, async () => {
-  selection.value=-1; map.value=false; await nextTick();
-  heading.value?.focus({preventScroll:true}); if (dialog.value) dialog.value.scrollTop=0;
-});
-const trigger = typeof document !== "undefined" ? document.activeElement : null;
-let paintFrame=0;
-onMounted(() => {
-  if(!props.canOpen() || !dialog.value) {emit("presentation",false);return;}
-  try {dialog.value.showModal();heading.value?.focus({preventScroll:true});}
-  catch {emit("presentation",false);return;}
-  // First paint opportunity, then confirm the modal is still visible. Hidden
-  // tabs, removed dialogs and failed showModal calls never consume the offer.
-  paintFrame=requestAnimationFrame(()=>{paintFrame=requestAnimationFrame(()=>{
-    emit("presentation",!!dialog.value?.open && document.visibilityState==="visible");
-  });});
-});
-onBeforeUnmount(() => { cancelAnimationFrame(paintFrame);dialog.value?.close(); if(trigger?.isConnected) trigger.focus?.({preventScroll:true}); });
-function move(direction) {
-  const next=zone.value+(direction==="next"?1:-1);
-  if(quick.value && coreRoute[next]) emit("action","go",coreRoute[next]); else emit("action", direction);
-}
-function toggleRoute() {
-  quick.value=!quick.value;
-  if(quick.value) destination(coreRoute[zone.value]);
-}
-function destination(id) {
-  map.value=false;
-  if (props.state.lessonId!==id) emit("action","go",id);
-}
+import {CHAPTERS,LABS,demoOutcome} from "./tutorial-demo";
+const emit=defineEmits(["close"]);
+const dialog=ref(null),heading=ref(null),id=ref(""),selection=ref(-1);
+const scene=computed(()=>id.value?LABS[id.value]:null);
+const outcome=computed(()=>demoOutcome(id.value,selection.value));
+const trigger=typeof document!=="undefined"?document.activeElement:null;
+onMounted(()=>{try{dialog.value.showModal();heading.value?.focus({preventScroll:true});}catch{emit("close");}});
+onBeforeUnmount(()=>{dialog.value?.close();if(trigger?.isConnected)trigger.focus?.({preventScroll:true});});
+function choose(value){id.value=value;selection.value=-1;void nextTick().then(()=>{heading.value?.focus({preventScroll:true});if(dialog.value)dialog.value.scrollTop=0;});}
 </script>
 <template>
-  <dialog ref="dialog" class="onboarding-guide" aria-labelledby="lab-head" @cancel.prevent="emit('action','pause')" @keydown.stop>
-    <header class="lab-top">
-      <span class="lab-brand">✦ 星舟练习室</span>
-      <div class="guide-dismiss">
-        <button type="button" class="ghost" @click="emit('action','pause')">稍后继续</button>
-        <button type="button" class="ghost" @click="emit('action','skip')">跳过教学</button>
-      </div>
-    </header>
-    <div class="lab-body">
-      <div class="lab-eyebrow"><span>演练模式</span> 不调用模型 · 不改真实数据</div>
-      <div class="lab-heading"><span class="lab-chapter">第 {{ zone+1 }} / {{ LESSONS.length }} 章 · {{ CHAPTERS[zone][0] }}</span>
-        <button type="button" class="ghost sm" :aria-expanded="map" @click="map=!map">课程目录</button></div>
-      <nav v-if="map" class="lab-map" aria-label="选择示例">
-        <button class="route-mode" type="button" :aria-pressed="quick" :disabled="busy" @click="toggleRoute">{{ quick?'切换完整练习（26 个示例）':'快速上手（每章 1 个示例）' }}</button>
-        <details v-for="(row,c) in LESSONS" :key="row[0]" :open="zone===c">
-          <summary>{{ c+1 }}. {{ CHAPTERS[c][0] }} <small>{{ row.length }} 个示例</small></summary>
-          <button v-for="id in row" :key="id" type="button" :disabled="busy" :aria-current="id===state.lessonId?'step':undefined" @click="quick=false;destination(id)">{{ LABS[id].title }}</button>
-        </details>
-      </nav>
-      <h2 id="lab-head" ref="heading" tabindex="-1">{{ scene.title }}</h2>
-      <p class="lab-story">{{ scene.scene }}</p>
-      <section class="lab-world" aria-label="练习场景">
-        <div class="lab-scene-head"><span>◈ 场景卡</span><small>读书会 · 虚构示例</small></div>
-        <p>{{ scene.before }}</p>
-        <TutorialMatter v-if="state.lessonId==='intent'" @solved="selection=0" />
-        <TutorialPrinciples v-else-if="state.lessonId==='principles'" @solved="selection=0" />
-        <div v-else class="lab-choices"><button v-for="(option,i) in scene.choices" :key="state.lessonId+':'+i" :aria-pressed="selection===i" type="button" @click="selection=i">{{ option[0] }}</button></div>
-        <div class="lab-response" aria-live="polite"><template v-if="outcome"><strong>示例结果</strong><p>{{ outcome }}</p></template><span v-else>{{ state.lessonId==='intent' || state.lessonId==='principles' ? '完成上面的练习即可继续。' : '点一个操作，看结果怎么变。' }}</span></div>
+ <dialog ref="dialog" class="tutorial-examples" aria-labelledby="lab-head" @cancel.prevent="emit('close')" @keydown.stop>
+  <header class="lab-top"><span class="lab-brand">功能示例</span><button type="button" class="ghost" @click="emit('close')">关闭示例</button></header>
+  <div class="lab-body">
+   <div class="lab-eyebrow"><span>模拟练习</span> 不调用模型 · 不改真实数据</div>
+   <template v-if="!scene">
+    <h2 id="lab-head" ref="heading" tabindex="-1">需要什么，就试什么</h2>
+    <p class="lab-story">不必按顺序学。选一个想了解的功能，随时退出。</p>
+    <div class="example-grid" aria-label="独立功能示例">
+      <section v-for="(row,i) in LESSONS" :key="row[0]" class="example-group">
+        <h3>{{CHAPTERS[i][0]}}</h3>
+        <button v-for="key in row" :key="key" type="button" :aria-label="LABS[key].title" @click="choose(key)">{{LABS[key].title}} <span aria-hidden="true">›</span></button>
       </section>
-      <p v-if="state.step===1" class="lab-tip">可按顺序练习，或从课程目录选「快速上手」。设置里随时可以重看。</p>
     </div>
-    <footer class="lab-foot">
-      <span class="lab-counter">{{ quick ? "快速 " + (zone+1) + " / 7" : "本章 " + (local+1) + " / " + LESSONS[zone].length }}</span>
-      <button v-if="state.step>1" type="button" class="ghost sm" :disabled="busy" @click="move('back')">上一步</button>
-      <button type="button" class="primary sm" :disabled="busy || !outcome" @click="move('next')">{{ lastLesson?'完成教学':quick || local===LESSONS[zone].length-1?'进入下一章':'下一步' }}</button>
-    </footer>
-  </dialog>
+   </template>
+   <template v-else>
+    <button type="button" class="ghost example-back" @click="choose('')">‹ 更多示例</button>
+    <h2 id="lab-head" ref="heading" tabindex="-1">{{scene.title}}</h2>
+    <p class="lab-story">{{scene.scene}}</p>
+    <section class="lab-world" aria-label="练习场景">
+      <p>{{scene.before}}</p>
+      <TutorialMatter v-if="id==='intent'" @solved="selection=0"/>
+      <TutorialPrinciples v-else-if="id==='principles'" @solved="selection=0"/>
+      <div v-else class="lab-choices"><button v-for="(option,i) in scene.choices" :key="id+':'+i" :aria-pressed="selection===i" type="button" @click="selection=i">{{option[0]}}</button></div>
+      <div class="lab-response" aria-live="polite"><template v-if="outcome"><strong>示例结果</strong><p>{{outcome}}</p></template><span v-else>点上面的示例，看结果怎么变。</span></div>
+    </section>
+   </template>
+  </div>
+ </dialog>
 </template>
 <style scoped>
-.onboarding-guide{color:var(--text);background:var(--surface);padding:0;box-sizing:border-box;width:min(36rem,calc(100vw - 24px));max-width:100%;max-height:calc(100dvh - 24px);border:1px solid var(--border);border-radius:18px;margin:auto;overflow:auto;overscroll-behavior:contain;box-shadow:0 12px 56px #12203b35}
-.onboarding-guide::backdrop{background:#121c2e66}
+.tutorial-examples{color:var(--text);background:var(--surface);padding:0;box-sizing:border-box;width:min(36rem,calc(100vw - 24px));max-width:100%;max-height:calc(100dvh - 24px);border:1px solid var(--border);border-radius:18px;margin:auto;overflow:auto;overscroll-behavior:contain;box-shadow:0 12px 56px #12203b35}
+.tutorial-examples::backdrop{background:#121c2e66}
 .lab-top,.lab-heading,.lab-scene-head,.lab-foot,.guide-dismiss{display:flex;align-items:center;gap:8px;justify-content:space-between}
 .lab-top,.lab-foot{padding:9px 18px;border-bottom:1px solid var(--border)}.lab-brand{font-weight:700;white-space:nowrap}.guide-dismiss{gap:0}.guide-dismiss button{padding:4px 8px;min-height:40px;font-size:12px}
 .lab-body{padding:17px 20px 12px}.lab-eyebrow,.lab-tip,.lab-counter,.lab-scene-head small,.lab-map small{font-size:12px;color:var(--text-2)}.lab-eyebrow span,.lab-chapter{color:var(--accent-text,var(--accent));font-weight:650}.lab-eyebrow span{padding:3px 6px;background:var(--accent-soft,var(--hover));border-radius:5px}.lab-heading{margin-top:14px}.lab-chapter{font-size:13px}.lab-body h2{font-size:22px;line-height:1.3;margin:12px 0 4px;overflow-wrap:anywhere}.lab-story,.lab-world p{line-height:1.55;font-size:14px;margin:4px 0 12px}
@@ -106,4 +66,11 @@ function destination(id) {
 .lab-world :deep(.lab-timeline li){position:relative;margin:8px 0;line-height:1.45}
 .lab-world :deep(.lab-timeline li::before){content:"";position:absolute;left:-17px;top:.48em;border-radius:50%;width:8px;height:8px;background:var(--accent);box-shadow:0 0 0 2px var(--surface)}
 .lab-world :deep(.lab-timeline time),.lab-world :deep(.lab-example small){color:var(--text-2)}
+
+.lab-body h2[tabindex="-1"]:focus{outline:none}
+.example-grid{display:grid;gap:12px}
+.example-group{display:grid;gap:5px;min-width:0}
+.example-group h3{font-size:13px;color:var(--muted);margin:8px 0 2px}
+.example-group button{width:100%;min-height:42px;text-align:left;justify-content:space-between;white-space:normal;overflow-wrap:anywhere;padding:9px 12px;background:var(--surface-2);border-color:var(--border)}
+.example-back{min-height:40px;white-space:normal}
 </style>
