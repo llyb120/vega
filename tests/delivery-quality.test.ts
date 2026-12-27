@@ -220,7 +220,8 @@ test("a deterministic host refusal exposes only the unaccepted draft and never a
   assert.equal(message.deliveryQuality,undefined);
   assert.equal(message.conclusion,undefined);
   assert.equal(message.tasks?.[0]?.status,detail.status);
-  assert.match(message.text!,/缺口|尚未交付|待核查/);
+  assert.match(message.text!,/现有材料不足/);
+  assert.equal(message.deliveryVersion,undefined);
   assert(!message.text!.includes(lead));
   assert.equal(deliveryView(detail).lead,"");
   assert.equal(taskExportMarkdown(detail),"");
@@ -510,7 +511,8 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
   const chrome = process.env.VEGA_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
   const args = ["--headless=new", "--no-first-run", "--disable-gpu", "--window-size=1450,1050",
     "--user-data-dir=" + join(dir, "profile"), "--virtual-time-budget=6000"];
-  const run = (mode: string) => promisify(execFile)(chrome, [...args, mode, url], { encoding: "utf8", windowsHide: true, timeout: 25000 });
+  // --dump-dom includes Vite's injected stylesheet text; this fixture can exceed Node's default 1 MiB pipe.
+  const run = (mode: string) => promisify(execFile)(chrome, [...args, mode, url], { encoding: "utf8", windowsHide: true, timeout: 25000, maxBuffer: 4 * 1024 * 1024 });
   const { stdout } = await run("--dump-dom");
   if (process.env.VEGA_DELIVERY_SCREENSHOT) await run("--screenshot=" + process.env.VEGA_DELIVERY_SCREENSHOT);
   const encoded = stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1] || "{}";

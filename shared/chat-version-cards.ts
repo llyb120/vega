@@ -1,5 +1,5 @@
 import {
-  deliveryVersionFamilyKey, deliveryVersionTaskId, entriesFromMessage, foldDeliveryVersionMessages,
+  deliveryVersionFamilyKey, deliveryVersionTaskId, entriesFromMessage,
   hasValidDeliveryVersion, isFinalDeliveryVersionStatus, formatDeliveryVersionHeading, type FoldDeliveryVersionOptions,
   type DeliveryVersionRef,
 } from "./delivery-version-history";
@@ -71,6 +71,21 @@ export function finalChatNoticeBody(text:string, version?:DeliveryVersionRef):st
   return text;
 }
 
+// A persisted draft exists for recovery and inspection, not for implicit publication.
+const privateStatus=(status:unknown)=>["reviewing","gaps","draft","unavailable"].includes(String(status));
+function privateDraft(row:Row):boolean{
+  if(chatVersionKind(row)!=="delivery")return false;
+  const published=row.delivery||row.archiveRow?.delivery;
+  if(published && (Number.isSafeInteger(row.decisionSeq)||row.interimVersion||
+      ["waiting","approval"].includes((row.tasks??row.archiveRow?.versionPeer?.tasks)?.[0]?.status)))return false;
+  const v=row.deliveryVersion;
+  // Legacy settled history can inherit the task's final status without ever being a final notice.
+  if(row.interimVersion)return false;
+  return privateStatus(v?.status) ||
+    (!published && !!row.deliveryVersionSettled && !!(row.progress||row.archiveRow?.versionPeer?.progress)) ||
+    (!v && !!row.deliveryVersionHistory?.length && row.deliveryVersionHistory.every((e:Row)=>privateStatus(e.status)));
+}
+
 function chatEntry(row: Row): ChatVersionEntry[] {
   const kind = chatVersionKind(row), seq = row.seq ?? row.archiveRow?.seq;
   if (kind === "requirement") {
@@ -78,7 +93,8 @@ function chatEntry(row: Row): ChatVersionEntry[] {
     return [{id:v.id, number:v.number, kind, text:String(v.text || row.text || ""), seq, at:row.updatedAt || row.at,media:mediaOf(row)}];
   }
   if (kind === "delivery") {
-    let entries = entriesFromMessage(row);
+    if(privateDraft(row))return [];
+    let entries = entriesFromMessage(row).filter(e=>!privateStatus(e.status)||e.id===row.deliveryVersion?.id);
     // An in-place host settlement can still carry its old history array on
     // a cached row. The direct terminal notice is the immutable publication,
     // not the earlier same-ID history entry.
@@ -182,11 +198,9 @@ function later(a:Row,b:Row) {
  * another page to choose the same single latest slot. A peer manifest provides
  * immutable historical version links without substituting a newer report body.
  */
-export function foldChatVersionCards<T extends Row>(messages: readonly T[], options: FoldDeliveryVersionOptions = {}): T[] {
-  // Retain the existing live-review projection but build families from the raw
-  // notices, not the old earliest-slot draft/final folding.
-  const reviewing=foldDeliveryVersionMessages<Row>([],options).filter(m=>m.liveKey);
-  const raw:Row[]=withLegacyVersionAliases([...messages,...reviewing]);
+export function foldChatVersionCards<T extends Row>(messages: readonly T[], _options: FoldDeliveryVersionOptions = {}): T[] {
+  // A task-list snapshot is not a chat publication. Use only real notices.
+  const raw:Row[]=withLegacyVersionAliases(messages);
   const buckets=new Map<string,{rows:Row[];anchor:Row;entries:ChatVersionEntry[];seqs:Set<number>;rawAnchor?:Row}>();
   for(const row of raw){
     const key=chatVersionKey(row);
@@ -197,14 +211,14 @@ export function foldChatVersionCards<T extends Row>(messages: readonly T[], opti
     // Peers have no arbitrary fields and no cross-room identities.
     const peers=Array.isArray(row.chatVersionPeers) ? row.chatVersionPeers.map((p:Row)=>({...p,...(scope&&{versionScope:scope})})) : [];
     for(const source of [...peers,row]){
-      if(chatVersionKey(source)!==key)continue;
+      if(!source || chatVersionKey(source)!==key)continue;
       if(Number.isSafeInteger(seqOf(source))&&seqOf(source)>0) bucket.seqs.add(seqOf(source));
       bucket.entries=mergeEntries(bucket.entries,chatEntry(source));
       if(later(source,bucket.anchor))bucket.anchor=source;
       if(chatVersionKind(source)==="delivery") {
         // Manifest-only records are previously published versions of this
         // exact host lineage. Full body and assets are loaded by immutable ID.
-        for(const v of source.chatVersionManifest||[])if(hasValidDeliveryVersion(v)&&
+        for(const v of (privateDraft(source)?[]:source.chatVersionManifest)||[])if(hasValidDeliveryVersion(v)&&
           v.revisionFamily===source.deliveryVersion?.revisionFamily && v.revisionFamily &&
           (v.deliverableId||"default")===(source.deliveryVersion?.deliverableId||"default") &&
           isFinalDeliveryVersionStatus(v.status)&&v.number<=Math.max(...chatEntry(source).map(e=>e.number))){
@@ -215,7 +229,7 @@ export function foldChatVersionCards<T extends Row>(messages: readonly T[], opti
     buckets.set(key,bucket);
   }
   const replacements=new Map<Row,Row>();
-  const removed=new Set<Row>();
+  const removed=new Set<Row>(raw.filter(privateDraft));
   const virtual:Row[]=[];
   for(const [key,bucket] of buckets){
     if(!bucket.entries.length)continue;
@@ -229,7 +243,7 @@ export function foldChatVersionCards<T extends Row>(messages: readonly T[], opti
     const actualLatest=chatEntry(base).some(e=>e.id===latest.id&&
       (!isFinalDeliveryVersionStatus(latest.status)||isFinalDeliveryVersionStatus(e.status)));
     const archive=bucket.rows[0].archiveRow;
-    if(bucket.rows.length===1&&loaded&&actualLatest&&bucket.entries.length===1&&latest.kind==="delivery"&&isFinalDeliveryVersionStatus(latest.status))continue;
+    if(bucket.rows.length===1&&loaded&&actualLatest&&bucket.entries.length===1&&!base.deliveryVersionHistory?.some((v:Row)=>privateStatus(v.status))&&latest.kind==="delivery"&&isFinalDeliveryVersionStatus(latest.status))continue;
     // A host in-place upsert keeps the original sequence and time even when
     // a later revision is published after a new user message. Move only the
     // displayed card, never a raw row/cursor, and only with a confirmed
