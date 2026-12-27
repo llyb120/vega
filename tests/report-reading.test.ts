@@ -59,3 +59,83 @@ test('one underlying receipt, distinct locators and grades have separate numbers
  const html=buildResultHtmlDocument({markdown:d.text,reading:staticView});
  assert.match(html,new RegExp('id="vega-ref-'+y.n+'"[^>]*><b>报告原句：</b>'+lines[1]+'<br>出处类型：采集返回'));
 });
+
+import {plainReportStatementUnits} from '../web/src/markdown.js';
+import {captureFrozenAppendix,captureFreshFrozenAppendix,frozenVersionDocument,readFrozenVersion,matchesAcceptedPublication} from '../web/src/version-export.js';
+import {sqliteText,sqliteDetail,sqliteVersion,sqliteClaims} from './chat-export-reading-fixture.js';
+test('frozen legacy top-level numbered conclusions and labeled nested source notes get their own precise marks',()=>{
+ const v=view(sqliteDetail);assert.ok(v);assert.equal(v.items.length,3);
+ const [a,b,c]=sqliteClaims;
+ assert.equal(v.items[0].surface,'legacy_list_item');assert.equal(v.items[0].note.kind,'原始记录');
+ assert.equal(v.items[1].note.kind,'采集返回');assert.ok(v.items[2].gap);
+ assert.ok(!plainReportStatementUnits(sqliteText).has(sqliteText.indexOf(a)),'server default indexing expanded');
+ const html=renderMarkdown(sqliteText,{report:true,readingMarks:v.marks}).html;
+ assert.match(html,/SQLITE_BUSY）。<button[^>]+>\[1\]<\/button><ul>/);
+ assert.match(html,/保存点。<button[^>]+>\[2\]<\/button><ul>/);
+ assert.ok(!/原文短引[^<]+<button/.test(html));
+ const exported=buildResultHtmlDocument(frozenVersionDocument(sqliteDetail,sqliteVersion));
+ assert.match(exported,/SQLITE_BUSY）。<sup><a href="#vega-ref-1">\[1\]/);
+ assert.match(exported,/id="vega-ref-2"[^>]*><b>报告原句：<\/b>[^<]*<br>出处类型：采集返回/);
+ assert.ok(!exported.includes('/proof?')&&!exported.includes(sqliteVersion.hostAcceptance.facts[0].proofRef!));
+});
+test('only complete visible unique legacy items; refuse mixed, partial, repeated, nested, continuation or ambiguous claims',()=>{
+ const a=sqliteClaims[0];
+ for(const text of [
+  '1. `'+a+'`',
+  '1. **'+a+'**',
+  '1. '+a+' [不同来源](https://example.org)',
+  '1. 不支持：'+a,
+  '- [x] '+a,
+  '1. 父项\n  - '+a,
+  '1. '+a+'\n   然而，以上不成立。',
+  '1. '+a+'\n  - 反例：以上不成立。',
+  '1. '+a+'\n  - 原文短引：“某句”\n      换行延续',
+  '1. '+a+'\n\n  延续内容',
+  '1. '+a+'\n\n'+a,
+  '```md\n1. '+a+'\n```',
+  '<!--\n1. '+a+'\n-->',
+  '> 1. '+a
+ ]) {
+  const report={...sqliteDetail,text};
+  assert.ok(!view(report)?.items.some((i:any)=>i.note),text);
+ }
+ for(const text of ['- '+a,'1) '+a+'\r\n\r\n## 下节']){
+  assert.ok(view({...sqliteDetail,text})?.items.find((x:any)=>x.text===a&&x.note));
+ }
+ assert.equal(view({...sqliteDetail,hostRequirementClaims:[],hostRequirementSources:[],text:'1. '+a+'\n  - 来源：https://example.org'}),undefined);
+ const sidecar={...sqliteDetail,hostRequirementClaims:[],hostRequirementAssertions:{items:[{factId:'fact0',claimId:'a-'+'4'.repeat(64),text:a,surface:'line',citationState:'native_observation',proofRef:sqliteVersion.hostAcceptance.facts[0].proofRef}],omitted:0}};
+ assert.equal(view(sidecar),undefined,'structured surface was reinterpreted');
+});
+test('static model uses immutable snapshot, preserves separately visible validation/limits without re-indexing, and refuses mismatched identity',async()=>{
+ const task={id:'sqlite-task',status:'done',summary:'概述',deliverable:'报告正文本来如此。',completion:'单独留存的检查结果。',result:'报告正文本来如此。\n\n---\n\n**验证证据**\n\n单独留存的检查结果。',deliveryQuality:'partial',deliveryCaveats:['当前环境不能复测。'],hostAcceptance:sqliteVersion.hostAcceptance,deliveryVersions:[sqliteVersion]};
+ assert.equal(matchesAcceptedPublication(task,sqliteVersion),true);
+ assert.equal(matchesAcceptedPublication({...task,deliveryVersions:[{...sqliteVersion,id:'wrong'}]},sqliteVersion),false);
+ assert.equal(matchesAcceptedPublication({...task,deliveryVersions:[sqliteVersion,{...sqliteVersion,id:'other'}]},sqliteVersion),false);
+ const appendix=captureFrozenAppendix(task,sqliteVersion);
+ assert.ok(appendix);assert.equal(appendix.validation,task.completion);
+ const doc=frozenVersionDocument(sqliteDetail,sqliteVersion,appendix);
+ assert.equal(doc.markdown,sqliteText);assert.ok(doc.appendix.includes(task.completion));assert.ok(doc.reading?.sources.length);
+ const html=buildResultHtmlDocument(doc);assert.match(html,/aria-label="交付补充说明"/);assert.match(html,/schema.txt/);assert.match(html,/单独留存的检查结果/);
+ assert.equal(captureFrozenAppendix({...task,hostAcceptance:{digest:'changed'}},sqliteVersion),undefined);
+ const unlinked=frozenVersionDocument({...sqliteDetail,hostRequirementClaims:[],hostRequirementSources:[]},sqliteVersion);
+ assert.equal(unlinked.reading,undefined);assert.ok(unlinked.referenceNotice?.includes('未留存'));
+ const stale={...sqliteVersion,hostAcceptance:{digest:'wrong'}};
+ await assert.rejects(readFrozenVersion(async()=>sqliteDetail,'/fixture',stale,new AbortController().signal),/已变化/);
+ await assert.rejects(readFrozenVersion(async()=>({...sqliteDetail,id:'wrong'}),'/fixture',sqliteVersion,new AbortController().signal),/已变化/);
+});
+
+test('fresh compact-task appendix is exact current accepted scope and explicit completion, never a live-body reconstruction',()=>{
+ const scope={employeeId:'bot',taskId:'t',groupId:'group-a'};
+ const t={id:'t',employeeId:'bot',group:{groupId:'group-a'},status:'done',hostAcceptance:sqliteVersion.hostAcceptance,deliveryVersions:[sqliteVersion],
+   completion:'独立保存的复查。',result:'本版内容\n\n---\n\n**验证证据**\n\n另一个报告的内容',caveats:['未做真实复测。']};
+ const appendix=captureFreshFrozenAppendix(t,sqliteVersion,scope);
+ assert.deepEqual(appendix,{validation:'独立保存的复查。',partial:true,caveats:['未做真实复测。']});
+ assert.equal(captureFreshFrozenAppendix({...t,completion:undefined},sqliteVersion,scope)?.validation,'');
+ assert.equal(captureFreshFrozenAppendix({...t,id:'wrong'},sqliteVersion,scope),undefined);
+ assert.equal(captureFreshFrozenAppendix({...t,employeeId:'other'},sqliteVersion,scope),undefined);
+ assert.equal(captureFreshFrozenAppendix({...t,group:{groupId:'other'}},sqliteVersion,scope),undefined);
+ assert.equal(captureFreshFrozenAppendix({...t,hostAcceptance:{digest:'changed'}},sqliteVersion,scope),undefined);
+ assert.equal(captureFreshFrozenAppendix({...t,reportOmitted:true},sqliteVersion,scope),undefined);
+ assert.equal(captureFreshFrozenAppendix({...t,deliveryVersions:[sqliteVersion,{...sqliteVersion,id:'second'}]},sqliteVersion,scope),undefined);
+ assert.deepEqual(captureFreshFrozenAppendix({...t,employeeId:undefined,group:undefined},sqliteVersion,scope),appendix); // valid authorized shared projection
+});

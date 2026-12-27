@@ -372,7 +372,7 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
         let loaded;
         const load = async id => loaded = await (await fetch("/fixture-report.json")).json();
         render(chart, ChatMessage, {
-          message: chartMessage, name: "小周", employeeId: "member",
+          message: chartMessage, name: "小周", employeeId: ${JSON.stringify(chart.detail.employeeId)},
           taskById: { [chartMessage.tasks[0].id]: ${JSON.stringify(card)} }, loadTask: load,
         });
         await nextTick();

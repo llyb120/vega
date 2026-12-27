@@ -1872,6 +1872,7 @@ onBeforeUnmount(() => {
                       :viewer-id="user?.id"
                       :group-id="groupId"
                       :report-api="readonly ? undefined : api"
+                      :publication-api="readonly && canOpen(message.author) ? api : undefined"
                       :task-status="taskStatus"
                       :task-by-id="chatTaskLookup"
                       :load-step-output="onLoadStepOutput"

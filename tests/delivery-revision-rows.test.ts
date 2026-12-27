@@ -12,7 +12,10 @@ test("legacy report size and scope are never inferred",()=>{
  const legacy=(n:number)=>({...v(n,"draft"),revisionFamily:undefined});
  const rows=deliveryRevisionRows([legacy(1),legacy(2),v(3,"draft",undefined,"old"),v(4,"final",undefined,"old"),v(5,"draft",undefined,"new"),v(6,"final",undefined,"new")]);
  assert.deepEqual(rows.map(r=>[r.version.number,r.historical,r.previous?.number]),[[6,false,5],[5,true,undefined],[4,false,3],[3,true,undefined],[2,false,undefined],[1,false,undefined]]);
- assert.match(deliveryRevisionSize({chars:2020}),/^快照/);assert.equal(deliveryRevisionSize({bodyChars:0,chars:100}),"正文 0 字符");
+ assert.match(deliveryRevisionSize({chars:2020}),/^快照/);assert.equal(deliveryRevisionSize({bodyChars:0,chars:100}),"无独立正文 · 快照 100 字符");
+ assert.equal(deliveryRevisionSize({bodyChars:0,chars:0}),"无独立正文 · 快照 0 字符");
+ assert.equal(deliveryRevisionSize({bodyChars:0}),"无独立正文");
+ assert.equal(deliveryRevisionSize({bodyChars:7,chars:100}),"正文 7 字符");
 });
 test("chat projection preserves exact identified report lineage and old distinct notice scopes",()=>{
  const versions=[v(1,"draft",undefined,"a"),v(2,"gaps",undefined,"a"),v(3,"draft",undefined,"b"),{...v(4,"draft"),revisionFamily:undefined},v(5,"draft",undefined,"b"),{...v(6,"draft"),revisionFamily:undefined}];
