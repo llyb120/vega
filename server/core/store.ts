@@ -14,6 +14,13 @@ import { assert, id, type Obj } from "./util";
 import { quoteOf, type ChatAuthor, type ChatQuote, type ChatTaskRef } from "../../shared/chat-quote";
 import type { RequestUsage, UsageCounts, UsageScope } from "./request-usage";
 
+/** Pin the original receipt's ordered task identities at user submission.
+ * Status badges may legitimately refresh; never hash an abbreviated preview. */
+export function quoteOrderDigest(row:Readonly<Message>){
+  if(row.role!=="assistant"||!row.tasks||row.tasks.length<2)return undefined;
+  return createHash("sha256").update(JSON.stringify([row.seq,row.role,row.at,row.text,row.displayText,row.tasks.map(t=>[t.id,t.title])])).digest("hex");
+}
+
 export const CODING_ADVISER_GATE_KIND = "coding-adviser-gate-v1";
 
 type UsageRow = UsageScope & UsageCounts & {
@@ -2162,7 +2169,8 @@ export class Store {
     const message = await this.message(key, seq);
     const quote = message && quoteOf(message);
     assert(quote, "Quoted message not found in this conversation");
-    return quote;
+    const routeDigest=message&&quoteOrderDigest(message);
+    return routeDigest?{...quote,routeDigest}:quote;
   }
   async messages(key: string): Promise<Message[]> {
     return (await this.all("SELECT seq,data FROM messages WHERE session=? ORDER BY seq", key)).map((r) => this.parseMessage(r));

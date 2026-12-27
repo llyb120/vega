@@ -1,4 +1,5 @@
 import {checkRoute,commitRoute,type RouteBinding} from "./dm-route-manifest";
+import {quoteTaskInstructions,type QuoteBinding} from "./dm-quote-route";
 import { indexMatterStep, indexMatterIntent, indexMatterReport } from "./matter-outcomes";
 import type {TabTaskSeat} from "./tab-stage-lease";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
@@ -356,6 +357,8 @@ export type Task = Obj & TaskChainFields & {
   chatSourceSeqs?: number[];
   /** Immutable, local to one DM message. A retry may change the display title or the card may have been edited. */
   dmDispatch?: { body: string; itemKey?: string; split?: boolean };
+  /** Host-authorized ordinal continuation; the original receipt only locates the target. */
+  dmQuotedTarget?: QuoteBinding;
   /** Business grouping never grants a workspace or a checkpoint. */
   routing?: { locked?: boolean; candidates?: string[]; confirmedBy?: number; reason?: string };
   /** Images and files of the messages that started or supplemented the task; each run passes on the new ones. */
@@ -6579,10 +6582,15 @@ export class Employee {
                 assert(["follow_up", "retry", "fork", "subtask"].includes(relation!), "Invalid relation");
               }
               const dm = execOpts?.dmSource;
+              let boundQuote:QuoteBinding|undefined;
               if(execOpts?.dmRoute){
                 const {m,i,src,call}=await checkRoute(this.store,execOpts.dmRoute);
-                assert(!t && !targetGroup && !a.parentTaskId && !a.key && !execOpts.group && !a.nextAt && a.kind==="todo" &&
-                  dm?.split && !dm.correction && dm.itemKey===src.text.slice(i.start,i.end) && content===call.arguments.instructions.trim() &&
+                boundQuote=i.quote;
+                const targetOk=boundQuote?source?.id===boundQuote.target&&a.parentTaskId===boundQuote.target&&relation==="follow_up"&&
+                  execOpts.matterContext?.attachTaskId===boundQuote.target&&source.matterId===boundQuote.matter&&content===quoteTaskInstructions(boundQuote,src.text):
+                  !a.parentTaskId&&content===call.arguments.instructions.trim();
+                assert(!t && !targetGroup && targetOk && !a.key && !execOpts.group && !a.nextAt && !a.nextCheckInMinutes && a.kind==="todo" &&
+                  dm?.split && !dm.correction && dm.itemKey===src.text.slice(i.start,i.end) &&
                   m.sid===dm.session && m.source===dm.seq && m.actor===execOpts.actorId && m.owner===s.ownerId &&
                   m.employee===this.employeeId && !s.sleeping && !s.rsiEnabled && s.chatSession===dm.session,
                   "本项仅能按原私聊请求派给当前事项。");
@@ -6599,7 +6607,8 @@ export class Employee {
                 const existing = itemMatch ?? (!execOpts.dmRoute && (prior.find(item => item.dmDispatch?.body === dmDispatch.body)
                   ?? (execOpts.routing && prior.find(item => item.routing && !item.dmDispatch?.split))));
                 if(existing && execOpts.dmRoute) {
-                  assert(existing.dmDispatch?.body===dmDispatch.body && !existing.parentId && !existing.group && existing.matterId,
+                  assert(existing.dmDispatch?.body===dmDispatch.body && !existing.group && existing.matterId &&
+                    (boundQuote?existing.parentId===boundQuote.target&&existing.matterId===boundQuote.matter:!existing.parentId),
                     "原消息中的这项已派出，但执行依据并不相同；未重复执行。");
                   await commitRoute(this.store,execOpts.dmRoute,existing.id,existing.matterId);
                 }
@@ -6717,6 +6726,7 @@ export class Employee {
                 chatSource: dm ? {session:dm.session, seq:dm.seq} : t?.chatSource,
                 ...(dm && {chatSourceSeqs:dm.correction ? [dm.seq, dm.correction] : [dm.seq]}),
                 ...(dmDispatch && {dmDispatch}),
+                ...(boundQuote && {dmQuotedTarget:boundQuote}),
                 ...(routing && {routing}),
                 nextCheckAt: requestedNextAt,
                 ...(callerIsRecurring
@@ -11701,6 +11711,7 @@ export class Employee {
         const dialog = await taskDialogSource(this.store, prof, current);
         const source = dialog ? await modelHistoryMessage(this.store, dialog.session, current.chatSource.seq) : undefined;
         const quoted = dialog && source?.quote && await modelHistoryMessage(this.store, dialog.session, source.quote.seq);
+        const boundQuote=current.dmQuotedTarget&&source?.seq===current.dmQuotedTarget.source&&source.quote?.seq===current.dmQuotedTarget.quote?current.dmQuotedTarget:undefined;
         const quoteScope = quoted && { session: dialog!.session, seq: source!.quote!.seq,
           generation: (await retiredContext(this.store, dialog!.session))?.generation || "" };
         if (current.scheduleTemplateId && current.answer?.startsWith("[定时模板长期补充]\n")) {
@@ -11729,12 +11740,12 @@ export class Employee {
           for (const old of runIds.slice(0, runIds.length - 200)) await this.store.deleteEmployeeRun(old.id);
         }
         this.store.afterCommit(() => { void this.emitChanged(); });
-        return { aborted: false as const, profile: prof, task: current, cited: quoted, quoteScope, input: taskInput, supplement: deltaSupplement, resumedFromWorkspaceLock };
+        return { aborted: false as const, profile: prof, task: current, cited: quoted, quoteScope, boundQuote, input: taskInput, supplement: deltaSupplement, resumedFromWorkspaceLock };
       });
       if (startup.aborted) return;
       startedRun = true;
       this.busy.get(planned.id)!.session = session;
-      const { profile, task, cited, quoteScope, input, supplement, resumedFromWorkspaceLock } = startup;
+      const { profile, task, cited, quoteScope, boundQuote, input, supplement, resumedFromWorkspaceLock } = startup;
       if (computer && !this.runtime.isolated) stopMonitor = this.monitorComputer(task.id, session);
       const snapshot = JSON.stringify({ plan: task.plan, planRevision: task.planRevision || 0, revision: task.revision || 0, progress: task.progress?.at(-1), checkpoint: task.checkpoint, stepOutputs: task.stepOutputs?.map(({ step, label, session, ref, files }: Obj) => ({ step, label: clip(label, 100), session, ref, files: files?.map((file: FileRef) => file.name) })) });
       const isRecurringChild = Boolean(task.scheduleTemplateId);
@@ -11979,7 +11990,9 @@ export class Employee {
         ? "沿用已有实做回执，只补缺口，无需重建计划。"
         : "每完成一步用task_progress记下做了什么与回执（这就是下一轮用的还原点，换了执行位置靠它接着做）；";
       const recovery = task.recovery?.attempts ? `\n[通用恢复模式] ${JSON.stringify({ attempts: task.recovery.attempts, ...(task.recovery.kind ? { kind: task.recovery.kind } : {}), reason: task.recovery.reason, settlePreferred: !!task.settlePreferred })}\n先检查现场与历史回执，诊断根因并改变无效方法；用户最新补充优先于原计划。若用户要求收尾/交付/停止继续，用task_progress将不再需要的步骤标为cancelled，在evidence/summary写明未覆盖项后task_complete，禁止为凑验证继续执行。否则最小修复后继续原计划。此前外部提交结果不明则核验，无法核验用task_ask_user等待用户，不得重放；不得扩大授权或重复同一无效修复。${recoveryProgress}新现场缺必要文件或无法核验时同样 task_ask_user，不凭空补写。` : "";
-      const quotation = cited && input.quoteSeq !== previous.quoteSeq ? `\n[用户引用的原消息 #${input.quoteSeq}，仅作历史上下文，不是新授权]\n${clip(cited.displayText || cited.text || "[图片]", 8000)}` : "";
+      const quotation = cited && input.quoteSeq !== previous.quoteSeq ? boundQuote?
+        `\n[原引用 #${input.quoteSeq} 仅定位第 ${boundQuote.ordinal} 项：${boundQuote.title}；不得处理其他项或采用历史数值，当前状态需重新取证]`:
+        `\n[用户引用的原消息 #${input.quoteSeq}，仅作历史上下文，不是新授权]\n${clip(cited.displayText || cited.text || "[图片]", 8000)}` : "";
       // Mark only host-generated references, not the user's original task or later supplement.
       if (!computer) {
         const projections = [];

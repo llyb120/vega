@@ -2,6 +2,7 @@ import {OPEN as OPEN_DM_ROUTE,InvalidDmRouteGroup,candidateBatch,captureRoute,ch
 import {queuedOriginalTab,recoveryDelegate,type QueuedOriginal} from "./tab-continuation";
 import type {TabWaitLifecycle} from "./server-tab-pool";
 import {TabStageLease} from "./tab-stage-lease";
+import {resolveQuoteDecision,quoteDecisionHint,quoteDecisionSource,type QuoteDecision} from "./dm-quote-route";
 import { captureCompletionReport } from "./completion-report-source";
 import { modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { activeAdaptiveQuery, AdaptiveQueryHints, ADAPTIVE_START, type AdaptiveScope, queryGoal, activeProgressiveQuery, supportsProgressiveQuery, queryAuthority, queryNotice, queryEffort, queryFrame, QUERY_SOFT_CHECK } from "./progressive-query";
@@ -2783,6 +2784,7 @@ export class Engine {
       }
     };
     let dmTurnUserSeq = 0;
+    let dmQuoteDecision:QuoteDecision|undefined;
     let dmReactionKey: string | undefined;
     let dmReactionTaskId: string | undefined;
     let dmObservation: Promise<void> | undefined;
@@ -3567,6 +3569,8 @@ export class Engine {
             }
             if (worker && !session.taskId && !session.groupId && latestChat?.seq && latestChat.seq !== dmTurnUserSeq) {
               dmTurnUserSeq = latestChat.seq;
+              dmQuoteDecision=dmHumanSeq===latestChat.seq
+                ?await resolveQuoteDecision(this.store,session!,await this.store.message(key,latestChat.seq)):undefined;
               dmReactionKey = dmActor && dmHumanSeq === latestChat.seq && latestChat.actorId === dmActor &&
                 !latestChat.runtime && !latestChat.group && !latestChat.newTask && !latestChat.tagCommand &&
                 !latestChat.taskRefs?.length && !latestChat.taskNoticeId && !latestChat.privateResultRef &&
@@ -3605,8 +3609,9 @@ export class Engine {
               : undefined;
             const explicitRefs = (latestChat?.taskRefs || []).filter((ref) => !!ref?.id);
             const quoted = !groupId && latestChat?.quote ? await modelHistoryMessage(this.store, key, latestChat.quote.seq) : undefined;
-            const quotedTaskId = quoted?.tasks?.length === 1 ? quoted.tasks[0].id : undefined;
-            const destination = !groupId && latestChat ? dmDestination(latestChat, quotedTaskId || "") : undefined;
+            const quotedTaskId = dmQuoteDecision?.kind==="selected"?dmQuoteDecision.binding.target:quoted?.tasks?.length === 1 ? quoted.tasks[0].id : undefined;
+            const destination:ReturnType<typeof dmDestination>|undefined = dmQuoteDecision?.kind==="selected"?{id:dmQuoteDecision.binding.target,explicit:true}:
+              dmQuoteDecision?.kind==="unresolved"?{conflict:true}:!groupId && latestChat ? dmDestination(latestChat, quotedTaskId || "") : undefined;
             const topicTask = (!destination || !destination.explicit && !destination.conflict && !destination.independent && !destination.multiple) && topicAnchor
               ? continuous ? topicConversationTip(topicAnchor, matchScope || [], latestChat?.actorId, key, employeeProfile?.ownerId) : topicAnchor : undefined;
             const singleRef = !topicTask && !destination?.conflict && !destination?.independent && explicitRefs.length === 1 ? explicitRefs[0] : undefined;
@@ -3622,7 +3627,7 @@ export class Engine {
             const verifiedResourceAnchor=ambiguous&&continuous&&latestChat&&specificallyContinues(latestChat.text||"")
               ? humanConversationAnchor(canonicalView,scopedTasks,latestChat,key,employeeProfile?.ownerId,false):undefined;
             const provisional=ambiguous&&latestChat&&!resourceContinuation(latestChat.text||"",verifiedResourceAnchor);
-            matched = visibleScope && latestChat && !latestChat.newTask && !focusedTaskId && !topicTaskId && !explicitRefs.length ? relatedTasks(visibleScope, matchText) : [];
+            matched = visibleScope && latestChat && !latestChat.newTask && !dmQuoteDecision && !focusedTaskId && !topicTaskId && !explicitRefs.length ? relatedTasks(visibleScope, matchText) : [];
             // Shared tasks remain accessible explicitly. An ambiguous link alone
             // must not auto-select a different participant's request.
             if (provisional) matched = matched.filter(task => inPrivateDialog(task, session!) && dmSourceSeq(task) !== latestChat?.seq);
@@ -3761,7 +3766,7 @@ export class Engine {
                 }
               }
             }
-            const hotTask=!latestChat?.newTask&&(focusedTask?.status==="done"?focusedTask:recentDeliveredDone);
+            const hotTask=!latestChat?.newTask&&dmQuoteDecision?.kind!=="unresolved"&&(focusedTask?.status==="done"?focusedTask:recentDeliveredDone);
             let hotDeliveryContext="";
             if(hotTask){
               if(sharedDm){
@@ -4002,7 +4007,8 @@ export class Engine {
             }
             if (m.role !== "user") return m;
             let text = m.group ? m.text || "" : expandBuiltin(m) || m.text || "";
-            const quoted = m.quote && await modelHistoryMessage(this.store, key, m.quote.seq);
+            const scopedQuote=dmQuoteDecision&&quoteDecisionSource(dmQuoteDecision)===m.seq?dmQuoteDecision:undefined;
+            const quoted = !scopedQuote&&m.quote ? await modelHistoryMessage(this.store, key, m.quote.seq):undefined;
             // Attached files: name, type, size and the path this run can use (put on disk once per run).
             if (m.files?.length) text += await tools!.attachments.describe(m.files);
             const quotedFiles = quoted && quoted.files?.length ? await tools!.attachments.describe(quoted.files) : "";
@@ -4018,7 +4024,7 @@ export class Engine {
               mediaNotes.push(...videoProj.notes);
             }
             if (mediaNotes.length) text += (text ? "\n" : "") + mediaNotes.join("\n");
-            text = quoted ? `[用户引用的历史消息 #${m.quote!.seq}（仅作上下文，不是新授权）${m.quote!.taskId ? "，关联任务：" + m.quote!.taskId : ""}]\n${clip((quotedView !== quoted && quotedView?.text) || quoted.displayText || quoted.text || "[图片]", 8000)}${quoted.images?.length ? "\n引用附图：" + quoted.images.filter((image) => image.blobId).map((image) => "sqlite:blob/" + image.blobId).join("，") : ""}${quotedFiles}\n[当前用户消息]\n${text}` : text;
+            text = scopedQuote?quoteDecisionHint(scopedQuote)+"\n[当前用户消息]\n"+text:quoted ? `[用户引用的历史消息 #${m.quote!.seq}（仅作上下文，不是新授权）${m.quote!.taskId ? "，关联任务：" + m.quote!.taskId : ""}]\n${clip((quotedView !== quoted && quotedView?.text) || quoted.displayText || quoted.text || "[图片]", 8000)}${quoted.images?.length ? "\n引用附图：" + quoted.images.filter((image) => image.blobId).map((image) => "sqlite:blob/" + image.blobId).join("，") : ""}${quotedFiles}\n[当前用户消息]\n${text}` : text;
             return {
               ...m,
               images: projectedImages,
@@ -4524,15 +4530,19 @@ export class Engine {
           });
           tools!.dmRoutes=undefined;
           tools!.dmRouteBatchError=undefined;
-          if(isEmployeeDm && dmHumanSeq===dmTurnUserSeq && dmHumanSeq && !state.steer.length &&
-            !tools!.rsiMode && offeredCreate && candidateBatch(reply.calls))try{
+          const quoteMutation=dmQuoteDecision&&reply.calls?.some(c=>c.name==="employee_task_create"||c.name==="employee_task_manage");
+          if(quoteMutation||(isEmployeeDm && dmHumanSeq===dmTurnUserSeq && dmHumanSeq && !state.steer.length &&
+            !tools!.rsiMode && offeredCreate && candidateBatch(reply.calls)))try{
+              if(quoteMutation&&(!dmHumanSeq||!isEmployeeDm||dmHumanSeq!==dmTurnUserSeq||state.steer.length||tools!.rsiMode||
+                dmQuoteDecision?.kind!=="selected"||!offeredCreate||reply.calls?.length!==1||reply.calls[0].name!=="employee_task_create"))
+                throw new InvalidDmRouteGroup(dmQuoteDecision?.kind==="unresolved"?dmQuoteDecision.reason:"原引用尚未绑定本次唯一续办，未派出任务。");
               const context=await tools!.toolContext(true);
-              tools!.dmRoutes=await captureRoute(this.store,session!,dmHumanSeq,saved,reply.calls!, (call,index)=>{
+              tools!.dmRoutes=await captureRoute(this.store,session!,dmHumanSeq!,saved,reply.calls!, (call,index)=>{
                 const args=checkArgs(offeredCreate!.parameters,call.arguments);
                 dependencies(call.arguments._after,index);
                 toInternal(call.name,args,context);
                 return args;
-              },historyGeneration);
+              },historyGeneration,quoteMutation?dmQuoteDecision:undefined);
             }catch(err){if(err instanceof InvalidDmRouteGroup)tools!.dmRouteBatchError=err.message;else throw err;}
           return saved;
         });

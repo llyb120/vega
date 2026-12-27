@@ -82,6 +82,37 @@ test("one synthetic owner message dispatches two independent local jobs and rend
  assert.equal((await employee.state({runs:false})).tasks.length,2,"invalid item B must prevent A from being dispatched");
  const errors=(await store.sharedMessages(sent.id)).rows.filter(m=>m.role==="tool"&&m.callId?.startsWith("bad")&&m.error);
  assert.equal(errors.length,2);
+ // Two different actual quoteSeqs with the same 160-character preview. The
+ // public POST must bind the old receipt order independently for each message.
+ const alpha=tasks.find(t=>t.text.includes("Alpha"))!,beta=tasks.find(t=>t.text.includes("Beta"))!;
+ for(const [t,title] of [[alpha,"Alpha"],[beta,"Beta"]] as const)await employee.updateTask(t.id,v=>{v.title=title;v.status="done";v.finishedAt=Date.now();v.summary=v.result=title+" 旧报价";});
+ const common="以下是原来的两个项目，请以后依本条原始顺序定位。".repeat(16);
+ const ca={id:alpha.id,title:"Alpha",status:"done"},cb={id:beta.id,title:"Beta",status:"done"};
+ const oldA=await store.append(sent.id,{role:"assistant",text:common+"\n1. Alpha 旧价7\n2. Beta 旧价9",tasks:[ca,cb]});
+ const oldB=await store.append(sent.id,{role:"assistant",text:common+"\n1. Beta 旧价9\n2. Alpha 旧价7",tasks:[cb,ca]});
+ const qA=await store.quote(sent.id,oldA.seq!),qB=await store.quote(sent.id,oldB.seq!);
+ assert.equal(qA.text,qB.text);assert.notEqual(qA.routeDigest,qB.routeDigest);
+ const quoteRequest="只更新第二项的现价，第一项别动。";
+ for(const [i,[old,expected]] of ([[oldA,beta],[oldB,alpha]] as const).entries()){
+  let turn=0;
+  engine.providers.chat=async(_model,_system,rows)=>{
+   if(turn++)return {role:"assistant",text:"已开始续办。"};
+   const selected=/\[本轮唯一引用续办对象\][^\n]+?taskId=([^，]+)，matterId=/.exec(rows.map(m=>m.text).join("\n"))?.[1];assert(selected);
+   return {role:"assistant",calls:[{id:"quoted"+i,name:"employee_task_create",arguments:{instructions:"重新核实现价",parentTaskId:selected,relation:"follow_up"}}]};
+  };
+  const request={text:quoteRequest,quoteSeq:old.seq,clientMessageId:"dm-quote-source-duplicate-"+i};
+  await post(botPath+"/messages",request);await post(botPath+"/messages",request);
+  const until=Date.now()+10000;
+  while(Date.now()<until&&(engine.active.has(sent.id)||(await employee.state({runs:false})).tasks.length!==3+i))await new Promise(r=>setTimeout(r,20));
+  const after=(await employee.state({runs:false})).tasks;assert.equal(after.length,3+i);
+  const child=after.filter(t=>t.parentId===expected.id);assert.equal(child.length,1);assert.equal(child[0].matterId,expected.matterId);
+  const human=(await store.sharedMessages(sent.id)).rows.filter(r=>r.role==="user"&&r.text===quoteRequest&&r.quote?.seq===old.seq);
+  assert.equal(human.length,1);assert.equal(human[0].quote?.routeDigest,i?qB.routeDigest:qA.routeDigest);assert.equal(turn,2);
+ }
+ assert.deepEqual(await store.message(sent.id,oldA.seq!),oldA);assert.deepEqual(await store.message(sent.id,oldB.seq!),oldB);
+ await writeFile(join(dir,"quote.html"),'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><div id="app"></div><output id="result" style="position:fixed;left:-9999px">pending</output><script>window.__route='+JSON.stringify({id:bot.id,password,request:quoteRequest,expected:2,quoteTargets:[oldA.seq,oldB.seq]}).replace(/</g,"\\u003c")+'</script><script type="module" src="/tests/fixtures/dm-route-app.js"></script>');
+ const quoteOutput=await browserFixtureResult(browser,origin+"/.tmp/"+basename(dir)+"/quote.html",join(dir,"quote-profile"),{width:390,height:844,timeoutMs:65000,...(process.env.VEGA_QUOTE_SHOT&&{screenshot:process.env.VEGA_QUOTE_SHOT})});
+ assert.equal(quoteOutput,"PASS");
  await store.clearSessionHistory(sent.id);
  assert.deepEqual(await store.objects("dm-route-manifest-v1:"+sent.id),[]);
 
