@@ -233,6 +233,7 @@ export async function initialize(pageScript: string, livePageScript: string) {
     await application.headless.start(dbPath);
     await bridge.start();
   }
+  await engine.restoreDmRoutes();
   await engine.employee.start();
   await engine.taskTabs.restore();
   engine.statusPush = (userId, clientId) => void application!.clientSockets.pushStatus(userId, clientId);
