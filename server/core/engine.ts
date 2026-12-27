@@ -2,6 +2,7 @@ import {currentMatterReply} from "./matters";
 import {OPEN as OPEN_DM_ROUTE,INTAKE as DM_ROUTE_INTAKE,InvalidDmRouteGroup,candidateBatch,captureRoute,checkRoute,closeRoute,routeForRecovery,acceptRouteIntake,pendingRouteClientInput,consumeRouteIntake,canResumeRouteIntake,type RouteIntake,type RouteIntakeQueue} from "./dm-route-manifest";
 import {queuedOriginalTab,recoveryDelegate,type QueuedOriginal} from "./tab-continuation";
 import {tabScope,type TabWaitLifecycle} from "./server-tab-pool";
+import {loadServerTabCapacity,type ServerTabCapacityStartup} from "./server-tab-capacity-config";
 import {TabStageLease} from "./tab-stage-lease";
 import {resolveQuoteDecision,quoteDecisionHint,quoteDecisionSource,type QuoteDecision} from "./dm-quote-route";
 import { captureCompletionReport } from "./completion-report-source";
@@ -1200,7 +1201,8 @@ export class Engine {
 
   /** Load the vault key and budget before accepting turns. */
   static async create(store: Store, catalog: Catalog, chrome: Chrome) {
-    const engine = new Engine(store, catalog, chrome);
+    const capacity = await loadServerTabCapacity(store);
+    const engine = new Engine(store, catalog, chrome, capacity);
     // Key files a crashed run left behind (KeyFiles removes them when a run ends).
     await rm(keyDir(store.files.root), { recursive: true, force: true });
     await engine.vault.key();
@@ -1211,6 +1213,7 @@ export class Engine {
     public store: Store,
     public catalog: Catalog,
     public chrome: Chrome,
+    readonly serverTabCapacity: ServerTabCapacityStartup,
   ) {
     this.providers.resolveImage = (im) => this.store.imageData(im);
     this.tokenBudget = new TokenBudgetGuard(store, {
@@ -1312,6 +1315,7 @@ export class Engine {
         return ownerId ? this.relay.browserProxy(ownerId) : undefined;
       },
       chrome.livePageScript,
+      this.serverTabCapacity,
     );
     this.relay.onChange = (userId) => {
       if (!userId) return;

@@ -183,6 +183,7 @@ jobs:
             tests/model-name-ui-browser.test.ts \
             tests/rsi-settings-browser.test.ts \
             tests/scene-settings-browser.test.ts \
+            tests/server-tab-capacity-admin.test.ts \
             tests/interim-delivery-browser.test.ts \
             tests/delivery-version-fold.test.ts \
             tests/delivery-versions-browser.test.ts \
@@ -241,6 +242,7 @@ jobs:
           tests/server-tab-pool.test.ts
           tests/server-tab-pool-http.test.ts
           tests/server-tab-pool-cold-http.test.ts
+          tests/server-tab-capacity-restart.test.ts
           tests/server-tab-runtime.test.ts
           tests/server-tab-startup.test.ts
           tests/private-browser-cookies.test.ts
