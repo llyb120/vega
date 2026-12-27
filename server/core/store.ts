@@ -357,6 +357,8 @@ export type Session = {
   stageSource?: string;
   taskId?: string;
   rsiWork?: true;
+  /** Immutable owner grant, including on child phase sessions. Never accepted from tool arguments. */
+  rsiGrant?: string;
   /** Recurring Schedule Template ID when `taskId` is a per-run child task; preserved in token_usage so pruned runs stay merged. */
   scheduleTemplateId?: string;
   employeeId?: string;
@@ -2439,6 +2441,7 @@ export class Store {
       title: summary ? `[${label}] ${summary}` : `[${label}] ${source.title}`,
       stageSource: source.id,
       phaseParent: source.id,
+      ...(source.rsiGrant && {rsiGrant: source.rsiGrant}),
       ...(source.novaChecks && { novaChecks:source.novaChecks }),
       promptCacheKey: placement?.promptCacheKey || promptRoute(`phase:${role}`, source.ownerId || source.employeeId || source.id, source.taskId || source.id),
       ...(source.asyncCoordinator ? { asyncCoordinator: true } : {}),

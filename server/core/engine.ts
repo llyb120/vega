@@ -3047,13 +3047,19 @@ export class Engine {
       const worker = workspaceOwner = session.employeeId ? await this.employeeFor(session) : undefined;
       let deferredTransientRelease = bashRunning(key);
       const employee = worker ? await worker.profile() : undefined;
-      if (worker && employee?.rsiEnabled && !session.phaseRole && !session.relayComputer && !session.groupId && !session.botUserId) {
-        if (!session.taskId && session.id === employee.chatSession && session.ownerId === employee.ownerId) tools.rsiMode = "chat";
-        if (session.taskId) {
-          const kind = (await worker.findTask(session.taskId))?.rsi?.kind;
-          if (kind === "scan" || kind === "work") tools.rsiMode = kind;
+      if (worker && employee && session.taskId &&
+          (employee.rsiEnabled || session.rsiGrant || session.rsiWork || session.scheduleTemplateId || session.phaseParent)) {
+        const {taskId, ownerId} = session, rootSession = phaseRootId(session);
+        const binding = (await worker.findTask(taskId))?.rsi;
+        if (session.rsiGrant || session.rsiWork || binding?.kind === "scan" || binding?.kind === "work") {
+          assert(binding && (binding.kind === "scan" || binding.kind === "work"), "持续委托记录已失效");
+          const kind = binding.kind, grant = session.rsiGrant || binding.planId;
+          tools.rsiGuard = () => worker.assertRsiDispatch(taskId, rootSession, ownerId, grant);
+          await tools.rsiGuard();
+          if (!session.phaseRole && !session.relayComputer) tools.rsiMode = kind;
         }
-      }
+      } else if (employee?.rsiEnabled && !session.taskId && !session.phaseRole && !session.relayComputer && !session.groupId &&
+          !session.botUserId && session.id === employee.chatSession && session.ownerId === employee.ownerId) tools.rsiMode = "chat";
       let soulObservedSeq: number | undefined;
       let correctionAuditedSeq: number | undefined;
       const hadFrozenSystem = Boolean(session.frozenSystem);
@@ -5297,6 +5303,7 @@ export class Engine {
       };
     }
     try {
+      if (tools.rsiGuard) await tools.rsiGuard();
       assert(!session.novaChecks, "独立验收只能在原工作区执行授权的检查");
       const cli = specialist === "code_agent" && externalCoding(latestConfig);
       if (session.taskId && specialist === "code_agent") {

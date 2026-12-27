@@ -319,3 +319,137 @@ test("an instruction changed while paused cannot resurrect queued work from the 
   await f.tick();
   assert.equal(f.runs.length, 2);
 });
+
+test("stopping one initiative before restart fences its independently queued work, not an ordinary task", async t => {
+  const f = await fixture(t);
+  await f.toggle(true);
+  f.onTurn(async scan => { await f.bot.execute(scan.id, item("owned")); });
+  await f.tick(await f.due());
+  const plan = await f.plan(), work = (await f.bot.state()).tasks.find(t => t.rsi?.kind === "work")!;
+  assert.equal(work.status, "queued");
+  const stop = await f.bot.control({ action: "stop", id: plan.id }, undefined, true, undefined, actor);
+  assert.equal(stop.executionStopped, true);
+  f.restart();
+  const ordinary = await f.bot.execute("", item("ordinary"));
+  f.onTurn(async task => { await f.complete(task); });
+  await f.tick(Date.now() + 86_400_000);
+  assert.deepEqual(f.runs.map(t => t.id), [f.runs[0].id, ordinary.value.id]);
+  assert.equal((await f.bot.findTask(work.id))?.status, "stopped");
+  assert.equal((await f.bot.findTask(work.id))?.deliveryVersions?.length || 0, 0);
+  await assert.rejects(f.bot.control({ action: "resume", id: plan.id }, undefined, true, undefined, actor), /停止/);
+  await f.toggle(false); await f.toggle(true);
+  await f.tick(Date.now() + 86_400_000);
+  assert.equal(f.runs.length, 2);
+});
+
+test("legacy queued, parked, recovering and pending-approval children cannot outlive a missing or stopped grant", async t => {
+  const f = await fixture(t);
+  await f.toggle(true);
+  f.onTurn(async scan => {
+    for (const key of ["queued","parked","recovering","approval"]) await f.bot.execute(scan.id, item(key));
+  });
+  await f.tick(await f.due());
+  const p = await f.plan();
+  await f.bot.update(s => {
+    // Emulate pre-upgrade records where the stop never reached independent children.
+    s.tasks.find(t => t.id === p.id)!.status = "stopped";
+    for (const t of s.tasks.filter(t => t.rsi?.kind === "work")) {
+      const kind = t.rsi?.item;
+      if (kind === "parked") {
+        t.status = "deferred"; t.rsiParked = true; t.nextCheckAt = Date.now() + 300_000;
+        t.rsiBatch = {phase:"ready", key:"set", input:"frozen", version:"v1", revision:0, deadlineAt:t.nextCheckAt};
+      }
+      if (kind === "recovering") { t.status = "recovering"; t.rsi!.planId = "missing"; }
+      if (kind === "approval") { t.status = "approval"; t.partialDelivery = "draft-ref"; }
+      t.result = "已取得的资料"; t.checkpoint = "已写入，不重试";
+    }
+  });
+  f.restart();
+  f.onTurn(async task => assert.fail("old work must not execute " + task.id));
+  await f.tick(Date.now() + 86_400_000);
+  const work = (await f.bot.state()).tasks.filter(t => t.rsi?.kind === "work");
+  assert.equal(work.length, 4);
+  for (const t of work) {
+    assert.equal(t.status, "stopped"); assert.equal(t.checkpoint, "已写入，不重试"); assert.equal(t.result,"已取得的资料");
+    assert.equal(t.deliveryVersions?.length || 0, 0);
+  }
+  assert.equal(work.find(t => t.rsi?.item === "approval")!.partialDelivery, "draft-ref");
+  assert.equal(f.runs.length, 1);
+});
+
+test("only the owner can retire an initiative; deleting it preserves work history and a fresh grant does not revive old work", async t => {
+  const f = await fixture(t);
+  const chat = await f.bot.chat("owner");
+  await f.bot.control({action:"settings", rsiEnabled:true}, undefined, true, undefined, actor);
+  const text = "持续整理样例项目的文档";
+  const start = async (text: string) => {
+    const msg = await f.store.append(chat.id, {role:"user", text, actorId:"owner"});
+    return {plan:await f.bot.startRsi("owner", text, chat.id, msg.seq!), seq:msg.seq!};
+  };
+  const {plan, seq} = await start(text), other = (await start("持续检查另一个项目的待办")).plan;
+  f.onTurn(async scan => { await f.bot.execute(scan.id, item(scan.rsi!.planId)); });
+  await f.tick();
+  const children = (await f.bot.state()).tasks.filter(t => t.rsi?.kind === "work");
+  assert.equal(children.length, 2);
+  const a = children.find(t => t.rsi!.planId === plan.id)!, b = children.find(t => t.rsi!.planId === other.id)!;
+  for (const user of ["shared-use", "shared-viewer"]) {
+    await assert.rejects(f.bot.control({action:"stop",id:plan.id}, undefined,true,undefined,{...actor,actorId:user}), /归属者/);
+    await assert.rejects(f.bot.deleteSchedule(plan.id,{source:"ui_schedule",actorId:user}), /归属者/);
+  }
+  await assert.rejects(f.bot.control({action:"stop",id:plan.id}, undefined,false,undefined,
+    {source:"model_chat",actorId:"owner",sessionId:chat.id}), /原始指令/);
+  // Existing plans issued before this release have no per-turn binding yet.
+  await f.store.run("DELETE FROM objects WHERE kind=?", "rsi-owner-turn");
+  await f.bot.deleteSchedule(plan.id,{source:"ui_schedule",actorId:"owner"});
+  assert.equal(await f.bot.findTask(plan.id), undefined);
+  assert.equal((await f.bot.findTask(a.id))?.status, "stopped");
+  assert.equal((await f.bot.findTask(a.origin!))?.status, "done");
+  await assert.rejects(f.bot.startRsi("owner",text,chat.id,seq), /新.*委托/);
+  const fresh = await start(text);
+  assert.notEqual(fresh.plan.id,plan.id);
+  f.restart();
+  f.onTurn(async task => { if (task.rsi?.kind === "work") await f.complete(task); });
+  await f.tick();
+  assert.equal((await f.bot.findTask(b.id))?.status,"done");
+  assert.equal((await f.bot.findTask(a.id))?.status,"stopped");
+  assert.equal(f.runs.filter(t => t.id === a.id).length,0);
+});
+
+test("an in-flight worker retains its real receipt but cannot finish or issue another operation after stop", async t => {
+  const f = await fixture(t);
+  await f.toggle(true);
+  f.onTurn(async scan => { await f.bot.execute(scan.id,item("operation")); });
+  await f.tick(await f.due());
+  const plan = await f.plan();
+  const latch = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(r => { resolve = r; });
+    return {resolve, promise};
+  };
+  const started = latch(), cancelled = latch();
+  let receipt = 0, lateCall = false;
+  f.bot.runtime.cancel = () => cancelled.resolve();
+  f.onTurn(async task => {
+    const sid = task.workSession!;
+    await f.bot.assertRsiDispatch(task.id,sid,"owner",plan.id);
+    await assert.rejects(f.bot.assertRsiDispatch(task.id,sid,"owner","old-generation"));
+    receipt = (await f.store.append(sid,{role:"tool",name:"fixture",text:"receipt: job #9 already submitted"})).seq!;
+    started.resolve(); await cancelled.promise;
+    await assert.rejects(f.bot.assertRsiDispatch(task.id,sid,"owner"));
+    await assert.rejects(f.complete(task));
+    lateCall = true;
+  });
+  await f.bot.tick(Date.now(),{maxClaim:1}); await started.promise;
+  // Real-time stop grace is independent of the simulated scheduler clock.
+  const stop = f.bot.control({action:"stop",id:plan.id},undefined,true,undefined,actor);
+  await cancelled.promise;
+  t.mock.timers.tick(300);
+  await stop;
+  for(let i=0; i<100 && !await f.bot.waitIdle(0); i++) await sleep(10);
+  const work = f.runs[1];
+  assert.ok(lateCall);
+  assert.equal((await f.store.message(work.workSession!,receipt))?.text,"receipt: job #9 already submitted");
+  assert.equal((await f.bot.findTask(work.id))?.status,"stopped");
+  assert.equal((await f.bot.findTask(work.id))?.deliveryVersions?.length || 0,0);
+  f.restart(); await f.tick(Date.now()+86_400_000); assert.equal(f.runs.length,2);
+});

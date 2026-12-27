@@ -1369,7 +1369,7 @@ export default defineEventHandler(async (event) => {
         if (path.length === 5 && path[4] === "update" && method === "POST")
           return await employee.updateSchedule(path[3], a, Date.now(), { source: "ui_schedule", actorId: user.id, actorName: user.username });
         if (path.length === 5 && path[4] === "delete" && method === "POST")
-          return await employee.deleteSchedule(path[3]);
+          return await employee.deleteSchedule(path[3], { source: "ui_schedule", actorId: user.id });
         if (path.length === 5 && path[4] === "run" && method === "POST") {
           await engine.tokenBudget.assertCanInvoke();
           return await employee.runScheduleNow(path[3], Date.now(), { source: "ui_schedule", actorId: user.id, actorName: user.username });
