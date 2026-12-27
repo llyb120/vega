@@ -17,11 +17,15 @@ import {chromium} from "./fixtures/tab-cdp";
 // Real SQLite task/record/session/owner, original TaskHandoffs and physical
 // broker/Chrome targets. The local client file transport and extension wire
 // are fixture adapters; no production accounts or external sites.
-for(const scenario of ["restore","task-starts","caller-leaves","redirect","reload-deletes","reload-changes","preserve-target","source-read-error","target-read-error"] as const)test("explicit managed handoff: "+scenario,{
+for(const scenario of ["restore","task-starts","task-starts-delayed","caller-leaves","redirect","reload-deletes","reload-changes","preserve-target","source-read-error","target-read-error"] as const)test("explicit managed handoff: "+scenario,{
   skip:!process.env.VEGA_POOL_TEST_CHROME,timeout:45000,
 },async t=>{
   const dir=await fs.mkdtemp(join(tmpdir(),"vega-restore-pool-"));
   const requests:string[]=[];const privateMarker="synthetic-private-browser-error-marker";
+  const taskStarts=scenario==="task-starts"||scenario==="task-starts-delayed";
+  let releaseDelayedResponse:(()=>void)|undefined;
+  let delayedTargetRequested=false;
+  let delayedTargetReleased=false;
   const other=createServer((_req,res)=>{res.setHeader("Content-Type","text/html");res.end("<title>separate login origin</title>");});
   await new Promise<void>((ok,no)=>other.once("error",no).listen(0,"127.0.0.1",ok));
   const otherUrl="http://127.0.0.1:"+(other.address() as any).port+"/login";
@@ -38,11 +42,19 @@ for(const scenario of ["restore","task-starts","caller-leaves","redirect","reloa
         sessionStorage.setItem('step','target-current');
       }
     </script>`:"";
-    res.setHeader("Content-Type","text/html");res.end("<title>local page fixture</title>"+script);
+    const finish=()=>{res.setHeader("Content-Type","text/html");res.end("<title>local page fixture</title>"+script);};
+    // Hold the first actual target document response, not the CDP command.
+    // This leaves the admitted target on its initial complete about:blank.
+    if(scenario==="task-starts-delayed"&&header.includes("sid=target")&&!delayedTargetRequested){
+      delayedTargetRequested=true;
+      releaseDelayedResponse=()=>{if(delayedTargetReleased)return;delayedTargetReleased=true;finish();};
+      return;
+    }
+    finish();
   });
   await new Promise<void>((ok,no)=>http.once("error",no).listen(0,"127.0.0.1",ok));
   const origin="http://127.0.0.1:"+(http.address() as any).port,url=origin+"/home";
-  t.after(async()=>{for(const server of [http,other]){server.closeAllConnections();await new Promise<void>(ok=>server.close(()=>ok()));}});
+  t.after(async()=>{releaseDelayedResponse?.();for(const server of [http,other]){server.closeAllConnections();await new Promise<void>(ok=>server.close(()=>ok()));}});
   const env={VEGA_DB:join(dir,"state.db"),DB_TYPE:"sqlite",VEGA_CLOUD_ISOLATION:"0",VEGA_SERVER_PREVIEW_TAB_LIMIT:"1",VEGA_RUNTIME_TAB_ADMISSION:"1"};
   const old=new Map(Object.keys(env).map(k=>[k,process.env[k]]));Object.assign(process.env,env);
   const db=await Store.open(env.VEGA_DB),auth=new Auth(db,"setup");
@@ -88,15 +100,28 @@ for(const scenario of ["restore","task-starts","caller-leaves","redirect","reloa
       }
       bridge.onCapacityChanged?.();
     };
-    const ready=async(tag:string)=>{
+    const readiness=async(tag:string,expected:string)=>{
+      const r=await pageCommand(tag,"Runtime.evaluate",{expression:"({ready:document.readyState,url:location.href,origin:location.origin})",returnByValue:true});
+      const document=r.result?.value;
+      const tab=(await inventory()).find((x:any)=>x.targetId===tag);
+      // Diagnostics deliberately contain no URL, cookie, storage value, or tag.
+      return {ready:document?.ready,documentMatches:document?.url===expected,
+        blankDocument:document?.url==="about:blank",originMatches:document?.origin===new URL(expected).origin,
+        listed:!!tab,inventoryMatches:tab?.url===expected};
+    };
+    const ready=async(tag:string,expected:string,onWaiting?:()=>void)=>{
       const end=Date.now()+4000;
       for(;;){
-        const r=await pageCommand(tag,"Runtime.evaluate",{expression:"document.readyState",returnByValue:true});
-        if(r.result.value==="complete")return;
-        assert(Date.now()<end,"native page not ready");await new Promise(r=>setTimeout(r,15));
+        const state=await readiness(tag,expected);
+        // Target inventory may already advertise the requested URL while
+        // Runtime.evaluate still sees the initial, complete about:blank.
+        // Only the actual authorized document on this exact target is ready.
+        if(state.ready==="complete"&&state.documentMatches&&state.originMatches&&state.inventoryMatches)return state;
+        onWaiting?.();
+        assert(Date.now()<end,"native page not ready: "+JSON.stringify(state));await new Promise(r=>setTimeout(r,15));
       }
     };
-    return {chrome,bridge,root,native,inventory,close,ready,pageCommand,commands,creates:()=>creates};
+    return {chrome,bridge,root,native,inventory,close,ready,readiness,pageCommand,commands,creates:()=>creates};
   };
   const source=await make("local-source",false),target=await make("target-private",true),holder=await make("holder-private",true);
   t.after(async()=>{for(const f of [source,target,holder])f.root.close();await fs.rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:100});});
@@ -104,7 +129,7 @@ for(const scenario of ["restore","task-starts","caller-leaves","redirect","reloa
   await source.root.execute("cookies_import",{cookies:[cookie("sid","source"),cookie("added","fresh")]});
   await target.root.execute("cookies_import",{cookies:[cookie("sid","target")]});
   const localTag=(await source.native("Target.createTarget",{url})).targetId;
-  await source.ready(localTag);
+  await source.ready(localTag,url);
   await source.pageCommand(localTag,"Runtime.evaluate",{expression:"localStorage.setItem('needed','source-value');sessionStorage.setItem('step','fixture');true",returnByValue:true});
   const blocked=(await holder.native("Target.createTarget",{url:"about:blank"})).targetId;
   pool.attach("fixture-other-owner",{active:()=>true,inventory:async()=>(await holder.inventory()).map((x:any)=>x.targetId)});
@@ -159,7 +184,7 @@ for(const scenario of ["restore","task-starts","caller-leaves","redirect","reloa
   const mid=await engine.handoffs.record(task);
   assert.equal(mid!.where,"cloud");assert.equal(mid!.browserRestorePending,true);assert(mid!.browser);
   assert.equal(target.creates(),0);assert.equal((await target.inventory()).length,0);
-  if(scenario==="task-starts"){
+  if(taskStarts){
     await employee.updateTask(task,x=>{x.status="running"});
     const active=await db.session(session.id);active.turnInProgress=true;await db.saveSession(active);
   }else if(scenario==="caller-leaves"){
@@ -213,7 +238,7 @@ for(const scenario of ["restore","task-starts","caller-leaves","redirect","reloa
     assert.equal((await target.inventory()).length,0);assert.equal(record.browserRestorePending,true);assert(record.browser);
     assert(!String(record.browserNote).includes("已检查实际页面"));
     assert.equal(target.commands.filter(c=>c==="Page.navigate"||c==="Page.reload"||c==="storage-write").length,0,"stale original call may not navigate, reload or write after physical release");
-    if(scenario==="task-starts"){
+    if(taskStarts){
       // The exact current owner task can now merge its preserved state before
       // opening the real page. It is not permitted to claim unobserved storage.
       const running=await db.session(session.id);
@@ -224,13 +249,38 @@ for(const scenario of ["restore","task-starts","caller-leaves","redirect","reloa
       const tag=await pool.open({owner:key,profile:key,scope:"fixture-owner-task",request:"original-task-open",signal:new AbortController().signal,authorize:async()=>true},async fence=>{
         fence();return (await target.bridge.request("open",{url},undefined,undefined,{managedTabAdmission:true})).tabTag;
       });
-      await target.ready(tag);
+      if(scenario==="task-starts-delayed"){
+        const until=Date.now()+4000;
+        while(!delayedTargetRequested){assert(Date.now()<until,"native target never requested its document");await new Promise(r=>setTimeout(r,15));}
+        const initial=await target.readiness(tag,url);
+        assert.equal(initial.ready,"complete",JSON.stringify(initial));
+        assert.equal(initial.blankDocument,true,JSON.stringify(initial));
+        assert.equal(initial.originMatches,false,JSON.stringify(initial));
+        assert.equal(initial.listed,true,JSON.stringify(initial));
+        assert.equal(initial.inventoryMatches,true,JSON.stringify(initial));
+        assert.equal(delayedTargetReleased,false);
+      }
+      const readyState=await target.ready(tag,url,()=>{
+        if(scenario==="task-starts-delayed"&&!delayedTargetReleased)releaseDelayedResponse?.();
+      });
       const before=(await db.get<any>(pool.storageKey,{requests:[]})).requests.map((x:any)=>x.request);
       const complete=await engine.handoffs.ensureBrowserState(running);
       const after=(await db.get<any>(pool.storageKey,{requests:[]})).requests.map((x:any)=>x.request);
       assert.deepEqual(after,before,"existing admitted page must not queue another capacity request");
       assert.equal(target.commands.filter(c=>c==="Page.navigate"||c==="Page.reload").length,0,"existing task page must not be forcibly navigated or reloaded");
-      assert.equal(complete!.ok,true);
+      const observed=await target.readiness(tag,url);
+      const stored=await engine.handoffs.record(task);
+      const diagnostic={readyState,observed,delayedTargetRequested,delayedTargetReleased,
+        restorePending:stored?.browserRestorePending,warningCount:complete?.warnings.length,
+        missingOrigin:complete?.warnings.some(w=>w.includes("没有打开的页签")),
+        originMismatch:complete?.warnings.some(w=>w.includes("实际页面已离开授权站点")),
+        deferredStorage:complete?.warnings.some(w=>w.includes("页面存储仍需对应网页核对")),
+        incomplete:complete?.warnings.some(w=>w.includes("原交接登录态暂未补齐"))};
+      assert.equal(complete!.ok,true,JSON.stringify(diagnostic));
+      assert.equal(readyState.documentMatches,true,JSON.stringify(diagnostic));
+      assert.equal(readyState.originMatches,true,JSON.stringify(diagnostic));
+      assert.equal(observed.inventoryMatches,true,JSON.stringify(diagnostic));
+      if(scenario==="task-starts-delayed")assert.equal(delayedTargetReleased,true);
       const result=await target.pageCommand(tag,"Runtime.evaluate",{expression:"[localStorage.getItem('needed'),sessionStorage.getItem('step')]",returnByValue:true});
       assert.deepEqual(result.result.value,["source-value","fixture"]);
       assert(requests.some(header=>header.includes("sid=target")&&header.includes("added=fresh")));

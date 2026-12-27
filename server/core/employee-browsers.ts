@@ -71,8 +71,11 @@ export class EmployeeBrowsers {
     private onPoll?: () => void,
     private dynamicProxy?: (id: string) => Promise<string | undefined>,
     private livePageScript?: string,
+    capacity?: Readonly<{ limit: number | null }>,
   ) {
-    const limit = serverTabLimit();
+    // Direct low-level construction retains the original env behavior; the
+    // Engine always supplies its DB-resolved, immutable startup capacity.
+    const limit = capacity ? capacity.limit : serverTabLimit();
     if (limit) this.tabPool = new ServerTabPool(store, limit);
   }
   profile(id: string) {

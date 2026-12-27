@@ -4,6 +4,7 @@ import {readRsiMatterGrant,hasRsiMatterEdge} from "../../core/rsi-matter";
 import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,matterDirectoryProgress} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
 import {tabScope} from "../../core/server-tab-pool";
+import {saveServerTabCapacity,serverTabCapacityStatus} from "../../core/server-tab-capacity-config";
 import { deliveryProofSlice, publishedHistory } from "../../core/delivery-versions";
 import { matterPage, registeredMatter, bindMatterReply,type MatterReplyBinding } from "../../core/matters";
 import { isPartialDelivery } from "../../../shared/task-delivery.js";
@@ -916,6 +917,12 @@ export default defineEventHandler(async (event) => {
       check(false, 404, "Token budget route not found");
     }
     if (path[0] === "admin") {
+      if (path[1] === "server-tab-capacity" && path.length === 2) {
+        setHeader(event, "Cache-Control", "no-store");
+        if (method === "POST") await saveServerTabCapacity(store, a);
+        else check(method === "GET", 405, "Method not allowed");
+        return await serverTabCapacityStatus(store, engine.serverTabCapacity, engine.browsers.tabPool?.limit);
+      }
       if (path[1] === "drain" && path.length === 2) {
         check(method === "POST", 405, "POST required");
         setHeader(event, "Cache-Control", "no-store");

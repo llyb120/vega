@@ -65,7 +65,7 @@ watch(section, (id) => {
         <div v-if="visited.has('scenes')" v-show="section === 'scenes'"><SceneSettings :api="api" :config="config" :models="models" :personal="!admin" @saved="emit('saved', $event)" @open-providers="section = 'providers'" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
       </template>
       <template v-if="admin">
-        <div v-if="visited.has('scheduler')" v-show="section === 'scheduler'"><SchedulerSettings :api="api" :config="config" @saved="emit('saved', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
+        <div v-if="visited.has('scheduler')" v-show="section === 'scheduler'"><SchedulerSettings :api="api" :config="config" :active="section === 'scheduler'" @saved="emit('saved', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
         <div v-if="visited.has('token-budget')" v-show="section === 'token-budget'"><TokenBudgetSettings :api="api" :summary="tokenBudget" @updated="emit('budget-updated', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
       </template>
       <div v-if="visited.has('principles')" v-show="section === 'principles'"><WorkPrinciplesSettings :key="userId" :api="api" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
