@@ -1,3 +1,4 @@
+import { advancedSince, clearTurnNudges, LEGACY_ACCEPT, reportRollback, resetFaultStreak, REVIEW_EXISTING, simulatedCall } from "./task-turn-recovery";
 import {checkRoute,commitRoute,type RouteBinding} from "./dm-route-manifest";
 import {quoteTaskInstructions,type QuoteBinding} from "./dm-quote-route";
 import {mixedInstructions,type NamedBinding} from "./dm-mixed-route";
@@ -458,6 +459,9 @@ export type Task = Obj & TaskChainFields & {
   backoffYield?: boolean;
   /** True once the task has ever undergone recovery; prevents fresh-task shortcut even after the active recovery cycle clears. */
   hadRecovery?: boolean;
+  simulatedCallNudges?: number;
+  bodyNudges?: number;
+  closeoutDraft?: { session: string; revision: number; seq: number };
   /** Revision baseline at the start of the current recurring cycle so prior-cycle supplements do not block planOptional on fresh cycles. */
   cycleBaselineRevision?: number;
   /** Timestamp (ms) and workSession seq boundary where the previous recurring cycle ended (both delivered and silent cycles). */
@@ -1274,7 +1278,7 @@ const settleAssist = (title: string): TaskAssist => ({
   kind: "choice",
   title,
   options: [
-    { label: "接受当前已有结论作为最终交付", value: "1", recommended: true },
+    { label: LEGACY_ACCEPT, value: "1", recommended: true },
     { label: "继续完成剩余步骤（需补充说明）", value: "2", needsDetail: true },
   ],
   allowCustom: true,
@@ -1624,7 +1628,7 @@ function unmetRequirements(task: Task, review: Obj[] | undefined, rows: readonly
 /** Model-authored reply text in a task session that complete() may cite as the deliverable body. */
 /** Intermediate plan steps whose wording clearly declares a standalone report/test-case/step artifact. */
 const STEP_ARTIFACT_HINT = /(?:产出|输出|撰写|编写|提交|交付|生成|导出).{0,20}(?:调研报告|分析报告|测试报告|验收报告|设计报告|报告|测试用例|用例设计|设计文档|方案文档|步骤产物|阶段产物)|(?:本步骤产物|步骤产物|阶段产物)/;
-const authored = (m: Message | undefined) => !!m && m.role === "assistant" && !!m.model && !m.error && !!String(m.text || "").trim();
+const authored = (m: Message | undefined) => !!m && m.role === "assistant" && !!m.model && !m.error && !!String(m.text || "").trim() && !simulatedCall(m);
 const DELIVERY_CLOSEOUT_TOOLS = new Set(["task_progress", "task_complete", "memory_propose", "memory_manage"]);
 const isDeliveryCloseoutCall = (call: Call | undefined) => {
   if (!call?.name) return false;
@@ -1802,7 +1806,7 @@ export const resolveDeliverable = (messages: readonly Message[], ref: unknown, o
     const newest = later[later.length - 1]!;
     return { declared: true, refs: [newest.seq!], texts: [String(newest.text).trim()], later: [], upgraded: true, remapped: remapped.length ? remapped : undefined };
   }
-  return { declared: true, refs, texts: refs.map(textFor), later: [], remapped: remapped.length ? remapped : undefined };
+  return { declared: true, refs, texts: refs.map(textFor), later, remapped: remapped.length ? remapped : undefined };
 };
 const wantsSettle = (t: Task) =>
   !!(t.settlePreferred || (typeof t.recovery?.reason === "string" && t.recovery.reason.includes("未验证交付")));
@@ -3728,7 +3732,9 @@ export class Employee {
     const hold = (task.status === "waiting" || task.status === "review_paused" || task.status === "stopped" ||
       (task.status === "failed" && task.scheduleTemplateId)) && task.reviewHold?.session === task.workSession &&
       task.reviewHold?.revision === (task.revision || 0) ? task.reviewHold : undefined;
-    const pending = frozenDraft || hold || (task.status === "approval" && task.partialDelivery) ||
+    const closeout = !frozenDraft && !hold && task.status === "waiting" && task.closeoutDraft?.session === task.workSession &&
+      task.closeoutDraft?.revision === (task.revision || 0) ? task.closeoutDraft : undefined;
+    const pending = frozenDraft || hold || closeout || (task.status === "approval" && task.partialDelivery) ||
       (task.status === "waiting" && (task.waitingAssist?.options?.some(opt => opt.partialDelivery) || task.waiting?.includes(SETTLE_CHOICE)));
     if (!pending || !task.workSession) return;
     const session = await this.store.session(task.workSession).catch(() => undefined);
@@ -3744,10 +3750,11 @@ export class Employee {
       m.calls?.some(c => c.name === "task_complete"));
     const args = last?.calls?.find(c => c.name === "task_complete")?.arguments;
     const mentioned = task.waiting?.match(/正文\s*[#＃](\d+)/)?.[1];
-    const refs = frozenDraft?.refs ?? (hold ? hold.refs : task.status === "approval" ? task.partialReportRefs : args?.deliverableRefs ?? mentioned);
+    const refs = closeout ? [closeout.seq] : frozenDraft?.refs ?? (hold ? hold.refs : task.status === "approval" ? task.partialReportRefs : args?.deliverableRefs ?? mentioned);
     const source:CompletionReportSource|undefined=frozenDraft?frozenDraft.reportSource:hold?hold.reportSource:task.status==="approval"?task.partialReportSource:undefined;
     const options = { ...window, ...(source&&{report:{source,task,generation}}), exactRefs: !!session.asyncCoordinator, excludeAuto: outputs.map((out: Obj) => out.ref), stepOutputs: outputs };
     let report = resolveDeliverable(rows, refs, options);
+    if (closeout && (report.error || report.refs[0] !== closeout.seq)) return;
     if (frozenDraft && (report.error || !report.refs.length || partialDigest([report.refs,report.texts]) !== frozenDraft.body)) return;
     if (!frozenDraft && hold && (report.error || !report.refs.length || JSON.stringify(report.refs) !== JSON.stringify(hold.refs))) return;
     const eligible = new Set(candidates.filter(isAutoDeliverableCandidate).map(m => m.seq));
@@ -3773,7 +3780,7 @@ export class Employee {
         } catch { /* Preserve the original question on an archived or malformed tool result. */ }
       }
     }
-    return { text, refs: report.refs, ...((frozenDraft || hold) && { kind: "draft" as const }), ...(reviewMessage && { reviewMessage }) };
+    return { text, refs: report.refs, ...((frozenDraft || hold || closeout) && { kind: "draft" as const }), ...(reviewMessage && { reviewMessage }) };
   }
   // Don't show another assent button for a pre-upgrade, unaudited card.
   async partialReviewRequired(task: Task) {
@@ -5499,8 +5506,14 @@ export class Employee {
       // actual current-window references and require normal independent review.
       if(revision?.edits&&ref===undefined)return {declared:true,refs:[],texts:[],later:[]} as ReturnType<typeof resolveDeliverable>;
       const selected=resolveDeliverable(rows,ref,options);
-      // The source turn's prose is chat narration, not an alternative copy of
-      // its reportBody. Never silently swap them when an old handle is invalid.
+      if (options?.exactRefs && selected.declared && !selected.error && !revision && !options.report && !a.outlineReviewRetry) {
+        const change = reportRollback(rows, selected.refs, selected.texts, selected.later);
+        if (change && task.deliverableNeeded?.rollback !== JSON.stringify(change)) {
+          return { ...selected, rollback: JSON.stringify(change),
+            error: `正文 #${change.newer} 已随之前的交付保存，先前工具拦截没有否定这份报告。本次回退到较短的 #${change.older}，请检查是否遗漏场景、结果和截图。保留详细版请用 deliverableRefs:[${change.newer}]，确需旧版可再次指定原编号。` };
+        }
+      }
+      // The source turn's prose cannot substitute for its reportBody.
       const priorSeq=task.unverifiedReport?.reportSource?.seq;
       if(!selected.error && !options?.report && priorSeq && selected.refs.includes(priorSeq))
         return {...selected,texts:[],error:"保存的正文已不适用于当前要求；请提交当前正文，不要引用旧稿的通讯消息。"};
@@ -6261,7 +6274,7 @@ export class Employee {
         t.progress = t.progress.slice(-50);
         if ((a.plan && planMadeForwardProgress(prevPlanRows, t.plan)) || a.stepOutput !== undefined) {
           delete t.waitStreak;
-          delete t.idleTurnNudges;
+          resetFaultStreak(t);
         }
         if (!t.schedule?.repeat && t.checkpoint) {
           delete t.checkpoint;
@@ -7009,6 +7022,7 @@ export class Employee {
                     suggested: source ? [] : cited.emptyGuard ? [cited.emptyGuard] : candidateList(sessionRows, since, sinceSeq).candidates.slice(-8).map((m) => m.seq!),
                     reason: cited.error,
                     ...(cited.emptyGuard ? { emptyGuard: cited.emptyGuard } : {}),
+                    ...("rollback" in cited ? { rollback: cited.rollback } : {}),
                   },
                 };
               }
@@ -7330,8 +7344,7 @@ export class Employee {
               t.deliverableRefs = cited.refs;
               delete t.deliverableNeeded;
               delete t.deliverableWarned;
-              delete t.settleNudges;
-              delete t.idleTurnNudges;
+              clearTurnNudges(t);
               delete t.resumedFromWorkspaceLock;
               delete t.waitingAssist;
               delete t.waitStreak;
@@ -8823,6 +8836,7 @@ export class Employee {
                 : reviewAnswer(target) + "\n用户补充：" + rawText;
               delete target.reviewReminder;
               target.supplementPending = true;
+              clearTurnNudges(target);
               target.revision = (target.revision || 0) + 1;
               delete target.hostAcceptance;
               if(audit?.source==="model_chat"&&audit.requirementSource&&audit.actorId&&s.ownerId&&!owner.token&&a.action!=="annotate")
@@ -9231,6 +9245,33 @@ export class Employee {
                 chatReply = { text: answerText, taskId: t.id, assistChoice: chosen?.receipt, noticeId, question };
                 break;
               }
+              // An exact host closeout action is a retry, not a new requirement.
+              // No approval or waiver is inferred. Keep alignment, design, evidence and host checks.
+              const oldCloseout = t.status === "waiting" && !decisionPrompt && t.recovery?.exhausted && t.waiting?.endsWith(SETTLE_CHOICE) &&
+                (commandText === "1" || commandText === LEGACY_ACCEPT);
+              const retryDraft = !decisionPrompt && t.closeoutDraft && t.closeoutDraft.session === t.workSession &&
+                t.closeoutDraft.revision === (t.revision || 0) && commandText === REVIEW_EXISTING;
+              if ((oldCloseout || retryDraft) && t.workSession && !t.supplementPending &&
+                  (await this.store.session(t.workSession)).asyncCoordinator) {
+                const draft = await this.partialReport(t);
+                const refs = draft?.refs?.length ? "已有正文编号 " + JSON.stringify(draft.refs) + "。" : "";
+                t.answer = reviewAnswer(t);
+                delete t.reviewReminder;
+                addReviewReminder(t, "用户选择核对现有结果并交付，需求未变。沿用既有方案，不重做外部操作。"+refs+
+                  "保留已写出的详细报告与截图，注明未核实项，使用现有回执提交 task_complete。仅在缺少必要校验时补充最小只读核验。");
+                this.clearRecovery(t);
+                clearTurnNudges(t);
+                delete t.waitingAssist;
+                t.settlePreferred = true;
+                t.waiting = "";
+                t.status = "queued";
+                t.nextCheckAt = 0;
+                if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
+                this.note(s, t, "answer", owner.name || "用户", answerText);
+                chatReply = { text: answerText, taskId: t.id, assistChoice: chosen?.receipt, noticeId, question };
+                break;
+              }
+              clearTurnNudges(t);
               const unfinished = unfinishedSteps(t.plan);
               const choseSettle = commandText === "1" && !!t.waiting?.includes(SETTLE_CHOICE);
               const settleAccepted = choseSettle && unfinished.length > 0 && t.waiting.includes(unfinishedText(unfinished));
@@ -11056,7 +11097,7 @@ export class Employee {
     delete task.lastUnmetGuard;
     delete task.deliverableNeeded;
     delete task.deliverableWarned;
-    delete task.settleNudges;
+    clearTurnNudges(task);
     task.settlePreferred = false;
     delete task.waitStreak;
     delete task.waitCount;
@@ -11587,6 +11628,7 @@ export class Employee {
   async run(job: Task) {
     let session = "",
       result = "",
+      turnStart: number | undefined,
       lastReply: Message | undefined,
       suspension: void | TaskSuspension = undefined,
       error: any;
@@ -11795,7 +11837,7 @@ export class Employee {
             delete current.reviewFailures;
             delete current.interimDelivery;
             delete current.codingPreviewAttempt;
-            delete current.settleNudges;
+            clearTurnNudges(current);
           }
           if (!scheduled && !current.group) current.continuousDelivery = true;
           else delete current.continuousDelivery;
@@ -11839,7 +11881,7 @@ export class Employee {
           delete current.lastUnmetGuard;
           delete current.deliverableNeeded;
           delete current.deliverableWarned;
-          delete current.settleNudges;
+          clearTurnNudges(current);
           delete current.hadRecovery;
           delete current.toldUserAt;
           current.settlePreferred = false;
@@ -12204,6 +12246,7 @@ export class Employee {
       }
       // Silent Wake: background result, quantum yield, or silent backoff resume avoids pasting another 1800-char resume header.
       const silentWake = (!!(job as Obj)._resumingBackground || !!(job as Obj)._silentWake) && continuing && !chainContext && !supplement && !lockWakeNotice && !task.recovery?.attempts && !handoff && !quotation && !attach.images.length && !attach.files.length;
+      turnStart = after;
       suspension = await this.runtime.run(session, silentWake ? "" : prompt, undefined, input, attach);
       const last = await this.store.lastMessage(session);
       if (last?.role === "assistant" && !last.calls?.length && last.seq! > after) {
@@ -12242,6 +12285,11 @@ export class Employee {
                 if (startedRun && session && !computer) {
                   const stored = await this.store.session(session);
                   t.cwd = stored.cwd;
+                }
+                if (turnStart !== undefined && !computer && t.status === "running" && !t.completion && t.workSession === session &&
+                    (t.recovery || t.simulatedCallNudges || t.bodyNudges || t.settleNudges || t.idleTurnNudges)) {
+                  const { rows } = await this.store.sharedMessages(session);
+                  if (advancedSince(rows, turnStart, t.cycleBoundarySeq || 0)) resetFaultStreak(t);
                 }
                 let liveToRegister: LiveSuspension | undefined;
                 let noticeToEmit: Message | undefined;
@@ -12421,7 +12469,7 @@ export class Employee {
                     }
                     t.settlePreferred = false;
                     delete t.deliverableNeeded;
-                    delete t.settleNudges;
+                    clearTurnNudges(t);
                     if (t.scheduleTemplateId) {
                       t.delivered = true;
                       t.silent = false;
@@ -12431,6 +12479,15 @@ export class Employee {
                   } else if (reviewsDelivery && !computer && !suspension && session && t.workSession === session &&
                       lastReply?.seq && authored(lastReply) && await this.holdTurnDecision(s, t, lastReply.seq, result)) {
                     result = t.waiting!;
+                  } else if (!computer && simulatedCall(lastReply)) {
+                    if ((t.simulatedCallNudges || 0) < 2) {
+                      t.simulatedCallNudges = (t.simulatedCallNudges || 0) + 1;
+                      t.status = "queued";
+                      t.nextCheckAt = Date.now();
+                      addReviewReminder(t, "上轮仅输出了工具调用示例，没有执行。请通过原生工具调用继续。先核对已有回执，禁止重复外部写入，不要将调用示例用作交付正文。");
+                    } else {
+                      this.recover(t, "模型连续输出工具调用文本，未实际执行。");
+                    }
                   } else if (t.scheduleTemplateId && !t.settlePreferred) {
                     this.clearRecovery(t);
                     t.status = "done";
@@ -12443,7 +12500,7 @@ export class Employee {
                     t.result = result;
                     const boundarySeq = session ? await this.store.lastSeq(session) : 0;
                     this.armSchedule(t, Date.now(), boundarySeq);
-                  } else if (t.settlePreferred) {
+                  } else if (t.settlePreferred && !body) {
                     t.status = "waiting";
                     t.nextCheckAt = 0;
                     t.waiting = "任务尚未正式交付。\n" + unfinishedText(unfinishedSteps(t.plan)) +
@@ -12452,16 +12509,22 @@ export class Employee {
                       ? { title:"交付尚未复核", allowCustom:true, reviewDraft:true,
                           quickActions:[{label:"继续原任务",reply:"请保留已有正文，复核后再提交。",tone:"primary"}] }
                       : settleAssist("任务尚未正式交付，请选择处理方式");
-                  } else if (!computer && body && (t.settleNudges || 0) < 2) {
-                    // A delivery body exists but the plan is not settled: point at it instead of pasting it back, so it is cited, not rewritten.
-                    t.settleNudges = (t.settleNudges || 0) + 1;
-                    t.status = "queued";
-                    t.nextCheckAt = Date.now();
-                    const reminder = reviewsDelivery && this.planOptional(t, true)
-                        ? `你在 #${body.seq} 的正文已保存。已完成最新要求时直接单独调用 task_complete(deliverableRefs:[${body.seq}])，说明真实依据和用户变更。不要新建计划、重写正文或重启已撤销的核查。`
-                        : `你在 #${body.seq} 写出了正文（${bodyLength(body)}字），已原样保存，但本轮未调用 task_complete。不要重写或重贴该正文。若它就是本任务交付物：先用 task_progress 按真实情况更新计划（已真实完成的步骤标 completed），再单独调用 task_complete(deliverableRefs:[${body.seq}])；若仍有未完成的步骤，继续执行该步骤。`;
-                    if (reviewsDelivery) addReviewReminder(t, reminder);
-                    else t.answer = (t.answer ? t.answer + "\n" : "") + reminder;
+                  } else if (!computer && body?.seq) {
+                    if ((t.bodyNudges || 0) < 2) {
+                      t.bodyNudges = (t.bodyNudges || 0) + 1;
+                      t.status = "queued";
+                      t.nextCheckAt = Date.now();
+                      addReviewReminder(t, `已保存正文 #${body.seq}。若符合最新要求，直接调用 task_complete(deliverableRefs:[${body.seq}])，附真实依据、限制和用户变更。若只写了摘要，先用已取得的回执补全用户要求的详细报告，保留逐场景步骤、预期、实测结果和必要截图，再引用详细版。不要重贴同一正文、重建计划或重复外部操作。`);
+                    } else {
+                      t.closeoutDraft = { session, revision: t.revision || 0, seq: body.seq };
+                      t.status = "waiting";
+                      t.nextCheckAt = 0;
+                      const done = (t.plan || []).filter((step: Obj) => step.status === "completed").map((step: Obj) => formatUserFacingPhaseAuditStep(step.content));
+                      t.waiting = ["已保存报告草稿，尚未完成交付核验。可沿用已有结果继续核验，或补充具体要求。",
+                        done.length ? "已完成 " + done.join("、") : "", unfinishedText(unfinishedSteps(t.plan))].filter(Boolean).join("\n");
+                      t.waitingAssist = { title: "核对报告草稿", allowCustom: true, reviewDraft: true,
+                        quickActions: [{ label: REVIEW_EXISTING, reply: REVIEW_EXISTING, tone: "primary" }] };
+                    }
                   } else if (!computer && this.canSettleNudge(t, result, reviewsDelivery)) {
                     // Same-cycle correct: re-queue immediately with a nudge instead of waiting on recover backoff.
                     t.settleNudges = (t.settleNudges || 0) + 1;
@@ -12491,9 +12554,10 @@ export class Employee {
                     t.answer = (t.answer ? t.answer + "\n" : "") +
                       `[继续执行提醒] 上一轮仅输出了文字说明并结束，但计划仍有未完结步骤（${unresolvedList}）。请直接发起下一步工具调用（继续执行、调用 task_wait/task_ask_user 挂起等待，或在完成验证后更新计划并 task_complete），不要仅回复说明文字就结束本轮。${pausedHint}`;
                   } else {
-                    this.recover(t, "执行轮已结束但未验证交付。" + (body
-                      ? `上次正文 #${body.seq}（${bodyLength(body)}字）已原样保存，可直接 deliverableRefs:[${body.seq}] 引用，不要重写或重贴；开头：${[...String(body.text).trim()].slice(0, 80).join("")}`
-                      : "上次结果：" + result));
+                    const note = result.trim();
+                    const safe = note && note.length < BODY_CHARS &&
+                      !/deliverableRefs?|task_\w+|<thinking>|\[Called tool|\[Delivered this turn\]/i.test(note);
+                    this.recover(t, "执行轮已结束但未验证交付。" + (safe ? "上次进展：" + note : "将沿用已取得的结果，继续核对未完成项。"));
                   }
                 }
                 // task_complete 会先把重复任务标成 done；周期还在，就回到同一条的下一拍，不另开。

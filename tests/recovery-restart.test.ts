@@ -60,13 +60,13 @@ test("healthy task_wait/task_ask_user clears active recovery budget and stops st
     assert.equal(current.recovery, undefined, "healthy defer clears active recovery cycle");
     assert.equal(current.hadRecovery, true, "task remembers it once recovered");
 
-    // Next healthy resume has no stale [通用恢复模式] prompt, and still cannot bypass settled-plan verification.
+    // A direct completion on the coordinator must hit the host gate before the plan check.
     let nextPrompt = "";
     runtime.run = async (_session, prompt) => {
       nextPrompt = prompt;
       await assert.rejects(
         employee.execute(job.id, { action: "complete", deliverableRef: [], text: "shortcut without plan" }),
-        /settled plan|verified plan|尚未交付/,
+        /当前任务必须由宿主门禁校验/,
       );
       await employee.execute(job.id, { action: "help", text: "please confirm scope" });
     };
