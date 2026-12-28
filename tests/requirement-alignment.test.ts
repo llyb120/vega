@@ -129,17 +129,22 @@ test("understanding notices distinguish a decision from a restatement and show t
   task.revision = (task.revision || 0) + 1;
   const decision = addUnderstanding(task, {...reworded,change:"归档的阶段也能找到，已删除的仍不可见。"})!;
   assert.equal(currentUnderstanding(task)?.change, decision.change);
-  assert.equal(alignmentMessage(decision, first), "");
+  assert.equal(alignmentMessage(decision, reworded), "", "a change blurb on its own is not an amended goal");
   assert.equal(addUnderstanding(task, decision), undefined);
   const amended = addUnderstanding(task, update)!;
-  assert.equal(alignmentMessage(amended, first), "**需求理解 · V4**\n\n" + update.change + "\n\n" + update.acceptance);
+  for(const value of [update.change,update.constraints,update.acceptance])assert.ok(alignmentMessage(amended,first).includes(value));
   const question = addUnderstanding(task, interpretation, "是否包含历史？")!;
   assert.equal(alignmentMessage(question, decision), "");
   const echo = addUnderstanding(task, {...interpretation, finding: interpretation.goal})!;
-  assert.equal(alignmentMessage(echo), "");
+  assert.ok(alignmentMessage(echo).includes(interpretation.goal),"a complete first intent does not need an independent finding");
+  for(const key of ["goal","constraints","assumptions","acceptance","counterexample"] as const) {
+    const next={...first,[key]:"这一项的实质要求已经改变",version:first.version+1,revision:first.revision+1};
+    assert.ok(alignmentMessage(next,first).includes("这一项的实质要求已经改变"));
+  }
+  assert.match(alignmentMessage({...first,constraints:undefined,version:2},first),/移除/);
 });
 
-test("source discovery can register a plan first; silent alignment remains current without a reviewer", async t => {
+test("source discovery stays silent until a concrete intent is recorded, even without a finding", async t => {
   const {engine,enable,run,notices,log,store} = await fixture(t);
   await enable();
   const plan = [{content:"查看来源",status:"in_progress"},{content:"整理",status:"pending"}];
@@ -162,7 +167,7 @@ test("source discovery can register a plan first; silent alignment remains curre
   assert.match(replies[1].text!,/alignment_needed/);
   assert.equal(task.status,"done",JSON.stringify(rows.slice(-4).map(m=>m.text?.slice(-190))));
   assert.equal(task.stepOutputs?.length || 0,0);
-  assert.equal((await notices()).length,0);
+  assert.deepEqual((await notices()).map(m=>m.requirementNoticeVersion?.number),[1]);
   const context=await alignmentContext(store,(await store.session(task.workSession!))!,task,{completeSource:true});
   assert.equal(context?.understanding?.counterexample,interpretation.counterexample);
 });
@@ -250,12 +255,13 @@ test("shared BOT sends meaningful updates only to the creator, without echoing s
   const progress = async (session: string) => (await store.messages(session)).filter(m => m.progress).map(m => m.text);
   assert.deepEqual(await progress(chat.id), []);
   const messages = await progress(dialog.id);
-  assert.equal(messages.length, 2);
-  assert.match(messages[0]!, /需求理解 · V2/);
-  assert.equal(messages[1], "正在整理阶段报告");
+  assert.equal(messages.length, 3);
+  assert.match(messages[0]!, /需求理解 · V1/);
+  assert.match(messages[1]!, /需求理解 · V2/);
+  assert.equal(messages[2], "正在整理阶段报告");
 });
 
-test("combined preview and updated understanding post a single message and retry cleanly", async t => {
+test("one progress call sends distinct versioned intent and artifact, duplicate calls post neither", async t => {
   const {engine,enable,run,notices,store,chat}=await fixture(t);
   await enable();
   let turn=0;
@@ -271,7 +277,13 @@ test("combined preview and updated understanding post a single message and retry
   const result=await run();
   assert.equal(result.status,"done");
   assert.equal((await notices()).length,1);
-  assert((await notices())[0].stepOutput);
+  const n=(await notices())[0];
+  assert.equal(n.stepOutput,undefined);
+  assert.equal(n.requirementNoticeVersion?.number,1);
+  assert.equal(turn,3,"no new model turn");
+  const artifact=(await store.messages(chat.id)).find(m=>m.stepOutput);
+  assert.equal(artifact?.text,"初稿供查看");
+  assert.equal(artifact?.requirementNoticeVersion,undefined);
   assert.equal((await store.messages(chat.id)).filter(m=>m.stepOutput).length,1);
 });
 

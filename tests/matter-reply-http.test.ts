@@ -129,4 +129,30 @@ test("real H3 matter reply uses one scoped current DM, deduplicates, declines cr
  await idle(b.session);
  assert.equal(ordinaryRsi,0);
  assert.equal((await all()).filter(x=>x.rsi?.kind==="plan"&&x.text===rsiAuto).length,1);
+ // A live owner-selected source is positive evidence as well as a fence.
+ // The new cadence must refer to this actual user's original direction.
+ const boundRoot=await root("校对样例资料索引","cadence",ownerHeaders);
+ let scopeCalls=0;engine.providers.chat=async()=>{scopeCalls++;return {role:"assistant",text:"已读这条消息。"};};
+ await post(base+"/messages",{text:"持续校对样例资料索引",matterReply:boundRoot.ref,clientMessageId:"bound-cadence-good-001"},200,ownerHeaders);
+ await idle(boundRoot.session);
+ const grants=(await all()).filter(x=>x.rsi?.kind==="plan");
+ assert.equal(grants.length,2);const linked=grants.find(x=>x.text==="持续校对样例资料索引");
+ assert.equal(linked?.rsi?.handoff?.anchorTaskId,boundRoot.task.id);assert.equal(scopeCalls,0);
+ await post(base+"/messages",{text:"持续修复完全不同的排版项目",matterReply:boundRoot.ref,clientMessageId:"bound-cadence-wrong-001"},200,ownerHeaders);
+ await idle(boundRoot.session);assert.equal((await all()).filter(x=>x.rsi?.kind==="plan").length,2);
+ assert.equal(scopeCalls,1,"unsupported or mismatched selected direction must not create a new independent grant");
+ const research=await root("调研 样例仓储 有哪些可优化的内容","cadence-research",ownerHeaders);
+ scopeCalls=0;engine.providers.chat=async()=>{scopeCalls++;return {role:"assistant",text:"已读取。"};};
+ for(const [i,text] of ["持续优化 另一个样例库房","持续优化 样例仓储和另一个库房","持续修复 样例仓储"].entries()){
+   await post(base+"/messages",{text,matterReply:research.ref,clientMessageId:"research-cadence-denial-00"+i},200,ownerHeaders);
+   await idle(research.session);
+   assert.equal((await all()).filter(x=>x.rsi?.kind==="plan").length,2,"same resource and researched action must both be established");
+ }
+ assert.equal(scopeCalls,3);
+ await post(base+"/messages",{text:"持续优化 样例仓储",matterReply:research.ref,clientMessageId:"bound-research-cadence-good"},200,ownerHeaders);
+ await idle(research.session);
+ const linkedResearch=(await all()).find(x=>x.rsi?.kind==="plan"&&x.text==="持续优化 样例仓储");
+ assert.equal(linkedResearch?.rsi?.handoff?.anchorTaskId,research.task.id);
+ assert.equal(linkedResearch?.rsi?.handoff?.matterId,research.ref.matterId);
+ assert.equal(scopeCalls,3,"explicit selected investigated resource needs no additional classifier");
 });

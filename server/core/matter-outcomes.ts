@@ -1,7 +1,7 @@
 // A publication reference belongs to an authorized matter/task edge, never to
 // a title, execution chain, or presumed one-to-one chat-message association.
 import { createHash } from "node:crypto";
-import { RSI_MATTER_GRANT, RSI_MATTER_WORK, hasRsiMatterEdge, readRsiMatterGrant, rsiMatterPublication, validRsiGrant, validRsiMatterWork, type RsiMatterGrant, type RsiMatterWork } from "./rsi-matter";
+import { RSI_MATTER_GRANT, RSI_MATTER_WORK, hasRsiMatterEdge, readRsiMatterGrant, rsiPresentationOrigin, rsiMatterPublication, validRsiGrant, validRsiMatterWork, type RsiMatterGrant, type RsiMatterWork } from "./rsi-matter";
 import type { Store } from "./store";
 import type { Task } from "./employee";
 import {effectiveIntent as intent,intentId,validIntent,intentDetail} from "./matter-intent-projection";
@@ -35,6 +35,16 @@ const isActive=(t:Task)=>!["done","failed","cancelled","stopped","sealed","delet
 const text=(v:unknown)=>typeof v==="string"?v.trim():"";
 const kindFor=(record:MatterRecord,lane:Lane)=>"matter-feed:"+record.id+":"+lane;
 const memberKind=(employee:string,id:string)=>"matter-members:"+employee+":"+id;
+// An owner's autonomous results can now live next to ordinary shared updates.
+// Select shared rows before LIMIT so private activity cannot displace a public
+// result or create an empty "more" page. The shared watermark is frozen until
+// another ordinary event actually arrives; owner-only work cannot age it.
+const audienceRows=(view:ReadView)=>view.mine?"":" AND JSON_EXTRACT(data,'$.rsiGrant') IS NULL";
+async function audienceWater(store:Store,matter:string,view:ReadView){
+ const shared=!view.mine?await store.object<number>("matter-shared-water",matter):undefined;
+ return Number(shared??await store.object("matter-feed-water",matter))||0;
+}
+
 function decision(t:Task) {
  const question=text(t.status==="waiting"?t.waiting:t.status==="approval"?t.approval:"");
  return question&&legal(t.attentionSeq)?{question,src:digest([t.status,t.attentionSeq,t.revision??0,question])}:undefined;
@@ -70,6 +80,12 @@ async function recordMember(store:Store,employee:string,t:Task,matter:MatterReco
  await store.run("UPDATE objects SET data=data+1 WHERE kind=? AND id=?","matter-feed-water",matter.id);
  if(await store.object(stream+":source",edge))return;
  const seq=Number(await store.object("matter-feed-water",matter.id));if(!legal(seq))throw Error("Invalid matter event sequence");
+ if(rsiGrant&&matter.rootTaskId!==rsiGrant){
+   await store.run("INSERT OR IGNORE INTO objects(kind,id,data) VALUES(?,?,?)","matter-shared-water",matter.id,String(seq-1));
+ }else if(!rsiGrant){
+   await store.run("UPDATE objects SET data=? WHERE kind=? AND id=?",String(seq),"matter-shared-water",matter.id);
+ }
+
  const k=key(at,seq),f=family?digest([employee,matter.id,t.id,m.binding??null,kind,family]):undefined;
  const head=f?await store.object<string>(stream+":family",f):undefined;
  const chain=f?"matter-family:"+f:"";
@@ -204,9 +220,23 @@ async function projectionMembers(store:Store,pairs:readonly (readonly [string,st
 }
 // Keep #234's one batched ordinary projection. Read the extra execution
 // owner and grant/work edges only for genuinely scoped owner RSI groups.
-async function projectionInputs(store:Store,employee:string,groups:ProjectionGroup[]){
+async function projectionInputs(store:Store,employee:string,groups:ProjectionGroup[],view:ReadView){
+ // Only the grant owner may expand a private published event inside the
+ // otherwise ordinary matter. Never read private work text for shared views.
+ groups=groups.map(g=>({...g,rows:g.rows.filter(x=>!x.ref.rsiGrant||view.mine&&view.user===g.record.scope.ownerId)}));
+ const linked=new Map<string,RsiMatterGrant>();
+ const candidates=[...new Set(groups.filter(g=>!g.grant).flatMap(g=>g.rows.flatMap(x=>x.ref.rsiGrant?[x.ref.rsiGrant]:[])))];
+ if(candidates.length){
+   const plans=await store.matterTasksByIds(candidates,["rsi"]);
+   await Promise.all(candidates.map(async id=>{
+     const p=plans.get(id);if(p?.employee!==employee||!p.task.rsi?.handoff)return;
+     const g=await readRsiMatterGrant(store,employee,view.user,p.task);
+     if(g?.grant.handoff&&await rsiPresentationOrigin(store,employee,view.user,g.grant))linked.set(id,g.grant);
+   }));
+ }
+
  const refs=groups.flatMap(g=>g.rows.map(r=>r.ref)),ids=refs.map(r=>r.task);
- const rsiIds=new Set(groups.filter(g=>g.grant).flatMap(g=>g.rows.filter(r=>r.ref.rsiGrant===g.grant!.plan).map(r=>r.ref.task)));
+ const rsiIds=new Set(groups.flatMap(g=>g.rows.filter(({ref:r})=>r.rsiGrant&&(r.rsiGrant===g.grant?.plan||linked.get(r.rsiGrant)?.handoff?.matterId===g.record.id)).map(r=>r.ref.task)));
  const pairs=groups.filter(g=>!g.grant).flatMap(g=>g.rows.map(r=>[memberKind(employee,g.record.id),r.ref.member] as const));
  const tasksRead=async()=>{
   const ordinary=store.matterTasksByIds(ids.filter(id=>!rsiIds.has(id)),refs.filter(r=>!rsiIds.has(r.task)).map(r=>r.kind));
@@ -224,17 +254,19 @@ async function projectionInputs(store:Store,employee:string,groups:ProjectionGro
  const sessions=new Set<string>();for(const {task:t} of tasks.values())for(const s of (t.stepOutputs||[]))if(s.session)sessions.add(s.session);
  for(const p of releases.values())sessions.add(p.session);
  const cuts=await store.objectsByIds<{generation?:string;whole?:boolean}>("retired-session-context",[...sessions]);
- return {tasks,members,retired,releases,snaps,cuts,work,workRecords,workMembers,grants:new Map<string,string|undefined>()};
+ return {tasks,members,retired,releases,snaps,cuts,work,workRecords,workMembers,linked,grants:new Map<string,string|undefined>()};
 }
 async function project(store:Store,employee:string,record:MatterRecord,view:ReadView,rows:ProjectionRows,full:boolean,timeline=false,grant?:RsiMatterGrant,prepared?:Awaited<ReturnType<typeof projectionInputs>>) {
- const {tasks,members,retired,releases,snaps,cuts,work,workRecords,workMembers,grants}=prepared||await projectionInputs(store,employee,[{record,rows,grant}]);
+ const {tasks,members,retired,releases,snaps,cuts,work,workRecords,workMembers,linked,grants}=prepared||await projectionInputs(store,employee,[{record,rows,grant}],view);
  const out:(Card & {kind:Kind})[]=[];
  for(const {id,ref:r} of rows){
   const got=tasks.get(r.task),t=got?.task as Task|undefined,m=members.get(memberKind(employee,record.id)+"\0"+r.member);
   if(!t||got!.employee!==employee||t.id!==r.task||retired.has(t.id)||t.status==="deleted")continue;
-  if(grant){
+  const candidate=r.rsiGrant?linked.get(r.rsiGrant):undefined;
+  const eventGrant=grant||(candidate?.handoff?.matterId===record.id?candidate:undefined);
+  if(eventGrant){
    const w=work.get(r.task),wm=w&&workMembers.get(memberKind(employee,w.matter)+"\0"+w.member);
-   if((r.kind!=="report"&&r.kind!=="step")||r.rsiGrant!==grant.plan||!w||w.member!==r.member||w.binding!==r.binding||!validRsiMatterWork(w,workRecords.get(w.matter),wm,t,grant))continue;
+   if((r.kind!=="report"&&r.kind!=="step")||r.rsiGrant!==eventGrant.plan||!w||w.member!==r.member||w.binding!==r.binding||!validRsiMatterWork(w,workRecords.get(w.matter),wm,t,eventGrant))continue;
   }else if(r.rsiGrant||!ordinary(t)||t.matterId!==record.id||
      !fitsTask(record,employee,record.scope.ownerId,t)||memberKey(t)!==r.member||!m||m.taskId!==t.id||m.binding!==r.binding||
      m.scopeKey!==scopeKey(record.scope))continue;
@@ -332,7 +364,7 @@ async function projectBotArtifactPointers(store:Store,employee:string,owner:stri
   }else if(ordinary(t.task))allowed.set(record.id,{record});
  }
  const groups:ProjectionGroup[]=[...allowed.values()].map(x=>({...x,rows:candidates.filter(v=>v.record.id===x.record.id).map(v=>({id:v.p.event,ref:v.ref}))}));
- const prepared=await projectionInputs(store,employee,groups),out:BotArtifactCard[]=[];
+ const prepared=await projectionInputs(store,employee,groups,view),out:BotArtifactCard[]=[];
  for(const group of groups){
   const projected=await project(store,employee,group.record,view,group.rows,full,true,group.grant,prepared);
   for(const c of projected){
@@ -548,12 +580,12 @@ export async function matterDirectoryProgress(store:Store,employee:string,owner:
   if(g&&p?.employee===employee&&!retiredPlans.has(id)&&validRsiGrant(g,record,m,p.task,employee,owner))directoryGrants.set(record.id,g);
  }
  const streams=actual.flatMap(record=>[kindFor(record,"outcomes"),...(view.alignment&&!directoryGrants.has(record.id)?[kindFor(record,"intents")]:[])]);
- const rows=streams.length?await store.all(streams.map((_,i)=>"SELECT * FROM (SELECT kind,id,data FROM objects WHERE kind=? ORDER BY id DESC LIMIT 8) AS r"+i).join(" UNION ALL "),...streams):[];
+ const rows=streams.length?await store.all(streams.map((_,i)=>"SELECT * FROM (SELECT kind,id,data FROM objects WHERE kind=?"+audienceRows(view)+" ORDER BY id DESC LIMIT 8) AS r"+i).join(" UNION ALL "),...streams):[];
  const byStream=new Map<string,ProjectionRows>();
  for(const row of rows){const r=JSON.parse(row.data) as EventRef;if(r.kind!=="intent"&&r.replaced)continue;
   const bucket=byStream.get(row.kind)||[];bucket.push({id:row.id,ref:r});byStream.set(row.kind,bucket);}
  const groups=actual.map(record=>({record,grant:directoryGrants.get(record.id),rows:[...(byStream.get(kindFor(record,"outcomes"))||[]),...(byStream.get(kindFor(record,"intents"))||[]) ]}));
- const prepared=await projectionInputs(store,employee,groups);
+ const prepared=await projectionInputs(store,employee,groups,view);
  const result=new Map<string,{createdAt?:number;canReply:boolean;recent?:{key:string;at:number;kind:Kind;title:string;text?:string}}>();
  for(const {record,rows,grant} of groups){
   const cards=(await project(store,employee,record,view,rows,false,true,grant,prepared)).filter(c=>c.kind!=="intent"||c.current).sort(newestFirst);
@@ -743,7 +775,7 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
   }
   return card&&{matterId,card:publicCard(card)};
  }
- const current=matter?Number(await store.object("matter-feed-water",matter.id))||0:0;
+ const current=matter?await audienceWater(store,matter.id,view):0;
  let ceiling=current,legacyCeiling=0,archiveCeiling=0,cutoff=Date.now(),tail="";
  if(before){
   const m=/^([a-f0-9]{24})\.(\d{1,16})\.(\d{1,16})\.(\d{1,16})\.(\d{1,16})\.(.+)$/.exec(before);
@@ -759,7 +791,7 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
  const size=Math.max(16,Math.min(64,limit+1)),cards:Card[]=[],eventRefs=new Map<string,EventRef>();
  let more=false;
  for(let page=0;page<4;page++){
-  const seek=(stream:string)=>stream?store.all("SELECT id,data FROM objects WHERE kind=?"+(tail?" AND id<?":"")+" ORDER BY id DESC LIMIT ?",stream,...(tail?[tail]:[]),size):Promise.resolve([]);
+  const seek=(stream:string)=>stream?store.all("SELECT id,data FROM objects WHERE kind=?"+audienceRows(view)+(tail?" AND id<?":"")+" ORDER BY id DESC LIMIT ?",stream,...(tail?[tail]:[]),size):Promise.resolve([]);
   const [a,b,l,h]=await Promise.all([seek(outcomes),seek(intents),legacy?legacy.projectedIntentTimelinePage(anchor,legacyCeiling,tail,size):Promise.resolve({cards:[],frontier:"",more:false}),
    archives?archives.projectedArchiveTimelinePage(anchor,archiveCeiling,cutoff,tail,size):Promise.resolve({cards:[],frontier:"",more:false})]);
   const raw=[...a,...b].sort((x,y)=>x.id===y.id?0:x.id>y.id?-1:1),native=raw.slice(0,size);
@@ -850,7 +882,7 @@ export async function readMatterFeed(store:Store,e:string,owner:string,t:Task,vi
   const card=r&&(await project(store,e,matter,view,[{id:exact,ref:r}],true,false,rsi?.grant))[0];
   return card&&{matterId:matter.id,card:publicCard(card)};
  }
- const watermark=Number(await store.object("matter-feed-water",matter.id))||0;
+ const watermark=await audienceWater(store,matter.id,view);
  let ceiling=watermark,tail="";
  if(before){
   const m=/^([a-f0-9]{24})\.(\d{1,16})\.(.+)$/.exec(before);
@@ -866,7 +898,7 @@ export async function readMatterFeed(store:Store,e:string,owner:string,t:Task,vi
  // This preserves ordering when a large sparse native stream requires another
  // cursor and avoids falling past an unseen, more recent registered intent.
  for(let page=0;page<4;page++){
-  const raw=await store.all("SELECT id,data FROM objects WHERE kind=?"+(tail?" AND id<?":"")+" ORDER BY id DESC LIMIT ?",stream,...(tail?[tail]:[]),size);
+  const raw=await store.all("SELECT id,data FROM objects WHERE kind=?"+audienceRows(view)+(tail?" AND id<?":"")+" ORDER BY id DESC LIMIT ?",stream,...(tail?[tail]:[]),size);
   const rows=raw.flatMap(row=>{const r=JSON.parse(row.data) as EventRef;return r.seq<=ceiling&&(lane==="intents"||!r.replaced||r.replaced>ceiling)?[{id:row.id,ref:r}]:[];});
   cards.push(...await project(store,e,matter,view,rows,false,false,rsi?.grant));more=raw.length===size;
   frontier=raw.at(-1)?.id||frontier;
@@ -915,7 +947,7 @@ export async function listRegisteredMatters(store:Store,e:string,owner:string,li
  const potential=entries.filter(({t})=>ordinary(t)).map(({t})=>t.id);
  const dedicated=new Set((potential.length?await store.all("SELECT id FROM objects WHERE kind IN (?,?) AND id IN ("+potential.map(()=>"?").join(",")+")",RSI_MATTER_GRANT,RSI_MATTER_WORK,...potential):[]).map(row=>row.id));
  const projected=entries.flatMap(({r,t})=>{const m=checked.get(JSON.stringify([memberKind(e,r.id),memberKey(t)]));
- return m?.taskId===t.id&&m.scopeKey===scopeKey(r.scope)&&(!t.rsi?!dedicated.has(t.id):!retiredGrants.has(t.id)&&plans.get(t.id)?.employee===e&&validRsiGrant(grants.get(t.id),r,m,plans.get(t.id)!.task,e,owner))?[{id:r.id,anchor:t.id,title:r.title}]:[];});
+ return m?.taskId===t.id&&m.scopeKey===scopeKey(r.scope)&&(!t.rsi?!dedicated.has(t.id):!grants.get(t.id)?.handoff&&!retiredGrants.has(t.id)&&plans.get(t.id)?.employee===e&&validRsiGrant(grants.get(t.id),r,m,plans.get(t.id)!.task,e,owner))?[{id:r.id,anchor:t.id,title:r.title}]:[];});
  const ids=new Set(raw.slice(0,limit).map(row=>row.id));
  return {items:projected.filter(row=>ids.has(row.id)),...(focus&&{focused:projected.find(row=>row.id===focus)??null}),
  ...(raw.length>limit&&{before:raw[limit-1].id})};

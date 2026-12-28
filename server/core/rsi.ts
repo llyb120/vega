@@ -1,3 +1,4 @@
+
 import type { Task } from "./employee";
 
 export type Rsi = {
@@ -7,6 +8,8 @@ export type Rsi = {
   quiet?: number;
   lastScan?: number;
   item?: string;
+  /** Read-only, owner-DM antecedent; never execution authority or an inherited workspace. */
+  handoff?: { anchorTaskId:string; matterId:string; proof:string; session:string; sourceSeq:number; releasedVersion?:string };
 };
 
 /** The immutable plan id is the grant generation: a stopped plan never resumes.
@@ -51,17 +54,169 @@ export function rsiFull(tasks: Task[]) {
   return work.length >= 10 || work.filter(t => !["approval", "waiting", "review_paused"].includes(t.status)).length >= 5;
 }
 
-export function rsiDirection(text: string) {
-  if (/(?:不要|停止|关闭|取消|暂停|不用|无需|禁止|别再|不再).{0,40}(?:持续|长期|一直|循环|自动|找活|盯着|rsi)|\b(?:stop|disable|cancel|don't)\b.{0,16}\brsi\b/iu.test(text)) return false;
-  if (/^(?:请问|如何|怎么|为什么|什么是|解释|介绍|讨论|分析一下)|[?？]\s*$/u.test(text)) return false;
-  return /(?:持续(?!集成|时间|多久|性|交付)|长期|一直|不断|循环|自动).{0,32}(?:找活|检查|领取|处理|跟进|监控|核查|校对|维护|推进|工作|优化|整理|修复|巡检|执行)|找活|有活就|有新的?就|盯着|接着找|(?:开启|启用|使用|打开)\s*rsi\s*模式|continu(?:ous(?:ly)?|ally)\s+(?:check|work|monitor|review)|keep (?:checking|working|monitoring)/iu.test(text);
-}
+// Persistent work is an authority boundary, not intent similarity. Parse
+// one affirmative finite grammatical form and consume every qualifier. Neither
+// a natural-language guess nor the model's continuous flag is authorization.
+// Unrecognized free-form mixed statements stay in ordinary chat.
+const actions="改进|优化|推进|修复|找活|检查|领取|处理|跟进|监控|核查|校对|维护|工作|整理|巡检|执行";
+const cadence="(?:自动)?(?:持续|长期|一直|不断|循环)(?:自动)?";
+const action="(?:"+actions+")(?:并(?:"+actions+"))?";
+const address=/^(?:(?:请你|请|麻烦你|麻烦|帮我|给我|为我|替我|我希望你|希望你|从现在起|接下来|以后|你)\s*)+/u;
+const sourcePreposition="从|去|到|在|围绕|根据|按";
 
-// Only an imperative addressed to this bot bypasses model routing. Explanations,
-// quoted samples, tool-building requests and ambiguous follow-ups stay in chat.
-export function explicitRsiRequest(request: string) {
-  return /^(?:请|麻烦|希望|以后|接下来|从现在起|你|帮我|给我|为我|替我|\s)*(?:(?:持续|长期|不断|一直)(?:(?:从|去|到|在|围绕|根据|按)[^。！？!?\n]{1,100}?(?:找活|领取|处理|跟进|检查|校对|维护|整理|巡检)|(?:处理|跟进|核查|监控|校对|维护|整理|巡检|检查|找活).{2,})|盯着.{2,50}(?:有新|有活|接着做)|(?:从|去|到|在).{1,60}(?:持续|长期|自动)找活)/u.test(request) &&
-    !/(?:代码|脚本|工具|服务|程序|功能|方案|系统|模式)(?:怎么|如何|实现|用来)|(?:写|开发|实现|设计)(?:一[个套份])?(?:脚本|工具|功能|系统|程序|方案)/u.test(request);
+// A resource is an explicit identifier, a literal URL, or a bounded
+// nominal expression composed of resource types and name atoms. These
+// categories are independent of any particular project or title. Sentence
+// predicates and uninstantiated demonstratives are not name atoms.
+const plainId=/^[A-Za-z0-9][A-Za-z0-9_.@\/-]{0,95}$/u;
+const unboundId=/^(?:it|this|that|these|those|them|here|there|something|everything|anything|someone|whatever|all|unknown|object|task|project|work|item|the|a|an|current|existing|previous|next|another|other|please|wait|later|hold|stop|now|today|tomorrow|none|nothing|not|no|yes)$/iu;
+function idScope(s:string){return plainId.test(s)&&!unboundId.test(s)&&/[A-Za-z]/u.test(s);}
+const orderedKinds=[
+  "待校对清单","待办清单","资料索引","证据结果","套餐变化","模型目录","工作日志","访问日志","服务日志","测试日志","检查记录","巡检记录","变更记录","任务记录",
+  "代码库","数据库","数据表","配置文件","配置项","工作台","看板","控制台","客户端","服务端","前端","后端","仓库","官网","网站","网页","域名","接口","邮箱",
+  "文档","文件","档案","资料","证据","报表","报告","账本","表格","日志","记录","目录","索引","清单","待办","库存","库房","仓储","果园","数据","产品","模型","组件","模块",
+  "页面","界面","样式","布局","移动端","桌面端","浏览器","资源池","对话体验","体验","流程","系统","服务","程序","源代码","代码","工具","脚本","机制","策略","设置","配置","权限","工单","订单","队列","管线","流水线",
+  "项目","工程","计划","来源","事项","任务","委托","功能","平台","范围","测试","结果","内容","设施","设备","环境"
+].sort((a,b)=>b.length-a.length);
+const genericKinds=new Set(["项目","工程","计划","来源","事项","任务","委托","功能","平台","范围","测试","结果","内容","环境"]);
+const unboundHanLabel=new Set([...genericKinds,"对象","事情","东西","工作","活"]);
+const plainHan=/^[\p{Script=Han}]{1,20}$/u;
+function hanName(s:string){
+  // No open-ended CJK sentence in a resource label. Remove only ordinary
+  // nominal modifiers, then reject grammatical markers of a predicate,
+  // modality, speaker, temporal instruction or deixis. This is not a list of
+  // particular refusal sentences; every segment must fit the resource grammar.
+  const name=s.replace(/^(?:其他|另一个|样例|测试|示例|正式|实际|生产)+/u,"");
+  return (!name||plainHan.test(name))&&!/[我你它这那该此谁何哪若否不没未勿别先再等就才仅只也请让要须需并和与或且但而吗么吧呢啦啊了着过]/u.test(name)&&
+    !/(?:上述|上面|前面|之前|刚才|原来|当前|目前|今天|明天|以后)/u.test(name);
+}
+const nameModifiers=/^(?:其他|另一个|样例|测试|示例|正式|实际|生产|内部|外部|公开|业务|历史|本地|远程|自动化|开发|验收|调研|运行|部署|定期|线上|离线|自定义)+/u;
+const nominalComponents=[...orderedKinds,"维护","巡检","校对","核查","观测","改进","构建","部署","开发","验收"].sort((a,b)=>b.length-a.length);
+function nominalLabel(label:string,alreadyNamed:boolean){
+  const name=label.replace(nameModifiers,"");
+  if(!name)return true;
+  // A single opaque name atom is allowed before a typed resource. Once
+  // a name or resource type is present, all additional pieces must be
+  // recognized noun components, not another free-form subject/predicate.
+  let at=-1;
+  for(const noun of nominalComponents){
+    const index=name.indexOf(noun);
+    if(index>=0&&(at<0||index<at))at=index;
+  }
+  if(at<0)return !alreadyNamed&&hanName(name);
+  if(at>0&&(alreadyNamed||!hanName(name.slice(0,at))))return false;
+  let remaining=name.slice(at);
+  while(remaining){
+    const noun=nominalComponents.find(n=>remaining.startsWith(n));
+    if(!noun)return false;
+    remaining=remaining.slice(noun.length).replace(nameModifiers,"");
+  }
+  return true;
+}
+function hanResource(s:string,alreadyNamed=false){
+  const parts=s.trim().replace(/\s*的\s*/gu,"的").split("的");
+  if(!parts.length||parts.length>3)return false;
+  let named=alreadyNamed;
+  for(const [i,part] of parts.entries()){
+    const kind=orderedKinds.find(k=>part.endsWith(k));
+    if(!kind)return false;
+    const label=part.slice(0,-kind.length).trim();
+    if(label&&!nominalLabel(label,named))return false;
+    // A bare broad type cannot instantiate a new source. A following
+    // resource component, or an explicit mixed identifier, can qualify it.
+    if(genericKinds.has(kind)&&!named&&(!label||((label==="另一个"||label==="其他")&&i===parts.length-1)))return false;
+    if(!label&&!plainHan.test(kind))return false;
+    named=true;
+  }
+  return named;
+}
+const englishKinds="server logs|access logs|service logs|test logs|model catalog|evidence chain|task queue|inventory status|repository|repositories|repo|repos|website|site|dashboard|inventory|logs|log|documentation|docs|records|catalog|index|report|reports|queue|tickets|issues|backlog|service|server|client|application|app|agent|project|system|pipeline|workflow|results|database|directory|folder";
+function namedScope(raw:string){
+  const s=raw.trim();
+  if(!s||s.length>180)return false;
+  if(/^https?:\/\//i.test(s)){
+    // A real URL is a literal scope, not an inferred website name or a
+    // trailing conditional expression. No embedded credentials or prose.
+    if(!/^https?:\/\/[A-Za-z0-9._~:\/?#\[\]@!$&'()*+,;=%-]+$/i.test(s)||s.endsWith("?"))return false;
+    try{const u=new URL(s);return !!u.hostname&&!u.username&&!u.password;}catch{return false;}
+  }
+  if(idScope(s)||hanResource(s))return true;
+  const explicitQuoted=/^(?:(?:项目|仓库|网站|来源|模块)\s*[:：]?\s*)?(?:「([^」]+)」|“([^”]+)”|"([^"]+)"|\x60([^\x60]+)\x60)(?:\s*(?:项目|仓库|网站|来源|模块))?$/u.exec(s);
+  if(explicitQuoted){const label=explicitQuoted.slice(1).find(Boolean)!;return idScope(label)||hanResource(label)||plainHan.test(label)&&hanName(label)&&!unboundHanLabel.has(label)&&label!=="上面"&&label!=="上述对象";}
+  const mixedAfter=/^([A-Za-z0-9][A-Za-z0-9_.@\/-]{0,95})\s*(?:的\s*)?([\p{Script=Han}][\p{Script=Han}\s]{0,64})$/u.exec(s);
+  if(mixedAfter&&idScope(mixedAfter[1])&&hanResource(mixedAfter[2],true))return true;
+  const mixedBefore=/^([\p{Script=Han}][\p{Script=Han}\s]{0,64})\s*([A-Za-z0-9][A-Za-z0-9_.@\/-]{0,95})$/u.exec(s);
+  if(mixedBefore&&plainId.test(mixedBefore[2])&&!unboundId.test(mixedBefore[2])&&hanResource(mixedBefore[1],true))return true;
+  const english=new RegExp("^(?:([A-Za-z0-9][A-Za-z0-9_.@\\/-]{0,95})\\s+)?(?:"+englishKinds+")$","iu").exec(s);
+  return !!english&&(english[1]?idScope(english[1]):!/^(?:project|system|task|work|item|agent|app|application|client|service)$/iu.test(s));
+}
+const directCompact=new RegExp("^(?:"+cadence+")\\s*("+action+")\\s*(.+)$","u");
+const fromVerb=new RegExp("^(?:"+cadence+")\\s*(?:"+sourcePreposition+")\\s*(.+?)\\s*("+action+")$","u");
+const toVerb=new RegExp("^(?:"+sourcePreposition+")\\s*(.+?)\\s*(?:"+cadence+")\\s*("+action+")$","u");
+const requestedVerb=new RegExp("^(.+?)\\s*(?:也需要|需要|希望你|请你)\\s*(?:"+cadence+")\\s*("+action+")$","u");
+const englishVerb=/^(?:continuously\s+(?:check|monitor|review|work on)|keep\s+(?:checking|monitoring|reviewing|working on))\s+(.+)$/iu;
+type HumanDirection={scope:string;direct:boolean};
+function affirmativeClause(text:string):HumanDirection|undefined{
+  const core=text.replace(address,"").trim().replace(/\s*(?:吧|呀|哈|哦)$/u,"").trim();
+  for(const pattern of [fromVerb,toVerb]){
+    const m=pattern.exec(core);
+    if(m&&namedScope(m[1]))return {scope:m[1].trim(),direct:true};
+  }
+  const direct=directCompact.exec(core);
+  if(direct&&namedScope(direct[2]))return {scope:direct[2].trim(),direct:true};
+  const monitor=/^盯着\s*(.+)$/u.exec(core);
+  if(monitor&&namedScope(monitor[1]))return {scope:monitor[1].trim(),direct:true};
+  const proposed=requestedVerb.exec(core)||englishVerb.exec(core);
+  if(proposed&&namedScope(proposed[1]))return {scope:proposed[1].trim(),direct:false};
+}
+/** Only explicitly recognized narrowing and recurring-loop qualifiers
+ * may follow the primary instruction. Unknown wording, conditions or later
+ * qualifications never become a grant through a permissive model proposal. */
+function safeQualifier(text:string){
+  return /^(?:完成一项后继续|独立处理每项|处理新发现的事项|处理新增事项|发现新事项就处理|有(?:新(?:的)?|活)就(?:核查|检查|校对|处理|跟进|整理|做)|只读(?:核查|检查|查询|观察)|仅只读(?:核查|检查|查询)|(?:只|仅)(?:产出|提供|输出)(?:校对建议|改进建议|优化建议|检查结果|核查结果|报告|建议|清单|表格|证据))$/u.test(text)||
+    /^(?:不|禁止|不得|无需)(?:对外)?(?:发布|发送|推送|合并|删除|付费|提交|修改|执行外部操作)(?:[、/](?:发布|发送|推送|合并|删除|付费|提交|修改|执行外部操作))*$/u.test(text);
+}
+function humanDirection(input:string):HumanDirection|undefined{
+  // Keep the complete authored statement, including unknown quoted text:
+  // stripping it could transform an explicit hold into an apparent request.
+  const statement=input.trim().normalize("NFKC").replace(/[。.!！]+$/u,"").trim();
+  if(!statement||statement.length>8000)return;
+  const clauses=statement.split(/[，,；;。！!\r\n]/u).map(x=>x.trim());
+  if(!clauses.length||clauses.some(x=>!x)||clauses.length>6)return;
+  const primary=affirmativeClause(clauses[0]);
+  if(!primary||!clauses.slice(1).every(safeQualifier))return;
+  return primary;
+}
+/** The two authenticated human turns may establish a cadence change directly
+ * or a clear investigation-to-action transition. The second case requires the
+ * exact resource and improvement verb from the original investigation; a
+ * model-selected title, substring or approximate semantic score never suffices. */
+export function cadenceAmends(current:string, previous:string){
+  if(!humanDirection(current))return false;
+  const normalized=(v:string)=>v.trim().normalize("NFC").replace(/^(?:(?:请|麻烦|帮我|替我|给我|你)\s*)+/u,"").replace(/[。！!]+$/u,"").trim();
+  const typed=normalized(current),next=typed.replace(/^(?:长期|持续|不断|一直)\s*/u,""),prior=normalized(previous);
+  if(next===typed||!next)return false;
+  if(next===prior)return true;
+  // "调查 X 有哪些可优化的地方" -> "持续优化 X" is a continuation
+  // of the requested improvement work, not a general similarity comparison.
+  // A separately written resource-type suffix is allowed ("X 仓库"), not
+  // dropped from the identifier itself ("X仓库"). Compound/unknown targets
+  // cannot be folded into a single known resource.
+  const action=/^(改进|优化|推进|修复|校对|维护|整理|检查)\s*([^，,；;。！？!?\n]{2,100})$/u.exec(next);
+  const investigation=/^(?:调研|调查|梳理|研究|排查|分析|盘点)\s*([^，,；;。！？!?\n]{1,100}?)\s*(?:有哪些|有什么|哪些|什么)([^，,；;。！？!?\n]{1,120})[？?]?$/u.exec(prior);
+  if(!action||!investigation)return false;
+  const object=action[2].trim(),declared=investigation[1].trim();
+  const originalObject=declared.replace(/\s+(?:仓库|项目)$/u,"").replace(/^([A-Za-z0-9_.-]+)仓库$/u,"$1").trim();
+  if(!originalObject||(object!==declared&&object!==originalObject)||/(?:以及|和|与|或|、|及其他|所有|全部|(?:^|\s)(?:and|or)(?:\s|$))/iu.test(object))return false;
+  return new RegExp("(?:可(?:以)?|能(?:够)?|需要|值得|适合)(?:进行)?"+action[1],"u").test(investigation[2])&&
+    !/(?:不要|不能|无需|不用|不必|不能够|禁止|仅讨论|只是讨论|先别|暂不|未授权|待确认)/u.test(investigation[2]);
+}
+export function rsiDirection(input: string) {
+  return !!humanDirection(input);
+}
+// Only a scoped imperative addressed to this bot bypasses model routing.
+export function explicitRsiRequest(input: string) {
+  return humanDirection(input)?.direct===true;
 }
 
 export function rsiPrompt(task: Task, tasks: Task[]) {

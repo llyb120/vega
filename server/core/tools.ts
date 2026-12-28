@@ -1,4 +1,4 @@
-import {currentMatterReply} from "./matters";
+import {bindMatterReply,currentMatterReply,type MatterReplyBinding} from "./matters";
 import {enterRoute,checkRoute,type RouteBinding} from "./dm-route-manifest";
 import {tabScope,type RuntimeTabKey,type TabWaitLifecycle,type RuntimeTabAdmission} from "./server-tab-pool";
 import type {TabStageLease} from "./tab-stage-lease";
@@ -35,7 +35,7 @@ import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
-import { latestUserInput, ambiguousRequest, dmDestination, continuesSelectedTopic, continuesPreviousConversation, specificallyContinues, resourceContinuation, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, detachLinkedMatter, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
+import { amendmentTurn, nativeResumeTurn, selectedMatterBlocksDispatch, latestUserInput, ambiguousRequest, dmDestination, continuesSelectedTopic, continuesPreviousConversation, specificallyContinues, resourceContinuation, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, detachLinkedMatter, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
 import { explicitRsiRequest, rsiDirection } from "./rsi";
 import { explicitScheduleEvent } from "./work-intake";
 import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
@@ -1067,7 +1067,7 @@ export class Tools {
     ].join("\n"));
     if (ctx.kind === "chat" && !ctx.group) parts.push("用户明确要求多项独立任务时，可同批逐项调用 employee_task_create。每项写自己的目标、链接或单号和共同约束。分别填 requestItem，原文没有对应短语时省略并使用各自稳定的 dedupeKey。按不同任务 ID 确认建单。");
     if (ctx.kind === "chat" || (ctx.kind === "task" && ctx.member)) parts.push(ctx.member ? GUEST_RULES : OWNER_RULES);
-    if (this.rsiMode === "chat") parts.push("[RSI 已开启] 归属者明确要求围绕某项目或来源持续找活、处理新增事项时，用 employee_task_create(continuous=true) 登记原始委托，无需询问间隔。不能根据普通单次请求或历史消息开启循环。明确指定时间的任务仍用原定时机制。");
+    if (this.rsiMode === "chat") parts.push("[RSI 已开启] 归属者明确要求围绕某项目或来源持续找活、处理新增事项时，用 employee_task_create(continuous=true) 登记原始委托，无需询问间隔。不能根据普通单次请求、历史消息、等待同意、没有明确对象或附有尚不确定条件的话开启循环；不确定时只沟通或澄清真实范围，不得承诺自动续做。明确指定时间的任务仍用原定时机制。");
     if (this.rsiMode === "scan") parts.push("[RSI] 本次只读核查指定来源，允许按委托派发独立新事项。无事直接结束。");
     if (ctx.recurringSpawn) parts.push("[周期派生任务] 禁止再次派单或 task_reschedule。");
     else if (ctx.recurringRun) parts.push("[周期执行] task_wait 受最大等待次数与本周期截止时间约束。禁止 task_reschedule；独立派单须有业务 dedupeKey，不能延时。");
@@ -3217,15 +3217,19 @@ export class Tools {
     if (this.rsiMode !== "chat" || !source || !seq || source.seq !== seq || source.role !== "user" ||
         source.actorId !== this.session.ownerId || this.session.botUserId || source.group || source.quote ||
         source.backgroundReceipt || source.notice || source.runtime || source.newTask || source.chatClientId ||
-        source.taskInput || source.matterReply || source.taskRefs?.length || source.files?.length || source.images?.length) return;
+        source.taskInput || (!source.matterReply && source.taskRefs?.length) || source.files?.length || source.images?.length) return;
     const text = source.text?.trim() || "";
     const request = requestText(text);
-    if (!rsiDirection(request) || discussionOnly(request) || declinesNewTask(request) ||
-        explicitScheduleEvent(text, Date.now()) || (!proposed && !explicitRsiRequest(request))) return;
+    if (!rsiDirection(text) || discussionOnly(request) || declinesNewTask(request) ||
+        explicitScheduleEvent(text, Date.now()) || (!proposed && !explicitRsiRequest(text))) return;
     this.refuseSecrets("employee_task_create", {text}, {text});
     for (const guard of [this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()])
       assert(!guard || guard.text(text) === text, "禁止将凭据写入持续委托");
-    return (await this.engine.employeeFor(this.session)).startRsi(source.actorId!, text, this.session.id, seq);
+    const employee=await this.engine.employeeFor(this.session);
+    // A selected matter is not a new grant. Resolve its actual original
+    // owner direction first; never turn a stale/irrelevant link into a plan.
+    if(source.matterReply&&!await employee.selectedCadenceOrigin(source,this.session.id,source.actorId!))return;
+    return employee.startRsi(source.actorId!, text, this.session.id, seq);
   }
 
   private async employee(internal: Internal, tool = "", publicArgs: Obj = {}, hostCallId?:string): Promise<Outcome> {
@@ -3253,7 +3257,7 @@ export class Tools {
     // instructions or a task's transcript. Read-only tools remain available.
     if (source && !this.session.groupId && !source.newTask && ((a.action === "add" && a.kind === "todo") || a.action === "resume")) {
       const request = requestText(source.text || "");
-      assert(!discussionOnly(request) && !(a.action === "add" && declinesNewTask(request)), "用户限制了任务操作，请直接回答，遵守用户的执行范围。");
+      assert(!discussionOnly(request), "用户限制了任务操作，请直接回答，遵守用户的执行范围。");
     }
     if (this.session.botUserId) {
       assert(source?.actorId === this.session.botUserId && await canUseHistoryDialog(this.engine.store, employee.employeeId, this.session.botUserId, this.session.id), "共享权限已变更");
@@ -3296,10 +3300,14 @@ export class Tools {
     if (a.action === "add" && a.continuous) {
       assert(directRequest && !a.parentTaskId && !a.nextAt && !a.nextCheckInMinutes, "持续委托仅可来自 BOT 归属者本轮明确的私聊请求");
       const value = await this.acceptRsiRequest(source.seq!, source);
-      assert(value, "未识别到明确持续委托，请按普通私聊处理，不得承诺自动续做");
+      assert(value, "本轮原始用户消息未明确授权持续执行及单一工作范围；不得启动。若用户要求暂停或等待则遵守，否则只沟通确认范围，不得承诺自动续做");
       return { value };
     }
     const mutatesDestination=tool==="employee_task_manage" || tool==="employee_task_create";
+    if(directRequest&&(source.matterReply||source.taskRefs?.length===1&&source.taskRefs[0].intent==="follow_up"&&source.taskRefs[0].id===a.parentTaskId)&&
+      tool==="employee_task_create"&&a.action==="add"&&a.kind==="todo"&&!a.continuous&&!rsiDirection(source.text||""))
+      assert(!selectedMatterBlocksDispatch(this.session,source),"选中事项并非执行授权：未确认本轮有继续执行该事项的积极指令，未在原事项中派工。请直接回答、确认目标或按明确的独立请求处理。");
+
     let routeQuote:QuoteBinding|undefined,routeMixed:(SourceSpan&{named?:NamedBinding})|undefined;
     if(directRequest&&mutatesDestination&&source?.seq){
       const bound=hostCallId&&this.dmRoutes?.get(hostCallId);
@@ -3336,12 +3344,56 @@ export class Tools {
       ? (quoteRow?.tasks?.length===1 && quoteRow.tasks[0].id===source.quote.taskId ? quoteRow.tasks[0].id : "") : source?.quote?.taskId;
     let destination:ReturnType<typeof dmDestination>|undefined=routeQuote?{id:routeQuote.target,explicit:true}:routeMixed?
       (routeMixed.named?{id:routeMixed.named.target,explicit:true}:{independent:true}):directRequest ? dmDestination(source,quoteTarget) : undefined;
-    const requested=mutatesDestination ? (tool==="employee_task_create" ? a.parentTaskId : a.id) : undefined;
+    // A running task uses its native supplement path, not a child execution.
+    // Do not reinterpret scheduled/multi-target/grant/placement/fork work.
+    let liveAmendment:MatterReplyBinding|undefined,amendSession:string|undefined,finishedAmendment:MatterReplyBinding|undefined;
+    const nativeAmend=tool==="employee_task_manage"&&a.action==="resume"&&!!a.text;
+    const proposedEdit=tool==="employee_task_create"&&a.kind==="todo"&&!a.nextAt&&!a.nextCheckInMinutes&&!a.key&&
+      !a.continuous&&!a.requestItem&&!a.branchLabel&&(!a.relation||a.relation==="follow_up");
+    if(directRequest&&!routeMixed&&!routeQuote&&!this.dmRoutes?.size&&(proposedEdit||nativeAmend)&&
+      !destination?.independent&&!destination?.multiple&&!destination?.conflict&&amendmentTurn(this.session,source,nativeAmend)&&
+      !!source.text&&source.text.length<=8000&&!rsiDirection(source.text)&&!ambiguousRequest(source)&&this.runtimeCallSeq&&hostCallId){
+      // Verify the persisted provider turn, not just whatever text is latest
+      // when the tool happens to run. Composite calls keep their own routing.
+      const proposal=await this.engine.store.message(this.session.id,this.runtimeCallSeq);
+      assert(proposal?.role==="assistant"&&proposal.replyToSeq===source.seq,"原指令已变化；未改动任务。");
+      if(proposal.calls?.length===1&&proposal.calls[0].id===hostCallId){
+        let targetId=destination?.id;
+        if(!targetId&&!retiredDm){
+          // A bounded recent window suffices; never revive legacy-only or
+          // assistant-authored focus just because a model named a task.
+          const [page,state]=await Promise.all([this.engine.store.messagePage(this.session.id,{before:source.seq,limit:32}),employee.state({runs:false})]);
+          targetId=humanConversationAnchor(page.messages,state.tasks,source,this.session.id,state.ownerId,false)?.id;
+        }
+        if(!targetId)
+          assert(false,"本次调整没有唯一可确认的事项，不能按模型猜测的目标续办。");
+        const target=targetId?await employee.findTask(targetId):undefined;
+        const requestedId=nativeAmend?a.id:a.parentTaskId;
+        if(this.session.ownerId&&target?.matterId&&inPrivateDialog(target,this.session)&&(!a.profile||a.profile===target.profile)&&(!a.workKind||a.workKind===target.workKind)&&
+          await employee.activeSchedulerOwner(this.session.ownerId)){
+          const bound=source.matterReply||await bindMatterReply(this.engine.store,employee.employeeId,this.session.ownerId!,source.actorId!,this.session.id,
+            {anchorTaskId:target.id,matterId:target.matterId});
+          if(bound){
+            assert(!requestedId||requestedId===bound.anchorTaskId,"本轮调整仅属于已选事项，不能改动其他任务。");
+            if((target.status==="running"&&target.workSession)||target.status==="queued"||target.status==="recovering"){
+              assert((await latestUserInput(this.engine.store,this.session.id,retiredDm))?.seq===source.seq,"补充已被更新消息取代，未改动。");
+              this.refuseSecrets(tool,{text:source.text},publicArgs);
+              liveAmendment=bound;amendSession=target.workSession;a={action:"resume",id:target.id,text:source.text!};
+            }else if(!nativeAmend&&target.status==="done"){
+              finishedAmendment=bound;a={...a,parentTaskId:target.id,relation:"follow_up"};
+            }else if(!nativeAmend)assert(false,"原事项正在等待或已经停止，未新建或唤醒任务。");
+          }
+        }
+      }
+    }
+    if(source&&!this.session.groupId&&!source.newTask&&a.action==="add"&&a.kind==="todo"&&declinesNewTask(requestText(source.text||"")))
+      assert(false,"用户限制了新建任务，未创建。");
+    const requested=mutatesDestination ? (tool==="employee_task_create"&&!liveAmendment ? a.parentTaskId : a.id) : undefined;
     if(source?.matterReply&&mutatesDestination){
       const binding=source.matterReply;
       assert(directRequest&&destination?.explicit&&destination.id===binding.anchorTaskId&&requested===binding.anchorTaskId&&
         await currentMatterReply(this.engine.store,employee.employeeId,this.session.ownerId,source.actorId!,this.session.id,binding)&&
-        (tool==="employee_task_create"?a.action==="add"&&a.kind==="todo"&&!a.key&&!a.nextAt&&!a.nextCheckInMinutes&&(!a.relation||["follow_up","retry"].includes(a.relation)):
+        (tool==="employee_task_create"&&!liveAmendment?a.action==="add"&&a.kind==="todo"&&!a.key&&!a.nextAt&&!a.nextCheckInMinutes&&(!a.relation||["follow_up","retry"].includes(a.relation)):
           ["resume","answer","stop"].includes(a.action)),"事项回复的目标、授权或执行范围已变化；不能另建无关事项或操作其他任务。");
     }
     const topicContinuation=directRequest && mutatesDestination && !destination?.explicit && !!destination?.id &&
@@ -3372,6 +3424,7 @@ export class Tools {
     if(directRequest && mutatesDestination && destination?.multiple && requested)
       assert(source.taskRefs?.some(r=>r.id===requested),"本轮用户仅引用了指定的多项任务，不得操作或挂入未引用的其他旧任务。");
     let provisional = !source?.matterReply&&!routeMixed&&directRequest && (ambiguousRequest(source) || !!destination?.conflict);
+    let verifiedPreviousTarget:string|undefined;
     if(!source?.matterReply&&!routeMixed&&directRequest&&mutatesDestination&&!destination?.conflict&&!destination?.independent&&continuesPreviousConversation(this.session,source)) {
       const [{rows},state]=await Promise.all([modelHistoryRows(this.engine.store,this.session.id),employee.state({runs:false})]);
       const anchor=humanConversationAnchor(rows,state.tasks,source,this.session.id,state.ownerId,false);
@@ -3380,6 +3433,7 @@ export class Tools {
         const tip=topicConversationTip(anchor,state.tasks,source.actorId,this.session.id,state.ownerId);
         assert(requested&&(requested===anchor.id||requested===tip.id),
           "本轮用户已明确续做本对话上次任务 "+anchor.id+"；仅允许该任务或同一会话的连续节点 "+tip.id+"，不得挂入其他会话或独立新建。");
+        verifiedPreviousTarget=requested;
         provisional=false;
       }
     }
@@ -3724,6 +3778,15 @@ export class Tools {
         assert(false, "用户本轮使用了 /new，明确要求用新任务执行（保留当前对话上下文），不要用 resume 续做旧任务；请改用 employee_task_create 新建独立任务。");
       const task = await employee.findTask(a.id);
       assert(task, "Task not found");
+      if(a.action==="resume"&&!this.session.groupId&&privateFrame(task)&&!task.rsi){
+        // Do not let an ungrounded resume fall through when the optimized
+        // live-amendment branch did not bind it. Existing selected or explicit
+        // dependency-qualified paths (including attachments and waiting) keep
+        // their normal employee.control authorization.
+        const selected=destination?.id===task.id&&(destination.explicit||source?.topicTaskId===task.id);
+        assert(directRequest&&(liveAmendment||nativeResumeTurn(this.session,source)&&
+          (selected||verifiedPreviousTarget===task.id)),"未确认本轮是在调整该任务；未追加或唤醒原任务。请按独立目标处理，或先确认要续办的事项。");
+      }
       if (chatClientId && a.action !== "stop")
         assert(task.execution?.localAgent && task.execution.clientId === chatClientId, "原任务不在指定客户端执行，未续做或改变执行位置。请先确认执行位置，或明确发起新的本机任务。");
       // shortcut: 没有客户端消息ID时用序号与毫秒时间区分清空后的消息；需严格跨清空幂等时改用持久消息ID。
@@ -3738,9 +3801,11 @@ export class Tools {
         actorId: auditActorId,
         ...(auditActorName ? { actorName: auditActorName } : {}),
         sessionId: this.session.id,
-        ...(source?.matterReply&&{matterReply:source.matterReply}),
+        ...((liveAmendment||source?.matterReply)&&{matterReply:liveAmendment||source!.matterReply}),
+        ...(liveAmendment&&{liveAmendment:true as const,expectedWorkSession:amendSession}),
         ...(source?.seq&&{requirementSource:{session:this.session.id,seq:source.seq}}),
       });
+      if(liveAmendment)assert(value.ok,"任务状态已变化，未向其他任务追加或重复派工。");
       return { value, task: await taskLink(a.id, a.action !== "stop" && !value.duplicate && !value.executionStopped) };
     }
     if (a.action === "vault_get") await employee.authorizeTask(this.session.taskId || "", a);
@@ -3825,10 +3890,10 @@ export class Tools {
     // actual current DM continuation (verified by the routing guard) may attach.
     const explicitMatterTarget=routeMixed?.named?.target||routeQuote?.target||(directRequest&&a.action==="add"&&a.parentTaskId&&!source.newTask&&!provisional&&
       !destination?.independent&&!destination?.conflict&&
-      (topicContinuation||destination?.explicit&&destination.id===a.parentTaskId&&(!!source.matterReply||specificallyContinues(source.text||""))||
+      (finishedAmendment?.anchorTaskId===a.parentTaskId||verifiedPreviousTarget===a.parentTaskId||topicContinuation||destination?.explicit&&destination.id===a.parentTaskId&&(!!source.matterReply||specificallyContinues(source.text||""))||
         source.taskRefs?.some(r=>r.id===a.parentTaskId&&r.intent))?String(a.parentTaskId):undefined);
     const matterContext=directRequest&&a.action==="add"&&a.kind==="todo"?{session:this.session.id,seq:source.seq!,
-      ...(explicitMatterTarget&&{attachTaskId:explicitMatterTarget}),...(source.matterReply&&{reply:source.matterReply})}:undefined;
+      ...(explicitMatterTarget&&{attachTaskId:explicitMatterTarget}),...((finishedAmendment||source.matterReply)&&{reply:finishedAmendment||source.matterReply})}:undefined;
     const result = await employee.execute(
       this.session.taskId || "",
       { ...addArgs, ...(a.action === "add" && (!this.session.employeeId || this.session.taskId) ? { cwd: this.session.cwd } : {}) },

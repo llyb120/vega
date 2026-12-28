@@ -6,7 +6,11 @@ import type {Store} from "./store";
 import type {Task} from "./employee";
 import {HistoryCatalog,activeHistory} from "./historical-matters";
 import {effectiveIntent,validIntent,intentId,intentDetail,type RequirementVersion} from "./matter-intent-projection";
-import {memberKey} from "./matters";
+import {memberKey,currentMatterReply,type MatterRecord} from "./matters";
+import {readRsiMatterGrant} from "./rsi-matter";
+import {currentRsiPlan} from "./rsi";
+import {taskTagFields} from "./bot-sharing";
+import {modelHistoryMessage} from "./retired-task-history";
 import {RETIRED_TASK_HISTORY} from "./retired-task-history";
 import type {ReadView} from "./matter-outcomes";
 const digest=(x:unknown)=>createHash("sha256").update(JSON.stringify(x)).digest("hex");
@@ -35,7 +39,10 @@ function intentAt(store:Store){
  return "CAST("+(sqlite?raw:"JSON_UNQUOTE("+raw+")")+" AS "+(sqlite?"INTEGER":"SIGNED")+")";
 }
 async function candidateRows(store:Store,e:string,before:Position|undefined,size:number,view:ReadView):Promise<CandidateRow[]>{
- const at=intentAt(store);
+ const native=intentAt(store);
+ const field=(path:string)=>store.db.dialect==="sqlite"?"JSON_EXTRACT(data,'"+path+"')":"JSON_UNQUOTE(JSON_EXTRACT(data,'"+path+"'))";
+ // No private grant text or original message is read on shared paths.
+ const at=view.mine?"CASE WHEN "+field("$.rsi.kind")+"='plan' AND "+field("$.rsi.source")+"='chat' THEN created ELSE "+native+" END":native;
  // Only indexed live rows; no historical task, report body or transcript
  // scan. SQL sorts live candidate metadata; current authorization determines
  // the actual emitted page and sealed cursor, not a raw candidate frontier.
@@ -61,7 +68,32 @@ async function acceptedVersions(store:Store,e:string,t:Task,s:CatalogueScope,vie
  }
  return out.sort((a,b)=>a.at-b.at||a.version-b.version||intentId(a).localeCompare(intentId(b)));
 }
+/** A dedicated owner projection. Neither an internal scan/work's model
+ * interpretation nor a description in another task can create this card. */
+async function projectOwnerGrant(store:Store,e:string,owner:string,view:ReadView,row:{id:string;seq:number},full:boolean):Promise<Projected|undefined>{
+ if(!view.mine||view.user!==owner)return;
+ const found=(await store.matterTasksByIds([row.id],["rsi"])).get(row.id),t=found?.task as Task|undefined;
+ if(found?.employee!==e||!t||!t.rsi||t.rsi.source!=="chat"||t.rsi.kind!=="plan"||!t.chatSource||!activeHistory(t.status)||!legal(t.createdAt))return;
+ const profile=e==="default"?await store.get<any>("employee",null):await store.object<any>("employee",e);
+ if(!profile?.rsiEnabled||profile.ownerId!==owner||profile.chatSession!==t.chatSource.session||!currentRsiPlan(t,t,owner))return;
+ const release=await readRsiMatterGrant(store,e,owner,t);if(!release)return;
+ const source=await modelHistoryMessage(store,t.chatSource.session,t.chatSource.seq);
+ if(source?.role!=="user"||source.actorId!==owner||!source.text||source.text.trim()!==t.text||source.group||source.quote||source.notice||source.runtime||source.taskInput)return;
+ let matter=release.matter;
+ const origin=t.rsi.handoff;
+ if(origin){
+  if(!await currentMatterReply(store,e,owner,owner,t.chatSource.session,origin))return;
+  const previous=await store.object<MatterRecord>("matter:"+e,origin.matterId);
+  if(!previous)return;matter=previous;
+ }
+ const slot=digest([e,owner,t.id,release.grant.binding,release.grant.authority,matter.id,origin?.proof??null]);
+ const key=Buffer.from(t.id).toString("base64url")+"."+slot;
+ const card:Card={key,slot,at:t.createdAt,task:t.id,taskTitle:matter.title,...taskTagFields(t,view.share),status:t.status,matter:{id:matter.id,anchor:matter.anchorTaskId||matter.rootTaskId,title:matter.title},
+  version:1,current:true,title:t.text,text:"由你委托，持续跟进",...(full&&{detail:t.text})};
+ return {current:card,versions:[card],pos:{at:t.createdAt,seq:Number(row.seq)}};
+}
 async function projectTask(store:Store,e:string,owner:string,view:ReadView,catalog:HistoryCatalog,row:{id:string;seq:number},t:Task,full:boolean):Promise<Projected|undefined>{
+ if(t.rsi)return t.rsi.kind==="plan"?projectOwnerGrant(store,e,owner,view,row,full):undefined;
  if(!activeHistory(t.status)||!privateAllowed(t,view)||!legal(Number(row.seq))||await store.object(RETIRED_TASK_HISTORY,t.id))return;
  const current=effectiveIntent(t);if(!current)return;
  const s=await catalog.activeIntentScope(t.id);if(!s)return;
@@ -104,6 +136,13 @@ async function fence(store:Store,e:string,owner:string,view:ReadView,found:Proje
   for(const p of found){
    const v=tasks.get(p.current.task),t=v?.task as Task|undefined;
    if(!t||v?.employee!==e||!activeHistory(t.status)||!privateAllowed(t,view))continue;
+   if(t.rsi){
+    const seq=seqs.get(t.id);if(!seq)continue;
+    const grant=await projectOwnerGrant(store,e,owner,view,{id:t.id,seq},false);
+    if(!grant)continue;
+    if(grant.current.key!==p.current.key||seq!==p.pos.seq){changed=true;continue;}
+    valid.push({...p,current:{...p.current,status:t.status}});continue;
+   }
    const current=effectiveIntent(t);if(!current||await store.object(RETIRED_TASK_HISTORY,t.id))continue;
    const s=await catalog.activeIntentScope(t.id);if(!s)continue;
    if(keyFor(e,t,s,current)!==p.current.key||seqs.get(t.id)!==p.pos.seq){changed=true;continue;}

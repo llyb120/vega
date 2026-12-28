@@ -86,7 +86,7 @@ export function boundedSource(text: string) {
 export const ALIGNMENT_GUIDE = [
   "[渐进式需求对齐] 简单查询直接做。复杂任务可先用 task_progress 登记计划，不填 alignment。先看原话和实际材料。需求在网页、附件或仓库里时，先读取或委派探查，等相关结果回来。拿不到就说明缺口，不拿链接、调查计划或旧资料代替需求。",
   "有事实后，在咨询规划器、实施或交付前用 task_progress.alignment 记录完整理解。goal 写用户要改变的行为。acceptance 写具体场景和预期结果，多项用短列表分开。counterexample 写看似达标却仍会失败的情形。例如跳转不报错却去了错误的对象。推测单列，约束留在 constraints。",
-  "只有发现能让用户判断方向、纠正误解的新信息才填 finding，简述从哪个现象得出什么判断。没有新判断就省略，记录仅供任务详情和协作使用。不要复述派单、选项、分支、编译或交付流程。所有字段面向任务受众，不含私密信息。",
+  "只有发现能让用户判断方向、纠正误解的新信息才填 finding，简述从哪个现象得出什么判断。没有新判断就省略，完整意图首次成立或实质变化会单独显示，finding 不是发布条件。不要复述派单、选项、分支、编译或交付流程。所有字段面向任务受众，不含私密信息。",
   "用户决定或纠正后更新完整理解。change 只写决定对结果、范围或重验的实际影响。未变字段沿用原文。只换链接时先读新内容并更新过时的任务标题。没有实质变化不重复通知。",
   "可查的先查，可逆选择按合理假设继续。只有查不清且选错会改变方向或造成大量返工时才用 task_ask_user，给出推荐项和影响，允许自填。审批仍走原流程。高成本任务用 preview 说明最早可判断方向的样本，首个可用初稿用 task_progress.stepOutput 发出后继续，不等确认。理解不授予权限，初稿和未验证项不算完成。",
 ].join("\n");
@@ -148,17 +148,18 @@ export function addUnderstanding(task: Task, value: Understanding, question?: st
 // Keep the full snapshot for the planner and audit. Chat only needs new decisions
 // and observable differences, never the entire operational checklist.
 export function alignmentMessage(record: RequirementVersion, previous?: RequirementVersion) {
-  if (record.question || !record.finding) return "";
-  const changed = record.change !== previous?.change && record.change;
-  const finding = record.finding !== previous?.finding && record.finding;
-  const acceptance = record.acceptance !== previous?.acceptance && record.acceptance;
-  const counterexample = record.counterexample !== previous?.counterexample && record.counterexample;
-  // Acknowledging an option or rewording the goal alone isn't a new insight.
-  if (!finding && !acceptance && !counterexample) return "";
-  return ["**需求理解 · V" + record.version + "**",
-    changed, finding, acceptance,
-    counterexample && "**容易漏掉**　" + counterexample,
-  ].filter(Boolean).join("\n\n");
+  if (record.question) return "";
+  // Never let a preview, progress sentence, change blurb or formatting by
+  // itself create another user notification. A same-frame paraphrase of the
+  // goal alone needs either a human revision or a concrete declared change.
+  const clean=(s?:string)=>(s||"").trim().replace(/\r\n/g,"\n").replace(/。$/u,"");
+  const diff=(k:keyof Understanding)=>clean(record[k])!==clean(previous?.[k]);
+  const labels={goal:"目标",finding:"判断",acceptance:"验收方式",counterexample:"容易漏掉",constraints:"限制",assumptions:"待确认假设"} as const;
+  const keys=(Object.keys(labels) as (keyof typeof labels)[]).filter(diff);
+  if(!keys.length || (previous&&keys.length===1&&keys[0]==="goal"&&record.revision===previous.revision&&!diff("change")))return "";
+  const summary=keys.filter(k=>previous||k!=="constraints"&&k!=="assumptions").map(k=>
+    record[k] ? "**"+labels[k]+"**　"+record[k] : "已移除上版的"+labels[k]);
+  return ["**需求理解 · V"+record.version+"**",diff("change")&&record.change,...summary].filter(Boolean).join("\n\n");
 }
 
 export function validateDecision(assist: Obj | undefined) {

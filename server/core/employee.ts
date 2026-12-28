@@ -4,7 +4,7 @@ import {mixedInstructions,type NamedBinding} from "./dm-mixed-route";
 import { indexMatterStep, indexMatterIntent, indexMatterReport,indexMatterClarification } from "./matter-outcomes";
 import {TabStageLease,type TabTaskSeat} from "./tab-stage-lease";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
-import { registerRsiMatterGrant, bindRsiMatterWork } from "./rsi-matter";
+import { registerRsiMatterGrant, bindRsiMatterWork, readRsiMatterGrant, RSI_MATTER_GRANT, type RsiMatterGrant } from "./rsi-matter";
 import { markHostDeliveryTail, modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { progressiveQueryEnabled, progressiveQueryProfile, activeQueryAssignment, type AdaptiveObservation, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
@@ -26,7 +26,7 @@ import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter
 import { CODING_ADVISER_GATE_KIND, REVIEW_MEMORY_KIND } from "./store";
 import { Context } from "./context";
 import { beforeVerification } from "./nova-git";
-import { samePrivateHistory, checkpointFor } from "./delivery-checkpoint";
+import { samePrivateHistory, checkpointFor, humanConversationAnchor } from "./delivery-checkpoint";
 import { withoutStepOutputs } from "./chat-page";
 import { addUnderstanding, alignmentEnabled, alignmentMessage, alignmentProfile, validateDecision } from "./requirement-alignment";
 import { addReviewReminder, reviewAnswer, isNewWork, priorCoverage, type HostDeliveryProposal } from "./delivery-review";
@@ -50,9 +50,9 @@ import { assertRevisionImages, materializeRevision, readRevisionPage, revisionKe
 import { bindPublicationMedia, type PublicationFile } from "./verification-media";
 import { verificationVideoAnchors } from "../../shared/verification-media";
 import { ATTACHMENT_BYTES, ATTACHMENTS_BYTES, ATTACHMENTS_MAX, fileRefKey, safeFileName, type FileRef } from "./attachments";
-import { archiveTasks, deletedTasks, dmDispatchReceipt, dmSourceSeq, updateBusinessLink } from "./task-routing";
+import { archiveTasks, deletedTasks, dmDispatchReceipt, dmSourceSeq, latestUserInput, updateBusinessLink } from "./task-routing";
 import { compactMatterLaunch } from "./matter-launch-context";
-import { ensureTaskMatter, matterForNewTask, matterForRedispatch,currentMatterReply,type MatterReplyBinding, type MatterContext } from "./matters";
+import { ensureTaskMatter, matterForNewTask, matterForRedispatch,bindMatterReply,currentMatterReply,type MatterReplyBinding, type MatterContext } from "./matters";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory, deliveryOwnerBinding } from "./retired-task-history";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRecord, type PreviewRef } from "./previews";
 import { createPreviewManifest, verifyArchivedPreviewManifest, type PreviewManifest } from "./stage-preview-manifest";
@@ -68,7 +68,7 @@ import {
   versionText,
   VersionFiles,
   type DeliveryVersion,
-  publishedHistory, publishedLaunchHistory,
+  publishedHistory, publishedLaunchHistory, publishedHistoryVersionCurrent,
 } from "./delivery-versions";
 import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 import { PARTIAL_OFFER_KIND, PARTIAL_OFFER_STALE, PARTIAL_REVIEW_REQUIRED, PARTIAL_REVIEW_INSTRUCTION, UNVERIFIED_DRAFT_KIND, UNVERIFIED_DRAFT_STALE, isRiskPartial, onlyPreventedActions, partialDigest, partialFence, partialFileDigest, type ReviewedPartial, type UnverifiedDraftOffer } from "./partial-delivery";
@@ -86,7 +86,7 @@ import { FRAME_REFERENCE_RULE, isFollowFrame } from "./frame-evidence";
 import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-guard";
 import type { GitGuardKind } from "./shell-policy";
 import type { MemoryAuditor } from "./memory-audit";
-import { currentRsiPlan, refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, type Rsi } from "./rsi";
+import { cadenceAmends, currentRsiPlan, refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, type Rsi } from "./rsi";
 import { applyRsiBatch, previewRsiStep, syncRsiGroups, rsiBatchPrompt, type RsiBatch } from "./rsi-batch";
 import { loadRows, loadTaskRows, baseRecord, saveRows } from "./employee-rows";
 import { deleteEmployeeSoul, initEmployeeSoul, observeTaskOutcome } from "./soul";
@@ -280,6 +280,9 @@ export type ScheduleAuditActor = {
   /** Server-owned current human message reference, never a model argument. */
   requirementSource?: { session:string; seq:number };
   matterReply?: MatterReplyBinding;
+  /** Host route guard, never an HTTP/model argument or action grant. */
+  liveAmendment?: true;
+  expectedWorkSession?: string;
   /** Internal exact-step authorization, provided only by the authenticated HTTP route. */
   authorizeArtifactStep?: (task:Task,index:number,source:string)=>Promise<void>;
 };
@@ -2612,9 +2615,20 @@ export class Employee {
     const key = this.rsiScopeKey(plan.creatorId, JSON.stringify([this.employeeId, session, seq]));
     await this.store.save("rsi-owner-turn", key, {planId: plan.id});
   }
+  /** A linked grant can only continue while its original owner matter
+   * incarnation is valid, including after its first published handoff. */
+  private async rsiOriginAllowed(plan: Task, owner?: string) {
+    if(plan.rsi?.source!=="chat")return true;
+    const origin=plan.rsi.handoff;
+    if(!origin)return !(await this.store.object<RsiMatterGrant>(RSI_MATTER_GRANT,plan.id))?.handoff;
+    return !!owner&&!!await readRsiMatterGrant(this.store,this.employeeId,owner,plan)&&
+      await currentMatterReply(this.store,this.employeeId,owner,owner,origin.session,origin);
+  }
   private async rsiTaskAllowed(task: Task, profile: EmployeeProfile) {
-    return !!profile.rsiEnabled && !!task.rsi && currentRsiPlan(task.rsi.kind === "plan" ? task :
-      await this.findTask(task.rsi.planId), task, profile.ownerId, profile.instruction);
+    if(!profile.rsiEnabled||!task.rsi)return false;
+    const plan=task.rsi.kind==="plan"?task:await this.findTask(task.rsi.planId);
+    return !!plan&&currentRsiPlan(plan,task,profile.ownerId,profile.instruction)&&
+      await this.rsiOriginAllowed(plan,profile.ownerId);
   }
   /** Read current persistent authority, including for a phase tool of the original session.
    * Already-dispatched external actions are not replayed or claimed to have been undone. */
@@ -6251,15 +6265,20 @@ export class Employee {
             error: `请用 task_complete 收口，deliverableRefs:[${refs.join(",") || "…"}]（正文消息编号，不要填工具回执序号；回执 textRef 才是正文）。禁止无新进展地重复 task_progress。可引用：${list}`,
           };
         }
-        const previous = a.alignment && t.requirementHistory?.findLast(v => v.finding && !v.question);
+        const previous = a.alignment && t.requirementHistory?.findLast(v => !v.question);
         const version = a.alignment && await recordUnderstanding(t);
         const notice = version && alignmentMessage(version, previous);
-        const notifyUnderstanding = async () => this.toChat(t.group ? undefined : chatSession, t.group, {
+        const notifyUnderstanding = async () => {
+          // The owner's explicit grant has its own original-text projection;
+          // models' per-scan or batch interpretations are not new owner intent.
+          if(t.silent||t.novaVerify||t.rsi)return false;
+          return this.toChat(t.group ? undefined : chatSession, t.group, {
           role: "assistant", text: notice, progress: true,
           requirementNoticeVersion: requirementNoticeVersion(this.employeeId,t,version,(await retiredContext(this.store,t.workSession!))?.generation),
           taskNoticeId: taskNoticeId(this.employeeId, t, "alignment", { step: version.version, fingerprint: "understanding" }),
           tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }],
         }, false);
+        };
         if (a.stepOutput !== undefined) {
           const staged = stagedStepOutput!;
           // Re-verify revision atomically inside the short commit tx before attaching externally staged files/preview.
@@ -6278,7 +6297,7 @@ export class Employee {
           // Only update lineage metadata on positively identified legacy records.
           if(family)for(const item of outputs)if(!item.revisionFamily&&sameStepFamily(this.employeeId,t,staged.session,staged.step,label,staged.generation,item))item.revisionFamily=family;
           let previewRef: PreviewRef | undefined = duplicate?.preview ?? staged.preview;
-          if (duplicate && notice) await notifyUnderstanding();
+          const toldUnderstanding = notice ? await notifyUnderstanding() : false;
           if (!duplicate) {
             if (t.schedule?.repeat) {
               if (outputs.length >= 50) {
@@ -6304,7 +6323,7 @@ export class Employee {
               ...(staged.previewManifest&&{previewManifest:staged.previewManifest}) });
             const chatArtifact = { ...artifact, index: outputs.length - 1, at: outputAt };
             const noticeStep = { step: staged.step, fingerprint:family?revisionKey([staged.fingerprint,outputAt]):staged.fingerprint, label };
-            const message = notice ? notice + "\n\n" + content : content;
+            const message = content;
             let posted = false;
             if (chatSession || t.group) {
               const quote = !t.group && t.chatSource?.session === chatSession && await this.store.message(chatSession!, t.chatSource.seq) ? await this.store.quote(chatSession!, t.chatSource.seq) : undefined;
@@ -6352,7 +6371,7 @@ export class Employee {
           const previewHint = previewRef
             ? " previewUrl 为绑定用户登录态的平台鉴权沙盒预览地址，供已登录用户打开（勿用无登录态浏览器猜测域名访问）；若这是最终交付网页，请在 task_complete.preview 再次提交以挂为主交付产物。"
             : "";
-          return { ok: true, ...(version && { requirementVersion: version.version }), stepOutput: { step: staged.step, ref: duplicate?.ref ?? staged.ref, duplicate: !!duplicate, ...(family&&{base:stageRevisionBase(this.employeeId,t,duplicate||outputs.at(-1),staged.generation)}), ...(previewRef ? { previewUrl: previewRef.url } : {}) }, ...reviewHint,
+          return { ok: true, ...(version && { requirementVersion: version.version, toldUser:toldUnderstanding }), stepOutput: { step: staged.step, ref: duplicate?.ref ?? staged.ref, duplicate: !!duplicate, ...(family&&{base:stageRevisionBase(this.employeeId,t,duplicate||outputs.at(-1),staged.generation)}), ...(previewRef ? { previewUrl: previewRef.url } : {}) }, ...reviewHint,
             next: (duplicate ? "相同产物已交付，本次未重复发送；继续剩余步骤，最终单独调用 task_complete。" : "Step output saved; continue the remaining work, then complete the task separately.") + previewHint + wholesaleOverwriteWarn };
         }
         const settled = !!t.plan?.length && !planUnresolved(t.plan).length;
@@ -8479,6 +8498,20 @@ export class Employee {
           let t = this.task(s, a.id);
           if(audit?.matterReply)assert(t.id===audit.matterReply.anchorTaskId&&audit.actorId&&audit.sessionId&&
             await currentMatterReply(this.store,this.employeeId,s.ownerId,audit.actorId,audit.sessionId,audit.matterReply),"事项已变化或当前无权操作，未执行。");
+          if(audit?.liveAmendment){
+            // The UI or a model naming a task is not an amendment. Under the
+            // task writer, recheck the actual user turn and the original native
+            // session so a late proposal cannot resume a hold or a replacement.
+            const ref=audit.requirementSource,dialog=audit.sessionId;
+            if(a.action!=="resume"||audit.source!=="model_chat"||!ref||!dialog||ref.session!==dialog||
+              !audit.actorId||!audit.matterReply||!["queued","running","recovering"].includes(t.status)||
+              t.status==="running"&&!t.workSession||audit.expectedWorkSession!==undefined&&t.workSession!==audit.expectedWorkSession)
+              return {ok:false,status:t.status};
+            const current=await latestUserInput(this.store,dialog,!!await retiredContext(this.store,dialog));
+            if(!current||current.seq!==ref.seq||current.role!=="user"||current.actorId!==audit.actorId||
+              current.text!==a.text||current.newTask||current.newSession||current.group||current.notice||current.runtime&&current.runtime!=="steer"||
+              current.tasks?.length||current.phaseWork||current.privateResultRef||current.delivery||current.taskInput||current.backgroundReceipt)return {ok:false,status:t.status};
+          }
           if (t.rsi?.kind === "plan") {
             await this.assertRsiPlanOwner(s, audit);
             if (a.action === "resume" || a.action === "answer") assert(!ended(t.status), "持续委托已停止；需要新的明确委托");
@@ -8794,6 +8827,10 @@ export class Employee {
               this.note(s, target, "answer", owner.name || "用户", "用户补充新要求，取消部分交付确认并继续原任务：" + clip(text, 400));
             }
             target.lastSupplement = text;
+            // A verified update may arrive during recovery. Keep its existing
+            // timer, lease and session; its normal wake consumes the new input.
+            if(audit?.liveAmendment && target.status==="recovering")
+              return {ok:true,duplicate,next:"补充已记入原任务，按现有恢复计划继续。"};
             delete target.quantumYield;
             delete target.backoffYield;
             if (target.backgroundWait && !target.backgroundWait.ready) {
@@ -9834,8 +9871,69 @@ export class Employee {
     assert(due !== null, "当前设定的生效日期或时段内已无未来的触发时间，请调整日期或时段");
     return due;
   }
+  /** The predecessor is optional and is a display/wait edge only. Do not copy
+   * its repo, external approvals, prompt or results into the new authority. */
+  private async cadenceOrigin(first:Task|undefined,owner:string,source:Message,dialog:string):Promise<Rsi["handoff"]>{
+    if(!first?.matterId||first.rsi||first.schedule||first.dmDispatch?.split||first.creatorId!==owner||!first.chatSource||
+      first.chatSource.session!==dialog||!source.seq||first.chatSource.seq>=source.seq)return;
+    const previous=await modelHistoryMessage(this.store,dialog,first.chatSource.seq);
+    if(!previous||previous.role!=="user"||previous.actorId!==owner||previous.group||previous.newTask||previous.quote||previous.files?.length||previous.images?.length||
+       !cadenceAmends(source.text||"",previous.text||""))return;
+    const ref=await bindMatterReply(this.store,this.employeeId,owner,owner,dialog,{anchorTaskId:first.id,matterId:first.matterId});
+    if(ref&&(!source.matterReply||ref.proof===source.matterReply.proof&&ref.matterId===source.matterReply.matterId&&ref.anchorTaskId===source.matterReply.anchorTaskId))
+      return {...ref,session:dialog,sourceSeq:first.chatSource.seq};
+  }
+  async selectedCadenceOrigin(source:Message,dialog:string,owner:string){
+    const ref=source.matterReply;
+    if(!ref||!source.seq||source.actorId!==owner||source.group||source.newTask||source.quote||source.taskRefs?.length!==1||
+      source.taskRefs[0].id!==ref.anchorTaskId||source.taskRefs[0].intent||source.taskRefUnavailable)return;
+    return this.cadenceOrigin(await this.findTask(ref.anchorTaskId),owner,source,dialog);
+  }
+  private async cadenceHandoff(s:EmployeeState,source:Message,dialog:string):Promise<Rsi["handoff"]>{
+    if(!source.seq||!s.ownerId||source.actorId!==s.ownerId||source.group||source.newTask||source.quote)return;
+    if(source.matterReply)return this.selectedCadenceOrigin(source,dialog,s.ownerId);
+    if(source.taskRefs?.length)return;
+    const window=await this.store.messagePage(dialog,{before:source.seq,limit:32});
+    return this.cadenceOrigin(humanConversationAnchor(window.messages,s.tasks,source,dialog,s.ownerId,false),s.ownerId,source,dialog);
+  }
+  private async sameAdjacentRsiGrant(s:EmployeeState,source:Message,session:string){
+    const recent=(await this.store.messagePage(session,{before:source.seq,limit:32})).messages;
+    const previous=recent.findLast(m=>m.role==="user"&&!m.runtime&&!m.notice&&!m.backgroundReceipt);
+    if(!previous?.seq||!s.ownerId||previous.actorId!==s.ownerId||previous.text!==source.text||previous.group||previous.quote||previous.newTask||
+      previous.newSession||previous.taskInput||previous.taskRefs?.length||previous.matterReply||previous.files?.length||previous.images?.length)return;
+    const stored=await this.store.object<{planId:string}>("rsi-owner-turn",this.rsiScopeKey(s.ownerId,JSON.stringify([this.employeeId,session,previous.seq])));
+    const plan=stored&&s.tasks.find(t=>t.id===stored.planId&&t.text===source.text);
+    if(!plan?.rsi?.handoff||!currentRsiPlan(plan,plan,s.ownerId,s.instruction)||
+      !await currentMatterReply(this.store,this.employeeId,s.ownerId,s.ownerId,session,plan.rsi.handoff))return;
+    return plan;
+  }
+  /** Fail closed on removed/reassigned/aborted predecessors. No scan runs
+   * before the exact original work has a genuine final saved version. */
+  private async pendingRsiHandoff(plan:Task,owner:string,now:number){
+    const origin=plan.rsi?.handoff;
+    if(!await this.rsiOriginAllowed(plan,owner))return "closed";
+    if(!origin)return "ready";
+    if(origin.releasedVersion){
+      const witness=await this.store.object<{proof:string;version:string}>("rsi-handoff-released",plan.id);
+      return witness?.proof===origin.proof&&witness.version===origin.releasedVersion?"ready":"closed";
+    }
+    const prior=await this.store.employeeTask(origin.anchorTaskId);
+    if(prior?.employee!==this.employeeId||prior.task.chatSource?.session!==origin.session||prior.task.chatSource.seq!==origin.sourceSeq||
+      !await currentMatterReply(this.store,this.employeeId,owner,owner,origin.session,origin))return "closed";
+    const source=await modelHistoryMessage(this.store,origin.session,origin.sourceSeq);
+    if(source?.actorId!==owner||source.role!=="user"||!cadenceAmends(plan.text,source.text||""))return "closed";
+    if(!ended(prior.task.status)){
+      plan.nextCheckAt=plan.schedule!.dueAt=now+60_000;
+      delete plan.schedule!.queuedFire;return "wait";
+    }
+    if(prior.task.status!=="done")return "closed";
+    const final=prior.task.deliveryVersions?.at(-1);
+    if(!final||final.status==="host_partial"||!await publishedHistoryVersionCurrent(this.store,this.employeeId,prior.task,final.id))return "closed";
+    await this.store.save("rsi-handoff-released",plan.id,{version:final.id,proof:origin.proof});
+    origin.releasedVersion=final.id;return "ready";
+  }
   /** The scope is always the owner's original input, never a tool-generated instruction. */
-  async startRsi(actorId: string, text: string, session: string, seq: number) {
+  async startRsi(actorId: string, text: string, session: string, seq: number):Promise<{id:string;continuing?:string;status:string;continuous:boolean;next:string}> {
     return this.update(async s => {
       assert(s.rsiEnabled && actorId === s.ownerId && await this.activeSchedulerOwner(actorId), "RSI 未开启或无权发起");
       assert(session === s.chatSession && text.length <= 8000 && rsiDirection(text), "请在自己的 BOT 私聊中明确持续工作的方向");
@@ -9852,14 +9950,28 @@ export class Employee {
       const bound = original || (previous && s.tasks.find(t => t.id === previous.planId));
       if (previous || original) assert(bound?.text === text && (!previous || previous.planId === bound.id) &&
         currentRsiPlan(bound, bound, s.ownerId, s.instruction), "该委托已结束；需要主人新的明确委托");
-      const task = bound || await this.addRsiPlan(s, text, "chat", Date.now(), {session, seq});
+      // The tool may have evaluated a previously valid request while a new
+      // message was being accepted. Only a genuinely new grant needs this
+      // check; an already registered exact replay cannot add new authority.
+      if(!bound){
+        const latest=await latestUserInput(this.store,session,!!await retiredContext(this.store,session));
+        assert(latest?.seq===seq&&latest.role==="user"&&latest.actorId===actorId&&latest.text?.trim()===text&&
+          !source.backgroundReceipt&&!source.notice&&!source.runtime&&!source.newSession&&!source.newTask&&!source.quote&&
+          !source.taskRefUnavailable&&!source.chatClientId&&!source.taskInput&&!source.files?.length&&!source.images?.length&&
+          (!source.taskRefs?.length||!!source.matterReply),"持续委托原始用户消息已变化、并非明确的新授权；未启动");
+      }
+      const handoff=bound?.rsi?.handoff||await this.cadenceHandoff(s,source,session);
+      if(source.matterReply)assert(handoff&&await currentMatterReply(this.store,this.employeeId,s.ownerId,actorId,session,source.matterReply)&&
+        source.matterReply.proof===handoff.proof,"原来选择的事项或委托范围已改变，未另开持续委托");
+      const repeated=!bound&&!handoff&&!source.matterReply&&await this.sameAdjacentRsiGrant(s,source,session);
+      const task = bound || repeated || await this.addRsiPlan(s, text, "chat", Date.now(), {session, seq},handoff);
       if (!previous) await this.store.save("rsi-owner-turn", key, {planId: task.id});
-      return { id: task.id, status: task.status, continuous: true, next: "已记录持续委托。系统自动安排检查和续做，不必询问周期或再派单。" };
+      return { id: task.id, ...(task.rsi?.handoff&&{continuing:task.rsi.handoff.anchorTaskId}), status: task.status, continuous: true, next: "已记录持续委托。系统自动安排检查和续做，不必询问周期或再派单。" };
     });
   }
 
-  private async addRsiPlan(s: EmployeeState, text: string, source: Rsi["source"], now: number, chatSource?: Task["chatSource"]) {
-    const existing = s.tasks.find(t => t.rsi?.kind === "plan" && t.text === text && currentRsiPlan(t, t, s.ownerId, s.instruction));
+  private async addRsiPlan(s: EmployeeState, text: string, source: Rsi["source"], now: number, chatSource?: Task["chatSource"], handoff?:Rsi["handoff"]) {
+    const existing = s.tasks.find(t => t.rsi?.kind === "plan" && (!t.rsi.handoff&&!handoff || t.rsi.source===source&&t.rsi.handoff?.proof===handoff?.proof) && t.text === text && currentRsiPlan(t, t, s.ownerId, s.instruction));
     if (existing) return existing;
     assert(s.tasks.filter(t => !ended(t.status)).length < 100, "Active task capacity reached");
     const taskId = id("t");
@@ -9868,7 +9980,7 @@ export class Employee {
     const task: Task = {
       id: taskId, employeeId: this.employeeId, creatorId: s.ownerId, tag: await configuredBotTag(this.store, s),
       title: source === "principles" ? "RSI · 专属工作原则" : "RSI · " + excerpt(text, 48),
-      rsi: { kind: "plan", planId: taskId, source },
+      rsi: { kind: "plan", planId: taskId, source, ...(handoff&&{handoff}) },
       text, chatSource, status: "deferred", createdAt: now, profile: "lightweight",
       cwd: workspace.cwd, workspaceId: workspace.workspaceId, execution: bound.execution,
       owner: { token: s.ownerId || "", name: "" }, key: "rsi:" + taskId,
@@ -11021,8 +11133,11 @@ export class Employee {
           const plans = new Map(s.tasks.filter(t => t.rsi?.kind === "plan").map(t => [t.id, t]));
           const live = s.tasks.filter(t => t.rsi && !ended(t.status));
           const allowedOwner = !live.length || (!!s.ownerId && await this.activeSchedulerOwner(s.ownerId));
+          const invalidOrigins=new Set<string>();
+          if(allowedOwner)for(const plan of plans.values())
+            if(!ended(plan.status)&&!await this.rsiOriginAllowed(plan,s.ownerId))invalidOrigins.add(plan.id);
           for (const t of live) {
-            if (ended(t.status) || (allowedOwner && currentRsiPlan(plans.get(t.rsi!.planId), t, s.ownerId, s.instruction))) continue;
+            if (ended(t.status) || (allowedOwner && !invalidOrigins.has(t.rsi!.planId) && currentRsiPlan(plans.get(t.rsi!.planId), t, s.ownerId, s.instruction))) continue;
             this.fenceRsiChild(t, now);
             if (t.rsi?.kind === "plan") this.retireRsiScope(s, t, now);
             changed = true;
@@ -11218,6 +11333,14 @@ export class Employee {
               next = Math.min(next, t.nextCheckAt);
               changed = true;
               continue;
+            }
+            if(t.rsi?.kind==="plan"&&t.rsi.source==="chat"){
+              const state=await this.pendingRsiHandoff(t,s.ownerId,now);
+              if(state!=="ready"){
+                if(state==="closed"){this.fenceRsiChild(t,now);this.retireRsiScope(s,t,now);}
+                else next=Math.min(next,t.nextCheckAt);
+                changed=true;continue;
+              }
             }
             const trigger = hasQueuedFire ? "queued_catchup" : "schedule";
             if (due <= now) {

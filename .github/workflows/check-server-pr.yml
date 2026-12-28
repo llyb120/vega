@@ -109,6 +109,8 @@ jobs:
           tests/bot-active-intent-http.test.ts
           tests/matter-http.test.ts
           tests/historical-matters.test.ts
+          tests/matter-reply-http.test.ts
+          tests/live-amendment-http.test.ts
           tests/matter-timeline-restart.test.ts
           tests/interim-delivery.test.ts
           tests/reviewed-partial-delivery.test.ts
