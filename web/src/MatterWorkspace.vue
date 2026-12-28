@@ -21,8 +21,33 @@ const listing=ref(false),directory=shallowRef([]),directoryCursor=ref(""),select
 const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),inline=shallowRef(null),problem=ref(""),busy=ref(false),busyDetail=ref(false),passiveBusy=ref(false),loaded=ref(false);
 const archive=shallowRef([]),archiveCursor=ref(""),archiveOpen=ref(false);
 const choice=computed(()=>directory.value.find(item=>item.id===selected.value));
+const changingAttention=ref(false),attentionError=ref("");
+async function toggleAttention(){
+ const item=choice.value,bot=props.employeeId,readonly=props.readOnly;
+ if(!item?.attention?.token||changingAttention.value||!props.active)return;
+ changingAttention.value=true;attentionError.value="";
+ try {
+  await props.api("/employees/"+encodeURIComponent(bot)+"/matter-attention","POST",{matter:item.id,marked:!item.attention.marked,token:item.attention.token});
+  // Never install a response optimistically; a different device may have
+  // changed the mark, or this tab could now belong to a different grant.
+  if(!dead&&props.active&&bot===props.employeeId&&readonly===props.readOnly)await list(false,props.preferredTaskId,false);
+ }catch(e){
+  if(!dead&&props.active&&bot===props.employeeId&&readonly===props.readOnly){
+   attentionError.value=e?.status===409?"关注状态已变化，已重新读取。":"未能更改关注，请重试。";
+   await list(false,props.preferredTaskId,false);
+  }
+ }finally{if(!dead&&bot===props.employeeId)changingAttention.value=false;}
+}
+watch(selected,()=>{attentionError.value="";});
+const attentionRank=item=>item?.attention?.requests?.length?2:item?.attention?.marked?1:0;
+const attentionTone=item=>attentionRank(item)===2?"human":attentionRank(item)===1?"personal":"";
+const attentionText=item=>{
+ const req=item?.attention?.requests||[],input=req.some(r=>r.kind==="input"),approval=req.some(r=>r.kind==="approval");
+ return input&&approval?"待补充及确认":approval?"待你确认":input?"待你补充":item?.attention?.marked?"已关注":"";
+};
+const compactStatus=item=>({working:"进行中",waiting:"等待中",queued:"排队中",quiet:item?.historical?"历史":"暂无运行",unknown:"待确定"})[item?.activity]||"";
 const directoryRank=item=>({working:3,waiting:2,queued:1})[item?.activity]||0;
-const directoryRows=computed(()=>[...directory.value].sort((a,b)=>directoryRank(b)-directoryRank(a)||(b.recent?.at||b.createdAt||0)-(a.recent?.at||a.createdAt||0)||(a.id===b.id?0:a.id<b.id?-1:1)));
+const directoryRows=computed(()=>[...directory.value].sort((a,b)=>attentionRank(b)-attentionRank(a)||directoryRank(b)-directoryRank(a)||(b.recent?.at||b.createdAt||0)-(a.recent?.at||a.createdAt||0)||(a.id===b.id?0:a.id<b.id?-1:1)));
 const chronological=computed(()=>[...cards.value].reverse());
 const workspaceRoot=ref(null),detailHeading=ref(null),detailScroll=ref(null),directoryScroll=ref(null),menu=ref(false),drafts=ref({}),replyNotice=ref("");
 let directoryPosition=0,detailPosition=0,resumeAnchor="",observer;
@@ -104,7 +129,7 @@ function flushDirectoryPresentation(){
 }
 watch([compact,mobileDetail],()=>{void nextTick(flushDirectoryPresentation);});
 watch(()=>props.readOnly,()=>{directoryPresentation=undefined;},{flush:"sync"});
-async function list(more=false,preferred=props.preferredTaskId,reload=true){
+async function list(more=false,preferred=props.preferredTaskId,reload=true,retry=true){
  if(!props.active)return;
  directoryPresentation=undefined;
  const seq=++directoryGeneration,bot=props.employeeId,readOnly=props.readOnly;directoryAbort?.abort();if(!bot){listing.value=false;return;}
@@ -148,6 +173,7 @@ async function list(more=false,preferred=props.preferredTaskId,reload=true){
  }
 
  }catch(e){if(seq===directoryGeneration&&!dead){
+  if(e?.status===409&&retry&&props.active&&bot===props.employeeId&&readOnly===props.readOnly){await list(false,preferred,reload,false);return;}
   if(transientRefreshError(e)&&directory.value.length)problem.value="暂时无法刷新，仍显示上次已读取的事项。";
   else{invalidate();clear();directory.value=[];directoryCursor.value="";busy.value=false;problem.value="暂时无法打开事项。";}
  }}
@@ -412,9 +438,9 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
      <div class="directory-actions"><button v-if="!readOnly" class="circle-control" type="button" aria-label="搜索原记录" title="搜索已保留的事项原记录" @click="recordSearch=true"><Icon name="search" :size="18"/></button><button class="circle-control directory-refresh" type="button" aria-label="刷新事项" @click="list()"><Icon name="refresh" :size="18"/></button><button v-if="sidePanel" class="circle-control" type="button" aria-label="关闭右侧工作区" title="收起右侧工作区" @click="emit('close')"><Icon name="close" :size="18"/></button></div>
     </header>
     <ol v-if="directoryRows.length" class="directory-list">
-     <li v-for="m in directoryRows" :key="m.id"><button class="matter-directory-item" :data-matter-id="m.id" :aria-current="m.id===selected&&showingDetail?'true':undefined" @click="switchTo(m.id)">
-      <span class="entry-copy"><span class="entry-title" :title="m.title">{{m.title||'未命名事项'}}</span><span class="entry-context"><span v-if="m.tag" class="item-tag" :title="'#'+m.tag">#{{m.tag}}</span><span class="entry-preview">{{summary(m)}}</span></span></span>
-      <span class="entry-icon" :data-state="m.activity" :aria-label="statusLabel(m)"><Icon :name="m.activity==='waiting'?'clock':m.historical?'archive':'tasks'" :size="22"/></span>
+     <li v-for="m in directoryRows" :key="m.id"><button class="matter-directory-item" :data-matter-id="m.id" :data-activity="m.activity" :data-attention="attentionTone(m)" :aria-current="m.id===selected&&showingDetail?'true':undefined" @click="switchTo(m.id)">
+      <span class="entry-copy"><span class="entry-title" :title="m.title">{{m.title||'未命名事项'}}</span><span class="entry-context"><span class="entry-status" :data-state="m.activity">{{attentionText(m)||compactStatus(m)}}</span><Icon v-if="m.attention?.marked&&m.attention?.requests.length" name="bell" :size="12" aria-label="已关注"/><span v-if="m.tag" class="item-tag" :title="'#'+m.tag">#{{m.tag}}</span><span v-if="m.recent||m.historical" class="entry-preview">{{summary(m)}}</span></span></span>
+      <span class="entry-icon" :data-state="m.activity" :aria-label="attentionText(m)||statusLabel(m)"><Icon :name="attentionRank(m)===2?'hand':attentionRank(m)===1?'bell':m.activity==='waiting'?'clock':m.historical||m.activity==='quiet'?'archive':'tasks'" :size="22"/></span>
      </button></li>
     </ol>
     <p v-else-if="listing" class="empty" role="status">正在打开事项…</p>
@@ -429,13 +455,20 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
        <div class="detail-nav">
         <button v-if="compact" type="button" class="circle-control directory-back" aria-label="返回事项列表" @click="backToDirectory()"><Icon name="back" :size="20"/></button>
         <span class="matter-symbol" :data-state="choice.activity"><Icon :name="choice.activity==='waiting'?'clock':choice.historical?'archive':'tasks'" :size="20"/></span>
-        <div class="matter-heading"><h2 ref="detailHeading" tabindex="-1">{{title||choice.title||'未命名事项'}}</h2><span class="matter-status" :data-state="choice.activity">{{statusLabel(choice)}}</span><span v-if="choice.tag" class="item-tag matter-tag">#{{choice.tag}}</span></div>
+        <div class="matter-heading"><h2 ref="detailHeading" tabindex="-1">{{title||choice.title||'未命名事项'}}</h2><span class="matter-status" :data-state="choice.activity">{{statusLabel(choice)}}</span><span v-if="choice.tag" class="item-tag matter-tag">#{{choice.tag}}</span>
+         <button v-if="choice.attention?.token" type="button" class="attention-toggle" :aria-pressed="choice.attention.marked" :aria-label="choice.attention.marked?'取消关注此事项':'关注此事项'" :disabled="changingAttention" @click="toggleAttention()"><Icon name="bell" :size="14"/>{{choice.attention.marked?'已关注':'关注'}}</button>
+        </div>
         <div class="menu-position"><button type="button" class="circle-control" aria-label="事项菜单" :aria-expanded="menu" @click="menu=!menu"><Icon name="more" :size="20"/></button>
          <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>执行记录</button><button type="button" @click="menu=false;emit('open-artifacts',choice)"><Icon name="archive" :size="16"/>查看此事项产物</button></div>
         </div>
         <button v-if="sidePanel&&compact" class="circle-control" type="button" aria-label="关闭右侧工作区" title="收起右侧工作区" @click="emit('close')"><Icon name="close" :size="18"/></button>
        </div>
        <p v-if="!detail&&!archiveOpen" class="headline-summary">{{latest(choice)?shortTime(latest(choice).at)+'：'+preview(latest(choice)):summary(choice)}}</p>
+       <p v-if="attentionError" class="attention-error" role="status">{{attentionError}}</p>
+       <div v-if="choice.attention?.requests.length&&!detail&&!archiveOpen" class="personal-requests" aria-label="需要你处理">
+        <span class="personal-request-heading"><Icon name="hand" :size="16"/>{{attentionText(choice)}}<small v-if="choice.attention.requests.length>1"> · {{choice.attention.requests.length}} 项</small></span>
+        <button v-for="r in choice.attention.requests" :key="r.task+':'+r.kind" type="button" @click="emit('open-task',r.task)">{{r.kind==='approval'?'前往确认':'补充信息'}}<span v-if="choice.attention.requests.length>1">{{r.title}}</span><Icon name="right" :size="14"/></button>
+       </div>
       </div>
       <p v-if="problem" role="alert" class="empty">{{problem}}</p>
       <p v-else-if="busy&&!cards.length" role="status" class="empty">正在读取…</p>
@@ -519,6 +552,22 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .entry-icon,.matter-symbol{display:grid;place-items:center;border-radius:9px;background:var(--surface-2);color:var(--text-2);flex:none;position:relative;width:32px;height:32px}
 .entry-icon[data-state=working]:after,.matter-symbol[data-state=working]:after{content:"";position:absolute;right:4px;bottom:4px;width:7px;height:7px;background:var(--accent);border:2px solid var(--surface-2);border-radius:50%}
 .entry-icon[data-state=waiting],.matter-symbol[data-state=waiting]{color:var(--warn,#a16d18)}
+.entry-status{font-size:11px;line-height:1.4;flex:none;font-weight:500;color:var(--muted);white-space:nowrap}
+.entry-status[data-state=working]{color:var(--accent-text)}
+.matter-directory-item[data-activity=quiet] .entry-title{font-size:14px;color:var(--text-2)}
+.matter-directory-item[data-attention=human] .entry-status,.matter-directory-item[data-attention=human] .entry-icon{color:var(--warn)}
+.matter-directory-item[data-attention=human] .entry-title{font-weight:550;color:var(--text)}
+.matter-directory-item[data-attention=human] .entry-icon{background:var(--warn-soft)}
+.matter-directory-item[data-attention=personal] .entry-status,.matter-directory-item[data-attention=personal] .entry-icon{color:var(--accent-text)}
+.attention-toggle{display:inline-flex;align-items:center;gap:4px;border:0;background:none;color:var(--muted);padding:0 4px;min-height:32px;font-size:12px;cursor:pointer;white-space:nowrap}
+.attention-toggle[aria-pressed=true]{color:var(--accent-text)}
+.attention-toggle:hover{color:var(--text)}
+.attention-error{font-size:12px;color:var(--warn);margin:4px 0}
+.personal-requests{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;color:var(--warn);margin-top:5px;min-width:0}
+.personal-request-heading{display:flex;align-items:center;gap:5px;font-size:13px;font-weight:550}
+.personal-requests button{display:inline-flex;align-items:center;gap:4px;min-height:40px;border:0;background:transparent;color:var(--accent-text);padding:0 4px;font-size:13px;min-width:0;max-width:100%;text-align:left}
+.personal-requests button span{min-width:0;overflow-wrap:anywhere}
+
 .matter-detail{display:flex;flex-direction:column;background:var(--surface)}
 .detail-scroll{min-width:0;min-height:0;flex:1;overflow:auto;scrollbar-width:thin;scrollbar-gutter:stable}
 .detail-column{width:100%;box-sizing:border-box;max-width:var(--matter-content-width);padding:10px var(--matter-gutter) 18px;margin:0 auto;min-width:0}
@@ -557,6 +606,15 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .matter-workspace[data-wide="true"] .timeline-heading{margin:15px 0 12px}
 .matter-workspace[data-wide="true"] .feed li{column-gap:11px;padding-bottom:14px}
 .matter-workspace[data-wide="true"] .milestone-preview{font-size:13px}
+/* On phones the status is already spelled out below the title. Reclaim
+   the decorative icon's column rather than wrapping the new follow action
+   into a third row. Keep the original label and a full touch target. */
+@media(max-width:480px){
+ .matter-workspace[data-wide="false"]:not([data-side-panel="true"]) .detail-nav{grid-template-columns:44px minmax(0,1fr) 44px;gap:6px}
+ .matter-workspace[data-wide="false"]:not([data-side-panel="true"]) .matter-symbol{display:none}
+ .matter-workspace[data-wide="false"]:not([data-side-panel="true"]) .matter-heading{gap:3px 5px}
+ .matter-workspace[data-wide="false"]:not([data-side-panel="true"]) .attention-toggle{min-width:44px;min-height:44px;justify-content:center}
+}
 /* Compact desktop right pane keeps the existing authorized matter
    navigation and the same single-column controls at an actual small width. */
 .matter-workspace[data-side-panel="true"][data-wide="false"] .detail-nav{grid-template-columns:40px 32px minmax(0,1fr) 40px 40px;gap:5px}

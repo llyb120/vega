@@ -1,6 +1,7 @@
 import {createVaporApp,nextTick} from "vue";
 import App from "/web/src/App.vue";
 import "/web/src/style.css";
+import {setTheme} from "/web/src/theme.js";
 
 const fixture=window.__matterFixture,result=document.getElementById("result"),params=new URL(location.href).searchParams;
 const scenario=params.get("scenario")||"owner",nativeFetch=window.fetch.bind(window);
@@ -92,7 +93,7 @@ async function choose(id){
 }
 (async()=>{
  try{
-  const username=["readonly","rsi-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly","active-order-readonly","desktop-side-panel-readonly","workspace-unread-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke"].includes(scenario)?"matter-member":"matter-owner";
+  const username=["readonly","rsi-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly","active-order-readonly","desktop-side-panel-readonly","workspace-unread-readonly","matter-attention-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke","matter-attention-member"].includes(scenario)?"matter-member":"matter-owner";
   // Real local synthetic account: native browser cookie/CSRF login,
   // no mocked application API, no paid provider or actual user data.
   const login=await nativeFetch("/api/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({username,password:fixture.password})});
@@ -100,7 +101,8 @@ async function choose(id){
   const isIntent=scenario==="intentions"||scenario.startsWith("intention-");
   const removed=scenario==="refresh-remove-matter-slot"?fixture.removedMatter:scenario==="refresh-remove-artifact-slot"?fixture.removedArtifact:scenario==="refresh-remove-opened-slot"?fixture.removedOpened:scenario==="refresh-remove-recheck-slot"?fixture.removedRecheck:null;
   const unreadSample=scenario==="workspace-unread-readonly"?"readonly":scenario==="workspace-unread-matter"?"matter"+innerWidth:String(innerWidth);
-  const selectedBot=scenario.startsWith("workspace-unread")?fixture.unreadBots[unreadSample]:scenario.startsWith("desktop-side-panel")?fixture.sideBot:scenario.startsWith("active-order")?fixture.activeOrderBot:removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
+  const attentionSample=scenario==="matter-attention-member"?"member":scenario==="matter-attention-readonly"?"readonly":String(innerWidth);
+  const selectedBot=scenario.startsWith("matter-attention")?fixture.attentionBots[attentionSample].bot:scenario.startsWith("workspace-unread")?fixture.unreadBots[unreadSample]:scenario.startsWith("desktop-side-panel")?fixture.sideBot:scenario.startsWith("active-order")?fixture.activeOrderBot:removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
   const coldAnchor=scenario==="nav-cold"?fixture.responsiveB:scenario==="nav-cold-readonly"?fixture.dotRoot:"";
   const directoryURL="/employees/"+encodeURIComponent(selectedBot)+"/intent";
   history.replaceState(null,"",(isIntent?"/employees/"+encodeURIComponent(selectedBot)+"/intentions":scenario==="artifacts"||scenario.startsWith("artifact-")||scenario.includes("refresh-artifact")||scenario==="refresh-paged-artifact"||scenario==="refresh-remove-artifact-slot"?"/employees/"+encodeURIComponent(selectedBot)+"/artifacts":directoryURL)+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
@@ -149,6 +151,41 @@ async function choose(id){
    return response;
   };
   app=createVaporApp(App);app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
+  if(scenario.startsWith("matter-attention")){
+   const sample=fixture.attentionBots[attentionSample],readonly=scenario.endsWith("readonly"),member=scenario.endsWith("member"),wide=innerWidth===1920;
+   if(member)setTheme("ink-dark");
+   await wait(()=>entry(sample.quiet)&&entry(sample.running)&&entry(sample.owner)&&entry(sample.member),"actual all authorized responsibility/status classes");
+   const needs=()=>entries().filter(e=>e.dataset.attention==="human"),expected=readonly?[]:member?[sample.member]:[sample.owner,sample.ownerSecond];
+   check(needs().length===expected.length&&needs().every(e=>expected.includes(e.dataset.matterId)),"only the current reader's authentic human requests may receive urgent marking");
+   check(entries().slice(0,expected.length).every(e=>e.dataset.attention==="human"),"actual personal attention is first in the server directory");
+   const other=member?sample.owner:sample.member;
+   check(entry(other).dataset.attention!=="human"&&!entry(other).innerText.includes("待你"),"other person's request appeared as this viewer's responsibility");
+   const styleOf=(id,selector)=>getComputedStyle(entry(id).querySelector(selector));
+   check(styleOf(sample.quiet,".entry-title").fontSize!==styleOf(sample.running,".entry-title").fontSize&&styleOf(sample.quiet,".entry-title").color!==styleOf(sample.running,".entry-title").color,"quiet history and active matter hierarchy not distinguished");
+   if(expected.length)check(styleOf(expected[0],".entry-status").color!==styleOf(sample.running,".entry-status").color&&needs()[0].innerText.includes(member?"待你确认":"待你补充"),"human input needs explicit visible semantic emphasis, not only status color");
+   await choose(sample.quiet);
+   await wait(()=>panel().querySelector('[aria-label="关注此事项"]'),"actual personal follow control available including read-only");
+   panel().querySelector('[aria-label="关注此事项"]').click();
+   await wait(()=>panel().querySelector('[aria-label="取消关注此事项"]')?.getAttribute("aria-pressed")==="true","real personal follow persisted");
+   if(!directoryVisible()){panel().querySelector('[aria-label="返回事项列表"]').click();await wait(directoryVisible,"visible compact directory");}
+   await wait(()=>entry(sample.quiet).dataset.attention==="personal"&&entries()[expected.length]?.dataset.matterId===sample.quiet,"personal marked historical item actually promoted beyond active work");
+   await choose(sample.quiet);await wait(()=>panel().querySelector('[aria-label="取消关注此事项"]'),"viewing followed history does not unset it");
+   panel().querySelector('[aria-label="取消关注此事项"]').click();
+   await wait(()=>panel().querySelector('[aria-label="关注此事项"]'),"explicit unmark updates only personal preference");
+   panel().querySelector('[aria-label="关注此事项"]').click();
+   await wait(()=>panel().querySelector('[aria-label="取消关注此事项"]'),"personal follow may be reestablished");
+   if(!readonly&&!member){
+    await choose(sample.owner);await wait(()=>panel().querySelector(".personal-requests button"),"actual own unresolved request links to existing source action");
+    check(panel().innerText.includes("待你补充"),"true owner reason missing");
+    check((await nativeFetch("/__matter_transition/matter-attention-"+attentionSample+"-resolve",{method:"POST"})).ok,"actual resolution transition");
+    await wait(()=>entry(sample.owner).dataset.attention!=="human"&&!panel().querySelector(".personal-requests"),"real resolved blocker disappears without clearing another or manual followed matter");
+    check(entry(sample.ownerSecond).dataset.attention==="human"&&entry(sample.quiet).dataset.attention==="personal","resolving one blocker cleared independent attention");
+   }else if(member){await choose(sample.member);await wait(()=>panel().querySelector(".personal-requests button"),"actual member approval action");check(!panel().innerText.includes("OWNER_CONCRETE_INPUT_ONLY"),"another member's own prompt appeared");}
+   else{await choose(sample.owner);await wait(()=>panel().querySelector("[aria-pressed]"),"readonly visible matter");check(!panel().querySelector(".personal-requests")&&!panel().innerText.includes("OWNER_CONCRETE_INPUT_ONLY"),"readonly got personal action/private question");}
+   if(!directoryVisible()){panel().querySelector('[aria-label="返回事项列表"]').click();await wait(directoryVisible,"return to new directory");}
+   check(!requests.some(r=>r.method==="POST"&&r.path.endsWith("/messages")),"reading and marking sent an execution");
+   geometry();result.textContent="PASS";return;
+  }
   if(scenario.startsWith("desktop-side-panel")){
    const readonly=scenario.endsWith("readonly"),desktop=innerWidth>=1280;
    const chat=()=>document.querySelector(".employee-chat-layout"),visible=e=>!!e?.getClientRects().length;
@@ -687,8 +724,9 @@ async function choose(id){
     if(!readonly){
       before=counts();reports()[0].querySelector(".milestone-link").click();await shown(2,before);before=counts();prev().click();await shown(1,before);
       navTab("产物").click();
-      const card=await wait(()=>[...document.querySelectorAll(".bot-artifacts li")].find(el=>el.querySelector(".artifact-opening")&&el.innerText.includes(v3)),"same publication-led Bot artifact");
-      check(!document.querySelector(".bot-artifacts").innerText.includes(v2)&&!document.querySelector(".bot-artifacts").innerText.includes(v4),"saved version became another published artifact");
+      const card=await wait(()=>[...document.querySelectorAll(".bot-artifacts li")].find(el=>el.querySelector(".artifact-opening")?.title.includes(v3)),"same publication-led Bot artifact");
+      const visiblePublicationText=[...document.querySelectorAll(".bot-artifacts .artifact-opening")].map(el=>el.title+" "+el.getAttribute("aria-description")).join("\n")+"\n"+document.querySelector(".bot-artifacts").innerText;
+      check(!visiblePublicationText.includes(v2)&&!visiblePublicationText.includes(v4),"saved version became another published artifact, including accessible previews");
       await openArtifactRow(card);
       const detail=()=>artifactOpenedFor(card);
       await wait(()=>detail()?.innerText.includes(v3),"same V3 current artifact");await verifyNotes(detail(),currentNote,false,"第二版");
@@ -829,10 +867,40 @@ async function choose(id){
     await wait(()=>workspace()&&artRows().length,"real Bot artifact feed");
     check(navTab("产物")?.getAttribute("aria-current")==="page","artifact is a top-level tab");
     const findMore=async(name)=>{await artifactDirectoryVisible();for(let i=0;i<8&&!find(name)&&workspace().querySelector(".artifact-more");i++){const n=artRows().length;workspace().querySelector(".artifact-more").click();await wait(()=>artRows().length>n||!workspace().querySelector(".artifact-more"),"actual next page");}return find(name);};
+    if(scenario==="artifact-directory-compact"){
+      const archive=await findMore("原始价格报告"),latest=await findMore("官网套餐清单"),long=await findMore(fixture.densityLongTitle.slice(0,20));
+      check(archive&&latest&&long,"actual archive subject first and named native artifacts intact");
+      const longTitle=long.querySelector(".artifact-title-text"),longButton=long.querySelector(".artifact-opening");
+      check(longTitle?.textContent.startsWith(fixture.densityLongTitle.slice(0,20))&&longTitle.scrollWidth>longTitle.clientWidth&&longButton.title.startsWith(longTitle.textContent+"\n")&&longButton.getAttribute("aria-label")===longTitle.textContent&&longButton.title.includes("实际长标题产物的原始内容"),"real long artifact title visibly ellipsizes and remains fully available as published");
+      check(archive.querySelector(".artifact-type")?.textContent==="报告"&&archive.querySelector(".archived-label")?.innerText==="归档","real archival type retained as metadata");
+      check(archive.querySelector(".artifact-matter")?.getAttribute("aria-label").includes("历史独立记录")&&archive.querySelector(".item-tag")?.innerText==="#历史资料","actual matter and archive tag preserved");
+      const reports=artRows().filter(r=>r.dataset.artifactKind==="report"&&!r.querySelector(".archived-label"));
+      check(reports.length>=2&&reports.every(r=>!["归档报告","结论报告"].includes(r.querySelector(".artifact-title")?.textContent.trim())),"published report subject, not generic type, should lead");
+      const opening=latest.querySelector(".artifact-opening");
+      check(opening.title.includes("四十二元")&&!opening.title.includes("四十八元")&&opening.getAttribute("aria-description").includes("四十二元")&&!opening.getAttribute("aria-description").includes("四十八元"),"latest exact summary remains available to hover and assistive reading");
+      await artifactDirectoryVisible();
+      const column=workspace().querySelector(".artifact-column"),sample=artRows();
+      const rowHeights=sample.map(r=>Math.round(r.querySelector(".artifact-row").getBoundingClientRect().height));
+      check(Math.max(...rowHeights)<=82&&Math.min(...rowHeights)>=59,"two-line directory row density and useful click height: "+JSON.stringify(rowHeights));
+      for(const row of sample){
+        const title=row.querySelector(".artifact-title-text"),button=row.querySelector(".artifact-opening"),meta=row.querySelector(".artifact-directory-meta"),matter=row.querySelector(".artifact-matter"),clock=row.querySelector(".artifact-clock");
+        check(title&&button&&meta&&matter&&clock,"actual directory row structure");
+        check(title.textContent===button.getAttribute("aria-label")&&button.title.startsWith(title.textContent+"\n")&&!title.parentElement.hasAttribute("title")&&getComputedStyle(title).textOverflow==="ellipsis"&&getComputedStyle(title).whiteSpace==="nowrap","long full title accessible without wrapping");
+        check(getComputedStyle(meta).flexWrap==="nowrap"&&meta.scrollWidth<=meta.clientWidth+1,"one metadata line must fit the directory: "+meta.innerText);
+        check(button.getBoundingClientRect().height>=34&&matter.getBoundingClientRect().height>=24&&matter.getBoundingClientRect().width>=24,"directory hit targets too small");
+        check(/^\d{2}:\d{2}$/.test(clock.innerText),"day already supplied by section; row shows exact time");
+        check(!row.querySelector(".artifact-summary"),"body excerpt must not add a third directory line");
+      }
+      const dates=[...column.querySelectorAll(".artifact-date")];
+      check(dates.length&&dates.every(d=>d.getBoundingClientRect().height+parseFloat(getComputedStyle(d).marginTop)+parseFloat(getComputedStyle(d).marginBottom)<=31),"date separators are compact");
+      check(column.scrollWidth<=column.clientWidth+1,"horizontal directory overflow");
+      archive.scrollIntoView({block:"center",inline:"nearest"});
+      await nextTick();result.textContent="PASS";return;
+    }
     const newest=await findMore("官网套餐清单");check(newest,"same-family latest real artifact missing");
     check(artRows().filter(e=>e.querySelector(".artifact-title")?.textContent.includes("官网套餐清单")&&e.querySelector(".artifact-matter")?.textContent==="官网套餐与额度调查").length===1,"same version family has duplicate main slot");
     check(artRows().some(e=>e.querySelector(".artifact-title")?.textContent.includes("官网套餐清单")&&e.querySelector(".artifact-matter")?.textContent==="核对平台套餐与模型额度"),"independent same-name artifact was incorrectly collapsed");
-    check(newest.innerText.includes("四十二元")&&!newest.innerText.includes("四十八元"),"latest visible summary must be current only");
+    const newestSummary=newest.querySelector(".artifact-opening");check(newestSummary.title.includes("四十二元")&&!newestSummary.title.includes("四十八元")&&newestSummary.getAttribute("aria-description").includes("四十二元")&&!newestSummary.getAttribute("aria-description").includes("四十八元"),"latest accessible summary must be current only");
     const originalSlots=artRows().map(e=>e.dataset.artifactKey);
     await openArtifactRow(newest);await wait(()=>artifactOpenedFor(newest)?.querySelector('[aria-label="上一版"]:not(:disabled)'),"actual current artifact detail");
     artifactOpenedFor(newest)?.querySelector('[aria-label="上一版"]').click();await wait(()=>artifactOpenedFor(newest)?.innerText.includes("四十八元"),"old version in same display slot");
@@ -844,7 +912,7 @@ async function choose(id){
       history.pushState(null,"",otherURL);history.back();await wait(()=>location.pathname===previousURL,"actual browser return before cross-Bot");
       history.forward();await wait(()=>location.pathname===otherURL&&workspace()&&find("甲产物 18"),"other Bot real artifact stream");
       release();await nextTick();await new Promise(r=>setTimeout(r,50));
-      check(!workspace().innerText.includes("官网套餐清单")&&!workspace().innerText.includes("四十八元")&&!workspace().querySelector(".artifact-opened"),"late old Bot artifact leaked into new scope");
+      check(!workspace().innerText.includes("官网套餐清单")&&!workspace().innerText.includes("四十八元")&&![...workspace().querySelectorAll(".artifact-opening")].some(el=>el.title.includes("四十八元")||el.getAttribute("aria-description")?.includes("四十八元"))&&!workspace().querySelector(".artifact-opened"),"late old Bot artifact leaked into new scope");
       history.back();await wait(()=>location.pathname===previousURL&&workspace()&&find("官网套餐清单"),"return to original Bot actual artifact stream");
       check(!workspace().querySelector(".artifact-opened"),"old exact detail reopened by late response");result.textContent="PASS";return;
     }
@@ -859,7 +927,7 @@ async function choose(id){
       await wait(()=>!workspace()||!workspace().innerText.includes("官网套餐清单"),"revoked artifact screen must clear");
       check(!workspace()?.innerText.includes("四十八元"),"late previous-version response leaked after revocation");result.textContent="PASS";return;
     }
-    const archive=await findMore("归档报告");check(archive,"real saved archive report missing");check(archive.querySelector(".item-tag")?.innerText==="#历史资料","archive used the active filter or root tag");
+    const archive=await findMore("原始价格报告");check(archive&&archive.querySelector(".artifact-type")?.textContent==="报告"&&archive.querySelector(".archived-label"),"real saved archive report must retain archival kind while using its subject");check(archive.querySelector(".item-tag")?.innerText==="#历史资料","archive used the active filter or root tag");
     async function clickOriginalArtifactTitle(row){
       await artifactDirectoryVisible();
       const current=artRows().find(x=>x.dataset.artifactKey===row.dataset.artifactKey);
@@ -950,6 +1018,24 @@ async function choose(id){
     const input=()=>panel().querySelector('[aria-label="回复此事项"]'),scroll=()=>panel().querySelector(".detail-scroll");
     await pick(fixture.responsiveMatterA);await wait(()=>contents().includes("甲产物 18")&&input(),"A actual timeline & reply");
     check(panel().querySelector(".timeline-heading").getBoundingClientRect().top<=(initialWide?220:245),"matter header takes too much vertical space");
+    if(innerWidth<=390){
+      const follow=()=>panel()?.querySelector(".attention-toggle");
+      const verifyHeader=()=>{
+        const heading=panel().querySelector(".matter-heading"),state=heading.querySelector(".matter-status"),tag=heading.querySelector(".matter-tag"),action=follow();
+        check(heading.querySelector("h2").innerText==="甲事项：跨平台调研与独立产物"&&state.innerText==="正在推进"&&tag.innerText==="#调研组","mobile header must retain actual title, status and tag");
+        const r=action.getBoundingClientRect(),sr=state.getBoundingClientRect(),tr=tag.getBoundingClientRect();
+        check(r.width>=44&&r.height>=44&&action.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)),"follow is not a real 44px by 44px reachable control");
+        check(Math.abs(sr.top-tr.top)<4,"mobile status and short tag must share a row");
+        check(Math.abs(sr.top+sr.height/2-r.top-r.height/2)<4,"mobile follow must not create an extra metadata row");
+        check(heading.scrollWidth<=heading.clientWidth+1&&panel().querySelector(".timeline-heading").getBoundingClientRect().top<=245,"mobile actual follow state raised the header beyond the original bound");
+      };
+      await wait(()=>follow()?.getAttribute("aria-pressed")==="false"&&!follow().disabled,"actual mobile personal mark");
+      verifyHeader();follow().click();
+      await wait(()=>follow()?.getAttribute("aria-pressed")==="true"&&!follow().disabled,"persisted mobile personal follow");
+      check(follow().innerText.includes("已关注"),"mobile follow state should remain readable");verifyHeader();follow().click();
+      await wait(()=>follow()?.getAttribute("aria-pressed")==="false"&&!follow().disabled,"restore actual mobile personal mark");
+      verifyHeader();
+    }
     check([...panel().querySelectorAll(".feed li[data-kind]")].length>=15,"real A long feed did not load");
     edit(input(),"甲事项本地未发草稿");await nextTick();
     scroll().scrollTop=scroll().scrollHeight;await new Promise(r=>setTimeout(r,80));const aTop=scroll().scrollTop;
@@ -996,6 +1082,9 @@ async function choose(id){
     check([...panel().querySelectorAll(".directory-avatar")].length===0,"duplicate BOT heading");
     const reply=panel().querySelector(".matter-reply"),column=panel().querySelector(".detail-column");
     check(reply&&Math.abs(reply.getBoundingClientRect().left-(column.getBoundingClientRect().left+parseFloat(getComputedStyle(column).paddingLeft)))<3,"reply not aligned with matter content: "+reply?.getBoundingClientRect().left+" vs "+(column.getBoundingClientRect().left+parseFloat(getComputedStyle(column).paddingLeft)));geometry();
+    // All scroll restoration assertions above still run. End mobile evidence
+    // at the actual header (not the bottom of the long timeline).
+    if(innerWidth<=390){scroll().scrollTop=0;await wait(()=>scroll().scrollTop===0,"actual header visible for final evidence");}
     result.textContent="PASS";return;
   }
   if(scenario==="dot-directory"||scenario==="dot"||scenario==="dot-reply"){

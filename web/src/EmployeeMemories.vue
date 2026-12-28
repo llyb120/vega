@@ -492,4 +492,23 @@ function pct(v) { return Math.round((Number(v) || 0) * 100); }
   .row-actions { width: 100%; justify-content: flex-end; }
   .search input { width: 120px; }
 }
+
+/* The desktop tool may occupy a narrow, adjustable right pane. */
+@container employee-auxiliary (max-width: 900px) {
+  .memory-form { grid-template-columns: 1fr 1fr; }
+  .memory-form input:first-child { grid-column: 1 / -1; }
+  .memory-list li { flex-wrap: wrap; }
+  .row-actions { width: 100%; justify-content: flex-end; }
+  .search input { width: 120px; }
+}
+@container employee-auxiliary (max-width: 639px) {
+  .section-heading { flex-wrap:wrap; }
+  .section-heading > div:first-child { min-width:0; }
+  .heading-actions { max-width:100%; }
+  .memory-form { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .memory-form :is(input,select) { min-width:0; max-width:100%; }
+  .tabs { flex-wrap:wrap; }
+  .search { min-width:0; }
+  .search input { max-width:100%; }
+}
 </style>

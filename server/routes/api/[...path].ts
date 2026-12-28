@@ -1,4 +1,5 @@
 import {readBotActiveIntents,ActiveIntentChanged,InvalidActiveIntentCursor} from "../../core/bot-active-intents";
+import {personalAttentionScope} from "../../core/matter-attention";
 import { HistoryCatalog,validCatalogId,validHistoryCursor,validDirectoryCursor } from "../../core/historical-matters";
 import {readRsiMatterGrant,hasRsiMatterEdge} from "../../core/rsi-matter";
 import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,matterDirectoryProgress,workspaceUpdateTabs,workspaceUpdateState,workspaceUpdateReceipt,pendingWorkspaceUpdate,presentedWorkspaceUpdateReceipt,acknowledgeWorkspaceUpdate,type WorkspaceUpdateTab} from "../../core/matter-outcomes";
@@ -1272,7 +1273,7 @@ export default defineEventHandler(async (event) => {
         const addTodo = method === "POST" && path.length === 2 && a.action === "add" && a.kind === "todo";
         const capabilities = (access.skills || access.mcp) && ["capabilities", "skills", "mcp"].includes(path[2]);
         const browser = access.browser && (path[2] === "chrome" || (path[2] === "tasks" && path[4] === "chrome"));
-        check(avatarOnly || (method === "GET" && path[2] === "avatar") || taskRead || path.length===3&&path[2]==="workspace-updates"&&["GET","POST"].includes(method) ||
+        check(avatarOnly || (method === "GET" && path[2] === "avatar") || taskRead || path.length===3&&(path[2]==="workspace-updates"&&["GET","POST"].includes(method)||path[2]==="matter-attention"&&method==="POST") ||
           (access.writable && (chat || control || versionAnnotationWrite || addTodo || capabilities || browser)), 403, "没有此共享权限");
       }
       if (path[2] === "tags" && path.length === 3 && method === "POST") {
@@ -1311,7 +1312,7 @@ export default defineEventHandler(async (event) => {
           : 0;
         return { seq, unread };
       }
-      if (method !== "GET" && !(method==="POST"&&path.length===3&&path[2]==="workspace-updates")) check(user.role !== "viewer", 403, "只读账号不能执行操作");
+      if (method !== "GET" && !(method==="POST"&&path.length===3&&["workspace-updates","matter-attention"].includes(path[2]))) check(user.role !== "viewer", 403, "只读账号不能执行操作");
       if (path[2] === "copy" && path.length === 3 && method === "POST") {
         check(typeof a.targetUserId === "string" && a.targetUserId.trim().length > 0, 400, "targetUserId required");
         const result = await engine.copyEmployee(user, employee.employeeId, {
@@ -1561,6 +1562,28 @@ export default defineEventHandler(async (event) => {
         check((await snapshot()).stamp===current.stamp,404,"工作区不可用");
         return result;
       }
+      // A personal attention mark is neither a task mutation nor an unread
+      // acknowledgement. Even read-only shared users may manage only their
+      // own marks, in their current grant incarnation.
+      if(path[2]==="matter-attention"&&path.length===3&&method==="POST"){
+        setHeader(event,"Cache-Control","no-store");
+        check(!query.size&&typeof a.matter==="string"&&validCatalogId(a.matter)&&typeof a.marked==="boolean"&&typeof a.token==="string"&&/^[a-f0-9]{64}$/.test(a.token)&&Object.keys(a).every(k=>["matter","marked","token"].includes(k)),400,"Invalid personal matter attention");
+        const snapshot=async()=>{
+          const liveUser=await auth.user(user.id),liveProfile=await employee.profile(),liveShare=await getShare(store,liveProfile),live=liveUser&&botAccess(liveProfile,liveShare,liveUser);
+          check(!employee.deleting&&liveUser&&!liveUser.disabled&&live?.visible&&liveProfile.ownerId===base.ownerId&&live.mine===access.mine&&live.writable===access.writable,404,"事项不可用");
+          const epoch=live.mine?undefined:await store.object<string>("bot-history-grant",employee.employeeId+":"+user.id);
+          const attention=personalAttentionScope(employee.employeeId,base.ownerId,user.id,live.mine,liveUser.role,live.writable,epoch,live.member?.access);
+          return {attention,view:{employee:employee.employeeId,owner:base.ownerId,user:user.id,mine:live.mine,share:liveShare,alignment:alignmentEnabled(liveProfile),attention}};
+        };
+        return await store.transaction(async()=>{
+          const current=await snapshot(),result=await new HistoryCatalog(store,current.view).changeAttention(a.matter,a.marked,a.token);
+          check(result!=="missing",404,"事项不可用");
+          check(result==="ok",409,"关注状态已变化，请刷新");
+          check((await snapshot()).attention.id===current.attention.id,404,"事项不可用");
+          store.afterCommit(()=>{engine.emit({type:"employee_changed",targetUser:user.id,data:{employeeId:employee.employeeId}});});
+          return {ok:true};
+        });
+      }
       // Unified directory is read-only; archive references are not executable matter IDs.
       if(path[2]==="matters"&&path.length===3&&method==="GET"&&query.has("view")){
         setHeader(event,"Cache-Control","no-store");
@@ -1568,7 +1591,9 @@ export default defineEventHandler(async (event) => {
         check((mode==="directory"||mode==="records")&&[...query.keys()].every(k=>["view","before",...(mode==="directory"?["focus","from"]:["anchor","lane"])].includes(k)&&query.getAll(k).length===1)&&
           (before===undefined||(mode==="directory"?validDirectoryCursor(before):validHistoryCursor(before)))&&(focus===undefined||validCatalogId(focus))&&(from===undefined||!focus&&!!from&&from.length<=256)&&
           (mode!=="records"||!!anchor&&anchor.length<=256&&(!query.has("lane")||["outcomes","intents"].includes(query.get("lane")!))),400,"Invalid matter history request");
-        const view={employee:employee.employeeId,owner:base.ownerId,user:user.id,mine:access.mine,share,alignment:alignmentEnabled(profile)};
+        const attentionEpoch=mode==="directory"&&!access.mine?await store.object<string>("bot-history-grant",employee.employeeId+":"+user.id):undefined;
+        const attention=mode==="directory"?personalAttentionScope(employee.employeeId,base.ownerId,user.id,access.mine,user.role,access.writable,attentionEpoch,access.member?.access):undefined;
+        const view={employee:employee.employeeId,owner:base.ownerId,user:user.id,mine:access.mine,share,alignment:alignmentEnabled(profile),attention};
         const h=new HistoryCatalog(store,view);
         // The main navigation is metadata only. Use the normal WAL reader, not
         // SQLite's process-wide BEGIN IMMEDIATE just to list an employee's work.
@@ -1581,14 +1606,17 @@ export default defineEventHandler(async (event) => {
         }):await store.transaction(()=>h.records(anchor!,before,query.get("lane")==="intents"));
         const updateReceipt=mode==="directory"&&result&&"items" in result?await workspaceUpdateReceipt(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:view.alignment,share,grant:directoryGrant},"intent",
           [...result.items,...(result.focused?[result.focused]:[])].flatMap(i=>i.recent?[{matter:i.id,key:i.recent.key}]:[])):undefined;
+        if(mode==="directory"&&result&&"items" in result)check(await h.attentionCurrent([...result.items,...(result.focused?[result.focused]:[])]),409,"事项关注已更新，请刷新");
         const liveUser=await auth.user(user.id),p=await employee.profile(),liveShare=await getShare(store,p);
         const live=liveUser&&botAccess(p,liveShare,liveUser);
         // Recheck both the BOT and the source group grant before returning pointers.
         const grant=(s:typeof share)=>JSON.stringify([s?.sources,s?.members.find(m=>m.userId===user.id)]);
         const liveDialog=live?.mine?p.chatSession:liveShare?.members.find(m=>m.userId===user.id)?.session;
         const liveDirectoryGrant=mode==="directory"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,liveDialog):undefined;
+        const liveAttentionEpoch=mode==="directory"&&!live?.mine?await store.object<string>("bot-history-grant",employee.employeeId+":"+user.id):undefined;
         check(result&&!employee.deleting&&!liveUser?.disabled&&p.ownerId===base.ownerId&&live?.visible&&live.mine===access.mine&&
-          live.writable===access.writable&&grant(liveShare)===grant(share)&&alignmentEnabled(p)===view.alignment&&directoryGrant===liveDirectoryGrant&&initialDialog===liveDialog,404,"事项不可用");
+          live.writable===access.writable&&grant(liveShare)===grant(share)&&alignmentEnabled(p)===view.alignment&&directoryGrant===liveDirectoryGrant&&initialDialog===liveDialog&&
+          (!attention||attention.id===personalAttentionScope(employee.employeeId,base.ownerId,user.id,live.mine,liveUser!.role,live.writable,liveAttentionEpoch,live.member?.access).id),404,"事项不可用");
         return {...result,...(updateReceipt&&{updateReceipt})};
       }
       if(path[2]==="matters"&&path.length===3&&method==="GET"){
