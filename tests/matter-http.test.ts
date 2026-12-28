@@ -643,10 +643,31 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
         return {role:"assistant",text:"这批样例结果已整理。",calls:[{id:"complete-"+counter,name:"task_complete",arguments:{summary:task?.rsi?"样例私有结果 "+task.rsi.item:"原来的样例结果。",evidence:"本用例只验证真实调度与结果发布。",deliverableRefs:[]}}]};
       };
       const tick=async(now=Date.now())=>{await bot.tick(now);assert(await bot.waitIdle(20000));};
+      await bot.updateProfile(p=>{p.experimentalAlignment=true;});
+      const updatePath=path+"/workspace-updates",clearPublication=async(first:any)=>{
+        const timeline=path+"/tasks/"+first.id+"/matter-feed?lane=timeline";
+        const matter=await get(timeline),artifact=await get(path+"/artifact-feed");
+        assert(matter.updateReceipt&&artifact.updateReceipt,"actual published source receipts");
+        await post(updatePath,{tab:"intent",token:matter.updateReceipt});
+        await post(updatePath,{tab:"artifacts",token:artifact.updateReceipt});
+      };
       await engine.run(dialog.id,{role:"user",actorId:owner.id,text:original});
       const [first]=(await bot.state()).tasks;assert(first?.matterId);
       await engine.run(dialog.id,{role:"user",actorId:owner.id,text:cadence});
+      const beforePlan=(await bot.state()).tasks.find(t=>t.rsi?.kind==="plan")!;
+      const ownGrantBadge=(await get(updatePath)).tabs.intentions;
+      const ownGrantPage=await get(path+"/active-intents");
+      assert(ownGrantPage.cards.some((c:any)=>c.task===beforePlan.id&&c.matter.id===first.matterId));
+      const ownGrantReceipt=ownGrantPage.updateReceipt;
+      headers=readHeaders;assert.equal((await get(updatePath)).tabs.intentions,false);
+      assert.equal((await get(path+"/active-intents")).updateReceipt,undefined);
+      headers=ownerHeaders;
+      if(ownGrantReceipt)await post(updatePath,{tab:"intentions",token:ownGrantReceipt});
+      assert.equal((await bot.startRsi(owner.id,cadence,dialog.id,beforePlan.chatSource!.seq)).id,beforePlan.id);
+      assert.equal((await get(updatePath)).tabs.intentions,false,"exact replay of accepted grant cannot generate a fresh badge");
       await tick();const plan=(await bot.state()).tasks.find(t=>t.rsi?.kind==="plan")!;assert.equal(plan.rsi?.handoff?.anchorTaskId,first.id);
+      await clearPublication(first);
+      headers=readHeaders;await clearPublication(first);headers=ownerHeaders;
       await tick(Math.max(Date.now(),plan.schedule!.dueAt));await tick();await tick();
       const active=await bot.state(),works=active.tasks.filter(t=>t.rsi?.kind==="work");
       assert.equal(works.length,2,JSON.stringify(active.tasks.map(t=>[t.status,t.id,t.result])));
@@ -688,6 +709,23 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
       assert.equal(sharedArtifacts.cards.find((c:any)=>c.task===first.id&&c.kind==="report")?.tag,anchorTag);
       for(const hidden of [planTag,...batchTags])assert(!JSON.stringify([sharedDir,sharedTimeline,sharedArtifacts,sharedIntents]).includes(hidden));
       headers=ownerHeaders;
+      const ownLinkedPublication=(await get(updatePath)).tabs;
+      headers=readHeaders;
+      assert.deepEqual((await get(updatePath)).tabs,{intent:false,artifacts:false,intentions:false},"linked private results cannot touch shared unread state");
+      assert.equal((await get(path+"/artifact-feed")).updateReceipt,undefined);
+      headers=ownerHeaders;
+      assert.deepEqual(ownLinkedPublication,{intent:true,artifacts:true,intentions:false},"actual linked private publication must light owner outcomes after ordinary public head was read");
+      assert(ownGrantBadge&&ownGrantReceipt,"real just-accepted linked owner intention needs its own readable notification");
+      const unreadBeforeProof=await get(path+"/artifact-feed");assert(unreadBeforeProof.updateReceipt);
+      const boundProof=plan.rsi!.handoff!.proof;
+      try{
+        await bot.updateTask(plan.id,t=>{t.rsi!.handoff!.proof="unbound-badge-proof";});
+        assert.deepEqual((await get(updatePath)).tabs,{intent:false,artifacts:false,intentions:false},"invalid linked proof revokes previously unread private head");
+        await post(updatePath,{tab:"artifacts",token:unreadBeforeProof.updateReceipt},409);
+      }finally{await bot.updateTask(plan.id,t=>{t.rsi!.handoff!.proof=boundProof;});}
+      assert.deepEqual((await get(updatePath)).tabs,{intent:true,artifacts:true,intentions:false});
+      await clearPublication(first);
+      assert.deepEqual((await get(updatePath)).tabs,{intent:false,artifacts:false,intentions:false});
       const steps=feed.cards.filter((c:any)=>c.kind==="step");assert.equal(steps.length,2);
       assert.equal((await get(timeline+"&exact="+steps[0].key)).card.detail,"这份阶段成果只对主人发布。");
       // Combine the actual linked owner grant with the active-first directory.

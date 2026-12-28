@@ -5,6 +5,7 @@ import { RSI_MATTER_GRANT, RSI_MATTER_WORK, hasRsiMatterEdge, readRsiMatterGrant
 import type { Store } from "./store";
 import type { Task } from "./employee";
 import {effectiveIntent as intent,intentId,validIntent,intentDetail} from "./matter-intent-projection";
+import {currentWorkspaceIntent,ownerGrantIntentSlot} from "./bot-active-intents";
 import {HistoryCatalog, projectedIntentKeyPattern,projectedArchiveKeyPattern} from "./historical-matters";
 import {historyPublicationGrant,taskTagFields,type BotShare} from "./bot-sharing";
 import {containsSensitiveEnvelope} from "./review-evidence-store";
@@ -52,16 +53,16 @@ function decision(t:Task) {
 type Step=Record<string,any>;
 const stepId=historicalStepId;
 
-async function record(store:Store,employee:string,owner:string,t:Task,kind:Kind,src:string,at:number,family?:string,clarification?:Clarification) {
+async function record(store:Store,employee:string,owner:string,t:Task,kind:Kind,src:string,at:number,family?:string,clarification?:Clarification,notify=true) {
  if(!ordinary(t)||!legal(at)||!Number.isFinite(new Date(at).getTime()))return;
  const matter=await registeredMatter(store,employee,owner,t);if(!matter)return;
  const m=await store.object<MatterMember>(memberKind(employee,matter.id),memberKey(t));
  if(!m||m.taskId!==t.id||m.scopeKey!==scopeKey(matter.scope))return;
- return recordMember(store,employee,t,matter,m,kind,src,at,family,undefined,clarification);
+ return recordMember(store,employee,t,matter,m,kind,src,at,family,undefined,clarification,notify);
 }
 // Shared index writer, reached only after ordinary membership or dedicated
 // RSI grant/work/owner-recipient validation; never a generic attach operation.
-async function recordMember(store:Store,employee:string,t:Task,matter:MatterRecord,m:MatterMember,kind:Kind,src:string,at:number,family?:string,rsiGrant?:string,clarification?:Clarification){
+async function recordMember(store:Store,employee:string,t:Task,matter:MatterRecord,m:MatterMember,kind:Kind,src:string,at:number,family?:string,rsiGrant?:string,clarification?:Clarification,notify=true){
  if(!legal(at)||!Number.isFinite(new Date(at).getTime()))return;
  const member=memberKey(t);
  // One concrete host step is a publication on a member incarnation. A later
@@ -99,6 +100,7 @@ async function recordMember(store:Store,employee:string,t:Task,matter:MatterReco
  // Only actual successful step/report publications enter the Bot-wide
  // ordered index; intent, planning, tool calls and ordinary progress do not.
  if(event.kind==="step"||event.kind==="report")await indexBotArtifact(store,employee,matter,k,event as NativeArtifactRef);
+ if(notify)await indexWorkspaceUpdate(store,employee,matter,k,event,!!t.deliveryVersions?.at(-1)?.ownerOnly);
 
 }
 
@@ -134,7 +136,7 @@ export async function indexMatterIntent(store:Store,e:string,owner:string|undefi
  const v=intent(t),q=decision(t),pv=previous&&intent(previous),pq=previous&&decision(previous);
  if(v&&(!pv||intentId(v)!==intentId(pv)||previous?.matterId!==t.matterId))
    await record(store,e,owner??await store.archiveOwnerId(["employees",e])??"",t,"intent",intentId(v),
-     previous&&previous.matterId!==t.matterId?Date.now():v.at);
+     previous&&previous.matterId!==t.matterId?Date.now():v.at,undefined,undefined,!options?.intentOnly);
  if(!options?.intentOnly&&q&&(q.src!==pq?.src||previous?.matterId!==t.matterId))
    await record(store,e,owner??await store.archiveOwnerId(["employees",e])??"",t,"decision",q.src,Date.now(),"current");
 }
@@ -377,6 +379,133 @@ async function projectBotArtifactPointers(store:Store,employee:string,owner:stri
  }
  return out.sort((a,b)=>a.key===b.key?0:a.key>b.key?-1:1);
 }
+// A meaningful unread index contains only newly and transactionally recorded
+// user-visible sources. Backfill/recovery/drafts/progress never manufacture a
+// fresh event. Each lane has its own monotonic, private host ordinal; the
+// viewer sees only a boolean, and a receipt for an actually rendered head.
+export const workspaceUpdateTabs=["intent","artifacts","intentions"] as const;
+export type WorkspaceUpdateTab=typeof workspaceUpdateTabs[number];
+type UpdatePointer={matter:string;event:string;kind:Kind;identity:string}|{matter:string;task:string;kind:"rsi-intent";identity:string};
+const updateStream=(employee:string,tab:WorkspaceUpdateTab,mine:boolean)=>"workspace-update:"+employee+":"+(mine?"owner":"public")+":"+tab;
+const updateIdentity=(r:EventRef)=>digest([r.kind,r.task,r.src,r.at,r.seq,r.member,r.binding??null,r.family??null,r.rsiGrant??null,r.privateIntent??false]);
+async function indexWorkspaceUpdate(store:Store,e:string,matter:MatterRecord,event:string,r:EventRef,privateLatest:boolean){
+ if(r.kind==="clarification"||r.replaced)return;
+ const tabs:WorkspaceUpdateTab[]=r.kind==="intent"?["intent","intentions"]:r.kind==="decision"?["intent"]:["intent","artifacts"];
+ const audiences=[true,...(!r.rsiGrant&&!r.privateIntent&&(!(r.kind==="intent"||r.kind==="decision")||!privateLatest)?[false]:[])];
+ const pointer:UpdatePointer={matter:matter.id,event,kind:r.kind,identity:updateIdentity(r)};
+ for(const mine of audiences)for(const tab of tabs)await appendWorkspaceUpdate(store,e,tab,mine,pointer);
+}
+async function appendWorkspaceUpdate(store:Store,e:string,tab:WorkspaceUpdateTab,mine:boolean,pointer:UpdatePointer){
+ const stream=updateStream(e,tab,mine);
+ await store.run("INSERT OR IGNORE INTO objects(kind,id,data) VALUES(?,?,?)","workspace-update-water",stream,"0");
+ await store.run("UPDATE objects SET data=data+1 WHERE kind=? AND id=?","workspace-update-water",stream);
+ const ordinal=Number(await store.object("workspace-update-water",stream));if(!legal(ordinal))throw Error("Invalid workspace update ordinal");
+ await store.save(stream,String(ordinal).padStart(16,"0"),pointer);
+}
+/** Only called for a newly registered, owner-authorized chat grant. It is an
+ * actual private current-intention card, not a fabricated outcome event.
+ * On reads the exact live active projection still supplies all authority. */
+export async function indexWorkspaceRsiIntent(store:Store,e:string,owner:string,t:Task){
+ if(t.rsi?.source!=="chat"||t.rsi.kind!=="plan"||!t.chatSource)return;
+ const bound=await readRsiMatterGrant(store,e,owner,t);if(!bound)return;
+ const matter=bound.grant.handoff?await rsiPresentationOrigin(store,e,owner,bound.grant):bound.matter;
+ if(!matter)return;
+ const identity=ownerGrantIntentSlot(e,owner,t.id,bound.grant,matter.id);
+ await appendWorkspaceUpdate(store,e,"intentions",true,{matter:matter.id,task:t.id,kind:"rsi-intent",identity});
+}
+type UpdateScope={id:string;stream:string;seen:string};
+async function workspaceUpdateScope(store:Store,e:string,owner:string,view:ReadView,tab:WorkspaceUpdateTab):Promise<UpdateScope>{
+ // Only this viewer's own current share incarnation participates; another
+ // member's private updates or a change to their grant cannot alter it.
+ const epoch=view.mine?null:await store.object<string>("bot-history-grant",e+":"+view.user);
+ const grant=view.mine?null:view.share?.members.find(m=>m.userId===view.user);
+ const id=digest(["workspace-update-v1",e,owner,view.user,view.mine,view.writable,view.grant??null,epoch??null,grant?.access??null,tab]);
+ const seen=await store.object<string>("workspace-update-seen",id);
+ return {id,stream:updateStream(e,tab,view.mine),seen:typeof seen==="string"&&/^\d{16}$/.test(seen)?seen:"0000000000000000"};
+}
+type UpdateHead={ordinal:string;receipt:string;matter:string;event:string;kind:Kind;artifact:string;intention?:string};
+async function workspaceUpdateHead(store:Store,e:string,owner:string,view:ReadView,tab:WorkspaceUpdateTab,scope:UpdateScope):Promise<UpdateHead|undefined>{
+ if(tab==="intentions"&&!view.alignment)return;
+ const catalog=new HistoryCatalog(store,{employee:e,owner,user:view.user,mine:view.mine,alignment:view.alignment,share:view.share});
+ // New pointers only, indexed PK seek. Do not traverse historical tasks or
+ // use a raw global/private sequence as a visible signal. Removed, replaced,
+ // terminal and no-longer-authorized candidates cannot keep a badge alive.
+ let upper:string|undefined;
+ while(true){
+  const rows=await store.all("SELECT id,data FROM objects WHERE kind=? AND id>?"+(upper?" AND id<?":"")+" ORDER BY id DESC LIMIT 32",scope.stream,scope.seen,...(upper?[upper]:[]));
+  for(const row of rows){
+   const p=JSON.parse(row.data) as UpdatePointer;
+   if(!p)continue;
+   if(p.kind==="rsi-intent"){
+    if(tab!=="intentions"||!view.mine||view.user!==owner||typeof p.task!=="string")continue;
+    const current=await currentWorkspaceIntent(store,e,owner,view,p.task);
+    if(current?.matter.id!==p.matter||current.slot!==p.identity)continue;
+    return {ordinal:row.id,receipt:digest([scope.id,row.id,p.matter,p.task,p.identity]),matter:p.matter,event:current.key,kind:"intent",artifact:"",intention:current.key};
+   }
+   if(!validKey(p.event)||!["step","report","intent","decision"].includes(p.kind))continue;
+   const record=await store.object<MatterRecord>("matter:"+e,p.matter);
+   if(!record||record.id!==p.matter||record.scope.employeeId!==e||record.scope.ownerId!==owner||record.scope.kind==="group")continue;
+   const r=await store.object<EventRef>(kindFor(record,views(p.kind)),p.event);
+   if(!r||r.kind!==p.kind||r.replaced||p.identity!==updateIdentity(r)||!view.mine&&(r.privateIntent||r.rsiGrant))continue;
+   let intention:string|undefined;
+   if(r.kind==="intent"){
+    // Same lightweight current-only accepted source and final fence as the
+    // standalone intentions view, never complete requirement history.
+    const current=await currentWorkspaceIntent(store,e,owner,view,r.task);
+    intention=Buffer.from(r.task).toString("base64url")+"."+digest([e,r.task,scopeKey(record.scope),r.binding??null,r.src]);
+    if(current?.matter.id!==record.id||current.key!==intention)continue;
+   }else{
+    if(!await catalog.exact(record.id))continue;
+    let grant:RsiMatterGrant|undefined;
+    // A dedicated RSI root needs its validated grant. For an ordinary
+    // matter with private linked work, project() validates the referenced
+    // exact linked grant/origin/work binding itself; the anchor is NOT a plan.
+    if(r.rsiGrant&&record.rootTaskId===r.rsiGrant){
+     const got=(await store.matterTasksByIds([record.anchorTaskId||record.rootTaskId],["rsi"])).get(record.anchorTaskId||record.rootTaskId);
+     const bound=view.mine&&view.user===owner&&got?.employee===e?await readRsiMatterGrant(store,e,owner,got.task):undefined;
+     if(bound?.matter.id!==record.id||bound.grant.plan!==r.rsiGrant)continue;
+     grant=bound.grant;
+    }
+    if(!(await project(store,e,record,view,[{id:p.event,ref:r}],false,true,grant))[0])continue;
+   }
+   return {ordinal:row.id,receipt:digest([scope.id,row.id,p.matter,p.event,p.identity]),matter:p.matter,event:p.event,
+    kind:p.kind,artifact:artifactKey(p.matter,p.event),...(intention&&{intention})};
+  }
+  if(rows.length<32)return;
+  upper=rows.at(-1)!.id;
+ }
+}
+export async function workspaceUpdateState(store:Store,e:string,owner:string,view:ReadView){
+ const tabs={intent:false,artifacts:false,intentions:false};
+ for(const tab of workspaceUpdateTabs){const scope=await workspaceUpdateScope(store,e,owner,view,tab);tabs[tab]=!!await workspaceUpdateHead(store,e,owner,view,tab,scope);}
+ return {tabs};
+}
+type PresentedUpdate={matter:string;key:string};
+/** Supply a receipt ONLY if the returned page actually includes the current
+ * authorized indexed head, not merely because a tab has been selected. */
+export async function pendingWorkspaceUpdate(store:Store,e:string,owner:string,view:ReadView,tab:WorkspaceUpdateTab){
+ const scope=await workspaceUpdateScope(store,e,owner,view,tab);
+ return workspaceUpdateHead(store,e,owner,view,tab,scope);
+}
+export function presentedWorkspaceUpdateReceipt(head:UpdateHead|undefined,tab:WorkspaceUpdateTab,presented:PresentedUpdate[]){
+ if(!head)return;
+ const target=tab==="intent"?head.event:tab==="artifacts"?head.artifact:head.intention;
+ if(target&&presented.some(p=>p.matter===head.matter&&p.key===target))return head.receipt;
+}
+export async function workspaceUpdateReceipt(store:Store,e:string,owner:string,view:ReadView,tab:WorkspaceUpdateTab,presented:PresentedUpdate[]){
+ if(!presented.length)return;
+ return presentedWorkspaceUpdateReceipt(await pendingWorkspaceUpdate(store,e,owner,view,tab),tab,presented);
+}
+/** The authenticated caller owns only its own read watermark. The route
+ * validates the live grant and stores this in the same transaction. A newer
+ * concurrent publication is not consumed by an old rendered receipt. */
+export async function acknowledgeWorkspaceUpdate(store:Store,e:string,owner:string,view:ReadView,tab:WorkspaceUpdateTab,receipt:string){
+ const scope=await workspaceUpdateScope(store,e,owner,view,tab),head=await workspaceUpdateHead(store,e,owner,view,tab,scope);
+ if(!head||head.receipt!==receipt)return false;
+ await store.save("workspace-update-seen",scope.id,head.ordinal);
+ return true;
+}
+
 export async function readBotArtifactFeed(store:Store,employee:string,owner:string,view:ReadView,limit:number,before?:string,exact?:string,matter?:string){
  const shared=!view.mine,canArchive=view.mine&&view.user===owner;
  const archiveCatalog=canArchive?new HistoryCatalog(store,{employee,owner,user:view.user,mine:true}):undefined;
@@ -972,7 +1101,7 @@ export async function backfillMatterOutcomes(store:Store,signal:AbortSignal){
     // We can verify a currently active intent against the live edge. In contrast,
     // an old step/notice timestamp proves the task published something, NOT its
     // matter membership at that instant. Never retrofit publications/decisions.
-    const v=isActive(t)&&intent(t);if(v)await record(store,row.employee,owner,t,"intent",intentId(v),v.at);
+    const v=isActive(t)&&intent(t);if(v)await record(store,row.employee,owner,t,"intent",intentId(v),v.at,undefined,undefined,false);
    }
    const pos=Number(batch.at(-1)?.seq??end),done=pos>=end;
    await store.save("matter-maintenance",cursorKey,{pos,end,done});return !done;

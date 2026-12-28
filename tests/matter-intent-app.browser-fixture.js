@@ -5,6 +5,7 @@ import "/web/src/style.css";
 const fixture=window.__matterFixture,result=document.getElementById("result"),params=new URL(location.href).searchParams;
 const scenario=params.get("scenario")||"owner",nativeFetch=window.fetch.bind(window);
 const requests=[],errors=[];
+let holdUnreadState=false, unreadStateReleases=[];
 let app, holdNext=false, holdRefreshHead=false, held=false, release,heldRefreshReceipt,heldExactReceipt,holdRecheckQuery=null,heldRecheckReceipt,recheckRelease,failRemovedExact=false,failedRemovedReceipt, holdChatSource=false, chatSourceHeld=false, chatSourceRelease, chatSourceArrived=false;
 function check(ok,label){if(!ok)throw Error(label+"; "+(document.body.innerText||"").slice(0,900)+"; "+errors.join(";"))}
 async function wait(fn,label,ms=12000){
@@ -91,18 +92,19 @@ async function choose(id){
 }
 (async()=>{
  try{
-  const username=["readonly","rsi-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly","active-order-readonly","desktop-side-panel-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke"].includes(scenario)?"matter-member":"matter-owner";
+  const username=["readonly","rsi-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly","active-order-readonly","desktop-side-panel-readonly","workspace-unread-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke"].includes(scenario)?"matter-member":"matter-owner";
   // Real local synthetic account: native browser cookie/CSRF login,
   // no mocked application API, no paid provider or actual user data.
   const login=await nativeFetch("/api/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({username,password:fixture.password})});
   check(login.ok,"synthetic login failed");
   const isIntent=scenario==="intentions"||scenario.startsWith("intention-");
   const removed=scenario==="refresh-remove-matter-slot"?fixture.removedMatter:scenario==="refresh-remove-artifact-slot"?fixture.removedArtifact:scenario==="refresh-remove-opened-slot"?fixture.removedOpened:scenario==="refresh-remove-recheck-slot"?fixture.removedRecheck:null;
-  const selectedBot=scenario.startsWith("desktop-side-panel")?fixture.sideBot:scenario.startsWith("active-order")?fixture.activeOrderBot:removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
+  const unreadSample=scenario==="workspace-unread-readonly"?"readonly":scenario==="workspace-unread-matter"?"matter"+innerWidth:String(innerWidth);
+  const selectedBot=scenario.startsWith("workspace-unread")?fixture.unreadBots[unreadSample]:scenario.startsWith("desktop-side-panel")?fixture.sideBot:scenario.startsWith("active-order")?fixture.activeOrderBot:removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
   const coldAnchor=scenario==="nav-cold"?fixture.responsiveB:scenario==="nav-cold-readonly"?fixture.dotRoot:"";
   const directoryURL="/employees/"+encodeURIComponent(selectedBot)+"/intent";
   history.replaceState(null,"",(isIntent?"/employees/"+encodeURIComponent(selectedBot)+"/intentions":scenario==="artifacts"||scenario.startsWith("artifact-")||scenario.includes("refresh-artifact")||scenario==="refresh-paged-artifact"||scenario==="refresh-remove-artifact-slot"?"/employees/"+encodeURIComponent(selectedBot)+"/artifacts":directoryURL)+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
-  if(scenario.startsWith("desktop-side-panel")&&!scenario.endsWith("readonly")||scenario==="unified-shell"||scenario==="revision-reference"||scenario==="chat-matter-link"||scenario==="chat-side-matter-link"||scenario==="desktop-side-badge-switch"||scenario==="rsi-record-fallback")history.replaceState(null,"","/employees/"+encodeURIComponent(selectedBot)+"/chat");
+  if(scenario==="workspace-unread"||scenario==="workspace-unread-matter"||scenario.startsWith("desktop-side-panel")&&!scenario.endsWith("readonly")||scenario==="unified-shell"||scenario==="revision-reference"||scenario==="chat-matter-link"||scenario==="chat-side-matter-link"||scenario==="desktop-side-badge-switch"||scenario==="rsi-record-fallback")history.replaceState(null,"","/employees/"+encodeURIComponent(selectedBot)+"/chat");
   window.fetch=async(url,init={})=>{
    const u=new URL(url,location.href), method=String(init.method||"GET").toUpperCase();
    const receipt={path:u.pathname,query:u.search,method,status:"pending"};if(u.pathname.startsWith("/api/"))requests.push(receipt);
@@ -134,6 +136,15 @@ async function choose(id){
     return new Response(bytes,{status:res.status,headers:res.headers});
    }
    const response=await nativeFetch(url,init);receipt.status=response.status;
+   if(scenario.startsWith("workspace-unread")){
+    if(method==="GET"&&u.pathname.endsWith("/artifact-feed")&&!u.searchParams.has("exact")&&response.ok){const page=await response.clone().json();receipt.updateReceipt=page.updateReceipt;receipt.third=page.cards?.some(c=>c.title==="第三份真实资料");}
+    if(method==="GET"&&u.pathname.endsWith("/matters")&&u.searchParams.get("view")==="directory"&&response.ok){const page=await response.clone().json();receipt.matterReceipt=page.updateReceipt;receipt.newMatter=page.items?.some(x=>x.title==="真实新增结果");}
+    if(method==="POST"&&u.pathname.endsWith("/workspace-updates"))receipt.body=JSON.parse(init.body);
+    if(method==="GET"&&u.pathname.endsWith("/workspace-updates")&&holdUnreadState){
+     // Preserve real H3 response; only control when the browser sees it.
+     await new Promise(resolve=>unreadStateReleases.push(resolve));
+    }
+   }
    if(["dot-reply","responsive-reply"].includes(scenario)&&method==="POST"&&u.pathname.endsWith("/messages")){receipt.body=JSON.parse(init.body);if(scenario==="dot-reply"&&requests.filter(r=>r.body?.matterReply).length===1)throw Error("synthetic lost acknowledgement");}
    return response;
   };
@@ -151,12 +162,18 @@ async function choose(id){
    scroller.scrollTop=Math.round((scroller.scrollHeight-scroller.clientHeight)*.45);await new Promise(r=>setTimeout(r,100));
    const anchor=()=>[...scroller.querySelectorAll("[data-message-seq]")].find(e=>e.getBoundingClientRect().bottom>scroller.getBoundingClientRect().top+4&&e.getBoundingClientRect().top<scroller.getBoundingClientRect().bottom)?.dataset.messageSeq;
    const originalAnchor=anchor(),savedTop=scroller.scrollTop;check(savedTop>100&&originalAnchor,"actual chat history position");
+   let customPanelWidth;
    navTab("事项").click();await wait(()=>entries().length&&entry(fixture.sideMatter),"real matter directory loaded");
    if(desktop){
     check(chat()===original&&visible(original),"desktop opening matters replaced the ongoing chat");
     check(input()===composer&&composer.value===text&&scroll()===scroller,"desktop matter remounted chat/composer");
     const chatBox=original.getBoundingClientRect(),panelBox=panel().getBoundingClientRect();
     check(chatBox.width<full-300&&chatBox.width>=410&&panelBox.width>=410&&chatBox.right<=panelBox.left+1,"desktop chat left and distinct right workspace");
+    const shell=document.querySelector(".employee-conversation-surface").getBoundingClientRect().width;
+    const sep=document.querySelector(".workspace-split-divider").getBoundingClientRect().width;
+    const actual=document.querySelector(".employee-workspace-panel").getBoundingClientRect().width;
+    const available=shell-sep, expected=Math.round(Math.min(Math.max(430,available-420),Math.max(430,available*(Math.sqrt(5)-1)/2)));
+    check(Math.abs(actual-expected)<=2&&Math.abs(chatBox.width+actual-available)<=2,"default golden workspace partition must respect actual available width and minima: viewport="+innerWidth+" available="+available+" right="+actual+" expected="+expected+" left="+chatBox.width);
     check([...scroller.querySelectorAll("[data-message-seq]")].some(e=>e.dataset.messageSeq===originalAnchor&&e.getBoundingClientRect().bottom>scroller.getBoundingClientRect().top-40&&e.getBoundingClientRect().top<scroller.getBoundingClientRect().bottom+40),"resizing lost original visible chat history anchor");
     check(document.activeElement===composer,"opening side view took focus away from unchanged composer");
     check(document.querySelector(".employee-header")===head,"common employee header remounted");
@@ -169,11 +186,16 @@ async function choose(id){
    if(desktop){
     const sep=document.querySelector('[aria-label="调整对话与工作区宽度"]');
     check(sep&&sep.getAttribute("role")==="separator","resize handle missing");
-    const before=original.getBoundingClientRect().width;sep.focus();result.textContent="press-key:ArrowLeft:desktop-side-panel";
-    await wait(()=>original.getBoundingClientRect().width<before-8,"actual keyboard resize failed");result.textContent="pending";
+    const before=original.getBoundingClientRect().width;
+    const growChat=before<=435; // Narrow desktop may already be at the 420px minimum.
+    const direction=growChat?"ArrowRight":"ArrowLeft";
+    sep.focus();result.textContent="press-key:"+direction+":desktop-side-panel";
+    await wait(()=>growChat?original.getBoundingClientRect().width>before+8:original.getBoundingClientRect().width<before-8,"actual keyboard resize failed");result.textContent="pending";
+    customPanelWidth=document.querySelector(".employee-workspace-panel").getBoundingClientRect().width;
     check(document.activeElement===sep&&composer.value===text&&reply.value==="原事项未发送草稿","resize lost either draft/focus");
    }
    navTab("产物").click();const artifacts=await wait(()=>document.querySelector(".bot-artifacts"),"actual artifact workspace");
+   if(desktop)check(Math.abs(document.querySelector(".employee-workspace-panel").getBoundingClientRect().width-customPanelWidth)<2,"switching panels reset user's custom split");
    const row=await wait(()=>[...artifacts.querySelectorAll("li[data-artifact-key]")].find(e=>e.innerText.includes("桌面真实产物")),"actual artifact directory list");
    check(visible(chat())===desktop&&input()===composer&&composer.value===text,"artifact selection changed chat availability/draft");
    if(!artifacts.querySelector(".artifact-detail-panel[data-selected-artifact-key]"))row.querySelector(".artifact-opening").click();
@@ -217,6 +239,99 @@ async function choose(id){
     navTab("事项").click();await wait(()=>entry(fixture.sideMatter)&&visible(chat()),"prior Bot side workspace reopened independently");
    }
    geometry();result.textContent="PASS";return;
+  }
+  if(scenario.startsWith("workspace-unread")){
+   const readonly=scenario.endsWith("readonly"),dot=label=>!!navTab(label)?.querySelector(".workspace-update-dot");
+   const state=()=>["事项","产物","意图"].map(dot);
+   await wait(()=>dot("产物")&&dot("意图"),"actual authorized initial updates must display on inactive tabs");
+   if(readonly){await wait(()=>panel()?.querySelector(".matter-directory-item"),"readonly actual directory");if(dot("事项"))await choose(entries()[0].dataset.matterId);await wait(()=>!dot("事项"),"readonly actual viewed matter acknowledges only own matter");}
+   else check(dot("事项"),"actual inactive matter update not shown");
+   const rects=()=>["事项","产物","意图"].map(label=>navTab(label).getBoundingClientRect().width);
+   const widths=rects();
+   navTab("产物").click();await wait(()=>!dot("产物")&&document.body.innerText.includes("真实更新资料"),"actual artifact page cleared only its receipt");
+   check(dot("意图")&&(!readonly?dot("事项"):!dot("事项")),"artifact view cleared another lane");
+   navTab("意图").click();await wait(()=>!dot("意图")&&document.body.innerText.includes("新有效目标"),"actual active intent page cleared its receipt");
+   navTab("事项").click();await wait(()=>panel()?.innerText.includes("真实工作区更新")&&entries().length,"actual matter directory");if(dot("事项")&&!detailVisible())await choose(entries()[0].dataset.matterId);await wait(()=>!dot("事项"),"actual matter read acknowledged current head");
+   check(rects().every((x,i)=>Math.abs(x-widths[i])<1),"unread dot altered tab widths");
+   if(scenario==="workspace-unread-matter"){
+     const original=entries().find(row=>row.textContent.includes("真实工作区更新"));
+     check(original,"original actual matter directory row");
+     const originalId=original.dataset.matterId;
+     await choose(originalId);
+     const wide=innerWidth===1920;
+     check(directoryVisible()===wide&&detailVisible(),"actual matter directory visibility in compact vs wide split");
+     const start=requests.length;
+     // A visible directory may ACK before the separately refreshed header GET.
+     if(wide)holdUnreadState=true;
+     check((await nativeFetch("/__matter_transition/workspace-unread-"+unreadSample+"-publish",{method:"POST"})).ok,"actual independent matter publication");
+     const latest=await wait(()=>requests.slice(start).find(r=>r.newMatter&&r.matterReceipt),"new matter receipt projected by actual directory");
+     await wait(()=>entries().some(e=>e.textContent.includes("真实新增结果")),"actual projected newest matter");
+     const acked=()=>requests.some(r=>r.body?.token===latest.matterReceipt&&r.body?.tab==="intent"&&r.status===200);
+     const checkPersisted=async()=>{
+      const persisted=await nativeFetch("/api/employees/"+encodeURIComponent(selectedBot)+"/workspace-updates");
+      const saved=await persisted.json();
+      check(persisted.ok&&saved.tabs?.intent===false&&saved.tabs?.artifacts===true&&saved.tabs?.intentions===false,"real persisted independent lanes after exact matter ACK: "+JSON.stringify(saved));
+     };
+     if(wide){
+      await wait(acked,"visible wide matter directory must acknowledge its exact rendered receipt");
+      check(selectedEntry()?.dataset.matterId===originalId&&contents().includes("原始资料已经实际发布"),"wide read receipt changed selected old matter");
+      await checkPersisted();
+      await wait(()=>unreadStateReleases.length>0,"real header status GET completed while awaiting its delivery");
+      holdUnreadState=false;unreadStateReleases.splice(0).forEach(resolve=>resolve());
+     }else{
+      await wait(()=>dot("事项")&&dot("产物"),"new matter badge remains unread while old detail open");
+      await new Promise(r=>setTimeout(r,150));check(!acked()&&!directoryVisible(),"hidden matter directory must not consume its unread receipt");
+      panel().querySelector('[aria-label="返回事项列表"]').click();
+      await wait(()=>directoryVisible()&&entries().some(e=>e.innerText.includes("真实新增结果")),"actual newest matter directory returned");
+      await wait(()=>acked()&&!dot("事项"),"revealed matter directory must clear its exact rendered receipt");
+     }
+     // The ACK response does not itself update the header: require the full
+     // independently refreshed state, not the previously absent matter dot.
+     await wait(()=>acked()&&!dot("事项")&&dot("产物")&&!dot("意图"),"exact matter ACK and independent artifact/intent badges converge");
+     await checkPersisted();
+     check(requests.slice(start).filter(r=>r.path.endsWith("/workspace-updates")&&r.method==="POST"&&r.status===200).every(r=>r.body?.tab==="intent"),"viewing the matter acknowledged another workspace");
+     check(!dot("事项")&&dot("产物")&&!dot("意图"),"independent artifact/intent badges unchanged after genuine server readback");
+     if(wide)check(selectedEntry()?.dataset.matterId===originalId&&contents().includes("原始资料已经实际发布"),"header convergence changed selected old matter");
+     result.textContent="PASS";return;
+   }
+   navTab(readonly?"意图":"对话").click();
+   const change=async action=>check((await nativeFetch("/__matter_transition/workspace-unread-"+unreadSample+"-"+action,{method:"POST"})).ok,"real update transition");
+   const before=requests.filter(r=>r.path.endsWith("/workspace-updates")&&r.method==="GET").length;
+   await change("quiet");await wait(()=>requests.filter(r=>r.path.endsWith("/workspace-updates")&&r.method==="GET"&&r.status===200).length>before,"actual SSE quiet event read");
+   await new Promise(r=>setTimeout(r,180));check(state().every(x=>!x),"internal queue/progress falsely marked unread");
+   await change("publish");await wait(()=>dot("事项")&&dot("产物")&&!dot("意图"),"new genuine publication updates exactly two inactive lanes");
+   check(rects().every((x,i)=>Math.abs(x-widths[i])<1),"new dot changes navigation width");
+   check(requests.some(r=>r.path.endsWith("/workspace-updates")&&r.method==="POST"&&r.status===200),"no actual durable read receipt");
+   if(!readonly&&innerWidth>=1280){
+    navTab("产物").click();
+    const artifacts=await wait(()=>document.querySelector(".bot-artifacts"),"real right artifact workspace");
+    const oldRow=await wait(()=>[...artifacts.querySelectorAll("li[data-artifact-key]")].find(e=>e.innerText.includes("真实更新资料")),"original actual artifact row");
+    await wait(()=>!dot("产物"),"visible artifact directory acknowledged prior publication");
+    oldRow.querySelector(".artifact-opening").click();
+    await wait(()=>artifacts.querySelector(".artifact-opened")?.innerText.includes("原始资料已经实际发布"),"selected original exact artifact");
+    const source=artifacts.querySelector(".artifact-detail-panel").dataset.selectedArtifactKey;
+    const directory=artifacts.querySelector(".artifact-column"),wide=directory.getClientRects().length>0;
+    check(wide===(innerWidth===1920),"expected actual compact and wide right panel surfaces, width="+innerWidth+" actual="+artifacts.getBoundingClientRect().width);
+    const composer=document.querySelector(".chat-composer textarea"),draft="左会话草稿不因角标清空";
+    composer.value=draft;composer.dispatchEvent(new Event("input",{bubbles:true}));composer.focus();
+    await change("publishAgain");
+    const latest=await wait(()=>requests.find(r=>r.third&&r.updateReceipt),"actual server returned newest authorized update receipt");
+    await wait(()=>[...directory.querySelectorAll("li[data-artifact-key]")].some(e=>e.textContent.includes("第三份真实资料")),"actual background projection includes newer publication");
+    check(artifacts.querySelector(".artifact-detail-panel").dataset.selectedArtifactKey===source&&artifacts.querySelector(".artifact-opened")?.innerText.includes("原始资料已经实际发布"),"background update replaced existing exact artifact");
+    const acked=()=>requests.some(r=>r.body?.token===latest.updateReceipt&&r.body?.tab==="artifacts"&&r.status===200);
+    await wait(()=>dot("事项"),"new public matter remains unread in another surface");
+    if(wide){await wait(acked,"visible directory beside opened detail acknowledges newest rendered head");await wait(()=>!dot("产物"),"actual read receipt cleared artifact badge");}
+    else{
+     await wait(()=>dot("产物"),"hidden directory never acknowledges a new result while reading old artifact");
+     await new Promise(r=>setTimeout(r,160));check(dot("产物")&&!acked(),"hidden result was erroneously marked read");
+     artifacts.querySelector('[aria-label="返回产物列表"]').click();
+     await wait(()=>directory.getClientRects().length&&acked()&&!dot("产物"),"actual return to directory acknowledges newest previously hidden result");
+    }
+    if(wide)check(artifacts.querySelector(".artifact-detail-panel").dataset.selectedArtifactKey===source&&artifacts.querySelector(".artifact-opened")?.innerText.includes("原始资料已经实际发布"),"new badge update changed the chosen exact original artifact");
+    check(composer.value===draft&&(!wide||document.activeElement===composer),"automatic read acknowledgement stole focus or draft");
+    check(!dot("意图"),"ordinary publication lit unrelated intention lane");
+   }
+   check(!errors.length,"uncaught real app errors");result.textContent="PASS";return;
   }
   if(scenario.startsWith("active-order")){
     const readonly=scenario.endsWith("readonly"),id=fixture.orderMatter,waitId=fixture.orderWaitingMatter;
@@ -744,7 +859,20 @@ async function choose(id){
       await wait(()=>!workspace()||!workspace().innerText.includes("官网套餐清单"),"revoked artifact screen must clear");
       check(!workspace()?.innerText.includes("四十八元"),"late previous-version response leaked after revocation");result.textContent="PASS";return;
     }
-    const archive=await findMore("归档报告");check(archive,"real saved archive report missing");check(archive.querySelector(".item-tag")?.innerText==="#历史资料","archive used the active filter or root tag");await openArtifactRow(archive);
+    const archive=await findMore("归档报告");check(archive,"real saved archive report missing");check(archive.querySelector(".item-tag")?.innerText==="#历史资料","archive used the active filter or root tag");
+    async function clickOriginalArtifactTitle(row){
+      await artifactDirectoryVisible();
+      const current=artRows().find(x=>x.dataset.artifactKey===row.dataset.artifactKey);
+      const opening=current?.querySelector(".artifact-opening"),title=opening?.querySelector(".artifact-title");
+      check(title?.getClientRects().length&&opening instanceof HTMLButtonElement&&!opening.disabled,"actual original artifact title is a direct actionable button");
+      check(!opening.innerText.includes("查看原报告")&&!opening.innerText.includes("查看原产物"),"redundant action-as-summary instead of the already actionable original title");
+      const start=requests.length,key=current.dataset.artifactKey;
+      title.click();
+      await wait(()=>artifactOpenedFor(current)&&!artifactOpenedFor(current)?.querySelector("[role=status]")&&requests.slice(start).some(r=>r.path.endsWith("/artifact-feed")&&new URLSearchParams(r.query).get("exact")===key&&r.status===200),"actual title click reads exact authorized artifact");
+      check(requests.slice(start).filter(r=>r.path.endsWith("/artifact-feed")&&new URLSearchParams(r.query).get("exact")===key).length===1,"one original-title click must perform exactly one source read");
+      check(!requests.slice(start).some(r=>r.method==="POST"&&r.path.endsWith("/messages")),"viewing an original title dispatched a task");
+    }
+    if(scenario==="artifact-preview")await clickOriginalArtifactTitle(archive);else await openArtifactRow(archive);
     await wait(()=>artifactOpenedFor(archive)?.innerText.includes("归档新版：十一元"),"archived report actual latest snapshot");
     artifactOpenedFor(archive)?.querySelector('[aria-label="上一版"]').click();await wait(()=>artifactOpenedFor(archive)?.innerText.includes("归档初版：十二元"),"exact old archived body");
     const file=[...(artifactOpenedFor(archive)?.querySelectorAll(".artifact-files a")||[])].find(e=>e.textContent.includes("历史来源.txt"));check(file,"old original attachment missing");
@@ -756,7 +884,7 @@ async function choose(id){
       check(!artifactOpenedFor(archive)?.innerText.includes("下载原版网页（ZIP）"),"new report borrowed old preview");
       for(const [title,expected] of [["历史纯网页","旧版纯网页内容"],["原生纯网页","当前真实纯网页内容"]]){
         const row=await findMore(title);check(row,title+" missing from actual artifact timeline");
-        await openArtifactRow(row);const link=await wait(()=>[...(artifactOpenedFor(row)?.querySelectorAll(".artifact-files a")||[])].find(a=>a.textContent.includes("打开原网页预览")),title+" original preview link");
+        await clickOriginalArtifactTitle(row);const link=await wait(()=>[...(artifactOpenedFor(row)?.querySelectorAll(".artifact-files a")||[])].find(a=>a.textContent.includes("打开原网页预览")),title+" original preview link");
         check(!artifactOpenedFor(row)?.innerText.includes("原文未留存"),"pure original HTML falsely shown as missing");
         const html=await nativeFetch(link.getAttribute("href"));check(html.ok&&(await html.text()).includes(expected),title+" must read original authenticated preview bytes");
         row.scrollIntoView({block:"center"});

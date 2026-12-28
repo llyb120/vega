@@ -7,7 +7,7 @@ import type {Task} from "./employee";
 import {HistoryCatalog,activeHistory} from "./historical-matters";
 import {effectiveIntent,validIntent,intentId,intentDetail,type RequirementVersion} from "./matter-intent-projection";
 import {memberKey,currentMatterReply,type MatterRecord} from "./matters";
-import {readRsiMatterGrant} from "./rsi-matter";
+import {readRsiMatterGrant,type RsiMatterGrant} from "./rsi-matter";
 import {currentRsiPlan} from "./rsi";
 import {taskTagFields} from "./bot-sharing";
 import {modelHistoryMessage} from "./retired-task-history";
@@ -68,6 +68,10 @@ async function acceptedVersions(store:Store,e:string,t:Task,s:CatalogueScope,vie
  }
  return out.sort((a,b)=>a.at-b.at||a.version-b.version||intentId(a).localeCompare(intentId(b)));
 }
+/** The private active card and unread registration share one immutable identity. */
+export function ownerGrantIntentSlot(e:string,owner:string,task:string,grant:RsiMatterGrant,matter:string){
+ return digest([e,owner,task,grant.binding,grant.authority,matter,grant.handoff?.proof??null]);
+}
 /** A dedicated owner projection. Neither an internal scan/work's model
  * interpretation nor a description in another task can create this card. */
 async function projectOwnerGrant(store:Store,e:string,owner:string,view:ReadView,row:{id:string;seq:number},full:boolean):Promise<Projected|undefined>{
@@ -86,7 +90,7 @@ async function projectOwnerGrant(store:Store,e:string,owner:string,view:ReadView
   const previous=await store.object<MatterRecord>("matter:"+e,origin.matterId);
   if(!previous)return;matter=previous;
  }
- const slot=digest([e,owner,t.id,release.grant.binding,release.grant.authority,matter.id,origin?.proof??null]);
+ const slot=ownerGrantIntentSlot(e,owner,t.id,release.grant,matter.id);
  const key=Buffer.from(t.id).toString("base64url")+"."+slot;
  const card:Card={key,slot,at:t.createdAt,task:t.id,taskTitle:matter.title,...taskTagFields(t,view.share),status:t.status,matter:{id:matter.id,anchor:matter.anchorTaskId||matter.rootTaskId,title:matter.title},
   version:1,current:true,title:t.text,text:"由你委托，持续跟进",...(full&&{detail:t.text})};
@@ -127,9 +131,9 @@ async function freshRows(store:Store,e:string,ids:string[]):Promise<CandidateRow
 // source and event reads, with only current head and membership. The short
 // database transaction is the linearization point; no old history lookup,
 // unbounded scan, or model invocation happens while held.
-async function fence(store:Store,e:string,owner:string,view:ReadView,found:Projected[]){
+async function fence(store:Store,e:string,owner:string,view:ReadView,found:Projected[],readOnly=false){
  const rows=await freshRows(store,e,found.map(p=>p.current.task));
- return store.transaction(async()=>{
+ const verify=async()=>{
   const tasks=await store.matterTasksByIds(rows.map(r=>r.id),["intent-current"]),catalog=scope(store,e,owner,view);
   const seqs=new Map(rows.map(r=>[r.id,Number(r.seq)])),valid:Projected[]=[];
   let changed=false;
@@ -149,7 +153,22 @@ async function fence(store:Store,e:string,owner:string,view:ReadView,found:Proje
    valid.push({...p,current:{...p.current,status:t.status}});
   }
   return {valid,changed};
- });
+ };
+ return readOnly?verify():store.transaction(verify);
+}
+/** Read only the genuine current accepted intent used by the active view.
+ * Unread detection must not load full historical intent/version arrays or
+ * grant authority to a stale pointer. */
+export async function currentWorkspaceIntent(store:Store,e:string,owner:string,view:ReadView,task:string){
+ if(!view.alignment)return;
+ const first=(await projections(store,e,owner,view,await freshRows(store,e,[task])))[0];
+ if(!first)return;
+ // A badge/receipt candidate is not the active page's authority. It must
+ // remain a WAL reader even when shown in the matter directory; the actual
+ // active page retains its original transaction fence, and ACK revalidates
+ // within the caller's explicit write transaction.
+ const final=await fence(store,e,owner,view,[first],true);
+ return final.valid[0]?.current;
 }
 export class ActiveIntentChanged extends Error{constructor(){super("Active intent changed; refresh");}}
 export class InvalidActiveIntentCursor extends Error{constructor(){super("Invalid active intent cursor");}}

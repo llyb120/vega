@@ -11,6 +11,7 @@ const props = defineProps({
   tabs: Array,
   tab: String,
   counts: Object,
+  updates: Object,
   deleting: Boolean,
   /** Some task is running right now: the avatar plays its working animation. */
   working: Boolean,
@@ -96,7 +97,7 @@ onBeforeUnmount(() => {
     </div>
     <nav ref="nav" class="employee-tabs" aria-label="热心市民工作区">
       <button v-for="[id, label] in tabs" :key="id" type="button" :class="{ selected: tab === id, secondary: !shortcuts.includes(id) }" :aria-current="tab === id ? 'page' : undefined" @click="emit('tab', id)">
-        <Icon :name="icons[id]" :size="16" /><span class="tab-name">{{ label }}</span><TabCount v-if="counts?.[id]" :value="counts[id]" :class="['count', id === 'tasks' && counts.attention ? 'warn' : '']" />
+        <Icon :name="icons[id]" :size="16" /><span class="tab-name">{{ label }}</span><span v-if="updates?.[id]" class="workspace-update-dot" role="img" aria-label="有新内容"></span><TabCount v-if="counts?.[id]" :value="counts[id]" :class="['count', id === 'tasks' && counts.attention ? 'warn' : '']" />
       </button>
       <button v-if="extraTabs.length || employee.canManage" type="button" class="more-tabs" :class="{selected:extraActive}" :aria-current="extraActive?'page':undefined" aria-haspopup="dialog" aria-label="更多工作区和操作" @click="openSheet">
         <span>更多</span><Icon name="down" :size="14" />
@@ -125,7 +126,7 @@ onBeforeUnmount(() => {
           <button v-for="[id, label] in sheetTabs" :key="id" type="button" :aria-current="tab === id ? 'page' : undefined" @click="closeSheet(); emit('tab', id)">
             <Icon :name="icons[id]" :size="18" />
             <span>{{ label }}</span>
-            <TabCount v-if="counts?.[id]" :value="counts[id]" class="count" />
+            <span v-if="updates?.[id]" class="sheet-update-dot" role="img" aria-label="有新内容"></span><TabCount v-if="counts?.[id]" :value="counts[id]" class="count" />
           </button>
         </div>
         <div v-if="employee.canManage" class="sheet-actions">
@@ -149,6 +150,8 @@ onBeforeUnmount(() => {
 .identity-status.info { color: var(--accent-text); }
 .employee-tabs { display: flex; align-self: stretch; flex: 1; min-width: 0; gap: 2px; overflow-x: auto; scrollbar-width: none; }
 .employee-tabs::-webkit-scrollbar { display: none; }
+.workspace-update-dot { position:absolute; width:7px; height:7px; border-radius:50%; background:var(--danger); top:6px; right:5px; pointer-events:none; }
+.sheet-update-dot { width:7px; height:7px; border-radius:50%; background:var(--danger); flex:none; }
 .employee-tabs button { position: relative; gap: 6px; height: auto; min-height: 0; padding: 0 10px; border: 0; border-radius: 0; background: transparent; color: var(--text-2); font-weight: 500; }
 .employee-tabs button:hover:not(:disabled) { background: transparent; color: var(--text); }
 .employee-tabs button .icon-svg { color: var(--muted); }

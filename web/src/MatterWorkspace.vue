@@ -12,7 +12,7 @@ import {shortTime} from "./task-status.js";
 import {filesArchiveBase} from "./markdown.js";
 import {coalescedViewportRead,refreshVisiblePages,transientRefreshError} from "./stable-viewport-refresh.js";
 const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,routeAnchor:String,readOnly:Boolean,sidePanel:Boolean,liveRevision:Number,active:{type:Boolean,default:true}});
-const emit=defineEmits(["open-task","select-anchor","navigate-anchor","open-artifacts","invalid-anchor","close","open-chat"]);
+const emit=defineEmits(["open-task","select-anchor","navigate-anchor","open-artifacts","invalid-anchor","close","open-chat","seen-update"]);
 const recordSearch=ref(false);
 const searchEntries=computed(()=>(props.tasks||[]).map(task=>({task})));
 async function searchRemote(q,status,_member,includeSilent,signal){const params=new URLSearchParams({q,status:status||"all"});if(includeSilent)params.set("includeSilent","1");return props.api("/employees/"+encodeURIComponent(props.employeeId)+"/tasks/search?"+params,"GET",undefined,{signal});}
@@ -93,9 +93,21 @@ const background=coalescedViewportRead(refreshCurrent);
 const E=encodeURIComponent;
 function invalidate(){background.cancel();passiveBusy.value=false;refreshPending=false;detailRootKey="";projectionEpoch++;archiveEpoch++;confirmedReply.value=false;rsiHistory.value=false;++generation;abort?.abort();detailAbort?.abort();busyDetail.value=false;detail.value=null;inline.value=null;}
 function clear(){cards.value=[];cursor.value="";title.value="";loaded.value=false;problem.value="";archive.value=[];archiveCursor.value="";archiveOpen.value=false;}
+// A new directory head can be projected while a compact detail hides
+// the directory. Retain that exact receipt only for the newest successful
+// scoped directory read; acknowledge when the actual directory is shown.
+let directoryPresentation;
+function flushDirectoryPresentation(){
+ const p=directoryPresentation;
+ if(!p||dead||!props.active||p.seq!==directoryGeneration||p.bot!==props.employeeId||p.readOnly!==props.readOnly||!directoryScroll.value?.getClientRects().length)return;
+ directoryPresentation=undefined;emit("seen-update","intent",p.receipt,p.bot);
+}
+watch([compact,mobileDetail],()=>{void nextTick(flushDirectoryPresentation);});
+watch(()=>props.readOnly,()=>{directoryPresentation=undefined;},{flush:"sync"});
 async function list(more=false,preferred=props.preferredTaskId,reload=true){
  if(!props.active)return;
- const seq=++directoryGeneration,bot=props.employeeId;directoryAbort?.abort();if(!bot){listing.value=false;return;}
+ directoryPresentation=undefined;
+ const seq=++directoryGeneration,bot=props.employeeId,readOnly=props.readOnly;directoryAbort?.abort();if(!bot){listing.value=false;return;}
  const req=directoryAbort=new AbortController();listing.value=true;
  const pref=props.tasks?.find(t=>t.id===preferred)?.matterId,focus=selected.value||pref;
  const query=new URLSearchParams({view:"directory"});if(more&&directoryCursor.value)query.set("before",directoryCursor.value);
@@ -130,6 +142,10 @@ async function list(more=false,preferred=props.preferredTaskId,reload=true){
  if(showingDetail.value&&(changed||!continuing&&reload)){emit("select-anchor",candidate.anchor);if(!changed&&loaded.value)queueRefresh();else{const pending=load(),token=generation;await pending;restorePosition(candidate.id,token);}}
  else if(changed){invalidate();clear();busy.value=false;}
  if(directoryScroll.value?.getClientRects().length)directoryScroll.value.scrollTop=directoryPosition;
+ await nextTick();
+ if(val.updateReceipt&&!dead&&props.active&&seq===directoryGeneration&&bot===props.employeeId&&readOnly===props.readOnly&&!req.signal.aborted){
+  directoryPresentation={receipt:val.updateReceipt,seq,bot,readOnly};flushDirectoryPresentation();
+ }
 
  }catch(e){if(seq===directoryGeneration&&!dead){
   if(transientRefreshError(e)&&directory.value.length)problem.value="暂时无法刷新，仍显示上次已读取的事项。";
@@ -160,6 +176,8 @@ async function load(more=false){
  if(dead||token!==generation)return;
  if(v.matterId!==c.id||v.lane!==mode||!Array.isArray(v.cards))throw Error("stale");
  confirmedReply.value=v.canReply===true;rsiHistory.value=v.replyMode==="rsi_history";title.value=v.title;cards.value=[...new Map([...(more?cards.value:[]),...v.cards].map(i=>[i.key,i])).values()];cursor.value=v.before||"";loaded.value=true;projectionEpoch++;await nextTick();if(more&&detailScroll.value)detailScroll.value.scrollTop=oldTop+Math.max(0,detailScroll.value.scrollHeight-oldHeight);
+ if(v.updateReceipt&&props.active&&token===generation&&bot===props.employeeId&&showingDetail.value&&!detail.value&&!archiveOpen.value)emit("seen-update","intent",v.updateReceipt,bot);
+
  }catch{if(!dead&&token===generation){clear();problem.value="这份事项记录暂时不可查看。";}}
  finally{if(!dead&&token===generation){busy.value=false;if(refreshPending){refreshPending=false;queueRefresh();}}}
 }
@@ -188,10 +206,12 @@ async function refreshCurrent(signal,live){
  passiveBusy.value=true;
  try{
   const base="/employees/"+E(bot)+"/tasks/"+E(c.anchor)+"/matter-feed?",tail=cards.value.at(-1)?.key;
+  let updateReceipt;
   const page=await refreshVisiblePages(async before=>{
     const q=new URLSearchParams({lane:"timeline"});if(before)q.set("before",before);
     const v=await props.api(base+q,"GET",undefined,{signal});
     if(v.matterId!==c.id||v.lane!=="timeline"||!Array.isArray(v.cards))throw Error("stale timeline");
+    if(v.updateReceipt)updateReceipt=v.updateReceipt;
     return v;
   },tail,current);
   if(!page||!current())return;
@@ -253,6 +273,7 @@ async function refreshCurrent(signal,live){
    detailAbort?.abort();busyDetail.value=false;detailRootKey="";detail.value=null;inline.value=null;
   }
   if(inline.value===summary&&summary){if(nextSummary&&detail.value)inline.value=nextSummary;else if(summaryUnavailable||!detail.value)inline.value=null;}
+  await nextTick();if(updateReceipt&&current()&&showingDetail.value&&!detail.value&&!archiveOpen.value&&validity===intentReadFence)emit("seen-update","intent",updateReceipt,bot);
  }catch(e){if(current()){
   if(transientRefreshError(e))problem.value="暂时无法刷新，仍显示上次已读取的事项。";
   else{invalidate();clear();problem.value="这份事项记录暂时不可查看。";}
@@ -334,7 +355,7 @@ async function openArchivedReport(r){
  finally{if(token===generation&&!req.signal.aborted)busyDetail.value=false;}
 }
 function switchTo(id){
- rememberPosition();++directoryGeneration;directoryAbort?.abort();listing.value=false;
+ rememberPosition();directoryPresentation=undefined;++directoryGeneration;directoryAbort?.abort();listing.value=false;
  selected.value=id;mobileDetail.value=true;menu.value=false;replyNotice.value="";resumeAnchor=choice.value?.anchor||"";
  emit("select-anchor",resumeAnchor);emit("navigate-anchor",resumeAnchor);
  const loading=load(),token=generation;void loading.then(()=>restorePosition(id,token));
@@ -355,13 +376,13 @@ watch(()=>props.routeAnchor,(anchor,prior)=>{
 const membership=computed(()=>JSON.stringify((props.tasks||[]).map(t=>[t.id,t.matterId,t.status,t.tag,t.revision,t.requirementHistory?.at(-1)?.version,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.attentionSeq])));
 const signature=computed(()=>JSON.stringify((props.tasks||[]).filter(t=>t.matterId===selected.value||!t.matterId).map(t=>
  [t.id,t.status,t.revision,t.requirementHistory?.at(-1)?.at,t.requirementHistory?.at(-1)?.version,t.requirementAlignment,!!t.supplementPending,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.deliveryVersions?.at(-1)?.ownerOnly,t.attentionSeq])));
-watch(()=>props.employeeId,()=>{invalidate();clear();selected.value="";directory.value=[];directoryCursor.value="";resumeAnchor="";mobileDetail.value=!!props.preferredTaskId;drafts.value={};detailPositions.clear();directoryPosition=0;if(props.active)void list();},{immediate:true});
+watch(()=>props.employeeId,()=>{directoryPresentation=undefined;++directoryGeneration;directoryAbort?.abort();invalidate();clear();selected.value="";directory.value=[];directoryCursor.value="";resumeAnchor="";mobileDetail.value=!!props.preferredTaskId;drafts.value={};detailPositions.clear();directoryPosition=0;if(props.active)void list();},{immediate:true});
 watch(()=>props.active,async visible=>{
  if(!visible){
   // Preserve only local selection, scroll and authored draft. Invalidate
   // in-flight reads and drop all fetched sensitive content while hidden.
   rememberPosition();resumeAnchor=choice.value?.anchor||resumeAnchor;
-  ++directoryGeneration;directoryAbort?.abort();listing.value=false;invalidate();clear();directory.value=[];directoryCursor.value="";busy.value=false;menu.value=false;
+  directoryPresentation=undefined;++directoryGeneration;directoryAbort?.abort();listing.value=false;invalidate();clear();directory.value=[];directoryCursor.value="";busy.value=false;menu.value=false;
   return;
  }
  if(props.preferredTaskId&&resumeAnchor&&props.preferredTaskId!==resumeAnchor){selected.value="";mobileDetail.value=true;}
@@ -379,7 +400,7 @@ watch([selected,signature,intentValidity,()=>props.liveRevision],([id,n,valid,re
  if(oldValid!==valid){cards.value=cards.value.filter(card=>card.kind!=="intent");if(detail.value?.card.kind==="intent"){detailAbort?.abort();detailRootKey="";detail.value=null;inline.value=null;busyDetail.value=false;}}
  queueRefresh();
 });
-onBeforeUnmount(()=>{observer?.disconnect();dead=true;directoryGeneration++;directoryAbort?.abort();invalidate();});
+onBeforeUnmount(()=>{observer?.disconnect();dead=true;directoryPresentation=undefined;directoryGeneration++;directoryAbort?.abort();invalidate();});
 const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变更"):({step:"产物",report:"结论",decision:"等你决定",clarification:"你补充了要求",history_edge:"历史关联",archive_report:"归档",archive_step:"归档产物"}[card.kind]||"记录");
 </script>
 <template>
