@@ -7,8 +7,10 @@ export function outputTokens(value: unknown): number | undefined {
 }
 
 export function modelOutput(model: ModelRow): number {
-  const requested = model.limit?.output || model.maxOutputTokens || 32000;
   const cap = outputTokens(model.providerOutputCap);
+  // A valid observed channel maximum is the effective capacity fallback
+  // when no catalog/manual value is known. It remains a ceiling otherwise.
+  const requested = model.limit?.output || model.maxOutputTokens || cap || 32000;
   return cap ? Math.min(requested, cap) : requested;
 }
 

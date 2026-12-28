@@ -64,16 +64,18 @@ export function modelContext(provider: { contextRules?: unknown }, id: string, m
   const rules = validateContextRules(provider.contextRules);
   // 旧配置未记录来源时按手填保留，避免覆盖已有显式窗口。
   const explicit = model.contextSource !== "catalog" && (model.limit?.context || model.contextWindow);
-  const withinChannel = (n: number) => Math.min(n, outputTokens(model.providerContextCap) ?? Infinity);
+  const channel = outputTokens(model.providerContextCap);
+  const withinChannel = (n: number) => Math.min(n, channel ?? Infinity);
   if (explicit) return { context: withinChannel(explicit as number), source: "manual", keyword: undefined };
   const name = String(model.name || "").toLowerCase(), key = id.toLowerCase();
   const rule = rules.find(({ keyword }) => {
     const word = keyword.toLowerCase();
     return key.includes(word) || name.includes(word);
   });
+  const catalog = model.limit?.context || model.contextWindow;
   return {
-    context: withinChannel(rule?.context || model.limit?.context || model.contextWindow || 200000),
-    source: rule ? "rule" : "catalog",
+    context: withinChannel(rule?.context || catalog || channel || 200000),
+    source: rule ? "rule" : catalog ? "catalog" : channel ? "endpoint" : "default",
     keyword: rule?.keyword,
   };
 }
