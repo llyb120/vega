@@ -1462,6 +1462,7 @@ export class Store {
       await this.remove("dm-route-open-v1",s.id);
       await this.remove("dm-route-intake-v1",s.id);
       await this.remove("protocol-repair-budget-v1",s.id);
+      await this.remove("provider-raw-session-epoch-v1",s.id);
       await this.remove(MSG_UPDATES_KIND, s.id);
       await this.run("DELETE FROM objects WHERE kind=?", "vega-control-undo:" + s.id);
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
@@ -1501,6 +1502,7 @@ export class Store {
       await this.deleteDynamicPrompts(key);
       const session = await this.session(key);
       session.turnInProgress = false;
+      await this.save("provider-raw-session-epoch-v1",key,crypto.randomUUID());
       await this.saveSession(session);
       await this.run("UPDATE sessions SET updated=? WHERE id=?", Date.now(), key);
     });

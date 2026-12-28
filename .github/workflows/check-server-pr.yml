@@ -51,7 +51,8 @@ jobs:
             tests/code-tools.test.ts \
             tests/provider-polaris-history.test.ts \
             tests/tool-argument-recovery.test.ts \
-            tests/provider-length-diagnostics.test.ts
+            tests/provider-length-diagnostics.test.ts \
+            tests/provider-raw-response.test.ts
       - name: Task engine, coding advisers, and delivery regressions
         run: >-
           node --import tsx --test --test-timeout=30000
