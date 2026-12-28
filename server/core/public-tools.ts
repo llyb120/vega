@@ -264,7 +264,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         constraints: str("用户明确提出的限制和必须保留的行为", { minLength: 1, maxLength: 400 }),
         assumptions: str("尚未确认、可逆的假设，不作为硬条件", { minLength: 1, maxLength: 240 }),
         counterexample: str("一个表面通过但用户问题依然存在的具体反例", { minLength: 1, maxLength: 240 }),
-        acceptance: str("写清在什么情况下应该看到什么结果。多项用 Markdown 短列表，每项用 **短标题** 标明对象", { minLength: 1, maxLength: 400 }),
+        acceptance: str("写清在什么情况下应该看到什么结果。多项用 Markdown 短列表，每项用 **短标题** 标明对象，合计最多 2000 字", { minLength: 1, maxLength: 2000 }),
         preview: str("高成本任务最早可供判断方向的样本或预览，用 stepOutput 发出", { minLength: 1, maxLength: 160 }),
         change: str("修订时仅写选择带来的行为或范围变化，不抄用户答复。首次和无实质变化时省略", { minLength: 1, maxLength: 240 }),
       }, ["goal", "counterexample", "acceptance"], "可先登记计划，读到关键材料后再提交完整理解。只向原受众展示有新增判断的差异。不得含隐私、凭据或内部推理。"),

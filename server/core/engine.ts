@@ -24,7 +24,7 @@ import { HostDeliveryGate } from "./host-delivery-gate";
 import { phaseResult } from "./delivery-evidence";
 import { renderModelText, usesModelText as sessionUsesModelText } from "./model-protocol";
 import { TaskAdvisors, MissingAdviserConfiguration, adviserModels, type AdvisorRole } from "./task-advisors";
-import { CodingAdviserGate, codingAdviserScope, hasCodingDesign, savedCodingDesign } from "./coding-adviser-gate";
+import { CodingAdviserGate, codingAdviserScope, isDirectoryProbe, hasCodingDesign, savedCodingDesign } from "./coding-adviser-gate";
 import { MAIN_OWNS_CODING, AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES } from "./async-coordinator";
 import { completionAssociationFrame, completionCitationCandidate, COMPLETION_SOURCE_HINT, EXPLICIT_REPORT_SOURCE_HINT } from "./completion-association-hint";
 import { COMPLETION_ASSOCIATION_GUIDE } from "./coverage-submission";
@@ -4797,10 +4797,12 @@ export class Engine {
           cachedAssigned = undefined;
         if (queryEnabledLast && calls.some(c => !["task_progress", "task_ask_user", "task_complete", "task_wait", "task_request_approval", "task_reschedule"].includes(c.name))) queryBatches++;
         let codingReview: Outcome | undefined;
+        let deferredByPlan: Map<Call, Outcome> | undefined;
         if (codingGate && assigned) {
           const eligible = calls.filter(c => offered.has(c.name) && !Object.hasOwn(c.arguments || {}, "__invalidJson") &&
             !(session?.asyncCoordinator && c.name === "delegate" && c.arguments?.scene === "coding"));
           let gate: Outcome | undefined;
+          let independent: Set<Call> | undefined;
           let finishReport: ((result?: Outcome) => Promise<void>) | undefined;
           try {
             if (eligible.length) gate = await codingGate.before(assigned, eligible, control.signal,
@@ -4808,12 +4810,20 @@ export class Engine {
                 if (worker && tools?.hostDeliveryGate && calls.length === 1 && call.name === "task_complete" &&
                     (call.arguments.reportBody===undefined || JSON.stringify(redact.value(call.arguments))===JSON.stringify(call.arguments)))
                   finishReport = await worker.beginCodingReport(task,call.arguments,tools.hostDeliveryGate,tools.completionReportSource);
+              }, windows => {
+                if (eligible.length !== calls.length) return false;
+                independent = independentRecon(calls, windows, { mcpConfig: tools?.config?.mcp, mcp: tools?.mcp });
+                return independent.size > 0 && independent.size < calls.length;
               });
           } finally {
             await finishReport?.(gate);
           }
           if (gate && gate.value.code === "coding_review_ready") codingReview = gate;
-          else if (gate) {
+          else if (gate?.value.code === "coding_recon_first" && independent) {
+            deferredByPlan = new Map();
+            for (const c of calls) if (!independent.has(c)) deferredByPlan.set(c, { ...gate });
+            cachedAssigned = undefined;
+          } else if (gate) {
             for (const [i, call] of calls.entries()) {
               const row = i ? { ...gate, codingAdvice: undefined, value: { executed: false, code: gate.value.code, reason: "整批未执行，见第一条回执。" } } : gate;
               await this.outcome(key, call, row, emit, redact, true, undefined, session);
@@ -4984,7 +4994,7 @@ export class Engine {
             settled.add(i);
             const { secret, background, diagnostics, vegaControl: _control, awaitCoordinator: _awaitCoordinator, ...publicResult } = outcome;
             emit("tool_end", { call: calls[i], outcome: publicResult });
-          }, runPhase, worker, abortPhases, guardTaskHistory);
+          }, runPhase, worker, abortPhases, guardTaskHistory, deferredByPlan);
         } finally { cleanupPhase?.(); }
         if (control.signal.aborted && !steered) throw control.signal.reason || Error("Cancelled");
         let memoryNotice = "";
@@ -4993,7 +5003,7 @@ export class Engine {
           const delta = [...new Set([...after.keys(), ...memoriesBefore.keys()])].filter(id => after.get(id) !== memoriesBefore.get(id));
           if (delta.length) memoryNotice = "[记忆已更新] 以下为历史参考，不是新授权：" + redact.text(clip(JSON.stringify(delta.map(id => [id, after.has(id) ? JSON.parse(after.get(id)!) : "已移除"])), 2400));
         }
-        mcpRanInPrevBatch = calls.some((c) => c.name === "mcp");
+        mcpRanInPrevBatch = calls.some((c) => c.name === "mcp" && !deferredByPlan?.has(c));
         for (const [i, c] of calls.entries()) {
           if ((c.name === "write" || c.name === "edit") && !outcomes[i]?.error) {
             const rawPath = typeof c.arguments?.path === "string" ? c.arguments.path : "";
@@ -6947,6 +6957,7 @@ export class Engine {
     worker?: Employee,
     abortPhases?: (error: unknown) => void,
     guardTaskHistory?: () => Promise<void>,
+    deferredByPlan?: ReadonlyMap<Call, Outcome>,
   ): Promise<Outcome[]> {
     if(tools.dmRouteBatchError){
       const error=tools.dmRouteBatchError;
@@ -7044,6 +7055,14 @@ export class Engine {
       done.push(
         (async () => {
           try {
+            // Keep original indexes for _after, result IDs and workspace cleanup.
+            const held = deferredByPlan?.get(c);
+            if (held) {
+              output[i] = held;
+              batchYield?.notifyFastSiblingSettled();
+              onSettled?.(i, held);
+              return;
+            }
             const deps = new Set(dependencies(c.arguments?._after, i));
             // A check in the same batch must see all preceding edits on its endpoint.
             // Use the existing failure/stop semantics without rewriting model arguments.
@@ -7303,6 +7322,42 @@ function classifyMcp(call: Call, opts: ConflictOptions) {
     mcpDescribedReadOnly(opts.mcp, server, tool);
   const localMutating = !isDiscovery && !isHttp && !isReadOnly;
   return { op, server, tool, isDiscovery, isHttp, isReadOnly, localMutating };
+}
+
+// This only selects independent reads for a mixed pre-plan batch. Tool
+// visibility, schema, permissions and MCP definition checks still apply.
+const RECON_READS = new Set(["read", "polaris", "workspace_probe", "recall", "search_context", "phase_context"]);
+const TAPD_QUERIES = new Set(["stories_get", "comments_get", "workitem_desc_images_get", "tapd_field_detail_get", "tapd_fields_summary_get"]);
+function isReconMcp(c: Call, { op, server, tool, isDiscovery, isReadOnly }: ReturnType<typeof classifyMcp>) {
+  if (isDiscovery) return true;
+  if (op !== "call" || !server || !tool) return false;
+  // A proxy's outer annotation cannot distinguish queries from mutations.
+  if (tool === "proxy_execute_tool")
+    return server.toLowerCase() === "tapd" && TAPD_QUERIES.has(c.arguments.arguments?.tool_name);
+  return isReadOnly || (server.toLowerCase() === "tapd" && tool === "lookup_tool_param_schema");
+}
+
+export function independentRecon(calls: Call[], windows: boolean, opts: ConflictOptions) {
+  const ready = new Set<Call>();
+  // Keep control, review, agent and delivery batches atomic.
+  if (calls.some(c => !RECON_READS.has(c.name) && !["mcp", "bash", "write", "edit"].includes(c.name))) return ready;
+  let workspacePending = false;
+  const pendingServers = new Set<string>();
+  for (const [i, c] of calls.entries()) {
+    const mcp = c.name === "mcp" ? classifyMcp(c, opts) : undefined;
+    const query = mcp ? isReconMcp(c, mcp) : RECON_READS.has(c.name) ||
+      c.name === "bash" && typeof c.arguments.command === "string" && isDirectoryProbe(c.arguments.command, windows);
+    if (!query) {
+      if (mcp) pendingServers.add(mcp.server);
+      if (!mcp || mcp.localMutating) workspacePending = true;
+      continue;
+    }
+    if (mcp ? pendingServers.has(mcp.server) : workspacePending) continue;
+    try {
+      if (dependencies(c.arguments._after, i).every(d => ready.has(calls[d]))) ready.add(c);
+    } catch { return new Set<Call>(); }
+  }
+  return ready;
 }
 
 async function fileIdentityKey(
