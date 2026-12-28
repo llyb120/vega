@@ -16,7 +16,7 @@ import {
   nativeArguments,
   type Obj,
 } from "./util";
-import { mergeUsageRaw, RequestMeter, usageCounts, type UsageScope, type UsageSink } from "./request-usage";
+import { mergeUsageRaw, RequestMeter, usageCounts, wireOutputLimits, type WireOutputLimits, type LengthFinishReason, type OutputLengthDiagnostic, type UsageScope, type UsageSink } from "./request-usage";
 import { isTokenBudgetTrippedError } from "./token-budget";
 import { isUserScopedSelection, type ProviderScope } from "../../shared/user-config";
 export type Tool = { name: string; description: string; parameters: Obj };
@@ -60,6 +60,7 @@ export class ProviderError extends Error {
   requestId?: string;
   emptyKind?: EmptyKind;
   outputTokens?: number;
+  outputLengthDiagnostic?: OutputLengthDiagnostic;
   constructor(
     message: string,
     public status = 0,
@@ -71,6 +72,7 @@ export class ProviderError extends Error {
       requestId?: string;
       emptyKind?: EmptyKind;
       outputTokens?: number;
+      outputLengthDiagnostic?: OutputLengthDiagnostic;
       cause?: unknown;
     },
   ) {
@@ -82,6 +84,7 @@ export class ProviderError extends Error {
       this.requestId = meta.requestId;
       this.emptyKind = meta.emptyKind;
       this.outputTokens = meta.outputTokens;
+      this.outputLengthDiagnostic = meta.outputLengthDiagnostic;
     }
   }
 }
@@ -543,7 +546,7 @@ export function outputBudget(
   const plain = JSON.stringify([
     system,
     tools,
-    rows.map(({ images, videos, opaque, signature: _sig, seq: _seq, at: _at, usage: _usage, displayText: _dt, ...m }) => ({
+    rows.map(({ images, videos, opaque, signature: _sig, seq: _seq, at: _at, usage: _usage, displayText: _dt, providerOutputLength: _lengthDiagnostic, ...m }) => ({
       ...m,
       ...(opaque?.length ? { opaque: stripOpaqueCiphertext(opaque) } : {}),
       images: images?.map(() => ({ imageTokens: 1600 })),
@@ -1451,10 +1454,19 @@ export class Providers {
       useToolAnchors ? this.getToolCacheAnchors(anchorScope) || new Set<string>() : undefined,
     );
     if (continuation) body.previous_response_id = previous!.response;
+    // Capture only the numeric fields of the actual last POST, including
+    // compatibility retries or Codex's intentional omitted limit. Never log
+    // the request body, prompt, credentials or headers.
+    let sentOutputLimits: WireOutputLimits | undefined;
+    const diagnoseLength = (reason: LengthFinishReason, usage?: unknown) =>
+      meter.recordOutputLength(reason, sentOutputLimits, usage);
     const send = async (path: string, body: Obj, redirect: RequestRedirect = model.localAuth || model.api === "codebuddy" ? "manual" : "follow") => {
       const traceCache = this.onRequestUsage && model.api === "openai-completions" && /claude/i.test(model.id) && model.options.cacheRetention !== "none";
-      const post = () => meter.send(model.baseURL + path, { method: "POST", redirect, headers, body: JSON.stringify(body), signal },
-        traceCache ? completionCacheTrace(body) : undefined);
+      const post = () => {
+        sentOutputLimits = wireOutputLimits(body);
+        return meter.send(model.baseURL + path, { method: "POST", redirect, headers, body: JSON.stringify(body), signal },
+          traceCache ? completionCacheTrace(body) : undefined);
+      };
       let res = await post();
       const dropped: CacheFeature[] = [];
       while (res.status === 400) {
@@ -1652,7 +1664,7 @@ export class Providers {
         );
       }
       meter.observe(data.usage ?? data.error?.usage, data.model, true);
-      result = this.jsonResult(model, data, deferToolErrors);
+      result = this.jsonResult(model, data, deferToolErrors, diagnoseLength);
       complete = true;
     } else {
       try {
@@ -1799,6 +1811,7 @@ export class Providers {
               "Provider output length exhausted; tools not dispatched",
               0,
               "length",
+              { outputLengthDiagnostic: diagnoseLength("max_output_tokens", result.usage) },
             );
           if (
             ["response.failed", "response.incomplete", "error"].includes(type)
@@ -1859,11 +1872,12 @@ export class Providers {
         complete && finish,
         "Truncated provider stream; no tool was dispatched",
       );
-      if (["length", "max_tokens"].includes(finish))
+      if (finish === "length" || finish === "max_tokens")
         throw new ProviderError(
           "Provider output length exhausted; tools not dispatched",
           0,
           "length",
+          { outputLengthDiagnostic: diagnoseLength(finish, result.usage) },
         );
       assert(
         finish !== "content_filter",
@@ -1931,7 +1945,7 @@ export class Providers {
     }
     return result;
   }
-  jsonResult(model: Model, data: Obj, deferToolErrors = false): Message {
+  jsonResult(model: Model, data: Obj, deferToolErrors = false, diagnoseLength?: (reason: LengthFinishReason, usage?: unknown) => OutputLengthDiagnostic): Message {
     const r: Message = {
       role: "assistant",
       text: "",
@@ -1941,15 +1955,16 @@ export class Providers {
       model: model.selection,
       usage: data.usage || {},
     };
-    if (
-      data.stop_reason === "max_tokens" ||
-      data.choices?.[0]?.finish_reason === "length" ||
-      data.incomplete_details?.reason === "max_output_tokens"
-    )
+    const lengthReason: LengthFinishReason | undefined =
+      data.stop_reason === "max_tokens" ? "max_tokens" :
+      data.choices?.[0]?.finish_reason === "length" ? "length" :
+      data.incomplete_details?.reason === "max_output_tokens" ? "max_output_tokens" : undefined;
+    if (lengthReason)
       throw new ProviderError(
         "Provider output length exhausted; tools not dispatched",
         0,
         "length",
+        { outputLengthDiagnostic: diagnoseLength?.(lengthReason, data.usage ?? data.error?.usage) },
       );
     if (model.api === "anthropic-messages") {
       assert(

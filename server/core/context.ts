@@ -90,6 +90,7 @@ export const estimate = (v: any): number => {
         (n, [k, x]) =>
           n +
           (["seq", "at", "usage", "displayText", "signature", "encrypted_content"].includes(k) ||
+          (k === "providerOutputLength" && v.runtime === "turn_aborted") ||
           (isRedactedThinking && k === "data")
             ? 0
             : estimate(k) + estimate(x)),
@@ -102,7 +103,12 @@ export const estimate = (v: any): number => {
 const hash = (v: any) =>
   createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const contentHash = (rows: Message[]) =>
-  hash(rows.map(({ seq, at, usage, ...m }) => m));
+  hash(rows.map(({ seq, at, usage, ...m }) => {
+    // A host-only export annotation must not invalidate measured model-input
+    // anchors or change the compression threshold for the same conversation.
+    if (m.runtime === "turn_aborted") delete m.providerOutputLength;
+    return m;
+  }));
 const fresh = (): State => ({
   nextId: 0,
   generation: 0,

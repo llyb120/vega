@@ -3534,6 +3534,7 @@ export class Employee {
     delete recovery.evidence;
     delete recovery.waitClient;
     delete recovery.exhausted;
+    delete recovery.outputLength;
     recovery.kind = kind;
     recovery.lastAt = now;
     recovery.reason = clip(String(reason), 2000);
@@ -12339,8 +12340,13 @@ export class Employee {
                   } else if (error) {
                     t.failures = (t.failures || 0) + 1;
                     this.recover(t, result);
+                    // Typed host-only classification survives redaction of
+                    // system provider messages. Use the existing fault budget;
+                    // do not grant another proactive length retry on resume.
+                    const outputLength = error?.status === 0 && (error?.kind === "length" || error?.kind === "length_recovery");
+                    if (outputLength) t.recovery.outputLength = true;
                     const failText = String(result || t.result || "");
-                    if (!TRANSPORT_FAILURE_RE.test(failText)) {
+                    if (!outputLength && !TRANSPORT_FAILURE_RE.test(failText)) {
                       const failAt = Date.now();
                       const penalized = penalizeRecalledMemories(
                         s.memories as MemoryRecord[],

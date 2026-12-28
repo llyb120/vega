@@ -172,7 +172,7 @@ function artifactSummaryMessage(artifact: TriggerArtifact, rawText: string) {
   return parts.join("\n");
 }
 import { assert, clip, Redactor, ResponseByteLimitError, sleep, type Obj } from "./util";
-import { usageScope } from "./request-usage";
+import { usageScope, type OutputLengthDiagnostic } from "./request-usage";
 import { opaqueHasStickerText, StickerProjection, stickerTurnHint, stickerTurnKey } from "./sticker-proposal";
 import type { StickerKind } from "../../shared/employee-stickers";
 import { reserveChatSticker, seriousStickerContext, buildHiddenToneHint, flushSoulUpdates, isTechnicalCorrection, queueObserveUserMessage } from "./soul";
@@ -2585,7 +2585,7 @@ export class Engine {
     return process.env.VEGA_RUNTIME_TAB_ADMISSION==="1"&&pool&&stage.ownerId
       ? queuedOriginalTab(this.store,pool,stage,this.browserProfileKey(stage.ownerId)):Promise.resolve(undefined);
   }
-  async recoverPending(session: string, reason?: "stopped" | "error" | "restart", detail?: string, settleChildren = true, restoreLocalRoutes=false, preserveUnsent=false) {
+  async recoverPending(session: string, reason?: "stopped" | "error" | "restart", detail?: string, settleChildren = true, restoreLocalRoutes=false, preserveUnsent=false, providerOutputLength?: OutputLengthDiagnostic) {
     const rows = sinceNewSession((await this.store.sharedMessages(session)).rows as Message[]),
       pending = new Map<string, { call: Call; seq: number; multiPhase: boolean }>();
     for (const m of rows) {
@@ -2728,7 +2728,8 @@ export class Engine {
       const cause = reason === "stopped" ? "用户或系统请求停止" : reason === "error" ? "执行出错" : "进程或服务中断";
       const safeDetail = detail ? clip(redact.text(String(detail)).replace(/\s+/g, " ").trim(), 600) : "";
       const detailLine = safeDetail ? `\n错误详情：${safeDetail}` : "";
-      await this.store.append(session, { role: "system", runtime: "turn_aborted", text:
+      await this.store.append(session, { role: "system", runtime: "turn_aborted",
+        ...(reason === "error" && providerOutputLength ? { providerOutputLength } : {}), text:
         `<turn_aborted>\n上一轮因${cause}而中断，并非已完成。工具可能只执行了一部分；先检查现场和历史回执，不得自动重放发送、提交、上传或结果不确定的操作。除非用户明确改变目标，原任务仍然有效；仅在收到继续指令或任务调度器续做时接着完成，停止或审批等待不授权自动重启。${detailLine}\n</turn_aborted>` });
     }
   }
@@ -2789,6 +2790,7 @@ export class Engine {
       completedTask = false,
       clientAway: { clientId: string; ownerId: string } | undefined,
       error: any;
+    let providerOutputLength: OutputLengthDiagnostic | undefined;
     // A member's turn in a group chat: its latest text goes to the group when the turn ends.
     let inspectedHistory = false, otherTool = false;
     let said = "", hop = input?.hop || 0, answered = false, turnStarted = false;
@@ -3484,6 +3486,10 @@ export class Engine {
         dmAcknowledgement = "";
         return true;
       };
+      // One proactive length recovery per worker invocation. A scheduler retry
+      // of the same typed provider fault starts narrowed instead of spending
+      // another request recreating the failed generation.
+      let lengthRecoveryInitialized = false, lengthRetryUsed = false;
       modelTurn: while (true) {
         control.signal.throwIfAborted();
         let wrapUpTurn = !!forceWrapUpReason;
@@ -4202,6 +4208,11 @@ export class Engine {
         const emptyRecoveryHint = session.phaseRole
           ? "[运行提示：上一段生成未返回正文或工具调用，不能算完成。请继续执行本阶段委派任务中尚未完成的必要工具调用与核验；已执行的操作以历史工具结果为准，不得重放；仅当全部目标完成或遇到真实阻塞需以 [BLOCKED] 交回时再汇报结论。]"
           : "[运行提示：上一段生成未返回正文或工具调用，不能算完成。根据原始授权继续：回复用户，或调用尚未执行且必要的工具；已执行的操作以历史工具结果为准，不得重放。]";
+        const lengthRecoveryEligible = Boolean(session.taskId && !session.phaseRole && !phaseOpts?.advisorModel && !wrapUpTurn);
+        const lengthRecoveryHint = "[运行提示：输出长度恢复。先前生成因输出上限或本恢复约束被中止，截断或被拒绝的工具未派发。沿用原授权、用户最新意图与已保存回执；本轮只完成一个尚未完成的最小必要动作，若调用工具只生成一条完整合法的调用，不展开长篇计划或复述材料，引用已有文件和事实。已成功或结果不明的写入、发送、提交等副作用不重放；先核验实际状态，不能核验或需审批则等待用户。遵守停止、权限和交付要求，不降低任务标准，不凭空补证。]";
+        let lengthRecovery = !lengthRecoveryInitialized && lengthRecoveryEligible && assigned?.recovery?.outputLength === true;
+        lengthRecoveryInitialized = true;
+        if (lengthRecovery) lengthRetryUsed = true;
         const rsiPlan:{id:string;continuing?:string}|undefined = tools.rsiMode === "chat" && dmHumanSeq && dmHumanSeq === dmTurnUserSeq &&
           !dmTurnTaskIds.size && !dmCreatedIds.size && !wrapUpTurn && await tools.context.retirementUnchanged(historyGeneration)
           ? await tools.acceptRsiRequest(dmHumanSeq) : undefined;
@@ -4229,6 +4240,7 @@ export class Engine {
               if (await refreshDm()) continue modelTurn;
               throw Error("任务上下文在本轮已清理，请重新发送，不会使用旧上下文");
             }
+            if (lengthRecovery && state.steer.length) continue modelTurn;
             // Each upstream retry gets a fresh decoder. Nothing from a failed attempt is committed.
             const live = dmActor ? new StickerProjection(reactionKey) : undefined;
             const thought = live ? new StickerProjection(reactionKey) : undefined; // redact, never select from reasoning
@@ -4254,8 +4266,22 @@ export class Engine {
               session.scene,
               tools.context.historyOptions(),
               ctxCalibration,
-              reactionKey ? stickerTurnHint(reactionKey) : undefined,
+              lengthRecovery ? lengthRecoveryHint : reactionKey ? stickerTurnHint(reactionKey) : undefined,
             ).finally(() => { streamOpen = false; });
+            if (lengthRecovery) {
+              // Responses previous_response_id would keep the wire-only tail
+              // in provider-side context, even though it is not in our history.
+              // Rebuild the clean canonical prefix on the next normal request.
+              this.providers.resetCheckpoints(key);
+              control.signal.throwIfAborted();
+              if ((reply.calls?.length || 0) > 1) {
+                // Reject the entire batch; peeling one call out of a possibly
+                // dependent batch could change its effects. This is a host
+                // recovery restriction, not another provider length finish.
+                reply = undefined;
+                throw Object.assign(new Error("输出长度恢复阶段返回多个工具调用，整批未派发"), { kind: "length_recovery", status: 0 });
+              }
+            }
             if (live) {
               const thoughtTail = thought!.finish().tail;
               if (thoughtTail) emit("thinking_delta", thoughtTail);
@@ -4300,6 +4326,18 @@ export class Engine {
             control.signal.throwIfAborted();
             if (isTokenBudgetTrippedError(e)) throw e;
             if (e.kind === "repetitive") throw e;
+            if (lengthRecovery && state.steer.length) { this.providers.resetCheckpoints(key); continue modelTurn; }
+            if (e instanceof ProviderError && e.kind === "length" && lengthRecoveryEligible && !lengthRetryUsed && attempt < 5) {
+              if (state.steer.length) { this.providers.resetCheckpoints(key); continue modelTurn; }
+              lengthRetryUsed = lengthRecovery = true;
+              retryLatencyMs += Math.max(0, Date.now() - attemptStartAt);
+              // Keep the canonical view and prompt cache prefix unchanged.
+              // Reset only a potentially incomplete Responses checkpoint;
+              // the provider's wire-only tail never enters stored history.
+              this.providers.resetCheckpoints(key);
+              emit("retry", { attempt: attempt + 1, kind: "length", reason: "模型输出达到上限，改为一次最小动作继续；截断调用未执行" });
+              continue;
+            }
             const isByteLimit =
               e?.kind === "byte_limit" ||
               e instanceof ResponseByteLimitError ||
@@ -4508,6 +4546,10 @@ export class Engine {
         if (!await tools.context.retirementUnchanged(historyGeneration)) {
           if (await refreshDm()) continue;
           throw Error("任务上下文已清理，本轮未执行工具，请重新发送");
+        }
+        if (lengthRecovery && state.steer.length) {
+          this.providers.resetCheckpoints(key);
+          continue modelTurn;
         }
         // A correction arriving while the model was choosing a parent wins before dispatch.
         if (dmHumanSeq && state.steer.some(m => m.actorId === dmActor && (m.newTask || independentIntent(m.text || "")))) {
@@ -5300,6 +5342,7 @@ export class Engine {
       }
     } catch (e: any) {
       const raw = e instanceof Error ? e : new Error(String(e));
+      if (raw instanceof ProviderError && raw.kind === "length") providerOutputLength = raw.outputLengthDiagnostic;
       let safe = String(redact.value(raw.message || String(raw)));
       const ownerIsAdmin = !session?.ownerId || (await this.isAdminUser(session.ownerId));
       const isOpaqueSystemError =
@@ -5372,7 +5415,8 @@ export class Engine {
         await awaitPendingCheckpoint();
         if (session && turnStarted && (error || control.signal.aborted)) {
           const abortReason = this.isShutdownAbort(control.signal) ? "restart" : control.signal.aborted ? "stopped" : "error";
-          await this.recoverPending(key, abortReason, abortReason === "error" ? String(error?.message || error || "") : undefined);
+          await this.recoverPending(key, abortReason, abortReason === "error" ? String(error?.message || error || "") : undefined,
+            true, false, false, providerOutputLength);
         }
         try { await tools?.close(workspaceIdle); }
         finally {
