@@ -1,0 +1,74 @@
+name: Diagnostic native cold restart (never merge)
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/diagnostic-native-268.yml'
+      - 'tests/server-tab-runtime.test.ts'
+      - 'tests/fixtures/tab-cdp.ts'
+permissions:
+  contents: read
+
+jobs:
+  native-cold-diagnostic:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'dot/native-268-diagnostic-20261228'
+    name: Native exact source ${{ matrix.source.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        source:
+          - name: actual-267
+            sha: 8af60f132a7cc9a991c7d6f617fcc98323612b27
+          - name: combined-268
+            sha: 8f7fca4b3ea95a27442b980c13ce876b30c2c7d2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Select exact product tree, overlay two diagnostic-only fixtures
+        env:
+          SOURCE: ${{ matrix.source.sha }}
+        run: |
+          set -euo pipefail
+          diagnostic="$(git rev-parse HEAD)"
+          git cat-file -e "$SOURCE^{commit}"
+          git checkout --detach "$SOURCE"
+          git show "$diagnostic:tests/server-tab-runtime.test.ts" > tests/server-tab-runtime.test.ts
+          git show "$diagnostic:tests/fixtures/tab-cdp.ts" > tests/fixtures/tab-cdp.ts
+          printf 'NATIVE_SOURCE '; git show -s --format='%H %T %P' HEAD
+          git diff --name-only
+          git diff --exit-code HEAD -- . ':!tests/server-tab-runtime.test.ts' ':!tests/fixtures/tab-cdp.ts'
+      - name: Install locked dependencies
+        run: npm ci --no-fund --no-audit
+      - name: Use the identical native admission headless-shell version
+        env:
+          VEGA_POOL_CHROME_VERSION: '159.0.8154.112'
+        run: |
+          set -euo pipefail
+          product_dir="$RUNNER_TEMP/vega-pool-chrome"
+          mkdir -p "$product_dir"
+          archive="$product_dir/chrome-headless-shell-linux64.zip"
+          curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
+            "https://storage.googleapis.com/chrome-for-testing-public/$VEGA_POOL_CHROME_VERSION/linux64/chrome-headless-shell-linux64.zip" \
+            --output "$archive"
+          unzip -q "$archive" -d "$product_dir"
+          "$product_dir/chrome-headless-shell-linux64/chrome-headless-shell" --version
+          echo "VEGA_POOL_TEST_CHROME=$product_dir/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
+      - name: Trace original runtime file, all original assertions and timeout
+        env:
+          VEGA_NATIVE_DIAGNOSTIC: '1'
+          VEGA_POOL_TEST_TWENTY: '1'
+        run: |
+          set -o pipefail
+          set +e
+          timeout --signal=TERM 240s node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/server-tab-runtime.test.ts
+          rc=$?
+          echo "NATIVE_DIAGNOSTIC_EXIT=$rc"
+          exit "$rc"
