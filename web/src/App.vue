@@ -398,6 +398,7 @@ const employee = ref({
   newEmployeeInstruction = ref([]),
   employeeSession = ref(""),
   employeeSessionVersion = ref(0),
+  matterRecordSession = ref(""),
   employeeChatVersion = ref(0),
   employeeChatEpoch = ref(0),
   employeeScheduleVersion = ref(0),
@@ -1218,7 +1219,7 @@ const inspectedModel = ref("");
 watch(inspectedSession, () => { inspectedModel.value = ""; }, { flush: "sync" });
 // Token streams and per-tool detail are pushed only for the conversations on screen.
 // EmployeeChat renders persisted messages (not raw STREAM deltas), so exclude employee.chatSession.
-const subscribedSessions = computed(() => [...new Set([current.value?.id, inspectedSession.value].filter(Boolean))]);
+const subscribedSessions = computed(() => [...new Set([current.value?.id, inspectedSession.value, matterRecordSession.value].filter(Boolean))]);
 // A successful authorized chat GET may lazily create a new owner/member DM
 // after the Bot summary was loaded. Bind even an empty DM before its first
 // reply arrives; a late list/detail snapshot must not erase that binding.
@@ -2338,7 +2339,7 @@ function handleEvent(event) {
     return;
   }
   if (event.type === "flow_changed") {
-    if (event.session === inspectedSession.value) employeeSessionVersion.value++;
+    if (event.session === inspectedSession.value || event.session === matterRecordSession.value) employeeSessionVersion.value++;
     if (view.value === "debug") debugRevision.value++;
     return;
   }
@@ -2348,7 +2349,7 @@ function handleEvent(event) {
         event.type,
       )
     ) {
-      if (event.session === inspectedSession.value)
+      if (event.session === inspectedSession.value || event.session === matterRecordSession.value)
         employeeSessionVersion.value++;
       queueEmployeeRefresh({ skipList: true });
     }
@@ -3999,7 +4000,7 @@ const unread = useUnread(
               <MatterWorkspace
                 :key="user.id + ':' + selectedEmployee + ':' + Boolean(employee.mine) + ':' + Boolean(employee.readOnly) + ':' + user.role + ':' + employeeChatEpoch"
                 :employee-id="selectedEmployee" :api="api"
-                :tasks="employee.tasks" :active="employeeWorkspaceActive && employeeTab === 'intent'" :live-revision="employeeIntentRevision" @seen-update="seenWorkspaceUpdate"
+                :tasks="employee.tasks" :admin="isAdmin" :record-revision="employeeSessionVersion" @inspect-session="matterRecordSession=$event" :active="employeeWorkspaceActive && employeeTab === 'intent'" :live-revision="employeeIntentRevision" @seen-update="seenWorkspaceUpdate"
                 :side-panel="desktopSplit" :preferred-task-id="employeeMatterAnchor || employeeIntentAnchor" :route-anchor="employeeMatterAnchor" :read-only="!canExecute || !!employee.readOnly"
                 @close="closeWorkspacePanel()" @open-chat="employeeTab = 'chat'"
                 @select-anchor="employeeIntentAnchor = $event" @navigate-anchor="navigateMatterAnchor" @invalid-anchor="clearInvalidMatterAnchor" @open-artifacts="openMatterArtifacts"

@@ -866,7 +866,7 @@ export class HistoryCatalog {
   const rows=await this.hydrate(await this.store.all("SELECT id,employee,created,seq,"+shape(this.store)+" AS doc FROM employee_tasks WHERE employee=? "+scope.where+" AND seq=? LIMIT 1",this.v.employee,...scope.args,seq));
   return rows[0]?await this.archiveTimelineCard({...rows[0],event_kind:kind,event_at:when},scope,k):undefined;
  }
- async records(id:string,before?:string,intents=false){
+ async records(id:string,before?:string,intents=false,includeOriginalVersion=true){
   const anchor=await this.task(id),entry=anchor&&await this.item(anchor);
   if(!anchor||!entry||entry.anchor!==id)return;
   if(dedicated(anchor))return {id:entry.id,records:[]};
@@ -893,7 +893,7 @@ export class HistoryCatalog {
     const r=rows[k],t=this.cache.get(r.id),m=t&&await this.item(t);
     if(t&&m?.id===entry.id){
      const base={task:t.id,...(integer(t.createdAt)&&{at:t.createdAt}),title:cut(title(t))};
-     if(ordinary(t)&&t.status==="done"){
+     if(includeOriginalVersion&&ordinary(t)&&t.status==="done"){
       const full=(await this.store.employeeTask(t.id))?.task as Task|undefined;
       const saved=full&&await publishedHistory(this.store,this.v.employee,full);
       // An immutable archive establishes that this report can be read. It
