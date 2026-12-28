@@ -36,7 +36,7 @@ import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
 import { amendmentTurn, nativeResumeTurn, selectedMatterBlocksDispatch, latestUserInput, ambiguousRequest, dmDestination, continuesSelectedTopic, continuesPreviousConversation, specificallyContinues, resourceContinuation, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, detachLinkedMatter, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
-import { explicitRsiRequest, rsiDirection } from "./rsi";
+import { explicitRsiRequest, rsiDirection, contextualRsiCadence } from "./rsi";
 import { explicitScheduleEvent } from "./work-intake";
 import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
 import {
@@ -3228,16 +3228,26 @@ export class Tools {
         source.taskInput || (!source.matterReply && source.taskRefs?.length) || source.files?.length || source.images?.length) return;
     const text = source.text?.trim() || "";
     const request = requestText(text);
-    if (!rsiDirection(text) || discussionOnly(request) || declinesNewTask(request) ||
-        explicitScheduleEvent(text, Date.now()) || (!proposed && !explicitRsiRequest(text))) return;
+    const contextual=contextualRsiCadence(text);
+    if ((!rsiDirection(text)&&!contextual) || discussionOnly(request) || declinesNewTask(request) ||
+        (!contextual&&explicitScheduleEvent(text,Date.now())) || (!proposed&&!explicitRsiRequest(text)&&!contextual)) return;
     this.refuseSecrets("employee_task_create", {text}, {text});
     for (const guard of [this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()])
       assert(!guard || guard.text(text) === text, "禁止将凭据写入持续委托");
     const employee=await this.engine.employeeFor(this.session);
+    const origin=contextual?await employee.previewContextualRsi(source,this.session.id,source.actorId!):undefined;
+    if(contextual){
+      if(!origin?.context)return;
+      // The inherited scope is the exact previous human turn, not a model
+      // summary. Apply the same credential guard before saving it.
+      this.refuseSecrets("employee_task_create",{text:origin.context.scopeText},{text:origin.context.scopeText});
+      for(const guard of [this.engine.redactors.get(this.session.id),await this.sessionVaultRedactor()])
+        assert(!guard||guard.text(origin.context.scopeText)===origin.context.scopeText,"禁止将凭据写入持续委托");
+    }
     // A selected matter is not a new grant. Resolve its actual original
     // owner direction first; never turn a stale/irrelevant link into a plan.
     if(source.matterReply&&!await employee.selectedCadenceOrigin(source,this.session.id,source.actorId!))return;
-    return employee.startRsi(source.actorId!, text, this.session.id, seq);
+    return employee.startRsi(source.actorId!, text, this.session.id, seq,origin);
   }
 
   private async employee(internal: Internal, tool = "", publicArgs: Obj = {}, hostCallId?:string): Promise<Outcome> {
@@ -3312,6 +3322,8 @@ export class Tools {
       return { value };
     }
     const mutatesDestination=tool==="employee_task_manage" || tool==="employee_task_create";
+    if(source&&directRequest&&contextualRsiCadence(source.text||"")&&((a.action==="add"&&!a.continuous)||a.action==="resume"))
+      assert(false,"本次明确要求持续跟进，不能改成一次性任务或重放旧任务。若无法确认原事项，请先询问范围。");
     if(directRequest&&(source.matterReply||source.taskRefs?.length===1&&source.taskRefs[0].intent==="follow_up"&&source.taskRefs[0].id===a.parentTaskId)&&
       tool==="employee_task_create"&&a.action==="add"&&a.kind==="todo"&&!a.continuous&&!rsiDirection(source.text||""))
       assert(!selectedMatterBlocksDispatch(this.session,source),"选中事项并非执行授权：未确认本轮有继续执行该事项的积极指令，未在原事项中派工。请直接回答、确认目标或按明确的独立请求处理。");

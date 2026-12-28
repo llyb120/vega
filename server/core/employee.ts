@@ -88,7 +88,7 @@ import { FRAME_REFERENCE_RULE, isFollowFrame } from "./frame-evidence";
 import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-guard";
 import type { GitGuardKind } from "./shell-policy";
 import type { MemoryAuditor } from "./memory-audit";
-import { cadenceAmends, currentRsiPlan, refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, type Rsi } from "./rsi";
+import { cadenceAmends, contextualRsiCadence, contextRsiInterval, contextRsiWorkPending, currentRsiPlan, refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, type Rsi } from "./rsi";
 import { applyRsiBatch, previewRsiStep, syncRsiGroups, rsiBatchPrompt, type RsiBatch } from "./rsi-batch";
 import { loadRows, loadTaskRows, baseRecord, saveRows } from "./employee-rows";
 import { deleteEmployeeSoul, initEmployeeSoul, observeTaskOutcome } from "./soul";
@@ -2628,8 +2628,12 @@ export class Employee {
     if(plan.rsi?.source!=="chat")return true;
     const origin=plan.rsi.handoff;
     if(!origin)return !(await this.store.object<RsiMatterGrant>(RSI_MATTER_GRANT,plan.id))?.handoff;
-    return !!owner&&!!await readRsiMatterGrant(this.store,this.employeeId,owner,plan)&&
-      await currentMatterReply(this.store,this.employeeId,owner,owner,origin.session,origin);
+    if(!owner||!await readRsiMatterGrant(this.store,this.employeeId,owner,plan)||
+        !await currentMatterReply(this.store,this.employeeId,owner,owner,origin.session,origin))return false;
+    if(!origin.context)return true;
+    const previous=await modelHistoryMessage(this.store,origin.session,origin.sourceSeq);
+    return previous?.role==="user"&&previous.actorId===owner&&previous.text?.trim()===origin.context.scopeText&&
+      contextualRsiCadence(plan.text)?.intervalMinutes===origin.context.intervalMinutes;
   }
   private async rsiTaskAllowed(task: Task, profile: EmployeeProfile) {
     if(!profile.rsiEnabled||!task.rsi)return false;
@@ -4500,7 +4504,8 @@ export class Employee {
       const value = await fn(s);
       for (const task of s.tasks || []) {
         const prev = prevStatuses.get(task.id);
-        if (s.rsiEnabled && task.rsi?.kind === "work" && prev && !ended(prev) && task.status === "done")
+        if (s.rsiEnabled && task.rsi?.kind === "work" && prev && !ended(prev) &&
+            (task.status==="done"||ended(task.status)&&s.tasks.some(p=>p.id===task.rsi!.planId&&contextRsiInterval(p))))
           refillRsi(s.tasks, task, Date.now());
         if (prev && prev !== task.status && ["done", "failed", "waiting", "approval"].includes(task.status)) {
           if (task.status === "waiting" || task.status === "approval") task.attentionSeq = (task.attentionSeq || 0) + 1;
@@ -9963,11 +9968,13 @@ export class Employee {
     if(!first?.matterId||first.rsi||first.schedule||first.dmDispatch?.split||first.creatorId!==owner||!first.chatSource||
       first.chatSource.session!==dialog||!source.seq||first.chatSource.seq>=source.seq)return;
     const previous=await modelHistoryMessage(this.store,dialog,first.chatSource.seq);
+    const context=contextualRsiCadence(source.text||"");
+    const scopeText=previous?.text?.trim();
     if(!previous||previous.role!=="user"||previous.actorId!==owner||previous.group||previous.newTask||previous.quote||previous.files?.length||previous.images?.length||
-       !cadenceAmends(source.text||"",previous.text||""))return;
+       (!cadenceAmends(source.text||"",previous.text||"")&&(!context||!scopeText||scopeText.length>8000||(ended(first.status)&&first.status!=="done"))))return;
     const ref=await bindMatterReply(this.store,this.employeeId,owner,owner,dialog,{anchorTaskId:first.id,matterId:first.matterId});
     if(ref&&(!source.matterReply||ref.proof===source.matterReply.proof&&ref.matterId===source.matterReply.matterId&&ref.anchorTaskId===source.matterReply.anchorTaskId))
-      return {...ref,session:dialog,sourceSeq:first.chatSource.seq};
+      return {...ref,session:dialog,sourceSeq:first.chatSource.seq,...(context&&scopeText&&{context:{...context,scopeText}})};
   }
   async selectedCadenceOrigin(source:Message,dialog:string,owner:string){
     const ref=source.matterReply;
@@ -9979,8 +9986,18 @@ export class Employee {
     if(!source.seq||!s.ownerId||source.actorId!==s.ownerId||source.group||source.newTask||source.quote)return;
     if(source.matterReply)return this.selectedCadenceOrigin(source,dialog,s.ownerId);
     if(source.taskRefs?.length)return;
+    if(source.topicTaskId&&contextualRsiCadence(source.text||""))
+      return this.cadenceOrigin(await this.findTask(source.topicTaskId),s.ownerId,source,dialog);
     const window=await this.store.messagePage(dialog,{before:source.seq,limit:32});
     return this.cadenceOrigin(humanConversationAnchor(window.messages,s.tasks,source,dialog,s.ownerId,false),s.ownerId,source,dialog);
+  }
+  /** Preflight a contextual cadence before the deterministic chat path
+   * accepts it. The writer independently resolves the same binding again. */
+  async previewContextualRsi(source:Message,session:string,owner:string){
+    if(!contextualRsiCadence(source.text||""))return;
+    const s=await this.state({runs:false});
+    if(s.ownerId!==owner||!s.rsiEnabled||s.chatSession!==session||!await this.activeSchedulerOwner(owner))return;
+    return await this.cadenceHandoff(s,source,session)||(await this.sameAdjacentRsiGrant(s,source,session))?.rsi?.handoff;
   }
   private async sameAdjacentRsiGrant(s:EmployeeState,source:Message,session:string){
     const recent=(await this.store.messagePage(session,{before:source.seq,limit:32})).messages;
@@ -10012,7 +10029,11 @@ export class Employee {
           !this.isStoppingTask(current.id) && await this.rsiOriginAllowed(plan,profile.ownerId)) {
         await this.updateTask(plan.id, row => {
           const now = Date.now();
-          if (row.schedule && row.schedule.dueAt > now) row.nextCheckAt = row.schedule.dueAt = now;
+          if(row.schedule){
+            const interval=contextRsiInterval(row);
+            if(interval)row.nextCheckAt=row.schedule.dueAt=now+interval*60_000;
+            else if(row.schedule.dueAt>now)row.nextCheckAt=row.schedule.dueAt=now;
+          }
         }, {notify:false,schedule:true});
       }
       await this.store.remove(kind,wait.plan);
@@ -10032,7 +10053,9 @@ export class Employee {
     if(prior?.employee!==this.employeeId||prior.task.chatSource?.session!==origin.session||prior.task.chatSource.seq!==origin.sourceSeq||
       !await currentMatterReply(this.store,this.employeeId,owner,owner,origin.session,origin))return "closed";
     const source=await modelHistoryMessage(this.store,origin.session,origin.sourceSeq);
-    if(source?.actorId!==owner||source.role!=="user"||!cadenceAmends(plan.text,source.text||""))return "closed";
+    if(source?.actorId!==owner||source.role!=="user"||
+       !(origin.context?source.text?.trim()===origin.context.scopeText&&contextualRsiCadence(plan.text)?.intervalMinutes===origin.context.intervalMinutes:
+          cadenceAmends(plan.text,source.text||"")))return "closed";
     if(!ended(prior.task.status)){
       // Register interest only when the real scheduler has actually had to
       // wait. Durable and scoped; no polling scan of unrelated plans.
@@ -10045,13 +10068,20 @@ export class Employee {
     if(!final||final.status==="host_partial"||!await publishedHistoryVersionCurrent(this.store,this.employeeId,prior.task,final.id))return "closed";
     await this.store.save("rsi-handoff-released",plan.id,{version:final.id,proof:origin.proof});
     await this.store.remove(this.receiptWaitKind(prior.task.id),plan.id);
-    origin.releasedVersion=final.id;return "ready";
+    origin.releasedVersion=final.id;
+    const interval=contextRsiInterval(plan);
+    if(interval){
+      const finished=prior.task.finishedAt,earliest=Math.max(plan.createdAt,typeof finished==="number"&&Number.isFinite(finished)?finished:now)+interval*60_000;
+      if(earliest>now){plan.nextCheckAt=plan.schedule!.dueAt=earliest;delete plan.schedule!.queuedFire;return "wait";}
+    }
+    return "ready";
   }
   /** The scope is always the owner's original input, never a tool-generated instruction. */
-  async startRsi(actorId: string, text: string, session: string, seq: number):Promise<{id:string;continuing?:string;status:string;continuous:boolean;next:string}> {
+  async startRsi(actorId: string, text: string, session: string, seq: number,expectedContext?:Rsi["handoff"]):Promise<{id:string;continuing?:string;cadenceMinutes?:number;status:string;continuous:boolean;next:string}> {
     return this.update(async s => {
       assert(s.rsiEnabled && actorId === s.ownerId && await this.activeSchedulerOwner(actorId), "RSI 未开启或无权发起");
-      assert(session === s.chatSession && text.length <= 8000 && rsiDirection(text), "请在自己的 BOT 私聊中明确持续工作的方向");
+      const contextCadence=contextualRsiCadence(text);
+      assert(session === s.chatSession && text.length <= 8000 && (rsiDirection(text)||contextCadence), "请在自己的 BOT 私聊中明确持续工作的方向");
       const source = await this.store.message(session, seq);
       assert(source?.role === "user" && !source.group && source.actorId === actorId && source.text?.trim() === text,
         "需要 BOT 归属者的原始委托");
@@ -10078,10 +10108,26 @@ export class Employee {
       const handoff=bound?.rsi?.handoff||await this.cadenceHandoff(s,source,session);
       if(source.matterReply)assert(handoff&&await currentMatterReply(this.store,this.employeeId,s.ownerId,actorId,session,source.matterReply)&&
         source.matterReply.proof===handoff.proof,"原来选择的事项或委托范围已改变，未另开持续委托");
-      const repeated=!bound&&!handoff&&!source.matterReply&&await this.sameAdjacentRsiGrant(s,source,session);
+      const repeated=!bound&&!handoff&&!source.matterReply?await this.sameAdjacentRsiGrant(s,source,session):undefined;
+      if(contextCadence){
+        const actual=handoff||repeated?.rsi?.handoff;
+        assert(actual?.context?.intervalMinutes===contextCadence.intervalMinutes&&expectedContext?.context?.intervalMinutes===contextCadence.intervalMinutes&&
+          actual.context.scopeText===expectedContext.context.scopeText&&actual.proof===expectedContext.proof&&actual.session===expectedContext.session&&
+          actual.matterId===expectedContext.matterId&&actual.anchorTaskId===expectedContext.anchorTaskId&&actual.sourceSeq===expectedContext.sourceSeq,
+          "没有唯一可确认的原事项，或原事项已变化，未启动持续委托");
+      }
+      // Symmetric: a standard cadence must not create a concurrent grant
+      // alongside a live contextual one, and vice versa. Exact replays stay
+      // idempotent; unrelated verified resources retain their own grants.
+      if(!bound&&!repeated&&handoff)assert(!s.tasks.some(other=>other.text!==text&&
+        other.rsi?.handoff?.proof===handoff.proof&&(handoff.context||other.rsi.handoff.context)&&
+        currentRsiPlan(other,other,s.ownerId,s.instruction)),
+        "原事项已有运行中的持续委托，未并行新增另一份授权；尚未调整周期。");
       const task = bound || repeated || await this.addRsiPlan(s, text, "chat", Date.now(), {session, seq},handoff);
       if (!previous) await this.store.save("rsi-owner-turn", key, {planId: task.id});
-      return { id: task.id, ...(task.rsi?.handoff&&{continuing:task.rsi.handoff.anchorTaskId}), status: task.status, continuous: true, next: "已记录持续委托。系统自动安排检查和续做，不必询问周期或再派单。" };
+      const cadenceMinutes=contextRsiInterval(task);
+      return { id: task.id, ...(task.rsi?.handoff&&{continuing:task.rsi.handoff.anchorTaskId}), ...(cadenceMinutes&&{cadenceMinutes}), status: task.status, continuous: true,
+        next: cadenceMinutes?"已记录持续委托。每批完成后等待 "+cadenceMinutes+" 分钟复查，有新的就续做，无新的就静默。":"已记录持续委托。系统自动安排检查和续做，不必询问周期或再派单。" };
     });
   }
 
@@ -10100,7 +10146,7 @@ export class Employee {
       cwd: workspace.cwd, workspaceId: workspace.workspaceId, execution: bound.execution,
       owner: { token: s.ownerId || "", name: "" }, key: "rsi:" + taskId,
       nextCheckAt: now, plan: [], progress: [], proactive: true,
-      schedule: { dueAt: now, repeat: { kind: "interval", everyMinutes: 15 }, request: text, byOwner: true },
+      schedule: { dueAt: now, repeat: { kind: "interval", everyMinutes: handoff?.context?.intervalMinutes??15 }, request: text, byOwner: true },
     };
     await registerRsiMatterGrant(this.store,this.employeeId,s.ownerId,task,s.instruction);
     await indexWorkspaceRsiIntent(this.store,this.employeeId,s.ownerId,task);
@@ -10118,7 +10164,7 @@ export class Employee {
       const obsolete = task.rsi.source === "principles" && instructionChanged;
       if (!obsolete && s.rsiEnabled) {
         if (task.rsi.kind === "plan" && task.schedule && !wasEnabled) {
-          task.nextCheckAt = task.schedule.dueAt = now;
+          task.nextCheckAt=task.schedule.dueAt=contextRsiInterval(task)?Math.max(now,task.schedule.dueAt):now;
           delete task.schedule.queuedFire;
         }
         continue;
@@ -11442,6 +11488,12 @@ export class Employee {
             if (globalSlots <= 0 || localSlots <= 0) {
               resHasPhase2 = true;
               continue;
+            }
+            if(t.rsi?.kind==="plan"&&contextRsiWorkPending(s.tasks,t)){
+              // A fixed post-completion cadence may never supersede a live
+              // batch. The last terminal work receipt sets the real deadline.
+              t.nextCheckAt=t.schedule!.dueAt=now+2*60_000;
+              delete t.schedule!.queuedFire;next=Math.min(next,t.nextCheckAt);changed=true;continue;
             }
             if (t.rsi && rsiFull(s.tasks)) {
               t.nextCheckAt = t.schedule!.dueAt = now + 10 * 60_000;

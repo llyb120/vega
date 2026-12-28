@@ -87,6 +87,10 @@ async function projectOwnerGrant(store:Store,e:string,owner:string,view:ReadView
  const origin=t.rsi.handoff;
  if(origin){
   if(!await currentMatterReply(store,e,owner,owner,t.chatSource.session,origin))return;
+  if(origin.context){
+   const source=await modelHistoryMessage(store,origin.session,origin.sourceSeq);
+   if(source?.role!=="user"||source.actorId!==owner||source.text?.trim()!==origin.context.scopeText)return;
+  }
   const previous=await store.object<MatterRecord>("matter:"+e,origin.matterId);
   if(!previous)return;matter=previous;
  }

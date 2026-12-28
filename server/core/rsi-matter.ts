@@ -17,7 +17,7 @@ const source=(t:Task)=>t.rsi?.source;
 const authority=(plan:Task)=>createHash("sha256").update(JSON.stringify([source(plan),plan.text,plan.chatSource?.session??null,plan.chatSource?.seq??null])).digest("hex");
 function matchesOrigin(g:RsiMatterGrant,t:Task){
  const a=g.handoff,b=t.rsi?.handoff;
- return !a&&!b||!!a&&!!b&&a.anchorTaskId===b.anchorTaskId&&a.matterId===b.matterId&&a.proof===b.proof&&a.session===b.session&&a.sourceSeq===b.sourceSeq;
+ return !a&&!b||!!a&&!!b&&a.anchorTaskId===b.anchorTaskId&&a.matterId===b.matterId&&a.proof===b.proof&&a.session===b.session&&a.sourceSeq===b.sourceSeq&&a.context?.scopeText===b.context?.scopeText&&a.context?.intervalMinutes===b.context?.intervalMinutes;
 }
 const owned=(employee:string,owner:string,t:Task)=>!!owner&&t.employeeId===employee&&t.creatorId===owner&&t.owner?.token===owner&&!t.group&&t.execution?.ownerId===owner;
 export function validRsiGrant(g:RsiMatterGrant|undefined,record:MatterRecord|undefined,m:MatterMember|undefined,t:Task,employee:string,owner:string) {
@@ -38,7 +38,7 @@ export async function registerRsiMatterGrant(store:Store,employee:string,owner:s
  if(!owned(employee,owner,plan)||!currentRsiPlan(plan,plan,owner,instruction)||await store.object(RSI_MATTER_GRANT,plan.id))return;
  await ensureTaskMatter(store,employee,owner,plan,true);
  const bound=await member(store,employee,plan,owner);
- if(bound)await store.save(RSI_MATTER_GRANT,plan.id,{...bound.edge,plan:plan.id,source:source(plan),authority:authority(plan),...(plan.rsi?.handoff&&{handoff:{anchorTaskId:plan.rsi.handoff.anchorTaskId,matterId:plan.rsi.handoff.matterId,proof:plan.rsi.handoff.proof,session:plan.rsi.handoff.session,sourceSeq:plan.rsi.handoff.sourceSeq}})});
+ if(bound)await store.save(RSI_MATTER_GRANT,plan.id,{...bound.edge,plan:plan.id,source:source(plan),authority:authority(plan),...(plan.rsi?.handoff&&{handoff:{anchorTaskId:plan.rsi.handoff.anchorTaskId,matterId:plan.rsi.handoff.matterId,proof:plan.rsi.handoff.proof,session:plan.rsi.handoff.session,sourceSeq:plan.rsi.handoff.sourceSeq,...(plan.rsi.handoff.context&&{context:plan.rsi.handoff.context})}})});
 }
 export async function readRsiMatterGrant(store:Store,employee:string,owner:string,plan:Task){
  if(await store.object(RETIRED_TASK_HISTORY,plan.id))return;
