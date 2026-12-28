@@ -12554,7 +12554,10 @@ export class Employee {
                     t.answer = (t.answer ? t.answer + "\n" : "") +
                       `[继续执行提醒] 上一轮仅输出了文字说明并结束，但计划仍有未完结步骤（${unresolvedList}）。请直接发起下一步工具调用（继续执行、调用 task_wait/task_ask_user 挂起等待，或在完成验证后更新计划并 task_complete），不要仅回复说明文字就结束本轮。${pausedHint}`;
                   } else {
-                    this.recover(t, "执行轮已结束但未验证交付。将沿用已取得的结果，继续核对未完成项。");
+                    const note = result.trim();
+                    const safe = note && note.length < BODY_CHARS &&
+                      !/deliverableRefs?|task_\w+|<thinking>|\[Called tool|\[Delivered this turn\]/i.test(note);
+                    this.recover(t, "执行轮已结束但未验证交付。" + (safe ? "上次进展：" + note : "将沿用已取得的结果，继续核对未完成项。"));
                   }
                 }
                 // task_complete 会先把重复任务标成 done；周期还在，就回到同一条的下一拍，不另开。
