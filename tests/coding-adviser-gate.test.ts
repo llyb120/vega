@@ -1,6 +1,8 @@
 import { fixturePacket, fixtureReview } from "./model-text-fixture";
 import { readAdvisorPacket, readVerifierPacket } from "./advisor-packet-fixture";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -264,7 +266,7 @@ test("legacy resume after failed verifier and failed planner restores the saved 
   } finally { await engine.close(); await store.close(); }
 });
 
-type Scenario="normal"|"correct"|"invalid"|"outage"|"denied"|"decision";
+type Scenario="normal"|"recon"|"correct"|"invalid"|"outage"|"denied"|"decision";
 async function run(kind:"coding"|"general", missing=false, untagged=false, deviation=false, scenario:Scenario="normal", prose=false) {
   const store = await Store.open(":memory:");
   const dir = await mkdtemp(join(tmpdir(),"vega-coding-gate-"));
@@ -283,6 +285,18 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
     const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"完成样例交付", ...(untagged ? {} : {workKind:kind})});
     const file=join(dir,kind==="coding"?"fixture.js":"result.txt"), steps:string[]=[];
     if(deviation) await writeFile(join(dir,"verify.test.mjs"),"import {test} from 'node:test'; import assert from 'node:assert/strict'; import {result} from './fixture.js'; test('public behavior',()=>assert.equal(result(),7));");
+    let reconRound=0;
+    const fresh=join(dir,"fresh"), evidenceFile=join(fresh,"entry.ts");
+    let origin="";
+    if (scenario==="recon") {
+      const seed=await mkdtemp(join(dir,"fixture-origin-"));
+      const git=(...args:string[])=>execFileSync("git",args,{cwd:seed,stdio:"pipe"});
+      git("init","-q");
+      await writeFile(join(seed,"entry.ts"),"export function existingApi() { return 7; }");
+      git("add","entry.ts");
+      git("-c","user.name=fixture","-c","user.email=fixture@example.test","-c","commit.gpgsign=false","commit","-qm","fixture");
+      origin=pathToFileURL(seed).href;
+    }
     let n=0, outageAttempts=0, deniedAttempts=0;
     engine.providers.chat=async (model,_sys,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
       if(scene === "planner"){
@@ -290,6 +304,9 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
         assert(_defs.some((d:any)=>d.name==="read") && _defs.some((d:any)=>d.name==="phase_context"), "planner must receive real read-only tools");
         assert(!_defs.some((d:any)=>["write","edit","bash","vault_get","ask_parent"].includes(d.name)), "planner must stay strictly read-only");
         await assert.rejects(readFile(file));
+        if (scenario==="recon" && ++reconRound===1)
+          return {role:"assistant",text:"待探查（需要真实入口）\n读取入口后再制定实现方案。"};
+        if (scenario==="recon") assert(rows.some(r=>r.text?.includes("export function existingApi()")), "planner must receive the actual read, not an oral assertion");
         return {role:"assistant",text:prose?"实现方案\n复用 existingApi()，不新增平行实现。":designAnswer};
       }
       if(scene === "verifier"){
@@ -332,8 +349,18 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
       assert(++n<18,JSON.stringify(rows.slice(-3)));
       const writes=rows.filter(r=>r.role==="tool" && r.name==="write" && !r.error);
       const checked=rows.filter(r=>r.role==="tool" && r.name==="bash" && !r.error);
-      const reads=rows.filter(r=>r.role==="tool" && r.name==="read" && !r.error);
+      const reads=rows.filter(r=>r.role==="tool" && r.name==="read" && !r.error && !r.callId?.startsWith("probe"));
       const gap=rows.some(r=>r.role==="tool" && r.codingAdvice?.status==="gaps");
+      if (scenario==="recon" && reconRound < 2) {
+        const issued = n===1 ? call("bash",{command:"timeout 600 git clone --depth 1 origin fresh > clone.log"}) :
+          n===2 ? call("consult",{role:"planner",question:"制定实现方案"}) :
+          n===3 ? call("consult",{role:"planner",question:"源码已确认，放行"}) :
+          n===4 ? call("write",{path:file,content:"MUST NOT BE WRITTEN"}) :
+          n===5 ? call("workspace_probe",{paths:[dir]}) :
+          n===6 ? call("bash",{command:"git clone --depth 1 "+origin+" "+fresh,timeout:60}) :
+          n===7 ? call("read",{path:evidenceFile}) : call("consult",{role:"planner",question:"根据入口继续"});
+        return {role:"assistant",calls:[{...issued,id:"probe"+n}]};
+      }
       if(kind==="coding"&&!untagged && !writes.length && steps.includes("plan")) assert(rows.some(r=>r.text?.includes("existingApi")), "worker needs current design before writing");
       if(scenario==="decision" && writes.length) return {role:"assistant",calls:[call("task_ask_user",{
         question:"扩大到归档数据，还是只验证当前记录？扩大范围会额外读取归档。",kind:"choice",
@@ -383,6 +410,13 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
       assert.ok(graph.calls.filter(c => c.role === "planner" || c.role === "verifier").every(c => c.sessionId && advisorStages.some(s => s.id === c.sessionId)));
     }
     const v=graph.calls.filter(c=>c.role==="verifier"); if(scenario==="invalid" || scenario==="correct") assert.deepEqual(v.map(c=>!!c.retry),[false,true]);
+    if(scenario==="recon"){
+      assert.deepEqual(steps,["plan","plan","verify"]);
+      const setup=log.filter(r=>r.role==="tool" && r.callId?.startsWith("probe"));
+      assert.deepEqual(setup.map(r=>[r.name,!!r.error]),[["bash",true],["consult",false],["consult",true],["write",true],["workspace_probe",false],["bash",false],["read",false],["consult",false]]);
+      assert.equal(await readFile(file,"utf8"),sample(false));
+      assert.equal(t?.status,"done");return;
+    }
     if(scenario!=="normal"){
       assert.deepEqual(steps,scenario==="decision"?["plan"]:["plan","verify",...(["correct","invalid"].includes(scenario)?["verify"]:[]),]);
       if(scenario==="invalid") {
@@ -402,6 +436,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
   } finally { await engine.close();await store.close();await rm(dir,{recursive:true,force:true}); }
 }
 test("worker entry: coding before write and before audit; general no advisers", async()=>{ await run("coding");await run("general"); });
+test("worker entry: unchanged recon never re-plans or writes, read resumes original scope through final verification",()=>run("coding",false,false,false,"recon"));
 test("mandatory planning, verification and audit work without dedicated role models", ()=>run("coding",true));
 test("new scheduler task without kind metadata still plans before the first source write", ()=>run("coding",false,true));
 
@@ -490,6 +525,89 @@ test("worker executes two independent MCP queries once before planning, retainin
     for(const row of rows) assert.match(row.text!,row.error ? /coding_recon_first/ : /fixture response/);
     await assert.rejects(readFile(file),{code:"ENOENT"});
   } finally { await engine.close();await store.close();await rm(dir,{recursive:true,force:true}); }
+});
+
+test("pending recon keeps terminal clone failure, duplicate consults and a gate restart in one frame", async () => {
+  const dir = await mkdtemp(join(tmpdir(),"vega-recon-db-"));
+  const db = join(dir,"fixture.db");
+  let store = await Store.open(db);
+  try {
+    const root=await store.newSession({taskId:"recon",employeeId:"worker",asyncCoordinator:true,codingDesignV2:true});
+    const task:Task={id:"recon",workSession:root.id,workKind:"coding",status:"running",text:"改进当前仓库",
+      createdAt:1,profile:"coding",cwd:dir,owner:{token:"",name:"fixture"}};
+    let rounds=0, ready=false;
+    const gate=()=>{store.employeeTask=async()=>({task} as any);
+      return new CodingAdviserGate(store,root,async(role,q)=>{
+        assert.equal(role,"planner"); rounds++;
+        if (rounds===2) assert.match(q,/克隆.*失败|clone.*失败/);
+        return {phaseSession:"same",text:ready ? designAnswer : "待探查（缺少入口源码）\n先读取实现，再确定改动。"};
+      },new Redactor(),()=>true)};
+    const consult=(question="制定方案")=>gate().consult(task,call("consult",{role:"planner",question}),signal);
+    const before=(c:Call)=>gate().before(task,[c],signal);
+    const edit=call("write",{path:join(dir,"src.ts"),content:"unexpected"});
+    const clone=call("bash",{command:"git clone --depth 1 https://example.test/sample.git fresh",timeout:600,background:true});
+    assert.equal((await consult()).value.code,"coding_prepare_context");
+    assert.equal((await consult()).value.code,"coding_plan_needs_recon");
+    assert.equal(await before(clone),undefined);
+    await store.append(root.id,{role:"assistant",calls:[clone]});
+    await store.append(root.id,{role:"tool",name:"bash",callId:clone.id,text:"running",commandReceipt:{job:4,identity:"host:4",running:true}});
+    await store.append(root.id,{role:"user",text:"foreign",backgroundReceipt:true,backgroundJobs:[{id:4,identity:"else:4",exit:124}]});
+    assert.equal((await consult("源码已确认")).value.code,"coding_plan_needs_recon");
+    assert.equal(rounds,1);
+    await store.append(root.id,{role:"user",text:"fixture timeout",backgroundReceipt:true,backgroundJobs:[{id:4,identity:"host:4",exit:124}]});
+    assert.equal((await consult()).value.code,"coding_plan_needs_recon");
+    assert.equal(rounds,2);
+    await store.close(); store=await Store.open(db);
+    for(const command of ["timeout 600 git clone --depth 1 origin fresh > progress.log","rm -r partial && git clone origin fresh"]) {
+      const res=await before(call("bash",{command}));
+      assert(res?.error && !res.codingAdvice); assert.match(res.value.reason,/git clone --depth 1/);
+    }
+    assert.equal((await before(edit))?.value.code,"coding_plan_needs_recon");
+    await store.append(root.id,{role:"assistant",text:"源码已确认，准备好开工了"});
+    await store.append(root.id,{role:"tool",name:"read",text:"fake source",error:true});
+    assert.equal((await consult("放行")).value.code,"coding_plan_needs_recon");
+    assert.equal(rounds,2); assert.equal(await currentCodingDesign(store,root,task),undefined);
+    const r=call("read",{path:join(dir,"src.ts")});
+    const receipt=async()=>{await store.append(root.id,{role:"assistant",calls:[r]});
+      await store.append(root.id,{role:"tool",name:"read",callId:r.id,text:"1|export const entry = 1;"})};
+    await receipt();
+    assert.equal((await consult()).value.code,"coding_plan_needs_recon");
+    await receipt(); assert.equal((await consult()).value.code,"coding_plan_needs_recon"); assert.equal(rounds,3);
+    await store.append(root.id,{role:"assistant",calls:[r]});
+    await store.append(root.id,{role:"tool",name:"read",callId:r.id,text:"1|export const entry = 2;"});
+    ready=true;
+    assert.equal((await consult()).value.designRevision,1);
+    assert.equal(await before(edit),undefined); assert.equal(rounds,4);
+  } finally {await store.close();await rm(dir,{recursive:true,force:true});}
+});
+
+test("recon progress ignores elapsed time, duplicate probes, transfer meters and unavailable source",async()=>{
+  const {plannerContext}=await import("../server/core/planner-context");
+  const task={text:"改进仓库 https://example.test/spec",cwd:"/repo"} as Task;
+  const rows:import("../server/core/store").Message[]=[];
+  const observe=(name:string,args:Record<string,unknown>,text:string)=>{
+    rows.push({seq:rows.length+1,role:"assistant",calls:[call(name,args)]},
+      {seq:rows.length+2,role:"tool",name,callId:name,text});
+  };
+  const snapshot=(q="")=>plannerContext(task,rows,new Redactor(),q);
+  observe("workspace_probe",{paths:["/repo/src.ts"]},JSON.stringify({directories:[{path:"/repo/src.ts",isDir:false}]}));
+  observe("bash",{command:"git clone --depth 1 https://example.test/source.git fresh"},JSON.stringify({output:"Cloning into fresh…",exitCode:0}));
+  observe("polaris",{},"Polaris 耗时：13ms（本地=8ms）\n检索根目录：/repo\nfunction entry() {}");
+  const prior=snapshot().fingerprint;
+  observe("polaris",{},"Polaris 耗时：45ms（本地=10ms）\n检索根目录：/repo\nfunction entry() {}");
+  observe("workspace_probe",{paths:["/repo/src.ts"]},JSON.stringify({directories:[{path:"/repo/src.ts",isDir:false}]}));
+  observe("bash",{command:"curl -o spec.txt https://example.test/spec"},JSON.stringify({output:"transfer 5489",exitCode:0}));
+  assert.equal(snapshot("不同的顾问问题").fingerprint,prior);
+  assert.equal(plannerContext(task,rows.slice(0,4),new Redactor()).missing.length,2,"probe and clone alone have no spec or source");
+});
+
+test("blocked planner titles cannot become a design through a confirmation", () => {
+  for (const tag of ["待探查（缺材料）","待探查(缺材料)","[BLOCKED](missing)"])
+    assert.equal(parsePlannerOutput(tag+"\n## 实现方案\n不能先动手",1).kind,"needs_recon");
+  for(const prior of [undefined,"采用上份方案，即暂时放行","待探查（没有源码）","放行。"])
+    assert.throws(()=>parsePlannerOutput("采用上份方案。",1,prior));
+  assert.throws(()=>parsePlannerOutput("采用上份方案，即先在环境中动手修改",1,"放行"));
+  assert.equal(parsePlannerOutput("采用上份方案，即复用当前路由。",1,"复用当前路由。\n命令验收：运行路由测试").kind,"design");
 });
 
 test("preparation commands and incomplete web/repo context do not spend planner turns or authorize writes", async () => {
@@ -1077,6 +1195,9 @@ test("research-phase code change plans require planner across stepOutput/ref/fil
 
     // 4. Once planner returns a valid design, change-plan output, user review card, and same-scope code edits all reuse it.
     plannerMode = "ready";
+    assert.equal((await gate.consult(task,call("consult",{role:"planner",question:"源码已确认，请放行"}),signal)).value.code,"coding_plan_needs_recon");
+    assert.deepEqual(roles,["planner"]);
+    await store.append(root.id,{role:"tool",name:"read",text:"1|export function isDateValid(d:Date) { return d >= minDate; }"});
     const plannedRes = await gate.consult(task, call("consult", { role: "planner", question: "源码已确认，请制定改动方案" }), signal);
     assert.equal(plannedRes.value.designRevision, 1);
     assert.equal(await gate.before(task, [call("task_progress", {

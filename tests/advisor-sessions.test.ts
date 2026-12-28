@@ -922,7 +922,7 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
     engine.providers.chat = async (model, _sys, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
       if (scene === "planner") {
         plannerTurns++;
-        if (plannerTurns <= 2) {
+        if (plannerTurns === 1) {
           return {
             role: "assistant",
             model: model.selection,
@@ -970,7 +970,7 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
           calls: [{ id: "m1", name: "consult", arguments: { role: "planner", question: "先看看方案" } }],
         };
       }
-      // Turn 2: Attempt to write source file anyway without planning -> gate MUST still block and call planner again!
+      // Turn 2: Attempt to write source file anyway without planning -> gate must block WITHOUT calling the planner again.
       if (mainTurns === 2) {
         const c1 = rows.findLast((r: any) => r.role === "tool" && r.name === "consult");
         assert.equal(c1?.codingAdvice?.status, "needs_recon", JSON.stringify(c1));
@@ -986,17 +986,21 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
       if (mainTurns === 3) {
         const wBlocked = rows.findLast((r: any) => r.role === "tool" && r.name === "write");
         assert.ok(wBlocked?.codingGate && wBlocked.text?.includes("coding_plan_needs_recon"), JSON.stringify(wBlocked));
-        assert.equal(wBlocked?.codingAdvice?.status, "needs_recon");
+        assert.equal(wBlocked?.codingAdvice,undefined,"a repeated hold has no new adviser receipt");
+        assert.equal(plannerTurns,1);
         await assert.rejects(readFile(repoFile), "blocked write must not create source file");
         await writeFile(repoFile, "export const SOURCES = ['Steam'];\n");
+        return {role:"assistant",model:model.selection,calls:[{id:"source-read",name:"read",arguments:{path:repoFile}}]};
+      }
+      if (mainTurns === 4) {
         return {
           role: "assistant",
           model: model.selection,
           calls: [{ id: "m3", name: "consult", arguments: { role: "planner", question: "仓库已就位，OpinionsSources.tsx 已存在，请制定正式方案。" } }],
         };
       }
-      // Turn 4: Real v1 design is now locked -> write succeeds!
-      if (mainTurns === 4) {
+      // Turn 5: Real v1 design is now locked -> write succeeds!
+      if (mainTurns === 5) {
         const c2 = rows.findLast((r: any) => r.role === "tool" && r.name === "consult");
         assert.equal(c2?.codingAdvice?.status, "planned");
         assert.equal(c2?.codingAdvice?.designRevision, 1, "first real design after needs_recon must still be revision v1");
@@ -1006,8 +1010,8 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
           calls: [{ id: "m4", name: "write", arguments: { path: repoFile, content: "export const SOURCES = ['Steam', 'Xbox'];\n" } }],
         };
       }
-      // Turn 5: Read back for verifier & delivery review.
-      if (mainTurns === 5) {
+      // Turn 6: Read back for verifier & delivery review.
+      if (mainTurns === 6) {
         return {
           role: "assistant",
           model: model.selection,
@@ -1028,7 +1032,7 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
     const task = (await emp.findTask(id))!;
     assert.equal(task.status, "done", JSON.stringify((await store.messages(task.workSession)).slice(-5)));
     assert.equal(sawSavedAfterRecon, undefined, "needs_recon must not persist any design into gate state");
-    assert.equal(plannerTurns, 3);
+    assert.equal(plannerTurns, 2);
     assert.match(await readFile(repoFile, "utf8"), /Xbox/);
   } finally {
     await engine.close();
