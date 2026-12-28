@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as localFs from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { Db, Sqlite, type Dialect } from "./db";
+import { ForegroundCommitAdmission } from "./foreground-commit-admission";
 import { cloudEnabled, cloudFor, within, type CloudRuntime } from "./cloud";
 import { Files } from "./files";
 import type { FileRef } from "./attachments";
@@ -658,7 +660,20 @@ export function parseBlobRef(data: Uint8Array | Buffer | undefined): BlobDiskRef
   return undefined;
 }
 
+type DeliveryFrameReadView = {
+  live:()=>boolean;
+  sessions:Map<string,string|undefined>;
+  taskId:string;
+  task?:{employee:string;data:string};
+  objects:Map<string,string|undefined>;
+};
 export class Store {
+  private readonly deliveryFrameReadView=new AsyncLocalStorage<DeliveryFrameReadView>();
+  private readonly foregroundCommitAdmission=new ForegroundCommitAdmission();
+  private currentDeliveryFrameReadView(){
+    const view=this.deliveryFrameReadView.getStore();
+    return view?.live()?view:undefined;
+  }
   private static readonly CACHED_SETTINGS = new Set(["config", "bot-policy", "token-budget", "employee-capabilities:migrated", "employee:default-deleted"]);
   private static readonly CACHED_OBJECT_KINDS = new Set(["user-work-principles", "employee-capabilities"]);
   private static readonly MISSING = Symbol("store-cache-missing");
@@ -900,6 +915,7 @@ export class Store {
     }
   }
   async close() {
+    this.foregroundCommitAdmission.close();
     this.rowCache.clear();
     this.settingsCache.clear();
     this.objectCache.clear();
@@ -922,6 +938,66 @@ export class Store {
   all(sql: string, ...params: unknown[]) { return this.db.all(sql, params); }
   one(sql: string, ...params: unknown[]) { return this.db.get(sql, params); }
   run(sql: string, ...params: unknown[]) { return this.db.run(sql, params); }
+
+  /** Host-only admission. No priority survives a transaction/model call. */
+  beginForegroundLocal(session:string,signal?:AbortSignal):()=>void {
+    if(this.db.inTransaction)return ()=>{};
+    return this.foregroundCommitAdmission.begin(session,signal);
+  }
+  async beforeDeliveryPublication(signal:AbortSignal){
+    signal.throwIfAborted();
+    if(!this.db.inTransaction)await this.foregroundCommitAdmission.beforePublication(signal);
+    signal.throwIfAborted();
+  }
+  /** Host delivery commit ONLY: gather the exact live frame dependencies
+   * once in the caller's already-open writer transaction. No generic SQL
+   * memo, historical read or model capability. The same guards still inspect
+   * fresh parsed values; raw rows/archives, unknown keys and other readers
+   * use their original paths. On any write/savepoint/end, never reuse the
+   * view; a changed view cannot return a successful acceptance. */
+  async withDeliveryCommitFrameRead(scope:{
+    sessions:readonly string[];taskId:string;objects:readonly {kind:string;id:string}[];
+  },verify:()=>Promise<boolean>):Promise<boolean>{
+    if(!this.db.inTransaction)return verify();
+    const sessions=[...new Set(scope.sessions.filter(Boolean))];
+    if(!scope.taskId||!sessions.length||sessions.length>64||scope.objects.length>132)return verify();
+    const objectIds=new Map<string,Set<string>>();
+    for(const item of scope.objects){
+      if(!item.kind||!item.id)return verify();
+      const ids=objectIds.get(item.kind)||new Set<string>();ids.add(item.id);objectIds.set(item.kind,ids);
+    }
+    const keys=[...objectIds].flatMap(([kind,ids])=>[...ids].map(id=>JSON.stringify([kind,id])));
+    if(!keys.length)return verify();
+    const fence=this.db.transactionReadFence();if(!fence)return verify();
+    try{
+      const rows=await this.all(
+        "SELECT 'session' AS delivery_frame_kind,id AS frame_id,'' AS object_kind,'' AS employee,data FROM sessions WHERE id IN ("+
+          sessions.map(()=>"?").join(",")+") "+
+        "UNION ALL SELECT 'task' AS delivery_frame_kind,id AS frame_id,'' AS object_kind,employee,data FROM employee_tasks WHERE id=? "+
+        "UNION ALL SELECT 'object' AS delivery_frame_kind,id AS frame_id,kind AS object_kind,'' AS employee,data FROM objects WHERE "+
+          [...objectIds].map(([,ids])=>"(kind=? AND id IN ("+[...ids].map(()=>"?").join(",")+"))").join(" OR "),
+        ...sessions,scope.taskId,...[...objectIds].flatMap(([kind,ids])=>[kind,...ids]));
+      if(!fence.current())return false;
+      const view:DeliveryFrameReadView={live:fence.current,sessions:new Map(sessions.map(id=>[id,undefined])),
+        taskId:scope.taskId,objects:new Map(keys.map(key=>[key,undefined]))};
+      for(const row of rows){
+        if(typeof row.data!=="string")return false;
+        if(row.delivery_frame_kind==="session"){
+          if(!view.sessions.has(row.frame_id)||view.sessions.get(row.frame_id)!==undefined)return false;
+          view.sessions.set(row.frame_id,row.data);
+        }else if(row.delivery_frame_kind==="task"){
+          if(view.task||row.frame_id!==scope.taskId||typeof row.employee!=="string")return false;
+          view.task={employee:row.employee,data:row.data};
+        }else if(row.delivery_frame_kind==="object"){
+          const key=JSON.stringify([row.object_kind,row.frame_id]);
+          if(!view.objects.has(key)||view.objects.get(key)!==undefined)return false;
+          view.objects.set(key,row.data);
+        }else return false;
+      }
+      const valid=await this.deliveryFrameReadView.run(view,verify);
+      return valid&&fence.current();
+    }finally{fence.close();}
+  }
   /** A JSON field of messages.data as text (the only dialect-specific expressions, used by lastMessage/findMessage). */
   private json(path: string) {
     assert(/^\$(\.\w+)+$/.test(path), "Invalid message field");
@@ -992,6 +1068,14 @@ export class Store {
     return (await this.all("SELECT data FROM objects WHERE kind=?", kind)).map((r) => JSON.parse(r.data));
   }
   async object<T = any>(kind: string, key: string): Promise<T | undefined> {
+    const view=this.currentDeliveryFrameReadView();
+    if(view){
+      const frameKey=JSON.stringify([kind,key]);
+      if(view.objects.has(frameKey)){
+        const data=view.objects.get(frameKey);
+        return data===undefined?undefined:JSON.parse(data);
+      }
+    }
     if (Store.CACHED_OBJECT_KINDS.has(kind) && !this.db.inTransaction) {
       const cacheKey = `${kind}\0${key}`;
       if (this.objectCache.has(cacheKey)) {
@@ -1393,6 +1477,11 @@ export class Store {
     );
   }
   async session(key: string): Promise<Session> {
+    const view=this.currentDeliveryFrameReadView();
+    if(view?.sessions.has(key)){
+      const data=view.sessions.get(key);assert(data!==undefined,"Session not found");
+      return JSON.parse(data);
+    }
     const row = await this.one("SELECT data FROM sessions WHERE id=?", key);
     assert(row, "Session not found");
     return JSON.parse(row.data);
@@ -1794,6 +1883,8 @@ export class Store {
   }
   /** One task without loading the employee's others. */
   async employeeTask(id: string): Promise<{ employee: string; task: any } | undefined> {
+    const view=this.currentDeliveryFrameReadView();
+    if(view?.taskId===id)return view.task&&{employee:view.task.employee,task:JSON.parse(view.task.data)};
     const row = await this.one("SELECT employee,data FROM employee_tasks WHERE id=?", id);
     return row && { employee: row.employee, task: JSON.parse(row.data) };
   }

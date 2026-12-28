@@ -60,3 +60,81 @@
 | 门禁及提交前复查 | 29.40 / 31.62 | 21.15 / 22.86 |
 
 配对差：正式报告 −10.67ms（32/48 更快），门禁 −8.27ms（48/48 更快），并发聊天 −0.01ms（24/48 更快），原文连续读取 +0.72ms（22/48 更快）。只确认核验关键路径和正式报告中位改善；普通聊天未见可重复的劣化或提速，尾延迟与原文读取仍无普遍改善证据。最终候选仍比无验收性能下界多 13.90ms；并不是整体目标已经达标。MySQL 和真实付费模型未测试。
+
+## 第三阶段（候选，HOLD）：冻结清单取材去重，不以缩短锁外时间冒充聊天改善
+
+从阶段二真实分支取材重测：冻结前曾每条凭据在全部同帧消息中寻找原始发起/返回，然后重复读取持久会话、清理代际、作者和返回。现为已在内存、经当前任务选择的每个来源建立一次精确索引；重复 ID（包括一条助手消息内重复及已排除的结果）依然歧义。普通来源按原优先级、可展示窗口和必需/报告锚点，有界 32 个绑定/最多 64 个原始行取一致快照，无额外全历史数据库读取。一个共同作者批次的摘要只在当前快照内生成一次。缺 author 的可选观测可留但不授原文、不满足必要证据；缺返回不能形成观测。归档仍单独验证，原始数据、冻结清单及最终签名不改，提交时仍独立查实时状态。
+
+| 24 对暖机后 | 阶段二 | 阶段三候选 |
+|---|---:|---:|
+| 8 文件/2 POST，任务处理中位 / P95 | 45.65 / 48.94ms | 42.17 / 47.90ms |
+| 门禁及重查中位 / P95 | 13.17 / 15.10ms | 10.06 / 11.14ms |
+| SQL | 480 | 449 |
+| 正式回执 | 8 | 8 |
+| 6096 条持久同帧消息、48 回执，仅冻结及其独立重检（中位/P95） | 35.73 / 41.38ms | 7.08 / 13.06ms |
+| 该大样本 SQL | 202 | 12 |
+
+无宿主验收仅为此轮性能下界：32.13/35.26ms，0 证据，不能交付等价成果。候选仍多 10.04ms 中位。真实同一持久来源数据对照 12 变体，9 份完整 manifest 和签名逐字一致、3 份同样拒绝（包含负面/缺失、重复、归档、多来源与清理）。取消、冻结后更改回执、48 展示窗口和两阶段前已有测试保留。
+
+### 真实交互阻塞（为什么本轮先 HOLD）
+
+H3 24 对随机轮换、预先 GC、真实消息确认事件及 8 个授权原文：正式版本读取中位/P95 82.39/108.72→70.09/93.44ms；并发聊天可见 20.71/30.24→24.26/34.47ms，配对中位 +1.89ms（仅 6/24 快）。追加 48 对用真实数据库事务时序测量，仍确认并发聊天变慢：
+
+| 指标（中位 / P95） | 阶段二 | 阶段三候选 |
+|---|---:|---:|
+| 门禁及重检 | 21.29 / 22.71ms | 15.76 / 18.67ms |
+| 正式版本读取 | 79.13 / 94.53ms | 78.16 / 93.59ms |
+| 首条聊天可见 | 32.86 / 50.20ms | 31.82 / 46.28ms |
+| 工作中聊天可见 | 19.82 / 42.91ms | 24.99 / 45.87ms |
+| 工作中聊天发出至模型请求到达 | 17.73 / 40.48ms | 21.20 / 32.78ms |
+| 工作事务与聊天窗口重叠 | 0.00 / 11.11ms | 8.62 / 25.16ms |
+| 前台事务排队等待 | 0.88 / 5.31ms | 6.59 / 24.32ms |
+
+窗内无观测 GC；并发聊天配对中位差 +4.69ms（只有 8/48 快）。阶段三的冻结在锁外更快，导致已有的全局写事务更早与聊天相撞。两版碰撞的最终完成事务均约 38 条 SQL、8–12ms：同一实时会话、退役代际、员工与任务记录重复读取，随后原子保存正式版本。不能以 sleep 或调整测试时点掩盖；也不能提前用已冻结的证据冒充最终权限核验。
+
+此候选仅冻结备查，未作为通过交互验收。后续要让最终原子发布事务短而安全：预先做可证等价的纯计算，必要的实时权限、版本、帧、退役、取消和重复提交防护仍在提交临界区；同一次事务的一致点读应避免重复取材，而非减少证据/权限判断。MySQL 与真实商业模型未测。
+
+## 第四阶段（候选，仍 HOLD）：最后一次实时核验缩短事务取材
+
+交互重叠的完成事务不是外部审核模型或构图。逐条 SQL 跟踪显示同一现有 writer 原子事务约 38 条 SQL、8–12ms；多处独立守卫重复读取相同会话、退役代际、员工配置与任务记录。不能把这些读取提前到事务外当作最终授权。
+
+限定在已开启的 writer 事务里、仅这一次 `receiptScopeCurrent`，把明确依赖的 root/child session、当前 task、employee、retirement cut、task brief 按确切主键一次读取。一致读视图只供这些特定 getter，返回独立解析值；原授权、任务/帧/版本、引用、归档字节、取消等判断仍运行，未知键仍走原读取。不存在通用 SQL 缓存，也不跨调用或事务。读围栏仅在本功能启用；任何写、嵌套保存点/回滚使它失效且本核验不能成功。闭合后原子发布写照常，重复提交仍按真实任务状态拒绝第二次完成。实际 SQLite 前台写排队、真实 worker 取消/退役/所有者变更及同版本竞争均有负控。
+
+在排除同机其他测试的独占窗口，使用各 48 对随机 AB/BA、本地模型固定 HTTP 回放、真实 H3 消息/确认事件、正式版本及 8 个授权原文；窗内无观察 GC。与第三阶段候选配对：
+
+| 指标（中位 / P95） | 第三阶段 | 第四阶段组合 |
+|---|---:|---:|
+| 正式版本读取 | 92.49 / 122.38ms | 84.38 / 121.43ms |
+| 并发聊天可见 | 29.50 / 41.32ms | 26.60 / 41.65ms |
+| 前台写等待 | 7.48 / 10.31ms | 5.79 / 10.27ms |
+
+前台等待配对 −1.62ms（39/48 改善），聊天配对 −2.16ms（31/48 改善）。但与已发布的阶段二配对，同样真实路径：
+
+| 指标（中位 / P95） | 阶段二 | 第四阶段组合 |
+|---|---:|---:|
+| 正式版本读取 | 83.78 / 117.04ms | 78.04 / 98.37ms |
+| 并发聊天可见 | 20.48 / 62.86ms | 25.85 / 42.10ms |
+| 前台写等待 | 0.88 / 10.55ms | 5.89 / 15.92ms |
+
+配对并发聊天 +3.16ms（仅15/48更快）、前台等待仍有增加。虽然多项冻结效率和正式报告速度收益真实，仍不能解除 HOLD；没有将有利 P95 或平均值覆盖这项退化。保留同机并行回归干扰的第一轮记录但不以其作结论。
+
+下一步不是延时让时序好看，而是单独验证前台即时局部持久化/派单的有界优先入场：已经进入的原子事务不可抢占，不等待模型，后台候选只对当时已发生的短前台需求让一次进入权， FIFO、资源限额、取消和释放确保后台不饥饿。必须用真实持续前台消息及多个后台发布同时验证，不能通过丢报告、推迟核验或放宽授权来取得聊天速度。
+
+## Phase 5 (candidate, isolated branch): foreground local admission
+
+After the actual phase-2 comparison, preserve the phase-3 receipt index and phase-4 transaction-scoped read view, but give already-arrived, authorized DM local writes a bounded chance before a verified background publication opens its writer transaction. This is not a new task/agent scheduler: current sessions are workers. It never preempts an active writer, never waits for a foreground model or tool, and never changes formal evidence/authority. Four short local leases globally, one per DM, fixed blockers at each FIFO publication ticket, no renewal on flood, abort/close release, bounded ticket backlog and expiry only as a recovery guard. Formal live scope, delivery frame, cancellation and ownership are still checked in the original transaction. The policy is process-local; it does not claim to schedule distributed writers.
+
+Original Windows H3/SQLite fixed local HTTP/SSE 49 paired rounds (discarded warmup; same 2 dispatch + 2 worker + 1 concurrent message model POSTs), actual phase-2 code mirrored for delivery verification, admission disabled for the phase-2 control. Real authenticated message / streamed delta / official exact publication / eight raw source reads; median / P95 in ms:
+
+| Measure | Actual phase 2 | Combined candidate |
+|---|---:|---:|
+| first acknowledgement event | 33.47 / 50.43 | 33.02 / 45.65 |
+| concurrent first text delta | 18.46 / 42.52 | 17.02 / 40.50 |
+| concurrent durable message | 19.75 / 45.35 | 21.86 / 42.73 |
+| exact formal version GET | 82.22 / 108.08 | 78.32 / 100.22 |
+| all 8 exact original source GETs | 126.56 / 161.65 | 133.06 / 173.96 |
+| delivery gate | 21.85 / 23.05 | 14.33 / 15.67 |
+
+Concurrent first text delta paired -1.45 ms (39/48 faster); durable reply +1.79 ms (12/48 faster); formal version -6.40 ms (29/48 faster). First acknowledgement HTTP median/P95 14.09/22.49 -> 14.67/23.38; writer wait 0.90/6.71 -> 4.38/5.54; publication admission wait 0 -> 1.54/18.14. Persisted reply median and original source retrieval tail are regressions, not a general speed victory. The no-validation lower bound is not quality-equivalent. Actual source coverage remains eight; wrong refs and unauthorized source read 404. Dedicated H3 scenario: authorized owner/member each use separate private DM while three background publications reach admission; two complete exactly once before either remote model is released, one canceled, four additional foreground messages are accepted, revoked member cannot submit. Unit tests exercise FIFO, fixed blockers, cap, writer non-preemption, abort, failure expiry, close/restart. No commercial model, MySQL, distributed writer scheduling, deployment or production benchmark. This phase is a candidate for independent review; further source-read optimization is needed.
+
+Final local checks: TypeScript passed. Expanded neighboring run: 207 tests, 152 pass and 55 failures. Of these, the original 24 have identical assertion/expected/actual to the original base. The additional 31 were reproduced on actual phase-2 commit 0fa4aa13 using the same Windows dependencies and failing-scenario selection: 10 identical detailed errors, 20 same EBUSY (errno -4082) unlink errors during temporary SQLite cleanup (which temporary DB/SHM file was locked varied), and one enclosing subtest group failed in both. No candidate-exclusive failing scenario was identified in this finite run. Logs, not an all-green claim. All dedicated foreground/admission and frame/permission checks passed.

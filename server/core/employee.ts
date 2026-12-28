@@ -6462,6 +6462,10 @@ export class Employee {
           ...(a.tellUser === true ? { tellUserSkipped: "进度已更新到任务。可独立使用的阶段成果用 stepOutput，问题或审批走相应请求。" } : {}) };
       };
       // C3.1: single-task progress without chainTitle uses targeted updateTask (no full-history load or drain()).
+      // A staged background report with host proposal waits only for already
+      // active short foreground local preparation before its atomic commit.
+      if(action==="complete"&&stagedComplete&&hostDelivery&&execOpts?.hostDeliveryGate)
+        await execOpts.hostDeliveryGate.awaitPublicationAdmission();
       const value = action === "progress" && a.chainTitle === undefined && !a.association
         ? await this.updateTask(
             caller,

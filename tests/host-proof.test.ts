@@ -728,3 +728,105 @@ test("current exact source checks remain bounded and cover the final batch, incl
     await store.transaction(async()=>assert.equal(await hostProofCurrent(store,proof,task,new Redactor(),signal),false));
   }finally{await store.close();}
 });
+
+test("freezing many exact same-source call pairs uses one bounded snapshot plus the independent live recheck",async()=>{
+  const store=await Store.open(":memory:");
+  try {
+    const {root,task}=await fixture(store),proofs:Proof[]=[];
+    const calls=Array.from({length:12},(_,i)=>({id:"source-"+i,name:"read",arguments:{path:"/fixture/source-"+i}}));
+    await store.append(root.id,{role:"assistant",calls});
+    for(const c of calls){const row=await store.append(root.id,{role:"tool",callId:c.id,name:c.name,text:"observed "+c.id});
+      proofs.push({ref:"main#"+row.seq,tool:c.name,ok:true,result:row.text!});}
+    const all=store.all.bind(store),one=store.message.bind(store);let point=0;const snapshots:unknown[][]=[];
+    store.message=async(...args)=>{point++;return one(...args);};
+    store.all=(sql,...params)=>{if(sql.includes("FROM messages WHERE session=? AND seq IN ("))snapshots.push(params);return all(sql,...params);};
+    const result=await build(store,root,task,proofs);assert.ok(result);
+    assert.equal(result.sources.length,12);assert(result.sources.every(x=>x.rawReadable));
+    assert.equal(point,0,"freeze must not separately re-read any exact known call or receipt");
+    assert.equal(snapshots.length,2,"initial freeze and independent live recheck, not one query per proof");
+    const requested=[...new Set(result.sources.flatMap(b=>[b.authorSeq,b.seq]))].sort((a,b)=>Number(a)-Number(b));
+    for(const snapshot of snapshots)assert.deepEqual(snapshot.filter(v=>typeof v==="number").sort((a,b)=>Number(a)-Number(b)),requested);
+  }finally{await store.close();}
+});
+test("freeze retains optional observations with missing original authors but never grants raw access or required proof",async()=>{
+  const store=await Store.open(":memory:");
+  try {
+    const {root,task}=await fixture(store);
+    const gone=await record(store,root,"receipt still exists","gone-author"),good=await record(store,root,"actual independent source","good");
+    const missing=await record(store,root,"missing return","gone-return");
+    const prior=await store.messages(root.id),author=prior.find(m=>m.role==="assistant"&&m.calls?.some(c=>c.id==="gone-author"))!;
+    await store.run("DELETE FROM messages WHERE session=? AND seq=?",root.id,author.seq);
+    await store.run("DELETE FROM messages WHERE session=? AND seq=?",root.id,missing.row.seq);
+    const input={disposition:"host_checked" as const,bodyDigest:partialDigest(body),sources:[{session:root,rows:prior,after:0}],proofs:[gone.proof,good.proof,missing.proof]};
+    const result=await buildHostProofSummary(store,root,task,input,new Redactor(),signal);
+    assert.ok(result);assert.equal(result.sources.length,2);
+    const bad=result.sources.find(s=>s.canonical===gone.proof.ref);assert(bad&&!bad.rawReadable&&bad.authorSeq===undefined);
+    assert(result.sources.find(s=>s.canonical===good.proof.ref)?.rawReadable);
+    const counts=emptyHostRequirementCounts();counts.condition_met=1;
+    const req:HostRequirementSummary={scope:"closed",requiredCount:1,counts,revision:0,digest:partialDigest("requirement"),
+      facts:[{id:"item",label:"Fixture fixed item",state:"condition_met",requirementId:"item"}]};
+    for(const ref of [gone.proof.ref,missing.proof.ref])
+      assert.equal(await buildHostProofSummary(store,root,task,{...input,requirements:req,requirementEvidence:{item:[ref]}},new Redactor(),signal),undefined);
+    assert.ok(await buildHostProofSummary(store,root,task,{...input,requirements:req,requirementEvidence:{item:[good.proof.ref]}},new Redactor(),signal));
+  }finally{await store.close();}
+});
+test("duplicate issued calls or returns remain ambiguous after indexing, even if a duplicate return is excluded",async()=>{
+  const store=await Store.open(":memory:");
+  try{
+    const {root,task}=await fixture(store);
+    const calls=[
+      {id:"duplicate-author",name:"read",arguments:{path:"/fixture/a"}},
+      {id:"duplicate-return",name:"read",arguments:{path:"/fixture/b"}},
+      {id:"duplicate-in-batch",name:"read",arguments:{path:"/fixture/c"}}
+    ];
+    await store.append(root.id,{role:"assistant",calls:[...calls,calls[2]!]});
+    await store.append(root.id,{role:"assistant",calls:[calls[0]!]});
+    const proofs:Proof[]=[];
+    for(const c of calls){const row=await store.append(root.id,{role:"tool",callId:c.id,name:c.name,text:"ordinary observation "+c.id});
+      proofs.push({ref:"main#"+row.seq,tool:c.name,ok:true,result:row.text!});}
+    await store.append(root.id,{role:"tool",callId:"duplicate-return",name:"read",text:"hidden duplicate",historicalRead:true} as Message);
+    const result=await build(store,root,task,proofs);assert.ok(result);
+    assert.equal(result.sources.length,3);assert(result.sources.every(b=>!b.rawReadable&&b.authorSeq===undefined));
+    const counts=emptyHostRequirementCounts();counts.condition_met=1;
+    const req:HostRequirementSummary={scope:"closed",requiredCount:1,counts,revision:0,digest:partialDigest("requirement"),
+      facts:[{id:"item",label:"Fixture fixed item",state:"condition_met",requirementId:"item"}]};
+    for(const p of proofs)assert.equal(await build(store,root,task,proofs,{requirements:req,requirementEvidence:{item:[p.ref]}}),undefined);
+  }finally{await store.close();}
+});
+
+
+test("freeze snapshot is bounded by the visible window, not by the total causal history",async()=>{
+  const store=await Store.open(":memory:");
+  try {
+    const {root,task}=await fixture(store),proofs:Proof[]=[];
+    for(let i=0;i<60;i++){const r=await record(store,root,"bounded source "+i,"bound-"+i);proofs.push(r.proof);}
+    const all=store.all.bind(store),groups:number[][]=[];
+    store.all=(sql,...params)=>{if(sql.includes("FROM messages WHERE session=? AND seq IN ("))groups.push(params.filter((v):v is number=>typeof v==="number"));return all(sql,...params);};
+    const result=await build(store,root,task,proofs);assert.ok(result);
+    assert.equal(result.acceptance.facts.length,48);assert.equal(result.causalTotal,60);
+    assert.equal(result.acceptance.omittedCount,12);
+    assert.deepEqual(groups.map(x=>x.length),[64,32,64,32]);
+    const retained=proofs.slice(0,48).map(p=>Number(p.ref.slice(5)));
+    for(const group of groups)assert(group.every(seq=>retained.includes(seq)||retained.includes(seq+1)));
+  }finally{await store.close();}
+});
+test("a cancelled freeze or a changed row at its independent final recheck cannot publish the snapshot",async()=>{
+  const store=await Store.open(":memory:");
+  try {
+    const {root,task}=await fixture(store),rec=await record(store,root,"original","changing");
+    const input={disposition:"host_checked" as const,bodyDigest:partialDigest(body),sources:[{session:root,rows:await store.messages(root.id),after:0}],proofs:[rec.proof]};
+    const all=store.all.bind(store),controller=new AbortController();
+    store.all=async(sql,...params)=>{const rows=await all(sql,...params);if(sql.includes("snapshot_kind"))controller.abort();return rows;};
+    await assert.rejects(()=>buildHostProofSummary(store,root,task,input,new Redactor(),controller.signal),{name:"AbortError"});
+    let loads=0;
+    store.all=async(sql,...params)=>{
+      // A mutation after freeze, before the independent verification, must
+      // not be hidden by reuse of the frozen source snapshot.
+      if(sql.includes("snapshot_kind")&&++loads===2)
+        await store.run("DELETE FROM messages WHERE session=? AND seq=?",root.id,rec.row.seq);
+      return all(sql,...params);
+    };
+    assert.equal(await buildHostProofSummary(store,root,task,input,new Redactor(),signal),undefined);
+    assert.equal(loads,2);
+  }finally{await store.close();}
+});

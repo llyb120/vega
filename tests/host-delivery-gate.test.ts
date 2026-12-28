@@ -1256,3 +1256,106 @@ for(const [label,other,expected] of [
    }else assert.equal(d.hostReportCitationLocationMisses,1);
  }finally{await f.close();}
 });
+
+test("a real task commit performs its bounded frame read once while a foreground write is queued",{timeout:30000},async t=>{
+  const f=await fixture();
+  const {HostDeliveryGate}=await import("../server/core/host-delivery-gate");
+  const {outsideTransaction}=await import("../server/core/db");
+  let modelCalls=0,guardDepth=0,guards=0,frameReads=0,entered=false;
+  const points=new Map<string,number>();
+  const pending:{value?:Promise<unknown>}={};
+  try{
+    const path=join(f.cwd,"current-source.txt");await writeFile(path,"Actual fixture observation.");
+    f.engine.providers.chat=async()=>++modelCalls===1?call("observe","read",{path}):call("finish","task_complete",{summary:"Current source observed.",evidence:"Read current fixture.",deliverableRefs:[]});
+    const origAll=f.store.all.bind(f.store),origOne=f.store.one.bind(f.store);
+    t.mock.method(f.store,"all",(sql:string,...params:unknown[])=>{
+      if(guardDepth&&sql.includes("delivery_frame_kind"))frameReads++;
+      return origAll(sql,...params);
+    });
+    t.mock.method(f.store,"one",(sql:string,...params:unknown[])=>{
+      if(guardDepth&&(sql==="SELECT data FROM sessions WHERE id=?"||
+          sql==="SELECT employee,data FROM employee_tasks WHERE id=?"||
+          sql==="SELECT data FROM objects WHERE kind=? AND id=?"&&["employee","retired-session-context","retired-task-history","task_brief"].includes(String(params[0])))){
+        const key=JSON.stringify([sql,...params]);points.set(key,(points.get(key)||0)+1);
+      }
+      return origOne(sql,...params);
+    });
+    const check=HostDeliveryGate.prototype.check;
+    t.mock.method(HostDeliveryGate.prototype,"check",async function(this:InstanceType<typeof HostDeliveryGate>,...args:Parameters<typeof check>){
+      const verdict=await check.apply(this,args),current=verdict.receiptScopeCurrent;
+      if(current)verdict.receiptScopeCurrent=async()=>{
+        if(!f.store.db.inTransaction)return current();
+        guards++;guardDepth++;
+        // A real independent DB writer is queued during the final live check.
+        // No artificial wait is introduced in the worker.
+        if(!pending.value)pending.value=outsideTransaction(()=>f.store.transaction(async()=>{
+          entered=true;await f.store.save("fixture-chat","foreground",{accepted:true});
+        }));
+        try{const result=await current();assert.equal(entered,false);return result;}
+        finally{guardDepth--;}
+      };
+      return verdict;
+    });
+    const job=await f.add("Read current fixture and report");
+    const done=await f.run(job.id);assert.equal(done.status,"done",done.waiting||done.result);
+    assert.equal(modelCalls,2);assert.equal(guards,1);
+    await pending.value;assert.equal(entered,true);assert.deepEqual(await f.store.object("fixture-chat","foreground"),{accepted:true});
+    assert.equal(frameReads,1,"live frame read must be one bounded current statement inside the existing commit");
+    assert.equal([...points.values()].some(n=>n>1),false,"same exact scope points repeatedly hold the foreground writer");
+  }finally{await pending.value;await f.close();}
+});
+
+
+test("the actual final receipt guard rejects retirement/owner mutation and cancellation around its frame read",{timeout:30000},async t=>{
+  const f=await fixture(),{HostDeliveryGate}=await import("../server/core/host-delivery-gate");
+  const {Redactor}=await import("../server/core/util");
+  let rounds=0,negativeChecks=0,armed:"retire"|"cancel"|undefined,controller:AbortController|undefined,sessionId:string|undefined;
+  const rollback=new Error("negative fixture only");
+  try{
+    const path=join(f.cwd,"actual-source.txt");await writeFile(path,"Fixed source.");
+    f.engine.providers.chat=async()=>++rounds===1?call("observe","read",{path}):call("finish","task_complete",{summary:"Read actual source.",evidence:"Fixed source.",deliverableRefs:[]});
+    const all=f.store.all.bind(f.store);
+    t.mock.method(f.store,"all",async(sql:string,...params:unknown[])=>{
+      const rows=await all(sql,...params);
+      if(sql.includes("delivery_frame_kind")){
+        if(armed==="retire"){
+          armed=undefined;
+          // Change the live frame after the real SQL read, before returning
+          // its old data to the feature read view.
+          await f.store.save("retired-session-context",sessionId!,{generation:"new-retirement",whole:true,ids:[],sources:[]});
+        }else if(armed==="cancel"){armed=undefined;controller!.abort();}
+      }
+      return rows;
+    });
+    const check=HostDeliveryGate.prototype.check;
+    t.mock.method(HostDeliveryGate.prototype,"check",async function(this:InstanceType<typeof HostDeliveryGate>,...args:Parameters<typeof check>){
+      const verdict=await check.apply(this,args),current=verdict.receiptScopeCurrent;
+      if(!current||!("hostChecked" in verdict))return verdict;
+      sessionId=args[0].workSession!;
+      const root=await f.store.session(sessionId!);
+      await assert.rejects(()=>f.store.transaction(async()=>{
+        armed="retire";assert.equal(await current(),false);assert.equal(armed,undefined);negativeChecks++;
+        throw rollback;
+      }),err=>err===rollback);
+      await assert.rejects(()=>f.store.transaction(async()=>{
+        await f.store.saveSession({...root,ownerId:"unrelated"});
+        assert.equal(await current(),false);negativeChecks++;
+        throw rollback;
+      }),err=>err===rollback);
+      controller=new AbortController();
+      const cancelGate=new HostDeliveryGate(f.store,root,controller.signal,new Redactor());
+      const cancelVerdict=await check.apply(cancelGate,args);assert("hostChecked" in cancelVerdict);
+      await assert.rejects(()=>f.store.transaction(async()=>{
+        armed="cancel";return cancelVerdict.receiptScopeCurrent!();
+      }),{name:"AbortError"});
+      assert.equal(armed,undefined);negativeChecks++;
+      // The injected changes were rolled back; regular final delivery now
+      // performs its own new live verification, not any of the earlier views.
+      return verdict;
+    });
+    const job=await f.add("Read source and report");
+    const done=await f.run(job.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(rounds,2);
+    assert.equal(negativeChecks,3);assert.equal(done.deliveryVersions?.length,1);
+    assert.equal(done.hostAcceptance?.kind,"host_checked");
+  }finally{armed=undefined;await f.close();}
+});

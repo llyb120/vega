@@ -6,7 +6,7 @@ export type Dialect = "sqlite" | "mysql";
 export type Op = "all" | "run" | "exec";
 /** One connection: SQLite's worker, or a MySQL pool connection (released after its transaction). */
 export type Conn = { query(op: Op, sql: string, params: unknown[]): Promise<any>; release?(): void };
-type Tx = { db: Db; conn: Conn; open: boolean; depth: number; after: (() => void)[] };
+type Tx = { db: Db; conn: Conn; open: boolean; depth: number; mutation: number; readFences:number; after: (() => void)[] };
 type CommitScope = { tx: Tx; parent?: CommitScope; rolledBack: boolean };
 
 /** FIFO async lock. */
@@ -48,13 +48,28 @@ export abstract class Db {
   abstract close(): Promise<void>;
   private query(op: Op, sql: string, params: unknown[]) {
     const tx = current.getStore();
-    return tx?.db === this && tx.open ? tx.conn.query(op, sql, params) : this.direct(op, sql, params);
+    if(tx?.db===this&&tx.open){
+      if(tx.readFences&&(op!=="all"||!isReadOnlySql(sql)))tx.mutation++;
+      return tx.conn.query(op,sql,params);
+    }
+    return this.direct(op,sql,params);
   }
   all(sql: string, params: unknown[] = []): Promise<Row[]> { return this.query("all", sql, params); }
   async get(sql: string, params: unknown[] = []): Promise<Row | undefined> { return (await this.all(sql, params))[0]; }
   run(sql: string, params: unknown[] = []): Promise<{ changes: number; lastId: number }> { return this.query("run", sql, params); }
   exec(sql: string): Promise<void> { return this.query("exec", sql, []); }
   get inTransaction() { const tx = current.getStore(); return tx?.db === this && tx.open; }
+  /** A feature-local live-read fence, valid only in the same open transaction
+   * without any writes or nested transaction since capture. This exposes no
+   * DB data/cache and never changes scheduling or transaction isolation. */
+  transactionReadFence(): {current:()=>boolean;close:()=>void}|undefined {
+    const tx=current.getStore();if(tx?.db!==this||!tx.open)return;
+    const mutation=tx.mutation;let active=true;tx.readFences++;
+    return {
+      current:()=>active&&current.getStore()===tx&&tx.open&&tx.mutation===mutation,
+      close:()=>{if(active){active=false;tx.readFences--;}}
+    };
+  }
   /** Run fn once the outermost transaction commits (dropped on rollback), or now when there is none; never inside it. */
   afterCommit(fn: () => void) {
     const tx = current.getStore();
@@ -69,6 +84,7 @@ export abstract class Db {
   async transaction<T>(fn: () => Promise<T>): Promise<T> {
     const tx = current.getStore();
     if (tx?.db === this && tx.open) {
+      if(tx.readFences)tx.mutation++; // even a savepoint/rollback ends an earlier feature read view
       const name = "vega_" + ++tx.depth;
       await tx.conn.query("exec", "SAVEPOINT " + name, []);
       const parent = commitScope.getStore(), scope: CommitScope = { tx, parent: parent?.tx === tx ? parent : undefined, rolledBack: false };
@@ -85,7 +101,7 @@ export abstract class Db {
       } finally { tx.depth--; }
     }
     return this.writer.run(async () => {
-      const conn = await this.acquire(), next: Tx = { db: this, conn, open: true, depth: 0, after: [] };
+      const conn = await this.acquire(), next: Tx = { db: this, conn, open: true, depth: 0, mutation: 0, readFences:0, after: [] };
       let value: T;
       try {
         await conn.query("exec", this.dialect === "sqlite" ? "BEGIN IMMEDIATE" : "START TRANSACTION", []).catch(async (e) => {

@@ -2061,7 +2061,7 @@ export default defineEventHandler(async (event) => {
           clientMessageHash: a.clientMessageId ? createHash("sha256").update(JSON.stringify([a.text || "", a.images || [], a.files || [], a.quoteSeq ?? null, taskRefs?.map((r) => [r.id, r.intent || ""]) || [], topicTaskId ?? null,...(matterReply?[matterReply]:[])])).digest("hex") : undefined,
         };
         await store.markRead(user.id, session.id);
-        await engine.submitChat(session.id, message);
+        await engine.submitChat(session.id, message,undefined,true);
         return { id: session.id, ...(sleeping ? { sleeping: true } : {}) };
       }
       if (path[2] === "cancel" && method === "POST") {
@@ -3264,7 +3264,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
       await engine.submitChat(session.id, {
         role: "user", text, actorId: user.id, clientMessageId, taskTag: await currentTag(store, await employee.profile()),
         clientMessageHash: clientMessageId ? createHash("sha256").update(JSON.stringify([text, [], [], null])).digest("hex") : undefined,
-      }, clientId);
+      }, clientId,true);
       return { ok: true, ...(sleeping ? { sleeping: true } : {}) };
     }
     return { ok: true, ...await engine.groups.send(user, id, { text, clientMessageId }) };

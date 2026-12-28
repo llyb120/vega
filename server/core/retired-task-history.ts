@@ -6,7 +6,7 @@ import { TASK_BRIEF_KIND, type Message, type Session, type Store, type TaskInput
 import { id } from "./util";
 
 export const RETIRED_TASK_HISTORY = "retired-task-history";
-const RETIRED_SESSION_CONTEXT = "retired-session-context";
+export const RETIRED_SESSION_CONTEXT = "retired-session-context";
 const TASK_TOOLS = new Set(["employee_task_create", "employee_task_manage", "employee_task_inspect", "employee_task_delegate", "employee_status", "employee"]);
 export type RetiredTask = {
   id: string; employee: string; workSession?: string; deliveredThroughSeq?: number;
@@ -19,7 +19,9 @@ export function retiredContext(store: Store, session: string) {
 
 /** Internal only. Exact same-session receipt ids, frame and retirement cut
  * at one database read instant. No shared cache, write transaction or
- * expansion through history. Keep this separate from public history readers. */
+ * expansion through history. Missing requested rows stay absent; callers
+ * must validate each exact binding (optional observations may be omitted).
+ * Keep this separate from public history readers. */
 export async function currentReceiptSnapshot(store:Store,session:string,seqs:readonly number[]) {
   const unique=[...new Set(seqs)];
   if(!unique.length||unique.length>64||unique.some(seq=>!Number.isSafeInteger(seq)||seq<1))return;
@@ -40,7 +42,7 @@ export async function currentReceiptSnapshot(store:Store,session:string,seqs:rea
       rows.set(seq,{...JSON.parse(r.data),seq});
     }else return;
   }
-  if(!source||source.id!==session||rows.size!==unique.length)return;
+  if(!source||source.id!==session)return;
   return {source,cut,rows};
 }
 export function deliveryOwnerBinding(token: string | undefined) {

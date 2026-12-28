@@ -518,16 +518,35 @@ export function validHostProofSummary(p:HostProofSummaryV1|undefined):p is HostP
     DIGEST.test(p.bodyDigest)&&p.acceptance.digest===proofSignature(p)&&Array.isArray(p.sources);
 }
 
-async function exactAuthor(store:Store,source:Session,rows:readonly Readonly<Message>[],row:Readonly<Message>) {
-  if(row.role!=="tool"||!row.callId||!row.seq)return;
-  const authored=rows.filter(m=>!excluded(m)&&m.role==="assistant"&&!m.error&&m.calls?.some(c=>c.id===row.callId));
-  if(authored.length!==1)return;
-  const issue=authored[0]!, call=issue.calls?.filter(c=>c.id===row.callId);
-  if(!issue.seq||issue.seq>=row.seq||call?.length!==1||call[0]!.name!==row.name||
-      runDigest(source,issue.seq)!==runDigest(source,row.seq)||rows.filter(m=>m.role==="tool"&&m.callId===row.callId).length!==1)return;
-  const saved=await store.message(source.id,issue.seq);
-  const authorDigest=partialDigest([issue.seq,issue.at,issue.calls]);
-  if(!saved||saved.role!=="assistant"||saved.error||excluded(saved)||partialDigest([saved.seq,saved.at,saved.calls])!==authorDigest)return;
+/** Index only the source rows already supplied by this delivery frame.
+ * A call ID is ambiguous if it is authored twice (even in one message),
+ * or a tool result is repeated (including an excluded/retired result).
+ * Neither a duplicate nor an excluded author can create raw access. */
+function freezeSourceIndex(rows:readonly Readonly<Message>[]) {
+  const bySeq=new Map<number,Readonly<Message>>(),authors=new Map<string,{row:Readonly<Message>;name:string}|undefined>();
+  const returns=new Map<string,number>();
+  for(const m of rows){
+    // Match the original first exact row selection, even for malformed
+    // duplicate seqs. Persisted bytes must still match that selected row.
+    if(m.seq!==undefined&&!bySeq.has(m.seq))bySeq.set(m.seq,m);
+    if(m.role==="tool"&&m.callId)returns.set(m.callId,(returns.get(m.callId)||0)+1);
+    if(m.role!=="assistant"||m.error||excluded(m))continue;
+    for(const c of m.calls||[])if(c.id)
+      authors.set(c.id,authors.has(c.id)?undefined:{row:m,name:c.name});
+  }
+  return {bySeq,authors,returns};
+}
+function freezeAuthorCandidate(index:ReturnType<typeof freezeSourceIndex>,row:Readonly<Message>) {
+  if(row.role!=="tool"||!row.callId||!row.seq||index.returns.get(row.callId)!==1)return;
+  const issue=index.authors.get(row.callId);
+  if(!issue||!Number.isSafeInteger(issue.row.seq)||issue.row.seq!<1||issue.row.seq!>=row.seq||issue.name!==row.name)return;
+  return issue.row;
+}
+function exactFreezeAuthor(source:Session,row:Readonly<Message>,issue:Readonly<Message>|undefined,saved:Message|undefined,digestAuthor:(m:Readonly<Message>)=>string) {
+  if(!issue?.seq||!saved||saved.role!=="assistant"||saved.error||excluded(saved)||
+      runDigest(source,issue.seq)!==runDigest(source,row.seq!))return;
+  const authorDigest=digestAuthor(issue);
+  if(digestAuthor(saved)!==authorDigest)return;
   return {authorSeq:issue.seq,authorDigest};
 }
 
@@ -539,6 +558,9 @@ async function archiveIdentity(store:Store,source:Session,row:Readonly<Message>,
     if(!arch)return {availability:"archive_unavailable" as const,sourceHash:row.reviewEvidence.digest};
     return {availability:arch.partial?"captured_partial" as const:"captured" as const,sourceHash:arch.digest,archiveManifestHash:arch.manifestHash};
   }
+  return inlineIdentity(row);
+}
+function inlineIdentity(row:Readonly<Message>):Pick<SourceBinding,"availability"|"sourceHash"|"archiveManifestHash"> {
   const raw=row.text||"";
   return {availability:containsSensitiveEnvelope(raw)?"sensitive_omitted" as const:isLegacyEvidencePreview(raw)?"preview_only" as const:"inline" as const,sourceHash:hash(raw)};
 }
@@ -693,50 +715,92 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   // Preserve priority of actual counterevidence. Additional report links
   // may be retained beyond the ordinary window, never displace failures.
   const ordered=originalOrder.slice().sort((a,b)=>Number(required.has(b.ref))-Number(required.has(a.ref))||Number(a.ok)-Number(b.ok)||Number(reported.has(b.ref))-Number(reported.has(a.ref)));
-  for(const p of ordered){
-    signal.throwIfAborted();
-    // Only the bounded display projection plus all required anchors need
-    // store I/O. Full source history remains durable and is not recirculated.
-    if(observationFacts.length>=FACT_LIMIT&&!required.has(p.ref)&&!reported.has(p.ref)){omittedObservations++;continue;}
+  const indices=new Map<string,ReturnType<typeof freezeSourceIndex>>();
+  const resolve=(p:Proof)=>{
     const m=/^(.+)#([1-9]\d*)$/.exec(p.ref);
-    if(!m)continue;
-    const s=sourceMap.get(m[1]!);if(!s)continue;
-    const seq=Number(m[2]), floor=Math.max(s.after,s.session.checkpointSeq||0,s.session.id===root.id?(task.cycleBoundarySeq||0):0);
-    if(!Number.isSafeInteger(seq)||seq<=floor)continue;
-    const row=s.rows.find(r=>r.seq===seq);
-    if(!row||excluded(row)||row.role!=="tool"&&!(row.role==="user"&&row.backgroundJobs?.length))continue;
-    const saved=await store.message(s.session.id,seq);
-    if(!saved)continue;
-    const observedDigest=rowDigest(row);
-    if(rowDigest(saved)!==observedDigest)continue;
-    const source=await store.session(s.session.id).catch(()=>undefined),sourceCut=await retiredContext(store,s.session.id);
-    if(!source||currentScope(source)!==currentScope(s.session)||sourceCut?.whole||sourceCut?.generation!==s.retirement)continue;
-    const author=await exactAuthor(store,source,s.rows,row);
-    const negative=isCounterEvidenceReceipt(row)||p.navigationError!==undefined;
-    // A host-returned error may be linked, never promoted by a matching string.
-    if(required.has(p.ref)&&(!p.ok||negative||row.role==="tool"&&!author))return;
-    const identity=await archiveIdentity(store,source,row,signal);
-    const labelTool=row.name&&/^[a-z][a-z0-9_]{0,48}$/.test(row.name)?row.name:row.backgroundJobs?.length?"后台进程":"工具";
-    const causal=causalByRef.get(p.ref);
-    const state=negative?"failed":row.commandReceipt?.running?"pending":p.ok&&(!causal||causal.state==="observed_at"||causal.state==="invalidated")?"observed":"unknown";
-    const proofRef="pr-"+partialDigest([scopeDigest,root.id,p.ref,observedDigest,identity.sourceHash,identity.archiveManifestHash]);
-    const rawReadable=!!(author&&row.name&&eligibleRawTool(row.name)&&row.text&&usable(identity.availability)&&
-      !containsSensitiveEnvelope(row.text)&&redact.text(row.text)===row.text);
-    const binding:SourceBinding={session:source.id,seq,canonical:p.ref,proofRef,scope:stableScope(source),currentScope:currentScope(source),
-      generation:sourceCut?.generation,rowDigest:observedDigest,runDigest:runDigest(source,seq),...identity,negative,required:required.has(p.ref),rawReadable,...author,
-      ...(!required.has(p.ref)&&reported.has(p.ref)&&!originalWindow.has(p.ref)&&{reportOnly:true as const}),
-      ...(causal&&{causal:{state:causal.state,kind:causal.kind,rowHash:causal.rowHash,relation:causal.relation,after:causal.after,invalidatedBy:causal.invalidatedBy,tool:causalTool(causal.tool),...(processResult(causal)&&{processResult:processResult(causal)})}})};
-    bindings.set(p.ref,binding);
-    let detail=state==="failed"?"失败或未完成":state==="pending"?"仍在运行":state==="observed"?"已记录实际回执":"结果尚未确定";
-    if(Number.isInteger(row.commandReceipt?.exit))detail="进程退出码 "+row.commandReceipt!.exit+(state==="failed"?"（失败）":"（仅证明退出状态）");
-    else if(causal?.state==="invalidated")detail="曾观测到；后续状态可能变化，不能证明最终状态";
-    else if(state==="observed"&&causal?.relation==="read_after_write")detail="局部写入后的同路径读取（不证明最终内容）";
-    else if(state==="observed"&&causal?.relation==="same_tab_observed_later")detail="同一已绑定标签页的后续观察（不证明原因）";
-    else if(state==="observed"&&causal?.relation==="job_completed")detail="对应后台进程实际结束";
-    else if(p.pinnedGit&&p.ok&&row.commandReceipt?.git?.commit===p.pinnedGit.commit&&row.commandReceipt.git.tree===p.pinnedGit.tree)
-      detail="观察到指定本地 Git 对象（不证明合并或部署）";
-    observationFacts.push({id:safeId("observation:"+p.ref),label:safeLabel(labelTool+" · "+detail,redact),state,
-      availability:identity.availability,...(rawReadable&&{proofRef})});
+    if(!m)return;
+    const s=sourceMap.get(m[1]!);if(!s)return;
+    const seq=Number(m[2]),floor=Math.max(s.after,s.session.checkpointSeq||0,s.session.id===root.id?(task.cycleBoundarySeq||0):0);
+    if(!Number.isSafeInteger(seq)||seq<=floor)return;
+    let index=indices.get(s.session.id);
+    if(!index){index=freezeSourceIndex(s.rows);indices.set(s.session.id,index);}
+    const row=index.bySeq.get(seq);
+    if(!row||excluded(row)||row.role!=="tool"&&!(row.role==="user"&&row.backgroundJobs?.length))return;
+    return {p,s,seq,row,issue:freezeAuthorCandidate(index,row)};
+  };
+  const important=(p:Proof)=>required.has(p.ref)||reported.has(p.ref);
+  for(let cursor=0;cursor<ordered.length;){
+    const p=ordered[cursor++]!;
+    signal.throwIfAborted();
+    // Only the bounded display projection plus all required/report anchors
+    // need store I/O. Preserve priority and omissions of the existing loop.
+    if(observationFacts.length>=FACT_LIMIT&&!important(p)){omittedObservations++;continue;}
+    const first=resolve(p);if(!first)continue;
+    const batch=[first];
+    // Do not preload beyond the display window just because references exist.
+    // Conservative headroom counts even a not-yet-validated observation;
+    // later invalid rows yield space to further candidates in the main loop.
+    // Archived evidence keeps its original per-binding byte checks and order.
+    if(!first.row.reviewEvidence)while(cursor<ordered.length&&batch.length<32){
+      const next=ordered[cursor]!;
+      if(observationFacts.length+batch.length>=FACT_LIMIT&&!important(next))break;
+      const prefix=first.s.session.id===root.id?"main":first.s.session.id;
+      if(next.ref.slice(0,next.ref.lastIndexOf("#"))!==prefix)break;
+      const candidate=resolve(next);
+      if(!candidate){cursor++;continue;}
+      if(candidate.s!==first.s||candidate.row.reviewEvidence)break;
+      batch.push(candidate);cursor++;
+    }
+    const snapshot=await currentReceiptSnapshot(store,first.s.session.id,batch.flatMap(c=>c.issue?.seq?[c.seq,c.issue.seq]:[c.seq]));
+    signal.throwIfAborted();
+    if(!snapshot)continue;
+    const {source,cut:sourceCut,rows}=snapshot,liveScope=currentScope(source);
+    if(liveScope!==currentScope(first.s.session)||sourceCut?.whole||sourceCut?.generation!==first.s.retirement)continue;
+    const liveStableScope=stableScope(source);
+    // Several receipts can refer to the same assistant call batch. Digest
+    // that exact immutable row once per snapshot, never by seq alone and
+    // never across a subsequent live recheck.
+    const authorDigests=new WeakMap<Readonly<Message>,string>();
+    const digestAuthor=(m:Readonly<Message>)=>{
+      let digest=authorDigests.get(m);if(digest===undefined){digest=partialDigest([m.seq,m.at,m.calls]);authorDigests.set(m,digest);}
+      return digest;
+    };
+    // The snapshot is a read-only exact capture, not a successful verdict.
+    // Missing returns are omitted; missing or ambiguous authors may retain a
+    // bounded diagnostic observation but cannot back raw or required proof.
+    for(const {p,seq,row,issue} of batch){
+      signal.throwIfAborted();
+      if(observationFacts.length>=FACT_LIMIT&&!important(p)){omittedObservations++;continue;}
+      const saved=rows.get(seq);if(!saved)continue;
+      const observedDigest=rowDigest(row);
+      if(rowDigest(saved)!==observedDigest)continue;
+      const author=exactFreezeAuthor(source,row,issue,issue?.seq?rows.get(issue.seq):undefined,digestAuthor);
+      const negative=isCounterEvidenceReceipt(row)||p.navigationError!==undefined;
+      // A host-returned error may be linked, never promoted by a matching string.
+      if(required.has(p.ref)&&(!p.ok||negative||row.role==="tool"&&!author))return;
+      const identity=row.reviewEvidence?await archiveIdentity(store,source,row,signal):inlineIdentity(row);
+      const labelTool=row.name&&/^[a-z][a-z0-9_]{0,48}$/.test(row.name)?row.name:row.backgroundJobs?.length?"后台进程":"工具";
+      const causal=causalByRef.get(p.ref);
+      const state=negative?"failed":row.commandReceipt?.running?"pending":p.ok&&(!causal||causal.state==="observed_at"||causal.state==="invalidated")?"observed":"unknown";
+      const proofRef="pr-"+partialDigest([scopeDigest,root.id,p.ref,observedDigest,identity.sourceHash,identity.archiveManifestHash]);
+      const rawReadable=!!(author&&row.name&&eligibleRawTool(row.name)&&row.text&&usable(identity.availability)&&
+        !containsSensitiveEnvelope(row.text)&&redact.text(row.text)===row.text);
+      const binding:SourceBinding={session:source.id,seq,canonical:p.ref,proofRef,scope:liveStableScope,currentScope:liveScope,
+        generation:sourceCut?.generation,rowDigest:observedDigest,runDigest:runDigest(source,seq),...identity,negative,required:required.has(p.ref),rawReadable,...author,
+        ...(!required.has(p.ref)&&reported.has(p.ref)&&!originalWindow.has(p.ref)&&{reportOnly:true as const}),
+        ...(causal&&{causal:{state:causal.state,kind:causal.kind,rowHash:causal.rowHash,relation:causal.relation,after:causal.after,invalidatedBy:causal.invalidatedBy,tool:causalTool(causal.tool),...(processResult(causal)&&{processResult:processResult(causal)})}})};
+      bindings.set(p.ref,binding);
+      let detail=state==="failed"?"失败或未完成":state==="pending"?"仍在运行":state==="observed"?"已记录实际回执":"结果尚未确定";
+      if(Number.isInteger(row.commandReceipt?.exit))detail="进程退出码 "+row.commandReceipt!.exit+(state==="failed"?"（失败）":"（仅证明退出状态）");
+      else if(causal?.state==="invalidated")detail="曾观测到；后续状态可能变化，不能证明最终状态";
+      else if(state==="observed"&&causal?.relation==="read_after_write")detail="局部写入后的同路径读取（不证明最终内容）";
+      else if(state==="observed"&&causal?.relation==="same_tab_observed_later")detail="同一已绑定标签页的后续观察（不证明原因）";
+      else if(state==="observed"&&causal?.relation==="job_completed")detail="对应后台进程实际结束";
+      else if(p.pinnedGit&&p.ok&&row.commandReceipt?.git?.commit===p.pinnedGit.commit&&row.commandReceipt.git.tree===p.pinnedGit.tree)
+        detail="观察到指定本地 Git 对象（不证明合并或部署）";
+      observationFacts.push({id:safeId("observation:"+p.ref),label:safeLabel(labelTool+" · "+detail,redact),state,
+        availability:identity.availability,...(rawReadable&&{proofRef})});
+    }
   }
   // An authoritative requirement may never point at an absent/unresolved
   // source or one with a failed/pending receipt.

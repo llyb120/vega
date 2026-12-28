@@ -508,6 +508,8 @@ export class Engine {
   active = new Map<string, TurnState>();
   private groupTurns = new Map<string, Promise<void>>();
   private chatSubmissions = new Map<string, { message: Message; done: Promise<void> }>();
+  // Only the authenticated human HTTP/device ingress marks a fresh DM turn.
+  private foregroundHumanInputs=new WeakSet<Message>();
   redactors = new Map<string, Redactor>();
   /** Per-session runtime state retained across cooperative yields (YP1/YP2/YP4) until terminal state/cancel/reset. */
   readonly runStates = new Map<string, RunRuntimeState>();
@@ -2074,7 +2076,7 @@ export class Engine {
       ? "当前账号有多台可用客户端，无法确定要在哪台电脑执行。请从目标电脑的桌面客户端发送；本次未派单。"
       : `没有已连接的${drive ? " Windows " : ""}执行客户端。请确认客户端和网页使用同一站点、同一账号，并在「连接授权」检查连接；本次不会在云端执行。`);
   }
-  async submitChat(session: string, message: Message, senderClientId?: string) {
+  async submitChat(session: string, message: Message, senderClientId?: string, humanIngress=false) {
     const send = async () => {
       const target = await this.store.session(session);
       if (target.botUserId) {
@@ -2103,6 +2105,7 @@ export class Engine {
         await this.store.saveSession(target);
       }
       const input = { ...message, chatClientId, ...(senderClientId ? { senderClientId } : {}) };
+      const foreground=humanIngress&&!!dmActorId(target)&&input.actorId===dmActorId(target);
       // A group turn has one requester and one authorization. Coalescing multiple arrivals into steer
       // would execute all calls under the last speaker. Serialize only this member's group session.
       if (target.groupId && target.employeeId && !target.taskId && message.group) {
@@ -2122,17 +2125,18 @@ export class Engine {
         // A request acknowledged while an exact local dispatch is already
         // committed must survive a process death before its normal echo.
         const safe=redactMessage({...input,role:"user"},this.redactors.get(session)||new Redactor());
-        const accepted=await acceptRouteIntake(this.store,session,safe);
+        const intakeLease=foreground?this.store.beginForegroundLocal(session):undefined;
+        const accepted=await acceptRouteIntake(this.store,session,safe).finally(()=>intakeLease?.());
         if(accepted?.duplicate)return;
         if(accepted?.item){
           const item=accepted.item;
           if(this.active.has(session))this.steer(session,item.message,item);
-          else {this.routeIntakeRefs.set(item.message,{entry:item});await this.launch(session,item.message);}
+          else {this.routeIntakeRefs.set(item.message,{entry:item});if(foreground)this.foregroundHumanInputs.add(item.message);await this.launch(session,item.message);}
           return;
         }
       }
       if (this.active.has(session)) this.steer(session, input);
-      else await this.launch(session, input);
+      else {if(foreground)this.foregroundHumanInputs.add(input);await this.launch(session,input);}
     };
     if (!message.clientMessageId) return send();
     const key = JSON.stringify([session, message.actorId, message.clientMessageId]);
@@ -2426,7 +2430,7 @@ export class Engine {
     system: string,
     force = false,
     dynamic = "",
-    precomputed?: { runtime?: Message[]; promptView?: Message[]; baseTokens?: number; modelKey?: string; sections?: DynamicSections; adaptiveOpening?: string },
+    precomputed?: { runtime?: Message[]; promptView?: Message[]; baseTokens?: number; modelKey?: string; sections?: DynamicSections; adaptiveOpening?: string; beforeRemote?:()=>void },
   ) {
     const ctx = tools.context,
       isChat = isEmployeeChatSession(tools.session),
@@ -2470,6 +2474,7 @@ export class Engine {
       const planSummary = await loadPlanSummary();
       let budgetTrippedError: unknown;
       const summarize = async (summarySystem: string, transcript: string) => {
+        precomputed?.beforeRemote?.(); // release before actual remote catalog/model work
         const summaryID = sceneModels(tools.config, "lightweight")[0];
         let summaryModel = summaryID
           ? await this.catalog.resolve(tools.config, summaryID).catch(() => model)
@@ -2877,6 +2882,13 @@ export class Engine {
     let dmHumanSeq: number | undefined;
     let mayHaveActed = false, retriedHistory = false;
     let dmAcknowledgement = "";
+    const foregroundHuman=!!input&&this.foregroundHumanInputs.delete(input);
+    let firstLocalPreparation=false,foregroundLease:(()=>void)|undefined;
+    const endForegroundLocal=()=>{foregroundLease?.();foregroundLease=undefined;};
+    const beginForegroundLocal=()=>{
+      if(firstLocalPreparation&&!foregroundLease&&!control.signal.aborted)
+        foregroundLease=this.store.beginForegroundLocal(key,control.signal);
+    };
     let chatTurnUserSeq = 0;
     let chatTurnFocusedTaskIds: string[] = [];
     const chatTurnInspectedTaskIds = new Set<string>();
@@ -2933,6 +2945,11 @@ export class Engine {
       const dmActor = dmActorId(session);
       const scenePrimaries = new Map<string, string>(initialPrimary ? [[firstScene, initialPrimary]] : []);
       const initialModel = phaseOpts?.advisorModel || await this.catalog.resolve(config, session.model);
+      // Catalog resolution may involve network. The admission token begins
+      // only afterward, for a current authenticated human DM's local work.
+      firstLocalPreparation=foregroundHuman&&!!dmActor&&input?.actorId===dmActor&&
+        (!session.botUserId||!!session.employeeId&&await activeBotMember(this.store,session.employeeId,session.botUserId,key));
+      beginForegroundLocal();
       if (!input?.clientMessageId) onStart?.();
       emit("started");
       if(phaseOpts?.restoreTab){
@@ -3554,7 +3571,9 @@ export class Engine {
           await this.store.saveSession(session);
           emit("scene", { scene: session.scene, model: primary, reconfigured: true });
         }
+        endForegroundLocal(); // catalog may await a remote provider
         let model: Model = phaseOpts?.advisorModel || await this.catalog.resolve(config, session.model);
+        beginForegroundLocal();
         if (session.scene === "ui_polish" && !model.supportsImages) {
           // The catalog can change after scene configuration / stage creation. Never
           // start or resume a visual expert on a text-only model, even mid-run.
@@ -4163,8 +4182,9 @@ export class Engine {
             runtime: view,
             promptView: canonicalView,
             baseTokens,
-            modelKey: lastModelKey,
+            modelKey: lastModelKey,beforeRemote:endForegroundLocal,
           });
+          beginForegroundLocal();
           if (compacted?.status === "applied") view = await projectView();
         } else {
           const compacted = await this.compact(tools, model, system, false, dynamic, {
@@ -4173,8 +4193,9 @@ export class Engine {
             // snapshot; otherwise alignment/phase notices consume its only
             // unsent boundary before projectView and lose the real user scope.
             sections, baseTokens, adaptiveOpening,
-            modelKey: lastModelKey,
+            modelKey: lastModelKey,beforeRemote:endForegroundLocal,
           });
+          beginForegroundLocal();
           if (compacted?.status === "applied") initialCanonicalView = undefined;
           view = await projectView();
         }
@@ -4255,6 +4276,7 @@ export class Engine {
             } : emit;
             if (lengthRecoveryEligible && !lengthRetryUsed)
               lengthAttempt = { rows: requestView, definitions, calibration: ctxCalibration };
+            endForegroundLocal();firstLocalPreparation=false; // no admission during any model wait
             reply = await this.providers.chat(
               model,
               system,
@@ -4664,6 +4686,13 @@ export class Engine {
         if (reaction) await dmObservation;
         // Serialize the generation check with the append; a delete may commit
         // while the model request or output preparation is awaiting I/O.
+        endForegroundLocal();firstLocalPreparation=false;
+        // An actual reply is now ready for a short local persistence (which
+        // may also capture the host dispatch proposal). Never retain this
+        // token across tool work or a subsequent model request.
+        const replyLease=foregroundHuman&&!!dmActor&&dmHumanSeq===dmTurnUserSeq&&!state.steer.length&&
+          (!session.botUserId||!!session.employeeId&&await activeBotMember(this.store,session.employeeId,session.botUserId,key))
+          ?this.store.beginForegroundLocal(key,control.signal):undefined;
         const savedReply = await this.store.transaction(async () => {
           if (!await tools!.context.retirementUnchanged(historyGeneration)) return;
           // Task status may change while the reply streams. Recheck only a proposed
@@ -4701,7 +4730,7 @@ export class Engine {
               },historyGeneration,quoteMutation?dmQuoteDecision:undefined);
             }catch(err){if(err instanceof InvalidDmRouteGroup)tools!.dmRouteBatchError=err.message;else throw err;}
           return saved;
-        });
+        }).finally(()=>replyLease?.());
         if (!savedReply) {
           if (await refreshDm()) continue;
           throw Error("任务上下文已清理，本轮回复未提交，请重新发送");
@@ -5372,6 +5401,7 @@ export class Engine {
         }
       }
     } catch (e: any) {
+      endForegroundLocal();
       const raw = e instanceof Error ? e : new Error(String(e));
       if (raw instanceof ProviderError && raw.kind === "length") providerOutputLength = raw.outputLengthDiagnostic;
       let safe = String(redact.value(raw.message || String(raw)));
@@ -5437,6 +5467,7 @@ export class Engine {
       emit("error", safe);
       throw error;
     } finally {
+      endForegroundLocal();
       control.signal.removeEventListener("abort", abortCoordinator);
       await coordinator?.close();
       const isCooperativeYield = !!suspension && !error && !control.signal.aborted;

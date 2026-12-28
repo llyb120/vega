@@ -9,7 +9,7 @@ import { phaseReceiptAliases, requestedMainRefs, type PhaseReceiptAlias } from "
 import { framePinnedCommits, scopedFramePhase } from "./frame-evidence";
 import { currentCodingDesign, hasCodingDesign, PLAN_DOC_EXT_RE } from "./coding-adviser-gate";
 import { designEvidence } from "./coding-design";
-import { filterRetiredRows, retiredContext } from "./retired-task-history";
+import { filterRetiredRows, retiredContext, RETIRED_SESSION_CONTEXT, RETIRED_TASK_HISTORY } from "./retired-task-history";
 import { assignmentClosureCurrent, coverageCycle, loadTaskBrief } from "./phase-context";
 import { replyBody, replyLengthIssue, replyTarget } from "./review-input";
 import { versionText } from "./delivery-versions";
@@ -19,7 +19,7 @@ import { checkTaskRequirements } from "./task-requirements";
 import { normalizeCompletionCoverage } from "./coverage-submission";
 import { buildHostProofSummary, hostProofCurrent, type HostProofSource, type HostProofSummaryV1 } from "./host-proof";
 import type { Task } from "./employee";
-import type { Message, Session, Store } from "./store";
+import { TASK_BRIEF_KIND, type Message, type Session, type Store } from "./store";
 import { clip, type Redactor } from "./util";
 
 const digest=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -34,6 +34,8 @@ export class HostDeliveryGate {
   constructor(private store:Store, private session:Session, private signal:AbortSignal, private redact:Redactor) {}
   files(files:Parameters<typeof reviewFiles>[0]) { return reviewFiles(files,this.redact); }
   assertActive(){this.signal.throwIfAborted();}
+  /** Before the existing writer, not instead of any live acceptance guard. */
+  async awaitPublicationAdmission(){await this.store.beforeDeliveryPublication(this.signal);}
   /** A failed proposal is not authority to republish private or retired bytes. */
   assertRepairBody(task:Task, seq:number, body:string) {
     const s=this.session;
@@ -394,7 +396,8 @@ export class HostDeliveryGate {
       allowedRefs:new Set([...eligibleRefs].filter(ref=>ref.startsWith((source.session.id===this.session.id?"main":source.session.id)+"#")))})),
       submission);
     let hostProof:HostProofSummaryV1|undefined;
-    const currentSources = async () => {
+    const readCurrentSources = async () => {
+      this.signal.throwIfAborted();
       if (taskFence(task) !== expectedTask || !await phaseRefs.current() || !await requirement.current() ||
           (hostProof && !await hostProofCurrent(this.store,hostProof,task,this.redact,this.signal))) return false;
       const record = await this.store.employeeTask(task.id);
@@ -412,8 +415,21 @@ export class HostDeliveryGate {
         current[i]!.phaseCallId===entry.stage.phaseCallId))return false;
       for(const closed of assignmentClosures)if(!await assignmentClosureCurrent(this.store,this.session,task,
         closed.stage,closed.phase,closed.coverage,mainInventory))return false;
+      this.signal.throwIfAborted();
       return true;
     };
+    // Each check remains live. Only the existing final writer transaction
+    // may service repeated exact frame metadata from one read instant.
+    // Other authorization, requirement, receipt and archive queries are
+    // unchanged. No preflight success is reused as the commit decision.
+    const sessionIds=[this.session.id,...entries.flatMap(e=>e?[e.stage.id]:[])];
+    const currentSources=()=>this.store.withDeliveryCommitFrameRead({
+      sessions:sessionIds,taskId:task.id,objects:[
+        {kind:RETIRED_TASK_HISTORY,id:task.id},
+        ...(this.session.employeeId?[{kind:"employee",id:this.session.employeeId}]:[]),
+        ...sessionIds.flatMap(id=>[{kind:RETIRED_SESSION_CONTEXT,id},{kind:TASK_BRIEF_KIND,id}])
+      ]
+    },readCurrentSources);
     const changedContext = () => ({ passed: false as const, basis: "receipts" as const, refs: [], receiptScopeCurrent: currentSources,
       missing: ["当前任务上下文已变化，请从本帧重新验收。"] });
     if (!(await currentSources())) return changedContext();
