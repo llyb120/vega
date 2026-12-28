@@ -1,6 +1,11 @@
+import { advancedSince, LEGACY_ACCEPT, REVIEW_EXISTING } from "../server/core/task-turn-recovery";
+import { resolveDeliverable } from "../server/core/employee";
+import { codingAdviserScope } from "../server/core/coding-adviser-gate";
+import { Tools } from "../server/core/tools";
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Catalog } from "../server/core/catalog";
@@ -392,4 +397,120 @@ test("review-off revision preserves assets with an answer-first next action", as
   assert.deepEqual((await restoreRevisionMaterial(f.store,current,["record.bin"],false)).files[0].data,bytes);
   const archived=await readDeliveryVersion(f.store,f.employeeId,done,base.id);
   assert(archived&&"text" in archived&&archived.text?.includes(retained));
+});
+
+test("recovery: simulated calls never consume or become a report, fresh work breaks the 30 minute streak", async t => {
+  const f = await fixture(false);
+  t.after(f.cleanup);
+  const fake = '[Called tool read with {"path":"' + "x".repeat(350) + '"}]';
+  const rows = [fake, "<thinking>check</thinking>\n"+fake].map((text,i) =>
+    ({seq:i+1,role:"assistant",model:"p/t",text,calls:[]}));
+  assert.deepEqual(resolveDeliverable(rows, undefined).refs, []);
+  assert.ok(resolveDeliverable(rows, [2], {exactRefs:true}).error);
+  assert.deepEqual(resolveDeliverable([{...rows[0],text:"示例\n"+fake}], undefined).refs,[1]);
+  let text = fake;
+  let worked = false;
+  f.emp.runtime.run = async session => {
+    if (worked) await f.store.append(session, {role:"tool",callId:"probe",name:"read",text:"new content"});
+    await f.store.append(session,{role:"assistant",model:"p/t",text,calls:[]});
+  };
+  const segment = async () => {
+    await f.emp.update(s => { f.emp.task(s,f.id).status="running"; });
+    f.emp.busy.set(f.id,{computer:false,session:f.session.id});
+    await f.emp.run(await f.task());
+    return f.task();
+  };
+  for (let i=1;i<=2;i++) {
+    const task=await segment();
+    assert.equal(task.simulatedCallNudges,i);
+    assert.equal(task.settleNudges,undefined);
+    assert.equal(task.bodyNudges,undefined);
+    assert.equal(task.status,"queued",task.result);
+  }
+  assert.equal((await segment()).status,"recovering");
+  await f.emp.update(s=>{
+    const job=f.emp.task(s,f.id);
+    job.recovery.faultStartedAt=Date.now()-40*60_000;
+    job.settleNudges=2;
+  });
+  worked=true;
+  text="详细验收结果。".repeat(80);
+  const next=await segment();
+  assert.equal(next.status,"queued",next.result);
+  assert.equal(next.recovery,undefined);
+  assert.equal(next.bodyNudges,1);
+  assert.match(next.answer!,/task_complete/);
+  const second=await segment();
+  assert.equal(second.bodyNudges,2,"identical reads do not buy another retry");
+  const paused=await segment();
+  assert.equal(paused.status,"waiting");
+  assert.doesNotMatch(paused.waiting!,/task_complete|deliverableRefs|自动恢复已达/);
+  assert.equal((await f.emp.partialReport(paused))?.text,text);
+  await f.control({action:"answer",text:REVIEW_EXISTING});
+  const retry=await f.task();
+  assert.equal(retry.status,"queued");
+  assert.equal(retry.revision,paused.revision);
+  assert.equal(retry.completion,"");
+});
+
+test("recovery: faults without real progress are bounded and metadata is not evidence", async t=>{
+  const f=await fixture(false);
+  t.after(f.cleanup);
+  const task=await f.task();
+  const now=Date.now();
+  f.emp.recover(task,"interrupted",now);
+  assert.equal(f.emp.recover(task,"interrupted",now+31*60000),"waiting");
+  const failure={seq:10,role:"tool",name:"read",text:"error",error:true};
+  assert.equal(advancedSince([failure,{...failure,seq:11,error:false,codingGate:true},
+    {seq:12,role:"tool",name:"task_progress",text:"working"},{seq:13,role:"tool",name:"mcp",text:'{"isError":true}'}],9,0),false);
+  assert.equal(advancedSince([{seq:11,role:"user",backgroundReceipt:true,backgroundJobs:[{id:3,identity:"job",exit:0}]}],9,0),true);
+});
+
+test("recovery: accepting current results preserves coding scope without granting partial approval",async t=>{
+  const f=await fixture(false);
+  t.after(f.cleanup);
+  f.emp.busy.delete(f.id);
+  await f.emp.update(s=>{
+    const task=f.emp.task(s,f.id);
+    task.revision=3;
+    task.lastSupplement="keep existing constraints";
+    for(let i=0;i<4;i++) f.emp.recover(task,"fault");
+  });
+  const before=await f.task();
+  await f.control({action:"answer",text:LEGACY_ACCEPT});
+  const retry=await f.task();
+  assert.equal(codingAdviserScope(retry),codingAdviserScope(before));
+  assert.equal(retry.status,"queued");
+  assert.equal(retry.recovery,undefined);
+  assert.equal(retry.approvedPartial,undefined);
+  assert.match(retry.answer!,/沿用既有方案/);
+  assert.equal(f.asks.length,0);
+});
+
+test("recovery: a rejected coding batch retains its detailed deliverable across a stale citation",async t=>{
+  const f=await fixture(false);
+  t.after(f.cleanup);
+  const detailed=retained.repeat(30);
+  const seq=(await f.store.lastSeq(f.session.id))+1;
+  await f.store.append(f.session.id,{role:"assistant",model:"p/t",text:detailed,
+    calls:[{name:"task_complete",id:"attempt",arguments:{deliverableRefs:[seq]}}]});
+  await f.store.append(f.session.id,{role:"tool",name:"task_complete",callId:"attempt",codingGate:true,error:true,text:"alignment_needed"});
+  await assert.rejects(f.submit(),/回退到较短/);
+  await f.submit(undefined,[],retained,{deliverableRef:[seq]});
+  assert.equal((await f.task()).deliverable,detailed);
+});
+
+test("read tolerates the structured-output 1x1 placeholder on source files only",async t=>{
+  const f=await fixture(false);
+  t.after(f.cleanup);
+  const dir=await mkdtemp(join(tmpdir(),"vega-source-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const tools=await Tools.create(f.engine,{...f.session,cwd:dir},await f.engine.config(),new AbortController().signal,()=>{});
+  const path=join(dir,"route.tsx");
+  await writeFile(path,"line one\nline two\n");
+  const args={path,offset:2,limit:1,ranges:[{offset:2,limit:1}],crop:{x:0,y:0,width:1,height:1}};
+  const read=await tools.read(args);
+  assert.match(read.text!,/line two/);
+  assert.doesNotMatch(read.text!,/line one/);
+  await assert.rejects(tools.read({...args,crop:{...args.crop,width:2}}),/crop is only supported/);
 });

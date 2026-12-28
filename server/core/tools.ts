@@ -532,6 +532,14 @@ function parseImageCrop(raw: unknown): ImageCrop | undefined {
   return { x, y, width, height };
 }
 
+// Some structured-output providers fill every optional media field with its
+// schema minimum. Ignore this sentinel only after identifying a text source.
+function checkTextCrop(raw: unknown) {
+  const crop = parseImageCrop(raw);
+  assert(!crop || (crop.x === 0 && crop.y === 0 && crop.width === 1 && crop.height === 1),
+    "crop is only supported for image files");
+}
+
 function sniffImageBytes(data: Buffer): boolean {
   if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return true; // JPEG
   if (data.length >= 8 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47 && data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a) return true; // PNG
@@ -4768,7 +4776,7 @@ export class Tools {
         if (files.inside(path, files.root)) {
           attachment = path;
         } else {
-          assert(!parseImageCrop(a.crop), "crop is only supported for image files");
+          checkTextCrop(a.crop);
           const rawText = data.toString("utf8");
           if (Array.isArray(a.ranges) && a.ranges.length > 0) {
             const multi = textMultiSlice(rawText, a.ranges);
@@ -4780,7 +4788,7 @@ export class Tools {
       }
       // Paged like a text file so records larger than one tool result stay fully readable.
       else {
-        assert(!parseImageCrop(a.crop), "crop is only supported for image files");
+        checkTextCrop(a.crop);
         const rawText = data.toString("utf8");
         if (extname(path).toLowerCase() === ".txt") {
           const sliced = textSlice(rawText, a.offset, a.limit);
@@ -4918,7 +4926,7 @@ export class Tools {
         return await this.readXlsxData(rawData, path, a);
       } catch {}
     }
-    assert(!parseImageCrop(a.crop), "crop is only supported for image files");
+    checkTextCrop(a.crop);
     const content = new TextDecoder("utf-8", { fatal: true }).decode(rawData);
     assert(!content.includes("\0"), "Not a UTF-8 text file");
     if (Array.isArray(a.ranges) && a.ranges.length > 0) {
