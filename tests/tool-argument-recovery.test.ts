@@ -3,13 +3,15 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Providers, type Tool } from "../server/core/provider";
 import { nativeArguments } from "../server/core/util";
 import { resolveModel } from "../server/core/config";
-import { Store } from "../server/core/store";
+import { Store, type Message } from "../server/core/store";
+import { Context } from "../server/core/context";
+import { saveReviewEvidence, openReviewEvidence } from "../server/core/review-evidence-store";
 import { Engine } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
@@ -23,10 +25,10 @@ const sse = (frames: any[]): Packet => ({ type: "text/event-stream", body: frame
 const json = (body: any): Packet => ({ type: "application/json", body: JSON.stringify(body) });
 const call = (id: string, name: string, args: any) => ({ id, type: "function", function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args) } });
 const completion = (calls: any[] = [], text = ""): Packet => sse([{ choices: [{ delta: { content: text, ...(calls.length ? { tool_calls: calls.map((value, index) => ({ index, ...value })) } : {}) }, finish_reason: calls.length ? "tool_calls" : "stop" }] }]);
-const config = (url: string, api = "openai-completions") => ({
+const config = (url: string, api = "openai-completions", caps = { context: 200000, output: 4096 }) => ({
   model: "p/m",
   scenes: { lightweight: ["p/m"], coding: ["p/m"], computer: ["p/m"] },
-  provider: { p: { api, baseURL: url, models: { m: { limit: { context: 200000, output: 4096 }, modalities: { input: ["text", "image"] } } } } },
+  provider: { p: { api, baseURL: url, models: { m: { limit: caps, modalities: { input: ["text", "image"] } } } } },
 });
 
 type PacketSource = Packet | ((body: any) => Packet | Promise<Packet>);
@@ -51,19 +53,19 @@ async function http(t: TestContext, packets: PacketSource[]) {
   return { url: `http://127.0.0.1:${(server.address() as any).port}`, requests };
 }
 
-async function fixture(t: TestContext, packets: PacketSource[], api = "openai-completions") {
+async function fixture(t: TestContext, packets: PacketSource[], api = "openai-completions", caps?: {context:number;output:number}) {
   const { url, requests } = await http(t, packets);
   const store = await Store.open(":memory:"), cwd = await mkdtemp(join(tmpdir(), "vega-tool-json-"));
   const chrome = new Chrome(store, new ChromeBridge(), "");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), chrome);
   engine.employee.closed = true;
   t.after(async () => { await engine.close(); await store.close(); await rm(cwd, { recursive: true, force: true }); });
-  await store.put("config", config(url, api));
+  await store.put("config", config(url, api, caps));
   return { engine, store, cwd, chrome, requests };
 }
 
-async function taskFixture(t: TestContext, packets: PacketSource[], api = "openai-completions") {
-  const fixture_ = await fixture(t, packets, api), { engine, store, cwd } = fixture_;
+async function taskFixture(t: TestContext, packets: PacketSource[], api = "openai-completions", caps?: {context:number;output:number}) {
+  const fixture_ = await fixture(t, packets, api, caps), { engine, store, cwd } = fixture_;
   await workerOwner(store);
   const employee = await engine.employee.for((await engine.employee.create({ name: "参数纠错", cwd }, "owner")).id);
   const session = await store.newSession({ cwd, employeeId: employee.employeeId, asyncCoordinator: true, taskId: "t-json", ownerId: "owner", scene: "computer" });
@@ -391,4 +393,248 @@ test("Responses recovery drops the temporary server-side continuation after the 
   assert(!(await store.messages(session.id)).some(m=>m.callId==="truncated"));
   assert.equal(recover.mock.callCount(),0);
   assert.equal((await employee.findTask(task.id))?.status,"waiting");
+});
+
+// Synthetic retained history, real Store and real provider HTTP. The task
+// starts with already-completed reads: the fixture never invents a successful
+// live operation or needs model calls to build this large starting history.
+async function seedHeadroomHistory(job: Awaited<ReturnType<typeof taskFixture>>, count:number, safe=true) {
+  const {store,session,cwd}=job;
+  await store.append(session.id,{role:"user",text:"原始需求：只使用已授权的记录，保留以前真实执行结果，不重复修改。"});
+  await writeFile(join(cwd,"prior-confirmed.txt"),"x");
+  const oldRows: Message[]=[];
+  async function old(id:string,name:string,chars:number,extra:Partial<Message>={}){
+    const text=`BEGIN-${id} `+"甲".repeat(Math.floor(chars/2))+` MIDDLE-${id} `+"乙".repeat(Math.ceil(chars/2))+` END-${id}`;
+    const args=name==="read"?{path:join(cwd,id+".txt")}:name==="browser_tabs"?{action:"goto",tab:"fixture-tab",url:"https://example.invalid/fixture"}:{command:"fixture previously checked"};
+    if(name==="read")await writeFile(args.path!,text);
+    const c={id,name,arguments:args};
+    await store.append(session.id,{role:"assistant",calls:[c]});
+    // Real immutable host evidence pointer on one read fixture; projection
+    // shortening must leave the stored text & pointer exactly intact.
+    const reviewEvidence=id==="safe-0"?await saveReviewEvidence(store,session,c,text,text):undefined;
+    const toolReceipt=await store.append(session.id,{role:"tool",callId:id,name,text,batchReceiptV1:"main",...(reviewEvidence?{reviewEvidence}:{}),...extra});
+    oldRows.push(toolReceipt);
+  }
+  for(let i=0;i<count;i++)await old("safe-"+i,safe?"read":"bash",i===0?8100:8000);
+  // This tool name multiplexes observations and mutations. A plain long
+  // canonical navigation receipt can have no dedicated effect field; it
+  // must not become eligible merely because its result is textual.
+  await old("navigation-mutation","browser_tabs",5800);
+  await old("confirmed-mutation","bash",3000,{commandReceipt:{exit:0}});
+  await old("sensitive-read","read",2500,{privateResultRef:"synthetic-non-replayable-ref"});
+  await old("failed-read","read",2500,{error:true});
+  await old("artifact-read","read",2500,{stepOutput:true});
+  await old("unavailable-read","read",2500,{reviewEvidence:{id:"fixture-unavailable",digest:"fixture-unavailable",chars:2500,state:"unavailable"}});
+  await old("protected-read","read",4000); // in the protected last two units once task input lands
+  return oldRows;
+}
+function wireText(body:any){return JSON.stringify(body.messages||body.input);}
+for(const sample of [
+  {label:"128K",context:128000,output:64000,reads:3},
+  {label:"1M",context:1000000,output:384000,reads:77},
+])test(`context-clipped length recovery mechanically reclaims only closed old reads in ${sample.label} context, once before the narrowed retry`,{timeout:30000},async t=>{
+  const packets:PacketSource[]=[];
+  const job=await taskFixture(t,packets,"openai-completions",{context:sample.context,output:sample.output});
+  const{employee,task,engine,store,session,cwd,requests,recover}=job;
+  const originals=await seedHeadroomHistory(job,sample.reads);
+  let beforeCap=0, beforeTruncated:number[]=[];
+  const forbidden=call("length-unexecuted","bash",appendCommand(cwd,"forbidden.txt","x"));
+  const fresh=call("now-necessary","bash",appendCommand(cwd,"fresh.txt","x"));
+  packets.push(async body=>{
+    beforeCap=body.max_tokens;
+    beforeTruncated=(await(await Context.open(store,session.id)).state()).truncated;
+    return lengthPacket([forbidden]);
+  },body=>lengthHint(body) && body.max_tokens>beforeCap ? completion([fresh]):lengthPacket([forbidden]),
+  completion([call("progress","task_progress",{message:"新操作完成",plan:[{content:"执行验证：运行一次命令并核对页面",status:"completed"}]})]),
+  completion([call("complete","task_complete",{evidence:"新动作有真实回执，旧明细与证据保留",summary:"验证完成",deliverableRefs:[]})]));
+  await employee.run(task);
+  t.diagnostic(`actual first limit ${beforeCap}; original output ${sample.output}; before truncation count ${beforeTruncated.length}; actual next ${requests[1]?.max_tokens}`);
+  assert(beforeCap<sample.output-256 && beforeCap>32,`genuine context-clipped first HTTP budget ${beforeCap}/${sample.output}`);
+  assert.deepEqual(beforeTruncated,[],"normal ACP did not already shorten the retained reads before failure");
+  assert.equal(requests.length,4,"exactly the existing bounded retry plus two normal completion turns; no summary model");
+  assert(lengthHint(requests[1]));
+  assert(requests[1].max_tokens>beforeCap,`actual retry cap ${requests[1].max_tokens} must improve on ${beforeCap}`);
+  assert(requests.every(r=>r.max_tokens<=sample.output));
+  const context=await Context.open(store,session.id),state=await context.state();
+  assert(state.truncated.length>0);
+  const allowed=new Set(originals.filter(row=>row.callId!.startsWith("safe-")).map(row=>row.seq!));
+  assert(state.truncated.every(n=>allowed.has(n)),"only old read observations can be shortened");
+  assert.equal((await context.folds()).length,0,"no semantic or mechanically degraded whole-span fold");
+  const evidenceRow=originals.find(r=>r.callId==="safe-0")!;
+  assert.equal(evidenceRow.reviewEvidence?.state,"captured");
+  assert(state.truncated.includes(evidenceRow.seq!),"the test actually shortens an observation with durable full evidence");
+  const proof=await openReviewEvidence(store,await store.session(session.id),evidenceRow,new AbortController().signal);
+  assert(proof);
+  assert.equal((await proof.read(0,proof.chars)).result,evidenceRow.text,"authorized immutable proof remains readable, byte-equivalent");
+  const recalled=await context.recall({positions:[evidenceRow.seq]});
+  assert.equal(recalled.messages.find(m=>m.seq===evidenceRow.seq)?.text,evidenceRow.text,"real recall returns the exact old text including omitted middle");
+  assert(recalled.messages.some(m=>m.calls?.some(c=>c.id===evidenceRow.callId)),"paired original call is retained");
+  assert(wireText(requests[1]).includes("original")&&wireText(requests[1]).includes("SQLite"));
+  for(const row of originals){
+    const live=await store.message(session.id,row.seq!);
+    assert(live);
+    assert.equal(live.text,row.text);
+    assert.deepEqual(live.reviewEvidence,row.reviewEvidence);
+    if(!allowed.has(row.seq!)) assert(wireText(requests[1]).includes("MIDDLE-"+row.callId),"protected/auth/effect/error receipt stays visible");
+  }
+  assert.equal(await readFile(join(cwd,"prior-confirmed.txt"),"utf8"),"x");
+  assert.equal(await readFile(join(cwd,"fresh.txt"),"utf8"),"x");
+  await assertMissing(join(cwd,"forbidden.txt"));
+  assert.equal((await employee.findTask(task.id))?.status,"done");
+  assert.equal(recover.mock.callCount(),0);
+  await engine.providers.flushUsage();
+  const ledger=(await store.all("SELECT data FROM token_usage WHERE task=? ORDER BY id",task.id)).map(r=>JSON.parse(r.data));
+  assert.equal(ledger.length,requests.length);
+  assert.deepEqual(ledger.filter(r=>r.outputLengthDiagnostic).map(r=>r.outputLengthDiagnostic),[{finishReason:"length",requestLimits:{max_tokens:beforeCap}}]);
+});
+
+for(const control of ["no_safe_old_reads","full_endpoint_budget","ordinary_clipped_success"] as const)
+test(`adaptive output headroom leaves history untouched for ${control}`,{timeout:30000},async t=>{
+  const caps=control==="full_endpoint_budget"?{context:200000,output:4096}:{context:128000,output:64000};
+  const packets:PacketSource[]=[];
+  const job=await taskFixture(t,packets,"openai-completions",caps);
+  const{employee,task,store,session,requests,recover}=job;
+  const originals=await seedHeadroomHistory(job,3,control!=="no_safe_old_reads");
+  const navigation=originals.find(r=>r.callId==="navigation-mutation")!;
+  const row=(await store.message(session.id,navigation.seq!))!;
+  const callRow=(await store.messages(session.id)).find(m=>m.calls?.some(c=>c.id===navigation.callId));
+  assert.equal(row.text,navigation.text);
+  assert.equal(callRow?.calls?.find(c=>c.id===navigation.callId)?.arguments.action,"goto");
+  const ask=completion([call("ask","task_ask_user",{question:"等待夹具确认"})]);
+  if(control==="ordinary_clipped_success") packets.push(ask);
+  else packets.push(lengthPacket(),ask);
+  await employee.run(task);
+  t.diagnostic(`actual first limit ${requests[0]?.max_tokens}; endpoint ${caps.output}`);
+  if(control==="full_endpoint_budget") assert.equal(requests[0].max_tokens,caps.output);
+  else assert(requests[0].max_tokens<caps.output-256);
+  const projected=(await(await Context.open(store,session.id)).state()).truncated;
+  assert(!projected.includes(navigation.seq!),"canonical browser navigation receipts cannot be mechanically shortened");
+  assert(wireText(requests.at(-1)).includes("MIDDLE-navigation-mutation"),"actual wire retains the navigation receipt");
+  assert.deepEqual(projected,[]);
+  assert.equal(requests.length,control==="ordinary_clipped_success"?1:2);
+  assert.equal((await employee.findTask(task.id))?.status,"waiting");
+  assert.equal(recover.mock.callCount(),0);
+});
+
+test("unhelpful or aborted staged headroom reclaim never writes context projections", {timeout:30000},async t=>{
+  const job=await taskFixture(t,[],"openai-completions",{context:128000,output:64000});
+  // No employee invocation in this direct staging test; don't leave its
+  // fixture-only busy lease behind for engine shutdown to wait on.
+  job.employee.busy.delete(job.task.id);
+  await seedHeadroomHistory(job,3);
+  const ctx=await Context.open(job.store,job.session.id);
+  await ctx.configure(128000,64000,100,"fixture");
+  const before=await ctx.state(), originalView=await ctx.promptView();
+  let staged=0;
+  const rejected=await ctx.emergency(false,undefined,undefined,{outputHeadroom:{tokens:5000,signal:new AbortController().signal,
+    verify:(old,newView,seqs)=>{staged=seqs.length;assert(staged>0);assert.notDeepEqual(old,newView);return 0;}}});
+  assert(staged>0);assert.equal(rejected.status,"rejected");
+  assert.deepEqual((await ctx.state()).truncated,before.truncated);
+  assert.deepEqual(await ctx.promptView(),originalView);
+  const stop=new AbortController();
+  await assert.rejects(ctx.emergency(false,undefined,undefined,{outputHeadroom:{tokens:5000,signal:stop.signal,
+    verify:()=>{stop.abort();return 5000;}}}),{name:"AbortError"});
+  assert.deepEqual((await ctx.state()).truncated,before.truncated);
+  assert.equal((await ctx.state()).generation,before.generation);
+  assert.equal((await ctx.folds()).length,0);
+});
+
+test("context-clipped output recovery never repeats mechanical reclamation across the four-fault ceiling", {timeout:30000},async t=>{
+  const packets:PacketSource[]=[];
+  const job=await taskFixture(t,packets,"openai-completions",{context:128000,output:64000});
+  const{employee,task,session,store,cwd,requests}=job;
+  await seedHeadroomHistory(job,3);
+  const forbidden=call("never-executed","bash",appendCommand(cwd,"forbidden.txt","x"));
+  packets.push(...Array.from({length:8},()=>lengthPacket([forbidden])));
+  let current=task, savedProjection:number[]=[];
+  for(let round=0;round<4;round++){
+    if(round){
+      await employee.update(s=>{s.tasks.find(x=>x.id===task.id)!.status="running";});
+      current=(await employee.findTask(task.id))!;
+      employee.busy.set(task.id,{computer:false,session:session.id});
+    }
+    await employee.run(current);
+    current=(await employee.findTask(task.id))!;
+    assert.equal(current.recovery.attempts,round+1);
+    assert.equal(current.status,round===3?"waiting":"recovering");
+    const state=await(await Context.open(store,session.id)).state();
+    if(!round){savedProjection=state.truncated;assert(savedProjection.length>0);}
+    else assert.deepEqual(state.truncated,savedProjection,"scheduler recovery must not compact the same history again");
+  }
+  assert.equal(requests.length,5,"one proactive retry across four scheduled faults");
+  assert(requests[1].max_tokens>requests[0].max_tokens);
+  assert.equal(current.recovery.exhausted,true);
+  await assertMissing(join(cwd,"forbidden.txt"));
+  assert(!(await store.messages(session.id)).some(m=>m.callId==="never-executed"));
+});
+
+test("user stop during the context-reclaimed retry prevents any dispatch", {timeout:30000},async t=>{
+  const packets:PacketSource[]=[];
+  const job=await taskFixture(t,packets,"openai-completions",{context:128000,output:64000});
+  const{employee,task,session,store,cwd,requests,recover}=job;
+  const originals=await seedHeadroomHistory(job,3);
+  const a=call("stopped-write","bash",appendCommand(cwd,"forbidden.txt","x"));
+  let stopped: Promise<any>|undefined;
+  packets.push(lengthPacket([a]),body=>{
+    assert(lengthHint(body));
+    stopped=employee.control({action:"stop",id:task.id});
+    return completion([a]);
+  });
+  await employee.run(task);await stopped;
+  assert.equal(requests.length,2);assert(requests[1].max_tokens>requests[0].max_tokens);
+  assert.equal((await employee.findTask(task.id))?.status,"stopped");
+  assert.equal(recover.mock.callCount(),0);
+  await assertMissing(join(cwd,"forbidden.txt"));
+  for(const row of originals){ const live=await store.message(session.id,row.seq!); assert(live); assert.equal(live.text,row.text); }
+  assert(!(await store.messages(session.id)).some(m=>m.callId==="stopped-write"));
+});
+
+test("context-reclaimed retry cannot bypass a real user-confirmation gate", {timeout:30000},async t=>{
+  const packets:PacketSource[]=[];
+  const job=await taskFixture(t,packets,"openai-completions",{context:128000,output:64000});
+  const{employee,task,session,store,cwd,requests,recover}=job;
+  await seedHeadroomHistory(job,3);
+  await employee.update(s=>{
+    const t=s.tasks.find(x=>x.id===task.id)!;
+    t.plan=[{content:"用户确认后才能创建分支",status:"in_progress",gate:"user_confirm"},{content:"创建分支",status:"pending",dependsOn:[1]}];
+  });
+  execFileSync("git",["init","-q",cwd]);
+  execFileSync("git",["-C",cwd,"-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","--allow-empty","-qm","baseline"]);
+  const a=call("blocked","bash",{command:`git -C '${cwd}' checkout -b forbid-context-gate`,timeout:5});
+  packets.push(lengthPacket([a]),completion([a]),completion([call("ask","task_request_approval",{request:"允许创建该分支吗？"})]));
+  await employee.run((await employee.findTask(task.id))!);
+  assert.equal(requests.length,3);assert(requests[1].max_tokens>requests[0].max_tokens);
+  assert.throws(()=>execFileSync("git",["-C",cwd,"show-ref","--verify","--quiet","refs/heads/forbid-context-gate"]));
+  const rejected=(await store.messages(session.id)).find(m=>m.callId==="blocked");
+  assert(rejected?.error);assert.match(rejected.text!,/plan_gate_blocked/);
+  assert.equal((await employee.findTask(task.id))?.status,"approval");
+  assert.equal(recover.mock.callCount(),0);
+});
+
+test("a canonical image-bearing observation cannot be shortened even after ordinary history projection removes its image", {timeout:30000},async t=>{
+  const job=await taskFixture(t,[],"openai-completions",{context:128000,output:64000});
+  job.employee.busy.delete(job.task.id);
+  const {store,session,cwd}=job;
+  const tiny="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jB2QAAAAASUVORK5CYII=";
+  await store.append(session.id,{role:"user",text:"原始图文证据请保留"});
+  const original:Message[]=[];
+  for(let i=0;i<7;i++){
+    const id="media-read-"+i;
+    await store.append(session.id,{role:"assistant",calls:[{id,name:"read",arguments:{path:join(cwd,id+".png")}}]});
+    original.push(await store.append(session.id,{role:"tool",callId:id,name:"read",text:id+" "+"甲".repeat(8000),images:[{mime:"image/png",data:tiny}]}));
+  }
+  await store.append(session.id,{role:"user",text:"继续核查"});
+  const ctx=await Context.open(store,session.id);
+  await ctx.configure(128000,64000,100,"fixture");
+  await ctx.trimOldImages();
+  const before=await ctx.promptView();
+  const evicted=before.find(m=>m.seq===original[0].seq);
+  assert(original[0].images?.length && evicted && !evicted.images?.length && evicted.text!.length>2400,"real stepped image projection removes the old image, while its canonical receipt still contains media");
+  let verified=0;
+  const result=await ctx.emergency(false,undefined,undefined,{outputHeadroom:{tokens:4000,signal:new AbortController().signal,
+    verify:()=>{verified++;return 5000;}}});
+  assert.equal(result.status,"rejected");
+  assert.equal(verified,0,"raw image-bearing receipts are never scheduled for a new text shortening");
+  assert.deepEqual((await ctx.state()).truncated,[]);
+  for(const row of original){const live=await store.message(session.id,row.seq!);assert(live);assert.deepEqual(live.images,row.images);assert.equal(live.text,row.text);}
 });

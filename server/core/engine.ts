@@ -90,7 +90,7 @@ import {
 } from "./employee-copy";
 import { Chrome } from "./chrome";
 import { Catalog } from "./catalog";
-import { Providers, ProviderError, type Emit, type Tool } from "./provider";
+import { Providers, ProviderError, outputBudget, type Emit, type Tool } from "./provider";
 import { TokenBudgetGuard, isTokenBudgetTrippedError } from "./token-budget";
 import {
   isInvalidImageError,
@@ -115,7 +115,7 @@ import {
   withTempVideoFile,
 } from "./media";
 import { mcpSessionKey, Tools, type Outcome } from "./tools";
-import { Context, estimate, ACP_GUIDE, sinceNewSession } from "./context";
+import { Context, estimate, ACP_GUIDE, ACP_REQUEST_GUARD, sinceNewSession } from "./context";
 import { APPUSE_TOOLS } from "./appuse-tools";
 import { DesktopObservations } from "./desktop-observations";
 import { humanConversationAnchor, conversationHint, conversationIndex, inConversationDialog, sameDialogContinuation, topicConversationTip } from "./delivery-checkpoint";
@@ -4211,6 +4211,7 @@ export class Engine {
         const lengthRecoveryEligible = Boolean(session.taskId && !session.phaseRole && !phaseOpts?.advisorModel && !wrapUpTurn);
         const lengthRecoveryHint = "[运行提示：输出长度恢复。先前生成因输出上限或本恢复约束被中止，截断或被拒绝的工具未派发。沿用原授权、用户最新意图与已保存回执；本轮只完成一个尚未完成的最小必要动作，若调用工具只生成一条完整合法的调用，不展开长篇计划或复述材料，引用已有文件和事实。已成功或结果不明的写入、发送、提交等副作用不重放；先核验实际状态，不能核验或需审批则等待用户。遵守停止、权限和交付要求，不降低任务标准，不凭空补证。]";
         let lengthRecovery = !lengthRecoveryInitialized && lengthRecoveryEligible && assigned?.recovery?.outputLength === true;
+        let lengthAttempt: LengthAttemptBudget | undefined;
         lengthRecoveryInitialized = true;
         if (lengthRecovery) lengthRetryUsed = true;
         const rsiPlan:{id:string;continuing?:string}|undefined = tools.rsiMode === "chat" && dmHumanSeq && dmHumanSeq === dmTurnUserSeq &&
@@ -4252,6 +4253,8 @@ export class Engine {
               const visible = (type === "text_delta" ? live : thought!).push(data);
               if (visible) emit(type, visible);
             } : emit;
+            if (lengthRecoveryEligible && !lengthRetryUsed)
+              lengthAttempt = { rows: requestView, definitions, calibration: ctxCalibration };
             reply = await this.providers.chat(
               model,
               system,
@@ -4331,9 +4334,27 @@ export class Engine {
               if (state.steer.length) { this.providers.resetCheckpoints(key); continue modelTurn; }
               lengthRetryUsed = lengthRecovery = true;
               retryLatencyMs += Math.max(0, Date.now() - attemptStartAt);
-              // Keep the canonical view and prompt cache prefix unchanged.
-              // Reset only a potentially incomplete Responses checkpoint;
-              // the provider's wire-only tail never enters stored history.
+              // Only a proven context-clipped output may shorten old
+              // read-only observations. The existing retry stays bounded;
+              // no LLM summary or additional generation is introduced.
+              const headroom = outputHeadroomPlan(model, system, lengthAttempt, e.outputLengthDiagnostic, lengthRecoveryHint);
+              if (headroom) {
+                try {
+                  const reclaimed = await tools.context.emergency(false, undefined, undefined, {outputHeadroom: {...headroom, signal: control.signal}});
+                  control.signal.throwIfAborted();
+                  if (reclaimed.status === "applied") {
+                    view = await projectView();
+                    emit("compacted", reclaimed);
+                  }
+                } catch {
+                  control.signal.throwIfAborted();
+                  // A projection/compaction problem is not a new model fault:
+                  // use the proven original bounded recovery instead.
+                }
+                if (state.steer.length) { this.providers.resetCheckpoints(key); continue modelTurn; }
+              }
+              // The original canonical rows and cache key are preserved.
+              // Reset an incomplete Responses checkpoint as before.
               this.providers.resetCheckpoints(key);
               emit("retry", { attempt: attempt + 1, kind: "length", reason: "模型输出达到上限，改为一次最小动作继续；截断调用未执行" });
               continue;
@@ -7143,6 +7164,52 @@ export class Engine {
 }
 
 export { AbortableSlotQueue };
+type LengthAttemptBudget = { rows: Message[]; definitions: Tool[]; calibration?: number };
+/** Only an explicit wire limit strictly clipped by the current context can
+ * authorize extra mechanical projection work. Endpoint caps are already
+ * reflected in model.maxOutputTokens. No inference from reported usage. */
+function outputHeadroomPlan(model: Model, system: string, attempt: LengthAttemptBudget | undefined, diagnostic: OutputLengthDiagnostic | undefined, hint: string) {
+  if (!attempt || !diagnostic?.requestLimits) return;
+  const limits = diagnostic.requestLimits;
+  const sent = model.api === "openai-responses" ? limits.max_output_tokens :
+    model.api === "openai-completions" ?
+      (limits.max_tokens === undefined ? limits.max_completion_tokens :
+        limits.max_completion_tokens === undefined ? limits.max_tokens : undefined) :
+    limits.max_tokens;
+  if (typeof sent !== "number" || sent <= 0 || model.maxOutputTokens - sent < ACP_REQUEST_GUARD) return;
+  const budget = (rows: Message[]) => {
+    try { return outputBudget(model, system, rows, attempt.definitions, attempt.calibration); }
+    catch { return undefined; }
+  };
+  // Match the actual last POST exactly against the ordinary serializer.
+  // An omitted, ambiguous, changed or provider-only ceiling isn't proof of
+  // a local context shortage and must never trigger history modification.
+  if (budget(attempt.rows) !== sent) return;
+  const retryRows: Message[] = [...attempt.rows, { role: "user", runtime: "dynamic", text: hint }];
+  const untrimmed = budget(retryRows) ?? 0;
+  const tokens = model.maxOutputTokens - untrimmed;
+  return {
+    tokens,
+    verify(before: Message[], after: Message[], shortened: readonly number[]) {
+      const projected = [...retryRows];
+      const old = new Map(before.map(m => [m.seq, m]));
+      const next = new Map(after.map(m => [m.seq, m]));
+      for (const seq of shortened) {
+        const original = old.get(seq), replacement = next.get(seq);
+        const matches = projected.map((m, i) => m.seq === seq && m.role === "tool" && m.callId === original?.callId ? i : -1).filter(i => i >= 0);
+        if (!original?.text || typeof replacement?.text !== "string" || matches.length !== 1) return 0;
+        const i = matches[0], row = projected[i];
+        // preserve any already-applied host receipt label; if the model
+        // projection differs in a way we cannot prove, leave it untouched.
+        if (!row.text?.endsWith(original.text)) return 0;
+        projected[i] = {...row, text: row.text.slice(0, row.text.length - original.text.length) + replacement.text};
+      }
+      const expanded = budget(projected);
+      return expanded === undefined ? 0 : expanded - untrimmed;
+    },
+  };
+}
+
 export function retryable(e: any) {
   if (e instanceof ResponseByteLimitError || e?.code === "RESPONSE_BYTE_LIMIT") return true;
   if (e instanceof ProviderError) {

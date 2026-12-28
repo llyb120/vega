@@ -224,6 +224,31 @@ export function acpBudget(window: number, reservedOutput: number) {
 }
 const calibrationFor = (s: State) => s.calibration >= .2 && s.calibration <= 5 ? s.calibration : 1;
 
+type OutputHeadroom = {
+  tokens: number;
+  signal: AbortSignal;
+  // A caller with the actual model request can verify a real serializer
+  // budget gain from the staged projection before any context write.
+  verify(before: Message[], after: Message[], shortened: readonly number[]): number;
+};
+// browser_tabs deliberately excluded: the same tool name can navigate,
+// open, close or otherwise mutate browser state, even when the receipt is
+// entirely text. No action inference from its result is safe here.
+const OUTPUT_OBSERVATIONS = new Set(["read", "polaris", "workspace_probe", "browser_view"]);
+function safeOutputObservation(m: Message | undefined): m is Message {
+  // Only old plain-text read observations: never discard a command/effect,
+  // approval, private skill, media, deliverable, phase or failure receipt.
+  // A positive reviewEvidence pointer remains intact in the canonical row.
+  return !!m && m.role === "tool" && OUTPUT_OBSERVATIONS.has(m.name || "") && !m.error &&
+    typeof m.text === "string" && m.text.length >= 2400 && !m.runtime &&
+    !m.privateResultRef && !m.skillReplayHash && !m.retiredContextReceipt && !m.historicalRead &&
+    !m.commandReceipt && !m.codingGate && !m.codingAdvice && !m.consultation && !m.phaseWork &&
+    !m.agentPhase && !m.phaseObservation && !m.phaseReturned && !m.backgroundReceipt && !m.backgroundJobs?.length &&
+    !m.coverageRecorded && !m.stepOutput && !m.delivery && !m.hostDeliveryTailV1 &&
+    !m.preview && !m.images?.length && !m.videos?.length && !m.files?.length &&
+    (!m.reviewEvidence || (m.reviewEvidence.state === "captured" && m.reviewEvidence.evidenceClass !== "counterevidence"));
+}
+
 export class CompressionRangeError extends Error {}
 export class Context {
   window = ACP_DEFAULT_WINDOW;
@@ -954,15 +979,18 @@ export class Context {
     force = false,
     summarize?: (system: string, transcript: string) => Promise<string>,
     redact?: (text: string) => string,
-    opts?: { planSummary?: string },
+    opts?: { planSummary?: string; outputHeadroom?: OutputHeadroom },
   ): Promise<Obj> {
+    const headroom = opts?.outputHeadroom;
+    headroom?.signal.throwIfAborted();
     const rows = await this.messages(), s = await this.state(),
       budgetState = (state: State) => JSON.stringify([state.generation,state.model,state.window,state.reserved,
         state.overhead,state.dynamicTokens,state.calibration,state.anchor,state.eviction,state.trimImages,state.truncated]),
       baseBudget = budgetState(s), live = await this.live(rows),
       before = await this.promptView(rows,false,{state:s,folds:live}), scale = calibrationFor(s),
       used = await this.promptTokens(before), target = this.emergencyTargetTokens(),
-      need = Math.max(0, used - target, force ? Math.floor(used / 4) : 0);
+      need = headroom ? Math.max(0, Math.floor(headroom.tokens)) :
+        Math.max(0, used - target, force ? Math.floor(used / 4) : 0);
     const receipt: Obj = {
       status: "noop",
       sourceTokens: used,
@@ -977,20 +1005,35 @@ export class Context {
       receipt.reason = "Fixed prompt/tools exhaust the context window";
       return receipt;
     }
-    if ((!force && used < this.emergencyAtTokens()) || need <= 0) {
+    if ((!headroom && !force && used < this.emergencyAtTokens()) || !Number.isFinite(need) || need <= 0) {
       receipt.reason = "Below emergency threshold";
       return receipt;
     }
     const limit = await this.protectedStart(rows),
       covered = (n: number) => live.some((b) => b.start <= n && n <= b.end);
     let freed = 0;
-    const candidates = before
+    const canonicalBySeq = headroom ? new Map<number, Message | undefined>() : undefined;
+    if (canonicalBySeq) for (const row of rows) if (row.seq !== undefined)
+      canonicalBySeq.set(row.seq, canonicalBySeq.has(row.seq) ? undefined : row);
+    const canShortenObservation = (m: Message) => {
+      if (!headroom) return true;
+      // A projected read may have already lost its image in ordinary history
+      // eviction. Its original media/artifact/effect metadata still protects
+      // the entire observation. Ambiguous history sequences fail closed.
+      const original = canonicalBySeq?.get(m.seq!);
+      return safeOutputObservation(m) && safeOutputObservation(original) &&
+        original.callId === m.callId && original.name === m.name;
+    };
+    if (headroom) s.truncated = [...s.truncated];
+    const shortened: number[] = [];
+    let candidates = before
       .filter(
         (m) =>
           m.role === "tool" &&
           m.seq! < limit &&
           !covered(m.seq!) &&
-          !s.truncated.includes(m.seq!),
+          !s.truncated.includes(m.seq!) &&
+          canShortenObservation(m),
       )
       .map((m) => ({
         m,
@@ -999,9 +1042,16 @@ export class Context {
       }))
       .filter((x) => x.saved > 0)
       .sort((a, b) => b.saved - a.saved);
+    if (headroom) {
+      // Prefer a single smallest sufficient observation before using the
+      // ordinary largest-first list: don't shorten a huge read for a tiny gap.
+      const enough = candidates.filter(x => x.saved >= need).at(-1);
+      if (enough) candidates = [enough, ...candidates.filter(x => x !== enough)];
+    }
     for (const { m, saved } of candidates) {
       if (freed >= need) break;
       s.truncated.push(m.seq!);
+      if (headroom) shortened.push(m.seq!);
       freed += saved;
       receipt.truncated++;
     }
@@ -1009,7 +1059,7 @@ export class Context {
     const sketched = receipt.truncated ? await this.promptView(rows,false,{state:s,folds:live}) : before;
     freed = Math.floor((estimate(before)-estimate(sketched))*scale);
     let chosen: Fold | undefined;
-    if (freed < need) {
+    if (freed < need && !headroom) {
       const stretch = [] as ReturnType<typeof units>;
       for (const u of units(rows).filter((u) => u.start < limit)) {
         if (u.open || covered(u.start)) {
@@ -1137,17 +1187,31 @@ export class Context {
     if (saved<=0 || (!receipt.truncated && !chosen)) {
       return {...receipt,status:"rejected",truncated:0,reason:"No useful savings outside the protected tail"};
     }
+    let wireProjectedGain: number | undefined;
+    if (headroom) {
+      headroom.signal.throwIfAborted();
+      try { wireProjectedGain = headroom.verify(before, viewAfter, shortened); }
+      catch { wireProjectedGain = 0; }
+      if (!Number.isFinite(wireProjectedGain) || wireProjectedGain! < Math.min(ACP_REQUEST_GUARD, need)) {
+        return {...receipt,status:"rejected",truncated:0,reason:"No useful verified wire output headroom"};
+      }
+    }
     const result = {...receipt,status:"applied",savedTokens:saved,resultTokens:Math.max(0,used-saved),
-      trigger:force ? "overflow" : "pressure",mechanical:!!chosen?.mechanical,
+      trigger:headroom ? "output_headroom" : force ? "overflow" : "pressure",mechanical:!!chosen?.mechanical,
+      ...(headroom ? {wireProjectedGain} : {}),
       foldedMessages:chosen ? chosen.end-chosen.start+1 : 0,...(chosen && {block:chosen.id}),
       reason:chosen ? chosen.mechanical ? "Mechanically degraded outline; originals preserved"
-        : "Emergency LLM summary block; originals preserved" : "Old tool outputs shortened; originals preserved"};
+        : "Emergency LLM summary block; originals preserved" : headroom
+        ? "Old read observations shortened for context-limited output; originals preserved"
+        : "Old tool outputs shortened; originals preserved"};
     return await this.store.transaction(async ()=>{
+      headroom?.signal.throwIfAborted();
       // No writes before a real delta is measured; the source ledger never
       // moves. A concurrent context change invalidates this detached summary.
       const latest=await this.state(), current=await this.messages();
       if (budgetState(latest)!==baseBudget || contentHash(current)!==contentHash(rows))
         return {...receipt,status:"rejected",truncated:0,reason:"Context changed during emergency recovery"};
+      headroom?.signal.throwIfAborted();
       latest.anchor=undefined;
       latest.lastReceipt=result;
       latest.truncated=s.truncated;
