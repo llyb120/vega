@@ -12,7 +12,7 @@ import {filesArchiveBase} from "./markdown.js";
 import {coalescedViewportRead,refreshVisiblePages,transientRefreshError} from "./stable-viewport-refresh.js";
 
 const props=defineProps({employeeId:String,api:Function,tasks:Array,focus:Object,readOnly:Boolean,sidePanel:Boolean,mode:{type:String,default:"artifacts"},liveRevision:Number});
-const emit=defineEmits(["clear-focus","open-matter","open-task","close"]);
+const emit=defineEmits(["clear-focus","open-matter","open-task","close","seen-update"]);
 const rows=shallowRef([]),cursor=ref(""),indexing=ref(false),loading=ref(false),loaded=ref(false),problem=ref(""),slot=ref(""),detail=shallowRef(null),reading=ref(false);
 const E=encodeURIComponent;
 let dead=false,epoch=0,pageAbort,detailAbort,timer,refreshPending=false;
@@ -42,7 +42,24 @@ const displayRows=computed(()=>{if(!intent.value)return rows.value;const groups=
 const currentSignature=computed(()=>JSON.stringify((props.tasks||[]).map(t=>intent.value?
  [t.id,t.matterId,t.status,t.tag,t.revision,t.requirementHistory?.at(-1),t.requirementAlignment,!!t.supplementPending,t.deliveryVersions?.at(-1)?.ownerOnly]:
  [t.id,t.matterId,t.status,t.tag,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id])));
+// A successfully projected directory may be hidden by a compact exact
+// artifact detail. Keep only its latest receipt until the directory really
+// renders. In a wide two-column panel the directory is visible even with an
+// old exact version open; neither reading nor acknowledgement changes that
+// selection, focus, or the adjacent chat.
+let presentedUpdate;
+function flushPresentedUpdate(){
+ const p=presentedUpdate;
+ if(!p||dead||p.epoch!==epoch||p.bot!==props.employeeId||p.mode!==props.mode||p.focus!==props.focus?.id||!artifactDirectory.value?.getClientRects().length)return;
+ presentedUpdate=undefined;emit("seen-update",p.mode,p.receipt,p.bot);
+}
+function rememberPresentedUpdate(receipt){
+ presentedUpdate=receipt?{receipt,epoch,bot:props.employeeId,mode:props.mode,focus:props.focus?.id}:undefined;
+ flushPresentedUpdate();
+}
+watch([artifactWide,slot],()=>{void nextTick(flushPresentedUpdate);});
 function invalid(){
+ presentedUpdate=undefined;
  background.cancel();refreshPending=false;++epoch;autoOpened=false;artifactDirectoryTop=0;pageAbort?.abort();detailAbort?.abort();clearTimeout(timer);
  rows.value=[];cursor.value="";detail.value=null;slot.value="";reading.value=false;loaded.value=false;loading.value=false;problem.value="";indexing.value=false;
 }
@@ -62,6 +79,7 @@ async function load(more=false){
   if(dead||token!==epoch||c.signal.aborted||bot!==props.employeeId||focus!==props.focus?.id)return;
   if(!Array.isArray(page.cards)||page.cards.some(x=>!x.key||!x.matter?.anchor||focus&&x.matter.id!==focus||intent.value&&(!x.slot||!x.current)))throw Error("invalid artifact page");
   rows.value=[...new Map([...(more?rows.value:[]),...page.cards].map(x=>[rowKey(x),x])).values()];cursor.value=page.before||"";indexing.value=!!page.indexing;loaded.value=true;
+  await nextTick();if(!dead&&token===epoch&&!c.signal.aborted&&bot===props.employeeId&&focus===props.focus?.id)rememberPresentedUpdate(page.updateReceipt);
   // Upgrade-only index progress. Never dispatch work or query each matter.
   if(indexing.value&&!rows.value.length&&!more)timer=setTimeout(()=>void load(),1700);
  }catch{
@@ -93,7 +111,8 @@ async function refreshCurrent(signal,live){
  const token=epoch,bot=props.employeeId,focus=props.focus?.id,mode=props.mode,opened=detail.value,selectedSlot=slot.value,prior=rows.value;
  const current=()=>live()&&!dead&&token===epoch&&props.employeeId===bot&&props.focus?.id===focus&&props.mode===mode;
  try{
-  const page=await refreshVisiblePages(async before=>validatePage(await props.api(query(undefined,before),"GET",undefined,{signal,priority:"high"}),focus),prior.at(-1)?.key,current);
+  let updateReceipt;
+  const page=await refreshVisiblePages(async before=>{const v=validatePage(await props.api(query(undefined,before),"GET",undefined,{signal,priority:"high"}),focus);if(v.updateReceipt)updateReceipt=v.updateReceipt;return v;},prior.at(-1)?.key,current);
   if(!page||!current())return;
   const fresh=[...new Map(page.rows.map(x=>[rowKey(x),x])).values()];
   let nextDetail,unavailable=false;
@@ -115,6 +134,7 @@ async function refreshCurrent(signal,live){
    if(unavailable||!target){close();if(unavailable)problem.value="这版"+label.value+"已不可查看，请刷新。";}
    else{slot.value=rowKey(target);if(nextDetail)detail.value=nextDetail;}
   }else if(slot.value&&!target)close();
+  await nextTick();if(current())rememberPresentedUpdate(updateReceipt);
  }catch(e){if(current()){
   if(transientRefreshError(e))problem.value="暂时无法刷新，仍显示上次已读取的"+label.value+"。";
   else{invalid();loaded.value=true;problem.value="暂时无法读取"+label.value+"，或当前已无权访问。";}
@@ -181,8 +201,6 @@ const fileURL=(card,i)=>"/api/employees/"+E(props.employeeId)+"/tasks/"+E(card.t
        <button type="button" class="artifact-opening" :aria-expanded="intent?slot===rowKey(card):undefined" :aria-current="!intent&&slot===rowKey(card)?'true':undefined" @click="intent&&slot===rowKey(card)?close():open(card)">
         <span class="artifact-title" :title="card.title">{{card.title}}<Icon :name="slot===rowKey(card)?'down':'right'" :size="15"/></span>
         <span v-if="intent&&slot!==rowKey(card)" class="artifact-summary">{{intentSynopsis(card)}}</span><span v-else-if="!intent&&card.text" class="artifact-summary">{{card.text}}</span>
-        <span v-else-if="!intent&&card.kind==='report'" class="artifact-summary">查看原报告</span>
-        <span v-else-if="!intent" class="artifact-summary">查看原产物</span>
        </button>
        <div class="artifact-meta"><button v-if="!intent" type="button" class="artifact-matter" @click="emit('open-matter',card.matter)">{{card.matter.title}}</button><span v-if="intent" class="intent-live-status">{{taskLabel(card.status)}}</span><span v-if="card.taskTitle&&card.taskTitle!==card.matter.title" class="artifact-source">{{card.taskTitle}}</span><span>{{shortTime(card.at)}}</span><span v-if="card.tag" class="item-tag">#{{card.tag}}</span><span v-if="card.archived" class="archived-label">归档</span><RevisionButtons v-if="intent&&slot===rowKey(card)&&detail" class="intent-inline-versions" :older="detail.card.older" :newer="detail.card.newer" :busy="reading" label="切换意图版本" :caption="detail.card.current?'当前':'历史'" @select="key=>open(card,key)"/></div>
        <div v-if="intent&&slot===rowKey(card)" class="artifact-opened">

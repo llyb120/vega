@@ -1,7 +1,7 @@
 import {readBotActiveIntents,ActiveIntentChanged,InvalidActiveIntentCursor} from "../../core/bot-active-intents";
 import { HistoryCatalog,validCatalogId,validHistoryCursor,validDirectoryCursor } from "../../core/historical-matters";
 import {readRsiMatterGrant,hasRsiMatterEdge} from "../../core/rsi-matter";
-import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,matterDirectoryProgress} from "../../core/matter-outcomes";
+import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,matterDirectoryProgress,workspaceUpdateTabs,workspaceUpdateState,workspaceUpdateReceipt,pendingWorkspaceUpdate,presentedWorkspaceUpdateReceipt,acknowledgeWorkspaceUpdate,type WorkspaceUpdateTab} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
 import {tabScope} from "../../core/server-tab-pool";
 import {saveServerTabCapacity,serverTabCapacityStatus} from "../../core/server-tab-capacity-config";
@@ -1272,7 +1272,7 @@ export default defineEventHandler(async (event) => {
         const addTodo = method === "POST" && path.length === 2 && a.action === "add" && a.kind === "todo";
         const capabilities = (access.skills || access.mcp) && ["capabilities", "skills", "mcp"].includes(path[2]);
         const browser = access.browser && (path[2] === "chrome" || (path[2] === "tasks" && path[4] === "chrome"));
-        check(avatarOnly || (method === "GET" && path[2] === "avatar") || taskRead ||
+        check(avatarOnly || (method === "GET" && path[2] === "avatar") || taskRead || path.length===3&&path[2]==="workspace-updates"&&["GET","POST"].includes(method) ||
           (access.writable && (chat || control || versionAnnotationWrite || addTodo || capabilities || browser)), 403, "没有此共享权限");
       }
       if (path[2] === "tags" && path.length === 3 && method === "POST") {
@@ -1311,7 +1311,7 @@ export default defineEventHandler(async (event) => {
           : 0;
         return { seq, unread };
       }
-      if (method !== "GET") check(user.role !== "viewer", 403, "只读账号不能执行操作");
+      if (method !== "GET" && !(method==="POST"&&path.length===3&&path[2]==="workspace-updates")) check(user.role !== "viewer", 403, "只读账号不能执行操作");
       if (path[2] === "copy" && path.length === 3 && method === "POST") {
         check(typeof a.targetUserId === "string" && a.targetUserId.trim().length > 0, 400, "targetUserId required");
         const result = await engine.copyEmployee(user, employee.employeeId, {
@@ -1534,6 +1534,33 @@ export default defineEventHandler(async (event) => {
         check(index, 404, "对话不存在");
         return index;
       }
+      // Own read watermark only; shared read-only viewers can acknowledge
+      // their own visible page, never a task, another account or another Bot.
+      if(path[2]==="workspace-updates"&&path.length===3&&["GET","POST"].includes(method)){
+        setHeader(event,"Cache-Control","no-store");
+        check(!query.size,400,"Invalid workspace update query");
+        const snapshot=async()=>{
+          const liveUser=await auth.user(user.id),p=await employee.profile(),s=await getShare(store,p);
+          const live=liveUser&&botAccess(p,s,liveUser);
+          check(!employee.deleting&&liveUser&&!liveUser.disabled&&live?.visible&&p.ownerId===base.ownerId&&live.mine===access.mine&&live.writable===access.writable,404,"工作区不可用");
+          const dialog=live.mine?p.chatSession:s?.members.find(m=>m.userId===user.id)?.session;
+          const grant=await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,dialog);
+          const epoch=live.mine?undefined:await store.object<string>("bot-history-grant",employee.employeeId+":"+user.id);
+          return {view:{user:user.id,mine:live.mine,writable:live.writable,alignment:alignmentEnabled(p),share:s,grant},stamp:JSON.stringify([live.mine,live.writable,liveUser.role,grant,epoch,live.mine?null:s?.members.find(m=>m.userId===user.id),alignmentEnabled(p)])};
+        };
+        if(method==="POST"){
+          check(workspaceUpdateTabs.includes(a.tab as WorkspaceUpdateTab)&&typeof a.token==="string"&&/^[a-f0-9]{64}$/.test(a.token)&&Object.keys(a).every(k=>["tab","token"].includes(k)),400,"Invalid workspace update receipt");
+          return await store.transaction(async()=>{
+            const current=await snapshot();
+            check(await acknowledgeWorkspaceUpdate(store,employee.employeeId,base.ownerId,current.view,a.tab as WorkspaceUpdateTab,a.token),409,"工作区已更新");
+            check((await snapshot()).stamp===current.stamp,404,"工作区不可用");
+            return {ok:true};
+          });
+        }
+        const current=await snapshot(),result=await workspaceUpdateState(store,employee.employeeId,base.ownerId,current.view);
+        check((await snapshot()).stamp===current.stamp,404,"工作区不可用");
+        return result;
+      }
       // Unified directory is read-only; archive references are not executable matter IDs.
       if(path[2]==="matters"&&path.length===3&&method==="GET"&&query.has("view")){
         setHeader(event,"Cache-Control","no-store");
@@ -1552,6 +1579,8 @@ export default defineEventHandler(async (event) => {
           const progress=await matterDirectoryProgress(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:view.alignment,share,grant:directoryGrant},initialDialog,items);
           return items.map(item=>({...item,...progress.get(item.id)}));
         }):await store.transaction(()=>h.records(anchor!,before,query.get("lane")==="intents"));
+        const updateReceipt=mode==="directory"&&result&&"items" in result?await workspaceUpdateReceipt(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:view.alignment,share,grant:directoryGrant},"intent",
+          [...result.items,...(result.focused?[result.focused]:[])].flatMap(i=>i.recent?[{matter:i.id,key:i.recent.key}]:[])):undefined;
         const liveUser=await auth.user(user.id),p=await employee.profile(),liveShare=await getShare(store,p);
         const live=liveUser&&botAccess(p,liveShare,liveUser);
         // Recheck both the BOT and the source group grant before returning pointers.
@@ -1560,7 +1589,7 @@ export default defineEventHandler(async (event) => {
         const liveDirectoryGrant=mode==="directory"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,liveDialog):undefined;
         check(result&&!employee.deleting&&!liveUser?.disabled&&p.ownerId===base.ownerId&&live?.visible&&live.mine===access.mine&&
           live.writable===access.writable&&grant(liveShare)===grant(share)&&alignmentEnabled(p)===view.alignment&&directoryGrant===liveDirectoryGrant&&initialDialog===liveDialog,404,"事项不可用");
-        return result;
+        return {...result,...(updateReceipt&&{updateReceipt})};
       }
       if(path[2]==="matters"&&path.length===3&&method==="GET"){
         setHeader(event,"Cache-Control","no-store");
@@ -1582,15 +1611,19 @@ export default defineEventHandler(async (event) => {
           [...query.keys()].every(k=>["limit","before","exact"].includes(k)&&query.getAll(k).length===1)&&!(query.has("before")&&query.has("exact")),400,"Invalid active intent query");
         const dialog=access.mine?profile.chatSession:share?.members.find(m=>m.userId===user.id)?.session;
         const grant=await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,dialog);
+        // Prepare the unread candidate before the active page's final source
+        // fence, then match purely against its actual returned current cards.
+        const pendingUpdate=!query.has("exact")?await pendingWorkspaceUpdate(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant},"intentions"):undefined;
         let result;
         try{result=await readBotActiveIntents(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant},limit,query.get("before")??undefined,query.get("exact")??undefined);}
         catch(err){if(err instanceof InvalidActiveIntentCursor)check(false,400,"Invalid active intent cursor");if(err instanceof ActiveIntentChanged)check(false,409,"Active intent changed; refresh");throw err;}
+        const updateReceipt=result&&"cards" in result?presentedWorkspaceUpdateReceipt(pendingUpdate,"intentions",result.cards.map(c=>({matter:c.matter.id,key:c.key}))):undefined;
         const liveUser=await auth.user(user.id),liveProfile=await employee.profile(),liveShare=await getShare(store,liveProfile),live=liveUser&&botAccess(liveProfile,liveShare,liveUser);
         const liveDialog=live?.mine?liveProfile.chatSession:liveShare?.members.find(m=>m.userId===user.id)?.session;
         const liveGrant=await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,liveDialog);
         check(result&&live?.visible&&!liveUser?.disabled&&live.mine===access.mine&&live.writable===access.writable&&
           liveProfile.ownerId===base.ownerId&&alignmentEnabled(liveProfile)===alignmentEnabled(profile)&&grant===liveGrant&&JSON.stringify(liveShare)===JSON.stringify(share)&&!employee.deleting,404,"意图不可用");
-        return result;
+        return {...result,...(updateReceipt&&{updateReceipt})};
       }
       if(path[2]==="artifact-feed"&&path.length===3&&method==="GET"){
         setHeader(event,"Cache-Control","no-store");
@@ -1603,12 +1636,13 @@ export default defineEventHandler(async (event) => {
         let result;
         try{result=await readBotArtifactFeed(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant},limit,query.get("before")??undefined,query.get("exact")??undefined,matter);}
         catch(err){if(err instanceof Error&&err.message==="Invalid artifact cursor")check(false,400,"Invalid artifact cursor");throw err;}
+        const updateReceipt=result&&"cards" in result&&!query.has("exact")&&!matter?await workspaceUpdateReceipt(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant},"artifacts",result.cards.map(c=>({matter:c.matter.id,key:c.key}))):undefined;
         const liveUser=await auth.user(user.id),liveProfile=await employee.profile(),liveShare=await getShare(store,liveProfile),live=liveUser&&botAccess(liveProfile,liveShare,liveUser);
         const liveDialog=live?.mine?liveProfile.chatSession:liveShare?.members.find(m=>m.userId===user.id)?.session;
         const liveGrant=await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,liveDialog);
         check(result&&live?.visible&&!liveUser?.disabled&&live.mine===access.mine&&live.writable===access.writable&&
           liveProfile.ownerId===base.ownerId&&grant===liveGrant&&JSON.stringify(liveShare)===JSON.stringify(share)&&!employee.deleting,404,"产物不可用");
-        return result;
+        return {...result,...(updateReceipt&&{updateReceipt})};
       }
       if(path[2]==="tasks"&&path[4]==="matter-feed"&&path.length===5&&method==="GET"){
         setHeader(event,"Cache-Control","no-store");
@@ -1625,6 +1659,7 @@ export default defineEventHandler(async (event) => {
           if(err instanceof Error&&/^Invalid (event reference|matter cursor)$/.test(err.message))check(false,400,"Invalid matter cursor");
           throw err;
         }
+        const updateReceipt=lane==="timeline"&&result&&"cards" in result&&!query.has("exact")?await workspaceUpdateReceipt(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant},"intent",result.cards.filter(c=>c.kind!=="intent"||c.current).map(c=>({matter:result!.matterId,key:c.key}))):undefined;
         const liveUser=await auth.user(user.id),liveProfile=await employee.profile(),liveAnchor=await employee.findTask(id);
         const liveShare=await getShare(store,liveProfile),live=liveUser&&botAccess(liveProfile,liveShare,liveUser);
         const liveDialog=live?.mine?liveProfile.chatSession:liveShare?.members.find(m=>m.userId===user.id)?.session;
@@ -1643,7 +1678,7 @@ export default defineEventHandler(async (event) => {
           // This read has just revalidated the original owner grant. It is
           // history, not authorization to continue a stopped or independent
           // RSI execution through the ordinary DM matter composer.
-          return {...result,canReply,...(anchor.rsi?.kind==="plan"&&{replyMode:"rsi_history"})};
+          return {...result,canReply,...(updateReceipt&&{updateReceipt}),...(anchor.rsi?.kind==="plan"&&{replyMode:"rsi_history"})};
         }
         return result;
       }

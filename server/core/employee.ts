@@ -1,7 +1,7 @@
 import {checkRoute,commitRoute,type RouteBinding} from "./dm-route-manifest";
 import {quoteTaskInstructions,type QuoteBinding} from "./dm-quote-route";
 import {mixedInstructions,type NamedBinding} from "./dm-mixed-route";
-import { indexMatterStep, indexMatterIntent, indexMatterReport,indexMatterClarification } from "./matter-outcomes";
+import { indexMatterStep, indexMatterIntent, indexMatterReport,indexMatterClarification,indexWorkspaceRsiIntent } from "./matter-outcomes";
 import {TabStageLease,type TabTaskSeat} from "./tab-stage-lease";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
 import { registerRsiMatterGrant, bindRsiMatterWork, readRsiMatterGrant, RSI_MATTER_GRANT, type RsiMatterGrant } from "./rsi-matter";
@@ -9988,6 +9988,7 @@ export class Employee {
       schedule: { dueAt: now, repeat: { kind: "interval", everyMinutes: 15 }, request: text, byOwner: true },
     };
     await registerRsiMatterGrant(this.store,this.employeeId,s.ownerId,task,s.instruction);
+    await indexWorkspaceRsiIntent(this.store,this.employeeId,s.ownerId,task);
     s.tasks.push(task);
     return task;
   }

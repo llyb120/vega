@@ -28,6 +28,7 @@ import { clearChatCache, pruneChatCache } from "./chat-cache.js";
 import { mergeMessages } from "./chat-history.js";
 import { markSeen, seenSeq } from "./seen.js";
 import EmployeeHeader from "./EmployeeHeader.vue";
+import {useWorkspaceUpdates} from "./use-workspace-updates.js";
 import AppSidebar from "./AppSidebar.vue";
 const OnboardingIntro = defineVaporAsyncComponent(() => import("./OnboardingIntro.vue"));
 const OnboardingGuide = defineVaporAsyncComponent(() => import("./OnboardingGuide.vue"));
@@ -401,6 +402,7 @@ const employee = ref({
   employeeChatEpoch = ref(0),
   employeeScheduleVersion = ref(0),
   employeeIntentRevision = ref(0),
+  workspaceUpdateRevision = ref(0),
   employeeFinishedLimit = ref(50),
   employeeIncludeAllTasks = ref(false),
   loadingMoreHistory = ref(false),
@@ -929,8 +931,11 @@ const desktopSplit = computed(() => workspacePanelOpen.value && !employee.value.
   employeeTabs.value.some(([id])=>id==="chat") && conversationWidth.value >= 920);
 const panelMin = 430, chatMin = 420, splitGap = 8;
 const panelMax = computed(() => Math.max(panelMin,conversationWidth.value-chatMin-splitGap));
+// Golden split of the actual usable workspace, excluding the divider.
+// Keep the user's already adjusted ratio and both minimum usable pane widths.
+const goldenPanelShare = (Math.sqrt(5)-1)/2;
 const panelWidth = computed(() => Math.round(Math.min(panelMax.value,Math.max(panelMin,
-  panelRatio.value===null?Math.min(880,conversationWidth.value*.50):conversationWidth.value*panelRatio.value))));
+  panelRatio.value===null?(conversationWidth.value-splitGap)*goldenPanelShare:conversationWidth.value*panelRatio.value))));
 const chatVisible = computed(() => employeeTab.value === "chat" || desktopSplit.value);
 const chatCompact = computed(() => narrow.value || desktopSplit.value&&conversationWidth.value-panelWidth.value-splitGap<610);
 watch(conversationSurface,(el,_old,onCleanup)=>{
@@ -970,6 +975,11 @@ function closeWorkspacePanel(){
   const bot=selectedEmployee.value;void employeeTabChanged("chat");
   void nextTick(()=>{if(selectedEmployee.value===bot&&employeeTab.value==="chat")document.querySelector('.employee-header [aria-current="page"]')?.focus({preventScroll:true});});
 }
+const {state:workspaceUpdates,seen:seenWorkspaceUpdate}=useWorkspaceUpdates({
+  scope:()=>employeeWorkspaceActive.value&&!creatingEmployee.value&&user.value&&selectedEmployee.value&&employee.value.id===selectedEmployee.value&&selectedEmployeeSummary.value?
+    {bot:selectedEmployee.value,key:JSON.stringify([user.value.id,user.value.role,selectedEmployee.value,employee.value.mine,employee.value.readOnly,employeeChatEpoch.value])}:undefined,
+  revision:workspaceUpdateRevision,api,currentTab:()=>employeeTab.value
+});
 
 // This flag belongs to this window only. Seeing another device's active
 // progress is not permission to open a dialog here.
@@ -2310,6 +2320,7 @@ function handleEvent(event) {
     }
     const forCurrent = !event.data?.employeeId || event.data.employeeId === selectedEmployee.value;
     if (forCurrent) {
+      workspaceUpdateRevision.value++;
       if(["intent","artifacts","intentions"].includes(employeeTab.value))employeeIntentRevision.value++;
       if (employeeSession.value) employeeSessionVersion.value++;
       if (typeof employeeScheduleVersion !== "undefined") employeeScheduleVersion.value++;
@@ -3825,6 +3836,7 @@ const unread = useUnread(
             :tabs="employeeTabs"
             :tab="employeeTab === 'tasks' ? 'intent' : employeeTab"
             :counts="employeeCounts"
+            :updates="workspaceUpdates"
             :deleting="employeeDeleting"
             @tab="employeeTabChanged"
             @copy="copyModalOpen = true"
@@ -3895,7 +3907,7 @@ const unread = useUnread(
               <MatterWorkspace
                 :key="user.id + ':' + selectedEmployee + ':' + Boolean(employee.mine) + ':' + Boolean(employee.readOnly) + ':' + user.role + ':' + employeeChatEpoch"
                 :employee-id="selectedEmployee" :api="api"
-                :tasks="employee.tasks" :active="employeeWorkspaceActive && employeeTab === 'intent'" :live-revision="employeeIntentRevision"
+                :tasks="employee.tasks" :active="employeeWorkspaceActive && employeeTab === 'intent'" :live-revision="employeeIntentRevision" @seen-update="seenWorkspaceUpdate"
                 :side-panel="desktopSplit" :preferred-task-id="employeeMatterAnchor || employeeIntentAnchor" :route-anchor="employeeMatterAnchor" :read-only="!canExecute || !!employee.readOnly"
                 @close="closeWorkspacePanel()" @open-chat="employeeTab = 'chat'"
                 @select-anchor="employeeIntentAnchor = $event" @navigate-anchor="navigateMatterAnchor" @invalid-anchor="clearInvalidMatterAnchor" @open-artifacts="openMatterArtifacts"
@@ -3907,7 +3919,7 @@ const unread = useUnread(
           <div v-if="['artifacts','intentions'].includes(employeeTab)&&employeeWorkspaceActive&&selectedEmployee&&employee.id===selectedEmployee&&user&&selectedEmployeeSummary&&employeeTabs.some(([id])=>id===employeeTab)" class="employee-tab-pane">
             <BotArtifactWorkspace :key="employeeTab+':'+user.id+':'+selectedEmployee+':'+Boolean(employee.mine)+':'+Boolean(employee.readOnly)+':'+user.role+':'+employeeChatEpoch"
               :employee-id="selectedEmployee" :api="api" :tasks="employee.tasks" :focus="employeeTab==='artifacts'?employeeArtifactFocus:undefined" :read-only="!canExecute || !!employee.readOnly"
-              :side-panel="desktopSplit" :mode="employeeTab" :live-revision="employeeIntentRevision"
+              :side-panel="desktopSplit" :mode="employeeTab" :live-revision="employeeIntentRevision" @seen-update="seenWorkspaceUpdate"
               @close="closeWorkspacePanel()" @clear-focus="employeeArtifactFocus=null" @open-matter="openArtifactMatter" @open-task="openEmployeeTask"/>
           </div>
             </div>
