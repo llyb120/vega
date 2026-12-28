@@ -4443,6 +4443,22 @@ export class Employee {
       }
       return;
     }
+    if(payload.kind==="assist"){
+      if(!profile?.ownerId||!String(detailRaw||"").trim())return;
+      const recipient=taskCreator(task,profile.ownerId),current=await this.findTask(task.id);
+      // An already answered/replaced request cannot raise a late personal
+      // reminder; the original creator, not the execution owner, receives it.
+      if(!current||current.status!==task.status||current.attentionSeq!==task.attentionSeq||
+         taskCreator(current,profile.ownerId)!==recipient||
+         JSON.stringify([current.waiting,current.waitingAssist,current.approval,current.pendingActionApproval?.actionId])!==
+         JSON.stringify([task.waiting,task.waitingAssist,task.approval,task.pendingActionApproval?.actionId]))return;
+      const latestProfile=await this.profile(),latestShare=await getShare(this.store,latestProfile);
+      if(latestProfile.ownerId!==profile.ownerId||recipient!==profile.ownerId&&latestShare?.members.find(m=>m.userId===recipient)?.access!=="use")return;
+      const actor=await this.store.one("SELECT role,disabled FROM web_users WHERE id=?",recipient);
+      if(!actor||actor.disabled||actor.role==="viewer")return;
+      this.runtime.emit("task_notice",payload,undefined,recipient);
+      return;
+    }
     if (share) {
       for (const member of share.members) {
         if (member.access !== "revoked") this.runtime.emit("task_notice", payload, undefined, member.userId);

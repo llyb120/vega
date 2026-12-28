@@ -1412,4 +1412,23 @@ if (typeof onUnmounted === "function") {
 @media (max-height: 560px) and (max-width: 1024px) {
   .remote-text-hint, .remote-mode-hint, .browser-capture figcaption { display: none; }
 }
+
+/* The desktop tool may occupy a narrow, adjustable right pane. */
+@container employee-auxiliary (max-width: 767px) {
+  .browser-toolbar { padding: 4px 8px; gap: 4px; }
+  .browser-heading { display: none; }
+  .browser-tab { max-width: 160px; }
+  .conn-label, .btn-label { display: none; }
+  .browser-status { margin-left: auto; }
+  .browser-status button { width: 36px; padding: 0; }
+  .browser-address { gap: 6px; padding: 6px 8px; }
+  .address-actions .badge, .url-more, .address-actions .ghost span { display: none; }
+  .browser-image img { inset: 6px 6px auto; max-width: calc(100% - 12px); max-height: calc(100% - 12px); }
+  .caption-tip, .remote-mode-hint { display: none; }
+  .remote-controls { padding: 6px 8px max(6px, env(safe-area-inset-bottom, 0px)); }
+  .remote-row { flex-wrap: wrap; }
+  .remote-toolbar span { display: none; }
+  .remote-text { flex: 1 1 100%; order: -1; }
+  .remote-text textarea { height: 36px; font-size: 16px; }
+}
 </style>

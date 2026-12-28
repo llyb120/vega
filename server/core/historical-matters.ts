@@ -4,20 +4,22 @@ import {createHash} from "node:crypto";
 import type {Store} from "./store";
 import type {Task} from "./employee";
 import {registeredMatter,scopeKey,taskMatterScope,fitsTask,memberKey,LEGACY_MATTER_EDGE,type LegacyMatterEdge,type MatterRecord,type MatterMember,type MatterScope} from "./matters";
-import {canUseHistoryDialog,taskTagFields, type BotShare} from "./bot-sharing";
+import {canUseHistoryDialog,taskCreator,taskTagFields, type BotShare} from "./bot-sharing";
 import {publishedHistory,type DeliveryVersion} from "./delivery-versions";
 import {isFinalDeliveryVersionStatus} from "../../shared/delivery-version-history";
 import {effectiveIntent,intentId,intentDetail} from "./matter-intent-projection";
 import {RETIRED_TASK_HISTORY,deliveryOwnerBinding,retiredContext} from "./retired-task-history";
 import {RSI_MATTER_GRANT,RSI_MATTER_WORK,rsiPresentationOrigin,validRsiGrant,validRsiMatterWork,type RsiMatterGrant,type RsiMatterWork} from "./rsi-matter";
-export type ArchiveView={employee:string;owner:string;user:string;mine:boolean;alignment?:boolean;share?:BotShare};
+import {attentionToken,personalActiveMarks,personalMatterStates,setPersonalMatterMark,type AttentionScope,type AttentionRequest,type MatterAttention,type PersonalMatterMark} from "./matter-attention";
+export type ArchiveView={employee:string;owner:string;user:string;mine:boolean;alignment?:boolean;share?:BotShare;attention?:AttentionScope};
 type Item={id:string;anchor:string;title:string;tag?:string;createdAt?:number;historical?:true};
 type Activity="working"|"waiting"|"queued"|"quiet"|"unknown";
-type DirectoryItem=Item&{activity:Activity;canReply?:boolean;recent?:{key:string;at:number;kind:string;title:string;text?:string}};
+type DirectoryItem=Item&{activity:Activity;attention?:MatterAttention;canReply?:boolean;recent?:{key:string;at:number;kind:string;title:string;text?:string}};
 type DirectoryCursor={phase:"active";stamp:string;offset:number}|{phase:"quiet";stamp?:string;after?:string;skip?:string};
 const directoryPageSize=30;
 const activityTime=(item:DirectoryItem)=>item.recent?.at||item.createdAt||0;
-const byActiveProgress=(a:DirectoryItem,b:DirectoryItem)=>activityRank[b.activity]-activityRank[a.activity]||activityTime(b)-activityTime(a)||(a.id===b.id?0:a.id<b.id?-1:1);
+const attentionRank=(item:DirectoryItem)=>item.attention?.requests.length?2:item.attention?.marked?1:0;
+const byActiveProgress=(a:DirectoryItem,b:DirectoryItem)=>attentionRank(b)-attentionRank(a)||activityRank[b.activity]-activityRank[a.activity]||activityTime(b)-activityTime(a)||(a.id===b.id?0:a.id<b.id?-1:1);
 const activityRank:Record<Activity,number>={unknown:0,quiet:1,queued:2,waiting:3,working:4};
 function liveActivity(status:string):Activity{
  if(["running","recovering","in_progress"].includes(status))return "working";
@@ -46,7 +48,7 @@ function decodeId(v:string){if(!/^old\.[\w-]{1,684}$/.test(v))return;const id=Bu
 export function validCatalogId(v:string){return isNative(v)||!!decodeId(v);}
 function title(t:Shape){return (typeof t.title==="string"&&t.title.trim())||(typeof t.text==="string"&&t.text.trim())||"未命名事项";}
 const cut=(s:string)=>Array.from(s.replace(/\s+/g," ").slice(0,320)).slice(0,80).join("");
-const fields=["id","employeeId","creatorId","title","tag","status","createdAt","finishedAt","matterId","chainId","chainSeq","businessParentId","parentId","retryOf","edgeKind","origin","group","creatorId","scheduleTemplateId","spawnedFromScheduleTemplateId","silent","dutyId","fromDuty"];
+const fields=["id","employeeId","creatorId","title","tag","status","createdAt","finishedAt","matterId","chainId","chainSeq","businessParentId","parentId","retryOf","edgeKind","origin","group","creatorId","scheduleTemplateId","spawnedFromScheduleTemplateId","silent","dutyId","fromDuty","attentionSeq","revision"];
 function shape(store:Store,withIntent=false){
  const sqlite=store.db.dialect==="sqlite";
  const obj=[...new Set(fields)].map(k=>"'"+k+"',JSON_EXTRACT(data,'$."+k+"')");
@@ -63,6 +65,15 @@ function shape(store:Store,withIntent=false){
 
  for(const [k,path] of [["actorSession","$.chatSource.session"],["confirmedBy","$.routing.confirmedBy"],["locked","$.routing.locked"],["ownerToken","$.owner.token"],["split","$.dmDispatch.split"],["chatSeq","$.chatSource.seq"]])obj.push("'"+k+"',JSON_EXTRACT(data,'"+path+"')");
  obj.push("'text',SUBSTR("+(sqlite?"JSON_EXTRACT(data,'$.text')":"JSON_UNQUOTE(JSON_EXTRACT(data,'$.text'))")+",1,160)");
+ // Read only the existence of a genuine human-input prompt, never another
+ // participant's question, approval contents or credential form.
+ const scalar=(path:string)=>sqlite?"JSON_EXTRACT(data,'"+path+"')":"JSON_UNQUOTE(JSON_EXTRACT(data,'"+path+"'))";
+ const type=(path:string)=>sqlite?"JSON_TYPE(data,'"+path+"')":"JSON_TYPE(JSON_EXTRACT(data,'"+path+"'))";
+ const prompt=(path:string)=>"LOWER("+type(path)+") IN ('text','string') AND LENGTH(TRIM("+scalar(path)+"))>0";
+ obj.push("'humanInput',CASE WHEN "+prompt("$.waiting")+" OR "+prompt("$.waitingAssist.title")+" THEN 1 ELSE 0 END",
+  "'humanApproval',CASE WHEN "+prompt("$.approval")+" OR "+prompt("$.approval.action")+" OR "+prompt("$.approval.summary")+" THEN 1 ELSE 0 END",
+  "'attentionPrivateOwner',"+scalar("$.deliveryVersions"+(sqlite?"[#-1]":"[last]")+".ownerOnly"),"'attentionApprovalId',"+scalar("$.pendingActionApproval.actionId"));
+
  if(withIntent){
   // Select only the latest effective-version candidate from each active
   // source. Do not load old history arrays, full drafts or tool transcripts.
@@ -352,6 +363,85 @@ export class HistoryCatalog {
   * registered/legacy/RSI identity projector supplies the canonical entry.
   * This replaces the old 128-row guess, which could hide an older running
   * child behind terminal history. */
+ /** The registry/legacy source projector and current creator grant, not
+  * simply status, decide whether a request belongs to this reader. */
+ private async ownRequest(t:Shape,item:Item):Promise<AttentionRequest|undefined>{
+  if(!this.v.attention?.writable||taskCreator(t,this.v.owner)!==this.v.user||t.group||
+   t.attentionPrivateOwner&&t.attentionPrivateOwner!==this.v.user||!(ordinary(t)||dedicated(t)&&t.rsiKind==="work"&&this.v.mine))return;
+  const kind=t.status==="waiting"&&t.humanInput?"input":t.status==="approval"&&t.humanApproval?"approval":undefined;
+  if(!kind)return;
+  if(ordinary(t)){
+   if(t.matterId){
+    const record=await this.reg(t);if(!record||record.id!==item.id||record.scope.actorId!==this.v.user)return;
+    if(record.scope.kind==="dm"){
+     if(t.actorSession!=null){
+      // An explicit source must agree; registry membership cannot override it.
+      if(await this.scoped(t)!==scopeKey(record.scope))return;
+     }else{
+      // Host-authorized redispatch can inherit a genuine registered matter
+      // without copying chatSource. Resolve that exact registered dialog,
+      // not an inferred chain or current/default conversation, and require
+      // the original actor's live grant (including the shared DM session).
+      const scope=await taskMatterScope(this.store,this.v.employee,this.v.owner,t,record.scope.dialogId);
+      if(!scope||scope.kind!=="dm"||scopeKey(scope)!==scopeKey(record.scope)||
+       scope.actorId!==scope.ownerId&&!await canUseHistoryDialog(this.store,scope.employeeId,scope.actorId,scope.dialogId))return;
+     }
+    }else if(record.scope.kind==="direct"&&t.actorSession)return;
+   }else if(!await this.scoped(t))return;
+  }
+  return {kind,task:t.id,title:cut(title(t)),stamp:eventDigest([item.id,t.id,kind,t.attentionSeq??0,t.revision??0,t.attentionApprovalId??null])};
+ }
+ private async personalMarks(){
+  const result=new Map<string,{item:Item;mark:PersonalMatterMark}>();if(!this.v.attention)return result;
+  for(const mark of await personalActiveMarks(this.store,this.v.attention)){
+   let item=await this.exact(mark.matter);
+   // A mark on an original legacy root can follow only the genuine
+   // materialization of that exact stored source. No title or content guess.
+   if(!item&&mark.matter===archiveId(mark.anchor)&&mark.source){
+    const edge=await this.store.object<LegacyMatterEdge>(LEGACY_MATTER_EDGE,mark.anchor),t=await this.task(mark.anchor);
+    if(t?.matterId&&legacySourceDigest(t,true)===mark.source){
+     const record=await this.reg(t);
+     if(record?.rootTaskId===mark.anchor)item=await this.exact(record.id);
+     else if(edge?.employee===this.v.employee&&edge.source===mark.source&&t.matterId===edge.matter){
+      const member=await this.store.object<MatterMember>("matter-members:"+this.v.employee+":"+edge.matter,edge.member);
+      if(member?.taskId===mark.anchor&&member.binding===edge.binding)item=await this.exact(edge.matter);
+     }
+    }
+   }
+   if(!item)continue;
+   const prior=result.get(item.id);
+   // Native marks take precedence over a migrated original; an old source
+   // may never replace the current explicitly chosen membership.
+   if(!prior||mark.matter===item.id)result.set(item.id,{item,mark});
+  }
+  return result;
+ }
+ /** A directory read is normal WAL metadata, not a writer lock. After
+  * slower publication projection, re-read the exact attention sources and
+  * private marks, so a completed/deleted/changed request cannot be returned
+  * as a current action just because its earlier directory read was delayed. */
+ async attentionCurrent(items:DirectoryItem[]){
+  const scope=this.v.attention;if(!scope)return true;
+  const fresh=new HistoryCatalog(this.store,this.v),marks=await fresh.personalMarks();
+  const states=await personalMatterStates(this.store,scope,items.map(i=>i.id));
+  for(const i of items){
+   if(!i.attention)continue;
+   const mark=marks.get(i.id)?.mark||states.get(i.id);
+   if(i.attention.marked!==!!marks.get(i.id)||i.attention.token!==attentionToken(scope,i.id,mark))return false;
+   for(const r of i.attention.requests){
+    const t=await fresh.task(r.task),current=t&&await fresh.item(t);
+    if(!t||current?.id!==i.id||(await fresh.ownRequest(t,current))?.stamp!==r.stamp)return false;
+   }
+  }
+  return true;
+ }
+ async changeAttention(id:string,marked:boolean,token:string){
+  const scope=this.v.attention,item=scope&&await this.exact(id);if(!scope||!item)return "missing" as const;
+  const projected=(await this.personalMarks()).get(id)?.mark;
+  const mark=projected||(await personalMatterStates(this.store,scope,[id])).get(id);
+  const source=id===archiveId(item.anchor)?await this.task(item.anchor):undefined;
+  return await setPersonalMatterMark(this.store,scope,id,item.anchor,source&&legacySourceDigest(source,true),mark,token,marked)?"ok" as const:"stale" as const;
+ }
  private async activeDirectory(){
   const items=new Map<string,DirectoryItem>();let cursor:string|undefined;
   for(;;){
@@ -360,7 +450,13 @@ export class HistoryCatalog {
     const t=this.cache.get(row.id);if(!t||!activeHistory(t.status))continue;
     const item=await this.item(t);if(!item)continue;
     const state=liveActivity(t.status),prior=items.get(item.id);
-    if(!prior||activityRank[state]>activityRank[prior.activity])items.set(item.id,{...item,activity:state});
+    const entry=prior||{...item,activity:state};
+    if(!prior||activityRank[state]>activityRank[entry.activity])entry.activity=state;
+    if(this.v.attention){
+     const request=await this.ownRequest(t,item);
+     if(request){entry.attention??={marked:false,requests:[],token:""};entry.attention.requests.push(request);}
+    }
+    items.set(item.id,entry);
    }
    if(rows.length<64)break;
    const tail=rows.at(-1)!;cursor=tail.created+":"+tail.seq;
@@ -399,9 +495,25 @@ export class HistoryCatalog {
   return {items,...(more&&cursor&&{before:cursor}),...(skip&&{skip})};
  }
  async list(before?:string,focus?:string,source?:string,decorate:(items:DirectoryItem[])=>Promise<DirectoryItem[]>=async items=>items){
-  const active=await this.activeDirectory();
-  const stamp=eventDigest([this.v.employee,this.v.owner,this.v.user,this.v.mine,[...active.values()]
-    .map(i=>[i.id,i.activity]).sort((a,b)=>String(a[0])<String(b[0])?-1:String(a[0])>String(b[0])?1:0)]);
+  const active=await this.activeDirectory(),scope=this.v.attention,marks=await this.personalMarks();
+  // Followed historical entries occupy the same first priority phase, not
+  // a client-only sort of whichever history page happened to be loaded.
+  for(const {item,mark} of marks.values()){
+   const row=active.get(item.id)||{...item,activity:"quiet" as const};
+   row.attention={marked:true,requests:row.attention?.requests||[],token:attentionToken(scope!,item.id,mark)};
+   active.set(item.id,row);
+  }
+  const stamp=eventDigest([this.v.employee,this.v.owner,this.v.user,this.v.mine,scope?.id,[...active.values()]
+    .map(i=>[i.id,i.activity,i.attention?.marked??false,i.attention?.requests.map(r=>[r.kind,r.task,r.stamp]).sort()]).sort((a,b)=>String(a[0])<String(b[0])?-1:String(a[0])>String(b[0])?1:0)]);
+  const originalDecorate=decorate;
+  decorate=async items=>{
+   const result=await originalDecorate(items);
+   if(!scope)return result;
+   const states=await personalMatterStates(this.store,scope,result.map(i=>i.id));
+   return result.map(i=>{const mark=marks.get(i.id)?.mark||states.get(i.id);
+    return {...i,attention:{marked:!!marks.get(i.id),requests:i.attention?.requests||[],token:attentionToken(scope,i.id,mark)}};
+   });
+  };
   const prior=directoryCursor(before);let phase=prior?.phase||"active",reset=false,items:DirectoryItem[]=[],next:string|undefined;
   // A terminal-page continuation only needs the current authorized active
   // identity set. Do not repeatedly fetch all active publication summaries
@@ -437,7 +549,7 @@ export class HistoryCatalog {
    }
   }
   const focused=focus?await this.exact(focus):source?await this.byTask(source):undefined;
-  const state=focused&&(items.find(i=>i.id===focused.id)||activeWithProgress.find(i=>i.id===focused.id)||((await decorate([{...focused,activity:active.get(focused.id)?.activity||"quiet"}]))[0]));
+  const state=focused&&(items.find(i=>i.id===focused.id)||activeWithProgress.find(i=>i.id===focused.id)||((await decorate([active.get(focused.id)||{...focused,activity:"quiet"}]))[0]));
   return {items,...(next&&{before:next}),...(reset&&{reset:true as const}),...(focus||source?{focused:state||null}:{})};
  }
  // Ordinary registered versions keep the existing recorded timeline. These

@@ -312,6 +312,8 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
     const current=intentId(active)===r.src;
     out.push({...base,older:undefined,current,task:t.id,title:v.goal,text:v.acceptance,...(full&&{detail:intentDetail(v)})});
    }else{
+    if(!view.writable||record.scope.actorId!==view.user||record.scope.kind==="dm"&&
+       !await historyPublicationGrant(store,employee,record.scope.ownerId,view.user,record.scope.dialogId))continue;
     const q=decision(t);if(!q||q.src!==r.src)continue;
     out.push({...base,older:undefined,title:"需要你决定",text:q.question,...(view.writable&&{task:t.id})});
    }

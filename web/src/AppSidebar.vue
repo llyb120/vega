@@ -257,10 +257,10 @@ const roleLabel = { admin: "管理员", operator: "操作用户", viewer: "只�
 const adminNav = [["debug", "调试会话", "调试", "code"]];
 const runningOf = (entry) => entry.inProgressTasks ?? entry.runningTasks ?? 0;
 const waitingOf = (entry) => entry.waitingTasks ?? Math.max(0, (entry.activeTasks || 0) - (entry.attentionTasks || 0) - runningOf(entry));
-function employeeTone(entry) { return entry.sleeping ? "idle" : entry.attentionTasks ? "warn" : runningOf(entry) ? "info" : waitingOf(entry) ? "idle" : ""; }
+function employeeTone(entry) { return entry.sleeping ? "idle" : entry.attentionTasks ? "idle" : runningOf(entry) ? "info" : waitingOf(entry) ? "idle" : ""; }
 function employeeLine(entry) {
   if (entry.sleeping) return "睡眠中";
-  if (entry.attentionTasks) return `${entry.attentionTasks} 项待你处理`;
+  if (entry.attentionTasks) return `${entry.attentionTasks} 项等待处理`;
   if (runningOf(entry)) return `${runningOf(entry)} 项进行中`;
   if (waitingOf(entry)) return `${waitingOf(entry)} 项等待中`;
   return "空闲";
@@ -335,9 +335,9 @@ const createButtonTitle = computed(() => {
             v-if="entry.attentionTasks"
             role="button"
             tabindex="0"
-            class="count warn nav-label count-action"
-            :title="entry.attentionTasks + ' 项待你处理，点击直达任务'"
-            :aria-label="'查看 ' + entry.name + ' 的 ' + entry.attentionTasks + ' 项待处理任务'"
+            class="count nav-label count-action"
+            :title="entry.attentionTasks + ' 项等待处理，打开事项'"
+            :aria-label="'查看 ' + entry.name + ' 的 ' + entry.attentionTasks + ' 项等待处理事项'"
             @click.stop="emit('open-tasks', entry.id)"
             @keydown.enter.stop.prevent="emit('open-tasks', entry.id)"
             @keydown.space.stop.prevent="emit('open-tasks', entry.id)"

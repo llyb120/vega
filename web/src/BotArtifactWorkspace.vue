@@ -174,7 +174,32 @@ function intentSynopsis(card){
  const text=String(card.text||"").trim();
  return !text?"展开查看验收标准":/[\r\n`*_<>{}\[\]]/.test(text)||Array.from(text).length>100?"展开查看验收标准与限制":text;
 }
-const dateKey=at=>{const d=new Date(at);return Number.isFinite(d.getTime())?d.toLocaleDateString("zh-CN",{year:"numeric",month:"long",day:"numeric"}):"未知日期";};
+// Directory labels use only already-authorized publication metadata. A
+// generic report kind is not its subject; a genuine artifact name wins.
+const cleanTitle=value=>String(value||"").trim().replace(/\s+/g," ");
+const genericArtifactTitle=value=>["","结论报告","归档报告","归档产物","报告","产物"].includes(cleanTitle(value));
+function artifactDirectoryTitle(card){
+ const title=cleanTitle(card.title);
+ if(!genericArtifactTitle(title))return title;
+ return [card.taskTitle,card.matter?.title].map(cleanTitle).find(x=>!genericArtifactTitle(x))||title||"产物";
+}
+function artifactDirectoryDescription(card){
+ const title=artifactDirectoryTitle(card),kind=card.kind==="report"?"报告":"产物";
+ const parts=[kind+(card.archived?" · 归档":""),dateKey(card.at)+" "+directoryTime(card.at)];
+ for(const name of [card.matter?.title,card.taskTitle]){
+  const value=cleanTitle(name);if(value&&value!==title&&!parts.includes(value))parts.push(value);
+ }
+ if(card.tag)parts.push("#"+card.tag);
+ if(card.text)parts.push(String(card.text)); // preserve the currently published summary for hover/assistive reading
+ return parts.join("\n");
+}
+const redundantMatter=card=>cleanTitle(card.matter?.title)===artifactDirectoryTitle(card);
+// Align day groups with the existing Beijing-time shortTime convention.
+const directoryDayFormat=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"long",day:"numeric"});
+const directoryTimeFormat=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+const dateKey=at=>{const d=new Date(at);return Number.isFinite(d.getTime())?directoryDayFormat.format(d):"未知日期";};
+const dateHeading=at=>{const full=dateKey(at),year=dateKey(Date.now()).split("年")[0];return full.startsWith(year+"年")?full.slice(year.length+1):full;};
+const directoryTime=at=>{const d=new Date(at);return Number.isFinite(d.getTime())?directoryTimeFormat.format(d):"";};
 const fileURL=(card,i)=>"/api/employees/"+E(props.employeeId)+"/tasks/"+E(card.task)+"/delivery-versions/"+E(card.version)+"/files/"+i;
 </script>
 <template>
@@ -194,15 +219,31 @@ const fileURL=(card,i)=>"/api/employees/"+E(props.employeeId)+"/tasks/"+E(card.t
    <ol v-if="rows.length" class="artifact-list">
     <li v-for="(card,index) in displayRows" :key="rowKey(card)" :data-artifact-key="card.key" :data-artifact-kind="card.kind" :data-intent-slot="intent?card.slot:undefined" :data-source-task="card.task">
      <h3 v-if="intent&&(index===0||card.matter.id!==displayRows[index-1].matter.id)" class="intent-matter-heading" :data-intent-matter="card.matter.id"><button type="button" class="artifact-matter" @click="emit('open-matter',card.matter)">{{card.matter.title}}</button></h3>
-     <h3 v-else-if="!intent&&(index===0||dateKey(card.at)!==dateKey(displayRows[index-1].at))" class="artifact-date">{{dateKey(card.at)}}</h3>
+     <h3 v-else-if="!intent&&(index===0||dateKey(card.at)!==dateKey(displayRows[index-1].at))" class="artifact-date" :title="dateKey(card.at)">{{dateHeading(card.at)}}</h3>
      <div class="artifact-row">
-      <span v-if="intent" class="intent-symbol" :data-status="card.status" aria-hidden="true"></span><span v-else class="artifact-symbol"><Icon :name="card.kind==='report'?'archive':'layers'" :size="19"/></span>
-      <div class="artifact-item">
-       <button type="button" class="artifact-opening" :aria-expanded="intent?slot===rowKey(card):undefined" :aria-current="!intent&&slot===rowKey(card)?'true':undefined" @click="intent&&slot===rowKey(card)?close():open(card)">
-        <span class="artifact-title" :title="card.title">{{card.title}}<Icon :name="slot===rowKey(card)?'down':'right'" :size="15"/></span>
-        <span v-if="intent&&slot!==rowKey(card)" class="artifact-summary">{{intentSynopsis(card)}}</span><span v-else-if="!intent&&card.text" class="artifact-summary">{{card.text}}</span>
+      <span v-if="intent" class="intent-symbol" :data-status="card.status" aria-hidden="true"></span><span v-else class="artifact-symbol" aria-hidden="true"><Icon :name="card.kind==='report'?'archive':'layers'" :size="18"/></span>
+      <div v-if="!intent" class="artifact-item artifact-directory-item">
+       <button type="button" class="artifact-opening" :aria-current="slot===rowKey(card)?'true':undefined" :title="artifactDirectoryTitle(card)+'\n'+artifactDirectoryDescription(card)" :aria-label="artifactDirectoryTitle(card)" :aria-description="artifactDirectoryDescription(card)" @click="open(card)">
+        <span class="artifact-title"><span class="artifact-title-text">{{artifactDirectoryTitle(card)}}</span><Icon :name="slot===rowKey(card)?'down':'right'" :size="14"/></span>
        </button>
-       <div class="artifact-meta"><button v-if="!intent" type="button" class="artifact-matter" @click="emit('open-matter',card.matter)">{{card.matter.title}}</button><span v-if="intent" class="intent-live-status">{{taskLabel(card.status)}}</span><span v-if="card.taskTitle&&card.taskTitle!==card.matter.title" class="artifact-source">{{card.taskTitle}}</span><span>{{shortTime(card.at)}}</span><span v-if="card.tag" class="item-tag">#{{card.tag}}</span><span v-if="card.archived" class="archived-label">归档</span><RevisionButtons v-if="intent&&slot===rowKey(card)&&detail" class="intent-inline-versions" :older="detail.card.older" :newer="detail.card.newer" :busy="reading" label="切换意图版本" :caption="detail.card.current?'当前':'历史'" @select="key=>open(card,key)"/></div>
+       <div class="artifact-meta artifact-directory-meta">
+        <span class="artifact-type">{{card.kind==='report'?'报告':'产物'}}</span>
+        <span class="artifact-clock" :title="dateKey(card.at)+' '+directoryTime(card.at)">{{directoryTime(card.at)}}</span>
+        <span v-if="card.archived" class="archived-label">归档</span>
+        <span v-else-if="card.current===false" class="artifact-revision">历史</span>
+        <span v-else-if="card.older" class="artifact-revision">修订</span>
+        <span v-if="card.tag" class="item-tag" :title="'#'+card.tag">#{{card.tag}}</span>
+        <button type="button" class="artifact-matter" :data-redundant="redundantMatter(card)" :title="'所属事项：'+card.matter.title" :aria-label="'查看所属事项：'+card.matter.title" @click="emit('open-matter',card.matter)">
+         <span class="artifact-matter-label">{{card.matter.title}}</span><Icon v-if="redundantMatter(card)" name="external" :size="13"/>
+        </button>
+       </div>
+      </div>
+      <div v-else class="artifact-item">
+       <button type="button" class="artifact-opening" :aria-expanded="slot===rowKey(card)" @click="slot===rowKey(card)?close():open(card)">
+        <span class="artifact-title" :title="card.title">{{card.title}}<Icon :name="slot===rowKey(card)?'down':'right'" :size="15"/></span>
+        <span v-if="slot!==rowKey(card)" class="artifact-summary">{{intentSynopsis(card)}}</span>
+       </button>
+       <div class="artifact-meta"><span class="intent-live-status">{{taskLabel(card.status)}}</span><span v-if="card.taskTitle&&card.taskTitle!==card.matter.title" class="artifact-source">{{card.taskTitle}}</span><span>{{shortTime(card.at)}}</span><span v-if="card.tag" class="item-tag">#{{card.tag}}</span><span v-if="card.archived" class="archived-label">归档</span><RevisionButtons v-if="slot===rowKey(card)&&detail" class="intent-inline-versions" :older="detail.card.older" :newer="detail.card.newer" :busy="reading" label="切换意图版本" :caption="detail.card.current?'当前':'历史'" @select="key=>open(card,key)"/></div>
        <div v-if="intent&&slot===rowKey(card)" class="artifact-opened">
         <p v-if="reading" role="status" class="artifact-notice">正在读取这一版…</p>
         <IntentDetail v-if="detail" :card="detail.card"/>
@@ -273,10 +314,29 @@ const fileURL=(card,i)=>"/api/employees/"+E(props.employeeId)+"/tasks/"+E(card.t
 .bot-artifacts:not(.bot-intentions) .artifact-toolbar h2{font-size:16px;font-weight:550}
 .bot-artifacts:not(.bot-intentions) .artifact-toolbar p{font-size:12px;line-height:1.3}
 .bot-artifacts:not(.bot-intentions)[data-wide="true"] .artifact-toolbar p{display:none}
-.bot-artifacts:not(.bot-intentions) .artifact-title{font-weight:500}
-.bot-artifacts:not(.bot-intentions) .artifact-summary{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+/* A publication directory keeps exactly two readable lines. The original
+   report/body and matter actions remain in their existing exact-version paths. */
+.bot-artifacts:not(.bot-intentions) .artifact-date{margin:9px 0 3px;font-size:12px;line-height:17px;font-weight:500}
+.bot-artifacts:not(.bot-intentions) .artifact-list>li:first-child>.artifact-date{margin-top:7px}
+.bot-artifacts:not(.bot-intentions) .artifact-row{grid-template-columns:27px minmax(0,1fr);gap:8px;padding:3px 0}
+.bot-artifacts:not(.bot-intentions) .artifact-symbol{width:27px;height:27px;border-radius:7px;margin-top:5px}
+.artifact-directory-item>.artifact-opening{min-height:34px;padding:0}
+.artifact-directory-item .artifact-title{font-size:14px;line-height:1.4;font-weight:500;justify-content:space-between;gap:4px}
+.artifact-title-text{min-width:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.artifact-directory-meta{min-width:0;min-height:25px;gap:6px;margin:0;flex-wrap:nowrap;font-size:12px;line-height:1.4;white-space:nowrap}
+.artifact-directory-meta>.artifact-type,.artifact-directory-meta>.artifact-clock,.artifact-directory-meta>.artifact-revision,.artifact-directory-meta>.archived-label{flex:none;white-space:nowrap}
+.artifact-directory-meta>.artifact-clock{font-variant-numeric:tabular-nums}
+.artifact-directory-meta>.artifact-type{color:var(--text-2)}
+.artifact-directory-meta>.archived-label{padding:1px 4px;font-size:11px}
+.artifact-directory-meta>.item-tag{min-width:0;max-width:6.5em;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.artifact-directory-meta .artifact-matter{min-width:26px;min-height:25px;height:25px;flex:0 1 auto;display:flex;align-items:center;justify-content:flex-start;gap:3px;overflow:hidden;white-space:nowrap;font-size:12px;line-height:1.4}
+.artifact-matter-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block}
+.artifact-directory-meta .artifact-matter[data-redundant="true"]{flex:0 0 26px;justify-content:center}
+.artifact-directory-meta .artifact-matter[data-redundant="true"] .artifact-matter-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.artifact-directory-meta .artifact-matter:focus-visible,.artifact-directory-item>.artifact-opening:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;border-radius:4px}
 .bot-artifacts:not(.bot-intentions) .artifact-opening[aria-current="true"] .artifact-title{color:var(--accent-text)}
-.bot-artifacts:not(.bot-intentions) .artifact-row:has(.artifact-opening[aria-current="true"]){background:var(--surface-2)}
+.bot-artifacts:not(.bot-intentions) .artifact-row:has(.artifact-opening[aria-current="true"]){background:var(--surface-2);border-radius:4px}
+@media(max-width:767px){.artifact-directory-item>.artifact-opening{min-height:38px}.artifact-directory-meta{min-height:28px}.artifact-directory-meta .artifact-matter{min-height:28px;height:28px}}
 .artifact-detail-panel{flex:1;min-width:0;min-height:0;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain}
 .artifact-detail-column{max-width:920px;margin:auto;padding:0 20px 28px;min-width:0}
 .artifact-detail-heading{display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--border);padding:12px 0 9px}
