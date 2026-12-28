@@ -54,6 +54,7 @@ import { ROLE_FACTORIES_1, ROLE_IDS_1 } from "./pixel-roles-1.js";
 import { ROLE_FACTORIES_2, ROLE_IDS_2 } from "./pixel-roles-2.js";
 import { ROLE_FACTORIES_3, ROLE_IDS_3 } from "./pixel-roles-3.js";
 import { ROLE_FACTORIES_4, ROLE_IDS_4 } from "./pixel-roles-4.js";
+import { SERIES_CLIP_STORYBOARDS, SERIES_ROLE_FACTORIES, SERIES_ROLE_IDS } from "./pixel-roles-series.js";
 
 export {
   CHIBI_SKINS,
@@ -184,8 +185,9 @@ const ROLE_FACTORIES = {
   ...ROLE_FACTORIES_2,
   ...ROLE_FACTORIES_3,
   ...ROLE_FACTORIES_4,
+  ...SERIES_ROLE_FACTORIES,
 };
-export const PIXEL_ROLE_IDS = [...ROLE_IDS_1, ...ROLE_IDS_2, ...ROLE_IDS_3, ...ROLE_IDS_4];
+export const PIXEL_ROLE_IDS = [...ROLE_IDS_1, ...ROLE_IDS_2, ...ROLE_IDS_3, ...ROLE_IDS_4, ...SERIES_ROLE_IDS];
 
 const spriteCache = new Map();
 
@@ -449,6 +451,7 @@ const CLIP_STORYBOARDS = Object.freeze({
   shadowstep: [4, 9, 2, 7],
   log:        [3, 10, 6, 2],
   fireball:   [4, 11, 1, 7],
+  ...SERIES_CLIP_STORYBOARDS,
 });
 
 function getStoryboardBeatIndex(prog) {
