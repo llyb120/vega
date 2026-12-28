@@ -22,7 +22,10 @@ const report=(seq,n,status)=>({role:"assistant",seq,at:1000+seq,text:(isFinalDel
   delivery:true,deliveryVersion:{id:"report"+n,number:n,status,revisionFamily:"report-frame"},topicTaskId:"report",
   tasks:[{id:"report",title:"报告",status:status==="final"?"done":"waiting"}],
   files:[{name:"V"+n+".txt",url:"/api/files/V"+n+".txt",size:10}]});
-const old=req(1,1,"r-old"), current=req(5,2,"r-new"), draft=report(2,1,"gaps"), accepted=report(4,2,"accepted"), failed=report(8,3,"unavailable");
+// Historical user-facing decision notices are not silent internal repairs.
+const old=req(1,1,"r-old"), current=req(5,2,"r-new"),
+  draft={...report(2,1,"gaps"),decisionSeq:1}, accepted=report(4,2,"accepted"),
+  failed={...report(8,3,"unavailable"),decisionSeq:3};
 const plain={role:"user",seq:3,at:1003,text:"独立普通消息"};
 const rows=ref([plain,{...current,chatVersionPeers:[chatVersionPeer(old),chatVersionPeer(current)]},
   {...failed,chatVersionPeers:[chatVersionPeer(draft),chatVersionPeer(accepted),chatVersionPeer(failed)]}]);
@@ -117,7 +120,7 @@ const open=(el,label)=>{const b=[...el.querySelectorAll("button")].find(b=>b.get
   const oldProgram={...p2,updatedAt:9999,text:"PRIVATE_STALE_PROGRAM",delivery:false,deliveryQuality:undefined,
     deliveryReviewReason:["private_provisional"],deliveryReviewStatus:"pending_review",
     deliveryVersion:{...p2.deliveryVersion,status:"reviewing",deliveryReviewReason:["private_provisional"]},files:[{name:"stale-private.txt",url:"/api/files/stale-private.txt",size:1}]};
-  rows.value=[...rows.value,{...p3,chatVersionPeers:[chatVersionPeer(p1),chatVersionPeer(p2),chatVersionPeer(oldProgram),chatVersionPeer(p3)]}];await turn();
+  rows.value=[...rows.value,p1,{...p3,chatVersionPeers:[chatVersionPeer(p1),chatVersionPeer(p2),chatVersionPeer(oldProgram),chatVersionPeer(p3)]}];await turn();
   check(!card(14)&&!card(15)&&card(16),"adaptive versions not folded into latest slot");
   function checkAdaptiveTerminal(n,label,reason){
     const el=card(16),v=el.querySelector(".chat-version-card");
@@ -129,10 +132,12 @@ const open=(el,label)=>{const b=[...el.querySelectorAll("button")].find(b=>b.get
   checkAdaptiveTerminal(3,"低风险 · 未进行 AI 复核","低风险任务，无需独立模型复核");
   open(card(16),"上一版");await turn();
   checkAdaptiveTerminal(2,"程序校验 · 未调用 AI 复核","程序已核验本次结果的确定性证据");
-  open(card(16),"上一版");await turn();
-  check(card(16).querySelector(".chat-version-card").dataset.versionId==="adaptive-v1"&&card(16).textContent.includes("历史复核已停用 · 原稿未验收"),"historic unfinished draft mislabeled terminal/live");
-  check(!card(16).querySelector(".chat-vh-body .chat-reply-fold.collapsed")&&!card(16).textContent.includes("程序校验 · 未调用 AI 复核"),"pending draft falsely settled or folded");
-  open(card(16),"下一版");await turn();checkAdaptiveTerminal(2,"程序校验 · 未调用 AI 复核","程序已核验本次结果的确定性证据");
+  // An old saved, never-published review is inspectable in the task detail,
+  // not an extra chat bubble or a selectable former delivery.
+  check(card(16).querySelector('button[aria-label="上一版"]').disabled,
+    "private provisional snapshot leaked into published history");
+  check(!card(16).textContent.includes("历史复核已停用 · 原稿未验收")&&!card(16).textContent.includes("版本正文 1"),"private draft body or label leaked into published chat");
+  open(card(16),"下一版");await turn();checkAdaptiveTerminal(3,"低风险 · 未进行 AI 复核","低风险任务，无需独立模型复核");
 
   // Cross-feature regression: a long terminal receipt now folds IN the
   // latest-position version card; the movie is only in its visible action.
