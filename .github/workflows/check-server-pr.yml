@@ -127,6 +127,7 @@ jobs:
           tests/schedule-template-runs.test.ts
           tests/rsi-settings.test.ts
           tests/rsi-chat.test.ts
+          tests/rsi-handoff-http.test.ts
           tests/rsi-loop.test.ts
           tests/rsi-batch.test.ts
           tests/rsi-batch-integration.test.ts

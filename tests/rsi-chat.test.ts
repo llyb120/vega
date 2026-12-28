@@ -206,7 +206,9 @@ test("adding a cadence to an authenticated, running owner request keeps the curr
   const firstPlan=(await employee.state()).tasks.find(t=>t.rsi?.kind==="plan")!;
   const originalCalls=calls;
   engine.providers.chat=async()=>({role:"assistant",text:"未发现其他可做事项。"});
-  await employee.tick(Math.max(Date.now(),firstPlan.schedule!.dueAt));await employee.waitIdle();
+  // A real predecessor receipt must make the existing scheduler eligible now,
+  // without advancing time to the safety poll, issuing another DM or recreating work.
+  await employee.tick();await employee.waitIdle();
   const next=await employee.state();assert.equal(next.tasks.find(t=>t.id===firstPlan.id)?.rsi?.handoff?.releasedVersion,receipt.id,"released on the exact, saved original delivery");
   assert.equal(next.tasks.filter(t=>t.rsi?.kind==="scan").length,1);assert.equal(calls,originalCalls);
   const live=next.tasks.find(t=>t.id===firstPlan.id)!;
@@ -218,6 +220,44 @@ test("adding a cadence to an authenticated, running owner request keeps the curr
   assert.equal(revoked.tasks.filter(t=>t.rsi?.kind==="scan").length,1);
 
 });
+
+for (const mode of ["pause","stop","detach","stop-predecessor"] as const) {
+  test("a late real predecessor receipt cannot wake a "+mode+" fence",async t=>{
+    const {engine,employee}=await fixture(t),chat=await employee.chat("owner");
+    const actor={source:"ui_control" as const,actorId:"owner"};
+    const set=(value:boolean)=>employee.control({action:"settings",rsiEnabled:value},undefined,true,undefined,actor);
+    const original="校对海岸资料目录";await set(true);
+    let dmCalls=0;
+    engine.providers.chat=async()=>dmCalls++?{role:"assistant",text:"收到。"}:{role:"assistant",calls:[{id:"one-off",name:"employee_task_create",arguments:{instructions:original}}]};
+    await engine.run(chat.id,{role:"user",text:original,actorId:"owner"});
+    const [first]=(await employee.state({runs:false})).tasks;
+    let release!:()=>void,started!:()=>void,turns=0;
+    const gate=new Promise<void>(r=>release=r),running=new Promise<void>(r=>started=r);
+    engine.providers.chat=async()=>{if(++turns===1){started();await gate;return {role:"assistant",text:"样例清单校对完成。",calls:[{id:"finish",name:"task_complete",arguments:{summary:"样例索引核对完毕。",evidence:"仅测试调度与交付。",deliverableRefs:[]}}]};}return {role:"assistant",text:"已核对样例索引。"};};
+    let planId="",due=0;
+    try {
+      await employee.tick();await running;
+      await engine.run(chat.id,{role:"user",actorId:"owner",text:"持续"+original});await employee.tick();
+      const plan=(await employee.state({runs:false})).tasks.find(r=>r.rsi?.kind==="plan")!;planId=plan.id;due=plan.schedule!.dueAt;
+      assert.equal(plan.rsi?.handoff?.anchorTaskId,first.id);assert(due>Date.now());
+      if(mode==="pause")await set(false);
+      else if(mode==="stop"||mode==="stop-predecessor")await employee.control({action:"stop",id:mode==="stop"?planId:first.id},undefined,true,undefined,actor);
+      else {const {detachTaskMatter}=await import("../server/core/matters");await employee.updateTask(first.id,row=>detachTaskMatter(engine.store,employee.employeeId,"owner",row));}
+    }finally{release();await employee.waitIdle();}
+    const current=await employee.findTask(planId);
+    if(mode==="pause")assert.equal(current?.schedule?.dueAt,due,"a paused plan must not consume a receipt wake");
+    if(mode==="stop")assert.equal(current?.status,"stopped");
+    await employee.tick();await employee.waitIdle();
+    assert.equal((await employee.state()).tasks.filter(r=>r.rsi?.kind==="scan").length,0);
+    assert(!current?.rsi?.handoff?.releasedVersion);
+    if(mode==="pause"){
+      const version=(await employee.findTask(first.id))?.deliveryVersions?.at(-1)?.id;assert(version);
+      await set(true);let scans=0;engine.providers.chat=async()=>{scans++;return {role:"assistant",text:"没有新增工作。"};};
+      await employee.tick();await employee.waitIdle();await employee.tick();await employee.waitIdle();
+      assert.equal((await employee.findTask(planId))?.rsi?.handoff?.releasedVersion,version);assert.equal(scans,1,"owner resume consumes the already-committed receipt once");
+    }
+  });
+}
 
 test("a forged release version cannot send a scan before the original published its result",async t=>{
   const {engine,employee}=await fixture(t),chat=await employee.chat("owner"),initial="检查报表目录";

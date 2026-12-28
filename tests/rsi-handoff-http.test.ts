@@ -1,0 +1,91 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {createServer} from "node:http";
+import type {AddressInfo} from "node:net";
+import {mkdir,mkdtemp,rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {createApp,toNodeListener} from "h3";
+import {Catalog} from "../server/core/catalog";
+import {ChromeBridge} from "../server/core/chrome-bridge";
+import {HeadlessBrowser} from "../server/core/headless";
+import {initialize,createShutdownLifecycle} from "../server/core/application";
+import authMiddleware from "../server/middleware/auth";
+import apiHandler from "../server/routes/api/[...path]";
+import {Engine} from "../server/core/engine";
+import {Store} from "../server/core/store";
+import {Chrome} from "../server/core/chrome";
+import {Subscriptions} from "../server/core/subscriptions";
+
+test("owner HTTP matter reply, two real worker sessions and a published receipt resume once on the current clock after SQLite restart",{timeout:30000},async t=>{
+ const dir=await mkdtemp(join(tmpdir(),"vega-rsi-handoff-"));
+ const server=createServer(toNodeListener(createApp().use(authMiddleware).use("/api",apiHandler)));
+ await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));
+ const origin="http://127.0.0.1:"+(server.address() as AddressInfo).port;
+ const setupToken="synthetic-rsi-handoff-setup",db=join(dir,"fixture.db");
+ const env={DB_TYPE:"sqlite",VEGA_DB:db,VEGA_TOKEN:setupToken,VEGA_WORKSPACE_ROOT:dir,VEGA_PUBLIC_URL:origin,VEGA_CLOUD_ISOLATION:"0"};
+ const previous=new Map(Object.keys(env).map(k=>[k,process.env[k]]));Object.assign(process.env,env);
+ let stop:(()=>Promise<void>)|undefined;
+ t.after(async()=>{await new Promise<void>(r=>server.close(()=>r()));await stop?.();for(const[k,v]of previous)v===undefined?delete process.env[k]:process.env[k]=v;await rm(dir,{recursive:true,force:true});});
+ t.mock.method(Catalog.prototype,"modelMetadata",async()=>({data:{},at:Date.now()}));t.mock.method(ChromeBridge.prototype,"start",async()=>{});t.mock.method(HeadlessBrowser.prototype,"start",async()=>{});
+ const app=await initialize("",""),{engine,store}=app;engine.employee.closed=true;stop=createShutdownLifecycle(app,{disabled:true}).closeAll;
+ await store.put("config",{model:"p/m",scenes:{lightweight:["p/m"],coding:["p/m"]},scheduler:{globalSlots:6,perEmployeeSlots:6},provider:{p:{api:"openai-completions",baseURL:"http://127.0.0.1:1",models:{m:{limit:{context:128000,output:8192}}}}}});
+ const headers:Record<string,string>={Origin:origin,"Content-Type":"application/json"};
+ const post=async(path:string,body:object)=>{const res=await fetch(origin+"/api"+path,{method:"POST",headers,body:JSON.stringify(body)});const data=await res.json() as any;assert.equal(res.status,200,path+" "+JSON.stringify(data));if(path==="/auth/setup"){headers.Cookie=res.headers.get("set-cookie")!.split(";")[0];headers["X-CSRF-Token"]=data.csrfToken;}return data;};
+ const {user:owner}=await post("/auth/setup",{setupToken,username:"rsi-owner",password:"synthetic-password-handoff"});
+ const bot=await post("/employees",{name:"测试核对员",cwd:dir}),base="/employees/"+bot.id,employee=await engine.employee.for(bot.id);
+ await employee.control({action:"settings",rsiEnabled:true},undefined,true,undefined,{source:"ui_control",actorId:owner.id});
+ async function until(check:()=>boolean|Promise<boolean>,label:string){const deadline=Date.now()+6500;while(!await check()&&Date.now()<deadline)await new Promise(r=>setTimeout(r,10));assert(await check(),label);}
+ const originals=["校对海岸资料目录","核对星图索引"];
+ async function create(text:string,i:number){let calls=0;const cwd=join(dir,"assignment-"+i);await mkdir(cwd);
+   await employee.updateProfile(p=>{p.cwd=cwd;});
+   engine.providers.chat=async()=>calls++?{role:"assistant",text:"已开始核对。"}:{role:"assistant",calls:[{id:"new-"+i,name:"employee_task_create",arguments:{instructions:text}}]};
+   const dm=await post(base+"/messages",{text,clientMessageId:"receipt-worker-create-"+i});await until(()=>!engine.active.has(dm.id),"DM drained");
+   const row=(await employee.state({runs:false})).tasks.find(x=>x.text===text);assert(row?.matterId);return {id:row.id,matterId:row.matterId,dm:dm.id};
+ }
+ const [a,b]=[await create(originals[0],0),await create(originals[1],1)];assert.notEqual(a.matterId,b.matterId);await employee.updateProfile(p=>{p.cwd=dir;});
+ const releases:Array<()=>void>=[], gates=originals.map((_,i)=>new Promise<void>(r=>{releases[i]=r;}));
+ let pending=0,completion=0;
+ engine.providers.chat=async(_model,_system,history,tools)=>{
+   if(tools.some(d=>d.name==="task_complete")&&!history.some(x=>x.role==="tool"&&x.callId?.startsWith("done-fixture-"))){
+     const prompt=JSON.stringify(history);const i=originals.findIndex(x=>prompt.includes(x));assert(i>=0,"a real task prompt identifies its own assignment");
+     pending++;await gates[i];const n=++completion;
+     return {role:"assistant",text:"已核对样例索引，仅用于本地调度验证。",calls:[{id:"done-fixture-"+n,name:"task_complete",arguments:{summary:"样例索引已经核对完成。",evidence:"仅验证本机的任务调度与交付，不声明访问外部资料。",deliverableRefs:[]}}]};
+   }return {role:"assistant",text:"索引核对已结束。"};
+ };
+ const cadence={text:"持续"+originals[0],matterReply:{matterId:a.matterId,anchorTaskId:a.id},clientMessageId:"owner-handoff-append-0001"};
+ try{
+   await employee.tick();await until(()=>pending>=2,"two worker sessions in flight");
+   const rows=(await employee.state({runs:false})).tasks;
+   assert.deepEqual(rows.filter(r=>[a.id,b.id].includes(r.id)).map(r=>r.status),["running","running"]);
+   assert.notEqual(rows.find(r=>r.id===a.id)?.workSession,rows.find(r=>r.id===b.id)?.workSession);
+   assert.notEqual(rows.find(r=>r.id===a.id)?.cwd,rows.find(r=>r.id===b.id)?.cwd,"different worker workspaces");
+   await post(base+"/messages",cadence);await until(()=>!engine.active.has(a.dm),"owner addendum settled");
+   await employee.tick();
+   const p=(await employee.state({runs:false})).tasks.find(x=>x.rsi?.kind==="plan");assert.equal(p?.rsi?.handoff?.anchorTaskId,a.id);assert.equal(p.rsi.handoff.matterId,a.matterId);
+   assert(p.schedule!.dueAt>Date.now(),"safety timer only while the predecessor is still running");
+   assert.equal((await employee.state()).tasks.filter(r=>r.rsi?.kind==="scan").length,0);
+   const due=p.schedule!.dueAt;
+   releases[1]();await until(async()=>(await employee.findTask(b.id))?.status==="done","the separate one-off worker completed first");
+   await employee.tick();assert.equal((await employee.findTask(p.id))?.schedule?.dueAt,due,"the other matter's completion must not wake this one");
+   assert.equal((await employee.state()).tasks.filter(r=>r.rsi?.kind==="scan").length,0);
+ }finally{for(const release of releases)release();await employee.waitIdle();}
+ assert.equal(completion,2,"neither worker was reissued to obtain the receipt");
+ const resultA=(await employee.findTask(a.id))!,resultB=(await employee.findTask(b.id))!;
+ assert.equal(resultA.status,"done");assert.equal(resultB.status,"done");
+ const receipt=resultA.deliveryVersions?.at(-1)?.id;assert(receipt);assert.notEqual(receipt,resultB.deliveryVersions?.at(-1)?.id);
+ await post(base+"/messages",cadence);await until(()=>!engine.active.has(a.dm),"idempotent replay");
+ const plans=(await employee.state({runs:false})).tasks.filter(x=>x.rsi?.kind==="plan");assert.equal(plans.length,1);
+ const due=plans[0].schedule!.dueAt;assert(due<=Date.now(),"exact published predecessor receipt must replace the fallback deadline before restart");
+ await stop();stop=undefined;
+ const restored=await Store.open(db),next=await Engine.create(restored,new Catalog(restored,new Subscriptions(restored,"")),new Chrome(restored,new ChromeBridge(),""));next.employee.closed=true;
+ stop=async()=>{await next.close();await restored.close();};
+ let scanCalls=0; next.providers.chat=async()=>{scanCalls++;return {role:"assistant",text:"没有新的待核对项目。"};};
+ const resumed=await next.employee.for(bot.id);
+ await resumed.tick();await resumed.waitIdle();await resumed.tick();await resumed.waitIdle();
+ const state=await resumed.state(),plan=state.tasks.find(r=>r.id===plans[0].id);
+ assert.equal(plan?.rsi?.handoff?.releasedVersion,receipt);const scans=state.tasks.filter(r=>r.rsi?.kind==="scan");
+ assert.equal(scans.length,1);assert.equal(scanCalls,1,"restart/replay/duplicate ticks must not call the model again");
+ assert.equal(scans[0].rsi?.planId,plan.id);assert.notEqual(scans[0].workSession,resultA.workSession);
+ assert.notEqual(scans[0].cwd,resultA.cwd,"a handoff receipt does not confer its predecessor's workspace");
+});
