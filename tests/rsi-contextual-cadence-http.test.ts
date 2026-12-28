@@ -1,0 +1,199 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {createServer} from "node:http";
+import type {AddressInfo} from "node:net";
+import {mkdtemp,rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {createApp,toNodeListener} from "h3";
+import {Catalog} from "../server/core/catalog";
+import {ChromeBridge} from "../server/core/chrome-bridge";
+import {HeadlessBrowser} from "../server/core/headless";
+import {initialize,createShutdownLifecycle} from "../server/core/application";
+import authMiddleware from "../server/middleware/auth";
+import apiHandler from "../server/routes/api/[...path]";
+import {contextualRsiCadence,rsiDirection} from "../server/core/rsi";
+import {changeShare} from "../server/core/bot-sharing";
+
+test("contextual recurring owner DM remains scoped", {timeout:60000},async t=>{
+ const dir=await mkdtemp(join(tmpdir(),"vega-rsi-regrant-http-"));
+ const http=createServer(toNodeListener(createApp().use(authMiddleware).use("/api",apiHandler)));
+ await new Promise<void>(r=>http.listen(0,"127.0.0.1",r));
+ const origin="http://127.0.0.1:"+(http.address() as AddressInfo).port;
+ const setupToken="synthetic-rsi-regrant-setup",db=join(dir,"fixture.db");
+ const env={DB_TYPE:"sqlite",VEGA_DB:db,VEGA_TOKEN:setupToken,VEGA_WORKSPACE_ROOT:dir,VEGA_PUBLIC_URL:origin,VEGA_CLOUD_ISOLATION:"0"};
+ const previous=new Map(Object.keys(env).map(k=>[k,process.env[k]]));Object.assign(process.env,env);
+ let stop:(()=>Promise<void>)|undefined;
+ t.after(async()=>{const errors:unknown[]=[];try{http.closeAllConnections();await new Promise<void>((ok,no)=>http.close(e=>e?no(e):ok()));}catch(e){errors.push(e);}
+  try{await stop?.();}catch(e){errors.push(e);}finally{for(const[k,v]of previous)v===undefined?delete process.env[k]:process.env[k]=v;}
+  if(errors.length)throw new AggregateError(errors,"fixture cleanup failed");await rm(dir,{recursive:true,force:true});});
+ t.mock.method(Catalog.prototype,"modelMetadata",async()=>({data:{},at:Date.now()}));t.mock.method(ChromeBridge.prototype,"start",async()=>{});t.mock.method(HeadlessBrowser.prototype,"start",async()=>{});
+ const app=await initialize("",""),{engine,store}=app;engine.employee.closed=true;stop=createShutdownLifecycle(app,{disabled:true}).closeAll;
+ await store.put("config",{model:"p/m",scenes:{lightweight:["p/m"],coding:["p/m"]},scheduler:{globalSlots:6,perEmployeeSlots:6},provider:{p:{api:"openai-completions",baseURL:"http://127.0.0.1:1",models:{m:{limit:{context:128000,output:8192}}}}}});
+ const headers:Record<string,string>={Origin:origin,"Content-Type":"application/json"};
+ const call=async(path:string,body?:object,code=200,h=headers)=>{const res=await fetch(origin+"/api"+path,{method:body?"POST":"GET",headers:h,...(body&&{body:JSON.stringify(body)})});const data=await res.json() as any;
+  assert.equal(res.status,code,path+" "+JSON.stringify(data));if(path==="/auth/setup"||path==="/auth/login"){h.Cookie=res.headers.get("set-cookie")!.split(";")[0];h["X-CSRF-Token"]=data.csrfToken;}return data;};
+ const {user:owner}=await call("/auth/setup",{setupToken,username:"rsi-owner",password:"synthetic-password-regrant"});
+ let serial=0;const messageId=()=>("rsi-regrant-fixture-"+String(++serial).padStart(5,"0"));
+ async function idle(dm:string){const deadline=performance.now()+8000;while(engine.active.has(dm)&&performance.now()<deadline)await new Promise(r=>setTimeout(r,10));assert(!engine.active.has(dm),"DM did not settle");}
+ async function bot(name:string){const profile=await call("/employees",{name,cwd:dir}),base="/employees/"+profile.id,employee=await engine.employee.for(profile.id);
+  await call(base+"/control",{action:"settings",rsiEnabled:true});return {base,employee,profile};}
+ async function send(x:Awaited<ReturnType<typeof bot>>,text:string,ref?:{matterId:string;anchorTaskId:string},code=200,clientMessageId=messageId(),h=headers){
+  const dm=await call(x.base+"/messages",{text,clientMessageId,...(ref&&{matterReply:ref})},code,h);
+  if(code===200)await idle(dm.id);return dm;}
+ const plans=async(x:Awaited<ReturnType<typeof bot>>)=>(await x.employee.state({runs:false})).tasks.filter(r=>r.rsi?.kind==="plan");
+ async function ordinary(x:Awaited<ReturnType<typeof bot>>,text:string){let model=0;engine.providers.chat=async()=>model++?{role:"assistant",text:"已开始。"}:{role:"assistant",calls:[{id:"ordinary-"+serial,name:"employee_task_create",arguments:{instructions:text}}]};
+  const dm=await send(x,text);const row=(await x.employee.state({runs:false})).tasks.find(r=>r.text===text);assert(row?.matterId&&!row.rsi);return {row,dm,ref:{matterId:row.matterId,anchorTaskId:row.id}};}
+ await t.test("ordinary origin explicit cadence positive and unscoped fresh grant negative",async()=>{
+  const x=await bot("普通事项核查");const a=await ordinary(x,"调研 vega 仓库有哪些可改动/可改进的内容");let model=0;
+  engine.providers.chat=async()=>{model++;return {role:"assistant",text:"普通对话。"};};
+  await send(x,"持续改进 vega",a.ref);const [p]=await plans(x);assert.equal(p?.rsi?.handoff?.anchorTaskId,a.row.id);
+  assert.equal(model,0);
+  const y=await bot("无明确事项");await send(y,"半小时后再看看");assert.equal((await plans(y)).length,0);
+  await send(y,"持续检查测试日志");const [old]=await plans(y);assert(old?.matterId);
+  await call(y.base+"/control",{action:"stop",id:old.id});assert.equal((await y.employee.findTask(old.id))?.status,"stopped");
+  await send(y,"持续检查测试日志");const [a2,b2]=await plans(y);assert.equal(a2.id,old.id);assert(b2&&b2.id!==a2.id&&b2.matterId!==a2.matterId&&!b2.rsi?.handoff);
+ });
+ await t.test("contextual recurring owner message in existing improvement matter starts one new cadence, not one-shot",async clock=>{
+  const x=await bot("持续改进员");const a=await ordinary(x,"调研 vega 仓库有哪些可改动/可改进的内容");let model=0;
+  engine.providers.chat=async()=>{model++;return {role:"assistant",text:"普通对话。"};};
+  const text="做完不要停着，过上半个小时再看看有没有新的要做的";
+  const message=messageId();const dm=await send(x,text,undefined,200,message);
+  const [p]=await plans(x);assert(p,"explicit recurring follow-up in owner DM must schedule a durable grant");
+  assert.equal(p.rsi?.handoff?.matterId,a.row.matterId);assert.equal(p.rsi?.handoff?.anchorTaskId,a.row.id);assert.equal(p.text,text);
+  assert.equal(p.rsi?.handoff?.context?.scopeText,a.row.text);assert.equal(model,0);
+  assert.equal(p.schedule?.repeat?.kind==="interval"&&p.schedule.repeat.everyMinutes,30);
+  assert((await store.messages(dm.id)).some(m=>m.role==="assistant"&&m.text?.includes("每批工作完成后，等 30 分钟")&&m.text.includes("无新的就静默")));
+  await send(x,text,undefined,200,message);assert.equal((await plans(x)).length,1);
+  assert.equal(model,0,"same client replay cannot invoke the model or add authority");
+  // A differently worded new cadence is not permission to run two grants
+  // for the same selected scope. Active-cadence editing remains separate.
+  await send(x,"完成这批后接着跟进，每隔45分钟复查新增事项",a.ref);
+  assert.equal((await plans(x)).length,1,"same matter cannot spawn overlapping live grants");
+  assert.equal((await x.employee.findTask(p.id))?.rsi?.handoff?.context?.intervalMinutes,30);
+  // The real scheduler, DB and Engine use a deterministic wall clock only:
+  // no actual 30-minute waits and no synthetic claim of a worker receipt.
+  clock.mock.timers.enable({apis:["Date"],now:Date.now()});
+  const wait=async(fn:()=>boolean|Promise<boolean>,label:string)=>{const end=performance.now()+10000;while(!await fn()&&performance.now()<end)await new Promise(r=>setTimeout(r,10));assert(await fn(),label);};
+  const scans=()=>x.employee.state({runs:false}).then(s=>s.tasks.filter(q=>q.rsi?.kind==="scan"));
+  const scanIds=new Set<string>(),workIds=new Set<string>();
+  let allowWork!:()=>void;const gate=new Promise<void>(r=>allowWork=r);
+  let workEntered=false;
+  engine.providers.chat=async(_model,_system,history,tools,_sig,_emit,thread)=>{
+    const session=thread?await store.session(thread):undefined,task=session?.taskId?await x.employee.findTask(session.taskId):undefined;
+    assert(task,"fixture model invocation is scoped to the real task");
+    if(task.rsi?.kind==="scan"){
+      scanIds.add(task.id);
+      assert(JSON.stringify(history).includes(a.row.text),"RSI scan must see exact original owner's scope");
+      if(scanIds.size===1&&!history.some(m=>m.role==="tool"&&m.callId==="synthetic-new-item")){
+        assert(tools.some(d=>d.name==="employee_task_create"));
+        return {role:"assistant",calls:[{id:"synthetic-new-item",name:"employee_task_create",arguments:{instructions:"核查本机合成记录 A",dedupeKey:"local-record-a"}}]};
+      }
+      return {role:"assistant",text:"没有其他新的合成记录。"};
+    }
+    if(task.rsi?.kind==="work"){
+      workIds.add(task.id);
+      if(!history.some(m=>m.role==="tool"&&m.callId==="synthetic-done-"+task.id)){workEntered=true;await gate;}
+    }else assert.equal(task.id,a.row.id,"no unrelated task may run");
+    if(tools.some(d=>d.name==="task_complete")&&!history.some(m=>m.role==="tool"&&m.callId==="synthetic-done-"+task.id)){
+      return {role:"assistant",text:"本机合成核查完成。",calls:[{id:"synthetic-done-"+task.id,name:"task_complete",arguments:{summary:"本机合成核查完成。",evidence:"仅验证本机调度和交付，不声明外部核查。",deliverableRefs:[]}}]};
+    }
+    return {role:"assistant",text:"本机核查结束。"};
+  };
+  const state=()=>x.employee.findTask(p.id);
+  const tick=async(at=Date.now())=>{assert(at>=Date.now());clock.mock.timers.setTime(at);await x.employee.tick(at);};
+  const drained=()=>wait(()=>x.employee.waitIdle(0),"real worker drained");
+  try{
+    await tick();await drained();
+    const prior=await x.employee.findTask(a.row.id);assert.equal(prior?.status,"done");assert(prior.deliveryVersions?.at(-1)?.id);
+    assert.equal((await scans()).length,0,"must not scan immediately when original task publishes");
+    // A genuine handoff receipt is released exactly once; at the interval
+    // deadline the next scheduler pass starts the newly scoped scan.
+    const due=(await state())!.schedule!.dueAt;
+    assert.equal(due,prior.finishedAt!+30*60_000);
+    await tick(due-1);await drained();assert.equal((await scans()).length,0);
+    await tick(due);await drained();assert.equal(scanIds.size,1);
+    await tick();await wait(()=>workEntered,"actual scoped work is running");
+    const fallback=(await state())!.schedule!.dueAt;await tick(fallback);
+    assert.equal(scanIds.size,1,"no overlapping scan while first batch remains live");
+    allowWork();await drained();
+    assert.equal(workIds.size,1);
+    const work=(await x.employee.state({runs:false})).tasks.find(q=>q.rsi?.kind==="work"&&q.rsi.planId===p.id);
+    assert.equal(work?.status,"done");assert(work?.deliveryVersions?.at(-1)?.id);
+    const nextDue=(await state())!.schedule!.dueAt;assert.equal(nextDue,work.finishedAt!+30*60_000);
+    const feed=await call(x.base+"/tasks/"+a.row.id+"/matter-feed?lane=timeline");
+    assert(feed.cards.some((q:any)=>q.kind==="report"&&q.task===work.id),"new publication belongs to the existing matter");
+    // Pause, resume before the user's due time, then allow the actual quiet
+    // scan. Turning the default mode on must not move this explicit due early.
+    await call(x.base+"/control",{action:"settings",rsiEnabled:false});
+    await tick(nextDue-1);await drained();assert.equal(scanIds.size,1);
+    await call(x.base+"/control",{action:"settings",rsiEnabled:true});
+    await tick();await drained();assert.equal(scanIds.size,1);
+    const priorNotices=(await store.messages(dm.id)).filter(m=>m.role==="assistant"&&m.delivery).length;
+    await tick(nextDue);await drained();assert.equal(scanIds.size,2);
+    assert.equal(workIds.size,1,"quiet scan must not fabricate a new work");
+    assert.equal((await store.messages(dm.id)).filter(m=>m.role==="assistant"&&m.delivery).length,priorNotices,"quiet scan has no new delivery bubble");
+    const quietDue=(await state())!.schedule!.dueAt;assert.equal(quietDue,Date.now()+30*60_000);
+    // Stop terminates authority even when a previously computed timer arrives.
+    await call(x.base+"/control",{action:"stop",id:p.id});
+    await tick(quietDue);await drained();assert.equal(scanIds.size,2);
+    assert.equal((await state())?.status,"stopped");
+  }finally{allowWork();await drained();}
+ });
+ await t.test("ordinary and contextual cadence cannot open overlapping grants for one verified matter in either direction",async()=>{
+   const contextual="做完不要停着，过上半个小时再看看有没有新的要做的",standard="持续改进 vega";
+   for(const [first,second,minutes] of [[contextual,standard,30],[standard,contextual,15]] as const){
+     const x=await bot("双向委托边界 "+minutes);const a=await ordinary(x,"调研 vega 仓库有哪些可改动/可改进的内容");
+     let model=0;engine.providers.chat=async()=>{model++;return {role:"assistant",text:"普通对话。"};};
+     await send(x,first,a.ref);const [old]=await plans(x);assert(old?.rsi?.handoff?.matterId===a.row.matterId);
+     await send(x,first,a.ref);assert.equal((await plans(x)).length,1,"same owner directive with new client id reuses grant");
+     const dm=await send(x,second,a.ref);
+     const now=await plans(x);assert.equal(now.length,1,"no second standard/contextual grant for the same verified matter");
+     assert.equal(now[0].id,old.id);assert.equal(now[0].schedule?.repeat?.kind==="interval"&&now[0].schedule.repeat.everyMinutes,minutes);
+     assert((await store.messages(dm.id)).some(m=>m.role==="assistant"&&m.error&&m.text?.includes("原事项已有运行中的持续委托")), "reject overlapping direction rather than pretending the cadence was changed");
+     assert.equal(model,0,"deterministic refusal does not run a classifier round");
+     await send(x,"持续检查测试日志");
+     const independent=(await plans(x)).filter(v=>v.id!==old.id);
+     assert.equal(independent.length,1);assert(!independent[0].rsi?.handoff&&independent[0].matterId!==old.matterId,"a genuinely independent resource can still be delegated");
+   }
+ });
+ await t.test("unsafe or unbound cadence cannot open a model-proposed loop or one-shot task",async()=>{
+   for(const [text,minutes] of [
+     ["完成这批后接着跟进，每隔45分钟复查新增事项",45],
+     ["每半个小时检查新待办",30],
+     ["做完后别停，过上一刻钟再核查新的问题，只读核查，不发布",15],
+   ] as const){assert.equal(contextualRsiCadence(text)?.intervalMinutes,minutes,text);assert(!rsiDirection(text));}
+   for(const text of ["过半小时再看看有没有新的要做的","做完不要停着，过半小时再看看有没有新的要做的，先征得我同意",
+     "做完不要停着，过半小时再看看有没有新的要做的，不要执行","完成后停下来，30分钟后检查新任务",
+     "完成后继续，半小时后检查新任务，但有未知条件","完成后不要停，零分钟后检查新工作","完成后不要停，5分钟后检查新工作",
+     "这只是讨论：做完不要停着，半小时后核查新任务","半小时后检查新的事项"])assert.equal(contextualRsiCadence(text),undefined,text);
+   const x=await bot("无目标持续");
+   let calls=0;engine.providers.chat=async()=>++calls===1?{role:"assistant",calls:[{id:"fabricated-task",name:"employee_task_create",arguments:{instructions:"改进所有项目",nextCheckInMinutes:30}}]}:{role:"assistant",text:"请先指定范围。"};
+   await send(x,"做完不要停着，过上半个小时再看看有没有新的要做的");
+   assert.equal((await plans(x)).length,0);
+   assert.equal((await x.employee.state({runs:false})).tasks.length,0,"unbound contextual cadence cannot be converted to a fabricated one-shot");
+   const y=await bot("共享权限");const a=await ordinary(y,"调研 vega 仓库有哪些可改动/可改进的内容");
+   const member=await app.auth.add({username:"rsi-member",password:"synthetic-member-password",role:"operator"});
+   await changeShare(y.employee,owner,{userId:member.id,access:"use",settings:true});
+   const h={Origin:origin,"Content-Type":"application/json"};await call("/auth/login",{username:"rsi-member",password:"synthetic-member-password"},200,h);
+   await send(y,"做完不要停着，过上半个小时再看看有没有新的要做的",a.ref,409,messageId(),h);
+   assert.equal((await plans(y)).length,0);
+ });
+ await t.test("later owner turn invalidates contextual preflight; revoked owner cannot wake a grant",async()=>{
+   const phrase="做完不要停着，过上半个小时再看看有没有新的要做的";
+   const x=await bot("变更范围");const a=await ordinary(x,"调研 vega 仓库有哪些可改动/可改进的内容");
+   const start=x.employee.startRsi.bind(x.employee);
+   const hook=t.mock.method(x.employee,"startRsi",async(...args:Parameters<typeof start>)=>{
+     await store.append(a.dm.id,{role:"user",actorId:owner.id,text:"先暂停，尚未授权。"});return start(...args);
+   });
+   engine.providers.chat=async()=>({role:"assistant",text:"未授权。"});
+   try{await send(x,phrase,a.ref);}finally{hook.mock.restore();}
+   assert.equal((await plans(x)).length,0,"stale preflight cannot save a persistent grant");
+   const y=await bot("撤权范围");const original=await ordinary(y,"调研 vega 仓库有哪些可改动/可改进的内容");
+   await send(y,phrase,original.ref);const [p]=await plans(y);assert(p);
+   await store.run("UPDATE web_users SET disabled=1 WHERE id=?",owner.id);
+   let calls=0;engine.providers.chat=async()=>{calls++;return {role:"assistant",text:"不得运行。"};};
+   try{await y.employee.tick();assert.equal((await y.employee.findTask(p.id))?.status,"stopped");assert.equal(calls,0);}
+   finally{await store.run("UPDATE web_users SET disabled=0 WHERE id=?",owner.id);}
+ });
+});
