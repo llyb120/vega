@@ -1,6 +1,7 @@
 import type { Message } from "./store";
 import type { Task } from "./employee";
 import { isNewWork } from "./delivery-review";
+import { protocolOnly } from "./assistant-output-protocol";
 
 export const REVIEW_EXISTING = "核对现有结果并交付";
 export const LEGACY_ACCEPT = "接受当前已有结论作为最终交付";
@@ -8,9 +9,8 @@ export const LEGACY_ACCEPT = "接受当前已有结论作为最终交付";
 // A model can echo the provider's call transcript instead of actually calling a tool.
 // Never execute arguments inferred from prose. Keep reports quoting an example eligible.
 export function simulatedCall(row?: Readonly<Message>) {
-  if (!row?.model || row.role !== "assistant" || row.error || row.calls?.length) return false;
-  const text = row.text?.trim().replace(/^<thinking>[\s\S]*?<\/thinking>\s*/i, "");
-  return !!text && /^\[Called tool [\w.:/-]+ with\s*\{/i.test(text);
+  if (!row?.model || row.role !== "assistant" || row.error) return false;
+  return !!protocolOnly(row.text || "");
 }
 
 // A repeated observation of the same result is not forward progress. Only inspect
@@ -47,6 +47,9 @@ export function resetFaultStreak(t: Task) {
       r.attempts = 0;
       delete r.exhausted;
       delete r.outputLength;
+      delete r.protocolOutput;
+      delete r.protocolRevision;
+      delete r.protocolCycle;
       delete r.reason;
     }
   }
