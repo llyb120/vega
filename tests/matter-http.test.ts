@@ -71,6 +71,62 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
   await get(route(aId)+"?limit=51",400);await get(route(aId)+"?before=wrong",400);
   const login=async(username:string)=>{headers={Origin:origin,"Content-Type":"application/json"};await post("/auth/login",{username,password});return headers;};
   const readHeaders=await login("matter-viewer");headers=ownerHeaders;
+  await t.test("active matters precede newer terminal history across every directory page",async()=>{
+    headers=ownerHeaders;
+    const newBot=await post("/employees",{name:"事项置顶合成验证",cwd:dir}),path="/employees/"+newBot.id,catalog=path+"/matters?view=directory";
+    await post(path+"/sharing",{userId:viewer.id,access:"read"});
+    const rows:any[]=[];
+    const add=async(id:string,createdAt:number,status:string,attrs:any={})=>{
+      const task={id:"pin-test-"+id,employeeId:newBot.id,creatorId:owner.id,title:"合成事项 "+id,text:"独立合成要求",createdAt,status,profile:"lightweight",cwd:dir,owner:{token:"",name:""},plan:[],progress:[],...attrs};
+      rows.push(task);await store.putEmployeeTask(newBot.id,task.id,["running","queued","waiting"].includes(status),createdAt,JSON.stringify(task));return task;
+    };
+    const r=await add("old-root",10,"done",{chainId:"pin-real-lineage",chainSeq:1});
+    const child=await add("old-active-child",11,"running",{chainId:r.chainId,chainSeq:2,parentId:r.id,origin:r.id,edgeKind:"follow_up"});
+    const waiting=await add("waiting",12,"waiting");
+    try{
+     for(let n=0;n<34;n++)await add("history-"+n,100+n,"done");
+     const own=await get(catalog),anchors=(p:any)=>p.items.map((i:any)=>i.anchor);
+     assert(anchors(own).slice(0,2).includes(r.id),"old active descendant's actual matter must precede newer terminal history");
+     assert(anchors(own).slice(0,2).includes(waiting.id),"waiting matter must precede terminal history");
+     assert.equal(own.items.find((i:any)=>i.anchor===r.id).activity,"working");
+     assert(!anchors(own).includes(child.id),"actual continuation must not split root matter");
+     const walk=[...anchors(own)];let cursor=own.before;
+     for(let n=0;cursor&&n<10;n++){const page=await get(catalog+"&before="+encodeURIComponent(cursor));walk.push(...anchors(page));cursor=page.before;}
+     assert(!cursor);assert.equal(walk.length,36);assert.equal(new Set(walk).size,36);
+     headers=readHeaders;const shared=await get(catalog);assert(anchors(shared).slice(0,2).includes(r.id));
+     headers=ownerHeaders;
+     await store.putEmployeeTask(newBot.id,child.id,false,child.createdAt,JSON.stringify({...child,status:"done"}));
+     const terminal=await get(catalog);assert.equal(terminal.items[0].anchor,waiting.id);
+     assert(!anchors(terminal).includes(r.id),"completed old matter stays in history, not pinned");
+     // A large active queue must remain in its own phase. The oldest
+     // confirmed active child is not proof of a new independent matter.
+     await store.putEmployeeTask(newBot.id,child.id,true,child.createdAt,JSON.stringify(child));
+     for(let n=0;n<129;n++)await add("queued-"+n,200+n,"queued");
+     const many=await get(catalog),seen=[...many.items];let more=many.before;
+     assert.equal(many.items.length,30);
+     for(let n=0;more&&n<10;n++){const page=await get(catalog+"&before="+encodeURIComponent(more));seen.push(...page.items);more=page.before;}
+     assert(!more);assert.equal(seen.length,165);assert.equal(new Set(seen.map(i=>i.id)).size,165);
+     assert(seen.slice(0,131).every(i=>["working","waiting","queued"].includes(i.activity)));
+     assert(seen.slice(131).every(i=>i.activity==="quiet"),"terminal group must not precede/contain live matters");
+     assert.equal(seen.find(i=>i.anchor===r.id).activity,"working");
+     const changed=await get(catalog+"&before="+encodeURIComponent(many.before)+"&from="+encodeURIComponent(r.id));
+     assert.equal(changed.focused.anchor,r.id);
+     await store.putEmployeeTask(newBot.id,child.id,false,child.createdAt,JSON.stringify({...child,status:"done"}));
+     const reset=await get(catalog+"&before="+encodeURIComponent(many.before)+"&from="+encodeURIComponent(r.id));
+     assert.equal(reset.reset,true,"active membership changed, old continuation must restart safely");
+     assert.equal(reset.focused.anchor,r.id);assert.equal(reset.focused.activity,"quiet");
+     assert(!reset.items.some((i:any)=>i.anchor===r.id),"focused history record remains separate from active first page");
+     headers=readHeaders;const beforePrivate=await get(catalog);
+     headers=ownerHeaders;const privateRow=await add("private-owner-work",999,"running",{silent:true});
+     headers=readHeaders;const afterPrivate=await get(catalog);
+     assert.deepEqual(afterPrivate,beforePrivate,"another owner's hidden work must not change the shared active cursor");
+     assert.equal((await get(catalog+"&before="+encodeURIComponent(beforePrivate.before))).reset,undefined,"private update must not invalidate shared pagination");
+     headers=ownerHeaders;assert((await get(catalog)).items.some((i:any)=>i.anchor===privateRow.id),"owner's actual active work remains visible");
+     const plan=await store.all("EXPLAIN QUERY PLAN SELECT id,created,seq FROM employee_tasks WHERE employee=? AND active=1 ORDER BY created DESC,seq DESC LIMIT 64",newBot.id);
+     assert(plan.some(r=>/SEARCH.*employee.*active/i.test(r.detail)),JSON.stringify(plan));
+
+    }finally{headers=ownerHeaders;for(const row of rows)await store.deleteEmployeeTask(row.id);}
+  });
   await t.test("unified read-only history: originals, real parent/retry links, unrelated and exceptional records",async()=>{
     const all="/matters?view=directory",records=(id:string,lane="outcomes")=>base+"/matters?view=records&anchor="+encodeURIComponent(id)+"&lane="+lane;
     const rows:any[]=[];
