@@ -63,6 +63,8 @@ export type GrepMatch = {
 };
 
 export type GrepResult = {
+  /** Present only for internal complete-native proof requests. */
+  nativeSearches?: number;
   root: string;
   pattern: string;
   matches: GrepMatch[];
@@ -133,6 +135,7 @@ function runProcess(
   signal?: AbortSignal,
   timeoutMs = 20_000,
   launch?: { command: string; args: string[]; cwd: string; env?: Record<string, string> },
+  waitForClose = false,
 ): Promise<{ stdout: string; stderr: string; exitCode: number; enoent?: boolean }> {
   return new Promise((resolvePromise) => {
     const child = spawn(launch?.command || bin, launch?.args || args, {
@@ -144,6 +147,7 @@ function runProcess(
     let stdout = "";
     let stderr = "";
     let settled = false;
+    let stopping = false;
     const cap = 4 << 20;
     const finish = (code: number, enoent = false) => {
       if (settled) return;
@@ -158,13 +162,13 @@ function runProcess(
       } catch {}
     };
     const onAbort = () => {
+      stopping = true;
       killChild();
-      finish(-1);
+      // Exact lookups may fall back to another native scan. Wait for this
+      // host process to close first; ordinary searches keep their old API.
+      if (!waitForClose) finish(-1);
     };
-    const timer = setTimeout(() => {
-      killChild();
-      finish(-1);
-    }, timeoutMs);
+    const timer = setTimeout(onAbort, timeoutMs);
     timer.unref?.();
     signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.on("data", (buf) => {
@@ -174,7 +178,7 @@ function runProcess(
       if (stderr.length < 64_000) stderr += buf.toString("utf8").slice(0, 64_000 - stderr.length);
     });
     child.on("error", (err: any) => finish(-1, err?.code === "ENOENT"));
-    child.on("close", (code) => finish(code ?? -1));
+    child.on("close", (code) => finish(stopping ? -1 : code ?? -1));
   });
 }
 
@@ -280,6 +284,7 @@ export async function runGlob(opts: {
   cwd: string;
   path: string;
   pattern?: string;
+  requireCompleteNative?: boolean;
   maxResults?: number;
   signal: AbortSignal;
   cloud?: CloudRuntime;
@@ -289,6 +294,11 @@ export async function runGlob(opts: {
   const root = absoluteFilePath(opts.path, windows);
   const pattern = typeof opts.pattern === "string" && opts.pattern.trim() ? opts.pattern.trim() : undefined;
   const maxResults = Math.max(1, Math.min(MAX_GLOB_RESULTS, opts.maxResults ?? 200));
+
+  if (opts.requireCompleteNative) {
+    opts.signal.throwIfAborted();
+    assert(!opts.local,"Exact native catalog cannot use remote or fallback listing");
+  }
 
   if (opts.local) {
     const r = await opts.local.hub.request(
@@ -318,8 +328,11 @@ export async function runGlob(opts: {
   if (pattern) rgArgs.push("--glob", pattern);
   rgArgs.push(root);
 
+  // IPC stat above may outlive the exact probe's deadline.
+  if (opts.requireCompleteNative) opts.signal.throwIfAborted();
   const launch = opts.cloud?.launch("rg", rgArgs, root);
-  const res = await runProcess("rg", rgArgs, root, opts.signal, 20_000, launch);
+  if (opts.requireCompleteNative) opts.signal.throwIfAborted();
+  const res = await runProcess("rg", rgArgs, root, opts.signal, 20_000, launch, opts.requireCompleteNative===true);
   if (!res.enoent && (res.exitCode === 0 || res.exitCode === 1)) {
     const rawLines = res.stdout
       .split(/\r?\n/)
@@ -327,10 +340,16 @@ export async function runGlob(opts: {
       .filter(Boolean)
       .sort();
     const truncated = rawLines.length > maxResults;
+    if (opts.requireCompleteNative) {
+      opts.signal.throwIfAborted();
+      assert(!res.stderr.trim()&&!truncated&&res.stdout.length<(4<<20)&&
+        new Set(rawLines).size===rawLines.length,"Exact native catalog was incomplete");
+    }
     const files = rawLines.slice(0, maxResults);
     return { root, ...(pattern ? { pattern } : {}), files, total: files.length, truncated };
   }
 
+  if (opts.requireCompleteNative) throw new Error("Exact native catalog did not complete; use ordinary selection");
   if (opts.cloud) {
     // Cloud fallback via /bin/sh find when rg isn't installed in container
     const esc = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
@@ -529,6 +548,8 @@ export async function runGrep(opts: {
   pattern: string;
   glob?: string;
   regex?: boolean;
+  /** Internal exact-selection proof: only a complete native rg JSON search is sufficient. */
+  requireCompleteNative?: boolean;
   ignoreCase?: boolean;
   context?: number;
   maxResults?: number;
@@ -544,6 +565,11 @@ export async function runGrep(opts: {
   const ignoreCase = opts.ignoreCase === true;
   const context = Math.max(0, Math.min(5, Number.isInteger(opts.context) ? opts.context! : 0));
   const maxResults = Math.max(1, Math.min(MAX_GREP_RESULTS, opts.maxResults ?? 60));
+
+  if (opts.requireCompleteNative) {
+    opts.signal.throwIfAborted();
+    assert(!opts.local && !context, "Exact native search cannot use a remote/fallback or context scan");
+  }
 
   if (opts.local) {
     const r = await opts.local.hub.request(
@@ -581,12 +607,34 @@ export async function runGrep(opts: {
   if (glob) rgArgs.push("--glob", glob);
   rgArgs.push("-e", opts.pattern, "--", root);
 
+  // IPC stat above may outlive the exact probe's deadline.
+  if (opts.requireCompleteNative) opts.signal.throwIfAborted();
   const launch = opts.cloud?.launch("rg", rgArgs, isAbsolute(execCwd) ? execCwd : opts.cwd);
-  const res = await runProcess("rg", rgArgs, opts.cwd, opts.signal, 25_000, launch);
+  if (opts.requireCompleteNative) opts.signal.throwIfAborted();
+  const res = await runProcess("rg", rgArgs, opts.cwd, opts.signal, 25_000, launch, opts.requireCompleteNative===true);
   if (!res.enoent && (res.exitCode === 0 || res.exitCode === 1)) {
     const parsed = parseRgJsonOutput(res.stdout, root, windows, maxResults, context);
-    return { root, pattern: opts.pattern, matches: parsed.matches, total: parsed.matches.length, truncated: parsed.truncated };
+    let nativeSearches: number | undefined;
+    if (opts.requireCompleteNative) {
+      // Ordinary exploration may tolerate partial JSON and fallback backends;
+      // bypassing selection must not mistake an incomplete scan for uniqueness.
+      opts.signal.throwIfAborted();
+      assert(!res.stderr.trim() && !parsed.truncated && parsed.matches.length < maxResults &&
+        res.stdout.length < (4 << 20), "Exact native search reached an incomplete result");
+      const events = res.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+      const summary = events.at(-1);
+      const hits = events.filter(e => e.type === "match");
+      assert(summary?.type === "summary" && Number.isInteger(summary.data?.stats?.matched_lines) &&
+        summary.data.stats.matched_lines === hits.length && hits.length === parsed.matches.length &&
+        hits.every(e => typeof e.data?.path?.text === "string" && typeof e.data?.lines?.text === "string" &&
+          Number.isSafeInteger(e.data?.line_number)) && Number.isSafeInteger(summary.data?.stats?.searches),
+        "Exact native search lacks a complete native result summary");
+      nativeSearches=summary.data.stats.searches;
+    }
+    return { root, pattern: opts.pattern, matches: parsed.matches, total: parsed.matches.length, truncated: parsed.truncated,
+      ...(nativeSearches!==undefined&&{nativeSearches}) };
   }
+  if (opts.requireCompleteNative) throw new Error("Exact native search did not complete; use ordinary selection");
   if (!res.enoent && res.exitCode === 2 && res.stderr) {
     throw new Error(`grep error: ${res.stderr.trim().slice(0, 400)}`);
   }
