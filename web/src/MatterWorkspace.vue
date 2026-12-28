@@ -606,6 +606,15 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .matter-workspace[data-wide="true"] .timeline-heading{margin:15px 0 12px}
 .matter-workspace[data-wide="true"] .feed li{column-gap:11px;padding-bottom:14px}
 .matter-workspace[data-wide="true"] .milestone-preview{font-size:13px}
+/* On phones the status is already spelled out below the title. Reclaim
+   the decorative icon's column rather than wrapping the new follow action
+   into a third row. Keep the original label and a full touch target. */
+@media(max-width:480px){
+ .matter-workspace[data-wide="false"]:not([data-side-panel="true"]) .detail-nav{grid-template-columns:44px minmax(0,1fr) 44px;gap:6px}
+ .matter-workspace[data-wide="false"]:not([data-side-panel="true"]) .matter-symbol{display:none}
+ .matter-workspace[data-wide="false"]:not([data-side-panel="true"]) .matter-heading{gap:3px 5px}
+ .matter-workspace[data-wide="false"]:not([data-side-panel="true"]) .attention-toggle{min-width:44px;min-height:44px;justify-content:center}
+}
 /* Compact desktop right pane keeps the existing authorized matter
    navigation and the same single-column controls at an actual small width. */
 .matter-workspace[data-side-panel="true"][data-wide="false"] .detail-nav{grid-template-columns:40px 32px minmax(0,1fr) 40px 40px;gap:5px}

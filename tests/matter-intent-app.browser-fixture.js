@@ -1018,6 +1018,24 @@ async function choose(id){
     const input=()=>panel().querySelector('[aria-label="回复此事项"]'),scroll=()=>panel().querySelector(".detail-scroll");
     await pick(fixture.responsiveMatterA);await wait(()=>contents().includes("甲产物 18")&&input(),"A actual timeline & reply");
     check(panel().querySelector(".timeline-heading").getBoundingClientRect().top<=(initialWide?220:245),"matter header takes too much vertical space");
+    if(innerWidth<=390){
+      const follow=()=>panel()?.querySelector(".attention-toggle");
+      const verifyHeader=()=>{
+        const heading=panel().querySelector(".matter-heading"),state=heading.querySelector(".matter-status"),tag=heading.querySelector(".matter-tag"),action=follow();
+        check(heading.querySelector("h2").innerText==="甲事项：跨平台调研与独立产物"&&state.innerText==="正在推进"&&tag.innerText==="#调研组","mobile header must retain actual title, status and tag");
+        const r=action.getBoundingClientRect(),sr=state.getBoundingClientRect(),tr=tag.getBoundingClientRect();
+        check(r.width>=44&&r.height>=44&&action.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)),"follow is not a real 44px by 44px reachable control");
+        check(Math.abs(sr.top-tr.top)<4,"mobile status and short tag must share a row");
+        check(Math.abs(sr.top+sr.height/2-r.top-r.height/2)<4,"mobile follow must not create an extra metadata row");
+        check(heading.scrollWidth<=heading.clientWidth+1&&panel().querySelector(".timeline-heading").getBoundingClientRect().top<=245,"mobile actual follow state raised the header beyond the original bound");
+      };
+      await wait(()=>follow()?.getAttribute("aria-pressed")==="false"&&!follow().disabled,"actual mobile personal mark");
+      verifyHeader();follow().click();
+      await wait(()=>follow()?.getAttribute("aria-pressed")==="true"&&!follow().disabled,"persisted mobile personal follow");
+      check(follow().innerText.includes("已关注"),"mobile follow state should remain readable");verifyHeader();follow().click();
+      await wait(()=>follow()?.getAttribute("aria-pressed")==="false"&&!follow().disabled,"restore actual mobile personal mark");
+      verifyHeader();
+    }
     check([...panel().querySelectorAll(".feed li[data-kind]")].length>=15,"real A long feed did not load");
     edit(input(),"甲事项本地未发草稿");await nextTick();
     scroll().scrollTop=scroll().scrollHeight;await new Promise(r=>setTimeout(r,80));const aTop=scroll().scrollTop;
@@ -1064,6 +1082,9 @@ async function choose(id){
     check([...panel().querySelectorAll(".directory-avatar")].length===0,"duplicate BOT heading");
     const reply=panel().querySelector(".matter-reply"),column=panel().querySelector(".detail-column");
     check(reply&&Math.abs(reply.getBoundingClientRect().left-(column.getBoundingClientRect().left+parseFloat(getComputedStyle(column).paddingLeft)))<3,"reply not aligned with matter content: "+reply?.getBoundingClientRect().left+" vs "+(column.getBoundingClientRect().left+parseFloat(getComputedStyle(column).paddingLeft)));geometry();
+    // All scroll restoration assertions above still run. End mobile evidence
+    // at the actual header (not the bottom of the long timeline).
+    if(innerWidth<=390){scroll().scrollTop=0;await wait(()=>scroll().scrollTop===0,"actual header visible for final evidence");}
     result.textContent="PASS";return;
   }
   if(scenario==="dot-directory"||scenario==="dot"||scenario==="dot-reply"){
