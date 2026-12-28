@@ -66,7 +66,7 @@ export function memberPermissions(member?: Pick<BotMember, "access" | "settings"
   };
 }
 
-export function botAccess(profile: Pick<Profile, "id" | "ownerId">, share: BotShare | undefined, viewer: Viewer) {
+export function botAccess(profile: Pick<Profile, "id" | "ownerId">, share: Pick<BotShare,"ownerId"|"employeeId"|"members"> | undefined, viewer: Viewer) {
   const mine = !!viewer.id && profile.ownerId === viewer.id;
   const member = !mine && share?.ownerId === profile.ownerId && share.employeeId === profile.id
     ? share.members.find(m => m.userId === viewer.id && m.access !== "revoked") : undefined;

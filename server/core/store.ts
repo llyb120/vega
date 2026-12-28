@@ -15,6 +15,8 @@ import { removeMatterMembership } from "./matters";
 import { assert, id, type Obj } from "./util";
 import { quoteOf, type ChatAuthor, type ChatQuote, type ChatTaskRef } from "../../shared/chat-quote";
 import type { RequestUsage, UsageCounts, UsageScope, OutputLengthDiagnostic } from "./request-usage";
+import type { Task } from "./employee";
+import type { BotShare } from "./bot-sharing";
 
 /** Pin the original receipt's ordered task identities at user submission.
  * Status badges may legitimately refresh; never hash an abbreviated preview. */
@@ -1093,6 +1095,43 @@ export class Store {
     const r = await this.one("SELECT data FROM objects WHERE kind=? AND id=?", kind, key);
     return r ? JSON.parse(r.data) : undefined;
   }
+  /** A single fresh, exact-authority read for ordinary (non-group, non-default)
+   * delivery proof requests. Only identities, version headers and share
+   * membership enter the result; no password/session token, profile memories,
+   * task body, raw receipt or archived content. Re-run at every existing
+   * authorization boundary. No cache and no application-side profile migration.
+   * Legacy default BOT / group authorization remain on their existing path. */
+  async deliveryProofAuthoritySnapshot(employeeId:string,taskId:string,viewerId:string):Promise<{
+    user:{id:string;role:"admin"|"operator"|"viewer";disabled:boolean};
+    profile:{id:string;ownerId:string};
+    task:Pick<Task,"creatorId"|"group"|"deliveryVersions">;
+    share?:Pick<BotShare,"ownerId"|"employeeId"|"members">;
+  }|undefined>{
+    if(!employeeId||employeeId==="default"||!taskId||!viewerId)return;
+    // JSON_OBJECT/JSON_EXTRACT preserve nested JSON/nulls in both supported
+    // engines (same projection contract as matterTasksByIds). Parse the
+    // driver string/object representation explicitly, not unquoted JSON text.
+    const row=await this.one(
+      "SELECT u.id AS user_id,u.role AS user_role,u.disabled AS user_disabled,"+
+      "JSON_OBJECT('ownerId',JSON_EXTRACT(p.data,'$.ownerId')) AS profile_doc,"+
+      "JSON_OBJECT('creatorId',JSON_EXTRACT(t.data,'$.creatorId'),'group',JSON_EXTRACT(t.data,'$.group'),"+
+      "'deliveryVersions',JSON_EXTRACT(t.data,'$.deliveryVersions')) AS task_doc,"+
+      "CASE WHEN s.id IS NULL THEN NULL ELSE JSON_OBJECT('ownerId',JSON_EXTRACT(s.data,'$.ownerId'),"+
+      "'employeeId',JSON_EXTRACT(s.data,'$.employeeId'),'members',JSON_EXTRACT(s.data,'$.members')) END AS share_doc"+
+      " FROM web_users u INNER JOIN employee_tasks t ON t.id=? AND t.employee=?"+
+      " INNER JOIN objects p ON p.kind=? AND p.id=? LEFT JOIN objects s ON s.kind=? AND s.id=? WHERE u.id=?",
+      taskId,employeeId,"employee",employeeId,"bot-share",employeeId,viewerId);
+    if(!row||row.user_id!==viewerId||!["admin","operator","viewer"].includes(row.user_role))return;
+    const document=(value:unknown)=>typeof value==="string"?JSON.parse(value):value;
+    const profile=document(row.profile_doc) as {ownerId?:unknown}|null,task=document(row.task_doc) as Pick<Task,"creatorId"|"group"|"deliveryVersions">|null;
+    if(typeof profile?.ownerId!=="string"||!profile.ownerId||!task||typeof task!=="object")return;
+    const share=document(row.share_doc) as Pick<BotShare,"ownerId"|"employeeId"|"members">|null;
+    // Missing or stale sharing is never a grant. Invalid membership fails
+    // closed rather than guessing from another profile or cached snapshot.
+    const currentShare=share?.ownerId===profile.ownerId&&share.employeeId===employeeId&&Array.isArray(share.members)?share:undefined;
+    return {user:{id:row.user_id,role:row.user_role,disabled:!!row.user_disabled},profile:{id:employeeId,ownerId:profile.ownerId},task,share:currentShare};
+  }
+
   /** Only the fields used for a matter projection. Never return large report
    * drafts, transcripts, plans or receipts when a short feed page was requested. */
   async matterTasksByIds(ids:string[],kinds:readonly string[]=[]){

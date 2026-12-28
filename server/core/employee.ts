@@ -89,7 +89,7 @@ import type { GitGuardKind } from "./shell-policy";
 import type { MemoryAuditor } from "./memory-audit";
 import { cadenceAmends, currentRsiPlan, refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, type Rsi } from "./rsi";
 import { applyRsiBatch, previewRsiStep, syncRsiGroups, rsiBatchPrompt, type RsiBatch } from "./rsi-batch";
-import { loadRows, loadTaskRows, baseRecord, saveRows } from "./employee-rows";
+import { loadRows, loadTaskRows, baseRecord, saveRows, hostCompletionHistoryHint } from "./employee-rows";
 import { deleteEmployeeSoul, initEmployeeSoul, observeTaskOutcome } from "./soul";
 import { assertNameFree } from "./names";
 import {
@@ -4473,12 +4473,12 @@ export class Employee {
     }
     if (profile?.ownerId) this.runtime.emit("task_notice", payload, undefined, profile.ownerId);
   }
-  private async updateState<T>(fn: (s: EmployeeState) => T | Promise<T>, settleTaskId?: string): Promise<T> {
+  private async updateState<T>(fn: (s: EmployeeState) => T | Promise<T>, settleTaskId?: string, hostCompleteTaskId?:string): Promise<T> {
     assert(!this.deleting, "Employee is being deleted");
     const transitions: { task: Task; prevStatus: string }[] = [];
     const result = await this.store.transaction(async () => {
-      const s = settleTaskId
-        ? await loadRows(this.store, this.employeeId, await this.profile(), { settleTaskId }) as EmployeeState
+      const s = settleTaskId||hostCompleteTaskId
+        ? await loadRows(this.store, this.employeeId, await this.profile(), { settleTaskId,hostCompleteTaskId }) as EmployeeState
         : await this.state();
       const prevStatuses = new Map((s.tasks || []).map((t) => [t.id, t.status]));
       const prevWaiting = new Map((s.tasks || []).filter(t => t.status === "waiting")
@@ -5461,6 +5461,10 @@ export class Employee {
       }
     };
     const profileSnapshot = ["list", "complete", "progress", "memory_propose", "remember"].includes(action) ? await this.profile() : undefined;
+    // An optional covering-index cost hint can run alongside proposal staging
+    // and verification. Never wait for it, and never use it as authorization.
+    const hasSubstantialCompletionHistory=action==="complete"&&execOpts?.hostDeliveryGate&&profileSnapshot?.ownerId
+      ?hostCompletionHistoryHint(this.store,this.employeeId,current,profileSnapshot.ownerId):()=>false;
     const workPrinciples = ["list", "complete", "memory_propose", "remember"].includes(action) ? await getWorkPrinciples(this.store, profileSnapshot!.ownerId) : "";
     const principlesText = (sInstruction: unknown) => effectiveWorkPrinciples(workPrinciples, sInstruction);
     let retryGuard: (() => Promise<boolean>) | undefined;
@@ -6466,6 +6470,17 @@ export class Employee {
       // active short foreground local preparation before its atomic commit.
       if(action==="complete"&&stagedComplete&&hostDelivery&&execOpts?.hostDeliveryGate)
         await execOpts.hostDeliveryGate.awaitPublicationAdmission();
+      // Only a fully staged ordinary first publication may try the bounded
+      // existing per-task row tracker. The live transactional row and any
+      // unrelated legacy review must still qualify in loadRows. All special
+      // actions and those requiring other tasks/runs use the original update.
+      const focusedComplete=action==="complete"&&hasSubstantialCompletionHistory()&&caller&&stagedComplete&&hostDelivery?.hostProof&&execOpts?.hostDeliveryGate&&
+        !hostDelivery.objections.length&&a.chainTitle===undefined&&a.revision===undefined&&a.outlineReviewRetry===undefined&&a.outlineReview===undefined&&
+        !revisionMaterial&&!frozenRepair&&!proposedPartial&&!activeRetryClaim&&!retryGuard&&!stagedComplete.preview&&
+        !stagedComplete.deliverableFiles?.length&&!versionFiles.files.length&&!prePhaseAudit?.anomalies.length&&
+        !preGitAudit?.unapprovedHighRisk.length?caller:undefined;
+      const updateAction=<T>(fn:(s:EmployeeState)=>T|Promise<T>)=>focusedComplete
+        ?this.updateState(fn,undefined,focusedComplete):this.update(fn);
       const value = action === "progress" && a.chainTitle === undefined && !a.association
         ? await this.updateTask(
             caller,
@@ -6475,7 +6490,7 @@ export class Employee {
             },
             { schedule: false, notify: true },
           )
-        : await this.update(async (s) => {
+        : await updateAction(async (s) => {
           const t = caller ? this.authorize(s, caller, a) : undefined,
             now = Date.now(),
             content = String(a.text || "").trim(),

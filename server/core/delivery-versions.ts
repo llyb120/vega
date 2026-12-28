@@ -15,7 +15,7 @@ import type { CollectedPreview } from "./previews";
 import { createHash } from "node:crypto";
 import { safeFileName } from "./attachments";
 import { partialDigest, partialFileDigest } from "./partial-delivery";
-import { retiredContext, deliveryOwnerBinding, RETIRED_TASK_HISTORY } from "./retired-task-history";
+import { retiredContext, deliveryOwnerBinding, RETIRED_TASK_HISTORY, RETIRED_SESSION_CONTEXT } from "./retired-task-history";
 import { fitsTask, memberKey, scopeKey, type MatterRecord, type MatterMember } from "./matters";
 import { id, zipAsync } from "./util";
 import { isUtf8 } from "node:buffer";
@@ -376,20 +376,51 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
   return { id: versionId, text, ...(previewArchive&&{previewArchive}), ...(hostAcceptance&&{hostAcceptance}), ...(hostCausalIndex&&{hostCausalIndex}), ...(hostCoverageIssues&&{hostCoverageIssues}), ...(hostRequirementSources&&{hostRequirementSources}), ...(hostRequirementClaims&&{hostRequirementClaims}), ...(hostRequirementAssertions&&{hostRequirementAssertions}), ...(hostReportCitations&&{hostReportCitations}), ...(hostReportCitationGaps&&{hostReportCitationGaps}), ...(hasLocationMisses&&{hostReportCitationLocationMisses}), ...(row.phaseReceiptAliases?.length&&{phaseReceiptAliases:row.phaseReceiptAliases}), ...(version.revisionFamily&&{revisionFamily:version.revisionFamily}), ...(row.body!==undefined&&{body:row.body,bodyChars:Array.from(row.body).length}), ...(row.missing?.length && { missing: row.missing }), ...(row.files && { files: row.files.map(({ name, size, verificationMedia }) => ({ name, size, ...(verificationMedia&&{verificationMedia}) })) }) };
 }
 
+/** Fresh immutable-version envelope. Keep all existing proof validation in
+ * readHostProofSummary; group/current caller authority is checked outside it.
+ * The exact saved version, its own retirement cut, current BOT owner and
+ * task retirement exclusion come from one database read instant. No cache,
+ * no version fallback and no authorization inferred from a saved proof. */
+async function readFrozenProofEnvelope(store:Store,employee:string,taskId:string,versionId:string){
+  if(!employee||employee==="default"||!taskId||!versionId)return;
+  const path=(name:"session"|"employee"|"task")=>store.db.dialect==="sqlite"
+    ? `json_extract(v.data,'$.${name}')`
+    : `JSON_UNQUOTE(JSON_EXTRACT(v.data,'$.${name}'))`;
+  const row=await store.one(
+    "SELECT v.data AS proof_version_doc,c.data AS proof_cut_doc,"+
+    "JSON_OBJECT('ownerId',JSON_EXTRACT(p.data,'$.ownerId')) AS proof_owner_doc"+
+    " FROM objects v INNER JOIN objects p ON p.kind=? AND p.id=?"+
+    " LEFT JOIN objects c ON c.kind=? AND c.id="+path("session")+
+    " WHERE v.kind=? AND v.id=? AND "+path("employee")+"=? AND "+path("task")+"=?"+
+    " AND NOT EXISTS (SELECT 1 FROM objects r WHERE r.kind=? AND r.id=?)",
+    "employee",employee,RETIRED_SESSION_CONTEXT,KIND,versionId,employee,taskId,RETIRED_TASK_HISTORY,taskId);
+  if(!row)return;
+  const json=(v:unknown)=>typeof v==="string"?JSON.parse(v):v;
+  const version=json(row.proof_version_doc) as Snapshot|null,cut=json(row.proof_cut_doc) as Awaited<ReturnType<typeof retiredContext>>|null;
+  const profile=json(row.proof_owner_doc) as {ownerId?:unknown}|null;
+  if(!version||typeof version!=="object"||typeof profile?.ownerId!=="string"||!profile.ownerId||
+    (cut!=null&&(typeof cut!=="object"||Array.isArray(cut))))return;
+  return {row:version,cut:cut||undefined,ownerId:profile.ownerId};
+}
+
 /** Server-only frozen facts; callers control the existing task/version ACL.
  * A historical version never acquires current facts from a later task run. */
 export async function readHostProofSummary(store:Store,employee:string,task:Task,versionId:string,viewerId?:string) {
   const version=task.deliveryVersions?.find(v=>v.id===versionId);
-  if(!version||task.novaVerify||version.ownerOnly&&version.ownerOnly!==viewerId||
-     await store.object(RETIRED_TASK_HISTORY,task.id))return;
-  const row=await store.object<Snapshot>(KIND,versionId);
+  if(!version||task.novaVerify||version.ownerOnly&&version.ownerOnly!==viewerId)return;
+  // The default BOT retains its legacy settings/migration/owner path.
+  const legacy=employee==="default";
+  const envelope=legacy?undefined:await readFrozenProofEnvelope(store,employee,task.id,versionId);
+  if(!legacy&&!envelope||legacy&&await store.object(RETIRED_TASK_HISTORY,task.id))return;
+  const row=legacy?await store.object<Snapshot>(KIND,versionId):envelope!.row;
   const proof=row?.hostProof;
   if(!row||!matches(row,employee,task)||!validHostProofSummary(proof)||
      version.hostAcceptance?.digest!==proof.acceptance.digest||proof.bodyDigest!==partialDigest(row.body??"")||
      row.session!==proof.sessionId||row.generation!==proof.generation||proof.taskId!==task.id||proof.employeeId!==employee||proof.creatorId!==taskCreator(task,proof.ownerId)||
      row.frame!==version.revisionFamily&&row.body!==undefined)return;
-  const cut=await retiredContext(store,row.session);
-  if(cut?.whole||cut?.generation!==row.generation||await store.archiveOwnerId(["employees",employee])!==proof.ownerId)return;
+  const cut=legacy?await retiredContext(store,row.session):envelope!.cut;
+  if(cut?.whole||cut?.generation!==row.generation||
+    (legacy?await store.archiveOwnerId(["employees",employee]):envelope!.ownerId)!==proof.ownerId)return;
   return proof;
 }
 

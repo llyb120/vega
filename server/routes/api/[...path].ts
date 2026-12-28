@@ -583,26 +583,39 @@ async function sendDeliveryProof(event: H3Event, engine: ReturnType<typeof app>[
   const digest = version.hostAcceptance.digest;
   // Recheck exact ownership, audience, membership and version every time the
   // immutable proof reader checks authorization (both sides of async reads).
+  const exactVersion=(currentUser:Pick<User,"id"|"role"|"disabled">,profile:{ownerId:string},currentTask:Pick<Task,"creatorId"|"group"|"deliveryVersions">|undefined)=>{
+    if(!currentTask||currentUser.disabled||currentUser.role==="viewer"||employee.deleting||employee.deleted||
+      taskCreator(currentTask,profile.ownerId)!==currentUser.id)return false;
+    const currentVersion=currentTask.deliveryVersions?.find(v=>v.id===versionId);
+    return !!currentVersion&&(!currentVersion.ownerOnly||currentVersion.ownerOnly===currentUser.id)&&
+      currentVersion.hostAcceptance?.digest===digest&&currentVersion.hostAcceptance.facts.some(f=>f.proofRef===proofRef);
+  };
   const authorize = async () => {
     try {
-      const currentUser = await auth.user(user.id);
-      if (!currentUser || currentUser.disabled || currentUser.role === "viewer" || employee.deleting) return false;
-      const [profile, currentTask] = await Promise.all([employee.profile(), employee.findTask(taskId)]);
-      if (!currentTask || taskCreator(currentTask, profile.ownerId) !== currentUser.id) return false;
-      const currentVersion = currentTask.deliveryVersions?.find(v => v.id === versionId);
-      if (!currentVersion || currentVersion.ownerOnly && currentVersion.ownerOnly !== currentUser.id ||
-          currentVersion.hostAcceptance?.digest !== digest ||
-          !currentVersion.hostAcceptance.facts.some(f => f.proofRef === proofRef)) return false;
-      if (groupId) {
-        const group = await engine.groups.mine(currentUser, groupId);
-        if (currentTask.group?.groupId !== groupId || !group.employees.some(person => person.id === employee.employeeId)) return false;
-      } else {
-        if (currentTask.group) return false; // Group audiences use the group authority.
-        const access = botAccess(profile, await getShare(store, profile), currentUser);
-        if (!access.visible || !access.writable) return false;
+      if(employee.deleting||employee.deleted)return false;
+      if(!groupId&&employee.employeeId!=="default"){
+        // Keep every authorization boundary live. The exact identities and
+        // immutable version header are acquired together in one DB statement,
+        // with no cached permission or full profile maintenance.
+        const snapshot=await store.deliveryProofAuthoritySnapshot(employee.employeeId,taskId,user.id);
+        if(!snapshot||!exactVersion(snapshot.user,snapshot.profile,snapshot.task)||snapshot.task.group)return false;
+        const access=botAccess(snapshot.profile,snapshot.share,snapshot.user);
+        return access.visible&&access.writable;
+      }
+      const currentUser=await auth.user(user.id);
+      if(!currentUser||currentUser.disabled||currentUser.role==="viewer"||employee.deleting)return false;
+      const [profile,currentTask]=await Promise.all([employee.profile(),employee.findTask(taskId)]);
+      if(!exactVersion(currentUser,profile,currentTask))return false;
+      if(groupId){
+        const group=await engine.groups.mine(currentUser,groupId);
+        if(currentTask?.group?.groupId!==groupId||!group.employees.some(person=>person.id===employee.employeeId))return false;
+      }else{
+        if(currentTask?.group)return false;
+        const access=botAccess(profile,await getShare(store,profile),currentUser);
+        if(!access.visible||!access.writable)return false;
       }
       return true;
-    } catch { return false; }
+    }catch{return false;}
   };
   check(await authorize(), 404, "交付证据不存在或已失效");
   const controller = new AbortController();
