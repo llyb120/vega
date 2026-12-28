@@ -47,28 +47,64 @@ jobs:
           git diff --exit-code HEAD -- . ':!tests/server-tab-runtime.test.ts' ':!tests/fixtures/tab-cdp.ts'
       - name: Install locked dependencies
         run: npm ci --no-fund --no-audit
-      - name: Use the identical native admission headless-shell version
+      - name: Install the identical native admission Chrome binaries
         env:
           VEGA_POOL_CHROME_VERSION: '159.0.8154.112'
         run: |
           set -euo pipefail
           product_dir="$RUNNER_TEMP/vega-pool-chrome"
           mkdir -p "$product_dir"
-          archive="$product_dir/chrome-headless-shell-linux64.zip"
-          curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
-            "https://storage.googleapis.com/chrome-for-testing-public/$VEGA_POOL_CHROME_VERSION/linux64/chrome-headless-shell-linux64.zip" \
-            --output "$archive"
-          unzip -q "$archive" -d "$product_dir"
+          for product in chrome chrome-headless-shell; do
+            archive="$product_dir/$product-linux64.zip"
+            curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
+              "https://storage.googleapis.com/chrome-for-testing-public/$VEGA_POOL_CHROME_VERSION/linux64/$product-linux64.zip" \
+              --output "$archive"
+            unzip -q "$archive" -d "$product_dir"
+            rm "$archive"
+          done
           "$product_dir/chrome-headless-shell-linux64/chrome-headless-shell" --version
+          "$product_dir/chrome-linux64/chrome" --version
           echo "VEGA_POOL_TEST_CHROME=$product_dir/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
-      - name: Trace original runtime file, all original assertions and timeout
+          echo "VEGA_POOL_FULL_CHROME_PATH=$product_dir/chrome-linux64/chrome" >> "$GITHUB_ENV"
+      - name: Trace original full native admission sequence, unchanged assertions and timeout
         env:
           VEGA_NATIVE_DIAGNOSTIC: '1'
           VEGA_POOL_TEST_TWENTY: '1'
         run: |
           set -o pipefail
           set +e
-          timeout --signal=TERM 240s node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/server-tab-runtime.test.ts
+          # Process counts only: do not log process arguments, data, or credentials.
+          native_counts() {
+            printf 'NATIVE_OS %s ' "$(date -u +%FT%T.%NZ)"
+            ps -eo stat=,comm= | awk '
+              $2 ~ /^chrome|^chromium/ {chrome++; if ($1 ~ /^Z/) cz++}
+              $2 ~ /^node/ {node++; if ($1 ~ /^Z/) nz++}
+              END {printf "chrome=%d chrome_zombie=%d node=%d node_zombie=%d\n",chrome,cz,node,nz}
+            '
+          }
+          native_counts
+          (while sleep 2; do native_counts; done) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || :; wait "$monitor" 2>/dev/null || :' EXIT
+          timeout --signal=TERM 240s node --import tsx --test --test-concurrency=1 --test-timeout=90000 \
+            tests/server-tab-pool.test.ts \
+            tests/server-tab-pool-http.test.ts \
+            tests/server-tab-pool-cold-http.test.ts \
+            tests/server-tab-capacity-restart.test.ts \
+            tests/server-tab-runtime.test.ts \
+            tests/server-tab-startup.test.ts \
+            tests/private-browser-cookies.test.ts \
+            tests/server-tab-handoff-cookie.test.ts \
+            tests/server-tab-explicit-handoff.test.ts \
+            tests/server-tab-handoff-scope.test.ts \
+            tests/browser-handoff.test.ts \
+            tests/handoff.test.ts \
+            tests/handoff-io-opt.test.ts \
+            tests/task-browser-page.test.ts \
+            tests/scheduler-resilience.test.ts \
+            tests/local-browser.test.ts \
+            tests/owner-browser-share.test.ts
           rc=$?
+          native_counts
           echo "NATIVE_DIAGNOSTIC_EXIT=$rc"
           exit "$rc"
