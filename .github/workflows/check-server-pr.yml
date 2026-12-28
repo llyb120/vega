@@ -204,6 +204,7 @@ jobs:
             tests/task-assist-choice-browser.test.ts \
             tests/task-detail-mobile-layout.test.ts \
             tests/employee-session-toolbar-browser.test.ts \
+            tests/employee-session-retry-browser.test.ts \
             tests/bot-panels-browser.test.ts \
             tests/model-name-ui-browser.test.ts \
             tests/rsi-settings-browser.test.ts \

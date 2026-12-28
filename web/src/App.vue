@@ -1593,6 +1593,7 @@ async function enter(result) {
   const defaultEmpId = employees.value[0]?.id || "";
   if (route.view === "employee" && !route.creating) {
     const id = employees.value.some((e) => e.id === route.employee) ? route.employee : defaultEmpId;
+    if (route.session && route.employee !== id) toast("这条执行记录所在的热心市民暂时不可查看。");
     selectedEmployee.value = id;
     creatingEmployee.value = false;
     view.value = "employee";
@@ -1602,7 +1603,7 @@ async function enter(result) {
         employeeSession.value = "";
         employeeTaskFocus.value = route.task || "";
         employeeTab.value = route.task ? "tasks" : route.tab === "settings" ? "settings" : ["artifacts","intentions"].includes(route.tab) ? route.tab : "intent";
-      } else if (route.session) {
+      } else if (route.session && route.employee === id) {
         employeeSession.value = route.session;
         employeeTab.value = "chat";
       } else if (route.task) {
@@ -3560,11 +3561,15 @@ async function applyRoute(route) {
     else if (route.creating && canCreateBot.value) { creatingEmployee.value = true; openEmployee(); }
     else {
       const id = employees.value.some((e) => e.id === route.employee) ? route.employee : selectedEmployee.value;
+      // Never attach a record URL to a default or unrelated Bot when
+      // its original Bot is no longer present in this viewer's directory.
+      const record = route.employee === id ? route.session : "";
       const taskId = route.session ? "" : route.task || "";
       if (id && (id !== selectedEmployee.value || creatingEmployee.value || employee.value.id !== id)) await chooseEmployee(id, taskId);
-      else if (!route.session || view.value !== "employee" || employee.value.readOnly) { creatingEmployee.value = false; employeeSession.value = ""; employeeTaskFocus.value = taskId; employeeTab.value = taskId ? "tasks" : employee.value.readOnly ? "intent" : "chat"; view.value = "employee"; }
+      else if (!record || view.value !== "employee" || employee.value.readOnly) { creatingEmployee.value = false; employeeSession.value = ""; employeeTaskFocus.value = taskId; employeeTab.value = taskId ? "tasks" : employee.value.readOnly ? "intent" : "chat"; view.value = "employee"; }
+      if (route.session && !record) toast("这条执行记录所在的热心市民暂时不可查看。");
       if (id && selectedEmployee.value === id) {
-        if (route.session && !employee.value.readOnly) openEmployee(route.session);
+        if (record && !employee.value.readOnly) openEmployee(record);
         else if (route.task) await openEmployeeTask(route.task);
         else if (route.tab === "tasks") employeeTab.value = "intent";
         else if (employeeTabs.value.some(([tab]) => tab === route.tab)) employeeTab.value = route.tab;
@@ -4046,7 +4051,7 @@ const unread = useUnread(
       </section>
       <Accounts v-if="view === 'account'" :api="api" :user="user" @error="error = $event" @notice="notice = $event" @signed-out="resetLogin" @avatar="onUserAvatarChanged" @changed="attempt(bootstrap)" />
       <DebugSessions v-else-if="view === 'debug' && isAdmin" :api="api" :revision="debugRevision" :tab="pageSub" :model="inspectedModel" @tab="setPageTab" />
-      <EmployeeSessionView v-else-if="(view === 'employee' || view === 'group') && inspectedSession" :api="api" :session-id="inspectedSession" :back-label="view === 'group' ? '返回群任务' : ''" :revision="employeeSessionVersion" :model="inspectedModel" :admin="isAdmin" @back="navigateRecord()" @open="navigateRecord($event)" />
+      <EmployeeSessionView v-else-if="(view === 'employee' || view === 'group') && inspectedSession" :api="api" :session-id="inspectedSession" :employee-id="view === 'group' ? selectedGroupTask?.employeeId : selectedEmployee" :task-id="view === 'group' ? selectedGroupTask?.taskId : undefined" :back-label="view === 'group' ? '返回群任务' : ''" :revision="employeeSessionVersion" :model="inspectedModel" :admin="isAdmin" @back="navigateRecord()" @open="navigateRecord($event)" />
       <WorkspaceFilesView v-else-if="view === 'workspace'" :api="api" :csrf="csrfToken" :can-execute="canExecute" :container-admin="isAdmin && user.cloudIsolated" :user-id="user.id" @error="error = $event" @notice="notice = $event" />
       <ResourcesView v-else-if="view === 'resources'" />
       <TokenStatsView v-else-if="view === 'usage'" :api="api" :admin="isAdmin" :self-id="user.id" :token-budget="tokenBudget" @open-budget="openAssistSettings('token-budget')" />
