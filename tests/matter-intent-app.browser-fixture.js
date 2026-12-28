@@ -94,7 +94,7 @@ async function choose(id){
 }
 (async()=>{
  try{
-  const username=["readonly","rsi-readonly","rsi-native-regrant-readonly","rsi-cadence-active-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly","active-order-readonly","desktop-side-panel-readonly","workspace-unread-readonly","matter-attention-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke","matter-attention-member"].includes(scenario)?"matter-member":"matter-owner";
+  const username=["record-shared","readonly","rsi-readonly","rsi-native-regrant-readonly","rsi-cadence-active-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly","active-order-readonly","desktop-side-panel-readonly","workspace-unread-readonly","matter-attention-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke","matter-attention-member"].includes(scenario)?"matter-member":"matter-owner";
   // Real local synthetic account: native browser cookie/CSRF login,
   // no mocked application API, no paid provider or actual user data.
   const login=await nativeFetch("/api/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({username,password:fixture.password})});
@@ -158,6 +158,42 @@ async function choose(id){
    return response;
   };
   app=createVaporApp(App);app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
+  if(["record-direct","record-multiple","record-shared","record-late"].includes(scenario)){
+   const readOnly=scenario==="record-shared",multiple=scenario==="record-multiple",late=scenario==="record-late";
+   if(multiple)check((await nativeFetch("/__matter_transition/record-add-previous",{method:"POST"})).ok,"bind distinct earlier session");
+   const target=await wait(()=>entries().find(e=>e.textContent.includes("历史独立记录")),"accessible historical matter");
+   await choose(target.dataset.matterId);const go=await wait(()=>button(panel(),"查看执行记录"),"exact record entry");
+   const chat=document.querySelector(".employee-chat-layout"),scroller=panel().querySelector(".detail-scroll");
+   go.scrollIntoView({block:"nearest"});const top=scroller?.scrollTop,idx=requests.length;
+   if(innerWidth===390&&scenario==="record-direct")check(top>0,"test records a genuinely scrolled mobile matter");
+   if(late)holdRecheckQuery={path:"/api/employees/"+selectedBot+"/matters",query:"?view=records&anchor="+fixture.legacyId+"&lane=executions"};
+   go.click();
+   if(late){
+    await wait(()=>recheckRelease,"real exact pointer response held");
+    history.back();await wait(()=>button(panel(),"查看执行记录"),"cancel in-flight read to original matter");
+    await choose(fixture.otherActiveMatter);(await wait(()=>button(panel(),"查看执行记录"),"switch to different matter")).click();
+    await wait(()=>contents().includes("暂无可查看的执行记录"),"other task has no raw session");
+    recheckRelease();await wait(()=>heldRecheckReceipt?.status===200,"original authorized but delayed response delivered");await new Promise(r=>setTimeout(r,100));
+    check(!contents().includes("原始网页产物已保存")&&!requests.slice(idx).some(r=>r.path.endsWith("/sessions/"+fixture.directSession)),"ignored late response from old matter");
+   }else if(readOnly){
+    await wait(()=>contents().includes("暂无可查看的执行记录"),"private record fails closed");
+    check(!panel().querySelector(".record-option")&&!requests.slice(idx).some(r=>r.path.includes("/sessions/")),"shared list disclosed raw session");
+   }else if(multiple){
+    await wait(()=>panel().querySelectorAll(".record-option").length===2,"two actual distinct targets including prior, no duplicate");
+    check(!requests.slice(idx).some(r=>r.path.endsWith("/sessions/"+fixture.directSession)),"multi selection prefetched transcript");
+    const prev=[...panel().querySelectorAll(".record-option")].find(e=>e.textContent.includes("历史记录"));check(prev,"distinguish earlier same-title run");prev.click();
+    await wait(()=>contents().includes("仅历史执行可见的真实日志"),"original selected session text, no confirmation");
+    check((await nativeFetch("/__matter_transition/record-remove-previous",{method:"POST"})).ok,"actual binding removed while open");
+    await wait(()=>!contents().includes("仅历史执行可见的真实日志")&&panel().querySelector(".record-option"),"removed link clears selected record on SSE");
+   }else{
+    await wait(()=>contents().includes("原始网页产物已保存")&&contents().includes("只读执行记录"),"one click shows actual transcript body");
+    check(requests.slice(idx).some(r=>r.path.endsWith("/sessions/"+fixture.directSession)&&r.method==="GET")&&!panel().querySelector(".record-option"),"direct raw record without chooser");
+    if(innerWidth>=1280)check(chat&&chat===document.querySelector(".employee-chat-layout")&&chat.getClientRects().length&&chat.getBoundingClientRect().right<=panel().getBoundingClientRect().left+1,"keep desktop chat visible left");
+    history.back();await wait(()=>button(panel(),"查看执行记录")&&selectedEntry()?.dataset.matterId===target.dataset.matterId,"native back to original matter");if(scroller)check(scroller.scrollTop===top,"restore scroll");
+   }
+   check(!requests.slice(idx).some(r=>r.path.includes("/debug/")||r.path.includes("/tasks/")&&r.method!=="GET"),"no privileged/writable route");
+   check(!errors.length,"unhandled errors");result.textContent="PASS";return;
+  }
   if(scenario==="matter-attention-session-race"){
    const sample=fixture.attentionBots.session,side=()=>document.querySelector('.sidebar [data-sidebar-id="'+sample.bot+'"]'),badge=()=>side()?.querySelector(".count-action");
    await wait(()=>Number(badge()?.textContent.trim())===2,"two real original owner obligations");
@@ -1227,8 +1263,8 @@ async function choose(id){
     check(selectedEntry()?.dataset.matterId===id,"late refresh changed chosen matter");geometry();result.textContent="PASS";return;
   }
   await wait(()=>entries().length,"real App did not load matters",25000);
-  if(innerWidth<=760){
-   check(directoryVisible()&&!detailVisible(),"mobile directory must precede selection");
+  if(panel().dataset.wide!=="true"){
+   check(directoryVisible()&&!detailVisible(),"a compact matter pane must show the directory before selection");
    check(!requests.some(r=>r.path.endsWith("/matter-feed")),"mobile directory initiated an unselected feed read");
    geometry();
   }else{
@@ -1251,15 +1287,17 @@ async function choose(id){
   if(scenario==="owner"||scenario==="history"){
     await choose(legacy.dataset.matterId);
     async function originals(){
-      await wait(()=>contents().includes("打开执行记录")||button(panel(),"查看执行记录"),"original entry missing");
-      const show=button(panel(),"查看执行记录");if(show)show.click();
-      await wait(()=>contents().includes("打开执行记录"),"historical original missing");
+      if(!button(panel(),"查看原任务")){
+       const options=await wait(()=>panel().querySelector('[aria-label="事项菜单"]'),"matter options");
+       options.click();(await wait(()=>button(panel(),"历史原件"),"historical originals entry")).click();
+      }
+      await wait(()=>button(panel(),"查看原任务"),"historical original missing");
       return [...panel().querySelectorAll(".archive li")].find(e=>e.textContent.includes("历史独立记录"));
     }
     const id=legacy.dataset.matterId;
     for(let repeat=0;repeat<(innerWidth===320&&scenario==="owner"?3:1);repeat++){
       const row=await originals();check(row,"exact old root missing from original records");
-      button(row,"打开执行记录").click();await wait(()=>location.pathname.endsWith("/tasks/"+fixture.legacyId),"old link must open the exact original");
+      button(row,"查看原任务").click();await wait(()=>location.pathname.endsWith("/tasks/"+fixture.legacyId),"old link must open the exact original");
       navTab("事项").click();await wait(()=>selectedEntry()?.dataset.matterId===id,"return from historical original keeps the same matter "+repeat);
     }
     await wait(()=>contents().includes(fixture.legacyGoal),"historical current intent disappeared");

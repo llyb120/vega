@@ -1,5 +1,6 @@
 <script setup vapor>
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,shallowRef,watch} from "vue";
+import MatterExecutionRecords from "./MatterExecutionRecords.vue";
 import TaskSearchModal from "./TaskSearchModal.vue";
 import Icon from "./Icon.vue";
 import RevisionButtons from "./RevisionButtons.vue";
@@ -11,9 +12,19 @@ import PublicationActions from "./PublicationActions.vue";
 import {shortTime} from "./task-status.js";
 import {filesArchiveBase} from "./markdown.js";
 import {coalescedViewportRead,refreshVisiblePages,transientRefreshError} from "./stable-viewport-refresh.js";
-const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,routeAnchor:String,readOnly:Boolean,sidePanel:Boolean,liveRevision:Number,active:{type:Boolean,default:true}});
-const emit=defineEmits(["open-task","select-anchor","navigate-anchor","open-artifacts","invalid-anchor","close","open-chat","seen-update"]);
-const recordSearch=ref(false);
+const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,routeAnchor:String,readOnly:Boolean,sidePanel:Boolean,liveRevision:Number,recordRevision:Number,admin:Boolean,active:{type:Boolean,default:true}});
+const emit=defineEmits(["open-task","inspect-session","select-anchor","navigate-anchor","open-artifacts","invalid-anchor","close","open-chat","seen-update"]);
+const recordSearch=ref(false), recordOrigin=shallowRef(null);
+let recordScroll=0,recordOpener;
+function showExecutions(event){
+ const c=choice.value;if(!c||!props.active)return;
+ rememberPosition();recordScroll=detailScroll.value?.scrollTop||0;recordOpener=event?.currentTarget;
+ recordOrigin.value={id:c.id,anchor:c.anchor,bot:props.employeeId};
+}
+function closeExecutions(){
+ recordOrigin.value=null;
+ nextTick(()=>{if(detailScroll.value)detailScroll.value.scrollTop=recordScroll;recordOpener?.focus?.({preventScroll:true});});
+}
 const searchEntries=computed(()=>(props.tasks||[]).map(task=>({task})));
 async function searchRemote(q,status,_member,includeSilent,signal){const params=new URLSearchParams({q,status:status||"all"});if(includeSilent)params.set("includeSilent","1");return props.api("/employees/"+encodeURIComponent(props.employeeId)+"/tasks/search?"+params,"GET",undefined,{signal});}
 watch(()=>props.active,active=>{if(!active)recordSearch.value=false;});
@@ -117,7 +128,7 @@ let generation=0,directoryGeneration=0,directoryAbort=null,abort=null,detailAbor
 const background=coalescedViewportRead(refreshCurrent);
 const E=encodeURIComponent;
 function invalidate(){background.cancel();passiveBusy.value=false;refreshPending=false;detailRootKey="";projectionEpoch++;archiveEpoch++;confirmedReply.value=false;rsiHistory.value=false;rsiRegrant.value=false;rsiCadence.value=false;++generation;abort?.abort();detailAbort?.abort();busyDetail.value=false;detail.value=null;inline.value=null;}
-function clear(){cards.value=[];cursor.value="";title.value="";loaded.value=false;problem.value="";archive.value=[];archiveCursor.value="";archiveOpen.value=false;}
+function clear(){recordOrigin.value=null;cards.value=[];cursor.value="";title.value="";loaded.value=false;problem.value="";archive.value=[];archiveCursor.value="";archiveOpen.value=false;}
 // A new directory head can be projected while a compact detail hides
 // the directory. Retain that exact receipt only for the newest successful
 // scoped directory read; acknowledge when the actual directory is shown.
@@ -431,7 +442,8 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 </script>
 <template>
  <section ref="workspaceRoot" class="matter-workspace" :data-wide="!compact" :data-side-panel="sidePanel" :aria-busy="busy||passiveBusy" aria-label="事项">
-  <div class="matter-grid" :class="{'detail-visible':mobileDetail&&choice}">
+  <MatterExecutionRecords v-if="recordOrigin&&active&&recordOrigin.id===selected&&recordOrigin.bot===employeeId" :key="recordOrigin.anchor" :api="api" :employee="employeeId" :matter="recordOrigin.id" :anchor="recordOrigin.anchor" :admin="admin" :catalog-revision="liveRevision" :revision="(liveRevision||0)+(recordRevision||0)" @inspect="emit('inspect-session',$event)" @back="closeExecutions"/>
+  <div v-show="!recordOrigin" class="matter-grid" :class="{'detail-visible':mobileDetail&&choice}">
    <aside ref="directoryScroll" @scroll.passive="rememberDirectoryScroll" class="matter-directory" aria-label="事项列表">
     <header class="directory-heading">
      <h2>事项</h2>
@@ -458,7 +470,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
         <div class="matter-heading"><h2 ref="detailHeading" tabindex="-1">{{title||choice.title||'未命名事项'}}</h2><span class="matter-status" :data-state="choice.activity">{{statusLabel(choice)}}</span><span v-if="choice.tag" class="item-tag matter-tag">#{{choice.tag}}</span>
         </div>
         <div class="menu-position"><button type="button" class="circle-control" aria-label="事项菜单" :aria-expanded="menu" @click="menu=!menu"><Icon name="more" :size="20"/></button>
-         <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>执行记录</button><button type="button" @click="menu=false;emit('open-artifacts',choice)"><Icon name="archive" :size="16"/>查看此事项产物</button><button v-if="choice.attention?.marked" type="button" :disabled="changingAttention" @click="menu=false;removeLegacyPreference()">移除旧个人收藏</button></div>
+         <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showExecutions($event)"><Icon name="tasks" :size="16"/>执行记录</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>历史原件</button><button type="button" @click="menu=false;emit('open-artifacts',choice)"><Icon name="archive" :size="16"/>查看此事项产物</button><button v-if="choice.attention?.marked" type="button" :disabled="changingAttention" @click="menu=false;removeLegacyPreference()">移除旧个人收藏</button></div>
         </div>
         <button v-if="sidePanel&&compact" class="circle-control" type="button" aria-label="关闭右侧工作区" title="收起右侧工作区" @click="emit('close')"><Icon name="close" :size="18"/></button>
        </div>
@@ -488,14 +500,14 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
        <small v-if="detail.card.previewUnavailable">本版的原始预览暂不可查看。</small>
        <OriginalArtifactFile v-for="(file,idx) in detail.report?.files||[]" :key="detail.card.version+':'+idx" :url="'/api/employees/'+encodeURIComponent(employeeId)+'/tasks/'+encodeURIComponent(detail.card.task)+'/delivery-versions/'+encodeURIComponent(detail.card.version)+'/files/'+idx" :name="file.name" :zip="detail.report.previewArchive?.index===idx"/>
        <button v-if="detail.card.kind==='decision'&&detail.card.task&&!readOnly" class="ghost" @click="emit('open-task',detail.card.task)">查看并回复决定</button>
-       <button v-if="detail.card.kind==='history_edge'&&detail.card.task" class="ghost" @click="emit('open-task',detail.card.task)">打开执行记录</button>
-       <button v-if="detail.card.kind==='archive_report'&&detail.card.task" class="ghost" @click="emit('open-task',detail.card.task)">查看报告执行记录</button>
+       <button v-if="detail.card.kind==='history_edge'&&detail.card.task" class="ghost" @click="emit('open-task',detail.card.task)">查看原任务</button>
+       <button v-if="detail.card.kind==='archive_report'&&detail.card.task" class="ghost" @click="emit('open-task',detail.card.task)">查看报告所属任务</button>
       </article>
       <section v-else-if="archiveOpen" class="archive">
        <button type="button" class="ghost return-record" @click="archiveOpen=false"><Icon name="back" :size="16"/>返回时间线</button>
-       <h3>执行记录</h3><small>追溯原会话、历史执行与报告；产物请直接在时间线或产物中查看。</small>
-       <ol><li v-for="r in archive" :key="r.task"><div><strong>{{r.title}}</strong><button v-if="r.version" type="button" class="ghost" @click="openArchivedReport(r)">查看当时的原报告</button><button type="button" class="ghost" @click="emit('open-task',r.task)">打开执行记录</button></div><time v-if="r.at">{{shortTime(r.at)}}</time></li></ol>
-       <button v-if="archiveCursor" type="button" class="ghost" :disabled="busyDetail" @click="showArchive(true)">更早的执行记录</button>
+       <h3>历史原件</h3><small>查看保留的原任务和当时发布的报告。</small>
+       <ol><li v-for="r in archive" :key="r.task"><div><strong>{{r.title}}</strong><button v-if="r.version" type="button" class="ghost" @click="openArchivedReport(r)">查看当时的原报告</button><button type="button" class="ghost" @click="emit('open-task',r.task)">查看原任务</button></div><time v-if="r.at">{{shortTime(r.at)}}</time></li></ol>
+       <button v-if="archiveCursor" type="button" class="ghost" :disabled="busyDetail" @click="showArchive(true)">更早的原件</button>
       </section>
       <template v-else-if="loaded">
        <h3 class="timeline-heading">进展</h3>
@@ -514,7 +526,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
        </ol>
        <p v-if="!cards.length&&!cursor" class="empty">还没有已登记的产物。当前没有已记录的进行中意图。</p>
        <p v-else-if="!cursor&&!hasCurrentIntent" class="empty small-state">当前没有已记录的进行中意图。</p>
-       <button v-if="!archiveOpen" class="ghost original-link" :disabled="busyDetail" @click="showArchive()">查看执行记录 <Icon name="right" :size="14"/></button>
+       <button v-if="!archiveOpen" class="ghost original-link" :disabled="busyDetail" @click="showExecutions">查看执行记录 <Icon name="right" :size="14"/></button>
       </template>
      </div>
     </div>
