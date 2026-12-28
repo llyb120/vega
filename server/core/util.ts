@@ -1,3 +1,4 @@
+import { providerResponseReader } from "./provider-raw-tap";
 import { randomUUID } from "node:crypto";
 import { statSync, readFileSync } from "node:fs";
 import { resolve, relative, isAbsolute, sep } from "node:path";
@@ -60,7 +61,7 @@ export async function bounded(
   idleMs?: number,
 ) {
   assert(response.body, "Response body missing");
-  const reader = response.body.getReader();
+  const reader = providerResponseReader(response);
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
@@ -93,7 +94,7 @@ export async function readPrefix(
     await response.body?.cancel().catch(() => {});
     return Buffer.alloc(0);
   }
-  const reader = response.body.getReader();
+  const reader = providerResponseReader(response);
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
@@ -357,7 +358,7 @@ export async function* sse(
 ) {
   assert(response.body, "Missing stream");
   const contentType = limits?.contentType ?? (response.headers.get("content-type") || "text/event-stream").toLowerCase();
-  yield* sseFromReader(response.body.getReader(), [], signal, idleMs, maxEventBytes, {
+  yield* sseFromReader(providerResponseReader(response), [], signal, idleMs, maxEventBytes, {
     ...limits,
     contentType,
   });
@@ -554,7 +555,7 @@ export async function classifyProviderResponse(
     return { kind: "sse", stream: sse(response, signal, idleMs, maxEventBytes, sseLimits) };
   }
   assert(response.body, "Response body missing");
-  const reader = response.body.getReader();
+  const reader = providerResponseReader(response);
   const chunks: Uint8Array[] = [];
   const head: Uint8Array[] = [];
   let headSize = 0;

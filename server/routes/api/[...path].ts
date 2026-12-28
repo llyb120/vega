@@ -941,6 +941,18 @@ export default defineEventHandler(async (event) => {
       setHeader(event, "Cache-Control", "no-store");
       return await inspectContainer(user, getRequestURL(event).searchParams.get("path") ?? "/", store.files.root);
     }
+    if(path[0]==="provider-raw-responses"){
+      check(method==="GET"&&path.length===3,404,"Provider response not retained");
+      setHeader(event,"Cache-Control","private, no-store");
+      setHeader(event,"X-Content-Type-Options","nosniff");
+      setHeader(event,"Content-Disposition","attachment; filename=provider-response.json");
+      const retained=await engine.rawResponses.read(user.id,path[1],path[2]);
+      check(retained,404,"Provider response not retained");
+      // Exact authenticated lookup; no broad admin listing or ordinary
+      // conversation export, no secret grant material returned.
+      const {stamp:_stamp,...meta}=retained.meta;
+      return {meta,...(retained.bodyBase64!==undefined?{bodyBase64:retained.bodyBase64}:{})};
+    }
     if (path[0] === "debug") {
       check(user.role === "admin", 403, "Administrator permission required");
       if (path[1] === "files" && path.length >= 3 && method === "GET") {

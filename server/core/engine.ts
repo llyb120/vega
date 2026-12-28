@@ -1,3 +1,4 @@
+import { ProviderRawJournal } from "./provider-raw-journal";
 import {currentMatterReply} from "./matters";
 import {OPEN as OPEN_DM_ROUTE,INTAKE as DM_ROUTE_INTAKE,InvalidDmRouteGroup,candidateBatch,captureRoute,checkRoute,closeRoute,routeForRecovery,acceptRouteIntake,pendingRouteClientInput,consumeRouteIntake,canResumeRouteIntake,type RouteIntake,type RouteIntakeQueue} from "./dm-route-manifest";
 import {queuedOriginalTab,recoveryDelegate,type QueuedOriginal} from "./tab-continuation";
@@ -570,6 +571,7 @@ export class Engine {
     };
   }
   providers = new Providers();
+  readonly rawResponses:ProviderRawJournal;
   tokenBudget!: TokenBudgetGuard;
   readonly backgroundResults: ((session: string) => BackgroundResult | undefined)[] = [
     backgroundBashResult,
@@ -1217,6 +1219,8 @@ export class Engine {
     public chrome: Chrome,
     readonly serverTabCapacity: ServerTabCapacityStartup,
   ) {
+    this.rawResponses=new ProviderRawJournal(store);
+    this.providers.rawResponses=this.rawResponses;
     this.providers.resolveImage = (im) => this.store.imageData(im);
     this.tokenBudget = new TokenBudgetGuard(store, {
       flushUsage: () => this.providers.flushUsage(),
@@ -2172,6 +2176,7 @@ export class Engine {
     this.runStates.clear();
     this.redactors.clear();
     await this.flushPendingPersistence();
+    await this.rawResponses.close();
     this.tokenBudget.detach();
     await Promise.allSettled([...this.triggers.pending]);
     await this.triggers.close();
@@ -2876,6 +2881,7 @@ export class Engine {
     const dmTurnTaskIds = new Set<string>();
     const dmCreatedIds = new Set<string>();
     let dmHumanSeq: number | undefined;
+    let rawResponseScope:import("./provider-raw-tap").RawScope|undefined;
     let mayHaveActed = false, retriedHistory = false;
     let dmAcknowledgement = "";
     let chatTurnUserSeq = 0;
@@ -2888,6 +2894,9 @@ export class Engine {
       assert(!loaded.taskId || loaded.relayComputer === true || loaded.asyncCoordinator === true,
         "旧版执行记录仅供查阅，请从任务入口继续");
       session = loaded;
+      // Diagnostic authority preparation is best effort and not awaited by
+      // inference. If it has not settled before a request, skip that capture.
+      void this.rawResponses.prepare(loaded).then(scope=>{rawResponseScope=scope;}).catch(()=>{});
       assert(!(await retiredContext(this.store, key))?.whole, "任务会话已清理，不能继续执行");
       if (session.employeeId) {
         const emp = await this.employee.for(session.employeeId).catch(() => undefined);
@@ -4279,7 +4288,7 @@ export class Engine {
               key,
               session.promptCacheKey || key,
               true,
-              usageScope(session),
+              usageScope(session,rawResponseScope&&redact.values.size<=256&&rawResponseScope.generation===historyGeneration?rawResponseScope:undefined,rawResponseScope&&redact.values.size<=256?[...redact.values]:undefined),
               session.scene,
               tools.context.historyOptions(),
               ctxCalibration,

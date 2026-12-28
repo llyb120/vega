@@ -197,20 +197,42 @@ test("a newly registered profile during final authorization invalidates an unsen
 test("native Chromium: joining an A-only census cannot hide B's live page when admitting a B request",{
   skip:!process.env.VEGA_POOL_TEST_CHROME,timeout:45000,
 },async t=>{
-  const {dir,path}=await dbFile(t);const db=await Store.open(path);t.after(()=>db.close());
-  const cdp=await chromium(t,join(dir,"chrome"));
+  const dir=await mkdtemp(join(tmpdir(),"vega-pool-")),path=join(dir,"vega.db");
+  const started=deferred(),resume=deferred(),cancel=new AbortController();
+  let store:Store|undefined,pool:ServerTabPool|undefined,closeBrowser:(()=>Promise<void>)|undefined;
+  const pending:Promise<unknown>[]=[];
+  // A failed assertion can leave A's census latched and B's native request
+  // waiting. Settle those exact fixture operations with their real owners
+  // still open. The temporary directory is removed last, even on failure.
+  t.after(async()=>{
+    resume.resolve();cancel.abort(Error("native census fixture cleanup"));
+    const errors:unknown[]=[];
+    try{pool?.close();}catch(error){errors.push(error);}
+    try{await Promise.allSettled(pending);}catch(error){errors.push(error);}
+    try{await store?.close();}catch(error){errors.push(error);}
+    try{await closeBrowser?.();}catch(error){errors.push(error);}
+    // Keep the directory if any owned resource did not confirm closure,
+    // and surface the real cleanup failure rather than a secondary unlink.
+    if(errors.length===1)throw errors[0];
+    if(errors.length>1)throw new AggregateError(errors,"native census fixture cleanup failed");
+    await rm(dir,{recursive:true,force:true});
+  });
+  const db=store=await Store.open(path);
+  const cdp=await chromium(t,join(dir,"chrome"),{registerCleanup:close=>{closeBrowser=close;}});
   const all=async()=>(await cdp("Target.getTargets")).targetInfos.filter((x:any)=>x.type==="page");
   const original=(await all())[0],ctx=(await cdp("Target.createBrowserContext")).browserContextId;
   await cdp("Target.createTarget",{url:"about:blank",browserContextId:ctx});
   const inventory=async(context:string)=>(await all()).filter((x:any)=>x.browserContextId===context).map((x:any)=>x.targetId);
-  assert.equal((await all()).length,2);const p=new ServerTabPool(db,2,"register-during-census",20);t.after(()=>p.close());
-  const started=deferred(),resume=deferred();let bSamples=0,creates=0;
+  assert.equal((await all()).length,2);const p=pool=new ServerTabPool(db,2,"register-during-census",20);
+  let bSamples=0,creates=0;
   p.attach("A",{active:()=>true,inventory:async()=>{started.resolve();await resume.promise;return inventory(original.browserContextId)}});
-  const aOnly=p.refresh();await started.promise;
+  const aOnly=p.refresh();pending.push(aOnly);void aOnly.catch(()=>{});
+  await started.promise;
   p.attach("B",{active:()=>true,inventory:async()=>{++bSamples;return inventory(ctx)}});
-  const b=p.open(opts("B","original-B"),async()=>{
+  const b=p.open(opts("B","original-B",cancel.signal),async()=>{
     creates++;return (await cdp("Target.createTarget",{url:"about:blank",browserContextId:ctx})).targetId;
   });
+  pending.push(b);void b.catch(()=>{});
   await until(async()=>(await ledger(db,p)).requests.some((r:any)=>r.state==="queued"));
   await new Promise(ok=>setTimeout(ok,25));resume.resolve();await aOnly;
   await until(()=>bSamples>0||creates>0);assert.equal(creates,0,"the unseen B page was already occupying the second slot");

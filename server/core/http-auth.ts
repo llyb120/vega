@@ -172,6 +172,9 @@ export async function gate(event: H3Event, path: string) {
   if (/^\/api\/employees(?:\/|$)/.test(path) && (role === "operator" || event.method === "GET")) return;
   if (/^\/api\/employees\/[^/]+\/(?:alerts|sharing|workspace-updates|matter-attention)$/.test(path) && event.method === "POST") return;
   if (path === "/api/usage" && event.method === "GET") return;
+  // Exact private diagnostic lookup; the handler rechecks owner/member
+  // identity and current history incarnation, never a broad admin export.
+  if(role==="operator"&&event.method==="GET"&&/^\/api\/provider-raw-responses\/[^/]{1,128}\/[0-9a-f-]{36}$/i.test(path))return;
   if (path === "/api/experiences" && event.method === "GET") return;
   if (
     (path === "/api/bootstrap" && event.method === "GET") ||
