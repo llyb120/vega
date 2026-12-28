@@ -49,7 +49,9 @@ jobs:
           node --import tsx --test --test-concurrency=1 --test-timeout=30000 \
             tests/polaris-multi-definition-experiment.test.ts \
             tests/code-tools.test.ts \
-            tests/provider-polaris-history.test.ts
+            tests/provider-polaris-history.test.ts \
+            tests/tool-argument-recovery.test.ts \
+            tests/provider-length-diagnostics.test.ts
       - name: Task engine, coding advisers, and delivery regressions
         run: >-
           node --import tsx --test --test-timeout=30000

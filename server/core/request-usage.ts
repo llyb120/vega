@@ -24,6 +24,42 @@ export const usageScope = (session: Session): UsageScope => ({
   scene: session.scene,
 });
 export type UsageCounts = { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number; reasoningTokens?: number };
+export type LengthFinishReason = "length" | "max_tokens" | "max_output_tokens";
+type OutputLimitField = "max_tokens" | "max_completion_tokens" | "max_output_tokens";
+export type WireOutputLimits = Partial<Record<OutputLimitField, number>>;
+/** Exact final wire fields and provider-reported token counts.
+ * Missing data remains absent, never estimated from configuration or content. */
+export type OutputLengthDiagnostic = {
+  finishReason: LengthFinishReason;
+  requestLimits?: WireOutputLimits;
+  reportedUsage?: Record<string, number>;
+};
+const outputLimitFields = ["max_tokens", "max_completion_tokens", "max_output_tokens"] as const;
+export function wireOutputLimits(body: Obj): WireOutputLimits | undefined {
+  const result: WireOutputLimits = {};
+  for (const field of outputLimitFields) {
+    const n = body[field];
+    if (typeof n === "number" && Number.isSafeInteger(n) && n >= 0) result[field] = n;
+  }
+  return Object.keys(result).length ? result : undefined;
+}
+const reportedTokenFields = [
+  "input", "output", "total", "input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "total_tokens", "totalTokens",
+  "reasoning_tokens", "reasoningTokens", "cache_read_input_tokens", "cache_creation_input_tokens", "prompt_cache_hit_tokens",
+  "prompt_cache_miss_tokens", "cacheRead", "cacheWrite", "cached_tokens", "cache_read_tokens",
+  "cache_creation_tokens", "cached_content_token_count", "cachedContentTokenCount",
+] as const;
+const reportedTokenDetails = ["input_tokens_details", "prompt_tokens_details", "output_tokens_details", "completion_tokens_details"] as const;
+const reportedDetailFields = ["reasoning_tokens", "cached_tokens", "cache_write_tokens", "cache_creation_input_tokens", "text_tokens", "audio_tokens", "image_tokens"] as const;
+function reportedLengthUsage(raw: Obj): Record<string, number> | undefined {
+  const result: Record<string, number> = {};
+  const add = (field: string, value: unknown) => {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) result[field] = value;
+  };
+  for (const field of reportedTokenFields) add(field, raw[field]);
+  for (const family of reportedTokenDetails) for (const field of reportedDetailFields) add(family + "." + field, raw[family]?.[field]);
+  return Object.keys(result).length ? result : undefined;
+}
 export type RequestUsage = UsageScope & UsageCounts & {
   requestId: string; at: number; model: string; modelId: string;
   provider?: string;
@@ -35,6 +71,7 @@ export type RequestUsage = UsageScope & UsageCounts & {
   upstreamCallId?: string;
   upstreamHost?: string;
   errorSummary?: string;
+  outputLengthDiagnostic?: OutputLengthDiagnostic;
 };
 export type UsageSink = (usage: RequestUsage) => Promise<void>;
 function tokens(...values: unknown[]): number | undefined {
@@ -189,6 +226,7 @@ export class RequestMeter {
     requestId: string; at: number; modelId: string; raw: Obj; final: boolean;
     status?: number; origin?: string; headerCost?: string; cacheTrace?: RequestUsage["cacheTrace"];
     upstreamCallId?: string; upstreamHost?: string; errorSummary?: string;
+    outputLengthDiagnostic?: OutputLengthDiagnostic;
   };
   private lastRequestId?: string;
   private lastUpstreamCallId?: string;
@@ -244,6 +282,18 @@ export class RequestMeter {
     this.active.final ||= final;
   }
   completeUsage() { if (this.active) this.active.final = true; }
+  recordOutputLength(finishReason: LengthFinishReason, requestLimits?: WireOutputLimits, rawUsage?: unknown): OutputLengthDiagnostic {
+    // Only the explicit upstream terminal reason calls this method. The meter
+    // already retains observed raw counters from this exact HTTP attempt.
+    const reportedUsage = reportedLengthUsage(this.active?.raw ?? object(rawUsage));
+    const diagnostic: OutputLengthDiagnostic = {
+      finishReason,
+      ...(requestLimits ? { requestLimits } : {}),
+      ...(reportedUsage ? { reportedUsage } : {}),
+    };
+    if (this.active) this.active.outputLengthDiagnostic = diagnostic;
+    return diagnostic;
+  }
   observeError(bytes: Buffer) {
     if (!this.active) return;
     const rawText = bytes.toString("utf8");
@@ -301,6 +351,7 @@ export class RequestMeter {
         ...(includeDiagnostics && upstreamCallId ? { upstreamCallId } : {}),
         ...(includeDiagnostics && upstreamHost ? { upstreamHost } : {}),
         ...(includeDiagnostics && errorSummary ? { errorSummary } : {}),
+        ...(attempt.outputLengthDiagnostic ? { outputLengthDiagnostic: attempt.outputLengthDiagnostic } : {}),
       });
     }
     catch {

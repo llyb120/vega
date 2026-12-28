@@ -12,7 +12,7 @@ import { promptRoute } from "./prompt-route";
 import { removeMatterMembership } from "./matters";
 import { assert, id, type Obj } from "./util";
 import { quoteOf, type ChatAuthor, type ChatQuote, type ChatTaskRef } from "../../shared/chat-quote";
-import type { RequestUsage, UsageCounts, UsageScope } from "./request-usage";
+import type { RequestUsage, UsageCounts, UsageScope, OutputLengthDiagnostic } from "./request-usage";
 
 /** Pin the original receipt's ordered task identities at user submission.
  * Status badges may legitimately refresh; never hash an abbreviated preview. */
@@ -347,6 +347,8 @@ export type Message = {
   usage?: any;
   finishReason?: string;
   diagnostics?: MessageDiagnostics;
+  /** Host-only numeric evidence for a provider length-aborted turn, not model text. */
+  providerOutputLength?: OutputLengthDiagnostic;
   at?: number;
 };
 export type Call = { id: string; name: string; arguments: Record<string, any> };
