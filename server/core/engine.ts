@@ -15,6 +15,7 @@ import { projectHostReceipt } from "./model-receipt";
 import { saveReviewEvidence, type ReviewEvidencePointer } from "./review-evidence-store";
 import { activeBotMember, taskConversationUser, currentTag, historyStatus, historyScheduleStats, historyPublicationGrant, taskDialogSource } from "./bot-sharing";
 import { publishedHistory } from "./delivery-versions";
+import {rsiCadenceChange} from "./rsi";
 import { latestUserInput, correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, dmDestination, ambiguousRequest, specificallyContinues, resourceContinuation, originalDmRequest, independentIntent } from "./task-routing";
 import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { tracedFlowCall } from "./flow-calls";
@@ -2873,6 +2874,7 @@ export class Engine {
       }
     };
     let dmTurnUserSeq = 0;
+    let dmCadenceCandidate=false;
     let dmQuoteDecision:QuoteDecision|undefined;
     let dmReactionKey: string | undefined;
     let dmReactionTaskId: string | undefined;
@@ -3673,6 +3675,7 @@ export class Engine {
             }
             if (worker && !session.taskId && !session.groupId && latestChat?.seq && latestChat.seq !== dmTurnUserSeq) {
               dmTurnUserSeq = latestChat.seq;
+              dmCadenceCandidate=!!rsiCadenceChange(latestChat.text||"");
               dmQuoteDecision=dmHumanSeq===latestChat.seq
                 ?await resolveQuoteDecision(this.store,session!,await this.store.message(key,latestChat.seq)):undefined;
               dmReactionKey = dmActor && dmHumanSeq === latestChat.seq && latestChat.actorId === dmActor &&
@@ -4237,7 +4240,14 @@ export class Engine {
         let lengthAttempt: LengthAttemptBudget | undefined;
         lengthRecoveryInitialized = true;
         if (lengthRecovery) lengthRetryUsed = true;
-        const rsiPlan:{id:string;continuing?:string;cadenceMinutes?:number;regrant?:true}|undefined = tools.rsiMode === "chat" && dmHumanSeq && dmHumanSeq === dmTurnUserSeq &&
+        const cadenceChange:{rejected:true}|{rejected:false;id:string;continuing:string;cadenceMinutes:number;paused:boolean}|undefined =dmCadenceCandidate&&dmHumanSeq&&dmHumanSeq===dmTurnUserSeq&&!dmTurnTaskIds.size&&!dmCreatedIds.size&&!wrapUpTurn&&await tools.context.retirementUnchanged(historyGeneration)
+          ?await tools.acceptRsiCadence(dmHumanSeq):undefined;
+        if(cadenceChange){
+          if(!cadenceChange.rejected){dmCreatedIds.add(cadenceChange.continuing||cadenceChange.id);mayHaveActed=true;}
+          reply={role:"assistant",text:cadenceChange.rejected?"未找到唯一有效的原持续委托，或授权已变化；没有调整周期。":"已调整原委托的复扫周期为 "+cadenceChange.cadenceMinutes+" 分钟。当前工作和原授权保持不变。"+(cadenceChange.paused?"RSI 仍处于暂停状态，不会自动恢复。":"每批完成后按新周期再检查。")};
+          emit("message_start",{scene:session.scene});
+        }
+        const rsiPlan:{id:string;continuing?:string;cadenceMinutes?:number;regrant?:true}|undefined = !cadenceChange && tools.rsiMode === "chat" && dmHumanSeq && dmHumanSeq === dmTurnUserSeq &&
           !dmTurnTaskIds.size && !dmCreatedIds.size && !wrapUpTurn && await tools.context.retirementUnchanged(historyGeneration)
           ? await tools.acceptRsiRequest(dmHumanSeq) : undefined;
         if (rsiPlan) {
@@ -4246,7 +4256,7 @@ export class Engine {
           reply = { role: "assistant", text: rsiPlan.regrant?"已在原事项记录新的持续委托。旧委托保持停止，后续只按这次授权核查和交付。":rsiPlan.cadenceMinutes?"继续原来这件事。每批工作完成后，等 "+rsiPlan.cadenceMinutes+" 分钟再检查；有新的就续做，无新的就静默。可随时在 BOT 设置里暂停。":rsiPlan.continuing?"继续原来这件事，不重开这一批。原任务交付后，我会按你刚说的范围持续跟进。":"已记下这条持续委托。我会按你指定的范围找活，逐项核验后交付。可随时在 BOT 设置里关闭 RSI 暂停。" };
           emit("message_start", { scene: session.scene });
         }
-        for (let attempt = 0; !rsiPlan && attempt <= 5; attempt++) {
+        for (let attempt = 0; !cadenceChange && !rsiPlan && attempt <= 5; attempt++) {
           emit("message_start", {
             model: model.selection,
             scene: session.scene,

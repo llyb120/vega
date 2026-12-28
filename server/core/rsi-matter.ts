@@ -5,7 +5,7 @@ import { RETIRED_TASK_HISTORY,modelHistoryMessage } from "./retired-task-history
 import {historyPublicationGrant} from "./bot-sharing";
 import type {Store} from "./store";
 import type {Task} from "./employee";
-import {currentRsiPlan,sameExplicitRsiScope,type Rsi} from "./rsi";
+import {currentRsiPlan,sameExplicitRsiScope,cleanRsiCadenceSource,rsiCadenceChange,type Rsi,type RsiCadenceRevision} from "./rsi";
 import {currentMatterReply,ensureTaskMatter,registeredMatter,memberKey,scopeKey,type MatterRecord,type MatterMember,type MatterReplyRef,type MatterReplyBinding} from "./matters";
 
 export const RSI_MATTER_GRANT="rsi-matter-grant";
@@ -45,6 +45,25 @@ export async function readRsiMatterGrant(store:Store,employee:string,owner:strin
  if(await store.object(RETIRED_TASK_HISTORY,plan.id))return;
  const bound=await member(store,employee,plan,owner),g=await store.object<RsiMatterGrant>(RSI_MATTER_GRANT,plan.id);
  return bound&&validRsiGrant(g,bound.record,bound.m,plan,employee,owner)?{grant:g!,matter:bound.record}:undefined;
+}
+export function rsiCadenceTurnKey(employee:string,owner:string,session:string,seq:number){
+ return createHash("sha256").update(JSON.stringify([owner,JSON.stringify([employee,session,seq])])).digest("hex");
+}
+export type RsiCadenceTurn={planId:string;revision:number;proof:string;intervalMinutes:number};
+/** A timing receipt is independent of the immutable grant and must match its
+ * live identity and actual prior owner message. A projection never writes. */
+export async function validRsiCadenceRevision(store:Store,employee:string,owner:string|undefined,plan:Task,knownGrant?:RsiMatterGrant){
+ const cadence=plan.rsi?.cadence,stored=await store.object<RsiCadenceRevision>("rsi-cadence-current",plan.id);
+ if(!cadence)return stored===undefined;
+ if(!owner||!stored||(["revision","intervalMinutes","session","seq","at","proof","grantBinding","authority"] as const).some(k=>stored[k]!==cadence[k])||!Number.isSafeInteger(cadence.revision)||cadence.revision<1||
+   !Number.isSafeInteger(cadence.seq)||!Number.isSafeInteger(cadence.at)||cadence.at<1||cadence.session!==plan.chatSource?.session||
+   cadence.seq<=plan.chatSource.seq||plan.schedule?.repeat?.kind!=="interval"||plan.schedule.repeat.everyMinutes!==cadence.intervalMinutes)return false;
+ const grant=knownGrant||(await readRsiMatterGrant(store,employee,owner,plan))?.grant;
+ if(!grant||grant.binding!==cadence.grantBinding||grant.authority!==cadence.authority)return false;
+ const source=await modelHistoryMessage(store,cadence.session,cadence.seq),turn=await store.object<RsiCadenceTurn>("rsi-cadence-turn",rsiCadenceTurnKey(employee,owner,cadence.session,cadence.seq));
+ return !!source&&cleanRsiCadenceSource(source,owner)&&rsiCadenceChange(source.text||"")?.intervalMinutes===cadence.intervalMinutes&&
+   (!source.matterReply||source.matterReply.purpose!=="rsi_cadence"||source.matterReply.proof===cadence.proof)&&
+   turn?.planId===plan.id&&turn.revision===cadence.revision&&turn.proof===cadence.proof&&turn.intervalMinutes===cadence.intervalMinutes;
 }
 // An audit ring is useful history, not an immutable authorization receipt.
 // Preserve only the original control identity, no user text or worker data.

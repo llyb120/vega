@@ -94,7 +94,7 @@ async function choose(id){
 }
 (async()=>{
  try{
-  const username=["readonly","rsi-readonly","rsi-native-regrant-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly","active-order-readonly","desktop-side-panel-readonly","workspace-unread-readonly","matter-attention-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke","matter-attention-member"].includes(scenario)?"matter-member":"matter-owner";
+  const username=["readonly","rsi-readonly","rsi-native-regrant-readonly","rsi-cadence-active-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly","active-order-readonly","desktop-side-panel-readonly","workspace-unread-readonly","matter-attention-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke","matter-attention-member"].includes(scenario)?"matter-member":"matter-owner";
   // Real local synthetic account: native browser cookie/CSRF login,
   // no mocked application API, no paid provider or actual user data.
   const login=await nativeFetch("/api/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({username,password:fixture.password})});
@@ -103,7 +103,7 @@ async function choose(id){
   const removed=scenario==="refresh-remove-matter-slot"?fixture.removedMatter:scenario==="refresh-remove-artifact-slot"?fixture.removedArtifact:scenario==="refresh-remove-opened-slot"?fixture.removedOpened:scenario==="refresh-remove-recheck-slot"?fixture.removedRecheck:null;
   const unreadSample=scenario==="workspace-unread-readonly"?"readonly":scenario==="workspace-unread-matter"?"matter"+innerWidth:String(innerWidth);
   const attentionSample=scenario==="matter-attention-session-race"?"session":scenario==="matter-attention-member"?"member":scenario==="matter-attention-readonly"?"readonly":String(innerWidth);
-  const selectedBot=scenario.startsWith("matter-attention")?fixture.attentionBots[attentionSample].bot:scenario.startsWith("workspace-unread")?fixture.unreadBots[unreadSample]:scenario.startsWith("desktop-side-panel")?fixture.sideBot:scenario.startsWith("active-order")?fixture.activeOrderBot:removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi-native-regrant")?fixture.nativeRenewBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
+  const selectedBot=scenario.startsWith("matter-attention")?fixture.attentionBots[attentionSample].bot:scenario.startsWith("workspace-unread")?fixture.unreadBots[unreadSample]:scenario.startsWith("desktop-side-panel")?fixture.sideBot:scenario.startsWith("active-order")?fixture.activeOrderBot:removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi-cadence-active")?fixture.nativeCadenceBots[innerWidth===1280?1280:390].id:scenario.startsWith("rsi-native-regrant")?fixture.nativeRenewBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
   const coldAnchor=scenario==="nav-cold"?fixture.responsiveB:scenario==="nav-cold-readonly"?fixture.dotRoot:"";
   const directoryURL="/employees/"+encodeURIComponent(selectedBot)+"/intent";
   history.replaceState(null,"",(isIntent?"/employees/"+encodeURIComponent(selectedBot)+"/intentions":scenario==="artifacts"||scenario.startsWith("artifact-")||scenario.includes("refresh-artifact")||scenario==="refresh-paged-artifact"||scenario==="refresh-remove-artifact-slot"?"/employees/"+encodeURIComponent(selectedBot)+"/artifacts":directoryURL)+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
@@ -154,7 +154,7 @@ async function choose(id){
      await new Promise(resolve=>unreadStateReleases.push(resolve));
     }
    }
-   if(["dot-reply","responsive-reply"].includes(scenario)&&method==="POST"&&u.pathname.endsWith("/messages")){receipt.body=JSON.parse(init.body);if(scenario==="dot-reply"&&requests.filter(r=>r.body?.matterReply).length===1)throw Error("synthetic lost acknowledgement");}
+   if(["dot-reply","responsive-reply","rsi-cadence-active"].includes(scenario)&&method==="POST"&&u.pathname.endsWith("/messages")){receipt.body=JSON.parse(init.body);if(scenario==="dot-reply"&&requests.filter(r=>r.body?.matterReply).length===1)throw Error("synthetic lost acknowledgement");}
    return response;
   };
   app=createVaporApp(App);app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
@@ -1127,6 +1127,27 @@ async function choose(id){
       await wait(()=>contents().includes("已发送"),"successful idempotent reply not acknowledged");
       const posts=requests.filter(r=>r.body?.matterReply);check(posts.length===2&&posts[0].body.clientMessageId===posts[1].body.clientMessageId&&posts.every(r=>r.body.matterReply.matterId===fixture.dotMatter&&r.body.matterReply.anchorTaskId===fixture.dotRoot),"wrong scope or duplicate ID");
     }
+    result.textContent="PASS";return;
+  }
+  if(scenario==="rsi-cadence-active-readonly"){
+    await wait(()=>contents().includes("暂无已登记事项"),"shared viewer cannot see active native owner grant");
+    check(!panel().querySelector('[aria-label="回复此事项"]')&&!contents().includes("调整持续跟进周期"),"owner timing reply leaked to viewer");
+    result.textContent="PASS";return;
+  }
+  if(scenario==="rsi-cadence-active"){
+    const target=fixture.nativeCadenceBots[innerWidth===1280?1280:390];
+    await wait(()=>entries().some(e=>e.dataset.matterId===target.matter),"current native owner matter");await choose(target.matter);
+    const input=await wait(()=>panel().querySelector('[aria-label="回复此事项"]'),"active native timing composer");
+    check(input.placeholder.includes("调整周期")&&contents().includes("原委托和当前工作保持不变"),"current scope and timing-only affordance");
+    check(!contents().includes("旧委托已停止"),"active timing adjustment must not offer renewal");
+    const text="复扫周期改为45分钟";input.value=text;input.dispatchEvent(new Event("input",{bubbles:true}));await nextTick();
+    panel().querySelector('[aria-label="发送事项回复"]').click();
+    await wait(()=>contents().includes("已发送"),"actual scoped timing reply acknowledged");
+    const posts=requests.filter(r=>r.body?.matterReply&&r.body.text===text);
+    check(posts.length===1&&posts[0].body.matterReply.matterId===target.matter&&posts[0].body.matterReply.anchorTaskId===target.grant,"timing must use the existing owner matter, exactly one request");
+    const nav=await wait(()=>navTab("意图"),"intent tab");nav.click();
+    const actualIntent=await wait(()=>[...document.querySelectorAll('.bot-intentions li[data-intent-slot]')].find(r=>r.dataset.sourceTask===target.grant&&r.innerText.includes("45 分钟")),"new period published in same current intent");
+    check(actualIntent.innerText.includes(target.direction)&&document.querySelectorAll('.bot-intentions li[data-intent-slot]').length===1,"original direction and current grant remain unchanged");
     result.textContent="PASS";return;
   }
   if(scenario==="rsi-native-regrant-readonly"){

@@ -6,7 +6,7 @@ import {mixedInstructions,type NamedBinding} from "./dm-mixed-route";
 import { indexMatterStep, indexMatterIntent, indexMatterReport,indexMatterClarification,indexWorkspaceRsiIntent } from "./matter-outcomes";
 import {TabStageLease,type TabTaskSeat} from "./tab-stage-lease";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
-import { registerRsiMatterGrant, bindRsiMatterWork, readRsiMatterGrant, bindStoppedRsiRegrant, currentStoppedRsiRegrant, freezeRsiOwnerStop, RSI_MATTER_GRANT, type RsiMatterGrant } from "./rsi-matter";
+import { registerRsiMatterGrant, bindRsiMatterWork, readRsiMatterGrant, bindStoppedRsiRegrant, currentStoppedRsiRegrant, freezeRsiOwnerStop, validRsiCadenceRevision, rsiCadenceTurnKey, RSI_MATTER_GRANT, type RsiMatterGrant, type RsiCadenceTurn } from "./rsi-matter";
 import { markHostDeliveryTail, modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { progressiveQueryEnabled, progressiveQueryProfile, activeQueryAssignment, type AdaptiveObservation, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
@@ -52,9 +52,9 @@ import { assertRevisionImages, materializeRevision, readRevisionPage, revisionKe
 import { bindPublicationMedia, type PublicationFile } from "./verification-media";
 import { verificationVideoAnchors } from "../../shared/verification-media";
 import { ATTACHMENT_BYTES, ATTACHMENTS_BYTES, ATTACHMENTS_MAX, fileRefKey, safeFileName, type FileRef } from "./attachments";
-import { archiveTasks, deletedTasks, dmDispatchReceipt, dmSourceSeq, latestUserInput, updateBusinessLink } from "./task-routing";
+import { archiveTasks, deletedTasks, dmDispatchReceipt, dmSourceSeq, latestUserInput, previousRsiOwnerInput, updateBusinessLink } from "./task-routing";
 import { compactMatterLaunch } from "./matter-launch-context";
-import { ensureTaskMatter, matterForNewTask, matterForRedispatch,bindMatterReply,currentMatterReply,type MatterReplyBinding, type MatterContext } from "./matters";
+import { ensureTaskMatter, matterForNewTask, matterForRedispatch,bindMatterReply,currentMatterReply,type MatterReplyBinding, type MatterReplyRef, type MatterContext } from "./matters";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory, deliveryOwnerBinding } from "./retired-task-history";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRecord, type PreviewRef } from "./previews";
 import { createPreviewManifest, verifyArchivedPreviewManifest, type PreviewManifest } from "./stage-preview-manifest";
@@ -88,7 +88,7 @@ import { FRAME_REFERENCE_RULE, isFollowFrame } from "./frame-evidence";
 import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-guard";
 import type { GitGuardKind } from "./shell-policy";
 import type { MemoryAuditor } from "./memory-audit";
-import { cadenceAmends, contextualRsiCadence, contextRsiInterval, contextRsiWorkPending, currentRsiPlan, refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, type Rsi } from "./rsi";
+import { cadenceAmends, contextualRsiCadence, contextRsiInterval, contextRsiWorkPending, currentRsiPlan, rsiCadenceChange, cleanRsiCadenceSource, refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, type Rsi, type RsiCadenceRevision } from "./rsi";
 import { applyRsiBatch, previewRsiStep, syncRsiGroups, rsiBatchPrompt, type RsiBatch } from "./rsi-batch";
 import { loadRows, loadTaskRows, baseRecord, saveRows } from "./employee-rows";
 import { deleteEmployeeSoul, initEmployeeSoul, observeTaskOutcome } from "./soul";
@@ -2626,6 +2626,7 @@ export class Employee {
    * incarnation is valid, including after its first published handoff. */
   private async rsiOriginAllowed(plan: Task, owner?: string) {
     if(plan.rsi?.source!=="chat")return true;
+    if(!await validRsiCadenceRevision(this.store,this.employeeId,owner,plan))return false;
     const origin=plan.rsi.handoff;
     if(!origin)return !(await this.store.object<RsiMatterGrant>(RSI_MATTER_GRANT,plan.id))?.handoff;
     if(!owner||!await readRsiMatterGrant(this.store,this.employeeId,owner,plan))return false;
@@ -9979,9 +9980,9 @@ export class Employee {
        (!cadenceAmends(source.text||"",previous.text||"")&&(!context||!scopeText||scopeText.length>8000||(ended(first.status)&&first.status!=="done"))))return;
     const ref=await bindMatterReply(this.store,this.employeeId,owner,owner,dialog,{anchorTaskId:first.id,matterId:first.matterId});
     if(ref&&(!source.matterReply||ref.proof===source.matterReply.proof&&ref.matterId===source.matterReply.matterId&&ref.anchorTaskId===source.matterReply.anchorTaskId))
-      return {...ref,session:dialog,sourceSeq:first.chatSource.seq,...(context&&scopeText&&{context:{...context,scopeText}})};
+      return {matterId:ref.matterId,anchorTaskId:ref.anchorTaskId,proof:ref.proof,session:dialog,sourceSeq:first.chatSource.seq,...(context&&scopeText&&{context:{...context,scopeText}})};
   }
-  async selectedCadenceOrigin(source:Message,dialog:string,owner:string){
+  async selectedCadenceOrigin(source:Message,dialog:string,owner:string):Promise<Rsi["handoff"]>{
     const ref=source.matterReply;
     if(!ref||!source.seq||source.actorId!==owner||source.group||source.newTask||source.quote||source.taskRefs?.length!==1||
       source.taskRefs[0].id!==ref.anchorTaskId||source.taskRefs[0].intent||source.taskRefUnavailable)return;
@@ -9989,9 +9990,10 @@ export class Employee {
     if(ref.purpose==="rsi_regrant"){
       if(!target?.chatSource||target.chatSource.seq>=source.seq)return;
       const binding=await bindStoppedRsiRegrant(this.store,this.employeeId,owner,owner,dialog,ref,source.text||"");
-      if(binding?.proof===ref.proof)return {...binding,session:dialog,sourceSeq:target.chatSource.seq};
+      if(binding?.proof===ref.proof)return {matterId:binding.matterId,anchorTaskId:binding.anchorTaskId,proof:binding.proof,purpose:"rsi_regrant",session:dialog,sourceSeq:target.chatSource.seq};
       return;
     }
+    if(ref.purpose)return;
     return this.cadenceOrigin(target,owner,source,dialog);
   }
   private async cadenceHandoff(s:EmployeeState,source:Message,dialog:string):Promise<Rsi["handoff"]>{
@@ -10012,8 +10014,8 @@ export class Employee {
     return await this.cadenceHandoff(s,source,session)||(await this.sameAdjacentRsiGrant(s,source,session))?.rsi?.handoff;
   }
   private async sameAdjacentRsiGrant(s:EmployeeState,source:Message,session:string){
-    const recent=(await this.store.messagePage(session,{before:source.seq,limit:32})).messages;
-    const previous=recent.findLast(m=>m.role==="user"&&!m.runtime&&!m.notice&&!m.backgroundReceipt);
+    if(!s.ownerId||!source.seq)return;
+    const previous=await previousRsiOwnerInput(this.store,session,source.seq,s.ownerId);
     if(!previous?.seq||!s.ownerId||previous.actorId!==s.ownerId||previous.text!==source.text||previous.group||previous.quote||previous.newTask||
       previous.newSession||previous.taskInput||previous.taskRefs?.length||previous.matterReply||previous.files?.length||previous.images?.length)return;
     const stored=await this.store.object<{planId:string}>("rsi-owner-turn",this.rsiScopeKey(s.ownerId,JSON.stringify([this.employeeId,session,previous.seq])));
@@ -10087,6 +10089,114 @@ export class Employee {
       if(earliest>now){plan.nextCheckAt=plan.schedule!.dueAt=earliest;delete plan.schedule!.queuedFire;return "wait";}
     }
     return "ready";
+  }
+  private async cadenceBinding(s:EmployeeState,owner:string,dialog:string,ref?:MatterReplyRef,onlyPlan?:string){
+    if(s.ownerId!==owner||s.chatSession!==dialog||!await this.activeSchedulerOwner(owner))return;
+    const session=await this.store.session(dialog).catch(()=>undefined),access=await historyPublicationGrant(this.store,this.employeeId,owner,owner,dialog);
+    if(!access||!session||session.ownerId!==owner||session.employeeId!==this.employeeId||session.botUserId||session.taskId||session.groupId||session.phaseRole)return;
+    const eligible=[];
+    for(const plan of s.tasks){
+      if(plan.rsi?.kind!=="plan"||plan.rsi.source!=="chat"||plan.chatSource?.session!==dialog||onlyPlan&&plan.id!==onlyPlan||
+        !currentRsiPlan(plan,plan,owner,s.instruction)||this.isStoppingTask(plan.id)||!plan.matterId)continue;
+      const target={matterId:plan.rsi.handoff?.matterId||plan.matterId,anchorTaskId:plan.rsi.handoff?.anchorTaskId||plan.id};
+      if(ref&&(ref.matterId!==target.matterId||ref.anchorTaskId!==target.anchorTaskId))continue;
+      const grant=await readRsiMatterGrant(this.store,this.employeeId,owner,plan);
+      if(!grant||!await this.rsiOriginAllowed(plan,owner))continue;
+      const source=await modelHistoryMessage(this.store,dialog,plan.chatSource.seq);
+      if(!source||source.role!=="user"||source.actorId!==owner||source.group||source.quote||source.text?.trim()!==plan.text)continue;
+      const proof=createHash("sha256").update(JSON.stringify(["rsi-cadence",this.employeeId,owner,dialog,plan.id,target,grant.grant.binding,grant.grant.authority,access])).digest("hex");
+      const binding:MatterReplyBinding={...target,proof,purpose:"rsi_cadence"};
+      eligible.push({plan,binding,grant:grant.grant,revision:plan.rsi.cadence?.revision??0});
+      if(eligible.length>1)return;
+    }
+    return eligible[0];
+  }
+  /** Read-only composer authorization, stable across timing revisions and
+   * bound to one unambiguous live owner grant, not native task permission. */
+  async bindRsiCadence(owner:string,dialog:string,ref:MatterReplyRef,text?:string){
+    if(text!==undefined&&!rsiCadenceChange(text))return;
+    return (await this.cadenceBinding(await this.state({runs:false}),owner,dialog,ref))?.binding;
+  }
+  private async resolveCadenceChange(s:EmployeeState,source:Message,dialog:string,owner:string){
+    if(!cleanRsiCadenceSource(source,owner))return;
+    if(source.matterReply){
+      const selected=source.matterReply;
+      if(selected.purpose!=="rsi_cadence")return;
+      const resolved=await this.cadenceBinding(s,owner,dialog,selected);
+      return resolved?.binding.proof===selected.proof?resolved:undefined;
+    }
+    if(source.topicTaskId){
+      const target=s.tasks.find(t=>t.id===source.topicTaskId);
+      if(!target?.matterId)return;
+      const ref={matterId:target.rsi?.handoff?.matterId||target.matterId,anchorTaskId:target.rsi?.handoff?.anchorTaskId||target.id};
+      return this.cadenceBinding(s,owner,dialog,ref);
+    }
+    const previous=source.seq?await previousRsiOwnerInput(this.store,dialog,source.seq,owner):undefined;
+    if(!previous?.seq||previous.actorId!==owner||previous.group||previous.quote||previous.newTask||previous.newSession)return;
+    const key=rsiCadenceTurnKey(this.employeeId,owner,dialog,previous.seq);
+    const prior=await this.store.object<{planId:string}>("rsi-cadence-turn",key)||await this.store.object<{planId:string}>("rsi-owner-turn",key);
+    if(!prior?.planId)return;
+    const resolved=await this.cadenceBinding(s,owner,dialog,undefined,prior.planId);
+    // An adjacent turn is a real selected grant; still reject ambiguous
+    // parallel grants sharing that same presentation matter.
+    if(!resolved)return;
+    const unique=await this.cadenceBinding(s,owner,dialog,resolved.binding);
+    return unique?.plan.id===resolved.plan.id?unique:undefined;
+  }
+  async previewRsiCadenceChange(source:Message,dialog:string,owner:string){
+    if(!rsiCadenceChange(source.text||""))return;
+    const s=await this.state({runs:false});
+    if(s.ownerId!==owner||s.chatSession!==dialog||!cleanRsiCadenceSource(source,owner))return;
+    const resolved=await this.resolveCadenceChange(s,source,dialog,owner);
+    if(resolved)return {attempted:true as const,expected:{id:resolved.plan.id,proof:resolved.binding.proof,revision:resolved.revision}};
+    // A timing phrase alone is not an RSI request. In ordinary chat it may
+    // be about a meeting or a one-off schedule. Only a real existing RSI
+    // target (including an ended or ambiguous one) merits an RSI refusal.
+    const target=source.matterReply?.anchorTaskId||source.topicTaskId;
+    if(source.matterReply?.purpose==="rsi_cadence"||target&&s.tasks.some(t=>t.rsi?.kind==="plan"&&t.rsi.source==="chat"&&
+      t.creatorId===owner&&t.chatSource?.session===dialog&&(t.id===target||t.rsi.handoff?.anchorTaskId===target)))return {attempted:true as const};
+    if(!target){
+      const prior=source.seq?await previousRsiOwnerInput(this.store,dialog,source.seq,owner):undefined;
+      if(prior?.seq&&prior.actorId===owner&&!prior.group&&!prior.quote&&!prior.newTask&&!prior.newSession){
+        const key=rsiCadenceTurnKey(this.employeeId,owner,dialog,prior.seq);
+        if(await this.store.object("rsi-cadence-turn",key)||await this.store.object("rsi-owner-turn",key))return {attempted:true as const};
+      }
+    }
+  }
+  async changeRsiCadence(owner:string,dialog:string,seq:number,expected:{id:string;proof:string;revision:number}){
+    return this.update(async s=>{
+      const source=await this.store.message(dialog,seq),parsed=source&&rsiCadenceChange(source.text||"");
+      if(s.ownerId!==owner||s.chatSession!==dialog||!source||!parsed||!cleanRsiCadenceSource(source,owner))return;
+      const key=rsiCadenceTurnKey(this.employeeId,owner,dialog,seq),replayed=await this.store.object<RsiCadenceTurn>("rsi-cadence-turn",key);
+      if(replayed){
+        const prior=await this.cadenceBinding(s,owner,dialog,undefined,replayed.planId);
+        if(!prior||prior.plan.id!==expected.id||prior.binding.proof!==replayed.proof||expected.proof!==replayed.proof||replayed.intervalMinutes!==parsed.intervalMinutes)return;
+        return {id:prior.plan.id,continuing:prior.binding.anchorTaskId,cadenceMinutes:contextRsiInterval(prior.plan)!,paused:!s.rsiEnabled};
+      }
+      const latest=await latestUserInput(this.store,dialog,!!await retiredContext(this.store,dialog));
+      if(latest?.seq!==seq||latest.actorId!==owner)return;
+      const actual=await this.resolveCadenceChange(s,source,dialog,owner);
+      if(!actual||actual.plan.id!==expected.id||actual.binding.proof!==expected.proof||actual.revision!==expected.revision)return;
+      const plan=actual.plan,interval=parsed.intervalMinutes,now=Date.now();
+      if(!plan.rsi||!plan.schedule)return;
+      const changed=contextRsiInterval(plan)!==interval;
+      if(changed){
+        const cadence:RsiCadenceRevision={revision:actual.revision+1,intervalMinutes:interval,session:dialog,seq,at:now,proof:actual.binding.proof,grantBinding:actual.grant.binding,authority:actual.grant.authority};
+        plan.rsi.cadence=cadence;
+        plan.schedule.repeat={kind:"interval",everyMinutes:interval};
+        // Never interrupt, resume, dispatch or overlap the current scan/batch.
+        // Its actual completion path reads the current plan's new interval.
+        // An unreleased predecessor likewise owns the first deadline.
+        if(!plan.scheduleStats?.activeRunId&&!contextRsiWorkPending(s.tasks,plan)&&
+          (!plan.rsi.handoff||plan.rsi.handoff.purpose==="rsi_regrant"||plan.rsi.handoff.releasedVersion)){
+          plan.nextCheckAt=plan.schedule.dueAt=now+interval*60_000;delete plan.schedule.queuedFire;
+        }
+        await this.store.save("rsi-cadence-current",plan.id,cadence);
+      }
+      await this.store.save("rsi-cadence-turn",key,{planId:plan.id,revision:plan.rsi.cadence?.revision??0,proof:actual.binding.proof,intervalMinutes:interval});
+      if(changed)await indexWorkspaceRsiIntent(this.store,this.employeeId,owner,plan);
+      return {id:plan.id,continuing:actual.binding.anchorTaskId,cadenceMinutes:interval,paused:!s.rsiEnabled};
+    });
   }
   /** The scope is always the owner's original input, never a tool-generated instruction. */
   async startRsi(actorId: string, text: string, session: string, seq: number,expectedContext?:Rsi["handoff"]):Promise<{id:string;continuing?:string;cadenceMinutes?:number;regrant?:true;status:string;continuous:boolean;next:string}> {

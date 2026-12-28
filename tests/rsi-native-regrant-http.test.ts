@@ -121,7 +121,7 @@ test("selected stopped native RSI receives new owner grant without reviving old 
  await send(x,"持续优化 测试日志",ref);assert.equal((await plans(x)).length,2,"same selected stopped origin cannot open two differently worded live grants");
  assert.equal(model,0);
  const whileActive=await call(x.base+"/tasks/"+a.id+"/matter-feed?lane=timeline");
- assert.equal(whileActive.canReply,false,"do not offer overlapping renewal while a replacement grant is live");
+ assert.equal(whileActive.canReply,true);assert.equal(whileActive.replyMode,"rsi_cadence","only cadence adjustment, never overlapping renewal, while the replacement is live");
  // An actual repeated old-ID control must not evict the owner's original
  // stop authorization from the bounded audit ring or close the new grant.
  const oldAudit=(await x.employee.findTask(a.id))!.scheduleAudit;
