@@ -316,11 +316,11 @@ test("a movie receipt is carried through both browser roles and never counts as 
   }
 });
 
-test("caption text uses actual driver operations, never raw inputs, credentials or URLs; bilingual layout stays bounded",async()=>{
+test("caption text omits raw inputs, credentials and URLs; bilingual layout stays bounded",async()=>{
   const {captureClipCaption,safeCaptionText,wrapCaption}=await import("../server/core/browser-video-caption");
   const metadata=captureClipCaption([{op:"click"},{op:"type",text:"private-typed-fixture"},{op:"scroll"}],
-    "已填写 private-typed-fixture","出现筛选后的结果列表",[],undefined,2);
-  assert.deepEqual(metadata,{action:"点击、填写",expectation:"出现筛选后的结果列表"},"unexecuted operation and raw entered value omitted");
+    "已填写 private-typed-fixture","出现筛选后的结果列表",[]);
+  assert.deepEqual(metadata,{expectation:"出现筛选后的结果列表"},"operations and raw entered value omitted");
   for(const unsafe of [
     "打开 https://example.invalid/?password=fixture",
     "验证 user@example.invalid", "验证码 123456","手机 13800138000",
@@ -338,28 +338,47 @@ test("caption text uses actual driver operations, never raw inputs, credentials 
   assert.equal(wrapped.length,2);assert(wrapped[1].endsWith("…"));
 });
 
+test("captions explain the check, omit operational prose and keep only independently safe fields",async()=>{
+  const {captureClipCaption}=await import("../server/core/browser-video-caption");
+  const capture=(notes?:string,expected?:string)=>captureClipCaption(click,notes,expected,[]);
+  const question="标签筛选是否生效",expectation="列表只显示符合所选标签的项目";
+  assert.deepEqual(capture(question,expectation),{question,expectation});
+  assert.deepEqual(capture("翻页后是否保留筛选条件","筛选项保持选中"),
+    {question:"翻页后是否保留筛选条件",expectation:"筛选项保持选中"});
+  assert.deepEqual(capture("点击筛选按钮",expectation),{expectation});
+  assert.deepEqual(capture(question,"显示客户姓名"),{question});
+  assert.deepEqual(capture("查看客户姓名",expectation),{expectation});
+  assert.deepEqual(capture("筛选结果是否更新","筛选结果是否更新"),{question:"筛选结果是否更新"});
+  assert.equal(capture("打开筛选面板","点击保存按钮"),undefined);
+  assert.equal(capture("点击、填写、滚动"),undefined);
+  assert.equal(capture("操作已完成"),undefined);
+  assert.equal(capture("验证通过","操作已完成"),undefined);
+  assert.equal(capture("验证成功","点击已完成按钮"),undefined);
+  assert.equal(capture(),undefined);
+  assert.equal(captureClipCaption([{op:"type",text:"标签"}],question,expectation,[]),undefined);
+});
+
 test("caption cues follow the exact compacted clip timeline; a static first failure is shown, duplicate failures not mislabeled or replayed",async()=>{
   const {captureClipCaption,captionTimeline}=await import("../server/core/browser-video-caption");
   const clips=new BrowserClips();
   const black=await jpeg("black"),green=await jpeg("#00ff00"),same=await jpeg("#01ff00"),same2=await jpeg("#00fe01"),blue=await jpeg("blue");
   const meta=(intent:string)=>({trail:["click-1"],caption:captureClipCaption([{op:"click"}],intent,"显示对应状态",[])});
-  const start=clips.remember(act(black,green),1,meta("进入目标页面"))!;
-  const firstFailure=clips.remember(act(green,same,{ok:false,error:"private-raw-error-do-not-show",completed:1}),2,meta("触发保存"))!;
-  const duplicate=clips.remember(act(same,same2,{ok:false,error:"private-raw-error-do-not-show",completed:1}),2,meta("触发保存"))!;
-  const fixed=clips.remember(act(same2,blue),1,meta("修正后重新检查"))!;
+  const start=clips.remember(act(black,green),1,meta("列表是否可见"))!;
+  const firstFailure=clips.remember(act(green,same,{ok:false,error:"private-raw-error-do-not-show",completed:1}),2,meta("保存后状态是否更新"))!;
+  const duplicate=clips.remember(act(same,same2,{ok:false,error:"private-raw-error-do-not-show",completed:1}),2,meta("保存后状态是否更新"))!;
+  const fixed=clips.remember(act(same2,blue),1,meta("刷新后是否保留已选状态"))!;
   assert(start&&firstFailure&&duplicate&&fixed);
   const selected=clips.list();
   const trimmed=await planVideoTimeline(selected,undefined,undefined,true);
-  const observations=new Map(trimmed.stats.clips.map(c=>[c.clipId,c.observation]));
-  const {frames,cues,totalFrames}=captionTimeline(trimmed.timeline,selected,trimmed.stats.fps,observations);
-  assert(cues.some(c=>c.clipId===firstFailure&&c.phase==="both"&&c.rows.some(r=>r.text.includes("完成 1/2 步"))));
-  assert(cues.some(c=>c.clipId===firstFailure&&c.rows.some(r=>r.text.includes("首尾画面无明显变化"))));
-  assert(cues.some(c=>c.clipId===fixed&&c.phase==="result"&&c.rows.some(r=>r.text.includes("首尾画面有明显变化"))));
-  assert(captionTimeline(trimmed.timeline,selected,trimmed.stats.fps).cues.some(c=>c.rows.some(r=>r.text==="实际观察：未确认")));
-  assert(cues.filter(c=>c.phase!=="action").every(c=>c.rows.some(r=>r.text.includes("业务结果未由本片段独立核验"))));
+  const {frames,cues,totalFrames}=captionTimeline(trimmed.timeline,selected,trimmed.stats.fps);
+  assert.deepEqual(cues.map(c=>c.clipId),[start,firstFailure,fixed]);
   assert(!cues.some(c=>c.clipId===duplicate));
-  assert(cues.some(c=>c.clipId===fixed&&c.phase==="result"));
-  assert(!JSON.stringify(cues).includes("private-raw-error"));
+  assert.deepEqual(cues[1].rows.map(r=>r.text),["验证　保存后状态是否更新","预期　显示对应状态","验证中断"]);
+  assert.deepEqual(cues[2].rows.map(r=>r.text),["验证　刷新后是否保留已选状态","预期　显示对应状态"]);
+  assert.doesNotMatch(JSON.stringify(cues),/private-raw-error|点击|执行结果|实际观察|首尾画面|业务结果|已执行|通过/);
+  assert.deepEqual(frames.at(-1)?.cue?.rows,cues[2].rows);
+  const mixed=captionTimeline(trimmed.timeline,selected.map(c=>c.id===fixed?{...c,caption:undefined}:c),trimmed.stats.fps);
+  assert(mixed.frames.filter(f=>f.clipId===fixed).every(f=>!f.cue),"never carry another clip's objective forward");
   let cursor=0;
   for(const frame of frames){
     const cue=cues.find(c=>c.startFrame<=cursor&&cursor<c.endFrame);
@@ -369,6 +388,10 @@ test("caption cues follow the exact compacted clip timeline; a static first fail
   }
   assert.equal(cursor,totalFrames);
   assert(totalFrames<trimmed.stats.totalOutputFrames+Math.round(4*3.5*trimmed.stats.fps),"no old wall clock wait inserted");
+  const redacted=selected.map(c=>({...c,caption:undefined}));
+  const preserved=await planVideoTimeline(redacted,undefined,undefined,true);
+  assert(preserved.timeline.some(f=>f.clipId===firstFailure));
+  assert.equal(captionTimeline(preserved.timeline,redacted,trimmed.stats.fps).cues.length,0);
   const plain=await planVideoTimeline(selected);
   assert(!plain.timeline.some(f=>f.clipId===firstFailure),"opt-out retains prior static clip trimming");
 });
@@ -381,7 +404,7 @@ test("real H264 captioned MP4 keeps full page unobscured, Chinese/English glyphs
   const {captureClipCaption}=await import("../server/core/browser-video-caption");
   for(const [width,height] of [[640,360],[320,640]] as const){
     const first=await jpeg("#20aa50",width,height),last=await jpeg("#2955ee",width,height);
-    const meta={caption:captureClipCaption([{op:"click"}],"打开筛选面板 Filter panel","页面应显示对应结果",[])};
+    const meta={caption:captureClipCaption([{op:"click"}],"核对筛选结果 / Filter results","列表只显示匹配记录",[])};
     const encode=async(captions:boolean)=>{
       const clips=new BrowserClips();const clipId=clips.remember(act(first,last),1,meta)!;
       const movie=await clips.export([clipId],files,session,AbortSignal.timeout(30000),undefined,captions);
@@ -407,7 +430,7 @@ test("real H264 captioned MP4 keeps full page unobscured, Chinese/English glyphs
           if(Math.max(Math.abs(begin[i]-end[i]),Math.abs(begin[i+1]-end[i+1]),Math.abs(begin[i+2]-end[i+2]))>28)changed++;
         }
         assert(bright>30,"Chinese/English text pixels must be visible");
-        assert(changed>30,"execution outcome subtitle must replace prospective caption at the correct final frame");
+        assert(changed<bright*0.1,"the same check stays visible on the final frame");
       }
       return movie;
     };
@@ -441,6 +464,6 @@ test("caption guard covers current worker, phase root and historically retrieved
   const missing={...tool,engine:{...tool.engine,employeeFor:async()=>({vault:{redactionContents:async()=>[oldValue]}})}};
   await assert.rejects((Tools.prototype as any).sessionVaultRedactor.call(missing,true),/历史凭据保护/);
   const blocked=guardedCaptionRedactor(()=>[own,root],false);
-  assert.deepEqual(captureClipCaption([{op:"click"}],"核对筛选","列表显示",[],blocked),{action:"点击"});
+  assert.equal(captureClipCaption([{op:"click"}],"核对筛选","列表显示",[],blocked),undefined);
   assert.equal(safeCaptionText("核对筛选结果",[],guardedCaptionRedactor(()=>{throw Error("unavailable");})),undefined);
 });

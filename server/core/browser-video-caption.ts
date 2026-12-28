@@ -2,14 +2,9 @@ import sharp from "sharp";
 import { credentialOrigins, type CredentialBinding } from "./credentials";
 import type { Clip, TimedFrame } from "./browser-video";
 
-export type ClipCaption = {
-  /** Operations completed/attempted by the real driver, not authored claims. */
-  action: string;
-  intent?: string;
-  expectation?: string;
-};
-export type CaptionObservation = "changed"|"unchanged"|"unconfirmed";
-export type CaptionCue = { clipId:string; phase:"action"|"result"|"both"; rows:{text:string;tone?:"accent"|"warn"}[]; startFrame:number; endFrame:number };
+/** Both fields describe what to check, never an observed outcome. */
+export type ClipCaption = { question?: string; expectation?: string };
+export type CaptionCue = { clipId:string; rows:{text:string;tone?:"accent"|"warn"}[]; startFrame:number; endFrame:number };
 export type CaptionFrame = TimedFrame & { cue?: Omit<CaptionCue,"startFrame"|"endFrame"> };
 
 const maxCaptionChars = 80;
@@ -18,8 +13,8 @@ const privatePattern = /(?:(?:[a-z0-9](?:[a-z0-9-]{0,62})\.)+[a-z][a-z0-9-]{1,62
 // A note is optional and irreversible once burned into an MP4. Do not try
 // to anonymize arbitrary names/business values using guesses. Only permit
 // generic action/condition vocabulary; an unknown word omits the whole note.
-const commonChinese = ("正在 准备 尝试 进行 用于 为了 确认 核实 实际 预期 应该 应当 需要 是否 能够 可以 无法 已经 尚未 没有 成功 失败 错误 提示 提示框 警告 空白 为空 重复 正确 符合 匹配 仅 只 全部 部分 当前 对应 指定 目标 选中 已完成 待处理 未完成 可见 自动 手动 有效 无效 变化 新增 删除 增加 减少 一致 保持 原样 切换 点击 选择 填写 输入 按键 打开 关闭 展开 折叠 收起 查看 预览 修正 重新 修订 后续 运行 启用 禁用 设置 检测 确定 开始 结束 读取 核对 检查 筛选 过滤 搜索 刷新 加载 导航 进入 退出 返回 跳转 保存 提交 触发 验证 操作 展示 状态 页面 网页 列表 表格 行 列 项目 示例 按钮 菜单 下拉菜单 下拉 面板 弹窗 弹出窗口 弹出 对话框 标签 页签 表单 链接 文件 报告 产物 图片 视频 附件 图表 字段 数据 结果 记录 内容 详情 订单 任务 阶段 版本 业务 流程 排序 分页 总数 数量 范围 日期 时间 数字 数值 条件 选项 入口 窗口 控件 确认框 输入框 文本框 搜索框 筛选项 筛选结果 显示 出现 更新 生成 渲染 更改 复查 等待 滚动 拖动 下载 上传 修复 统计 对比 另一个 测试 验收 样例 中文 英文 网络 请求 响应 加载中 加载完成 已选 已 可选 在线 离线 原始 不变 消失 存在 取消 下一步 上一步 重试 通过 未通过 继续 完成 生效 没有 空 无 为空 变更 发生 打包 导出 访问 适用 可用 不可用 被 禁止 到 从 再 后 前 时 和 与 或 且 并 的 了 中 项 值 处 个 条 此 其 每 该 在 为 将 让 使 应 新 旧 较 均").split(" ").sort((a,b)=>b.length-a.length);
-const commonEnglish = new Set(("click select type input open close expand collapse switch inspect view check read verify filter search refresh load navigate return save submit action status page list result show display update count appear finish fail visible wait scroll fix compare test example form orders order record records panel menu dropdown tab popup button label field table row rows column data value values selected complete completed pending failed success error warning loading expected actual evidence report artifact version file document image video attachment preview download upload sort results matching match empty none all only current item items condition conditions unchanged changed before after then and or the a an to from by on for of in with without is are should will can may be not yes no ok next back retry chinese english ui api").split(" "));
+const commonChinese = ("正在 准备 尝试 进行 用于 为了 确认 核实 实际 预期 所选 筛选条件 清空 重置 恢复 保留 包含 排除 隐藏 清除 同步 每行 每条 按 顺序 升序 降序 翻页 关键字 关键词 能否 仍 仍然 应该 应当 需要 是否 能够 可以 无法 已经 尚未 没有 成功 失败 错误 提示 提示框 警告 空白 为空 重复 正确 符合 匹配 仅 只 全部 部分 当前 对应 指定 目标 选中 已完成 待处理 未完成 可见 自动 手动 有效 无效 变化 新增 删除 增加 减少 一致 保持 原样 切换 点击 选择 填写 输入 按键 打开 关闭 展开 折叠 收起 查看 预览 修正 重新 修订 后续 运行 启用 禁用 设置 检测 确定 开始 结束 读取 核对 检查 筛选 过滤 搜索 刷新 加载 导航 进入 退出 返回 跳转 保存 提交 触发 验证 操作 展示 状态 页面 网页 列表 表格 行 列 项目 示例 按钮 菜单 下拉菜单 下拉 面板 弹窗 弹出窗口 弹出 对话框 标签 页签 表单 链接 文件 报告 产物 图片 视频 附件 图表 字段 数据 结果 记录 内容 详情 订单 任务 阶段 版本 业务 流程 排序 分页 总数 数量 范围 日期 时间 数字 数值 条件 选项 入口 窗口 控件 确认框 输入框 文本框 搜索框 筛选项 筛选结果 显示 出现 更新 生成 渲染 更改 复查 等待 滚动 拖动 下载 上传 修复 统计 对比 另一个 测试 验收 样例 中文 英文 网络 请求 响应 加载中 加载完成 已选 已 可选 在线 离线 原始 不变 消失 存在 取消 下一步 上一步 重试 通过 未通过 继续 完成 生效 没有 空 无 为空 变更 发生 打包 导出 访问 适用 可用 不可用 被 禁止 到 从 再 后 前 时 和 与 或 且 并 的 了 中 项 值 处 个 条 此 其 每 该 在 为 将 让 使 应 新 旧 较 均").split(" ").sort((a,b)=>b.length-a.length);
+const commonEnglish = new Set(("click select type input open close expand collapse switch inspect view check read verify filter search refresh load navigate return save submit action status page list result show display update count appear finish fail visible wait scroll fix compare test example form orders order record records panel menu dropdown tab popup button label field table row rows column data value values selected complete completed pending failed success error warning loading expected actual evidence report artifact version file document image video attachment preview download upload sort results matching match empty none all only current item items condition conditions whether filters labels reset clear restore contains remain unchanged changed before after then and or the a an to from by on for of in with without is are should will can may be not yes no ok next back retry chinese english ui api").split(" "));
 const commonPunctuation = /^[\s,.;:、!?()（）·，。；：！？—…-]$/u;
 function genericCaptionText(value:string){
   for(let i=0;i<value.length;){
@@ -44,7 +39,7 @@ export function safeCaptionText(value: unknown, bindings: CredentialBinding[] = 
   if(!text||privatePattern.test(text))return;
   // Do not treat a standalone arbitrary value or a person's name as a useful
   // narrative. Free text is optional; keep only short action/observation prose.
-  if(!/点击|选择|填写|输入|按键|打开|关闭|展开|收起|切换|查看|核对|检查|筛选|搜索|刷新|加载|导航|进入|返回|保存|提交|验证|操作|状态|页面|列表|结果|提示|出现|显示|更新|数量|变更|消失|清空|完成|失败|通过|不变|可见|等待|滚动|修复|统计|对比|\b(?:click|select|type|input|open|close|switch|inspect|check|filter|search|refresh|load|navigate|return|save|submit|verify|action|status|page|list|result|show|display|update|count|appear|finish|fail|visible|wait|scroll|fix|compare)\b/i.test(text))return;
+  if(!/是否|能否|符合|匹配|保留|恢复|包含|一致|点击|选择|填写|输入|按键|打开|关闭|展开|收起|切换|查看|核对|检查|筛选|搜索|刷新|加载|导航|进入|返回|保存|提交|验证|操作|状态|页面|列表|结果|提示|出现|显示|更新|数量|变更|消失|清空|完成|失败|通过|不变|可见|等待|滚动|修复|统计|对比|\b(?:click|select|type|input|open|close|switch|inspect|check|filter|search|refresh|load|navigate|return|save|submit|verify|action|status|page|list|result|show|display|update|count|appear|finish|fail|visible|wait|scroll|fix|compare)\b/i.test(text))return;
   // A quoted arbitrary name/value is usually not needed in a narrative caption.
   // The few common UI labels here are public controls, not copied record values.
   const genericLabels=/^(?:保存|筛选|提交|取消|关闭|查询|确定|下一步|上一步|返回|全部|已完成|重试|搜索|打开|Save|Filter|Submit|Cancel|Close|Search|OK|Next|Back)$/i;
@@ -66,11 +61,13 @@ export function guardedCaptionRedactor(guards:()=>readonly ({text(value:string):
   };
 }
 
-const actionNames:Record<string,string> = {click:"点击",type:"填写",press:"按键",hover:"查看",drag:"拖动",scroll:"滚动",dismiss:"收起弹层",wait:"等待"};
-/** Caption intent/expectation is prospective only; actual counts are attached by BrowserClips after execution. */
-export function captureClipCaption(steps: readonly {op?:unknown;text?:unknown}[],notes:unknown,expectation:unknown,bindings:CredentialBinding[],redact?: (text:string)=>string,completed=steps.length):ClipCaption {
-  // Fixed vocabulary, no DOM/control names, key values, arguments or user data.
-  const actions=[...new Set(steps.slice(0,Math.max(0,completed)).flatMap(s=>typeof s.op==="string"&&actionNames[s.op]&&s.op!=="wait"?[actionNames[s.op]]:[]))];
+// Older callers may supply only a narration of their operations. Do not
+// turn that into a verification objective by prefixing it with a label.
+const checkQuestion = /是否|能否|^(?:核对|检查|验证|核实|对比|复查|check\b|verify\b|compare\b)|\bwhether\b/i;
+const narration = /^(?:正在|准备|尝试|已)?(?:点击|填写|按键|滚动|拖动|操作|执行|click\b|type\b|scroll\b)|^(?:检查|验证)?(?:已)?(?:通过|完成|成功|失败)[。.!！]?$/i;
+const observable = /显示|出现|消失|可见|隐藏|选中|匹配|符合|包含|排除|一致|保留|恢复|更新|变化|不变|生效|为空|清空|启用|禁用|可用|完成|失败|成功|错误|提示|升序|降序|重复|增加|减少|\b(?:show|display|appear|visible|selected|matching|match|empty|unchanged|changed|error|success|failed|completed)\b/i;
+
+export function captureClipCaption(steps: readonly {op?:unknown;text?:unknown}[],notes:unknown,expectation:unknown,bindings:CredentialBinding[],redact?: (text:string)=>string):ClipCaption | undefined {
   const values=steps.flatMap(step=>step.op==="type"&&typeof step.text==="string"&&step.text.trim()?[step.text.normalize("NFKC").trim()]:[]);
   const safe=(value:unknown)=>{
     if(typeof value==="string"){
@@ -80,59 +77,42 @@ export function captureClipCaption(steps: readonly {op?:unknown;text?:unknown}[]
     return safeCaptionText(value,bindings,redact);
   };
   const intent=safe(notes), expected=safe(expectation);
-  return {action:actions.slice(0,4).join("、")||"页面操作",...(intent&&{intent}),...(expected&&{expectation:expected})};
+  const question=intent && checkQuestion.test(intent) && !narration.test(intent) ? intent : undefined;
+  const criterion=expected && observable.test(expected) && !narration.test(expected) && expected!==question ? expected : undefined;
+  if(!question&&!criterion)return;
+  return {...(question&&{question}),...(criterion&&{expectation:criterion})};
 }
-function captionRows(clip:Clip,phase:CaptionCue["phase"],observation:CaptionObservation):CaptionCue["rows"] {
-  const caption=clip.caption!;
+
+function captionRows(caption:ClipCaption,partial:boolean):CaptionCue["rows"] {
   const rows:CaptionCue["rows"]=[];
-  if(phase!=="result")rows.push({text:(phase==="both"?"操作：":"正在操作：")+caption.action,tone:"accent"});
-  if(phase!=="action"){
-    const {completed=0,totalSteps=0}=clip;
-    rows.push({text:clip.partial?("执行结果：完成 "+completed+"/"+totalSteps+" 步，后续未完成"):
-      ("执行结果：已执行 "+completed+"/"+totalSteps+" 步"),tone:clip.partial?"warn":"accent"});
-    // Only a host observation of the real before/after pixels may populate this
-    // field. A cursor movement or repaint is not a business assertion.
-    rows.push({text:observation==="changed"?"实际观察：首尾画面有明显变化":observation==="unchanged"?"实际观察：首尾画面无明显变化":"实际观察：未确认"});
-    rows.push({text:"业务结果未由本片段独立核验"});
-  }
-  if(phase!=="result"){
-    if(caption.intent)rows.push({text:"意图："+caption.intent});
-    if(caption.expectation)rows.push({text:"预期："+caption.expectation});
-  }
+  if(caption.question)rows.push({text:"验证　"+caption.question,tone:"accent"});
+  if(caption.expectation)rows.push({text:"预期　"+caption.expectation});
+  if(partial)rows.push({text:"验证中断",tone:"warn"});
   return rows;
 }
-/** Bind to the actual *trimmed* frame IDs. Never distribute tool wall-clock time over a shortened video. */
-export function captionTimeline(timeline:readonly TimedFrame[],clips:readonly Clip[],fps:number,observations:ReadonlyMap<string,CaptionObservation>=new Map()) {
+
+/** Keep the check visible through the settled result on this clip's own trimmed frames. */
+export function captionTimeline(timeline:readonly TimedFrame[],clips:readonly Clip[],fps:number) {
   const frames:CaptionFrame[]=timeline.map(f=>({...f}));
   const byId=new Map(clips.map(c=>[c.id,c]));
-  const cues:CaptionCue[]=[]; let cursor=0;
+  const cues:CaptionCue[]=[];
+  let cursor=0;
   for(let at=0;at<frames.length;){
-    const start=at,clipId=frames[start].clipId;
-    while(at<frames.length&&frames[at].clipId===clipId)at++;
+    const start=at,clipId=frames[start].clipId,startFrame=cursor;
+    while(at<frames.length&&frames[at].clipId===clipId)cursor+=frames[at++].count;
     const clip=clipId&&byId.get(clipId);
-    const end=at;
-    if(!clip||!clip.caption||!clip.totalSteps){
-      for(let i=start;i<end;i++)cursor+=frames[i].count;
-      continue;
-    }
-    const add=(from:number,to:number,phase:CaptionCue["phase"],minMs:number)=>{
-      const rows=captionRows(clip,phase,observations.get(clip.id)??"unconfirmed"),cue={clipId:clip.id,phase,rows};
-      let n=0;for(let i=from;i<to;i++)n+=frames[i].count;
-      const min=Math.ceil(fps*minMs/1000);
-      if(n<min){frames[from].count+=min-n;n=min;}
-      for(let i=from;i<to;i++)frames[i].cue=cue;
-      cues.push({...cue,startFrame:cursor,endFrame:cursor+n});
-      cursor+=n;
-    };
-    if(end-start===1){
-      // A retained one-frame partial failure has its own cue, not a subtitle on the prior screen.
-      add(start,end,"both",1600);
-    }else{
-      const actionText=clip.caption.intent||clip.caption.expectation;
-      const actionReadMs=Math.min(2000,Math.max(1050,(actionText?.length||0)*26));
-      add(start,end-1,"action",actionReadMs);
-      add(end-1,end,"result",1400);
-    }
+    if(!clip||!clip.caption)continue;
+    const rows=captionRows(clip.caption,!!clip.partial);
+    const cue={clipId:clip.id,rows};
+    // Add only the missing reading time to the settled frame, never slow down the action.
+    const chars=rows.reduce((n,row)=>n+row.text.length,0);
+    const readFrames=Math.ceil(fps*Math.min(3.4,Math.max(1.6,chars*0.085)));
+    const last=frames[at-1];
+    const extra=Math.max(0,readFrames-(cursor-startFrame),Math.ceil(fps*1.2)-last.count);
+    last.count+=extra;
+    cursor+=extra;
+    for(let i=start;i<at;i++)frames[i].cue=cue;
+    cues.push({...cue,startFrame,endFrame:cursor});
   }
   return {frames,cues,totalFrames:cursor};
 }
