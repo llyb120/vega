@@ -5,6 +5,7 @@ import "/web/src/style.css";
 const fixture=window.__matterFixture,result=document.getElementById("result"),params=new URL(location.href).searchParams;
 const scenario=params.get("scenario")||"owner",nativeFetch=window.fetch.bind(window);
 const requests=[],errors=[];
+let holdUnreadState=false, unreadStateReleases=[];
 let app, holdNext=false, holdRefreshHead=false, held=false, release,heldRefreshReceipt,heldExactReceipt,holdRecheckQuery=null,heldRecheckReceipt,recheckRelease,failRemovedExact=false,failedRemovedReceipt, holdChatSource=false, chatSourceHeld=false, chatSourceRelease, chatSourceArrived=false;
 function check(ok,label){if(!ok)throw Error(label+"; "+(document.body.innerText||"").slice(0,900)+"; "+errors.join(";"))}
 async function wait(fn,label,ms=12000){
@@ -139,6 +140,10 @@ async function choose(id){
     if(method==="GET"&&u.pathname.endsWith("/artifact-feed")&&!u.searchParams.has("exact")&&response.ok){const page=await response.clone().json();receipt.updateReceipt=page.updateReceipt;receipt.third=page.cards?.some(c=>c.title==="第三份真实资料");}
     if(method==="GET"&&u.pathname.endsWith("/matters")&&u.searchParams.get("view")==="directory"&&response.ok){const page=await response.clone().json();receipt.matterReceipt=page.updateReceipt;receipt.newMatter=page.items?.some(x=>x.title==="真实新增结果");}
     if(method==="POST"&&u.pathname.endsWith("/workspace-updates"))receipt.body=JSON.parse(init.body);
+    if(method==="GET"&&u.pathname.endsWith("/workspace-updates")&&holdUnreadState){
+     // Preserve real H3 response; only control when the browser sees it.
+     await new Promise(resolve=>unreadStateReleases.push(resolve));
+    }
    }
    if(["dot-reply","responsive-reply"].includes(scenario)&&method==="POST"&&u.pathname.endsWith("/messages")){receipt.body=JSON.parse(init.body);if(scenario==="dot-reply"&&requests.filter(r=>r.body?.matterReply).length===1)throw Error("synthetic lost acknowledgement");}
    return response;
@@ -256,13 +261,23 @@ async function choose(id){
      const wide=innerWidth===1920;
      check(directoryVisible()===wide&&detailVisible(),"actual matter directory visibility in compact vs wide split");
      const start=requests.length;
+     // A visible directory may ACK before the separately refreshed header GET.
+     if(wide)holdUnreadState=true;
      check((await nativeFetch("/__matter_transition/workspace-unread-"+unreadSample+"-publish",{method:"POST"})).ok,"actual independent matter publication");
      const latest=await wait(()=>requests.slice(start).find(r=>r.newMatter&&r.matterReceipt),"new matter receipt projected by actual directory");
      await wait(()=>entries().some(e=>e.textContent.includes("真实新增结果")),"actual projected newest matter");
      const acked=()=>requests.some(r=>r.body?.token===latest.matterReceipt&&r.body?.tab==="intent"&&r.status===200);
+     const checkPersisted=async()=>{
+      const persisted=await nativeFetch("/api/employees/"+encodeURIComponent(selectedBot)+"/workspace-updates");
+      const saved=await persisted.json();
+      check(persisted.ok&&saved.tabs?.intent===false&&saved.tabs?.artifacts===true&&saved.tabs?.intentions===false,"real persisted independent lanes after exact matter ACK: "+JSON.stringify(saved));
+     };
      if(wide){
-      await wait(()=>acked()&&!dot("事项"),"visible wide matter directory must clear its exact rendered receipt");
+      await wait(acked,"visible wide matter directory must acknowledge its exact rendered receipt");
       check(selectedEntry()?.dataset.matterId===originalId&&contents().includes("原始资料已经实际发布"),"wide read receipt changed selected old matter");
+      await checkPersisted();
+      await wait(()=>unreadStateReleases.length>0,"real header status GET completed while awaiting its delivery");
+      holdUnreadState=false;unreadStateReleases.splice(0).forEach(resolve=>resolve());
      }else{
       await wait(()=>dot("事项")&&dot("产物"),"new matter badge remains unread while old detail open");
       await new Promise(r=>setTimeout(r,150));check(!acked()&&!directoryVisible(),"hidden matter directory must not consume its unread receipt");
@@ -270,7 +285,13 @@ async function choose(id){
       await wait(()=>directoryVisible()&&entries().some(e=>e.innerText.includes("真实新增结果")),"actual newest matter directory returned");
       await wait(()=>acked()&&!dot("事项"),"revealed matter directory must clear its exact rendered receipt");
      }
-     check(dot("产物")&&!dot("意图"),"independent artifact/intent badges unchanged");
+     // The ACK response does not itself update the header: require the full
+     // independently refreshed state, not the previously absent matter dot.
+     await wait(()=>acked()&&!dot("事项")&&dot("产物")&&!dot("意图"),"exact matter ACK and independent artifact/intent badges converge");
+     await checkPersisted();
+     check(requests.slice(start).filter(r=>r.path.endsWith("/workspace-updates")&&r.method==="POST"&&r.status===200).every(r=>r.body?.tab==="intent"),"viewing the matter acknowledged another workspace");
+     check(!dot("事项")&&dot("产物")&&!dot("意图"),"independent artifact/intent badges unchanged after genuine server readback");
+     if(wide)check(selectedEntry()?.dataset.matterId===originalId&&contents().includes("原始资料已经实际发布"),"header convergence changed selected old matter");
      result.textContent="PASS";return;
    }
    navTab(readonly?"意图":"对话").click();
