@@ -67,10 +67,10 @@ test("contextual recurring owner DM remains scoped", {timeout:60000},async t=>{
   await send(x,text,undefined,200,message);assert.equal((await plans(x)).length,1);
   assert.equal(model,0,"same client replay cannot invoke the model or add authority");
   // A differently worded new cadence is not permission to run two grants
-  // for the same selected scope. Active-cadence editing remains separate.
-  await send(x,"完成这批后接着跟进，每隔45分钟复查新增事项",a.ref);
+  // for the same selected scope or silently drop additional restrictions.
+  await send(x,"完成这批后接着跟进，每隔45分钟复查新增事项，只读核查",a.ref);
   assert.equal((await plans(x)).length,1,"same matter cannot spawn overlapping live grants");
-  assert.equal((await x.employee.findTask(p.id))?.rsi?.handoff?.context?.intervalMinutes,30);
+  assert.equal((await x.employee.findTask(p.id))?.rsi?.handoff?.context?.intervalMinutes,30);assert.equal((await x.employee.findTask(p.id))?.rsi?.cadence,undefined);
   // The real scheduler, DB and Engine use a deterministic wall clock only:
   // no actual 30-minute waits and no synthetic claim of a worker receipt.
   clock.mock.timers.enable({apis:["Date"],now:Date.now()});
@@ -145,12 +145,14 @@ test("contextual recurring owner DM remains scoped", {timeout:60000},async t=>{
    for(const [first,second,minutes] of [[contextual,standard,30],[standard,contextual,15]] as const){
      const x=await bot("双向委托边界 "+minutes);const a=await ordinary(x,"调研 vega 仓库有哪些可改动/可改进的内容");
      let model=0;engine.providers.chat=async()=>{model++;return {role:"assistant",text:"普通对话。"};};
-     await send(x,first,a.ref);const [old]=await plans(x);assert(old?.rsi?.handoff?.matterId===a.row.matterId);
-     await send(x,first,a.ref);assert.equal((await plans(x)).length,1,"same owner directive with new client id reuses grant");
+     const originalClient=messageId();await send(x,first,a.ref,200,originalClient);const [old]=await plans(x);assert(old?.rsi?.handoff?.matterId===a.row.matterId);
+     await send(x,first,a.ref,200,originalClient);await send(x,first,a.ref);assert.equal((await plans(x)).length,1,"original client retry and same owner directive with new client id reuse grant");
      const dm=await send(x,second,a.ref);
      const now=await plans(x);assert.equal(now.length,1,"no second standard/contextual grant for the same verified matter");
-     assert.equal(now[0].id,old.id);assert.equal(now[0].schedule?.repeat?.kind==="interval"&&now[0].schedule.repeat.everyMinutes,minutes);
-     assert((await store.messages(dm.id)).some(m=>m.role==="assistant"&&m.error&&m.text?.includes("原事项已有运行中的持续委托")), "reject overlapping direction rather than pretending the cadence was changed");
+     assert.equal(now[0].id,old.id);assert.equal(now[0].schedule?.repeat?.kind==="interval"&&now[0].schedule.repeat.everyMinutes,30);
+     assert.equal(now[0].text,old.text);assert.deepEqual(now[0].rsi?.handoff?.context,old.rsi?.handoff?.context);
+     if(minutes===30)assert((await store.messages(dm.id)).some(m=>m.role==="assistant"&&m.error&&m.text?.includes("原事项已有运行中的持续委托")), "reject overlapping standard direction without a requested time");
+     else assert.equal(now[0].rsi?.cadence?.intervalMinutes,30,"clear timing-only request updates the same original grant");
      assert.equal(model,0,"deterministic refusal does not run a classifier round");
      await send(x,"持续检查测试日志");
      const independent=(await plans(x)).filter(v=>v.id!==old.id);

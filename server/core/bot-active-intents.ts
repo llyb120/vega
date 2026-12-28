@@ -7,8 +7,8 @@ import type {Task} from "./employee";
 import {HistoryCatalog,activeHistory} from "./historical-matters";
 import {effectiveIntent,validIntent,intentId,intentDetail,type RequirementVersion} from "./matter-intent-projection";
 import {memberKey,currentMatterReply,type MatterRecord} from "./matters";
-import {readRsiMatterGrant,rsiPresentationOrigin,type RsiMatterGrant} from "./rsi-matter";
-import {currentRsiPlan} from "./rsi";
+import {readRsiMatterGrant,rsiPresentationOrigin,validRsiCadenceRevision,type RsiMatterGrant} from "./rsi-matter";
+import {contextRsiInterval,currentRsiPlan} from "./rsi";
 import {taskTagFields} from "./bot-sharing";
 import {modelHistoryMessage} from "./retired-task-history";
 import {RETIRED_TASK_HISTORY} from "./retired-task-history";
@@ -95,10 +95,12 @@ async function projectOwnerGrant(store:Store,e:string,owner:string,view:ReadView
     await store.object<MatterRecord>("matter:"+e,origin.matterId);
   if(!previous)return;matter=previous;
  }
+ if(!await validRsiCadenceRevision(store,e,owner,t,release.grant))return;
  const slot=ownerGrantIntentSlot(e,owner,t.id,release.grant,matter.id);
- const key=Buffer.from(t.id).toString("base64url")+"."+slot;
+ const cadence=t.rsi.cadence,interval=contextRsiInterval(t);
+ const key=Buffer.from(t.id).toString("base64url")+"."+(cadence?digest([slot,cadence.revision]):slot);
  const card:Card={key,slot,at:t.createdAt,task:t.id,taskTitle:matter.title,...taskTagFields(t,view.share),status:t.status,matter:{id:matter.id,anchor:matter.anchorTaskId||matter.rootTaskId,title:matter.title},
-  version:1,current:true,title:t.text,text:"由你委托，持续跟进",...(full&&{detail:t.text})};
+  version:1+(cadence?.revision??0),current:true,title:t.text,text:interval?"每批完成后，等 "+interval+" 分钟再检查":"由你委托，持续跟进",...(full&&{detail:t.text,...(interval&&{intentFields:[{label:"当前复扫周期",value:interval+" 分钟"}]})})};
  return {current:card,versions:[card],pos:{at:t.createdAt,seq:Number(row.seq)}};
 }
 async function projectTask(store:Store,e:string,owner:string,view:ReadView,catalog:HistoryCatalog,row:{id:string;seq:number},t:Task,full:boolean):Promise<Projected|undefined>{

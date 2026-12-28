@@ -36,7 +36,7 @@ import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
 import { amendmentTurn, nativeResumeTurn, selectedMatterBlocksDispatch, latestUserInput, ambiguousRequest, dmDestination, continuesSelectedTopic, continuesPreviousConversation, specificallyContinues, resourceContinuation, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, detachLinkedMatter, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
-import { explicitRsiRequest, rsiDirection, contextualRsiCadence } from "./rsi";
+import { explicitRsiRequest, rsiDirection, contextualRsiCadence, rsiCadenceChange } from "./rsi";
 import { explicitScheduleEvent } from "./work-intake";
 import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
 import {
@@ -3218,6 +3218,26 @@ export class Tools {
     }
     return files;
   }
+  /** Owner-authored timing changes are deterministic, including while RSI
+   * is paused. A model cannot manufacture the source or change its scope. */
+  async acceptRsiCadence(seq:number){
+    const source=await latestUserInput(this.engine.store,this.session.id,!!await retiredContext(this.engine.store,this.session.id));
+    if(!this.session.employeeId||!this.session.ownerId||this.session.botUserId||this.session.groupId||this.session.taskId||this.session.phaseRole||this.session.relayComputer||this.session.readOnly||
+      !source||source.seq!==seq||source.role!=="user"||source.actorId!==this.session.ownerId)return;
+    const parsed=rsiCadenceChange(source.text||"");
+    if(!parsed)return;
+    const employee=await this.engine.employeeFor(this.session);
+    const preview=await employee.previewRsiCadenceChange(source,this.session.id,source.actorId!);
+    if(!preview?.expected)return preview?.attempted||source.matterReply?.purpose==="rsi_cadence"?{rejected:true as const}:undefined;
+    const expected=preview.expected;
+    const text=source.text||"";
+    this.refuseSecrets("employee_task_create",{text},{text});
+    for(const guard of [this.engine.redactors.get(this.session.id),await this.sessionVaultRedactor()])
+      assert(!guard||guard.text(text)===text,"禁止将凭据写入持续委托");
+    const result=await employee.changeRsiCadence(source.actorId!,this.session.id,seq,expected);
+    return result?{...result,rejected:false as const}:{rejected:true as const};
+  }
+
   /** A clear owner request should survive a model omitting the optional flag
    * or replying "I'll check later" without registering any future work. */
   async acceptRsiRequest(seq: number, proposed?: Message) {

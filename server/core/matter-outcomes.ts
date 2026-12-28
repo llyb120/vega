@@ -727,7 +727,7 @@ export async function matterDirectoryProgress(store:Store,employee:string,owner:
   const short=recent?.text&&Array.from(recent.text).length<=70&&!/[\r\n]/.test(recent.text)?recent.text:undefined;
   result.set(record.id,{...(legal(record.createdAt)&&{createdAt:record.createdAt}),
    canReply:Boolean(root?.employee===employee&&root.task.matterId===record.id&&view.writable&&view.grant&&dialog&&record.scope.kind==="dm"&&record.scope.dialogId===dialog&&record.scope.actorId===view.user&&
-     (!grant&&!grantEdges.has(anchor)&&ordinary(root.task)||grant&&view.mine&&root.task.status==="stopped"&&grant.source==="chat"&&!grant.handoff)),
+     (!grant&&!grantEdges.has(anchor)&&ordinary(root.task)||grant&&view.mine&&grant.source==="chat"&&!grant.handoff&&!["done","failed","cancelled","sealed","deleted"].includes(root.task.status))),
    ...(recent&&{recent:{key:recent.key,at:recent.at,kind:recent.kind,title:recent.title,...(short&&{text:short})}})});
  }
  return result;

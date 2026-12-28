@@ -1754,6 +1754,8 @@ export default defineEventHandler(async (event) => {
         if(lane==="timeline"&&!query.has("exact")){
           const ref={matterId:result.matterId,anchorTaskId:id};
           const ordinaryReply=!!(!historical&&live.writable&&await bindMatterReply(store,employee.employeeId,base.ownerId,user.id,liveDialog||"",ref));
+          const cadenceBinding=!historical&&live.mine&&live.writable&&anchor.rsi?.kind==="plan"?
+            await employee.bindRsiCadence(user.id,liveDialog||"",ref):undefined;
           const stoppedBinding=!historical&&live.mine&&live.writable&&liveProfile.rsiEnabled&&anchor.rsi?.kind==="plan"?
             await bindStoppedRsiRegrant(store,employee.employeeId,base.ownerId,user.id,liveDialog||"",ref):undefined;
           const regrant=!!stoppedBinding&&!(await employee.state({runs:false})).tasks.some(t=>t.rsi?.kind==="plan"&&
@@ -1762,7 +1764,7 @@ export default defineEventHandler(async (event) => {
           // This is only a composer hint. A stopped-plan renewal is not an
           // ordinary matter reply, and its new human direction is checked
           // again in the request handler and the grant transaction.
-          return {...result,canReply:ordinaryReply||regrant,...(updateReceipt&&{updateReceipt}),...(anchor.rsi?.kind==="plan"&&{replyMode:regrant?"rsi_regrant":"rsi_history"})};
+          return {...result,canReply:ordinaryReply||regrant||!!cadenceBinding,...(updateReceipt&&{updateReceipt}),...(anchor.rsi?.kind==="plan"&&{replyMode:cadenceBinding?"rsi_cadence":regrant?"rsi_regrant":"rsi_history"})};
         }
         return result;
       }
@@ -2035,7 +2037,15 @@ export default defineEventHandler(async (event) => {
           check(access.writable&&ref&&typeof ref==="object"&&!Array.isArray(ref)&&Object.keys(ref).length===2&&Object.hasOwn(ref,"matterId")&&Object.hasOwn(ref,"anchorTaskId")&&
             typeof a.text==="string"&&!!a.text.trim()&&!newCommand(a.text)&&!independentIntent(a.text)&&a.quoteSeq===undefined&&!a.topicTaskId&&!a.taskRefs?.length,
             400,"事项回复必须唯一指向当前事项；不能混合其他引用或独立事项。");
-          matterReply=await bindMatterReply(store,employee.employeeId,base.ownerId,user.id,session.id,ref);
+          // An exact client retry of the original ordinary matter direction
+          // retains its original ordinary binding after it created a grant.
+          // Incoming content/proof still goes through the existing hash fence.
+          const previous=a.clientMessageId?await store.clientMessage(session.id,user.id,a.clientMessageId):undefined;
+          const ordinaryReplay=previous?.matterReply&&!previous.matterReply.purpose&&previous.matterReply.matterId===ref.matterId&&
+            previous.matterReply.anchorTaskId===ref.anchorTaskId&&previous.text===a.text;
+          if(!ordinaryReplay&&access.mine&&!a.files?.length&&!a.images?.length)
+            matterReply=await employee.bindRsiCadence(user.id,session.id,ref,a.text.trim());
+          matterReply ||= await bindMatterReply(store,employee.employeeId,base.ownerId,user.id,session.id,ref);
           if(!matterReply&&access.mine&&profile.rsiEnabled&&!a.files?.length&&!a.images?.length)
             matterReply=await bindStoppedRsiRegrant(store,employee.employeeId,base.ownerId,user.id,session.id,ref,a.text.trim());
           check(matterReply,409,"事项已变化或当前无权回复，请刷新事项。");

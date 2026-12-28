@@ -238,6 +238,19 @@ function ownInput(row: Readonly<Message>, actor: string) {
     (!row.runtime || row.runtime === "steer");
 }
 
+/** A bounded adjacent owner's turn for implicit RSI continuity. The same
+ * hard dividers as prepareDmInput sever implicit adjacency even if legacy
+ * history remains readable. Never jump over a newer human turn to find an
+ * older grant; only genuine host receipts/control echoes are skipped. */
+export async function previousRsiOwnerInput(store:Store,session:string,before:number,actor:string){
+  const {messages}=await store.messagePage(session,{before,limit:32});
+  for(const prior of messages.reverse()){
+    if(prior.newSession||prior.newTask||prior.group)break;
+    if(prior.role!=="user"||prior.backgroundReceipt||isTaskControlEcho(prior))continue;
+    if(!ownInput(prior,actor)||prior.quote||prior.runtime||prior.error||!prior.seq)break;
+    return prior;
+  }
+}
 /** A current user-authored task-panel request is a binding only when the
  * user explicitly continues that task; a sticky panel alone is not consent. */
 export function continuesSelectedTopic(session:Session,message:Readonly<Message>) {

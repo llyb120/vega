@@ -1,7 +1,9 @@
 
 import type { Task } from "./employee";
+import type {Message} from "./store";
 import {MIN_SCHEDULE_INTERVAL_MINUTES,MAX_SCHEDULE_INTERVAL_MINUTES} from "../../shared/schedule-calendar";
 
+export type RsiCadenceRevision = {revision:number;intervalMinutes:number;session:string;seq:number;at:number;proof:string;grantBinding:string;authority:string};
 export type Rsi = {
   kind: "plan" | "scan" | "work";
   planId: string;
@@ -9,6 +11,7 @@ export type Rsi = {
   quiet?: number;
   lastScan?: number;
   item?: string;
+  cadence?: RsiCadenceRevision;
   /** Read-only, owner-DM antecedent; never execution authority or an inherited workspace. */
   handoff?: { anchorTaskId:string; matterId:string; proof:string; session:string; sourceSeq:number; releasedVersion?:string;
     /** An authenticated earlier owner direction supplies the target; the new
@@ -31,7 +34,7 @@ const minute = 60_000;
 const active = (t: Task) => !["done", "stopped", "sealed", "failed", "cancelled"].includes(t.status);
 
 export function contextRsiInterval(plan:Task){
-  const interval=plan.rsi?.kind==="plan"?plan.rsi.handoff?.context?.intervalMinutes:undefined;
+  const interval=plan.rsi?.kind==="plan"?(plan.rsi.cadence?.intervalMinutes??plan.rsi.handoff?.context?.intervalMinutes):undefined;
   return typeof interval==="number"&&Number.isSafeInteger(interval)&&interval>=MIN_SCHEDULE_INTERVAL_MINUTES&&interval<=MAX_SCHEDULE_INTERVAL_MINUTES?interval:undefined;
 }
 export function contextRsiWorkPending(tasks:Task[],plan:Task){
@@ -234,7 +237,7 @@ export function cadenceAmends(current:string, previous:string){
 /** Recognize a cadence amendment without an object only with a separately
  * validated existing owner matter. An isolated one-shot interval or a
  * request to wait/ask/stop never authorizes persistent work. */
-export function contextualRsiCadence(input:string):{intervalMinutes:number}|undefined{
+export function contextualRsiCadence(input:string,timingOnly=false):{intervalMinutes:number}|undefined{
   const clauses=input.trim().normalize("NFKC").replace(/[。.!！]+$/u,"").split(/[，,；;。！!\r\n]/u).map(s=>s.trim());
   if(!clauses.length||clauses.length>6||clauses.some(s=>!s))return;
   const continued=clauses[0].replace(address,"").trim();
@@ -244,13 +247,31 @@ export function contextualRsiCadence(input:string):{intervalMinutes:number}|unde
   if(!repeatOnly&&!/^(?:(?:这|本)(?:一)?(?:批|轮|项|件|任务|次))?(?:做完|完成|处理完|交付|结束)(?:(?:这|本)(?:一)?(?:批|轮|项|件|任务|次))?(?:后|之后)?\s*(?:(?:不要|别|不用)(?:停(?:下来|着)?|闲着|等我(?:催|指令)?)|(?:继续|接着|持续)(?:找活|工作|跟进|处理新事项)?)$/u.test(continued))return;
   const phraseIndex=repeatOnly?0:1;
   if(!clauses[phraseIndex])return;
-  const interval=/^(?:过(?:上)?|隔(?:上)?|每(?:隔)?)?\s*(半(?:个)?小时|\d{1,4}\s*(?:分钟|小时)|一刻钟|一(?:个)?小时|两(?:个)?小时|[三四五六七八九]十分钟)\s*(?:后|之后|以后)?\s*(?:再|继续|接着|就)?\s*(?:看看|看一看|查看|检查|核查|复查|扫描|找找|寻找|找)\s*(?:一下)?(?:有没有|是否有|有无|新出现的?|新增的?|新的|新)?\s*(?:新的)?\s*(?:要做的(?:事(?:项)?)?|工作|事项|任务|问题|待办|内容|变化|改进(?:点)?|事情|活)(?:就(?:做|处理|核查|跟进))?$/u.exec(clauses[phraseIndex].replace(address,"").trim());
-  if(!interval||!clauses.slice(phraseIndex+1).every(safeQualifier))return;
+  const interval=/^(?:过(?:上)?|隔(?:上)?|每(?:隔)?)?\s*(半(?:个)?小时|\d{1,4}\s*(?:分钟|小时)|一刻钟|一(?:个)?小时|两(?:个)?小时|[三四五六七八九]十分钟)\s*(?:后|之后|以后)?\s*(?:再|继续|接着|就)?\s*(?:看看|看一看|查看|检查|核查|复查|复扫|扫描|找找|寻找|找)\s*(?:一下)?(?:有没有|是否有|有无|新出现的?|新增的?|新的|新)?\s*(?:新的)?\s*(?:要做的(?:事(?:项)?)?|工作|事项|任务|问题|待办|内容|变化|改进(?:点)?|事情|活)(?:就(?:做|处理|核查|跟进))?$/u.exec(clauses[phraseIndex].replace(address,"").trim());
+  if(!interval||timingOnly&&(clauses.length!==phraseIndex+1||/就(?:做|处理|核查|跟进)$/u.test(clauses[phraseIndex]))||!clauses.slice(phraseIndex+1).every(safeQualifier))return;
   const phrase=interval[1].replace(/\s+/gu,"");
   const han:Record<string,number>={三:3,四:4,五:5,六:6,七:7,八:8,九:9};
   const minutes=phrase.startsWith("半")?30:phrase==="一刻钟"?15:phrase.startsWith("一")?60:phrase.startsWith("两")?120:
     /^[三四五六七八九]十分钟$/u.test(phrase)?han[phrase[0]]*10:parseInt(phrase,10)*(phrase.endsWith("小时")?60:1);
   return Number.isSafeInteger(minutes)&&minutes>=MIN_SCHEDULE_INTERVAL_MINUTES&&minutes<=MAX_SCHEDULE_INTERVAL_MINUTES?{intervalMinutes:minutes}:undefined;
+}
+/** A timing-only amendment consumes the whole utterance. Never drop a new
+ * constraint or target merely because an interval was present. */
+export function cleanRsiCadenceSource(source:Message,owner:string){
+  return !!source.seq&&source.role==="user"&&source.actorId===owner&&!source.group&&!source.quote&&!source.newTask&&!source.newSession&&
+    !source.notice&&!source.runtime&&!source.backgroundReceipt&&!source.chatClientId&&!source.taskInput&&!source.taskRefUnavailable&&
+    !source.files?.length&&!source.images?.length&&(!source.taskRefs?.length||!!source.matterReply&&source.taskRefs.length===1&&
+      source.taskRefs[0].id===source.matterReply.anchorTaskId&&!source.taskRefs[0].intent);
+}
+export function rsiCadenceChange(input:string):{intervalMinutes:number;explicitChange:boolean}|undefined{
+  if(input.length>8000)return;
+  const text=input.trim().normalize("NFKC").replace(/[。.!！]+$/u,"").replace(address,"").trim();
+  const unit="(\\d{1,4}\\s*(?:分钟|小时)|半(?:个)?小时|一刻钟|一(?:个)?小时|两(?:个)?小时|[三四五六七八九]十分钟)";
+  const explicit=new RegExp("^(?:(?:把|将)\\s*)?(?:(?:(?:复扫|复查|检查|核查|巡查|跟进|持续工作)(?:的)?(?:周期|频率|间隔)?|周期|频率|间隔)\\s*)?(?:调整为|改为|改成|设为|设置为|换成|变成)\\s*"+unit+"(?:一次)?$","u").exec(text);
+  const every=new RegExp("^每(?:隔)?\\s*"+unit+"\\s*(?:再)?(?:复扫|复查|检查|核查|巡查|跟进)(?:一次)?$","u").exec(text);
+  const direct=explicit||every;
+  const cadence=direct?contextualRsiCadence("每隔"+direct[1]+"复扫新增事项",true):contextualRsiCadence(input,true);
+  return cadence&&{...cadence,explicitChange:!!direct};
 }
 export function rsiDirection(input: string) {
   return !!humanDirection(input);
