@@ -2695,6 +2695,11 @@ export class Employee {
   private async saveTaskRows(s: EmployeeProfile) {
     for(const task of ((s as EmployeeState).tasks||[])) if(task.pendingDeliveryReview)await this.retireLegacyDeliveryJob(task,s.ownerId);
     const { moved, removed } = await saveRows(this.store, this.employeeId, s, (task) => !ended(task.status));
+    for (const plan of [...moved.filter(t => ended(t.status)), ...removed]) {
+      const origin = plan.rsi?.handoff;
+      if (plan.rsi?.kind === "plan" && origin && !origin.releasedVersion)
+        await this.store.remove(this.receiptWaitKind(origin.anchorTaskId), plan.id);
+    }
     for (const task of removed) { await removeDeliveryVersions(this.store, task as Task); await this.store.remove(ADAPTIVE_REVIEW_KIND,task.id); }
     const finished = moved.filter((task) => taskTabsFinished(task.status));
     if (finished.length) this.store.afterCommit(() => { for (const task of finished) this.runtime.taskFinished?.(task.id); });
@@ -2866,7 +2871,10 @@ export class Employee {
             const plan=await this.findTask(task.rsi.planId);if(!plan)return;
             indexed=await indexMatterReport(this.store,this.employeeId,profile.ownerId,task,manifest.id,at,noticeText,{plan,instruction:profile.instruction,recipient,ownerSession:profile.chatSession!,stillCurrent:()=>!this.isStoppingTask(task.id)&&!this.isStoppingTask(plan.id)})===true;
           }else{
-            await indexMatterReport(this.store,this.employeeId,profile.ownerId,task,manifest.id,at,noticeText);
+            const bound = await indexMatterReport(this.store,this.employeeId,profile.ownerId,task,manifest.id,at,noticeText);
+            if (bound && profile.rsiEnabled && !profile.sleeping && task.status === "done" &&
+                message.deliveryQuality !== "partial" && manifest.status !== "host_partial")
+              await this.wakePublishedHandoffs(task, manifest.id, profile);
             indexed=true;
           }
         }}) },
@@ -9985,6 +9993,31 @@ export class Employee {
       !await currentMatterReply(this.store,this.employeeId,s.ownerId,s.ownerId,session,plan.rsi.handoff))return;
     return plan;
   }
+  private receiptWaitKind(anchor: string) { return "rsi-handoff-wait:" + this.employeeId + ":" + anchor; }
+  /** The final-publication transaction only advances a deadline. Neither a
+   * notification nor its index grants authority or launches an execution. */
+  private async wakePublishedHandoffs(anchor: Task, version: string, profile: EmployeeProfile) {
+    const kind = this.receiptWaitKind(anchor.id);
+    const waiting = await this.store.objects<{plan:string;proof:string}>(kind);
+    if (!waiting.length || !profile.ownerId || !await this.activeSchedulerOwner(profile.ownerId)) return;
+    const current = await this.findTask(anchor.id);
+    if (!current || current.workSession !== anchor.workSession || current.matterId !== anchor.matterId || current.deliveryQuality === "partial" ||
+        current.deliveryVersions?.at(-1)?.status === "host_partial" ||
+        !await publishedHistoryVersionCurrent(this.store,this.employeeId,current,version)) return;
+    for (const wait of waiting) {
+      const plan = await this.findTask(wait.plan), origin = plan?.rsi?.handoff;
+      if (plan && origin && origin.anchorTaskId === current.id && origin.matterId === current.matterId &&
+          origin.proof === wait.proof && !origin.releasedVersion && plan.status === "deferred" &&
+          currentRsiPlan(plan,plan,profile.ownerId,profile.instruction) && !this.isStoppingTask(plan.id) &&
+          !this.isStoppingTask(current.id) && await this.rsiOriginAllowed(plan,profile.ownerId)) {
+        await this.updateTask(plan.id, row => {
+          const now = Date.now();
+          if (row.schedule && row.schedule.dueAt > now) row.nextCheckAt = row.schedule.dueAt = now;
+        }, {notify:false,schedule:true});
+      }
+      await this.store.remove(kind,wait.plan);
+    }
+  }
   /** Fail closed on removed/reassigned/aborted predecessors. No scan runs
    * before the exact original work has a genuine final saved version. */
   private async pendingRsiHandoff(plan:Task,owner:string,now:number){
@@ -10001,6 +10034,9 @@ export class Employee {
     const source=await modelHistoryMessage(this.store,origin.session,origin.sourceSeq);
     if(source?.actorId!==owner||source.role!=="user"||!cadenceAmends(plan.text,source.text||""))return "closed";
     if(!ended(prior.task.status)){
+      // Register interest only when the real scheduler has actually had to
+      // wait. Durable and scoped; no polling scan of unrelated plans.
+      await this.store.save(this.receiptWaitKind(prior.task.id),plan.id,{plan:plan.id,proof:origin.proof});
       plan.nextCheckAt=plan.schedule!.dueAt=now+60_000;
       delete plan.schedule!.queuedFire;return "wait";
     }
@@ -10008,6 +10044,7 @@ export class Employee {
     const final=prior.task.deliveryVersions?.at(-1);
     if(!final||final.status==="host_partial"||!await publishedHistoryVersionCurrent(this.store,this.employeeId,prior.task,final.id))return "closed";
     await this.store.save("rsi-handoff-released",plan.id,{version:final.id,proof:origin.proof});
+    await this.store.remove(this.receiptWaitKind(prior.task.id),plan.id);
     origin.releasedVersion=final.id;return "ready";
   }
   /** The scope is always the owner's original input, never a tool-generated instruction. */
