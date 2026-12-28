@@ -12,6 +12,7 @@ import * as filesystem from "node:fs/promises";
 import { extname, posix, win32 } from "node:path";
 import { botWorkspaceFromChain, type CloudRuntime } from "./cloud";
 import { extractOutline, runGlob, runGrep, type OutlineItem } from "./code-search";
+import { parseExplicitDefinitionNames, proveExplicitDefinitions, type ExactDefinition } from "./polaris-exact-multi";
 import { sceneModels, type Config, type Model } from "./config";
 import type { Engine } from "./engine";
 import { localRead, type Agent, type LocalAgents } from "./local-agent";
@@ -1088,6 +1089,15 @@ export function formatPolarisText(res: {
   return parts.join("\n\n");
 }
 
+/** Do not enter ordinary selection while an already-started strict peer
+ * search or filesystem operation can still finish. Never affect ordinary
+ * search batches. The existing lifetime/deadline governs native scans. */
+async function settleExact<T extends readonly unknown[]>(promises: { [K in keyof T]: Promise<T[K]> }): Promise<T> {
+  const results = await Promise.allSettled(promises);
+  for (const r of results) if (r.status === "rejected") throw r.reason;
+  return results.map(r => (r as PromiseFulfilledResult<unknown>).value) as unknown as T;
+}
+
 export async function runPolaris(opts: {
   engine: Engine;
   config: Config;
@@ -1272,6 +1282,91 @@ export async function runPolaris(opts: {
   const commitRevs = extractCommitRevs(task);
   const directSymbolName = !commitRevs.length ? parseExactDefinitionName(task) : undefined;
   let directSelection: SelectionItem | undefined;
+  let directAssembly: Awaited<ReturnType<typeof assembleSelections>> | undefined;
+  // Same bounded search domain; one native union scan, at most the existing
+  // 80 hits / 24 source files / 800ms, never a separate probe per name.
+  const explicitNames = !commitRevs.length && !wantTests && !opts.local ? parseExplicitDefinitionNames(task) : undefined;
+  if (explicitNames) {
+    const deadline = Date.now()+800, pathLib=windows?win32:posix;
+    try {
+      const signal=AbortSignal.any([opts.signal,AbortSignal.timeout(800)]);
+      const glob="!**/*.{test,spec}.*";
+      const [g,catalog]=await settleExact([
+        runGrep({cwd:opts.cwd,path:root,pattern:`\\b(?:${explicitNames.join("|")})\\b|\\\\u`,
+          regex:true,glob,maxResults:80,signal,cloud:opts.cloud,requireCompleteNative:true}),
+        // Same ordinary catalog cap (220), shared deadline. A native search
+        // skips oversized sources; do not treat a subset as proof of uniqueness.
+        runGlob({cwd:opts.cwd,path:root,pattern:glob,maxResults:220,signal,cloud:opts.cloud,requireCompleteNative:true}),
+      ]);
+      signal.throwIfAborted();
+      assert(g.nativeSearches===catalog.files.length,"Exact native search did not cover the admitted catalog");
+      const matched=new Map<string,{abs:string;file:string}>();
+      for(const m of g.matches){
+        const rel=relDisplay(m.path);
+        if(!isCodeFile(rel)||isTestOrFixturePath(rel)||isAnchorNoisePath(rel))continue;
+        const abs=resolveUnderRoot(root,m.path,windows);
+        assert(abs,"Exact lookup outside search root");
+        matched.set(normKey(abs),{abs,file:rel});
+      }
+      assert(matched.size>0&&matched.size<=24&&Date.now()<deadline,"Exact lookup hit budget");
+      const fs=opts.cloud?.fs||filesystem, realRoot=await fs.realpath(root);
+      signal.throwIfAborted();
+      const admitted=await settleExact([...matched.values()].map(async f=>{
+        const [info,real]=await settleExact([fs.lstat(f.abs),fs.realpath(f.abs)]);
+        const expected=pathLib.resolve(realRoot,f.file);
+        assert(info.isFile()&&!info.isSymbolicLink()&&normKey(real)===normKey(expected)&&
+          !!resolveUnderRoot(realRoot,real,windows),"Exact lookup source identity is uncertain");
+        return {...f,info};
+      }));
+      // Bound actual aggregate source bytes before reads, including matching
+      // call sites that may contain a shadow. No giant preflight source reads.
+      assert(admitted.reduce((n,f)=>n+f.info.size,0)<=1024*1024&&Date.now()<deadline,"Exact lookup source budget");
+      signal.throwIfAborted();
+      const verified=await settleExact(admitted.map(async f=>{
+        const data=await fs.readFile(f.abs);
+        signal.throwIfAborted();
+        const live=await fs.lstat(f.abs);
+        assert(live.isFile()&&!live.isSymbolicLink()&&live.size===f.info.size&&data.length===f.info.size&&
+          live.mtimeMs===f.info.mtimeMs&&!data.includes(0),"Exact lookup source changed or is incomplete");
+        const text=new TextDecoder("utf-8",{fatal:true}).decode(data);
+        // An ordinary fallback can reuse the already authorized, fresh bytes.
+        fileCache.set(f.abs,text);
+        return {abs:f.abs,file:f.file,text};
+      }));
+      signal.throwIfAborted();
+      const exact=proveExplicitDefinitions(explicitNames,verified,catalog.files.map(relDisplay));
+      if(exact&&Date.now()<deadline){
+        const selected=verified.filter(f=>exact.some(x=>x.abs===f.abs));
+        const maxPath=Math.max(...selected.map(f=>Buffer.byteLength(f.abs)));
+        // Strong upper bound across every line of selected files and possible
+        // merged primary/helper headers. No direct multi lookup that could
+        // omit a requested definition under the existing delivery budget.
+        const allBytes=selected.reduce((sum,f)=>{
+          const lines=f.text.split(/\r?\n/);
+          return sum+formattedRangeBytes(lines,1,lines.length);
+        },0);
+        const headers=(exact.length+(compact?MAX_COMPACT_HELPERS:selected.length*MAX_ONE_HOP_HELPERS))*(maxPath+120);
+        const compactMap=compact?selected.length*(maxPath+180):0;
+        const budget=compact?COMPACT_DELIVERY_MAX_BYTES-COMPACT_STATS_RESERVE_BYTES-Buffer.byteLength(COMPACT_OMITTED_FOOTER):MAX_ASSEMBLED_BYTES;
+        if(allBytes+headers+compactMap<=budget) {
+          addSelections(exact.map(x=>({file:x.file,
+            start:expandLeadingComments(verified.find(f=>f.abs===x.abs)!.text.split(/\r?\n/),x.start),end:x.end})));
+          // Use the real one-hop/compact assembler exactly once, not a
+          // byte estimate as a completeness verdict. Any mismatch discards
+          // the entire direct selection before the ordinary model sees it.
+          const assembly=await assembleSelections("",exact);
+          signal.throwIfAborted();
+          directAssembly=assembly;
+        }
+      }
+    }catch{
+      selections.clear();
+      directAssembly=undefined;
+      opts.signal.throwIfAborted();
+      // Any uncertain source, native completeness, scope or budget returns
+      // the full unmodified task to the existing model-selection path.
+    }
+  }
   if (directSymbolName) {
     const deadline = Date.now() + 800;
     try {
@@ -1342,7 +1437,7 @@ export async function runPolaris(opts: {
 
   if (directSelection) {
     addSelections([directSelection]);
-  } else {
+  } else if (!directAssembly) {
     // Seed turn 0 in parallel: root file catalog + mentioned Git commits + exact-anchor preflight grep.
     const preflightAnchors = extractPreflightAnchors(task);
     const [initialGlob, commitBriefs, preflightHits] = await Promise.all([
@@ -1844,233 +1939,7 @@ export async function runPolaris(opts: {
 
   const finalBrief = compact ? truncateBriefOnBoundary(brief, COMPACT_BRIEF_MAX_BYTES) : brief;
 
-  // Assemble fresh (not-yet-read) files first so already-read background files never crowd out new targets.
-  const orderedSelections = [...selections.entries()].sort(([a], [b]) => {
-    const da = deprioritized.has(normKey(a)) ? 1 : 0;
-    const db = deprioritized.has(normKey(b)) ? 1 : 0;
-    return da - db;
-  });
-
-  // Resolve primary ranges and compact 1-hop same-file helpers (both symbol-seeded and range-seeded).
-  type PreparedFile = {
-    absPath: string;
-    rel: string;
-    lines: string[];
-    primaryRanges: Array<[number, number]>;
-    explicitRanges: Array<[number, number]>;
-    helperRanges: Array<[number, number]>;
-  };
-  const prepared: PreparedFile[] = [];
-
-  for (const [absPath, sel] of orderedSelections) {
-    const rel = relDisplay(absPath);
-    if (compact && !wantTests && isTestOrFixturePath(rel)) continue;
-    const text = await readTextFile(absPath);
-    if (text == null) continue;
-    const lines = text.split(/\r?\n/);
-    const totalLines = lines.length;
-    const rawRanges: Array<[number, number]> = [];
-    const explicitRanges: Array<[number, number]> = [];
-    const primaryIndices = new Set<number>();
-    const seedSnippets: string[] = [];
-    let outline: OutlineItem[] | undefined;
-
-    const getOutline = () => (outline ??= extractOutline(text, absPath, 300));
-    const symbolRange = (idx: number, cap = 160): [number, number] => {
-      const items = getOutline();
-      const startLine = expandLeadingComments(lines, items[idx].line);
-      const endEstimate = estimateSymbolEndLine(lines, items[idx].line, items[idx + 1]?.line);
-      const endLine = Math.min(totalLines, Math.min(endEstimate, startLine + cap));
-      return [startLine, Math.max(startLine, endLine)];
-    };
-
-    if (sel.full || (sel.ranges.length === 0 && sel.symbols.size === 0)) {
-      const cap = !compact && totalLines > MAX_SMALL_FILE_FULL_LINES ? OVERSIZED_FULL_PREVIEW_LINES : totalLines;
-      rawRanges.push([1, Math.min(totalLines, cap)]);
-    } else {
-      for (const [a, b] of sel.ranges) {
-        const lo = Math.max(1, Math.min(totalLines, a));
-        const hi = Math.max(lo, Math.min(totalLines, b));
-        rawRanges.push([lo, hi]);
-      }
-      for (const [a, b] of sel.explicitRanges) {
-        const lo = Math.max(1, Math.min(totalLines, a));
-        const hi = Math.max(lo, Math.min(totalLines, b));
-        explicitRanges.push([lo, hi]);
-      }
-      if (sel.symbols.size > 0) {
-        const items = getOutline();
-        for (const sym of sel.symbols) {
-          const shortName = sym.split(/[.:]/).pop() || sym;
-          const idx = items.findIndex((o) => o.name === sym || o.name === shortName || o.signature.includes(sym));
-          if (idx >= 0) {
-            primaryIndices.add(idx);
-            const [lo, hi] = symbolRange(idx);
-            rawRanges.push([lo, hi]);
-            seedSnippets.push(lines.slice(lo - 1, hi).join("\n"));
-          } else {
-            const hitLine = lines.findIndex((l) => l.includes(shortName));
-            if (hitLine >= 0) {
-              const lo = Math.max(1, hitLine - 2);
-              const hi = Math.min(totalLines, hitLine + 45);
-              rawRanges.push([lo, hi]);
-              seedSnippets.push(lines.slice(lo - 1, hi).join("\n"));
-            }
-          }
-        }
-      }
-    }
-
-    const primaryMerged = mergeRanges(rawRanges);
-    if (!primaryMerged.length) continue;
-
-    // Range-seeded 1-hop dependencies: only scan the selected body slice so narrow ranges don't pull unrelated helpers.
-    if (sel.ranges.length > 0 && !sel.full) {
-      for (const [lo, hi] of primaryMerged) {
-        seedSnippets.push(lines.slice(lo - 1, hi).join("\n"));
-      }
-    }
-
-    const helperRaw: Array<[number, number]> = [];
-    if (seedSnippets.length > 0) {
-      const items = getOutline();
-      const combined = seedSnippets.join("\n");
-      const helperCap = compact ? MAX_COMPACT_HELPERS : MAX_ONE_HOP_HELPERS;
-      let expanded = 0;
-      for (let i = 0; i < items.length && expanded < helperCap; i++) {
-        if (primaryIndices.has(i)) continue;
-        const candidate = items[i];
-        if (!candidate.name || candidate.name.length < 3) continue;
-        const [lo, hi] = symbolRange(i, MAX_ONE_HOP_HELPER_LINES);
-        if (hi - lo + 1 > MAX_ONE_HOP_HELPER_LINES) continue;
-        if (primaryMerged.some(([a, b]) => a <= candidate.line && b >= hi)) continue;
-        const refRe = new RegExp(`\\b${candidate.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
-        if (!refRe.test(combined)) continue;
-        helperRaw.push([lo, hi]);
-        expanded++;
-      }
-    }
-
-    prepared.push({
-      absPath,
-      rel,
-      lines,
-      primaryRanges: primaryMerged,
-      explicitRanges,
-      helperRanges: mergeRanges(helperRaw),
-    });
-  }
-
-  const assembledFiles: string[] = [];
-  const sections: string[] = [];
-  let blockCount = 0;
-  let truncated = false;
-
-  if (compact) {
-    const briefBytes = finalBrief ? Buffer.byteLength(`## 检索结论\n${finalBrief}\n\n`, "utf8") : 0;
-    const inlineBudget = Math.max(
-      512,
-      COMPACT_DELIVERY_MAX_BYTES - briefBytes - COMPACT_STATS_RESERVE_BYTES - Buffer.byteLength(COMPACT_OMITTED_FOOTER, "utf8"),
-    );
-
-    // Compact source map header (always shown first so unexpanded lines remain actionable).
-    const mapLines: string[] = ["## 源码地图"];
-    for (const pf of prepared) {
-      const allRanges = mergeRanges([...pf.primaryRanges, ...pf.helperRanges]);
-      mapLines.push(`- ${pf.rel}: ${allRanges.map(([a, b]) => `${a}-${b}`).join(", ")}`);
-    }
-    let outText = prepared.length ? mapLines.join("\n") + "\n" : "";
-
-    // Prioritize first range of each primary file before secondary ranges and compact 1-hop helpers.
-    type CompactBlock = { priority: number; pf: PreparedFile; start: number; end: number };
-    const blocks: CompactBlock[] = [];
-    for (const pf of prepared) {
-      pf.primaryRanges.forEach(([s, e], idx) => blocks.push({ priority: idx, pf, start: s, end: e }));
-    }
-    const helperBlocks: CompactBlock[] = [];
-    for (const pf of prepared) {
-      for (const [s, e] of pf.helperRanges) {
-        helperBlocks.push({ priority: 100 + (e - s), pf, start: s, end: e });
-      }
-    }
-    helperBlocks.sort((a, b) => a.priority - b.priority);
-    blocks.push(...helperBlocks.slice(0, MAX_COMPACT_HELPERS));
-    blocks.sort((a, b) => a.priority - b.priority);
-
-    const focus = new CompactFocus(task);
-    const blockBytes = (b: CompactBlock) =>
-      formattedRangeBytes(b.pf.lines, b.start, b.end) + Buffer.byteLength(`\n## ${b.pf.absPath}:${b.start}-${b.end}\n`, "utf8");
-    let demand = blocks.reduce((acc, b) => acc + blockBytes(b), 0);
-    let remaining = blocks.length;
-    let anyOmitted = false;
-    const includedFiles = new Set<string>();
-
-    for (const b of blocks) {
-      const usedBytes = Buffer.byteLength(outText, "utf8");
-      const available = Math.max(0, inlineBudget - usedBytes);
-      const size = blockBytes(b);
-      const budget = demand <= available ? size : Math.floor(available / Math.min(remaining, 3));
-      demand -= size;
-      remaining--;
-      if (budget < 48) {
-        anyOmitted = true;
-        continue;
-      }
-      const headerSize = Buffer.byteLength(`\n## ${b.pf.absPath}:${b.start}-${b.end}\n`, "utf8");
-      const windows = focus.windows(b.pf.lines, b.start, b.end, Math.max(0, budget - headerSize), b.pf.explicitRanges);
-      let left = windows.length;
-      let spare = budget;
-      let shown = 0;
-      for (const win of windows) {
-        const res = writeCompactWindow(b.pf.absPath, b.pf.lines, win, Math.floor(spare / left));
-        if (res.shownLines > 0) {
-          outText += res.chunk;
-          blockCount++;
-          shown += res.shownLines;
-          spare -= Buffer.byteLength(res.chunk, "utf8");
-          includedFiles.add(b.pf.absPath);
-        }
-        left--;
-      }
-      if (shown < b.end - b.start + 1) anyOmitted = true;
-    }
-
-    if (anyOmitted) {
-      outText += COMPACT_OMITTED_FOOTER;
-      truncated = true;
-    }
-    for (const pf of prepared) {
-      if (includedFiles.has(pf.absPath)) assembledFiles.push(pf.absPath);
-    }
-    if (outText.trim()) sections.push(outText.trim());
-  } else {
-    let bytes = 0;
-    for (const pf of prepared) {
-      if (truncated) break;
-      const merged = mergeRanges([...pf.primaryRanges, ...pf.helperRanges]);
-      const fileChunks: string[] = [];
-      for (const [lo, hi] of merged) {
-        const header = `=== ${pf.absPath} (lines ${lo}-${hi} / ${pf.lines.length}) ===`;
-        const body = pf.lines
-          .slice(lo - 1, hi)
-          .map((l, idx) => `${lo + idx}|${l}`)
-          .join("\n");
-        const block = `${header}\n${body}`;
-        const size = Buffer.byteLength(block, "utf8") + 2;
-        if (bytes + size > MAX_ASSEMBLED_BYTES && sections.length > 0) {
-          truncated = true;
-          break;
-        }
-        fileChunks.push(block);
-        blockCount++;
-        bytes += size;
-      }
-      if (fileChunks.length) {
-        assembledFiles.push(pf.absPath);
-        sections.push(fileChunks.join("\n\n"));
-      }
-    }
-  }
+  const { assembledFiles, sections, blockCount, truncated } = directAssembly ?? await assembleSelections(finalBrief);
 
   const elapsedMs = Date.now() - startedAt;
   const localMs = Math.max(0, elapsedMs - modelMs);
@@ -2090,4 +1959,272 @@ export async function runPolaris(opts: {
     content: sections.join("\n\n"),
     ...(assembledFiles.length === 0 ? { catalogPreview: initialGlobFiles.slice(0, 40) } : {}),
   };
+
+  async function assembleSelections(finalBrief: string, exact?: readonly ExactDefinition[]) {
+    // Assemble fresh (not-yet-read) files first so already-read background files never crowd out new targets.
+    const orderedSelections = [...selections.entries()].sort(([a], [b]) => {
+      const da = deprioritized.has(normKey(a)) ? 1 : 0;
+      const db = deprioritized.has(normKey(b)) ? 1 : 0;
+      return da - db;
+    });
+
+    // Resolve primary ranges and compact 1-hop same-file helpers (both symbol-seeded and range-seeded).
+    type PreparedFile = {
+      absPath: string;
+      rel: string;
+      lines: string[];
+      primaryRanges: Array<[number, number]>;
+      explicitRanges: Array<[number, number]>;
+      helperRanges: Array<[number, number]>;
+    };
+    const prepared: PreparedFile[] = [];
+
+    for (const [absPath, sel] of orderedSelections) {
+      const rel = relDisplay(absPath);
+      if (compact && !wantTests && isTestOrFixturePath(rel)) continue;
+      const text = await readTextFile(absPath);
+      if (text == null) continue;
+      const lines = text.split(/\r?\n/);
+      const totalLines = lines.length;
+      const rawRanges: Array<[number, number]> = [];
+      const explicitRanges: Array<[number, number]> = [];
+      const primaryIndices = new Set<number>();
+      const seedSnippets: string[] = [];
+      let outline: OutlineItem[] | undefined;
+
+      const getOutline = () => (outline ??= extractOutline(text, absPath, 300));
+      if (exact) {
+        const items=getOutline();
+        for (const d of exact.filter(d=>d.abs===absPath)) {
+          const idx=items.findIndex(o=>o.name===d.name&&o.line===d.start&&o.kind==="fn");
+          assert(idx>=0,"Exact primary no longer matches the source outline");
+          primaryIndices.add(idx);
+        }
+      }
+      const symbolRange = (idx: number, cap = 160): [number, number] => {
+        const items = getOutline();
+        const startLine = expandLeadingComments(lines, items[idx].line);
+        const endEstimate = estimateSymbolEndLine(lines, items[idx].line, items[idx + 1]?.line);
+        const endLine = Math.min(totalLines, Math.min(endEstimate, startLine + cap));
+        return [startLine, Math.max(startLine, endLine)];
+      };
+
+      if (sel.full || (sel.ranges.length === 0 && sel.symbols.size === 0)) {
+        const cap = !compact && totalLines > MAX_SMALL_FILE_FULL_LINES ? OVERSIZED_FULL_PREVIEW_LINES : totalLines;
+        rawRanges.push([1, Math.min(totalLines, cap)]);
+      } else {
+        for (const [a, b] of sel.ranges) {
+          const lo = Math.max(1, Math.min(totalLines, a));
+          const hi = Math.max(lo, Math.min(totalLines, b));
+          rawRanges.push([lo, hi]);
+        }
+        for (const [a, b] of sel.explicitRanges) {
+          const lo = Math.max(1, Math.min(totalLines, a));
+          const hi = Math.max(lo, Math.min(totalLines, b));
+          explicitRanges.push([lo, hi]);
+        }
+        if (sel.symbols.size > 0) {
+          const items = getOutline();
+          for (const sym of sel.symbols) {
+            const shortName = sym.split(/[.:]/).pop() || sym;
+            const idx = items.findIndex((o) => o.name === sym || o.name === shortName || o.signature.includes(sym));
+            if (idx >= 0) {
+              primaryIndices.add(idx);
+              const [lo, hi] = symbolRange(idx);
+              rawRanges.push([lo, hi]);
+              seedSnippets.push(lines.slice(lo - 1, hi).join("\n"));
+            } else {
+              const hitLine = lines.findIndex((l) => l.includes(shortName));
+              if (hitLine >= 0) {
+                const lo = Math.max(1, hitLine - 2);
+                const hi = Math.min(totalLines, hitLine + 45);
+                rawRanges.push([lo, hi]);
+                seedSnippets.push(lines.slice(lo - 1, hi).join("\n"));
+              }
+            }
+          }
+        }
+      }
+
+      const primaryMerged = mergeRanges(rawRanges);
+      if (!primaryMerged.length) continue;
+
+      // Range-seeded 1-hop dependencies: only scan the selected body slice so narrow ranges don't pull unrelated helpers.
+      if (sel.ranges.length > 0 && !sel.full) {
+        for (const [lo, hi] of primaryMerged) {
+          seedSnippets.push(lines.slice(lo - 1, hi).join("\n"));
+        }
+      }
+
+      const helperRaw: Array<[number, number]> = [];
+      if (seedSnippets.length > 0) {
+        const items = getOutline();
+        const combined = seedSnippets.join("\n");
+        const helperCap = compact ? MAX_COMPACT_HELPERS : MAX_ONE_HOP_HELPERS;
+        let expanded = 0;
+        for (let i = 0; i < items.length && expanded < helperCap; i++) {
+          if (primaryIndices.has(i)) continue;
+          const candidate = items[i];
+          if (!candidate.name || candidate.name.length < 3) continue;
+          const [lo, hi] = symbolRange(i, MAX_ONE_HOP_HELPER_LINES);
+          if (hi - lo + 1 > MAX_ONE_HOP_HELPER_LINES) continue;
+          if (primaryMerged.some(([a, b]) => a <= candidate.line && b >= hi)) continue;
+          const refRe = new RegExp(`\\b${candidate.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+          if (!refRe.test(combined)) continue;
+          helperRaw.push([lo, hi]);
+          expanded++;
+        }
+      }
+
+      const helperRanges=mergeRanges(helperRaw);
+      if(exact)assert(helperRanges.every(([lo,hi])=>primaryMerged.every(([a,b])=>hi<a||lo>b)),
+        "Exact helper overlaps a primary selection");
+      prepared.push({
+        absPath,
+        rel,
+        lines,
+        primaryRanges: primaryMerged,
+        explicitRanges,
+        helperRanges,
+      });
+    }
+
+    if (exact) assert(exact.every(d=>prepared.some(p=>p.absPath===d.abs&&
+      p.primaryRanges.some(([lo,hi])=>lo<=d.start&&hi>=d.end))),
+      "Exact source primary ranges are incomplete");
+
+    const assembledFiles: string[] = [];
+    const sections: string[] = [];
+    let blockCount = 0;
+    let truncated = false;
+
+    if (compact) {
+      const briefBytes = finalBrief ? Buffer.byteLength(`## 检索结论\n${finalBrief}\n\n`, "utf8") : 0;
+      const inlineBudget = Math.max(
+        512,
+        COMPACT_DELIVERY_MAX_BYTES - briefBytes - COMPACT_STATS_RESERVE_BYTES - Buffer.byteLength(COMPACT_OMITTED_FOOTER, "utf8"),
+      );
+
+      // Compact source map header (always shown first so unexpanded lines remain actionable).
+      const mapLines: string[] = ["## 源码地图"];
+      for (const pf of prepared) {
+        const allRanges = mergeRanges([...pf.primaryRanges, ...pf.helperRanges]);
+        mapLines.push(`- ${pf.rel}: ${allRanges.map(([a, b]) => `${a}-${b}`).join(", ")}`);
+      }
+      let outText = prepared.length ? mapLines.join("\n") + "\n" : "";
+
+      // Prioritize first range of each primary file before secondary ranges and compact 1-hop helpers.
+      type CompactBlock = { priority: number; pf: PreparedFile; start: number; end: number };
+      const blocks: CompactBlock[] = [];
+      for (const pf of prepared) {
+        pf.primaryRanges.forEach(([s, e], idx) => blocks.push({ priority: idx, pf, start: s, end: e }));
+      }
+      const helperBlocks: CompactBlock[] = [];
+      for (const pf of prepared) {
+        for (const [s, e] of pf.helperRanges) {
+          helperBlocks.push({ priority: 100 + (e - s), pf, start: s, end: e });
+        }
+      }
+      helperBlocks.sort((a, b) => a.priority - b.priority);
+      blocks.push(...helperBlocks.slice(0, MAX_COMPACT_HELPERS));
+      blocks.sort((a, b) => a.priority - b.priority);
+
+      const focus = new CompactFocus(task);
+      const blockBytes = (b: CompactBlock) =>
+        formattedRangeBytes(b.pf.lines, b.start, b.end) + Buffer.byteLength(`\n## ${b.pf.absPath}:${b.start}-${b.end}\n`, "utf8");
+      let demand = blocks.reduce((acc, b) => acc + blockBytes(b), 0);
+      // The exact path may not enter compact focus/window shortening. This
+      // includes the real merged helper extents, headers and map, not guesses.
+      if(exact)assert(demand+Buffer.byteLength(outText,"utf8")<=inlineBudget,
+        "Exact compact assembly would omit source");
+      let remaining = blocks.length;
+      let anyOmitted = false;
+      const includedFiles = new Set<string>();
+
+      for (const b of blocks) {
+        const usedBytes = Buffer.byteLength(outText, "utf8");
+        const available = Math.max(0, inlineBudget - usedBytes);
+        const size = blockBytes(b);
+        const budget = demand <= available ? size : Math.floor(available / Math.min(remaining, 3));
+        demand -= size;
+        remaining--;
+        if (budget < 48) {
+          anyOmitted = true;
+          continue;
+        }
+        const headerSize = Buffer.byteLength(`\n## ${b.pf.absPath}:${b.start}-${b.end}\n`, "utf8");
+        const windows = focus.windows(b.pf.lines, b.start, b.end, Math.max(0, budget - headerSize), b.pf.explicitRanges);
+        if(exact)assert(windows.length===1&&windows[0][0]===b.start&&windows[0][1]===b.end,
+          "Exact compact assembly cannot shorten a requested block");
+        let left = windows.length;
+        let spare = budget;
+        let shown = 0;
+        for (const win of windows) {
+          const res = writeCompactWindow(b.pf.absPath, b.pf.lines, win, Math.floor(spare / left));
+          if (res.shownLines > 0) {
+            outText += res.chunk;
+            blockCount++;
+            shown += res.shownLines;
+            spare -= Buffer.byteLength(res.chunk, "utf8");
+            includedFiles.add(b.pf.absPath);
+          }
+          left--;
+        }
+        if (shown < b.end - b.start + 1) anyOmitted = true;
+        if(exact)assert(shown===b.end-b.start+1,"Exact compact block is incomplete");
+      }
+
+      if (anyOmitted) {
+        outText += COMPACT_OMITTED_FOOTER;
+        truncated = true;
+      }
+      for (const pf of prepared) {
+        if (includedFiles.has(pf.absPath)) assembledFiles.push(pf.absPath);
+      }
+      if (outText.trim()) sections.push(outText.trim());
+      if(exact)assert(Buffer.byteLength(outText,"utf8")<=inlineBudget,"Exact compact byte limit");
+    } else {
+      let bytes = 0;
+      for (const pf of prepared) {
+        if (truncated) break;
+        const merged = mergeRanges([...pf.primaryRanges, ...pf.helperRanges]);
+        const fileChunks: string[] = [];
+        for (const [lo, hi] of merged) {
+          const header = `=== ${pf.absPath} (lines ${lo}-${hi} / ${pf.lines.length}) ===`;
+          const body = pf.lines
+            .slice(lo - 1, hi)
+            .map((l, idx) => `${lo + idx}|${l}`)
+            .join("\n");
+          const block = `${header}\n${body}`;
+          const size = Buffer.byteLength(block, "utf8") + 2;
+          if (bytes + size > MAX_ASSEMBLED_BYTES && sections.length > 0) {
+            truncated = true;
+            break;
+          }
+          fileChunks.push(block);
+          blockCount++;
+          bytes += size;
+        }
+        if (fileChunks.length) {
+          assembledFiles.push(pf.absPath);
+          sections.push(fileChunks.join("\n\n"));
+        }
+      }
+    }
+    if (exact) {
+      assert(!truncated&&exact.every(d=>assembledFiles.includes(d.abs)),"Exact assembly lost a requested file");
+      // Check the delivered line bytes too (including any compact trimming),
+      // not just membership in the prepared source map or line counts.
+      const delivered=sections.join("\n\n").split("\n");
+      for (const d of exact) {
+        const pf=prepared.find(p=>p.absPath===d.abs)!;
+        const original=pf.lines.slice(d.start-1,d.end).map((l,i)=>`${d.start+i}|${l}`);
+        const n=delivered.findIndex((l,i)=>l===original[0]&&
+          original.every((line,j)=>delivered[i+j]===line)&&
+          delivered.slice(0,i).findLast(line=>line.startsWith("=== ")||line.startsWith("## "))?.startsWith(compact?`## ${d.abs}:`:`=== ${d.abs} (lines `));
+        assert(n>=0,"Exact assembled source bytes are incomplete");
+      }
+    }
+    return { assembledFiles, sections, blockCount, truncated };
+  }
 }
