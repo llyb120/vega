@@ -2,7 +2,7 @@ import { BOT_SHARE, type BotShare } from "./bot-sharing";
 import { createHash } from "node:crypto";
 import type { Task } from "./employee";
 import { ownerHistoryScope, authorizedCheckpointSources, type DeliveryCheckpoint } from "./delivery-checkpoint";
-import { TASK_BRIEF_KIND, type Message, type Store, type TaskInputProjection } from "./store";
+import { TASK_BRIEF_KIND, type Message, type Session, type Store, type TaskInputProjection } from "./store";
 import { id } from "./util";
 
 export const RETIRED_TASK_HISTORY = "retired-task-history";
@@ -15,6 +15,33 @@ export type RetiredTask = {
 type SessionCut = { generation: string; whole?: boolean; sharedThrough?: number; ids: string[]; sources: number[]; retainedSources?: number[]; groupSources?: number[]; omitDerived?: number[]; launches?: Record<number, { remove?: number[]; legacyText?: string }> };
 export function retiredContext(store: Store, session: string) {
   return store.object<SessionCut>(RETIRED_SESSION_CONTEXT, session);
+}
+
+/** Internal only. Exact same-session receipt ids, frame and retirement cut
+ * at one database read instant. No shared cache, write transaction or
+ * expansion through history. Keep this separate from public history readers. */
+export async function currentReceiptSnapshot(store:Store,session:string,seqs:readonly number[]) {
+  const unique=[...new Set(seqs)];
+  if(!unique.length||unique.length>64||unique.some(seq=>!Number.isSafeInteger(seq)||seq<1))return;
+  const data=await store.all(
+    "SELECT 'frame' AS snapshot_kind,0 AS seq,data FROM sessions WHERE id=? "+
+    "UNION ALL SELECT 'cut' AS snapshot_kind,0 AS seq,data FROM objects WHERE kind=? AND id=? "+
+    "UNION ALL SELECT 'receipt' AS snapshot_kind,seq,data FROM messages WHERE session=? AND seq IN ("+
+      unique.map(()=>"?").join(",")+")",
+    session,RETIRED_SESSION_CONTEXT,session,session,...unique);
+  let source:Session|undefined,cut:SessionCut|undefined;
+  const rows=new Map<number,Message>();
+  for(const r of data){
+    if(r.snapshot_kind==="frame"){if(source)return;source=JSON.parse(r.data);}
+    else if(r.snapshot_kind==="cut"){if(cut)return;cut=JSON.parse(r.data);}
+    else if(r.snapshot_kind==="receipt"){
+      const seq=Number(r.seq);
+      if(rows.has(seq))return;
+      rows.set(seq,{...JSON.parse(r.data),seq});
+    }else return;
+  }
+  if(!source||source.id!==session||rows.size!==unique.length)return;
+  return {source,cut,rows};
 }
 export function deliveryOwnerBinding(token: string | undefined) {
   return createHash("sha256").update(JSON.stringify(["vega-delivery-owner", token ?? null])).digest("hex");

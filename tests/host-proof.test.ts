@@ -633,19 +633,21 @@ test("freeze and project only complete report statements, including previous sig
   } finally {await store.close();}
 });
 
-test("live proofs bind each call and receipt in one fresh database read",async()=>{
+test("live proof batch reads the exact author and receipt rows of one source at one database instant",async()=>{
   const store=await Store.open(":memory:");
   try {
     const {root,task}=await fixture(store);
     const records=await Promise.all(["north","south","east","west"].map((text,i)=>record(store,root,text,"call-"+i)));
     const proof=await build(store,root,task,records.map(x=>x.proof));assert.ok(proof);
-    const point=store.message.bind(store), bySeqs=store.messagesBySeqs.bind(store);
-    let singles=0;const pairs:number[][]=[];
-    store.message=async(...args)=>{singles++;return point(...args);};
-    store.messagesBySeqs=async(s,seqs)=>{pairs.push([...seqs]);return bySeqs(s,seqs);};
+    const all=store.all.bind(store),snapshots:unknown[][]=[];
+    store.all=(sql,...params)=>{
+      if(sql.includes("FROM messages WHERE session=? AND seq IN ("))snapshots.push(params);
+      return all(sql,...params);
+    };
     assert.equal(await hostProofCurrent(store,proof,task,new Redactor(),signal),true);
-    assert.equal(singles+pairs.length,4,"one current pair read per bound receipt");
-    assert.deepEqual(pairs.map(x=>[...x].sort((a,b)=>a-b)),proof.sources.map(b=>[b.authorSeq,b.seq]));
+    assert.equal(snapshots.length,1,"one bounded fresh snapshot for all four exact source bindings");
+    assert.deepEqual(snapshots[0]!.filter(v=>typeof v==="number").sort((a,b)=>Number(a)-Number(b)),
+      proof.sources.flatMap(b=>[b.authorSeq,b.seq]).sort((a,b)=>Number(a)-Number(b)));
     await store.run("DELETE FROM messages WHERE session=? AND seq=?",root.id,proof.sources[1]!.authorSeq!);
     assert.equal(await hostProofCurrent(store,proof,task,new Redactor(),signal),false);
   } finally { await store.close(); }
@@ -655,12 +657,74 @@ test("cancellation in the final source read cannot accept a task",async()=>{
   try {
     const {root,task}=await fixture(store),rec=await record(store,root,"observed","last-call");
     const proof=await build(store,root,task,[rec.proof]);assert.ok(proof);
-    const controller=new AbortController(),point=store.message.bind(store),many=store.messagesBySeqs.bind(store);
+    const controller=new AbortController(),point=store.message.bind(store),many=store.messagesBySeqs.bind(store),all=store.all.bind(store);
     // Abort at the same boundary in a two-read implementation or a paired read:
     // successful DB completion of the final author's row, before guard return.
     const author=proof.sources[0]!.authorSeq;assert.ok(author);
     store.message=async(s,seq)=>{const row=await point(s,seq);if(seq===author)controller.abort();return row;};
     store.messagesBySeqs=async(s,seqs)=>{const rows=await many(s,seqs);if(seqs.includes(author))controller.abort();return rows;};
+    store.all=async(sql,...params)=>{const rows=await all(sql,...params);
+      if(sql.includes("FROM messages WHERE session=? AND seq IN (")&&params.includes(author))controller.abort();
+      return rows;
+    };
     await assert.rejects(()=>hostProofCurrent(store,proof,task,new Redactor(),controller.signal),{name:"AbortError"});
   } finally { await store.close(); }
+});
+
+test("batched source guard never borrows equal seqs from another source or ignores a new retirement cut",async()=>{
+  const store=await Store.open(":memory:");
+  try {
+    const {root,task}=await fixture(store);
+    const child=await store.newSession({taskId:task.id,employeeId:root.employeeId,ownerId:root.ownerId,phaseParent:root.id,stageSource:root.id,
+      phaseRole:"browser_agent",phaseSeq:1,phaseCallId:"child",cwd:process.cwd()});
+    const parentRow=await record(store,root,"parent original","same-id");
+    const childRow=await record(store,child,"child original","same-id");
+    const proof=await buildHostProofSummary(store,root,task,{disposition:"host_checked",bodyDigest:partialDigest(body),
+      sources:[{session:root,rows:await store.messages(root.id),after:0},{session:child,rows:await store.messages(child.id),after:0}],
+      proofs:[parentRow.proof,{...childRow.proof,ref:child.id+"#"+childRow.row.seq}]},new Redactor(),signal);
+    assert.ok(proof);assert.equal(proof.sources.length,2);
+    const all=store.all.bind(store),ids:string[]=[];
+    let cutDuringRead=false;
+    store.all=async(sql,...params)=>{
+      if(sql.includes("FROM messages WHERE session=? AND seq IN (")){
+        // Query must be addressed to only the bound source/session, including
+        // when the two stores have identical seqs and tool call ids.
+        const sid=params[0];assert.equal(params[2],sid);assert.equal(params[3],sid);ids.push(String(sid));
+        if(cutDuringRead&&sid===child.id)
+          await store.save("retired-session-context",child.id,{generation:"new-cut",whole:true,ids:[],sources:[]});
+      }
+      return all(sql,...params);
+    };
+    assert.equal(await hostProofCurrent(store,proof,task,new Redactor(),signal),true);
+    assert.deepEqual(ids,[root.id,child.id]);
+    cutDuringRead=true;
+    assert.equal(await hostProofCurrent(store,proof,task,new Redactor(),signal),false);
+    cutDuringRead=false;
+    await store.remove("retired-session-context",child.id);
+    await store.saveSession({...child,ownerId:"unrelated"});
+    assert.equal(await hostProofCurrent(store,proof,task,new Redactor(),signal),false);
+    await store.saveSession(child);
+    await store.run("DELETE FROM messages WHERE session=? AND seq=?",child.id,childRow.row.seq);
+    assert.equal(await hostProofCurrent(store,proof,task,new Redactor(),signal),false);
+  }finally{await store.close();}
+});
+test("current exact source checks remain bounded and cover the final batch, including in a commit transaction",async()=>{
+  const store=await Store.open(":memory:");
+  try {
+    const {root,task}=await fixture(store),proofs:Proof[]=[];
+    for(let i=0;i<40;i++){const r=await record(store,root,"fixture "+i,"call-"+i);proofs.push(r.proof);}
+    const proof=await build(store,root,task,proofs);assert.ok(proof);assert.equal(proof.sources.length,40);
+    const all=store.all.bind(store),batches:number[][]=[];
+    store.all=async(sql,...params)=>{
+      if(sql.includes("FROM messages WHERE session=? AND seq IN (")){
+        const seqs=params.filter((n):n is number=>typeof n==="number");
+        assert(seqs.length<=64);batches.push(seqs);
+      }
+      return all(sql,...params);
+    };
+    await store.transaction(async()=>assert.equal(await hostProofCurrent(store,proof,task,new Redactor(),signal),true));
+    assert.deepEqual(batches.map(b=>b.length),[64,16]);
+    await store.run("DELETE FROM messages WHERE session=? AND seq=?",root.id,proof.sources.at(-1)!.authorSeq!);
+    await store.transaction(async()=>assert.equal(await hostProofCurrent(store,proof,task,new Redactor(),signal),false));
+  }finally{await store.close();}
 });

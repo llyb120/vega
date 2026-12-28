@@ -5,7 +5,7 @@ import type { Task } from "./employee";
 import type { Proof } from "./delivery-review";
 import type { Message, Session, Store } from "./store";
 import { scopedFramePhase } from "./frame-evidence";
-import { deliveryOwnerBinding, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
+import { currentReceiptSnapshot, deliveryOwnerBinding, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
 import { partialDigest } from "./partial-delivery";
 import { buildCausalLedger } from "./task-causal-chain";
 import { containsSensitiveEnvelope, isCounterEvidenceReceipt, openCounterEvidence, openReviewEvidence } from "./review-evidence-store";
@@ -961,20 +961,25 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
   return await hostProofCurrent(store,result,task,redact,signal)?result:undefined;
 }
 
+function exactSourceScope(p:HostProofSummaryV1,b:SourceBinding,root:Session,source:Session,cut:Awaited<ReturnType<typeof retiredContext>>,strict:boolean) {
+  return frameLinked(root,source,p.taskId)&&stableScope(source)===b.scope&&(!strict||currentScope(source)===b.currentScope)&&
+      !cut?.whole&&cut?.generation===b.generation&&runDigest(source,b.seq)===b.runDigest;
+}
+function exactSourceRows(b:SourceBinding,row:Message|undefined,author:Message|undefined):row is Message {
+  if(!row||excluded(row)||rowDigest(row)!==b.rowDigest)return false;
+  if(b.authorSeq!==undefined&&(!author||author.role!=="assistant"||author.error||excluded(author)||
+      partialDigest([author.seq,author.at,author.calls])!==b.authorDigest))return false;
+  return true;
+}
 async function sourceRow(store:Store,p:HostProofSummaryV1,b:SourceBinding,root:Session,strict:boolean) {
   const source=await store.session(b.session).catch(()=>undefined),cut=await retiredContext(store,b.session);
-  if(!source||!frameLinked(root,source,p.taskId)||stableScope(source)!==b.scope||strict&&currentScope(source)!==b.currentScope||
-      cut?.whole||cut?.generation!==b.generation||runDigest(source,b.seq)!==b.runDigest)return;
+  if(!source||!exactSourceScope(p,b,root,source,cut,strict))return;
   // Read the signed call and its receipt at the same database instant.
   // This is a fresh, source-local PK lookup on every guard, not a cache
   // across phases, versions, users, or calls to the commit guard.
   const pair=b.authorSeq===undefined?undefined:await store.messagesBySeqs(b.session,[b.authorSeq,b.seq]);
   const row=pair?pair.find(m=>m.seq===b.seq):await store.message(b.session,b.seq);
-  if(!row||excluded(row)||rowDigest(row)!==b.rowDigest)return;
-  if(b.authorSeq!==undefined){
-    const a=pair?.find(m=>m.seq===b.authorSeq);
-    if(!a||a.role!=="assistant"||a.error||excluded(a)||partialDigest([a.seq,a.at,a.calls])!==b.authorDigest)return;
-  }
+  if(!exactSourceRows(b,row,pair?.find(m=>m.seq===b.authorSeq)))return;
   return {source,row};
 }
 
@@ -987,7 +992,8 @@ export async function hostProofCurrent(store:Store,p:HostProofSummaryV1,task:Tas
   const root=await store.session(p.sessionId).catch(()=>undefined),cut=await retiredContext(store,p.sessionId);
   if(!root||currentScope(root)!==p.frame.currentScope||cut?.whole||cut?.generation!==p.generation||
       authorizationScope(root,task)!==p.scopeDigest||await store.archiveOwnerId(["employees",p.employeeId])!==p.ownerId)return false;
-  for(const b of p.sources){
+  for(let index=0;index<p.sources.length;){
+    const b=p.sources[index++]!;
     signal.throwIfAborted();
     // Diagnostic-only observations were exact-checked when captured and are
     // immutable point-in-time records, not delivery acceptance capabilities.
@@ -1002,6 +1008,29 @@ export async function hostProofCurrent(store:Store,p:HostProofSummaryV1,task:Tas
       if(b.required)return false;
       continue;
     }
+    // Ordinary exact receipt bindings from one source can be checked at a
+    // single read instant, including their frame and retirement cut. Never
+    // cache between guards: the final commit still reads current DB state.
+    // Bound each batch independently of total history or delivery size.
+    if(!b.archiveManifestHash){
+      const batch=[b];
+      while(index<p.sources.length&&batch.length<32){
+        const next=p.sources[index]!;
+        if(next.session!==b.session||next.causalOnly||next.reportOnly||next.archiveManifestHash)break;
+        batch.push(next);index++;
+      }
+      const snapshot=await currentReceiptSnapshot(store,b.session,batch.flatMap(c=>c.authorSeq===undefined?[c.seq]:[c.seq,c.authorSeq]));
+      signal.throwIfAborted();
+      if(!snapshot)return false;
+      for(const item of batch){
+        const row=snapshot.rows.get(item.seq),author=item.authorSeq===undefined?undefined:snapshot.rows.get(item.authorSeq);
+        if(!exactSourceScope(p,item,root,snapshot.source,snapshot.cut,true)||!exactSourceRows(item,row,author))return false;
+        if(item.required&&(item.negative||!usable(item.availability)||redact.text(row.text||"")!==(row.text||"")))return false;
+      }
+      continue;
+    }
+    // Archives may read bytes and independently recheck the live source.
+    // Keep those stronger per-binding checks and their original ordering.
     const actual=await sourceRow(store,p,b,root,true);if(!actual)return false;
     const {source,row}=actual;
     if(b.required&&b.negative)return false;
