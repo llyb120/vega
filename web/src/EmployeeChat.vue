@@ -70,7 +70,7 @@ const slashCommands = computed(() => [
   },
 ]);
 watch(() => props.tag, value => { activeTag.value = value || ""; });
-const emit = defineEmits(["received", "chat-session", "task", "exit-topic", "open-settings", "open-control", "wake", "credential-submitted"]);
+const emit = defineEmits(["received", "chat-session", "task", "exit-topic", "open-settings", "open-control", "wake", "credential-submitted","tag-changed"]);
 
 const messages = shallowRef([]);
 const olderReferences = shallowRef([]);
@@ -275,7 +275,7 @@ const outboxCtrl = useOutbox({
       ...(message.topicTaskId ? { topicTaskId: message.topicTaskId } : {}),
       ...(message.matterReply ? { matterReply: message.matterReply } : {}),
     });
-    if (result && typeof result.tag === "string") activeTag.value = result.tag;
+    if (result && typeof result.tag === "string" && employeeId===props.employeeId) {activeTag.value = result.tag;emit("tag-changed",employeeId,result.tag);}
     return result;
   },
   onSent: async (_message, _result, ctx) => {
@@ -1830,7 +1830,7 @@ function getEmployeeScroll(key) {
     @drop="!readonly && drop($event)"
   >
     <div class="chat-context">
-      <div class="bot-context" v-if="shared || activeTag">
+      <div class="bot-context" v-if="shared||activeTag">
         <span v-if="shared">仅你和原主人可查看此私聊 · 任务共享</span>
         <strong v-if="activeTag" :title="canSetTag ? '发送 /tag clear 清除共享标签' : '由 Bot 原主人设置，所有新任务共享'"># {{ activeTag }}</strong>
         <span v-if="shared" class="tag-policy">{{ activeTag ? '新任务共享标签' : '新任务未设置共享标签' }} · 仅原主人可修改</span>

@@ -237,7 +237,7 @@ test("UI wires task browser page in both normal tasks (EmployeeTasks / WorkPanel
   assert.match(groupWork, /:api="api" :csrf="csrf"/);
   assert.match(groupChat, /:csrf="csrf"/);
   assert.match(app, /<GroupChat[^>]*:csrf="csrfToken"/);
-  assert.match(app, /<WorkPanel[^>]*:csrf="csrfToken"/);
+  assert.doesNotMatch(app, /<WorkPanel/,"primary chat no longer mounts duplicate work panel");
   assert.match(app, /<EmployeeTasks[\s\S]*?:api="api"[\s\S]*?:csrf="csrfToken"/);
   assert.match(api, /path\[2\] === "tasks" && path\[4\] === "chrome"/);
   assert.match(api, /path\[2\] === "tasks" && path\[5\] === "chrome"/);

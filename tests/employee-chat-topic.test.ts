@@ -305,9 +305,9 @@ test("EmployeeChat.vue, WorkPanel.vue, and App.vue compile cleanly as Vue Vapor 
   const app = readFileSync("web/src/App.vue", "utf8");
   assert.ok(app.includes(':selected-task="selectedChatTopic"'));
   assert.ok(app.includes('@task="openChatTaskTopic"'));
-  assert.ok(app.includes(`@exit-topic="onWorkPanelSelectTask('')"`));
-  assert.ok(app.includes(':focus="selectedChatTaskId"'));
-  assert.ok(app.includes('@select="onWorkPanelSelectTask"'));
+  assert.ok(app.includes(`@exit-topic="setChatTopic('')"`));
+  assert.ok(!app.includes("<WorkPanel"),"chat has no duplicate work panel");
+  assert.ok(app.includes(':artifact-target="employeeTaskArtifactFocus"'),"exact original references survive in the secondary task detail");
 
   const panel = readFileSync("web/src/WorkPanel.vue", "utf8");
   assert.ok(panel.includes('focus: { type: String, default: "" }'));

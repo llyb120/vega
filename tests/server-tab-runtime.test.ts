@@ -829,3 +829,225 @@ test("Engine batch consumes only an explicitly bound exact browser phase permit,
   await invoke(stage,true,permit);
   assert.equal(parks,1);assert.equal(takes,1);
 });
+
+import {createApp,toNodeListener} from "h3";
+import {createHash} from "node:crypto";
+import {readFile,realpath} from "node:fs/promises";
+import authGate from "../server/middleware/auth";
+import apiRoute from "../server/routes/api/[...path]";
+import {initialize,createShutdownLifecycle} from "../server/core/application";
+import {HeadlessBrowser} from "../server/core/headless";
+
+test("actual dual park preserves both owning tasks' original native pages and workspace bytes through H3",{
+  skip:!process.env.VEGA_POOL_TEST_CHROME,timeout:90000,
+},async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"vega-dual-preserve-")),workspace=join(dir,"workspace");
+  await mkdir(workspace);
+  const api=toNodeListener(createApp().use(authGate).use("/api",apiRoute));
+  const server=createServer((req,res)=>{
+    if(req.url?.startsWith("/api/"))return api(req,res);
+    const label=req.url==="/a"?"original-A-visible":req.url==="/b"?"original-B-visible":"pressure-only";
+    res.setHeader("content-type","text/html; charset=utf-8");
+    res.end("<!doctype html><title>"+label+"</title><main>"+label+"</main>");
+  });
+  await new Promise<void>((ok,no)=>server.once("error",no).listen(0,"127.0.0.1",ok));
+  const origin="http://127.0.0.1:"+(server.address() as {port:number}).port;
+  const setupToken="preserve-fixture-setup-token",password="synthetic-preserve-fixture-password";
+  const env={VEGA_DB:join(dir,"state.db"),DB_TYPE:"sqlite",VEGA_WORKSPACE_ROOT:workspace,VEGA_PUBLIC_URL:origin,
+    VEGA_TOKEN:setupToken,VEGA_CLOUD_ISOLATION:"0",VEGA_RUNTIME_TAB_ADMISSION:"1",VEGA_SERVER_PREVIEW_TAB_LIMIT:"3"};
+  const prior=new Map(Object.keys(env).map(k=>[k,process.env[k]]));Object.assign(process.env,env);
+  let shutdown:(()=>Promise<void>)|undefined;
+  t.after(async()=>{
+    server.closeAllConnections();await new Promise<void>(ok=>server.close(()=>ok()));
+    await shutdown?.();
+    for(const[k,v]of prior)v===undefined?delete process.env[k]:process.env[k]=v;
+    await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:50});
+  });
+  // Only the unrelated application-managed browser startup is disabled: the
+  // two task profiles below use actual separate Chrome processes + CDP.
+  t.mock.method(Catalog.prototype,"modelMetadata",async()=>({data:{},at:Date.now()}));
+  t.mock.method(ChromeBridge.prototype,"start",async()=>{});
+  t.mock.method(HeadlessBrowser.prototype,"start",async()=>{});
+  const instance=await initialize("",""),{store:db,engine}=instance;
+  shutdown=createShutdownLifecycle(instance,{disabled:true}).closeAll;engine.employee.closed=true;
+  await db.put("config",{model:"p/test",scheduler:{globalSlots:1,perEmployeeSlots:1},scenes:{lightweight:["p/test"],computer:["p/test"]},
+    provider:{p:{api:"openai-completions",baseURL:"https://unused.invalid",models:{test:{modalities:{input:["text","image"]},limit:{context:128000,output:8192}}}}}});
+  const pool=engine.browsers.tabPool!;assert(pool);
+  type Headers=Record<string,string>;
+  const base:Headers={Origin:origin,"Content-Type":"application/json"};
+  const request=async(path:string,headers:Headers,body?:object)=>fetch(origin+path,{method:body?"POST":"GET",headers,body:body?JSON.stringify(body):undefined});
+  const json=async(path:string,headers:Headers,body?:object)=>{
+    const r=await request("/api"+path,headers,body),data=await r.json() as any;
+    assert.equal(r.status,200,path+" "+JSON.stringify(data));return data;
+  };
+  const login=async(path:string,body:object)=>{
+    const r=await request("/api/auth/"+path,base,body),data=await r.json() as any;
+    assert.equal(r.status,200,JSON.stringify(data));return {user:data.user,headers:{...base,Cookie:r.headers.get("set-cookie")!.split(";")[0]!,"X-CSRF-Token":data.csrfToken}};
+  };
+  const userA=await login("setup",{setupToken,username:"preserve-a",password});
+  await instance.auth.add({username:"preserve-b",role:"operator",password});
+  const userB=await login("login",{username:"preserve-b",password});
+  const cdps=[await chromium(t,join(dir,"native-a"),{withoutWindow:true}),await chromium(t,join(dir,"native-b"),{withoutWindow:true})];
+  const pages=async(cdp:typeof cdps[number])=>(await cdp("Target.getTargets")).targetInfos.filter((r:any)=>r.type==="page");
+  assert.deepEqual(await Promise.all(cdps.map(async c=>(await pages(c)).length)),[0,0]);
+  const pressure=(await cdps[1]("Target.createTarget",{url:origin+"/pressure"})).targetId as string;
+  const hash=(value:Uint8Array)=>createHash("sha256").update(value).digest("hex");
+  const profiles=new Map<string,Chrome>();
+  t.mock.method(engine.browsers,"peek",(key:string)=>profiles.get(key));
+  t.mock.method(engine.browsers,"get",async(key:string)=>{const found=profiles.get(key);assert(found,"unknown profile");return found;});
+  const nativeCounts=[{open:0,close:0},{open:0,close:0}];
+  const entries=await Promise.all([userA,userB].map(async(user,i)=>{
+    const name=i?"B":"A",owner=user.user.id as string,cwd=join(workspace,name),url=origin+"/"+name.toLowerCase(),marker="original-"+name+"-visible";
+    const path=join(cwd,"record.txt"),fileMarker="file-"+name+"-private-record";
+    await mkdir(cwd);const bytes=Buffer.from(fileMarker+"\r\n保留原件\r\n");await writeFile(path,bytes);
+    const bot=await json("/employees",user.headers,{name:"Synthetic "+name,cwd}),emp=await engine.employee.for(bot.id);
+    const task=(await json("/employees/"+bot.id,user.headers,{action:"add",kind:"todo",text:"核对本次页面内容和已有记录并交付原文件。",cwd,workKind:"general"})).id as string;
+    assert(task);const endpoint="/employees/"+bot.id+"/tasks/"+task;
+    const cdp=cdps[i],profile=engine.browserProfileKey(owner),bridge=new ChromeBridge(true),browser=new Chrome(db,bridge,"");
+    const tags=new Map<string,string>();
+    const tabs=async():Promise<{tag:string;url:string;title:string;active:boolean;controllable:boolean}[]>=> (await pages(cdp)).map((row:any)=>{
+      if(!tags.has(row.targetId))tags.set(row.targetId,name+"-"+(tags.size+1));
+      return {tag:tags.get(row.targetId)!,url:row.url,title:row.title,active:true,controllable:true};
+    });
+    pool.attach(profile,{active:()=>true,inventory:async()=>(await tabs()).map(r=>r.tag)});
+    const originalStatus=bridge.status.bind(bridge);t.mock.method(bridge,"status",()=>({...originalStatus(),connected:true}));
+    const evaluate=async(targetId:string,expression:string)=>{
+      const {sessionId}=await cdp("Target.attachToTarget",{targetId,flatten:true});
+      try{return (await cdp("Runtime.evaluate",{expression,returnByValue:true},sessionId)).result?.value;}
+      finally{await cdp("Target.detachFromTarget",{sessionId}).catch(()=>{});}
+    };
+    const observation=async(targetId:string)=>{
+      for(let n=0;n<150;n++){
+        const result=await evaluate(targetId,"({url:location.href,title:document.title,text:document.body?.innerText||'',ready:document.readyState,sentinel:window.__originalSentinel||null,dom:document.body?.dataset.originalSentinel||null})");
+        if(result?.ready==="complete"&&result.url===url&&result.text===marker)return result;
+        await next();
+      }
+      assert.fail("actual original target not ready: "+name);
+    };
+    bridge.request=async(op,args:any,_sig,_client,opts)=>{
+      if(op==="status")return {connected:true};
+      if(op==="tabs")return {tabs:await tabs()};
+      if(op==="host_capacity_inventory")return {tags:(await tabs()).map(r=>r.tag)};
+      if(op==="open"){
+        assert.equal(opts?.managedTabAdmission,true);nativeCounts[i].open++;
+        const {targetId}=await cdp("Target.createTarget",{url:args.url});
+        const view=args.viewOpts?{...await observation(targetId),viewport:[800,600],items:[]}:undefined;
+        const list=await tabs();
+        assert((await pages(cdps[0])).length+(await pages(cdps[1])).length<=3,"actual physical cap");
+        return {tabTag:tags.get(targetId),tabs:list,...(view&&{view})};
+      }
+      if(op==="close_tab"){
+        const targetId=[...tags].find(([,tag])=>tag===args.tabTag)?.[0];assert(targetId,"no cross-owner close");
+        nativeCounts[i].close++;await cdp("Target.closeTarget",{targetId});pool.changed(profile);return {tabs:await tabs()};
+      }
+      throw Error("unexpected actual native op: "+op);
+    };
+    profiles.set(profile,browser);
+    return {name,owner,cwd,url,marker,path,fileMarker,bytes,digest:hash(bytes),headers:user.headers,emp,task,endpoint,cdp,tags,tabs,evaluate,observation,
+      originalTag:"",targetId:"",sentinel:"memory-only-"+name+"-session",root:"",stage:"",main:0,expert:0,woke:false};
+  }));
+  type Entry=typeof entries[number];
+  // Real authenticated UI creation binds each pre-existing page to its own
+  // task; the pressure page consumes the third independent physical slot.
+  for(const e of entries){
+    const opened=await json(e.endpoint+"/chrome/open",e.headers,{url:e.url,requestId:"preserve_original_"+e.name+"_001"});
+    e.originalTag=opened.tabTag;
+    e.targetId=[...e.tags].find(([,tag])=>tag===e.originalTag)![0];assert(e.targetId);
+    await e.observation(e.targetId);
+    const value=JSON.stringify(e.sentinel);
+    await e.evaluate(e.targetId,"(() => {window.__originalSentinel="+value+";document.body.dataset.originalSentinel="+value+";return true})()");
+  }
+  assert.deepEqual(nativeCounts,[{open:1,close:0},{open:1,close:0}]);
+  const physical=async()=>(await pages(cdps[0])).length+(await pages(cdps[1])).length;
+  assert.equal(await physical(),3);
+  const checkpoint=async(e:Entry,phase:string)=>{
+    const task=await e.emp.findTask(e.task);assert(task);
+    assert.equal(task.id,e.task);assert.equal(task.cwd,e.cwd);assert.equal(task.execution?.ownerId,e.owner);assert(!task.execution?.localAgent&&!task.execution?.localBrowser);
+    if(e.root){assert.equal(task.workSession,e.root);const s=await db.session(e.root);assert.equal(s.taskId,e.task);assert.equal(s.ownerId,e.owner);assert.equal(s.cwd,e.cwd);assert(!s.localAgent&&!s.localBrowser);}
+    const detail=await json(e.endpoint,e.headers);assert.equal(detail.id,e.task);assert.equal(detail.cwd,e.cwd);
+    const list=await json(e.endpoint+"/chrome/tabs",e.headers);
+    assert(list.tabs.some((row:any)=>row.tag===e.originalTag),phase+": owner sees original task tag");
+    assert(!(list.tabs as any[]).some(row=>entries.some(other=>other!==e&&row.tag===other.originalTag)),phase+": no foreign tag");
+    assert((await engine.taskTabs.tagsFor(e.task)).includes(e.originalTag),phase+": original association");
+    const binding=await db.object<any>("task-browser-tab",e.originalTag);assert.equal(binding.taskId,e.task);assert.equal(binding.session.ownerId,e.owner);assert.equal(binding.session.employeeId,e.emp.employeeId);
+    assert((await pages(e.cdp)).some((row:any)=>row.targetId===e.targetId),phase+": actual original CDP identity");
+    assert.equal(e.tags.get(e.targetId),e.originalTag);
+    const d=await e.observation(e.targetId);assert.equal(d.sentinel,e.sentinel,phase+": JS heap was never replaced");assert.equal(d.dom,e.sentinel,phase+": DOM was never replaced");
+    assert.equal(await realpath(e.path),e.path);assert.equal(hash(await readFile(e.path)),e.digest);
+    const download=await request("/api/me/workspace/download?path="+encodeURIComponent(e.name+"/record.txt"),e.headers);
+    assert.equal(download.status,200);assert.equal(hash(new Uint8Array(await download.arrayBuffer())),e.digest,phase+": genuine workspace HTTP bytes");
+  };
+  for(const e of entries)await checkpoint(e,"before park");
+  // Never reopen a target during checks. Existing marker + per-page JS/DOM
+  // state must survive pressure, and both same-named original files are
+  // actually read by their original task rather than a reconstructed context.
+  const call=(id:string,name:string,args:Record<string,unknown>)=>({id,name,arguments:args});
+  const originalCall="same-provider-open",failures:string[]=[];
+  engine.providers.chat=async(model,_sys,rows,_defs,_signal,_emit,thread,_key,_defer,_scope,scene)=>{
+    try{
+      const s=await db.session(thread!),e=entries.find(x=>x.task===s.taskId)!;assert(e);
+      assert.equal(s.ownerId,e.owner);assert.equal(s.cwd,e.cwd);
+      assert(!/audit:|delivery-(?:review|preview)/.test(scene||""));
+      if(s.phaseRole==="browser_agent"){
+        e.stage ||= s.id;assert.equal(s.id,e.stage);assert.equal(s.stageSource,e.root);
+        const n=++e.expert;
+        if(n===1)return {role:"assistant",model:model.selection,calls:[call(originalCall,"browser_tabs",{action:"open",url:e.url,view:true})]};
+        assert.equal(n,2);const r=rows.find(row=>row.role==="tool"&&row.callId===originalCall);assert(r&&!r.error&&r.text?.includes(e.marker));
+        await checkpoint(e,"awake before phase completion");e.woke=true;
+        return {role:"assistant",model:model.selection,text:"本次页面显示 "+e.marker+"。"};
+      }
+      e.root ||= s.id;assert.equal(s.id,e.root);const n=++e.main;
+      if(n===1)return {role:"assistant",model:model.selection,calls:[call("original-file-read","read",{path:e.path}),call("original-workspace-probe","workspace_probe",{paths:[e.path]})]};
+      const before=rows.find(row=>row.role==="tool"&&row.callId==="original-file-read");assert(before&&!before.error&&before.text?.includes(e.fileMarker));
+      const probe=rows.find(row=>row.role==="tool"&&row.callId==="original-workspace-probe");assert(probe&&!probe.error);
+      const value=JSON.parse(probe.text!.slice(probe.text!.indexOf("{")));
+      assert.equal(value.execution,"server");assert.equal(value.directories[0].path,e.path);
+      if(n===2){
+        await checkpoint(e,"original worker before park");
+        return {role:"assistant",model:model.selection,calls:[call("delegate-once","delegate",{scene:"computer",task:"读取本次测试页面："+e.url,scope:"visible-page",target:"cloud"})]};
+      }
+      assert(rows.some(row=>row.phaseWork?.stage===e.stage&&row.text?.includes(e.marker)));
+      if(n===3)return {role:"assistant",model:model.selection,calls:[call("file-read-after-resume","read",{path:e.path})]};
+      assert.equal(n,4);const after=rows.find(row=>row.role==="tool"&&row.callId==="file-read-after-resume");assert(after&&!after.error&&after.text?.includes(e.fileMarker));
+      assert(e.woke);await checkpoint(e,"same root before delivery");
+      const stageReceipt=(await db.messages(e.stage)).find(row=>row.role==="tool"&&row.callId===originalCall)!;assert(stageReceipt&&!stageReceipt.error);
+      return {role:"assistant",model:model.selection,calls:[call("finish","task_complete",{summary:"页面显示 "+e.marker+"。原记录为 "+e.fileMarker+"。",evidence:"原页面和原文件已读回。",files:[e.path],deliverableRefs:[],coverage:[{id:"page-visible",claim:"本次页面显示 "+e.marker+"。",ref:e.stage+"#"+stageReceipt.seq,evidence:e.marker},{id:"file-observed",claim:"本次原记录为 "+e.fileMarker+"。",ref:"main#"+after.seq,evidence:e.fileMarker}]})]};
+    }catch(err){failures.push(String(err));throw err;}
+  };
+  const until=async(p:()=>Promise<boolean>,reason:string)=>{
+    const deadline=Date.now()+20000;while(Date.now()<deadline){if(await p())return;await next();}
+    assert.fail(reason+" "+JSON.stringify({failures,counts:entries.map(e=>[e.main,e.expert]),status:await Promise.all(entries.map(async e=>(await e.emp.findTask(e.task))?.status))}));
+  };
+  await engine.employee.start();
+  await until(async()=>entries.every(e=>e.stage&&e.emp.busy.get(e.task)?.tabParked)&&
+    (await db.get<any>(pool.storageKey,{requests:[]})).requests.filter((r:any)=>r.state==="queued").length===2,"both actual tasks parked under physical cap");
+  assert.equal(engine.employee.occupiedTotal(),0);assert.equal(engine.employee.busyTotal(),2);
+  assert.deepEqual(entries.map(e=>[e.main,e.expert]),[[2,1],[2,1]]);
+  for(const e of entries){await checkpoint(e,"both parked");assert(!(await db.messages(e.stage)).some(row=>row.role==="tool"&&row.callId===originalCall));}
+  assert.deepEqual(entries.map(e=>[e.main,e.expert]),[[2,1],[2,1]],"read-only probes trigger no model");
+  assert.deepEqual(nativeCounts,[{open:1,close:0},{open:1,close:0}]);assert.equal(await physical(),3);
+  await cdps[1]("Target.closeTarget",{targetId:pressure});pool.changed(engine.browserProfileKey(entries[1].owner));
+  await until(async()=>(await Promise.all(entries.map(async e=>(await e.emp.findTask(e.task))?.status==="done"))).every(Boolean),"both original tasks complete");
+  assert.deepEqual(entries.map(e=>[e.main,e.expert]),[[4,2],[4,2]],"only planned file checks + browser request; no parked model polling/retry");
+  for(const e of entries){
+    const stage=await db.messages(e.stage),root=await db.messages(e.root);
+    assert.equal(stage.filter(r=>r.role==="assistant"&&r.calls?.some(c=>c.id===originalCall)).length,1);
+    assert.equal(stage.filter(r=>r.role==="tool"&&r.callId===originalCall&&!r.error).length,1);
+    for(const id of ["original-file-read","file-read-after-resume","original-workspace-probe"])assert.equal(root.filter(r=>r.role==="tool"&&r.callId===id&&!r.error).length,1);
+    assert.equal((await db.sessionsByStageSource(e.root)).length,1);
+    const task=(await e.emp.findTask(e.task))!,version=task.deliveryVersions!.at(-1)!;
+    const filePath="/api"+e.endpoint+"/delivery-versions/"+version.id+"/files/0";
+    const r=await request(filePath,e.headers);assert.equal(r.status,200);assert.equal(hash(new Uint8Array(await r.arrayBuffer())),e.digest);
+    const outsider=entries.find(x=>x!==e)!;const denied=await request(filePath,outsider.headers);assert(denied.status===403||denied.status===404);
+    assert.equal(hash(await readFile(e.path)),e.digest);
+  }
+  await until(async()=>await physical()===2,"each task cleans only its one newly created physical tab");
+  assert.deepEqual(nativeCounts,[{open:2,close:1},{open:2,close:1}]);
+  for(const e of entries){
+    assert.deepEqual((await pages(e.cdp)).map((row:any)=>row.targetId),[e.targetId]);
+    const d=await e.observation(e.targetId);assert.equal(d.sentinel,e.sentinel);assert.equal(d.dom,e.sentinel);
+  }
+  assert(await engine.employee.waitIdle(5000));assert.equal(engine.employee.occupiedTotal(),0);assert.equal(engine.employee.busyTotal(),0);
+  assert.equal(engine.employee.writers.size,0);assert.deepEqual(failures,[]);
+  console.info("PRESERVE_BOTH_NATIVE_H3",JSON.stringify({physicalCap:3,originalTargets:2,parkedOriginalCalls:2,providerTurns:entries.map(e=>[e.main,e.expert]),physicalOpens:nativeCounts.map(x=>x.open),ownCleanup:nativeCounts.map(x=>x.close),sameWorkspaceBytes:2}));
+});

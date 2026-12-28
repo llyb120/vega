@@ -14,11 +14,8 @@ const props = defineProps({
   deleting: Boolean,
   /** Some task is running right now: the avatar plays its working animation. */
   working: Boolean,
-  showWork: Boolean,
-  workOpen: Boolean,
-  workCount: Number,
 });
-const emit = defineEmits(["tab", "copy", "delete", "toggle-work", "menu"]);
+const emit = defineEmits(["tab", "copy", "delete", "menu"]);
 const menu = ref(null);
 const sheet = ref(null);
 // Fixed, authorized visible shortcuts. The selected tab never adds or
@@ -94,7 +91,7 @@ onBeforeUnmount(() => {
       <span class="identity-avatar" aria-hidden="true"><EmployeeAvatar :employee-id="employee.id" :name="employee.name" :avatar="employee.avatar" :animate="working" /></span>
       <div class="identity-text">
         <h2 class="truncate">{{ employee.name || "加载中…" }}</h2>
-        <span :class="['identity-status', tone]" :title="employee.instruction || '把目标交给我，任务由我安排。'"><span class="dot" :class="[tone, { pulse: tone === 'info' }]" aria-hidden="true"></span>{{ status }}</span>
+        <div class="identity-context"><span :class="['identity-status', tone]" :title="employee.instruction || '把目标交给我，任务由我安排。'"><span class="dot" :class="[tone, { pulse: tone === 'info' }]" aria-hidden="true"></span>{{ status }}</span></div>
       </div>
     </div>
     <nav ref="nav" class="employee-tabs" aria-label="热心市民工作区">
@@ -106,7 +103,6 @@ onBeforeUnmount(() => {
       </button>
     </nav>
     <div class="header-actions">
-      <button v-if="tabs.some(([id])=>id==='chat')" type="button" class="ghost work-toggle" :class="{'inactive-work-slot':!showWork}" :aria-hidden="!showWork||undefined" :disabled="!showWork" :tabindex="showWork?0:-1" :aria-pressed="workOpen" :aria-label="workOpen ? '收起工作面板' : '展开工作面板'" :title="workOpen ? '收起工作面板' : '展开工作面板'" @click="emit('toggle-work')"><Icon name="panel" :size="16" /><span class="work-label">工作面板</span><span v-if="workCount" class="count warn">{{ workCount }}</span></button>
       <details v-if="employee.canManage" ref="menu" class="popover" @toggle="onMenuToggle" @keydown.escape.prevent="close(menu)">
         <summary class="icon-summary" aria-label="热心市民的更多操作" title="更多"><Icon name="more" /></summary>
         <div class="popover-panel" role="menu">
@@ -148,7 +144,7 @@ onBeforeUnmount(() => {
 .identity-avatar { display: grid; place-items: center; flex: none; width: 36px; height: 36px; overflow: hidden; border-radius: 10px; background: var(--accent-soft); color: var(--accent-text); font-size: 15px; font-weight: 600; }
 .identity-text { display: grid; min-width: 0; }
 .identity-text h2 { font-size: 15px; line-height: 1.3; }
-.identity-status { display: flex; align-items: center; gap: 6px; overflow: hidden; color: var(--muted); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
+.identity-context{display:flex;align-items:center;gap:7px;min-width:0}.identity-status { display: flex; align-items: center; gap: 6px; overflow: hidden; color: var(--muted); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
 .identity-status.warn { color: var(--warn); }
 .identity-status.info { color: var(--accent-text); }
 .employee-tabs { display: flex; align-self: stretch; flex: 1; min-width: 0; gap: 2px; overflow-x: auto; scrollbar-width: none; }
@@ -175,12 +171,7 @@ onBeforeUnmount(() => {
 .popover-panel .icon-svg { color: var(--muted); }
 .danger-item, .danger-item .icon-svg { color: var(--danger) !important; }
 .danger-item:hover:not(:disabled) { background: var(--danger-soft) !important; }
-.work-toggle { gap: 6px; padding: 0 8px; color: var(--text-2); }
-.work-toggle[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
 .employee-tabs .more-tabs { display: none; }
-/* Keep one shared identity/navigation shell; the chat-only action reserves
-   its normal geometry without exposing an inactive control. */
-.inactive-work-slot{visibility:hidden;pointer-events:none}
 .workspace-sheet { position: fixed; inset: auto 0 0; width: min(100%, 540px); max-width: 100%; max-height: min(90dvh, calc(var(--app-height, 100dvh) - 16px)); margin: 0 auto; padding: 0; border: 0; border-radius: 20px 20px 0 0; background: var(--bg-float, var(--surface)); color: var(--text); box-shadow: var(--sh-lg); overscroll-behavior: contain; }
 .workspace-sheet::backdrop { background: rgb(12 20 38 / 38%); }
 .sheet-inner { padding: 4px 16px max(12px, env(safe-area-inset-bottom, 0px)); }
@@ -209,9 +200,7 @@ onBeforeUnmount(() => {
   .identity-text { grid-template-columns: minmax(0, 1fr); }
   .identity-status { gap: 4px; font-size: 11px; line-height: 1.35; }
   .identity-status .dot { width: 6px; height: 6px; }
-  .header-actions .popover, .work-toggle .count, .employee-tabs .secondary { display: none; }
-  .work-toggle { min-height: 44px; gap: 4px; padding: 0 8px; border-block: 6px solid transparent; border-inline: 0; border-radius: 10px / 14px; background-clip: padding-box; font-size: 12px; }
-  .work-toggle:hover:not(:disabled), .work-toggle[aria-pressed="true"] { background-clip: padding-box; }
+  .header-actions .popover, .employee-tabs .secondary { display: none; }
   .employee-tabs { height: var(--mobile-control); margin: 0 -6px; padding: 0; gap: 0; }
   .employee-tabs button { min-width: 44px; flex: 1 0 44px; gap: 0; padding: 0 2px; font-size: 12px; font-weight: 500; }
   .employee-tabs .count, .sheet-grid .count { height: 16px; min-width: 16px; padding-inline: 4px; font-size: 10px; font-variant-numeric: tabular-nums; }

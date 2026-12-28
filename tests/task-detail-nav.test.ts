@@ -158,7 +158,7 @@ test("all TaskDetail hosts are audited and align top-right close with back navig
   // TaskDetail itself has no close button; EmployeeTasks only uses TaskDetail's mobile back button.
   assert(!taskDetailSource.includes('name="close"'), "TaskDetail.vue should not render a conflicting close button");
   assert(!employeeTasksSource.includes('name="close"'), "EmployeeTasks.vue has no top-right close button");
-  assert(employeeTasksSource.includes(':back="!twoPane"') && employeeTasksSource.includes("@back=\"emit('select', '')\""));
+  assert(employeeTasksSource.includes(':back="!twoPane||singleRecord"') && employeeTasksSource.includes("@back=\"emit('select', '')\""));
 
   // GroupWork: header in detail view routes top-right close to handleHeaderClose (exit), while map views keep @close -> emit('close').
   const groupDetailHeader = sliceBetween(groupWorkSource, '<header class="panel-head">', "</header>");

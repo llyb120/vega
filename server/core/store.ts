@@ -1011,7 +1011,7 @@ export class Store {
    * drafts, transcripts, plans or receipts when a short feed page was requested. */
   async matterTasksByIds(ids:string[],kinds:readonly string[]=[]){
     const keys=[...new Set(ids)],out=new Map<string,{employee:string;task:any}>();if(!keys.length)return out;
-    const fields=["id","title","employeeId","matterId","creatorId","createdAt","status","group","schedule","silent","scheduleTemplateId","spawnedFromScheduleTemplateId","rsi","novaVerify"];
+    const fields=["id","title","employeeId","matterId","creatorId","createdAt","status","tag","group","schedule","silent","scheduleTemplateId","spawnedFromScheduleTemplateId","rsi","novaVerify"];
     if(kinds.includes("step"))fields.push("stepOutputs");
     if(kinds.includes("report")||kinds.includes("rsi")||kinds.includes("rsi-owner"))fields.push("owner");
     if(kinds.includes("rsi"))fields.push("text","chatSource");

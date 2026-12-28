@@ -83,7 +83,7 @@ test("artifact tab and step-output click navigation SFCs compile cleanly and Emp
   assert.deepEqual(emitted[0].args, ["t1", { view: "artifacts", step: 3, label: "产出详版调研报告" }]);
 });
 
-test("chat navigation passes the selected version through the private mobile rail", () => {
+test("chat navigation passes the selected exact version to the secondary record", () => {
   function handler(file: string, name: string, context: Record<string, unknown>) {
     const source = readFileSync("web/src/" + file, "utf8").replaceAll("\r\n", "\n");
     const start = source.indexOf(`function ${name}(`);
@@ -91,15 +91,18 @@ test("chat navigation passes the selected version through the private mobile rai
     return vm.runInNewContext(source.slice(start, source.indexOf("\n}", start) + 2) + "\n" + name, context);
   }
   const target = { view: "artifacts", versionId: "draft-one" };
-  const privateFocus = ref(), rail = ref(false);
+  const opened: any[] = [],sources:string[]=[];let cancelled=0;
   const openPrivate = handler("App.vue", "openChatTaskTopic", {
-    wide: ref(false), workRailOpen: rail, employeeTab: ref("chat"), selectedChatTaskId: ref("t"), selectedChatTopicTick: ref(1),
-    selectedChatArtifactFocus: privateFocus, chatArtifactFocusSeq: 0,
+    cancelChatMatterNavigation:()=>{cancelled++},openChatMatterSource:(id:string)=>sources.push(id),
+    openEmployeeTask:(id:string,meta:unknown)=>opened.push([id,meta]),
+    setChatTopic:()=>{throw Error("An exact report reference must not change the chat topic")},
   });
   openPrivate("t", target);
   openPrivate("t", target);
-  assert.equal(rail.value, true);
-  assert.deepEqual({ ...privateFocus.value }, { ...target, taskId: "t", tick: 2 });
+  assert.deepEqual(opened,[["t",target],["t",target]]);assert.equal(cancelled,2);
+  openPrivate("child",{view:"matter"});assert.deepEqual(sources,["child"]);assert.equal(cancelled,2);
+  const app=readFileSync("web/src/App.vue","utf8"),tasks=readFileSync("web/src/EmployeeTasks.vue","utf8");
+  assert(app.includes(':artifact-target="employeeTaskArtifactFocus"')&&tasks.includes(':artifact-target="artifactTarget?.taskId===selected.id?artifactTarget:null"'));
 });
 
 test("TaskDetail exposes 意图 as the second tab for progressive requirement tasks and renders every requirement version", async () => {

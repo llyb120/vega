@@ -6,7 +6,7 @@ import type { Store } from "./store";
 import type { Task } from "./employee";
 import {effectiveIntent as intent,intentId,validIntent,intentDetail} from "./matter-intent-projection";
 import {HistoryCatalog, projectedIntentKeyPattern,projectedArchiveKeyPattern} from "./historical-matters";
-import {historyPublicationGrant,type BotShare} from "./bot-sharing";
+import {historyPublicationGrant,taskTagFields,type BotShare} from "./bot-sharing";
 import {containsSensitiveEnvelope} from "./review-evidence-store";
 import {modelHistoryMessage} from "./retired-task-history";
 import { fitsTask, memberKey, scopeKey, registeredMatter, type MatterRecord, type MatterMember } from "./matters";
@@ -182,7 +182,7 @@ export async function indexMatterReport(store:Store,e:string,owner:string,t:Task
 }
 
 export type ReadView={user:string;mine:boolean;writable:boolean;alignment:boolean;share?:BotShare;grant?:string};
-type Card={key:string;at:number;kind:Kind|"history_edge"|"archive_report"|"archive_step";title:string;text?:string;detail?:string;older?:string;newer?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;stepSource?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;previewUnavailable?:true;urls?:{name:string;url:string}[]};
+type Card={key:string;at:number;kind:Kind|"history_edge"|"archive_report"|"archive_step";title:string;tag?:string;text?:string;detail?:string;older?:string;newer?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;stepSource?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;previewUnavailable?:true;urls?:{name:string;url:string}[]};
 function publicCard(card:Card){
  if(card.kind!=="intent")return card;
  const {task:_,...safe}=card;return safe;
@@ -238,7 +238,7 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
   }else if(r.rsiGrant||!ordinary(t)||t.matterId!==record.id||
      !fitsTask(record,employee,record.scope.ownerId,t)||memberKey(t)!==r.member||!m||m.taskId!==t.id||m.binding!==r.binding||
      m.scopeKey!==scopeKey(record.scope))continue;
-  const base={key:id,at:r.at,kind:r.kind,...(r.older&&{older:r.older})};
+  const base={key:id,at:r.at,kind:r.kind,...taskTagFields(t,view.share),...(r.older&&{older:r.older})};
   if(r.kind==="step"){
    const found=(t.stepOutputs||[]).filter((s:Step)=>stepId(s)===r.src);if(found.length!==1)continue;
    const s=found[0],c=cuts.get(s.session);if(c?.whole||c?.generation!==s.generation)continue;
@@ -679,7 +679,7 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
    const live=!grant&&matter&&taskId&&(!a||a.kind==="report")?await savedMatterReportFamily(store,e,owner,matterId,taskId,a?.version?{around:exact,version:a.version}:{around:exact,exact}):undefined;
    const native=live&&matter&&await currentNativeReportFamily(store,e,matter,view,live.nativeFamily);
    if(!a){if(!native||!live?.exact)return;a=live.exact;}
-   const card:Card={key:exact,at:a.at,kind:a.kind==="report"?"archive_report":"archive_step",title:a.title,task:a.task,
+   const card:Card={key:exact,at:a.at,kind:a.kind==="report"?"archive_report":"archive_step",title:a.title,task:a.task,...(a.tag&&{tag:a.tag}),
      ...(a.version&&{version:a.version}),...(a.stepSource&&{stepSource:a.stepSource}),...(a.detail!==undefined&&{detail:a.detail}),...(a.urls&&{urls:a.urls}),...(a.previewUnavailable&&{previewUnavailable:true})};
    applyMatterNeighbors(card,matterId,a);
    if(live&&native&&matter){
@@ -711,7 +711,7 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
   }
   if(projectedIntentKeyPattern.test(exact)){
    const p=legacy&&(await legacy.projectedIntents(anchor,exact)).find(v=>v.key===exact);
-   return p&&{matterId,card:{key:p.key,at:p.at,kind:"intent",title:p.goal,text:p.acceptance,detail:p.detail,current:true}};
+   return p&&{matterId,card:{key:p.key,at:p.at,kind:"intent",title:p.goal,...(p.tag&&{tag:p.tag}),text:p.acceptance,detail:p.detail,current:true}};
   }
   if(!matter)return;
   const refs=(await Promise.all([store.object<EventRef>(outcomes,exact),store.object<EventRef>(intents,exact)])).filter((r):r is EventRef=>!!r);
@@ -767,7 +767,7 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
   const refs=native.flatMap(row=>{const r=JSON.parse(row.data) as EventRef;return r.seq<=ceiling&&(r.kind==="intent"||!r.replaced||r.replaced>ceiling)?[{id:row.id,ref:r}]:[];});
   for(const x of refs)eventRefs.set(x.id,x.ref);
   const nativeCards=matter?await project(store,e,matter,view,refs,false,true,grant):[],nativeCurrent=new Set(nativeCards.filter(c=>c.kind==="intent"&&c.current).map(c=>c.task));
-  const projected=l.cards.filter(c=>!nativeCurrent.has(c.task)).map(c=>({key:c.key,at:c.at,kind:"intent" as const,title:c.goal,text:c.acceptance,current:true}));
+  const projected=l.cards.filter(c=>!nativeCurrent.has(c.task)).map(c=>({key:c.key,at:c.at,kind:"intent" as const,title:c.goal,...(c.tag&&{tag:c.tag}),text:c.acceptance,current:true}));
   // A stream that still has candidates defines the lower safe boundary.
   // Do not emit a visible row past an unsearched range in another stream.
   const frontiers=[...(nativeMore?[native.at(-1)!.id]:[]),...(l.more?[l.frontier]:[]),...(h.more?[h.frontier]:[])].sort().reverse();
@@ -843,7 +843,7 @@ export async function readMatterFeed(store:Store,e:string,owner:string,t:Task,vi
    if(lane!=="intents")throw Error("Invalid event reference");
    const card=legacy&&(await legacy.projectedIntents(matter.anchorTaskId||matter.rootTaskId,exact))
      .find(v=>v.key===exact);
-   return card&&{matterId:matter.id,card:{key:card.key,at:card.at,kind:"intent",title:card.goal,text:card.acceptance,detail:card.detail,current:true}};
+   return card&&{matterId:matter.id,card:{key:card.key,at:card.at,kind:"intent",title:card.goal,...(card.tag&&{tag:card.tag}),text:card.acceptance,detail:card.detail,current:true}};
   }
   if(!validKey(exact))throw Error("Invalid event reference");
   const r=await store.object<EventRef>(stream,exact);
@@ -875,7 +875,7 @@ export async function readMatterFeed(store:Store,e:string,owner:string,t:Task,vi
  }
  const nativeCurrent=new Set(cards.filter(c=>c.kind==="intent"&&c.current).map(c=>c.task));
  cards.push(...projected.filter(v=>!nativeCurrent.has(v.task)&&(!more||v.key>frontier)).map(v=>({
-  key:v.key,at:v.at,kind:"intent" as const,title:v.goal,text:v.acceptance,current:true
+  key:v.key,at:v.at,kind:"intent" as const,title:v.goal,...(v.tag&&{tag:v.tag}),text:v.acceptance,current:true
  })));
  cards.sort((a,b)=>a.key===b.key?0:a.key>b.key?-1:1);
  if(cards.length>limit){cards.length=limit;more=true;tail=cards.at(-1)!.key;}

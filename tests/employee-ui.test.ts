@@ -15,7 +15,7 @@ function employeeWorkspace(requested = "", list = [{ id: "ea", activeTasks: 0 },
     user: ref({ id: "alice" }), selectedEmployee: ref(requested), employees: ref([]), activeTaskCount: ref(0), employee: ref({}),
     employeeSessionVersion: ref(0), pruneChatCache: async () => {},
     employeeSession: ref(""), employeeEvent: ref(null), employeeTab: ref("chat"), employeeExecutionOpen: ref(false),
-    employeeTaskFilter: ref("active"), employeeTaskFocus: ref(""), dutyOpen: ref(false), memoryID: ref(""), taskText: ref(""), employeeError: ref(""),
+    employeeTaskFilter: ref("active"), employeeTaskFocus: ref(""), employeeTaskReturn:ref(null),employeeTaskArtifactFocus:ref(null), dutyOpen: ref(false), memoryID: ref(""), taskText: ref(""), employeeError: ref(""),
     employeeComposers: ref({}), creatingEmployee: ref(false), view: ref("employee"), closeNavigation() {},
     ended: (status: string) => ["done", "failed", "stopped", "cancelled", "sealed"].includes(status), toast: (text: string) => notices.push(text),
     api: async (path: string) => { calls.push(path); return path === "/employees" ? list : { id: path.split("?")[0].split("/").at(-1) }; },
@@ -135,7 +135,7 @@ test("employee deletion requires confirmation, removes only its own draft and ch
 
 test("chat task links reveal the matching task and refresh stale lists without jumping across employees", async () => {
   const card = { dataset: { taskId: "task" }, scrollIntoView() {}, focus() {} };
-  const context: any = { view: ref("employee"), selectedEmployee: ref("ea"), employee: ref({ tasks: [] }), employeeTaskFilter: ref("active"), employeeTaskFocus: ref(""), employeeTab: ref("chat"), ended: (status: string) => status === "done", nextTick: async () => {}, document: { querySelectorAll: () => [card] }, toast() {} };
+  const context: any = { view: ref("employee"), selectedEmployee: ref("ea"), employee: ref({ tasks: [] }), employeeTaskFilter: ref("active"), employeeTaskFocus: ref(""), employeeTaskReturn:ref(null),employeeTaskArtifactFocus:ref(null),employeeTab: ref("chat"), ended: (status: string) => status === "done", nextTick: async () => {}, document: { querySelectorAll: () => [card] }, toast() {} };
   context.refreshEmployee = async () => { context.employee.value = { tasks: [{ id: "task", status: "done" }] }; };
   const open = vm.runInNewContext(between("async function openEmployeeTask(", "async function employeeTabChanged(") + "\nopenEmployeeTask", context);
   await open("task");
@@ -274,7 +274,7 @@ test("work panel aligns with group work panel filters, card grid, chain tree and
   assert(panel.includes('class="work-filters"') && panel.includes("全部") && panel.includes("进行中") && panel.includes("待我处理") && panel.includes("等待中") && panel.includes("已结束"));
   assert(panel.includes('class="task-grid"') && panel.includes("groupTasksByChain(") && panel.includes('class="group-chain-card"'));
   assert(panel.includes("<TaskDetail") && panel.includes('aria-label="返回任务列表"') && panel.includes("emit('open', selected.id)"));
-  assert(source.includes('@toggle-work="toggleWorkPanel"') && source.includes(':history="historyTasks"'));
+  assert(!source.includes("<WorkPanel")&&source.includes(':single-record="!!employeeTaskFocus"')&&source.includes(':history="historyTasks"'));
 });
 
 test("partial delivery approval requires the full task detail and clearly offers continue", () => {
@@ -318,6 +318,7 @@ test("openEmployeeTask routes running, attention, waiting and ended tasks into m
     employee: ref({ tasks }),
     employeeTaskFilter: ref("active"),
     employeeTaskFocus: ref(""),
+    employeeTaskReturn:ref(null),employeeTaskArtifactFocus:ref(null),
     employeeTab: ref("chat"),
     ended: (status: string) => ["done", "failed", "stopped", "cancelled", "sealed"].includes(status),
     refreshEmployee: async () => {},

@@ -4,14 +4,14 @@ import {createHash} from "node:crypto";
 import type {Store} from "./store";
 import type {Task} from "./employee";
 import {registeredMatter,scopeKey,taskMatterScope,fitsTask,memberKey,LEGACY_MATTER_EDGE,type LegacyMatterEdge,type MatterRecord,type MatterMember,type MatterScope} from "./matters";
-import {canUseHistoryDialog, type BotShare} from "./bot-sharing";
+import {canUseHistoryDialog,taskTagFields, type BotShare} from "./bot-sharing";
 import {publishedHistory,type DeliveryVersion} from "./delivery-versions";
 import {isFinalDeliveryVersionStatus} from "../../shared/delivery-version-history";
 import {effectiveIntent,intentId,intentDetail} from "./matter-intent-projection";
 import {RETIRED_TASK_HISTORY,deliveryOwnerBinding,retiredContext} from "./retired-task-history";
 import {RSI_MATTER_GRANT,RSI_MATTER_WORK,validRsiGrant,validRsiMatterWork,type RsiMatterGrant,type RsiMatterWork} from "./rsi-matter";
 export type ArchiveView={employee:string;owner:string;user:string;mine:boolean;alignment?:boolean;share?:BotShare};
-type Item={id:string;anchor:string;title:string;createdAt?:number;historical?:true};
+type Item={id:string;anchor:string;title:string;tag?:string;createdAt?:number;historical?:true};
 type Activity="working"|"waiting"|"queued"|"quiet"|"unknown";
 const activityRank:Record<Activity,number>={unknown:0,quiet:1,queued:2,waiting:3,working:4};
 function liveActivity(status:string):Activity{
@@ -41,7 +41,7 @@ function decodeId(v:string){if(!/^old\.[\w-]{1,684}$/.test(v))return;const id=Bu
 export function validCatalogId(v:string){return isNative(v)||!!decodeId(v);}
 function title(t:Shape){return (typeof t.title==="string"&&t.title.trim())||(typeof t.text==="string"&&t.text.trim())||"未命名事项";}
 const cut=(s:string)=>Array.from(s.replace(/\s+/g," ").slice(0,320)).slice(0,80).join("");
-const fields=["id","employeeId","creatorId","title","status","createdAt","finishedAt","matterId","chainId","chainSeq","businessParentId","parentId","retryOf","edgeKind","origin","group","creatorId","scheduleTemplateId","spawnedFromScheduleTemplateId","silent","dutyId","fromDuty"];
+const fields=["id","employeeId","creatorId","title","tag","status","createdAt","finishedAt","matterId","chainId","chainSeq","businessParentId","parentId","retryOf","edgeKind","origin","group","creatorId","scheduleTemplateId","spawnedFromScheduleTemplateId","silent","dutyId","fromDuty"];
 function shape(store:Store,withIntent=false){
  const sqlite=store.db.dialect==="sqlite";
  const obj=[...new Set(fields)].map(k=>"'"+k+"',JSON_EXTRACT(data,'$."+k+"')");
@@ -83,11 +83,11 @@ export const projectedArchiveKeyPattern=/^\d{16}:\d{16}:[ar]:[a-f0-9]{64}$/;
 const eventDigest=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const validTime=(v:unknown):v is number=>Number.isSafeInteger(v)&&Number(v)>0&&Number(v)<=8640000000000000;
 const archiveKey=(at:number,seq:number,k:"a"|"r",identity:unknown)=>order(at)+":"+order(seq)+":"+k+":"+eventDigest(identity);
-export type ProjectedArchiveEvent={key:string;at:number;kind:"history_edge"|"archive_report";title:string;text?:string;detail?:string;task:string;sourceTask?:string;version?:string;older?:string;nativeFamily?:string;saveWitness?:true;archiveRank?:number};
+export type ProjectedArchiveEvent={key:string;at:number;kind:"history_edge"|"archive_report";title:string;text?:string;detail?:string;task:string;sourceTask?:string;tag?:string;version?:string;older?:string;nativeFamily?:string;saveWitness?:true;archiveRank?:number};
 type ArchiveTimelineScope={entry:Item;at:string;edge:string;where:string;args:any[]};
 type ArchiveCandidate={id:string;seq:number;created:number;event_at:number;event_kind:"a"|"r"};
 const order=(n:number)=>String(n).padStart(16,"0");
-export type ProjectedIntent={task:string;at:number;title:string;goal:string;acceptance:string;detail:string;key:string};
+export type ProjectedIntent={task:string;at:number;title:string;tag?:string;goal:string;acceptance:string;detail:string;key:string};
 export class HistoryCatalog {
  private cache=new Map<string,Shape|undefined>();
  private registered=new Map<string,Awaited<ReturnType<typeof registeredMatter>>>();
@@ -160,7 +160,7 @@ export class HistoryCatalog {
   for(const id of plans){
    const stored=planTasks.get(id),g=grants.get(id),t=stored?.task,b=bound(t);
    this.rsiGrants.set(id,g&&stored?.employee===e&&b&&validRsiGrant(g,b.r,b.m,t,e,owner)?
-    {grant:g,item:{id:b.r.id,anchor:t.id,title:cut(b.r.title||title(t)),...(integer(b.r.createdAt)&&{createdAt:b.r.createdAt})}}:undefined);
+    {grant:g,item:{id:b.r.id,anchor:t.id,title:cut(b.r.title||title(t)),...taskTagFields(t,this.v.share),...(integer(b.r.createdAt)&&{createdAt:b.r.createdAt})}}:undefined);
   }
   for(const t of planRows){
    const target=this.rsiGrants.get(t.id);
@@ -210,9 +210,9 @@ export class HistoryCatalog {
   let row:Item;
   if(r){
    const anchor=await this.task(r.anchorTaskId||r.rootTaskId);
-   if(anchor&&await this.visible(anchor)&&(await this.reg(anchor))?.id===r.id)row={id:r.id,anchor:anchor.id,title:cut(r.title||title(anchor)),...(integer(r.createdAt)&&{createdAt:r.createdAt}),...(!ordinary(anchor)&&{historical:true as const})};
-   else row={id:archiveId(p.id),anchor:p.id,title:cut(title(p)),...(integer(p.createdAt)&&{createdAt:p.createdAt}),historical:true};
-  }else row={id:archiveId(p.id),anchor:p.id,title:cut(title(p)),...(integer(p.createdAt)&&{createdAt:p.createdAt}),historical:true};
+   if(anchor&&await this.visible(anchor)&&(await this.reg(anchor))?.id===r.id)row={id:r.id,anchor:anchor.id,title:cut(r.title||title(anchor)),...taskTagFields(anchor,this.v.share),...(integer(r.createdAt)&&{createdAt:r.createdAt}),...(!ordinary(anchor)&&{historical:true as const})};
+   else row={id:archiveId(p.id),anchor:p.id,title:cut(title(p)),...taskTagFields(p,this.v.share),...(integer(p.createdAt)&&{createdAt:p.createdAt}),historical:true};
+  }else row={id:archiveId(p.id),anchor:p.id,title:cut(title(p)),...taskTagFields(p,this.v.share),...(integer(p.createdAt)&&{createdAt:p.createdAt}),historical:true};
   for(const x of path)this.entries.set(x.id,row);return row;
  }
  // Called only from a real host write to an existing unregistered row.
@@ -269,7 +269,7 @@ export class HistoryCatalog {
    if(!record||record.id!==entry.id||scopeKey(record.scope)!==scope||!m?.binding)return;
    binding=m.binding;
   }
-  return {entry,scope,binding,owner:deliveryOwnerBinding(t.ownerToken),created:t.createdAt,taskTitle:cut(typeof t.title==="string"?t.title:"")};
+  return {entry,scope,binding,owner:deliveryOwnerBinding(t.ownerToken),created:t.createdAt,taskTitle:cut(typeof t.title==="string"?t.title:""),...taskTagFields(t,this.v.share)};
  }
 
  /** Only a currently active, ordinary, actually scoped task can supply a
@@ -285,7 +285,7 @@ export class HistoryCatalog {
    if(!record||record.id!==entry.id||scopeKey(record.scope)!==scope||!m?.binding)return;
    binding=m.binding;
   }
-  return {entry,scope,binding,title:cut(typeof t.title==="string"?t.title:""),registered:!!t.matterId};
+  return {entry,scope,binding,title:cut(typeof t.title==="string"?t.title:""),...taskTagFields(t,this.v.share),registered:!!t.matterId};
  }
 
  async exact(id:string){
@@ -390,7 +390,7 @@ export class HistoryCatalog {
     // stable. Revalidate every exact lookup; stale versions do not revive.
     const key=order(v.at)+":"+order(Number(r.seq))+":h:"+intentId(v);
     if(exact&&key!==exact)continue;
-    result.push({task:t.id,at:v.at,title:cut(title(t)),goal:v.goal,acceptance:v.acceptance,detail:intentDetail(v),key});
+    result.push({task:t.id,at:v.at,title:cut(title(t)),...taskTagFields(t,this.v.share),goal:v.goal,acceptance:v.acceptance,detail:intentDetail(v),key});
    }
    if(rows.length<32||exact)break;
    const last=rows.at(-1)!;cursor=last.created+":"+last.seq;
@@ -445,7 +445,7 @@ export class HistoryCatalog {
   if(!t||!v||!ordinary(t)||source.native&&t.matterId||!activeHistory(t.status)||v.at!==a||
      t.intentOwnerOnly&&(!this.v.mine||t.intentOwnerOnly!==this.v.user)||(await this.item(t))?.id!==source.entry.id)return;
   const key=order(a)+":"+order(seq)+":h:"+intentId(v);
-  return {task:t.id,at:v.at,title:cut(title(t)),goal:v.goal,acceptance:v.acceptance,detail:intentDetail(v),key};
+  return {task:t.id,at:v.at,title:cut(title(t)),...taskTagFields(t,this.v.share),goal:v.goal,acceptance:v.acceptance,detail:intentDetail(v),key};
  }
  /** Highest *actually visible* current legacy source for this exact matter.
   * Candidates are scoped/indexed active rows only, in small descending
@@ -552,7 +552,7 @@ export class HistoryCatalog {
       (t.edgeKind!=="follow_up"&&t.edgeKind!=="retry"&&!(t.businessParentId&&Number(t.confirmedBy)>0)))return;
    const label=t.edgeKind==="retry"?"重新处理":"继续处理",key=archiveKey(when,n,"a",[t.id,p.id,legacySourceStamp(t,true)]);
    if(exact&&exact!==key)return;
-   return {key,at:when,kind:"history_edge",title:label+"："+cut(title(t)),text:"基于："+cut(title(p)),detail:cut(title(t))+"；来源："+cut(title(p)),task:t.id,sourceTask:p.id};
+   return {key,at:when,kind:"history_edge",title:label+"："+cut(title(t)),text:"基于："+cut(title(p)),detail:cut(title(t))+"；来源："+cut(title(p)),task:t.id,...taskTagFields(t,this.v.share),sourceTask:p.id};
   }
   // The bounded original metadata identifies a saved version, not a
   // successful publication. Read only exact snapshot header and version
@@ -592,7 +592,7 @@ export class HistoryCatalog {
    }
   }
   return {key:versionKey(v),at:v.at,kind:"archive_report",title:"归档报告："+cut(title(t)),text:p?"基于："+cut(title(p)):"原记录保存的报告",
-    detail:"这是当时保存的报告，未将归档时间视为另一次发布。",task:t.id,version:v.id,...(p&&{sourceTask:p.id}),...(previous&&{older:previous}),...(nativeFamily&&{nativeFamily,archiveRank:v.number}),...(saveWitness&&{saveWitness:true})};
+    detail:"这是当时保存的报告，未将归档时间视为另一次发布。",task:t.id,...taskTagFields(t,this.v.share),version:v.id,...(p&&{sourceTask:p.id}),...(previous&&{older:previous}),...(nativeFamily&&{nativeFamily,archiveRank:v.number}),...(saveWitness&&{saveWitness:true})};
  }
  /** Exact visible frontier from bounded candidates of THIS matter only, not
   * a BOT-wide/global sequence that can disclose unrelated private activity. */

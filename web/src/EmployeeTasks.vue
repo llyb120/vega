@@ -30,7 +30,7 @@ import { reconcileOptimisticStatus } from "./stop-task-state.js";
 import { chainTasks } from "../../shared/task-chain";
 import { taskDisplayTitle } from "./conversation.js";
 import { activityNodes, activityTimeText } from "./task-activity.js";
-const props = defineProps({ continuous: Boolean, running: Array, attention: Array, waiting: Array, history: Array, focusedTask: Object, hasMoreHistory: Boolean, totalHistory: Number, loadingMoreHistory: Boolean, filter: String, focus: String, readonly: Boolean, canEditTags: Boolean, activeTag: String, canManageSchedule: Boolean, act: Function, saveMemory: Function, employeeId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean });
+const props = defineProps({ singleRecord:Boolean,artifactTarget:Object,continuous: Boolean, running: Array, attention: Array, waiting: Array, history: Array, focusedTask: Object, hasMoreHistory: Boolean, totalHistory: Number, loadingMoreHistory: Boolean, filter: String, focus: String, readonly: Boolean, canEditTags: Boolean, activeTag: String, canManageSchedule: Boolean, act: Function, saveMemory: Function, employeeId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean });
 const emit = defineEmits(["filter", "select", "inspect", "chat", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "changed", "credential-submitted", "load-more-history"]);
 const list = ref(null);
 const detailPane = ref(null);
@@ -429,7 +429,7 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <div class="tasks-layout" :class="{ 'show-detail': !!selected && !twoPane }">
+  <div class="tasks-layout" :class="{ 'show-detail': !!selected && !twoPane,'single-record':singleRecord&&!!selected }">
     <section class="task-list-pane" aria-label="任务列表">
       <div class="task-toolbar">
         <div class="task-toolbar-top">
@@ -605,7 +605,7 @@ onBeforeUnmount(() => {
       <p class="task-tip"><Icon name="zap" :size="13" />新任务先由轻量模型起步，涉及编码再在原会话升级。</p>
     </section>
     <section ref="detailPane" class="task-detail-pane" aria-label="任务详情">
-      <TaskDetail v-if="selected" :key="selected.id" :task="selected" :active-schedule-run="selectedActiveScheduleRun" :chain-tasks="selectedChainTasks" :stage-history="selectedContinuous" :continuous="selectedContinuous && (!selected.chainId || asConversation(selected))" :employee-id="employeeId" :api="api" :csrf="csrf" :readonly="readonly" :can-manage-schedule="canManageSchedule" :back="!twoPane" :act="(action, answer) => handleTaskAction(selected, action, answer)" :clients="clients" :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined" :save-memory="saveMemory" :can-open-browser="canOpenBrowser" :can-submit-credential="canSubmitCredential" @inspect="emit('inspect', $event)" @back="emit('select', '')" @select-task="emit('select', $event)" @quote-task="emit('quote-task', $event)" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @edit-schedule="emit('edit-schedule', $event)" @schedule-changed="onDetailScheduleChanged" @credential-submitted="(res) => { emit('credential-submitted', res); emit('changed'); }" />
+      <TaskDetail v-if="selected" :key="selected.id" :task="selected" :active-schedule-run="selectedActiveScheduleRun" :chain-tasks="selectedChainTasks" :stage-history="selectedContinuous" :continuous="selectedContinuous && (!selected.chainId || asConversation(selected))" :employee-id="employeeId" :api="api" :csrf="csrf" :readonly="readonly" :can-manage-schedule="canManageSchedule" :back="!twoPane||singleRecord" :back-label="singleRecord?'返回上一页':undefined" :initial-view="artifactTarget?.taskId===selected.id?'artifacts':'detail'" :artifact-target="artifactTarget?.taskId===selected.id?artifactTarget:null" :act="(action, answer) => handleTaskAction(selected, action, answer)" :clients="clients" :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined" :save-memory="saveMemory" :can-open-browser="canOpenBrowser" :can-submit-credential="canSubmitCredential" @inspect="emit('inspect', $event)" @back="emit('select', '')" @select-task="emit('select', $event)" @quote-task="emit('quote-task', $event)" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @edit-schedule="emit('edit-schedule', $event)" @schedule-changed="onDetailScheduleChanged" @credential-submitted="(res) => { emit('credential-submitted', res); emit('changed'); }" />
       <div v-else class="detail-empty"><Icon name="tasks" :size="32" /><p>选择左侧任务查看进度、计划与结果</p></div>
     </section>
     <TaskSearchModal
@@ -620,6 +620,7 @@ onBeforeUnmount(() => {
 </template>
 <style scoped>
 .tasks-layout { display: grid; grid-template-columns: minmax(340px, 420px) minmax(0, 1fr); flex: 1; min-height: 0; }
+.tasks-layout.single-record{grid-template-columns:minmax(0,1fr)}.tasks-layout.single-record .task-list-pane{display:none}.tasks-layout.single-record .task-detail-pane{display:block}
 .task-list-pane { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--panel-veil, var(--surface)); }
 .task-toolbar { display: grid; gap: 8px; flex: none; padding: 12px; border-bottom: 1px solid var(--border); }
 .task-toolbar-top { display: flex; align-items: center; gap: 6px; }

@@ -225,6 +225,17 @@ export function taskTag(task: Pick<Task, "tag" | "group">, share?: BotShare) {
   const group = task.group;
   return group && share?.sources.includes(group.groupId) ? share.sourceLabels?.[group.groupId] ?? group.name : "";
 }
+/** Store-backed display tag only. A current workspace tag or title is never
+ * substituted for a missing original task tag. The legacy group mapping is
+ * the existing authorized task-tag rule, not a new association. */
+export function visibleTaskTag(task: Pick<Task,"tag"|"group">,share?:BotShare):string|undefined{
+ const value=taskTag({...task,tag:typeof task.tag==="string"?task.tag:undefined},share);
+ if(typeof value!=="string"||!value.trim()||/[\r\n\0-\x1f\x7f]/.test(value)||Array.from(value.trim()).length>40)return;
+ return value.trim();
+}
+export function taskTagFields(task:Pick<Task,"tag"|"group">,share?:BotShare):{tag?:string}{
+ const tag=visibleTaskTag(task,share);return tag?{tag}:{};
+}
 export function cleanTag(input: unknown) {
   check(typeof input === "string" && !/[\r\n\0-\x1f\x7f]/.test(input) && [...input.trim()].length <= 40, 400, "标签须为单行，最多 40 字");
   return input.trim();
