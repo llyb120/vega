@@ -13,7 +13,8 @@ export type MatterScope = {
 };
 export type MatterRecord = {id:string;scope:MatterScope;rootTaskId:string;anchorTaskId?:string;createdAt?:number;title:string};
 export type MatterReplyRef={matterId:string;anchorTaskId:string};
-export type MatterReplyBinding=MatterReplyRef&{proof:string};
+/** A renewal is deliberately not an ordinary task-reply capability. */
+export type MatterReplyBinding=MatterReplyRef&{proof:string;purpose?:"rsi_regrant"};
 export type MatterContext = {session:string;seq:number;attachTaskId?:string;reply?:MatterReplyBinding};
 export type MatterMember = {taskId:string;scopeKey:string;binding?:string};
 export const LEGACY_MATTER_EDGE="matter-legacy-source";
@@ -86,7 +87,7 @@ export async function bindMatterReply(store:Store,employee:string,owner:string,a
  return {matterId,anchorTaskId,proof};
 }
 export async function currentMatterReply(store:Store,employee:string,owner:string|undefined,actor:string,dialog:string,binding:MatterReplyBinding){
- if(!owner)return false;
+ if(!owner||binding.purpose)return false;
  const actual=await bindMatterReply(store,employee,owner,actor,dialog,binding);
  return !!actual&&actual.proof===binding.proof;
 }

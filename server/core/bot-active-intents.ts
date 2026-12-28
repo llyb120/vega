@@ -7,7 +7,7 @@ import type {Task} from "./employee";
 import {HistoryCatalog,activeHistory} from "./historical-matters";
 import {effectiveIntent,validIntent,intentId,intentDetail,type RequirementVersion} from "./matter-intent-projection";
 import {memberKey,currentMatterReply,type MatterRecord} from "./matters";
-import {readRsiMatterGrant,type RsiMatterGrant} from "./rsi-matter";
+import {readRsiMatterGrant,rsiPresentationOrigin,type RsiMatterGrant} from "./rsi-matter";
 import {currentRsiPlan} from "./rsi";
 import {taskTagFields} from "./bot-sharing";
 import {modelHistoryMessage} from "./retired-task-history";
@@ -86,12 +86,13 @@ async function projectOwnerGrant(store:Store,e:string,owner:string,view:ReadView
  let matter=release.matter;
  const origin=t.rsi.handoff;
  if(origin){
-  if(!await currentMatterReply(store,e,owner,owner,t.chatSource.session,origin))return;
+  if(origin.purpose!=="rsi_regrant"&&!await currentMatterReply(store,e,owner,owner,t.chatSource.session,origin))return;
   if(origin.context){
    const source=await modelHistoryMessage(store,origin.session,origin.sourceSeq);
    if(source?.role!=="user"||source.actorId!==owner||source.text?.trim()!==origin.context.scopeText)return;
   }
-  const previous=await store.object<MatterRecord>("matter:"+e,origin.matterId);
+  const previous=origin.purpose==="rsi_regrant"?await rsiPresentationOrigin(store,e,owner,release.grant):
+    await store.object<MatterRecord>("matter:"+e,origin.matterId);
   if(!previous)return;matter=previous;
  }
  const slot=ownerGrantIntentSlot(e,owner,t.id,release.grant,matter.id);

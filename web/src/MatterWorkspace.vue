@@ -71,7 +71,7 @@ const outbox=useOutbox({key:()=>props.employeeId?`emp:${props.employeeId}`:"",st
   try{const page=await props.api("/employees/"+E(message._employeeId)+"/chat?limit=20","GET");sharedOutboxStore.reconcile(ctx.key,page.messages,{active:page.running,markUnconfirmedOnIdle:false});}catch{}}
 });
 const pendingReplies=computed(()=>outbox.items.value.filter(m=>m.matterReply?.matterId===selected.value&&m.sendStatus!=="sent"));
-const confirmedReply=ref(false),rsiHistory=ref(false);
+const confirmedReply=ref(false),rsiHistory=ref(false),rsiRegrant=ref(false);
 const replyAvailable=computed(()=>!props.readOnly&&choice.value?.canReply===true&&confirmedReply.value);
 async function sendMatterReply(){const c=choice.value,content=draft.value.trim();if(!c||!replyAvailable.value||!content)return;replyNotice.value="";
  try{const sent=outbox.enqueue({text:content,_employeeId:props.employeeId,matterReply:{matterId:c.id,anchorTaskId:c.anchor}});draft.value="";await sent;}catch(e){replyNotice.value=e?.message||"暂时无法发送。";}}
@@ -116,7 +116,7 @@ const statusLabel=item=>({working:"正在推进",waiting:"等待处理",queued:"
 let generation=0,directoryGeneration=0,directoryAbort=null,abort=null,detailAbort=null,dead=false,refreshPending=false,intentReadFence=0,projectionEpoch=0,archiveEpoch=0,detailRootKey="";
 const background=coalescedViewportRead(refreshCurrent);
 const E=encodeURIComponent;
-function invalidate(){background.cancel();passiveBusy.value=false;refreshPending=false;detailRootKey="";projectionEpoch++;archiveEpoch++;confirmedReply.value=false;rsiHistory.value=false;++generation;abort?.abort();detailAbort?.abort();busyDetail.value=false;detail.value=null;inline.value=null;}
+function invalidate(){background.cancel();passiveBusy.value=false;refreshPending=false;detailRootKey="";projectionEpoch++;archiveEpoch++;confirmedReply.value=false;rsiHistory.value=false;rsiRegrant.value=false;++generation;abort?.abort();detailAbort?.abort();busyDetail.value=false;detail.value=null;inline.value=null;}
 function clear(){cards.value=[];cursor.value="";title.value="";loaded.value=false;problem.value="";archive.value=[];archiveCursor.value="";archiveOpen.value=false;}
 // A new directory head can be projected while a compact detail hides
 // the directory. Retain that exact receipt only for the newest successful
@@ -201,7 +201,7 @@ async function load(more=false){
  const v=await props.api("/employees/"+E(bot)+"/tasks/"+E(c.anchor)+"/matter-feed?"+q,"GET",undefined,{signal:req.signal});
  if(dead||token!==generation)return;
  if(v.matterId!==c.id||v.lane!==mode||!Array.isArray(v.cards))throw Error("stale");
- confirmedReply.value=v.canReply===true;rsiHistory.value=v.replyMode==="rsi_history";title.value=v.title;cards.value=[...new Map([...(more?cards.value:[]),...v.cards].map(i=>[i.key,i])).values()];cursor.value=v.before||"";loaded.value=true;projectionEpoch++;await nextTick();if(more&&detailScroll.value)detailScroll.value.scrollTop=oldTop+Math.max(0,detailScroll.value.scrollHeight-oldHeight);
+ confirmedReply.value=v.canReply===true;rsiHistory.value=v.replyMode==="rsi_history";rsiRegrant.value=v.replyMode==="rsi_regrant";title.value=v.title;cards.value=[...new Map([...(more?cards.value:[]),...v.cards].map(i=>[i.key,i])).values()];cursor.value=v.before||"";loaded.value=true;projectionEpoch++;await nextTick();if(more&&detailScroll.value)detailScroll.value.scrollTop=oldTop+Math.max(0,detailScroll.value.scrollHeight-oldHeight);
  if(v.updateReceipt&&props.active&&token===generation&&bot===props.employeeId&&showingDetail.value&&!detail.value&&!archiveOpen.value)emit("seen-update","intent",v.updateReceipt,bot);
 
  }catch{if(!dead&&token===generation){clear();problem.value="这份事项记录暂时不可查看。";}}
@@ -276,7 +276,7 @@ async function refreshCurrent(signal,live){
   // Apply the newly authorized range atomically. Keep the chosen report
   // and scroll position in place; never reopen after a user explicitly
   // closes it or selects another version while this background read runs.
-  confirmedReply.value=page.first.canReply===true;rsiHistory.value=page.first.replyMode==="rsi_history";title.value=page.first.title;
+  confirmedReply.value=page.first.canReply===true;rsiHistory.value=page.first.replyMode==="rsi_history";rsiRegrant.value=page.first.replyMode==="rsi_regrant";title.value=page.first.title;
   cards.value=[...new Map(page.rows.filter(i=>validity===intentReadFence||i.kind!=="intent").map(i=>[i.key,i])).values()];cursor.value=page.before;problem.value="";projectionEpoch++;
   if(originals&&archiveOpen.value&&archive.value===priorArchive){archive.value=[...new Map(originals.rows.map(r=>[r.task,r])).values()];archiveCursor.value=originals.before;archiveEpoch++;}
   const visibleSource=key=>!!key&&cards.value.some(x=>x.key===key);
@@ -522,7 +522,8 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
      <div class="reply-section" v-if="replyAvailable">
       <div v-if="replyNotice" class="reply-notice" role="status">{{replyNotice}} <button class="ghost" type="button" @click="emit('open-chat')">查看对话</button></div>
       <div v-for="r in pendingReplies" :key="r.clientMessageId" class="reply-status" role="status"><span>{{r.sendStatus==='failed'?(r.sendError||'未送达'): '正在发送…'}}</span><button v-if="r.sendStatus==='failed'" type="button" class="ghost" @click="outbox.retry(r)">重试</button><button v-if="r.sendStatus==='failed'" type="button" class="ghost" @click="outbox.remove(r)">移除</button></div>
-      <form class="matter-reply" @submit.prevent="sendMatterReply"><textarea v-model="draft" rows="1" aria-label="回复此事项" placeholder="回复此事项…"></textarea><button type="submit" :disabled="!draft.trim()" aria-label="发送事项回复"><Icon name="send" :size="20"/></button></form>
+      <p v-if="rsiRegrant" class="reply-notice">旧委托已停止。如需继续，请明确新的持续跟进要求。</p>
+      <form class="matter-reply" @submit.prevent="sendMatterReply"><textarea v-model="draft" rows="1" aria-label="回复此事项" :placeholder="rsiRegrant?'重新委托此事项…':'回复此事项…'"></textarea><button type="submit" :disabled="!draft.trim()" aria-label="发送事项回复"><Icon name="send" :size="20"/></button></form>
      </div>
      <p v-else-if="rsiHistory&&!readOnly" class="reply-notice">持续委托记录；调整委托请在对话中说明。<button type="button" class="ghost" @click="emit('open-chat')">返回对话</button></p>
      <p v-else class="reply-notice">{{readOnly?'此事项仅供查看。':busy?'正在确认可回复范围…':'无法确认此事项属于当前对话，仍可查看原记录。'}}</p>

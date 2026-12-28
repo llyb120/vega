@@ -130,6 +130,7 @@ jobs:
           tests/rsi-chat.test.ts
           tests/rsi-handoff-http.test.ts
           tests/rsi-contextual-cadence-http.test.ts
+          tests/rsi-native-regrant-http.test.ts
           tests/rsi-loop.test.ts
           tests/rsi-batch.test.ts
           tests/rsi-batch-integration.test.ts
@@ -235,7 +236,7 @@ jobs:
             VEGA_AVATAR_HD_GROUP="$group" node --import tsx --test --test-concurrency=1 --test-timeout=240000 tests/avatar-hd-sample-browser.test.ts || exit 1
           done
           # Separate real fixture Auth lifecycles; do not exceed the shared login quota.
-          VEGA_MATTER_SCENARIOS=active-order,active-order-readonly,active-order-directory,matter-revisions,matter-revisions-readonly,chat-matter-link,rsi-record-fallback,unified-shell,unified-shell-readonly,revision-reference,intention-markdown,nav-cold-readonly,artifact-versions node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
+          VEGA_MATTER_SCENARIOS=active-order,active-order-readonly,active-order-directory,matter-revisions,matter-revisions-readonly,chat-matter-link,rsi-record-fallback,rsi-native-regrant,rsi-native-regrant-readonly,unified-shell,unified-shell-readonly,revision-reference,intention-markdown,nav-cold-readonly,artifact-versions node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           VEGA_MATTER_SCENARIOS=refresh-matter,refresh-artifact,refresh-matter-revoke,refresh-artifact-revoke,refresh-paged-matter,refresh-paged-artifact,refresh-ended-intent,refresh-remove-matter-slot,refresh-remove-artifact-slot,refresh-remove-opened-slot,refresh-pending-older,refresh-remove-recheck-slot,responsive-tag-long,responsive node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           VEGA_MATTER_SCENARIOS=desktop-side-panel,desktop-side-panel-readonly,desktop-side-panel-artifacts,desktop-side-panel-switch,chat-side-matter-link,desktop-side-badge-switch,navigation,nav-cold node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           node --import tsx --test --test-concurrency=1 --test-timeout=180000 tests/employee-aux-workspace-browser.test.ts
