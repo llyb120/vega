@@ -706,7 +706,9 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     const row=s.rows.find(r=>r.seq===seq);
     if(!row||excluded(row)||row.role!=="tool"&&!(row.role==="user"&&row.backgroundJobs?.length))continue;
     const saved=await store.message(s.session.id,seq);
-    if(!saved||rowDigest(saved)!==rowDigest(row))continue;
+    if(!saved)continue;
+    const observedDigest=rowDigest(row);
+    if(rowDigest(saved)!==observedDigest)continue;
     const source=await store.session(s.session.id).catch(()=>undefined),sourceCut=await retiredContext(store,s.session.id);
     if(!source||currentScope(source)!==currentScope(s.session)||sourceCut?.whole||sourceCut?.generation!==s.retirement)continue;
     const author=await exactAuthor(store,source,s.rows,row);
@@ -717,11 +719,11 @@ export async function buildHostProofSummary(store:Store,root:Session,task:Task,i
     const labelTool=row.name&&/^[a-z][a-z0-9_]{0,48}$/.test(row.name)?row.name:row.backgroundJobs?.length?"后台进程":"工具";
     const causal=causalByRef.get(p.ref);
     const state=negative?"failed":row.commandReceipt?.running?"pending":p.ok&&(!causal||causal.state==="observed_at"||causal.state==="invalidated")?"observed":"unknown";
-    const proofRef="pr-"+partialDigest([scopeDigest,root.id,p.ref,rowDigest(row),identity.sourceHash,identity.archiveManifestHash]);
+    const proofRef="pr-"+partialDigest([scopeDigest,root.id,p.ref,observedDigest,identity.sourceHash,identity.archiveManifestHash]);
     const rawReadable=!!(author&&row.name&&eligibleRawTool(row.name)&&row.text&&usable(identity.availability)&&
       !containsSensitiveEnvelope(row.text)&&redact.text(row.text)===row.text);
     const binding:SourceBinding={session:source.id,seq,canonical:p.ref,proofRef,scope:stableScope(source),currentScope:currentScope(source),
-      generation:sourceCut?.generation,rowDigest:rowDigest(row),runDigest:runDigest(source,seq),...identity,negative,required:required.has(p.ref),rawReadable,...author,
+      generation:sourceCut?.generation,rowDigest:observedDigest,runDigest:runDigest(source,seq),...identity,negative,required:required.has(p.ref),rawReadable,...author,
       ...(!required.has(p.ref)&&reported.has(p.ref)&&!originalWindow.has(p.ref)&&{reportOnly:true as const}),
       ...(causal&&{causal:{state:causal.state,kind:causal.kind,rowHash:causal.rowHash,relation:causal.relation,after:causal.after,invalidatedBy:causal.invalidatedBy,tool:causalTool(causal.tool),...(processResult(causal)&&{processResult:processResult(causal)})}})};
     bindings.set(p.ref,binding);
@@ -963,10 +965,14 @@ async function sourceRow(store:Store,p:HostProofSummaryV1,b:SourceBinding,root:S
   const source=await store.session(b.session).catch(()=>undefined),cut=await retiredContext(store,b.session);
   if(!source||!frameLinked(root,source,p.taskId)||stableScope(source)!==b.scope||strict&&currentScope(source)!==b.currentScope||
       cut?.whole||cut?.generation!==b.generation||runDigest(source,b.seq)!==b.runDigest)return;
-  const row=await store.message(b.session,b.seq);
+  // Read the signed call and its receipt at the same database instant.
+  // This is a fresh, source-local PK lookup on every guard, not a cache
+  // across phases, versions, users, or calls to the commit guard.
+  const pair=b.authorSeq===undefined?undefined:await store.messagesBySeqs(b.session,[b.authorSeq,b.seq]);
+  const row=pair?pair.find(m=>m.seq===b.seq):await store.message(b.session,b.seq);
   if(!row||excluded(row)||rowDigest(row)!==b.rowDigest)return;
   if(b.authorSeq!==undefined){
-    const a=await store.message(b.session,b.authorSeq);
+    const a=pair?.find(m=>m.seq===b.authorSeq);
     if(!a||a.role!=="assistant"||a.error||excluded(a)||partialDigest([a.seq,a.at,a.calls])!==b.authorDigest)return;
   }
   return {source,row};
@@ -1008,6 +1014,8 @@ export async function hostProofCurrent(store:Store,p:HostProofSummaryV1,task:Tas
     }
     if(b.required&&(!usable(b.availability)||redact.text(row.text||"")!==(row.text||"")))return false;
   }
+  // The final asynchronous read/verification may itself overlap cancellation.
+  signal.throwIfAborted();
   return true;
 }
 

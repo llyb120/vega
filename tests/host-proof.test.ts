@@ -632,3 +632,35 @@ test("freeze and project only complete report statements, including previous sig
     assert.equal(projectHostRequirementSources(legacy,whole)?.[0]?.evidenceText,undefined);
   } finally {await store.close();}
 });
+
+test("live proofs bind each call and receipt in one fresh database read",async()=>{
+  const store=await Store.open(":memory:");
+  try {
+    const {root,task}=await fixture(store);
+    const records=await Promise.all(["north","south","east","west"].map((text,i)=>record(store,root,text,"call-"+i)));
+    const proof=await build(store,root,task,records.map(x=>x.proof));assert.ok(proof);
+    const point=store.message.bind(store), bySeqs=store.messagesBySeqs.bind(store);
+    let singles=0;const pairs:number[][]=[];
+    store.message=async(...args)=>{singles++;return point(...args);};
+    store.messagesBySeqs=async(s,seqs)=>{pairs.push([...seqs]);return bySeqs(s,seqs);};
+    assert.equal(await hostProofCurrent(store,proof,task,new Redactor(),signal),true);
+    assert.equal(singles+pairs.length,4,"one current pair read per bound receipt");
+    assert.deepEqual(pairs.map(x=>[...x].sort((a,b)=>a-b)),proof.sources.map(b=>[b.authorSeq,b.seq]));
+    await store.run("DELETE FROM messages WHERE session=? AND seq=?",root.id,proof.sources[1]!.authorSeq!);
+    assert.equal(await hostProofCurrent(store,proof,task,new Redactor(),signal),false);
+  } finally { await store.close(); }
+});
+test("cancellation in the final source read cannot accept a task",async()=>{
+  const store=await Store.open(":memory:");
+  try {
+    const {root,task}=await fixture(store),rec=await record(store,root,"observed","last-call");
+    const proof=await build(store,root,task,[rec.proof]);assert.ok(proof);
+    const controller=new AbortController(),point=store.message.bind(store),many=store.messagesBySeqs.bind(store);
+    // Abort at the same boundary in a two-read implementation or a paired read:
+    // successful DB completion of the final author's row, before guard return.
+    const author=proof.sources[0]!.authorSeq;assert.ok(author);
+    store.message=async(s,seq)=>{const row=await point(s,seq);if(seq===author)controller.abort();return row;};
+    store.messagesBySeqs=async(s,seqs)=>{const rows=await many(s,seqs);if(seqs.includes(author))controller.abort();return rows;};
+    await assert.rejects(()=>hostProofCurrent(store,proof,task,new Redactor(),controller.signal),{name:"AbortError"});
+  } finally { await store.close(); }
+});
