@@ -289,7 +289,7 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
     ? partialDigest([task.revision || 0, task.cycleBoundarySeq || 0, draftBody.trim().replace(/\r\n/g, "\n")]) : undefined;
   const sameReport = draftKey && (last?.status === "gaps" || last?.status === "reviewing" || last?.status === "unavailable");
   const samePolicy = last?.ownerOnly === ownerOnly && (skippedBySetting ? last?.reviewSkipped && !isFinalDeliveryVersionStatus(last.status) : !last?.reviewSkipped);
-  if (samePolicy && last && (status !== "reviewing" || !isFinalDeliveryVersionStatus(last.status)) &&
+  if (samePolicy && last && (isFinalDeliveryVersionStatus(status) || !isFinalDeliveryVersionStatus(last.status)) &&
       (last.chars === text.length || sameReport)) {
     const prior = await store.object<Snapshot>(KIND, last.id);
     if (prior && (prior.hostProof?.acceptance.digest??null)===(hostProof?.acceptance.digest??null) &&

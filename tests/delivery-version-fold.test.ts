@@ -146,7 +146,7 @@ test("version family rules isolate tasks, employees, and deliverables while fold
   assert.deepEqual(t1Final.foldedSeqs, [11, 12]);
 });
 
-test("server upserts 5 historical drafts in place, tracks updatedAfter sync across intervening messages, settles in place, and persists across restart", async (t) => {
+test("server retains 5 drafts in task detail across restart without chat updates; only the actual final is published", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "vega-version-fold-srv-"));
   const dbPath = join(dir, "test.sqlite");
   let store = await Store.open(dbPath);
@@ -220,28 +220,15 @@ test("server upserts 5 historical drafts in place, tracks updatedAfter sync acro
   const beforeSettle = await store.messages(chat.id);
   const t1Msgs = beforeSettle.filter((m) => m.topicTaskId === t1.taskId && m.deliveryVersion);
   const t2Msgs = beforeSettle.filter((m) => m.topicTaskId === t2.taskId && m.deliveryVersion);
-  assert.equal(t1Msgs.length, 1, "5 drafts of t1 must stay folded in 1 DB message row");
-  assert.equal(t2Msgs.length, 1, "t2 must keep its own separate DB message row");
-  assert.equal(t1Msgs[0].deliveryVersionHistory?.length, 5);
-  assert.deepEqual(t1Msgs[0].deliveryVersionHistory?.map((v) => v.number), [1, 2, 3, 4, 5]);
-  assert.equal(t1Msgs[0].deliveryVersion?.number, 5);
-  assert.equal(t1Msgs[0].deliveryVersionSettled, false);
-  const family=t1Msgs[0].deliveryVersion?.revisionFamily;
-  if(family){assert.ok(t1Msgs[0].deliveryVersionHistory?.every(v=>v.revisionFamily===family));assert.notEqual(t2Msgs[0].deliveryVersion?.revisionFamily,family);}
-
-  // Incremental sync with ?after=lastSeq&updatedAfter=0 MUST return the updated t1 row (seq 1 <= lastSeq 3)!
-  const tailSeq = beforeSettle.at(-1)!.seq!;
-  assert.ok(tailSeq > t1Msgs[0].seq!, "intervening messages must sit after t1 history seq");
-  const sync1 = await chatHistory(store, chat.id, new URLSearchParams(`after=${tailSeq}&updatedAfter=0`));
-  assert.equal(sync1.messages.length, 1);
-  assert.equal(sync1.messages[0].seq, t1Msgs[0].seq);
-  assert.equal(sync1.messages[0].deliveryVersionHistory?.length, 5);
-  assert.ok((sync1.updateRev || 0) > 0);
-
-  // Once client catches up to updateRev, ?after=tailSeq&updatedAfter=rev returns 0 rows.
-  const sync2 = await chatHistory(store, chat.id, new URLSearchParams(`after=${tailSeq}&updatedAfter=${sync1.updateRev}`));
-  assert.equal(sync2.messages.length, 0);
-
+  assert.equal(t1Msgs.length,0);assert.equal(t2Msgs.length,0);
+  const versions=(await emp.findTask(t1.taskId))!.deliveryVersions!;
+  assert.deepEqual(versions.map(v=>v.number),[1,2,3,4,5]);
+  assert(versions.every(v=>v.status==="gaps"));
+  const family=versions[0].revisionFamily;
+  if(family)assert(versions.every(v=>v.revisionFamily===family));
+  const tailSeq=beforeSettle.at(-1)!.seq!;
+  const sync1=await chatHistory(store,chat.id,new URLSearchParams(`after=${tailSeq}&updatedAfter=0`));
+  assert.equal(sync1.messages.length,0);
   // Now settle t1 with final delivery (V6) via accept_partial / final delivery path.
   const finalTool = await store.append(t1.session.id, { role: "tool", name: "read", text: "最终验证全部通过" });
   const finalRef = (await store.append(t1.session.id, { role: "assistant", model: "p/t", text: "最终完整报告" })).seq!;
@@ -284,15 +271,11 @@ test("server upserts 5 historical drafts in place, tracks updatedAfter sync acro
     }, false);
   });
 
-  // Incremental sync picks up BOTH the settled history card update (seq 1) AND the new final delivery (seq 4).
-  const syncAfterSettle = await chatHistory(store, chat.id, new URLSearchParams(`after=${tailSeq}&updatedAfter=${sync1.updateRev}`));
-  assert.equal(syncAfterSettle.messages.length, 2);
-  assert.equal(syncAfterSettle.messages[0].seq, t1Msgs[0].seq);
-  assert.equal(syncAfterSettle.messages[0].deliveryVersionSettled, true);
-  assert.match(syncAfterSettle.messages[0].text!, /已结算/);
-  assert.equal(syncAfterSettle.messages[1].delivery, true);
-  if(family)assert.equal(syncAfterSettle.messages[1].deliveryVersion?.revisionFamily,family);
-  assert.match(syncAfterSettle.messages[1].text!, /修订说明/);
+  const syncAfterSettle=await chatHistory(store,chat.id,new URLSearchParams(`after=${tailSeq}&updatedAfter=0`));
+  assert.equal(syncAfterSettle.messages.length,1);
+  assert.equal(syncAfterSettle.messages[0].delivery,true);
+  if(family)assert.equal(syncAfterSettle.messages[0].deliveryVersion?.revisionFamily,family);
+  assert.match(syncAfterSettle.messages[0].text!,/修订说明/);
 
   // Simulate full restart: close store + engine and reopen SQLite from disk.
   emp.busy.delete(t1.taskId);
@@ -306,15 +289,16 @@ test("server upserts 5 historical drafts in place, tracks updatedAfter sync acro
 
   const reloaded = await store.messages(chat.id);
   const t1After = reloaded.filter((m) => m.topicTaskId === t1.taskId && m.deliveryVersion);
-  assert.equal(t1After.length, 2, "after restart: exactly 1 history message + 1 final delivery message");
-  assert.equal(t1After[0].deliveryVersionHistory?.length, 5);
-  assert.equal(t1After[0].deliveryVersionSettled, true);
-  assert.equal(t1After[1].delivery, true);
-  assert.equal(t1After[1].deliveryVersion?.status, "final");
-  assert.match(t1After[1].text!, /修订说明/);
+  assert.equal(t1After.length,1);
+  assert.equal(t1After[0].delivery,true);
+  assert.equal(t1After[0].deliveryVersion?.status,"final");
+  assert.match(t1After[0].text!,/修订说明/);
+  const recovered=await (await engine.employee.for(employeeId)).findTask(t1.taskId);
+  assert.deepEqual(recovered?.deliveryVersions?.filter(v=>v.status==="gaps").map(v=>v.id),versions.map(v=>v.id));
+
 });
 
-test("group chat upserts delivery version history in place with messageUpdated=true, unreadDelta=0, and scoped topic sync", async (t) => {
+test("group drafts stay in task detail without unread events or scoped chat updates", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "vega-version-fold-grp-"));
   const store = await Store.open(join(dir, "test.sqlite"));
   await store.put("models.dev",{at:Date.now(),data:{}});
@@ -378,22 +362,12 @@ test("group chat upserts delivery version history in place with messageUpdated=t
 
   const groupMsgs = await store.messages(group.session);
   const versionMsgs = groupMsgs.filter((m) => m.deliveryVersion);
-  assert.equal(versionMsgs.length, 1, "group chat must merge 3 drafts into 1 row");
-  assert.deepEqual(versionMsgs[0].deliveryVersionHistory?.map((v) => v.number), [1, 2, 3]);
-  // First draft emits unreadDelta=1, subsequent in-place updates emit messageUpdated=true & unreadDelta=0.
-  const firstEvent = groupEvents.find((e) => e.messageSeq === versionMsgs[0].seq && !e.messageUpdated);
-  const updatedEvents = groupEvents.filter((e) => e.messageSeq === versionMsgs[0].seq && e.messageUpdated === true);
-  assert.ok(firstEvent, "initial group history card must emit normal event");
-  assert.equal(updatedEvents.length, 2, "V2 and V3 must emit messageUpdated=true");
-  assert(updatedEvents.every((e) => e.unreadDelta === 0), "in-place updates must not bump group unread");
-
-  // Topic-scoped incremental fetch with updatedAfter=0 also picks up the updated history row!
-  const scoped = await engine.groups.topicMessages(group, taskId);
-  const tailSeq = groupMsgs.at(-1)!.seq!;
-  const scopedSync = await chatHistory(store, group.session, new URLSearchParams(`after=${tailSeq}&updatedAfter=0`), scoped);
-  assert.equal(scopedSync.messages.length, 1);
-  assert.equal(scopedSync.messages[0].seq, versionMsgs[0].seq);
-  assert.equal(scopedSync.messages[0].deliveryVersionHistory?.length, 3);
+  assert.equal(versionMsgs.length,0);
+  assert.deepEqual((await emp.findTask(taskId))!.deliveryVersions!.map(v=>v.number),[1,2,3]);
+  assert.equal(groupEvents.filter(e=>e.row?.deliveryVersion || e.messageUpdated===true).length,0);
+  const scoped=await engine.groups.topicMessages(group,taskId);
+  const tailSeq=groupMsgs.at(-1)!.seq!;
+  assert.equal((await chatHistory(store,group.session,new URLSearchParams(`after=${tailSeq}&updatedAfter=0`),scoped)).messages.length,0);
   emp.busy.delete(taskId);
 });
 

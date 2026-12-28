@@ -71,6 +71,7 @@ jobs:
           tests/task-causal-chain.test.ts
           tests/coverage.test.ts
           tests/delivery-quality.test.ts
+          tests/repair-publication-http.test.ts
           tests/model-name-sync.test.ts
           tests/provider-name-refresh.test.ts
           tests/model-cap-retention.test.ts

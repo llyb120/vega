@@ -58,10 +58,7 @@ import { materializePreview, removeTaskPreviews, type CollectedPreview, type Pre
 import { createPreviewManifest, verifyArchivedPreviewManifest, type PreviewManifest } from "./stage-preview-manifest";
 import { choicePrompt, deliveryChoice, deliveryQuestions, questionNotice } from "./delivery-questions";
 import {
-  buildHistoryVersionMessage,
-  buildSettledHistoryMessage,
   deliveryFinalNoticeId,
-  deliveryHistoryNoticeId,
   readDeliveryVersion,
   readHostProofSummary,
   readReviewRetryProposal, restoreReviewRetry, loadRevisionBase, restoreRevisionMaterial, reportFrame, REVIEW_RETRY_KIND, type ReviewRetryPointer,
@@ -73,7 +70,7 @@ import {
   type DeliveryVersion,
   publishedHistory, publishedLaunchHistory,
 } from "./delivery-versions";
-import { isFinalDeliveryVersionStatus, type DeliveryVersionEntry } from "../../shared/delivery-version-history";
+import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 import { PARTIAL_OFFER_KIND, PARTIAL_OFFER_STALE, PARTIAL_REVIEW_REQUIRED, PARTIAL_REVIEW_INSTRUCTION, UNVERIFIED_DRAFT_KIND, UNVERIFIED_DRAFT_STALE, isRiskPartial, onlyPreventedActions, partialDigest, partialFence, partialFileDigest, type ReviewedPartial, type UnverifiedDraftOffer } from "./partial-delivery";
 import { promptRoute } from "./prompt-route";
 import { assert, id, clone, clip, sleep, type Obj } from "./util";
@@ -2774,40 +2771,7 @@ export class Employee {
     this.store.afterCommit(() => this.runtime.emit("employee_changed", { employeeId: this.employeeId }));
     return true;
   }
-  /** Merge a non-final delivery version into this deliverable family's single history-version chat message in place. */
-  private async upsertDeliveryHistoryNotice(
-    chatSession: string | undefined,
-    task: Task,
-    entry: DeliveryVersionEntry,
-    opts?: { interimVersion?: string },
-  ): Promise<boolean> {
-    const family=task.deliveryVersions?.find(v=>v.id===entry.id)?.revisionFamily;
-    const noticeId = deliveryHistoryNoticeId(this.employeeId, task, entry.deliverableId,family);
-    return this.upsertNoticeToChat(
-      chatSession,
-      task,
-      noticeId,
-      (existing) => buildHistoryVersionMessage(existing, task, entry, noticeId, opts),
-      false,
-    );
-  }
-  /** Refresh this deliverable family's history-version chat message in place when the task settles. */
-  private async syncDeliveryHistoryOnSettle(
-    chatSession: string | undefined,
-    task: Task,
-    deliverableId = "default",
-    revisionFamily?:string,
-  ): Promise<boolean> {
-    const noticeId = deliveryHistoryNoticeId(this.employeeId, task, deliverableId,revisionFamily);
-    return this.upsertNoticeToChat(
-      chatSession,
-      task,
-      noticeId,
-      (existing) => (existing ? buildSettledHistoryMessage(existing, task, noticeId) : null),
-      false,
-    );
-  }
-  /** Publish or update a standalone final delivery message in place, and mark any prior draft history card settled. */
+  /** Publish a real host delivery. Private snapshots are never chat messages. */
   private async publishFinalDeliveryToChat(
     chatSession: string | undefined,
     task: Task,
@@ -2895,8 +2859,6 @@ export class Employee {
     } else {
       posted = await this.toChat(chatSession, task.group, message, wake);
     }
-    await this.syncDeliveryHistoryOnSettle(chatSession, task, message.deliveryVersion?.deliverableId,family);
-    if(family)await this.syncDeliveryHistoryOnSettle(chatSession,task,message.deliveryVersion?.deliverableId);
     return posted;
     };
     return eligible||rsiPublication?this.store.transaction(publish):publish();
@@ -3914,8 +3876,8 @@ export class Employee {
     }, { schedule: false }).catch(e => console.warn("Failed to settle interrupted review", e));
   }
 
-  // Coding verification precedes execute("complete"). Show a submitted text
-  // report while it runs, but defer attachments until the normal file checks.
+  // Coding verification precedes completion. Retain the submitted draft in task
+  // detail; defer attachments and public notification until normal acceptance.
   async beginCodingReport(task: Task, args: Obj, audit: HostDeliveryGate, source?:CompletionReportSource) {
     if(args.reportBody!==undefined && (!source || partialDigest(args.reportBody)!==source.digest))return;
     const sid = task.workSession;
@@ -3958,12 +3920,6 @@ export class Employee {
             !await this.mayShowReport(t, history.rows, git) || !await readDeliveryVersion(this.store, this.employeeId, t, pending.id)) return false;
         const saved = await saveDeliveryVersion(this.store, this.employeeId, t, proposal,
           ready ? "draft" : gaps ? "gaps" : "unavailable", versionFiles, body, missing);
-        if (!ready && saved && result) {
-          const v = saved.version;
-          await this.upsertDeliveryHistoryNotice(t.group ? undefined : state.chatSession, t,
-            { id: v.id, number: v.number, status: v.status, at: v.at,
-              text: gaps ? "实现验证发现待核查项，完整报告已保留。" : "实现验证未完成，完整报告已保留。" }, {});
-        }
         return !!saved;
       });
       if (!updated) await this.endInterruptedReport(task.id, pending);
@@ -5891,12 +5847,8 @@ export class Employee {
                     // Persist the exact draft without a provisional approval.
                     // Repeated identical host gaps pause; they never trigger a
                     // model audit, auto-accept, or an external operation replay.
-                    if(count<3&&!lengthIssue){
-                      if(saved)await this.upsertDeliveryHistoryNotice(t.group?undefined:s.chatSession,t,
-                        {id:saved.version.id,number:saved.version.number,status:saved.version.status,at:saved.version.at,
-                          text:"宿主检查发现缺口，原稿保留，尚未交付。",...(saved.version.deliverableId&&{deliverableId:saved.version.deliverableId})},{});
-                      return false;
-                    }
+                    // The original stays available in task detail; automatic repairs never publish it.
+                    if(count<3&&!lengthIssue)return false;
                     this.clearRecovery(t);await this.discardUnverifiedDraft(t);delete t.interimDelivery;delete t.replyRepair;
                     const quiet=shareable&&!t.schedule&&!t.scheduleTemplateId&&!t.partialDelivery&&!lengthIssue;
                     t.status=quiet?"review_paused":"waiting";t.nextCheckAt=0;
@@ -5907,13 +5859,6 @@ export class Employee {
                       ...(!quiet&&{quickActions:[{label:lengthIssue?"修改回复":"继续补证",reply:lengthIssue?"修改回复":"继续补证",tone:"primary" as const}]})};
                     delete t.waitStreak;delete t.waitYieldToNextCycle;
                     this.note(s,t,quiet?"progress":"help","系统",t.waiting);
-                    // Settle the already visible gap card with the current
-                    // paused status. Do not leave a running badge or send a
-                    // second conclusion for the same immutable version.
-                    if(saved&&quiet)await this.upsertDeliveryHistoryNotice(t.group?undefined:s.chatSession,t,
-                      {id:saved.version.id,number:saved.version.number,status:saved.version.status,at:saved.version.at,
-                        text:"宿主核查已暂停，原稿保留，尚未交付。\n\n待核查："+clip(verdict.missing[0],220),
-                        ...(saved.version.deliverableId&&{deliverableId:saved.version.deliverableId})},{});
                     if(t.scheduleTemplateId)this.syncTemplateFromChild(s,t,Date.now());
                     return true;
                   });
@@ -12578,12 +12523,19 @@ export class Employee {
           tasks: [{ id: task.id, title: task.title || task.text.slice(0, 80), status: task.status }],
         }, false);
       }
-      if (task?.status === "review_paused" && !task.reviewHold?.versionId && !task.silent && (postProfile.chatSession || task.group)) {
-        await this.toChat(postProfile.chatSession, task.group, {
-          role: "assistant", text: "**核查暂停**\n\n" + task.waiting, progress: true,
-          taskNoticeId: partialDigest([this.employeeId, task.id, task.workSession, task.revision, "review_paused", task.waiting]),
-          tasks: [{ id: task.id, title: task.title || task.text.slice(0, 80), status: task.status }],
-        }, false);
+      if (task?.status === "review_paused" && (task.reviewHold?.repair || !task.reviewHold?.versionId) &&
+          !task.silent && (postProfile.chatSession || task.group)) {
+        const id=partialDigest([this.employeeId,task.id,task.workSession,task.revision,"review_paused",task.waiting]);
+        const message:Message={
+          role:"assistant", progress:true, taskNoticeId:id,
+          text:task.reviewHold?.repair ? "现有材料不足以给出可靠结论，这次已暂停。补充来源或调整要求后可以继续。" : "**核查暂停**\n\n"+task.waiting,
+          tasks:[{id:task.id,title:task.title||task.text.slice(0,80),status:task.status}],
+        };
+        // The repair draft used to be creator-only. Do not widen that audience
+        // or send it twice on replay just because the block is now plain text.
+        if(task.reviewHold?.repair && task.reviewHold.versionId)
+          await this.upsertNoticeToChat(postProfile.chatSession,task,id,existing=>existing?null:message,false,{message,broadcast:false});
+        else await this.toChat(postProfile.chatSession,task.group,message,false);
       }
       if ((postProfile.chatSession || task?.group) && task && (delivered || adviserFailure || ["waiting", "approval"].includes(task.status))) {
         // Chat stays brief for done (full evidence lives on task.result / TaskDetail / export).
@@ -12591,13 +12543,16 @@ export class Employee {
         const receipt = delivered ? deliveryNotice(task) : undefined;
         const latest = task.deliveryVersions?.at(-1);
         const version = latest && ((delivered && (isFinalDeliveryVersionStatus(latest.status))) ||
-          (task.status === "waiting" && task.reviewHold?.versionId === latest.id) ||
+          (task.status === "waiting" && task.reviewHold?.versionId === latest.id && !task.reviewHold?.repair && !task.reviewHold?.decision) ||
           (task.status === "approval" && task.partialDelivery && !isRiskPartial(task) && latest.status === "partial"))
           ? latest : undefined;
         const held = task.status === "waiting" && task.reviewHold?.repair ? currentInterim(task) : undefined;
         const decision = reviewsDelivery && task.status === "waiting" && task.waitingAssist?.kind === "choice"
           ? task.waitingAssist : undefined;
-        const prompt = decision && task.reviewHold?.decision ? choicePrompt(task.waiting!, decision) : task.waiting;
+        const prompt = decision && task.reviewHold?.decision ? choicePrompt(task.waiting!, decision)
+          : task.status==="waiting" && task.reviewHold?.repair && !held
+          ? task.reviewHold.replyTooLong ? "这份回复还没能满足篇幅要求。你可以调整字数限制或缩小范围。" : "现有材料不足以给出可靠结论。请补充来源或调整要求后继续。"
+          : task.waiting;
         const body = adviserFailure ? String(task.result) : receipt?.body ||
           (held ? interimText(held) + "\n\n" : "") + (prompt || task.approval || "需要处理。");
         const quote = !task.group && task.chatSource?.session === postProfile.chatSession && await this.store.message(postProfile.chatSession!, task.chatSource.seq) ? await this.store.quote(postProfile.chatSession!, task.chatSource.seq) : undefined;

@@ -38,13 +38,13 @@ test("display one latest-position card per exact family without changing normal 
     {...req(11,4),stepOutput:{label:"independent step",text:"keep"}}];
   const frozen=JSON.stringify(input);
   const out=foldChatVersionCards(input) as Row[];
-  assert.deepEqual(out.map(r=>r.seq),[2,5,6,7,8,9,10,11]);
+  assert.deepEqual(out.map(r=>r.seq),[2,4,5,6,7,9,10,11]);
   assert.equal(JSON.stringify(input),frozen,"raw persisted history remains untouched");
-  const card=out.find(r=>r.seq===8)!;
+  const card=out.find(r=>r.seq===4)!;
   assert.deepEqual(card.foldedSeqs,[1,4,8]);
-  assert.deepEqual(card.chatVersionCard.entries.map((v:ChatVersionEntry)=>[v.id,v.status]),[["a","gaps"],["b","accepted"],["c","unavailable"]]);
-  assert.equal(card.chatVersionCard.entries[1].media.files[0].url,"/api/files/b");
-  assert.equal(card.chatVersionCard.latestId,"c");
+  assert.deepEqual(card.chatVersionCard.entries.map((v:ChatVersionEntry)=>[v.id,v.status]),[["b","accepted"]]);
+  assert.equal(card.chatVersionCard.entries[0].media.files[0].url,"/api/files/b");
+  assert.equal(card.chatVersionCard.latestId,"b");
   assert.equal(out.find(r=>r.seq===7)!.chatVersionCard.entries.length,2);
   assert.deepEqual(out.find(r=>r.seq===6),independent);
   assert.equal(out.find(r=>r.seq===11)!.stepOutput.label,"independent step");
@@ -55,7 +55,7 @@ test("legacy folding needs exact immutable id overlap, not similar prose, shared
   const unrelated=revision(5,"none",3,"final","");
   const out=foldChatVersionCards([old,message(2,"keep"),accepted,message(4,"keep too"),unrelated]) as Row[];
   assert.deepEqual(out.map(r=>r.seq),[2,3,4,5]);
-  assert.deepEqual(out[1].chatVersionCard.entries.map((v:ChatVersionEntry)=>v.id),["old","same"]);
+  assert.deepEqual(out[1].chatVersionCard.entries.map((v:ChatVersionEntry)=>v.id),["same"]);
   assert.equal(out.at(-1)?.chatVersionCard,undefined);
   assert.equal(chatVersionKind({...req(6,1),stepOutput:{label:"not a pure version"}}),undefined);
 });
@@ -87,15 +87,15 @@ test("SQLite authorized peer index crosses raw page boundaries, preserves cursor
   const indexed1=await chatVersionIndex(store,room.id,page1.messages);
   assert.deepEqual(indexed1.map(r=>r.seq),[6,7]);assert.equal(page1.hasMore,true);
   const current=foldChatVersionCards(indexed1) as Row[];
-  assert.deepEqual(current.map(r=>r.seq),[6,7]);
-  assert.deepEqual(current[0].chatVersionCard.entries.map((v:ChatVersionEntry)=>[v.id,v.status]),[["a","accepted"],["b","final"],["c","unavailable"]]);
-  assert.equal(current[0].chatVersionCard.entries.find((v:ChatVersionEntry)=>v.id==="b").manifestOnly,true);
+  assert.deepEqual(current.map(r=>r.seq),[4,7]);
+  assert.deepEqual(current[0].chatVersionCard.entries.map((v:ChatVersionEntry)=>[v.id,v.status]),[["a","accepted"]]);
+  assert.equal(current[0].chatVersionCard.entries.some((v:ChatVersionEntry)=>v.id==="b"),false,"an unsent draft cannot announce a version that has no actual publication in this chat");
   assert(!JSON.stringify(indexed1).includes("FOREIGN SECRET"));
   const older=await chatHistory(store,room.id,new URLSearchParams("before=6&limit=5"));
   const indexed2=await chatVersionIndex(store,room.id,older.messages);
   assert.deepEqual(indexed2.map(r=>r.seq),[1,2,3,4,5]);
   const all=foldChatVersionCards([...indexed2,...indexed1]) as Row[];
-  assert.deepEqual(all.map(r=>r.seq),[2,3,5,6,7]);
+  assert.deepEqual(all.map(r=>r.seq),[2,3,4,5,7]);
   assert.deepEqual(all.find(r=>r.seq===3)?.chatVersionCard.entries.map((v:ChatVersionEntry)=>v.number),[1,2]);
   assert.equal(all.find(r=>r.seq===7)?.chatVersionCard,undefined,"forged heading doesn't become a host version");
   assert.equal((await store.messages(room.id)).length,7);
@@ -188,8 +188,8 @@ test("adaptive terminal statuses preserve exact reasons and stale provisional st
   const result=foldChatVersionCards([{...low,chatVersionPeers:[chatVersionPeer(pending),chatVersionPeer(program),chatVersionPeer(low)]}]) as Row[];
   assert.equal(result.length,1);
   const versions=result[0].chatVersionCard.entries as ChatVersionEntry[];
-  assert.deepEqual(versions.map(v=>[v.status,v.deliveryReviewReason]),[["reviewing",["private_provisional"]],["program_validated",["program_proof"]],["skipped_low_risk",["low_risk_text"]]]);
-  assert.match(versions[1]!.text,/^整版正文 program/);assert.match(versions[2]!.text,/\*\*下一步\*\*/);
+  assert.deepEqual(versions.map(v=>[v.status,v.deliveryReviewReason]),[["program_validated",["program_proof"]],["skipped_low_risk",["low_risk_text"]]]);
+  assert.match(versions[0]!.text,/^整版正文 program/);assert.match(versions[1]!.text,/\*\*下一步\*\*/);
   // Same immutable ID transitions from pending to final in a rerender, and
   // a delayed old peer cannot restore private/pending reasons or status.
   const delivered=make(7,"pending",1,"final");
@@ -255,14 +255,8 @@ test("out-of-order same-ID final and provisional receipts retain exact final bod
     const e=rows[0].chatVersionCard.entries.find((v:ChatVersionEntry)=>v.id==="same");
     assert.equal(e.text,finalText);assert.equal(e.status,"final");assert.equal(e.seq,7);assert(!e.media?.files?.length);
   }
-  // Only a confirmed immutable final manifest is available. Show no stale
-  // draft body or file as final; the exact version can be retrieved by ID.
-  const manifest=foldChatVersionCards([{...stale,chatVersionManifest:[deliveredRef]}]) as Row[];
-  assert.equal(manifest.length,1);
-  assert.equal(manifest[0].chatVersionCard.entries[0].status,"final");
-  assert.equal(manifest[0].chatVersionCard.entries[0].manifestOnly,true);
-  assert.equal(manifest[0].chatVersionCard.entries[0].text,"");
-  assert.equal(manifest[0].chatVersionPeerOnly,true);assert(!manifest[0].files?.length);
+  // A real artifact in the task manifest still does not turn an unsent draft into a chat publication.
+  assert.deepEqual(foldChatVersionCards([{...stale,chatVersionManifest:[deliveredRef]}]),[]);
   // Only a stale cached row is loaded. A later-updated nonterminal peer
   // may neither become the card's anchor nor supply its top-level files.
   for(const seq of [7,17]){

@@ -240,13 +240,17 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
       const emptyTask = ${JSON.stringify(emptyTask)};
       const groupTask = ${JSON.stringify(groupTask)};
       const versions = [
-        { id: "first", number: 1, status: "draft", chars: 10 },
+        // Two legitimate legacy published receipts retain their exact links.
+        { id: "first", number: 1, status: "final", chars: 10 },
         { id: "second", number: 2, status: "final", chars: 12 },
+        // Migration can still encounter an old saved, previously posted repair.
+        { id: "pending", number: 3, status: "gaps", chars: 12 },
       ];
       const receipts = (task, offset) => versions.map((version, i) => ({
         role: "assistant", seq: offset + i, topicTaskId: task.id, tasks: [{ id: task.id, title: task.title, status: task.status }],
-        text: "第 " + version.number + " 版" + (i === 0 ? "待核验。".repeat(210) : "已交付。"),
-        progress: i === 0, delivery: i === 1, deliveryVersion: version,
+        text: "第 " + version.number + " 版" + (i === 0 ? "初版已交付的结论。".repeat(210) : i === 1 ? "已交付。" : "INTERNAL_REPAIR_SENTINEL"),
+        progress: i === 2, delivery: i !== 2, deliveryVersion: version,
+        ...(i !== 2 ? { deliveryQuality: "full", conclusion: "success" } : {}),
       }));
 
       try {
@@ -568,7 +572,7 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
               session: { id: 's-dm' },
               messages: dmTopicMsgs,
               hasMore: false,
-              lastSeq: 4,
+              lastSeq: dmTopicMsgs.at(-1).seq,
               running: false,
               taskStatus: { [fullTask.id]: 'done' },
               taskMeta: { [fullTask.id]: { id: fullTask.id, title: fullTask.title, status: 'done' } },
@@ -579,6 +583,7 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
             return { ...fullTask };
           }
           if (path === '/employees/emp-1/tasks/' + fullTask.id + '/delivery-versions/first') return { id: 'first', text: '第一版正文' };
+          if (path === '/employees/emp-1/tasks/' + fullTask.id + '/delivery-versions/pending') return { id: 'pending', text: '原稿待补证正文' };
           return {};
         };
         const openChatTaskTopic = (taskId, meta) => {
@@ -655,9 +660,24 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
         fullTask.deliveryVersions = versions;
         const dmLinks = [...dmHost.querySelectorAll('.chat-version-link')];
         const visibleReceipts = dmLinks.map(link => link.textContent.trim());
-        const firstDraftExpanded = !dmLinks[0].closest('.chat-bubble').querySelector('.chat-report-toggle');
+        const dmHiddenDraft = !dmHost.querySelector('.chat-scroll').textContent.includes('INTERNAL_REPAIR_SENTINEL');
+        if (dmLinks.length !== 2) throw Error("expected two actual DM deliveries, never a private repair receipt");
+        const firstBubble = dmLinks[0].closest('.chat-bubble');
+        const firstPublishedFolded = firstBubble.querySelector('.chat-reply-fold')?.classList.contains('collapsed');
+        firstBubble.querySelector('.chat-report-toggle').click();
+        await nextTick();
+        const firstPublishedExpanded = !firstBubble.querySelector('.chat-reply-fold')?.classList.contains('collapsed');
         dmLinks[0].click();
         const dmFirstVersion = !!await waitFor(() => dmHost.querySelector('.work-panel .draft-body')?.textContent === '第一版正文');
+        // Internal snapshots are preserved, and can still be deliberately read
+        // by opening the task's own authorized artifact catalogue.
+        const pendingRow = [...dmHost.querySelectorAll('.work-panel .delivery-versions .version-entry')]
+          .find(el => el.querySelector('.version-number')?.textContent === 'V3');
+        const dmPendingExplicitRead = !!pendingRow;
+        if (!pendingRow) throw Error("saved internal repair disappeared from the task's delivery versions");
+        pendingRow.querySelector('.version-actions button').click();
+        const dmPendingExactBody = !!await waitFor(() => pendingRow.querySelector('.draft-body')?.textContent === '原稿待补证正文');
+        const dmPendingNotDelivered = pendingRow.querySelector('.version-status')?.textContent.includes('待补证');
 
         // Manually switch EmployeeChat back to 全部对话 while WorkPanel stays open on fullTask.id,
         // then mutate task state (causing selectedTask prop to receive a new object with the same openTick)
@@ -698,12 +718,12 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
             stepOutput: { step: 2, label: groupTask.stepOutputs[2].label, index: 2, at: 201, omitted: true },
           },
           ...receipts(groupTask, 3).map(m => ({ ...m, author: { kind: 'employee', id: 'e1', name: '开发' } })),
-          { seq: 5, role: 'assistant', text: '版本回执', progress: true, topicTaskId: groupTask.id,
+          { seq: 6, role: 'assistant', text: '版本回执', progress: true, topicTaskId: groupTask.id,
             author: { kind: 'employee', id: 'e1', name: '开发' }, tasks: [{ id: groupTask.id, title: groupTask.title, status: 'done' }] },
         ];
         const gApi = async (path) => {
           if (path.includes('/messages?')) {
-            return { group: groupObj, messages: gMsgs, hasMore: false, lastSeq: 4, taskStatus: { [groupTask.id]: 'done' } };
+            return { group: groupObj, messages: gMsgs, hasMore: false, lastSeq: gMsgs.at(-1).seq, taskStatus: { [groupTask.id]: 'done' } };
           }
           if (path.endsWith('/read')) return {};
           if (path.startsWith('/groups/g-art/tasks?')) return { members: [{ id: 'e1', name: '开发', mine: false, tasks: [{ ...groupTask, stepOutputs: undefined }] }] };
@@ -738,12 +758,15 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
         };
         groupTask.deliveryVersions = versions;
         const groupLinks = [...groupHost.querySelectorAll('.chat-version-link')];
+        const groupHiddenDraft = !groupHost.querySelector('.chat-scroll').textContent.includes('INTERNAL_REPAIR_SENTINEL');
+        if (groupLinks.length !== 2) throw Error("expected two actual group deliveries, never a private repair receipt");
         groupLinks[1].click();
         const groupSecondVersion = !!await waitFor(() => groupHost.querySelector('.group-work .draft-body')?.textContent === '群聊第二版正文');
         gState.role = 'viewer';
         await nextTick();
-        const versionCheck = { visibleReceipts, firstDraftExpanded, dmFirstVersion, groupLinks: groupLinks.length,
-          groupSecondVersion, readOnlyLinks: groupHost.querySelectorAll('.chat-version-link').length };
+        const versionCheck = { visibleReceipts, firstPublishedFolded, firstPublishedExpanded, dmFirstVersion, dmHiddenDraft,
+          dmPendingExplicitRead, dmPendingExactBody, dmPendingNotDelivered, groupLinks: groupLinks.length,
+          groupHiddenDraft, groupSecondVersion, readOnlyLinks: groupHost.querySelectorAll('.chat-version-link').length };
 
         dmApp.unmount();
         groupApp.unmount();
@@ -901,8 +924,9 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
       secondGroupTargetIdx: 2,
     });
     assert.deepEqual(parsed.versionCheck, {
-      visibleReceipts: ["查看第 1 版", "查看第 2 版"], firstDraftExpanded: true, dmFirstVersion: true,
-      groupLinks: 2, groupSecondVersion: true, readOnlyLinks: 0,
+      visibleReceipts: ["查看第 1 版", "查看第 2 版"], firstPublishedFolded: true, firstPublishedExpanded: true, dmFirstVersion: true, dmHiddenDraft: true,
+      dmPendingExplicitRead: true, dmPendingExactBody: true, dmPendingNotDelivered: true,
+      groupLinks: 2, groupHiddenDraft: true, groupSecondVersion: true, readOnlyLinks: 0,
     });
   } finally {
     await vite.close();

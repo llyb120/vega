@@ -169,9 +169,11 @@ test("a plain decision at turn end pauses before recovery, notifies once and res
     { label: "1. 保持现状", description: "仅记录限制。" },
     { label: "2. 修改组件", description: "调整 Picker 的判断，会影响其他页面。" },
   ]);
-  const notices = (await f.store.messages(f.chat.id)).filter(m => m.deliveryVersion);
+  const chat = await f.store.messages(f.chat.id);
+  const notices = chat.filter(m => m.role === "assistant" && m.decisionSeq === held.attentionSeq);
   assert.equal(notices.length, 1);
-  assert.equal(notices[0].deliveryVersion?.id, held.reviewHold?.versionId);
+  assert(!chat.some(m => m.deliveryVersion), "a real decision should ask the question without publishing the waiting draft");
+  assert(held.reviewHold?.versionId, "the exact draft remains attached to the held task");
   assert.match(notices[0].text!, /要不要一起修/);
   assert.match(notices[0].text!, /修改组件.*影响其他页面/);
   assert.equal(notices[0].decisionSeq, held.attentionSeq);
