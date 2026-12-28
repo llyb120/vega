@@ -9,10 +9,12 @@ import { ProviderError } from "../server/core/provider";
 import { Catalog } from "../server/core/catalog";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
-import { Engine } from "../server/core/engine";
+import { MCP } from "../server/core/mcp";
+import { checkArgs, employeeTools } from "../server/core/public-tools";
+import { Engine, independentRecon } from "../server/core/engine";
 import { CODING_ADVISER_GATE_KIND, Store } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
-import { CodingAdviserGate, codingAdviserScope, currentCodingDesign, resumeInterruptedVerification } from "../server/core/coding-adviser-gate";
+import { CodingAdviserGate, codingAdviserScope, isDirectoryProbe, currentCodingDesign, resumeInterruptedVerification } from "../server/core/coding-adviser-gate";
 import { designEvidence, parseDesign, parsePlannerOutput } from "../server/core/coding-design";
 import { recordPhaseInBrief } from "../server/core/phase-context";
 import { reviewAnswer } from "../server/core/delivery-review";
@@ -417,6 +419,79 @@ test("prose plans keep the same verifier, correction, pause and independent audi
   await run("coding",false,false,false,"invalid",true);
 });
 
+test("task_progress accepts multi-item acceptance criteria while retaining the other limits", () => {
+  const schema = employeeTools({kind:"task",asyncCoordinator:true,alignmentV1:true}).find(t=>t.name==="task_progress")!.parameters;
+  const submit = (n:number, message="已核对需求") => checkArgs(schema,{message,
+    alignment:{goal:"修复显示",counterexample:"刷新后丢失",acceptance:"验".repeat(n)}});
+  for (const n of [447,2000]) assert.equal(submit(n).alignment.acceptance.length,n);
+  assert.throws(()=>submit(2001),/acceptance.*2000/);
+  assert.throws(()=>submit(447,"进".repeat(401)),/message.*400/);
+});
+
+const tapd = (tool_name:string) => call("mcp",{op:"call",server:"tapd",tool:"proxy_execute_tool",arguments:{tool_name,tool_args:{}}});
+
+test("pre-plan reads respect dependencies, workspace ordering, proxy operations and atomic batches", () => {
+  const opts={mcpConfig:{tapd:{readOnlyTools:["proxy_execute_tool"]},other:{readOnlyTools:["lookup"]}}};
+  const build=call("bash",{command:"npm run build"});
+  const read=call("read",{path:"src/index.ts"});
+  const query=tapd("stories_get");
+  const other=call("mcp",{op:"call",server:"other",tool:"lookup"});
+  const select=(...calls:Call[])=>[...independentRecon(calls,false,opts)];
+  assert.deepEqual(select(read,build,query,other),[read,query,other]);
+  assert.deepEqual(select(build,read,query),[query]);
+  const pending=tapd("comments_get");
+  pending.arguments._after=[1];
+  assert.deepEqual(select(build,pending,query),[query]);
+  for (const op of ["stories_update","comments_create","unknown"])
+    assert.deepEqual(select(build,tapd(op),query,other),[other]);
+  assert.deepEqual(select(build,query,call("task_complete")),[]);
+  assert.deepEqual(select(build,query,call("consult")),[]);
+  assert.deepEqual(select(build,query,call("mcp",{op:"list",_after:[4]})),[]);
+  assert.deepEqual(select(build,call("read",{path:"a",_after:[1]}),
+    call("mcp",{op:"list",_after:"[2]"}),other),[other]);
+});
+
+test("worker executes two independent MCP queries once before planning, retaining original mixed batch receipts", async ctx => {
+  const store=await Store.open(":memory:");
+  const dir=await mkdtemp(join(tmpdir(),"vega-recon-"));
+  const engine=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
+  engine.employee.closed=true;
+  try {
+    await store.put("models.dev",{at:Date.now(),data:{}});
+    await store.put("config",{model:"p/test",scenes:{lightweight:["p/test"],coding:["p/test"],planner:["p/test"]},
+      provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{test:{modalities:{input:["text"]},limit:{context:128000,output:8192}}}}}});
+    const emp=await engine.employee.for((await engine.employee.create({name:"样例",cwd:dir},"owner")).id);
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
+    const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"根据需求实现样例",workKind:"coding"});
+    const ran:string[]=[], scenes:string[]=[];
+    ctx.mock.method(MCP.prototype,"execute",async (args:any)=>{
+      ran.push(args.arguments.tool_name);
+      return {content:[{type:"text",text:"fixture response"}]};
+    });
+    const file=join(dir,"never.ts");
+    const calls=[call("bash",{command:"npm run build"}),tapd("stories_get"),tapd("comments_get"),
+      call("write",{path:file,content:"never"}),{...tapd("stories_get"),arguments:{...tapd("stories_get").arguments,_after:[4]}},
+      tapd("comments_create")].map((c,i)=>({...c,id:"item"+i}));
+    engine.providers.chat=async (_model,_sys,_rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      scenes.push(String(scene));
+      if(scenes.length===1) return {role:"assistant",calls};
+      if(scenes.length>3) throw Error("unexpected retry");
+      return {role:"assistant",calls:[call("task_ask_user",{question:"是否包含归档数据？",kind:"choice",
+        options:[{label:"只看当前",value:"current"},{label:"包含归档",value:"archive"}]})]};
+    };
+    await emp.update(s=>{emp.task(s,id).status="running";});
+    emp.busy.set(id,{session:"",computer:false});
+    await emp.run(emp.task(await emp.state(),id));
+    const rows=(await store.messages((await emp.findTask(id))!.workSession)).filter(r=>r.role==="tool" && r.callId?.startsWith("item"));
+    assert.deepEqual(ran,["stories_get","comments_get"],JSON.stringify(rows).slice(0,1600));
+    assert(!scenes.includes("planner"));
+    assert.deepEqual(rows.map(r=>r.callId),calls.map(c=>c.id));
+    assert.deepEqual(rows.map(r=>!!r.error),[true,false,false,true,true,true]);
+    for(const row of rows) assert.match(row.text!,row.error ? /coding_recon_first/ : /fixture response/);
+    await assert.rejects(readFile(file),{code:"ENOENT"});
+  } finally { await engine.close();await store.close();await rm(dir,{recursive:true,force:true}); }
+});
+
 test("preparation commands and incomplete web/repo context do not spend planner turns or authorize writes", async () => {
   const store=await Store.open(":memory:");
   try {
@@ -433,7 +508,12 @@ test("preparation commands and incomplete web/repo context do not spend planner 
     },new Redactor(),()=>true);
     const bash=(command:string)=>gate().before(task,[call("bash",{command})],signal);
     const consult=()=>gate().consult(task,call("consult",{role:"planner",question:"结合上面的需求制定方案"}),signal);
-    assert.equal((await bash('cd work && ls -la && for d in chains/*/; do echo "$d"; ls -la "$d"; done'))?.value.code,"coding_recon_command");
+    assert.equal(await bash('cd work && ls -la && for d in chains/*/; do echo "$d"; ls -la "$d"; done'),undefined);
+    assert.equal(await bash('if [ -d "$B" ]; then ls -la "$B"; fi'),undefined);
+    assert.equal(await bash('B=./src; for d in "$B"/*; do\n echo "$d"\n ls -la "$d"\ndone'),undefined);
+    for(const op of ['rm -f x','echo x > file','npm run build','echo $(touch file)'])
+      assert.equal(isDirectoryProbe('for d in chains/*/; do ls -la "$d"; '+op+'; done',false),false);
+    assert.equal((await bash('for d in chains/*/; do ls -la "$d"; rm -f file; done'))?.value.code,"coding_recon_command");
     assert.equal((await bash("cd /tmp && rm -f p.html && curl -sS -o p.html "+url))?.value.code,"coding_recon_command");
     assert.equal(await bash("cd /tmp && curl -sS -o fresh.html "+url),undefined);
     assert.equal(await gate().before(task,[call("employee_task_inspect",{taskId:"prior"})],signal),undefined);

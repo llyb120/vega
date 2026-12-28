@@ -378,6 +378,36 @@ function isPrePlanAllowedTar(args: string[], curDir: string): boolean {
   return destDir ? isPrePlanTempPath(destDir, curDir) : isPrePlanTempPath(curDir, curDir);
 }
 
+// Shell control words share a segment with their first command. Only unwrap
+// simple directory probes, checking every body command against a narrow list.
+export function isDirectoryProbe(command: string, windows: boolean): boolean {
+  if (windows || /[<>`]|\$\(/.test(command) || !isReadOnlyShellProbe(command)) return false;
+  const segments = parseShellSegmentsForWriteCheck(command);
+  if (!segments?.length) return false;
+  const probes = new Set(["ls", "pwd", "echo", "stat", "cd", "printf", "true", ":"]);
+  let end = "", opener = "";
+  for (const seg of segments) {
+    const [word, ...args] = seg;
+    if (opener) {
+      if (word !== opener || (args.length && !probes.has(args[0]))) return false;
+      opener = "";
+    } else if (!end && !args.length && /^[A-Za-z_]\w*=/.test(word)) {
+      continue;
+    } else if (!end && word === "for" && /^[a-zA-Z_]\w*$/.test(args[0]) && args[1] === "in" && args.length >= 3) {
+      opener = "do";
+      end = "done";
+    } else if (!end && word === "if" && args.length === 4 && args[0] === "[" && ["-d", "-f", "-e"].includes(args[1]) && args[3] === "]") {
+      opener = "then";
+      end = "fi";
+    } else if (end === "fi" && word === "else") {
+      if (args.length && !probes.has(args[0])) return false;
+    } else if (end && word === end && !args.length) {
+      end = "";
+    } else if (!probes.has(word)) return false;
+  }
+  return !end;
+}
+
 function isPrePlanAllowedBash(command: string, windows: boolean): boolean {
   if (!command.trim()) return false;
   if (projectCommand({ id: "", name: "bash", arguments: { command } })) return false;
@@ -385,6 +415,7 @@ function isPrePlanAllowedBash(command: string, windows: boolean): boolean {
   if (SHELL_REDIRECT_RE.test(command)) return false;
   const segments = parseShellSegmentsForWriteCheck(command, { windows });
   if (!segments?.length) return false;
+  if (segments.some(([word]) => word === "for" || word === "if")) return isDirectoryProbe(command, windows);
   let curDir = PRE_PLAN_CWD_SENTINEL;
   return segments.every((rawSeg) => {
     let i = 0;
@@ -788,7 +819,7 @@ export class CodingAdviserGate {
           s.preparationHint = scope;
           await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
           return blocked("coding_prepare_context", "尚未调用规划器，本批未执行。请主控先尽量补齐：" + missing.join("；") +
-            "。用独立的只读命令，临时下载用新文件名，不混用删除、循环或写代码。已具备或无法取得时，在 consult(role=planner) 中说明现有材料、阻碍及具体疑问即可继续。");
+            "。用独立的只读命令，临时下载用新文件名，不混用删除或写代码。已具备或无法取得时，在 consult(role=planner) 中说明现有材料、阻碍及具体疑问即可继续。");
         }
         const modelText = usesModelText(this.root);
         const render = modelText ? (packet: unknown) => renderModelText(this.redact.value(packet)) : JSON.stringify;
@@ -1040,7 +1071,8 @@ export class CodingAdviserGate {
     return this.before(task, [{ id: "host-start", name: "host_start", arguments: {} }], signal);
   }
   async before(task: Task, calls: Call[], signal: AbortSignal, workPending = false,
-    beforeVerifier?: (task: Task, call: Call) => Promise<void>): Promise<Outcome | undefined> {
+    beforeVerifier?: (task: Task, call: Call) => Promise<void>,
+    splitRecon?: (windows: boolean) => boolean): Promise<Outcome | undefined> {
     signal.throwIfAborted();
     if (task.id !== this.root.taskId || task.workSession !== this.root.id) throw Error("任务会话已变化，未执行");
     const s = this.state ??= await this.store.object<GateState>(CODING_ADVISER_GATE_KIND, this.root.id) || {};
@@ -1081,6 +1113,11 @@ export class CodingAdviserGate {
       ? await batchPublishesCodePlan(calls, task, coding, async () => (await modelHistoryRows(this.store, this.root.id)).rows, this.sourcePath)
       : false;
     const windows = this.root.localPlatform === "windows" || /^[A-Za-z]:[\\/]/.test(this.root.cwd || "");
+    // Only the dispatcher can preserve per-call receipts and dependencies.
+    // Fetch independent context before spending a planner turn on this batch.
+    if (coding && this.root.codingDesignV2 && !hasPlan && calls.length > 1 && splitRecon &&
+        calls.some(c => !isPrePlanAllowedCall(c, windows)) && splitRecon(windows))
+      return blocked("coding_recon_first", "本项未执行，尚未调用规划器。先查看同批独立查询的回执，不要重发成功项。取证可拆成只读命令，实施前先完成需求对齐和规划。");
     if (supportsAlignment(this.root)) {
       const multiStep = calls.some(c => c.name === "task_progress" && c.arguments.plan?.length > 1);
       const needsUnderstanding = !currentUnderstanding(task) && (multiStep || coding || publishesCodePlan || task.plan?.length > 1 || task.requirementHistory?.length);
