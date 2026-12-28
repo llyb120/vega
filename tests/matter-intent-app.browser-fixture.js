@@ -5,7 +5,7 @@ import "/web/src/style.css";
 const fixture=window.__matterFixture,result=document.getElementById("result"),params=new URL(location.href).searchParams;
 const scenario=params.get("scenario")||"owner",nativeFetch=window.fetch.bind(window);
 const requests=[],errors=[];
-let app, holdNext=false, held=false, release;
+let app, holdNext=false, holdRefreshHead=false, held=false, release,heldRefreshReceipt,heldExactReceipt,holdRecheckQuery=null,heldRecheckReceipt,recheckRelease,failRemovedExact=false,failedRemovedReceipt, holdChatSource=false, chatSourceHeld=false, chatSourceRelease, chatSourceArrived=false;
 function check(ok,label){if(!ok)throw Error(label+"; "+(document.body.innerText||"").slice(0,900)+"; "+errors.join(";"))}
 async function wait(fn,label,ms=12000){
  const end=Date.now()+ms;
@@ -76,25 +76,46 @@ async function choose(id){
 }
 (async()=>{
  try{
-  const username=["readonly","rsi-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke"].includes(scenario)?"matter-member":"matter-owner";
+  const username=["readonly","rsi-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke"].includes(scenario)?"matter-member":"matter-owner";
   // Real local synthetic account: native browser cookie/CSRF login,
   // no mocked application API, no paid provider or actual user data.
   const login=await nativeFetch("/api/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({username,password:fixture.password})});
   check(login.ok,"synthetic login failed");
   const isIntent=scenario==="intentions"||scenario.startsWith("intention-");
-  const selectedBot=scenario.startsWith("matter-revisions")?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
+  const removed=scenario==="refresh-remove-matter-slot"?fixture.removedMatter:scenario==="refresh-remove-artifact-slot"?fixture.removedArtifact:scenario==="refresh-remove-opened-slot"?fixture.removedOpened:scenario==="refresh-remove-recheck-slot"?fixture.removedRecheck:null;
+  const selectedBot=removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
   const coldAnchor=scenario==="nav-cold"?fixture.responsiveB:scenario==="nav-cold-readonly"?fixture.dotRoot:"";
   const directoryURL="/employees/"+encodeURIComponent(selectedBot)+"/intent";
-  history.replaceState(null,"",(isIntent?"/employees/"+encodeURIComponent(selectedBot)+"/intentions":scenario==="artifacts"||scenario.startsWith("artifact-")?"/employees/"+encodeURIComponent(selectedBot)+"/artifacts":directoryURL)+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
+  history.replaceState(null,"",(isIntent?"/employees/"+encodeURIComponent(selectedBot)+"/intentions":scenario==="artifacts"||scenario.startsWith("artifact-")||scenario.includes("refresh-artifact")||scenario==="refresh-paged-artifact"||scenario==="refresh-remove-artifact-slot"?"/employees/"+encodeURIComponent(selectedBot)+"/artifacts":directoryURL)+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
+  if(scenario==="unified-shell"||scenario==="revision-reference"||scenario==="chat-matter-link"||scenario==="rsi-record-fallback")history.replaceState(null,"","/employees/"+encodeURIComponent(selectedBot)+"/chat");
   window.fetch=async(url,init={})=>{
    const u=new URL(url,location.href), method=String(init.method||"GET").toUpperCase();
    const receipt={path:u.pathname,query:u.search,method,status:"pending"};if(u.pathname.startsWith("/api/"))requests.push(receipt);
+   if(holdChatSource&&u.pathname.endsWith("/matters")&&u.searchParams.get("from")===fixture.dotChild){
+     holdChatSource=false;const res=await nativeFetch(url,{...init,signal:undefined}),bytes=await res.arrayBuffer();
+     chatSourceHeld=true;await new Promise(r=>chatSourceRelease=r);chatSourceArrived=true;
+     return new Response(bytes,{status:res.status,headers:res.headers});
+   }
+   if(holdRecheckQuery&&u.pathname===holdRecheckQuery.path&&u.search===holdRecheckQuery.query){
+    holdRecheckQuery=null;const res=await nativeFetch(url,{...init,signal:undefined}),bytes=await res.arrayBuffer();
+    heldRecheckReceipt=receipt;await new Promise(r=>recheckRelease=r);receipt.status=res.status;
+    return new Response(bytes,{status:res.status,headers:res.headers});
+   }
+   if(failRemovedExact&&u.pathname.endsWith("/matter-feed")&&u.searchParams.has("exact")){
+    const res=await nativeFetch(url,init);receipt.status=res.status;
+    if(res.status===404){failRemovedExact=false;failedRemovedReceipt=receipt;throw TypeError("synthetic transport loss after real removed-source denial");}
+    return res;
+   }
+   if(holdRefreshHead&&(u.pathname.endsWith("/matter-feed")||u.pathname.endsWith("/artifact-feed"))&&!u.searchParams.has("exact")){
+    holdRefreshHead=false;heldRefreshReceipt=receipt;const res=await nativeFetch(url,{...init,signal:undefined});const bytes=await res.arrayBuffer();
+    held=true;await new Promise(r=>release=r);receipt.status=res.status;return new Response(bytes,{status:res.status,headers:res.headers});
+   }
    if(holdNext&&(u.pathname.endsWith("/matter-feed")||(u.pathname.endsWith("/artifact-feed")||u.pathname.endsWith("/active-intents"))&&u.searchParams.has("exact"))){
-    holdNext=false;
+    holdNext=false;heldExactReceipt=receipt;
     // Capture an authentic earlier response. Ignore client cancellation in this
     // one transport operation to test the component generation guard as well.
     const res=await nativeFetch(url,{...init,signal:undefined});const bytes=await res.arrayBuffer();
-    held=true;await new Promise(r=>release=r);
+    held=true;await new Promise(r=>release=r);receipt.status=res.status;
     return new Response(bytes,{status:res.status,headers:res.headers});
    }
    const response=await nativeFetch(url,init);receipt.status=response.status;
@@ -102,6 +123,235 @@ async function choose(id){
    return response;
   };
   app=createVaporApp(App);app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
+  if(scenario==="refresh-remove-recheck-slot"){
+    await wait(()=>entry(removed.matter),"actual root with two child step revisions");await choose(removed.matter);
+    const row=await wait(()=>[...panel().querySelectorAll('.feed li[data-kind="step"]')].find(x=>x.innerText.split("\n").includes("模型目录")),"actual child publication");
+    row.querySelector(".milestone-link").click();const open=()=>panel().querySelector("article.opened");
+    await wait(()=>open()?.innerText.includes("六种模型已核对")&&!button(open(),"上一版")?.disabled,"actual current child revision");
+    holdNext=true;button(open(),"上一版").click();await wait(()=>held,"old child V1 held");
+    const late=heldExactReceipt,headCount=()=>requests.filter(r=>r.path.endsWith("/matter-feed")&&!r.query.includes("exact=")).length,n=headCount();
+    check((await nativeFetch("/__matter_transition/refresh-remove-recheck-wait",{method:"POST"})).ok,"actual same source wait update");
+    await wait(()=>headCount()>n&&panel().getAttribute("aria-busy")==="false","actual new authorized feed committed");
+    holdRecheckQuery={path:late.path,query:late.query};release();await wait(()=>heldRecheckReceipt,"fresh authorized V1 held after recheck");
+    check((await nativeFetch("/__matter_transition/"+scenario,{method:"POST"})).ok,"actual child removed while fresh old version in flight");
+    await wait(()=>!open()&&!panel().innerText.includes("模型目录")&&panel().innerText.includes("官网套餐清单")&&panel().getAttribute("aria-busy")==="false","removed actual source absent, independent root retained");
+    const obsolete=heldRecheckReceipt;recheckRelease();await wait(()=>obsolete.status===200,"fresh formerly authorized V1 physically returned after deletion");
+    await wait(()=>requests.some(r=>r!==obsolete&&r.path===obsolete.path&&r.query===obsolete.query&&r.status===404),"changed source requires newly authorized exact check and the real deleted original is denied");
+    await nextTick();await nextTick();check(!open()&&!panel().innerText.includes("旧版目录原始内容"),"fresh but superseded old V1 revived the removed source");
+    result.textContent="PASS";return;
+  }
+  if(removed){
+    const artifact=scenario==="refresh-remove-artifact-slot",opened=scenario==="refresh-remove-opened-slot",area=()=>artifact?document.querySelector(".bot-artifacts"):panel();
+    if(!artifact){await wait(()=>entry(removed.matter),"actual removal-test root matter");await choose(removed.matter);}
+    const find=()=>[...area()?.querySelectorAll(artifact?"li[data-artifact-key]":'.feed li[data-kind="step"]')||[]].find(r=>r.innerText.split("\n").includes("模型目录"));
+    const source=await wait(()=>find(),"actual removable child publication");
+    if(!opened)holdNext=true;
+    source.querySelector(artifact?".artifact-opening":".milestone-link").click();
+    if(opened){await wait(()=>area().querySelector("article.opened")?.innerText.includes("六种模型已核对"),"child source genuinely opened before deletion");failRemovedExact=true;}
+    else await wait(()=>held,"real exact authorized child result held");
+    check((await nativeFetch("/__matter_transition/"+scenario,{method:"POST"})).ok,"actual authorized removal of child task");
+    const shown=()=>area().querySelector(artifact?".artifact-opened":"article.opened");
+    if(opened){await wait(()=>failedRemovedReceipt?.status===404,"actual source now denied; synthetic transport loss");
+      await wait(()=>!shown()&&area().innerText.includes("官网套餐清单")&&!find(),"removed source cannot survive a transient failed exact recheck");
+    }else{
+      await wait(()=>!find()&&area()?.innerText.includes("官网套餐清单"),"removed slot gone; independent actual root remains");
+      const late=heldExactReceipt;release();await wait(()=>late.status===200,"old authorized step physically returned");
+      if(!artifact)await wait(()=>requests.some(r=>r!==late&&r.path===late.path&&r.query===late.query&&r.status===404),"new authorized exact read denies removed child");
+      await nextTick();await nextTick();check(!shown()&&!area().innerText.includes("六种模型已核对"),"late exact answer must not resurrect removed publication");
+    }
+    result.textContent="PASS";return;
+  }
+  if(scenario==="refresh-pending-older"){
+    await wait(()=>entry(fixture.revisionMatter),"actual report matter");await choose(fixture.revisionMatter);
+    const source=await wait(()=>[...panel().querySelectorAll(".feed li[data-kind]")].find(r=>r.dataset.kind==="report"),"actual current publication");
+    source.querySelector(".milestone-link").click();const open=()=>panel().querySelector("article.opened");
+    await wait(()=>open()?.innerText.includes(fixture.revisionBodies[2])&&!button(open(),"上一版")?.disabled,"real current published detail");
+    holdNext=true;button(open(),"上一版").click();await wait(()=>held,"real exact historical original response held");
+    const late=heldExactReceipt,heads=()=>requests.filter(r=>r.path.endsWith("/matter-feed")&&!r.query.includes("exact=")),n=heads().length;
+    check((await nativeFetch("/__matter_transition/resource-wait-queued",{method:"POST"})).ok,"actual waiting-state update");
+    await wait(()=>heads().length>n&&heads().at(-1)?.status===200&&panel().querySelector(".matter-status")?.innerText==="尚待开始"&&panel().getAttribute("aria-busy")==="false","actual authorized projection fully committed while historical V2 held");
+    holdRecheckQuery={path:late.path,query:late.query};release();await wait(()=>late.status===200,"old exact historical response returned");
+    await wait(()=>heldRecheckReceipt,"actual fresh V2 exact recheck held");
+    const repeated=heads().length;
+    check((await nativeFetch("/__matter_transition/resource-wait-running",{method:"POST"})).ok,"second genuine resource state update during V2 recheck");
+    await wait(()=>heads().length>repeated&&heads().at(-1)?.status===200&&panel().querySelector(".matter-status")?.innerText==="正在推进"&&panel().getAttribute("aria-busy")==="false","second same-source projection committed before fresh V2 response");
+    check(open()?.innerText.includes(fixture.revisionBodies[2]),"same current V3 remains visible while selection is pending");
+    recheckRelease();await wait(()=>heldRecheckReceipt.status===200,"physically returned fresh V2 recheck");
+    await wait(()=>open()?.innerText.includes(fixture.revisionBodies[1]),"genuine historical V2 selected even after two committed same-source wait refreshes");
+    check(requests.filter(r=>r.path===late.path&&r.query===late.query).length===2,"ordinary same-source refresh should reuse the one authorized historical recheck");
+    check(!open().innerText.includes(fixture.revisionBodies[2]),"immutable originals mixed");
+    check((await nativeFetch("/__matter_transition/resource-wait-done",{method:"POST"})).ok,"restore synthetic status");result.textContent="PASS";return;
+  }
+  if(scenario==="responsive-tag-long"){
+    await wait(()=>entry(fixture.responsiveMatterB),"actual tagged matter");await choose(fixture.responsiveMatterB);
+    const heading=()=>panel().querySelector(".matter-heading"),tag=()=>heading()?.querySelector(".item-tag"),status=()=>heading()?.querySelector(".matter-status");
+    await wait(()=>tag()?.innerText==="#修订组","actual ordinary tag");
+    check(Math.abs(status().getBoundingClientRect().top-tag().getBoundingClientRect().top)<4,"ordinary actual tag must share compact status row");
+    check((await nativeFetch("/__matter_transition/responsive-tag-long",{method:"POST"})).ok,"actual long source tag update");
+    await wait(()=>tag()?.innerText==="#"+fixture.longActualTag,"read actual full long tag on same selected matter");
+    check(heading().scrollWidth<=heading().clientWidth+1&&tag().getBoundingClientRect().right<=heading().getBoundingClientRect().right+1,"long actual tag overflows selected matter");
+    check(!document.querySelector(".employee-header").innerText.includes("#"+fixture.longActualTag),"actual tag incorrectly duplicated into BOT heading");
+    geometry();
+    check((await nativeFetch("/__matter_transition/responsive-tag-reset",{method:"POST"})).ok,"restore actual short tag");
+    await wait(()=>tag()?.innerText==="#修订组","restored short actual tag");
+    if(!directoryVisible()){panel().querySelector('[aria-label="返回事项列表"]').click();await wait(directoryVisible,"open original directory");}
+    const untagged=entries().find(row=>row.innerText.includes("其他独立事项")&&!row.querySelector(".item-tag"));check(untagged,"actual untagged matter missing");
+    await choose(untagged.dataset.matterId);await wait(()=>heading()?.querySelector("h2")?.innerText.includes("其他独立事项")&&status(),"actual untagged selected matter");
+    check(!tag(),"untagged selected matter borrowed current active tag");geometry();result.textContent="PASS";return;
+  }
+  if(scenario==="refresh-ended-intent"){
+    await wait(()=>entry(fixture.intentMatter),"actual two-current-task matter");await choose(fixture.intentMatter);
+    const original=await wait(()=>[...panel().querySelectorAll('.feed li[data-kind="intent"]')].find(r=>r.innerText.includes("甲历史意图")),"actual accepted historical intention while its task is active");
+    holdNext=true;original.querySelector(".milestone-link").click();await wait(()=>held,"real old exact intention response held");
+    check((await nativeFetch("/__matter_transition/intent-finish-a",{method:"POST"})).ok,"actual A terminal transition");
+    await wait(()=>!contents().includes("甲历史意图")&&contents().includes("乙当前验收"),"terminal A removed but unrelated active B retained");
+    const old=heldExactReceipt;release();await wait(()=>old.status===200,"real old pre-terminal HTTP response returned");await nextTick();await nextTick();
+    check(!panel().querySelector("article.opened")&&!contents().includes("甲历史意图"),"late exact old intent must not resurrect finished A");
+    check((await nativeFetch("/__matter_transition/intent-restore-a",{method:"POST"})).ok,"restore independent active intent fixture");
+    result.textContent="PASS";return;
+  }
+  if(scenario.startsWith("refresh-paged")){
+    const artifact=scenario==="refresh-paged-artifact",area=()=>artifact?document.querySelector(".bot-artifacts"):panel();
+    if(!artifact){await wait(()=>entry(fixture.responsiveMatterA),"actual long matter directory");await choose(fixture.responsiveMatterA);}
+    const rows=()=>artifact?[...area().querySelectorAll("li[data-artifact-key]")]:[...area().querySelectorAll(".feed li[data-kind]")];
+    const text=()=>area()?.innerText||"",more=()=>button(area(),artifact?"更早的产物":"更早的进展");
+    await wait(()=>text().includes("甲产物 27")&&more(),"actual first page of long published artifacts");
+    check(!text().includes("甲产物 1\n"),"fixture must require a second page");more().click();
+    await wait(()=>rows().some(r=>r.innerText.split("\n").includes("甲产物 1")), "actual oldest already visited publication");
+    const original=rows().map(r=>r.dataset.artifactKey||r.querySelector("button")?.getAttribute("aria-label")||r.innerText).sort();
+    const scroll=artifact?area():area().querySelector(".detail-scroll");
+    if(artifact){const first=rows().find(r=>r.innerText.split("\n").includes("甲产物 1"));first.querySelector(".artifact-opening").click();await wait(()=>first.querySelector(".artifact-opened")?.innerText.includes("甲的实际结果 1。"),"older already visited artifact opened");}
+    else{scroll.scrollTop=Math.max(100,scroll.scrollHeight/3);await nextTick();}
+    const top=scroll.scrollTop,feed=artifact?"/artifact-feed":"/matter-feed",count=()=>requests.filter(r=>r.path.endsWith(feed)&&!r.query.includes("exact=")).length,before=count();
+    holdRefreshHead=true;check((await nativeFetch("/__matter_transition/refresh-paged-queued",{method:"POST"})).ok,"actual status update");await wait(()=>held,"live refresh of already visited range");
+    check(rows().some(r=>r.innerText.split("\n").includes("甲产物 1")),"older visited publication disappeared while refreshing");
+    release();await wait(()=>count()>=before+2&&requests.filter(r=>r.path.endsWith(feed)&&!r.query.includes("exact=")).at(-1)?.status===200,"actual refreshed second page");
+    await wait(()=>rows().some(r=>r.innerText.split("\n").includes("甲产物 1"))&&text().includes("甲产物 27"),"both genuine publication pages retained");
+    check(rows().length>=original.length,"previously visited publication page dropped");
+    if(artifact)check(area().querySelector(".artifact-opened")?.innerText.includes("甲的实际结果 1。"),"older expanded artifact did not retain its exact source");
+    else check(Math.abs(scroll.scrollTop-top)<12,"same scope refresh unexpectedly reset scroll position");
+    check((await nativeFetch("/__matter_transition/refresh-paged-running",{method:"POST"})).ok,"restore original fixture state");result.textContent="PASS";return;
+  }
+  if(scenario.startsWith("refresh-")){
+    const artifact=scenario.startsWith("refresh-artifact"),revoked=scenario.endsWith("-revoke"),old=fixture.revisionBodies[revoked?0:1];
+    const area=()=>artifact?document.querySelector(".bot-artifacts"):panel(),open=()=>artifact?area()?.querySelector(".artifact-opened"):area()?.querySelector("article.opened");
+    if(artifact){
+     const row=await wait(()=>area()?.querySelector("li[data-artifact-key]"),"actual artifact feed");row.querySelector(".artifact-opening").click();
+    }else{
+     await wait(()=>entry(fixture.revisionMatter),"actual report matter");await choose(fixture.revisionMatter);
+     const row=await wait(()=>[...panel().querySelectorAll(".feed li[data-kind]")].find(x=>x.dataset.kind==="report"),"actual report row");row.querySelector(".milestone-link").click();
+    }
+    await wait(()=>button(open(),"上一版")&&!button(open(),"上一版").disabled&&open().innerText.includes(fixture.revisionBodies[2]),"current published report opened");
+    button(open(),"上一版").click();await wait(()=>open()?.innerText.includes(old)&&button(open(),"批注"),"old originally saved exact report");
+    const selectedVersion=()=>revoked?old:[...open()?.querySelectorAll("a")||[]].find(a=>a.innerText==="第二版原始附件.txt")?.href;
+    const original=selectedVersion();check(revoked||original?.includes(fixture.revisionIds[1]),"exact original attachment fixture");
+    const feedName=artifact?"/artifact-feed":"/matter-feed";
+    const headReads=()=>requests.filter(r=>r.path.endsWith(feedName)&&!r.query.includes("exact=")).length;
+    const count=headReads(),trigger=async status=>{const res=await nativeFetch("/__matter_transition/resource-wait-"+status,{method:"POST"});check(res.ok,"actual resource-wait status change");};
+    holdRefreshHead=true;await trigger("queued");await wait(()=>held,"real same-scope refresh in flight");
+    check(open()?.innerText.includes(old)&&selectedVersion()===original&&button(open(),"批注"),"old selected exact report and attachment disappeared during a resource-wait refresh");
+    if(revoked){
+      check((await nativeFetch("/__matter_transition/stable-refresh-revoke",{method:"POST"})).ok,"actual share revocation");
+      await wait(()=>!document.body.innerText.includes(old)&&!open(),"actual permission loss clears opened original");
+      const delayed=heldRefreshReceipt;release();await wait(()=>delayed.status===200,"old authorized HTTP response physically returned");await nextTick();await nextTick();
+      check(!document.body.innerText.includes(old)&&!open(),"late previously authorized response revived revoked original");
+      check((await nativeFetch("/__matter_transition/stable-refresh-restore",{method:"POST"})).ok,"restore synthetic share for independent next browser");
+      await trigger("done");result.textContent="PASS";return;
+    }
+    const botReads=()=>requests.filter(r=>r.path==="/api/employees/"+fixture.revisionBot).length;
+    for(const status of ["running","waiting"]){const n=botReads();await trigger(status);await wait(()=>botReads()>n,"actual SSE task summary refresh");check(open()?.innerText.includes(old)&&selectedVersion()===original,"repeated wait state cleared existing report or its original attachment");}
+    check(headReads()===count+1,"same-scope background requests must coalesce while one is held");
+    release();await wait(()=>headReads()>=count+2&&requests.filter(r=>r.path.endsWith(feedName)&&!r.query.includes("exact=")).at(-1)?.status===200,"coalesced actual refresh completed");
+    await wait(()=>open()?.innerText.includes(old)&&selectedVersion()===original&&button(open(),"批注"),"exact old report must remain available after latest refresh");
+    check(headReads()<=count+3,"unnecessary repeated head refreshes");
+    held=false;holdRefreshHead=true;await trigger("running");await wait(()=>held,"another real same-scope refresh held before explicit close");
+    if(artifact)area().querySelector(".artifact-opened").closest("li").querySelector(".artifact-opening").click();else button(open(),"返回时间线").click();
+    await wait(()=>!open(),"explicit close");const late=heldRefreshReceipt;release();await wait(()=>late.status===200,"old same-scope refresh returned after explicit close");await nextTick();await nextTick();
+    await trigger("done");check(!open(),"late refresh reopened a report the user explicitly closed");result.textContent="PASS";return;
+  }
+  if(scenario==="rsi-record-fallback"){
+    const original=await wait(()=>document.querySelector('.chat-bubble-link.chat-task-link[data-task-id="'+fixture.rsiScan+'"]'),"actual owner-visible dedicated scan reference");
+    original.click();
+    await wait(()=>location.pathname.endsWith("/tasks/"+fixture.rsiScan)&&document.querySelector(".task-detail[data-task-id='"+fixture.rsiScan+"']"),"dedicated record without its own matter opens exact secondary original");
+    check(!document.querySelector(".work-panel"),"secondary original must not reintroduce work panel");
+    document.querySelector('.task-detail [aria-label="返回上一页"]').click();
+    await wait(()=>document.querySelector(".chat-composer")&&navTab("对话")?.getAttribute("aria-current")==="page","return to actual original chat");
+    result.textContent="PASS";return;
+  }
+  if(scenario==="chat-matter-link"){
+    await wait(()=>document.querySelector(".chat-composer"),"real chat started");
+    // This actual source is the child in a different matter than the one
+    // currently remembered in the directory.
+    navTab("事项").click();await wait(()=>entry(fixture.matterId),"other actual matter directory");
+    await choose(fixture.matterId);await wait(()=>contents().includes("官网套餐清单"),"different matter initially selected");
+    navTab("对话").click();const child=await wait(()=>document.querySelector('.chat-bubble-link.chat-task-link[data-task-id="'+fixture.dotChild+'"]'),"actual attached child task footer");
+    child.click();await wait(()=>location.pathname.endsWith("/intent/"+fixture.dotRoot)&&selectedEntry()?.dataset.matterId===fixture.dotMatter&&contents().includes("模型目录"),"child footer must open canonical root matter and its actual timeline");
+    check(!location.pathname.endsWith("/intent/"+fixture.dotChild),"a child ID must not become the canonical deep link");
+    check(entries().filter(e=>e.dataset.matterId===fixture.dotMatter).length===1,"multiple tasks duplicated matter");
+    const cross=await nativeFetch("/api/employees/"+encodeURIComponent(fixture.botId)+"/matters?view=directory&from="+encodeURIComponent(fixture.responsiveA));
+    check(cross.ok&&(await cross.json()).focused===null,"cross-Bot task reference must not resolve a matter");
+    const back=panel().querySelector('[aria-label="返回事项列表"]');
+    if(back?.getClientRects().length){back.click();await wait(()=>location.pathname.endsWith("/intent")&&directoryVisible(),"root detail returns to its own directory");}
+    navTab("对话").click();await wait(()=>document.querySelector(".chat-composer")&&location.pathname.includes("/employees/"+encodeURIComponent(fixture.botId)),"back to actual original chat");
+    const again=await wait(()=>document.querySelector('.chat-bubble-link.chat-task-link[data-task-id="'+fixture.dotChild+'"]'),"same chat receipt after return");
+    holdChatSource=true;again.click();await wait(()=>chatSourceHeld,"actual authorized HTTP response in flight");
+    navTab("产物").click();await wait(()=>navTab("产物")?.getAttribute("aria-current")==="page","different tab selected before old resolution");
+    chatSourceRelease();await wait(()=>chatSourceArrived,"old response physically returned");
+    await nextTick();await nextTick();
+    check(navTab("产物")?.getAttribute("aria-current")==="page"&&!location.pathname.includes("/intent/"),"late source resolution must not hijack the user's newer tab");
+    result.textContent="PASS";return;
+  }
+  if(scenario==="unified-shell-readonly"){
+    await wait(()=>entry(fixture.revisionMatter)?.querySelector(".item-tag")?.innerText==="#报告归档","actual shared readonly item tag");
+    check(!document.querySelector(".employee-header .current-task-tag")&&!document.querySelector(".employee-header").innerText.includes("#校验历史"),"global current tag must not be used as item tag");
+    await choose(fixture.revisionMatter);await wait(()=>panel().querySelector(".matter-heading .item-tag")?.innerText==="#报告归档","same actual matter detail tag");
+    navTab("产物").click();await wait(()=>document.querySelector(".bot-artifacts .artifact-meta .item-tag")?.innerText==="#报告归档","actual shared report tag");
+    check(!navTab("对话")&&!document.querySelector(".work-toggle")&&!document.querySelector(".work-panel"),"read-only must not gain chat or panel controls");
+    result.textContent="PASS";return;
+  }
+  if(scenario==="revision-reference"){
+    const getLinks=()=>[...document.querySelectorAll(".chat-version-link")];
+    await wait(()=>getLinks().length,"actual published original report receipt");
+    const published=await wait(()=>getLinks().find(el=>el.innerText.includes("第 3 版")),"actual published receipt with exact immutable version");published.click();
+    const original=await wait(()=>document.querySelector(".tasks-layout.single-record .task-detail[data-task-id='"+fixture.revisionTask+"']"),"secondary original record, not duplicate panel");
+    await wait(()=>original.querySelector(".draft-body")?.innerText.includes(fixture.revisionBodies[2]),"exact published third version, not newer saved V4");
+    check(!original.querySelector(".draft-body")?.innerText.includes(fixture.revisionBodies[3]),"unpublished current version substituted for exact receipt");
+    const first=await wait(()=>[...original.querySelectorAll(".delivery-versions .version-entry")].find(row=>row.querySelector(".version-number")?.textContent==="V1"),"retained first immutable version");
+    button(first,"查看正文").click();await wait(()=>original.querySelector(".draft-body")?.innerText.includes(fixture.revisionBodies[0]),"retained exact earlier original report");
+    check(!document.querySelector(".work-panel"),"duplicate panel restored for exact receipt");
+    check(location.pathname.endsWith("/tasks/"+fixture.revisionTask),"actual secondary record address");
+    original.querySelector('[aria-label="返回上一页"]').click();await wait(()=>[ "/employees/"+encodeURIComponent(fixture.revisionBot),"/employees/"+encodeURIComponent(fixture.revisionBot)+"/chat" ].includes(location.pathname)&&navTab("对话")?.getAttribute("aria-current")==="page"&&document.querySelector(".chat-composer"),"direct original Back must restore actual prior chat");
+    result.textContent="PASS";return;
+  }
+  if(scenario==="unified-shell"){
+    await wait(()=>document.querySelector(".chat-composer"),"actual chat opened");
+    check(!document.querySelector(".work-panel")&&!document.querySelector(".work-toggle"),"duplicate work panel still mounted");
+    const composer=document.querySelector(".chat-composer textarea");
+    composer.value="/tag 研究组";composer.dispatchEvent(new Event("input",{bubbles:true}));
+    await wait(()=>document.querySelector(".chat-composer .send:not(:disabled)"),"actual tag command ready");
+    document.querySelector(".chat-composer .send").click();
+    await wait(()=>requests.some(r=>r.path.endsWith("/messages")&&r.method==="POST"&&r.status===200),"host tag command confirmed");
+    await wait(()=>document.querySelector(".bot-context strong")?.innerText.includes("研究组"),"actual active tag remains in chat context");
+    navTab("事项").click();await wait(()=>entry(fixture.responsiveMatterA)&&entry(fixture.responsiveMatterB),"actual directory");
+    const itemTag=id=>entry(id)?.querySelector(".item-tag")?.innerText;
+    check(itemTag(fixture.responsiveMatterA)==="#调研组"&&itemTag(fixture.responsiveMatterB)==="#修订组","each actual matter must carry its own stored tag");
+    check(entries().some(el=>el.innerText.includes("其他独立事项")&&!el.querySelector(".item-tag")),"untagged matter falsely borrowed current tag");
+    check(!document.querySelector(".employee-header").innerText.includes("#研究组"),"current global tag falsely used as page title");
+    await choose(fixture.responsiveMatterB);await wait(()=>panel().querySelector(".matter-heading .item-tag")?.innerText==="#修订组","actual selected matter detail tag");
+    navTab("产物").click();
+    const rowTag=id=>[...document.querySelectorAll(".bot-artifacts [data-source-task]")].find(row=>row.dataset.sourceTask===id)?.querySelector(".item-tag")?.innerText;
+    await wait(()=>rowTag(fixture.responsiveA)&&rowTag(fixture.responsiveB),"actual authorization-filtered published artifact tags");
+    check(rowTag(fixture.responsiveA)==="#调研组"&&rowTag(fixture.responsiveB)==="#修订组","artifact tag must be source task's actual tag");
+    navTab("事项").click();await wait(()=>entries().length,"return directory");
+    if(!directoryVisible()){panel().querySelector('[aria-label="返回事项列表"]').click();await wait(directoryVisible,"directory restored");}
+    const search=panel().querySelector('[aria-label="搜索原记录"]');check(search,"existing historical search not reachable through matters");search.click();
+    await wait(()=>document.querySelector(".search-field"),"existing original record search");document.querySelector('[aria-label="关闭搜索面板"]').click();
+    navTab("对话").click();await wait(()=>document.querySelector(".chat-composer textarea"),"back to chat");
+    const clear=document.querySelector(".chat-composer textarea");clear.value="/tag clear";clear.dispatchEvent(new Event("input",{bubbles:true}));await wait(()=>document.querySelector(".chat-composer .send:not(:disabled)"),"clear command ready");
+    document.querySelector(".chat-composer .send").click();await wait(()=>!document.querySelector(".bot-context strong"),"actual current chat tag clears");
+    check(!document.querySelector(".work-panel")&&!document.querySelector(".work-toggle"),"return recreates duplicate panel");
+    navTab("事项").click();await wait(()=>directoryVisible()&&itemTag(fixture.responsiveMatterA)==="#调研组","clearing current tag does not erase item tag");result.textContent="PASS";return;
+  }
   if(scenario.startsWith("matter-revisions")){
     await wait(()=>entries().some(e=>e.dataset.matterId===fixture.revisionMatter),"actual registered matter");
     await choose(fixture.revisionMatter);
@@ -181,6 +431,7 @@ async function choose(id){
     check(navTab("意图")?.getAttribute("aria-current")==="page","intention is not a top-level tab");
     check(items().length===2||scenario==="intention-revoke"&&items().length===1,"terminal or duplicated intention surfaced");
     check(view().querySelectorAll(".intent-matter-heading").length===1,"same matter must have a single group heading");
+    check(b().querySelector(".item-tag")?.innerText==="#交付核验"&&(scenario==="intention-revoke"||a().querySelector(".item-tag")?.innerText==="#价格调研"),"actual source intention tags not the global or shared matter tag");
     if(scenario!=="intention-revoke"){
       check(a().querySelector(".artifact-title").textContent.includes("核对官网当前价格")&&b().querySelector(".artifact-title").textContent.includes("核对官网当前价格"),"latest equal goals not both retained");
       check(a().innerText.includes("甲执行来源")&&b().innerText.includes("乙执行来源"),"independent source titles missing");
@@ -191,6 +442,16 @@ async function choose(id){
       check(JSON.stringify(slots)===JSON.stringify(items().map(x=>x.dataset.intentSlot))&&a().innerText.includes("甲原验收")&&b().innerText.includes("乙当前验收"),"version navigation altered sibling slot");
       const oldDetail=a().querySelector(".intent-original");check(oldDetail.innerText.includes("验收标准")&&oldDetail.innerText.includes("反例（不应这样做）")&&oldDetail.innerText.includes("只看旧缓存"),"counterexample must not look like a desired instruction");
       a().querySelector('[aria-label="下一版"]').click();await wait(()=>a()?.querySelector(".intent-original")?.innerText.includes("甲当前验收"),"return to real current intention");
+    }
+    if(scenario==="intention-markdown"){
+      const open=a().querySelector(".artifact-opened");
+      check(!a().querySelector(".artifact-summary")||!a().querySelector(".artifact-summary").innerText.includes("**")&&!a().querySelector(".artifact-summary").innerText.includes("|"),"compact intent preview must not print an entire raw Markdown document");
+      check(open?.querySelector(".intent-original strong")?.textContent==="必须核对"&&open.querySelector(".intent-original ul")&&open.querySelector(".intent-original table")&&open.querySelector(".intent-original pre"),"actual expanded intent must render Markdown");
+      check(!open.querySelector(".intent-original img[onerror]"),"unsafe intent HTML executed");
+      check(open.scrollWidth<=open.clientWidth+1,"long Markdown intent overflows viewport");
+      a().querySelector('[aria-label="上一版"]').click();await wait(()=>a().querySelector(".intent-original strong")?.textContent==="原始份额","exact old Markdown version");
+      a().querySelector('[aria-label="下一版"]').click();await wait(()=>a().querySelector(".intent-original table"),"current structured intent restored for actual screenshot");
+      result.textContent="PASS";return;
     }
     if(scenario==="intention-cross-bot"){
       holdNext=true;a().querySelector('[aria-label="上一版"]').click();await wait(()=>held,"capture actual old A intent while switching Bot");
@@ -317,7 +578,7 @@ async function choose(id){
       await wait(()=>!workspace()||!workspace().innerText.includes("官网套餐清单"),"revoked artifact screen must clear");
       check(!workspace()?.innerText.includes("四十八元"),"late previous-version response leaked after revocation");result.textContent="PASS";return;
     }
-    const archive=await findMore("归档报告");check(archive,"real saved archive report missing");archive.querySelector(".artifact-opening").click();
+    const archive=await findMore("归档报告");check(archive,"real saved archive report missing");check(archive.querySelector(".item-tag")?.innerText==="#历史资料","archive used the active filter or root tag");archive.querySelector(".artifact-opening").click();
     await wait(()=>archive.querySelector(".artifact-opened")?.innerText.includes("归档新版：十一元"),"archived report actual latest snapshot");
     archive.querySelector('[aria-label="上一版"]').click();await wait(()=>archive.querySelector(".artifact-opened")?.innerText.includes("归档初版：十二元"),"exact old archived body");
     const file=[...archive.querySelectorAll(".artifact-files a")].find(e=>e.textContent.includes("历史来源.txt"));check(file,"old original attachment missing");
@@ -547,19 +808,19 @@ async function choose(id){
   check(!/对应执行|阶段记录|任务创建|未完结任务|早期执行 [0-9]/.test(contents()),"execution-management noise");
   check(!navTab("任务"),"duplicate public Tasks entry");
   const legacy=entries().find(x=>x.querySelector(".entry-title").textContent==="历史独立记录");
-  check(legacy&&legacy.dataset.matterId!==fixture.legacyId,"genuine old source missing from single directory");
+  check(legacy&&legacy.dataset.matterId!==fixture.legacyId,"genuine old source missing from single directory");check(legacy.querySelector(".item-tag")?.innerText==="#原始调研","history root tag was lost");
   if(scenario==="owner"||scenario==="history"){
     await choose(legacy.dataset.matterId);
     async function originals(){
-      await wait(()=>contents().includes("打开原记录")||button(panel(),"查看相关原记录"),"original entry missing");
-      const show=button(panel(),"查看相关原记录");if(show)show.click();
-      await wait(()=>contents().includes("打开原记录"),"historical original missing");
+      await wait(()=>contents().includes("打开执行记录")||button(panel(),"查看执行记录"),"original entry missing");
+      const show=button(panel(),"查看执行记录");if(show)show.click();
+      await wait(()=>contents().includes("打开执行记录"),"historical original missing");
       return [...panel().querySelectorAll(".archive li")].find(e=>e.textContent.includes("历史独立记录"));
     }
     const id=legacy.dataset.matterId;
     for(let repeat=0;repeat<(innerWidth===320&&scenario==="owner"?3:1);repeat++){
       const row=await originals();check(row,"exact old root missing from original records");
-      button(row,"打开原记录").click();await wait(()=>location.pathname.endsWith("/tasks/"+fixture.legacyId),"old link must open the exact original");
+      button(row,"打开执行记录").click();await wait(()=>location.pathname.endsWith("/tasks/"+fixture.legacyId),"old link must open the exact original");
       navTab("事项").click();await wait(()=>selectedEntry()?.dataset.matterId===id,"return from historical original keeps the same matter "+repeat);
     }
     await wait(()=>contents().includes(fixture.legacyGoal),"historical current intent disappeared");
@@ -568,7 +829,7 @@ async function choose(id){
     const steps=historicalRows().filter(e=>e.dataset.kind==="history_edge");
     check(steps[0].innerText.includes("继续处理：关联旧记录")&&steps[0].innerText.includes("基于：历史独立记录"),"first historical edge lost its actual source");
     check(steps[1].innerText.includes("重新处理：历史重新核对")&&steps[1].innerText.includes("基于：关联旧记录"),"retry lost its actual parent");
-    const originalReport=historicalRows().find(e=>e.dataset.kind==="archive_report");check(originalReport.innerText.includes("原始价格报告")&&originalReport.innerText.includes("基于：关联旧记录")&&!originalReport.innerText.includes("已发布"),"archive was not clearly distinguished from new publication");
+    const originalReport=historicalRows().find(e=>e.dataset.kind==="archive_report");check(originalReport.querySelector(".item-tag")?.innerText==="#历史资料","historical report source tag was lost");check(originalReport.innerText.includes("原始价格报告")&&originalReport.innerText.includes("基于：关联旧记录")&&!originalReport.innerText.includes("已发布"),"archive was not clearly distinguished from new publication");
     originalReport.querySelector(".milestone-link").click();await wait(()=>panel().querySelector(".opened")&&contents().includes("归档新版：十一元。"),"exact archived V2 body lost");
     button(panel(),"上一版").click();await wait(()=>contents().includes("归档初版：十二元。")&&!contents().includes("归档新版：十一元。"),"exact archived V1 body lost");
     const attachment=[...panel().querySelectorAll(".opened a")].find(e=>e.textContent.includes("历史来源.txt"));

@@ -1,6 +1,8 @@
 <script setup vapor>
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,shallowRef,watch} from "vue";
+import TaskSearchModal from "./TaskSearchModal.vue";
 import Icon from "./Icon.vue";
+import RevisionButtons from "./RevisionButtons.vue";
 import {useOutbox,sharedOutboxStore} from "./use-outbox.js";
 import MessageText from "./MessageText.vue";
 import ReportReading from "./ReportReading.vue";
@@ -8,10 +10,15 @@ import OriginalArtifactFile from "./OriginalArtifactFile.vue";
 import PublicationActions from "./PublicationActions.vue";
 import {shortTime} from "./task-status.js";
 import {filesArchiveBase} from "./markdown.js";
-const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,routeAnchor:String,readOnly:Boolean,active:{type:Boolean,default:true}});
+import {coalescedViewportRead,refreshVisiblePages,transientRefreshError} from "./stable-viewport-refresh.js";
+const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,routeAnchor:String,readOnly:Boolean,liveRevision:Number,active:{type:Boolean,default:true}});
 const emit=defineEmits(["open-task","select-anchor","navigate-anchor","open-artifacts","invalid-anchor","close","open-chat"]);
+const recordSearch=ref(false);
+const searchEntries=computed(()=>(props.tasks||[]).map(task=>({task})));
+async function searchRemote(q,status,_member,includeSilent,signal){const params=new URLSearchParams({q,status:status||"all"});if(includeSilent)params.set("includeSilent","1");return props.api("/employees/"+encodeURIComponent(props.employeeId)+"/tasks/search?"+params,"GET",undefined,{signal});}
+watch(()=>props.active,active=>{if(!active)recordSearch.value=false;});
 const listing=ref(false),directory=shallowRef([]),directoryCursor=ref(""),selected=ref("");
-const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),inline=shallowRef(null),problem=ref(""),busy=ref(false),busyDetail=ref(false),loaded=ref(false);
+const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),inline=shallowRef(null),problem=ref(""),busy=ref(false),busyDetail=ref(false),passiveBusy=ref(false),loaded=ref(false);
 const archive=shallowRef([]),archiveCursor=ref(""),archiveOpen=ref(false);
 const choice=computed(()=>directory.value.find(item=>item.id===selected.value));
 const directoryRows=computed(()=>[...directory.value].sort((a,b)=>(b.recent?.at||b.createdAt||0)-(a.recent?.at||a.createdAt||0)));
@@ -51,7 +58,7 @@ function relative(at){const diff=Math.max(0,Date.now()-Number(at));if(diff<60000
 function entryTitle(item){if(item.kind==="history_edge"||item.kind==="archive_report")return item.title||outcomeLabel(item);if(item.kind==="step")return item.title||outcomeLabel(item);if(item.kind==="intent")return item.title||outcomeLabel(item);return outcomeLabel(item);}
 function nodeDone(item){return ["report","step","clarification","history_edge","archive_report"].includes(item.kind)||item.kind==="intent"&&!item.current;}
 function openEntry(item){if(item.historical){void showArchive();return;}detailPosition=detailScroll.value?.scrollTop||0;void open(item.key);}
-async function closeEntry(){detail.value=null;inline.value=null;await nextTick();if(detailScroll.value)detailScroll.value.scrollTop=detailPosition;}
+async function closeEntry(){detailAbort?.abort();busyDetail.value=false;detailRootKey="";detail.value=null;inline.value=null;await nextTick();if(detailScroll.value)detailScroll.value.scrollTop=detailPosition;}
 
 const recentResult=computed(()=>cards.value.find(c=>c.kind==="report"||c.kind==="archive_report"||c.kind==="step")?.key);
 const hasCurrentIntent=computed(()=>cards.value.some(c=>c.kind==="intent"&&c.current));
@@ -80,9 +87,10 @@ function measureWorkspace(){
 }
 onMounted(()=>{measureWorkspace();if(typeof ResizeObserver!=="undefined"){observer=new ResizeObserver(measureWorkspace);if(workspaceRoot.value)observer.observe(workspaceRoot.value);}});
 const statusLabel=item=>({working:"正在推进",waiting:"等待处理",queued:"尚待开始",quiet:"暂无进行中工作",unknown:"状态待确定"})[item?.activity]||"状态待确定";
-let generation=0,directoryGeneration=0,directoryAbort=null,abort=null,detailAbort=null,dead=false;
+let generation=0,directoryGeneration=0,directoryAbort=null,abort=null,detailAbort=null,dead=false,refreshPending=false,intentReadFence=0,projectionEpoch=0,archiveEpoch=0,detailRootKey="";
+const background=coalescedViewportRead(refreshCurrent);
 const E=encodeURIComponent;
-function invalidate(){confirmedReply.value=false;rsiHistory.value=false;++generation;abort?.abort();detailAbort?.abort();busyDetail.value=false;detail.value=null;inline.value=null;}
+function invalidate(){background.cancel();passiveBusy.value=false;refreshPending=false;detailRootKey="";projectionEpoch++;archiveEpoch++;confirmedReply.value=false;rsiHistory.value=false;++generation;abort?.abort();detailAbort?.abort();busyDetail.value=false;detail.value=null;inline.value=null;}
 function clear(){cards.value=[];cursor.value="";title.value="";loaded.value=false;problem.value="";archive.value=[];archiveCursor.value="";archiveOpen.value=false;}
 async function list(more=false,preferred=props.preferredTaskId,reload=true){
  if(!props.active)return;
@@ -117,11 +125,14 @@ async function list(more=false,preferred=props.preferredTaskId,reload=true){
   if(detailPositions.has(previous))detailPositions.set(candidate.id,detailPositions.get(previous));
  }
  selected.value=candidate.id;resumeAnchor=candidate.anchor;
- if(showingDetail.value&&(changed||!more&&reload)){emit("select-anchor",candidate.anchor);const pending=load(),token=generation;await pending;restorePosition(candidate.id,token);}
+ if(showingDetail.value&&(changed||!more&&reload)){emit("select-anchor",candidate.anchor);if(!changed&&loaded.value)queueRefresh();else{const pending=load(),token=generation;await pending;restorePosition(candidate.id,token);}}
  else if(changed){invalidate();clear();busy.value=false;}
  if(directoryScroll.value?.getClientRects().length)directoryScroll.value.scrollTop=directoryPosition;
 
- }catch{if(seq===directoryGeneration&&!dead){invalidate();clear();directory.value=[];directoryCursor.value="";busy.value=false;problem.value="暂时无法打开事项。";}}
+ }catch(e){if(seq===directoryGeneration&&!dead){
+  if(transientRefreshError(e)&&directory.value.length)problem.value="暂时无法刷新，仍显示上次已读取的事项。";
+  else{invalidate();clear();directory.value=[];directoryCursor.value="";busy.value=false;problem.value="暂时无法打开事项。";}
+ }}
  finally{if(seq===directoryGeneration&&!dead)listing.value=false;}
 }
 async function readArchive(c,bot,token,append=false){
@@ -129,7 +140,7 @@ async function readArchive(c,bot,token,append=false){
  const v=await props.api("/employees/"+E(bot)+"/matters?"+q,"GET",undefined,{signal:abort?.signal});
  if(dead||token!==generation)return;
  if(v.id!==c.id||!Array.isArray(v.records))throw Error("stale archive");
- archive.value=[...new Map([...(append?archive.value:[]),...v.records].map(r=>[r.task,r])).values()];archiveCursor.value=v.before||"";archiveOpen.value=true;
+ archive.value=[...new Map([...(append?archive.value:[]),...v.records].map(r=>[r.task,r])).values()];archiveCursor.value=v.before||"";archiveOpen.value=true;archiveEpoch++;
 }
 async function showArchive(more=false){
  const c=choice.value;if(!c)return;
@@ -146,43 +157,178 @@ async function load(more=false){
  const v=await props.api("/employees/"+E(bot)+"/tasks/"+E(c.anchor)+"/matter-feed?"+q,"GET",undefined,{signal:req.signal});
  if(dead||token!==generation)return;
  if(v.matterId!==c.id||v.lane!==mode||!Array.isArray(v.cards))throw Error("stale");
- confirmedReply.value=v.canReply===true;rsiHistory.value=v.replyMode==="rsi_history";title.value=v.title;cards.value=[...new Map([...(more?cards.value:[]),...v.cards].map(i=>[i.key,i])).values()];cursor.value=v.before||"";loaded.value=true;await nextTick();if(more&&detailScroll.value)detailScroll.value.scrollTop=oldTop+Math.max(0,detailScroll.value.scrollHeight-oldHeight);
+ confirmedReply.value=v.canReply===true;rsiHistory.value=v.replyMode==="rsi_history";title.value=v.title;cards.value=[...new Map([...(more?cards.value:[]),...v.cards].map(i=>[i.key,i])).values()];cursor.value=v.before||"";loaded.value=true;projectionEpoch++;await nextTick();if(more&&detailScroll.value)detailScroll.value.scrollTop=oldTop+Math.max(0,detailScroll.value.scrollHeight-oldHeight);
  }catch{if(!dead&&token===generation){clear();problem.value="这份事项记录暂时不可查看。";}}
- finally{if(!dead&&token===generation)busy.value=false;}
+ finally{if(!dead&&token===generation){busy.value=false;if(refreshPending){refreshPending=false;queueRefresh();}}}
+}
+function queueRefresh(){
+ if(dead||!props.active||!showingDetail.value||!choice.value)return;
+ if(busy.value){refreshPending=true;return;}
+ if(!loaded.value){void load();return;}
+ background.request();
+}
+async function readExactCard(c,bot,key,signal){
+ const base="/employees/"+E(bot)+"/tasks/",q=new URLSearchParams({lane:"timeline",exact:key});
+ const v=await props.api(base+E(c.anchor)+"/matter-feed?"+q,"GET",undefined,{signal});
+ if(v.matterId!==c.id||v.card?.key!==key)throw Error("stale exact matter card");
+ const card=v.card;let report;
+ if(signal.aborted)throw Error("aborted");
+ if(card.kind==="report"||card.kind==="archive_report"){
+  report=await props.api(base+E(card.task)+"/delivery-versions/"+E(card.version),"GET",undefined,{signal});
+  if(report?.id!==card.version)throw Error("stale report version");
+ }
+ return {card,report};
+}
+async function refreshCurrent(signal,live){
+ const c=choice.value,bot=props.employeeId,token=generation,opened=detail.value,summary=inline.value,validity=intentReadFence,rootKey=detailRootKey;
+ if(!c||!props.active||!loaded.value)return;
+ const current=()=>live()&&!dead&&props.active&&token===generation&&props.employeeId===bot&&choice.value?.id===c.id&&choice.value.anchor===c.anchor;
+ passiveBusy.value=true;
+ try{
+  const base="/employees/"+E(bot)+"/tasks/"+E(c.anchor)+"/matter-feed?",tail=cards.value.at(-1)?.key;
+  const page=await refreshVisiblePages(async before=>{
+    const q=new URLSearchParams({lane:"timeline"});if(before)q.set("before",before);
+    const v=await props.api(base+q,"GET",undefined,{signal});
+    if(v.matterId!==c.id||v.lane!=="timeline"||!Array.isArray(v.cards))throw Error("stale timeline");
+    return v;
+  },tail,current);
+  if(!page||!current())return;
+  // The original-record view is a separate already visited authorized
+  // range, not an alternative task identity or a guessed current report.
+  let originals;
+  const priorArchive=archive.value;
+  if(archiveOpen.value){
+   originals=await refreshVisiblePages(async before=>{
+    const q=new URLSearchParams({view:"records",anchor:c.anchor,lane:"outcomes"});if(before)q.set("before",before);
+    const v=await props.api("/employees/"+E(bot)+"/matters?"+q,"GET",undefined,{signal});
+    if(v.id!==c.id||!Array.isArray(v.records))throw Error("stale original records");return v;
+   },priorArchive.at(-1)?.task,current,v=>v.records,(rows,last)=>rows.some(r=>r.task===last)||rows.length>=priorArchive.length+30);
+  }
+  if(!current())return;
+  let nextDetail,nextSummary,detailUnavailable=false,summaryUnavailable=false;
+  if(opened&&detail.value===opened){
+   try{
+    if(opened.card.key)nextDetail=await readExactCard(c,bot,opened.card.key,signal);
+    else if(originals?.rows.some(r=>r.task===opened.card.task)){
+     const report=await props.api("/employees/"+E(bot)+"/tasks/"+E(opened.card.task)+"/delivery-versions/"+E(opened.card.version),"GET",undefined,{signal});
+     if(report?.id!==opened.card.version)throw Error("stale original version");
+     nextDetail={card:opened.card,report};
+    }else throw Error("original membership unavailable");
+   }catch(e){if(!current())return;if(!transientRefreshError(e))detailUnavailable=true;}
+  }
+  if(summary&&inline.value===summary){
+   try{
+    const shown=page.rows.find(x=>x.key===summary.card.key);
+    const v=nextDetail?.card.key===summary.card.key?nextDetail:await readExactCard(c,bot,summary.card.key,signal);
+    if(!v.card.inspectSummary||!shown||shown.task!==v.card.task||shown.version!==v.card.version||shown.text!==v.card.text)throw Error("changed summary");
+    nextSummary=v;
+   }catch(e){if(!current())return;if(!transientRefreshError(e))summaryUnavailable=true;}
+  }
+  if(!current())return;
+  // Apply the newly authorized range atomically. Keep the chosen report
+  // and scroll position in place; never reopen after a user explicitly
+  // closes it or selects another version while this background read runs.
+  confirmedReply.value=page.first.canReply===true;rsiHistory.value=page.first.replyMode==="rsi_history";title.value=page.first.title;
+  cards.value=[...new Map(page.rows.filter(i=>validity===intentReadFence||i.kind!=="intent").map(i=>[i.key,i])).values()];cursor.value=page.before;problem.value="";projectionEpoch++;
+  if(originals&&archiveOpen.value&&archive.value===priorArchive){archive.value=[...new Map(originals.rows.map(r=>[r.task,r])).values()];archiveCursor.value=originals.before;archiveEpoch++;}
+  const visibleSource=key=>!!key&&cards.value.some(x=>x.key===key);
+  const archiveSource=card=>archiveOpen.value&&archive.value.some(r=>r.task===card.task);
+  if(detail.value===opened&&opened){
+   if(nextDetail&&(validity===intentReadFence||nextDetail.card.kind!=="intent")){
+    detail.value=nextDetail;
+    // A current server exact read may confirm a valid older original even
+    // when its latest visible family head changed. Never infer the new
+    // source by title or task similarity.
+    const v=nextDetail.card;
+    detailRootKey=visibleSource(rootKey)?rootKey:[v.key,v.older,v.newer].find(visibleSource)||"";
+   }else if(detailUnavailable||!(opened.card.key?visibleSource(rootKey)||visibleSource(opened.card.key):archiveSource(opened.card))){
+    detailRootKey="";detail.value=null;inline.value=null;problem.value="该版本已不可查看，请刷新事项。";
+   }
+  }else if(detail.value&&!(detail.value.card.key?visibleSource(detailRootKey)||visibleSource(detail.value.card.key):archiveSource(detail.value.card))){
+   // A user exact read may have finished while this newer authorized page
+   // was pending. A removed source cannot survive simply because it was
+   // not yet open when the background read began.
+   detailAbort?.abort();busyDetail.value=false;detailRootKey="";detail.value=null;inline.value=null;
+  }
+  if(inline.value===summary&&summary){if(nextSummary&&detail.value)inline.value=nextSummary;else if(summaryUnavailable||!detail.value)inline.value=null;}
+ }catch(e){if(current()){
+  if(transientRefreshError(e))problem.value="暂时无法刷新，仍显示上次已读取的事项。";
+  else{invalidate();clear();problem.value="这份事项记录暂时不可查看。";}
+ }}finally{if(current())passiveBusy.value=false;}
+}
+// Only source identity and the exact current authorized publication
+// neighbors are witnesses. Ordinary running/queued/waiting transitions or
+// updates to an unrelated task do not invalidate a freshly read old version.
+function exactIdentity(card){
+ return JSON.stringify([card.key,card.kind,card.task||null,card.version||null,card.stepSource||null]);
+}
+function publicationWitness(source,card){
+ const keys=[...new Set([source,card.key,card.older,card.newer].filter(Boolean))].sort();
+ const visible=keys.map(key=>{
+  const c=cards.value.find(x=>x.key===key);
+  return c?[key,exactIdentity(c),c.older||null,c.newer||null]:[key,null];
+ });
+ const t=card.task&&(props.tasks||[]).find(x=>x.id===card.task);
+ const saved=t?.deliveryVersions?.find(v=>v.id===card.version);
+ return JSON.stringify([visible,t?[t.id,t.matterId||null,t.status==="deleted",t.stepOutputCount??null,
+  saved?[saved.id,saved.status,saved.ownerOnly||null]:null]:null]);
 }
 async function open(key,summary=false){
  inline.value=null;
- const req=(detailAbort?.abort(),detailAbort=new AbortController()),c=choice.value,bot=props.employeeId,mode="timeline",token=generation;
+ const req=(detailAbort?.abort(),detailAbort=new AbortController()),c=choice.value,bot=props.employeeId,token=generation,validity=intentReadFence,startProjection=projectionEpoch;
  if(!c)return;busyDetail.value=true;problem.value="";
+ const current=()=>!dead&&props.active&&token===generation&&!req.signal.aborted&&props.employeeId===bot&&choice.value?.id===c.id&&choice.value.anchor===c.anchor;
+ const visible=source=>!!source&&cards.value.some(x=>x.key===source);
+ let source=visible(key)?key:detailRootKey;
  try{
- const q=new URLSearchParams({lane:mode,exact:key}),base="/employees/"+E(bot)+"/tasks/";
- const v=await props.api(base+E(c.anchor)+"/matter-feed?"+q,"GET",undefined,{signal:req.signal});
- if(token!==generation||req.signal.aborted)return;
- if(v.matterId!==c.id||v.card?.key!==key)throw Error("stale");
- const card=v.card;
- let report;
- if(card.kind==="report"||card.kind==="archive_report"){
-  report=await props.api(base+E(card.task)+"/delivery-versions/"+E(card.version),"GET",undefined,{signal:req.signal});
-  if(report?.id!==card.version)throw Error("stale report");
+ let result=await readExactCard(c,bot,key,req.signal);
+ if(!current()||result.card.kind==="intent"&&validity!==intentReadFence)return;
+ // A held HTTP 200 is not authority after a newer matter projection
+ // removed that source. If the exact old key is not in the new verified
+ // feed, re-read it once; this also allows genuine earlier versions of a
+ // still authorized family. Do not chase continually changing snapshots.
+ if(startProjection!==projectionEpoch&&!visible(key)){
+  const original=exactIdentity(result.card);
+  for(let attempt=0;attempt<2;attempt++){
+   const witness=publicationWitness(source,result.card);
+   const fresh=await readExactCard(c,bot,key,req.signal);
+   if(!current()||fresh.card.kind==="intent"&&validity!==intentReadFence)return;
+   if(exactIdentity(fresh.card)!==original)throw Error("changed exact source");
+   result=fresh;
+   if(visible(key)||publicationWitness(source,result.card)===witness)break;
+   // A real source/neighbor change during the fresh read requires one
+   // additional bounded authorization check. Do not chase endless updates
+   // or discard a valid old version just because a normal status changed.
+   if(attempt===1){problem.value="该版本来源刚发生变化，请重试。";return;}
+  }
  }
- if(!dead&&token===generation&&!req.signal.aborted){
+ const {card,report}=result;
+ if(current()){
   if(summary){
    const shown=cards.value.find(x=>x.key===key);
    if(!card.inspectSummary||!shown||card.text!==shown.text||card.version!==shown.version||card.task!==shown.task)throw Error("changed summary");
    inline.value={card,report};
-  }else{detail.value={card,report};await nextTick();if(detailScroll.value)detailScroll.value.scrollTop=0;}
+  }else{
+   source=visible(source)?source:[card.key,card.older,card.newer].find(visible)||"";
+   detailRootKey=source;detail.value={card,report};await nextTick();if(current()&&detailScroll.value)detailScroll.value.scrollTop=0;
+  }
  }
- }catch{if(!dead&&token===generation&&!req.signal.aborted){detail.value=null;problem.value="该版本已不可查看，请刷新事项。";}}
+ }catch{if(current()){detailRootKey="";detail.value=null;problem.value="该版本已不可查看，请刷新事项。";}}
  finally{if(token===generation&&!req.signal.aborted)busyDetail.value=false;}
 }
 async function openArchivedReport(r){
  inline.value=null;
- const req=(detailAbort?.abort(),detailAbort=new AbortController()),token=generation;
+ const req=(detailAbort?.abort(),detailAbort=new AbortController()),token=generation,startArchive=archiveEpoch,bot=props.employeeId;
  busyDetail.value=true;
- try{const report=await props.api("/employees/"+E(props.employeeId)+"/tasks/"+E(r.task)+"/delivery-versions/"+E(r.version),"GET",undefined,{signal:req.signal});
+ const current=()=>!dead&&props.active&&token===generation&&!req.signal.aborted&&props.employeeId===bot&&archiveOpen.value;
+ const source=()=>archive.value.some(row=>row.task===r.task);
+ const read=()=>props.api("/employees/"+E(bot)+"/tasks/"+E(r.task)+"/delivery-versions/"+E(r.version),"GET",undefined,{signal:req.signal});
+ try{let report=await read();
+ if(!current()||!source())return;
+ if(startArchive!==archiveEpoch){const recheck=archiveEpoch;report=await read();if(!current()||!source()||archiveEpoch!==recheck)return;}
  if(report?.id!==r.version)throw Error("stale report");
- if(!dead&&token===generation&&!req.signal.aborted)detail.value={card:{kind:"report",title:r.title,at:r.at,task:r.task,version:r.version},report};
- }catch{if(token===generation&&!req.signal.aborted)problem.value="该版本已不可查看。";}
+ if(current()&&source()){detailRootKey="";detail.value={card:{kind:"report",title:r.title,at:r.at,task:r.task,version:r.version},report};}
+ }catch{if(current())problem.value="该版本已不可查看。";}
  finally{if(token===generation&&!req.signal.aborted)busyDetail.value=false;}
 }
 function switchTo(id){
@@ -204,7 +350,7 @@ watch(()=>props.routeAnchor,(anchor,prior)=>{
   else if(!compact.value){rememberPosition();selected.value="";invalidate();clear();void list(false,"",true);}
  }
 });
-const membership=computed(()=>JSON.stringify((props.tasks||[]).map(t=>[t.id,t.matterId,t.status,t.revision,t.requirementHistory?.at(-1)?.version,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.attentionSeq])));
+const membership=computed(()=>JSON.stringify((props.tasks||[]).map(t=>[t.id,t.matterId,t.status,t.tag,t.revision,t.requirementHistory?.at(-1)?.version,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.attentionSeq])));
 const signature=computed(()=>JSON.stringify((props.tasks||[]).filter(t=>t.matterId===selected.value||!t.matterId).map(t=>
  [t.id,t.status,t.revision,t.requirementHistory?.at(-1)?.at,t.requirementHistory?.at(-1)?.version,t.requirementAlignment,!!t.supplementPending,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.deliveryVersions?.at(-1)?.ownerOnly,t.attentionSeq])));
 watch(()=>props.employeeId,()=>{invalidate();clear();selected.value="";directory.value=[];directoryCursor.value="";resumeAnchor="";mobileDetail.value=!!props.preferredTaskId;drafts.value={};detailPositions.clear();directoryPosition=0;if(props.active)void list();},{immediate:true});
@@ -220,26 +366,31 @@ watch(()=>props.active,async visible=>{
  await nextTick();if(!props.active||dead)return;measureWorkspace();void list(false,props.preferredTaskId,true);
 });
 watch(membership,(_,old)=>{if(props.active&&old!==undefined)void list(false,props.preferredTaskId,false);});
-watch([selected,signature],([id,n],[previous,p])=>{if(id===previous&&props.active&&showingDetail.value&&choice.value&&n!==p&&p!=="[]"){
- // Membership update handles old→current canonical resolution. Avoid a
- // second stale archived read while that exact replacement is in flight.
+const intentValidity=computed(()=>JSON.stringify((props.tasks||[]).filter(t=>t.matterId===selected.value||!t.matterId).map(t=>[
+ t.id,["queued","running","recovering","deferred","waiting","approval","review_paused","review_pending","paused","blocked"].includes(t.status),t.revision,t.requirementAlignment,!!t.supplementPending,t.requirementHistory?.at(-1)?.version,t.deliveryVersions?.at(-1)?.ownerOnly])));
+watch([selected,signature,intentValidity,()=>props.liveRevision],([id,n,valid,revision],[previous,p,oldValid,oldRevision])=>{
+ if(id!==previous||!props.active||!showingDetail.value||!choice.value||p==="[]"&&revision===oldRevision||n===p&&revision===oldRevision)return;
  if(choice.value.historical&&props.tasks?.some(t=>t.id===choice.value.anchor&&t.matterId))return;
- const keep=detail.value?.card.key;rememberPosition();
- const pending=load(),token=generation;void pending.then(()=>{if(token!==generation||id!==selected.value||!props.active)return;restorePosition(id,token);if(keep&&!problem.value)void open(keep);});}});
+ // Local task metadata can invalidate live intent, never authorize one.
+ // Preserve immutable publications; the actual current intent is re-read.
+ if(oldValid!==valid||revision!==oldRevision)intentReadFence++;
+ if(oldValid!==valid){cards.value=cards.value.filter(card=>card.kind!=="intent");if(detail.value?.card.kind==="intent"){detailAbort?.abort();detailRootKey="";detail.value=null;inline.value=null;busyDetail.value=false;}}
+ queueRefresh();
+});
 onBeforeUnmount(()=>{observer?.disconnect();dead=true;directoryGeneration++;directoryAbort?.abort();invalidate();});
 const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变更"):({step:"产物",report:"结论",decision:"等你决定",clarification:"你补充了要求",history_edge:"历史关联",archive_report:"归档",archive_step:"归档产物"}[card.kind]||"记录");
 </script>
 <template>
- <section ref="workspaceRoot" class="matter-workspace" :data-wide="!compact" aria-label="事项">
+ <section ref="workspaceRoot" class="matter-workspace" :data-wide="!compact" :aria-busy="busy||passiveBusy" aria-label="事项">
   <div class="matter-grid" :class="{'detail-visible':mobileDetail&&choice}">
    <aside ref="directoryScroll" @scroll.passive="rememberDirectoryScroll" class="matter-directory" aria-label="事项列表">
     <header class="directory-heading">
      <h2>事项</h2>
-     <button class="circle-control directory-refresh" type="button" aria-label="刷新事项" @click="list()"><Icon name="refresh" :size="18"/></button>
+     <div class="directory-actions"><button v-if="!readOnly" class="circle-control" type="button" aria-label="搜索原记录" title="搜索已保留的事项原记录" @click="recordSearch=true"><Icon name="search" :size="18"/></button><button class="circle-control directory-refresh" type="button" aria-label="刷新事项" @click="list()"><Icon name="refresh" :size="18"/></button></div>
     </header>
     <ol v-if="directoryRows.length" class="directory-list">
      <li v-for="m in directoryRows" :key="m.id"><button class="matter-directory-item" :data-matter-id="m.id" :aria-current="m.id===selected&&showingDetail?'true':undefined" @click="switchTo(m.id)">
-      <span class="entry-copy"><span class="entry-title">{{m.title||'未命名事项'}}</span><span class="entry-preview">{{summary(m)}}</span></span>
+      <span class="entry-copy"><span class="entry-title">{{m.title||'未命名事项'}}</span><span class="entry-context"><span v-if="m.tag" class="item-tag" :title="'#'+m.tag">#{{m.tag}}</span><span class="entry-preview">{{summary(m)}}</span></span></span>
       <span class="entry-icon" :data-state="m.activity" :aria-label="statusLabel(m)"><Icon :name="m.activity==='waiting'?'clock':m.historical?'archive':'tasks'" :size="22"/></span>
      </button></li>
     </ol>
@@ -255,9 +406,9 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
        <div class="detail-nav">
         <button v-if="compact" type="button" class="circle-control directory-back" aria-label="返回事项列表" @click="backToDirectory()"><Icon name="back" :size="20"/></button>
         <span class="matter-symbol" :data-state="choice.activity"><Icon :name="choice.activity==='waiting'?'clock':choice.historical?'archive':'tasks'" :size="20"/></span>
-        <div class="matter-heading"><h2 ref="detailHeading" tabindex="-1">{{title||choice.title||'未命名事项'}}</h2><span class="matter-status" :data-state="choice.activity">{{statusLabel(choice)}}</span></div>
+        <div class="matter-heading"><h2 ref="detailHeading" tabindex="-1">{{title||choice.title||'未命名事项'}}</h2><span class="matter-status" :data-state="choice.activity">{{statusLabel(choice)}}</span><span v-if="choice.tag" class="item-tag matter-tag">#{{choice.tag}}</span></div>
         <div class="menu-position"><button type="button" class="circle-control" aria-label="事项菜单" :aria-expanded="menu" @click="menu=!menu"><Icon name="more" :size="20"/></button>
-         <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>相关原记录</button><button type="button" @click="menu=false;emit('open-artifacts',choice)"><Icon name="archive" :size="16"/>查看此事项产物</button></div>
+         <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>执行记录</button><button type="button" @click="menu=false;emit('open-artifacts',choice)"><Icon name="archive" :size="16"/>查看此事项产物</button></div>
         </div>
        </div>
        <p v-if="!detail&&!archiveOpen" class="headline-summary">{{latest(choice)?shortTime(latest(choice).at)+'：'+preview(latest(choice)):summary(choice)}}</p>
@@ -265,7 +416,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
       <p v-if="problem" role="alert" class="empty">{{problem}}</p>
       <p v-else-if="busy&&!cards.length" role="status" class="empty">正在读取…</p>
       <article v-if="detail" class="opened">
-       <button type="button" class="ghost return-record" @click="closeEntry()"><Icon name="back" :size="16"/>返回时间线</button><small>{{label(detail.card)}} · {{shortTime(detail.card.at)}}</small><h3>{{detail.card.title}}</h3>
+       <div class="opened-bar"><button type="button" class="ghost return-record" @click="closeEntry()"><Icon name="back" :size="16"/>返回时间线</button><RevisionButtons :older="detail.card.older" :newer="detail.card.newer" :busy="busyDetail" label="切换产物版本" :caption="shortTime(detail.card.at)" @select="open($event)"/></div><small>{{label(detail.card)}} · {{shortTime(detail.card.at)}} <span v-if="detail.card.tag&&detail.card.tag!==choice.tag" class="item-tag">#{{detail.card.tag}}</span></small><h3>{{detail.card.title}}</h3>
        <PublicationActions v-if="detail.report||detail.card.stepSource" :key="detail.card.key||detail.card.version" :employee-id="employeeId" :api="api"
         :card="detail.card" :report="detail.report" :read-only="readOnly" :exact-path="'/employees/'+E(employeeId)+'/tasks/'+E(choice.anchor)+'/matter-feed?lane=timeline&exact='+E(detail.card.key)"/>
        <div v-if="detail.card.kind==='report'&&detail.card.text" class="detail-summary">
@@ -280,19 +431,15 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
        <OriginalArtifactFile v-for="link in detail.card.urls||[]" :key="link.url" :url="link.url" :name="link.name"/>
        <small v-if="detail.card.previewUnavailable">本版的原始预览暂不可查看。</small>
        <OriginalArtifactFile v-for="(file,idx) in detail.report?.files||[]" :key="detail.card.version+':'+idx" :url="'/api/employees/'+encodeURIComponent(employeeId)+'/tasks/'+encodeURIComponent(detail.card.task)+'/delivery-versions/'+encodeURIComponent(detail.card.version)+'/files/'+idx" :name="file.name" :zip="detail.report.previewArchive?.index===idx"/>
-       <nav v-if="detail.card.older||detail.card.newer" class="matter-revision-nav" aria-label="切换产物版本">
-        <button type="button" class="ghost" :disabled="busyDetail||!detail.card.older" @click="open(detail.card.older)">上一版</button>
-        <button type="button" class="ghost" :disabled="busyDetail||!detail.card.newer" @click="open(detail.card.newer)">下一版</button>
-       </nav>
        <button v-if="detail.card.kind==='decision'&&detail.card.task&&!readOnly" class="ghost" @click="emit('open-task',detail.card.task)">查看并回复决定</button>
-       <button v-if="detail.card.kind==='history_edge'&&detail.card.task" class="ghost" @click="emit('open-task',detail.card.task)">打开原记录</button>
-       <button v-if="detail.card.kind==='archive_report'&&detail.card.task" class="ghost" @click="emit('open-task',detail.card.task)">查看该报告的原记录</button>
+       <button v-if="detail.card.kind==='history_edge'&&detail.card.task" class="ghost" @click="emit('open-task',detail.card.task)">打开执行记录</button>
+       <button v-if="detail.card.kind==='archive_report'&&detail.card.task" class="ghost" @click="emit('open-task',detail.card.task)">查看报告执行记录</button>
       </article>
       <section v-else-if="archiveOpen" class="archive">
        <button type="button" class="ghost return-record" @click="archiveOpen=false"><Icon name="back" :size="16"/>返回时间线</button>
-       <h3>相关原始资料与执行记录</h3><small>按需查看内部执行、历史版本、附件及其依据。</small>
-       <ol><li v-for="r in archive" :key="r.task"><div><strong>{{r.title}}</strong><button v-if="r.version" type="button" class="ghost" @click="openArchivedReport(r)">查看当时的原报告</button><button type="button" class="ghost" @click="emit('open-task',r.task)">打开原记录</button></div><time v-if="r.at">{{shortTime(r.at)}}</time></li></ol>
-       <button v-if="archiveCursor" type="button" class="ghost" :disabled="busyDetail" @click="showArchive(true)">更早的原记录</button>
+       <h3>执行记录</h3><small>追溯原会话、历史执行与报告；产物请直接在时间线或产物中查看。</small>
+       <ol><li v-for="r in archive" :key="r.task"><div><strong>{{r.title}}</strong><button v-if="r.version" type="button" class="ghost" @click="openArchivedReport(r)">查看当时的原报告</button><button type="button" class="ghost" @click="emit('open-task',r.task)">打开执行记录</button></div><time v-if="r.at">{{shortTime(r.at)}}</time></li></ol>
+       <button v-if="archiveCursor" type="button" class="ghost" :disabled="busyDetail" @click="showArchive(true)">更早的执行记录</button>
       </section>
       <template v-else-if="loaded">
        <h3 class="timeline-heading">进展</h3>
@@ -305,13 +452,13 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
           <span class="milestone-title"><span>{{entryTitle(item)}}</span><Icon name="right" :size="15"/></span>
           <span v-if="item.kind==='intent'" class="intent-context">{{label(item)}}</span>
           <span v-if="oneLine(item.text,compact?36:48)" class="milestone-preview">{{item.text}}</span><span v-else-if="item.kind!=='intent'&&item.kind!=='step'" class="milestone-preview">{{outcomeLabel(item)===entryTitle(item)?'查看原始记录':outcomeLabel(item)}}</span>
-          <time :datetime="new Date(item.at).toISOString()" :title="shortTime(item.at)">{{relative(item.at)}}</time>
+          <time :datetime="new Date(item.at).toISOString()" :title="shortTime(item.at)">{{relative(item.at)}}</time><span v-if="item.tag&&item.tag!==choice.tag" class="item-tag milestone-tag">#{{item.tag}}</span>
          </button>
         </li>
        </ol>
        <p v-if="!cards.length&&!cursor" class="empty">还没有已登记的产物。当前没有已记录的进行中意图。</p>
        <p v-else-if="!cursor&&!hasCurrentIntent" class="empty small-state">当前没有已记录的进行中意图。</p>
-       <button v-if="!archiveOpen" class="ghost original-link" :disabled="busyDetail" @click="showArchive()">查看相关原记录 <Icon name="right" :size="14"/></button>
+       <button v-if="!archiveOpen" class="ghost original-link" :disabled="busyDetail" @click="showArchive()">查看执行记录 <Icon name="right" :size="14"/></button>
       </template>
      </div>
     </div>
@@ -326,6 +473,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
     </footer>
    </div>
   </div>
+  <TaskSearchModal v-if="!readOnly" :open="recordSearch" :entries="searchEntries" :search-remote="searchRemote" @close="recordSearch=false" @select="hit=>{recordSearch=false;emit('open-task',hit.taskId)}"/>
  </section>
 </template>
 <style scoped>
@@ -335,7 +483,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .matter-directory{overflow:auto;scrollbar-width:thin}
 .matter-grid.detail-visible .matter-directory{display:none}
 .directory-heading{position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px var(--matter-gutter);min-height:48px;background:var(--surface);border-bottom:1px solid var(--border)}
-.directory-heading h2{font-size:16px;font-weight:650;line-height:1.35;margin:0;max-width:100%}
+.directory-actions{display:flex;flex:none;gap:0}.item-tag{font-size:12px;font-weight:500;color:var(--muted);max-width:100%;overflow-wrap:anywhere;line-height:1.4}.entry-context{display:flex;align-items:baseline;gap:6px;min-width:0}.entry-context .item-tag{max-width:45%;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.entry-context .entry-preview{flex:1;min-width:0}.matter-tag{margin-left:0}.milestone-tag{margin-left:8px}.directory-heading h2{font-size:16px;font-weight:650;line-height:1.35;margin:0;max-width:100%}
 .circle-control{width:44px;height:44px;border:0;border-radius:50%;background:transparent;color:var(--text-2);display:grid;place-items:center;flex:none;padding:0;cursor:pointer}
 .circle-control:hover{background:var(--surface-2);color:var(--text)}
 .directory-list{list-style:none;padding:0;margin:0;min-width:0}
@@ -356,8 +504,8 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .matter-symbol{width:34px;height:34px;border-radius:10px}
 .menu-position{position:relative;justify-self:end}.detail-menu{position:absolute;z-index:5;right:0;top:44px;min-width:155px;border:1px solid var(--border);border-radius:12px;background:var(--surface);box-shadow:0 6px 20px #0001;padding:5px;display:grid}
 .detail-menu button{display:flex;gap:8px;align-items:center;white-space:nowrap;min-height:44px;text-align:left;border:0;background:transparent;color:var(--text);padding:8px}
-.matter-heading{text-align:left;min-width:0;display:grid;gap:3px}
-.matter-heading h2{font-size:19px;line-height:1.3;font-weight:650;margin:0;white-space:normal;overflow-wrap:anywhere;min-width:0}
+.matter-heading{text-align:left;min-width:0;display:flex;flex-wrap:wrap;align-items:center;gap:3px 8px}
+.matter-heading h2{flex:0 0 100%;font-size:19px;line-height:1.3;font-weight:650;margin:0;white-space:normal;overflow-wrap:anywhere;min-width:0}
 .matter-heading h2:focus{outline:none}
 .headline-summary{font-size:13px;line-height:1.45;color:var(--muted);text-align:left;margin:6px 0 2px;overflow-wrap:anywhere}.matter-status{color:var(--muted);font-size:12px;display:inline-flex;align-items:center;gap:5px}.matter-status[data-state=working]{color:var(--accent-text)}.matter-status[data-state=waiting]{color:var(--warn,#a16d18)}
 .timeline-heading{font-size:16px;font-weight:650;line-height:1.4;margin:14px 0 10px}
@@ -369,7 +517,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .milestone-link{cursor:pointer;width:100%;margin:0;min-height:44px}.milestone-link:hover .milestone-title{text-decoration:underline;text-underline-offset:3px}.milestone-title{display:flex;align-items:center;gap:5px;min-width:0;max-width:100%;font-size:15px;font-weight:520;line-height:1.4;white-space:normal}.milestone-title>span{min-width:0;overflow-wrap:anywhere}.milestone-title svg{flex:none;color:var(--muted)}
 .milestone-content h3{font-size:15px;font-weight:520;line-height:1.4;margin:0}.milestone-preview{font-size:13px;line-height:1.45;color:var(--muted);white-space:normal;overflow-wrap:anywhere;display:block;max-width:100%}.intent-context{font-size:11px;color:var(--muted)}.milestone-content time{font-size:12px;color:var(--muted)}.recent-result .milestone-title{font-weight:650}
 .empty{color:var(--muted);font-size:14px;margin:16px;line-height:1.5}.small-state{font-size:12px;margin:2px 0 10px}.original-link,.earlier,.more{margin:2px 0;color:var(--muted);font-size:13px;border:0;background:transparent;display:inline-flex;align-items:center;gap:4px;min-height:44px}.more{margin:6px var(--matter-gutter)}
-.opened,.archive{display:grid;gap:10px;min-width:0;padding-top:12px}.opened h3,.archive h3{font-size:18px;margin:0;line-height:1.45}.opened small,.archive small,.archive time{font-size:13px;color:var(--muted)}.opened>a,.opened>button,.archive>button{justify-self:start}.return-record{color:var(--text-2);display:inline-flex;align-items:center;gap:4px;min-height:44px}.matter-revision-nav{display:flex;gap:12px;flex-wrap:wrap}.matter-revision-nav button{min-height:44px}.matter-revision-nav button:disabled{opacity:.45}.detail-summary{border-bottom:1px solid var(--border);padding:0 0 10px}.detail-summary p{white-space:pre-wrap;margin:4px 0}.matter-citation{color:var(--accent-text);border:0;background:transparent;font-size:13px;padding:4px 0}
+.opened,.archive{display:grid;gap:10px;min-width:0;padding-top:12px}.opened h3,.archive h3{font-size:18px;margin:0;line-height:1.45}.opened small,.archive small,.archive time{font-size:13px;color:var(--muted)}.opened>a,.opened>button,.archive>button{justify-self:start}.return-record{color:var(--text-2);display:inline-flex;align-items:center;gap:4px;min-height:44px}.opened-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px}.opened-bar .revision-buttons{margin-left:auto}.detail-summary{border-bottom:1px solid var(--border);padding:0 0 10px}.detail-summary p{white-space:pre-wrap;margin:4px 0}.matter-citation{color:var(--accent-text);border:0;background:transparent;font-size:13px;padding:4px 0}
 .archive ol{list-style:none;margin:.4rem 0;padding:0}.archive li{display:flex;align-items:start;gap:8px;min-width:0;flex-wrap:wrap;border-bottom:1px solid var(--border);padding:12px 0}.archive li>div{min-width:0;flex:1}.archive li strong{display:block;font-size:15px}.archive li button{white-space:normal;text-align:left;overflow-wrap:anywhere}
 .matter-reply-footer{flex:none;overflow:auto;scrollbar-width:thin;scrollbar-gutter:stable;background:var(--surface);border-top:1px solid var(--border);padding:6px var(--matter-gutter) max(6px,env(safe-area-inset-bottom));min-width:0}.reply-section,.reply-notice{max-width:calc(var(--matter-content-width) - 2 * var(--matter-gutter));margin:0 auto}.matter-reply{display:flex;align-items:flex-end;gap:8px;border:1px solid var(--border);background:var(--bg);border-radius:24px;min-width:0;padding:0 2px 0 12px}.matter-reply textarea{border:0;border-radius:0;background:transparent;padding:11px 0;min-width:0;flex:1;resize:none;color:var(--text);min-height:44px;max-height:130px;font-size:15px;line-height:1.4}.matter-reply button{width:44px;height:44px;flex:none;border-radius:50%;display:grid;place-items:center;background:var(--text);color:var(--surface);border:0;padding:0}.matter-reply button:disabled{opacity:.35}.reply-status,.reply-notice{font-size:12px;color:var(--muted);padding:3px 0;line-height:1.5}.reply-status button,.reply-notice button{font-size:12px;color:var(--accent-text);border:0;background:none;min-height:44px;padding:2px 4px}
 .matter-workspace[data-wide="true"]{--matter-gutter:24px}

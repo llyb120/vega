@@ -1081,9 +1081,9 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <TaskAssistCard v-if="choiceTask" :key="message.taskNoticeId" :task="choiceTask" compact question-shown bind-question :archive-base="archiveBase"
-          :busy="answering" @submit="answerChoice" @open-settings="emit('task', choiceTask.id)" />
+          :busy="answering" @submit="answerChoice" @open-settings="emit('task', choiceTask.id,{view:'detail'})" />
         <p v-if="choiceTask && choiceError" class="chat-export-error" role="alert">{{ choiceError }}</p>
-        <button v-if="canReviewDraft" type="button" class="chat-bubble-link" @click="emit('task', linkedTaskId)">查看原稿并重新校验</button>
+        <button v-if="canReviewDraft" type="button" class="chat-bubble-link" @click="emit('task', linkedTaskId,{view:'detail'})">查看原稿并重新校验</button>
         <button v-if="offered" type="button" class="chat-bubble-link" :disabled="acceptingInterim" @click="acceptInterim">接受这版并停止补证</button>
         <p v-if="interimError" class="chat-export-error" role="alert">{{ interimError }}</p>
         <div v-if="hasBubbleLinks" class="chat-bubble-links">
@@ -1106,7 +1106,7 @@ onBeforeUnmount(() => {
             <span class="chat-link-text">步骤产物<template v-if="stepOutput.step"> · 第 {{ stepOutput.step }} 步</template>：{{ stepLinkLabel }}<template v-if="!canOpenStep && stepLoading">（正在读取…）</template></span>
             <Icon name="right" :size="13" />
           </button>
-          <button v-for="task in footerTasks" :key="task.id" type="button" class="chat-bubble-link chat-task-link" :data-task-id="task.id" :disabled="statusOf(task) === 'deleted'" :aria-label="(statusOf(task) === 'deleted' ? '任务已删除：' : '查看任务：') + task.title" @click="emit('task', task.id)">
+          <button v-for="task in footerTasks" :key="task.id" type="button" class="chat-bubble-link chat-task-link" :data-task-id="task.id" :disabled="statusOf(task) === 'deleted'" :aria-label="(statusOf(task) === 'deleted' ? '任务已删除：' : '查看任务：') + task.title" @click="emit('task', task.id,{view:'matter'})">
             <Icon :name="(task.scheduleTemplateId || task.isScheduleTemplate || resolvedTaskMap.get(task.id)?.scheduleTemplateId || resolvedTaskMap.get(task.id)?.schedule?.repeat) ? 'repeat' : 'tasks'" :size="13" />
             <span v-if="task.runSeq || resolvedTaskMap.get(task.id)?.runSeq" class="chat-chain-tag">定时 #{{ task.runSeq || resolvedTaskMap.get(task.id).runSeq }}</span>
             <span v-else-if="resolvedTaskMap.get(task.id)?.chainSeq" class="chat-chain-tag">#{{ resolvedTaskMap.get(task.id).chainSeq }}<template v-if="resolvedTaskMap.get(task.id)?.edgeKind"> {{ chainEdgeLabel(resolvedTaskMap.get(task.id).edgeKind) }}</template></span>

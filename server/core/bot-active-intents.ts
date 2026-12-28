@@ -17,7 +17,7 @@ const exactPattern=/^[A-Za-z0-9_-]{1,684}\.[a-f0-9]{64}$/;
 type Position={at:number;seq:number};
 type CandidateRow={id:string;seq:number;intent_at?:number};
 type Ref={kind:string;task:string;src:string;member:string;binding?:string;at:number;seq:number;privateIntent?:boolean};
-type Card={key:string;slot:string;at:number;task:string;taskTitle:string;status:string;matter:{id:string;anchor:string;title:string};version:number;current:boolean;title:string;text:string;detail?:string;intentFields?:{label:string;value:string}[];older?:string;newer?:string;legacy?:true};
+type Card={key:string;slot:string;at:number;task:string;taskTitle:string;tag?:string;status:string;matter:{id:string;anchor:string;title:string};version:number;current:boolean;title:string;text:string;detail?:string;intentFields?:{label:string;value:string}[];older?:string;newer?:string;legacy?:true};
 type CatalogueScope=NonNullable<Awaited<ReturnType<HistoryCatalog["activeIntentScope"]>>>;
 type Projected={current:Card;versions:Card[];pos:Position};
 function keyFor(e:string,t:Task,s:CatalogueScope,v:RequirementVersion){
@@ -68,7 +68,7 @@ async function projectTask(store:Store,e:string,owner:string,view:ReadView,catal
  const accepted=await acceptedVersions(store,e,t,s,view,current,full);
  const vid=intentId(current);if(accepted.filter(v=>intentId(v)===vid).length!==1)return;
  const slot=digest([e,owner,t.id,s.scope,s.binding??null]),make=(v:RequirementVersion):Card=>({
-  key:keyFor(e,t,s,v),slot,at:v.at,task:t.id,taskTitle:s.title,status:t.status,matter:{id:s.entry.id,anchor:s.entry.anchor,title:s.entry.title},
+  key:keyFor(e,t,s,v),slot,at:v.at,task:t.id,taskTitle:s.title,...(s.tag&&{tag:s.tag}),status:t.status,matter:{id:s.entry.id,anchor:s.entry.anchor,title:s.entry.title},
   version:v.version,current:intentId(v)===vid,title:v.goal,text:v.acceptance,...(full&&{detail:intentDetail(v),intentFields:[
    ["验收标准",v.acceptance],["限制条件",v.constraints],["前提假设",v.assumptions],["反例（不应这样做）",v.counterexample],["本次调整",v.change]
   ].flatMap(([label,value])=>typeof value==="string"&&value.trim()?[{label:label as string,value}]:[])}),...(!s.registered&&{legacy:true as const})

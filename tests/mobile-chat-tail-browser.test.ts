@@ -87,7 +87,8 @@ const send=async text=>{
 };
 async function checkMobileWorkspace() {
  const q=s=>document.querySelector(s), bounds=el=>el.getBoundingClientRect();
- const tabs=q('.employee-tabs'), more=q('.more-tabs'), work=q('.work-toggle');
+ const tabs=q('.employee-tabs'), more=q('.more-tabs');
+ check(!q('.work-toggle')&&!q('.work-panel'),'duplicate work panel remains');
  if(innerWidth>=768){
    check(!more?.getClientRects().length,'mobile sheet trigger leaked to desktop');
    check([...tabs.querySelectorAll('button:not(.more-tabs)')].every(el=>el.getClientRects().length),'missing desktop tab');
@@ -110,11 +111,10 @@ async function checkMobileWorkspace() {
    'workspace actions misaligned or obscured');
  sheet.querySelector('.sheet-head button').click();
  check(!sheet.open,'workspace sheet did not dismiss');
- check(bounds(work).height>=44 && bounds(work).right<=innerWidth,'work panel trigger inaccessible');
- work.click();
- const panel=await wait(()=>q('.work-panel.overlay'),'work panel not opened');
- check(q('.chat-main').inert,'covered chat still interactive');
- panel.querySelector('.panel-search-btn').click();
+ const tab=label=>[...tabs.querySelectorAll('button')].find(b=>b.querySelector('.tab-name')?.textContent.trim()===label);
+ tab('事项').click();
+ const search=await wait(()=>q('.matter-directory [aria-label="搜索原记录"]'),'original record search unreachable');
+ check(bounds(search).height>=44&&reachable(search),'original record search must remain tappable');search.click();
  const field=await wait(()=>q('.search-field'),'search missing');
  const style=document.documentElement.style, height=style.getPropertyValue('--app-height');
  style.setProperty('--app-height','340px');
@@ -124,9 +124,9 @@ async function checkMobileWorkspace() {
    const filters=q('.search-filters [role="tablist"]');
    check(filters.scrollWidth<=filters.clientWidth+1,'status filters clipped');
    q('[aria-label="关闭搜索面板"]').click();
-   tabs.querySelector('[aria-current="page"]').click();
+   tab('对话').click();
    await nextTick();
-   check(!q('.work-panel')&&!q('.chat-main').inert,'chat tab did not dismiss panel');
+   check(!q('.work-panel')&&!q('.chat-main').inert,'chat tab did not return without duplicate work panel');
    const draft=q('.chat-composer textarea'), input=q('.chat-composer input[type="file"]'), files=new DataTransfer();
    for(let i=0;i<6;i++) files.items.add(new File(['example'], '很长的会议记录和文件名称'+i+'.txt',{type:'text/plain'}));
    input.files=files.files;

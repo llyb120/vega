@@ -28,7 +28,6 @@ import { clearChatCache, pruneChatCache } from "./chat-cache.js";
 import { mergeMessages } from "./chat-history.js";
 import { markSeen, seenSeq } from "./seen.js";
 import EmployeeHeader from "./EmployeeHeader.vue";
-import WorkPanel from "./WorkPanel.vue";
 import AppSidebar from "./AppSidebar.vue";
 const OnboardingIntro = defineVaporAsyncComponent(() => import("./OnboardingIntro.vue"));
 const OnboardingGuide = defineVaporAsyncComponent(() => import("./OnboardingGuide.vue"));
@@ -73,7 +72,6 @@ const confirm = window.confirm.bind(window);
 const clientAuthorization = ref(new URL(window.location.href).searchParams.get("client_authorization") || "");
 const narrow = ref(false),
   wide = ref(false),
-  workPanelHidden = ref(false),
   navigationOpen = ref(false),
   navigation = ref(null),
   menuButton = ref(null),
@@ -368,7 +366,6 @@ const employee = ref({
   employeeSleepSaving = ref(false),
   employeeSleepScheduleSaving = ref(false),
   employeeDeleting = ref(false), employeeResetting = ref(""), employeeLeaving = ref(false),
-  workRailOpen = ref(false),
   employeeMenu = ref(null),
   debugRevision = ref(0),
   employees = shallowRef([]),
@@ -379,7 +376,8 @@ const employee = ref({
   selectedChatTaskId = ref(""),
   selectedChatTopicMeta = ref(null),
   selectedChatTopicTick = ref(0),
-  selectedChatArtifactFocus = ref(null),
+  employeeTaskArtifactFocus = ref(null),
+  employeeTaskReturn = ref(null),
   // 群聊: the viewer's groups (sidebar), the open one ("" with view "group" = the create form) and its live revision.
   legacyGroups = ref(false),
   groups = shallowRef([]),
@@ -414,7 +412,6 @@ const employee = ref({
   activeTaskCount = ref(null);
 const employeeMatterAnchor=computed(()=>employeeMatterLocation.value?.employee===selectedEmployee.value?employeeMatterLocation.value.anchor:"");
 watch(selectedEmployee, () => {
-  workRailOpen.value = false;
   copyModalOpen.value = false;
   employeeIntentAnchor.value = "";
   employeeArtifactFocus.value=null;
@@ -471,7 +468,8 @@ watch(selectedEmployee, () => {
   resetEmployeeVisitedTabs(employeeTab.value);
   selectedChatTaskId.value = "";
   selectedChatTopicMeta.value = null;
-  selectedChatArtifactFocus.value = null;
+  employeeTaskArtifactFocus.value = null;
+  employeeTaskReturn.value = null;
 });
 const continuousChat = computed(() => !!employee.value.canManage || (employee.value.mine === false && !employee.value.readOnly));
 const selectedChatTopic = computed(() => {
@@ -483,35 +481,58 @@ const selectedChatTopic = computed(() => {
     : (selectedChatTopicMeta.value?.id === id ? selectedChatTopicMeta.value.title : "");
   return { taskId: id, title: title || id, openTick: selectedChatTopicTick.value };
 });
-let chatArtifactFocusSeq = 0;
-function onWorkPanelSelectTask(taskId) {
+let chatArtifactFocusSeq = 0, chatMatterNavigationSeq=0, chatMatterNavigation=null;
+// The source may be a genuine child execution, never a route anchor. A
+// delayed source resolution must not replace another BOT/tab or click.
+function cancelChatMatterNavigation(){
+  chatMatterNavigationSeq++;chatMatterNavigation?.abort();chatMatterNavigation=null;
+}
+watch([view,selectedEmployee,employeeTab,employeeTaskFocus,employeeSession,selectedChatTaskId],cancelChatMatterNavigation,{flush:"sync"});
+async function openChatMatterSource(taskId){
+  const bot=selectedEmployee.value,actor=user.value?.id;
+  if(!bot||!actor||view.value!=="employee"||employeeTab.value!=="chat")return;
+  const seq=++chatMatterNavigationSeq;
+  chatMatterNavigation?.abort();const request=chatMatterNavigation=new AbortController();
+  const current=()=>seq===chatMatterNavigationSeq&&!request.signal.aborted&&selectedEmployee.value===bot&&user.value?.id===actor&&view.value==="employee"&&employeeTab.value==="chat";
+  try{
+    const result=await api("/employees/"+encodeURIComponent(bot)+"/matters?view=directory&from="+encodeURIComponent(taskId),"GET",undefined,{signal:request.signal,priority:"high"});
+    if(!current())return;
+    // The exact authorized historical/native catalogue returns a canonical
+    // matter root or null. Do not guess it from the child, active list,
+    // title, current selection, or another BOT's task record.
+    if(result?.focused===null){await openEmployeeTask(taskId,undefined,current);return;}
+    const focus=result?.focused;
+    if(typeof focus?.id!=="string"||!focus.id||typeof focus?.anchor!=="string"||!focus.anchor||focus.anchor.length>128||/[\u0000-\u001f\/]/.test(focus.anchor))throw Error("Invalid matter source");
+    openArtifactMatter(focus);
+  }catch(e){if(current())toast("暂时无法打开这条事项记录");}
+  finally{if(chatMatterNavigation===request)chatMatterNavigation=null;}
+}
+function setChatTopic(taskId) {
   const next = typeof taskId === "string" ? taskId : "";
   selectedChatTaskId.value = next;
-  if (!next || selectedChatArtifactFocus.value?.taskId !== next) selectedChatArtifactFocus.value = null;
   if (next) selectedChatTopicTick.value++;
   else selectedChatTopicMeta.value = null;
 }
 function openChatTaskTopic(id, meta) {
   const taskId = typeof id === "string" ? id : id?.taskId || id?.id || "";
-  if (!taskId) {
-    onWorkPanelSelectTask("");
-    return;
+  if(meta?.view!=="matter")cancelChatMatterNavigation();
+  if (!taskId) { setChatTopic("");return; }
+  // Exact original references, approvals and assist open the established
+  // secondary record rather than silently changing the user's chat topic.
+  if(meta?.view==="artifacts"||meta?.view==="detail"){
+    void openEmployeeTask(taskId,meta);return;
+  }
+  if(meta?.view==="matter"){
+    void openChatMatterSource(taskId);return;
   }
   if (meta?.title) selectedChatTopicMeta.value = { id: taskId, title: String(meta.title) };
   employeeTab.value = "chat";
-  if (wide.value) workPanelHidden.value = false;
-  else if (meta?.view) workRailOpen.value = true;
-  if (meta?.view === "artifacts") {
-    selectedChatArtifactFocus.value = {
-      ...meta,
-      taskId,
-      tick: ++chatArtifactFocusSeq,
-    };
-  } else if (selectedChatArtifactFocus.value?.taskId !== taskId) {
-    selectedChatArtifactFocus.value = null;
-  }
-  selectedChatTaskId.value = taskId;
-  selectedChatTopicTick.value++;
+  setChatTopic(taskId);
+}
+function onEmployeeTagChanged(id,tag){
+  if(id!==selectedEmployee.value||employee.value.id!==id||typeof tag!=="string")return;
+  employee.value={...employee.value,taskTag:tag};
+  void refreshEmployee(false,{skipList:true,fresh:true});
 }
 
 const paletteOpen = ref(false);
@@ -772,16 +793,6 @@ const scheduledTaskCount = computed(() =>
   (employee.value.tasks || []).filter((t) => !!t.schedule && !t.scheduleTemplateId && !ended(t.status)).length,
 );
 const employeeCounts = computed(() => ({ tasks: attentionTasks.value.length || activeTasks.value.length, attention: attentionTasks.value.length, schedule: scheduledTaskCount.value, memories: employee.value.memories?.length || 0 }));
-const workPanelVisible = computed(() => wide.value ? !workPanelHidden.value : workRailOpen.value);
-function toggleWorkPanel() {
-  if (wide.value) {
-    workPanelHidden.value = !workPanelHidden.value;
-    if (workPanelHidden.value) selectedChatArtifactFocus.value = null;
-  } else {
-    workRailOpen.value = !workRailOpen.value;
-    if (!workRailOpen.value) selectedChatArtifactFocus.value = null;
-  }
-}
 function defaultTaskFilter() {
   if (runningTasks.value.length) return "active";
   if (attentionTasks.value.length) return "attention";
@@ -792,7 +803,6 @@ function showTasks(filter = "") {
   employeeTaskFilter.value = filter || defaultTaskFilter();
   employeeIntentAnchor.value = filter === "attention" ? attentionTasks.value[0]?.id || "" : "";
   employeeTaskFocus.value = "";
-  workRailOpen.value = false;
   employeeTab.value = "intent";
 }
 const employeeGroups = computed(() => [
@@ -917,7 +927,7 @@ const tutorialDraft = computed(() => {
 const safeAutoLesson = computed(() => authenticated.value && onboardingReady.value && tutorialSettled.value
   && !clientAuthorization.value && !paletteOpen.value && employeeWorkspaceActive.value && (!creatingEmployee.value || !selectedEmployee.value) && !employeeSession.value && !employeeTaskFocus.value && !selectedChatTaskId.value
   && (employeeTab.value === "chat" || employee.value.readOnly && employeeTab.value === "intent")
-  && !navigationOpen.value && !workRailOpen.value && !takeoverRequests.value.length && !attentionTasks.value.length && !tutorialDraft.value);
+  && !navigationOpen.value && !takeoverRequests.value.length && !attentionTasks.value.length && !tutorialDraft.value);
 const showOnboarding = computed(() => authenticated.value && onboardingReady.value && tutorialWindow.value
   && onboarding.value?.status === "active" && !takeoverRequests.value.length);
 const showTutorialExamples=computed(()=>authenticated.value&&view.value==="settings"&&tutorialExamplesWindow.value&&!tutorialWindow.value&&!takeoverRequests.value.length);
@@ -2246,7 +2256,7 @@ function handleEvent(event) {
     }
     const forCurrent = !event.data?.employeeId || event.data.employeeId === selectedEmployee.value;
     if (forCurrent) {
-      if(employeeTab.value==="intentions")employeeIntentRevision.value++;
+      if(["intent","artifacts","intentions"].includes(employeeTab.value))employeeIntentRevision.value++;
       if (employeeSession.value) employeeSessionVersion.value++;
       if (typeof employeeScheduleVersion !== "undefined") employeeScheduleVersion.value++;
     }
@@ -2725,9 +2735,8 @@ function quoteTaskInChat({ task, intent, annotated }) {
   prepareEmployee(id);
   if (narrow.value || annotated || (continuousChat.value && task.continuousDelivery === true)) {
     // The task topic has its own draft. Display the main composer receiving this reference.
-    onWorkPanelSelectTask("");
-    workRailOpen.value = false;
-  }
+    setChatTopic("");
+    }
   const composer = employeeComposers.value[id];
   const current = composer.taskRefs || [];
   composer.taskRefs = [
@@ -2737,7 +2746,8 @@ function quoteTaskInChat({ task, intent, annotated }) {
   composer.focusTick = (composer.focusTick || 0) + 1;
   employeeTab.value = "chat";
 }
-async function openEmployeeTask(id) {
+async function openEmployeeTask(id,meta,stillCurrent=()=>true) {
+  if(!stillCurrent())return;
   const owner = selectedEmployee.value, fromView = view.value, fromTab = employeeTab.value, fromFocus = employeeTaskFocus.value;
   let task = employee.value.tasks?.find((entry) => entry.id === id);
   let fetchedSingle = false;
@@ -2745,7 +2755,7 @@ async function openEmployeeTask(id) {
     if (typeof api === "function" && owner) {
       try {
         const one = await api(`/employees/${encodeURIComponent(owner)}/tasks/${encodeURIComponent(id)}`);
-        if (selectedEmployee.value !== owner || view.value !== fromView || employeeTab.value !== fromTab || employeeTaskFocus.value !== fromFocus) return;
+        if (!stillCurrent() || selectedEmployee.value !== owner || view.value !== fromView || employeeTab.value !== fromTab || employeeTaskFocus.value !== fromFocus) return;
         if (one && one.id === id) {
           task = one;
           fetchedSingle = true;
@@ -2753,17 +2763,19 @@ async function openEmployeeTask(id) {
       } catch {}
     }
     if (!task) {
+      if(!stillCurrent())return;
       await refreshEmployee(false, { skipList: true });
-      if (selectedEmployee.value !== owner || view.value !== fromView || employeeTab.value !== fromTab || employeeTaskFocus.value !== fromFocus) return;
+      if (!stillCurrent() || selectedEmployee.value !== owner || view.value !== fromView || employeeTab.value !== fromTab || employeeTaskFocus.value !== fromFocus) return;
       task = employee.value.tasks?.find((entry) => entry.id === id);
       if (!task && employee.value.hasMoreFinishedTasks && typeof employeeIncludeAllTasks !== "undefined" && !employeeIncludeAllTasks.value) {
         employeeIncludeAllTasks.value = true;
         await refreshEmployee(false, { skipList: true });
-        if (selectedEmployee.value !== owner || view.value !== fromView || employeeTab.value !== fromTab || employeeTaskFocus.value !== fromFocus) return;
+        if (!stillCurrent() || selectedEmployee.value !== owner || view.value !== fromView || employeeTab.value !== fromTab || employeeTaskFocus.value !== fromFocus) return;
         task = employee.value.tasks?.find((entry) => entry.id === id);
       }
     }
   }
+  if(!stillCurrent())return;
   if (!task) {
     if (employeeTaskFocus.value === id) employeeTaskFocus.value = "";
     if (typeof employeeFocusedTask !== "undefined" && employeeFocusedTask.value?.id === id) employeeFocusedTask.value = null;
@@ -2772,6 +2784,8 @@ async function openEmployeeTask(id) {
   }
   if (typeof employeeFocusedTask !== "undefined") employeeFocusedTask.value = fetchedSingle ? task : null;
   employeeTaskFilter.value = ended(task.status) ? "history" : ["waiting", "approval"].includes(task.status) ? "attention" : ["running", "recovering"].includes(task.status) ? "active" : "waiting";
+  if(fromTab!== "tasks")employeeTaskReturn.value={employee:owner,tab:fromTab};
+  employeeTaskArtifactFocus.value=meta?.view==="artifacts"?{...meta,taskId:id,tick:++chatArtifactFocusSeq}:null;
   employeeTaskFocus.value = id;
   employeeTab.value = "tasks";
 }
@@ -2788,9 +2802,16 @@ function openArtifactMatter(matter){
 }
 function selectEmployeeTask(id) {
   if (!id && employeeTab.value === "tasks") {
-    employeeIntentAnchor.value = employeeTaskFocus.value || employeeIntentAnchor.value;
-    employeeTab.value = "intent";
+    const returning=employeeTaskReturn.value;
+    if(returning?.employee===selectedEmployee.value&&employeeTabs.value.some(([tab])=>tab===returning.tab)){
+      employeeTab.value=returning.tab;
+    }else{
+      employeeIntentAnchor.value = employeeTaskFocus.value || employeeIntentAnchor.value;
+      employeeTab.value = "intent";
+    }
+    employeeTaskReturn.value=null;
   }
+  if(employeeTaskArtifactFocus.value?.taskId!==id)employeeTaskArtifactFocus.value=null;
   employeeTaskFocus.value = id || "";
   if (!id) {
     if (typeof employeeFocusedTask !== "undefined") employeeFocusedTask.value = null;
@@ -2826,7 +2847,6 @@ function selectEmployeeTask(id) {
 function editEmployeeSchedule(templateTaskId) {
   if (!templateTaskId) return;
   if (typeof employeeScheduleEditTaskId !== "undefined") employeeScheduleEditTaskId.value = templateTaskId;
-  workRailOpen.value = false;
   employeeTab.value = "schedule";
 }
 function onEmployeeScheduleChanged(payload) {
@@ -2857,10 +2877,7 @@ function openGroupEmployee(id) {
 }
 async function employeeTabChanged(id) {
   if(id==="artifacts")employeeArtifactFocus.value=null;
-  if (narrow.value && workRailOpen.value) {
-    workRailOpen.value = false;
-    selectedChatArtifactFocus.value = null;
-  }
+  if(id!=="tasks"){employeeTaskArtifactFocus.value=null;employeeTaskReturn.value=null;}
   employeeTab.value = id;
   if (id === "tasks" && !employeeTaskFocus.value) {
     const current = employeeTaskFilter.value;
@@ -2938,7 +2955,6 @@ async function openAssistBrowser(payload) {
     seq: ++browserAssistSeq,
   };
   employeeSession.value = "";
-  workRailOpen.value = false;
   view.value = "employee";
   employeeTab.value = "browser";
 }
@@ -3368,40 +3384,6 @@ function onGlobalEscape(event) {
     resolveTakeover(takeoverRequests.value[0], false);
   }
 }
-function onWorkRailEscape(event) {
-  if (event.defaultPrevented || event.key !== "Escape") return;
-  if (wide.value || !workRailOpen.value || paletteOpen.value || navigationOpen.value) return;
-  if (typeof document !== "undefined" && document.querySelector(".vega-lightbox")) return;
-  const tag = event.target?.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target?.isContentEditable) return;
-  event.preventDefault();
-  workRailOpen.value = false;
-}
-let workRailEscBound = false;
-function bindWorkRailEscape(active) {
-  if (typeof window === "undefined") return;
-  if (workRailEscBound) {
-    window.removeEventListener("keydown", onWorkRailEscape);
-    workRailEscBound = false;
-  }
-  if (active) {
-    window.addEventListener("keydown", onWorkRailEscape);
-    workRailEscBound = true;
-  }
-}
-watch([view, employeeTab, wide], () => {
-  if (wide.value || view.value !== "employee" || employeeTab.value !== "chat") workRailOpen.value = false;
-});
-watch(() => workRailOpen.value && !wide.value, (active) => {
-  if (!active) {
-    bindWorkRailEscape(false);
-    return;
-  }
-  // Register after WorkPanel mounts so WorkPanel's Esc closes its inner task detail before closing the overlay.
-  void nextTick(() => {
-    if (workRailOpen.value && !wide.value) bindWorkRailEscape(true);
-  });
-});
 onMounted(() => {
   window.addEventListener("keydown", onGlobalShortcut, true);
   window.addEventListener("keydown", onGlobalEscape);
@@ -3412,7 +3394,6 @@ onBeforeUnmount(() => {
   eventGeneration++;
   window.removeEventListener("keydown", onGlobalShortcut, true);
   window.removeEventListener("keydown", onGlobalEscape);
-  bindWorkRailEscape(false);
   sessionFetchController?.abort();
   employeeFetchController?.abort();
   clearTimeout(noticeTimer);
@@ -3791,13 +3772,9 @@ const unread = useUnread(
             :tab="employeeTab === 'tasks' ? 'intent' : employeeTab"
             :counts="employeeCounts"
             :deleting="employeeDeleting"
-            :show-work="employeeTab === 'chat'"
-            :work-open="workPanelVisible"
-            :work-count="attentionTasks.length || activeTasks.length"
             @tab="employeeTabChanged"
             @copy="copyModalOpen = true"
             @delete="deleteEmployee"
-            @toggle-work="toggleWorkPanel"
             @menu="openNavigation"
           />
           <p v-if="employeeError" class="banner error" role="alert"><span>{{ employeeError }}</span><button class="icon" aria-label="关闭错误提示" @click="employeeError = ''"><Icon name="close" :size="14" /></button></p>
@@ -3805,10 +3782,9 @@ const unread = useUnread(
             v-if="!employee.readOnly && visitedEmployeeTabs.has('chat') && selectedEmployee && employee.id === selectedEmployee"
             v-show="employeeTab === 'chat'"
             class="employee-chat-layout"
-            :class="{ 'panel-inline': wide && workPanelVisible }"
           >
-            <div class="chat-main" :inert="!wide && workPanelVisible">
-              <button v-if="attentionTasks.length && !workPanelVisible" type="button" class="attention-strip" @click="attentionTasks.length === 1 ? openChatTaskTopic(attentionTasks[0].id, narrow ? { view: 'detail' } : undefined) : showTasks('attention')">
+            <div class="chat-main">
+              <button v-if="attentionTasks.length" type="button" class="attention-strip" @click="attentionTasks.length === 1 ? openEmployeeTask(attentionTasks[0].id) : showTasks('attention')">
                 <Icon name="hand" :size="16" /><span><strong>{{ attentionTasks.length }} 项需要你处理</strong><span class="truncate">{{ attentionTasks[0].text }}</span></span><Icon name="right" :size="16" />
               </button>
               <EmployeeChat
@@ -3834,20 +3810,19 @@ const unread = useUnread(
                 :event="employeeEvent"
                 @received="onEmployeeChatReceived"
                 @chat-session="bindEmployeeChatSession"
+                @tag-changed="onEmployeeTagChanged"
                 :tasks="employee.tasks"
                 :task-by-id="employeeTaskById"
                 :selected-task="selectedChatTopic"
                 :remember="employee.mine && canExecute ? saveMemory : undefined"
                 @task="openChatTaskTopic"
-                @exit-topic="onWorkPanelSelectTask('')"
+                @exit-topic="setChatTopic('')"
                 @open-control="openControl"
                 @open-settings="(sub) => sub ? openAssistSettings(sub) : (employeeTab = 'settings')"
                 @wake="toggleEmployeeSleep(false)"
                 @credential-submitted="onCredentialSubmitted"
               />
             </div>
-            <button v-if="workPanelVisible && !wide" type="button" class="panel-backdrop" aria-label="关闭当前工作" tabindex="-1" @click="workRailOpen = false"></button>
-            <WorkPanel v-if="workPanelVisible" :active="employeeWorkspaceActive && employeeTab === 'chat' && workPanelVisible" :continuous="continuousChat" :key="selectedEmployee" :employee-id="selectedEmployee" :focus="selectedChatTaskId" :artifact-focus="selectedChatArtifactFocus" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute || !!employee.readOnly" :can-manage-schedule="!!employee.mine && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="employee.mine ? saveMemory : undefined" :can-open-browser="!!(employee.canManage || employee.canAccessBrowser)" :can-submit-credential="!!employee.canManage && canExecute" :overlay="!wide" @select="onWorkPanelSelectTask" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @credential-submitted="onCredentialSubmitted" @close="wide ? (workPanelHidden = true, selectedChatArtifactFocus = null) : (workRailOpen = false, selectedChatArtifactFocus = null)" />
           </div>
           <div v-if="employeeWorkspaceActive && employeeTab === 'browser' && selectedEmployee && (employee.canManage || employee.canAccessBrowser)" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="employeeWorkspaceActive && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
           <div v-if="employeeTab === 'sharing' && employee.canManage" class="employee-tab-pane">
@@ -3873,9 +3848,9 @@ const unread = useUnread(
           <div v-if="visitedEmployeeTabs.has('intent') && selectedEmployee && employee.id === selectedEmployee && user && selectedEmployeeSummary&&employeeTabs.some(([id])=>id==='intent')" v-show="employeeTab === 'intent'" class="employee-tab-pane">
             <div class="matter-page">
               <MatterWorkspace
-                :key="user.id + ':' + selectedEmployee + ':' + Boolean(employee.mine) + ':' + Boolean(employee.readOnly) + ':' + user.role"
+                :key="user.id + ':' + selectedEmployee + ':' + Boolean(employee.mine) + ':' + Boolean(employee.readOnly) + ':' + user.role + ':' + employeeChatEpoch"
                 :employee-id="selectedEmployee" :api="api"
-                :tasks="employee.tasks" :active="employeeWorkspaceActive && employeeTab === 'intent'"
+                :tasks="employee.tasks" :active="employeeWorkspaceActive && employeeTab === 'intent'" :live-revision="employeeIntentRevision"
                 :preferred-task-id="employeeMatterAnchor || employeeIntentAnchor" :route-anchor="employeeMatterAnchor" :read-only="!canExecute || !!employee.readOnly"
                 @close="employeeTab = 'chat'" @open-chat="employeeTab = 'chat'"
                 @select-anchor="employeeIntentAnchor = $event" @navigate-anchor="navigateMatterAnchor" @invalid-anchor="clearInvalidMatterAnchor" @open-artifacts="openMatterArtifacts"
@@ -3885,9 +3860,9 @@ const unread = useUnread(
             </div>
           </div>
           <div v-if="['artifacts','intentions'].includes(employeeTab)&&employeeWorkspaceActive&&selectedEmployee&&employee.id===selectedEmployee&&user&&selectedEmployeeSummary&&employeeTabs.some(([id])=>id===employeeTab)" class="employee-tab-pane">
-            <BotArtifactWorkspace :key="employeeTab+':'+user.id+':'+selectedEmployee+':'+Boolean(employee.mine)+':'+Boolean(employee.readOnly)+':'+user.role"
+            <BotArtifactWorkspace :key="employeeTab+':'+user.id+':'+selectedEmployee+':'+Boolean(employee.mine)+':'+Boolean(employee.readOnly)+':'+user.role+':'+employeeChatEpoch"
               :employee-id="selectedEmployee" :api="api" :tasks="employee.tasks" :focus="employeeTab==='artifacts'?employeeArtifactFocus:undefined" :read-only="!canExecute || !!employee.readOnly"
-              :mode="employeeTab" :live-revision="employeeTab==='intentions'?employeeIntentRevision:0"
+              :mode="employeeTab" :live-revision="employeeIntentRevision"
               @clear-focus="employeeArtifactFocus=null" @open-matter="openArtifactMatter" @open-task="openEmployeeTask"/>
           </div>
           <div v-if="visitedEmployeeTabs.has('tasks') && selectedEmployee" v-show="employeeTab === 'tasks'" class="employee-tab-pane">
@@ -3907,6 +3882,8 @@ const unread = useUnread(
               :loading-more-history="loadingMoreHistory"
               :filter="employeeTaskFilter"
               :focus="employeeTaskFocus"
+              :single-record="!!employeeTaskFocus"
+              :artifact-target="employeeTaskArtifactFocus"
               :readonly="!canExecute || !!employee.readOnly"
               :can-edit-tags="!!employee.mine && canExecute"
               :active-tag="employee.taskTag"
@@ -4091,8 +4068,6 @@ const unread = useUnread(
 .attention-strip > span { display: grid; flex: 1; min-width: 0; gap: 1px; }
 .attention-strip strong { font-size: 13px; }
 .attention-strip span span { color: var(--text-2); font-size: 12px; font-weight: 400; }
-.panel-backdrop { position: absolute; inset: 0; z-index: 19; border: 0; border-radius: 0; background: rgb(15 20 30 / 22%); animation: fade-in .15s ease; }
-.panel-backdrop:hover:not(:disabled) { background: rgb(15 20 30 / 22%); }
 .employee-browser { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
 .create-page { display: grid; align-content: start; justify-items: center; }
 .create-card { display: grid; gap: 18px; width: 100%; max-width: 600px; margin-top: 8px; padding: 24px; box-shadow: var(--sh-sm); }

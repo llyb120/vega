@@ -121,14 +121,14 @@ test("real App matter workspace shows published revisions and active intentions 
  const activeOther=await add(title,"另外一个活跃事项");
  await employee.updateTask(activeOther,t=>{t.status="queued";t.requirementHistory=[version(otherGoal),{goal:"SYNTHETIC_MALFORMED_LATEST"} as any];});
  const legacyId="fixture-legacy-matter-singleton";
- const legacy={id:legacyId,employeeId:bot.id,creatorId:owner.id,title:"历史独立记录",text:"旧要求",status:"queued",profile:"lightweight",cwd:dir,owner:{token:"",name:""},createdAt:now-500,plan:[],progress:[],chainId:"fixture-ui-old-lineage",chainSeq:1};
+ const legacy={id:legacyId,employeeId:bot.id,creatorId:owner.id,title:"历史独立记录",tag:"原始调研",text:"旧要求",status:"queued",profile:"lightweight",cwd:dir,owner:{token:"",name:""},createdAt:now-500,plan:[],progress:[],chainId:"fixture-ui-old-lineage",chainSeq:1};
  await store.putEmployeeTask(bot.id,legacyId,true,legacy.createdAt,JSON.stringify(legacy));
  const legacyGoal="旧事项待办仍有效";
  const legacyChild={...legacy,id:"fixture-legacy-ui-child",title:"关联旧记录",status:"running",createdAt:legacy.createdAt+1,chainSeq:2,parentId:legacyId,origin:legacyId,edgeKind:"follow_up",requirementHistory:[version(legacyGoal)]};
  await store.putEmployeeTask(bot.id,legacyChild.id,true,legacyChild.createdAt,JSON.stringify(legacyChild));
  const legacyRetry={...legacy,id:"fixture-legacy-ui-retry",title:"历史重新核对",status:"sealed",createdAt:legacy.createdAt+2,chainSeq:3,retryOf:legacyChild.id,origin:legacyChild.id,edgeKind:"retry"};
  await store.putEmployeeTask(bot.id,legacyRetry.id,false,legacyRetry.createdAt,JSON.stringify(legacyRetry));
- const legacyReport:any={...legacy,id:"fixture-legacy-ui-report",title:"原始价格报告",status:"done",createdAt:legacy.createdAt+3,chainSeq:4,parentId:legacyChild.id,origin:legacyChild.id,edgeKind:"subtask"};
+ const legacyReport:any={...legacy,id:"fixture-legacy-ui-report",title:"原始价格报告",tag:"历史资料",status:"done",createdAt:legacy.createdAt+3,chainSeq:4,parentId:legacyChild.id,origin:legacyChild.id,edgeKind:"subtask"};
  const legacySession=await store.newSession({employeeId:bot.id,ownerId:owner.id,taskId:legacyReport.id,cwd:dir});
  legacyReport.workSession=legacySession.id;
  const {saveDeliveryVersion:saveOld,VersionFiles}=await import("../server/core/delivery-versions");
@@ -160,14 +160,14 @@ test("real App matter workspace shows published revisions and active intentions 
  assert.equal(all.at(-1).id,a);assert.equal(all.find((r:any)=>r.id===a).requirementHistory.at(-1).goal,rootGoal);
  // Go through the real publication handler for each independent result and
  // its same-family revision. The oldest member is not in /matter's first page.
- const publish=async(taskId:string,articles:[string,string][],between?:()=>Promise<void>)=>{
-   const session=await store.newSession({employeeId:bot.id,taskId,ownerId:owner.id,cwd:dir});
-   await employee.updateTask(taskId,t=>{t.status="running";t.workSession=session.id;t.plan=[{content:"发布调研产物",status:"in_progress"}];});
-   employee.busy.set(taskId,{session:session.id,computer:false});
+ const publish=async(taskId:string,articles:[string,string][],between?:()=>Promise<void>,worker=employee,workerId=bot.id)=>{
+   const session=await store.newSession({employeeId:workerId,taskId,ownerId:owner.id,cwd:dir});
+   await worker.updateTask(taskId,t=>{t.status="running";t.workSession=session.id;t.plan=[{content:"发布调研产物",status:"in_progress"}];});
+   worker.busy.set(taskId,{session:session.id,computer:false});
    try{for(const [label,text] of articles){const m=await store.append(session.id,{role:"assistant",model:"fixture/model",text});
-    const result=await employee.execute(taskId,{action:"progress",text:"已提交一份调查材料",stepOutput:{step:1,label,ref:m.seq}});
+    const result=await worker.execute(taskId,{action:"progress",text:"已提交一份调查材料",stepOutput:{step:1,label,ref:m.seq}});
     assert.ok(result.value?.stepOutput,JSON.stringify(result.value));if(between){const next=between;between=undefined;await next();}}}
-   finally{employee.busy.delete(taskId);}
+   finally{worker.busy.delete(taskId);}
  };
  const clarified=await retry(),clarification="请核对最新官网年付价，不要使用旧缓存。";
  await publish(a,[["官网套餐清单","初版：套餐年付四十八元。"],["官网套餐清单","修订版：套餐年付四十二元。"]],async()=>{
@@ -232,8 +232,24 @@ test("real App matter workspace shows published revisions and active intentions 
  const dotMatter=(await employee.findTask(dotRoot))!.matterId!;assert.equal((await employee.findTask(dotChild))!.matterId,dotMatter);
  await employee.updateTask(dotChild,t=>{t.title="继续核对模型目录";t.status="running";t.requirementHistory=[version("核实模型最新倍率")];});
  await publish(dotChild,[["模型目录","六种模型已核对，正在验证额度。"]]);
+ // A genuine multi-execution matter whose assistant receipt references the
+ // non-anchor child, not an invented matter or a direct navigation fixture.
+ await store.append(dotDialog.id,{role:"assistant",text:"继续核对模型目录的关联记录。",tasks:[{id:dotChild,title:"继续核对模型目录",status:"running"}]});
  const dotDirectory=await (await fetch(origin+"/api"+botPath+"/matters?view=directory",{headers:ownerHeaders})).json() as any;
  const dotEntry=dotDirectory.items.find((x:any)=>x.id===dotMatter);assert(dotEntry?.canReply&&dotEntry.recent,"actual DM matter must have a real recent event and reply eligibility");
+ // Independent genuine root/child publications for irreversible removal
+ // tests; no other scenario may reuse a task that the service really removed.
+ const makeRemoval=async(name:string,withOlder=false)=>{
+  const b=await post("/employees",{name,cwd:dir}),e=await engine.employee.for(b.id);
+  const root=(await e.execute("",{action:"add",kind:"todo",title:"独立删除回归事项",text:"真实两份产物"})).value.id as string;
+  await publish(root,[["官网套餐清单","保留根事项真实结果。"]],undefined,e,b.id);
+  await e.updateTask(root,t=>{t.status="done";t.finishedAt=Date.now();});
+  const child=(await e.control({action:"redispatch",id:root,confirmed:true},undefined,true,undefined,{source:"ui_control",actorId:owner.id})).id as string;
+  await publish(child,withOlder?[["模型目录","旧版目录原始内容。"],["模型目录","六种模型已核对，正在验证额度。"]]:[["模型目录","六种模型已核对，正在验证额度。"]],undefined,e,b.id);
+  const matter=(await e.findTask(root))!.matterId!;assert.equal((await e.findTask(child))!.matterId,matter);
+  return {bot:b.id,root,child,matter};
+ };
+ const removedMatter=await makeRemoval("删除迟到事项"),removedArtifact=await makeRemoval("删除迟到产物"),removedOpened=await makeRemoval("删除已开展示事项"),removedRecheck=await makeRemoval("二次复核期间删除事项",true);
  const before=(await store.all("SELECT id,data FROM objects WHERE kind=? ORDER BY id","matter:"+bot.id));
  const emptyBot=await post("/employees",{name:"首次事项 Bot",cwd:dir}),empty=await engine.employee.for(emptyBot.id);
  const pagedBot=await post("/employees",{name:"分页事项 Bot",cwd:dir}),paged=await engine.employee.for(pagedBot.id);
@@ -274,6 +290,12 @@ test("real App matter workspace shows published revisions and active intentions 
    assert(await rsiDriver.waitIdle(0));assert.deepEqual(errors,[]);
  }
  await rsiDriver.control({action:"stop",id:rsiPlan.id},undefined,true,undefined,rsiActor);
+ const rsiScan=(await store.employeeTasks(rsiBot.id)).map(r=>JSON.parse(r.data)).find(t=>t.rsi?.kind==="scan");
+ assert(rsiScan,"dedicated scan original must exist for secondary-record fallback");
+ const rsiOriginal=await (await fetch(origin+"/api"+rsiPath+"/matters?view=directory&from="+encodeURIComponent(rsiScan.id),{headers:ownerHeaders})).json() as any;
+ assert.equal(rsiOriginal.focused,null,"a dedicated scan is not an independent matter");
+ assert.equal((await fetch(origin+"/api"+rsiPath+"/tasks/"+encodeURIComponent(rsiScan.id),{headers:ownerHeaders})).status,200,"owner retains authorized scan original");
+ await store.append((await rsiDriver.chat(owner.id)).id,{role:"assistant",text:"原始专用检查记录可追溯。",topicTaskId:rsiPlan.id,tasks:[{id:rsiPlan.id,title:rsiPlan.title||"持续委托事项",status:"done"},{id:rsiScan.id,title:"专用检查原记录",status:rsiScan.status}]});
  // Separate private-dialog fixture exercises actual container resizing and
  // independent draft/reply scopes without changing the original test BOT.
  const responsiveBot=await post("/employees",{name:"事项布局测试",cwd:dir}),responsive=await engine.employee.for(responsiveBot.id),responsiveDialog=await responsive.chat(owner.id);
@@ -293,8 +315,10 @@ test("real App matter workspace shows published revisions and active intentions 
     assert.ok(result.value?.stepOutput,JSON.stringify(result.value));
    }}finally{responsive.busy.delete(taskId);}
  };
- await responsivePublish(responsiveA,18,"甲");await responsivePublish(responsiveB,1,"乙");
+ await responsivePublish(responsiveA,27,"甲");await responsivePublish(responsiveB,1,"乙");
  for(let i=0;i<16;i++)await responsive.execute("",{action:"add",kind:"todo",title:i===15?"另一项超长中文EnglishWithoutBreaksABCDEFGHIJKLMNOPQRSTUVWXYZ12345678901234567890事项标题":"其他独立事项 "+(i+1),text:"独立目录记录"});
+ await post("/employees/"+responsiveBot.id+"/tags",{ids:[responsiveA],tag:"调研组"});
+ await post("/employees/"+responsiveBot.id+"/tags",{ids:[responsiveB],tag:"修订组"});
  const responsiveMatterA=(await responsive.findTask(responsiveA))!.matterId!,responsiveMatterB=(await responsive.findTask(responsiveB))!.matterId!;
  // Synthetic pre-upgrade archive rows were added after initialize; run
  // the actual bounded background migration once with the real existing rows.
@@ -308,7 +332,10 @@ test("real App matter workspace shows published revisions and active intentions 
  // saved-only versions. The user's default rail must remain publication-led.
  const revisionBot=await post("/employees",{name:"交付版本测试",cwd:dir}),revisionEmployee=await engine.employee.for(revisionBot.id),revisionPath="/employees/"+revisionBot.id;
  await post(revisionPath+"/sharing",{userId:viewer.id,access:"read"});
+ await post(revisionPath+"/sharing",{userId:member.id,access:"use"});
+ await post(revisionPath+"/messages",{text:"/tag 校验历史"});
  const revisionTask=String((await revisionEmployee.execute("",{action:"add",kind:"todo",title:"统一版本报告",text:"核对原始与修订价格"})).value.id);
+ await post(revisionPath+"/tags",{ids:[revisionTask],tag:"报告归档"});
  const revisionSession=await store.newSession({employeeId:revisionBot.id,taskId:revisionTask,ownerId:owner.id,cwd:dir});
  const revisionBodies=["第一版：原始年付十二元。","第二版：原档年付十一元。","第三版：已发布年付十元。","第四版：保存但未发布的备选九元。"],revisionIds:string[]=[];
  for(const i of [0,1,2,3]){
@@ -334,7 +361,7 @@ test("real App matter workspace shows published revisions and active intentions 
  await intentEmployee.updateProfile(p=>{p.experimentalAlignment=true;});
  await post(intentPath+"/sharing",{userId:member.id,access:"use"});await post(intentPath+"/sharing",{userId:viewer.id,access:"read"});
  const intentA=String((await intentEmployee.execute("",{action:"add",kind:"todo",title:"共同定价事项",text:"共同定价事项"})).value.id);
- const aOld=version("甲历史意图",0,1,{acceptance:"甲原验收",at:now+10}),aCurrent=version("核对官网当前价格",1,2,{acceptance:"甲当前验收",at:now+12});
+ const aOld=version("甲历史意图",0,1,{acceptance:"甲原验收\n\n- **原始份额**\n- 核对旧版",at:now+10}),aCurrent=version("核对官网当前价格",1,2,{acceptance:"甲当前验收\n\n- **必须核对**\n- 原始数据\n\n| 项目 | 价格 |\n|---|---|\n| A | 8 元 |\n\n```text\n真实代码示例\n```\n\nhttps://example.invalid/very/long/reference/path/that/must/remain/readable/without/overflow",constraints:"不得执行 <img src=x onerror=alert(1)>",at:now+12});
  await intentEmployee.updateTask(intentA,t=>{t.title="甲执行来源";t.status="running";t.revision=0;t.requirementHistory=[aOld];});
  await intentEmployee.updateTask(intentA,t=>{t.revision=1;t.requirementHistory!.push(aCurrent);});
  await intentEmployee.updateTask(intentA,t=>{t.status="done";});
@@ -343,13 +370,45 @@ test("real App matter workspace shows published revisions and active intentions 
  await intentEmployee.updateTask(intentB,t=>{t.title="乙执行来源";t.status="running";t.revision=0;t.requirementHistory=[bOld];});
  await intentEmployee.updateTask(intentB,t=>{t.revision=1;t.requirementHistory!.push(bCurrent);});
  await intentEmployee.updateTask(intentA,t=>{t.status="running";});
+ await post(intentPath+"/tags",{ids:[intentA],tag:"价格调研"});await post(intentPath+"/tags",{ids:[intentB],tag:"交付核验"});
  const intentMatter=(await intentEmployee.findTask(intentA))!.matterId!;assert.equal((await intentEmployee.findTask(intentB))!.matterId,intentMatter);
  const endedIntent=String((await intentEmployee.execute("",{action:"add",kind:"todo",title:"已完结意图",text:"已完结意图"})).value.id);
  await intentEmployee.updateTask(endedIntent,t=>{t.status="running";t.revision=0;t.requirementHistory=[version("终态不展示目标")];});
  await intentEmployee.updateTask(endedIntent,t=>{t.status="done";});
- const fixture={revisionBot:revisionBot.id,revisionTask,revisionMatter,revisionBodies,revisionIds,intentBot:intentBot.id,intentA,intentB,intentMatter,responsiveBot:responsiveBot.id,responsiveMatterA,responsiveMatterB,responsiveA,responsiveB,responsiveNote:"谢谢，只讨论乙事项，不执行。",dotMatter,dotRoot,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,rsiBot:rsiBot.id,rsiMatter:rsiPlan.matterId,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,legacyV1:oldV1.version.id,legacyV2:oldV2.version.id,legacyReport:legacyReport.id,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
+ const longActualTag="超长标签".repeat(9)+"核验";
+ const fixture={longActualTag,removedMatter,removedArtifact,removedOpened,removedRecheck,revisionBot:revisionBot.id,revisionTask,revisionMatter,revisionBodies,revisionIds,intentBot:intentBot.id,intentA,intentB,intentMatter,responsiveBot:responsiveBot.id,responsiveMatterA,responsiveMatterB,responsiveA,responsiveB,responsiveNote:"谢谢，只讨论乙事项，不执行。",dotMatter,dotRoot,dotChild,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,rsiBot:rsiBot.id,rsiScan:rsiScan.id,rsiMatter:rsiPlan.matterId,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,legacyV1:oldV1.version.id,legacyV2:oldV2.version.id,legacyReport:legacyReport.id,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
  let reopened="",firstTask="",afterLegacyMaterialization:typeof before|undefined;
  transition=async step=>{
+  if(step==="refresh-remove-recheck-wait"){
+   const e=await engine.employee.for(removedRecheck.bot);await e.updateTask(removedRecheck.child,t=>{t.status="queued";},{notify:false,schedule:false});await e.emitChanged();return;
+  }
+  if(step==="refresh-remove-matter-slot"||step==="refresh-remove-artifact-slot"||step==="refresh-remove-opened-slot"||step==="refresh-remove-recheck-slot"){
+   const target=step==="refresh-remove-matter-slot"?removedMatter:step==="refresh-remove-artifact-slot"?removedArtifact:step==="refresh-remove-recheck-slot"?removedRecheck:removedOpened,e=await engine.employee.for(target.bot);
+   headers={Origin:origin,"Content-Type":"application/json"};await post("/auth/login",{username:owner.username,password});
+   await e.updateTask(target.child,t=>{t.status="done";},{notify:false,schedule:false});
+   await post("/employees/"+target.bot+"/control",{id:target.child,action:"remove"});
+   assert.equal(await e.findTask(target.child),undefined);assert(await e.findTask(target.root),"independent actual root retained");
+   await e.emitChanged();return;
+  }
+  if(step==="responsive-tag-long"||step==="responsive-tag-reset"){
+   headers={Origin:origin,"Content-Type":"application/json"};await post("/auth/login",{username:owner.username,password});
+   await post("/employees/"+responsiveBot.id+"/tags",{ids:[responsiveB],tag:step.endsWith("reset")?"修订组":longActualTag});await responsive.emitChanged();return;
+  }
+  if(step==="stable-refresh-revoke"||step==="stable-refresh-restore"){
+   headers={Origin:origin,"Content-Type":"application/json"};await post("/auth/login",{username:owner.username,password});
+   await post(revisionPath+"/sharing",{userId:member.id,access:step.endsWith("restore")?"use":"revoked"});return;
+  }
+  if(step==="refresh-paged-queued"||step==="refresh-paged-running"){
+   await responsive.updateTask(responsiveA,t=>{t.status=step.endsWith("queued")?"queued":"running";},{notify:false,schedule:false});
+   await responsive.emitChanged();return;
+  }
+  if(step.startsWith("resource-wait-")){
+   const status=step.slice("resource-wait-".length) as "queued"|"running"|"waiting"|"done";
+   assert(["queued","running","waiting","done"].includes(status));
+   await revisionEmployee.updateTask(revisionTask,t=>{t.status=status;},{notify:false,schedule:false});
+   await revisionEmployee.emitChanged();return;
+  }
+  if(step==="intent-restore-a"){await intentEmployee.updateTask(intentA,t=>{t.status="running";});await intentEmployee.emitChanged();return;}
   if(step==="intent-finish-a"){await intentEmployee.updateTask(intentA,t=>{t.status="done";});await intentEmployee.emitChanged();return;}
   if(step==="intent-revoke"){headers={Origin:origin,"Content-Type":"application/json"};await post("/auth/login",{username:owner.username,password});await post(intentPath+"/sharing",{userId:member.id,access:"revoked"});return;}
   if(step==="first"){
@@ -405,7 +464,7 @@ test("real App matter workspace shows published revisions and active intentions 
  const shotDir=process.env.VEGA_MATTER_SCREENSHOTS;
  if(shotDir)await mkdir(shotDir,{recursive:true});
  const only=process.env.VEGA_MATTER_SCENARIOS?.split(",").filter(Boolean);
- const scenarios=[[390,"matter-revisions"],[1280,"matter-revisions"],[390,"matter-revisions-readonly"],[320,"artifacts"],[390,"artifacts"],[1280,"artifacts"],[390,"artifact-readonly"],[390,"artifact-cross-bot"],[390,"artifact-versions"],[390,"artifact-preview"],[390,"artifact-revoke"],[320,"intentions"],[390,"intentions"],[420,"intentions"],[1280,"intentions"],[390,"intention-readonly"],[390,"intention-cross-bot"],[390,"intention-live"],[390,"intention-revoke"],[320,"navigation"],[390,"navigation"],[1280,"navigation"],[390,"nav-cold"],[390,"nav-cold-readonly"],[320,"rsi"],[390,"rsi"],[1280,"rsi"],[390,"rsi-readonly"],[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"responsive"],[390,"responsive"],[1024,"responsive"],[1280,"responsive"],[1440,"responsive"],[320,"directory"],[320,"history"],[390,"history"],[1280,"history"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
+ const scenarios=[[390,"refresh-remove-recheck-slot"],[390,"refresh-remove-matter-slot"],[390,"refresh-remove-artifact-slot"],[390,"refresh-remove-opened-slot"],[390,"refresh-pending-older"],[320,"responsive-tag-long"],[390,"responsive-tag-long"],[1280,"responsive-tag-long"],[390,"refresh-matter"],[1280,"refresh-matter"],[390,"refresh-artifact"],[390,"refresh-matter-revoke"],[390,"refresh-artifact-revoke"],[390,"refresh-paged-matter"],[390,"refresh-paged-artifact"],[390,"refresh-ended-intent"],[390,"chat-matter-link"],[1280,"chat-matter-link"],[390,"rsi-record-fallback"],[390,"unified-shell"],[1280,"unified-shell"],[390,"unified-shell-readonly"],[390,"revision-reference"],[1280,"revision-reference"],[390,"intention-markdown"],[1280,"intention-markdown"],[390,"matter-revisions"],[1280,"matter-revisions"],[390,"matter-revisions-readonly"],[320,"artifacts"],[390,"artifacts"],[1280,"artifacts"],[390,"artifact-readonly"],[390,"artifact-cross-bot"],[390,"artifact-versions"],[390,"artifact-preview"],[390,"artifact-revoke"],[320,"intentions"],[390,"intentions"],[420,"intentions"],[1280,"intentions"],[390,"intention-readonly"],[390,"intention-cross-bot"],[390,"intention-live"],[390,"intention-revoke"],[320,"navigation"],[390,"navigation"],[1280,"navigation"],[390,"nav-cold"],[390,"nav-cold-readonly"],[320,"rsi"],[390,"rsi"],[1280,"rsi"],[390,"rsi-readonly"],[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"responsive"],[390,"responsive"],[1024,"responsive"],[1280,"responsive"],[1440,"responsive"],[320,"directory"],[320,"history"],[390,"history"],[1280,"history"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
  for(const [width,scenario] of scenarios){if(only&&!only.includes(scenario))continue;
   const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,allowFixtureTab:scenario==="responsive",allowPopups:scenario==="matter-revisions",...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
   assert.equal(output,"PASS",width+" "+scenario+": "+output);
