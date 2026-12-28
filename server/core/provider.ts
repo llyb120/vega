@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { ProtocolTextGate, protocolOnly, leadingReasoningBody, PROTOCOL_BLOCKER } from "./assistant-output-protocol";
 import type { Message, Call, Store, EmptyKind } from "./store";
 import { historyImages, type HistoryProjectionOptions } from "./history";
 import type { Model } from "./config";
@@ -64,7 +65,7 @@ export class ProviderError extends Error {
   constructor(
     message: string,
     public status = 0,
-    public kind?: "length" | "empty" | "repetitive" | "byte_limit" | "thinking_limit",
+    public kind?: "length" | "empty" | "repetitive" | "byte_limit" | "thinking_limit" | "protocol_output",
     meta?: {
       providerScope?: ProviderScope;
       provider?: string;
@@ -1315,6 +1316,7 @@ export class Providers {
     historyOptions?: HistoryProjectionOptions | number,
     calibration?: number,
     ephemeralTail?: string,
+    protocolGuard: boolean | "isolate" = false,
   ): Promise<Message> {
     if (this.beforeChat) await this.beforeChat();
     const resolvedHistoryOptions = typeof historyOptions === "number" ? undefined : historyOptions;
@@ -1337,6 +1339,7 @@ export class Providers {
         resolvedHistoryOptions,
         resolvedCalibration,
         ephemeralTail,
+        protocolGuard,
       );
       this.queueMeterFinish(meter, "completed");
       return reply;
@@ -1360,7 +1363,7 @@ export class Providers {
   private async generate(
     model: Model, system: string, messages: Message[], tools: Tool[], signal: AbortSignal,
     emit: Emit, session: string, cacheKey: string | undefined, deferToolErrors: boolean, meter: RequestMeter, scene?: string,
-    historyOptions?: HistoryProjectionOptions, calibration?: number, ephemeralTail?: string,
+    historyOptions?: HistoryProjectionOptions, calibration?: number, ephemeralTail?: string, protocolGuard: boolean | "isolate" = false,
   ): Promise<Message> {
     const promptCacheKey = cacheKey || session;
     const headers: Obj = {
@@ -1599,6 +1602,7 @@ export class Providers {
         throw new ProviderError(REPETITIVE_OUTPUT_ERROR, 0, "repetitive");
       }
     };
+    const protocolText = protocolGuard ? new ProtocolTextGate() : undefined;
     const delta = (kind: string, value: string) => {
       if (!value) return;
       const hit = kind === "thinking_delta" ? thinkingGuard.push(value) : textGuard.push(value);
@@ -1618,7 +1622,14 @@ export class Providers {
           );
         }
         result.thinking += value;
-      } else result.text += value;
+      } else {
+        result.text += value;
+        if (protocolText) {
+          const visible = protocolText.push(result.text || "", value);
+          if (visible) emit(kind, visible);
+          return;
+        }
+      }
       emit(kind, value);
     };
     const contentType = (response.headers.get("content-type") || "").toLowerCase();
@@ -1932,6 +1943,29 @@ export class Providers {
       seenCalls.add(call.id);
     }
     signal.throwIfAborted();
+    if (protocolText && protocolText.withheld()) {
+      const anomaly = protocolOnly(result.text || "");
+      if (anomaly && (result.calls?.length || /^(stop|end_turn|complete|completed)$/i.test(result.finishReason || ""))) {
+        if (!result.calls?.length) {
+          // No formal proposal exists. Never convert printed data into Call.
+          if (session) this.resetCheckpoints(session);
+          if (protocolGuard !== "isolate") throw new ProviderError(PROTOCOL_BLOCKER, 0, "protocol_output");
+          result.text = "[BLOCKED] " + PROTOCOL_BLOCKER;
+          if (classified.kind === "sse") emit("text_delta", result.text);
+        }
+        // Real calls still take the original dispatch path. Do not fabricate
+        // native reasoning/signatures from content-channel text.
+        if (result.calls?.length) result.text = "";
+        if (session) this.resetCheckpoints(session);
+      } else {
+        const body = leadingReasoningBody(result.text || "");
+        if (body !== undefined) {
+          result.text = body;
+          if (session) this.resetCheckpoints(session);
+        }
+        if (classified.kind === "sse" && result.text) emit("text_delta", result.text);
+      }
+    }
     usableReply(result);
     if (responseID && session && model.api === "openai-responses") {
       const state = this.checkpoints.get(checkpointKey);

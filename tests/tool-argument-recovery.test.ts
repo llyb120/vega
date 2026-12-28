@@ -638,3 +638,362 @@ test("a canonical image-bearing observation cannot be shortened even after ordin
   assert.deepEqual((await ctx.state()).truncated,[]);
   for(const row of original){const live=await store.message(session.id,row.seq!);assert(live);assert.deepEqual(live.images,row.images);assert.equal(live.text,row.text);}
 });
+
+
+// Provider transcript text is data, not a tool proposal. The first bad
+// generation must be repaired inside the actual Engine run, before task-level
+// recovery or any authored delivery candidate sees it.
+const protocolMarker = "[protocol-fixture]";
+const printedCall = (name: string, args: unknown) => "[Called tool " + name + " with " + JSON.stringify(args) + "]";
+const protocolHint = (body: any) => JSON.stringify(body.messages?.at(-1) || body.input?.at(-1) || "").includes("PROTOCOL_OUTPUT_REPAIR");
+const splitProtocol = (text: string, calls: any[] = []) => sse([
+  ...Array.from({ length: Math.ceil(text.length / 7) }, (_, i) => ({ choices: [{ delta: { content: text.slice(i * 7, i * 7 + 7) } }] })),
+  { choices: [{ delta: { ...(calls.length ? { tool_calls: calls.map((value, index) => ({ index, ...value })) } : {}) }, finish_reason: calls.length ? "tool_calls" : "stop" }] },
+]);
+
+test("protocol output: one in-session correction of six printed calls, normal real batch and no replay or leakage", { timeout: 30000 }, async t => {
+  const packets: PacketSource[] = [];
+  const { employee, task, engine, session, store, cwd, requests, recover } = await taskFixture(t, packets);
+  const events: any[] = [];
+  engine.events.on("event", event => events.push(event));
+  const prior = call("protocol-prior", "bash", appendCommand(cwd, "protocol-once.txt", "x"));
+  const fake = Array.from({length:6}, (_,i) => printedCall("bash", appendCommand(cwd, "pseudo-"+i+".txt", protocolMarker))).join("\n");
+  const real = Array.from({length:6}, (_,i) => call("protocol-real-"+i, "read", {path:join(cwd,"source-"+i+".txt")}));
+  for(let i=0;i<6;i++) await writeFile(join(cwd,"source-"+i+".txt"),"verified fixture "+i);
+  packets.push(completion([prior]), splitProtocol("<thinking>internal <thinking>nested</thinking> note</thinking>\n"+fake),
+    body => protocolHint(body) ? completion(real) : splitProtocol(fake),
+    completion([call("protocol-progress", "task_progress", {message:"verified fixture",plan:[{content:"\u6267\u884c\u9a8c\u8bc1\uff1a\u8fd0\u884c\u4e00\u6b21\u547d\u4ee4\u5e76\u6838\u5bf9\u9875\u9762",status:"completed"}]})]),
+    completion([call("protocol-complete", "task_complete", {evidence:"Six distinct fixture files were read, plus one command receipt.",summary:"Verified fixture result",deliverableRefs:[]})]));
+  await employee.run(task);
+  assert.equal(requests.length, 5, "real prior, malformed text, one repair, normal progress, completion");
+  assert(protocolHint(requests[2]));
+  assert(!protocolHint(requests[3]));
+  assert.deepEqual(requests[2].messages.slice(0,-1),requests[1].messages);
+  assert.deepEqual(requests[2].tools,requests[1].tools);
+  assert.equal(await readFile(join(cwd,"protocol-once.txt"),"utf8"),"x");
+  for(let i=0;i<6;i++) await assertMissing(join(cwd,"pseudo-"+i+".txt"));
+  const rows=await store.messages(session.id);
+  assert.deepEqual(rows.filter(m=>m.role==="tool"&&m.callId?.startsWith("protocol-real-")).map(m=>m.callId).sort(),real.map(c=>c.id).sort());
+  assert.equal(rows.filter(m=>m.role==="tool"&&m.callId==="protocol-prior").length,1);
+  assert(!rows.some(m=>m.text?.includes(protocolMarker)||m.text?.includes("[Called tool")||m.text?.includes("<thinking>")));
+  const visible=events.filter(e=>e.type==="text_delta").map(e=>String(e.data)).join("");
+  assert(!visible.includes("Called tool")&&!visible.includes("<thinking>")&&!visible.includes(protocolMarker));
+  assert.equal((await employee.findTask(task.id))?.status,"done");
+  assert.equal(recover.mock.callCount(),0);
+});
+
+test("protocol output: complete split thinking envelope beside a genuine formal call is not a delivery body", {timeout:30000},async t=>{
+  const packets: PacketSource[]=[];
+  const {employee,task,engine,session,store,requests,recover}=await taskFixture(t,packets);
+  const events:any[]=[];
+  engine.events.on("event",event=>events.push(event));
+  packets.push(splitProtocol("<thinking>not user text <thinking>nested</thinking></thinking>",[call("protocol-ask","task_ask_user",{question:"Fixture question"})]));
+  await employee.run(task);
+  assert.equal(requests.length,1);
+  assert.equal(recover.mock.callCount(),0);
+  const rows=await store.messages(session.id);
+  const real=rows.find(m=>m.calls?.some(c=>c.id==="protocol-ask"));
+  assert(real);
+  assert.equal(real.text?.trim()||"","");
+  assert.equal(rows.filter(m=>m.role==="tool"&&m.callId==="protocol-ask").length,1);
+  assert(!events.filter(e=>e.type==="text_delta").map(e=>String(e.data)).join("").includes("not user text"));
+});
+
+test("protocol output: repeated malformed content never becomes an authored report or more than one repair", {timeout:30000},async t=>{
+  const packets: PacketSource[]=[];
+  const {employee,task,session,store,requests,recover}=await taskFixture(t,packets);
+  const bad=printedCall("read",{path:"/synthetic/never-dispatched",marker:protocolMarker.repeat(40)});
+  packets.push(splitProtocol(bad),splitProtocol(bad));
+  await employee.run(task);
+  assert.equal(requests.length,2);
+  assert(protocolHint(requests[1]));
+  const rows=await store.messages(session.id);
+  assert(!rows.some(m=>m.calls?.length||m.role==="tool"||m.text?.includes(protocolMarker)||m.text?.includes("[Called tool")));
+  const current=await employee.findTask(task.id);
+  assert(current && current.status!=="done");
+  assert(!JSON.stringify(current.recovery||{}).includes(protocolMarker));
+  assert(recover.mock.callCount()<=1);
+});
+
+
+
+test("protocol output: an exact old effect with a new call ID blocks the whole repair batch", {timeout:30000},async t=>{
+  const packets: PacketSource[]=[];
+  const {employee,task,session,store,cwd,requests}=await taskFixture(t,packets);
+  const args=appendCommand(cwd,"protocol-effect.txt","x");
+  packets.push(completion([call("effect-original","bash",args)]),
+    splitProtocol(printedCall("read",{path:"fixture"})),
+    completion([call("effect-replay-new-id","bash",args),call("effect-unrelated","bash",appendCommand(cwd,"unrelated.txt","x"))]));
+  await employee.run(task);
+  assert.equal(requests.length,3);
+  assert(protocolHint(requests[2]));
+  assert.equal(await readFile(join(cwd,"protocol-effect.txt"),"utf8"),"x");
+  await assertMissing(join(cwd,"unrelated.txt"));
+  const rows=await store.messages(session.id);
+  assert(!rows.some(m=>m.calls?.some(c=>c.id==="effect-replay-new-id"||c.id==="effect-unrelated")||m.callId==="effect-replay-new-id"||m.callId==="effect-unrelated"));
+  assert.notEqual((await employee.findTask(task.id))?.status,"done");
+});
+
+test("protocol output: real report containing a literal call example and normal plain chat remain unchanged", {timeout:30000},async t=>{
+  const packets: PacketSource[]=[];
+  const {employee,task,engine,session,store,cwd,requests,recover}=await taskFixture(t,packets);
+  const report=printedCall("read",{path:"literal/example"})+"\nThe preceding text is a literal API example, not an invocation. "+ "Original report content. ".repeat(30);
+  packets.push(splitProtocol(report,[call("literal-ask","task_ask_user",{question:"Fixture question"})]));
+  await employee.run(task);
+  assert.equal(requests.length,1);
+  assert.equal(recover.mock.callCount(),0);
+  assert.equal((await store.messages(session.id)).find(m=>m.calls?.some(c=>c.id==="literal-ask"))?.text,report);
+  const ordinary=printedCall("read",{path:"literal/chat"});
+  packets.push(splitProtocol(ordinary));
+  const chat=await store.newSession({cwd,scene:"computer"});
+  await engine.run(chat.id,{role:"user",text:"Display this literal example."});
+  assert.equal((await store.lastMessage(chat.id))?.text,ordinary);
+  assert.equal(requests.length,2);
+});
+
+test("protocol output: the same automatic recovery does not buy another repair request", {timeout:30000},async t=>{
+  const packets: PacketSource[]=[];
+  const {employee,task,session,store,requests}=await taskFixture(t,packets);
+  const bad=printedCall("read",{path:"/synthetic/not-run",marker:protocolMarker});
+  packets.push(splitProtocol(bad),splitProtocol(bad),splitProtocol(bad));
+  await employee.run(task);
+  await employee.update(s=>{s.tasks.find(x=>x.id===task.id)!.status="running";});
+  const live=(await employee.findTask(task.id))!;
+  assert(live.recovery?.protocolOutput);
+  employee.busy.set(task.id,{computer:false,session:session.id});
+  await employee.run(live);
+  assert.equal(requests.length,3);
+  assert(protocolHint(requests[2]));
+  assert(!((await store.messages(session.id)).some(m=>m.calls?.length||m.text?.includes(protocolMarker)||m.text?.includes("[Called tool"))));
+});
+
+
+
+async function resumeProtocolFixture(job: Awaited<ReturnType<typeof taskFixture>>) {
+  await job.employee.update(s=>{s.tasks.find(x=>x.id===job.task.id)!.status="running";});
+  const live=(await job.employee.findTask(job.task.id))!;
+  job.employee.busy.set(job.task.id,{computer:false,session:job.session.id});
+  await job.employee.run(live);
+}
+
+test("protocol output: host continuation must not erase previous confirmed effect from same task goal", {timeout:30000},async t=>{
+  const packets:PacketSource[]=[];
+  const job=await taskFixture(t,packets);
+  const args=appendCommand(job.cwd,"protocol-across-wake.txt","x");
+  packets.push(completion([call("prior-wake","bash",args)]),completion([],"Work remains; continuing next turn."));
+  await job.employee.run(job.task);
+  assert.equal(await readFile(join(job.cwd,"protocol-across-wake.txt"),"utf8"),"x");
+  packets.push(splitProtocol(printedCall("read",{path:"fixture"})),
+    completion([call("replay-wake","bash",args),call("other-wake","bash",appendCommand(job.cwd,"other-wake.txt","x"))]),
+    completion([call("ask-wake","task_ask_user",{question:"Fixture question"})]));
+  await resumeProtocolFixture(job);
+  assert.equal(await readFile(join(job.cwd,"protocol-across-wake.txt"),"utf8"),"x","host continuation user row is not a new authorization");
+  await assertMissing(join(job.cwd,"other-wake.txt"));
+  assert.equal(job.requests.length,4);
+  assert(!((await job.store.messages(job.session.id)).some(m=>m.callId==="replay-wake"||m.calls?.some(c=>c.id==="replay-wake"))));
+});
+
+test("protocol output: explicit new user-goal supplement may request the same operation again", {timeout:30000},async t=>{
+  const packets:PacketSource[]=[];
+  const job=await taskFixture(t,packets);
+  const args=appendCommand(job.cwd,"protocol-new-goal.txt","x");
+  packets.push(completion([call("prior-goal","bash",args)]),completion([],"Work remains; continuing next turn."));
+  await job.employee.run(job.task);
+  assert.equal(await readFile(join(job.cwd,"protocol-new-goal.txt"),"utf8"),"x");
+  await job.employee.control({action:"resume",id:job.task.id,text:"Please run the last confirmed command again."},undefined,false,undefined,{source:"ui_control",actorId:"owner",actorName:"owner"});
+  const newer=(await job.employee.findTask(job.task.id))!;
+  assert((newer.revision||0)>(job.task.revision||0));
+  assert(newer.protocolRepeat,"host verified repeat grant must bind real prior command");
+  packets.push(splitProtocol(printedCall("read",{path:"fixture"})),completion([call("new-goal-repeat","bash",args)]),
+    completion([call("new-goal-ask","task_ask_user",{question:"Fixture question"})]));
+  await resumeProtocolFixture(job);
+  assert.equal(await readFile(join(job.cwd,"protocol-new-goal.txt"),"utf8"),"xx");
+  assert.equal(job.requests.length,5);
+  // The next host continuation still belongs to the same human grant. The
+  // durable proposal/receipt of the second command has already consumed it.
+  packets.push(completion([call("repeat-again","bash",args)]));
+  await resumeProtocolFixture(job);
+  assert.equal(await readFile(join(job.cwd,"protocol-new-goal.txt"),"utf8"),"xx");
+  assert(!((await job.store.messages(job.session.id)).some(m=>m.callId==="repeat-again"||m.calls?.some(c=>c.id==="repeat-again"))));
+  assert.equal(job.requests.length,6);
+});
+
+test("protocol output: ordinary empty failure between recovery attempts cannot replenish protocol retry budget", {timeout:30000},async t=>{
+  const packets:PacketSource[]=[];
+  const job=await taskFixture(t,packets);
+  const bad=printedCall("read",{path:"fixture",marker:protocolMarker});
+  packets.push(splitProtocol(bad),splitProtocol(bad),completion([],""),splitProtocol(bad));
+  await job.employee.run(job.task);
+  assert.equal(job.requests.length,2);
+  await resumeProtocolFixture(job);
+  assert.equal(job.requests.length,3,"failed automatic recovery is a single model request");
+  await resumeProtocolFixture(job);
+  assert.equal(job.requests.length,4,"the intervening empty response does not renew the protocol repair");
+  assert(protocolHint(job.requests[3]));
+  assert(!((await job.store.messages(job.session.id)).some(m=>m.text?.includes(protocolMarker)||m.calls?.length)));
+});
+
+test("protocol output: genuine answer following a complete leading envelope survives; explicit fenced example remains literal", {timeout:30000},async t=>{
+  const packets:PacketSource[]=[];
+  const job=await taskFixture(t,packets);
+  const answer="Actual verified answer.";
+  packets.push(splitProtocol("<thinking>not a user answer</thinking>\n"+answer,[call("answer-ask","task_ask_user",{question:"Fixture question"})]));
+  await job.employee.run(job.task);
+  const row=(await job.store.messages(job.session.id)).find(m=>m.calls?.some(c=>c.id==="answer-ask"));
+  assert.equal(row?.text?.trim(),answer);
+  const fenced=""+String.fromCharCode(96,96,96)+"xml\n<thinking>literal tags</thinking>\n"+String.fromCharCode(96,96,96)+"\nThis is an explicit code example.";
+  packets.push(splitProtocol(fenced,[call("literal-tag-ask","task_ask_user",{question:"Next fixture question"})]));
+  await resumeProtocolFixture(job);
+  const literal=(await job.store.messages(job.session.id)).find(m=>m.calls?.some(c=>c.id==="literal-tag-ask"));
+  assert.equal(literal?.text,fenced);
+  assert.equal(job.requests.length,2);
+});
+
+test("protocol output: actual browser phase circuit-break wrap-up isolates printed calls without any retry", {timeout:30000},async t=>{
+  const packets:PacketSource[]=[];
+  const {engine,store,chrome,cwd,requests}=await fixture(t,packets);
+  t.mock.method(engine,"chromeFor",async()=>chrome);
+  t.mock.method(engine.handoffs,"ensureBrowserState",async()=>{});
+  const navigate=t.mock.method(chrome,"execute",async()=>({
+    tabTag:"C3-net",
+    tabs:[{tag:"C3-net",url:"chrome-error://chromewebdata/",title:"fixture.invalid",active:true}],
+    pages:[{url:"chrome-error://chromewebdata/",headings:[{level:"H1",text:"This site can't be reached"}],visibleText:"ERR_SOCKS_CONNECTION_FAILED"}],
+  }));
+  packets.push(completion([call("wrap-delegate","browser_agent",{task:"Read fixture page."})]),
+    completion([call("wrap-nav-1","browser_tabs",{action:"open",url:"https://fixture.invalid/1"})]),
+    completion([call("wrap-nav-2","browser_tabs",{action:"open",url:"https://fixture.invalid/2"})]),
+    splitProtocol(printedCall("browser_tabs",{action:"open",url:"https://fixture.invalid/forbidden",marker:protocolMarker})),
+    completion([],"Fixture completed."));
+  const parent=await store.newSession({cwd,scene:"lightweight"});
+  await engine.run(parent.id,{role:"user",text:"Read fixture page."});
+  assert.equal(navigate.mock.callCount(),2);
+  assert.equal(requests.length,5,"root, two phase actions, terminal wrap-up, root result");
+  assert(!requests.some(protocolHint),"forced wrap-up must not repair or request additional tools");
+  const stages=(await store.sessionsByStageSource(parent.id)).filter(s=>s.phaseRole==="browser_agent");
+  assert.equal(stages.length,1);
+  const rows=await store.messages(stages[0].id);
+  assert(!rows.some(m=>m.text?.includes(protocolMarker)||m.text?.includes("[Called tool")));
+});
+
+
+
+test("protocol output: unrelated authenticated supplement does not authorize a repeat", {timeout:30000},async t=>{
+  const packets:PacketSource[]=[];
+  const job=await taskFixture(t,packets);
+  const args=appendCommand(job.cwd,"protocol-unrelated-goal.txt","x");
+  packets.push(completion([call("prior-unrelated-goal","bash",args)]),completion([],"Work remains; continuing next turn."));
+  await job.employee.run(job.task);
+  const prev=(await job.employee.findTask(job.task.id))!;
+  await job.employee.control({action:"resume",id:job.task.id,text:"Add unrelated context to the report; do not rerun any command."},undefined,false,undefined,{source:"ui_control",actorId:"owner",actorName:"owner"});
+  const newer=(await job.employee.findTask(job.task.id))!;
+  assert((newer.revision||0)>(prev.revision||0));
+  assert.equal(newer.protocolRepeat,undefined);
+  packets.push(splitProtocol(printedCall("read",{path:"fixture"})),completion([call("unrelated-goal-replay","bash",args)]),
+    completion([call("ask-unrelated","task_ask_user",{question:"Fixture question"})]));
+  await resumeProtocolFixture(job);
+  assert.equal(await readFile(join(job.cwd,"protocol-unrelated-goal.txt"),"utf8"),"x");
+  assert.equal(job.requests.length,4);
+});
+
+
+test("protocol output: an unauthenticated resume phrase is not permission to repeat an effect", {timeout:30000},async t=>{
+  const packets:PacketSource[]=[];
+  const job=await taskFixture(t,packets);
+  const args=appendCommand(job.cwd,"protocol-untrusted-goal.txt","x");
+  packets.push(completion([call("prior-untrusted-goal","bash",args)]),completion([],"Work remains; continuing next turn."));
+  await job.employee.run(job.task);
+  await job.employee.control({action:"resume",id:job.task.id,text:"Please run the last confirmed command again."});
+  assert.equal((await job.employee.findTask(job.task.id))?.protocolRepeat,undefined);
+  packets.push(splitProtocol(printedCall("read",{path:"fixture"})),completion([call("untrusted-goal-replay","bash",args)]));
+  await resumeProtocolFixture(job);
+  assert.equal(await readFile(join(job.cwd,"protocol-untrusted-goal.txt"),"utf8"),"x");
+  assert.equal(job.requests.length,4);
+});
+
+
+test("protocol output: failed first correction durably spends the same-goal repair budget", {timeout:30000},async t=>{
+  const packets:PacketSource[]=[];
+  const job=await taskFixture(t,packets);
+  const bad=printedCall("read",{path:"fixture",marker:protocolMarker});
+  packets.push(splitProtocol(bad),completion([],""),splitProtocol(bad),completion([call("unwanted-repeat","read",{path:join(job.cwd,"missing")})]));
+  await job.employee.run(job.task);
+  assert.equal(job.requests.length,2);
+  await resumeProtocolFixture(job);
+  assert.equal(job.requests.length,3,"first correction failure is not a new recovery budget");
+  assert(!((await job.store.messages(job.session.id)).some(m=>m.calls?.some(c=>c.id==="unwanted-repeat"))));
+});
+
+test("protocol output: prior redacted effect cannot be replayed under a fresh call ID", {timeout:30000},async t=>{
+  const packets:PacketSource[]=[];
+  const job=await taskFixture(t,packets);
+  const secret="synthetic-fixture-secret-923455";
+  const args=appendCommand(job.cwd,"redacted-effect.txt","x");
+  // The harmless shell comment carries a synthetic secret. No real provider
+  // credential is used. The same effect must write only once.
+  const command=String(args.command)+" # "+secret;
+  packets.push(()=>{
+    job.engine.redactors.get(job.session.id)!.add(secret);
+    return completion([call("redacted-prior","bash",{...args,command})]);
+  },splitProtocol(printedCall("read",{path:"fixture"})),completion([call("redacted-replay","bash",{...args,command})]));
+  await job.employee.run(job.task);
+  const first=(await job.store.messages(job.session.id)).find(m=>m.calls?.some(c=>c.id==="redacted-prior"))!;
+  assert(first.calls?.some(c=>JSON.stringify(c.arguments).includes("[credential redacted]")));
+  assert(!JSON.stringify(first).includes(secret));
+  assert.equal(await readFile(join(job.cwd,"redacted-effect.txt"),"utf8"),"x");
+  assert(!((await job.store.messages(job.session.id)).some(m=>m.calls?.some(c=>c.id==="redacted-replay"))));
+});
+
+
+test("protocol output: provably different non-secret command remains eligible after a redacted effect", {timeout:30000},async t=>{
+  const packets:PacketSource[]=[];
+  const job=await taskFixture(t,packets);
+  const secret="synthetic-fixture-distinct-99442";
+  const first=appendCommand(job.cwd,"distinct-first.txt","x");
+  const second=appendCommand(job.cwd,"distinct-second.txt","y");
+  await writeFile(join(job.cwd,"distinct-readable.txt"),"readable");
+  packets.push(()=>{
+    job.engine.redactors.get(job.session.id)!.add(secret);
+    return completion([call("distinct-prior","bash",{...first,command:String(first.command)+" # "+secret})]);
+  },splitProtocol(printedCall("read",{path:"fixture"})),completion([call("distinct-next","bash",second),call("distinct-read","read",{path:join(job.cwd,"distinct-readable.txt")})]),
+  completion([call("distinct-ask","task_ask_user",{question:"Next?"})]));
+  await job.employee.run(job.task);
+  assert.equal(await readFile(join(job.cwd,"distinct-first.txt"),"utf8"),"x");
+  assert.equal(await readFile(join(job.cwd,"distinct-second.txt"),"utf8"),"y");
+  const rows=await job.store.messages(job.session.id);
+  assert.equal(rows.filter(m=>m.role==="tool"&&m.callId==="distinct-read").length,1);
+  assert.equal(job.requests.length,4);
+});
+
+
+test("protocol output: spent correction survives a durable SQLite close and engine restart", {timeout:30000},async t=>{
+  const bad=printedCall("read",{path:"fixture",marker:protocolMarker});
+  const packets:PacketSource[]=[splitProtocol(bad),completion([],""),splitProtocol(bad),completion([call("restart-must-not-run","read",{path:"fixture"})])];
+  const {url,requests}=await http(t,packets),cwd=await mkdtemp(join(tmpdir(),"vega-protocol-durable-"));
+  const database=join(cwd,"fixture.db");
+  let store=await Store.open(database);
+  const newEngine=(s:Store)=>Engine.create(s,new Catalog(s,new Subscriptions(s,"")),new Chrome(s,new ChromeBridge(),""));
+  let engine=await newEngine(store);
+  engine.employee.closed=true;
+  t.after(async()=>{await engine.close();await store.close();await rm(cwd,{recursive:true,force:true});});
+  await store.put("config",config(url));
+  await workerOwner(store);
+  let employee=await engine.employee.for((await engine.employee.create({name:"Protocol restart fixture",cwd},"owner")).id);
+  const id="restart-protocol",eid=employee.employeeId;
+  const session=await store.newSession({cwd,employeeId:eid,asyncCoordinator:true,taskId:id,ownerId:"owner",scene:"computer"});
+  await employee.update(s=>{s.tasks.push({id,text:"Read the fixture",status:"running",profile:"lightweight",cwd,createdAt:Date.now(),owner:{token:"",name:"owner"},workSession:session.id});});
+  employee.busy.set(id,{computer:false,session:session.id});
+  await employee.run((await employee.findTask(id))!);
+  assert.equal(requests.length,2);
+  const marker=await store.object("protocol-repair-budget-v1",session.id);
+  assert(marker);
+  await engine.close();await store.close();
+  store=await Store.open(database);
+  engine=await newEngine(store);engine.employee.closed=true;
+  assert.deepEqual(await store.object("protocol-repair-budget-v1",session.id),marker);
+  employee=await engine.employee.for(eid);
+  await employee.update(s=>{s.tasks.find(x=>x.id===id)!.status="running";});
+  employee.busy.set(id,{computer:false,session:session.id});
+  await employee.run((await employee.findTask(id))!);
+  assert.equal(requests.length,3);
+  assert(!((await store.messages(session.id)).some(m=>m.calls?.some(c=>c.id==="restart-must-not-run"))));
+});

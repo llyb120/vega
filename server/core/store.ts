@@ -252,6 +252,10 @@ export type Message = {
   privateResultRef?: string;
   skillReplayHash?: string;
   retiredContextReceipt?: true; // Durable raw receipt, excluded from model replay after retirement.
+  /** Host-owned effect lineage of an actually offered formal batch; never supplied by model text. */
+  protocolExecution?: import("./assistant-output-protocol").ProtocolExecution;
+  /** Native command terminal status for replay fencing only, not delivery/causal evidence. */
+  protocolCommandExit?: number;
   historicalRead?: true; // Host-set: reading archived messages is not fresh work.
   taskInput?: { projections?: TaskInputProjection[]; frameReferenceV1?: true; artifactVersions?: Record<string, string>; answer?: string; handoff?: string; handoffRevision?: number; quoteSeq?: number };
   quote?: ChatQuote;
@@ -1457,6 +1461,7 @@ export class Store {
       await this.removeKind("dm-route-manifest-v1:"+s.id);
       await this.remove("dm-route-open-v1",s.id);
       await this.remove("dm-route-intake-v1",s.id);
+      await this.remove("protocol-repair-budget-v1",s.id);
       await this.remove(MSG_UPDATES_KIND, s.id);
       await this.run("DELETE FROM objects WHERE kind=?", "vega-control-undo:" + s.id);
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
@@ -1486,6 +1491,7 @@ export class Store {
       await this.removeKind("dm-route-manifest-v1:"+key);
       await this.remove("dm-route-open-v1",key);
       await this.remove("dm-route-intake-v1",key);
+      await this.remove("protocol-repair-budget-v1",key);
       await this.remove(MSG_UPDATES_KIND, key);
       if (existing.phaseRole) await this.remove(TASK_BRIEF_KIND, key);
       if ((existing.asyncCoordinator || existing.codingAdvisersV1) && !existing.phaseRole) await this.remove("task-advisors", key);

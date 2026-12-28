@@ -12,7 +12,7 @@ import { discoverAndRefreshProviderNames } from "./provider-name-refresh";
 import { scopedFramePhase } from "./frame-evidence";
 import { projectHostReceipt } from "./model-receipt";
 import { saveReviewEvidence, type ReviewEvidencePointer } from "./review-evidence-store";
-import { activeBotMember, taskConversationUser, currentTag, historyStatus, historyScheduleStats } from "./bot-sharing";
+import { activeBotMember, taskConversationUser, currentTag, historyStatus, historyScheduleStats, historyPublicationGrant, taskDialogSource } from "./bot-sharing";
 import { publishedHistory } from "./delivery-versions";
 import { latestUserInput, correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, dmDestination, ambiguousRequest, specificallyContinues, resourceContinuation, originalDmRequest, independentIntent } from "./task-routing";
 import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
@@ -91,6 +91,7 @@ import {
 import { Chrome } from "./chrome";
 import { Catalog } from "./catalog";
 import { Providers, ProviderError, outputBudget, type Emit, type Tool } from "./provider";
+import { PROTOCOL_REPAIR_HINT, PROTOCOL_BLOCKER, repairReplaysCall, protocolExecution, sameProtocolExecution, protocolRepeatAudienceMatches, sameProtocolGoal, PROTOCOL_REPAIR_BUDGET_KIND, type ProtocolExecution } from "./assistant-output-protocol";
 import { TokenBudgetGuard, isTokenBudgetTrippedError } from "./token-budget";
 import {
   isInvalidImageError,
@@ -3490,6 +3491,7 @@ export class Engine {
       // of the same typed provider fault starts narrowed instead of spending
       // another request recreating the failed generation.
       let lengthRecoveryInitialized = false, lengthRetryUsed = false;
+      let protocolRecoveryInitialized = false, protocolRepairUsed = false;
       modelTurn: while (true) {
         control.signal.throwIfAborted();
         let wrapUpTurn = !!forceWrapUpReason;
@@ -4191,6 +4193,18 @@ export class Engine {
         let reply: Message | undefined, offered = new Set<string>(), offeredCreate:Tool|undefined;
         const modelStarted = session.asyncCoordinator ? Date.now() : 0;
         const MAX_EMPTY_RETRIES = 2;
+        const protocolProjection = Boolean(session.taskId || session.phaseRole);
+        const protocolGuard = protocolProjection && !phaseOpts?.advisorModel && !wrapUpTurn && !session.readOnly;
+        const executionScope = protocolExecution(session,assigned,historyGeneration);
+        const recovery = assigned?.recovery;
+        const protocolSpent = !protocolRecoveryInitialized && protocolGuard && executionScope
+          ? await this.store.object<ProtocolExecution>(PROTOCOL_REPAIR_BUDGET_KIND,key):undefined;
+        const protocolResume = !protocolRecoveryInitialized && protocolGuard && (sameProtocolGoal(protocolSpent,executionScope) || recovery?.protocolOutput === true &&
+          (recovery.protocolRevision===undefined || recovery.protocolRevision===(assigned?.revision||0)) &&
+          (recovery.protocolCycle===undefined || recovery.protocolCycle===(assigned?.cycleBoundarySeq||0)));
+        protocolRecoveryInitialized = true;
+        if (protocolResume) protocolRepairUsed = true;
+        let protocolRetried = false;
         let modelEmptyRetries = 0,
           totalEmptyRetries = 0,
           lastEmptyKind: EmptyKind | undefined,
@@ -4241,7 +4255,7 @@ export class Engine {
               if (await refreshDm()) continue modelTurn;
               throw Error("任务上下文在本轮已清理，请重新发送，不会使用旧上下文");
             }
-            if (lengthRecovery && state.steer.length) continue modelTurn;
+            if ((lengthRecovery || protocolRetried || protocolResume) && state.steer.length) continue modelTurn;
             // Each upstream retry gets a fresh decoder. Nothing from a failed attempt is committed.
             const live = dmActor ? new StickerProjection(reactionKey) : undefined;
             const thought = live ? new StickerProjection(reactionKey) : undefined; // redact, never select from reasoning
@@ -4269,8 +4283,41 @@ export class Engine {
               session.scene,
               tools.context.historyOptions(),
               ctxCalibration,
-              lengthRecovery ? lengthRecoveryHint : reactionKey ? stickerTurnHint(reactionKey) : undefined,
+              lengthRecovery ? lengthRecoveryHint : (protocolRetried || protocolResume) ? PROTOCOL_REPAIR_HINT : reactionKey ? stickerTurnHint(reactionKey) : undefined,
+              protocolProjection ? (protocolGuard ? true : "isolate") : false,
             ).finally(() => { streamOpen = false; });
+            if (protocolRetried || protocolResume) {
+              this.providers.resetCheckpoints(key);
+              control.signal.throwIfAborted();
+              if (state.steer.length) continue modelTurn;
+              if (!await tools.context.retirementUnchanged(historyGeneration)) throw Error("任务上下文已清理，本轮未执行工具，请重新发送");
+              if (reply.calls?.length) {
+                // Only a repair needs this exact bounded durable replay check.
+                // A lost/retired receipt is not permission to run its effect again.
+                const liveRow = session.taskId ? await this.store.employeeTask(session.taskId) : undefined;
+                const liveSession = await this.store.session(key);
+                const liveTask = liveRow?.employee===liveSession.employeeId?liveRow?.task:undefined;
+                const liveScope = protocolExecution(liveSession,liveTask,historyGeneration);
+                const recent = await this.store.messagePage(key,{limit:513});
+                let repeat = liveTask?.protocolRepeat;
+                if(repeat) {
+                  // Re-check the current actor and grant, not just the historical
+                  // supplement: a shared member can be revoked/regranted while
+                  // the recovery provider request is in flight.
+                  const profile=await worker?.profile();
+                  const dialog=profile&&await taskDialogSource(this.store,profile,liveTask);
+                  const audience=profile&&profile.ownerId===liveSession.ownerId&&!liveTask.group&&taskConversationUser(liveTask,profile.ownerId)===repeat.actor
+                    ? await historyPublicationGrant(this.store,profile.id,profile.ownerId,repeat.actor,dialog&&dialog.userId===repeat.actor?dialog.session:undefined):undefined;
+                  if(!protocolRepeatAudienceMatches(repeat,audience))repeat=undefined;
+                }
+                if (state.steer.length) continue modelTurn;
+                const after = liveScope?.boundary;
+                if (!sameProtocolExecution(executionScope,liveScope) ||
+                    recent.hasMore && (recent.messages[0]?.seq || 0) > (after||0) + 1 ||
+                    repairReplaysCall(reply.calls,recent.messages,liveScope,repeat))
+                  throw new ProviderError(PROTOCOL_BLOCKER,0,"protocol_output");
+              }
+            }
             if (lengthRecovery) {
               // Responses previous_response_id would keep the wire-only tail
               // in provider-side context, even though it is not in our history.
@@ -4329,6 +4376,34 @@ export class Engine {
             control.signal.throwIfAborted();
             if (isTokenBudgetTrippedError(e)) throw e;
             if (e.kind === "repetitive") throw e;
+            if (e.kind === "protocol_output") {
+              reply = undefined;
+              this.providers.resetCheckpoints(key);
+              if (state.steer.length) continue modelTurn;
+              if (!protocolGuard || !executionScope || protocolRepairUsed || lengthRecovery || attempt >= 5) throw e;
+              // Commit before the additional POST. An empty/network/length
+              // failure or crash during that POST cannot mint another repair.
+              const spent=await this.store.transaction(async()=>{
+                if(!await tools!.context.retirementUnchanged(historyGeneration))return false;
+                const liveSession=await this.store.session(key);
+                const row=liveSession.taskId?await this.store.employeeTask(liveSession.taskId):undefined;
+                const liveScope=protocolExecution(liveSession,row?.employee===liveSession.employeeId?row?.task:undefined,historyGeneration);
+                if(!sameProtocolExecution(executionScope,liveScope))return false;
+                const previous=await this.store.object<ProtocolExecution>(PROTOCOL_REPAIR_BUDGET_KIND,key);
+                if(sameProtocolGoal(previous,liveScope))return false;
+                await this.store.save(PROTOCOL_REPAIR_BUDGET_KIND,key,liveScope);
+                return true;
+              });
+              control.signal.throwIfAborted();
+              if(!spent)throw e;
+              protocolRetried = protocolRepairUsed = true;
+              if(state.steer.length)continue modelTurn;
+              retryLatencyMs += Math.max(0, Date.now() - attemptStartAt);
+              emit("retry", { attempt: attempt + 1, kind: "protocol_output", reason: "模型输出未形成正式调用，正在原会话纠正一次；本次未执行。" });
+              continue;
+            }
+            // A repair is a single generation, not a second independent retry stack.
+            if (protocolRetried || protocolResume) throw e;
             if (lengthRecovery && state.steer.length) { this.providers.resetCheckpoints(key); continue modelTurn; }
             if (e instanceof ProviderError && e.kind === "length" && lengthRecoveryEligible && !lengthRetryUsed && attempt < 5) {
               if (state.steer.length) { this.providers.resetCheckpoints(key); continue modelTurn; }
@@ -4568,7 +4643,7 @@ export class Engine {
           if (await refreshDm()) continue;
           throw Error("任务上下文已清理，本轮未执行工具，请重新发送");
         }
-        if (lengthRecovery && state.steer.length) {
+        if ((lengthRecovery || protocolRetried || protocolResume) && state.steer.length) {
           this.providers.resetCheckpoints(key);
           continue modelTurn;
         }
@@ -4680,7 +4755,7 @@ export class Engine {
             ...(safeFinishReason ? { finishReason: safeFinishReason } : {}),
             ...(replyDiagnostics ? { diagnostics: replyDiagnostics } : {}),
             agentPhase: state.phase,
-            ...(reply.calls?.length ? { toolScene: session!.scene } : {}),
+            ...(reply.calls?.length ? { toolScene: session!.scene, protocolExecution: executionScope } : { protocolExecution: undefined }),
             ...(dmReplyToSeq ? { replyToSeq: dmReplyToSeq } : {}),
             ...(dmTopicTaskId ? { topicTaskId: dmTopicTaskId } : {}),
           });
@@ -5378,7 +5453,7 @@ export class Engine {
       const ownerIsAdmin = !session?.ownerId || (await this.isAdminUser(session.ownerId));
       const isOpaqueSystemError =
         !ownerIsAdmin &&
-        !isTokenBudgetTrippedError(raw) &&
+        !isTokenBudgetTrippedError(raw) && (raw as any).kind !== "protocol_output" &&
         ((raw as any).providerScope === "system" ||
           (raw instanceof ProviderError && raw.providerScope !== "user"));
       if (isOpaqueSystemError) {
@@ -6587,6 +6662,8 @@ export class Engine {
         commandReceipt: { ...o.shellEvidence, ...(Number.isSafeInteger(value?.jobId) && {job:value.jobId, identity:SERVER_BOOT_ID+":"+value.jobId}),
           ...(value?.running===true && {running:true as const}), ...(!value?.killed && Number.isInteger(value?.exitCode) && {exit:value.exitCode}) }
       }),
+      ...((session?.taskId || session?.phaseRole) && call.name === "bash" && !o.error && !o.codingGate && !o.historicalRead &&
+          !o.value?.running && !o.value?.killed && Number.isSafeInteger(o.value?.exitCode) && { protocolCommandExit:o.value.exitCode }),
       ...(o.codingGate && { codingGate: true }),
       ...(o.codingAdvice && { codingAdvice: planArchive ? {...o.codingAdvice, planArchive} : o.codingAdvice }),
       ...(o.historicalRead && { historicalRead: true as const }),

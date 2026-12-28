@@ -1,4 +1,5 @@
 import { advancedSince, clearTurnNudges, LEGACY_ACCEPT, reportRollback, resetFaultStreak, REVIEW_EXISTING, simulatedCall } from "./task-turn-recovery";
+import { explicitLastCommandRepeat, repeatGrant, type ProtocolRepeatGrant } from "./assistant-output-protocol";
 import {checkRoute,commitRoute,type RouteBinding} from "./dm-route-manifest";
 import {quoteTaskInstructions,type QuoteBinding} from "./dm-quote-route";
 import {mixedInstructions,type NamedBinding} from "./dm-mixed-route";
@@ -20,7 +21,7 @@ import {
   beijingTimestamp,
   beijingDateTime,
 } from "../../shared/time";
-import { canUseHistoryDialog, routeSharedNotice, getShare, taskDialogSource, BOT_ARCHIVE, taskCreator, taskConversationUser, configuredBotTag, dropBotTag } from "./bot-sharing";
+import { canUseHistoryDialog, routeSharedNotice, getShare, taskDialogSource, historyPublicationGrant, BOT_ARCHIVE, taskCreator, taskConversationUser, configuredBotTag, dropBotTag } from "./bot-sharing";
 import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, isAvatarPreset, pixelAvatarPreset, resolvePixelAvatar } from "../../shared/employee-avatars";
 import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
@@ -460,6 +461,8 @@ export type Task = Obj & TaskChainFields & {
   /** True once the task has ever undergone recovery; prevents fresh-task shortcut even after the active recovery cycle clears. */
   hadRecovery?: boolean;
   simulatedCallNudges?: number;
+  /** Exact, authenticated one-repeat grant for the last confirmed command. */
+  protocolRepeat?: ProtocolRepeatGrant;
   bodyNudges?: number;
   closeoutDraft?: { session: string; revision: number; seq: number };
   /** Revision baseline at the start of the current recurring cycle so prior-cycle supplements do not block planOptional on fresh cycles. */
@@ -3539,6 +3542,8 @@ export class Employee {
     delete recovery.waitClient;
     delete recovery.exhausted;
     delete recovery.outputLength;
+    // The protocol repair budget survives ordinary provider/network faults.
+    // Only actual new work or a different authorized revision clears it.
     recovery.kind = kind;
     recovery.lastAt = now;
     recovery.reason = clip(String(reason), 2000);
@@ -8838,12 +8843,27 @@ export class Employee {
               target.supplementPending = true;
               clearTurnNudges(target);
               target.revision = (target.revision || 0) + 1;
+              delete target.protocolRepeat;
               delete target.hostAcceptance;
               if(audit?.source==="model_chat"&&audit.requirementSource&&audit.actorId&&s.ownerId&&!owner.token&&a.action!=="annotate")
                 await bindRequirementAttachmentInput(this.store,target,this.employeeId,s.ownerId,audit.actorId,audit.requirementSource);
               if((audit?.source==="ui_control"||audit?.source==="model_chat"&&audit.canStopReview&&a.text===rawText)&&audit.actorId&&s.ownerId&&!owner.token&&a.action!=="annotate"){
                 const captured=await captureTaskRequirementInput(this.store,target,{employeeId:this.employeeId,ownerId:s.ownerId,actorId:audit.actorId,text,kind:"supplement",timeline:audit.source==="ui_control"?{control:true}:audit.requirementSource?{source:audit.requirementSource}:undefined});
-                if(captured)await indexMatterClarification(this.store,this.employeeId,s.ownerId,target,captured);
+                if(captured){
+                  await indexMatterClarification(this.store,this.employeeId,s.ownerId,target,captured);
+                  // Only the host-verified human instruction can authorize
+                  // one reissue. An unrelated supplement/new revision does not.
+                  if(target.workSession && explicitLastCommandRepeat(captured.text) && !target.group && taskConversationUser(target,s.ownerId)===captured.actor) {
+                    const dialog=await taskDialogSource(this.store,{id:this.employeeId,ownerId:s.ownerId,chatSession:s.chatSession},target);
+                    const audience=await historyPublicationGrant(this.store,this.employeeId,s.ownerId,captured.actor,dialog?.userId===captured.actor?dialog.session:undefined);
+                    if(audience){
+                      const work=await this.store.session(target.workSession);
+                      const recent=await this.store.messagePage(work.id,{limit:513});
+                      const generation=(await retiredContext(this.store,work.id))?.generation;
+                      target.protocolRepeat=repeatGrant(target,work,recent.messages,captured.actor,captured.text,generation,audience);
+                    }
+                  }
+                }
               }
               if (!cancelledPartialApproval && wantsSettle(target)) target.settlePreferred = true;
               target.lastSupplementSource = supplementSource;
@@ -12409,8 +12429,14 @@ export class Employee {
                     // do not grant another proactive length retry on resume.
                     const outputLength = error?.status === 0 && (error?.kind === "length" || error?.kind === "length_recovery");
                     if (outputLength) t.recovery.outputLength = true;
+                    const protocolOutput = error?.kind === "protocol_output";
+                    if (protocolOutput) {
+                      t.recovery.protocolOutput = true;
+                      t.recovery.protocolRevision = t.revision || 0;
+                      t.recovery.protocolCycle = t.cycleBoundarySeq || 0;
+                    }
                     const failText = String(result || t.result || "");
-                    if (!outputLength && !TRANSPORT_FAILURE_RE.test(failText)) {
+                    if (!outputLength && !protocolOutput && !TRANSPORT_FAILURE_RE.test(failText)) {
                       const failAt = Date.now();
                       const penalized = penalizeRecalledMemories(
                         s.memories as MemoryRecord[],
@@ -12480,6 +12506,7 @@ export class Employee {
                       lastReply?.seq && authored(lastReply) && await this.holdTurnDecision(s, t, lastReply.seq, result)) {
                     result = t.waiting!;
                   } else if (!computer && simulatedCall(lastReply)) {
+                    result = "模型未发出正式工具调用，未执行其中的操作。";
                     if ((t.simulatedCallNudges || 0) < 2) {
                       t.simulatedCallNudges = (t.simulatedCallNudges || 0) + 1;
                       t.status = "queued";
@@ -12695,7 +12722,9 @@ export class Employee {
       if (task && taskTabsFinished(task.status)) this.runtime.taskFinished?.(task.id);
       // The parked task has an exact submit receipt and creator-only draft
       // card; a second assistant pause turn would break the recoverable pair.
-      if (startedRun && session && task && !task.pendingDeliveryReview) {
+      if (startedRun && session && task && !task.pendingDeliveryReview &&
+          !(error?.kind === "protocol_output" && task.status === "recovering") &&
+          !(task.status === "queued" && simulatedCall(lastReply))) {
         const conclusion = task.status === "done"
           ? deliveryConclusion(task)
           : task.status === "stopped" ? (result || task.result || "用户停止：续做前核对外部操作，不要重放。")

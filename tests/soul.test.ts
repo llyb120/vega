@@ -451,10 +451,11 @@ test("a DM reaction survives history exactly once without entering later model c
       baseline: PERSONALITIES.sunshine.baseline, mood: { valence: 8, arousal: 7, updatedAt: Date.now() } });
     let answer = "能帮上忙就好。";
     let calls = 0;
-    engine.providers.chat = async (_model, _system, rows, ...args) => {
+    engine.providers.chat = async (_model, _system, rows, _tools, _signal, _emit, _session, _cacheKey,
+      _deferToolErrors, _usageScope, _scene, _historyOptions, _calibration, ephemeralTail) => {
       calls++;
       assert(!rows.some(row => row.sticker || row.text?.includes("[[rx:")));
-      const key = args.at(-1)?.toString().match(/\[\[rx:([a-f0-9]{10}):/)?.[1];
+      const key = ephemeralTail?.match(/\[\[rx:([a-f0-9]{10}):/)?.[1];
       const kind = answer.startsWith("能") ? "thanks" : answer.startsWith("晚") ? "cozy" : answer.startsWith("耶") ? "cheer" : undefined;
       if (kind) assert(key, "ordinary DM should offer a scoped proposal");
 
