@@ -80,7 +80,7 @@ test("personal and system model settings: refresh, pin, reset and save the exact
         for(const personal of [false,true]){
           check(window.innerWidth === Number(new URL(location.href).searchParams.get('width')), 'unexpected viewport: '+innerWidth);
           const key='Vendor/Flash-latest';
-          let stored={model:'x/'+key+'/variant/high',provider:{x:{name:'X',preset:'openai-compatible',api:'openai-completions',options:{baseURL:'https://example.invalid/v1'},models:{[key]:{name:'Legacy label',contextSource:'catalog',reasoningEfforts:['low'],variants:{high:{reasoningEffort:'high'}},limit:{output:4200}}}}}};
+          let stored={model:'x/'+key+'/variant/high',provider:{x:{name:'X',preset:'openai-compatible',api:'openai-completions',options:{baseURL:'https://example.invalid/v1'},models:{[key]:{name:'Legacy label',contextSource:'catalog',channelLimits:{context:1048000},providerContextCap:1048000,reasoningEfforts:['low'],variants:{high:{reasoningEffort:'high'}},limit:{output:4200}}}}}};
           stored.provider.y={...JSON.parse(JSON.stringify(stored.provider.x)),name:'Y',models:{[key]:{name:'Y-only label',nameSource:'manual',limit:{context:71000,output:7777},contextSource:'manual',outputSource:'manual'}}};
           const state=ref(stored);
           const put=async(config)=> (await fetch('/fixture/save',{method:'POST',body:JSON.stringify({personal,config})})).json();
@@ -112,7 +112,10 @@ test("personal and system model settings: refresh, pin, reset and save the exact
           const write=async(value)=>{const input=sel('.model-display-name input');input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));await nextTick()};
           const pname=()=>[...document.querySelectorAll('label')].find(x=>x.textContent.trim()==='名称').querySelector('input');
           const providerName=pname();providerName.value='Unsaved provider edit';providerName.dispatchEvent(new Event('input',{bubbles:true}));await nextTick();
+          await open();
+          check([...document.querySelectorAll('.context-preview')].some(e=>e.textContent.includes('1,048,000 tokens（端点上限）')&&e.textContent.includes('无 models.dev 目录值')),'unknown catalog must show actual endpoint fallback provenance');
           await refresh();await open();check(name()===current&&sel('.model-display-name').textContent.includes('自动跟随目录'),'historical label must auto refresh');
+          check([...document.querySelectorAll('.context-preview')].some(e=>e.textContent.includes('tokens（模型目录）')&&e.textContent.includes('接口上限：1,048,000')),'known directory remains the source, channel remains a separate ceiling');
           check(sel('.model-name small').textContent===key,'model ID');
           check(refreshResult.nameRefresh==='saved'&&refreshResult.updatedNames===1&&stored.provider.x.models[key].name===current&&saves===0,'refresh did not persist directly');
           check(stored.provider.x.models[key].limit.context>100000&&stored.provider.x.models[key].providerOutputCap===32000&&stored.provider.x.models[key].limit.output===4200,'expected saved auto context, legacy output and observed hard ceiling');

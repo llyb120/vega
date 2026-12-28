@@ -153,3 +153,57 @@ test("each positive provider field refreshes without erasing the other previousl
     }
   } finally {server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));await store.close();}
 });
+
+test("real local OpenDesign-compatible discovery, refreshed canonical Kimi capacity, independent manual fields and effective wire caps", async()=>{
+ const store=await Store.open(":memory:"),id="kimi-k3.2-flash",key="moonshotai/"+id;
+ let labAvailable=false,cap=96000,metaForce=0;
+ const paths:string[]=[];
+ const server=createServer((q,r)=>{
+  paths.push(q.url||"");r.setHeader("Content-Type","application/json");
+  if(q.url?.startsWith("/v1/models"))r.end(JSON.stringify({data:[{id,owned_by:"moonshotai-cn",context_length:1048000,max_completion_tokens:cap}]}));
+  else{r.statusCode=404;r.end("{}");}
+ });
+ try{
+  await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));const addr=server.address();assert(addr&&typeof addr==="object");
+  const baseURL="http://127.0.0.1:"+addr.port+"/v1";
+  const provider={name:"Synthetic gateway",preset:"opendesign",api:"openai-completions",options:{baseURL,apiKey:"synthetic-local-only"},models:{[id]:{name:"Kimi",contextSource:"catalog",outputSource:"catalog"}}};
+  const config={model:"p/"+id,provider:{p:provider}};await store.put("config",config);
+  const catalog=new Catalog(store,{} as any);
+  catalog.modelMetadata=async(refresh=false,force=false)=>{
+   if(refresh&&force)metaForce++;
+   return {at:Date.now(),data:{opendesign:{api:baseURL,models:{}}},providerComplete:true,labComplete:true,labs:labAvailable?{[key]:{id:key,limit:{context:1048576,output:1048576}}}:{}};
+  };
+  const read=async()=>await store.get<any>("config",{});
+  const checkRuntime=async(current:any,ctx:number,out:number)=>{
+   const listing=(await catalog.list(current)).find(x=>x.id===current.model);assert(listing);
+   assert.equal(listing.context,ctx);assert.equal(listing.output,out);
+   const model=await catalog.resolve(current);
+   assert.equal(model.contextWindow,ctx);assert.equal(model.maxOutputTokens,out);
+   const wire=await bodyFor(model,"synthetic",[{role:"user",text:"synthetic no model request"}],[]);
+   assert.equal(wire.body.max_tokens,out,"actual request body construction agrees with displayed effective cap");
+  };
+  await discoverAndRefreshProviderNames(store,catalog,"p",provider,config as any);
+  const unknown=await read(),unknownRow=unknown.provider.p.models[id];
+  assert.deepEqual(unknownRow.directoryLimits,{});assert.equal(unknownRow.limit,undefined);
+  assert.equal(unknownRow.providerContextCap,1048000);assert.equal(unknownRow.providerOutputCap,96000);
+  await checkRuntime(unknown,1048000,96000);
+  // A later explicit Get Models sees refreshed public metadata. Actual
+  // transport maxima remain 1,048,000 / 32,000, distinct from the lab spec.
+  labAvailable=true;cap=32000;
+  await discoverAndRefreshProviderNames(store,catalog,"p",unknown.provider.p,unknown);
+  const automatic=await read(),row=automatic.provider.p.models[id];
+  assert.deepEqual(row.directoryLimits,{kind:"model",reference:key,context:1048576,output:1048576});
+  assert.deepEqual(row.limit,{context:1048576,output:1048576});
+  assert.equal(row.contextSource,"catalog");assert.equal(row.outputSource,"catalog");
+  await checkRuntime(automatic,1048000,32000);
+  row.limit.output=12000;row.outputSource="manual";await store.put("config",automatic);
+  await discoverAndRefreshProviderNames(store,catalog,"p",automatic.provider.p,automatic);
+  const manual=await read(),pinned=manual.provider.p.models[id];
+  assert.equal(pinned.limit.context,1048576);assert.equal(pinned.contextSource,"catalog");
+  assert.equal(pinned.limit.output,12000);assert.equal(pinned.outputSource,"manual");
+  assert.equal(pinned.directoryLimits.output,1048576);
+  await checkRuntime(manual,1048000,12000);
+  assert(metaForce>=3,"Get Models must force public metadata refresh");
+  assert(paths.length>=3&&paths.every(p=>p.startsWith("/v1/models")),"only synthetic model catalog reads; never a model completion request");
+ }finally{server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));await store.close();}
+});

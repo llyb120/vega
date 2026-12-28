@@ -684,7 +684,7 @@ function moveContextRule(index, delta) {
 function contextPreview(key, model) {
   try {
     const value = modelContext({ contextRules: serializeContextRules(contextRules.value) }, key, model);
-    const source = value.source === "manual" ? (model.contextSource === "manual" ? "手动设置" : "旧配置") : value.source === "rule" ? `规则：${value.keyword}` : "模型目录／默认";
+    const source = value.source === "manual" ? (model.contextSource === "manual" ? "手动设置" : "旧配置") : value.source === "rule" ? `规则：${value.keyword}` : value.source === "catalog" ? "模型目录" : value.source === "endpoint" ? "端点上限" : "默认值";
     return `${value.context.toLocaleString()} tokens（${source}）`;
   } catch { return "请先完成上下文规则"; }
 }
@@ -1000,7 +1000,7 @@ onBeforeUnmount(() => {
           </div>
           <section class="context-rules" aria-label="模型上下文规则">
             <h4>模型上下文规则</h4>
-            <p class="hint">模型 ID 或显示名称包含关键词时生效，不分大小写，从上到下第一条命中生效。手动上下文优先于规则，规则优先于模型目录／默认值。仅影响当前服务商的 Vega 上下文预算，不改变服务端上限。</p>
+            <p class="hint">模型 ID 或显示名称包含关键词时生效，不分大小写，从上到下第一条命中生效。手动上下文优先于规则，规则优先于模型目录／端点上限／默认值。仅影响当前服务商的 Vega 上下文预算，不改变服务端上限。</p>
             <div v-for="(rule, index) in contextRules" :key="index" class="context-rule">
               <label>模型 ID 或名称包含<input v-model="rule.keyword" :aria-label="`上下文规则 ${index + 1} 关键词`" placeholder="如 haiku" /></label>
               <label>上下文窗口<input v-model="rule.context" :aria-label="`上下文规则 ${index + 1} 窗口`" placeholder="如 100k 或 100000" :aria-invalid="!!rule.context && (!parseContextTokens(rule.context) || parseContextTokens(rule.context) < 1024)" /></label>

@@ -429,7 +429,7 @@ function catalogLookup(catalog: Obj | undefined) {
 // models.json indexes lab specifications, independently from provider rows in api.json.
 // Bare slugs may name an original only when unique, with no stripping of dates, variants or routes.
 const labIndices = new WeakMap<Obj, Map<string, string | null>>();
-function labCapacity(labs: Obj | undefined, candidate: string): DirectoryLimits | undefined {
+function exactLabIdentity(labs: Obj | undefined, candidate: string): string | null | undefined {
   if (!labs || !candidate) return;
   let index = labIndices.get(labs);
   if (!index) {
@@ -443,8 +443,30 @@ function labCapacity(labs: Obj | undefined, candidate: string): DirectoryLimits 
     }
     labIndices.set(labs,index);
   }
-  const key = Object.hasOwn(labs,candidate) && labs[candidate]?.id === candidate ? candidate : index.get(candidate.toLowerCase());
-  if (!key) return;
+  return Object.hasOwn(labs,candidate) && labs[candidate]?.id === candidate ? candidate : index.get(candidate.toLowerCase());
+}
+/** An exact identity always wins (including an identity with unknown limits).
+ * A recognized vendor alias is considered only after an exact miss. Never
+ * strip model suffixes, search another vendor, or select the first of several
+ * candidate lab identities. */
+function labIdentity(labs: Obj | undefined, candidate: string): string | null | undefined {
+  const exact = exactLabIdentity(labs,candidate);
+  if (exact !== undefined) return exact;
+  const sep = candidate.indexOf("/");
+  if (sep <= 0) return;
+  const prefix = candidate.slice(0,sep).toLowerCase(), model = candidate.slice(sep+1);
+  if (!model || !Object.hasOwn(AUTHOR_PROVIDER_ALIASES,prefix)) return;
+  const hits = new Set<string>();
+  for (const alias of AUTHOR_PROVIDER_ALIASES[prefix]) {
+    const key = exactLabIdentity(labs,alias+"/"+model);
+    if (key === null) return null;
+    if (key) hits.add(key);
+  }
+  return hits.size === 1 ? hits.values().next().value : hits.size > 1 ? null : undefined;
+}
+function labCapacity(labs: Obj | undefined, candidate: string): DirectoryLimits | undefined {
+  const key = labIdentity(labs,candidate);
+  if (!labs || !key) return;
   const cap = labs[key].limit, context = outputTokens(cap?.context), output = outputTokens(cap?.output);
   if (context || output) return { kind: "model", reference: key, ...(context ? {context}:{}), ...(output ? {output}:{}) };
 }
@@ -464,11 +486,19 @@ export function directoryCapacity(known: Obj, preset: string, id: string, entry:
   const providerLimits: DirectoryLimits = { kind: "provider", reference: [preset, ownKey].filter(Boolean).join("/"),
     ...(ownContext ? { context: ownContext } : {}), ...(ownOutput ? { output: ownOutput } : {}) };
   if (ownContext && ownOutput) return providerLimits;
-  const canonical = String(own?.canonical_model_id || entry.canonical_model_id || id);
+  const ownCanonical = presentModelName(own?.canonical_model_id)?.trim();
+  const liveCanonical = presentModelName(entry.canonical_model_id)?.trim();
+  const canonical = ownCanonical || liveCanonical || id;
   const sep = canonical.indexOf("/");
-  const owner = sep > 0 ? canonical.slice(0, sep).toLowerCase() : String(entry.owned_by || "").toLowerCase();
-  const key = sep > 0 ? canonical.slice(sep+1) : canonical;
-  const lab = labCapacity(labs, sep < 0 && Object.hasOwn(AUTHOR_PROVIDER_ALIASES, owner) ? AUTHOR_PROVIDER_ALIASES[owner][0]+"/"+key : canonical);
+  // owned_by may be a reseller/display label. A known vendor narrows a bare
+  // slug to that vendor, without choosing a region alias arbitrarily. Unknown
+  // labels do not authorize cross-vendor substitution: only unique bare IDs do.
+  const owner = String(entry.owned_by || "").trim().toLowerCase();
+  const candidate = sep < 0 && Object.hasOwn(AUTHOR_PROVIDER_ALIASES,owner) ? owner+"/"+canonical : canonical;
+  const ownIdentity = ownCanonical && labIdentity(labs,ownCanonical);
+  const explicitConflict = !!(ownCanonical && liveCanonical && ownCanonical.toLowerCase() !== liveCanonical.toLowerCase() &&
+    (!ownIdentity || ownIdentity !== labIdentity(labs,liveCanonical)));
+  const lab = explicitConflict ? undefined : labCapacity(labs,candidate);
   if (ownContext || ownOutput) {
     // A positive provider field takes precedence. If the independently identified
     // canonical lab publishes the other field, show that value with its own origin;
@@ -480,13 +510,13 @@ export function directoryCapacity(known: Obj, preset: string, id: string, entry:
         providerLimits.fieldSources = { ...providerLimits.fieldSources, [field]: origin };
       }
     }
-    if (labs === undefined && (!providerLimits.context || !providerLimits.output)) providerLimits.partial = true;
+    if (labs === undefined && !explicitConflict && (!providerLimits.context || !providerLimits.output)) providerLimits.partial = true;
     return providerLimits;
   }
   if (lab) return lab;
   // A different provider's channel limits are never a substitute for the model's lab record.
   // Without a readable lab directory, a miss is unknown, not a definitive deletion.
-  return labs !== undefined ? {} : undefined;
+  return labs !== undefined || explicitConflict ? {} : undefined;
 }
 
 export function convertCatalog(

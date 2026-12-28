@@ -200,3 +200,56 @@ test("exact lab vs channel vs unknown SKU; two relays, fixed date, partial metad
   assert.equal(noLab.providerOutputCap,32000);
   assert.equal(noLab.directoryLimits,undefined,"unavailable lab dataset is not an authoritative miss");
 });
+
+test("Kimi exact bare and qualified lab identities use only an unambiguous canonical vendor alias", () => {
+  // Public models.dev canonical row (2026-12-28); gateway owner values below
+  // are synthetic alias cases, NOT claims about OpenDesign's authenticated response.
+  const id="kimi-k3.2-flash", key="moonshotai/"+id;
+  const labs={ [key]:{id:key,limit:{context:1048576,output:1048576}} };
+  const cap={context_length:1048000,max_completion_tokens:32000};
+  for(const [sku,owned_by] of [[id,undefined],[id,"Moonshot AI"],[id,"moonshotai-cn"],[id,"moonshot"],[key,undefined],["moonshot/"+id,undefined],["moonshotai-cn/"+id,undefined]]){
+    const row=convertCatalog({data:[{id:sku,owned_by,...cap}]},undefined,{},"opendesign","openai-completions",labs)[sku!];
+    assert.deepEqual(row.directoryLimits,{kind:"model",reference:key,context:1048576,output:1048576},String(sku)+" owner="+owned_by);
+    assert.equal(row.providerContextCap,1048000);
+    assert.equal(row.providerOutputCap,32000);
+  }
+});
+
+test("conflicting canonical vendor identities and genuinely different model variants stay unknown", () => {
+  const id="kimi-k3.2-flash", key="moonshotai/"+id, alternate="moonshotai-cn/"+id, other="otherlab/"+id;
+  const primary={id:key,limit:{context:1048576,output:1048576}};
+  const labs={ [key]:primary,[alternate]:{id:alternate,limit:{context:500000,output:64000}},[other]:{id:other,limit:{context:400000,output:8000}} };
+  for(const entry of [{id,owned_by:"gateway"},{id,owned_by:"moonshot"},{id,owned_by:"openai"},{id:id+"-fast",owned_by:"moonshotai"},{id:"unrelated/"+id}]){
+    const row=convertCatalog({data:[{...entry,context_length:1048000,max_completion_tokens:32000}]},undefined,{},"opendesign","openai-completions",labs)[entry.id];
+    assert.deepEqual(row.directoryLimits,{},JSON.stringify(entry));
+    assert.equal(row.limit,undefined);
+  }
+  // A real exact qualified vendor ID wins; a known partial provider row
+  // keeps its own positive field but must not guess its conflicting lab field.
+  const exact=convertCatalog({data:[{id:key}]},undefined,{},"opendesign","openai-completions",labs)[key];
+  assert.equal(exact.directoryLimits.reference,key);
+  const provider={opendesign:{models:{[id]:{canonical_model_id:key,limit:{context:900000}}}}};
+  const conflict=convertCatalog({data:[{id,canonical_model_id:other,max_completion_tokens:32000}]},undefined,provider,"opendesign","openai-completions",labs)[id];
+  assert.equal(conflict.limit.context,900000);
+  assert.equal(conflict.limit.output,undefined,"two conflicting explicit canonical mappings cannot supply the missing field");
+});
+
+test("explicit endpoint maxima fill only unknown effective token limits before legacy defaults", async () => {
+  const {modelOutput}=await import("../shared/output-limit");
+  const id="kimi-k3.2-flash", entry={id,context_length:1048000,max_completion_tokens:96000};
+  const unknown=convertCatalog({data:[entry]},undefined,{},"opendesign","openai-completions",{})[id];
+  assert.deepEqual(unknown.directoryLimits,{}); assert.equal(unknown.limit,undefined);
+  assert.deepEqual(modelContext({},id,unknown),{context:1048000,source:"endpoint",keyword:undefined},"known endpoint context when the directory cannot identify the lab");
+  assert.equal(modelOutput(unknown),96000,"known endpoint output when the directory cannot identify the lab");
+  const partialContext=convertCatalog({data:[entry]},undefined,{},"opendesign","openai-completions",{["moonshotai/"+id]:{id:"moonshotai/"+id,limit:{context:800000}}})[id];
+  assert.deepEqual(modelContext({},id,partialContext),{context:800000,source:"catalog",keyword:undefined});
+  assert.deepEqual(modelContext({},id,{...partialContext,providerContextCap:400000}),{context:400000,source:"catalog",keyword:undefined},"a channel constrains a known directory value, not its provenance");
+  assert.equal(modelOutput(partialContext),96000);
+  const exact=convertCatalog({data:[entry]},undefined,{},"opendesign","openai-completions",{["moonshotai/"+id]:{id:"moonshotai/"+id,limit:{output:64000}}})[id];
+  assert.equal(modelContext({},id,exact).context,1048000);assert.equal(modelOutput(exact),64000);
+  const manual={...unknown,limit:{context:500000,output:120000},contextSource:"manual",outputSource:"manual"};
+  assert.deepEqual(modelContext({contextRules:[{keyword:"kimi",context:100000}]},id,manual),{context:500000,source:"manual",keyword:undefined});
+  assert.equal(modelOutput(manual),96000,"manual cannot exceed explicit endpoint ceiling");
+  assert.deepEqual(modelContext({contextRules:[{keyword:"kimi",context:300000}]},id,unknown),{context:300000,source:"rule",keyword:"kimi"});
+  assert.deepEqual(modelContext({},id,{}),{context:200000,source:"default",keyword:undefined});assert.equal(modelOutput({}),32000);
+});
