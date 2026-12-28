@@ -4,20 +4,24 @@ import { createHash } from "node:crypto";
 import { RETIRED_TASK_HISTORY } from "./retired-task-history";
 import type {Store} from "./store";
 import type {Task} from "./employee";
-import {currentRsiPlan} from "./rsi";
-import {ensureTaskMatter,registeredMatter,memberKey,scopeKey,type MatterRecord,type MatterMember} from "./matters";
+import {currentRsiPlan,type Rsi} from "./rsi";
+import {currentMatterReply,ensureTaskMatter,registeredMatter,memberKey,scopeKey,type MatterRecord,type MatterMember} from "./matters";
 
 export const RSI_MATTER_GRANT="rsi-matter-grant";
 export const RSI_MATTER_WORK="rsi-matter-work";
 export async function hasRsiMatterEdge(store:Store,task:string){return !!await store.one("SELECT id FROM objects WHERE kind IN (?,?) AND id=? LIMIT 1",RSI_MATTER_GRANT,RSI_MATTER_WORK,task);}
 type Edge={employee:string;owner:string;task:string;matter:string;member:string;binding:string;scope:string};
-export type RsiMatterGrant=Edge&{source:"chat"|"principles";plan:string;authority:string};
+export type RsiMatterGrant=Edge&{source:"chat"|"principles";plan:string;authority:string;handoff?:Omit<NonNullable<Rsi["handoff"]>,"releasedVersion">};
 export type RsiMatterWork=Edge&{plan:string;grantBinding:string;authority:string};
 const source=(t:Task)=>t.rsi?.source;
 const authority=(plan:Task)=>createHash("sha256").update(JSON.stringify([source(plan),plan.text,plan.chatSource?.session??null,plan.chatSource?.seq??null])).digest("hex");
+function matchesOrigin(g:RsiMatterGrant,t:Task){
+ const a=g.handoff,b=t.rsi?.handoff;
+ return !a&&!b||!!a&&!!b&&a.anchorTaskId===b.anchorTaskId&&a.matterId===b.matterId&&a.proof===b.proof&&a.session===b.session&&a.sourceSeq===b.sourceSeq;
+}
 const owned=(employee:string,owner:string,t:Task)=>!!owner&&t.employeeId===employee&&t.creatorId===owner&&t.owner?.token===owner&&!t.group&&t.execution?.ownerId===owner;
 export function validRsiGrant(g:RsiMatterGrant|undefined,record:MatterRecord|undefined,m:MatterMember|undefined,t:Task,employee:string,owner:string) {
- return !!g&&!!record&&!!m&&owned(employee,owner,t)&&t.rsi?.kind==="plan"&&t.rsi.planId===t.id&&g.plan===t.id&&g.source===source(t)&&g.authority===authority(t)&&
+ return !!g&&!!record&&!!m&&owned(employee,owner,t)&&t.rsi?.kind==="plan"&&t.rsi.planId===t.id&&g.plan===t.id&&matchesOrigin(g,t)&&g.source===source(t)&&g.authority===authority(t)&&
    g.employee===employee&&g.owner===owner&&g.task===t.id&&g.matter===record.id&&record.rootTaskId===t.id&&t.matterId===record.id&&
    record.scope.ownerId===owner&&record.scope.actorId===owner&&record.scope.employeeId===employee&&record.scope.kind!=="group"&&
    g.scope===scopeKey(record.scope)&&g.member===memberKey(t)&&g.binding===m.binding&&!!g.binding&&m.taskId===t.id&&m.scopeKey===g.scope&&t.status!=="deleted";
@@ -34,12 +38,20 @@ export async function registerRsiMatterGrant(store:Store,employee:string,owner:s
  if(!owned(employee,owner,plan)||!currentRsiPlan(plan,plan,owner,instruction)||await store.object(RSI_MATTER_GRANT,plan.id))return;
  await ensureTaskMatter(store,employee,owner,plan,true);
  const bound=await member(store,employee,plan,owner);
- if(bound)await store.save(RSI_MATTER_GRANT,plan.id,{...bound.edge,plan:plan.id,source:source(plan),authority:authority(plan)});
+ if(bound)await store.save(RSI_MATTER_GRANT,plan.id,{...bound.edge,plan:plan.id,source:source(plan),authority:authority(plan),...(plan.rsi?.handoff&&{handoff:{anchorTaskId:plan.rsi.handoff.anchorTaskId,matterId:plan.rsi.handoff.matterId,proof:plan.rsi.handoff.proof,session:plan.rsi.handoff.session,sourceSeq:plan.rsi.handoff.sourceSeq}})});
 }
 export async function readRsiMatterGrant(store:Store,employee:string,owner:string,plan:Task){
  if(await store.object(RETIRED_TASK_HISTORY,plan.id))return;
  const bound=await member(store,employee,plan,owner),g=await store.object<RsiMatterGrant>(RSI_MATTER_GRANT,plan.id);
  return bound&&validRsiGrant(g,bound.record,bound.m,plan,employee,owner)?{grant:g!,matter:bound.record}:undefined;
+}
+/** The presentation origin is not an execution authority. Validate the original
+ * owner, DM, target and current member incarnation even for historic reads. */
+export async function rsiPresentationOrigin(store:Store,employee:string,owner:string,g:RsiMatterGrant){
+ const h=g.handoff;
+ if(!h||g.owner!==owner||g.employee!==employee||g.source!=="chat"||!await currentMatterReply(store,employee,owner,owner,h.session,h))return;
+ const target=await store.object<MatterRecord>("matter:"+employee,h.matterId);
+ return target?.id===h.matterId&&target.scope.kind==="dm"&&target.scope.dialogId===h.session&&target.scope.actorId===owner?target:undefined;
 }
 export function validRsiMatterWork(w:RsiMatterWork|undefined,record:MatterRecord|undefined,m:MatterMember|undefined,t:Task,g:RsiMatterGrant) {
  return !!w&&!!record&&!!m&&owned(g.employee,g.owner,t)&&t.rsi?.kind==="work"&&t.rsi.planId===g.plan&&source(t)===g.source&&
@@ -62,5 +74,7 @@ export async function rsiMatterPublication(store:Store,employee:string,owner:str
    !root||root.employeeId!==employee||root.ownerId!==owner||root.taskId!==task.id||root.rsiGrant!==plan.id||root.groupId||root.relayComputer||root.readOnly||root.phaseRole)return;
  const target=await readRsiMatterGrant(store,employee,owner,plan),bound=await member(store,employee,task,owner);
  const work=await store.object<RsiMatterWork>(RSI_MATTER_WORK,task.id);
- return target&&bound&&validRsiMatterWork(work,bound.record,bound.m,task,target.grant)?{...target,member:bound.m,work:work!}:undefined;
+ if(!target||!bound||!validRsiMatterWork(work,bound.record,bound.m,task,target.grant))return;
+ const matter=target.grant.handoff?await rsiPresentationOrigin(store,employee,owner,target.grant):target.matter;
+ return matter?{...target,matter,member:bound.m,work:work!}:undefined;
 }

@@ -13,10 +13,12 @@ import { initialize, createShutdownLifecycle } from "../server/core/application"
 import authMiddleware from "../server/middleware/auth";
 import apiHandler from "../server/routes/api/[...path]";
 import { matterIntentState } from "../web/src/matter-intent-view.js";
+import type {RequestListener} from "node:http";
 
 test("real matter HTTP API paginates current scoped intent, leaves legacy reads unchanged, and rechecks shared/revoked access",async t=>{
   const dir=await mkdtemp(join(tmpdir(),"vega-matter-http-")),app=createApp().use(authMiddleware).use("/api",apiHandler);
-  const server=createServer(toNodeListener(app));await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
+  let browserRequests:RequestListener|undefined;const listener=toNodeListener(app);
+  const server=createServer((req,res)=>browserRequests&&req.url&&!req.url.startsWith("/api/")?browserRequests(req,res):listener(req,res));await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
   const origin="http://127.0.0.1:"+(server.address() as AddressInfo).port, setupToken="fictional-matter-setup-token";
   const env={DB_TYPE:"sqlite",VEGA_DB:join(dir,"test.db"),VEGA_TOKEN:setupToken,VEGA_WORKSPACE_ROOT:dir,VEGA_PUBLIC_URL:origin,VEGA_CLOUD_ISOLATION:"0"};
   const previous=new Map(Object.keys(env).map(k=>[k,process.env[k]]));Object.assign(process.env,env);
@@ -562,6 +564,24 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
       await employee.update(s=>{s.tasks=s.tasks.filter(task=>task.id!==own);});assert.equal((await get(path)).focused,null);
     }finally{headers=ownerHeaders;if(await employee.findTask(own))await employee.update(s=>{s.tasks=s.tasks.filter(task=>task.id!==own);});}
   });
+  await t.test("only the owner's live, original chat grant is an active intent; never internal scan text",async()=>{
+    const actor={source:"ui_control" as const,actorId:owner.id}, dialog=await employee.chat(owner.id),userText="持续校对海岸样例资料目录";
+    const settings=(rsiEnabled:boolean)=>employee.control({action:"settings",rsiEnabled},undefined,true,undefined,actor);
+    let grantId="";
+    try{
+      await settings(true);
+      const request=await store.append(dialog.id,{role:"user",actorId:owner.id,text:userText});
+      grantId=(await employee.startRsi(owner.id,userText,dialog.id,request.seq!)).id;
+      const url=base+"/active-intents";headers=ownerHeaders;
+      const card=(await get(url)).cards.find((c:any)=>c.task===grantId);assert.ok(card,"authorized current human delegation missing");
+      assert.equal(card.title,userText);assert(!card.older&&!card.newer);const exact=url+"?exact="+encodeURIComponent(card.key);
+      assert.equal((await get(exact)).card.title,userText);assert(!JSON.stringify(card).includes("proof"));
+      headers=readHeaders;assert(!(await get(url)).cards.some((c:any)=>c.task===grantId));await get(exact,404);
+      headers=ownerHeaders;await settings(false);assert(!(await get(url)).cards.some((c:any)=>c.task===grantId));await get(exact,404);
+      await settings(true);await employee.control({action:"stop",id:grantId},undefined,true,undefined,actor);
+      assert(!(await get(url)).cards.some((c:any)=>c.task===grantId));await get(exact,404);
+    }finally{headers=ownerHeaders;await settings(false);}
+  });
   await t.test("terminal quality is normalized for owner and read-only; approval/caveat details stay private",async()=>{
     for(const quality of [{deliveryQuality:"partial"},{hadApprovedPartial:true},{caveats:["FIXTURE_PRIVATE_CAVEAT"]},{}]){
       await employee.updateTask(aId,task=>{delete task.deliveryQuality;delete task.hadApprovedPartial;delete task.caveats;
@@ -600,6 +620,121 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
   const privateRow=readable.tasks.find((x:any)=>x.id===bId);
   assert.equal(privateRow.currentIntentVersion,null);assert(!("partial" in privateRow));assert(!("requirementHistory" in privateRow));
   await login("matter-outsider");await get(route(aId),404);await get(route(aId)+"?view=active",404);
+  await t.test("a recurring owner amendment, two published batches, and the original share one visible matter, never grants",async()=>{
+    headers=ownerHeaders;
+    const created=await post("/employees",{name:"原始事项与后续成果测试",cwd:dir}),path="/employees/"+created.id;
+    await post(path+"/sharing",{userId:viewer.id,access:"read"});
+    const bot=await engine.employee.for(created.id),dialog=await bot.chat(owner.id),actor={source:"ui_control" as const,actorId:owner.id};
+    const previousConfig=await store.get<any>("config",{}),previousProvider=engine.providers.chat;
+    const config={...previousConfig,model:"local/m",scenes:{lightweight:["local/m"],coding:["local/m"],computer:["local/m"]},
+      provider:{local:{api:"openai-completions",baseURL:"https://unused.test",models:{m:{limit:{context:128000,output:8192}}}}}};
+    const original="调研 样例观测目录 有哪些可改进的内容",cadence="持续改进 样例观测目录",seen=new Map<string,number>();
+    try {
+      await store.put("config",config);
+      await bot.control({action:"settings",rsiEnabled:true},undefined,true,undefined,actor);
+      engine.providers.chat=async(_m,_p,_h,_tools,_s,_e,sid)=>{
+        const k=sid!,counter=(seen.get(k)||0)+1;seen.set(k,counter);
+        if(k===dialog.id)return counter===1?{role:"assistant",calls:[{id:"dispatch-initial",name:"employee_task_create",arguments:{instructions:original}}]}:{role:"assistant",text:"已接收。"};
+        const session=await store.session(k),task=await bot.findTask(session.taskId!);
+        if(task?.rsi?.kind==="scan")return counter===1?{role:"assistant",calls:["第一批","第二批"].map((x,i)=>({id:"dispatch-"+i,name:"employee_task_create",arguments:{instructions:"验收"+x+"样例成果",dedupeKey:"sample-"+i}}))}:{role:"assistant",text:"本轮检查已经完成。"};
+        if(task?.rsi?.kind==="work"&&counter===1)return {role:"assistant",calls:[{id:"actual-stage",name:"task_progress",arguments:{
+          message:"已整理阶段资料。",plan:[{content:"整理当前资料",status:"completed"}],stepOutput:{step:1,label:"批次资料",text:"这份阶段成果只对主人发布。"}
+        }}]};
+        return {role:"assistant",text:"这批样例结果已整理。",calls:[{id:"complete-"+counter,name:"task_complete",arguments:{summary:task?.rsi?"样例私有结果 "+task.rsi.item:"原来的样例结果。",evidence:"本用例只验证真实调度与结果发布。",deliverableRefs:[]}}]};
+      };
+      const tick=async(now=Date.now())=>{await bot.tick(now);assert(await bot.waitIdle(20000));};
+      await engine.run(dialog.id,{role:"user",actorId:owner.id,text:original});
+      const [first]=(await bot.state()).tasks;assert(first?.matterId);
+      await engine.run(dialog.id,{role:"user",actorId:owner.id,text:cadence});
+      await tick();const plan=(await bot.state()).tasks.find(t=>t.rsi?.kind==="plan")!;assert.equal(plan.rsi?.handoff?.anchorTaskId,first.id);
+      await tick(Math.max(Date.now(),plan.schedule!.dueAt));await tick();await tick();
+      const active=await bot.state(),works=active.tasks.filter(t=>t.rsi?.kind==="work");
+      assert.equal(works.length,2,JSON.stringify(active.tasks.map(t=>[t.status,t.id,t.result])));
+      assert(works.every(t=>t.status==="done"&&t.deliveryVersions?.at(-1)?.id));
+      const catalog=path+"/matters?view=directory", timeline=path+"/tasks/"+first.id+"/matter-feed?lane=timeline";
+      const anchorTag="原始调研标签",planTag="主人持续标签",batchTags=works.map((_,i)=>"私有批次标签 "+(i+1));
+      await post(path+"/tags",{ids:[first.id],tag:anchorTag});
+      await post(path+"/tags",{ids:[plan.id],tag:planTag});
+      for(const [i,w] of works.entries())await post(path+"/tags",{ids:[w.id],tag:batchTags[i]});
+      await bot.updateProfile(p=>{p.experimentalAlignment=true;});
+      const directory=await get(catalog);assert.deepEqual(directory.items.map((x:any)=>x.id),[first.matterId],"grant must not form a second user-facing matter");
+      assert.equal(directory.items[0].tag,anchorTag);
+      for(const w of works){
+        const focused=(await get(catalog+"&from="+w.id)).focused;
+        assert.equal(focused.id,first.matterId);assert.equal(focused.tag,anchorTag,"original matter tag is the anchor's, not a private grant's tag");
+      }
+      const activeIntent=(await get(path+"/active-intents")).cards.find((c:any)=>c.task===plan.id);
+      assert.ok(activeIntent);assert.equal(activeIntent.tag,planTag);assert.equal(activeIntent.matter.id,first.matterId);assert.equal(activeIntent.matter.anchor,first.id);
+      const feed=await get(timeline),reports=feed.cards.filter((c:any)=>c.kind==="report");
+      assert(works.every(w=>reports.some((c:any)=>c.task===w.id)),"both genuinely published batches must appear on the original timeline");
+      assert.equal(reports.find((c:any)=>c.task===first.id)?.tag,anchorTag);
+      const artifacts=await get(path+"/artifact-feed?matter="+first.matterId);
+      assert.equal(artifacts.cards.find((c:any)=>c.task===first.id&&c.kind==="report")?.tag,anchorTag);
+      for(const [i,work] of works.entries()){
+        const hit=artifacts.cards.find((c:any)=>c.task===work.id&&c.kind==="report");assert(hit&&hit.matter.id===first.matterId);
+        assert.equal(hit.tag,batchTags[i]);assert.equal((await get(path+"/artifact-feed?exact="+encodeURIComponent(hit.key))).card.tag,batchTags[i]);
+        const version=work.deliveryVersions!.at(-1)!.id,entry=reports.find((c:any)=>c.task===work.id);
+        assert.equal(entry.tag,batchTags[i]);
+        assert.equal((await get(path+"/tasks/"+work.id+"/delivery-versions/"+version)).id,version);
+        const exact=(await get(timeline+"&exact="+entry.key)).card;
+        assert.equal(exact.version,version);assert.equal(exact.tag,batchTags[i]);
+      }
+      // A shared user may see the ordinary item's public tag but not
+      // infer any private grant or batch tag from these live projections.
+      headers=readHeaders;
+      const sharedDir=await get(catalog),sharedTimeline=await get(timeline),sharedArtifacts=await get(path+"/artifact-feed?matter="+first.matterId),sharedIntents=await get(path+"/active-intents");
+      assert.deepEqual(sharedDir.items.map((x:any)=>[x.id,x.tag]),[[first.matterId,anchorTag]]);
+      assert.equal(sharedTimeline.cards.find((c:any)=>c.task===first.id&&c.kind==="report")?.tag,anchorTag);
+      assert.equal(sharedArtifacts.cards.find((c:any)=>c.task===first.id&&c.kind==="report")?.tag,anchorTag);
+      for(const hidden of [planTag,...batchTags])assert(!JSON.stringify([sharedDir,sharedTimeline,sharedArtifacts,sharedIntents]).includes(hidden));
+      headers=ownerHeaders;
+      const steps=feed.cards.filter((c:any)=>c.kind==="step");assert.equal(steps.length,2);
+      assert.equal((await get(timeline+"&exact="+steps[0].key)).card.detail,"这份阶段成果只对主人发布。");
+      // Combine the actual linked owner grant with the active-first directory.
+      // An independent, newer ordinary completion is a real stored record,
+      // not another fabricated grant or a shadow of the original request.
+      const independentId=(await bot.execute("",{action:"add",kind:"todo",title:"后来完成的独立事项",text:"独立样例终点"})).value.id as string;
+      await tick();
+      const independent=(await bot.findTask(independentId))!;
+      assert(independent.matterId&&independent.matterId!==first.matterId&&independent.status==="done",JSON.stringify(independent));
+      const ownOrder=await get(catalog);
+      assert.deepEqual(ownOrder.items.map((i:any)=>i.id),[first.matterId,independent.matterId]);
+      assert.equal(ownOrder.items[0].activity,"waiting","authorized active linked grant pins the original matter, not its private root");
+      assert.equal(ownOrder.items[0].tag,anchorTag);
+      headers=readHeaders;
+      const shareOrder=await get(catalog);
+      assert.deepEqual(shareOrder.items.map((i:any)=>[i.id,i.activity]),[[independent.matterId,"quiet"],[first.matterId,"quiet"]]);
+      assert.equal(shareOrder.items[1].tag,anchorTag);
+      headers=ownerHeaders;
+      if(process.env.VEGA_TEST_LINKED_MATTER_CHROME==="1"){
+        await bot.updateProfile(p=>{p.experimentalAlignment=true;});
+        for(const u of [owner,viewer])await instance.auth.updateOnboarding(u.id,"skip",(await instance.auth.onboarding(u.id))!.revision);
+        const {verifyLinkedMatterApp}=await import("./linked-matter-browser");
+        await verifyLinkedMatterApp({dir,origin,fixture:{bot:created.id,matter:first.matterId,independentMatter:independent.matterId,original:original,cadence,anchorTag,planTag,batchTags,versions:works.map(x=>x.deliveryVersions!.at(-1)!.id),password},
+          attach:listener=>{browserRequests=listener;}});
+      }
+      // A real scope/incarnation change denies a previously valid exact
+      // result, and can never turn this grant into an ordinary task.
+      const priorPlan=(await bot.findTask(plan.id))!;const h=priorPlan.rsi!.handoff!;const proof=h.proof;
+      try{
+        await bot.updateTask(plan.id,row=>{row.rsi!.handoff!.proof="unbound-owner-proof";});
+        assert(!(await get(timeline)).cards.some((c:any)=>works.some(w=>w.id===c.task)));
+        const old=reports.find((c:any)=>c.task===works[0].id);await get(timeline+"&exact="+old.key,404);
+        assert.equal((await get(catalog+"&from="+works[0].id)).focused,null);
+      }finally{await bot.updateTask(plan.id,row=>{row.rsi!.handoff!.proof=proof;});}
+      await bot.control({action:"stop",id:plan.id},undefined,true,undefined,actor);
+      assert(!(await get(path+"/active-intents")).cards.some((c:any)=>c.task===plan.id));
+      const archived=await get(timeline);assert(works.every(w=>archived.cards.some((c:any)=>c.task===w.id)));
+      const endedOrder=await get(catalog);
+      assert.deepEqual(endedOrder.items.map((i:any)=>[i.id,i.activity]),[[independent.matterId,"quiet"],[first.matterId,"quiet"]]);
+      headers=readHeaders;
+      assert.deepEqual(await get(catalog),shareOrder,"stopping a hidden owner grant must not alter the shared directory/order/summary");
+      assert(!(await get(timeline)).cards.some((c:any)=>works.some(w=>w.id===c.task)));
+      await get(timeline+"&exact="+steps[0].key,404);
+      for(const w of works){const c=reports.find((x:any)=>x.task===w.id);await get(timeline+"&exact="+c.key,404);}
+      assert(!(await get(path+"/artifact-feed?matter="+first.matterId)).cards.some((c:any)=>works.some(w=>w.id===c.task)));
+    } finally {headers=ownerHeaders;engine.providers.chat=previousProvider;await store.put("config",previousConfig);}
+  });
   await t.test("real RSI owner grant timeline uses actual owner publication and refuses shared or old authority",async()=>{
     headers=ownerHeaders;
     const other=await post("/employees",{name:"专用持续委托测试",cwd:dir}),path="/employees/"+other.id;

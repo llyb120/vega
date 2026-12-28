@@ -9,7 +9,7 @@ import {publishedHistory,type DeliveryVersion} from "./delivery-versions";
 import {isFinalDeliveryVersionStatus} from "../../shared/delivery-version-history";
 import {effectiveIntent,intentId,intentDetail} from "./matter-intent-projection";
 import {RETIRED_TASK_HISTORY,deliveryOwnerBinding,retiredContext} from "./retired-task-history";
-import {RSI_MATTER_GRANT,RSI_MATTER_WORK,validRsiGrant,validRsiMatterWork,type RsiMatterGrant,type RsiMatterWork} from "./rsi-matter";
+import {RSI_MATTER_GRANT,RSI_MATTER_WORK,rsiPresentationOrigin,validRsiGrant,validRsiMatterWork,type RsiMatterGrant,type RsiMatterWork} from "./rsi-matter";
 export type ArchiveView={employee:string;owner:string;user:string;mine:boolean;alignment?:boolean;share?:BotShare};
 type Item={id:string;anchor:string;title:string;tag?:string;createdAt?:number;historical?:true};
 type Activity="working"|"waiting"|"queued"|"quiet"|"unknown";
@@ -179,8 +179,15 @@ export class HistoryCatalog {
   }
   for(const id of plans){
    const stored=planTasks.get(id),g=grants.get(id),t=stored?.task,b=bound(t);
-   this.rsiGrants.set(id,g&&stored?.employee===e&&b&&validRsiGrant(g,b.r,b.m,t,e,owner)?
-    {grant:g,item:{id:b.r.id,anchor:t.id,title:cut(b.r.title||title(t)),...taskTagFields(t,this.v.share),...(integer(b.r.createdAt)&&{createdAt:b.r.createdAt})}}:undefined);
+   if(!g||stored?.employee!==e||!b||!validRsiGrant(g,b.r,b.m,t,e,owner)){this.rsiGrants.set(id,undefined);continue;}
+   const r=g.handoff?await rsiPresentationOrigin(this.store,e,owner,g):b.r;
+   if(!r){this.rsiGrants.set(id,undefined);continue;}
+   // A linked grant displays the authorized original matter, so its matter
+   // tag must come from that same anchor (not a later private grant/work).
+   const anchorId=r.anchorTaskId||r.rootTaskId;
+   const anchor=g.handoff?await this.task(anchorId):t;
+   if(!anchor||anchor.matterId!==r.id){this.rsiGrants.set(id,undefined);continue;}
+   this.rsiGrants.set(id,{grant:g,item:{id:r.id,anchor:anchorId,title:cut(r.title||title(anchor)),...taskTagFields(anchor,this.v.share),...(integer(r.createdAt)&&{createdAt:r.createdAt})}});
   }
   for(const t of planRows){
    const target=this.rsiGrants.get(t.id);

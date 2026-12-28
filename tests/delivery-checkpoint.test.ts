@@ -526,6 +526,20 @@ test("automatic topic tip never traverses another participant's dialog while an 
   assert((await employee.state({runs:false})).tasks.some(x=>x.parentId===foreign.id));
 });
 
+test("the current user's unambiguous natural follow-up stays in the prior DM matter, not just its task chain",async t=>{
+  const {engine,store,employee}=await fixture(t),dm=await employee.chat("owner");
+  const first=await topicTurn(engine,store,dm.id,"调查 Vega 文档里可改进的内容",{},
+    employeeCall({action:"add",kind:"todo",text:"调查 Vega 文档"}));
+  assert.ok(first.receipt&&!first.receipt.error,first.receipt?.text);
+  const [a]=(await employee.state({runs:false})).tasks;assert.ok(a?.matterId);
+  await employee.updateTask(a.id,x=>{x.status="done";x.finishedAt=Date.now();});
+  const second=await topicTurn(engine,store,dm.id,"继续刚才的任务，按清单改进文档",{},
+    employeeCall({action:"add",kind:"todo",text:"改进文档第一批",parentTaskId:a.id,relation:"follow_up"}));
+  assert.ok(second.receipt&&!second.receipt.error,second.receipt?.text);
+  const child=(await employee.state({runs:false})).tasks.find(x=>x.parentId===a.id);
+  assert.equal(child?.matterId,a.matterId);
+});
+
 test("multiple explicit references bound writes to the selected tasks, including when a third task is otherwise writable",async t=>{
   const {engine,store,employee,queue}=await fixture(t);
   const a=(await employee.findTask(await queue("任务 A")))!,b=(await employee.findTask(await queue("任务 B")))!,c=(await employee.findTask(await queue("未引用的可编辑任务 C")))!,dm=await employee.chat("owner");

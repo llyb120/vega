@@ -69,6 +69,152 @@ export function specificallyContinues(text:string) {
   return /^(?:请|麻烦)?(?:继续|接着|沿用)(?:刚才的?|上次的?|原来?的?|之前的?|这个|该)(?:任务|事项|工作|排查|调查|修改|实现|方案|报告)/.test(intent) &&
     !/(?:另[一外开]|换[个项]|新(?:的)?(?:目标|任务|事项)|这次(?:改|换|只|要))/u.test(intent);
 }
+// Conversation fillers separated from an actual instruction are not the
+// instruction. This also exposes a following hold, not just a positive edit.
+function turnDirection(text:string) {
+  return text.trim().replace(/^(?:(?:好的?|嗯+|收到|明白了|谢谢|行|可以)[，,。！!\s]+)+/u,"")
+    .replace(/^(?:(?:please|thanks|thank you|okay|ok|sure|yes)[,!.\s]+)+/iu,"").trim();
+}
+
+// A second topic is not an addition to a selected task. In particular, an
+// additional requirement/constraint is different from an additional matter.
+function startsAnotherMatter(text:string) {
+  return /(?:^|[，,。.;；！!：:\n\s])(?:我)?(?:还(?:有|要|想问)|另(?:外)?有|顺便(?:还)?有)(?:一|另一个)?[个件项]?(?:事(?:情|项)?|任务|问题|需求|目标|委托)(?=$|[，,。.;；！!：:\n\s])/u.test(text)||
+    /\b(?:another|separate|new) (?:request|task|question|topic|goal|matter|thing)\b/iu.test(text);
+}
+
+/** A whole-turn execution withdrawal/deferral or target denial outranks an
+ * earlier suggested edit, including when the user explicitly selected a
+ * matter. Do not treat every negative word as withdrawal: "不用千元" and
+ * "不要采摘样本" are restrictions on content or method, not on the task.
+ * Only match action-level/timing/target clauses, never quoted material. */
+function withholdsResume(text:string) {
+  const clauses=text.split(/[，,。！？!?；;：:\n]+|[.]+(?=\s|$)|…+/u).map(c=>turnDirection(c)
+    .replace(/^(?:(?:但是|但|不过|然而|其实|那么|那就|请|麻烦|帮我)\s*)+/u,"")
+    .replace(/^(?:(?:but|however|please|actually)\s+)+/iu,"").replace(/’/g,"'").trim()).filter(Boolean);
+  return clauses.some((c,i)=>{
+    // Bare withdrawal, or a prohibition of the work as a whole (including
+    // deictic targets). A concrete remaining object is a scope instruction.
+    const now=c.replace(/^(?:(?:现在|目前|暂时|暂且|先|这会儿|这回|今天|此刻|眼下|这次|本次)\s*)+/u,"");
+    if(/^(?:(?:不用|不需要|不必|无需)(?:了)?|算了|不做了|不改了|不办了|不干了|不执行了)(?:吧|了)?$/u.test(now))return true;
+    if(/^(?:暂不|不要|别|不用|不必|无需|不再|不需要|不)(?:(?:先|再|继续|立即|实际|真的|直接|去)\s*)*(?:动|动手|改|改动|更改|修改|碰|做|办理|办|干|处理|跟进|推进|执行|跑|运行|启动|开始|开工|派单|操作|继续)(?:(?:这|那)(?:个|件|项|次)?(?:事(?:情|项)?|任务|工作|项目|委托|操作)?|(?:本|原|当前|刚才的|原来的)(?:任务|事项|工作|项目|委托)|任何操作|任何修改)?(?:了|吧|哈|啦|一下|先)?$/u.test(now))return true;
+    // A timing clause is not a new task, and a denial of the selected object
+    // is not a correction addressed to that object.
+    if(/^(?:(?:缓(?:一)?缓|等(?:一)?等|稍等|等等看|缓一会儿?|放一放|放着|搁一搁|搁着|不着急)(?:吧|了|哈)?|(?:以后|稍后|稍晚|晚(?:一)?点|回头|改天|过会儿?|等会儿?|等一下|一会儿?|等确认后)(?:再)?(?:说|做|改|执行|处理|继续|考虑|看看)(?:吧|了)?)$/u.test(now))return true;
+    if(/^(?:(?:我)?(?:说的|指的|要的)?不是(?:说|指)?(?:这|那)(?:个|件|项)(?:任务|事项|项目|工作|请求|委托|东西)?(?:吧|啊|呀|啦)?|(?:这|那)(?:个|件|项)(?:任务|事项|项目|工作)?不对)$/u.test(now))return true;
+    // A final unqualified "just look/wait" is informational; a prior
+    // concrete step such as "先看样例" in an affirmative edit remains valid.
+    if(i===clauses.length-1&&/^(?:(?:先|暂时|只|仅)(?:看看|看一下|看下|观望|等等|缓缓|不动)(?:吧|就行|好了)?)$/u.test(c))return true;
+    if(/^(?:let(?:'s| us)\s+)?(?:put|set|leave)\s+(?:it|this|the task|the project)\s+(?:aside|for later)(?:\s+(?:for now|for a while|until later))?$/iu.test(c))return true;
+    return /^(?:(?:no(?:t now| need| thanks)?|never mind|not this(?: task| matter| project)?|wrong (?:task|target|matter|project))|(?:(?:for now|now|first)\s+)?(?:(?:do not|don't|dont|not to|no need to)\s+(?:act|change|do|edit|modify|proceed|continue|run|execute|start|resume|touch|dispatch)(?:\s+(?:it|this|the task|the project|anything|yet|for now|right now)){0,3}|(?:hold off|wait|pause|leave it)(?:\s+(?:for now|until later|a bit|please|please wait|before acting))?))(?:\s+please)?$/iu.test(c);
+  });
+}
+
+/** A selected matter supplies a referent, not a mandate to execute. A
+ * native amendment needs an affirmative continuation/revision/constraint.
+ * Direct ordinary tasks (buy X, investigate new X, a pasted fact or question)
+ * are deliberately not retroactively converted into an edit merely because
+ * the user is replying from a matter page. No extra model classifier. */
+function selectedResumeInstruction(text:string) {
+  const edit=turnDirection(text).replace(/^(?:(?:请|麻烦|帮我)\s*)+/u,"");
+  if(!edit)return false;
+  if(/^(?:继续|接着|续做|续办|沿用)(?:[。！!.\s]*$|(?:吧|就好|这|原|本|该|当前|刚才|之前|前面|上次|把|将|做|办|处理|执行|改|调|补|查|核|验|读|写|跟进|完善|优化|完成|推进|落实))/u.test(edit))return true;
+  if(/^(?:(?:再|还(?:要|需要)?|也)?(?:补充|追加|增补|添加|增加|补齐|补全|删减|删除|去掉|移除|更正|纠正|修订|修正|修改|调整|优化|完善|更新|替换|收窄|扩大|缩小|改为|改成|改用|换成|换用|改一下|换一下|统一|保留)|再(?:查|核查|核对|检查|验证|统计|读|看|算)|(?:只|仅)(?:保留|输出|显示|交付|查|看|检查|核对|验证|统计|处理|改|使用|采用|执行)|(?:控制|限制|限定)在)(?:[^，,。;；\n]|[：:])+/u.test(edit))return true;
+  if(/^[^，,。;；\n]{1,36}(?:改为|改成|换成|调整为|更新为|收窄到|扩大到|缩小到|一律(?:匿名|化名)|只保留)[^，,。;；\n]+/u.test(edit))return true;
+  if(/^(?:按|按照|依照|根据|基于|用|使用|采用|以)[^，,。;；\n]{1,80}(?:继续|续做|补充|补齐|调整|修改|改为|改成|修订|替换|更新|重算|重新(?:核对|统计|计算)|为准)|^(?:按原样|按原方案|沿用原要求)[。！!.\s]*$/u.test(edit))return true;
+  if(/^(?:[0-9一二两三四五六七八九十百]+(?:[.点][0-9]+)?\s*[^，,。;；\n]{1,12})(?:即可|就行|足够|就够了)[。！!.\s]*$/u.test(edit))return true;
+  // A concrete method/content exclusion is an affirmative scope constraint,
+  // unlike a prohibition against doing the selected work as a whole. The
+  // whole-turn hold guard has already rejected the latter.
+  if(/^(?:不要|别|不用|无需|不必|禁止)(?:再)?(?:使用|采用|引用|包含|采集|采摘|取样|公开|外传|上传|下载|保存|截图|拍照|发送|转发|登录|删除|覆盖|写入|读取|合并)[^，,。;；\n]{1,60}/u.test(edit))return true;
+  const en=turnDirection(edit).replace(/^(?:(?:could you|can you|would you)\s+)+/iu,"");
+  return /^(?:continue|resume|carry on|go on)(?:\b|[.!]?$)/iu.test(en)||
+    /^(?:revise|adjust|change|replace|switch|update|modify|correct|amend|refine|add|append|remove|omit|keep|limit|restrict|narrow|expand|recheck|recalculate)\s+\S/iu.test(en)||
+    /^(?:only|just)\s+(?:keep|show|check|verify|read|use|include|deliver|change)\s+\S/iu.test(en)||
+    /^(?:use|follow|apply)\s+[^.,;\n]{1,80}(?:instead|attached|original|previous|existing|current)|^(?:do not|don't|avoid|never)\s+(?:include|quote|upload|download|publish|share|send|save|delete|collect|sample|disclose|use)\s+\S/iu.test(en);
+}
+
+const selectedStatusObject=/^(?:(?:这(?:个|项)?|该|原(?:来的?)?|当前|现在|目前|前面|之前|上次|刚才)(?:的)?\s*)*(?:(?:任务|事项|工作|项目|执行)(?:的)?\s*)?(?:进度|进展|状态|完成情况|执行情况|运行情况|处理情况|是否完成|结果)(?:\s*(?:如何|怎样|怎么样|呢|是什么|到了哪))?[。！!.\s]*$/u;
+
+function selectedStatusInquiry(text:string) {
+  const edit=turnDirection(text).replace(/^(?:(?:请|麻烦|帮我)\s*)+/u,"");
+  const m=/^(?:(?:只|仅|先|就)(?:想|要)?\s*)?(?:看看|看|查查|查看|查询|查|了解|告诉我|说说|报一下)(?:一下|下|一遍)?[：:\s]*(.+)$/u.exec(edit);
+  return !!m&&selectedStatusObject.test(m[1].trim());
+}
+
+/** A selected matter can receive a new, affirmative sub-work request
+ * without editing an existing execution (for example, analyze the newly
+ * attached data). The object must be actual work, not a request to read
+ * the task's existing status. This is an additional positive grammar only
+ * for child dispatch, never for native resume or unselected chat. */
+function selectedChildInstruction(text:string) {
+  const edit=turnDirection(text).replace(/^(?:(?:请|麻烦|帮我)\s*)+/u,"");
+
+  const inspect=/^(?:查找|查询|查查|查看|查|检索|搜索|核对|核查|核实|验证|检查)(?:一下|下|一遍)?[：:\s]*([^，,。;；\n][^\n]*)/u.exec(edit);
+  if(inspect)return !selectedStatusObject.test(inspect[1].trim())&&/[^\s。！!，,；;：:]/u.test(inspect[1]);
+  if(/^(?:调查|调研|研究|比较|对比|分析|统计|计算|整理|汇总|撰写|编写|制作|编制|生成|绘制|输出|提供|给出|交付|测试|评估|设计|实现)(?:一下|下)?[：:\s]*[^，,。;；\n\s！!]/u.test(edit))return true;
+  if(/^(?:继续|接着|续做|续办)\s*[^，,。;；\n]{1,48}(?:事项|任务|工作|调查|报告|分析|排查|检查|核查|研究)[。！!.\s]*$/u.test(edit))return true;
+  const en=turnDirection(edit).replace(/^(?:(?:could you|can you|would you)\s+)+/iu,"");
+  const englishInspect=/^(?:look up|look into|find|search for|check|inspect|verify|review)\s+(.+)/iu.exec(en);
+  if(englishInspect)return !/^(?:(?:the|my|this|that|current|existing|latest|task)\s+)*(?:status|progress|completion|results?)(?: of .+)?[.!\s]*$/iu.test(englishInspect[1].trim());
+  return /^(?:investigate|research|compare|analy[sz]e|calculate|summari[sz]e|prepare|produce|generate|write|draft|assemble|test|evaluate|design|implement|deliver)\s+\S/iu.test(en);
+}
+
+/** The same authenticated source and whole-turn positive action gate
+ * applies regardless of whether a selected-matter model proposes a resume
+ * or a child task. A reference alone never authorizes an operation. */
+export function selectedMatterBlocksDispatch(session:Session,m:Readonly<Message>) {
+  return !(m.matterReply||m.taskRefs?.[0]?.intent==="follow_up")||!nativeResumeTurn(session,m,true,"child");
+}
+
+/** Resume is a model proposal, not evidence that a human has referred to
+ * earlier work. A real selection can supply the omitted object; otherwise
+ * the human text must express a dependency on the preceding request. */
+export function nativeResumeTurn(session:Session,m:Readonly<Message>,includePlainContinuation=true,selectedWork:"resume"|"child"="resume") {
+  const actor=dmActorId(session);
+  if(!actor||!ownInput(m,actor)||!m.seq||m.newSession||m.newTask||m.taskRefUnavailable||
+    m.progress||m.taskNoticeId||m.error||
+    (m.taskRefs?.length||0)>1||m.taskRefs?.some(r=>r.intent&&r.intent!=="follow_up"))return false;
+  const text=requestText(m.text||"").replace(/(?:不要|不用|不必|无需|别)(?:再)?(?:新开|新建|开|建)(?:一?个)?(?:新)?任务[，,。;；]?\s*/gu,"");
+  if(!text||withholdsResume(text)||discussionOnly(text)||independentIntent(text)||declinesNewTask(text)||/[?？]/u.test(text)||
+    /(?:另(?:外|起|开|一(?:个|件|项))|分别|独立(?:做|处理|任务|事项)|新开|新建|分叉|分支|重启|重做|停(?:止|掉)|暂停|取消(?:任务|委托|执行)|不要继续|不用再做|先不做|先别做|别再|只是(?:讨论|举例)|如果|假设|完成后再|等.+再做)/u.test(text)||
+    /\b(?:new (?:task|project)|separately|stop working|just an example|hypothetically|once (?:it|this) is done)\b/iu.test(text))return false;
+  const edit=text.replace(/^(?:(?:请|麻烦|帮我)\s*)+/u,"");
+  // A standalone refusal, a greeting, or a read-only status question must
+  // not wake work just because the model happens to have a focused ID.
+  if(/^(?:先\s*)?(?:(?:暂不|不要|不用|不必|无需|别|不再)(?:再|去)?(?:动|改|碰|做|办|处理|跟进|执行|跑|启动|派|购买|修改|操作)|不需要(?:了|执行|操作|做|改|处理)|不用了)/u.test(edit)||
+    /^(?:你好|您好|嗨|hello|hi|hey|谢谢|感谢|辛苦了|早上好|晚上好|晚安|早安|好的?|嗯+|哦+|收到|知道了|明白了|同意|确认)(?:[。！!\s，,]*(?:呀|啊|了|哈|呢|吧|谢谢|辛苦了|你好|您好))*[。！!.\s]*$/iu.test(edit)||
+    /^(?:(?:请问|想知道)?(?:现在)?(?:为什么|为何|怎么回事|进度(?:如何|怎样|怎么样)|做到哪|完成了没有|好了吗|完成了吗|查到什么|状态如何)|(?:看|看看|查看|查询|告诉我)(?:一下)?(?:当前|现在|原来|之前|这[个项]|该)?(?:的)?(?:任务)?(?:进度|状态|结果|报告)(?:\s|[。！，,]|$))/u.test(edit)||
+    /^(?:(?:no|do not|don't|please don't)\s+(?:resume|continue|do|act|touch|change|run|dispatch|start|proceed)|what is the status|how (?:is|are) .+ progressing)/iu.test(edit))return false;
+  // A selected destination can supply an omitted object, but must not
+  // supply the execution intent. Mixed/new matter clauses cannot be appended
+  // wholesale to the former task even when a first clause looks affirmative.
+  const selected=includePlainContinuation&&!!m.matterReply||m.taskRefs?.[0]?.intent==="follow_up";
+  if(selected&&(startsAnotherMatter(text)||selectedStatusInquiry(edit)))return false;
+  if(selected){
+    // A contrast clause may withdraw the earlier requested work; require
+    // its own affirmative direction instead of treating every earlier verb
+    // as perpetual authorization. A clear scoped restriction still counts.
+    const override=/(?:^|[，,。;；\n])\s*(?:但是|但|不过|然而|but\b|however\b)\s*[,，]?\s*(.+)$/iu.exec(edit)?.[1];
+    if(override&&(selectedStatusInquiry(override)||!selectedResumeInstruction(override)&&!selectedChildInstruction(override)))return false;
+  }
+  if(selected&&(selectedResumeInstruction(edit)||selectedWork==="child"&&selectedChildInstruction(edit)))return true;
+  if(specificallyContinues(text)||/^(?:继续|接着做|继续处理|继续做|照旧继续|resume|continue)(?:吧|就好)?[。！!.\s]*$/iu.test(edit))return includePlainContinuation;
+  const objectEdit=/^(?:把|将)[^。;；\n]{1,48}?(?:改成|改为|换成|调整为|收窄到|扩大到|缩小到)/u.test(edit);
+  if(objectEdit)return !!m.matterReply||selected||/^(?:把|将)(?:原(?:来)?的|刚才的|上述|这份|本次的|交付格式|输出格式|验收标准|统计口径)/u.test(edit);
+  return /^(?:(?:再)?补充(?:一[条个点项])?(?:要求|限制|条件|说明|[：:])|[^，,。;；\n]{1,18}再(?:加|补)(?:一[条项个点])?\s*[:：]|(?:刚才|之前|上面)(?:我)?(?:说错|写错|漏说|漏写)(?:了)?[，,:：。]|(?:更正|纠正)(?:一下)?[，,:：]|其余(?:要求)?(?:不变|照旧)[，,:：])/u.test(edit)||
+    // Elliptical constraints or revision to this/previous result. The
+    // omitted object must still resolve to the unique actual human anchor.
+    /^(?:(?:这次|本次|当前|原来|原本|上次|刚才|上述)(?:的)?(?:改为|改成|换成|调整为|更新为|只|仅|统一|不再|仍然)|(?:这份|这项|这个)(?:结果|报告|要求|限制|方案|标准)(?:改|换|增加|补充|调整)|[^，,。;；\n]{1,24}(?:统一|全部|一律)(?:用|按|采用|使用|改成|保留|包含|只|仅|要|需|必须)|每[^，,。;；\n]{1,18}(?:都|均)(?:要|需|应|必须|包含|保留))/u.test(edit)||
+    /^(?:(?:please|also)\s+)*(?:one (?:more )?(?:constraint|requirement):|correction:|change the (?:format|scope|acceptance criteria|units?) (?:to|from) |keep the rest (?:unchanged|as is)[,:]|(?:this time|for this (?:report|result)) (?:only|use|keep|change)|(?:all|every) [^.,;\n]{1,32} (?:must|should|should use) )/iu.test(edit);
+}
+
+/** Recovery of a mistaken create/supplement must not reinterpret attachments,
+ * execution placement or a quoted selection. The existing explicit routes
+ * still handle those with their original permission checks. */
+export function amendmentTurn(session:Session,m:Readonly<Message>,includePlainContinuation=false) {
+  return !m.chatClientId&&!m.quote&&!m.files?.length&&!m.images?.length&&nativeResumeTurn(session,m,includePlainContinuation);
+}
 export function resourceContinuation(text:string, anchor:Task|undefined) {
   return !!anchor?.continuousDelivery && specificallyContinues(text) && relatedTasks([anchor],text).length===1;
 }
