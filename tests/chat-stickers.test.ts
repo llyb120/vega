@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import sharp from "sharp";
-import { PIXEL_AVATAR_ROLES } from "../shared/employee-avatars";
+import { BASE_PIXEL_AVATAR_ROLES, PIXEL_AVATAR_ROLES, PIXEL_AVATAR_SERIES } from "../shared/employee-avatars";
 import { availableChatStickerImage, chatStickerImage, projectChatSticker, stickerForRole, STICKER_KINDS, LEGACY_STICKER_KINDS, STICKER_VARIANTS } from "../shared/employee-stickers";
 import { socialCue, stickerAllowed, stickerPreference } from "../server/core/chat-reactions";
 import { Store } from "../server/core/store";
@@ -28,9 +28,11 @@ test("all twenty die-cut reactions for every citizen are distinct and local", as
     assert.deepEqual([info.width, info.height, info.hasAlpha, info.format], [256, 256, true, "webp"]);
     hashes.add(createHash("sha256").update(data).digest("hex"));
   }
-  assert.equal(PIXEL_AVATAR_ROLES.length, 20);
+  assert.equal(BASE_PIXEL_AVATAR_ROLES.length, 20);
+  assert.equal(PIXEL_AVATAR_ROLES.length, 80);
+  assert.deepEqual(PIXEL_AVATAR_SERIES.map(series => series.roles.length), [20, 20, 20, 20]);
   assert.equal(STICKER_KINDS.length, 20);
-  assert.equal(hashes.size, 400);
+  assert.equal(hashes.size, 1600);
   assert.equal(chatStickerImage({ role: "../outside", kind: "thanks" } as any), undefined);
   assert.equal(chatStickerImage({ role: "chef", kind: "__proto__" } as any), undefined);
 });
@@ -39,7 +41,7 @@ test("new variants preserve old frontend rendering and safely fall back on faile
   // Exact previous frontend URL resolution: it recognizes only the four legacy keys
   // and ignores added fields. No variant name or arbitrary URL can enter its path.
   const oldImage = (sticker: any) =>
-    ["thanks", "cheer", "laugh", "cozy"].includes(sticker.kind) && PIXEL_AVATAR_ROLES.some(r => r.id === sticker.role)
+    ["thanks", "cheer", "laugh", "cozy"].includes(sticker.kind) && BASE_PIXEL_AVATAR_ROLES.some(r => r.id === sticker.role)
       ? `/avatars/stickers/${sticker.role}-${sticker.kind}.webp` : undefined;
   for (const role of PIXEL_AVATAR_ROLES) {
     for (const kind of STICKER_KINDS) {
@@ -50,8 +52,9 @@ test("new variants preserve old frontend rendering and safely fall back on faile
       else assert(!Object.hasOwn(stored, "variant"));
       const primary = chatStickerImage(stored)!;
       assert.equal(primary.src, `/avatars/stickers/${role.id}-${kind}.webp`);
-      const old = oldImage(stored);
-      assert(old);
+      const legacy = BASE_PIXEL_AVATAR_ROLES.some(r => r.id === stored.role);
+      assert.equal(oldImage(stored), legacy ? `/avatars/stickers/${role.id}-${stored.kind}.webp` : undefined);
+      const old = `/avatars/stickers/${role.id}-${stored.kind}.webp`;
       assert.equal(chatStickerImage(stored, true)?.src, old);
       const fallback = availableChatStickerImage(stored, [primary.src]);
       assert.equal(fallback?.src, primary.src === old ? undefined : old);
@@ -133,6 +136,21 @@ test("DM stickers suppress bursts and retries without a daily quota or a mandato
   assert.ok(await reserve(85, "cozy"));
   assert.deepEqual((await ensureBond(store, employeeId, ownerId, true)).lastSticker,
     { at: now + 85 * 60_000, turn: 6, kind: "cozy" });
+});
+
+test("persisted reactions retain the exact citizen in all three new series rather than falling back to a base role", async t => {
+  const store = await Store.open(":memory:");
+  t.after(() => store.close());
+  for(const [role,kind] of [["seedkeeper","proud"],["capy","hug"],["paperwing","think"]] as const) {
+    const id = "new-series-" + role;
+    await store.save(SOUL_KIND, id, {...soul, employeeId:id});
+    await ensureBond(store,id,ownerId,true,now);
+    const actual=await reserveChatSticker(store,id,ownerId,"pixel:"+role+":blue",kind,now);
+    assert.deepEqual(actual,stickerForRole(role,kind));
+    assert.equal(chatStickerImage(actual)?.src,`/avatars/stickers/${role}-${kind}.webp`);
+    assert.equal((await ensureBond(store,id,ownerId,true)).lastSticker?.kind,kind);
+    assert.equal(await reserveChatSticker(store,id,ownerId,"pixel:"+role+":blue",kind,now),undefined);
+  }
 });
 
 test("signals, chat preferences, overload and task outcomes stay with the person concerned", async t => {

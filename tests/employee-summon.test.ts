@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import vm from "node:vm";
 import { ref } from "vue";
-import { PIXEL_AVATAR_ROLES, PIXEL_AVATAR_COLORS } from "../shared/employee-avatars";
+import { BASE_PIXEL_AVATAR_ROLES, PIXEL_AVATAR_SERIES, PIXEL_AVATAR_COLORS } from "../shared/employee-avatars";
 import {
   ROLE_SUMMON_META,
   SUMMON_TIMELINE,
@@ -17,10 +17,10 @@ import {
   summonPhaseAt,
 } from "../web/src/summon-fx.js";
 
-test("every pixel citizen role defines unique summon epithet, constellation and arrival quote", () => {
+test("every base pixel citizen role defines unique summon epithet, constellation and arrival quote", () => {
   const epithets = new Set<string>();
   const constellations = new Set<string>();
-  for (const role of PIXEL_AVATAR_ROLES) {
+  for (const role of BASE_PIXEL_AVATAR_ROLES) {
     const meta = (ROLE_SUMMON_META as Record<string, { epithet: string; constellation: string; quote: string }>)[role.id];
     assert(meta, `missing summon meta for role ${role.id}`);
     assert(meta.epithet.length >= 2, `epithet required for ${role.id}`);
@@ -29,8 +29,25 @@ test("every pixel citizen role defines unique summon epithet, constellation and 
     epithets.add(meta.epithet);
     constellations.add(meta.constellation);
   }
-  assert.equal(epithets.size, PIXEL_AVATAR_ROLES.length, "role epithets are unique");
-  assert.equal(constellations.size, PIXEL_AVATAR_ROLES.length, "role constellations are unique");
+  assert.equal(epithets.size, BASE_PIXEL_AVATAR_ROLES.length, "role epithets are unique");
+  assert.equal(constellations.size, BASE_PIXEL_AVATAR_ROLES.length, "role constellations are unique");
+});
+
+test("new series summon retains the original atlas epithets and quotes without fabricated constellations", () => {
+  for(const series of PIXEL_AVATAR_SERIES.slice(1)) for(const role of series.roles) {
+    // Every new role is sourced from the approved atlas; constellation metadata was not present.
+    const meta=(ROLE_SUMMON_META as Record<string,any>)[role.id];
+    assert.equal(meta.seriesName,series.name);
+    assert.equal(meta.epithet,(role as any).epithet);
+    assert.equal(meta.quote,(role as any).quote);
+    assert.equal(meta.constellation,undefined);
+    const profile=resolveSummonProfile({id:role.id,name:role.name,avatar:`pixel:${role.id}:${role.defaultColor}`});
+    assert.equal(profile.roleId,role.id);
+    assert.equal(profile.seriesName,series.name);
+    assert.equal(profile.epithet,(role as any).epithet);
+    assert.equal(profile.quote,(role as any).quote);
+    assert.deepEqual(profile.actions,[...role.actions]);
+  }
 });
 
 test("summonPhaseAt progresses through Genshin wish phases and short-circuits for reduced motion", () => {
@@ -106,7 +123,7 @@ test("createEmployee triggers the summon overlay and finishSummon optionally ope
   const context: any = {
     employeeSaving: ref(false),
     newEmployeeName: ref("研发搭档"),
-    newEmployeeInstruction: ref("先读代码再改"),
+    newEmployeeInstruction: ref(["先读代码再改"]),
     project: ref("/repo"),
     summonedEmployee: ref(null),
     selectedEmployee: ref(""),
@@ -132,7 +149,7 @@ test("createEmployee triggers the summon overlay and finishSummon optionally ope
 
   await createEmployee();
   assert.equal(context.newEmployeeName.value, "");
-  assert.equal(context.newEmployeeInstruction.value, "");
+  assert.deepEqual(Array.from(context.newEmployeeInstruction.value), []);
   assert.deepEqual(chosen, ["e-new"]);
   assert.equal(context.summonedEmployee.value?.id, "e-new");
   assert.equal(context.summonedEmployee.value?.avatar, "pixel:coder:blue");

@@ -7,6 +7,7 @@ import sharp from "sharp";
 import {
   PIXEL_AVATAR_COLORS,
   PIXEL_AVATAR_ROLES,
+  BASE_PIXEL_AVATAR_ROLES,
 } from "../shared/employee-avatars";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -42,7 +43,7 @@ function rgbDist(a: readonly [number, number, number], b: readonly [number, numb
   return Math.sqrt(dr * dr + dg * dg + db * db);
 }
 
-test("manga avatar manifest.json and bundled MANGA_AVATAR_MANIFEST cover all 20 roles with portrait, anim, and mask paths", async () => {
+test("manga avatar manifest.json and bundled MANGA_AVATAR_MANIFEST cover all 80 roles with portrait, anim, and mask paths", async () => {
   const manifest = loadJson(MANGA_MANIFEST_PATH);
   const { MANGA_AVATAR_MANIFEST } = await import("../web/src/manga-avatar-manifest.js");
   assert.deepEqual(
@@ -62,7 +63,7 @@ test("manga avatar manifest.json and bundled MANGA_AVATAR_MANIFEST cover all 20 
   assert.deepEqual(
     [...manifestRoleIds].sort(),
     [...expectedRoleIds].sort(),
-    "manifest.roles must match the 20 canonical PIXEL_AVATAR_ROLES exactly",
+    "manifest.roles must match the 80 canonical PIXEL_AVATAR_ROLES exactly",
   );
 
   const version = createHash("sha256");
@@ -86,7 +87,7 @@ test("all 20 manga roles' portrait/anim WebPs and masks exist on disk with valid
   const animW = animCols * cellSize;
   const animH = animRows * cellSize;
 
-  for (const role of PIXEL_AVATAR_ROLES) {
+  for (const role of BASE_PIXEL_AVATAR_ROLES) {
     const entry = manifest.roles[role.id];
     const portraitPath = resolveMangaPath(entry.portrait, `${role.id}.portrait`);
     const portraitMaskPath = resolveMangaPath(entry.portraitMask, `${role.id}.portraitMask`);
@@ -236,6 +237,67 @@ test("all 20 manga roles' portrait/anim WebPs and masks exist on disk with valid
       aMagentaTotal <= 24 || aMagentaTotal / Math.max(1, aOpaqueTotal) < 0.001,
       `${role.id}:anim has ${aMagentaTotal} opaque #FF00FF magenta leak pixels`,
     );
+  }
+});
+
+test("all 60 recovered citizens retain original portraits and real 192px cells / 256px masks with the production recolorer",async()=>{
+  const manifest=loadJson(MANGA_MANIFEST_PATH);
+  const {recolorImageDataWithMask}=await import("../web/src/avatar-recolor.js");
+  for(const role of PIXEL_AVATAR_ROLES.slice(BASE_PIXEL_AVATAR_ROLES.length)){
+    const entry=manifest.roles[role.id];
+    const cellSize=192,maskSize=256,animWidth=cellSize*4,animHeight=cellSize*3;
+    assert.equal(entry.cellSize,cellSize);
+    assert.equal(entry.portraitMaskSize,maskSize);
+    const images=Object.fromEntries(["portrait","portraitMask","anim","animMask"].map(key=>[key,resolveMangaPath(entry[key],role.id+"."+key)]));
+    for(const [key,w,h] of [["portrait",256,256],["portraitMask",maskSize,maskSize],["anim",animWidth,animHeight],["animMask",animWidth,animHeight]] as const){
+      const meta=await sharp(images[key]).metadata();
+      assert.deepEqual([meta.format,meta.width,meta.height],["webp",w,h],role.id+":"+key);
+      if(key==="portrait" || key==="anim") assert.equal(meta.hasAlpha,true);
+    }
+    const portrait=new Uint8ClampedArray(await sharp(images.portrait).ensureAlpha().raw().toBuffer());
+    const pm=new Uint8ClampedArray(await sharp(images.portraitMask).ensureAlpha().raw().toBuffer());
+    let opaque=0,transparent=0,mask=0,ink=0,inkMasked=0;
+    for(let i=0;i<portrait.length;i+=4){
+      if(portrait[i+3]<20) transparent++;
+      if(portrait[i+3]<180) continue;
+      opaque++;
+      const isMasked=Math.max(pm[i],pm[i+1])>=128;
+      if(isMasked) mask++;
+      const dark=(0.2126*portrait[i]+0.7152*portrait[i+1]+0.0722*portrait[i+2])/255<0.16;
+      if(dark){ink++;if(isMasked) inkMasked++;}
+      assert(!(portrait[i]>=225&&portrait[i+1]<=45&&portrait[i+2]>=225),role.id+" portrait magenta leak");
+    }
+    assert(opaque>=256*256*0.08 && transparent>=256*256*0.05, role.id+" portrait not blank and alpha intact");
+    assert(mask/opaque>=0.015 && mask/opaque<=0.85,role.id+" meaningful garment mask");
+    if(ink>=50) assert(inkMasked/ink<0.12,role.id+" preserve dark ink");
+    // The recovered full portrait is already colored, not a fabricated neutral master.
+    // Apply the real recolorer and confirm all 12 distinguishable colors, untouched
+    // alpha and unmasked pixels; do not label a preview mask as a 256px original.
+    const colors=new Set<string>();
+    for(const color of PIXEL_AVATAR_COLORS){
+      const copy=recolorImageDataWithMask(portrait,pm,color.hex);
+      for(let i=0;i<copy.length;i+=4){
+        assert.equal(copy[i+3],portrait[i+3]);
+        if(Math.max(pm[i],pm[i+1])===0){
+          assert(copy[i]===portrait[i]&&copy[i+1]===portrait[i+1]&&copy[i+2]===portrait[i+2],role.id+" unmasked stays exact");
+        }
+      }
+      colors.add(createHash("sha256").update(copy).digest("hex"));
+    }
+    assert.equal(colors.size,12,role.id+" actual 12 colors distinct");
+    const anim=await sharp(images.anim).ensureAlpha().raw().toBuffer();
+    const am=await sharp(images.animMask).ensureAlpha().raw().toBuffer();
+    for(let y=0;y<animHeight;y+=cellSize) for(let x=0;x<animWidth;x+=cellSize){
+      let visible=0,garment=0;
+      for(let yy=y;yy<y+cellSize;yy++) for(let xx=x;xx<x+cellSize;xx++){
+        const n=(yy*animWidth+xx)*4;
+        if(anim[n+3]<128)continue;
+        visible++;
+        if(Math.max(am[n],am[n+1])>=96)garment++;
+        assert(!(anim[n]>=225&&anim[n+1]<=45&&anim[n+2]>=225),role.id+" frame magenta leak");
+      }
+      assert(visible>=cellSize*cellSize*.03 && garment>=Math.max(20, visible*.008),role.id+" frame and garment are present "+x+","+y);
+    }
   }
 });
 

@@ -1,3 +1,5 @@
+import { RECOVERED_AVATAR_SERIES } from "./employee-avatar-series-data";
+
 /** Legacy zodiac presets: no longer offered in the picker, but stored values keep rendering. */
 export const ZODIAC_AVATARS = [
   { id: "aries", name: "白羊座" }, { id: "taurus", name: "金牛座" },
@@ -27,7 +29,7 @@ export const PIXEL_AVATAR_GENDERS = [
 ] as const;
 
 /** Pixel citizen roles across genders and professions; 64×64 sprites & 5 per-role whimsical animation sets live in web/src/pixel-avatar.js. */
-export const PIXEL_AVATAR_ROLES = [
+export const BASE_PIXEL_AVATAR_ROLES = [
   { id: "coder", name: "程序员", gender: "male" as PixelGender, action: "键盘起火啦", actions: ["键盘起火啦", "咖啡升天", "玄学求通过", "蓝屏魂飞", "橡皮鸭捉虫"] as const, defaultColor: "blue" },
   { id: "doctor", name: "医生", gender: "female" as PixelGender, action: "听诊蹦迪", actions: ["听诊蹦迪", "天书狂草", "巨型糖丸", "爱之电击", "续命吊瓶"] as const, defaultColor: "teal" },
   { id: "chef", name: "厨师", gender: "male" as PixelGender, action: "颠锅炒星星", actions: ["颠锅炒星星", "撒盐撒出雪", "中华小当家", "无影雕萝卜", "帽里藏小猫"] as const, defaultColor: "orange" },
@@ -48,6 +50,19 @@ export const PIXEL_AVATAR_ROLES = [
   { id: "mechanic", name: "工程师", gender: "male" as PixelGender, action: "扳手拧星星", actions: ["扳手拧星星", "齿轮奏交响", "一敲就修好", "电钻雕爱心", "机油画腮红"] as const, defaultColor: "gray" },
   { id: "baker", name: "烘焙师", gender: "female" as PixelGender, action: "堆出三层塔", actions: ["堆出三层塔", "打发云朵霜", "面包香起飞", "甩饼飞上天", "糖粉变雪人"] as const, defaultColor: "pink" },
   { id: "ninja", name: "忍者", gender: "male" as PixelGender, action: "手里剑折纸", actions: ["手里剑折纸", "烟雾遁喝茶", "影分身猜拳", "替身变萌桩", "火球烤红薯"] as const, defaultColor: "red" },
+] as const;
+
+/** A series filters the picker only; the stored avatar remains the original pixel:<role>:<color> wire value. */
+export const PIXEL_AVATAR_SERIES = [
+  { id: "base", name: "基础系列", roles: BASE_PIXEL_AVATAR_ROLES },
+  ...RECOVERED_AVATAR_SERIES,
+] as const;
+
+export const PIXEL_AVATAR_ROLES = [
+  ...BASE_PIXEL_AVATAR_ROLES,
+  ...RECOVERED_AVATAR_SERIES[0].roles,
+  ...RECOVERED_AVATAR_SERIES[1].roles,
+  ...RECOVERED_AVATAR_SERIES[2].roles,
 ] as const;
 
 export const BOT_AVATAR_COLORS = [
@@ -87,7 +102,8 @@ export function pixelAvatarPreset(role: string, color: string) {
 /** Stable pixel citizen used when an employee has no explicit preset. */
 export function defaultPixelAvatar(seed = ""): PixelAvatar {
   const hash = fnv1a(seed);
-  const role = PIXEL_AVATAR_ROLES[hash % PIXEL_AVATAR_ROLES.length];
+  // Preserve the exact avatar of existing employees with an empty stored preset.
+  const role = BASE_PIXEL_AVATAR_ROLES[hash % BASE_PIXEL_AVATAR_ROLES.length];
   const color = PIXEL_AVATAR_COLORS[(hash >>> 8) % PIXEL_AVATAR_COLORS.length];
   return { role: role.id, color: color.id, hex: color.hex, gender: role.gender };
 }
@@ -119,7 +135,7 @@ export function resolvePixelAvatar(value: unknown, seed = ""): PixelAvatar {
   const legacy = parseBotAvatar(value);
   if (legacy) {
     const index = BOT_AVATAR_SHAPES.findIndex((shape) => shape.id === legacy.shape);
-    const role = PIXEL_AVATAR_ROLES[Math.max(0, index) % PIXEL_AVATAR_ROLES.length];
+    const role = BASE_PIXEL_AVATAR_ROLES[Math.max(0, index) % BASE_PIXEL_AVATAR_ROLES.length];
     return { role: role.id, color: legacy.color, hex: legacy.hex, gender: role.gender };
   }
   return defaultPixelAvatar(seed);

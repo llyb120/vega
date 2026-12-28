@@ -7,6 +7,8 @@ import {
   BOT_AVATAR_SHAPES,
   BOT_AVATAR_COLORS,
   PIXEL_AVATAR_ROLES,
+  BASE_PIXEL_AVATAR_ROLES,
+  PIXEL_AVATAR_SERIES,
   PIXEL_AVATAR_COLORS,
   PIXEL_AVATAR_GENDERS,
   isAvatarPreset,
@@ -82,7 +84,7 @@ test("all 12 zodiac presets are real square WebP assets and avatar URLs never ac
   }
 });
 
-test("illustrated manga citizens expose 20 roles, 100 expressive clips, 12-frame manga choreography, smooth high-DPI rendering, theme-aware caching, and fast cold init", () => {
+test("illustrated manga citizens expose 80 roles, 400 expressive clips and retain the original 100, 12-frame manga choreography, smooth high-DPI rendering, theme-aware caching, and fast cold init", () => {
   assert.equal(PIXEL_GRID_SIZE, 64, "64×64 logical coordinate space for fallback SVG & FX scaling");
   assert.deepEqual([...RIG_PARTS], ["head", "torso", "armL", "armR", "legL", "legR", "prop"]);
   assert.deepEqual([...RIG_ANGLES], ["front", "side", "back"]);
@@ -156,7 +158,7 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 12-frame
     assert.equal(url, "", `${role.id} returns empty string before manga portrait decodes (no legacy pixel SVG fallback)`);
   }
   const coldTotalMs = performance.now() - coldStart;
-  assert(coldTotalMs < 250, `cold init across all 20 roles must be fast (< 250ms, got ${coldTotalMs.toFixed(2)}ms)`);
+  assert(coldTotalMs < 250, `cold init across all 80 roles must be fast (< 250ms, got ${coldTotalMs.toFixed(2)}ms)`);
   assert.equal(getPixelAvatarImageUrl("coder", "#3878fb", "ink-dark"), "");
   assert.equal(getPixelAvatarImageUrl("unknown", "#3878fb", "light"), "");
 
@@ -175,6 +177,7 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 12-frame
   const allClipSignatures = new Set<string>();
   const usedMangaFrames = new Set<number>();
   let totalClips = 0;
+  let baseClips = 0;
   let clipsUsingYawRight = 0;
   let clipsUsingYawLeft = 0;
   let clipsUsingBack = 0;
@@ -192,6 +195,7 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 12-frame
   assert(idleFramesSeen.has(0) && idleFramesSeen.has(1), "idle choreography must include both neutral (0) and blink (1)");
 
   for (const role of PIXEL_AVATAR_ROLES) {
+    const isBase = BASE_PIXEL_AVATAR_ROLES.some(item => item.id === role.id);
     const sprite = (PIXEL_SPRITES as Record<string, any>)[role.id];
     assert.equal(sprite.id, role.id);
     assert.equal(sprite.name, role.name, role.id);
@@ -224,13 +228,14 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 12-frame
     const roleClipSignatures = new Set<string>();
     for (const clipObj of sprite.animations) {
       totalClips++;
+      if (isBase) baseClips++;
       assert.equal(clipObj.isFluidClip, true, `${role.id}:${clipObj.id} is authored with fluidClip`);
       assert(clipObj.beatCount >= 18, `${role.id}:${clipObj.id} has >= 18 dense snappy control points (got ${clipObj.beatCount})`);
       assert(clipObj.totalMs >= 9800 && clipObj.totalMs <= 12200, `${role.id}:${clipObj.id} duration ${clipObj.totalMs}ms within Round-3 9.8-12.2s target`);
       assert.equal(clipObj.durations.reduce((a: number, b: number) => a + b, 0), clipObj.totalMs);
 
-      if (clipObj.points.some((pt: any) => (pt.snap ?? 0) > 0.1)) clipsUsingSnap++;
-      if (clipObj.points.some((pt: any) => pt.pose.vibe && (pt.pose.vibeAmp ?? 0) > 0.1)) clipsUsingVibe++;
+      if (isBase && clipObj.points.some((pt: any) => (pt.snap ?? 0) > 0.1)) clipsUsingSnap++;
+      if (isBase && clipObj.points.some((pt: any) => pt.pose.vibe && (pt.pose.vibeAmp ?? 0) > 0.1)) clipsUsingVibe++;
 
       const SAMPLES = 60;
       let movingTransitions = 0;
@@ -245,7 +250,7 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 12-frame
         const pose = evaluateFluidClip(clipObj, ms, ms / 1000);
         const mangaFrame = selectMangaFrameForPose(pose, ms / 1000, clipObj.id, i / SAMPLES);
         assert(Number.isInteger(mangaFrame) && mangaFrame >= 0 && mangaFrame < MANGA_ANIM_FRAMES.length, `${role.id}:${clipObj.id} valid manga frame index ${mangaFrame}`);
-        usedMangaFrames.add(mangaFrame);
+        if (isBase) usedMangaFrames.add(mangaFrame);
         for (const ch of NUMERIC_CHANNELS) {
           assert(Number.isFinite((pose as any)[ch]), `${role.id}:${clipObj.id}@${ms.toFixed(0)}ms channel ${ch} is finite`);
         }
@@ -299,10 +304,10 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 12-frame
       const legacyBlend = blendStates(legacyIdle, legacyStart, 0.5);
       assert(legacyBlend && legacyBlend.head && legacyBlend.body);
 
-      if (maxYaw >= 0.4) clipsUsingYawRight++;
-      if (minYaw <= -0.4) clipsUsingYawLeft++;
-      if (maxBack >= 0.6) clipsUsingBack++;
-      if ((maxYaw >= 0.4 && minYaw <= -0.35) || maxBack >= 0.6) clipsTurningMultiAxis++;
+      if (isBase && maxYaw >= 0.4) clipsUsingYawRight++;
+      if (isBase && minYaw <= -0.4) clipsUsingYawLeft++;
+      if (isBase && maxBack >= 0.6) clipsUsingBack++;
+      if (isBase && ((maxYaw >= 0.4 && minYaw <= -0.35) || maxBack >= 0.6)) clipsTurningMultiAxis++;
 
       const sig = sampleSig.join("|");
       roleClipSignatures.add(sig);
@@ -330,8 +335,9 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 12-frame
     }
   }
 
-  assert.equal(totalClips, 100, "20 professions × 5 occupation animations = 100 total clips");
-  assert.equal(allClipSignatures.size, totalClips, "every single occupation animation clip across all 20 roles is unique");
+  assert.equal(baseClips, 100, "retain all original base clips and quality thresholds");
+  assert.equal(totalClips, 400, "80 citizens × 5 occupation animations = 400 total clips");
+  assert.equal(allClipSignatures.size, totalClips, "every single occupation animation clip across all 80 roles is unique");
   assert.equal(usedMangaFrames.size, MANGA_ANIM_FRAMES.length, `all 12 illustrated manga frames (0..11) are actively choreographed across clips (used: ${[...usedMangaFrames].sort().join(",")})`);
   assert(clipsUsingSnap >= 90, `expected broad punchy snap usage across 100 clips (got ${clipsUsingSnap})`);
   assert(clipsUsingVibe >= 90, `expected broad high-energy vibe flurry usage across 100 clips (got ${clipsUsingVibe})`);
@@ -389,6 +395,24 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 12-frame
   assert.deepEqual(defaultBotAvatar("employee-a"), defaultBotAvatar("employee-a"));
   assert.equal(shade("#000000", 0.5), "#808080");
   assert.equal(shade("#ffffff", -1), "#000000");
+});
+
+test("collections are exact, and legacy default resolution is unchanged for old unconfigured citizens", () => {
+  assert.deepEqual(PIXEL_AVATAR_SERIES.map(({id,name,roles}) => [id,name,roles.length]), [
+    ["base","基础系列",20],["travel","世界终末旅行团",20],["lab","不正常动物研究所",20],["summer","童年时光",20],
+  ]);
+  assert.deepEqual(PIXEL_AVATAR_ROLES.slice(0,20), BASE_PIXEL_AVATAR_ROLES);
+  for (const series of PIXEL_AVATAR_SERIES) {
+    assert.equal(series.roles.filter(r=>r.gender==="female").length,10);
+    assert.equal(series.roles.filter(r=>r.gender==="male").length,10);
+  }
+  for (let i=0;i<200;i++) {
+    const seed="prior-bot-"+i;
+    let hash=2166136261;
+    for(const c of seed) hash=Math.imul(hash^c.charCodeAt(0),16777619)>>>0;
+    const role=BASE_PIXEL_AVATAR_ROLES[hash%20], color=PIXEL_AVATAR_COLORS[(hash>>>8)%PIXEL_AVATAR_COLORS.length];
+    assert.deepEqual(defaultPixelAvatar(seed),{role:role.id,gender:role.gender,color:color.id,hex:color.hex});
+  }
 });
 
 test("preset selection, clearing and reopening preserve the employee's own avatar without accepting an arbitrary blob reference", async () => {

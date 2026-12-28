@@ -37,6 +37,7 @@ let renderer = null;
 let audio = null;
 let rafId = 0;
 let startTime = 0;
+let displayedElapsed = 0;
 let canvasSettled = false;
 let settledElapsed = 0;
 let audioCues = { descent: false, tease: false, gold: false, impact: false, snap: false, stars: false };
@@ -64,7 +65,12 @@ function focusEnter() {
 }
 
 function tick(now) {
-  const elapsed = Math.max(0, now - startTime);
+  // Every callback in one RAF batch receives the same frame timestamp. A
+  // skip clicked after a slow earlier callback may already have rendered
+  // the reveal with a newer performance.now(). Never rewind that reveal
+  // (or unmount its live, selected avatar) using the earlier timestamp.
+  const elapsed = Math.max(displayedElapsed, now - startTime, 0);
+  displayedElapsed = elapsed;
   const nextPhase = summonPhaseAt(elapsed, false);
 
   if (nextPhase !== phase.value) {
@@ -106,6 +112,7 @@ function startCinematic() {
   rafId = 0;
   canvasSettled = false;
   settledElapsed = 0;
+  displayedElapsed = 0;
   clearStarTimers();
   audio?.stop();
   selectedClip.value = "";
@@ -119,6 +126,7 @@ function startCinematic() {
     phase.value = "reveal";
     canvasSettled = true;
     settledElapsed = SUMMON_TIMELINE.REVEAL_AT + 400;
+    displayedElapsed = settledElapsed;
     renderer?.render(settledElapsed);
     focusEnter();
     return;
@@ -140,7 +148,8 @@ function skipToReveal() {
   audioCues = { descent: true, tease: true, gold: true, impact: true, snap: true, stars: true };
   if (!reduced) {
     canvasSettled = false;
-    startTime = performance.now() - (SUMMON_TIMELINE.REVEAL_AT + 120);
+    displayedElapsed = Math.max(displayedElapsed, SUMMON_TIMELINE.REVEAL_AT + 120);
+    startTime = performance.now() - displayedElapsed;
     renderer?.triggerBurst();
     audio?.playImpact();
     scheduleStarTicks();
@@ -148,6 +157,7 @@ function skipToReveal() {
   } else {
     canvasSettled = true;
     settledElapsed = SUMMON_TIMELINE.REVEAL_AT + 400;
+    displayedElapsed = settledElapsed;
     renderer?.render(settledElapsed);
   }
   focusEnter();
@@ -365,7 +375,7 @@ onBeforeUnmount(() => {
       <section class="hero-info" :class="{ revealed: phase === 'reveal' }">
         <div class="info-eyebrow">
           <span class="new-badge">NEW</span>
-          <span class="constellation-tag">✦ {{ profile.constellation }}</span>
+          <span v-if="profile.constellation || profile.seriesName" class="constellation-tag">✦ {{ profile.constellation || profile.seriesName }}</span>
           <span class="role-chip">
             <span class="role-swatch" aria-hidden="true"></span>
             {{ profile.roleName }} · {{ profile.genderLabel }} · {{ profile.colorName }}

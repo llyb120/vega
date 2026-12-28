@@ -3,6 +3,7 @@ import {
   PIXEL_AVATAR_ROLES,
   resolvePixelAvatar,
 } from "../../shared/employee-avatars";
+import { RECOVERED_AVATAR_SERIES } from "../../shared/employee-avatar-series-data";
 
 /**
  * Genshin-inspired 5-star wish timeline (milliseconds).
@@ -123,6 +124,11 @@ export const ROLE_SUMMON_META = Object.freeze({
     constellation: "暗月座",
     quote: "悄然潜行、利落收工，眨眼间把杂事一扫而空。",
   },
+  // The delivered Atlas has the original epithets and quotes, but no separate
+  // constellation names for these series. Display their actual series instead.
+  ...Object.fromEntries(RECOVERED_AVATAR_SERIES.flatMap(series =>
+    series.roles.map(role => [role.id, { epithet: role.epithet, quote: role.quote, seriesName: series.name }])
+  )),
 });
 
 /** Determine the current animation phase from elapsed ms. */
@@ -169,6 +175,7 @@ export function resolveSummonProfile(employee) {
     accentHex: pixel.hex,
     epithet: summonMeta.epithet,
     constellation: summonMeta.constellation,
+    ...(summonMeta.seriesName && { seriesName: summonMeta.seriesName }),
     quote: summonMeta.quote,
     instructionPreview,
     stars: 5,
