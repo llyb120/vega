@@ -2996,7 +2996,7 @@ export class Chrome {
             const clipId = record && !tabSig.aborted && hooks?.clips?.remember(res, mappedSteps.length, {
               trail,
               url: String(res.view?.url || prevSnap?.url || ""),
-              caption:captureClipCaption(mappedSteps,args.notes,args.expectation,credentials,captionRedact,Math.max(0,Number(res.completed)||0)),
+              caption:captureClipCaption(mappedSteps,args.notes,args.expectation,credentials,captionRedact),
             });
             return clipId ? { clipId, ...out } : { videoSkipped: "无可用视频片段，沿用本次观察，勿重放操作", ...out };
           }

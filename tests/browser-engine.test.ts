@@ -235,21 +235,21 @@ test("unified browser_tabs / browser_view / browser_act / browser_eval / browser
   assert.match(fallback.videoSkipped, /勿重放/);
   recordedFixture=true;
   const recorded=await chrome.execute("owner",".",{operation:"browser_act",record:true,
-    steps:[{op:"click",id:1}],notes:"触发筛选",expectation:"列表出现符合条件的项目"},undefined,[],hooks);
+    steps:[{op:"click",id:1}],notes:"标签筛选是否生效",expectation:"列表出现符合条件的项目"},undefined,[],hooks);
   const capture=hooks.clips.list().find(c=>c.id===recorded.clipId);
-  assert.deepEqual(capture?.caption,{action:"点击",intent:"触发筛选",expectation:"列表出现符合条件的项目"});
+  assert.deepEqual(capture?.caption,{question:"标签筛选是否生效",expectation:"列表出现符合条件的项目"});
   const sent=reqs.findLast(r=>r.op==="act")!.args;
   assert(!("notes" in sent)&&!("expectation" in sent),"subtitle is host metadata, not a new extension or webpage command");
   const unsafe=await chrome.execute("owner",".",{operation:"browser_act",record:true,
     steps:[{op:"type",id:2,text:"typed-private-fixture"}],notes:"填写 typed-private-fixture",expectation:"显示 runtime-private-fixture"},undefined,[],hooks);
-  assert.deepEqual(hooks.clips.list().find(c=>c.id===unsafe.clipId)?.caption,{action:"填写"});
+  assert.deepEqual(hooks.clips.list().find(c=>c.id===unsafe.clipId)?.caption,undefined);
   assert(!JSON.stringify(hooks.clips.list().map(c=>c.caption)).includes("raw entered value"));
   let prepared=0;
   const checkedHooks={...hooks,prepareCaptionRedact:async()=>{prepared++;throw Error("historical guard unavailable");}};
   const guarded=await chrome.execute("owner",".",{operation:"browser_act",record:true,
     steps:[{op:"click",id:1}],notes:"打开筛选",expectation:"显示结果"},undefined,[],checkedHooks);
   assert.equal(prepared,1);
-  assert.deepEqual(hooks.clips.list().find(c=>c.id===guarded.clipId)?.caption,{action:"点击"},"guard failure omits all model captions, never replays action");
+  assert.deepEqual(hooks.clips.list().find(c=>c.id===guarded.clipId)?.caption,undefined,"guard failure omits all model captions, never replays action");
   recordedFixture=false;
   await chrome.execute("owner",".",{operation:"browser_act",record:true,
     steps:[{op:"click",id:1}],notes:"打开筛选",expectation:"显示结果"},undefined,[],checkedHooks);

@@ -13,7 +13,7 @@ import type { Files } from "./files";
 import { findFfmpegBinaries, probeVideo } from "./media";
 import type { Session } from "./store";
 import { assert, id, type Obj } from "./util";
-import { captionKey, captionTimeline, renderCaptionBands, type ClipCaption, type CaptionFrame, type CaptionBand, type CaptionObservation } from "./browser-video-caption";
+import { captionKey, captionTimeline, renderCaptionBands, type ClipCaption, type CaptionFrame, type CaptionBand } from "./browser-video-caption";
 
 const FPS = 15;
 const HARD_INPUT_MAX_FRAMES = 600;
@@ -282,13 +282,15 @@ export class BrowserClips {
       const output = join(dir, "verification.mp4");
       const cfg = resolveVideoTrimConfig({ ...this.configOverrides, ...config });
       const wantCaptions = captions && selected.some(clip => !!clip.caption);
-      const plain = await planVideoTimeline(selected, cfg, signal, wantCaptions);
+      // A partial attempt can still be important when its text was redacted.
+      const preserveAnchors = wantCaptions || (captions && selected.some(clip => clip.partial));
+      const plain = await planVideoTimeline(selected, cfg, signal, preserveAnchors);
       let frames: CaptionFrame[] = plain.timeline;
       if (frames.length < 2) return;
       let band: CaptionBand | undefined;
       if (wantCaptions) {
         try {
-          const annotated = captionTimeline(frames, selected, cfg.fps, new Map(plain.stats.clips.map(c=>[c.clipId,c.observation])));
+          const annotated = captionTimeline(frames, selected, cfg.fps);
           const {width} = videoDimensions(frames);
           if(width>=160) band = await renderCaptionBands(width, annotated.frames, signal);
           if(band) frames = annotated.frames;
@@ -364,6 +366,8 @@ export function sameScreen(
 
 export type TimedFrame = { frame: Frame; count: number; clipId?: string };
 
+type FrameObservation = "changed"|"unchanged"|"unconfirmed";
+
 export type VideoClipPlanSummary = {
   clipId: string;
   status: "kept" | "dropped_still" | "dropped_duplicate_retry";
@@ -372,7 +376,7 @@ export type VideoClipPlanSummary = {
   keptFrames: number;
   sceneCut: boolean;
   peakDiffRatio: number;
-  observation: CaptionObservation;
+  observation: FrameObservation;
 };
 
 export type VideoTimelinePlan = {
@@ -453,7 +457,7 @@ export async function planVideoTimeline(
 
     // Compare the actual opening and final captured pixels before any still
     // compression/scene-splicing. This is a visual observation, not a pass.
-    const observation:CaptionObservation=firstObserved&&lastObserved&&clip.frames.length>=2
+    const observation:FrameObservation=firstObserved&&lastObserved&&clip.frames.length>=2
       ? (sameScreen(firstObserved,lastObserved,cfg)?"unchanged":"changed"):"unconfirmed";
     const firstSample = clipKept[0].sample;
     const endSample = clipKept.at(-1)!.sample;
@@ -473,7 +477,7 @@ export async function planVideoTimeline(
       // Preserve a single meaningful partial-failure boundary even when the real
       // screen did not visibly change. Subsequent identical attempts are still
       // removed. No prior clip's screen receives this clip's outcome caption.
-      if (preserveCaptionAnchors && clip.caption && clip.partial &&
+      if (preserveCaptionAnchors && clip.partial &&
           (!prevClipPartial || trailKey !== prevClipTrailKey)) {
         timeline.at(-1)!.count = clipBoundaryHoldFrames;
         timeline.push({ frame:clipKept.at(-1)!.frame, count:endHoldFrames, clipId:clip.id });
@@ -503,7 +507,7 @@ export async function planVideoTimeline(
     // Step 3: Gently trim ONLY consecutive duplicate no-progress retries (preserve the 1st error/attempt!).
     const noNetProgress = startSameAsPrev && endSameAsPrev && (Boolean(clip.partial) || peakDiffRatio <= cfg.duplicateRetryMaxPeakDiffRatio);
     const matchesPreviousRetry =
-      !(preserveCaptionAnchors&&clip.caption&&clip.partial&&!prevClipPartial) && noNetProgress && (
+      !(preserveCaptionAnchors&&clip.partial&&!prevClipPartial) && noNetProgress && (
         prevClipNoProgress ||
         (Boolean(clip.partial) && prevClipPartial) ||
         (Boolean(trailKey) && trailKey === prevClipTrailKey)
