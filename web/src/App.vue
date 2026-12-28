@@ -488,12 +488,16 @@ function cancelChatMatterNavigation(){
   chatMatterNavigationSeq++;chatMatterNavigation?.abort();chatMatterNavigation=null;
 }
 watch([view,selectedEmployee,employeeTab,employeeTaskFocus,employeeSession,selectedChatTaskId],cancelChatMatterNavigation,{flush:"sync"});
+function visibleChatMatterSource(){
+  return employeeWorkspaceActive.value&&chatVisible.value&&!creatingEmployee.value&&!employee.value.readOnly&&
+    employee.value.id===selectedEmployee.value&&employeeTabs.value.some(([id])=>id==="chat");
+}
 async function openChatMatterSource(taskId){
-  const bot=selectedEmployee.value,actor=user.value?.id;
-  if(!bot||!actor||view.value!=="employee"||employeeTab.value!=="chat")return;
+  const bot=selectedEmployee.value,actor=user.value?.id,fromTab=employeeTab.value;
+  if(!bot||!actor||!visibleChatMatterSource())return;
   const seq=++chatMatterNavigationSeq;
   chatMatterNavigation?.abort();const request=chatMatterNavigation=new AbortController();
-  const current=()=>seq===chatMatterNavigationSeq&&!request.signal.aborted&&selectedEmployee.value===bot&&user.value?.id===actor&&view.value==="employee"&&employeeTab.value==="chat";
+  const current=()=>seq===chatMatterNavigationSeq&&!request.signal.aborted&&selectedEmployee.value===bot&&user.value?.id===actor&&employeeTab.value===fromTab&&visibleChatMatterSource();
   try{
     const result=await api("/employees/"+encodeURIComponent(bot)+"/matters?view=directory&from="+encodeURIComponent(taskId),"GET",undefined,{signal:request.signal,priority:"high"});
     if(!current())return;
@@ -917,6 +921,56 @@ async function httpApi(path, method = "GET", data, options) {
 const inspectedSession = computed(() => view.value === "debug" ? pageSub.value : view.value === "group" ? selectedGroupTask.value?.session : employeeSession.value);
 const groupWorkspaceActive = computed(() => view.value === "group" && !selectedGroupTask.value?.session);
 const employeeWorkspaceActive = computed(() => view.value === "employee" && !inspectedSession.value);
+// Keep the original conversation beside a reversible workspace panel on
+// an actually wide host. A shared read-only viewer never gains a chat.
+const conversationSurface = ref(null), conversationWidth = ref(0), panelRatio = ref(null), panelDrag = ref(null);
+const workspacePanelOpen = computed(() => ["intent","artifacts","intentions"].includes(employeeTab.value));
+const desktopSplit = computed(() => workspacePanelOpen.value && !employee.value.readOnly &&
+  employeeTabs.value.some(([id])=>id==="chat") && conversationWidth.value >= 920);
+const panelMin = 430, chatMin = 420, splitGap = 8;
+const panelMax = computed(() => Math.max(panelMin,conversationWidth.value-chatMin-splitGap));
+const panelWidth = computed(() => Math.round(Math.min(panelMax.value,Math.max(panelMin,
+  panelRatio.value===null?Math.min(880,conversationWidth.value*.50):conversationWidth.value*panelRatio.value))));
+const chatVisible = computed(() => employeeTab.value === "chat" || desktopSplit.value);
+const chatCompact = computed(() => narrow.value || desktopSplit.value&&conversationWidth.value-panelWidth.value-splitGap<610);
+watch(conversationSurface,(el,_old,onCleanup)=>{
+  if(!el)return;
+  const measure=()=>{const width=el.getBoundingClientRect().width;if(width>0)conversationWidth.value=width;};
+  measure();
+  if(typeof ResizeObserver!=="undefined"){const observer=new ResizeObserver(measure);observer.observe(el);onCleanup(()=>observer.disconnect());}
+},{flush:"post"});
+// A same-tab Bot switch resets visited tabs even if the split remains
+// true. Keep chat visited for this actual authorization, not a former Bot.
+watch([desktopSplit,()=>visitedEmployeeTabs.value.has("chat")],([value,visited])=>{
+  if(value&&!visited)markEmployeeTabVisited("chat");
+  if(!value)panelDrag.value=null;
+},{flush:"sync"});
+// Width change, view hide or a fresh permission/session incarnation can
+// also invalidate a pending left-chat source; tab/Bot watchers remain.
+watch([chatVisible,employeeWorkspaceActive,()=>employee.value.readOnly,employeeChatEpoch],cancelChatMatterNavigation,{flush:"sync"});
+function resizeWorkspacePanel(width){
+  if(!desktopSplit.value||conversationWidth.value<=0)return;
+  panelRatio.value=Math.min(panelMax.value,Math.max(panelMin,width))/conversationWidth.value;
+}
+function startPanelDrag(event){
+  if(event.button!==0||!desktopSplit.value)return;
+  event.preventDefault();panelDrag.value=event.pointerId;
+  event.currentTarget.setPointerCapture(event.pointerId);
+}
+function movePanelDrag(event){
+  if(panelDrag.value===event.pointerId&&desktopSplit.value)resizeWorkspacePanel(conversationSurface.value.getBoundingClientRect().right-event.clientX-splitGap/2);
+}
+function endPanelDrag(event){if(panelDrag.value===event.pointerId)panelDrag.value=null;}
+function panelResizeKey(event){
+  const sizes={ArrowLeft:panelWidth.value+32,ArrowRight:panelWidth.value-32,Home:panelMin,End:panelMax.value};
+  if(!(event.key in sizes))return;event.preventDefault();resizeWorkspacePanel(sizes[event.key]);
+}
+function closeWorkspacePanel(){
+  if(!desktopSplit.value)return;
+  const bot=selectedEmployee.value;void employeeTabChanged("chat");
+  void nextTick(()=>{if(selectedEmployee.value===bot&&employeeTab.value==="chat")document.querySelector('.employee-header [aria-current="page"]')?.focus({preventScroll:true});});
+}
+
 // This flag belongs to this window only. Seeing another device's active
 // progress is not permission to open a dialog here.
 const tutorialWindow = ref(false), tutorialSettled = ref(false), tutorialExamplesWindow=ref(false);
@@ -3778,9 +3832,10 @@ const unread = useUnread(
             @menu="openNavigation"
           />
           <p v-if="employeeError" class="banner error" role="alert"><span>{{ employeeError }}</span><button class="icon" aria-label="关闭错误提示" @click="employeeError = ''"><Icon name="close" :size="14" /></button></p>
+          <div ref="conversationSurface" v-show="employeeTab==='chat'||workspacePanelOpen" class="employee-conversation-surface" :class="{'desktop-workspace-split':desktopSplit}" :style="{'--workspace-panel-width':panelWidth+'px'}">
           <div
-            v-if="!employee.readOnly && visitedEmployeeTabs.has('chat') && selectedEmployee && employee.id === selectedEmployee"
-            v-show="employeeTab === 'chat'"
+            v-if="!employee.readOnly && (visitedEmployeeTabs.has('chat')||desktopSplit) && selectedEmployee && employee.id === selectedEmployee"
+            v-show="chatVisible"
             class="employee-chat-layout"
           >
             <div class="chat-main">
@@ -3788,7 +3843,7 @@ const unread = useUnread(
                 <Icon name="hand" :size="16" /><span><strong>{{ attentionTasks.length }} 项需要你处理</strong><span class="truncate">{{ attentionTasks[0].text }}</span></span><Icon name="right" :size="16" />
               </button>
               <EmployeeChat
-                :compact="narrow"
+                :compact="chatCompact"
                 :shared="employee.mine === false" :tag="employee.taskTag" :has-history="employee.hasHistory"
                 :continuous="continuousChat"
                 :key="user.id + ':' + selectedEmployee + ':' + employeeChatEpoch"
@@ -3803,7 +3858,7 @@ const unread = useUnread(
                 :sleep-source="employee.sleepSource"
                 :sleep-schedule="employee.sleepSchedule"
                 :can-manage="!!employee.canManage"
-                :active="employeeWorkspaceActive && !creatingEmployee && employeeTab === 'chat'"
+                :active="employeeWorkspaceActive && !creatingEmployee && chatVisible"
                 :summary="selectedEmployeeSummary"
                 :composer="employeeComposers[selectedEmployee]"
                 :revision="employeeChatVersion"
@@ -3824,20 +3879,10 @@ const unread = useUnread(
               />
             </div>
           </div>
-          <div v-if="employeeWorkspaceActive && employeeTab === 'browser' && selectedEmployee && (employee.canManage || employee.canAccessBrowser)" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="employeeWorkspaceActive && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
-          <div v-if="employeeTab === 'sharing' && employee.canManage" class="employee-tab-pane">
-            <div class="page-scroll">
-              <BotSharing ref="sharingPanel" :key="selectedEmployee" :api="api" :employee="employee" />
-            </div>
-          </div>
-          <div v-if="employeeTab === 'experience' && !employee.readOnly && employee.id === selectedEmployee" class="employee-tab-pane">
-            <div class="page-scroll">
-              <BotExperience :key="user.id + ':' + selectedEmployee" :api="api" :employee-id="selectedEmployee" :name="employee.name" :avatar="employee.avatar" :viewer="user" :owner="employee.mine" />
-            </div>
-          </div>
-          <div v-if="employeeTab === 'settings' && employee.mine === false && selectedEmployee && employee.id === selectedEmployee" class="page-scroll">
-            <BotSharedSettings :key="selectedEmployee" :api="api" :employee="employee" :leaving="employeeLeaving" @changed="applySharedSettings" @leave="leaveEmployeeShare" />
-          </div>
+            <div v-if="desktopSplit" class="workspace-split-divider" :class="{dragging:panelDrag!==null}" role="separator" tabindex="0" aria-orientation="vertical"
+              aria-label="调整对话与工作区宽度" :aria-valuemin="panelMin" :aria-valuemax="panelMax" :aria-valuenow="panelWidth"
+              @pointerdown="startPanelDrag" @pointermove="movePanelDrag" @pointerup="endPanelDrag" @pointercancel="endPanelDrag" @lostpointercapture="endPanelDrag" @keydown="panelResizeKey"></div>
+            <div v-show="workspacePanelOpen" class="employee-workspace-panel">
           <details v-if="employee.readOnly && employeeTab === 'intent' && employee.alerts?.length" class="bot-alerts">
             <summary>任务通知 · {{ employee.alerts.filter(a => !a.read).length }} 条未读</summary>
             <button v-for="alert in employee.alerts" :key="alert.id" type="button" class="ghost" @click="openBotAlert(alert)">
@@ -3851,8 +3896,8 @@ const unread = useUnread(
                 :key="user.id + ':' + selectedEmployee + ':' + Boolean(employee.mine) + ':' + Boolean(employee.readOnly) + ':' + user.role + ':' + employeeChatEpoch"
                 :employee-id="selectedEmployee" :api="api"
                 :tasks="employee.tasks" :active="employeeWorkspaceActive && employeeTab === 'intent'" :live-revision="employeeIntentRevision"
-                :preferred-task-id="employeeMatterAnchor || employeeIntentAnchor" :route-anchor="employeeMatterAnchor" :read-only="!canExecute || !!employee.readOnly"
-                @close="employeeTab = 'chat'" @open-chat="employeeTab = 'chat'"
+                :side-panel="desktopSplit" :preferred-task-id="employeeMatterAnchor || employeeIntentAnchor" :route-anchor="employeeMatterAnchor" :read-only="!canExecute || !!employee.readOnly"
+                @close="closeWorkspacePanel()" @open-chat="employeeTab = 'chat'"
                 @select-anchor="employeeIntentAnchor = $event" @navigate-anchor="navigateMatterAnchor" @invalid-anchor="clearInvalidMatterAnchor" @open-artifacts="openMatterArtifacts"
                 @refresh-list="refreshEmployee(false, { fresh: true })"
                 @open-task="openEmployeeTask"
@@ -3862,8 +3907,24 @@ const unread = useUnread(
           <div v-if="['artifacts','intentions'].includes(employeeTab)&&employeeWorkspaceActive&&selectedEmployee&&employee.id===selectedEmployee&&user&&selectedEmployeeSummary&&employeeTabs.some(([id])=>id===employeeTab)" class="employee-tab-pane">
             <BotArtifactWorkspace :key="employeeTab+':'+user.id+':'+selectedEmployee+':'+Boolean(employee.mine)+':'+Boolean(employee.readOnly)+':'+user.role+':'+employeeChatEpoch"
               :employee-id="selectedEmployee" :api="api" :tasks="employee.tasks" :focus="employeeTab==='artifacts'?employeeArtifactFocus:undefined" :read-only="!canExecute || !!employee.readOnly"
-              :mode="employeeTab" :live-revision="employeeIntentRevision"
-              @clear-focus="employeeArtifactFocus=null" @open-matter="openArtifactMatter" @open-task="openEmployeeTask"/>
+              :side-panel="desktopSplit" :mode="employeeTab" :live-revision="employeeIntentRevision"
+              @close="closeWorkspacePanel()" @clear-focus="employeeArtifactFocus=null" @open-matter="openArtifactMatter" @open-task="openEmployeeTask"/>
+          </div>
+            </div>
+          </div>
+          <div v-if="employeeWorkspaceActive && employeeTab === 'browser' && selectedEmployee && (employee.canManage || employee.canAccessBrowser)" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="employeeWorkspaceActive && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
+          <div v-if="employeeTab === 'sharing' && employee.canManage" class="employee-tab-pane">
+            <div class="page-scroll">
+              <BotSharing ref="sharingPanel" :key="selectedEmployee" :api="api" :employee="employee" />
+            </div>
+          </div>
+          <div v-if="employeeTab === 'experience' && !employee.readOnly && employee.id === selectedEmployee" class="employee-tab-pane">
+            <div class="page-scroll">
+              <BotExperience :key="user.id + ':' + selectedEmployee" :api="api" :employee-id="selectedEmployee" :name="employee.name" :avatar="employee.avatar" :viewer="user" :owner="employee.mine" />
+            </div>
+          </div>
+          <div v-if="employeeTab === 'settings' && employee.mine === false && selectedEmployee && employee.id === selectedEmployee" class="page-scroll">
+            <BotSharedSettings :key="selectedEmployee" :api="api" :employee="employee" :leaving="employeeLeaving" @changed="applySharedSettings" @leave="leaveEmployeeShare" />
           </div>
           <div v-if="visitedEmployeeTabs.has('tasks') && selectedEmployee" v-show="employeeTab === 'tasks'" class="employee-tab-pane">
             <EmployeeTasks
@@ -4027,6 +4088,14 @@ const unread = useUnread(
 .employee-workspace { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .employee-workspace > .banner { flex: none; }
 .employee-workspace > .page-scroll { padding: 20px 24px; }
+.employee-conversation-surface { flex:1;display:flex;min-width:0;min-height:0;overflow:hidden; }
+.employee-workspace-panel { flex:1;display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden; }
+.desktop-workspace-split .employee-workspace-panel { flex:0 0 var(--workspace-panel-width); width:var(--workspace-panel-width); }
+.desktop-workspace-split .employee-chat-layout { flex:1 1 0; }
+.workspace-split-divider { position:relative;flex:0 0 8px;min-height:0;cursor:col-resize;touch-action:none;user-select:none;outline:none; }
+.workspace-split-divider::before { content:"";position:absolute;inset:0 auto 0 3px;width:1px;background:var(--border); }
+.workspace-split-divider:hover::before,.workspace-split-divider.dragging::before,.workspace-split-divider:focus-visible::before { width:2px;background:var(--accent); }
+.workspace-split-divider:focus-visible { background:var(--accent-soft); }
 .employee-tab-pane { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .matter-page { display:flex; flex:1; min-width:0; min-height:0; overflow:hidden; }
 .employee-chat-layout { position: relative; display: flex; flex: 1; min-height: 0; min-width: 0; }

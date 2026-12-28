@@ -12,7 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
  */
 export async function browserFixtureResult(
   browser: string, url: string, profile: string,
-  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string; touch?: boolean; screenshotPath?: string; allowPopups?: boolean; reducedMotion?: boolean; allowFixtureEscape?: boolean; allowFixtureTab?: boolean } = {},
+  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string; touch?: boolean; screenshotPath?: string; allowPopups?: boolean; reducedMotion?: boolean; allowFixtureEscape?: boolean; allowFixtureTab?: boolean; allowFixtureKey?: boolean } = {},
 ): Promise<string> {
   const address = new URL(url);
   if (address.protocol !== "http:" || address.hostname !== "127.0.0.1")
@@ -102,6 +102,11 @@ export async function browserFixtureResult(
           if(!pressedTabs.has(result)){
             pressedTabs.add(result);
             for(const type of ["rawKeyDown","keyUp"])await call("Input.dispatchKeyEvent",{type,key:"Tab",code:"Tab",windowsVirtualKeyCode:9},sessionId);
+          }
+        } else if(opts.allowFixtureKey&&typeof result==="string"&&/^press-key:(ArrowLeft|ArrowRight|Home|End):[a-z0-9-]+$/.test(result)){
+          if(!pressedTabs.has(result)){pressedTabs.add(result);const key=result.split(":")[1],code=key;
+            const keys:Record<string,number>={ArrowLeft:37,ArrowRight:39,Home:36,End:35};
+            for(const type of ["rawKeyDown","keyUp"])await call("Input.dispatchKeyEvent",{type,key,code,windowsVirtualKeyCode:keys[key]},sessionId);
           }
         } else if (typeof result === "string" && result.trim() && result !== "pending") {
           // The report fixture requests a passing screenshot; the toolbar also

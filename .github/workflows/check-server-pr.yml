@@ -216,6 +216,8 @@ jobs:
           # Separate real fixture Auth lifecycles; do not exceed the shared login quota.
           VEGA_MATTER_SCENARIOS=active-order,active-order-readonly,active-order-directory,matter-revisions,matter-revisions-readonly,chat-matter-link,rsi-record-fallback,unified-shell,unified-shell-readonly,revision-reference,intention-markdown,nav-cold-readonly,artifact-versions node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           VEGA_MATTER_SCENARIOS=refresh-matter,refresh-artifact,refresh-matter-revoke,refresh-artifact-revoke,refresh-paged-matter,refresh-paged-artifact,refresh-ended-intent,refresh-remove-matter-slot,refresh-remove-artifact-slot,refresh-remove-opened-slot,refresh-pending-older,refresh-remove-recheck-slot,responsive-tag-long,responsive node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
+          VEGA_MATTER_SCENARIOS=desktop-side-panel,desktop-side-panel-readonly,desktop-side-panel-artifacts,desktop-side-panel-switch,chat-side-matter-link,desktop-side-badge-switch,navigation,nav-cold node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
+          VEGA_MATTER_SCENARIOS=artifacts,artifact-preview,artifact-readonly,artifact-cross-bot,artifact-revoke node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
 
 
   managed-browser-admission:
