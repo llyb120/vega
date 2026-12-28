@@ -24,6 +24,10 @@ test("historical matter projection survives DB restart; long explicit lineage an
   const list=await request().list(),byLeaf=await request().byTask("old-"+(num-1));
   assert.equal(list.items[0].anchor,"old-0","do not show empty directory while the root is on a later page");
   assert.equal(byLeaf?.id,list.items[0].id);
+  const directory=[...list.items];let pageCursor=list.before;
+  for(let i=0;pageCursor&&i<20;i++){const p=await request().list(pageCursor);directory.push(...p.items);pageCursor=p.before;}
+  assert(!pageCursor);assert.deepEqual(directory.map(x=>x.anchor),["old-0"],"sparse legacy root must not be emitted twice across directory pages");
+
   const all:string[]=[];let next:string|undefined=undefined;
   do{const page=await request().records("old-0",next);assert(page);all.push(...page.records.map(r=>r.task));next=page.before;}while(next);
   assert.equal(new Set(all).size,num);assert.equal(all.length,num);assert.deepEqual(all,Array.from({length:num},(_,i)=>"old-"+(num-1-i)));
@@ -33,7 +37,7 @@ test("historical matter projection survives DB restart; long explicit lineage an
  const first=await reads();await s.close();s=await Store.open(path);assert.deepEqual(await reads(),first);
 });
 
-test("directory state follows proven active descendants, never guesses completion or a partial active scan",async t=>{
+test("directory state follows proven active descendants beyond the old partial active scan",async t=>{
  const dir=await mkdtemp(join(tmpdir(),"matter-activity-")),s=await Store.open(join(dir,"state.db"));
  t.after(async()=>{await s.close();await rm(dir,{recursive:true,force:true});});
  const scope={employee:"activity-bot",owner:"owner",user:"owner",mine:true};
@@ -48,8 +52,8 @@ test("directory state follows proven active descendants, never guesses completio
  assert.equal(result.items.find(x=>x.anchor===other.id)?.activity,"quiet");
  await save({...child,status:"queued"},true);
  assert.equal((await read().list(undefined,undefined,root.id)).focused?.activity,"queued");
- // 128 newer active rows exceed the bound before the child is seen. The
- // exact older focused root remains accessible, but its state is unknown.
+ // Older active children remain exact even behind more than 128 newer
+ // active rows. The index is paged by metadata, not old history bodies.
  await s.transaction(async()=>{for(let n=0;n<128;n++)await save(row("new-"+n,10+n,"queued"),true);});
- assert.equal((await read().list(undefined,undefined,root.id)).focused?.activity,"unknown");
+ assert.equal((await read().list(undefined,undefined,root.id)).focused?.activity,"queued");
 });

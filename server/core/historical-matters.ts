@@ -13,6 +13,11 @@ import {RSI_MATTER_GRANT,RSI_MATTER_WORK,validRsiGrant,validRsiMatterWork,type R
 export type ArchiveView={employee:string;owner:string;user:string;mine:boolean;alignment?:boolean;share?:BotShare};
 type Item={id:string;anchor:string;title:string;tag?:string;createdAt?:number;historical?:true};
 type Activity="working"|"waiting"|"queued"|"quiet"|"unknown";
+type DirectoryItem=Item&{activity:Activity;canReply?:boolean;recent?:{key:string;at:number;kind:string;title:string;text?:string}};
+type DirectoryCursor={phase:"active";stamp:string;offset:number}|{phase:"quiet";stamp?:string;after?:string;skip?:string};
+const directoryPageSize=30;
+const activityTime=(item:DirectoryItem)=>item.recent?.at||item.createdAt||0;
+const byActiveProgress=(a:DirectoryItem,b:DirectoryItem)=>activityRank[b.activity]-activityRank[a.activity]||activityTime(b)-activityTime(a)||(a.id===b.id?0:a.id<b.id?-1:1);
 const activityRank:Record<Activity,number>={unknown:0,quiet:1,queued:2,waiting:3,working:4};
 function liveActivity(status:string):Activity{
  if(["running","recovering","in_progress"].includes(status))return "working";
@@ -78,6 +83,21 @@ function parse(row:any):Shape|undefined{
 function after(before?:string){if(before===undefined)return [];const m=/^(\d{1,16}):(\d{1,16})$/.exec(before);
  if(!m||!integer(+m[1])||!integer(+m[2]))throw Error("Invalid history cursor");return [+m[1],+m[2]];}
 export const validHistoryCursor=(v:string)=>{try{after(v);return true;}catch{return false;}};
+// A directory phase is distinct from an original-record cursor. The stamp
+// is computed only from the currently authorized active matters; it is not
+// a global task sequence, a grant, or a raw server-wide activity count.
+function directoryCursor(v?:string):DirectoryCursor|undefined{
+ if(v===undefined)return;
+ const a=/^a:([a-f0-9]{64}):(\d{1,16})$/.exec(v);
+ if(a&&Number.isSafeInteger(+a[2])&&+a[2]>0)return {phase:"active",stamp:a[1],offset:+a[2]};
+ const q=/^q:([a-f0-9]{64}):(start|\d{1,16}:\d{1,16})(?::([a-f0-9]{64}))?$/.exec(v);
+ if(q&&(q[2]==="start"||validHistoryCursor(q[2])))return {phase:"quiet",stamp:q[1],...(q[2]!=="start"&&{after:q[2]}),...(q[3]&&{skip:q[3]})};
+ // An existing client may still have the old history keyset in memory.
+ if(validHistoryCursor(v))return {phase:"quiet",after:v};
+ throw Error("Invalid matter directory cursor");
+}
+export const validDirectoryCursor=(v:string)=>{try{directoryCursor(v);return true;}catch{return false;}};
+
 export const projectedIntentKeyPattern=/^\d{16}:\d{16}:h:[a-f0-9]{64}$/;
 export const projectedArchiveKeyPattern=/^\d{16}:\d{16}:[ar]:[a-f0-9]{64}$/;
 const eventDigest=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
@@ -320,44 +340,98 @@ export class HistoryCatalog {
   await this.primeRsi(tasks);
   return rows;
  }
- async list(before?:string,focus?:string,source?:string){
-  const items:Item[]=[];let cursor=before,more=false,firstVisible:Item|undefined;
-  for(let i=0;i<4;i++){
-   const rows=await this.scan(cursor,"",[],32);
-   for(let k=0;k<rows.length;k++){
-    const r=rows[k],item=await this.byTask(r.id);
-    firstVisible??=item;
-    if(item&&item.anchor===r.id)items.push(item);
-    cursor=r.created+":"+r.seq;more=k+1<rows.length||rows.length===32;
-    if(items.length===30)break;
-   }
-   if(rows.length<32&&items.length!==30)more=false;
-   if(!more||items.length===30)break;
-  }
-  // A first page full of children of one very old root still has a real
-  // matter. Re-use its canonical ID; the selector de-duplicates across pages.
-  if(!items.length&&firstVisible&&more)items.push(firstVisible);
-  const focused=focus?await this.exact(focus):source?await this.byTask(source):undefined;
-  // Read only bounded active-row metadata. A terminal anchor is not a
-  // finished matter: a validated historical or registered descendant may
-  // still be running. Never label unexamined membership "completed".
-  const wanted=new Set([...items,...(focused?[focused]:[])].map(x=>x.id));
-  const states=new Map<string,Activity>();
-  let activeCursor:string|undefined,complete=wanted.size===0;
-  for(let p=0;wanted.size&&p<4;p++){
-   const rows=await this.scan(activeCursor,"AND active=1",[],32);
+ /** Read the active index in small metadata batches, never traverse the
+  * historical backlog to estimate activity. The same authorization and
+  * registered/legacy/RSI identity projector supplies the canonical entry.
+  * This replaces the old 128-row guess, which could hide an older running
+  * child behind terminal history. */
+ private async activeDirectory(){
+  const items=new Map<string,DirectoryItem>();let cursor:string|undefined;
+  for(;;){
+   const rows=await this.scan(cursor,"AND active=1",[],64);
    for(const row of rows){
     const t=this.cache.get(row.id);if(!t||!activeHistory(t.status))continue;
-    const item=await this.item(t);if(!item||!wanted.has(item.id))continue;
-    const state=liveActivity(t.status),prior=states.get(item.id)||"unknown";
-    if(activityRank[state]>activityRank[prior])states.set(item.id,state);
+    const item=await this.item(t);if(!item)continue;
+    const state=liveActivity(t.status),prior=items.get(item.id);
+    if(!prior||activityRank[state]>activityRank[prior.activity])items.set(item.id,{...item,activity:state});
    }
-   if(rows.length<32){complete=true;break;}
-   if([...wanted].every(id=>states.get(id)==="working"))break;
-   const tail=rows.at(-1)!;activeCursor=tail.created+":"+tail.seq;
+   if(rows.length<64)break;
+   const tail=rows.at(-1)!;cursor=tail.created+":"+tail.seq;
   }
-  const withActivity=(item:Item)=>({...item,activity:complete?states.get(item.id)||"quiet":states.get(item.id)==="working"?"working":"unknown"});
-  return {items:items.map(withActivity),...(more&&{before:cursor}),...(focus||source?{focused:focused?withActivity(focused):null}:{})};
+  return items;
+ }
+ private async quietDirectory(active:Map<string,DirectoryItem>,cap:number,start?:string,skip?:string){
+  const items:DirectoryItem[]=[];let cursor=start,more=false,firstVisible:Item|undefined;
+  // The persisted status/active metadata are maintained together by
+  // putEmployeeTask. Retain old/unknown status rows rather than assigning
+  // them an invented active state. Still verify all canonical memberships.
+  const relevant="AND (active=0 OR status IS NULL OR status NOT IN ('queued','running','recovering','deferred','waiting','approval','review_paused','review_pending','pending','in_progress','blocked','paused'))";
+  for(let i=0;i<4;i++){
+   const rows=await this.scan(cursor,relevant,[],32);
+   for(let k=0;k<rows.length;k++){
+    const r=rows[k],item=await this.byTask(r.id);
+    if(item&&!active.has(item.id)&&(!skip||eventDigest(item.anchor)!==skip)){
+     firstVisible??=item;
+     if(item.anchor===r.id)items.push({...item,activity:"quiet"});
+    }
+    cursor=r.created+":"+r.seq;more=k+1<rows.length||rows.length===32;
+    if(items.length===cap)break;
+   }
+   if(rows.length<32&&items.length!==cap)more=false;
+   if(!more||items.length===cap)break;
+  }
+  // A sparse page at the beginning of an old chain may contain only its
+  // children; keep the proved original visible, without manufacturing a new
+  // entry or borrowing a currently active matter into the terminal phase.
+  if(!start&&!items.length&&firstVisible&&more){items.push({...firstVisible,activity:"quiet"});
+   // The original root may be on a later keyset page. Its real stable
+   // anchor already occupied a row in this continuation, so do not emit
+   // that same thing again when the scanner reaches the root.
+   skip=eventDigest(firstVisible.anchor);
+  }
+  return {items,...(more&&cursor&&{before:cursor}),...(skip&&{skip})};
+ }
+ async list(before?:string,focus?:string,source?:string,decorate:(items:DirectoryItem[])=>Promise<DirectoryItem[]>=async items=>items){
+  const active=await this.activeDirectory();
+  const stamp=eventDigest([this.v.employee,this.v.owner,this.v.user,this.v.mine,[...active.values()]
+    .map(i=>[i.id,i.activity]).sort((a,b)=>String(a[0])<String(b[0])?-1:String(a[0])>String(b[0])?1:0)]);
+  const prior=directoryCursor(before);let phase=prior?.phase||"active",reset=false,items:DirectoryItem[]=[],next:string|undefined;
+  // A terminal-page continuation only needs the current authorized active
+  // identity set. Do not repeatedly fetch all active publication summaries
+  // just to page through older finished work.
+  if(prior?.phase==="quiet"&&prior.stamp&&prior.stamp!==stamp){phase="active";reset=true;}
+  let activeWithProgress:DirectoryItem[]=[];
+  if(phase==="active"){
+   const all=[...active.values()];
+   for(let i=0;i<all.length;i+=directoryPageSize)activeWithProgress.push(...await decorate(all.slice(i,i+directoryPageSize)));
+   activeWithProgress.sort(byActiveProgress);
+   const orderStamp=eventDigest([stamp,activeWithProgress.map(i=>[i.id,i.activity,i.recent?.key||null,activityTime(i)])]);
+   let offset=0;
+   if(prior?.phase==="active"){
+    if(prior.stamp===orderStamp&&prior.offset<activeWithProgress.length)offset=prior.offset;
+    else reset=true;
+   }
+   items=activeWithProgress.slice(offset,offset+directoryPageSize);
+   if(offset+items.length<activeWithProgress.length)next="a:"+orderStamp+":"+(offset+items.length);
+  }
+  if(!next){
+   const quietStart=phase==="quiet"&&!reset&&prior?.phase==="quiet"?prior.after:undefined;
+   const skip=phase==="quiet"&&!reset&&prior?.phase==="quiet"?prior.skip:undefined;
+   const room=directoryPageSize-items.length;
+   if(room){
+    const page=await this.quietDirectory(active,room,quietStart,skip);
+    items.push(...await decorate(page.items));
+    if(page.before)next="q:"+stamp+":"+page.before+(page.skip?":"+page.skip:"");
+   }else{
+    // This active page ends exactly at the boundary. Another page exists
+    // only if the bounded history probe found a row or an unscanned tail.
+    const probe=await this.quietDirectory(active,1,quietStart,skip);
+    if(probe.items.length||probe.before)next="q:"+stamp+":"+(quietStart||"start")+(skip?":"+skip:"");
+   }
+  }
+  const focused=focus?await this.exact(focus):source?await this.byTask(source):undefined;
+  const state=focused&&(items.find(i=>i.id===focused.id)||activeWithProgress.find(i=>i.id===focused.id)||((await decorate([{...focused,activity:active.get(focused.id)?.activity||"quiet"}]))[0]));
+  return {items,...(next&&{before:next}),...(reset&&{reset:true as const}),...(focus||source?{focused:state||null}:{})};
  }
  // Ordinary registered versions keep the existing recorded timeline. These
  // are exclusively present-tense projections of original unregistered tasks

@@ -21,7 +21,8 @@ const listing=ref(false),directory=shallowRef([]),directoryCursor=ref(""),select
 const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),inline=shallowRef(null),problem=ref(""),busy=ref(false),busyDetail=ref(false),passiveBusy=ref(false),loaded=ref(false);
 const archive=shallowRef([]),archiveCursor=ref(""),archiveOpen=ref(false);
 const choice=computed(()=>directory.value.find(item=>item.id===selected.value));
-const directoryRows=computed(()=>[...directory.value].sort((a,b)=>(b.recent?.at||b.createdAt||0)-(a.recent?.at||a.createdAt||0)));
+const directoryRank=item=>({working:3,waiting:2,queued:1})[item?.activity]||0;
+const directoryRows=computed(()=>[...directory.value].sort((a,b)=>directoryRank(b)-directoryRank(a)||(b.recent?.at||b.createdAt||0)-(a.recent?.at||a.createdAt||0)||(a.id===b.id?0:a.id<b.id?-1:1)));
 const chronological=computed(()=>[...cards.value].reverse());
 const workspaceRoot=ref(null),detailHeading=ref(null),detailScroll=ref(null),directoryScroll=ref(null),menu=ref(false),drafts=ref({}),replyNotice=ref("");
 let directoryPosition=0,detailPosition=0,resumeAnchor="",observer;
@@ -107,7 +108,8 @@ async function list(more=false,preferred=props.preferredTaskId,reload=true){
  const val=await props.api("/employees/"+E(bot)+"/matters"+(query.size?"?"+query:""),"GET",undefined,{signal:req.signal,priority:"high"});
  if(dead||seq!==directoryGeneration||bot!==props.employeeId)return;
  if(focus&&!resolveOld&&val.focused!==null&&val.focused?.id!==focus)throw Error("stale matter focus");
- const page=[...(more?directory.value.map(i=>i.id===focus?val.focused:i).filter(Boolean):[]),...val.items];
+ const continuing=more&&!val.reset;
+ const page=[...(continuing?directory.value.map(i=>i.id===focus?val.focused:i).filter(Boolean):[]),...val.items];
  // When the chosen matter is on an older page, the backend returns its
  // exact, currently authorized entry (one extra PK lookup) alongside the page.
  // Do not retain stale, unauthorized old selector entries on refresh.
@@ -125,7 +127,7 @@ async function list(more=false,preferred=props.preferredTaskId,reload=true){
   if(detailPositions.has(previous))detailPositions.set(candidate.id,detailPositions.get(previous));
  }
  selected.value=candidate.id;resumeAnchor=candidate.anchor;
- if(showingDetail.value&&(changed||!more&&reload)){emit("select-anchor",candidate.anchor);if(!changed&&loaded.value)queueRefresh();else{const pending=load(),token=generation;await pending;restorePosition(candidate.id,token);}}
+ if(showingDetail.value&&(changed||!continuing&&reload)){emit("select-anchor",candidate.anchor);if(!changed&&loaded.value)queueRefresh();else{const pending=load(),token=generation;await pending;restorePosition(candidate.id,token);}}
  else if(changed){invalidate();clear();busy.value=false;}
  if(directoryScroll.value?.getClientRects().length)directoryScroll.value.scrollTop=directoryPosition;
 

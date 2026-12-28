@@ -76,14 +76,14 @@ async function choose(id){
 }
 (async()=>{
  try{
-  const username=["readonly","rsi-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke"].includes(scenario)?"matter-member":"matter-owner";
+  const username=["readonly","rsi-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly","active-order-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke"].includes(scenario)?"matter-member":"matter-owner";
   // Real local synthetic account: native browser cookie/CSRF login,
   // no mocked application API, no paid provider or actual user data.
   const login=await nativeFetch("/api/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({username,password:fixture.password})});
   check(login.ok,"synthetic login failed");
   const isIntent=scenario==="intentions"||scenario.startsWith("intention-");
   const removed=scenario==="refresh-remove-matter-slot"?fixture.removedMatter:scenario==="refresh-remove-artifact-slot"?fixture.removedArtifact:scenario==="refresh-remove-opened-slot"?fixture.removedOpened:scenario==="refresh-remove-recheck-slot"?fixture.removedRecheck:null;
-  const selectedBot=removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
+  const selectedBot=scenario.startsWith("active-order")?fixture.activeOrderBot:removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
   const coldAnchor=scenario==="nav-cold"?fixture.responsiveB:scenario==="nav-cold-readonly"?fixture.dotRoot:"";
   const directoryURL="/employees/"+encodeURIComponent(selectedBot)+"/intent";
   history.replaceState(null,"",(isIntent?"/employees/"+encodeURIComponent(selectedBot)+"/intentions":scenario==="artifacts"||scenario.startsWith("artifact-")||scenario.includes("refresh-artifact")||scenario==="refresh-paged-artifact"||scenario==="refresh-remove-artifact-slot"?"/employees/"+encodeURIComponent(selectedBot)+"/artifacts":directoryURL)+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
@@ -123,6 +123,30 @@ async function choose(id){
    return response;
   };
   app=createVaporApp(App);app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
+  if(scenario.startsWith("active-order")){
+    const readonly=scenario.endsWith("readonly"),id=fixture.orderMatter,waitId=fixture.orderWaitingMatter;
+    await wait(()=>entries().length>=30&&entry(id)&&entry(waitId),"old active descendant must appear in initial authorized directory");
+    check(entries()[0].dataset.matterId===id&&entries()[1].dataset.matterId===waitId,"true running and waiting matters must lead newer completed history");
+    check(!requests.some(r=>r.path.endsWith("/matters")&&r.query.includes("before=")),"user had to open more history to find active matter");
+    check(entries().filter(row=>row.dataset.matterId===id).length===1,"root+child duplicate matter");
+    if(scenario==="active-order-directory"){check(directoryVisible()&&!detailVisible(),"mobile default actual directory");geometry();result.textContent="PASS";return;}
+    await choose(id);await wait(()=>contents().includes("真实旧事结果")&&panel().querySelector(".matter-status")?.innerText==="正在推进","completed anchor has actual active child");
+    const reply=()=>panel().querySelector('[aria-label="回复此事项"]');
+    if(readonly){check(!reply(),"shared readonly acquired reply permission");result.textContent="PASS";return;}
+    const input=await wait(reply,"actual selected owner reply draft");input.value="原事项本地未发送草稿";input.dispatchEvent(new Event("input",{bubbles:true}));
+    const transition=async state=>check((await nativeFetch("/__matter_transition/active-order-"+state,{method:"POST"})).ok,"actual active member transition");
+    await transition("queued");await wait(()=>panel().querySelector(".matter-status")?.innerText==="尚待开始"&&selectedEntry()?.dataset.matterId===id,"waiting resource keeps selected active matter");
+    check(reply()?.value==="原事项本地未发送草稿"&&contents().includes("真实旧事结果"),"active resort lost selected matter draft/history");
+    await transition("done");await wait(()=>panel().querySelector(".matter-status")?.innerText==="暂无进行中工作"&&selectedEntry()?.dataset.matterId===id,"selected old matter remains available after last child completes");
+    check(reply()?.value==="原事项本地未发送草稿"&&contents().includes("真实旧事结果"),"completed transition lost selected history/draft");
+    if(!directoryVisible()){panel().querySelector('[aria-label="返回事项列表"]').click();await wait(directoryVisible,"same directory after selected matter");}
+    check(entries()[0].dataset.matterId===waitId,"completed matter still pinned above active");
+    for(let n=0;n<6&&button(panel(),"更多事项");n++){const before=entries().length;button(panel(),"更多事项").click();await wait(()=>entries().length>before||!button(panel(),"更多事项"),"actual terminal continuation page");}
+    check(entries().length===36&&new Set(entries().map(row=>row.dataset.matterId)).size===36,"active and finished matter pages must not omit or duplicate canonical rows");
+    await transition("running");await wait(()=>entry(id)&&entries()[0].dataset.matterId===id,"actual restarted child returns root to first page");
+    await choose(id);await wait(()=>reply()?.value==="原事项本地未发送草稿"&&contents().includes("真实旧事结果"),"same matter restored draft when returning to live group");
+    geometry();result.textContent="PASS";return;
+  }
   if(scenario==="refresh-remove-recheck-slot"){
     await wait(()=>entry(removed.matter),"actual root with two child step revisions");await choose(removed.matter);
     const row=await wait(()=>[...panel().querySelectorAll('.feed li[data-kind="step"]')].find(x=>x.innerText.split("\n").includes("模型目录")),"actual child publication");

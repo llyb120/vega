@@ -1,5 +1,5 @@
 import {readBotActiveIntents,ActiveIntentChanged,InvalidActiveIntentCursor} from "../../core/bot-active-intents";
-import { HistoryCatalog,validCatalogId,validHistoryCursor } from "../../core/historical-matters";
+import { HistoryCatalog,validCatalogId,validHistoryCursor,validDirectoryCursor } from "../../core/historical-matters";
 import {readRsiMatterGrant,hasRsiMatterEdge} from "../../core/rsi-matter";
 import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,matterDirectoryProgress} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
@@ -1539,7 +1539,7 @@ export default defineEventHandler(async (event) => {
         setHeader(event,"Cache-Control","no-store");
         const mode=query.get("view"),before=query.get("before")??undefined,focus=query.get("focus")??undefined,anchor=query.get("anchor")??undefined,from=query.get("from")??undefined;
         check((mode==="directory"||mode==="records")&&[...query.keys()].every(k=>["view","before",...(mode==="directory"?["focus","from"]:["anchor","lane"])].includes(k)&&query.getAll(k).length===1)&&
-          (before===undefined||validHistoryCursor(before))&&(focus===undefined||validCatalogId(focus))&&(from===undefined||!focus&&!!from&&from.length<=256)&&
+          (before===undefined||(mode==="directory"?validDirectoryCursor(before):validHistoryCursor(before)))&&(focus===undefined||validCatalogId(focus))&&(from===undefined||!focus&&!!from&&from.length<=256)&&
           (mode!=="records"||!!anchor&&anchor.length<=256&&(!query.has("lane")||["outcomes","intents"].includes(query.get("lane")!))),400,"Invalid matter history request");
         const view={employee:employee.employeeId,owner:base.ownerId,user:user.id,mine:access.mine,share,alignment:alignmentEnabled(profile)};
         const h=new HistoryCatalog(store,view);
@@ -1548,11 +1548,10 @@ export default defineEventHandler(async (event) => {
         // Expanded original reports/intents need a consistent source snapshot.
         const initialDialog=access.mine?profile.chatSession:share?.members.find(m=>m.userId===user.id)?.session;
         const directoryGrant=mode==="directory"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,initialDialog):undefined;
-        const result=mode==="directory"?await (async()=>{const page=await h.list(before,focus,from);
-          const progress=await matterDirectoryProgress(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:view.alignment,share,grant:directoryGrant},initialDialog,[...page.items,...(page.focused?[page.focused]:[])]);
-          const decorate=(item:typeof page.items[number])=>({...item,...progress.get(item.id)});
-          return {...page,items:page.items.map(decorate),...(page.focused&&{focused:decorate(page.focused)})};
-        })():await store.transaction(()=>h.records(anchor!,before,query.get("lane")==="intents"));
+        const result=mode==="directory"?await h.list(before,focus,from,async items=>{
+          const progress=await matterDirectoryProgress(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:view.alignment,share,grant:directoryGrant},initialDialog,items);
+          return items.map(item=>({...item,...progress.get(item.id)}));
+        }):await store.transaction(()=>h.records(anchor!,before,query.get("lane")==="intents"));
         const liveUser=await auth.user(user.id),p=await employee.profile(),liveShare=await getShare(store,p);
         const live=liveUser&&botAccess(p,liveShare,liveUser);
         // Recheck both the BOT and the source group grant before returning pointers.
