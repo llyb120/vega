@@ -41,7 +41,7 @@ function heading(line: string) {
 function textPlan(text: string, revision: number): ParsedPlannerOutput {
   const [first, ...lines] = text.split(/\r?\n/);
   const title = heading(first);
-  const missing = /^(?:待探查|needs_recon|\[BLOCKED\])(?:[：:\s]+|$)/i.exec(title);
+  const missing = /^(?:待探查|needs_recon|\[BLOCKED\])(?:[：:\s]+|(?=[（(])|$)/i.exec(title);
   if (missing) {
     return { kind: "needs_recon", recon: {
       status: "needs_recon",
@@ -96,8 +96,18 @@ export function parseDesign(answer: string, revision: number): Design {
 }
 export function parsePlannerOutput(answer: string, revision: number, pending?: string): ParsedPlannerOutput {
   const text = field(answer, "规划结果");
-  if (pending && /^采用上份方案[。.!！]?$/.test(heading(text)))
+  if (/^采用上份方案/.test(heading(text))) {
+    // A confirmation only attests the previous candidate from this adviser thread.
+    // Never promote a two-word release request, an earlier confirmation or a blocker.
+    // Ambiguous prose can still be resubmitted with the ordinary full plan title.
+    const canonical = (s:string) => heading(s).replace(/[。.!！]$/, "").trim();
+    const ack = /^采用上份方案(?:[，,]\s*即[：:]?\s*(.+))?$/.exec(canonical(text));
+    if (!pending || !ack || /^(?:待探查|needs_recon|\[BLOCKED\]|采用上份方案)/i.test(heading(pending)) ||
+        !/^\s*(?:[-*+]\s+)?(?:\*\*)?(?:命令|浏览器|提交)验收(?:\*\*)?\s*[：:]\s*\S/m.test(pending) ||
+        (ack[1] && !canonical(pending).includes(ack[1])))
+      throw new PlannerFormatError("尚无可确认的同帧完整方案；请明确给出实现方案或待探查项");
     return textPlan("实现方案\n" + pending, revision);
+  }
   if (!/^(?:[\[{]|\x60\x60\x60)/.test(text) || text.startsWith("[BLOCKED]")) return textPlan(text, revision);
   const v = plannerJSON(text);
   if (v && typeof v === "object" && v.status === "needs_recon") {

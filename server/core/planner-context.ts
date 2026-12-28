@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { parseShellSegmentsForWriteCheck } from "./shell-policy";
 import { isSuccessfulObservation } from "./agent-phase";
@@ -23,6 +24,12 @@ export function plannerContext(task: Task, rows: readonly Readonly<Message>[], r
   const pages = (added.some(u => !repoUrl.test(u)) ? added : urls).filter(u => !repoUrl.test(u));
   const needsRepo = [...urls,...added].some(u => repoUrl.test(u)) || /仓库|代码库|现有(?:代码|工程)|worktree|\bgit clone\b/i.test(task.text + "\n" + supplement + "\n" + question);
   const entries: Entry[] = [];
+  // Index host observations, not seq IDs, model prose or consult wording. Job
+  // IDs are local to a server boot; match both fields in this task frame.
+  const observations = new Set<string>();
+  const cloneJobs = new Map<string,number>();
+  const failedClones = new Set<number | null>();
+  const digest = (s:string) => createHash("sha256").update(s).digest("hex");
   const downloads = new Set<string>();
   const args = new Map<string, Record<string, unknown>>();
   for (const row of rows) {
@@ -32,7 +39,20 @@ export function plannerContext(task: Task, rows: readonly Readonly<Message>[], r
       continue;
     }
     if (!row.seq || !row.text || row.privateResultRef || row.historicalRead || row.codingGate ||
-        row.retiredContextReceipt || row.skillReplayHash || row.commandReceipt?.running || row.error) continue;
+        row.retiredContextReceipt || row.skillReplayHash) continue;
+    if (row.role === "user" && row.backgroundReceipt) {
+      for (const job of row.backgroundJobs || [])
+        if (job.exit !== 0 && cloneJobs.get(job.identity) === job.id) failedClones.add(job.exit);
+      continue;
+    }
+    const issued = row.callId && args.get(row.callId);
+    if (row.role === "tool" && row.name === "bash" && issued && typeof issued.command === "string" &&
+        /^git\s+clone\s/i.test(issued.command) && !/[;&|<>\n]/.test(issued.command)) {
+      const rec = row.commandReceipt;
+      if (rec?.running && rec.identity && Number.isInteger(rec.job)) cloneJobs.set(rec.identity,rec.job!);
+      if (rec?.exit !== undefined && rec.exit !== 0) failedClones.add(rec.exit);
+    }
+    if (row.commandReceipt?.running || row.error || (row.commandReceipt?.exit ?? 0) !== 0) continue;
     const phase = row.role === "user" && row.phaseObservation && row.phaseWork?.stage;
     if (!phase && (!["read","bash","bash_poll","polaris","workspace_probe","mcp"].includes(row.name || "") ||
         !isSuccessfulObservation(row, true))) continue;
@@ -88,7 +108,19 @@ export function plannerContext(task: Task, rows: readonly Readonly<Message>[], r
     const local = cwd && file.startsWith(cwd + "/") ? file.slice(cwd.length+1) :
       /^(?:[a-z]:)?\//i.test(file) ? file.split("/").at(-1) : file;
     const source = phase ? "专家回执" : row.name! + (local ? " " + redact.text(clip(local,240)) : "");
-    entries.push({seq:row.seq, source, text:excerpt, page, code:available && codeSource});
+    // Ignore volatile tool envelopes (notably Polaris duration and bash exit
+    // timing). Hash the redacted material, before selection/clip ordering.
+    let content = raw;
+    if (row.name === "polaris") content = content.replace(/^Polaris (?:耗时：|检索完成)[^\n]*\n/, "");
+    if (row.name === "bash" || row.name === "bash_poll") {
+      try { const value = JSON.parse(raw); content = typeof value.output === "string" ? value.output : ""; }
+      catch { content = raw.replace(/\[exit code: [^\]]+\]\s*$/, ""); }
+    }
+    // Transfer meters and a directory merely containing .git are not source
+    // material. Use the subsequent read, not a changing download speed.
+    const transfer = savedToFile || /(?:^|&&)\s*git\s+clone\s/i.test(command);
+    if (available && !transfer && content.trim()) observations.add(digest(JSON.stringify([source,redact.text(content.trim())])));
+    entries.push({seq:row.seq, source, text:excerpt, page, code:available && codeSource && !transfer && row.name !== "workspace_probe"});
   }
   // Reserve space for both the page and the repository, even after a long
   // sequence of file reads. Keep the final excerpts in observation order.
@@ -107,5 +139,7 @@ export function plannerContext(task: Task, rows: readonly Readonly<Message>[], r
     ...(pages.length && !page ? ["网页或需求单正文（失效页、登录页、状态码不含需求内容）。用浏览器专家、MCP 或只读请求取得正文、关键截图的可见事实和限制"] : []),
     ...(needsRepo && !repo ? ["相关代码仓库。确认授权目录与基线，必要时先准备仓库，查找入口、实现和相关测试"] : []),
   ];
-  return {materials, missing};
+  const failures = [...failedClones].map(exit => (exit === null ? "本帧仓库克隆未取得成功回执" : "本帧仓库克隆失败（退出码 " + exit + "）") + "，不代表已取得源码。").sort();
+  for (const failure of failures) observations.add(digest(failure));
+  return {materials, missing, needsRepo, failures, fingerprint:digest([...observations].sort().join(""))};
 }
