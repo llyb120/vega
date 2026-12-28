@@ -17,6 +17,8 @@ const StageFlowTree = defineVaporAsyncComponent(() => import("./StageFlowTree.vu
 const props = defineProps({
   api: Function,
   sessionId: String,
+  employeeId: String,
+  taskId: String,
   backLabel: String,
   revision: Number,
   debug: Boolean,
@@ -26,7 +28,31 @@ const props = defineProps({
 const emit = defineEmits(["back", "open"]);
 const makeShallowRef = typeof shallowRef === "function" ? shallowRef : ref;
 const sessionPath = () => (props.debug ? "/debug/sessions/" : "/sessions/") + encodeURIComponent(props.sessionId);
+const recordKey = () => JSON.stringify([sessionPath(), props.employeeId || "", props.taskId || ""]);
+const unavailableRecord = "这条执行记录暂时无法查看，可能已失效或没有查看权限。请返回事项后重新打开，或重试原记录。";
+const deniedRecord = e => [401,403,404,410].includes(e?.status);
+const scopeError = () => Object.assign(Error(unavailableRecord), {status:404});
 const canExport = () => !!(props.debug || props.admin);
+
+// The generic raw-session endpoint deliberately checks the viewer's access,
+// not the Bot named in the page URL. An authorized session from another
+// Bot is not a record of this workspace. Some old sessions omitted the Bot
+// field: use only an exact, still-authorized task link in that exceptional
+// case, never a title match, latest-record fallback or debug elevation.
+async function verifyRecord(result, id, employee, taskId, signal) {
+  const s = result?.session;
+  if (!s || s.id !== id || (!s.taskId && !s.phaseRole && !(props.debug && (s.employeeId || s.groupId)))) throw scopeError();
+  if (props.debug) return;
+  if (taskId && s.taskId !== taskId) throw scopeError();
+  if (!employee || s.employeeId === employee) return;
+  if (s.employeeId || !s.taskId) throw scopeError();
+  const linked = await props.api("/employees/" + encodeURIComponent(employee) + "/tasks/" + encodeURIComponent(s.taskId),
+    "GET", undefined, {signal, priority:"high"});
+  if (linked?.id !== s.taskId) throw scopeError();
+  const ids = [linked.workSession, linked.legacyWorkSession, linked.computerSession,
+    ...(Array.isArray(linked.previousSessions) ? linked.previousSessions : [])].filter(Boolean);
+  if (!ids.includes(id) && !(s.phaseRole && ids.includes(s.phaseParent || s.stageSource))) throw scopeError();
+}
 const exportUrl = (sessionId = props.sessionId) => "/api/debug/sessions/" + encodeURIComponent(sessionId) + "/export";
 const safeExportName = (sessionId = props.sessionId) => "vega-session-" + String(sessionId || "session").replace(/[^a-zA-Z0-9._-]/g, "_") + ".json";
 const raw = ref(false);
@@ -49,6 +75,7 @@ const selectedFlowCallId = ref("");
 const flowCallDetail = makeShallowRef(null);
 const flowCallBusy = ref(false);
 const flowCallError = ref("");
+const flowCallDenied = ref(false);
 const focusedSeq = ref(0);
 const focusVersion = ref(0);
 let version = 0, refreshVersion = 0, activeSession = "", ready = false;
@@ -166,11 +193,14 @@ async function jumpToMessageSeq(targetSeq, reqVersion = version) {
 async function loadFlowCallDetail(flowCallId = selectedFlowCallId.value, { silent = false } = {}) {
   const normalized = String(flowCallId || "").trim();
   const rawCallId = normalized.replace(/^flow:/, "");
-  if (!rawCallId || !props.sessionId) return;
+  if (!rawCallId || !props.sessionId || activeSession !== recordKey()) return;
   flowDetailAbort?.abort();
   const ctrl = new AbortController();
   flowDetailAbort = ctrl;
-  const reqId = ++flowDetailReq;
+  const reqId = ++flowDetailReq, requested = recordKey();
+  let current = version;
+  const valid = () => !ctrl.signal.aborted && reqId === flowDetailReq && selectedFlowCallId.value === normalized
+    && requested === recordKey() && current === version;
   if (!silent) flowCallBusy.value = true;
   flowCallError.value = "";
   try {
@@ -180,11 +210,41 @@ async function loadFlowCallDetail(flowCallId = selectedFlowCallId.value, { silen
       undefined,
       { signal: ctrl.signal, priority: "high" },
     );
-    if (ctrl.signal.aborted || reqId !== flowDetailReq || selectedFlowCallId.value !== normalized) return;
+    if (!valid()) return;
+    if (flowCallDenied.value && !record.value) {
+      // A later detail-only retry must also re-establish its exact parent
+      // scope if the previous parent recheck could not finish.
+      await sessionReads(requested);
+      if (!valid()) return;
+      if (!record.value) {
+        flowCallError.value = "原执行记录暂时无法确认，请重试。";
+        error.value = flowCallError.value;
+        return;
+      }
+    }
+    flowCallDenied.value = false;
     flowCallDetail.value = detail;
   } catch (e) {
-    if (!ctrl.signal.aborted && reqId !== flowDetailReq) return;
-    if (!ctrl.signal.aborted && selectedFlowCallId.value === normalized && (!silent || !e?.network)) {
+    if (!valid()) return;
+    if (deniedRecord(e)) {
+      // A denied call read is not proof the parent itself disappeared.
+      // Drop all cached content while checking that exact parent again;
+      // never keep the previous detail, title, archive or fallback visible.
+      flowCallDetail.value = null;
+      flowCallDenied.value = true;
+      flowCallBusy.value = true;
+      flowCallError.value = "这条调用记录暂时无法查看，正在重新确认原执行记录。";
+      clearRecordData();
+      current = version;
+      await sessionReads(requested);
+      if (!valid()) return; // Parent denial or navigation already cleared it.
+      if (record.value) {
+        flowCallError.value = "这条调用记录暂时无法查看。你仍可返回执行记录或重试。";
+      } else {
+        flowCallError.value = "原执行记录暂时无法确认，请重试。";
+        error.value = flowCallError.value;
+      }
+    } else if (!silent || !e?.network) {
       flowCallError.value = e?.message || "读取交付审计详情失败";
     }
   } finally {
@@ -204,6 +264,7 @@ function openFlowCall(flowCallId) {
   if (selectedFlowCallId.value !== id) {
     selectedFlowCallId.value = id;
     flowCallDetail.value = null;
+    flowCallDenied.value = false;
     flowCallError.value = "";
     if (transcript.value) transcript.value.scrollTop = 0;
   }
@@ -217,6 +278,7 @@ function closeFlowCallView() {
   flowDetailAbort = null;
   flowDetailReq++;
   selectedFlowCallId.value = "";
+  flowCallDenied.value = false;
   flowCallDetail.value = null;
   flowCallBusy.value = false;
   flowCallError.value = "";
@@ -239,7 +301,7 @@ function onRefreshClick() {
   if (selectedFlowCallId.value) {
     void loadFlowCallDetail(selectedFlowCallId.value);
   }
-  void refresh();
+  void sessionReads(recordKey());
 }
 function onOpenStage(sessionId, meta) {
   if (meta?.flowCallId) {
@@ -265,9 +327,32 @@ function onOpenStage(sessionId, meta) {
   emit("open", targetSession);
 }
 const sessionReads = liveRead(refresh);
+function clearRecordData() {
+  // Invalidate prior authorized reads along with all cached content.
+  record.value = null;
+  session.value = null;
+  messages.value = [];
+  rawOpened.value = {};
+  focusedSeq.value = 0;
+  selectedRunId.value = "";
+  pendingJumpSession = "";
+  pendingJumpSeq = 0;
+  hasMore.value = false;
+  running.value = false;
+  ready = false;
+  version++;
+  loadingOlder.value = false;
+  busy.value = false;
+}
+function clearDeniedRead() {
+  closeFlowCallView();
+  clearRecordData();
+  error.value = unavailableRecord;
+}
 async function refresh(signal) {
-  if (activeSession !== props.sessionId) {
-    activeSession = props.sessionId;
+  const requested = recordKey(), id = props.sessionId, employee = props.employeeId, task = props.taskId, path = sessionPath();
+  if (activeSession !== requested) {
+    activeSession = requested;
     closeFlowCallView();
     focusedSeq.value = 0;
     if (pendingJumpSession !== props.sessionId) {
@@ -289,15 +374,17 @@ async function refresh(signal) {
     hasMore.value = false;
   }
   const current = version, request = ++refreshVersion;
+  const valid = () => !signal?.aborted && current === version && request === refreshVersion && requested === recordKey();
   const initial = !record.value, last = messages.value.at(-1)?.seq ?? 0, atBottom = nearBottom();
   busy.value = true;
   error.value = "";
   try {
     const result = await props.api(
-      sessionPath() + (initial ? "?limit=" + CHAT_PAGE_SIZE : "?after=" + last), "GET", undefined, { signal, priority: "high" },
+      path + (initial ? "?limit=" + CHAT_PAGE_SIZE : "?after=" + last), "GET", undefined, { signal, priority: "high" },
     );
-    if (signal?.aborted || current !== version || request !== refreshVersion) return;
-    if (!result.session.taskId && !result.session.phaseRole && !(props.debug && (result.session.employeeId || result.session.groupId))) throw Error("这不是热心市民的会话");
+    if (!valid()) return;
+    await verifyRecord(result,id,employee,task,signal);
+    if (!valid()) return;
     if (!initial && Number.isSafeInteger(result.lastSeq) && result.lastSeq < last) {
       record.value = null;
       messages.value = [];
@@ -315,7 +402,7 @@ async function refresh(signal) {
     if (initial) hasMore.value = !!result.hasMore;
     running.value = !!result.running;
     await nextTick();
-    if (signal?.aborted || current !== version || request !== refreshVersion) return;
+    if (!valid()) return;
     if (initial && pendingJumpSession === props.sessionId && pendingJumpSeq > 0) {
       const targetSeq = pendingJumpSeq;
       pendingJumpSession = "";
@@ -327,44 +414,40 @@ async function refresh(signal) {
     }
     if (current === version) ready = true;
   } catch (e) {
-    if (!signal?.aborted && current === version && request === refreshVersion) {
-      if ([401, 403, 404].includes(e.status)) {
-        record.value = null;
-        messages.value = [];
-        hasMore.value = false;
-        running.value = false;
-        ready = false;
-        version++;
-        loadingOlder.value = false;
-        busy.value = false;
-      }
-      if (initial || !e.network) error.value = e.message;
+    if (valid()) {
+      if (deniedRecord(e)) clearDeniedRead();
+      else if (initial || !e.network) error.value = e.message;
     }
   } finally {
-    if (current === version && request === refreshVersion) busy.value = false;
+    if (valid()) busy.value = false;
   }
 }
 async function loadOlder() {
   const first = messages.value[0]?.seq;
   if (loadingOlder.value || !hasMore.value || !first) return;
-  const request = version;
+  const request = version, requested = recordKey(), id = props.sessionId, employee = props.employeeId, task = props.taskId;
+  const valid = () => request === version && requested === recordKey();
   loadingOlder.value = true;
   const el = transcript.value;
   try {
     const result = await props.api(
       sessionPath() + "?before=" + first + "&limit=" + CHAT_PAGE_SIZE,
     );
-    if (request !== version || messages.value[0]?.seq !== first) return;
-    if (!result.session.taskId && !result.session.phaseRole && !(props.debug && (result.session.employeeId || result.session.groupId))) throw Error("这不是热心市民的会话");
+    if (!valid() || messages.value[0]?.seq !== first) return;
+    await verifyRecord(result,id,employee,task);
+    if (!valid() || messages.value[0]?.seq !== first) return;
     const height = el?.scrollHeight ?? 0, top = el?.scrollTop ?? 0;
     messages.value = mergeMessages(result.messages || [], messages.value);
     hasMore.value = !!result.hasMore;
     await nextTick();
-    if (request === version && el) el.scrollTop = top + (el.scrollHeight - height);
+    if (valid() && el) el.scrollTop = top + (el.scrollHeight - height);
   } catch (e) {
-    if (request === version && !e.network) error.value = e.message;
+    if (valid()) {
+      if (deniedRecord(e)) clearDeniedRead();
+      else if (!e.network) error.value = e.message;
+    }
   } finally {
-    if (request === version) loadingOlder.value = false;
+    if (valid()) loadingOlder.value = false;
   }
 }
 async function fillViewport(current = version) {
@@ -545,16 +628,16 @@ const stages = computed(() => {
   return items.concat(extraCalls);
 });
 const selectedFlowCallStage = computed(() =>
-  selectedFlowCallId.value ? stages.value.find((s) => s.flowCall && (s.id === selectedFlowCallId.value || s.reviewMembers?.some(m => m.id === selectedFlowCallId.value))) || null : null,
+  selectedFlowCallId.value && !flowCallDenied.value ? stages.value.find((s) => s.flowCall && (s.id === selectedFlowCallId.value || s.reviewMembers?.some(m => m.id === selectedFlowCallId.value))) || null : null,
 );
 const headerTitle = computed(() => selectedFlowCallStage.value ? `${selectedFlowCallStage.value.title}详情` : (session.value?.title || "热心市民会话记录"));
 const headerBack = computed(() => selectedFlowCallId.value ? "返回会话记录" : (props.backLabel || (props.debug ? "调试会话" : "返回工作区")));
 watch(
-  () => [props.sessionId, props.revision],
+  () => [recordKey(), props.revision],
   () => {
-    void sessionReads(sessionPath());
+    void sessionReads(recordKey());
     if (
-      selectedFlowCallId.value &&
+      selectedFlowCallId.value && !flowCallDenied.value &&
       (selectedFlowCallStage.value?.status === "running" ||
         flowCallDetail.value?.call?.status === "running" ||
         !flowCallDetail.value?.submission?.resultSeq)
@@ -628,7 +711,7 @@ onBeforeUnmount(() => { sessionReads.cancel(); flowDetailAbort?.abort(); version
     <dl v-if="debug && session" class="debug-metadata"><dt>Session ID</dt><dd>{{ session.id }}</dd><dt>热心市民 / 任务</dt><dd>{{ session.employeeId }} / {{ session.taskId || '沟通会话' }}</dd><dt>会话场景</dt><dd>{{ session.scene || 'lightweight' }}</dd><dt>执行位置</dt><dd>{{ session.localAgent ? (session.clientName || session.clientId) : '服务端' }} · {{ session.cwd }}</dd></dl>
     <div v-if="error" class="banner error" role="alert">
       <span>{{ error }}</span>
-      <button type="button" class="sm ghost" :disabled="busy" @click="refresh">重试</button>
+      <button type="button" class="sm ghost" :disabled="busy" @click="onRefreshClick">重试</button>
     </div>
     <p v-if="busy && !messages.length" class="context-note" role="status"><span class="spinner"></span>正在加载记录…</p>
     <div v-if="hasMore" class="load-older" :aria-busy="loadingOlder">
