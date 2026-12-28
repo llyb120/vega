@@ -11,7 +11,7 @@ import PublicationActions from "./PublicationActions.vue";
 import {shortTime} from "./task-status.js";
 import {filesArchiveBase} from "./markdown.js";
 import {coalescedViewportRead,refreshVisiblePages,transientRefreshError} from "./stable-viewport-refresh.js";
-const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,routeAnchor:String,readOnly:Boolean,liveRevision:Number,active:{type:Boolean,default:true}});
+const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,routeAnchor:String,readOnly:Boolean,sidePanel:Boolean,liveRevision:Number,active:{type:Boolean,default:true}});
 const emit=defineEmits(["open-task","select-anchor","navigate-anchor","open-artifacts","invalid-anchor","close","open-chat"]);
 const recordSearch=ref(false);
 const searchEntries=computed(()=>(props.tasks||[]).map(task=>({task})));
@@ -74,7 +74,7 @@ function measureWorkspace(){
  const next=width<760;if(next===compact.value)return;
  const was=showingDetail.value,focus=document.activeElement;
  const directoryFocused=directoryScroll.value?.contains(focus),detailFocused=detailScroll.value?.contains(focus);
- rememberPosition();compact.value=next;
+ rememberPosition();if(next&&was&&(detail.value||archiveOpen.value||inline.value))mobileDetail.value=true;compact.value=next;
  void nextTick().then(()=>{
   if(dead||!props.active)return;
   if(!was&&showingDetail.value&&choice.value){
@@ -383,16 +383,16 @@ onBeforeUnmount(()=>{observer?.disconnect();dead=true;directoryGeneration++;dire
 const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变更"):({step:"产物",report:"结论",decision:"等你决定",clarification:"你补充了要求",history_edge:"历史关联",archive_report:"归档",archive_step:"归档产物"}[card.kind]||"记录");
 </script>
 <template>
- <section ref="workspaceRoot" class="matter-workspace" :data-wide="!compact" :aria-busy="busy||passiveBusy" aria-label="事项">
+ <section ref="workspaceRoot" class="matter-workspace" :data-wide="!compact" :data-side-panel="sidePanel" :aria-busy="busy||passiveBusy" aria-label="事项">
   <div class="matter-grid" :class="{'detail-visible':mobileDetail&&choice}">
    <aside ref="directoryScroll" @scroll.passive="rememberDirectoryScroll" class="matter-directory" aria-label="事项列表">
     <header class="directory-heading">
      <h2>事项</h2>
-     <div class="directory-actions"><button v-if="!readOnly" class="circle-control" type="button" aria-label="搜索原记录" title="搜索已保留的事项原记录" @click="recordSearch=true"><Icon name="search" :size="18"/></button><button class="circle-control directory-refresh" type="button" aria-label="刷新事项" @click="list()"><Icon name="refresh" :size="18"/></button></div>
+     <div class="directory-actions"><button v-if="!readOnly" class="circle-control" type="button" aria-label="搜索原记录" title="搜索已保留的事项原记录" @click="recordSearch=true"><Icon name="search" :size="18"/></button><button class="circle-control directory-refresh" type="button" aria-label="刷新事项" @click="list()"><Icon name="refresh" :size="18"/></button><button v-if="sidePanel" class="circle-control" type="button" aria-label="关闭右侧工作区" title="收起右侧工作区" @click="emit('close')"><Icon name="close" :size="18"/></button></div>
     </header>
     <ol v-if="directoryRows.length" class="directory-list">
      <li v-for="m in directoryRows" :key="m.id"><button class="matter-directory-item" :data-matter-id="m.id" :aria-current="m.id===selected&&showingDetail?'true':undefined" @click="switchTo(m.id)">
-      <span class="entry-copy"><span class="entry-title">{{m.title||'未命名事项'}}</span><span class="entry-context"><span v-if="m.tag" class="item-tag" :title="'#'+m.tag">#{{m.tag}}</span><span class="entry-preview">{{summary(m)}}</span></span></span>
+      <span class="entry-copy"><span class="entry-title" :title="m.title">{{m.title||'未命名事项'}}</span><span class="entry-context"><span v-if="m.tag" class="item-tag" :title="'#'+m.tag">#{{m.tag}}</span><span class="entry-preview">{{summary(m)}}</span></span></span>
       <span class="entry-icon" :data-state="m.activity" :aria-label="statusLabel(m)"><Icon :name="m.activity==='waiting'?'clock':m.historical?'archive':'tasks'" :size="22"/></span>
      </button></li>
     </ol>
@@ -412,6 +412,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
         <div class="menu-position"><button type="button" class="circle-control" aria-label="事项菜单" :aria-expanded="menu" @click="menu=!menu"><Icon name="more" :size="20"/></button>
          <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>执行记录</button><button type="button" @click="menu=false;emit('open-artifacts',choice)"><Icon name="archive" :size="16"/>查看此事项产物</button></div>
         </div>
+        <button v-if="sidePanel&&compact" class="circle-control" type="button" aria-label="关闭右侧工作区" title="收起右侧工作区" @click="emit('close')"><Icon name="close" :size="18"/></button>
        </div>
        <p v-if="!detail&&!archiveOpen" class="headline-summary">{{latest(choice)?shortTime(latest(choice).at)+'：'+preview(latest(choice)):summary(choice)}}</p>
       </div>
@@ -492,7 +493,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .directory-list li{min-width:0;border-bottom:1px solid var(--border)}
 .matter-directory-item{display:grid;grid-template-columns:minmax(0,1fr) 32px;align-items:center;gap:11px;padding:10px var(--matter-gutter);width:100%;min-width:0;min-height:62px;border:0;background:transparent;color:var(--text);text-align:start;white-space:normal;cursor:pointer;border-radius:0}
 .matter-directory-item:hover,.matter-directory-item[aria-current=true]{background:var(--surface-2)}
-.entry-copy{min-width:0;display:grid;gap:4px}.entry-title{font-size:15px;line-height:1.4;font-weight:620;min-width:0;white-space:normal;overflow-wrap:anywhere}
+.entry-copy{min-width:0;display:grid;gap:4px}.entry-title{font-size:15px;line-height:1.4;font-weight:500;min-width:0;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .entry-preview{color:var(--muted);font-size:13px;line-height:1.45;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .entry-icon,.matter-symbol{display:grid;place-items:center;border-radius:9px;background:var(--surface-2);color:var(--text-2);flex:none;position:relative;width:32px;height:32px}
 .entry-icon[data-state=working]:after,.matter-symbol[data-state=working]:after{content:"";position:absolute;right:4px;bottom:4px;width:7px;height:7px;background:var(--accent);border:2px solid var(--surface-2);border-radius:50%}
@@ -507,7 +508,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .menu-position{position:relative;justify-self:end}.detail-menu{position:absolute;z-index:5;right:0;top:44px;min-width:155px;border:1px solid var(--border);border-radius:12px;background:var(--surface);box-shadow:0 6px 20px #0001;padding:5px;display:grid}
 .detail-menu button{display:flex;gap:8px;align-items:center;white-space:nowrap;min-height:44px;text-align:left;border:0;background:transparent;color:var(--text);padding:8px}
 .matter-heading{text-align:left;min-width:0;display:flex;flex-wrap:wrap;align-items:center;gap:3px 8px}
-.matter-heading h2{flex:0 0 100%;font-size:19px;line-height:1.3;font-weight:650;margin:0;white-space:normal;overflow-wrap:anywhere;min-width:0}
+.matter-heading h2{flex:0 0 100%;font-size:18px;line-height:1.35;font-weight:550;margin:0;white-space:normal;overflow-wrap:anywhere;min-width:0}
 .matter-heading h2:focus{outline:none}
 .headline-summary{font-size:13px;line-height:1.45;color:var(--muted);text-align:left;margin:6px 0 2px;overflow-wrap:anywhere}.matter-status{color:var(--muted);font-size:12px;display:inline-flex;align-items:center;gap:5px}.matter-status[data-state=working]{color:var(--accent-text)}.matter-status[data-state=waiting]{color:var(--warn,#a16d18)}
 .timeline-heading{font-size:16px;font-weight:650;line-height:1.4;margin:14px 0 10px}
@@ -517,7 +518,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .milestone-dot{width:20px;height:20px;border-radius:50%;border:1.5px solid var(--text);background:var(--surface);color:var(--surface);display:grid;place-items:center;align-self:start;position:relative;z-index:1;box-sizing:border-box}.milestone-dot.done{background:var(--text);border-color:var(--text)}.milestone-dot.waiting{border-color:var(--warn,#a16d18)}
 .milestone-content{min-width:0;text-align:left;color:var(--text);display:grid;gap:3px;padding:0;background:transparent;border:0;border-radius:0;white-space:normal;line-height:1.4;justify-items:start;justify-content:start;overflow-wrap:anywhere}
 .milestone-link{cursor:pointer;width:100%;margin:0;min-height:44px}.milestone-link:hover .milestone-title{text-decoration:underline;text-underline-offset:3px}.milestone-title{display:flex;align-items:center;gap:5px;min-width:0;max-width:100%;font-size:15px;font-weight:520;line-height:1.4;white-space:normal}.milestone-title>span{min-width:0;overflow-wrap:anywhere}.milestone-title svg{flex:none;color:var(--muted)}
-.milestone-content h3{font-size:15px;font-weight:520;line-height:1.4;margin:0}.milestone-preview{font-size:13px;line-height:1.45;color:var(--muted);white-space:normal;overflow-wrap:anywhere;display:block;max-width:100%}.intent-context{font-size:11px;color:var(--muted)}.milestone-content time{font-size:12px;color:var(--muted)}.recent-result .milestone-title{font-weight:650}
+.milestone-content h3{font-size:15px;font-weight:520;line-height:1.4;margin:0}.milestone-preview{font-size:13px;line-height:1.45;color:var(--muted);white-space:normal;overflow-wrap:anywhere;display:block;max-width:100%}.intent-context{font-size:11px;color:var(--muted)}.milestone-content time{font-size:12px;color:var(--muted)}.recent-result .milestone-title{font-weight:550}
 .empty{color:var(--muted);font-size:14px;margin:16px;line-height:1.5}.small-state{font-size:12px;margin:2px 0 10px}.original-link,.earlier,.more{margin:2px 0;color:var(--muted);font-size:13px;border:0;background:transparent;display:inline-flex;align-items:center;gap:4px;min-height:44px}.more{margin:6px var(--matter-gutter)}
 .opened,.archive{display:grid;gap:10px;min-width:0;padding-top:12px}.opened h3,.archive h3{font-size:18px;margin:0;line-height:1.45}.opened small,.archive small,.archive time{font-size:13px;color:var(--muted)}.opened>a,.opened>button,.archive>button{justify-self:start}.return-record{color:var(--text-2);display:inline-flex;align-items:center;gap:4px;min-height:44px}.opened-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px}.opened-bar .revision-buttons{margin-left:auto}.detail-summary{border-bottom:1px solid var(--border);padding:0 0 10px}.detail-summary p{white-space:pre-wrap;margin:4px 0}.matter-citation{color:var(--accent-text);border:0;background:transparent;font-size:13px;padding:4px 0}
 .archive ol{list-style:none;margin:.4rem 0;padding:0}.archive li{display:flex;align-items:start;gap:8px;min-width:0;flex-wrap:wrap;border-bottom:1px solid var(--border);padding:12px 0}.archive li>div{min-width:0;flex:1}.archive li strong{display:block;font-size:15px}.archive li button{white-space:normal;text-align:left;overflow-wrap:anywhere}
@@ -530,9 +531,13 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .matter-workspace[data-wide="true"] .detail-column{padding-top:14px}
 .matter-workspace[data-wide="true"] .detail-column.secondary-reading{max-width:920px}
 .matter-workspace[data-wide="true"] .detail-nav{grid-template-columns:34px minmax(0,1fr) 44px;gap:10px}
-.matter-workspace[data-wide="true"] .matter-heading h2{font-size:21px}
+.matter-workspace[data-wide="true"] .matter-heading h2{font-size:20px}
 .matter-workspace[data-wide="true"] .headline-summary{font-size:14px}
 .matter-workspace[data-wide="true"] .timeline-heading{margin:15px 0 12px}
 .matter-workspace[data-wide="true"] .feed li{column-gap:11px;padding-bottom:14px}
 .matter-workspace[data-wide="true"] .milestone-preview{font-size:13px}
+/* Compact desktop right pane keeps the existing authorized matter
+   navigation and the same single-column controls at an actual small width. */
+.matter-workspace[data-side-panel="true"][data-wide="false"] .detail-nav{grid-template-columns:40px 32px minmax(0,1fr) 40px 40px;gap:5px}
+.matter-workspace[data-side-panel="true"][data-wide="false"] .detail-nav .circle-control{width:40px}
 </style>

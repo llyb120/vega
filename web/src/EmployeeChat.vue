@@ -1373,6 +1373,12 @@ function onScroll() {
   if (adjustingVirtualScroll) return;
   const el = transcript.value;
   if (!el) return;
+  // Remember the last genuinely visible viewport. A standalone tab may hide
+  // this DOM before the active-prop watcher runs; a zero-sized hidden page
+  // must never overwrite the actual reading position.
+  if(props.active&&el.clientHeight>0){
+    const key=currentScrollKey();queueMicrotask(()=>{if(!disposed&&props.active&&key===currentScrollKey()&&transcript.value===el&&el.clientHeight>0)saveEmployeeScroll(key,stick.saveScrollPosition());});
+  }
   if (virtualActive.value) scheduleVirtualSync();
   if (!ready || el.scrollTop >= OLDER_THRESHOLD || !activeHasMore.value || loadingOlder.value) return;
   if (inTopic.value ? topicState.value.olderError : archiveLoading.value || (archiveFailed.value && !hasMore.value)) return;
@@ -1716,7 +1722,7 @@ watch(() => props.revision, () => {
 watch(() => props.active, async (isActive, wasActive) => {
   if (wasActive && !isActive) {
     stopBubblePlayback();
-    saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
+    if(transcript.value?.clientHeight>0)saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
     return;
   }
   if (isActive && wasActive === false) {
@@ -1787,7 +1793,7 @@ watch(() => props.event, handleEvent, { flush: "sync" });
 onMounted(load);
 onBeforeUnmount(() => {
   stopBubblePlayback();
-  saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
+  if(transcript.value?.clientHeight>0)saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
   disposed = true;
   clearTimeout(errorTimer);
   clearTimeout(noticeTimer);
