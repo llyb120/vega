@@ -1281,6 +1281,7 @@ export class Providers {
   }
   beforeChat?: () => Promise<void>;
   onRequestUsage?: UsageSink;
+  rawResponses?: import("./provider-raw-tap").RawCollector;
   private pendingUsage = new Set<Promise<void>>();
   private usageTail: Promise<void> = Promise.resolve();
   private queueMeterFinish(meter: RequestMeter, outcome: "completed" | "failed" | "interrupted") {
@@ -1322,7 +1323,7 @@ export class Providers {
     const resolvedHistoryOptions = typeof historyOptions === "number" ? undefined : historyOptions;
     const resolvedCalibration = typeof historyOptions === "number" ? historyOptions : calibration;
     const effectiveModel = modelWithAuxCacheRetention(model, session, tools, scene);
-    const meter = new RequestMeter(effectiveModel, usageScope, this.onRequestUsage, scene);
+    const meter = new RequestMeter(effectiveModel, usageScope, this.onRequestUsage, scene,this.rawResponses);
     try {
       const reply = await this.generate(
         effectiveModel,
@@ -1341,9 +1342,11 @@ export class Providers {
         ephemeralTail,
         protocolGuard,
       );
+      meter.rawFinish("completed",reply);
       this.queueMeterFinish(meter, "completed");
       return reply;
     } catch (error) {
+      meter.rawFinish(signal.aborted?"interrupted":"failed");
       if (!signal.aborted) meter.observeException(error);
       this.queueMeterFinish(meter, signal.aborted ? "interrupted" : "failed");
       if (error && typeof error === "object" && !isTokenBudgetTrippedError(error)) {
@@ -1674,6 +1677,7 @@ export class Providers {
           0,
         );
       }
+      meter.rawFrame();meter.rawChannels(data);
       meter.observe(data.usage ?? data.error?.usage, data.model, true);
       result = this.jsonResult(model, data, deferToolErrors, diagnoseLength);
       complete = true;
@@ -1684,6 +1688,7 @@ export class Providers {
         if (raw) mergeUsageRaw(result.usage!, raw);
       };
       for await (const frame of classified.stream) {
+        meter.rawFrame(frame.data==="[DONE]");
         emit("activity");
         if (!frame.data) continue;
         if (frame.data === "[DONE]") {
@@ -1696,6 +1701,7 @@ export class Providers {
         } catch {
           throw new ProviderError("Malformed provider stream");
         }
+        meter.rawChannels(data);
         const type = data.type || frame.event;
         if (model.api === "anthropic-messages") {
           if (type === "message_start") observe(data.message?.usage, data.message?.model);

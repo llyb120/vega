@@ -115,10 +115,46 @@ for (const scenario of ["available","busy","intent-updated","owner-revoked","reb
   const blocked=scenario!=="available", invalid=scenario==="intent-updated"||scenario==="owner-revoked";
   const prev=process.env.VEGA_RUNTIME_TAB_ADMISSION,prevLimit=process.env.VEGA_SERVER_PREVIEW_TAB_LIMIT,prevMode=process.env.VEGA_CLOUD_ISOLATION;
   process.env.VEGA_RUNTIME_TAB_ADMISSION="1";process.env.VEGA_SERVER_PREVIEW_TAB_LIMIT="2";process.env.VEGA_CLOUD_ISOLATION="0";
-  t.after(()=>{for(const[k,v] of [["VEGA_RUNTIME_TAB_ADMISSION",prev],["VEGA_SERVER_PREVIEW_TAB_LIMIT",prevLimit],["VEGA_CLOUD_ISOLATION",prevMode]] as const)v===undefined?delete process.env[k]:process.env[k]=v;});
-  const dir=await mkdtemp(join(tmpdir(),"vega-expert-native-")),db=await Store.open(join(dir,"db"));
-  t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:50}));
-  const cdp=await chromium(t,join(dir,"cdp")),ctx=(await cdp("Target.createBrowserContext")).browserContextId;
+  // A reboot fixture owns two independent Engines/Stores and may own a
+  // second native Chromium. Close dependants first; don't unlink a live DB
+  // or browser profile, including when an assertion interrupts the fixture.
+  type Closer={label:string;close:()=>Promise<void>|void};
+  const coordinators:Closer[]=[],engines:Closer[]=[],stores:Closer[]=[],chromiums:Closer[]=[];
+  const ownChromium=(label:string)=>(close:()=>Promise<void>)=>chromiums.push({label,close});
+  let cleanupDir:string|undefined;
+  // Diagnostic labels only: no browser data, paths, arguments, or messages.
+  const started=Date.now(),trail:{phase:string;ms:number}[]=[];
+  const mark=(phase:string)=>{trail.push({phase,ms:Date.now()-started});if(trail.length>32)trail.shift();};
+  const report=(kind:string)=>console.error("NATIVE_RUNTIME_FIXTURE "+JSON.stringify({scenario,kind,trail}));
+  let lastReported=-1;
+  const diagnostic=setInterval(()=>{
+    const last=trail.at(-1);
+    if(last&&last.ms!==lastReported&&Date.now()-started-last.ms>=15_000){
+      lastReported=last.ms;report("no-progress-15s");
+    }
+  },1000);diagnostic.unref();
+  t.after(async()=>{
+    const errors:unknown[]=[];
+    try{
+      for(const group of [coordinators,engines,stores,chromiums])for(const resource of [...group].reverse()){
+        mark(resource.label+".close.begin");
+        try{await resource.close();mark(resource.label+".close.end");}
+        catch(error){errors.push(error);mark(resource.label+".close.failed");}
+      }
+      if(errors.length){report("resource-close-failed");throw errors.length===1?errors[0]:new AggregateError(errors,"fixture resource teardown failed");}
+      if(cleanupDir){mark("directory.remove.begin");await rm(cleanupDir,{recursive:true,force:true,maxRetries:5,retryDelay:50});mark("directory.remove.end");}
+    }catch(error){report("cleanup-failed");throw error;}
+    finally{
+      clearInterval(diagnostic);
+      for(const[k,v] of [["VEGA_RUNTIME_TAB_ADMISSION",prev],["VEGA_SERVER_PREVIEW_TAB_LIMIT",prevLimit],["VEGA_CLOUD_ISOLATION",prevMode]] as const)v===undefined?delete process.env[k]:process.env[k]=v;
+    }
+  });
+  try{
+  mark("first.store.open.begin");
+  const dir=await mkdtemp(join(tmpdir(),"vega-expert-native-"));cleanupDir=dir;
+  const db=await Store.open(join(dir,"db"));stores.push({label:"first.store",close:()=>db.close()});mark("first.store.open.end");
+  mark("root.chromium.open.begin");
+  const cdp=await chromium(t,join(dir,"cdp"),{registerCleanup:ownChromium("root.chromium"),gracefulCleanup:true}),ctx=(await cdp("Target.createBrowserContext")).browserContextId;mark("root.chromium.open.end");
   const coldMode=scenario.startsWith("reboot-cold");
   let bootCdp:Awaited<ReturnType<typeof chromium>>|undefined,bootWaits=0,bootLaunches=0;
   const rootPages=async()=>(await cdp("Target.getTargets")).targetInfos.filter((p:any)=>p.type==="page");
@@ -140,9 +176,11 @@ for (const scenario of ["available","busy","intent-updated","owner-revoked","reb
     throw Error("unexpected browser operation "+op);
   };
   t.mock.method(Catalog.prototype,"modelMetadata",async()=>({data:{},at:Date.now()}));
+  mark("first.engine.create.begin");
   const engine=await Engine.create(db,new Catalog(db,new Subscriptions(db,"")),chrome);
   engine.employee.closed=true;
-  t.after(async()=>{await engine.close();await db.close()});
+  engines.push({label:"first.engine",close:async()=>{await engine.close();assert.equal(engine.active.size,0);assert.equal(engine.employee.busyTotal(),0);}});
+  mark("first.engine.create.end");
   await db.put("config",{model:"p/test",scenes:{lightweight:["p/test"],computer:["p/test"]},provider:{p:{api:"openai-completions",baseURL:"https://unused.invalid",models:{test:{modalities:{input:["text","image"]},limit:{context:128000,output:8192}}}}}});
   const auth=new Auth(db,"setup"),acct=await auth.setup({setupToken:"setup",username:"browser-owner",password:"test-only-123456"});
   const emp=await engine.employee.for((await engine.employee.create({name:"native test",cwd:dir},acct.principal.user.id)).id);
@@ -165,10 +203,11 @@ for (const scenario of ["available","busy","intent-updated","owner-revoked","reb
       try{
         // Use the same durable startup broker as the actual EmployeeBrowsers
         // cold path. Native independent headless-shell process, not fake pages.
+        mark("profile.admission.begin");
         await p.startProfile(profile,{preparing:()=>preparing,active:()=>!!bootCdp,inventory:async()=>(await tabList()).map((r:any)=>r.tag)},
-          signal!,authorize!,async fence=>{bootCdp=await fence(()=>{++bootLaunches;return chromium(t,join(dir,"worker-native"),{withoutWindow:true});});
-            return (await tabList()).map((r:any)=>r.tag);});
-        ready=true;return browser;
+          signal!,authorize!,async fence=>{bootCdp=await fence(()=>{++bootLaunches;mark("worker.chromium.open.begin");return chromium(t,join(dir,"worker-native"),{withoutWindow:true,registerCleanup:ownChromium("worker.chromium"),gracefulCleanup:true});});
+            mark("worker.chromium.open.end");return (await tabList()).map((r:any)=>r.tag);});
+        mark("profile.admission.end");ready=true;return browser;
       }finally{preparing=false;p.changed(profile);if(wait&&!signal?.aborted)await wait.resume(signal!);}
     });
   };
@@ -236,7 +275,7 @@ for (const scenario of ["available","busy","intent-updated","owner-revoked","reb
       return{outcome:{value:{status:"completed"}},stageId:s.id};
     }catch(e){errors.push(String(e));throw e;}finally{done.fire();}
   },()=>{},s=>s);
-  t.after(()=>coord.close());
+  coordinators.push({label:"first.coordinator",close:()=>coord.close()});
   coord.seq=7;
   const delegate=(key:string)=>({id:key,name:"delegate",arguments:{task:"inspect "+key,scene:"computer",scope:key}});
   if(scenario.startsWith("reboot")){
@@ -247,7 +286,7 @@ for (const scenario of ["available","busy","intent-updated","owner-revoked","reb
     const dispatch=coord.accept(first);
     await db.append(master.id,{role:"tool",name:first.name,callId:first.id,phaseWork:dispatch.phaseWork,text:JSON.stringify(dispatch.value)});
   }else coord.accept(delegate("first"));
-  coord.launch();
+  mark("first.coordinator.launch");coord.launch();
   const until=async(fn:()=>Promise<boolean>,note:string)=>{for(let i=0;i<240;i++){if(await fn())return;await new Promise(r=>setTimeout(r,10));}
     assert.fail(note+"; errors="+errors+" turns="+turns+" stage="+stage+" last="+JSON.stringify(stage&&await db.lastMessage(stage)));};
   if(blocked){
@@ -261,15 +300,16 @@ for (const scenario of ["available","busy","intent-updated","owner-revoked","reb
     // and both physical targets alive. Neither an in-memory waiter nor an
     // ambiguous sent request is transferred to the fresh Store/Engine.
     const snapshot=join(dir,"restart.db");
-    await db.db.exec("VACUUM INTO '"+snapshot.replaceAll("'","''")+"'");
-    coord.close();await done.wait;
-    const cold=await Store.open(snapshot),newChrome=new Chrome(cold,bridge,"");
-    const nextEngine=await Engine.create(cold,new Catalog(cold,new Subscriptions(cold,"")),newChrome);
-    nextEngine.employee.closed=true;t.after(async()=>{await nextEngine.close();await cold.close()});
+    mark("snapshot.begin");await db.db.exec("VACUUM INTO '"+snapshot.replaceAll("'","''")+"'");mark("snapshot.end");
+    mark("first.coordinator.cancel");coord.close();await done.wait;mark("first.coordinator.settled");
+    mark("cold.store.open.begin");const cold=await Store.open(snapshot),newChrome=new Chrome(cold,bridge,"");
+    stores.push({label:"cold.store",close:()=>cold.close()});mark("cold.store.open.end");
+    mark("cold.engine.create.begin");const nextEngine=await Engine.create(cold,new Catalog(cold,new Subscriptions(cold,"")),newChrome);
+    nextEngine.employee.closed=true;engines.push({label:"cold.engine",close:async()=>{await nextEngine.close();assert.equal(nextEngine.active.size,0);assert.equal(nextEngine.employee.busyTotal(),0);}});mark("cold.engine.create.end");
     const cp=nextEngine.browsers.tabPool!;
     configure(nextEngine,cp,newChrome);
     t.mock.method(nextEngine.handoffs,"ensureBrowserState",async()=>{});
-    const originalWorker=await cold.session(stage),originalTab=await queuedOriginalTab(cold,cp,originalWorker,profile);
+    mark("cold.persisted-recovery.begin");const originalWorker=await cold.session(stage),originalTab=await queuedOriginalTab(cold,cp,originalWorker,profile);
     assert(originalTab,"an exact persisted approved browser call must be discoverable after the server disappears");
     const wrong={...originalTab.identity,scope:originalTab.identity.scope+"other"};
     assert(!await cp.knownUnsent(wrong));
@@ -308,7 +348,7 @@ for (const scenario of ["available","busy","intent-updated","owner-revoked","reb
     };
     // Start the actual service scheduler: it has to rediscover the orphan,
     // move it back to running, and feed its ordinary recovery prompt to Engine.
-    await nextEngine.employee.start();
+    mark("cold.scheduler.start.begin");await nextEngine.employee.start();mark("cold.scheduler.start.end");
     try{
       const limit=Date.now()+12000;
       while(!(nextEngine.active.has(stage)&&(coldMode?bootWaits===2:!await cp.knownUnsent(originalTab.identity)))){
@@ -319,12 +359,12 @@ for (const scenario of ["available","busy","intent-updated","owner-revoked","reb
         }
         await new Promise(r=>setTimeout(r,12));
       }
-      assert.equal(main+expert,0,"no model is needed to rediscover or poll the original operation");
+      mark("cold.recovery.ready");assert.equal(main+expert,0,"no model is needed to rediscover or poll the original operation");
       assert.equal(creates,0);assert.equal((await all()).length,2);
       if(coldMode){assert.equal(bootLaunches,0);assert(await cp.knownUnsent(originalTab.identity));}
-      if(scenario.endsWith("-steered"))nextEngine.steer(stage,{role:"user",text:"不要打开刚才那一页"});
-      await cdp("Target.closeTarget",{targetId:other});cp.changed();
-      assert(await nextEngine.employee.waitIdle(15000));
+      if(scenario.endsWith("-steered")){mark("cold.steer");nextEngine.steer(stage,{role:"user",text:"不要打开刚才那一页"});}
+      mark("root.target.release.begin");await cdp("Target.closeTarget",{targetId:other});cp.changed();mark("root.target.release.end");
+      mark("cold.scheduler.idle.begin");assert(await nextEngine.employee.waitIdle(15000));mark("cold.scheduler.idle.end");
       if(scenario.endsWith("-steered")){
         assert.equal(creates,0,"do not send the restored operation under a superseded instruction");
         if(coldMode)assert.equal(bootLaunches,0,"do not start browser for stale original");
@@ -332,7 +372,7 @@ for (const scenario of ["available","busy","intent-updated","owner-revoked","reb
         assert((await cold.messages(stage)).some(r=>r.runtime==="steer"&&r.text?.includes("不要打开刚才那一页")));
         const outcomes=(await cold.messages(stage)).filter(r=>r.role==="tool"&&r.callId===original);
         assert.equal(outcomes.length,1);assert(outcomes[0].error);assert.equal((await privateTabs()).length,0);
-        return;
+        mark("cold.steer.assertions.complete");return;
       }
       assert.equal(main,1);assert.equal(expert,1);assert.equal(creates,1);
       if(coldMode)assert.equal(bootLaunches,1);
@@ -344,8 +384,8 @@ for (const scenario of ["available","busy","intent-updated","owner-revoked","reb
       assert.equal((await privateTabs()).length,1);
       const returns=(await cold.messages(master.id)).filter(r=>r.role==="user"&&r.phaseWork?.stage===stage);
       assert.equal(returns.length,1);
-    }finally{nextEngine.employee.beginDrain();nextEngine.cancel(master.id);await nextEngine.employee.waitIdle(3000);}
-    return;
+    }finally{mark("cold.scheduler.drain.begin");nextEngine.employee.beginDrain();nextEngine.cancel(master.id);await nextEngine.employee.waitIdle(3000);mark("cold.scheduler.drain.end");}
+    mark("body.assertions.complete");return;
   }
   coord.seq=8;coord.accept(delegate("other"));coord.launch();await until(async()=>worked,"unrelated work could not acquire the yielded stage");
   if(scenario==="owner-revoked"){await auth.add({username:"recovery-admin",password:"example-only-123456",role:"admin"});await auth.update(acct.principal.user.id,{disabled:true});}
@@ -363,6 +403,7 @@ for (const scenario of ["available","busy","intent-updated","owner-revoked","reb
   }
   assert(!out[0].error,String(out[0].text));
   assert.equal(creates,1);assert.equal((await privateTabs()).length,1);assert.equal((await all()).length,2);
+  }catch(error){report("body-failed");throw error;}
 });
 
 test("the parent can surrender only if it is waiting AND every live child is parked, then reclaims before a child runs or a steered parent returns",async t=>{

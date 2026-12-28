@@ -1,4 +1,5 @@
 import type { Model } from "./config";
+import { tapProviderResponse,type RawCollector,type RawCapture,type RawScope } from "./provider-raw-tap";
 import type { Session } from "./store";
 import { object, request, type Obj } from "./util";
 import { routeDispatcher } from "./route";
@@ -13,8 +14,13 @@ export type UsageScope = {
   groupId?: string;
   scheduleTemplateId?: string;
   scene?: string;
+  /** Host-only, stripped before ordinary usage persistence. */
+  rawResponse?:RawScope;
+  /** Existing Redactor values, transient scanner only; never serialized. */
+  rawSecrets?:readonly string[];
 };
-export const usageScope = (session: Session): UsageScope => ({
+export const usageScope = (session: Session,rawResponse?:RawScope,rawSecrets?:readonly string[]): UsageScope => ({
+  ...(rawResponse?{rawResponse,rawSecrets}:{}),
   userId: session.ownerId,
   session: session.id,
   employee: session.employeeId,
@@ -231,7 +237,37 @@ export class RequestMeter {
   private lastRequestId?: string;
   private lastUpstreamCallId?: string;
   private lastUpstreamHost?: string;
-  constructor(private model: Model, private scope?: UsageScope, private save?: UsageSink, private scene?: string) {}
+  private raw?:RawCapture;
+  private rawScope?:RawScope;
+  private rawSecrets?:readonly string[];
+  private scope?:UsageScope;
+  constructor(private model: Model, scope?: UsageScope, private save?: UsageSink, private scene?: string,private rawJournal?:RawCollector) {
+    if(scope){const {rawResponse,rawSecrets,...usage}=scope;this.rawScope=rawResponse;this.rawSecrets=rawSecrets;this.scope=usage;}
+  }
+  rawFinish(outcome:string,parsed?:{text?:string;thinking?:string;calls?:readonly unknown[];finishReason?:string}){
+    try{this.raw?.finish(outcome,parsed);}catch{}this.raw=undefined;
+  }
+  rawFrame(terminal=false){if(this.raw){this.raw.meta.counts.frames++;if(terminal)this.raw.meta.counts.protocolTerminal=true;}}
+  rawChannels(data:Obj){
+    const c=this.raw?.meta.counts;if(!c)return;
+    const text=(v:unknown)=>typeof v==="string"?v.length:0;
+    const add=(v:Obj|undefined)=>{if(!v)return;c.textChars+=text(v.content)+text(v.text)+text(v.output_text);c.reasoningChars+=text(v.thinking)+text(v.reasoning)+text(v.reasoning_content);if(Array.isArray(v.tool_calls))c.callFragments+=v.tool_calls.length;if(v.function_call)c.callFragments++;};
+    const finish=(v:unknown)=>{if(typeof v==="string"&&/^(stop|tool_calls|function_call|length|max_tokens|max_output_tokens|end_turn|tool_use|stop_sequence|content_filter|completed|incomplete|failed)$/i.test(v))c.wireFinish=v;};
+    for(const ch of Array.isArray(data.choices)?data.choices:[]){add(ch.delta||ch.message);finish(ch.finish_reason);}
+    finish(data.stop_reason);finish(data.delta?.stop_reason);finish(data.response?.status);
+    const block=data.content_block||data.delta;
+    if(block&&typeof block==="object"){
+      if(block.type==="thinking"||block.type==="thinking_delta")c.reasoningChars+=text(block.thinking);
+      else if(block.type==="text"||block.type==="text_delta")c.textChars+=text(block.text);
+      if(block.type==="tool_use"||block.type==="input_json_delta")c.callFragments++;
+    }
+    for(const item of Array.isArray(data.content)?data.content:[]){if(item.type==="text")c.textChars+=text(item.text);if(item.type==="thinking")c.reasoningChars+=text(item.thinking);if(item.type==="tool_use")c.callFragments++;}
+    if(typeof data.type==="string"){
+      if(data.type==="response.output_text.delta")c.textChars+=text(data.delta);
+      if(data.type.includes("reasoning")&&data.type.endsWith(".delta"))c.reasoningChars+=text(data.delta);
+      if(data.type.includes("function_call_arguments")&&data.type.endsWith(".delta")||data.item?.type==="function_call")c.callFragments++;
+    }
+  }
 
   get requestId(): string | undefined {
     return this.active?.requestId || this.lastRequestId;
@@ -247,12 +283,28 @@ export class RequestMeter {
 
   async send(url: string, init: RequestInit, cacheTrace?: RequestUsage["cacheTrace"]) {
     init.signal?.throwIfAborted();
+    this.rawFinish("failed");
     if (this.active) await this.finish("failed");
     init.signal?.throwIfAborted();
     const requestId = crypto.randomUUID();
     this.lastRequestId = requestId;
     this.lastUpstreamCallId = undefined;
     this.lastUpstreamHost = undefined;
+    // Subscription-generated authentication material is not fully known here.
+    // Skip capture rather than retain an unclassifiable credential echo.
+    if(this.rawScope&&this.rawJournal&&!this.model.localAuth&&this.model.api!=="codebuddy")try{
+      const endpoint=new URL(this.model.baseURL);
+      if(!endpoint.search&&!endpoint.username&&!endpoint.password){
+        const headers=Object.values(this.model.headers||{});
+        if(headers.every(v=>typeof v==="string")){
+          const secrets=[this.model.apiKey,this.model.baseURL,...this.rawSecrets||[],...headers.flatMap(v=>typeof v==="string"?[v,...(v.match(/^(?:Bearer|Basic)\s+(.+)$/i)?.slice(1)||[])]:[])].filter((v):v is string=>typeof v==="string"&&!!v);
+          // If the host's existing credential set is too large to scan within
+          // the diagnostic budget, skip capture instead of ignoring secrets.
+          if(secrets.length<=256&&secrets.reduce((n,v)=>n+v.length,0)<=65536)
+            this.raw=this.rawJournal.begin(this.rawScope,requestId,this.model.provider,this.model.id,this.model.api,[...new Set(secrets)]);
+        }
+      }
+    }catch{}
     if (this.save)
       this.active = { requestId, at: Date.now(), modelId: this.model.id, raw: {}, final: false, cacheTrace };
     const dispatcher = routeDispatcher(this.model.preset, this.model.autoRoute, url);
@@ -271,7 +323,7 @@ export class RequestMeter {
         if (litellmCost) this.active.headerCost = litellmCost;
       }
     }
-    return response;
+    return tapProviderResponse(response,this.raw);
   }
   observe(usage: unknown, modelId?: unknown, final = false) {
     if (!this.active) return;
