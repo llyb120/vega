@@ -414,10 +414,10 @@ test("real App matter workspace shows published revisions and active intentions 
   unreadCases[key]={bot:b,worker:w,task:id};
  }
  const unreadBots=Object.fromEntries(Object.entries(unreadCases).map(([k,v])=>[k,v.bot.id]));
- const attentionCases:Record<string,{bot:string;owner:string;ownerSecond:string;member:string;running:string;quiet:string;worker:typeof employee;ownerTask:string}>={};
+ const attentionCases:Record<string,{bot:string;owner:string;ownerSecond:string;member:string;running:string;quiet:string;worker:typeof employee;ownerTask:string;ownerSecondTask:string}>={};
  if(!process.env.VEGA_MATTER_SCENARIOS||process.env.VEGA_MATTER_SCENARIOS.includes("matter-attention")){
   const {botDialog}=await import("../server/core/bot-sharing");
-  for(const sample of ["390","1920","readonly","member"]){
+  for(const sample of ["390","1920","readonly","member","session"]){
    const b=await post("/employees",{name:"个人事项关注 "+sample,cwd:dir}),w=await engine.employee.for(b.id);
    await post("/employees/"+b.id+"/sharing",{userId:member.id,access:"use"});await post("/employees/"+b.id+"/sharing",{userId:viewer.id,access:"read"});
    const o=await botDialog(w,owner),m=await botDialog(w,member);
@@ -429,14 +429,34 @@ test("real App matter workspace shows published revisions and active intentions 
    };
    const first=await create(owner,o,"确认套餐需求","waiting"),second=await create(owner,o,"补充报告范围","waiting");
    const other=await create(member,m,"成员专属确认","approval"),working=await create(owner,o,"模型价格整理","running"),quiet=await create(owner,o,"已归档研究成果","done");
-   attentionCases[sample]={bot:b.id,owner:first.matterId!,ownerSecond:second.matterId!,member:other.matterId!,running:working.matterId!,quiet:quiet.matterId!,worker:w,ownerTask:first.id};
+   attentionCases[sample]={bot:b.id,owner:first.matterId!,ownerSecond:second.matterId!,member:other.matterId!,running:working.matterId!,quiet:quiet.matterId!,worker:w,ownerTask:first.id,ownerSecondTask:second.id};
    await create(owner,o,"其他排队事项","queued");
+   const actor=sample==="member"?member:sample==="readonly"?viewer:owner;
+   headers={Origin:origin,"Content-Type":"application/json"};
+   await post("/auth/login",{username:actor.username,password});
+   const markResponse=await fetch(origin+"/api/employees/"+b.id+"/matters?view=directory&from="+encodeURIComponent(quiet.id),{headers});
+   assert.equal(markResponse.status,200);const oldPreference=(await markResponse.json() as any).focused;
+   await post("/employees/"+b.id+"/matter-attention",{matter:oldPreference.id,marked:true,token:oldPreference.attention.token});
+   headers=ownerHeaders;
   }
  }
- const attentionBots=Object.fromEntries(Object.entries(attentionCases).map(([k,{worker,ownerTask,...data}])=>[k,data]));
+ const attentionBots=Object.fromEntries(Object.entries(attentionCases).map(([k,{worker,ownerTask,ownerSecondTask,...data}])=>[k,data]));
  const fixture={densityLongTitle,attentionBots,unreadBots,sideBot:sideBot.id,sideTask,sideMatter,activeOrderBot:activeOrderBot.id,orderRoot,orderChild,orderMatter,orderWaitingMatter,longActualTag,removedMatter,removedArtifact,removedOpened,removedRecheck,revisionBot:revisionBot.id,revisionTask,revisionMatter,revisionBodies,revisionIds,intentBot:intentBot.id,intentA,intentB,intentMatter,responsiveBot:responsiveBot.id,responsiveMatterA,responsiveMatterB,responsiveA,responsiveB,responsiveNote:"谢谢，只讨论乙事项，不执行。",dotMatter,dotRoot,dotChild,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,rsiBot:rsiBot.id,rsiScan:rsiScan.id,rsiMatter:rsiPlan.matterId,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,legacyV1:oldV1.version.id,legacyV2:oldV2.version.id,legacyReport:legacyReport.id,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
  let reopened="",firstTask="",afterLegacyMaterialization:typeof before|undefined;
  transition=async step=>{
+  if(step==="badge-switch-request"||step==="badge-switch-resolve"){
+   // B's pre-existing generic waiting row has no human action. Give
+   // only this real UI-switch scenario a genuine owner's question,
+   // then restore it to neutral waiting for neighboring ordering tests.
+   await activeOrder.updateTask(orderWaiting,t=>{t.waiting=step==="badge-switch-request"?"请确认B事项验收范围":"";});
+   await activeOrder.emitChanged();return;
+  }
+  if(step==="matter-attention-session-refresh"){await attentionCases.session.worker.emitChanged();return;}
+  if(step==="matter-attention-session-settle"){
+   const actual=attentionCases.session;
+   for(const id of [actual.ownerTask,actual.ownerSecondTask])await actual.worker.updateTask(id,t=>{t.status="running";t.waiting="";});
+   await actual.worker.emitChanged();return;
+  }
   if(step.startsWith("matter-attention-")){
    const sample=step.slice("matter-attention-".length).replace(/-resolve$/,""),actual=attentionCases[sample];assert(actual&&step.endsWith("-resolve"));
    await actual.worker.updateTask(actual.ownerTask,t=>{t.status="running";t.waiting="";});await actual.worker.emitChanged();return;
@@ -547,7 +567,7 @@ test("real App matter workspace shows published revisions and active intentions 
  const shotDir=process.env.VEGA_MATTER_SCREENSHOTS;
  if(shotDir)await mkdir(shotDir,{recursive:true});
  const only=process.env.VEGA_MATTER_SCENARIOS?.split(",").filter(Boolean);
- const scenarios=[[390,"matter-attention"],[1920,"matter-attention"],[390,"matter-attention-readonly"],[1920,"matter-attention-member"],[390,"workspace-unread"],[1280,"workspace-unread"],[1920,"workspace-unread"],[390,"workspace-unread-readonly"],[390,"workspace-unread-matter"],[1920,"workspace-unread-matter"],[1280,"desktop-side-panel"],[1440,"desktop-side-panel"],[1920,"desktop-side-panel"],[390,"desktop-side-panel"],[1280,"desktop-side-panel-readonly"],[1280,"desktop-side-panel-artifacts"],[1920,"desktop-side-panel-artifacts"],[1280,"desktop-side-panel-switch"],[1280,"chat-side-matter-link"],[1920,"chat-side-matter-link"],[1280,"desktop-side-badge-switch"],[390,"active-order"],[1280,"active-order"],[390,"active-order-readonly"],[390,"active-order-directory"],[390,"refresh-remove-recheck-slot"],[390,"refresh-remove-matter-slot"],[390,"refresh-remove-artifact-slot"],[390,"refresh-remove-opened-slot"],[390,"refresh-pending-older"],[320,"responsive-tag-long"],[390,"responsive-tag-long"],[1280,"responsive-tag-long"],[390,"refresh-matter"],[1280,"refresh-matter"],[390,"refresh-artifact"],[390,"refresh-matter-revoke"],[390,"refresh-artifact-revoke"],[390,"refresh-paged-matter"],[390,"refresh-paged-artifact"],[390,"refresh-ended-intent"],[390,"chat-matter-link"],[1280,"chat-matter-link"],[390,"rsi-record-fallback"],[390,"unified-shell"],[1280,"unified-shell"],[390,"unified-shell-readonly"],[390,"revision-reference"],[1280,"revision-reference"],[390,"intention-markdown"],[1280,"intention-markdown"],[390,"matter-revisions"],[1280,"matter-revisions"],[390,"matter-revisions-readonly"],[390,"artifact-directory-compact"],[1280,"artifact-directory-compact"],[1920,"artifact-directory-compact"],[320,"artifacts"],[390,"artifacts"],[1280,"artifacts"],[390,"artifact-readonly"],[390,"artifact-cross-bot"],[390,"artifact-versions"],[390,"artifact-preview"],[1920,"artifact-preview"],[390,"artifact-revoke"],[320,"intentions"],[390,"intentions"],[420,"intentions"],[1280,"intentions"],[390,"intention-readonly"],[390,"intention-cross-bot"],[390,"intention-live"],[390,"intention-revoke"],[320,"navigation"],[390,"navigation"],[1280,"navigation"],[390,"nav-cold"],[390,"nav-cold-readonly"],[320,"rsi"],[390,"rsi"],[1280,"rsi"],[390,"rsi-readonly"],[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"responsive"],[360,"responsive"],[390,"responsive"],[1024,"responsive"],[1280,"responsive"],[1440,"responsive"],[1920,"responsive"],[320,"directory"],[320,"history"],[390,"history"],[1280,"history"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
+ const scenarios=[[390,"matter-attention"],[1920,"matter-attention"],[390,"matter-attention-readonly"],[1920,"matter-attention-member"],[1920,"matter-attention-session-race"],[390,"workspace-unread"],[1280,"workspace-unread"],[1920,"workspace-unread"],[390,"workspace-unread-readonly"],[390,"workspace-unread-matter"],[1920,"workspace-unread-matter"],[1280,"desktop-side-panel"],[1440,"desktop-side-panel"],[1920,"desktop-side-panel"],[390,"desktop-side-panel"],[1280,"desktop-side-panel-readonly"],[1280,"desktop-side-panel-artifacts"],[1920,"desktop-side-panel-artifacts"],[1280,"desktop-side-panel-switch"],[1280,"chat-side-matter-link"],[1920,"chat-side-matter-link"],[1280,"desktop-side-badge-switch"],[390,"active-order"],[1280,"active-order"],[390,"active-order-readonly"],[390,"active-order-directory"],[390,"refresh-remove-recheck-slot"],[390,"refresh-remove-matter-slot"],[390,"refresh-remove-artifact-slot"],[390,"refresh-remove-opened-slot"],[390,"refresh-pending-older"],[320,"responsive-tag-long"],[390,"responsive-tag-long"],[1280,"responsive-tag-long"],[390,"refresh-matter"],[1280,"refresh-matter"],[390,"refresh-artifact"],[390,"refresh-matter-revoke"],[390,"refresh-artifact-revoke"],[390,"refresh-paged-matter"],[390,"refresh-paged-artifact"],[390,"refresh-ended-intent"],[390,"chat-matter-link"],[1280,"chat-matter-link"],[390,"rsi-record-fallback"],[390,"unified-shell"],[1280,"unified-shell"],[390,"unified-shell-readonly"],[390,"revision-reference"],[1280,"revision-reference"],[390,"intention-markdown"],[1280,"intention-markdown"],[390,"matter-revisions"],[1280,"matter-revisions"],[390,"matter-revisions-readonly"],[390,"artifact-directory-compact"],[1280,"artifact-directory-compact"],[1920,"artifact-directory-compact"],[320,"artifacts"],[390,"artifacts"],[1280,"artifacts"],[390,"artifact-readonly"],[390,"artifact-cross-bot"],[390,"artifact-versions"],[390,"artifact-preview"],[1920,"artifact-preview"],[390,"artifact-revoke"],[320,"intentions"],[390,"intentions"],[420,"intentions"],[1280,"intentions"],[390,"intention-readonly"],[390,"intention-cross-bot"],[390,"intention-live"],[390,"intention-revoke"],[320,"navigation"],[390,"navigation"],[1280,"navigation"],[390,"nav-cold"],[390,"nav-cold-readonly"],[320,"rsi"],[390,"rsi"],[1280,"rsi"],[390,"rsi-readonly"],[320,"dot-directory"],[390,"dot-directory"],[320,"dot"],[390,"dot"],[1280,"dot"],[390,"source"],[320,"responsive"],[360,"responsive"],[390,"responsive"],[1024,"responsive"],[1280,"responsive"],[1440,"responsive"],[1920,"responsive"],[320,"directory"],[320,"history"],[390,"history"],[1280,"history"],[320,"owner"],[390,"owner"],[1280,"owner"],[390,"readonly"],[390,"revoke"],[390,"lifecycle"],[390,"first"],[390,"pages"]] as const;
  for(const [width,scenario] of scenarios){if(only&&!only.includes(scenario))continue;
   const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,height:900,timeoutMs:50000,allowFixtureTab:scenario==="responsive",allowFixtureKey:scenario.startsWith("desktop-side-panel")&&!scenario.endsWith("readonly"),allowPopups:scenario==="matter-revisions",...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
   assert.equal(output,"PASS",width+" "+scenario+": "+output);

@@ -14,7 +14,7 @@ import authMiddleware from "../server/middleware/auth";
 import apiHandler from "../server/routes/api/[...path]";
 import {botDialog} from "../server/core/bot-sharing";
 
-test("personal matter follows and real unresolved ownership are independent across reader grants, devices, history and unread receipts",async t=>{
+test("personal matter reminders are not subscriptions: unresolved ownership are independent across reader grants, devices, history and unread receipts",async t=>{
  const dir=await mkdtemp(join(tmpdir(),"vega-attention-")),app=createApp().use(authMiddleware).use("/api",apiHandler),server=createServer(toNodeListener(app));
  await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));
  const origin="http://127.0.0.1:"+(server.address() as AddressInfo).port,setupToken="fictional-attention-fixture";
@@ -65,28 +65,37 @@ test("personal matter follows and real unresolved ownership are independent acro
  for(let n=0;n<35;n++){const row={...old,id:"attention-quiet-"+n,createdAt:10+n,title:"后来历史 "+n};await store.putEmployeeTask(bot.id,row.id,false,row.createdAt,JSON.stringify(row));}
  const catalog=base+"/matters?view=directory",postMark=(item:any,marked:boolean,expected=200,from=headers)=>request(base+"/matter-attention",{matter:item.id,marked,token:item.attention.token},expected,from);
  const get=()=>request(catalog),row=(page:any,id:string)=>page.items.find((x:any)=>x.id===id),focused=(id:string)=>request(catalog+"&from="+encodeURIComponent(id)),needs=(page:any)=>page.items.filter((x:any)=>x.attention?.requests.length);
+ const sidebar=async()=>((await request("/employees")) as any[]).find(e=>e.id===bot.id);
+ const projection=async()=>await request(base+"/matter-attention"),badge=async()=>(await projection()).needsAttention;
+ assert.equal((await sidebar()).needsAttention,1,"owner sidebar counts actual own matters only, not other actors or empty waits");
+ assert.deepEqual((await projection()).attentionRequestIds,[ownerTask.id]);assert.equal(await badge(),1);
  const first=await get();
  assert.equal(needs(first).length,1);assert.equal(first.items[0].id,ownerTask.matterId);
  assert.deepEqual(needs(first)[0].attention.requests.map((r:any)=>[r.kind,r.task]),[["input",ownerTask.id]]);
  assert(!row(first,aliceTask.matterId)?.attention.requests.length);assert(!row(first,background.matterId)?.attention.requests.length);assert(!row(first,empty.matterId)?.attention.requests.length);
+ assert(first.items.every((i:any)=>!i.attention.marked),"no actual request or ordinary progress automatically subscribes a user");
+ assert(!row(first,running.matterId).attention.requests.length);
  assert(!first.items.some((i:any)=>i.anchor===old.id),"old source must really be beyond the initial page");
  const ownerFeed=await request(base+"/tasks/"+ownerTask.id+"/matter-feed?lane=timeline");
  assert(ownerFeed.cards.some((c:any)=>c.kind==="decision"&&c.text==="OWNER_EXACT_QUESTION"));
  const otherFeed=await request(base+"/tasks/"+aliceTask.id+"/matter-feed?lane=timeline");
  assert(!JSON.stringify(otherFeed).includes("ALICE_EXACT_APPROVAL"));
- headers=aliceHeaders;const memberFirst=await get();assert.equal(memberFirst.items[0].id,aliceTask.matterId);
+ headers=aliceHeaders;assert.equal((await sidebar()).needsAttention,1);assert.equal(await badge(),1);assert.deepEqual((await projection()).attentionRequestIds,[aliceTask.id]);const memberFirst=await get();assert.equal(memberFirst.items[0].id,aliceTask.matterId);
  assert.deepEqual(needs(memberFirst)[0].attention.requests.map((r:any)=>[r.kind,r.task]),[["approval",aliceTask.id]]);
  assert(!JSON.stringify(await request(base+"/tasks/"+ownerTask.id+"/matter-feed?lane=timeline")).includes("OWNER_EXACT_QUESTION"));
  const historic=(await focused(old.id)).focused;assert(historic.historical&&historic.attention.token);
  const snapshot=await employee.findTask(old.id);
- await postMark(historic,true);const now=await get();assert.equal(now.items[1].anchor,old.id);assert(now.items[1].attention.marked);
+ await postMark(historic,true);const now=await get();
+ assert(!now.items.some((i:any)=>i.anchor===old.id),"old manual preference must not promote history into attention");
+ const preference=(await focused(old.id)).focused;assert(preference.attention.marked&&!preference.attention.requests.length);
+ assert.equal(needs(now).length,1);assert.equal(await badge(),1);
  assert.deepEqual(await employee.findTask(old.id),snapshot,"personal reading state must not change a task");
  let cursor=now.before,ids=now.items.map((i:any)=>i.id);
  while(cursor){const next=await request(catalog+"&before="+encodeURIComponent(cursor));ids.push(...next.items.map((i:any)=>i.id));cursor=next.before;}
- assert.equal(ids.length,new Set(ids).size);assert.equal(ids.length,41);
- const aliceDevice2=await login(alice.username);assert(row(await get(),historic.id).attention.marked);
+ assert.equal(ids.length,new Set(ids).size);assert.equal(ids.length,41);assert(ids.includes(historic.id));
+ const aliceDevice2=await login(alice.username);assert((await focused(old.id)).focused.attention.marked);
  await postMark(historic,false,409); // stale older device cannot erase current follow
- const marked=row(await get(),historic.id);await postMark(marked,false);const unmarked=(await focused(old.id)).focused;assert(!unmarked.attention.marked);
+ const marked=(await focused(old.id)).focused;await postMark(marked,false);const unmarked=(await focused(old.id)).focused;assert(!unmarked.attention.marked);
  await postMark(unmarked,true);
  const renewed=(await focused(old.id)).focused;await postMark(marked,false,409,aliceHeaders);assert((await focused(old.id)).focused.attention.marked);
  headers=ownerHeaders;assert(!(await focused(old.id)).focused.attention.marked);assert.equal(needs(await get()).length,1);
@@ -96,6 +105,27 @@ test("personal matter follows and real unresolved ownership are independent acro
  const attentionBefore=await get();
  if(attentionBefore.updateReceipt)await request(base+"/workspace-updates",{tab:"intent",token:attentionBefore.updateReceipt});
  assert.equal(needs(await get()).length,1);
+ // Hold an authentic pending-candidate SQL read, then answer before
+ // the new recipient-count API can return. Old scan caches must not
+ // resurrect a stale reminder in the current actor's sidebar.
+ let countHeld=true,countEntered!:()=>void,countRelease!:()=>void;
+ const countReady=new Promise<void>(r=>countEntered=r),countGate=new Promise<void>(r=>countRelease=r);
+ const countAll=store.all.bind(store);
+ const countMock=t.mock.method(store,"all",async(sql:string,...args:any[])=>{
+  const rows=await countAll(sql,...args);
+  if(countHeld&&sql.includes("AND active=1 AND status IN ('waiting','approval')")){
+   countHeld=false;countEntered();await countGate;
+  }
+  return rows;
+ });
+ const staleCount=projection();
+ try{
+  await countReady;await employee.updateTask(ownerTask.id,t=>{t.status="running";t.waiting="";});
+ }finally{countRelease();}
+ const settledCount=await staleCount;countMock.mock.restore();
+ assert.equal(settledCount.needsAttention,0,"late GET must not return answered request in stale scan cache");
+ assert.deepEqual(settledCount.attentionRequestIds,[]);
+ await employee.updateTask(ownerTask.id,t=>{t.status="waiting";t.waiting="OWNER_EXACT_QUESTION";});
  const ownerProjection=row(await get(),ownerTask.matterId);await postMark(ownerProjection,true);
  let hold=true,entered!:()=>void,release!:()=>void;
  const ready=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>release=r);
@@ -112,23 +142,23 @@ test("personal matter follows and real unresolved ownership are independent acro
   await ready;
   await employee.updateTask(ownerTask.id,t=>{t.status="running";t.waiting="";});
  }finally{release();await stale;mock.mock.restore();}
- assert.equal(needs(await get()).length,0);assert(row(await get(),ownerTask.matterId).attention.marked);
- headers=viewerHeaders;const reader=await get();assert.equal(needs(reader).length,0);
+ assert.equal(needs(await get()).length,0);assert.equal(await badge(),0);assert.equal((await sidebar()).needsAttention,0);assert(row(await get(),ownerTask.matterId).attention.marked);assert(!row(await get(),ownerTask.matterId).attention.requests.length);
+ headers=viewerHeaders;assert.equal((await sidebar()).needsAttention,0);assert.equal(await badge(),0);assert.deepEqual((await projection()).attentionRequestIds,[]);const reader=await get();assert.equal(needs(reader).length,0);
  const readerOwner=row(reader,ownerTask.matterId);await postMark(readerOwner,true);
  assert(row(await get(),ownerTask.matterId).attention.marked);
  const noCsrf={...headers};delete noCsrf["X-CSRF-Token"];await postMark(row(await get(),ownerTask.matterId),false,403,noCsrf);
  const readerMarked=row(await get(),ownerTask.matterId);
  headers=ownerHeaders;await request(base+"/sharing",{userId:viewer.id,access:"revoked"});
- headers=viewerHeaders;await request(catalog,undefined,404);await postMark(readerMarked,false,404);
+ headers=viewerHeaders;assert.equal(await sidebar(),undefined);await request(base+"/matter-attention",undefined,404);await request(catalog,undefined,404);await postMark(readerMarked,false,404);
  headers=ownerHeaders;await request(base+"/sharing",{userId:viewer.id,access:"read"});
- headers=viewerHeaders;assert(!row(await get(),ownerTask.matterId).attention.marked);await postMark(readerMarked,true,409);
- headers=outsiderHeaders;await request(catalog,undefined,404);await postMark(readerMarked,true,404);
+ headers=viewerHeaders;assert.equal((await sidebar()).needsAttention,0);assert.equal(await badge(),0);assert(!row(await get(),ownerTask.matterId).attention.marked);await postMark(readerMarked,true,409);
+ headers=outsiderHeaders;assert.equal(await sidebar(),undefined);await request(base+"/matter-attention",undefined,404);await request(catalog,undefined,404);await postMark(readerMarked,true,404);
  headers=aliceDevice2;assert((await focused(old.id)).focused.attention.marked);assert.equal(needs(await get()).length,1);
  // Normal first host mutation gives the exact old root a real native id;
  // only the identical existing anchor/source can carry its personal mark.
  await employee.updateTask(old.id,t=>{t.title="最早历史事项（登记后）";});
  const materialized=(await focused(old.id)).focused;assert(materialized.id!==historic.id&&materialized.attention.marked);
- assert.equal((await get()).items[1].id,materialized.id);
+ assert(!materialized.attention.requests.length);assert(!(await get()).items.some((i:any)=>i.id===materialized.id));
  await postMark(materialized,false);assert(!(await focused(old.id)).focused.attention.marked);
  await employee.updateTask(aliceTask.id,t=>{t.status="done";t.approval="";});assert.equal(needs(await get()).length,0);
  assert(!assistNotices.some(e=>[empty.id,background.id,running.id].includes(e.data.taskId)),"empty/internal/ordinary execution emitted a personal attention alert");
@@ -187,7 +217,7 @@ test("personal matter follows and real unresolved ownership are independent acro
  const memberRequests=async()=>row(await get(),memberMulti.matterId).attention.requests.map((r:any)=>[r.kind,r.task]).sort();
  const bothMember=[["approval",memberFollow],["input",memberMulti.id]];
  assert.deepEqual(await memberRequests(),[],"owner must not see the shared actor's two actions");
- headers=aliceHeaders;assert.deepEqual(await memberRequests(),bothMember);
+ headers=aliceHeaders;assert.deepEqual(await memberRequests(),bothMember);assert.equal(await badge(),1,"two pending requests on same matter count once");assert.equal((await sidebar()).needsAttention,1);assert.deepEqual((await projection()).attentionRequestIds.sort(),[memberMulti.id,memberFollow].sort());
  const ownerSource=(await employee.findTask(ownerTask.id))?.chatSource;assert.equal(ownerSource?.session,oDialog.id);
  await employee.updateTask(memberFollow,t=>{t.chatSource=ownerSource;});
  assert.deepEqual(await memberRequests(),[["input",memberMulti.id]],"conflicting explicit source is not inherited");
@@ -202,19 +232,36 @@ test("personal matter follows and real unresolved ownership are independent acro
  const sharedActor=sharing.members.find((m:any)=>m.userId===alice.id);assert.equal(sharedActor.session,aDialog.id);
  const alternate=await store.newSession({employeeId:bot.id,ownerId:owner.id,botUserId:alice.id,cwd:dir,title:"替代测试会话"});
  sharedActor.session=alternate.id;await store.save(BOT_SHARE,bot.id,sharing);
- assert.deepEqual(await memberRequests(),[],"current grant must match the original registered dialog");
+ assert.deepEqual(await memberRequests(),[],"current grant must match the original registered dialog");assert.equal(await badge(),0);assert.equal((await sidebar()).needsAttention,0);
  sharedActor.session=aDialog.id;await store.save(BOT_SHARE,bot.id,sharing);
  assert.deepEqual(await memberRequests(),bothMember);
 
  await postMark(row(await get(),memberMulti.matterId),true);
  const previousGrant=row(await get(),memberMulti.matterId);
  headers=ownerHeaders;await request(base+"/sharing",{userId:alice.id,access:"read"});
- headers=aliceHeaders;assert.deepEqual(await memberRequests(),[]);await postMark(previousGrant,false,409);
+ headers=aliceHeaders;assert.deepEqual(await memberRequests(),[]);assert.equal(await badge(),0);assert.equal((await sidebar()).needsAttention,0);await postMark(previousGrant,false,409);
  headers=ownerHeaders;await request(base+"/sharing",{userId:alice.id,access:"revoked"});
- headers=aliceHeaders;await request(catalog,undefined,404);await postMark(previousGrant,false,404);
+ headers=aliceHeaders;assert.equal(await sidebar(),undefined);await request(base+"/matter-attention",undefined,404);await request(catalog,undefined,404);await postMark(previousGrant,false,404);
  headers=ownerHeaders;await request(base+"/sharing",{userId:alice.id,access:"use"});
  headers=aliceHeaders;assert.deepEqual(await memberRequests(),bothMember);assert(!row(await get(),memberMulti.matterId).attention.marked);
  await postMark(previousGrant,true,409);
+
+ // A previously authorized member GET whose pending scan was captured
+ // before revocation must fail closed, not return its private request IDs.
+ let grantHeld=true,grantEntered!:()=>void,grantRelease!:()=>void;
+ const grantReady=new Promise<void>(r=>grantEntered=r),grantGate=new Promise<void>(r=>grantRelease=r),grantAll=store.all.bind(store);
+ const grantMock=t.mock.method(store,"all",async(sql:string,...args:any[])=>{
+  const rows=await grantAll(sql,...args);
+  if(grantHeld&&sql.includes("AND active=1 AND status IN ('waiting','approval')")){
+   grantHeld=false;grantEntered();await grantGate;
+  }
+  return rows;
+ });
+ const revokedCount=request(base+"/matter-attention",undefined,404,aliceHeaders);
+ try{await grantReady;await request(base+"/sharing",{userId:alice.id,access:"revoked"},200,ownerHeaders);}
+ finally{grantRelease();await revokedCount;grantMock.mock.restore();}
+ await request(base+"/sharing",{userId:alice.id,access:"use"},200,ownerHeaders);
+ assert.deepEqual(await memberRequests(),bothMember);
 
  // Hold the normal directory's real publication read while the no-source
  // child settles; its stale old request must not escape final validation.

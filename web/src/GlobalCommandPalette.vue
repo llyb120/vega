@@ -122,22 +122,22 @@ const employeeItems = computed(() => {
     if (!emp?.id) continue;
     const isCurrent = emp.id === props.selectedEmployeeId && props.currentView === "employee";
     const hints = [];
-    if (emp.attentionTasks) hints.push(`${emp.attentionTasks} 项待处理`);
+    if (emp.needsAttention) hints.push(`${emp.needsAttention} 项需要关注`);
     if (emp.runningTasks) hints.push(`${emp.runningTasks} 项进行中`);
     if (emp.sleeping) hints.push("睡眠中");
     if (emp.hint) hints.push(emp.hint);
     const subtitle = hints.join(" · ") || (isCurrent ? "当前会话" : "热心市民");
     const score = scoreText(term, emp.name || emp.id, subtitle, emp.id);
     if (score < 0) continue;
-    const boost = (emp.attentionTasks ? 6 : 0) + (emp.unread ? 4 : 0) + (isCurrent ? 2 : 0);
+    const boost = (emp.needsAttention ? 6 : 0) + (emp.unread ? 4 : 0) + (isCurrent ? 2 : 0);
     out.push({
       key: `employee:${emp.id}`,
       kind: "employee",
       id: emp.id,
       title: emp.name || emp.id,
       subtitle,
-      badge: emp.attentionTasks ? `待处理 ${emp.attentionTasks}` : emp.unread ? `${emp.unread > 99 ? "99+" : emp.unread} 未读` : isCurrent ? "当前" : "",
-      badgeTone: emp.attentionTasks ? "warn" : emp.unread ? "info" : "neutral",
+      badge: emp.needsAttention ? `需要关注 ${emp.needsAttention}` : emp.unread ? `${emp.unread > 99 ? "99+" : emp.unread} 未读` : isCurrent ? "当前" : "",
+      badgeTone: emp.needsAttention ? "warn" : emp.unread ? "info" : "neutral",
       icon: "user",
       score: score + boost,
       order: i,

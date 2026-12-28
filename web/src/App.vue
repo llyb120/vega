@@ -733,11 +733,13 @@ const activeTasks = computed(() =>
 const historyTasks = computed(() =>
   (employee.value.tasks || []).filter((t) => ended(t.status)).toReversed(),
 );
-// Shared global activity is not the viewer's personal input request.
-const personalTaskAttention = task => canExecute.value&&!employee.value.readOnly&&task.creatorId===user.value?.id&&
-  !task.silent&&!task.schedule&&!task.scheduleTemplateId&&(!task.rsi||task.rsi.kind==="work")&&
-  (task.status==="waiting"&&!!String(task.waiting||task.waitingAssist?.title||"").trim()||task.status==="approval"&&
-    !!String(typeof task.approval==="string"?task.approval:task.approval?.action||task.approval?.summary||"").trim());
+// All attention displays share the server's currently authorized request
+// projection. A waiting status/creator alone cannot prove a live obligation.
+const personalAttentionEntry = computed(()=>employees.value.find(row=>row.id===employee.value.id));
+const personalAttentionIds = computed(()=>new Set(personalAttentionEntry.value?.attentionRequestIds||[]));
+const personalAttentionCount = computed(()=>personalAttentionEntry.value?.needsAttention||0);
+const personalTaskAttention = task => canExecute.value&&!employee.value.readOnly&&
+  (task.status==="waiting"||task.status==="approval")&&personalAttentionIds.value.has(task.id);
 const attentionTasks = computed(() => activeTasks.value.filter(personalTaskAttention));
 const runningTasks = computed(() => activeTasks.value.filter((task) => isRunningTask(task)));
 const waitingTasks = computed(() => activeTasks.value.filter((task) => isWaitingTask(task)||needsAttention(task)&&!personalTaskAttention(task)));
@@ -749,7 +751,7 @@ const visibleEmployeeTasks = computed(() =>
 );
 const employeeStatus = computed(() =>
   employee.value.sleeping ? "睡眠中"
-    : attentionTasks.value.length ? "需要你处理"
+    : personalAttentionCount.value ? "需要关注"
     : runningTasks.value.length ? "正在工作"
     : waitingTasks.value.length ? "等待中"
     : "随时待命",
@@ -795,7 +797,7 @@ async function openBotAlert(alert) {
 }
 const employeeTone = computed(() =>
   employee.value.sleeping ? "idle"
-    : attentionTasks.value.length ? "warn"
+    : personalAttentionCount.value ? "warn"
     : runningTasks.value.length ? "info"
     : waitingTasks.value.length ? "idle"
     : "ok",
@@ -803,7 +805,7 @@ const employeeTone = computed(() =>
 const scheduledTaskCount = computed(() =>
   (employee.value.tasks || []).filter((t) => !!t.schedule && !t.scheduleTemplateId && !ended(t.status)).length,
 );
-const employeeCounts = computed(() => ({ tasks: attentionTasks.value.length || activeTasks.value.length, attention: attentionTasks.value.length, schedule: scheduledTaskCount.value, memories: employee.value.memories?.length || 0 }));
+const employeeCounts = computed(() => ({ tasks: personalAttentionCount.value || activeTasks.value.length, attention: personalAttentionCount.value, schedule: scheduledTaskCount.value, memories: employee.value.memories?.length || 0 }));
 function defaultTaskFilter() {
   if (runningTasks.value.length) return "active";
   if (attentionTasks.value.length) return "attention";
@@ -897,6 +899,7 @@ async function httpApi(path, method = "GET", data, options) {
       },
       body: data === undefined ? undefined : JSON.stringify(data),
     });
+    if (callerSignal?.aborted) throw Object.assign(Error("请求已取消"), { aborted:true, name:"AbortError" });
     if (response.status === 401 && authenticated.value) resetLogin();
     result = await response.json();
   } catch (err) {
@@ -1503,6 +1506,59 @@ function applyEmployeesData(list) {
   employees.value = mergeEmployeeList(rows).map((row) => shallowReactive({ ...row }));
   activeTaskCount.value = rows.reduce((count, item) => count + (item.activeTasks || 0), 0);
 }
+// Coalesce recipient-scoped reads, not model or task work. Never install
+// a delayed badge response after supersession, revoke or account change.
+let attentionGeneration=0;
+const attentionRefreshes = new Map();
+function disposeAttentionRefresh(state){
+  if(state?.timer)clearTimeout(state.timer);
+  state?.controller?.abort();
+}
+function resetAttentionRefreshes(){
+  attentionGeneration++;
+  for(const state of attentionRefreshes.values())disposeAttentionRefresh(state);
+  attentionRefreshes.clear();
+}
+onBeforeUnmount(resetAttentionRefreshes);
+function cancelAttentionRefresh(id) {
+  const key=(user.value?.id||"")+":"+id;
+  disposeAttentionRefresh(attentionRefreshes.get(key));
+  attentionRefreshes.delete(key);
+}
+function queueAttentionRefresh(id) {
+  const owner=user.value?.id,entry=employees.value.find(row=>row.id===id),generation=attentionGeneration;
+  if(!authenticated.value||!owner||!entry||entry.readOnly)return;
+  const key=owner+":"+id;
+  let state=attentionRefreshes.get(key);
+  if(state){state.again=true;return;}
+  state={again:false,timer:null,controller:null,retried:false};
+  attentionRefreshes.set(key,state);
+  const valid=()=>attentionGeneration===generation&&authenticated.value&&user.value?.id===owner&&attentionRefreshes.get(key)===state;
+  const run=async()=>{
+    if(!valid())return;
+    state.timer=null;state.again=false;state.controller=new AbortController();
+    try {
+      const result=await api("/employees/"+encodeURIComponent(id)+"/matter-attention","GET",undefined,{priority:"low",signal:state.controller.signal});
+      if(!valid()||state.again)return;
+      const current=employees.value.find(row=>row.id===id);
+      if(current&&!current.readOnly&&Number.isSafeInteger(result.needsAttention)&&result.needsAttention>=0&&Array.isArray(result.attentionRequestIds)){
+        current.needsAttention=result.needsAttention;current.attentionRequestIds=result.attentionRequestIds;
+      }
+    } catch(e) {
+      if(valid()&&[403,404,409].includes(e?.status)){
+        const current=employees.value.find(row=>row.id===id);if(current){current.needsAttention=0;current.attentionRequestIds=[];}
+        if(e.status===409&&!state.retried){state.retried=true;state.again=true;}
+      }
+    } finally {
+      if(valid()){
+        state.controller=null;
+        if(state.again)state.timer=setTimeout(run,400);
+        else attentionRefreshes.delete(key);
+      }
+    }
+  };
+  state.timer=setTimeout(run,400);
+}
 async function refreshEmployeeList() {
   if (!user.value) return;
   const owner = user.value.id;
@@ -1550,6 +1606,7 @@ async function groupClosed() {
   view.value = "employee";
 }
 async function enter(result) {
+  resetAttentionRefreshes();
   const tutorialEntryScope=++onboardingScope.value;
   clearAutoOfferState(); tutorialWindow.value=false; tutorialExamplesWindow.value=false; tutorialSettled.value=false; localDismissed=false; pendingDismiss=null; introRevision=0;
   onboardingReady.value = false;
@@ -1689,6 +1746,7 @@ async function login() {
   authBusy.value = false;
 }
 function resetLogin() {
+  resetAttentionRefreshes();
   onboardingScope.value++;
   clearAutoOfferState(); tutorialWindow.value=false; tutorialExamplesWindow.value=false; tutorialSettled.value=false; localDismissed=false; pendingDismiss=null; introRevision=0;
   onboarding.value = null;
@@ -2304,7 +2362,12 @@ function handleEvent(event) {
       if (id === selectedEmployee.value && employee.value.mine) sharingPanel.value?.applyChange(event.data.member);
       return;
     }
-    if (id) void clearChatCache(user.value?.id, id);
+    if (id) {
+      cancelAttentionRefresh(id);
+      const row=employees.value.find(entry=>entry.id===id);
+      if(row){row.needsAttention=0;row.attentionRequestIds=[];}
+      void clearChatCache(user.value?.id, id);
+    }
     if (id === selectedEmployee.value) {
       employeeChatEpoch.value++;
       employee.value = { tasks: [], memories: [], runs: [] };
@@ -2314,6 +2377,7 @@ function handleEvent(event) {
     return;
   }
   if (event.type === "employee_changed") {
+    if(event.data?.deleted||event.data?.reset)cancelAttentionRefresh(event.data.employeeId);
     // Another page reset this employee: its cached chat and any open task session are gone.
     if (event.data?.reset) {
       const resetEntry = employees.value.find((e) => e.id === event.data.employeeId);
@@ -2369,6 +2433,10 @@ function handleEvent(event) {
         const nextList = employees.value.slice();
         nextList[idx] = wrap(updated);
         employees.value = nextList;
+        // Aggregate waiting count must not replace user-specific attention.
+        if (updated.readOnly || event.data.attentionTasks===0 || event.data.reset) {
+          cancelAttentionRefresh(updated.id);nextList[idx].needsAttention=0;nextList[idx].attentionRequestIds=[];
+        } else if (event.data.attentionTasks>0 || updated.needsAttention) queueAttentionRefresh(updated.id);
         patchedSidebar = true;
       }
       if (hasMetaPatch) patchEmployeeGroupsMeta(event.data.employeeId, metaPatch);
@@ -3872,7 +3940,7 @@ const unread = useUnread(
           >
             <div class="chat-main">
               <button v-if="attentionTasks.length" type="button" class="attention-strip" @click="showTasks('attention')">
-                <Icon name="hand" :size="16" /><span><strong>{{ attentionTasks.length }} 项需要你处理</strong><span class="truncate">{{ attentionTasks[0].text }}</span></span><Icon name="right" :size="16" />
+                <Icon name="hand" :size="16" /><span><strong>{{ personalAttentionCount }} 项需要关注</strong><span class="truncate">{{ attentionTasks[0].text }}</span></span><Icon name="right" :size="16" />
               </button>
               <EmployeeChat
                 :compact="chatCompact"

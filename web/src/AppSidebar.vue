@@ -256,11 +256,12 @@ function openLocalSettings() {
 const roleLabel = { admin: "管理员", operator: "操作用户", viewer: "只读用户" };
 const adminNav = [["debug", "调试会话", "调试", "code"]];
 const runningOf = (entry) => entry.inProgressTasks ?? entry.runningTasks ?? 0;
-const waitingOf = (entry) => entry.waitingTasks ?? Math.max(0, (entry.activeTasks || 0) - (entry.attentionTasks || 0) - runningOf(entry));
-function employeeTone(entry) { return entry.sleeping ? "idle" : entry.attentionTasks ? "idle" : runningOf(entry) ? "info" : waitingOf(entry) ? "idle" : ""; }
+// Aggregate waiting remains ordinary workload, not personal attention.
+const waitingOf = (entry) => entry.waitingTasks == null ? Math.max(0, (entry.activeTasks || 0) - runningOf(entry)) : entry.waitingTasks + (entry.attentionTasks || 0);
+function employeeTone(entry) { return entry.sleeping ? "idle" : entry.needsAttention ? "idle" : runningOf(entry) ? "info" : waitingOf(entry) ? "idle" : ""; }
 function employeeLine(entry) {
   if (entry.sleeping) return "睡眠中";
-  if (entry.attentionTasks) return `${entry.attentionTasks} 项等待处理`;
+  if (entry.needsAttention) return `${entry.needsAttention} 项需要关注`;
   if (runningOf(entry)) return `${runningOf(entry)} 项进行中`;
   if (waitingOf(entry)) return `${waitingOf(entry)} 项等待中`;
   return "空闲";
@@ -332,16 +333,16 @@ const createButtonTitle = computed(() => {
           <span class="nav-avatar"><EmployeeAvatar :employee-id="entry.id" :name="entry.name" :avatar="entry.avatar" :animate="!entry.sleeping && !!entry.runningTasks" /><span v-if="employeeTone(entry)" :class="['avatar-dot', employeeTone(entry)]" aria-hidden="true"></span></span>
           <span class="nav-text nav-label"><strong class="truncate">{{ entry.name }}{{ entry.readOnly ? ' · 只读' : '' }}</strong><small :class="employeeTone(entry)">{{ employeeLine(entry) }}</small></span>
           <span
-            v-if="entry.attentionTasks"
+            v-if="entry.needsAttention"
             role="button"
             tabindex="0"
             class="count nav-label count-action"
-            :title="entry.attentionTasks + ' 项等待处理，打开事项'"
-            :aria-label="'查看 ' + entry.name + ' 的 ' + entry.attentionTasks + ' 项等待处理事项'"
+            :title="entry.needsAttention + ' 项需要关注，打开事项'"
+            :aria-label="'查看 ' + entry.name + ' 的 ' + entry.needsAttention + ' 项需要关注的事项'"
             @click.stop="emit('open-tasks', entry.id)"
             @keydown.enter.stop.prevent="emit('open-tasks', entry.id)"
             @keydown.space.stop.prevent="emit('open-tasks', entry.id)"
-          >{{ entry.attentionTasks }}</span>
+          >{{ entry.needsAttention }}</span>
           <span v-else-if="runningOf(entry)" class="count nav-label">{{ runningOf(entry) }}</span>
           <span v-else-if="waitingOf(entry)" class="count nav-label">{{ waitingOf(entry) }}</span>
           <span v-if="entry.unread" class="unread" :aria-label="entry.unread + ' 条未读消息'">{{ unreadLabel(entry.unread) }}</span>
@@ -447,7 +448,7 @@ const createButtonTitle = computed(() => {
 .unread { flex: none; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--danger); color: #fff; font-size: 11px; font-weight: 600; line-height: 18px; text-align: center; }
 .employee-item .count { flex: none; }
 .employee-item .count:has(+ .unread) { margin-right: -4px; }
-.count-action { cursor: pointer; transition: transform .12s ease, filter .12s ease; }
+.count-action { background:var(--warn-soft);color:var(--warn);cursor: pointer; transition: transform .12s ease, filter .12s ease; }
 .count-action:hover { filter: brightness(1.08); transform: scale(1.06); }
 .count-action:focus-visible { outline: 2px solid var(--warn); outline-offset: 2px; }
 .sidebar-inner { display: flex; flex-direction: column; height: 100%; min-height: 0; }

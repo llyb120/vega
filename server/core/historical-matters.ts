@@ -18,7 +18,8 @@ type DirectoryItem=Item&{activity:Activity;attention?:MatterAttention;canReply?:
 type DirectoryCursor={phase:"active";stamp:string;offset:number}|{phase:"quiet";stamp?:string;after?:string;skip?:string};
 const directoryPageSize=30;
 const activityTime=(item:DirectoryItem)=>item.recent?.at||item.createdAt||0;
-const attentionRank=(item:DirectoryItem)=>item.attention?.requests.length?2:item.attention?.marked?1:0;
+// Only unresolved personal obligations can raise urgency. Legacy reading preferences are not BOT requests.
+const attentionRank=(item:DirectoryItem)=>item.attention?.requests.length?1:0;
 const byActiveProgress=(a:DirectoryItem,b:DirectoryItem)=>attentionRank(b)-attentionRank(a)||activityRank[b.activity]-activityRank[a.activity]||activityTime(b)-activityTime(a)||(a.id===b.id?0:a.id<b.id?-1:1);
 const activityRank:Record<Activity,number>={unknown:0,quiet:1,queued:2,waiting:3,working:4};
 function liveActivity(status:string):Activity{
@@ -442,6 +443,38 @@ export class HistoryCatalog {
   const source=id===archiveId(item.anchor)?await this.task(item.anchor):undefined;
   return await setPersonalMatterMark(this.store,scope,id,item.anchor,source&&legacySourceDigest(source,true),mark,token,marked)?"ok" as const:"stale" as const;
  }
+ /** Sidebar and chat share the directory's actual authorized personal
+  * requests, once per matter. Only indexed unfinished wait candidates;
+  * no publication bodies, history scan or manual preference reads. */
+ async needsAttentionProjection(){
+  const pending=new Set<string>(),attentionRequestIds:string[]=[],requests:{matter:string;request:AttentionRequest}[]=[];
+  if(!this.v.attention?.writable)return {needsAttention:0,attentionRequestIds,requests};
+  let cursor:string|undefined;
+  for(;;){
+   const rows=await this.scan(cursor,"AND active=1 AND status IN ('waiting','approval')",[],64);
+   for(const row of rows){
+    const task=this.cache.get(row.id);
+    if(!task||taskCreator(task,this.v.owner)!==this.v.user)continue;
+    const item=await this.item(task);
+    const request=item&&await this.ownRequest(task,item);
+    if(item&&request){pending.add(item.id);attentionRequestIds.push(task.id);requests.push({matter:item.id,request});}
+   }
+   if(rows.length<64)break;
+   const tail=rows.at(-1)!;cursor=tail.created+":"+tail.seq;
+  }
+  return {needsAttention:pending.size,attentionRequestIds,requests};
+ }
+ /** A delayed count read must not retain an answered, moved, deleted or
+  * replaced human action from the earlier index page. Same request stamp
+  * and exact canonical matter identity, without reading legacy preferences. */
+ async attentionProjectionCurrent(rows:{matter:string;request:AttentionRequest}[]){
+  const fresh=new HistoryCatalog(this.store,this.v);
+  for(const {matter,request:r} of rows){
+   const task=await fresh.task(r.task),item=task&&await fresh.item(task);
+   if(!task||item?.id!==matter||(await fresh.ownRequest(task,item))?.stamp!==r.stamp)return false;
+  }
+  return true;
+ }
  private async activeDirectory(){
   const items=new Map<string,DirectoryItem>();let cursor:string|undefined;
   for(;;){
@@ -496,15 +529,9 @@ export class HistoryCatalog {
  }
  async list(before?:string,focus?:string,source?:string,decorate:(items:DirectoryItem[])=>Promise<DirectoryItem[]>=async items=>items){
   const active=await this.activeDirectory(),scope=this.v.attention,marks=await this.personalMarks();
-  // Followed historical entries occupy the same first priority phase, not
-  // a client-only sort of whichever history page happened to be loaded.
-  for(const {item,mark} of marks.values()){
-   const row=active.get(item.id)||{...item,activity:"quiet" as const};
-   row.attention={marked:true,requests:row.attention?.requests||[],token:attentionToken(scope!,item.id,mark)};
-   active.set(item.id,row);
-  }
+  // Keep old marks on their ordinary/focused directory item, never promote historic work into attention.
   const stamp=eventDigest([this.v.employee,this.v.owner,this.v.user,this.v.mine,scope?.id,[...active.values()]
-    .map(i=>[i.id,i.activity,i.attention?.marked??false,i.attention?.requests.map(r=>[r.kind,r.task,r.stamp]).sort()]).sort((a,b)=>String(a[0])<String(b[0])?-1:String(a[0])>String(b[0])?1:0)]);
+    .map(i=>[i.id,i.activity,i.attention?.requests.map(r=>[r.kind,r.task,r.stamp]).sort()]).sort((a,b)=>String(a[0])<String(b[0])?-1:String(a[0])>String(b[0])?1:0)]);
   const originalDecorate=decorate;
   decorate=async items=>{
    const result=await originalDecorate(items);

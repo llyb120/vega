@@ -7,6 +7,7 @@ const fixture=window.__matterFixture,result=document.getElementById("result"),pa
 const scenario=params.get("scenario")||"owner",nativeFetch=window.fetch.bind(window);
 const requests=[],errors=[];
 let holdUnreadState=false, unreadStateReleases=[];
+let holdAttentionPath="",attentionHeld=null,attentionRelease,attentionArrived=false;
 let app, holdNext=false, holdRefreshHead=false, held=false, release,heldRefreshReceipt,heldExactReceipt,holdRecheckQuery=null,heldRecheckReceipt,recheckRelease,failRemovedExact=false,failedRemovedReceipt, holdChatSource=false, chatSourceHeld=false, chatSourceRelease, chatSourceArrived=false;
 function check(ok,label){if(!ok)throw Error(label+"; "+(document.body.innerText||"").slice(0,900)+"; "+errors.join(";"))}
 async function wait(fn,label,ms=12000){
@@ -101,7 +102,7 @@ async function choose(id){
   const isIntent=scenario==="intentions"||scenario.startsWith("intention-");
   const removed=scenario==="refresh-remove-matter-slot"?fixture.removedMatter:scenario==="refresh-remove-artifact-slot"?fixture.removedArtifact:scenario==="refresh-remove-opened-slot"?fixture.removedOpened:scenario==="refresh-remove-recheck-slot"?fixture.removedRecheck:null;
   const unreadSample=scenario==="workspace-unread-readonly"?"readonly":scenario==="workspace-unread-matter"?"matter"+innerWidth:String(innerWidth);
-  const attentionSample=scenario==="matter-attention-member"?"member":scenario==="matter-attention-readonly"?"readonly":String(innerWidth);
+  const attentionSample=scenario==="matter-attention-session-race"?"session":scenario==="matter-attention-member"?"member":scenario==="matter-attention-readonly"?"readonly":String(innerWidth);
   const selectedBot=scenario.startsWith("matter-attention")?fixture.attentionBots[attentionSample].bot:scenario.startsWith("workspace-unread")?fixture.unreadBots[unreadSample]:scenario.startsWith("desktop-side-panel")?fixture.sideBot:scenario.startsWith("active-order")?fixture.activeOrderBot:removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
   const coldAnchor=scenario==="nav-cold"?fixture.responsiveB:scenario==="nav-cold-readonly"?fixture.dotRoot:"";
   const directoryURL="/employees/"+encodeURIComponent(selectedBot)+"/intent";
@@ -114,6 +115,12 @@ async function choose(id){
      holdChatSource=false;const res=await nativeFetch(url,{...init,signal:undefined}),bytes=await res.arrayBuffer();
      chatSourceHeld=true;await new Promise(r=>chatSourceRelease=r);chatSourceArrived=true;
      return new Response(bytes,{status:res.status,headers:res.headers});
+   }
+   if(holdAttentionPath&&u.pathname===holdAttentionPath&&method==="GET"){
+    holdAttentionPath="";const res=await nativeFetch(url,{...init,signal:undefined}),bytes=await res.arrayBuffer();
+    attentionHeld={status:res.status,body:JSON.parse(new TextDecoder().decode(bytes))};
+    await new Promise(r=>attentionRelease=r);attentionArrived=true;receipt.status=res.status;
+    return new Response(bytes,{status:res.status,headers:res.headers});
    }
    if(holdRecheckQuery&&u.pathname===holdRecheckQuery.path&&u.search===holdRecheckQuery.query){
     holdRecheckQuery=null;const res=await nativeFetch(url,{...init,signal:undefined}),bytes=await res.arrayBuffer();
@@ -151,39 +158,58 @@ async function choose(id){
    return response;
   };
   app=createVaporApp(App);app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
+  if(scenario==="matter-attention-session-race"){
+   const sample=fixture.attentionBots.session,side=()=>document.querySelector('.sidebar [data-sidebar-id="'+sample.bot+'"]'),badge=()=>side()?.querySelector(".count-action");
+   await wait(()=>Number(badge()?.textContent.trim())===2,"two real original owner obligations");
+   holdAttentionPath="/api/employees/"+sample.bot+"/matter-attention";
+   check((await nativeFetch("/__matter_transition/matter-attention-session-refresh",{method:"POST"})).ok,"real status event triggers old recipient GET");
+   await wait(()=>attentionHeld&&attentionHeld.body.needsAttention===2&&attentionRelease,"capture actual old authorized GET200 with both requests");
+   document.querySelector('[aria-label="退出登录"]').click();
+   await wait(()=>document.querySelector(".login-card"),"actual UI logged out");
+   check((await nativeFetch("/__matter_transition/matter-attention-session-settle",{method:"POST"})).ok,"both old requests actually resolved while logged out");
+   const fill=(sel,value)=>{const el=document.querySelector(sel);el.value=value;el.dispatchEvent(new Event("input",{bubbles:true}));};
+   fill("#username",username);fill("#password",fixture.password);document.querySelector(".login-card .primary").click();
+   await wait(()=>side()&&!badge(),"new real same-user login sees no old pending obligation");
+   attentionRelease();await wait(()=>attentionArrived,"older authorized response delivered after same-user new login");
+   await new Promise(r=>setTimeout(r,900));
+   check(!badge(),"previous login's late GET must not recreate old personal reminder");
+   geometry();result.textContent="PASS";return;
+  }
   if(scenario.startsWith("matter-attention")){
    const sample=fixture.attentionBots[attentionSample],readonly=scenario.endsWith("readonly"),member=scenario.endsWith("member"),wide=innerWidth===1920;
    if(member)setTheme("ink-dark");
    await wait(()=>entry(sample.quiet)&&entry(sample.running)&&entry(sample.owner)&&entry(sample.member),"actual all authorized responsibility/status classes");
    const needs=()=>entries().filter(e=>e.dataset.attention==="human"),expected=readonly?[]:member?[sample.member]:[sample.owner,sample.ownerSecond];
+   const sidebar=()=>document.querySelector('.sidebar [data-sidebar-id="'+sample.bot+'"]'),sideBadge=()=>sidebar()?.querySelector(".count-action");
+   await wait(()=>sidebar(),"actual shared BOT sidebar");
+   check(expected.length?Number(sideBadge()?.textContent.trim())===expected.length:!sideBadge(),"BOT sidebar must count only this reader's human-action matters, never global waiting rows");
+   if(!expected.length)check(!sidebar().innerText.includes("项需要关注"),"ordinary/read-only work state mislabeled as user attention");
    check(needs().length===expected.length&&needs().every(e=>expected.includes(e.dataset.matterId)),"only the current reader's authentic human requests may receive urgent marking");
    check(entries().slice(0,expected.length).every(e=>e.dataset.attention==="human"),"actual personal attention is first in the server directory");
    const other=member?sample.owner:sample.member;
    check(entry(other).dataset.attention!=="human"&&!entry(other).innerText.includes("待你"),"other person's request appeared as this viewer's responsibility");
    const styleOf=(id,selector)=>getComputedStyle(entry(id).querySelector(selector));
    check(styleOf(sample.quiet,".entry-title").fontSize!==styleOf(sample.running,".entry-title").fontSize&&styleOf(sample.quiet,".entry-title").color!==styleOf(sample.running,".entry-title").color,"quiet history and active matter hierarchy not distinguished");
-   if(expected.length)check(styleOf(expected[0],".entry-status").color!==styleOf(sample.running,".entry-status").color&&needs()[0].innerText.includes(member?"待你确认":"待你补充"),"human input needs explicit visible semantic emphasis, not only status color");
-   await choose(sample.quiet);
-   await wait(()=>panel().querySelector('[aria-label="关注此事项"]'),"actual personal follow control available including read-only");
-   panel().querySelector('[aria-label="关注此事项"]').click();
-   await wait(()=>panel().querySelector('[aria-label="取消关注此事项"]')?.getAttribute("aria-pressed")==="true","real personal follow persisted");
+   check(entry(sample.quiet).dataset.attention!=="personal"&&entries().findIndex(e=>e.dataset.matterId===sample.running)<entries().findIndex(e=>e.dataset.matterId===sample.quiet),"old manually marked history is not an urgent reminder and cannot outrank ongoing work");
+   check(!entry(sample.quiet).innerText.includes("已关注"),"old personal preference must not be shown as an attention state");
+   if(expected.length)check(needs()[0].querySelector(".entry-attention")?.innerText.includes(member?"待你确认":"待你补充"),"personal reason visible separately from actual activity");
+   await choose(sample.quiet);await wait(()=>panel().querySelector(".matter-heading"),"historical matter");
+   check(!panel().querySelector(".attention-toggle")&&!panel().querySelector(".personal-requests"),"ordinary history must never prompt following");
+   const legacyMenu=panel().querySelector('[aria-label="事项菜单"]');legacyMenu.click();
+   await wait(()=>panel().querySelector(".detail-menu")?.innerText.includes("移除旧个人收藏"),"previous personal preference preserved only in secondary menu");legacyMenu.click();
+   check(!requests.some(r=>r.method==="POST"&&r.path.endsWith("/matter-attention")),"reading must not change stored old preference");
    if(!directoryVisible()){panel().querySelector('[aria-label="返回事项列表"]').click();await wait(directoryVisible,"visible compact directory");}
-   await wait(()=>entry(sample.quiet).dataset.attention==="personal"&&entries()[expected.length]?.dataset.matterId===sample.quiet,"personal marked historical item actually promoted beyond active work");
-   await choose(sample.quiet);await wait(()=>panel().querySelector('[aria-label="取消关注此事项"]'),"viewing followed history does not unset it");
-   panel().querySelector('[aria-label="取消关注此事项"]').click();
-   await wait(()=>panel().querySelector('[aria-label="关注此事项"]'),"explicit unmark updates only personal preference");
-   panel().querySelector('[aria-label="关注此事项"]').click();
-   await wait(()=>panel().querySelector('[aria-label="取消关注此事项"]'),"personal follow may be reestablished");
    if(!readonly&&!member){
     await choose(sample.owner);await wait(()=>panel().querySelector(".personal-requests button"),"actual own unresolved request links to existing source action");
-    check(panel().innerText.includes("待你补充"),"true owner reason missing");
+    check(panel().innerText.includes("需要关注")&&panel().innerText.includes("待你补充"),"true owner reason missing");
     check((await nativeFetch("/__matter_transition/matter-attention-"+attentionSample+"-resolve",{method:"POST"})).ok,"actual resolution transition");
     await wait(()=>entry(sample.owner).dataset.attention!=="human"&&!panel().querySelector(".personal-requests"),"real resolved blocker disappears without clearing another or manual followed matter");
-    check(entry(sample.ownerSecond).dataset.attention==="human"&&entry(sample.quiet).dataset.attention==="personal","resolving one blocker cleared independent attention");
+    check(entry(sample.ownerSecond).dataset.attention==="human"&&entry(sample.quiet).dataset.attention!=="human","resolving one blocker must keep independent personal reminder without promoting old preference");
+    await wait(()=>Number(sideBadge()?.textContent.trim())===1,"actual realtime sidebar after personal request resolves while another actor still needs approval");
    }else if(member){await choose(sample.member);await wait(()=>panel().querySelector(".personal-requests button"),"actual member approval action");check(!panel().innerText.includes("OWNER_CONCRETE_INPUT_ONLY"),"another member's own prompt appeared");}
-   else{await choose(sample.owner);await wait(()=>panel().querySelector("[aria-pressed]"),"readonly visible matter");check(!panel().querySelector(".personal-requests")&&!panel().innerText.includes("OWNER_CONCRETE_INPUT_ONLY"),"readonly got personal action/private question");}
+   else{await choose(sample.owner);await wait(()=>panel().querySelector(".matter-heading"),"readonly visible matter");check(!panel().querySelector(".personal-requests")&&!panel().innerText.includes("OWNER_CONCRETE_INPUT_ONLY"),"readonly got personal action/private question");}
    if(!directoryVisible()){panel().querySelector('[aria-label="返回事项列表"]').click();await wait(directoryVisible,"return to new directory");}
-   check(!requests.some(r=>r.method==="POST"&&r.path.endsWith("/messages")),"reading and marking sent an execution");
+   check(!requests.some(r=>r.method==="POST"&&r.path.endsWith("/messages")),"reading reminder sent an execution");
    geometry();result.textContent="PASS";return;
   }
   if(scenario.startsWith("desktop-side-panel")){
@@ -557,10 +583,14 @@ async function choose(id){
    const old=await wait(()=>document.querySelector(".chat-composer textarea"),"A real private chat");old.value=draft;old.dispatchEvent(new Event("input",{bubbles:true}));
    navTab("事项").click();await wait(()=>document.querySelector(".desktop-workspace-split")&&entry(fixture.matterId)&&document.querySelector(".chat-composer textarea")===old,"A side matter and original chat");
    const badge=name=>[...document.querySelectorAll(".employee-item")].find(e=>e.getClientRects().length&&e.innerText.includes(name))?.querySelector(".count-action");
+   check(!badge("活跃置顶实测"),"generic wait must not become a sidebar attention badge");
+   check((await nativeFetch("/__matter_transition/badge-switch-request",{method:"POST"})).ok,"real B input request");
    (await wait(()=>badge("活跃置顶实测"),"B actual sidebar attention badge")).click();
    await wait(()=>document.querySelector(".employee-header")?.innerText.includes("活跃置顶实测")&&entry(fixture.orderMatter),"B actual authorized matter directory after sidebar badge");
    const b=await wait(()=>document.querySelector(".chat-composer textarea")?.getClientRects().length&&document.querySelector(".chat-composer textarea"),"B actual conversation remains visible while switching matter to matter");
    check(b!==old&&!b.value.includes(draft)&&document.querySelector(".desktop-workspace-split"),"B must not inherit A draft or lose side panel");
+   check((await nativeFetch("/__matter_transition/badge-switch-resolve",{method:"POST"})).ok,"B request withdrawn");
+   await wait(()=>!badge("活跃置顶实测"),"withdrawn B prompt no longer a reminder while generic waiting remains");
    (await wait(()=>badge("事项测试 Bot"),"A actual own attention badge")).click();
    await wait(()=>document.querySelector(".employee-header")?.innerText.includes("事项测试 Bot")&&entry(fixture.matterId)&&document.querySelector(".chat-composer textarea")?.value===draft,"A actual chat draft restored through matter badge");
    check(document.querySelector(".desktop-workspace-split"),"returning A lost concurrent split");result.textContent="PASS";return;
@@ -1019,22 +1049,11 @@ async function choose(id){
     await pick(fixture.responsiveMatterA);await wait(()=>contents().includes("甲产物 18")&&input(),"A actual timeline & reply");
     check(panel().querySelector(".timeline-heading").getBoundingClientRect().top<=(initialWide?220:245),"matter header takes too much vertical space");
     if(innerWidth<=390){
-      const follow=()=>panel()?.querySelector(".attention-toggle");
-      const verifyHeader=()=>{
-        const heading=panel().querySelector(".matter-heading"),state=heading.querySelector(".matter-status"),tag=heading.querySelector(".matter-tag"),action=follow();
-        check(heading.querySelector("h2").innerText==="甲事项：跨平台调研与独立产物"&&state.innerText==="正在推进"&&tag.innerText==="#调研组","mobile header must retain actual title, status and tag");
-        const r=action.getBoundingClientRect(),sr=state.getBoundingClientRect(),tr=tag.getBoundingClientRect();
-        check(r.width>=44&&r.height>=44&&action.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)),"follow is not a real 44px by 44px reachable control");
-        check(Math.abs(sr.top-tr.top)<4,"mobile status and short tag must share a row");
-        check(Math.abs(sr.top+sr.height/2-r.top-r.height/2)<4,"mobile follow must not create an extra metadata row");
-        check(heading.scrollWidth<=heading.clientWidth+1&&panel().querySelector(".timeline-heading").getBoundingClientRect().top<=245,"mobile actual follow state raised the header beyond the original bound");
-      };
-      await wait(()=>follow()?.getAttribute("aria-pressed")==="false"&&!follow().disabled,"actual mobile personal mark");
-      verifyHeader();follow().click();
-      await wait(()=>follow()?.getAttribute("aria-pressed")==="true"&&!follow().disabled,"persisted mobile personal follow");
-      check(follow().innerText.includes("已关注"),"mobile follow state should remain readable");verifyHeader();follow().click();
-      await wait(()=>follow()?.getAttribute("aria-pressed")==="false"&&!follow().disabled,"restore actual mobile personal mark");
-      verifyHeader();
+      const heading=panel().querySelector(".matter-heading"),state=heading.querySelector(".matter-status"),tag=heading.querySelector(".matter-tag");
+      check(heading.querySelector("h2").innerText==="甲事项：跨平台调研与独立产物"&&state.innerText==="正在推进"&&tag.innerText==="#调研组","mobile header must retain actual title, status and tag");
+      check(Math.abs(state.getBoundingClientRect().top-tag.getBoundingClientRect().top)<4,"mobile status and short tag must share a row");
+      check(!heading.querySelector(".attention-toggle")&&!panel().querySelector(".personal-requests"),"ordinary progress must not create follow control or personal reminder");
+      check(heading.scrollWidth<=heading.clientWidth+1&&panel().querySelector(".timeline-heading").getBoundingClientRect().top<=245,"mobile header exceeds original bound");
     }
     check([...panel().querySelectorAll(".feed li[data-kind]")].length>=15,"real A long feed did not load");
     edit(input(),"甲事项本地未发草稿");await nextTick();
