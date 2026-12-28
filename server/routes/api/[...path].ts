@@ -304,6 +304,33 @@ function sendStreamSource(
   return sendStream(event, stream);
 }
 
+/** Personal reminder projection, distinct from aggregate BOT workload.
+ * Recheck the live reader grant before returning private request IDs. */
+async function ownMatterAttentionProjection(store:Store,employee:Employee,user:User,base:Awaited<ReturnType<Employee["profile"]>>,share:BotShare|undefined,access:ReturnType<typeof botAccess>){
+  if(!access.writable)return {needsAttention:0,attentionRequestIds:[] as string[]};
+  const epoch=access.mine?undefined:await store.object<string>("bot-history-grant",base.id+":"+user.id);
+  const attention=personalAttentionScope(base.id,base.ownerId,user.id,access.mine,user.role,access.writable,epoch,access.member?.access);
+  const view={employee:base.id,owner:base.ownerId,user:user.id,mine:access.mine,share,alignment:alignmentEnabled(base),attention};
+  const stillAuthorized=async()=>{
+    const liveProfile=await employee.profile(),liveShare=await getShare(store,liveProfile);
+    const actor=await store.one("SELECT role,disabled FROM web_users WHERE id=?",user.id);
+    if(!actor||actor.disabled||actor.role!==user.role||employee.deleting||liveProfile.ownerId!==base.ownerId)return false;
+    const live=botAccess(liveProfile,liveShare,user),liveEpoch=live.mine?undefined:await store.object<string>("bot-history-grant",base.id+":"+user.id);
+    const grant=(s:BotShare|undefined)=>JSON.stringify([s?.sources,s?.members.find(m=>m.userId===user.id)]);
+    return live.visible&&live.writable&&grant(liveShare)===grant(share)&&alignmentEnabled(liveProfile)===view.alignment&&
+      personalAttentionScope(base.id,base.ownerId,user.id,live.mine,user.role,live.writable,liveEpoch,live.member?.access).id===attention.id;
+  };
+  for(let attempt=0;attempt<2;attempt++){
+    const catalog=new HistoryCatalog(store,view),projection=await catalog.needsAttentionProjection();
+    if(!await stillAuthorized())return undefined;
+    // Read exact current source/stamp after the potentially slower scan
+    // and authorization lookup; retry a changing request once only.
+    const current=await catalog.attentionProjectionCurrent(projection.requests);
+    if(!await stillAuthorized())return undefined;
+    if(current)return {needsAttention:projection.needsAttention,attentionRequestIds:projection.attentionRequestIds};
+  }
+  return "changed" as const;
+}
 async function listOwnedEmployees(
   engine: ReturnType<typeof app>["engine"],
   store: ReturnType<typeof app>["store"],
@@ -348,6 +375,7 @@ async function listOwnedEmployees(
       ? await store.unread(user.id, s.chatSession, { lastSeq, readSeq })
       : 0;
     const counts = countsByEmployee.get(employee.employeeId) || { activeTasks: 0, runningTasks: 0, inProgressTasks: 0, attentionTasks: 0, waitingTasks: 0 };
+    const attention=counts.attentionTasks&&access.writable?await ownMatterAttentionProjection(store,employee,user,base,share,access):undefined;
     return {
       id: s.id,
       name: s.name,
@@ -370,7 +398,7 @@ async function listOwnedEmployees(
       chatSession: s.chatSession || "",
       lastSeq, readSeq, unread,
       canManage: canManage && access.mine,
-      ...counts,
+      ...counts, ...(attention&&attention!=="changed"?attention:{needsAttention:0,attentionRequestIds:[]}),
     };
   }));
 }
@@ -1285,7 +1313,7 @@ export default defineEventHandler(async (event) => {
         const addTodo = method === "POST" && path.length === 2 && a.action === "add" && a.kind === "todo";
         const capabilities = (access.skills || access.mcp) && ["capabilities", "skills", "mcp"].includes(path[2]);
         const browser = access.browser && (path[2] === "chrome" || (path[2] === "tasks" && path[4] === "chrome"));
-        check(avatarOnly || (method === "GET" && path[2] === "avatar") || taskRead || path.length===3&&(path[2]==="workspace-updates"&&["GET","POST"].includes(method)||path[2]==="matter-attention"&&method==="POST") ||
+        check(avatarOnly || (method === "GET" && path[2] === "avatar") || taskRead || path.length===3&&(path[2]==="workspace-updates"&&["GET","POST"].includes(method)||path[2]==="matter-attention"&&["GET","POST"].includes(method)) ||
           (access.writable && (chat || control || versionAnnotationWrite || addTodo || capabilities || browser)), 403, "没有此共享权限");
       }
       if (path[2] === "tags" && path.length === 3 && method === "POST") {
@@ -1573,6 +1601,16 @@ export default defineEventHandler(async (event) => {
         const current=await snapshot(),result=await workspaceUpdateState(store,employee.employeeId,base.ownerId,current.view);
         check((await snapshot()).stamp===current.stamp,404,"工作区不可用");
         return result;
+      }
+      // A broadcast employee_changed only describes aggregate work. Refresh
+      // this exact recipient's current responsibility without refetching all BOTs.
+      if(path[2]==="matter-attention"&&path.length===3&&method==="GET"){
+        setHeader(event,"Cache-Control","no-store");
+        check(!query.size,400,"Invalid matter attention query");
+        const projection=await ownMatterAttentionProjection(store,employee,user,base,share,access);
+        check(projection!==undefined,404,"事项不可用");
+        check(projection!=="changed",409,"事项关注已更新，请刷新");
+        return projection;
       }
       // A personal attention mark is neither a task mutation nor an unread
       // acknowledgement. Even read-only shared users may manage only their
