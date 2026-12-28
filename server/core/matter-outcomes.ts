@@ -227,7 +227,7 @@ async function projectionInputs(store:Store,employee:string,groups:ProjectionGro
  // otherwise ordinary matter. Never read private work text for shared views.
  groups=groups.map(g=>({...g,rows:g.rows.filter(x=>!x.ref.rsiGrant||view.mine&&view.user===g.record.scope.ownerId)}));
  const linked=new Map<string,RsiMatterGrant>();
- const candidates=[...new Set(groups.filter(g=>!g.grant).flatMap(g=>g.rows.flatMap(x=>x.ref.rsiGrant?[x.ref.rsiGrant]:[])))];
+ const candidates=[...new Set(groups.flatMap(g=>g.rows.flatMap(x=>x.ref.rsiGrant&&x.ref.rsiGrant!==g.grant?.plan?[x.ref.rsiGrant]:[])))];
  if(candidates.length){
    const plans=await store.matterTasksByIds(candidates,["rsi"]);
    await Promise.all(candidates.map(async id=>{
@@ -265,7 +265,7 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
   const got=tasks.get(r.task),t=got?.task as Task|undefined,m=members.get(memberKind(employee,record.id)+"\0"+r.member);
   if(!t||got!.employee!==employee||t.id!==r.task||retired.has(t.id)||t.status==="deleted")continue;
   const candidate=r.rsiGrant?linked.get(r.rsiGrant):undefined;
-  const eventGrant=grant||(candidate?.handoff?.matterId===record.id?candidate:undefined);
+  const eventGrant=r.rsiGrant===grant?.plan?grant:(candidate?.handoff?.matterId===record.id?candidate:undefined);
   if(eventGrant){
    const w=work.get(r.task),wm=w&&workMembers.get(memberKind(employee,w.matter)+"\0"+w.member);
    if((r.kind!=="report"&&r.kind!=="step")||r.rsiGrant!==eventGrant.plan||!w||w.member!==r.member||w.binding!==r.binding||!validRsiMatterWork(w,workRecords.get(w.matter),wm,t,eventGrant))continue;
@@ -726,7 +726,8 @@ export async function matterDirectoryProgress(store:Store,employee:string,owner:
   // neutral meaningful event description in the UI; originals remain exact.
   const short=recent?.text&&Array.from(recent.text).length<=70&&!/[\r\n]/.test(recent.text)?recent.text:undefined;
   result.set(record.id,{...(legal(record.createdAt)&&{createdAt:record.createdAt}),
-   canReply:Boolean(!grant&&!grantEdges.has(anchor)&&root?.employee===employee&&root.task.matterId===record.id&&ordinary(root.task)&&view.writable&&view.grant&&dialog&&record.scope.kind==="dm"&&record.scope.dialogId===dialog&&record.scope.actorId===view.user),
+   canReply:Boolean(root?.employee===employee&&root.task.matterId===record.id&&view.writable&&view.grant&&dialog&&record.scope.kind==="dm"&&record.scope.dialogId===dialog&&record.scope.actorId===view.user&&
+     (!grant&&!grantEdges.has(anchor)&&ordinary(root.task)||grant&&view.mine&&root.task.status==="stopped"&&grant.source==="chat"&&!grant.handoff)),
    ...(recent&&{recent:{key:recent.key,at:recent.at,kind:recent.kind,title:recent.title,...(short&&{text:short})}})});
  }
  return result;

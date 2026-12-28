@@ -6,7 +6,7 @@ import {mixedInstructions,type NamedBinding} from "./dm-mixed-route";
 import { indexMatterStep, indexMatterIntent, indexMatterReport,indexMatterClarification,indexWorkspaceRsiIntent } from "./matter-outcomes";
 import {TabStageLease,type TabTaskSeat} from "./tab-stage-lease";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
-import { registerRsiMatterGrant, bindRsiMatterWork, readRsiMatterGrant, RSI_MATTER_GRANT, type RsiMatterGrant } from "./rsi-matter";
+import { registerRsiMatterGrant, bindRsiMatterWork, readRsiMatterGrant, bindStoppedRsiRegrant, currentStoppedRsiRegrant, freezeRsiOwnerStop, RSI_MATTER_GRANT, type RsiMatterGrant } from "./rsi-matter";
 import { markHostDeliveryTail, modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { progressiveQueryEnabled, progressiveQueryProfile, activeQueryAssignment, type AdaptiveObservation, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
@@ -2628,8 +2628,9 @@ export class Employee {
     if(plan.rsi?.source!=="chat")return true;
     const origin=plan.rsi.handoff;
     if(!origin)return !(await this.store.object<RsiMatterGrant>(RSI_MATTER_GRANT,plan.id))?.handoff;
-    if(!owner||!await readRsiMatterGrant(this.store,this.employeeId,owner,plan)||
-        !await currentMatterReply(this.store,this.employeeId,owner,owner,origin.session,origin))return false;
+    if(!owner||!await readRsiMatterGrant(this.store,this.employeeId,owner,plan))return false;
+    if(origin.purpose==="rsi_regrant")return await currentStoppedRsiRegrant(this.store,this.employeeId,owner,owner,origin.session,origin,plan.text);
+    if(!await currentMatterReply(this.store,this.employeeId,owner,owner,origin.session,origin))return false;
     if(!origin.context)return true;
     const previous=await modelHistoryMessage(this.store,origin.session,origin.sourceSeq);
     return previous?.role==="user"&&previous.actorId===owner&&previous.text?.trim()===origin.context.scopeText&&
@@ -9111,7 +9112,10 @@ export class Employee {
                 const beforeSnap = scheduleAuditSnapshot(t);
                 const templateStopped = this.stopTaskInState(s, t, now);
                 stoppedIds.push(...this.retireRsiScope(s, t, now));
-                appendScheduleAudit(t, {
+                // Repeating an already terminal RSI stop still fences any
+                // real orphan children above, but creates no new control
+                // event that could evict the original affirmative receipt.
+                if(t.rsi?.kind!=="plan"||beforeSnap.status!=="stopped")appendScheduleAudit(t, {
                   at: now,
                   source: audit?.source || "ui_control",
                   action: "pause",
@@ -9122,6 +9126,7 @@ export class Employee {
                   after: scheduleAuditSnapshot(t),
                   note: activeChild ? `停止定时模板及当前子执行 ${activeChild.id}` : "暂停定时模板",
                 });
+                if(t.rsi?.kind==="plan"&&s.ownerId)await freezeRsiOwnerStop(this.store,this.employeeId,s.ownerId,t);
                 stoppedIds.push(t.id);
                 if (activeChild && t.rsi?.kind === "plan") {
                   this.syncTemplateFromChild(s, activeChild, now);
@@ -9980,7 +9985,14 @@ export class Employee {
     const ref=source.matterReply;
     if(!ref||!source.seq||source.actorId!==owner||source.group||source.newTask||source.quote||source.taskRefs?.length!==1||
       source.taskRefs[0].id!==ref.anchorTaskId||source.taskRefs[0].intent||source.taskRefUnavailable)return;
-    return this.cadenceOrigin(await this.findTask(ref.anchorTaskId),owner,source,dialog);
+    const target=await this.findTask(ref.anchorTaskId);
+    if(ref.purpose==="rsi_regrant"){
+      if(!target?.chatSource||target.chatSource.seq>=source.seq)return;
+      const binding=await bindStoppedRsiRegrant(this.store,this.employeeId,owner,owner,dialog,ref,source.text||"");
+      if(binding?.proof===ref.proof)return {...binding,session:dialog,sourceSeq:target.chatSource.seq};
+      return;
+    }
+    return this.cadenceOrigin(target,owner,source,dialog);
   }
   private async cadenceHandoff(s:EmployeeState,source:Message,dialog:string):Promise<Rsi["handoff"]>{
     if(!source.seq||!s.ownerId||source.actorId!==s.ownerId||source.group||source.newTask||source.quote)return;
@@ -10044,7 +10056,7 @@ export class Employee {
   private async pendingRsiHandoff(plan:Task,owner:string,now:number){
     const origin=plan.rsi?.handoff;
     if(!await this.rsiOriginAllowed(plan,owner))return "closed";
-    if(!origin)return "ready";
+    if(!origin||origin.purpose==="rsi_regrant")return "ready";
     if(origin.releasedVersion){
       const witness=await this.store.object<{proof:string;version:string}>("rsi-handoff-released",plan.id);
       return witness?.proof===origin.proof&&witness.version===origin.releasedVersion?"ready":"closed";
@@ -10077,7 +10089,7 @@ export class Employee {
     return "ready";
   }
   /** The scope is always the owner's original input, never a tool-generated instruction. */
-  async startRsi(actorId: string, text: string, session: string, seq: number,expectedContext?:Rsi["handoff"]):Promise<{id:string;continuing?:string;cadenceMinutes?:number;status:string;continuous:boolean;next:string}> {
+  async startRsi(actorId: string, text: string, session: string, seq: number,expectedContext?:Rsi["handoff"]):Promise<{id:string;continuing?:string;cadenceMinutes?:number;regrant?:true;status:string;continuous:boolean;next:string}> {
     return this.update(async s => {
       assert(s.rsiEnabled && actorId === s.ownerId && await this.activeSchedulerOwner(actorId), "RSI 未开启或无权发起");
       const contextCadence=contextualRsiCadence(text);
@@ -10106,8 +10118,13 @@ export class Employee {
           (!source.taskRefs?.length||!!source.matterReply),"持续委托原始用户消息已变化、并非明确的新授权；未启动");
       }
       const handoff=bound?.rsi?.handoff||await this.cadenceHandoff(s,source,session);
-      if(source.matterReply)assert(handoff&&await currentMatterReply(this.store,this.employeeId,s.ownerId,actorId,session,source.matterReply)&&
-        source.matterReply.proof===handoff.proof,"原来选择的事项或委托范围已改变，未另开持续委托");
+      if(source.matterReply){
+        const current=source.matterReply.purpose==="rsi_regrant"?
+          await currentStoppedRsiRegrant(this.store,this.employeeId,s.ownerId,actorId,session,source.matterReply,text):
+          await currentMatterReply(this.store,this.employeeId,s.ownerId,actorId,session,source.matterReply);
+        assert(handoff&&current&&source.matterReply.proof===handoff.proof&&source.matterReply.purpose===handoff.purpose,
+          "原来选择的事项或委托范围已改变，未另开持续委托");
+      }
       const repeated=!bound&&!handoff&&!source.matterReply?await this.sameAdjacentRsiGrant(s,source,session):undefined;
       if(contextCadence){
         const actual=handoff||repeated?.rsi?.handoff;
@@ -10123,10 +10140,18 @@ export class Employee {
         other.rsi?.handoff?.proof===handoff.proof&&(handoff.context||other.rsi.handoff.context)&&
         currentRsiPlan(other,other,s.ownerId,s.instruction)),
         "原事项已有运行中的持续委托，未并行新增另一份授权；尚未调整周期。");
+      if(handoff?.purpose==="rsi_regrant"){
+        const prior=s.tasks.find(t=>t.id===handoff.anchorTaskId)||await this.findTask(handoff.anchorTaskId);
+        assert(prior&&await freezeRsiOwnerStop(this.store,this.employeeId,actorId,prior),"原委托的明确停止凭据已失效");
+        assert(await currentStoppedRsiRegrant(this.store,this.employeeId,actorId,actorId,session,handoff,text),"原委托停止凭据已变化");
+        assert(!s.tasks.some(other=>other.id!==bound?.id&&other.text!==text&&other.rsi?.handoff?.purpose==="rsi_regrant"&&
+          other.rsi.handoff.proof===handoff.proof&&currentRsiPlan(other,other,s.ownerId,s.instruction)),
+          "该事项已有新的持续委托，未并行新增另一份授权");
+      }
       const task = bound || repeated || await this.addRsiPlan(s, text, "chat", Date.now(), {session, seq},handoff);
       if (!previous) await this.store.save("rsi-owner-turn", key, {planId: task.id});
       const cadenceMinutes=contextRsiInterval(task);
-      return { id: task.id, ...(task.rsi?.handoff&&{continuing:task.rsi.handoff.anchorTaskId}), ...(cadenceMinutes&&{cadenceMinutes}), status: task.status, continuous: true,
+      return { id: task.id, ...(task.rsi?.handoff&&{continuing:task.rsi.handoff.anchorTaskId}), ...(task.rsi?.handoff?.purpose==="rsi_regrant"&&{regrant:true as const}), ...(cadenceMinutes&&{cadenceMinutes}), status: task.status, continuous: true,
         next: cadenceMinutes?"已记录持续委托。每批完成后等待 "+cadenceMinutes+" 分钟复查，有新的就续做，无新的就静默。":"已记录持续委托。系统自动安排检查和续做，不必询问周期或再派单。" };
     });
   }

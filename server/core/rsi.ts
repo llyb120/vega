@@ -13,7 +13,7 @@ export type Rsi = {
   handoff?: { anchorTaskId:string; matterId:string; proof:string; session:string; sourceSeq:number; releasedVersion?:string;
     /** An authenticated earlier owner direction supplies the target; the new
      * turn supplies only cadence and any additional narrowing. */
-    context?:{scopeText:string;intervalMinutes:number} };
+    context?:{scopeText:string;intervalMinutes:number};purpose?:"rsi_regrant" };
 };
 
 /** The immutable plan id is the grant generation: a stopped plan never resumes.
@@ -258,6 +258,14 @@ export function rsiDirection(input: string) {
 // Only a scoped imperative addressed to this bot bypasses model routing.
 export function explicitRsiRequest(input: string) {
   return humanDirection(input)?.direct===true;
+}
+/** A stopped native initiative may be selected for a new grant only when
+ * the owner explicitly directs persistent work on exactly its own resource.
+ * The title, report, old model analysis and similar-looking names are not
+ * executable authorization. */
+export function sameExplicitRsiScope(previous:string,renewal:string){
+  const a=humanDirection(previous),b=humanDirection(renewal);
+  return !!a&&b?.direct===true&&a.scope.trim().normalize("NFC")===b.scope.trim().normalize("NFC");
 }
 
 export function rsiPrompt(task: Task, tasks: Task[]) {

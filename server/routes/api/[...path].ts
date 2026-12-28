@@ -1,7 +1,7 @@
 import {readBotActiveIntents,ActiveIntentChanged,InvalidActiveIntentCursor} from "../../core/bot-active-intents";
 import {personalAttentionScope} from "../../core/matter-attention";
 import { HistoryCatalog,validCatalogId,validHistoryCursor,validDirectoryCursor } from "../../core/historical-matters";
-import {readRsiMatterGrant,hasRsiMatterEdge} from "../../core/rsi-matter";
+import {readRsiMatterGrant,hasRsiMatterEdge,bindStoppedRsiRegrant} from "../../core/rsi-matter";
 import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,matterDirectoryProgress,workspaceUpdateTabs,workspaceUpdateState,workspaceUpdateReceipt,pendingWorkspaceUpdate,presentedWorkspaceUpdateReceipt,acknowledgeWorkspaceUpdate,type WorkspaceUpdateTab} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
 import {tabScope} from "../../core/server-tab-pool";
@@ -1752,11 +1752,17 @@ export default defineEventHandler(async (event) => {
             (anchor.rsi?.kind==="plan"?live.mine&&user.id===base.ownerId&&(await readRsiMatterGrant(store,employee.employeeId,base.ownerId,liveAnchor))?.matter.id===result.matterId:
               !liveAnchor.rsi&&!await hasRsiMatterEdge(store,id))),404,"事项不可用");
         if(lane==="timeline"&&!query.has("exact")){
-          const canReply=!!(!historical&&live.writable&&await bindMatterReply(store,employee.employeeId,base.ownerId,user.id,liveDialog||"",{matterId:result.matterId,anchorTaskId:id}));
-          // This read has just revalidated the original owner grant. It is
-          // history, not authorization to continue a stopped or independent
-          // RSI execution through the ordinary DM matter composer.
-          return {...result,canReply,...(updateReceipt&&{updateReceipt}),...(anchor.rsi?.kind==="plan"&&{replyMode:"rsi_history"})};
+          const ref={matterId:result.matterId,anchorTaskId:id};
+          const ordinaryReply=!!(!historical&&live.writable&&await bindMatterReply(store,employee.employeeId,base.ownerId,user.id,liveDialog||"",ref));
+          const stoppedBinding=!historical&&live.mine&&live.writable&&liveProfile.rsiEnabled&&anchor.rsi?.kind==="plan"?
+            await bindStoppedRsiRegrant(store,employee.employeeId,base.ownerId,user.id,liveDialog||"",ref):undefined;
+          const regrant=!!stoppedBinding&&!(await employee.state({runs:false})).tasks.some(t=>t.rsi?.kind==="plan"&&
+            t.rsi.handoff?.purpose==="rsi_regrant"&&t.rsi.handoff.proof===stoppedBinding.proof&&
+            !["done","stopped","sealed","failed","cancelled","deleted"].includes(t.status));
+          // This is only a composer hint. A stopped-plan renewal is not an
+          // ordinary matter reply, and its new human direction is checked
+          // again in the request handler and the grant transaction.
+          return {...result,canReply:ordinaryReply||regrant,...(updateReceipt&&{updateReceipt}),...(anchor.rsi?.kind==="plan"&&{replyMode:regrant?"rsi_regrant":"rsi_history"})};
         }
         return result;
       }
@@ -2030,6 +2036,8 @@ export default defineEventHandler(async (event) => {
             typeof a.text==="string"&&!!a.text.trim()&&!newCommand(a.text)&&!independentIntent(a.text)&&a.quoteSeq===undefined&&!a.topicTaskId&&!a.taskRefs?.length,
             400,"事项回复必须唯一指向当前事项；不能混合其他引用或独立事项。");
           matterReply=await bindMatterReply(store,employee.employeeId,base.ownerId,user.id,session.id,ref);
+          if(!matterReply&&access.mine&&profile.rsiEnabled&&!a.files?.length&&!a.images?.length)
+            matterReply=await bindStoppedRsiRegrant(store,employee.employeeId,base.ownerId,user.id,session.id,ref,a.text.trim());
           check(matterReply,409,"事项已变化或当前无权回复，请刷新事项。");
           a={...a,taskRefs:[{id:matterReply.anchorTaskId}]};
         }

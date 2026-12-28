@@ -1,11 +1,12 @@
 // Read-only matter publication identity for genuinely authorized RSI grants.
 // None of these records can authorize execution, dispatch, resume or a tool.
 import { createHash } from "node:crypto";
-import { RETIRED_TASK_HISTORY } from "./retired-task-history";
+import { RETIRED_TASK_HISTORY,modelHistoryMessage } from "./retired-task-history";
+import {historyPublicationGrant} from "./bot-sharing";
 import type {Store} from "./store";
 import type {Task} from "./employee";
-import {currentRsiPlan,type Rsi} from "./rsi";
-import {currentMatterReply,ensureTaskMatter,registeredMatter,memberKey,scopeKey,type MatterRecord,type MatterMember} from "./matters";
+import {currentRsiPlan,sameExplicitRsiScope,type Rsi} from "./rsi";
+import {currentMatterReply,ensureTaskMatter,registeredMatter,memberKey,scopeKey,type MatterRecord,type MatterMember,type MatterReplyRef,type MatterReplyBinding} from "./matters";
 
 export const RSI_MATTER_GRANT="rsi-matter-grant";
 export const RSI_MATTER_WORK="rsi-matter-work";
@@ -17,7 +18,7 @@ const source=(t:Task)=>t.rsi?.source;
 const authority=(plan:Task)=>createHash("sha256").update(JSON.stringify([source(plan),plan.text,plan.chatSource?.session??null,plan.chatSource?.seq??null])).digest("hex");
 function matchesOrigin(g:RsiMatterGrant,t:Task){
  const a=g.handoff,b=t.rsi?.handoff;
- return !a&&!b||!!a&&!!b&&a.anchorTaskId===b.anchorTaskId&&a.matterId===b.matterId&&a.proof===b.proof&&a.session===b.session&&a.sourceSeq===b.sourceSeq&&a.context?.scopeText===b.context?.scopeText&&a.context?.intervalMinutes===b.context?.intervalMinutes;
+ return !a&&!b||!!a&&!!b&&a.anchorTaskId===b.anchorTaskId&&a.matterId===b.matterId&&a.proof===b.proof&&a.session===b.session&&a.sourceSeq===b.sourceSeq&&a.purpose===b.purpose&&a.context?.scopeText===b.context?.scopeText&&a.context?.intervalMinutes===b.context?.intervalMinutes;
 }
 const owned=(employee:string,owner:string,t:Task)=>!!owner&&t.employeeId===employee&&t.creatorId===owner&&t.owner?.token===owner&&!t.group&&t.execution?.ownerId===owner;
 export function validRsiGrant(g:RsiMatterGrant|undefined,record:MatterRecord|undefined,m:MatterMember|undefined,t:Task,employee:string,owner:string) {
@@ -38,18 +39,80 @@ export async function registerRsiMatterGrant(store:Store,employee:string,owner:s
  if(!owned(employee,owner,plan)||!currentRsiPlan(plan,plan,owner,instruction)||await store.object(RSI_MATTER_GRANT,plan.id))return;
  await ensureTaskMatter(store,employee,owner,plan,true);
  const bound=await member(store,employee,plan,owner);
- if(bound)await store.save(RSI_MATTER_GRANT,plan.id,{...bound.edge,plan:plan.id,source:source(plan),authority:authority(plan),...(plan.rsi?.handoff&&{handoff:{anchorTaskId:plan.rsi.handoff.anchorTaskId,matterId:plan.rsi.handoff.matterId,proof:plan.rsi.handoff.proof,session:plan.rsi.handoff.session,sourceSeq:plan.rsi.handoff.sourceSeq,...(plan.rsi.handoff.context&&{context:plan.rsi.handoff.context})}})});
+ if(bound)await store.save(RSI_MATTER_GRANT,plan.id,{...bound.edge,plan:plan.id,source:source(plan),authority:authority(plan),...(plan.rsi?.handoff&&{handoff:{anchorTaskId:plan.rsi.handoff.anchorTaskId,matterId:plan.rsi.handoff.matterId,proof:plan.rsi.handoff.proof,session:plan.rsi.handoff.session,sourceSeq:plan.rsi.handoff.sourceSeq,...(plan.rsi.handoff.purpose&&{purpose:plan.rsi.handoff.purpose}),...(plan.rsi.handoff.context&&{context:plan.rsi.handoff.context})}})});
 }
 export async function readRsiMatterGrant(store:Store,employee:string,owner:string,plan:Task){
  if(await store.object(RETIRED_TASK_HISTORY,plan.id))return;
  const bound=await member(store,employee,plan,owner),g=await store.object<RsiMatterGrant>(RSI_MATTER_GRANT,plan.id);
  return bound&&validRsiGrant(g,bound.record,bound.m,plan,employee,owner)?{grant:g!,matter:bound.record}:undefined;
 }
+// An audit ring is useful history, not an immutable authorization receipt.
+// Preserve only the original control identity, no user text or worker data.
+const RSI_OWNER_STOP="rsi-owner-stop";
+type RsiOwnerStop={employee:string;owner:string;plan:string;matter:string;grantBinding:string;authority:string;
+ at:number;source:"ui_control"|"ui_schedule"|"model_chat";actorId:string;sessionId?:string};
+function validStopControl(stop:{at?:number;source?:string;actorId?:string;sessionId?:string},owner:string,dialog:string){
+ return typeof stop.at==="number"&&Number.isSafeInteger(stop.at)&&stop.at>0&&stop.actorId===owner&&
+  (stop.source==="ui_control"||stop.source==="ui_schedule"||stop.source==="model_chat"&&stop.sessionId===dialog);
+}
+async function ownerStopReceipt(store:Store,employee:string,owner:string,plan:Task,grant:RsiMatterGrant,freeze=false):Promise<RsiOwnerStop|undefined>{
+ if(plan.status!=="stopped"||plan.rsi?.source!=="chat"||plan.rsi.kind!=="plan"||plan.rsi.handoff||!plan.chatSource)return;
+ const dialog=plan.chatSource.session;
+ const saved=await store.object<RsiOwnerStop>(RSI_OWNER_STOP,plan.id);
+ if(saved!==undefined)return !!saved&&typeof saved==="object"&&saved.employee===employee&&saved.owner===owner&&saved.plan===plan.id&&saved.matter===grant.matter&&
+  saved.grantBinding===grant.binding&&saved.authority===grant.authority&&validStopControl(saved,owner,dialog)?saved:undefined;
+ // Legacy grants may have the real owner-stop receipt only in the bounded
+ // schedule audit. Adopt it only during a writer transaction that already
+ // validated this exact stopped grant. An automatic fence never qualifies.
+ const event=plan.scheduleAudit?.find(e=>e.action==="pause"&&e.after?.status==="stopped"&&
+   !!e.before?.status&&!["done","stopped","sealed","failed","cancelled","deleted"].includes(e.before.status)&&
+   validStopControl(e,owner,dialog));
+ if(!event)return;
+ const receipt:RsiOwnerStop={employee,owner,plan:plan.id,matter:grant.matter,grantBinding:grant.binding,authority:grant.authority,
+  at:event.at,source:event.source as RsiOwnerStop["source"],actorId:owner,...(event.sessionId&&{sessionId:event.sessionId})};
+ if(freeze)await store.save(RSI_OWNER_STOP,plan.id,receipt);
+ return receipt;
+}
+/** Called only by the authenticated explicit stop writer or the new grant
+ * writer inside the same Store transaction, never by a GET. */
+export async function freezeRsiOwnerStop(store:Store,employee:string,owner:string,plan:Task){
+ if(plan.status!=="stopped"||plan.rsi?.kind!=="plan"||plan.rsi.source!=="chat"||plan.rsi.handoff)return;
+ const grant=await readRsiMatterGrant(store,employee,owner,plan);
+ if(grant)return ownerStopReceipt(store,employee,owner,plan,grant.grant,true);
+}
+/** Resolve the old, genuinely published owner grant and its private matter.
+ * This is a *new* explicit grant route only for a stopped native chat plan;
+ * never a capability to resume the old execution or a generic matter reply. */
+export async function bindStoppedRsiRegrant(store:Store,employee:string,owner:string|undefined,actor:string,dialog:string,ref:MatterReplyRef,text?:string):Promise<MatterReplyBinding|undefined>{
+ if(!owner||actor!==owner||!dialog||typeof ref?.anchorTaskId!=="string"||!ref.anchorTaskId||ref.anchorTaskId.length>128||
+   typeof ref.matterId!=="string"||!/^mt[0-9a-f]{32}$/u.test(ref.matterId))return;
+ const found=await store.employeeTask(ref.anchorTaskId),plan=found?.task as Task|undefined;
+ if(found?.employee!==employee||!plan||plan.id!==ref.anchorTaskId||plan.matterId!==ref.matterId||plan.status!=="stopped"||
+   plan.rsi?.kind!=="plan"||plan.rsi.source!=="chat"||plan.rsi.handoff||!plan.chatSource||plan.chatSource.session!==dialog)return;
+ const session=await store.session(dialog).catch(()=>undefined);
+ if(!session||session.employeeId!==employee||session.ownerId!==owner||session.botUserId||session.taskId||session.groupId||session.phaseRole)return;
+ const previous=await modelHistoryMessage(store,dialog,plan.chatSource.seq);
+ if(previous?.role!=="user"||previous.actorId!==owner||previous.group||previous.quote||previous.text?.trim()!==plan.text||
+   (text!==undefined&&!sameExplicitRsiScope(plan.text,text)))return;
+ const bound=await readRsiMatterGrant(store,employee,owner,plan),access=await historyPublicationGrant(store,employee,owner,owner,dialog);
+ if(!bound||!access||bound.grant.handoff||bound.matter.id!==ref.matterId||bound.matter.scope.kind!=="dm"||
+   bound.matter.scope.dialogId!==dialog||bound.matter.scope.actorId!==owner||(bound.matter.anchorTaskId||bound.matter.rootTaskId)!==plan.id)return;
+ const stop=await ownerStopReceipt(store,employee,owner,plan,bound.grant);if(!stop)return;
+ const proof=createHash("sha256").update(JSON.stringify(["stopped-rsi-regrant",employee,owner,dialog,plan.id,ref.matterId,bound.grant.binding,bound.grant.authority,stop.at,stop.source,stop.actorId,stop.sessionId??null,access])).digest("hex");
+ return {matterId:ref.matterId,anchorTaskId:plan.id,proof,purpose:"rsi_regrant"};
+}
+export async function currentStoppedRsiRegrant(store:Store,employee:string,owner:string|undefined,actor:string,dialog:string,binding:MatterReplyBinding,text?:string){
+ if(binding.purpose!=="rsi_regrant")return false;
+ const actual=await bindStoppedRsiRegrant(store,employee,owner,actor,dialog,binding,text);
+ return !!actual&&actual.proof===binding.proof;
+}
 /** The presentation origin is not an execution authority. Validate the original
  * owner, DM, target and current member incarnation even for historic reads. */
 export async function rsiPresentationOrigin(store:Store,employee:string,owner:string,g:RsiMatterGrant){
  const h=g.handoff;
- if(!h||g.owner!==owner||g.employee!==employee||g.source!=="chat"||!await currentMatterReply(store,employee,owner,owner,h.session,h))return;
+ if(!h||g.owner!==owner||g.employee!==employee||g.source!=="chat")return;
+ if(!(h.purpose==="rsi_regrant"?await currentStoppedRsiRegrant(store,employee,owner,owner,h.session,h):
+      await currentMatterReply(store,employee,owner,owner,h.session,h)))return;
  const target=await store.object<MatterRecord>("matter:"+employee,h.matterId);
  return target?.id===h.matterId&&target.scope.kind==="dm"&&target.scope.dialogId===h.session&&target.scope.actorId===owner?target:undefined;
 }
