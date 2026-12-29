@@ -1572,3 +1572,35 @@ test("planner recovers a first confirmable correction only in its original sessi
   assert.deepEqual(saved!.criteria.map(c=>c.basis),["implementation","verification"]);
  }finally{await store.close();}
 });
+
+test("V2 defers planning for environment, proxy and checkout preparation but fences mixed implementation batches",async()=>{
+  const store=await Store.open(":memory:");
+  try{
+    const root=await store.newSession({taskId:"w",employeeId:"bot",asyncCoordinator:true,codingAdvisersV1:true,codingDesignV2:true});
+    const task:Task={id:"w",workSession:root.id,workKind:"coding",status:"running",text:"实现功能",
+      createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"o",name:"fixture"}};
+    store.employeeTask=async()=>({task} as any);
+    const roles:string[]=[];
+    const make=()=>new CodingAdviserGate(store,root,async role=>{roles.push(role);return designAnswer;},new Redactor(),()=>true);
+    const bash=(command:string)=>call("bash",{command});
+    task.rsi={kind:"work",source:"principles",planId:"p"};
+    const g=make();
+    for(const commands of [
+      ["pwd; ls -la 2>&1; env | grep -i proxy; git config --global --get-regexp 'http|proxy' 2>&1","find . -maxdepth 2 -name .git"],
+      ["cd repo && ls -la; find . -name .git -type d | head","ss -ltnp 2>/dev/null | head; ps aux | grep -iE 'proxy|git' | head"],
+      ["BASE=/tmp\ncd \"$BASE\" || exit 1\ngit --version; go version; node -v; npm -v; curl --version | head -1"],
+      ["GIT_TERMINAL_PROMPT=0 timeout 120 git ls-remote --heads https://example.test/sample.git"],
+      ["git clone https://example.test/sample.git fresh"],["git -C fresh fetch origin master"]
+    ])assert.equal(await g.before(task,commands.map(bash),signal),undefined,commands.join(", "));
+    assert.deepEqual(roles,[]);
+    assert.equal((await g.before(task,[bash('for p in 1 2; do curl -x "http://127.0.0.1:$p" https://example.test; done'),bash("pwd")],signal))?.value.code,"coding_recon_command");
+    assert.equal((await g.before(task,[bash("timeout 120 git ls-remote origin > out")],signal))?.value.code,"coding_recon_command");
+    assert.deepEqual(roles,[]);
+    for(const command of ["node -v; npm test","find . -exec touch file \\;","env node script.js","git remote set-url origin x","node --version -e script","git config --global key value","echo text > src.ts"]){
+      const result=await make().before(task,[bash("git --version"),bash(command)],signal);
+      assert.ok(result,command);
+      await store.remove(CODING_ADVISER_GATE_KIND,root.id);
+    }
+    assert.ok(roles.length>0);
+  }finally{await store.close();}
+});

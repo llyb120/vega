@@ -40,12 +40,14 @@ export function accepted(t:Task) {
 // and recompute inside the claim transaction rather than trusting the probe.
 export async function rsiFlow(tasks:Task[],store:Store,employee:string) {
   const blocked=new Map<string,"waiting"|"failed">();
-  const pending=tasks.filter(t=>t.rsi?.kind==="work" && !terminal(t) && t.rsi.objective);
+  const pending=tasks.filter(t=>t.rsi?.kind==="work" && !terminal(t) && (t.rsi.objective || t.rsi.project))
+    .sort((a,b)=>Number(started(b))-Number(started(a)) || workPriority(a)-workPriority(b)
+      || a.createdAt-b.createdAt || a.id.localeCompare(b.id));
   if(!pending.length)return blocked;
   const known=new Map(tasks.map(t=>[t.id,t]));
-  const lanes=new Map<string,Task>();
+  const lanes=new Set<string>();
   for(const t of pending) {
-    if(!started(t))for(const id of t.rsi!.objective!.dependsOn || []) {
+    if(!started(t))for(const id of t.rsi!.objective?.dependsOn || []) {
       if(!known.has(id)){
         const row=await store.employeeTask(id);
         if(row?.employee===employee)known.set(id,row.task as Task);
@@ -57,15 +59,14 @@ export async function rsiFlow(tasks:Task[],store:Store,employee:string) {
       }
       if(!accepted(dep))blocked.set(t.id,"waiting");
     }
-    const lane=t.rsi!.objective!.lane;
-    if(!lane || blocked.has(t.id))continue;
-    const key=JSON.stringify([t.rsi!.planId,lane]), prev=lanes.get(key);
-    if(!prev){lanes.set(key,t);continue;}
-    // Never preempt a started writer, including during external waits.
-    const first=Number(started(prev))-Number(started(t)) || workPriority(t)-workPriority(prev)
-      || t.createdAt-prev.createdAt || t.id.localeCompare(prev.id);
-    if(first<0){blocked.set(prev.id,"waiting");lanes.set(key,t);}
-    else blocked.set(t.id,"waiting");
+    if(blocked.has(t.id))continue;
+    // Allocate both constraints together. A blocked waiter never reserves a
+    // second resource ahead of the runnable task it depends on.
+    const {project,planId,objective}=t.rsi!;
+    const keys=[project && JSON.stringify([planId,"repo",project]),
+      objective?.lane && JSON.stringify([planId,"lane",objective.lane])].filter((k):k is string=>!!k);
+    if(keys.some(key=>lanes.has(key)))blocked.set(t.id,"waiting");
+    else for(const key of keys)lanes.add(key);
   }
   return blocked;
 }

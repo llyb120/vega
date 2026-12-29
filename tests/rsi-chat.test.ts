@@ -331,3 +331,47 @@ test("a grant withdrawn during a real Engine turn prevents its next tool and can
   const rows = await engine.store.messages(stored.workSession!);
   assert.ok(rows.some(m => m.role==="tool" && m.callId==="late" && JSON.stringify(m).includes("执行授权已失效")));
 });
+
+test("owner status and inspection follow the worker of a live RSI plan and report actual command receipts",async t=>{
+  const {engine,employee}=await fixture(t);
+  const chat=await employee.chat("owner");
+  await employee.control({action:"settings",rsiEnabled:true,instruction:"持续检查 github.com/example/sample 的源码"},undefined,true,undefined,
+    {source:"ui_control",actorId:"owner"});
+  const plan=(await employee.state()).tasks.find(t=>t.rsi?.kind==="plan")!;
+  let scan=0,work=0,dm=0,probe="";
+  engine.providers.chat=async(_model,_system,history,_tools,_signal,_emit,thread)=>{
+    if(thread===chat.id){
+      dm++;
+      if(dm===1)return {role:"assistant",calls:[{id:"peek",name:"employee_status",arguments:{taskId:plan.id}}]};
+      if(dm===2)return {role:"assistant",calls:[{id:"inspect",name:"employee_task_inspect",arguments:{taskId:plan.id}}]};
+      return {role:"assistant",text:"已查询实际进度。"};
+    }
+    const task=thread?(await storeTask(thread)):undefined;
+    if(task?.rsi?.kind==="scan"){
+      if(!scan++)return {role:"assistant",calls:[{id:"dispatch",name:"employee_task_create",arguments:{
+        instructions:"检查 github.com/example/sample 的 Git 工具版本",dedupeKey:"git-check",workKind:"coding"}}]};
+      return {role:"assistant",calls:[{id:"checkpoint",name:"rsi_checkpoint",arguments:{state:"review",observation:"已安排",next:"查结果"}}]};
+    }
+    if(!work++)return {role:"assistant",calls:[{id:"probe",name:"workspace_probe",arguments:{}},
+      {id:"version",name:"bash",arguments:{command:"git --version"}}]};
+    probe=JSON.stringify(history.find(m=>m.callId==="probe")||{});
+    return {role:"assistant",calls:[{id:"wait",name:"task_ask_user",arguments:{question:"是否更新项目说明？"}}]};
+  };
+  async function storeTask(sid:string){
+    const s=await engine.store.session(sid);
+    return s.taskId?employee.findTask(s.taskId):undefined;
+  }
+  await employee.tick();
+  assert.ok(await employee.waitIdle());
+  await employee.tick();
+  assert.ok(await employee.waitIdle());
+  assert.match(probe,/githubProxy/);
+  await engine.run(chat.id,{role:"user",text:"目前在做什么？",actorId:"owner",taskRefs:[{id:plan.id,title:plan.title||"RSI"}]});
+  const receipts=(await engine.store.messages(chat.id)).filter(m=>m.role==="tool" && ["peek","inspect"].includes(m.callId||""));
+  assert.equal(receipts.length,2);
+  for(const m of receipts){
+    assert.match(m.text!,/命令已执行/);
+    assert.match(m.text!,/工作项回执/);
+    assert.doesNotMatch(m.text!,/这是周期定时模板|类型：定时任务模板/);
+  }
+});

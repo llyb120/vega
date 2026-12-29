@@ -97,6 +97,7 @@ import type { GitGuardKind } from "./shell-policy";
 import type { MemoryAuditor } from "./memory-audit";
 import { cadenceAmends, contextualRsiCadence, contextRsiInterval, contextRsiWorkPending, currentRsiPlan, rsiCadenceChange, cleanRsiCadenceSource, refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, rsiPaused, rsiDeadline, type RsiCheckpoint, type Rsi, type RsiCadenceRevision } from "./rsi";
 import {observedHead,watchRequest,pollWatch,watchDelay,type WatchRequest} from "./rsi-watch";
+import {projectFor,projectWorkspace,projectScope} from "./rsi-project";
 import {objectiveFor,rsiFlow,workPriority} from "./rsi-flow";
 import { applyRsiBatch, previewRsiStep, syncRsiGroups, rsiBatchPrompt, type RsiBatch } from "./rsi-batch";
 import { loadRows, loadTaskRows, baseRecord, saveRows } from "./employee-rows";
@@ -4927,7 +4928,8 @@ export class Employee {
   /** Remove a chain workspace directory only when no remaining task still references it. */
   private async removeUnreferencedChainDir(ownerId: string | undefined, candidateCwd: string | undefined, remainingTasks: readonly Task[]) {
     if (!ownerId || !candidateCwd || !cloudEnabled() || !isChainWorkspace(candidateCwd, this.employeeId)) return false;
-    if (remainingTasks.some((other) => other.cwd === candidateCwd)) return false;
+    if (remainingTasks.some(other => other.cwd === candidateCwd ||
+        projectScope(other).some(project=>candidateCwd.endsWith("/"+projectWorkspace(other.id,project))))) return false;
     return await cloudFor({ ownerId })?.removeDir(candidateCwd).catch(() => false) || false;
   }
   /** Reclaim expired ended chain workspaces under `bots/<employeeId>/chains` without touching active/scheduled/recent chains or deliverables. */
@@ -4951,6 +4953,7 @@ export class Employee {
       const keep = !ended(task.status) || !!task.schedule || this.busy.has(task.id) || (task.finishedAt || task.createdAt || 0) > cutoff;
       if (!keep) continue;
       if (task.workspaceId) protectedIds.add(task.workspaceId);
+      for(const project of projectScope(task))protectedIds.add(projectWorkspace(task.id,project));
       if (isChainWorkspace(task.cwd, this.employeeId)) {
         const seg = task.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1);
         if (seg) protectedIds.add(seg);
@@ -7087,7 +7090,9 @@ export class Employee {
                   now: beijingDateTime(now),
                   task: taskView,
                   ...(recentChildRuns ? { recentChildRuns } : {}),
-                  ...(isScheduleTemplate(found)
+                  ...(found.rsi?.kind==="plan"
+                    ? {tip:"这是持续委托，recentChildRuns 只含巡查。请根据 rsiActivity.work 的实际工作项汇报，进一步查验用工作项 ID。"}
+                    : isScheduleTemplate(found)
                     ? { tip: `这是周期定时模板；调用 employee_task_inspect(taskId="${found.id}") 可查看模板总览、共享简报与最近交付结果，查看某次具体执行可传对应子任务 ID。` }
                     : found.workSession
                       ? { tip: `如需只读查看该任务的完整交付正文、步骤产物、共享账本、阶段结论或执行过程以直接回答追问，优先调用 employee_task_inspect(taskId="${found.id}")。` }
@@ -7307,8 +7312,9 @@ export class Employee {
               }
               const taskId = id("t");
               const execution = t ? { ...(t.execution || {}) } : bound!.execution;
+              const project=rsi && projectFor(s.tasks.find(plan=>plan.id===rsi.planId),content,a.workKind==="coding" || p==="coding");
               const workspace = this.resolveTaskWorkspace(s, {
-                taskId,
+                taskId: project && rsi ? projectWorkspace(rsi.planId,project) : taskId,
                 execution,
                 source,
                 base,
@@ -7319,7 +7325,7 @@ export class Employee {
               const task: Task = {
                 id: taskId,
                 ...(rsi && a.sharedStep && { rsiBatch: previewRsiStep(a.sharedStep, now) }),
-                ...(rsi && { rsi: { kind: "work" as const, source: rsi.source, planId:rsi.planId,item,objective:objectiveFor(t!,s.tasks,a.objective) },proactive:true }),
+                ...(rsi && { rsi: { kind: "work" as const, source: rsi.source, planId:rsi.planId,item,project,objective:objectiveFor(t!,s.tasks,a.objective) },proactive:true }),
                 creatorId: t ? taskCreator(t, s.ownerId) : execOpts?.actorId || s.ownerId,
                 tag: t ? t.tag : execOpts?.taskTag ?? (targetGroup ? undefined : await configuredBotTag(this.store, s)),
                 ...(a.title !== undefined ? { title: cleanTaskTitleArg(a.title) } : {}),
@@ -13114,7 +13120,7 @@ export class Employee {
         prompt += "\n用户明确要求 worktree 时按要求创建或复用，未要求时不得自建；强推、共享分支历史改写、删分支、生产发布须单独授权。";
         if (!computer) prompt += "\nGit 并发开发：动手修改已有分支或基于源分支切新分支前，先用显式 refspec fetch（如 git fetch --no-tags --prune <remote> +refs/heads/<分支>:refs/remotes/<remote>/<分支>，拉取失败不得沿用过期本地引用）核对远端状态；正常更新安全同步，若检测到本帧当前使用的远端分支发生非快进重建/强推或被删除，必须对本地与远端做双向基线与 git cherry 补丁对比并通过 task_ask_user 向用户确认以哪一侧为准（既不盲目重置本地，也不盲目将旧分支合并/推回远端，对齐前先保留本地只读备份分支）。以上保护仅针对本帧明确使用的分支和基线，不检查或复活历史帧的已归档分支；新建功能分支以本帧已核对、仍适用的正式主干/发版基线或明确授权的活动分支 HEAD，严禁把多人共享的开发/集成/联调/测试分支（如 dev/develop/test/staging，除非其本身即主干或用户明确要求）作为切出基线或反向合入功能分支。建分支/worktree 前先 git rev-parse --verify 解析基线完整 SHA，直接 git switch -c <新分支> <基线SHA> 或 git worktree add -b <新分支> <目录> <基线SHA>（命令一律使用绝对路径）；主控可直接用单条只读 bash 解析并用 task_progress 记录。若本次任务有交付的代码分支，最终交付报告（正文与 task_complete.summary）须明确给出交付分支名（多仓按仓库分别列出）。";
         if (!computer && !task.execution?.localAgent && task.workspaceId && isChainWorkspace(task.cwd, this.employeeId)) {
-          prompt += "\n工作区隔离：当前任务链独占默认工作目录（可用 pwd 查看绝对路径，同链的后续/重做任务共用此目录，临时文件写入 $TMPDIR 也会自动隔离）；如需跨任务长期复用大型代码仓库，可放到同 bot 下的 shared/ 目录并用 git worktree 挂载到当前链目录。";
+          prompt += task.rsi?.project ? "\n当前目录由本持续委托的同仓库工作项复用。先核对原工作和真实仓库状态，不假定空目录；临时文件使用 $TMPDIR。" : "\n工作区隔离：当前任务链独占默认工作目录（可用 pwd 查看绝对路径，同链的后续/重做任务共用此目录，临时文件写入 $TMPDIR 也会自动隔离）；如需跨任务长期复用大型代码仓库，可放到同 bot 下的 shared/ 目录并用 git worktree 挂载到当前链目录。";
         }
       } else if (task.checkpoint) {
         const isRecurringWait = Boolean(task.scheduleTemplateId || task.schedule?.repeat || task.spawnedFromScheduleTemplateId);

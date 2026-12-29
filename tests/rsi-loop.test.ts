@@ -4,6 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Employee, type Task } from "../server/core/employee";
 import { HostDeliveryGate } from "../server/core/host-delivery-gate";
 import {pollWatch,watchRequest,type WatchRequest} from "../server/core/rsi-watch";
+import {projectScope,projectFor,projectWorkspace,rsiProgress,githubProxyInfo,shellProgress} from "../server/core/rsi-project";
 import { Store } from "../server/core/store";
 import { Redactor } from "../server/core/util";
 import { Vault } from "../server/core/vault";
@@ -664,4 +665,84 @@ test("RSI polls without a model after restart and hands failed CI back to the or
   });
   await f.tick(await next());
   assert.equal((await f.bot.findTask(id))?.status,"done");
+});
+
+test("owner repository identity persists across scans and serializes separate lanes without conflating grants",async t=>{
+  const f=await fixture(t,"从github.com/Example/App拉取代码，持续改进");
+  await f.toggle(true);
+  const plan=await f.plan();
+  assert.deepEqual(projectScope(plan),["example/app"]);
+  assert.equal(projectFor(plan,"https://github.com/example/other",true),undefined);
+  assert.equal(projectFor(plan,"读一下文档",false),undefined);
+  assert.equal(projectFor({...plan,text:plan.text+" 和 github.com/example/lib"},"修改",true),undefined);
+  assert.equal(projectFor(plan,"更新 https://github.com/example/app.git",false),"example/app");
+  const workspace=projectWorkspace(plan.id,"example/app");
+  assert.notEqual(workspace,projectWorkspace("different","example/app"));
+  const seen:string[]=[];
+  f.onTurn(async(task,prompt)=>{
+    if(task.rsi?.kind==="scan"){
+      for(const key of seen.length?["C"]:["A","B"])
+        await f.bot.execute(task.id,{...item(key),workKind:"coding",objective:{priority:key==="A"?1:2,reason:"更新",acceptance:"可运行",lane:key}});
+      return;
+    }
+    assert.equal(task.rsi?.project,"example/app");
+    assert.match(prompt,/优先复用工作目录/);
+    assert.match(prompt,/workspace_probe/);
+    assert.equal(projectWorkspace(task.rsi.planId,task.rsi.project),workspace);
+    seen.push(task.rsi.item!);
+    const sid=task.workSession!;
+    await f.store.append(sid,{role:"tool",name:"bash",text:"private-output",commandReceipt:{exit:128},error:true});
+    await f.store.append(sid,{role:"tool",name:"bash",codingGate:true,text:"not executed",commandReceipt:{exit:0}});
+    await f.store.append(sid,{role:"tool",name:"bash",historicalRead:true,text:"historical",commandReceipt:{exit:0}});
+    const status=await rsiProgress(f.store,f.bot.employeeId,"owner",plan);
+    const receipt=status?.work.find(w=>w.id===task.id)?.receipt;
+    assert.equal(receipt?.exit,128);
+    assert.equal(receipt?.command,"命令已执行");
+    assert.doesNotMatch(JSON.stringify(status),/private-output/);
+    assert.equal(await rsiProgress(f.store,f.bot.employeeId,"guest",plan),undefined);
+    await f.store.append(sid,{role:"tool",name:"bash",commandReceipt:{running:true,job:1}});
+    assert.match((await rsiProgress(f.store,f.bot.employeeId,"owner",plan))!.work.find(w=>w.id===task.id)!.receipt!.command,/后台/);
+    await f.complete(task);
+  });
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(seen,["A"]);
+  f.restart();
+  await f.tick();
+  assert.deepEqual(seen,["A","B"]);
+  await f.tick(await f.due());
+  await f.tick();
+  assert.deepEqual(seen,["A","B","C"]);
+});
+
+test("RSI host distinguishes an explicit relay from fallback, missing or disabled Git proxy without exposing values",async()=>{
+  const git=async()=>({ok:true,stdout:"https://private:secret@example.test:1234",exitCode:0});
+  const relay={route:async()=>undefined,enabled:async()=>true};
+  const fallback=await githubProxyInfo(relay,"owner",true,git);
+  assert.equal(fallback.route,"none");
+  assert.equal(fallback.relayAvailable,true);
+  assert.equal(fallback.gitProxy,"configured");
+  assert.equal(fallback.environment,false);
+  assert.doesNotMatch(JSON.stringify(fallback),/secret|example\.test/);
+  const offline=await githubProxyInfo({...relay,route:async()=>{throw Error("secret");}},"owner",true,
+    async()=>({ok:false,stdout:"",exitCode:1}));
+  assert.equal(offline.route,"blocked");
+  assert.equal(offline.gitProxy,"none");
+  assert.doesNotMatch(JSON.stringify(offline),/secret/);
+  assert.equal((await githubProxyInfo(undefined,"",true,async()=>({ok:true,stdout:"",exitCode:0}))).gitProxy,"disabled");
+});
+
+test("RSI distinguishes an active remote lookup from a completed job without copying commands into chat",()=>{
+  const rows=[
+    {seq:2,role:"assistant" as const,calls:[{id:"lookup",name:"bash",arguments:{command:"GIT_TERMINAL_PROMPT=0 timeout 120 git ls-remote --heads private-url"}}]},
+    {seq:3,role:"tool" as const,name:"bash",callId:"lookup",commandReceipt:{identity:"boot:job",job:1,running:true as const}},
+    {seq:4,role:"user" as const,backgroundJobs:[{id:1,identity:"other-boot",exit:0}]}
+  ];
+  const pending=shellProgress(rows,0);
+  assert.equal(pending?.activity,"查询远端分支");
+  assert.match(pending!.command,/尚未确认/);
+  assert.doesNotMatch(JSON.stringify(pending),/private-url/);
+  const result={seq:5,role:"user" as const,backgroundJobs:[{id:1,identity:"boot:job",exit:128}]};
+  assert.equal(shellProgress([...rows,result],0)?.exit,128);
+  assert.equal(shellProgress([...rows,result],3),undefined);
 });

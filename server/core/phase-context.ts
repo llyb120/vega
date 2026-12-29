@@ -2183,7 +2183,7 @@ export async function inspectTaskContext(
         restrictPrivateMeta: opts.restrictPrivateMeta,
         modelText: opts.modelText,
       });
-      const runTag = `（来自定时模板 ${task.id} 的第 #${targetRun.runSeq ?? "?"} 次执行 ${targetRun.id}）`;
+      const runTag = task.rsi?.kind==="plan" ? "（本段仅为持续委托的巡查记录，执行情况看工作项）" : `（来自定时模板 ${task.id} 的第 #${targetRun.runSeq ?? "?"} 次执行 ${targetRun.id}）`;
       return {
         value: {
           ...delegated.value,
@@ -2606,7 +2606,11 @@ export async function inspectTaskContext(
   const meta: string[] = [
     `状态：${task.status}${task.status === "sealed" && task.sealedFrom ? `（原状态：${task.sealedFrom}）` : ""}`,
   ];
-  if (isTemplate) {
+  if (task.rsi?.kind==="plan") {
+    meta.push("类型：RSI 持续委托，按独立工作项跟进");
+  } else if (task.rsi?.kind==="scan") {
+    meta.push("类型：RSI 只读巡查与派单，工具范围不代表工作会话权限");
+  } else if (isTemplate) {
     meta.push(`类型：定时任务模板${task.schedule?.dueAt ? `（模板下次周期触发：${beijingDateTime(task.schedule.dueAt)}）` : ""}`);
   } else if (task.scheduleTemplateId) {
     const childWaitNote =
@@ -2622,7 +2626,12 @@ export async function inspectTaskContext(
   parts.push(`## 任务 ${task.id} 完整只读视图\n${meta.join(" | ")}\n**原任务目标**：${safeText(task.text, 1000, redact)}`);
 
   if (task.artifactReviews?.length) parts.push(redactText(annotationContext(task, task.artifactReviews, 3000), redact));
-  if (isTemplate) {
+  if (isTemplate && task.rsi?.kind==="plan") {
+    const note=task.rsi.journal?.at(-1);
+    parts.push("### 巡查记录（只反映发现与派单）\n"+
+      (note ? oneLine(note.observation,400,redact) : "尚无巡查结论")+
+      (templateStats?.activeRunId ? "\n正在巡查："+templateStats.activeRunId : ""));
+  } else if (isTemplate) {
     const infoLines: string[] = [];
     if (task.schedule?.request) infoLines.push(`定时规则：${oneLine(task.schedule.request, 200, redact)}`);
     if (task.schedule?.dueAt && !["done", "failed", "stopped", "cancelled", "sealed"].includes(task.status)) {

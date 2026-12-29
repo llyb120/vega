@@ -154,7 +154,7 @@ const PRE_PLAN_GIT_SUBCMDS = new Set([
   "remote", "ls-remote", "ls-files", "ls-tree", "cat-file", "merge-base",
   "grep", "diff", "describe",
 ]);
-const SCRIPT_EXEC_RE = /(?:^|[\s/&;|])(?:python(?:3|3\.\d+)?|node|ruby|perl|powershell|pwsh|sh|bash)(?:\.exe)?\s/i;
+const VERSION_TOOLS = new Set(["git","node","npm","yarn","pnpm","bun","python","python3","go","java","javac","cargo","rustc","tsc","curl","wget","docker","dotnet","cmake"]);
 const SHELL_REDIRECT_RE = /(?:^|[^0-9])>>?(?!\s*\/dev\/null\b)/;
 const TEMP_ENV_PREFIX_RE = /^\$(?:\{(?:TMPDIR|TMP|TEMP)\}|(?:TMPDIR|TMP|TEMP))(?:(?=[\\/])|$)/;
 const PRE_PLAN_CWD_SENTINEL = "/__preplan_cwd__";
@@ -412,7 +412,9 @@ export function isDirectoryProbe(command: string, windows: boolean): boolean {
 function isPrePlanAllowedBash(command: string, windows: boolean): boolean {
   if (!command.trim()) return false;
   if (projectCommand({ id: "", name: "bash", arguments: { command } })) return false;
-  if (SCRIPT_EXEC_RE.test(command)) return false;
+  // Decide from each parsed invocation. A version probe is not a script,
+  // and "git" or "node" in a quoted search expression is not an executable.
+  if (/[\x60]|\$\(/.test(command)) return false;
   if (SHELL_REDIRECT_RE.test(command)) return false;
   const segments = parseShellSegmentsForWriteCheck(command, { windows });
   if (!segments?.length) return false;
@@ -423,6 +425,8 @@ function isPrePlanAllowedBash(command: string, windows: boolean): boolean {
     while (i < rawSeg.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawSeg[i])) i++;
     const seg = rawSeg.slice(i);
     if (!seg.length) return true;
+    // Unwrap only a literal timeout around a Git preparation command.
+    if (!windows && seg[0]==="timeout" && /^\d+[smhd]?$/.test(seg[1]) && seg[2]==="git") seg.splice(0,2);
     const exec = (seg[0] || "").split(/[\\/]/).at(-1)?.toLowerCase().replace(/\.exe$/, "") || "";
     if (exec === "cd" || exec === "set-location" || exec === "sl") {
       const target = seg.slice(1).find((t) => t !== "--" && !t.startsWith("-"));
@@ -433,6 +437,17 @@ function isPrePlanAllowedBash(command: string, windows: boolean): boolean {
       curDir = "";
       return true;
     }
+    const args=seg.slice(1);
+    if (VERSION_TOOLS.has(exec) && args.length===1 &&
+        (args[0]==="--version" || ["node","npm","pnpm","yarn"].includes(exec) && args[0]==="-v"
+         || ["python","python3"].includes(exec) && args[0]==="-V"
+         || ["go","docker","git"].includes(exec) && args[0]==="version")) return true;
+    if (exec==="exit") return !args.length || args.length===1 && /^\d+$/.test(args[0]);
+    if (exec==="env") return args.every(a=>["-0","--null"].includes(a));
+    if (exec==="command") return ["-v","-V"].includes(args[0]);
+    if (exec==="find") return !args.some(a=>/^-(?:delete|exec(?:dir)?|ok(?:dir)?|fprint0?|fprintf|fls)$/.test(a));
+    if (exec==="ss" || exec==="netstat") return args.every(a=>/^-[ltnpuar46]+$/.test(a));
+    if (exec==="ps") return args.every(a=>/^-?[auxefA]+$/.test(a));
     if (PRE_PLAN_SAFE_CMDS.has(exec)) return true;
     if (exec === "sort") return isPrePlanAllowedSort(seg.slice(1));
     if (exec === "curl") return isPrePlanAllowedCurl(seg.slice(1), curDir);
@@ -448,6 +463,9 @@ function isPrePlanAllowedBash(command: string, windows: boolean): boolean {
         break;
       }
       const sub = (seg[j] || "").toLowerCase();
+      if (sub==="remote") return !seg[j+1] || ["-v","--verbose","get-url","show"].includes(seg[j+1]);
+      if (sub==="submodule") return !seg[j+1] || ["status","summary","init","update"].includes(seg[j+1]) && !seg.includes("--remote");
+      if (seg.some(a=>/^--output(?:=|$)/.test(a))) return false;
       if (PRE_PLAN_GIT_SUBCMDS.has(sub)) return true;
       if (sub === "branch") {
         const rest = seg.slice(j + 1);
@@ -455,7 +473,8 @@ function isPrePlanAllowedBash(command: string, windows: boolean): boolean {
       }
       if (sub === "config") {
         const rest = seg.slice(j + 1);
-        return rest.some((t) => /^-(?:l|-list|-get|-get-all)$/i.test(t));
+        return rest.some(t=>["--list","-l","--get","--get-all","--get-regexp","--get-urlmatch"].includes(t)) &&
+          !rest.some(t=>/^(?:--(?:add|unset(?:-all)?|replace-all|rename-section|remove-section|edit)|-e)$/.test(t));
       }
       if (sub === "worktree") {
         const rest = seg.slice(j + 1);
@@ -1113,12 +1132,15 @@ export class CodingAdviserGate {
       typeof c.arguments.path === "string" && this.sourcePath(c.arguments.path);
     const projectWrite = calls.some(c => sourceMutation(c) &&
       /(?:^|[\\/])(?:src|lib|server|crates|packages)[\\/]/i.test(c.arguments.path));
+    const windows = this.root.localPlatform === "windows" || /^[A-Za-z]:[\\/]/.test(this.root.cwd || "");
     const coding = known === "coding" || mark === "coding" || explicitCode || projectWrite ||
       (task.rsi?.kind==="work" && calls.some(c=>c.name==="rsi_watch")) ||
       calls.some(projectCommand) || (!known && !mark && calls.some(sourceMutation));
     const hasConsult = calls.some(c => c.name === "consult");
     if (!coding && !known && !mark && calls.some(c => c.name === "bash" &&
-        (!isReadOnlyShellProbe(String(c.arguments.command || "")) ||
+        !(this.root.codingDesignV2 && isPrePlanAllowedCall(c,windows) &&
+          (isReadOnlyShellProbe(String(c.arguments.command||""),{windows}) || /\bgit\s+config\b[^;\n]*--get-(?:regexp|urlmatch)\b/.test(c.arguments.command))) &&
+        (!isReadOnlyShellProbe(String(c.arguments.command || ""),{windows}) ||
          /(?:^|[\s/&;|])(?:python(?:3)?|node|ruby|perl|powershell|pwsh|sh|bash)(?:\.exe)?\s/i.test(String(c.arguments.command || ""))) ||
         c.name === "mcp"))
       return blocked("task_kind_needed", "未执行本批。请按用户最终目标在原调用标注 _workKind=coding 或 general，不要另建任务。");
@@ -1132,7 +1154,6 @@ export class CodingAdviserGate {
     const publishesCodePlan = this.root.codingDesignV2 && !hasConsult && needPlanCheck
       ? await batchPublishesCodePlan(calls, task, coding, async () => (await modelHistoryRows(this.store, this.root.id)).rows, this.sourcePath)
       : false;
-    const windows = this.root.localPlatform === "windows" || /^[A-Za-z]:[\\/]/.test(this.root.cwd || "");
     // Only the dispatcher can preserve per-call receipts and dependencies.
     // Fetch independent context before spending a planner turn on this batch.
     if (coding && this.root.codingDesignV2 && !hasPlan && calls.length > 1 && splitRecon &&
@@ -1190,6 +1211,16 @@ export class CodingAdviserGate {
       if (calls.every(c => isUiPolishCall(c) || (this.root.codingDesignV2 && isPrePlanAllowedCall(c, windows)))) return;
       if (this.root.codingDesignV2 && workPending)
         return blocked("coding_plan_pending", "本批尚未执行。还有未交回的专家或后台命令（如仓库克隆、附件准备）；请先等待实际回执就位后再规划和实施。");
+      if (this.root.codingDesignV2 && task.rsi?.kind==="work" &&
+          calls.every(c=>isPrePlanAllowedCall(c,windows) || c.name==="bash" && typeof c.arguments.command==="string" &&
+            /\bcurl\b[^\n]*\s(?:-x|--proxy)\s+[^\n]*(?:127\.0\.0\.1|localhost):/i.test(c.arguments.command))) {
+        return blocked("coding_recon_command","本批未执行。先用 workspace_probe 查看 GitHub 中继与 Git 代理是否已配置；不要循环猜测本机代理端口。");
+      }
+      if (this.root.codingDesignV2 && calls.every(c=>c.name==="bash" && typeof c.arguments.command==="string" &&
+          !projectCommand(c) && /\bgit\s+(?:ls-remote|fetch)\b/.test(c.arguments.command) &&
+          !isPrePlanAllowedCall(c,windows))) {
+        return blocked("coding_recon_command","本批未执行。请把 Git 查询或 fetch 单独调用，直接读取命令回执，超时通过 bash 的 timeout 参数指定，不要重定向到文件。");
+      }
       // Diagnose an unsupported clone *without* splitting, executing or
       // treating any part of the original shell as a safe preparation call.
       if (this.root.codingDesignV2 && calls.every(c => c.name === "bash" && typeof c.arguments.command === "string" &&
