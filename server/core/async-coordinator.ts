@@ -13,7 +13,8 @@ import { buildCoverageSummary } from "./coverage";
 import { COMPLETION_ASSOCIATION_GUIDE } from "./coverage-submission";
 import { loadTaskBrief } from "./phase-context";
 import { stepReviews } from "./artifact-annotations";
-import { hasPendingBash, waitBashReady } from "./bash-jobs";
+import { backgroundBashActivity, hasPendingBash, waitBashReady } from "./bash-jobs";
+import type { BackgroundResult } from "./background-result";
 import { AbortableSlotQueue } from "./slot-queue";
 import type { AgentPhase, Call, Message, Session, Store } from "./store";
 import type { Outcome } from "./tools";
@@ -143,6 +144,7 @@ export class AsyncCoordinator {
     private browserAdmission?: (call: Call, signal: AbortSignal) => Promise<(() => void) | undefined>,
     private browserCooldown?: () => number,
     private taskSeat?:TabTaskSeat,
+    private onBashProgress?: (handle: BackgroundResult, text: string) => Promise<void>,
   ) {
     this.pool = new AbortableSlotQueue(concurrency);
   }
@@ -515,10 +517,20 @@ export class AsyncCoordinator {
     // One idle wait per parent. Watch the same bash events as settleBackground,
     // without consuming results or leaving a remote poller after another event wins.
     const watch = new AbortController();
+    let publish: (() => Promise<void>) | undefined;
     try {
-      await new Promise<void>(resolve => {
-        this.wake = state.wakeBackground = resolve;
-        if (hasPendingBash(this.session.id)) void waitBashReady(this.session.id, watch.signal).then(resolve);
+      publish = await new Promise<(() => Promise<void>) | undefined>((resolve, reject) => {
+        this.wake = state.wakeBackground = () => resolve(undefined);
+        if (hasPendingBash(this.session.id)) {
+          const activity = this.onBashProgress && backgroundBashActivity(this.session.id, true);
+          if (activity) void activity.wait(watch.signal).then(text => {
+            // Winning progress belongs to the same parent; terminal delivery stays
+            // with the usual durable drain. Losing observers must not acknowledge.
+            resolve(text !== undefined && activity.isProgress?.() && !watch.signal.aborted
+              ? () => this.onBashProgress!(activity, text) : undefined);
+          }, reject);
+          else void waitBashReady(this.session.id, watch.signal).then(() => resolve(undefined), reject);
+        }
         this.parentPassive=true;this.considerParentLoan();
         signal.addEventListener("abort", this.wake, { once: true });
       });
@@ -529,6 +541,7 @@ export class AsyncCoordinator {
       this.wake = undefined;this.parentPassive=false;
       if(!signal.aborted)await this.takeParent(signal);
     }
+    if (publish && !signal.aborted && !state.steer.length) await publish();
   }
 
   async flush(store: Store, emit: (message: Message, outcome: Outcome) => void) {

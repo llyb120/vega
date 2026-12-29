@@ -9538,6 +9538,7 @@ export class Employee {
                 const msg = await this.store.append(marker.session, {
                   role: "user", text: deliveredText, ...(live.wait.backgroundReceipt && { backgroundReceipt: true }),
                   ...(live.wait.outcomes && { backgroundJobs:live.wait.outcomes() }),
+                  ...(live.wait.isProgress?.() && { backgroundProgress: true }),
                 });
                 marker.ready = true;
                 target.status = "queued";
@@ -12116,6 +12117,7 @@ export class Employee {
               const message = await this.store.append(marker.session, {
                 role: "user", text: deliveredText, ...(live.wait.backgroundReceipt && { backgroundReceipt: true }),
                   ...(live.wait.outcomes && { backgroundJobs:live.wait.outcomes() }),
+                  ...(live.wait.isProgress?.() && { backgroundProgress: true }),
               });
               marker.ready = true;
               task.status = (task.nextCheckAt || 0) > now ? "deferred" : "queued";

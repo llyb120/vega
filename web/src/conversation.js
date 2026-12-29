@@ -35,6 +35,7 @@ export function executionMessage(message, historical = false) {
     } catch { /* Older errors may be plain text. */ }
   }
   if (!isBackgroundReceipt(message, historical)) return message;
+  if (message.backgroundProgress) return { ...message, role: "tool", name: "后台执行进展", backgroundReceipt: true, error: false };
   const failed = /^(?:\[后台任务 \d+ (?:执行失败|未能取回结果)|未能取回后台结果|未能取回结果；)/m.test(message.text);
   return { ...message, role: "tool", name: "后台执行结果", backgroundReceipt: true, error: message.error || failed };
 }

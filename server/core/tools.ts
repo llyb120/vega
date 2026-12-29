@@ -439,6 +439,7 @@ import {
   bashYieldSecs,
   appendBashOutput,
   backgroundBashMessage,
+  captureBashPeek,
   backgroundBashResult,
   bashJob,
   bashOutputTail,
@@ -463,6 +464,8 @@ const taskNotRunningOutcome = (status?: string): Outcome => ({
 });
 
 export type Outcome = {
+  /** Runtime-only cursor for an actual, unchanged-checkable bash observation. */
+  bashPeek?: import("./bash-jobs").BashPeek;
   vegaControl?: Message["vegaControl"];
   topicTaskId?: string;
   /** Ephemeral host metadata; never serialized, inferred from value, or passed by callers. */
@@ -2843,7 +2846,8 @@ export class Tools {
         result.status === "running"
           ? { running: true, jobId: result.jobId, output: result.text }
           : { jobId: result.jobId, output: result.text, exitCode: result.exitCode };
-      return { value, text: formatBashText(value), error: result.status === "finished" && !!result.error };
+      return { value, text: formatBashText(value), error: result.status === "finished" && !!result.error,
+        ...(result.status === "running" && result.peek && { bashPeek: result.peek }) };
     }
     let compressArgs: Obj | undefined;
     if (call.name === "compress") {
@@ -6001,6 +6005,7 @@ export async function shell(
   void closed;
   const message = backgroundBashMessage(job.id, timeout, detach, bashOutputTail(job, 4000), background && !detach);
   return {
+    ...(job.waitable && {bashPeek:captureBashPeek(job)}),
     value: {
       jobId: job.id,
       running: true,

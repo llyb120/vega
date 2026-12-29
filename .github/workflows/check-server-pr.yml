@@ -59,6 +59,11 @@ jobs:
           node --import tsx --test --test-timeout=30000 tests/read-crop-recovery.test.ts
           node --import tsx --test --test-timeout=30000 tests/xlsx-read.test.ts
           node --import tsx --test --test-timeout=30000 tests/headless-downloads.test.ts
+      - name: Real background shell receipts, host waiting and foreground replies
+        run: >-
+          node --import tsx --test --test-concurrency=1 --test-timeout=120000
+          tests/bash-peek-observer.test.ts
+          tests/bash-observation-http.test.ts
       - name: Task engine, coding advisers, and delivery regressions
         run: >-
           node --import tsx --test --test-timeout=30000

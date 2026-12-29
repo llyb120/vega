@@ -1392,6 +1392,12 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
         }
       }
 
+      // An actual host observer (not the model or command output) takes over
+      // unchanged peeks. Do not trip the stall circuit while it waits for an event.
+      if (calls.every(c => c.name === "bash_poll") && outcomes.some(o => "background" in o && o.background)) {
+        consecutiveBashPollOnly = 0;
+        return null;
+      }
       const isRunningBashPollOnly = calls.every((c, i) => {
         if (c.name !== "bash_poll" || c.arguments?.kill === true) return false;
         const v = outcomes[i]?.value;

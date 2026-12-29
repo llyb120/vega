@@ -65,7 +65,7 @@ import { UiSnapshotManager } from "./ui-snapshot-sandbox";
 import { buildCoverageSummary } from "./coverage";
 import { BrowserCheckPool, type BrowserChecks, openPhaseCoverage, type PhaseCoverage, buildPhaseContextBrief, formatHotDeliveryContext, phaseRootId, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND, type TaskBriefPhaseBudgetStats } from "./phase-context";
 import { isMutatingGitCommand, isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
-import { SERVER_BOOT_ID, bashYieldSecs, backgroundBashBatchResult, backgroundBashResult, bashExecutionSessions, bashJob, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasActiveRemoteJobsForClient, hasPendingBash, pendingBash, pendingBashAll, setBashSessionActiveCheck, finishedBashBatch, waitBashReady, successfulBashDependency } from "./bash-jobs";
+import { acknowledgeBashPeek, BashPeekWait, SERVER_BOOT_ID, bashYieldSecs, backgroundBashActivity, backgroundBashBatchResult, backgroundBashResult, bashExecutionSessions, bashJob, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasActiveRemoteJobsForClient, hasPendingBash, pendingBash, pendingBashAll, setBashSessionActiveCheck, finishedBashBatch, waitBashReady, successfulBashDependency } from "./bash-jobs";
 import { BACKGROUND_ADAPTIVE_GRACE_MS, BACKGROUND_GRACE_MS, backgroundResultText, raceBackgroundResults, type BackgroundResult, type TaskSuspension } from "./background-result";
 import { EventEmitter } from "node:events";
 import { rm, stat } from "node:fs/promises";
@@ -3185,7 +3185,11 @@ export class Engine {
           (call, signal) => this.admitBrowser(session!, slots, call, signal),
           () => this.browserCooldownMs(session!),
           scheduled && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1" && !session.localBrowser && session.employeeId && this.browsers.tabPool
-            ? (await this.employeeFor(session)).tabTaskSeat(session.taskId,session.id,()=>!bashRunning(key)&&!hasPendingBash(key)) : undefined);
+            ? (await this.employeeFor(session)).tabTaskSeat(session.taskId,session.id,()=>!bashRunning(key)&&!hasPendingBash(key)) : undefined,
+          async (handle, text) => {
+            // If a real exit won the race, leave progress unacknowledged and let the normal terminal drain run first.
+            if (!finishedBashBatch(key)) await this.persistBackgroundResult(session!, handle, text, emit);
+          });
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
         const recovery=scheduled && process.env.VEGA_RUNTIME_TAB_ADMISSION==="1" && this.browsers?.tabPool && !session.localBrowser;
         if(await coordinator.restore(this.store,recovery?s=>this.queuedStageTab(s):undefined)){
@@ -3393,6 +3397,7 @@ export class Engine {
             : null;
       const sliceStartedAt = Date.now();
       let sliceTurns = 0;
+      const bashPeeks = new BashPeekWait();
       let lastSystemStr: string | undefined, lastSystemTokens = 0;
       let lastModelRef: Model | undefined, lastModelKey = "";
       let matched: Task[] = [];
@@ -4858,10 +4863,10 @@ export class Engine {
           if (state.steer.length) continue;
           if (settled) {
             const lastDelivered = await this.store.lastMessage(key, "user");
-            const isBgBash = Boolean(lastDelivered?.text?.startsWith("[后台命令交付]") || lastDelivered?.text?.includes("[后台任务 ") || lastDelivered?.text?.startsWith("[后台结果]"));
+            const isBgBash = !lastDelivered?.backgroundProgress && Boolean(lastDelivered?.text?.startsWith("[后台命令交付]") || lastDelivered?.text?.includes("[后台任务 ") || lastDelivered?.text?.startsWith("[后台结果]"));
             if (isBgBash) workspaceDirty = true;
             if ((session.phaseRole === "code_agent" || session.phaseRole === "ui_polish_agent") && !forceWrapUpReason) {
-              const bgOom = (lastDelivered?.text?.startsWith("[后台命令交付]") || lastDelivered?.text?.startsWith("[后台结果]")) ? detectOomInText(lastDelivered.text) : null;
+              const bgOom = !lastDelivered?.backgroundProgress && (lastDelivered?.text?.startsWith("[后台命令交付]") || lastDelivered?.text?.startsWith("[后台结果]")) ? detectOomInText(lastDelivered.text) : null;
               if (bgOom) recordCodeOom(bgOom);
             }
             continue;
@@ -5111,7 +5116,7 @@ export class Engine {
             }
             if (phaseMeta.has(i)) return;
             settled.add(i);
-            const { secret, background, diagnostics, vegaControl: _control, awaitCoordinator: _awaitCoordinator, ...publicResult } = outcome;
+            const { secret, background, bashPeek: _peek, diagnostics, vegaControl: _control, awaitCoordinator: _awaitCoordinator, ...publicResult } = outcome;
             emit("tool_end", { call: calls[i], outcome: publicResult });
           }, runPhase, worker, abortPhases, guardTaskHistory, deferredByPlan, async (i, outcome) => {
             // Only public read-only observations may outlive the wire turn.
@@ -5167,6 +5172,16 @@ export class Engine {
         const {stop, citationBoundarySeq} = await this.appendOutcomes(key, calls, outcomes, emit, redact, settled, phaseMeta, session,
           { generation: historyGeneration }, !!citationFrame && lastCitationFrame!==citationFrame &&
             !codingGate?.isCurrentCodingTask(assigned));
+        for (const [i,c] of calls.entries()) {
+          const p=outcomes[i]?.bashPeek;
+          if (p && !outcomes[i].error && (c.name==="bash" || c.name==="bash_poll")) acknowledgeBashPeek(key,p);
+        }
+        // The tool reply is already committed. Only consecutive unchanged instant
+        // peeks by this execution session qualify; unrelated work stays schedulable.
+        const peekWait = bashPeeks.observe(key, !stop && !forceWrapUpReason && !coordinator?.busy && !state.steer.length &&
+          (scheduled || session.phaseRole) ? calls.map((c, i) =>
+          c.name === "bash_poll" && !outcomes[i]?.error ? outcomes[i]?.bashPeek : undefined) : []);
+        if (peekWait) outcomes[0].background = peekWait;
         if(tools.dmRoutes)await this.store.transaction(()=>closeRoute(this.store,key,savedReply.seq!));
         if (!await tools.context.retirementUnchanged(historyGeneration)) {
           if (await refreshDm()) continue;
@@ -5488,8 +5503,8 @@ export class Engine {
           return;
         }
         const bgOutcome = outcomes.find((o) => o?.background);
-        if (scheduled && !stop && bgOutcome?.background && !state.steer.length) {
-          const settled = await this.waitForBackground(session, bgOutcome.background, emit, redact, control, state, worker);
+        if ((scheduled || peekWait) && !stop && bgOutcome?.background && !state.steer.length) {
+          const settled = await this.waitForBackground(session, bgOutcome.background, emit, redact, control, state, worker, scheduled);
           if (typeof settled === "object") return suspension = settled;
           if (!bashRunning(key)) deferredTransientRelease = false;
         }
@@ -6779,7 +6794,7 @@ export class Engine {
     await this.store.append(key, row);
     const context = this.active.get(key)?.context;
     if (context) this.budget(key, context, emit);
-    const { secret, background, diagnostics, vegaControl: _control, awaitCoordinator: _awaitCoordinator, ...publicResult } = o;
+    const { secret, background, bashPeek: _peek, diagnostics, vegaControl: _control, awaitCoordinator: _awaitCoordinator, ...publicResult } = o;
     if (event) emit("tool_end", { call, outcome: publicResult });
   }
   private async appendOutcomes(
@@ -6816,7 +6831,7 @@ export class Engine {
     for (const [i, o] of outcomes.entries()) {
       stop ||= !!o.stop;
       if (!settled.has(i)) {
-        const { secret, background, diagnostics, vegaControl: _control, awaitCoordinator: _awaitCoordinator, ...publicResult } = o;
+        const { secret, background, bashPeek: _peek, diagnostics, vegaControl: _control, awaitCoordinator: _awaitCoordinator, ...publicResult } = o;
         emit("tool_end", { call: calls[i], outcome: publicResult });
       }
     }
@@ -6848,7 +6863,9 @@ export class Engine {
   private collectBackgroundHandle(sessionId: string, batchReady = false): BackgroundResult | undefined {
     const handles: BackgroundResult[] = [];
     for (const source of this.backgroundResults) {
-      const handle = source === backgroundBashResult && batchReady ? backgroundBashBatchResult(sessionId) : source(sessionId);
+      const handle = source === backgroundBashResult
+        ? backgroundBashActivity(sessionId,true) ?? (batchReady ? backgroundBashBatchResult(sessionId) : source(sessionId))
+        : source(sessionId);
       if (!handle) continue;
       if (source === backgroundBashResult && handle.oldestStartedAt === undefined) {
         let oldest: number | undefined;
@@ -6900,7 +6917,7 @@ export class Engine {
     return text;
   }
 
-  private async waitForBackground(session: Session, handle: BackgroundResult, emit: Emit, redact: Redactor, control: AbortController, state: Pick<TurnState, "steer" | "wakeBackground">, worker?: Employee): Promise<boolean | TaskSuspension> {
+  private async waitForBackground(session: Session, handle: BackgroundResult, emit: Emit, redact: Redactor, control: AbortController, state: Pick<TurnState, "steer" | "wakeBackground">, worker?: Employee, allowSuspend = true): Promise<boolean | TaskSuspension> {
     const watcher = new AbortController(), signal = AbortSignal.any([control.signal, watcher.signal]);
     const result = Promise.resolve().then(() => handle.wait(signal)).then(
       text => text === undefined ? undefined : redact.text(text),
@@ -6930,8 +6947,8 @@ export class Engine {
     };
     // Scoped contention-aware event sleep: while idle, stay in memory with zero teardown/resume overhead;
     // yield the slot only when another runnable task actually contends for this employee's or global slots.
-    const unsubContention = this.employee.onSlotContention(() => armGrace(), session.employeeId);
-    if (this.employee.hasSlotContentionFor(session.employeeId)) armGrace();
+    const unsubContention = allowSuspend ? this.employee.onSlotContention(() => armGrace(), session.employeeId) : () => {};
+    if (allowSuspend && this.employee.hasSlotContentionFor(session.employeeId)) armGrace();
     state.wakeBackground = wake;
     control.signal.addEventListener("abort", wake, { once: true });
     if (control.signal.aborted || state.steer.length) wake();
@@ -6948,7 +6965,8 @@ export class Engine {
       if (!state.steer.length) {
         return {
           kind: "background",
-          ...(session.asyncCoordinator && { backgroundReceipt: true }),
+          ...((session.asyncCoordinator || handle.isProgress) && { backgroundReceipt: true }),
+          ...(handle.isProgress && { isProgress: handle.isProgress }),
           result,
           cancel: () => watcher.abort(),
           acknowledge: () => handle.acknowledge?.(),
@@ -6967,20 +6985,26 @@ export class Engine {
       await this.releaseTransientWorkspaceIfIdle(session, worker);
       return false;
     }
-    const deliveredText = handle.format ? handle.format(current) : backgroundResultText(current);
+    await this.persistBackgroundResult(session, handle, current, emit);
+    await this.releaseTransientWorkspaceIfIdle(session, worker);
+    return true;
+  }
+
+  private async persistBackgroundResult(session: Session, handle: BackgroundResult, text: string, emit: Emit) {
+    const deliveredText = handle.format ? handle.format(text) : backgroundResultText(text);
+    const progress=handle.isProgress?.()===true;
     const message = await this.store.append(session.id, {
-      role: "user", text: deliveredText, ...(session.asyncCoordinator && { backgroundReceipt: true }),
+      role: "user", text: deliveredText, ...((session.asyncCoordinator || handle.isProgress) && { backgroundReceipt: true }),
+      ...(progress && { backgroundProgress: true }),
       ...((hasCodingDesign(session) || session.rsiWork) && handle.outcomes && { backgroundJobs:handle.outcomes() }),
     });
     this.store.afterCommit(() => {
       handle.acknowledge?.();
-      if (!session.phaseRole && /\[后台任务 \d+\b/.test(deliveredText)) {
+      if (!session.phaseRole && !progress && /\[后台任务 \d+\b/.test(deliveredText)) {
         this.checkBackgroundBashGitConflict(session.id, deliveredText);
       }
       emit("message_end", message);
     });
-    await this.releaseTransientWorkspaceIfIdle(session, worker);
-    return true;
   }
 
   async settleBackground(session: Session, emit: Emit, redact: Redactor, control: AbortController, state: Pick<TurnState, "steer" | "wakeBackground">, scheduled = false, worker?: Employee): Promise<boolean | TaskSuspension> {
@@ -7002,6 +7026,12 @@ export class Engine {
       if (handle) return this.waitForBackground(session, handle, emit, redact, control, state, worker);
       await this.releaseTransientWorkspaceIfIdle(session, worker);
       return false;
+    }
+    // An execution phase has its own session but borrows its caller's slot;
+    // it can receive progress without suspending a slot it does not own.
+    if (session.phaseRole) {
+      const activity=backgroundBashActivity(session.id,true);
+      if (activity) return this.waitForBackground(session,activity,emit,redact,control,state,worker,false);
     }
     // Non-scheduled sessions: wait in memory with instant <10ms steer wakeup (no silent-return spin).
     if (!hasPendingBash(session.id)) {

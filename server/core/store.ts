@@ -336,6 +336,8 @@ export type Message = {
   phaseReturned?: boolean;
   /** Host delivery, kept in the model history but never treated as a new request. */
   backgroundReceipt?: boolean;
+  /** Host event about live output, not a command completion. */
+  backgroundProgress?: boolean;
   /** Host-owned job outcomes, never parsed from command stdout. */
   backgroundJobs?: import("./background-result").JobOutcome[];
   /** Structured process metadata from the tool's return value (stdout cannot forge it). */
