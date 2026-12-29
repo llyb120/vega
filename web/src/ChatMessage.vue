@@ -80,7 +80,6 @@ const props = defineProps({
   mentionAuthor: Boolean,
   selfTint: Object,
   moodWeather: String,
-  visibleBubbleCount: { type: Number, default: 0 },
 });
 const emit = defineEmits(["quote", "jump", "task", "retry", "remember", "author", "mention", "refill", "quick-action"]);
 const naturalChoiceBusy=ref(false),naturalChoiceDone=ref(false),naturalChoiceError=ref("");
@@ -421,17 +420,6 @@ const bubbleSegments = computed(() => {
   }
   const clean = m.bubbleParts.map((part) => String(part || "").trim()).filter(Boolean);
   return clean.length >= 2 ? clean : null;
-});
-const shownBubbleSegments = computed(() => {
-  const all = bubbleSegments.value;
-  if (!all) return null;
-  const limit = props.visibleBubbleCount > 0 ? Math.min(all.length, props.visibleBubbleCount) : all.length;
-  return all.slice(0, limit);
-});
-const allBubblesShown = computed(() => {
-  const all = bubbleSegments.value;
-  if (!all || !shownBubbleSegments.value) return true;
-  return shownBubbleSegments.value.length >= all.length;
 });
 function segmentPosClass(idx, total) {
   if (total <= 1) return "";
@@ -995,12 +983,12 @@ onBeforeUnmount(() => {
           <span class="ref-title">{{ taskDisplayTitle(resolvedTaskMap.get(ref.id) || ref) || ref.id }}</span>
         </button>
       </div>
-      <template v-if="shownBubbleSegments">
+      <template v-if="bubbleSegments">
         <div
-          v-for="(segment, segIdx) in shownBubbleSegments"
+          v-for="(segment, segIdx) in bubbleSegments"
           :key="segIdx"
           class="chat-bubble chat-bubble-segment"
-          :class="[{ 'has-topic': segIdx === 0 && !!topicContext?.color }, segmentPosClass(segIdx, shownBubbleSegments.length)]"
+          :class="[{ 'has-topic': segIdx === 0 && !!topicContext?.color }, segmentPosClass(segIdx, bubbleSegments.length)]"
           :style="segIdx === 0 ? bubbleStyle : undefined"
         >
           <button v-if="segIdx === 0 && showTopicHeader" type="button" class="chat-topic-header" :class="{ 'chat-task-link': promotedTopicTask }" :data-task-id="promotedTopicTask ? topicContext.id : undefined" :disabled="taskLinkUnavailable(topicStatus)" :title="topicContext.title || topicTitle" :aria-label="(topicDeleted ? '任务已删除：' : topicStatus === 'unavailable' ? '任务状态待确认：' : '查看任务话题：') + topicTitle" @click="emit('task', topicContext.id)">
@@ -1010,9 +998,6 @@ onBeforeUnmount(() => {
             <Icon v-if="!taskLinkUnavailable(topicStatus)" name="right" :size="13" />
           </button>
           <MessageText :text="segment" :archive-base="archiveBase" />
-        </div>
-        <div v-if="!allBubblesShown" class="chat-bubble seg-typing" aria-hidden="true">
-          <span class="seg-typing-dots"><i></i><i></i><i></i></span>
         </div>
       </template>
       <div v-else class="chat-bubble" :class="{ failed: message.error, tinted: !!tint, 'has-topic': !!topicContext?.color && !message.error }" :style="bubbleStyle" :role="message.error ? 'alert' : undefined">
@@ -1144,7 +1129,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-      <img v-if="sticker && currentVersionVisible && allBubblesShown" :key="stickerIdentity + sticker.src" :data-sticker-message="stickerIdentity" class="chat-sticker" :src="sticker.src" :alt="sticker.alt" width="112" height="112"
+      <img v-if="sticker && currentVersionVisible" :key="stickerIdentity + sticker.src" :data-sticker-message="stickerIdentity" class="chat-sticker" :src="sticker.src" :alt="sticker.alt" width="112" height="112"
         loading="lazy" decoding="async" @error="onStickerError" />
       <StepOutput v-if="!hideStepOutput && stepOutput && !showStepLink" :output="stepOutput" :readonly="!!archiveRow" :archive-base="archiveBase" :employee-id="employeeId" :task-id="linkedTaskId" :group-id="groupId || linkedTask?.group?.groupId" :initially-open="!!loadedStep" />
       <p v-if="!hideStepOutput && stepError" class="chat-step-error" role="alert">{{ stepError }}</p>
@@ -1247,13 +1232,7 @@ onBeforeUnmount(() => {
 .chat-bubble-segment.seg-first { border-radius: 4px 14px 14px 4px; }
 .chat-bubble-segment.seg-middle { border-radius: 4px 14px 14px 4px; }
 .chat-bubble-segment.seg-last { border-radius: 4px 14px 14px 14px; }
-.seg-typing { padding: 7px 11px; border-radius: 4px 14px 14px 14px; }
-.seg-typing-dots { display: flex; align-items: center; gap: 4px; height: 19px; }
-.seg-typing-dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--muted); animation: seg-typing 1.1s ease-in-out infinite; }
-.seg-typing-dots i:nth-child(2) { animation-delay: .15s; }
-.seg-typing-dots i:nth-child(3) { animation-delay: .3s; }
-@keyframes seg-typing { 0%, 60%, 100% { opacity: .3; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-2px); } }
-@media (prefers-reduced-motion: reduce) { .chat-bubble-segment { animation: none; } .seg-typing-dots i { animation: none; opacity: .7; } }
+@media (prefers-reduced-motion: reduce) { .chat-bubble-segment { animation: none; } }
 .chat-bubble.has-topic { border-radius: 6px 14px 14px 6px; box-shadow: inset 3px 0 var(--topic-color); }
 /* Stacked bubbles use explicit groupPos classes (pos-first/pos-middle/pos-last) to avoid expensive :has() sibling invalidation. */
 .chat-message.continued:not(.pos-first):not(.pos-middle):not(.pos-last):not(.pos-single) .chat-bubble { border-radius: 2px 6px 14px 14px; }

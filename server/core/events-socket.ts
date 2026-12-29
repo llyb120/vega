@@ -225,14 +225,12 @@ export class EventsSocket {
       },
       // Permission checks may read the database; one chain per socket keeps events in order.
       ordered = (fn: () => unknown) => { tail = tail.then(fn).catch(() => {}); },
-      deliver = (entry: Entry, live?: ReturnType<typeof liveRow>, realtime = false) => ordered(async () => {
+      deliver = (entry: Entry, live?: ReturnType<typeof liveRow>) => ordered(async () => {
         if (!this.sessions.has(socket.id)) return;
         const data = STREAM.has(entry.value.type);
-        // A focused DM receives only live answer text, never reasoning, tool details
-        // or replayed fragments. The normal session permission check still applies.
-        const preview = realtime && entry.value.type === "text_delta" && !entry.value.taskId &&
-          typeof entry.value.data === "string" && chat === "s:" + entry.value.session;
-        if (data && !preview && !subscribed.has(entry.value.session)) return;
+        // Focused chat gets committed rows only. Token streams stay exclusive
+        // to explicit execution-session subscriptions (including replay).
+        if (data && !subscribed.has(entry.value.session)) return;
         if (!(await permitted(entry.value))) return;
         const buffered = socket.buffered;
         if (buffered > HARD_BUFFER) return close(4408, "网络拥堵，实时连接已重置");
@@ -249,11 +247,6 @@ export class EventsSocket {
           frame = (entry.frameUser ??= payload === entry.value
             ? (entry.frameAdmin ??= sseFrame(entry.value))
             : sseFrame(payload));
-        }
-        if (preview) {
-          if (chat !== "s:" + entry.value.session) return;
-          payload = { ...payload, chatPreview: true };
-          frame = sseFrame(payload);
         }
         // A group notification targets a user, but its content still needs a fresh session check.
         if (live && chat === live.key && buffered < SOFT_BUFFER) {
@@ -365,7 +358,7 @@ export class EventsSocket {
     let drop = 0;
     while (drop < this.log.length && (this.log.length - drop > this.options.replayEvents || this.log[drop].at < horizon)) drop++;
     if (drop) this.log.splice(0, drop);
-    for (const session of [...this.sessions.values()]) session.deliver(entry, live, true);
+    for (const session of [...this.sessions.values()]) session.deliver(entry, live);
   }
   /** Re-check logins, drop peers that stopped reading, and give every page a cursor when nothing it may see happened. */
   async beat() {

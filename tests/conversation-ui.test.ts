@@ -47,7 +47,7 @@ function mount(api: any = async () => ({ messages: [], running: false }), crypto
     between("async function refresh(apply", "const {\n  uploading,"),
     between("async function send()", "async function stop()"),
     between("function handleEvent(event)", "let pendingRevisionRefresh"),
-    "({ refresh, handleEvent, finishTurn, send, retry, outbox, outboxCtrl, stick, displayed, visible, typingContinued, replyPreview, _dispose: () => { disposed = true; stick.dispose(); } })",
+    "({ refresh, handleEvent, finishTurn, send, retry, outbox, outboxCtrl, stick, displayed, visible, typingContinued, _dispose: () => { disposed = true; stick.dispose(); } })",
   ].join("\n"), context);
   return {
     ...context,
@@ -220,7 +220,7 @@ test("unscoped deltas, thinking and tool events never show in employee chat", as
   assert(!chat.includes("live-reply"));
 });
 
-test("focused text appears during generation and swaps for the committed DM exactly once", async () => {
+test("a persisted private DM appears exactly once and never shows even legacy preview events", async () => {
   const state=mount(async()=>({session:{id:"dm"},messages:[{seq:1,role:"user",text:"问"}],running:true}));
   await state.refresh();
   const send=(type:string,data:string,session="dm")=>state.handleEvent({type,session,data,chatPreview:true});
@@ -228,16 +228,24 @@ test("focused text appears during generation and swaps for the committed DM exac
   send("text_delta","答");
   send("thinking_delta","hidden");
   send("text_delta","foreign","other");
-  assert.equal(state.replyPreview.value,"答");
+  assert.deepEqual(texts(state),["问"]);
+  assert.equal(state.running.value,true);
   send("message_start","");
-  assert.equal(state.replyPreview.value,"");
   send("text_delta","新");
   send("text_delta","回答");
-  assert.equal(state.replyPreview.value,"新回答");
-  state.handleEvent({type:"message_end",session:"dm",chatRow:{seq:2,at:1,role:"assistant",text:"新回答"}});
+  assert.deepEqual(texts(state),["问"]);
+  const committed={type:"message_end",session:"dm",chatRow:{seq:2,at:1,role:"assistant",text:"新回答"}};
+  state.handleEvent(committed);
   await tick(40);
-  assert.equal(state.replyPreview.value,"");
   assert.deepEqual(texts(state),["问","新回答"]);
+  state.handleEvent(committed);
+  send("text_delta","late");
+  await tick(40);
+  assert.deepEqual(texts(state),["问","新回答"]);
+  assert(!chat.includes("reply-preview")&&!chat.includes("replyPreview"),"no transient text holder in the rendered DM");
+  state.running.value=false;
+  send("text_delta","old after completion");
+  assert.equal(state.running.value,false,"retired preview cannot restart an ended turn");
   state.dispose();
 });
 

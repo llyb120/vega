@@ -259,19 +259,33 @@ test("chat changes follow in-place subscription updates without enabling token s
   assert.equal(f.hub.sessions.get(page.channel.id)!.subscribed.size, 0);
 });
 
-test("a focused private chat receives live text only, without replaying a partial answer", async t => {
+test("focused private chat receives committed rows only, while explicit execution streams keep their deltas", async t => {
   const f=fixture();
   t.after(()=>f.hub.closeAll());
-  const page=await f.open({query:"&chat=s:dm"}), denied=await f.open({cookie:"other",query:"&chat=s:dm"});
-  for (const session of ["other","dm"]) {
-    for (const type of ["text_delta","thinking_delta","tool_start"]) emit(f,{type,session,data:type+"-piece"});
+  const page=await f.open({query:"&chat=s:dm"}), denied=await f.open({cookie:"other",query:"&chat=s:dm"}), execution=await f.open({query:"&sessions=task"});
+  const row={role:"assistant",seq:7,at:Date.now(),text:"完整答复"};
+  for (const session of ["other","dm","task"]) {
+    for (const type of ["text_delta","thinking_delta","tool_start"]) emit(f,{type,session,data:type+"-piece",...(session==="task"?{taskId:"job"}:{})});
   }
-  emit(f,{type:"message_end",session:"dm",data:{role:"assistant",text:"final"}});
+  emit(f,{type:"message_end",session:"dm",data:row});
   await settle();
   const pieces=(p:typeof page)=>p.sent.filter(e=>e.type.endsWith("_delta")||e.type==="tool_start");
-  assert.deepEqual(pieces(page).map(e=>[e.session,e.chatPreview,e.data]),[["dm",true,"text_delta-piece"]]);
+  assert.deepEqual(pieces(page),[],"focus does not request uncommitted tokens");
   assert.deepEqual(pieces(denied),[]);
+  assert.deepEqual(pieces(execution).map(e=>[e.session,e.type,e.data]),["text_delta","thinking_delta","tool_start"].map(type=>["task",type,type+"-piece"]));
+  assert.deepEqual(page.sent.filter(e=>e.chatRow).map(e=>e.chatRow),[row],"one complete live projection");
+  assert(!denied.sent.some(e=>e.chatRow));
   const replay=await f.open({query:"&chat=s:dm&since="+f.hub.epoch+":0"});
   await settle();
   assert.deepEqual(pieces(replay),[]);
+  assert(replay.sent.some(e=>e.type==="message_end"&&e.messageSeq===7&&!e.chatRow),"reconnect recovers via metadata and authorized HTTP");
+  const principal=f.hub.sessions.get(page.channel.id)!.principal;
+  await f.hub.subscribeByChannel(page.channel.id,principal,[],"s:other");
+  emit(f,{type:"text_delta",session:"dm",data:"late old preview"});
+  emit(f,{type:"message_end",session:"dm",data:{...row,seq:8}});
+  emit(f,{type:"text_delta",session:"other",data:"new incomplete"});
+  emit(f,{type:"message_end",session:"other",data:{...row,seq:2}});
+  await settle();
+  assert.deepEqual(pieces(page),[]);
+  assert.deepEqual(page.sent.filter(e=>e.chatRow).map(e=>e.session),["dm","other"],"switch receives only the current committed chat projection");
 });

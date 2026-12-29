@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, ref } from "vue";
 import { compileScript, compileStyle, compileTemplate, parse } from "vue/compiler-sfc";
 import { Auth } from "../server/core/auth";
 import { dialogRow } from "../server/core/bot-sharing";
@@ -251,116 +251,16 @@ test("EventsSocket liveRow and shared dialogRow forward bubbleParts + sticker fo
   assert.deepEqual(uiMsg.bubbleParts, ["第一句", "第二句"]);
 });
 
-test("EmployeeChat live playback reveals bubbles sequentially once, flushes immediately on user interrupt, and skips replay on history/duplicate events", async () => {
-  const empChatSrc = readFileSync("web/src/EmployeeChat.vue", "utf8").replaceAll("\r\n", "\n");
-  const start = empChatSrc.indexOf("// Ephemeral live playback for newly arrived multi-bubble casual replies");
-  const blockEnd = empChatSrc.indexOf("\n// Uninterrupted target-scoped outbox", start);
-  assert.ok(start > 0 && blockEnd > start, "found bubble playback controller in EmployeeChat.vue");
-  const snippet = empChatSrc.slice(start, blockEnd);
-
-  const timers = new Map<number, { fn: () => void; delay: number }>();
-  let nextTimerId = 1;
-  let measureCalls = 0;
-  let scrollCalls = 0;
-  const stickToBottom = ref(true);
-
-  const ctx = vm.runInNewContext(
-    `let disposed = false;\n${snippet}\n({
-      bubblePlayback,
-      startBubblePlayback,
-      stopBubblePlayback,
-      setDisposed: (v) => { disposed = v; },
-    })`,
-    {
-      ref,
-      nextTick,
-      Math,
-      Number,
-      String,
-      Array,
-      Set,
-      matchMedia: () => ({ matches: false }),
-      setTimeout: (fn: () => void, delay: number) => {
-        const id = nextTimerId++;
-        timers.set(id, { fn, delay });
-        return id;
-      },
-      clearTimeout: (id: number) => {
-        timers.delete(id);
-      },
-      measureRenderedRows: () => {
-        measureCalls++;
-      },
-      pinVirtualTail: () => {},
-      stick: {
-        stickToBottom,
-        scrollToBottom: () => {
-          scrollCalls++;
-        },
-      },
-    },
-  );
-
-  const msg = {
-    seq: 12,
-    role: "assistant",
-    text: "辛苦啦……\n今天又忙了一整天？\n早点休息呀",
-    bubbleParts: ["辛苦啦……", "今天又忙了一整天？", "早点休息呀"],
-  };
-
-  // 1. Live arrival immediately shows bubble 1 (zero flash) and schedules timer for bubble 2
-  ctx.startBubblePlayback("s1", msg);
-  assert.deepEqual({ ...ctx.bubblePlayback.value }, { session: "s1", seq: 12, visibleCount: 1, total: 3 });
-  assert.equal(timers.size, 1);
-
-  // 2. First timer fires -> reveals bubble 2, schedules bubble 3, updates virtual height & scroll
-  const firstTimer = [...timers.values()][0];
-  assert.ok(firstTimer.delay >= 520 && firstTimer.delay <= 1250);
-  timers.clear();
-  firstTimer.fn();
-  await nextTick();
-  assert.deepEqual({ ...ctx.bubblePlayback.value }, { session: "s1", seq: 12, visibleCount: 2, total: 3 });
-  assert.equal(measureCalls, 1);
-  assert.equal(scrollCalls, 1);
-  assert.equal(timers.size, 1);
-
-  // 3. Duplicate event for the exact same session + seq is ignored (never restarts from 1!)
-  ctx.startBubblePlayback("s1", msg);
-  assert.equal(ctx.bubblePlayback.value.visibleCount, 2);
-
-  // 4. User scrolled up -> final bubble reveal measures row height WITHOUT yanking scroll to bottom
-  stickToBottom.value = false;
-  const secondTimer = [...timers.values()][0];
-  timers.clear();
-  secondTimer.fn();
-  await nextTick();
-  assert.equal(ctx.bubblePlayback.value, null, "playback completes cleanly on final bubble");
-  assert.equal(measureCalls, 2);
-  assert.equal(scrollCalls, 1, "must not force-scroll when user scrolled up");
-
-  // 5. Re-arriving message s1:12 after completion never replays
-  ctx.startBubblePlayback("s1", msg);
-  assert.equal(ctx.bubblePlayback.value, null);
-  assert.equal(timers.size, 0);
-
-  // 6. User interrupts mid-playback (send() / switch employee / unmount calls stopBubblePlayback) -> immediate full reveal
-  stickToBottom.value = true;
-  const msg2 = {
-    seq: 14,
-    role: "assistant",
-    text: "第一句\n第二句",
-    bubbleParts: ["第一句", "第二句"],
-  };
-  ctx.startBubblePlayback("s1", msg2);
-  assert.equal(ctx.bubblePlayback.value.visibleCount, 1);
-  assert.equal(timers.size, 1);
-  ctx.stopBubblePlayback();
-  await nextTick();
-  assert.equal(ctx.bubblePlayback.value, null, "interrupt reveals all remaining bubbles immediately");
-  assert.equal(timers.size, 0, "interrupt cancels pending timer");
+test("EmployeeChat renders committed multiple bubbles together instead of scheduling a partial playback", () => {
+  const empChatSrc=readFileSync("web/src/EmployeeChat.vue","utf8");
+  const chatMsgSrc=readFileSync("web/src/ChatMessage.vue","utf8");
+  assert.doesNotMatch(empChatSrc, /bubblePlayback|visible-bubble-count|scheduleNextBubble|bubbleRevealDelayMs/);
+  assert.match(chatMsgSrc, /v-for="\(segment, segIdx\) in bubbleSegments"/);
+  assert.doesNotMatch(chatMsgSrc, /seg-typing|visibleBubbleCount|shownBubbleSegments/);
+  assert.match(chatMsgSrc, /v-if="sticker && currentVersionVisible"/, "the existing sticker accompanies the complete persisted reply");
 });
 
-test("ChatMessage multi-bubble computed segments gate sticker visibility on final bubble and exclude group/delivery/attachment cards", () => {
+test("ChatMessage computes all committed segments and excludes group/delivery/attachment cards", () => {
   const chatMsgSrc = readFileSync("web/src/ChatMessage.vue", "utf8").replaceAll("\r\n", "\n");
   const start = chatMsgSrc.indexOf("const bubbleSegments = computed(");
   const end = chatMsgSrc.indexOf("\nasync function openStep()", start);
@@ -368,7 +268,6 @@ test("ChatMessage multi-bubble computed segments gate sticker visibility on fina
 
   const propsState = ref<any>({
     groupId: "",
-    visibleBubbleCount: 0,
     message: {
       role: "assistant",
       text: "辛苦啦……\n今天又忙了一整天？",
@@ -397,7 +296,7 @@ test("ChatMessage multi-bubble computed segments gate sticker visibility on fina
     },
   );
   const vmMsg = vm.runInNewContext(
-    `${chatMsgSrc.slice(start, end)}\n({ bubbleSegments, shownBubbleSegments, allBubblesShown, segmentPosClass })`,
+    `${chatMsgSrc.slice(start, end)}\n({ bubbleSegments, segmentPosClass })`,
     {
       props: proxyProps,
       computed,
@@ -409,26 +308,22 @@ test("ChatMessage multi-bubble computed segments gate sticker visibility on fina
     },
   );
 
-  // Full display (history / reload / completed playback)
-  assert.deepEqual(vmMsg.shownBubbleSegments.value, ["辛苦啦……", "今天又忙了一整天？"]);
-  assert.equal(vmMsg.allBubblesShown.value, true);
+  // The same complete display for live arrival, history and reload.
+  assert.deepEqual(vmMsg.bubbleSegments.value, ["辛苦啦……", "今天又忙了一整天？"]);
   assert.equal(vmMsg.segmentPosClass(0, 2), "seg-first");
   assert.equal(vmMsg.segmentPosClass(1, 2), "seg-last");
   assert.equal(vmMsg.segmentPosClass(1, 3), "seg-middle");
 
-  // Mid-playback (only first bubble shown -> sticker waits because allBubblesShown is false)
+  // A legacy caller cannot hide the remaining committed segments.
   propsState.value = { ...propsState.value, visibleBubbleCount: 1 };
-  assert.deepEqual(vmMsg.shownBubbleSegments.value, ["辛苦啦……"]);
-  assert.equal(vmMsg.allBubblesShown.value, false);
+  assert.deepEqual(vmMsg.bubbleSegments.value, ["辛苦啦……", "今天又忙了一整天？"]);
 
   // Group chats and delivery/attachment messages never split into casual bubbles
-  propsState.value = { ...propsState.value, groupId: "g1", visibleBubbleCount: 0 };
-  assert.equal(vmMsg.shownBubbleSegments.value, null);
-  assert.equal(vmMsg.allBubblesShown.value, true);
+  propsState.value = { ...propsState.value, groupId: "g1" };
+  assert.equal(vmMsg.bubbleSegments.value, null);
 
   propsState.value = {
     groupId: "",
-    visibleBubbleCount: 0,
     message: {
       role: "assistant",
       delivery: true,
@@ -436,5 +331,5 @@ test("ChatMessage multi-bubble computed segments gate sticker visibility on fina
       bubbleParts: ["交付", "完成"],
     },
   };
-  assert.equal(vmMsg.shownBubbleSegments.value, null);
+  assert.equal(vmMsg.bubbleSegments.value, null);
 });

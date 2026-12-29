@@ -1224,7 +1224,7 @@ watch(employeeWorkspaceActive, (active) => { if (active) employeeWorkspaceMounte
 const inspectedModel = ref("");
 watch(inspectedSession, () => { inspectedModel.value = ""; }, { flush: "sync" });
 // Token streams and per-tool detail are pushed only for the conversations on screen.
-// focusedChat receives DM reply previews without subscribing to tool and reasoning streams.
+// focusedChat receives committed chat rows without subscribing to tool and token streams.
 const subscribedSessions = computed(() => [...new Set([current.value?.id, inspectedSession.value, matterRecordSession.value].filter(Boolean))]);
 // A successful authorized chat GET may lazily create a new owner/member DM
 // after the Bot summary was loaded. Bind even an empty DM before its first
