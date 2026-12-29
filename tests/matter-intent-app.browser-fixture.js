@@ -144,6 +144,7 @@ async function choose(id){
   window.fetch=async(url,init={})=>{
    const u=new URL(url,location.href), method=String(init.method||"GET").toUpperCase();
    const receipt={path:u.pathname,query:u.search,method,status:"pending"};if(u.pathname.startsWith("/api/"))requests.push(receipt);
+   if(scenario.startsWith("matter-attention")&&method==="POST"&&u.pathname.endsWith("/control"))receipt.body=JSON.parse(init.body);
    if(holdChatSource&&u.pathname.endsWith("/matters")&&u.searchParams.get("from")===fixture.dotChild){
      holdChatSource=false;const res=await nativeFetch(url,{...init,signal:undefined}),bytes=await res.arrayBuffer();
      chatSourceHeld=true;await new Promise(r=>chatSourceRelease=r);chatSourceArrived=true;
@@ -384,28 +385,61 @@ async function choose(id){
    await wait(()=>panel().querySelector(".detail-menu")?.innerText.includes("移除旧个人收藏"),"previous personal preference preserved only in secondary menu");legacyMenu.click();
    check(!requests.some(r=>r.method==="POST"&&r.path.endsWith("/matter-attention")),"reading must not change stored old preference");
    if(!directoryVisible()){panel().querySelector('[aria-label="返回事项列表"]').click();await wait(directoryVisible,"visible compact directory");}
-   if(!readonly&&!member){
-    await choose(sample.owner);await wait(()=>panel().querySelector(".personal-requests button"),"actual own unresolved request links to existing source action");
-    check(panel().querySelector(".personal-requests")?.getAttribute("aria-label").includes("需要关注")&&panel().innerText.includes("待你补充"),"true owner reason missing");
-    const url=location.href;
-    await wait(()=>panel().querySelector('.feed [data-kind="decision"]'),"real decision loaded");
-    const timeline=panel().querySelector('.feed [data-kind="decision"]');
-    check(timeline,"decision must be present on the timeline");
-    let target=panel().querySelector(".personal-requests .matter-decision-actions");
-    if(innerWidth===1280){timeline.querySelector(".milestone-link").click();await wait(()=>panel().querySelector(".opened .matter-decision-actions"),"original decision on the exact matter detail");target=panel().querySelector(".opened .matter-decision-actions");}
-    check(!timeline.querySelector(".matter-decision-actions"),"timeline duplicated the original form");
-    check(target,"original controls must be on the attention card/decision detail/timeline without task navigation");
-    const send=target.querySelector(".assist-option");check(send?.innerText.includes("使用本地测试"),"exact original answer");
-    send.click();
-    await wait(()=>requests.some(r=>r.method==="POST"&&r.path.endsWith("/control")),"one click submits the original decision");
+   // There is now one timeline, not a separate attention card and an
+   // actionless historical copy. The single authorized decision must be
+   // directly operable at every viewport, and bound to its exact native event.
+   const actualControls=async(matter,task,prompt,mode)=>{
+    await choose(matter);
+    await wait(()=>panel().querySelector(".personal-requests .matter-decision-actions"),"actual own original request in timeline");
+    const nodes=[...panel().querySelectorAll('.unified-timeline [data-kind="decision"]')];
+    const forms=[...panel().querySelectorAll(".matter-decision-actions")];
+    const wrappers=[...panel().querySelectorAll(".personal-requests")];
+    check(nodes.length===1&&forms.length===1&&wrappers.length===1&&nodes[0].contains(wrappers[0])&&wrappers[0].contains(forms[0])&&forms[0].getClientRects().length>0,"one visible decision node and one original form on the entire matter timeline");
+    check(!panel().querySelector(".opened")&&forms[0].innerText.includes(prompt)&&panel().querySelector(".matter-detail")?.innerText.split(prompt).length===2,"exact original question is displayed once, without a second details page");
+    const event=nodes[0].dataset.timelineKey,sourcePath="/api/employees/"+sample.bot+"/tasks/"+task+"/matter-feed?lane=timeline&unified=1&exact="+encodeURIComponent(event);
+    const original=await nativeFetch(sourcePath);check(original.ok,"read the actual exact authorized decision");
+    const {matterId,card}=await original.json();
+    check(matterId===matter&&card?.task===task&&card.key===event&&card.text===prompt&&card.decision?.mode===mode&&/^[a-f0-9]{64}$/.test(card.decision.binding),"decision matches the original authorized task, question and binding");
+    check(wrappers[0].getAttribute("aria-label").includes("需要关注"),"true personal attention reason on its original decision");
+    return {form:forms[0],event,card,sourcePath};
+   };
+   const controlPosts=()=>requests.filter(r=>r.method==="POST"&&r.path.endsWith("/control"));
+   const submitOriginal=async(button,source,matter,task,action,checkPayload)=>{
+    const url=location.href,before=controlPosts().length;check(button&&!button.disabled,"exact original option is usable");
+    button.click();
+    const receipt=await wait(()=>controlPosts().slice(before).find(r=>r.status===200),"one click submits the original real decision successfully");
+    const body=receipt.body,binding=body?.matterDecision;
+    check(controlPosts().length===before+1&&receipt.path==="/api/employees/"+sample.bot+"/control"&&body?.id===task&&body.action===action&&
+      binding?.matter===matter&&binding.anchor===task&&binding.event===source.event&&binding.binding===source.card.decision.binding&&checkPayload(body),"one POST carries the actual exact original event, authorization binding and choice");
     check(location.href===url,"answer must not open another task/record route");
-    await wait(()=>entry(sample.owner).dataset.attention!=="human"&&!panel().querySelector(".personal-requests"),"real resolved blocker disappears without clearing another or manual followed matter");
+    await wait(()=>entry(matter).dataset.attention!=="human"&&!panel().querySelector(".personal-requests,.matter-decision-actions,.unified-timeline [data-kind=decision]"),"real resolved blocker disappears from its original matter");
+    check(controlPosts().length===before+1&&location.href===url,"settled request was not repeated or moved to another execution");
+    const stale=await nativeFetch(source.sourcePath);check(stale.status===404,"settled exact decision cannot be revived");
+   };
+   if(!readonly&&!member){
+    const source=await actualControls(sample.owner,sample.ownerTask,"OWNER_CONCRETE_INPUT_ONLY","answer");
+    check(panel().innerText.includes("待你补充"),"true owner reason missing");
+    const options=source.form.querySelectorAll(".assist-option");
+    check(options.length===1&&options[0].innerText.includes("使用本地测试"),"exact original answer");
+    const task=source.card.decision.task,expectedPrompt=task.attentionSeq?`attention:${task.attentionSeq}:${task.waitingAssist?.capturedAt??0}`:task.waitingAssist?.capturedAt??task.waiting??"";
+    await submitOriginal(options[0],source,sample.owner,sample.ownerTask,"answer",body=>body.text==="使用本地测试"&&body.expectedPrompt===expectedPrompt&&
+      body.assistChoice?.taskId===sample.ownerTask&&body.assistChoice.prompt===expectedPrompt&&body.assistChoice.refs?.length===1&&body.assistChoice.refs[0].index===0&&body.assistChoice.refs[0].key==="local");
     check(entry(sample.ownerSecond).dataset.attention==="human"&&entry(sample.quiet).dataset.attention!=="human","resolving one blocker must keep independent personal reminder without promoting old preference");
     await wait(()=>Number(sideBadge()?.textContent.trim())===1,"actual realtime sidebar after personal request resolves while another actor still needs approval");
-   }else if(member){await choose(sample.member);await wait(()=>panel().querySelector(".personal-requests .matter-decision-actions button"),"actual member approval action");check(!panel().innerText.includes("OWNER_CONCRETE_INPUT_ONLY"),"another member's own prompt appeared");
-    const reject=panel().querySelector(".personal-requests .matter-decision-actions [data-decision-deny]");check(reject?.textContent.includes("拒绝"),"member sees the actual approval choices");
-    reject.click();await wait(()=>!panel().querySelector(".personal-requests"),"member declined only their original approval without leaving the matter");}
-   else{await choose(sample.owner);await wait(()=>panel().querySelector(".matter-heading"),"readonly visible matter");check(!panel().querySelector(".personal-requests")&&!panel().innerText.includes("OWNER_CONCRETE_INPUT_ONLY"),"readonly got personal action/private question");}
+   }else if(member){
+    const source=await actualControls(sample.member,sample.memberTask,"MEMBER_CONCRETE_APPROVAL_ONLY","approval");
+    check(!contents().includes("OWNER_CONCRETE_INPUT_ONLY"),"another member's own prompt appeared");
+    const reject=source.form.querySelector("[data-decision-deny]");
+    check(source.form.querySelectorAll(".decision-buttons button").length===2&&reject?.textContent.includes("拒绝"),"member sees the actual approval choices");
+    await submitOriginal(reject,source,sample.member,sample.memberTask,"approve",body=>body.approved===false);
+    check(entry(sample.owner).dataset.attention!=="human","member decline cannot acquire another actor's reminder");
+    await wait(()=>!sideBadge(),"only own member approval was cleared");
+   }else{
+    await choose(sample.owner);await wait(()=>panel().querySelector(".unified-timeline"),"readonly sees the actual resolved timeline");
+    check(!panel().querySelector(".personal-requests,.matter-decision-actions,.unified-timeline [data-kind=decision]")&&!contents().includes("OWNER_CONCRETE_INPUT_ONLY"),"readonly got personal action/private question");
+    const denial=await nativeFetch("/api/employees/"+sample.bot+"/tasks/"+sample.ownerTask+"/matter-feed?lane=timeline&decisionTask="+sample.ownerTask);
+    check([403,404].includes(denial.status)&&controlPosts().length===0,"readonly cannot retrieve the actual original decision or send a control");
+   }
    if(!directoryVisible()){panel().querySelector('[aria-label="返回事项列表"]').click();await wait(directoryVisible,"return to new directory");}
    check(!requests.some(r=>r.method==="POST"&&r.path.endsWith("/messages")),"reading reminder sent an execution");
    geometry();result.textContent="PASS";return;
