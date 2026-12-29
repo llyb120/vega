@@ -4,12 +4,22 @@ import type {Message} from "./store";
 import {MIN_SCHEDULE_INTERVAL_MINUTES,MAX_SCHEDULE_INTERVAL_MINUTES} from "../../shared/schedule-calendar";
 
 export type RsiCadenceRevision = {revision:number;intervalMinutes:number;session:string;seq:number;at:number;proof:string;grantBinding:string;authority:string};
+export type RsiControl = {revision:number;paused:boolean;at:number;action:"pause"|"resume"|"stop";previous:string};
+export type RsiLastCheck = {at:number;outcome:"found"|"empty"|"failed";count:number;scanId:string};
 export type Rsi = {
   kind: "plan" | "scan" | "work";
   planId: string;
   source: "principles" | "chat";
   quiet?: number;
   lastScan?: number;
+  /** Owner control is mutable independently of immutable authority. */
+  control?: RsiControl;
+  /** Scheduler deadlines and polling backoffs are different signals. */
+  nextScanAt?: number;
+  capacityWait?: true;
+  authorityInvalid?: true;
+  lastCheck?: RsiLastCheck;
+  reconcileAfterPause?: true;
   item?: string;
   cadence?: RsiCadenceRevision;
   /** Read-only, owner-DM antecedent; never execution authority or an inherited workspace. */
@@ -31,7 +41,13 @@ export function currentRsiPlan(plan: Task | undefined, task: Task, ownerId: stri
 }
 
 const minute = 60_000;
-const active = (t: Task) => !["done", "stopped", "sealed", "failed", "cancelled"].includes(t.status);
+const active = (t: Task) => !["done", "stopped", "sealed", "failed", "cancelled", "deleted"].includes(t.status);
+export const rsiPaused = (plan:Task|undefined) => !!plan?.rsi?.control?.paused;
+export function rsiDeadline(plan:Task,at:number){
+  if(!plan.schedule||!plan.rsi)return;
+  plan.nextCheckAt=plan.schedule.dueAt=at;
+  plan.rsi.nextScanAt=at;delete plan.rsi.capacityWait;
+}
 
 export function contextRsiInterval(plan:Task){
   const interval=plan.rsi?.kind==="plan"?(plan.rsi.cadence?.intervalMinutes??plan.rsi.handoff?.context?.intervalMinutes):undefined;
@@ -51,11 +67,11 @@ export function refillRsi(tasks: Task[], work: Task, now: number) {
     if(contextRsiWorkPending(tasks,plan))return;
     // This is a user-selected post-completion interval, not the default
     // adaptive refill. Never start the next search while this batch is live.
-    plan.nextCheckAt=plan.schedule.dueAt=now+interval*minute;
+    rsiDeadline(plan,now+interval*minute);
     delete plan.schedule.queuedFire;return;
   }
   const due = Math.max(now, (plan.rsi.lastScan || plan.createdAt) + 2 * minute);
-  if (plan.schedule.dueAt > due) plan.nextCheckAt = plan.schedule.dueAt = due;
+  if (plan.schedule.dueAt > due) rsiDeadline(plan,due);
 }
 
 export function settleRsi(tasks: Task[], plan: Task, scan: Task, now: number) {
@@ -66,7 +82,7 @@ export function settleRsi(tasks: Task[], plan: Task, scan: Task, now: number) {
   // Collapse missed ticks. The completion event usually wakes a productive
   // plan sooner, but a very long running item cannot stall discovery.
   const delay = contextRsiInterval(plan)??[10, 15, 30, 60, 120, 240][quiet];
-  plan.nextCheckAt = plan.schedule.dueAt = now + delay * minute;
+  rsiDeadline(plan,now + delay * minute);
   delete plan.schedule.queuedFire;
 }
 

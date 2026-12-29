@@ -6,6 +6,7 @@ import {mixedInstructions,type NamedBinding} from "./dm-mixed-route";
 import { indexMatterStep, indexMatterIntent, indexMatterReport,indexMatterClarification,indexWorkspaceRsiIntent } from "./matter-outcomes";
 import {TabStageLease,type TabTaskSeat} from "./tab-stage-lease";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
+import { rsiControlToken, ownerRsiPresentation, recordRsiLastCheck } from "./rsi-status";
 import { registerRsiMatterGrant, bindRsiMatterWork, readRsiMatterGrant, bindStoppedRsiRegrant, currentStoppedRsiRegrant, freezeRsiOwnerStop, validRsiCadenceRevision, rsiCadenceTurnKey, RSI_MATTER_GRANT, type RsiMatterGrant, type RsiCadenceTurn } from "./rsi-matter";
 import { markHostDeliveryTail, modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { progressiveQueryEnabled, progressiveQueryProfile, activeQueryAssignment, type AdaptiveObservation, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
@@ -89,7 +90,7 @@ import { FRAME_REFERENCE_RULE, isFollowFrame } from "./frame-evidence";
 import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-guard";
 import type { GitGuardKind } from "./shell-policy";
 import type { MemoryAuditor } from "./memory-audit";
-import { cadenceAmends, contextualRsiCadence, contextRsiInterval, contextRsiWorkPending, currentRsiPlan, rsiCadenceChange, cleanRsiCadenceSource, refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, type Rsi, type RsiCadenceRevision } from "./rsi";
+import { cadenceAmends, contextualRsiCadence, contextRsiInterval, contextRsiWorkPending, currentRsiPlan, rsiCadenceChange, cleanRsiCadenceSource, refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, rsiPaused, rsiDeadline, type Rsi, type RsiCadenceRevision } from "./rsi";
 import { applyRsiBatch, previewRsiStep, syncRsiGroups, rsiBatchPrompt, type RsiBatch } from "./rsi-batch";
 import { loadRows, loadTaskRows, baseRecord, saveRows } from "./employee-rows";
 import { deleteEmployeeSoul, initEmployeeSoul, observeTaskOutcome } from "./soul";
@@ -2643,7 +2644,7 @@ export class Employee {
   private async rsiTaskAllowed(task: Task, profile: EmployeeProfile) {
     if(!profile.rsiEnabled||!task.rsi)return false;
     const plan=task.rsi.kind==="plan"?task:await this.findTask(task.rsi.planId);
-    return !!plan&&currentRsiPlan(plan,task,profile.ownerId,profile.instruction)&&
+    return !!plan&&!rsiPaused(plan)&&currentRsiPlan(plan,task,profile.ownerId,profile.instruction)&&
       await this.rsiOriginAllowed(plan,profile.ownerId);
   }
   /** Read current persistent authority, including for a phase tool of the original session.
@@ -2654,6 +2655,67 @@ export class Employee {
       !!rootSession && (rootSession === task.workSession || rootSession === task.computerSession) &&
       !this.isStoppingTask(task.id) && !this.isStoppingTask(task.rsi.planId) &&
       await this.rsiTaskAllowed(task, prof) && await this.activeSchedulerOwner(ownerId), "持续委托已停止或执行授权已失效");
+  }
+  /** The current owner controls exactly one immutable grant, never a chat title
+   * or schedule alias. The token is checked while holding the existing writer;
+   * replays cannot overwrite a newer pause or resume. */
+  async controlRsiMatter(owner:string, planId:string, matterId:string, token:string, action:"pause"|"resume"|"stop") {
+    return this.update(async s=>{
+      if(s.ownerId!==owner||!await this.activeSchedulerOwner(owner))return;
+      const plan=s.tasks.find(t=>t.id===planId);
+      if(!plan?.rsi||plan.rsi.kind!=="plan"||!plan.schedule)return;
+      const release=await ownerRsiPresentation(this.store,this.employeeId,owner,plan);
+      if(!release||release.matter.id!==matterId)return;
+      const current=rsiControlToken(plan,release.grant);
+      const previous=plan.rsi.control;
+      if(previous?.previous===token&&previous.action===action)
+        return {ok:true as const, token:current, paused:rsiPaused(plan)};
+      if(token!==current||ended(plan.status)||!currentRsiPlan(plan,plan,owner,s.instruction)||!await this.rsiOriginAllowed(plan,owner))return;
+      if(action==="resume"&&(!s.rsiEnabled||!rsiPaused(plan)))return;
+      if(action==="pause"&&rsiPaused(plan))return;
+      const now=Date.now();
+      plan.rsi.control={revision:(previous?.revision||0)+1,paused:action==="pause",at:now,action,previous:token};
+      if(action==="stop"){
+        const before=scheduleAuditSnapshot(plan),activeChild=this.activeChildOf(s,plan.id);
+        this.stopTaskInState(s,plan,now);
+        this.retireRsiScope(s,plan,now);
+        appendScheduleAudit(plan,{at:now,source:"ui_control",action:"pause",actorId:owner,before,after:scheduleAuditSnapshot(plan),note:"停止持续委托"});
+        await freezeRsiOwnerStop(this.store,this.employeeId,owner,plan);
+        if(activeChild)this.syncTemplateFromChild(s,activeChild,now);
+      }else if(action==="pause"){
+        delete plan.schedule.queuedFire;
+        for(const task of s.tasks)if(task.id!==plan.id&&task.rsi?.planId===plan.id&&!ended(task.status)){
+          this.pauseRsiChild(task);
+          if(task.scheduleTemplateId)this.syncTemplateFromChild(s,task,now);
+        }
+      }else if(plan.rsi.nextScanAt&&!plan.rsi.capacityWait&&!this.activeChildOf(s,plan.id)&&
+          !contextRsiWorkPending(s.tasks,plan)&&(!plan.rsi.handoff||plan.rsi.handoff.purpose==="rsi_regrant"||plan.rsi.handoff.releasedVersion)){
+        // Preserve the promised deadline; overdue work becomes eligible,
+        // but no manual fire is created and no scan jumps ahead of its batch.
+        rsiDeadline(plan,Math.max(now,plan.rsi.nextScanAt));
+      }
+      return {ok:true as const,token:rsiControlToken(plan,release.grant),paused:rsiPaused(plan)};
+    });
+  }
+  private pauseRsiChild(task:Task){
+    if(task.rsi&&(task.status==="running"||task.backgroundWait||this.busy.has(task.id)))task.rsi.reconcileAfterPause=true;
+    if(task.status==="running"){
+      task.status="queued";
+      task.nextCheckAt=0;
+      task.queueReason="持续委托已暂停；恢复时先核对已发出的操作及原有回执，不重放。";
+    }
+    const suspended=this.suspensions.get(task.id);
+    const sessions=[this.busy.get(task.id)?.session,task.workSession,task.computerSession,task.backgroundWait?.session].filter((id):id is string=>!!id);
+    if(task.backgroundWait)delete task.backgroundWait;
+    this.store.afterCommit(()=>{
+      if(suspended)this.cancelSuspension(task.id,suspended.session,"持续委托已暂停");
+      if(this.busy.has(task.id)){
+        this.sleepCancelledTasks.add(task.id);
+        for(const sid of new Set(sessions))this.runtime.cancel(sid,"持续委托已暂停");
+      }
+      if(sessions.length)void this.runtime.cleanupTaskBackground?.(sessions,"持续委托已暂停");
+      this.releaseWorkspace(task.id,false,undefined,true);
+    });
   }
   private async assertRsiPlanOwner(profile: EmployeeProfile, audit?: ScheduleAuditActor) {
     assert(!!profile.ownerId && audit?.actorId === profile.ownerId &&
@@ -2702,6 +2764,7 @@ export class Employee {
     });
   }
   private async saveTaskRows(s: EmployeeProfile) {
+    await recordRsiLastCheck(this.store,this.employeeId,s.ownerId,(s as EmployeeState).tasks||[]);
     for(const task of ((s as EmployeeState).tasks||[])) if(task.pendingDeliveryReview)await this.retireLegacyDeliveryJob(task,s.ownerId);
     const { moved, removed } = await saveRows(this.store, this.employeeId, s, (task) => !ended(task.status));
     for (const plan of [...moved.filter(t => ended(t.status)), ...removed]) {
@@ -2972,7 +3035,7 @@ export class Employee {
       }
     }
     for (const task of probeTasks) {
-      if (task.rsi && (!profile.rsiEnabled || !validRsi(task))) continue;
+      if (task.rsi && (!profile.rsiEnabled || !validRsi(task) || rsiPaused(rsiPlans.get(task.rsi.planId)))) continue;
       const session = task.side === "computer" ? task.computerSession : task.workSession;
       const marker = task.backgroundWait, live = this.suspensions.get(task.id);
       if (marker && isParked(task.status)) {
@@ -5277,7 +5340,7 @@ export class Employee {
   authorize(s: EmployeeState, caller: string, a: Obj) {
     if (!caller) return undefined;
     const t = this.task(s, caller);
-    if (t.rsi) assert(s.rsiEnabled && currentRsiPlan(s.tasks.find(p => p.id === t.rsi!.planId), t, s.ownerId, s.instruction), "持续委托已停止或授权已失效");
+    if (t.rsi) assert(s.rsiEnabled && !rsiPaused(s.tasks.find(p => p.id === t.rsi!.planId)) && currentRsiPlan(s.tasks.find(p => p.id === t.rsi!.planId), t, s.ownerId, s.instruction), "持续委托已停止或授权已失效");
     return this.authorizeLoadedTask(t, caller, a);
   }
   /** Authorize a single task action without loading all historical tasks or runs. */
@@ -6581,7 +6644,7 @@ export class Employee {
               const rsi = t?.rsi?.kind === "scan" ? t.rsi : undefined;
               const item = rsi ? String(a.key || "").trim() : undefined;
               if (rsi) {
-                assert(s.rsiEnabled && t && currentRsiPlan(s.tasks.find(plan => plan.id === rsi.planId), t, s.ownerId, s.instruction), "RSI 已暂停");
+                assert(s.rsiEnabled && t && !rsiPaused(s.tasks.find(plan => plan.id === rsi.planId)) && currentRsiPlan(s.tasks.find(plan => plan.id === rsi.planId), t, s.ownerId, s.instruction), "RSI 已暂停");
                 assert(!a.parentTaskId && item && [...item].length <= 200, "持续工作须使用独立的业务去重键");
                 a = { ...a, key: "rsi:" + rsi.planId + ":" + createHash("sha256").update(item).digest("hex") };
               }
@@ -8588,7 +8651,7 @@ export class Employee {
           }
           if (t.rsi && (a.action === "resume" || a.action === "answer")) {
             const plan = s.tasks.find(item => item.id === t.rsi!.planId);
-            assert(s.rsiEnabled && plan && (t.rsi.source !== "principles" || plan.text === s.instruction?.trim()),
+            assert(s.rsiEnabled && plan && !rsiPaused(plan) && (t.rsi.source !== "principles" || plan.text === s.instruction?.trim()),
               "RSI 已关闭或工作范围已变更");
             if (t.rsi.kind !== "work") assert(audit?.actorId === s.ownerId, "只有 BOT 归属者可以调整持续委托");
           }
@@ -10043,37 +10106,36 @@ export class Employee {
     return plan;
   }
   private receiptWaitKind(anchor: string) { return "rsi-handoff-wait:" + this.employeeId + ":" + anchor; }
-  /** The final-publication transaction only advances a deadline. Neither a
-   * notification nor its index grants authority or launches an execution. */
+  /** A real final publication releases the existing handoff and establishes the
+   * genuine first deadline in the same writer transaction. It creates no
+   * authority, external operations or new scan. */
   private async wakePublishedHandoffs(anchor: Task, version: string, profile: EmployeeProfile) {
     const kind = this.receiptWaitKind(anchor.id);
     const waiting = await this.store.objects<{plan:string;proof:string}>(kind);
     if (!waiting.length || !profile.ownerId || !await this.activeSchedulerOwner(profile.ownerId)) return;
-    const current = await this.findTask(anchor.id);
-    if (!current || current.workSession !== anchor.workSession || current.matterId !== anchor.matterId || current.deliveryQuality === "partial" ||
-        current.deliveryVersions?.at(-1)?.status === "host_partial" ||
-        !await publishedHistoryVersionCurrent(this.store,this.employeeId,current,version)) return;
     for (const wait of waiting) {
-      const plan = await this.findTask(wait.plan), origin = plan?.rsi?.handoff;
-      if (plan && origin && origin.anchorTaskId === current.id && origin.matterId === current.matterId &&
-          origin.proof === wait.proof && !origin.releasedVersion && plan.status === "deferred" &&
-          currentRsiPlan(plan,plan,profile.ownerId,profile.instruction) && !this.isStoppingTask(plan.id) &&
-          !this.isStoppingTask(current.id) && await this.rsiOriginAllowed(plan,profile.ownerId)) {
-        await this.updateTask(plan.id, row => {
-          const now = Date.now();
-          if(row.schedule){
-            const interval=contextRsiInterval(row);
-            if(interval)row.nextCheckAt=row.schedule.dueAt=now+interval*60_000;
-            else if(row.schedule.dueAt>now)row.nextCheckAt=row.schedule.dueAt=now;
-          }
-        }, {notify:false,schedule:true});
-      }
-      await this.store.remove(kind,wait.plan);
+      // Re-read exact rows and scope under the plan writer, not just a
+      // previously fetched task or the existence of the wake index.
+      const plan=await this.findTask(wait.plan);
+      if(!plan||plan.rsi?.kind!=="plan")continue;
+      await this.updateTask(plan.id,async row=>{
+        const live=await this.profile(),origin=row.rsi?.handoff;
+        const current=await this.findTask(anchor.id);
+        if(!live.rsiEnabled||live.sleeping||live.ownerId!==profile.ownerId||
+          !await this.activeSchedulerOwner(live.ownerId)||!current||
+          current.workSession!==anchor.workSession||current.matterId!==anchor.matterId||
+          current.deliveryQuality==="partial"||current.deliveryVersions?.at(-1)?.id!==version||
+          !origin||origin.anchorTaskId!==current.id||origin.matterId!==current.matterId||
+          origin.proof!==wait.proof||origin.releasedVersion||row.status!=="deferred"||
+          !currentRsiPlan(row,row,live.ownerId,live.instruction)||
+          this.isStoppingTask(row.id)||this.isStoppingTask(current.id))return;
+        await this.pendingRsiHandoff(row,live.ownerId,Date.now(),version);
+      },{notify:true,schedule:true});
     }
   }
   /** Fail closed on removed/reassigned/aborted predecessors. No scan runs
    * before the exact original work has a genuine final saved version. */
-  private async pendingRsiHandoff(plan:Task,owner:string,now:number){
+  private async pendingRsiHandoff(plan:Task,owner:string,now:number,expectedVersion?:string){
     const origin=plan.rsi?.handoff;
     if(!await this.rsiOriginAllowed(plan,owner))return "closed";
     if(!origin||origin.purpose==="rsi_regrant")return "ready";
@@ -10095,18 +10157,17 @@ export class Employee {
       plan.nextCheckAt=plan.schedule!.dueAt=now+60_000;
       delete plan.schedule!.queuedFire;return "wait";
     }
-    if(prior.task.status!=="done")return "closed";
+    if(prior.task.status!=="done"||prior.task.deliveryQuality==="partial")return "closed";
     const final=prior.task.deliveryVersions?.at(-1);
-    if(!final||final.status==="host_partial"||!await publishedHistoryVersionCurrent(this.store,this.employeeId,prior.task,final.id))return "closed";
+    if(!final||expectedVersion&&final.id!==expectedVersion||final.status==="host_partial"||!await publishedHistoryVersionCurrent(this.store,this.employeeId,prior.task,final.id))return "closed";
     await this.store.save("rsi-handoff-released",plan.id,{version:final.id,proof:origin.proof});
     await this.store.remove(this.receiptWaitKind(prior.task.id),plan.id);
     origin.releasedVersion=final.id;
     const interval=contextRsiInterval(plan);
-    if(interval){
-      const finished=prior.task.finishedAt,earliest=Math.max(plan.createdAt,typeof finished==="number"&&Number.isFinite(finished)?finished:now)+interval*60_000;
-      if(earliest>now){plan.nextCheckAt=plan.schedule!.dueAt=earliest;delete plan.schedule!.queuedFire;return "wait";}
-    }
-    return "ready";
+    const finished=prior.task.finishedAt;
+    const earliest=interval?Math.max(plan.createdAt,typeof finished==="number"&&Number.isFinite(finished)?finished:now)+interval*60_000:now;
+    rsiDeadline(plan,Math.max(earliest,now));delete plan.schedule!.queuedFire;
+    return earliest>now?"wait":"ready";
   }
   private async cadenceBinding(s:EmployeeState,owner:string,dialog:string,ref?:MatterReplyRef,onlyPlan?:string){
     if(s.ownerId!==owner||s.chatSession!==dialog||!await this.activeSchedulerOwner(owner))return;
@@ -10189,7 +10250,7 @@ export class Employee {
       if(replayed){
         const prior=await this.cadenceBinding(s,owner,dialog,undefined,replayed.planId);
         if(!prior||prior.plan.id!==expected.id||prior.binding.proof!==replayed.proof||expected.proof!==replayed.proof||replayed.intervalMinutes!==parsed.intervalMinutes)return;
-        return {id:prior.plan.id,continuing:prior.binding.anchorTaskId,cadenceMinutes:contextRsiInterval(prior.plan)!,paused:!s.rsiEnabled};
+        return {id:prior.plan.id,continuing:prior.binding.anchorTaskId,cadenceMinutes:contextRsiInterval(prior.plan)!,paused:!s.rsiEnabled||rsiPaused(prior.plan)};
       }
       const latest=await latestUserInput(this.store,dialog,!!await retiredContext(this.store,dialog));
       if(latest?.seq!==seq||latest.actorId!==owner)return;
@@ -10207,13 +10268,13 @@ export class Employee {
         // An unreleased predecessor likewise owns the first deadline.
         if(!plan.scheduleStats?.activeRunId&&!contextRsiWorkPending(s.tasks,plan)&&
           (!plan.rsi.handoff||plan.rsi.handoff.purpose==="rsi_regrant"||plan.rsi.handoff.releasedVersion)){
-          plan.nextCheckAt=plan.schedule.dueAt=now+interval*60_000;delete plan.schedule.queuedFire;
+          rsiDeadline(plan,now+interval*60_000);delete plan.schedule.queuedFire;
         }
         await this.store.save("rsi-cadence-current",plan.id,cadence);
       }
       await this.store.save("rsi-cadence-turn",key,{planId:plan.id,revision:plan.rsi.cadence?.revision??0,proof:actual.binding.proof,intervalMinutes:interval});
       if(changed)await indexWorkspaceRsiIntent(this.store,this.employeeId,owner,plan);
-      return {id:plan.id,continuing:actual.binding.anchorTaskId,cadenceMinutes:interval,paused:!s.rsiEnabled};
+      return {id:plan.id,continuing:actual.binding.anchorTaskId,cadenceMinutes:interval,paused:!s.rsiEnabled||rsiPaused(plan)};
     });
   }
   /** The scope is always the owner's original input, never a tool-generated instruction. */
@@ -10294,7 +10355,7 @@ export class Employee {
     const task: Task = {
       id: taskId, employeeId: this.employeeId, creatorId: s.ownerId, tag: await configuredBotTag(this.store, s),
       title: source === "principles" ? "RSI · 专属工作原则" : "RSI · " + excerpt(text, 48),
-      rsi: { kind: "plan", planId: taskId, source, ...(handoff&&{handoff}) },
+      rsi: { kind: "plan", planId: taskId, source, nextScanAt:now, ...(handoff&&{handoff}) },
       text, chatSource, status: "deferred", createdAt: now, profile: "lightweight",
       cwd: workspace.cwd, workspaceId: workspace.workspaceId, execution: bound.execution,
       owner: { token: s.ownerId || "", name: "" }, key: "rsi:" + taskId,
@@ -10302,6 +10363,15 @@ export class Employee {
       schedule: { dueAt: now, repeat: { kind: "interval", everyMinutes: handoff?.context?.intervalMinutes??15 }, request: text, byOwner: true },
     };
     await registerRsiMatterGrant(this.store,this.employeeId,s.ownerId,task,s.instruction);
+    if(handoff&&handoff.purpose!=="rsi_regrant"&&s.ownerId){
+      // Register when accepting the real grant even if no scheduler tick has
+      // happened yet. An already-published antecedent can be released now.
+      if(await readRsiMatterGrant(this.store,this.employeeId,s.ownerId,task)){
+        await this.store.save(this.receiptWaitKind(handoff.anchorTaskId),task.id,{plan:task.id,proof:handoff.proof});
+        const prior=await this.findTask(handoff.anchorTaskId);
+        if(prior?.status==="done")await this.pendingRsiHandoff(task,s.ownerId,now);
+      }
+    }
     await indexWorkspaceRsiIntent(this.store,this.employeeId,s.ownerId,task);
     s.tasks.push(task);
     return task;
@@ -10317,7 +10387,16 @@ export class Employee {
       const obsolete = task.rsi.source === "principles" && instructionChanged;
       if (!obsolete && s.rsiEnabled) {
         if (task.rsi.kind === "plan" && task.schedule && !wasEnabled) {
-          task.nextCheckAt=task.schedule.dueAt=contextRsiInterval(task)?Math.max(now,task.schedule.dueAt):now;
+          if(task.rsi.handoff&&task.rsi.handoff.purpose!=="rsi_regrant"&&!task.rsi.handoff.releasedVersion&&s.ownerId){
+            const prior=await this.findTask(task.rsi.handoff.anchorTaskId);
+            if(prior?.status==="done"&&await this.pendingRsiHandoff(task,s.ownerId,now)!=="closed")continue;
+          }
+          if(!rsiPaused(task)){
+            const wake=contextRsiInterval(task)?Math.max(now,task.schedule.dueAt):now;
+            if(task.rsi.capacityWait||task.rsi.handoff&&!task.rsi.handoff.releasedVersion&&task.rsi.handoff.purpose!=="rsi_regrant"||contextRsiWorkPending(s.tasks,task))
+              task.nextCheckAt=task.schedule.dueAt=wake;
+            else rsiDeadline(task,wake);
+          }
           delete task.schedule.queuedFire;
         }
         continue;
@@ -11175,7 +11254,9 @@ export class Employee {
     }
     if (!child._statsCounted) {
       child._statsCounted = true;
-      if (child.rsi?.kind === "scan") settleRsi(s.tasks, template, child, now);
+      if (child.rsi?.kind === "scan" && ["done","failed"].includes(child.status)) {
+        settleRsi(s.tasks, template, child, now);
+      }
       if (child.status === "done" && child.silent) stats.silentRuns++;
       else if (child.status === "done") stats.deliveredRuns++;
       else stats.failedRuns++;
@@ -11454,13 +11535,13 @@ export class Employee {
           for (const t of live) {
             if (ended(t.status) || (allowedOwner && !invalidOrigins.has(t.rsi!.planId) && currentRsiPlan(plans.get(t.rsi!.planId), t, s.ownerId, s.instruction))) continue;
             this.fenceRsiChild(t, now);
-            if (t.rsi?.kind === "plan") this.retireRsiScope(s, t, now);
+            if (t.rsi?.kind === "plan") { t.rsi.authorityInvalid=true; this.retireRsiScope(s, t, now); }
             changed = true;
           }
           if (syncRsiGroups(s.tasks.filter(t => !t.rsi || !ended(t.status)), now)) changed = true;
         }
         for (const task of s.tasks) {
-          if (task.rsi && !s.rsiEnabled) continue;
+          if (task.rsi && (!s.rsiEnabled || rsiPaused(s.tasks.find(p=>p.id===task.rsi!.planId)))) continue;
           const session = task.side === "computer" ? task.computerSession : task.workSession;
           const marker = task.backgroundWait, live = this.suspensions.get(task.id);
           if (marker && isParked(task.status)) {
@@ -11520,7 +11601,7 @@ export class Employee {
         // 只为已经记下的定时醒一次。正在跑的那一拍到点了就排队，不另开、不打断；模型 task_wait 跨周期则自动收口并交接恢复点。
         const autoSettledCleanup: Array<{ pruneSessions: string[]; childId: string; sessions: string[] }> = [];
         for (const t of s.tasks) {
-          if (t.rsi && !s.rsiEnabled) continue;
+          if (t.rsi && (!s.rsiEnabled || rsiPaused(s.tasks.find(p=>p.id===t.rsi!.planId)))) continue;
           const due = t.schedule?.repeat ? t.schedule.dueAt || 0 : 0;
           const hasQueuedFire = Boolean(t.schedule?.repeat && t.schedule.queuedFire);
           if ((!due && !hasQueuedFire) || ["stopped", "cancelled", "sealed", "done"].includes(t.status)) continue;
@@ -11621,7 +11702,7 @@ export class Employee {
           || Number(!!a.quantumYield) - Number(!!b.quantumYield));
         let claimed = 0;
         for (const t of ordered) {
-          if (t.rsi && !s.rsiEnabled) continue;
+          if (t.rsi && (!s.rsiEnabled || rsiPaused(s.tasks.find(p=>p.id===t.rsi!.planId)))) continue;
           if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
             if (ended(t.status)) continue;
             if (this.activeChildOf(s, t.id)) continue;
@@ -11649,6 +11730,7 @@ export class Employee {
               delete t.schedule!.queuedFire;next=Math.min(next,t.nextCheckAt);changed=true;continue;
             }
             if (t.rsi && rsiFull(s.tasks)) {
+              t.rsi.capacityWait=true;
               t.nextCheckAt = t.schedule!.dueAt = now + 10 * 60_000;
               delete t.schedule!.queuedFire;
               next = Math.min(next, t.nextCheckAt);
@@ -11658,7 +11740,7 @@ export class Employee {
             if(t.rsi?.kind==="plan"&&t.rsi.source==="chat"){
               const state=await this.pendingRsiHandoff(t,s.ownerId,now);
               if(state!=="ready"){
-                if(state==="closed"){this.fenceRsiChild(t,now);this.retireRsiScope(s,t,now);}
+                if(state==="closed"){this.fenceRsiChild(t,now);t.rsi.authorityInvalid=true;this.retireRsiScope(s,t,now);}
                 else next=Math.min(next,t.nextCheckAt);
                 changed=true;continue;
               }
@@ -11689,6 +11771,7 @@ export class Employee {
               next = Math.min(next, due);
             }
             delete t.schedule!.queuedFire;
+            if(t.rsi?.kind==="plan"){delete t.rsi.nextScanAt;delete t.rsi.capacityWait;}
             const child = this.spawnScheduleChild(s, t, now, trigger, "running");
             this.busy.set(child.id, { computer: false, session: "", ...(child.rsi && {rsi: true as const}) });
             globalSlots--;
@@ -12262,6 +12345,7 @@ export class Employee {
       if (task.rsi) {
         const records = task.rsi.kind === "scan" ? (await this.state({runs: false})).tasks : [await this.findTask(task.rsi.planId)].filter((t): t is Task => !!t);
         context += rsiPrompt(task, records);
+        if(task.rsi.reconcileAfterPause)context += "\n本项曾由主人暂停后恢复。必须先核对原会话、已启动命令和外部操作的实际回执；不自动重放之前提交、发送、上传或写入。无法确认是否发生时，停在需要核实处。";
         if (task.rsi.kind === "work") context += rsiBatchPrompt(task);
       }
       const groupNote = task.group && !computer ? await this.groupTaskNote(task.group) : "";
@@ -12569,7 +12653,7 @@ export class Employee {
                   } else if (this.stopping || this.root?.stopping) {
                     t.status = "running";
                     willStopForShutdown = true;
-                  } else if (s.sleeping || this.sleepCancelledTasks.has(t.id)) {
+                  } else if (s.sleeping || this.sleepCancelledTasks.has(t.id) || t.rsi&&rsiPaused(s.tasks.find(p=>p.id===t.rsi!.planId))) {
                     // Employee was put to sleep (or woken right after sleep abort): cancel gracefully without triggering false fault recovery or error noise.
                     delete t.backgroundWait;
                     delete t.quantumYield;

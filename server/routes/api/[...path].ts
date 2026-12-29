@@ -1,3 +1,4 @@
+import {readMatterRsiStatuses} from "../../core/rsi-status";
 import { matterExecutionTargets } from "../../core/matter-execution-records";
 import {readBotActiveIntents,currentIntentCorrection,ActiveIntentChanged,InvalidActiveIntentCursor} from "../../core/bot-active-intents";
 import {personalAttentionScope} from "../../core/matter-attention";
@@ -1760,6 +1761,13 @@ export default defineEventHandler(async (event) => {
           liveProfile.ownerId===base.ownerId&&grant===liveGrant&&JSON.stringify(liveShare)===JSON.stringify(share)&&!employee.deleting,404,"产物不可用");
         return {...result,...(updateReceipt&&{updateReceipt})};
       }
+      if(path[2]==="rsi-control"&&path.length===3&&method==="POST"){
+        check(access.mine&&access.writable&&user.id===base.ownerId,403,"只有当前 BOT 归属者可以控制持续委托");
+        check(typeof a.plan==="string"&&a.plan.length<=128&&typeof a.matter==="string"&&/^mt[0-9a-f]{32}$/.test(a.matter)&&typeof a.token==="string"&&/^[a-f0-9]{64}$/.test(a.token)&&["pause","resume","stop"].includes(a.action),400,"无效的持续委托控制");
+        const result=await employee.controlRsiMatter(user.id,a.plan,a.matter,a.token,a.action);
+        check(result,409,"持续委托已变化或授权已失效，请刷新");
+        return result;
+      }
       if(path[2]==="tasks"&&path[4]==="matter-feed"&&path.length===5&&method==="GET"){
         setHeader(event,"Cache-Control","no-store");
         const lane=query.get("lane")||"outcomes", limit=query.has("limit")?Number(query.get("limit")):20;
@@ -1802,7 +1810,13 @@ export default defineEventHandler(async (event) => {
           // This is only a composer hint. A stopped-plan renewal is not an
           // ordinary matter reply, and its new human direction is checked
           // again in the request handler and the grant transaction.
-          return {...result,canReply:ordinaryReply||regrant||!!cadenceBinding,...(updateReceipt&&{updateReceipt}),...(anchor.rsi?.kind==="plan"&&{replyMode:cadenceBinding?"rsi_cadence":regrant?"rsi_regrant":"rsi_history"})};
+          const rsiStatuses=!historical&&live.mine&&user.id===base.ownerId?await readMatterRsiStatuses(store,employee.employeeId,user.id,result.matterId,liveProfile,live.writable):[];
+          // Do not return stale owner controls after a concurrent ownership/access change.
+          if(rsiStatuses.length){
+            const current=await employee.profile(),currentUser=await auth.user(user.id);
+            check(current.ownerId===liveProfile.ownerId&&current.chatSession===liveProfile.chatSession&&!currentUser?.disabled&&currentUser?.id===user.id&&currentUser.role===liveUser?.role,404,"事项不可用");
+          }
+          return {...result,...(rsiStatuses.length&&{rsiStatuses}),canReply:ordinaryReply||regrant||!!cadenceBinding,...(updateReceipt&&{updateReceipt}),...(anchor.rsi?.kind==="plan"&&{replyMode:cadenceBinding?"rsi_cadence":regrant?"rsi_regrant":"rsi_history"})};
         }
         return result;
       }

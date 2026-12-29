@@ -804,7 +804,7 @@ const employeeTone = computed(() =>
     : "ok",
 );
 const scheduledTaskCount = computed(() =>
-  (employee.value.tasks || []).filter((t) => !!t.schedule && !t.scheduleTemplateId && !ended(t.status)).length,
+  (employee.value.tasks || []).filter((t) => !!t.schedule && !t.rsi && !t.scheduleTemplateId && !ended(t.status)).length,
 );
 const employeeCounts = computed(() => ({ tasks: personalAttentionCount.value || activeTasks.value.length, attention: personalAttentionCount.value, schedule: scheduledTaskCount.value, memories: employee.value.memories?.length || 0 }));
 function defaultTaskFilter() {

@@ -4,6 +4,7 @@ import MatterActivity from "./MatterActivity.vue";
 import MatterExecutionRecords from "./MatterExecutionRecords.vue";
 import TaskSearchModal from "./TaskSearchModal.vue";
 import Icon from "./Icon.vue";
+import RsiMatterStatus from "./RsiMatterStatus.vue";
 import RevisionButtons from "./RevisionButtons.vue";
 import {useOutbox,sharedOutboxStore} from "./use-outbox.js";
 import MessageText from "./MessageText.vue";
@@ -32,6 +33,7 @@ async function searchRemote(q,status,_member,includeSilent,signal){const params=
 watch(()=>props.active,active=>{if(!active)recordSearch.value=false;});
 const listing=ref(false),directory=shallowRef([]),directoryCursor=ref(""),selected=ref("");
 const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),inline=shallowRef(null),problem=ref(""),busy=ref(false),busyDetail=ref(false),passiveBusy=ref(false),loaded=ref(false);
+const rsiStatuses=shallowRef([]);
 const archive=shallowRef([]),archiveCursor=ref(""),archiveOpen=ref(false);
 const choice=computed(()=>directory.value.find(item=>item.id===selected.value));
 const changingAttention=ref(false),attentionError=ref("");
@@ -130,7 +132,7 @@ let generation=0,directoryGeneration=0,directoryAbort=null,abort=null,detailAbor
 const background=coalescedViewportRead(refreshCurrent);
 const E=encodeURIComponent;
 function invalidate(){background.cancel();passiveBusy.value=false;refreshPending=false;detailRootKey="";projectionEpoch++;archiveEpoch++;confirmedReply.value=false;rsiHistory.value=false;rsiRegrant.value=false;rsiCadence.value=false;++generation;abort?.abort();detailAbort?.abort();busyDetail.value=false;detail.value=null;inline.value=null;}
-function clear(){recordOrigin.value=null;cards.value=[];cursor.value="";title.value="";loaded.value=false;problem.value="";archive.value=[];archiveCursor.value="";archiveOpen.value=false;}
+function clear(){rsiStatuses.value=[];recordOrigin.value=null;cards.value=[];cursor.value="";title.value="";loaded.value=false;problem.value="";archive.value=[];archiveCursor.value="";archiveOpen.value=false;}
 // A new directory head can be projected while a compact detail hides
 // the directory. Retain that exact receipt only for the newest successful
 // scoped directory read; acknowledge when the actual directory is shown.
@@ -141,7 +143,7 @@ function flushDirectoryPresentation(){
  directoryPresentation=undefined;emit("seen-update","intent",p.receipt,p.bot);
 }
 watch([compact,mobileDetail],()=>{void nextTick(flushDirectoryPresentation);});
-watch(()=>props.readOnly,()=>{directoryPresentation=undefined;},{flush:"sync"});
+watch(()=>props.readOnly,()=>{directoryPresentation=undefined;rsiStatuses.value=[];},{flush:"sync"});
 async function list(more=false,preferred=props.preferredTaskId,reload=true,retry=true){
  if(!props.active)return;
  directoryPresentation=undefined;
@@ -214,7 +216,7 @@ async function load(more=false){
  const v=await props.api("/employees/"+E(bot)+"/tasks/"+E(c.anchor)+"/matter-feed?"+q,"GET",undefined,{signal:req.signal});
  if(dead||token!==generation)return;
  if(v.matterId!==c.id||v.lane!==mode||!Array.isArray(v.cards))throw Error("stale");
- confirmedReply.value=v.canReply===true;rsiHistory.value=v.replyMode==="rsi_history";rsiRegrant.value=v.replyMode==="rsi_regrant";rsiCadence.value=v.replyMode==="rsi_cadence";title.value=v.title;cards.value=[...new Map([...(more?cards.value:[]),...v.cards].map(i=>[i.key,i])).values()];cursor.value=v.before||"";loaded.value=true;projectionEpoch++;await nextTick();if(more&&detailScroll.value)detailScroll.value.scrollTop=oldTop+Math.max(0,detailScroll.value.scrollHeight-oldHeight);
+ confirmedReply.value=v.canReply===true;rsiHistory.value=v.replyMode==="rsi_history";rsiRegrant.value=v.replyMode==="rsi_regrant";rsiCadence.value=v.replyMode==="rsi_cadence";title.value=v.title;rsiStatuses.value=v.rsiStatuses||[];cards.value=[...new Map([...(more?cards.value:[]),...v.cards].map(i=>[i.key,i])).values()];cursor.value=v.before||"";loaded.value=true;projectionEpoch++;await nextTick();if(more&&detailScroll.value)detailScroll.value.scrollTop=oldTop+Math.max(0,detailScroll.value.scrollHeight-oldHeight);
  if(v.updateReceipt&&props.active&&token===generation&&bot===props.employeeId&&showingDetail.value&&!detail.value&&!archiveOpen.value)emit("seen-update","intent",v.updateReceipt,bot);
 
  }catch{if(!dead&&token===generation){clear();problem.value="这份事项记录暂时不可查看。";}}
@@ -289,7 +291,7 @@ async function refreshCurrent(signal,live){
   // Apply the newly authorized range atomically. Keep the chosen report
   // and scroll position in place; never reopen after a user explicitly
   // closes it or selects another version while this background read runs.
-  confirmedReply.value=page.first.canReply===true;rsiHistory.value=page.first.replyMode==="rsi_history";rsiRegrant.value=page.first.replyMode==="rsi_regrant";rsiCadence.value=page.first.replyMode==="rsi_cadence";title.value=page.first.title;
+  confirmedReply.value=page.first.canReply===true;rsiHistory.value=page.first.replyMode==="rsi_history";rsiRegrant.value=page.first.replyMode==="rsi_regrant";rsiCadence.value=page.first.replyMode==="rsi_cadence";title.value=page.first.title;rsiStatuses.value=page.first.rsiStatuses||[];
   cards.value=[...new Map(page.rows.filter(i=>validity===intentReadFence||i.kind!=="intent").map(i=>[i.key,i])).values()];cursor.value=page.before;problem.value="";projectionEpoch++;
   if(originals&&archiveOpen.value&&archive.value===priorArchive){archive.value=[...new Map(originals.rows.map(r=>[r.task,r])).values()];archiveCursor.value=originals.before;archiveEpoch++;}
   const visibleSource=key=>!!key&&cards.value.some(x=>x.key===key);
@@ -470,14 +472,15 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
        <div class="detail-nav">
         <button v-if="compact" type="button" class="circle-control directory-back" aria-label="返回事项列表" @click="backToDirectory()"><Icon name="back" :size="20"/></button>
         <span class="matter-symbol" :data-state="choice.activity"><Icon :name="choice.activity==='waiting'?'clock':choice.historical?'archive':'tasks'" :size="20"/></span>
-        <div class="matter-heading"><h2 ref="detailHeading" tabindex="-1">{{title||choice.title||'未命名事项'}}</h2><span class="matter-status" :data-state="choice.activity">{{statusLabel(choice)}}</span><span v-if="choice.tag" class="item-tag matter-tag">#{{choice.tag}}</span>
+        <div class="matter-heading"><h2 ref="detailHeading" tabindex="-1">{{title||choice.title||'未命名事项'}}</h2><span v-if="!rsiStatuses.length" class="matter-status" :data-state="choice.activity">{{statusLabel(choice)}}</span><span v-if="choice.tag" class="item-tag matter-tag">#{{choice.tag}}</span>
         </div>
         <div class="menu-position"><button type="button" class="circle-control" aria-label="事项菜单" :aria-expanded="menu" @click="menu=!menu"><Icon name="more" :size="20"/></button>
          <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showExecutions($event)"><Icon name="tasks" :size="16"/>执行记录</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>历史原件</button><button type="button" @click="menu=false;emit('open-artifacts',choice)"><Icon name="archive" :size="16"/>查看此事项产物</button><button v-if="choice.attention?.marked" type="button" :disabled="changingAttention" @click="menu=false;removeLegacyPreference()">移除旧个人收藏</button></div>
         </div>
         <button v-if="sidePanel&&compact" class="circle-control" type="button" aria-label="关闭右侧工作区" title="收起右侧工作区" @click="emit('close')"><Icon name="close" :size="18"/></button>
        </div>
-       <p v-if="!detail&&!archiveOpen" class="headline-summary">{{latest(choice)?shortTime(latest(choice).at)+'：'+preview(latest(choice)):summary(choice)}}</p>
+       <RsiMatterStatus v-for="status in rsiStatuses" :key="status.plan" :status="status" :employee-id="employeeId" :api="api" :read-only="readOnly" :show-direction="(title||choice.title)!=='RSI · '+status.direction&&(title||choice.title)!==status.direction" @refresh="queueRefresh"/>
+       <p v-if="!detail&&!archiveOpen&&(!rsiStatuses.length||latest(choice))" class="headline-summary">{{latest(choice)?shortTime(latest(choice).at)+'：'+preview(latest(choice)):summary(choice)}}</p>
        <p v-if="attentionError" class="attention-error" role="status">{{attentionError}}</p>
        <div v-if="choice.attention?.requests.length&&!detail&&!archiveOpen" class="personal-requests" :aria-label="'需要关注：'+attentionText(choice)">
         <span class="personal-request-heading"><Icon name="hand" :size="16"/>需要关注<small>{{attentionText(choice)}}</small><small v-if="choice.attention.requests.length>1"> · {{choice.attention.requests.length}} 项</small></span>
@@ -529,8 +532,8 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
          </button>
         </li>
        </ol>
-       <p v-if="!cards.length&&!cursor" class="empty">还没有已登记的产物。当前没有已记录的进行中意图。</p>
-       <p v-else-if="!cursor&&!hasCurrentIntent" class="empty small-state">当前没有已记录的进行中意图。</p>
+       <p v-if="!cards.length&&!cursor" class="empty">{{rsiStatuses.length?"还没有已发布的产物。":"还没有已登记的产物。当前没有已记录的进行中意图。"}}</p>
+       <p v-else-if="!cursor&&!hasCurrentIntent&&!rsiStatuses.length" class="empty small-state">当前没有已记录的进行中意图。</p>
        <button v-if="!archiveOpen" class="ghost original-link" :disabled="busyDetail" @click="showExecutions">查看执行记录 <Icon name="right" :size="14"/></button>
       </template>
      </div>

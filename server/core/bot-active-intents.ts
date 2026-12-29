@@ -9,6 +9,7 @@ import {effectiveIntent,validIntent,intentId,intentDetail,type RequirementVersio
 import {memberKey,currentMatterReply,registeredMatter,type MatterRecord} from "./matters";
 import {readRsiMatterGrant,rsiPresentationOrigin,validRsiCadenceRevision,type RsiMatterGrant} from "./rsi-matter";
 import {contextRsiInterval,currentRsiPlan} from "./rsi";
+import {projectRsiStatus,type RsiStatus} from "./rsi-status";
 import {taskTagFields,taskCreator,taskDialogSource,historyPublicationGrant,getShare} from "./bot-sharing";
 import {modelHistoryMessage} from "./retired-task-history";
 import {RETIRED_TASK_HISTORY} from "./retired-task-history";
@@ -23,7 +24,7 @@ type Position={at:number;seq:number};
 type CandidateRow={id:string;seq:number;intent_at?:number};
 type Ref={kind:string;task:string;src:string;member:string;binding?:string;at:number;seq:number;privateIntent?:boolean};
 export type ActiveIntentCorrectionRef={key:string;slot:string;task:string;matterId:string;anchorTaskId:string;revision:number;fence:string};
-type Card={key:string;slot:string;at:number;task:string;taskTitle:string;tag?:string;status:string;matter:{id:string;anchor:string;title:string};version:number;current:boolean;rsiGrant?:true;title:string;text:string;detail?:string;intentFields?:{label:string;value:string}[];older?:string;newer?:string;legacy?:true};
+type Card={key:string;slot:string;at:number;task:string;taskTitle:string;tag?:string;status:string;matter:{id:string;anchor:string;title:string};version:number;current:boolean;rsiGrant?:true;title:string;text:string;detail?:string;intentFields?:{label:string;value:string}[];older?:string;newer?:string;legacy?:true;rsiStatus?:RsiStatus};
 type CatalogueScope=NonNullable<Awaited<ReturnType<HistoryCatalog["activeIntentScope"]>>>;
 type Projected={current:Card;versions:Card[];pos:Position};
 function keyFor(e:string,t:Task,s:CatalogueScope,v:RequirementVersion){
@@ -81,7 +82,7 @@ async function projectOwnerGrant(store:Store,e:string,owner:string,view:ReadView
  const found=(await store.matterTasksByIds([row.id],["rsi"])).get(row.id),t=found?.task as Task|undefined;
  if(found?.employee!==e||!t||!t.rsi||t.rsi.source!=="chat"||t.rsi.kind!=="plan"||!t.chatSource||!activeHistory(t.status)||!legal(t.createdAt))return;
  const profile=e==="default"?await store.get<any>("employee",null):await store.object<any>("employee",e);
- if(!profile?.rsiEnabled||profile.ownerId!==owner||profile.chatSession!==t.chatSource.session||!currentRsiPlan(t,t,owner))return;
+ if(!profile||profile.ownerId!==owner||profile.chatSession!==t.chatSource.session||!currentRsiPlan(t,t,owner))return;
  const release=await readRsiMatterGrant(store,e,owner,t);if(!release)return;
  const source=await modelHistoryMessage(store,t.chatSource.session,t.chatSource.seq);
  if(source?.role!=="user"||source.actorId!==owner||!source.text||source.text.trim()!==t.text||source.group||source.quote||source.notice||source.runtime||source.taskInput)return;
@@ -99,10 +100,11 @@ async function projectOwnerGrant(store:Store,e:string,owner:string,view:ReadView
  }
  if(!await validRsiCadenceRevision(store,e,owner,t,release.grant))return;
  const slot=ownerGrantIntentSlot(e,owner,t.id,release.grant,matter.id);
+ const rsiStatus=await projectRsiStatus(store,e,owner,t,profile,view.writable);if(!rsiStatus||rsiStatus.matter!==matter.id)return;
  const cadence=t.rsi.cadence,interval=contextRsiInterval(t);
  const key=Buffer.from(t.id).toString("base64url")+"."+(cadence?digest([slot,cadence.revision]):slot);
  const card:Card={key,slot,at:t.createdAt,task:t.id,taskTitle:matter.title,...taskTagFields(t,view.share),status:t.status,matter:{id:matter.id,anchor:matter.anchorTaskId||matter.rootTaskId,title:matter.title},
-  version:1+(cadence?.revision??0),current:true,rsiGrant:true,title:t.text,text:interval?"每批完成后，等 "+interval+" 分钟再检查":"由你委托，持续跟进",...(full&&{detail:t.text,...(interval&&{intentFields:[{label:"当前复扫周期",value:interval+" 分钟"}]})})};
+  rsiStatus,version:1+(cadence?.revision??0),current:true,rsiGrant:true,title:t.text,text:interval?"每批完成后，等 "+interval+" 分钟再检查":"由你委托，持续跟进",...(full&&{detail:t.text,...(interval&&{intentFields:[{label:"当前复扫周期",value:interval+" 分钟"}]})})};
  return {current:card,versions:[card],pos:{at:t.createdAt,seq:Number(row.seq)}};
 }
 async function projectTask(store:Store,e:string,owner:string,view:ReadView,catalog:HistoryCatalog,row:{id:string;seq:number},t:Task,full:boolean):Promise<Projected|undefined>{
@@ -154,7 +156,7 @@ async function fence(store:Store,e:string,owner:string,view:ReadView,found:Proje
     const grant=await projectOwnerGrant(store,e,owner,view,{id:t.id,seq},false);
     if(!grant)continue;
     if(grant.current.key!==p.current.key||seq!==p.pos.seq){changed=true;continue;}
-    valid.push({...p,current:{...p.current,status:t.status}});continue;
+    valid.push({...p,current:{...p.current,status:t.status,rsiStatus:grant.current.rsiStatus}});continue;
    }
    const current=effectiveIntent(t);if(!current||await store.object(RETIRED_TASK_HISTORY,t.id))continue;
    const s=await catalog.activeIntentScope(t.id);if(!s)continue;
@@ -244,7 +246,7 @@ export async function readBotActiveIntents(store:Store,e:string,owner:string,vie
   const first=(await projections(store,e,owner,view,await freshRows(store,e,[task]),true))[0];
   if(!first?.versions.some(v=>v.key===exact))return;
   const final=await fence(store,e,owner,view,[first]);if(!final.valid.length)return;
-  const card=first.versions.find(v=>v.key===exact);return card?{card:{...card,status:final.valid[0].current.status}}:undefined;
+  const card=first.versions.find(v=>v.key===exact);return card?{card:{...card,status:final.valid[0].current.status,...(final.valid[0].current.rsiStatus&&{rsiStatus:final.valid[0].current.rsiStatus})}}:undefined;
  }
  const start=await unseal(store,before,scopeKey),size=Math.max(16,Math.min(64,limit+1));
  let frontier=start,exhausted=false,found:Projected[]=[];
