@@ -1,3 +1,4 @@
+import { planDeliveryGuardRows, readDeliveryGuardRows } from "./retired-task-history";
 import { createHash } from "node:crypto";
 import type { Message, Session, Store } from "./store";
 import type { Proof } from "./delivery-review";
@@ -86,9 +87,16 @@ export async function phaseReceiptAliases(store:Store,root:Session,boundary:numb
   async function current() {
     // Re-read precise provenance before any acceptance, including retry and
     // asynchronously returned decisions. The existing scope fence is separate.
+    if(!bindings.length)return true;
+    const plan=planDeliveryGuardRows(bindings.flatMap(({p})=>[
+      {session:root.id,seqs:[p.seq,p.phase.seq]},{session:p.stage,seqs:[p.obs]}]));
+    const live=plan?await readDeliveryGuardRows(store,plan,bindings.map(({p})=>p.stage)):undefined;
     for(const b of bindings) {
       const {p}=b;
-      const [rootRow,author,stage,receipt]=await Promise.all([
+      const [rootRow,author,stage,receipt]=live?[
+        live.get(root.id)?.rows.get(p.seq),live.get(root.id)?.rows.get(p.phase.seq),
+        live.get(p.stage)?.source,live.get(p.stage)?.rows.get(p.obs),
+      ]:await Promise.all([
         store.message(root.id,p.seq),store.message(root.id,p.phase.seq),
         store.session(p.stage).catch(()=>undefined),store.message(p.stage,p.obs),
       ]);

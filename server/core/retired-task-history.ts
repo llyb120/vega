@@ -45,6 +45,54 @@ export async function currentReceiptSnapshot(store:Store,session:string,seqs:rea
   if(!source||source.id!==session)return;
   return {source,cut,rows};
 }
+/** One exact bounded guard input, not a permission or verdict. Each invocation
+ * captures fresh rows at one database read instant. No cross-invocation
+ * reuse, including after asynchronous external archive/credential checks. */
+export function planDeliveryGuardRows(requests:readonly {session:string;seqs:readonly number[]}[]){
+  const keys=new Map<string,Set<number>>();
+  for(const {session,seqs} of requests){
+    if(!session||seqs.some(n=>!Number.isSafeInteger(n)||n<1))return;
+    let set=keys.get(session);if(!set){set=new Set();keys.set(session,set);}
+    for(const seq of seqs)set.add(seq);
+  }
+  if(!keys.size||keys.size>32||[...keys.values()].reduce((n,v)=>n+v.size,0)>256)return;
+  return keys;
+}
+export async function readDeliveryGuardRows(store:Store,plan:NonNullable<ReturnType<typeof planDeliveryGuardRows>>,aliasFrames?:readonly string[]){
+  const sessions=[...plan.keys()],receipts=[...plan].filter(([,seqs])=>seqs.size);
+  // Alias provenance had no root/cut/MAX dependency of its own: read its
+  // child frames and exact author/receipt rows only. Requirement current()
+  // separately requests the whole frame/cut/MAX snapshot as before.
+  const frames=aliasFrames?[...new Set(aliasFrames)]:sessions;
+  if(!frames.length||frames.some(id=>!plan.has(id)))throw Error("Invalid delivery guard frame scope");
+  const expected=new Set(receipts.flatMap(([session,seqs])=>[...seqs].map(seq=>JSON.stringify([session,seq]))));
+  const query=await store.all("SELECT 'frame' AS guard_kind,s.id AS guard_session,0 AS seq,s.data,"+
+    (aliasFrames?"0":"(SELECT COALESCE(MAX(m.seq),0) FROM messages m WHERE m.session=s.id)")+
+    " AS last_seq FROM sessions s WHERE s.id IN ("+frames.map(()=>"?").join(",")+")"+
+    (aliasFrames?"":" UNION ALL SELECT 'cut' AS guard_kind,id AS guard_session,0 AS seq,data,0 AS last_seq FROM objects WHERE kind=? AND id IN ("+
+      sessions.map(()=>"?").join(",")+")")+
+    (receipts.length?" UNION ALL SELECT 'receipt' AS guard_kind,session AS guard_session,seq,data,0 AS last_seq FROM messages WHERE "+
+      receipts.map(([,seqs])=>"(session=? AND seq IN ("+[...seqs].map(()=>"?").join(",")+"))").join(" OR "):""),
+    ...frames,...(aliasFrames?[]:[RETIRED_SESSION_CONTEXT,...sessions]),...receipts.flatMap(([session,seqs])=>[session,...seqs]));
+  type Guard={source?:Session;cut?:SessionCut;last?:number;rows:Map<number,Message>};
+  const out=new Map<string,Guard>(sessions.map(id=>[id,{rows:new Map()}]));
+  const seen=new Set<string>();
+  for(const row of query){
+    const target=out.get(row.guard_session),seq=Number(row.seq),key=JSON.stringify([row.guard_kind,row.guard_session,seq]);
+    if(!target||seen.has(key)||typeof row.data!=="string")throw Error("Invalid delivery guard row snapshot");
+    seen.add(key);
+    if(row.guard_kind==="frame"){
+      const value=JSON.parse(row.data) as Session,n=Number(row.last_seq);
+      if(value.id!==row.guard_session||!Number.isSafeInteger(n)||n<0)throw Error("Invalid delivery guard frame");
+      target.source=value;if(!aliasFrames)target.last=n;
+    }else if(row.guard_kind==="cut")target.cut=JSON.parse(row.data);
+    else if(row.guard_kind==="receipt"){
+      if(!expected.has(JSON.stringify([row.guard_session,seq])))throw Error("Unexpected delivery guard receipt");
+      target.rows.set(seq,{...JSON.parse(row.data),seq});
+    }else throw Error("Invalid delivery guard kind");
+  }
+  return out;
+}
 export function deliveryOwnerBinding(token: string | undefined) {
   return createHash("sha256").update(JSON.stringify(["vega-delivery-owner", token ?? null])).digest("hex");
 }

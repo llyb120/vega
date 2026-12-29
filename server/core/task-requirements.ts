@@ -5,7 +5,7 @@ import { fileRefBucket, fileRefKey, safeFileName, type FileRef } from "./attachm
 import { parseTree, type Node, type ParseError } from "jsonc-parser";
 import { taskDialogSource, getShare } from "./bot-sharing";
 import { scopedFramePhase } from "./frame-evidence";
-import { modelHistoryMessage, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
+import { planDeliveryGuardRows, readDeliveryGuardRows, modelHistoryMessage, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
 import { containsSensitiveEnvelope } from "./review-evidence-store";
 import { coverageObservation, coverageAnchors, receiptDigest, type Coverage, type CoverageItem, type CoverageAnchor } from "./coverage";
 import { TASK_BRIEF_KIND, taskRequirementKind as kind, type Message, type Session, type Store } from "./store";
@@ -1418,17 +1418,27 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
     }
     const liveBrief=await store.object<{coverage?:Coverage;phases?:{phaseSession:string}[]}>(TASK_BRIEF_KIND,root.id);
     if(registeredDigest&&sha(liveBrief?.coverage?.cycle===cycle?liveBrief.coverage:undefined)!==registeredDigest)return false;
-    for(const snapshot of snapshots){
-      const s=snapshot.session,live=await store.session(s.id).catch(()=>undefined),cut=await retiredContext(store,s.id);
+    const guardInputs=snapshots.map(snapshot=>({snapshot,rows:snapshot.rows.filter(r=>used.has(canonicalRef(root,snapshot.session,r.seq!)))}));
+    // The writer's existing frame view already serves metadata. For the
+    // common single empty source its only original query is MAX(seq); do
+    // not transfer a full frame again merely to use the batch path.
+    const trivialWriter=store.db.inTransaction&&guardInputs.length===1&&!guardInputs[0]!.rows.length;
+    const plan=trivialWriter?undefined:planDeliveryGuardRows(guardInputs.map(({snapshot,rows})=>({session:snapshot.session.id,seqs:rows.map(r=>r.seq!)})));
+    const batch=plan?await readDeliveryGuardRows(store,plan):undefined;
+    for(const {snapshot,rows} of guardInputs){
+      const s=snapshot.session,frame=batch?.get(s.id),
+        live=batch?frame?.source:await store.session(s.id).catch(()=>undefined),
+        cut=batch?frame?.cut:await retiredContext(store,s.id);
       if(!live||live.ownerId!==s.ownerId||live.employeeId!==s.employeeId||live.taskId!==s.taskId||
         live.groupId!==s.groupId||live.taskGroupId!==s.taskGroupId||live.botUserId!==s.botUserId||
         live.phaseSeq!==s.phaseSeq||live.phaseCallId!==s.phaseCallId||live.checkpointSeq!==s.checkpointSeq||
         !isDeepStrictEqual(live.phaseRuns,s.phaseRuns)||s.id!==root.id&&(!scopedFramePhase(root,live,true)||live.turnInProgress)||
-        cut?.whole||cut?.generation!==snapshot.cut||await store.lastSeq(s.id)!==snapshot.last||
+        cut?.whole||cut?.generation!==snapshot.cut||(batch?frame?.last:await store.lastSeq(s.id))!==snapshot.last||
         s.id!==root.id&&!isDeepStrictEqual(liveBrief?.phases?.find(p=>p.phaseSession===s.id),snapshot.phaseEntry))return false;
-      const rows=snapshot.rows.filter(r=>used.has(canonicalRef(root,s,r.seq!)));
-      for(let i=0;i<rows.length;i+=256){const batch=rows.slice(i,i+256),actual=new Map((await store.messagesBySeqs(s.id,batch.map(r=>r.seq!))).map(r=>[r.seq,r]));
-        if(batch.some(r=>!isDeepStrictEqual(actual.get(r.seq),r)))return false;}
+      if(batch){
+        if(rows.some(r=>!isDeepStrictEqual(frame?.rows.get(r.seq!),r)))return false;
+      }else for(let i=0;i<rows.length;i+=256){const part=rows.slice(i,i+256),actual=new Map((await store.messagesBySeqs(s.id,part.map(r=>r.seq!))).map(r=>[r.seq,r]));
+        if(part.some(r=>!isDeepStrictEqual(actual.get(r.seq),r)))return false;}
     }
     return true;
   }};
