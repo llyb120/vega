@@ -1060,12 +1060,35 @@ onBeforeUnmount(() => {
 .model-name small { overflow: hidden; color: var(--muted); font-family: var(--mono); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .chev { flex: none; color: var(--muted); transition: transform .15s ease; }
 .model-row.open .chev, .advanced[open] .chev { transform: rotate(90deg); }
-.model-edit { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; flex-basis: 100%; padding: 4px 6px 8px 28px; }
+.model-edit { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; gap: 8px; flex-basis: 100%; padding: 4px 6px 8px 28px; }
 .model-edit.with-protocol { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.model-display-name { display: grid; align-content: start; justify-items: start; gap: 4px; min-width: 0; }
-.model-display-name label { width: 100%; min-width: 0; }
-.model-display-name small { overflow-wrap: anywhere; }
-.model-edit > label, .model-display-name label { display: grid; gap: 4px; font-size: 12px; }
+/* Helper text and reset actions belong below their own control, not to a shared input row. */
+.model-display-name { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.model-display-name label { flex: 0 0 100%; }
+.model-display-name small { min-width: 0; overflow-wrap: anywhere; }
+.model-edit > label, .model-display-name label { display: grid; align-content: start; gap: 4px; min-width: 0; font-size: 12px; }
+.model-edit > label > :is(input, select), .model-display-name input { width: 100%; }
+.model-edit > label > :is(input, select):focus, .model-display-name input:focus { outline: none; border-color: var(--accent); box-shadow: none; }
+.model-edit > label > :is(input, select):focus-visible, .model-display-name input:focus-visible { box-shadow: 0 0 0 1px var(--accent); }
+@media (forced-colors: active) {
+  .model-edit > label > :is(input, select):focus-visible, .model-display-name input:focus-visible { outline: 2px solid Highlight !important; outline-offset: 1px; }
+}
+/* Keep the real select and its native keyboard / touch / older-browser fallback. */
+@supports (appearance: base-select) and selector(::picker(select)) {
+  @media (hover: hover) and (pointer: fine) and (forced-colors: none) {
+    .model-edit select, .model-edit select::picker(select) { appearance: base-select; }
+    .model-edit select::picker-icon { display: none; } /* The field already has Vega's chevron. */
+    .model-edit select::picker(select) {
+      min-inline-size: anchor-size(width); max-inline-size: calc(100vw - 16px);
+      max-block-size: min(16rem, 50dvh); overflow: auto; margin-block: 4px; padding: 4px;
+      border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); color: var(--text); box-shadow: var(--sh-lg);
+    }
+    .model-edit select option { display: flex; align-items: center; gap: 8px; min-height: var(--control-h); padding: 5px 8px; border-radius: var(--r-sm); }
+    .model-edit select option:checked { background: var(--accent-softer); color: var(--accent); }
+    .model-edit select option:is(:hover, :focus-visible) { background: var(--surface-2); outline: 1px solid var(--border-strong); outline-offset: -1px; }
+    .model-edit select option::checkmark { order: 1; margin-inline-start: auto; }
+  }
+}
 .badge.proto-responses { background: var(--accent-soft); color: var(--accent); }
 .model-flags { display: flex; gap: 16px; grid-column: 1 / -1; }
 .model-efforts { grid-column: 1 / -1; display: grid; gap: 6px; padding-top: 6px; border-top: 1px dashed var(--border); }
