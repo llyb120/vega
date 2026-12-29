@@ -6,13 +6,21 @@ import {setTheme} from "/web/src/theme.js";
 const fixture=window.__matterFixture,result=document.getElementById("result"),params=new URL(location.href).searchParams;
 const scenario=params.get("scenario")||"owner",nativeFetch=window.fetch.bind(window);
 const requests=[],errors=[];
+// Private synthetic fixture counters, without request bodies, URLs or user identifiers.
+window.__matterFixtureDiagnostic=()=>({
+ pending:requests.filter(r=>r.status==="pending").length,
+ recent:requests.slice(-6).map(r=>[r.method,r.status]),
+ appErrors:errors.length,
+});
+window.__matterFixtureStage="module initialized";
 let holdUnreadState=false, unreadStateReleases=[];
 let holdAttentionPath="",attentionHeld=null,attentionRelease,attentionArrived=false;
 let app, holdNext=false, holdRefreshHead=false, held=false, release,heldRefreshReceipt,heldExactReceipt,holdRecheckQuery=null,heldRecheckReceipt,recheckRelease,failRemovedExact=false,failedRemovedReceipt, holdChatSource=false, chatSourceHeld=false, chatSourceRelease, chatSourceArrived=false;
 function check(ok,label){if(!ok)throw Error(label+"; "+(document.body.innerText||"").slice(0,900)+"; "+errors.join(";"))}
 async function wait(fn,label,ms=12000){
+ window.__matterFixtureStage="wait: "+label;
  const end=Date.now()+ms;
- do{await nextTick();const value=fn();if(value)return value;await new Promise(r=>setTimeout(r,30))}while(Date.now()<end);
+ do{await nextTick();const value=fn();if(value){window.__matterFixtureStage="after: "+label;return value;}await new Promise(r=>setTimeout(r,30))}while(Date.now()<end);
  throw Error(label+"; "+(document.body.innerText||"").slice(0,1000)+"; errors="+errors.join(";")+"; requests="+JSON.stringify(requests.slice(-8)));
 }
 const panel=()=>document.querySelector(".matter-workspace"),contents=()=>panel()?.innerText||"";
@@ -94,16 +102,18 @@ async function choose(id){
 }
 (async()=>{
  try{
-  const username=["record-shared","readonly","rsi-readonly","rsi-native-regrant-readonly","rsi-cadence-active-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly","active-order-readonly","desktop-side-panel-readonly","workspace-unread-readonly","matter-attention-readonly"].includes(scenario)?"matter-viewer":["revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke","matter-attention-member"].includes(scenario)?"matter-member":"matter-owner";
+  const username=["compact-progress-shared","record-shared","readonly","rsi-readonly","rsi-native-regrant-readonly","rsi-cadence-active-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly","active-order-readonly","desktop-side-panel-readonly","workspace-unread-readonly","matter-attention-readonly"].includes(scenario)?"matter-viewer":["compact-progress-revoke","revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke","matter-attention-member"].includes(scenario)?"matter-member":"matter-owner";
   // Real local synthetic account: native browser cookie/CSRF login,
   // no mocked application API, no paid provider or actual user data.
+  window.__matterFixtureStage="synthetic login";
   const login=await nativeFetch("/api/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({username,password:fixture.password})});
   check(login.ok,"synthetic login failed");
+  window.__matterFixtureStage="login complete";
   const isIntent=scenario==="intentions"||scenario.startsWith("intention-");
   const removed=scenario==="refresh-remove-matter-slot"?fixture.removedMatter:scenario==="refresh-remove-artifact-slot"?fixture.removedArtifact:scenario==="refresh-remove-opened-slot"?fixture.removedOpened:scenario==="refresh-remove-recheck-slot"?fixture.removedRecheck:null;
   const unreadSample=scenario==="workspace-unread-readonly"?"readonly":scenario==="workspace-unread-matter"?"matter"+innerWidth:String(innerWidth);
   const attentionSample=scenario==="matter-attention-session-race"?"session":scenario==="matter-attention-member"?"member":scenario==="matter-attention-readonly"?"readonly":String(innerWidth);
-  const selectedBot=scenario.startsWith("matter-attention")?fixture.attentionBots[attentionSample].bot:scenario.startsWith("workspace-unread")?fixture.unreadBots[unreadSample]:scenario.startsWith("desktop-side-panel")?fixture.sideBot:scenario.startsWith("active-order")?fixture.activeOrderBot:removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi-cadence-active")?fixture.nativeCadenceBots[innerWidth===1280?1280:390].id:scenario.startsWith("rsi-native-regrant")?fixture.nativeRenewBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
+  const selectedBot=scenario==="compact-progress-rsi"?fixture.rsiBot:(scenario.startsWith("compact-progress")||scenario==="record-multiple")?fixture.compactBot:scenario.startsWith("matter-attention")?fixture.attentionBots[attentionSample].bot:scenario.startsWith("workspace-unread")?fixture.unreadBots[unreadSample]:scenario.startsWith("desktop-side-panel")?fixture.sideBot:scenario.startsWith("active-order")?fixture.activeOrderBot:removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi-cadence-active")?fixture.nativeCadenceBots[innerWidth===1280?1280:390].id:scenario.startsWith("rsi-native-regrant")?fixture.nativeRenewBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
   const coldAnchor=scenario==="nav-cold"?fixture.responsiveB:scenario==="nav-cold-readonly"?fixture.dotRoot:"";
   const directoryURL="/employees/"+encodeURIComponent(selectedBot)+"/intent";
   history.replaceState(null,"",(isIntent?"/employees/"+encodeURIComponent(selectedBot)+"/intentions":scenario==="artifacts"||scenario.startsWith("artifact-")||scenario.includes("refresh-artifact")||scenario==="refresh-paged-artifact"||scenario==="refresh-remove-artifact-slot"?"/employees/"+encodeURIComponent(selectedBot)+"/artifacts":directoryURL)+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
@@ -157,11 +167,52 @@ async function choose(id){
    if(["dot-reply","responsive-reply","rsi-cadence-active"].includes(scenario)&&method==="POST"&&u.pathname.endsWith("/messages")){receipt.body=JSON.parse(init.body);if(scenario==="dot-reply"&&requests.filter(r=>r.body?.matterReply).length===1)throw Error("synthetic lost acknowledgement");}
    return response;
   };
+  window.__matterFixtureStage="mount App";
   app=createVaporApp(App);app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
+  window.__matterFixtureStage="App mounted";
+  if(scenario.startsWith("compact-progress")){
+   const revokeActivity=scenario.endsWith("revoke"),shared=scenario.endsWith("shared")||revokeActivity,rsi=scenario.endsWith("rsi");
+   if(!rsi)check((await nativeFetch("/__matter_transition/compact-progress-fail",{method:"POST"})).ok,"actual retry failure status");
+   const canonical=rsi?fixture.rsiMatter:(await (await nativeFetch("/api/employees/"+selectedBot+"/matters?view=directory&from="+fixture.compactRoot)).json()).focused?.id;
+   check(canonical,"actual currently authorized matter identity");
+   const target=await wait(()=>entry(canonical),"actual matter in the directory");
+   await choose(target.dataset.matterId);await wait(()=>panel().querySelectorAll(".activity-rail li").length>=(rsi?2:4),"actual related executions in primary progress");
+   const list=()=>[...panel().querySelectorAll(".activity-rail li")];
+   const row=status=>list().find(e=>e.dataset.status===status);
+   if(rsi){
+    check(list().every(e=>e.innerText.includes("检查样例")&&!e.innerText.includes("专用检查")),"show actual RSI work, not plan or quiet scan");
+   }else{
+    check(row("running")?.querySelector("button.current")&&row("failed")?.querySelector(".chain-status-icon.danger")&&row("done")?.querySelector(".chain-status-icon.ok"),"real status ink and blue running row");
+    check(!row("failed").querySelector("button.current")&&!row("done").querySelector("button.current"),"terminal execution misleading blue");
+    check(!row("done").innerText.includes("结果：基于："),"historical source relationship misrepresented as result");
+    check(list().findIndex(e=>e.dataset.status==="running")<list().findIndex(e=>e.dataset.status==="failed"),"active first");
+    const done=row("done").querySelector("button");check(!!done.disabled===shared,"exact raw read capability, no raw IDs for shared");
+    check(list().every(e=>!e.innerText.includes("已取得三项原始材料，正核对其中一项差异。"))||!shared,"private owner-only progress leaked");
+    if(!shared){
+     done.click();await wait(()=>contents().includes("原始网页产物已保存")&&contents().includes("只读执行记录"),"primary status row opens actual raw log in one click");
+     history.back();await wait(()=>panel().querySelector(".activity-rail")?.getClientRects().length,"back to same matter");
+     if(innerWidth>=1280)check(document.querySelector(".employee-chat-layout")?.getClientRects().length,"desktop lost original chat");
+    }
+    check(panel().querySelectorAll('.feed li[data-kind="history_edge"]').length===2&&panel().querySelector('.feed li[data-kind="archive_report"]'),"real history edges and archived publication preserved");
+
+   }
+   if(revokeActivity){
+    const deniedScope=fixture.compactRoot;
+    check((await nativeFetch("/__matter_transition/compact-progress-revoke",{method:"POST"})).ok,"real member grant revoked");
+    const response=await nativeFetch("/api/employees/"+selectedBot+"/matters?view=records&lane=activity&anchor="+deniedScope);
+    check(response.status===403||response.status===404,"revoked reader can read statuses");
+    await wait(()=>!document.querySelector(".activity-rail li"),"revoked activity projection cleared");
+   }
+   check(!errors.length,"unexpected app error");result.textContent="PASS";return;
+  }
   if(["record-direct","record-multiple","record-shared","record-late"].includes(scenario)){
    const readOnly=scenario==="record-shared",multiple=scenario==="record-multiple",late=scenario==="record-late";
    if(multiple)check((await nativeFetch("/__matter_transition/record-add-previous",{method:"POST"})).ok,"bind distinct earlier session");
-   const target=await wait(()=>entries().find(e=>e.textContent.includes("历史独立记录")),"accessible historical matter");
+   const target=multiple?await (async()=>{
+    const canonical=(await (await nativeFetch("/api/employees/"+selectedBot+"/matters?view=directory&from="+fixture.compactRoot)).json()).focused?.id;
+    check(canonical,"actual multiple-record canonical matter");
+    return wait(()=>entry(canonical),"actual multiple-record matter");
+   })():await wait(()=>entries().find(e=>e.textContent.includes("历史独立记录")),"accessible historical matter");
    await choose(target.dataset.matterId);const go=await wait(()=>button(panel(),"查看执行记录"),"exact record entry");
    const chat=document.querySelector(".employee-chat-layout"),scroller=panel().querySelector(".detail-scroll");
    go.scrollIntoView({block:"nearest"});const top=scroller?.scrollTop,idx=requests.length;
@@ -180,7 +231,7 @@ async function choose(id){
     check(!panel().querySelector(".record-option")&&!requests.slice(idx).some(r=>r.path.includes("/sessions/")),"shared list disclosed raw session");
    }else if(multiple){
     await wait(()=>panel().querySelectorAll(".record-option").length===2,"two actual distinct targets including prior, no duplicate");
-    check(!requests.slice(idx).some(r=>r.path.endsWith("/sessions/"+fixture.directSession)),"multi selection prefetched transcript");
+    check(!requests.slice(idx).some(r=>r.path.endsWith("/sessions/"+fixture.compactSession)),"multi selection prefetched transcript");
     const prev=[...panel().querySelectorAll(".record-option")].find(e=>e.textContent.includes("历史记录"));check(prev,"distinguish earlier same-title run");prev.click();
     await wait(()=>contents().includes("仅历史执行可见的真实日志"),"original selected session text, no confirmation");
     check((await nativeFetch("/__matter_transition/record-remove-previous",{method:"POST"})).ok,"actual binding removed while open");
@@ -743,10 +794,18 @@ async function choose(id){
     const [v1,v2,v3,v4]=fixture.revisionBodies,ids=fixture.revisionIds,readonly=scenario.endsWith("readonly");
     await wait(()=>reports().length&&reports()[0].innerText.includes(v3),"published third revision must be the visible matter result");
     check(reports().length===1&&!contents().includes(v1)&&!contents().includes(v2)&&!contents().includes(v4),"one publication-led slot per exact family");
+    const activityRow=id=>panel()?.querySelector('[data-activity-task="'+id+'"]');
+    await wait(()=>activityRow(fixture.revisionTask)?.innerText.includes(v3),"compact status uses the actual released third report");
+    check(!activityRow(fixture.revisionTask).innerText.includes(v4),"unpublished summary in activity");
+    check(!requests.some(r=>r.path.includes("/delivery-versions/")&&r.path.includes("/tasks/"+fixture.revisionTask+"/")),"compact results prefetch exact private report bodies");
+    const activityReply=await nativeFetch("/api/employees/"+fixture.revisionBot+"/matters?view=records&lane=activity&anchor="+fixture.revisionTask);
+    check(activityReply.ok,"actual authorized activity endpoint");
+    const activityData=await activityReply.json(),source=activityData.records.find(r=>r.task===fixture.revisionTask);
+    check(source&&source.status==="done"&&!source.note&&!source.noteKind&&fixture.revisionBodies.every(body=>!JSON.stringify(activityData).includes(body)),"terminal activity API carried mutable unpublished report content");
     const counts=()=>[requests.filter(r=>r.path.endsWith("/matter-feed")&&r.query.includes("exact=")).length,requests.filter(r=>r.path.includes("/delivery-versions/")&&!r.path.endsWith("/proof")).length];
     const open=()=>panel().querySelector("article.opened"),prev=()=>button(open(),"上一版"),next=()=>button(open(),"下一版");
     const shown=async(i,before)=>{await wait(()=>open()?.innerText.includes(fixture.revisionBodies[i]),"actual exact version "+(i+1));check(fixture.revisionBodies.every((text,j)=>i===j||!open().innerText.includes(text)),"versions mixed in report detail");
-      check(counts().every((c,k)=>c===before[k]+1),"each clicked revision reads just one exact event and one exact immutable version");
+      check(counts().every((c,k)=>c===before[k]+1),"each clicked revision reads just one exact event and one exact immutable version; before="+JSON.stringify(before)+" after="+JSON.stringify(counts())+" receipts="+JSON.stringify(requests.slice(-12)));
       const last=requests.filter(r=>r.path.includes("/delivery-versions/")&&!r.path.endsWith("/proof")).at(-1);check(last.path.endsWith("/"+ids[i]),"wrong selected version route");geometry();};
     let before=counts();reports()[0].querySelector(".milestone-link").click();await shown(2,before);
     check(button(open(),"HTML 预览")&&button(open(),"导出")&&button(open(),readonly?"查看批注":"批注"),"direct exact publication preview, export and annotation actions are missing");
@@ -807,6 +866,34 @@ async function choose(id){
       reports()[0].querySelector(".milestone-link").click();await wait(()=>open()?.innerText.includes(v3),"reopen exact current report after artifact");
       prev().click();await wait(()=>open()?.innerText.includes(v2),"actual previous report toolbar for final screenshot");
     }
+    // Run newly added state-changing activity checks only after the
+    // original exact one-read-per-click/version and annotation assertions.
+    // Otherwise these real SSE updates can legitimately coincide with a
+    // visibility recheck during that existing fast-path test.
+    if(open()){button(open(),"返回时间线").click();await wait(()=>reports().length===1,"return to published result after exact version checks");}
+    await choose(fixture.unpublishedMatter);
+    await wait(()=>activityRow(fixture.unpublishedTask),"completed lifecycle without a publication");
+    check(!activityRow(fixture.unpublishedTask).querySelector(".chain-item-note")&&!contents().includes(fixture.unpublishedText),"unpublished-only completion invented result");
+    await choose(fixture.revisionMatter);
+    await wait(()=>reports().length===1&&activityRow(fixture.revisionTask)?.innerText.includes(v3),"published revision remains the only current result");
+    // Reuse the same exact released-report / unreleased-saved-version
+    // fixture, now while its original execution is genuinely running.
+    check((await nativeFetch("/__matter_transition/revision-publication-live",{method:"POST"})).ok,"actual live execution transition");
+    await wait(()=>activityRow(fixture.revisionTask)?.dataset.status==="running","latest execution status must remain live");
+    if(!readonly)await wait(()=>activityRow(fixture.revisionTask)?.innerText.includes(fixture.revisionLiveNote),"actual latest live progress");
+    const liveRow=activityRow(fixture.revisionTask);
+    check(reports().length===1&&reports()[0].innerText.includes(v3)&&!contents().includes(v4),"newer saved draft displaced the only published result during live execution");
+    check(!liveRow.innerText.includes("结果：")&&!liveRow.innerText.includes(v3)&&!liveRow.innerText.includes(v4),"running activity confused progress with a conclusion");
+    const rowButton=liveRow.querySelector("button");
+    if(readonly)check(rowButton.disabled&&!liveRow.innerText.includes(fixture.revisionLiveNote),"shared reader acquired private live progress or execution access");
+    else{
+     const start=requests.length;rowButton.click();
+     await wait(()=>contents().includes(fixture.revisionLiveLog)&&contents().includes("只读执行记录"),"single click opens the exact live execution transcript");
+     check(requests.slice(start).some(r=>r.method==="GET"&&r.path.endsWith("/sessions/"+fixture.revisionSession))&&!requests.slice(start).some(r=>r.path.includes("/debug/")),"exact live source or authorization lost");
+     history.back();await wait(()=>activityRow(fixture.revisionTask)?.getClientRects().length,"back to same active matter");
+    }
+    check((await nativeFetch("/__matter_transition/revision-publication-restore",{method:"POST"})).ok,"restore exact version fixture state");
+    await wait(()=>activityRow(fixture.revisionTask)?.dataset.status==="done"&&activityRow(fixture.revisionTask)?.innerText.includes(v3),"published result restored after actual execution transition");
     result.textContent="PASS";return;
   }
   if(isIntent){

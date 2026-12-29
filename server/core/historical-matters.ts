@@ -3,6 +3,8 @@
 import {createHash} from "node:crypto";
 import type {Store} from "./store";
 import type {Task} from "./employee";
+import {isPendingDeliveryReview} from "../../shared/delivery-review-mode";
+import {isPartialDelivery} from "../../shared/task-delivery.js";
 import {registeredMatter,scopeKey,taskMatterScope,fitsTask,memberKey,LEGACY_MATTER_EDGE,type LegacyMatterEdge,type MatterRecord,type MatterMember,type MatterScope} from "./matters";
 import {canUseHistoryDialog,taskCreator,taskTagFields, type BotShare} from "./bot-sharing";
 import {publishedHistory,type DeliveryVersion} from "./delivery-versions";
@@ -50,7 +52,7 @@ export function validCatalogId(v:string){return isNative(v)||!!decodeId(v);}
 function title(t:Shape){return (typeof t.title==="string"&&t.title.trim())||(typeof t.text==="string"&&t.text.trim())||"未命名事项";}
 const cut=(s:string)=>Array.from(s.replace(/\s+/g," ").slice(0,320)).slice(0,80).join("");
 const fields=["id","employeeId","creatorId","title","tag","status","createdAt","finishedAt","matterId","chainId","chainSeq","businessParentId","parentId","retryOf","edgeKind","origin","group","creatorId","scheduleTemplateId","spawnedFromScheduleTemplateId","silent","dutyId","fromDuty","attentionSeq","revision"];
-function shape(store:Store,withIntent=false){
+function shape(store:Store,withIntent=false,withActivity=false){
  const sqlite=store.db.dialect==="sqlite";
  const obj=[...new Set(fields)].map(k=>"'"+k+"',JSON_EXTRACT(data,'$."+k+"')");
  // Booleans here are existence tests; large configs, request texts, outputs
@@ -75,6 +77,20 @@ function shape(store:Store,withIntent=false){
   "'humanApproval',CASE WHEN "+prompt("$.approval")+" OR "+prompt("$.approval.action")+" OR "+prompt("$.approval.summary")+" THEN 1 ELSE 0 END",
   "'attentionPrivateOwner',"+scalar("$.deliveryVersions"+(sqlite?"[#-1]":"[last]")+".ownerOnly"),"'attentionApprovalId',"+scalar("$.pendingActionApproval.actionId"));
 
+ if(withActivity){
+  const last=sqlite?"[#-1]":"[last]";
+  for(const k of ["deliveryQuality","hadApprovedPartial","deliveryReviewStatus","supplementPending"])obj.push("'"+k+"',JSON_EXTRACT(data,'$."+k+"')");
+  obj.push("'deliveryVersions',CASE WHEN JSON_EXTRACT(data,'$.deliveryVersions') IS NULL THEN NULL ELSE JSON_ARRAY(JSON_OBJECT('status',JSON_EXTRACT(data,'$.deliveryVersions"+last+".status'),'ownerOnly',JSON_EXTRACT(data,'$.deliveryVersions"+last+".ownerOnly'))) END",
+    "'lastProgressAt',"+scalar("$.progress"+last+".at"),
+    "'caveats',JSON_ARRAY(CASE WHEN LENGTH(TRIM("+scalar("$.caveats[0]")+"))>0 THEN 'present' ELSE NULL END)");
+  // The execution-status lane has no publication authority. Never extract
+  // task.summary/result/completion or a saved draft body, even for the BOT's
+  // owner. A completed task's mutable fields may already contain a later
+  // unannounced draft. Real published text comes from the existing feed.
+  const liveNote="("+scalar("$.status")+" IN ('queued','running','recovering','deferred','pending','in_progress','paused','blocked') AND "+scalar("$.deliveryVersions"+last+".ownerOnly")+" IS NULL)";
+  for(const [field,path] of [["lastProgressText","$.progress"+last+".text"],["queueReason","$.queueReason"]])
+   obj.push("'"+field+"',CASE WHEN "+liveNote+" THEN SUBSTR("+scalar(path)+",1,1200) ELSE NULL END");
+ }
  if(withIntent){
   // Select only the latest effective-version candidate from each active
   // source. Do not load old history arrays, full drafts or tool transcripts.
@@ -95,6 +111,16 @@ function parse(row:any):Shape|undefined{
 function after(before?:string){if(before===undefined)return [];const m=/^(\d{1,16}):(\d{1,16})$/.exec(before);
  if(!m||!integer(+m[1])||!integer(+m[2]))throw Error("Invalid history cursor");return [+m[1],+m[2]];}
 export const validHistoryCursor=(v:string)=>{try{after(v);return true;}catch{return false;}};
+function activityAfter(value:string|undefined){
+ if(value===undefined)return [];
+ const m=/^([01]):(\d{1,16}):(\d{1,16})$/.exec(value);
+ if(!m||!integer(+m[2])||!integer(+m[3]))throw Error("Invalid matter activity cursor");
+ return [+m[1],+m[2],+m[3]];
+}
+export const validMatterActivityCursor=(value:string)=>{try{activityAfter(value);return true;}catch{return false;}};
+const boundedNote=(v:unknown)=>typeof v==="string"?Array.from(v.replace(/\s+/g," ").trim()).slice(0,260).join(""):undefined;
+export type MatterActivity={task:string;title:string;status:string;at?:number;when:"finished"|"progress"|"created";partial?:boolean;tag?:string;noteKind?:"progress";note?:string};
+
 // A directory phase is distinct from an original-record cursor. The stamp
 // is computed only from the currently authorized active matters; it is not
 // a global task sequence, a grant, or a raw server-wide activity count.
@@ -865,6 +891,73 @@ export class HistoryCatalog {
   const seq=Number(k.slice(17,33)),when=Number(k.slice(0,16)),kind=k[34] as "a"|"r";
   const rows=await this.hydrate(await this.store.all("SELECT id,employee,created,seq,"+shape(this.store)+" AS doc FROM employee_tasks WHERE employee=? "+scope.where+" AND seq=? LIMIT 1",this.v.employee,...scope.args,seq));
   return rows[0]?await this.archiveTimelineCard({...rows[0],event_kind:kind,event_at:when},scope,k):undefined;
+ }
+ /** This lane describes executions, not deliverables. Read only bounded
+  * metadata of the selected matter, ordered by recorded activity globally.
+  * The cursor covers scanned rows even when retired or unrelated legacy
+  * candidates were rejected; an empty filtered page can still have more. */
+ async activity(id:string,before?:string,exactTask?:string){
+  const anchor=await this.task(id),entry=anchor&&await this.item(anchor);
+  if(!anchor||!entry||entry.anchor!==id)return;
+  const project=(t:Shape,r:{activity_at?:number}):MatterActivity|undefined=>{
+   // A dedicated RSI plan is a delegation, not a completed execution;
+   // scans/quiet checks never masquerade as new work.
+   if(dedicated(t)&&t.rsiKind!=="work"||t.rsiKind==="scan"||t.silent&&t.status==="done")return;
+   const status=isPendingDeliveryReview(t)?"review_pending":t.status;
+   const done=["done","completed","failed","stopped","cancelled","sealed"].includes(status);
+   const value=Number(r.activity_at),at=Number.isSafeInteger(value)&&value>0&&value<=8640000000000000?value:undefined;
+   const when=done&&integer(t.finishedAt)&&Number(t.finishedAt)>0?"finished":Number(t.lastProgressAt)>0?"progress":"created";
+   // Real progress of this exact assigned work may be explained, but
+   // terminal results require a publication receipt. Even the owner cannot
+   // derive one from mutable completion fields or an owner-only draft.
+   const privateOwner=t.deliveryVersions?.at(-1)?.ownerOnly;
+   const mayReadNote=!done&&taskCreator(t,this.v.owner)===this.v.user&&!privateOwner&&
+     !["approval","waiting","review_pending","review_paused"].includes(status);
+   const note=mayReadNote&&(boundedNote(t.lastProgressText)||boundedNote(t.queueReason));
+   return {task:t.id,title:cut(title(t)),status,...(at&&{at}),when,
+    ...(isPartialDelivery(t)&&{partial:true}),...taskTagFields(t,this.v.share),...(note&&{note,noteKind:"progress" as const})};
+  };
+  const sqlite=this.store.db.dialect==="sqlite",scalar=(column:string,path:string)=>sqlite?"JSON_EXTRACT("+column+",'"+path+"')":"JSON_UNQUOTE(JSON_EXTRACT("+column+",'"+path+"'))";
+  const num=(path:string)=>"CAST("+scalar("data",path)+" AS "+(sqlite?"INTEGER":"SIGNED")+")";
+  const status=scalar("data","$.status"),terminal="("+status+" IN ('done','completed','failed','stopped','cancelled','sealed','deleted'))";
+  const last=sqlite?"[#-1]":"[last]";
+  const atSql="CASE WHEN "+terminal+" AND "+num("$.finishedAt")+">0 THEN "+num("$.finishedAt")+" WHEN "+num("$.progress"+last+".at")+">0 THEN "+num("$.progress"+last+".at")+" ELSE created END";
+  const activeSql="CASE WHEN "+terminal+" THEN 0 ELSE 1 END";
+  let where="",args:any[]=[];
+  if(exactTask){where="AND id=?";args=[exactTask];}
+  else if(!isNative(entry.id)){
+   where=anchor.chainId?"AND chain_id=?":"AND id=?";args=[anchor.chainId||id];
+  }else{
+   // Use the authoritative member-kind index and task/chain index to
+   // form the candidate set before ranking it. This is not an employee-wide
+   // history fetch or a search across unrelated matter IDs.
+   const memberKind="matter-members:"+this.v.employee+":"+entry.id;
+   const members="SELECT "+scalar("data","$.taskId")+" FROM objects WHERE kind=?";
+   where="AND id IN ("+members+" UNION SELECT id FROM employee_tasks WHERE employee=? AND chain_id IN (SELECT chain_id FROM employee_tasks WHERE employee=? AND id IN ("+members+") AND chain_id IS NOT NULL)";
+   args=[memberKind,this.v.employee,this.v.employee,memberKind];
+   if(this.v.mine&&this.v.owner===this.v.user){
+    // The origin scope can also own exact handoff work. This merely selects
+    // candidates from recorded work and grant edges, never trusts them:
+    // primeRsi validates grant+work+member+owner before presentation.
+    where+=" UNION SELECT id FROM objects WHERE kind=? AND "+scalar("data","$.employee")+"=? AND "+scalar("data","$.owner")+"=? AND "+scalar("data","$.plan")+" IN (SELECT id FROM objects WHERE kind=? AND "+scalar("data","$.employee")+"=? AND "+scalar("data","$.owner")+"=? AND (id=? OR "+scalar("data","$.handoff.matterId")+"=?))";
+    args.push(RSI_MATTER_WORK,this.v.employee,this.v.owner,RSI_MATTER_GRANT,this.v.employee,this.v.owner,anchor.id,entry.id);
+   }
+   where+=")";
+  }
+  const records:MatterActivity[]=[];let cursor=before,more=false;
+  for(let i=0;i<3;i++){
+   const bounds=activityAfter(cursor);
+   const base="SELECT id,employee,created,seq,"+shape(this.store,false,true)+" AS doc,"+activeSql+" AS activity_active,"+atSql+" AS activity_at FROM employee_tasks WHERE employee=? "+where;
+   const rows=await this.hydrate(await this.store.all("SELECT * FROM ("+base+") AS activity"+(bounds.length?" WHERE (activity_active<? OR (activity_active=? AND (activity_at<? OR (activity_at=? AND seq<?))))":"")+" ORDER BY activity_active DESC,activity_at DESC,seq DESC LIMIT ?",this.v.employee,...args,...(bounds.length?[bounds[0],bounds[0],bounds[1],bounds[1],bounds[2]]:[]),20));
+   for(let k=0;k<rows.length;k++){
+    const r=rows[k],t=this.cache.get(r.id),m=t&&await this.item(t);
+    if(t&&m?.id===entry.id){const value=project(t,r);if(value)records.push(value);}
+    cursor=r.activity_active+":"+r.activity_at+":"+r.seq;more=k+1<rows.length||rows.length===20;if(records.length===15)break;
+   }
+   if(rows.length<20&&records.length!==15)more=false;
+   if(exactTask||!more||records.length===15)break;
+  }
+  return {id:entry.id,records,...(!exactTask&&more&&{before:cursor})};
  }
  async records(id:string,before?:string,intents=false,includeOriginalVersion=true){
   const anchor=await this.task(id),entry=anchor&&await this.item(anchor);

@@ -5,16 +5,17 @@ import { taskDisplayTitle } from "./conversation.js";
 import { taskActivityTime } from "./task-activity.js";
 import { isEnded, isPartialDelivery, shortTime, taskDisplayStatus, taskLabel, taskTone } from "./task-status.js";
 
-const props = defineProps({ task: { type: Object, required: true }, current: Boolean });
+const props = defineProps({ task: { type: Object, required: true }, current: Boolean, activity: Object, selectable: {type:Boolean,default:true} });
 const emit = defineEmits(["select"]);
 const name = computed(() => taskDisplayTitle(props.task));
 const status = computed(() => taskDisplayStatus(props.task));
 const tone = computed(() => taskTone(props.task));
-const label = computed(() => isPartialDelivery(props.task) && status.value === "done" ? "部分交付" : taskLabel(props.task));
-const at = computed(() => taskActivityTime(props.task));
+const label = computed(() => (props.activity?.partial||isPartialDelivery(props.task)) && status.value === "done" ? "部分交付" : taskLabel(props.task));
+const at = computed(() => props.activity ? (props.activity.at?{value:props.activity.at,label:({finished:"结束",progress:"进展",created:"创建"})[props.activity.when]}:null) : taskActivityTime(props.task));
 // Use only the audience-facing fields already present in this task's list
 // projection. Never treat old summaries as proof of a currently running turn.
 const note = computed(() => {
+  if(props.activity)return props.activity.note?{kind:props.activity.noteKind==="result"?"结果":"进展",text:props.activity.note}:null;
   const task = props.task;
   const compact = value => {
     if (typeof value !== "string") return "";
@@ -41,7 +42,7 @@ const note = computed(() => {
 </script>
 
 <template>
-  <button type="button" class="chain-item" :class="{ current }" :data-chain-task-id="task.id" :aria-current="current ? 'true' : undefined" :title="name" @click="emit('select', task.id)">
+  <button type="button" class="chain-item" :class="{ current:current||activity&&tone==='info', static:!selectable }" :disabled="!selectable" :data-chain-task-id="task.id" :aria-current="current ? 'true' : undefined" :title="name" @click="emit('select', task.id)">
     <span :class="['chain-status-icon', tone]" aria-hidden="true">
       <Icon v-if="status === 'done' || status === 'completed'" name="check" :size="12" />
       <Icon v-else-if="status === 'failed'" name="close" :size="12" />
@@ -50,7 +51,7 @@ const note = computed(() => {
       <span v-else class="status-core"></span>
     </span>
     <span class="chain-item-content">
-      <span class="title">{{ name }}</span>
+      <span class="title">{{ name }} <small v-if="activity?.tag" class="row-tag">#{{activity.tag}}</small></span>
       <span v-if="note" class="chain-item-note" :title="note.kind + '：' + note.text"><span>{{ note.kind }}：</span>{{ note.text }}</span>
       <span class="chain-item-meta">
         <span :class="['state', tone]">{{ label }}</span>
@@ -58,7 +59,7 @@ const note = computed(() => {
         <time v-if="at" :datetime="new Date(at.value).toISOString()">{{ at.label }} {{ shortTime(at.value) }}</time>
       </span>
     </span>
-    <Icon name="right" :size="13" class="chain-item-chevron" />
+    <Icon v-if="selectable" name="right" :size="13" class="chain-item-chevron" />
   </button>
 </template>
 
@@ -76,6 +77,9 @@ const note = computed(() => {
 .chain-item-content { display: grid; min-width: 0; gap: 3px; }
 .title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; min-width: 0; overflow-wrap: anywhere; color: var(--text); font-weight: 500; font-size: 13px; }
 .chain-item.current .title { font-weight: 600; }
+.chain-item.static { opacity:1;cursor:default; }
+.chain-item.static:disabled { opacity:1; color:var(--text); }
+.row-tag {font-size:11px;font-weight:400;color:var(--accent-text)}
 .chain-item-note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; color: var(--text-2); font-size: 12px; line-height: 1.42; }
 .chain-item-note > span { color: var(--muted); }
 .chain-item-meta { display: flex; flex-wrap: wrap; align-items: baseline; min-width: 0; gap: 2px 8px; color: var(--muted); font-size: 11px; line-height: 1.4; font-variant-numeric: tabular-nums; }

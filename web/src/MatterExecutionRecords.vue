@@ -3,7 +3,7 @@ import {defineVaporAsyncComponent,nextTick,onBeforeUnmount,onMounted,ref,shallow
 import Icon from "./Icon.vue";
 import {shortTime} from "./task-status.js";
 const Record=defineVaporAsyncComponent(()=>import("./EmployeeSessionView.vue"));
-const props=defineProps({api:Function,employee:String,matter:String,anchor:String,admin:Boolean,revision:Number,catalogRevision:Number});
+const props=defineProps({api:Function,employee:String,matter:String,anchor:String,task:String,admin:Boolean,revision:Number,catalogRevision:Number});
 const emit=defineEmits(["back","inspect"]);
 const rows=shallowRef([]), selected=shallowRef(null), session=ref(""), cursor=ref(""), loading=ref(false), error=ref("");
 const listElement=ref(null);
@@ -38,7 +38,7 @@ async function load(mode){
  try{
   let before=mode==="more"?cursor.value:"", found=mode==="more"?[...previous]:[],count=0;
   do{
-   const q=new URLSearchParams({view:"records",anchor:props.anchor,lane:"executions"});if(before)q.set("before",before);
+   const q=new URLSearchParams({view:"records",anchor:props.anchor,lane:"executions"});if(props.task)q.set("task",props.task);if(before)q.set("before",before);
    const page=await props.api("/employees/"+encodeURIComponent(props.employee)+"/matters?"+q,"GET",undefined,{signal});
    if(!valid())return;
    if(page?.id!==props.matter||!Array.isArray(page.records))throw Error("记录不可用");
