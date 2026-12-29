@@ -266,8 +266,110 @@ test("legacy resume after failed verifier and failed planner restores the saved 
   } finally { await engine.close(); await store.close(); }
 });
 
+const multiSectionPlan = [
+  "## 现状核对（已读源码，作为方案依据；含行号）",
+  "entry.ts 的 existingApi() 返回 7；现有检查尚未确认基线。",
+  "## 实现方案",
+  "1. 复用 existingApi()，不新增平行实现。",
+  "2. 在测试中覆盖空输入与正常输出；保留旧接口。",
+  "## 验收标准（可观察）",
+  "- 回读实现，确认 result() 调用 existingApi()。",
+  "- 执行测试并记录实际输出，不能把假设当结论。",
+].join("\n");
+
+test("a complete outer multi-section planner answer needs no confirmation round", async()=>{
+  const result=parsePlannerOutput(multiSectionPlan,1);
+  assert.equal(result.kind,"design");
+  assert(result.kind==="design");
+  assert.equal(result.design.approach,multiSectionPlan);
+  const store=await Store.open(":memory:");
+  try {
+    const root=await store.newSession({taskId:"multi",employeeId:"bot",asyncCoordinator:true,codingDesignV2:true});
+    const task:Task={id:"multi",workSession:root.id,workKind:"coding",status:"running",text:"实现路由",
+      createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"",name:"fixture"}};
+    store.employeeTask=async()=>({task} as any);
+    const rounds:boolean[]=[];
+    const gate=new CodingAdviserGate(store,root,async(role,_q,_signal,repair)=>{
+      assert.equal(role,"planner"); rounds.push(!!repair);
+      return {text:multiSectionPlan,phaseSession:"one"};
+    },new Redactor(),()=>true);
+    const accepted=await gate.consult(task,call("consult",{role:"planner",question:"给出方案"}),signal);
+    assert.equal(accepted.value.designRevision,1);
+    assert.deepEqual(rounds,[false]);
+    assert.equal((await currentCodingDesign(store,root,task))?.approach,multiSectionPlan);
+  } finally {await store.close();}
+});
+
+test("multi-section parser requires explicit outer plan and observable acceptance; rejects decoys",()=>{
+  const missing=[
+    "## 现状核对\n已读文件\n## 实现方案\n## 验收标准\n测试结果为7",
+    "## 现状核对\n已读文件\n## 实现方案\n复用 API\n## 验收标准",
+    "## 现状核对\n已读文件\n## 实现方案\n先等待源码\n## 验收标准\n待定",
+    "## 现状核对\n已读文件\n> ## 实现方案\n> 改 API\n> 命令验收：npm test",
+    "## 现状核对\n已读文件\n- ## 实现方案\n  改 API\n  命令验收：npm test",
+    "## 现状核对\n已读文件\n\x60\x60\x60md\n## 实现方案\n改 API\n命令验收：npm test\n\x60\x60\x60",
+    "## 现状核对\n<!--\n## 实现方案\n改 API\n命令验收：npm test\n-->",
+    "## 现状核对\n已读文件\n## 示例\n### 实现方案\n改 API\n### 验收标准\n看结果",
+    "## 现状核对\n已读文件\n    ## 实现方案\n    改 API\n    命令验收：npm test",
+    "## 现状核对\n已读文件\n## 实现方案\n改 API\n\x60\x60\x60md\n命令验收：npm test\n\x60\x60\x60",
+    "## 现状核对\n已读文件\n## 实现方案\n改 API\n## 验收标准\n> npm test passed",
+    "## 现状核对\n已读文件\n## 实现方案\n改 API\n## 验收标准\n测试应通过\n## 待探查\n尚未获取源码",
+    "## 现状核对\n已读文件\n## 实现方案\n改 API\n## 验收标准\n测试应通过\n## 拒绝执行\n不具备权限",
+    "实现方案\n放行",
+    "## 现状核对\n已读文件\n## 实现方案\n现在可以开始修改了\n## 验收标准\n测试应通过",
+    "## 现状核对\n已读文件\n## 实现方案\n改 API\n## 验收标准\n测试应通过\n待探查：仍缺规格",
+    "## 现状核对\n<div>\n## 实现方案\n改 API\n命令验收：npm test\n</div>",
+    "## 现状核对\n<div>\n<div>内部</div>\n## 实现方案\n这是外层HTML引用\n命令验收：node --test fake\n</div>",
+    "## 现状核对\n<template>\n## 实现方案\n此方案只在HTML模板中\n命令验收：node --test fake\n</template>",
+    "## 现状核对\n<div><!-- 注释 -->\n## 实现方案\n示例\n命令验收：npm test\n</div>",
+    "## 现状核对\n已克隆\n## 实现方案\n（还没有源码，等待探查）\n命令验收：node --test fake",
+    "## 现状核对\n已克隆\n## 实现方案\n（前置条件缺失，等待探查）\n命令验收：node --test fake",
+    "## 现状核对\n已读文件\n## 实现方案\n改 API\n不得实施，先补齐原始需求\n## 验收标准\n检查返回数据",
+
+
+  ];
+  for(const text of missing) {
+    try { assert.notEqual(parsePlannerOutput(text,1).kind,"design",text); }
+    catch(e){assert.equal((e as Error).name,"Error",text);}
+    assert.throws(()=>parsePlannerOutput("采用上份方案。",1,text),text);
+  }
+  const explicit=parsePlannerOutput("## 背景\n已读原实现。\n## 实现方案\n复用 API 处理空输入。\n命令验收：npm test",2);
+  assert(explicit.kind==="design");
+  assert.equal(explicit.design.criteria[1].basis,"verification");
+  const nested=parsePlannerOutput("## 现状核对\n### 工作区\n实际读到源码。\n## 实现方案\n复用已有 API；若还没有源码，需要先准备环境。\n命令验收：npm test",3);
+  assert(nested.kind==="design");
+  assert.match(nested.design.approach,/### 工作区/);
+
+  assert.throws(()=>parsePlannerOutput("## 背景\n读取已完成。\n## 实现方案\n复用 API。\n提交验收：abc",2),/完整提交 SHA/);
+});
+
+test("same candidate confirmation may add non-decisive commentary, never a plan or a requirement",()=>{
+  const raw=multiSectionPlan+"\n- 命令验收：运行路由测试";
+  const note="采用上份方案。\n\n（本轮未取得与该方案冲突的新回执；上份方案已包含现状核对、改动和验收标准，无需重写。唯一提醒：方案中的“现有检查尚未确认基线”是推断，须实跑基线核实并如实记录，不得直接当结论。）";
+  const ok=parsePlannerOutput(note,2,raw);
+  assert(ok.kind==="design");
+  assert.match(ok.design.approach,/复用 existingApi/);
+  assert.doesNotMatch(ok.design.approach,/唯一提醒/);
+  for(const ack of [
+    "采用上份方案，但改为另一套 API",
+    "\x60采用上份方案。\x60",
+    "采用上份方案。\n（只是试探，不建议实施。）",
+    "采用上份方案。\n（新增要求：禁止测试。）",
+    "采用上份方案。\n（上份方案已包含删除数据库，无需重写。）",
+    "采用上份方案。\n\n## 实现方案\n替换整个项目",
+    "采用上份方案。\n（唯一提醒：方案中的“不存在的约束”是推断，须实跑基线核实并如实记录，不得直接当结论。）",
+    "采用上份方案，即使用另一条路径。",
+  ]) assert.throws(()=>parsePlannerOutput(ack,2,raw),ack);
+  for(const invalid of [
+    "放行。", "待探查\n命令验收：npm test", "复用现有 API。\n> 命令验收：npm test",
+    "复用现有 API。\n\x60\x60\x60\n命令验收：npm test\n\x60\x60\x60",
+    "复用现有 API。\n<!--\n命令验收：npm test\n-->", "命令验收：npm test",
+    "示例：\n复用现有 API。\n命令验收：npm test",
+  ]) assert.throws(()=>parsePlannerOutput("采用上份方案。",2,invalid),invalid);
+});
+
 type Scenario="normal"|"recon"|"correct"|"invalid"|"outage"|"denied"|"decision";
-async function run(kind:"coding"|"general", missing=false, untagged=false, deviation=false, scenario:Scenario="normal", prose=false) {
+async function run(kind:"coding"|"general", missing=false, untagged=false, deviation=false, scenario:Scenario="normal", prose:boolean|"sections"=false) {
   const store = await Store.open(":memory:");
   const dir = await mkdtemp(join(tmpdir(),"vega-coding-gate-"));
   const engine = await Engine.create(store,new Catalog(store,new Subscriptions(store,"")), new Chrome(store,new ChromeBridge(),""));
@@ -307,7 +409,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
         if (scenario==="recon" && ++reconRound===1)
           return {role:"assistant",text:"待探查（需要真实入口）\n读取入口后再制定实现方案。"};
         if (scenario==="recon") assert(rows.some(r=>r.text?.includes("export function existingApi()")), "planner must receive the actual read, not an oral assertion");
-        return {role:"assistant",text:prose?"实现方案\n复用 existingApi()，不新增平行实现。":designAnswer};
+        return {role:"assistant",text:prose==="sections"?multiSectionPlan:prose?"实现方案\n复用 existingApi()，不新增平行实现。":designAnswer};
       }
       if(scene === "verifier"){
         if (scenario === "outage") {
@@ -437,6 +539,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
 }
 test("worker entry: coding before write and before audit; general no advisers", async()=>{ await run("coding");await run("general"); });
 test("worker entry: unchanged recon never re-plans or writes, read resumes original scope through final verification",()=>run("coding",false,false,false,"recon"));
+test("worker entry: multi-section plan after real git clone and read permits write/readback/verifier without another format turn",()=>run("coding",false,false,false,"recon","sections"));
 test("mandatory planning, verification and audit work without dedicated role models", ()=>run("coding",true));
 test("new scheduler task without kind metadata still plans before the first source write", ()=>run("coding",false,true));
 
