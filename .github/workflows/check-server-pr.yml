@@ -160,6 +160,7 @@ jobs:
           tests/rsi-cadence-change-http.test.ts
           tests/rsi-cadence-divider-http.test.ts
           tests/rsi-loop.test.ts
+          tests/rsi-restart-delivery.test.ts
           tests/rsi-batch.test.ts
           tests/rsi-batch-integration.test.ts
           tests/employee-follow-up.test.ts

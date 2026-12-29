@@ -38,6 +38,9 @@ export type Rsi = {
   project?:string;
   watch?: import("./rsi-watch").RsiWatch;
   reviewGaps?:number;
+  /** One extra original-session reconciliation after a real service interruption.
+   * Durable per task revision/cycle; never a delivery acceptance or new grant. */
+  restartGapScope?:string;
   focus?: string;
   cadence?: RsiCadenceRevision;
   /** Read-only, owner-DM antecedent; never execution authority or an inherited workspace. */
