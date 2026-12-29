@@ -316,7 +316,7 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
         </form>
         <section v-if="employee.canManage" class="card rsi-row">
           <h3>RSI 模式</h3>
-          <p id="rsi-hint" class="hint">按专属工作原则或私聊中的委托持续找活，自动安排时间。关闭后暂停 RSI 任务，保留进度。</p>
+          <p id="rsi-hint" class="hint">在私聊或专属工作原则里说清长期目标。每轮根据结果决定下一步，没新进展时保持安静。关闭后暂停 RSI 任务，保留进度。</p>
           <button
             type="button"
             role="switch"

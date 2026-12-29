@@ -87,7 +87,9 @@ test("owner-facing living RSI status and control keep the same grant", {timeout:
   if(task.rsi?.kind==="scan"){
    scanIds.add(task.id);
    if(scanIds.size===1&&!history.some(m=>m.role==="tool"&&m.callId==="status-create"))return {role:"assistant",calls:[{id:"status-create",name:"employee_task_create",arguments:{instructions:"核对本地合成项目 A",dedupeKey:"local-status-item-a"}}]};
-   return {role:"assistant",text:"没有新事项。"};
+   assert(tools.some(d=>d.name==="rsi_checkpoint"));
+   return {role:"assistant",calls:[{id:"checkpoint-"+task.id,name:"rsi_checkpoint",arguments:{
+    state:scanIds.size===1?"review":"idle",observation:"已核对索引",next:"复查索引中未覆盖的记录"}}]};
   }
   workIds.add(task.id);workEntered=true;await hold;sig?.throwIfAborted();
   if(tools.some(d=>d.name==="task_complete")&&!history.some(m=>m.role==="tool"&&m.callId==="status-complete"))return {role:"assistant",text:"本地合成核对完成。",calls:[{id:"status-complete",name:"task_complete",arguments:{summary:"本地合成核对完成。",evidence:"仅验证本机调度和交付，无外部操作。",deliverableRefs:[]}}]};
@@ -97,7 +99,7 @@ test("owner-facing living RSI status and control keep the same grant", {timeout:
   await tick(initialDue-1);await drained();assert.equal(scanIds.size,0);
   const paused=await projection();await control(paused,"resume");await control(pauseToken,"pause",409);assert.equal((await projection()).nextCheckAt,initialDue);
   await tick(initialDue);await drained();assert.equal(scanIds.size,1);
-  const afterScan=await projection();assert.equal(afterScan.state,"working");assert.equal(afterScan.nextCheckAt,undefined);assert.equal(afterScan.lastCheck?.outcome,"found");assert.equal(afterScan.lastCheck?.count,1);
+  const afterScan=await projection();assert.equal(afterScan.state,"working");assert.equal(afterScan.nextCheckAt,undefined);assert.equal(afterScan.lastCheck?.outcome,"found");assert.equal(afterScan.lastCheck?.count,1);assert.equal(afterScan.focus?.next,"复查索引中未覆盖的记录");
   await tick();const end=performance.now()+10000;while(!workEntered&&performance.now()<end)await new Promise(r=>setTimeout(r,10));assert(workEntered);
   const working=await projection();assert.equal(working.state,"working");assert.equal(working.nextCheckAt,undefined);
   // In-flight fixed work may only set an internal polling wake; never display it.

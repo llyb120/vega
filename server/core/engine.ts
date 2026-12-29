@@ -4243,7 +4243,7 @@ export class Engine {
         let lengthAttempt: LengthAttemptBudget | undefined;
         lengthRecoveryInitialized = true;
         if (lengthRecovery) lengthRetryUsed = true;
-        const rsiNatural:{text:string;acted?:true;planId?:string;choice?:RsiNaturalChoice}|undefined=dmRsiControlCandidate&&dmHumanSeq&&dmHumanSeq===dmTurnUserSeq&&!dmTurnTaskIds.size&&!dmCreatedIds.size&&!wrapUpTurn&&await tools.context.retirementUnchanged(historyGeneration)
+        const rsiNatural:{text:string;acted?:true;planId?:string;choice?:RsiNaturalChoice}|undefined=(dmRsiControlCandidate||tools.rsiProposal?.seq===dmHumanSeq)&&dmHumanSeq&&dmHumanSeq===dmTurnUserSeq&&!dmTurnTaskIds.size&&!dmCreatedIds.size&&!wrapUpTurn&&await tools.context.retirementUnchanged(historyGeneration)
           ?await tools.acceptRsiNaturalControl(dmHumanSeq):undefined;
         if(rsiNatural){
           if("acted" in rsiNatural&&rsiNatural.acted){mayHaveActed=true;if(rsiNatural.planId)dmTurnTaskIds.add(rsiNatural.planId);}

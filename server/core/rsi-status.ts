@@ -4,7 +4,7 @@ import type {Store} from "./store";
 import {registeredMatter,memberKey,type MatterMember} from "./matters";
 import {readRsiMatterGrant,rsiPresentationOrigin,validRsiCadenceRevision,validRsiMatterWork,RSI_MATTER_GRANT,RSI_MATTER_WORK,type RsiMatterGrant,type RsiMatterWork} from "./rsi-matter";
 import {validRsiContext} from "./rsi-scope";
-import {currentRsiPlan,contextRsiInterval,rsiPaused,rsiFull,type RsiLastCheck} from "./rsi";
+import {currentRsiPlan,contextRsiInterval,rsiPaused,rsiFull,scanOutcome,type RsiLastCheck} from "./rsi";
 import {modelHistoryMessage} from "./retired-task-history";
 
 const active=(t:Task)=>!["done","failed","stopped","cancelled","sealed","deleted"].includes(t.status);
@@ -14,7 +14,7 @@ export type RsiStatus={
   plan:string;matter:string;direction:string;
   state:"waiting_origin"|"checking"|"working"|"waiting_scan"|"paused"|"needs_owner"|"stopped"|"authority_invalid"|"waiting_capacity"|"global_off";
   cadence:{kind:"adaptive"}|{kind:"fixed";minutes:number};
-  nextCheckAt?:number;lastCheck?:RsiLastCheck;
+  nextCheckAt?:number;lastCheck?:RsiLastCheck;focus?:{observation:string;next:string};
   controls?:{token:string;pause:boolean;resume:boolean;stop:boolean};
 };
 export function rsiControlToken(plan:Task,g:RsiMatterGrant){
@@ -68,9 +68,10 @@ export async function projectRsiStatus(store:Store,e:string,owner:string,t:Task,
  const initial=!r.lastScan&&!t.scheduleStats?.totalRuns&&!r.handoff&&t.schedule?.dueAt===t.createdAt?t.createdAt:undefined;
  const due=r.nextScanAt??initial;
  const next=state==="waiting_scan"&&checkTime(due)&&due===t.schedule?.dueAt?due:undefined;
- const check=r.lastCheck;
+ const check=r.lastCheck, note=r.journal?.at(-1);
+ const focus=valid&&note&&note.scanId===check?.scanId?{observation:note.observation,next:note.next}:undefined;
  return {plan:t.id,matter:matter.id,direction:r.handoff?.context?.scopeText??t.text,state,cadence:interval?{kind:"fixed",minutes:interval}:{kind:"adaptive"},
-   ...(next&&{nextCheckAt:next}),...(check&&{lastCheck:check}),
+   ...(focus&&{focus}),...(next&&{nextCheckAt:next}),...(check&&{lastCheck:check}),
    ...(writable&&valid&&active(t)&&{controls:{token:rsiControlToken(t,grant),pause:!rsiPaused(t),resume:rsiPaused(t)&&!!profile.rsiEnabled,stop:true}})};
 }
 export async function readMatterRsiStatuses(store:Store,e:string,owner:string,matter:string,profile:EmployeeProfile,writable:boolean){
@@ -115,6 +116,6 @@ export async function recordRsiLastCheck(store:Store,e:string,owner:string|undef
    const m=record&&await store.object<MatterMember>("matter-members:"+e+":"+record.id,memberKey(t));
    if(validRsiMatterWork(edges.get(t.id),record,m,t,bound.grant))count++;
   }
-  r.lastCheck={at:r.lastScan,scanId:scan.id,count,outcome:scan.status==="failed"?"failed":count?"found":"empty"};
+  r.lastCheck={at:r.lastScan,scanId:scan.id,count,outcome:scanOutcome(scan,count>0)};
  }
 }

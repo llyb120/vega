@@ -45,6 +45,53 @@ test("contextual recurring owner DM remains scoped", {timeout:60000},async t=>{
  async function ordinary(x:Awaited<ReturnType<typeof bot>>,text:string){let model=0;engine.providers.chat=async()=>model++?{role:"assistant",text:"已开始。"}:{role:"assistant",calls:[{id:"ordinary-"+serial,name:"employee_task_create",arguments:{instructions:text}}]};
   const dm=await send(x,text);const row=(await x.employee.state({runs:false})).tasks.find(r=>r.text===text);assert(row?.matterId&&!row.rsi);return {row,dm,ref:{matterId:row.matterId,anchorTaskId:row.id}};}
  {
+ await t.test("free-form recurring goal is an owner-confirmed proposal and preserves every restriction",async()=>{
+   const x=await bot("复杂长期目标");
+   const text="以后你自己在 Vega 里持续找影响手机操作的问题，先处理影响大的，做完一项再看下一项，只做本地验证，不要推送";
+   let calls=0;
+   engine.providers.chat=async(_m,_s,_h,tools)=>{
+     assert(tools.some(d=>d.name==="rsi_propose"));
+     return ++calls===1?{role:"assistant",calls:[{id:"propose",name:"rsi_propose",arguments:{}}]}:{role:"assistant",text:"没有自动启动。"};
+   };
+   const dm=await send(x,text);
+   const rows=await store.messages(dm.id),last=rows.at(-1)!,choice=last.rsiNaturalChoice;
+   assert(choice&&last.text?.includes(text),JSON.stringify(rows.slice(-3)));
+   assert.equal(calls,1);assert.equal((await plans(x)).length,0);
+   const body={decision:choice.id,option:choice.options[0].token};
+   await call(x.base+"/rsi-control-choice",body);
+   assert.equal((await call(x.base+"/rsi-control-choice",body)).duplicate,true);
+   const created=await plans(x);assert.equal(created.length,1);assert.equal(created[0].text,text);
+   await send(x,"开启自动循环");
+   assert.equal((await plans(x)).length,1);
+   const y=await bot("失效目标");calls=0;
+   const other=await send(y,text);
+   const stale=(await store.messages(other.id)).at(-1)!.rsiNaturalChoice!;
+   await send(y,"这件事我再想想。");
+   await call(y.base+"/rsi-control-choice",{decision:stale.id,option:stale.options[0].token},409);
+   assert.equal((await plans(y)).length,0);
+ });
+ await t.test("owner can pick an exact earlier scope from chat after an interruption and a repeated request",async()=>{
+   const x=await bot("跨轮目标");
+   const a=await ordinary(x,"检查 synthetic-test 日志");
+   const b=await ordinary(x,"检查 synthetic-docs 日志");
+   engine.providers.chat=async()=>({role:"assistant",text:"正在检查。"});
+   await send(x,"现在进展如何？");
+   await send(x,"持续改进");
+   const card=async()=>(await store.messages(a.dm.id)).at(-1)!;
+   const first=(await card()).rsiNaturalChoice;assert(first);
+   await send(x,"开启自动循环");
+   const second=await card(),choice=second.rsiNaturalChoice;assert(choice);
+   assert(second.text?.includes(a.row.text)&&second.text?.includes(b.row.text));
+   assert.equal(choice.options.length,3);
+   await call(x.base+"/rsi-control-choice",{decision:first.id,option:first.options[0].token},409);
+   assert.equal((await plans(x)).length,0);
+   await call(x.base+"/rsi-control-choice",{decision:choice.id,option:choice.options[1].token});
+   const [p]=await plans(x);assert.equal(p.rsi?.handoff?.anchorTaskId,a.row.id);
+   assert.equal(p.rsi?.handoff?.context?.scopeText,a.row.text);
+   await send(x,"持续改进");
+   assert.equal((await plans(x)).length,1);
+   assert((await card()).text?.includes("已经开启"));
+ });
  const full="持续改进 github.com/llyb120/vega，只动本地分支不推远端，每批交付报告+patch，验收后才合";
  const inquiry="调研 github.com/llyb120/vega 仓库有哪些可改动/可改进的内容";
  await t.test("explicit complete scope in selected original investigation attaches the same literal repo matter",async()=>{

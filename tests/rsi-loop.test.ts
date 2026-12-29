@@ -153,6 +153,7 @@ test("RSI empty searches back off silently, survive restart and never fire befor
   await f.toggle(true);
   const first = await f.due();
   await f.tick(first);
+  assert.equal((await f.plan()).rsi?.lastCheck?.outcome,"unknown","no checkpoint cannot prove that a source was empty");
   const second = await f.due();
   assert.ok(second > first);
   f.restart();
@@ -463,4 +464,54 @@ test("an in-flight worker retains its real receipt but cannot finish or issue an
   const feed=await readMatterFeed(f.store,f.bot.employeeId,"owner",ended,{user:"owner",mine:true,writable:true,alignment:true},"timeline",20);
   assert(feed&&"cards" in feed);assert.equal(feed.cards.length,0);
   f.restart(); await f.tick(Date.now()+86_400_000); assert.equal(f.runs.length,2);
+});
+
+test("RSI carries decisions across restart, backs off inaccessible sources and reacts to a real delivery", async t => {
+  const f = await fixture(t);
+  await f.toggle(true);
+  const checkpoint = (task: Task, state: "waiting"|"blocked"|"idle"|"review", next: string, afterMinutes?:number) =>
+    f.bot.recordRsiCheckpoint(task.id,task.workSession!,{state,observation:"核对文档索引",next,afterMinutes});
+  f.onTurn(async task => {
+    await assert.rejects(checkpoint(task,"waiting","越界等待",1));
+    await checkpoint(task,"waiting","等构建 B 完成",8);
+  });
+  await f.tick(await f.due());
+  assert.equal(await f.due(),Date.now()+8*60_000);
+  assert.equal((await f.plan()).rsi?.lastCheck?.outcome,"waiting");
+  f.restart();
+  f.onTurn(async (task,prompt) => {
+    assert.match(prompt,/等构建 B 完成/);
+    await checkpoint(task,"blocked","核实文档服务是否恢复");
+  });
+  for(const n of [3,6]){
+    await f.tick(await f.due());
+    assert.equal(await f.due(),Date.now()+n*60_000);
+    assert.equal((await f.plan()).rsi?.lastCheck?.outcome,"blocked");
+  }
+  assert.equal((await f.deliveries()).length,0);
+  f.onTurn(async (task,prompt)=>{
+    assert.match(prompt,/核实文档服务是否恢复/);
+    await f.bot.execute(task.id,item("docs/B"));
+    await checkpoint(task,"review","核对新索引 B");
+  });
+  await f.tick(await f.due());
+  assert.equal((await f.plan()).rsi?.lastCheck?.count,1);
+  f.onTurn(async task=>{
+    await assert.rejects(checkpoint(task,"idle","工作项不能控制巡查"));
+    await f.complete(task);
+  });
+  await f.tick();
+  assert.equal(await f.due(),Date.now()+15_000);
+  f.restart();
+  f.onTurn(async (task,prompt)=>{
+    assert.match(prompt,/核对新索引 B/);
+    assert.match(prompt,/已整理记录/);
+    await checkpoint(task,"idle","检查后续差异");
+  });
+  await f.tick(await f.due());
+  const r=(await f.plan()).rsi!;
+  assert.equal(r.journal?.length,3);
+  assert.equal(r.lastCheck?.outcome,"empty");
+  assert.equal(r.retries,0);
+  assert.equal((await f.deliveries()).length,1);
 });

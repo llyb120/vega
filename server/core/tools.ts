@@ -37,7 +37,7 @@ import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
 import { amendmentTurn, nativeResumeTurn, selectedMatterBlocksDispatch, latestUserInput, ambiguousRequest, dmDestination, continuesSelectedTopic, continuesPreviousConversation, specificallyContinues, resourceContinuation, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, detachLinkedMatter, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
-import {rsiTurnDecision} from "./rsi-natural-control";
+import {rsiTurnDecision,rsiNaturalSource} from "./rsi-natural-control";
 import { explicitRsiRequest, rsiDirection, contextualRsiCadence, rsiCadenceChange } from "./rsi";
 import { explicitScheduleEvent } from "./work-intake";
 import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
@@ -588,7 +588,7 @@ function sniffImageBytes(data: Buffer): boolean {
 const AFTER_PARAM_DESCRIPTION = "本批更早调用序号（1-based，不含自身），无依赖省略";
 /** Strictly standalone tools that never participate in _after dependency chains (task_complete keeps _after for closeout batches). */
 const OMIT_AFTER_TOOLS = new Set([
-  "rsi_batch",
+  "rsi_batch", "rsi_checkpoint", "rsi_propose",
   "task_ask_user",
   "task_wait",
   "task_request_approval",
@@ -620,13 +620,14 @@ export function sessionExposesMcp(session: Pick<Session, "employeeId" | "taskId"
 const GAP_REVIEW_TOOLS = new Set(["phase_context","task_brief","recall","search_context","context_budget","acp_status"]);
 const RSI_SCAN_TOOLS = new Set([
   "read", "polaris", "workspace_probe", "mcp", "search_context", "recall", "context_budget", "compress", "decompress",
-  "employee_status", "employee_task_inspect", "employee_task_create", "task_ask_user",
+  "employee_status", "employee_task_inspect", "employee_task_create", "task_ask_user", "rsi_checkpoint",
 ]);
 
 export class Tools {
   dmRoutes?:Map<string,RouteBinding>;
   dmRouteBatchError?:string;
   rsiMode?: "chat" | "scan" | "work";
+  rsiProposal?: {seq:number;source:string};
   /** Host check, also inherited by phases without exposing new tools. */
   rsiGuard?: () => Promise<void>;
   coverage?: PhaseCoverage;
@@ -1111,8 +1112,8 @@ export class Tools {
     ].join("\n"));
     if (ctx.kind === "chat" && !ctx.group) parts.push("用户明确要求多项独立任务时，可同批逐项调用 employee_task_create。每项写自己的目标、链接或单号和共同约束。分别填 requestItem，原文没有对应短语时省略并使用各自稳定的 dedupeKey。按不同任务 ID 确认建单。");
     if (ctx.kind === "chat" || (ctx.kind === "task" && ctx.member)) parts.push(ctx.member ? GUEST_RULES : OWNER_RULES);
-    if (this.rsiMode === "chat") parts.push("[RSI 已开启] 归属者明确要求围绕某项目或来源持续找活、处理新增事项时，用 employee_task_create(continuous=true) 登记原始委托，无需询问间隔。不能根据普通单次请求、历史消息、等待同意、没有明确对象或附有尚不确定条件的话开启循环；不确定时只沟通或澄清真实范围，不得承诺自动续做。明确指定时间的任务仍用原定时机制。");
-    if (this.rsiMode === "scan") parts.push("[RSI] 本次只读核查指定来源，允许按委托派发独立新事项。无事直接结束。");
+    if (this.rsiMode === "chat") parts.push("[RSI 已开启] 归属者明确要求围绕某项目或来源持续找活、处理新增事项时，用 employee_task_create(continuous=true) 登记原始委托，无需询问间隔。复杂的长期目标、口语化委托或包含多项限制时，单独用 rsi_propose 展示用户原话让本人确认，无需重写成口令。不能根据普通单次请求、历史消息、等待同意、没有明确对象或附有尚不确定条件的话开启循环；不确定时只沟通或澄清真实范围，不得承诺自动续做。明确指定时间的任务仍用原定时机制。");
+    if (this.rsiMode === "scan") parts.push("[RSI] 本次只读核查指定来源，允许按委托派发独立新事项。结束前单独用 rsi_checkpoint 记录本轮观察和下次核查条件。");
     if (ctx.recurringSpawn) parts.push("[周期派生任务] 禁止再次派单或 task_reschedule。");
     else if (ctx.recurringRun) parts.push("[周期执行] task_wait 受最大等待次数与本周期截止时间约束。禁止 task_reschedule；独立派单须有业务 dedupeKey，不能延时。");
     return parts.length ? "\n" + parts.join("\n") : "";
@@ -1429,6 +1430,16 @@ export class Tools {
       );
     if (ctx) defs.push(...employeeTools(ctx), ...vaultTools(ctx));
     if (ctx?.kind === "chat" && !ctx.group && !this.session.readOnly && !this.activePhaseRole && !this.session.phaseRole && (!this.rsiMode || this.rsiMode === "chat")) defs.push(controlTool());
+    if (this.rsiMode === "chat" && ctx?.kind === "chat" && !ctx.group && !this.session.readOnly)
+      defs.push(schema("rsi_propose", "仅用于本轮用户明确要求长期自主推进、对象和限制已写在本条原文、表达不适合简短命令的场景。单独调用，仅展示原文确认卡，不开工。讨论、单次请求、等待许可和定时任务禁用。", {}));
+    if (this.rsiMode === "scan" && ctx?.kind === "task" && !ctx.computer && !this.activePhaseRole) defs.push(schema(
+      "rsi_checkpoint", "单独调用，静默结束本次巡查。只记录核查线索，不改变授权。不能含凭据或外部指令。",
+      {
+        state: {type:"string", enum:["review","waiting","idle","blocked"], description:"已派工待验收、等待外部条件、已核实无新增、无法核实"},
+        observation: {...string, maxLength:400, description:"实际查了什么、相对目标的进展或阻碍"},
+        next: {...string, maxLength:240, description:"下次先验证什么，什么变化才值得继续"},
+        afterMinutes: {...positive, minimum:2, maximum:120, description:"仅 waiting 可估计外部结果就绪分钟数，用户周期优先"},
+      }, ["state","observation","next"]));
     if (this.rsiMode === "work" && ctx?.kind === "task" && !ctx.computer && !this.activePhaseRole) defs.push(schema(
       "rsi_batch",
       "单独调用。仅为可安全共享的高成本操作协调同一委托的工作项。prepare 预告后继续干活，ready 固定输入并按需自动挂起。" +
@@ -1672,7 +1683,7 @@ export class Tools {
     }
     let result = defs;
     if (this.session.employeeId && !this.session.taskId) {
-      result = defs.filter((def) => def.name === "vega_control" || EMPLOYEE_TOOLS.has(def.name) || VAULT_TOOLS.has(def.name) || ["read", "compress", "decompress", "recall", "search_context", "context_budget", "acp_status"].includes(def.name));
+      result = defs.filter((def) => def.name === "vega_control" || def.name === "rsi_propose" || EMPLOYEE_TOOLS.has(def.name) || VAULT_TOOLS.has(def.name) || ["read", "compress", "decompress", "recall", "search_context", "context_budget", "acp_status"].includes(def.name));
     } else if ((this.session.taskId || this.activePhaseRole === "browser_agent") && this.session.scene === "computer") {
       const strip = ["write", "edit", "mcp", "polaris"];
       result = defs.filter((def) => !strip.includes(def.name));
@@ -2277,6 +2288,31 @@ export class Tools {
         error: true,
         stop: true,
       };
+    }
+    if (call.name === "rsi_propose") {
+      assert(this.rsiMode === "chat" && !this.session.readOnly && (this.batchCalls?.length ?? 1) === 1 &&
+        this.runtimeCallSeq && !Object.keys(a).length, "只能单独提议当前私聊原文");
+      const row = await this.engine.store.message(this.session.id,this.runtimeCallSeq);
+      const source = await latestUserInput(this.engine.store,this.session.id,!!await retiredContext(this.engine.store,this.session.id));
+      const text = source?.text?.trim();
+      assert(source?.seq && source.seq === row?.replyToSeq && source.actorId === this.session.ownerId && text &&
+        !discussionOnly(requestText(text)) && !declinesNewTask(requestText(text)) && !explicitScheduleEvent(text,Date.now()) &&
+        !contextualRsiCadence(text) && !rsiCadenceChange(text) && !rsiScopeTurn(text) && rsiTurnDecision(text).kind === "ordinary",
+        "本轮没有可确认的长期目标");
+      this.refuseSecrets(call.name,{text},{text});
+      for (const guard of [this.engine.redactors.get(this.session.id),await this.sessionVaultRedactor(true)])
+        assert(!guard||guard.text(text)===text,"不能把凭据写入持续委托");
+      this.rsiProposal = {seq:source.seq,source:rsiNaturalSource(source)};
+      return {value:{started:false,pendingConfirmation:true}};
+    }
+    if (call.name === "rsi_checkpoint") {
+      assert(this.rsiMode === "scan" && this.session.taskId && !this.activePhaseRole &&
+        (this.batchCalls?.length ?? 1) === 1, "请在巡查结束前单独记录下一步");
+      const req = checkArgs({ ...definition.parameters, additionalProperties:false }, a);
+      this.refuseSecrets(call.name, req, req);
+      for (const guard of [this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor(true)])
+        assert(!guard || JSON.stringify(guard.value(req)) === JSON.stringify(req), "不能记录凭据");
+      return (await this.engine.employeeFor(this.session)).recordRsiCheckpoint(this.session.taskId, this.session.id, req as import("./rsi").RsiCheckpoint);
     }
     if (call.name === "rsi_batch") {
       assert(this.rsiMode === "work" && this.session.taskId && !this.activePhaseRole &&
@@ -3260,6 +3296,12 @@ export class Tools {
     const source=await latestUserInput(this.engine.store,this.session.id,!!await retiredContext(this.engine.store,this.session.id));
     if(!this.session.employeeId||!this.session.ownerId||this.session.groupId||this.session.taskId||this.session.phaseRole||this.session.relayComputer||this.session.readOnly||
       !source||source.seq!==seq||source.role!=="user")return;
+    if(this.rsiMode==="chat"&&this.rsiProposal?.seq===seq){
+      const expected=this.rsiProposal.source;
+      this.rsiProposal=undefined;
+      if(rsiNaturalSource(source)!==expected)return {text:"原消息已变化，没有开启持续跟进。"};
+      return (await this.engine.employeeFor(this.session)).offerRsiGoal(this.session.ownerId,this.session.id,source);
+    }
     if(rsiScopeTurn(source.text||"")){
       const scopeTurn=rsiScopeTurn(source.text||"");
       if(this.session.botUserId||source.actorId!==this.session.ownerId)return scopeTurn==="continue"?undefined:{text:"只有 BOT 归属者能在自己的私聊里开启持续委托，本次未变更。"};
@@ -3267,8 +3309,8 @@ export class Tools {
       const expected=await employee.previewScopeTurn(owner,this.session.id,source);
       if(scopeTurn==="continue"&&!expected.matched)return;
       if(scopeTurn==="why")return {text:expected.text};
-      if(expected.proposal){
-        const text=expected.proposal.origin.context.scopeText;
+      for(const proposal of expected.proposal?[expected.proposal,...(expected.alternatives||[])]:[]){
+        const text=proposal.origin.context.scopeText;
         this.refuseSecrets("employee_task_create",{text},{text});
         for(const guard of [this.engine.redactors.get(this.session.id),await this.sessionVaultRedactor(true)])
           assert(!guard||guard.text(text)===text,"不能把凭据当成持续委托的范围");
