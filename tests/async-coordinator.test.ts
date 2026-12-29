@@ -489,9 +489,9 @@ test("restart closes an unfinished background query once without replaying it", 
   try {
     await store.append(session.id,{role:"tool",callId:"q",name:"read",text:"pending",asyncPending:{batch:5,index:1}});
     for (let i=0; i<2; i++) {
-      const c = new AsyncCoordinator(session,2,assert.fail,assert.fail,passthrough);
+      const c = new AsyncCoordinator(session, 2, () => assert.fail("unexpected replay"), assert.fail, passthrough);
       await c.restore(store);
-      await c.flush(store,assert.fail);
+      await c.flush(store, () => assert.fail("unexpected specialist result"));
       assert(!c.busy);
       await c.close();
     }

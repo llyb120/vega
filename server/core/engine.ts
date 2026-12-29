@@ -7172,19 +7172,27 @@ export class Engine {
     const done: Promise<void>[] = [];
     const priorReads = [...(coordinator?.pendingReads ?? [])];
     const canStream = !!coordinator && !!commitObservation && !runtimeBatch && calls.length > 1 && !standalone &&
-      calls.every(c => ["read", "polaris", "mcp", "workspace_probe", "bash", "bash_poll", "delegate", "send_message", "task_brief", "task_progress"].includes(c.name));
+      calls.every(c => ["read", "polaris", "mcp", "workspace_probe", "bash", "bash_poll", "write", "edit",
+        "delegate", "send_message", "task_brief", "task_progress"].includes(c.name));
     const movable = calls.map(c => canStream && offered.has(c.name) && backgroundRead(c, conflictOpts));
     const shellSteps = calls.map(c => projectStep(c, tools.session, conflictOpts));
     const detached = new Set<number>();
     // A pending shell feeding an automatic write cannot be resumed as a
     // read-only chain. Keep its normal foreground window even if a peer is fast.
-    if (coordinator && batchYield) for (const [i, c] of calls.entries()) {
+    if (coordinator && batchYield) for (let i = calls.length - 1; i >= 0; i--) {
       if (movable[i]) continue;
+      const c = calls[i];
       for (let j = 0; j < i; j++)
         if (requiresProjectStep(shellSteps[j], shellSteps[i])) batchYield.protect(calls[j]);
       if (!c.arguments?._after) continue;
       try {
-        for (const d of dependencies(c.arguments._after, i)) batchYield.protect(calls[d]);
+        for (const d of dependencies(c.arguments._after, i)) {
+          // Propagate the foreground requirement through intermediate reads.
+          // Otherwise a remote job could wait for the next poll while a write
+          // prevents the parent from starting that event loop.
+          movable[d] = false;
+          batchYield.protect(calls[d]);
+        }
       } catch { /* Report malformed edges only on the issuing call below. */ }
     }
     const readSignal = coordinator?.signal ? AbortSignal.any([tools.signal, coordinator.signal]) : tools.signal;
@@ -7316,6 +7324,7 @@ export class Engine {
               }
               try {
                 if (guardTaskHistory) await guardTaskHistory();
+                if (movable[i]) readSignal.throwIfAborted();
                 tools.signal.throwIfAborted();
                 output[i] = isPhaseCall ? await runPhase!(c, i) : offered.has(c.name) ? await tools.execute(c, model,runtimeWait) : denied(c.name);
               } finally {
@@ -7538,9 +7547,10 @@ class PendingPrerequisite extends Error {
 
 function prerequisiteFailed(o: Outcome) {
   const v = o.value;
-  return o.error || o.stop || v?.ok === false || v?.success === false || v?.isError || v?.failed ||
+  return o.error || o.stop || v?.ok === false || v?.success === false || v?.isError || v?.failed || v?.error ||
     v?.executed === false || v?.skipped || (Number.isInteger(v?.exitCode) && v.exitCode !== 0 && !v.killed) ||
-    ["blocked", "error", "failed", "not_executed", "interrupted", "queued", "paused_for_lock"].includes(v?.status);
+    ["blocked", "error", "failed", "not_executed", "interrupted", "queued", "paused_for_lock", "needs_review",
+      "waiting_client", "accepted", "queued_message", "interrupted_by_steer"].includes(v?.status);
 }
 
 function hasActionableResult(calls: Call[], outcomes: Outcome[]) {
