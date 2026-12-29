@@ -89,6 +89,7 @@ export async function browserFixtureResult(
     const pressedTabs=new Set<string>();
     const navigation = await call("Page.navigate", { url }, sessionId);
     if (navigation.errorText) throw Error(navigation.errorText);
+    if (opts.allowPopups && opts.matterDiagnostics) await call("Page.bringToFront", {}, sessionId);
     while (Date.now() < deadline) {
       try {
         const evaluation = await call("Runtime.evaluate", {
@@ -116,6 +117,12 @@ export async function browserFixtureResult(
             const keys:Record<string,number>={ArrowLeft:37,ArrowRight:39,Home:36,End:35};
             for(const type of ["rawKeyDown","keyUp"])await call("Input.dispatchKeyEvent",{type,key,code,windowsVirtualKeyCode:keys[key]},sessionId);
           }
+        } else if(opts.allowPopups&&opts.matterDiagnostics&&typeof result==="string"&&/^foreground-after-preview:[1-9]\d*$/.test(result)){
+          // Restore focus to the actual opener, not an artificial timer or
+          // a fabricated visibility state. The fixture observes visibility
+          // and continues only after the real popup has been verified/closed.
+          await call("Page.bringToFront",{},sessionId);
+          await call("Runtime.evaluate",{expression:"(()=>{const r=document.getElementById('result');if(r?.textContent==="+JSON.stringify(result)+")r.textContent='pending';})()"},sessionId);
         } else if (typeof result === "string" && result.trim() && result !== "pending") {
           // The report fixture requests a passing screenshot; the toolbar also
           // records the failing baseline for visual comparison. Keep both.

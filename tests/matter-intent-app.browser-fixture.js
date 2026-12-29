@@ -6,19 +6,33 @@ import {setTheme} from "/web/src/theme.js";
 const fixture=window.__matterFixture,result=document.getElementById("result"),params=new URL(location.href).searchParams;
 const scenario=params.get("scenario")||"owner",nativeFetch=window.fetch.bind(window);
 const requests=[],errors=[];
+const fixtureStart=performance.now();let stageStart=fixtureStart,previewReturns=0,recordClick;
+function receiptKind(r){
+ if(r.path.endsWith("/sessions/"+fixture.revisionSession))return "exact-session";
+ if(r.path.includes("/sessions/"))return "session";
+ if(r.path.endsWith("/matters"))return r.query.includes("lane=executions")?"execution-lane":r.query.includes("lane=activity")?"activity-lane":"directory";
+ if(r.path.endsWith("/matter-feed"))return "matter-feed";
+ if(r.path.includes("/events"))return "events";
+ return "other";
+}
 // Private synthetic fixture counters, without request bodies, URLs or user identifiers.
-window.__matterFixtureDiagnostic=()=>({
- pending:requests.filter(r=>r.status==="pending").length,
- recent:requests.slice(-6).map(r=>[r.method,r.status]),
- appErrors:errors.length,
-});
+window.__matterFixtureDiagnostic=()=>{
+ const now=performance.now(),pane=recordClick&&document.querySelector(".matter-execution-pane"),text=pane?.innerText||"";
+ return {elapsedMs:Math.round(now-fixtureStart),stageMs:Math.round(now-stageStart),previewReturns,
+  pending:requests.filter(r=>r.status==="pending").length,
+  recent:requests.slice(-6).map(r=>[receiptKind(r),r.method,r.status]),appErrors:errors.length,
+  ...(recordClick&&{recordClick:{fired:recordClick.fired,connected:recordClick.connected,disabled:recordClick.disabled,visible:recordClick.visible,
+   elapsedMs:Math.round(now-recordClick.at),pane:!!pane,header:!!pane?.querySelector(".record-header"),options:pane?.querySelectorAll(".record-option").length||0,
+   exactText:text.includes(fixture.revisionLiveLog),readOnly:text.includes("只读执行记录"),error:!!pane?.querySelector('[role="alert"]'),
+   after:requests.slice(recordClick.index).slice(-8).map(r=>[receiptKind(r),r.method,r.status])}})};
+};
 window.__matterFixtureStage="module initialized";
 let holdUnreadState=false, unreadStateReleases=[];
 let holdAttentionPath="",attentionHeld=null,attentionRelease,attentionArrived=false;
 let app, holdNext=false, holdRefreshHead=false, held=false, release,heldRefreshReceipt,heldExactReceipt,holdRecheckQuery=null,heldRecheckReceipt,recheckRelease,failRemovedExact=false,failedRemovedReceipt, holdChatSource=false, chatSourceHeld=false, chatSourceRelease, chatSourceArrived=false;
 function check(ok,label){if(!ok)throw Error(label+"; "+(document.body.innerText||"").slice(0,900)+"; "+errors.join(";"))}
 async function wait(fn,label,ms=12000){
- window.__matterFixtureStage="wait: "+label;
+ window.__matterFixtureStage="wait: "+label;stageStart=performance.now();
  const end=Date.now()+ms;
  do{await nextTick();const value=fn();if(value){window.__matterFixtureStage="after: "+label;return value;}await new Promise(r=>setTimeout(r,30))}while(Date.now()<end);
  throw Error(label+"; "+(document.body.innerText||"").slice(0,1000)+"; errors="+errors.join(";")+"; requests="+JSON.stringify(requests.slice(-8)));
@@ -86,6 +100,13 @@ async function verifyPreviewExport(container,expected,excluded){
        const html=await nativeFetch(previewURL);const text=await html.text();
        check(html.ok&&text.includes(expected)&&excluded.every(x=>!text.includes(x)),"native HTML preview mixed frozen versions");
       }finally{window.open=originalOpen;tab?.close();}
+      // Explicitly return to the main tab, as a person would after viewing
+      // a popup. Full Chrome may keep the opener hidden after closing it;
+      // Headless Shell does not model that focus change. Never waive the
+      // original real-time budget or the subsequent publication assertions.
+      result.textContent="foreground-after-preview:"+(previewReturns+1);
+      await wait(()=>result.textContent==="pending"&&document.visibilityState==="visible","return to foreground after actual HTML preview");
+      previewReturns++;
       let downloaded,downloadName;const createBlob=URL.createObjectURL,clickLink=HTMLAnchorElement.prototype.click;
       URL.createObjectURL=function(blob){if(blob.type.includes("text/html"))downloaded=blob;return createBlob.call(this,blob);};
       HTMLAnchorElement.prototype.click=function(){if(this.download)downloadName=this.download;return clickLink.call(this);};
@@ -154,7 +175,9 @@ async function choose(id){
     held=true;await new Promise(r=>release=r);receipt.status=res.status;
     return new Response(bytes,{status:res.status,headers:res.headers});
    }
-   const response=await nativeFetch(url,init);receipt.status=response.status;
+   let response;
+   try{response=await nativeFetch(url,init);receipt.status=response.status;}
+   catch(e){receipt.status=e?.name==="AbortError"?"aborted":"failed";throw e;}
    if(scenario.startsWith("workspace-unread")){
     if(method==="GET"&&u.pathname.endsWith("/artifact-feed")&&!u.searchParams.has("exact")&&response.ok){const page=await response.clone().json();receipt.updateReceipt=page.updateReceipt;receipt.third=page.cards?.some(c=>c.title==="第三份真实资料");}
     if(method==="GET"&&u.pathname.endsWith("/matters")&&u.searchParams.get("view")==="directory"&&response.ok){const page=await response.clone().json();receipt.matterReceipt=page.updateReceipt;receipt.newMatter=page.items?.some(x=>x.title==="真实新增结果");}
@@ -887,7 +910,10 @@ async function choose(id){
     const rowButton=liveRow.querySelector("button");
     if(readonly)check(rowButton.disabled&&!liveRow.innerText.includes(fixture.revisionLiveNote),"shared reader acquired private live progress or execution access");
     else{
-     const start=requests.length;rowButton.click();
+     const start=requests.length;
+     recordClick={at:performance.now(),index:start,fired:false,connected:!!rowButton?.isConnected,disabled:!!rowButton?.disabled,visible:!!rowButton?.getClientRects().length};
+     check(recordClick.connected&&!recordClick.disabled&&recordClick.visible,"actual live execution row remains actionable");
+     rowButton.addEventListener("click",()=>{recordClick.fired=true;},{capture:true,once:true});rowButton.click();
      await wait(()=>contents().includes(fixture.revisionLiveLog)&&contents().includes("只读执行记录"),"single click opens the exact live execution transcript");
      check(requests.slice(start).some(r=>r.method==="GET"&&r.path.endsWith("/sessions/"+fixture.revisionSession))&&!requests.slice(start).some(r=>r.path.includes("/debug/")),"exact live source or authorization lost");
      history.back();await wait(()=>activityRow(fixture.revisionTask)?.getClientRects().length,"back to same active matter");
