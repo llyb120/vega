@@ -1,0 +1,63 @@
+import {createVaporApp,nextTick} from "vue";
+import App from "/web/src/App.vue";
+import "/web/src/style.css";
+const f=window.__timelineFixture[innerWidth],pw=window.__timelinePassword,result=document.querySelector("#result"),q=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)],calls=[];
+const check=(x,label)=>{if(!x)throw Error(label+"; "+document.body.innerText.slice(0,850));};
+async function wait(fn,label){const end=Date.now()+15000;do{await nextTick();const v=fn();if(v)return v;await new Promise(r=>setTimeout(r,30));}while(Date.now()<end);throw Error(label+"; "+document.body.innerText.slice(0,850));}
+const within=s=>q(".matter-workspace "+s),rows=()=>all(".matter-workspace .unified-timeline>li[data-kind]"),button=(root,text)=>[...root.querySelectorAll("button")].find(x=>x.textContent.trim()===text);
+(async()=>{try{
+ const raw=window.fetch.bind(window),login=await raw("/api/auth/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:"one-timeline-owner",password:pw})});check(login.ok,"real login");
+ let returning=false,firstDirectory=false,secondDirectory=false;
+ window.fetch=async(...args)=>{
+  const u=new URL(args[0],location.href),directory=u.pathname.endsWith("/matters")&&u.searchParams.get("view")==="directory";
+  if(returning&&directory&&!firstDirectory){
+   firstDirectory=true;const original=await raw(...args);
+   check((await raw("/__one_timeline/nav-"+innerWidth,{method:"POST"})).ok,"actual unrelated BOT membership event on return");
+   await wait(()=>secondDirectory,"membership refresh supersedes the original directory read");
+   return original;
+  }
+  const r=await raw(...args);if(returning&&directory&&firstDirectory)secondDirectory=true;calls.push([new URL(r.url).pathname,r.status]);return r;
+ };
+ history.replaceState(null,"","/employees/"+f.bot+"/intent");createVaporApp(App).mount("#app");
+ const entry=await wait(()=>q('[data-matter-id="'+f.matter+'"]'),"actual native matter");entry.click();
+ const original=await wait(()=>rows().find(r=>r.dataset.kind==="report"&&r.innerText.includes(f.v1)),"native original released report");
+ check(all(".unified-timeline").filter(e=>e.getClientRects().length).length===1&&!q(".matter-history,.matter-products,.matter-intents"),"one immediately readable timeline, no duplicated sections");
+ const intent=await wait(()=>within('[data-current-intent="true"] .intent-link'),"current authenticated intent");intent.click();
+ (await wait(()=>within(".note-entry"),"annotation in exact matter")).click();
+ (await wait(()=>within('[aria-label="批注目标"]'),"target original intent goal")).click();
+ const input=await wait(()=>within(".intent-note-input"),"compose original correction");input.value="这里改用港币";input.dispatchEvent(new Event("input",{bubbles:true}));
+ (await wait(()=>within('.note-compose button[type="submit"]:not(:disabled)'),"bound local annotation")).click();
+ check(!calls.some(r=>r[0].endsWith("/active-intents/correct")),"a draft is not a correction");
+ (await wait(()=>within(".note-submit:not(:disabled)"),"send original correction")).click();
+ await wait(()=>within(".reply-notice")?.textContent.includes("批注已发送"),"same matter confirmed");
+ check(calls.filter(r=>r[0].endsWith("/active-intents/correct")&&r[1]===200).length===1,"exact single correction");
+ const finish=await raw("/__one_timeline/"+innerWidth,{method:"POST"});check(finish.ok,"actual host completion "+await finish.text());
+ if(within(".return-record"))within(".return-record").click();
+ const report=await wait(()=>rows().find(r=>r.dataset.kind==="report"&&r.innerText.includes(f.v2)),"new immutable release on original matter");
+ check(report.innerText.includes("部分交付")&&rows().filter(r=>r.dataset.kind==="report").length===1&&!within(".unified-timeline").innerText.includes(f.v1),"latest partial release folded with its terminal execution, no older result repeated");
+ const decision=await wait(()=>within('li[data-kind="decision"] .matter-decision-actions'),"one real waiting decision");
+ check(all(".matter-decision-actions").length===1&&rows().filter(r=>r.dataset.kind==="decision").length===1&&decision.innerText.includes(f.question),"one real user action on the same rail");
+ check(rows().every((r,i,a)=>!i||Number(a[i-1].dataset.at)>=Number(r.dataset.at)),"actual newest-first order");
+ const textLeft=rows().filter(r=>r.querySelector(".milestone-link .milestone-title")).map(r=>r.querySelector(".milestone-link .milestone-title").getBoundingClientRect().left);
+ check(Math.max(...textLeft)-Math.min(...textLeft)<=2,"all release, intent and supplement titles line up on the same rail");
+ check(!rows().some(r=>r.innerText.includes("旧首版内部执行消息迟到")),"late raw event not invented as another result");
+ check(!within('[data-current-intent="true"]'),"terminal intent not current");
+ report.querySelector(".milestone-link").click();await wait(()=>within("article.opened")?.innerText.includes(f.v2),"current V2 direct preview");
+ check(!within("article.opened").innerText.includes("首版原图.png"),"V2 cannot inherit V1 media");
+ within(".return-record").click();
+ (await wait(()=>within('li[data-kind="report"] .older-version'),"one compact history entry")).click();
+ await wait(()=>within("article.opened")?.innerText.includes(f.v1)&&within("article.opened")?.innerText.includes("首版原图.png"),"V1 own original attachment");
+ const originalImage=all(".matter-workspace article.opened .original-file").find(el=>el.innerText.includes("首版原图.png"));
+ check(originalImage&&button(originalImage,"预览图片"),"V1 exact original image preview");
+ button(originalImage,"预览图片").click();await wait(()=>originalImage.querySelector("dialog[open] img")?.naturalWidth===1,"actual V1 original image decoded");
+ button(originalImage.querySelector("dialog"),"关闭预览").click();
+ within(".return-record").click();await wait(()=>rows().find(r=>r.dataset.kind==="report"&&r.innerText.includes(f.v2)),"back to exact latest");
+ const tab=all(".employee-tabs button").find(b=>b.querySelector(".tab-name")?.textContent.trim()==="产物"&&b.getClientRects().length);check(tab,"independent artifact entrance");tab.click();
+ const artifact=await wait(()=>all(".bot-artifacts li").find(el=>el.querySelector(".artifact-opening")?.title.includes(f.v2)),"same latest immutable release in independent artifacts");
+ check(!q(".bot-artifacts").innerText.includes(f.v1),"older publication not duplicated as current artifact");
+ returning=true;const matters=all(".employee-tabs button").find(b=>b.querySelector(".tab-name")?.textContent.trim()==="事项"&&b.getClientRects().length);matters.click();
+ await wait(()=>rows().find(r=>r.dataset.kind==="report"&&r.innerText.includes(f.v2))&&within('li[data-kind="decision"] .matter-decision-actions'),"return to original single timeline");
+ check(firstDirectory&&secondDirectory,"actual return-tab directory cancellation race exercised");
+ check(all(".unified-timeline").filter(e=>e.getClientRects().length).length===1,"one rail");
+ result.textContent="PASS";
+}catch(e){result.textContent=String(e.stack||e);}})();

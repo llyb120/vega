@@ -2,7 +2,7 @@
 import {computed,ref,shallowRef,watch,onBeforeUnmount} from "vue";
 import {shortTime} from "./task-status.js";
 import {formatRoute} from "./router.js";
-const props=defineProps({api:Function,employee:String,matter:String,anchor:String,records:Array});
+const props=defineProps({api:Function,employee:String,matter:String,anchor:String,records:Array,attached:Boolean});
 const choices=computed(()=>(props.records||[]).filter(r=>r.recordCount>0));
 const open=ref(false),task=ref(""),rows=shallowRef([]),before=ref(""),busy=ref(false),error=ref(""),failed=ref({}),dialog=ref(null),selected=ref(null);
 const e=encodeURIComponent;
@@ -37,7 +37,7 @@ onBeforeUnmount(clear);
   <div v-if="open" class="shots-content">
    <p>来自浏览器执行记录。未被报告引用的截图不会自动加入产物。</p>
    <label v-if="choices.length>1">所属执行 <select :value="task" @change="choose($event.target.value)"><option v-for="c in choices" :key="c.task" :value="c.task">{{c.title}}</option></select></label>
-   <small v-else>{{choices[0]?.title}}</small> <button type="button" class="ghost" :disabled="busy" @click="clear();load()">刷新截图</button>
+   <small v-else-if="!attached">{{choices[0]?.title}}</small> <button type="button" class="ghost" :disabled="busy" @click="clear();load()">刷新截图</button>
    <p v-if="error" role="alert">{{error}} <button type="button" class="ghost" @click="load()">重试</button></p>
    <p v-else-if="busy&&!rows.length" role="status">正在查找截图…</p>
    <p v-else-if="!rows.length&&!before" role="status">这次执行没有可查看的浏览器截图。</p>

@@ -492,7 +492,7 @@ test("real App matter workspace shows published revisions and active intentions 
   unreadCases[key]={bot:b,worker:w,task:id};
  }
  const unreadBots=Object.fromEntries(Object.entries(unreadCases).map(([k,v])=>[k,v.bot.id]));
- const attentionCases:Record<string,{bot:string;owner:string;ownerSecond:string;member:string;running:string;quiet:string;worker:typeof employee;ownerTask:string;ownerSecondTask:string}>={};
+ const attentionCases:Record<string,{bot:string;owner:string;ownerSecond:string;member:string;running:string;quiet:string;worker:typeof employee;ownerTask:string;ownerSecondTask:string;memberTask:string}>={};
  if(!process.env.VEGA_MATTER_SCENARIOS||process.env.VEGA_MATTER_SCENARIOS.includes("matter-attention")){
   const {botDialog}=await import("../server/core/bot-sharing");
   for(const sample of ["390","1280","1920","readonly","member","session"]){
@@ -507,7 +507,7 @@ test("real App matter workspace shows published revisions and active intentions 
    };
    const first=await create(owner,o,"确认套餐需求","waiting"),second=await create(owner,o,"补充报告范围","waiting");
    const other=await create(member,m,"成员专属确认","approval"),working=await create(owner,o,"模型价格整理","running"),quiet=await create(owner,o,"已归档研究成果","done");
-   attentionCases[sample]={bot:b.id,owner:first.matterId!,ownerSecond:second.matterId!,member:other.matterId!,running:working.matterId!,quiet:quiet.matterId!,worker:w,ownerTask:first.id,ownerSecondTask:second.id};
+   attentionCases[sample]={bot:b.id,owner:first.matterId!,ownerSecond:second.matterId!,member:other.matterId!,running:working.matterId!,quiet:quiet.matterId!,worker:w,ownerTask:first.id,ownerSecondTask:second.id,memberTask:other.id};
    await create(owner,o,"其他排队事项","queued");
    const actor=sample==="member"?member:sample==="readonly"?viewer:owner;
    headers={Origin:origin,"Content-Type":"application/json"};
@@ -518,7 +518,7 @@ test("real App matter workspace shows published revisions and active intentions 
    headers=ownerHeaders;
   }
  }
- const attentionBots=Object.fromEntries(Object.entries(attentionCases).map(([k,{worker,ownerTask,ownerSecondTask,...data}])=>[k,data]));
+ const attentionBots=Object.fromEntries(Object.entries(attentionCases).map(([k,{worker,...data}])=>[k,data]));
  let overview:any;
  if(!process.env.VEGA_MATTER_SCENARIOS||process.env.VEGA_MATTER_SCENARIOS.includes("matter-overview")){
   const b=await post("/employees",{name:"织女星 · 工作助手",cwd:dir}),agent=await engine.employee.for(b.id);
@@ -709,6 +709,21 @@ test("real App matter workspace shows published revisions and active intentions 
   const started=Date.now();console.log("[matter-fixture] START "+width+" "+scenario);
   const output=await browserFixtureResult(browser,url+"?scenario="+scenario,join(dir,"profile-"+width+"-"+scenario),{width,touch:width===390&&scenario.startsWith("intention-annot"),allowFixtureTap:width===390&&scenario.startsWith("intention-annot"),height:scenario==="record-direct"&&width===390?460:900,timeoutMs:50000,matterDiagnostics:true,allowFixtureTab:scenario==="responsive"||scenario==="responsive-reading",allowFixtureKey:scenario.startsWith("desktop-side-panel")&&!scenario.endsWith("readonly"),allowPopups:scenario==="matter-revisions",...(shotDir&&{screenshot:join(shotDir,width+"-"+scenario+".png")})});
   assert.equal(output,"PASS",width+" "+scenario+": "+output);
+  if(["matter-attention","matter-attention-readonly","matter-attention-member"].includes(scenario)){
+   const data=attentionCases[scenario==="matter-attention-member"?"member":scenario==="matter-attention-readonly"?"readonly":String(width)];
+   const first=await data.worker.findTask(data.ownerTask),second=await data.worker.findTask(data.ownerSecondTask),memberApproval=await data.worker.findTask(data.memberTask);
+   assert.equal(first?.matterId,data.owner);assert.equal(second?.matterId,data.ownerSecond);assert.equal(memberApproval?.matterId,data.member);
+   assert.equal(second?.status,"waiting","independent owner obligation is unchanged");
+   if(scenario==="matter-attention"){
+    assert.equal(first?.status,"queued");assert.equal(first?.revision,1,"one real answer, not two actions");
+    assert.match(first!.answer!,/使用本地测试/);assert.deepEqual(first?.lastAssistChoice?.options,[{index:0,key:"local",label:"使用本地测试"}]);
+    assert.equal(memberApproval?.status,"approval","answer did not mutate another actor's approval");
+   }else{
+    assert.equal(first?.status,"waiting","shared reader did not answer the owner's prompt");
+    if(scenario==="matter-attention-member"){assert.equal(memberApproval?.status,"cancelled");assert.equal(memberApproval?.result,"审批被驳回");}
+    else assert.equal(memberApproval?.status,"approval","read-only viewer did not change approval");
+   }
+  }
   console.log("[matter-fixture] PASS "+width+" "+scenario+" ("+(Date.now()-started)+"ms)");
   if(timingScenario){const target=nativeCadenceBots[width],worker=await engine.employee.for(target.id),dialog=await worker.chat(owner.id);
     const end=Date.now()+8000;while(engine.active.has(dialog.id)&&Date.now()<end)await new Promise(r=>setTimeout(r,20));

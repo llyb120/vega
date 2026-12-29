@@ -7,7 +7,7 @@ import {personalAttentionScope} from "../../core/matter-attention";
 import { HistoryCatalog,validCatalogId,validHistoryCursor, validMatterActivityCursor,validDirectoryCursor } from "../../core/historical-matters";
 import {rsiTurnDecision,RSI_NATURAL_DECISION,type RsiNaturalStoredDecision} from "../../core/rsi-natural-control";
 import {readRsiMatterGrant,hasRsiMatterEdge,bindStoppedRsiRegrant} from "../../core/rsi-matter";
-import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,currentMatterDecisionKey,matterDirectoryProgress,workspaceUpdateTabs,workspaceUpdateState,workspaceUpdateReceipt,pendingWorkspaceUpdate,presentedWorkspaceUpdateReceipt,acknowledgeWorkspaceUpdate,type WorkspaceUpdateTab} from "../../core/matter-outcomes";
+import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,MatterTimelineChanged,currentMatterDecisionKey,matterDirectoryProgress,workspaceUpdateTabs,workspaceUpdateState,workspaceUpdateReceipt,pendingWorkspaceUpdate,presentedWorkspaceUpdateReceipt,acknowledgeWorkspaceUpdate,type WorkspaceUpdateTab} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
 import {tabScope} from "../../core/server-tab-pool";
 import {saveServerTabCapacity,serverTabCapacityStatus} from "../../core/server-tab-capacity-config";
@@ -1658,7 +1658,7 @@ export default defineEventHandler(async (event) => {
         const mode=query.get("view"),before=query.get("before")??undefined,focus=query.get("focus")??undefined,anchor=query.get("anchor")??undefined,from=query.get("from")??undefined;
         check((mode==="directory"||mode==="records")&&[...query.keys()].every(k=>["view","before",...(mode==="directory"?["focus","from"]:["anchor","lane","task"])].includes(k)&&query.getAll(k).length===1)&&
           (before===undefined||(mode==="directory"?validDirectoryCursor(before):query.get("lane")==="activity"?validMatterActivityCursor(before):validHistoryCursor(before)))&&(focus===undefined||validCatalogId(focus))&&(from===undefined||!focus&&!!from&&from.length<=256)&&
-          (mode!=="records"||!!anchor&&anchor.length<=256&&(!query.has("lane")||["outcomes","intents","executions","activity"].includes(query.get("lane")!))&&(!query.has("task")||query.get("lane")==="executions"&&!before&&!!query.get("task")&&query.get("task")!.length<=256)),400,"Invalid matter history request");
+          (mode!=="records"||!!anchor&&anchor.length<=256&&(!query.has("lane")||["outcomes","intents","executions","activity"].includes(query.get("lane")!))&&(!query.has("task")||["executions","activity"].includes(query.get("lane")!)&&!before&&!!query.get("task")&&query.get("task")!.length<=256)),400,"Invalid matter history request");
         const activityLane=mode==="records"&&query.get("lane")==="activity";
         const executionLane=mode==="records"&&query.get("lane")==="executions";
         const recordScope=activityLane||executionLane;
@@ -1802,9 +1802,9 @@ export default defineEventHandler(async (event) => {
       }
       if(path[2]==="tasks"&&path[4]==="matter-feed"&&path.length===5&&method==="GET"){
         setHeader(event,"Cache-Control","no-store");
-        const lane=query.get("lane")||"outcomes", limit=query.has("limit")?Number(query.get("limit")):20;
+        const lane=query.get("lane")||"outcomes", limit=query.has("limit")?Number(query.get("limit")):20, unified=query.get("unified")==="1";
         check((lane==="outcomes"||lane==="intents"||lane==="timeline"||lane==="intent-records"&&!query.has("exact"))&&Number.isSafeInteger(limit)&&limit>=1&&limit<=50&&
-          [...query.keys()].every(k=>["limit","lane","before","exact","decisionTask"].includes(k)&&query.getAll(k).length===1)&&[query.has("exact"),query.has("before"),query.has("decisionTask")].filter(Boolean).length<=1&&(!query.has("decisionTask")||lane==="timeline"&&(query.get("decisionTask")?.length||0)<=128),400,"Invalid matter query");
+          [...query.keys()].every(k=>["limit","lane","before","exact","decisionTask","unified"].includes(k)&&query.getAll(k).length===1)&&(!query.has("unified")||unified&&lane==="timeline"&&!query.has("decisionTask"))&&[query.has("exact"),query.has("before"),query.has("decisionTask")].filter(Boolean).length<=1&&(!query.has("decisionTask")||lane==="timeline"&&(query.get("decisionTask")?.length||0)<=128),400,"Invalid matter query");
         const id=decodeURIComponent(path[3]),anchor=await employee.findTask(id);check(anchor,404,"事项不存在");
         const dialog=access.mine?profile.chatSession:share?.members.find(m=>m.userId===user.id)?.session;
         const grant=lane==="timeline"||lane==="intent-records"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,dialog):undefined;
@@ -1817,11 +1817,18 @@ export default defineEventHandler(async (event) => {
         let result;
         try{result=await readMatterFeed(store,employee.employeeId,base.ownerId,anchor,{
           user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant
-        },lane as "outcomes"|"intents"|"timeline"|"intent-records",limit,query.get("before")??undefined,exact);}catch(err){
+        },lane as "outcomes"|"intents"|"timeline"|"intent-records",limit,query.get("before")??undefined,exact,unified);}catch(err){
+          if(err instanceof MatterTimelineChanged)throw createError({statusCode:409,statusMessage:"Matter timeline changed; refresh",data:{code:"matter_timeline_changed"}});
           if(err instanceof Error&&/^Invalid (event reference|matter cursor)$/.test(err.message))check(false,400,"Invalid matter cursor");
           throw err;
         }
-        const updateReceipt=lane==="timeline"&&result&&"cards" in result&&!exact?await workspaceUpdateReceipt(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant},"intent",result.cards.filter(c=>c.kind!=="intent"||c.current).map(c=>({matter:result!.matterId,key:c.key}))):undefined;
+        if(unified&&result&&"cards" in result){
+          const sources=result.cards.flatMap(c=>c.activity?[c.activity]:[]);
+          const targets=await matterExecutionTargets(store,auth,user,employee.employeeId,sources);
+          const counts=new Map<string,number>();for(const t of targets)counts.set(t.task,(counts.get(t.task)||0)+1);
+          for(const c of result.cards)if(c.activity)c.activity={...c.activity,recordCount:counts.get(c.activity.task)||0};
+        }
+        const updateReceipt=lane==="timeline"&&result&&"cards" in result&&!exact?await workspaceUpdateReceipt(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant},"intent",result.cards.filter(c=>c.kind!=="activity"&&(c.kind!=="intent"||c.current)).map(c=>({matter:result!.matterId,key:c.key}))):undefined;
         const liveUser=await auth.user(user.id),liveProfile=await employee.profile(),liveAnchor=await employee.findTask(id);
         const liveShare=await getShare(store,liveProfile),live=liveUser&&botAccess(liveProfile,liveShare,liveUser);
         const liveDialog=live?.mine?liveProfile.chatSession:liveShare?.members.find(m=>m.userId===user.id)?.session;
