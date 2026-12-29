@@ -9,7 +9,7 @@ const labels={waiting_origin:"等待原事项交付",checking:"正在检查",wor
 const state=computed(()=>labels[props.status?.state]||"状态待确定");
 const cadence=computed(()=>props.status?.cadence?.kind==="fixed"?"每批完成后等待 "+props.status.cadence.minutes+" 分钟":"自动调整复扫周期");
 const time=n=>Number.isFinite(n)&&n>0?shortTime(n):"";
-const last=computed(()=>{const c=props.status?.lastCheck;if(!c||!time(c.at))return "";return "上次检查 "+time(c.at)+" · "+({found:"发现 "+c.count+" 项新工作",empty:"无新事项",failed:"检查未完成"}[c.outcome]||"结果待确认");});
+const last=computed(()=>{const c=props.status?.lastCheck;if(!c||!time(c.at))return "";return "上次检查 "+time(c.at)+" · "+({found:"发现 "+c.count+" 项新工作",empty:"无新事项",failed:"检查未完成",waiting:"等待外部结果",blocked:"暂时无法核实",unknown:"未收到检查结论"}[c.outcome]||"结果待确认");});
 const next=computed(()=>props.status?.state==="waiting_scan"&&time(props.status.nextCheckAt)?"下次检查 "+time(props.status.nextCheckAt):"");
 const controls=computed(()=>!props.readOnly&&props.status?.controls);
 watch(()=>[props.status?.plan,props.status?.controls?.token,props.employeeId,props.readOnly],()=>{menu.value=false;stopping.value=false;problem.value="";});
@@ -37,6 +37,11 @@ async function act(action){
    </div>
   </div>
   <div v-if="showDirection&&status.direction" class="rsi-direction" :title="status.direction">{{status.direction}}</div>
+  <details v-if="status.focus" class="rsi-focus">
+   <summary>上次查到什么，接下来查什么</summary>
+   <div>{{status.focus.observation}}</div>
+   <div>下次核查 · {{status.focus.next}}</div>
+  </details>
   <div v-if="last||next" class="rsi-checks"><span v-if="last">{{last}}</span><span v-if="next">{{next}}</span></div>
   <small v-if="problem" role="status">{{problem}}</small>
  </section>
@@ -50,6 +55,7 @@ async function act(action){
 .rsi-state[data-rsi-state="paused"] .rsi-dot,.rsi-state[data-rsi-state="global_off"] .rsi-dot,.rsi-state[data-rsi-state="stopped"] .rsi-dot,.rsi-state[data-rsi-state="authority_invalid"] .rsi-dot{background:var(--muted)}
 .rsi-state[data-rsi-state="needs_owner"] .rsi-dot{background:#b56a13}
 .rsi-direction{margin-left:13px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--text-2)}
+.rsi-focus{margin:3px 0 3px 13px;overflow-wrap:anywhere}.rsi-focus summary{cursor:pointer;color:var(--text-2)}.rsi-focus div{margin-top:4px}
 .rsi-checks{display:flex;gap:3px 12px;flex-wrap:wrap;color:var(--muted);margin-left:13px}
 .rsi-menu{margin-left:auto;position:relative;flex:none}
 .rsi-more{display:grid;place-items:center;width:36px;height:32px;background:transparent;border:0;color:var(--text-2);border-radius:7px;cursor:pointer}

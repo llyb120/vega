@@ -95,7 +95,7 @@ import { FRAME_REFERENCE_RULE, isFollowFrame } from "./frame-evidence";
 import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-guard";
 import type { GitGuardKind } from "./shell-policy";
 import type { MemoryAuditor } from "./memory-audit";
-import { cadenceAmends, contextualRsiCadence, contextRsiInterval, contextRsiWorkPending, currentRsiPlan, rsiCadenceChange, cleanRsiCadenceSource, refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, rsiPaused, rsiDeadline, type Rsi, type RsiCadenceRevision } from "./rsi";
+import { cadenceAmends, contextualRsiCadence, contextRsiInterval, contextRsiWorkPending, currentRsiPlan, rsiCadenceChange, cleanRsiCadenceSource, refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, rsiPaused, rsiDeadline, type RsiCheckpoint, type Rsi, type RsiCadenceRevision } from "./rsi";
 import { applyRsiBatch, previewRsiStep, syncRsiGroups, rsiBatchPrompt, type RsiBatch } from "./rsi-batch";
 import { loadRows, loadTaskRows, baseRecord, saveRows } from "./employee-rows";
 import { deleteEmployeeSoul, initEmployeeSoul, observeTaskOutcome } from "./soul";
@@ -2879,12 +2879,35 @@ export class Employee {
       await this.store.save(RSI_NATURAL_TURN,key,receipt);return receipt;
     });
   }
-  /** Scope selection is a readback of one authenticated matter or the adjacent
-   * owner's actual turn. Never search chat text/titles or choose an arbitrary
-   * sole grant from the BOT. A missing or stale reference cannot fall back. */
-  private async resolveScopeTurn(s:EmployeeState,owner:string,dialog:string,source:Message):Promise<{text:string;matched?:true;planId?:string;proposal?:ScopeProposal}>{
+  /** Recent human turns may supply choices, never an implicit grant. Keep
+   * explicit references and conversation boundaries hard fences. */
+  private async recentRsiScopes(s:EmployeeState,owner:string,dialog:string,source:Message) {
+    const {messages}=await this.store.messagePage(dialog,{before:source.seq!,limit:48});
+    const options:ScopeProposal[]=[];
+    const active=new Set<string>();
+    for(const row of messages.reverse()){
+      if(row.newSession||row.newTask||row.group||row.retiredContextReceipt)break;
+      if(row.role!=="user"||row.backgroundReceipt||row.taskControlEcho)continue;
+      if(!cleanScopeHuman(row,owner)||row.matterReply||row.topicTaskId||row.taskRefs?.length)break;
+      const rows=s.tasks.filter(t=>t.chatSource?.session===dialog&&t.chatSource.seq===row.seq&&t.creatorId===owner);
+      if(rows.length!==1)continue;
+      const task=rows[0];
+      if(task.rsi?.kind==="plan"||s.tasks.some(p=>p.rsi?.handoff?.anchorTaskId===task.id)){
+        for(const target of await this.naturalRsiTargets(s,owner,dialog,"pause",{id:task.id}))
+          if(target.active)active.add("「"+target.label+"」"+(target.paused?"已暂停":"已在持续跟进"));
+      }else if(scopeMode(row.text?.trim()||"")==="confirm"){
+        const candidate=await this.proposeRsiScope(s,owner,dialog,source,task.id,"ensure");
+        if(candidate.proposal?.kind==="confirm")options.push(candidate.proposal);
+      }
+      if(options.length+active.size>=3)break;
+    }
+    const status=[...active].join("。");
+    if(options.length)return {text:status,proposal:options[0],alternatives:options.slice(1)};
+    return {text:status?status+"。没有重复创建或恢复委托。":"你想持续改进哪个项目，或者跟进哪件事？直接告诉我目标就行，比如「持续改进 Vega」。"};
+  }
+  private async resolveScopeTurn(s:EmployeeState,owner:string,dialog:string,source:Message):Promise<{text:string;matched?:true;planId?:string;proposal?:ScopeProposal;alternatives?:ScopeProposal[]}>{
     const kind=rsiScopeTurn(source.text||"");
-    const unbound={text:"没有能对应到这一轮的原事项，未开启自动循环。请从要跟进的事项里回复「开启自动循环」；已有授权会沿用，否则会显示原范围供你确认。"};
+    const unbound={text:"还没有确认要持续跟进的目标。你可以直接说「持续改进 Vega」或告诉我具体项目。"};
     if(!kind||!await this.naturalRsiAudience(s,owner,dialog)||!cleanScopeHuman(source,owner))return {text:"没有更改持续委托：需要归属者在自己的私聊中操作。"};
     if(!s.rsiEnabled)return {text:"这个 BOT 的 RSI 开关目前关闭；未开启或恢复任何循环。"};
     if((source.matterReply&&source.topicTaskId)||source.taskRefs?.some(r=>r.id!==source.matterReply?.anchorTaskId||r.intent)||(!source.taskRefs?.length&&source.matterReply)||
@@ -2901,7 +2924,8 @@ export class Employee {
       }
       if(!id){
         const rows=s.tasks.filter(t=>t.chatSource?.session===dialog&&t.chatSource.seq===prev.seq&&!t.rsi&&!t.schedule&&t.creatorId===owner);
-        if(rows.length!==1)return unbound;
+        if(rows.length!==1)return kind==="ensure"&&!prev.matterReply&&!prev.topicTaskId&&!prev.taskRefs?.length
+          ?this.recentRsiScopes(s,owner,dialog,source):unbound;
         id=rows[0].id;
       }
     }
@@ -2915,9 +2939,25 @@ export class Employee {
       if(active.length>1)return {matched:true,text:"这个事项有多份持续委托。请在具体委托中查看；没有新增或恢复任何循环。"};
       const t=active[0];
       if(!t)return {matched:true,text:"原持续委托已停止或失效；没有重新开启。要重新授权，请明确下达新的有范围的委托。"};
-      return {matched:true,planId:t.plan,text:t.paused?"原事项的持续委托已暂停；未自动恢复。若要恢复，请在此事项回复「恢复原委托」。":"原事项已经开启自动循环，会按原范围复查；有新工作就续做，无新工作不打扰。没有重复创建任务。"};
+      if(t.paused)return {matched:true,planId:t.plan,text:"这项持续委托已暂停。想接着做可以直接说「恢复原委托」。"};
+      const plan=s.tasks.find(p=>p.id===t.plan)!;
+      const work=s.tasks.filter(w=>w.rsi?.kind==="work"&&w.rsi.planId===t.plan&&!ended(w.status));
+      const waiting=work.filter(w=>["waiting","approval","review_paused"].includes(w.status)).length;
+      const last=plan.rsi?.lastCheck;
+      const status=work.length?"跟进中的工作有 "+work.length+" 项"+(waiting?"，其中 "+waiting+" 项等你处理":""):
+        plan.scheduleStats?.activeRunId?"我正在核查最新变化":
+        plan.rsi?.handoff&&!plan.rsi.handoff.releasedVersion&&plan.rsi.handoff.purpose!=="rsi_regrant"?"原工作交付后我会接着核查":
+        last?.outcome==="blocked"||last?.outcome==="failed"||last?.outcome==="unknown"?"上次没能完成核实，我会自动重试":
+        last?.outcome==="waiting"?"我在等外部结果，之后会再核查":
+        last?.outcome==="empty"?"上次核查没有新增工作，我会继续留意":"我会按原范围核查，有进展再告诉你";
+      return {matched:true,planId:t.plan,text:"已经开启自动循环。"+status+"。没有重复创建任务。"};
     }
     if(ref?.purpose||kind==="continue")return unbound;
+    return this.proposeRsiScope(s,owner,dialog,source,id,kind,ref);
+  }
+  private async proposeRsiScope(s:EmployeeState,owner:string,dialog:string,source:Message,id:string,
+    kind:"ensure"|"why",ref?:MatterReplyBinding):Promise<{text:string;proposal?:ScopeProposal}>{
+    const unbound={text:"原事项已变化或没有可确认的范围。请直接告诉我想持续改进的目标。"};
     const first=s.tasks.find(t=>t.id===id)||await this.findTask(id);
     if(!first?.matterId||first.rsi||first.schedule||first.dmDispatch?.split||first.creatorId!==owner||first.chatSource?.session!==dialog||
        first.chatSource.seq>=source.seq!||ended(first.status)&&first.status!=="done"||first.status==="done"&&first.deliveryQuality==="partial")return unbound;
@@ -2930,8 +2970,8 @@ export class Employee {
     const prior=await modelHistoryMessage(this.store,dialog,first.chatSource.seq),scopeText=prior?.text?.trim();
     if(!prior||!scopeText||!cleanScopeHuman(prior,owner)||prior.matterReply||prior.topicTaskId||prior.taskRefs?.length)return unbound;
     const mode=scopeMode(scopeText);
-    if(!mode)return {text:"找到了原事项，但没有能核实的单一工作范围。请说明希望持续跟进哪个对象；对话摘要不能代替你的授权。"};
-    if(kind==="why")return {text:mode==="confirm"?"原事项能找到，但已登记的是单次工作，不是持续委托。若要开启，在原事项回复「开启自动循环」，确认一次原范围即可。":"找到了你对原事项的持续要求，但没有对应的有效循环记录。回复「开启自动循环」可以沿用原范围；这次询问没有启动任务。"};
+    if(!mode)return {text:"找到了原事项，但没有能核实的单一工作范围。直接告诉我希望持续改进的项目和目标就行。"};
+    if(kind==="why")return {text:mode==="confirm"?"原事项能找到，但已登记的是单次工作，不是持续委托。你可以直接说「持续改进」，我会在这里展示范围供你确认。":"找到了你对原事项的持续要求，但没有对应的有效循环记录。回复「开启自动循环」可以沿用原范围；这次询问没有启动任务。"};
     return {text:"",proposal:{kind:mode,source:rsiNaturalSource(source),origin:{anchorTaskId:bound.anchorTaskId,matterId:bound.matterId,proof:bound.proof,session:dialog,sourceSeq:first.chatSource.seq,context:{scopeText,scopeMode:mode}}}};
   }
   async previewScopeTurn(owner:string,dialog:string,source:Message){return this.resolveScopeTurn(await this.state({runs:false}),owner,dialog,source);}
@@ -2960,31 +3000,100 @@ export class Employee {
         const task=await this.registerScopePlan(s,owner,dialog,original,p);
         return {text:"已沿用你在原事项明确给出的持续范围，完成当前工作后自动复查；有新工作就续做，没有就不打扰。",acted:true as const,planId:task.id};
       }
-      const id=scopeDecisionKey(this.employeeId,owner,dialog,source.seq!,p);
-      const options=[{label:"按这个范围开启自动循环",token:rsiNaturalDigest([id,"authorize"])},{label:"暂不开启",token:rsiNaturalDigest([id,"cancel"])}];
+      const choices=[p,...(fresh.alternatives||[])];
+      const keys=choices.map(q=>scopeDecisionKey(this.employeeId,owner,dialog,source.seq!,q));
+      const id=choices.length===1?keys[0]:rsiNaturalDigest(keys);
+      const options=choices.map((_,i)=>({label:choices.length===1?"按这个范围开启自动循环":"持续跟进第 "+(i+1)+" 项",
+        token:rsiNaturalDigest([keys[i],"authorize"])}));
+      options.push({label:"暂不开启",token:rsiNaturalDigest([id,"cancel"])});
       if(!await this.store.object(RSI_NATURAL_DECISION,id))
-        await this.store.save(RSI_NATURAL_DECISION,id,{owner,dialog,seq:source.seq!,source:p.source,action:"scope",expires:Date.now()+10*60_000,scope:p,options} satisfies RsiNaturalStoredDecision);
-      return {choice:{owner,id,options},text:"这件事此前只授权了单次工作。要按以下原范围持续复查吗？\n\n"+p.origin.context.scopeText+"\n\n有新工作就续做，没有就不打扰。不继承一次性的推送、合入或对外操作授权。"};
+        await this.store.save(RSI_NATURAL_DECISION,id,{owner,dialog,seq:source.seq!,source:p.source,action:"scope",scope:p,
+          alternatives:fresh.alternatives,expires:Date.now()+10*60_000,options} satisfies RsiNaturalStoredDecision);
+      const list=choices.map((q,i)=>(choices.length===1?"":(i+1)+". ")+q.origin.context.scopeText).join("\n\n");
+      const question=choices.length===1?"这件事此前只授权了单次工作。要按以下原范围持续跟进吗？":"你想让我持续跟进哪一项？";
+      return {choice:{owner,id,options},text:(fresh.text?fresh.text+"。\n\n":"")+question+"\n\n"+list+
+        "\n\n我会接着已有结果找改进点，逐项验证。有进展再告诉你。不继承一次性的推送、合入或对外操作授权。"};
     });
+  }
+  /** The model may request a card. It cannot submit text, pick an old
+   * target, or authorize a goal. Only a click on the original DM can do so. */
+  private async currentRsiGoal(s:EmployeeState,owner:string,dialog:string,seq:number,source:string){
+    if(!s.rsiEnabled||!await this.naturalRsiAudience(s,owner,dialog))return;
+    const latest=await latestUserInput(this.store,dialog,!!await retiredContext(this.store,dialog));
+    if(!latest||latest.seq!==seq||!cleanScopeHuman(latest,owner)||latest.topicTaskId||latest.matterReply||
+      latest.taskRefs?.length||rsiNaturalSource(latest)!==source)return;
+    const text=latest.text?.trim();
+    if(!text||text.length>2000||!/(持续|反复|长期|一直|不断|循环|每轮|每批|做完|接着|盯着|自主|keep |continuously)/iu.test(text))return;
+    if(s.tasks.some(t=>t.chatSource?.session===dialog&&t.chatSource.seq===seq ||
+      t.rsi?.kind==="plan"&&t.text===text&&!ended(t.status)))return;
+    if(await this.store.object("rsi-owner-turn",rsiCadenceTurnKey(this.employeeId,owner,dialog,seq)))return;
+    return {text,id:rsiNaturalDigest(["rsi-goal",this.employeeId,owner,dialog,seq,source])};
+  }
+  async offerRsiGoal(owner:string,dialog:string,original:Message){
+    const seq=original.seq!,source=rsiNaturalSource(original);
+    return this.update(async s=>{
+      const goal=await this.currentRsiGoal(s,owner,dialog,seq,source);
+      if(!goal)return {text:"没有新开持续委托。请说明希望长期跟进的具体目标和限制。"};
+      const {id,text}=goal;
+      const options=[{label:"确认按原文持续推进",token:rsiNaturalDigest([id,"authorize"])},
+        {label:"暂不开启",token:rsiNaturalDigest([id,"cancel"])}];
+      if(!await this.store.object(RSI_NATURAL_DECISION,id))
+        await this.store.save(RSI_NATURAL_DECISION,id,{owner,dialog,seq,source,action:"goal",options,expires:Date.now()+10*60_000} satisfies RsiNaturalStoredDecision);
+      return {choice:{id,owner,options},text:"要我按这条要求持续推进吗？\n\n"+text+
+        "\n\n我会根据每轮结果决定下一步，等待时让出资源。推送、合入、发布等操作仍需单独授权。"};
+    });
+  }
+  private async confirmRsiGoal(s:EmployeeState,d:RsiNaturalStoredDecision,id:string,token:string){
+    const {owner,dialog,seq}=d;
+    const goal=await this.currentRsiGoal(s,owner,dialog,seq,d.source);
+    if(!goal||goal.id!==id)return;
+    const card=await this.store.findMessage(dialog,"$.rsiNaturalChoice.id",id,m=>m.role==="assistant"&&m.replyToSeq===seq);
+    const option=card?.rsiNaturalChoice?.options.find(o=>o.token===token);
+    const accept=token===rsiNaturalDigest([id,"authorize"]);
+    if(!card||!option||card.rsiNaturalChoice?.owner!==owner||card.rsiNaturalChoice?.resolved||
+      !accept&&token!==rsiNaturalDigest([id,"cancel"]))return;
+    const text=accept?"已开启持续跟进。我会先核对现状，按目标逐项推进和验证。":"没有开启持续跟进。";
+    const plan=accept?await this.addRsiPlan(s,goal.text,"chat",Date.now(),{session:dialog,seq}):undefined;
+    if(plan){
+      assert(plan.chatSource?.session===dialog&&plan.chatSource.seq===seq&&await readRsiMatterGrant(this.store,this.employeeId,owner,plan),"委托已变化");
+      await this.store.save("rsi-owner-turn",rsiCadenceTurnKey(this.employeeId,owner,dialog,seq),{planId:plan.id});
+    }
+    d.selected={token,text,planId:plan?.id};
+    await this.store.save(RSI_NATURAL_DECISION,id,d);
+    return this.finishRsiChoice(dialog,owner,card,id,option.label,text);
   }
   private async confirmScopeDecision(s:EmployeeState,d:RsiNaturalStoredDecision,decisionId:string,optionToken:string){
     const {owner,dialog,seq,scope:p}=d;
-    if(!p||p.kind!=="confirm"||scopeDecisionKey(this.employeeId,owner,dialog,seq,p)!==decisionId)return;
+    if(!p)return;
+    const choices=[p,...(d.alternatives||[])];
+    const keys=choices.map(q=>scopeDecisionKey(this.employeeId,owner,dialog,seq,q));
+    if(choices.some(q=>q.kind!=="confirm")||(keys.length===1?keys[0]:rsiNaturalDigest(keys))!==decisionId)return;
     const option=d.options.find(o=>o.token===optionToken);
-    if(!option||![rsiNaturalDigest([decisionId,"authorize"]),rsiNaturalDigest([decisionId,"cancel"])].includes(optionToken))return;
+    const selected=keys.findIndex(k=>rsiNaturalDigest([k,"authorize"])===optionToken);
+    if(!option||selected<0&&optionToken!==rsiNaturalDigest([decisionId,"cancel"]))return;
     const [source,latest,card]=await Promise.all([modelHistoryMessage(this.store,dialog,seq),latestUserInput(this.store,dialog,!!await retiredContext(this.store,dialog)),
       this.store.findMessage(dialog,"$.rsiNaturalChoice.id",decisionId,m=>m.role==="assistant"&&m.replyToSeq===seq)]);
     if(!source||source.actorId!==owner||latest?.seq!==seq||latest.actorId!==owner||rsiNaturalSource(source)!==d.source||!card?.rsiNaturalChoice?.options.some(o=>o.token===optionToken))return;
     const fresh=await this.resolveScopeTurn(s,owner,dialog,source);
-    if(!fresh.proposal||rsiNaturalDigest(fresh.proposal)!==rsiNaturalDigest(p))return;
-    const accepted=optionToken===rsiNaturalDigest([decisionId,"authorize"]);
+    if(!fresh.proposal||rsiNaturalDigest([fresh.proposal,...(fresh.alternatives||[])])!==rsiNaturalDigest(choices))return;
+    const accepted=selected>=0;
     const text=accepted?"已在原事项开启自动循环。按确认的范围复查，有新工作就续做，没有就不打扰。":"没有开启自动循环，原事项保持不变。";
     // Same writer transaction as grant formation; the scheduler must be able
     // to read back a real confirmation before releasing a completed origin.
     d.selected={token:optionToken,text};await this.store.save(RSI_NATURAL_DECISION,decisionId,d);
-    if(accepted){const plan=await this.registerScopePlan(s,owner,dialog,source,p);d.selected.planId=plan.id;await this.store.save(RSI_NATURAL_DECISION,decisionId,d);}
+    if(accepted){
+      // Dispatch revalidates the exact selected scope, never its siblings.
+      const proposal=choices[selected], key=keys[selected];
+      if(key!==decisionId)await this.store.save(RSI_NATURAL_DECISION,key,{...d,scope:proposal,alternatives:undefined});
+      const plan=await this.registerScopePlan(s,owner,dialog,source,proposal);
+      d.selected.planId=plan.id;
+      await this.store.save(RSI_NATURAL_DECISION,decisionId,d);
+    }
+    return this.finishRsiChoice(dialog,owner,card,decisionId,option.label,text);
+  }
+  private async finishRsiChoice(dialog:string,owner:string,card:Message,decisionId:string,label:string,text:string){
     const settled=await this.store.resolveRsiChoiceCard(dialog,card.seq!,decisionId,owner);
-    const confirmation=await this.store.append(dialog,{role:"user",actorId:owner,taskControlEcho:true,text:"已确认："+option.label});
+    const confirmation=await this.store.append(dialog,{role:"user",actorId:owner,taskControlEcho:true,text:"已确认："+label});
     const answer=await this.store.append(dialog,{role:"assistant",text,replyToSeq:confirmation.seq});
     this.store.afterCommit(()=>{this.runtime.emit("message_end",settled,dialog);this.runtime.emit("message_end",confirmation,dialog);this.runtime.emit("message_end",answer,dialog);});
     return {ok:true as const,text};
@@ -2996,6 +3105,7 @@ export class Employee {
       if(!decision||decision.owner!==owner||decision.dialog!==dialog)return;
       if(decision.selected)return decision.selected.token===optionToken?{ok:true as const,text:decision.selected.text,duplicate:true}:undefined;
       if(decision.expires<Date.now())return;
+      if(decision.action==="goal")return this.confirmRsiGoal(s,decision,decisionId,optionToken);
       if(decision.action==="scope")return this.confirmScopeDecision(s,decision,decisionId,optionToken);
       const choice=await this.store.findMessage(dialog,"$.rsiNaturalChoice.id",decisionId,m=>m.role==="assistant"&&m.replyToSeq===decision.seq);
       const latest=await latestUserInput(this.store,dialog,!!await retiredContext(this.store,dialog));
@@ -3072,6 +3182,22 @@ export class Employee {
       stopped.push(child.id);
     }
     return stopped;
+  }
+  async recordRsiCheckpoint(taskId:string, sessionId:string, note:RsiCheckpoint) {
+    return this.updateTask(taskId, async task => {
+      const session = await this.store.session(sessionId);
+      assert(task.rsi?.kind === "scan" && task.workSession === sessionId && session.taskId === taskId &&
+        session.employeeId === this.employeeId && session.rsiGrant === task.rsi.planId &&
+        !session.readOnly && !session.phaseRole && !session.relayComputer, "仅当前巡查主会话可记录下一步");
+      await this.assertRsiDispatch(taskId, sessionId, session.ownerId, session.rsiGrant);
+      const observation = note.observation.trim(), next = note.next.trim();
+      assert(observation && next && observation.length <= 400 && next.length <= 240 &&
+        ["review","waiting","idle","blocked"].includes(note.state), "请简述实际观察和下一步核查对象");
+      assert(note.afterMinutes === undefined || (note.state === "waiting" && Number.isSafeInteger(note.afterMinutes)
+        && note.afterMinutes >= 2 && note.afterMinutes <= 120), "仅等待外部条件时可预估 2 到 120 分钟");
+      task.rsi.checkpoint = {state:note.state, observation, next, afterMinutes:note.afterMinutes};
+      return {value:{ok:true},stop:true};
+    }, {notify:false,schedule:false});
   }
   async rsiBatch(taskId: string, sessionId: string, req: any) {
     return this.store.transaction(async () => {
@@ -4901,7 +5027,7 @@ export class Employee {
       for (const task of s.tasks || []) {
         const prev = prevStatuses.get(task.id);
         if (s.rsiEnabled && task.rsi?.kind === "work" && prev && !ended(prev) &&
-            (task.status==="done"||ended(task.status)&&s.tasks.some(p=>p.id===task.rsi!.planId&&contextRsiInterval(p))))
+            (task.status==="done"||task.status==="failed"||ended(task.status)&&s.tasks.some(p=>p.id===task.rsi!.planId&&contextRsiInterval(p))))
           refillRsi(s.tasks, task, Date.now());
         if (prev && prev !== task.status && ["done", "failed", "waiting", "approval"].includes(task.status)) {
           if (task.status === "waiting" || task.status === "approval") task.attentionSeq = (task.attentionSeq || 0) + 1;
