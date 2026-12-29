@@ -1316,6 +1316,14 @@ function stripCommandPrefixes(tokens: string[]): string[] {
   return tokens.slice(i);
 }
 
+/** Only literal configuration queries. In particular, never accept an arbitrary config subcommand. */
+export function isPackageConfigQuery(cmd: string, args: string[]): boolean {
+  const pip = cmd === "pip" || cmd === "pip3";
+  if ((!pip && !["npm", "pnpm", "yarn"].includes(cmd)) || args[0] !== "config") return false;
+  if (args[1] === "get") return args.length === 3 && /^[a-zA-Z0-9_][.a-zA-Z0-9_-]*$/.test(args[2]);
+  return args.length === 2 && (args[1] === "list" || (pip ? args[1] === "debug" : args[1] === "ls"));
+}
+
 function isMutatingSegment(rawTokens: string[]): boolean {
   const tokens = stripCommandPrefixes(rawTokens);
   if (!tokens.length) return false;
@@ -1403,6 +1411,7 @@ function isMutatingSegment(rawTokens: string[]): boolean {
     return true;
   }
   if (PY_PKG_MANAGERS.has(cmd)) {
+    if (isPackageConfigQuery(cmd, args)) return false;
     if (isSimpleFlagOnly(args)) return false;
     const sub = args.find((a) => !a.startsWith("-"))?.toLowerCase();
     if (!sub) return false;

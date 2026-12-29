@@ -172,6 +172,12 @@ const chatColumn = ref(null);
 const stick = useStickBottom(transcript, { content: chatColumn, active: () => props.active !== false });
 
 let disposed = false, turn = 0, tailDenied = false;
+const replyPreview = ref("");
+let previewEpoch = 0;
+function clearReplyPreview() {
+  previewEpoch++;
+  replyPreview.value = "";
+}
 let dialogGeneration = 0, boundDialogSession = "", announcedDialogSession = "";
 const mountedChatEpoch = props.chatEpoch;
 
@@ -641,6 +647,7 @@ function topicChatPath(taskId, query) {
 
 function denyChatAccess(cause) {
   if (disposed || tailDenied) return;
+  clearReplyPreview();
   tailDenied = true;
   dialogGeneration++; boundDialogSession = "";
   history.invalidateAccess();
@@ -656,6 +663,7 @@ function confirmChatSession(session, source = "main", reset = false) {
   if (disposed || tailDenied || typeof session !== "string" || !session) return;
   const previous = boundDialogSession || (source !== "main" && history.verified ? history.session : "");
   if (reset || (previous && previous !== session)) {
+    clearReplyPreview();
     dialogGeneration++;
     // Scope local caches and late GETs to the authorized conversation, not
     // its numeric seq: a replacement DM may already have a higher seq.
@@ -1493,6 +1501,7 @@ async function refresh(apply, syncRunning = true, event, fresh = false) {
       artifactSession.value = history.session;
       added = event.chatRow.seq > prevLastSeq ? [event.chatRow] : [];
       maybeArmLiveBubbles(added);
+      apply?.(added);
     } else if (liveTurnUpdate) {
       added = await history.newer((incoming) => {
         artifactSession.value = history.session;
@@ -1539,6 +1548,7 @@ function finishTurn() {
   const current = turn;
   return refresh(() => {
     if (current !== turn) return; // a new turn already started; it owns the typing row now
+    clearReplyPreview();
     running.value = false;
   });
 }
@@ -1680,28 +1690,45 @@ function keydown(event) {
 
 function handleEvent(event) {
   if (!event) return;
+  if (event.type === "text_delta" || event.type === "thinking_delta") {
+    if (event.chatPreview && (event.session !== history.session || !running.value)) return;
+    history.touch();
+    running.value = true;
+    if (event.type === "text_delta" && event.chatPreview && typeof event.data === "string" &&
+        !disposed && !tailDenied && props.active && !inTopic.value && history.verified &&
+        replyPreview.value.length < 8192) {
+      replyPreview.value += event.data.slice(0, 8192 - replyPreview.value.length);
+      if (stick.stickToBottom.value) void stick.scrollToBottom();
+    }
+    return;
+  }
   history.touch();
   switch (event.type) {
     case "started":
+      clearReplyPreview();
       turn++;
       running.value = true;
       error.value = "";
       break;
     case "message_start":
-    case "text_delta":
-    case "thinking_delta":
+      clearReplyPreview();
       running.value = true;
       break;
     case "error":
+      clearReplyPreview();
       error.value = typeof event.data === "string" ? event.data : event.data?.message;
       break;
     case "done":
       void finishTurn();
       break;
-    case "message_end":
-      // No streaming here: each reply appears whole once it is persisted; the typing dots cover the wait.
-      void refresh(undefined, false, event);
+    case "message_end": {
+      // Swap the temporary text for the persisted row. A late history read
+      // from a previous tool round must not clear the next answer.
+      const epoch = previewEpoch;
+      const clear = () => { if (epoch === previewEpoch) clearReplyPreview(); };
+      void refresh(clear, false, event).finally(clear);
       break;
+    }
     case "compacted":
     case "user":
     case "steer":
@@ -1721,6 +1748,7 @@ watch(() => props.revision, () => {
 
 watch(() => props.active, async (isActive, wasActive) => {
   if (wasActive && !isActive) {
+    clearReplyPreview();
     stopBubblePlayback();
     if(transcript.value?.clientHeight>0)saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
     return;
@@ -1749,6 +1777,7 @@ watch(
   [() => props.selectedTask?.taskId || "", () => props.selectedTask?.openTick || 0],
   async ([nextId, nextTickVal], [prevId, prevTickVal]) => {
     if (nextId) {
+      clearReplyPreview();
       if (nextId === prevId && (nextTickVal === prevTickVal || (viewMode.value === "topic" && topicState.value.taskId === nextId))) return;
       stopBubblePlayback();
       saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
@@ -1935,7 +1964,8 @@ function getEmployeeScroll(key) {
             <span v-else class="chat-avatar" aria-hidden="true"><EmployeeAvatar :employee-id="employeeId" :name="name" :avatar="avatar" /></span>
             <div class="chat-content">
               <div class="chat-heading"><strong v-if="!typingContinued">{{ name }}</strong><span>正在输入中</span></div>
-              <div class="chat-bubble"><span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
+              <div v-if="replyPreview && !inTopic" class="chat-bubble reply-preview">{{ replyPreview }}</div>
+              <div v-else class="chat-bubble"><span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
             </div>
           </article>
         </div>
@@ -2048,6 +2078,7 @@ function getEmployeeScroll(key) {
 .chat-typing .chat-heading { display: flex; align-items: center; gap: 8px; min-height: 20px; color: var(--muted); font-size: 11px; }
 .chat-typing .chat-heading strong { color: var(--text-2); font-size: 12px; font-weight: 600; }
 .chat-typing .chat-bubble { justify-self: start; padding: 9px 13px; border-radius: 4px 14px 14px 14px; background: var(--assistant-bubble-bg, var(--surface-2)); box-shadow: var(--assistant-bubble-shadow, none); line-height: 1.65; }
+.chat-typing .reply-preview { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; max-width: 100%; }
 .typing-dots { display: flex; align-items: center; gap: 4px; height: 23px; }
 .typing-dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: typing 1.2s ease-in-out infinite; }
 .typing-dots i:nth-child(2) { animation-delay: .15s; }

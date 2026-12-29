@@ -247,7 +247,16 @@ test("visible tools and branches follow session, scene and permission like the o
   assert.equal(map("employee_task_create", item, chat).args.requestItem, "甲入口");
   for (const ctx of [{...chat, group: true}, task, {kind:"normal"} as const])
     assert.throws(() => map("employee_task_create", item, ctx), /不接受字段 requestItem/);
-  // Apart from per-item DM dispatch and group delegation, the tools must stay identical.
+  // Reply shortcuts are private to the dialog and never become worker inputs.
+  for (const name of ["employee_task_create","employee_task_manage"]) {
+    const schema=dmTools.find(tool=>tool.name===name)!.parameters.properties;
+    assert.equal(schema.replyOnSuccess.type,"string");
+    assert.ok(!groupTools.find(tool=>tool.name===name)!.parameters.properties.replyOnSuccess);
+    delete schema.replyOnSuccess;
+  }
+  assert.deepEqual(map("employee_task_create",{...item,replyOnSuccess:"我会核对入口。"},chat).args,
+    map("employee_task_create",item,chat).args);
+  // Apart from DM dispatch, replies and group delegation, the tools must stay identical.
   delete create.parameters.properties.requestItem;
   assert.deepEqual(groupTools.filter(tool => tool.name !== "employee_task_delegate"), dmTools);
   assert.throws(() => toInternal("memory_search", {}, { kind: "chat", member: true }), ArgumentError);

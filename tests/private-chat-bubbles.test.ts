@@ -377,6 +377,8 @@ test("ChatMessage multi-bubble computed segments gate sticker visibility on fina
   });
   const flags = {
     isHistoryVersionCard: ref(false),
+    ordinaryTailHidden: ref(false),
+    naturalChoice: ref(undefined),
     legacyOutput: ref(undefined),
     receipt: ref(null),
     stepOutput: ref(undefined),

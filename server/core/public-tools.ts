@@ -159,6 +159,9 @@ export type ToolContext = {
 export function employeeTools(ctx: ToolContext): Tool[] {
   const out: Tool[] = [];
   const task = ctx.kind === "task";
+  const directReply = ctx.kind === "chat" && !ctx.group
+    ? { replyOnSuccess: str("单项普通派单或 resume、answer 被接收后直接发给用户的简短回复。只写将做什么，不宣称执行结果。还有其他操作或问题时省略。", {maxLength: 500}) }
+    : {};
   if (ctx.group && !task) out.push(tool("employee_task_delegate",
     "用户明确要求分工时，委派一项工作给其他群成员，仅限本条请求范围。普通 @ 只通知。不得用来替代失败的续做。",
     { targetEmployeeId: str("群成员 ID", { minLength: 1 }), instructions: instructions("分工、交付物和原始约束"),
@@ -197,6 +200,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
   }
   {
     const createProps: Record<string, any> = {
+      ...directReply,
       instructions: instructions("任务目标、范围、明确约束和可感知的交付效果，保留用户原话；不写工具名/动作名，也不擅自预设未要求的底层实现或自起服务方案"),
       title: str("可选：简短明确的任务标题（1–80 字），例如「PC&Console 指标筛选埋点 (#1120427644140165979)」，便于任务列表和 # 引用快速区分；省略时自动从指令提取", { minLength: 1, maxLength: 80 }),
       chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），例如「PC情报详情页筛选器」「Compare 游戏对比改造」；建链或传入后会整体同步到该任务链所有节点，用于疆域图缩小全览显示", { minLength: 1, maxLength: 80 }),
@@ -256,7 +260,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         ["answer", "回答正在等待信息的任务；审批只能用户在界面点击，不能用 answer 批准"],
         ["stop", "真正停止执行：对定时模板调用会暂停后续定时并停止当前进行中的子任务；对单次定时子任务调用仅停止本次执行、不影响模板后续定时。回执 executionStopped=true 才算已停，false 表示停止请求已发出、正在收尾"],
       ]) + "。",
-      { taskId, request: request([
+      { ...directReply, taskId, request: request([
         obj({ command: one("update"), instructions: instructions("新的任务内容"), title: str("可选：新的简短任务标题（1–80 字）", { minLength: 1, maxLength: 80 }), chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），会整体同步到该链全部节点", { minLength: 1, maxLength: 80 }), profile, runAt: beijing("新的执行时间"), delayMinutes: delayMinutes("多久后执行") }, ["command"]),
         obj({ command: one("set_instructions"), instructions: instructions("新的任务内容") }, ["command", "instructions"]),
         obj({ command: one("set_profile"), profile }, ["command", "profile"]),

@@ -47,7 +47,7 @@ function mount(api: any = async () => ({ messages: [], running: false }), crypto
     between("async function refresh(apply", "const {\n  uploading,"),
     between("async function send()", "async function stop()"),
     between("function handleEvent(event)", "let pendingRevisionRefresh"),
-    "({ refresh, handleEvent, finishTurn, send, retry, outbox, outboxCtrl, stick, displayed, visible, typingContinued, _dispose: () => { disposed = true; stick.dispose(); } })",
+    "({ refresh, handleEvent, finishTurn, send, retry, outbox, outboxCtrl, stick, displayed, visible, typingContinued, replyPreview, _dispose: () => { disposed = true; stick.dispose(); } })",
   ].join("\n"), context);
   return {
     ...context,
@@ -209,7 +209,7 @@ test("in-flight and persisted tool calls share a single entry in the detailed ex
 const tick = async (n = 10) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
 const texts = (state: any) => Array.from(state.displayed.value, (row: any) => row.message.text);
 
-test("no streaming in the employee chat: deltas, thinking and tool events never show; typing dots cover the wait", async () => {
+test("unscoped deltas, thinking and tool events never show in employee chat", async () => {
   const state = mount();
   state.handleEvent({ type: "started" });
   state.handleEvent({ type: "message_start" });
@@ -218,6 +218,27 @@ test("no streaming in the employee chat: deltas, thinking and tool events never 
   assert.deepEqual(texts(state), []);
   assert.equal(state.running.value, true);
   assert(!chat.includes("live-reply"));
+});
+
+test("focused text appears during generation and swaps for the committed DM exactly once", async () => {
+  const state=mount(async()=>({session:{id:"dm"},messages:[{seq:1,role:"user",text:"问"}],running:true}));
+  await state.refresh();
+  const send=(type:string,data:string,session="dm")=>state.handleEvent({type,session,data,chatPreview:true});
+  send("message_start","");
+  send("text_delta","答");
+  send("thinking_delta","hidden");
+  send("text_delta","foreign","other");
+  assert.equal(state.replyPreview.value,"答");
+  send("message_start","");
+  assert.equal(state.replyPreview.value,"");
+  send("text_delta","新");
+  send("text_delta","回答");
+  assert.equal(state.replyPreview.value,"新回答");
+  state.handleEvent({type:"message_end",session:"dm",chatRow:{seq:2,at:1,role:"assistant",text:"新回答"}});
+  await tick(40);
+  assert.equal(state.replyPreview.value,"");
+  assert.deepEqual(texts(state),["问","新回答"]);
+  state.dispose();
 });
 
 test("message_end shows the persisted message (text with tool calls) once, while the turn keeps running", async () => {
