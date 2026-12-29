@@ -3,6 +3,7 @@ import type { Obj } from "./util";
 import type { Task } from "./employee";
 import { indexMatterIntent } from "./matter-outcomes";
 import { ensureTaskMatter } from "./matters";
+import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 
 /**
  * An employee's tasks and runs live in their own tables (employee_tasks, employee_runs), not in the employee record.
@@ -11,9 +12,9 @@ import { ensureTaskMatter } from "./matters";
  * added meanwhile by someone else.
  */
 const ROWS = Symbol("employee rows");
-type Rows = { tasks: Map<string, string>; runs: Map<number, string>; runIds: WeakMap<Obj, number> };
+type Rows = { tasks: Map<string, string>; runs: Map<number, string>; runIds: WeakMap<Obj, number>; untouchedOrdinaryAddRuns?: readonly Obj[] };
 
-export async function loadRows(store: Store, employee: string, state: Obj, opts?: { runs?: boolean; settleTaskId?: string }) {
+export async function loadRows(store: Store, employee: string, state: Obj, opts?: { runs?: boolean; settleTaskId?: string; exactOrdinaryOwnerDmAdd?: true }) {
   const includeRuns = opts?.runs !== false;
   const id = opts?.settleTaskId;
   // Ordinary turn settlement edits one task and its run. Recurring children also
@@ -43,6 +44,21 @@ export async function loadRows(store: Store, employee: string, state: Obj, opts?
     return state;
   }
   const rows = trackTasks(state, tasks);
+  // The caller has bound an ordinary new-task add to the current owner
+  // dialog in this transaction. Keep the complete indexed task working
+  // set. Complex/legacy state still uses the original run-history path.
+  if (!id && opts?.exactOrdinaryOwnerDmAdd && !(state.tasks as Task[]).some(t =>
+    t.rsi || t.group || t.dutyId || t.fromDuty || t.schedule || t.scheduleTemplateId ||
+    t.legacyWorkSession || t.pendingDeliveryReview || t.reviewHold || t.unverifiedDraftVersion ||
+    t.partialOfferVersion || t.closeoutDraft || t.pendingActionApproval || t.status === "approval" ||
+    t.status === "review_paused" || t.waitingAssist?.reviewDraft ||
+    ["pending_review","review_gaps","review_unavailable"].includes(t.deliveryReviewStatus || "") ||
+    (t.deliveryVersions && (!Array.isArray(t.deliveryVersions) || (t.deliveryVersions.at(-1) &&
+      !isFinalDeliveryVersionStatus(t.deliveryVersions.at(-1)?.status)))))) {
+    rows.untouchedOrdinaryAddRuns = Object.freeze([]);
+    state.runs = rows.untouchedOrdinaryAddRuns;
+    return state;
+  }
   const runs = id
     ? await store.all("SELECT id,data FROM employee_runs WHERE employee=? AND task=? ORDER BY id", employee, id)
     : await store.employeeRuns(employee);
@@ -91,6 +107,9 @@ export async function saveRows(store: Store, employee: string, state: Obj, activ
   const rows: Rows | undefined = (state as any)[ROWS];
   const moved: Obj[] = [], removed: Obj[] = [];
   if (!rows) return { moved, removed };
+  if (rows.untouchedOrdinaryAddRuns && (state.runs !== rows.untouchedOrdinaryAddRuns ||
+      !Object.isFrozen(state.runs) || state.runs.length !== 0))
+    throw Error("Ordinary task creation must not mutate execution run history");
   const kept = new Set<string>();
   for (const task of state.tasks as Obj[]) {
     let data = JSON.stringify(task); const before = rows.tasks.get(task.id);
@@ -116,6 +135,9 @@ export async function saveRows(store: Store, employee: string, state: Obj, activ
     rows.tasks.set(task.id, data);
   }
   for (const id of [...rows.tasks.keys()]) if (!kept.has(id)) { removed.push(JSON.parse(rows.tasks.get(id)!)); await store.deleteEmployeeTask(id); rows.tasks.delete(id); }
+  // Not loaded means not owned by this mutation: never diff, delete or
+  // insert execution-history records under the ordinary-add scope.
+  if (rows.untouchedOrdinaryAddRuns) return { moved, removed };
   const keptRuns = new Set<number>();
   for (const run of state.runs as Obj[]) {
     const data = JSON.stringify(run);

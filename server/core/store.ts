@@ -1520,6 +1520,13 @@ export class Store {
   async employeeTasks(employee: string) {
     return (await this.all("SELECT id,data FROM employee_tasks WHERE employee=? ORDER BY created,seq", employee)) as { id: string; data: string }[];
   }
+  /** A first private conversation may update only the profile if no task
+   * has RSI/legacy-delivery state that saveTaskRows could advance. It is a
+   * conservative precondition inside the same writer, not a permission grant. */
+  async employeeNeedsChatBootstrapMaintenance(employee: string) {
+    return !!await this.one("SELECT id FROM employee_tasks WHERE employee=? AND (" +
+      this.json("$.rsi") + " IS NOT NULL OR " + this.json("$.pendingDeliveryReview") + " IS NOT NULL) LIMIT 1", employee);
+  }
   /** Historical tag identities for one BOT, in earliest surviving task
    * order. This is a migration ordering hint, NOT a tag creation timestamp.
    * Fetch only tag fields; do not deserialize task bodies or runs. */

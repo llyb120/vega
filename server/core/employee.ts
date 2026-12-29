@@ -2617,15 +2617,37 @@ export class Employee {
   }
   async chat(ownerId: string) {
     assert(!this.deleting, "Employee is being deleted");
-    const existing = (await this.profile()).chatSession;
-    if (existing) return await this.store.session(existing);
+    const initial = await this.profile();
+    if (initial.chatSession) return await this.store.session(initial.chatSession);
+    const create = async (s: EmployeeProfile) => {
+      if (s.chatSession) return await this.store.session(s.chatSession);
+      const session = await this.store.newSession({ title: s.name, cwd: s.cwd, ownerId: s.ownerId || ownerId, employeeId: this.employeeId });
+      s.chatSession = session.id;
+      return session;
+    };
+    // Creating the first private dialog normally changes only the profile.
+    // Do not load and reserialize unrelated execution histories. Keep the old
+    // full update for shared/legacy/RSI cases and any task-side maintenance.
+    const privateProfile = (p: EmployeeProfile) => this.employeeId !== "default" &&
+      ownerId && p.id === this.employeeId && p.ownerId === ownerId && !p.rsiEnabled &&
+      !p.sleeping && !this.deleting && !this.resetting && !("tasks" in p) && !("runs" in p);
+    if (privateProfile(initial)) {
+      const direct = await this.store.transaction(async () => {
+        const p = await this.profile();
+        // Recheck against the same writer that creates and binds the session.
+        // A concurrent winner, owner change or live share uses the old path.
+        if (p.chatSession || !privateProfile(p) || await getShare(this.store, p) ||
+            !await this.store.one("SELECT id FROM web_users WHERE id=? AND disabled=0 AND role<>'viewer'", ownerId) ||
+            await this.store.employeeNeedsChatBootstrapMaintenance(this.employeeId)) return;
+        const session = await create(p);
+        await this.save(p);
+        this.store.afterCommit(() => { void this.emitChanged(); this.schedule(); });
+        return session;
+      });
+      if (direct) return direct;
+    }
     // Checked again inside the update, so two first messages create one chat.
-    return await this.update(async (s) => {
-          if (s.chatSession) return await this.store.session(s.chatSession);
-          const session = await this.store.newSession({ title: s.name, cwd: s.cwd, ownerId: s.ownerId || ownerId, employeeId: this.employeeId });
-          s.chatSession = session.id;
-          return session;
-        });
+    return await this.update(create);
   }
   /** The employee record, plus only the task and run rows that changed (see employee-rows.ts). */
   async save(s: EmployeeProfile) {
@@ -5069,13 +5091,20 @@ export class Employee {
     }
     if (profile?.ownerId) this.runtime.emit("task_notice", payload, undefined, profile.ownerId);
   }
-  private async updateState<T>(fn: (s: EmployeeState) => T | Promise<T>, settleTaskId?: string): Promise<T> {
+  private async updateState<T>(fn: (s: EmployeeState) => T | Promise<T>, settleTaskId?: string,
+    ownerDmAddScope?: (profile: EmployeeProfile) => Promise<boolean>): Promise<T> {
     assert(!this.deleting, "Employee is being deleted");
     const transitions: { task: Task; prevStatus: string }[] = [];
     const result = await this.store.transaction(async () => {
       const s = settleTaskId
         ? await loadRows(this.store, this.employeeId, await this.profile(), { settleTaskId }) as EmployeeState
-        : await this.state();
+        : ownerDmAddScope ? await (async () => {
+            const profile = await this.profile();
+            // A false/ambiguous scope is only an optimization miss. Preserve
+            // the full original loading and mutation, with the same profile.
+            return await loadRows(this.store, this.employeeId, profile,
+              await ownerDmAddScope(profile) ? { exactOrdinaryOwnerDmAdd: true } : undefined) as EmployeeState;
+          })() : await this.state();
       const prevStatuses = new Map((s.tasks || []).map((t) => [t.id, t.status]));
       const prevWaiting = new Map((s.tasks || []).filter(t => t.status === "waiting")
         .map(t => [t.id, JSON.stringify([t.waiting, t.waitingAssist])]));
@@ -7058,6 +7087,53 @@ export class Employee {
         return { ok: true, toldUser: false, ...reviewHint, next: nextHint,
           ...(a.tellUser === true ? { tellUserSkipped: "进度已更新到任务。可独立使用的阶段成果用 stepOutput，问题或审批走相应请求。" } : {}) };
       };
+      // Only host-authored, immediate, independent private owner additions.
+      // The normal add implementation (including dedupe, capacity, matter
+      // binding and every task-side write) below stays exactly the same.
+      const ordinaryArgs = new Set(["action", "kind", "text", "title", "profile", "workKind", "continuous"]);
+      const ordinaryHost = new Set(["origin", "auditSource", "sessionId", "actorId", "actorName", "taskTag", "dmSource", "matterContext", "querySource", "routing"]);
+      const dm = execOpts?.dmSource, mc = execOpts?.matterContext, qs = execOpts?.querySource, sid = execOpts?.sessionId;
+      const ordinaryScope = action === "add" && !caller && a.kind === "todo" &&
+        !boundExecution && !owner.token && !owner.name && !stepFiles.length && !preview &&
+        typeof a.text === "string" && !!a.text.trim() && !a.continuous &&
+        Object.entries(a).every(([key,value]) => value === undefined || ordinaryArgs.has(key)) &&
+        execOpts?.origin === "model_chat" && execOpts.auditSource === "model_chat" &&
+        Object.entries(execOpts).every(([key,value]) => value === undefined || ordinaryHost.has(key)) &&
+        !!execOpts.actorId && !!sid && !!dm && dm.session === sid &&
+        Number.isSafeInteger(dm.seq) && dm.seq > 0 && !dm.correction && !dm.split && !dm.itemKey &&
+        !!mc && mc.session === sid && mc.seq === dm.seq && !mc.attachTaskId && !mc.reply &&
+        !!qs && qs.session === sid && qs.seq === dm.seq && !qs.item && !qs.split && !qs.itemSpan &&
+        (!execOpts.routing || !Object.keys(execOpts.routing).length)
+        ? async (p: EmployeeProfile) => {
+            if (this.employeeId === "default" || p.id !== this.employeeId || p.ownerId !== execOpts.actorId ||
+                p.chatSession !== sid || p.rsiEnabled || p.sleeping || p.public || this.deleting || this.resetting ||
+                "tasks" in p || "runs" in p) return false;
+            try {
+              const [share, account, session, row, cut] = await Promise.all([
+                getShare(this.store,p),
+                this.activeSchedulerOwner(p.ownerId),
+                this.store.session(sid),
+                this.store.lastMessage(sid,"user"),
+                retiredContext(this.store,sid),
+              ]);
+              return !share && !!account && session.id===sid && session.employeeId===this.employeeId &&
+                session.ownerId===p.ownerId && !session.botUserId && !session.taskId && !session.groupId &&
+                !session.phaseRole && !session.phaseParent && !session.readOnly && !session.relayComputer && !cut &&
+                !!row && row.seq===dm.seq && row.role==="user" && row.actorId===p.ownerId &&
+                !!row.text?.trim() && !row.group && !row.notice && !row.backgroundReceipt && !row.runtime &&
+                !row.taskInput && !row.delivery && !row.privateResultRef && !row.retiredContextReceipt &&
+                !row.taskControlEcho && !row.intentAnnotation && !row.assistChoice && !row.rsiNaturalChoice &&
+                !row.decisionSeq && !row.tagCommand && !row.quote && !row.taskRefUnavailable && !row.taskRefs?.length &&
+                !row.topicTaskId && !row.matterReply && !row.newTask && !row.newSession && !row.independentRequestSeq &&
+                !row.images?.length && !row.files?.length && !row.chatClientId && !row.senderClientId;
+            } catch {
+              // No authorization or error semantics are changed by a failed
+              // optimization probe; use the original full path.
+              return false;
+            }
+          } : undefined;
+      const updateForExecution = <T>(fn: (s: EmployeeState) => T | Promise<T>) =>
+        ordinaryScope ? this.updateState(fn, undefined, ordinaryScope) : this.update(fn);
       // C3.1: single-task progress without chainTitle uses targeted updateTask (no full-history load or drain()).
       const value = action === "progress" && a.chainTitle === undefined && !a.association
         ? await this.updateTask(
@@ -7068,7 +7144,7 @@ export class Employee {
             },
             { schedule: false, notify: true },
           )
-        : await this.update(async (s) => {
+        : await updateForExecution(async (s) => {
           const t = caller ? this.authorize(s, caller, a) : undefined,
             now = Date.now(),
             content = String(a.text || "").trim(),
