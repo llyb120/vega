@@ -3,7 +3,8 @@ import type {Task,EmployeeProfile} from "./employee";
 import type {Store} from "./store";
 import {registeredMatter,memberKey,type MatterMember} from "./matters";
 import {readRsiMatterGrant,rsiPresentationOrigin,validRsiCadenceRevision,validRsiMatterWork,RSI_MATTER_GRANT,RSI_MATTER_WORK,type RsiMatterGrant,type RsiMatterWork} from "./rsi-matter";
-import {currentRsiPlan,contextRsiInterval,contextualRsiCadence,rsiPaused,rsiFull,type RsiLastCheck} from "./rsi";
+import {validRsiContext} from "./rsi-scope";
+import {currentRsiPlan,contextRsiInterval,rsiPaused,rsiFull,type RsiLastCheck} from "./rsi";
 import {modelHistoryMessage} from "./retired-task-history";
 
 const active=(t:Task)=>!["done","failed","stopped","cancelled","sealed","deleted"].includes(t.status);
@@ -27,10 +28,7 @@ export async function ownerRsiPresentation(store:Store,e:string,owner:string,t:T
   if(!source||source.role!=="user"||source.actorId!==owner||source.text?.trim()!==t.text||source.group||source.quote||source.notice||source.runtime||source.taskInput)return;
  }
  const h=t.rsi.handoff;
- if(h?.context){
-  const prior=await modelHistoryMessage(store,h.session,h.sourceSeq);
-  if(prior?.role!=="user"||prior.actorId!==owner||prior.text?.trim()!==h.context.scopeText||contextualRsiCadence(t.text)?.intervalMinutes!==h.context.intervalMinutes)return;
- }
+ if(h?.context&&!await validRsiContext(store,e,owner,t))return;
  const matter=bound.grant.handoff?await rsiPresentationOrigin(store,e,owner,bound.grant):bound.matter;
  if(!matter||!await validRsiCadenceRevision(store,e,owner,t,bound.grant))return;
  return {matter,grant:bound.grant};

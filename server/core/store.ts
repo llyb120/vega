@@ -2385,6 +2385,16 @@ export class Store {
       return { row, updated: false };
     });
   }
+  /** Resolve the actual host-issued card in the same writer transaction as
+   * its decision. Persist the original seq in the existing update stream;
+   * appending a confirmation alone leaves old buttons in cached transcripts. */
+  async resolveRsiChoiceCard(session:string,seq:number,decision:string,owner:string){
+    assert(this.db.inTransaction&&Number.isSafeInteger(seq)&&seq>0,"Invalid RSI choice update");
+    const row=await this.message(session,seq);
+    assert(row?.role==="assistant"&&row.rsiNaturalChoice?.id===decision&&row.rsiNaturalChoice.owner===owner,"RSI choice card has changed");
+    const now=Date.now(),updated:Message={...row,updatedAt:now,rsiNaturalChoice:{...row.rsiNaturalChoice,resolved:true}};
+    await this.persistMessageUpdate(session,seq,updated,now);return updated;
+  }
   async updateControlReceipt(key: string, row: Message) {
     assert(this.db.inTransaction && row.seq && row.role === "tool" && row.name === "vega_control" && row.vegaControl,
       "Invalid settings receipt");

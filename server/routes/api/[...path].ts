@@ -1,3 +1,4 @@
+import {rsiScopeTurn} from "../../core/rsi-scope";
 import {readMatterRsiStatuses} from "../../core/rsi-status";
 import { matterExecutionTargets } from "../../core/matter-execution-records";
 import {readBotActiveIntents,currentIntentCorrection,ActiveIntentChanged,InvalidActiveIntentCursor} from "../../core/bot-active-intents";
@@ -2118,7 +2119,7 @@ export default defineEventHandler(async (event) => {
         const session = await botDialog(employee, user);
         let matterReply:MatterReplyBinding|undefined;
         if(a.matterReply!==undefined){
-          const ref=a.matterReply,typedRsi=typeof a.text==="string"&&access.mine&&rsiTurnDecision(a.text).kind!=="ordinary";
+          const ref=a.matterReply,typedRsi=typeof a.text==="string"&&access.mine&&(!!rsiScopeTurn(a.text)||rsiTurnDecision(a.text).kind!=="ordinary");
           check(access.writable&&ref&&typeof ref==="object"&&!Array.isArray(ref)&&Object.keys(ref).length===2&&Object.hasOwn(ref,"matterId")&&Object.hasOwn(ref,"anchorTaskId")&&
             typeof a.text==="string"&&!!a.text.trim()&&!newCommand(a.text)&&(!independentIntent(a.text)||typedRsi)&&a.quoteSeq===undefined&&!a.topicTaskId&&!a.taskRefs?.length,
             400,"事项回复必须唯一指向当前事项；不能混合其他引用或独立事项。");
@@ -2131,7 +2132,7 @@ export default defineEventHandler(async (event) => {
           const naturalReplay=previous?.matterReply?.purpose==="rsi_control"&&previous.matterReply.matterId===ref.matterId&&
             previous.matterReply.anchorTaskId===ref.anchorTaskId&&previous.text===a.text;
           if(naturalReplay)matterReply=previous!.matterReply;
-          if(!matterReply&&!ordinaryReplay&&access.mine&&!a.files?.length&&!a.images?.length&&rsiTurnDecision(a.text).kind!=="ordinary")
+          if(!matterReply&&!ordinaryReplay&&access.mine&&!a.files?.length&&!a.images?.length&&(!!rsiScopeTurn(a.text)||rsiTurnDecision(a.text).kind!=="ordinary"))
             matterReply=await employee.bindRsiNaturalControl(user.id,session.id,ref,a.text.trim());
           if(independentIntent(a.text))check(matterReply?.purpose==="rsi_control",400,"事项回复不能混合其他独立事项。");
           if(!matterReply&&!ordinaryReplay&&access.mine&&!a.files?.length&&!a.images?.length)
