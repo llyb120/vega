@@ -115,9 +115,9 @@ async function verifyPreviewExport(container,expected,excluded){
        const text=await downloaded.text();check(downloadName.endsWith(".html")&&text.includes(expected)&&excluded.every(x=>!text.includes(x)),"selected old-version exported bytes changed");
       }finally{URL.createObjectURL=createBlob;HTMLAnchorElement.prototype.click=clickLink;}
 }
-async function choose(id){
- const historyScenario=["owner","readonly","revoke","source","lifecycle","history","pages","first","responsive","responsive-reply","dot","dot-reply","refresh-matter","refresh-matter-revoke","refresh-paged-matter","refresh-remove-matter-slot","refresh-remove-opened-slot","refresh-remove-recheck-slot","refresh-pending-older","refresh-ended-intent","matter-revisions","matter-revisions-readonly","navigation","chat-matter-link","chat-side-matter-link"].includes(scenario);
- const enterTimeline=async()=>{if(!historyScenario)return;const disclosure=await wait(()=>panel()?.querySelector(".matter-history"),"optional full matter timeline");if(!disclosure.open){disclosure.querySelector("summary").click();await wait(()=>disclosure.open,"full chronology opened");}};
+async function choose(id,{openHistory=true}={}){
+ const historyScenario=["owner","readonly","revoke","source","lifecycle","history","pages","first","responsive","responsive-reading","responsive-reply","dot","dot-reply","refresh-matter","refresh-matter-revoke","refresh-paged-matter","refresh-remove-matter-slot","refresh-remove-opened-slot","refresh-remove-recheck-slot","refresh-pending-older","refresh-ended-intent","matter-revisions","matter-revisions-readonly","navigation","chat-matter-link","chat-side-matter-link"].includes(scenario);
+ const enterTimeline=async()=>{if(!historyScenario||!openHistory)return;const disclosure=await wait(()=>panel()?.querySelector(".matter-history"),"optional full matter timeline");if(!disclosure.open){disclosure.querySelector("summary").click();await wait(()=>disclosure.open,"full chronology opened");}};
  if(selectedEntry()?.dataset.matterId===id&&detailVisible()){await enterTimeline();return;}
  if(!directoryVisible()){panel().querySelector('[aria-label="返回事项列表"]').click();await wait(directoryVisible,"return to actual directory");}
  const target=entry(id);check(target&&target.getClientRects().length,"selected matter is not reachable");
@@ -1354,7 +1354,7 @@ async function choose(id){
     await choose(fixture.responsiveMatterA);await wait(()=>panel().querySelector('[aria-label="回复此事项"]')?.value==="仅保留甲草稿"&&contents().includes("甲产物 18"),"A draft lost after B send");
     geometry();result.textContent="PASS";return;
   }
-  if(scenario==="responsive"){
+  if(scenario==="responsive"||scenario==="responsive-reading"){
     await wait(()=>entries().length>=18&&entry(fixture.responsiveMatterA)&&entry(fixture.responsiveMatterB),"real multi-matter responsive list",25000);
     const head=document.querySelector(".employee-header"),headerBox=()=>[head,head.querySelector(".identity-avatar"),head.querySelector(".identity-text"),head.querySelector(".employee-tabs"),navTab("事项")].map(e=>{const r=e.getBoundingClientRect();return [r.x,r.y,r.width,r.height];});
     const initial=headerBox();
@@ -1363,7 +1363,7 @@ async function choose(id){
     check(wide()===(size()>=760),"wrong container mode "+size());
     const initialWide=wide();
     const countReads=()=>requests.filter(r=>r.path.endsWith("/matter-feed")||r.path.endsWith("/matters")).length;
-    const pick=async id=>{if(directoryVisible())entry(id)?.scrollIntoView({block:"nearest"});await choose(id);};
+    const pick=async(id,options)=>{if(directoryVisible())entry(id)?.scrollIntoView({block:"nearest"});await choose(id,options);};
     const edit=(input,value)=>{input.value=value;input.dispatchEvent(new Event("input",{bubbles:true}));};
     const input=()=>panel().querySelector('[aria-label="回复此事项"]'),scroll=()=>panel().querySelector(".detail-scroll");
     await pick(fixture.responsiveMatterA);await wait(()=>contents().includes("甲产物 18")&&input(),"A actual timeline & reply");
@@ -1419,6 +1419,35 @@ async function choose(id){
     check(head===document.querySelector(".employee-header")&&keep.every((r,i)=>r.every((v,j)=>Math.abs(v-headerBox()[i][j])<2)),"matter header shifted on return");
     await wait(()=>Math.abs(scroll().scrollTop-beforeB)<8,"A scroll lost after header tab switch");
     check([...panel().querySelectorAll(".directory-avatar")].length===0,"duplicate BOT heading");
+    if(scenario==="responsive-reading"){
+     // The history must open because the user left it open, not because
+     // the fixture clicked its disclosure after a clamped scroll restore.
+     // A different matter can independently stay collapsed.
+     await pick(fixture.responsiveMatterB,{openHistory:false});
+     await wait(()=>contents().includes("乙产物 1")&&panel().querySelector(".matter-history"),"B restored independently");
+     const bHistory=panel().querySelector(".matter-history");
+     if(bHistory.open)bHistory.querySelector("summary").click();
+     await wait(()=>!bHistory.open,"B remains closed by explicit user choice");
+     await pick(fixture.responsiveMatterA,{openHistory:false});
+     await wait(()=>panel().querySelector(".matter-history")?.open&&contents().includes("甲产物 18"),"A history restored without an extra click");
+     await wait(()=>Math.abs(scroll().scrollTop-beforeB)<8,"A reading position lost when revisiting its expanded history");
+     for(const tab of ["产物","意图"]){
+       navTab(tab).click();
+       await wait(()=>document.querySelector(tab==="产物"?".bot-artifacts:not(.bot-intentions)":".bot-intentions")?.getClientRects().length,"actual "+tab+" workspace");
+       check(!panel()?.getClientRects().length&&!panel().querySelector(".feed li[data-kind]"),"inactive matter retained report content on "+tab);
+       const reads=feedReads();
+       navTab("事项").click();
+       await wait(()=>detailVisible()&&panel().querySelector(".matter-history")?.open&&contents().includes("甲产物 18"),"matter restored from "+tab+" without opening history again");
+       await wait(()=>Math.abs(scroll().scrollTop-beforeB)<8,"A reading position lost after "+tab);
+       check(feedReads()>reads,"restored matter omitted a fresh scoped read");
+     }
+     await pick(fixture.responsiveMatterB,{openHistory:false});
+     await wait(()=>contents().includes("乙产物 1")&&panel().querySelector(".matter-history"),"B reopened at its own overview");
+     check(!panel().querySelector(".matter-history").open,"A expanded state leaked to B");
+     await pick(fixture.responsiveMatterA,{openHistory:false});
+     await wait(()=>contents().includes("甲产物 18")&&input()?.value==="甲事项本地未发草稿"&&panel().querySelector(".matter-history")?.open,"A original view and draft");
+     await wait(()=>Math.abs(scroll().scrollTop-beforeB)<8,"A final reading position");
+    }
     const reply=panel().querySelector(".matter-reply"),column=panel().querySelector(".detail-column");
     check(reply&&Math.abs(reply.getBoundingClientRect().left-(column.getBoundingClientRect().left+parseFloat(getComputedStyle(column).paddingLeft)))<3,"reply not aligned with matter content: "+reply?.getBoundingClientRect().left+" vs "+(column.getBoundingClientRect().left+parseFloat(getComputedStyle(column).paddingLeft)));geometry();
     // All scroll restoration assertions above still run. End mobile evidence

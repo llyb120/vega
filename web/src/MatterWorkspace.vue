@@ -1,5 +1,5 @@
 <script setup vapor>
-import {computed,nextTick,onBeforeUnmount,onMounted,ref,shallowRef,watch} from "vue";
+import {computed,nextTick,onBeforeUnmount,onMounted,reactive,ref,shallowRef,watch} from "vue";
 import MatterContents from "./MatterContents.vue";
 import IntentAnnotatedDetail from "./IntentAnnotatedDetail.vue";
 import MatterActivity from "./MatterActivity.vue";
@@ -39,7 +39,14 @@ const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),
 const rsiStatuses=shallowRef([]);
 const archive=shallowRef([]),archiveCursor=ref(""),archiveOpen=ref(false);
 const choice=computed(()=>directory.value.find(item=>item.id===selected.value));
-const historyOpen=ref(false);watch([selected,()=>props.employeeId],()=>{historyOpen.value=false;});
+// The compact chronology is a local view preference of this exact matter,
+// not fetched content. Restore it before restoring its pixel position:
+// otherwise a closed disclosure clamps the scrollTop to zero. A controlled
+// summary click also prevents a deferred native toggle from another matter
+// from replacing this matter's preference after an asynchronous load.
+const openedHistories=reactive(new Set());
+const historyOpen=computed(()=>openedHistories.has(selected.value));
+function toggleHistory(){if(props.active&&loaded.value&&selected.value){if(historyOpen.value)openedHistories.delete(selected.value);else openedHistories.add(selected.value);}}
 const changingAttention=ref(false),attentionError=ref("");
 async function removeLegacyPreference(){
  const item=choice.value,bot=props.employeeId,readonly=props.readOnly;
@@ -210,6 +217,7 @@ async function list(more=false,preferred=props.preferredTaskId,reload=true,retry
  if(changed&&resolveOld&&val.focused?.id===candidate.id&&resolveOld===candidate.anchor){
   if(drafts.value[previous]&&!drafts.value[candidate.id])drafts.value[candidate.id]=drafts.value[previous];
   if(detailPositions.has(previous))detailPositions.set(candidate.id,detailPositions.get(previous));
+  if(openedHistories.delete(previous))openedHistories.add(candidate.id);
  }
  selected.value=candidate.id;resumeAnchor=candidate.anchor;
  if(showingDetail.value&&(changed||!continuing&&reload)){emit("select-anchor",candidate.anchor);if(!changed&&loaded.value)queueRefresh();else{const pending=load(),token=generation;await pending;restorePosition(candidate.id,token);}}
@@ -466,7 +474,7 @@ const membership=computed(()=>JSON.stringify((props.tasks||[]).map(t=>[t.id,t.ma
 const activitySignature=computed(()=>JSON.stringify((props.tasks||[]).filter(t=>t.matterId===selected.value||!t.matterId).map(t=>[t.id,t.status,t.finishedAt,t.progress?.at(-1)?.at])));
 const signature=computed(()=>JSON.stringify((props.tasks||[]).filter(t=>t.matterId===selected.value||!t.matterId).map(t=>
  [t.id,t.status,t.revision,t.requirementHistory?.at(-1)?.at,t.requirementHistory?.at(-1)?.version,t.requirementAlignment,!!t.supplementPending,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.deliveryVersions?.at(-1)?.ownerOnly,t.attentionSeq])));
-watch(()=>props.employeeId,()=>{directoryPresentation=undefined;++directoryGeneration;directoryAbort?.abort();invalidate();clear();selected.value="";directory.value=[];directoryCursor.value="";resumeAnchor="";mobileDetail.value=!!props.preferredTaskId;drafts.value={};detailPositions.clear();directoryPosition=0;if(props.active)void list();},{immediate:true});
+watch(()=>props.employeeId,()=>{directoryPresentation=undefined;++directoryGeneration;directoryAbort?.abort();invalidate();clear();selected.value="";directory.value=[];directoryCursor.value="";resumeAnchor="";mobileDetail.value=!!props.preferredTaskId;drafts.value={};detailPositions.clear();openedHistories.clear();directoryPosition=0;if(props.active)void list();},{immediate:true});
 watch(()=>props.active,async visible=>{
  if(!visible){
   // Preserve only local selection, scroll and authored draft. Invalidate
@@ -575,7 +583,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
        <MatterActivity :key="choice.id" :api="api" :employee="employeeId" :matter="choice.id" :anchor="choice.anchor" :heading="title||choice.title" :cards="cards" :revision="String(liveRevision||0)+':'+signature+':'+activitySignature" @open="openActivity"/>
        </section>
        <MatterContents v-for="kind in ['products','intent']" :key="choice.id+':'+kind" :kind="kind" :matter="choice" :api="api" :employee="employeeId" :cards="cards" :more-timeline="!!cursor" :revision="String(liveRevision||0)+':'+intentValidity" :read-only="readOnly" :busy="busyDetail" :rsi="!!rsiStatuses.length" :historical-intent="replyAvailable&&!choice.historical&&!rsiStatuses.length" @open="openEntry"/>
-       <details class="matter-history" :open="historyOpen" @toggle="historyOpen=$event.currentTarget.open"><summary>事项记录 <span>时间线</span></summary>
+       <details class="matter-history" :open="historyOpen"><summary @click.prevent="toggleHistory">事项记录 <span>时间线</span></summary>
        <button v-if="cursor" :disabled="busy" class="ghost earlier" @click="load(true)">更早的进展</button>
        <ol aria-label="事项时间线" class="feed">
         <li v-if="!cursor&&choice.createdAt>0" class="start-row"><span class="milestone-dot done"><Icon name="check" :size="15"/></span><div class="milestone-content"><h3>{{choice.historical?'原记录建立':'事项开始'}}</h3><time :title="shortTime(choice.createdAt)">{{relative(choice.createdAt)}}</time></div></li>
