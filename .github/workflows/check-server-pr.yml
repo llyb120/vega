@@ -22,8 +22,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  server:
-    name: Typecheck and server task regressions
+  server-core:
+    name: Core server and browser regressions
     runs-on: ubuntu-latest
     # Package downloads can consume several minutes before the mandatory browser checks.
     timeout-minutes: 20
@@ -251,6 +251,41 @@ jobs:
           for group in sample-ui sample-motion assets-travel assets-lab assets-summer restored-travel-lab restored-summer; do
             VEGA_AVATAR_HD_GROUP="$group" node --import tsx --test --test-concurrency=1 --test-timeout=240000 tests/avatar-hd-sample-browser.test.ts || exit 1
           done
+
+  matter-browser:
+    name: Matter and workspace browser regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --no-fund --no-audit
+      - name: Install the existing browser test prerequisites
+        run: |
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ripgrep
+          fi
+          rg --version
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null || [ -z "$(fc-list :lang=zh family)" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg fontconfig fonts-noto-cjk
+          fi
+          command -v ffmpeg
+          command -v ffprobe
+          fc-list :lang=zh family | grep .
+      - name: Browser regressions for matter timelines, RSI, artifacts, and attention
+        env:
+          VEGA_TEST_CHROME: '1'
+        run: |
+          export VEGA_CHROME_PATH="$(command -v google-chrome)"
+          "$VEGA_CHROME_PATH" --version
           # Separate real fixture Auth lifecycles; do not exceed the shared login quota.
           # Native capture, then owner mobile/desktop and shared read-only views against real H3.
           node --import tsx --test --test-concurrency=1 --test-timeout=180000 tests/matter-browser-shots.test.ts
@@ -271,6 +306,26 @@ jobs:
           VEGA_MATTER_SCENARIOS=record-direct,record-multiple,record-shared,record-late node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           VEGA_MATTER_SCENARIOS=workspace-unread,workspace-unread-readonly,workspace-unread-matter node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           VEGA_MATTER_SCENARIOS=matter-attention,matter-attention-readonly,matter-attention-member,matter-attention-session-race node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
+
+  # Preserve the original named status check: existing branch rules must
+  # require the entire suite, not just the first parallel job. A failure,
+  # cancellation or skip is never a passing regression gate.
+  server:
+    name: Typecheck and server task regressions
+    needs: [server-core, matter-browser]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Require both regression jobs to pass
+        env:
+          SERVER_CORE_RESULT: ${{ needs.server-core.result }}
+          MATTER_BROWSER_RESULT: ${{ needs.matter-browser.result }}
+        run: |
+          if [[ "$SERVER_CORE_RESULT" != success || "$MATTER_BROWSER_RESULT" != success ]]; then
+            echo "Required regressions did not both pass (core=$SERVER_CORE_RESULT, matter=$MATTER_BROWSER_RESULT)." >&2
+            exit 1
+          fi
 
 
   managed-browser-admission:
