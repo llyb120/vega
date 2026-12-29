@@ -172,91 +172,8 @@ const chatColumn = ref(null);
 const stick = useStickBottom(transcript, { content: chatColumn, active: () => props.active !== false });
 
 let disposed = false, turn = 0, tailDenied = false;
-const replyPreview = ref("");
-let previewEpoch = 0;
-function clearReplyPreview() {
-  previewEpoch++;
-  replyPreview.value = "";
-}
 let dialogGeneration = 0, boundDialogSession = "", announcedDialogSession = "";
 const mountedChatEpoch = props.chatEpoch;
-
-// Ephemeral live playback for newly arrived multi-bubble casual replies (single message, 1..3 visual bubbles).
-const bubblePlayback = ref(null);
-let bubbleTimer = 0;
-const playedBubbleKeys = new Set();
-
-function bubbleRevealDelayMs(nextSegment) {
-  const len = String(nextSegment || "").trim().length;
-  return Math.max(520, Math.min(1250, 480 + len * 18));
-}
-
-function syncBubbleLayout() {
-  void nextTick(() => {
-    if (disposed) return;
-    measureRenderedRows();
-    if (stick.stickToBottom.value) {
-      pinVirtualTail();
-      void stick.scrollToBottom();
-    }
-  });
-}
-
-function stopBubblePlayback() {
-  if (bubbleTimer) {
-    clearTimeout(bubbleTimer);
-    bubbleTimer = 0;
-  }
-  if (bubblePlayback.value) {
-    bubblePlayback.value = null;
-    syncBubbleLayout();
-  }
-}
-
-function scheduleNextBubble(sessionId, seq, parts) {
-  if (bubbleTimer) {
-    clearTimeout(bubbleTimer);
-    bubbleTimer = 0;
-  }
-  const cur = bubblePlayback.value;
-  if (!cur || cur.session !== sessionId || cur.seq !== seq || cur.visibleCount >= parts.length) {
-    bubblePlayback.value = null;
-    return;
-  }
-  const delay = bubbleRevealDelayMs(parts[cur.visibleCount]);
-  bubbleTimer = setTimeout(() => {
-    bubbleTimer = 0;
-    const live = bubblePlayback.value;
-    if (disposed || !live || live.session !== sessionId || live.seq !== seq) return;
-    const nextCount = live.visibleCount + 1;
-    if (nextCount >= parts.length) {
-      bubblePlayback.value = null;
-    } else {
-      bubblePlayback.value = { ...live, visibleCount: nextCount };
-      scheduleNextBubble(sessionId, seq, parts);
-    }
-    syncBubbleLayout();
-  }, delay);
-}
-
-function startBubblePlayback(sessionId, message) {
-  if (!sessionId || !message || message.role !== "assistant" || !Number.isSafeInteger(message.seq)) return;
-  const parts = Array.isArray(message.bubbleParts)
-    ? message.bubbleParts.map((part) => String(part || "").trim()).filter(Boolean)
-    : [];
-  if (parts.length < 2 || parts.length > 3) return;
-  if (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  const playKey = `${sessionId}:${message.seq}`;
-  if (playedBubbleKeys.has(playKey)) return;
-  playedBubbleKeys.add(playKey);
-  if (playedBubbleKeys.size > 64) {
-    const oldest = playedBubbleKeys.values().next().value;
-    if (oldest !== undefined) playedBubbleKeys.delete(oldest);
-  }
-  stopBubblePlayback();
-  bubblePlayback.value = { session: sessionId, seq: message.seq, visibleCount: 1, total: parts.length };
-  scheduleNextBubble(sessionId, message.seq, parts);
-}
 
 // Uninterrupted target-scoped outbox persisted in sharedOutboxStore across tab switches/unmounts.
 const outboxCtrl = useOutbox({
@@ -709,7 +626,6 @@ function topicChatPath(taskId, query) {
 
 function denyChatAccess(cause) {
   if (disposed || tailDenied) return;
-  clearReplyPreview();
   tailDenied = true;
   dialogGeneration++; boundDialogSession = "";
   history.invalidateAccess();
@@ -725,7 +641,6 @@ function confirmChatSession(session, source = "main", reset = false) {
   if (disposed || tailDenied || typeof session !== "string" || !session) return;
   const previous = boundDialogSession || (source !== "main" && history.verified ? history.session : "");
   if (reset || (previous && previous !== session)) {
-    clearReplyPreview();
     dialogGeneration++;
     // Scope local caches and late GETs to the authorized conversation, not
     // its numeric seq: a replacement DM may already have a higher seq.
@@ -986,7 +901,6 @@ async function refreshTopic(apply, syncRunning = true, signal) {
 async function chooseView(nextMode) {
   const target = nextMode === "topic" && selectedTopic.value ? "topic" : "main";
   if (viewMode.value === target) return;
-  stopBubblePlayback();
   saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
   viewMode.value = target;
   history.touch();
@@ -1142,7 +1056,6 @@ watch(
 function onChatVisible() {
   if (document.hidden || navigator.onLine === false) {
     tailProbe.pause();
-    stopBubblePlayback();
     return;
   }
   if (props.active) {
@@ -1531,45 +1444,20 @@ async function refresh(apply, syncRunning = true, event, fresh = false) {
   const prevVisibleCount = foldedRows.value.length;
   const prevLastSeq = history.lastSeq();
   const liveTurnUpdate = event?.type === "message_end" || (prevRunning && typeof apply === "function");
-  const maybeArmLiveBubbles = (incoming) => {
-    if (disposed || !Array.isArray(incoming) || !incoming.length) return;
-    if (bubblePlayback.value && incoming.some((m) => Number.isSafeInteger(m?.seq) && m.seq > bubblePlayback.value.seq)) {
-      stopBubblePlayback();
-    }
-    if (
-      !liveTurnUpdate ||
-      props.active === false ||
-      inTopic.value ||
-      !settled ||
-      (typeof document !== "undefined" && document.hidden) ||
-      incoming.length !== 1
-    ) {
-      return;
-    }
-    const msg = incoming[0];
-    const sid = history.session || event?.session || "";
-    if (!sid || !msg || msg.role !== "assistant" || !Number.isSafeInteger(msg.seq) || msg.seq <= prevLastSeq) return;
-    startBubblePlayback(sid, msg);
-  };
   try {
     const appended = event?.chatRow && !event.chatRow.deliveryVersion && !event.chatRow.requirementNoticeVersion && history.append(event.session, event.chatRow);
     let added;
     if (appended) {
       artifactSession.value = history.session;
       added = event.chatRow.seq > prevLastSeq ? [event.chatRow] : [];
-      maybeArmLiveBubbles(added);
       apply?.(added);
     } else if (liveTurnUpdate) {
       added = await history.newer((incoming) => {
         artifactSession.value = history.session;
-        maybeArmLiveBubbles(incoming);
         apply?.(incoming);
       }, syncRunning, fresh);
     } else {
       added = await history.newer(apply, syncRunning, fresh);
-      if (bubblePlayback.value && added?.some((m) => Number.isSafeInteger(m?.seq) && m.seq > bubblePlayback.value.seq)) {
-        stopBubblePlayback();
-      }
     }
     if (disposed || tailDenied || generation !== dialogGeneration) return false;
     if (typeof retryTail !== "undefined") { retryTail.reset(); void nextTick(confirmTail); }
@@ -1605,7 +1493,6 @@ function finishTurn() {
   const current = turn;
   return refresh(() => {
     if (current !== turn) return; // a new turn already started; it owns the typing row now
-    clearReplyPreview();
     running.value = false;
   });
 }
@@ -1665,7 +1552,6 @@ function removeComposerFile(index) {
 
 async function send() {
   if (tailDenied || props.readonly || uploading.value || switchingTopic.value || (!draft.value.trim() && !files.value.length)) return;
-  stopBubblePlayback();
   error.value = "";
   const items = [...files.value];
   const refs = [...taskRefs.value];
@@ -1748,44 +1634,32 @@ function keydown(event) {
 function handleEvent(event) {
   if (!event) return;
   if (event.type === "text_delta" || event.type === "thinking_delta") {
-    if (event.chatPreview && (event.session !== history.session || !running.value)) return;
+    // An older server may still send the retired private-chat preview event.
+    // Never use its content (or a late preview) to mutate this conversation.
+    if (event.chatPreview) return;
     history.touch();
     running.value = true;
-    if (event.type === "text_delta" && event.chatPreview && typeof event.data === "string" &&
-        !disposed && !tailDenied && props.active && !inTopic.value && history.verified &&
-        replyPreview.value.length < 8192) {
-      replyPreview.value += event.data.slice(0, 8192 - replyPreview.value.length);
-      if (stick.stickToBottom.value) void stick.scrollToBottom();
-    }
     return;
   }
   history.touch();
   switch (event.type) {
     case "started":
-      clearReplyPreview();
       turn++;
       running.value = true;
       error.value = "";
       break;
     case "message_start":
-      clearReplyPreview();
       running.value = true;
       break;
     case "error":
-      clearReplyPreview();
       error.value = typeof event.data === "string" ? event.data : event.data?.message;
       break;
     case "done":
       void finishTurn();
       break;
-    case "message_end": {
-      // Swap the temporary text for the persisted row. A late history read
-      // from a previous tool round must not clear the next answer.
-      const epoch = previewEpoch;
-      const clear = () => { if (epoch === previewEpoch) clearReplyPreview(); };
-      void refresh(clear, false, event).finally(clear);
+    case "message_end":
+      void refresh(undefined, false, event);
       break;
-    }
     case "compacted":
     case "user":
     case "steer":
@@ -1805,8 +1679,6 @@ watch(() => props.revision, () => {
 
 watch(() => props.active, async (isActive, wasActive) => {
   if (wasActive && !isActive) {
-    clearReplyPreview();
-    stopBubblePlayback();
     if(transcript.value?.clientHeight>0)saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
     return;
   }
@@ -1834,9 +1706,7 @@ watch(
   [() => props.selectedTask?.taskId || "", () => props.selectedTask?.openTick || 0],
   async ([nextId, nextTickVal], [prevId, prevTickVal]) => {
     if (nextId) {
-      clearReplyPreview();
       if (nextId === prevId && (nextTickVal === prevTickVal || (viewMode.value === "topic" && topicState.value.taskId === nextId))) return;
-      stopBubblePlayback();
       saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
       viewMode.value = "topic";
       history.touch();
@@ -1878,7 +1748,6 @@ watch(() => props.event, () => { topicEventTouch++; }, { flush: "sync" });
 watch(() => props.event, handleEvent, { flush: "sync" });
 onMounted(load);
 onBeforeUnmount(() => {
-  stopBubblePlayback();
   if(transcript.value?.clientHeight>0)saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
   disposed = true;
   clearTimeout(errorTimer);
@@ -1984,7 +1853,6 @@ function getEmployeeScroll(key) {
                 :message="row.message"
                 :continued="row.continued"
                 :group-pos="row.groupPos"
-                :visible-bubble-count="bubblePlayback && bubblePlayback.session === artifactSession && bubblePlayback.seq === row.message.seq ? bubblePlayback.visibleCount : 0"
                 :mood-weather="row.index === lastBotAvatarIndex ? moodWeather : ''"
                 :hidden-task-ids="row.cards?.hiddenTaskIds"
                 :hide-step-output="row.cards?.hideStepOutput"
@@ -2021,8 +1889,7 @@ function getEmployeeScroll(key) {
             <span v-else class="chat-avatar" aria-hidden="true"><EmployeeAvatar :employee-id="employeeId" :name="name" :avatar="avatar" /></span>
             <div class="chat-content">
               <div class="chat-heading"><strong v-if="!typingContinued">{{ name }}</strong><span>正在输入中</span></div>
-              <div v-if="replyPreview && !inTopic" class="chat-bubble reply-preview">{{ replyPreview }}</div>
-              <div v-else class="chat-bubble"><span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
+              <div class="chat-bubble"><span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
             </div>
           </article>
         </div>
@@ -2135,7 +2002,6 @@ function getEmployeeScroll(key) {
 .chat-typing .chat-heading { display: flex; align-items: center; gap: 8px; min-height: 20px; color: var(--muted); font-size: 11px; }
 .chat-typing .chat-heading strong { color: var(--text-2); font-size: 12px; font-weight: 600; }
 .chat-typing .chat-bubble { justify-self: start; padding: 9px 13px; border-radius: 4px 14px 14px 14px; background: var(--assistant-bubble-bg, var(--surface-2)); box-shadow: var(--assistant-bubble-shadow, none); line-height: 1.65; }
-.chat-typing .reply-preview { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; max-width: 100%; }
 .typing-dots { display: flex; align-items: center; gap: 4px; height: 23px; }
 .typing-dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: typing 1.2s ease-in-out infinite; }
 .typing-dots i:nth-child(2) { animation-delay: .15s; }
