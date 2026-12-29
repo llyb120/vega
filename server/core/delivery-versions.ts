@@ -1,6 +1,6 @@
 import { captureLaunchPublication,projectPublishedLaunch,publishedReadDocument,type FrozenLaunchPublication } from "./published-launch-projection";
 import type { HostAcceptance } from "../../shared/host-delivery-proof";
-import { validHostProofSummary, readHostProofSlice, projectHostCausalIndex, projectHostCoverageIssues, projectHostRequirementSources, projectHostReportStatements, projectHostReportCitations, projectHostReportCitationGaps, type HostProofSummaryV1 } from "./host-proof";
+import { validHostProofSummary, readHostProofSlice, projectHostProofPresentation, type HostProofSummaryV1 } from "./host-proof";
 import type { Redactor } from "./util";
 import { revisionKey } from "./artifact-revision";
 import { EMPTY_DELIVERY_RECEIPT, reportReceiptExcerpt } from "../../shared/task-delivery.js";
@@ -362,10 +362,9 @@ export async function readDeliveryVersion(store: Store, employee: string, task: 
   const ownerId = await store.archiveOwnerId(["employees", employee]);
   const text = await store.files.resolveTaskScreenshots({ employeeId: employee, taskId: task.id, ownerId }, row.text);
   const proof=version.hostAcceptance?await readHostProofSummary(store,employee,task,versionId,version.ownerOnly):undefined;
-  const hostAcceptance=proof?.acceptance,hostCausalIndex=proof&&projectHostCausalIndex(proof),hostCoverageIssues=proof&&projectHostCoverageIssues(proof),hostRequirementSources=proof&&projectHostRequirementSources(proof,row.body,row.text);
-  const {claims:hostRequirementClaims,assertions:hostRequirementAssertions}=proof?projectHostReportStatements(proof,row.body,row.text):{};
-  const hostReportCitations=proof&&projectHostReportCitations(proof,row.body,row.text);
-  const hostReportCitationGaps=proof&&projectHostReportCitationGaps(proof,row.body,text);
+  const hostAcceptance=proof?.acceptance;
+  const {hostCausalIndex,hostCoverageIssues,hostRequirementSources,hostRequirementClaims,hostRequirementAssertions,hostReportCitations,hostReportCitationGaps}=
+    proof?projectHostProofPresentation(proof,row.body,row.text,text):{};
   const hostReportCitationLocationMisses=proof?.reportCitationLocationMisses;
   const hasLocationMisses=Number.isSafeInteger(hostReportCitationLocationMisses)&&hostReportCitationLocationMisses!>0&&hostReportCitationLocationMisses!<=64;
   // The saved preview is a frozen ZIP, not an online preview id. Label

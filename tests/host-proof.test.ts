@@ -7,7 +7,7 @@ import {Store,type Session,type Message,adaptiveReviewPendingValue} from "../ser
 import type {Task} from "../server/core/employee";
 import type {Proof} from "../server/core/delivery-review";
 import {Redactor} from "../server/core/util";
-import {buildHostProofSummary,hostProofCurrent,validHostProofSummary,projectHostCausalIndex,projectHostRequirementClaims,projectHostRequirementSources,type HostProofSummaryV1} from "../server/core/host-proof";
+import {projectHostProofPresentation,projectHostCoverageIssues,projectHostRequirementSources,projectHostReportStatements,projectHostReportCitations,projectHostReportCitationGaps,buildHostProofSummary,hostProofCurrent,validHostProofSummary,projectHostCausalIndex,projectHostRequirementClaims,type HostProofSummaryV1} from "../server/core/host-proof";
 import {saveDeliveryVersion,readDeliveryVersion,readHostProofSummary,deliveryProofSlice,versionNotice} from "../server/core/delivery-versions";
 import {saveReviewEvidence,openReviewEvidence,openCounterEvidence,evidenceChunkKind,evidenceSourceKind} from "../server/core/review-evidence-store";
 import {partialDigest} from "../server/core/partial-delivery";
@@ -36,6 +36,16 @@ async function build(store:Store,root:Session,task:Task,proofs:Proof[],options?:
     sources:[{session:root,rows:await store.messages(root.id),after:0}],proofs,...options},new Redactor(),signal);
 }
 async function publish(store:Store,task:Task,proof:NonNullable<Awaited<ReturnType<typeof build>>>){
+  const full=projectHostProofPresentation(proof,body,body,body);
+  const statements=projectHostReportStatements(proof,body,body);
+  assert.deepEqual(full,{
+    hostCausalIndex:projectHostCausalIndex(proof),hostCoverageIssues:projectHostCoverageIssues(proof),
+    hostRequirementSources:projectHostRequirementSources(proof,body,body),
+    hostRequirementClaims:statements.claims,hostRequirementAssertions:statements.assertions,
+    hostReportCitations:projectHostReportCitations(proof,body,body),hostReportCitationGaps:projectHostReportCitationGaps(proof,body,body)
+  });
+  const tampered=structuredClone(proof);tampered.acceptance.digest="0".repeat(64);
+  assert.deepEqual(projectHostProofPresentation(tampered,body,body,body),{});
   const out=await saveDeliveryVersion(store,"e",task,body,"host_checked" as any,undefined,body,undefined,false,undefined,undefined,undefined,proof);
   assert.ok(out);await persist(store,task);return out.version;
 }

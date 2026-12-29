@@ -2333,6 +2333,29 @@ export class Store {
     const routeDigest=message&&quoteOrderDigest(message);
     return routeDigest?{...quote,routeDigest}:quote;
   }
+  /** Historical raw-proof redaction needs the assistant calls, never whole
+   * user messages, images or tool payloads. Restrict by these exact frames;
+   * return every matching call, without a limit, cursor, or cross-read cache. */
+  async proofVaultCallIds(sessions:readonly string[]):Promise<Set<string>>{
+    const keys=[...new Set(sessions)];
+    assert(keys.length>=1&&keys.length<=2&&keys.every(Boolean),"Invalid proof scope");
+    const role=this.json("$.role"),calls=this.json("$.calls");
+    const rows=await this.all(`SELECT ${role} AS proof_role,${calls} AS proof_calls FROM messages WHERE session IN (${keys.map(()=>"?").join(",")}) AND ${role}='assistant' AND ${calls} IS NOT NULL`,...keys);
+    const ids=new Set<string>();
+    for(const row of rows){
+      if(row.proof_role!=="assistant")continue;
+      // mysql2 may supply an already-parsed array. A malformed non-array
+      // authorization record must not turn into a successful redaction gate.
+      const parsed:unknown=typeof row.proof_calls==="string"?JSON.parse(row.proof_calls):row.proof_calls;
+      if(parsed==null)continue;
+      assert(Array.isArray(parsed),"Invalid proof call record");
+      for(const call of parsed)if(call.name==="vault_get"){
+        const value=call.arguments?.credentialId??call.arguments?.id;
+        if(typeof value==="string"&&value.trim())ids.add(value.trim());
+      }
+    }
+    return ids;
+  }
   async messages(key: string): Promise<Message[]> {
     return (await this.all("SELECT seq,data FROM messages WHERE session=? ORDER BY seq", key)).map((r) => this.parseMessage(r));
   }
