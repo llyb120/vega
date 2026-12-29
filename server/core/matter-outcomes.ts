@@ -12,7 +12,7 @@ import {HistoryCatalog, projectedIntentKeyPattern,projectedArchiveKeyPattern} fr
 import {historyPublicationGrant,taskTagFields,type BotShare} from "./bot-sharing";
 import {containsSensitiveEnvelope} from "./review-evidence-store";
 import {modelHistoryMessage} from "./retired-task-history";
-import { taskMatterScope, fitsTask, memberKey, scopeKey, registeredMatter, type MatterRecord, type MatterMember } from "./matters";
+import { bindMatterReply, taskMatterScope, fitsTask, memberKey, scopeKey, registeredMatter, type MatterRecord, type MatterMember } from "./matters";
 import { deliveryOwnerBinding, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
 import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 import {exactTaskPreview} from "./previews";
@@ -232,7 +232,7 @@ export async function indexMatterReport(store:Store,e:string,owner:string,t:Task
 }
 
 export type ReadView={user:string;mine:boolean;writable:boolean;alignment:boolean;share?:BotShare;grant?:string};
-type Card={decision?:InlineDecision;key:string;at:number;kind:Kind|"history_edge"|"archive_report"|"archive_step";title:string;tag?:string;text?:string;detail?:string;older?:string;newer?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;stepSource?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;previewUnavailable?:true;urls?:{name:string;url:string}[]};
+type Card={intentKey?:string;decision?:InlineDecision;key:string;at:number;kind:Kind|"history_edge"|"archive_report"|"archive_step";title:string;tag?:string;text?:string;detail?:string;older?:string;newer?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;stepSource?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;previewUnavailable?:true;urls?:{name:string;url:string}[]};
 function publicCard(card:Card){
  if(card.kind!=="intent")return card;
  const {task:_,...safe}=card;return safe;
@@ -290,7 +290,7 @@ async function projectionInputs(store:Store,employee:string,groups:ProjectionGro
  const cuts=await store.objectsByIds<{generation?:string;whole?:boolean}>("retired-session-context",[...sessions]);
  return {tasks,members,retired,releases,snaps,cuts,work,workRecords,workMembers,linked,grants:new Map<string,string|undefined>()};
 }
-async function project(store:Store,employee:string,record:MatterRecord,view:ReadView,rows:ProjectionRows,full:boolean,timeline=false,grant?:RsiMatterGrant,prepared?:Awaited<ReturnType<typeof projectionInputs>>) {
+async function project(store:Store,employee:string,record:MatterRecord,view:ReadView,rows:ProjectionRows,full:boolean,timeline=false,grant?:RsiMatterGrant,prepared?:Awaited<ReturnType<typeof projectionInputs>>,intentRecords=false) {
  const {tasks,members,retired,releases,snaps,cuts,work,workRecords,workMembers,linked,grants}=prepared||await projectionInputs(store,employee,[{record,rows,grant}],view);
  const out:(Card & {kind:Kind})[]=[];
  for(const {id,ref:r} of rows){
@@ -305,6 +305,15 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
      !fitsTask(record,employee,record.scope.ownerId,t)||memberKey(t)!==r.member||!m||m.taskId!==t.id||m.binding!==r.binding||
      m.scopeKey!==scopeKey(record.scope))continue;
   const base={key:id,at:r.at,kind:r.kind,...taskTagFields(t,view.share),...(r.older&&{older:r.older})};
+  if(intentRecords){
+   // A separate read-only historical view, never an assignment or a capability.
+   // Match an actual event indexed while the understanding was effective, at the
+   // same immutable member incarnation. No unindexed drafts, default titles or fallbacks.
+   if(r.kind!=="intent"||!view.alignment||r.rsiGrant||r.privateIntent||t.deliveryVersions?.at(-1)?.ownerOnly)continue;
+   const matching=(t.requirementHistory||[]).filter(v=>validIntent(v)&&intentId(v)===r.src&&v.at===r.at);if(matching.length!==1)continue;
+   const effective=isActive(t)&&intent(t);if(effective&&intentId(effective)===r.src)continue;
+   const v=matching[0];out.push({key:id,kind:"intent",title:v.goal,text:v.acceptance,at:r.at,current:false});continue;
+  }
   if(r.kind==="step"){
    const found=(t.stepOutputs||[]).filter((s:Step)=>stepId(s)===r.src);if(found.length!==1)continue;
    const s=found[0],c=cuts.get(s.session);if(c?.whole||c?.generation!==s.generation)continue;
@@ -916,6 +925,13 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
   const refs=(await Promise.all([store.object<EventRef>(outcomes,exact),store.object<EventRef>(intents,exact)])).filter((r):r is EventRef=>!!r);
   if(refs.length!==1)return;
   const ref=refs[0],card=(await project(store,e,matter,view,[{id:exact,ref}],true,true,grant))[0];
+  if(card?.kind==="intent"&&card.current&&view.writable&&matter.scope.actorId===view.user){
+   // Navigation only; the exact active-intent route owns edit authority.
+   const live=await currentWorkspaceIntent(store,e,owner,view,ref.task);
+   const key=Buffer.from(ref.task).toString("base64url")+"."+digest([e,ref.task,scopeKey(matter.scope),ref.binding??null,ref.src]);
+   // Bind the navigable key to this exact source without adding a raw task ID to the matter card.
+   if(live&&!live.legacy&&live.key===key&&live.task===ref.task&&live.matter.id===matterId)card.intentKey=key;
+  }
   if(card&&ref.family&&(ref.kind==="step"||ref.kind==="report")){
    // Both user-facing surfaces share the established exact authorized
    // family resolver, including old saved sources and sparse prior refs.
@@ -1031,7 +1047,7 @@ export async function currentMatterDecisionKey(store:Store,e:string,owner:string
  if(!member||member.taskId!==t.id||member.scopeKey!==scopeKey(record.scope))return;
  return await store.object<string>(kindFor(record,"outcomes")+":source",digest([e,record.id,t.id,member.binding??null,"decision",q.src]));
 }
-export async function readMatterFeed(store:Store,e:string,owner:string,t:Task,view:ReadView,lane:Lane,limit:number,before?:string,exact?:string){
+export async function readMatterFeed(store:Store,e:string,owner:string,t:Task,view:ReadView,lane:Lane|"intent-records",limit:number,before?:string,exact?:string){
  const rsi=t.rsi?.kind==="plan"&&view.mine&&view.user===owner?await readRsiMatterGrant(store,e,owner,t):undefined;
  if(!rsi&&await hasRsiMatterEdge(store,t.id))return;
  const matter=rsi?.matter||await registeredMatter(store,e,owner,t);
@@ -1044,7 +1060,12 @@ export async function readMatterFeed(store:Store,e:string,owner:string,t:Task,vi
  }
  if(!rsi&&!ordinary(t))return;
  if(lane==="timeline")return readTimeline(store,e,owner,matter,view,limit,before,exact,rsi?.grant);
- const stream=kindFor(matter,lane), scope=digest([e,matter.id,scopeKey(matter.scope),view.user,view.mine,view.writable,lane]).slice(0,24);
+ const records=lane==="intent-records";
+ // This optional archive is for the same original private conversation only.
+ // It is independent of the current-intent list, and never publishes or revives an intent.
+ if(records&&(rsi||exact||!view.alignment||!view.grant||!view.writable||matter.scope.kind!=="dm"||matter.scope.actorId!==view.user||!matter.scope.dialogId||
+  !await bindMatterReply(store,e,owner,view.user,matter.scope.dialogId,{matterId:matter.id,anchorTaskId:t.id})))return;
+ const stream=kindFor(matter,records?"intents":lane), scope=digest([e,matter.id,scopeKey(matter.scope),view.user,view.mine,view.writable,lane]).slice(0,24);
  const legacy=!rsi&&lane==="intents"&&view.alignment?new HistoryCatalog(store,{employee:e,owner,user:view.user,mine:view.mine,alignment:view.alignment,share:view.share}):null;
  if(exact){
   if(projectedIntentKeyPattern.test(exact)){
@@ -1075,8 +1096,8 @@ export async function readMatterFeed(store:Store,e:string,owner:string,t:Task,vi
  // cursor and avoids falling past an unseen, more recent registered intent.
  for(let page=0;page<4;page++){
   const raw=await store.all("SELECT id,data FROM objects WHERE kind=?"+audienceRows(view)+(tail?" AND id<?":"")+" ORDER BY id DESC LIMIT ?",stream,...(tail?[tail]:[]),size);
-  const rows=raw.flatMap(row=>{const r=JSON.parse(row.data) as EventRef;return r.seq<=ceiling&&(lane==="intents"||!r.replaced||r.replaced>ceiling)?[{id:row.id,ref:r}]:[];});
-  cards.push(...await project(store,e,matter,view,rows,false,false,rsi?.grant));more=raw.length===size;
+  const rows=raw.flatMap(row=>{const r=JSON.parse(row.data) as EventRef;return r.seq<=ceiling&&(records||lane==="intents"||!r.replaced||r.replaced>ceiling)?[{id:row.id,ref:r}]:[];});
+  cards.push(...await project(store,e,matter,view,rows,false,false,rsi?.grant,undefined,records));more=raw.length===size;
   frontier=raw.at(-1)?.id||frontier;
   if(!more||cards.length>=limit)break;
   tail=frontier;

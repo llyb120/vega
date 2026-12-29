@@ -209,6 +209,8 @@ export type Message = {
   displayText?: string;
   /** Host echo of an already applied task-panel action. Visible in chat only. */
   taskControlEcho?: true;
+  /** A human correction anchored to a confirmed version, not a new grant. */
+  intentAnnotation?: {taskId:string;version:number;revision:number;notes:import("../../shared/intent-annotations").IntentNote[]};
   /** Authoritative labels and keys for a clicked task answer; old/free-text replies omit this. */
   assistChoice?: import("../../shared/task-assist").ChoiceReceipt;
   /** Host-owned provenance; API inputs never set it. Dynamic context exists only in request views. */

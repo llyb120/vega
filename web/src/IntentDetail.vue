@@ -9,12 +9,12 @@ const richGoal=computed(()=>/[\r\n`*_<>{}\[\]]/.test(props.card?.title||""));
 </script>
 <template>
  <div class="intent-original">
-  <div v-if="!card.current||richGoal" class="intent-goal">
+  <div v-if="!card.current||richGoal" class="intent-goal" data-note-label="目标">
    <small>{{card.current?"当前目标":"历史目标"}}</small>
    <MessageText :text="card.title" report/>
   </div>
   <div v-if="fields.length" class="intent-fields">
-   <section v-for="field in fields" :key="field.label" :class="['intent-section',{'primary':primary(field)}]">
+   <section v-for="field in fields" :key="field.label" :data-note-label="field.label" :class="['intent-section',{'primary':primary(field)}]">
     <details v-if="longSecondary(field)">
      <summary><span>{{field.label}}</span><small>展开全文</small></summary>
      <MessageText :text="field.value" report/>

@@ -3,13 +3,14 @@ import {computed} from "vue";
 import TaskAssistCard from "./TaskAssistCard.vue";
 const props=defineProps({card:Object,busy:Boolean,showQuestion:Boolean});
 const emit=defineEmits(["decide"]);
-const longQuestion=computed(()=>props.card?.decision.mode==="answer" && Array.from(props.card?.text||"").length>140);
+const draftCheck=computed(()=>props.card?.decision?.task?.waitingAssist?.reviewDraft===true);
+const longQuestion=computed(()=>props.card?.decision.mode==="answer" && (draftCheck.value||Array.from(props.card?.text||"").length>140));
 const summary=computed(()=>Array.from(props.card?.text||"").slice(0,90).join("").trimEnd()+"…");
 </script>
 <template>
  <section v-if="card?.decision" class="matter-decision-actions" :aria-label="card.decision.mode==='approval'?'回复审批':'回复原问题'">
   <template v-if="showQuestion">
-   <details v-if="longQuestion" class="decision-question"><summary>{{summary}} <span>完整问题</span></summary><p>{{card.text}}</p></details>
+   <details v-if="longQuestion" class="decision-question"><summary><template v-if="draftCheck">查看报告草稿的核验说明</template><template v-else>{{summary}} <span>完整问题</span></template></summary><p>{{card.text}}</p></details>
    <p v-else class="decision-question">{{card.text}}</p>
   </template>
   <div v-if="card.decision.mode==='approval'" class="decision-buttons">

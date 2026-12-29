@@ -123,6 +123,7 @@ test("contextual recurring owner DM remains scoped", {timeout:60000},async t=>{
    assert.equal(applied.rsi.handoff.matterId,a.row.matterId);assert.equal(applied.rsi.handoff.context?.scopeText,a.row.text);
    const delta=await call(x.base+"/chat?after="+cachedHead+"&updatedAfter="+(cached.updateRev||0));
    assert(delta.messages.some((m:any)=>m.seq===card.seq&&m.rsiNaturalChoice?.resolved),"a cached transcript receives the original card's resolved state");
+   assert(!(await store.messages(ask.id)).some(m=>m.intentAnnotation),"granting RSI never synthesizes an intent correction");
    const persisted=await store.object<any>("rsi-natural-control-decision",decision);assert.equal(persisted.selected.planId,applied.id);
    assert.equal((await call(x.base+"/rsi-control-choice",{decision,option})).duplicate,true);
    await send(x,"持续改进",a.ref);assert.equal((await plans(x)).length,1);assert.equal(model,0);

@@ -116,6 +116,7 @@ jobs:
           tests/bot-artifact-http.test.ts
           tests/bot-archive-http.test.ts
           tests/bot-active-intent-http.test.ts
+          tests/intent-annotations.test.ts
           tests/matter-http.test.ts
           tests/matter-attention-http.test.ts
           tests/matter-legacy-draft-http.test.ts
@@ -256,7 +257,10 @@ jobs:
           VEGA_MATTER_SCENARIOS=active-order,active-order-readonly,active-order-directory,matter-revisions,matter-revisions-readonly,chat-matter-link,rsi-record-fallback,rsi-native-regrant,rsi-native-regrant-readonly,unified-shell,unified-shell-readonly,revision-reference,intention-markdown,nav-cold-readonly,artifact-versions node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           node --import tsx --test --test-concurrency=1 --test-timeout=120000 tests/rsi-matter-status-browser.test.ts
           VEGA_MATTER_SCENARIOS=rsi-natural-control node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
-          VEGA_MATTER_SCENARIOS=intention-correction node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
+          VEGA_MATTER_SCENARIOS=intention-correction,intention-annotations,intention-annotation-stale node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
+          VEGA_MATTER_SCENARIOS=matter-note-apply node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
+          VEGA_MATTER_SCENARIOS=matter-overview-working,matter-overview-failed,matter-overview-readonly node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
+          VEGA_MATTER_SCENARIOS=matter-overview-waiting,matter-overview-banner,matter-overview-draft node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           VEGA_MATTER_SCENARIOS=rsi-cadence-active,rsi-cadence-active-readonly node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           VEGA_MATTER_SCENARIOS=refresh-matter,refresh-artifact,refresh-matter-revoke,refresh-artifact-revoke,refresh-paged-matter,refresh-paged-artifact,refresh-ended-intent,refresh-remove-matter-slot,refresh-remove-artifact-slot,refresh-remove-opened-slot,refresh-pending-older,refresh-remove-recheck-slot,responsive-tag-long,responsive node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           VEGA_MATTER_SCENARIOS=desktop-side-panel,desktop-side-panel-readonly,desktop-side-panel-artifacts,desktop-side-panel-switch,chat-side-matter-link,desktop-side-badge-switch,navigation,nav-cold node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts

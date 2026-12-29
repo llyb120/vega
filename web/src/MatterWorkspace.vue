@@ -1,5 +1,7 @@
 <script setup vapor>
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,shallowRef,watch} from "vue";
+import MatterContents from "./MatterContents.vue";
+import IntentAnnotatedDetail from "./IntentAnnotatedDetail.vue";
 import MatterActivity from "./MatterActivity.vue";
 import MatterDecisionActions from "./MatterDecisionActions.vue";
 import MatterExecutionRecords from "./MatterExecutionRecords.vue";
@@ -37,6 +39,7 @@ const title=ref(""),cards=shallowRef([]),cursor=ref(""),detail=shallowRef(null),
 const rsiStatuses=shallowRef([]);
 const archive=shallowRef([]),archiveCursor=ref(""),archiveOpen=ref(false);
 const choice=computed(()=>directory.value.find(item=>item.id===selected.value));
+const historyOpen=ref(false);watch([selected,()=>props.employeeId],()=>{historyOpen.value=false;});
 const changingAttention=ref(false),attentionError=ref("");
 async function removeLegacyPreference(){
  const item=choice.value,bot=props.employeeId,readonly=props.readOnly;
@@ -66,6 +69,7 @@ const directoryRank=item=>({working:3,waiting:2,queued:1})[item?.activity]||0;
 const directoryRows=computed(()=>[...directory.value].sort((a,b)=>attentionRank(b)-attentionRank(a)||directoryRank(b)-directoryRank(a)||(b.recent?.at||b.createdAt||0)-(a.recent?.at||a.createdAt||0)||(a.id===b.id?0:a.id<b.id?-1:1)));
 // Current original controls are carried by the authorized feed, not by a local
 // task cache. Resolve an older current request by its source, never by its title.
+const intentNoteNotice=ref("");
 const outsideDecisions=shallowRef({}),decisionPosting=ref(""),decisionNotice=ref("");
 const decisionFor=(r)=>cards.value.find(c=>c.kind==="decision"&&c.task===r.task)||outsideDecisions.value[r.task];
 const decisionScope=computed(()=>[props.employeeId,selected.value,props.active,props.readOnly,loaded.value,
@@ -80,7 +84,7 @@ watch(decisionScope,async(_key,_old,onCleanup)=>{
   }catch{if(req.signal.aborted)return;outsideDecisions.value={...outsideDecisions.value,[r.task]:null};}
  }
 });
-watch(()=>[selected.value,props.employeeId,props.readOnly,props.active],()=>{decisionNotice.value="";decisionPosting.value="";});
+watch(()=>[selected.value,props.employeeId,props.readOnly,props.active],()=>{intentNoteNotice.value="";decisionNotice.value="";decisionPosting.value="";});
 async function decide(card,action,payload){
  const c=choice.value,bot=props.employeeId,d=card?.decision;
  if(!props.active||props.readOnly||!c||!d||decisionPosting.value)return;
@@ -156,7 +160,7 @@ function measureWorkspace(){
  });
 }
 onMounted(()=>{measureWorkspace();if(typeof ResizeObserver!=="undefined"){observer=new ResizeObserver(measureWorkspace);if(workspaceRoot.value)observer.observe(workspaceRoot.value);}});
-const statusLabel=item=>({working:"正在推进",waiting:"等待处理",queued:"尚待开始",quiet:"暂无进行中工作",unknown:"状态待确定"})[item?.activity]||"状态待确定";
+const statusLabel=item=>({working:"正在推进",waiting:"等待处理",queued:"尚待开始",quiet:item?.historical?"历史事项":"当前未运行",unknown:"状态待确定"})[item?.activity]||"状态待确定";
 let generation=0,directoryGeneration=0,directoryAbort=null,abort=null,detailAbort=null,dead=false,refreshPending=false,intentReadFence=0,projectionEpoch=0,archiveEpoch=0,detailRootKey="";
 const background=coalescedViewportRead(refreshCurrent);
 const E=encodeURIComponent;
@@ -257,17 +261,32 @@ function queueRefresh(){
  if(!loaded.value){void load();return;}
  background.request();
 }
+async function submitMatterIntentNotes(path,method,request){
+ const c=choice.value,bot=props.employeeId,original=detail.value?.activeIntent;
+ if(!c||!props.active||props.readOnly||method!=="POST"||!original?.current||original.canCorrect!==true||request.key!==original.key||
+    request.task!==original.task||request.matterId!==c.id||request.anchorTaskId!==c.anchor)throw Error("意图或权限已变化，请刷新原事项。");
+ const result=await props.api(path,method,request);
+ if(result?.ok&&!dead&&props.active&&!props.readOnly&&props.employeeId===bot&&choice.value?.id===c.id&&choice.value?.anchor===c.anchor){
+  intentNoteNotice.value="批注已发送，原事项正在更新理解。";queueRefresh();
+ }
+ return result;
+}
 async function readExactCard(c,bot,key,signal){
  const base="/employees/"+E(bot)+"/tasks/",q=new URLSearchParams({lane:"timeline",exact:key});
  const v=await props.api(base+E(c.anchor)+"/matter-feed?"+q,"GET",undefined,{signal});
  if(v.matterId!==c.id||v.card?.key!==key)throw Error("stale exact matter card");
- const card=v.card;let report;
+ const card=v.card;let report,activeIntent;
+ if(card.kind==="intent"&&card.current&&card.intentKey&&!props.readOnly){
+  try{const res=await props.api("/employees/"+E(bot)+"/active-intents?exact="+E(card.intentKey),"GET",undefined,{signal});
+   if(res.card?.current&&res.card.key===card.intentKey&&res.card.matter?.id===c.id&&res.card.matter?.anchor===c.anchor)activeIntent=res.card;
+  }catch{if(signal.aborted)throw Error("aborted");}
+ }
  if(signal.aborted)throw Error("aborted");
  if(card.kind==="report"||card.kind==="archive_report"){
   report=await props.api(base+E(card.task)+"/delivery-versions/"+E(card.version),"GET",undefined,{signal});
   if(report?.id!==card.version)throw Error("stale report version");
  }
- return {card,report};
+ return {card,report,activeIntent};
 }
 async function refreshCurrent(signal,live){
  const c=choice.value,bot=props.employeeId,token=generation,opened=detail.value,summary=inline.value,validity=intentReadFence,rootKey=detailRootKey;
@@ -403,7 +422,7 @@ async function open(key,summary=false){
    inline.value={card,report};
   }else{
    source=visible(source)?source:[card.key,card.older,card.newer].find(visible)||"";
-   detailRootKey=source;detail.value={card,report};await nextTick();if(current()&&detailScroll.value)detailScroll.value.scrollTop=0;
+   detailRootKey=source;detail.value=result;await nextTick();if(current()&&detailScroll.value)detailScroll.value.scrollTop=0;
   }
  }
  }catch{if(current()){detailRootKey="";detail.value=null;problem.value="该版本已不可查看，请刷新事项。";}}
@@ -501,7 +520,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
        <div class="detail-nav">
         <button v-if="compact" type="button" class="circle-control directory-back" aria-label="返回事项列表" @click="backToDirectory()"><Icon name="back" :size="20"/></button>
         <span class="matter-symbol" :data-state="choice.activity"><Icon :name="choice.activity==='waiting'?'clock':choice.historical?'archive':'tasks'" :size="20"/></span>
-        <div class="matter-heading"><h2 ref="detailHeading" tabindex="-1">{{title||choice.title||'未命名事项'}}</h2><span v-if="!rsiStatuses.length" class="matter-status" :data-state="choice.activity">{{statusLabel(choice)}}</span><span v-if="choice.tag" class="item-tag matter-tag">#{{choice.tag}}</span>
+        <div class="matter-heading"><h2 ref="detailHeading" tabindex="-1">{{title||choice.title||'未命名事项'}}</h2><span v-if="!rsiStatuses.length" class="matter-status" :data-state="choice.activity">{{attentionText(choice)||statusLabel(choice)}}</span><span v-if="choice.tag" class="item-tag matter-tag">#{{choice.tag}}</span>
         </div>
         <div class="menu-position"><button type="button" class="circle-control" aria-label="事项菜单" :aria-expanded="menu" @click="menu=!menu"><Icon name="more" :size="20"/></button>
          <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showExecutions($event)"><Icon name="tasks" :size="16"/>执行记录</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>历史原件</button><button type="button" @click="menu=false;emit('open-artifacts',choice)"><Icon name="archive" :size="16"/>查看此事项产物</button><button v-if="choice.attention?.marked" type="button" :disabled="changingAttention" @click="menu=false;removeLegacyPreference()">移除旧个人收藏</button></div>
@@ -509,10 +528,9 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
         <button v-if="sidePanel&&compact" class="circle-control" type="button" aria-label="关闭右侧工作区" title="收起右侧工作区" @click="emit('close')"><Icon name="close" :size="18"/></button>
        </div>
        <RsiMatterStatus v-for="status in rsiStatuses" :key="status.plan" :status="status" :employee-id="employeeId" :api="api" :read-only="readOnly" :show-direction="(title||choice.title)!=='RSI · '+status.direction&&(title||choice.title)!==status.direction" @refresh="queueRefresh"/>
-       <p v-if="!detail&&!archiveOpen&&(!rsiStatuses.length||latest(choice))" class="headline-summary">{{latest(choice)?shortTime(latest(choice).at)+'：'+preview(latest(choice)):summary(choice)}}</p>
        <p v-if="attentionError" class="attention-error" role="status">{{attentionError}}</p>
        <div v-if="choice.attention?.requests.length&&!detail&&!archiveOpen" class="personal-requests" :aria-label="'需要关注：'+attentionText(choice)">
-        <span class="personal-request-heading"><Icon name="hand" :size="16"/>需要关注<small>{{attentionText(choice)}}</small><small v-if="choice.attention.requests.length>1"> · {{choice.attention.requests.length}} 项</small></span>
+        <span v-if="choice.attention.requests.length>1" class="personal-request-heading">{{choice.attention.requests.length}} 个待处理请求</span>
         <div v-for="r in choice.attention.requests" :key="r.task+':'+r.kind" class="attention-request">
          <MatterDecisionActions v-if="decisionFor(r)?.decision&&!readOnly" :key="decisionFor(r).decision.binding" :card="decisionFor(r)" show-question :busy="!!decisionPosting" @decide="decide"/>
          <small v-else-if="!choice.historical&&!decisionFor(r)&&!Object.hasOwn(outsideDecisions,r.task)" role="status">正在读取原问题…</small>
@@ -520,6 +538,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
         </div>
        </div>
       </div>
+      <p v-if="intentNoteNotice" class="reply-notice" role="status">{{intentNoteNotice}}</p>
       <p v-if="decisionNotice" class="reply-notice" role="status">{{decisionNotice}}</p>
       <p v-if="problem" role="alert" class="empty">{{problem}}</p>
       <p v-else-if="busy&&!cards.length" role="status" class="empty">正在读取…</p>
@@ -536,6 +555,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
         <small v-else>未留存这段概述与出处的逐句对应。</small>
        </div>
        <ReportReading v-if="detail.report" :text="detail.report.body||detail.report.text" :detail="detail.report" :version-id="detail.card.version" :employee-id="employeeId" :task-id="detail.card.task" :archive-base="filesArchiveBase(employeeId,detail.card.task)" :api="api"/>
+       <IntentAnnotatedDetail v-else-if="detail.activeIntent" :key="detail.activeIntent.key" :card="detail.activeIntent" :api="submitMatterIntentNotes" :employee-id="employeeId" :read-only="readOnly"/>
        <MessageText v-else-if="!detail.card.decision" :text="detail.card.detail||detail.card.text||'本项原文未在事项中展开。'" report/>
        <OriginalArtifactFile v-for="link in detail.card.urls||[]" :key="link.url" :url="link.url" :name="link.name"/>
        <small v-if="detail.card.previewUnavailable">本版的原始预览暂不可查看。</small>
@@ -551,9 +571,11 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
        <button v-if="archiveCursor" type="button" class="ghost" :disabled="busyDetail" @click="showArchive(true)">更早的原件</button>
       </section>
       <template v-else-if="loaded">
-       <h3 class="timeline-heading">进展</h3>
-       <MatterActivity :key="choice.id" :api="api" :employee="employeeId" :matter="choice.id" :anchor="choice.anchor" :cards="cards" :revision="String(liveRevision||0)+':'+signature+':'+activitySignature" @open="openActivity"/>
-       <h3 v-if="cards.length||cursor" class="timeline-heading publication-heading">产物与事项动态</h3>
+       <section class="overview-progress" aria-label="进展"><div class="section-head"><h3 class="timeline-heading">进展</h3><button type="button" class="section-action" @click="showExecutions">执行记录 <Icon name="right" :size="13"/></button></div>
+       <MatterActivity :key="choice.id" :api="api" :employee="employeeId" :matter="choice.id" :anchor="choice.anchor" :heading="title||choice.title" :cards="cards" :revision="String(liveRevision||0)+':'+signature+':'+activitySignature" @open="openActivity"/>
+       </section>
+       <MatterContents v-for="kind in ['products','intent']" :key="choice.id+':'+kind" :kind="kind" :matter="choice" :api="api" :employee="employeeId" :cards="cards" :more-timeline="!!cursor" :revision="String(liveRevision||0)+':'+intentValidity" :read-only="readOnly" :busy="busyDetail" :rsi="!!rsiStatuses.length" :historical-intent="replyAvailable&&!choice.historical&&!rsiStatuses.length" @open="openEntry"/>
+       <details class="matter-history" :open="historyOpen" @toggle="historyOpen=$event.currentTarget.open"><summary>事项记录 <span>时间线</span></summary>
        <button v-if="cursor" :disabled="busy" class="ghost earlier" @click="load(true)">更早的进展</button>
        <ol aria-label="事项时间线" class="feed">
         <li v-if="!cursor&&choice.createdAt>0" class="start-row"><span class="milestone-dot done"><Icon name="check" :size="15"/></span><div class="milestone-content"><h3>{{choice.historical?'原记录建立':'事项开始'}}</h3><time :title="shortTime(choice.createdAt)">{{relative(choice.createdAt)}}</time></div></li>
@@ -562,15 +584,12 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
          <button class="milestone-content milestone-link" type="button" :aria-label="entryTitle(item)+' · 查看详情'" :disabled="busyDetail" @click="openEntry(item)">
           <span class="milestone-title"><span>{{entryTitle(item)}}</span><Icon name="right" :size="15"/></span>
           <span v-if="item.kind==='intent'" class="intent-context">{{label(item)}}</span>
-          <span v-if="oneLine(item.text,compact?36:48)" class="milestone-preview">{{item.text}}</span><span v-else-if="item.kind!=='intent'&&item.kind!=='step'" class="milestone-preview">{{outcomeLabel(item)===entryTitle(item)?'查看原始记录':outcomeLabel(item)}}</span>
+          <span v-if="item.kind!=='decision'&&oneLine(item.text,compact?36:48)" class="milestone-preview">{{item.text}}</span><span v-else-if="item.kind!=='decision'&&item.kind!=='intent'&&item.kind!=='step'" class="milestone-preview">{{outcomeLabel(item)===entryTitle(item)?'查看原始记录':outcomeLabel(item)}}</span>
           <time :datetime="new Date(item.at).toISOString()" :title="shortTime(item.at)">{{relative(item.at)}}</time><span v-if="item.tag&&item.tag!==choice.tag" class="item-tag milestone-tag">#{{item.tag}}</span>
          </button>
-         <MatterDecisionActions v-if="item.decision&&!readOnly" class="timeline-decision-actions" :key="item.decision.binding" :card="item" :show-question="!oneLine(item.text,compact?36:48)" :busy="!!decisionPosting" @decide="decide"/>
         </li>
        </ol>
-       <p v-if="!cards.length&&!cursor" class="empty">{{rsiStatuses.length?"还没有已发布的产物。":"还没有已登记的产物。当前没有已记录的进行中意图。"}}</p>
-       <p v-else-if="!cursor&&!hasCurrentIntent&&!rsiStatuses.length" class="empty small-state">当前没有已记录的进行中意图。</p>
-       <button v-if="!archiveOpen" class="ghost original-link" :disabled="busyDetail" @click="showExecutions">查看执行记录 <Icon name="right" :size="14"/></button>
+       </details>
       </template>
      </div>
     </div>
@@ -631,7 +650,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .menu-position{position:relative;justify-self:end}.detail-menu{position:absolute;z-index:5;right:0;top:44px;min-width:155px;border:1px solid var(--border);border-radius:12px;background:var(--surface);box-shadow:0 6px 20px #0001;padding:5px;display:grid}
 .detail-menu button{display:flex;gap:8px;align-items:center;white-space:nowrap;min-height:44px;text-align:left;border:0;background:transparent;color:var(--text);padding:8px}
 .matter-heading{text-align:left;min-width:0;display:flex;flex-wrap:wrap;align-items:center;gap:3px 8px}
-.matter-heading h2{flex:0 0 100%;font-size:18px;line-height:1.35;font-weight:550;margin:0;white-space:normal;overflow-wrap:anywhere;min-width:0}
+.matter-heading h2{flex:0 0 100%;font-size:17px;line-height:1.45;font-weight:500;margin:0;white-space:normal;overflow-wrap:anywhere;min-width:0}
 .matter-heading h2:focus{outline:none}
 .headline-summary{font-size:13px;line-height:1.45;color:var(--muted);text-align:left;margin:6px 0 2px;overflow-wrap:anywhere}.matter-status{color:var(--muted);font-size:12px;display:inline-flex;align-items:center;gap:5px}.matter-status[data-state=working]{color:var(--accent-text)}.matter-status[data-state=waiting]{color:var(--warn,#a16d18)}
 .timeline-heading.publication-heading{margin-top:18px;color:var(--text-2)}
@@ -644,6 +663,12 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .milestone-link{cursor:pointer;width:100%;margin:0;min-height:44px}.milestone-link:hover .milestone-title{text-decoration:underline;text-underline-offset:3px}.milestone-title{display:flex;align-items:center;gap:5px;min-width:0;max-width:100%;font-size:15px;font-weight:520;line-height:1.4;white-space:normal}.milestone-title>span{min-width:0;overflow-wrap:anywhere}.milestone-title svg{flex:none;color:var(--muted)}
 .milestone-content h3{font-size:15px;font-weight:520;line-height:1.4;margin:0}.milestone-preview{font-size:13px;line-height:1.45;color:var(--muted);white-space:normal;overflow-wrap:anywhere;display:block;max-width:100%}.intent-context{font-size:11px;color:var(--muted)}.milestone-content time{font-size:12px;color:var(--muted)}.recent-result .milestone-title{font-weight:550}
 .empty{color:var(--muted);font-size:14px;margin:16px;line-height:1.5}.small-state{font-size:12px;margin:2px 0 10px}.original-link,.earlier,.more{margin:2px 0;color:var(--muted);font-size:13px;border:0;background:transparent;display:inline-flex;align-items:center;gap:4px;min-height:44px}.more{margin:6px var(--matter-gutter)}
+.overview-progress{padding:12px 0;border-bottom:1px solid var(--border-light,var(--border))}.section-head{display:flex;align-items:center;justify-content:space-between;gap:8px}.section-head .timeline-heading{font-size:14px;line-height:1.45;font-weight:600;margin:0}.section-action{min-height:36px;border:0;background:none;color:var(--text-2);font-size:13px;display:inline-flex;align-items:center;gap:3px}
+.matter-history>summary{cursor:pointer;color:var(--text-2);min-height:40px;line-height:40px;font-size:13px}.matter-history>summary span{color:var(--muted);margin-left:6px}
+.personal-requests{border-inline-start:2px solid var(--warn-border);margin:9px 0 1px;padding:3px 0 3px 10px}
+.personal-requests :deep(.assist-card.compact){border:0;background:none;padding:0;box-shadow:none}
+.matter-history .milestone-title,.matter-history .milestone-preview{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:13px}
+.matter-history .milestone-dot{width:12px;height:12px;margin:3px 0 0 4px;border:1px solid var(--border-strong);color:var(--muted);background:var(--surface-2)}.matter-history .milestone-dot svg{width:9px;height:9px}.matter-history .feed li:not(:last-child):before{width:1px}
 .opened,.archive{display:grid;gap:10px;min-width:0;padding-top:12px}.opened h3,.archive h3{font-size:18px;margin:0;line-height:1.45}.opened small,.archive small,.archive time{font-size:13px;color:var(--muted)}.opened>a,.opened>button,.archive>button{justify-self:start}.return-record{color:var(--text-2);display:inline-flex;align-items:center;gap:4px;min-height:44px}.opened-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px}.opened-bar .revision-buttons{margin-left:auto}.detail-summary{border-bottom:1px solid var(--border);padding:0 0 10px}.detail-summary p{white-space:pre-wrap;margin:4px 0}.matter-citation{color:var(--accent-text);border:0;background:transparent;font-size:13px;padding:4px 0}
 .archive ol{list-style:none;margin:.4rem 0;padding:0}.archive li{display:flex;align-items:start;gap:8px;min-width:0;flex-wrap:wrap;border-bottom:1px solid var(--border);padding:12px 0}.archive li>div{min-width:0;flex:1}.archive li strong{display:block;font-size:15px}.archive li button{white-space:normal;text-align:left;overflow-wrap:anywhere}
 .matter-reply-footer{flex:none;overflow:auto;scrollbar-width:thin;scrollbar-gutter:stable;background:var(--surface);border-top:1px solid var(--border);padding:6px var(--matter-gutter) max(6px,env(safe-area-inset-bottom));min-width:0}.reply-section,.reply-notice{max-width:calc(var(--matter-content-width) - 2 * var(--matter-gutter));margin:0 auto}.matter-reply{display:flex;align-items:flex-end;gap:8px;border:1px solid var(--border);background:var(--bg);border-radius:24px;min-width:0;padding:0 2px 0 12px}.matter-reply textarea{border:0;border-radius:0;background:transparent;padding:11px 0;min-width:0;flex:1;resize:none;color:var(--text);min-height:44px;max-height:130px;font-size:15px;line-height:1.4}.matter-reply button{width:44px;height:44px;flex:none;border-radius:50%;display:grid;place-items:center;background:var(--text);color:var(--surface);border:0;padding:0}.matter-reply button:disabled{opacity:.35}.reply-status,.reply-notice{font-size:12px;color:var(--muted);padding:3px 0;line-height:1.5}.reply-status button,.reply-notice button{font-size:12px;color:var(--accent-text);border:0;background:none;min-height:44px;padding:2px 4px}
@@ -655,7 +680,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .matter-workspace[data-wide="true"] .detail-column{padding-top:14px}
 .matter-workspace[data-wide="true"] .detail-column.secondary-reading{max-width:920px}
 .matter-workspace[data-wide="true"] .detail-nav{grid-template-columns:34px minmax(0,1fr) 44px;gap:10px}
-.matter-workspace[data-wide="true"] .matter-heading h2{font-size:20px}
+.matter-workspace[data-wide="true"] .matter-heading h2{font-size:18px}
 .matter-workspace[data-wide="true"] .headline-summary{font-size:14px}
 .matter-workspace[data-wide="true"] .timeline-heading{margin:15px 0 12px}
 .matter-workspace[data-wide="true"] .feed li{column-gap:11px;padding-bottom:14px}

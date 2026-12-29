@@ -4,7 +4,7 @@ import Icon from "./Icon.vue";
 import {generateClientMessageId} from "./use-outbox.js";
 import RsiMatterStatus from "./RsiMatterStatus.vue";
 import RevisionButtons from "./RevisionButtons.vue";
-import IntentDetail from "./IntentDetail.vue";
+import IntentAnnotatedDetail from "./IntentAnnotatedDetail.vue";
 import MessageText from "./MessageText.vue";
 import ReportReading from "./ReportReading.vue";
 import OriginalArtifactFile from "./OriginalArtifactFile.vue";
@@ -18,12 +18,15 @@ const emit=defineEmits(["clear-focus","open-matter","open-task","close","seen-up
 const rows=shallowRef([]),cursor=ref(""),indexing=ref(false),loading=ref(false),loaded=ref(false),problem=ref(""),slot=ref(""),detail=shallowRef(null),reading=ref(false);
 const E=encodeURIComponent;
 const correctionDraft=ref(""),correctionKey=ref(""),correctionSending=ref(false),correctionNotice=ref(""),correctionError=ref("");
-let correctionRetry,pendingCorrectionDraft;
+const annotationDraft=shallowRef(null);
+let correctionRetry,pendingCorrectionDraft,currentIntentRead;
 const canCorrect=computed(()=>intent.value&&!props.readOnly&&detail.value?.card.current&&detail.value.card.canCorrect===true&&Number.isSafeInteger(detail.value.card.correctionRevision)&&typeof detail.value.card.correctionFence==="string");
-function clearCorrection(){correctionDraft.value="";correctionKey.value="";correctionError.value="";correctionRetry=undefined;}
+function clearCorrection(){annotationDraft.value=null;correctionDraft.value="";correctionKey.value="";correctionError.value="";correctionRetry=undefined;}
 function preserveCorrection(){
  const card=detail.value?.card;
- if(!canCorrect.value||correctionKey.value!==card?.key||correctionSending.value)return;
+ if(!canCorrect.value||correctionSending.value)return;
+ if(annotationDraft.value){pendingCorrectionDraft={key:card.key,fence:card.correctionFence,task:card.task,slot:card.slot,annotation:annotationDraft.value};return;}
+ if(correctionKey.value!==card?.key)return;
  const input=artifactRoot.value?.querySelector('[aria-label="纠正当前意图"]');
  pendingCorrectionDraft={key:card.key,fence:card.correctionFence,task:card.task,slot:card.slot,text:correctionDraft.value,
   focus:input===document.activeElement,from:input?.selectionStart,to:input?.selectionEnd,retry:correctionRetry};
@@ -33,6 +36,17 @@ function startCorrection(){
  if(!canCorrect.value)return;
  clearCorrection();correctionKey.value=detail.value.card.key;
  correctionNotice.value="";
+}
+// The server may emit the revision update before the POST response arrives,
+ // unmounting the old exact card. Acknowledge only in the same parent scope.
+async function submitIntentNotes(path,method,request){
+ const bot=props.employeeId,mode=props.mode,focus=props.focus?.id;
+ if(!canCorrect.value||method!=="POST"||request.key!==detail.value?.card.key)throw Error("意图已变化，请刷新。");
+ const result=await props.api(path,method,request);
+ if(result?.ok&&!dead&&!props.readOnly&&props.employeeId===bot&&props.mode===mode&&props.focus?.id===focus){
+  pendingCorrectionDraft=undefined;currentIntentRead=undefined;clearCorrection();correctionNotice.value="批注已发送，正在按新要求更新理解。";void load();
+ }
+ return result;
 }
 async function sendCorrection(){
  const card=detail.value?.card,text=correctionDraft.value.trim();
@@ -119,17 +133,26 @@ async function load(more=false){
   await nextTick();if(!dead&&token===epoch&&!c.signal.aborted&&bot===props.employeeId&&focus===props.focus?.id)rememberPresentedUpdate(page.updateReceipt);
   // Upgrade-only index progress. Never dispatch work or query each matter.
   if(indexing.value&&!rows.value.length&&!more)timer=setTimeout(()=>void load(),1700);
-  // A live refresh closes the old detail immediately. Recover only the
-  // local, unsent draft whose exact current key AND authority fence are
-  // independently confirmed again; an obsolete/denied draft is discarded.
-  if(intent.value&&!more&&pendingCorrectionDraft){
-   const saved=pendingCorrectionDraft;pendingCorrectionDraft=undefined;
-   const card=rows.value.find(x=>x.key===saved.key&&x.slot===saved.slot&&x.task===saved.task);
-   if(card&&!slot.value)void open(card,card.key,saved);
+  // Clear the old payload immediately on a live event. A user who has
+  // just clicked a current row should not need a second tap when the
+  // compact event also arrives while its first exact GET is in flight.
+  // Only the three non-authorizing identifiers survive that cancellation.
+  const wanted=currentIntentRead;
+  if(intent.value&&!more&&wanted&&!slot.value){
+   const card=rows.value.find(x=>x.key===wanted.key&&x.slot===wanted.slot&&x.task===wanted.task);
+   const saved=pendingCorrectionDraft;
+   if(!card){currentIntentRead=undefined;pendingCorrectionDraft=undefined;}
+   else{
+    const matching=saved?.key===card.key&&saved.slot===card.slot&&saved.task===card.task?saved:undefined;
+    if(saved&&!matching)pendingCorrectionDraft=undefined;
+    // Keep the saved draft pending through a second cancellation; open()
+    // rechecks the returned canCorrect/fence before attaching any of it.
+    void open(card,card.key,matching).finally(()=>{if(token===epoch&&matching===pendingCorrectionDraft)pendingCorrectionDraft=undefined;});
+   }
   }
 
  }catch{
-  if(!dead&&token===epoch&&!c.signal.aborted){rows.value=[];cursor.value="";detail.value=null;slot.value="";loaded.value=true;problem.value="暂时无法读取"+label.value+"，或当前已无权访问。";}
+  if(!dead&&token===epoch&&!c.signal.aborted){if(intent.value){currentIntentRead=undefined;pendingCorrectionDraft=undefined;}rows.value=[];cursor.value="";detail.value=null;slot.value="";loaded.value=true;problem.value="暂时无法读取"+label.value+"，或当前已无权访问。";}
  }finally{if(!dead&&token===epoch&&!c.signal.aborted){loading.value=false;if(refreshPending){refreshPending=false;queueRefresh();}}}
 }
 function queueRefresh(){
@@ -187,10 +210,11 @@ async function refreshCurrent(signal,live){
  }}
 }
 function close(){
- clearCorrection();detailAbort?.abort();detail.value=null;slot.value="";reading.value=false;
+ currentIntentRead=undefined;pendingCorrectionDraft=undefined;clearCorrection();detailAbort?.abort();detail.value=null;slot.value="";reading.value=false;
 }
 async function open(card,key=card.key,saved){
  if(dead||!rows.value.some(x=>x.key===card.key))return;
+ currentIntentRead=intent.value&&key===card.key?{key:card.key,slot:card.slot,task:card.task}:undefined;
  clearCorrection();
  if(!saved)pendingCorrectionDraft=undefined;
  if(!intent.value&&slot.value!==rowKey(card)){artifactDirectoryTop=artifactDirectory.value?.scrollTop||0;autoOpened=true;void nextTick(()=>{if(artifactDetailScroll.value)artifactDetailScroll.value.scrollTop=0;});}
@@ -201,6 +225,7 @@ async function open(card,key=card.key,saved){
   if(!dead&&token===epoch&&!c.signal.aborted&&bot===props.employeeId&&focus===props.focus?.id&&slot.value===rowKey(card)&&rows.value.some(x=>rowKey(x)===rowKey(card)&&x.task===card.task&&x.kind===card.kind&&x.matter.id===card.matter.id)){
    detail.value=result;
    if(saved&&canCorrect.value&&result.card.key===saved.key&&result.card.correctionFence===saved.fence){
+    if(saved.annotation){annotationDraft.value=saved.annotation;return;}
     correctionKey.value=saved.key;correctionDraft.value=saved.text;correctionRetry=saved.retry;
     if(saved.focus){await nextTick();if(!dead&&token===epoch&&detail.value===result){
       const input=artifactRoot.value?.querySelector('[aria-label="纠正当前意图"]');
@@ -208,13 +233,13 @@ async function open(card,key=card.key,saved){
     }}
    }
   }
- }catch{if(!dead&&token===epoch&&!c.signal.aborted){detail.value=null;slot.value="";problem.value="这版"+label.value+"已不可查看，请刷新。";}}
+ }catch{if(!dead&&token===epoch&&!c.signal.aborted){currentIntentRead=undefined;pendingCorrectionDraft=undefined;detail.value=null;slot.value="";problem.value="这版"+label.value+"已不可查看，请刷新。";}}
  finally{if(!dead&&token===epoch&&!c.signal.aborted)reading.value=false;}
 }
 // Event receipt invalidates any held old detail immediately. Coalesce the
 // accompanying compact task-summary refresh; never use it as authority to
 // construct an intention or revive absent versions.
-watch([()=>props.employeeId,()=>props.focus?.id,()=>props.mode,()=>props.readOnly],()=>{pendingCorrectionDraft=undefined;correctionNotice.value="";correctionSending.value=false;invalid();void load();},{immediate:true});
+watch([()=>props.employeeId,()=>props.focus?.id,()=>props.mode,()=>props.readOnly],()=>{currentIntentRead=undefined;pendingCorrectionDraft=undefined;correctionNotice.value="";correctionSending.value=false;invalid();void load();},{immediate:true});
 watch([()=>props.liveRevision,currentSignature],()=>{
  // Current-only intent remains fail-closed on a live state change: the
  // existing authority fence still discards late or ended intent versions.
@@ -223,7 +248,7 @@ watch([()=>props.liveRevision,currentSignature],()=>{
  if(intent.value){preserveCorrection();const wasLoaded=loaded.value;invalid();if(wasLoaded)timer=setTimeout(()=>void load(),100);else void load();}
  else queueRefresh();
 });
-onBeforeUnmount(()=>{pendingCorrectionDraft=undefined;artifactObserver?.disconnect();dead=true;invalid();});
+onBeforeUnmount(()=>{currentIntentRead=undefined;pendingCorrectionDraft=undefined;artifactObserver?.disconnect();dead=true;invalid();});
 // Keep a compact summary as a summary: a full Markdown list/table/code
 // belongs only in the expanded immutable intent, not literal markup in a
 // clickable row. Do not truncate a condition into a misleading claim.
@@ -305,9 +330,9 @@ const fileURL=(card,i)=>"/api/employees/"+E(props.employeeId)+"/tasks/"+E(card.t
        <div class="artifact-meta"><span v-if="!card.rsiStatus" class="intent-live-status">{{taskLabel(card.status)}}</span><span v-if="card.taskTitle&&card.taskTitle!==card.matter.title" class="artifact-source">{{card.taskTitle}}</span><span v-if="!card.rsiStatus">{{shortTime(card.at)}}</span><span v-if="card.tag" class="item-tag">#{{card.tag}}</span><span v-if="card.archived" class="archived-label">归档</span><RevisionButtons v-if="slot===rowKey(card)&&detail" class="intent-inline-versions" :older="detail.card.older" :newer="detail.card.newer" :busy="reading" label="切换意图版本" :caption="detail.card.current?'当前':'历史'" @select="key=>open(card,key)"/></div>
        <div v-if="intent&&slot===rowKey(card)" class="artifact-opened">
         <p v-if="reading" role="status" class="artifact-notice">正在读取这一版…</p>
-        <IntentDetail v-if="detail" :card="detail.card"/>
-        <div v-if="canCorrect" class="intent-correction">
-         <button v-if="correctionKey!==detail.card.key" class="ghost intent-correct-button" type="button" :disabled="correctionSending" @click="startCorrection">纠正理解</button>
+        <IntentAnnotatedDetail v-if="detail" :key="detail.card.key" :card="detail.card" :api="submitIntentNotes" :employee-id="employeeId" :read-only="readOnly||correctionKey===detail.card.key" :initial-draft="annotationDraft" @draft="d=>annotationDraft=d"/>
+        <div v-if="canCorrect&&!annotationDraft" class="intent-correction">
+         <button v-if="correctionKey!==detail.card.key" class="ghost intent-correct-button" type="button" :disabled="correctionSending" @click="startCorrection">整体补充</button>
          <form v-else class="intent-correct-form" @submit.prevent="sendCorrection">
           <textarea v-model="correctionDraft" rows="2" maxlength="8000" aria-label="纠正当前意图" placeholder="哪里理解错了？直接告诉我正确的要求…" :disabled="correctionSending"></textarea>
           <div class="intent-correct-actions"><button type="button" class="ghost" :disabled="correctionSending" @click="clearCorrection">取消</button><button type="submit" class="intent-correct-send" :disabled="correctionSending||!correctionDraft.trim()">{{correctionSending?"发送中…":"发送更正"}}</button></div>

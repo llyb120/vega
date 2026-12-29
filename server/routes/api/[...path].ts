@@ -1,4 +1,5 @@
 import {rsiScopeTurn} from "../../core/rsi-scope";
+import {parseIntentNotes,intentCorrectionSummary} from "../../../shared/intent-annotations";
 import {readMatterRsiStatuses} from "../../core/rsi-status";
 import { matterExecutionTargets } from "../../core/matter-execution-records";
 import {readBotActiveIntents,currentIntentCorrection,ActiveIntentChanged,InvalidActiveIntentCursor} from "../../core/bot-active-intents";
@@ -1715,19 +1716,27 @@ export default defineEventHandler(async (event) => {
       // snapshot checks supply visibility. No task dispatch or model work.
       if(path[2]==="active-intents"&&path[3]==="correct"&&path.length===4&&method==="POST"){
         check(access.writable,403,"没有纠正意图的权限");
-        const {key,slot,task,matterId,anchorTaskId,revision,fence,text,clientMessageId}=a;
-        check(Object.keys(a).length===9&&typeof fence==="string"&&/^[a-f0-9]{64}$/.test(fence)&&typeof key==="string"&&/^[A-Za-z0-9_-]{1,684}\.[a-f0-9]{64}$/.test(key)&&
+        const {key,slot,task,matterId,anchorTaskId,revision,fence,clientMessageId}=a;
+        const notes=Object.hasOwn(a,"annotations")?parseIntentNotes(a.annotations):undefined;
+        const text=notes?intentCorrectionSummary(notes):a.text;
+        // Only classify a whole comment, never its quoted source or words within
+        // acceptance criteria. A correction cannot stand in for an RSI command.
+        const rsiCommand=(value:string)=>!!rsiScopeTurn(value)||rsiTurnDecision(value).kind==="control";
+        check(!(notes?notes.some(n=>rsiCommand(n.comment)):typeof text==="string"&&rsiCommand(text)),400,
+          "请在原事项中发送持续委托指令；这里只能更正意图。");
+        const validDirection=(text:string)=>!newCommand(text)&&!independentIntent(text)&&!separateDmTasks(text,"")&&intentCorrectionText(text)&&
+          !/^(?:请\s*)?(?:关闭|停止|取消|终止|暂停|批准|同意|跳过)(?:这个|当前|本次|该)?(?:任务|审批|审核|复核)(?:吧|了)?[。.!！\s]*$/u.test(text.trim());
+        check(Object.keys(a).length===9&&(notes?!Object.hasOwn(a,"text"):!Object.hasOwn(a,"annotations"))&&typeof fence==="string"&&/^[a-f0-9]{64}$/.test(fence)&&typeof key==="string"&&/^[A-Za-z0-9_-]{1,684}\.[a-f0-9]{64}$/.test(key)&&
           typeof slot==="string"&&/^[a-f0-9]{64}$/.test(slot)&&typeof matterId==="string"&&/^mt[0-9a-f]{32}$/.test(matterId)&&
           [task,anchorTaskId].every(x=>typeof x==="string"&&!!x&&x.length<=128)&&Number.isSafeInteger(revision)&&revision>=0&&
           typeof clientMessageId==="string"&&/^[A-Za-z0-9_-]{16,128}$/.test(clientMessageId)&&typeof text==="string"&&text.trim()&&text.length<=8000&&
-          !newCommand(text)&&!independentIntent(text)&&!separateDmTasks(text,"")&&intentCorrectionText(text)&&
-          !/^(?:请\s*)?(?:关闭|停止|取消|终止|暂停|批准|同意|跳过)(?:这个|当前|本次|该)?(?:任务|审批|审核|复核)(?:吧|了)?[。.!！\s]*$/u.test(text.trim()),
+          (notes?notes.every(n=>validDirection(n.comment)):validDirection(text)),
           400,"请只更正当前意图的理解，不在这里创建其他事项、停止任务或处理审批。");
         const dialog=access.mine?profile.chatSession:share?.members.find(m=>m.userId===user.id)?.session;
         check(dialog&&!employee.deleting&&!employee.resetting,409,"意图已变化或无权更正，请刷新。");
         const result=await employee.control({action:"resume",id:task,text:text.trim()},{name:"用户",token:""},false,
           "intent-correction:"+dialog+":"+clientMessageId,{source:"model_chat",actorId:user.id,sessionId:dialog,
-            intentCorrection:{key,slot,task,matterId,anchorTaskId,revision,fence,clientMessageId}});
+            intentCorrection:{key,slot,task,matterId,anchorTaskId,revision,fence,clientMessageId,...(notes&&{annotations:notes})}});
         check(result?.ok,409,"意图已变化或当前无权更正，请刷新。");
         return {ok:true,...(result.duplicate&&{duplicate:true})};
       }
@@ -1794,11 +1803,11 @@ export default defineEventHandler(async (event) => {
       if(path[2]==="tasks"&&path[4]==="matter-feed"&&path.length===5&&method==="GET"){
         setHeader(event,"Cache-Control","no-store");
         const lane=query.get("lane")||"outcomes", limit=query.has("limit")?Number(query.get("limit")):20;
-        check((lane==="outcomes"||lane==="intents"||lane==="timeline")&&Number.isSafeInteger(limit)&&limit>=1&&limit<=50&&
+        check((lane==="outcomes"||lane==="intents"||lane==="timeline"||lane==="intent-records"&&!query.has("exact"))&&Number.isSafeInteger(limit)&&limit>=1&&limit<=50&&
           [...query.keys()].every(k=>["limit","lane","before","exact","decisionTask"].includes(k)&&query.getAll(k).length===1)&&[query.has("exact"),query.has("before"),query.has("decisionTask")].filter(Boolean).length<=1&&(!query.has("decisionTask")||lane==="timeline"&&(query.get("decisionTask")?.length||0)<=128),400,"Invalid matter query");
         const id=decodeURIComponent(path[3]),anchor=await employee.findTask(id);check(anchor,404,"事项不存在");
         const dialog=access.mine?profile.chatSession:share?.members.find(m=>m.userId===user.id)?.session;
-        const grant=lane==="timeline"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,dialog):undefined;
+        const grant=lane==="timeline"||lane==="intent-records"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,dialog):undefined;
         let exact=query.get("exact")??undefined;
         if(query.has("decisionTask")){
           const pending=await employee.findTask(query.get("decisionTask")||"");
@@ -1808,7 +1817,7 @@ export default defineEventHandler(async (event) => {
         let result;
         try{result=await readMatterFeed(store,employee.employeeId,base.ownerId,anchor,{
           user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant
-        },lane as "outcomes"|"intents"|"timeline",limit,query.get("before")??undefined,exact);}catch(err){
+        },lane as "outcomes"|"intents"|"timeline"|"intent-records",limit,query.get("before")??undefined,exact);}catch(err){
           if(err instanceof Error&&/^Invalid (event reference|matter cursor)$/.test(err.message))check(false,400,"Invalid matter cursor");
           throw err;
         }
@@ -1816,7 +1825,7 @@ export default defineEventHandler(async (event) => {
         const liveUser=await auth.user(user.id),liveProfile=await employee.profile(),liveAnchor=await employee.findTask(id);
         const liveShare=await getShare(store,liveProfile),live=liveUser&&botAccess(liveProfile,liveShare,liveUser);
         const liveDialog=live?.mine?liveProfile.chatSession:liveShare?.members.find(m=>m.userId===user.id)?.session;
-        const liveGrant=lane==="timeline"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,liveDialog):undefined;
+        const liveGrant=lane==="timeline"||lane==="intent-records"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,liveDialog):undefined;
         const historical=!!result?.matterId.startsWith("old.");
         const archiveItem=historical&&live?.visible&&liveAnchor?await new HistoryCatalog(store,{employee:employee.employeeId,
           owner:liveProfile.ownerId,user:user.id,mine:live.mine,alignment:alignmentEnabled(liveProfile),share:liveShare}).byTask(id):undefined;

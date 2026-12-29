@@ -5,7 +5,7 @@ import TaskChainItem from "./TaskChainItem.vue";
 import Icon from "./Icon.vue";
 import {activityPreview,publishedActivityNotes} from "./matter-activity-notes.js";
 import {coalescedViewportRead} from "./stable-viewport-refresh.js";
-const props=defineProps({api:Function,employee:String,matter:String,anchor:String,revision:String,cards:Array});
+const props=defineProps({api:Function,employee:String,matter:String,anchor:String,heading:String,revision:String,cards:Array});
 const emit=defineEmits(["open"]);
 const rows=shallowRef([]),cursor=ref(""),busy=ref(false),error=ref("");
 let generation=0,abort,shownPages=1,dead=false;
@@ -39,12 +39,13 @@ onBeforeUnmount(()=>{dead=true;generation++;abort?.abort();refresh.cancel();});
  <section class="matter-activities" aria-label="事项执行进展">
   <ol v-if="rows.length" class="activity-rail">
    <li v-for="item in rows" :key="item.task" :data-activity-task="item.task" :data-status="item.status">
-    <TaskChainItem :task="{id:item.task,title:item.title,status:item.status}" :activity="activity(item)" :selectable="item.recordCount>0" @select="emit('open',$event)"/>
+    <TaskChainItem :task="{id:item.task,title:item.title,status:item.status}" :status-heading="rows.length===1&&item.title===heading" :activity="activity(item)" :selectable="item.recordCount>0" @select="emit('open',$event)"/>
    </li>
   </ol>
   <MatterExecutionImages :api="api" :employee="employee" :matter="matter" :anchor="anchor" :records="rows"/>
   <p v-if="error" role="alert" class="activity-note">{{error}} <button type="button" class="ghost" @click="read('reset')">重试</button></p>
   <p v-else-if="!rows.length&&busy" role="status" class="activity-note">正在读取进展…</p>
+  <p v-else-if="!rows.length" class="activity-note">暂无执行进展。</p>
   <button v-if="cursor" type="button" class="ghost activity-more" :disabled="busy" @click="read('more')">更早的执行进展 <Icon name="right" :size="14"/></button>
  </section>
 </template>
