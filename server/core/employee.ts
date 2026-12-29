@@ -6,6 +6,7 @@ import {mixedInstructions,type NamedBinding} from "./dm-mixed-route";
 import { indexMatterStep, indexMatterIntent, indexMatterReport,indexMatterClarification,indexWorkspaceRsiIntent } from "./matter-outcomes";
 import {TabStageLease,type TabTaskSeat} from "./tab-stage-lease";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
+import {rsiTurnDecision,rsiNaturalDigest,rsiNaturalSource,rsiNaturalTurnKey,RSI_NATURAL_TURN,RSI_NATURAL_DECISION,type RsiNaturalAction,type RsiNaturalChoice,type RsiNaturalReceipt,type RsiNaturalStoredDecision,type RsiNaturalTarget,type RsiNaturalPreview} from "./rsi-natural-control";
 import { rsiControlToken, ownerRsiPresentation, recordRsiLastCheck } from "./rsi-status";
 import { registerRsiMatterGrant, bindRsiMatterWork, readRsiMatterGrant, bindStoppedRsiRegrant, currentStoppedRsiRegrant, freezeRsiOwnerStop, validRsiCadenceRevision, rsiCadenceTurnKey, RSI_MATTER_GRANT, type RsiMatterGrant, type RsiCadenceTurn } from "./rsi-matter";
 import { markHostDeliveryTail, modelDeliveryTail } from "../../shared/delivery-receipt-marker";
@@ -2660,7 +2661,9 @@ export class Employee {
    * or schedule alias. The token is checked while holding the existing writer;
    * replays cannot overwrite a newer pause or resume. */
   async controlRsiMatter(owner:string, planId:string, matterId:string, token:string, action:"pause"|"resume"|"stop") {
-    return this.update(async s=>{
+    return this.update(s=>this.controlRsiMatterLocked(s,owner,planId,matterId,token,action));
+  }
+  private async controlRsiMatterLocked(s:EmployeeState,owner:string,planId:string,matterId:string,token:string,action:RsiNaturalAction,origin?:{session:string;seq:number}){
       if(s.ownerId!==owner||!await this.activeSchedulerOwner(owner))return;
       const plan=s.tasks.find(t=>t.id===planId);
       if(!plan?.rsi||plan.rsi.kind!=="plan"||!plan.schedule)return;
@@ -2668,19 +2671,19 @@ export class Employee {
       if(!release||release.matter.id!==matterId)return;
       const current=rsiControlToken(plan,release.grant);
       const previous=plan.rsi.control;
-      if(previous?.previous===token&&previous.action===action)
+      if(!origin&&previous?.previous===token&&previous.action===action)
         return {ok:true as const, token:current, paused:rsiPaused(plan)};
       if(token!==current||ended(plan.status)||!currentRsiPlan(plan,plan,owner,s.instruction)||!await this.rsiOriginAllowed(plan,owner))return;
       if(action==="resume"&&(!s.rsiEnabled||!rsiPaused(plan)))return;
       if(action==="pause"&&rsiPaused(plan))return;
-      const now=Date.now();
+      const now=Date.now(),auditBefore=origin?scheduleAuditSnapshot(plan):undefined;
       plan.rsi.control={revision:(previous?.revision||0)+1,paused:action==="pause",at:now,action,previous:token};
       if(action==="stop"){
         const before=scheduleAuditSnapshot(plan),activeChild=this.activeChildOf(s,plan.id);
         this.stopTaskInState(s,plan,now);
         this.retireRsiScope(s,plan,now);
-        appendScheduleAudit(plan,{at:now,source:"ui_control",action:"pause",actorId:owner,before,after:scheduleAuditSnapshot(plan),note:"停止持续委托"});
-        await freezeRsiOwnerStop(this.store,this.employeeId,owner,plan);
+        appendScheduleAudit(plan,{at:now,source:origin?"chat_intake":"ui_control",action:"pause",actorId:owner,...(origin&&{sessionId:origin.session}),before,after:scheduleAuditSnapshot(plan),note:"停止持续委托"});
+        await freezeRsiOwnerStop(this.store,this.employeeId,owner,plan,origin);
         if(activeChild)this.syncTemplateFromChild(s,activeChild,now);
       }else if(action==="pause"){
         delete plan.schedule.queuedFire;
@@ -2694,7 +2697,202 @@ export class Employee {
         // but no manual fire is created and no scan jumps ahead of its batch.
         rsiDeadline(plan,Math.max(now,plan.rsi.nextScanAt));
       }
+      if(origin&&action!=="stop")appendScheduleAudit(plan,{at:now,source:"chat_intake",actorId:owner,sessionId:origin.session,action,before:auditBefore,after:scheduleAuditSnapshot(plan),note:action==="pause"?"暂停持续委托":"恢复持续委托"});
       return {ok:true as const,token:rsiControlToken(plan,release.grant),paused:rsiPaused(plan)};
+  }
+  /** Owner-only DM authority is independent from the sticky chat tab, the
+   * model, and grant direction text. Use exactly the same persistent
+   * presentation and dispatch rules as P0; never include principle grants. */
+  private async naturalRsiAudience(s:EmployeeState,owner:string,dialog:string){
+    if(s.ownerId!==owner||s.chatSession!==dialog||!await this.activeSchedulerOwner(owner))return false;
+    const session=await this.store.session(dialog).catch(()=>undefined);
+    return !!session&&session.employeeId===this.employeeId&&session.ownerId===owner&&!session.botUserId&&!session.taskId&&!session.groupId&&!session.phaseRole&&!session.readOnly&&
+      !!await historyPublicationGrant(this.store,this.employeeId,owner,owner,dialog);
+  }
+  private async naturalRsiTargets(s:EmployeeState,owner:string,dialog:string,action:RsiNaturalAction){
+    const result:RsiNaturalTarget[]=[];
+    for(const plan of s.tasks){
+      if(plan.rsi?.kind!=="plan"||plan.rsi.source!=="chat"||plan.chatSource?.session!==dialog||plan.creatorId!==owner)continue;
+      const release=await ownerRsiPresentation(this.store,this.employeeId,owner,plan);if(!release)continue;
+      const {matter,grant}=release;
+      if(matter.scope.kind!=="dm"||matter.scope.actorId!==owner||matter.scope.dialogId!==dialog)continue;
+      const active=currentRsiPlan(plan,plan,owner,s.instruction)&&!this.isStoppingTask(plan.id)&&await this.rsiOriginAllowed(plan,owner);
+      const paused=rsiPaused(plan);
+      result.push({plan:plan.id,matter:matter.id,anchor:matter.anchorTaskId||matter.rootTaskId,token:rsiControlToken(plan,grant),
+        label:clip(plan.rsi.handoff?.context?.scopeText||plan.text,120),paused,active,
+        available:active&&(action==="stop"||action==="pause"&&!paused||action==="resume"&&paused&&!!s.rsiEnabled)});
+    }
+    return result.sort((a,b)=>a.plan.localeCompare(b.plan));
+  }
+  private naturalSelectionProof(owner:string,dialog:string,ref:MatterReplyRef,targets:RsiNaturalTarget[]){
+    return rsiNaturalDigest([this.employeeId,owner,dialog,ref.matterId,ref.anchorTaskId,targets.map(t=>[t.plan,t.token])]);
+  }
+  async bindRsiNaturalControl(owner:string,dialog:string,ref:MatterReplyRef,text:string):Promise<MatterReplyBinding|undefined>{
+    const parsed=rsiTurnDecision(text);if(parsed.kind==="ordinary")return;
+    const s=await this.state({runs:false});
+    if(!await this.naturalRsiAudience(s,owner,dialog))return;
+    const selected=(await this.naturalRsiTargets(s,owner,dialog,parsed.kind==="control"?parsed.action:"pause"))
+      .filter(t=>t.matter===ref.matterId&&t.anchor===ref.anchorTaskId);
+    if(!selected.length)return;
+    return {...ref,purpose:"rsi_control",proof:this.naturalSelectionProof(owner,dialog,ref,selected)};
+  }
+  private async naturalPriorGrant(owner:string,dialog:string,seq:number){
+    const key=rsiNaturalTurnKey(this.employeeId,owner,dialog,seq);
+    const prior=await this.store.object<RsiNaturalReceipt>(RSI_NATURAL_TURN,key);
+    if(prior?.acted&&prior.planId)return prior.planId;
+    const cadenceKey=rsiCadenceTurnKey(this.employeeId,owner,dialog,seq);
+    const recorded=await this.store.object<{planId:string}>("rsi-cadence-turn",cadenceKey)||await this.store.object<{planId:string}>("rsi-owner-turn",cadenceKey);
+    return recorded?.planId;
+  }
+  private naturalRsiSourceAllowed(m:Message,owner:string){
+    return !!m.seq&&m.role==="user"&&m.actorId===owner&&!m.group&&!m.newTask&&!m.newSession&&!m.notice&&!m.runtime&&!m.backgroundReceipt&&
+      !m.chatClientId&&!m.taskInput&&!m.taskRefUnavailable&&!m.taskControlEcho&&!m.files?.length&&!m.images?.length&&!m.assistChoice&&
+      !m.privateResultRef&&!m.phaseWork&&!m.delivery&&!m.tasks?.length&&!m.progress&&!m.decisionSeq&&
+      Number(!!m.matterReply)+Number(!!m.topicTaskId)+Number(!!m.quote)+Number(!!m.taskRefs?.length&&!m.matterReply)<=1&&
+      (m.taskRefs?.length||0)<=1&&(!m.matterReply||m.matterReply.purpose==="rsi_control"&&m.taskRefs?.[0]?.id===m.matterReply.anchorTaskId)&&
+      !m.taskRefs?.some(r=>r.intent&&r.intent!=="follow_up");
+  }
+  private async resolveNaturalRsi(s:EmployeeState,owner:string,dialog:string,source:Message):Promise<RsiNaturalPreview|undefined>{
+    const parsed=rsiTurnDecision(source.text||"");
+    if(parsed.kind==="ordinary"||!await this.naturalRsiAudience(s,owner,dialog))return;
+    const base={source:rsiNaturalSource(source),action:parsed.kind==="control"?parsed.action:"pause" as const};
+    const reject=()=>({...base,kind:"reject" as const,targets:[]});
+    if(parsed.kind==="reject")return reject();
+    if(!this.naturalRsiSourceAllowed(source,owner))return parsed.bare?undefined:reject();
+    const targets=await this.naturalRsiTargets(s,owner,dialog,parsed.action);
+    let selected:RsiNaturalTarget[]|undefined;
+    let explicit=false;
+    if(source.matterReply){
+      explicit=true;
+      const ref=source.matterReply;
+      selected=targets.filter(t=>t.matter===ref.matterId&&t.anchor===ref.anchorTaskId);
+      if(!selected.length||ref.proof!==this.naturalSelectionProof(owner,dialog,ref,selected))return reject();
+    }else if(source.topicTaskId||source.taskRefs?.length){
+      const id=source.topicTaskId||source.taskRefs![0].id;
+      selected=targets.some(t=>t.plan===id)?targets.filter(t=>t.plan===id):targets.filter(t=>t.anchor===id);
+      if(!selected.length)return parsed.bare?undefined:reject();
+      // A sticky ordinary task tab is not confirmation to resume a grant.
+      if(parsed.bare&&source.topicTaskId&&!selected.some(t=>t.plan===id))return;
+      explicit=true;
+    }else if(source.quote){
+      explicit=true;
+      const q=await modelHistoryMessage(this.store,dialog,source.quote.seq);
+      if(!q||q.seq===undefined||q.retiredContextReceipt)return reject();
+      const genuine=await this.store.quote(dialog,source.quote.seq);
+      if(!genuine||genuine.taskId!==source.quote.taskId)return reject();
+      const prior=q.role==="user"?q.seq:q.replyToSeq;
+      const id=prior?await this.naturalPriorGrant(owner,dialog,prior):undefined;
+      const targetId=id||genuine.taskId;
+      selected=targets.some(t=>t.plan===targetId)?targets.filter(t=>t.plan===targetId):targets.filter(t=>t.anchor===targetId);
+      if(!selected.length)return reject();
+    }else{
+      let prev=await previousRsiOwnerInput(this.store,dialog,source.seq!,owner);
+      // A quoted turn normally severs implicit RSI adjacency. An actual
+      // host-consumed natural control receipt proves the exact quoted grant,
+      // so a following bare resume may use only that specific antecedent.
+      if(!prev){
+        const {messages}=await this.store.messagePage(dialog,{before:source.seq,limit:32});
+        for(const row of messages.reverse()){
+          if(row.newTask||row.newSession||row.group)break;
+          if(row.role!=="user"||row.backgroundReceipt||row.taskControlEcho)continue;
+          if(row.actorId===owner&&row.quote&&row.seq&&!row.runtime&&!row.notice){
+            const actual=await this.store.object<RsiNaturalReceipt>(RSI_NATURAL_TURN,rsiNaturalTurnKey(this.employeeId,owner,dialog,row.seq));
+            if(actual?.acted&&actual.source===rsiNaturalSource(row))prev=row;
+          }
+          break;
+        }
+      }
+      const id=prev?.seq&&await this.naturalPriorGrant(owner,dialog,prev.seq);
+      if(id){
+        const exact=await this.store.object<RsiNaturalReceipt>(RSI_NATURAL_TURN,rsiNaturalTurnKey(this.employeeId,owner,dialog,prev!.seq!));
+        const selectedPlan=targets.find(t=>t.plan===id);
+        // The last grant creation/cadence receipt is a matter reference. A
+        // later sibling grant can make it ambiguous. An actual prior exact
+        // control choice, by contrast, is already specific to one grant.
+        selected=exact?.acted?targets.filter(t=>t.plan===id):selectedPlan?targets.filter(t=>t.matter===selectedPlan.matter&&t.anchor===selectedPlan.anchor):[];
+        explicit=true;
+      }
+    }
+    if(parsed.bare&&!explicit)return;
+    const range=(selected??targets).filter(t=>t.active);
+    if(parsed.bare&&parsed.action==="resume"&&!range.some(t=>t.paused))return explicit?reject():undefined;
+    if(!range.length)return reject();
+    const available=range.filter(t=>t.available);
+    if(!available.length)return reject();
+    // An unselected sibling is never auto-chosen merely because another
+    // grant is paused or busy. With an exact plan ID the range is one.
+    return {...base,kind:range.length===1&&available.length===1?"control":"clarify",targets:range};
+  }
+  async previewRsiNaturalControl(source:Message,owner:string,dialog:string){
+    return this.resolveNaturalRsi(await this.state({runs:false}),owner,dialog,source);
+  }
+  private naturalRsiResult(action:RsiNaturalAction,label:string){
+    return action==="pause"?"已暂停持续委托「"+label+"」。原委托和既有回执保留，恢复后继续原工作。":
+      action==="resume"?"已恢复持续委托「"+label+"」。继续原来的工作和检查安排，不新建委托。":
+      "已停止持续委托「"+label+"」。旧委托不会再运行；如需以后继续，请明确发出新的持续委托。";
+  }
+  async executeRsiNaturalControl(owner:string,dialog:string,seq:number,expected:RsiNaturalPreview):Promise<RsiNaturalReceipt|undefined>{
+    return this.update(async s=>{
+      if(!await this.naturalRsiAudience(s,owner,dialog))return;
+      const source=await modelHistoryMessage(this.store,dialog,seq);
+      if(!source||source.actorId!==owner||rsiNaturalSource(source)!==expected.source)return;
+      const key=rsiNaturalTurnKey(this.employeeId,owner,dialog,seq);
+      const replay=await this.store.object<RsiNaturalReceipt>(RSI_NATURAL_TURN,key);
+      if(replay&&replay.source===expected.source)return {...replay,acted:undefined};
+      const latest=await latestUserInput(this.store,dialog,!!await retiredContext(this.store,dialog));
+      if(latest?.seq!==seq||latest.actorId!==owner)return;
+      const fresh=await this.resolveNaturalRsi(s,owner,dialog,source);
+      if(!fresh||rsiNaturalDigest(fresh)!==rsiNaturalDigest(expected))return;
+      const base={source:expected.source,action:expected.action};
+      let receipt:RsiNaturalReceipt;
+      if(fresh.kind==="control"){
+        const chosen=fresh.targets[0];
+        const applied=await this.controlRsiMatterLocked(s,owner,chosen.plan,chosen.matter,chosen.token,fresh.action,{session:dialog,seq});
+        if(!applied)return;
+        receipt={...base,acted:true,planId:chosen.plan,text:this.naturalRsiResult(fresh.action,chosen.label)};
+      }else if(fresh.kind==="clarify"){
+        const id=rsiNaturalDigest([key,expected]),options=fresh.targets.filter(t=>t.available).map((target,i)=>({
+          target,label:(i+1)+". "+target.label+(target.paused?"（已暂停）":""),token:rsiNaturalDigest([id,target.plan,target.token])}));
+        const all=[...options,{label:"取消，不作调整",token:rsiNaturalDigest([id,"cancel"])}];
+        const stored:RsiNaturalStoredDecision={owner,dialog,seq,source:expected.source,action:expected.action,expires:Date.now()+10*60_000,options:all};
+        await this.store.save(RSI_NATURAL_DECISION,id,stored);
+        const choice:RsiNaturalChoice={id,owner,options:all.map(({label,token})=>({label,token}))};
+        receipt={...base,decisionId:id,choice,text:"请确认要"+({pause:"暂停",resume:"恢复",stop:"停止"}[fresh.action])+"哪一件持续委托。未选择前不会调整任何工作。"};
+      }else receipt={...base,text:"没有调整持续委托：原委托不唯一、已停止、授权变化，或本次同时包含其他要求/条件。请单独明确操作及原事项。"};
+      await this.store.save(RSI_NATURAL_TURN,key,receipt);return receipt;
+    });
+  }
+  async confirmRsiNaturalControl(owner:string,dialog:string,decisionId:string,optionToken:string){
+    return this.update(async s=>{
+      if(!await this.naturalRsiAudience(s,owner,dialog))return;
+      const decision=await this.store.object<RsiNaturalStoredDecision>(RSI_NATURAL_DECISION,decisionId);
+      if(!decision||decision.owner!==owner||decision.dialog!==dialog)return;
+      if(decision.selected)return decision.selected.token===optionToken?{ok:true as const,text:decision.selected.text,duplicate:true}:undefined;
+      if(decision.expires<Date.now())return;
+      const choice=await this.store.findMessage(dialog,"$.rsiNaturalChoice.id",decisionId,m=>m.role==="assistant"&&m.replyToSeq===decision.seq);
+      const latest=await latestUserInput(this.store,dialog,!!await retiredContext(this.store,dialog));
+      const original=await modelHistoryMessage(this.store,dialog,decision.seq);
+      const turnKey=rsiNaturalTurnKey(this.employeeId,owner,dialog,decision.seq);
+      const turn=await this.store.object<RsiNaturalReceipt>(RSI_NATURAL_TURN,turnKey);
+      const option=decision.options.find(o=>o.token===optionToken);
+      if(!option||!choice?.rsiNaturalChoice?.options.some(o=>o.token===optionToken)||!original||latest?.seq!==decision.seq||latest.actorId!==owner||
+        rsiNaturalSource(original)!==decision.source||turn?.decisionId!==decisionId||turn.source!==decision.source)return;
+      const target=option.target;
+      let text="已取消，没有调整任何持续委托。";
+      if(target){
+        const current=(await this.naturalRsiTargets(s,owner,dialog,decision.action)).find(t=>t.plan===target.plan);
+        if(!current?.available||rsiNaturalDigest(current)!==rsiNaturalDigest(target))return;
+        const applied=await this.controlRsiMatterLocked(s,owner,target.plan,target.matter,target.token,decision.action,{session:dialog,seq:decision.seq});
+        if(!applied)return;
+        text=this.naturalRsiResult(decision.action,target.label);
+      }
+      decision.selected={token:optionToken,text,...(target&&{planId:target.plan})};
+      await this.store.save(RSI_NATURAL_DECISION,decisionId,decision);
+      await this.store.save(RSI_NATURAL_TURN,turnKey,{...turn,choice:undefined,...(target&&{acted:true,planId:target.plan}),text});
+      const confirmation=await this.store.append(dialog,{role:"user",actorId:owner,taskControlEcho:true,text:"已确认："+option.label});
+      const answer=await this.store.append(dialog,{role:"assistant",text,replyToSeq:confirmation.seq});
+      this.store.afterCommit(()=>{this.runtime.emit("message_end",confirmation,dialog);this.runtime.emit("message_end",answer,dialog);});
+      return {ok:true as const,text};
     });
   }
   private pauseRsiChild(task:Task){
@@ -8367,6 +8565,12 @@ export class Employee {
     audit?: ScheduleAuditActor,
     now = Date.now(),
   ) {
+    // Ordinary DM questions still reach the model, but a model's proposed
+    // plan mutation is not an authenticated RSI control. Do this before the
+    // legacy stop pre-abort (which can interrupt a running child). Host P1
+    // and the existing owner UI/schedule endpoints are independent of this.
+    if(audit?.source==="model_chat"&&!audit.intentCorrection&&typeof a.id==="string"&&(await this.findTask(a.id))?.rsi?.kind==="plan")
+      assert(false,"需要主人在自己会话中的原始指令，直接明确暂停、恢复或停止持续委托，或使用事项控制。");
     let chatReply: { text: string; taskId: string; assistChoice?: ChoiceReceipt; noticeId?: string; question?: string } | undefined;
     let cleanupChain: { ownerId?: string; cwd?: string; remaining: Task[] } | undefined;
     const stoppedIds: string[] = [];

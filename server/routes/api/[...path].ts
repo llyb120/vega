@@ -3,6 +3,7 @@ import { matterExecutionTargets } from "../../core/matter-execution-records";
 import {readBotActiveIntents,currentIntentCorrection,ActiveIntentChanged,InvalidActiveIntentCursor} from "../../core/bot-active-intents";
 import {personalAttentionScope} from "../../core/matter-attention";
 import { HistoryCatalog,validCatalogId,validHistoryCursor, validMatterActivityCursor,validDirectoryCursor } from "../../core/historical-matters";
+import {rsiTurnDecision,RSI_NATURAL_DECISION,type RsiNaturalStoredDecision} from "../../core/rsi-natural-control";
 import {readRsiMatterGrant,hasRsiMatterEdge,bindStoppedRsiRegrant} from "../../core/rsi-matter";
 import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,matterDirectoryProgress,workspaceUpdateTabs,workspaceUpdateState,workspaceUpdateReceipt,pendingWorkspaceUpdate,presentedWorkspaceUpdateReceipt,acknowledgeWorkspaceUpdate,type WorkspaceUpdateTab} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
@@ -1761,6 +1762,14 @@ export default defineEventHandler(async (event) => {
           liveProfile.ownerId===base.ownerId&&grant===liveGrant&&JSON.stringify(liveShare)===JSON.stringify(share)&&!employee.deleting,404,"产物不可用");
         return {...result,...(updateReceipt&&{updateReceipt})};
       }
+      if(path[2]==="rsi-control-choice"&&path.length===3&&method==="POST"){
+        check(access.mine&&access.writable&&user.id===base.ownerId,403,"只有当前 BOT 归属者可以确认持续委托");
+        check(Object.keys(a).length===2&&typeof a.decision==="string"&&/^[a-f0-9]{64}$/.test(a.decision)&&typeof a.option==="string"&&/^[a-f0-9]{64}$/.test(a.option),400,"无效的持续委托选择");
+        check(profile.chatSession&&!employee.deleting&&!employee.resetting,409,"持续委托选择已失效");
+        const answer=await employee.confirmRsiNaturalControl(user.id,profile.chatSession,a.decision,a.option);
+        check(answer,409,"选择已过期或原委托已变化，请重新说明。");
+        return answer;
+      }
       if(path[2]==="rsi-control"&&path.length===3&&method==="POST"){
         check(access.mine&&access.writable&&user.id===base.ownerId,403,"只有当前 BOT 归属者可以控制持续委托");
         check(typeof a.plan==="string"&&a.plan.length<=128&&typeof a.matter==="string"&&/^mt[0-9a-f]{32}$/.test(a.matter)&&typeof a.token==="string"&&/^[a-f0-9]{64}$/.test(a.token)&&["pause","resume","stop"].includes(a.action),400,"无效的持续委托控制");
@@ -2055,7 +2064,12 @@ export default defineEventHandler(async (event) => {
           ? await employee.taskInfoMap(referencedTaskIds)
           : { taskStatus: {}, taskMeta: {} };
         const isAdmin = access.mine && user.role === "admin";
-        const rawMessages = fullExport ? history.messages : (await chatVersionIndex(store, session.id, history.messages, scoped)).map(slimMessage);
+        let rawMessages = fullExport ? history.messages : (await chatVersionIndex(store, session.id, history.messages, scoped)).map(slimMessage);
+        if(access.mine&&rawMessages.some(m=>m.rsiNaturalChoice)){
+          const decisions=await store.objectsByIds<RsiNaturalStoredDecision>(RSI_NATURAL_DECISION,rawMessages.flatMap(m=>m.rsiNaturalChoice?[m.rsiNaturalChoice.id]:[]));
+          rawMessages=rawMessages.map(m=>{const choice=m.rsiNaturalChoice,d=choice&&decisions.get(choice.id);
+            return choice&&(!d||d.owner!==user.id||d.dialog!==session.id||d.expires<Date.now()||d.selected)?{...m,rsiNaturalChoice:{...choice,resolved:true}}:m;});
+        }
         const messages = isAdmin
           ? rawMessages
           : rawMessages.map((m) => redactMessageForViewer(m, false, { ownerId: profile.ownerId, viewerId: user.id }));
@@ -2085,9 +2099,9 @@ export default defineEventHandler(async (event) => {
         const session = await botDialog(employee, user);
         let matterReply:MatterReplyBinding|undefined;
         if(a.matterReply!==undefined){
-          const ref=a.matterReply;
+          const ref=a.matterReply,typedRsi=typeof a.text==="string"&&access.mine&&rsiTurnDecision(a.text).kind!=="ordinary";
           check(access.writable&&ref&&typeof ref==="object"&&!Array.isArray(ref)&&Object.keys(ref).length===2&&Object.hasOwn(ref,"matterId")&&Object.hasOwn(ref,"anchorTaskId")&&
-            typeof a.text==="string"&&!!a.text.trim()&&!newCommand(a.text)&&!independentIntent(a.text)&&a.quoteSeq===undefined&&!a.topicTaskId&&!a.taskRefs?.length,
+            typeof a.text==="string"&&!!a.text.trim()&&!newCommand(a.text)&&(!independentIntent(a.text)||typedRsi)&&a.quoteSeq===undefined&&!a.topicTaskId&&!a.taskRefs?.length,
             400,"事项回复必须唯一指向当前事项；不能混合其他引用或独立事项。");
           // An exact client retry of the original ordinary matter direction
           // retains its original ordinary binding after it created a grant.
@@ -2095,7 +2109,13 @@ export default defineEventHandler(async (event) => {
           const previous=a.clientMessageId?await store.clientMessage(session.id,user.id,a.clientMessageId):undefined;
           const ordinaryReplay=previous?.matterReply&&!previous.matterReply.purpose&&previous.matterReply.matterId===ref.matterId&&
             previous.matterReply.anchorTaskId===ref.anchorTaskId&&previous.text===a.text;
-          if(!ordinaryReplay&&access.mine&&!a.files?.length&&!a.images?.length)
+          const naturalReplay=previous?.matterReply?.purpose==="rsi_control"&&previous.matterReply.matterId===ref.matterId&&
+            previous.matterReply.anchorTaskId===ref.anchorTaskId&&previous.text===a.text;
+          if(naturalReplay)matterReply=previous!.matterReply;
+          if(!matterReply&&!ordinaryReplay&&access.mine&&!a.files?.length&&!a.images?.length&&rsiTurnDecision(a.text).kind!=="ordinary")
+            matterReply=await employee.bindRsiNaturalControl(user.id,session.id,ref,a.text.trim());
+          if(independentIntent(a.text))check(matterReply?.purpose==="rsi_control",400,"事项回复不能混合其他独立事项。");
+          if(!matterReply&&!ordinaryReplay&&access.mine&&!a.files?.length&&!a.images?.length)
             matterReply=await employee.bindRsiCadence(user.id,session.id,ref,a.text.trim());
           matterReply ||= await bindMatterReply(store,employee.employeeId,base.ownerId,user.id,session.id,ref);
           if(!matterReply&&access.mine&&profile.rsiEnabled&&!a.files?.length&&!a.images?.length)

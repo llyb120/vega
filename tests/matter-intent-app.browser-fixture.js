@@ -134,7 +134,7 @@ async function choose(id){
   const removed=scenario==="refresh-remove-matter-slot"?fixture.removedMatter:scenario==="refresh-remove-artifact-slot"?fixture.removedArtifact:scenario==="refresh-remove-opened-slot"?fixture.removedOpened:scenario==="refresh-remove-recheck-slot"?fixture.removedRecheck:null;
   const unreadSample=scenario==="workspace-unread-readonly"?"readonly":scenario==="workspace-unread-matter"?"matter"+innerWidth:String(innerWidth);
   const attentionSample=scenario==="matter-attention-session-race"?"session":scenario==="matter-attention-member"?"member":scenario==="matter-attention-readonly"?"readonly":String(innerWidth);
-  const selectedBot=scenario==="intention-correction"?fixture.correctionBot:scenario==="compact-progress-rsi"?fixture.rsiBot:(scenario.startsWith("compact-progress")||scenario==="record-multiple")?fixture.compactBot:scenario.startsWith("matter-attention")?fixture.attentionBots[attentionSample].bot:scenario.startsWith("workspace-unread")?fixture.unreadBots[unreadSample]:scenario.startsWith("desktop-side-panel")?fixture.sideBot:scenario.startsWith("active-order")?fixture.activeOrderBot:removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi-cadence-active")?fixture.nativeCadenceBots[innerWidth===1280?1280:390].id:scenario.startsWith("rsi-native-regrant")?fixture.nativeRenewBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
+  const selectedBot=scenario==="rsi-natural-control"?fixture.naturalControlBots[innerWidth===1280?1280:390].id:scenario==="intention-correction"?fixture.correctionBot:scenario==="compact-progress-rsi"?fixture.rsiBot:(scenario.startsWith("compact-progress")||scenario==="record-multiple")?fixture.compactBot:scenario.startsWith("matter-attention")?fixture.attentionBots[attentionSample].bot:scenario.startsWith("workspace-unread")?fixture.unreadBots[unreadSample]:scenario.startsWith("desktop-side-panel")?fixture.sideBot:scenario.startsWith("active-order")?fixture.activeOrderBot:removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi-cadence-active")?fixture.nativeCadenceBots[innerWidth===1280?1280:390].id:scenario.startsWith("rsi-native-regrant")?fixture.nativeRenewBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
   const coldAnchor=scenario==="nav-cold"?fixture.responsiveB:scenario==="nav-cold-readonly"?fixture.dotRoot:"";
   const directoryURL="/employees/"+encodeURIComponent(selectedBot)+"/intent";
   history.replaceState(null,"",(isIntent?"/employees/"+encodeURIComponent(selectedBot)+"/intentions":scenario==="artifacts"||scenario.startsWith("artifact-")||scenario.includes("refresh-artifact")||scenario==="refresh-paged-artifact"||scenario==="refresh-remove-artifact-slot"?"/employees/"+encodeURIComponent(selectedBot)+"/artifacts":directoryURL)+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
@@ -187,7 +187,7 @@ async function choose(id){
      await new Promise(resolve=>unreadStateReleases.push(resolve));
     }
    }
-   if(["dot-reply","responsive-reply","rsi-cadence-active"].includes(scenario)&&method==="POST"&&u.pathname.endsWith("/messages")){receipt.body=JSON.parse(init.body);if(scenario==="dot-reply"&&requests.filter(r=>r.body?.matterReply).length===1)throw Error("synthetic lost acknowledgement");}
+   if(["dot-reply","responsive-reply","rsi-cadence-active","rsi-natural-control"].includes(scenario)&&method==="POST"&&u.pathname.endsWith("/messages")){receipt.body=JSON.parse(init.body);if(scenario==="dot-reply"&&requests.filter(r=>r.body?.matterReply).length===1)throw Error("synthetic lost acknowledgement");}
    return response;
   };
   window.__matterFixtureStage="mount App";
@@ -1297,6 +1297,39 @@ async function choose(id){
       await wait(()=>contents().includes("已发送"),"successful idempotent reply not acknowledged");
       const posts=requests.filter(r=>r.body?.matterReply);check(posts.length===2&&posts[0].body.clientMessageId===posts[1].body.clientMessageId&&posts.every(r=>r.body.matterReply.matterId===fixture.dotMatter&&r.body.matterReply.anchorTaskId===fixture.dotRoot),"wrong scope or duplicate ID");
     }
+    result.textContent="PASS";return;
+  }
+  if(scenario==="rsi-natural-control"){
+    const target=fixture.naturalControlBots[innerWidth===1280?1280:390];
+    await wait(()=>entries().some(e=>e.dataset.matterId===target.matter),"current native owner matter");
+    await choose(target.matter);
+    const input=await wait(()=>panel().querySelector('[aria-label="回复此事项"]'),"original matter reply");
+    input.value="暂停这个事项的持续改进";input.dispatchEvent(new Event("input",{bubbles:true}));await nextTick();
+    panel().querySelector('[aria-label="发送事项回复"]').click();
+    await wait(()=>panel()?.innerText.includes("已暂停"),"natural pause reaches same real matter");
+    check(requests.some(r=>r.path.endsWith("/messages")&&r.body?.matterReply?.anchorTaskId===target.first&&r.body?.text==="暂停这个事项的持续改进"),"missing genuine selected matter input");
+    navTab("对话").click();
+    const say=async(text,expected)=>{
+      const composer=await wait(()=>document.querySelector(".chat-composer textarea"),"original private chat");
+      composer.value=text;composer.dispatchEvent(new Event("input",{bubbles:true}));await nextTick();
+      const send=await wait(()=>document.querySelector(".chat-composer .send:not(:disabled)"),"send natural command");
+      send.click();
+      await wait(()=>document.body.innerText.includes(expected),"host native answer "+expected);
+    };
+    await say("恢复原委托","已恢复持续委托");
+    await say("如果明天没有内容，停止持续跟进","没有调整持续委托");
+    await say("暂停持续改进","请确认要暂停");
+    const response=await nativeFetch("/api/employees/"+encodeURIComponent(target.id)+"/chat?limit=20");
+    const source=(await response.json()).messages.findLast(m=>m.rsiNaturalChoice);
+    const realUser=(await login.clone().json()).user;
+    check(source?.rsiNaturalChoice?.owner===realUser.id,"host choice metadata not bound to current viewer: "+JSON.stringify({choice:source?.rsiNaturalChoice,viewer:realUser.id}));
+    const group=await wait(()=>document.querySelector('[aria-label="选择要调整的持续委托"]'),"host exact choice card metadata "+JSON.stringify({choice:source.rsiNaturalChoice.id,owner:source.rsiNaturalChoice.owner}));
+    const options=[...group.querySelectorAll("button")];check(options.length===3,"both grants and cancel must be present");
+    const option=options.find(el=>el.innerText.includes("持续检查运行日志"));check(option&&!option.disabled,"the concrete second grant is selectable");
+    check(group.getBoundingClientRect().right<=innerWidth+1,"selection card overflows");
+    option.click();
+    await wait(()=>document.body.innerText.includes("该选择已处理或失效"),"one-time choice consumes correctly");
+    check(requests.filter(r=>r.path.endsWith("/rsi-control-choice")&&r.method==="POST").length===1,"actual exact confirmation not sent once");
     result.textContent="PASS";return;
   }
   if(scenario==="rsi-cadence-active-readonly"){

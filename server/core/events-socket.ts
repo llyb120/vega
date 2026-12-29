@@ -49,7 +49,7 @@ function liveRow(raw: Obj) {
     || m.calls?.length || m.tasks?.length || m.taskRefs?.length || m.images?.length || m.files?.length
     || m.quote || m.stepOutput || m.delivery || m.progress || m.notice || m.error || m.runtime
     || m.privateResultRef || m.topicTaskId || m.displayText || m.newTask || m.group
-    || m.deliveryVersion || m.deliveryVersionHistory?.length || m.updatedAt) return;
+    || m.deliveryVersion || m.deliveryVersionHistory?.length || m.rsiNaturalChoice || m.updatedAt) return;
   const { seq, at, role, text, clientMessageId, actorId, replyToSeq } = m;
   const author = m.author && { kind: m.author.kind, id: m.author.id, name: m.author.name };
   const bubbleParts = !group && role === "assistant" && Array.isArray(m.bubbleParts) &&

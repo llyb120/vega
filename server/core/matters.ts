@@ -14,7 +14,7 @@ export type MatterScope = {
 export type MatterRecord = {id:string;scope:MatterScope;rootTaskId:string;anchorTaskId?:string;createdAt?:number;title:string};
 export type MatterReplyRef={matterId:string;anchorTaskId:string};
 /** A renewal is deliberately not an ordinary task-reply capability. */
-export type MatterReplyBinding=MatterReplyRef&{proof:string;purpose?:"rsi_regrant"|"rsi_cadence"};
+export type MatterReplyBinding=MatterReplyRef&{proof:string;purpose?:"rsi_regrant"|"rsi_cadence"|"rsi_control"};
 export type MatterContext = {session:string;seq:number;attachTaskId?:string;reply?:MatterReplyBinding};
 export type MatterMember = {taskId:string;scopeKey:string;binding?:string};
 export const LEGACY_MATTER_EDGE="matter-legacy-source";
