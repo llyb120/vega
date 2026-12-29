@@ -1,5 +1,6 @@
 <script setup vapor>
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,shallowRef,watch} from "vue";
+import MatterActivity from "./MatterActivity.vue";
 import MatterExecutionRecords from "./MatterExecutionRecords.vue";
 import TaskSearchModal from "./TaskSearchModal.vue";
 import Icon from "./Icon.vue";
@@ -16,11 +17,12 @@ const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTas
 const emit=defineEmits(["open-task","inspect-session","select-anchor","navigate-anchor","open-artifacts","invalid-anchor","close","open-chat","seen-update"]);
 const recordSearch=ref(false), recordOrigin=shallowRef(null);
 let recordScroll=0,recordOpener;
-function showExecutions(event){
+function showExecutions(event,task){
  const c=choice.value;if(!c||!props.active)return;
  rememberPosition();recordScroll=detailScroll.value?.scrollTop||0;recordOpener=event?.currentTarget;
- recordOrigin.value={id:c.id,anchor:c.anchor,bot:props.employeeId};
+ recordOrigin.value={id:c.id,anchor:c.anchor,bot:props.employeeId,task};
 }
+function openActivity(task){showExecutions({currentTarget:document.activeElement},task);}
 function closeExecutions(){
  recordOrigin.value=null;
  nextTick(()=>{if(detailScroll.value)detailScroll.value.scrollTop=recordScroll;recordOpener?.focus?.({preventScroll:true});});
@@ -411,6 +413,7 @@ watch(()=>props.routeAnchor,(anchor,prior)=>{
  }
 });
 const membership=computed(()=>JSON.stringify((props.tasks||[]).map(t=>[t.id,t.matterId,t.status,t.tag,t.revision,t.requirementHistory?.at(-1)?.version,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.attentionSeq])));
+const activitySignature=computed(()=>JSON.stringify((props.tasks||[]).filter(t=>t.matterId===selected.value||!t.matterId).map(t=>[t.id,t.status,t.finishedAt,t.progress?.at(-1)?.at])));
 const signature=computed(()=>JSON.stringify((props.tasks||[]).filter(t=>t.matterId===selected.value||!t.matterId).map(t=>
  [t.id,t.status,t.revision,t.requirementHistory?.at(-1)?.at,t.requirementHistory?.at(-1)?.version,t.requirementAlignment,!!t.supplementPending,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.deliveryVersions?.at(-1)?.ownerOnly,t.attentionSeq])));
 watch(()=>props.employeeId,()=>{directoryPresentation=undefined;++directoryGeneration;directoryAbort?.abort();invalidate();clear();selected.value="";directory.value=[];directoryCursor.value="";resumeAnchor="";mobileDetail.value=!!props.preferredTaskId;drafts.value={};detailPositions.clear();directoryPosition=0;if(props.active)void list();},{immediate:true});
@@ -442,7 +445,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 </script>
 <template>
  <section ref="workspaceRoot" class="matter-workspace" :data-wide="!compact" :data-side-panel="sidePanel" :aria-busy="busy||passiveBusy" aria-label="事项">
-  <MatterExecutionRecords v-if="recordOrigin&&active&&recordOrigin.id===selected&&recordOrigin.bot===employeeId" :key="recordOrigin.anchor" :api="api" :employee="employeeId" :matter="recordOrigin.id" :anchor="recordOrigin.anchor" :admin="admin" :catalog-revision="liveRevision" :revision="(liveRevision||0)+(recordRevision||0)" @inspect="emit('inspect-session',$event)" @back="closeExecutions"/>
+  <MatterExecutionRecords v-if="recordOrigin&&active&&recordOrigin.id===selected&&recordOrigin.bot===employeeId" :key="recordOrigin.anchor" :api="api" :employee="employeeId" :matter="recordOrigin.id" :anchor="recordOrigin.anchor" :task="recordOrigin.task" :admin="admin" :catalog-revision="liveRevision" :revision="(liveRevision||0)+(recordRevision||0)" @inspect="emit('inspect-session',$event)" @back="closeExecutions"/>
   <div v-show="!recordOrigin" class="matter-grid" :class="{'detail-visible':mobileDetail&&choice}">
    <aside ref="directoryScroll" @scroll.passive="rememberDirectoryScroll" class="matter-directory" aria-label="事项列表">
     <header class="directory-heading">
@@ -511,6 +514,8 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
       </section>
       <template v-else-if="loaded">
        <h3 class="timeline-heading">进展</h3>
+       <MatterActivity :key="choice.id" :api="api" :employee="employeeId" :matter="choice.id" :anchor="choice.anchor" :cards="cards" :revision="String(liveRevision||0)+':'+signature+':'+activitySignature" @open="openActivity"/>
+       <h3 v-if="cards.length||cursor" class="timeline-heading publication-heading">产物与事项动态</h3>
        <button v-if="cursor" :disabled="busy" class="ghost earlier" @click="load(true)">更早的进展</button>
        <ol aria-label="事项时间线" class="feed">
         <li v-if="!cursor&&choice.createdAt>0" class="start-row"><span class="milestone-dot done"><Icon name="check" :size="15"/></span><div class="milestone-content"><h3>{{choice.historical?'原记录建立':'事项开始'}}</h3><time :title="shortTime(choice.createdAt)">{{relative(choice.createdAt)}}</time></div></li>
@@ -590,6 +595,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .matter-heading h2{flex:0 0 100%;font-size:18px;line-height:1.35;font-weight:550;margin:0;white-space:normal;overflow-wrap:anywhere;min-width:0}
 .matter-heading h2:focus{outline:none}
 .headline-summary{font-size:13px;line-height:1.45;color:var(--muted);text-align:left;margin:6px 0 2px;overflow-wrap:anywhere}.matter-status{color:var(--muted);font-size:12px;display:inline-flex;align-items:center;gap:5px}.matter-status[data-state=working]{color:var(--accent-text)}.matter-status[data-state=waiting]{color:var(--warn,#a16d18)}
+.timeline-heading.publication-heading{margin-top:18px;color:var(--text-2)}
 .timeline-heading{font-size:16px;font-weight:650;line-height:1.4;margin:14px 0 10px}
 .feed{list-style:none;padding:0;margin:0;display:grid;gap:0;position:relative;min-width:0}
 .feed li{position:relative;display:grid;grid-template-columns:20px minmax(0,1fr);column-gap:9px;min-width:0;padding:0 0 14px;background:none;border:0;border-radius:0}

@@ -57,3 +57,25 @@ test("directory state follows proven active descendants beyond the old partial a
  await s.transaction(async()=>{for(let n=0;n<128;n++)await save(row("new-"+n,10+n,"queued"),true);});
  assert.equal((await read().list(undefined,undefined,root.id)).focused?.activity,"queued");
 });
+
+
+test("execution activity uses global active-first time keysets, actual membership, and bounded reader notes",async t=>{
+ const dir=await mkdtemp(join(tmpdir(),"matter-activity-order-")),store=await Store.open(join(dir,"test.db"));
+ t.after(async()=>{await store.close();await rm(dir,{recursive:true,force:true});});
+ const scope={employee:"activity-employee",owner:"owner",user:"owner",mine:true};
+ const common={employeeId:scope.employee,creatorId:scope.owner,status:"done",title:"Activity task",owner:{token:""},chainId:"activity-chain"};
+ const put=async(record:any)=>store.putEmployeeTask(scope.employee,record.id,record.status==="running",record.createdAt,JSON.stringify(record));
+ const root={...common,id:"activity-root",createdAt:1000,finishedAt:1010,chainSeq:1,summary:"UNPUBLISHED_OWNER_SUMMARY",result:"UNPUBLISHED_RAW_RESULT",completion:"UNPUBLISHED_COMPLETION",deliveryVersions:[{ownerOnly:"owner",status:"final",id:"unpublished-draft"}]};await put(root);
+ for(let i=2;i<=35;i++)await put({...common,id:"activity-"+i,createdAt:1000+i,finishedAt:2000+(35-i),chainSeq:i,edgeKind:"follow_up",parentId:root.id,origin:root.id});
+ await put({...common,id:"activity-running",status:"running",createdAt:1001,progress:[{at:1002,text:"OWNER_PROGRESS_".repeat(100)}],chainSeq:36,edgeKind:"follow_up",parentId:root.id,origin:root.id});
+ await put({...common,id:"activity-unrelated",creatorId:"other",createdAt:9999,finishedAt:9999,chainSeq:37,edgeKind:"follow_up",parentId:root.id,origin:root.id});
+ await put({...common,id:"activity-draft",status:"running",createdAt:1900,progress:[{at:1901,text:"PRIVATE_DRAFT"}],deliveryVersions:[{ownerOnly:"other"}],chainSeq:38,edgeKind:"follow_up",parentId:root.id,origin:root.id});
+ let before:string|undefined,all:any[]=[];
+ do{
+  const page=await new HistoryCatalog(store,scope).activity(root.id,before);assert(page);all.push(...page.records);before=page.before;
+ }while(before);
+ assert.equal(all.length,37);assert.deepEqual(all.slice(0,3).map(x=>x.task),["activity-draft","activity-running","activity-2"]);
+ assert.equal(all[0].note,undefined);assert.equal(all[1].note.length,260);assert(all.filter(x=>x.status==="done").every(x=>x.note===undefined&&x.noteKind===undefined));assert(!JSON.stringify(all).includes("UNPUBLISHED_"));assert.equal(all.some(x=>x.task==="activity-unrelated"),false);assert.equal(new Set(all.map(x=>x.task)).size,all.length);
+ const member=await new HistoryCatalog(store,{...scope,user:"member",mine:false}).activity(root.id);assert(member);assert(member.records.every(x=>x.note===undefined));
+ assert.equal((await new HistoryCatalog(store,scope).activity(root.id,undefined,"activity-unrelated"))?.records.length,0);
+});

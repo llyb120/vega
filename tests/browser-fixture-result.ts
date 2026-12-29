@@ -12,7 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
  */
 export async function browserFixtureResult(
   browser: string, url: string, profile: string,
-  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string; touch?: boolean; screenshotPath?: string; allowPopups?: boolean; reducedMotion?: boolean; allowFixtureEscape?: boolean; allowFixtureTab?: boolean; allowFixtureKey?: boolean } = {},
+  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string; touch?: boolean; screenshotPath?: string; allowPopups?: boolean; reducedMotion?: boolean; allowFixtureEscape?: boolean; allowFixtureTab?: boolean; allowFixtureKey?: boolean; matterDiagnostics?: boolean } = {},
 ): Promise<string> {
   const address = new URL(url);
   if (address.protocol !== "http:" || address.hostname !== "127.0.0.1")
@@ -29,6 +29,7 @@ export async function browserFixtureResult(
   ], { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"], windowsHide: true });
   const input = child.stdio[3] as Writable, output = child.stdio[4] as Readable;
   let stderr = "", buffer = "", seq = 0, closed: Error | undefined;
+  let lastMethod = "spawn", lastSnapshot = "no fixture snapshot";
   const pending = new Map<number, { resolve: (value: any) => void; reject: (reason: Error) => void }>();
   const fail = (error: Error) => {
     closed ??= error;
@@ -64,6 +65,7 @@ export async function browserFixtureResult(
     }
   });
   function call(method: string, params: object = {}, sessionId?: string): Promise<any> {
+    lastMethod = method;
     if (closed) return Promise.reject(closed);
     return new Promise((resolve, reject) => {
       const remaining = deadline - Date.now();
@@ -87,12 +89,19 @@ export async function browserFixtureResult(
     const pressedTabs=new Set<string>();
     const navigation = await call("Page.navigate", { url }, sessionId);
     if (navigation.errorText) throw Error(navigation.errorText);
+    if (opts.allowPopups && opts.matterDiagnostics) await call("Page.bringToFront", {}, sessionId);
     while (Date.now() < deadline) {
       try {
         const evaluation = await call("Runtime.evaluate", {
-          expression: "document.getElementById('result')?.textContent", returnByValue: true,
+          // Only the synthetic matter fixture opts in. Record a bounded
+          // snapshot of phase/route/counters, never credentials, bodies or query text.
+          expression: opts.matterDiagnostics
+            ? "(()=>({result:document.getElementById('result')?.textContent,trace:{route:location.pathname.slice(0,160),ready:document.readyState,visibility:document.visibilityState,hasResult:!!document.getElementById('result'),stage:String(window.__matterFixtureStage||'').slice(0,160),error:String(window.__matterFixtureError||'').slice(0,80),requests:window.__matterFixtureDiagnostic?.()}}))()"
+            : "document.getElementById('result')?.textContent", returnByValue: true,
         }, sessionId);
-        const result = evaluation.result?.value;
+        const value = evaluation.result?.value;
+        if (opts.matterDiagnostics) lastSnapshot = JSON.stringify(value?.trace ?? {evaluation: evaluation.exceptionDetails?.text ?? "no value"}).slice(0, 1200);
+        const result = opts.matterDiagnostics ? value?.result : value;
         if (opts.allowFixtureEscape && result === "press-escape") {
           if (!pressedEscape) {
             pressedEscape=true;
@@ -108,6 +117,12 @@ export async function browserFixtureResult(
             const keys:Record<string,number>={ArrowLeft:37,ArrowRight:39,Home:36,End:35};
             for(const type of ["rawKeyDown","keyUp"])await call("Input.dispatchKeyEvent",{type,key,code,windowsVirtualKeyCode:keys[key]},sessionId);
           }
+        } else if(opts.allowPopups&&opts.matterDiagnostics&&typeof result==="string"&&/^foreground-after-preview:[1-9]\d*$/.test(result)){
+          // Restore focus to the actual opener, not an artificial timer or
+          // a fabricated visibility state. The fixture observes visibility
+          // and continues only after the real popup has been verified/closed.
+          await call("Page.bringToFront",{},sessionId);
+          await call("Runtime.evaluate",{expression:"(()=>{const r=document.getElementById('result');if(r?.textContent==="+JSON.stringify(result)+")r.textContent='pending';})()"},sessionId);
         } else if (typeof result === "string" && result.trim() && result !== "pending") {
           // The report fixture requests a passing screenshot; the toolbar also
           // records the failing baseline for visual comparison. Keep both.
@@ -127,6 +142,10 @@ export async function browserFixtureResult(
       await sleep(50);
     }
     throw Error("Browser fixture did not complete within the real-time deadline: " + stderr);
+  } catch (error) {
+    if (opts.matterDiagnostics)
+      throw new Error((error instanceof Error ? error.message : String(error)) + "\nMatter fixture diagnostic: " + JSON.stringify({lastMethod,lastSnapshot}), {cause:error});
+    throw error;
   } finally {
     if (child.exitCode === null && child.signalCode === null && child.pid) {
       child.kill("SIGTERM");

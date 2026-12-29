@@ -1,7 +1,7 @@
 import { matterExecutionTargets } from "../../core/matter-execution-records";
 import {readBotActiveIntents,ActiveIntentChanged,InvalidActiveIntentCursor} from "../../core/bot-active-intents";
 import {personalAttentionScope} from "../../core/matter-attention";
-import { HistoryCatalog,validCatalogId,validHistoryCursor,validDirectoryCursor } from "../../core/historical-matters";
+import { HistoryCatalog,validCatalogId,validHistoryCursor, validMatterActivityCursor,validDirectoryCursor } from "../../core/historical-matters";
 import {readRsiMatterGrant,hasRsiMatterEdge,bindStoppedRsiRegrant} from "../../core/rsi-matter";
 import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,matterDirectoryProgress,workspaceUpdateTabs,workspaceUpdateState,workspaceUpdateReceipt,pendingWorkspaceUpdate,presentedWorkspaceUpdateReceipt,acknowledgeWorkspaceUpdate,type WorkspaceUpdateTab} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
@@ -1639,11 +1639,13 @@ export default defineEventHandler(async (event) => {
       if(path[2]==="matters"&&path.length===3&&method==="GET"&&query.has("view")){
         setHeader(event,"Cache-Control","no-store");
         const mode=query.get("view"),before=query.get("before")??undefined,focus=query.get("focus")??undefined,anchor=query.get("anchor")??undefined,from=query.get("from")??undefined;
-        check((mode==="directory"||mode==="records")&&[...query.keys()].every(k=>["view","before",...(mode==="directory"?["focus","from"]:["anchor","lane"])].includes(k)&&query.getAll(k).length===1)&&
-          (before===undefined||(mode==="directory"?validDirectoryCursor(before):validHistoryCursor(before)))&&(focus===undefined||validCatalogId(focus))&&(from===undefined||!focus&&!!from&&from.length<=256)&&
-          (mode!=="records"||!!anchor&&anchor.length<=256&&(!query.has("lane")||["outcomes","intents","executions"].includes(query.get("lane")!))),400,"Invalid matter history request");
+        check((mode==="directory"||mode==="records")&&[...query.keys()].every(k=>["view","before",...(mode==="directory"?["focus","from"]:["anchor","lane","task"])].includes(k)&&query.getAll(k).length===1)&&
+          (before===undefined||(mode==="directory"?validDirectoryCursor(before):query.get("lane")==="activity"?validMatterActivityCursor(before):validHistoryCursor(before)))&&(focus===undefined||validCatalogId(focus))&&(from===undefined||!focus&&!!from&&from.length<=256)&&
+          (mode!=="records"||!!anchor&&anchor.length<=256&&(!query.has("lane")||["outcomes","intents","executions","activity"].includes(query.get("lane")!))&&(!query.has("task")||query.get("lane")==="executions"&&!before&&!!query.get("task")&&query.get("task")!.length<=256)),400,"Invalid matter history request");
+        const activityLane=mode==="records"&&query.get("lane")==="activity";
         const executionLane=mode==="records"&&query.get("lane")==="executions";
-        const attentionEpoch=(mode==="directory"||executionLane)&&!access.mine?await store.object<string>("bot-history-grant",employee.employeeId+":"+user.id):undefined;
+        const recordScope=activityLane||executionLane;
+        const attentionEpoch=(mode==="directory"||recordScope)&&!access.mine?await store.object<string>("bot-history-grant",employee.employeeId+":"+user.id):undefined;
         const attention=mode==="directory"?personalAttentionScope(employee.employeeId,base.ownerId,user.id,access.mine,user.role,access.writable,attentionEpoch,access.member?.access):undefined;
         const view={employee:employee.employeeId,owner:base.ownerId,user:user.id,mine:access.mine,share,alignment:alignmentEnabled(profile),attention};
         const h=new HistoryCatalog(store,view);
@@ -1656,6 +1658,13 @@ export default defineEventHandler(async (event) => {
           const progress=await matterDirectoryProgress(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:view.alignment,share,grant:directoryGrant},initialDialog,items);
           return items.map(item=>({...item,...progress.get(item.id)}));
         }):await store.transaction(async()=>{
+          if(activityLane||executionLane&&query.has("task")){
+            const page=await h.activity(anchor!,before,query.get("task")||undefined);if(!page)return;
+            const targets=await matterExecutionTargets(store,auth,user,employee.employeeId,page.records);
+            if(executionLane)return {...page,records:targets};
+            const count=new Map<string,number>();for(const target of targets)count.set(target.task,(count.get(target.task)||0)+1);
+            return {...page,records:page.records.map(record=>({...record,recordCount:count.get(record.task)||0}))};
+          }
           const page=await h.records(anchor!,before,query.get("lane")==="intents",query.get("lane")!=="executions");
           if(!page||query.get("lane")!=="executions")return page;
           return {...page,records:await matterExecutionTargets(store,auth,user,employee.employeeId,page.records)};
@@ -1669,9 +1678,9 @@ export default defineEventHandler(async (event) => {
         const grant=(s:typeof share)=>JSON.stringify([s?.sources,s?.members.find(m=>m.userId===user.id)]);
         const liveDialog=live?.mine?p.chatSession:liveShare?.members.find(m=>m.userId===user.id)?.session;
         const liveDirectoryGrant=mode==="directory"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,liveDialog):undefined;
-        const liveAttentionEpoch=(mode==="directory"||executionLane)&&!live?.mine?await store.object<string>("bot-history-grant",employee.employeeId+":"+user.id):undefined;
+        const liveAttentionEpoch=(mode==="directory"||recordScope)&&!live?.mine?await store.object<string>("bot-history-grant",employee.employeeId+":"+user.id):undefined;
         check(result&&!employee.deleting&&!liveUser?.disabled&&p.ownerId===base.ownerId&&live?.visible&&live.mine===access.mine&&
-          (!executionLane||liveUser?.role===user.role&&attentionEpoch===liveAttentionEpoch)&&live.writable===access.writable&&grant(liveShare)===grant(share)&&alignmentEnabled(p)===view.alignment&&directoryGrant===liveDirectoryGrant&&initialDialog===liveDialog&&
+          (!recordScope||liveUser?.role===user.role&&attentionEpoch===liveAttentionEpoch)&&live.writable===access.writable&&grant(liveShare)===grant(share)&&alignmentEnabled(p)===view.alignment&&directoryGrant===liveDirectoryGrant&&initialDialog===liveDialog&&
           (!attention||attention.id===personalAttentionScope(employee.employeeId,base.ownerId,user.id,live.mine,liveUser!.role,live.writable,liveAttentionEpoch,live.member?.access).id),404,"事项不可用");
         return {...result,...(updateReceipt&&{updateReceipt})};
       }
