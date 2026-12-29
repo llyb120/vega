@@ -1,3 +1,4 @@
+import {rsiScopeTurn} from "./rsi-scope";
 import { ProviderRawJournal } from "./provider-raw-journal";
 import {currentMatterReply} from "./matters";
 import {OPEN as OPEN_DM_ROUTE,INTAKE as DM_ROUTE_INTAKE,InvalidDmRouteGroup,candidateBatch,captureRoute,checkRoute,closeRoute,routeForRecovery,acceptRouteIntake,pendingRouteClientInput,consumeRouteIntake,canResumeRouteIntake,type RouteIntake,type RouteIntakeQueue} from "./dm-route-manifest";
@@ -3677,7 +3678,7 @@ export class Engine {
             if (worker && !session.taskId && !session.groupId && latestChat?.seq && latestChat.seq !== dmTurnUserSeq) {
               dmTurnUserSeq = latestChat.seq;
               dmCadenceCandidate=!!rsiCadenceChange(latestChat.text||"");
-              dmRsiControlCandidate=rsiTurnDecision(latestChat.text||"").kind!=="ordinary";
+              dmRsiControlCandidate=!!rsiScopeTurn(latestChat.text||"")||rsiTurnDecision(latestChat.text||"").kind!=="ordinary";
               dmQuoteDecision=dmHumanSeq===latestChat.seq
                 ?await resolveQuoteDecision(this.store,session!,await this.store.message(key,latestChat.seq)):undefined;
               dmReactionKey = dmActor && dmHumanSeq === latestChat.seq && latestChat.actorId === dmActor &&

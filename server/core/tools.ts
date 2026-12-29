@@ -1,3 +1,4 @@
+import {rsiScopeTurn} from "./rsi-scope";
 import {bindMatterReply,currentMatterReply,type MatterReplyBinding} from "./matters";
 import {enterRoute,checkRoute,type RouteBinding} from "./dm-route-manifest";
 import {tabScope,type RuntimeTabKey,type TabWaitLifecycle,type RuntimeTabAdmission} from "./server-tab-pool";
@@ -3259,6 +3260,21 @@ export class Tools {
     const source=await latestUserInput(this.engine.store,this.session.id,!!await retiredContext(this.engine.store,this.session.id));
     if(!this.session.employeeId||!this.session.ownerId||this.session.groupId||this.session.taskId||this.session.phaseRole||this.session.relayComputer||this.session.readOnly||
       !source||source.seq!==seq||source.role!=="user")return;
+    if(rsiScopeTurn(source.text||"")){
+      const scopeTurn=rsiScopeTurn(source.text||"");
+      if(this.session.botUserId||source.actorId!==this.session.ownerId)return scopeTurn==="continue"?undefined:{text:"只有 BOT 归属者能在自己的私聊里开启持续委托，本次未变更。"};
+      const employee=await this.engine.employeeFor(this.session),owner=this.session.ownerId;
+      const expected=await employee.previewScopeTurn(owner,this.session.id,source);
+      if(scopeTurn==="continue"&&!expected.matched)return;
+      if(scopeTurn==="why")return {text:expected.text};
+      if(expected.proposal){
+        const text=expected.proposal.origin.context.scopeText;
+        this.refuseSecrets("employee_task_create",{text},{text});
+        for(const guard of [this.engine.redactors.get(this.session.id),await this.sessionVaultRedactor(true)])
+          assert(!guard||guard.text(text)===text,"不能把凭据当成持续委托的范围");
+      }
+      return employee.acceptScopeTurn(owner,this.session.id,source,expected);
+    }
     const parsed=rsiTurnDecision(source.text||"");
     if(parsed.kind==="ordinary")return;
     if(this.session.botUserId||source.actorId!==this.session.ownerId)return parsed.kind==="control"&&parsed.bare?undefined:{text:"只有 BOT 归属者可以调整持续委托。本次没有变更。"};
@@ -3392,7 +3408,7 @@ export class Tools {
       return { value };
     }
     const mutatesDestination=tool==="employee_task_manage" || tool==="employee_task_create";
-    if(source&&directRequest&&contextualRsiCadence(source.text||"")&&((a.action==="add"&&!a.continuous)||a.action==="resume"))
+    if(source&&directRequest&&(contextualRsiCadence(source.text||"")||["ensure","why"].includes(rsiScopeTurn(source.text||"")||""))&&((a.action==="add"&&!a.continuous)||a.action==="resume"))
       assert(false,"本次明确要求持续跟进，不能改成一次性任务或重放旧任务。若无法确认原事项，请先询问范围。");
     if(directRequest&&(source.matterReply||source.taskRefs?.length===1&&source.taskRefs[0].intent==="follow_up"&&source.taskRefs[0].id===a.parentTaskId)&&
       tool==="employee_task_create"&&a.action==="add"&&a.kind==="todo"&&!a.continuous&&!rsiDirection(source.text||""))

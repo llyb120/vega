@@ -1,4 +1,5 @@
 import {createHash} from "node:crypto";
+import type {ScopeProposal} from "./rsi-scope";
 import type {Message} from "./store";
 
 /** This classifier recognizes only complete owner-control utterances. Terms
@@ -56,7 +57,7 @@ export type RsiNaturalOption={token:string;label:string};
 export type RsiNaturalChoice={id:string;owner:string;options:RsiNaturalOption[];resolved?:true};
 export type RsiNaturalPreview={source:string;action:RsiNaturalAction;kind:"control"|"clarify"|"reject";targets:RsiNaturalTarget[]};
 export type RsiNaturalReceipt={source:string;action:RsiNaturalAction;planId?:string;decisionId?:string;text:string;acted?:true;choice?:RsiNaturalChoice};
-export type RsiNaturalStoredDecision={owner:string;dialog:string;seq:number;source:string;action:RsiNaturalAction;expires:number;
+export type RsiNaturalStoredDecision={owner:string;dialog:string;seq:number;source:string;action:RsiNaturalAction|"scope";scope?:ScopeProposal;expires:number;
  options:(RsiNaturalOption&{target?:RsiNaturalTarget})[];selected?:{token:string;text:string;planId?:string}};
 export const RSI_NATURAL_TURN="rsi-natural-control-turn",RSI_NATURAL_DECISION="rsi-natural-control-decision";
 export function rsiNaturalDigest(value:unknown){return createHash("sha256").update(JSON.stringify(value)).digest("hex");}

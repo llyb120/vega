@@ -19,7 +19,7 @@ const source=(t:Task)=>t.rsi?.source;
 const authority=(plan:Task)=>createHash("sha256").update(JSON.stringify([source(plan),plan.text,plan.chatSource?.session??null,plan.chatSource?.seq??null])).digest("hex");
 function matchesOrigin(g:RsiMatterGrant,t:Task){
  const a=g.handoff,b=t.rsi?.handoff;
- return !a&&!b||!!a&&!!b&&a.anchorTaskId===b.anchorTaskId&&a.matterId===b.matterId&&a.proof===b.proof&&a.session===b.session&&a.sourceSeq===b.sourceSeq&&a.purpose===b.purpose&&a.context?.scopeText===b.context?.scopeText&&a.context?.intervalMinutes===b.context?.intervalMinutes;
+ return !a&&!b||!!a&&!!b&&a.anchorTaskId===b.anchorTaskId&&a.matterId===b.matterId&&a.proof===b.proof&&a.session===b.session&&a.sourceSeq===b.sourceSeq&&a.purpose===b.purpose&&a.context?.scopeText===b.context?.scopeText&&a.context?.scopeMode===b.context?.scopeMode&&a.context?.intervalMinutes===b.context?.intervalMinutes;
 }
 const owned=(employee:string,owner:string,t:Task)=>!!owner&&t.employeeId===employee&&t.creatorId===owner&&t.owner?.token===owner&&!t.group&&t.execution?.ownerId===owner;
 export function validRsiGrant(g:RsiMatterGrant|undefined,record:MatterRecord|undefined,m:MatterMember|undefined,t:Task,employee:string,owner:string) {
