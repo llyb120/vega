@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isTaskControlEcho, type Store, type Message, type Session } from "./store";
 import { archivePath, visibleArchiveRow } from "./message-archive";
-import { modelHistoryRows, RETIRED_TASK_HISTORY, retiredContext } from "./retired-task-history";
+import { modelHistoryRows, RETIRED_SESSION_CONTEXT, RETIRED_TASK_HISTORY, retiredContext } from "./retired-task-history";
 import { checkpointRows, type DeliveryCheckpoint } from "./delivery-checkpoint";
 import { assert, clip, type Obj } from "./util";
 import { dynamicAnchor } from "./prompt";
@@ -357,8 +357,23 @@ export class Context {
   scene?: string;
   get dynamicKey() { return this.historyGeneration ? this.session + ":" + this.historyGeneration : this.session; }
   async state(): Promise<State> {
-    const cut = await retiredContext(this.store, this.session);
-    const state = await this.store.object<State>("context-state", this.session);
+    // Both exact rows describe the same session at one read instant. Never
+    // cache the retirement generation or cross an async model/authorization
+    // boundary with this snapshot. In an existing writer keep its original
+    // reads and transactional view; save/commit still recheck retirement.
+    if (this.store.db.inTransaction) {
+      const cut = await retiredContext(this.store, this.session);
+      const state = await this.store.object<State>("context-state", this.session);
+      return { ...fresh(), ...state, ...(cut && { retirement: cut.generation }) };
+    }
+    const rows = await this.store.all(
+      "SELECT 'cut' AS context_snapshot_kind,data FROM objects WHERE kind=? AND id=? "+
+      "UNION ALL SELECT 'state' AS context_snapshot_kind,data FROM objects WHERE kind=? AND id=?",
+      RETIRED_SESSION_CONTEXT, this.session, "context-state", this.session);
+    const cutRow = rows.find(row => row.context_snapshot_kind === "cut");
+    const stateRow = rows.find(row => row.context_snapshot_kind === "state");
+    const cut: Awaited<ReturnType<typeof retiredContext>> = cutRow && JSON.parse(cutRow.data);
+    const state: State | undefined = stateRow && JSON.parse(stateRow.data);
     return { ...fresh(), ...state, ...(cut && { retirement: cut.generation }) };
   }
   async save(s: State) {

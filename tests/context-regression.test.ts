@@ -18,3 +18,53 @@ test("legacy auto config loads as ACP and retired providers do not invalidate he
   assert.equal((await ctx.budgetReport()).triggerTokens, ctx.emergencyAtTokens());
   assert.equal("stage" in ctx, false);
 });
+
+test("context state point-reads one live same-session snapshot, keeps defaults and transactional retirement fences", async t => {
+  const store = await Store.open(":memory:"); t.after(() => store.close());
+  const a = await store.newSession(), b = await store.newSession();
+  const ctx = await Context.open(store, a.id);
+  const initial = await ctx.state();
+  const other = await Context.open(store, b.id);
+  assert.deepEqual(await other.state(), initial, "absent rows keep original defaults");
+  await store.save("context-state", a.id, {...initial, baseline: 17, retirement: "old-state"});
+  await store.save("context-state", b.id, {...initial, baseline: 999, retirement: "other"});
+  const cut = (generation: string) => ({ generation, ids: [], sources: [] });
+  await store.save("retired-session-context", b.id, cut("other-cut"));
+  assert.equal((await ctx.state()).retirement, "old-state", "missing local cut retains stored state");
+  await store.save("retired-session-context", a.id, cut("generation-1"));
+  const reads: {sql: string; params: unknown[]; writer:boolean}[] = [];
+  const all = store.db.all.bind(store.db);
+  t.mock.method(store.db, "all", async (sql: string, params: unknown[] = []) => {
+    if (sql.includes("FROM objects")) reads.push({sql, params, writer: store.db.inTransaction});
+    return all(sql, params);
+  });
+  const state = await ctx.state();
+  assert.deepEqual(state,{...initial,baseline:17,retirement:"generation-1"});
+  assert.equal(reads.length,1);
+  assert.equal(reads[0].writer,false);
+  assert.match(reads[0].sql,/context_snapshot_kind/);
+  assert.deepEqual(reads[0].params,["retired-session-context",a.id,"context-state",a.id]);
+  state.baseline = 1000;
+  assert.equal((await ctx.state()).baseline,17,"no shared mutable state or cross-session data");
+  await store.save("retired-session-context", a.id, cut("generation-2"));
+  assert.equal((await ctx.state()).retirement,"generation-2");
+  assert.equal(await ctx.retirementUnchanged("generation-1"),false);
+  await ctx.save({...state,retirement:"generation-1"});
+  assert.equal((await ctx.state()).baseline,17,"stale state cannot overwrite after cut");
+  reads.length=0;
+  await assert.rejects(store.transaction(async () => {
+    await store.save("retired-session-context",a.id,cut("writer-only"));
+    await store.save("context-state",a.id,{...initial,baseline:43,retirement:"old-state"});
+    reads.length=0;
+    assert.deepEqual(await ctx.state(),{...initial,baseline:43,retirement:"writer-only"});
+    assert.equal(reads.length,2);
+    assert(reads.every(q=>q.writer&&!q.sql.includes("context_snapshot_kind")));
+    throw Error("rollback fixture");
+  }),/rollback fixture/);
+  assert.deepEqual(await ctx.state(),{...initial,baseline:17,retirement:"generation-2"});
+  await store.remove("context-state",a.id);
+  assert.deepEqual(await ctx.state(),{...initial,retirement:"generation-2"});
+  await store.remove("retired-session-context",a.id);
+  assert.deepEqual(await ctx.state(),initial);
+  assert.equal((await other.state()).baseline,999);
+});

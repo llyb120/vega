@@ -12,16 +12,17 @@ import { createHash } from "node:crypto";
 import { SOURCE_QUESTIONS_PROMPT, SOURCE_QUESTIONS_URLS } from "./source-question-fixture";
 
 function list(n:number,declared=n,prefix="item"){return "请逐项核查以下"+declared+"个对象：\n"+Array.from({length:n},(_,i)=>(i+1)+". "+prefix+(i+1)).join("\n");}
-async function fixture(t:any, taskText="普通任务"){
+async function fixture(t:any, taskText="普通任务",employeeId="default"){
   const store=await Store.open(":memory:");
   t.after(async()=>store.close());
-  const chat=await store.newSession({ownerId:"alice",employeeId:"default",scene:"lightweight",model:"p/m"});
-  await store.put("employee",{id:"default",ownerId:"alice",chatSession:chat.id,name:"Synthetic Bot"});
-  const root=await store.newSession({ownerId:"alice",employeeId:"default",taskId:"synthetic-task",asyncCoordinator:true,scene:"lightweight",model:"p/m"});
-  const task:Task={id:root.taskId!,employeeId:"default",workSession:root.id,status:"running",revision:0,text:taskText,profile:"lightweight",createdAt:1,cwd:root.cwd,owner:{name:"Alice",token:""},creatorId:"alice"};
-  const save=()=>store.putEmployeeTask("default",task.id,true,1,JSON.stringify(task));
+  const chat=await store.newSession({ownerId:"alice",employeeId,scene:"lightweight",model:"p/m"});
+  const profile={id:employeeId,ownerId:"alice",chatSession:chat.id,name:"Synthetic Bot"};
+  if(employeeId==="default")await store.put("employee",profile);else await store.save("employee",employeeId,profile);
+  const root=await store.newSession({ownerId:"alice",employeeId,taskId:"synthetic-task",asyncCoordinator:true,scene:"lightweight",model:"p/m"});
+  const task:Task={id:root.taskId!,employeeId,workSession:root.id,status:"running",revision:0,text:taskText,profile:"lightweight",createdAt:1,cwd:root.cwd,owner:{name:"Alice",token:""},creatorId:"alice"};
+  const save=()=>store.putEmployeeTask(employeeId,task.id,true,1,JSON.stringify(task));
   await save();
-  const capture=async(text:string,kind:"direct"|"supplement"="direct",actorId="alice")=>captureTaskRequirementInput(store,task,{employeeId:"default",ownerId:"alice",actorId,text,kind});
+  const capture=async(text:string,kind:"direct"|"supplement"="direct",actorId="alice")=>captureTaskRequirementInput(store,task,{employeeId,ownerId:"alice",actorId,text,kind});
   const append=async(session:Session,payload:unknown,tool="read",args:Record<string,any>={path:"/synthetic/records.json"},id?:string)=>{
     id=id||"call-"+(await store.lastSeq(session.id));
     await store.append(session.id,{role:"assistant",calls:[{id,name:tool,arguments:args}]});
@@ -1495,4 +1496,46 @@ test("new rich registered claims and independent assertions preserve the existin
   assert(!readingView(reportReadingModel(ambiguousDetail,ambiguousDetail.id),duplicated)?.items.length);
   assert.deepEqual(scalar.acceptance.coverage,(await check([{...coverage[1],claim:undefined}],plainBody)).acceptance.coverage);
 
+});
+
+
+test("nondefault requirement frame batches outside the writer, then rejects changed task, checkpoint, retirement and owner on every new check",async t=>{
+  const e="batched-bot",f=await fixture(t,"Ordinary synthetic requirement",e);
+  await f.capture(list(3));const row=await f.append(f.root,{value:{rows:[{id:"item1"},{id:"item2"},{id:"item3"}]}});
+  const checked=await f.check();assert.equal(checked.summary.requiredCount,3);assert.equal(checked.summary.counts.observed,3);
+  const q=f.store.db.all.bind(f.store.db);let batch=0,inside=0;
+  t.mock.method(f.store.db,"all",async(...args:Parameters<typeof q>)=>{
+    if(args[0].includes("AS identity_session_doc")){batch++;if(f.store.db.inTransaction)inside++;assert.deepEqual(args[1],[f.task.id,"retired-session-context","employee",e,"retired-task-history",f.task.id,f.root.id]);}
+    return q(...args);
+  });
+  assert.equal(await checked.current(),true);assert(batch>0);const count=batch;
+  assert.equal(await f.store.transaction(()=>checked.current()),true);assert.equal(batch,count);assert.equal(inside,0);
+  const p=await f.store.object<any>("employee",e);
+  const restore=async()=>{await f.save();await f.store.saveSession(f.root);await f.store.remove("retired-session-context",f.root.id);await f.store.remove("retired-task-history",f.task.id);await f.store.save("employee",e,p);};
+  for(const change of [
+    ()=>f.store.putEmployeeTask(e,f.task.id,true,1,JSON.stringify({...f.task,revision:1})),
+    ()=>f.store.saveSession({...f.root,checkpointSeq:99}),
+    ()=>f.store.save("retired-session-context",f.root.id,{generation:"new",ids:[],sources:[],whole:true}),
+    ()=>f.store.save("retired-task-history",f.task.id,{id:f.task.id}),
+    ()=>f.store.save("employee",e,{...p,ownerId:"other"})
+  ]){
+    await change();assert.equal(await checked.current(),false);assert.equal(await f.store.transaction(()=>checked.current()),false);
+    await restore();assert.equal(await checked.current(),true);
+  }
+  await f.store.run("UPDATE messages SET data=? WHERE session=? AND seq=?",JSON.stringify({...row,privateResultRef:"revoked-fixture"}),f.root.id,row.seq);
+  assert.equal(await checked.current(),false);assert.equal(await f.store.transaction(()=>checked.current()),false);
+});
+
+test("nondefault shared creator must still have live use authorization for the original requirement source",async t=>{
+  const e="batched-shared",f=await fixture(t,"Shared synthetic requirements",e);
+  const member=await f.store.newSession({ownerId:"alice",employeeId:e,botUserId:"bob",scene:"lightweight",model:"p/m"});
+  const user=await f.store.append(member.id,{role:"user",actorId:"bob",text:list(2)});
+  f.task.creatorId="bob";f.task.chatSource={session:member.id,seq:user.seq!};f.task.chatSourceSeqs=[user.seq!];await f.save();
+  const share={ownerId:"alice",employeeId:e,sources:[],members:[{userId:"bob",access:"use",session:member.id}]};
+  await f.store.save("bot-share",e,share);
+  assert.equal((await ensureTaskRequirementSet(f.store,f.root,f.task))?.items.length,2);
+  await f.append(f.root,{ok:true,value:{rows:[{id:"item1"},{id:"item2"}]}});
+  const checked=await f.check();assert.equal(checked.summary.counts.observed,2);assert.equal(await checked.current(),true);
+  share.members[0]!.access="revoked";await f.store.save("bot-share",e,share);
+  assert.equal(await checked.current(),false);assert.equal(await f.store.transaction(()=>checked.current()),false);
 });

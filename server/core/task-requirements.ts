@@ -5,7 +5,7 @@ import { fileRefBucket, fileRefKey, safeFileName, type FileRef } from "./attachm
 import { parseTree, type Node, type ParseError } from "jsonc-parser";
 import { taskDialogSource, getShare } from "./bot-sharing";
 import { scopedFramePhase } from "./frame-evidence";
-import { planDeliveryGuardRows, readDeliveryGuardRows, modelHistoryMessage, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
+import { planDeliveryGuardRows, readDeliveryGuardRows, modelHistoryMessage, retiredContext, RETIRED_TASK_HISTORY, RETIRED_SESSION_CONTEXT } from "./retired-task-history";
 import { containsSensitiveEnvelope } from "./review-evidence-store";
 import { coverageObservation, coverageAnchors, receiptDigest, type Coverage, type CoverageItem, type CoverageAnchor } from "./coverage";
 import { TASK_BRIEF_KIND, taskRequirementKind as kind, type Message, type Session, type Store } from "./store";
@@ -424,10 +424,32 @@ async function initialInput(store:Store,task:Task,p:EmployeeProfile,employee:str
   return {identity:identity(task,employee,p.ownerId!),actor,source:ref,sourceDigest:sourceDigest(row.text),
     parsed:scopedAuthenticatedRequirements(row.text,task,"direct",ref),kind:"direct"};
 }
+/** Requirement frames only. Capture the existing exact metadata dependencies
+ * at one SQL read instant; this is not a cached authorization or verdict.
+ * Every frameIdentity invocation re-reads live rows. The legacy default
+ * settings path and the already-open writer's own frame view remain intact. */
+async function readRequirementFrameRows(store:Store,rootId:string,taskId:string,employee:string){
+  return store.one("SELECT s.data AS identity_session_doc,t.employee AS identity_task_employee,"+
+    "t.data AS identity_task_doc,c.data AS identity_cut_doc,p.data AS identity_profile_doc,r.data AS identity_retired_doc"+
+    " FROM sessions s LEFT JOIN employee_tasks t ON t.id=?"+
+    " LEFT JOIN objects c ON c.kind=? AND c.id=s.id"+
+    " LEFT JOIN objects p ON p.kind=? AND p.id=?"+
+    " LEFT JOIN objects r ON r.kind=? AND r.id=? WHERE s.id=?",
+    taskId,RETIRED_SESSION_CONTEXT,"employee",employee,RETIRED_TASK_HISTORY,taskId,rootId);
+}
+function identityDoc<T>(value:unknown):T|undefined{
+  return value==null?undefined:typeof value==="string"?JSON.parse(value):value as T;
+}
 async function frameIdentity(store:Store,root:Session,task:Task){
   if(!root.employeeId||!root.ownerId||root.id!==task.workSession||root.taskId!==task.id||root.phaseRole||root.phaseParent||root.stageSource||
-    !root.asyncCoordinator||await store.object(RETIRED_TASK_HISTORY,task.id))return;
-  const live=await store.session(root.id).catch(()=>undefined),record=await store.employeeTask(task.id),cut=await retiredContext(store,root.id);
+    !root.asyncCoordinator)return;
+  const batched=root.employeeId!=="default"&&!store.db.inTransaction;
+  const frameRows=batched?await readRequirementFrameRows(store,root.id,task.id,root.employeeId):undefined;
+  if(batched&&!frameRows|| (batched?identityDoc(frameRows!.identity_retired_doc):await store.object(RETIRED_TASK_HISTORY,task.id)))return;
+  const live=batched?(()=>{try{return identityDoc<Session>(frameRows!.identity_session_doc);}catch{return undefined;}})():await store.session(root.id).catch(()=>undefined),
+    taskDoc=batched?identityDoc<Task>(frameRows!.identity_task_doc):undefined,
+    record=batched?(taskDoc?{employee:frameRows!.identity_task_employee,task:taskDoc}:undefined):await store.employeeTask(task.id),
+    cut=batched?identityDoc<Awaited<ReturnType<typeof retiredContext>>>(frameRows!.identity_cut_doc):await retiredContext(store,root.id);
   if(!live||!record||record.employee!==root.employeeId||cut?.whole||live.taskId!==root.taskId||live.ownerId!==root.ownerId||
     live.employeeId!==root.employeeId||live.groupId!==root.groupId||live.taskGroupId!==root.taskGroupId||live.botUserId!==root.botUserId||
     live.checkpointSeq!==root.checkpointSeq||record.task.workSession!==root.id||
@@ -435,7 +457,7 @@ async function frameIdentity(store:Store,root:Session,task:Task){
     record.task.planRevision!==task.planRevision||record.task.status!==task.status||record.task.supplementPending!==task.supplementPending||
     !isDeepStrictEqual(record.task.owner,task.owner)||!isDeepStrictEqual(record.task.group,task.group)||
     attachmentDigest(record.task)!==attachmentDigest(task)||sourceDigest(record.task.text||"")!==sourceDigest(task.text||""))return;
-  const p=await profile(store,root.employeeId);
+  const p=batched?identityDoc<EmployeeProfile>(frameRows!.identity_profile_doc):await profile(store,root.employeeId);
   if(!profileIdentity(p,root.employeeId,root.ownerId))return;
   const frame=sha([identity(task,root.employeeId,root.ownerId),root.id,root.botUserId,root.taskGroupId,root.groupId,
     task.runSeq,task.cycleBoundarySeq]);
